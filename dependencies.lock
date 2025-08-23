@@ -180,6 +180,6 @@ direct_dependencies:
 - espressif/esp_wifi_remote
 - espressif/i2c_bus
 - idf
-manifest_hash: a659039a00d5e1caa4997a94c31f399131285b3f5930bf9650d308932a028439
+manifest_hash: e3ee5fb5cfb34420061b616f9abaf332ed332278cc08d8ec929e564740accb64
 target: esp32p4
 version: 2.0.0
