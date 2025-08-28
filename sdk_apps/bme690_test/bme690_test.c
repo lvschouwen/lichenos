@@ -16,8 +16,8 @@ int main(int argc, char *argv[]) {
     }
 
     printf("Get BME690...\n");
-    printf("Temperature in Celsius: %d \n", gas->_get_temperature(gas));
-    printf("Humidity in Rel. Percentage: %d \n", gas->_get_humidity(gas));
-    printf("Pressure in Pascal: %d \n", gas->_get_pressure(gas));
-    printf("Gas Resistance in Ohm: %d \n", gas->_get_gas_resistance(gas));
+    printf("Temperature in Celsius: %.2f \n", gas->_get_temperature(gas));
+    printf("Humidity in Rel. Percentage: %.2f \n", gas->_get_humidity(gas));
+    printf("Pressure in Pascal: %.2f \n", gas->_get_pressure(gas));
+    printf("Gas Resistance in Ohm: %.2f \n", gas->_get_gas_resistance(gas));
 }
