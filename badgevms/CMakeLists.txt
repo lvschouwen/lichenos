@@ -10,7 +10,7 @@ idf_component_register(
      "device.c"
      "drivers/badgevms_i2c_bus.c"
      "drivers/bosch_bmi270.c"
-     "drivers/esp-serial-flasher/slave_c6_flasher.c"
+     #~ "drivers/esp-serial-flasher/slave_c6_flasher.c"
      "drivers/esp-serial-flasher/why2025_firmware.c"
      "drivers/fatfs.c"
      "drivers/socket.c"

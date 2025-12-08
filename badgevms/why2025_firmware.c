@@ -129,10 +129,10 @@ int app_main(void) {
         application_init("APPS:", NULL, "FLASH0:[BADGEVMS.APPS]");
     }
 
-    if (!device_register("WIFI0", wifi_create())) {
-        ESP_LOGE(TAG, "Failed to initialize WIFI0 driver");
-        invalidate_ota_partition();
-    }
+    //~ if (!device_register("WIFI0", wifi_create())) {
+        //~ ESP_LOGE(TAG, "Failed to initialize WIFI0 driver");
+        //~ invalidate_ota_partition();
+    //~ }
 
     if (!device_register("SOCKET0", socket_create())) {
         ESP_LOGE(TAG, "Failed to initialize SOCKET0 driver");
