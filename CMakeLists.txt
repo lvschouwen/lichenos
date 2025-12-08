@@ -73,7 +73,8 @@ ExternalProject_Add(connectivity_esp_hosted
      && ${CMAKE_COMMAND} -E copy build/network_adapter.bin build/partition_table/partition-table.bin build/bootloader/bootloader.bin ${CMAKE_BINARY_DIR}/c6firmware
 )
 ExternalProject_Add_StepTargets(connectivity_esp_hosted install)
-# Copy to storage_staging and generate md5 hashes
+
+# Copy Connectivity to storage_staging and generate md5 hashes
 file(WRITE ${CMAKE_BINARY_DIR}/generate_md5.cmake "
 function(generate_md5_file input_file)
     file(MD5 \${input_file} file_md5)
@@ -102,10 +103,64 @@ add_custom_target(storage_staging_add_connectivity ALL
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/network_adapter.bin.md5
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/partition-table.bin.md5
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/bootloader.bin.md5
-    COMMENT "Copying slave c6 firmware to storage staging and generating MD5 checksums"
+    COMMENT "Copying slave c6 Connectivity firmware to storage staging and generating MD5 checksums"
     VERBATIM
 )
 add_dependencies(final_storage_staging storage_staging_add_connectivity)
+
+# Build meshcore/ as firmware.bin
+#  output: firmware.bin
+#  target: meshcore-install
+ExternalProject_Add(meshcore
+    SOURCE_DIR ${CMAKE_SOURCE_DIR}/meshcore
+    BINARY_DIR ${CMAKE_SOURCE_DIR}/meshcore
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ./build.sh build-firmware WHY2025_badge_companion_radio_internal_
+    BUILD_ALWAYS true
+    USES_TERMINAL_BUILD true
+
+    INSTALL_COMMAND
+     ${CMAKE_COMMAND} -E rm -rf -- ${CMAKE_BINARY_DIR}/meshcore
+     && ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/meshcore
+     && ${CMAKE_COMMAND} -E copy .pio/build/WHY2025_badge_companion_radio_internal_/bootloader.bin ${CMAKE_BINARY_DIR}/meshcore
+     && ${CMAKE_COMMAND} -E copy .pio/build/WHY2025_badge_companion_radio_internal_/partitions.bin ${CMAKE_BINARY_DIR}/meshcore
+     && ${CMAKE_COMMAND} -E copy .pio/build/WHY2025_badge_companion_radio_internal_/firmware.bin ${CMAKE_BINARY_DIR}/meshcore/meshcore.bin
+)
+ExternalProject_Add_StepTargets(meshcore install)
+
+# Copy MeshCore to storage_staging and generate md5 hashes
+file(WRITE ${CMAKE_BINARY_DIR}/generate_md5.cmake "
+function(generate_md5_file input_file)
+    file(MD5 \${input_file} file_md5)
+    file(WRITE \${input_file}.md5 \"\${file_md5}\")
+endfunction()
+
+generate_md5_file(\${INPUT_FILE})
+")
+get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
+add_custom_target(storage_staging_add_meshcore ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/meshcore.bin   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/partitions.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/bootloader.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
+    # Generate MD5 files using CMake script (cross-platform)
+    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/meshcore.bin   -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+    DEPENDS
+     meshcore-install
+     init_storage_staging
+    BYPRODUCTS
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/meshcore.bin
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/meshcore.bin.md5
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin.md5
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin.md5
+    COMMENT "Copying slave c6 MeshCore firmware to storage staging and generating MD5 checksums"
+    VERBATIM
+)
+add_dependencies(final_storage_staging storage_staging_add_meshcore)
 
 # Add our binaries to the flash target
 # bootloader, partition-table, otadata and ota_0 are done automatically

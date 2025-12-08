@@ -1,0 +1,3 @@
+[submodule "meshcore"]
+	path = meshcore
+	url = https://codeberg.org/Peetz0r/meshcore-why2025-badge.git
