@@ -40,7 +40,6 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
     pp("Starting...");
-
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         printf(P1 "Couldn't initialize SDL: %s" P2, SDL_GetError());
         return SDL_APP_FAILURE;
@@ -53,24 +52,10 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
 
     *appstate = as;
 
-    // Create window first
     as->window = SDL_CreateWindow("MeshCore UI", SDL_WINDOW_WIDTH, SDL_WINDOW_HEIGHT, SDL_WINDOW_FULLSCREEN);
     if (!as->window) {
         printf(P1 "Failed to create window: %s" P2, SDL_GetError());
         return SDL_APP_FAILURE;
-    }
-
-    // Check display capabilities
-    SDL_DisplayID          display      = SDL_GetDisplayForWindow(as->window);
-    SDL_DisplayMode const *current_mode = SDL_GetCurrentDisplayMode(display);
-    if (current_mode) {
-        printf(
-            P1 "Current display mode: %dx%d @%.2fHz, format: %s" P2,
-            current_mode->w,
-            current_mode->h,
-            current_mode->refresh_rate,
-            SDL_GetPixelFormatName(current_mode->format)
-        );
     }
 
     // Create renderer
@@ -78,22 +63,6 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
     if (!as->renderer) {
         printf(P1 "Failed to create renderer: %s" P2, SDL_GetError());
         return SDL_APP_FAILURE;
-    }
-
-    // Check renderer properties
-    SDL_PropertiesID props = SDL_GetRendererProperties(as->renderer);
-    if (props) {
-        char const *name = SDL_GetStringProperty(props, SDL_PROP_RENDERER_NAME_STRING, "Unknown");
-        printf(P1 "Renderer: %s" P2, name);
-
-        SDL_PixelFormat const *formats =
-            (SDL_PixelFormat const *)SDL_GetPointerProperty(props, SDL_PROP_RENDERER_TEXTURE_FORMATS_POINTER, NULL);
-        if (formats) {
-            pp("Supported texture formats:");
-            for (int j = 0; formats[j] != SDL_PIXELFORMAT_UNKNOWN; j++) {
-                printf(P1 "  Format %d: %s" P2, j, SDL_GetPixelFormatName(formats[j]));
-            }
-        }
     }
 
     return SDL_APP_CONTINUE;
