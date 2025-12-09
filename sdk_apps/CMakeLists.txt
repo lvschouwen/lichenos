@@ -122,6 +122,17 @@ function(build_app app_name)
 endfunction()
 
 #
+# MeshCore UI app
+#
+
+build_app(meshcore_ui PREINSTALL
+    SOURCES
+     meshcore_ui.c
+    LIBRARIES
+     sdl3
+)
+
+#
 # Core apps
 #
 
