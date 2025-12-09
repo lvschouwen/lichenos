@@ -61,11 +61,6 @@ IRAM_ATTR void draw_window_box(uint16_t *fb, window_t *window, bool foreground) 
 
     draw_rect_rotated(fb, x, y, total_width, total_height, window_colors.window_outer_border);
 
-    // Draw inner border
-    uint16_t inner_border_color =
-        foreground ? window_colors.fg_window_outer_border : window_colors.bg_window_outer_border;
-    draw_rect_rotated(fb, x + 1, y + 1, total_width - 2, total_height - 2, inner_border_color);
-
     // Draw title bar background
     if (foreground) {
         // Foreground window: black title bar
