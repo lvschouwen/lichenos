@@ -84,7 +84,7 @@ endfunction()
 generate_md5_file(\${INPUT_FILE})
 ")
 get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
-add_custom_target(storage_staging_add_connectivity ALL
+add_custom_target(storage_staging_add_connectivity
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/c6firmware/network_adapter.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/c6firmware/partition-table.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
@@ -106,10 +106,12 @@ add_custom_target(storage_staging_add_connectivity ALL
     COMMENT "Copying slave c6 Connectivity firmware to storage staging and generating MD5 checksums"
     VERBATIM
 )
-add_dependencies(final_storage_staging storage_staging_add_connectivity)
+
+# disable for now, saves over 1MB storage space and flashing time
+#~ add_dependencies(final_storage_staging storage_staging_add_connectivity)
 
 # Build meshcore/ as firmware.bin
-#  output: firmware.bin
+#  output: meshcore.bin
 #  target: meshcore-install
 ExternalProject_Add(meshcore
     SOURCE_DIR ${CMAKE_SOURCE_DIR}/meshcore
@@ -138,7 +140,7 @@ endfunction()
 generate_md5_file(\${INPUT_FILE})
 ")
 get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
-add_custom_target(storage_staging_add_meshcore ALL
+add_custom_target(storage_staging_add_meshcore
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/meshcore.bin   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/partitions.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
