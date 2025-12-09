@@ -85,8 +85,8 @@ typedef struct {
 
 rotation_angle_t rotation = ROTATION_ANGLE_270;
 
-#define WINDOW_MAX_W (FRAMEBUFFER_MAX_W - (2 * BORDER_PX) - SIDE_BAR_PX)
-#define WINDOW_MAX_H (FRAMEBUFFER_MAX_H - BORDER_TOP_PX - TOP_BAR_PX)
+#define WINDOW_MAX_W (FRAMEBUFFER_MAX_W - (2 * BORDER_PX))
+#define WINDOW_MAX_H (FRAMEBUFFER_MAX_H - BORDER_TOP_PX)
 
 #define ALL_DISPLAY_FB_MASK 7 // (1 + 2 + 4)
 
