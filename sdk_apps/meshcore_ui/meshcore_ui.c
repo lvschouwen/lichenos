@@ -39,6 +39,13 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
 }
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
+    for (uint8_t i=0; i<argc; i++) {
+        if (strcmp(argv[i], "--wait") ==0) {
+            pp("Waiting to let the launcher start first");
+            SDL_Delay(3000);
+        }
+    }
+
     pp("Starting...");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         printf(P1 "Couldn't initialize SDL: %s" P2, SDL_GetError());

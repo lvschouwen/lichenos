@@ -5,4 +5,4 @@ path = "APPS:[meshcore_ui]meshcore_ui.elf"
 restart_on_failure = false
 stack_size = 16384
 run_once = false
-args = []
+args = ["--wait"]
