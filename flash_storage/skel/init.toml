@@ -1,8 +1,17 @@
 [[apps]]
+name = "BadgeVMS Launcher"
+application = "badgevms_launcher"
+path = "APPS:[badgevms_launcher]badgevms_launcher.elf"
+restart_on_failure = false
+stack_size = 16384
+run_once = false
+args = ["--boot"]
+
+[[apps]]
 name = "MeshCore UI"
 application = "meshcore_ui"
 path = "APPS:[meshcore_ui]meshcore_ui.elf"
 restart_on_failure = false
 stack_size = 16384
 run_once = false
-args = ["--wait"]
+args = []
