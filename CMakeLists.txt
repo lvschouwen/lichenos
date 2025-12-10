@@ -117,28 +117,20 @@ ExternalProject_Add(meshcore
     SOURCE_DIR ${CMAKE_SOURCE_DIR}/meshcore
     BINARY_DIR ${CMAKE_SOURCE_DIR}/meshcore
     CONFIGURE_COMMAND ""
-    BUILD_COMMAND ./build.sh build-firmware WHY2025_badge_companion_radio_internal_
+    BUILD_COMMAND pio run -e $ENV{MESHCORE_VARIANT}
     BUILD_ALWAYS true
     USES_TERMINAL_BUILD true
 
     INSTALL_COMMAND
      ${CMAKE_COMMAND} -E rm -rf -- ${CMAKE_BINARY_DIR}/meshcore
      && ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/WHY2025_badge_companion_radio_internal_/bootloader.bin ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/WHY2025_badge_companion_radio_internal_/partitions.bin ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/WHY2025_badge_companion_radio_internal_/firmware.bin ${CMAKE_BINARY_DIR}/meshcore/meshcore.bin
+     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/bootloader.bin ${CMAKE_BINARY_DIR}/meshcore
+     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/partitions.bin ${CMAKE_BINARY_DIR}/meshcore
+     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/firmware.bin ${CMAKE_BINARY_DIR}/meshcore/meshcore.bin
 )
 ExternalProject_Add_StepTargets(meshcore install)
 
 # Copy MeshCore to storage_staging and generate md5 hashes
-file(WRITE ${CMAKE_BINARY_DIR}/generate_md5.cmake "
-function(generate_md5_file input_file)
-    file(MD5 \${input_file} file_md5)
-    file(WRITE \${input_file}.md5 \"\${file_md5}\")
-endfunction()
-
-generate_md5_file(\${INPUT_FILE})
-")
 get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
 add_custom_target(storage_staging_add_meshcore
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
