@@ -69,6 +69,7 @@ esp_err_t flash_slave_c6_if_needed() {
         ESP_LOGW(TAG, "Done!");
 
         free_why2025_binaries(&bin);
+        loader_port_esp32_deinit();
 
         return ESP_OK;
     }
