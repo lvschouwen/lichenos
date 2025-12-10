@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <badgevms/keyboard.h>
+#include <badgevms/device.h>
 
 #define SDL_WINDOW_WIDTH     720
 #define SDL_WINDOW_HEIGHT    720
@@ -22,6 +23,32 @@ static void pp(char text[]) {
     printf("%s%s%s", P1, text, P2);
 }
 
+#include <stddef.h>
+#include <ctype.h>
+
+#define min(a, b) ((a) < (b) ? (a) : (b))
+
+static void hexdump(const char *s, size_t sz) {
+    for (size_t i = 0; i < sz; i += 16) {
+        printf(P1 "%04zx| ", i);
+        size_t n = min(sz - i, 16);
+        size_t j;
+        for (j = 0; j < n; j++) {
+            printf("%02x ", s[i + j]);
+        }
+        while (j++ < 16) {
+            printf("   ");
+        }
+        printf("|");
+        for (j = 0; j < n; j++) {
+            putchar(isprint(s[i + j]) ? s[i + j] : '.');
+        }
+        printf("|" P2);
+    }
+}
+
+
+uart_device_t *uart;
 
 typedef struct {
     SDL_Window   *window;
@@ -30,32 +57,49 @@ typedef struct {
 
 
 static SDL_AppResult action1() {
-    pp("roooood");
+    // CMD_DEVICE_QEURY (22)
+    char* data = "<\x02\x00\x16\x03";
+    int len = uart->_write(data, 5);
+    printf(P1 "Wrote %d bytes" P2, len);
+
     return SDL_APP_CONTINUE;
 }
 
 static SDL_AppResult action2() {
-    pp("oranje!");
+    // CMD_APP_START (1)
+    char* data = "<\x0e\x00\x01\x04      WHY2025";
+    int len = uart->_write(data, 18);
+    printf(P1 "Wrote %d bytes" P2, len);
+
     return SDL_APP_CONTINUE;
 }
 
 static SDL_AppResult action3() {
-    pp("geel :\\");
+    // CMD_SEND_SELF_ADVERT (7) flood
+    char* data = "<\x02\x00\x07\x01";
+    int len = uart->_write(data, 5);
+    printf(P1 "Wrote %d bytes" P2, len);
+
     return SDL_APP_CONTINUE;
 }
 
 static SDL_AppResult action4() {
-    pp("groeoeoeoeoeoen?");
+    // CMD_SEND_SELF_ADVERT (7) direct
+    char* data = "<\x02\x00\x07\x00";
+    int len = uart->_write(data, 5);
+    printf(P1 "Wrote %d bytes" P2, len);
+
     return SDL_APP_CONTINUE;
 }
 
 static SDL_AppResult action5() {
-    pp("hey deze tekst is ook blauw");
+    pp("Not implemented (5)");
     return SDL_APP_CONTINUE;
 }
 
 static SDL_AppResult action6() {
-    pp("Hey boekenwuurm");
+    pp("Not implemented (6)");
+
     return SDL_APP_CONTINUE;
 }
 
@@ -76,6 +120,15 @@ static SDL_AppResult handle_key_event_(SDL_Scancode key_code) {
 
 SDL_AppResult SDL_AppIterate(void *appstate) {
     AppState     *as  = (AppState *)appstate;
+
+    char data[1024] = {};
+    int len = uart->_read(data);
+
+    if(len > 0) {
+        printf(P1 "Read %d bytes:" P2, len);
+        printf(P1 "  ->  [%s]" P2, data);
+        hexdump(data, len);
+    }
 
     SDL_RenderPresent(as->renderer);
     return SDL_APP_CONTINUE;
@@ -107,6 +160,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
         printf(P1 "Failed to create renderer: %s" P2, SDL_GetError());
         return SDL_APP_FAILURE;
     }
+
+    uart = (uart_device_t *)device_get("UART0");
 
     return SDL_APP_CONTINUE;
 }
