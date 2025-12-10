@@ -35,6 +35,7 @@ typedef enum {
     DEVICE_TYPE_ORIENTATION,
     DEVICE_TYPE_SOCKET,
     DEVICE_TYPE_FILESYSTEM,
+    DEVICE_TYPE_UART,
 } device_type_t;
 
 typedef enum { ORIENTATION_0, ORIENTATION_90, ORIENTATION_180, ORIENTATION_270 } orientation_t;
@@ -95,6 +96,12 @@ typedef struct {
 typedef struct {
     device_t device;
 } socket_device_t;
+
+typedef struct {
+    device_t device;
+    int (*_write)(void const *buf, size_t len);
+    int (*_read)(void *buf);
+} uart_device_t;
 
 typedef struct {
     device_t device;

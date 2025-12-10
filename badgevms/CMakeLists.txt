@@ -14,6 +14,7 @@ idf_component_register(
      "drivers/esp-serial-flasher/meshcore_firmware.c"
      "drivers/fatfs.c"
      "drivers/socket.c"
+     "drivers/uart.c"
      "drivers/st7703.c"
      "drivers/tca8418.c"
      "drivers/tty.c"

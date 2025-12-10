@@ -20,7 +20,6 @@
 #error "BadgeVMS requires esp-idf 5.50 (or maybe later, who knows)"
 #endif
 
-#include "drivers/esp-serial-flasher/slave_c6_flasher.h"
 #include "application_private.h"
 #include "badgevms/device.h"
 #include "badgevms/ota.h"
@@ -32,6 +31,7 @@
 #include "drivers/bosch_bmi270.h"
 #include "drivers/fatfs.h"
 #include "drivers/socket.h"
+#include "drivers/uart.h"
 #include "drivers/st7703.h"
 #include "drivers/tca8418.h"
 #include "drivers/tty.h"
@@ -130,8 +130,10 @@ int app_main(void) {
         application_init("APPS:", NULL, "FLASH0:[BADGEVMS.APPS]");
     }
 
-    // do not initialise wifi, but flash the hosted MeshCore instead (if needed)
-    flash_slave_c6_if_needed();
+    if (!device_register("UART0", uart_create())) {
+        ESP_LOGE(TAG, "Failed to initialize UART0 driver");
+        invalidate_ota_partition();
+    }
 
     if (!device_register("SOCKET0", socket_create())) {
         ESP_LOGE(TAG, "Failed to initialize SOCKET0 driver");
