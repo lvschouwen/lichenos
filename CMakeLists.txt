@@ -156,6 +156,39 @@ add_custom_target(storage_staging_add_meshcore
 )
 add_dependencies(final_storage_staging storage_staging_add_meshcore)
 
+# Build micropython/ as mpy.elf.bin
+#  output: mpy.elf
+#  target: micropython-install
+ExternalProject_Add(micropython
+    SOURCE_DIR ${CMAKE_SOURCE_DIR}/micropython
+    BINARY_DIR ${CMAKE_SOURCE_DIR}/micropython
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ./container.sh micropython/build.sh
+    BUILD_ALWAYS true
+    USES_TERMINAL_BUILD true
+
+    INSTALL_COMMAND
+     ${CMAKE_COMMAND} -E rm -rf -- ${CMAKE_BINARY_DIR}/micropython
+     && ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/micropython
+     && ${CMAKE_COMMAND} -E copy micropython/build/mpy-esp/mpy ${CMAKE_BINARY_DIR}/micropython/mpy.elf
+)
+ExternalProject_Add_StepTargets(micropython install)
+
+# Copy MeshCore to storage_staging and generate md5 hashes
+get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
+add_custom_target(storage_staging_add_micropython
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/mpy
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/micropython/mpy.elf   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/mpy/mpy.elf
+    DEPENDS
+     micropython-install
+     init_storage_staging
+    BYPRODUCTS
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/mpy/mpy.elf
+    COMMENT "Copying MicroPython to storage staging"
+    VERBATIM
+)
+add_dependencies(final_storage_staging storage_staging_add_micropython)
+
 # Add our binaries to the flash target
 # bootloader, partition-table, otadata and ota_0 are done automatically
 esptool_py_flash_to_partition(flash "storage" "${CMAKE_BINARY_DIR}/storage.bin")
