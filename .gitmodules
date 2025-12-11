@@ -1,3 +1,6 @@
 [submodule "meshcore"]
 	path = meshcore
 	url = https://codeberg.org/Peetz0r/meshcore-why2025-badge.git
+[submodule "micropython"]
+	path = micropython
+	url = https://codeberg.org/Peetz0r/micropython-why2025-badge.git
