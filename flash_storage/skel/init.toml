@@ -5,7 +5,7 @@ path = "APPS:[badgevms_launcher]badgevms_launcher.elf"
 restart_on_failure = false
 stack_size = 16384
 run_once = false
-args = ["--boot"]
+args = []
 
 [[apps]]
 name = "MeshCore UI"
