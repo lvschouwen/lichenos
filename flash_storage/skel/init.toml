@@ -10,8 +10,8 @@ args = ["--boot"]
 [[apps]]
 name = "MeshCore UI"
 application = "meshcore_ui"
-path = "APPS:[meshcore_ui]meshcore_ui.elf"
+path = "APPS:[mpy]mpy.elf"
 restart_on_failure = false
 stack_size = 16384
 run_once = false
-args = []
+args = ["--heapsize=2M", "APPS:[meshcore_ui]app.py"]

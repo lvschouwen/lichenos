@@ -3,8 +3,9 @@
     "name": "MeshCore UI",
     "author": "Peetz0r",
     "version": "0.1",
-    "interpreter": "",
+    "interpreter": "mpy",
     "metadata_file": "",
-    "binary_path": "meshcore_ui.elf",
+    "binary_path": "app.py",
+    "args": [],
     "source": 1
 }
