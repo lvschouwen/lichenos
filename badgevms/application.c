@@ -149,6 +149,15 @@ static application_t *json_to_application(cJSON *json) {
     if ((item = cJSON_GetObjectItem(json, "source")) && cJSON_IsNumber(item)) {
         *((application_source_t *)&app->source) = (application_source_t)item->valueint;
     }
+    if ((item = cJSON_GetObjectItem(json, "args")) && cJSON_IsArray(item)) {
+        app->argc = cJSON_GetArraySize(item) + 1;
+        app->argv = calloc(app->argc, sizeof(char *));
+
+        // skip argv[0] for application_launch()
+        for (int i=1; i<app->argc; i++) {
+            app->argv[i] = why_strdup(cJSON_GetArrayItem(item, i-1)->valuestring);
+        }
+    }
 
     return app;
 }
@@ -565,6 +574,7 @@ void application_free(application_t *app) {
     why_free((void *)app->metadata_file);
     why_free((void *)app->installed_path);
     why_free((void *)app->binary_path);
+    why_free((void *)app->argv);
 
     why_free(app);
 }
@@ -577,18 +587,67 @@ pid_t application_launch(char const *unique_identifier) {
     application_t *app = application_get(unique_identifier);
 
     if (!app || !app->binary_path || !app->installed_path) {
-        ESP_LOGW(TAG, "Cannot launch %s, no binary path or installed_path?", unique_identifier);
+        ESP_LOGW(TAG, "Cannot launch app %s, no binary path or installed_path?", unique_identifier);
         return -1;
     }
 
-    char *binary_path = path_concat(app->installed_path, app->binary_path);
+    int argc = app->argc;
+    char **argv = (char**) app->argv;
+
+    // support for apps that have args entirely unset
+    if (!argc) {
+        argc = 1;
+        argv = (char**) why_calloc(argc, sizeof(char *));
+    }
+
+    char *binary_path;
+    binary_path = path_concat(app->installed_path, app->binary_path);
+
+    if (strlen(app->interpreter) > 0) {
+        application_t *interpreter = application_get(app->interpreter);
+
+        if (!interpreter || !interpreter->binary_path || !interpreter->installed_path) {
+            ESP_LOGW(TAG, "Cannot launch interpreter %s, no binary path or installed_path?", unique_identifier);
+            return -1;
+        }
+
+        binary_path = path_concat(interpreter->installed_path, interpreter->binary_path);
+
+        // reinitialize array with room for both
+        argc = app->argc + interpreter->argc;
+        argv = (char**) why_calloc(argc, sizeof(char *));
+
+        // shift script argv to the right
+        for (int i=argc-1; i>interpreter->argc; i--) {
+            argv[i] = app->argv[i-interpreter->argc];
+        }
+
+        // set script argv[0]
+        argv[interpreter->argc] = path_concat(app->installed_path, app->binary_path);
+        
+        // move in interpreters argv in front (skip 0)
+        for(int i=1; i<interpreter->argc; i++) {
+            argv[i] = interpreter->argv[i];
+        }
+    }
+
+    // set argv[0]
+    char const *basename = strrchr(binary_path, ':');
+    if (!basename) {
+        basename = strrchr(binary_path, ']');
+    }
+    argv[0] = why_strdup(basename ? basename + 1 : binary_path);
+
     if (!binary_path) {
         ESP_LOGW(TAG, "Could not create a sane path out of %s and %s\n", app->installed_path, app->binary_path);
         return -1;
     }
 
-    ESP_LOGI(TAG, "Attempting to launch %s", binary_path);
-    pid_t ret = process_create(binary_path, 0, 0, NULL);
+    ESP_LOGW(TAG, "Launching %s", binary_path);
+    for (int i=0; i<argc; i++) ESP_LOGW(TAG, "  argv[%d] = %s", i, argv[i]);
+
+    pid_t ret = process_create(binary_path, 0, argc, argv);
     why_free(binary_path);
+    why_free(argv);
     return ret;
 }

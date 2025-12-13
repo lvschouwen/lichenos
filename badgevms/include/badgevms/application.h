@@ -39,6 +39,8 @@ typedef struct {
     char const                *installed_path;    // Physical install location
     char const                *binary_path;       // Physical main binary location
     application_source_t const source;            // Where did this application come from
+    int                        argc;              // Argument count
+    char const               **argv;              // Argument values
 } application_t;
 
 typedef struct application_list *application_list_handle;
