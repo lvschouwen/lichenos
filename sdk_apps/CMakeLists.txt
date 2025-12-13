@@ -148,7 +148,7 @@ build_app(badgevms_launcher PREINSTALL
      main.c
 )
 
-build_app(badgevms_settings
+build_app(badgevms_settings PREINSTALL
     SOURCES
      main.c
     LIBRARIES

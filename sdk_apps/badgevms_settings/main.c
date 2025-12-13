@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <badgevms/device.h>
 #include <badgevms/wifi.h>
 #include <SDL3/SDL.h>
 #include <string.h>
@@ -46,6 +47,7 @@ typedef struct {
     int         total_items;
     int         items_per_page;
 
+    bool          wifi_enabled;
     wifi_network *networks;
     int           network_count;
     bool          show_password_dialog;
@@ -397,9 +399,38 @@ static void draw_wifi_settings(app_context *ctx) {
         );
     }
 
-    if (!ctx->network_count) {
+    if (ctx->wifi_enabled && !ctx->network_count) {
         populate_wifi_networks(ctx);
     }
+}
+
+static void draw_wifi_disabled_screen(app_context *ctx) {
+    int window_x = 100;
+    int window_y = 200;
+    int window_w = SCREEN_WIDTH - 200;
+    int window_h = 250;
+
+    draw_rect(ctx, window_x + 5, window_y + 5, window_w, window_h, 0x505050);
+
+    draw_rect(ctx, window_x, window_y, window_w, window_h, CDE_PANEL_COLOR);
+    draw_3d_border(ctx, window_x, window_y, window_w, window_h, 0);
+
+    int title_h = 35;
+    draw_rect(ctx, window_x + 2, window_y + 2, window_w - 4, title_h, CDE_TITLE_BG);
+    draw_text_bold(ctx, window_x + 15, window_y + 10, "WiFi disabled!", CDE_SELECTED_TEXT);
+
+    int content_y = window_y + title_h + 40;
+
+    draw_text_centered(ctx, window_x, content_y, window_w, "The WiFi driver could not load.", CDE_TEXT_COLOR);
+
+    content_y += 35;
+    draw_text_centered(ctx, window_x, content_y, window_w, "BadgeVMS couldn't open the WIFI0 device.", CDE_INACTIVE_TEXT);
+
+    content_y += 35;
+    draw_text_centered(ctx, window_x, content_y, window_w, "You may want to reflash the ESP32-C6.", CDE_TEXT_COLOR);
+
+    content_y += 35;
+    draw_text_centered(ctx, window_x, content_y, window_w, "Press ESC to go back.", CDE_INACTIVE_TEXT);
 }
 
 static void draw_connecting_screen(app_context *ctx) {
@@ -617,7 +648,7 @@ static void handle_key_event(app_context *ctx, SDL_Event *event) {
                         ctx->scroll_offset = ctx->selected_item - ctx->items_per_page + 1;
                     }
                 }
-            } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            } else if (ctx->wifi_enabled && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
                 ctx->selected_network = ctx->selected_item;
                 if (ctx->networks[ctx->selected_item].secured) {
                     ctx->show_password_dialog = true;
@@ -659,6 +690,9 @@ static void render_screen(app_context *ctx) {
         case SCREEN_MAIN: draw_main_settings(ctx); break;
         case SCREEN_WIFI:
             draw_wifi_settings(ctx);
+            if (!ctx->wifi_enabled) {
+                draw_wifi_disabled_screen(ctx);
+            }
             if (ctx->show_password_dialog) {
                 draw_password_dialog(ctx);
             }
@@ -736,6 +770,8 @@ int main(int argc, char *argv[]) {
 
     bool      running = true;
     SDL_Event event;
+
+    ctx.wifi_enabled = (bool)device_get("WIFI0");
 
     while (running) {
         while (SDL_PollEvent(&event)) {
