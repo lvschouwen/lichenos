@@ -221,6 +221,7 @@ static ssize_t tca8418_read(void *dev, int fd, void *buf, size_t count) {
                 break;
             }
             memcpy(buf, &event, sizeof(event_t));
+            buf += sizeof(event_t);
             written += sizeof(event_t);
         } else {
             break;
