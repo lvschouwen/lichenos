@@ -133,7 +133,7 @@ endfunction()
 #)
 
 # Current updater app
-build_app(why2025_ota
+build_app(why2025_ota PREINSTALL
     SOURCES
      main.c
      window.c
