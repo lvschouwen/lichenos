@@ -1,8 +1,8 @@
 {
     "unique_identifier": "why2025_firmware_ota_c6",
-    "name": "why2025_firmware_ota_c6",
+    "name": "Espressif Hosted WiFi",
     "author": "Team:Badge",
-    "version": "1",
+    "version": "4",
     "interpreter": "",
     "metadata_file": "",
     "binary_path": "",
