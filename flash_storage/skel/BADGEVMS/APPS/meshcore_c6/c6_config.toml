@@ -1,2 +1,0 @@
-unique_identifier = "meshcore_c6"
-drivers = ["UART0"]

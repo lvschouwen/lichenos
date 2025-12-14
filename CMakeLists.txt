@@ -112,51 +112,53 @@ add_custom_target(storage_staging_add_connectivity
 # disable for now, saves over 1MB storage space and flashing time
 add_dependencies(final_storage_staging storage_staging_add_connectivity)
 
-# Build meshcore/ as firmware.bin
-#  output: meshcore.bin
-#  target: meshcore-install
-ExternalProject_Add(meshcore
-    SOURCE_DIR ${CMAKE_SOURCE_DIR}/meshcore
-    BINARY_DIR ${CMAKE_SOURCE_DIR}/meshcore
-    CONFIGURE_COMMAND ""
-    BUILD_COMMAND pio run -e $ENV{MESHCORE_VARIANT}
-    BUILD_ALWAYS true
-    USES_TERMINAL_BUILD true
+# Build multiple meshcore variants
+set(MESHCORE_VARIANTS "internal" "ble" "usb")
+foreach(VARIANT ${MESHCORE_VARIANTS})
+    set(FULL_VARIANT "WHY2025_badge_companion_radio_${VARIANT}_")
+    ExternalProject_Add(meshcore_${VARIANT}
+        SOURCE_DIR ${CMAKE_SOURCE_DIR}/meshcore
+        BINARY_DIR ${CMAKE_SOURCE_DIR}/meshcore
+        CONFIGURE_COMMAND ""
+        BUILD_COMMAND pio run -e ${FULL_VARIANT}
+        BUILD_ALWAYS true
+        USES_TERMINAL_BUILD true
 
-    INSTALL_COMMAND
-     ${CMAKE_COMMAND} -E rm -rf -- ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/firmware.bin   ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/partitions.bin ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/bootloader.bin ${CMAKE_BINARY_DIR}/meshcore
-)
-ExternalProject_Add_StepTargets(meshcore install)
+        INSTALL_COMMAND
+         ${CMAKE_COMMAND} -E rm -rf -- ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}
+         && ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}
+         && ${CMAKE_COMMAND} -E copy .pio/build/${FULL_VARIANT}/firmware.bin   ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}
+         && ${CMAKE_COMMAND} -E copy .pio/build/${FULL_VARIANT}/partitions.bin ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}
+         && ${CMAKE_COMMAND} -E copy .pio/build/${FULL_VARIANT}/bootloader.bin ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}
+    )
+    ExternalProject_Add_StepTargets(meshcore_${VARIANT} install)
 
-# Copy MeshCore to storage_staging and generate md5 hashes
-get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
-add_custom_target(storage_staging_add_meshcore
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/firmware.bin   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/partitions.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/bootloader.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
-    # Generate MD5 files using CMake script (cross-platform)
-    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/firmware.bin   -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
-    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
-    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
-    DEPENDS
-     meshcore-install
-     init_storage_staging
-    BYPRODUCTS
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/meshcore.bin
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/meshcore.bin.md5
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin.md5
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin.md5
-    COMMENT "Copying c6 MeshCore firmware to storage staging and generating MD5 checksums"
-    VERBATIM
-)
-add_dependencies(final_storage_staging storage_staging_add_meshcore)
+    # Copy MeshCore to storage_staging and generate md5 hashes
+    get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
+    add_custom_target(storage_staging_add_meshcore_${VARIANT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
+        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}/firmware.bin   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}
+        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}/partitions.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}
+        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore_${VARIANT}/bootloader.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}
+        # Generate MD5 files using CMake script (cross-platform)
+        COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/firmware.bin   -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+        COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/partitions.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+        COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/bootloader.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+        DEPENDS
+         meshcore_${VARIANT}-install
+         init_storage_staging
+        BYPRODUCTS
+         ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/firmware.bin
+         ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/partitions.bin
+         ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/bootloader.bin
+         ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/firmware.bin.md5
+         ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/partitions.bin.md5
+         ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_${VARIANT}/bootloader.bin.md5
+        COMMENT "Copying c6 MeshCore firmware to storage staging and generating MD5 checksums"
+        VERBATIM
+    )
+    add_dependencies(final_storage_staging storage_staging_add_meshcore_${VARIANT})
+endforeach()
 
 # Build micropython/ as mpy.elf.bin
 #  output: mpy.elf

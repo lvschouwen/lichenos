@@ -1,6 +1,6 @@
 {
-    "unique_identifier": "meshcore_c6",
-    "name": "MeshCore (internal)",
+    "unique_identifier": "meshcore_ble",
+    "name": "MeshCore (Bluetooth Low Energy)",
     "author": "the MeshCore team",
     "version": "1.11.0",
     "interpreter": "",
