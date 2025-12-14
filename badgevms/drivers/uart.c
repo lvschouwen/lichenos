@@ -19,7 +19,6 @@
 
 #include "driver/gpio.h"
 #include "driver/uart.h"
-#include "esp-serial-flasher/slave_c6_flasher.h"
 
 #include "esp_log.h"
 #include "task.h"
@@ -54,8 +53,7 @@ static int uart_read(void *buf) {
 }
 
 device_t *uart_create() {
-    ESP_LOGW(TAG, "Flashing C6 (if needed)");
-    flash_slave_c6_if_needed();
+    ESP_LOGI(TAG, "Initializing");
 
     uart_device_t *dev = (uart_device_t *)malloc(sizeof(uart_device_t));
     if (!dev) {

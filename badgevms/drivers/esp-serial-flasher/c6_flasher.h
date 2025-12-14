@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-esp_err_t flash_slave_c6_if_needed();
+esp_err_t flash_c6_if_needed();
 
 #ifdef __cplusplus
 }

@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-#include "why2025_firmware.h"
+#include "c6_firmware.h"
 
 #include "esp_heap_caps.h"
 #include "esp_loader.h"
@@ -30,7 +30,7 @@
 #include <string.h>
 #include <sys/param.h>
 
-#define TAG "why2025_c6_firmare"
+#define TAG "c6_firmware"
 
 #ifndef SINGLE_TARGET_SUPPORT
 
@@ -103,7 +103,7 @@ error:
     return false;
 }
 
-bool get_why2025_binaries(why2025_binaries_t *bins) {
+bool get_c6_binaries(c6_binaries_t *bins) {
     bins->boot.addr = BOOTLOADER_ADDRESS_V1;
     bins->part.addr = PARTITION_ADDRESS;
     bins->app.addr  = APPLICATION_ADDRESS;
@@ -113,55 +113,62 @@ bool get_why2025_binaries(why2025_binaries_t *bins) {
     bins->boot.md5  = NULL;
     bins->part.md5  = NULL;
     bins->app.md5   = NULL;
+    
+    char *c6_firmware_name = "why2025_firmware_ota_c6";
+    
+    #define STR_LEN 128
+    
+    char boot_fn[STR_LEN]  = {};
+    char boot_md5[STR_LEN] = {};
+    char part_fn[STR_LEN]  = {};
+    char part_md5[STR_LEN] = {};
+    char app_fn[STR_LEN]   = {};
+    char app_md5[STR_LEN]  = {};
 
-    if (!read_file_size("APPS:[meshcore_c6]bootloader.bin", (void **)NULL, &bins->boot.size, false)) {
-        ESP_LOGE(TAG, "Failed to read bootloader.bin");
+    snprintf(boot_fn,  STR_LEN, "APPS:[%s]bootloader.bin",     c6_firmware_name);
+    snprintf(part_fn,  STR_LEN, "APPS:[%s]partitions.bin",     c6_firmware_name);
+    snprintf(app_fn,   STR_LEN, "APPS:[%s]firmware.bin",       c6_firmware_name);
+    snprintf(boot_md5, STR_LEN, "APPS:[%s]bootloader.bin.md5", c6_firmware_name);
+    snprintf(part_md5, STR_LEN, "APPS:[%s]partitions.bin.md5", c6_firmware_name);
+    snprintf(app_md5,  STR_LEN, "APPS:[%s]firmware.bin.md5",   c6_firmware_name);
+
+    if (!read_file_size(boot_fn, (void **)NULL, &bins->boot.size, false)) {
+        ESP_LOGE(TAG, "Failed to read %s", boot_fn);
         return false;
     }
-    bins->boot.fp = why_fopen("APPS:[meshcore_c6]bootloader.bin", "r");
+    bins->boot.fp = why_fopen(boot_fn, "r");
 
-    if (!read_file_size("APPS:[meshcore_c6]bootloader.bin.md5", (void **)(&bins->boot.md5), NULL, true)) {
-        ESP_LOGE(TAG, "Failed to read bootloader.bin.md5");
-        return false;
-    }
-
-    if (!read_file_size("APPS:[meshcore_c6]partitions.bin", (void **)NULL, &bins->part.size, false)) {
-        ESP_LOGE(TAG, "Failed to read partitions.bin");
-        return false;
-    }
-    bins->part.fp = why_fopen("APPS:[meshcore_c6]partitions.bin", "r");
-
-    if (!read_file_size(
-            "APPS:[meshcore_c6]partitions.bin.md5",
-            (void **)(&bins->part.md5),
-            NULL,
-            true
-        )) {
-        ESP_LOGE(TAG, "Failed to read partitions.bin.md5");
-        return false;
-    }
-
-    if (!read_file_size("APPS:[meshcore_c6]meshcore.bin", (void **)NULL, &bins->app.size, false)) {
-        ESP_LOGE(TAG, "Failed to read meshcore.bin");
+    if (!read_file_size(boot_md5, (void **)(&bins->boot.md5), NULL, true)) {
+        ESP_LOGE(TAG, "Failed to read %s", boot_md5);
         return false;
     }
 
-    bins->app.fp = why_fopen("APPS:[meshcore_c6]meshcore.bin", "r");
+    if (!read_file_size(part_fn, (void **)NULL, &bins->part.size, false)) {
+        ESP_LOGE(TAG, "Failed to read %s", part_fn);
+        return false;
+    }
+    bins->part.fp = why_fopen(part_fn, "r");
 
-    if (!read_file_size(
-            "APPS:[meshcore_c6]meshcore.bin.md5",
-            (void **)(&bins->app.md5),
-            NULL,
-            true
-        )) {
-        ESP_LOGE(TAG, "Failed to read meshcore.bin.md5");
+    if (!read_file_size(part_md5, (void **)(&bins->part.md5), NULL, true)) {
+        ESP_LOGE(TAG, "Failed to read %s", part_md5);
+        return false;
+    }
+
+    if (!read_file_size(app_fn, (void **)NULL, &bins->app.size, false)) {
+        ESP_LOGE(TAG, "Failed to read %s", app_fn);
+        return false;
+    }
+    bins->app.fp = why_fopen(app_fn, "r");
+
+    if (!read_file_size(app_md5, (void **)(&bins->app.md5), NULL, true)) {
+        ESP_LOGE(TAG, "Failed to read %s", app_md5);
         return false;
     }
 
     return true;
 }
 
-void free_why2025_binaries(why2025_binaries_t *bins) {
+void free_c6_binaries(c6_binaries_t *bins) {
     if (bins->boot.fp) {
         why_fclose(bins->boot.fp);
     }

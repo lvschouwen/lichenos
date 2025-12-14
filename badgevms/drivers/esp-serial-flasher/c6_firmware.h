@@ -42,36 +42,36 @@ typedef struct {
     partition_attr_t boot;
     partition_attr_t part;
     partition_attr_t app;
-} why2025_binaries_t;
+} c6_binaries_t;
 
 typedef struct {
     partition_attr_t ram_app;
-} why2025_ram_app_binary_t;
+} c6_ram_app_binary_t;
 
 /**
  * @brief esptool portable bin header format
  */
-typedef struct why2025_bin_header {
+typedef struct c6_bin_header {
     uint8_t  magic;
     uint8_t  segments;
     uint8_t  flash_mode;
     uint8_t  flash_size_freq;
     uint32_t entrypoint;
-} why2025_bin_header_t;
+} c6_bin_header_t;
 
 /**
  * @brief esptool portable bin segment format
  */
-typedef struct why2025_bin_segment {
+typedef struct c6_bin_segment {
     uint32_t addr;
     uint32_t size;
     uint8_t *data;
-} why2025_bin_segment_t;
+} c6_bin_segment_t;
 
 
-bool get_why2025_binaries(why2025_binaries_t *binaries);
-bool get_why2025_network_adapter_binary(why2025_binaries_t *bins);
-void free_why2025_binaries(why2025_binaries_t *bins);
+bool get_c6_binaries(c6_binaries_t *binaries);
+bool get_c6_network_adapter_binary(c6_binaries_t *bins);
+void free_c6_binaries(c6_binaries_t *bins);
 
 esp_loader_error_t connect_to_target(uint32_t higher_transmission_rate);
 esp_loader_error_t connect_to_target_with_stub(uint32_t current_transmission_rate, uint32_t higher_transmission_rate);

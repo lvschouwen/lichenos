@@ -1,17 +1,17 @@
-#include "slave_c6_flasher.h"
+#include "c6_flasher.h"
 
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp32_port.h"
 #include "esp_loader.h"
 #include "esp_log.h"
-#include "why2025_firmware.h"
+#include "c6_firmware.h"
 #include "why_io.h"
 
-static char const *TAG = "slave_c6_flasher";
+static char const *TAG = "c6_flasher";
 
-esp_err_t flash_slave_c6_if_needed() {
-    why2025_binaries_t bin;
+esp_err_t flash_c6_if_needed() {
+    c6_binaries_t bin;
 
     loader_esp32_config_t const config = {
         .baud_rate         = 115200,
@@ -35,7 +35,7 @@ esp_err_t flash_slave_c6_if_needed() {
             return ESP_FAIL;
         }
 
-        if (!get_why2025_binaries(&bin)) {
+        if (!get_c6_binaries(&bin)) {
             ESP_LOGW(TAG, "Couldn't open firmware files, skipping");
             goto out;
         }
@@ -68,7 +68,7 @@ esp_err_t flash_slave_c6_if_needed() {
 
         ESP_LOGW(TAG, "Done!");
 
-        free_why2025_binaries(&bin);
+        free_c6_binaries(&bin);
         loader_port_esp32_deinit();
 
         return ESP_OK;

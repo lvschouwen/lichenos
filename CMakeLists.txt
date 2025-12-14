@@ -70,7 +70,9 @@ ExternalProject_Add(connectivity_esp_hosted
     INSTALL_COMMAND
      ${CMAKE_COMMAND} -E rm -rf -- ${CMAKE_BINARY_DIR}/c6firmware
      && ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/c6firmware
-     && ${CMAKE_COMMAND} -E copy build/network_adapter.bin build/partition_table/partition-table.bin build/bootloader/bootloader.bin ${CMAKE_BINARY_DIR}/c6firmware
+     && ${CMAKE_COMMAND} -E copy build/network_adapter.bin                 ${CMAKE_BINARY_DIR}/c6firmware/firmware.bin
+     && ${CMAKE_COMMAND} -E copy build/partition_table/partition-table.bin ${CMAKE_BINARY_DIR}/c6firmware/partitions.bin
+     && ${CMAKE_COMMAND} -E copy build/bootloader/bootloader.bin           ${CMAKE_BINARY_DIR}/c6firmware/bootloader.bin
 )
 ExternalProject_Add_StepTargets(connectivity_esp_hosted install)
 
@@ -86,29 +88,29 @@ generate_md5_file(\${INPUT_FILE})
 get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
 add_custom_target(storage_staging_add_connectivity
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/c6firmware/network_adapter.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/c6firmware/partition-table.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/c6firmware/firmware.bin   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/c6firmware/partitions.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/c6firmware/bootloader.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6
     # Generate MD5 files using CMake script (cross-platform)
-    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/network_adapter.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
-    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/partition-table.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/firmware.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/partitions.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
     COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/bootloader.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
     DEPENDS
      connectivity_esp_hosted-install
      init_storage_staging
     BYPRODUCTS
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/network_adapter.bin
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/partition-table.bin
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/firmware.bin
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/partitions.bin
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/bootloader.bin
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/network_adapter.bin.md5
-     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/partition-table.bin.md5
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/firmware.bin.md5
+     ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/partitions.bin.md5
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/why2025_firmware_ota_c6/bootloader.bin.md5
-    COMMENT "Copying slave c6 Connectivity firmware to storage staging and generating MD5 checksums"
+    COMMENT "Copying c6 Connectivity firmware to storage staging and generating MD5 checksums"
     VERBATIM
 )
 
 # disable for now, saves over 1MB storage space and flashing time
-#~ add_dependencies(final_storage_staging storage_staging_add_connectivity)
+add_dependencies(final_storage_staging storage_staging_add_connectivity)
 
 # Build meshcore/ as firmware.bin
 #  output: meshcore.bin
@@ -124,9 +126,9 @@ ExternalProject_Add(meshcore
     INSTALL_COMMAND
      ${CMAKE_COMMAND} -E rm -rf -- ${CMAKE_BINARY_DIR}/meshcore
      && ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/bootloader.bin ${CMAKE_BINARY_DIR}/meshcore
+     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/firmware.bin   ${CMAKE_BINARY_DIR}/meshcore
      && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/partitions.bin ${CMAKE_BINARY_DIR}/meshcore
-     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/firmware.bin ${CMAKE_BINARY_DIR}/meshcore/meshcore.bin
+     && ${CMAKE_COMMAND} -E copy .pio/build/$ENV{MESHCORE_VARIANT}/bootloader.bin ${CMAKE_BINARY_DIR}/meshcore
 )
 ExternalProject_Add_StepTargets(meshcore install)
 
@@ -134,11 +136,11 @@ ExternalProject_Add_StepTargets(meshcore install)
 get_property(STORAGE_STAGING_DIR GLOBAL PROPERTY STORAGE_STAGING_DIR)
 add_custom_target(storage_staging_add_meshcore
     COMMAND ${CMAKE_COMMAND} -E make_directory ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/meshcore.bin   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/firmware.bin   ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/partitions.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/meshcore/bootloader.bin ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6
     # Generate MD5 files using CMake script (cross-platform)
-    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/meshcore.bin   -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
+    COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/firmware.bin   -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
     COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
     COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin -P ${CMAKE_BINARY_DIR}/generate_md5.cmake
     DEPENDS
@@ -151,7 +153,7 @@ add_custom_target(storage_staging_add_meshcore
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/meshcore.bin.md5
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/partitions.bin.md5
      ${STORAGE_STAGING_DIR}/BADGEVMS/APPS/meshcore_c6/bootloader.bin.md5
-    COMMENT "Copying slave c6 MeshCore firmware to storage staging and generating MD5 checksums"
+    COMMENT "Copying c6 MeshCore firmware to storage staging and generating MD5 checksums"
     VERBATIM
 )
 add_dependencies(final_storage_staging storage_staging_add_meshcore)

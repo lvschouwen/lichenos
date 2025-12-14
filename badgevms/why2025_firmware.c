@@ -49,6 +49,7 @@
 #include "nvs_flash.h"
 #include "ota_private.h"
 #include "task.h"
+#include "drivers/esp-serial-flasher/c6_flasher.h"
 
 #include <errno.h>
 #include <string.h>
@@ -129,6 +130,9 @@ int app_main(void) {
         logical_name_set("APPS:", "FLASH0:[BADGEVMS.APPS]", false);
         application_init("APPS:", NULL, "FLASH0:[BADGEVMS.APPS]");
     }
+    
+    ESP_LOGW(TAG, "Flashing C6 (if needed)");
+    flash_c6_if_needed();
 
     if (!device_register("UART0", uart_create())) {
         ESP_LOGE(TAG, "Failed to initialize UART0 driver");
