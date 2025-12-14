@@ -964,6 +964,7 @@ simple_function:
   - window_size_set
   - window_title_get
   - window_title_set
+  - why_badge_restart
 
 # Curl
   - curl_easy_cleanup

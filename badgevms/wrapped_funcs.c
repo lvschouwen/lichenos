@@ -624,6 +624,10 @@ void why_abort(void) {
     vTaskDelete(NULL);
 }
 
+void why_badge_restart() {
+    esp_restart();
+}
+
 #undef inet_ntoa
 #undef inet_aton
 char *inet_ntoa(struct in_addr __in) {

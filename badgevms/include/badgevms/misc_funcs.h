@@ -21,3 +21,4 @@
 void        die(char const *reason);
 uint32_t    vaddr_to_paddr(uint32_t vaddr);
 char const *get_mac_address();
+void        why_badge_restart();
