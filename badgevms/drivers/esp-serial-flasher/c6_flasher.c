@@ -10,7 +10,7 @@
 
 static char const *TAG = "c6_flasher";
 
-esp_err_t flash_c6_if_needed() {
+esp_err_t flash_c6_if_needed(char *c6_firmware_name) {
     c6_binaries_t bin;
 
     loader_esp32_config_t const config = {
@@ -35,7 +35,7 @@ esp_err_t flash_c6_if_needed() {
             return ESP_FAIL;
         }
 
-        if (!get_c6_binaries(&bin)) {
+        if (!get_c6_binaries(&bin, c6_firmware_name)) {
             ESP_LOGW(TAG, "Couldn't open firmware files, skipping");
             goto out;
         }

@@ -69,8 +69,7 @@ typedef struct c6_bin_segment {
 } c6_bin_segment_t;
 
 
-bool get_c6_binaries(c6_binaries_t *binaries);
-bool get_c6_network_adapter_binary(c6_binaries_t *bins);
+bool get_c6_binaries(c6_binaries_t *binaries, char *c6_firmware_name);
 void free_c6_binaries(c6_binaries_t *bins);
 
 esp_loader_error_t connect_to_target(uint32_t higher_transmission_rate);

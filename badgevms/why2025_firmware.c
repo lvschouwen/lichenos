@@ -50,6 +50,8 @@
 #include "ota_private.h"
 #include "task.h"
 #include "drivers/esp-serial-flasher/c6_flasher.h"
+#include "thirdparty/tomlc17.h"
+#include "why_io.h"
 
 #include <errno.h>
 #include <string.h>
@@ -78,6 +80,70 @@ void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info) {
     }
 
     __real_esp_panic_handler(info);
+}
+
+void handle_c6_config() {
+    const char *filename = "FLASH0:c6_config.toml";
+    FILE *fp = why_fopen(filename, "r");
+    if (!fp) {
+        ESP_LOGE(TAG, "Cannot open %s", filename);
+        return;
+    }
+
+    toml_result_t result = toml_parse_file(fp);
+    why_fclose(fp);
+
+    if (!result.ok) {
+        ESP_LOGE(TAG, "Error parsing %s: %s", filename, result.errmsg);
+        return;
+    }
+
+    toml_datum_t c6_firmware_name = toml_get(result.toptab, "unique_identifier");
+    if (c6_firmware_name.type != TOML_STRING) {
+        toml_free(result);
+        ESP_LOGE(TAG, "Error parsing unique_identifier (%d)", c6_firmware_name.type);
+        return;
+    }
+
+    ESP_LOGW(TAG, "Flashing C6 (if needed) to %s", c6_firmware_name.u.s);
+    flash_c6_if_needed(c6_firmware_name.u.s);
+
+    toml_datum_t c6_firmware_drivers = toml_get(result.toptab, "drivers");
+    if (c6_firmware_drivers.type != TOML_ARRAY) {
+        toml_free(result);
+        ESP_LOGE(TAG, "Error parsing drivers (%d)", c6_firmware_name.type);
+        return;
+    }
+
+    for (int i = 0; i < c6_firmware_drivers.u.arr.size; i++) {
+        if (c6_firmware_drivers.u.arr.elem[i].type != TOML_STRING) {
+            ESP_LOGE(TAG, "Error parsing drivers[%d] (%d)", i, c6_firmware_drivers.u.arr.elem[i].type);
+            return;
+        }
+
+        const char *driver_name = c6_firmware_drivers.u.arr.elem[i].u.s;
+
+        ESP_LOGW(TAG, "C6 config asked us to load driver %s", driver_name);
+
+        device_t *(*driver_create)();
+
+        if (strstr(driver_name, "WIFI")) {
+            driver_create = wifi_create;
+            ESP_LOGW(TAG, "  (wifi)");
+        } else if (strstr(driver_name, "UART")) {
+            driver_create = uart_create;
+            ESP_LOGW(TAG, "  (uart)");
+        } else {
+            ESP_LOGW(TAG, "Can't map driver %s to driver_create() mapping", driver_name);
+            break;
+        }
+
+        if (!device_register(driver_name, driver_create())) {
+            ESP_LOGE(TAG, "Failed to initialize %s driver", driver_name);
+            invalidate_ota_partition();
+        }
+    }
+    toml_free(result);
 }
 
 int app_main(void) {
@@ -130,14 +196,8 @@ int app_main(void) {
         logical_name_set("APPS:", "FLASH0:[BADGEVMS.APPS]", false);
         application_init("APPS:", NULL, "FLASH0:[BADGEVMS.APPS]");
     }
-    
-    ESP_LOGW(TAG, "Flashing C6 (if needed)");
-    flash_c6_if_needed();
 
-    if (!device_register("UART0", uart_create())) {
-        ESP_LOGE(TAG, "Failed to initialize UART0 driver");
-        invalidate_ota_partition();
-    }
+    handle_c6_config();
 
     if (!device_register("SOCKET0", socket_create())) {
         ESP_LOGE(TAG, "Failed to initialize SOCKET0 driver");

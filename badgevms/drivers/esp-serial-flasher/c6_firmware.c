@@ -103,7 +103,7 @@ error:
     return false;
 }
 
-bool get_c6_binaries(c6_binaries_t *bins) {
+bool get_c6_binaries(c6_binaries_t *bins, char *c6_firmware_name) {
     bins->boot.addr = BOOTLOADER_ADDRESS_V1;
     bins->part.addr = PARTITION_ADDRESS;
     bins->app.addr  = APPLICATION_ADDRESS;
@@ -113,11 +113,8 @@ bool get_c6_binaries(c6_binaries_t *bins) {
     bins->boot.md5  = NULL;
     bins->part.md5  = NULL;
     bins->app.md5   = NULL;
-    
-    char *c6_firmware_name = "why2025_firmware_ota_c6";
-    
+
     #define STR_LEN 128
-    
     char boot_fn[STR_LEN]  = {};
     char boot_md5[STR_LEN] = {};
     char part_fn[STR_LEN]  = {};

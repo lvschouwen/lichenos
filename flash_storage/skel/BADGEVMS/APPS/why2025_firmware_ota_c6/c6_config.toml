@@ -1,0 +1,2 @@
+unique_identifier = "why2025_firmware_ota_c6"
+drivers = ["WIFI0"]
