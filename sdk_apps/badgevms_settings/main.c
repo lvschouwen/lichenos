@@ -4,11 +4,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <badgevms/application.h>
+#include <badgevms/misc_funcs.h>
 #include <badgevms/device.h>
 #include <badgevms/wifi.h>
 #include <SDL3/SDL.h>
 #include <string.h>
 #include <time.h>
+
+#include "thirdparty/tomlc17.h"
 
 #define SCREEN_WIDTH  720
 #define SCREEN_HEIGHT 720
@@ -26,7 +30,7 @@
 #define CDE_SUCCESS_COLOR 0x00A000
 #define CDE_ERROR_COLOR   0xA00000
 
-typedef enum { SCREEN_MAIN, SCREEN_WIFI, SCREEN_DISPLAY, SCREEN_SYSTEM, SCREEN_ABOUT } ScreenState;
+typedef enum { SCREEN_MAIN, SCREEN_WIFI, SCREEN_C6, SCREEN_DISPLAY, SCREEN_SYSTEM, SCREEN_ABOUT } ScreenState;
 
 typedef struct {
     char ssid[64];
@@ -34,6 +38,12 @@ typedef struct {
     bool secured;
     bool connected;
 } wifi_network;
+
+typedef struct {
+    char name[64];
+    char unique_identifier[64];
+    char version[64];
+} c6_firmware;
 
 typedef struct {
     SDL_Window   *window;
@@ -56,6 +66,12 @@ typedef struct {
     char          password_buffer[128];
     int           password_cursor;
     bool          show_password;
+    
+    c6_firmware  *c6_firmwares;
+    int           c6_firmware_count;
+    int           c6_firmware_selected;
+    char          c6_currently_flashed_name[64];
+    bool          c6_confirmation;
 
     char     status_message[256];
     uint32_t status_color;
@@ -134,7 +150,7 @@ static void draw_text(app_context *ctx, int x, int y, char const *text, uint32_t
 }
 
 static void draw_text_bold(app_context *ctx, int x, int y, char const *text, uint32_t color) {
-    draw_text(ctx, x, y, text, color);
+    draw_text(ctx, x,     y, text, color);
     draw_text(ctx, x + 1, y, text, color);
 }
 
@@ -146,6 +162,13 @@ static void draw_text_centered(app_context *ctx, int x, int y, int width, char c
     int text_w = get_text_width(text);
     int text_x = x + (width - text_w) / 2;
     draw_text(ctx, text_x, y, text, color);
+}
+
+static void draw_text_centered_bold(app_context *ctx, int x, int y, int width, char const *text, uint32_t color) {
+    int text_w = get_text_width(text);
+    int text_x = x + (width - text_w) / 2;
+    draw_text(ctx, text_x,     y, text, color);
+    draw_text(ctx, text_x + 1, y, text, color);
 }
 
 static void draw_3d_border(app_context *ctx, int x, int y, int w, int h, int inset) {
@@ -230,14 +253,15 @@ static void draw_main_settings(app_context *ctx) {
     draw_text_bold(ctx, window_x + 15, window_y + 11, "System Settings", CDE_SELECTED_TEXT);
 
     // char const *categories[]   = {"WiFi Settings", "Display Settings", "System Information", "About"};
-    char const *categories[]   = {"WiFi Settings", "About"};
+    char const *categories[]   = {"WiFi Settings", "ESP32-C6 Firmware Selector ", "About"};
     char const *descriptions[] = {
         "Configure wireless network connection",
+        "Select firmware for the ESP32-C6",
         // "Adjust screen brightness and timeout",
         // "View system status and diagnostics",
         "Application version and credits"
     };
-    ctx->total_items = 2;
+    ctx->total_items = sizeof(categories) / sizeof(categories[0]);
 
     int list_y      = window_y + title_h + 20;
     int list_h      = window_h - title_h - 80;
@@ -518,6 +542,227 @@ static void draw_password_dialog(app_context *ctx) {
     );
 }
 
+static void populate_c6_firmwares(app_context *ctx) {
+    toml_datum_t c6_currently_flashed;
+    const char *filename = "FLASH0:c6_config.toml";
+    FILE *fp = fopen(filename, "r");
+    toml_result_t result = toml_parse_file(fp);
+    fclose(fp);
+
+    if (result.ok) {
+        c6_currently_flashed = toml_get(result.toptab, "unique_identifier");
+    }
+
+    application_t *app;
+    application_list_handle list = application_list(&app);
+    // we have to loop twice, once to count
+    while (app) {
+        if (strcmp(app->unique_identifier, c6_currently_flashed.u.s) == 0) {
+            strcpy(ctx->c6_currently_flashed_name, app->name);
+        }
+        
+        char path[128];
+        snprintf(path, sizeof(path), "APPS:[%s]c6_config.toml", app->unique_identifier);
+
+        struct stat statbuf;
+        int statres = stat(path, &statbuf);
+
+        if(statres == 0) {
+            ctx->c6_firmware_count++;
+        }
+        app = application_list_get_next(list);
+    }
+    // then allocate memory for the array
+    ctx->c6_firmwares = calloc(ctx->c6_firmware_count, sizeof(c6_firmware));
+
+    // and reset the application_list_handle
+    application_list_close(list);
+    list = application_list(&app);
+    int i = 0;
+    
+    // finally loop again to actually populate the array
+    while (app) {
+        char path[128];
+        snprintf(path, sizeof(path), "APPS:[%s]c6_config.toml", app->unique_identifier);
+
+        struct stat statbuf;
+        int statres = stat(path, &statbuf);
+
+        if(statres == 0) {
+            strcpy(ctx->c6_firmwares[i].name, app->name);
+            strcpy(ctx->c6_firmwares[i].unique_identifier, app->unique_identifier);
+            strcpy(ctx->c6_firmwares[i].version, app->version);
+            i++;
+        }
+        app = application_list_get_next(list);
+    }
+    application_list_close(list);
+    toml_free(result);
+}
+
+static void draw_c6_settings(app_context *ctx) {
+    int window_x = 30;
+    int window_y = 30;
+    int window_w = SCREEN_WIDTH - 60;
+    int window_h = SCREEN_HEIGHT - 60;
+
+    draw_rect(ctx, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, CDE_BG_COLOR);
+
+    draw_rect(ctx, window_x, window_y, window_w, window_h, CDE_PANEL_COLOR);
+    draw_3d_border(ctx, window_x, window_y, window_w, window_h, 0);
+
+    int title_h = 45;
+    draw_rect(ctx, window_x + 3, window_y + 3, window_w - 6, title_h, CDE_TITLE_BG);
+    draw_text_bold(ctx, window_x + 15, window_y + 11, "ESP32-C6 Firmware Selector", CDE_SELECTED_TEXT);
+
+    draw_text(ctx, window_x + 15, window_y + title_h + 15, "Current:", CDE_TEXT_COLOR);
+    draw_text_bold(
+        ctx,
+        window_x + 120,
+        window_y + title_h + 15,
+        ctx->c6_currently_flashed_name,
+        CDE_SUCCESS_COLOR
+    );
+
+    draw_text(ctx, window_x + 15, window_y + title_h + 45, "Available firmwares:", CDE_TEXT_COLOR);
+
+    int list_y      = window_y + title_h + 75;
+    int list_h      = window_h - title_h - 130;
+    int item_height = 80;
+
+    draw_rect(ctx, window_x + 15, list_y, window_w - 30, list_h, 0xFFFFFF);
+    draw_3d_border(ctx, window_x + 15, list_y, window_w - 30, list_h, 1);
+
+    ctx->items_per_page = (list_h - 6) / item_height;
+    int visible_start   = ctx->scroll_offset;
+    int visible_end     = visible_start + ctx->items_per_page;
+    if (visible_end > ctx->c6_firmware_count)
+        visible_end = ctx->c6_firmware_count;
+
+    for (int i = visible_start; i < visible_end; i++) {
+        int item_y = list_y + 3 + (i - visible_start) * item_height;
+        int item_x = window_x + 18;
+        int item_w = window_w - 36;
+
+        if (i == ctx->selected_item) {
+            draw_rect(ctx, item_x, item_y, item_w, item_height - 2, CDE_SELECTED_BG);
+        }
+
+        uint32_t text_color = (i == ctx->selected_item) ? CDE_SELECTED_TEXT : CDE_TEXT_COLOR;
+
+        int icon_size = 48;
+        int icon_x    = item_x + 10;
+        int icon_y    = item_y + (item_height - icon_size) / 2;
+
+        uint32_t icon_color = (i == ctx->selected_item) ? CDE_SELECTED_TEXT : CDE_BUTTON_COLOR;
+        draw_rect(ctx, icon_x, icon_y, icon_size, icon_size, icon_color);
+        draw_3d_border(ctx, icon_x, icon_y, icon_size, icon_size, 1);
+
+        int text_x = icon_x + icon_size + 15;
+        draw_text_bold(ctx, text_x, item_y + 10, ctx->c6_firmwares[i].name, text_color);
+
+        if (ctx->c6_firmwares[i].version) {
+            char version_text[64];
+            snprintf(version_text, sizeof(version_text), "v%s", ctx->c6_firmwares[i].version);
+            draw_text(ctx, text_x, item_y + 35, version_text, text_color);
+        }
+
+        if (i < visible_end - 1) {
+            draw_rect(ctx, item_x, item_y + item_height - 2, item_w, 1, CDE_BORDER_DARK);
+        }
+    }
+
+    if (ctx->c6_firmware_count > ctx->items_per_page) {
+        int scrollbar_x = window_x + window_w - 35;
+        int scrollbar_y = list_y + 3;
+        int scrollbar_h = list_h - 6;
+
+        draw_rect(ctx, scrollbar_x, scrollbar_y, 20, scrollbar_h, CDE_BUTTON_COLOR);
+        draw_3d_border(ctx, scrollbar_x, scrollbar_y, 20, scrollbar_h, 1);
+
+        int thumb_h = (scrollbar_h * ctx->items_per_page) / ctx->c6_firmware_count;
+        if (thumb_h < 30)
+            thumb_h = 30;
+
+        int thumb_y = scrollbar_y;
+        if (ctx->c6_firmware_count > ctx->items_per_page) {
+            thumb_y += ((scrollbar_h - thumb_h) * ctx->scroll_offset) / (ctx->c6_firmware_count - ctx->items_per_page);
+        }
+
+        draw_rect(ctx, scrollbar_x + 3, thumb_y, 14, thumb_h, CDE_PANEL_COLOR);
+        draw_3d_border(ctx, scrollbar_x + 3, thumb_y, 14, thumb_h, 0);
+    }
+
+    draw_rect(ctx, window_x + 3, window_y + window_h - 42, window_w - 6, 39, CDE_BUTTON_COLOR);
+    draw_3d_border(ctx, window_x + 3, window_y + window_h - 42, window_w - 6, 39, 1);
+
+    draw_text(
+        ctx,
+        window_x + 15,
+        window_y + window_h - 35,
+        "UP/DOWN: Navigate  ENTER: Flash  ESC: Back",
+        CDE_TEXT_COLOR
+    );
+
+    if (!ctx->c6_firmware_count) {
+        populate_c6_firmwares(ctx);
+    }
+}
+
+static void draw_c6_confirmation_dialog(app_context *ctx) {
+    int dialog_w = 700;
+    int dialog_h = 320;
+    int dialog_x = (SCREEN_WIDTH - dialog_w) / 2;
+    int dialog_y = (SCREEN_HEIGHT - dialog_h) / 2;
+
+    draw_rect(ctx, dialog_x + 5, dialog_y + 5, dialog_w, dialog_h, 0x505050);
+
+    draw_rect(ctx, dialog_x, dialog_y, dialog_w, dialog_h, CDE_PANEL_COLOR);
+    draw_3d_border(ctx, dialog_x, dialog_y, dialog_w, dialog_h, 0);
+
+    int title_h = 30;
+    draw_rect(ctx, dialog_x + 2, dialog_y + 2, dialog_w - 4, title_h, CDE_TITLE_BG);
+    draw_text_bold(ctx, dialog_x + 10, dialog_y + 8, "Are you sure?", CDE_SELECTED_TEXT);
+
+    int content_y = dialog_y + title_h + 30;
+    draw_text_centered(ctx, dialog_x, content_y, dialog_w, "You are about to flash the following to your ESP32-C6:", CDE_TEXT_COLOR);
+    draw_text_centered_bold(ctx, dialog_x, content_y + 30, dialog_w, ctx->c6_firmwares[ctx->c6_firmware_selected].name, CDE_SELECTED_TEXT);
+    draw_text_centered(ctx, dialog_x, content_y + 60, dialog_w, "Make sure you have a suitable antenna connected before", CDE_TEXT_COLOR);
+    draw_text_centered(ctx, dialog_x, content_y + 90, dialog_w, "using any LoRa-enabled firmware such as MeshCore.", CDE_TEXT_COLOR);
+
+    draw_text_centered_bold(ctx, dialog_x, content_y + 150, dialog_w, "Your badge will restart immediately! This is normal.", CDE_TEXT_COLOR);
+    //~ draw_text_centered_bold(ctx, dialog_x, content_y + 150, dialog_w, "You will have to reset your badge yourself with", CDE_TEXT_COLOR);
+    //~ draw_text_centered_bold(ctx, dialog_x, content_y + 180, dialog_w, "the tiny button on the right side of the badge", CDE_TEXT_COLOR);
+    
+    draw_text_centered(ctx, dialog_x, content_y + 210, dialog_w, "Press ESC to cancel or ENTER to restart and flash", CDE_INACTIVE_TEXT);
+}
+
+static void configure_c6_firmware(app_context *ctx) {
+    printf("Configuring %s..\n", ctx->c6_firmwares[ctx->c6_firmware_selected].name);
+
+    char source_path[128];
+    snprintf(source_path, sizeof(source_path), "APPS:[%s]c6_config.toml", ctx->c6_firmwares[ctx->c6_firmware_selected].unique_identifier);
+    const char *dest_path = "FLASH0:c6_config.toml";
+
+    printf("Copying %s -> %s\n", source_path, dest_path);
+
+    char buffer[1024];
+    size_t bytes;
+    
+    FILE *source_file = fopen(source_path, "r");
+    FILE *dest_file = fopen(dest_path, "w");
+
+    while ((bytes = fread(buffer, 1, sizeof(buffer), source_file)) > 0) {
+        fwrite(buffer, 1, bytes, dest_file);
+    }
+    
+    fclose(source_file);
+    fclose(dest_file);
+
+    printf("Resetting...\n");
+    why_badge_restart();
+}
+
 static void draw_about_dialog(app_context *ctx) {
     int dialog_w = 450;
     int dialog_h = 250;
@@ -607,6 +852,15 @@ static void handle_key_event(app_context *ctx, SDL_Event *event) {
         return;
     }
 
+    if (ctx->c6_confirmation) {
+        if (key == SDLK_ESCAPE) {
+            ctx->c6_confirmation = false;
+        } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            configure_c6_firmware(ctx);
+        }
+        return;
+    }
+
     switch (ctx->current_screen) {
         case SCREEN_MAIN:
             if (key == SDLK_UP) {
@@ -618,11 +872,10 @@ static void handle_key_event(app_context *ctx, SDL_Event *event) {
             } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                 switch (ctx->selected_item) {
                     case 0: ctx->current_screen = SCREEN_WIFI; break;
-                    case 1:
-                        ctx->current_screen = SCREEN_ABOUT;
-                        break;
-                        // case 1: ctx->current_screen = SCREEN_DISPLAY; break;
-                        // case 2: ctx->current_screen = SCREEN_SYSTEM; break;
+                    case 1: ctx->current_screen = SCREEN_C6; break;
+                    case 2: ctx->current_screen = SCREEN_ABOUT; break;
+                        // case 2: ctx->current_screen = SCREEN_DISPLAY; break;
+                        // case 3: ctx->current_screen = SCREEN_SYSTEM; break;
                 }
                 ctx->selected_item = 0;
                 ctx->scroll_offset = 0;
@@ -667,6 +920,31 @@ static void handle_key_event(app_context *ctx, SDL_Event *event) {
             }
             break;
 
+        case SCREEN_C6:
+            if (key == SDLK_UP) {
+                if (ctx->selected_item > 0) {
+                    ctx->selected_item--;
+                    if (ctx->selected_item < ctx->scroll_offset) {
+                        ctx->scroll_offset = ctx->selected_item;
+                    }
+                }
+            } else if (key == SDLK_DOWN) {
+                if (ctx->selected_item < ctx->c6_firmware_count - 1) {
+                    ctx->selected_item++;
+                    if (ctx->selected_item >= ctx->scroll_offset + ctx->items_per_page) {
+                        ctx->scroll_offset = ctx->selected_item - ctx->items_per_page + 1;
+                    }
+                }
+            } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                ctx->c6_firmware_selected = ctx->selected_item;
+                ctx->c6_confirmation = true;
+            } else if (key == SDLK_ESCAPE) {
+                ctx->current_screen = SCREEN_MAIN;
+                ctx->selected_item  = 0;
+                ctx->scroll_offset  = 0;
+            }
+            break;
+
         case SCREEN_ABOUT:
             if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_ESCAPE) {
                 ctx->current_screen = SCREEN_MAIN;
@@ -698,6 +976,12 @@ static void render_screen(app_context *ctx) {
             }
             if (ctx->show_connecting_dialog) {
                 draw_connecting_screen(ctx);
+            }
+            break;
+        case SCREEN_C6:
+            draw_c6_settings(ctx);
+            if (ctx->c6_confirmation) {
+                draw_c6_confirmation_dialog(ctx);
             }
             break;
         case SCREEN_DISPLAY: draw_main_settings(ctx); break;
