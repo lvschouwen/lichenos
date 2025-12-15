@@ -39,17 +39,17 @@ static const uart_config_t uart_config = {
 };
 
 static int uart_write(void const *buf, size_t len) {
-    int length = -1;
-    length = uart_write_bytes(uart_num, (const char*)buf, len);
-    ESP_ERROR_CHECK(uart_wait_tx_done(uart_num, 100));
-    return length;
+    int bytes_written = uart_write_bytes(uart_num, (const char*)buf, len);
+    ESP_ERROR_CHECK(uart_wait_tx_done(uart_num, 10 / portTICK_PERIOD_MS));
+    return bytes_written;
 }
 
-static int uart_read(void *buf) {
-    int length = -1;
-    ESP_ERROR_CHECK(uart_get_buffered_data_len(uart_num, (size_t*)&length));
-    length = uart_read_bytes(uart_num, buf, length, 100);
-    return length;
+static int uart_read(void *buf, size_t len) {
+    if (!len) {
+        ESP_ERROR_CHECK(uart_get_buffered_data_len(uart_num, (size_t*)&len));
+    }
+    int bytes_read = uart_read_bytes(uart_num, buf, len, 10 / portTICK_PERIOD_MS);
+    return bytes_read;
 }
 
 device_t *uart_create() {

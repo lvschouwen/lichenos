@@ -100,7 +100,7 @@ typedef struct {
 typedef struct {
     device_t device;
     int (*_write)(void const *buf, size_t len);
-    int (*_read)(void *buf);
+    int (*_read)(void *buf, size_t len);
 } uart_device_t;
 
 typedef struct {
