@@ -311,7 +311,10 @@ static void handle_keyboard(Launcher_Context *ctx, keyboard_scancode_t key_code)
 
     switch (key_code) {
         case KEY_SCANCODE_UP:
-            if (ctx->selected_item > 0) {
+            if (ctx->selected_item == 0) {
+                ctx->selected_item = ctx->total_items - 1;
+                ctx->scroll_offset = ctx->total_items - ctx->items_per_page;
+            } else {
                 ctx->selected_item--;
                 if (ctx->selected_item < ctx->scroll_offset) {
                     ctx->scroll_offset = ctx->selected_item;
@@ -320,7 +323,9 @@ static void handle_keyboard(Launcher_Context *ctx, keyboard_scancode_t key_code)
             break;
 
         case KEY_SCANCODE_DOWN:
-            if (ctx->selected_item < ctx->total_items - 1) {
+            if (ctx->selected_item == ctx->total_items - 1) {
+                ctx->scroll_offset = ctx->selected_item = 0;
+            } else {
                 ctx->selected_item++;
                 if (ctx->selected_item >= ctx->scroll_offset + ctx->items_per_page) {
                     ctx->scroll_offset = ctx->selected_item - ctx->items_per_page + 1;

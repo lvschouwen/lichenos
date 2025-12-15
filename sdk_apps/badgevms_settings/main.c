@@ -871,10 +871,14 @@ static void handle_key_event(app_context *ctx, SDL_Event *event) {
     switch (ctx->current_screen) {
         case SCREEN_MAIN:
             if (key == SDLK_UP) {
-                if (ctx->selected_item > 0)
+                if (ctx->selected_item == 0)
+                    ctx->selected_item = ctx->total_items - 1;
+                else
                     ctx->selected_item--;
             } else if (key == SDLK_DOWN) {
-                if (ctx->selected_item < ctx->total_items - 1)
+                if (ctx->selected_item == ctx->total_items - 1)
+                    ctx->selected_item = 0;
+                else
                     ctx->selected_item++;
             } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                 switch (ctx->selected_item) {
