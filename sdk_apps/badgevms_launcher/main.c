@@ -313,7 +313,7 @@ static void handle_keyboard(Launcher_Context *ctx, keyboard_scancode_t key_code)
         case KEY_SCANCODE_UP:
             if (ctx->selected_item == 0) {
                 ctx->selected_item = ctx->total_items - 1;
-                ctx->scroll_offset = ctx->total_items - ctx->items_per_page;
+                if (ctx->total_items > ctx->items_per_page) ctx->scroll_offset = ctx->total_items - ctx->items_per_page;
             } else {
                 ctx->selected_item--;
                 if (ctx->selected_item < ctx->scroll_offset) {
