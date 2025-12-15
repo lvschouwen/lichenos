@@ -7,6 +7,7 @@
 #include <badgevms/compositor.h>
 #include <badgevms/event.h>
 #include <badgevms/keyboard.h>
+#include <badgevms/ota.h>
 #include <string.h>
 
 #define SCREEN_WIDTH  720
@@ -155,7 +156,14 @@ static void draw_about_dialog(Launcher_Context *ctx) {
 
     int content_y = dialog_y + title_h + 30;
     draw_text_centered(ctx, dialog_x, content_y, dialog_w, "BadgeVMS", CDE_TEXT_COLOR);
-    draw_text_centered(ctx, dialog_x, content_y + 30, dialog_w, "Version 1.0", CDE_TEXT_COLOR);
+
+    char *ota_version;
+    ota_get_running_version(&ota_version);
+
+    char version_text[64];
+    snprintf(version_text, sizeof(version_text), "Version %s", ota_version);
+    draw_text_centered(ctx, dialog_x, content_y + 30, dialog_w, version_text, CDE_TEXT_COLOR);
+
     draw_text_centered(
         ctx,
         dialog_x,
@@ -165,7 +173,12 @@ static void draw_about_dialog(Launcher_Context *ctx) {
         CDE_INACTIVE_TEXT
     );
 
-    draw_text_centered(ctx, dialog_x, content_y + 120, dialog_w, "Press ENTER or ESC to close", CDE_INACTIVE_TEXT);
+    draw_text_centered(ctx, dialog_x, content_y + 135, dialog_w, "Launcher", CDE_TEXT_COLOR);
+
+    snprintf(version_text, sizeof(version_text), "Version %s", application_get("badgevms_launcher")->version);
+    draw_text_centered(ctx, dialog_x, content_y + 165, dialog_w, version_text, CDE_TEXT_COLOR);
+
+    draw_text_centered(ctx, dialog_x, content_y + 215, dialog_w, "Press ENTER or ESC to close", CDE_INACTIVE_TEXT);
 }
 
 static void draw_launcher_window(Launcher_Context *ctx) {

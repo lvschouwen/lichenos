@@ -783,7 +783,11 @@ static void draw_about_dialog(app_context *ctx) {
 
     int content_y = dialog_y + title_h + 30;
     draw_text_centered(ctx, dialog_x, content_y, dialog_w, "System Settings", CDE_TEXT_COLOR);
-    draw_text_centered(ctx, dialog_x, content_y + 30, dialog_w, "Version 1.0", CDE_TEXT_COLOR);
+
+    char version_text[64];
+    snprintf(version_text, sizeof(version_text), "Version %s", application_get("badgevms_settings")->version);
+    draw_text_centered(ctx, dialog_x, content_y + 30, dialog_w, version_text, CDE_TEXT_COLOR);
+
     draw_text_centered(ctx, dialog_x, content_y + 60, dialog_w, "BadgeVMS system settings", CDE_INACTIVE_TEXT);
 
     draw_text_centered(ctx, dialog_x, content_y + 120, dialog_w, "Press ENTER or ESC to close", CDE_INACTIVE_TEXT);
