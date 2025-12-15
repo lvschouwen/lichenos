@@ -746,6 +746,9 @@ static void configure_c6_firmware(app_context *ctx) {
 
     printf("Copying %s -> %s\n", source_path, dest_path);
 
+    // Work around the truncation bug by removing the file first
+    remove(dest_path);
+
     char buffer[1024];
     size_t bytes;
     
