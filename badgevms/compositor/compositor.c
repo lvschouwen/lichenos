@@ -127,6 +127,20 @@ __attribute__((always_inline)) static inline window_size_t window_clamp_size(win
     return ret;
 }
 
+__attribute__((always_inline)) static inline window_coords_t window_center_pos(window_t *window, window_size_t size) {
+    window_coords_t ret;
+
+    if (window->flags & WINDOW_FLAG_FULLSCREEN) {
+        ret.x = 0;
+        ret.y = 0;
+    } else {
+        ret.x = WINDOW_MAX_W/2 - size.w/2;
+        ret.y = WINDOW_MAX_H/2 - size.h/2;
+    }
+
+    return ret;
+}
+
 __attribute__((always_inline)) static inline window_coords_t
     window_clamp_position(window_t *window, window_coords_t position) {
     window_coords_t ret;
@@ -906,10 +920,13 @@ window_t *window_create(char const *title, window_size_t size, window_flag_t fla
         goto error;
     }
 
+    window_coords_t coords;
+
     window->flags  = flags;
-    window->rect.x = 0;
-    window->rect.y = 0;
     size           = window_clamp_size(window, size);
+    coords         = window_center_pos(window, size);
+    window->rect.x = coords.x;
+    window->rect.y = coords.y;
     window->rect.w = size.w;
     window->rect.h = size.h;
 
