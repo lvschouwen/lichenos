@@ -2,7 +2,7 @@
     "unique_identifier": "mpy",
     "name": "MicroPython REPL",
     "author": "jnms & Peetz0r",
-    "version": "1.25-why-1.4.0-dev",
+    "version": "1.27-why-1.4.0-dev",
     "interpreter": "",
     "metadata_file": "",
     "binary_path": "mpy.elf",
