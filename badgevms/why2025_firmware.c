@@ -121,7 +121,8 @@ void handle_c6_config() {
             return;
         }
 
-        const char *driver_name = c6_firmware_drivers.u.arr.elem[i].u.s;
+        char *driver_name = malloc(sizeof(c6_firmware_drivers.u.arr.elem[i].u.s));
+        strcpy(driver_name, c6_firmware_drivers.u.arr.elem[i].u.s);
 
         ESP_LOGW(TAG, "C6 config asked us to load driver %s", driver_name);
 
