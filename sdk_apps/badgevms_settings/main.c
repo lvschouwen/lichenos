@@ -711,7 +711,7 @@ static void draw_c6_settings(app_context *ctx) {
 
 static void draw_c6_confirmation_dialog(app_context *ctx) {
     int dialog_w = 700;
-    int dialog_h = 320;
+    int dialog_h = 380;
     int dialog_x = (SCREEN_WIDTH - dialog_w) / 2;
     int dialog_y = (SCREEN_HEIGHT - dialog_h) / 2;
 
@@ -727,14 +727,13 @@ static void draw_c6_confirmation_dialog(app_context *ctx) {
     int content_y = dialog_y + title_h + 30;
     draw_text_centered(ctx, dialog_x, content_y, dialog_w, "You are about to flash the following to your ESP32-C6:", CDE_TEXT_COLOR);
     draw_text_centered_bold(ctx, dialog_x, content_y + 30, dialog_w, ctx->c6_firmwares[ctx->c6_firmware_selected].name, CDE_SELECTED_TEXT);
-    draw_text_centered(ctx, dialog_x, content_y + 60, dialog_w, "Make sure you have a suitable antenna connected before", CDE_TEXT_COLOR);
-    draw_text_centered(ctx, dialog_x, content_y + 90, dialog_w, "using any LoRa-enabled firmware such as MeshCore.", CDE_TEXT_COLOR);
+    draw_text_centered(ctx, dialog_x, content_y + 90, dialog_w, "Make sure you have a suitable antenna connected before", CDE_TEXT_COLOR);
+    draw_text_centered(ctx, dialog_x, content_y + 120, dialog_w, "using any LoRa-enabled firmware such as MeshCore.", CDE_TEXT_COLOR);
 
-    draw_text_centered_bold(ctx, dialog_x, content_y + 150, dialog_w, "Your badge will restart immediately! This is normal.", CDE_TEXT_COLOR);
-    //~ draw_text_centered_bold(ctx, dialog_x, content_y + 150, dialog_w, "You will have to reset your badge yourself with", CDE_TEXT_COLOR);
-    //~ draw_text_centered_bold(ctx, dialog_x, content_y + 180, dialog_w, "the tiny button on the right side of the badge", CDE_TEXT_COLOR);
+    draw_text_centered_bold(ctx, dialog_x, content_y + 180, dialog_w, "Your badge will restart immediately!", CDE_TEXT_COLOR);
+    draw_text_centered(ctx, dialog_x, content_y + 210, dialog_w, "This should take around 30 seconds.", CDE_TEXT_COLOR);
     
-    draw_text_centered(ctx, dialog_x, content_y + 210, dialog_w, "Press ESC to cancel or ENTER to restart and flash", CDE_INACTIVE_TEXT);
+    draw_text_centered(ctx, dialog_x, content_y + 270, dialog_w, "Press ESC to cancel or ENTER to restart and flash", CDE_INACTIVE_TEXT);
 }
 
 static void configure_c6_firmware(app_context *ctx) {
