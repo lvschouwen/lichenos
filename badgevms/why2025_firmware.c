@@ -54,6 +54,9 @@
 #include "thirdparty/tomlc17.h"
 #include "why_io.h"
 
+#include "bootscreen.h"
+#include "esp_cache.h"
+
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
@@ -81,6 +84,34 @@ void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info) {
     }
 
     __real_esp_panic_handler(info);
+}
+
+void render_bootscreen(char const *lcd_device_name) {
+    ESP_LOGI(TAG, "Loading bootscreen");
+
+    lcd_device_t *lcd_device;
+    lcd_device = (lcd_device_t *)device_get(lcd_device_name);
+
+    static uint16_t *fb;
+    lcd_device->_getfb(lcd_device, 0, (void *)&fb);
+
+    ESP_LOGI(TAG, "Bootscreen is %d bytes", sizeof(bootscreen));
+
+    esp_cache_msync(fb, FRAMEBUFFER_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+
+    uint32_t fb_cursor = 0;
+    uint32_t bs_cursor = 0;
+    while(fb_cursor < FRAMEBUFFER_MAX_W * FRAMEBUFFER_MAX_H) {
+        uint8_t num = bootscreen[bs_cursor];
+        for(uint8_t i = 0; i <= num; i++) {
+            fb[fb_cursor+i] = bootscreen[bs_cursor+1] | bootscreen[bs_cursor+2] << 8;
+        }
+        fb_cursor += num+1;
+        bs_cursor += 3;
+    }
+
+    esp_cache_msync(fb, FRAMEBUFFER_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+
 }
 
 void handle_c6_config() {
@@ -175,6 +206,13 @@ int app_main(void) {
 
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+    if (!device_register("PANEL0", st7703_create())) {
+        ESP_LOGE(TAG, "Failed to initialize PANEL0 driver");
+        invalidate_ota_partition();
+    }
+
+    render_bootscreen("PANEL0");
+
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -203,11 +241,6 @@ int app_main(void) {
 
     if (!device_register("SOCKET0", socket_create())) {
         ESP_LOGE(TAG, "Failed to initialize SOCKET0 driver");
-        invalidate_ota_partition();
-    }
-
-    if (!device_register("PANEL0", st7703_create())) {
-        ESP_LOGE(TAG, "Failed to initialize PANEL0 driver");
         invalidate_ota_partition();
     }
 
