@@ -9,7 +9,7 @@ d = img.transpose(PIL.Image.Transpose.ROTATE_90).getdata()
 cursor = 0
 chunk = 0
 
-print("unsigned char bootscreen[] = {")
+print("unsigned char const bootscreen[] = {")
 
 while cursor < len(d):
   identical_pixels = 0  
