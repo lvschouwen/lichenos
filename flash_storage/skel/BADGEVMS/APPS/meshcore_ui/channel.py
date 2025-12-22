@@ -17,6 +17,6 @@ class Channel:
     text = text[:140]
     data = struct.pack(f"<BBI{len(text)}s", TXT_TYPE_PLAIN, self.index, 0, text)
     CMD.send(CMD_SEND_CHANNEL_TXT_MSG, data)
-    self.messages.append(Message(text = text))
+    self.messages.append(SelfMessage(text))
 
 builtins.Channel = Channel

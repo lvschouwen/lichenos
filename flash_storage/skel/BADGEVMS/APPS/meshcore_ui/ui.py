@@ -23,10 +23,8 @@ class UI:
   # TODO: proper colorscheme/theme support
   black = 0x0000
   white = 0xffff
-
-  # for visual debugging purposes
-  # ~ black = 0x528a
-  # ~ white = 0xb596
+  light_grey = 0x9492
+  light_blue = 0x7dff
 
   def draw(self):
     fb.fill(self.black)
@@ -94,7 +92,7 @@ class UI:
     line_height = self.pt_sans_M.height() + 4
 
     writer = self.ezFBfont(fb, self.spleen)
-    writer.write(self.titles[ctx.screen], 24, 20, fg=self.colors[ctx.screen], bg=self.black)
+    writer.write(self.titles[ctx.screen], 20 + self.panel_width//2, 20, fg=self.colors[ctx.screen], bg=self.black, halign="center")
 
     scroll_fb = framebuf.FrameBuffer(bytearray(self.panel_width * scroll_height * 2), self.panel_width, scroll_height, framebuf.RGB565)
     writer = self.ezFBfont(scroll_fb, self.pt_sans_M)
@@ -120,7 +118,6 @@ class UI:
   def draw_main(self):
     x = 20 + self.panel_width + 12
 
-
     if ctx.screen == SCREEN_FOO:
       title = "Foo"
     elif ctx.screen == SCREEN_BAR:
@@ -131,7 +128,7 @@ class UI:
       title = ctx.selected[ctx.screen].name
     
     writer = self.ezFBfont(fb, self.spleen)
-    writer.write(title, x + 4, 20, fg=self.white, bg=self.black)
+    writer.write(title, x + self.main_width // 2, 20, fg=self.white, bg=self.black, halign="center")
 
     scroll_height = self.main_height - 36 +6
     line_height = self.pt_sans_M.height() + 4
@@ -145,13 +142,12 @@ class UI:
       msgs = ctx.selected[ctx.screen].messages
       msgs.reverse()
       for i, message in enumerate(msgs):
-        p(message)
-        p(message.sender_timestamp)
-        
-        if message.sender_timestamp > 100000:
-          # ~ time = f"{message.sender_timestamp % (24*3600) // 3600 +1:02}:{message.sender_timestamp % (60*60) // 60:02}:{message.sender_timestamp % 60:02}"
-          time = f"{message.sender_timestamp % (24*3600) // 3600 +1:02}:{message.sender_timestamp % (60*60) // 60:02}"
-          timewriter.write(time,      2, scroll_height - (i+1) * line_height - 10, fg=0x9492, bg=self.black)
+        if type(message) == SelfMessage:
+          writer.write(message.text, self.main_width - 8, scroll_height - (i+1) * line_height - 14, fg=self.light_blue, bg=self.black, halign="right")
+          continue
+
+        time = f"{message.sender_timestamp % (24*3600) // 3600 +1:02}:{message.sender_timestamp % (60*60) // 60:02}"
+        timewriter.write(time,      2, scroll_height - (i+1) * line_height - 10, fg=self.light_grey, bg=self.black)
         writer.write(message.text, 48, scroll_height - (i+1) * line_height - 14, fg=self.white, bg=self.black)
 
     fb.blit(scroll_fb, x, 60)
