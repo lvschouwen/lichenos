@@ -1,7 +1,9 @@
 import builtins
 
 class Contact:
-  
+
+  messages = []
+
   def __init__(self, fields):
     self.public_key    = fields[0]
     self.adv_type      = fields[1]
@@ -15,6 +17,6 @@ class Contact:
     self.lastmod       = fields[9]
 
   def __repr__(self):
-    return f"Contact({self.name})"
+    return f"Contact({self.name}, {len(self.messages)} msgs)"
 
 builtins.Contact = Contact

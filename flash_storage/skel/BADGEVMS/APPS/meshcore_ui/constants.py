@@ -129,7 +129,7 @@ builtins.TXT_TYPE_CLI_DATA            =  1 # a CLI command
 builtins.TXT_TYPE_SIGNED_PLAIN        =  2  # plain text, signed by sender
 
 # from BadgeVMS
-builtins.WINDOW_FLAG_NONE            = 0
+builtins.WINDOW_FLAG_NONE            =       0
 builtins.WINDOW_FLAG_FULLSCREEN      = (1 << 0)  # Only one fullscreen application can run at a tim
 builtins.WINDOW_FLAG_ALWAYS_ON_TOP   = (1 << 1)  # Does not apply to fullscreen apps
 builtins.WINDOW_FLAG_UNDECORATED     = (1 << 2)  # Create a floating window

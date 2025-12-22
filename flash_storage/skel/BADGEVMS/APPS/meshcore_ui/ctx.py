@@ -13,6 +13,9 @@ class ctx:
 
   selected = [None]*6
 
-  screen = SCREEN_PEOPLE
+  screen = SCREEN_CHANNELS
+
+  input_buffer = ""
+  input_buffer_pos = 0
 
 builtins.ctx = ctx()

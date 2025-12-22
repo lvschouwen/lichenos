@@ -1,9 +1,12 @@
 import builtins, framebuf
 
 class UI:
-  ezFBfont = imp("ezFBfont").ezFBfont
-  spleen = imp("ezFBfont_spleen_16x32_full_32")
-  helv = imp("ezFBfont_helvR18_full_29")
+  ezFBfont  = imp("ezFBfont").ezFBfont
+  spleen    = imp("ezFBfont_spleen_16x32_full_32")
+  helvetica = imp("ezFBfont_helvR18_full_29")
+  pt_sans_M = imp("ezFBfont_PTSans_18_latin_28")
+  pt_sans_S = imp("ezFBfont_PTSans_12_latin_19")
+  # ~ courier  = imp("ezFBfont_courR18_full_24")
 
   colors = [0xf800, 0xfbe0, 0xffe0, 0x07e0, 0x001f, 0x881f]
   titles = ["People", "Channels", "Contacts", "Foo", "Bar", "Settings"]
@@ -12,6 +15,12 @@ class UI:
 
   panel_width = 0
   panel_height = 0
+
+  main_width = 0
+  main_height = 0
+
+  input_width = 0
+  input_height = 0
 
   # TODO: proper colorscheme/theme support
   black = 0x0000
@@ -24,16 +33,30 @@ class UI:
   def draw(self):
     fb.fill(self.black)
 
+    self.panel_height = self.win_height - 112
+    self.panel_width = int(self.win_width * 2.25 // 7.5 - 26)
+
     self.draw_buttons()
     self.draw_panel()
+
+    self.input_width = self.win_width - 52 - self.panel_width
+    self.input_height = 42
+
+    self.main_width = self.input_width
+    self.main_height = self.panel_height - self.input_height + 8
+
     self.draw_main()
+    self.draw_input()
 
     # panel outline
     fb.rect(16, 16, self.panel_width + 8, self.panel_height + 8, 0xffff)
 
     # main area outline
     x = 20 + self.panel_width + 8
-    fb.rect(x, 16, self.win_width - 16 - x, self.panel_height + 8, 0xffff)
+    fb.rect(x, 16, self.main_width + 8, self.main_height, 0xffff)
+
+    # input outline
+    fb.rect(x, 16 + self.main_height - 1, self.input_width + 8, self.input_height, 0xffff)
 
     # accent color line
     for y in range(57, 60):
@@ -56,9 +79,6 @@ class UI:
       )
 
   def draw_panel(self):
-    self.panel_height = self.win_height - 112
-    self.panel_width = int(self.win_width * 2.25 // 7.5 - 26)
-
     items = []
     if ctx.screen == SCREEN_PEOPLE:
       items = ctx.people
@@ -73,13 +93,13 @@ class UI:
     ctx.scroll_max[ctx.screen] = len(items) - 1
 
     scroll_height = self.panel_height - 36
-    line_height = self.helv.height() + 4
+    line_height = self.pt_sans_M.height() + 4
 
     writer = self.ezFBfont(fb, self.spleen)
-    writer.write(self.titles[ctx.screen], 20, 20, fg=self.colors[ctx.screen], bg=self.black)
+    writer.write(self.titles[ctx.screen], 24, 20, fg=self.colors[ctx.screen], bg=self.black)
 
     scroll_fb = framebuf.FrameBuffer(bytearray(self.panel_width * scroll_height * 2), self.panel_width, scroll_height, framebuf.RGB565)
-    writer = self.ezFBfont(scroll_fb, self.helv)
+    writer = self.ezFBfont(scroll_fb, self.pt_sans_M)
 
     offset = 0
     if (scroll_height//line_height) > ctx.scroll_max[ctx.screen]:
@@ -91,6 +111,7 @@ class UI:
     for i, item in enumerate(items):
       y = 6 + (line_height * (i-offset))
       if i == ctx.scroll_pos[ctx.screen]:
+        scroll_fb.rect(0, y-2, self.panel_width, line_height+3, self.colors[ctx.screen], True)
         writer.write(item.name, 0, y, fg=self.black, bg=self.colors[ctx.screen])
         ctx.selected[ctx.screen] = item
       else:
@@ -101,8 +122,52 @@ class UI:
   def draw_main(self):
     x = 20 + self.panel_width + 12
 
+
+    if ctx.screen == SCREEN_FOO:
+      title = "Foo"
+    elif ctx.screen == SCREEN_BAR:
+      title = "Bar"
+    elif ctx.screen == SCREEN_SETTINGS:
+      title = "Settings"
+    else:
+      title = ctx.selected[ctx.screen].name
+    
     writer = self.ezFBfont(fb, self.spleen)
-    writer.write(ctx.selected[ctx.screen].name, x, 20, fg=self.white, bg=self.black)
+    writer.write(title, x + 4, 20, fg=self.white, bg=self.black)
+
+    scroll_height = self.main_height - 36 +6
+    line_height = self.pt_sans_M.height() + 4
+
+    scroll_fb = framebuf.FrameBuffer(bytearray(self.main_width * scroll_height * 2), self.main_width, scroll_height, framebuf.RGB565)
+    writer = self.ezFBfont(scroll_fb, self.pt_sans_M)
+    timewriter = self.ezFBfont(scroll_fb, self.pt_sans_S)
+
+    if ctx.screen in [SCREEN_PEOPLE, SCREEN_CHANNELS]:
+      
+      msgs = ctx.selected[ctx.screen].messages
+      msgs.reverse()
+      for i, message in enumerate(msgs):
+        p(message)
+        p(message.sender_timestamp)
+        
+        if message.sender_timestamp > 100000:
+          # ~ time = f"{message.sender_timestamp % (24*3600) // 3600 +1:02}:{message.sender_timestamp % (60*60) // 60:02}:{message.sender_timestamp % 60:02}"
+          time = f"{message.sender_timestamp % (24*3600) // 3600 +1:02}:{message.sender_timestamp % (60*60) // 60:02}"
+          timewriter.write(time,      2, scroll_height - (i+1) * line_height - 10, fg=0x9492, bg=self.black)
+        writer.write(message.text, 48, scroll_height - (i+1) * line_height - 14, fg=self.white, bg=self.black)
+
+    fb.blit(scroll_fb, x, 60)
+
+  def draw_input(self):
+    input_fb = framebuf.FrameBuffer(bytearray(self.input_width * self.input_height * 2), self.input_width, self.input_height, framebuf.RGB565)
+    writer = self.ezFBfont(input_fb, self.pt_sans_M)
+    
+    buf = ctx.input_buffer
+    pos = ctx.input_buffer_pos    
+    writer.write(f"> {buf}"       , 8, 8, fg=self.white, bg=self.black)
+    writer.write(f"> {buf[:pos]}_", 8, 8, fg=self.white, bg=self.black)
+
+    fb.blit(input_fb, 20 + self.panel_width + 10, 16 + self.main_height - 2)
 
 builtins.UI = UI()
   

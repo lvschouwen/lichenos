@@ -52,6 +52,20 @@ class CMD:
           fields = struct.unpack("<B32s16s", data)
           if fields[1][0] != 0:
             ctx.channels.append(Channel(fields))
+        elif code == RESP_CHANNEL_MSG_RECV_V3:
+          fields = struct.unpack(f"<B2sBBBI{length-11}s", data)
+          message = ChannelMessage(fields)
+          p(message)
+          for channel in ctx.channels:
+            if channel.index == message.channel_idx:
+              channel.messages.append(message)
+              if ctx.selected[ctx.screen] == channel:
+                UI.draw()
+              p(channel)
+        elif code == PUSH_MSG_WAITING:
+          CMD.send(CMD_SYNC_NEXT_MESSAGE, b"")
+        elif code == RESP_NO_MORE_MESSAGES:
+          p("No more messages")
         else:
           p(f"Got unknown thing {code} / 0x{code:02x} ({length} bytes):")
           hd(data)
