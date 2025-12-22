@@ -5,7 +5,7 @@
     "version": "0.1",
     "interpreter": "mpy",
     "metadata_file": "",
-    "binary_path": "app.py",
+    "binary_path": "main.py",
     "args": [],
     "source": 1
 }

@@ -15,4 +15,4 @@ restart_on_failure = false
 stack_size = 16384
 run_once = false
 start_delay = 1
-args = ["--heapsize=2M", "APPS:[meshcore_ui]app.py"]
+args = ["--heapsize=2M", "APPS:[meshcore_ui]main.py"]
