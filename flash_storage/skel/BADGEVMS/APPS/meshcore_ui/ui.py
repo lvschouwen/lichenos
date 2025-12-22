@@ -3,10 +3,8 @@ import builtins, framebuf
 class UI:
   ezFBfont  = imp("ezFBfont").ezFBfont
   spleen    = imp("ezFBfont_spleen_16x32_full_32")
-  helvetica = imp("ezFBfont_helvR18_full_29")
   pt_sans_M = imp("ezFBfont_PTSans_18_latin_28")
   pt_sans_S = imp("ezFBfont_PTSans_12_latin_19")
-  # ~ courier  = imp("ezFBfont_courR18_full_24")
 
   colors = [0xf800, 0xfbe0, 0xffe0, 0x07e0, 0x001f, 0x881f]
   titles = ["People", "Channels", "Contacts", "Foo", "Bar", "Settings"]
