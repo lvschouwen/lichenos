@@ -1,51 +1,67 @@
-import sys, os, time, badge_compositor, badge_uart, framebuf
+import builtins, sys, os, time, badge_compositor, badge_uart, framebuf
 
-helpers = __import__("APPS:[meshcore_ui]helpers")
+__import__("APPS:[meshcore_ui]helpers")
 
-# borrowed from https://stackoverflow.com/a/41991139
-all_names = [name for name in dir(helpers) if not name.startswith('_')]
-globals().update({name: getattr(helpers, name) for name in all_names})
+imp("constants")
+imp("ctx")
+imp("contact")
+imp("channel")
+imp("key")
+imp("cmd")
 
-p(f"Python {sys.version}; {sys.implementation._machine}")
-p(f"argv: {sys.argv}")
+def sync():
+  CMD.send(CMD_APP_START, b"\3      why2025-badge")
+  CMD.send(CMD_DEVICE_QUERY, b"\3")
+  CMD.send(CMD_GET_CONTACTS, b"")
+  
+  for i in range(ctx.max_channels):
+    CMD.send(CMD_GET_CHANNEL, bytes([i]))
 
-win = badge_compositor.window("MeshCore UI", 9000, 9000, 1)
-win.framebuffer_create()
+  p(f"contacts: {len(ctx.contacts)}/{ctx.max_contacts}")
+  p(f"channels: {len(ctx.channels)}/{ctx.max_channels}")
 
-win_size = win.size_get()
 
-fb = framebuf.FrameBuffer(win.pixels(), 720, 720, framebuf.RGB565)
+def main():
+  p(f"Python {sys.version}; {sys.implementation._machine}")
+  p(f"argv: {sys.argv}")
 
-uart = badge_uart.UART()
+  builtins.win = badge_compositor.window("MeshCore UI", 9000, 9000, WINDOW_FLAG_FULLSCREEN | WINDOW_FLAG_DOUBLE_BUFFERED)
+  # ~ builtins.win = badge_compositor.window("MeshCore UI", 600, 480, WINDOW_FLAG_DOUBLE_BUFFERED)
+  (win_width, win_height) = win.size_get()
+  win.framebuffer_create()
+  builtins.fb = framebuf.FrameBuffer(win.pixels(), win_width, win_height, framebuf.RGB565)
+  imp("ui")
 
-def draw_buttons():
-  button_width = win_size[0]/7.5
-  button_positions = [0.25, 1.25, 2.25, 4.25, 5.25, 6.25]
-  button_colors = [0xf800, 0xfbe0, 0xffe0, 0x07e0, 0x001f, 0x881f]
-  for i in range(6):
-    fb.rect(
-      int(button_positions[i]*button_width) + 2,
-      win_size[1] - 48,
-      int(button_width) - 4,
-      32,
-      button_colors[i],
-      True
-    )
+  builtins.uart = badge_uart.UART()
+  p(f"Reading and flushing initial UART buffer ({len(uart.read())} bytes)")
 
-draw_buttons()
+  sync()
+  UI.draw()
 
-while True:
-  data = uart.read()
-  if len(data) >0:
-    p(f"got {len(data)} bytes:")
-    hd(data)
+  while True:
+    CMD.recv()
 
-  e = win.event_poll()
-  if e is not None:
-    p(f"Event: {e}")
-    if e.type == Event.KEY_UP and e.scancode == Key.ESC:
-      p("ESC pressed, exiting")
-      sys.exit(0)
-    if e.type == Event.KEY_DOWN:
-      if e.scancode == Key.SQUARE:
-        uart.write(b"<\x02\x00\x07\x01")
+    ev = win.event_poll()
+    if ev is not None:
+      if ev.type == Event.KEY_UP and ev.scancode == Key.ESC:
+        p("ESC pressed, exiting")
+        sys.exit(0)
+      if ev.type == Event.KEY_DOWN:
+        if Key.SQUARE <= ev.scancode <= Key.DIAMOND:
+          ctx.screen = ev.scancode - Key.SQUARE
+          UI.draw()
+        elif ev.mod == Mod.CTRL:
+          if ev.scancode == Key.DOWN:
+            ctx.scroll_pos[ctx.screen] += 1
+            if ctx.scroll_pos[ctx.screen] > ctx.scroll_max[ctx.screen]:
+              ctx.scroll_pos[ctx.screen] = 0
+            UI.draw()
+          elif ev.scancode == Key.UP:
+            ctx.scroll_pos[ctx.screen] -= 1
+            if ctx.scroll_pos[ctx.screen] < 0:
+              ctx.scroll_pos[ctx.screen] = ctx.scroll_max[ctx.screen]
+            UI.draw()
+
+
+if __name__ == "__main__":
+  main()
