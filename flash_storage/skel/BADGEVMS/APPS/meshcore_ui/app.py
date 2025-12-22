@@ -1,10 +1,10 @@
 import builtins, sys, os, time, badge_compositor, badge_uart, framebuf, json
 
-__import__("APPS:[meshcore_ui]helpers")
+# BadgeVMS uses weird paths, and the micropython import
+# mechanism can't deal with it, so we import via __import__()
+# and we abuse builtins everywhere across the entire project
 
-# badge micropython time is broken
-# TODO: in time, fix time
-# ~ builtins.datetime = imp("datetime")
+__import__("APPS:[meshcore_ui]helpers")
 
 imp("constants")
 imp("ctx")
@@ -13,6 +13,10 @@ imp("channel")
 imp("message")
 imp("key")
 imp("cmd")
+
+# badge micropython time is broken
+# TODO: in time, fix time, if you have the time
+#builtins.datetime = imp("datetime")
 
 def sync():
   CMD.send(CMD_APP_START, b"\3      why2025-badge")
