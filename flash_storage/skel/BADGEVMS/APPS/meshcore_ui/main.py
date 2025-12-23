@@ -102,7 +102,7 @@ def main():
             ctx.input_buffer_pos -= 1
             UI.draw()
         elif ev.scancode == Key.RETURN:
-          if type(ctx.selected[ctx.screen]) in [Contact, Channel]:
+          if len(ctx.input_buffer) > 0 and type(ctx.selected[ctx.screen]) in [Contact, Channel]:
             p(f"sending {ctx.input_buffer}")
             ctx.selected[ctx.screen].send(ctx.input_buffer)
             ctx.input_buffer = ""
