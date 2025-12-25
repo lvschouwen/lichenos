@@ -2,8 +2,6 @@ import builtins
 
 class Contact:
 
-  messages = []
-
   def __init__(self, fields):
     self.public_key    = fields[0]
     self.adv_type      = fields[1]
@@ -15,6 +13,7 @@ class Contact:
     self.adv_lat       = fields[7]
     self.adv_lon       = fields[8]
     self.lastmod       = fields[9]
+    self.messages      = []
 
   def __repr__(self):
     return f"Contact({self.name}, {len(self.messages)} msgs)"

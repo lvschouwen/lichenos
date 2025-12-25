@@ -2,12 +2,11 @@ import builtins, struct
 
 class Channel:
 
-  messages = []
-
   def __init__(self, fields):
     self.index    = fields[0]
     self.name     = fields[1].split(b"\0")[0].decode("utf-8")
     self.key      = fields[2]
+    self.messages = []
 
   def __repr__(self):
     return f"Channel({self.name}, {len(self.messages)} msgs)"
