@@ -42,7 +42,9 @@ def main():
   builtins.fb = framebuf.FrameBuffer(win.pixels(), win_width, win_height, framebuf.RGB565)
   imp("ui")
 
+  # TODO: catch exceptions here and show a friendly error message
   builtins.uart = badge_uart.UART()
+
   p(f"Reading and flushing initial UART buffer ({len(uart.read())} bytes)")
 
   sync()

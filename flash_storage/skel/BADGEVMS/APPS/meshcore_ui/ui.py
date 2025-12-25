@@ -130,7 +130,7 @@ class UI:
     writer = self.ezFBfont(fb, self.spleen)
     writer.write(title, x + self.main_width // 2, 20, fg=self.white, bg=self.black, halign="center")
 
-    scroll_height = self.main_height - 36 +6
+    scroll_height = self.main_height - 36
     line_height = self.pt_sans_M.height() + 4
 
     scroll_fb = framebuf.FrameBuffer(bytearray(self.main_width * scroll_height * 2), self.main_width, scroll_height, framebuf.RGB565)
@@ -138,17 +138,19 @@ class UI:
     timewriter = self.ezFBfont(scroll_fb, self.pt_sans_S)
 
     if ctx.screen in [SCREEN_PEOPLE, SCREEN_CHANNELS]:
-      
-      msgs = ctx.selected[ctx.screen].messages
-      msgs.reverse()
+      max_lines = scroll_height // line_height + 1
+      msgs = ctx.selected[ctx.screen].messages[-max_lines:]
+
       for i, message in enumerate(msgs):
+        y = scroll_height - (len(msgs) - i) * line_height - 4
+
         if type(message) == SelfMessage:
-          writer.write(message.text, self.main_width - 8, scroll_height - (i+1) * line_height - 14, fg=self.light_blue, bg=self.black, halign="right")
+          writer.write(message.text, self.main_width - 8, y, fg=self.light_blue, bg=self.black, halign="right")
           continue
 
         time = f"{message.sender_timestamp % (24*3600) // 3600 +1:02}:{message.sender_timestamp % (60*60) // 60:02}"
-        timewriter.write(time,      2, scroll_height - (i+1) * line_height - 10, fg=self.light_grey, bg=self.black)
-        writer.write(message.text, 48, scroll_height - (i+1) * line_height - 14, fg=self.white, bg=self.black)
+        timewriter.write(time,      2, y + 4, fg=self.light_grey, bg=self.black)
+        writer.write(message.text, 48, y,     fg=self.white, bg=self.black)
 
     fb.blit(scroll_fb, x, 60)
 
