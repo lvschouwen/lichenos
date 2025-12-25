@@ -35,9 +35,7 @@ class CMD:
         elif code == RESP_CONTACTS_START:
           fields = struct.unpack("<I", data)
           p(f"Expecting {fields[0]} contacts...")
-          for i in range(fields[0]+1):
-            CMD.recv()
-          p("Done with contacts")
+          CMD.recv()
         elif code == RESP_CONTACT:
           fields = struct.unpack("<32sBBb64s32sIiiI", data)
           contact = Contact(fields)
@@ -45,6 +43,7 @@ class CMD:
             ctx.people.append(Contact(fields))
           else:
             ctx.contacts.append(Contact(fields))
+          CMD.recv()
         elif code == RESP_END_OF_CONTACTS:
           fields = struct.unpack("<I", data)
           p(f"Contacts lastmod: {fields[0]}")
