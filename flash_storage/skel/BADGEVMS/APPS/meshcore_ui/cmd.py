@@ -54,13 +54,12 @@ class CMD:
         elif code == RESP_CHANNEL_MSG_RECV_V3:
           fields = struct.unpack(f"<B2sBBBI{length-11}s", data)
           message = ChannelMessage(fields)
-          p(message)
           for channel in ctx.channels:
             if channel.index == message.channel_idx:
               channel.messages.append(message)
               if ctx.selected[ctx.screen] == channel:
                 UI.draw()
-              p(channel)
+          CMD.send(CMD_SYNC_NEXT_MESSAGE, b"")
         elif code == PUSH_MSG_WAITING:
           CMD.send(CMD_SYNC_NEXT_MESSAGE, b"")
         elif code == RESP_NO_MORE_MESSAGES:
