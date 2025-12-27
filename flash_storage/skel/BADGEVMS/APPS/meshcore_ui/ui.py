@@ -199,14 +199,15 @@ class UI:
     line_height = self.pt_sans_M.height()
 
     width = 400
-    height = line_height * 9
+    height = line_height * 10
 
     fb.rect((self.win_width - width)//2, (self.win_height - height)//2, width, height, self.error_bg, True)
-    writer.write("FATAL ERROR!",                  self.win_width//2, self.win_height//2 + line_height * -4)
-    writer.write("Could not load UART0",          self.win_width//2, self.win_height//2 + line_height * -2)
-    writer.write("You should reflash the C6",     self.win_width//2, self.win_height//2 + line_height *  0)
-    writer.write("in the BadgeVMS settings app",  self.win_width//2, self.win_height//2 + line_height *  1)
-    writer.write("Press ESC to exit",             self.win_width//2, self.win_height//2 + line_height *  3)
+    writer.write("FATAL ERROR!",                     self.win_width//2, self.win_height//2 + line_height * -4)
+    writer.write("Could not load device 'UART0'.",   self.win_width//2, self.win_height//2 + line_height * -2)
+    writer.write("You should reflash the ESP32-C6",  self.win_width//2, self.win_height//2 + line_height *  0)
+    writer.write("to 'MeshCore (Internal UI)'",      self.win_width//2, self.win_height//2 + line_height *  1)
+    writer.write("in the BadgeVMS settings app.",    self.win_width//2, self.win_height//2 + line_height *  2)
+    writer.write("Press ESC to exit",                self.win_width//2, self.win_height//2 + line_height *  4)
 
     win.window_present(False)
 
