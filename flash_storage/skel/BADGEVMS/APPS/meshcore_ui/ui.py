@@ -1,4 +1,4 @@
-import builtins, framebuf
+import builtins, framebuf, gc
 
 class UI:
   ezFBfont  = imp("ezFBfont").ezFBfont
@@ -94,6 +94,7 @@ class UI:
     writer = self.ezFBfont(fb, self.spleen)
     writer.write(self.titles[ctx.screen], 20 + self.panel_width//2, 20, fg=self.colors[ctx.screen], bg=self.black, halign="center")
 
+    gc.collect() # explicitly make space for the FrameBuffer, otherwise it sometimes fails
     scroll_fb = framebuf.FrameBuffer(bytearray(self.panel_width * scroll_height * 2), self.panel_width, scroll_height, framebuf.RGB565)
     writer = self.ezFBfont(scroll_fb, self.pt_sans_M)
 
@@ -133,6 +134,7 @@ class UI:
     scroll_height = self.main_height - 36
     line_height = self.pt_sans_M.height() + 4
 
+    gc.collect() # explicitly make space for the FrameBuffer, otherwise it sometimes fails
     scroll_fb = framebuf.FrameBuffer(bytearray(self.main_width * scroll_height * 2), self.main_width, scroll_height, framebuf.RGB565)
     writer = self.ezFBfont(scroll_fb, self.pt_sans_M)
     timewriter = self.ezFBfont(scroll_fb, self.pt_sans_S)
@@ -155,6 +157,7 @@ class UI:
     fb.blit(scroll_fb, x, 60)
 
   def draw_input(self):
+    gc.collect() # explicitly make space for the FrameBuffer, otherwise it sometimes fails
     input_fb = framebuf.FrameBuffer(bytearray(self.input_width * self.input_height * 2), self.input_width, self.input_height, framebuf.RGB565)
     writer = self.ezFBfont(input_fb, self.pt_sans_M)
     
