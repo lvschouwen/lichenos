@@ -1,30 +1,41 @@
 import builtins, framebuf, gc, time
 
 class UI:
-  ezFBfont  = imp("ezFBfont").ezFBfont
-  spleen    = imp("ezFBfont_spleen_16x32_full_32")
-  pt_sans_M = imp("ezFBfont_PTSans_18_latin_28")
-  pt_sans_S = imp("ezFBfont_PTSans_12_latin_19")
+  def __init__(self):
+    self.colors = [0xf800, 0xfbe0, 0xffe0, 0x07e0, 0x001f, 0x881f]
+    self.titles = ["People", "Channels", "Contacts", "Foo", "Bar", "Settings"]
 
-  colors = [0xf800, 0xfbe0, 0xffe0, 0x07e0, 0x001f, 0x881f]
-  titles = ["People", "Channels", "Contacts", "Foo", "Bar", "Settings"]
+    (self.win_width, self.win_height) = win.size_get()
 
-  (win_width, win_height) = win.size_get()
+    self.panel_width = 0
+    self.panel_height = 0
 
-  panel_width = 0
-  panel_height = 0
+    self.main_width = 0
+    self.main_height = 0
 
-  main_width = 0
-  main_height = 0
+    self.input_width = 0
+    self.input_height = 0
 
-  input_width = 0
-  input_height = 0
+    # TODO: proper colorscheme/theme support
+    self.black        = 0x0000
+    self.white        = 0xffff
+    self.timestamp_fg = 0x9492
+    self.selfmsg_fg   = 0x7dff
+    self.error_fg     = 0xffe0
+    self.error_bg     = 0xf800
+    self.loading_fg   = 0xffe0
+    self.loading_bg   = 0x0400
 
-  # TODO: proper colorscheme/theme support
-  black = 0x0000
-  white = 0xffff
-  light_grey = 0x9492
-  light_blue = 0x7dff
+    self.ezFBfont  = imp("ezFBfont").ezFBfont
+    self.spleen    = imp("ezFBfont_spleen_16x32_full_32")
+
+    # show loading screen after loading first font
+    # before loading other fonts
+    self.loading_screen()
+
+    self.pt_sans_M = imp("ezFBfont_PTSans_18_latin_28")
+    self.pt_sans_S = imp("ezFBfont_PTSans_12_latin_19")
+
 
   def draw(self):
     draw_start = time.time_ns()
@@ -159,11 +170,11 @@ class UI:
         y = scroll_height - (len(msgs) - i) * line_height - 4
 
         if type(message) == SelfMessage:
-          writer.write(message.text, self.main_width - 8, y, fg=self.light_blue, bg=self.black, halign="right")
+          writer.write(message.text, self.main_width - 8, y, fg=self.selfmsg_fg, bg=self.black, halign="right")
           continue
 
         time = f"{message.sender_timestamp % (24*3600) // 3600 +1:02}:{message.sender_timestamp % (60*60) // 60:02}"
-        timewriter.write(time,      2, y + 4, fg=self.light_grey, bg=self.black)
+        timewriter.write(time,      2, y + 4, fg=self.timestamp_fg, bg=self.black)
         writer.write(message.text, 48, y,     fg=self.white, bg=self.black)
 
     fb.blit(scroll_fb, x, 60)
@@ -184,13 +195,13 @@ class UI:
   def error_no_uart(self):
     fb.fill(self.black)
 
-    writer = self.ezFBfont(fb, self.pt_sans_M, fg=0xffe0, bg=0xf800, halign="center", valign="center")
+    writer = self.ezFBfont(fb, self.pt_sans_M, fg=self.error_fg, bg=self.error_bg, halign="center", valign="center")
     line_height = self.pt_sans_M.height()
 
     width = 400
     height = line_height * 9
 
-    fb.rect((self.win_width - width)//2, (self.win_height - height)//2, width, height, 0xf800, True)
+    fb.rect((self.win_width - width)//2, (self.win_height - height)//2, width, height, self.error_bg, True)
     writer.write("FATAL ERROR!",                  self.win_width//2, self.win_height//2 + line_height * -4)
     writer.write("Could not load UART0",          self.win_width//2, self.win_height//2 + line_height * -2)
     writer.write("You should reflash the C6",     self.win_width//2, self.win_height//2 + line_height *  0)
@@ -199,6 +210,17 @@ class UI:
 
     win.window_present(False)
 
+  def loading_screen(self):
+    fb.fill(self.black)
+
+    writer = self.ezFBfont(fb, self.spleen, fg=self.loading_fg, bg=self.loading_bg, halign="center", valign="center")
+
+    width = 360
+    height = 180
+
+    fb.rect((self.win_width - width)//2, (self.win_height - height)//2, width, height, self.loading_bg, True)
+    writer.write("Loading...", self.win_width//2, self.win_height//2)
+
+    win.window_present(False)
 
 builtins.UI = UI()
-  
