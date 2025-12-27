@@ -1,4 +1,4 @@
-import builtins, framebuf, gc
+import builtins, framebuf, gc, time
 
 class UI:
   ezFBfont  = imp("ezFBfont").ezFBfont
@@ -27,6 +27,7 @@ class UI:
   light_blue = 0x7dff
 
   def draw(self):
+    draw_start = time.time_ns()
     fb.fill(self.black)
 
     self.panel_height = self.win_height - 112
@@ -59,6 +60,8 @@ class UI:
       fb.hline(0, y, self.win_width, self.colors[ctx.screen])
 
     win.window_present(False)
+    draw_end = time.time_ns()
+    p(f"Drew UI in {(draw_end - draw_start)//1e6} ms")
 
 
   def draw_buttons(self):
