@@ -1,6 +1,6 @@
 import builtins, sys, os, time, badge_compositor, badge_uart, framebuf, json
 
-# BadgeVMS uses weird paths, and the micropython import
+# BadgeVMS uses weird paths without "/", and the micropython import
 # mechanism can't deal with it, so we import via __import__()
 # and we abuse builtins everywhere across the entire project
 
@@ -41,12 +41,13 @@ def main():
   win.framebuffer_create()
   builtins.fb = framebuf.FrameBuffer(win.pixels(), win_width, win_height, framebuf.RGB565)
   imp("ui")
-
+  
   # TODO: catch exceptions here and show a friendly error message
   builtins.uart = badge_uart.UART()
 
   p(f"Reading and flushing initial UART buffer ({len(uart.read())} bytes)")
 
+  # TODO: show some sort of loading screen during initial sync
   sync()
   UI.draw()
 
