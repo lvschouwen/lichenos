@@ -59,6 +59,15 @@ class UI:
     for y in range(57, 60):
       fb.hline(0, y, self.win_width, self.colors[ctx.screen])
 
+    # unfinished software warning
+    writer = self.ezFBfont(fb, self.pt_sans_M, fg=0xffe0, bg=0xf800, halign="right")
+    line_height = self.pt_sans_M.height()
+
+    fb.rect(self.win_width - 200, 0, 200, 4 + line_height * 3, 0xf800, True)
+    writer.write("Very unfinished",  self.win_width-4, 4+line_height*0)
+    writer.write("software, see",    self.win_width-4, 4+line_height*1)
+    writer.write("peetz0r.nl/badge", self.win_width-4, 4+line_height*2)
+
     win.window_present(False)
     draw_end = time.time_ns()
     p(f"Drew UI in {(draw_end - draw_start)//1e6} ms")
