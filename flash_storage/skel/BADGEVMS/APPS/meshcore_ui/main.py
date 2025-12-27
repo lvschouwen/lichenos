@@ -42,8 +42,17 @@ def main():
   builtins.fb = framebuf.FrameBuffer(win.pixels(), win_width, win_height, framebuf.RGB565)
   imp("ui")
   
-  # TODO: catch exceptions here and show a friendly error message
-  builtins.uart = badge_uart.UART()
+  p("trying UART")
+  try:
+    builtins.uart = badge_uart.UART()
+  except Exception as ex:
+    p("drawing error dialog")
+    UI.error_no_uart()
+    while True:
+      ev = win.event_poll()
+      if ev is not None and ev.type == Event.KEY_UP and ev.scancode == Key.ESC:
+        p("ESC pressed, exiting")
+        sys.exit(0)
 
   p(f"Reading and flushing initial UART buffer ({len(uart.read())} bytes)")
 

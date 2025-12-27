@@ -180,5 +180,25 @@ class UI:
 
     fb.blit(input_fb, 20 + self.panel_width + 10, 16 + self.main_height - 2)
 
+
+  def error_no_uart(self):
+    fb.fill(self.black)
+
+    writer = self.ezFBfont(fb, self.pt_sans_M, fg=0xffe0, bg=0xf800, halign="center", valign="center")
+    line_height = self.pt_sans_M.height()
+
+    width = 400
+    height = line_height * 9
+
+    fb.rect((self.win_width - width)//2, (self.win_height - height)//2, width, height, 0xf800, True)
+    writer.write("FATAL ERROR!",                  self.win_width//2, self.win_height//2 + line_height * -4)
+    writer.write("Could not load UART0",          self.win_width//2, self.win_height//2 + line_height * -2)
+    writer.write("You should reflash the C6",     self.win_width//2, self.win_height//2 + line_height *  0)
+    writer.write("in the BadgeVMS settings app",  self.win_width//2, self.win_height//2 + line_height *  1)
+    writer.write("Press ESC to exit",             self.win_width//2, self.win_height//2 + line_height *  3)
+
+    win.window_present(False)
+
+
 builtins.UI = UI()
   
