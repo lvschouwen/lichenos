@@ -2,7 +2,7 @@
     "unique_identifier": "meshcore_ble",
     "name": "MeshCore (Bluetooth Low Energy)",
     "author": "the MeshCore team",
-    "version": "1.15.0",
+    "version": "1.16.0",
     "interpreter": "",
     "metadata_file": "",
     "binary_path": "",
