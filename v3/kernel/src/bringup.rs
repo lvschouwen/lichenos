@@ -194,13 +194,20 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     }
     timer(&mut t);
     fault(&mut t);
+    // #622: the APM UM bits sealed and the CORE_GPIO rule checked before any U code runs; fail closed.
+    if !crate::bringup_apm::boot(&mut t) {
+        finish(t)
+    }
     user(&mut t);
     crate::bringup_u::run_rows(&mut t);
     crate::bringup_pmp::run(&mut t);
-    crate::bringup_core1::run(&mut t);
+    let core1 = crate::bringup_core1::run(&mut t);
     // Core-local U rows go last: a hang there must not hide the rows before them.
     crate::bringup_u::core_local_rows(&mut t);
     crate::bringup_psram::run(&mut t);
+    crate::bringup_apm::core0(&mut t);
+    // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).
+    crate::bringup_core1::park(&mut t, core1);
     // The isolation harness (#613) takes the hart over for good (its own trap vector) and ends the run in `finish`.
     crate::bringup_iso::run(t)
 }

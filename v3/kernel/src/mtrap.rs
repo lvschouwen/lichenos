@@ -61,6 +61,10 @@ struct State {
     user_deadline: Option<u64>,
     /// Set by `expect_fault`: the next exception at this pc is recorded and skipped instead of ending the run.
     expect_pc: Option<u32>,
+    /// Bytes after `expect_pc` where a late (imprecise) bus fault of the load at `expect_pc` may land; resumed there
+    /// (#622). Only a load-access fault with mtval = `expect_addr` counts (review-622 A6).
+    expect_span: u32,
+    expect_addr: u32,
     caught: Option<Caught>,
     stray: u32,
 }
@@ -69,7 +73,16 @@ struct State {
 /// MIE clear (see the module invariant). The tick, U run and fault state are per core like the CLINT compare, the
 /// CLIC and mscratch they go with.
 static STATE: [Global<State>; 2] = [const {
-    Global::new(State { tick: None, user: None, user_deadline: None, expect_pc: None, caught: None, stray: 0 })
+    Global::new(State {
+        tick: None,
+        user: None,
+        user_deadline: None,
+        expect_pc: None,
+        expect_span: 0,
+        expect_addr: 0,
+        caught: None,
+        stray: 0,
+    })
 }; 2];
 
 /// This hart's State.
@@ -144,14 +157,22 @@ pub fn stray_irqs() -> u32 {
 
 /// The next exception at `pc` is dumped, recorded and skipped (pc += 4) instead of ending the run.
 pub fn expect_fault(pc: u32) {
+    expect_fault_span(pc, 0, 0)
+}
+/// `expect_fault`, also accepting a load-access fault at `addr` anywhere in the `span` bytes after `pc` (an M load of
+/// a clock-gated block faults a few instructions late on the P4, #622): there the run resumes at the faulting pc.
+pub fn expect_fault_span(pc: u32, span: u32, addr: u32) {
     with(|s| {
         s.expect_pc = Some(pc);
+        s.expect_span = span;
+        s.expect_addr = addr;
         s.caught = None;
     });
 }
 pub fn take_caught() -> Option<Caught> {
     with(|s| {
         s.expect_pc = None;
+        s.expect_span = 0;
         s.caught.take()
     })
 }
@@ -221,6 +242,9 @@ extern "C" {
     fn run_user(entry: usize, sp: usize, a0: usize, a1: usize);
 }
 
+/// mcause code of a load access fault (the late M bus error `expect_fault_span` accepts).
+const LOAD_ACCESS_FAULT: u16 = 5;
+
 /// Watchdog tick period for U runs that have no tick of their own.
 const WATCHDOG_US: u64 = 10_000;
 /// Any U run ends at the first tick after this long (review L-b): a spinning stub cannot keep the hart. The longest
@@ -234,7 +258,9 @@ pub fn run_u(entry: usize, sp: usize, a0: usize, a1: usize) -> URun {
 
 /// `run_u` with its own run limit in microseconds (the bench rows that prove the limit use a short one).
 pub fn run_u_limit(entry: usize, sp: usize, a0: usize, a1: usize, limit_us: u64) -> URun {
-    // U never runs without the fixed window entry (a U window load would hang, #646) ...
+    // U never runs without the boot lockdown (review-622 A8), nor without the fixed window entry (a U window load
+    // would hang, #646) ...
+    crate::csr::require_sealed();
     if !crate::pmp::view_loaded() {
         platform::enter_fatal();
         kprintln!("KERNEL: run_u without a safe PMP view (#646): halting");
@@ -340,11 +366,14 @@ extern "C" fn m_trap(frame: *mut Frame) -> usize {
         return from_user(s, unsafe { &mut *frame }, mcause, c);
     }
     let epc = hw::trap::mepc();
-    if s.expect_pc == Some(epc) {
+    let late_ok = c.code == LOAD_ACCESS_FAULT && hw::trap::mtval() == s.expect_addr;
+    if s.expect_pc.is_some_and(|pc| epc == pc || (late_ok && epc.wrapping_sub(pc) <= s.expect_span)) {
         dump("MFAULT", mcause, c);
         s.caught = Some(Caught { cause: mcause, epc, tval: hw::trap::mtval() });
+        let late = s.expect_pc != Some(epc);
         s.expect_pc = None;
-        set_mepc(epc + 4);
+        s.expect_span = 0;
+        set_mepc(if late { epc } else { epc + 4 });
         return 0;
     }
     platform::enter_fatal();

@@ -5,11 +5,14 @@
 //! edits this list.
 #![no_std]
 
+// #622: the UM allow bits of the peripheral permission blocks, and the DMA buffer policy.
+pub mod apm;
 // The stage's LP_STORE13 jump counter, confirmed by the kernel (#615, #665).
 pub mod backstop;
 pub mod c6;
 pub mod cache;
 pub mod clock;
+pub mod dma;
 // The kernel's flash writer (#665): bootstate A/B only.
 pub mod flash;
 pub mod gpio;

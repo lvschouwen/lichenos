@@ -34,6 +34,10 @@ use lichen_kcore::handles;
 // on_boot; confirm_good is #659 phase 2's.
 #[cfg(feature = "esp32p4")]
 mod bootstate;
+// The kernel's one DMA map (#622): no prod driver uses DMA yet, the check rows test it.
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+mod dma;
 #[cfg(feature = "esp32p4")]
 mod forward;
 // prod brings PSRAM up but loads no app there yet: the allocator's API (alloc, grant, load_code, release_owner) is
@@ -56,6 +60,10 @@ mod prod;
 // path (mtrap), process stages and bench operations. Never in prod.
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_apm;
+#[cfg(feature = "probe-622")]
+mod bringup_apm_probe;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_apps;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

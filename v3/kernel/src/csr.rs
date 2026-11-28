@@ -50,8 +50,20 @@ pub fn set_mtvec(v: usize) {
     // both 256-byte aligned) with the platform's mode bits (direct on qemu-virt, CLIC on the P4).
     unsafe { core::arch::asm!("csrw mtvec, {0}", in(reg) v, options(nomem, nostack)) };
 }
-/// Prepare mstatus so mret lands in U-mode: MPP = 0 (U), MPIE = 1.
+/// Halt unless the boot lockdown held (#622, review-622 A8): every way into U goes through here, whatever order the
+/// boot ran in. Nothing to check on qemu-virt, which has no APM.
+pub fn require_sealed() {
+    #[cfg(feature = "esp32p4")]
+    if !crate::platform::hw::apm::u_entry_allowed() {
+        crate::platform::enter_fatal();
+        crate::kprintln!("KERNEL: U entry before the APM lockdown held (#622): halting");
+        crate::platform::exit(4);
+    }
+}
+
+/// Prepare mstatus so mret lands in U-mode: MPP = 0 (U), MPIE = 1. Refuses before the boot lockdown.
 pub fn mstatus_return_to_user() {
+    require_sealed();
     // SAFETY: only the MPP and MPIE fields change; they affect the next mret, which the kernel issues on purpose.
     unsafe {
         core::arch::asm!("csrc mstatus, {0}", in(reg) 0x1800usize, options(nomem, nostack));

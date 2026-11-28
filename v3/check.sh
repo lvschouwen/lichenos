@@ -16,6 +16,8 @@ cargo fmt --all -- --check
 
 step "host tests (kcore, abi; proptest; platform register maths)"
 cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-platform-esp32p4 --target $HOST
+# The probe-only platform code (psram::dma, the #622 probe clocks) has host tests too.
+cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST
 
 # Optional (#619, review L-f): the SPSC mailbox under miri's data race detector and weak-memory emulation. Needs the
 # nightly toolchain with the miri component; without it the step is skipped with a note, never a failure.
@@ -33,6 +35,8 @@ step "release build: qemu-virt (apps first, then the kernel)"
 ./build.sh qemu-virt
 step "release build: esp32p4, both profiles (#659: prod kernel.bin, check kernel-check.bin; RAM-only)"
 ./build.sh esp32p4
+step "release build: esp32p4 probe-622 (the #622 APM probe bench image)"
+./build.sh esp32p4 probe-622
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -47,8 +51,8 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-kcore -p lichen-abi --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p lichen-platform-esp32p4 --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-platform-esp32p4 --all-targets --target $HOST -- -D warnings
-"${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments --target $TARGET -- -D warnings
-"${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p lichen-probe-psram --target $TARGET -- -D warnings
 for app in heartbeat attacker; do
   LICHEN_APP_LD=$PWD/target/lichen/qemu-virt/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
@@ -59,7 +63,7 @@ done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (+ perf, the bench image; without, the plain configuration).
-for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf; do
+for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check,perf,probe-622; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -97,6 +101,22 @@ if [ -n "$leak" ]; then
 fi
 echo "prod: no check-only marker (the check image has all 9)"
 
+step "probe-622 stays out of prod and the check image (review-622 A1)"
+# Symbol lists in variables, not pipes: grep -q closing a pipe early fails it under pipefail.
+probe_syms='allow_user_all_but|probe_view|with_bus_clock|bringup_apm_probe|apm_mload|PROBE_OPEN|reseal'
+probe_nm=$("$NM" -C target/lichen/esp32p4/kernel-probe-622.elf)
+if ! grep -Eq "$probe_syms" <<<"$probe_nm"; then
+  echo "guard self-test failed: the probe-622 image has none of the probe symbols" >&2
+  exit 1
+fi
+for k in kernel kernel-check; do
+  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if grep -E "$probe_syms" <<<"$k_nm"; then
+    echo "probe-622 symbols in $k.elf" >&2
+    exit 1
+  fi
+done
+
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
 PROD_LOAD_LIMIT=153600
@@ -107,6 +127,7 @@ for k in kernel kernel-check; do
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
 done
+python3 -I tools/check_image.py target/lichen/esp32p4/kernel-probe-622.elf target/lichen/esp32p4/kernel-probe-622.bin
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram
 
 step "QEMU harness (21 isolation cases)"

@@ -6,6 +6,8 @@
 #                                prod  target/lichen/esp32p4/kernel.bin (+ .elf): the persistent kernel, worker + rogue(PING)
 #                                check target/lichen/esp32p4/kernel-check.bin (+ .elf): the bring-up rows, ending with
 #                                      the isolation harness, apps linked for the P4 slots (#613); built with `perf`
+#   ./build.sh esp32p4 probe-622 the check image plus the #622 APM probe rows (bench only, never release):
+#                                target/lichen/esp32p4/kernel-probe-622.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -67,7 +69,8 @@ else
   case ${2:-both} in
     prod) kernel prod esp32p4 kernel ;;
     check) kernel check esp32p4,check,perf kernel-check ;;
+    probe-622) kernel probe-622 esp32p4,check,perf,probe-622 kernel-probe-622 ;;
     both) kernel prod esp32p4 kernel; kernel check esp32p4,check,perf kernel-check ;;
-    *) echo "unknown profile $2 (prod or check)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check or probe-622)" >&2; exit 2 ;;
   esac
 fi

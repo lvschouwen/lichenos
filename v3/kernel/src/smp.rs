@@ -52,7 +52,7 @@ pub const OP_USPIN: u32 = 5;
 #[cfg(feature = "check")]
 pub const OP_PARK: u32 = 6;
 /// Run the U stub at a[0] (it must lie on the U stub page) with a0 = a[1] on core 1 under its U view, run limit a[2]
-/// ms (0: run_u's own). Reply a = [fault code (0xFFF none), mtval, epc, exit a0, 1 if it exited, bit 0 timed out |
+/// ms (0: run_u's own), a[3] = 1 for the #622 APM probe view (probe-622 only, else refused), a1 = a[4]. Reply a = [fault code (0xFFF none), mtval, epc, exit a0, 1 if it exited, bit 0 timed out |
 /// mintstatus.mil after the run << 8]; all u32::MAX for a bad entry.
 #[cfg(feature = "check")]
 pub const OP_URUN: u32 = 7;
@@ -360,7 +360,7 @@ extern "C" fn kmain1() -> ! {
             #[cfg(feature = "check")]
             OP_USPIN => u_spin(m.a[0] as usize),
             #[cfg(feature = "check")]
-            OP_URUN => u_run(m.a[0] as usize, m.a[1] as usize, m.a[2]),
+            OP_URUN => u_run(m.a[0] as usize, m.a[1] as usize, m.a[2], m.a[3], m.a[4] as usize),
             #[cfg(feature = "check")]
             OP_PROCS => crate::procs::stage(m.a[0], m.a[1]),
             #[cfg(feature = "check")]
@@ -440,16 +440,24 @@ fn u_view() -> usize {
 #[cfg(feature = "check")]
 /// Run one U stub on core 1 (the core-local deny rows and the access shapes, review H1 on both harts). The entry must
 /// lie on the U stub page, so a bad message can never make core 1 run U code anywhere else.
-fn u_run(entry: usize, a0: usize, limit_ms: u32) -> [u32; 6] {
+/// `view` 1 loads the #622 APM probe view instead (probe-622 builds only; the PMP grants MMIO, so only the APM refuses
+/// U); `a1` reaches U.
+fn u_run(entry: usize, a0: usize, limit_ms: u32, view: u32, a1: usize) -> [u32; 6] {
     // SAFETY: a linker symbol; only its address is used.
     let utext = unsafe { &_utext as *const u8 as usize };
     if !(utext..utext + UPAGE).contains(&entry) {
         return [u32::MAX; 6];
     }
-    let udata = u_view();
+    // The APM probe view exists only in the probe-622 bench image (review-622 A1); anything else refuses.
+    let udata = match view {
+        0 => u_view(),
+        #[cfg(feature = "probe-622")]
+        1 => crate::bringup_apm_probe::probe_view(platform::slot(1).data),
+        _ => return [u32::MAX; 6],
+    };
     let u = match limit_ms {
-        0 => mtrap::run_u(entry, udata + UPAGE, a0, 0),
-        ms => mtrap::run_u_limit(entry, udata + UPAGE, a0, 0, ms as u64 * 1000),
+        0 => mtrap::run_u(entry, udata + UPAGE, a0, a1),
+        ms => mtrap::run_u_limit(entry, udata + UPAGE, a0, a1, ms as u64 * 1000),
     };
     let (code, tval, epc) =
         u.fault.map_or((0xFFF, 0, 0), |f| (lichen_kcore::trap::decode(f.cause).code as u32, f.tval, f.epc));

@@ -61,7 +61,8 @@ fn after_ms(ms: u64) -> u64 {
     hw::clint::mtime() + us_to_ticks(ms * 1000)
 }
 
-pub fn run(t: &mut Tally) {
+/// Returns the link to core 1, still running, for `park` (#622: core 1's APM probe rows run after bringup_psram).
+pub fn run(t: &mut Tally) -> Option<Link> {
     clic_top_line(t);
     begin("core1.start");
     let before = hw::core1::regs();
@@ -69,7 +70,7 @@ pub fn run(t: &mut Tally) {
     begin("core1.up");
     let Some((mut l, polls)) = smp::start() else {
         record(t, "core1.start", Some(false), format_args!("core 1 stayed stalled"));
-        return;
+        return None;
     };
     // Silent until UP: core 1 owns the console meanwhile.
     let up = l.recv(after_ms(2000));
@@ -83,7 +84,7 @@ pub fn run(t: &mut Tally) {
     let Some(up) = up.filter(|m| m.op == smp::OP_UP) else {
         let op = up.map_or(0, |m| m.op);
         record(t, "core1.up", Some(false), format_args!("no UP from core 1 within 2 s (got op {op:#x})"));
-        return;
+        return None;
     };
     let [hart, mtvec, c0, c1, c2, c3] = up.a;
     let own = hw::trap::mtvec();
@@ -114,7 +115,18 @@ pub fn run(t: &mut Tally) {
     shapes(t, &mut l);
     // U processes on core 1 (#617) after every core 1 row: a hang there must not hide them.
     crate::bringup_procs::run(t, &mut l, cpu_hz().0);
+    Some(l)
+}
 
+/// Park core 1 (after the #622 APM probe rows on it, bench image only), then the sweep of its CLIC from core 0.
+pub fn park(t: &mut Tally, l: Option<Link>) {
+    #[allow(unused_mut)] // mutated only by the probe-622 rows
+    let Some(mut l) = l
+    else {
+        return;
+    };
+    #[cfg(feature = "probe-622")]
+    crate::bringup_apm_probe::core1(t, &mut l);
     begin("core1.park");
     let p = l.call(smp::OP_PARK, [0; 6], 100);
     let stale = l.stale();

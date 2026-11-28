@@ -23,6 +23,9 @@ perf = []
 # Probe builds only (never default, never release): the #646 hang reproducer, and the full-window soak stage.
 probe-646 = ["check", "lichen-kcore/probe-646"]
 soak-646 = ["check"]
+# The #622 APM probe rows (bench image only, `./build.sh esp32p4 probe-622`): a PMP view granting U the MMIO, UM bits
+# opened again for the control rows. Never default, never release; check.sh keeps their symbols out of prod and check.
+probe-622 = ["check", "esp32p4", "lichen-platform-esp32p4/probe-622"]
 
 [dependencies]
 # The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates), and

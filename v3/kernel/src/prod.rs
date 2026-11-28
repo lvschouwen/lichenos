@@ -59,6 +59,12 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) ->
         Ok(_) => kprintln!("kernel: PSRAM up at 120 MHz, mapped"),
         Err(why) => kprintln!("kernel: PSRAM not up ({why}); apps do not use it yet"),
     }
+    // #622: every UM allow bit of both cores cleared and no pad on CORE_GPIO before any U code runs. The U entries
+    // halt until this held (csr::require_sealed), so it comes before core 1 starts.
+    if !hw::apm::lockdown().ok() {
+        stop("APM lockdown did not hold (#622)", 4);
+    }
+    kprintln!("kernel: APM sealed for U on both cores, no pad on CORE_GPIO");
     // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
     platform::flush();
     let mut l = start_core1();

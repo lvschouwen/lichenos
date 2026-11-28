@@ -14,6 +14,9 @@
 //! The CPU/AXI clock must be at least the PSRAM clock (IDF `clk_utils.c` BELOW_FREQ_THRESHOLD on the P4: the MSPI write
 //! FIFO can overflow otherwise). This module does not touch the CPU clock; `init` only reports it (`cpu_clock_ok`).
 pub mod clockmath;
+// The raw-address AXI-DMA copy of the #620 workaround test: probe builds only. The kernel's one DMA entry is
+// `crate::dma` (KernelBuf), review-622 A3.
+#[cfg(feature = "bench-experiments")]
 pub mod dma;
 pub mod ldo;
 pub mod map;
