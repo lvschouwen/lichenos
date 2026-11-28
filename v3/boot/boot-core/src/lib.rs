@@ -12,6 +12,7 @@
 #[cfg(feature = "loader")]
 pub mod boot;
 pub mod bootinfo;
+pub mod bootstate;
 pub mod console;
 pub mod crc;
 pub mod flash;
@@ -27,6 +28,7 @@ pub mod otadata;
 pub mod partition;
 #[cfg(feature = "loader")]
 pub mod proof;
+pub mod select;
 
 #[cfg(test)]
 extern crate std;
