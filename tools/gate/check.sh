@@ -30,14 +30,12 @@ case $gate in docs|v3|v2) ;; *) echo "gate: unknown gate '$gate' (docs|v3|v2)" >
 override=
 case ${GATE_TEST_ROOT:-} in
   /?*)
-    # An unresolvable root gives no override: an empty root would make the pattern "/"* and match every repo.
-    # Only a harness-made temp dir qualifies: under the temp root, and carrying the marker file the test creates.
-    tmproot=$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || tmproot=
-    if root=$(cd "$GATE_TEST_ROOT" 2>/dev/null && pwd -P) && [ -n "$root" ] && [ -n "$tmproot" ] \
-      && [ "$root" != "$tmproot" ] && [ -f "$root/.gate-test-root" ]; then
-      case "$root/" in "$tmproot/"?*)
-        case "$(cd "$top" && pwd -P)/" in "$root/"*) override=1 ;; esac ;;
-      esac
+    # Overrides come only from a marker file the test harness drops in its own temp root; nothing inherited from the
+    # environment (TMPDIR included, #672) can enable them. An unresolvable root gives none (an empty root would make the
+    # pattern "/"* match every repo), the repo must lie inside the root, and a repo with a remote is a real clone.
+    if root=$(cd "$GATE_TEST_ROOT" 2>/dev/null && pwd -P) && [ -n "$root" ] && [ "$root" != / ] \
+      && [ -f "$root/.gate-test-root" ] && [ -z "$(git remote)" ]; then
+      case "$(cd "$top" && pwd -P)/" in "$root/"?*) override=1 ;; esac
     fi
     ;;
 esac

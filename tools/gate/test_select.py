@@ -237,6 +237,21 @@ class ScanTest(unittest.TestCase):
             hits = gs.scan(t, base, r.git("rev-parse", "HEAD"))
             self.assertEqual([(p, v) for p, _, v in hits], [("docs/n\u00f6te \"x\".md", "10.2.3.4")])
 
+    def test_gitattributes_cannot_hide_lines(self):
+        with tempfile.TemporaryDirectory() as t:
+            r = Repo(t)
+            r.write(".gitattributes", "*.md binary\n*.txt diff=hide\n")
+            r.git("config", "diff.hide.textconv", "true")  # a textconv that prints nothing
+            r.write("docs/w.txt", "seed\n")  # not docs-class by extension, but docs/** is
+            base = r.commit("attrs")
+            r.write("docs/a.md", "host 10.7.7.7\n")
+            r.write("docs/b.txt", "host 10.8.8.8\n")
+            r.commit("c")
+            vals = sorted(v for _, _, v in gs.scan(t, base, r.git("rev-parse", "HEAD")))
+            self.assertEqual(vals, ["10.7.7.7", "10.8.8.8"])
+        self.assertEqual(gs.classify(".gitattributes"), (["docs", "v3", "v2"], "infra"))
+        self.assertEqual(gs.classify("docs/.gitattributes"), (["docs", "v3", "v2"], "infra"))
+
     def test_invalid_base_fails(self):
         with tempfile.TemporaryDirectory() as t:
             r = Repo(t)
