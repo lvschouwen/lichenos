@@ -18,7 +18,8 @@ _start:
     sw zero, 0(t0)
     addi t0, t0, 4
     j 1b
-2:  call stage_main
+2:  csrr a0, mhartid             # a0 = the hart id for stage_main (review M1), not what the caller left
+    call stage_main
 park:
     wfi
     j park

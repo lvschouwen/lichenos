@@ -247,3 +247,48 @@ pub unsafe fn jump(hart: u32, plan: &boot_core::handoff::Plan, info: &[u8; boot_
         t(hart, plan.boot_info, plan.dst, plan.src, plan.len, plan.entry, plan.sync_addr, plan.sync_size)
     }
 }
+
+// ---- PMP / PMA as the ROM left them (#609 row 1: what a flash boot hands over), printed before the jump ----
+macro_rules! csrs {
+    ($($n:literal),*) => {
+        [$({
+            let v: u32;
+            // SAFETY: a read of an M-mode CSR (PMP, or the P4's PMA), no side effects.
+            unsafe { core::arch::asm!(concat!("csrr {0}, ", $n), out(reg) v, options(nomem, nostack)) };
+            v
+        }),*]
+    };
+}
+
+fn print_row<C: Console>(con: &mut C, tag: &str, vals: &[u32]) {
+    for (i, chunk) in vals.chunks(4).enumerate() {
+        con.puts(tag);
+        con.dec((i * 4) as u32);
+        con.put(b':');
+        for v in chunk {
+            con.put(b' ');
+            con.hex32(*v);
+        }
+        con.put(b'\n');
+    }
+}
+
+/// pmpcfg0-3, pmpaddr0-15 and the 16 PMA entries (cfg CSRs 0xBC0.., addr 0xBD0..; platform/esp32p4 pma.rs).
+pub fn print_pmp_pma<C: Console>(con: &mut C) {
+    print_row(con, "pmpcfg ", &csrs!("0x3a0", "0x3a1", "0x3a2", "0x3a3"));
+    let v = csrs!(
+        "0x3b0", "0x3b1", "0x3b2", "0x3b3", "0x3b4", "0x3b5", "0x3b6", "0x3b7", "0x3b8", "0x3b9", "0x3ba", "0x3bb",
+        "0x3bc", "0x3bd", "0x3be", "0x3bf"
+    );
+    print_row(con, "pmpaddr ", &v);
+    let v = csrs!(
+        "0xbc0", "0xbc1", "0xbc2", "0xbc3", "0xbc4", "0xbc5", "0xbc6", "0xbc7", "0xbc8", "0xbc9", "0xbca", "0xbcb",
+        "0xbcc", "0xbcd", "0xbce", "0xbcf"
+    );
+    print_row(con, "pmacfg ", &v);
+    let v = csrs!(
+        "0xbd0", "0xbd1", "0xbd2", "0xbd3", "0xbd4", "0xbd5", "0xbd6", "0xbd7", "0xbd8", "0xbd9", "0xbda", "0xbdb",
+        "0xbdc", "0xbdd", "0xbde", "0xbdf"
+    );
+    print_row(con, "pmaaddr ", &v);
+}

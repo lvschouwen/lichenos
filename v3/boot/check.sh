@@ -40,6 +40,11 @@ echo "trampoline: $(stat -c %s target/stage/tramp.bin) bytes, identical at both 
 step "the real packer's image passes the core parser"
 cargo run --locked -q -p boot-core --example verify --target $HOST -- "$OUT"
 
+step "the image header matches the stock bootloader's (DIO, 80 MHz, 16 MB: bytes 2-3 = 02 4f)"
+HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
+[ "$HDR" = 024f ] || { echo "stage header bytes 2-3 are $HDR, want 024f" >&2; exit 1; }
+echo "header bytes 2-3: $HDR"
+
 step "size gate (<= $STAGE_LIMIT bytes, the 0x2000..0x7FFF slot)"
 SIZE=$(stat -c %s "$OUT")
 echo "stage image: $SIZE bytes (limit $STAGE_LIMIT)"

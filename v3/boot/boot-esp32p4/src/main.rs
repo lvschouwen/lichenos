@@ -19,6 +19,10 @@ core::arch::global_asm!(include_str!("boot.S"));
 /// gets the same a0 and the BootInfo in a1.
 #[no_mangle]
 extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
+    // The ROM's watchdogs before the first print (review M2): a flash boot arms them, and printing takes time.
+    let before = hw::wdt_state();
+    hw::wdt_disable();
+    let after = hw::wdt_state();
     let mut con = Uart;
     con.line("");
     con.line("LBOOT stage up");
@@ -27,28 +31,18 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
     con.puts(" a1 ");
     con.hex32(a1);
     con.put(b'\n');
-    con.line("step: watchdogs");
-    let w = hw::wdt_state();
-    con.puts("wdt before: timg0 ");
-    con.hex32(w[0]);
-    con.puts(" timg1 ");
-    con.hex32(w[1]);
-    con.puts(" rwdt ");
-    con.hex32(w[2]);
-    con.puts(" swd ");
-    con.hex32(w[3]);
-    con.put(b'\n');
-    hw::wdt_disable();
-    let w = hw::wdt_state();
-    con.puts("wdt after:  timg0 ");
-    con.hex32(w[0]);
-    con.puts(" timg1 ");
-    con.hex32(w[1]);
-    con.puts(" rwdt ");
-    con.hex32(w[2]);
-    con.puts(" swd ");
-    con.hex32(w[3]);
-    con.put(b'\n');
+    for (tag, w) in [("wdt before: ", before), ("wdt after:  ", after)] {
+        con.puts(tag);
+        con.puts("timg0 ");
+        con.hex32(w[0]);
+        con.puts(" timg1 ");
+        con.hex32(w[1]);
+        con.puts(" rwdt ");
+        con.hex32(w[2]);
+        con.puts(" swd ");
+        con.hex32(w[3]);
+        con.put(b'\n');
+    }
     con.line("step: flash size");
     con.puts("config_param rc ");
     con.hex32(hw::flash_set_size() as u32);
@@ -130,6 +124,7 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::proof::ProofCo
     con.puts(" len ");
     con.hex32(chosen.plan.len);
     con.put(b'\n');
+    hw::print_pmp_pma(con);
     Uart::drain();
     // SAFETY: the layout validated, `plan` came from select with it, interrupts are off (boot.S).
     let why = unsafe { hw::jump(hart, &chosen.plan, &chosen.info.to_bytes()) };

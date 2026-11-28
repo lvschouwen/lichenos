@@ -19,5 +19,8 @@ esac
 ESPTOOL=${ESPTOOL:-$(ls ~/.espressif/python_env/idf6.1_py3.*_env/bin/esptool 2>/dev/null | head -1 || true)}
 [ -x "${ESPTOOL:-}" ] || ESPTOOL=$(command -v esptool || true)
 [ -x "${ESPTOOL:-}" ] || { echo "esptool not found: set ESPTOOL" >&2; exit 2; }
-"$ESPTOOL" --chip esp32p4 elf2image --min-rev-full 0 --max-rev-full 199 -o "$2" "$1" >/dev/null
+# Header bytes 2-3 as the stock bootloader's (review H1): DIO, 80 MHz, 16 MB = 02 4F. The ROM reads the stage with
+# them on a flash boot; elf2image's defaults (00 00: QIO, 40 MHz, 1 MB) do not fit this badge. check.sh asserts them.
+"$ESPTOOL" --chip esp32p4 elf2image --flash-mode dio --flash-freq 80m --flash-size 16MB \
+  --min-rev-full 0 --max-rev-full 199 -o "$2" "$1" >/dev/null
 echo "packed $2: $(stat -c %s "$2") bytes"
