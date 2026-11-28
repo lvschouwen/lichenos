@@ -41,7 +41,6 @@ pub fn hz_in(g: u32) -> u64 {
 }
 
 /// The kernel's monotonic time in microseconds since the boot measurement (core 0).
-#[cfg(feature = "check")]
 pub fn now_us() -> u64 {
     // SAFETY: core 0 only (module doc); the copy ends the borrow at once.
     let e = unsafe { *EPOCH.get() };

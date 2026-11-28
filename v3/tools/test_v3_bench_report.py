@@ -17,6 +17,31 @@ def load() -> str:
         return f.read()
 
 
+class ConsoleTests(unittest.TestCase):
+    LOG = (
+        "noise\r\nup ms=1234\r\nok\r\n"
+        "ver kernel=lichen-v3 stage=- build=abc12345-dirty\nok\n"
+        "[c1 worker] ps count=1\n"  # app output is not a record
+        "wdt enabled=0 timeout_ms=0 feeds=0 since_feed_ms=0\nok\n"
+        "err reason=unknown_command\n"
+        "ipc sent=1 recv=1 dropped=0 syscalls=1\n"  # cut off: no terminator
+    )
+
+    def test_replies_are_parsed_in_order(self):
+        r = rep.parse_console(self.LOG)
+        self.assertEqual([s for _, s in r], ["ok", "ok", "ok", "err:unknown_command"])
+        self.assertEqual(r[0][0], [("up", {"ms": "1234"})])
+        self.assertEqual(r[1][0][0][1]["build"], "abc12345-dirty")
+        self.assertEqual(r[2][0][0][1]["enabled"], "0")
+
+    def test_unterminated_reply_is_dropped(self):
+        self.assertNotIn("ipc", [t for rec, _ in rep.parse_console(self.LOG) for t, _ in rec])
+
+    def test_malformed_field_drops_the_line(self):
+        r = rep.parse_console("up ms\nok\n")
+        self.assertEqual(r, [([], "ok")])
+
+
 class ParseTests(unittest.TestCase):
     def test_fixture_is_clean(self):
         r = rep.parse(load())

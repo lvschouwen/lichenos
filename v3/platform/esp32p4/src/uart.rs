@@ -11,6 +11,19 @@ pub fn txfifo_count() -> u32 {
     // SAFETY: UART0 status register, a read without side effects.
     (unsafe { read32(STATUS) } >> 16) & 0xFF
 }
+/// Bytes waiting in the RX FIFO (RXFIFO_CNT, status [9:0]).
+pub fn rxfifo_count() -> u32 {
+    // SAFETY: UART0 status register, a read without side effects.
+    (unsafe { read32(STATUS) }) & 0x3FF
+}
+/// Take one received byte, if any. Reading the FIFO register pops it, so there is one reader: core 0's console.
+pub fn get_byte() -> Option<u8> {
+    if rxfifo_count() == 0 {
+        return None;
+    }
+    // SAFETY: UART0 FIFO register; the read pops the RX FIFO and the count was just checked.
+    Some(unsafe { read32(UART0) } as u8)
+}
 /// Room for another byte in the TX FIFO.
 pub fn tx_ready() -> bool {
     txfifo_count() < FIFO_FULL

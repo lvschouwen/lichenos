@@ -137,6 +137,41 @@ def verdict_prod(r: ProdReport) -> list:
     return problems
 
 
+# The diagnostic console's reply grammar (#660, v3/kcore/src/console.rs): lines `tag key=value ...`, every reply ends
+# with `ok` or `err reason=<token>`.
+CONSOLE_TAGS = (
+    "ver boot up clk ipc wdt mem pool memproc ps proc faults fault run kill help".split()
+)
+KV = re.compile(r"^(\w+)=(\S*)$")
+
+
+def parse_console(text: str) -> list:
+    """Replies of the diagnostic console: a list of (records, status). records is a list of (tag, {key: value}) in
+    order; status is "ok" or "err:<reason>". A reply cut off before its terminator is dropped (the next reply or the
+    end of the log), never half-reported."""
+    replies, cur = [], []
+    for raw in text.replace("\r", "\n").split("\n"):
+        line = ANSI.sub("", raw).strip()
+        words = line.split(" ")
+        if line == "ok":
+            replies.append((cur, "ok"))
+            cur = []
+        elif words[0] == "err" and len(words) == 2 and words[1].startswith("reason="):
+            replies.append((cur, "err:" + words[1][7:]))
+            cur = []
+        elif words[0] in CONSOLE_TAGS:
+            fields = {}
+            for w in words[1:]:
+                m = KV.match(w)
+                if not m:
+                    fields = None
+                    break
+                fields[m.group(1)] = m.group(2)
+            if fields is not None:
+                cur.append((words[0], fields))
+    return replies
+
+
 def render_prod(r: ProdReport, problems: list) -> str:
     out = [f"build {r.build_id or '?'}  prod  apps {r.ready if r.ready is not None else '?'}"]
     out.extend(f"  end {app}: {how}" for app, how, _ in r.ends)

@@ -236,3 +236,10 @@ pub mod dry {
         dry
     }
 }
+
+/// The BootInfo the stage handed over, for the diagnostic console (#660); None under load-ram.
+#[cfg(not(feature = "check"))]
+pub fn booted() -> Option<BootInfo> {
+    // SAFETY: core 0 after `on_boot`; a copy, no reference kept.
+    unsafe { *BOOTED.get() }
+}

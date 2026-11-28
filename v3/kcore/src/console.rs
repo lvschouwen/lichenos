@@ -408,6 +408,34 @@ fn render_faults<W: Write>(snap: &Snapshot, w: &mut W) -> fmt::Result {
     Ok(())
 }
 
+/// `rtc<n>` for the ROM's raw reset cause (no name table is trusted yet), in `buf`.
+pub fn reset_name(code: u32, buf: &mut [u8; 13]) -> &str {
+    buf[..3].copy_from_slice(b"rtc");
+    let mut digits = [0u8; 10];
+    let mut n = 0;
+    let mut v = code;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in 0..n {
+        buf[3 + i] = digits[n - 1 - i];
+    }
+    core::str::from_utf8(&buf[..3 + n]).unwrap_or("rtc")
+}
+
+/// `v` as 8 lowercase hex digits in `out`.
+pub fn hex_u32(v: u32, out: &mut [u8; 8]) -> &str {
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = b"0123456789abcdef"[((v >> (28 - 4 * i)) & 0xF) as usize];
+    }
+    core::str::from_utf8(out).unwrap_or("-")
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -643,5 +671,16 @@ mod tests {
         assert_eq!(s, "err reason=pid_range\nerr reason=a_b\n");
         assert_eq!(LineError::Overflow.reason(), "line_too_long");
         assert_eq!(LineError::NonPrintable.reason(), "bad_byte");
+    }
+
+    #[test]
+    fn reset_name_and_hex_are_exact() {
+        let mut b = [0u8; 13];
+        assert_eq!(reset_name(0, &mut b), "rtc0");
+        assert_eq!(reset_name(15, &mut b), "rtc15");
+        assert_eq!(reset_name(u32::MAX, &mut b), "rtc4294967295");
+        let mut h = [0u8; 8];
+        assert_eq!(hex_u32(0, &mut h), "00000000");
+        assert_eq!(hex_u32(0xDEAD_BEEF, &mut h), "deadbeef");
     }
 }

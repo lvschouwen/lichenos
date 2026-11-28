@@ -23,6 +23,7 @@ pub(super) fn serve(l: &mut Link) -> ! {
         crate::services::poll(l);
         crate::health::poll();
         platform::console_pump();
+        crate::diag::poll();
         hw::trap::wfi();
         platform::timer_rearm();
     }

@@ -67,8 +67,35 @@ unsafe fn svc() -> &'static mut ConsoleSvc {
     SVC.get()
 }
 
+/// Lifetime totals of the forwarded-syscall service, for the console's `ipc` (#660): requests received, answers
+/// sent, replies lost. Core 1's own (unforwarded) syscalls are not counted here.
+#[cfg(not(feature = "check"))]
+#[derive(Clone, Copy, Default)]
+pub struct Totals {
+    pub recv: u32,
+    pub sent: u32,
+    pub dropped: u32,
+}
+#[cfg(not(feature = "check"))]
+static TOTALS: Global<Totals> = Global::new(Totals { recv: 0, sent: 0, dropped: 0 });
+
+/// The lifetime totals: a copy, no reference kept. Core 0 only, outside a trap.
+#[cfg(not(feature = "check"))]
+pub fn totals() -> Totals {
+    // SAFETY: core 0's service loop; copied out.
+    unsafe { *TOTALS.get() }
+}
+
+#[cfg(not(feature = "check"))]
+fn count(f: impl FnOnce(&mut Totals)) {
+    // SAFETY: core 0 only (`request` and `answer` run on core 0); the reference ends here.
+    f(unsafe { TOTALS.get() });
+}
+
 /// A request from core 1, popped by `Link::call`.
 pub fn request(l: &mut Link, m: Msg) {
+    #[cfg(not(feature = "check"))]
+    count(|t| t.recv = t.recv.wrapping_add(1));
     // SAFETY: core 0 inside Link::call; the only reference for this call.
     let s = unsafe { svc() };
     let (i, nr, len) = (m.a[0] as usize, m.a[1] as usize, m.a[2] as usize);
@@ -189,5 +216,10 @@ fn answer(l: &mut Link, s: &mut ConsoleSvc, m: Msg, ret: isize) {
     if !l.answer(r) {
         // Lost: the caller stays blocked until its stage ends (see `Link::answer`).
         s.stats.refused += 1;
+        #[cfg(not(feature = "check"))]
+        count(|t| t.dropped = t.dropped.wrapping_add(1));
+    } else {
+        #[cfg(not(feature = "check"))]
+        count(|t| t.sent = t.sent.wrapping_add(1));
     }
 }
