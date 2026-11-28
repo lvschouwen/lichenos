@@ -62,6 +62,21 @@ new_repo attrs
 echo '*.md -whitespace' > .gitattributes; printf 'trailing  \n' > docs.md; git add -A; git commit -qm attrs
 run "$base"; expect "a pushed .gitattributes cannot switch off the whitespace check" 1 ""
 
+# #680: a tree that changes while the gates run is refused even though every gate passed
+new_repo race1
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z >> README.md'; expect "a tracked file edited during the gates refuses" 1 "v2 "
+grep -q "changed while the gates ran" <<<"$out" && ok "the change is named" || bad "change message: $out"
+new_repo race2
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z > new-untracked.txt'; expect "an untracked file created during the gates refuses" 1 "v2 "
+new_repo race3
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; git commit -q --allow-empty -m moved'; expect "HEAD moving during the gates refuses" 1 "v2 "
+new_repo race4
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z >> dependencies.lock'; expect "dependencies.lock rewritten by the build is tolerated" 0 "v2 "
+
 new_repo v3only
 commit v3 "v3/boot/a.rs"
 run "$base"; expect "v3 only runs v3" 0 "v3 "

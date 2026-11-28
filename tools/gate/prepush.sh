@@ -45,7 +45,20 @@ for why in sorted(by):
     print(f"  {why}: {len(ps)} path(s), e.g. {ps[0]}")
 if d.get("reason"):
     print("  " + d["reason"])'
+# The gates test the working tree, so the push is only vouched for while that tree is the pushed one: HEAD and the
+# porcelain status (every untracked file, submodules included, config ignored) are compared before and after (#680).
+tree_state() {
+  git rev-parse HEAD || return 1
+  git status --porcelain --untracked-files=all --ignore-submodules=none -- . ':!dependencies.lock'
+}
+state0=$(tree_state) || { echo "gate: cannot read the tree state; failing closed" >&2; exit 1; }
 for g in $gates; do
   "$here/check.sh" "$g" "$base" || exit 1
 done
+state1=$(tree_state) || { echo "gate: cannot read the tree state after the gates; failing closed" >&2; exit 1; }
+if [ "$state0" != "$state1" ]; then
+  echo "gate: the working tree or HEAD changed while the gates ran, so they did not test the pushed commit; push refused:" >&2
+  diff <(printf '%s\n' "$state0") <(printf '%s\n' "$state1") >&2
+  exit 1
+fi
 echo "gate: all selected gates green ($gates)"
