@@ -3,6 +3,7 @@
 # image check, the QEMU harness, a size report and the licence check. Run by `agent-check` (CHECK=./v3/check.sh).
 # Never `--workspace`: feature unification would switch on lichen-abi/rt for the kernel (see build.sh).
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these and the gate tests below run git in temp repos (#671)
 cd "$(dirname "$0")"
 HOST=x86_64-unknown-linux-gnu
 TARGET=riscv32imac-unknown-none-elf
