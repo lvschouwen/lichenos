@@ -28,6 +28,14 @@ pub(super) static APPS: [(&str, usize); PLACED] = [
     ("rogue", lichen_abi::rogue::PING),
 ];
 const _: () = assert!(ROGUE == PLACED - 1);
+// The console's room per reply (`procdiag::reply_room`) counts names of at most APP_NAME_MAX bytes.
+const _: () = {
+    let mut i = 0;
+    while i < APPS.len() {
+        assert!(APPS[i].0.len() <= lichen_kcore::console::APP_NAME_MAX);
+        i += 1;
+    }
+};
 
 /// Core 0 fills core 1's table from PSRAM (core 1 waits in its mailbox loop and does not touch it until OP_PROCS).
 /// Returns the number of apps started; a refused image stops the kernel.
@@ -48,6 +56,7 @@ pub(super) fn load_apps() -> usize {
         }
     }
     k.current = 0;
+    crate::diag::set_apps(&APPS);
     let m = reaper::mem();
     kprintln!("kernel: {} apps in PSRAM, {} KB in {} blocks", APPS.len(), m.bytes / 1024, m.blocks);
     APPS.len()
@@ -55,16 +64,20 @@ pub(super) fn load_apps() -> usize {
 
 /// Core 0, from `serve`: core 1 reported process `i`'s end (already printed). Its place goes to the reaper.
 pub(super) fn ended(i: usize, end: End) {
+    crate::diag::on_end(i, end);
     reaper::ended(i, end);
 }
 
-/// Core 0, every round of `serve`: the control replies, then the reaps that can go through now.
+/// Core 0, every round of `serve`: the control replies, then the reaps that can go through now, then the console's
+/// process request (`diag::drive`: `ps`, `run`, `kill`).
 pub(super) fn poll(l: &mut Link) {
     while let Some(m) = l.ctl_recv() {
         match reaper::on_reply(m) {
             Event::Started(i, false) => kprintln!("kernel: app {} refused by core 1 (slot busy)", name(i)),
             Event::Unknown(m) => kprintln!("kernel: control reply {:#x} matches no request", m.op),
-            _ => {}
+            Event::Snap(s) => crate::diag::on_snap(s),
+            // OP_KILL's answer: a process that was not alive any more has its end report on its way.
+            Event::Started(..) | Event::Kill(..) => {}
         }
     }
     let freed = reaper::poll();
@@ -74,6 +87,7 @@ pub(super) fn poll(l: &mut Link) {
             kprintln!("kernel: app {} reaped, PSRAM in use {} KB in {} blocks", name(i), m.bytes / 1024, m.blocks);
         }
     }
+    crate::diag::drive(l);
 }
 
 fn name(i: usize) -> &'static str {

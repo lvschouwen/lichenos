@@ -1,57 +1,317 @@
-//! The core 0 console commands (#660): `ver boot up clk wdt ipc help` on UART0, one `key=value` reply per command (the
-//! grammar is `lichen_kcore::console`). Prod only: its `mod` line in main.rs is in both esp32p4 profiles, so the file
-//! gates itself.
+//! The core 0 console commands (#660) on UART0, one `key=value` reply per command (the grammar is
+//! `lichen_kcore::console`). Prod only: its `mod` line in main.rs is in both esp32p4 profiles, so the file gates itself.
 //!
 //! Core 0's `serve` loop calls `poll` once per pass (every tick at most a millisecond late). `poll` takes at most
 //! `RX_BURST` bytes from the RX FIFO, never waits, and is never called from a trap. State is read by copy on core 0
-//! (the RWDT registers, the service totals, the BootInfo copy), so nothing a running app does is held up or raced.
-//! `mem ps faults run kill` parse but answer `err reason=not_implemented` until W3 (#660 slice D).
+//! (the RWDT registers, the service totals, the BootInfo copy, the PSRAM books), so nothing a running app does is held
+//! up or raced.
+//!
+//! - **At once:** `ver boot up clk wdt ipc help`, `mem` (core 0's PSRAM books, per pool and per process) and `faults`
+//!   (the last `FAULTS` app faults, booked by the process manager from core 1's end reports).
+//! - **Through the process manager** (#660 W3 D): `ps`, `run`, `kill` need core 1 (OP_SNAP, OP_START, OP_KILL), and only
+//!   the process manager holds the control link. `poll` posts the request; `drive`, called from the process manager's
+//!   round, carries it out and answers. One request is in flight at a time; any other line meanwhile gets
+//!   `err reason=busy`. A request nobody takes within `UNTAKEN_ROUNDS` gets `err reason=no_procmgr`, so the host always
+//!   sees a terminator.
+//!
+//! Pids are places + 1 (`procdiag::pid_of`): pid 0 is the kernel.
 #![cfg(all(feature = "esp32p4", not(feature = "check")))]
 
 use crate::global::Global;
 use crate::platform::hw;
 use crate::prod::BUILD_ID;
+use crate::reaper::{self, StartError};
 use crate::sched::MAX_PROCS;
+use crate::smp::Link;
+use crate::{kprintln, psram};
 use lichen_kcore::console::{
-    self as con, Action, BootInfo as BootView, ClockInfo, Command, IpcInfo, Rx, Snapshot, VersionInfo, WdtInfo,
+    self as con, Action, BootInfo as BootView, ClockInfo, Command, FaultRecord, IpcInfo, PoolInfo, ProcInfo, ProcState,
+    Rx, Snapshot, VersionInfo, WdtInfo,
 };
+use lichen_kcore::life::{LifeError, Snap};
+use lichen_kcore::procdiag::{self as pd, FaultLog, Gather, SnapGather};
+use lichen_kcore::sched::End;
 
 /// RX bytes taken per `poll`: bounds the time spent here when the host streams.
 const RX_BURST: usize = 64;
 /// Production clocks (prod::boot: CPU 360 MHz, PSRAM 120 MHz).
 const CPU_HZ: u32 = 360_000_000;
 const PSRAM_HZ: u32 = 120_000_000;
+/// Fault records `faults` keeps (the bench reads the newest one, review-661 M2).
+const FAULTS: usize = 8;
+/// Service rounds a posted request waits for the process manager before it is refused (it takes one every round).
+const UNTAKEN_ROUNDS: u32 = 4;
+/// Service rounds `ps` may take: one snapshot per process, each answered at core 1's next trap (1 ms tick).
+const GATHER_ROUNDS: u32 = 200;
+/// Room for the `err reason=busy` line alone (`\r\n` included).
+const BUSY_ROOM: usize = 24;
+/// Room for any `err reason=<token>` reply.
+const ERR_ROOM: usize = 40;
+const _: () = assert!(pd::reply_room(&Command::Ps, MAX_PROCS, 0, 0) <= 2048);
+const _: () = assert!(pd::reply_room(&Command::Mem, MAX_PROCS, 1, 0) <= 2048);
+const _: () = assert!(pd::reply_room(&Command::Faults, 0, 0, FAULTS) <= 2048);
+
+enum Job {
+    Idle,
+    /// Waiting for the process manager to take it.
+    Posted {
+        cmd: Command,
+        rounds: u32,
+    },
+    /// `ps`, gathering core 1's snapshots into `Desk::gather`.
+    Gather,
+}
+
+struct Desk {
+    job: Job,
+    gather: SnapGather<MAX_PROCS>,
+    faults: FaultLog<FAULTS>,
+    /// The process manager's apps by place: (name, a0).
+    apps: &'static [(&'static str, usize)],
+    /// The most PSRAM app memory held at any start (blocks are only taken by a start).
+    peak: usize,
+}
 
 static RX: Global<Rx> = Global::new(Rx::new());
+static DESK: Global<Desk> =
+    Global::new(Desk { job: Job::Idle, gather: SnapGather::new(0, 0), faults: FaultLog::new(), apps: &[], peak: 0 });
 
-/// Room the console ring must have free before a reply starts: the longest reply line is under 128 bytes and a
-/// reply is at most two lines, so with this free the whole reply fits and no app output is pushed out of the ring.
-const REPLY_ROOM: usize = 256;
-/// Room for the `err reason=busy` line alone.
-const BUSY_ROOM: usize = 24;
+/// Core 0's console desk. Every caller is core 0's service loop outside a trap (`poll`, and the process manager's
+/// round); no caller keeps the reference across a call into this file.
+fn desk() -> &'static mut Desk {
+    // SAFETY: see above: one thread of control, and each borrow ends before the next `desk()`.
+    unsafe { DESK.get() }
+}
 
 /// Poll the console: assemble received bytes into lines and answer each complete one. Core 0, outside a trap.
 pub fn poll() {
+    age_posted();
     // SAFETY: core 0's service loop is the only caller; the reference ends with this call and no reply path re-enters.
     let rx = unsafe { RX.get() };
     rx.poll(RX_BURST, MAX_PROCS as u8, hw::uart::get_byte, act);
 }
 
-fn act(a: Action) {
+fn age_posted() {
+    let d = desk();
+    if let Job::Posted { rounds, .. } = &mut d.job {
+        *rounds += 1;
+        if *rounds > UNTAKEN_ROUNDS {
+            d.job = Job::Idle;
+            late_error("no_procmgr");
+        }
+    }
+}
+
+/// Whether `need` bytes of console room are free; if not, says `busy` when even that fits (else the request is
+/// dropped and the host retries).
+fn room(need: usize) -> bool {
     let free = crate::platform::console_free();
-    if free < REPLY_ROOM {
-        // The ring is full of app output: say so if even that fits, else the request is dropped (host retries).
+    if free < need {
         if free >= BUSY_ROOM {
+            reply_error("busy");
+        }
+        return false;
+    }
+    true
+}
+
+fn act(a: Action) {
+    let cmd = match a {
+        Action::Reject(r) => {
+            if room(ERR_ROOM) {
+                reply_error(r);
+            }
+            return;
+        }
+        Action::Do(c) => c,
+    };
+    if !matches!(desk().job, Job::Idle) {
+        if room(BUSY_ROOM) {
             reply_error("busy");
         }
         return;
     }
-    match a {
-        Action::Reject(r) => reply_error(r),
-        Action::Do(Command::Mem | Command::Ps | Command::Faults | Command::Run(_) | Command::Kill(_)) => {
-            reply_error("not_implemented")
+    let apps = desk().apps;
+    match cmd {
+        Command::Run(a) if pd::place_named(a.as_str(), apps).is_none() => {
+            if room(ERR_ROOM) {
+                reply_error("unknown_app");
+            }
         }
-        Action::Do(cmd) => reply(&cmd),
+        Command::Kill(p) if pd::place_of(p, apps.len()).is_none() => {
+            if room(ERR_ROOM) {
+                reply_error("no_process");
+            }
+        }
+        Command::Ps | Command::Run(_) | Command::Kill(_) => desk().job = Job::Posted { cmd, rounds: 0 },
+        Command::Mem => reply_mem(),
+        Command::Faults => reply_faults(),
+        _ => {
+            if room(pd::SIMPLE_ROOM) {
+                reply(&cmd, &[], &[], &[]);
+            }
+        }
+    }
+}
+
+/// The process manager's apps by place (name, a0), once they are loaded. Core 0, at boot.
+pub fn set_apps(apps: &'static [(&'static str, usize)]) {
+    desk().apps = apps;
+    note_mem();
+}
+
+/// Book the PSRAM in use for `mem`'s peak; called after every start (the only time blocks are taken).
+fn note_mem() {
+    let used = reaper::mem().bytes;
+    let d = desk();
+    d.peak = d.peak.max(used);
+}
+
+/// The process manager booked core 1's end report of place `i`: a fault goes into `faults`. `cycle` is core 0's time
+/// at the booking in CPU cycles (the timebase at `CPU_HZ`); core 1's end carries ticks only.
+pub fn on_end(i: usize, end: End) {
+    if let End::Fault { cause, tval, pc } = end {
+        let cycle = crate::timebase::now_us() * (CPU_HZ / 1_000_000) as u64;
+        desk().faults.push(FaultRecord {
+            pid: pd::pid_of(i),
+            cause: cause as u32,
+            pc: pc as u32,
+            tval: tval as u32,
+            cycle,
+        });
+    }
+}
+
+/// Core 1's OP_SNAP reply: `ps`'s gather takes it if it asked for it.
+pub fn on_snap(s: Snap) {
+    let d = desk();
+    if matches!(d.job, Job::Gather) {
+        d.gather.on_snap(s);
+    }
+}
+
+/// The process manager's round (core 0's service loop, outside a trap): carry out the request `poll` posted, or
+/// carry `ps`'s gather one step on. At most one control message is sent per round.
+pub fn drive(l: &mut Link) {
+    let d = desk();
+    match &mut d.job {
+        Job::Idle => {}
+        Job::Posted { cmd, .. } => {
+            let cmd = *cmd;
+            d.job = Job::Idle;
+            take(l, cmd);
+        }
+        Job::Gather => match d.gather.round() {
+            Gather::Pending => {
+                if let Some(i) = d.gather.ask() {
+                    reaper::snap(l, i);
+                }
+            }
+            Gather::Done => {
+                d.job = Job::Idle;
+                reply_ps();
+            }
+            Gather::Timeout => {
+                d.job = Job::Idle;
+                late_error("timeout");
+            }
+        },
+    }
+}
+
+fn take(l: &mut Link, cmd: Command) {
+    let apps = desk().apps;
+    match cmd {
+        Command::Ps => {
+            let want = (0..apps.len()).filter(|&i| psram::usage(i) > 0).fold(0u32, |m, i| m | 1 << i);
+            let d = desk();
+            d.gather = SnapGather::new(want, GATHER_ROUNDS);
+            d.job = Job::Gather;
+        }
+        Command::Run(a) => {
+            let Some(i) = pd::place_named(a.as_str(), apps) else { return late_error("unknown_app") };
+            let (name, a0) = apps[i];
+            match reaper::start(l, i, name, reaper::IMAGES[i], [a0, 0, 0, 0]) {
+                Ok(()) => {
+                    note_mem();
+                    late_reply(&cmd);
+                }
+                Err(StartError::Life(LifeError::Phase(_))) => late_error("running"),
+                Err(e) => {
+                    kprintln!("diag: run {name} refused: {e:?}");
+                    late_error("start_failed");
+                }
+            }
+        }
+        Command::Kill(p) => match pd::place_of(p, apps.len()).map(|i| reaper::kill(l, i)) {
+            // Ok(false): a kill is already on its way; the request is the same.
+            Some(Ok(_)) => late_reply(&cmd),
+            Some(Err(StartError::Life(LifeError::Phase(_)))) => late_error("not_running"),
+            Some(Err(_)) => late_error("kill_failed"),
+            None => late_error("no_process"),
+        },
+        _ => {}
+    }
+}
+
+fn reply_ps() {
+    let d = desk();
+    let (apps, g) = (d.apps, &d.gather);
+    let mut rows = [EMPTY; MAX_PROCS];
+    let mut n = 0;
+    for (i, (name, _)) in apps.iter().enumerate() {
+        if let Some(s) = g.snap(i) {
+            let used = psram::usage(i) as u32;
+            rows[n] =
+                ProcInfo { pid: pd::pid_of(i), name, state: pd::snap_state(&s), cycles: s.cycles, mem_used: used };
+            n += 1;
+        }
+    }
+    if room(pd::reply_room(&Command::Ps, n, 0, 0)) {
+        reply(&Command::Ps, &[], &rows[..n], &[]);
+    }
+}
+
+const EMPTY: ProcInfo<'static> = ProcInfo { pid: 0, name: "", state: ProcState::Ready, cycles: 0, mem_used: 0 };
+
+/// `mem`: one pool (the PSRAM app arenas) and every place that holds PSRAM (a live or a not yet reaped process).
+fn reply_mem() {
+    let apps = desk().apps;
+    let mut rows = [EMPTY; MAX_PROCS];
+    let mut n = 0;
+    for (i, (name, _)) in apps.iter().enumerate() {
+        let used = psram::usage(i);
+        if used > 0 {
+            rows[n] = ProcInfo { pid: pd::pid_of(i), name, mem_used: used as u32, ..EMPTY };
+            n += 1;
+        }
+    }
+    let used = reaper::mem().bytes;
+    let peak = desk().peak.max(used);
+    let total = psram::EXEC_ARENA.1 + psram::DATA_ARENA.1;
+    let pools = [PoolInfo { name: "psram", total: total as u32, used: used as u32, peak: peak as u32 }];
+    if room(pd::reply_room(&Command::Mem, n, pools.len(), 0)) {
+        reply(&Command::Mem, &pools, &rows[..n], &[]);
+    }
+}
+
+fn reply_faults() {
+    let mut out = [FaultRecord { pid: 0, cause: 0, pc: 0, tval: 0, cycle: 0 }; FAULTS];
+    let n = desk().faults.newest_first(&mut out);
+    if room(pd::reply_room(&Command::Faults, 0, 0, n)) {
+        reply(&Command::Faults, &[], &[], &out[..n]);
+    }
+}
+
+/// A reply the process manager's round sends, checked for room now (the console may have filled meanwhile).
+fn late_reply(cmd: &Command) {
+    if room(pd::SIMPLE_ROOM) {
+        reply(cmd, &[], &[], &[]);
+    }
+}
+fn late_error(reason: &str) {
+    if room(ERR_ROOM) {
+        reply_error(reason);
     }
 }
 
@@ -59,7 +319,7 @@ fn reply_error(reason: &str) {
     let _ = con::render_error(&mut crate::console::Console, reason);
 }
 
-fn reply(cmd: &Command) {
+fn reply(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[FaultRecord]) {
     let mut hex = [0u8; 8];
     let stage = con::hex_u32(crate::bootstate::booted().map_or(0, |i| i.stage_build), &mut hex);
     let booted = crate::bootstate::booted();
@@ -77,11 +337,11 @@ fn reply(cmd: &Command) {
         boot: BootView { slot: booted.map_or(0, |i| i.slot), reset, count: booted.map_or(0, |i| i.attempts as u32) },
         uptime_ms: crate::timebase::now_us() / 1000,
         clock: ClockInfo { cpu_hz: CPU_HZ, psram_hz: PSRAM_HZ },
-        pools: &[],
-        procs: &[],
+        pools,
+        procs,
         // Forwarded syscalls only: core 1 serves its own without core 0.
         ipc: IpcInfo { sent: t.sent, recv: t.recv, dropped: t.dropped, syscalls: t.recv },
-        faults: &[],
+        faults,
         wdt: WdtInfo {
             enabled: wd.armed && hw::rwdt::enabled(),
             timeout_ms: wd.timeout_ms.min(u32::MAX as u64) as u32,

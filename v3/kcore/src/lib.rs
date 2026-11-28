@@ -17,6 +17,7 @@ pub mod palloc;
 pub mod perf;
 pub mod pma;
 pub mod pmp;
+pub mod procdiag;
 pub mod ring;
 pub mod sched;
 pub mod slots;
