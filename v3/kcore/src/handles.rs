@@ -2,10 +2,10 @@
 //! closing or the owner's death bumps the generation, so stale copies and copies stolen from another app fail.
 use lichen_abi::err;
 
-/// Handles in the table, all processes of a hart together (#659 W2 A: 9 resident apps open one each, room to spare).
-/// The table is shared: with MAX_PROCS processes at PER_APP each it can run out first, and an open then gets EMFILE
-/// although the app is under its own limit (fail closed). The index fits the handle's low 8 bits.
-pub const SLOTS: usize = 32;
+/// Handles in the table, all processes of a hart together: room for every process at its own limit (#659 W2 A,
+/// review-659-2c L5: the kernel asserts SLOTS >= MAX_PROCS * PER_APP), so an app under PER_APP never gets EMFILE
+/// because others filled the table. The index fits the handle's low 8 bits.
+pub const SLOTS: usize = 40;
 pub const PER_APP: usize = 4;
 const _: () = assert!(SLOTS.is_multiple_of(PER_APP) && SLOTS <= 256);
 

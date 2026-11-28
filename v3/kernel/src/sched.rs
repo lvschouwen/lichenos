@@ -20,6 +20,8 @@ use lichen_kcore::view::View;
 /// Process slots per hart (#659 W2 A): at least 8 resident apps and room to start more (a check stage uses three: two
 /// apps and an idle process).
 pub const MAX_PROCS: usize = 10;
+// Every process can hold its PER_APP handles at once: the shared table never runs out first (review-659-2c L5).
+const _: () = assert!(lichen_kcore::handles::SLOTS >= MAX_PROCS * lichen_kcore::handles::PER_APP);
 const HARTS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
