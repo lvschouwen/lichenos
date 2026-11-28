@@ -104,7 +104,7 @@ pub struct Switched<R> {
 
 /// The one way to change the CPU clock (#655): run `change`, then `clock_changed`. Core 0, before core 1 starts (core
 /// 1's mtimecmp and tick are its own and this hart cannot re-arm them): it halts otherwise. Never from a trap handler
-/// (not checked: the kernel has one caller, bringup or `kernel` in prod).
+/// (not checked: the kernel has one caller, bringup or `prod`).
 pub fn switch<R>(change: impl FnOnce() -> R) -> Switched<R> {
     if crate::smp::hartid() != 0 || crate::smp::core1_started() {
         platform::enter_fatal();

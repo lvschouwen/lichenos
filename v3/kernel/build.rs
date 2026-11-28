@@ -12,12 +12,12 @@ fn main() {
     // Without the variables (a plain cargo call, e.g. the gate's esp32p4 clippy) the images build.sh wrote are used.
     // The #618 process-stage apps run on the P4 only, so only that build needs them.
     let mut apps = vec![("LICHEN_APP_HEARTBEAT", "heartbeat"), ("LICHEN_APP_ATTACKER", "attacker")];
-    // prod (#659, no `check`) starts two workers, the second linked for slot 1; it embeds no harness app.
+    // prod (#659, no `check`) starts the worker (slot 0) and the rogue (slot 1); it embeds no harness app.
     let check = std::env::var("CARGO_FEATURE_CHECK").is_ok();
     if plat == "esp32p4" && check {
         apps.extend([("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue"), ("LICHEN_APP_ROGUE0", "rogue0")]);
     } else if plat == "esp32p4" {
-        apps = vec![("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_WORKER1", "worker1")];
+        apps = vec![("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue")];
     }
     for (v, app) in apps {
         println!("cargo:rerun-if-env-changed={v}");

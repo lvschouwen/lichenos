@@ -22,11 +22,14 @@ const CPU_TOL_PCT: u32 = 1;
 const UP_MS: u64 = 2000;
 
 /// The apps prod starts at boot, each linked for its own app region (v3/build.sh). Phase 1 of #659: the regions are
-/// the L2MEM app slots (`app_region`); the #621 allocator replaces them in phase 2.
+/// the L2MEM app slots (`app_region`); the #621 allocator replaces them in phase 2. The worker runs for good; the
+/// rogue in its PING mode makes 100 forwarded one-byte WRITEs and a newline, then exits 0 and is reclaimed.
 static WORKER: &[u8] = include_bytes!(env!("LICHEN_APP_WORKER"));
-static WORKER1: &[u8] = include_bytes!(env!("LICHEN_APP_WORKER1"));
+static ROGUE: &[u8] = include_bytes!(env!("LICHEN_APP_ROGUE"));
+/// apps/rogue's a0 for PING.
+const ROGUE_PING: usize = 4;
 /// apps/worker's a0: a forwarded WRITE every this many rounds, so each app shows on the console that it is alive.
-/// 1 << 22 printed one line per app about every 28 s at CPU 360 with both apps running (bench, 980d5990): this is
+/// 1 << 22 printed one line per app about every 28 s at CPU 360 with two apps running (bench, 980d5990): this is
 /// about one every 3.5 s.
 const PING_EVERY: usize = 1 << 19;
 
@@ -144,9 +147,9 @@ fn load_apps() -> usize {
     let k = unsafe { sched::of(1) };
     // An ended app gives its memory and view back at once.
     k.reclaim = true;
-    let apps: [(&'static str, &[u8]); 2] = [("worker", WORKER), ("worker1", WORKER1)];
-    for (i, (name, img)) in apps.iter().enumerate() {
-        if let Err(e) = loader::load(k, i, name, img, app_region(i), [PING_EVERY, 0, 0, 0], None) {
+    let apps: [(&'static str, &[u8], usize); 2] = [("worker", WORKER, PING_EVERY), ("rogue", ROGUE, ROGUE_PING)];
+    for (i, (name, img, a0)) in apps.iter().enumerate() {
+        if let Err(e) = loader::load(k, i, name, img, app_region(i), [*a0, 0, 0, 0], None) {
             kprintln!("kernel: app {name} refused: {e:?}");
             stop("an app image was refused", 2);
         }

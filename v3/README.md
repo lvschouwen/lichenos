@@ -28,7 +28,7 @@ An emulator result is never evidence of hardware isolation.
 ## ESP32-P4 images: prod and check (#611, #659)
 `./build.sh esp32p4 [prod|check]` builds RAM-only images for the ROM download mode (both without an argument); the
 kernel never writes flash.
-- prod, `target/lichen/esp32p4/kernel.bin`: the persistent kernel. It boots, starts two apps on core 1, serves them
+- prod, `target/lichen/esp32p4/kernel.bin`: the persistent kernel. It boots, starts two apps on core 1 (worker, and rogue in PING mode, which exits after 100 WRITEs), serves them
   from core 0 (in `wfi` between requests), prints `kernel ready` and runs for good. No bring-up row is compiled in.
 - check, `target/lichen/esp32p4/kernel-check.bin` (features `check,perf`): the bring-up run. Banner with the build
   id, `CHECK` rows, the isolation harness, `END`. `tools/v3_bench_report.py <log>` judges a captured log.

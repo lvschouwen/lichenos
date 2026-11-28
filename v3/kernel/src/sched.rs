@@ -6,7 +6,7 @@
 //! hand-off: core 0 (the services core) fills core 1's table before it sends OP_PROCS, and reads it back after core 1
 //! replied (`procs`). The mailbox push and pop (release, acquire) order both. Who judges the processes is the
 //! supervisor (`Supervise`, chosen at build time, #659): in a check build the #607/#613 isolation harness on core 0
-//! (`tests`) or the process stage on core 1 (`procs`); in prod the process manager (`kernel`).
+//! (`tests`) or the process stage on core 1 (`procs`); in prod the process manager (`prod`).
 use crate::global::Global;
 use crate::handles::Handles;
 use crate::trap::Context;
@@ -123,7 +123,7 @@ pub trait Supervise {
 #[cfg(feature = "check")]
 pub type Sup = CheckSup;
 #[cfg(not(feature = "check"))]
-pub type Sup = crate::kernel::ProdSup;
+pub type Sup = crate::prod::ProdSup;
 
 /// The check build's supervisor of a hart's table, picked at run time per stage: the isolation harness or the process
 /// stage. `CheckSup` dispatches on it.

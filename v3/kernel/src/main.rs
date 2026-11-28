@@ -4,7 +4,7 @@
 //! - `esp32p4` + `check`: the RAM-only bring-up image for the real chip (#611): banner, bench CHECK lines, END.
 //!   M-mode traps, the tick, PMP and core 1 are #612; the run ends with the same 21 isolation cases as qemu-virt,
 //!   apps in NOLOAD L2MEM slots (#613).
-//! - `esp32p4` without `check` (prod): the persistent kernel (`kernel`): it boots, starts its apps on core 1, serves
+//! - `esp32p4` without `check` (prod): the persistent kernel (`prod`): it boots, starts its apps on core 1, serves
 //!   them from core 0 and runs for good. No row, harness or test stub is compiled in.
 //!
 //! Neither writes flash. `perf` adds the scheduler's cycle samples to either profile.
@@ -46,7 +46,7 @@ mod timebase;
 
 // prod (#659): the persistent kernel's boot sequence, its process manager and its boot trap path.
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
-mod kernel;
+mod prod;
 
 // check: the isolation harness (#607, #613) on both platforms, and the ESP32-P4 bring-up rows with their own trap
 // path (mtrap), process stages and bench operations. Never in prod.
@@ -115,7 +115,7 @@ extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {
     #[cfg(feature = "check")]
     bringup::run(hart, boot_info);
     #[cfg(not(feature = "check"))]
-    kernel::run(hart, boot_info)
+    prod::run(hart, boot_info)
 }
 
 #[panic_handler]

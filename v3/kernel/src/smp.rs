@@ -60,7 +60,7 @@ pub const OP_URUN: u32 = 7;
 pub const OP_BOOT: u32 = 8;
 /// Run the processes core 0 prepared in core 1's table. A check build runs one stage (#617, `procs::stage`): a[0]
 /// deadline ms, a[1] idle ticks to wait for (0: the defaults), reply: see `procs::stage`. Prod runs them for good
-/// (`kernel::core1_run`) and never replies.
+/// (`prod::core1_run`) and never replies.
 pub const OP_PROCS: u32 = 9;
 /// Core 1 -> core 0 (#619): process a[0] on core 1 made syscall a[1]; for WRITE a[2] is the length of the bytes in
 /// that process's bounce buffer (`forward`). Reply (on TO_C1) a = [process, result as isize, 0, 0, 0, 0].
@@ -318,7 +318,7 @@ extern "C" fn kmain1() -> ! {
         }
         let a = match m.op {
             #[cfg(not(feature = "check"))]
-            OP_PROCS => crate::kernel::core1_run(),
+            OP_PROCS => crate::prod::core1_run(),
             #[cfg(feature = "check")]
             OP_PING => m.a.map(|x| !x),
             #[cfg(feature = "check")]
