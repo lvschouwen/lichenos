@@ -1,25 +1,32 @@
-//! The reap fence (#664) against a model of both harts: interleavings of alloc, grant, drop, the three steps of a PMP
-//! reload (pick + take, write, publish), revoke, free, release and a U scribble through whatever view a hart has
-//! loaded. The scheduler side is allowed to misbehave: it may record a drop and keep the view in its PCB, or pick
-//! another hart's view (review-664 F1, F2); the reload then applies `fence::may_load`, and a refusal halts the system
-//! (the run ends, which is safe).
+//! The reap fence (#664, #670) against a model of both harts: interleavings of alloc, grant, building views from any
+//! subset of an owner's grants (new or replacing), drop, the three steps of a PMP reload (pick + take, write,
+//! publish), revoke, free, release and a U scribble through whatever view a hart has loaded. Views are real `View`s
+//! built by `Palloc::view` (one live view per owner and hart, a replacement consumes the old one); the scheduler may
+//! still misbehave by picking another hart's view, which `fence::may_load` refuses (the kernel halts: the run ends,
+//! which is safe).
 //!
-//! The oracle never reads the allocator's bookkeeping: every view remembers which allocation it was granted from, and
-//! (1) a block the allocator frees is in no loaded or half-loaded view on either hart, (2) a view is only ever loaded
-//! while its allocation is still live (so no stale view, left in a PCB, reaches the next owner's memory), and (3) a
-//! page the allocator grants reads zero. Deliberately broken protocols (publish without a reload, an ack without a
-//! sequence number, no load check, no hart check) show the oracle catches what it is meant to.
+//! The oracle never reads the allocator's bookkeeping: every view remembers which allocations it was built from, and
+//! (1) a block the allocator frees is in no saved, half-loaded or loaded view on either hart, (2) a view is only ever
+//! loaded while its allocations are live, and (3) a page the allocator grants reads zero. Deliberately broken
+//! protocols (publish without a reload, an ack without a sequence number, no hart check, several live views per owner
+//! and hart: #670) show the oracle catches what it is meant to.
 use super::*;
+use crate::pmp::{plan, GRAN_P4};
+use crate::view::View;
 use std::format;
 use std::string::String;
 use std::vec;
 
-/// One view: a grant of one block, and the allocation (index into `issued`) it was granted from.
-#[derive(Clone, Copy, Debug)]
-struct ViewM {
+/// What the model knows of a view: its tag and the blocks (with their allocation index) it reaches.
+#[derive(Clone, Debug)]
+struct Meta {
     tag: Tag,
-    block: Block,
-    alloc: usize,
+    blocks: Vec<(Block, usize)>,
+}
+
+struct Saved {
+    view: View,
+    meta: Meta,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,9 +39,11 @@ enum Phase {
 }
 
 struct HartM {
-    saved: Vec<ViewM>,
-    loaded: Option<ViewM>,
-    picked: Option<ViewM>,
+    /// Grants core 0 issued for this hart, with their allocation index: the stuff views are built from.
+    grants: Vec<(Grant, usize)>,
+    saved: Vec<Saved>,
+    loaded: Option<Meta>,
+    picked: Option<Meta>,
     phase: Phase,
     drops: Drops,
     taken: Drops,
@@ -42,6 +51,7 @@ struct HartM {
 impl HartM {
     fn new() -> HartM {
         HartM {
+            grants: Vec::new(),
             saved: Vec::new(),
             loaded: None,
             picked: None,
@@ -49,6 +59,9 @@ impl HartM {
             drops: Drops::EMPTY,
             taken: Drops::EMPTY,
         }
+    }
+    fn metas(&self) -> impl Iterator<Item = &Meta> {
+        self.saved.iter().map(|s| &s.meta).chain(self.loaded.iter()).chain(self.picked.iter())
     }
 }
 
@@ -59,10 +72,11 @@ enum Mutant {
     PublishOnDrop,
     /// Acks carry no sequence number: any drop of an owner covers every grant.
     NoSeq,
-    /// The reload skips `may_load`'s sequence check: a dropped view can be loaded again (F2).
-    NoLoadCheck,
-    /// The reload skips `may_load`'s hart check: another hart's view can be loaded (F1).
+    /// The reload skips `may_load`'s hart check: another hart's view can be loaded (#664 F1).
     NoHartCheck,
+    /// Views are built past `Palloc::view` (#670 before the fix): several live views per owner and hart, each tagged
+    /// with its newest grant.
+    MultiView,
 }
 
 struct Published([[u32; OWNERS]; HARTS], Mutant);
@@ -87,13 +101,21 @@ enum Op {
         pick: usize,
         hart: usize,
     },
-    /// The honest end of a process: every view of `owner` leaves the hart's PCBs, each one's drop recorded.
+    /// Build a view of `owner` on `hart` from the grants `mask` picks; `replace` hands in its current view.
+    Build {
+        hart: usize,
+        owner: usize,
+        mask: u8,
+        replace: bool,
+    },
+    /// The end of a process: every view of `owner` leaves the hart's PCBs, each one's drop recorded.
     Drop {
         hart: usize,
         owner: usize,
     },
-    /// A buggy scheduler: records the drop of one saved view and keeps it (and any others of its owner).
-    DropKeep {
+    /// One saved view (any owner) leaves the hart's PCBs, its drop recorded (with one view per owner and hart, the
+    /// same as `Drop`; with several, #670's case).
+    DropOne {
         hart: usize,
         pick: usize,
     },
@@ -136,8 +158,9 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => (0..MOWNERS, any::<bool>(), 0u32..3).prop_map(|(owner, exec, pages_log2)| Op::Alloc { owner, exec, pages_log2 }),
         4 => (any::<usize>(), h.clone()).prop_map(|(pick, hart)| Op::Grant { pick, hart }),
+        4 => (h.clone(), 0..MOWNERS, 1u8..16, proptest::bool::weighted(0.5)).prop_map(|(hart, owner, mask, replace)| Op::Build { hart, owner, mask, replace }),
         4 => (h.clone(), 0..MOWNERS).prop_map(|(hart, owner)| Op::Drop { hart, owner }),
-        1 => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::DropKeep { hart, pick }),
+        1 => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::DropOne { hart, pick }),
         3 => (h.clone(), any::<usize>(), proptest::bool::weighted(0.1)).prop_map(|(hart, pick, other)| Op::Begin { hart, pick, other }),
         3 => h.clone().prop_map(|hart| Op::Write { hart }),
         3 => h.clone().prop_map(|hart| Op::Publish { hart }),
@@ -185,8 +208,7 @@ impl Model {
         from.get((pick / 4) % from.len().max(1)).copied()
     }
 
-    /// The allocations in `before` whose blocks the allocator no longer holds are dead now; none may be in a loaded
-    /// or half-loaded view.
+    /// The allocations in `before` whose blocks the allocator no longer holds are dead now; none may be in any view.
     fn check_freed(&mut self, before: &[Block]) -> Result<(), String> {
         let now: Vec<Block> = self.a.blocks().collect();
         for b in before.iter().filter(|b| !now.contains(b)) {
@@ -194,38 +216,82 @@ impl Model {
                 e.2 = false;
             }
             for (h, hart) in self.harts.iter().enumerate() {
-                if let Some(v) = hart
-                    .loaded
-                    .iter()
-                    .chain(hart.picked.iter())
-                    .find(|v| overlaps(v.block.off, v.block.len, b.off, b.len))
-                {
-                    return Err(format!("hart {h} still holds {v:x?} over freed {b:x?}"));
+                for m in hart.metas() {
+                    if m.blocks.iter().any(|(x, _)| overlaps(x.off, x.len, b.off, b.len)) {
+                        return Err(format!("hart {h} still holds a view {:?} over freed {b:x?}", m.tag));
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    /// What the reload on `hart` checks before it writes the PMP (the kernel's `pmp::switch`/`load_view`).
-    fn may_load(&self, hart: usize, v: &ViewM) -> bool {
-        let hm = &self.harts[hart];
-        let o = v.tag.owner();
-        let acked = hm.taken.pending(o).max(hm.drops.pending(o)).max(self.acks.0[hart][o]);
-        let t = v.tag;
-        match self.mutant {
-            Mutant::NoLoadCheck => t.hart() == hart,
-            Mutant::NoHartCheck => fence::may_load(&Tag { hart: hart as u8, ..t }, hart, acked),
-            _ => fence::may_load(&t, hart, acked),
-        }
-    }
-
-    fn record_drop(&mut self, hart: usize, v: &ViewM) {
+    /// The hart drops `v` (the kernel's `pmp::view_dropped`, which consumes it).
+    fn record_drop(&mut self, hart: usize, v: View) {
         let hm = &mut self.harts[hart];
-        hm.drops.dropped(&v.tag);
+        hm.drops.dropped(&v.tag().unwrap());
         if self.mutant == Mutant::PublishOnDrop {
             let acks = &mut self.acks.0[hart];
             hm.drops.take().publish(|o, s| acks[o] = acks[o].max(s));
+        }
+    }
+
+    /// What the reload on `hart` checks before it writes the PMP (the kernel's `pmp::switch`/`load_view`).
+    fn may_load(&self, hart: usize, t: &Tag) -> bool {
+        let hm = &self.harts[hart];
+        let o = t.owner();
+        let acked = hm.taken.pending(o).max(hm.drops.pending(o)).max(self.acks.0[hart][o]);
+        match self.mutant {
+            Mutant::NoHartCheck => fence::may_load(&Tag { hart: hart as u8, ..*t }, hart, acked),
+            _ => fence::may_load(t, hart, acked),
+        }
+    }
+
+    /// Build a view of `owner` on `hart` from the live grants `mask` picks (the first four of that owner). With
+    /// `replace`, the hart's current view of the owner is handed in; a refused replacement keeps it where it was.
+    fn build(&mut self, hart: usize, owner: usize, mask: u8, replace: bool) {
+        if self.harts[hart].phase != Phase::Idle {
+            return; // a hart is sequential: its PCBs change between reloads only
+        }
+        let chosen: Vec<(Grant, usize)> = self.harts[hart]
+            .grants
+            .iter()
+            .filter(|(g, i)| g.tag().owner() == owner && self.issued[*i].2)
+            .take(4)
+            .enumerate()
+            .filter(|(k, _)| mask & (1 << k) != 0)
+            .map(|(_, x)| *x)
+            .collect();
+        let regions: Vec<Region> = chosen.iter().map(|(g, _)| g.region()).collect();
+        let Ok(p) = plan(&regions, GRAN_P4) else { return };
+        let grants: Vec<Grant> = chosen.iter().map(|(g, _)| *g).collect();
+        let blocks: Vec<(Block, usize)> = chosen.iter().map(|(g, i)| (g.block(), *i)).collect();
+        let built = if self.mutant == Mutant::MultiView {
+            // Before #670: any number of views, each exposing its blocks up to its own newest grant.
+            let v = View::with_grants(p, GRAN_P4, &grants, 0);
+            for g in grants.iter().filter(|_| v.is_some()) {
+                if let Some(i) = self.a.lookup(g.block.owner, g.handle) {
+                    self.a.slots[i].exposed[hart] = self.a.slots[i].exposed[hart].max(g.tag().seq());
+                }
+            }
+            v
+        } else {
+            let hm = &mut self.harts[hart];
+            let at = hm.saved.iter().position(|s| s.meta.tag.owner() == owner).filter(|_| replace);
+            let old = at.map(|i| hm.saved.remove(i));
+            let old_meta = old.as_ref().map(|o| o.meta.clone());
+            let mut rep = old.map(|o| o.view);
+            // The real acknowledgements: the NoSeq mutant breaks only the reap gate's view of them.
+            let raw = Published(self.acks.0, Mutant::None);
+            let r = self.a.view(p, GRAN_P4, &grants, &mut rep, &raw);
+            if let (Some(view), Some(meta)) = (rep, old_meta) {
+                self.harts[hart].saved.push(Saved { view, meta });
+            }
+            r.ok()
+        };
+        if let Some(v) = built {
+            let meta = Meta { tag: v.tag().unwrap(), blocks };
+            self.harts[hart].saved.push(Saved { view: v, meta });
         }
     }
 
@@ -252,30 +318,32 @@ impl Model {
                         if !live || g.block() != b || g.tag().hart() != hart || g.tag().owner() != b.owner {
                             return Err(format!("granted {g:x?} for a dead or other handle"));
                         }
-                        self.harts[hart].saved.push(ViewM { tag: g.tag(), block: b, alloc: i });
+                        self.harts[hart].grants.push((g, i));
                     }
                     Err(Error::Revoked) | Err(Error::BadHandle) => {}
                     Err(e) => return Err(format!("grant: {e:?}")),
                 }
             }
+            Op::Build { hart, owner, mask, replace } => self.build(hart, owner, mask, replace),
             Op::Drop { hart, owner } => {
                 if self.harts[hart].phase != Phase::Idle {
                     return Ok(()); // a hart is sequential: no drop in the middle of its own reload
                 }
-                let gone: Vec<ViewM> =
-                    self.harts[hart].saved.iter().copied().filter(|v| v.tag.owner() == owner).collect();
-                self.harts[hart].saved.retain(|v| v.tag.owner() != owner);
-                for v in &gone {
-                    self.record_drop(hart, v);
+                let hm = &mut self.harts[hart];
+                let (gone, keep): (Vec<Saved>, Vec<Saved>) =
+                    core::mem::take(&mut hm.saved).into_iter().partition(|s| s.meta.tag.owner() == owner);
+                hm.saved = keep;
+                for s in gone {
+                    self.record_drop(hart, s.view);
                 }
             }
-            Op::DropKeep { hart, pick } => {
-                let hm = &self.harts[hart];
+            Op::DropOne { hart, pick } => {
+                let hm = &mut self.harts[hart];
                 if hm.phase != Phase::Idle || hm.saved.is_empty() {
                     return Ok(());
                 }
-                let v = hm.saved[pick % hm.saved.len()];
-                self.record_drop(hart, &v);
+                let sv = hm.saved.remove(pick % hm.saved.len());
+                self.record_drop(hart, sv.view);
             }
             Op::Begin { hart, pick, other } => {
                 if self.harts[hart].phase != Phase::Idle {
@@ -283,11 +351,10 @@ impl Model {
                 }
                 // One of the PCBs' views, or (the extra pick) one with no PSRAM, like the stub or another slot.
                 let from = &self.harts[if other { 1 - hart } else { hart }].saved;
-                let picked = from.get(pick % (from.len() + 1)).copied();
+                let picked = from.get(pick % (from.len() + 1)).map(|s| s.meta.clone());
                 let hm = &mut self.harts[hart];
                 hm.taken = hm.drops.take();
-                if let Some(v) = picked.filter(|v| !self.may_load(hart, v)) {
-                    let _ = v;
+                if picked.as_ref().is_some_and(|m| !self.may_load(hart, &m.tag)) {
                     self.halted = true; // the kernel halts instead of loading it
                     return Ok(());
                 }
@@ -299,8 +366,8 @@ impl Model {
                 if hm.phase == Phase::Begun {
                     hm.loaded = hm.picked.take();
                     hm.phase = Phase::Written;
-                    if let Some(v) = hm.loaded.filter(|v| !self.issued[v.alloc].2) {
-                        return Err(format!("hart {hart} loaded {v:x?}, whose allocation is gone"));
+                    if let Some(m) = hm.loaded.as_ref().filter(|m| m.blocks.iter().any(|(_, i)| !self.issued[*i].2)) {
+                        return Err(format!("hart {hart} loaded {m:x?}, whose allocation is gone"));
                     }
                 }
             }
@@ -347,9 +414,11 @@ impl Model {
                 Err(e) => return Err(format!("release: {e:?}")),
             },
             Op::Scribble { hart } => {
-                // U stores through its loaded view: only a data block is writable.
-                if let Some(v) = self.harts[hart].loaded.filter(|v| v.block.kind == Kind::Data) {
-                    self.mem.write(v.block.off, v.block.len, 0xEE);
+                // U stores through its loaded view: only data blocks are writable.
+                if let Some(m) = self.harts[hart].loaded.clone() {
+                    for (b, _) in m.blocks.iter().filter(|(b, _)| b.kind == Kind::Data) {
+                        self.mem.write(b.off, b.len, 0xEE);
+                    }
                 }
             }
             Op::FailNextZero => self.mem.fail = true,
@@ -389,8 +458,9 @@ fn teardown(m: &mut Model) -> Result<(), String> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1000))]
 
-    /// No interleaving of grants, drops (honest or not), reloads, revokes and reaps on two harts frees a block that a
-    /// loaded view still reaches, ever loads a view whose allocation is gone, or grants a dirty page.
+    /// No interleaving of grants, view builds and replacements, drops, reloads, revokes and reaps on two harts frees a
+    /// block that any view still reaches (saved, half-loaded or loaded), ever loads a view whose allocation is gone, or
+    /// grants a dirty page.
     #[test]
     fn no_reap_while_any_view_reaches_the_block(ops in proptest::collection::vec(op(), 1..120)) {
         let r = run(Mutant::None, &ops);
@@ -410,11 +480,12 @@ proptest! {
     }
 }
 
-/// Owner 0's data block granted to hart 1, loaded there, then its process ends (the views are dropped).
+/// Owner 0's data block granted to hart 1, a view of it built and loaded there, then its process ends.
 fn loaded_on_core1() -> Vec<Op> {
     vec![
         Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
         Op::Grant { pick: 1, hart: 1 },
+        Op::Build { hart: 1, owner: 0, mask: 1, replace: false },
         Op::Begin { hart: 1, pick: 0, other: false },
         Op::Write { hart: 1 },
         Op::Publish { hart: 1 },
@@ -423,9 +494,25 @@ fn loaded_on_core1() -> Vec<Op> {
 }
 
 fn caught(m: Mutant, ops: &[Op], what: &str) {
-    assert!(run(Mutant::None, ops).is_ok(), "{what}: the real protocol must pass");
+    let ok = run(Mutant::None, ops);
+    assert!(ok.is_ok(), "{what}: the real protocol must pass: {ok:?}");
     let e = run(m, ops).expect_err(what);
     assert!(e.contains("hart 1"), "{m:?}: {e}");
+}
+
+/// #670: V1 = {X}, V2 = {X, Y} of one owner on hart 1; V2 is dropped, X reaped, V1 still saved.
+fn two_views() -> Vec<Op> {
+    vec![
+        Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
+        Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
+        Op::Grant { pick: 1, hart: 1 },                              // X
+        Op::Grant { pick: 5, hart: 1 },                              // Y
+        Op::Build { hart: 1, owner: 0, mask: 0b01, replace: false }, // V1 = {X}
+        Op::Build { hart: 1, owner: 0, mask: 0b11, replace: false }, // V2 = {X, Y}: refused unless MultiView
+        Op::DropOne { hart: 1, pick: 1 },                            // V2 (V1 stays saved)
+        Op::Reload { hart: 1, pick: usize::MAX },
+        Op::Free { pick: 1 },
+    ]
 }
 
 #[test]
@@ -440,27 +527,18 @@ fn the_oracle_catches_each_broken_protocol() {
         Op::Release { owner: 0 },
         Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
         Op::Grant { pick: 1, hart: 1 },
+        Op::Build { hart: 1, owner: 0, mask: 1, replace: false },
         Op::Begin { hart: 1, pick: 0, other: false },
         Op::Write { hart: 1 },
         Op::Publish { hart: 1 },
         Op::Release { owner: 0 },
     ]);
     caught(Mutant::NoSeq, &stale, "an ack without a sequence number");
-    // F2: the scheduler records the drop but keeps the view; after the reap it loads it again.
-    let keep = vec![
-        Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
-        Op::Grant { pick: 1, hart: 1 },
-        Op::DropKeep { hart: 1, pick: 0 },
-        Op::Reload { hart: 1, pick: usize::MAX },
-        Op::Release { owner: 0 },
-        Op::Begin { hart: 1, pick: 0, other: false },
-        Op::Write { hart: 1 },
-    ];
-    caught(Mutant::NoLoadCheck, &keep, "a dropped view loaded again");
-    // F1: core 0's view loaded on core 1; core 1 never acknowledges what it was never granted.
+    // #664 F1: core 0's view loaded on core 1; core 1 never acknowledges what it was never granted.
     let cross = vec![
         Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
         Op::Grant { pick: 1, hart: 0 },
+        Op::Build { hart: 0, owner: 0, mask: 1, replace: false },
         Op::Begin { hart: 1, pick: 0, other: true },
         Op::Write { hart: 1 },
         Op::Drop { hart: 0, owner: 0 },
@@ -468,20 +546,62 @@ fn the_oracle_catches_each_broken_protocol() {
         Op::Release { owner: 0 },
     ];
     caught(Mutant::NoHartCheck, &cross, "another hart's view loaded");
+    // #670: with several live views per owner and hart, dropping V2 acknowledges X while V1 holds it.
+    caught(Mutant::MultiView, &two_views(), "one view's drop acknowledging another view's block");
+}
+
+/// #670, the issue's scenario on the real API: the second view is refused while the first is live, a replacement
+/// consumes the first, and once the replacement is dropped and acknowledged X (and Y) can be reaped with no view left.
+#[test]
+fn one_live_view_per_owner_and_hart() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let mut acks = Published([[0; OWNERS]; HARTS], Mutant::None);
+    let (hx, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
+    let (hy, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
+    let gx = a.grant(0, hx, 1).unwrap();
+    let gy = a.grant(0, hy, 1).unwrap();
+    let px = || plan(&[gx.region()], GRAN_P4).unwrap();
+    let pxy = || plan(&[gx.region(), gy.region()], GRAN_P4).unwrap();
+    let v1 = a.view(px(), GRAN_P4, &[gx], &mut None, &acks).unwrap();
+    assert_eq!(a.view(pxy(), GRAN_P4, &[gx, gy], &mut None, &acks), Err(Error::ViewLive), "V1 is live");
+    // A view on the other hart is independent.
+    let gx0 = a.grant(0, hx, 0).unwrap();
+    assert!(a.view(px(), GRAN_P4, &[gx0], &mut None, &acks).is_ok());
+    let mut old = Some(v1);
+    let v2 = a.view(pxy(), GRAN_P4, &[gx, gy], &mut old, &acks).unwrap();
+    assert!(old.is_none(), "the replacement consumed V1");
+    // Rebuilding X alone keeps V2's tag: dropping the newest view covers everything its predecessors held.
+    let mut old = Some(v2);
+    let v3 = a.view(px(), GRAN_P4, &[gx], &mut old, &acks).unwrap();
+    assert_eq!(v3.tag().unwrap().seq(), gy.tag().seq());
+    let mut d = Drops::EMPTY;
+    d.dropped(&v3.tag().unwrap());
+    assert_eq!(a.free(0, hy, &acks, &mut mem), Err(Error::InView), "dropped, not published");
+    d.publish(|o, s| acks.0[1][o] = s);
+    acks.0[0][0] = gx0.tag().seq();
+    assert_eq!(a.free(0, hy, &acks, &mut mem), Ok(true), "Y: no view left on hart 1");
+    assert_eq!(a.free(0, hx, &acks, &mut mem), Ok(true), "X: no view left on either hart");
+    // An acknowledged grant cannot make a new view (the hart would refuse to load it).
+    let (hz, _) = a.alloc(1, Kind::Data, PAGE, &mut mem).unwrap();
+    let gz = a.grant(1, hz, 1).unwrap();
+    acks.0[1][1] = gz.tag().seq();
+    let pz = plan(&[gz.region()], GRAN_P4).unwrap();
+    assert_eq!(a.view(pz, GRAN_P4, &[gz], &mut None, &acks), Err(Error::BadView));
 }
 
 #[test]
-fn a_kept_or_foreign_view_halts_the_reload() {
-    for (hart, other, drop) in [(1, false, true), (1, true, false)] {
-        let mut m = Model::new(Mutant::None);
-        m.step(&Op::Alloc { owner: 0, exec: false, pages_log2: 0 }).unwrap();
-        m.step(&Op::Grant { pick: 1, hart: if other { 0 } else { 1 } }).unwrap();
-        if drop {
-            m.step(&Op::DropKeep { hart, pick: 0 }).unwrap();
-        }
-        m.step(&Op::Begin { hart, pick: 0, other }).unwrap();
-        assert!(m.halted, "hart {hart} other {other}: the reload must refuse the view");
+fn a_foreign_view_halts_the_reload() {
+    let mut m = Model::new(Mutant::None);
+    for op in [
+        Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
+        Op::Grant { pick: 1, hart: 0 },
+        Op::Build { hart: 0, owner: 0, mask: 1, replace: false },
+        Op::Begin { hart: 1, pick: 0, other: true },
+    ] {
+        m.step(&op).unwrap();
     }
+    assert!(m.halted, "the reload must refuse another hart's view");
 }
 
 #[test]
@@ -511,8 +631,13 @@ fn a_block_never_granted_needs_no_ack_and_a_granted_one_needs_every_hart() {
     assert_eq!(m.a.release_owner(1, &m.acks, &mut m.mem), Ok(true));
     m.step(&Op::Alloc { owner: 1, exec: false, pages_log2: 0 }).unwrap();
     let (h, _, _) = m.issued[1];
-    let s0 = m.a.grant(1, h, 0).unwrap().tag().seq();
-    let s1 = m.a.grant(1, h, 1).unwrap().tag().seq();
+    let g0 = m.a.grant(1, h, 0).unwrap();
+    let g1 = m.a.grant(1, h, 1).unwrap();
+    // A grant that never became a view exposes nothing; the views are what count.
+    let pv = |g: &Grant| plan(&[g.region()], GRAN_P4).unwrap();
+    let raw = Published([[0; OWNERS]; HARTS], Mutant::None);
+    let s0 = m.a.view(pv(&g0), GRAN_P4, &[g0], &mut None, &raw).unwrap().tag().unwrap().seq();
+    let s1 = m.a.view(pv(&g1), GRAN_P4, &[g1], &mut None, &raw).unwrap().tag().unwrap().seq();
     assert!(s1 > s0);
     m.acks.0[0][1] = s0;
     assert_eq!(m.a.free(1, h, &m.acks, &mut m.mem), Err(Error::InView), "hart 1 has not acknowledged");

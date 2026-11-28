@@ -16,7 +16,8 @@
 //!   from it (`pmp::view_dropped`, the tag comes from the view) and completed a verified PMP reload since
 //!   (`pmp::Published`, the fence in `palloc::fence`). Until then it returns None and keeps them; a grant never
 //!   acknowledged keeps its block for good (fails closed). Enforced on the hart side: a view reaches PSRAM only as a
-//!   tagged `View::with_grants`, and `pmp` halts rather than load one on another hart or one a drop covers. Both
+//!   view built by `view` (`Palloc::view`: one live view per owner and hart, a replacement consumes the old one,
+//!   #670), and `pmp` halts rather than load one on another hart or one a drop covers. Both
 //!   harts' shadows are checked as well (defence in depth). The process side (#659) has to call
 //!   `pmp::view_dropped` for every view it drops; a view never reported keeps its block.
 //! - **Metadata:** the allocator is a zero-initialised static, so it lives in bss in L2MEM. Nothing in-band in PSRAM.
@@ -31,6 +32,8 @@ use crate::kprintln;
 use crate::platform::{self, hw};
 use hw::psram::{self, map};
 use lichen_kcore::palloc::{self, Block, Error, Grant, Handle, Kind, Palloc, Scrub, UNCACHED_BASE};
+use lichen_kcore::pmp::Region;
+use lichen_kcore::view::View;
 
 const PAGES: usize = map::MAPPED_BYTES / map::PAGE_BYTES;
 pub use palloc::{DATA_ARENA, EXEC_ARENA};
@@ -123,10 +126,20 @@ fn block(owner: usize, h: Handle) -> Option<Block> {
 }
 
 /// `owner`'s live block `h` for a view that `hart` loads: its U region (the cached alias, `u_region_ok`) and tag.
-/// Build the view with `pmp::checked_grants`, load it only on `hart`, and pass it to `pmp::view_dropped` when it
-/// goes. None for a stale, revoked or foreign handle.
+/// Build the view with `view`, load it only on `hart`, and pass it to `pmp::view_dropped` when it goes. None for a
+/// stale, revoked or foreign handle.
 pub fn grant(owner: usize, h: Handle, hart: usize) -> Option<Grant> {
     with(|a| a.grant(owner, h, hart)).ok()
+}
+
+/// The PSRAM view of `regions` (the grants' regions among them) from `grants`, all of one owner for one hart
+/// (`Palloc::view`, #670): one live view per owner and hart, so the owner's current view there must be handed in
+/// `replaces` (taken on success, left on an error). `ViewLive` without it, `BadView` for an unsafe plan, PSRAM no
+/// grant covers, a stale grant, or one the hart already acknowledged.
+pub fn view(regions: &[Region], grants: &[Grant], replaces: &mut Option<View>) -> Result<View, Error> {
+    let g = crate::pmp::gran();
+    let plan = lichen_kcore::pmp::plan(regions, g).map_err(|_| Error::BadView)?;
+    with(|a| a.view(plan, g, grants, replaces, &crate::pmp::Published))
 }
 
 /// Copy `code` into `owner`'s exec block `h` and make it visible to instruction fetch (both ICaches, `fence.i` on

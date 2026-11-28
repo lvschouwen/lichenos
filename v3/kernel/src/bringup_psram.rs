@@ -71,8 +71,8 @@ fn stub_region() -> Region {
     Region { base: utext as u32, end: (utext + UPAGE) as u64, perm: R | X }
 }
 
-/// The newest view per owner the rows built (core 0 only, like the rows): what `unload` reports dropped. Dropping
-/// the newest covers the older ones too (they can no longer be loaded).
+/// The live view per owner the rows built (core 0 only, like the rows): what `unload` reports dropped. A row that
+/// builds another view of the owner replaces it (`psram::view`).
 /// MaybeUninit plus a flag rather than `Option<View>`: None of it is not all zero, which would put ~1 KB in .data.
 static VIEWS: Global<([MaybeUninit<View>; OWNERS], [bool; OWNERS])> =
     Global::new(([const { MaybeUninit::uninit() }; OWNERS], [false; OWNERS]));
@@ -84,12 +84,26 @@ fn load_granted(app: &App, extra: &[Region]) -> Region {
     let r = g.region();
     let mut regions = [r; 2];
     regions[1..1 + extra.len()].copy_from_slice(extra);
-    let v = crate::pmp::checked_grants(&regions[..1 + extra.len()], &[g]);
+    // The owner's earlier view (a row ran it before) is replaced: one live view per owner and hart (#670).
+    let mut old = take_view(app.owner);
+    let Ok(v) = psram::view(&regions[..1 + extra.len()], &[g], &mut old) else { platform::exit(4) };
+    crate::pmp::load_view(&v);
+    put_view(app.owner, v);
+    r
+}
+
+/// The rows' live view of `owner`, taken out of VIEWS.
+fn take_view(owner: usize) -> Option<View> {
     // SAFETY: core 0's bring-up rows, the only user; no other reference is live.
     let (views, set) = unsafe { VIEWS.get() };
-    (views[app.owner], set[app.owner]) = (MaybeUninit::new(v), true);
-    crate::pmp::load_view(&v);
-    r
+    // SAFETY: `set` says put_view wrote this entry, and clearing it hands the value out once.
+    core::mem::take(&mut set[owner]).then(|| unsafe { views[owner].assume_init_read() })
+}
+
+fn put_view(owner: usize, v: View) {
+    // SAFETY: core 0's bring-up rows, the only user; no other reference is live.
+    let (views, set) = unsafe { VIEWS.get() };
+    (views[owner], set[owner]) = (MaybeUninit::new(v), true);
 }
 
 /// Load the view of `app`: the stub page R+X and its block. Returns sp (the block's top).
@@ -99,11 +113,8 @@ fn view_of(app: &App) -> usize {
 
 /// Report the rows' newest view of `owner` dropped (nothing for an owner without one).
 fn drop_views(owner: usize) {
-    // SAFETY: core 0's bring-up rows, the only user; no other reference is live.
-    let (views, set) = unsafe { VIEWS.get() };
-    if core::mem::take(&mut set[owner]) {
-        // SAFETY: `set` says load_granted wrote this entry.
-        crate::pmp::view_dropped(unsafe { views[owner].assume_init_ref() });
+    if let Some(v) = take_view(owner) {
+        crate::pmp::view_dropped(v);
     }
 }
 

@@ -52,6 +52,12 @@ impl Acks for NoAcks {
 }
 const NONE: NoAcks = NoAcks;
 
+/// A view of `g` alone, built the only way a PSRAM view is built (`Palloc::view`): this is what exposes the block.
+fn view_of(a: &mut Palloc, g: Grant) -> crate::view::View {
+    let p = crate::pmp::plan(&[g.region()], crate::pmp::GRAN_P4).unwrap();
+    a.view(p, crate::pmp::GRAN_P4, &[g], &mut None, &NONE).unwrap()
+}
+
 const EXEC: (usize, usize) = (0x10_0000, 64 * PAGE);
 const DATA: (usize, usize) = (0x20_0000, 256 * PAGE);
 
@@ -394,7 +400,8 @@ fn an_owner_being_reaped_gets_no_new_block() {
     let mut a = fresh(1 << 20);
     let mut mem = Mem::new();
     let (h, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
-    let seq = a.grant(0, h, 1).unwrap().tag().seq();
+    let g = a.grant(0, h, 1).unwrap();
+    let seq = view_of(&mut a, g).tag().unwrap().seq();
     assert_eq!(a.release_owner(0, &NONE, &mut mem), Err(Error::InView));
     assert_eq!(a.alloc(0, Kind::Data, PAGE, &mut mem).map(|_| ()), Err(Error::Revoked), "the old life is not reaped");
     assert!(a.alloc(1, Kind::Data, PAGE, &mut mem).is_ok(), "other owners are not held up");
@@ -419,7 +426,8 @@ fn grants_stop_when_the_sequence_runs_out() {
 fn configure_refuses_to_forget_a_granted_block() {
     let mut a = fresh(1 << 20);
     let (h, _) = a.alloc(0, Kind::Data, PAGE, &mut Mem::new()).unwrap();
-    a.grant(0, h, 0).unwrap();
+    let g = a.grant(0, h, 0).unwrap();
+    let _v = view_of(&mut a, g);
     let _ = a.configure(EXEC, DATA);
 }
 

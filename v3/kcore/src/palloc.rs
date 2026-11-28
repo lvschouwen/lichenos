@@ -26,6 +26,7 @@ use crate::pmp::{Region, R, W, X};
 pub use fence::{Acks, Drops, Tag, HARTS};
 
 pub mod fence;
+mod views;
 
 pub const PAGE: usize = 4096;
 pub const GUARD: usize = PAGE;
@@ -104,6 +105,12 @@ pub enum Error {
     /// The kernel's own check (not the allocator's): a hart's loaded PMP view, per its shadow, still reaches the
     /// block. Nothing was freed.
     Visible,
+    /// `view` (#670): the owner already has a live PSRAM view on that hart, and it was not handed in to be replaced
+    /// (or the one handed in is not it). The live view is one not yet dropped and acknowledged.
+    ViewLive,
+    /// `view`: the grants or the plan do not make a safe view (mixed harts or owners, PSRAM no grant covers, a grant
+    /// whose block is gone or revoked).
+    BadView,
 }
 
 /// Zeroes physical PSRAM. `zero` returns false when the bytes may not have reached the memory (a cache sync failed).
@@ -120,6 +127,7 @@ pub trait Scrub {
 pub struct Grant {
     region: Region,
     block: Block,
+    handle: Handle,
     tag: Tag,
 }
 impl Grant {
@@ -190,7 +198,8 @@ struct Slot {
     /// No further grant or code load: the block waits for its harts' acknowledgements (#664).
     revoked: bool,
     gen: u32,
-    /// Per hart: the sequence number of the last grant of this block to it, 0 = never granted there.
+    /// Per hart: the tag of the newest view built with this block for it (`view`, #670), 0 = in no view there. A
+    /// grant that never went into a view exposes nothing.
     exposed: [u32; HARTS],
 }
 impl Slot {
@@ -208,6 +217,9 @@ pub struct Palloc {
     /// The last grant sequence number issued. Never reset (not even by `configure`): an acknowledgement from an
     /// earlier life must never cover a later grant.
     seq: u32,
+    /// Per owner and hart, the tag sequence number of the last PSRAM view built (`view`); it is live until that hart
+    /// acknowledges it. 0 = none.
+    live: [[u32; HARTS]; OWNERS],
 }
 
 const fn overlaps(a: usize, alen: usize, b: usize, blen: usize) -> bool {
@@ -230,6 +242,7 @@ impl Palloc {
         usage: [0; OWNERS],
         ready: false,
         seq: 0,
+        live: [[0; HARTS]; OWNERS],
     };
 
     /// Set the two arenas (physical `(offset, bytes)`) and drop every block. Every page starts dirty.
@@ -351,8 +364,7 @@ impl Palloc {
         }
         let seq = self.seq.checked_add(1).ok_or(Error::SeqExhausted)?;
         self.seq = seq;
-        self.slots[i].exposed[hart] = seq;
-        Ok(Grant { region, block, tag: Tag { hart: hart as u8, owner: owner as u8, seq } })
+        Ok(Grant { region, block, handle: h, tag: Tag { hart: hart as u8, owner: owner as u8, seq } })
     }
 
     /// The last grant sequence number issued (0: none yet).

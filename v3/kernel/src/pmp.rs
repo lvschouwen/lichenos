@@ -6,7 +6,7 @@
 use crate::global::Global;
 use crate::kprintln;
 use core::sync::atomic::{AtomicU32, Ordering};
-use lichen_kcore::palloc::{fence, Acks, Drops, Grant, Tag, OWNERS};
+use lichen_kcore::palloc::{fence, Acks, Drops, Tag, OWNERS};
 use lichen_kcore::pmp::{self, Entry, Region, ENTRIES};
 use lichen_kcore::view::{self, View};
 
@@ -83,12 +83,12 @@ const _: () = assert!(HARTS == lichen_kcore::palloc::HARTS);
 static DROPS: [Global<Drops>; HARTS] = [const { Global::new(Drops::EMPTY) }; HARTS];
 static DROPPED: [[AtomicU32; OWNERS]; HARTS] = [const { [const { AtomicU32::new(0) }; OWNERS] }; HARTS];
 
-/// The reap fence hook: this hart has dropped view `v` (a process ended; its PCB no longer holds it). For a view with
+/// The reap fence hook: this hart drops view `v` (consumed: a process ended, its PCB no longer holds it). For a view with
 /// PSRAM, its tag is recorded and published at this hart's next verified PMP load or switch, never before: until then
 /// the dropped view may still be the loaded one. From now on no view of that owner up to that grant loads on this
 /// hart (`check_tag`). Halts for another hart's view: it was never this hart's to drop.
 #[cfg_attr(not(all(feature = "esp32p4", feature = "check")), allow(dead_code))]
-pub fn view_dropped(v: &View) {
+pub fn view_dropped(v: View) {
     let Some(t) = v.tag() else { return };
     if t.hart() != hart() {
         kprintln!("pmp: hart {} drops a view granted for hart {}: halting", hart(), t.hart());
@@ -358,19 +358,6 @@ pub fn apply(text: usize, data: usize, len: usize) {
 pub fn app_view(text: usize, data: usize, len: usize) -> View {
     let r = |base: usize, perm| Region { base: base as u32, end: (base + len) as u64, perm };
     checked(&[r(text, pmp::R | pmp::X), r(data, pmp::R | pmp::W)])
-}
-
-/// `checked` for a view with PSRAM: `regions` (the grants' regions among them) planned and tagged with `grants`
-/// (`View::with_grants`). Exits on a plan error, an unsafe view, or PSRAM no grant covers.
-#[cfg_attr(not(all(feature = "esp32p4", feature = "check")), allow(dead_code))]
-pub fn checked_grants(regions: &[Region], grants: &[Grant]) -> View {
-    match pmp::plan(regions, gran()).map(|p| View::with_grants(p, gran(), grants)) {
-        Ok(Some(v)) => v,
-        _ => {
-            kprintln!("pmp: a planned PSRAM view is not safe or not covered by its grants (#664): halting");
-            crate::platform::exit(4)
-        }
-    }
 }
 
 /// Plan `regions` and check the result once (`View::new`, the #646 rule). Exits on a plan error or an unsafe view.

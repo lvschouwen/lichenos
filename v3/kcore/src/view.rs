@@ -11,7 +11,11 @@ use crate::pmp::{grants_only_within, needs_write, readback, view_ok, Entry, Plan
 /// A plan that passed `view_ok` at granularity `gran`. Only `new` and `with_grants` build one, so a View is always a
 /// safe U view (#646: the fixed window and deny-all entries, nothing earlier touching the window), and one that reaches
 /// PSRAM carries the tag of the grants it was built from (#664).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// Neither Copy nor Clone (#670): a PSRAM view exists once. `Palloc::view` builds it (one live view per owner and
+/// hart, a replacement consumes the old one) and `pmp::view_dropped` consumes it, so no copy can outlive the drop
+/// that acknowledged it.
+#[derive(PartialEq, Eq, Debug)]
 pub struct View {
     plan: Plan,
     gran: u32,
@@ -35,11 +39,14 @@ impl View {
         (view_ok(plan.entries(), gran) && psram_only_within(&plan, gran, &[])).then_some(View { plan, gran, tag: None })
     }
     /// A view whose PSRAM is exactly within `grants`: all for one hart and one owner, tagged with the newest sequence
-    /// number. None for no grants, mixed harts or owners, or PSRAM in the plan that no grant covers.
-    pub fn with_grants(plan: Plan, gran: u32, grants: &[Grant]) -> Option<View> {
+    /// number, or `floor` if that is newer (a replacement keeps covering what its predecessor held). None for no
+    /// grants, mixed harts or owners, or PSRAM in the plan that no grant covers. Crate-private: outside kcore a PSRAM
+    /// view comes only from `Palloc::view`, which enforces one live view per owner and hart (#670).
+    pub(crate) fn with_grants(plan: Plan, gran: u32, grants: &[Grant], floor: u32) -> Option<View> {
         let first = grants.first()?.tag();
         let same = grants.iter().all(|g| g.tag().hart() == first.hart() && g.tag().owner() == first.owner());
-        let tag = grants.iter().map(Grant::tag).max_by_key(Tag::seq)?;
+        let mut tag = grants.iter().map(Grant::tag).max_by_key(Tag::seq)?;
+        tag.seq = tag.seq.max(floor);
         let mut regions = [Region { base: 0, end: 0, perm: 0 }; 8];
         if !same || grants.len() > regions.len() {
             return None;
@@ -227,16 +234,16 @@ mod tests {
         let unc = Region { base: (r0.base as usize - CACHED_BASE + UNCACHED_BASE) as u32, end: 0, perm: R };
         let unc = Region { end: unc.base as u64 + 0x1000, ..unc };
         assert!(View::new(p(&[unc]), GRAN_P4).is_none(), "the uncached alias");
-        let v = View::with_grants(p(&[r0]), GRAN_P4, &[g0, g0b]).unwrap();
+        let v = View::with_grants(p(&[r0]), GRAN_P4, &[g0, g0b], 0).unwrap();
         assert_eq!(v.tag(), Some(g0b.tag()), "tagged with the newest grant");
         assert_eq!((v.tag().unwrap().hart(), v.tag().unwrap().owner()), (1, 0));
-        assert!(View::with_grants(p(&[r0, g1.region()]), GRAN_P4, &[g0, g1]).is_none(), "two owners");
-        assert!(View::with_grants(p(&[r0, g1.region()]), GRAN_P4, &[g0]).is_none(), "PSRAM no grant covers");
+        assert!(View::with_grants(p(&[r0, g1.region()]), GRAN_P4, &[g0, g1], 0).is_none(), "two owners");
+        assert!(View::with_grants(p(&[r0, g1.region()]), GRAN_P4, &[g0], 0).is_none(), "PSRAM no grant covers");
         let wider = Region { end: r0.end + 0x1000, ..r0 };
-        assert!(View::with_grants(p(&[wider]), GRAN_P4, &[g0]).is_none(), "past the grant");
+        assert!(View::with_grants(p(&[wider]), GRAN_P4, &[g0], 0).is_none(), "past the grant");
         let rx = Region { perm: R | X, ..r0 };
-        assert!(View::with_grants(p(&[rx]), GRAN_P4, &[g0]).is_none(), "more permission than granted");
-        assert!(View::with_grants(p(&[]), GRAN_P4, &[]).is_none(), "no grants");
+        assert!(View::with_grants(p(&[rx]), GRAN_P4, &[g0], 0).is_none(), "more permission than granted");
+        assert!(View::with_grants(p(&[]), GRAN_P4, &[], 0).is_none(), "no grants");
         assert!(View::new(p(&[]), GRAN_P4).is_some_and(|v| v.tag().is_none()));
     }
 
