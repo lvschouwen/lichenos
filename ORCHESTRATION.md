@@ -52,10 +52,12 @@ when the run ends. The old wave logs are in git history (before #483).
 2. `gh issue list --label now` and `--label needs-lucas`; the latest comment on an issue is its state.
 3. A claimed slot with no live agent holds interrupted work: read its `git log` and check log before reassigning.
 
-## Live (2026-11-28, v3 Foundation milestone, owner brief: badge is a dedicated v3 device)
-- v2 paused; v3 only. Milestone "v3 Foundation" (#659 kernel, #660 console, #661 Rust bench tool, #662 memory map, #663 acceptance, plus #615 #616 #619 #621 #622 #623 #624-#626 #647 #655).
-- Agents: stage-615 (wt-5, review-615 H1-H3/M1-M4 + old c9f54fee fixes, rebase on v3, then flash image), kernel-659 (wt-6, #659 phase 1 split, Opus), bench-661 (wt-4, Rust `v3/bench`). #619 #655 merged (v3 a91b5a25). State: #642 latest comment.
+## Live (2026-11-28 14:10, v3 Foundation milestone, owner brief: badge is a dedicated v3 device)
+- v2 paused; v3 only. Milestone "v3 Foundation". The handoff is the latest #642 comment; each issue's latest comment is its state.
+- Badge: the v3 stage 9be732c4 is flash-proven at 0x2000 (#615 comment); ota_1 = the c9f54fee kernel; ota_0 (v2) is not bootable from this stage. Back to v2: write `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000.
+- Slots (no live agents after /quit; resume from each issue's status comment): wt-5 #615 (contract, rebased on v3, cdec124e), wt-6 #659 phase 1 (c668a736, awaits review-659), wt-4 #661 lichen-bench (awaits its review-fix commit + bench steps 3-5).
+- `stage-615-flash.bin` in the session scratchpad was rebuilt at 14:06 from the contract tip: NOT the flash-proven image. Rebuild from the slot before any write.
 - v3 slots are released by hand (agent-wt done only checks main): detach at origin/v3, `branch -d`, rm `.claude/worktrees/.claims/wt-N`.
-- Flash-boot capture: scratchpad `reset_capture.py` (EN reset + mirror to badge-serial.log) until lichen-bench lands.
+- Flash-boot capture: `~/badge/reset_capture.py` on the flash host (EN reset + mirror to badge-serial.log), or `lichen-bench run --reset-only` once #661 merges.
 - Kept: wt-4's orphan v2 docs commit is on branch `docs/595-pending-bit-keep`.
-- v3 graph: graphify-v3/ (refresh after each v3 merge, .claude/docs/graphify.md).
+- v3 graph: graphify-v3/ (refreshed at a91b5a25; refresh after each v3 merge, .claude/docs/graphify.md).
