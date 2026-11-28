@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Tests for lane.py, review.py and recover.py against temp dirs and temp git repos with worktrees."""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import orchrec as o  # noqa: E402
+
+ENV_GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+
+def run(args, cwd=None, env=None):
+    e = dict(os.environ, **ENV_GIT)
+    e.update(env or {})
+    r = subprocess.run(args, cwd=cwd, env=e, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AssertionError("%s failed: %s%s" % (args, r.stdout, r.stderr))
+    return r.stdout.strip()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+        self.orch = os.path.join(self.root, "orch")
+        self.bench = os.path.join(self.root, "bench")
+        os.makedirs(self.bench)
+        self.repo = os.path.join(self.root, "repo")
+        os.makedirs(os.path.join(self.repo, ".claude", "worktrees", ".claims"))
+        self.git("init", "-q", "-b", "main")
+        self.commit("base", "a.txt")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.env = {"LICHEN_ORCH_DIR": self.orch, "LICHEN_BENCH_DIR": self.bench,
+                    "PATH": "/usr/bin:/bin"}
+
+    def git(self, *a, cwd=None):
+        return run(["git", "-C", cwd or self.repo] + list(a))
+
+    def commit(self, msg, fname, cwd=None, text=None):
+        cwd = cwd or self.repo
+        with open(os.path.join(cwd, fname), "a") as f:
+            f.write(text or msg + "\n")
+        self.git("add", fname, cwd=cwd)
+        self.git("commit", "-q", "-m", msg, cwd=cwd)
+        return self.git("rev-parse", "--short=8", "HEAD", cwd=cwd)
+
+    def slot(self, name, branch):
+        path = os.path.join(self.repo, ".claude", "worktrees", name)
+        self.git("worktree", "add", "-q", "-b", branch, path, "main")
+        with open(os.path.join(self.repo, ".claude", "worktrees", ".claims", name), "w") as f:
+            f.write("%s\n2026-11-28T10:00:00+01:00\n" % branch)
+        return path
+
+    def lane(self, issue, **kv):
+        run([sys.executable, os.path.join(HERE, "lane.py"), "set", str(issue)]
+            + ["%s=%s" % (k, v) for k, v in kv.items()], env=self.env)
+
+    def lane_raw(self, issue, text):
+        os.makedirs(os.path.join(self.orch, "lanes"), exist_ok=True)
+        with open(os.path.join(self.orch, "lanes", "%s.md" % issue), "w") as f:
+            f.write(text)
+
+    def review(self, *a):
+        return run([sys.executable, os.path.join(HERE, "review.py")] + list(a), env=self.env)
+
+    def recover(self):
+        return run(["bash", os.path.join(HERE, "recover.sh"), "--repo", self.repo], env=self.env)
+
+
+class LaneAndReviewTools(Base):
+    def test_lane_set_rewrites_stamps_and_keeps_extra_keys(self):
+        self.lane(7, owner="impl-7 (opus)", status="implementing", next="write tests", color="blue")
+        self.lane(7, status="wip-checkpoint", checkpoint="abc1234")
+        rec = o.parse_lane(o.read(o.lane_path(7, self.orch)))
+        self.assertEqual(rec["owner"], "impl-7 (opus)")
+        self.assertEqual(rec["status"], "wip-checkpoint")
+        self.assertEqual(rec["color"], "blue")
+        self.assertRegex(rec["updated"], r"^\d{4}-\d\d-\d\dT")
+        leftovers = [n for n in os.listdir(os.path.join(self.orch, "lanes")) if n.startswith(".tmp-")]
+        self.assertEqual(leftovers, [])
+
+    def test_lane_rejects_unknown_status(self):
+        with self.assertRaises(AssertionError):
+            self.lane(7, status="done-ish")
+
+    def test_review_add_assigns_ids_and_stays_parseable(self):
+        a = ["add", "9", "rev-9", "--file", "x.c:1", "--summary", "s", "--fix", "f"]
+        self.assertEqual(self.review(*a, "--sev", "high", "--range", "origin/main...abc"), "H1")
+        self.assertEqual(self.review(*a, "--sev", "high"), "H2")
+        self.assertEqual(self.review(*a, "--sev", "medium", "--scenario", "boom"), "M1")
+        r = o.parse_review(o.read(o.review_path(9, "rev-9", self.orch)))
+        self.assertEqual([f["id"] for f in r["findings"]], ["H1", "H2", "M1"])
+        self.assertEqual(r["verdict"], "pending")
+        self.assertEqual(r["meta"]["range"], "origin/main...abc")
+
+    def test_resolve_coverage_verdict(self):
+        a = ["add", "9", "rev-9", "--sev", "high", "--file", "x.c:1", "--summary", "s", "--fix", "f"]
+        self.review(*a)
+        self.review("coverage", "9", "--done", "x.c", "--remaining", "y.c")
+        self.review("verdict", "9", "ok-after:", "H1")
+        r = o.parse_review(o.read(o.review_path(9, "rev-9", self.orch)))
+        self.assertFalse(o.verdict_ok(r))
+        self.review("resolve", "9", "H1", "fixed", "deadbee")
+        r = o.parse_review(o.read(o.review_path(9, "rev-9", self.orch)))
+        self.assertEqual(r["findings"][0]["status"], "fixed")
+        self.assertEqual(r["coverage"], {"done": "x.c", "remaining": "y.c"})
+        self.assertTrue(o.verdict_ok(r))
+
+    def test_live_format_is_read_and_unknown_sections_survive(self):
+        live = ("issue: 659\nrange: origin/v3...c668a736  (bb268d0d..c668a736)\nreviewer: review-659 (x)\n"
+                "started: 2026-11-28\n## findings\n"
+                "- [H1] severity=high status=open file=a.rs:1 | d | scenario: s | fix: f\n"
+                "## phase 2 (not defects)\n- later\n## coverage\n- done: all\n- remaining: none\n"
+                "## verdict\nok-after: H1\n")
+        os.makedirs(os.path.join(self.orch, "reviews"))
+        path = o.review_path(659, "review-659", self.orch)
+        with open(path, "w") as f:
+            f.write(live)
+        r = o.parse_review(live)
+        self.assertEqual(o.range_end(r["meta"]["range"]), "c668a736")
+        self.review("resolve", "659", "H1", "fixed", "abcdef1")
+        text = o.read(path)
+        self.assertIn("## phase 2 (not defects)\n- later", text)
+        self.assertIn("status=fixed:abcdef1 file=a.rs:1", text)
+
+
+class Recover(Base):
+    def test_dirty_slot_is_preserved(self):
+        wt = self.slot("wt-1", "feat/1-x")
+        tip = self.commit("feat: x (#1)", "x.txt", cwd=wt)
+        with open(os.path.join(wt, "a.txt"), "a") as f:
+            f.write("edit\n")
+        with open(os.path.join(wt, "new.txt"), "w") as f:
+            f.write("u\n")
+        self.lane(1, owner="impl-1", slot=wt, branch="feat/1-x", checkpoint=tip, status="ready-for-review",
+                  next="review")
+        out = self.recover()
+        self.assertIn("dirty 1, untracked 1", out)
+        self.assertIn("PRESERVE", out)
+        self.assertIn("FLAG: slot dirty (1 files) but record says ready-for-review", out)
+        self.assertIn("preserve %s: 1 dirty, 1 untracked" % wt, out)
+
+    def test_wip_commit_listed_and_blocks_merge_ready(self):
+        wt = self.slot("wt-2", "feat/2-x")
+        wip = self.commit("wip(x): half (#2)", "x.txt", cwd=wt)
+        self.lane(2, slot=wt, branch="feat/2-x", checkpoint=wip, status="ready-to-merge", next="merge")
+        os.makedirs(os.path.join(self.orch, "reviews"), exist_ok=True)
+        self.review("add", "2", "rev-2", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f")
+        self.review("verdict", "2", "ok-to-merge")
+        out = self.recover()
+        self.assertIn("wip commits: " + wip, out)
+        self.assertIn("#2 not ready: wip commits " + wip, out)
+        self.assertNotIn("merge #2", out)
+
+    def test_ready_to_merge_needs_ok_review_and_no_wip(self):
+        wt = self.slot("wt-3", "feat/3-x")
+        tip = self.commit("feat: x (#3)", "x.txt", cwd=wt)
+        self.lane(3, slot=wt, branch="feat/3-x", checkpoint=tip, status="ready-to-merge", next="merge")
+        self.assertIn("#3 not ready: no ok review verdict", self.recover())
+        self.review("add", "3", "rev-3", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f")
+        self.review("verdict", "3", "ok-to-merge")
+        out = self.recover()
+        self.assertIn("== READY TO MERGE ==\n#3 feat/3-x (tip %s)" % tip, out)
+        self.assertIn("merge #3 (feat/3-x)", out)
+
+    def test_stale_lane_record_is_flagged(self):
+        wt = self.slot("wt-4", "feat/4-x")
+        old = self.commit("feat: one (#4)", "x.txt", cwd=wt)
+        self.commit("feat: two (#4)", "x.txt", cwd=wt)
+        self.lane_raw(4, "issue: 4\nowner: impl-4\nslot: %s\nbranch: feat/4-x\ncheckpoint: %s\n"
+                         "status: implementing\nnext: go on\nupdated: 2020-01-01T00:00:00+00:00\n" % (wt, old))
+        out = self.recover()
+        self.assertIn("FLAG: checkpoint %s behind branch tip" % old, out)
+        self.assertIn("FLAG: record older than branch tip", out)
+
+    def test_missing_branch_and_foreign_checkpoint(self):
+        self.lane_raw(5, "issue: 5\nbranch: feat/5-gone\ncheckpoint: deadbeef\nstatus: implementing\n"
+                         "next: n\nupdated: 2026-11-28T10:00:00+00:00\n")
+        self.assertIn("FLAG: branch feat/5-gone missing", self.recover())
+        wt = self.slot("wt-5", "feat/5-x")
+        self.commit("feat: x (#5)", "x.txt", cwd=wt)
+        self.lane_raw(5, "issue: 5\nbranch: feat/5-x\nslot: %s\ncheckpoint: deadbeef\nstatus: implementing\n"
+                         "next: n\nupdated: 2099-01-01T00:00:00+00:00\n" % wt)
+        self.assertIn("FLAG: checkpoint deadbeef not on branch feat/5-x", self.recover())
+
+    def test_half_finished_review_becomes_delta_range(self):
+        wt = self.slot("wt-6", "feat/6-x")
+        first = self.commit("feat: one (#6)", "x.txt", cwd=wt)
+        self.lane(6, slot=wt, branch="feat/6-x", checkpoint=first, status="ready-for-review",
+                  review="6-rev-6 open", next="await review")
+        self.review("add", "6", "rev-6", "--sev", "high", "--file", "x.txt:1", "--summary", "s",
+                    "--fix", "f", "--range", "origin/main...%s" % first)
+        self.review("coverage", "6", "--done", "x.txt", "--remaining", "y.txt, z.txt")
+        out = self.recover()
+        self.assertIn("remaining: y.txt, z.txt", out)
+        self.assertNotIn("delta range", out)
+        second = self.commit("fix: two (#6)", "x.txt", cwd=wt)
+        out = self.recover()
+        self.assertIn("delta range: %s..%s" % (first, second), out)
+        self.assertIn("resume review 6-rev-6: remaining y.txt, z.txt; delta %s..%s" % (first, second), out)
+
+    def test_interrupted_agent_resumes_from_wip_checkpoint(self):
+        wt = self.slot("wt-7", "feat/7-x")
+        wip = self.commit("wip(x): parser done (#7)", "x.txt", cwd=wt)
+        self.lane(7, owner="impl-7", slot=wt, branch="feat/7-x", checkpoint=wip, status="wip-checkpoint",
+                  next="write the tests for the parser")
+        with open(os.path.join(wt, "x.txt"), "a") as f:
+            f.write("half a line\n")
+        out = self.recover()
+        self.assertIn("wip commits: " + wip, out)
+        self.assertIn("preserve %s (1 dirty, 0 untracked), then resume #7 from checkpoint %s: "
+                      "write the tests for the parser" % (wt, wip), out)
+        self.assertNotIn("FLAG", out)
+
+    def test_bench_lock_and_jobs_hook(self):
+        out = self.recover()
+        self.assertIn("lock: none", out)
+        self.assertIn("jobs: not available", out)
+        with open(os.path.join(self.bench, o_lock()), "w") as f:
+            f.write("holder: main\n")
+        out = self.recover()
+        self.assertIn("lock held: holder: main", out)
+        self.assertIn("bench is claimed", out)
+
+    def test_read_only_and_deterministic(self):
+        wt = self.slot("wt-8", "feat/8-x")
+        wip = self.commit("wip(x): a (#8)", "x.txt", cwd=wt)
+        self.lane(8, slot=wt, branch="feat/8-x", checkpoint=wip, status="wip-checkpoint", next="n")
+        self.review("add", "8", "rev-8", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f")
+        before = self.git("status", "--porcelain", cwd=wt), self.git("worktree", "list")
+        a, b = self.recover(), self.recover()
+        self.assertEqual(a, b)
+        self.assertEqual(before, (self.git("status", "--porcelain", cwd=wt), self.git("worktree", "list")))
+        self.assertTrue(a.rstrip().splitlines()[-1].startswith(("1. ", "2. ", "3. ", "4. ")))
+
+    def test_empty_state(self):
+        out = self.recover()
+        self.assertIn("(no lane records)", out)
+        self.assertIn("1. nothing pending", out)
+
+
+def o_lock():
+    return "bench" + ".lock"
+
+
+class PublishReview(Base):
+    def test_prints_command_without_posting(self):
+        self.review("add", "12", "rev-12", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f")
+        path = o.review_path(12, "rev-12", self.orch)
+        out = run(["bash", os.path.join(HERE, "publish-review.sh"), path], env=self.env)
+        self.assertEqual(out, "gh issue comment 12 --body-file %s" % path)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -48,9 +48,15 @@ when the run ends. The old wave logs are in git history (before #483).
   `~/.config/why2025-badge/soak-driver.conf` (never print it). The census needs the serial log cut to the soak's boot.
 
 ## Recovery after a /clear
-1. `git status -sb`, `git log --oneline origin/main..main`, `agent-wt list`, `ListAgents`.
-2. `gh issue list --label now` and `--label needs-lucas`; the latest comment on an issue is its state.
-3. A claimed slot with no live agent holds interrupted work: read its `git log` and check log before reassigning.
+Records and format: `orchestration/records.md`. Nothing below deletes, resets or cleans a slot.
+1. Agents: `ListAgents`; note who is still running and who finished but shows running.
+2. `orchestration/tools/recover.sh`: worktrees, lane and review records reconciled against git, the next actions.
+3. Reconcile every FLAG it prints (checkpoint not on branch, branch missing, slot dirty but ready, stale record): fix the record with `lane.py set`, or message the owner.
+4. Reviews: resume each pending one as a delta (the printed range); post finished ones with `orchestration/tools/publish-review.sh <file>` (prints the command, main runs it).
+5. Merge-ready: lanes listed under READY TO MERGE (ready-to-merge, no wip commits, ok review): rebase, gate, merge one at a time.
+6. Resume: for each PRESERVE slot or interrupted lane, restart the owner from its wip checkpoint and `next:` line in the same slot; never reset a slot with unfinished work.
+7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
+8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
 ## Live (2026-11-28 14:25, v3 Foundation sprint, owner brief: execution, no go-waits; badge is a dedicated v3 device)
 - v2 paused; v3 only. Wave table: latest #642 comment. Each issue's latest comment is its state.
