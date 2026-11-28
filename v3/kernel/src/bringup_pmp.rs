@@ -95,11 +95,11 @@ fn addrs() -> (usize, usize) {
     unsafe { (&_utext as *const u8 as usize, &_udata as *const u8 as usize) }
 }
 
-pub fn run(t: &mut Tally) {
+pub fn run(t: &mut Tally, pma: PmaBoot) {
     let (utext, udata) = addrs();
     discover(t);
     tor_rows(t, utext, udata);
-    pma_rows(t, udata);
+    pma_rows(t, udata, pma);
     perf_rows(t, utext, udata);
     pmp::apply(utext, udata, UPAGE);
 }
@@ -174,8 +174,21 @@ fn tor_rows(t: &mut Tally, utext: usize, udata: usize) {
     );
 }
 
-/// The PMA manager: adds cacheable entries for L2MEM, flash and PSRAM below the ROM whitelist, unlocked, with fences.
-fn pma_rows(t: &mut Tally, udata: usize) {
+/// What `program_pma` found and did, for the `pma.*` rows of check-a.
+#[derive(Clone, Copy)]
+pub struct PmaBoot {
+    /// The table was the ROM's (entry 15 the whitelist, the kernel's slots free and unlocked).
+    rom: bool,
+    /// The kernel's entries read back as written.
+    read_back: bool,
+    /// L bits set anywhere after programming.
+    locks: u32,
+}
+
+/// The PMA manager, in the preamble both check halves share (#662 M1): the kernel's entries (`kcore::pma`: L2MEM,
+/// flash and PSRAM cacheable RWX, two fences, the uncached PSRAM alias read-only) over the ROM table, unlocked, as
+/// prod's `boot::pma` does. A table that is not the ROM's is left alone (`map.table` then fails).
+pub fn program_pma() -> PmaBoot {
     begin("pma.table");
     let mut table = [ka::Entry::default(); ka::ENTRIES];
     for (i, e) in table.iter_mut().enumerate() {
@@ -185,36 +198,38 @@ fn pma_rows(t: &mut Tally, udata: usize) {
             kprintln!("pma: entry {i:2} cfg={cfg:#010x} addr={addr:#010x}");
         }
     }
-    let ok = ka::programmable(&table);
-    record(
-        t,
-        "pma.table",
-        None,
-        format_args!("ROM state recognised (entry 15 = whitelist, kernel slots free and unlocked): {ok}"),
-    );
-    if !ok {
-        record(t, "pma.program", None, format_args!("skipped: not the ROM table, PMA left untouched"));
-        return;
+    let rom = ka::programmable(&table);
+    if !rom {
+        return PmaBoot { rom, read_back: false, locks: 0 };
     }
-    begin("pma.program");
     for (i, e) in ka::kernel_entries() {
         hw::pma::write(i, e.cfg, e.addr);
     }
     hw::pma::fence();
-    let mut matches = true;
-    let mut lock_bits = 0u32;
-    for (i, e) in ka::kernel_entries() {
-        matches &= hw::pma::read(i) == (e.cfg, e.addr);
-    }
-    for i in 0..hw::pma::ENTRIES {
-        lock_bits += hw::pma::read(i).0 >> 29 & 1;
+    let read_back = ka::kernel_entries().iter().all(|&(i, e)| hw::pma::read(i) == (e.cfg, e.addr));
+    let locks = (0..hw::pma::ENTRIES).map(|i| hw::pma::read(i).0 >> 29 & 1).sum();
+    PmaBoot { rom, read_back, locks }
+}
+
+/// The `pma.*` rows (check-a) for what `program_pma` did, then the live test of the new table.
+fn pma_rows(t: &mut Tally, udata: usize, p: PmaBoot) {
+    record(
+        t,
+        "pma.table",
+        None,
+        format_args!("ROM state recognised (entry 15 = whitelist, kernel slots free and unlocked): {}", p.rom),
+    );
+    if !p.rom {
+        record(t, "pma.program", None, format_args!("skipped: not the ROM table, PMA left untouched"));
+        return;
     }
     record(
         t,
         "pma.program",
-        Some(matches && lock_bits == 0),
+        Some(p.read_back && p.locks == 0),
         format_args!(
-            "entries 0..5 (L2MEM, flash, PSRAM cacheable RWX; 2 fences) read back {matches}, L bits set: {lock_bits}"
+            "entries 0..6 (L2MEM, flash, PSRAM cacheable RWX; 2 fences; uncached PSRAM R) read back {}, L bits set: {}",
+            p.read_back, p.locks
         ),
     );
     begin("pma.live");

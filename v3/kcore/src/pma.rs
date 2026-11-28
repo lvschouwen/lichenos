@@ -95,9 +95,9 @@ pub fn l2_sync_needed(before: &[Entry; ENTRIES], after: &[Entry; ENTRIES]) -> bo
     })
 }
 
-/// The alias rule (#662): every physical range has at most one path M can write it through. PSRAM is reachable at
-/// `PSRAM_BASE` (cached) and `PSRAM_NC_BASE` (uncached); the uncached one must grant no W. No matching entry counts
-/// as writable (the hardware default is not a rule).
+/// The alias rule (#662) for PSRAM: M can write it through one path only. PSRAM is reachable at `PSRAM_BASE`
+/// (cached) and `PSRAM_NC_BASE` (uncached); the uncached one must grant no W and be non-cacheable. No matching entry
+/// counts as writable (the hardware default is not a rule). Uncached L2MEM has no PMA entry and is not covered.
 pub fn alias_rule_ok(t: &[Entry; ENTRIES]) -> bool {
     (0..(PSRAM_LEN / PROBE_STEP as u64) as u32).all(|i| {
         let nc = PSRAM_NC_BASE + i * PROBE_STEP;

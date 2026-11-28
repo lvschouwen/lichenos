@@ -49,8 +49,9 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) ->
     super::serve::serve(&mut l)
 }
 
-/// Core 0's PMA: the kernel's entries (L2MEM, flash, PSRAM cacheable) over the ROM table, read back. A table that is
-/// not the ROM's is left alone, as the check build does.
+/// Core 0's PMA: the kernel's entries (`kcore::pma::kernel_entries`: L2MEM, flash, PSRAM cacheable RWX, two fences,
+/// the uncached PSRAM alias read-only, #662) over the ROM table, read back. A table that is not the ROM's is left
+/// alone, as the check build does.
 fn pma() {
     use lichen_kcore::pma as ka;
     let mut table = [ka::Entry::default(); ka::ENTRIES];

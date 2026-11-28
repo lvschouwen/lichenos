@@ -224,10 +224,13 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     if !crate::bringup_apm::boot(&mut t) {
         finish(t)
     }
+    // #662: both halves run on the kernel's PMA table (the uncached PSRAM alias read-only), checked by map.table.
+    let pma = crate::bringup_pmp::program_pma();
+    crate::bringup_map::table(&mut t);
     if PLATFORM_ROWS {
         user(&mut t);
         crate::bringup_u::run_rows(&mut t);
-        crate::bringup_pmp::run(&mut t);
+        crate::bringup_pmp::run(&mut t, pma);
     } else {
         u_page();
     }
@@ -235,7 +238,8 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     if PLATFORM_ROWS {
         // Core-local U rows go last: a hang there must not hide the rows before them.
         crate::bringup_u::core_local_rows(&mut t);
-        crate::bringup_psram::run(&mut t);
+        let psram = crate::bringup_psram::run(&mut t);
+        crate::bringup_map::nc_store(&mut t, psram);
         crate::bringup_apm::core0(&mut t);
     }
     // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).

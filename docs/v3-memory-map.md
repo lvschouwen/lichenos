@@ -7,7 +7,8 @@ enforces it:
 - **ld:** a link-time `ASSERT` in the script.
 - **mem.rs:** a `const` assert in the platform crate, or in `kernel/src/bringup_map.rs`. Both cost no image bytes.
 - **check_image:** `check_image.py <elf> <bin>` on every esp32p4 image in the gate.
-- **row:** a CHECK row of the check image.
+- **row:** a CHECK row of the check images. `map.table` runs in both check-a and check-b, right after the PMA is
+  programmed in their shared preamble. `map.nc-store` runs in check-a, after the PSRAM rows.
 - **host:** a host test.
 
 #662b moves app memory out of L2MEM and updates this file.
@@ -40,7 +41,7 @@ All rows also rely on two more checks:
 | offset | use | enforced by |
 |---|---|---|
 | 0x000000-0x400000 | exec arena (`palloc::EXEC_ARENA`) | host (palloc) |
-| 0x400000-0x540000 | unassigned; the `map.nc-store` row's scratch word is at 0x500000 | mem.rs (`bringup_map.rs`: outside both arenas, below the hole) |
+| 0x400000-0x540000 | kernel PSRAM (`palloc::KERNEL_PSRAM`, pending from #659-2b: no app region in it); the `map.nc-store` row's scratch word is at 0x500000 | mem.rs (`bringup_map.rs`: outside both arenas, below the hole) |
 | 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | mem.rs (`kernel/src/psram.rs`: palloc's hole = `map::EXCLUDED_*`), host (`psram::map`, palloc) |
 | 0x5C0000-0x2000000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
 
@@ -66,5 +67,6 @@ traps (row `map.nc-store`). For L2MEM it is a code rule only.
   programming it on either hart needs none (`pma::l2_sync_needed`, host). Core 1 can program it while core 0 already
   has PSRAM live.
 - **The boot invalidate.** The L2 tags are undefined after a download-mode boot. `psram::up` invalidates all of L2
-  before the first PSRAM map, which comes after core 0's PMA is programmed, in both profiles.
+  before the first PSRAM map. That map comes after core 0's PMA is programmed in prod (`prod/boot.rs`: `pma()`,
+  then `psram::up()`) and in check-a (the shared preamble, then the PSRAM rows). check-b does not bring PSRAM up.
 - **Remaps.** A remap writes back and invalidates the old pages, then invalidates the new ones (`psram::map::map_pages`).

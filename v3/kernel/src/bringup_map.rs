@@ -1,6 +1,7 @@
-//! The memory map rows (#662, check image): the link boundaries against `hw::mem`, the live PMA table against the
-//! plan and the alias rule, and a deliberate M store through the uncached PSRAM alias, which must trap. Runs after
-//! the PSRAM rows (the store needs its page mapped, so only PMA can stop it). The const asserts tie the kcore
+//! The memory map rows (#662, check image): `map.table` (both halves) checks the link boundaries against `hw::mem`
+//! and the live PMA table against the plan and the alias rule; `map.nc-store` (check-a, after the PSRAM rows: the
+//! store needs its page mapped, so only PMA can stop it) makes a deliberate M store through the uncached PSRAM alias,
+//! which must trap. The const asserts tie the kcore
 //! constants to the platform map at no image cost; `docs/v3-memory-map.md` names every assert.
 use crate::bringup::{begin, record};
 use crate::mtrap;
@@ -58,11 +59,11 @@ fn addr(s: &u8) -> usize {
     s as *const u8 as usize
 }
 
-pub fn run(t: &mut Tally) {
+/// Both halves, right after the PMA is programmed: the link bounds and the live PMA table.
+pub fn table(t: &mut Tally) {
     begin("map");
     let (l, p, a) = (layout(), pma_plan(), pma::alias_rule_ok(&live_pma()));
     record(t, "map.table", Some(l && p && a), format_args!("layout {l} pma plan {p} alias rule {a}"));
-    nc_store(t);
 }
 
 /// Every link boundary inside its `hw::mem` region (the ld ASSERTs again, on the image that runs).
@@ -95,8 +96,12 @@ fn pma_plan() -> bool {
     pma::kernel_entries().iter().all(|&(i, e)| live[i] == e)
 }
 
-/// M stores through the uncached PSRAM alias trap (PMA entry 6) and change nothing; M reads there still work.
-fn nc_store(t: &mut Tally) {
+/// check-a, after the PSRAM rows: M stores through the uncached PSRAM alias trap (PMA entry 6) and change nothing; M
+/// reads there still work. Without PSRAM mapped even the read would fault unarmed, so the row only reports.
+pub fn nc_store(t: &mut Tally, psram_up: bool) {
+    if !psram_up {
+        return record(t, "map.nc-store", Some(false), format_args!("PSRAM not up"));
+    }
     let a = m::PSRAM_UNCACHED + SCRATCH;
     // SAFETY: a mapped PSRAM page no allocator owns; the read is the memory itself.
     let before = unsafe { hw::psram::map::uncached_read32(SCRATCH) };

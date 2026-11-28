@@ -91,6 +91,8 @@ mod bringup_iso;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_life;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_map;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_pmp;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_procs;

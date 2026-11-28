@@ -207,6 +207,24 @@ class MapTests(unittest.TestCase):
     def test_nobits_in_the_l2_cache(self):
         self.assertTrue(ci.check_map_bytes(mapped_elf(sections=[(b".bss", True, 0x4FF80000, 0x10)])))
 
+    def test_load_start_off_the_region_edge(self):
+        errs = ci.check_map_bytes(mapped_elf(syms={b"_load_start": 0x4FF10100}))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("_load_start", errs[0])
+
+    def test_load_end_into_the_rom_reserve(self):
+        errs = ci.check_map_bytes(mapped_elf(syms={b"_load_end": 0x4FF3ABD4}))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("_load_end", errs[0])
+
+    def test_load_end_at_the_limit_passes(self):
+        self.assertEqual(ci.check_map_bytes(mapped_elf(syms={b"_load_end": 0x4FF3ABD0})), [])
+
+    def test_noload_start_off_the_region_edge(self):
+        errs = ci.check_map_bytes(mapped_elf(syms={b"_noload_start": 0x4FF40010}))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("_noload_start", errs[0])
+
     def test_overlapping_sections(self):
         secs = [(b".text", False, 0x4FF10000, 0x1000), (b".rodata", False, 0x4FF10800, 0x100)]
         self.assertTrue(any("overlap" in e for e in ci.check_map_bytes(mapped_elf(sections=secs))))
@@ -232,6 +250,9 @@ class MapSourcesTests(unittest.TestCase):
                 "L2MEM_END": "l2mem_end"}
         for name, key in want.items():
             self.assertEqual(c[name], ci.MAP[key], name)
+        # The U data page: inside the slots region, where the link script ASSERTs `_udata`.
+        self.assertEqual(c["UDATA"], 0x4FF70000)
+        self.assertTrue(ci.MAP["slots"] <= c["UDATA"] < ci.MAP["l2cache"])
 
     def test_link_script_matches(self):
         with open(os.path.join(HERE, "..", "kernel", "link-esp32p4.ld")) as f:
