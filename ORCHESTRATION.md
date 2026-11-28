@@ -58,9 +58,10 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 15:30, v3 Foundation sprint; owner brief: execution, no go-waits; badge is a dedicated v3 device)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comment (15:30 lane table). Live records: `~/.local/state/lichen-orch/`.
-- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table; bootstate sectors hold #665 bench records (both slots UNKNOWN). Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK).
+## Live (2026-11-28 16:10, v3 Foundation sprint; owner brief: autonomous, merge continuously, cutover when prod is ready; badge is a dedicated v3 device)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comment (lane table). Live records: `~/.local/state/lichen-orch/`.
+- v3 tip c65be98f (#665 merged). v3 pushes are not yet gated by tools/gate (#666 port to v3 in wt-9): run `./v3/check.sh` by hand before each v3 push. The v3 bench report tool is on v3 only: run a slot's copy (`<slot>/tools/v3_bench_report.py`).
+- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table; bootstate sectors hold #665 bench records (seq 14 sector 1, both slots UNKNOWN). Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK).
 - Stage flash write: `stage-write.sh` in session scratchpad 8bccb73c (bench.lock, esptool write+verify, reset_capture at 115200). load-ram monitors at 460800 and holds the strap: a WDT test needs `badge.sh load-ram --baud 115200` under the v3-load-ram flock.
 - v3 slots are released by hand: detach at origin/v3, `branch -d`, rm the claim file. `agent-wt reset --force` is refused by the classifier: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
 - Read-only reviewers send findings by SendMessage; main records them in the review file (lichen-reviewer can write via review.py from now on).
