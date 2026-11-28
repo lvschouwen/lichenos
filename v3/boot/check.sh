@@ -35,6 +35,8 @@ OUT=target/stage/stage.bin
 step "the trampoline is position-independent (same bytes at two link addresses)"
 LOW=target/variant--low/$TARGET/release/boot-esp32p4
 LICHEN_BOOT_BASE=0x4FF10000 cargo build --locked -q --release -p boot-esp32p4 --target $TARGET --target-dir target/variant--low
+# every bench variant still builds
+for v in --no-handover --wdttest --dltest; do ./pack.sh $v target/stage/stage$v.bin >/dev/null; done
 SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$ELF" target/stage/tramp.bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$LOW" target/stage/tramp-low.bin

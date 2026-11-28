@@ -66,8 +66,24 @@ pub fn wdt_state() -> [u32; 4] {
     unsafe { [rd(TIMG[0] + TIMG_WDTCONFIG0), rd(TIMG[1] + TIMG_WDTCONFIG0), rd(LP_CONFIG0), rd(LP_SWD_CONFIG)] }
 }
 
-/// Switch off MWDT0, MWDT1 and the RWDT, and put the super watchdog on auto-feed. Only these registers are written.
-pub fn wdt_disable() {
+const LP_CONFIG1: usize = LP_WDT + 0x4;
+const LP_FEED: usize = LP_WDT + 0x14;
+const LP_FEED_BIT: u32 = 1 << 31;
+/// RWDT stage 0 action RESET_SYSTEM (lpwdt_ll.h LP_WDT_STG_SEL_RESET_SYSTEM): resets the HP system but not the LP
+/// domain, so the LP_STORE backstop counter survives (IDF's bootloader uses RESET_RTC, which would clear it).
+const STG0_RESET_SYSTEM: u32 = 3 << 28;
+/// CPU and system reset pulse 3.2 us (bits 18..16 and 15..13), as IDF's wdt_hal_init.
+const RESET_LENGTHS: u32 = (7 << 16) | (7 << 13);
+/// RC_SLOW, the reset-default LP slow clock (SOC_CLK_RC_SLOW_FREQ_APPROX 136 kHz). If the ROM has switched to the
+/// 32 kHz crystal the timeouts get about 4 times longer, the safe direction.
+const SLOW_HZ: u32 = 136_000;
+/// The stage's RWDT while it reads and hashes (fed per chunk) and the takeover value for the kernel (#615 contract).
+pub const RWDT_STAGE_MS: u32 = 4_000;
+pub const RWDT_HANDOVER_MS: u32 = 10_000;
+
+/// Switch off MWDT0 and MWDT1, put the super watchdog on auto-feed, and arm the RWDT for `RWDT_STAGE_MS` (system
+/// reset, flash-boot mode off). Only these registers are written.
+pub fn wdt_init() {
     // SAFETY: documented unlock/modify/lock sequences of the watchdog registers; the stage is the only code running.
     unsafe {
         for t in TIMG {
@@ -76,14 +92,84 @@ pub fn wdt_disable() {
             wr(t + TIMG_WDTCONFIG0, c & !(WDT_EN | TIMG_FLASHBOOT));
             wr(t + TIMG_WDTWPROTECT, 0);
         }
-        wr(LP_WPROTECT, WDT_KEY);
-        let c = rd(LP_CONFIG0);
-        wr(LP_CONFIG0, c & !(WDT_EN | LP_FLASHBOOT));
-        wr(LP_WPROTECT, 0);
         wr(LP_SWD_WPROTECT, SWD_KEY);
         let c = rd(LP_SWD_CONFIG);
         wr(LP_SWD_CONFIG, c | SWD_AUTO_FEED | SWD_FEED);
         wr(LP_SWD_WPROTECT, 0);
+    }
+    rwdt_arm(RWDT_STAGE_MS);
+}
+
+/// Arm the RWDT for `ms` from now: stage 0 only, RESET_SYSTEM, flash-boot mode off (IDF bootloader_config_wdt order:
+/// unlock, configure while disabled, enable, feed, lock). The hold register takes ticks >> (1 + EFUSE_WDT_DELAY_SEL);
+/// the eFuse is not read (the stage never touches the eFuse controller), so 0 is assumed: a nonzero value only makes
+/// the timeout longer.
+pub fn rwdt_arm(ms: u32) {
+    let ticks = (ms as u64 * SLOW_HZ as u64 / 1000) as u32;
+    // SAFETY: the RWDT's own unlock/configure/lock sequence; nothing else uses it while the stage runs.
+    unsafe {
+        wr(LP_WPROTECT, WDT_KEY);
+        wr(LP_CONFIG0, RESET_LENGTHS);
+        wr(LP_CONFIG1, ticks >> 1);
+        wr(LP_CONFIG0, WDT_EN | STG0_RESET_SYSTEM | RESET_LENGTHS);
+        wr(LP_FEED, LP_FEED_BIT);
+        wr(LP_WPROTECT, 0);
+    }
+}
+
+/// Restart the RWDT's count (the watchdog tick while the stage reads and hashes flash).
+pub fn rwdt_feed() {
+    // SAFETY: the RWDT feed register behind its write protection.
+    unsafe {
+        wr(LP_WPROTECT, WDT_KEY);
+        wr(LP_FEED, LP_FEED_BIT);
+        wr(LP_WPROTECT, 0);
+    }
+}
+
+/// Switch the RWDT off (before a deliberate park or the download-mode reset).
+pub fn rwdt_off() {
+    // SAFETY: the RWDT's own unlock/modify/lock sequence.
+    unsafe {
+        wr(LP_WPROTECT, WDT_KEY);
+        let c = rd(LP_CONFIG0);
+        wr(LP_CONFIG0, c & !(WDT_EN | LP_FLASHBOOT));
+        wr(LP_WPROTECT, 0);
+    }
+}
+
+// ---- LP_STORE backstop and the download-mode reset ----
+/// LP_SYSTEM_REG_LP_STORE13 (lp_system_reg.h hw_ver1, DR_REG_LP_SYS_BASE 0x50110000 + 0x60). IDF and the ROM use
+/// STORE0..11 (rom/rtc.h) and STORE15 (mspi timing); 12..14 are free. Survives SW, panic and WDT system resets; a
+/// power-on clears it.
+const LP_STORE13: usize = 0x5011_0060;
+
+pub fn backstop_read() -> u32 {
+    // SAFETY: an LP_SYSTEM general-purpose store register, a read.
+    unsafe { rd(LP_STORE13) }
+}
+
+pub fn backstop_write(v: u32) {
+    // SAFETY: an LP_SYSTEM general-purpose store register nobody else uses (see LP_STORE13).
+    unsafe { wr(LP_STORE13, v) }
+}
+
+/// LP_SYSTEM_REG_SYS_CTRL_REG (0x50110008): FORCE_DOWNLOAD_BOOT is bit 2 (lp_system_reg.h hw_ver1 and hw_ver3). No IDF
+/// code drives it on the P4 (the S2/S3 equivalent is RTC_CNTL_FORCE_DOWNLOAD_BOOT in usb_console.c), so the bench
+/// result is the evidence: see pack.sh --dltest.
+const LP_SYS_CTRL: usize = 0x5011_0008;
+const FORCE_DOWNLOAD_BOOT: u32 = 1 << 2;
+/// ROM `software_reset()` (esp32p4.rom.ld and rom.eco0_4.ld: 0x4fc00094), IDF's esp_rom_software_reset_system.
+const ROM_SOFTWARE_RESET: usize = 0x4FC0_0094;
+
+/// RWDT off, force download boot, software system reset: the ROM comes back in UART/USB download mode.
+pub fn download_reset() -> ! {
+    rwdt_off();
+    // SAFETY: an LP_SYSTEM control bit read-modify-write, then the ROM's system reset (no return).
+    unsafe {
+        wr(LP_SYS_CTRL, rd(LP_SYS_CTRL) | FORCE_DOWNLOAD_BOOT);
+        let f: extern "C" fn() -> ! = core::mem::transmute(ROM_SOFTWARE_RESET);
+        f()
     }
 }
 

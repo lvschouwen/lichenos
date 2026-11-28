@@ -21,7 +21,7 @@ core::arch::global_asm!(include_str!("boot.S"));
 extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
     // The ROM's watchdogs before the first print (review M2): a flash boot arms them, and printing takes time.
     let before = hw::wdt_state();
-    hw::wdt_disable();
+    hw::wdt_init();
     let after = hw::wdt_state();
     let mut con = Uart;
     con.line("");
@@ -53,11 +53,57 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
         table_offset: boot_core::layout::TABLE_OFFSET,
         backstop: 0,
     };
+    if cfg!(feature = "wdttest") {
+        wdt_test(&mut con);
+    }
+    if cfg!(feature = "dltest") {
+        con.line("dltest: forcing download boot now; the ROM must stay in download mode");
+        Uart::drain();
+        hw::download_reset();
+    }
     let reason = boot(&mut flash, &mut con, cfg, hart);
     con.puts("END boot: no bootable slot: ");
     con.line(reason);
+    no_boot(&mut con)
+}
+
+/// No bootable slot. The RWDT must not turn this into a reset loop: switch it off, then either go to ROM download
+/// mode (feature `download-on-fail`, once the bench has shown the register works: pack.sh --dltest) or park.
+fn no_boot(con: &mut Uart) -> ! {
+    if cfg!(feature = "download-on-fail") {
+        con.line("LBOOT: forcing ROM download mode");
+        Uart::drain();
+        hw::download_reset();
+    }
+    hw::rwdt_off();
+    con.line("LBOOT: parked, RWDT off (recover with the CH340 auto-reset into download mode)");
     Uart::drain();
     park()
+}
+
+/// Bench aid (pack.sh --wdttest): feed the RWDT for about 8 s, then stop and count until it resets the chip. A pass
+/// is a reset roughly `RWDT_STAGE_MS` after the stop line, followed by the ROM banner.
+fn wdt_test(con: &mut Uart) {
+    let t0 = hw::mtime();
+    let mut last = 0;
+    con.line("wdttest: feeding the RWDT for 8 s");
+    loop {
+        let secs = ((hw::mtime() - t0) / 40_000_000) as u32; // mtime runs at 40 MHz on the ROM's clock (#608)
+        if secs != last {
+            last = secs;
+            con.puts("wdttest t=");
+            con.dec(secs);
+            con.line(if secs < 8 { " fed" } else { " not fed" });
+            if secs == 8 {
+                con.puts("wdttest: stopped feeding, backstop reg ");
+                con.hex32(hw::backstop_read());
+                con.put(b'\n');
+            }
+        }
+        if secs < 8 {
+            hw::rwdt_feed();
+        }
+    }
 }
 
 /// Select, stage and jump. Returns only the reason nothing was jumped to.
@@ -142,8 +188,22 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     con.put(b' ');
     con.hex32(i.reset_reason[1]);
     con.put(b'\n');
+    con.puts("backstop -> ");
+    con.hex32(chosen.backstop);
+    con.line(if cfg!(feature = "no-handover") {
+        ", RWDT off for the kernel (no-handover)"
+    } else {
+        ", RWDT 10 s for the kernel"
+    });
     hw::print_pmp_pma(con);
     Uart::drain();
+    hw::backstop_write(chosen.backstop);
+    if cfg!(feature = "no-handover") {
+        hw::rwdt_off();
+    } else {
+        hw::rwdt_arm(hw::RWDT_HANDOVER_MS);
+    }
+    let i = &mut chosen.info;
     i.mtime = hw::mtime();
     // SAFETY: the layout validated, `plan` came from select with it, interrupts are off (boot.S).
     let why = unsafe { hw::jump(hart, &chosen.plan, &chosen.info.to_bytes()) };

@@ -15,3 +15,10 @@ boot-core = { path = "../boot-core" }
 [features]
 # Bench aid: print every ROM flash read (pack.sh --trace).
 trace = []
+# Bench aids, never for flash: hand the kernel no RWDT (kernels that do not feed it yet), the RWDT timeout test, the
+# download-mode reset test.
+no-handover = []
+wdttest = []
+dltest = []
+# No bootable slot: reset into ROM download mode instead of parking (once --dltest has passed on the bench).
+download-on-fail = []
