@@ -29,6 +29,11 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 static FACTS: Global<BootFacts> = Global::new(BootFacts { stage: false, trial: false, reset_reason: 0 });
 /// The first crash of this boot is recorded; later ones (core 0 stopping after core 1) keep it.
 static RECORDED: AtomicBool = AtomicBool::new(false);
+/// Set once the recording hart has finished with the store (written or not): `reset_or_halt` must read the count it
+/// left, not the one before (review-659-2d L4).
+static STORED: AtomicBool = AtomicBool::new(false);
+/// How long core 0 waits for another hart's record to land before it resets on whatever the store holds.
+const STORED_WAIT_US: u64 = 1_000;
 /// Core 0's watch, set by `ready`, used only by `poll`.
 static WATCH: Global<Option<Watch>> = Global::new(None);
 
@@ -275,6 +280,7 @@ pub fn record(kind: Kind, core: usize, mcause: u32, epc: u32, tval: usize, code:
     let prev = Record::decode(hw::rwdt::crash_store_read());
     let r = Record::new(kind, core, mcause, code, epc, prev);
     let stored = ARMED.load(Ordering::Acquire) && hw::rwdt::crash_store_write(r.encode());
+    STORED.store(true, Ordering::Release);
     kprintln!("KERNEL CRASH RECORD {} ({})", Line(&r, Some(tval)), if stored { "stored" } else { "not stored" });
 }
 
@@ -290,6 +296,18 @@ pub fn record_here(kind: Kind, code: u32) {
         (0, 0, 0)
     };
     record(kind, crate::smp::hartid(), cause as u32, epc as u32, tval, code);
+}
+
+/// Core 1 may have taken RECORDED and still be writing the store when core 0 stops on its own: wait (bounded) until it
+/// is done, so the reset counts its crash. A hart that never finishes (it faulted mid-write) costs at most the wait.
+fn wait_stored() {
+    if !RECORDED.load(Ordering::Acquire) {
+        return;
+    }
+    let deadline = hw::clint::mtime() + crate::timebase::us_to_ticks(STORED_WAIT_US);
+    while !STORED.load(Ordering::Acquire) && hw::clint::mtime() < deadline {
+        core::hint::spin_loop();
+    }
 }
 
 /// This boot is the RWDT's reset (review-659-2d M1): count it as a hang in the store (this boot's own crash, if any,
@@ -319,6 +337,7 @@ pub fn reset_or_halt() {
     if !ARMED.load(Ordering::Acquire) {
         return;
     }
+    wait_stored();
     let count = Record::decode(hw::rwdt::crash_store_read()).map_or(1, |r| r.count);
     let f = facts();
     if f.after_crash(count) == Action::Reset {

@@ -44,6 +44,8 @@ step "release build: esp32p4, both profiles (#659: prod kernel.bin, check kernel
 ./build.sh esp32p4
 step "release build: esp32p4 probe-622 (the #622 APM probe bench image)"
 ./build.sh esp32p4 probe-622
+step "release build: esp32p4 health-bench (the #659 health bench image, #676)"
+./build.sh esp32p4 health-bench
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -127,12 +129,30 @@ for k in kernel kernel-check-a kernel-check-b; do
   fi
 done
 
+step "health-bench stays out of prod and the check images (#676, review-659-2d L2)"
+# The fault injection and the dry bootstate: symbols, plus the injection's log text in the loaded image.
+hb_syms='bootstate::dry|health::BENCH_(START|ON)'
+hb_nm=$("$NM" -C target/lichen/esp32p4/kernel-health-bench.elf)
+if ! grep -Eq "$hb_syms" <<<"$hb_nm" || ! grep -aq 'health bench' target/lichen/esp32p4/kernel-health-bench.bin; then
+  echo "guard self-test failed: the health-bench image shows no bench symbol or text" >&2
+  exit 1
+fi
+for k in kernel kernel-check-a kernel-check-b; do
+  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if grep -E "$hb_syms" <<<"$k_nm" || grep -aq 'health bench' target/lichen/esp32p4/$k.bin; then
+    echo "health-bench code in $k" >&2
+    exit 1
+  fi
+done
+echo "health-bench: only in kernel-health-bench"
+
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
 PROD_LOAD_LIMIT=153600
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench; do
   limit=()
-  if [ $k = kernel ]; then limit=(--load-limit "$PROD_LOAD_LIMIT"); fi
+  # The health-bench image is prod plus the bench: the same load gate.
+  if [ $k = kernel ] || [ $k = kernel-health-bench ]; then limit=(--load-limit "$PROD_LOAD_LIMIT"); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
