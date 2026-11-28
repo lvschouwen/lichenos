@@ -53,14 +53,18 @@ printf '#!/bin/sh\nexit 0\n' > "$r/v3/check.sh"; chmod +x "$r/v3/check.sh"
 git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm base
 base=$(git -C "$r" rev-parse HEAD)
 echo x > "$r/v3/a.rs"; git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm v3
-seen="$tmp/seen.log"; : > "$seen"
+seen="$tmp/seen.log"; ran="$tmp/ran.log"; : > "$seen"; : > "$ran"
 (cd "$r" && env GIT_DIR="$r/.git" GIT_WORK_TREE="$r" GIT_INDEX_FILE="$r/.git/index" GIT_PREFIX= GIT_COMMON_DIR="$r/.git" \
-  GATE_TEST_ROOT="$tmp" GATE_CMD_V3="env | grep '^GIT_' | grep -v '^GIT_EDITOR' >> $seen; true" \
+  GATE_TEST_ROOT="$tmp" GATE_CMD_V3="echo ran >> $ran; env | grep '^GIT_' | grep -v '^GIT_EDITOR' >> $seen; true" \
   AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" >/dev/null 2>&1) || fail "prepush.sh failed"
+[ -s "$ran" ] || fail "the fake gate never ran through prepush.sh (a stamp skipped it?), so the check above proves nothing"
 [ ! -s "$seen" ] || fail "a gate command saw git variables: $(tr '\n' ' ' < "$seen")"
-# check.sh on its own (not only through prepush.sh) clears them as well
-: > "$seen"
-(cd "$r" && env GIT_DIR="$r/.git" GIT_WORK_TREE="$r" GATE_TEST_ROOT="$tmp" GATE_CMD_V3="env | grep '^GIT_' | grep -v '^GIT_EDITOR' >> $seen; true" \
+# check.sh on its own (not only through prepush.sh) clears them as well; the run above stamped this tree, so commit
+# something new first or the gate would be skipped and the test would prove nothing
+echo y > "$r/v3/b.rs"; git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm v3b
+: > "$seen"; : > "$ran"
+(cd "$r" && env GIT_DIR="$r/.git" GIT_WORK_TREE="$r" GATE_TEST_ROOT="$tmp" GATE_CMD_V3="echo ran >> $ran; env | grep '^GIT_' | grep -v '^GIT_EDITOR' >> $seen; true" \
   bash tools/gate/check.sh v3 >/dev/null 2>&1) || fail "check.sh failed"
+[ -s "$ran" ] || fail "the fake gate never ran through check.sh (a stamp skipped it?)"
 [ ! -s "$seen" ] || fail "check.sh handed git variables to a gate command: $(tr '\n' ' ' < "$seen")"
 echo "gate_gitdir_test: ok"
