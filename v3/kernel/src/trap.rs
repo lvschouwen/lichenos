@@ -18,6 +18,7 @@ extern "C" {
     /// Enter `ctx` (mstatus.MPP must be U) and come back only through `task_leave`, with its value.
     pub fn task_run(ctx: *mut Context) -> usize;
     /// From trap context: return `v` from this hart's `task_run`.
+    #[cfg(feature = "check")]
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
     pub fn task_leave(v: usize) -> !;
     pub fn task_trap_entry();
@@ -30,14 +31,17 @@ extern "C" fn trap_handler(ctx: *mut Context) -> *mut Context {
     let k = unsafe { sched::this() };
     let next = sched::on_trap(k, ctx, csr::mcause(), csr::mtval());
     check_return(k, next);
-    // SAFETY: this hart's samples; trap context, the only reference.
-    let perf = unsafe { sched::perf() };
-    if perf.pending {
-        // A tick switched processes: entry stamp (trap.S) to here, the restore path and mret not included.
-        perf.pending = false;
-        // SAFETY: ctx is the preempted process's Context in this hart's table; nothing writes it while we read.
-        let entry = unsafe { (*ctx).entry_cycle };
-        perf.switch.push((csr::mcycle() as u32).wrapping_sub(entry as u32));
+    #[cfg(feature = "perf")]
+    {
+        // SAFETY: this hart's samples; trap context, the only reference.
+        let perf = unsafe { sched::perf() };
+        if perf.pending {
+            // A tick switched processes: entry stamp (trap.S) to here, the restore path and mret not included.
+            perf.pending = false;
+            // SAFETY: ctx is the preempted process's Context in this hart's table; nothing writes it while we read.
+            let entry = unsafe { (*ctx).entry_cycle };
+            perf.switch.push((csr::mcycle() as u32).wrapping_sub(entry as u32));
+        }
     }
     next
 }

@@ -25,8 +25,13 @@ under a small Rust kernel that survives every misbehaving app? It is kept off th
 Not covered: DMA masters, the second HP core, the LP core, cache/MMU aliases, interrupts other than the timer.
 An emulator result is never evidence of hardware isolation.
 
-## ESP32-P4 bring-up image (#611)
-`./build.sh esp32p4` builds a RAM-only image (`target/lichen/esp32p4/kernel.bin`, ~6 KB) for the ROM download mode;
-it is never written to flash. It prints the banner with the build id, `CHECK` lines (C6 strap and EN level, L2 cache
-size vs the NOLOAD limit) and `END`. `tools/v3_bench_report.py <log>` judges a captured log. The whole gate is
-`./check.sh` (CHECK of the v3 branch).
+## ESP32-P4 images: prod and check (#611, #659)
+`./build.sh esp32p4 [prod|check]` builds RAM-only images for the ROM download mode (both without an argument); the
+kernel never writes flash.
+- prod, `target/lichen/esp32p4/kernel.bin`: the persistent kernel. It boots, starts two apps on core 1, serves them
+  from core 0 (in `wfi` between requests), prints `kernel ready` and runs for good. No bring-up row is compiled in.
+- check, `target/lichen/esp32p4/kernel-check.bin` (features `check,perf`): the bring-up run. Banner with the build
+  id, `CHECK` rows, the isolation harness, `END`. `tools/v3_bench_report.py <log>` judges a captured log.
+
+The whole gate is `./check.sh` (CHECK of the v3 branch); it builds, lints and size-checks both profiles and fails if
+the prod image holds check-only code.

@@ -32,7 +32,7 @@ SECTIONS {
   /DISCARD/ : { *(.eh_frame*) *(.comment) *(.riscv.attributes) }
   ASSERT(_load_end <= 0x4FF3ABD0, "loaded image runs into the ROM stack area (#658)")
   ASSERT(_udata == 0x4FF70000, "the U data page must be the first data slot (SLOT_DATA in kcore/src/slots.rs)")
-  ASSERT(_eutext - _utext == 4096, "the U stub page must be exactly one 4 KB NAPOT page")
+  ASSERT(_eutext - _utext == 4096 || _eutext == _utext, "the U stub page must be one 4 KB NAPOT page, or absent (prod, #659)")
   ASSERT(_noload_end <= 0x4FF60000, "kernel bss and stacks must stay below the app slots at 0x4FF60000")
   ASSERT(_noload_end <= 0x4FF80000, "NOLOAD memory runs into the L2 cache carve")
   ASSERT(ORIGIN(LOAD) == 0x4FF10000 && ORIGIN(NOLOAD) == 0x4FF40000, "memory map drifted from platform/esp32p4 mem.rs")

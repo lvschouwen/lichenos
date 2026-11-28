@@ -27,6 +27,7 @@ pub fn init() {}
 
 /// The peripheral the MMIO isolation case reads: UART0's status register, the address #612's `u.deny.peri` row
 /// proved faults cleanly (code 5) on this chip.
+#[cfg(feature = "check")]
 pub const MMIO_TARGET: usize = 0x500C_A01C;
 /// mtvec mode bits: the P4 hardwires CLIC mode (3).
 pub const MTVEC_MODE: usize = 3;
@@ -49,6 +50,7 @@ pub fn timer_init() {
 pub fn timer_rearm() {
     hw::clint::set_cmp(hw::clint::mtime() + tick());
 }
+#[cfg(feature = "check")]
 pub fn timer_stop() {
     hw::clic::set_enabled(lichen_kcore::trap::IRQ_MTIMER as usize, false);
     hw::clint::disarm();
@@ -146,12 +148,14 @@ pub fn flush() {
 }
 
 /// Bytes the ring had to drop since the last call.
+#[cfg(feature = "check")]
 pub fn take_dropped() -> u32 {
     // SAFETY: as `putc`.
     unsafe { RING.get() }.take_dropped()
 }
 
-/// Report the end of the run (`END fatal` for a nonzero code), then park. The host resets the badge after END.
+/// Check builds: report the end of the run (`END fatal` for a nonzero code), then park; the host resets the badge
+/// after END. prod: log the stop code and park (#659; a crash record and a bounded reset come with #615).
 pub fn exit(code: u32) -> ! {
     if crate::smp::hartid() != 0 {
         // Hart 1 never writes END (review M5): it posts its code and parks; core 0 sees it in its next mailbox wait
@@ -162,8 +166,13 @@ pub fn exit(code: u32) -> ! {
             hw::trap::wfi();
         }
     }
-    let reason = if code == 0 { "ok" } else { "fatal" };
-    let _ = lichen_kcore::check::write_end(&mut crate::console::Console, reason);
+    #[cfg(feature = "check")]
+    {
+        let reason = if code == 0 { "ok" } else { "fatal" };
+        let _ = lichen_kcore::check::write_end(&mut crate::console::Console, reason);
+    }
+    #[cfg(not(feature = "check"))]
+    crate::kprintln!("KERNEL STOP code {code}: core 0 parked");
     park()
 }
 

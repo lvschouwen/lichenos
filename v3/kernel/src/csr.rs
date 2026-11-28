@@ -16,11 +16,11 @@ read_csr!(mtval, "mtval");
 read_csr!(mepc, "mepc");
 // mcycle, low word on RV32 (callers time short spans with wrapping_sub). The stamp in trap.S is the same counter.
 read_csr!(mcycle, "mcycle");
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", feature = "check"))]
 read_csr!(mcycleh, "mcycleh");
 
 /// The whole 64-bit mcycle: high, low, high again until the high word did not move between the reads.
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", feature = "check"))]
 pub fn mcycle64() -> u64 {
     loop {
         let hi = mcycleh();
@@ -37,10 +37,10 @@ pub fn clear_mscratch() {
     // SAFETY: mscratch is only read by the trap entry; 0 is its kernel-running value.
     unsafe { core::arch::asm!("csrw mscratch, zero", options(nomem, nostack)) };
 }
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", feature = "check"))]
 read_csr!(mscratch, "mscratch");
 /// Put back the mscratch value a vector other than task_trap_entry expects (core 1 after its process stage, #617).
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", feature = "check"))]
 pub fn set_mscratch(v: usize) {
     // SAFETY: mscratch is only read by the trap entry; the caller passes the value its vector's invariant needs.
     unsafe { core::arch::asm!("csrw mscratch, {0}", in(reg) v, options(nomem, nostack)) };

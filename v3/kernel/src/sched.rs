@@ -5,11 +5,12 @@
 //! Each hart has its own `Kernel` (table, tick count, handles), touched only by that hart's trap handler, with one
 //! hand-off: core 0 (the services core) fills core 1's table before it sends OP_PROCS, and reads it back after core 1
 //! replied (`procs`). The mailbox push and pop (release, acquire) order both. Who judges the processes is the
-//! supervisor: the #607/#613 isolation harness on core 0 (`tests`), the process stage on core 1 (`procs`).
+//! supervisor (`Supervise`, chosen at build time, #659): in a check build the #607/#613 isolation harness on core 0
+//! (`tests`) or the process stage on core 1 (`procs`); in prod the process manager (`kernel`).
 use crate::global::Global;
 use crate::handles::Handles;
 use crate::trap::Context;
-use crate::{csr, kprintln, platform, pmp, syscall, tests};
+use crate::{csr, kprintln, platform, pmp, syscall};
 use core::mem::MaybeUninit;
 use lichen_kcore::account::{over_cycles, reclaim_ranges, Meter};
 use lichen_kcore::forward::Calls;
@@ -107,7 +108,26 @@ impl Pcb {
     };
 }
 
-/// Who judges the processes after every trap, and what happens when nothing can run.
+/// Who judges the processes after every trap, and what happens when nothing can run (#659: one static
+/// implementation per profile, `Sup`; no indirect call on the trap path).
+pub trait Supervise {
+    /// After every trap's own outcome, before the next process is picked.
+    fn poll(k: &mut Kernel);
+    /// Nothing is Ready, not even idle. Returns once something is (prod waits in `wfi`); check builds end the run.
+    fn nothing_runnable(k: &mut Kernel);
+    /// Whether a WRITE from this hart's processes goes to core 0's console service (#619) instead of the local one.
+    #[cfg(feature = "esp32p4")]
+    fn forwards(k: &Kernel) -> bool;
+}
+
+#[cfg(feature = "check")]
+pub type Sup = CheckSup;
+#[cfg(not(feature = "check"))]
+pub type Sup = crate::kernel::ProdSup;
+
+/// The check build's supervisor of a hart's table, picked at run time per stage: the isolation harness or the process
+/// stage. `CheckSup` dispatches on it.
+#[cfg(feature = "check")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Supervisor {
     Harness,
@@ -115,11 +135,52 @@ pub enum Supervisor {
     Procs,
 }
 
+/// The check build's supervisor: whatever the hart's table names (`Kernel::sup`).
+#[cfg(feature = "check")]
+pub struct CheckSup;
+#[cfg(feature = "check")]
+impl Supervise for CheckSup {
+    fn poll(k: &mut Kernel) {
+        match k.sup {
+            Supervisor::Harness => crate::tests::poll(k),
+            #[cfg(feature = "esp32p4")]
+            Supervisor::Procs => crate::procs::poll(k),
+        }
+    }
+    fn nothing_runnable(k: &mut Kernel) {
+        kprintln!("sched: nothing runnable");
+        match k.sup {
+            Supervisor::Harness => crate::tests::finish(k),
+            #[cfg(feature = "esp32p4")]
+            Supervisor::Procs => crate::procs::finish(k),
+        }
+    }
+    #[cfg(feature = "esp32p4")]
+    fn forwards(k: &Kernel) -> bool {
+        k.sup == Supervisor::Procs
+    }
+}
+
+/// Stamp `$slot` with the low word of mcycle in a perf build; nothing at all otherwise (#659). The scheduler's
+/// switch breakdown (`SwitchPerf::marks`) is made of these.
+#[cfg(feature = "perf")]
+macro_rules! mark {
+    ($slot:expr) => {
+        $slot = crate::csr::mcycle() as u32
+    };
+}
+#[cfg(not(feature = "perf"))]
+macro_rules! mark {
+    ($slot:expr) => {};
+}
+
 /// Cycle samples (bss): the first `CAP` of a run are kept.
+#[cfg(feature = "perf")]
 pub struct Samples {
     pub buf: [u32; Samples::CAP],
     pub n: usize,
 }
+#[cfg(feature = "perf")]
 impl Samples {
     pub const CAP: usize = 128;
     pub const fn new() -> Self {
@@ -134,6 +195,7 @@ impl Samples {
 }
 
 /// The switch cost (#617): tick-driven switches only.
+#[cfg(feature = "perf")]
 pub struct SwitchPerf {
     /// mcycle from the trap entry stamp to the end of trap_handler.
     pub switch: Samples,
@@ -158,10 +220,13 @@ pub struct Kernel {
     pub idle: Option<usize>,
     pub ticks: u64,
     pub handles: Handles,
+    #[cfg(feature = "check")]
     pub sup: Supervisor,
-    pub harness: tests::Harness,
+    #[cfg(feature = "check")]
+    pub harness: crate::tests::Harness,
     /// The whole run ends at this mtime (the supervisor checks it after every trap), so a run that keeps spinning is
     /// bounded even when no process has a budget (#612 review L-b).
+    #[cfg(feature = "check")]
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
     pub deadline: Option<u64>,
     /// An ended process gives its memory and PMP view back at once (`end_proc`). Off for the #607/#613 harness and
@@ -171,6 +236,7 @@ pub struct Kernel {
     /// the processes it adds up to the stage's wall clock (`stage_cycles`).
     pub kernel_time: Meter,
     /// mcycle the stage took on its hart (set by `procs::stage`): the wall clock the meters add up to.
+    #[cfg(feature = "check")]
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
     pub stage_cycles: u64,
     /// Tick-driven switches, [from][to].
@@ -203,11 +269,15 @@ impl Kernel {
             idle: None,
             ticks: 0,
             handles: Handles::new(),
+            #[cfg(feature = "check")]
             sup: Supervisor::Harness,
-            harness: tests::Harness::new(),
+            #[cfg(feature = "check")]
+            harness: crate::tests::Harness::new(),
+            #[cfg(feature = "check")]
             deadline: None,
             reclaim: false,
             kernel_time: Meter::new(),
+            #[cfg(feature = "check")]
             stage_cycles: 0,
             preempts: [[0; MAX_PROCS]; MAX_PROCS],
             calls: Calls::new(),
@@ -215,7 +285,7 @@ impl Kernel {
         }
     }
     /// Back to the boot state (core 0 before it fills core 1's table).
-    #[cfg(feature = "esp32p4")]
+    #[cfg(all(feature = "esp32p4", feature = "check"))]
     pub fn reset(&mut self) {
         let calls = self.calls.carry();
         *self = Self::new();
@@ -236,6 +306,7 @@ pub fn init() {
     }
 }
 /// All zero, so in .bss: 1 KB per hart that the loaded image does not carry. Same ownership rules as KERNELS.
+#[cfg(feature = "perf")]
 static PERF: [Global<SwitchPerf>; HARTS] = [const {
     Global::new(SwitchPerf {
         switch: Samples::new(),
@@ -251,6 +322,7 @@ static PERF: [Global<SwitchPerf>; HARTS] = [const {
 ///
 /// # Safety
 /// As `this`, for PERF: no other live reference to this hart's instance.
+#[cfg(feature = "perf")]
 pub unsafe fn perf() -> &'static mut SwitchPerf {
     PERF[hart()].get()
 }
@@ -259,7 +331,7 @@ pub unsafe fn perf() -> &'static mut SwitchPerf {
 ///
 /// # Safety
 /// As `of`.
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", feature = "check", feature = "perf"))]
 pub unsafe fn perf_of(h: usize) -> &'static mut SwitchPerf {
     PERF[h & 1].get()
 }
@@ -321,7 +393,9 @@ fn reclaim(p: &mut Pcb) {
 }
 
 pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -> *mut Context {
-    let mut marks = [csr::mcycle() as u32, 0, 0, 0];
+    #[cfg(feature = "perf")]
+    let mut marks = [0u32; 4];
+    mark!(marks[0]);
     let cur = k.current;
     if !core::ptr::eq(ctx, &k.procs[cur].ctx) {
         kprintln!("trap: context does not belong to the current process");
@@ -347,7 +421,7 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
             }
             switch = true;
             tick = true;
-            marks[1] = csr::mcycle() as u32;
+            mark!(marks[1]);
         } else {
             // Masked, or a level line (the P4 CLIC) would be taken again on every return and starve every process.
             kprintln!("trap: unexpected interrupt {code}, line masked");
@@ -367,8 +441,8 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     if k.procs[cur].state.alive() && Some(cur) != k.idle && over_cycles(spent, k.procs[cur].cycle_budget) {
         end_proc(k, cur, End::Budget);
     }
-    supervise(k);
-    marks[2] = csr::mcycle() as u32;
+    Sup::poll(k);
+    mark!(marks[2]);
     if !switch && k.procs[cur].state == State::Ready && keep_running(k, cur) {
         return &mut k.procs[cur].ctx;
     }
@@ -377,13 +451,16 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     let ended = k.procs[cur].state == State::Ended;
     if tick && k.current != cur && !ended {
         k.preempts[cur][k.current] += 1;
-        marks[3] = csr::mcycle() as u32;
-        // SAFETY: this hart's samples; trap context, the only reference.
-        let p = unsafe { perf() };
-        p.pending = true;
-        p.marks = marks.map(|m| m.wrapping_sub(entry));
-        p.pmp.push(p.last_pmp.0);
-        p.pmp_writes = p.last_pmp.1;
+        #[cfg(feature = "perf")]
+        {
+            mark!(marks[3]);
+            // SAFETY: this hart's samples; trap context, the only reference.
+            let p = unsafe { perf() };
+            p.pending = true;
+            p.marks = marks.map(|m| m.wrapping_sub(entry));
+            p.pmp.push(p.last_pmp.0);
+            p.pmp_writes = p.last_pmp.1;
+        }
     }
     resume(k, k.current);
     next
@@ -410,14 +487,6 @@ fn resume(k: &mut Kernel, i: usize) {
     crate::forward::resumed(k, i, now);
 }
 
-fn supervise(k: &mut Kernel) {
-    match k.sup {
-        Supervisor::Harness => tests::poll(k),
-        #[cfg(feature = "esp32p4")]
-        Supervisor::Procs => crate::procs::poll(k),
-    }
-}
-
 /// Load the current process's view (if the PMP does not hold it) and return its context: the first entry to U.
 pub fn schedule_current(k: &mut Kernel) -> *mut Context {
     let i = k.current;
@@ -431,23 +500,26 @@ fn load_view(k: &mut Kernel, i: usize) {
         kprintln!("sched: process {i} has no PMP view: halting");
         platform::exit(4)
     };
+    #[cfg(feature = "perf")]
     let c0 = csr::mcycle() as u32;
-    let writes = pmp::switch(v);
-    let c = (csr::mcycle() as u32).wrapping_sub(c0);
-    // SAFETY: this hart's samples; kernel context with MIE clear, the only reference.
-    unsafe { perf() }.last_pmp = (c, writes);
+    let _writes = pmp::switch(v);
+    #[cfg(feature = "perf")]
+    {
+        let c = (csr::mcycle() as u32).wrapping_sub(c0);
+        // SAFETY: this hart's samples; kernel context with MIE clear, the only reference.
+        unsafe { perf() }.last_pmp = (c, _writes);
+    }
 }
 
 /// Pick the next process (round robin, idle last) and load its PMP view. Only a change of process reloads the PMP.
+/// With nothing Ready the supervisor decides: prod waits for a process to become Ready, a check build ends the run.
 pub fn schedule(k: &mut Kernel) -> *mut Context {
-    let idle = k.idle.filter(|&i| k.procs[i].state == State::Ready);
-    let Some(i) = pick_next(MAX_PROCS, k.current, idle, |i| k.procs[i].state == State::Ready) else {
-        kprintln!("sched: nothing runnable");
-        match k.sup {
-            Supervisor::Harness => tests::finish(k),
-            #[cfg(feature = "esp32p4")]
-            Supervisor::Procs => crate::procs::finish(k),
+    let i = loop {
+        let idle = k.idle.filter(|&i| k.procs[i].state == State::Ready);
+        if let Some(i) = pick_next(MAX_PROCS, k.current, idle, |i| k.procs[i].state == State::Ready) {
+            break i;
         }
+        Sup::nothing_runnable(k);
     };
     if i != k.current || !k.procs[i].view.as_ref().is_some_and(pmp::holds) {
         load_view(k, i);

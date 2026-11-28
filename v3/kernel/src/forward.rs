@@ -21,7 +21,9 @@
 //!   bounce buffer, so no call begins there and nothing loads there until that call's reply or the stage end.
 use crate::global::Global;
 use crate::platform::hw;
-use crate::sched::{Kernel, Samples, State, MAX_PROCS};
+#[cfg(feature = "perf")]
+use crate::sched::Samples;
+use crate::sched::{Kernel, State, MAX_PROCS};
 use crate::smp::{self, Msg, OP_SYS, REPLY};
 use crate::{csr, timebase};
 use lichen_abi::{err, sys, WRITE_MAX};
@@ -57,12 +59,14 @@ pub unsafe fn bounce(i: usize) -> &'static mut Bounce {
 }
 
 /// Round-trip latency samples on core 1: trap entry stamp of the call to the caller's resume with its result.
+#[cfg(feature = "perf")]
 pub struct FwdPerf {
     /// Answered while the caller waited in the trap (nothing else could run).
     pub fast: Samples,
     /// Answered while other processes ran: the caller resumed at its next turn.
     pub slow: Samples,
 }
+#[cfg(feature = "perf")]
 static PERF: Global<FwdPerf> = Global::new(FwdPerf { fast: Samples::new(), slow: Samples::new() });
 
 /// Core 1's samples.
@@ -70,6 +74,7 @@ static PERF: Global<FwdPerf> = Global::new(FwdPerf { fast: Samples::new(), slow:
 /// # Safety
 /// Core 1's trap path during a stage, or core 0 while core 1 waits in its mailbox loop (before OP_PROCS, after its
 /// reply); no other live reference.
+#[cfg(feature = "perf")]
 pub unsafe fn perf() -> &'static mut FwdPerf {
     PERF.get()
 }
@@ -113,6 +118,7 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
             let c = (csr::mcycle() as u32).wrapping_sub(k.procs[cur].call_entry);
             note(&mut k.procs[cur], c);
             // SAFETY: core 1's trap path, the only reference.
+            #[cfg(feature = "perf")]
             unsafe { perf() }.fast.push(c);
             return false;
         }
@@ -169,6 +175,7 @@ pub fn resumed(k: &mut Kernel, i: usize, now: u32) {
         let c = now.wrapping_sub(p.call_entry);
         note(p, c);
         // SAFETY: core 1's trap path (resume runs inside on_trap), the only reference.
+        #[cfg(feature = "perf")]
         unsafe { perf() }.slow.push(c);
     }
 }

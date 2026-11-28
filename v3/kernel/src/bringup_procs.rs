@@ -9,6 +9,7 @@ use crate::sched::{self, End, Kernel, State};
 use crate::smp::{self, Link, REPLY};
 use crate::{mtrap, timebase};
 use lichen_kcore::check::Tally;
+#[cfg(feature = "perf")]
 use lichen_kcore::perf::{self, Us100};
 
 /// OP_PROCS reply deadline: the stage's own deadline is 1 s.
@@ -73,6 +74,7 @@ pub fn run(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
         ),
     );
     // SAFETY: as `k` above: core 1 is done with its samples.
+    #[cfg(feature = "perf")]
     perf_line(unsafe { sched::perf_of(1) }, cpu_hz);
     alive(t, l, "proc.alive");
     stage2(t, l);
@@ -280,6 +282,7 @@ fn fault_row(t: &mut Tally, k: &Kernel, i: usize, id: &str) {
 }
 
 /// The switch cost: mcycle on core 1 from the trap entry stamp to the end of trap_handler, for tick-driven switches.
+#[cfg(feature = "perf")]
 fn perf_line(p: &mut sched::SwitchPerf, hz: u64) {
     let sw = &mut p.switch;
     let n = sw.n;

@@ -33,6 +33,7 @@ pub struct Stats {
     /// WRITEs that had to wait for room at least once.
     pub held: u32,
     /// WRITEs still held when the call ended (the stage was over): dropped, their caller is gone.
+    #[cfg(feature = "check")]
     pub dropped: u32,
     /// Requests refused (bad process, length or syscall number) or replies core 1 never took.
     pub refused: u32,
@@ -47,7 +48,14 @@ struct ConsoleSvc {
 static SVC: Global<ConsoleSvc> = Global::new(ConsoleSvc {
     lines: Lines::new(),
     held: Fifo::new(),
-    stats: Stats { served: 0, bytes: 0, held: 0, dropped: 0, refused: 0 },
+    stats: Stats {
+        served: 0,
+        bytes: 0,
+        held: 0,
+        #[cfg(feature = "check")]
+        dropped: 0,
+        refused: 0,
+    },
 });
 
 /// The console service's state.
@@ -113,6 +121,7 @@ pub fn poll(l: &mut Link) {
 
 /// The call is over: a held WRITE has nobody waiting any more (core 1's stage ended), and an open app line is ended,
 /// so the next kernel row starts a line of its own. Anything printed goes out before core 0 prints rows again.
+#[cfg(feature = "check")]
 pub fn settle() {
     // SAFETY: core 0 at the end of Link::call; the only reference for this call.
     let s = unsafe { svc() };
@@ -127,6 +136,7 @@ pub fn settle() {
     }
 }
 
+#[cfg(feature = "check")]
 pub fn take_stats() -> Stats {
     // SAFETY: core 0 between stages; the only reference for this call.
     core::mem::take(&mut unsafe { svc() }.stats)

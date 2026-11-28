@@ -88,6 +88,7 @@ pub fn gran() -> u32 {
 }
 
 /// What `report()` found in the ROM state (all zero before it has run).
+#[cfg(feature = "check")]
 #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
 pub fn discovery() -> pmp::Discovery {
     pmp::Discovery {
@@ -158,6 +159,7 @@ pub fn report() -> pmp::Discovery {
 
 /// Program `want`, writing only the registers that differ from the shadow, then verify by reading back. Returns the
 /// number of registers written. Fails closed: a mismatch means U must not run with this view.
+#[cfg(feature = "check")]
 #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
 pub fn load(want: &pmp::Plan) -> usize {
     if !pmp::view_ok(want.entries(), gran()) {
@@ -185,6 +187,7 @@ pub fn shadow_grants_any(lo: usize, hi: usize) -> bool {
 }
 
 /// Is the view the hardware holds (per the shadow) a safe one? `run_u` asserts it before every U entry.
+#[cfg(feature = "check")]
 #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
 pub fn view_loaded() -> bool {
     // SAFETY: this hart's shadow, MIE clear, no other reference to it exists (the other hart uses its own).
@@ -197,6 +200,7 @@ pub fn load_unchecked(want: &pmp::Plan) -> usize {
     write_plan(want)
 }
 
+#[cfg(feature = "check")]
 fn write_plan(want: &pmp::Plan) -> usize {
     // SAFETY: this hart's shadow, MIE clear, no other reference to it exists (the other hart uses its own).
     let sh = unsafe { SHADOW[hart()].get() };
@@ -224,6 +228,7 @@ fn write_plan(want: &pmp::Plan) -> usize {
     writes
 }
 
+#[cfg(feature = "check")]
 fn verify(want: &pmp::Plan) {
     let g = gran();
     let rb: [Entry; ENTRIES] = core::array::from_fn(|i| pmp::readback(want.entries()[i], g));
@@ -238,6 +243,7 @@ fn verify(want: &pmp::Plan) {
 
 /// One app's view: its text (R+X) and its data (R+W), everything else denied. The bring-up's U rows load it with
 /// `apply`; a process gets it once at load (`app_view`) and `switch` loads it.
+#[cfg(feature = "check")]
 #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
 pub fn apply(text: usize, data: usize, len: usize) {
     load(app_view(text, data, len).plan());

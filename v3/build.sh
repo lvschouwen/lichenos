@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Build the v3 kernel.
 #   ./build.sh qemu-virt [run]   the #607 isolation harness: apps first (each linked for its slot), then the kernel
-#   ./build.sh esp32p4           the RAM-only bring-up image: target/lichen/esp32p4/kernel.bin (+ .elf), for load-ram;
-#                                it ends with the same isolation harness, apps linked for the P4 slots (#613)
+#   ./build.sh esp32p4 [prod|check]
+#                                RAM-only images for load-ram, both profiles unless one is named (#659):
+#                                prod  target/lichen/esp32p4/kernel.bin (+ .elf): the persistent kernel, two apps
+#                                check target/lichen/esp32p4/kernel-check.bin (+ .elf): the bring-up rows, ending with
+#                                      the isolation harness, apps linked for the P4 slots (#613); built with `perf`
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -51,12 +54,21 @@ else
   app worker 0
   app rogue 1
   app rogue 0 rogue0 # the same crate for slot 0: the ICache case loads it over what ran there
-  LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
-  LICHEN_APP_WORKER=$PWD/$OUT/worker.bin LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin \
-  cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features esp32p4 \
-    --target-dir target/kernel-esp32p4
-  KELF=target/kernel-esp32p4/$TARGET/release/lichen-kernel
-  cp "$KELF" "$OUT/kernel.elf"
-  "$ESPTOOL" --chip esp32p4 elf2image --min-rev-full 0 --max-rev-full 199 -o "$OUT/kernel.bin" "$OUT/kernel.elf" >/dev/null
-  echo "kernel $LICHEN_BUILD_ID: $OUT/kernel.bin ($(stat -c %s "$OUT/kernel.bin") bytes)"
+  app worker 1 worker1 # prod's second app (#659)
+  kernel() { # profile features output-name
+    LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
+    LICHEN_APP_WORKER=$PWD/$OUT/worker.bin LICHEN_APP_WORKER1=$PWD/$OUT/worker1.bin \
+    LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin \
+    cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
+      --target-dir "target/kernel-esp32p4-$1"
+    cp "target/kernel-esp32p4-$1/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
+    "$ESPTOOL" --chip esp32p4 elf2image --min-rev-full 0 --max-rev-full 199 -o "$OUT/$3.bin" "$OUT/$3.elf" >/dev/null
+    echo "kernel $1 $LICHEN_BUILD_ID: $OUT/$3.bin ($(stat -c %s "$OUT/$3.bin") bytes)"
+  }
+  case ${2:-both} in
+    prod) kernel prod esp32p4 kernel ;;
+    check) kernel check esp32p4,check,perf kernel-check ;;
+    both) kernel prod esp32p4 kernel; kernel check esp32p4,check,perf kernel-check ;;
+    *) echo "unknown profile $2 (prod or check)" >&2; exit 2 ;;
+  esac
 fi

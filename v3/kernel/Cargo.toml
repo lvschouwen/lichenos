@@ -11,11 +11,18 @@ bench = false
 
 [features]
 default = ["qemu-virt"]
-qemu-virt = []
+# The #607 harness is all qemu-virt runs: it is a check build by definition.
+qemu-virt = ["check"]
 esp32p4 = ["dep:lichen-platform-esp32p4"]
+# Profiles (#659): without `check` the image is prod, the persistent kernel (boot, services, apps, runs for good).
+# `check` adds the bring-up rows, the isolation harness, the bench mailbox operations and the test stubs; prod never
+# contains any of it (the gate checks the prod ELF for their symbols).
+check = []
+# Orthogonal to the profile: the scheduler's cycle marks and switch / forwarding samples (`mark!()`, SwitchPerf).
+perf = []
 # Probe builds only (never default, never release): the #646 hang reproducer, and the full-window soak stage.
-probe-646 = ["lichen-kcore/probe-646"]
-soak-646 = []
+probe-646 = ["check", "lichen-kcore/probe-646"]
+soak-646 = ["check"]
 
 [dependencies]
 lichen-abi = { path = "../abi" }

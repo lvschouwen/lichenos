@@ -16,7 +16,7 @@ fn user_range_ok(t: &Pcb, ptr: usize, len: usize) -> bool {
 /// gives up the CPU, or None where WRITE prints locally (core 0, qemu-virt).
 fn forward_write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Option<bool> {
     #[cfg(feature = "esp32p4")]
-    if k.sup == crate::sched::Supervisor::Procs {
+    if <crate::sched::Sup as crate::sched::Supervise>::forwards(k) {
         return Some(crate::forward::write(k, cur, ptr, len));
     }
     let _ = (k, cur, ptr, len);

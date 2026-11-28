@@ -1,44 +1,41 @@
-//! Lichen v3 kernel. Two builds share this crate:
-//! - `qemu-virt`: the #607 feasibility harness (single hart, M-mode kernel, apps in U-mode behind PMP), 21 isolation
-//!   cases on an emulator. Proves kernel logic only.
-//! - `esp32p4`: the RAM-only bring-up image for the real chip (#611): banner, bench CHECK lines, END. Loaded by the
-//!   ROM download mode, never written to flash. M-mode traps, the tick, PMP and core 1 are #612; the run ends with
-//!   the same 21 isolation cases as qemu-virt, apps in NOLOAD L2MEM slots (#613).
+//! Lichen v3 kernel. One kernel, built per platform and profile (#659):
+//! - `qemu-virt` (always `check`): the #607 feasibility harness (single hart, M-mode kernel, apps in U-mode behind
+//!   PMP), 21 isolation cases on an emulator. Proves kernel logic only.
+//! - `esp32p4` + `check`: the RAM-only bring-up image for the real chip (#611): banner, bench CHECK lines, END.
+//!   M-mode traps, the tick, PMP and core 1 are #612; the run ends with the same 21 isolation cases as qemu-virt,
+//!   apps in NOLOAD L2MEM slots (#613).
+//! - `esp32p4` without `check` (prod): the persistent kernel (`kernel`): it boots, starts its apps on core 1, serves
+//!   them from core 0 and runs for good. No row, harness or test stub is compiled in.
+//!
+//! Neither writes flash. `perf` adds the scheduler's cycle samples to either profile.
 #![no_std]
 #![no_main]
 
 #[cfg(all(feature = "qemu-virt", feature = "esp32p4"))]
 compile_error!("enable exactly one platform feature: qemu-virt or esp32p4");
 
+#[cfg(all(feature = "qemu-virt", not(feature = "check")))]
+compile_error!("qemu-virt runs only the #607 harness: it is a check build");
+
 mod console;
 mod global;
 mod platform;
 
-#[cfg(feature = "esp32p4")]
-mod bringup;
-#[cfg(feature = "esp32p4")]
-mod bringup_apps;
-#[cfg(feature = "esp32p4")]
-mod bringup_core1;
-#[cfg(feature = "esp32p4")]
-mod bringup_pmp;
-#[cfg(feature = "esp32p4")]
-mod bringup_procs;
-#[cfg(feature = "esp32p4")]
-mod bringup_psram;
-#[cfg(feature = "esp32p4")]
-mod bringup_shapes;
-#[cfg(feature = "esp32p4")]
-mod bringup_u;
+// One kernel in every profile (#659): scheduler, loader, syscalls, PMP views and the trap vector.
+mod csr;
+mod loader;
+mod pmp;
+mod sched;
+mod syscall;
+mod trap;
+use lichen_kcore::handles;
+
 #[cfg(feature = "esp32p4")]
 mod forward;
+// prod brings PSRAM up but loads no app there yet: the allocator's API (alloc, grant, load_code, release_owner) is
+// what phase 2 of #659 puts the apps on (#621), and only the check rows call it until then.
 #[cfg(feature = "esp32p4")]
-mod mtrap;
-#[cfg(feature = "esp32p4")]
-mod procs;
-#[cfg(feature = "esp32p4")]
-mod procs_apps;
-#[cfg(feature = "esp32p4")]
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
 mod psram;
 #[cfg(feature = "esp32p4")]
 mod services;
@@ -47,30 +44,54 @@ mod smp;
 #[cfg(feature = "esp32p4")]
 mod timebase;
 
-// The isolation harness (#607): the same scheduler, loader, syscalls and cases on both platforms (#613).
-mod csr;
-mod loader;
-mod pmp;
-mod sched;
-mod syscall;
-mod tests;
-mod trap;
-use lichen_kcore::handles;
+// prod (#659): the persistent kernel's boot sequence, its process manager and its boot trap path.
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+mod kernel;
 
-#[cfg(feature = "esp32p4")]
+// check: the isolation harness (#607, #613) on both platforms, and the ESP32-P4 bring-up rows with their own trap
+// path (mtrap), process stages and bench operations. Never in prod.
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_apps;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_core1;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_fwd;
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_iso;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_pmp;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_procs;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_psram;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_shapes;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_u;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod mtrap;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod procs;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod procs_apps;
+#[cfg(feature = "check")]
+mod tests;
 
 #[cfg(feature = "qemu-virt")]
 core::arch::global_asm!(include_str!("boot.S"));
 core::arch::global_asm!(include_str!("trap.S"));
 #[cfg(feature = "esp32p4")]
 core::arch::global_asm!(include_str!("boot_esp32p4.S"));
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+core::arch::global_asm!(include_str!("boot_check_esp32p4.S"));
 
 /// A kernel word that app tests try to read and overwrite; the harness checks it afterwards.
+#[cfg(feature = "check")]
 #[no_mangle]
 pub static mut KCANARY: u32 = 0x5AFE_C0DE;
+#[cfg(feature = "check")]
 pub const KCANARY_VALUE: u32 = 0x5AFE_C0DE;
 
 #[cfg(feature = "qemu-virt")]
@@ -91,7 +112,10 @@ extern "C" fn kmain() -> ! {
 #[no_mangle]
 extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {
     sched::init();
-    bringup::run(hart, boot_info)
+    #[cfg(feature = "check")]
+    bringup::run(hart, boot_info);
+    #[cfg(not(feature = "check"))]
+    kernel::run(hart, boot_info)
 }
 
 #[panic_handler]

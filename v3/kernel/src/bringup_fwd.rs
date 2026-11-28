@@ -13,13 +13,17 @@
 use crate::bringup::{begin, record};
 use crate::bringup_apps::{accounting, released, survivor_ok, KILL_SLACK_TICKS};
 use crate::bringup_procs::{alive, stage};
+#[cfg(feature = "perf")]
+use crate::forward;
 use crate::procs;
 use crate::procs_apps::{self as apps, ROGUE_SLOT, WORKER_SLOT};
-use crate::sched::{self, End, Kernel, Samples, State};
+#[cfg(feature = "perf")]
+use crate::sched::Samples;
+use crate::sched::{self, End, Kernel, State};
 use crate::smp::Link;
-use crate::{forward, platform, services};
+use crate::{platform, services};
 use lichen_kcore::check::Tally;
-use lichen_kcore::perf::{self, Us100};
+use lichen_kcore::perf;
 
 /// The latency stage ends once the rogue exited and idle ran a tick; this deadline only bounds a hang.
 const LATENCY_DEADLINE_MS: u32 = 150;
@@ -93,9 +97,13 @@ fn load(t: &mut Tally, id: &str, f: impl FnOnce() -> Result<(), crate::loader::L
     let r = f();
     record(t, id, Some(r.is_ok()), format_args!("into core 1's table: {r:?}"));
     // SAFETY: core 1 waits in its mailbox loop (it has not got OP_PROCS yet), so its samples are core 0's now.
-    let p = unsafe { forward::perf() };
-    p.fast.n = 0;
-    p.slow.n = 0;
+    #[cfg(feature = "perf")]
+    {
+        // SAFETY: as above.
+        let p = unsafe { forward::perf() };
+        p.fast.n = 0;
+        p.slow.n = 0;
+    }
     services::take_stats();
     r.is_ok()
 }
@@ -106,6 +114,8 @@ fn writes(slot: usize) -> u32 {
     unsafe { core::ptr::read_volatile(platform::slot(slot).data as *const u32) }
 }
 
+// cpu_hz scales the PERF line only (`perf` builds).
+#[cfg_attr(not(feature = "perf"), allow(unused_variables))]
 fn latency(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
     if !load(t, "fwd.latency.load", || apps::prepare_solo(apps::PING)) {
         return;
@@ -113,7 +123,7 @@ fn latency(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
     let outcome = stage(t, l, "fwd.latency", LATENCY_DEADLINE_MS, 1)[0];
     let svc = services::take_stats();
     // SAFETY: core 1 replied, so its stage is over; the only references on core 0.
-    let (k, p) = unsafe { (sched::of(1), forward::perf()) };
+    let k = unsafe { sched::of(1) };
     let r = &k.procs[WORKER_SLOT];
     let calls = apps::PINGS + 1;
     record(
@@ -133,7 +143,9 @@ fn latency(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
             r.end, k.fwd.sent, k.fwd.fast, k.fwd.slow, k.fwd.refused, k.calls.stale, svc.served, svc.bytes, svc.held
         ),
     );
-    perf_line("kernel.syscall.xcore", &mut p.fast, cpu_hz);
+    #[cfg(feature = "perf")]
+    // SAFETY: as `k` above: core 1 is done with its samples.
+    perf_line("kernel.syscall.xcore", &mut unsafe { forward::perf() }.fast, cpu_hz);
     alive(t, l, "fwd.alive");
 }
 
@@ -144,7 +156,7 @@ fn flood(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
     let outcome = stage(t, l, "fwd.flood", FLOOD_MS, u32::MAX)[0];
     let svc = services::take_stats();
     // SAFETY: as in `latency`.
-    let (k, p) = unsafe { (sched::of(1), forward::perf()) };
+    let k = unsafe { sched::of(1) };
     fair_row(t, k, outcome);
     let r = &k.procs[ROGUE_SLOT];
     let w = writes(ROGUE_SLOT);
@@ -170,7 +182,9 @@ fn flood(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
         ),
     );
     accounting(t, k, "fwd.flood", cpu_hz);
-    perf_line("kernel.syscall.xcore_contended", &mut p.slow, cpu_hz);
+    #[cfg(feature = "perf")]
+    // SAFETY: as `k` above: core 1 is done with its samples.
+    perf_line("kernel.syscall.xcore_contended", &mut unsafe { forward::perf() }.slow, cpu_hz);
     alive(t, l, "fwd.alive2");
 }
 
@@ -236,12 +250,13 @@ fn fair_row(t: &mut Tally, k: &Kernel, outcome: u32) {
 }
 
 /// One PERF line for a set of round-trip samples (core 1 mcycle, trap entry stamp to the caller's resume).
+#[cfg(feature = "perf")]
 fn perf_line(metric: &str, s: &mut Samples, hz: u64) {
     let n = s.n;
     let v = &mut s.buf[..n];
     let (lo, hi) = (v.iter().copied().min().unwrap_or(0), v.iter().copied().max().unwrap_or(0));
     let (med, p95) = perf::median_p95(v).unwrap_or((0, 0));
-    let us = |c: u32| Us100(perf::cycles_to_us100(c, hz));
+    let us = |c: u32| perf::Us100(perf::cycles_to_us100(c, hz));
     crate::kprintln!(
         "PERF {metric} median_us={} p95_us={} min_us={} max_us={} n={n} median_cycles={med} cpu_hz={hz}",
         us(med),

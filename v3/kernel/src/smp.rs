@@ -19,6 +19,7 @@
 //! is enough for L2MEM, and forwarding keeps core 1 there (the bounce buffers are kernel bss); before core 1 touches
 //! flash or PSRAM, or runs U code that does, it must program its own PMA (the PMA CSRs are per hart, like the PMP).
 use crate::kprintln;
+#[cfg(feature = "check")]
 use crate::mtrap;
 use crate::platform::{self, hw};
 use lichen_kcore::mailbox::{Consumer, Producer, Spsc};
@@ -34,24 +35,32 @@ pub struct Msg {
 /// Core 1 -> core 0, once: a = [mhartid, mtvec, pmpcfg0, pmpcfg1, pmpcfg2, pmpcfg3].
 pub const OP_UP: u32 = 1;
 /// Echo: the reply carries `!a[i]`, so it proves core 1 read the request.
+#[cfg(feature = "check")]
 pub const OP_PING: u32 = 2;
 /// Store a[0] to `COHERE_WORD` through the cached alias, then reply.
+#[cfg(feature = "check")]
 pub const OP_COHERE: u32 = 3;
 /// Run a[1] ticks of a[0] us on core 1's own timer. Reply a = [count, gap_min, gap_max, lat_max, missed, stray].
+#[cfg(feature = "check")]
 pub const OP_TICK: u32 = 4;
 /// Spin a[0] iterations in U under core 1's PMP with a 100 us tick, then the illegal word.
 /// Reply a = [preempts, fault code (0xFFF none), fault epc, ticks, exit a0 or 0, 1 if it exited].
+#[cfg(feature = "check")]
 pub const OP_USPIN: u32 = 5;
 /// Reply, then park in wfi for good.
+#[cfg(feature = "check")]
 pub const OP_PARK: u32 = 6;
 /// Run the U stub at a[0] (it must lie on the U stub page) with a0 = a[1] on core 1 under its U view, run limit a[2]
 /// ms (0: run_u's own). Reply a = [fault code (0xFFF none), mtval, epc, exit a0, 1 if it exited, bit 0 timed out |
 /// mintstatus.mil after the run << 8]; all u32::MAX for a bad entry.
+#[cfg(feature = "check")]
 pub const OP_URUN: u32 = 7;
 /// Core 1's U-visible boot state. Reply a = [HWLP state 0x7f1, PIE state 0x7f2, mcounteren, mstatus, 0, 0].
+#[cfg(feature = "check")]
 pub const OP_BOOT: u32 = 8;
-/// Run the process stage core 0 prepared in core 1's table (#617, `procs::stage`): a[0] deadline ms, a[1] idle
-/// ticks to wait for (0: the defaults). Reply: see `procs::stage`.
+/// Run the processes core 0 prepared in core 1's table. A check build runs one stage (#617, `procs::stage`): a[0]
+/// deadline ms, a[1] idle ticks to wait for (0: the defaults), reply: see `procs::stage`. Prod runs them for good
+/// (`kernel::core1_run`) and never replies.
 pub const OP_PROCS: u32 = 9;
 /// Core 1 -> core 0 (#619): process a[0] on core 1 made syscall a[1]; for WRITE a[2] is the length of the bytes in
 /// that process's bounce buffer (`forward`). Reply (on TO_C1) a = [process, result as isize, 0, 0, 0, 0].
@@ -65,17 +74,23 @@ static TO_C1: Spsc<Msg, QLEN> = Spsc::new();
 /// Core 1 produces, core 0 consumes.
 static TO_C0: Spsc<Msg, QLEN> = Spsc::new();
 /// The word OP_COHERE stores to (bench evidence for the shared L1 DCache).
+#[cfg(feature = "check")]
 pub static COHERE_WORD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 extern "C" {
     fn _start1();
+}
+#[cfg(feature = "check")]
+extern "C" {
     fn u_spin_illegal();
     static _utext: u8;
 }
 
+#[cfg(feature = "check")]
 const UPAGE: usize = 4096;
 /// How long core 0 waits for room in TO_C1 to answer a core 1 request: core 1 drains it at every trap.
 const ANSWER_US: u64 = 10_000;
+#[cfg(feature = "check")]
 const U_TICK_US: u64 = 100;
 
 pub fn hartid() -> usize {
@@ -87,6 +102,7 @@ pub fn hartid() -> usize {
 
 /// mcycle, low word (wraps every ~10 s at 400 MHz; callers time far shorter spans with wrapping_sub). Not `nomem`:
 /// a timing read must stay where it is relative to the mailbox accesses it brackets.
+#[cfg(feature = "check")]
 pub fn cycles() -> u32 {
     let v: u32;
     // SAFETY: reading mcycle has no side effects.
@@ -95,6 +111,7 @@ pub fn cycles() -> u32 {
 }
 
 /// mcountinhibit (CSR 0x320); bit 0 set means mcycle is stopped.
+#[cfg(feature = "check")]
 pub fn mcountinhibit() -> u32 {
     let v: u32;
     // SAFETY: reading mcountinhibit has no side effects.
@@ -208,12 +225,14 @@ impl Link {
         self.stale += 1;
     }
     /// Replies dropped because their seq did not match the call waiting (late answers to timed-out calls).
+    #[cfg(feature = "check")]
     pub fn stale(&self) -> u32 {
         self.stale
     }
     /// Send `op` and wait up to `ms` for its own reply: a reply to an earlier, timed-out call is dropped and counted,
     /// so one timeout does not shift every later answer by one (review L1). Requests from core 1 (OP_SYS, #619) that
     /// arrive meanwhile are served (`services`), and whatever the services still hold is settled before it returns.
+    #[cfg(feature = "check")]
     pub fn call(&mut self, op: u32, a: [u32; 6], ms: u64) -> Option<Msg> {
         let deadline = hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000);
         let seq = self.next_seq();
@@ -259,12 +278,15 @@ impl Link {
     fn check_alive(&self) {
         let c = C1_EXIT.load(core::sync::atomic::Ordering::Acquire);
         if c != 0 {
+            #[cfg(feature = "check")]
             crate::kcheck!(
                 "core1.alive",
                 lichen_kcore::check::Verdict::Fail,
                 "core 1 exited with code {} (its dump is above)",
                 c - 1
             );
+            #[cfg(not(feature = "check"))]
+            kprintln!("kernel: core 1 stopped with code {} (its dump is above)", c - 1);
             platform::exit(c);
         }
     }
@@ -295,18 +317,28 @@ extern "C" fn kmain1() -> ! {
             continue;
         }
         let a = match m.op {
+            #[cfg(not(feature = "check"))]
+            OP_PROCS => crate::kernel::core1_run(),
+            #[cfg(feature = "check")]
             OP_PING => m.a.map(|x| !x),
+            #[cfg(feature = "check")]
             OP_COHERE => {
                 COHERE_WORD.store(m.a[0], core::sync::atomic::Ordering::Relaxed);
                 m.a
             }
+            #[cfg(feature = "check")]
             OP_TICK => tick_run(m.a[0] as u64, m.a[1]),
+            #[cfg(feature = "check")]
             OP_USPIN => u_spin(m.a[0] as usize),
+            #[cfg(feature = "check")]
             OP_URUN => u_run(m.a[0] as usize, m.a[1] as usize, m.a[2]),
+            #[cfg(feature = "check")]
             OP_PROCS => crate::procs::stage(m.a[0], m.a[1]),
+            #[cfg(feature = "check")]
             OP_BOOT => {
                 [hw::trap::hwlp_state(), hw::trap::pie_state(), hw::trap::mcounteren(), hw::trap::mstatus(), 0, 0]
             }
+            #[cfg(feature = "check")]
             OP_PARK => {
                 reply(Msg { op: m.op | REPLY, seq: m.seq, a: [0; 6] });
                 park()
@@ -327,12 +359,14 @@ fn reply(m: Msg) {
     }
 }
 
+#[cfg(feature = "check")]
 fn park() -> ! {
     loop {
         hw::trap::wfi();
     }
 }
 
+#[cfg(feature = "check")]
 /// `count` ticks of `period_us` on this hart's CLINT + CLIC, taken in mtrap's wait window as on core 0.
 fn tick_run(period_us: u64, count: u32) -> [u32; 6] {
     let period = crate::timebase::us_to_ticks(period_us);
@@ -348,6 +382,7 @@ fn tick_run(period_us: u64, count: u32) -> [u32; 6] {
     [s.count, s.gap_min as u32, s.gap_max as u32, s.lat_max as u32, s.missed as u32, stray]
 }
 
+#[cfg(feature = "check")]
 /// #609 row 3 on core 1: a U spin under core 1's own PMP view is preempted by core 1's tick, and the illegal
 /// instruction at its end still arrives.
 fn u_spin(spin: usize) -> [u32; 6] {
@@ -359,6 +394,7 @@ fn u_spin(spin: usize) -> [u32; 6] {
     [u.preempts, code, epc, ticks, u.exit.unwrap_or(0) as u32, u.exit.is_some() as u32]
 }
 
+#[cfg(feature = "check")]
 /// Load core 1's U view into its own PMP through the planner and `pmp::load` (so `view_ok` holds): the stub text
 /// (R+X), its data page (R+W), and the fixed entries every U view carries, the R-only CPU-subsystem window (entry 14,
 /// #646: a PMP-denied U load there hangs the core, an allowed one is refused by the hardware check) and deny-all.
@@ -372,6 +408,7 @@ fn u_view() -> usize {
     udata
 }
 
+#[cfg(feature = "check")]
 /// Run one U stub on core 1 (the core-local deny rows and the access shapes, review H1 on both harts). The entry must
 /// lie on the U stub page, so a bad message can never make core 1 run U code anywhere else.
 fn u_run(entry: usize, a0: usize, limit_ms: u32) -> [u32; 6] {

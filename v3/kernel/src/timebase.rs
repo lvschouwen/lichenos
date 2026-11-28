@@ -8,7 +8,9 @@
 use crate::global::Global;
 use crate::platform::{self, hw};
 use core::sync::atomic::{AtomicU32, Ordering};
-use lichen_kcore::timebase::{self, Epoch, Rate};
+#[cfg(feature = "check")]
+use lichen_kcore::timebase::Rate;
+use lichen_kcore::timebase::{self, Epoch};
 
 /// Used only when the measurement fails, so the run can still finish and report: the rate #608 run 9 measured with
 /// the CPU on the ROM's 40 MHz XTAL. The `timebase.mtime` row is then FAIL; no number derived from it is trusted.
@@ -26,17 +28,20 @@ pub fn hz() -> u64 {
 }
 
 /// The current clock generation.
+#[cfg(feature = "check")]
 pub fn gen() -> u32 {
     GEN.load(Ordering::Relaxed)
 }
 
 /// The mtime rate if the clock is still in generation `g` (taken when a measurement started), else 0: a `Us` built
 /// from it prints 0.00 instead of a number in the wrong rate.
+#[cfg(feature = "check")]
 pub fn hz_in(g: u32) -> u64 {
     Rate { hz: hz(), gen: gen() }.at(g)
 }
 
 /// The kernel's monotonic time in microseconds since the boot measurement (core 0).
+#[cfg(feature = "check")]
 pub fn now_us() -> u64 {
     // SAFETY: core 0 only (module doc); the copy ends the borrow at once.
     let e = unsafe { *EPOCH.get() };
@@ -47,6 +52,7 @@ pub fn us_to_ticks(us: u64) -> u64 {
     timebase::us_to_ticks(us, hz())
 }
 
+#[cfg(feature = "check")]
 pub fn ticks_to_us(ticks: u64) -> u64 {
     timebase::ticks_to_us(ticks, hz())
 }
@@ -98,7 +104,7 @@ pub struct Switched<R> {
 
 /// The one way to change the CPU clock (#655): run `change`, then `clock_changed`. Core 0, before core 1 starts (core
 /// 1's mtimecmp and tick are its own and this hart cannot re-arm them): it halts otherwise. Never from a trap handler
-/// (not checked: the kernel has one caller, bringup).
+/// (not checked: the kernel has one caller, bringup or `kernel` in prod).
 pub fn switch<R>(change: impl FnOnce() -> R) -> Switched<R> {
     if crate::smp::hartid() != 0 || crate::smp::core1_started() {
         platform::enter_fatal();
@@ -126,7 +132,11 @@ fn clock_changed(pre: u64, s0: Option<u64>) -> (Measured, Epoch, Epoch, u64) {
     let elapsed = hw::psram::systimer::elapsed(s0, s1);
     let new = old.next(pre, elapsed, now, hz);
     store(new);
-    crate::mtrap::clock_changed(&old, &new);
-    crate::bringup_pmp::clock_changed();
+    // The bring-up's tick, U-run deadline and PERF clock (check only): prod switches before it arms any timer.
+    #[cfg(feature = "check")]
+    {
+        crate::mtrap::clock_changed(&old, &new);
+        crate::bringup_pmp::clock_changed();
+    }
     (m, old, new, elapsed)
 }

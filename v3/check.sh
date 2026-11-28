@@ -31,7 +31,7 @@ python3 -I -m unittest discover -s tools -p 'test_*.py'
 
 step "release build: qemu-virt (apps first, then the kernel)"
 ./build.sh qemu-virt
-step "release build: esp32p4 (RAM-only bring-up image)"
+step "release build: esp32p4, both profiles (#659: prod kernel.bin, check kernel-check.bin; RAM-only)"
 ./build.sh esp32p4
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
@@ -58,10 +58,13 @@ for app in worker rogue; do
 done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
-"${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features esp32p4 -- -D warnings
+# Every esp32p4 profile (#659): prod, prod + perf, check (+ perf, the bench image; without, the plain configuration).
+for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf; do
+  "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
+done
 
 step "bench-experiments stays out of the kernel"
-tree=$(cargo tree --locked -p lichen-kernel --no-default-features --features esp32p4 -e features)
+tree=$(for f in esp32p4 esp32p4,check,perf; do cargo tree --locked -p lichen-kernel --no-default-features --features $f -e features; done)
 probe_tree=$(cargo tree --locked -p lichen-probe-psram -e features)
 if ! grep -q 'feature "bench-experiments"' <<<"$probe_tree"; then
   echo "guard self-test failed: the probe's tree does not show bench-experiments" >&2
@@ -72,10 +75,32 @@ if grep -q 'feature "bench-experiments"' <<<"$tree"; then
   exit 1
 fi
 
-step "image check (RAM-only, inside the limits)"
-python3 -I tools/check_image.py target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.bin
-# The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
-python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/kernel.elf
+step "prod contains no check code (#659)"
+# The check-only markers: the harness canary, the bring-up's U entry and fault target, the U stub page, and the
+# bench protocol's BEGIN rows. The check image must have every one (the guard's self-test); prod none.
+NM="$SYSROOT_BIN/llvm-nm"
+check_only() { # elf bin: prints the markers found
+  "$NM" "$1" | awk '$3 == "KCANARY" || $3 == "run_user" || $3 == "planted_fault" || $3 == "u_echo" { print $3 }'
+  if grep -aq 'BEGIN ' "$2"; then echo 'BEGIN string'; fi
+}
+found=$(check_only target/lichen/esp32p4/kernel-check.elf target/lichen/esp32p4/kernel-check.bin | wc -l)
+if [ "$found" -ne 5 ]; then
+  echo "guard self-test failed: the check image shows $found of 5 check-only markers" >&2
+  exit 1
+fi
+leak=$(check_only target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.bin)
+if [ -n "$leak" ]; then
+  echo "prod image contains check-only code: $leak" >&2
+  exit 1
+fi
+echo "prod: no check-only marker (the check image has all 5)"
+
+step "image check (RAM-only, inside the limits), both profiles"
+for k in kernel kernel-check; do
+  python3 -I tools/check_image.py target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
+  # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
+  python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
+done
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram
 
 step "QEMU harness (21 isolation cases)"
@@ -92,11 +117,14 @@ if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 21 pass, 0 fail' $QLOG; then
 fi
 
 step "size report"
-for img in target/lichen/esp32p4/kernel.elf target/kernel-qemu-virt/$TARGET/release/lichen-kernel; do
+for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check.elf \
+  target/kernel-qemu-virt/$TARGET/release/lichen-kernel; do
   echo "$img"
   "$SYSROOT_BIN/llvm-size" "$img"
 done
-echo "esp32p4 loaded image: $(stat -c %s target/lichen/esp32p4/kernel.bin) bytes (limit 0x2ABD0 = 175056, #658)"
+for k in kernel kernel-check; do
+  echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x2ABD0 = 175056, #658)"
+done
 
 step "licences (MIT or Apache-2.0 only)"
 python3 -I tools/check_licences.py
