@@ -39,7 +39,7 @@ fn hart() -> usize {
 }
 
 /// Held by `m_trap` and `trap_handler` for their whole run. A handler that leaves by `task_leave` never drops it:
-/// `trap_scope_reset` puts the count back where that happens (core 1's process stage).
+/// `trap_depth` before `task_run` and `restore_trap_depth` after it put the count back (core 1's process stage).
 pub struct TrapScope(usize);
 pub fn trap_scope() -> TrapScope {
     let h = hart();
@@ -56,8 +56,14 @@ impl Drop for TrapScope {
 pub fn in_trap() -> bool {
     TRAP_DEPTH[hart()].load(core::sync::atomic::Ordering::Relaxed) != 0
 }
-/// After `task_run` came back through `task_leave`: the trap handler it left is over.
-#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
-pub fn trap_scope_reset() {
-    TRAP_DEPTH[hart()].store(0, core::sync::atomic::Ordering::Relaxed);
+/// This hart's trap depth, saved before a `task_run` (review-664 F5).
+#[cfg_attr(not(all(feature = "esp32p4", feature = "check")), allow(dead_code))]
+pub fn trap_depth() -> u32 {
+    TRAP_DEPTH[hart()].load(core::sync::atomic::Ordering::Relaxed)
+}
+/// After `task_run` came back through `task_leave`: the trap handlers it left are over, the depth is what it was
+/// before.
+#[cfg_attr(not(all(feature = "esp32p4", feature = "check")), allow(dead_code))]
+pub fn restore_trap_depth(depth: u32) {
+    TRAP_DEPTH[hart()].store(depth, core::sync::atomic::Ordering::Relaxed);
 }

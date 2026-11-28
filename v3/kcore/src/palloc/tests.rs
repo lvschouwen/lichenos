@@ -383,4 +383,44 @@ fn a_slot_whose_generation_runs_out_is_retired() {
     assert_eq!(a.block(0, h), None);
 }
 
+#[test]
+fn an_owner_being_reaped_gets_no_new_block() {
+    struct All(u32);
+    impl Acks for All {
+        fn dropped(&self, _: usize, _: usize) -> u32 {
+            self.0
+        }
+    }
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let (h, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
+    let seq = a.grant(0, h, 1).unwrap().tag().seq();
+    assert_eq!(a.release_owner(0, &NONE, &mut mem), Err(Error::InView));
+    assert_eq!(a.alloc(0, Kind::Data, PAGE, &mut mem).map(|_| ()), Err(Error::Revoked), "the old life is not reaped");
+    assert!(a.alloc(1, Kind::Data, PAGE, &mut mem).is_ok(), "other owners are not held up");
+    assert_eq!(a.release_owner(0, &All(seq), &mut mem), Ok(true));
+    assert!(a.alloc(0, Kind::Data, PAGE, &mut mem).is_ok(), "reaped: the owner id starts a new life");
+}
+
+#[test]
+fn grants_stop_when_the_sequence_runs_out() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let (h, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
+    assert_eq!(a.grant(0, h, HARTS).map(|_| ()), Err(Error::BadHart));
+    a.seq = u32::MAX - 1;
+    assert_eq!(a.grant(0, h, 0).map(|g| g.tag().seq()), Ok(u32::MAX));
+    assert_eq!(a.grant(0, h, 0).map(|_| ()), Err(Error::SeqExhausted));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "configure with a granted block still live")]
+fn configure_refuses_to_forget_a_granted_block() {
+    let mut a = fresh(1 << 20);
+    let (h, _) = a.alloc(0, Kind::Data, PAGE, &mut Mem::new()).unwrap();
+    a.grant(0, h, 0).unwrap();
+    let _ = a.configure(EXEC, DATA);
+}
+
 mod fence_model;

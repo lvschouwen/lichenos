@@ -247,9 +247,10 @@ pub fn stage(deadline_ms: u32, idle_ticks: u32) -> [u32; 6] {
     // Code core 0 loaded since this hart last ran must be fetched fresh (#618 review): fence.i on the fetching hart.
     // SAFETY: fence.i only orders this hart's instruction fetch after earlier stores.
     unsafe { core::arch::asm!(".option push", ".option arch, +zifencei", "fence.i", ".option pop") };
+    let depth = crate::global::trap_depth();
     let c0 = csr::mcycle64();
     let outcome = unsafe { trap::task_run(ctx) } as u32;
-    crate::global::trap_scope_reset();
+    crate::global::restore_trap_depth(depth);
     let stage_cycles = csr::mcycle64() - c0;
     IN_STAGE.store(false, core::sync::atomic::Ordering::Relaxed);
     platform::timer_stop();

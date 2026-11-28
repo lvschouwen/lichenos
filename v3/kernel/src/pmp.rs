@@ -87,7 +87,7 @@ static DROPPED: [[AtomicU32; OWNERS]; HARTS] = [const { [const { AtomicU32::new(
 /// PSRAM, its tag is recorded and published at this hart's next verified PMP load or switch, never before: until then
 /// the dropped view may still be the loaded one. From now on no view of that owner up to that grant loads on this
 /// hart (`check_tag`). Halts for another hart's view: it was never this hart's to drop.
-#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "esp32p4", feature = "check")), allow(dead_code))]
 pub fn view_dropped(v: &View) {
     let Some(t) = v.tag() else { return };
     if t.hart() != hart() {
@@ -96,6 +96,18 @@ pub fn view_dropped(v: &View) {
     }
     // SAFETY: this hart's drops, MIE clear, no other reference to them exists (the other hart uses its own).
     unsafe { DROPS[hart()].get() }.dropped(&t);
+}
+
+/// Publish this hart's pending drops now, when no switch follows (review-664 F3: the last process on a hart ended):
+/// load a view that grants U nothing but the fixed entries. Nothing to do when nothing is pending. The next return
+/// to U loads its own view first (`switch`), so this view never runs U.
+#[cfg_attr(not(all(feature = "esp32p4", feature = "check")), allow(dead_code))]
+pub fn ack_drops() {
+    // SAFETY: this hart's drops, MIE clear, no other reference to them exists.
+    if unsafe { DROPS[hart()].get() }.any() {
+        // `switch`, not `load_view`: the one reload both profiles have (prod has no `load`).
+        switch(&checked(&[]));
+    }
 }
 
 /// Halt unless this hart may load a view tagged `t` (`fence::may_load`): it is this hart's, and no drop, published,
@@ -350,7 +362,7 @@ pub fn app_view(text: usize, data: usize, len: usize) -> View {
 
 /// `checked` for a view with PSRAM: `regions` (the grants' regions among them) planned and tagged with `grants`
 /// (`View::with_grants`). Exits on a plan error, an unsafe view, or PSRAM no grant covers.
-#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "esp32p4", feature = "check")), allow(dead_code))]
 pub fn checked_grants(regions: &[Region], grants: &[Grant]) -> View {
     match pmp::plan(regions, gran()).map(|p| View::with_grants(p, gran(), grants)) {
         Ok(Some(v)) => v,

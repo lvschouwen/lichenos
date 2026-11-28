@@ -140,7 +140,9 @@ pub fn load_code(owner: usize, h: Handle, code: &[u32]) -> bool {
         core::ptr::copy_nonoverlapping(code.as_ptr(), a as *mut u32, code.len());
         hw::cache::sync_icache(a, code.len() * 4) == 0
     };
-    // Like the zeroing: code whose writes may not have reached the chip must not run (review-621 low).
+    // Like the zeroing: code whose writes may not have reached the chip must not run (review-621 low). The flags are
+    // sticky (nothing clears them), so once set, every code load and every zeroing fails until the next boot: fail
+    // closed on purpose, a controller that dropped data once is not trusted again (review-664 F6).
     synced && mspi_errors() == 0
 }
 
@@ -160,17 +162,18 @@ fn reachable(b: &Block) -> bool {
 }
 
 /// Every block of `owner` back, zeroed: the reaper for a process's end, run by core 0. Revokes them first (no grant
-/// after, even when nothing is freed). None (nothing freed) while a view may still reach one of them: this hart's
-/// loaded view or the other's, or a hart that has not acknowledged dropping its views (`pmp::view_dropped`, then a
-/// reload).
-/// Some(false): freed, but a zeroing failed, so those pages stay dirty and are zeroed before the next grant.
-pub fn release_owner(owner: usize) -> Option<bool> {
+/// after, even when nothing is freed; the owner gets no new block until the reap went through). Nothing is freed on
+/// `Err(Visible)` (a hart's loaded view, per its shadow, still reaches one: that hart must load another view) or
+/// `Err(InView)` (a hart it was granted to has not acknowledged: `pmp::view_dropped` there, then a switch or
+/// `pmp::ack_drops`). Ok(false): freed, but a zeroing failed, so those pages stay dirty and are zeroed before the
+/// next grant.
+pub fn release_owner(owner: usize) -> Result<bool, Error> {
     with(|a| {
         a.revoke(owner);
         if a.blocks().any(|b| b.owner == owner && reachable(&b)) {
-            return None;
+            return Err(Error::Visible);
         }
-        a.release_owner(owner, &crate::pmp::Published, &mut CachedZero).ok()
+        a.release_owner(owner, &crate::pmp::Published, &mut CachedZero)
     })
 }
 

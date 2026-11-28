@@ -203,7 +203,7 @@ fn limit_row(t: &mut Tally) {
     record(
         t,
         "psram.limit",
-        Some(held == lichen_kcore::palloc::OWNER_BLOCKS && next == Err(Error::BlockLimit) && released == Some(true)),
+        Some(held == lichen_kcore::palloc::OWNER_BLOCKS && next == Err(Error::BlockLimit) && released == Ok(true)),
         format_args!("owner 5 got {held} page blocks, the next refused {}, released {released:?}", next.is_err()),
     );
 }
@@ -301,13 +301,14 @@ fn nonzero(b: &Block) -> (usize, usize) {
 fn zero_row(t: &mut Tally, a: App, ax: App, b: App) {
     begin("psram.zero");
     let bad_fill = fill(&a.b).saturating_add(fill(&ax.b));
-    let refused = psram::release_owner(0).is_none();
+    let refused = psram::release_owner(0) == Err(Error::Visible);
     // The reap fence (#664): unloaded but not acknowledged, then acknowledged but not reloaded since: both refused.
+    // `ack_drops` (review-664 F3) then publishes without a process switch.
     stub_view();
-    let unacked = psram::release_owner(0).is_none();
+    let unacked = psram::release_owner(0) == Err(Error::InView);
     drop_views(0);
-    let unreloaded = psram::release_owner(0).is_none();
-    stub_view();
+    let unreloaded = psram::release_owner(0) == Err(Error::InView);
+    crate::pmp::ack_drops();
     let zeroed = psram::release_owner(0);
     let fence = unacked && unreloaded;
     let (dc, du) = nonzero(&a.b);
@@ -321,12 +322,12 @@ fn zero_row(t: &mut Tally, a: App, ax: App, b: App) {
     }
     .unwrap_or(usize::MAX);
     unload(&[2]);
-    let released = psram::release_owner(1) == Some(true) && psram::release_owner(2) == Some(true);
+    let released = psram::release_owner(1) == Ok(true) && psram::release_owner(2) == Ok(true);
     let all_zero = dc + du + xc + xu == 0;
     record(
         t,
         "psram.zero",
-        Some(bad_fill == 0 && refused && fence && zeroed == Some(true) && all_zero && stale && reuse == 0 && released),
+        Some(bad_fill == 0 && refused && fence && zeroed == Ok(true) && all_zero && stale && reuse == 0 && released),
         format_args!(
             "A's data+exec filled, chip differs in {bad_fill}; release with A's view loaded refused {refused}, \
              unloaded but unacknowledged refused {unacked}, acknowledged but not reloaded refused {unreloaded}, then \
@@ -361,7 +362,7 @@ fn icache_row(t: &mut Tally) {
         [ok.then(|| run(&e).exit).flatten(), ok.then(|| run(&e).exit).flatten()]
     });
     unload(&[3]);
-    let released = psram::release_owner(3) == Some(true);
+    let released = psram::release_owner(3) == Ok(true);
     let e2 = get(4, Kind::Exec, PAGE);
     let same = e.is_ok() && off(&e2) == off(&e);
     let code = e2.map_or(NO_FAULT, |x| code_of(&run(&x)));

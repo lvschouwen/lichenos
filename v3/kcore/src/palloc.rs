@@ -93,11 +93,17 @@ pub enum Error {
     BadHandle,
     /// The block is revoked (its owner is being reaped): no new grant, no code load.
     Revoked,
-    /// `grant`: no such hart, or the grant sequence ran out.
+    /// `grant`: no such hart.
     BadHart,
+    /// `grant`: the grant sequence ran out (2^32 grants since boot). Nothing is granted any more: a wrapped number
+    /// would let an old acknowledgement cover a new grant.
+    SeqExhausted,
     /// A view may still reach the block (#664): granted to a hart that has not acknowledged dropping it. Nothing was
     /// freed.
     InView,
+    /// The kernel's own check (not the allocator's): a hart's loaded PMP view, per its shadow, still reaches the
+    /// block. Nothing was freed.
+    Visible,
 }
 
 /// Zeroes physical PSRAM. `zero` returns false when the bytes may not have reached the memory (a cache sync failed).
@@ -238,6 +244,11 @@ impl Palloc {
         if !ok(exec) || !ok(data) || overlaps(exec.0, exec.1 + GUARD, data.0, data.1 + GUARD) {
             return Err(Error::BadArena);
         }
+        // Reconfiguring drops every block, so none may still be in a view (review-664 F8; boot-time only, once).
+        debug_assert!(
+            self.slots.iter().all(|s| !s.live || s.exposed == [0; HARTS]),
+            "configure with a granted block still live"
+        );
         // In place, field by field: `*self = EMPTY` may build the ~5 KB value on the kernel stack first (review L2).
         for (a, (b, l)) in self.arenas.iter_mut().zip([exec, data]) {
             (a.base, a.pages, a.used, a.clean) = (b, l / PAGE, Bits::ZERO, Bits::ZERO);
@@ -274,6 +285,11 @@ impl Palloc {
         }
         if self.usage[owner] + len > self.quota[owner] {
             return Err(Error::Quota);
+        }
+        // The owner's earlier life is still being reaped (review-664 F4): a new block now would be revoked with the old
+        // ones by the retried release, and the owner id would mix two lives.
+        if self.slots.iter().any(|s| s.revoked && s.get().is_some_and(|b| b.owner == owner)) {
+            return Err(Error::Revoked);
         }
         if self.blocks().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
             return Err(Error::BlockLimit);
@@ -330,7 +346,10 @@ impl Palloc {
         if !u_region_ok(&region) {
             return Err(Error::BadHandle);
         }
-        let seq = self.seq.checked_add(1).filter(|_| hart < HARTS).ok_or(Error::BadHart)?;
+        if hart >= HARTS {
+            return Err(Error::BadHart);
+        }
+        let seq = self.seq.checked_add(1).ok_or(Error::SeqExhausted)?;
         self.seq = seq;
         self.slots[i].exposed[hart] = seq;
         Ok(Grant { region, block, tag: Tag { hart: hart as u8, owner: owner as u8, seq } })
