@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Check the v3 ESP32-P4 bring-up image is RAM-only and inside the limits (#611).
 
-    check_image.py [--load-limit BYTES] <kernel.elf> <kernel.bin>
+    check_image.py [--prod] [--load-limit BYTES] <kernel.elf> <kernel.bin>
     check_image.py --ram-text <image.elf>
 
 --load-limit: the bytes the ROM loads (the sum of the bin's segments) must not pass BYTES. The prod kernel's gate
 (#659: 150 KB, 153600) sits below the window's own limit, so prod's growth is caught before it eats the window.
+
+--prod (#662b): the image is a prod kernel, whose apps run in PSRAM: nothing may be linked into the L2MEM app slots
+(0x4FF60000..0x4FF80000: no allocated section there, `_udata` == `_eudata`), so the 128 KB stay free. The check images
+keep the slots for their fixed-slot rows and are not given the flag.
 
 --ram-text: the `.text.ram*` input sections (cache maintenance, platform psram/map.rs), bounded by the link-script symbols
 _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
@@ -159,6 +163,18 @@ def check_map_bytes(d: bytes) -> list[str]:
     return errs
 
 
+def check_prod_bytes(d: bytes) -> list[str]:
+    """#662b: a prod image links nothing into the L2MEM app slots."""
+    secs, syms = elf_sections_and_symbols(d)
+    lo, hi = region_bounds()["slots"]
+    errs = [f"prod: section {n.decode()} {a:#x}..{a + sz:#x} is in the L2MEM app slots {lo:#x}..{hi:#x}"
+            for n, _t, f, a, sz in secs if f & SHF_ALLOC and sz and a < hi and a + sz > lo]
+    u, e = syms.get(b"_udata"), syms.get(b"_eudata")
+    if u is None or u != e:
+        errs.append("prod: the U data page (_udata.._eudata) is missing or not empty")
+    return errs
+
+
 def bin_load_bytes(d: bytes) -> int:
     """The bytes the ROM copies in: the sum of the image's segment sizes."""
     if len(d) < 24 or d[0] != 0xE9:
@@ -213,6 +229,9 @@ def main(argv: list[str]) -> int:
         if not errs:
             print("check_image: .text.ram is in L2MEM")
         return 1 if errs else 0
+    prod = len(argv) > 1 and argv[1] == "--prod"
+    if prod:
+        argv = argv[:1] + argv[2:]
     limit = None
     if len(argv) == 5 and argv[1] == "--load-limit":
         try:
@@ -230,6 +249,8 @@ def main(argv: list[str]) -> int:
         with open(argv[1], "rb") as f:
             e = f.read()
             errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b)
+            if prod:
+                errs += check_prod_bytes(e)
         if limit is not None:
             errs += check_load_limit(b, limit)
             load = bin_load_bytes(b)

@@ -240,6 +240,42 @@ def rust_consts(path):
     return {m[1]: int(m[2].replace("_", ""), 16) for m in re.finditer(r"pub const (\w+): usize = (0x[0-9A-Fa-f_]+);", src)}
 
 
+class ProdProfileTests(unittest.TestCase):
+    """#662b: a prod image links nothing into the L2MEM app slots; the check images keep the U data page."""
+
+    PROD_SECS = [(b".text", False, 0x4FF10000, 0x1000), (b".bss", True, 0x4FF40000, 0x800),
+                 (b".stack", True, 0x4FF40800, 0x4000)]
+    EMPTY_PAGE = {b"_udata": 0x4FF70000, b"_eudata": 0x4FF70000}
+
+    def test_prod_without_slots_passes(self):
+        e = mapped_elf(sections=self.PROD_SECS, syms=self.EMPTY_PAGE)
+        self.assertEqual(ci.check_prod_bytes(e), [])
+        self.assertEqual(ci.check_map_bytes(e), [])
+
+    def test_the_check_layout_fails_the_prod_profile(self):
+        # The pre-#662b layout: a 4 KB .udata at 0x4FF70000 (what the check images still link).
+        e = mapped_elf(syms={b"_udata": 0x4FF70000, b"_eudata": 0x4FF71000})
+        self.assertEqual(ci.check_map_bytes(e), [])
+        errs = ci.check_prod_bytes(e)
+        self.assertEqual(len(errs), 2)
+        self.assertIn(".udata", errs[0])
+
+    def test_any_section_in_the_slots_fails(self):
+        secs = self.PROD_SECS + [(b".bss2", True, 0x4FF5F000, 0x2000)]
+        self.assertTrue(any("0x4ff5f000" in e for e in ci.check_prod_bytes(mapped_elf(sections=secs, syms=self.EMPTY_PAGE))))
+
+    def test_missing_page_symbols_fail_closed(self):
+        self.assertTrue(ci.check_prod_bytes(mapped_elf(sections=self.PROD_SECS)))
+
+    def test_link_script_keeps_the_page_for_check_only(self):
+        with open(os.path.join(HERE, "..", "kernel", "link-esp32p4.ld")) as f:
+            src = f.read()
+        self.assertIn("DEFINED(__lichen_check) ? 4K : 0", src)
+        self.assertIn("DEFINED(__lichen_check) || _eudata == _udata", src)
+        with open(os.path.join(HERE, "..", "kernel", "build.rs")) as f:
+            self.assertIn("--defsym=__lichen_check=1", f.read())
+
+
 class MapSourcesTests(unittest.TestCase):
     """#662: MAP, platform/esp32p4/src/mem.rs and the link script's __map_* lines are one map."""
 
@@ -293,6 +329,13 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.run_main(tmp, "--load-limit", "4096"), 0)
             self.assertEqual(self.run_main(tmp, "--load-limit", "4095"), 1)
             self.assertEqual(self.run_main(tmp, "--load-limit", "many"), 2)
+
+    def test_prod_option(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            # run_main's image has no _udata symbols: the prod profile fails closed, the plain run does not look.
+            self.assertEqual(self.run_main(tmp), 0)
+            self.assertEqual(self.run_main(tmp, "--prod"), 1)
 
     def test_map_finding_fails_the_run(self):
         import tempfile

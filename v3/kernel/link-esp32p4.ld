@@ -6,9 +6,11 @@
  *           the ROM loads the boot stage into; the stage stages the kernel at NOLOAD_BASE and its trampoline (in the
  *           handoff page below) copies it here (#615). esptool's own rev1 stub keeps its text here too, so download
  *           mode is known to leave it alone.
- *  - NOLOAD from 0x4FF40000: the kernel's bss and stacks below 0x4FF60000, then the fixed L2MEM app slots (check
- *           image; #662b retires them) up to the L2 cache carve (0x4FF80000 for the 256 KB reset-state cache; the
- *           kernel reads the real size at boot and CHECKs it). Zeroed by the kernel itself, untouched while loading.
+ *  - NOLOAD from 0x4FF40000: the kernel's bss and stacks below 0x4FF60000, then the fixed L2MEM app slots up to the L2
+ *           cache carve (0x4FF80000 for the 256 KB reset-state cache; the kernel reads the real size at boot and CHECKs
+ *           it). Only the check images use the slots (build.rs defines __lichen_check for them); prod links nothing
+ *           there since its apps run in PSRAM (#662b, #659), so the 128 KB stay free. Zeroed by the kernel itself,
+ *           untouched while loading.
  * .text.trap stays in the script so #612 does not have to edit it. */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
@@ -36,8 +38,9 @@ SECTIONS {
   .stack (NOLOAD) : ALIGN(16) { . += 16K; _stack_top = .; . += 4K; _trap_stack_top = .; . += 2K; _fault_stack_top = .; } > NOLOAD
   /* Core 1 (#612 checkpoint 3): its own kernel, trap and fault stacks; _start1 and nested_trap pick them by mhartid. */
   .stack1 (NOLOAD) : ALIGN(16) { . += 8K; _stack1_top = .; . += 4K; _trap_stack1_top = .; . += 2K; _fault_stack1_top = .; _noload_end = .; } > NOLOAD
-  /* U data page for the stubs (#612): the first data slot of the plan (0x4FF70000), 4 KB of it. */
-  .udata 0x4FF70000 (NOLOAD) : { _udata = .; . += 4K; _eudata = .; } > NOLOAD
+  /* U data page for the stubs (#612): the first data slot of the plan (0x4FF70000), 4 KB of it, check images only: in
+     prod the section is empty (#662b; tools/check_image.py --prod fails a prod image that has anything in the slots). */
+  .udata 0x4FF70000 (NOLOAD) : { _udata = .; . += DEFINED(__lichen_check) ? 4K : 0; _eudata = .; } > NOLOAD
   /* The task vector's kernel-fault stack (trap.S task_kernel_trap): nested_trap's, which cannot run once the harness
      owns the hart (the bring-up vector is no longer installed then). */
   PROVIDE(_kfault_stack_top = _fault_stack_top);
@@ -60,5 +63,6 @@ SECTIONS {
   ASSERT(_noload_end <= __map_slots, "kernel bss and stacks must stay below the app slots at 0x4FF60000")
   ASSERT(_udata >= __map_slots && _eudata <= __map_l2cache, "the U data page must be in the slots region (#662)")
   ASSERT(_udata == 0x4FF70000, "the U data page must be the first data slot (SLOT_DATA in kcore/src/slots.rs)")
+  ASSERT(DEFINED(__lichen_check) || _eudata == _udata, "prod must link nothing into the L2MEM app slots (#662b)")
   ASSERT(_eutext - _utext == 4096 || _eutext == _utext, "the U stub page must be one 4 KB NAPOT page, or absent (prod, #659)")
 }

@@ -3,6 +3,11 @@ fn main() {
     let plat = if std::env::var("CARGO_FEATURE_ESP32P4").is_ok() { "esp32p4" } else { "qemu-virt" };
     println!("cargo:rustc-link-arg=-T{dir}/link-{plat}.ld");
     println!("cargo:rerun-if-changed=link-{plat}.ld");
+    // The P4 link script keeps the L2MEM app slots (the U data page) for the check images only (#662b): prod's apps run in
+    // PSRAM, so without `check` the slots stay empty and free.
+    if plat == "esp32p4" && std::env::var("CARGO_FEATURE_CHECK").is_ok() {
+        println!("cargo:rustc-link-arg=--defsym=__lichen_check=1");
+    }
     println!("cargo:rerun-if-changed=src/boot_esp32p4.S");
     // The banner's build id comes from the build script (v3/build.sh: git sha, "-dirty" when the tree is not clean).
     println!("cargo:rerun-if-env-changed=LICHEN_BUILD_ID");

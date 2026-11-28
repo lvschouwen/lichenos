@@ -152,7 +152,8 @@ PROD_LOAD_LIMIT=153600
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench; do
   limit=()
   # The health-bench image is prod plus the bench: the same load gate.
-  if [ $k = kernel ] || [ $k = kernel-health-bench ]; then limit=(--load-limit "$PROD_LOAD_LIMIT"); fi
+  # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
+  if [ $k = kernel ] || [ $k = kernel-health-bench ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf

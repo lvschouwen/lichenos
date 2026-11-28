@@ -11,7 +11,9 @@ enforces it:
   programmed in their shared preamble. `map.nc-store` runs in check-a, after the PSRAM rows.
 - **host:** a host test.
 
-#662b moves app memory out of L2MEM and updates this file.
+**Profiles (#662b).** Prod runs its apps in PSRAM (#659), so prod links nothing into the L2MEM app slots: the 128 KB at
+0x4FF60000 stay free (internal RAM freed, nothing placed there yet). The check images keep the slots for their
+fixed-slot rows. The link script keys on `__lichen_check`, which `kernel/build.rs` defines for `check` builds only.
 
 ## L2MEM (0x4FF00000-0x4FFC0000, 768 KB)
 
@@ -22,7 +24,7 @@ enforces it:
 | 0x4FF10000-0x4FF3ABD0 | kernel LOAD: `.text` (`.text.boot`, then `.text.ram`), `.utext`, `.rodata`, `.data` | ld (`ORIGIN`/`LENGTH`, `_load_end`, `.text.ram` inside), check_image (sections, segments, bin), row `map.table` |
 | 0x4FF3ABD0-0x4FF40000 | ROM data and stack (rev < 3), never written | ld, check_image |
 | 0x4FF40000-0x4FF60000 | kernel NOLOAD: `.bss`, both harts' kernel, trap and fault stacks | ld (`_noload_start`, `_noload_end`), check_image, row `map.table` |
-| 0x4FF60000-0x4FF80000 | fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000 | ld (`_udata`), mem.rs (`slots` constants), check_image (only `.udata` here), row `map.table` |
+| 0x4FF60000-0x4FF80000 | **check images:** fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000. **prod:** free, nothing linked | ld (`_udata`; prod: `_eudata == _udata`), mem.rs (`slots` constants), check_image (check: only `.udata` here; prod: `--prod`, no section in the range), host (`ProdProfileTests`), row `map.table` |
 | 0x4FF40000-0x4FF6ABD0 (boot only) | the stage's staging copy of the kernel (`STAGING` in boot-esp32p4 `hw.rs`), over NOLOAD and the slots; the kernel zeroes or overwrites it | ld (staging below the cache carve), host (`test_check_image`: the stage's `HANDOFF`, `WINDOW`, `ROM_RESERVED`, `STAGING` literals) |
 | 0x4FF80000-0x4FFC0000 | L2 cache (256 KB at reset) | ld (`NOLOAD` ends here), check_image, row `l2.fit` (live cache size) |
 
