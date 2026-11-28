@@ -205,12 +205,20 @@ const BUSY_RETRIES: u32 = 5;
 /// Send one command and parse its reply, one line at a time (each waits for its terminator). `busy` means retry
 /// later: read-only commands are asked again; `run` and `kill` are never repeated, their `busy` is the reply.
 pub fn request(t: &mut dyn Transport, port: &str, cmd: &Cmd) -> Result<Reply> {
+    request_with_pause(t, port, cmd, BUSY_PAUSE)
+}
+
+/// Pause between busy retries: the kernel's unanswered snap needs time, back-to-back asks land in the same window.
+const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+pub fn request_with_pause(t: &mut dyn Transport, port: &str, cmd: &Cmd, pause: std::time::Duration) -> Result<Reply> {
     let mut r = request_once(t, port, cmd)?;
     let state_changing = matches!(cmd, Cmd::Run(_) | Cmd::Kill(_));
     for _ in 0..BUSY_RETRIES {
         if state_changing || r.err.as_deref() != Some("busy") {
             break;
         }
+        std::thread::sleep(pause);
         r = request_once(t, port, cmd)?;
     }
     Ok(r)
@@ -225,6 +233,11 @@ fn request_once(t: &mut dyn Transport, port: &str, cmd: &Cmd) -> Result<Reply> {
         c => return bench(format!("console client exit {c} for '{line}'")),
     }
     parse_reply(&out.text()).map_err(|e| BenchError::Bench(format!("'{line}': {e}")))
+}
+
+/// The pids of every process named `app` in a `ps` reply, zombies (killed, reap pending) included.
+pub fn listed_pids(r: &Reply, app: &str) -> Vec<u8> {
+    r.find("proc").filter(|p| p.get("name") == Some(app)).filter_map(|p| p.get("pid")?.parse().ok()).collect()
 }
 
 /// The pids of live (not zombie) processes named `app` in a `ps` reply.
@@ -300,13 +313,14 @@ pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32,
     } else {
         let mut gone = false;
         for _ in 0..polls {
-            if !live_pids(&request(t, port, &Cmd::Ps)?, app).contains(&pid) {
+            // absent, not just not live: a zombie still holds its memory, and mem is read right after
+            if !listed_pids(&request(t, port, &Cmd::Ps)?, app).contains(&pid) {
                 gone = true;
                 break;
             }
         }
         if !gone {
-            problems.push(format!("{app} (pid {pid}) still in ps after kill"));
+            problems.push(format!("{app} (pid {pid}) not reaped: still in ps {polls} reads after kill"));
         }
     }
     let after = faults(t, port)?;
@@ -452,6 +466,43 @@ mod tests {
         assert_eq!(request(&mut b, P, &Cmd::Ps).unwrap().err, None);
         let mut b = console(&["err reason=busy", "run app=x state=requested\nok"]);
         assert_eq!(request(&mut b, P, &Cmd::Run("x".into())).unwrap().err.as_deref(), Some("busy"));
+    }
+
+    fn console_owned(replies: Vec<String>) -> FakeBadge {
+        let mut b = FakeBadge::new(&badge_table());
+        b.console = replies;
+        b
+    }
+
+    #[test]
+    fn a_zombie_is_not_gone_until_it_leaves_ps() {
+        let z = "proc pid=4 name=heartbeat state=zombie cycles=1\nok";
+        let steps = |after_kill: &[&str]| {
+            let mut v = vec![
+                "faults count=0\nok",
+                "ok",
+                "run app=heartbeat state=requested\nok",
+                "proc pid=4 name=heartbeat state=ready cycles=0\nok",
+                "kill pid=4 state=requested\nok",
+            ];
+            v.extend(after_kill);
+            v.push("faults count=0\nok");
+            v.into_iter().map(String::from).collect::<Vec<String>>()
+        };
+        let mut b = console_owned(steps(&[z, "ok"]));
+        let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 3).unwrap();
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
+        let mut b = console_owned(steps(&[z, z, "faults count=0\nok"]));
+        let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 2).unwrap();
+        assert_eq!(o.problems, ["heartbeat (pid 4) not reaped: still in ps 2 reads after kill"]);
+    }
+
+    #[test]
+    fn busy_retries_pause_between_asks() {
+        let mut b = console(&["err reason=busy", "err reason=busy", "ps count=0\nok"]);
+        let t0 = std::time::Instant::now();
+        request_with_pause(&mut b, P, &Cmd::Ps, std::time::Duration::from_millis(30)).unwrap();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(60));
     }
 
     #[test]

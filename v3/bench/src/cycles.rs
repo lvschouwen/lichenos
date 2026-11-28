@@ -80,6 +80,24 @@ fn mem_now(t: &mut dyn Transport, port: &str, what: &str) -> crate::perf::Measur
     }
 }
 
+/// The memory before the first cycle: read until two reads in a row agree (boot-time processes and one-time
+/// allocations have settled), lost reads retried. `None` after `BASELINE_READS` without a single usable reading.
+fn settled_baseline(t: &mut dyn Transport, port: &str) -> Option<crate::perf::Measured> {
+    const BASELINE_READS: u32 = 6;
+    let mut last: Option<crate::perf::Measured> = None;
+    for _ in 0..BASELINE_READS {
+        let m = mem_now(t, port, "baseline");
+        if m.is_empty() {
+            continue;
+        }
+        if last.as_ref() == Some(&m) {
+            return Some(m);
+        }
+        last = Some(m);
+    }
+    last
+}
+
 /// `polls`: how many `ps` reads each wait for the app to appear or go may take.
 pub fn lifecycle_loop(t: &mut dyn Transport, port: &str, app: &str, cycles: u32, stop_on_fail: bool) -> LoopOutcome {
     let mut out = Vec::new();
@@ -95,14 +113,19 @@ fn lifecycle_cycles(
     stop_on_fail: bool,
     out: &mut Vec<RunEntry>,
 ) -> Result<()> {
-    let start = mem_now(t, port, "baseline");
+    let start = settled_baseline(t, port);
     for i in 1..=cycles {
         let mut r = diag::lifecycle_cycle(t, port, app, i, 10)?;
         // the memory collection after each cycle: a pool that keeps growing over the cycles is a leak to look at
         // never fatal: a lost or garbled mem reply costs this cycle its metrics, not the cycle or the loop
         let perf = mem_now(t, port, &format!("cycle {i}"));
         // memory must be back at its starting value after every cycle (#661): the first cycle that leaks fails
-        r.problems.extend(diag::leak_problems(&start, &perf));
+        // a leak judge that cannot judge fails the cycle: 100 PASS lines must never mean "not looked at"
+        match (&start, perf.is_empty()) {
+            (None, _) => r.problems.push("no mem baseline: leaks are not judged".into()),
+            (_, true) => r.problems.push("no mem after the cycle: leaks are not judged".into()),
+            (Some(s), false) => r.problems.extend(diag::leak_problems(s, &perf)),
+        }
         let e = RunEntry { label: format!("cycle {i} ({app})"), report: Report::default(), problems: r.problems, perf };
         let line = cycle_line(i, cycles, &e, "");
         eprintln!("loop: {line}");
@@ -183,9 +206,15 @@ mod tests {
     #[test]
     fn lifecycle_cycles_are_logged() {
         let mut b = FakeBadge::new(&badge_table());
-        b.console = ["mem pools=0 procs=1\nok", "faults count=0\nok", "ok", "err reason=bad_app_name"]
-            .map(String::from)
-            .to_vec();
+        b.console = [
+            "mem pools=0 procs=1\nok",
+            "mem pools=0 procs=1\nok",
+            "faults count=0\nok",
+            "ok",
+            "err reason=bad_app_name",
+        ]
+        .map(String::from)
+        .to_vec();
         let r = lifecycle_loop(&mut b, P, "nope", 2, true).runs;
         assert_eq!(r.len(), 1);
         assert_eq!(b.serial_log, ["--- lichen-bench cycle 1/2 FAIL verdict=fail app nope"]);
@@ -197,6 +226,7 @@ mod tests {
         let mut b = FakeBadge::new(&badge_table());
         b.console = [
             "mem pools=1 procs=1\npool name=psram total=100 used=40 peak=50\nok",
+            "mem pools=1 procs=1\npool name=psram total=100 used=40 peak=50\nok",
             "faults count=0\nok",
             "ok",
             "err reason=bad_app_name",
@@ -207,10 +237,16 @@ mod tests {
         let r = lifecycle_loop(&mut b, P, "nope", 1, true).runs;
         assert_eq!(r[0].perf["mem.pool.psram"]["used"], 40.0);
         let mut b = FakeBadge::new(&badge_table());
-        b.console =
-            ["mem pools=1 procs=1", "faults count=0\nok", "ok", "err reason=bad_app_name", "mem pools=1 procs=1"]
-                .map(String::from)
-                .to_vec();
+        b.console = [
+            "mem pools=1 procs=1\nok",
+            "mem pools=1 procs=1\nok",
+            "faults count=0\nok",
+            "ok",
+            "err reason=bad_app_name",
+            "mem pools=1 procs=1",
+        ]
+        .map(String::from)
+        .to_vec();
         let o = lifecycle_loop(&mut b, P, "nope", 1, true);
         assert!(o.error.is_none() && o.runs.len() == 1, "a reply without its terminator keeps the cycle");
         let mut b = FakeBadge::new(&badge_table());
@@ -241,7 +277,7 @@ mod tests {
             format!("mem pools=1 procs={procs}\npool name=psram total=100000 used={used} peak=90000\nok")
         };
         let mut b = FakeBadge::new(&badge_table());
-        let mut script = vec![mem(4096, 1)];
+        let mut script = vec![mem(4096, 1), mem(4096, 1)];
         script.extend(recorded_cycle(&mem(4096, 1)));
         script.extend(recorded_cycle(&mem(8192, 1)));
         b.console = script;
@@ -250,5 +286,30 @@ mod tests {
         assert!(r[0].pass(), "{:?}", r[0].problems);
         assert_eq!(r[1].problems, ["leak: mem.pool.psram used 4096 -> 8192 (grew by 4096)"]);
         assert_eq!(b.serial_log[1], "--- lichen-bench cycle 2/2 FAIL verdict=fail app heartbeat");
+    }
+
+    #[test]
+    fn a_lost_baseline_fails_every_cycle_instead_of_passing_unjudged() {
+        let mut b = FakeBadge::new(&badge_table());
+        b.console = ["err reason=busy"; 36].map(String::from).to_vec(); // 6 reads, each busy through its retries
+        let mut script = b.console.clone();
+        script.extend(recorded_cycle("mem pools=1 procs=1\npool name=psram total=100 used=40 peak=50\nok"));
+        b.console = script;
+        let r = lifecycle_loop(&mut b, P, "heartbeat", 1, false).runs;
+        assert_eq!(r[0].problems, ["no mem baseline: leaks are not judged"]);
+    }
+
+    #[test]
+    fn the_baseline_waits_for_two_equal_reads_and_a_lost_cycle_mem_is_a_problem() {
+        let mem = |used: u32| format!("mem pools=1 procs=1\npool name=psram total=100 used={used} peak=90\nok");
+        let mut b = FakeBadge::new(&badge_table());
+        // still settling (48 then 40, 40): the baseline is 40, so a cycle ending at 40 passes
+        let mut script = vec![mem(48), mem(40), mem(40)];
+        script.extend(recorded_cycle(&mem(40)));
+        script.extend(recorded_cycle("garbled"));
+        b.console = script;
+        let r = lifecycle_loop(&mut b, P, "heartbeat", 2, false).runs;
+        assert!(r[0].pass(), "{:?}", r[0].problems);
+        assert_eq!(r[1].problems, ["no mem after the cycle: leaks are not judged"]);
     }
 }
