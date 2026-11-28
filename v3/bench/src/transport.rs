@@ -1,0 +1,259 @@
+//! The hardware boundary: [`Transport`] runs a [`Remote`] on the flash host. [`Ssh`] is the real one; the tests use
+//! [`fake::FakeBadge`], which emulates the flash, the chip answer and the capture helper behind the same calls.
+use crate::error::{bench, io, Result};
+use crate::remote::{render, Remote, RemoteFile};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+}
+
+impl Output {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+pub trait Transport {
+    /// Run one command; a non-zero remote exit is an `Output`, not an error (callers decide).
+    fn run(&mut self, cmd: &Remote) -> Result<Output>;
+    /// Store `data` in the fixed remote file `f`.
+    fn put(&mut self, data: &[u8], f: RemoteFile) -> Result<()>;
+    /// Read the fixed remote file `f`.
+    fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>>;
+}
+
+/// ssh to the flash host. The host is validated by `port::flash_host`; `--` ends ssh's options before it, and the
+/// command is one argument, the text [`render`] built.
+pub struct Ssh {
+    pub host: String,
+    /// Echo the remote stdout of long commands as it arrives.
+    pub live: bool,
+}
+
+impl Ssh {
+    fn command(&self, script: &str) -> Command {
+        let mut c = Command::new("ssh");
+        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", &self.host, script]);
+        c
+    }
+}
+
+impl Transport for Ssh {
+    fn run(&mut self, cmd: &Remote) -> Result<Output> {
+        let script = render(cmd).map_err(crate::error::BenchError::Refused)?;
+        let mut child = self
+            .command(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| io("ssh", e))?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let live = self.live && cmd.live();
+        if let Some(mut so) = child.stdout.take() {
+            loop {
+                let n = so.read(&mut buf).map_err(|e| io("ssh read", e))?;
+                if n == 0 {
+                    break;
+                }
+                if live {
+                    let mut o = std::io::stdout().lock();
+                    let _ = o.write_all(&buf[..n]);
+                    let _ = o.flush();
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+        }
+        let status = child.wait().map_err(|e| io("ssh", e))?;
+        // ssh's own failures are 255; a signal has no code
+        match status.code() {
+            Some(255) => bench("ssh to the flash host failed (exit 255)"),
+            Some(code) => Ok(Output { code, stdout: out }),
+            None => bench("ssh was killed by a signal"),
+        }
+    }
+
+    fn put(&mut self, data: &[u8], f: RemoteFile) -> Result<()> {
+        let script = render(&Remote::Put(f)).map_err(crate::error::BenchError::Refused)?;
+        let mut child = self
+            .command(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| io("ssh", e))?;
+        if let Some(mut si) = child.stdin.take() {
+            si.write_all(data).map_err(|e| io("ssh upload", e))?;
+        }
+        let status = child.wait().map_err(|e| io("ssh", e))?;
+        if !status.success() {
+            return bench(format!("upload of {} failed ({status})", f.name()));
+        }
+        Ok(())
+    }
+
+    fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>> {
+        let out = self.run(&Remote::Get(f))?;
+        if out.code != 0 {
+            return bench(format!("download of {} failed (exit {})", f.name(), out.code));
+        }
+        Ok(out.stdout)
+    }
+}
+
+#[cfg(test)]
+pub mod fake {
+    //! A badge on a flash host, in memory: 16 MB of flash, a chip name, the logger pause, the capture helper.
+    use super::*;
+    use crate::esptool::Op;
+    use crate::remote::{CaptureMode, PAUSE_REFUSED};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+
+    pub struct FakeBadge {
+        pub flash: Vec<u8>,
+        pub chip: String,
+        pub files: HashMap<RemoteFile, Vec<u8>>,
+        /// Every rendered command, in order (render must succeed, so the audit runs).
+        pub log: Vec<String>,
+        pub ops: Vec<Remote>,
+        /// The logger never lets go of the port.
+        pub logger_stuck: bool,
+        /// Flip one bit of what is written (a bad write the verify must catch).
+        pub corrupt_write: bool,
+        /// Flip one bit of an upload (a bad transfer the sha256 must catch).
+        pub corrupt_upload: bool,
+        /// What the capture helper prints, and its exit code.
+        pub capture_output: Vec<u8>,
+        pub capture_code: i32,
+        /// Number of hard resets the badge saw.
+        pub resets: u32,
+    }
+
+    impl FakeBadge {
+        pub fn new(table: &[u8]) -> Self {
+            let mut flash = vec![0xFF; crate::region::FLASH_SIZE as usize];
+            flash[0x8000..0x8000 + table.len()].copy_from_slice(table);
+            FakeBadge {
+                flash,
+                chip: "ESP32-P4".into(),
+                files: HashMap::new(),
+                log: Vec::new(),
+                ops: Vec::new(),
+                logger_stuck: false,
+                corrupt_write: false,
+                corrupt_upload: false,
+                capture_output: Vec::new(),
+                capture_code: 0,
+                resets: 0,
+            }
+        }
+
+        /// Whether anything was written to flash (a write-flash or erase-flash ran).
+        pub fn wrote(&self) -> bool {
+            self.ops
+                .iter()
+                .any(|o| matches!(o, Remote::Esptool(i) if matches!(i.op, Op::WriteFlash { .. } | Op::EraseAll(_))))
+        }
+
+        fn esptool(&mut self, inv: &crate::esptool::Invocation) -> Output {
+            let fail = |m: &str| Output { code: 2, stdout: m.as_bytes().to_vec() };
+            if self.chip != "ESP32-P4" {
+                return fail("A fatal error occurred: This chip is not ESP32-P4. Wrong --chip argument?");
+            }
+            let out = match &inv.op {
+                Op::ChipId => Output {
+                    code: 0,
+                    stdout: format!("Chip type:          {} (revision v1.0)\n", self.chip).into_bytes(),
+                },
+                Op::FlashId => Output { code: 0, stdout: b"Detected flash size: 16MB\n".to_vec() },
+                Op::ReadFlash { offset, len, file } => {
+                    let (o, l) = (*offset as usize, *len as usize);
+                    self.files.insert(*file, self.flash[o..o + l].to_vec());
+                    Output::default()
+                }
+                Op::WriteFlash { offset, file } => {
+                    let mut data = self.files.get(file).cloned().unwrap_or_default();
+                    if self.corrupt_write && !data.is_empty() {
+                        data[0] ^= 1;
+                    }
+                    let o = *offset as usize;
+                    // erase whole sectors, then write
+                    let end = o + data.len().div_ceil(0x1000) * 0x1000;
+                    self.flash[o..end].fill(0xFF);
+                    self.flash[o..o + data.len()].copy_from_slice(&data);
+                    Output::default()
+                }
+                Op::VerifyFlash { offset, file } => {
+                    let data = self.files.get(file).cloned().unwrap_or_default();
+                    let o = *offset as usize;
+                    if self.flash[o..o + data.len()] == data[..] {
+                        Output { code: 0, stdout: b"-- verify OK (digest matched)\n".to_vec() }
+                    } else {
+                        fail("Verification failed")
+                    }
+                }
+                Op::EraseAll(_) => {
+                    self.flash.fill(0xFF);
+                    Output::default()
+                }
+            };
+            if inv.after == crate::esptool::After::HardReset && out.code == 0 {
+                self.resets += 1;
+            }
+            out
+        }
+    }
+
+    impl Transport for FakeBadge {
+        fn run(&mut self, cmd: &Remote) -> Result<Output> {
+            let script = render(cmd).map_err(crate::error::BenchError::Refused)?;
+            self.log.push(script);
+            self.ops.push(cmd.clone());
+            let paused = matches!(cmd, Remote::Esptool(_) | Remote::Capture(_));
+            if paused && self.logger_stuck {
+                return Ok(Output { code: PAUSE_REFUSED, stdout: Vec::new() });
+            }
+            Ok(match cmd {
+                Remote::Prepare | Remote::Put(_) => Output::default(),
+                Remote::Get(f) => Output { code: 0, stdout: self.files.get(f).cloned().unwrap_or_default() },
+                Remote::Sha256(f) => {
+                    let d = Sha256::digest(self.files.get(f).cloned().unwrap_or_default());
+                    let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+                    Output { code: 0, stdout: format!("{hex}  {}\n", f.name()).into_bytes() }
+                }
+                Remote::Esptool(inv) => self.esptool(inv),
+                Remote::Capture(c) => {
+                    if self.chip != "ESP32-P4" {
+                        return Ok(Output { code: 4, stdout: Vec::new() });
+                    }
+                    if c.mode == CaptureMode::Reset || c.mode == CaptureMode::LoadRam {
+                        self.resets += 1;
+                    }
+                    Output { code: self.capture_code, stdout: self.capture_output.clone() }
+                }
+            })
+        }
+
+        fn put(&mut self, data: &[u8], f: RemoteFile) -> Result<()> {
+            render(&Remote::Put(f)).map_err(crate::error::BenchError::Refused)?;
+            self.ops.push(Remote::Put(f));
+            let mut d = data.to_vec();
+            if self.corrupt_upload && !d.is_empty() {
+                d[0] ^= 1;
+            }
+            self.files.insert(f, d);
+            Ok(())
+        }
+
+        fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>> {
+            self.ops.push(Remote::Get(f));
+            Ok(self.files.get(&f).cloned().unwrap_or_default())
+        }
+    }
+}

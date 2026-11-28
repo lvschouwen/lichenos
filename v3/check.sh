@@ -160,4 +160,7 @@ python3 -I tools/check_licences.py
 step "boot stage (#615): its own workspace and gate"
 ./boot/check.sh
 
+step "bench tool (#661): lichen-bench, its own workspace and gate"
+./bench/check.sh
+
 printf '\nv3/check.sh: OK\n'

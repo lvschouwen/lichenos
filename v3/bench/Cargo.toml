@@ -1,0 +1,27 @@
+# lichen-bench (#661): the v3 bench and HIL tool, a host binary. Its own workspace (like v3/boot), excluded from
+# v3/Cargo.toml, so nothing here reaches the kernel's feature unification or lock file. Dependencies MIT or Apache-2.0
+# only (v3/tools/check_licences.py): no derive macros, they pull unicode-ident (Unicode-3.0).
+[workspace]
+resolver = "2"
+members = ["."]
+
+[package]
+name = "lichen-bench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lichen v3 bench and hardware-in-the-loop tool"
+
+[[bin]]
+name = "lichen-bench"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
+sha2 = "0.11"
+# the partition table parser the v3 boot stage itself uses (#615): the bench checks against the same reading
+boot-core = { path = "../boot/boot-core" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+md-5 = "0.11"

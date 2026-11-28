@@ -2,8 +2,8 @@
 [workspace]
 resolver = "2"
 members = ["abi", "kcore", "kernel", "apps/heartbeat", "apps/attacker", "apps/worker", "apps/rogue", "platform/esp32p4", "probe-p4", "probe-psram", "perflab", "probe-perf"]
-# v3/boot is its own workspace (#615).
-exclude = ["boot"]
+# v3/boot (#615) and v3/bench (#661) are their own workspaces.
+exclude = ["boot", "bench"]
 
 [workspace.package]
 edition = "2021"

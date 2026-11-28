@@ -1,0 +1,397 @@
+//! The badge operations behind `write-region`, `read-region` and `run`, over any [`Transport`]. The caller holds the
+//! bench lock and has validated the port.
+use crate::error::{bench, refused, Result};
+use crate::esptool::{After, Invocation, Op};
+use crate::logparse;
+use crate::region::{self, Target};
+use crate::remote::{Capture, CaptureMode, Remote, RemoteFile, PAUSE_REFUSED};
+use crate::transport::{Output, Transport};
+use boot_core::partition::Table;
+use sha2::{Digest, Sha256};
+
+pub const CAPTURE_PY: &str = include_str!("../remote/capture.py");
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn esptool(t: &mut dyn Transport, port: &str, op: Op, after: After, what: &str) -> Result<Output> {
+    let out = t.run(&Remote::Esptool(Invocation::new(port, op, after)))?;
+    match out.code {
+        0 => Ok(out),
+        PAUSE_REFUSED => refused("the serial logger did not release the port"),
+        c => bench(format!("{what}: esptool exit {c}: {}", last_line(&out.text()))),
+    }
+}
+
+fn last_line(s: &str) -> String {
+    s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+}
+
+/// The chip type esptool reports, as one lowercase word (`esp32p4`), from `chip-id` output.
+pub fn chip_of(text: &str) -> Option<String> {
+    let line = text.lines().find_map(|l| l.split_once("Chip type:").map(|(_, r)| r.trim().to_string()))?;
+    let word: String = line.split_whitespace().next()?.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    (!word.is_empty()).then(|| word.to_ascii_lowercase())
+}
+
+/// Refuse unless the chip on the port answers esp32p4.
+pub fn require_p4(t: &mut dyn Transport, port: &str) -> Result<()> {
+    let out = t.run(&Remote::Esptool(Invocation::new(port, Op::ChipId, After::NoReset)))?;
+    if out.code == PAUSE_REFUSED {
+        return refused("the serial logger did not release the port");
+    }
+    match chip_of(&out.text()) {
+        Some(c) if c == "esp32p4" && out.code == 0 => Ok(()),
+        Some(c) => refused(format!("the chip on {port} is {c}, not esp32p4")),
+        None => refused(format!("no chip answer on {port} (exit {}): {}", out.code, last_line(&out.text()))),
+    }
+}
+
+/// Read the badge's partition table from 0x8000; the error is why it is unusable.
+pub fn read_table(t: &mut dyn Transport, port: &str) -> Result<std::result::Result<Table, String>> {
+    let op = Op::ReadFlash { offset: region::TABLE_OFFSET, len: region::TABLE_READ_LEN, file: RemoteFile::Table };
+    esptool(t, port, op, After::NoReset, "read the partition table")?;
+    let bytes = t.get(RemoteFile::Table)?;
+    if bytes.len() != region::TABLE_READ_LEN as usize {
+        return bench(format!("partition table read returned {} bytes", bytes.len()));
+    }
+    Ok(region::parse_table(&bytes))
+}
+
+/// Upload `data` and check the flash host has exactly those bytes.
+fn upload_checked(t: &mut dyn Transport, data: &[u8], f: RemoteFile) -> Result<()> {
+    t.put(data, f)?;
+    let out = t.run(&Remote::Sha256(f))?;
+    let got = out.text().split_whitespace().next().unwrap_or("").to_string();
+    if out.code != 0 || got != sha256_hex(data) {
+        return bench(format!("{} arrived damaged on the flash host (sha256 {got})", f.name()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub target: Target,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+/// Write `data` at `offset` after every check (see `region`), then verify it by reading it back. `after` is what the
+/// badge does once the verify is done (a deploy keeps it in download mode between writes).
+pub fn write_region(
+    t: &mut dyn Transport,
+    port: &str,
+    offset: u32,
+    data: &[u8],
+    boot_region: bool,
+    after: After,
+) -> Result<Written> {
+    require_p4(t, port)?;
+    let table = read_table(t, port)?;
+    let target = region::check(table.as_ref().map_err(|e| e.as_str()), offset, data.len() as u64, boot_region)?;
+    // a write over 0x8000 replaces the table: it must be one
+    if offset <= region::TABLE_OFFSET && offset as u64 + data.len() as u64 > region::TABLE_OFFSET as u64 {
+        let at = (region::TABLE_OFFSET - offset) as usize;
+        region::validate_table_image(&data[at..])?;
+    }
+    eprintln!("write-region: {} ({} bytes)", target.describe(), data.len());
+    upload_checked(t, data, RemoteFile::Write)?;
+    esptool(t, port, Op::WriteFlash { offset, file: RemoteFile::Write }, After::NoReset, "write")?;
+    esptool(t, port, Op::VerifyFlash { offset, file: RemoteFile::Write }, after, "read-back verify")
+        .map_err(|e| crate::error::BenchError::Bench(format!("the written range does not read back: {e}")))?;
+    eprintln!("write-region: read back and verified");
+    Ok(Written { target, bytes: data.len(), sha256: sha256_hex(data) })
+}
+
+/// Read `len` bytes at `offset` (anywhere in the 16 MB flash).
+pub fn read_region(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -> Result<Vec<u8>> {
+    if len == 0 || offset as u64 + len as u64 > region::FLASH_SIZE as u64 {
+        return refused(format!("0x{offset:x}+0x{len:x} is not inside the 16 MB flash"));
+    }
+    require_p4(t, port)?;
+    esptool(t, port, Op::ReadFlash { offset, len, file: RemoteFile::Readback }, After::HardReset, "read")?;
+    let data = t.get(RemoteFile::Readback)?;
+    if data.len() != len as usize {
+        return bench(format!("read returned {} bytes, asked for {len}", data.len()));
+    }
+    Ok(data)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOpts {
+    /// Image to write first, into the named partition; None = `--reset-only`.
+    pub image: Option<(Vec<u8>, String)>,
+    pub secs: u32,
+    pub boot_secs: u32,
+    pub console_baud: u32,
+    pub follow: bool,
+    pub required: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    pub log: String,
+    pub report: logparse::Report,
+    pub problems: Vec<String>,
+    pub written: Option<Written>,
+    pub capture_code: i32,
+}
+
+impl RunResult {
+    pub fn pass(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// Write the image into its slot (unless reset-only), hard-reset into it and judge its boot log.
+pub fn run(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> {
+    let written = match &o.image {
+        Some((data, slot)) => {
+            require_p4(t, port)?;
+            let table = match read_table(t, port)? {
+                Ok(tb) => tb,
+                Err(why) => return refused(format!("no usable partition table to find slot '{slot}': {why}")),
+            };
+            let Some(e) = region::find_by_name(&table, slot) else {
+                return refused(format!("the badge has no partition '{slot}'"));
+            };
+            if e.ptype != boot_core::partition::TYPE_APP {
+                return refused(format!("partition '{slot}' is not an app slot"));
+            }
+            let offset = e.offset;
+            Some(write_region(t, port, offset, data, false, After::NoReset)?)
+        }
+        None => None,
+    };
+    t.put(CAPTURE_PY.as_bytes(), RemoteFile::Capture)?;
+    let cap = Capture {
+        port: port.to_string(),
+        mode: CaptureMode::Reset,
+        secs: o.secs,
+        boot_secs: o.boot_secs,
+        baud: crate::esptool::BAUD,
+        console_baud: o.console_baud,
+        follow: o.follow,
+    };
+    judge(t.run(&Remote::Capture(cap))?, &o.required, written)
+}
+
+/// Turn a capture's output into a verdict.
+pub fn judge(out: Output, required: &[String], written: Option<Written>) -> Result<RunResult> {
+    match out.code {
+        PAUSE_REFUSED => return refused("the serial logger did not release the port"),
+        4 => return refused("the capture helper says the chip is not an ESP32-P4"),
+        2 => return bench("the capture helper refused its arguments"),
+        _ => {}
+    }
+    let log = out.text();
+    let report = logparse::parse(&log);
+    let mut problems = logparse::verdict(&report, required);
+    if out.code == 5 && !problems.iter().any(|p| p == "no banner") {
+        problems.insert(0, "no banner within the boot timeout".into());
+    }
+    Ok(RunResult { log, report, problems, written, capture_code: out.code })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::region::tests::badge_table;
+    use crate::transport::fake::FakeBadge;
+
+    const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
+    const RUN_OK: &str = include_str!("../../tools/fixtures/run-ok.log");
+
+    fn badge() -> FakeBadge {
+        FakeBadge::new(&badge_table())
+    }
+
+    #[test]
+    fn chip_of_reads_esptool_output() {
+        assert_eq!(
+            chip_of("Connecting...\nChip type:          ESP32-P4 (revision v1.0)\n").as_deref(),
+            Some("esp32p4")
+        );
+        assert_eq!(chip_of("Chip type: ESP32-C6 (QFN40)").as_deref(), Some("esp32c6"));
+        assert_eq!(chip_of("nothing"), None);
+    }
+
+    #[test]
+    fn a_write_inside_a_partition_lands_and_is_verified() {
+        let mut b = badge();
+        let data = vec![0x5A; 0x1800];
+        let w = write_region(&mut b, P, 0x20000, &data, false, After::HardReset).unwrap();
+        assert_eq!(&b.flash[0x20000..0x21800], &data[..]);
+        assert!(matches!(w.target, Target::Partition { ref name, .. } if name == "ota_0"));
+        assert_eq!(b.resets, 1, "one hard-reset, at the end of the verify");
+        let ops: Vec<String> = b.log.iter().map(|s| s.split(" --after ").nth(1).unwrap_or("").to_string()).collect();
+        assert!(ops.iter().any(|s| s.contains("verify-flash")), "{ops:?}");
+    }
+
+    #[test]
+    fn another_chip_is_refused_before_anything_is_written() {
+        let mut b = badge();
+        b.chip = "ESP32-C6".into();
+        assert!(matches!(
+            write_region(&mut b, P, 0x20000, &[1; 16], false, After::HardReset),
+            Err(crate::error::BenchError::Refused(_))
+        ));
+        assert!(!b.wrote());
+    }
+
+    #[test]
+    fn a_range_outside_the_table_is_refused_before_upload() {
+        let mut b = badge();
+        assert!(write_region(&mut b, P, 0x11000, &[1; 16], false, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x2000, &[1; 16], false, After::HardReset).is_err());
+        assert!(!b.wrote());
+        assert!(!b.files.contains_key(&RemoteFile::Write));
+    }
+
+    #[test]
+    fn an_erased_table_refuses_partition_writes_but_not_boot_region_writes() {
+        let mut b = FakeBadge::new(&[0xFF; 0xC00]);
+        assert!(write_region(&mut b, P, 0x20000, &[1; 16], false, After::HardReset).is_err());
+        assert!(!b.wrote());
+        write_region(&mut b, P, 0x2000, &[1; 16], true, After::HardReset).unwrap();
+        assert_eq!(b.flash[0x2000], 1);
+    }
+
+    #[test]
+    fn a_new_partition_table_must_be_valid() {
+        let mut b = badge();
+        let mut bad = badge_table();
+        bad[4] ^= 1; // MD5 no longer matches
+        assert!(write_region(&mut b, P, 0x8000, &bad, true, After::HardReset).is_err());
+        assert!(!b.wrote());
+        write_region(&mut b, P, 0x8000, &badge_table(), true, After::HardReset).unwrap();
+        // a stage image that also covers 0x8000 is checked at the table's offset
+        let mut both = vec![0u8; 0x6000];
+        both.extend_from_slice(&bad);
+        assert!(write_region(&mut b, P, 0x2000, &both, true, After::HardReset).is_err());
+    }
+
+    #[test]
+    fn a_bad_write_fails_the_read_back() {
+        let mut b = badge();
+        b.corrupt_write = true;
+        let e = write_region(&mut b, P, 0x20000, &[7; 64], false, After::HardReset).unwrap_err();
+        assert!(e.to_string().contains("does not read back"), "{e}");
+        assert_eq!(e.exit_code(), 4);
+    }
+
+    #[test]
+    fn a_damaged_upload_is_never_written() {
+        let mut b = badge();
+        b.corrupt_upload = true;
+        assert!(write_region(&mut b, P, 0x20000, &[7; 64], false, After::HardReset).is_err());
+        assert!(!b.wrote());
+    }
+
+    #[test]
+    fn a_logger_that_keeps_the_port_refuses_the_run() {
+        let mut b = badge();
+        b.logger_stuck = true;
+        let e = write_region(&mut b, P, 0x20000, &[7; 64], false, After::HardReset).unwrap_err();
+        assert_eq!(e.exit_code(), 3);
+        assert!(!b.wrote());
+    }
+
+    #[test]
+    fn read_region_reads_what_is_there() {
+        let mut b = badge();
+        b.flash[0x20000..0x20004].copy_from_slice(b"LICH");
+        assert_eq!(read_region(&mut b, P, 0x20000, 4).unwrap(), b"LICH");
+        assert!(read_region(&mut b, P, 0xFFFFFF, 2).is_err());
+    }
+
+    fn opts(image: Option<(Vec<u8>, String)>) -> RunOpts {
+        RunOpts {
+            image,
+            secs: 20,
+            boot_secs: 10,
+            console_baud: 115200,
+            follow: false,
+            required: logparse::default_required(),
+        }
+    }
+
+    #[test]
+    fn run_writes_the_slot_resets_and_passes_a_clean_log() {
+        let mut b = badge();
+        b.capture_output = RUN_OK.as_bytes().to_vec();
+        let r = run(&mut b, P, &opts(Some((vec![0xE9; 100], "ota_1".into())))).unwrap();
+        assert!(r.pass(), "{:?}", r.problems);
+        assert_eq!(b.flash[0x42_0000], 0xE9);
+        assert_eq!(b.files.get(&RemoteFile::Capture).map(|v| v.as_slice()), Some(CAPTURE_PY.as_bytes()));
+        assert!(b.log.last().unwrap().contains("capture.py reset"));
+    }
+
+    #[test]
+    fn run_refuses_a_data_partition_or_an_unknown_slot() {
+        let mut b = badge();
+        assert!(run(&mut b, P, &opts(Some((vec![1; 4], "storage".into())))).is_err());
+        assert!(run(&mut b, P, &opts(Some((vec![1; 4], "nope".into())))).is_err());
+        assert!(!b.wrote());
+    }
+
+    #[test]
+    fn reset_only_writes_nothing_and_a_hang_fails() {
+        let mut b = badge();
+        b.capture_output = RUN_OK.split("BEGIN l2").next().unwrap().as_bytes().to_vec();
+        b.capture_code = 3;
+        let r = run(&mut b, P, &opts(None)).unwrap();
+        assert!(!b.wrote());
+        assert!(!r.pass());
+        assert!(r.problems.iter().any(|p| p.contains("no END")));
+    }
+
+    #[test]
+    fn no_banner_within_the_boot_timeout_fails() {
+        let out = Output { code: 5, stdout: b"ESP-ROM:esp32p4\n".to_vec() };
+        let r = judge(out, &[], None).unwrap();
+        assert!(r.problems.iter().any(|p| p.contains("no banner")));
+    }
+
+    #[test]
+    fn every_rendered_command_is_valid_shell() {
+        let mut b = badge();
+        b.capture_output = RUN_OK.as_bytes().to_vec();
+        run(&mut b, P, &opts(Some((vec![0xE9; 100], "ota_0".into())))).unwrap();
+        for s in &b.log {
+            let ok =
+                std::process::Command::new("sh").args(["-n", "-c", s]).status().map(|s| s.success()).unwrap_or(true);
+            assert!(ok, "sh -n refuses: {s}");
+        }
+    }
+
+    #[test]
+    fn the_flash_host_helper_uses_only_three_esptool_calls() {
+        let imports: Vec<&str> = CAPTURE_PY.lines().filter(|l| l.contains("import") && l.contains("esptool")).collect();
+        assert_eq!(imports, ["    from esptool.cmds import detect_chip, load_ram"]);
+        let code: String = CAPTURE_PY.split("\"\"\"").enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, s)| s).collect();
+        for word in [
+            "efuse",
+            "write_flash",
+            "erase",
+            "burn",
+            "secure",
+            "encrypt",
+            "subprocess",
+            "os.system",
+            "esptool.main",
+            "run_stub",
+        ] {
+            assert!(!code.contains(word), "capture.py mentions {word}");
+        }
+        let esp_calls: Vec<&str> =
+            code.match_indices("esp.").map(|(i, _)| &code[i..i + 14.min(code.len() - i)]).collect();
+        assert!(
+            esp_calls.iter().all(|c| c.starts_with("esp.hard_reset")
+                || c.starts_with("esp._port")
+                || c.starts_with("esp.CHIP_NAME")),
+            "{esp_calls:?}"
+        );
+    }
+}

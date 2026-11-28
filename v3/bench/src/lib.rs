@@ -1,0 +1,26 @@
+//! lichen-bench (#661): the Lichen v3 bench and hardware-in-the-loop tool. Ports what works in v2's `tools/badge.sh`
+//! and the v3 Python tools: the ssh flash host, its esptool, the serial-logger pause, `bench.lock`, the load-ram checks
+//! and the log, perf and image parsers.
+//!
+//! Every badge-facing step goes through [`transport::Transport`], which takes a closed [`remote::Remote`] enum, never a
+//! shell string; [`remote::render`] is the only place a remote command line is built, and it audits every esptool
+//! argv against [`esptool::audit`]. The tests drive the same code against [`transport::fake::FakeBadge`].
+//!
+//! Invariants (the review points):
+//! - nothing writes outside exactly one partition of the badge's own table, and 0x0-0x8FFF only with `--boot-region`
+//!   (then only 0x2000..0x8FFF) ([`region`]);
+//! - esptool runs only the allowlisted subcommands, never an eFuse, secure-boot or encryption command, never a whole
+//!   chip erase except `deploy --erase-all` ([`esptool`]);
+//! - the port is the owner's configured by-id path of the P4's CH340, never the C6's USB-JTAG ([`port`]);
+//! - every badge-touching run holds `~/badge-logs/bench.lock` and `v3-load-ram.lock` ([`lock`]).
+pub mod cli;
+pub mod error;
+pub mod esptool;
+pub mod json;
+pub mod lock;
+pub mod logparse;
+pub mod ops;
+pub mod port;
+pub mod region;
+pub mod remote;
+pub mod transport;
