@@ -8,15 +8,95 @@ use crate::port::{shell_quote, validate_port};
 pub const VENV: &str = "\"$HOME\"/badge-venv/bin";
 pub const DIR: &str = "\"$HOME\"/badge/v3";
 
-/// The serial logger (tools/serial_log.py) closes the port while `<log>.pause` exists and confirms with `.paused`.
-/// Ported from v2's PORT_PAUSE with one change: when the logger does not let go within 5 s the command is refused
-/// (exit 75) instead of running with a warning, because two openers of the CH340 can reset the badge mid-write. The
-/// pause is removed when the remote shell exits; a stale one is ignored by the logger after 10 minutes.
-pub const PORT_PAUSE: &str = "P=\"$HOME\"/badge-logs/badge-serial.log; if pgrep -f '[s]erial_log.py' >/dev/null; then \
-: > \"$P.pause\"; trap 'rm -f \"$P.pause\"' EXIT; i=0; while [ ! -e \"$P.paused\" ] && [ $i -lt 50 ]; do sleep 0.1; \
-i=$((i+1)); done; [ -e \"$P.paused\" ] || { echo 'refusing: the serial logger did not release the port' >&2; exit 75; }; fi; ";
-/// The remote exit code of a refused pause.
-pub const PAUSE_REFUSED: i32 = 75;
+/// One lichen-bench job owns the flash host from its start to its end (#661 review H1, H2). [`Remote::JobHold`] is
+/// a long-lived ssh session that holds it; every port command checks, on the flash host, that its own job's session
+/// still does ([`PORT_GUARD`]):
+/// - `flock -n` on `~/badge-logs/v3-job.lock` (fd 9, held by the session's shell and its `cat`), so a second job,
+///   from this machine or any other, is refused with exit 75 instead of running in between;
+/// - `~/badge-logs/v3-job.owner` names the job (`$J`, a token lichen-bench made for this run), so a port command of
+///   a job whose session is gone, or of another job, is refused;
+/// - with `pause`, ONE serial-logger pause for the whole job (tools/serial_log.py closes the port while
+///   `<log>.pause` is younger than 10 minutes and confirms with `.paused`): the logger never reopens the CH340 between
+///   a write and its verify, or while the chip sits in download mode between two steps. A fresh `.pause` that is not
+///   ours means another tool (v2's badge.sh) is mid-use: refused. `.pause` is created even when no logger runs, so a
+///   logger started mid-job stays off the port; a refresher keeps it fresh (`touch -c`) while the job lives. Only
+///   existence is tested, never `-nt` (whole-second mtimes on some shells);
+/// - the session prints `held`, then reads its stdin until EOF: lichen-bench closes it at the end of the job, and
+///   when lichen-bench dies (Ctrl-C, a lost link) ssh's channel closes, which is the same EOF;
+/// - at the end it first waits (bounded by [`PORT_CMD_MAX_SECS`]) for `v3-port.lock`, so a port command orphaned by
+///   a lost link finishes before the logger may reopen the port; only then is the pause removed.
+///
+/// `pause` is false for jobs that talk to the badge through the logger's own console socket (diag commands, app
+/// lifecycle loops): those need the logger on the port and run no port command.
+pub fn job_hold(pause: bool) -> String {
+    let pause_part = if pause {
+        "if [ -e \"$P.pause\" ] && [ -z \"$(find \"$P.pause\" -mmin +10 2>/dev/null)\" ]; then \
+echo 'refusing: another tool has the serial logger paused (v2 badge.sh mid-use?)' >&2; exit 75; fi; \
+i=0; while [ -e \"$P.paused\" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; \
+L=0; pgrep -f '[s]erial_log.py' >/dev/null && L=1; \
+if [ $L = 1 ] && [ -e \"$P.paused\" ]; then echo 'refusing: the serial logger says paused, but nobody asked it to' >&2; exit 75; fi; \
+: > \"$P.pause\"; MINE=1; \
+if [ $L = 1 ]; then i=0; while [ ! -e \"$P.paused\" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; \
+[ -e \"$P.paused\" ] || { echo 'refusing: the serial logger did not release the port' >&2; exit 75; }; fi; \
+(while kill -0 $$ 2>/dev/null; do touch -c \"$P.pause\"; sleep 20; done) 9>&- </dev/null >/dev/null 2>&1 & R=$!; "
+    } else {
+        ""
+    };
+    format!(
+        "B=\"$HOME\"/badge-logs; P=\"$B\"/badge-serial.log; MINE=0; R=; mkdir -p \"$B\" {DIR} || exit 1; \
+exec 9>\"$B\"/v3-job.lock; \
+flock -n 9 || {{ echo 'refusing: another job holds the badge on the flash host' >&2; exit 75; }}; \
+job_end() {{ exec 7>\"$B\"/v3-port.lock; \
+flock -w {wait} 7 || {{ echo 'warning: a port command still runs; the logger pause is left to go stale' >&2; MINE=0; }}; \
+[ -n \"$R\" ] && kill \"$R\" 2>/dev/null; [ \"$MINE\" = 1 ] && rm -f \"$P.pause\"; rm -f \"$B\"/v3-job.owner; }}; \
+trap job_end EXIT; trap 'exit 1' HUP INT TERM; \
+printf '%s\\n' \"$J\" > \"$B\"/v3-job.owner || exit 1; \
+{pause_part}echo held; cat >/dev/null",
+        wait = PORT_CMD_MAX_SECS + 30
+    )
+}
+
+/// The prefix of every command that opens the badge's port on the flash host:
+/// - its own job ([`job_hold`]) must still hold the flash host: `v3-job.owner` names `$J` and `v3-job.lock` is held;
+/// - `flock -n` on `v3-port.lock` (fd 8, inherited by `timeout` and esptool or the helper), so a command orphaned
+///   by a lost link still holds it: the job's end waits for it, and nothing else opens the CH340 meanwhile;
+/// - the logger must be paused (by the job) or not running.
+pub const PORT_GUARD: &str = "B=\"$HOME\"/badge-logs; P=\"$B\"/badge-serial.log; \
+{ [ -n \"$J\" ] && [ \"$(cat \"$B\"/v3-job.owner 2>/dev/null)\" = \"$J\" ] && ! flock -n \"$B\"/v3-job.lock true; } || \
+{ echo 'refusing: this command is not inside its own live lichen-bench job on the flash host' >&2; exit 75; }; \
+exec 8>\"$B\"/v3-port.lock; \
+flock -n 8 || { echo 'refusing: another command still has the badge port' >&2; exit 75; }; \
+if pgrep -f '[s]erial_log.py' >/dev/null && [ ! -e \"$P.paused\" ]; then \
+echo 'refusing: the serial logger has the port (the job did not pause it)' >&2; exit 75; fi; ";
+/// The remote exit code of a refused job or port command (the reason is on stderr, relayed to ours).
+pub const PORT_REFUSED: i32 = 75;
+/// What a [`PORT_REFUSED`] becomes. Nothing else is tried on the port after it (no release reset either).
+pub const PORT_REFUSED_MSG: &str =
+    "the flash host refused the port (another job, a lost job session or the serial logger: see the message above)";
+/// GNU `timeout`'s exit code when it cut a command off.
+pub const TIMED_OUT: i32 = 124;
+/// The longest one port command may run on the flash host (a whole 16 MB at the CH340's 460800 baud takes about
+/// 6-7 minutes); `timeout -k 10` ends it after its own limit.
+pub const PORT_CMD_MAX_SECS: u32 = 1200;
+/// The limit of commands that never touch the port (files, sha256, the serial log, the console client).
+pub const FILE_CMD_SECS: u32 = 300;
+
+/// A job token: 8..32 lowercase hex digits (it reaches the remote shell unquoted, as `J=<token>`).
+pub fn token_ok(t: &str) -> bool {
+    (8..=32).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The remote limit, in seconds, of one esptool run.
+pub fn esptool_secs(op: &esptool::Op) -> u32 {
+    use esptool::Op;
+    match op {
+        Op::ChipId | Op::FlashId => 60,
+        // 16 KB/s is well under the measured rate: a limit, not an estimate
+        Op::ReadFlash { len, .. } => (60 + len / 16384).min(PORT_CMD_MAX_SECS),
+        Op::WriteFlash { .. } | Op::VerifyFlash { .. } => PORT_CMD_MAX_SECS,
+        Op::EraseAll(_) => 600,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RemoteFile {
@@ -132,6 +212,8 @@ pub enum Remote {
     Capture(Capture),
     /// Append one `HH:MM:SS <text>` line to the owner's serial log.
     LogLine(String),
+    /// The session that holds the flash host for one job, with or without the logger pause (see [`job_hold`]).
+    JobHold { pause: bool },
     /// One diag console command through the running serial logger's socket (the logger keeps the port; nothing is
     /// paused). The reply ends at its `ok` line or after 1 s of quiet (an `err` line), at most 5 s.
     Console { port: String, line: String },
@@ -144,14 +226,19 @@ impl Remote {
     }
 }
 
-/// The remote shell text for `cmd`, or why it is refused.
+/// The remote limit of a capture: its own run, the prod settle after `kernel ready`, and the download-mode part.
+pub fn capture_secs(c: &Capture) -> u32 {
+    c.secs + c.ready_secs + 90
+}
+
+/// The remote shell text for `cmd`, or why it is refused. The job token `$J` is set by the transport.
 pub fn render(cmd: &Remote) -> Result<String, String> {
     let mkdir = format!("mkdir -p {DIR} \"$HOME\"/badge-logs");
     Ok(match cmd {
         Remote::Prepare => mkdir,
         Remote::Put(f) => format!("{mkdir} && cat > {}", f.path()),
-        Remote::Get(f) => format!("cat {}", f.path()),
-        Remote::Sha256(f) => format!("sha256sum {}", f.path()),
+        Remote::Get(f) => format!("timeout {FILE_CMD_SECS} cat {}", f.path()),
+        Remote::Sha256(f) => format!("timeout {FILE_CMD_SECS} sha256sum {}", f.path()),
         Remote::Esptool(inv) => {
             validate_port(&inv.port, Some(&inv.port)).map_err(|e| e.to_string())?;
             let argv = inv.argv(|f| f.path());
@@ -159,7 +246,7 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
             // the paths carry "$HOME" for the remote shell: quote every other word
             let words: Vec<String> =
                 argv.iter().map(|a| if a.starts_with(DIR) { a.clone() } else { shell_quote(a) }).collect();
-            format!("{PORT_PAUSE}{VENV}/esptool {}", words.join(" "))
+            format!("{PORT_GUARD}timeout -k 10 {} {VENV}/esptool {}", esptool_secs(&inv.op), words.join(" "))
         }
         Remote::Capture(c) => {
             validate_port(&c.port, Some(&c.port)).map_err(|e| e.to_string())?;
@@ -174,7 +261,8 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
                 return Err(format!("ready time out of range: {} s", c.ready_secs));
             }
             let mut s = format!(
-                "{PORT_PAUSE}{VENV}/python -I {} {mode} {} {} {} {} {} {} {}",
+                "{PORT_GUARD}timeout -k 10 {} {VENV}/python -I {} {mode} {} {} {} {} {} {} {}",
+                capture_secs(c),
                 RemoteFile::Capture.path(),
                 shell_quote(&c.port),
                 c.secs,
@@ -190,6 +278,7 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
             }
             s
         }
+        Remote::JobHold { pause } => job_hold(*pause),
         Remote::LogLine(text) => {
             if !log_text_ok(text) {
                 return Err("a serial-log line must be 1..240 printable ASCII bytes".into());
@@ -205,7 +294,7 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
                 return Err(format!("not a diag console line: {line:?}"));
             }
             format!(
-                "{VENV}/python -I {LOGGER_CLIENT} --b64 --session {} {} 1 5 ok",
+                "timeout 30 {VENV}/python -I {LOGGER_CLIENT} --b64 --session {} {} 1 5 ok",
                 shell_quote(port),
                 base64(line.as_bytes())
             )
@@ -217,6 +306,7 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::esptool::{After, Op};
+    use std::path::Path;
 
     const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
 
@@ -225,7 +315,7 @@ mod tests {
         let inv =
             Invocation::new(P, Op::ReadFlash { offset: 0x8000, len: 0xC00, file: RemoteFile::Table }, After::NoReset);
         let s = render(&Remote::Esptool(inv)).unwrap();
-        assert!(s.starts_with(PORT_PAUSE));
+        assert!(s.starts_with(PORT_GUARD));
         assert!(
             s.ends_with(&format!(
                 "{VENV}/esptool --chip esp32p4 --port {P} --baud 460800 --before default-reset \
@@ -236,9 +326,137 @@ mod tests {
     }
 
     #[test]
-    fn the_pause_refuses_when_the_logger_keeps_the_port() {
-        assert!(PORT_PAUSE.contains("exit 75"));
-        assert!(!PORT_PAUSE.contains("warning"));
+    fn every_command_has_a_remote_time_limit() {
+        let inv = Invocation::new(P, Op::ChipId, After::NoReset);
+        assert!(render(&Remote::Esptool(inv)).unwrap().contains(&format!("timeout -k 10 60 {VENV}/esptool")));
+        let read = Op::ReadFlash { offset: 0, len: 0x100_0000, file: RemoteFile::Readback };
+        assert_eq!(esptool_secs(&read), 1084, "a whole-flash read fits its limit");
+        assert!(esptool_secs(&read) <= PORT_CMD_MAX_SECS);
+        for f in [Remote::Get(RemoteFile::Table), Remote::Sha256(RemoteFile::Write)] {
+            assert!(render(&f).unwrap().starts_with("timeout 300 "));
+        }
+        let c = render(&Remote::Console { port: P.into(), line: "ps".into() }).unwrap();
+        assert!(c.starts_with("timeout 30 "), "{c}");
+    }
+
+    fn has(tool: &str) -> bool {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// The shells the job script must work in: ssh runs it under the flash host's login shell (bash or a POSIX sh).
+    fn shells() -> Vec<&'static str> {
+        ["sh", "bash"].into_iter().filter(|s| has(s)).collect()
+    }
+
+    fn sh(shell: &str, home: &std::path::Path, j: &str, script: &str) -> std::process::Output {
+        std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!("J={j}; {script}"))
+            .env("HOME", home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// A job session on a real shell; returns it once it said `held` (or its exit code when it refused).
+    fn hold(
+        shell: &str,
+        home: &std::path::Path,
+        j: &str,
+        pause: bool,
+    ) -> std::result::Result<std::process::Child, i32> {
+        use std::io::BufRead;
+        let mut c = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!("J={j}; {}", job_hold(pause)))
+            .env("HOME", home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(c.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        if line == "held\n" {
+            Ok(c)
+        } else {
+            Err(c.wait().unwrap().code().unwrap_or(-1))
+        }
+    }
+
+    fn end(mut c: std::process::Child) {
+        drop(c.stdin.take());
+        assert!(c.wait().unwrap().success());
+    }
+
+    /// Whether these shell tests can run here: flock present, and no real serial logger on this machine.
+    fn shell_tests_run() -> bool {
+        has("flock") && !(has("pgrep") && sh("sh", Path::new("/"), "x", "pgrep -f '[s]erial_log.py'").status.success())
+    }
+
+    /// H1/H2 on a real shell: one job at a time, port commands only inside their own live job, one pause for the
+    /// job, removed when the session reaches EOF (the EXIT trap ran).
+    #[test]
+    fn a_job_session_owns_the_flash_host_until_its_stdin_closes() {
+        if !shell_tests_run() {
+            return;
+        }
+        for shell in shells() {
+            let d = crate::lock::tests::tmpdir(&format!("jobhold-{shell}"));
+            let pause = d.join("badge-logs/badge-serial.log.pause");
+            let job = hold(shell, &d, "aaaa1111", true).expect("held");
+            assert!(pause.exists(), "{shell}: one pause for the whole job");
+            assert_eq!(hold(shell, &d, "bbbb2222", true).err(), Some(75), "{shell}: a second job is refused");
+            assert!(pause.exists(), "{shell}: the refused job left the first one's pause alone");
+            let ran = |j: &str| sh(shell, &d, j, &format!("{PORT_GUARD}echo ran"));
+            assert!(String::from_utf8_lossy(&ran("aaaa1111").stdout).contains("ran"), "{shell}");
+            assert_eq!(ran("bbbb2222").status.code(), Some(75), "{shell}: another job's token");
+            assert_eq!(ran("").status.code(), Some(75), "{shell}: no token");
+            let port = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(d.join("badge-logs/v3-port.lock"))
+                .unwrap();
+            port.lock().unwrap();
+            assert_eq!(ran("aaaa1111").status.code(), Some(75), "{shell}: an orphaned command still has the port");
+            drop(port);
+            end(job);
+            assert!(!pause.exists(), "{shell}: the pause ends with the job");
+            assert!(!d.join("badge-logs/v3-job.owner").exists(), "{shell}");
+            assert_eq!(ran("aaaa1111").status.code(), Some(75), "{shell}: the job is over: its token is dead");
+        }
+    }
+
+    #[test]
+    fn a_fresh_foreign_pause_refuses_the_job_and_stays() {
+        if !shell_tests_run() {
+            return;
+        }
+        for shell in shells() {
+            let d = crate::lock::tests::tmpdir(&format!("foreignpause-{shell}"));
+            std::fs::create_dir_all(d.join("badge-logs")).unwrap();
+            let pause = d.join("badge-logs/badge-serial.log.pause");
+            std::fs::write(&pause, b"").unwrap();
+            assert_eq!(hold(shell, &d, "aaaa1111", true).err(), Some(75), "{shell}");
+            assert!(pause.exists(), "{shell}: never remove another tool's pause");
+            std::fs::remove_file(&pause).unwrap();
+            let job = hold(shell, &d, "aaaa1111", false).expect("held");
+            assert!(!pause.exists(), "{shell}: a console job does not pause the logger");
+            end(job);
+        }
+    }
+
+    #[test]
+    fn tokens_are_plain_hex() {
+        assert!(token_ok("0123abcd"));
+        assert!(!token_ok("0123"));
+        assert!(!token_ok("0123abcg"));
+        assert!(!token_ok("$(reboot)"));
     }
 
     #[test]

@@ -5,9 +5,10 @@ use crate::{image, perf, report};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use std::path::{Path, PathBuf};
 
-pub const ABOUT: &str = "Lichen v3 bench and HIL tool (#661). Every badge command holds ~/badge-logs/bench.lock, runs \
-esptool on the flash host with the serial logger paused and touches only the configured P4 port. Exit: 0 ok/PASS, \
-1 FAIL, 2 usage, 3 refused (nothing written), 4 bench error.";
+pub const ABOUT: &str = "Lichen v3 bench and HIL tool (#661). Every badge command holds ~/badge-logs/bench.lock and \
+the flash host's job lock, runs esptool there with the serial logger paused once per job and touches only the \
+configured P4 port. Resets are EN resets (en-reset), never power cycles. Exit: 0 ok/PASS, 1 FAIL, 2 usage, 3 refused \
+(nothing written), 4 bench error.";
 
 /// Offsets and lengths: `0x...` hex or decimal.
 pub fn parse_u32(s: &str) -> std::result::Result<u32, String> {
@@ -27,6 +28,34 @@ fn hold_arg() -> Arg {
         .long("i-hold-bench")
         .action(ArgAction::SetTrue)
         .help("main created ~/badge-logs/bench.lock itself: run under it instead of refusing")
+}
+
+fn force_data_arg() -> Arg {
+    Arg::new("force-data")
+        .long("force-data")
+        .action(ArgAction::SetTrue)
+        .help("allow writes into data partitions (nvs, phy_init, bootstate, storage, ...); without it only app slots")
+}
+
+/// `--commit`, `--config`, `--condition`, `--json`, `--md`: the report options.
+fn report_args(c: Command) -> Command {
+    c.arg(Arg::new("commit").long("commit").help("commit id (default: git rev-parse --short=8 HEAD)"))
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .action(ArgAction::Append)
+                .value_parser(report::parse_kv)
+                .help("key=value, repeatable"),
+        )
+        .arg(
+            Arg::new("condition")
+                .long("condition")
+                .action(ArgAction::Append)
+                .value_parser(report::parse_kv)
+                .help("key=value, repeatable (reset= is set by the run itself)"),
+        )
+        .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("md").long("md").value_parser(value_parser!(PathBuf)))
 }
 
 fn num(name: &'static str, help: &'static str) -> Arg {
@@ -49,16 +78,19 @@ pub fn command() -> Command {
         def_recover(),
         def_loop(),
         def_check_image(),
+        def_diag(),
     ])
 }
 
 fn def_write_region() -> Command {
     Command::new("write-region")
-                .about("write <file> at <offset>: inside exactly one partition of the badge's table (or 0x2000..0x8FFF with --boot-region), chip esp32p4, then read back and verified")
+                .about("write <file> at <offset>: inside exactly one app partition of the badge's table (a data partition with --force-data, 0x2000..0x8FFF with --boot-region), chip esp32p4, then read back and verified; en-reset at the end")
                 .arg(port_arg())
                 .arg(num("offset", "flash offset, 4 KB aligned"))
                 .arg(Arg::new("file").required(true).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("boot-region").long("boot-region").action(ArgAction::SetTrue).help("allow 0x2000..0x8FFF (stage, partition table)"))
+                .arg(force_data_arg())
+                .arg(Arg::new("gap").long("gap").action(ArgAction::SetTrue).help("allow a range wholly inside one unpartitioned gap at or above 0x9000 (bench patterns), and only that"))
                 .arg(hold_arg())
 }
 
@@ -72,13 +104,13 @@ fn def_read_region() -> Command {
         .arg(hold_arg())
 }
 
-fn def_run() -> Command {
+fn def_run_base() -> Command {
     Command::new("run")
-                .about("write <image> into --slot, hard-reset (EN) into it and judge the boot log: CHECK/END/crash parsing, verdict as exit code")
+                .about("write <image> into --slot, en-reset into it and judge the boot log: CHECK/END/crash parsing, verdict as exit code (boot ok, no_banner, no_end, no_ready, crash, reset)")
                 .arg(port_arg())
                 .arg(Arg::new("image").value_parser(value_parser!(PathBuf)).help("the slot image (an esptool app image); not with --reset-only"))
                 .arg(Arg::new("slot").long("slot").help("app partition the image (and --recover) goes to: required with an image"))
-                .arg(Arg::new("reset-only").long("reset-only").action(ArgAction::SetTrue).help("write nothing: hard-reset and capture"))
+                .arg(Arg::new("reset-only").long("reset-only").action(ArgAction::SetTrue).help("write nothing: en-reset and capture"))
                 .arg(secs("timeout", "30", "seconds until the run is cut off"))
                 .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner to appear (at most --timeout)"))
                 .arg(Arg::new("console-baud").long("console-baud").value_parser(value_parser!(u32)).default_value("115200"))
@@ -92,9 +124,13 @@ fn def_run() -> Command {
                 .arg(hold_arg())
 }
 
+fn def_run() -> Command {
+    report_args(def_run_base())
+}
+
 fn def_load_ram() -> Command {
     Command::new("load-ram")
-                .about("run a RAM image (ELF or esptool image) through the ROM download mode: checked against the L2MEM window first, nothing written to flash, hard-reset back into the flashed slot at the end")
+                .about("run a RAM image (ELF or esptool image) through the ROM download mode: checked against the L2MEM window first, nothing written to flash, en-reset back into the flashed slot at the end")
                 .arg(port_arg())
                 .arg(Arg::new("image").required(true).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("timeout").long("timeout").value_parser(value_parser!(u32).range(1..=900)).help("seconds (default 20, with --follow 120)"))
@@ -130,10 +166,11 @@ fn def_perf() -> Command {
 
 fn def_deploy() -> Command {
     Command::new("deploy")
-                .about("write a layout manifest (stage / table / slot lines): everything checked first, written in order, verified, one hard-reset at the end")
+                .about("write a layout manifest (stage / table / blank / slot lines; the v2 table or the #616 one): everything checked first, written in order, verified, one en-reset at the end")
                 .arg(port_arg())
                 .arg(Arg::new("manifest").required(true).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("erase-all").long("erase-all").action(ArgAction::SetTrue).help("erase the WHOLE chip first (NVS and storage too); needs a whole layout"))
+                .arg(force_data_arg())
                 .arg(hold_arg())
 }
 
@@ -144,12 +181,13 @@ fn def_recover() -> Command {
                 .arg(Arg::new("image").long("image").value_parser(value_parser!(PathBuf)).conflicts_with("backup"))
                 .arg(Arg::new("backup").long("backup").value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("slot").long("slot").help("app partition for --image (required with it)"))
+                .arg(force_data_arg())
                 .arg(hold_arg())
 }
 
-fn def_loop() -> Command {
+fn def_loop_base() -> Command {
     Command::new("loop")
-                .about("repeat hard-reset (EN) boots of the flashed image, or app lifecycles over the diag console (#660), with a verdict per cycle and a report")
+                .about("repeat en-reset boots of the flashed image, or app lifecycles over the diag console (#660), with a verdict per cycle and a report")
                 .arg(port_arg())
                 .arg(Arg::new("cycles").long("cycles").required(true).value_parser(value_parser!(u32).range(1..=10000)))
                 .arg(Arg::new("lifecycle").long("lifecycle").help("app id: start/stop cycles over the diag console instead of reboots"))
@@ -164,12 +202,20 @@ fn def_loop() -> Command {
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).hide(true))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
                 .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
-                .arg(Arg::new("commit").long("commit"))
-                .arg(Arg::new("config").long("config").action(ArgAction::Append).value_parser(report::parse_kv))
-                .arg(Arg::new("condition").long("condition").action(ArgAction::Append).value_parser(report::parse_kv))
-                .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)))
-                .arg(Arg::new("md").long("md").value_parser(value_parser!(PathBuf)))
                 .arg(hold_arg())
+}
+
+fn def_loop() -> Command {
+    report_args(def_loop_base())
+}
+
+fn def_diag() -> Command {
+    Command::new("diag")
+        .about("one read-only diag console command (ver boot up clk mem ps ipc faults wdt) through the running serial logger; mem is the memory collection")
+        .arg(port_arg())
+        .arg(Arg::new("command").required(true))
+        .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)).help("save the reply's records as JSON"))
+        .arg(hold_arg())
 }
 
 fn def_check_image() -> Command {
@@ -179,11 +225,17 @@ fn def_check_image() -> Command {
         .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue))
 }
 
-pub(crate) fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>) -> Result<i32> {
+/// The report of `runs`; `reset` is what the runs did to the badge (`report::RESET_EN`, `RESET_NONE`, or empty for
+/// saved logs), set as the `reset` condition.
+pub(crate) fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>, reset: &str) -> Result<i32> {
+    let conditions = opt_kv(m, "condition");
+    if !reset.is_empty() {
+        report::check_reset_condition(&conditions, reset).map_err(BenchError::Usage)?;
+    }
     let r = report::BenchReport {
         commit: m.get_one::<String>("commit").cloned().unwrap_or_else(report::current_commit),
         config: opt_kv(m, "config"),
-        conditions: opt_kv(m, "condition"),
+        conditions: report::with_reset(conditions, reset),
         runs,
     };
     let md = r.to_markdown();
@@ -197,7 +249,7 @@ pub(crate) fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>) -> Result<i
     Ok(if r.pass() { 0 } else { 1 })
 }
 
-fn opt_kv(m: &ArgMatches, id: &str) -> Vec<(String, String)> {
+pub(crate) fn opt_kv(m: &ArgMatches, id: &str) -> Vec<(String, String)> {
     m.get_many::<(String, String)>(id).into_iter().flatten().cloned().collect()
 }
 
@@ -212,7 +264,7 @@ fn cmd_report(m: &ArgMatches) -> Result<i32> {
     for e in &runs {
         println!("{}\n", crate::logparse::render(&e.report, &e.problems));
     }
-    kv_report(m, runs)
+    kv_report(m, runs, "")
 }
 
 fn cmd_perf(m: &ArgMatches) -> Result<i32> {
@@ -309,6 +361,7 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("deploy", s)) => badgecmd::cmd_deploy(s, env),
         Some(("recover", s)) => badgecmd::cmd_recover(s, env),
         Some(("loop", s)) => badgecmd::cmd_loop(s, env),
+        Some(("diag", s)) => badgecmd::cmd_diag(s, env),
         _ => usage("unknown command"),
     }
 }
@@ -356,6 +409,7 @@ mod tests {
             vec!["recover", P, "--image", &k, "--slot", "ota_0"],
             vec!["loop", P, "--cycles", "2", "--recover", &k, "--slot", "ota_0"],
             vec!["loop", P, "--cycles", "2", "--lifecycle", "heartbeat"],
+            vec!["diag", P, "mem"],
         ];
         v.into_iter().map(|a| a.into_iter().map(String::from).collect()).collect()
     }
@@ -407,6 +461,19 @@ mod tests {
         let r = dispatch(&args(&["run", P, "--reset-only", "--recover", &b, "--slot", "ota_0"]), &env);
         assert!(matches!(r, Err(BenchError::Refused(_))), "{r:?}");
         assert!(!d.join("logs").exists(), "refused before the lock");
+    }
+
+    #[test]
+    fn a_reset_condition_that_contradicts_the_run_is_refused_before_the_lock() {
+        let d = crate::lock::tests::tmpdir("cli-reset");
+        let env = Env { port: Some(P.into()), host: None, lock_dir: d.join("logs") };
+        for a in [
+            vec!["run", P, "--reset-only", "--condition", "reset=power-cycle"],
+            vec!["loop", P, "--cycles", "1", "--condition", "reset=cold-boot"],
+        ] {
+            assert!(matches!(dispatch(&args(&a), &env), Err(BenchError::Usage(m)) if m.contains("en-reset")), "{a:?}");
+        }
+        assert!(!d.join("logs").exists(), "nothing taken");
     }
 
     #[test]

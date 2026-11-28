@@ -57,6 +57,11 @@ pub trait Transport {
     fn put(&mut self, data: &[u8], f: RemoteFile) -> Result<()>;
     /// Read the fixed remote file `f`.
     fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>>;
+    /// Take the flash host for one job (`remote::job_hold`): refused (exit 3) while another job holds it, or with
+    /// `pause` when the serial logger does not let go of the port. Held until [`Transport::end_job`].
+    fn begin_job(&mut self, pause: bool) -> Result<()>;
+    /// Give the flash host back (the logger pause ends with it). Never fails the job: a problem is only reported.
+    fn end_job(&mut self);
     /// Upload the flash-host helper unless this transport did already.
     fn put_helper(&mut self, data: &[u8]) -> Result<()> {
         self.put(data, RemoteFile::Capture)
@@ -72,25 +77,210 @@ pub trait Transport {
     }
 }
 
-/// ssh to the flash host. The host is validated by `cli::badge` (`port::validate_host`); `--` ends ssh's options before it, and the
-/// command is one argument, the text [`render`] built.
+/// ssh to the flash host. The host is validated by `badgecmd::badge` (`port::validate_host`); `--` ends ssh's options
+/// before it, and the command is one argument, the text [`render`] built.
+///
+/// - No `-t`: the remote command gets a pipe as stdin that stays open while this side lives. When lichen-bench dies
+///   (Ctrl-C, a lost link) it reaches EOF, which ends the capture helper and the job session (#661 review H1).
+/// - `ServerAliveInterval` ends a session whose link died within a minute; every remote command also carries its
+///   own `timeout` (see `remote::render`), so nothing waits forever on either side.
+/// - Every command runs as `J=<token>; ...`: the token of this run's job session, checked by `remote::PORT_GUARD`.
+/// - ssh's stderr is read here, the host name and MAC addresses masked, then shown: no host name reaches the
+///   terminal or a log (`LogLevel=ERROR` keeps ssh's own banners out).
 pub struct Ssh {
     pub host: String,
     /// Echo the remote stdout of long commands as it arrives.
     pub live: bool,
     /// The helper was uploaded by this command already (one upload per command, not per loop cycle).
     pub helper_sent: bool,
+    /// This run's job token (`remote::token_ok`).
+    pub token: String,
+    job: Option<JobSession>,
+}
+
+/// The ssh session of `remote::job_hold`; its stdin is the job's lifeline.
+struct JobSession {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    relay: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A token no other run shares: the pid and the clock, in hex.
+pub fn new_token() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{:08x}{:016x}", std::process::id(), nanos as u64)
+}
+
+/// How long the job session may take to say `held`: the ssh connect, the logger's release, and slack.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `text` with the flash host's name and MAC addresses masked.
+pub fn scrub(text: &[u8], host: &str) -> Vec<u8> {
+    let masked = mask_mac(text);
+    if host.is_empty() {
+        return masked;
+    }
+    String::from_utf8_lossy(&masked).replace(host, "<flash-host>").into_bytes()
+}
+
+fn end_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Ssh {
+    pub fn new(host: String) -> Ssh {
+        Ssh { host, live: true, helper_sent: false, token: new_token(), job: None }
+    }
+
     fn command(&self, script: &str) -> Command {
         let mut c = Command::new("ssh");
-        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", &self.host, script]);
+        let script = format!("J={}; {script}", self.token);
+        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]);
+        c.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "--", &self.host, &script]);
         c
+    }
+
+    /// Start the job session and wait for its `held` line (or its refusal).
+    fn hold(&mut self, pause: bool) -> Result<()> {
+        if !crate::remote::token_ok(&self.token) {
+            return bench("internal: a bad job token");
+        }
+        let script = render(&Remote::JobHold { pause }).map_err(crate::error::BenchError::Refused)?;
+        let mut child = self
+            .command(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| io("ssh", e))?;
+        let stdin = child.stdin.take();
+        let relay = self.relay_stderr(&mut child);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(so) = child.stdout.take() {
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                // `held`, or "" at EOF; any other line (a login script's chatter) is skipped
+                let mut r = std::io::BufReader::new(so);
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 0 && line != "held\n" {
+                    line.clear();
+                }
+                let _ = tx.send(line);
+            });
+        }
+        let line = match rx.recv_timeout(HOLD_WAIT) {
+            Ok(l) => l,
+            Err(_) => {
+                // no answer at all (a hung link): never wait on it further
+                end_child(&mut child);
+                return bench(format!(
+                    "the job session on the flash host did not answer within {} s",
+                    HOLD_WAIT.as_secs()
+                ));
+            }
+        };
+        if line == "held\n" {
+            self.job = Some(JobSession { child, stdin, relay });
+            return Ok(());
+        }
+        // anything else ends the session (a refusal prints nothing on stdout, so its stdout reached EOF)
+        drop(stdin);
+        let code = child.wait().ok().and_then(|s| s.code());
+        if let Some(r) = relay {
+            let _ = r.join();
+        }
+        match code {
+            Some(crate::remote::PORT_REFUSED) => crate::error::refused(
+                "the flash host is busy: another job holds it, or the serial logger did not let go (see above)",
+            ),
+            Some(255) => bench("ssh to the flash host failed (exit 255)"),
+            c => bench(format!("the job session on the flash host did not start (exit {c:?})")),
+        }
+    }
+
+    /// ssh's stderr, scrubbed, line by line to ours, on its own thread (so a full pipe never blocks the remote side).
+    fn relay_stderr(&self, child: &mut std::process::Child) -> Option<std::thread::JoinHandle<()>> {
+        let err = child.stderr.take()?;
+        let host = self.host.clone();
+        Some(std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(err).split(b'\n').map_while(|l| l.ok()) {
+                let mut l = scrub(&line, &host);
+                l.push(b'\n');
+                let _ = std::io::stderr().lock().write_all(&l);
+            }
+        }))
+    }
+
+    /// Read stdout to the end, echoing whole lines (MACs masked) when `live`.
+    fn read_stdout(child: &mut std::process::Child, live: bool) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut shown = 0; // bytes of `out` up to the last whole line already echoed
+        if let Some(mut so) = child.stdout.take() {
+            loop {
+                let n = so.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+                if let Some(end) = out.iter().rposition(|&b| b == b'\n').map(|i| i + 1).filter(|&e| live && e > shown) {
+                    let mut o = std::io::stdout().lock();
+                    let _ = o.write_all(&mask_mac(&out[shown..end]));
+                    let _ = o.flush();
+                    shown = end;
+                }
+            }
+        }
+        if live && shown < out.len() {
+            let _ = std::io::stdout().lock().write_all(&mask_mac(&out[shown..]));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        self.end_job();
     }
 }
 
 impl Transport for Ssh {
+    fn begin_job(&mut self, pause: bool) -> Result<()> {
+        if self.job.is_some() {
+            return bench("internal: a job is already held");
+        }
+        self.hold(pause)
+    }
+
+    fn end_job(&mut self) {
+        let Some(mut j) = self.job.take() else { return };
+        drop(j.stdin.take()); // EOF: the session waits for the port lock, ends the pause and exits
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match j.child.try_wait() {
+                Ok(Some(s)) if s.success() => break,
+                Ok(Some(s)) => {
+                    eprintln!("lichen-bench: the job session ended with {s}");
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                _ => {
+                    // the remote side carries on by itself: it waits for the port lock, then ends the pause
+                    eprintln!("lichen-bench: the job session did not end within 30 s; the flash host finishes it");
+                    end_child(&mut j.child);
+                    break;
+                }
+            }
+        }
+        if let Some(r) = j.relay.take() {
+            let _ = r.join();
+        }
+    }
+
     fn put_helper(&mut self, data: &[u8]) -> Result<()> {
         if !self.helper_sent {
             self.put(data, RemoteFile::Capture)?;
@@ -103,38 +293,26 @@ impl Transport for Ssh {
         let script = render(cmd).map_err(crate::error::BenchError::Refused)?;
         let mut child = self
             .command(&script)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| io("ssh", e))?;
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        let live = self.live && cmd.live();
-        let mut shown = 0; // bytes of `out` up to the last whole line already echoed
-        if let Some(mut so) = child.stdout.take() {
-            loop {
-                let n = so.read(&mut buf).map_err(|e| io("ssh read", e))?;
-                if n == 0 {
-                    break;
-                }
-                out.extend_from_slice(&buf[..n]);
-                if live {
-                    // whole lines only, so the MAC filter sees each line complete
-                    if let Some(end) = out.iter().rposition(|&b| b == b'\n').map(|i| i + 1).filter(|&e| e > shown) {
-                        let mut o = std::io::stdout().lock();
-                        let _ = o.write_all(&mask_mac(&out[shown..end]));
-                        let _ = o.flush();
-                        shown = end;
-                    }
-                }
+        let stdin = child.stdin.take(); // held open until the command is done: its EOF means "we are gone"
+        let relay = self.relay_stderr(&mut child);
+        let out = match Self::read_stdout(&mut child, self.live && cmd.live()) {
+            Ok(o) => o,
+            Err(e) => {
+                end_child(&mut child);
+                return Err(io("ssh read", e));
             }
-        }
-        if live && shown < out.len() {
-            let _ = std::io::stdout().lock().write_all(&mask_mac(&out[shown..]));
+        };
+        drop(stdin);
+        let status = child.wait().map_err(|e| io("ssh", e))?;
+        if let Some(r) = relay {
+            let _ = r.join();
         }
         let out = self::shown(cmd, &out);
-        let status = child.wait().map_err(|e| io("ssh", e))?;
         // ssh's own failures are 255; a signal has no code
         match status.code() {
             Some(255) => bench("ssh to the flash host failed (exit 255)"),
@@ -149,13 +327,21 @@ impl Transport for Ssh {
             .command(&script)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| io("ssh", e))?;
+        let relay = self.relay_stderr(&mut child);
         if let Some(mut si) = child.stdin.take() {
-            si.write_all(data).map_err(|e| io("ssh upload", e))?;
+            if let Err(e) = si.write_all(data) {
+                drop(si);
+                end_child(&mut child);
+                return Err(io("ssh upload", e));
+            }
         }
         let status = child.wait().map_err(|e| io("ssh", e))?;
+        if let Some(r) = relay {
+            let _ = r.join();
+        }
         if !status.success() {
             return bench(format!("upload of {} failed ({status})", f.name()));
         }
@@ -185,6 +371,12 @@ mod tests {
     }
 
     #[test]
+    fn remote_errors_never_show_the_host() {
+        let got = scrub(b"connect to host flash-host port 22: refused, peer 00:11:22:33:44:55", "flash-host");
+        assert_eq!(got, b"connect to host <flash-host> port 22: refused, peer xx:xx:xx:xx:xx:xx");
+    }
+
+    #[test]
     fn a_file_download_is_never_masked() {
         let bin = b"\x0011:22:33:44:55:66\xff".to_vec();
         assert_eq!(shown(&Remote::Get(RemoteFile::Table), &bin), bin);
@@ -198,7 +390,7 @@ pub mod fake {
     //! A badge on a flash host, in memory: 16 MB of flash, a chip name, the logger pause, the capture helper.
     use super::*;
     use crate::esptool::Op;
-    use crate::remote::{CaptureMode, PAUSE_REFUSED};
+    use crate::remote::{CaptureMode, PORT_REFUSED};
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
 
@@ -230,6 +422,16 @@ pub mod fake {
         /// After this many captures the helper fails (exit 1: a bench error, e.g. ssh or esptool trouble).
         pub fail_capture_after: Option<u32>,
         captures: u32,
+        /// A job is held (begin_job .. end_job), and whether it paused the logger.
+        pub job: Option<bool>,
+        /// Jobs begun and ended, and the pauses among them.
+        pub jobs_begun: u32,
+        pub jobs_ended: u32,
+        pub pauses: u32,
+        /// Port commands that ran outside a paused job (each job pauses once for all of them).
+        pub unpaused_port_cmds: u32,
+        /// Another job holds the flash host: begin_job is refused.
+        pub host_busy: bool,
     }
 
     impl FakeBadge {
@@ -254,7 +456,18 @@ pub mod fake {
                 console: Vec::new(),
                 fail_capture_after: None,
                 captures: 0,
+                job: None,
+                jobs_begun: 0,
+                jobs_ended: 0,
+                pauses: 0,
+                unpaused_port_cmds: 0,
+                host_busy: false,
             }
+        }
+
+        /// How many captures ran.
+        pub fn captures(&self) -> u32 {
+            self.captures
         }
 
         /// Whether anything was written to flash (a write-flash or erase-flash ran).
@@ -325,9 +538,12 @@ pub mod fake {
                 }
             }
 
-            let paused = matches!(cmd, Remote::Esptool(_) | Remote::Capture(_));
-            if paused && self.logger_stuck {
-                return Ok(Output { code: PAUSE_REFUSED, stdout: Vec::new() });
+            let port_cmd = matches!(cmd, Remote::Esptool(_) | Remote::Capture(_));
+            if port_cmd && self.logger_stuck {
+                return Ok(Output { code: PORT_REFUSED, stdout: Vec::new() });
+            }
+            if port_cmd && self.job != Some(true) {
+                self.unpaused_port_cmds += 1;
             }
             Ok(match cmd {
                 Remote::Prepare | Remote::Put(_) => Output::default(),
@@ -338,7 +554,7 @@ pub mod fake {
                     Output { code: 0, stdout: format!("{hex}  {}\n", f.name()).into_bytes() }
                 }
                 Remote::Esptool(inv) => self.esptool(inv),
-                Remote::LogLine(_) => Output::default(),
+                Remote::LogLine(_) | Remote::JobHold { .. } => Output::default(),
                 Remote::Console { .. } => {
                     let reply = if self.console.is_empty() {
                         "err reason=no_reply".to_string()
@@ -361,6 +577,24 @@ pub mod fake {
                     Output { code: self.capture_code, stdout: self.capture_output.clone() }
                 }
             })
+        }
+
+        fn begin_job(&mut self, pause: bool) -> Result<()> {
+            assert!(self.job.is_none(), "a job inside a job");
+            render(&Remote::JobHold { pause }).map_err(crate::error::BenchError::Refused)?;
+            if self.host_busy || (pause && self.logger_stuck) {
+                return crate::error::refused("the flash host is busy");
+            }
+            self.jobs_begun += 1;
+            self.pauses += u32::from(pause);
+            self.job = Some(pause);
+            Ok(())
+        }
+
+        fn end_job(&mut self) {
+            if self.job.take().is_some() {
+                self.jobs_ended += 1;
+            }
         }
 
         fn put(&mut self, data: &[u8], f: RemoteFile) -> Result<()> {

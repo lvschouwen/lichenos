@@ -5,6 +5,7 @@ use crate::cli::{kv_report, print_perf, read_file, required, write_file};
 use crate::error::{usage, BenchError, Result};
 use crate::esptool::After;
 use crate::lock::{self, BenchGuard};
+use crate::region::Allow;
 use crate::transport::{Ssh, Transport};
 use crate::{cycles, deploy, loadram, logparse, ops, port, report};
 use clap::ArgMatches;
@@ -44,17 +45,31 @@ pub fn badge(m: &ArgMatches, env: &Env) -> Result<Badge> {
         return usage("no badge host: put its ssh name in ~/.config/why2025-badge/host (or BADGE_HOST)");
     };
     port::validate_host(&host)?;
-    Ok(Badge { port: p, ssh: Ssh { host, live: true, helper_sent: false }, _guard: guard })
+    // field order: the ssh job session ends before the local lock is released
+    Ok(Badge { port: p, ssh: Ssh::new(host), _guard: guard })
 }
 
-/// Run `job` between `--- lichen-bench <cmd> <summary> start (commit ...)` and `--- lichen-bench <cmd> end:
-/// <verdict>`. An error ends as `refused` or `bench error` without its text (it can name the port).
+/// How a job reaches the badge: through its port (esptool, the capture helper: the serial logger is paused once
+/// for the whole job), or through the running logger's console socket (the logger keeps the port).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Port,
+    Console,
+}
+
+/// Run `job` as ONE job on the flash host (`Transport::begin_job`: the flash-host lock and, for [`Via::Port`], one
+/// logger pause, #661 review H1/H2), between `--- lichen-bench <cmd> <summary> start (commit ...)` and
+/// `--- lichen-bench <cmd> end: <verdict>`. A job the flash host refuses logs nothing (another job's log is running).
+/// An error ends as `refused` or `bench error` without its text (it can name the port). The job ends whatever the
+/// outcome.
 pub fn logged(
     t: &mut dyn Transport,
+    via: Via,
     cmd: &str,
     summary: &str,
     job: impl FnOnce(&mut dyn Transport) -> Result<(i32, String)>,
 ) -> Result<i32> {
+    t.begin_job(via == Via::Port)?;
     benchlog::log(t, &format!("{cmd} {summary} start (commit {})", report::current_commit()));
     let r = job(t);
     let end = match &r {
@@ -64,6 +79,7 @@ pub fn logged(
         Err(BenchError::Usage(_)) => "usage error (exit 2)".into(),
     };
     benchlog::log(t, &format!("{cmd} end: {end}"));
+    t.end_job();
     r.map(|(code, _)| code)
 }
 
@@ -86,14 +102,20 @@ pub fn cmd_write_region(m: &ArgMatches, env: &Env) -> Result<i32> {
     let path = m.get_one::<PathBuf>("file").expect("required");
     let data = read_file(path)?;
     let offset = *m.get_one::<u32>("offset").expect("required");
-    let boot = m.get_flag("boot-region");
-    let summary =
-        format!("0x{offset:x} {} {} B{}", file_name(path), data.len(), if boot { " --boot-region" } else { "" });
+    let allow =
+        Allow { boot_region: m.get_flag("boot-region"), force_data: m.get_flag("force-data"), gap: m.get_flag("gap") };
+    let flags: String =
+        [(allow.boot_region, " --boot-region"), (allow.force_data, " --force-data"), (allow.gap, " --gap")]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, f)| *f)
+            .collect();
+    let summary = format!("0x{offset:x} {} {} B{flags}", file_name(path), data.len());
     let mut b = badge(m, env)?;
     let port = b.port.clone();
-    logged(&mut b.ssh, "write-region", &summary, |t| {
-        let w = ops::write_region(t, &port, offset, &data, boot, After::HardReset)?;
-        println!("wrote {} bytes, sha256 {}, {}; hard-reset", w.bytes, w.sha256, w.target.describe());
+    logged(&mut b.ssh, Via::Port, "write-region", &summary, |t| {
+        let w = ops::write_region(t, &port, offset, &data, allow, After::HardReset)?;
+        println!("wrote {} bytes, sha256 {}, {}; en-reset", w.bytes, w.sha256, w.target.describe());
         Ok((0, "verified".into()))
     })
 }
@@ -103,10 +125,10 @@ pub fn cmd_read_region(m: &ArgMatches, env: &Env) -> Result<i32> {
     let (offset, len) = (*m.get_one::<u32>("offset").expect("required"), *m.get_one::<u32>("len").expect("required"));
     let mut b = badge(m, env)?;
     let port = b.port.clone();
-    logged(&mut b.ssh, "read-region", &format!("0x{offset:x} {len} B"), |t| {
+    logged(&mut b.ssh, Via::Port, "read-region", &format!("0x{offset:x} {len} B"), |t| {
         let data = ops::read_region(t, &port, offset, len)?;
         write_file(&out, &data)?;
-        println!("read 0x{offset:x}+0x{len:x} into {}, sha256 {}; hard-reset", out.display(), ops::sha256_hex(&data));
+        println!("read 0x{offset:x}+0x{len:x} into {}, sha256 {}; en-reset", out.display(), ops::sha256_hex(&data));
         Ok((0, "read".into()))
     })
 }
@@ -152,9 +174,12 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(p) => Some((known_good(p)?, slot_arg(m, "run --recover")?)),
         None => None,
     };
+    // a contradicting --condition reset=... is a usage error before anything touches the badge
+    report::check_reset_condition(&crate::cli::opt_kv(m, "condition"), report::RESET_EN).map_err(BenchError::Usage)?;
     let mut b = badge(m, env)?;
     let port = b.port.clone();
-    logged(&mut b.ssh, "run", &run_summary(&o, &what), |t| {
+    let mut entry = None;
+    let code = logged(&mut b.ssh, Via::Port, "run", &run_summary(&o, &what), |t| {
         let r = ops::run(t, &port, &o)?;
         if let Some(p) = m.get_one::<PathBuf>("log") {
             write_file(p, r.log.as_bytes())?;
@@ -163,13 +188,22 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
         print_perf(&r.log);
         let mut verdict =
             format!("{} verdict={}{}", if r.pass() { "PASS" } else { "FAIL" }, r.verdict(), r.boot_note());
+        let mut e = report::RunEntry::from_run("run", &r);
         if let (false, Some((img, slot))) = (r.pass(), recover) {
             let w = deploy::recover_image(t, &port, &img, &slot)?;
-            println!("recovered {slot} to the known-good image ({} bytes, sha256 {}); hard-reset", w.bytes, w.sha256);
+            println!("recovered {slot} to the known-good image ({} bytes, sha256 {}); en-reset", w.bytes, w.sha256);
             verdict.push_str(&format!(", recovered {slot}"));
+            e.problems.push(format!("recovered {slot} to the known-good image"));
         }
+        entry = Some(e);
         Ok((if r.pass() { 0 } else { 1 }, verdict))
-    })
+    })?;
+    match entry {
+        Some(e) if m.get_one::<PathBuf>("json").is_some() || m.get_one::<PathBuf>("md").is_some() => {
+            kv_report(m, vec![e], report::RESET_EN).map(|_| code)
+        }
+        _ => Ok(code),
+    }
 }
 
 pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
@@ -191,7 +225,7 @@ pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
     let mut b = badge(m, env)?;
     let summary = format!("{} {} B timeout={secs}s{}", file_name(path), bin.len(), if follow { " follow" } else { "" });
     let port = b.port.clone();
-    logged(&mut b.ssh, "load-ram", &summary, |t| {
+    logged(&mut b.ssh, Via::Port, "load-ram", &summary, |t| {
         let r = loadram::load_ram(t, &port, &bin, &o)?;
         if let Some(p) = m.get_one::<PathBuf>("log") {
             write_file(p, r.log.as_bytes())?;
@@ -208,15 +242,21 @@ pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
 pub fn cmd_deploy(m: &ArgMatches, env: &Env) -> Result<i32> {
     let manifest = m.get_one::<PathBuf>("manifest").expect("required").clone();
     let erase = m.get_flag("erase-all");
+    let force_data = m.get_flag("force-data");
     let mut b = badge(m, env)?;
-    let summary = format!("{}{}", file_name(&manifest), if erase { " --erase-all" } else { "" });
+    let summary = format!(
+        "{}{}{}",
+        file_name(&manifest),
+        if erase { " --erase-all" } else { "" },
+        if force_data { " --force-data" } else { "" }
+    );
     let port = b.port.clone();
-    logged(&mut b.ssh, "deploy", &summary, |t| {
-        let done = deploy::deploy(t, &port, &manifest, erase)?;
+    logged(&mut b.ssh, Via::Port, "deploy", &summary, |t| {
+        let done = deploy::deploy(t, &port, &manifest, erase, force_data)?;
         for w in &done {
             println!("wrote {} bytes, sha256 {}, {}", w.bytes, w.sha256, w.target.describe());
         }
-        println!("deploy: {} writes verified; hard-reset", done.len());
+        println!("deploy: {} writes verified; en-reset", done.len());
         Ok((0, format!("{} writes verified", done.len())))
     })
 }
@@ -228,18 +268,19 @@ pub fn cmd_recover(m: &ArgMatches, env: &Env) -> Result<i32> {
             let data = known_good(p)?;
             let mut b = badge(m, env)?;
             let port = b.port.clone();
-            logged(&mut b.ssh, "recover", &format!("--image {} slot={slot}", file_name(p)), |t| {
+            logged(&mut b.ssh, Via::Port, "recover", &format!("--image {} slot={slot}", file_name(p)), |t| {
                 let w = deploy::recover_image(t, &port, &data, &slot)?;
-                println!("recovered: {} bytes, sha256 {}, {}; hard-reset", w.bytes, w.sha256, w.target.describe());
+                println!("recovered: {} bytes, sha256 {}, {}; en-reset", w.bytes, w.sha256, w.target.describe());
                 Ok((0, format!("{slot} verified")))
             })
         }
         (None, Some(p)) => {
+            let force_data = m.get_flag("force-data");
             let mut b = badge(m, env)?;
             let port = b.port.clone();
-            logged(&mut b.ssh, "recover", &format!("--backup {}", file_name(p)), |t| {
-                let done = deploy::recover_backup(t, &port, p)?;
-                println!("restored {} regions from {}; hard-reset", done.len(), p.display());
+            logged(&mut b.ssh, Via::Port, "recover", &format!("--backup {}", file_name(p)), |t| {
+                let done = deploy::recover_backup(t, &port, p, force_data)?;
+                println!("restored {} regions from {}; en-reset", done.len(), p.display());
                 Ok((0, format!("{} regions verified", done.len())))
             })
         }
@@ -253,6 +294,7 @@ type LoopJob = Box<dyn FnOnce(&mut dyn Transport, &str) -> cycles::LoopOutcome>;
 pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
     let cycles = *m.get_one::<u32>("cycles").expect("required");
     let stop = m.get_flag("stop-on-fail");
+    let lifecycle = m.get_one::<String>("lifecycle").is_some();
     let (summary, job): (String, LoopJob) = match m.get_one::<String>("lifecycle") {
         Some(app) => {
             let app = app.clone();
@@ -269,14 +311,16 @@ pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
             (s, Box::new(move |t, port| cycles::reboot_loop(t, port, &o)))
         }
     };
+    let (via, reset) = if lifecycle { (Via::Console, report::RESET_NONE) } else { (Via::Port, report::RESET_EN) };
+    report::check_reset_condition(&crate::cli::opt_kv(m, "condition"), reset).map_err(BenchError::Usage)?;
     let mut b = badge(m, env)?;
     let port = b.port.clone();
     let mut out = cycles::LoopOutcome::default();
-    logged(&mut b.ssh, "loop", &summary, |t| {
+    logged(&mut b.ssh, via, "loop", &summary, |t| {
         out = job(t, &port);
         Ok((0, loop_end(&out)))
     })?;
-    finish_loop(m, out)
+    finish_loop(m, out, reset)
 }
 
 fn loop_end(o: &cycles::LoopOutcome) -> String {
@@ -288,8 +332,8 @@ fn loop_end(o: &cycles::LoopOutcome) -> String {
 
 /// The report covers every finished cycle, also when a bench error ended the loop early; that error is then the
 /// exit (4), after the report is written.
-fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome) -> Result<i32> {
-    let code = kv_report(m, o.runs)?;
+fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome, reset: &str) -> Result<i32> {
+    let code = kv_report(m, o.runs, reset)?;
     match o.error {
         Some(e) => {
             eprintln!("lichen-bench: the loop ended early: {e}");
@@ -297,6 +341,30 @@ fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome) -> Result<i32> {
         }
         None => Ok(code),
     }
+}
+
+/// `diag <port> <command>`: one read-only diag console command (#660) through the running serial logger, its
+/// reply printed and, with `--json`, saved as records. `mem` is the memory collection: pools and per-process use.
+pub fn cmd_diag(m: &ArgMatches, env: &Env) -> Result<i32> {
+    let cmd = crate::diag::read_only(m.get_one::<String>("command").expect("required")).map_err(BenchError::Usage)?;
+    let mut b = badge(m, env)?;
+    let port = b.port.clone();
+    let line = cmd.line().map_err(BenchError::Usage)?;
+    let mut reply = None;
+    let code = logged(&mut b.ssh, Via::Console, "diag", &line, |t| {
+        let r = crate::diag::request(t, &port, &cmd)?;
+        let verdict = r.err.as_ref().map_or("ok".to_string(), |e| format!("err {e}"));
+        let code = i32::from(r.err.is_some());
+        reply = Some(r);
+        Ok((code, verdict))
+    })?;
+    if let Some(r) = reply {
+        print!("{}", crate::diag::render(&r));
+        if let Some(p) = m.get_one::<PathBuf>("json") {
+            write_file(p, crate::diag::reply_json(&line, &r).render().as_bytes())?;
+        }
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -308,7 +376,7 @@ mod tests {
     #[test]
     fn logged_brackets_a_job_and_hides_error_text() {
         let mut fake = FakeBadge::new(&badge_table());
-        let code = logged(&mut fake, "run", "--reset-only", |t| {
+        let code = logged(&mut fake, Via::Port, "run", "--reset-only", |t| {
             benchlog::log(t, "cycle 1/1 PASS boot 412 ms");
             Ok((1, "FAIL verdict=no_end".into()))
         });
@@ -319,11 +387,67 @@ mod tests {
             ["--- lichen-bench cycle 1/1 PASS boot 412 ms", "--- lichen-bench run end: FAIL verdict=no_end"]
         );
         let mut fake = FakeBadge::new(&badge_table());
-        let r = logged(&mut fake, "write-region", "0x20000", |_| {
+        let r = logged(&mut fake, Via::Port, "write-region", "0x20000", |_| {
             crate::error::refused("the chip on /dev/serial/by-id/x is esp32c6")
         });
         assert!(r.is_err());
         assert_eq!(fake.serial_log[1], "--- lichen-bench write-region end: refused (exit 3)");
         assert!(fake.serial_log.iter().all(|l| !l.contains("/dev/")));
+        assert_eq!((fake.jobs_begun, fake.jobs_ended), (1, 1), "the job ends after an error too");
+    }
+
+    const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
+    const RUN_OK: &str = include_str!("../../tools/fixtures/run-ok.log");
+
+    /// H2: a deploy of several writes, and a loop of several reboots, pause the logger once for the whole job.
+    #[test]
+    fn one_job_one_pause_for_every_port_step() {
+        let mut fake = FakeBadge::new(&badge_table());
+        let k = crate::deploy::tests_support::esp_image(0x4FF10000, 0x40);
+        logged(&mut fake, Via::Port, "deploy", "x", |t| {
+            ops::write_region(t, P, 0x20000, &k, Allow::NONE, After::NoReset)?;
+            ops::write_region(t, P, 0x42_0000, &k, Allow::NONE, After::HardReset)?;
+            Ok((0, "ok".into()))
+        })
+        .unwrap();
+        assert_eq!((fake.jobs_begun, fake.pauses, fake.jobs_ended, fake.unpaused_port_cmds), (1, 1, 1, 0));
+
+        let mut fake = FakeBadge::new(&badge_table());
+        fake.capture_output = RUN_OK.as_bytes().to_vec();
+        let o = cycles::LoopOpts {
+            cycles: 3,
+            run: ops::RunOpts {
+                image: None,
+                secs: 20,
+                boot_secs: 10,
+                console_baud: 115200,
+                follow: false,
+                required: logparse::default_required(),
+                prod_settle: None,
+            },
+            recover: None,
+            stop_on_fail: false,
+        };
+        logged(&mut fake, Via::Port, "loop", "x", |t| Ok((0, format!("{}", cycles::reboot_loop(t, P, &o).runs.len()))))
+            .unwrap();
+        assert_eq!((fake.jobs_begun, fake.pauses, fake.unpaused_port_cmds), (1, 1, 0));
+        assert_eq!(fake.captures(), 3);
+    }
+
+    #[test]
+    fn a_console_job_never_pauses_and_a_busy_host_logs_nothing() {
+        let mut fake = FakeBadge::new(&badge_table());
+        fake.console = vec!["ps count=0\nok".into()];
+        logged(&mut fake, Via::Console, "diag", "ps", |t| {
+            crate::diag::request(t, P, &crate::diag::Cmd::Ps)?;
+            Ok((0, "ok".into()))
+        })
+        .unwrap();
+        assert_eq!((fake.jobs_begun, fake.pauses), (1, 0));
+        let mut busy = FakeBadge::new(&badge_table());
+        busy.host_busy = true;
+        let r = logged(&mut busy, Via::Port, "run", "x", |_| Ok((0, "ok".into())));
+        assert!(matches!(r, Err(BenchError::Refused(_))));
+        assert!(busy.serial_log.is_empty() && busy.ops.is_empty(), "nothing ran beside the other job");
     }
 }

@@ -59,7 +59,8 @@ pub fn validate_host(host: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        refused(format!("badge host '{host}' is not a plain host name"))
+        // the name itself stays out of the message: it may be a private host name
+        refused("the configured badge host is not a plain host name (~/.config/why2025-badge/host or BADGE_HOST)")
     }
 }
 
@@ -116,7 +117,7 @@ mod tests {
 
     #[test]
     fn host_must_be_a_plain_name() {
-        assert!(validate_host("flashpi").is_ok());
+        assert!(validate_host("flash-host").is_ok());
         assert!(validate_host("pi-4.lan").is_ok());
         for h in ["-oProxyCommand=x", "", "a b", "a;b", "a/b", ".x"] {
             assert!(validate_host(h).is_err(), "{h}");

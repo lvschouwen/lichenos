@@ -6,6 +6,7 @@
 //! transmits or writes flash. The transport is the running serial logger's console socket ([`Remote::Console`]): the
 //! logger keeps the port, so nothing is paused and the owner's log shows every line (`>> run heartbeat`).
 use crate::error::{bench, BenchError, Result};
+use crate::json::Json;
 use crate::remote::Remote;
 use crate::transport::Transport;
 
@@ -110,6 +111,72 @@ pub fn parse_reply(text: &str) -> std::result::Result<Reply, String> {
         }
     }
     Err("no ok or err line in the reply".into())
+}
+
+/// The read-only commands `lichen-bench diag` sends (no `run`, no `kill`: those belong to lifecycle loops).
+pub fn read_only(word: &str) -> std::result::Result<Cmd, String> {
+    Ok(match word {
+        "ver" => Cmd::Ver,
+        "boot" => Cmd::Boot,
+        "up" => Cmd::Up,
+        "clk" => Cmd::Clk,
+        "mem" => Cmd::Mem,
+        "ps" => Cmd::Ps,
+        "ipc" => Cmd::Ipc,
+        "faults" => Cmd::Faults,
+        "wdt" => Cmd::Wdt,
+        w => return Err(format!("diag: '{w}' is not one of ver boot up clk mem ps ipc faults wdt")),
+    })
+}
+
+/// The reply as the console sent it (records only, then its terminator).
+pub fn render(r: &Reply) -> String {
+    let mut s = String::new();
+    for rec in &r.records {
+        s.push_str(&rec.tag);
+        for (k, v) in &rec.fields {
+            s.push_str(&format!(" {k}={v}"));
+        }
+        s.push('\n');
+    }
+    s.push_str(&r.err.as_ref().map_or("ok\n".to_string(), |e| format!("err reason={e}\n")));
+    s
+}
+
+/// `{"command": ..., "ok": true|false, "err": ..., "records": [{"tag": ..., <key>: <value>...}]}`; values stay text.
+pub fn reply_json(line: &str, r: &Reply) -> Json {
+    let recs = r
+        .records
+        .iter()
+        .map(|rec| {
+            let mut kv = vec![("tag".to_string(), Json::str(&rec.tag))];
+            kv.extend(rec.fields.iter().map(|(k, v)| (k.clone(), Json::str(v))));
+            Json::Obj(kv)
+        })
+        .collect();
+    Json::obj(vec![
+        ("command", Json::str(line)),
+        ("ok", Json::Bool(r.err.is_none())),
+        ("err", r.err.as_ref().map_or(Json::Null, Json::str)),
+        ("records", Json::Arr(recs)),
+    ])
+}
+
+/// The memory collection: `mem.pool.<name>` {total, used, peak} per pool and `mem.procs` {count}, from a `mem` reply.
+pub fn mem_metrics(r: &Reply) -> crate::perf::Measured {
+    let mut m = crate::perf::Measured::new();
+    for p in r.find("pool") {
+        let Some(name) = p.get("name") else { continue };
+        let vals: std::collections::BTreeMap<String, f64> = ["total", "used", "peak"]
+            .iter()
+            .filter_map(|k| Some((k.to_string(), p.get(k)?.parse::<f64>().ok()?)))
+            .collect();
+        m.insert(format!("mem.pool.{name}"), vals);
+    }
+    if let Some(n) = r.find("mem").next().and_then(|h| h.get("procs")?.parse::<f64>().ok()) {
+        m.insert("mem.procs".into(), [("count".to_string(), n)].into());
+    }
+    m
 }
 
 /// Send one command and parse its reply.
@@ -241,6 +308,21 @@ mod tests {
         assert!(!b.log.iter().any(|s| s.contains(&crate::remote::base64(b"kill 2"))), "never the one that ran before");
         assert!(b.log.iter().any(|s| s.contains("--session")));
         assert!(!b.log.iter().any(|s| s.contains(".pause")), "the console never pauses the logger");
+    }
+
+    #[test]
+    fn diag_sends_only_read_only_commands_and_reports_mem() {
+        assert_eq!(read_only("mem"), Ok(Cmd::Mem));
+        for bad in ["run", "kill", "reboot", "mem ps"] {
+            assert!(read_only(bad).is_err(), "{bad}");
+        }
+        let r = parse_reply("mem pools=1 procs=2\npool name=dma_a total=61440 used=4096 peak=8192\nmemproc pid=1 name=init used=512\nok\n").unwrap();
+        let m = mem_metrics(&r);
+        assert_eq!(m["mem.pool.dma_a"]["used"], 4096.0);
+        assert_eq!(m["mem.procs"]["count"], 2.0);
+        assert!(render(&r).starts_with("mem pools=1 procs=2\npool name=dma_a"));
+        let j = reply_json("mem", &r).render();
+        assert!(j.contains("\"tag\": \"memproc\"") && j.contains("\"used\": \"512\""), "{j}");
     }
 
     #[test]

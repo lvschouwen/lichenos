@@ -53,7 +53,7 @@ class Clock:
 
 
 class ReadTests(unittest.TestCase):
-    def run_read(self, chunks, secs=5, boot=2, follow=False, ready=0):
+    def run_read(self, chunks, secs=5, boot=2, follow=False, ready=0, caller=None):
         clock = Clock()
         orig = capture.time.monotonic
         capture.time.monotonic = clock
@@ -62,7 +62,7 @@ class ReadTests(unittest.TestCase):
         sys.stdout = io.TextIOWrapper(out)
         try:
             times = capture.Times(clock)
-            rc = capture.read_until(FakeSerial(chunks, clock), secs, boot, follow, ready, None, times)
+            rc = capture.read_until(FakeSerial(chunks, clock), secs, boot, follow, ready, None, times, caller)
         finally:
             sys.stdout.flush()
             sys.stdout = old
@@ -95,6 +95,20 @@ class ReadTests(unittest.TestCase):
         rc, t = self.run_read(chunks, secs=3, ready=5)
         self.assertEqual(rc, 0)
         self.assertGreater(t.clock() * 1000, t.ready + 4900, "settled 5 s past a ready at 2.7 s, beyond the 3 s timeout")
+
+    def test_the_run_ends_when_the_caller_goes_away(self):
+        r, w = os.pipe()
+        try:
+            watch = capture.CallerWatch(r)
+            self.assertFalse(watch.gone(), "an open pipe with nothing in it: the caller is still there")
+            os.close(w)
+            w = None
+            rc, _ = self.run_read([b"lichen-v3 x platform p\n"] + [b"x\n"] * 100, secs=60, follow=True, caller=watch)
+            self.assertEqual(rc, 6)
+        finally:
+            os.close(r)
+            if w is not None:
+                os.close(w)
 
     def test_ready_must_start_a_line(self):
         rc, t = self.run_read([b"lichen-v3 x platform p\n", b"app: not kernel ready yet\n"] + [b"x\n"] * 50, secs=2, ready=1)

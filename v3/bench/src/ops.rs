@@ -4,8 +4,8 @@ use crate::benchlog;
 use crate::error::{bench, refused, BenchError, Result};
 use crate::esptool::{After, Invocation, Op};
 use crate::logparse;
-use crate::region::{self, Target};
-use crate::remote::{Capture, CaptureMode, Remote, RemoteFile, PAUSE_REFUSED};
+use crate::region::{self, Allow, Target};
+use crate::remote::{Capture, CaptureMode, Remote, RemoteFile, PORT_REFUSED, PORT_REFUSED_MSG, TIMED_OUT};
 use crate::transport::{Output, Transport};
 use boot_core::partition::Table;
 use sha2::{Digest, Sha256};
@@ -20,7 +20,8 @@ fn esptool(t: &mut dyn Transport, port: &str, op: Op, after: After, what: &str) 
     let out = t.run(&Remote::Esptool(Invocation::new(port, op, after)))?;
     match out.code {
         0 => Ok(out),
-        PAUSE_REFUSED => refused("the serial logger did not release the port"),
+        PORT_REFUSED => refused(PORT_REFUSED_MSG),
+        TIMED_OUT => bench(format!("{what}: cut off by its time limit on the flash host")),
         c => bench(format!("{what}: esptool exit {c}: {}", last_line(&out.text()))),
     }
 }
@@ -39,8 +40,8 @@ pub fn chip_of(text: &str) -> Option<String> {
 /// Refuse unless the chip on the port answers esp32p4.
 pub fn require_p4(t: &mut dyn Transport, port: &str) -> Result<()> {
     let out = t.run(&Remote::Esptool(Invocation::new(port, Op::ChipId, After::NoReset)))?;
-    if out.code == PAUSE_REFUSED {
-        return refused("the serial logger did not release the port");
+    if out.code == PORT_REFUSED {
+        return refused(PORT_REFUSED_MSG);
     }
     match chip_of(&out.text()) {
         Some(c) if c == "esp32p4" && out.code == 0 => Ok(()),
@@ -84,16 +85,21 @@ pub struct Written {
 pub fn release(t: &mut dyn Transport, port: &str) {
     match t.run(&Remote::Esptool(Invocation::new(port, Op::ChipId, After::HardReset))) {
         Ok(o) if o.code == 0 => {
-            eprintln!("lichen-bench: nothing written; hard-reset back into the flashed image");
-            benchlog::log(t, "refused, nothing written: hard-reset");
+            eprintln!("lichen-bench: nothing written; en-reset back into the flashed image");
+            benchlog::log(t, "refused, nothing written: en-reset");
         }
-        _ => eprintln!("lichen-bench: nothing written; the hard reset after the refusal failed too (badge may sit in download mode)"),
+        _ => eprintln!(
+            "lichen-bench: nothing written; the en-reset after the refusal failed too (badge may sit in download mode)"
+        ),
     }
 }
 
-/// `r`, with a [`release`] when it is a refusal.
+/// `r`, with a [`release`] when it is a refusal. Not when the flash host refused the port itself: then the release
+/// would be refused as well, and the badge was never put in download mode by this job.
 pub fn released<T>(t: &mut dyn Transport, port: &str, r: Result<T>) -> Result<T> {
-    if matches!(r, Err(BenchError::Refused(_))) {
+    if matches!(&r, Err(BenchError::Refused(m)) if m == PORT_REFUSED_MSG) {
+        eprintln!("lichen-bench: the flash host refused the port, so no reset was sent: the badge may still sit in download mode from an earlier step of this job");
+    } else if matches!(r, Err(BenchError::Refused(_))) {
         release(t, port);
     } else if matches!(r, Err(BenchError::Bench(_))) {
         eprintln!("lichen-bench: the badge may be left in download mode after this error: write again or recover");
@@ -101,17 +107,18 @@ pub fn released<T>(t: &mut dyn Transport, port: &str, r: Result<T>) -> Result<T>
     r
 }
 
-/// Write `data` at `offset` after every check (see `region`), then verify it by reading it back. `after` is what the
-/// badge does once the verify is done. A refusal hard-resets the badge back into its image.
+/// Write `data` at `offset` after every check (see `region`; `allow` is `--boot-region` and `--force-data`), then
+/// verify it by reading it back. `after` is what the badge does once the verify is done. A refusal en-resets the
+/// badge back into its image.
 pub fn write_region(
     t: &mut dyn Transport,
     port: &str,
     offset: u32,
     data: &[u8],
-    boot_region: bool,
+    allow: Allow,
     after: After,
 ) -> Result<Written> {
-    let r = write_region_inner(t, port, offset, data, boot_region, after);
+    let r = write_region_inner(t, port, offset, data, allow, after);
     released(t, port, r)
 }
 
@@ -121,12 +128,12 @@ pub fn write_region_inner(
     port: &str,
     offset: u32,
     data: &[u8],
-    boot_region: bool,
+    allow: Allow,
     after: After,
 ) -> Result<Written> {
     require_p4(t, port)?;
     let table = read_table(t, port)?;
-    let target = region::check(table.as_ref().map_err(|e| e.as_str()), offset, data.len() as u64, boot_region)?;
+    let target = region::check_allow(table.as_ref().map_err(|e| e.as_str()), offset, data.len() as u64, allow)?;
     // a write over 0x8000 replaces the table: it must be one
     if offset <= region::TABLE_OFFSET && offset as u64 + data.len() as u64 > region::TABLE_OFFSET as u64 {
         let at = (region::TABLE_OFFSET - offset) as usize;
@@ -138,10 +145,11 @@ pub fn write_region_inner(
     esptool(t, port, Op::VerifyFlash { offset, file: RemoteFile::Write }, after, "read-back verify")
         .map_err(|e| BenchError::Bench(format!("the written range does not read back: {e}")))?;
     eprintln!("write-region: read back and verified");
-    let reset = if after == After::HardReset { ", hard-reset" } else { "" };
+    let reset = if after == After::HardReset { ", en-reset" } else { "" };
     let part = match &target {
         Target::Partition { name, .. } => format!(" ({name})"),
         Target::Boot { .. } => " (boot area)".into(),
+        Target::Gap { .. } => " (gap)".into(),
     };
     benchlog::log(t, &format!("write-region 0x{offset:x} {} B verified{part}{reset}", data.len()));
     Ok(Written { target, bytes: data.len(), sha256: sha256_hex(data) })
@@ -164,7 +172,7 @@ fn read_region_inner(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -
     if data.len() != len as usize {
         return bench(format!("read returned {} bytes, asked for {len}", data.len()));
     }
-    benchlog::log(t, &format!("read-region 0x{offset:x} {len} B, hard-reset"));
+    benchlog::log(t, &format!("read-region 0x{offset:x} {len} B, en-reset"));
     Ok(data)
 }
 
@@ -236,7 +244,7 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
                 return refused(format!("partition '{slot}' is not an app slot"));
             }
             let offset = e.offset;
-            Some(write_region_inner(t, port, offset, data, false, After::NoReset)?)
+            Some(write_region_inner(t, port, offset, data, Allow::NONE, After::NoReset)?)
         }
         None => None,
     };
@@ -280,9 +288,11 @@ pub struct Judge {
 pub fn judge(out: Output, j: &Judge, written: Option<Written>) -> Result<RunResult> {
     match out.code {
         0 | 3 | 5 => {}
-        PAUSE_REFUSED => return refused("the serial logger did not release the port"),
+        PORT_REFUSED => return refused(PORT_REFUSED_MSG),
         4 => return refused("the capture helper says the chip is not an ESP32-P4"),
         2 => return bench("the capture helper refused its arguments"),
+        6 => return bench("the capture helper lost its caller (stdin closed)"),
+        TIMED_OUT => return bench("the capture was cut off by its time limit on the flash host"),
         c => return bench(format!("the capture helper failed (exit {c}): {}", last_line(&out.text()))),
     }
     let log = out.text();
@@ -326,7 +336,7 @@ mod tests {
     fn a_write_inside_a_partition_lands_and_is_verified() {
         let mut b = badge();
         let data = vec![0x5A; 0x1800];
-        let w = write_region(&mut b, P, 0x20000, &data, false, After::HardReset).unwrap();
+        let w = write_region(&mut b, P, 0x20000, &data, Allow::NONE, After::HardReset).unwrap();
         assert_eq!(&b.flash[0x20000..0x21800], &data[..]);
         assert!(matches!(w.target, Target::Partition { ref name, .. } if name == "ota_0"));
         assert_eq!(b.resets, 1, "one hard-reset, at the end of the verify");
@@ -337,11 +347,11 @@ mod tests {
     #[test]
     fn a_refusal_hard_resets_and_a_failed_write_leaves_the_badge_down() {
         let mut b = badge();
-        assert!(write_region(&mut b, P, 0x11000, &[1; 16], false, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x11000, &[1; 16], Allow::NONE, After::HardReset).is_err());
         assert_eq!(b.resets, 1, "the refusal released the download mode");
         let mut b = badge();
         b.corrupt_write = true;
-        assert!(write_region(&mut b, P, 0x20000, &[1; 16], false, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x20000, &[1; 16], Allow::NONE, After::HardReset).is_err());
         assert_eq!(b.resets, 0, "never boot a range that did not read back");
     }
 
@@ -362,7 +372,7 @@ mod tests {
         let mut b = badge();
         b.chip = "ESP32-C6".into();
         assert!(matches!(
-            write_region(&mut b, P, 0x20000, &[1; 16], false, After::HardReset),
+            write_region(&mut b, P, 0x20000, &[1; 16], Allow::NONE, After::HardReset),
             Err(crate::error::BenchError::Refused(_))
         ));
         assert!(!b.wrote());
@@ -371,8 +381,8 @@ mod tests {
     #[test]
     fn a_range_outside_the_table_is_refused_before_upload() {
         let mut b = badge();
-        assert!(write_region(&mut b, P, 0x11000, &[1; 16], false, After::HardReset).is_err());
-        assert!(write_region(&mut b, P, 0x2000, &[1; 16], false, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x11000, &[1; 16], Allow::NONE, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x2000, &[1; 16], Allow::NONE, After::HardReset).is_err());
         assert!(!b.wrote());
         assert!(!b.files.contains_key(&RemoteFile::Write));
     }
@@ -380,9 +390,9 @@ mod tests {
     #[test]
     fn an_erased_table_refuses_partition_writes_but_not_boot_region_writes() {
         let mut b = FakeBadge::new(&[0xFF; 0xC00]);
-        assert!(write_region(&mut b, P, 0x20000, &[1; 16], false, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x20000, &[1; 16], Allow::NONE, After::HardReset).is_err());
         assert!(!b.wrote());
-        write_region(&mut b, P, 0x2000, &[1; 16], true, After::HardReset).unwrap();
+        write_region(&mut b, P, 0x2000, &[1; 16], Allow::BOOT, After::HardReset).unwrap();
         assert_eq!(b.flash[0x2000], 1);
     }
 
@@ -391,20 +401,64 @@ mod tests {
         let mut b = badge();
         let mut bad = badge_table();
         bad[4] ^= 1; // MD5 no longer matches
-        assert!(write_region(&mut b, P, 0x8000, &bad, true, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x8000, &bad, Allow::BOOT, After::HardReset).is_err());
         assert!(!b.wrote());
-        write_region(&mut b, P, 0x8000, &badge_table(), true, After::HardReset).unwrap();
+        write_region(&mut b, P, 0x8000, &badge_table(), Allow::BOOT, After::HardReset).unwrap();
         // a stage image that also covers 0x8000 is checked at the table's offset
         let mut both = vec![0u8; 0x6000];
         both.extend_from_slice(&bad);
-        assert!(write_region(&mut b, P, 0x2000, &both, true, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x2000, &both, Allow::BOOT, After::HardReset).is_err());
+    }
+
+    #[test]
+    fn a_data_partition_needs_force_data_and_nothing_is_written_without() {
+        let mut b = FakeBadge::new(&crate::region::tests::v2_table());
+        let e = write_region(&mut b, P, 0x11000, &[1; 16], Allow::NONE, After::HardReset).unwrap_err();
+        assert!(e.to_string().contains("--force-data"), "{e}");
+        assert!(!b.wrote(), "phy_init untouched");
+        assert!(write_region(&mut b, P, 0x12000, &[1; 16], Allow::DATA, After::HardReset).is_err(), "the gap");
+        assert!(!b.wrote());
+        write_region(&mut b, P, 0x82_0000, &[1; 16], Allow::DATA, After::HardReset).unwrap();
+        assert_eq!(b.flash[0x82_0000], 1, "coredump, with the flag");
+    }
+
+    /// Bench step 3 on the fake: the v2 gap refused without --gap (nothing written), then written, verified and
+    /// restored to 0xFF with it.
+    #[test]
+    fn a_gap_pattern_is_refused_without_the_flag_and_round_trips_with_it() {
+        let mut b = FakeBadge::new(&crate::region::tests::v2_table());
+        let pat: Vec<u8> = (0..=255u8).cycle().take(0x1000).collect();
+        assert!(write_region(&mut b, P, 0x12000, &pat, Allow::NONE, After::HardReset).is_err());
+        assert!(!b.wrote());
+        let w = write_region(&mut b, P, 0x12000, &pat, Allow::GAP, After::HardReset).unwrap();
+        assert_eq!(w.target, Target::Gap { offset: 0x12000, end: 0x13000 });
+        assert_eq!(read_region(&mut b, P, 0x12000, 0x1000).unwrap(), pat);
+        write_region(&mut b, P, 0x12000, &[0xFF; 0x1000], Allow::GAP, After::HardReset).unwrap();
+        assert!(b.flash[0x11000..0x20000].iter().all(|&x| x == 0xFF), "phy_init and the gap as they were");
+    }
+
+    #[test]
+    fn a_port_refusal_tries_nothing_more_on_the_port() {
+        let mut b = badge();
+        b.logger_stuck = true;
+        let e = write_region(&mut b, P, 0x20000, &[7; 64], Allow::NONE, After::HardReset).unwrap_err();
+        assert_eq!(e.to_string(), format!("refusing: {PORT_REFUSED_MSG}"));
+        assert_eq!(b.ops.len(), 1, "no release reset after the port was refused");
+    }
+
+    #[test]
+    fn a_timed_out_or_orphaned_capture_is_a_bench_error() {
+        for code in [6, TIMED_OUT] {
+            let e = judge(Output { code, stdout: Vec::new() }, &Judge::default(), None).unwrap_err();
+            assert_eq!(e.exit_code(), 4, "exit {code}");
+        }
     }
 
     #[test]
     fn a_bad_write_fails_the_read_back() {
         let mut b = badge();
         b.corrupt_write = true;
-        let e = write_region(&mut b, P, 0x20000, &[7; 64], false, After::HardReset).unwrap_err();
+        let e = write_region(&mut b, P, 0x20000, &[7; 64], Allow::NONE, After::HardReset).unwrap_err();
         assert!(e.to_string().contains("does not read back"), "{e}");
         assert_eq!(e.exit_code(), 4);
     }
@@ -413,7 +467,7 @@ mod tests {
     fn a_damaged_upload_is_never_written() {
         let mut b = badge();
         b.corrupt_upload = true;
-        assert!(write_region(&mut b, P, 0x20000, &[7; 64], false, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x20000, &[7; 64], Allow::NONE, After::HardReset).is_err());
         assert!(!b.wrote());
     }
 
@@ -421,7 +475,7 @@ mod tests {
     fn a_logger_that_keeps_the_port_refuses_the_run() {
         let mut b = badge();
         b.logger_stuck = true;
-        let e = write_region(&mut b, P, 0x20000, &[7; 64], false, After::HardReset).unwrap_err();
+        let e = write_region(&mut b, P, 0x20000, &[7; 64], Allow::NONE, After::HardReset).unwrap_err();
         assert_eq!(e.exit_code(), 3);
         assert!(!b.wrote());
     }
@@ -446,15 +500,15 @@ mod tests {
     #[test]
     fn the_serial_log_gets_a_line_per_esptool_step_without_the_port() {
         let mut b = badge();
-        write_region(&mut b, P, 0x42_0000, &[7; 92416], false, After::HardReset).unwrap();
-        assert_eq!(b.serial_log, ["--- lichen-bench write-region 0x420000 92416 B verified (ota_1), hard-reset"]);
+        write_region(&mut b, P, 0x42_0000, &[7; 92416], Allow::NONE, After::HardReset).unwrap();
+        assert_eq!(b.serial_log, ["--- lichen-bench write-region 0x420000 92416 B verified (ota_1), en-reset"]);
         read_region(&mut b, P, 0x8000, 0x1000).unwrap();
-        assert!(write_region(&mut b, P, 0x11000, &[1; 4], false, After::HardReset).is_err());
+        assert!(write_region(&mut b, P, 0x11000, &[1; 4], Allow::NONE, After::HardReset).is_err());
         assert_eq!(
             b.serial_log[1..],
             [
-                "--- lichen-bench read-region 0x8000 4096 B, hard-reset",
-                "--- lichen-bench refused, nothing written: hard-reset"
+                "--- lichen-bench read-region 0x8000 4096 B, en-reset",
+                "--- lichen-bench refused, nothing written: en-reset"
             ]
         );
         assert!(b.serial_log.iter().all(|l| !l.contains("/dev/")));

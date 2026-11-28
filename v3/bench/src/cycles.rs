@@ -9,7 +9,6 @@ use crate::diag;
 use crate::error::{BenchError, Result};
 use crate::logparse::{self, Report};
 use crate::ops::{self, RunOpts};
-use crate::perf;
 use crate::report::RunEntry;
 use crate::transport::Transport;
 
@@ -49,12 +48,7 @@ fn reboot_cycles(t: &mut dyn Transport, port: &str, o: &LoopOpts, out: &mut Vec<
     for i in 1..=o.cycles {
         let r = ops::run(t, port, &run)?;
         let boot = r.boot_note();
-        let mut e = RunEntry {
-            label: format!("cycle {i}"),
-            report: r.report,
-            problems: r.problems,
-            perf: perf::parse_log(&r.log).0,
-        };
+        let mut e = RunEntry::from_run(&format!("cycle {i}"), &r);
         let line = cycle_line(i, o.cycles, &e, &boot);
         eprintln!("loop: {line}");
         benchlog::log(t, &line);
@@ -91,12 +85,17 @@ fn lifecycle_cycles(
 ) -> Result<()> {
     for i in 1..=cycles {
         let r = diag::lifecycle_cycle(t, port, app, i, 10)?;
-        let e = RunEntry {
-            label: format!("cycle {i} ({app})"),
-            report: Report::default(),
-            problems: r.problems,
-            perf: Default::default(),
+        // the memory collection after each cycle: a pool that keeps growing over the cycles is a leak to look at
+        // never fatal: a lost or garbled mem reply costs this cycle its metrics, not the cycle or the loop
+        let perf = match diag::request(t, port, &diag::Cmd::Mem) {
+            Ok(mem) if mem.err.is_none() => diag::mem_metrics(&mem),
+            Ok(_) => Default::default(),
+            Err(e) => {
+                eprintln!("loop: cycle {i}: no mem collected ({e})");
+                Default::default()
+            }
         };
+        let e = RunEntry { label: format!("cycle {i} ({app})"), report: Report::default(), problems: r.problems, perf };
         let line = cycle_line(i, cycles, &e, "");
         eprintln!("loop: {line}");
         benchlog::log(t, &format!("{line} app {app}"));
@@ -180,5 +179,30 @@ mod tests {
         let r = lifecycle_loop(&mut b, P, "nope", 2, true).runs;
         assert_eq!(r.len(), 1);
         assert_eq!(b.serial_log, ["--- lichen-bench cycle 1/2 FAIL verdict=fail app nope"]);
+        assert!(r[0].perf.is_empty(), "no mem reply, no mem metrics");
+    }
+
+    #[test]
+    fn each_lifecycle_cycle_collects_mem_and_reboot_cycles_their_boot_times() {
+        let mut b = FakeBadge::new(&badge_table());
+        b.console = [
+            "faults count=0\nok",
+            "ok",
+            "err reason=bad_app_name",
+            "mem pools=1 procs=1\npool name=psram total=100 used=40 peak=50\nok",
+        ]
+        .map(String::from)
+        .to_vec();
+        let r = lifecycle_loop(&mut b, P, "nope", 1, true).runs;
+        assert_eq!(r[0].perf["mem.pool.psram"]["used"], 40.0);
+        let mut b = FakeBadge::new(&badge_table());
+        b.console =
+            ["faults count=0\nok", "ok", "err reason=bad_app_name", "mem pools=1 procs=1"].map(String::from).to_vec();
+        let o = lifecycle_loop(&mut b, P, "nope", 1, true);
+        assert!(o.error.is_none() && o.runs.len() == 1, "a reply without its terminator keeps the cycle");
+        let mut b = FakeBadge::new(&badge_table());
+        b.capture_output = format!("{RUN_OK}--- capture banner_ms=412 ready_ms=-\n").into_bytes();
+        let r = reboot_loop(&mut b, P, &opts(1)).runs;
+        assert_eq!(r[0].perf["bench.boot"]["banner_ms"], 412.0);
     }
 }

@@ -4,6 +4,33 @@ use crate::json::Json;
 use crate::logparse::{self, Report};
 use crate::perf;
 
+/// The `reset` condition of a run that reset the badge through EN (esptool's `hard-reset`, the CH340's RTS line): a
+/// system reset with power kept, never a power cycle or a cold boot (the flash host cannot cut the badge's power).
+pub const RESET_EN: &str = "en-reset";
+/// The `reset` condition of a run that resets nothing (diag commands, app lifecycle loops).
+pub const RESET_NONE: &str = "none";
+
+/// A `--condition reset=...` the owner gave must say what the run really does.
+pub fn check_reset_condition(conditions: &[(String, String)], reset: &str) -> Result<(), String> {
+    match conditions.iter().find(|(k, _)| k == "reset") {
+        Some((_, v)) if v != reset => {
+            Err(format!("--condition reset={v} does not match this run: its resets are '{reset}'"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `conditions` with `reset=<reset>` first, unless it is already there (empty `reset`: a report of saved logs,
+/// whose resets this tool did not see).
+pub fn with_reset(conditions: Vec<(String, String)>, reset: &str) -> Vec<(String, String)> {
+    if reset.is_empty() || conditions.iter().any(|(k, _)| k == "reset") {
+        return conditions;
+    }
+    let mut c = vec![("reset".to_string(), reset.to_string())];
+    c.extend(conditions);
+    c
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunEntry {
     pub label: String,
@@ -28,6 +55,17 @@ impl RunEntry {
             }
         }
         RunEntry { label: label.into(), report, problems, perf: perf::parse_log(log).0 }
+    }
+    /// One judged run (`run`, a reboot cycle).
+    pub fn from_run(label: &str, r: &crate::ops::RunResult) -> RunEntry {
+        let mut perf = perf::parse_log(&r.log).0;
+        let ms: Vec<(&str, Option<u32>)> = vec![("banner_ms", r.banner_ms), ("ready_ms", r.ready_ms)];
+        let boot: std::collections::BTreeMap<String, f64> =
+            ms.into_iter().filter_map(|(k, v)| Some((k.to_string(), f64::from(v?)))).collect();
+        if !boot.is_empty() {
+            perf.insert("bench.boot".into(), boot);
+        }
+        RunEntry { label: label.into(), report: r.report.clone(), problems: r.problems.clone(), perf }
     }
     pub fn pass(&self) -> bool {
         self.problems.is_empty()
@@ -82,6 +120,7 @@ impl BenchReport {
                 Json::obj(vec![
                     ("label", Json::str(&r.label)),
                     ("verdict", Json::str(if r.pass() { "PASS" } else { "FAIL" })),
+                    ("code", Json::str(logparse::verdict_code(&r.problems))),
                     ("build_id", Json::str(&r.report.build_id)),
                     ("platform", Json::str(&r.report.platform)),
                     ("end", r.report.end.as_ref().map_or(Json::Null, Json::str)),
@@ -156,7 +195,7 @@ mod tests {
         BenchReport {
             commit: "684cf5f3".into(),
             config: vec![("slot".into(), "ota_0".into())],
-            conditions: vec![("reset".into(), "hard-reset".into())],
+            conditions: with_reset(vec![("cable".into(), "usb-c".into())], RESET_EN),
             runs: logs
                 .iter()
                 .enumerate()
@@ -174,7 +213,9 @@ mod tests {
             "\"passed\": 1",
             "\"total\": 2",
             "\"slot\": \"ota_0\"",
-            "\"reset\": \"hard-reset\"",
+            "\"reset\": \"en-reset\"",
+            "\"code\": \"pass\"",
+            "\"code\": \"no_banner\"",
             "\"label\": \"cycle 2\"",
             "\"END fatal\"",
             "\"id\": \"c6.en\"",
@@ -205,6 +246,20 @@ mod tests {
         assert_eq!(logparse::verdict_code(&RunEntry::from_log("x", log, &[]).problems), "no_end");
         assert!(RunEntry::from_log_profile("x", log, &[], true).pass());
         assert!(!RunEntry::from_log_profile("x", "lichen-v3 abc platform p\n", &[], true).pass());
+    }
+
+    #[test]
+    fn an_en_reset_is_never_called_a_power_cycle() {
+        let c = with_reset(Vec::new(), RESET_EN);
+        assert_eq!(c, [("reset".to_string(), "en-reset".to_string())]);
+        let j = report(&[RUN_OK]).to_json().render() + &report(&[RUN_OK]).to_markdown();
+        for bad in ["power", "cold", "hard-reset"] {
+            assert!(!j.contains(bad), "{bad} in {j}");
+        }
+        let given = vec![("reset".to_string(), "power-cycle".to_string())];
+        assert!(check_reset_condition(&given, RESET_EN).is_err());
+        assert!(check_reset_condition(&with_reset(Vec::new(), RESET_EN), RESET_EN).is_ok());
+        assert_eq!(with_reset(Vec::new(), ""), Vec::<(String, String)>::new());
     }
 
     #[test]
