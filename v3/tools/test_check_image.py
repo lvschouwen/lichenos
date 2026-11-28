@@ -264,6 +264,12 @@ class ProdProfileTests(unittest.TestCase):
         secs = self.PROD_SECS + [(b".bss2", True, 0x4FF5F000, 0x2000)]
         self.assertTrue(any("0x4ff5f000" in e for e in ci.check_prod_bytes(mapped_elf(sections=secs, syms=self.EMPTY_PAGE))))
 
+    def test_check_image_needs_its_page(self):
+        full = mapped_elf(syms={b"_udata": 0x4FF70000, b"_eudata": 0x4FF71000})
+        self.assertEqual(ci.check_check_bytes(full), [])
+        self.assertTrue(ci.check_check_bytes(mapped_elf(sections=self.PROD_SECS, syms=self.EMPTY_PAGE)))
+        self.assertTrue(ci.check_check_bytes(mapped_elf()))
+
     def test_missing_page_symbols_fail_closed(self):
         self.assertTrue(ci.check_prod_bytes(mapped_elf(sections=self.PROD_SECS)))
 
@@ -313,11 +319,12 @@ class MapSourcesTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def run_main(self, tmp, *opts, size=0x1000, drop=()):
+    def run_main(self, tmp, *opts, size=0x1000, drop=(), udata=None):
+        udata = udata if udata is not None else {b"_udata": 0x4FF70000, b"_eudata": 0x4FF71000}
         e, b = os.path.join(tmp, "k.elf"), os.path.join(tmp, "k.bin")
         with open(e, "wb") as f:
             f.write(mapped_elf(segs=[(0x4FF10000, size, size)], sections=[(b".text", False, 0x4FF10000, size)],
-                               syms={b"_load_end": 0x4FF10000 + size}, drop=drop))
+                               syms={b"_load_end": 0x4FF10000 + size, **udata}, drop=drop))
         with open(b, "wb") as f:
             f.write(binimg(0x4FF10000, [(0x4FF10000, size)]))
         return ci.main(["check_image.py", *opts, e, b])
@@ -333,9 +340,11 @@ class CliTests(unittest.TestCase):
     def test_prod_option(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            # run_main's image has no _udata symbols: the prod profile fails closed, the plain run does not look.
             self.assertEqual(self.run_main(tmp), 0)
-            self.assertEqual(self.run_main(tmp, "--prod"), 1)
+            self.assertEqual(self.run_main(tmp, "--prod"), 1)  # a check image's page is not prod's
+            empty = {b"_udata": 0x4FF70000, b"_eudata": 0x4FF70000}
+            self.assertEqual(self.run_main(tmp, "--prod", udata=empty), 0)
+            self.assertEqual(self.run_main(tmp, udata=empty), 1)  # a check image that lost __lichen_check
 
     def test_map_finding_fails_the_run(self):
         import tempfile

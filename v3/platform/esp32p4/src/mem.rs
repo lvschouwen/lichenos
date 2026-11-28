@@ -22,7 +22,8 @@ pub const LOAD_LIMIT: usize = 0x4FF3_ABD0;
 pub const NOLOAD_BASE: usize = 0x4FF4_0000;
 /// The kernel's own NOLOAD memory (bss, both harts' stacks) ends here; the L2MEM app slots follow.
 pub const KERNEL_NOLOAD_LIMIT: usize = 0x4FF6_0000;
-/// The fixed L2MEM app slots (check images only; free in prod, #662b) (`lichen_kcore::slots`): text at 0x4FF60000, data at 0x4FF70000 (the U data page).
+/// The fixed L2MEM app slots (`lichen_kcore::slots`; check images only, free in prod, #662b): text at 0x4FF60000,
+/// data at 0x4FF70000 (the U data page).
 pub const SLOTS_BASE: usize = KERNEL_NOLOAD_LIMIT;
 pub const UDATA: usize = 0x4FF7_0000;
 /// NOLOAD memory ends here: the carve of the 256 KB cache that the P4 reset value implies (0x4FFC0000 - 256 KB).
