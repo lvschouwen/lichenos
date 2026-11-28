@@ -19,6 +19,9 @@ cargo test --locked -q -p boot-core --target $HOST
 step "clippy -D warnings"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p boot-core --all-targets --target $HOST -- -D warnings
+# the kernel's view of boot-core (layout, bootstate, BootInfo; no hash crates)
+"${CL[@]}" -p boot-core --no-default-features --all-targets --target $HOST -- -D warnings
+cargo build --locked -q -p boot-core --no-default-features --target $TARGET --target-dir target/clippy
 "${CL[@]}" -p boot-esp32p4 --target $TARGET -- -D warnings
 
 step "stage build (esp32p4, release)"
@@ -50,6 +53,15 @@ SIZE=$(stat -c %s "$OUT")
 echo "stage image: $SIZE bytes (limit $STAGE_LIMIT)"
 [ "$SIZE" -le "$STAGE_LIMIT" ] || { echo "stage image too large" >&2; exit 1; }
 "$SYSROOT_BIN/llvm-size" "$ELF"
+
+step "the layout's partition table round-trips through IDF's gen_esp32part.py"
+GEN=${IDF_PATH:-${BADGE_IDF_PATH:-$HOME/esp/esp-idf-v6.1-head}}/components/partition_table/gen_esp32part.py
+[ -f "$GEN" ] || { echo "gen_esp32part.py not found: set IDF_PATH or BADGE_IDF_PATH" >&2; exit 2; }
+cargo run --locked -q -p boot-core --example layout_table --target $HOST -- target/stage/table.bin
+python3 -I "$GEN" -q target/stage/table.bin target/stage/table.csv
+python3 -I "$GEN" -q --flash-size 16MB target/stage/table.csv target/stage/table-idf.bin
+cmp target/stage/table.bin target/stage/table-idf.bin || { echo "layout table differs from gen_esp32part's" >&2; exit 1; }
+grep -v '^#' target/stage/table.csv
 
 step "the stage and the kernel agree (BootInfo tag, load window, staging base)"
 num() { sed -n "s/^$2 = \(0x[0-9A-Fa-f_]*\|[0-9]*\);.*/\1/p" "$1" | head -1; }
