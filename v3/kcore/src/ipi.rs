@@ -483,7 +483,8 @@ mod tests {
             LeftReport,
         }
 
-        fn run(script: &[(usize, Peer)], f: fn(&mut Core0) -> (Option<()>, bool)) -> Option<Bad> {
+        /// The run's verdict and how many core 0 accesses it made before it slept (the placements must cover them).
+        fn run_steps(script: &[(usize, Peer)], f: fn(&mut Core0) -> (Option<()>, bool)) -> (Option<Bad>, usize) {
             let w: W = Rc::new(RefCell::new(World { script: script.to_vec(), ..World::default() }));
             let mut c = Core0(w.clone());
             let mut ended = false;
@@ -497,26 +498,40 @@ mod tests {
             }
             // The rest of the peer's actions happen while core 0 sleeps.
             let mut w = w.borrow_mut();
-            for _ in 0..64 {
+            let steps = w.step;
+            let tail = w.script.iter().map(|(at, _)| at + 1).max().unwrap_or(0);
+            while w.step < tail {
                 w.access();
             }
             if ended && w.queue != 0 {
-                return Some(Bad::LeftReport);
+                return (Some(Bad::LeftReport), steps);
             }
-            (!ended && !w.line && (w.flag || w.queue != 0)).then_some(Bad::Late)
+            ((!ended && !w.line && (w.flag || w.queue != 0)).then_some(Bad::Late), steps)
         }
 
-        /// Every placement of the peer's actions, in their order, over the first `n` accesses.
+        fn run(script: &[(usize, Peer)], f: fn(&mut Core0) -> (Option<()>, bool)) -> Option<Bad> {
+            run_steps(script, f).0
+        }
+
+        /// Placements over every access a receive can make (review-659-2e L10): a held doorbell costs the look, the
+        /// clear and SETTLE_READS reads; the test below checks that no run outgrows it.
+        const STEPS: usize = SETTLE_READS as usize + 16;
+
+        /// Every placement of the peer's actions, in their order, over the first `n` accesses. With `report`, core 1
+        /// pushes a last report and rings for it before the exit's own flag and ring (as `send` then `post_exit`), so
+        /// a doorbell can be rung again while core 0 clears it (held).
         fn scripts(report: bool, n: usize) -> Vec<Vec<(usize, Peer)>> {
             let mut out = Vec::new();
             for f in 0..n {
                 for r in f..n {
-                    if report {
-                        for p in 0..=f {
-                            out.push(std::vec![(p, Peer::Report), (f, Peer::Flag), (r, Peer::Ring)]);
-                        }
-                    } else {
+                    if !report {
                         out.push(std::vec![(f, Peer::Flag), (r, Peer::Ring)]);
+                        continue;
+                    }
+                    for q in 0..=f {
+                        for p in 0..=q {
+                            out.push(std::vec![(p, Peer::Report), (q, Peer::Ring), (f, Peer::Flag), (r, Peer::Ring)]);
+                        }
                     }
                 }
             }
@@ -525,17 +540,23 @@ mod tests {
 
         #[test]
         fn recv_never_leaves_an_exit_for_the_tick_nor_a_report_behind() {
+            let mut most = 0;
             for report in [false, true] {
-                for s in scripts(report, 14) {
-                    assert_eq!(run(&s, recv), None, "{s:?}");
+                for s in scripts(report, STEPS) {
+                    let (bad, steps) = run_steps(&s, recv);
+                    assert_eq!(bad, None, "{s:?}");
+                    most = most.max(steps);
                 }
             }
+            // Every access of every run had a placement before it, and a held doorbell was among the runs.
+            assert!(most < STEPS, "a run made {most} accesses, placements cover {STEPS}");
+            assert!(most > SETTLE_READS as usize, "no run reached the settle reads ({most})");
         }
 
         #[test]
         fn the_pre_l6_order_leaves_an_exit_for_the_tick() {
             // Flag and ring after the first flag read, before the doorbell look: cleared away, seen at the tick.
-            let late = scripts(false, 14).into_iter().filter(|s| run(s, recv_pre_l6) == Some(Bad::Late)).count();
+            let late = scripts(false, STEPS).into_iter().filter(|s| run(s, recv_pre_l6) == Some(Bad::Late)).count();
             assert!(late > 0);
             assert_eq!(run(&[(1, Peer::Flag), (2, Peer::Ring)], recv_pre_l6), Some(Bad::Late));
             assert_eq!(run(&[(1, Peer::Flag), (2, Peer::Ring)], recv), None);

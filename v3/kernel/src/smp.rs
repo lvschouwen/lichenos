@@ -517,6 +517,8 @@ pub fn ring(hart: usize) {
 
 /// This hart's doorbell as `lichen_kcore::ipi` drives it; `clear` reads back and fences, so the queue reads that
 /// follow come after the clear.
+// `pub`, not `pub(crate)` (review-659-2e L11): it is the associated `Door` of `Link`'s impl of the public kcore trait
+// `ipi::Inbox`, and rustc refuses a crate-private type there (E0446). Its field stays private: only this file builds one.
 pub struct HwBell(usize);
 impl ipi::Bell for HwBell {
     fn pending(&self) -> bool {
