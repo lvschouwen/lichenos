@@ -436,6 +436,50 @@ pub fn hex_u32(v: u32, out: &mut [u8; 8]) -> &str {
     core::str::from_utf8(out).unwrap_or("-")
 }
 
+/// What one received line asks the kernel to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Do(Command),
+    /// Answer `err reason=<token>`.
+    Reject(&'static str),
+}
+
+/// The receive side: a line assembler and the parse, driven by a bounded burst of bytes per poll.
+pub struct Rx {
+    asm: LineAssembler,
+}
+impl Rx {
+    pub const fn new() -> Self {
+        Self { asm: LineAssembler::new() }
+    }
+    /// Take at most `burst` bytes from `next` (None = nothing waiting; stops there) and call `act` once per finished
+    /// line or dropped line. A partial line stays buffered for the next poll, so the time spent per call is bounded.
+    pub fn poll(
+        &mut self,
+        burst: usize,
+        pid_max: u8,
+        mut next: impl FnMut() -> Option<u8>,
+        mut act: impl FnMut(Action),
+    ) {
+        for _ in 0..burst {
+            let Some(b) = next() else { return };
+            match self.asm.feed(b) {
+                Feed::Pending => {}
+                Feed::Error(e) => act(Action::Reject(e.reason())),
+                Feed::Line(l) => act(match parse(l, pid_max) {
+                    Ok(c) => Action::Do(c),
+                    Err(e) => Action::Reject(e.reason()),
+                }),
+            }
+        }
+    }
+}
+impl Default for Rx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -682,5 +726,73 @@ mod tests {
         let mut h = [0u8; 8];
         assert_eq!(hex_u32(0, &mut h), "00000000");
         assert_eq!(hex_u32(0xDEAD_BEEF, &mut h), "deadbeef");
+    }
+
+    fn run_rx(rx: &mut Rx, bytes: &[u8], burst: usize) -> (usize, std::vec::Vec<Action>) {
+        let mut it = bytes.iter().copied();
+        let mut out = std::vec::Vec::new();
+        let mut taken = 0;
+        rx.poll(
+            burst,
+            4,
+            || {
+                let b = it.next();
+                taken += b.is_some() as usize;
+                b
+            },
+            |a| out.push(a),
+        );
+        (taken, out)
+    }
+
+    #[test]
+    fn rx_burst_is_bounded_and_resumes() {
+        let mut rx = Rx::new();
+        let input = b"up\nver\n";
+        // Three bytes per poll: "up\n" completes in poll 1, "ver\n" needs polls 2 and 3.
+        let mut seen = std::vec::Vec::new();
+        let mut rest: &[u8] = input;
+        while !rest.is_empty() {
+            let (n, a) = run_rx(&mut rx, rest, 3);
+            assert!(n <= 3);
+            seen.extend(a);
+            rest = &rest[n..];
+        }
+        assert_eq!(seen, [Action::Do(Command::Up), Action::Do(Command::Ver)]);
+    }
+
+    #[test]
+    fn rx_more_than_64_bytes_across_polls() {
+        let mut rx = Rx::new();
+        let input: std::vec::Vec<u8> = b"up\n".iter().cycle().take(3 * 40).copied().collect();
+        let mut rest: &[u8] = &input;
+        let mut n_up = 0;
+        while !rest.is_empty() {
+            let (n, a) = run_rx(&mut rx, rest, 64);
+            assert!(n <= 64);
+            n_up += a.iter().filter(|x| **x == Action::Do(Command::Up)).count();
+            rest = &rest[n..];
+        }
+        assert_eq!(n_up, 40);
+    }
+
+    #[test]
+    fn rx_partial_crlf_overlong_and_bad() {
+        let mut rx = Rx::new();
+        assert_eq!(run_rx(&mut rx, b"cl", 64).1, []);
+        assert_eq!(run_rx(&mut rx, b"k\r\n", 64).1, [Action::Do(Command::Clk)]);
+        let long = [b'a'; LINE_MAX + 5];
+        let mut v = long.to_vec();
+        v.extend_from_slice(b"\nhelp\r\n");
+        assert_eq!(run_rx(&mut rx, &v, 1000).1, [Action::Reject("line_too_long"), Action::Do(Command::Help)]);
+        assert_eq!(
+            run_rx(&mut rx, b"nope\nup x\n\x01\nkill 9\n", 64).1,
+            [
+                Action::Reject("unknown_command"),
+                Action::Reject("extra_args"),
+                Action::Reject("bad_byte"),
+                Action::Reject("pid_range"),
+            ]
+        );
     }
 }

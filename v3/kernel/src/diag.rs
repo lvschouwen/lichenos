@@ -13,7 +13,7 @@ use crate::platform::hw;
 use crate::prod::BUILD_ID;
 use crate::sched::MAX_PROCS;
 use lichen_kcore::console::{
-    self as con, BootInfo as BootView, ClockInfo, Command, Feed, IpcInfo, LineAssembler, Snapshot, VersionInfo, WdtInfo,
+    self as con, Action, BootInfo as BootView, ClockInfo, Command, IpcInfo, Rx, Snapshot, VersionInfo, WdtInfo,
 };
 
 /// RX bytes taken per `poll`: bounds the time spent here when the host streams.
@@ -22,29 +22,36 @@ const RX_BURST: usize = 64;
 const CPU_HZ: u32 = 360_000_000;
 const PSRAM_HZ: u32 = 120_000_000;
 
-static LINE: Global<LineAssembler> = Global::new(LineAssembler::new());
+static RX: Global<Rx> = Global::new(Rx::new());
+
+/// Room the console ring must have free before a reply starts: the longest reply line is under 128 bytes and a
+/// reply is at most two lines, so with this free the whole reply fits and no app output is pushed out of the ring.
+const REPLY_ROOM: usize = 256;
+/// Room for the `err reason=busy` line alone.
+const BUSY_ROOM: usize = 24;
 
 /// Poll the console: assemble received bytes into lines and answer each complete one. Core 0, outside a trap.
 pub fn poll() {
     // SAFETY: core 0's service loop is the only caller; the reference ends with this call and no reply path re-enters.
-    let asm = unsafe { LINE.get() };
-    for _ in 0..RX_BURST {
-        let Some(b) = hw::uart::get_byte() else { return };
-        match asm.feed(b) {
-            Feed::Pending => {}
-            Feed::Error(e) => reply_error(e.reason()),
-            Feed::Line(l) => answer(l),
-        }
-    }
+    let rx = unsafe { RX.get() };
+    rx.poll(RX_BURST, MAX_PROCS as u8, hw::uart::get_byte, act);
 }
 
-fn answer(line: &str) {
-    match con::parse(line, MAX_PROCS as u8) {
-        Err(e) => reply_error(e.reason()),
-        Ok(Command::Mem | Command::Ps | Command::Faults | Command::Run(_) | Command::Kill(_)) => {
+fn act(a: Action) {
+    let free = crate::platform::console_free();
+    if free < REPLY_ROOM {
+        // The ring is full of app output: say so if even that fits, else the request is dropped (host retries).
+        if free >= BUSY_ROOM {
+            reply_error("busy");
+        }
+        return;
+    }
+    match a {
+        Action::Reject(r) => reply_error(r),
+        Action::Do(Command::Mem | Command::Ps | Command::Faults | Command::Run(_) | Command::Kill(_)) => {
             reply_error("not_implemented")
         }
-        Ok(cmd) => reply(&cmd),
+        Action::Do(cmd) => reply(&cmd),
     }
 }
 

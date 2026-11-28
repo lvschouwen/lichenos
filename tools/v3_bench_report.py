@@ -137,39 +137,72 @@ def verdict_prod(r: ProdReport) -> list:
     return problems
 
 
-# The diagnostic console's reply grammar (#660, v3/kcore/src/console.rs): lines `tag key=value ...`, every reply ends
-# with `ok` or `err reason=<token>`.
-CONSOLE_TAGS = (
-    "ver boot up clk ipc wdt mem pool memproc ps proc faults fault run kill help".split()
-)
+# The diagnostic console's reply grammar (#660, v3/kcore/src/console.rs; lichen-bench --send (#674) mirrors it).
+# A command's reply is: one or more record lines `tag key=value ...` (fields separated by one space, the keys exactly
+# the ones below in this order), then exactly one terminator, `ok` or `err reason=<token>`. An error reply has no
+# record lines. SCHEMA maps a command to its record tags in order of first appearance; the first tag is the head line
+# and comes once, the rest repeat (`pool`, `memproc`, `proc`, `fault`).
+SCHEMA = {
+    "ver": {"ver": ["kernel", "stage", "build"]},
+    "boot": {"boot": ["slot", "reset", "count"]},
+    "up": {"up": ["ms"]},
+    "clk": {"clk": ["cpu_hz", "psram_hz"]},
+    "ipc": {"ipc": ["sent", "recv", "dropped", "syscalls"]},
+    "wdt": {"wdt": ["enabled", "timeout_ms", "feeds", "since_feed_ms"]},
+    "help": {"help": ["cmds"]},
+    "mem": {
+        "mem": ["pools", "procs"],
+        "pool": ["name", "total", "used", "peak"],
+        "memproc": ["pid", "name", "used"],
+    },
+    "ps": {"ps": ["count"], "proc": ["pid", "name", "state", "cycles"]},
+    "faults": {"faults": ["count"], "fault": ["idx", "pid", "cause", "pc", "tval", "cycle"]},
+    "run": {"run": ["app", "state"]},
+    "kill": {"kill": ["pid", "state"]},
+}
 KV = re.compile(r"^(\w+)=(\S*)$")
 
 
-def parse_console(text: str) -> list:
-    """Replies of the diagnostic console: a list of (records, status). records is a list of (tag, {key: value}) in
-    order; status is "ok" or "err:<reason>". A reply cut off before its terminator is dropped (the next reply or the
-    end of the log), never half-reported."""
-    replies, cur = [], []
+def _record(line: str, schema: dict):
+    """(tag, {key: value}) when `line` is a record of `schema` with exactly its keys in order, else None."""
+    words = line.split(" ")
+    keys = schema.get(words[0])
+    if keys is None or len(words) != len(keys) + 1:
+        return None
+    fields = {}
+    for w, k in zip(words[1:], keys):
+        m = KV.match(w)
+        if not m or m.group(1) != k:
+            return None
+        fields[k] = m.group(2)
+    return words[0], fields
+
+
+def parse_console(text: str, sent: list) -> list:
+    """Replies to the commands `sent` (command words, in the order they were typed). Returns one (cmd, records,
+    status) per command: records is a list of (tag, {key: value}), status is "ok", "err:<reason>" or "missing" (no
+    terminator seen). Only lines that match the current command's schema count; log lines, app output and echoes
+    between them are ignored. The head record must come first and once; `ok` before it is not accepted."""
+    out, i, cur = [], 0, []
     for raw in text.replace("\r", "\n").split("\n"):
+        if i >= len(sent):
+            break
         line = ANSI.sub("", raw).strip()
-        words = line.split(" ")
-        if line == "ok":
-            replies.append((cur, "ok"))
-            cur = []
-        elif words[0] == "err" and len(words) == 2 and words[1].startswith("reason="):
-            replies.append((cur, "err:" + words[1][7:]))
-            cur = []
-        elif words[0] in CONSOLE_TAGS:
-            fields = {}
-            for w in words[1:]:
-                m = KV.match(w)
-                if not m:
-                    fields = None
-                    break
-                fields[m.group(1)] = m.group(2)
-            if fields is not None:
-                cur.append((words[0], fields))
-    return replies
+        schema = SCHEMA.get(sent[i], {})
+        head = next(iter(schema), None)
+        rec = _record(line, schema)
+        status = None
+        if rec and (cur or rec[0] == head) and not (rec[0] == head and cur):
+            cur.append(rec)
+        elif line == "ok" and cur:
+            status = "ok"
+        elif not cur and re.fullmatch(r"err reason=\w+", line):
+            status = "err:" + line[11:]
+        if status:
+            out.append((sent[i], cur, status))
+            i, cur = i + 1, []
+    out.extend((c, [], "missing") for c in sent[len(out):])
+    return out
 
 
 def render_prod(r: ProdReport, problems: list) -> str:
