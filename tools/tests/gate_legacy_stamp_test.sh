@@ -38,6 +38,14 @@ common=$(git -C "$r" rev-parse --path-format=absolute --git-common-dir)
 [ -f "$common/agent-green/.green-v2-$tree" ] || fail "v2 gate did not stamp"
 out=$(run "$tmp" false v2) || fail "per-gate stamp not honoured: $out"
 
+# #677: a stamp for HEAD's tree must not cover uncommitted work: a dirty tree runs the gate (and stays unstamped)
+echo wip > "$r/uncommitted.txt"
+out=$(run "$tmp" false v2) && fail "a dirty tree reused HEAD's stamp: $out"
+mkdir -p "$r/v3/target" && touch "$r/v3/target/.green-$tree"
+out=$(run "$tmp" false v3) && fail "a dirty tree reused the legacy v3 stamp: $out"
+rm -f "$r/v3/target/.green-$tree" "$r/uncommitted.txt"
+out=$(run "$tmp" false v2) || fail "a clean tree no longer honours the stamp: $out"
+
 # bogus or non-absolute GATE_TEST_ROOT: no override, so the real v2 command would run; prove it with v3, whose real
 # command is the repo's own v3/check.sh (exit 0) while the override says false
 rm -f "$common/agent-green/.green-v3-$tree"
