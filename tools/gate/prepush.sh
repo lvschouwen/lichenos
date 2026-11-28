@@ -2,7 +2,7 @@
 # PREPUSH_CHECK entry (#666), run by ~/.claude/bin/agent-pre-push for a push to a PREPUSH_BRANCHES branch when the tree
 # has no whole-tree stamp. $1 = the base commit; AGENT_PREPUSH_SHA = the pushed sha (= HEAD, the hook checks that).
 #
-# 1. wip guard: no commit in the range may have a subject starting with "wip" (recoverable checkpoints, #667).
+# 1. wip guard: no commit in the range may have a subject starting with "wip", any case, with or without a bracket or separator, (recoverable checkpoints, #667).
 # 2. select.py classifies every path the range touches into the gates docs, v3, v2 (infra and unknown = all).
 # 3. Each selected gate runs through tools/gate/check.sh in the order docs, v3, v2; a stamped gate is free.
 # With no usable base the range is "every commit not on a remote", and select.py picks all gates.
@@ -19,9 +19,9 @@ if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null; then
 else
   subjects=$(git log --format=%s "$sha" --not --remotes)
 fi
-if printf '%s\n' "$subjects" | grep -qiE '^wip([(:!]|[[:space:]]|$)'; then
+if printf '%s\n' "$subjects" | grep -qiE '^[[:space:]]*\[?wip([^[:alpha:]]|$)'; then
   echo "gate: the range has wip checkpoint commits; squash or reword them before pushing:" >&2
-  printf '%s\n' "$subjects" | grep -iE '^wip([(:!]|[[:space:]]|$)' >&2
+  printf '%s\n' "$subjects" | grep -iE '^[[:space:]]*\[?wip([^[:alpha:]]|$)' >&2
   exit 1
 fi
 

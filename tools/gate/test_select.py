@@ -45,6 +45,9 @@ class SelectTest(unittest.TestCase):
     def setUp(self):
         self._t = tempfile.TemporaryDirectory()
         self.r = Repo(self._t.name)
+        self.r.write("v3/check.sh")  # both gate entry points exist, as on a full checkout
+        self.r.write("firmware/build.sh")
+        self.r.commit("entry points")
         self.base = self.r.git("rev-parse", "HEAD")
 
     def tearDown(self):
@@ -84,7 +87,33 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(self.gates("Makefile.weird"), ["docs", "v3", "v2"])
 
     def test_md_inside_code_tree_builds(self):
-        self.assertEqual(self.gates("firmware/README.md"), ["v2"])
+        self.assertEqual(self.gates("firmware/README.md"), ["docs", "v2"])
+
+    def test_md_inside_v3_scans_docs(self):
+        self.assertEqual(self.gates("v3/NOTES.md"), ["docs", "v3"])
+
+    def test_skill_scripts_are_infra_markdown_is_docs(self):
+        self.assertEqual(gs.classify(".claude/skills/x/run.sh"), (["docs", "v3", "v2"], "infra"))
+        self.assertEqual(gs.classify(".claude/skills/x/SKILL.md"), (["docs"], "docs"))
+
+    def test_infra_without_v3_or_v2_tree_selects_what_exists(self):
+        with tempfile.TemporaryDirectory() as t:  # a main-like repo: no v3/, only the v2 entry point
+            r = Repo(t)
+            r.write("firmware/build.sh")
+            base = r.commit("base")
+            r.write("tools/x.sh")
+            r.commit("infra")
+            self.assertEqual(r.sel(base)["gates"], ["docs", "v2"])
+            r.write("v3/a.rs")  # touching v3/** still selects v3, which then fails closed in check.sh
+            r.commit("v3")
+            self.assertEqual(r.sel(base)["gates"], ["docs", "v3", "v2"])
+        with tempfile.TemporaryDirectory() as t:
+            r = Repo(t)
+            base = r.git("rev-parse", "HEAD")
+            r.write("tools/x.sh")
+            r.commit("infra")
+            self.assertEqual(r.sel(base)["gates"], ["docs"])
+            self.assertEqual(r.sel("0" * 40)["gates"], ["docs"])
 
     def test_delete_counts(self):
         self.r.write("firmware/a.c")
@@ -96,7 +125,7 @@ class SelectTest(unittest.TestCase):
     def test_rename_counts_both_sides(self):
         self.r.write("v3/a.rs", "same content\n" * 20)
         mid = self.r.commit("add")
-        os.makedirs(os.path.join(self.r.d, "firmware"))
+        os.makedirs(os.path.join(self.r.d, "firmware"), exist_ok=True)
         self.r.git("mv", "v3/a.rs", "firmware/a.rs")
         self.r.commit("mv")
         res = self.r.sel(mid)

@@ -8,7 +8,7 @@
 #   v2    the full firmware/build.sh build
 #
 # A gate is skipped when its stamp exists. Stamps live in <git common dir>/agent-green: `.green-<gate>-<tree>`, and
-# for docs `.green-docs-<tree>-<base12>` (that gate depends on the range). The older whole-tree stamps written by
+# for docs `.green-docs-<commit>-<base12>` (that gate depends on the history of the range). The older whole-tree stamps written by
 # agent-check count too: v2 = STAMP_DIR firmware/build/.green-<tree> on main, v3 = v3/target/.green-<tree> on v3.
 # A gate stamps only when it passed on a clean tree that did not change while it ran.
 #
@@ -58,7 +58,9 @@ if [ "$gate" = docs ]; then
     echo "gate docs: no valid base, so the range cannot be scanned; failing closed" >&2
     exit 1
   fi
-  key="docs-$tree-${base:0:12}"
+  # Keyed on the pushed commit, not the tree: the scan reads every commit's added lines, so the same tree reached
+  # by another history (a leak added, then removed) must not reuse a clean stamp.
+  key="docs-$(git rev-parse HEAD)-${base:0:12}"
 fi
 if [ -f "$dir/.green-$key" ] \
   || { [ "$gate" = v2 ] && [ -f "firmware/build/.green-$tree" ]; } \

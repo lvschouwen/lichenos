@@ -34,7 +34,10 @@ def _match(path, pats):
 
 
 def classify(path):
-    """Return (gates, reason) for one repo-relative path."""
+    """Return (gates, reason) for one repo-relative path. infra and unknown list every gate; select() drops the
+    ones whose tree is absent from the pushed sha."""
+    if path.startswith(".claude/skills/") and not path.endswith(".md"):
+        return ALL, "infra"  # skill scripts and assets run code; only the markdown is docs
     for name, pats, gates in (("infra", INFRA, ALL), ("v3", V3, ["v3"]), ("v2", V2, ["v2"]), ("docs", DOCS, ["docs"])):
         if _match(path, pats):
             return gates, name
@@ -69,12 +72,27 @@ def touched_paths(repo, base, sha):
     return sorted(paths)
 
 
+def available_gates(repo, sha):
+    """Gates that can run for the pushed sha: docs always; v3 and v2 only when their entry point is in the tree
+    (main has no v3/, so an infra push there must not demand ./v3/check.sh)."""
+    gates = ["docs"]
+    for gate, entry in (("v3", "v3/check.sh"), ("v2", "firmware/build.sh")):
+        if _git(repo, "cat-file", "-e", f"{sha}:{entry}").returncode == 0:
+            gates.append(gate)
+    return gates
+
+
 def select(repo, base, sha):
+    avail = available_gates(repo, sha)
     if not valid_base(repo, base, sha):
-        return {"gates": ALL, "paths": {}, "base": None, "reason": "no valid base, all gates"}
+        return {"gates": avail, "paths": {}, "base": None, "reason": "no valid base, every available gate"}
     gates, reasons = set(), {}
     for p in touched_paths(repo, base, sha):
         g, why = classify(p)
+        if why in ("infra", "unknown"):
+            g = [x for x in g if x in avail]
+        elif why != "docs" and (p.endswith(".md") or _match(p, DOCS)):
+            g = g + ["docs"]  # a doc inside a code tree still gets the private-data scan
         gates.update(g)
         reasons[p] = why
     return {"gates": [g for g in ORDER if g in gates], "paths": reasons, "base": base}

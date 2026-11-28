@@ -11,7 +11,7 @@ fails=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1" >&2; fails=$((fails + 1)); }
 
-# new_repo <name>: a repo under $root with the gate scripts and one base commit; sets base and leaves the shell
+# new_repo <name> [bare]: a repo under $root with the gate scripts and one base commit; sets base and leaves the shell
 # inside it. Never call it in $(...): the cd would be lost and later git commands would hit the real checkout.
 new_repo() {
   local d=$root/$1
@@ -21,7 +21,10 @@ new_repo() {
   git config user.email t@example.invalid && git config user.name t
   echo ran.log >> .git/info/exclude
   cp "$src"/tools/gate/{select.py,check.sh,prepush.sh} tools/gate/
-  echo x > README.md && git add -A && git commit -q -m base || exit 1
+  echo x > README.md
+  # both gate entry points exist unless the repo is made "bare" (the second argument), as on main without v3/
+  if [ "${2:-}" != bare ]; then mkdir -p v3 firmware; : > v3/check.sh; : > firmware/build.sh; fi
+  git add -A && git commit -q -m base || exit 1
   base=$(git rev-parse HEAD)
 }
 commit() { # commit <msg> <path>...
@@ -71,6 +74,11 @@ run "$base"; expect "mixed runs v3 then v2" 0 "v3 v2 "
 new_repo infra
 commit i "tools/x.sh"
 run "$base"; expect "infra runs every gate" 0 "v3 v2 "
+new_repo infra_nov3 bare
+mkdir -p firmware && : > firmware/build.sh && git add -A && git commit -qm entry && base=$(git rev-parse HEAD)
+commit i "tools/x.sh"
+run "$base"; expect "infra push without v3/ runs v2 and docs, not v3" 0 "v2 "
+
 new_repo unknown
 commit u "weird.dat"
 run "$base"; expect "unknown top-level file runs every gate" 0 "v3 v2 "
@@ -91,6 +99,18 @@ commit "docs: real" "docs/b.md"
 run "$base"; expect "a wip subject refuses" 1 ""
 grep -q "wip(tools)" <<<"$out" && ok "wip message names the commit" || bad "wip message: $out"
 
+n=0
+for subj in "wip-x: a" "wip2 a" "wip_x a" "wip/x a" "[wip] x" "WIP: x" "Wip(tools): x" "  wip x"; do
+  n=$((n + 1)); new_repo "wipv$n"
+  commit "$subj" "docs/a.md"
+  run "$base"; expect "wip variant '$subj' refuses" 1 ""
+done
+for subj in "wipe the cache" "wiper fix" "docs: wip mention"; do
+  n=$((n + 1)); new_repo "wipok$n"
+  commit "$subj" "docs/a.md"
+  run "$base"; expect "subject '$subj' is not a wip commit" 0 ""
+done
+
 new_repo nobase
 commit n "docs/a.md"
 run ""; expect "no base selects all gates and the docs gate fails closed" 1 ""
@@ -98,7 +118,7 @@ grep -q "selects: docs v3 v2" <<<"$out" && ok "no base selects all" || bad "no b
 run "0000000000000000000000000000000000000000"; expect "zero base fails closed" 1 ""
 run "ffffffffffffffffffffffffffffffffffffffff"; expect "an unknown base fails closed" 1 ""
 
-new_repo v3missing
+new_repo v3missing bare
 commit v "v3/a.rs"
 # no GATE_TEST_ROOT here: with it the fake-gate path would skip the missing-script check
 out=$(env -u GATE_TEST_ROOT AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
