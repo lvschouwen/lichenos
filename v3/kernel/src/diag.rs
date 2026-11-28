@@ -66,6 +66,7 @@ fn reply(cmd: &Command) {
     let mut rbuf = [0u8; 13];
     let reset = booted.map_or("none", |i| con::reset_name(i.reset_reason[0], &mut rbuf));
     let t = crate::services::totals();
+    let wd = crate::health::feed_stats();
     let snap = Snapshot {
         version: VersionInfo {
             kernel: "lichen-v3",
@@ -81,12 +82,11 @@ fn reply(cmd: &Command) {
         // Forwarded syscalls only: core 1 serves its own without core 0.
         ipc: IpcInfo { sent: t.sent, recv: t.recv, dropped: t.dropped, syscalls: t.recv },
         faults: &[],
-        // The kernel feed policy (#659) adds feeds and since_feed_ms; until then 0.
         wdt: WdtInfo {
-            enabled: hw::rwdt::enabled(),
-            timeout_ms: hw::rwdt::timeout_ms().min(u32::MAX as u64) as u32,
-            feeds: 0,
-            since_feed_ms: 0,
+            enabled: wd.armed && hw::rwdt::enabled(),
+            timeout_ms: wd.timeout_ms.min(u32::MAX as u64) as u32,
+            feeds: wd.feeds,
+            since_feed_ms: wd.since_feed_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
         },
     };
     let _ = con::render_or_truncated(cmd, &snap, &mut crate::console::Console);

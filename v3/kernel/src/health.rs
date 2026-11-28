@@ -37,7 +37,6 @@ static FEEDS: Global<(u32, u64)> = Global::new((0, 0));
 
 /// The kernel's RWDT feed tracking, for the console's `wdt` command (#660).
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // first reader: #660's `wdt` command
 pub struct FeedStats {
     /// The kernel owns the RWDT and feeds it (a stage boot, or the bench image).
     pub armed: bool,
@@ -49,8 +48,8 @@ pub struct FeedStats {
 }
 
 /// Feed tracking. Core 0 only (the serve loop and its services).
-#[allow(dead_code)] // first caller: #660's `wdt` command
 pub fn feed_stats() -> FeedStats {
+    debug_assert!(crate::smp::hartid() == 0, "feed_stats is core 0 only");
     // SAFETY: core 0 only; a copy, the borrow ends here.
     let (feeds, last) = unsafe { *FEEDS.get() };
     let armed = ARMED.load(Ordering::Acquire);
