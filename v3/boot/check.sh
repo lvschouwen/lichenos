@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The v3 boot stage gate (#615): fmt, clippy -D warnings, host tests (proptest), the stage build, the trampoline's
 # position independence, the real packer's output verified by the core parser, the 24 KB size gate and the licence
-# check. Standalone: main wires it into v3/check.sh at merge. Never `--workspace` for the target build (boot-core is host code).
+# check. v3/check.sh runs it. Never `--workspace` for the target build (boot-core is host code).
 set -euo pipefail
 cd "$(dirname "$0")"
 HOST=x86_64-unknown-linux-gnu
@@ -25,6 +25,10 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p boot-core --no-default-features --all-targets --target $HOST -- -D warnings
 cargo build --locked -q -p boot-core --no-default-features --target $TARGET --target-dir target/clippy
 "${CL[@]}" -p boot-esp32p4 --target $TARGET -- -D warnings
+# every feature of the chip crate, alone (review-615b L5: download-on-fail was never clippied)
+for f in handover download-on-fail wdttest dltest trace; do
+  "${CL[@]}" -p boot-esp32p4 --features $f --target $TARGET -- -D warnings
+done
 
 step "stage build (esp32p4, release)"
 cargo build --locked -q --release -p boot-esp32p4 --target $TARGET --target-dir target/stage
@@ -36,7 +40,7 @@ step "the trampoline is position-independent (same bytes at two link addresses)"
 LOW=target/variant--low/$TARGET/release/boot-esp32p4
 LICHEN_BOOT_BASE=0x4FF10000 cargo build --locked -q --release -p boot-esp32p4 --target $TARGET --target-dir target/variant--low
 # every bench variant still builds
-for v in --no-handover --wdttest --dltest; do ./pack.sh $v target/stage/stage$v.bin >/dev/null; done
+for v in --handover --download-on-fail --wdttest --dltest; do ./pack.sh $v target/stage/stage$v.bin >/dev/null; done
 SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$ELF" target/stage/tramp.bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$LOW" target/stage/tramp-low.bin
@@ -52,10 +56,20 @@ HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 024f ] || { echo "stage header bytes 2-3 are $HDR, want 024f" >&2; exit 1; }
 echo "header bytes 2-3: $HDR"
 
-step "the slice image: the no-handover build, exactly 24576 B, same header (review-615 H3)"
+step "the slice image: no RWDT handover, download-on-fail, exactly 24576 B, same header (review-615 H3, 615b C1 C2)"
 ./pack.sh --slice target/stage/stage-slice.bin
 [ "$(stat -c %s target/stage/stage-slice.bin)" -eq "$STAGE_LIMIT" ] || { echo "slice image is not $STAGE_LIMIT B" >&2; exit 1; }
 [ "$(od -An -tx1 -j2 -N2 target/stage/stage-slice.bin | tr -d ' ')" = 024f ] || { echo "slice header" >&2; exit 1; }
+# which build hands over the RWDT and which goes to download mode, from the console strings each one keeps
+has() { grep -qaF "$2" "$1"; }
+has target/stage/stage-slice.bin 'RWDT off for the kernel' && ! has target/stage/stage-slice.bin 'RWDT 10 s for the kernel' ||
+  { echo "the slice build hands the kernel an RWDT (review-615b C2)" >&2; exit 1; }
+has target/stage/stage-slice.bin 'forcing ROM download mode' ||
+  { echo "the slice build has no download-on-fail (review-615b C1)" >&2; exit 1; }
+! has "$OUT" 'RWDT 10 s for the kernel' && has target/stage/stage--handover.bin 'RWDT 10 s for the kernel' ||
+  { echo "handover is not opt-in (review-615b C2)" >&2; exit 1; }
+! has "$OUT" 'forcing ROM download mode' || { echo "the default build has download-on-fail" >&2; exit 1; }
+echo "slice: RWDT off at the jump, download-on-fail; handover only in the --handover build"
 grep -q 'backstop: hw::backstop_read(),' boot-esp32p4/src/main.rs || { echo "the stage no longer reads the backstop (review-615 H1)" >&2; exit 1; }
 grep -q '&mut hw::rwdt_feed)' boot-esp32p4/src/main.rs || { echo "the stage no longer feeds the RWDT while it hashes (review-615 H2)" >&2; exit 1; }
 

@@ -149,13 +149,6 @@ impl PeriodStats {
     }
 }
 
-/// Range and alignment test for the boot-info pointer in a1, run before it is ever dereferenced. Under load-ram the ROM
-/// leaves junk in a1 (0x14 was seen, #611), so non-null means nothing: the pointer must lie, with the whole struct,
-/// inside L2MEM and be 4-byte aligned. The magic is checked only after this passes.
-pub const fn boot_info_in_range(ptr: usize, size: usize, l2_base: usize, l2_end: usize) -> bool {
-    ptr.is_multiple_of(4) && ptr >= l2_base && size <= l2_end - l2_base && ptr <= l2_end - size
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -244,20 +237,6 @@ mod tests {
         assert_eq!(s.count, 5);
     }
 
-    #[test]
-    fn boot_info_rom_junk_is_rejected() {
-        let (b, e) = (0x4FF0_0000, 0x4FFC_0000);
-        assert!(!boot_info_in_range(0x14, 16, b, e));
-        assert!(!boot_info_in_range(0, 16, b, e));
-        assert!(!boot_info_in_range(0x4FF4_0002, 16, b, e));
-        assert!(!boot_info_in_range(e - 8, 16, b, e));
-        assert!(boot_info_in_range(0x4FF4_0000, 16, b, e));
-        assert!(boot_info_in_range(e - 16, 16, b, e));
-        // A size larger than the whole range must not underflow into a pass.
-        assert!(!boot_info_in_range(b, e - b + 4, b, e));
-        assert!(boot_info_in_range(b, e - b, b, e));
-    }
-
     proptest! {
         #[test]
         fn code_is_low_twelve_bits(m in any::<u32>()) {
@@ -274,14 +253,6 @@ mod tests {
             prop_assert_eq!((next - prev) % period, 0);
             prop_assert_eq!((next - prev) / period, skipped + 1);
             prop_assert!(next - period <= now);
-        }
-
-        #[test]
-        fn boot_info_in_range_never_overruns(ptr in any::<u32>(), size in 0u32..4096) {
-            let (b, e) = (0x4FF0_0000usize, 0x4FFC_0000usize);
-            if boot_info_in_range(ptr as usize, size as usize, b, e) {
-                prop_assert!(ptr as usize >= b && ptr as usize + size as usize <= e && ptr.is_multiple_of(4));
-            }
         }
     }
 }

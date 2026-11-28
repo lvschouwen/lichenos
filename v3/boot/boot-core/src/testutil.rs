@@ -34,6 +34,25 @@ impl FlashRead for VecFlash {
     }
 }
 
+/// A flash whose reads overlapping `[bad_start, bad_end)` fail the first `fails` times (a transient read error).
+pub struct FlakyFlash {
+    pub inner: VecFlash,
+    pub bad: (u32, u32),
+    pub fails: u32,
+}
+
+impl FlashRead for FlakyFlash {
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        let end = offset + buf.len() as u32;
+        if self.fails > 0 && offset < self.bad.1 && end > self.bad.0 {
+            self.fails -= 1;
+            buf.fill(0x5A); // a failed read may leave garbage behind
+            return Err(FlashError);
+        }
+        self.inner.read(offset, buf)
+    }
+}
+
 /// An ESP32-P4 image. Segment data lengths must be multiples of 4.
 pub fn build_image(entry: u32, segs: &[(u32, Vec<u8>)], hash: bool) -> Vec<u8> {
     let mut b = std::vec![0u8; 24];

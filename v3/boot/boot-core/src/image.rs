@@ -228,39 +228,49 @@ pub fn verify_into<F: FlashRead>(
     Ok(v)
 }
 
+/// Why `claimed_digest` found no claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimError {
+    /// A flash read failed: worth a retry, and says nothing about the image (review-615b M2).
+    Flash,
+    /// The headers are not a hashed image that fits the partition.
+    Invalid,
+}
+
 /// The SHA-256 an image claims (its appended digest), from a walk of the headers only: no segment data is read and
-/// nothing is hashed. `None` when the walk fails or no digest is appended. The selector classifies slots with it
-/// (the UNKNOWN rule) before choosing; `verify` later proves or refutes the claim.
-pub fn claimed_digest<F: FlashRead>(flash: &mut F, base: u32, max_len: u32) -> Option<[u8; 32]> {
+/// nothing is hashed. The selector classifies slots with it (the UNKNOWN rule) before choosing; `verify` later proves
+/// or refutes the claim.
+pub fn claimed_digest<F: FlashRead>(flash: &mut F, base: u32, max_len: u32) -> Result<[u8; 32], ClaimError> {
+    use ClaimError::{Flash, Invalid};
     let mut hdr = [0u8; HEADER_LEN as usize];
     if max_len < HEADER_LEN {
-        return None;
+        return Err(Invalid);
     }
-    flash.read(base, &mut hdr).ok()?;
+    flash.read(base, &mut hdr).map_err(|_| Flash)?;
     if hdr[0] != MAGIC || hdr[1] == 0 || hdr[1] as usize > MAX_SEGMENTS || hdr[23] != 1 {
-        return None;
+        return Err(Invalid);
     }
     let mut pos = HEADER_LEN;
     for _ in 0..hdr[1] {
         let mut sh = [0u8; 8];
         if max_len - pos < 8 {
-            return None;
+            return Err(Invalid);
         }
-        flash.read(base + pos, &mut sh).ok()?;
+        flash.read(base + pos, &mut sh).map_err(|_| Flash)?;
         let len = u32::from_le_bytes([sh[4], sh[5], sh[6], sh[7]]);
         pos += 8;
         if len > max_len - pos {
-            return None;
+            return Err(Invalid);
         }
         pos += len;
     }
     pos += 16 - (pos % 16); // padding and the checksum byte end a 16-byte block
     if pos > max_len || max_len - pos < 32 {
-        return None;
+        return Err(Invalid);
     }
     let mut d = [0u8; 32];
-    flash.read(base + pos, &mut d).ok()?;
-    Some(d)
+    flash.read(base + pos, &mut d).map_err(|_| Flash)?;
+    Ok(d)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,15 +467,19 @@ mod tests {
         let img = build_image(0x4FF1_0000, &segs(), true);
         let n = img.len() as u32;
         let want: [u8; 32] = img[img.len() - 32..].try_into().unwrap();
-        assert_eq!(claimed_digest(&mut VecFlash::at(0, img.clone()), 0, n), Some(want));
-        assert_eq!(claimed_digest(&mut VecFlash::at(0, img.clone()), 0, n - 1), None, "digest past the partition");
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, img.clone()), 0, n).ok(), Some(want));
+        let invalid = Err(ClaimError::Invalid);
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, img.clone()), 0, n - 1), invalid, "digest past the partition");
         let plain = build_image(0x4FF1_0000, &segs(), false);
-        assert_eq!(claimed_digest(&mut VecFlash::at(0, plain.clone()), 0, plain.len() as u32), None);
-        assert_eq!(claimed_digest(&mut VecFlash::at(0, std::vec![0xFF; 64]), 0, 64), None, "erased");
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, plain.clone()), 0, plain.len() as u32), invalid);
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, std::vec![0xFF; 64]), 0, 64), invalid, "erased");
+        // a read error is not an invalid image (review-615b M2): the flash ends before the digest
+        let mut short = VecFlash::at(0, img[..img.len() - 1].to_vec());
+        assert_eq!(claimed_digest(&mut short, 0, n), Err(ClaimError::Flash));
         // a corrupt body still claims the digest: only verify can refute it
         let mut bad = img.clone();
         bad[40] ^= 1;
-        assert_eq!(claimed_digest(&mut VecFlash::at(0, bad), 0, n), Some(want));
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, bad), 0, n).ok(), Some(want));
     }
 
     proptest! {

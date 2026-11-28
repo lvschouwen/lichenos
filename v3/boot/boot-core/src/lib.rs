@@ -15,6 +15,8 @@ pub mod bootinfo;
 pub mod bootstate;
 pub mod console;
 pub mod crc;
+#[cfg(feature = "loader")]
+pub mod esp32p4;
 pub mod flash;
 #[cfg(feature = "loader")]
 pub mod handoff;

@@ -63,24 +63,16 @@ pub fn record(t: &mut Tally, id: &str, ok: Option<bool>, detail: core::fmt::Argu
     kcheck!(id, v, "{detail}");
 }
 
-/// The stage's BootInfo, copied into .bss before anything uses it: the handoff page it came from is free memory
-/// (DMA pool A, #662) once the kernel runs.
-static mut BOOT_INFO_COPY: [u8; bootinfo::SIZE] = [0; bootinfo::SIZE];
+/// What kmain found in a1, copied before anything else ran (review-615b L4): `None` = a1 is not the BootInfo address.
+pub type BootArg = Option<Result<bootinfo::BootInfo, bootinfo::BootInfoError>>;
 
 /// CHECK boot.info: PASS when a1 is exactly the stage's BootInfo address and the block there is valid (magic, major,
 /// size, CRC: boot_core::bootinfo, the one definition); INFO without it (load-ram leaves junk in a1, 0x14); FAIL when a1
-/// is the address but the block is bad. The pointer is compared, never range-guessed, before anything is read.
-fn boot_info_row(t: &mut Tally, a1: usize) {
-    if a1 != bootinfo::ADDR_ESP32P4 as usize {
+/// is the address but the block is bad.
+fn boot_info_row(t: &mut Tally, a1: usize, info: BootArg) {
+    let Some(info) = info else {
         record(t, "boot.info", None, format_args!("a1={a1:#x} (no BootInfo: load-ram, no trial, no WDT handover)"));
         return;
-    }
-    // SAFETY: a1 is exactly the stage's handoff address, readable L2MEM; the copy goes to this module's own static,
-    // written once here on core 0 before core 1 runs.
-    let info = unsafe {
-        let raw = core::ptr::read_volatile(a1 as *const [u8; bootinfo::SIZE]);
-        core::ptr::addr_of_mut!(BOOT_INFO_COPY).write(raw);
-        bootinfo::BootInfo::from_bytes(&*core::ptr::addr_of!(BOOT_INFO_COPY))
     };
     match info {
         Ok(i) => record(
@@ -126,7 +118,7 @@ fn boot_info_row(t: &mut Tally, a1: usize) {
     );
 }
 
-pub fn run(hart: usize, boot_info: *const u8) -> ! {
+pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     platform::init();
     hw::uart::spin(2_000_000); // esptool is still reading the MEM_END reply
     kprintln!("");
@@ -138,7 +130,7 @@ pub fn run(hart: usize, boot_info: *const u8) -> ! {
     let mut t = Tally::new();
 
     record(&mut t, "boot.hart", Some(hartid() == 0 && hart == 0), format_args!("mhartid={} a0={hart}", hartid()));
-    boot_info_row(&mut t, boot_info as usize);
+    boot_info_row(&mut t, a1, info);
 
     // SAFETY: linker-defined symbols; only their addresses are used.
     let (ls, le, ns, ne) = unsafe { (addr(&_load_start), addr(&_load_end), addr(&_noload_start), addr(&_noload_end)) };

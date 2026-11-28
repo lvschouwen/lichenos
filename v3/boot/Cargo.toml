@@ -8,7 +8,7 @@ members = ["boot-core", "boot-esp32p4"]
 edition = "2021"
 license = "Apache-2.0"
 
-# The stage is written into 0x2000-0x7FFF (24 KB) one day: size matters, so opt-level z.
+# The stage is written into flash 0x2000-0x7FFF (24 KB): size matters, so opt-level z.
 [profile.release]
 opt-level = "z"
 debug = false

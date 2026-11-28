@@ -11,6 +11,7 @@ mod hw;
 
 use boot_core::console::Console;
 use boot_core::mem::Range;
+use boot_core::select;
 use hw::{Uart, MEMORY_MAP};
 
 core::arch::global_asm!(include_str!("boot.S"));
@@ -57,6 +58,9 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
     con.puts("backstop reg ");
     con.hex32(cfg.backstop);
     con.put(b'\n');
+    if cfg.backstop == select::BACKSTOP_WDTTEST_MARKER {
+        con.line("backstop: wdttest marker found, LP_STORE13 survived the reset");
+    }
     if cfg!(feature = "wdttest") {
         wdt_test(&mut con);
     }
@@ -72,7 +76,7 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
 }
 
 /// No bootable slot. The RWDT must not turn this into a reset loop: switch it off, then either go to ROM download
-/// mode (feature `download-on-fail`, once the bench has shown the register works: pack.sh --dltest) or park.
+/// mode (feature `download-on-fail`, the slice build: pack.sh --dltest proved the register on the bench) or park.
 fn no_boot(con: &mut Uart) -> ! {
     if cfg!(feature = "download-on-fail") {
         con.line("LBOOT: forcing ROM download mode");
@@ -86,11 +90,15 @@ fn no_boot(con: &mut Uart) -> ! {
 }
 
 /// Bench aid (pack.sh --wdttest): feed the RWDT for about 8 s, then stop and count until it resets the chip. A pass
-/// is a reset roughly `RWDT_STAGE_MS` after the stop line, followed by the ROM banner.
+/// is a reset roughly `RWDT_STAGE_MS` after the stop line, followed by the ROM banner and a flashed stage that prints
+/// the marker line (`BACKSTOP_WDTTEST_MARKER`: LP_STORE13 survives the RWDT's RESET_SYSTEM, review-615b B1).
 fn wdt_test(con: &mut Uart) {
     let t0 = hw::mtime();
     let mut last = 0;
-    con.line("wdttest: feeding the RWDT for 8 s");
+    hw::backstop_write(select::BACKSTOP_WDTTEST_MARKER);
+    con.puts("wdttest: marker ");
+    con.hex32(hw::backstop_read());
+    con.line(" in LP_STORE13; feeding the RWDT for 8 s");
     loop {
         let secs = ((hw::mtime() - t0) / 40_000_000) as u32; // mtime runs at 40 MHz on the ROM's clock (#608)
         if secs != last {
@@ -112,7 +120,8 @@ fn wdt_test(con: &mut Uart) {
 
 /// Select, stage and jump. Returns only the reason nothing was jumped to.
 fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConfig, hart: u32) -> &'static str {
-    use boot_core::handoff::{l2_carve_start, Layout, L2MEM_END};
+    use boot_core::esp32p4::{l2_carve_start, L2MEM_END};
+    use boot_core::handoff::Layout;
     con.line("LBOOT boot v2: bootstate, verify, stage, jump");
     con.line("step: layout");
     let reg = hw::l2_cachesize_reg();
@@ -194,18 +203,20 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     con.put(b'\n');
     con.puts("backstop -> ");
     con.hex32(chosen.backstop);
-    con.line(if cfg!(feature = "no-handover") {
-        ", RWDT off for the kernel (no-handover)"
+    con.line(if cfg!(feature = "handover") {
+        ", RWDT 10 s for the kernel (handover)"
     } else {
-        ", RWDT 10 s for the kernel"
+        ", RWDT off for the kernel"
     });
     hw::print_pmp_pma(con);
     Uart::drain();
     hw::backstop_write(chosen.backstop);
-    if cfg!(feature = "no-handover") {
-        hw::rwdt_off();
-    } else {
+    // Opt-in until the kernel feeds the RWDT (#659 phase 2 flips the default): a 10 s RWDT handed to a kernel that
+    // never feeds it resets every boot (review-615b C2).
+    if cfg!(feature = "handover") {
         hw::rwdt_arm(hw::RWDT_HANDOVER_MS);
+    } else {
+        hw::rwdt_off();
     }
     let i = &mut chosen.info;
     i.mtime = hw::mtime();

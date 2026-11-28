@@ -175,10 +175,11 @@ pub fn download_reset() -> ! {
 
 // ---- flash: the ROM's esp_rom_spiflash_read (esp32p4.rom.eco0_4.ld, same address in esp32p4.rom.ld) ----
 // Only the read entry and the parameter setter. Not unlock/clear_bp (they write the status register) and not
-// spi_flash_attach (it queries eFuse pins); the ROM download mode that loaded us has already attached the flash.
-// The ROM's bounds check uses its chip size, which download mode leaves at 2 MB (bench 2026-11-27: reads at or past
-// 0x200000 return 1), so `config_param` sets it the way IDF's bootloader does (bootloader_flash_config_*.c). It only
-// stores the chip parameters in the ROM's RAM state: no SPI transaction, no eFuse.
+// spi_flash_attach (it queries eFuse pins); the ROM has already attached the flash, on a flash boot (it read this
+// stage) as in download mode (load-ram). The ROM's bounds check uses its chip size, which download mode leaves at 2 MB
+// (bench 2026-11-27: reads at or past 0x200000 return 1), so `config_param` sets it the way IDF's bootloader does
+// (bootloader_flash_config_*.c), on either route. It only stores the chip parameters in the ROM's RAM state: no SPI
+// transaction, no eFuse.
 const ROM_SPIFLASH_READ: usize = 0x4FC0_0158;
 const ROM_SPIFLASH_CONFIG_PARAM: usize = 0x4FC0_0168;
 type RomRead = extern "C" fn(src: u32, dest: *mut u32, len: i32) -> i32;

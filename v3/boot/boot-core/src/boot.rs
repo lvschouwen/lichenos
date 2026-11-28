@@ -7,11 +7,11 @@ use crate::bootstate::{self, Reason, Record};
 use crate::console::Console;
 use crate::flash::FlashRead;
 use crate::handoff::{self, Layout, Plan, Staging};
-use crate::image::{self, ImageError, LoadError, VerifyOpts};
+use crate::image::{self, ClaimError, ImageError, LoadError, VerifyOpts};
 use crate::layout;
 use crate::mem::{MemoryMap, SegClass};
 use crate::partition::{self, Entry, PartError, Table};
-use crate::select::{self, Choice, Eff};
+use crate::select::{self, Backstop, Choice, Eff};
 
 /// The chip- and layout-specific numbers (the C6 stage passes its own).
 #[derive(Debug, Clone, Copy)]
@@ -19,7 +19,7 @@ pub struct BootConfig {
     pub chip_id: u16,
     /// Flash offset of the partition table.
     pub table_offset: u32,
-    /// The LP_STORE backstop value this boot found (`select::backstop_count`).
+    /// The LP_STORE backstop value this boot found (`select::Backstop`).
     pub backstop: u32,
 }
 
@@ -73,38 +73,54 @@ pub fn select<F: FlashRead, C: Console>(
     }
     con.line("step: bootstate");
     let rec = read_bootstate(flash, &table, con);
-    let mut claims = [None; 2];
+    let mut claims = [Err(ClaimError::Invalid); 2];
     let mut eff = [Eff::Unknown; 2];
     for i in 0..2 {
-        claims[i] = slots[i].and_then(|p| image::claimed_digest(flash, p.offset, p.size));
-        eff[i] = select::effective(rec.as_ref(), i, claims[i].map(sha8));
+        if let Some(p) = slots[i] {
+            claims[i] = claim(flash, p);
+        }
+        eff[i] = select::effective(rec.as_ref(), i, claims[i].ok().map(sha8));
         con.puts("slot ");
         con.dec(i as u32);
         con.put(b' ');
         con.puts(eff_name(eff[i]));
         con.puts(" claim ");
         match claims[i] {
-            Some(c) => con.hex_bytes(&c[..8]),
-            None => con.puts("none"),
+            Ok(c) => con.hex_bytes(&c[..8]),
+            Err(ClaimError::Flash) => con.puts("flash read failed"),
+            Err(ClaimError::Invalid) => con.puts("none"),
         }
         con.put(b'\n');
     }
+    let seq = rec.map_or(0, |r| r.seq);
+    let back = Backstop::decode(cfg.backstop, seq);
+    con.puts("backstop: trial ");
+    con.dec(back.trial);
+    con.puts(" jumps ");
+    con.dec(back.jumps[0]);
+    con.put(b' ');
+    con.dec(back.jumps[1]);
+    con.put(b'\n');
     let (preferred, attempts) = rec.map_or((0, 0), |r| (r.preferred, select::attempts_used(&r, cfg.backstop)));
-    let order = select::order(eff, preferred, attempts);
+    let mut order = select::order(eff, preferred, attempts, back.looping());
+    for (i, s) in slots.iter().enumerate() {
+        if s.is_none() {
+            order = order.without(i as u8); // review-615b L1: no partition, no candidate, no skip report
+        }
+    }
     let opts = VerifyOpts { chip_id: cfg.chip_id, require_hash: true };
     let mut last: Option<(Plan, image::Verified)> = None;
     let mut verify = |s: u8| -> Result<(), Reason> {
         tick(); // the watchdog, between slots as well as per chunk
-        let p = slots[s as usize].ok_or(Reason::Header)?;
+        let Some(p) = slots[s as usize] else { return Err(Reason::None) }; // never: `without` dropped it
         con.puts("step: load ");
         con.name(&p.name);
         con.put(b'\n');
-        let r = load(flash, map, layout, opts, p, staging, tick).and_then(|(plan, v)| {
-            if claims[s as usize].map(sha8) == Some(sha8(v.sha256)) {
-                Ok((plan, v))
-            } else {
-                Err(Fail::Reason(Reason::Sha, "verified digest differs from the claimed one"))
-            }
+        let r = load(flash, map, layout, opts, p, staging, tick).and_then(|(plan, v)| match claims[s as usize] {
+            Ok(c) if sha8(c) == sha8(v.sha256) => Ok((plan, v)),
+            // the state was chosen without the claim: a read error, not a corrupt image (review-615b M2)
+            Err(ClaimError::Flash) => Err(Fail::Reason(Reason::Flash, "the claim walk hit a flash read error")),
+            _ => Err(Fail::Reason(Reason::Sha, "verified digest differs from the claimed one")),
         });
         con.puts("load ");
         con.name(&p.name);
@@ -123,7 +139,6 @@ pub fn select<F: FlashRead, C: Console>(
     let choice = select::choose(&order, &mut verify).map_err(NoBoot::AllFailed)?;
     let (plan, v) = last.ok_or(NoBoot::Staging)?;
     let p = slots[choice.slot as usize].ok_or(NoBoot::NoSlots)?;
-    let seq = rec.map_or(0, |r| r.seq);
     let m = choice.mode;
     let flags = (m.trial as u8 * bootinfo::FLAG_TRIAL)
         | ((choice.slot != preferred) as u8 * bootinfo::FLAG_FALLBACK)
@@ -145,12 +160,7 @@ pub fn select<F: FlashRead, C: Console>(
         layout_id,
         ..BootInfo::default()
     };
-    Ok(Chosen {
-        choice,
-        plan,
-        info,
-        backstop: select::backstop_next(cfg.backstop, seq, m.trial, order.exhausted.is_some()),
-    })
+    Ok(Chosen { choice, plan, info, backstop: select::backstop_next(cfg.backstop, seq, choice.slot, m.trial) })
 }
 
 /// A load failure: the reason the bootstate and BootInfo get, and what the console says.
@@ -186,9 +196,25 @@ fn sha8(d: [u8; 32]) -> [u8; 8] {
     s
 }
 
-/// The skip reason for an image error (#615: SHA, HEADER, SEGMENT, ERASED).
+/// Header walks per slot before a read error counts (review-615b M2: the walk is a few small reads).
+const CLAIM_TRIES: u32 = 3;
+
+/// The slot's claimed digest; a read error is retried.
+fn claim<F: FlashRead>(flash: &mut F, p: &Entry) -> Result<[u8; 32], ClaimError> {
+    let mut r = Err(ClaimError::Flash);
+    for _ in 0..CLAIM_TRIES {
+        r = image::claimed_digest(flash, p.offset, p.size);
+        if r != Err(ClaimError::Flash) {
+            break;
+        }
+    }
+    r
+}
+
+/// The skip reason for an image error (#615: SHA, HEADER, SEGMENT, ERASED; FLASH for a read error, review-615b M2).
 pub fn reason_of(e: ImageError) -> Reason {
     match e {
+        ImageError::Flash => Reason::Flash,
         ImageError::BadMagic(0xFF) => Reason::Erased,
         ImageError::BadChecksum | ImageError::BadHash => Reason::Sha,
         ImageError::NotLoadable { .. } => Reason::Segment,
@@ -201,10 +227,18 @@ fn read_bootstate<F: FlashRead, C: Console>(flash: &mut F, table: &Table, con: &
         con.line("bootstate: no partition, both slots UNKNOWN");
         return None;
     };
-    let mut raw = [[0u8; bootstate::RECORD_LEN]; 2];
-    let ok = p.size >= 2 * bootstate::SECTOR
-        && (0..2).all(|i| flash.read(p.offset + i as u32 * bootstate::SECTOR, &mut raw[i]).is_ok());
-    let picked = if ok { bootstate::pick(&raw[0], &raw[1]) } else { None };
+    // Each sector on its own (review-615b M2): a failed read is an erased sector, so it cannot drop the other record.
+    let mut raw = [[0xFFu8; bootstate::RECORD_LEN]; 2];
+    if p.size >= 2 * bootstate::SECTOR {
+        for (i, r) in raw.iter_mut().enumerate() {
+            if flash.read(p.offset + i as u32 * bootstate::SECTOR, r).is_err() {
+                r.fill(0xFF);
+                con.puts("bootstate: sector read failed, as erased: ");
+                con.line(if i == 0 { "A" } else { "B" });
+            }
+        }
+    }
+    let picked = bootstate::pick(&raw[0], &raw[1]);
     let Some((r, sector)) = picked else {
         con.line("bootstate: no valid record, both slots UNKNOWN");
         return None;
@@ -341,8 +375,8 @@ mod tests {
     use super::*;
     use crate::bootstate::{SlotRecord, State};
     use crate::handoff::tests::{LAYOUT, MAP, STAGING};
-    use crate::partition::tests::table_bytes;
-    use crate::testutil::{build_image, VecFlash};
+    use crate::partition::tests::{entry_bytes, table_bytes};
+    use crate::testutil::{build_image, FlakyFlash, VecFlash};
     use std::string::String;
     use std::vec;
     use std::vec::Vec;
@@ -381,7 +415,7 @@ mod tests {
         VecFlash::sparse(0x43_0000, &[(0x8000, &t), (0x9000, &bs), (0x1_0000, a), (0x21_0000, b)])
     }
 
-    fn run(f: &mut VecFlash, backstop: u32) -> (Result<Chosen, NoBoot>, String) {
+    fn run<F: FlashRead>(f: &mut F, backstop: u32) -> (Result<Chosen, NoBoot>, String) {
         let mut c = Buf(Vec::new());
         let mut buf = vec![0u8; (STAGING.end - STAGING.start) as usize];
         let r = select(f, &mut c, &MAP, &LAYOUT, BootConfig { backstop, ..CFG }, &mut buf, &mut || {});
@@ -401,7 +435,7 @@ mod tests {
         assert_eq!(c.info.flags, bootinfo::FLAG_UNKNOWN);
         assert_eq!(c.info.layout_id, 1);
         assert_eq!(c.info.partition_offset, 0x1_0000);
-        assert_eq!(c.backstop, 0);
+        assert_eq!(Backstop::decode(c.backstop, 0), Backstop { trial: 0, jumps: [1, 0] }, "an UNKNOWN jump counts");
         assert!(t.contains("layout id 1\n"), "{t}");
         assert!(t.contains("bootstate: no valid record"), "{t}");
     }
@@ -429,17 +463,103 @@ mod tests {
         let (res, _) = run(&mut v3(&a, &b, Some(r)), 0);
         let c = res.unwrap();
         assert_eq!((c.info.slot, c.info.flags, c.info.attempts), (1, bootinfo::FLAG_TRIAL, 1));
-        assert_eq!(select::backstop_count(c.backstop, 9), 1);
+        assert_eq!(Backstop::decode(c.backstop, 9).trial, 1);
         // two jumps whose bits never burned: the backstop says 3, the trial is over, kernel_a boots
-        let store = select::backstop_next(select::backstop_next(c.backstop, 9, true, false), 9, true, false);
-        let (res, _) = run(&mut v3(&a, &b, Some(r)), store);
+        let store = select::backstop_next(select::backstop_next(c.backstop, 9, 1, true), 9, 1, true);
+        let (res, t) = run(&mut v3(&a, &b, Some(r)), store);
         let c = res.unwrap();
         assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (0, 1, Reason::Attempts as u8));
         assert_eq!(c.info.flags, bootinfo::FLAG_FALLBACK);
-        // the count survives the fallback boot: the next boot still sees the trial exhausted (review-615 M1)
-        assert_eq!(c.backstop, store);
+        assert!(t.contains("backstop: trial 3 jumps 0 0\n"), "{t}");
+        // the trial count survives the fallback boot: the next boot still sees the trial exhausted (review-615 M1)
+        assert_eq!(Backstop::decode(c.backstop, 9), Backstop { trial: 3, jumps: [1, 0] });
         let (res, _) = run(&mut v3(&a, &b, Some(r)), c.backstop);
         assert_eq!(res.unwrap().info.slot, 0);
+    }
+
+    #[test]
+    fn three_unconfirmed_jumps_fall_to_the_other_slot() {
+        // review-615b C3: no kernel confirms the boot, so every warm reset counts
+        let a = kernel(1);
+        let b = kernel(2);
+        let r = rec(0, [(State::Good, sha8_of(&a)), (State::Good, sha8_of(&b))], 0);
+        let mut store = 0;
+        let mut slots = Vec::new();
+        for _ in 0..8 {
+            let c = run(&mut v3(&a, &b, Some(r)), store).0.unwrap();
+            slots.push((c.info.slot, c.info.flags, c.info.skipped_slot, c.info.skip_reason));
+            store = c.backstop;
+        }
+        let (fb, un, safe) = (bootinfo::FLAG_FALLBACK, Reason::Unconfirmed as u8, bootinfo::FLAG_SAFE);
+        let normal = (0, 0, bootinfo::SKIPPED_NONE, 0);
+        let fell = (1, fb, 0, un);
+        let both = (0, safe, bootinfo::SKIPPED_NONE, 0);
+        assert_eq!(slots, [normal, normal, normal, fell, fell, fell, both, both]);
+        // the kernel's confirm gives the slots their jumps back
+        let c = run(&mut v3(&a, &b, Some(r)), select::BACKSTOP_CONFIRMED).0.unwrap();
+        assert_eq!((c.info.slot, c.info.flags), (0, 0));
+        // a dev write (no bootstate) loops the same way: UNKNOWN jumps count too
+        let mut store = 0;
+        for _ in 0..3 {
+            store = run(&mut v3(&a, &b, None), store).0.unwrap().backstop;
+        }
+        let c = run(&mut v3(&a, &b, None), store).0.unwrap();
+        assert_eq!((c.info.slot, c.info.flags), (1, fb | bootinfo::FLAG_UNKNOWN));
+    }
+
+    #[test]
+    fn a_flash_read_error_is_never_reported_as_corruption() {
+        // review-615b M2. A transient error in the claim walk is retried: kernel_a boots.
+        let a = kernel(1);
+        let b = kernel(2);
+        let r = rec(0, [(State::Good, sha8_of(&a)), (State::Good, sha8_of(&b))], 0);
+        let mut f = FlakyFlash { inner: v3(&a, &b, Some(r)), bad: (0x1_0000, 0x1_0018), fails: 2 };
+        let c = run(&mut f, 0).0.unwrap();
+        assert_eq!((c.info.slot, c.info.skipped_slot), (0, bootinfo::SKIPPED_NONE));
+        // a read error in the image body: FLASH, not HEADER (the kernel does not mark FLASH BAD)
+        let mut f = FlakyFlash { inner: v3(&a, &b, Some(r)), bad: (0x1_0028, 0x1_002C), fails: 100 };
+        let (res, t) = run(&mut f, 0);
+        let c = res.unwrap();
+        assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (1, 0, Reason::Flash as u8));
+        assert!(t.contains("load kernel_a: FAIL flash read"), "{t}");
+        // a claim walk that keeps failing, then a good verify: FLASH, not SHA
+        let mut f = FlakyFlash { inner: v3(&a, &b, Some(r)), bad: (0x1_0000, 0x1_0018), fails: 3 };
+        let (res, t) = run(&mut f, 0);
+        let c = res.unwrap();
+        assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (1, 0, Reason::Flash as u8));
+        assert!(t.contains("slot 0 GOOD claim flash read failed"), "{t}");
+    }
+
+    #[test]
+    fn a_failed_bootstate_sector_read_keeps_the_other_record() {
+        // review-615b M2: the record is in sector B; reading sector A fails once
+        let a = kernel(1);
+        let b = kernel(2);
+        let r = rec(1, [(State::Good, sha8_of(&a)), (State::Good, sha8_of(&b))], 0);
+        let t = layout::table_bytes();
+        let bs = r.to_bytes();
+        let inner = VecFlash::sparse(0x43_0000, &[(0x8000, &t), (0xA000, &bs), (0x1_0000, &a), (0x21_0000, &b)]);
+        let mut f = FlakyFlash { inner, bad: (0x9000, 0x9048), fails: 1 };
+        let (res, txt) = run(&mut f, 0);
+        let c = res.unwrap();
+        assert_eq!((c.info.slot, c.info.bootstate_seq, c.info.flags), (1, 9, 0), "{txt}");
+        assert!(txt.contains("bootstate: sector read failed, as erased: A"), "{txt}");
+        assert!(txt.contains("bootstate: seq 9 (B)"), "{txt}");
+    }
+
+    #[test]
+    fn a_table_with_one_slot_boots_it_and_reports_nothing_about_the_other() {
+        // review-615b L1: no ota_1 partition, but the record still calls slot 1 a TRIAL that ran out
+        let a = kernel(1);
+        let mut t = Vec::new();
+        t.extend(entry_bytes(0, 0x10, 0x1_0000, 0x20_0000, "kernel_a"));
+        t.resize(partition::TABLE_LEN, 0xFF);
+        let mut f = VecFlash::sparse(0x30_0000, &[(0x8000, &t), (0x1_0000, &a)]);
+        let c = run(&mut f, 0).0.unwrap();
+        assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (0, bootinfo::SKIPPED_NONE, 0));
+        let bad = build_image(0x4200_0020, &[(0x4200_0020, vec![1u8; 64])], true);
+        let mut f = VecFlash::sparse(0x30_0000, &[(0x8000, &t), (0x1_0000, &bad)]);
+        assert_eq!(run(&mut f, 0).0.err(), Some(NoBoot::AllFailed([Some(Reason::Segment), None])));
     }
 
     #[test]

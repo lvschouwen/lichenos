@@ -15,10 +15,12 @@ boot-core = { path = "../boot-core" }
 [features]
 # Bench aid: print every ROM flash read (pack.sh --trace).
 trace = []
-# Bench aids, never for flash: hand the kernel no RWDT (kernels that do not feed it yet), the RWDT timeout test, the
-# download-mode reset test.
-no-handover = []
+# Hand the kernel a 10 s RWDT at the jump (pack.sh --handover). Off by default, so the RWDT is switched off at the
+# jump, until the kernel feeds it (#659 phase 2 makes it the default; review-615b C2).
+handover = []
+# Bench aids, load-ram only: the RWDT timeout test (it writes the LP_STORE13 marker first), the download-mode reset test.
 wdttest = []
 dltest = []
-# No bootable slot: reset into ROM download mode instead of parking (once --dltest has passed on the bench).
+# No bootable slot: reset into ROM download mode instead of parking. On in the slice build (pack.sh --slice; the
+# dltest bench proved the register, review-615b C1).
 download-on-fail = []

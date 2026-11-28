@@ -49,13 +49,14 @@ impl State {
     }
 }
 
-/// Why a slot was skipped (BootInfo) or marked BAD (bootstate `bad_reason`). 0 = none.
+/// Why a slot was skipped (BootInfo `skip_reason`) or marked BAD (bootstate `bad_reason`). 0 = none. Only the
+/// reasons `marks_bad` accepts are ever stored; the others are skip reasons only and `Record::parse` refuses them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     None = 0,
     /// The image's SHA-256 or checksum did not match.
     Sha = 1,
-    /// The header or a segment header is malformed, the chip id is wrong, or the flash read failed.
+    /// The header or a segment header is malformed, or the chip id is wrong.
     Header = 2,
     /// A segment this stage cannot load (flash-mapped, outside the window, forbidden).
     Segment = 3,
@@ -63,6 +64,11 @@ pub enum Reason {
     Erased = 4,
     /// Runtime failure: the trial's attempts ran out without a GOOD mark.
     Attempts = 5,
+    /// A flash read failed while the slot was read (review-615b M2). Says nothing about the image: never stored.
+    Flash = 6,
+    /// A GOOD or UNKNOWN slot was jumped to `MAX_ATTEMPTS` times without the kernel confirming a boot (the LP_STORE
+    /// backstop, review-615b C3). The other slot boots instead; never stored, the slot is not rolled back.
+    Unconfirmed = 7,
 }
 
 impl Reason {
@@ -74,8 +80,22 @@ impl Reason {
             3 => Reason::Segment,
             4 => Reason::Erased,
             5 => Reason::Attempts,
+            6 => Reason::Flash,
+            7 => Reason::Unconfirmed,
             _ => return None,
         })
+    }
+
+    /// Whether the kernel marks `skipped_slot` BAD for this skip reason (the one rule, so the kernel does not hand-roll
+    /// it): the image is corrupt (SHA, HEADER, SEGMENT, ERASED) or its trial ran out (ATTEMPTS). Not on NONE, FLASH (a
+    /// read error says nothing about the image) or UNCONFIRMED (a GOOD slot is never rolled back automatically).
+    pub fn marks_bad(self) -> bool {
+        matches!(self, Reason::Sha | Reason::Header | Reason::Segment | Reason::Erased | Reason::Attempts)
+    }
+
+    /// A valid stored `bad_reason`: NONE or a reason that marks BAD.
+    fn storable(self) -> bool {
+        self == Reason::None || self.marks_bad()
     }
 }
 
@@ -126,7 +146,8 @@ impl Record {
             let o = 12 + i * 12;
             let mut sha8 = [0u8; 8];
             sha8.copy_from_slice(&b[o + 4..o + 12]);
-            Some(SlotRecord { state: State::from_u8(b[o])?, bad_reason: Reason::from_u8(b[o + 1])?, sha8 })
+            let bad_reason = Reason::from_u8(b[o + 1]).filter(|r| r.storable())?;
+            Some(SlotRecord { state: State::from_u8(b[o])?, bad_reason, sha8 })
         };
         let attempts = b[BITMAP_OFF..].iter().map(|x| x.count_zeros()).sum();
         Some(Record { seq: w(4), preferred: b[8], slots: [slot(0)?, slot(1)?], attempts })
@@ -207,7 +228,8 @@ pub(crate) mod tests {
         }
         assert_eq!(Record::parse(&[0xFF; RECORD_LEN]), None, "erased");
         // a correct CRC over meaningless fields is still refused
-        for (i, v) in [(12usize, 4u8), (13, 6), (8, 2), (9, 2)] {
+        // FLASH and UNCONFIRMED are skip reasons only, never a stored bad_reason (review-615b M2, C3)
+        for (i, v) in [(12usize, 4u8), (13, 6), (13, 7), (13, 8), (25, 6), (8, 2), (9, 2)] {
             let mut b = good;
             b[i] = v;
             let c = crc32_le(u32::MAX, &b[..CRC_END]);
@@ -233,6 +255,28 @@ pub(crate) mod tests {
         assert_eq!(pick(&old, &new).map(|(r, s)| (r.seq, s)), Some((1, 1)));
         assert_eq!(pick(&new, &old).map(|(r, s)| (r.seq, s)), Some((1, 0)));
         assert!(seq_newer(0, u32::MAX) && !seq_newer(u32::MAX, 0) && !seq_newer(5, 5));
+    }
+
+    #[test]
+    fn only_corruption_and_attempts_mark_bad() {
+        use Reason::*;
+        for (r, bad) in [
+            (None, false),
+            (Sha, true),
+            (Header, true),
+            (Segment, true),
+            (Erased, true),
+            (Attempts, true),
+            (Flash, false),
+        ] {
+            assert_eq!(r.marks_bad(), bad, "{r:?}");
+            assert_eq!(Reason::from_u8(r as u8), Some(r));
+        }
+        assert!(!Unconfirmed.marks_bad());
+        assert_eq!((Flash as u8, Unconfirmed as u8, Reason::from_u8(8)), (6, 7, Option::None));
+        let mut b = rec(1, 0, State::Bad, State::Empty);
+        b.slots[0].bad_reason = Attempts;
+        assert_eq!(Record::parse(&b.to_bytes()), Some(b), "a stored ATTEMPTS still parses");
     }
 
     proptest! {
