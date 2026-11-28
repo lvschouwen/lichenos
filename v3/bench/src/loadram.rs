@@ -7,8 +7,21 @@
 //! sha256 check, then the fixed helper loads and runs them.
 //!
 //! `tools/v3-load-ram.sh` stays the agents' guarded entry point until a reviewed Rust equivalent replaces it.
+//!
+//! `--send <word>` (#674): diag console commands for the RAM-loaded kernel, written by the flash-host helper once the
+//! kernel is up, one after the other's reply, each with its own reply timeout (`remote/capture.py`, `Sender`). The
+//! words are checked here and again by the helper ([`crate::remote::send_words_ok`]); nothing else reaches the
+//! UART, and nothing touches flash, so the #614 RAM-only carve-out holds. The replies are parsed with the diag
+//! console's own parser ([`crate::diag::parse_reply`]): an `err`, a `no_reply` or a word never sent fails the run.
+//!
+//! The reply grammar is strict (review-660b L2): a reply is the record lines tagged with the command just sent,
+//! closed by `ok` or `err reason=<x>`; interleaved log lines are ignored. The console drops a request silently when
+//! its ring is nearly full (review-660b L4), so the helper waits for each reply, retries a silent command once, then
+//! records `no_reply` and goes on; a late reply of another command never pairs with the one awaited.
+use crate::diag::{self, Reply};
 use crate::error::{bench, io, refused, Result};
 use crate::image;
+use crate::json::Json;
 use crate::ops::{self, Judge, RunResult, CAPTURE_PY};
 use crate::remote::{Capture, CaptureMode, Remote, RemoteFile};
 use crate::transport::Transport;
@@ -96,11 +109,128 @@ pub struct LoadRamOpts {
     pub secs: u32,
     pub follow: bool,
     pub judge: Judge,
+    /// Diag console words to send once the kernel is up (#674), and each one's reply timeout in seconds.
+    pub send: Vec<String>,
+    pub reply_secs: u32,
 }
 
-/// Upload the checked image and run it. `bin` must come from [`prepare`].
-pub fn load_ram(t: &mut dyn Transport, port: &str, bin: &[u8], o: &LoadRamOpts) -> Result<RunResult> {
+/// One sent word and what came back: `ok`, `err` (the console refused it), `no_reply` (silent twice), or `not sent`
+/// (the kernel never came up far enough, or the run ended first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendReply {
+    pub word: String,
+    pub status: String,
+    pub reply: Option<Reply>,
+}
+
+impl SendReply {
+    pub fn ok(&self) -> bool {
+        self.status == "ok" && self.reply.as_ref().is_some_and(|r| r.err.is_none())
+    }
+}
+
+/// The record tags of a command's own reply (v3/kcore/src/console.rs).
+pub fn reply_tags(word: &str) -> &'static [&'static str] {
+    match word.split(' ').next().unwrap_or("") {
+        "mem" => &["mem", "pool", "memproc"],
+        "ps" => &["ps", "proc"],
+        "faults" => &["faults", "fault"],
+        "ver" => &["ver"],
+        "boot" => &["boot"],
+        "up" => &["up"],
+        "clk" => &["clk"],
+        "ipc" => &["ipc"],
+        "wdt" => &["wdt"],
+        "run" => &["run"],
+        "kill" => &["kill"],
+        "help" => &["help"],
+        _ => &[],
+    }
+}
+
+/// The reply to `word` out of `lines` by the strict grammar: its own tagged record lines, closed by `ok` (only after
+/// at least one of them) or `err reason=<x>`; any other line is log output and ignored.
+pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
+    let own = reply_tags(word);
+    let mut mine: Vec<&str> = Vec::new();
+    for &l in lines {
+        let terminator = l == "ok" || l.starts_with("err reason=");
+        if !terminator {
+            let tag = l.split_once(' ').filter(|(_, rest)| rest.contains('=')).map(|(t, _)| t);
+            if tag.is_some_and(|t| own.contains(&t)) {
+                mine.push(l);
+            }
+            continue;
+        }
+        if l == "ok" && mine.is_empty() {
+            continue;
+        }
+        mine.push(l);
+        return diag::parse_reply(&mine.join("\n")).ok();
+    }
+    None
+}
+
+/// The exchanges in a capture log. Between the helper's `--- send <word>` and `--- reply <word> <status>` markers,
+/// only its `--- got <line>` lines (the reply as it accepted it) are read, and they are checked again by
+/// [`pick_reply`]; the UART text around them is log output. A word without its markers is `not sent`.
+pub fn send_replies(log: &str, words: &[String]) -> Vec<SendReply> {
+    let mut found: Vec<SendReply> = Vec::new();
+    let mut open: Option<(String, Vec<&str>)> = None;
+    for line in log.lines().map(|l| l.trim_end_matches('\r')) {
+        if let Some(w) = line.strip_prefix("--- send ") {
+            open = Some((w.to_string(), Vec::new()));
+        } else if let Some(rest) = line.strip_prefix("--- reply ") {
+            let Some((word, got)) = open.take() else { continue };
+            let status = rest.strip_prefix(word.as_str()).map_or("garbled", |s| s.trim()).to_string();
+            let reply = (status == "ok" || status == "err").then(|| pick_reply(&word, &got)).flatten();
+            found.push(SendReply { word, status, reply });
+        } else if let (Some(g), Some((_, got))) = (line.strip_prefix("--- got "), open.as_mut()) {
+            got.push(g);
+        }
+    }
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| match found.get(i).filter(|f| &f.word == w) {
+            Some(f) => f.clone(),
+            None => SendReply { word: w.clone(), status: "not sent".into(), reply: None },
+        })
+        .collect()
+}
+
+/// The problems the sends add to the run's verdict.
+pub fn send_problems(replies: &[SendReply]) -> Vec<String> {
+    replies
+        .iter()
+        .filter(|r| !r.ok())
+        .map(|r| match (&r.status[..], &r.reply) {
+            ("ok", None) | ("err", None) => format!("send {}: the reply does not parse", r.word),
+            (_, Some(Reply { err: Some(e), .. })) => format!("send {}: err {e}", r.word),
+            (s, _) => format!("send {}: {s}", r.word),
+        })
+        .collect()
+}
+
+/// `{"sends": [{"command", "status", "reply": <diag reply JSON> | null}]}`.
+pub fn sends_json(replies: &[SendReply]) -> Json {
+    let items = replies
+        .iter()
+        .map(|r| {
+            Json::obj(vec![
+                ("command", Json::str(&r.word)),
+                ("status", Json::str(&r.status)),
+                ("reply", r.reply.as_ref().map_or(Json::Null, |rep| diag::reply_json(&r.word, rep))),
+            ])
+        })
+        .collect();
+    Json::obj(vec![("sends", Json::Arr(items))])
+}
+
+/// Upload the checked image and run it, with its sends. `bin` must come from [`prepare`].
+pub fn load_ram(t: &mut dyn Transport, port: &str, bin: &[u8], o: &LoadRamOpts) -> Result<(RunResult, Vec<SendReply>)> {
     gate(bin)?; // again: the caller may not have used prepare()
+    crate::remote::send_words_ok(&o.send).map_err(crate::error::BenchError::Usage)?;
     ops::upload_checked(t, bin, RemoteFile::Image)?;
     t.put_helper(CAPTURE_PY.as_bytes())?;
     let cap = Capture {
@@ -112,8 +242,15 @@ pub fn load_ram(t: &mut dyn Transport, port: &str, bin: &[u8], o: &LoadRamOpts) 
         console_baud: 115200,
         follow: o.follow,
         ready_secs: 0,
+        send: o.send.clone(),
+        reply_secs: o.reply_secs,
     };
-    ops::judge(t.run(&Remote::Capture(cap))?, &Judge { follow: o.follow, ..o.judge.clone() }, None)
+    // the helper ends the run after the last reply: no END is expected then
+    let follow = o.follow || !o.send.is_empty();
+    let mut r = ops::judge(t.run(&Remote::Capture(cap))?, &Judge { follow, ..o.judge.clone() }, None)?;
+    let replies = send_replies(&r.log, &o.send);
+    r.problems.extend(send_problems(&replies));
+    Ok((r, replies))
 }
 
 pub fn read_input(p: &Path) -> Result<Vec<u8>> {
@@ -130,7 +267,90 @@ mod tests {
     const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
 
     fn opts() -> LoadRamOpts {
-        LoadRamOpts { secs: 20, follow: false, judge: Judge::default() }
+        LoadRamOpts { secs: 20, follow: false, judge: Judge::default(), send: Vec::new(), reply_secs: 3 }
+    }
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// What the helper prints for a console session (#660's reply grammar, the helper's markers).
+    const SESSION: &str = "lichen-v3 abc platform esp32p4\nkernel ready\n\n--- send ver\nver\nI (9) app: tick n=1\n\
+ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build=abc\n\n--- got ok\n\n--- reply ver ok\n\
+\n--- send boot\nboot slot=1 reset=poweron count=3\nok\n\n--- got boot slot=1 reset=poweron count=3\n\n--- got ok\n\
+\n--- reply boot ok\n";
+
+    #[test]
+    fn sends_are_passed_on_and_their_replies_judged() {
+        let mut b = FakeBadge::new(&badge_table());
+        b.capture_output = SESSION.as_bytes().to_vec();
+        let img = binimg(0x4FF10000, &[(0x4FF10000, 0x100)]);
+        let o = LoadRamOpts { follow: true, send: words(&["ver", "boot"]), ..opts() };
+        let (r, replies) = load_ram(&mut b, P, &img, &o).unwrap();
+        assert!(r.pass(), "{:?}", r.problems);
+        assert!(b.log.last().unwrap().ends_with(" send 3 ver boot"), "{}", b.log.last().unwrap());
+        assert!(replies.iter().all(SendReply::ok), "{replies:?}");
+        let ver = replies[0].reply.as_ref().unwrap();
+        assert_eq!(ver.find("ver").find(|r| r.get("kernel").is_some()).unwrap().get("stage"), Some("9be7"));
+        let j = sends_json(&replies).render();
+        assert!(j.contains("\"command\": \"boot\"") && j.contains("\"count\": \"3\""), "{j}");
+        assert!(!b.wrote(), "RAM only");
+    }
+
+    #[test]
+    fn an_err_a_timeout_or_a_word_never_sent_fails_the_run() {
+        let log = "lichen-v3 a platform p\nkernel ready\n--- send wdt\nerr reason=unknown_command\n\
+--- got err reason=unknown_command\n--- reply wdt err\n--- send up\n--- resend up\n--- reply up no_reply\n";
+        let replies = send_replies(log, &words(&["wdt", "up", "help"]));
+        let st: Vec<&str> = replies.iter().map(|r| r.status.as_str()).collect();
+        assert_eq!(st, ["err", "no_reply", "not sent"]);
+        assert_eq!(
+            send_problems(&replies),
+            ["send wdt: err unknown_command", "send up: no_reply", "send help: not sent"]
+        );
+        let mut b = FakeBadge::new(&badge_table());
+        b.capture_output = log.as_bytes().to_vec();
+        let img = binimg(0x4FF10000, &[(0x4FF10000, 0x100)]);
+        let o = LoadRamOpts { follow: true, send: words(&["wdt", "up", "help"]), ..opts() };
+        assert!(!load_ram(&mut b, P, &img, &o).unwrap().0.pass());
+    }
+
+    /// review-660b L2: the strict grammar, with log noise (and another command's late reply) between the lines.
+    #[test]
+    fn a_reply_is_only_its_own_tagged_lines_and_terminator() {
+        let lines = [
+            "I (12) app: tick n=3",
+            "ver kernel=late stage=x build=y", // another command's late reply
+            "heartbeat beat=7",
+            "mem pools=1 procs=1",
+            "sched: idle 98%",
+            "pool name=dma_a total=61440 used=4096 peak=8192",
+            "proc pid=3 name=noise state=run cycles=1", // a ps record: not mem's
+            "memproc pid=1 name=init used=512",
+            "ok",
+        ];
+        let r = pick_reply("mem", &lines).unwrap();
+        let tags: Vec<&str> = r.records.iter().map(|x| x.tag.as_str()).collect();
+        assert_eq!(tags, ["mem", "pool", "memproc"]);
+        assert_eq!(pick_reply("ver", &["noise x=1", "ok"]), None, "an ok without its tagged line is not ver's");
+        assert_eq!(pick_reply("ver", &["ok", "ver kernel=a stage=b build=c", "ok"]).unwrap().records.len(), 1);
+        let e = pick_reply("wdt", &["log a=b", "err reason=unknown_command"]).unwrap();
+        assert_eq!(e.err.as_deref(), Some("unknown_command"));
+        // the log's own UART text is never read: only the helper's accepted lines
+        let log = "--- send up\nup ms=999\nok\n--- got up ms=1234\n--- got ok\n--- reply up ok\n";
+        let got = send_replies(log, &words(&["up"]));
+        assert_eq!(got[0].reply.as_ref().unwrap().records[0].get("ms"), Some("1234"));
+    }
+
+    #[test]
+    fn bad_send_words_never_reach_the_flash_host() {
+        let img = binimg(0x4FF10000, &[(0x4FF10000, 0x100)]);
+        for bad in [words(&["ver;reboot"]), words(&["VER"]), vec!["a".repeat(33)], vec!["ver".to_string(); 17]] {
+            let mut b = FakeBadge::new(&badge_table());
+            let o = LoadRamOpts { follow: true, send: bad.clone(), ..opts() };
+            assert!(matches!(load_ram(&mut b, P, &img, &o), Err(crate::error::BenchError::Usage(_))), "{bad:?}");
+            assert!(b.ops.is_empty(), "{bad:?}: nothing reached the flash host");
+        }
     }
 
     #[test]
@@ -155,7 +375,7 @@ mod tests {
         let mut b = FakeBadge::new(&badge_table());
         b.capture_output = include_bytes!("../../tools/fixtures/perflab-smoke.log").to_vec();
         let img = binimg(0x4FF10000, &[(0x4FF10000, 0x100)]);
-        let r = load_ram(&mut b, P, &img, &opts()).unwrap();
+        let (r, _) = load_ram(&mut b, P, &img, &opts()).unwrap();
         assert!(!b.wrote());
         assert_eq!(b.files[&RemoteFile::Image], img);
         assert!(b.log.last().unwrap().contains("capture.py load-ram"));
@@ -167,11 +387,11 @@ mod tests {
         let mut b = FakeBadge::new(&badge_table());
         b.capture_output = b"CHECK x PASS\nEND ok\n".to_vec();
         let img = binimg(0x4FF10000, &[(0x4FF10000, 0x10)]);
-        assert!(load_ram(&mut b, P, &img, &opts()).unwrap().pass());
+        assert!(load_ram(&mut b, P, &img, &opts()).unwrap().0.pass());
         let need = LoadRamOpts { judge: Judge { need_banner: true, ..Judge::default() }, ..opts() };
-        assert!(!load_ram(&mut b, P, &img, &need).unwrap().pass());
+        assert!(!load_ram(&mut b, P, &img, &need).unwrap().0.pass());
         b.capture_output = b"CHECK x PASS\n".to_vec();
-        assert!(!load_ram(&mut b, P, &img, &opts()).unwrap().pass());
-        assert!(load_ram(&mut b, P, &img, &LoadRamOpts { follow: true, ..opts() }).unwrap().pass());
+        assert!(!load_ram(&mut b, P, &img, &opts()).unwrap().0.pass());
+        assert!(load_ram(&mut b, P, &img, &LoadRamOpts { follow: true, ..opts() }).unwrap().0.pass());
     }
 }

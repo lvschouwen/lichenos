@@ -158,6 +158,30 @@ pub struct Capture {
     pub follow: bool,
     /// Prod mode (#659): a prod kernel never prints END. 0 = end at END; N = end N seconds after `kernel ready`.
     pub ready_secs: u32,
+    /// Diag console words to send once the kernel is up, one after the other's reply (#674; [`send_words_ok`]).
+    pub send: Vec<String>,
+    /// How long each sent word may wait for its reply (1..=60 s; unused without `send`).
+    pub reply_secs: u32,
+}
+
+/// The most send words one run takes (#674).
+pub const SEND_MAX: usize = 16;
+
+/// A send word (#674): 1..=32 of `[a-z0-9 ]`. With CR LF these are the only bytes lichen-bench ever has written to
+/// the badge's UART; the console's own grammar (v3/kcore/src/console.rs) decides what they mean.
+pub fn send_word_ok(w: &str) -> bool {
+    (1..=32).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ')
+}
+
+/// At most [`SEND_MAX`] words, each [`send_word_ok`], or why not.
+pub fn send_words_ok(words: &[String]) -> std::result::Result<(), String> {
+    if words.len() > SEND_MAX {
+        return Err(format!("at most {SEND_MAX} --send words, not {}", words.len()));
+    }
+    match words.iter().find(|w| !send_word_ok(w)) {
+        Some(w) => Err(format!("--send {w:?}: a word is 1..32 of [a-z0-9 ]")),
+        None => Ok(()),
+    }
 }
 
 /// The serial log the owner follows on the flash host (`tail -f`); the logger writes it, lichen-bench appends
@@ -235,7 +259,7 @@ impl Remote {
 
 /// The remote limit of a capture: its own run, the prod settle after `kernel ready`, and the download-mode part.
 pub fn capture_secs(c: &Capture) -> u32 {
-    c.secs + c.ready_secs + 90
+    c.secs + c.ready_secs + 90 + c.send.len() as u32 * c.reply_secs
 }
 
 /// The remote shell text for `cmd`, or why it is refused. The job token `$J` is set by the transport.
@@ -292,6 +316,17 @@ timeout -k 10 {} {VENV}/esptool {} </dev/null >\"$O\" 2>&1; rc=$?; cat \"$O\" 2>
             if c.mode == CaptureMode::LoadRam {
                 s.push(' ');
                 s.push_str(&RemoteFile::Image.path());
+            }
+            if !c.send.is_empty() {
+                send_words_ok(&c.send)?;
+                if !(1..=60).contains(&c.reply_secs) {
+                    return Err(format!("reply time out of range: {} s", c.reply_secs));
+                }
+                s.push_str(&format!(" send {}", c.reply_secs));
+                for w in &c.send {
+                    s.push(' ');
+                    s.push_str(&shell_quote(w));
+                }
             }
             s
         }
@@ -574,6 +609,8 @@ mod tests {
             console_baud: 115200,
             follow: false,
             ready_secs: 0,
+            send: Vec::new(),
+            reply_secs: 0,
         };
         assert!(render(&Remote::Capture(c)).is_err());
     }
@@ -620,13 +657,31 @@ mod tests {
             console_baud: 115200,
             follow: true,
             ready_secs: 0,
+            send: Vec::new(),
+            reply_secs: 0,
         };
         let s = render(&Remote::Capture(c.clone())).unwrap();
         assert!(
             s.ends_with(&format!("capture.py load-ram {P} 20 10 460800 115200 1 0 \"$HOME\"/badge/v3/load-ram.bin")),
             "{s}"
         );
-        let bad = Capture { boot_secs: 30, ..c };
+        let bad = Capture { boot_secs: 30, ..c.clone() };
         assert!(render(&Remote::Capture(bad)).is_err());
+        // #674: the send words ride at the end, quoted, after their reply time
+        let send = Capture { send: vec!["ver".into(), "run heartbeat".into()], reply_secs: 3, ..c.clone() };
+        let s = render(&Remote::Capture(send.clone())).unwrap();
+        assert!(s.ends_with("load-ram.bin send 3 ver 'run heartbeat'"), "{s}");
+        assert_eq!(capture_secs(&send), capture_secs(&c) + 6);
+        for words in [
+            vec!["ver;reboot".to_string()],
+            vec!["Ver".into()],
+            vec!["a".repeat(33)],
+            vec![String::new()],
+            vec!["ver".to_string(); 17],
+        ] {
+            assert!(render(&Remote::Capture(Capture { send: words.clone(), ..send.clone() })).is_err(), "{words:?}");
+        }
+        assert!(render(&Remote::Capture(Capture { reply_secs: 0, ..send.clone() })).is_err());
+        assert!(render(&Remote::Capture(Capture { reply_secs: 61, ..send })).is_err());
     }
 }

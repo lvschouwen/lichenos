@@ -288,6 +288,8 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
         console_baud: o.console_baud,
         follow: o.follow,
         ready_secs: o.prod_settle.unwrap_or(0),
+        send: Vec::new(),
+        reply_secs: 0,
     };
     let j = Judge { required: o.required.clone(), follow: o.follow, need_banner: true, prod: o.prod_settle.is_some() };
     let had_write = written.is_some();
@@ -661,12 +663,15 @@ mod tests {
         let home = crate::lock::tests::tmpdir("contract");
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/remote");
         let check = format!(
-            "import sys; sys.path.insert(0, {dir:?}); import capture; a = capture.parse_args(sys.argv[1:]); \
-             print(a); sys.exit(0 if a else 1)"
+            "import sys; sys.path.insert(0, {dir:?}); import capture; sp = capture.split_send(sys.argv[1:]); \
+             a = sp and capture.parse_args(sp[0]); print(a, sp); sys.exit(0 if a else 1)"
         );
-        for (mode, follow, ready) in
-            [(CaptureMode::Reset, false, 0), (CaptureMode::LoadRam, true, 0), (CaptureMode::Reset, false, 10)]
-        {
+        for (mode, follow, ready, send) in [
+            (CaptureMode::Reset, false, 0, vec![]),
+            (CaptureMode::LoadRam, true, 0, vec![]),
+            (CaptureMode::Reset, false, 10, vec![]),
+            (CaptureMode::LoadRam, true, 0, vec!["ver".to_string(), "run heartbeat".into()]),
+        ] {
             let c = Capture {
                 port: P.into(),
                 mode,
@@ -676,6 +681,8 @@ mod tests {
                 console_baud: 115200,
                 follow,
                 ready_secs: ready,
+                reply_secs: if send.is_empty() { 0 } else { 3 },
+                send,
             };
             let s = crate::remote::render(&Remote::Capture(c)).unwrap();
             let args = s.split("capture.py ").nth(1).unwrap();

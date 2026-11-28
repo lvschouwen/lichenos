@@ -137,6 +137,9 @@ fn def_load_ram() -> Command {
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).help("ignore END, run to the timeout"))
                 .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
                 .arg(Arg::new("require-banner").long("require-banner").action(ArgAction::SetTrue).help("a missing 'lichen-v3 ' banner fails the run"))
+                .arg(Arg::new("send").long("send").action(ArgAction::Append).help("diag console command to send once the kernel is up (#674): [a-z0-9 ]{1,32}, repeatable up to 16, each after the reply to the one before (a silent one is sent once more, then no_reply); the run ends after the last reply"))
+                .arg(Arg::new("reply-timeout").long("reply-timeout").value_parser(value_parser!(u32).range(1..=60)).default_value("3").help("seconds each --send waits for its reply"))
+                .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)).help("save the --send replies as JSON"))
                 .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
                 .arg(hold_arg())
 }
@@ -398,6 +401,7 @@ mod tests {
         std::fs::write(&mp, "slot ota_0 k.bin\n").unwrap();
         let (k, r, m) = (kp.display().to_string(), rp.display().to_string(), mp.display().to_string());
         let v: Vec<Vec<&str>> = vec![
+            vec!["load-ram", P, &r, "--follow", "--send", "ver", "--send", "boot"],
             vec!["write-region", P, "0x20000", &k],
             vec!["read-region", P, "0x8000", "0x1000", "/dev/null"],
             vec!["run", P, &k, "--slot", "ota_0", "--recover", &k],
@@ -476,6 +480,20 @@ mod tests {
             );
         }
         assert!(!d.join("logs").exists(), "nothing taken");
+    }
+
+    #[test]
+    fn a_bad_send_word_is_a_usage_error_before_the_lock() {
+        let d = crate::lock::tests::tmpdir("cli-send");
+        let rp = d.join("ram.bin");
+        std::fs::write(&rp, crate::image::tests::binimg(0x4FF10000, &[(0x4FF10000, 0x10)])).unwrap();
+        let r = rp.display().to_string();
+        let env = Env { port: Some(P.into()), host: Some("flash-host".into()), lock_dir: d.join("logs") };
+        for bad in ["ver;reboot", "VER", "x\ny"] {
+            let a = ["load-ram", P, &r, "--follow", "--send", bad];
+            assert!(matches!(dispatch(&args(&a), &env), Err(BenchError::Usage(_))), "{bad:?}");
+        }
+        assert!(!d.join("logs").exists(), "refused before the lock");
     }
 
     #[test]

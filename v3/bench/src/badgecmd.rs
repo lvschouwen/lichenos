@@ -232,17 +232,28 @@ pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
             need_banner: m.get_flag("require-banner"),
             prod: false,
         },
+        send: m.get_many::<String>("send").into_iter().flatten().cloned().collect(),
+        reply_secs: *m.get_one::<u32>("reply-timeout").expect("default"),
     };
+    crate::remote::send_words_ok(&o.send).map_err(BenchError::Usage)?; // before the lock and the badge
     let mut b = badge(m, env)?;
-    let summary = format!("{} {} B timeout={secs}s{}", file_name(path), bin.len(), if follow { " follow" } else { "" });
+    let sends = if o.send.is_empty() { String::new() } else { format!(" send={}", o.send.join(",")) };
+    let summary =
+        format!("{} {} B timeout={secs}s{}{sends}", file_name(path), bin.len(), if follow { " follow" } else { "" });
     let port = b.port.clone();
     logged(&mut b.ssh, Via::Port, "load-ram", &summary, |t| {
-        let r = loadram::load_ram(t, &port, &bin, &o)?;
+        let (r, replies) = loadram::load_ram(t, &port, &bin, &o)?;
         if let Some(p) = m.get_one::<PathBuf>("log") {
             write_file(p, r.log.as_bytes())?;
         }
         println!("\n{}", logparse::render(&r.report, &r.problems));
         print_perf(&r.log);
+        for s in &replies {
+            println!("SEND {} {}", s.word, if s.ok() { "ok" } else { s.status.as_str() });
+        }
+        if let Some(p) = m.get_one::<PathBuf>("json") {
+            write_file(p, loadram::sends_json(&replies).render().as_bytes())?;
+        }
         Ok((
             if r.pass() { 0 } else { 1 },
             format!("{} verdict={}", if r.pass() { "PASS" } else { "FAIL" }, r.verdict()),

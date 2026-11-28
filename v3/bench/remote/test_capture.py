@@ -147,6 +147,10 @@ class MainSerial:
     def read(self, n):
         return self.chunks.pop(0) if self.chunks else b""
 
+    def write(self, b):
+        self.written = getattr(self, "written", b"") + b
+        self.chunks.append(b"ver kernel=a stage=b build=c\nok\n")
+
     def close(self):
         self.closed = True
 
@@ -157,6 +161,126 @@ class StillThere:
 
     def gone(self):
         return False
+
+
+class PortRecorder:
+    """A fake UART: replies come from a script keyed by the line written, every written byte is kept."""
+
+    def __init__(self, replies):
+        self.replies, self.written, self.pending = dict(replies), bytearray(), []
+
+    def write(self, b):
+        self.written += b
+        word = b.rstrip(b"\r\n").decode()
+        if word in self.replies and self.replies[word] is not None:
+            self.pending.append(self.replies[word])
+
+
+class SendTests(unittest.TestCase):
+    def run_sends(self, words, replies, boot=(b"lichen-v3 abc platform esp32p4\n", b"kernel ready\n")):
+        clock = Clock()
+        port = PortRecorder(replies)
+        out = bytearray()
+        s = capture.Sender(port, words, 2, out.extend, clock)
+        s.step(b"noise before the banner\n")
+        self.assertEqual(port.written, b"", "nothing before the kernel is up")
+        for c in boot:
+            s.step(c)
+        steps = 0
+        while not s.done and steps < 1000:
+            clock.t += 0.1
+            s.step(port.pending.pop(0) if port.pending else b"")
+            steps += 1
+        return port, out.decode()
+
+    def test_one_command_at_a_time_each_after_the_reply_before(self):
+        port, out = self.run_sends(["ver", "boot"], {"ver": b"ver kernel=a stage=b build=c\nok\n",
+                                                     "boot": b"boot slot=1 reset=poweron count=3\nok\n"})
+        self.assertEqual(port.written, b"ver\r\nboot\r\n")
+        self.assertEqual(out.split("\n").count("--- reply ver ok"), 1)
+        self.assertLess(out.index("--- reply ver ok"), out.index("--- send boot"), "boot only after ver's reply")
+        self.assertIn("--- reply boot ok", out)
+
+    def test_an_err_and_a_silent_command_still_move_on(self):
+        port, out = self.run_sends(["wdt", "up", "help"], {"wdt": b"err reason=unknown_command\n", "up": None,
+                                                           "help": b"help cmds=ver,boot\nok\n"})
+        self.assertEqual(port.written, b"wdt\r\nup\r\nup\r\nhelp\r\n", "one retry for the silent one")
+        for want in ("--- reply wdt err", "--- resend up", "--- reply up no_reply", "--- reply help ok"):
+            self.assertIn(want, out)
+
+    def test_log_noise_between_reply_lines_is_ignored(self):
+        port, out = self.run_sends(["ver", "up"], {
+            "ver": b"I (12) app: tick n=3\nver kernel=a stage=b build=c\nsched: idle 98%\nok\n",
+            "up": b"heartbeat beat=7\nup ms=1234\nok\n"})
+        self.assertEqual(port.written, b"ver\r\nup\r\n")
+        self.assertIn("--- got ver kernel=a stage=b build=c\n\n--- got ok\n\n--- reply ver ok", out)
+        self.assertIn("--- got up ms=1234\n\n--- got ok\n\n--- reply up ok", out)
+        self.assertNotIn("--- got heartbeat", out, "log noise is never part of a reply")
+
+    def test_a_dropped_request_is_retried_once_and_never_shifts_the_pairing(self):
+        class Dropping(PortRecorder):
+            """The console drops the first 'ver' (ring full), answers the retry, and the next command."""
+
+            def write(self, b):
+                self.written += b
+                if b == b"ver\r\n" and not getattr(self, "dropped", False):
+                    self.dropped = True
+                    return
+                self.pending.append(self.replies[b.rstrip(b"\r\n").decode()])
+
+        clock = Clock()
+        port = Dropping({"ver": b"ver kernel=a stage=b build=c\nok\n", "boot": b"boot slot=1 reset=sw count=2\nok\n"})
+        out = bytearray()
+        s = capture.Sender(port, ["ver", "boot"], 2, out.extend, clock)
+        s.step(b"kernel ready\n")
+        while not s.done:
+            clock.t += 0.1
+            s.step(port.pending.pop(0) if port.pending else b"")
+        text = out.decode()
+        self.assertEqual(port.written, b"ver\r\nver\r\nboot\r\n")
+        self.assertLess(text.index("--- reply ver ok"), text.index("--- send boot"))
+        self.assertIn("--- reply boot ok", text)
+
+    def test_a_late_reply_of_an_earlier_command_is_not_taken_for_the_next(self):
+        clock = Clock()
+        port = PortRecorder({"ver": None, "boot": None})
+        out = bytearray()
+        s = capture.Sender(port, ["ver", "boot"], 1, out.extend, clock)
+        s.step(b"kernel ready\n")
+        while s.cur == "ver":  # ver gets no reply at all: retried, then no_reply
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(s.cur, "boot")
+        s.step(b"ver kernel=a stage=b build=c\nok\n")  # the late answer to ver arrives in boot's window
+        self.assertEqual(s.cur, "boot", "a ver reply is not boot's")
+        s.step(b"err reason=busy\n")  # an untagged err right after a retried command: maybe ver's duplicate
+        self.assertEqual(s.cur, "boot")
+        s.step(b"boot slot=1 reset=sw count=2\nok\n")
+        text = out.decode()
+        self.assertTrue(s.done)
+        self.assertIn("--- reply ver no_reply", text)
+        self.assertIn("--- reply boot ok", text)
+
+    def test_a_banner_without_kernel_ready_sends_after_the_grace(self):
+        port, out = self.run_sends(["ver"], {"ver": b"ver kernel=a stage=b build=c\nok\n"},
+                                   boot=(b"lichen-v3 abc platform p\n",))
+        self.assertEqual(port.written, b"ver\r\n")
+
+    def test_only_words_and_crlf_are_ever_written(self):
+        port, _ = self.run_sends(["ver", "clk", "ipc"], {"ver": b"ok\n", "clk": b"ok\n", "ipc": b"ok\n"})
+        self.assertTrue(set(port.written) <= set(b"abcdefghijklmnopqrstuvwxyz0123456789 \r\n"))
+        with self.assertRaises(ValueError):
+            capture.Sender(PortRecorder({}), ["ver;reboot"], 2, lambda b: None).send_next()
+
+    def test_send_arguments_are_validated(self):
+        fixed = ["reset", P, "30", "10", "460800", "115200", "1", "0"]
+        self.assertEqual(capture.split_send(fixed), (fixed, (0, [])))
+        self.assertEqual(capture.split_send(fixed + ["send", "3", "ver", "run heartbeat"]),
+                         (fixed, (3, ["ver", "run heartbeat"])))
+        for bad in (["send"], ["send", "3"], ["send", "0", "ver"], ["send", "61", "ver"], ["send", "3", "Ver"],
+                    ["send", "3", "ver;x"], ["send", "3", "a" * 33], ["send", "3"] + ["ver"] * 17,
+                    ["send", "3", ""]):
+            self.assertIsNone(capture.split_send(fixed + bad), bad)
 
 
 class MainTests(unittest.TestCase):
@@ -211,6 +335,17 @@ class MainTests(unittest.TestCase):
         self.assertIn("--- capture banner_ms=", out)
         self.assertIn("--- v3 reset: start", log)
         self.assertIn("--- v3 reset: end (rc 0)", log)
+
+    def test_sends_go_out_after_kernel_ready_and_end_the_run(self):
+        rc, esp, calls, out, log = self.run_main(
+            ["load-ram", P, "20", "10", "460800", "115200", "1", "0", capture.IMAGE, "send", "2", "ver"],
+            chunks=[b"lichen-v3 abc platform esp32p4\n", b"kernel ready\n"])
+        self.assertEqual((rc, esp._port.written), (0, b"ver\r\n"))
+        self.assertIn("--- send ver", out)
+        self.assertIn("--- reply ver ok", out)
+        self.assertIn("--- reply ver ok", log, "the owner's log shows the exchange")
+        rc, *_ = self.run_main(["reset", P, "30", "10", "460800", "115200", "0", "0", "send", "2", "ver;x"])
+        self.assertEqual(rc, 2, "a bad word is a usage error before any port is opened")
 
     def test_another_chip_is_refused_with_4(self):
         rc, esp, calls, out, log = self.run_main(["reset", P, "30", "10", "460800", "115200", "0", "0"], chip="ESP32-C6")

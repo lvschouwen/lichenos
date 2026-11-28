@@ -4,6 +4,16 @@ file to ~/badge/v3/capture.py and runs it with the serial logger paused; it neve
 
     capture.py load-ram <port> <secs> <boot_secs> <baud> <console_baud> <follow 0|1> <ready_secs> <image.bin>
     capture.py reset    <port> <secs> <boot_secs> <baud> <console_baud> <follow 0|1> <ready_secs>
+    either form may end with:  send <reply_secs> <word> [<word> ...]
+
+send (#674): diag console commands for the running kernel (v3/kcore/src/console.rs). The first is written once the
+kernel printed 'kernel ready' (or SEND_GRACE_S after its 'lichen-v3 ' banner, for a kernel without that line); each
+next one only after the reply to the one before ended (its own tagged lines closed by 'ok', or 'err reason=...'); a
+command without a reply within reply_secs is sent once more, then recorded as no_reply. Every
+word matches [a-z0-9 ]{1,32}, at most 16 of them, and the only bytes ever written to the UART are a word and CR LF.
+Each exchange is framed in the output as '--- send <word>' [... '--- resend <word>'] ... then the accepted reply
+as '--- got <line>' lines and '--- reply <word> ok|err|no_reply'; the run ends
+(exit 0) after the last reply.
 
 Both connect through esptool's ROM download mode first (detect_chip, default-reset) and refuse anything that is not an
 ESP32-P4. load-ram then loads the image into SRAM and runs it (nothing is written to flash) and hard-resets at the
@@ -36,6 +46,129 @@ PORT = re.compile(r"^/dev/serial/by-id/[A-Za-z0-9_.:-]+$")
 IMAGE = os.path.expanduser("~/badge/v3/load-ram.bin")
 # a line that starts with 'kernel ready', the rule lichen-bench's parser uses too (#659's prod end of boot)
 READY = re.compile(rb"(^|[\r\n])kernel ready")
+# a diag console word (#674): the console's own grammar is narrower; this is the byte set that may reach the UART
+WORD = re.compile(r"[a-z0-9 ]{1,32}")
+MAX_WORDS = 16
+# no 'kernel ready' this long after the banner: send anyway (a kernel that does not print it)
+SEND_GRACE_S = 3.0
+
+
+def split_send(argv):
+    """(fixed args, (reply_secs, words)); (argv, (0, [])) without 'send'; None when the send part is malformed."""
+    if "send" not in argv:
+        return argv, (0, [])
+    i = argv.index("send")
+    fixed, rest = argv[:i], argv[i + 1:]
+    if len(rest) < 2 or not rest[0].isdigit() or not 1 <= int(rest[0]) <= 60:
+        return None
+    words = rest[1:]
+    if len(words) > MAX_WORDS or not all(WORD.fullmatch(w) for w in words):
+        return None
+    return fixed, (int(rest[0]), words)
+
+
+# the record tags of the console's replies (v3/kcore/src/console.rs); a command's own reply carries its tags
+REPLY_TAGS = {"mem": ("mem", "pool", "memproc"), "ps": ("ps", "proc"), "faults": ("faults", "fault")}
+KNOWN_TAGS = {"ver", "boot", "up", "clk", "mem", "pool", "memproc", "ps", "proc", "faults", "fault", "ipc", "wdt",
+              "run", "kill", "help"}
+
+
+def own_tags(word):
+    first = word.split(" ", 1)[0]
+    return REPLY_TAGS.get(first, (first,))
+
+
+def record_tag(text):
+    """The tag of a console record line ('tag key=value ...'), or None for anything else (log noise)."""
+    tag, _, rest = text.partition(" ")
+    return tag if tag.isalpha() and tag.islower() and "=" in rest else None
+
+
+class Sender:
+    """Writes the send words one at a time and frames each reply (see the module text).
+
+    Pairing (review-660b L2/L4): a reply is the record lines tagged with the command just sent, closed by 'ok' or
+    'err reason=<x>'; other lines (log output) are ignored. A group of another command's tagged lines (a late reply)
+    is skipped up to its own terminator, and an 'ok' with none of our tagged lines before it is not ours either. The
+    console drops a request silently when its ring is nearly full, so a command without a reply is sent once more;
+    after a second silence it is recorded as no_reply and the next one goes out. Only then may a late answer to the
+    first try still arrive: an untagged 'err' that could be that duplicate is skipped once."""
+
+    def __init__(self, ser, words, reply_secs, out, clock=time.monotonic):
+        self.ser, self.words, self.reply_secs, self.out, self.clock = ser, list(words), reply_secs, out, clock
+        self.seen, self.banner_at, self.cur, self.deadline, self.line = bytearray(), None, None, 0.0, b""
+        self.tries, self.mine, self.foreign, self.stray_err, self.got = 0, False, False, False, []
+
+    @property
+    def done(self):
+        return not self.words and self.cur is None
+
+    def note(self, text):
+        self.out(("\n--- " + text + "\n").encode())
+
+    def write(self, word, how):
+        if not WORD.fullmatch(word):  # checked at parse time too: nothing else ever reaches the UART
+            raise ValueError("not a send word")
+        self.note(f"{how} {word}")
+        self.ser.write(word.encode("ascii") + b"\r\n")
+        self.deadline, self.mine, self.got = self.clock() + self.reply_secs, False, []
+
+    def send_next(self):
+        self.cur, self.tries = self.words.pop(0), 1
+        self.write(self.cur, "send")
+
+    def finish(self, how, terminator=None):
+        # the reply as accepted, so lichen-bench parses exactly these lines, never the log around them
+        for line in self.got + ([terminator] if terminator else []):
+            self.note(f"got {line}")
+        self.note(f"reply {self.cur} {how}")
+        self.cur = None
+        if self.words:
+            self.send_next()
+
+    def line_in(self, text):
+        """One whole UART line while a reply is awaited."""
+        terminator = text == "ok" or text.startswith("err reason=")
+        if not terminator:
+            tag = record_tag(text)
+            if tag in own_tags(self.cur):
+                self.mine = True
+                self.got.append(text)
+            elif tag in KNOWN_TAGS:
+                self.foreign = True  # another command's (late) reply
+            return
+        if self.foreign:
+            self.foreign = False  # the end of that other reply
+        elif text == "ok" and self.mine:
+            self.finish("ok", text)
+        elif text != "ok" and not self.mine and self.stray_err:
+            self.stray_err = False  # maybe the late answer to a retried command
+        elif text != "ok":
+            self.finish("err", text)
+
+    def step(self, chunk):
+        """Feed what the UART gave (may be empty); sends and frames as due."""
+        now = self.clock()
+        if self.cur is None:
+            self.seen += chunk
+            if self.banner_at is None and b"lichen-v3 " in self.seen:
+                self.banner_at = now
+            ready = READY.search(self.seen) is not None
+            late = self.banner_at is not None and now - self.banner_at >= SEND_GRACE_S
+            if self.words and (ready or late):
+                self.send_next()
+            return
+        *lines, self.line = (self.line + chunk).split(b"\n")
+        for raw in lines:
+            if self.cur is None:
+                break
+            self.line_in(raw.rstrip(b"\r").decode("ascii", "replace"))
+        if self.cur is not None and self.clock() >= self.deadline:
+            if self.tries == 1:
+                self.tries, self.stray_err = 2, True
+                self.write(self.cur, "resend")
+            else:
+                self.finish("no_reply")
 
 
 def stamp() -> str:
@@ -128,7 +261,7 @@ class CallerWatch:
             return True
 
 
-def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=None):
+def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=None, sender=None):
     """Read the UART; returns the exit code."""
     buf = bytearray()
     start = time.monotonic()
@@ -151,6 +284,10 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
                 end = time.monotonic() + ready_secs
             if not follow and not ready_secs and re.search(rb"(^|\n)END( [^\r\n]*)?\r?\n", buf):
                 return 0
+        if sender is not None:
+            sender.step(chunk)
+            if sender.done:
+                return 0
         if b"lichen-v3 " not in buf and time.monotonic() - start > boot_secs:
             print(f"\ncapture: no 'lichen-v3 ' banner within {boot_secs} s", file=sys.stderr)
             return 5
@@ -169,7 +306,8 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
 def main() -> int:
     from esptool.cmds import detect_chip, load_ram
 
-    args = parse_args(sys.argv[1:])
+    split = split_send(sys.argv[1:])
+    args = parse_args(split[0]) if split else None
     if args is None:
         print(__doc__, file=sys.stderr)
         return 2
@@ -196,7 +334,16 @@ def main() -> int:
         times = Times()
         ser.timeout = 0.2
         caller = CallerWatch(sys.stdin.fileno() if sys.stdin else None)
-        rc = read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller)
+        reply_secs, words = split[1]
+
+        def out(b):
+            sys.stdout.buffer.write(b)
+            sys.stdout.buffer.flush()
+            if mirror:
+                mirror.feed(b)
+
+        sender = Sender(ser, words, reply_secs, out) if words else None
+        rc = read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller, sender)
         print("\n" + times.line())
         if mirror:
             mirror.feed(("\n" + times.line() + "\n").encode())
