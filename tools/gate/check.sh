@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Run one gate on the checked-out tree and stamp it green (#666).
+#
+#   tools/gate/check.sh <docs|v3|v2> [BASE]
+#
+#   docs  `git diff --check BASE HEAD` + the private-data scan of added doc lines (select.py scan); needs BASE
+#   v3    ./v3/check.sh (boot, kernel integration, bench, host, QEMU); fails closed when v3/ is missing here
+#   v2    the full firmware/build.sh build
+#
+# A gate is skipped when its stamp exists. Stamps live in <git common dir>/agent-green: `.green-<gate>-<tree>`, and
+# for docs `.green-docs-<commit>-<base12>` (that gate depends on the history of the range). The older whole-tree stamps written by
+# agent-check count too: v2 = STAMP_DIR firmware/build/.green-<tree> on main, v3 = v3/target/.green-<tree> on v3.
+# A gate stamps only when it passed on a clean tree that did not change while it ran.
+#
+# Tests only: GATE_CMD_<GATE> replaces a gate command, honoured only when GATE_TEST_ROOT is set and this repo lies
+# under it, so the overrides cannot skip a real gate.
+set -uo pipefail
+set -f
+gate=${1:-}
+base=${2:-}
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+top=$(git rev-parse --show-toplevel) || exit 2
+cd "$top" || exit 2
+
+case $gate in docs|v3|v2) ;; *) echo "gate: unknown gate '$gate' (docs|v3|v2)" >&2; exit 2 ;; esac
+
+override=
+case ${GATE_TEST_ROOT:-} in
+  /?*)
+    # An unresolvable root gives no override: an empty root would make the pattern "/"* and match every repo.
+    # Only a harness-made temp dir qualifies: under the temp root, and carrying the marker file the test creates.
+    tmproot=$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || tmproot=
+    if root=$(cd "$GATE_TEST_ROOT" 2>/dev/null && pwd -P) && [ -n "$root" ] && [ -n "$tmproot" ] \
+      && [ "$root" != "$tmproot" ] && [ -f "$root/.gate-test-root" ]; then
+      case "$root/" in "$tmproot/"?*)
+        case "$(cd "$top" && pwd -P)/" in "$root/"*) override=1 ;; esac ;;
+      esac
+    fi
+    ;;
+esac
+cmd_for() {
+  local var="GATE_CMD_${1^^}"
+  if [ -n "$override" ] && [ -n "${!var:-}" ]; then printf '%s' "${!var}"; return; fi
+  # shellcheck disable=SC2016  # the v2 line is expanded by the bash -c that runs it
+  case $1 in
+    v3) printf '%s' './v3/check.sh' ;;
+    v2) printf '%s' 'BADGE_IDF_PATH=$HOME/esp/esp-idf-v6.1-head ./firmware/build.sh build' ;;
+  esac
+}
+
+clean() { [ -z "$(git status --porcelain -- . ':!dependencies.lock')" ]; }
+tree=$(git rev-parse 'HEAD^{tree}')
+dir="$(git rev-parse --path-format=absolute --git-common-dir)/agent-green"
+key="$gate-$tree"
+if [ "$gate" = docs ]; then
+  # Resolve once to a full sha and use only that, so the check here and select.py's scan judge the same base.
+  if [ -z "$base" ] || ! base=$(git rev-parse -q --verify "$base^{commit}"); then
+    echo "gate docs: no valid base, so the range cannot be scanned; failing closed" >&2
+    exit 1
+  fi
+  # Keyed on the pushed commit, not the tree: the scan reads every commit's added lines, so the same tree reached
+  # by another history (a leak added, then removed) must not reuse a clean stamp.
+  key="docs-$(git rev-parse HEAD)-${base:0:12}"
+fi
+if [ -f "$dir/.green-$key" ] \
+  || { [ "$gate" = v2 ] && [ -f "firmware/build/.green-$tree" ]; } \
+  || { [ "$gate" = v3 ] && [ -f "v3/target/.green-$tree" ]; }; then
+  echo "gate $gate: green stamp for tree ${tree:0:12}, skipped"
+  exit 0
+fi
+
+was_clean=0; clean && was_clean=1
+echo "gate $gate: running on tree ${tree:0:12}"
+case $gate in
+  docs)
+    git diff --check "$base" HEAD && python3 -I "$here/select.py" scan "$base" HEAD
+    ;;
+  v3)
+    if [ -z "$override" ] && [ ! -x v3/check.sh ]; then
+      echo "gate v3: v3/check.sh is missing in this checkout, but the range touches v3; failing closed" >&2
+      exit 1
+    fi
+    bash -c "$(cmd_for v3)"
+    ;;
+  v2)
+    bash -c "$(cmd_for v2)"
+    ;;
+esac
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "gate $gate: FAILED (exit $rc)" >&2
+  exit "$rc"
+fi
+if [ "$was_clean" = 1 ] && clean && [ "$(git rev-parse 'HEAD^{tree}')" = "$tree" ]; then
+  mkdir -p "$dir"
+  touch "$dir/.green-$key"
+  echo "gate $gate: green, stamped ${key:0:40}"
+else
+  echo "gate $gate: green, not stamped (the tree is dirty or changed during the run)"
+fi
+exit 0

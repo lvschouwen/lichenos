@@ -31,6 +31,12 @@ fi
 step "python tests (bench report, image check, licence check)"
 python3 -I -m unittest discover -s tools -p 'test_*.py'
 
+# The pre-push gate selector and its tests live in the repo-level tools/ (#666); cheap, and a wrong selector would
+# let a push through unchecked.
+step "pre-push gate tests (#666)"
+python3 -I ../tools/gate/test_select.py
+for t in gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test; do bash "../tools/tests/$t.sh"; done
+
 step "release build: qemu-virt (apps first, then the kernel)"
 ./build.sh qemu-virt
 step "release build: esp32p4, both profiles (#659: prod kernel.bin, check kernel-check-a.bin + kernel-check-b.bin; RAM-only)"
