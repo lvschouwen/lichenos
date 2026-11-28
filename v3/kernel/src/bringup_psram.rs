@@ -111,7 +111,7 @@ fn view_of(app: &App) -> usize {
     load_granted(app, &[stub_region()]).end as usize
 }
 
-/// Report the rows' newest view of `owner` dropped (nothing for an owner without one).
+/// Report the rows' live view of `owner` dropped (nothing for an owner without one); it replaced any earlier one.
 fn drop_views(owner: usize) {
     if let Some(v) = take_view(owner) {
         crate::pmp::view_dropped(v);

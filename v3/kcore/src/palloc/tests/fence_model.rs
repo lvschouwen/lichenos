@@ -249,21 +249,21 @@ impl Model {
 
     /// Build a view of `owner` on `hart` from the live grants `mask` picks (the first four of that owner). With
     /// `replace`, the hart's current view of the owner is handed in; a refused replacement keeps it where it was.
-    fn build(&mut self, hart: usize, owner: usize, mask: u8, replace: bool) {
-        if self.harts[hart].phase != Phase::Idle {
-            return; // a hart is sequential: its PCBs change between reloads only
-        }
+    fn build(&mut self, hart: usize, owner: usize, mask: u8, replace: bool) -> Result<(), String> {
+        // Any phase: core 0 builds and replaces a hart's views while that hart is in the middle of a reload (review-670
+        // L3). Grants of freed or revoked blocks are offered too: `Palloc::view` must refuse them (review-670 M1).
         let chosen: Vec<(Grant, usize)> = self.harts[hart]
             .grants
             .iter()
-            .filter(|(g, i)| g.tag().owner() == owner && self.issued[*i].2)
+            .rev()
+            .filter(|(g, _)| g.tag().owner() == owner)
             .take(4)
             .enumerate()
             .filter(|(k, _)| mask & (1 << k) != 0)
             .map(|(_, x)| *x)
             .collect();
         let regions: Vec<Region> = chosen.iter().map(|(g, _)| g.region()).collect();
-        let Ok(p) = plan(&regions, GRAN_P4) else { return };
+        let Ok(p) = plan(&regions, GRAN_P4) else { return Ok(()) };
         let grants: Vec<Grant> = chosen.iter().map(|(g, _)| *g).collect();
         let blocks: Vec<(Block, usize)> = chosen.iter().map(|(g, i)| (g.block(), *i)).collect();
         let built = if self.mutant == Mutant::MultiView {
@@ -290,9 +290,14 @@ impl Model {
             r.ok()
         };
         if let Some(v) = built {
+            // Oracle (4): a view is built only over live allocations.
+            if let Some((b, _)) = blocks.iter().find(|(_, i)| !self.issued[*i].2) {
+                return Err(format!("hart {hart} got a view over {b:x?}, whose allocation is gone"));
+            }
             let meta = Meta { tag: v.tag().unwrap(), blocks };
             self.harts[hart].saved.push(Saved { view: v, meta });
         }
+        Ok(())
     }
 
     fn step(&mut self, op: &Op) -> Result<(), String> {
@@ -324,7 +329,7 @@ impl Model {
                     Err(e) => return Err(format!("grant: {e:?}")),
                 }
             }
-            Op::Build { hart, owner, mask, replace } => self.build(hart, owner, mask, replace),
+            Op::Build { hart, owner, mask, replace } => self.build(hart, owner, mask, replace)?,
             Op::Drop { hart, owner } => {
                 if self.harts[hart].phase != Phase::Idle {
                     return Ok(()); // a hart is sequential: no drop in the middle of its own reload
@@ -507,7 +512,7 @@ fn two_views() -> Vec<Op> {
         Op::Alloc { owner: 0, exec: false, pages_log2: 0 },
         Op::Grant { pick: 1, hart: 1 },                              // X
         Op::Grant { pick: 5, hart: 1 },                              // Y
-        Op::Build { hart: 1, owner: 0, mask: 0b01, replace: false }, // V1 = {X}
+        Op::Build { hart: 1, owner: 0, mask: 0b10, replace: false }, // V1 = {X} (newest grant first)
         Op::Build { hart: 1, owner: 0, mask: 0b11, replace: false }, // V2 = {X, Y}: refused unless MultiView
         Op::DropOne { hart: 1, pick: 1 },                            // V2 (V1 stays saved)
         Op::Reload { hart: 1, pick: usize::MAX },
@@ -646,4 +651,38 @@ fn a_block_never_granted_needs_no_ack_and_a_granted_one_needs_every_hart() {
     m.acks.0[1][1] = s1;
     assert_eq!(m.a.free(1, h, &m.acks, &mut m.mem), Ok(true));
     assert_eq!(m.a.grant(1, h, 2), Err(Error::BadHandle));
+}
+
+/// Review-670 M1: a grant outlives its block (Grant is Copy). A view from it must be refused once the block was freed
+/// (even if the slot and the pages went to a new allocation) or revoked; otherwise it reaches the next owner's data.
+#[test]
+fn a_view_from_a_grant_of_a_freed_or_revoked_block_is_refused() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let acks = Published([[0; OWNERS]; HARTS], Mutant::None);
+    let pv = |g: &Grant| plan(&[g.region()], GRAN_P4).unwrap();
+    let (h, b) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
+    let g = a.grant(0, h, 1).unwrap();
+    assert_eq!(a.free(0, h, &acks, &mut mem), Ok(true), "never in a view: freed at once");
+    let (_, again) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
+    assert_eq!((again.off, again.owner), (b.off, b.owner), "the same pages and owner, a new allocation");
+    assert_eq!(a.view(pv(&g), GRAN_P4, &[g], &mut None, &acks), Err(Error::BadView), "grant of a freed block");
+    let (h2, _) = a.alloc(1, Kind::Data, PAGE, &mut mem).unwrap();
+    let g2 = a.grant(1, h2, 1).unwrap();
+    a.revoke(1);
+    assert_eq!(a.view(pv(&g2), GRAN_P4, &[g2], &mut None, &acks), Err(Error::BadView), "grant of a revoked block");
+}
+
+/// Review-670 L3: the pre-fix rules (several live views per owner and hart) fail the random interleavings, not only
+/// the hand-written two_views case.
+#[test]
+fn the_random_interleavings_catch_the_multi_view_rules() {
+    use proptest::test_runner::{Config, TestCaseError, TestRunner};
+    let mut runner = TestRunner::new_with_rng(
+        Config { cases: 1000, failure_persistence: None, ..Config::default() },
+        proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha),
+    );
+    let r = runner
+        .run(&proptest::collection::vec(op(), 1..120), |ops| run(Mutant::MultiView, &ops).map_err(TestCaseError::fail));
+    assert!(r.is_err(), "MultiView passed 1000 random interleavings");
 }

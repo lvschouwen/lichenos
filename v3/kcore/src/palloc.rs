@@ -121,8 +121,9 @@ pub trait Scrub {
 }
 
 /// One grant (#664): the block's U region, for a view on one hart, with its sequence number. Only `Palloc::grant`
-/// builds one, so a view built from grants (`View::with_grants`) carries the hart, owner and sequence number the
-/// allocator issued, never ones a caller made up.
+/// builds one, so a view built from grants (`Palloc::view`) carries the hart, owner and sequence number the
+/// allocator issued, never ones a caller made up. It is Copy and may outlive its block: `Palloc::view` refuses a
+/// grant whose block was freed or revoked since.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Grant {
     region: Region,
@@ -346,9 +347,9 @@ impl Palloc {
     }
 
     /// Grant `owner`'s block `h` to a view that `hart` will load: its U region (`u_region`; refused with `BadHandle`
-    /// if `u_region_ok` refuses it) tagged with hart, owner and a fresh sequence number. The view built from it carries
-    /// the tag, and dropping that view acknowledges it (`fence`). Refused for a revoked block, so once revoked, no new
-    /// view can reach it.
+    /// if `u_region_ok` refuses it) tagged with hart, owner and a fresh sequence number. The grant exposes nothing by
+    /// itself: the block is exposed once `view` builds a view with it, and dropping that view acknowledges it
+    /// (`fence`). Refused for a revoked block, so once revoked, no new view can reach it.
     pub fn grant(&mut self, owner: usize, h: Handle, hart: usize) -> Result<Grant, Error> {
         let i = self.lookup(owner, h).ok_or(Error::BadHandle)?;
         if self.slots[i].revoked {
@@ -372,8 +373,9 @@ impl Palloc {
         self.seq
     }
 
-    /// May slot `i` be freed? Never granted: no view holds it. Granted: only once revoked and every hart it was
-    /// granted to acknowledged dropping the owner's views up to its last grant there, then reloading its PMP.
+    /// May slot `i` be freed? In no view: no view holds it. In a view: only once revoked and every hart a view with
+    /// it was built for acknowledged dropping the owner's views up to the tag of the newest such view, then reloading
+    /// its PMP.
     fn unreachable(&self, i: usize, acks: &dyn Acks) -> bool {
         let s = &self.slots[i];
         (0..HARTS).all(|h| s.exposed[h] == 0 || (s.revoked && acks.dropped(h, s.block.owner) >= s.exposed[h]))

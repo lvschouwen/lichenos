@@ -136,6 +136,7 @@ pub fn grant(owner: usize, h: Handle, hart: usize) -> Option<Grant> {
 /// (`Palloc::view`, #670): one live view per owner and hart, so the owner's current view there must be handed in
 /// `replaces` (taken on success, left on an error). `ViewLive` without it, `BadView` for an unsafe plan, PSRAM no
 /// grant covers, a stale grant, or one the hart already acknowledged.
+#[must_use = "the view must be kept (and later passed to pmp::view_dropped), or its blocks are never reaped"]
 pub fn view(regions: &[Region], grants: &[Grant], replaces: &mut Option<View>) -> Result<View, Error> {
     let g = crate::pmp::gran();
     let plan = lichen_kcore::pmp::plan(regions, g).map_err(|_| Error::BadView)?;

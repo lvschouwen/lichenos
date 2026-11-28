@@ -1,21 +1,24 @@
-//! The reap fence (#664): how a hart tells core 0 that none of its PMP views, loaded or saved, still reaches an
+//! The reap fence (#664, #670): how a hart tells core 0 that none of its PMP views, loaded or saved, still reaches an
 //! owner's PSRAM. Pure logic; the kernel's `pmp` keeps one `Drops` per hart and publishes it into atomics that core 0
 //! reads through `Acks`.
 //!
 //! The protocol, one direction only (the hart that holds the views publishes, core 0 only reads):
-//! 1. Core 0 grants a block for hart h (`Palloc::grant`): a `Grant` tagged (h, owner o, sequence number g). The view
-//!    built from it (`View::with_grants`) carries the tag; a view reaching PSRAM any other way is refused.
+//! 1. Core 0 grants a block for hart h (`Palloc::grant`): a `Grant` tagged (h, owner o, sequence number g). Core 0
+//!    builds the view from grants (`Palloc::view`): one live view per (o, h), a replacement consumes the old one and
+//!    inherits its tag, and the block is exposed to h up to the view's tag. A view reaching PSRAM any other way is
+//!    refused.
 //! 2. When h drops a view, its tag is recorded (`Drops::dropped`, from the view itself, never from an argument).
 //!    Nothing is published yet: the view may still be loaded in h's PMP.
 //! 3. At h's next PMP reload, the pending drops are taken before the write (`take`) and published after the readback
 //!    verified it (`publish`, release order). The reload refuses (`may_load`, the kernel halts) a view of another
 //!    hart, or a view of o whose sequence number a drop already covers: so neither a view left behind in a PCB nor the
 //!    dropped one itself can be loaded again, and the view loaded at publish time is not one the ack covers.
-//! 4. Core 0 frees a block only when it is revoked (no grant after) and, for every hart it was granted to, the
-//!    published value for its owner is at least the block's last grant there (acquire order). Then no view on that
-//!    hart can reach it: the saved ones were dropped, the loaded one was replaced, and no new one can be built.
+//! 4. Core 0 frees a block only when it is revoked (no grant after) and, for every hart a view with it was built for,
+//!    the published value for its owner is at least the tag of the newest such view (acquire order). Then no view on
+//!    that hart can reach it: its one live view (and every predecessor it replaced) was dropped, the loaded one was
+//!    replaced, and no new one can be built.
 //!
-//! A grant that is never acknowledged (a missing hook, a hart that never reloads) keeps its block forever: the fence
+//! A view that is never acknowledged (a missing hook, a hart that never reloads) keeps its blocks forever: the fence
 //! fails closed. Sequence numbers only grow, so an acknowledgement from an owner's earlier life never covers a grant
 //! of its next one.
 use super::OWNERS;

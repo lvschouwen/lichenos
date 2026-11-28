@@ -14,6 +14,7 @@ impl Palloc {
     /// and unrevoked. If that owner already has a live view on that hart (built, not yet acknowledged per `acks`), it
     /// must be the one in `replaces`, which is taken (consumed) on success and left in place on an error. Refused
     /// (`BadView`) when every grant is one the hart already acknowledged: grant the blocks again.
+    #[must_use = "the view must be kept (and later passed to pmp::view_dropped), or its blocks are never reaped"]
     pub fn view(
         &mut self,
         plan: Plan,

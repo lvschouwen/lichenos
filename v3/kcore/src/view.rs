@@ -16,6 +16,7 @@ use crate::pmp::{grants_only_within, needs_write, readback, view_ok, Entry, Plan
 /// hart, a replacement consumes the old one) and `pmp::view_dropped` consumes it, so no copy can outlive the drop
 /// that acknowledged it.
 #[derive(PartialEq, Eq, Debug)]
+#[must_use = "a PSRAM view must reach pmp::view_dropped, or its owner's blocks are never reaped"]
 pub struct View {
     plan: Plan,
     gran: u32,
