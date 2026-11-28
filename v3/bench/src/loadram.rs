@@ -148,7 +148,10 @@ pub fn reply_schema(word: &str) -> &'static [(&'static str, &'static [&'static s
         "boot" => &[("boot", &["slot", "reset", "count"])],
         "up" => &[("up", &["ms"])],
         "clk" => &[("clk", &["cpu_hz", "psram_hz"])],
-        "ipc" => &[("ipc", &["sent", "recv", "dropped", "syscalls"])],
+        "ipc" => &[
+            ("ipc", &["sent", "recv", "dropped", "syscalls"]),
+            ("idle", &["core", "kcycles", "tick", "bell", "other", "held", "masked"]),
+        ],
         "wdt" => &[("wdt", &["enabled", "timeout_ms", "feeds", "since_feed_ms"])],
         "help" => &[("help", &["cmds"])],
         "mem" => &[
@@ -375,6 +378,15 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
         assert_eq!(tags, ["mem", "pool", "memproc"]);
         assert_eq!(pick_reply("ver", &["noise x=1", "ok"]), None, "an ok without its head record is not ver's");
         assert_eq!(pick_reply("ver", &["ok", "ver kernel=a stage=b build=c", "ok"]).unwrap().records.len(), 1);
+        // #659 phase 2e: ipc's idle line per core
+        let ipc = [
+            "ipc sent=1 recv=1 dropped=0 syscalls=1",
+            "idle core=0 kcycles=0 tick=0 bell=70 other=0 held=0 masked=0",
+            "idle core=1 kcycles=2050 tick=6 bell=64 other=0 held=0 masked=0",
+            "ok",
+        ];
+        let tags: Vec<String> = pick_reply("ipc", &ipc).unwrap().records.into_iter().map(|x| x.tag).collect();
+        assert_eq!(tags, ["ipc", "idle", "idle"]);
         let e = pick_reply("wdt", &["log a=b", "err reason=unknown_command"]).unwrap();
         assert_eq!(e.err.as_deref(), Some("unknown_command"));
         // review-674 L1: exact keys in order, the head first and once, err only before any record

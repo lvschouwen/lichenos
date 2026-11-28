@@ -180,7 +180,10 @@ SCHEMA = {
     "boot": {"boot": ["slot", "reset", "count"]},
     "up": {"up": ["ms"]},
     "clk": {"clk": ["cpu_hz", "psram_hz"]},
-    "ipc": {"ipc": ["sent", "recv", "dropped", "syscalls"]},
+    "ipc": {
+        "ipc": ["sent", "recv", "dropped", "syscalls"],
+        "idle": ["core", "kcycles", "tick", "bell", "other", "held", "masked"],
+    },
     "wdt": {"wdt": ["enabled", "timeout_ms", "feeds", "since_feed_ms"]},
     "help": {"help": ["cmds"]},
     "mem": {

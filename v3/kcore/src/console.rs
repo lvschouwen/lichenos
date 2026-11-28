@@ -13,6 +13,8 @@
 //! ```text
 //! ver kernel=<s> stage=<s> build=<s>          boot slot=<n> reset=<s> count=<n>      up ms=<n>
 //! clk cpu_hz=<n> psram_hz=<n>                 ipc sent=<n> recv=<n> dropped=<n> syscalls=<n>
+//!                                             then 2 x  idle core=<0|1> kcycles=<n> tick=<n> bell=<n> other=<n>
+//!                                                       held=<n> masked=<0|1>   (one line; #659 phase 2e)
 //! wdt enabled=<0|1> timeout_ms=<n> feeds=<n> since_feed_ms=<n>
 //! mem pools=<n> procs=<n>   then n x  pool name=<s> total=<n> used=<n> peak=<n>
 //!                           then m x  memproc pid=<n> name=<s> used=<n>
@@ -21,6 +23,7 @@
 //!                           (cycle= is core 0's CPU-cycle time at booking the end report, a round after the fault)
 //! run app=<s> state=requested         kill pid=<n> state=requested      help cmds=<a,b,...>
 //! ```
+use crate::ipi::IdleStats;
 use core::fmt::{self, Display, Write};
 
 /// Longest accepted line, terminator excluded.
@@ -313,6 +316,10 @@ pub struct Snapshot<'a> {
     pub pools: &'a [PoolInfo<'a>],
     pub procs: &'a [ProcInfo<'a>],
     pub ipc: IpcInfo,
+    /// Each core's idle counters (`ipc`'s `idle` lines, by core): idle time in units of 1024 cycles, wakes by cause
+    /// (tick, doorbell, neither), doorbell wakes held after their clear, and whether the doorbell was masked. All
+    /// counters wrap; a core that does not meter a counter shows 0 there (core 0 has no idle time or ticks).
+    pub idle: [IdleStats; 2],
     pub faults: &'a [FaultRecord],
     pub wdt: WdtInfo,
 }
@@ -362,7 +369,15 @@ pub fn render<W: Write>(cmd: &Command, snap: &Snapshot, w: &mut W) -> fmt::Resul
         Command::Ps => render_ps(snap, w)?,
         Command::Ipc => {
             let i = &snap.ipc;
-            writeln!(w, "ipc sent={} recv={} dropped={} syscalls={}", i.sent, i.recv, i.dropped, i.syscalls)?
+            writeln!(w, "ipc sent={} recv={} dropped={} syscalls={}", i.sent, i.recv, i.dropped, i.syscalls)?;
+            for (core, s) in snap.idle.iter().enumerate() {
+                let k = &s.wakes;
+                writeln!(
+                    w,
+                    "idle core={core} kcycles={} tick={} bell={} other={} held={} masked={}",
+                    s.idle_kcycles, k.tick, k.bell, k.other, k.held, k.masked as u8
+                )?
+            }
         }
         Command::Faults => render_faults(snap, w)?,
         Command::Wdt => {
@@ -600,6 +615,14 @@ mod tests {
             pools: &pools,
             procs: &procs,
             ipc: IpcInfo { sent: 1, recv: 2, dropped: 3, syscalls: 4 },
+            idle: [
+                IdleStats { wakes: crate::ipi::Wakes { bell: 70, ..Default::default() }, ..Default::default() },
+                IdleStats {
+                    idle_kcycles: 2050,
+                    wakes: crate::ipi::Wakes { tick: 6, bell: 64, other: 0, held: 1, run: 0, masked: true },
+                    ticks: 6,
+                },
+            ],
             faults: &faults,
             wdt: WdtInfo { enabled: true, timeout_ms: 5000, feeds: 8, since_feed_ms: 12 },
         };
@@ -613,7 +636,11 @@ mod tests {
             "mem pools=2 procs=1\npool name=kernel total=100 used=40 peak=50\npool name=psram_pool total=0 used=0 peak=0\nmemproc pid=1 name=a_b used=4096\nok\n"
         );
         assert_eq!(t(Command::Ps), "ps count=1\nproc pid=1 name=a_b state=run cycles=9000000000\nok\n");
-        assert_eq!(t(Command::Ipc), "ipc sent=1 recv=2 dropped=3 syscalls=4\nok\n");
+        assert_eq!(
+            t(Command::Ipc),
+            "ipc sent=1 recv=2 dropped=3 syscalls=4\nidle core=0 kcycles=0 tick=0 bell=70 other=0 held=0 masked=0\n\
+             idle core=1 kcycles=2050 tick=6 bell=64 other=0 held=1 masked=1\nok\n"
+        );
         assert_eq!(
             t(Command::Faults),
             "faults count=1\nfault idx=0 pid=1 cause=0x00000005 pc=0x40000010 tval=0x00000000 cycle=77\nok\n"
@@ -660,6 +687,7 @@ mod tests {
             pools: &[],
             procs: &[],
             ipc: IpcInfo::default(),
+            idle: Default::default(),
             faults: &[],
             wdt: WdtInfo { enabled: false, timeout_ms: 0, feeds: 0, since_feed_ms: 0 },
         }

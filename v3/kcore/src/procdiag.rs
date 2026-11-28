@@ -265,9 +265,30 @@ const U8: usize = 3;
 const U32: usize = 10;
 const U64: usize = 20;
 const NAME: usize = APP_NAME_MAX;
-/// The single-line replies (ver boot up clk ipc wdt help run kill): each line is under 128 bytes, terminator included.
+/// The single-line replies (ver boot up clk wdt help run kill): each line is under 128 bytes, terminator included.
 pub const SIMPLE_ROOM: usize = 256;
 const PS_HEAD: usize = line("ps count=".len() + U8);
+const IPC_HEAD: usize =
+    line("ipc sent=".len() + U32 + " recv=".len() + U32 + " dropped=".len() + U32 + " syscalls=".len() + U32);
+/// One `idle` line per core (#659 phase 2e): every counter a u32, `core` and `masked` one digit.
+const IDLE_ROW: usize = line(
+    "idle core=".len()
+        + 1
+        + " kcycles=".len()
+        + U32
+        + " tick=".len()
+        + U32
+        + " bell=".len()
+        + U32
+        + " other=".len()
+        + U32
+        + " held=".len()
+        + U32
+        + " masked=".len()
+        + 1,
+);
+/// `ipc`: its line, then one `idle` line for each of the two cores.
+const IPC_ROOM: usize = IPC_HEAD + 2 * IDLE_ROW + TERM;
 const PS_ROW: usize =
     line("proc pid=".len() + U8 + " name=".len() + NAME + " state=".len() + "blocked".len() + " cycles=".len() + U64);
 const MEM_HEAD: usize = line("mem pools=".len() + U8 + " procs=".len() + U8);
@@ -298,6 +319,7 @@ pub const fn reply_room(cmd: &Command, procs: usize, pools: usize, faults: usize
         Command::Ps => PS_HEAD + procs * PS_ROW + TERM,
         Command::Mem => MEM_HEAD + pools * MEM_POOL + procs * MEM_PROC + TERM,
         Command::Faults => FAULT_HEAD + faults * FAULT_ROW + TERM,
+        Command::Ipc => IPC_ROOM,
         _ => SIMPLE_ROOM,
     }
 }
@@ -331,12 +353,46 @@ mod tests {
             pools,
             procs,
             ipc: IpcInfo::default(),
+            idle: [worst_idle(); 2],
             faults,
             wdt: WdtInfo { enabled: false, timeout_ms: 0, feeds: 0, since_feed_ms: 0 },
         };
         let mut c = Count(0);
         render_or_truncated(cmd, &snap, &mut c).unwrap();
         c.0
+    }
+
+    fn worst_idle() -> crate::ipi::IdleStats {
+        let m = u32::MAX;
+        let wakes = crate::ipi::Wakes { tick: m, bell: m, other: m, held: m, run: m, masked: true };
+        crate::ipi::IdleStats { idle_kcycles: m, wakes, ticks: m }
+    }
+
+    #[test]
+    fn the_ipc_reply_with_both_idle_lines_fits_its_room() {
+        let ipc = |s: &mut Snapshot| {
+            s.ipc = IpcInfo { sent: u32::MAX, recv: u32::MAX, dropped: u32::MAX, syscalls: u32::MAX }
+        };
+        let mut snap = Snapshot {
+            version: VersionInfo { kernel: "-", stage: "-", build: "-" },
+            boot: BootInfo { slot: 0, reset: "none", count: 0 },
+            uptime_ms: 0,
+            clock: ClockInfo { cpu_hz: 0, psram_hz: 0 },
+            pools: &[],
+            procs: &[],
+            ipc: IpcInfo::default(),
+            idle: [worst_idle(); 2],
+            faults: &[],
+            wdt: WdtInfo { enabled: false, timeout_ms: 0, feeds: 0, since_feed_ms: 0 },
+        };
+        ipc(&mut snap);
+        let mut c = Count(0);
+        render_or_truncated(&Command::Ipc, &snap, &mut c).unwrap();
+        let room = reply_room(&Command::Ipc, 0, 0, 0);
+        assert!(c.0 <= room, "ipc {} > {room}", c.0);
+        // The idle lines outgrew the single-line room; within the terminator slack of the real worst case.
+        assert!(c.0 > SIMPLE_ROOM);
+        assert!(room - c.0 <= TERM);
     }
 
     fn proc_row() -> ProcInfo<'static> {

@@ -6,7 +6,7 @@
 //! (the RWDT registers, the service totals, the BootInfo copy, the PSRAM books), so nothing a running app does is held
 //! up or raced.
 //!
-//! - **At once:** `ver boot up clk wdt ipc help`, `mem` (core 0's PSRAM books, per pool and per process) and `faults`
+//! - **At once:** `ver boot up clk wdt ipc help` (`ipc` with both cores' idle counters, `smp::IDLE`), `mem` (core 0's PSRAM books, per pool and per process) and `faults`
 //!   (the last `FAULTS` app faults, booked by the process manager from core 1's end reports).
 //! - **Through the process manager** (#660 W3 D): `ps`, `run`, `kill` need core 1 (OP_SNAP, OP_START, OP_KILL), and only
 //!   the process manager holds the control link. `poll` posts the request; `drive`, called from the process manager's
@@ -141,7 +141,8 @@ fn act(a: Action) {
         Command::Mem => reply_mem(),
         Command::Faults => reply_faults(),
         _ => {
-            if room(pd::SIMPLE_ROOM) {
+            // `ipc` carries the two `idle` lines too: its own room (`reply_room`), the others the single-line one.
+            if room(pd::reply_room(&cmd, 0, 0, 0)) {
                 reply(&cmd, &[], &[], &[]);
             }
         }
@@ -317,6 +318,8 @@ fn reply(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[FaultR
         procs,
         // Forwarded syscalls only: core 1 serves its own without core 0.
         ipc: IpcInfo { sent: t.sent, recv: t.recv, dropped: t.dropped, syscalls: t.recv },
+        // Each core's idle counters as it published them (#659 phase 2e, review-659-2e M1): plain loads, no wait.
+        idle: [crate::smp::IDLE[0].read(), crate::smp::IDLE[1].read()],
         faults,
         wdt: WdtInfo {
             enabled: wd.armed && hw::rwdt::enabled(),

@@ -43,6 +43,16 @@ class ConsoleTests(unittest.TestCase):
             r = rep.parse_console(bad + "\nok\n", ["up"])
             self.assertEqual(r, [("up", [], "missing")], bad)
 
+    def test_ipc_carries_an_idle_line_per_core(self):
+        text = (
+            "ipc sent=1 recv=1 dropped=0 syscalls=1\n"
+            "idle core=0 kcycles=0 tick=0 bell=70 other=0 held=0 masked=0\n"
+            "idle core=1 kcycles=2050 tick=6 bell=64 other=0 held=0 masked=0\nok\n"
+        )
+        r = rep.parse_console(text, ["ipc"])
+        self.assertEqual((r[0][2], [t for t, _ in r[0][1]]), ("ok", ["ipc", "idle", "idle"]))
+        self.assertEqual(r[0][1][2][1]["bell"], "64")
+
     def test_ok_alone_is_not_a_reply_and_lists_repeat(self):
         text = "ok\nps count=2\nproc pid=1 name=a state=run cycles=5\nproc pid=2 name=b state=ready cycles=0\nok\n"
         r = rep.parse_console(text, ["ps"])
