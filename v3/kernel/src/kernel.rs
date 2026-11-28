@@ -47,6 +47,8 @@ pub fn run(hart: usize, boot_info: *const u8) -> ! {
         Ok(_) => kprintln!("kernel: PSRAM up at 120 MHz, mapped"),
         Err(why) => kprintln!("kernel: PSRAM not up ({why}); apps do not use it yet"),
     }
+    // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
+    platform::flush();
     let mut l = start_core1();
     let n = load_apps();
     let seq = l.next_seq();
