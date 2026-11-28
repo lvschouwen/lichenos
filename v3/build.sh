@@ -78,6 +78,7 @@ else
     prod) kernel prod esp32p4 kernel ;;
     check) checks ;;
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
+    health-bench) kernel health-bench esp32p4,health-bench kernel-health-bench ;;
     both) kernel prod esp32p4 kernel; checks ;;
     *) echo "unknown profile $2 (prod, check or probe-622)" >&2; exit 2 ;;
   esac

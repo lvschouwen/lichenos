@@ -47,8 +47,12 @@ pub fn timer_init() {
     hw::clic::set_enabled(line, true);
 }
 /// The next deadline, one period from now. `set_cmp` reads back, so the level line has dropped before the mret.
+/// In prod each rearm is this hart's heartbeat (`health::beat`): every tick core 1 takes, in a trap or idle, and every
+/// pass of core 0's serve loop goes through here, so a hart whose tick stopped stops feeding the RWDT.
 pub fn timer_rearm() {
     hw::clint::set_cmp(hw::clint::mtime() + tick());
+    #[cfg(not(feature = "check"))]
+    crate::health::beat();
 }
 /// This hart's tick off: the CLIC line masked and the compare disarmed. Every park calls it (review-659 H2): with the
 /// line enabled and nobody rearming, the level stays pending and `wfi` returns at once, so the hart would spin hot.
@@ -156,11 +160,14 @@ pub fn take_dropped() -> u32 {
 }
 
 /// Check builds: report the end of the run (`END fatal` for a nonzero code), then park; the host resets the badge
-/// after END. prod: log the stop code and park (#659; a crash record and a bounded reset come with #615).
+/// after END. prod: log the stop code, record the crash and reset within the budget, else park (`health`).
 pub fn exit(code: u32) -> ! {
     if crate::smp::hartid() != 0 {
         // Hart 1 never writes END (review M5): it posts its code and parks; core 0 sees it in its next mailbox wait
-        // and ends the run with END fatal, so no row can follow an END.
+        // and ends the run with END fatal, so no row can follow an END. prod: core 1's own crash record first (its
+        // CSRs), which core 0's stop then keeps.
+        #[cfg(not(feature = "check"))]
+        crate::health::record_here(lichen_kcore::crash::Kind::Stop, code);
         crate::kprintln!("core1: exit code {code}; core 0 ends the run");
         crate::smp::post_exit(code);
         timer_stop();
@@ -175,8 +182,15 @@ pub fn exit(code: u32) -> ! {
     }
     #[cfg(not(feature = "check"))]
     {
+        crate::kprintln!("KERNEL STOP code {code}");
+        // The crash record (unless core 1's or a panic's came first), then the bounded reset (#659 phase 2); past the
+        // budget or on the load-ram path it comes back here and parks. Core 1 hears of the stop only after that: it
+        // then stops too, printing raw, which would run into the record line (bench, hang mode).
+        crate::health::record_here(lichen_kcore::crash::Kind::Stop, code);
+        crate::health::reset_or_halt();
+        crate::kprintln!("kernel: core 0 parked");
+        flush();
         crate::smp::post_stop();
-        crate::kprintln!("KERNEL STOP code {code}: core 0 parked");
     }
     park()
 }

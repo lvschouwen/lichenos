@@ -1,0 +1,380 @@
+//! Kernel health policy (#659 phase 2), hardware-free: the crash record that survives a system reset, the reset
+//! budget, and the watch core 0 runs over both cores' heartbeats (RWDT feed, hang, confirm, stable).
+//!
+//! The record lives in two LP_SYSTEM store words (LP_STORE12 and LP_STORE14: the ROM and IDF use 0..11 and 15, the
+//! stage 13), which survive SW, panic and RWDT system resets and read 0 after a power-on. The kernel's panic record on
+//! the console has cause, epc, tval and core; the stored one keeps what fits two words (no tval): its kind, core,
+//! cause, stop code, epc and the count of crash resets in a row.
+//!
+//! Bounded reset: the stage already counts a crashed boot before GOOD (the trial bit, the LP_STORE13 backstop). What it
+//! cannot see is a kernel that crashes after its 10 s confirm, every boot. So the count here is not cleared by the
+//! confirm, only by `STABLE_MS` of healthy uptime (or a power-on): a crash resets while the count is at most
+//! `RESET_BUDGET`, and the one after that halts with the RWDT off, the record on the console.
+use crate::trap::Cause;
+
+/// The RWDT's timeout once the kernel owns it (#616 design: prod 5 s).
+pub const RWDT_MS: u32 = 5_000;
+/// Core 0 feeds at most this often, and only when both heartbeats advanced since the last feed.
+pub const FEED_MS: u64 = 250;
+/// A feed this late breaks the healthy run (the confirm and stable timers start again at the next feed).
+pub const GAP_MS: u64 = 1_000;
+/// A heartbeat silent this long is a hang: core 0 records it and resets before the RWDT would (which still backs it).
+pub const HANG_MS: u64 = 3_000;
+/// Healthy uptime before `bootstate::confirm_good` (#615 boot contract).
+pub const CONFIRM_MS: u64 = 10_000;
+/// Healthy uptime after which a crash no longer counts toward the budget: the count clears.
+pub const STABLE_MS: u64 = 600_000;
+/// Crash resets in a row before the kernel halts instead.
+pub const RESET_BUDGET: u8 = 3;
+
+const TAG: u32 = 0xC7;
+const COUNT_MAX: u8 = 15;
+const CODE_MAX: u8 = 15;
+
+/// What ended the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `platform::exit` with a stop code (a kernel fault is code 3, mcause/epc from the trap).
+    Stop,
+    /// The Rust panic handler.
+    Panic,
+    /// A heartbeat stopped (`Watch`); `core` is the silent one.
+    Hang,
+}
+
+impl Kind {
+    const fn bits(self) -> u32 {
+        match self {
+            Kind::Stop => 0,
+            Kind::Panic => 1,
+            Kind::Hang => 2,
+        }
+    }
+    const fn from_bits(b: u32) -> Option<Kind> {
+        match b {
+            0 => Some(Kind::Stop),
+            1 => Some(Kind::Panic),
+            2 => Some(Kind::Hang),
+            _ => None,
+        }
+    }
+}
+
+/// The stored crash record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Record {
+    pub kind: Kind,
+    pub core: u8,
+    /// mcause, decoded (CLIC layout): the interrupt flag and the code, saturated at 255.
+    pub interrupt: bool,
+    pub cause: u8,
+    /// The stop code, saturated at 15.
+    pub code: u8,
+    pub epc: u32,
+    /// Crash resets in a row, this one included (1..=15, saturating).
+    pub count: u8,
+}
+
+fn check(w0_high: u32, epc: u32) -> u32 {
+    let x = w0_high ^ epc ^ (epc >> 16) ^ 0x5A5A;
+    (x ^ (x >> 4) ^ (x >> 8) ^ (x >> 12)) & 0xF
+}
+
+impl Record {
+    /// The record for a crash now: `prev` is what the store held at this boot (its count carries on).
+    pub fn new(kind: Kind, core: usize, mcause: u32, code: u32, epc: u32, prev: Option<Record>) -> Record {
+        let c: Cause = crate::trap::decode(mcause);
+        Record {
+            kind,
+            core: (core & 1) as u8,
+            interrupt: c.interrupt,
+            cause: c.code.min(255) as u8,
+            code: code.min(CODE_MAX as u32) as u8,
+            epc,
+            count: next_count(prev),
+        }
+    }
+
+    /// The two store words: [LP_STORE12, LP_STORE14].
+    /// word 0: tag 31..24, count 23..20, kind 19..18, core 17, interrupt 16, cause 15..8, code 7..4, check 3..0.
+    pub fn encode(&self) -> [u32; 2] {
+        let high = TAG << 24
+            | (self.count.min(COUNT_MAX) as u32) << 20
+            | self.kind.bits() << 18
+            | ((self.core & 1) as u32) << 17
+            | (self.interrupt as u32) << 16
+            | (self.cause as u32) << 8
+            | (self.code.min(CODE_MAX) as u32) << 4;
+        [high | check(high, self.epc), self.epc]
+    }
+
+    /// None for anything the kernel did not write: a power-on 0, a foreign tag, a bad check, a zero count.
+    pub fn decode(w: [u32; 2]) -> Option<Record> {
+        let high = w[0] & !0xF;
+        if w[0] >> 24 != TAG || w[0] & 0xF != check(high, w[1]) {
+            return None;
+        }
+        let count = ((w[0] >> 20) & 0xF) as u8;
+        if count == 0 {
+            return None;
+        }
+        Some(Record {
+            kind: Kind::from_bits((w[0] >> 18) & 3)?,
+            core: ((w[0] >> 17) & 1) as u8,
+            interrupt: (w[0] >> 16) & 1 != 0,
+            cause: (w[0] >> 8) as u8,
+            code: ((w[0] >> 4) & 0xF) as u8,
+            epc: w[1],
+            count,
+        })
+    }
+}
+
+/// The count a new crash gets: one more than the stored run, 1 without one.
+pub fn next_count(prev: Option<Record>) -> u8 {
+    prev.map_or(1, |r| r.count.saturating_add(1).min(COUNT_MAX))
+}
+
+/// May this crash reset the badge, or has the run of crash resets used the budget up (halt)?
+pub fn may_reset(count: u8) -> bool {
+    count <= RESET_BUDGET
+}
+
+/// What one `Watch::step` asks core 0 to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Step {
+    /// Feed the RWDT now.
+    pub feed: bool,
+    /// Healthy for `CONFIRM_MS`: confirm the boot (once).
+    pub confirm: bool,
+    /// Healthy for `STABLE_MS`: clear the crash count (once).
+    pub stable: bool,
+    /// This core's heartbeat has been silent for `HANG_MS` (reported once).
+    pub hang: Option<usize>,
+}
+
+/// Core 0's watch over both cores' heartbeats (free-running counters, compared for change only, so they may wrap).
+/// Times are milliseconds on one monotonic clock.
+#[derive(Debug, Clone, Copy)]
+pub struct Watch {
+    last_feed: u64,
+    at_feed: [u32; 2],
+    last: [u32; 2],
+    seen: [u64; 2],
+    /// Start of the current healthy run; None after a late feed until the next one.
+    run: Option<u64>,
+    confirmed: bool,
+    stable: bool,
+    hung: bool,
+}
+
+impl Watch {
+    /// The watch from `now` with the heartbeats as they are: both count as just seen.
+    pub fn new(now: u64, beats: [u32; 2]) -> Watch {
+        Watch {
+            last_feed: now,
+            at_feed: beats,
+            last: beats,
+            seen: [now; 2],
+            run: Some(now),
+            confirmed: false,
+            stable: false,
+            hung: false,
+        }
+    }
+
+    pub fn step(&mut self, now: u64, beats: [u32; 2]) -> Step {
+        let mut s = Step::default();
+        for (i, &b) in beats.iter().enumerate() {
+            if b != self.last[i] {
+                self.last[i] = b;
+                self.seen[i] = now;
+            }
+        }
+        if let Some(h) = (0..2).find(|&i| now.saturating_sub(self.seen[i]) >= HANG_MS) {
+            self.run = None;
+            if !self.hung {
+                self.hung = true;
+                s.hang = Some(h);
+            }
+            return s;
+        }
+        let since = now.saturating_sub(self.last_feed);
+        if since >= FEED_MS && (0..2).all(|i| beats[i] != self.at_feed[i]) {
+            if since >= GAP_MS {
+                self.run = None;
+            }
+            s.feed = true;
+            self.last_feed = now;
+            self.at_feed = beats;
+            self.run.get_or_insert(now);
+        } else if since >= GAP_MS {
+            self.run = None;
+        }
+        if let Some(start) = self.run {
+            let up = now.saturating_sub(start);
+            if !self.confirmed && up >= CONFIRM_MS {
+                self.confirmed = true;
+                s.confirm = true;
+            }
+            if !self.stable && up >= STABLE_MS {
+                self.stable = true;
+                s.stable = true;
+            }
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use proptest::prelude::*;
+
+    fn rec(kind: Kind, count: u8) -> Record {
+        Record { kind, core: 1, interrupt: false, cause: 5, code: 3, epc: 0x4FF1_2344, count }
+    }
+
+    #[test]
+    fn a_record_round_trips() {
+        for kind in [Kind::Stop, Kind::Panic, Kind::Hang] {
+            for count in 1..=15 {
+                let r = rec(kind, count);
+                assert_eq!(Record::decode(r.encode()), Some(r));
+            }
+        }
+    }
+
+    #[test]
+    fn power_on_and_foreign_values_are_no_record() {
+        assert_eq!(Record::decode([0, 0]), None, "power-on");
+        assert_eq!(Record::decode([0xFFFF_FFFF, 0xFFFF_FFFF]), None);
+        let mut w = rec(Kind::Panic, 2).encode();
+        w[1] ^= 4; // epc changed: the check no longer matches
+        assert_eq!(Record::decode(w), None);
+        let w = rec(Kind::Panic, 2).encode();
+        assert_eq!(Record::decode([w[0] & 0x00FF_FFFF | 0x4C << 24, w[1]]), None, "the stage's backstop tag");
+    }
+
+    #[test]
+    fn new_decodes_mcause_and_carries_the_count() {
+        // CLIC mcause of a load fault from M: mpp 3 and mpie set above the code
+        let r = Record::new(Kind::Stop, 0, 0x3800_0005, 3, 0x4FF1_0000, None);
+        assert_eq!((r.interrupt, r.cause, r.code, r.count, r.core), (false, 5, 3, 1, 0));
+        let r2 = Record::new(Kind::Panic, 1, 0x8000_0007, 99, 0, Some(r));
+        assert_eq!((r2.interrupt, r2.cause, r2.code, r2.count, r2.core), (true, 7, 15, 2, 1));
+        assert_eq!(Record::new(Kind::Stop, 0, 0xFFF, 0, 0, None).cause, 255, "saturates");
+    }
+
+    #[test]
+    fn the_budget_resets_three_times_then_halts() {
+        let mut prev = None;
+        let mut resets = 0;
+        for _ in 0..10 {
+            let r = Record::new(Kind::Panic, 0, 0, 2, 0, prev);
+            if !may_reset(r.count) {
+                break;
+            }
+            resets += 1;
+            prev = Record::decode(r.encode());
+        }
+        assert_eq!(resets, RESET_BUDGET);
+        assert_eq!(next_count(Some(rec(Kind::Stop, 15))), 15, "saturates");
+    }
+
+    fn beats_at(t: u64) -> [u32; 2] {
+        [t as u32, (t / 2) as u32]
+    }
+
+    #[test]
+    fn feeds_only_while_both_beat_and_confirms_once_after_ten_seconds() {
+        let mut w = Watch::new(0, [0, 0]);
+        let (mut feeds, mut confirms, mut first_confirm) = (0, 0, None);
+        for t in 1..=20_000u64 {
+            let s = w.step(t, beats_at(t));
+            assert_eq!(s.hang, None);
+            feeds += s.feed as u32;
+            if s.confirm {
+                confirms += 1;
+                first_confirm.get_or_insert(t);
+            }
+        }
+        assert_eq!(feeds, 80, "every 250 ms");
+        assert_eq!((confirms, first_confirm), (1, Some(CONFIRM_MS)));
+    }
+
+    #[test]
+    fn a_stalled_core_stops_the_feed_then_is_a_hang() {
+        let mut w = Watch::new(0, [0, 0]);
+        let mut last_feed = 0;
+        let mut hang = None;
+        for t in 1..=5_000u64 {
+            // core 1 stops at 1 s; core 0 keeps beating
+            let s = w.step(t, [t as u32, t.min(1_000) as u32]);
+            if s.feed {
+                last_feed = t;
+            }
+            if let Some(h) = s.hang {
+                assert!(hang.is_none(), "reported once");
+                hang = Some((h, t));
+            }
+            assert!(!s.confirm);
+        }
+        assert_eq!(last_feed, 1_000, "no feed once core 1 is silent");
+        assert_eq!(hang, Some((1, 1_000 + HANG_MS)));
+    }
+
+    #[test]
+    fn a_late_feed_restarts_the_confirm_timer() {
+        let mut w = Watch::new(0, [0, 0]);
+        let mut confirm = None;
+        for t in 1..=30_000u64 {
+            // both beats pause 6 s..8 s (2 s: late feed, no hang)
+            let b = if (6_000..8_000).contains(&t) { beats_at(6_000) } else { beats_at(t) };
+            let s = w.step(t, b);
+            assert_eq!(s.hang, None);
+            if s.confirm {
+                confirm = Some(t);
+            }
+        }
+        assert_eq!(confirm, Some(8_000 + CONFIRM_MS), "the run restarts at the first feed after the gap");
+    }
+
+    #[test]
+    fn stable_after_ten_minutes_once() {
+        let mut w = Watch::new(0, [0, 0]);
+        let mut stable = std::vec::Vec::new();
+        for t in (10..=700_000u64).step_by(10) {
+            if w.step(t, beats_at(t)).stable {
+                stable.push(t);
+            }
+        }
+        assert_eq!(stable, [STABLE_MS]);
+    }
+
+    proptest! {
+        #[test]
+        fn decode_never_panics_and_round_trips_what_it_accepts(a in any::<u32>(), b in any::<u32>()) {
+            if let Some(r) = Record::decode([a, b]) {
+                prop_assert_eq!(r.encode(), [a, b]);
+            }
+        }
+
+        #[test]
+        fn no_feed_without_both_beats(steps in proptest::collection::vec((1u64..400, any::<bool>(), any::<bool>()), 1..200)) {
+            let mut w = Watch::new(0, [0, 0]);
+            let (mut t, mut b) = (0u64, [0u32, 0u32]);
+            let mut at_feed = b;
+            for (dt, a0, a1) in steps {
+                t += dt;
+                b[0] = b[0].wrapping_add(a0 as u32);
+                b[1] = b[1].wrapping_add(a1 as u32);
+                if w.step(t, b).feed {
+                    prop_assert!(b[0] != at_feed[0] && b[1] != at_feed[1]);
+                    at_feed = b;
+                }
+            }
+        }
+    }
+}

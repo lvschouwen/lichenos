@@ -173,5 +173,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     #[cfg(feature = "esp32p4")]
     platform::enter_fatal();
     kprintln!("KERNEL PANIC: {info}");
+    // prod: the crash record names the panic (exit's own record then keeps it), then exit resets or parks.
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    health::record_here(lichen_kcore::crash::Kind::Panic, 2);
     platform::exit(2)
 }

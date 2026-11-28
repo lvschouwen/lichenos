@@ -1,3 +1,288 @@
-//! Kernel health (#659 phase 2): the RWDT feed from the healthy path, the crash record, the bounded reset and
-//! `bootstate::confirm_good`. An empty seam until that slice fills it; its `mod` line in main.rs is in both esp32p4
-//! profiles, so the slice gates what it needs from inside this file and never edits main.rs.
+//! Kernel health (#659 phase 2, prod only): the RWDT fed from the healthy path, the crash record, the bounded reset
+//! and `bootstate::confirm_good`. The policy is `lichen_kcore::crash` (host-tested); this is the glue.
+//!
+//! - Heartbeats: each hart's tick bumps its counter (`beat`, from `platform::timer_rearm`): core 1's trap path and
+//!   idle loop, core 0's serve loop. A hart stuck with its tick dead stops beating.
+//! - `ready` (core 0, after `kernel ready`): takes the RWDT over at `RWDT_MS` (the stage handed it over at 10 s) and
+//!   starts the watch. `poll` (core 0's serve loop) feeds only when both heartbeats advanced, confirms the boot after
+//!   `CONFIRM_MS` healthy, clears the crash count after `STABLE_MS`, and turns a heartbeat silent for `HANG_MS` into a
+//!   hang crash.
+//! - Crash: `record` on the hart that failed (first writer wins: core 1's record survives core 0's follow-up stop),
+//!   then `reset_or_halt` on core 0: a system reset while the run of crash resets is within `RESET_BUDGET`, else the
+//!   RWDT off and park. The RWDT stays armed through the dump, so a hung crash path still resets.
+//!
+//! Armed (RWDT, crash store, reset) only on a stage boot, or in the `health-bench` image: a load-ram prod run keeps the
+//! dev path (no watchdog, log and park), so every other bench of the prod image behaves as before.
+#![cfg(not(feature = "check"))]
+use crate::global::Global;
+use crate::kprintln;
+use crate::platform::hw;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use lichen_kcore::crash::{self as kc, Kind, Record, Watch};
+
+static BEATS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Set by `arm` (a stage boot, from BootInfo on; the bench image always): a crash is stored and resets, and `ready`
+/// takes the RWDT over.
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// The first crash of this boot is recorded; later ones (core 0 stopping after core 1) keep it.
+static RECORDED: AtomicBool = AtomicBool::new(false);
+/// Core 0's watch, set by `ready`, used only by `poll`.
+static WATCH: Global<Option<Watch>> = Global::new(None);
+
+/// Core 0 only: RWDT feeds so far and the time of the last one (ms), for `feed_stats`.
+static FEEDS: Global<(u32, u64)> = Global::new((0, 0));
+
+/// The kernel's RWDT feed tracking, for the console's `wdt` command (#660).
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // first reader: #660's `wdt` command
+pub struct FeedStats {
+    /// The kernel owns the RWDT and feeds it (a stage boot, or the bench image).
+    pub armed: bool,
+    pub feeds: u32,
+    /// Since the last feed; None before the first one.
+    pub since_feed_ms: Option<u64>,
+    /// The armed timeout as the hardware holds it (0 when it is off).
+    pub timeout_ms: u64,
+}
+
+/// Feed tracking. Core 0 only (the serve loop and its services).
+#[allow(dead_code)] // first caller: #660's `wdt` command
+pub fn feed_stats() -> FeedStats {
+    // SAFETY: core 0 only; a copy, the borrow ends here.
+    let (feeds, last) = unsafe { *FEEDS.get() };
+    let armed = ARMED.load(Ordering::Acquire);
+    FeedStats {
+        armed,
+        feeds,
+        since_feed_ms: (feeds > 0).then(|| now_ms().saturating_sub(last)),
+        timeout_ms: if hw::rwdt::enabled() { hw::rwdt::timeout_ms() } else { 0 },
+    }
+}
+
+/// The bench image's fault injection (`LICHEN_HEALTH_BENCH` at build time): `hang` silences core 1's heartbeat,
+/// `wdt` stops core 0's feed, `panic` panics core 0, each `BENCH_AT_MS` after `ready`; `budget` seeds the store at
+/// the reset budget first, so its panic halts.
+#[cfg(feature = "health-bench")]
+const BENCH: &str = match option_env!("LICHEN_HEALTH_BENCH") {
+    Some(m) => m,
+    None => "",
+};
+#[cfg(feature = "health-bench")]
+const BENCH_AT_MS: u64 = 20_000;
+#[cfg(feature = "health-bench")]
+static BENCH_START: Global<u64> = Global::new(0);
+#[cfg(feature = "health-bench")]
+static BENCH_ON: AtomicBool = AtomicBool::new(false);
+
+/// This hart's tick: the healthy path. Wrapping, compared for change only.
+pub fn beat() {
+    let h = crate::smp::hartid() & 1;
+    #[cfg(feature = "health-bench")]
+    if h == 1 && BENCH == "hang" && BENCH_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    BEATS[h].fetch_add(1, Ordering::Relaxed);
+}
+
+fn beats() -> [u32; 2] {
+    [BEATS[0].load(Ordering::Relaxed), BEATS[1].load(Ordering::Relaxed)]
+}
+
+fn now_ms() -> u64 {
+    lichen_kcore::timebase::ticks_to_us(hw::clint::mtime(), crate::timebase::hz()) / 1000
+}
+
+/// Arm the crash path (store and reset) from the moment the BootInfo is accepted, so a stop or panic anywhere in boot
+/// is recorded and counted too (the stage's 10 s RWDT is still running then; `ready` retimes it). kmain's
+/// `bootstate::at_boot` calls it; the bench image arms from the start.
+pub fn arm() {
+    ARMED.store(true, Ordering::Release);
+}
+
+/// Core 0, once, after `kernel ready` and before `serve`.
+pub fn ready() {
+    #[cfg(feature = "health-bench")]
+    if BENCH == "budget" {
+        // The run of crash resets already at the budget: the bench's panic must halt, not reset.
+        let seed = Record::new(Kind::Panic, 0, 0, 2, 0, None);
+        let seed = Record { count: kc::RESET_BUDGET, ..seed };
+        hw::rwdt::crash_store_write(seed.encode());
+    }
+    let armed = ARMED.load(Ordering::Acquire);
+    let last = Record::decode(hw::rwdt::crash_store_read());
+    match last {
+        Some(r) => kprintln!("kernel: last crash: {}", Line(&r, None)),
+        None => kprintln!("kernel: no crash record"),
+    }
+    if armed {
+        hw::rwdt::set_timeout(kc::RWDT_MS);
+        kprintln!(
+            "kernel: RWDT {} ms, fed while both cores beat; confirm after {} s healthy",
+            kc::RWDT_MS,
+            kc::CONFIRM_MS / 1000
+        );
+    } else {
+        kprintln!("kernel: load-ram: RWDT not armed, a crash parks (no reset, nothing stored)");
+    }
+    let now = now_ms();
+    // SAFETY: core 0, before `serve` (the only caller of `poll`); no other reference to WATCH is live.
+    unsafe { *WATCH.get() = Some(Watch::new(now, beats())) };
+    #[cfg(feature = "health-bench")]
+    {
+        // SAFETY: core 0 only, as WATCH.
+        unsafe { *BENCH_START.get() = now };
+        kprintln!("kernel: health bench, mode '{BENCH}' at +{} s, dry bootstate", BENCH_AT_MS / 1000);
+    }
+}
+
+/// Core 0's serve loop, every pass.
+pub fn poll() {
+    let now = now_ms();
+    // SAFETY: core 0's serve loop only; the borrow ends in this call.
+    let Some(w) = (unsafe { WATCH.get() }).as_mut() else { return };
+    let s = w.step(now, beats());
+    #[cfg(feature = "health-bench")]
+    let starve = bench(now);
+    #[cfg(not(feature = "health-bench"))]
+    let starve = false;
+    if s.feed && !starve && ARMED.load(Ordering::Relaxed) {
+        hw::rwdt::feed();
+        // SAFETY: core 0's serve loop only, as WATCH.
+        let f = unsafe { FEEDS.get() };
+        f.0 = f.0.wrapping_add(1);
+        f.1 = now;
+    }
+    if s.confirm {
+        confirm();
+    }
+    if s.stable && ARMED.load(Ordering::Relaxed) && Record::decode(hw::rwdt::crash_store_read()).is_some() {
+        hw::rwdt::crash_store_write([0, 0]);
+        kprintln!("kernel: stable for {} s: crash count cleared", kc::STABLE_MS / 1000);
+    }
+    if let Some(core) = s.hang {
+        kprintln!("kernel: core {core} heartbeat silent for {} ms", kc::HANG_MS);
+        record(Kind::Hang, core, 0, 0, 0, 6);
+        crate::platform::exit(6);
+    }
+}
+
+#[cfg(feature = "health-bench")]
+fn bench(now: u64) -> bool {
+    // SAFETY: core 0 only.
+    let due = now.saturating_sub(unsafe { *BENCH_START.get() }) >= BENCH_AT_MS;
+    if due && !BENCH_ON.swap(true, Ordering::Relaxed) {
+        kprintln!("kernel: health bench: '{BENCH}' now");
+        if BENCH == "panic" || BENCH == "budget" {
+            panic!("health bench panic");
+        }
+    }
+    due && BENCH == "wdt"
+}
+
+#[cfg(not(feature = "health-bench"))]
+fn confirm() {
+    let c = crate::bootstate::confirm_good();
+    kprintln!("kernel: healthy for {} s: confirm {}", kc::CONFIRM_MS / 1000, Confirmed(&c));
+}
+
+#[cfg(feature = "health-bench")]
+fn confirm() {
+    let d = crate::bootstate::dry::confirm_good();
+    let seq = |r: Option<boot_core::bootstate::Record>| r.map_or(0, |r| r.seq);
+    match d.confirm {
+        Some(c) => kprintln!(
+            "kernel: healthy for {} s: DRY confirm (RAM copy, no flash write; stand-in {}): {}; seq {} -> {}, slot states {:?}",
+            kc::CONFIRM_MS / 1000,
+            d.stand_in,
+            Confirmed(&c),
+            seq(d.before),
+            seq(d.after),
+            d.after.map(|r| [r.slots[0].state, r.slots[1].state])
+        ),
+        None => kprintln!("kernel: DRY confirm: the bootstate sectors could not be read"),
+    }
+}
+
+/// By hand: a derived Debug of the record pulls in about 3 KB of formatting (review budget, prod).
+struct Confirmed<'a>(&'a boot_core::bootstate_write::Confirm);
+impl core::fmt::Display for Confirmed<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use boot_core::bootstate_write::Good;
+        match self.0.good {
+            Good::Safe => write!(f, "nothing (SAFE boot)")?,
+            Good::NoWrite => write!(f, "no bootstate write (no BootInfo or a foreign layout)")?,
+            Good::Wrote(r) => write!(f, "GOOD written, seq {}", r.seq)?,
+            Good::Already => write!(f, "already GOOD")?,
+            Good::Failed(e) => write!(f, "FAILED {e:?}")?,
+        }
+        write!(f, ", backstop cleared {}", self.0.backstop_cleared)
+    }
+}
+
+/// The crash record line: what is stored, plus tval when it is this boot's.
+struct Line<'a>(&'a Record, Option<usize>);
+impl core::fmt::Display for Line<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let r = self.0;
+        let kind = match r.kind {
+            Kind::Stop => "stop",
+            Kind::Panic => "panic",
+            Kind::Hang => "hang",
+        };
+        write!(
+            f,
+            "{kind} core {} code {} mcause {}{} mepc {:#x}",
+            r.core,
+            r.code,
+            if r.interrupt { "irq " } else { "" },
+            r.cause,
+            r.epc
+        )?;
+        if let Some(t) = self.1 {
+            write!(f, " mtval {t:#x}")?;
+        }
+        write!(f, ", crash {} in a row (budget {})", r.count, kc::RESET_BUDGET)
+    }
+}
+
+/// Record this boot's crash on the hart that failed: logged with cause, epc, tval and core, and stored when armed.
+/// Only the first call of a boot records. Any hart, any state (the console is already raw on a fatal path).
+pub fn record(kind: Kind, core: usize, mcause: u32, epc: u32, tval: usize, code: u32) {
+    if RECORDED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let prev = Record::decode(hw::rwdt::crash_store_read());
+    let r = Record::new(kind, core, mcause, code, epc, prev);
+    let stored = ARMED.load(Ordering::Acquire) && hw::rwdt::crash_store_write(r.encode());
+    kprintln!("KERNEL CRASH RECORD {} ({})", Line(&r, Some(tval)), if stored { "stored" } else { "not stored" });
+}
+
+/// Stop code 3: `trap::kernel_fault`, whose trap CSRs are the fault's own.
+const KERNEL_FAULT: u32 = 3;
+
+/// `record` on this hart, with its trap CSRs for a kernel fault. After a panic or any other stop they would be some
+/// earlier trap's (the bench's panic showed the ROM's), so they are recorded as 0 rather than mislead.
+pub fn record_here(kind: Kind, code: u32) {
+    let (cause, epc, tval) = if kind == Kind::Stop && code == KERNEL_FAULT {
+        (crate::csr::mcause(), crate::csr::mepc(), crate::csr::mtval())
+    } else {
+        (0, 0, 0)
+    };
+    record(kind, crate::smp::hartid(), cause as u32, epc as u32, tval, code);
+}
+
+/// Core 0 after the record: reset while the run of crash resets is within the budget; past it, the RWDT off and back
+/// to the caller, which parks. Unarmed (load-ram): back to the caller at once.
+pub fn reset_or_halt() {
+    if !ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let count = Record::decode(hw::rwdt::crash_store_read()).map_or(1, |r| r.count);
+    if kc::may_reset(count) {
+        kprintln!("kernel: system reset (crash {count} of {} in a row)", kc::RESET_BUDGET);
+        crate::platform::flush();
+        hw::rwdt::system_reset();
+    }
+    hw::rwdt::off();
+    kprintln!("kernel: {count} crash resets in a row: halted, RWDT off (power-cycle or reset to retry)");
+}

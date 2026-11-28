@@ -5,11 +5,13 @@
 pub mod account;
 pub mod check;
 pub mod console;
+pub mod crash;
 pub mod forward;
 pub mod handles;
 pub mod image;
 pub mod l2;
 pub mod mailbox;
+pub mod nor;
 pub mod palloc;
 pub mod perf;
 pub mod pma;

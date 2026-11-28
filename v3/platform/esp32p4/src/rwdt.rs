@@ -1,6 +1,6 @@
 //! The LP RTC watchdog (RWDT) after the boot stage hands it over (#615 boot contract). A stage-booted kernel may find
 //! it armed (stage 0 = RESET_SYSTEM) and owns it from then on; the kernel's feed policy (both cores' heartbeats) is
-//! #659's. Registers from the v1.0 headers (lp_wdt_reg.h, hw_ver1), the same ones the stage drives
+//! #659's (kernel health.rs), which also keeps its crash record here and resets the chip. Registers from the v1.0 headers (lp_wdt_reg.h, hw_ver1), the same ones the stage drives
 //! (v3/boot/boot-esp32p4 hw.rs). Under load-ram the ROM leaves it disabled; `feed` on a disabled RWDT is harmless.
 //! The register values are pure functions (host-tested); the MMIO wrappers only write them.
 use crate::mmio::{read32, write32};
@@ -88,6 +88,44 @@ pub fn off() {
         write32(WPROTECT, WKEY);
         write32(CONFIG0, config0_off(read32(CONFIG0)));
         write32(WPROTECT, 0);
+    }
+}
+
+// ---- the kernel's crash store and the system reset (#659 phase 2) ----
+/// LP_SYSTEM_REG_LP_STORE12 and LP_STORE14 (lp_system_reg.h hw_ver1, DR_REG_LP_SYS_BASE 0x5011_0000 + 0x5C / 0x64):
+/// the kernel's crash record (`lichen_kcore::crash`). The ROM and IDF use STORE0..11 and 15, the stage 13 (its
+/// backstop, bench-proven to survive the RWDT's RESET_SYSTEM); 12 and 14 sit in the same LP register file. A power-on
+/// clears them to 0.
+const LP_STORE12: usize = 0x5011_005C;
+const LP_STORE14: usize = 0x5011_0064;
+
+/// The two crash-store words, [STORE12, STORE14].
+pub fn crash_store_read() -> [u32; 2] {
+    // SAFETY: two LP_SYSTEM general-purpose store registers, reads without side effects.
+    unsafe { [read32(LP_STORE12), read32(LP_STORE14)] }
+}
+
+/// Write the crash store; true when both words read back.
+pub fn crash_store_write(w: [u32; 2]) -> bool {
+    // SAFETY: LP_SYSTEM general-purpose store registers nothing else in the kernel, the stage or the ROM uses.
+    unsafe {
+        write32(LP_STORE14, w[1]);
+        write32(LP_STORE12, w[0]);
+    }
+    crash_store_read() == w
+}
+
+/// ROM `software_reset()` (esp32p4.rom.ld and rom.eco0_4.ld: 0x4fc00094, IDF's esp_rom_software_reset_system), the
+/// stage's download-mode reset without the download bit: a system reset; the LP domain (LP_STORE) survives.
+const ROM_SOFTWARE_RESET: usize = 0x4FC0_0094;
+
+/// Reset the chip (both cores) into a normal boot. The RWDT is left as it is: should the ROM call not reset, the
+/// armed watchdog still does.
+pub fn system_reset() -> ! {
+    // SAFETY: a fixed ROM entry point of this chip that does not return.
+    unsafe {
+        let f: extern "C" fn() -> ! = core::mem::transmute(ROM_SOFTWARE_RESET);
+        f()
     }
 }
 

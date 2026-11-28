@@ -134,6 +134,10 @@ impl core::fmt::Display for Boot {
 #[cfg(not(feature = "check"))]
 /// `on_boot` for whatever kmain recognised in a1 (prod's entry, before anything else touches the hardware).
 pub fn at_boot(info: Option<Result<BootInfo, BootInfoError>>) -> Boot {
+    // A stage boot (or the health bench image): the crash path stores and resets from here on (#659 phase 2).
+    if cfg!(feature = "health-bench") || matches!(info, Some(Ok(_))) {
+        crate::health::arm();
+    }
     match info {
         None => Boot::NoBootInfo,
         Some(Err(e)) => Boot::Invalid(e),
@@ -142,12 +146,87 @@ pub fn at_boot(info: Option<Result<BootInfo, BootInfoError>>) -> Boot {
 }
 
 /// The booted slot GOOD (v3 layout), then the LP_STORE13 backstop cleared; nothing on a SAFE boot, no clear after a
-/// failed write (`bootstate_write::confirm`). For prod after 10 s stable with services up (#659 phase 2).
-// No caller until #659 phase 2 wires prod.
-#[allow(dead_code)]
+/// failed write (`bootstate_write::confirm`). prod's `health` calls it after 10 s of healthy uptime (#659 phase 2).
+#[cfg_attr(any(feature = "check", feature = "health-bench"), allow(dead_code))]
 pub fn confirm_good() -> bw::Confirm {
     // SAFETY: core 0; `on_boot` wrote it before anything that calls this ran.
     let info = unsafe { *BOOTED.get() };
     let mut f = SpiFlash::take();
     bw::confirm(f.as_mut(), info.as_ref(), hw::backstop::confirm)
+}
+
+/// The health bench image (#659 phase 2, feature `health-bench`): `confirm_good` against a RAM copy of bootstate A/B,
+/// so the bench runs the writer's reads, erase, program and read-back on the badge without a flash write. The copy
+/// starts as the real sectors (one read); without a BootInfo (load-ram) a stand-in for the record's preferred slot is
+/// confirmed: the slot that is not GOOD yet, so the copy takes a write. The backstop clear is skipped (reported as done): LP_STORE13 stays the stage's.
+#[cfg(feature = "health-bench")]
+pub mod dry {
+    use super::*;
+    use boot_core::bootstate_write::FlashWrite;
+    use boot_core::flash::{FlashError, FlashRead};
+    use lichen_kcore::nor::Nor;
+
+    const LEN: usize = layout::BOOTSTATE.size as usize;
+    /// Zeroed: .bss, no image bytes; `confirm_good` loads it from flash first.
+    static RAM: Global<[u8; LEN]> = Global::new([0; LEN]);
+
+    struct Sink<'a>(Nor<'a>);
+    impl FlashRead for Sink<'_> {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            self.0.read(offset, buf).map_err(|_| FlashError)
+        }
+    }
+    impl FlashWrite for Sink<'_> {
+        fn erase_sector(&mut self, offset: u32) -> Result<(), FlashError> {
+            self.0.erase_sector(offset).map_err(|_| FlashError)
+        }
+        fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            self.0.program(offset, data).map_err(|_| FlashError)
+        }
+    }
+
+    /// What the dry confirm did, and the record the RAM copy holds afterwards.
+    pub struct Dry {
+        pub confirm: Option<bw::Confirm>,
+        pub before: Option<boot_core::bootstate::Record>,
+        pub after: Option<boot_core::bootstate::Record>,
+        pub stand_in: bool,
+    }
+
+    pub fn confirm_good() -> Dry {
+        let mut dry = Dry { confirm: None, before: None, after: None, stand_in: false };
+        // SAFETY: core 0, called once from `health::poll`; no other reference to RAM exists.
+        let ram = unsafe { RAM.get() };
+        {
+            let Some(mut f) = SpiFlash::take() else { return dry };
+            if f.read(layout::BOOTSTATE.offset, ram).is_err() {
+                return dry;
+            }
+        }
+        let Some(nor) = Nor::new(layout::BOOTSTATE.offset, ram) else { return dry };
+        let mut sink = Sink(nor);
+        dry.before = bw::read_current(&mut sink).ok().and_then(|c| c.rec);
+        // SAFETY: core 0; `on_boot` wrote it before anything that calls this ran.
+        let info = unsafe { *BOOTED.get() }.unwrap_or_else(|| {
+            dry.stand_in = true;
+            // The slot that is not GOOD yet, so the RAM copy takes a real erase, program and read-back (confirming
+            // an already GOOD slot is a no-op that tests nothing).
+            let slot = dry.before.map_or(0, |r| {
+                let p = r.preferred & 1;
+                if r.slots[p as usize].state == State::Good {
+                    p ^ 1
+                } else {
+                    p
+                }
+            });
+            let mut sha256 = [0u8; 32];
+            if let Some(r) = dry.before {
+                sha256[..8].copy_from_slice(&r.slots[slot as usize].sha8);
+            }
+            BootInfo { slot, layout_id: layout::LAYOUT_ID, sha256, ..BootInfo::default() }
+        });
+        dry.confirm = Some(bw::confirm(Some(&mut sink), Some(&info), || true));
+        dry.after = bw::read_current(&mut sink).ok().and_then(|c| c.rec);
+        dry
+    }
 }

@@ -45,6 +45,7 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) ->
         stop("core 1 took no OP_PROCS", 5);
     }
     kprintln!("kernel ready: {n} apps on core 1, core 0 serves");
+    crate::health::ready();
     platform::flush();
     super::serve::serve(&mut l)
 }
