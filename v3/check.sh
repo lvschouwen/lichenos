@@ -132,7 +132,7 @@ step "image check (RAM-only, inside the limits), both profiles"
 PROD_LOAD_LIMIT=153600
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622; do
   limit=()
-  if [ $k = kernel ]; then limit=(--load-limit $PROD_LOAD_LIMIT); fi
+  if [ $k = kernel ]; then limit=(--load-limit "$PROD_LOAD_LIMIT"); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
