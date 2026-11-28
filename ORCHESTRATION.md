@@ -52,7 +52,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 1. Agents: `ListAgents`; note who is still running and who finished but shows running.
 2. `orchestration/tools/recover.sh`: worktrees, lane and review records reconciled against git, the next actions.
 3. Reconcile every FLAG it prints (checkpoint not on branch, branch missing, slot dirty but ready, stale record): fix the record with `lane.py set`, or message the owner.
-4. Reviews: resume each pending one as a delta (the printed range); post finished ones with `orchestration/tools/publish-review.sh <file>` (prints the command, main runs it).
+4. Reviews (v3 reviews use `lichen-reviewer`, which also covers Rust and asm and writes its own record): resume each pending one as a delta (the printed range); post finished ones with `orchestration/tools/publish-review.sh <file>` (prints the command, main runs it).
 5. Merge-ready: lanes listed under READY TO MERGE (ready-to-merge, no wip commits, ok review): rebase, gate, merge one at a time.
 6. Resume: for each PRESERVE slot or interrupted lane, restart the owner from its wip checkpoint and `next:` line in the same slot; never reset a slot with unfinished work.
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.

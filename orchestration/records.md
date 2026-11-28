@@ -52,6 +52,12 @@ One per reviewer, appended as each finding is confirmed, never only at the end (
 Squash or reword it before `ready-for-review`. An agent commits a wip checkpoint whenever it has working progress, then runs
 `lane.py set <issue> checkpoint=<sha> status=wip-checkpoint next=...`.
 
+## Reviewers without write access
+A reviewer that cannot run `review.py` (the global read-only reviewers such as rust-reviewer) sends each finding to
+team-lead with SendMessage the moment it is confirmed (severity, file:line, defect, scenario, fix), and the coverage
+and verdict at the end. Main records them with `review.py add|coverage|verdict`. `lichen-reviewer` is allowed to call
+`review.py` itself and does.
+
 ## Recovery
 `orchestration/tools/recover.sh` prints a deterministic, read-only report (worktrees, lanes reconciled against git, pending
 reviews with their delta range, merge-ready lanes, bench lock and jobs, numbered next actions). It never deletes or resets
