@@ -104,17 +104,21 @@ pub fn run(t: &mut Tally) -> Option<Link> {
         ),
     );
 
-    boot_state(t, &mut l);
-    pings(t, &mut l);
-    burst(t, &mut l);
-    coherence(t, &mut l);
-    timer(t, &mut l);
-    u_preempt(t, &mut l);
-    u_deny(t, &mut l);
-    // The access shapes go last on core 1: they are the likeliest to find a new hang (review H1).
-    shapes(t, &mut l);
-    // U processes on core 1 (#617) after every core 1 row: a hang there must not hide them.
-    crate::bringup_procs::run(t, &mut l, cpu_hz().0);
+    if crate::bringup::PLATFORM_ROWS {
+        boot_state(t, &mut l);
+        pings(t, &mut l);
+        burst(t, &mut l);
+        coherence(t, &mut l);
+        timer(t, &mut l);
+        u_preempt(t, &mut l);
+        u_deny(t, &mut l);
+        // The access shapes go last on core 1: they are the likeliest to find a new hang (review H1).
+        shapes(t, &mut l);
+    }
+    if crate::bringup::PROCESS_ROWS {
+        // U processes on core 1 (#617) after every core 1 row: a hang there must not hide them.
+        crate::bringup_procs::run(t, &mut l, cpu_hz().0);
+    }
     Some(l)
 }
 

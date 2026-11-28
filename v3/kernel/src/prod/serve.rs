@@ -1,0 +1,39 @@
+//! Core 0 for good (#659): the services core 1 forwards to it, and the end line of every app core 1 reports.
+use super::procmgr::APPS;
+use crate::kprintln;
+use crate::platform::{self, hw};
+use crate::smp::{self, Link, Msg, REPLY};
+use lichen_kcore::sched::{end_decode, EndLine};
+
+/// Core 0 for good: answer core 1's requests (`services`), and sleep in `wfi` between them. Core 0's own tick wakes
+/// it every millisecond with MIE clear (wfi wakes on a pending enabled line, the #612 bench), so no trap is taken and
+/// the mailbox is polled at most a tick late; the rearm drops the level line before the next wfi.
+pub(super) fn serve(l: &mut Link) -> ! {
+    platform::timer_init();
+    loop {
+        while let Some(m) = l.try_recv() {
+            if m.op == smp::OP_END {
+                report_end(m);
+            } else if m.op & REPLY == 0 {
+                crate::services::request(l, m);
+            } else {
+                l.drop_stale();
+            }
+        }
+        crate::services::poll(l);
+        platform::console_pump();
+        hw::trap::wfi();
+        platform::timer_rearm();
+    }
+}
+
+/// Core 1's OP_END: print the app's end on a line of its own.
+fn report_end(m: Msg) {
+    let Some((i, end, ticks)) = end_decode(m.a) else {
+        kprintln!("kernel: core 1 reported an end it does not encode ({:#x})", m.a[1]);
+        return;
+    };
+    let name = APPS.get(i).map_or("?", |a| a.0);
+    crate::services::close_lines();
+    kprintln!("kernel: {}", EndLine { name, end, ticks });
+}

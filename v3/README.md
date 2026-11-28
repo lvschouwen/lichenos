@@ -30,8 +30,14 @@ An emulator result is never evidence of hardware isolation.
 kernel never writes flash.
 - prod, `target/lichen/esp32p4/kernel.bin`: the persistent kernel. It boots, starts two apps on core 1 (worker, and rogue in PING mode, which exits after 100 WRITEs), serves them
   from core 0 (in `wfi` between requests), prints `kernel ready` and runs for good. No bring-up row is compiled in.
-- check, `target/lichen/esp32p4/kernel-check.bin` (features `check,perf`): the bring-up run. Banner with the build
-  id, `CHECK` rows, the isolation harness, `END`. `tools/v3_bench_report.py <log>` judges a captured log.
+- check, two images (#659 phase 2: every row in one image no longer fits the load window), each a bring-up run:
+  banner with the build id, `CHECK` rows, `END`. Both start with the same preamble rows (boot, image layout, C6
+  straps, L2, the clock, the APM seal, core 1 up and parked), so `tools/v3_bench_report.py <log>` judges each log on
+  its own; the bench runs both.
+  - `target/lichen/esp32p4/kernel-check-a.bin` (features `check-a,perf`): the platform rows (flash, timer, traps, U
+    and PMP, core 1's rows, PSRAM, APM).
+  - `target/lichen/esp32p4/kernel-check-b.bin` (features `check-b,perf`): the process stages on core 1 (#617, #618,
+    #619) and the isolation harness.
 
 The whole gate is `./check.sh` (CHECK of the v3 branch); it builds, lints and size-checks both profiles and fails if
 the prod image holds check-only code.

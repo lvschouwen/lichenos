@@ -4,9 +4,12 @@
 #   ./build.sh esp32p4 [prod|check]
 #                                RAM-only images for load-ram, both profiles unless one is named (#659):
 #                                prod  target/lichen/esp32p4/kernel.bin (+ .elf): the persistent kernel, worker + rogue(PING)
-#                                check target/lichen/esp32p4/kernel-check.bin (+ .elf): the bring-up rows, ending with
-#                                      the isolation harness, apps linked for the P4 slots (#613); built with `perf`
-#   ./build.sh esp32p4 probe-622 the check image plus the #622 APM probe rows (bench only, never release):
+#                                check the bring-up rows in two images, each inside the load window (#659 phase 2),
+#                                      both built with `perf` and after the same preamble rows:
+#                                      kernel-check-a.bin (+ .elf): the platform rows
+#                                      kernel-check-b.bin (+ .elf): the process stages and the isolation harness, apps
+#                                      linked for the P4 slots (#613)
+#   ./build.sh esp32p4 probe-622 check-a plus the #622 APM probe rows (bench only, never release):
 #                                target/lichen/esp32p4/kernel-probe-622.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
@@ -66,11 +69,15 @@ else
     "$ESPTOOL" --chip esp32p4 elf2image --min-rev-full 0 --max-rev-full 199 -o "$OUT/$3.bin" "$OUT/$3.elf" >/dev/null
     echo "kernel $1 $LICHEN_BUILD_ID: $OUT/$3.bin ($(stat -c %s "$OUT/$3.bin") bytes)"
   }
+  checks() {
+    kernel check-a esp32p4,check-a,perf kernel-check-a
+    kernel check-b esp32p4,check-b,perf kernel-check-b
+  }
   case ${2:-both} in
     prod) kernel prod esp32p4 kernel ;;
-    check) kernel check esp32p4,check,perf kernel-check ;;
-    probe-622) kernel probe-622 esp32p4,check,perf,probe-622 kernel-probe-622 ;;
-    both) kernel prod esp32p4 kernel; kernel check esp32p4,check,perf kernel-check ;;
+    check) checks ;;
+    probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
+    both) kernel prod esp32p4 kernel; checks ;;
     *) echo "unknown profile $2 (prod, check or probe-622)" >&2; exit 2 ;;
   esac
 fi

@@ -1,0 +1,42 @@
+//! The persistent kernel (#659, the prod profile): the same scheduler, loader, syscalls and trap vector as a check
+//! build, without a single bring-up row. The boot sequence on core 0:
+//! 1. boot info: kmain has validated it (#615) and done the bootstate writes, the trial bit first (#665); this logs
+//!    what they did (a load-ram boot is the dev path: no BootInfo, nothing written). GOOD (`bootstate::confirm_good`)
+//!    comes with #659 phase 2, after 10 s of stable services;
+//! 2. memory: core 0's PMA (the kernel's entries over the ROM table);
+//! 3. platform: the mtime rate, the CPU to 360 MHz (#645, #655), PSRAM at 120 MHz;
+//! 4. the scheduler: core 1 starts, core 0 loads the apps into core 1's table and hands it over (OP_PROCS); core 1 runs
+//!    them under its 1 ms tick for good, core 0 serves their forwarded syscalls and sleeps in `wfi` between requests.
+//!
+//! One trap vector (task_trap_entry, trap.S) on both harts from their first instruction: with mscratch 0 a trap in
+//! kernel code is `kernel_fault`. Each app's end is printed by core 0 (OP_END from core 1); once no app is left core 1
+//! stops, and core 0 after it. Nothing here writes flash. A fault or a kernel stop logs what it can and parks with the
+//! tick off; a crash record and a bounded reset come with #615's boot contract.
+//!
+//! Split by role (#659 phase 2), so the phase 2 slices each own one file:
+//! - `boot`: kmain's prod path on core 0, from the banner to `kernel ready` (PMA, clock, PSRAM, APM, core 1 up);
+//! - `serve`: core 0 for good, the services core 1 forwards to it and the end lines;
+//! - `procmgr`: the apps, their load into core 1's table and core 1's supervisor (`ProdSup`).
+use crate::kprintln;
+use crate::platform::{self, hw};
+
+mod boot;
+mod procmgr;
+mod serve;
+
+pub use boot::run;
+pub use procmgr::{core1_run, ProdSup};
+
+/// The banner's build id (v3/build.sh: the git sha, "-dirty" for an unclean tree).
+pub const BUILD_ID: &str = env!("LICHEN_BUILD_ID");
+
+/// The mtime value `ms` milliseconds from now.
+fn after_ms(ms: u64) -> u64 {
+    hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000)
+}
+
+/// Log why the kernel cannot go on and park (`platform::exit`).
+fn stop(why: &str, code: u32) -> ! {
+    kprintln!("kernel: {why}");
+    platform::exit(code)
+}

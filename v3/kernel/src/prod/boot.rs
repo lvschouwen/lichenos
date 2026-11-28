@@ -1,0 +1,110 @@
+//! kmain's prod path on core 0: boot info, PMA, clock, PSRAM, the APM seal, core 1 up, the apps handed over, then
+//! `serve` for good.
+use super::{after_ms, stop, BUILD_ID};
+use crate::kprintln;
+use crate::platform::{self, hw};
+use crate::smp::{self, Link, Msg};
+
+/// The production clock (#645 owner decision: CPU 360, PSRAM 120 on rev 1.0).
+const CPU_MHZ: u32 = 360;
+const CPU_TOL_PCT: u32 = 1;
+/// How long core 0 waits for core 1's UP.
+const UP_MS: u64 = 2000;
+
+/// kmain's prod path: boot, start the apps, then serve them for good.
+pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) -> ! {
+    platform::init();
+    hw::uart::spin(2_000_000); // under load-ram esptool is still reading the MEM_END reply
+    kprintln!("");
+    kprintln!("lichen-v3 {BUILD_ID} platform {} abi {} prod", platform::NAME, lichen_abi::ABI_VERSION);
+    if hart != 0 || smp::hartid() != 0 {
+        stop("kmain off core 0", 2);
+    }
+    // kmain validated the BootInfo (#615) and did the bootstate writes before this ran (#665).
+    kprintln!("kernel: boot info a1={boot_info:p}; bootstate: {writes}");
+    pma();
+    // Core 0's PMP: discovery and granularity before any view is planned (the apps' views are planned here).
+    crate::pmp::report();
+    clock();
+    match crate::psram::up() {
+        Ok(_) => kprintln!("kernel: PSRAM up at 120 MHz, mapped"),
+        Err(why) => kprintln!("kernel: PSRAM not up ({why}); apps do not use it yet"),
+    }
+    // #622: every UM allow bit of both cores cleared and no pad on CORE_GPIO before any U code runs. The U entries
+    // halt until this held (csr::require_sealed), so it comes before core 1 starts.
+    if !hw::apm::lockdown().ok() {
+        stop("APM lockdown did not hold (#622)", 4);
+    }
+    kprintln!("kernel: APM sealed for U on both cores, no pad on CORE_GPIO");
+    // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
+    platform::flush();
+    let mut l = start_core1();
+    let n = super::procmgr::load_apps();
+    let seq = l.next_seq();
+    if !l.send(Msg { op: smp::OP_PROCS, seq, a: [0; 6] }, after_ms(100)) {
+        stop("core 1 took no OP_PROCS", 5);
+    }
+    kprintln!("kernel ready: {n} apps on core 1, core 0 serves");
+    platform::flush();
+    super::serve::serve(&mut l)
+}
+
+/// Core 0's PMA: the kernel's entries (L2MEM, flash, PSRAM cacheable) over the ROM table, read back. A table that is
+/// not the ROM's is left alone, as the check build does.
+fn pma() {
+    use lichen_kcore::pma as ka;
+    let mut table = [ka::Entry::default(); ka::ENTRIES];
+    for (i, e) in table.iter_mut().enumerate() {
+        let (cfg, addr) = hw::pma::read(i);
+        *e = ka::Entry { cfg, addr };
+    }
+    if !ka::programmable(&table) {
+        kprintln!("kernel: PMA is not the ROM table, left untouched");
+        return;
+    }
+    for (i, e) in ka::kernel_entries() {
+        hw::pma::write(i, e.cfg, e.addr);
+    }
+    hw::pma::fence();
+    if !ka::kernel_entries().iter().all(|(i, e)| hw::pma::read(*i) == (e.cfg, e.addr)) {
+        stop("PMA entries did not read back", 4);
+    }
+}
+
+/// The mtime rate, then the CPU to 360 MHz through `timebase::switch`. Fails closed: with the rate unknown or the CPU
+/// not at its clock, PSRAM must not come up at 120 MHz and no tick can be trusted.
+fn clock() {
+    let m = crate::timebase::boot();
+    let Some(hz) = m.hz else { stop("mtime rate not measured", 4) };
+    kprintln!("kernel: mtime {hz} Hz at boot ({} ticks over {} SYSTIMER ticks)", m.mtime_ticks, m.systimer_ticks);
+    let sw = crate::timebase::switch(|| {
+        let mut log = |a: core::fmt::Arguments| {
+            kprintln!("{a}");
+            platform::flush();
+        };
+        // SAFETY: core 0 with nothing else running (`switch` halts otherwise), a RAM-only image: nothing runs from
+        // flash or PSRAM while the clock tree and the core supply change.
+        unsafe { hw::clock::cpu_to_360(&mut log) }
+    });
+    let mhz = sw.out.ok().and_then(|(_, after)| after);
+    if sw.m.hz.is_none() || !lichen_kcore::timebase::cpu_at(mhz, CPU_MHZ, CPU_TOL_PCT) {
+        stop("CPU not at 360 MHz after the switch", 4);
+    }
+    kprintln!(
+        "kernel: CPU {} MHz, mtime {} Hz (clock generation {} -> {}, switch {} us by SYSTIMER)",
+        mhz.unwrap_or(0),
+        crate::timebase::hz(),
+        sw.old.gen,
+        sw.new.gen,
+        sw.sys_ticks / 16
+    );
+}
+
+/// Start core 1 and wait for its UP (core 0 prints nothing meanwhile: core 1 owns the console until then).
+fn start_core1() -> Link {
+    let Some((mut l, _)) = smp::start() else { stop("core 1 stayed stalled", 5) };
+    match l.recv(after_ms(UP_MS)) {
+        Some(m) if m.op == smp::OP_UP && m.a[0] == 1 => l,
+        _ => stop("no UP from core 1", 5),
+    }
+}

@@ -1,9 +1,10 @@
 //! Lichen v3 kernel. One kernel, built per platform and profile (#659):
 //! - `qemu-virt` (always `check`): the #607 feasibility harness (single hart, M-mode kernel, apps in U-mode behind
 //!   PMP), 21 isolation cases on an emulator. Proves kernel logic only.
-//! - `esp32p4` + `check`: the RAM-only bring-up image for the real chip (#611): banner, bench CHECK lines, END.
+//! - `esp32p4` + `check`: the RAM-only bring-up run for the real chip (#611): banner, bench CHECK lines, END.
 //!   M-mode traps, the tick, PMP and core 1 are #612; the run ends with the same 21 isolation cases as qemu-virt,
-//!   apps in NOLOAD L2MEM slots (#613).
+//!   apps in NOLOAD L2MEM slots (#613). It is loaded as two images (#659 phase 2, `bringup::PLATFORM_ROWS`):
+//!   `check-a` the platform rows, `check-b` the process stages and the isolation harness.
 //! - `esp32p4` without `check` (prod): the persistent kernel (`prod`): it boots, starts its apps on core 1, serves
 //!   them from core 0 and runs for good. No row, harness or test stub is compiled in.
 //!
@@ -16,6 +17,9 @@ compile_error!("enable exactly one platform feature: qemu-virt or esp32p4");
 
 #[cfg(all(feature = "qemu-virt", not(feature = "check")))]
 compile_error!("qemu-virt runs only the #607 harness: it is a check build");
+
+#[cfg(all(feature = "check-a", feature = "check-b"))]
+compile_error!("check-a and check-b are the two halves of the check image: enable one, or `check` for both");
 
 mod console;
 mod global;
@@ -52,7 +56,17 @@ mod smp;
 #[cfg(feature = "esp32p4")]
 mod timebase;
 
-// prod (#659): the persistent kernel's boot sequence, its process manager and its boot trap path.
+// The #659 phase 2 seams, in both esp32p4 profiles: each file gates its own contents (an inner `#![cfg]` or
+// `#![allow]`), so the slices that fill them never edit these lines.
+#[cfg(feature = "esp32p4")]
+mod diag;
+#[cfg(feature = "esp32p4")]
+mod health;
+#[cfg(feature = "esp32p4")]
+mod reaper;
+
+// prod (#659): the persistent kernel, by role: boot (core 0 up to `kernel ready`), serve (core 0 for good) and
+// procmgr (the apps and core 1's supervisor).
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod prod;
 
@@ -74,6 +88,8 @@ mod bringup_flash;
 mod bringup_fwd;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_iso;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_life;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_pmp;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

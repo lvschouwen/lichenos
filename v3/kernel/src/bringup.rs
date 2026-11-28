@@ -1,6 +1,11 @@
 //! The ESP32-P4 bring-up run (#611, #612 checkpoint 1): banner with the build id, a CHECK line per fact the bench
 //! wants, END. Every step that touches hardware is announced with `BEGIN <id>` and drained first: a hang then names
 //! the step.
+//!
+//! Two images (#659 phase 2, `PLATFORM_ROWS` / `PROCESS_ROWS` below): check-a has the platform rows (flash, timer,
+//! traps, U and PMP, core 1's rows, PSRAM, APM); check-b has the process stages, their PERF lines (kernel.ctx_switch,
+//! kernel.syscall.xcore) and the isolation harness. New lifecycle, health and console rows go to check-b, behind
+//! `PROCESS_ROWS`. A check-b row that needs PSRAM must bring it up itself, because the PSRAM rows are check-a's.
 use crate::mtrap;
 use crate::platform::{self, hw};
 use crate::{kcheck, kprintln};
@@ -10,6 +15,14 @@ use lichen_kcore::l2;
 use lichen_kcore::perf::Us;
 
 pub const BUILD_ID: &str = env!("LICHEN_BUILD_ID");
+
+/// The check image's two halves (#659 phase 2): one image with every row no longer fits the 175056 B load window, so
+/// `check-a` runs the platform rows and `check-b` the process stages and the isolation harness. Both run the same
+/// preamble first (banner, boot.*, image.layout, c6.*, l2.*, the clock, the APM seal, core 1 up and parked), so
+/// either log passes the bench report's required ids on its own. A plain `check` build (clippy, the guards) runs
+/// both. Plain `if`s, not `cfg`s: the skipped half still type-checks and lints, and LTO drops it from the image.
+pub const PLATFORM_ROWS: bool = !cfg!(feature = "check-b");
+pub const PROCESS_ROWS: bool = !cfg!(feature = "check-a");
 
 extern "C" {
     static _load_start: u8;
@@ -142,7 +155,9 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
 
     record(&mut t, "boot.hart", Some(hartid() == 0 && hart == 0), format_args!("mhartid={} a0={hart}", hartid()));
     boot_info_row(&mut t, a1, info);
-    crate::bringup_flash::run(&mut t);
+    if PLATFORM_ROWS {
+        crate::bringup_flash::run(&mut t);
+    }
 
     // SAFETY: linker-defined symbols; only their addresses are used.
     let (ls, le, ns, ne) = unsafe { (addr(&_load_start), addr(&_load_end), addr(&_noload_start), addr(&_noload_end)) };
@@ -192,22 +207,33 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
         // Every rate the kernel holds is unknown: no row after this could be judged.
         finish(t)
     }
-    timer(&mut t);
-    fault(&mut t);
+    if PLATFORM_ROWS {
+        timer(&mut t);
+        fault(&mut t);
+    }
     // #622: the APM UM bits sealed and the CORE_GPIO rule checked before any U code runs; fail closed.
     if !crate::bringup_apm::boot(&mut t) {
         finish(t)
     }
-    user(&mut t);
-    crate::bringup_u::run_rows(&mut t);
-    crate::bringup_pmp::run(&mut t);
+    if PLATFORM_ROWS {
+        user(&mut t);
+        crate::bringup_u::run_rows(&mut t);
+        crate::bringup_pmp::run(&mut t);
+    } else {
+        u_page();
+    }
     let core1 = crate::bringup_core1::run(&mut t);
-    // Core-local U rows go last: a hang there must not hide the rows before them.
-    crate::bringup_u::core_local_rows(&mut t);
-    crate::bringup_psram::run(&mut t);
-    crate::bringup_apm::core0(&mut t);
+    if PLATFORM_ROWS {
+        // Core-local U rows go last: a hang there must not hide the rows before them.
+        crate::bringup_u::core_local_rows(&mut t);
+        crate::bringup_psram::run(&mut t);
+        crate::bringup_apm::core0(&mut t);
+    }
     // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).
     crate::bringup_core1::park(&mut t, core1);
+    if !PROCESS_ROWS {
+        finish(t)
+    }
     // The isolation harness (#613) takes the hart over for good (its own trap vector) and ends the run in `finish`.
     crate::bringup_iso::run(t)
 }
@@ -452,20 +478,28 @@ fn fault_line(u: &mtrap::URun) -> (u16, u32, u32) {
     u.fault.map_or((0xFFF, 0, 0), |f| (lichen_kcore::trap::decode(f.cause).code, f.epc, f.tval))
 }
 
-/// U-mode under PMP (#612 checkpoint 1 U cases, checkpoint 2 first rows): the stub page R+X, the data page R+W,
-/// everything else denied by an explicit deny-all entry.
-fn user(t: &mut Tally) {
+/// Core 0's PMP discovery and the U stub view: the stub page R+X, the data page R+W and zeroed. Every U row after it
+/// relies on both, so check-b, which skips the U rows, runs this alone. Returns U's stack top.
+fn u_page() -> usize {
     begin("pmp");
     crate::pmp::report();
     // SAFETY: linker symbols; only their addresses are used.
-    let (utext, udata, kram) = unsafe { (addr(&_utext), addr(&_udata), addr(&_sbss)) };
+    let (utext, udata) = unsafe { (addr(&_utext), addr(&_udata)) };
     // The U data page is NOLOAD: whatever the ROM or an earlier stage left there is not U's to read. The text page is
     // part of the loaded image (padded with zeros by the linker), so its tail needs no clearing.
     // SAFETY: the page is kernel-owned NOLOAD memory that no one else uses yet.
     unsafe { core::ptr::write_bytes(udata as *mut u8, 0, UPAGE) };
     crate::pmp::apply(utext, udata, UPAGE);
     kprintln!("pmp: U view text {utext:#x} R+X, data {udata:#x} R+W ({UPAGE} B each), rest denied");
-    let sp = udata + UPAGE;
+    udata + UPAGE
+}
+
+/// U-mode under PMP (#612 checkpoint 1 U cases, checkpoint 2 first rows): the stub page R+X, the data page R+W,
+/// everything else denied by an explicit deny-all entry.
+fn user(t: &mut Tally) {
+    let sp = u_page();
+    // SAFETY: linker symbols; only their addresses are used.
+    let (udata, kram) = unsafe { (addr(&_udata), addr(&_sbss)) };
 
     begin("u.echo");
     let u = mtrap::run_u(fnaddr(u_echo), sp, 0x1234, 0);

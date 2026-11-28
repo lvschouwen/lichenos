@@ -33,7 +33,7 @@ python3 -I -m unittest discover -s tools -p 'test_*.py'
 
 step "release build: qemu-virt (apps first, then the kernel)"
 ./build.sh qemu-virt
-step "release build: esp32p4, both profiles (#659: prod kernel.bin, check kernel-check.bin; RAM-only)"
+step "release build: esp32p4, both profiles (#659: prod kernel.bin, check kernel-check-a.bin + kernel-check-b.bin; RAM-only)"
 ./build.sh esp32p4
 step "release build: esp32p4 probe-622 (the #622 APM probe bench image)"
 ./build.sh esp32p4 probe-622
@@ -62,8 +62,9 @@ for app in worker rogue; do
 done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
-# Every esp32p4 profile (#659): prod, prod + perf, check (+ perf, the bench image; without, the plain configuration).
-for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check,perf,probe-622; do
+# Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
+for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf \
+  esp32p4,check-a,perf,probe-622; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -82,16 +83,18 @@ fi
 step "prod contains no check code (#659)"
 # The check-only markers: the harness canary, the bring-up's U entry and fault target, the U stub page, the bring-up
 # trap vector with its U return and context (review-659 M3: prod has one vector, task_trap_entry), task_leave (prod's
-# processes never hand the hart back), and the bench protocol's BEGIN rows. The check image must have every one (the
-# guard's self-test); prod none.
+# processes never hand the hart back), and the bench protocol's BEGIN rows. The two check halves together must have
+# every one (the guard's self-test); prod none.
 NM="$SYSROOT_BIN/llvm-nm"
 check_only() { # elf bin: prints the markers found
   "$NM" "$1" | awk '$3 ~ /^(KCANARY|run_user|planted_fault|u_echo|trap_entry|to_kernel|k_ctx|task_leave)$/ { print $3 }'
   if grep -aq 'BEGIN ' "$2"; then echo 'BEGIN string'; fi
 }
-found=$(check_only target/lichen/esp32p4/kernel-check.elf target/lichen/esp32p4/kernel-check.bin | wc -l)
+found=$(for h in a b; do
+  check_only target/lichen/esp32p4/kernel-check-$h.elf target/lichen/esp32p4/kernel-check-$h.bin
+done | sort -u | wc -l)
 if [ "$found" -ne 9 ]; then
-  echo "guard self-test failed: the check image shows $found of 9 check-only markers" >&2
+  echo "guard self-test failed: the check images show $found of 9 check-only markers" >&2
   exit 1
 fi
 leak=$(check_only target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.bin)
@@ -99,9 +102,9 @@ if [ -n "$leak" ]; then
   echo "prod image contains check-only code: $leak" >&2
   exit 1
 fi
-echo "prod: no check-only marker (the check image has all 9)"
+echo "prod: no check-only marker (the check images have all 9)"
 
-step "probe-622 stays out of prod and the check image (review-622 A1)"
+step "probe-622 stays out of prod and the check images (review-622 A1)"
 # Symbol lists in variables, not pipes: grep -q closing a pipe early fails it under pipefail.
 probe_syms='allow_user_all_but|probe_view|with_bus_clock|bringup_apm_probe|apm_mload|PROBE_OPEN|reseal'
 probe_nm=$("$NM" -C target/lichen/esp32p4/kernel-probe-622.elf)
@@ -109,7 +112,7 @@ if ! grep -Eq "$probe_syms" <<<"$probe_nm"; then
   echo "guard self-test failed: the probe-622 image has none of the probe symbols" >&2
   exit 1
 fi
-for k in kernel kernel-check; do
+for k in kernel kernel-check-a kernel-check-b; do
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -E "$probe_syms" <<<"$k_nm"; then
     echo "probe-622 symbols in $k.elf" >&2
@@ -120,7 +123,7 @@ done
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
 PROD_LOAD_LIMIT=153600
-for k in kernel kernel-check; do
+for k in kernel kernel-check-a kernel-check-b; do
   limit=()
   if [ $k = kernel ]; then limit=(--load-limit $PROD_LOAD_LIMIT); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
@@ -144,12 +147,13 @@ if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 21 pass, 0 fail' $QLOG; then
 fi
 
 step "size report"
-for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check.elf \
+for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check-a.elf \
+  target/lichen/esp32p4/kernel-check-b.elf \
   target/kernel-qemu-virt/$TARGET/release/lichen-kernel; do
   echo "$img"
   "$SYSROOT_BIN/llvm-size" "$img"
 done
-for k in kernel kernel-check; do
+for k in kernel kernel-check-a kernel-check-b; do
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x2ABD0 = 175056, #658)"
 done
 echo "prod load gate: $PROD_LOAD_LIMIT bytes (#659, checked in the image check)"
