@@ -5,8 +5,9 @@
 # environment to the gate commands they run. Never point GIT_DIR at a real repository in this file.
 set -uo pipefail
 GIT_VARS=(GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
-  GIT_PREFIX GIT_QUARANTINE_PATH)
-unset "${GIT_VARS[@]}" # this test may itself run inside a hook
+  GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT)
+# shellcheck disable=SC2046
+unset "${GIT_VARS[@]}" $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # this test may itself run inside a hook
 src=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -17,20 +18,31 @@ s="$tmp/sacrificial"
 git init -q -b main "$s"
 echo one > "$s/f"; git -C "$s" add -A
 git -C "$s" -c user.email=s@example.invalid -c user.name=s commit -qm sacrificial
-snap() { # config, HEAD, refs, index and the worktree file list
-  { cat "$s/.git/config" "$s/.git/HEAD"; git -C "$s" for-each-ref; sha256sum "$s/.git/index"; ls -A "$s"; } 2>&1
+git -C "$s" worktree add -q "$tmp/slot" -b slotbranch # the incident's shape: git sets only GIT_DIR in a linked worktree
+snap() { # config, HEAD, refs, index, the linked worktrees' own HEAD and index, and the file lists
+  { cat "$s/.git/config" "$s/.git/HEAD" "$s"/.git/worktrees/*/HEAD; git -C "$s" for-each-ref
+    sha256sum "$s/.git/index" "$s"/.git/worktrees/*/index; ls -A "$s" "$tmp/slot"; } 2>&1
 }
 before=$(snap)
+wtdir=$(echo "$s"/.git/worktrees/*)
 
-# the environment a hook gets: GIT_DIR and GIT_WORK_TREE (and an index file) of the sacrificial repo
+# the environments a hook gets: the plain repo (GIT_DIR, GIT_WORK_TREE, index) and a linked worktree (GIT_DIR only)
 hookenv() { env GIT_DIR="$s/.git" GIT_WORK_TREE="$s" GIT_INDEX_FILE="$s/.git/index" GATE_TEST_ROOT="$tmp" "$@"; }
+slotenv() { (cd "$tmp/slot" && env GIT_DIR="$wtdir" GATE_TEST_ROOT="$tmp" "$@"); }
 
 for suite in "python3 -I $src/tools/gate/test_select.py" \
   "bash $src/tools/tests/gate_prepush_test.sh" \
   "bash $src/tools/tests/gate_legacy_stamp_test.sh" \
-  "bash $src/tools/tests/gate_hook_e2e_test.sh"; do
-  out=$(hookenv $suite 2>&1) || fail "'$suite' failed under a hook environment: $(tail -n 5 <<<"$out")"
-  [ "$(snap)" = "$before" ] || fail "'$suite' changed the sacrificial repository: $(diff <(echo "$before") <(snap) | head -n 8)"
+  "bash $src/tools/tests/gate_hook_e2e_test.sh" \
+  "bash $src/tools/tests/gate_override_test.sh" \
+  "bash $src/tools/tests/guard_agent_test.sh" \
+  "python3 -I $src/tools/tests/check_layers_test.py" \
+  "python3 -I $src/tools/tests/check_standard_test.py"; do
+  for mode in hookenv slotenv; do
+    # shellcheck disable=SC2086
+    out=$($mode $suite 2>&1) || fail "'$suite' failed under $mode: $(tail -n 5 <<<"$out")"
+    [ "$(snap)" = "$before" ] || fail "'$suite' changed the sacrificial repository under $mode: $(diff <(echo "$before") <(snap) | head -n 8)"
+  done
 done
 
 # the gate scripts clear the variables before running a gate command: a fake v3 gate records what it sees
@@ -47,4 +59,9 @@ seen="$tmp/seen.log"; : > "$seen"
   GATE_TEST_ROOT="$tmp" GATE_CMD_V3="env | grep '^GIT_' | grep -v '^GIT_EDITOR' >> $seen; true" \
   AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" >/dev/null 2>&1) || fail "prepush.sh failed"
 [ ! -s "$seen" ] || fail "a gate command saw git variables: $(tr '\n' ' ' < "$seen")"
+# check.sh on its own (not only through prepush.sh) clears them as well
+: > "$seen"
+(cd "$r" && env GIT_DIR="$r/.git" GIT_WORK_TREE="$r" GATE_TEST_ROOT="$tmp" GATE_CMD_V3="env | grep '^GIT_' | grep -v '^GIT_EDITOR' >> $seen; true" \
+  bash tools/gate/check.sh v3 >/dev/null 2>&1) || fail "check.sh failed"
+[ ! -s "$seen" ] || fail "check.sh handed git variables to a gate command: $(tr '\n' ' ' < "$seen")"
 echo "gate_gitdir_test: ok"

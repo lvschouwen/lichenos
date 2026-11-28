@@ -4,6 +4,8 @@
 # a slot's own copy of the wrapper and any injection around the wrapper are denied. The main session (no agent_id) is
 # judged exactly as before: badge.sh verbs pass there.
 set -uo pipefail
+# shellcheck disable=SC2046
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them (#671)
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT
 printf '# test node\nTESTNODE\nscope #ZZ-Bench\n' > "$tmp/allow"

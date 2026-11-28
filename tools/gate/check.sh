@@ -3,7 +3,7 @@
 #
 #   tools/gate/check.sh <docs|v3|v2> [BASE]
 #
-#   docs  `git diff --check BASE HEAD` + the private-data scan of added doc lines (select.py scan); needs BASE
+#   docs  `git --attr-source=BASE diff --check BASE HEAD` (a pushed .gitattributes cannot switch the check off) + the private-data scan of added doc lines (select.py scan); needs BASE
 #   v3    ./v3/check.sh (boot, kernel integration, bench, host, QEMU); fails closed when v3/ is missing here
 #   v2    the full firmware/build.sh build
 #
@@ -34,7 +34,7 @@ case ${GATE_TEST_ROOT:-} in
     # environment (TMPDIR included, #672) can enable them. An unresolvable root gives none (an empty root would make the
     # pattern "/"* match every repo), the repo must lie inside the root, and a repo with a remote is a real clone.
     if root=$(cd "$GATE_TEST_ROOT" 2>/dev/null && pwd -P) && [ -n "$root" ] && [ "$root" != / ] \
-      && [ -f "$root/.gate-test-root" ] && [ -z "$(git remote)" ]; then
+      && [ -f "$root/.gate-test-root" ] && remotes=$(git remote) && [ -z "$remotes" ]; then
       case "$(cd "$top" && pwd -P)/" in "$root/"?*) override=1 ;; esac
     fi
     ;;
@@ -74,7 +74,7 @@ was_clean=0; clean && was_clean=1
 echo "gate $gate: running on tree ${tree:0:12}"
 case $gate in
   docs)
-    git diff --check "$base" HEAD && python3 -I "$here/select.py" scan "$base" HEAD
+    git --attr-source="$base" diff --check "$base" HEAD && python3 -I "$here/select.py" scan "$base" HEAD
     ;;
   v3)
     if [ -z "$override" ] && [ ! -x v3/check.sh ]; then

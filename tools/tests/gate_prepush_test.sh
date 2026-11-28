@@ -2,7 +2,8 @@
 # tools/gate/prepush.sh in temp repos with fake gate commands (#666): which gates run for a range, the stamp skip,
 # the wip guard, a failing gate, a missing or zero base. Standalone: bash tools/tests/gate_prepush_test.sh
 set -uo pipefail
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these; -C does not override them (#671)
+# shellcheck disable=SC2046
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them (#671)
 src=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 root=$(mktemp -d)
 trap 'cd /; find "$root" -delete' EXIT
@@ -56,6 +57,10 @@ run "$base"; expect "private IPv4 in an added doc line refuses" 1 ""
 new_repo docs2
 commit ws "docs/c.md"; echo "trailing  " >> docs/c.md; git commit -qam ws2
 run "$base"; expect "git diff --check whitespace refuses" 1 ""
+
+new_repo attrs
+echo '*.md -whitespace' > .gitattributes; printf 'trailing  \n' > docs.md; git add -A; git commit -qm attrs
+run "$base"; expect "a pushed .gitattributes cannot switch off the whitespace check" 1 ""
 
 new_repo v3only
 commit v3 "v3/boot/a.rs"

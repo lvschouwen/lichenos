@@ -10,6 +10,7 @@
 # in firmware/build-fp with its own sdkconfig, for a watchdog backtrace on the bench: no layer, size or release gate, no
 # baseline write, and it exits 3 so it never stamps green.
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these and the tests below run git in temp repos (#671)
 
 # --plan (first argument) prints which steps this invocation would run and exits: for tests/build_plan_test.sh only,
 # it changes nothing about a real run.
