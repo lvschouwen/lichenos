@@ -6,7 +6,7 @@
 use crate::benchlog;
 use crate::deploy;
 use crate::diag;
-use crate::error::Result;
+use crate::error::{BenchError, Result};
 use crate::logparse::{self, Report};
 use crate::ops::{self, RunOpts};
 use crate::perf;
@@ -31,9 +31,21 @@ fn cycle_line(i: u32, n: u32, e: &RunEntry, boot: &str) -> String {
     }
 }
 
-pub fn reboot_loop(t: &mut dyn Transport, port: &str, o: &LoopOpts) -> Result<Vec<RunEntry>> {
-    let run = RunOpts { image: None, ..o.run.clone() };
+/// The cycles a loop finished, and the bench error that ended it early (the report still covers the cycles done).
+#[derive(Debug, Default)]
+pub struct LoopOutcome {
+    pub runs: Vec<RunEntry>,
+    pub error: Option<BenchError>,
+}
+
+pub fn reboot_loop(t: &mut dyn Transport, port: &str, o: &LoopOpts) -> LoopOutcome {
     let mut out = Vec::new();
+    let error = reboot_cycles(t, port, o, &mut out).err();
+    LoopOutcome { runs: out, error }
+}
+
+fn reboot_cycles(t: &mut dyn Transport, port: &str, o: &LoopOpts, out: &mut Vec<RunEntry>) -> Result<()> {
+    let run = RunOpts { image: None, ..o.run.clone() };
     for i in 1..=o.cycles {
         let r = ops::run(t, port, &run)?;
         let boot = r.boot_note();
@@ -59,18 +71,24 @@ pub fn reboot_loop(t: &mut dyn Transport, port: &str, o: &LoopOpts) -> Result<Ve
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `polls`: how many `ps` reads each wait for the app to appear or go may take.
-pub fn lifecycle_loop(
+pub fn lifecycle_loop(t: &mut dyn Transport, port: &str, app: &str, cycles: u32, stop_on_fail: bool) -> LoopOutcome {
+    let mut out = Vec::new();
+    let error = lifecycle_cycles(t, port, app, cycles, stop_on_fail, &mut out).err();
+    LoopOutcome { runs: out, error }
+}
+
+fn lifecycle_cycles(
     t: &mut dyn Transport,
     port: &str,
     app: &str,
     cycles: u32,
     stop_on_fail: bool,
-) -> Result<Vec<RunEntry>> {
-    let mut out = Vec::new();
+    out: &mut Vec<RunEntry>,
+) -> Result<()> {
     for i in 1..=cycles {
         let r = diag::lifecycle_cycle(t, port, app, i, 10)?;
         let e = RunEntry {
@@ -88,7 +106,7 @@ pub fn lifecycle_loop(
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -122,7 +140,7 @@ mod tests {
     fn every_cycle_resets_gets_a_verdict_and_a_log_line() {
         let mut b = FakeBadge::new(&badge_table());
         b.capture_output = format!("{RUN_OK}--- capture banner_ms=412 ready_ms=-\n").into_bytes();
-        let r = reboot_loop(&mut b, P, &opts(3)).unwrap();
+        let r = reboot_loop(&mut b, P, &opts(3)).runs;
         assert_eq!(r.len(), 3);
         assert!(r.iter().all(RunEntry::pass));
         assert_eq!(b.resets, 3);
@@ -137,7 +155,7 @@ mod tests {
         let mut o = opts(3);
         let k = crate::deploy::tests_support::esp_image(0x4FF10000, 0x40);
         o.recover = Some((k.clone(), "ota_0".into()));
-        let r = reboot_loop(&mut b, P, &o).unwrap();
+        let r = reboot_loop(&mut b, P, &o).runs;
         assert_eq!(r.len(), 1);
         assert!(r[0].problems.iter().any(|p| p.contains("recovered ota_0")));
         assert_eq!(&b.flash[0x20000..0x20000 + k.len()], &k[..]);
@@ -145,10 +163,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bench_error_mid_loop_keeps_the_finished_cycles() {
+        let mut b = FakeBadge::new(&badge_table());
+        b.capture_output = RUN_OK.as_bytes().to_vec();
+        b.fail_capture_after = Some(2);
+        let o = reboot_loop(&mut b, P, &opts(5));
+        assert_eq!(o.runs.len(), 2);
+        assert!(o.runs.iter().all(RunEntry::pass));
+        assert_eq!(o.error.map(|e| e.exit_code()), Some(4));
+    }
+
+    #[test]
     fn lifecycle_cycles_are_logged() {
         let mut b = FakeBadge::new(&badge_table());
-        b.console = ["faults count=0\nok", "err reason=bad_app_name"].map(String::from).to_vec();
-        let r = lifecycle_loop(&mut b, P, "nope", 2, true).unwrap();
+        b.console = ["faults count=0\nok", "ok", "err reason=bad_app_name"].map(String::from).to_vec();
+        let r = lifecycle_loop(&mut b, P, "nope", 2, true).runs;
         assert_eq!(r.len(), 1);
         assert_eq!(b.serial_log, ["--- lichen-bench cycle 1/2 FAIL verdict=fail app nope"]);
     }

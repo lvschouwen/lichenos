@@ -30,6 +30,8 @@ import time
 LOG = "~/badge-logs/badge-serial.log"
 PORT = re.compile(r"^/dev/serial/by-id/[A-Za-z0-9_.:-]+$")
 IMAGE = os.path.expanduser("~/badge/v3/load-ram.bin")
+# a line that starts with 'kernel ready', the rule lichen-bench's parser uses too (#659's prod end of boot)
+READY = re.compile(rb"(^|[\r\n])kernel ready")
 
 
 def stamp() -> str:
@@ -98,7 +100,7 @@ class Times:
         ms = int((self.clock() - self.start) * 1000)
         if self.banner is None and b"lichen-v3 " in buf:
             self.banner = ms
-        if self.ready is None and b"kernel ready" in buf:
+        if self.ready is None and READY.search(buf):
             self.ready = ms
 
     def line(self) -> str:
@@ -122,7 +124,8 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times):
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
             if ready_secs and not seen_ready and times.ready is not None:
-                end = min(end, time.monotonic() + ready_secs)  # prod: settle, then done
+                # prod: the whole settle runs, even past the timeout (a late ready must not pass on a short settle)
+                end = time.monotonic() + ready_secs
             if not follow and not ready_secs and re.search(rb"(^|\n)END( [^\r\n]*)?\r?\n", buf):
                 return 0
         if b"lichen-v3 " not in buf and time.monotonic() - start > boot_secs:

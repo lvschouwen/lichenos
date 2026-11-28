@@ -112,6 +112,7 @@ fn def_report() -> Command {
                 .arg(Arg::new("require").long("require").action(ArgAction::Append))
                 .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
                 .arg(Arg::new("commit").long("commit").help("commit id (default: git rev-parse --short=8 HEAD)"))
+                .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod-profile logs (#659): no END expected, 'kernel ready' required"))
                 .arg(Arg::new("config").long("config").action(ArgAction::Append).value_parser(report::parse_kv).help("key=value, repeatable"))
                 .arg(Arg::new("condition").long("condition").action(ArgAction::Append).value_parser(report::parse_kv).help("key=value, repeatable"))
                 .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)))
@@ -206,7 +207,7 @@ fn cmd_report(m: &ArgMatches) -> Result<i32> {
     for p in m.get_many::<PathBuf>("logs").into_iter().flatten() {
         let text = String::from_utf8_lossy(&read_file(p)?).into_owned();
         let label = p.file_name().map_or("log".into(), |n| n.to_string_lossy().into_owned());
-        runs.push(report::RunEntry::from_log(&label, &text, &req));
+        runs.push(report::RunEntry::from_log_profile(&label, &text, &req, m.get_flag("prod")));
     }
     for e in &runs {
         println!("{}\n", crate::logparse::render(&e.report, &e.problems));

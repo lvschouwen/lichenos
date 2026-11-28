@@ -44,7 +44,7 @@ pub fn badge(m: &ArgMatches, env: &Env) -> Result<Badge> {
         return usage("no badge host: put its ssh name in ~/.config/why2025-badge/host (or BADGE_HOST)");
     };
     port::validate_host(&host)?;
-    Ok(Badge { port: p, ssh: Ssh { host, live: true }, _guard: guard })
+    Ok(Badge { port: p, ssh: Ssh { host, live: true, helper_sent: false }, _guard: guard })
 }
 
 /// Run `job` between `--- lichen-bench <cmd> <summary> start (commit ...)` and `--- lichen-bench <cmd> end:
@@ -247,40 +247,56 @@ pub fn cmd_recover(m: &ArgMatches, env: &Env) -> Result<i32> {
     }
 }
 
+/// A loop to run once the badge is taken: reboot cycles or app lifecycles.
+type LoopJob = Box<dyn FnOnce(&mut dyn Transport, &str) -> cycles::LoopOutcome>;
+
 pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
     let cycles = *m.get_one::<u32>("cycles").expect("required");
     let stop = m.get_flag("stop-on-fail");
-    let tally = |runs: &[report::RunEntry]| {
-        let pass = runs.iter().filter(|r| r.pass()).count();
-        format!(
-            "{} {pass}/{} cycles passed",
-            if pass == runs.len() && !runs.is_empty() { "PASS" } else { "FAIL" },
-            runs.len()
-        )
+    let (summary, job): (String, LoopJob) = match m.get_one::<String>("lifecycle") {
+        Some(app) => {
+            let app = app.clone();
+            let s = format!("--lifecycle {app} cycles={cycles}");
+            (s, Box::new(move |t, port| cycles::lifecycle_loop(t, port, &app, cycles, stop)))
+        }
+        None => {
+            let recover = match m.get_one::<PathBuf>("recover") {
+                Some(p) => Some((known_good(p)?, slot_arg(m, "loop --recover")?)),
+                None => None,
+            };
+            let o = cycles::LoopOpts { cycles, run: run_opts(m, None), recover, stop_on_fail: stop };
+            let s = run_summary(&o.run, &format!("cycles={cycles}"));
+            (s, Box::new(move |t, port| cycles::reboot_loop(t, port, &o)))
+        }
     };
-    if let Some(app) = m.get_one::<String>("lifecycle") {
-        let mut b = badge(m, env)?;
-        let mut runs = Vec::new();
-        let port = b.port.clone();
-        logged(&mut b.ssh, "loop", &format!("--lifecycle {app} cycles={cycles}"), |t| {
-            runs = cycles::lifecycle_loop(t, &port, app, cycles, stop)?;
-            Ok((0, tally(&runs)))
-        })?;
-        return kv_report(m, runs);
-    }
-    let recover = match m.get_one::<PathBuf>("recover") {
-        Some(p) => Some((known_good(p)?, slot_arg(m, "loop --recover")?)),
-        None => None,
-    };
-    let o = cycles::LoopOpts { cycles, run: run_opts(m, None), recover, stop_on_fail: stop };
     let mut b = badge(m, env)?;
-    let mut runs = Vec::new();
     let port = b.port.clone();
-    logged(&mut b.ssh, "loop", &run_summary(&o.run, &format!("cycles={cycles}")), |t| {
-        runs = cycles::reboot_loop(t, &port, &o)?;
-        Ok((0, tally(&runs)))
+    let mut out = cycles::LoopOutcome::default();
+    logged(&mut b.ssh, "loop", &summary, |t| {
+        out = job(t, &port);
+        Ok((0, loop_end(&out)))
     })?;
-    kv_report(m, runs)
+    finish_loop(m, out)
+}
+
+fn loop_end(o: &cycles::LoopOutcome) -> String {
+    let pass = o.runs.iter().filter(|r| r.pass()).count();
+    let all = pass == o.runs.len() && !o.runs.is_empty() && o.error.is_none();
+    let early = if o.error.is_some() { ", ended early by a bench error (exit 4)" } else { "" };
+    format!("{} {pass}/{} cycles passed{early}", if all { "PASS" } else { "FAIL" }, o.runs.len())
+}
+
+/// The report covers every finished cycle, also when a bench error ended the loop early; that error is then the
+/// exit (4), after the report is written.
+fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome) -> Result<i32> {
+    let code = kv_report(m, o.runs)?;
+    match o.error {
+        Some(e) => {
+            eprintln!("lichen-bench: the loop ended early: {e}");
+            Err(e)
+        }
+        None => Ok(code),
+    }
 }
 
 #[cfg(test)]

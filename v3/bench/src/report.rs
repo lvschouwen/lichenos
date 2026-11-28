@@ -14,8 +14,19 @@ pub struct RunEntry {
 
 impl RunEntry {
     pub fn from_log(label: &str, log: &str, required: &[String]) -> RunEntry {
+        Self::from_log_profile(label, log, required, false)
+    }
+
+    /// `prod`: a saved prod-profile log (#659): no END expected, `kernel ready` required.
+    pub fn from_log_profile(label: &str, log: &str, required: &[String], prod: bool) -> RunEntry {
         let report = logparse::parse(log);
-        let problems = logparse::verdict(&report, required);
+        let mut problems = logparse::verdict(&report, required);
+        if prod {
+            problems.retain(|p| !p.starts_with("no END"));
+            if !report.ready {
+                problems.push("no kernel ready".into());
+            }
+        }
         RunEntry { label: label.into(), report, problems, perf: perf::parse_log(log).0 }
     }
     pub fn pass(&self) -> bool {
@@ -186,6 +197,14 @@ mod tests {
         assert!(md.starts_with("### v3 bench: PASS (1/1 runs)"));
         assert!(md.contains("| cycle 1 | 151b0540 | ok | PASS | - |"), "{md}");
         assert!(!report(&[]).pass(), "no run is no pass");
+    }
+
+    #[test]
+    fn a_prod_log_is_judged_without_end() {
+        let log = "lichen-v3 abc platform esp32p4\nkernel ready\n";
+        assert_eq!(logparse::verdict_code(&RunEntry::from_log("x", log, &[]).problems), "no_end");
+        assert!(RunEntry::from_log_profile("x", log, &[], true).pass());
+        assert!(!RunEntry::from_log_profile("x", "lichen-v3 abc platform p\n", &[], true).pass());
     }
 
     #[test]

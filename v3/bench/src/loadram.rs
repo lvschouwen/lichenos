@@ -102,7 +102,7 @@ pub struct LoadRamOpts {
 pub fn load_ram(t: &mut dyn Transport, port: &str, bin: &[u8], o: &LoadRamOpts) -> Result<RunResult> {
     gate(bin)?; // again: the caller may not have used prepare()
     ops::upload_checked(t, bin, RemoteFile::Image)?;
-    t.put(CAPTURE_PY.as_bytes(), RemoteFile::Capture)?;
+    t.put_helper(CAPTURE_PY.as_bytes())?;
     let cap = Capture {
         port: port.to_string(),
         mode: CaptureMode::LoadRam,

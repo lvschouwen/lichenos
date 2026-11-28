@@ -57,6 +57,10 @@ pub trait Transport {
     fn put(&mut self, data: &[u8], f: RemoteFile) -> Result<()>;
     /// Read the fixed remote file `f`.
     fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>>;
+    /// Upload the flash-host helper unless this transport did already.
+    fn put_helper(&mut self, data: &[u8]) -> Result<()> {
+        self.put(data, RemoteFile::Capture)
+    }
     /// Append one line to the owner's serial log on the flash host. The only writer of `--- lichen-bench` lines:
     /// callers go through `benchlog::log`, which builds and sanitises the text.
     fn log_line(&mut self, text: &str) -> Result<()> {
@@ -74,6 +78,8 @@ pub struct Ssh {
     pub host: String,
     /// Echo the remote stdout of long commands as it arrives.
     pub live: bool,
+    /// The helper was uploaded by this command already (one upload per command, not per loop cycle).
+    pub helper_sent: bool,
 }
 
 impl Ssh {
@@ -85,6 +91,14 @@ impl Ssh {
 }
 
 impl Transport for Ssh {
+    fn put_helper(&mut self, data: &[u8]) -> Result<()> {
+        if !self.helper_sent {
+            self.put(data, RemoteFile::Capture)?;
+            self.helper_sent = true;
+        }
+        Ok(())
+    }
+
     fn run(&mut self, cmd: &Remote) -> Result<Output> {
         let script = render(cmd).map_err(crate::error::BenchError::Refused)?;
         let mut child = self
@@ -213,6 +227,9 @@ pub mod fake {
         pub serial_log: Vec<String>,
         /// Console replies, one per Console command, in order.
         pub console: Vec<String>,
+        /// After this many captures the helper fails (exit 1: a bench error, e.g. ssh or esptool trouble).
+        pub fail_capture_after: Option<u32>,
+        captures: u32,
     }
 
     impl FakeBadge {
@@ -235,6 +252,8 @@ pub mod fake {
                 writes: 0,
                 serial_log: Vec::new(),
                 console: Vec::new(),
+                fail_capture_after: None,
+                captures: 0,
             }
         }
 
@@ -331,6 +350,10 @@ pub mod fake {
                 Remote::Capture(c) => {
                     if self.chip != "ESP32-P4" {
                         return Ok(Output { code: 4, stdout: Vec::new() });
+                    }
+                    self.captures += 1;
+                    if self.fail_capture_after.is_some_and(|n| self.captures > n) {
+                        return Ok(Output { code: 1, stdout: b"Traceback: serial exception".to_vec() });
                     }
                     if c.mode == CaptureMode::Reset || c.mode == CaptureMode::LoadRam {
                         self.resets += 1;

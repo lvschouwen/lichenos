@@ -149,6 +149,8 @@ pub struct CycleOutcome {
 pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32, polls: u32) -> Result<CycleOutcome> {
     let mut problems = Vec::new();
     let before = faults(t, port)?;
+    // instances that already run are not this cycle's: never kill one of those
+    let old = live_pids(&request(t, port, &Cmd::Ps)?, app);
     let run = request(t, port, &Cmd::Run(app.into()))?;
     if let Some(e) = run.err {
         problems.push(format!("run {app}: err {e}"));
@@ -156,8 +158,8 @@ pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32,
     }
     let mut pid = None;
     for _ in 0..polls {
-        if let Some(p) = live_pids(&request(t, port, &Cmd::Ps)?, app).first() {
-            pid = Some(*p);
+        if let Some(p) = live_pids(&request(t, port, &Cmd::Ps)?, app).into_iter().find(|p| !old.contains(p)) {
+            pid = Some(p);
             break;
         }
     }
@@ -226,14 +228,17 @@ mod tests {
     fn a_clean_lifecycle_passes() {
         let mut b = console(&[
             "faults count=0\nok",
+            "ps count=1\nproc pid=2 name=heartbeat state=run cycles=9\nok",
             "run app=heartbeat state=requested\nok",
-            "ps count=1\nproc pid=4 name=heartbeat state=ready cycles=0\nok",
+            "ps count=2\nproc pid=2 name=heartbeat state=run cycles=9\nproc pid=4 name=heartbeat state=ready cycles=0\nok",
             "kill pid=4 state=requested\nok",
-            "ps count=0\nok",
+            "ps count=1\nproc pid=2 name=heartbeat state=run cycles=9\nok",
             "faults count=0\nok",
         ]);
         let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 3).unwrap();
         assert!(o.problems.is_empty(), "{:?}", o.problems);
+        assert!(b.log.iter().any(|s| s.contains(&crate::remote::base64(b"kill 4"))), "the new instance");
+        assert!(!b.log.iter().any(|s| s.contains(&crate::remote::base64(b"kill 2"))), "never the one that ran before");
         assert!(b.log.iter().any(|s| s.contains("--session")));
         assert!(!b.log.iter().any(|s| s.contains(".pause")), "the console never pauses the logger");
     }
@@ -242,6 +247,7 @@ mod tests {
     fn a_stuck_app_a_refused_run_and_a_new_fault_fail() {
         let mut b = console(&[
             "faults count=1\nok",
+            "ok",
             "run app=heartbeat state=requested\nok",
             "proc pid=4 name=heartbeat state=run cycles=0\nok",
             "kill pid=4 state=requested\nok",
@@ -250,7 +256,7 @@ mod tests {
         ]);
         let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 1).unwrap();
         assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
-        let mut b = console(&["faults count=0\nok", "err reason=bad_app_name\nok"]);
+        let mut b = console(&["faults count=0\nok", "ok", "err reason=bad_app_name\nok"]);
         assert!(lifecycle_cycle(&mut b, P, "nope", 2, 1).unwrap().problems[0].contains("bad_app_name"));
     }
 }

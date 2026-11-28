@@ -240,7 +240,7 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
         }
         None => None,
     };
-    t.put(CAPTURE_PY.as_bytes(), RemoteFile::Capture)?;
+    t.put_helper(CAPTURE_PY.as_bytes())?;
     let cap = Capture {
         port: port.to_string(),
         mode: CaptureMode::Reset,

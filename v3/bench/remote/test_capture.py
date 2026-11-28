@@ -89,6 +89,17 @@ class ReadTests(unittest.TestCase):
         rc, _ = self.run_read([b"lichen-v3 x platform p\n"] + [b"tick\n"] * 100, secs=3, ready=1)
         self.assertEqual(rc, 3)
 
+    def test_a_late_ready_still_gets_its_whole_settle(self):
+        chunks = [b"lichen-v3 x platform p\n"] + [b"tick\n"] * 25 + [b"kernel ready\n"] + [b"tick\n"] * 200
+        clock_end = []
+        rc, t = self.run_read(chunks, secs=3, ready=5)
+        self.assertEqual(rc, 0)
+        self.assertGreater(t.clock() * 1000, t.ready + 4900, "settled 5 s past a ready at 2.7 s, beyond the 3 s timeout")
+
+    def test_ready_must_start_a_line(self):
+        rc, t = self.run_read([b"lichen-v3 x platform p\n", b"app: not kernel ready yet\n"] + [b"x\n"] * 50, secs=2, ready=1)
+        self.assertEqual((rc, t.ready), (3, None))
+
 
 class MirrorTests(unittest.TestCase):
     def test_whole_lines_with_markers_and_the_partial_tail(self):
