@@ -86,6 +86,12 @@ SCHEMA = {
     "kill": {"kill": ["pid", "state"]},
 }
 KV = re.compile(r"(\w+)=(\S*)")
+# commands that change state (review-674 L4): a silent one may still have run, so it is never written twice
+NO_RETRY = {"run", "kill"}
+
+
+def retry_ok(word):
+    return word.split(" ", 1)[0] not in NO_RETRY
 ERR = re.compile(r"err reason=\w+")
 
 
@@ -193,7 +199,7 @@ class Sender:
                 self.finish(status)
                 return  # the rest of this chunk is before the next word was written: not its reply
         if self.clock() >= self.deadline:
-            if self.tries == 1:
+            if self.tries == 1 and retry_ok(self.cur):
                 self.tries = 2
                 self.write(self.cur, "resend")
             else:

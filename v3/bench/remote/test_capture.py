@@ -268,6 +268,13 @@ class SendTests(unittest.TestCase):
         self.assertIn("--- got boot slot=1 reset=sw count=2\n\n--- got ok\n\n--- reply boot ok", text)
         self.assertNotIn("dup", text.split("--- send boot")[1], "the duplicate never reaches boot's reply")
 
+    def test_run_and_kill_are_never_written_twice(self):
+        for word in ("run heartbeat", "kill 3"):
+            port, out = self.run_sends([word, "ver"], {word: None, "ver": b"ver kernel=a stage=b build=c\nok\n"})
+            self.assertEqual(port.written, word.encode() + b"\r\n", "no retry for a state-changing command")
+            self.assertIn(f"--- reply {word} no_reply", out)
+            self.assertNotIn("resend", out)
+
     def test_a_late_reply_after_no_reply_is_ignored_and_nothing_more_is_sent(self):
         clock = Clock()
         port = PortRecorder({"ver": None, "boot": None})

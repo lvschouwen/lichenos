@@ -124,6 +124,14 @@ pub struct SendReply {
     pub word: String,
     pub status: String,
     pub reply: Option<Reply>,
+    /// The helper wrote the word twice (a `--- resend` marker).
+    pub resent: bool,
+}
+
+/// Whether a silent word may be written once more (review-674 L4): never `run` or `kill`, which change state and
+/// may have run although no reply came. The helper's `retry_ok` is the same rule; a resend of one fails the run.
+pub fn retry_ok(word: &str) -> bool {
+    !matches!(word.split(' ').next(), Some("run" | "kill"))
 }
 
 impl SendReply {
@@ -200,16 +208,18 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
 /// [`pick_reply`]; the UART text around them is log output. A word without its markers is `not sent`.
 pub fn send_replies(log: &str, words: &[String]) -> Vec<SendReply> {
     let mut found: Vec<SendReply> = Vec::new();
-    let mut open: Option<(String, Vec<&str>)> = None;
+    let mut open: Option<(String, Vec<&str>, bool)> = None;
     for line in log.lines().map(|l| l.trim_end_matches('\r')) {
         if let Some(w) = line.strip_prefix("--- send ") {
-            open = Some((w.to_string(), Vec::new()));
+            open = Some((w.to_string(), Vec::new(), false));
+        } else if let (Some(w), Some((word, _, resent))) = (line.strip_prefix("--- resend "), open.as_mut()) {
+            *resent |= w == word;
         } else if let Some(rest) = line.strip_prefix("--- reply ") {
-            let Some((word, got)) = open.take() else { continue };
+            let Some((word, got, resent)) = open.take() else { continue };
             let status = rest.strip_prefix(word.as_str()).map_or("garbled", |s| s.trim()).to_string();
             let reply = (status == "ok" || status == "err").then(|| pick_reply(&word, &got)).flatten();
-            found.push(SendReply { word, status, reply });
-        } else if let (Some(g), Some((_, got))) = (line.strip_prefix("--- got "), open.as_mut()) {
+            found.push(SendReply { word, status, reply, resent });
+        } else if let (Some(g), Some((_, got, _))) = (line.strip_prefix("--- got "), open.as_mut()) {
             got.push(g);
         }
     }
@@ -218,14 +228,14 @@ pub fn send_replies(log: &str, words: &[String]) -> Vec<SendReply> {
         .enumerate()
         .map(|(i, w)| match found.get(i).filter(|f| &f.word == w) {
             Some(f) => f.clone(),
-            None => SendReply { word: w.clone(), status: "not_sent".into(), reply: None },
+            None => SendReply { word: w.clone(), status: "not_sent".into(), reply: None, resent: false },
         })
         .collect()
 }
 
 /// The problems the sends add to the run's verdict.
 pub fn send_problems(replies: &[SendReply]) -> Vec<String> {
-    replies
+    let mut p: Vec<String> = replies
         .iter()
         .filter(|r| !r.ok())
         .map(|r| match (&r.status[..], &r.reply) {
@@ -233,7 +243,14 @@ pub fn send_problems(replies: &[SendReply]) -> Vec<String> {
             (_, Some(Reply { err: Some(e), .. })) => format!("send {}: err {e}", r.word),
             (s, _) => format!("send {}: {s}", r.word),
         })
-        .collect()
+        .collect();
+    p.extend(
+        replies
+            .iter()
+            .filter(|r| r.resent && !retry_ok(&r.word))
+            .map(|r| format!("send {}: written twice, but it changes state", r.word)),
+    );
+    p
 }
 
 /// `{"sends": [{"command", "status", "reply": <diag reply JSON> | null}]}`.
@@ -384,6 +401,16 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
         let log = "--- send up\nup ms=999\nok\n--- got up ms=1234\n--- got ok\n--- reply up ok\n";
         let got = send_replies(log, &words(&["up"]));
         assert_eq!(got[0].reply.as_ref().unwrap().records[0].get("ms"), Some("1234"));
+    }
+
+    #[test]
+    fn run_and_kill_are_never_retried() {
+        assert!(retry_ok("ver") && retry_ok("mem") && !retry_ok("run heartbeat") && !retry_ok("kill 3"));
+        let log = "--- send ver\n--- resend ver\n--- got ver kernel=a stage=b build=c\n--- got ok\n--- reply ver ok\n\
+--- send run heartbeat\n--- resend run heartbeat\n--- got run app=heartbeat state=requested\n--- got ok\n\
+--- reply run heartbeat ok\n";
+        let r = send_replies(log, &words(&["ver", "run heartbeat"]));
+        assert_eq!(send_problems(&r), ["send run heartbeat: written twice, but it changes state"]);
     }
 
     #[test]
