@@ -19,10 +19,10 @@
 //! `recover --image <known-good> [--slot ota_0]` writes a known-good slot image. `recover --backup <file>` restores a
 //! whole-flash backup (`badge.sh backup`) after its `.sha256` matched: from 0x2000 (0x0-0x1FFF is never written),
 //! the boot area first, then each partition of the backup's own table.
-use crate::error::{bench, refused, usage, Result};
+use crate::error::{bench, refused, usage, BenchError, Result};
 use crate::esptool::{After, EraseAllConfirmed, Invocation, Op};
 use crate::image;
-use crate::ops::{self, require_p4, write_region, Written};
+use crate::ops::{self, released, require_p4, write_region_inner, Written};
 use crate::region::{self, BOOT_END, BOOT_WRITABLE, TABLE_OFFSET};
 use crate::remote::{Remote, PAUSE_REFUSED};
 use crate::transport::Transport;
@@ -126,40 +126,77 @@ pub struct Step {
     pub what: String,
 }
 
-/// Check everything and turn the manifest into writes. `badge_table` is the table on the badge now (used for slots
-/// when the manifest has no table).
+fn rank(k: &Kind) -> u8 {
+    match k {
+        Kind::Stage => 0,
+        Kind::Table => 1,
+        Kind::Slot => 2,
+    }
+}
+
+fn describe(e: &Entry) -> String {
+    let at = match &e.at {
+        Where::Offset(o) => format!("0x{o:x}"),
+        Where::Slot(s) => s.clone(),
+    };
+    format!("line {} ({} {at})", e.line, e.file)
+}
+
+/// A slot image: an app partition by name, an image the stage accepts, inside the v3 RAM window and the partition.
+fn slot_step(t: std::result::Result<&Table, &str>, name: &str, data: &[u8], what: String) -> Result<Step> {
+    let t = t.map_err(|why| BenchError::Refused(format!("{what}: no table to find '{name}' in: {why}")))?;
+    let Some(p) = region::find_by_name(t, name) else {
+        return refused(format!("{what}: no partition '{name}'"));
+    };
+    if p.ptype != TYPE_APP {
+        return refused(format!("{what}: '{name}' is not an app partition"));
+    }
+    check_known_good(data, p.size, &what)?;
+    region::check(Ok(t), p.offset, data.len() as u64, false)?;
+    Ok(Step { offset: p.offset, data: data.to_vec(), boot_region: false, what })
+}
+
+/// What a slot image (and a known-good image for recovery) must be: an ESP image the v3 stage accepts within
+/// `max_len`, every segment inside the v3 RAM window (`check-image`). A v2 app image is not one.
+pub fn check_known_good(data: &[u8], max_len: u32, what: &str) -> Result<()> {
+    verify_esp_image(data, max_len, what)?;
+    let errs = image::check_bin(data).map_err(|e| BenchError::Refused(format!("{what}: {e}")))?;
+    if !errs.is_empty() {
+        return refused(format!("{what}: outside the v3 RAM window: {}", errs.join("; ")));
+    }
+    Ok(())
+}
+
+/// Check everything and turn the manifest into writes, in the order stage, table, slots whatever the manifest's order
+/// (a slot is placed by the table that will be on the badge when it is written). `badge_table` is the table on the
+/// badge now (used for slots when the manifest has no table).
 pub fn plan(
     entries: &[Entry],
     files: &[Vec<u8>],
     badge_table: std::result::Result<&Table, &str>,
     erase_all: bool,
 ) -> Result<Vec<Step>> {
+    let count = |k: Kind| entries.iter().filter(|e| e.kind == k).count();
+    if count(Kind::Stage) > 1 || count(Kind::Table) > 1 {
+        return refused("a manifest has at most one stage and one table");
+    }
+    if erase_all && (count(Kind::Stage) == 0 || count(Kind::Table) == 0 || count(Kind::Slot) == 0) {
+        return refused("--erase-all needs a whole layout: a stage, a table and at least one slot");
+    }
     let new_table = match entries.iter().position(|e| e.kind == Kind::Table) {
         Some(i) => Some(region::validate_table_image(&files[i])?),
         None => None,
     };
-    if erase_all {
-        let has = |k: Kind| entries.iter().any(|e| e.kind == k);
-        if !(has(Kind::Stage) && has(Kind::Table) && has(Kind::Slot)) {
-            return refused("--erase-all needs a whole layout: a stage, a table and at least one slot");
-        }
-    }
     let table: std::result::Result<&Table, &str> = match &new_table {
         Some(t) => Ok(t),
         None if erase_all => Err("erased"),
         None => badge_table,
     };
+    let mut order: Vec<(&Entry, &Vec<u8>)> = entries.iter().zip(files).collect();
+    order.sort_by_key(|(e, _)| rank(&e.kind));
     let mut steps = Vec::new();
-    for (e, data) in entries.iter().zip(files) {
-        let what = format!(
-            "line {} ({} {})",
-            e.line,
-            e.file,
-            match &e.at {
-                Where::Offset(o) => format!("0x{o:x}"),
-                Where::Slot(s) => s.clone(),
-            }
-        );
+    for (e, data) in order {
+        let what = describe(e);
         let step = match (&e.kind, &e.at) {
             (Kind::Stage, Where::Offset(o)) => {
                 if data.len() > STAGE_LIMIT {
@@ -172,25 +209,7 @@ pub fn plan(
                 Step { offset: *o, data: data.clone(), boot_region: true, what }
             }
             (Kind::Table, Where::Offset(o)) => Step { offset: *o, data: data.clone(), boot_region: true, what },
-            (Kind::Slot, Where::Slot(name)) => {
-                let t = table.map_err(|why| {
-                    crate::error::BenchError::Refused(format!("{what}: no table to find '{name}' in: {why}"))
-                })?;
-                let Some(p) = region::find_by_name(t, name) else {
-                    return refused(format!("{what}: no partition '{name}'"));
-                };
-                if p.ptype != TYPE_APP {
-                    return refused(format!("{what}: '{name}' is not an app partition"));
-                }
-                verify_esp_image(data, p.size, &what)?;
-                let errs =
-                    image::check_bin(data).map_err(|e| crate::error::BenchError::Refused(format!("{what}: {e}")))?;
-                if !errs.is_empty() {
-                    return refused(format!("{what}: outside the v3 RAM window: {}", errs.join("; ")));
-                }
-                region::check(Ok(t), p.offset, data.len() as u64, false)?;
-                Step { offset: p.offset, data: data.clone(), boot_region: false, what }
-            }
+            (Kind::Slot, Where::Slot(name)) => slot_step(table, name, data, what)?,
             _ => return usage(format!("{what}: kind and place do not match")),
         };
         if step.boot_region {
@@ -201,7 +220,8 @@ pub fn plan(
     Ok(steps)
 }
 
-/// Write the planned steps; only the last one ends in a hard reset.
+/// Write the planned steps; only the last one ends in a hard reset. Once anything was written (the erase included), a
+/// refusal is no longer "nothing written": it becomes a bench error and the badge stays in download mode.
 pub fn execute(
     t: &mut dyn Transport,
     port: &str,
@@ -222,39 +242,55 @@ pub fn execute(
     for (i, s) in steps.iter().enumerate() {
         let after = if i + 1 == steps.len() { After::HardReset } else { After::NoReset };
         eprintln!("deploy: {}", s.what);
-        done.push(write_region(t, port, s.offset, &s.data, s.boot_region, after)?);
+        match write_region_inner(t, port, s.offset, &s.data, s.boot_region, after) {
+            Ok(w) => done.push(w),
+            Err(BenchError::Refused(m)) if i > 0 || erase.is_some() => {
+                return bench(format!("stopped after {i} of {} writes, the layout is incomplete: {m}", steps.len()))
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(done)
 }
 
-/// Read a manifest and its files, plan against the badge's table, write.
+/// Read a manifest and its files, plan against the badge's table, write. A refusal before the first write
+/// hard-resets the badge back into its image.
 pub fn deploy(t: &mut dyn Transport, port: &str, manifest: &Path, erase_all: bool) -> Result<Vec<Written>> {
-    let text = std::fs::read_to_string(manifest)
-        .map_err(|e| crate::error::BenchError::Usage(format!("{}: {e}", manifest.display())))?;
+    let text =
+        std::fs::read_to_string(manifest).map_err(|e| BenchError::Usage(format!("{}: {e}", manifest.display())))?;
     let entries = parse_manifest(&text)?;
     let dir = manifest.parent().unwrap_or(Path::new("."));
     let files = entries.iter().map(|e| crate::cli::read_file(&dir.join(&e.file))).collect::<Result<Vec<_>>>()?;
-    let badge = if erase_all || entries.iter().any(|e| e.kind == Kind::Table) {
-        Err("not read".to_string())
-    } else {
+    if erase_all || entries.iter().any(|e| e.kind == Kind::Table) {
+        // everything is checked against the manifest itself: nothing to read from the badge first
+        let steps = plan(&entries, &files, Err("not read"), erase_all)?;
+        let r = execute(t, port, &steps, EraseAllConfirmed::from_deploy_flag(erase_all));
+        return released(t, port, r);
+    }
+    let r = (|| {
         require_p4(t, port)?;
-        ops::read_table(t, port)?
-    };
-    let steps = plan(&entries, &files, badge.as_ref().map_err(|e| e.as_str()), erase_all)?;
-    execute(t, port, &steps, EraseAllConfirmed::from_deploy_flag(erase_all))
+        let badge = ops::read_table(t, port)?;
+        let steps = plan(&entries, &files, badge.as_ref().map_err(|e| e.as_str()), false)?;
+        execute(t, port, &steps, None)
+    })();
+    released(t, port, r)
 }
 
 /// `recover --image`: a known-good slot image into `slot` (checked like a deploy slot), hard-reset into it.
 pub fn recover_image(t: &mut dyn Transport, port: &str, data: &[u8], slot: &str) -> Result<Written> {
-    require_p4(t, port)?;
-    let table = ops::read_table(t, port)?;
-    let e = Entry { kind: Kind::Slot, at: Where::Slot(slot.into()), file: "known-good".into(), line: 0 };
-    let steps = plan(std::slice::from_ref(&e), &[data.to_vec()], table.as_ref().map_err(|e| e.as_str()), false)?;
-    Ok(execute(t, port, &steps, None)?.remove(0))
+    let r = (|| {
+        require_p4(t, port)?;
+        let table = ops::read_table(t, port)?;
+        let e = Entry { kind: Kind::Slot, at: Where::Slot(slot.into()), file: "known-good".into(), line: 0 };
+        let steps = plan(std::slice::from_ref(&e), &[data.to_vec()], table.as_ref().map_err(|e| e.as_str()), false)?;
+        Ok(execute(t, port, &steps, None)?.remove(0))
+    })();
+    released(t, port, r)
 }
 
 /// The writes that restore a whole-flash backup: the boot area from 0x2000 with its table, then every partition of
-/// the backup's own table. Gaps between partitions and 0x0-0x1FFF are never written.
+/// the backup's own table, each checked against that table here, before anything is written. Gaps between
+/// partitions and 0x0-0x1FFF are never written.
 pub fn backup_steps(data: &[u8]) -> Result<Vec<Step>> {
     if data.len() != region::FLASH_SIZE as usize {
         return refused(format!("a whole-flash backup is {} bytes, this one is {}", region::FLASH_SIZE, data.len()));
@@ -277,6 +313,9 @@ pub fn backup_steps(data: &[u8]) -> Result<Vec<Step>> {
             what: format!("partition {}", region::entry_name(e)),
         });
     }
+    for s in &steps {
+        region::check(Ok(&t), s.offset, s.data.len() as u64, s.boot_region)?;
+    }
     Ok(steps)
 }
 
@@ -288,14 +327,14 @@ pub fn recover_backup(t: &mut dyn Transport, port: &str, path: &Path) -> Result<
     }
     let data = crate::cli::read_file(path)?;
     let sha_path = path.with_file_name(format!("{name}.sha256"));
-    let sha = std::fs::read_to_string(&sha_path).map_err(|_| {
-        crate::error::BenchError::Refused(format!("no {} to verify the backup with", sha_path.display()))
-    })?;
+    let sha = std::fs::read_to_string(&sha_path)
+        .map_err(|_| BenchError::Refused(format!("no {} to verify the backup with", sha_path.display())))?;
     if sha.split_whitespace().next() != Some(ops::sha256_hex(&data).as_str()) {
         return refused(format!("{name} does not match its .sha256"));
     }
     let steps = backup_steps(&data)?;
-    execute(t, port, &steps, None)
+    let r = execute(t, port, &steps, None);
+    released(t, port, r)
 }
 
 #[cfg(test)]
@@ -381,6 +420,33 @@ mod tests {
         assert_eq!(&b.flash[0x8000..0x8C00], &f[1][..]);
         assert_eq!(&b.flash[0x42_0000..0x42_0000 + f[3].len()], &f[3][..]);
         assert_eq!(b.resets, 1, "no hard reset into a half-written layout");
+    }
+
+    #[test]
+    fn a_slot_before_its_table_is_written_after_it() {
+        let m = parse_manifest("slot ota_1 k.bin\ntable 0x8000 t.bin\nstage 0x2000 s.bin\n").unwrap();
+        let f = vec![esp_image(0x4FF10000, 0x100), badge_table(), esp_image(0x4FF28ED0, 0x200)];
+        let steps = plan(&m, &f, Err("erased"), true).unwrap();
+        assert_eq!(steps.iter().map(|s| s.offset).collect::<Vec<_>>(), [0x2000, 0x8000, 0x42_0000]);
+        let mut b = FakeBadge::new(&badge_table());
+        execute(&mut b, P, &steps, EraseAllConfirmed::from_deploy_flag(true)).unwrap();
+        assert_eq!(b.flash[0x42_0000], 0xE9);
+        let two = parse_manifest("table 0x8000 t.bin\ntable 0x8000 t.bin\n").unwrap();
+        assert!(plan(&two, &[badge_table(), badge_table()], Err("x"), false).is_err());
+    }
+
+    #[test]
+    fn a_refusal_halfway_is_a_bench_error_and_leaves_the_badge_down() {
+        let m = parse_manifest("slot ota_0 k.bin\nslot ota_1 k.bin\n").unwrap();
+        let k = esp_image(0x4FF10000, 0x100);
+        let t = region::parse_table(&badge_table()).unwrap();
+        let steps = plan(&m, &[k.clone(), k], Ok(&t), false).unwrap();
+        let mut b = FakeBadge::new(&badge_table());
+        b.chip_after_writes = Some((1, "ESP32-C6".into()));
+        let e = execute(&mut b, P, &steps, None).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(e.to_string().contains("stopped after 1 of 2 writes"), "{e}");
+        assert_eq!(b.resets, 0);
     }
 
     #[test]

@@ -6,7 +6,10 @@
 //!   exit (only if it is still that file), so `v3-load-ram.sh` refuses for exactly as long as the run lasts;
 //! - an existing `bench.lock`: refused, unless the caller says it is main and made the file (`--i-hold-bench`); then
 //!   it is flocked (a second lichen-bench under the same lock is refused) and left in place;
-//! - `v3-load-ram.lock` is flocked too, so a load-ram run that started before main took the bench finishes first.
+//! - `v3-load-ram.lock` is flocked too, so a load-ram run that started before main took the bench finishes first;
+//! - a `bench.lock` lichen-bench made carries [`MARKER`]: when one is found with its flock free, the run that made it
+//!   died without cleaning up (Ctrl-C, a lost terminal: Drop does not run on a signal) and it is taken over. Until the
+//!   next lichen-bench run such a stale file keeps `v3-load-ram.sh` refusing, which errs on the safe side.
 //!
 //! The locks are local: lichen-bench runs where `tools/v3-load-ram.sh` runs, not on the flash host.
 #[cfg(test)]
@@ -18,13 +21,18 @@ use std::path::{Path, PathBuf};
 
 pub const BENCH_LOCK: &str = "bench.lock";
 pub const LOAD_RAM_LOCK: &str = "v3-load-ram.lock";
+/// The first bytes of a bench.lock lichen-bench created (main's own is empty or says something else).
+pub const MARKER: &str = "lichen-bench ";
 
 #[derive(Debug)]
 pub struct BenchGuard {
     _bench: File,
     _load_ram: File,
-    created: Option<(PathBuf, u64, u64)>,
+    created: Option<Created>,
 }
+
+/// A bench.lock this run made (or took over): its path, device and inode, so Drop removes only that file.
+type Created = (PathBuf, u64, u64);
 
 pub fn default_dir() -> PathBuf {
     crate::port::home().join("badge-logs")
@@ -44,34 +52,56 @@ fn try_flock(f: &File, what: &str) -> Result<()> {
     }
 }
 
+fn create(bench_path: &Path) -> Result<(File, Option<Created>)> {
+    let mut f = match OpenOptions::new().write(true).create_new(true).open(bench_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return refused("bench.lock appeared while taking it: another run");
+        }
+        Err(e) => return Err(crate::error::io("bench.lock", e)),
+    };
+    let marked = try_flock(&f, "bench.lock").and_then(|()| {
+        use std::io::Write;
+        writeln!(f, "{MARKER}{}", std::process::id()).map_err(|e| crate::error::io("bench.lock", e))
+    });
+    match (marked, same_file(&f, bench_path)) {
+        (Ok(()), Some((dev, ino))) => Ok((f, Some((bench_path.to_path_buf(), dev, ino)))),
+        (Err(e), _) => {
+            let _ = std::fs::remove_file(bench_path);
+            Err(e)
+        }
+        (Ok(()), None) => refused("bench.lock was replaced while taking it"),
+    }
+}
+
+/// An existing bench.lock: main's (refused unless `i_hold_bench`), or a stale one of ours (taken over).
+fn existing(bench_path: &Path, i_hold_bench: bool) -> Result<(File, Option<Created>)> {
+    let text = std::fs::read_to_string(bench_path).unwrap_or_default();
+    let ours = text.starts_with(MARKER);
+    if !ours && !i_hold_bench {
+        return refused(format!(
+            "main holds the bench ({} exists); if you are main and created it, add --i-hold-bench",
+            bench_path.display()
+        ));
+    }
+    let f = File::open(bench_path).map_err(|e| crate::error::io("bench.lock", e))?;
+    try_flock(&f, "bench.lock")?;
+    if !ours {
+        return Ok((f, None));
+    }
+    eprintln!("lichen-bench: taking over a stale bench.lock ({})", text.trim());
+    let Some((dev, ino)) = same_file(&f, bench_path) else {
+        return refused("bench.lock was replaced while taking it");
+    };
+    Ok((f, Some((bench_path.to_path_buf(), dev, ino))))
+}
+
 /// Take the bench. `i_hold_bench`: main created `bench.lock` itself and runs this under it.
 pub fn acquire(dir: &Path, i_hold_bench: bool) -> Result<BenchGuard> {
     std::fs::create_dir_all(dir).map_err(|e| crate::error::io("badge-logs", e))?;
     let bench_path = dir.join(BENCH_LOCK);
-    let (bench, created) = if bench_path.exists() {
-        if !i_hold_bench {
-            return refused(format!(
-                "main holds the bench ({} exists); if you are main and created it, add --i-hold-bench",
-                bench_path.display()
-            ));
-        }
-        let f = File::open(&bench_path).map_err(|e| crate::error::io("bench.lock", e))?;
-        try_flock(&f, "bench.lock")?;
-        (f, None)
-    } else {
-        let f = match OpenOptions::new().write(true).create_new(true).open(&bench_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return refused("bench.lock appeared while taking it: another run");
-            }
-            Err(e) => return Err(crate::error::io("bench.lock", e)),
-        };
-        try_flock(&f, "bench.lock")?;
-        let Some((dev, ino)) = same_file(&f, &bench_path) else {
-            return refused("bench.lock was replaced while taking it");
-        };
-        (f, Some((bench_path, dev, ino)))
-    };
+    let (bench, created) =
+        if bench_path.exists() { existing(&bench_path, i_hold_bench)? } else { create(&bench_path)? };
     // From here the guard exists, so an early return below still removes a bench.lock this run created.
     let load_ram = OpenOptions::new()
         .write(true)
@@ -79,7 +109,7 @@ pub fn acquire(dir: &Path, i_hold_bench: bool) -> Result<BenchGuard> {
         .truncate(false)
         .open(dir.join(LOAD_RAM_LOCK))
         .map_err(|e| crate::error::io("v3-load-ram.lock", e));
-    let guard_cleanup = |created: Option<(PathBuf, u64, u64)>| {
+    let guard_cleanup = |created: Option<Created>| {
         if let Some((p, _, _)) = created {
             let _ = std::fs::remove_file(p);
         }
@@ -153,6 +183,25 @@ pub mod tests {
             assert!(!g.created_lock());
         }
         assert!(d.join(BENCH_LOCK).exists(), "main's own bench.lock is never removed");
+    }
+
+    #[test]
+    fn a_stale_lock_of_a_killed_run_is_taken_over_and_removed() {
+        let d = tmpdir("stale");
+        std::fs::write(d.join(BENCH_LOCK), format!("{MARKER}4242\n")).unwrap();
+        {
+            let g = acquire(&d, false).unwrap();
+            assert!(g.created_lock());
+        }
+        assert!(!d.join(BENCH_LOCK).exists());
+    }
+
+    #[test]
+    fn a_marked_lock_still_flocked_is_refused() {
+        let d = tmpdir("live");
+        let _g = acquire(&d, false).unwrap();
+        assert!(std::fs::read_to_string(d.join(BENCH_LOCK)).unwrap().starts_with(MARKER));
+        assert!(acquire(&d, false).is_err());
     }
 
     #[test]

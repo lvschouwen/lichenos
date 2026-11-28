@@ -11,6 +11,21 @@ pub struct Output {
     pub stdout: Vec<u8>,
 }
 
+/// Whether `line` carries a MAC address: six hex pairs joined by `:` or `-` (esptool prints the chip's on connect).
+fn has_mac(line: &[u8]) -> bool {
+    let hex = |b: u8| b.is_ascii_hexdigit();
+    line.windows(17).any(|w| {
+        let sep = w[2];
+        (sep == b':' || sep == b'-')
+            && (0..6).all(|i| hex(w[3 * i]) && hex(w[3 * i + 1]) && (i == 5 || w[3 * i + 2] == sep))
+    })
+}
+
+/// Drop every line with a MAC address in it: it never reaches the terminal, a saved log or a report.
+pub fn without_mac(data: &[u8]) -> Vec<u8> {
+    data.split_inclusive(|&b| b == b'\n').filter(|l| !has_mac(l)).flatten().copied().collect()
+}
+
 impl Output {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -26,7 +41,7 @@ pub trait Transport {
     fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>>;
 }
 
-/// ssh to the flash host. The host is validated by `port::flash_host`; `--` ends ssh's options before it, and the
+/// ssh to the flash host. The host is validated by `cli::badge` (`port::validate_host`); `--` ends ssh's options before it, and the
 /// command is one argument, the text [`render`] built.
 pub struct Ssh {
     pub host: String,
@@ -55,20 +70,29 @@ impl Transport for Ssh {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         let live = self.live && cmd.live();
+        let mut shown = 0; // bytes of `out` up to the last whole line already echoed
         if let Some(mut so) = child.stdout.take() {
             loop {
                 let n = so.read(&mut buf).map_err(|e| io("ssh read", e))?;
                 if n == 0 {
                     break;
                 }
-                if live {
-                    let mut o = std::io::stdout().lock();
-                    let _ = o.write_all(&buf[..n]);
-                    let _ = o.flush();
-                }
                 out.extend_from_slice(&buf[..n]);
+                if live {
+                    // whole lines only, so the MAC filter sees each line complete
+                    if let Some(end) = out.iter().rposition(|&b| b == b'\n').map(|i| i + 1).filter(|&e| e > shown) {
+                        let mut o = std::io::stdout().lock();
+                        let _ = o.write_all(&without_mac(&out[shown..end]));
+                        let _ = o.flush();
+                        shown = end;
+                    }
+                }
             }
         }
+        if live && shown < out.len() {
+            let _ = std::io::stdout().lock().write_all(&without_mac(&out[shown..]));
+        }
+        let out = without_mac(&out);
         let status = child.wait().map_err(|e| io("ssh", e))?;
         // ssh's own failures are 255; a signal has no code
         match status.code() {
@@ -107,6 +131,17 @@ impl Transport for Ssh {
 }
 
 #[cfg(test)]
+mod tests {
+    #[test]
+    fn mac_lines_are_dropped() {
+        let got = super::without_mac(
+            b"Chip type: ESP32-P4\nMAC: 00:11:22:aa:BB:55\nBASE MAC 0a-1b-2c-3d-4e-5f x\nCHECK hmac PASS 12:34\nlast",
+        );
+        assert_eq!(got, b"Chip type: ESP32-P4\nCHECK hmac PASS 12:34\nlast");
+    }
+}
+
+#[cfg(test)]
 pub mod fake {
     //! A badge on a flash host, in memory: 16 MB of flash, a chip name, the logger pause, the capture helper.
     use super::*;
@@ -133,6 +168,9 @@ pub mod fake {
         pub capture_code: i32,
         /// Number of hard resets the badge saw.
         pub resets: u32,
+        /// After this many verified writes the chip answers as another one (a refusal halfway through a job).
+        pub chip_after_writes: Option<(usize, String)>,
+        writes: usize,
     }
 
     impl FakeBadge {
@@ -151,6 +189,8 @@ pub mod fake {
                 capture_output: Vec::new(),
                 capture_code: 0,
                 resets: 0,
+                chip_after_writes: None,
+                writes: 0,
             }
         }
 
@@ -162,6 +202,11 @@ pub mod fake {
         }
 
         fn esptool(&mut self, inv: &crate::esptool::Invocation) -> Output {
+            if let Some((n, chip)) = &self.chip_after_writes {
+                if self.writes >= *n {
+                    self.chip = chip.clone();
+                }
+            }
             let fail = |m: &str| Output { code: 2, stdout: m.as_bytes().to_vec() };
             if self.chip != "ESP32-P4" {
                 return fail("A fatal error occurred: This chip is not ESP32-P4. Wrong --chip argument?");
@@ -193,6 +238,7 @@ pub mod fake {
                     let data = self.files.get(file).cloned().unwrap_or_default();
                     let o = *offset as usize;
                     if self.flash[o..o + data.len()] == data[..] {
+                        self.writes += 1;
                         Output { code: 0, stdout: b"-- verify OK (digest matched)\n".to_vec() }
                     } else {
                         fail("Verification failed")

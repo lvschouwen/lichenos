@@ -1,6 +1,6 @@
 //! The badge operations behind `write-region`, `read-region` and `run`, over any [`Transport`]. The caller holds the
 //! bench lock and has validated the port.
-use crate::error::{bench, refused, Result};
+use crate::error::{bench, refused, BenchError, Result};
 use crate::esptool::{After, Invocation, Op};
 use crate::logparse;
 use crate::region::{self, Target};
@@ -77,9 +77,42 @@ pub struct Written {
     pub sha256: String,
 }
 
+/// Leave the ROM download mode the checks put the badge in: a hard reset back into its flashed image. Used after a
+/// refusal, which by definition wrote nothing; after a failed write the badge is left in download mode on purpose, so
+/// it never boots a half-written range.
+pub fn release(t: &mut dyn Transport, port: &str) {
+    match t.run(&Remote::Esptool(Invocation::new(port, Op::ChipId, After::HardReset))) {
+        Ok(o) if o.code == 0 => eprintln!("lichen-bench: nothing written; hard-reset back into the flashed image"),
+        _ => eprintln!("lichen-bench: nothing written; the hard reset after the refusal failed too (badge may sit in download mode)"),
+    }
+}
+
+/// `r`, with a [`release`] when it is a refusal.
+pub fn released<T>(t: &mut dyn Transport, port: &str, r: Result<T>) -> Result<T> {
+    if matches!(r, Err(BenchError::Refused(_))) {
+        release(t, port);
+    } else if matches!(r, Err(BenchError::Bench(_))) {
+        eprintln!("lichen-bench: the badge may be left in download mode after this error: write again or recover");
+    }
+    r
+}
+
 /// Write `data` at `offset` after every check (see `region`), then verify it by reading it back. `after` is what the
-/// badge does once the verify is done (a deploy keeps it in download mode between writes).
+/// badge does once the verify is done. A refusal hard-resets the badge back into its image.
 pub fn write_region(
+    t: &mut dyn Transport,
+    port: &str,
+    offset: u32,
+    data: &[u8],
+    boot_region: bool,
+    after: After,
+) -> Result<Written> {
+    let r = write_region_inner(t, port, offset, data, boot_region, after);
+    released(t, port, r)
+}
+
+/// [`write_region`] without the release: a deploy decides itself what a refusal halfway means.
+pub fn write_region_inner(
     t: &mut dyn Transport,
     port: &str,
     offset: u32,
@@ -99,13 +132,18 @@ pub fn write_region(
     upload_checked(t, data, RemoteFile::Write)?;
     esptool(t, port, Op::WriteFlash { offset, file: RemoteFile::Write }, After::NoReset, "write")?;
     esptool(t, port, Op::VerifyFlash { offset, file: RemoteFile::Write }, after, "read-back verify")
-        .map_err(|e| crate::error::BenchError::Bench(format!("the written range does not read back: {e}")))?;
+        .map_err(|e| BenchError::Bench(format!("the written range does not read back: {e}")))?;
     eprintln!("write-region: read back and verified");
     Ok(Written { target, bytes: data.len(), sha256: sha256_hex(data) })
 }
 
 /// Read `len` bytes at `offset` (anywhere in the 16 MB flash).
 pub fn read_region(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -> Result<Vec<u8>> {
+    let r = read_region_inner(t, port, offset, len);
+    released(t, port, r)
+}
+
+fn read_region_inner(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -> Result<Vec<u8>> {
     if len == 0 || offset as u64 + len as u64 > region::FLASH_SIZE as u64 {
         return refused(format!("0x{offset:x}+0x{len:x} is not inside the 16 MB flash"));
     }
@@ -144,8 +182,14 @@ impl RunResult {
     }
 }
 
-/// Write the image into its slot (unless reset-only), hard-reset into it and judge its boot log.
+/// Write the image into its slot (unless reset-only), hard-reset into it and judge its boot log. Which slot the stage
+/// then boots is the stage's choice (otadata): the verdict is about whatever booted.
 pub fn run(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> {
+    let r = run_inner(t, port, o);
+    released(t, port, r)
+}
+
+fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> {
     let written = match &o.image {
         Some((data, slot)) => {
             require_p4(t, port)?;
@@ -160,7 +204,7 @@ pub fn run(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> 
                 return refused(format!("partition '{slot}' is not an app slot"));
             }
             let offset = e.offset;
-            Some(write_region(t, port, offset, data, false, After::NoReset)?)
+            Some(write_region_inner(t, port, offset, data, false, After::NoReset)?)
         }
         None => None,
     };
@@ -188,13 +232,16 @@ pub struct Judge {
     pub need_banner: bool,
 }
 
-/// Turn a capture's output into a verdict.
+/// Turn a capture's output into a verdict. Only the helper's own outcomes (0 END or followed, 3 no END, 5 no banner)
+/// are a verdict on the firmware; anything else (esptool could not connect, no python, a crash of the helper) is a
+/// bench error, so it can never trigger a recovery write.
 pub fn judge(out: Output, j: &Judge, written: Option<Written>) -> Result<RunResult> {
     match out.code {
+        0 | 3 | 5 => {}
         PAUSE_REFUSED => return refused("the serial logger did not release the port"),
         4 => return refused("the capture helper says the chip is not an ESP32-P4"),
         2 => return bench("the capture helper refused its arguments"),
-        _ => {}
+        c => return bench(format!("the capture helper failed (exit {c}): {}", last_line(&out.text()))),
     }
     let log = out.text();
     let report = logparse::parse(&log);
@@ -239,6 +286,29 @@ mod tests {
         assert_eq!(b.resets, 1, "one hard-reset, at the end of the verify");
         let ops: Vec<String> = b.log.iter().map(|s| s.split(" --after ").nth(1).unwrap_or("").to_string()).collect();
         assert!(ops.iter().any(|s| s.contains("verify-flash")), "{ops:?}");
+    }
+
+    #[test]
+    fn a_refusal_hard_resets_and_a_failed_write_leaves_the_badge_down() {
+        let mut b = badge();
+        assert!(write_region(&mut b, P, 0x11000, &[1; 16], false, After::HardReset).is_err());
+        assert_eq!(b.resets, 1, "the refusal released the download mode");
+        let mut b = badge();
+        b.corrupt_write = true;
+        assert!(write_region(&mut b, P, 0x20000, &[1; 16], false, After::HardReset).is_err());
+        assert_eq!(b.resets, 0, "never boot a range that did not read back");
+    }
+
+    #[test]
+    fn a_helper_failure_is_a_bench_error_not_a_verdict() {
+        for code in [1, 127, 255, 6] {
+            let out = Output { code, stdout: b"Traceback ...".to_vec() };
+            let e = judge(out, &Judge::default(), None).unwrap_err();
+            assert_eq!(e.exit_code(), 4, "exit {code}");
+        }
+        for code in [0, 3, 5] {
+            assert!(judge(Output { code, stdout: Vec::new() }, &Judge::default(), None).is_ok(), "exit {code}");
+        }
     }
 
     #[test]

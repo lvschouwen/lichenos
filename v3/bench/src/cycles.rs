@@ -1,7 +1,7 @@
 //! `loop` (#661): repeated runs with a verdict per cycle. Reboot cycles hard-reset (EN) the badge into its flashed
 //! image and judge each boot like `run --reset-only`; app lifecycle cycles go through the diag console (#660, a stub
-//! until it exists). A failed cycle can recover the slot to a known-good image (`--recover`) and the loop goes on, or
-//! stop (`--stop-on-fail`). Power cycles are not possible from the flash host: these are system resets, never "cold
+//! until it exists). A failed cycle can recover the slot to a known-good image (`--recover`, which ends the loop) or
+//! just stop it (`--stop-on-fail`). Power cycles are not possible from the flash host: these are system resets, never "cold
 //! boots".
 use crate::deploy;
 use crate::diag::{self, DiagConsole};
@@ -17,7 +17,7 @@ pub struct LoopOpts {
     pub cycles: u32,
     /// Judging of each cycle (its `image` must be None: a loop never rewrites the slot except to recover).
     pub run: RunOpts,
-    /// Known-good image and slot, written after a failed cycle.
+    /// Known-good image and slot, written after the first failed cycle, which also ends the loop.
     pub recover: Option<(Vec<u8>, String)>,
     pub stop_on_fail: bool,
 }
@@ -40,7 +40,8 @@ pub fn reboot_loop(t: &mut dyn Transport, port: &str, o: &LoopOpts) -> Result<Ve
                 e.problems.push(format!("recovered {slot} to the known-good image"));
             }
         }
-        let stop = !e.pass() && o.stop_on_fail;
+        // after a recovery the slot holds the known-good image: further cycles would test that, not the image under test
+        let stop = !e.pass() && (o.stop_on_fail || o.recover.is_some());
         out.push(e);
         if stop {
             break;
@@ -113,7 +114,6 @@ mod tests {
         let mut o = opts(3);
         let k = crate::deploy::tests_support::esp_image(0x4FF10000, 0x40);
         o.recover = Some((k.clone(), "ota_0".into()));
-        o.stop_on_fail = true;
         let r = reboot_loop(&mut b, P, &o).unwrap();
         assert_eq!(r.len(), 1);
         assert!(r[0].problems.iter().any(|p| p.contains("recovered ota_0")));

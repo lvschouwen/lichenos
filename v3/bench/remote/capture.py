@@ -97,7 +97,7 @@ def read_until(ser, secs, boot_secs, follow, mirror):
                 mirror.feed(chunk)
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
-            if not follow and re.search(rb"(^|\n)END[^\r\n]*\r?\n", buf):
+            if not follow and re.search(rb"(^|\n)END( [^\r\n]*)?\r?\n", buf):
                 return 0
         if b"lichen-v3 " not in buf and time.monotonic() - start > boot_secs:
             print(f"\ncapture: no 'lichen-v3 ' banner within {boot_secs} s", file=sys.stderr)
@@ -133,8 +133,8 @@ def main() -> int:
         if mode == "load-ram":
             load_ram(esp, image)
         else:
+            ser.baudrate = console_baud  # before the reset: the ROM banner comes right after it
             esp.hard_reset()
-            ser.baudrate = console_baud
             print("capture: hard-reset sent (EN), reading the boot", file=sys.stderr)
         ser.timeout = 0.2
         rc = read_until(ser, secs, boot_secs, follow, mirror)

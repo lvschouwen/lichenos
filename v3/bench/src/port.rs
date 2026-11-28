@@ -4,7 +4,7 @@
 //! `/dev/serial/by-id/` path (a ttyUSB number moves on re-enumeration), never an Espressif USB-JTAG device (that is
 //! the C6, 303a:1001) or the CP2102 of the Heltec peer, and it must be the port the owner wrote down as the badge in
 //! `~/.config/why2025-badge/port`. A CH340 has no serial number, so that file is the only proof it is the badge.
-use crate::error::{refused, usage, Result};
+use crate::error::{refused, Result};
 use std::path::PathBuf;
 
 pub const BY_ID: &str = "/dev/serial/by-id/";
@@ -61,16 +61,6 @@ pub fn validate_host(host: &str) -> Result<()> {
     } else {
         refused(format!("badge host '{host}' is not a plain host name"))
     }
-}
-
-/// The flash host from BADGE_HOST or `~/.config/why2025-badge/host`, validated.
-pub fn flash_host() -> Result<String> {
-    let host = std::env::var("BADGE_HOST").ok().or_else(|| read_config_line("host"));
-    let Some(host) = host.map(|h| h.split_whitespace().collect::<String>()) else {
-        return usage("no badge host: put its ssh name in ~/.config/why2025-badge/host (or BADGE_HOST)");
-    };
-    validate_host(&host)?;
-    Ok(host)
 }
 
 /// Quote one word for a POSIX shell (the remote side). Plain words stay as they are.
