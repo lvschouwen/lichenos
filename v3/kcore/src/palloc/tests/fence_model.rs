@@ -97,6 +97,13 @@ enum Op {
         exec: bool,
         pages_log2: u32,
     },
+    /// `alloc_at` page `page` of the arena (#659): a fixed place, so it often meets a live or not yet reaped block.
+    AllocAt {
+        owner: usize,
+        exec: bool,
+        pages_log2: u32,
+        page: usize,
+    },
     Grant {
         pick: usize,
         hart: usize,
@@ -154,22 +161,50 @@ enum Op {
 const MOWNERS: usize = 2;
 
 fn op() -> impl Strategy<Value = Op> {
+    op_with(Mix::ALL)
+}
+
+/// Op weights. `ALL` is the general mix; `MULTI_VIEW` leans on what the #670 flaw needs (two views of one owner on
+/// one hart, one of them dropped, a reload, a free) so the random search reaches it, not only the hand-written case.
+struct Mix {
+    alloc: u32,
+    grant: u32,
+    build: u32,
+    /// All of an owner's views on a hart.
+    drop: u32,
+    /// A single view (the rest of the owner's views stay).
+    drop_one: u32,
+    /// Begin, Write, Publish one by one.
+    phase: u32,
+    reload: u32,
+    free: u32,
+    /// Revoke, Release, AllocAt, Scribble, FailNextZero.
+    other: u32,
+}
+impl Mix {
+    const ALL: Mix = Mix { alloc: 4, grant: 4, build: 4, drop: 4, drop_one: 1, phase: 3, reload: 4, free: 2, other: 2 };
+    const MULTI_VIEW: Mix =
+        Mix { alloc: 10, grant: 10, build: 10, drop: 1, drop_one: 8, phase: 1, reload: 6, free: 8, other: 1 };
+}
+
+fn op_with(m: Mix) -> impl Strategy<Value = Op> {
     let h = 0..HARTS;
     prop_oneof![
-        4 => (0..MOWNERS, any::<bool>(), 0u32..3).prop_map(|(owner, exec, pages_log2)| Op::Alloc { owner, exec, pages_log2 }),
-        4 => (any::<usize>(), h.clone()).prop_map(|(pick, hart)| Op::Grant { pick, hart }),
-        4 => (h.clone(), 0..MOWNERS, 1u8..16, proptest::bool::weighted(0.5)).prop_map(|(hart, owner, mask, replace)| Op::Build { hart, owner, mask, replace }),
-        4 => (h.clone(), 0..MOWNERS).prop_map(|(hart, owner)| Op::Drop { hart, owner }),
-        1 => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::DropOne { hart, pick }),
-        3 => (h.clone(), any::<usize>(), proptest::bool::weighted(0.1)).prop_map(|(hart, pick, other)| Op::Begin { hart, pick, other }),
-        3 => h.clone().prop_map(|hart| Op::Write { hart }),
-        3 => h.clone().prop_map(|hart| Op::Publish { hart }),
-        4 => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::Reload { hart, pick }),
-        1 => (0..MOWNERS).prop_map(|owner| Op::Revoke { owner }),
-        2 => any::<usize>().prop_map(|pick| Op::Free { pick }),
-        2 => (0..MOWNERS).prop_map(|owner| Op::Release { owner }),
-        2 => h.prop_map(|hart| Op::Scribble { hart }),
-        1 => Just(Op::FailNextZero),
+        m.alloc => (0..MOWNERS, any::<bool>(), 0u32..3).prop_map(|(owner, exec, pages_log2)| Op::Alloc { owner, exec, pages_log2 }),
+        m.other => (0..MOWNERS, any::<bool>(), 0u32..3, 0usize..8).prop_map(|(owner, exec, pages_log2, page)| Op::AllocAt { owner, exec, pages_log2, page }),
+        m.grant => (any::<usize>(), h.clone()).prop_map(|(pick, hart)| Op::Grant { pick, hart }),
+        m.build => (h.clone(), 0..MOWNERS, 1u8..16, proptest::bool::weighted(0.5)).prop_map(|(hart, owner, mask, replace)| Op::Build { hart, owner, mask, replace }),
+        m.drop => (h.clone(), 0..MOWNERS).prop_map(|(hart, owner)| Op::Drop { hart, owner }),
+        m.drop_one => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::DropOne { hart, pick }),
+        m.phase => (h.clone(), any::<usize>(), proptest::bool::weighted(0.1)).prop_map(|(hart, pick, other)| Op::Begin { hart, pick, other }),
+        m.phase => h.clone().prop_map(|hart| Op::Write { hart }),
+        m.phase => h.clone().prop_map(|hart| Op::Publish { hart }),
+        m.reload => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::Reload { hart, pick }),
+        (m.other / 2).max(1) => (0..MOWNERS).prop_map(|owner| Op::Revoke { owner }),
+        m.free => any::<usize>().prop_map(|pick| Op::Free { pick }),
+        m.other => (0..MOWNERS).prop_map(|owner| Op::Release { owner }),
+        m.other => h.prop_map(|hart| Op::Scribble { hart }),
+        (m.other / 2).max(1) => Just(Op::FailNextZero),
     ]
 }
 
@@ -252,11 +287,15 @@ impl Model {
     fn build(&mut self, hart: usize, owner: usize, mask: u8, replace: bool) -> Result<(), String> {
         // Any phase: core 0 builds and replaces a hart's views while that hart is in the middle of a reload (review-670
         // L3). Grants of freed or revoked blocks are offered too: `Palloc::view` must refuse them (review-670 M1).
+        // The MultiView mutant skips dead grants (review-670 L6): it is there for the ack flaw, and a view over a dead
+        // grant would trip the liveness oracle instead.
+        let live =
+            |g: &Grant| self.mutant != Mutant::MultiView || self.a.block(g.block.owner, g.handle) == Some(g.block);
         let chosen: Vec<(Grant, usize)> = self.harts[hart]
             .grants
             .iter()
             .rev()
-            .filter(|(g, _)| g.tag().owner() == owner)
+            .filter(|(g, _)| g.tag().owner() == owner && live(g))
             .take(4)
             .enumerate()
             .filter(|(k, _)| mask & (1 << k) != 0)
@@ -300,6 +339,37 @@ impl Model {
         Ok(())
     }
 
+    /// `alloc_at` with its own oracle, independent of the allocator's books: the block is where it was asked for, keeps
+    /// GUARD from every allocation the model still counts live, is in no view on either hart, and reads zero.
+    fn alloc_at(&mut self, owner: usize, exec: bool, len: usize, page: usize) -> Result<(), String> {
+        let kind = if exec { Kind::Exec } else { Kind::Data };
+        let off = if exec { EXEC.0 } else { DATA.0 } + page * PAGE;
+        match self.a.alloc_at(owner, kind, off, len, &mut self.mem) {
+            Ok((h, b)) => {
+                if b.off != off || b.len != len || !self.mem.all(&b, 0) {
+                    return Err(format!("alloc_at {off:#x}+{len:#x} gave {b:x?}, or dirty"));
+                }
+                let near = |x: &Block| x.off < b.off + b.len + GUARD && b.off < x.off + x.len + GUARD;
+                if let Some((_, x, _)) = self.issued.iter().find(|e| e.2 && near(&e.1)) {
+                    return Err(format!("alloc_at gave {b:x?} next to the live {x:x?}"));
+                }
+                for (hart, hm) in self.harts.iter().enumerate() {
+                    if let Some(m) =
+                        hm.metas().find(|m| m.blocks.iter().any(|(x, _)| overlaps(x.off, x.len, b.off, b.len)))
+                    {
+                        return Err(format!("alloc_at gave {b:x?}, which hart {hart}'s view {:?} reaches", m.tag));
+                    }
+                }
+                self.issued.push((h, b, true));
+            }
+            Err(
+                Error::Misaligned | Error::Busy | Error::InView | Error::Revoked | Error::BlockLimit | Error::Scrub,
+            ) => {}
+            Err(e) => return Err(format!("alloc_at: {e:?}")),
+        }
+        Ok(())
+    }
+
     fn step(&mut self, op: &Op) -> Result<(), String> {
         if self.halted {
             return Ok(());
@@ -315,6 +385,7 @@ impl Model {
                     self.issued.push((h, b, true));
                 }
             }
+            Op::AllocAt { owner, exec, pages_log2, page } => self.alloc_at(owner, exec, PAGE << pages_log2, page)?,
             Op::Grant { pick, hart } => {
                 let Some(i) = self.pick(pick) else { return Ok(()) };
                 let (h, b, live) = self.issued[i];
@@ -682,7 +753,10 @@ fn the_random_interleavings_catch_the_multi_view_rules() {
         Config { cases: 1000, failure_persistence: None, ..Config::default() },
         proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha),
     );
-    let r = runner
-        .run(&proptest::collection::vec(op(), 1..120), |ops| run(Mutant::MultiView, &ops).map_err(TestCaseError::fail));
-    assert!(r.is_err(), "MultiView passed 1000 random interleavings");
+    let r = runner.run(&proptest::collection::vec(op_with(Mix::MULTI_VIEW), 1..120), |ops| {
+        run(Mutant::MultiView, &ops).map_err(TestCaseError::fail)
+    });
+    // The ack flaw shows as a block freed while another view of its owner still holds it (review-670 L6).
+    let e = std::format!("{:?}", r.expect_err("MultiView passed 1000 random interleavings"));
+    assert!(e.contains("still holds a view"), "MultiView failed for another reason: {e}");
 }

@@ -62,9 +62,9 @@ pub trait Acks {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Drops {
     pending: [u32; OWNERS],
-    mask: u8,
+    mask: u16,
 }
-const _: () = assert!(OWNERS <= 8, "Drops::mask holds one bit per owner");
+const _: () = assert!(OWNERS <= 16, "Drops::mask holds one bit per owner");
 
 impl Drops {
     pub const EMPTY: Drops = Drops { pending: [0; OWNERS], mask: 0 };
@@ -122,6 +122,15 @@ mod tests {
         taken.publish(|o, s| out.push((o, s)));
         assert_eq!(out, [(1, 2), (3, 7)], "the highest seq per owner; the later drop waits");
         assert!(d.any());
+    }
+
+    #[test]
+    fn the_last_owner_publishes_too() {
+        let mut d = Drops::EMPTY;
+        d.dropped(&Tag { hart: 1, owner: (OWNERS - 1) as u8, seq: 3 });
+        let mut out = std::vec::Vec::new();
+        d.take().publish(|o, s| out.push((o, s)));
+        assert_eq!(out, [(OWNERS - 1, 3)]);
     }
 }
 

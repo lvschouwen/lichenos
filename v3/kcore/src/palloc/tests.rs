@@ -82,9 +82,15 @@ fn arena_of(k: Kind) -> (usize, usize) {
 /// brute-force answer `alloc`'s NoSpace must agree with.)
 fn fits(blocks: &[Block], kind: Kind, len: usize) -> bool {
     let (base, size) = arena_of(kind);
-    (base.next_multiple_of(len)..base + size).step_by(len).take_while(|o| o + len <= base + size).any(|o| {
-        blocks.iter().filter(|b| b.kind == kind).all(|b| o + len + GUARD <= b.off || b.off + b.len + GUARD <= o)
-    })
+    (base.next_multiple_of(len)..base + size)
+        .step_by(len)
+        .take_while(|o| o + len <= base + size)
+        .any(|o| clear(blocks, kind, o, len))
+}
+
+/// Does `off .. off + len` keep GUARD from every live block of `kind`?
+fn clear(blocks: &[Block], kind: Kind, off: usize, len: usize) -> bool {
+    blocks.iter().filter(|b| b.kind == kind).all(|b| off + len + GUARD <= b.off || b.off + b.len + GUARD <= off)
 }
 
 fn check_invariants(a: &Palloc, quota: &[usize; OWNERS]) {
@@ -127,6 +133,13 @@ enum Op {
     Release {
         owner: usize,
     },
+    /// `alloc_at` page `page` of the arena, counted from two pages below its base (so some fall outside).
+    AllocAt {
+        owner: usize,
+        exec: bool,
+        pages_log2: u32,
+        page: usize,
+    },
     FailNextZero,
 }
 
@@ -135,6 +148,7 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (0..OWNERS + 1, any::<bool>(), 0u32..6).prop_map(|(owner, exec, pages_log2)| Op::Alloc { owner, exec, pages_log2 }),
         3 => (any::<usize>(), proptest::option::weighted(0.2, 0..OWNERS)).prop_map(|(pick, as_owner)| Op::Free { pick, as_owner }),
         1 => (0..OWNERS).prop_map(|owner| Op::Release { owner }),
+        3 => (0..OWNERS + 1, any::<bool>(), 0u32..4, 0usize..72).prop_map(|(owner, exec, pages_log2, page)| Op::AllocAt { owner, exec, pages_log2, page }),
         1 => Just(Op::FailNextZero),
     ]
 }
@@ -145,7 +159,7 @@ proptest! {
     /// Any sequence of allocs, frees (right owner, wrong owner, stale handles), releases and failing zeroings keeps
     /// every rule of the module doc, and every refusal is the right one.
     #[test]
-    fn every_sequence_keeps_the_rules(quotas in proptest::array::uniform8(prop_oneof![Just(0usize), Just(4 * PAGE), Just(16 * PAGE), Just(1 << 20)]),
+    fn every_sequence_keeps_the_rules(quotas in proptest::array::uniform16(prop_oneof![Just(0usize), Just(4 * PAGE), Just(16 * PAGE), Just(1 << 20)]),
                                       ops in proptest::collection::vec(op(), 1..80)) {
         let mut a = Palloc::EMPTY;
         a.configure(EXEC, DATA).unwrap();
@@ -221,6 +235,48 @@ proptest! {
                     prop_assert!(a.blocks().all(|b| b.owner != owner));
                     for e in issued.iter_mut().filter(|e| e.1.owner == owner) {
                         e.2 = false;
+                    }
+                }
+                Op::AllocAt { owner, exec, pages_log2, page } => {
+                    let kind = if exec { Kind::Exec } else { Kind::Data };
+                    let (len, (base, size)) = (PAGE << pages_log2, arena_of(kind));
+                    let off = base + page * PAGE - 2 * PAGE;
+                    let before: Vec<Block> = a.blocks().collect();
+                    let fail = mem.fail;
+                    match a.alloc_at(owner, kind, off, len, &mut mem) {
+                        Ok((h, b)) => {
+                            prop_assert_eq!(b, Block { off, len, kind, owner }, "placed exactly where asked");
+                            prop_assert!(mem.all(&b, 0), "{b:x?} granted with old contents");
+                            for p in (b.off..b.off + b.len).step_by(PAGE) {
+                                ever[kind as usize].insert(p / PAGE);
+                            }
+                            mem.write(b.off, b.len, owner as u8 + 1);
+                            issued.push((h, b, true));
+                        }
+                        Err(e) => {
+                            prop_assert_eq!(&a.blocks().collect::<Vec<_>>(), &before, "a refused alloc_at changed the blocks");
+                            // The same precedence as `alloc`, then the place: alignment, arena, neighbours (nothing is
+                            // ever revoked here: no grants, so every free and release goes through).
+                            let want = if owner >= OWNERS {
+                                Error::BadOwner
+                            } else if a.usage(owner) + len > quotas[owner] {
+                                Error::Quota
+                            } else if before.iter().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
+                                Error::BlockLimit
+                            } else if before.len() == BLOCKS {
+                                Error::NoSlot
+                            } else if !off.is_multiple_of(len) {
+                                Error::Misaligned
+                            } else if off < base || off + len > base + size {
+                                Error::OutOfArena
+                            } else if !clear(&before, kind, off, len) {
+                                Error::Busy
+                            } else {
+                                prop_assert!(fail, "Scrub without a failing zeroing");
+                                Error::Scrub
+                            };
+                            prop_assert_eq!(e, want);
+                        }
                     }
                 }
                 Op::FailNextZero => mem.fail = true,
@@ -429,6 +485,160 @@ fn configure_refuses_to_forget_a_granted_block() {
     let g = a.grant(0, h, 0).unwrap();
     let _v = view_of(&mut a, g);
     let _ = a.configure(EXEC, DATA);
+}
+
+/// #659: an image's block at its link address, exactly there, zeroed, R+X at its cached alias.
+#[test]
+fn alloc_at_places_the_block_exactly_and_zeroes_it() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let off = EXEC.0 + 4 * PAGE;
+    let (h, b) = a.alloc_at(3, Kind::Exec, off, 4 * PAGE, &mut mem).unwrap();
+    assert_eq!(b, Block { off, len: 4 * PAGE, kind: Kind::Exec, owner: 3 });
+    assert!(mem.all(&b, 0));
+    assert_eq!(a.block(3, h), Some(b));
+    assert_eq!(
+        u_region(&b),
+        Region { base: (CACHED_BASE + off) as u32, end: (CACHED_BASE + off + b.len) as u64, perm: R | X }
+    );
+    assert_eq!(a.usage(3), b.len);
+    // `alloc` keeps away from it: the first fit is past the block and its guard.
+    let (_, c) = a.alloc(4, Kind::Exec, PAGE, &mut mem).unwrap();
+    assert!(c.off + c.len + GUARD <= off || off + b.len + GUARD <= c.off, "{c:x?}");
+}
+
+#[test]
+fn alloc_at_refuses_a_bad_place() {
+    let mut a = Palloc::EMPTY;
+    let mut mem = Mem::new();
+    assert_eq!(a.alloc_at(0, Kind::Exec, EXEC.0, PAGE, &mut mem), Err(Error::NotReady));
+    let mut a = fresh(1 << 20);
+    let cases = [
+        (OWNERS, Kind::Exec, EXEC.0, PAGE, Error::BadOwner),
+        (0, Kind::Exec, EXEC.0, 3 * PAGE, Error::BadSize),
+        (0, Kind::Exec, EXEC.0, EXEC.1 * 2, Error::BadSize),
+        (0, Kind::Exec, EXEC.0 + PAGE, 2 * PAGE, Error::Misaligned),
+        (0, Kind::Exec, EXEC.0 + 1, PAGE, Error::Misaligned),
+        (0, Kind::Exec, EXEC.0 - PAGE, PAGE, Error::OutOfArena),
+        (0, Kind::Exec, EXEC.0 + EXEC.1, PAGE, Error::OutOfArena),
+        (0, Kind::Exec, DATA.0, PAGE, Error::OutOfArena), // code never in the data arena: the X/W split
+        (0, Kind::Data, EXEC.0, PAGE, Error::OutOfArena),
+        (0, Kind::Exec, usize::MAX & !(PAGE - 1), PAGE, Error::OutOfArena), // no wrap
+    ];
+    for (owner, kind, off, len, want) in cases {
+        assert_eq!(
+            a.alloc_at(owner, kind, off, len, &mut mem).map(|_| ()),
+            Err(want),
+            "{owner} {kind:?} {off:#x}+{len:#x}"
+        );
+    }
+    assert_eq!(a.blocks().count(), 0, "nothing was allocated");
+    assert!(mem.zeroed.is_empty(), "nothing was zeroed");
+}
+
+/// One live instance per image: the place is taken while its block lives, and a neighbour closer than GUARD too.
+#[test]
+fn alloc_at_refuses_a_taken_place_and_its_guard() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let off = DATA.0 + 8 * PAGE;
+    let (h, b) = a.alloc_at(1, Kind::Data, off, 2 * PAGE, &mut mem).unwrap();
+    assert_eq!(a.alloc_at(2, Kind::Data, off, 2 * PAGE, &mut mem).map(|_| ()), Err(Error::Busy), "a second instance");
+    assert_eq!(
+        a.alloc_at(2, Kind::Data, off + 2 * PAGE, PAGE, &mut mem).map(|_| ()),
+        Err(Error::Busy),
+        "in the guard above"
+    );
+    assert_eq!(
+        a.alloc_at(2, Kind::Data, off - PAGE, PAGE, &mut mem).map(|_| ()),
+        Err(Error::Busy),
+        "in the guard below"
+    );
+    assert_eq!(
+        a.alloc_at(2, Kind::Data, off - 4 * PAGE, 4 * PAGE, &mut mem).map(|_| ()),
+        Err(Error::Busy),
+        "touching from below"
+    );
+    assert!(a.alloc_at(2, Kind::Data, off + 2 * PAGE + GUARD, PAGE, &mut mem).is_ok(), "one GUARD away is fine");
+    assert!(a.alloc_at(3, Kind::Data, off - GUARD - PAGE, PAGE, &mut mem).is_ok(), "one GUARD below is fine");
+    a.free(1, h, &NONE, &mut mem).unwrap();
+    let (_, again) = a.alloc_at(4, Kind::Data, off, 2 * PAGE, &mut mem).unwrap();
+    assert_eq!(again.off, b.off, "freed: the image can start again");
+    assert!(mem.all(&again, 0));
+}
+
+/// The fence holds for a fixed place: an ended instance's block stays until its views are acknowledged, and the next
+/// instance gets InView (retry after the reap), never the old pages early.
+#[test]
+fn alloc_at_waits_for_the_reap_of_the_previous_instance() {
+    struct All(u32);
+    impl Acks for All {
+        fn dropped(&self, _: usize, _: usize) -> u32 {
+            self.0
+        }
+    }
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let off = EXEC.0 + 16 * PAGE;
+    let (h, b) = a.alloc_at(5, Kind::Exec, off, 4 * PAGE, &mut mem).unwrap();
+    mem.write(b.off, b.len, 0x77);
+    let g = a.grant(5, h, 1).unwrap();
+    let seq = view_of(&mut a, g).tag().unwrap().seq();
+    assert_eq!(a.release_owner(5, &NONE, &mut mem), Err(Error::InView));
+    assert_eq!(a.alloc_at(6, Kind::Exec, off, 4 * PAGE, &mut mem).map(|_| ()), Err(Error::InView), "not reaped yet");
+    assert_eq!(a.alloc_at(5, Kind::Exec, off, 4 * PAGE, &mut mem).map(|_| ()), Err(Error::Revoked), "owner's old life");
+    assert_eq!(mem.read(b.off), 0x77, "nothing touched the old pages");
+    assert_eq!(a.release_owner(5, &All(seq), &mut mem), Ok(true));
+    let (_, c) = a.alloc_at(6, Kind::Exec, off, 4 * PAGE, &mut mem).unwrap();
+    assert_eq!(c.off, off);
+    assert!(mem.all(&c, 0));
+}
+
+/// A live block near the place outranks a revoked one: the instance is running, not ending.
+#[test]
+fn alloc_at_reports_busy_when_a_running_block_is_near() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let off = DATA.0 + 32 * PAGE;
+    let (h, _) = a.alloc_at(1, Kind::Data, off, PAGE, &mut mem).unwrap();
+    let g = a.grant(1, h, 0).unwrap();
+    let _v = view_of(&mut a, g);
+    assert_eq!(a.release_owner(1, &NONE, &mut mem), Err(Error::InView));
+    a.alloc_at(2, Kind::Data, off + PAGE + GUARD, PAGE, &mut mem).unwrap();
+    assert_eq!(a.alloc_at(3, Kind::Data, off + PAGE, PAGE, &mut mem).map(|_| ()), Err(Error::Busy));
+}
+
+/// OWNERS 16 (#659): the last owner goes the whole way, from a fixed place through a view, its drop and ack, to the
+/// reap, so every per-owner table (quota, usage, live views, exposure, the fence's drops) is wide enough.
+#[test]
+fn the_last_owner_is_placed_viewed_acknowledged_and_reaped() {
+    struct Pub([u32; OWNERS]);
+    impl Acks for Pub {
+        fn dropped(&self, hart: usize, owner: usize) -> u32 {
+            if hart == 1 {
+                self.0[owner]
+            } else {
+                0
+            }
+        }
+    }
+    let o = OWNERS - 1;
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let (h, b) = a.alloc_at(o, Kind::Data, DATA.0 + 16 * PAGE, 4 * PAGE, &mut mem).unwrap();
+    let g = a.grant(o, h, 1).unwrap();
+    assert_eq!(g.tag().owner(), o);
+    let mut acks = Pub([0; OWNERS]);
+    let p = crate::pmp::plan(&[g.region()], crate::pmp::GRAN_P4).unwrap();
+    let v = a.view(p, crate::pmp::GRAN_P4, &[g], &mut None, &acks).unwrap();
+    assert_eq!(a.release_owner(o, &acks, &mut mem), Err(Error::InView));
+    let mut d = Drops::EMPTY;
+    d.dropped(&v.tag().unwrap());
+    d.take().publish(|ow, s| acks.0[ow] = s);
+    assert_eq!(acks.0[o], g.tag().seq(), "the drop of owner {o} was published");
+    assert_eq!(a.release_owner(o, &acks, &mut mem), Ok(true));
+    assert_eq!(a.usage(o), 0);
+    assert!(mem.all(&b, 0));
 }
 
 mod fence_model;

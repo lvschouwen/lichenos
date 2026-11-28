@@ -1,6 +1,9 @@
 //! App image validation. An image is linked for one slot (fixed addresses, see apps/app.ld.in) and starts with a
 //! header: magic, ABI version, entry, heap start, image end. Everything in the header is checked against the slot
-//! before a single byte is copied; a bad image is refused and nothing runs.
+//! before a single byte is copied; a bad image is refused and nothing runs. A PSRAM image (#659) is linked at a fixed
+//! place in the arenas: `psram_place` turns its link addresses into the two blocks `Palloc::alloc_at` must give.
+use crate::palloc::{u_region_ok, Kind, CACHED_BASE, GUARD, PAGE};
+use crate::pmp::{Region, R, W, X};
 use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 
 /// Room kept free for the app's stack at the top of its data region; sbrk may not grow into it.
@@ -62,6 +65,82 @@ pub fn validate(blob: &[u8], s: &Slot) -> Result<(usize, usize), LoadError> {
     Ok((entry, heap))
 }
 
+/// The two PSRAM blocks an image linked for PSRAM needs (#659): physical offsets for `Palloc::alloc_at`, text in the
+/// exec arena and data in the data arena, `len` bytes each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub text: usize,
+    pub data: usize,
+    pub len: usize,
+}
+impl Place {
+    /// The `alloc_at` requests: (kind, offset, length).
+    pub fn blocks(&self) -> [(Kind, usize, usize); 2] {
+        [(Kind::Exec, self.text, self.len), (Kind::Data, self.data, self.len)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceError {
+    /// `len` is not a power of two of at least one page (a block is one NAPOT entry).
+    Size,
+    /// Text or data is not aligned to `len`.
+    Align,
+    /// Text is not a cached-alias PSRAM range inside the exec arena (the data arena, the hole and the uncached alias
+    /// included: code is never placed where U may write).
+    Text,
+    /// Data is not a cached-alias PSRAM range inside the data arena.
+    Data,
+    /// Text and data are closer than `GUARD`.
+    Overlap,
+    /// A region is within `GUARD` of a range the kernel keeps for itself.
+    Kernel,
+}
+
+/// Where in PSRAM an image linked for `s` (its cached-alias U addresses, apps/app.ld.in) must live, checked against
+/// the arenas and the kernel's own ranges (physical `(offset, bytes)`) before anything is allocated or copied. The
+/// image is linked there and not relocatable, so the only valid place is its link address.
+pub fn psram_place(
+    s: &Slot,
+    exec: (usize, usize),
+    data: (usize, usize),
+    kernel: &[(usize, usize)],
+) -> Result<Place, PlaceError> {
+    let len = s.len;
+    if !len.is_power_of_two() || len < PAGE {
+        return Err(PlaceError::Size);
+    }
+    if !s.text.is_multiple_of(len) || !s.data.is_multiple_of(len) {
+        return Err(PlaceError::Align);
+    }
+    let text = psram_off(s.text, len, R | X, exec).ok_or(PlaceError::Text)?;
+    let data = psram_off(s.data, len, R | W, data).ok_or(PlaceError::Data)?;
+    if near(text, data, len, len) {
+        return Err(PlaceError::Overlap);
+    }
+    if kernel.iter().any(|&(k, kl)| near(text, k, len, kl) || near(data, k, len, kl)) {
+        return Err(PlaceError::Kernel);
+    }
+    Ok(Place { text, data, len })
+}
+
+/// The physical offset of the U range `addr .. addr + len`, if U may hold it with `perm` (`u_region_ok`: the cached
+/// alias, not the hole, W^X) and it lies inside `arena`.
+fn psram_off(addr: usize, len: usize, perm: u8, arena: (usize, usize)) -> Option<usize> {
+    let base = u32::try_from(addr).ok()?;
+    let end = addr.checked_add(len)? as u64;
+    if !u_region_ok(&Region { base, end, perm }) {
+        return None;
+    }
+    let off = addr - CACHED_BASE;
+    (off >= arena.0 && off + len <= arena.0.checked_add(arena.1)?).then_some(off)
+}
+
+/// Are `a .. a + al` and `b .. b + bl` closer than `GUARD` (overlapping included)?
+fn near(a: usize, b: usize, al: usize, bl: usize) -> bool {
+    a < b.saturating_add(bl).saturating_add(GUARD) && b < a.saturating_add(al).saturating_add(GUARD)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -118,6 +197,112 @@ mod tests {
         assert_eq!(validate(&image(w, 32), &tiny), Ok((0x1000 + 20, 0x2000)));
         let w = [IMAGE_MAGIC, ABI_VERSION, 0x1000 + 20, 0x2001, 0x1000 + 32];
         assert_eq!(validate(&image(w, 32), &tiny), Err(LoadError::Heap));
+    }
+
+    mod psram {
+        use super::*;
+        use crate::palloc::{Palloc, Scrub, DATA_ARENA, EXEC_ARENA, HOLE_END, HOLE_START, PSRAM_BYTES, UNCACHED_BASE};
+
+        const LEN: usize = 0x1_0000;
+        /// Text 64 KB into the exec arena, data at the start of the data arena (just past the hole).
+        const A: Slot = Slot { text: CACHED_BASE + 0x1_0000, data: CACHED_BASE + HOLE_END, len: LEN };
+        const B: Slot = Slot { text: CACHED_BASE + 0x2_0000, data: CACHED_BASE + HOLE_END + LEN, len: LEN };
+
+        fn place(s: &Slot) -> Result<Place, PlaceError> {
+            psram_place(s, EXEC_ARENA, DATA_ARENA, &[])
+        }
+
+        struct Zero;
+        impl Scrub for Zero {
+            fn zero(&mut self, _: usize, _: usize, _: Kind) -> bool {
+                true
+            }
+        }
+
+        #[test]
+        fn a_psram_link_inside_both_arenas_is_placed_at_its_link_address() {
+            assert_eq!(place(&A), Ok(Place { text: 0x1_0000, data: HOLE_END, len: LEN }));
+            let p = place(&A).unwrap();
+            assert_eq!(p.blocks(), [(Kind::Exec, 0x1_0000, LEN), (Kind::Data, HOLE_END, LEN)]);
+        }
+
+        #[test]
+        fn each_bad_psram_link_is_refused() {
+            let at = |text: usize, data: usize, len: usize| place(&Slot { text, data, len });
+            let (t, d) = (A.text, A.data);
+            assert_eq!(at(t, d, 3 * PAGE), Err(PlaceError::Size));
+            assert_eq!(at(t, d, PAGE / 2), Err(PlaceError::Size));
+            assert_eq!(at(t + PAGE, d, LEN), Err(PlaceError::Align));
+            assert_eq!(at(t, d + PAGE, LEN), Err(PlaceError::Align));
+            assert_eq!(at(d, d + 2 * LEN, LEN), Err(PlaceError::Text), "code in the data arena");
+            assert_eq!(at(t, t + 2 * LEN, LEN), Err(PlaceError::Data), "data in the exec arena");
+            assert_eq!(at(UNCACHED_BASE + 0x1_0000, d, LEN), Err(PlaceError::Text), "the uncached alias");
+            assert_eq!(at(t, UNCACHED_BASE + HOLE_END, LEN), Err(PlaceError::Data), "the uncached alias");
+            assert_eq!(at(CACHED_BASE + HOLE_START, d, LEN), Err(PlaceError::Text), "the excluded range");
+            assert_eq!(at(t, CACHED_BASE + HOLE_START, LEN), Err(PlaceError::Data), "the excluded range");
+            assert_eq!(at(CACHED_BASE + 0x40_0000, d, LEN), Err(PlaceError::Text), "the kernel's gap, in no arena");
+            assert_eq!(at(t, CACHED_BASE + PSRAM_BYTES, LEN), Err(PlaceError::Data), "past the chip");
+            assert_eq!(
+                at(t, CACHED_BASE + PSRAM_BYTES - LEN, LEN),
+                Ok(Place { text: 0x1_0000, data: PSRAM_BYTES - LEN, len: LEN })
+            );
+            assert_eq!(at(0x1_0000, d, LEN), Err(PlaceError::Text), "not PSRAM at all (an L2MEM-style address)");
+            assert_eq!(at(usize::MAX & !(LEN - 1), d, LEN), Err(PlaceError::Text), "wraps");
+        }
+
+        #[test]
+        fn text_and_data_keep_a_guard_and_kernel_ranges_are_avoided() {
+            // Arenas that share a range (a caller bug) still never give text and data overlapping or touching blocks.
+            let all = (0, HOLE_START);
+            let s = |text: usize, data: usize| Slot { text: CACHED_BASE + text, data: CACHED_BASE + data, len: LEN };
+            assert_eq!(psram_place(&s(0, 0), all, all, &[]), Err(PlaceError::Overlap));
+            assert_eq!(psram_place(&s(0, LEN), all, all, &[]), Err(PlaceError::Overlap), "touching: no guard");
+            assert!(psram_place(&s(0, 2 * LEN), all, all, &[]).is_ok());
+            let k = |off: usize, len: usize| psram_place(&A, EXEC_ARENA, DATA_ARENA, &[(off, len)]);
+            assert_eq!(k(0x1_0000 + PAGE, PAGE), Err(PlaceError::Kernel), "inside the text");
+            assert_eq!(k(0x2_0000, PAGE), Err(PlaceError::Kernel), "within a guard of the text");
+            assert_eq!(k(HOLE_END + LEN, PAGE), Err(PlaceError::Kernel), "touching the data");
+            assert!(k(0x2_0000 + GUARD, PAGE).is_ok(), "one guard away");
+        }
+
+        /// An image linked for place A is refused at place B: its header points into A (#659: no relocation).
+        #[test]
+        fn an_image_linked_for_one_place_is_refused_at_another() {
+            let w = [IMAGE_MAGIC, ABI_VERSION, A.text as u32 + 20, A.data as u32, A.text as u32 + 64];
+            let img = image(w, 64);
+            assert_eq!(validate(&img, &A), Ok((A.text + 20, A.data)));
+            assert_eq!(validate(&img, &B), Err(LoadError::Entry));
+            assert_ne!(place(&A), place(&B));
+        }
+
+        proptest! {
+            /// Any accepted link is a pair of NAPOT blocks inside their arenas, W^X, a guard apart, clear of the
+            /// kernel ranges, and `alloc_at` gives exactly those blocks on a fresh allocator.
+            #[test]
+            fn an_accepted_link_is_exactly_what_alloc_at_gives(
+                text in 0usize..0x80_0000, data in 0usize..PSRAM_BYTES + 0x10_0000, len_log2 in 10u32..20,
+                k in proptest::option::of((0usize..PSRAM_BYTES, 1usize..0x4_0000)),
+            ) {
+                let len = 1usize << len_log2;
+                let s = Slot { text: CACHED_BASE + (text & !(len - 1)), data: CACHED_BASE + (data & !(len - 1)), len };
+                let kernel: std::vec::Vec<(usize, usize)> = k.into_iter().collect();
+                if let Ok(p) = psram_place(&s, EXEC_ARENA, DATA_ARENA, &kernel) {
+                    prop_assert!(p.len == len && len >= PAGE && p.text % len == 0 && p.data % len == 0);
+                    prop_assert!(p.text >= EXEC_ARENA.0 && p.text + len <= EXEC_ARENA.0 + EXEC_ARENA.1);
+                    prop_assert!(p.data >= DATA_ARENA.0 && p.data + len <= DATA_ARENA.0 + DATA_ARENA.1);
+                    prop_assert!(!near(p.text, p.data, len, len));
+                    prop_assert!(kernel.iter().all(|&(o, l)| !near(p.text, o, len, l) && !near(p.data, o, len, l)));
+                    let mut a = Palloc::EMPTY;
+                    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+                    a.set_quota(0, 2 * len).unwrap();
+                    for (kind, off, l) in p.blocks() {
+                        let (_, b) = a.alloc_at(0, kind, off, l, &mut Zero).unwrap();
+                        prop_assert_eq!((b.off, b.len, b.kind), (off, l, kind));
+                        prop_assert!(u_region_ok(&crate::palloc::u_region(&b)));
+                    }
+                }
+            }
+        }
     }
 
     proptest! {

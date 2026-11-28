@@ -9,6 +9,8 @@
 //! - **Guards:** no two live blocks are closer than `GUARD` bytes. Guard pages belong to no one and are never granted,
 //!   so a run off the end of a block faults in the PMP instead of reaching a neighbour. Arenas are configured at
 //!   least `GUARD` apart, so the rule holds across them too.
+//! - **Fixed places (#659):** `alloc_at` gives the block at the offset an app image is linked for, under every other
+//!   rule here; a place still held (or within `GUARD` of a live block) is refused, so an image runs once at a time.
 //! - **Quotas:** bytes per owner; an allocation past the quota is refused, `release_owner` frees all of an owner's.
 //! - **Zeroing:** a block is zeroed when it is freed, and any page that was not zeroed since its last use (boot
 //!   included: load-ram leaves old PSRAM contents) is zeroed before it is granted. A page is never granted dirty.
@@ -40,8 +42,8 @@ pub const UNCACHED_BASE: usize = 0x8800_0000;
 /// The excluded physical range (#620, platform `map::EXCLUDED_START/END`): unmapped, never in an arena.
 pub const HOLE_START: usize = 0x54_0000;
 pub const HOLE_END: usize = 0x5C_0000;
-/// Owners (process ids) with a quota.
-pub const OWNERS: usize = 8;
+/// Owners (process ids) with a quota (#659: at least 8 resident processes, and room to spare).
+pub const OWNERS: usize = 16;
 /// Live blocks per owner at most: each is one NAPOT entry of the owner's PMP view, whose dynamic window holds 8 and
 /// already carries the app's text and data. Past it a view could not be planned and the kernel would halt (review M5).
 pub const OWNER_BLOCKS: usize = 4;
@@ -111,6 +113,13 @@ pub enum Error {
     /// `view`: the grants or the plan do not make a safe view (mixed harts or owners, PSRAM no grant covers, a grant
     /// whose block is gone or revoked).
     BadView,
+    /// `alloc_at`: the offset is not a multiple of the length (a block is one NAPOT entry).
+    Misaligned,
+    /// `alloc_at`: the range is not inside the arena of its kind.
+    OutOfArena,
+    /// `alloc_at`: a live, unrevoked block lies within `GUARD` of the range (for an image: it is already running).
+    /// A range only revoked blocks are near gets `InView` instead: retry once they are reaped.
+    Busy,
 }
 
 /// Zeroes physical PSRAM. `zero` returns false when the bytes may not have reached the memory (a cache sync failed).
@@ -181,12 +190,14 @@ impl Arena {
 
     /// The first size-aligned run of `n` pages with no used page within `GUARD` on either side.
     fn find(&self, n: usize) -> Option<usize> {
-        let g = GUARD / PAGE;
         let first = (self.base / PAGE).next_multiple_of(n) - self.base / PAGE;
-        (first..self.pages).step_by(n).take_while(|p| p + n <= self.pages).find(|&p| {
-            let lo = p.saturating_sub(g);
-            !self.used.any(lo, (p + n + g).min(self.pages) - lo)
-        })
+        (first..self.pages).step_by(n).take_while(|p| p + n <= self.pages).find(|&p| self.room(p, n))
+    }
+
+    /// Pages `p .. p + n` (inside the arena) and `GUARD` on either side hold no used page.
+    fn room(&self, p: usize, n: usize) -> bool {
+        let lo = p.saturating_sub(GUARD / PAGE);
+        !self.used.any(lo, (p + n + GUARD / PAGE).min(self.pages) - lo)
     }
 }
 
@@ -284,9 +295,44 @@ impl Palloc {
         self.usage.get(owner).copied().unwrap_or(0)
     }
 
-    /// A zeroed block of `len` bytes for `owner`. Dirty pages in it are zeroed first; on a zeroing failure nothing is
-    /// granted.
+    /// A zeroed block of `len` bytes for `owner`, wherever it fits first. Dirty pages in it are zeroed first; on a
+    /// zeroing failure nothing is granted.
     pub fn alloc(&mut self, owner: usize, kind: Kind, len: usize, s: &mut dyn Scrub) -> Result<(Handle, Block), Error> {
+        let i = self.admit(owner, kind, len)?;
+        let p = self.arenas[kind as usize].find(len / PAGE).ok_or(Error::NoSpace)?;
+        self.take(i, owner, kind, p, len, s)
+    }
+
+    /// The zeroed block of `len` bytes at physical offset `off` for `owner` (#659: an app image linked at a fixed
+    /// address; no relocation, so one live instance per image). Every rule of `alloc` holds: only the place is
+    /// chosen by the caller, and it must be NAPOT-aligned, inside `kind`'s arena and `GUARD` away from every live
+    /// block. A block there that is still running gets `Busy`; one only revoked blocks are near (an ended instance
+    /// whose views are not yet acknowledged) gets `InView`.
+    pub fn alloc_at(
+        &mut self,
+        owner: usize,
+        kind: Kind,
+        off: usize,
+        len: usize,
+        s: &mut dyn Scrub,
+    ) -> Result<(Handle, Block), Error> {
+        let i = self.admit(owner, kind, len)?;
+        if !off.is_multiple_of(len) {
+            return Err(Error::Misaligned);
+        }
+        let a = &self.arenas[kind as usize];
+        let n = len / PAGE;
+        let p = off.checked_sub(a.base).map(|d| d / PAGE).filter(|p| p + n <= a.pages).ok_or(Error::OutOfArena)?;
+        if !a.room(p, n) {
+            let near = |b: &Block| b.kind == kind && b.off < off + len + GUARD && off < b.off + b.len + GUARD;
+            let busy = self.slots.iter().any(|x| !x.revoked && x.get().is_some_and(|b| near(&b)));
+            return Err(if busy { Error::Busy } else { Error::InView });
+        }
+        self.take(i, owner, kind, p, len, s)
+    }
+
+    /// The checks every allocation passes before its place is looked at; returns the free slot.
+    fn admit(&self, owner: usize, kind: Kind, len: usize) -> Result<usize, Error> {
         if !self.ready {
             return Err(Error::NotReady);
         }
@@ -308,9 +354,20 @@ impl Palloc {
         if self.blocks().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
             return Err(Error::BlockLimit);
         }
-        let i = self.slots.iter().position(|s| !s.live && !s.retired).ok_or(Error::NoSlot)?;
+        self.slots.iter().position(|s| !s.live && !s.retired).ok_or(Error::NoSlot)
+    }
+
+    /// Zero the dirty pages of `p .. p + len / PAGE` in `kind`'s arena and give them to `owner` in slot `i`.
+    fn take(
+        &mut self,
+        i: usize,
+        owner: usize,
+        kind: Kind,
+        p: usize,
+        len: usize,
+        s: &mut dyn Scrub,
+    ) -> Result<(Handle, Block), Error> {
         let n = len / PAGE;
-        let p = a.find(n).ok_or(Error::NoSpace)?;
         let a = &mut self.arenas[kind as usize];
         let mut q = p;
         while q < p + n {
