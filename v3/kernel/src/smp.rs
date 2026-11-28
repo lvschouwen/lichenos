@@ -370,42 +370,14 @@ impl Link {
     /// before the pop, and core 1 posts it after its last push, so whatever it sent before it stopped (prod's end
     /// reports) is taken first (review-659 H1).
     ///
-    /// With core 0 sleeping on its doorbell, an empty queue clears the doorbell and looks again (`after_bell`), so the
+    /// With core 0 sleeping on its doorbell, an empty queue clears the doorbell and looks again (`ipi::recv`), so the
     /// `wfi` that follows wakes for any message pushed after that look.
     pub fn try_recv(&mut self) -> Option<Msg> {
-        let mut exited = C1_EXIT.load(core::sync::atomic::Ordering::Acquire) != 0;
-        let mut m = self.rx.pop();
-        if m.is_none() && self.bell {
-            m = self.after_bell();
-            // review-659-2e L6: an exit posted after the load above rang the doorbell that `after_bell` just cleared;
-            // read the flag again so it is acted on now, not at the next tick. Its last pop still follows the load
-            // (review-659 H1): an end report core 1 pushed before it posted the exit is taken first.
-            if m.is_none() && !exited && C1_EXIT.load(core::sync::atomic::Ordering::Acquire) != 0 {
-                exited = true;
-                m = self.rx.pop();
-            }
-        }
-        if m.is_none() && exited {
+        // The order (flag, pop, clear, pop, flag again, pop) is `lichen_kcore::ipi::recv`, host-tested there.
+        let (m, ended) = ipi::recv(self);
+        if ended {
             self.check_alive();
         }
-        m
-    }
-    /// The queue was empty: clear the doorbell if it is up (`ipi::take`) and look again. The clear comes first: core 1
-    /// pushes, then rings, so a ring this clear removes announced a push the second look sees. A doorbell still up
-    /// after its clear with nothing queued counts toward the stuck run, which masks it (fail closed: the tick of
-    /// `serve` still wakes core 0).
-    fn after_bell(&mut self) -> Option<Msg> {
-        let t = ipi::take(&mut HwBell(0));
-        if !t.bell {
-            return None;
-        }
-        let m = self.rx.pop();
-        if self.wakes.note(false, Taken { bell: true, held: t.held && m.is_none() }) {
-            self.sleep_on_bell(false);
-            kprintln!("kernel: core 0's doorbell stays up after its clear: masked, core 0 polls on its tick");
-        }
-        // Core 0 meters no idle time and counts no ticks here (`serve` owns its wfi): only the wakes are published.
-        IDLE[0].publish(&IdleStats { wakes: self.wakes, ..IdleStats::default() });
         m
     }
     /// Core 0 sleeps on its doorbell, or stops (its line masked). Only with a probe that held.
@@ -501,6 +473,31 @@ impl Link {
     }
 }
 
+/// Core 0's receive side for `ipi::recv`: TO_C0, core 1's exit flag, and core 0's doorbell while it sleeps on it.
+impl ipi::Inbox for Link {
+    type Msg = Msg;
+    type Door = HwBell;
+    fn exited(&self) -> bool {
+        C1_EXIT.load(Ordering::Acquire) != 0
+    }
+    fn pop(&mut self) -> Option<Msg> {
+        self.rx.pop()
+    }
+    fn door(&mut self) -> Option<HwBell> {
+        self.bell.then_some(HwBell(0))
+    }
+    /// A doorbell still up after its clear with nothing queued counts toward the stuck run, which masks it (fail
+    /// closed: the tick of `serve` still wakes core 0).
+    fn rung(&mut self, t: Taken, empty: bool) {
+        if self.wakes.note(false, Taken { bell: true, held: t.held && empty }) {
+            self.sleep_on_bell(false);
+            kprintln!("kernel: core 0's doorbell stays up after its clear: masked, core 0 polls on its tick");
+        }
+        // Core 0 meters no idle time and counts no ticks here (`serve` owns its wfi): only the wakes are published.
+        IDLE[0].publish(&IdleStats { wakes: self.wakes, ..IdleStats::default() });
+    }
+}
+
 /// Every earlier access, memory and device, is performed before any later one. The doorbell needs both directions:
 /// a push (memory) before the ring (device store), and a clear (device store) before the queue reads (memory). A
 /// `fence rw, rw` (what `atomic::fence` emits) does not order device accesses on RISC-V. Not `nomem`: it is also a
@@ -520,7 +517,7 @@ pub fn ring(hart: usize) {
 
 /// This hart's doorbell as `lichen_kcore::ipi` drives it; `clear` reads back and fences, so the queue reads that
 /// follow come after the clear.
-struct HwBell(usize);
+pub struct HwBell(usize);
 impl ipi::Bell for HwBell {
     fn pending(&self) -> bool {
         hw::core1::doorbell_pending()

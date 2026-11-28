@@ -43,6 +43,48 @@ pub fn take<B: Bell>(b: &mut B) -> Taken {
     Taken { bell: true, held }
 }
 
+/// A hart's receive side as `recv` drives it: the queue the other hart pushes to, the flag it posts when it exits for
+/// good, and the doorbell it rings after either.
+pub trait Inbox {
+    type Msg;
+    type Door: Bell;
+    /// The other hart has posted its exit (an Acquire load: what it pushed before the post is visible after it).
+    fn exited(&self) -> bool;
+    fn pop(&mut self) -> Option<Self::Msg>;
+    /// This hart's doorbell while it sleeps on it, else None (it then wakes on its tick only).
+    fn door(&mut self) -> Option<Self::Door>;
+    /// The doorbell was up and `take` cleared it (`t`); the pop after the clear found the queue `empty`.
+    fn rung(&mut self, t: Taken, empty: bool);
+}
+
+/// One non-blocking receive (core 0's `Link::try_recv`): the next message, and whether the other hart has exited with
+/// nothing left to take, so the caller ends the run. The order, and why:
+/// - the exit flag is read before the last pop (review-659 H1): the other hart pushes its last reports, then posts
+///   its exit, so a flag seen set means every report it sent is in the queue for that pop;
+/// - an empty queue clears the doorbell, then pops again (`take`): a push announced by a cleared ring is seen;
+/// - still empty after that clear, the flag is read again and the queue popped once more (review-659-2e L6): the
+///   exit's ring may be the one just cleared, and the first read can predate the post, so without this second read
+///   the exit would wait for the next tick. The second pop keeps H1 for the second read.
+pub fn recv<I: Inbox>(i: &mut I) -> (Option<I::Msg>, bool) {
+    let mut exited = i.exited();
+    let mut m = i.pop();
+    if m.is_none() {
+        if let Some(mut d) = i.door() {
+            let t = take(&mut d);
+            if t.bell {
+                m = i.pop();
+                i.rung(t, m.is_none());
+            }
+            if m.is_none() && !exited && i.exited() {
+                exited = true;
+                m = i.pop();
+            }
+        }
+    }
+    let ended = m.is_none() && exited;
+    (m, ended)
+}
+
 /// After this many wakes in a row with the doorbell held after its clear, it is masked for good on that hart. A
 /// working doorbell is held only when the other hart rang again within the settle reads; it rings once per message,
 /// and at most a few messages are on their way at once (one forwarded call per process, one control request).
@@ -344,6 +386,172 @@ mod tests {
         b.publish(&s);
         // `run` is the owner's state, not published.
         assert_eq!(b.read(), IdleStats { wakes: Wakes { run: 0, ..s.wakes }, ..s });
+    }
+
+    /// The L6 model: core 1's `post_exit` (an optional last report, then the flag, then the ring) at every point of
+    /// one `recv` on core 0, each core 0 access one step.
+    mod exit {
+        use super::super::*;
+        extern crate std;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::vec::Vec;
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Peer {
+            Report,
+            Flag,
+            Ring,
+        }
+
+        #[derive(Default)]
+        struct World {
+            queue: u32,
+            flag: bool,
+            line: bool,
+            step: usize,
+            script: Vec<(usize, Peer)>,
+        }
+        impl World {
+            /// Apply the peer actions due before core 0's next access, then count the access.
+            fn access(&mut self) {
+                let due: Vec<Peer> = self.script.iter().filter(|(at, _)| *at == self.step).map(|(_, p)| *p).collect();
+                for p in due {
+                    match p {
+                        Peer::Report => self.queue += 1,
+                        Peer::Flag => self.flag = true,
+                        Peer::Ring => self.line = true,
+                    }
+                }
+                self.step += 1;
+            }
+        }
+        type W = Rc<RefCell<World>>;
+
+        struct Door(W);
+        impl Bell for Door {
+            fn pending(&self) -> bool {
+                let mut w = self.0.borrow_mut();
+                w.access();
+                w.line
+            }
+            fn clear(&mut self) {
+                let mut w = self.0.borrow_mut();
+                w.access();
+                w.line = false;
+            }
+        }
+        struct Core0(W);
+        impl Inbox for Core0 {
+            type Msg = ();
+            type Door = Door;
+            fn exited(&self) -> bool {
+                let mut w = self.0.borrow_mut();
+                w.access();
+                w.flag
+            }
+            fn pop(&mut self) -> Option<()> {
+                let mut w = self.0.borrow_mut();
+                w.access();
+                (w.queue > 0).then(|| w.queue -= 1)
+            }
+            fn door(&mut self) -> Option<Door> {
+                Some(Door(self.0.clone()))
+            }
+            fn rung(&mut self, _: Taken, _: bool) {}
+        }
+
+        /// The pre-L6 order (5107cc38): one flag read, before the first pop.
+        fn recv_pre_l6(i: &mut Core0) -> (Option<()>, bool) {
+            let exited = i.exited();
+            let mut m = i.pop();
+            if m.is_none() {
+                if let Some(mut d) = i.door() {
+                    if take(&mut d).bell {
+                        m = i.pop();
+                    }
+                }
+            }
+            (m, m.is_none() && exited)
+        }
+
+        /// What went wrong in one run: the exit (or a report) left with the line down, so core 0 sleeps until its
+        /// tick; or the run ended with a report still queued (H1).
+        #[derive(Debug, PartialEq)]
+        enum Bad {
+            Late,
+            LeftReport,
+        }
+
+        fn run(script: &[(usize, Peer)], f: fn(&mut Core0) -> (Option<()>, bool)) -> Option<Bad> {
+            let w: W = Rc::new(RefCell::new(World { script: script.to_vec(), ..World::default() }));
+            let mut c = Core0(w.clone());
+            let mut ended = false;
+            // `serve` calls until None; then it sleeps in wfi.
+            for _ in 0..4 {
+                let (m, e) = f(&mut c);
+                ended |= e;
+                if m.is_none() {
+                    break;
+                }
+            }
+            // The rest of the peer's actions happen while core 0 sleeps.
+            let mut w = w.borrow_mut();
+            for _ in 0..64 {
+                w.access();
+            }
+            if ended && w.queue != 0 {
+                return Some(Bad::LeftReport);
+            }
+            (!ended && !w.line && (w.flag || w.queue != 0)).then_some(Bad::Late)
+        }
+
+        /// Every placement of the peer's actions, in their order, over the first `n` accesses.
+        fn scripts(report: bool, n: usize) -> Vec<Vec<(usize, Peer)>> {
+            let mut out = Vec::new();
+            for f in 0..n {
+                for r in f..n {
+                    if report {
+                        for p in 0..=f {
+                            out.push(std::vec![(p, Peer::Report), (f, Peer::Flag), (r, Peer::Ring)]);
+                        }
+                    } else {
+                        out.push(std::vec![(f, Peer::Flag), (r, Peer::Ring)]);
+                    }
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn recv_never_leaves_an_exit_for_the_tick_nor_a_report_behind() {
+            for report in [false, true] {
+                for s in scripts(report, 14) {
+                    assert_eq!(run(&s, recv), None, "{s:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_pre_l6_order_leaves_an_exit_for_the_tick() {
+            // Flag and ring after the first flag read, before the doorbell look: cleared away, seen at the tick.
+            let late = scripts(false, 14).into_iter().filter(|s| run(s, recv_pre_l6) == Some(Bad::Late)).count();
+            assert!(late > 0);
+            assert_eq!(run(&[(1, Peer::Flag), (2, Peer::Ring)], recv_pre_l6), Some(Bad::Late));
+            assert_eq!(run(&[(1, Peer::Flag), (2, Peer::Ring)], recv), None);
+        }
+
+        #[test]
+        fn reading_the_flag_after_the_last_pop_would_leave_a_report_behind() {
+            // H1's reason: the flag must come before the pop it covers.
+            fn flag_last(i: &mut Core0) -> (Option<()>, bool) {
+                let m = i.pop();
+                (m, m.is_none() && i.exited())
+            }
+            let s = [(1, Peer::Report), (1, Peer::Flag), (5, Peer::Ring)];
+            assert_eq!(run(&s, flag_last), Some(Bad::LeftReport));
+            assert_eq!(run(&s, recv), None);
+        }
     }
 
     #[test]
