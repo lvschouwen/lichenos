@@ -6,6 +6,14 @@ import sys
 import tempfile
 import unittest
 
+# A pre-push hook exports GIT_DIR and friends, and `git -C` does not override them: clear them so the temp repos
+# below can never be the real one (#671).
+for _v in list(os.environ):
+    if _v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+              "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_QUARANTINE_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") \
+            or _v.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+        del os.environ[_v]
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import orchrec as o  # noqa: E402
