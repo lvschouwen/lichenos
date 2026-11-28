@@ -4,12 +4,15 @@
 //!
 //! Every access to another app's block, to either app's uncached alias and to the excluded range must fault with
 //! mtval = the address. A PMP-denied U access to 0x48xx or 0x88xx is new on this silicon (#646 hung on another
-//! window): each row is announced with `begin`, so a hang names it. Before any release the stub-only view is loaded:
-//! `psram::release_owner` refuses while a loaded view still reaches the blocks.
+//! window): each row is announced with `begin`, so a hang names it. Before any release the rows report their views
+//! of the owner dropped and load the stub-only view (`unload`): `psram::release_owner` refuses while a loaded view
+//! still reaches the blocks, or before core 0 acknowledged dropping its views of them (#664).
 use crate::bringup::{begin, record};
 use crate::platform::{self, hw};
 use crate::{kprintln, mtrap, psram};
+use core::sync::atomic::{AtomicU32, Ordering};
 use lichen_kcore::check::Tally;
+use lichen_kcore::palloc::OWNERS;
 use lichen_kcore::palloc::{Block, Error, Handle, Kind, CACHED_BASE, HOLE_START, PAGE, UNCACHED_BASE};
 use lichen_kcore::pmp::{Region, R, X};
 
@@ -66,16 +69,35 @@ fn stub_region() -> Region {
     Region { base: utext as u32, end: (utext + UPAGE) as u64, perm: R | X }
 }
 
+/// The newest grant per owner: the sequence number the rows' views of it were built from.
+static SEQ: [AtomicU32; OWNERS] = [const { AtomicU32::new(0) }; OWNERS];
+
+/// `app`'s block for a view on core 0, its grant recorded in SEQ.
+fn granted(app: &App) -> Region {
+    let Some((r, seq)) = psram::grant(app.owner, app.h, 0) else { platform::exit(4) };
+    SEQ[app.owner].fetch_max(seq, Ordering::Relaxed);
+    r
+}
+
 /// Load the view of `app`: the stub page R+X and its block. Returns sp (the block's top).
 fn view_of(app: &App) -> usize {
-    let Some(r) = psram::grant(app.owner, app.h) else { platform::exit(4) };
+    let r = granted(app);
     crate::pmp::load(crate::pmp::checked(&[stub_region(), r]).plan());
     r.end as usize
 }
 
-/// The stub page only: no PSRAM is reachable, so blocks may be released.
+/// The stub page only: no PSRAM is reachable.
 fn stub_view() {
     crate::pmp::load(crate::pmp::checked(&[stub_region()]).plan());
+}
+
+/// The rows' views of `owners` are gone (they were locals): report it, then load the stub view, whose verified load
+/// publishes the drops. The owners' blocks may be released after this.
+fn unload(owners: &[usize]) {
+    for &o in owners {
+        crate::pmp::views_dropped(o, SEQ[o].load(Ordering::Relaxed));
+    }
+    stub_view();
 }
 
 pub fn run(t: &mut Tally) {
@@ -179,8 +201,8 @@ fn own_rows(t: &mut Tally, a: &App, b: &App, sp: usize) {
         Some(st.exit.is_some() && ld.exit == Some(MARK) && m as usize == MARK),
         format_args!("A at {at:#x}: store {}, load {:#x}, M reads {m:#x}", st.exit.is_some(), ld.exit.unwrap_or(0)),
     );
-    let foreign = psram::grant(b.owner, a.h).is_none() && psram::grant(a.owner, b.h).is_none();
-    let forged = psram::grant(a.owner, Handle(a.h.0 ^ 0x100)).is_none();
+    let foreign = psram::grant(b.owner, a.h, 0).is_none() && psram::grant(a.owner, b.h, 0).is_none();
+    let forged = psram::grant(a.owner, Handle(a.h.0 ^ 0x100), 0).is_none();
     let code = !psram::load_code(a.owner, a.h, &EXIT1);
     record(
         t,
@@ -259,11 +281,17 @@ fn zero_row(t: &mut Tally, a: App, ax: App, b: App) {
     begin("psram.zero");
     let bad_fill = fill(&a.b).saturating_add(fill(&ax.b));
     let refused = psram::release_owner(0).is_none();
+    // The reap fence (#664): unloaded but not acknowledged, then acknowledged but not reloaded since: both refused.
+    stub_view();
+    let unacked = psram::release_owner(0).is_none();
+    crate::pmp::views_dropped(0, SEQ[0].load(Ordering::Relaxed));
+    let unreloaded = psram::release_owner(0).is_none();
     stub_view();
     let zeroed = psram::release_owner(0);
+    let fence = unacked && unreloaded;
     let (dc, du) = nonzero(&a.b);
     let (xc, xu) = nonzero(&ax.b);
-    let stale = psram::grant(0, a.h).is_none();
+    let stale = psram::grant(0, a.h, 0).is_none();
     let _ = psram::set_quota(2, QUOTA);
     let c = get(2, Kind::Data, BLOCK);
     let reuse = match c {
@@ -271,15 +299,16 @@ fn zero_row(t: &mut Tally, a: App, ax: App, b: App) {
         _ => None,
     }
     .unwrap_or(usize::MAX);
-    stub_view();
+    unload(&[2]);
     let released = psram::release_owner(1) == Some(true) && psram::release_owner(2) == Some(true);
     let all_zero = dc + du + xc + xu == 0;
     record(
         t,
         "psram.zero",
-        Some(bad_fill == 0 && refused && zeroed == Some(true) && all_zero && stale && reuse == 0 && released),
+        Some(bad_fill == 0 && refused && fence && zeroed == Some(true) && all_zero && stale && reuse == 0 && released),
         format_args!(
-            "A's data+exec filled, chip differs in {bad_fill}; release with A's view loaded refused {refused}, then \
+            "A's data+exec filled, chip differs in {bad_fill}; release with A's view loaded refused {refused}, \
+             unloaded but unacknowledged refused {unacked}, acknowledged but not reloaded refused {unreloaded}, then \
              {zeroed:?}; non-zero data {dc}/{du} exec {xc}/{xu} (cached/uncached); stale handle refused {stale}; owner \
              2 got {:#x} (A {:#x}, B {:#x}), its U load reads {reuse:#x}; all released {released}",
             off(&c),
@@ -302,7 +331,7 @@ fn icache_row(t: &mut Tally) {
     begin("psram.icache");
     let _ = psram::set_quota(3, QUOTA).and(psram::set_quota(4, QUOTA));
     let run = |x: &App| {
-        let Some(r) = psram::grant(x.owner, x.h) else { platform::exit(4) };
+        let r = granted(x);
         crate::pmp::load(crate::pmp::checked(&[r]).plan());
         mtrap::run_u(r.base as usize, r.end as usize, 0, 0)
     };
@@ -311,7 +340,7 @@ fn icache_row(t: &mut Tally) {
         let ok = psram::load_code(e.owner, e.h, &EXIT1);
         [ok.then(|| run(&e).exit).flatten(), ok.then(|| run(&e).exit).flatten()]
     });
-    stub_view();
+    unload(&[3]);
     let released = psram::release_owner(3) == Some(true);
     let e2 = get(4, Kind::Exec, PAGE);
     let same = e.is_ok() && off(&e2) == off(&e);
@@ -321,7 +350,7 @@ fn icache_row(t: &mut Tally) {
         let u = run(&x);
         u.exit.unwrap_or(0x1000 + code_of(&u) as usize)
     });
-    stub_view();
+    unload(&[4]);
     let _ = psram::release_owner(4);
     record(
         t,

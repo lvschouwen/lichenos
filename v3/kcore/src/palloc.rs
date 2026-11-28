@@ -13,11 +13,19 @@
 //! - **Zeroing:** a block is zeroed when it is freed, and any page that was not zeroed since its last use (boot
 //!   included: load-ram leaves old PSRAM contents) is zeroed before it is granted. A page is never granted dirty.
 //!   Zeroing is lazy: only the pages an allocation takes, never the whole chip at boot.
+//! - **Reap fence (#664):** a block is freed (and its pages zeroed for reuse) only when no PMP view on either hart,
+//!   loaded or saved, can still reach it. Each `grant` names the hart whose view will carry the block and gets a
+//!   sequence number; a block that was ever granted is freed only after it is revoked (no further grant) and every
+//!   hart it was granted to has acknowledged dropping the owner's views up to that grant *and* reloading its PMP
+//!   since (`fence`). A grant that was never acknowledged keeps the block: missing hooks fail closed.
 //! - **Aliases:** the only U address of a block is its cached-alias one (`u_region`). The uncached alias of the same
 //!   bytes (0x8800_0000 and up) is never in a U region (`u_region_ok`), and the excluded range (#620) never in an arena.
 //!
 //! Single context: the kernel owns one `Palloc` and calls it from core 0 only.
 use crate::pmp::{Region, R, W, X};
+pub use fence::{Acks, Drops, HARTS};
+
+pub mod fence;
 
 pub const PAGE: usize = 4096;
 pub const GUARD: usize = PAGE;
@@ -83,6 +91,13 @@ pub enum Error {
     Scrub,
     /// A handle that is stale, never issued, or another owner's.
     BadHandle,
+    /// The block is revoked (its owner is being reaped): no new grant, no code load.
+    Revoked,
+    /// `grant`: no such hart, or the grant sequence ran out.
+    BadHart,
+    /// A view may still reach the block (#664): granted to a hart that has not acknowledged dropping it. Nothing was
+    /// freed.
+    InView,
 }
 
 /// Zeroes physical PSRAM. `zero` returns false when the bytes may not have reached the memory (a cache sync failed).
@@ -145,7 +160,11 @@ struct Slot {
     block: Block,
     live: bool,
     retired: bool,
+    /// No further grant or code load: the block waits for its harts' acknowledgements (#664).
+    revoked: bool,
     gen: u32,
+    /// Per hart: the sequence number of the last grant of this block to it, 0 = never granted there.
+    exposed: [u32; HARTS],
 }
 impl Slot {
     fn get(&self) -> Option<Block> {
@@ -159,6 +178,9 @@ pub struct Palloc {
     quota: [usize; OWNERS],
     usage: [usize; OWNERS],
     ready: bool,
+    /// The last grant sequence number issued. Never reset (not even by `configure`): an acknowledgement from an
+    /// earlier life must never cover a later grant.
+    seq: u32,
 }
 
 const fn overlaps(a: usize, alen: usize, b: usize, blen: usize) -> bool {
@@ -173,11 +195,14 @@ impl Palloc {
             block: Block { off: 0, len: 0, kind: Kind::Exec, owner: 0 },
             live: false,
             retired: false,
+            revoked: false,
             gen: 0,
+            exposed: [0; HARTS],
         }; BLOCKS],
         quota: [0; OWNERS],
         usage: [0; OWNERS],
         ready: false,
+        seq: 0,
     };
 
     /// Set the two arenas (physical `(offset, bytes)`) and drop every block. Every page starts dirty.
@@ -253,7 +278,8 @@ impl Palloc {
         a.used.set(p, n, true);
         let b = Block { off: a.base + p * PAGE, len, kind, owner };
         self.usage[owner] += len;
-        (self.slots[i].block, self.slots[i].live) = (b, true);
+        let slot = &mut self.slots[i];
+        (slot.block, slot.live, slot.revoked, slot.exposed) = (b, true, false, [0; HARTS]);
         Ok((Handle(self.slots[i].gen << 8 | i as u32), b))
     }
 
@@ -263,16 +289,47 @@ impl Palloc {
         (s.gen == h.0 >> 8 && s.get().is_some_and(|b| b.owner == owner)).then_some(i)
     }
 
-    /// `owner`'s live block `h`, or None for a stale, never issued or another owner's handle. The kernel grants and
-    /// loads code only through this, never from a `Block` value it was handed (review H1).
+    /// `owner`'s live, unrevoked block `h`, or None for a stale, never issued, revoked or another owner's handle. The
+    /// kernel loads code only through this, never from a `Block` value it was handed (review H1).
     pub fn block(&self, owner: usize, h: Handle) -> Option<Block> {
-        self.lookup(owner, h).and_then(|i| self.slots[i].get())
+        self.lookup(owner, h).filter(|&i| !self.slots[i].revoked).and_then(|i| self.slots[i].get())
     }
 
-    /// Free `owner`'s block `h` and zero it. The pages are free either way; if the zeroing failed they stay dirty and
-    /// are zeroed before anyone gets them again. Returns whether the zeroing succeeded.
-    pub fn free(&mut self, owner: usize, h: Handle, s: &mut dyn Scrub) -> Result<bool, Error> {
+    /// Grant `owner`'s block `h` to a view that `hart` will load. Returns the block and the grant's sequence number:
+    /// whoever keeps the view keeps the number and passes it to `Drops::dropped` when the view goes. Refused for a
+    /// revoked block, so once revoked, no new view can reach it.
+    pub fn grant(&mut self, owner: usize, h: Handle, hart: usize) -> Result<(Block, u32), Error> {
         let i = self.lookup(owner, h).ok_or(Error::BadHandle)?;
+        if self.slots[i].revoked {
+            return Err(Error::Revoked);
+        }
+        let seq = self.seq.checked_add(1).filter(|_| hart < HARTS).ok_or(Error::BadHart)?;
+        self.seq = seq;
+        self.slots[i].exposed[hart] = seq;
+        Ok((self.slots[i].block, seq))
+    }
+
+    /// The last grant sequence number issued (0: none yet).
+    pub fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    /// May slot `i` be freed? Never granted: no view holds it. Granted: only once revoked and every hart it was
+    /// granted to acknowledged dropping the owner's views up to its last grant there, then reloading its PMP.
+    fn unreachable(&self, i: usize, acks: &dyn Acks) -> bool {
+        let s = &self.slots[i];
+        (0..HARTS).all(|h| s.exposed[h] == 0 || (s.revoked && acks.dropped(h, s.block.owner) >= s.exposed[h]))
+    }
+
+    /// Free `owner`'s block `h` and zero it, once no view can reach it (`InView` otherwise: the block stays, revoked).
+    /// The pages are free either way; if the zeroing failed they stay dirty and are zeroed before anyone gets them
+    /// again. Returns whether the zeroing succeeded.
+    pub fn free(&mut self, owner: usize, h: Handle, acks: &dyn Acks, s: &mut dyn Scrub) -> Result<bool, Error> {
+        let i = self.lookup(owner, h).ok_or(Error::BadHandle)?;
+        self.slots[i].revoked = true;
+        if !self.unreachable(i, acks) {
+            return Err(Error::InView);
+        }
         Ok(self.drop_slot(i, s))
     }
 
@@ -290,15 +347,28 @@ impl Palloc {
         zeroed
     }
 
-    /// Free every block of `owner` (its process ended). Returns whether all zeroing succeeded.
-    pub fn release_owner(&mut self, owner: usize, s: &mut dyn Scrub) -> bool {
+    /// Revoke every block of `owner` (its process ended): no new grant reaches them. Idempotent.
+    pub fn revoke(&mut self, owner: usize) {
+        for s in self.slots.iter_mut().filter(|s| s.get().is_some_and(|b| b.owner == owner)) {
+            s.revoked = true;
+        }
+    }
+
+    /// Revoke and free every block of `owner`, all or nothing: `InView` (nothing freed, all revoked) while any view
+    /// may still reach one of them. Returns whether all zeroing succeeded.
+    pub fn release_owner(&mut self, owner: usize, acks: &dyn Acks, s: &mut dyn Scrub) -> Result<bool, Error> {
+        self.revoke(owner);
+        let mine = |p: &Palloc, i: usize| p.slots[i].get().is_some_and(|b| b.owner == owner);
+        if (0..BLOCKS).any(|i| mine(self, i) && !self.unreachable(i, acks)) {
+            return Err(Error::InView);
+        }
         let mut ok = true;
         for i in 0..BLOCKS {
-            if self.slots[i].get().is_some_and(|b| b.owner == owner) {
+            if mine(self, i) {
                 ok &= self.drop_slot(i, s);
             }
         }
-        ok
+        Ok(ok)
     }
 
     /// The live blocks.

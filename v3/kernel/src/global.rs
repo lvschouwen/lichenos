@@ -21,3 +21,38 @@ impl<T> Global<T> {
         &mut *self.0.get()
     }
 }
+
+/// Trap handlers running on each hart (#664): `TrapScope` counts one for as long as a trap handler runs, so code that
+/// must never run inside one (the PSRAM allocator, whose `Global` a trap could re-enter) can check `in_trap`.
+static TRAP_DEPTH: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+
+fn hart() -> usize {
+    let v: usize;
+    // SAFETY: mhartid is a read-only CSR with no side effects.
+    unsafe { core::arch::asm!("csrr {0}, mhartid", out(reg) v, options(nomem, nostack)) };
+    v & 1
+}
+
+/// Held by `m_trap` and `trap_handler` for their whole run. A handler that leaves by `task_leave` never drops it:
+/// `trap_scope_reset` puts the count back where that happens (core 1's process stage).
+pub struct TrapScope(usize);
+pub fn trap_scope() -> TrapScope {
+    let h = hart();
+    TRAP_DEPTH[h].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    TrapScope(h)
+}
+impl Drop for TrapScope {
+    fn drop(&mut self) {
+        TRAP_DEPTH[self.0].fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+/// Is a trap handler running on this hart?
+#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+pub fn in_trap() -> bool {
+    TRAP_DEPTH[hart()].load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+/// After `task_run` came back through `task_leave`: the trap handler it left is over.
+#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+pub fn trap_scope_reset() {
+    TRAP_DEPTH[hart()].store(0, core::sync::atomic::Ordering::Relaxed);
+}

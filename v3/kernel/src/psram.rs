@@ -8,13 +8,20 @@
 //! - **MMU:** `map_identity` puts physical page n at virtual page n of the window, once: a physical page has exactly
 //!   one cached address and the hardware's uncached alias of it. The MMU registers are SPIMEM2 MMIO, which no U view
 //!   grants. The excluded range (#620) stays unmapped.
-//! - **U access:** only through `grant(owner, handle)`, which looks the live block up in the allocator: a stale or
-//!   another owner's handle gets nothing. The region is the block's cached alias, refused if `palloc::u_region_ok`
-//!   refuses it (the uncached alias, the hole, W+X).
-//! - **Reclaim:** `release_owner` refuses while this hart's loaded view still reaches one of the owner's blocks.
+//! - **U access:** only through `grant(owner, handle, hart)`, which looks the live block up in the allocator: a stale,
+//!   revoked or another owner's handle gets nothing. The region is the block's cached alias, refused if
+//!   `palloc::u_region_ok` refuses it (the uncached alias, the hole, W+X).
+//! - **Reclaim (#664):** `release_owner` revokes the owner's blocks (no grant after), then frees and zeroes them only
+//!   when no view on either hart can reach them: every hart a block was granted to must have reported the owner's
+//!   views dropped (`pmp::views_dropped`, with the newest grant's sequence number) and completed a verified PMP reload
+//!   since (`pmp::Published`, the fence in `palloc::fence`). The calling hart's loaded view is checked as well. Until
+//!   then it returns None and keeps them; a grant never acknowledged keeps its block for good (fails closed).
+//!   Contract for the process side (#659): the view built from a grant for hart h is loaded only on h, kept with
+//!   its sequence number, and `pmp::views_dropped` is called on h once all of the owner's views there are gone.
 //! - **Metadata:** the allocator is a zero-initialised static, so it lives in bss in L2MEM. Nothing in-band in PSRAM.
-//! - **Single context:** core 0 only, enforced (`with` halts on any other hart); never from a trap handler (the
-//!   bring-up and, later, the loader and the reaper; `end_proc` runs in a trap and must leave the reaping to core 0).
+//! - **Single context:** core 0 only and never from a trap handler, both enforced (`with` halts on another hart or
+//!   inside `m_trap`/`trap_handler`, `global::in_trap`); the bring-up and, later, the loader and the reaper.
+//!   `end_proc` runs in a trap and must leave the reaping to core 0's thread context.
 //! - **Core 1:** the exec zeroing drops both cores' ICaches, but `fence.i` runs on core 0 only. Core 1 has no PSRAM
 //!   PMA entry yet (smp.rs); once it runs PSRAM code it must `fence.i` on every switch into a process whose exec block
 //!   was loaded or reused since that core last ran it.
@@ -53,8 +60,8 @@ impl Scrub for CachedZero {
     fn zero(&mut self, off: usize, len: usize, kind: Kind) -> bool {
         let Some(a) = map::cached_range(off, len) else { return false };
         // SAFETY: [off, off + len) is mapped PSRAM inside an arena (the allocator only names its own pages). Callers
-        // are `with` (core 0, enforced) and `release_owner` has checked no view of this hart reaches the owner's
-        // blocks; a fresh grant's pages belong to no one yet.
+        // are `with` (core 0, enforced) and the allocator frees only blocks no view on either hart reaches (#664);
+        // a fresh grant's pages belong to no one yet.
         let ok = unsafe {
             core::ptr::write_bytes(a as *mut u8, 0, len);
             map::cache_writeback_invalidate(a, len) == 0 && (kind == Kind::Data || hw::cache::sync_icache(a, len) == 0)
@@ -81,18 +88,24 @@ pub fn up() -> Result<psram::Info, &'static str> {
     Ok(info)
 }
 
-/// Halt unless on core 0: the allocator's `Global` is unlocked and the cache sync registers take one caller.
+/// Halt unless on core 0 outside any trap handler: the allocator's `Global` is unlocked (a trap that used it would
+/// alias the caller's reference) and the cache sync registers take one caller.
 fn on_core0() {
-    if crate::smp::hartid() != 0 {
-        platform::enter_fatal();
-        kprintln!("KERNEL: PSRAM allocator used off core 0: halting");
-        platform::exit(4);
-    }
+    let why = if crate::smp::hartid() != 0 {
+        "off core 0"
+    } else if crate::global::in_trap() {
+        "from a trap handler"
+    } else {
+        return;
+    };
+    platform::enter_fatal();
+    kprintln!("KERNEL: PSRAM allocator used {why}: halting");
+    platform::exit(4);
 }
 
 fn with<R>(f: impl FnOnce(&mut Palloc) -> R) -> R {
     on_core0();
-    // SAFETY: core 0 (checked above) and never from a trap handler (module doc), so this is the only live reference.
+    // SAFETY: core 0 outside any trap handler (both checked above), so this is the only live reference.
     f(unsafe { ALLOC.get() })
 }
 
@@ -109,11 +122,16 @@ fn block(owner: usize, h: Handle) -> Option<Block> {
     with(|a| a.block(owner, h))
 }
 
-/// The U region of `owner`'s live block `h`: its cached alias. None for a stale or foreign handle, or a region
-/// `u_region_ok` refuses.
-pub fn grant(owner: usize, h: Handle) -> Option<Region> {
-    let r = palloc::u_region(&block(owner, h)?);
-    palloc::u_region_ok(&r).then_some(r)
+/// The U region of `owner`'s live block `h` for a view that `hart` loads, and the grant's sequence number (keep it
+/// with the view, pass it to `pmp::views_dropped` when the view goes). None for a stale, revoked or foreign handle,
+/// or a region `u_region_ok` refuses.
+pub fn grant(owner: usize, h: Handle, hart: usize) -> Option<(Region, u32)> {
+    let b = block(owner, h)?;
+    let r = palloc::u_region(&b);
+    if !palloc::u_region_ok(&r) {
+        return None;
+    }
+    with(|a| a.grant(owner, h, hart)).ok().map(|(_, seq)| (r, seq))
 }
 
 /// Copy `code` into `owner`'s exec block `h` and make it visible to instruction fetch (both ICaches, `fence.i` on
@@ -123,10 +141,12 @@ pub fn load_code(owner: usize, h: Handle, code: &[u32]) -> bool {
     let Some(b) = block(owner, h).filter(|b| b.kind == Kind::Exec && code.len() * 4 <= b.len) else { return false };
     let Some(a) = map::cached_range(b.off, b.len) else { return false };
     // SAFETY: the owner's live exec block (looked up above), mapped; on core 0 with no U running.
-    unsafe {
+    let synced = unsafe {
         core::ptr::copy_nonoverlapping(code.as_ptr(), a as *mut u32, code.len());
         hw::cache::sync_icache(a, code.len() * 4) == 0
-    }
+    };
+    // Like the zeroing: code whose writes may not have reached the chip must not run (review-621 low).
+    synced && mspi_errors() == 0
 }
 
 /// Write the cached lines of `[off, off + len)` back to the chip (they stay cached). False if the range is not an
@@ -144,15 +164,17 @@ fn visible(b: &Block) -> bool {
     crate::pmp::shadow_grants_any(c, c + b.len) || crate::pmp::shadow_grants_any(u, u + b.len)
 }
 
-/// Every block of `owner` back, zeroed: the hook for a process's end, run by core 0. None (nothing freed) while this
-/// hart's loaded PMP view still reaches one of them: load another view first. Some(false): freed, but a zeroing
-/// failed, so those pages stay dirty and are zeroed before the next grant.
+/// Every block of `owner` back, zeroed: the reaper for a process's end, run by core 0. Revokes them first (no grant
+/// after, even when nothing is freed). None (nothing freed) while a view may still reach one of them: this hart's
+/// loaded view, or a hart that has not acknowledged dropping its views (`pmp::views_dropped`, then a reload).
+/// Some(false): freed, but a zeroing failed, so those pages stay dirty and are zeroed before the next grant.
 pub fn release_owner(owner: usize) -> Option<bool> {
     with(|a| {
+        a.revoke(owner);
         if a.blocks().any(|b| b.owner == owner && visible(&b)) {
             return None;
         }
-        Some(a.release_owner(owner, &mut CachedZero))
+        a.release_owner(owner, &crate::pmp::Published, &mut CachedZero).ok()
     })
 }
 

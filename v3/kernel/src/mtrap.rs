@@ -311,6 +311,7 @@ fn trap_past(deadline: Option<u64>) -> bool {
 
 #[no_mangle]
 extern "C" fn m_trap(frame: *mut Frame) -> usize {
+    let _trap = crate::global::trap_scope();
     let mcause = hw::trap::mcause();
     let c = trap::decode(mcause);
     // SAFETY: trap entry; the kernel holds no &mut into STATE while MIE can be set (module invariant), and a nested

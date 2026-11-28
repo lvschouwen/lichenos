@@ -43,6 +43,15 @@ impl Scrub for Mem {
     }
 }
 
+/// No hart has acknowledged anything: only never-granted blocks may be freed.
+struct NoAcks;
+impl Acks for NoAcks {
+    fn dropped(&self, _: usize, _: usize) -> u32 {
+        0
+    }
+}
+const NONE: NoAcks = NoAcks;
+
 const EXEC: (usize, usize) = (0x10_0000, 64 * PAGE);
 const DATA: (usize, usize) = (0x20_0000, 256 * PAGE);
 
@@ -186,7 +195,7 @@ proptest! {
                     let (h, b, live) = issued[i];
                     let who = as_owner.unwrap_or(b.owner);
                     let fail = mem.fail;
-                    match a.free(who, h, &mut mem) {
+                    match a.free(who, h, &NONE, &mut mem) {
                         Ok(zeroed) => {
                             prop_assert!(live && who == b.owner);
                             prop_assert_eq!(zeroed, !fail);
@@ -202,7 +211,7 @@ proptest! {
                     }
                 }
                 Op::Release { owner } => {
-                    a.release_owner(owner, &mut mem);
+                    prop_assert_eq!(a.release_owner(owner, &NONE, &mut mem).map(|_| ()), Ok(()), "never granted: no view to wait for");
                     prop_assert!(a.blocks().all(|b| b.owner != owner));
                     for e in issued.iter_mut().filter(|e| e.1.owner == owner) {
                         e.2 = false;
@@ -266,10 +275,10 @@ fn a_freed_block_reads_zero_and_comes_back_zero_to_the_next_owner() {
     let mut mem = Mem::new();
     let (h, b) = a.alloc(1, Kind::Data, 2 * PAGE, &mut mem).unwrap();
     mem.write(b.off, b.len, 0x77);
-    assert_eq!(a.free(2, h, &mut mem), Err(Error::BadHandle), "another owner frees it");
-    assert_eq!(a.free(1, h, &mut mem), Ok(true));
+    assert_eq!(a.free(2, h, &NONE, &mut mem), Err(Error::BadHandle), "another owner frees it");
+    assert_eq!(a.free(1, h, &NONE, &mut mem), Ok(true));
     assert!(mem.all(&b, 0));
-    assert_eq!(a.free(1, h, &mut mem), Err(Error::BadHandle), "stale handle");
+    assert_eq!(a.free(1, h, &NONE, &mut mem), Err(Error::BadHandle), "stale handle");
     let (_, c) = a.alloc(2, Kind::Data, 2 * PAGE, &mut mem).unwrap();
     assert_eq!(c.off, b.off, "first fit hands the same pages to the next owner");
     assert!(mem.all(&c, 0));
@@ -282,7 +291,7 @@ fn a_failed_zeroing_on_free_is_caught_up_before_the_next_grant() {
     let (h, b) = a.alloc(1, Kind::Data, PAGE, &mut mem).unwrap();
     mem.write(b.off, b.len, 0x77);
     mem.fail = true;
-    assert_eq!(a.free(1, h, &mut mem), Ok(false));
+    assert_eq!(a.free(1, h, &NONE, &mut mem), Ok(false));
     assert_eq!(mem.read(b.off), 0x77);
     let (_, c) = a.alloc(2, Kind::Data, PAGE, &mut mem).unwrap();
     assert_eq!(c.off, b.off);
@@ -297,7 +306,7 @@ fn guards_keep_blocks_apart_and_quota_and_release_work() {
     let (_, b1) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
     assert_eq!(b1.off, b0.off + PAGE + GUARD);
     assert_eq!(a.alloc(0, Kind::Data, 2 * PAGE, &mut mem), Err(Error::Quota));
-    assert!(a.release_owner(0, &mut mem));
+    assert_eq!(a.release_owner(0, &NONE, &mut mem), Ok(true));
     assert_eq!(a.usage(0), 0);
     assert!(a.alloc(0, Kind::Data, 2 * PAGE, &mut mem).is_ok());
     assert_eq!(a.alloc(OWNERS, Kind::Data, PAGE, &mut mem), Err(Error::BadOwner));
@@ -354,7 +363,7 @@ fn block_lookup_refuses_stale_and_foreign_handles() {
     let (h, b) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
     assert_eq!(a.block(0, h), Some(b));
     assert_eq!(a.block(1, h), None);
-    a.free(0, h, &mut mem).unwrap();
+    a.free(0, h, &NONE, &mut mem).unwrap();
     assert_eq!(a.block(0, h), None);
     let (h2, _) = a.alloc(1, Kind::Data, PAGE, &mut mem).unwrap();
     assert_eq!(a.block(0, h2), None);
@@ -368,8 +377,10 @@ fn a_slot_whose_generation_runs_out_is_retired() {
     a.slots[0].gen = GEN_MAX - 1;
     let (h, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
     assert_eq!(h.0 & 0xFF, 0);
-    a.free(0, h, &mut mem).unwrap();
+    a.free(0, h, &NONE, &mut mem).unwrap();
     let (h2, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
     assert_ne!(h2.0 & 0xFF, 0, "slot 0 is retired, not reused");
     assert_eq!(a.block(0, h), None);
 }
+
+mod fence_model;

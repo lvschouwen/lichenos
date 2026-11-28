@@ -249,6 +249,7 @@ pub fn stage(deadline_ms: u32, idle_ticks: u32) -> [u32; 6] {
     unsafe { core::arch::asm!(".option push", ".option arch, +zifencei", "fence.i", ".option pop") };
     let c0 = csr::mcycle64();
     let outcome = unsafe { trap::task_run(ctx) } as u32;
+    crate::global::trap_scope_reset();
     let stage_cycles = csr::mcycle64() - c0;
     IN_STAGE.store(false, core::sync::atomic::Ordering::Relaxed);
     platform::timer_stop();

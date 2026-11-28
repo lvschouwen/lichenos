@@ -6,6 +6,7 @@
 use crate::global::Global;
 use crate::kprintln;
 use core::sync::atomic::{AtomicU32, Ordering};
+use lichen_kcore::palloc::{Acks, Drops, OWNERS};
 use lichen_kcore::pmp::{self, Entry, Region, ENTRIES};
 use lichen_kcore::view::{self, View};
 
@@ -74,6 +75,51 @@ static SHADOW: [Global<[Entry; ENTRIES]>; HARTS] = [const { Global::new([Entry::
 static GRAN: [AtomicU32; HARTS] = [const { AtomicU32::new(0) }; HARTS];
 static FREE: [AtomicU32; HARTS] = [const { AtomicU32::new(0) }; HARTS];
 static LOCKED: [AtomicU32; HARTS] = [const { AtomicU32::new(0) }; HARTS];
+const _: () = assert!(HARTS == lichen_kcore::palloc::HARTS);
+
+/// The PSRAM reap fence (#664, `lichen_kcore::palloc::fence`). DROPS: this hart's drops waiting for its next verified
+/// reload (per hart, MIE clear, like the shadow). DROPPED: what each hart published, written by that hart only
+/// (release), read by core 0's reaper (acquire).
+static DROPS: [Global<Drops>; HARTS] = [const { Global::new(Drops::EMPTY) }; HARTS];
+static DROPPED: [[AtomicU32; OWNERS]; HARTS] = [const { [const { AtomicU32::new(0) }; OWNERS] }; HARTS];
+
+/// The reap fence hook: this hart has dropped every view of PSRAM `owner` it held, saved (its PCBs) and current, the
+/// newest built from grant `seq` (`psram::grant`). Published at this hart's next verified PMP load or switch, never
+/// before: until then the dropped view may still be the loaded one. False for an owner out of range.
+#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+pub fn views_dropped(owner: usize, seq: u32) -> bool {
+    // SAFETY: this hart's drops, MIE clear, no other reference to them exists (the other hart uses its own).
+    unsafe { DROPS[hart()].get() }.dropped(owner, seq)
+}
+
+/// Start of a reload: the drops it publishes once verified (empty, one load, when nothing was dropped).
+fn take_drops() -> Drops {
+    // SAFETY: this hart's drops, MIE clear, no other reference to them exists.
+    let d = unsafe { DROPS[hart()].get() };
+    if d.any() {
+        d.take()
+    } else {
+        Drops::EMPTY
+    }
+}
+
+/// The reload `d` was taken for has been read back: publish its drops (release: core 0 that sees them also sees the
+/// reload done).
+fn publish_drops(d: Drops) {
+    if d.any() {
+        let pub_ = &DROPPED[hart()];
+        d.publish(|o, seq| pub_[o].store(pub_[o].load(Ordering::Relaxed).max(seq), Ordering::Release));
+    }
+}
+
+/// What the harts published, for `Palloc`'s reap gate.
+#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+pub struct Published;
+impl Acks for Published {
+    fn dropped(&self, hart: usize, owner: usize) -> u32 {
+        DROPPED.get(hart).and_then(|h| h.get(owner)).map_or(0, |a| a.load(Ordering::Acquire))
+    }
+}
 
 /// This hart's index into the per-hart tables (the qemu-virt harness is single-hart).
 fn hart() -> usize {
@@ -202,6 +248,7 @@ pub fn load_unchecked(want: &pmp::Plan) -> usize {
 
 #[cfg(feature = "check")]
 fn write_plan(want: &pmp::Plan) -> usize {
+    let drops = take_drops();
     // SAFETY: this hart's shadow, MIE clear, no other reference to it exists (the other hart uses its own).
     let sh = unsafe { SHADOW[hart()].get() };
     let mut writes = 0;
@@ -225,6 +272,7 @@ fn write_plan(want: &pmp::Plan) -> usize {
         }
     }
     verify(want);
+    publish_drops(drops);
     writes
 }
 
@@ -279,6 +327,7 @@ pub fn switch(v: &View) -> u32 {
         kprintln!("pmp: view checked at granularity {}, this hart has {}: halting", v.gran(), gran());
         crate::platform::exit(4);
     }
+    let drops = take_drops();
     // SAFETY: this hart's shadow, MIE clear, no other reference to it exists (the other hart uses its own).
     let sh = unsafe { SHADOW[hart()].get() };
     let d = view::diff(sh, v);
@@ -303,6 +352,7 @@ pub fn switch(v: &View) -> u32 {
         kprintln!("pmp: readback mismatch after a switch (pmpaddr {addr_bad:?}, pmpcfg {cfg_bad:?}): halting");
         crate::platform::exit(4);
     }
+    publish_drops(drops);
     d.writes()
 }
 

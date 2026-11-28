@@ -26,6 +26,7 @@ extern "C" {
 
 #[no_mangle]
 extern "C" fn trap_handler(ctx: *mut Context) -> *mut Context {
+    let _trap = crate::global::trap_scope();
     // SAFETY: trap_handler is this hart's only kernel entry while processes run and is not re-entrant (Global
     // invariant); each hart uses its own Kernel.
     let k = unsafe { sched::this() };
