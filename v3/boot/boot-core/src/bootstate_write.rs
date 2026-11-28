@@ -247,7 +247,10 @@ pub fn skipped_bad(info: &BootInfo) -> Option<Change> {
 pub enum Good {
     /// A SAFE boot is never confirmed: no write, no backstop clear.
     Safe,
-    /// No BootInfo (load-ram) or a foreign flash layout (layout_id 0): no bootstate write.
+    /// No BootInfo (load-ram): the stage did not boot this kernel, so neither its bootstate nor its LP_STORE13
+    /// backstop is touched (review-659-2d M3).
+    NoBootInfo,
+    /// A foreign flash layout (layout_id 0): no bootstate write, the backstop is still cleared.
     NoWrite,
     Wrote(Record),
     Already,
@@ -262,7 +265,8 @@ pub struct Confirm {
 
 /// Confirm a stable boot (#615 contract, review-615b C3): the booted slot GOOD when the layout is v3, then the LP_STORE
 /// backstop cleared through `clear_backstop` (it writes `select::BACKSTOP_CONFIRMED` and says whether that read back),
-/// on every boot that is not SAFE, UNKNOWN and foreign layouts included. The clear comes after the write and is
+/// on every stage boot that is not SAFE, UNKNOWN and foreign layouts included; never without a BootInfo (load-ram:
+/// the backstop belongs to the stage and the kernel was not booted by it). The clear comes after the write and is
 /// skipped when the write failed, so a kernel that cannot record GOOD keeps counting toward the stage's fallback.
 /// `flash` is `None` when the driver handle could not be taken.
 ///
@@ -275,11 +279,12 @@ pub fn confirm<F: FlashWrite>(
     info: Option<&BootInfo>,
     clear_backstop: impl FnOnce() -> bool,
 ) -> Confirm {
-    if info.is_some_and(|i| i.flags & bootinfo::FLAG_SAFE != 0) {
+    let Some(info) = info else { return Confirm { good: Good::NoBootInfo, backstop_cleared: false } };
+    if info.flags & bootinfo::FLAG_SAFE != 0 {
         return Confirm { good: Good::Safe, backstop_cleared: false };
     }
     let good = match info {
-        Some(i) if i.layout_id == LAYOUT_ID => {
+        i if i.layout_id == LAYOUT_ID => {
             let mut sha8 = [0u8; 8];
             sha8.copy_from_slice(&i.sha256[..8]);
             match flash.map(|f| update(f, Change::Good { slot: i.slot & 1, sha8 })) {
@@ -620,7 +625,16 @@ mod tests {
         let mut n = Nor::new(&a, &b);
         let c = confirm(Some(&mut n), Some(&foreign), || true);
         assert_eq!((c.good, c.backstop_cleared, n.ops), (Good::NoWrite, true, 0));
-        assert_eq!(confirm::<Nor>(None, None, || true), Confirm { good: Good::NoWrite, backstop_cleared: true });
+        // load-ram (no BootInfo): neither bootstate nor the stage's backstop (review-659-2d M3)
+        let c = confirm::<Nor>(None, None, || panic!("no clear without a BootInfo"));
+        assert_eq!(c, Confirm { good: Good::NoBootInfo, backstop_cleared: false });
+        let c = confirm(Some(&mut Nor::new(&a, &b)), None, || panic!("no clear without a BootInfo"));
+        assert_eq!(c, Confirm { good: Good::NoBootInfo, backstop_cleared: false });
+        // a foreign layout with no flash handle still clears: there is nothing to write first
+        assert_eq!(
+            confirm::<Nor>(None, Some(&foreign), || true),
+            Confirm { good: Good::NoWrite, backstop_cleared: true }
+        );
         // a failed write (power cut, or no driver handle): no clear
         let mut cut = Nor::new(&a, &b);
         cut.budget = Some(3);

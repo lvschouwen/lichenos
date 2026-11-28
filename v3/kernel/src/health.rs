@@ -230,7 +230,8 @@ impl core::fmt::Display for Confirmed<'_> {
         use boot_core::bootstate_write::Good;
         match self.0.good {
             Good::Safe => write!(f, "nothing (SAFE boot)")?,
-            Good::NoWrite => write!(f, "no bootstate write (no BootInfo or a foreign layout)")?,
+            Good::NoBootInfo => write!(f, "nothing (no BootInfo: load-ram)")?,
+            Good::NoWrite => write!(f, "no bootstate write (a foreign layout)")?,
             Good::Wrote(r) => write!(f, "GOOD written, seq {}", r.seq)?,
             Good::Already => write!(f, "already GOOD")?,
             Good::Failed(e) => write!(f, "FAILED {e:?}")?,
