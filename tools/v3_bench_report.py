@@ -37,7 +37,8 @@ PROD_BANNER = re.compile(r"lichen-v3 (\S+) platform (\S+) abi \S+ prod$")
 READY = re.compile(r"^kernel ready: (\d+) apps")
 APP_END = re.compile(r"^kernel: app (\S+) ended: (.*) at tick (\d+)$")
 APP_LINE = re.compile(r"^\[c1 (\S+)\] ")
-REAPED = re.compile(r"^kernel: app (\S+) reaped")
+REAPED = re.compile(r"^kernel: app (\S+) reaped(?:, PSRAM in use (\d+) KB in (\d+) blocks)?")
+LOADED = re.compile(r"^kernel: (\d+) apps in PSRAM, (\d+) KB in (\d+) blocks$")
 FATAL = re.compile(r"KERNEL (STOP|FAULT|PANIC)|NESTED FAULT|^core1: exit|^kernel: core 1 stopped|^kernel: app .* refused")
 PROD_MIN_AFTER = 2
 PROD_MIN_APPS = 9
@@ -103,6 +104,8 @@ class ProdReport:
     ends: list = field(default_factory=list)  # (app, how, line number)
     lines: list = field(default_factory=list)  # (app, line number)
     reaped: list = field(default_factory=list)  # (app, line number)
+    reap_mem: list = field(default_factory=list)  # (app, KB, blocks) the reap line reports in use after it, or None
+    loaded: "tuple | None" = None  # (apps, KB, blocks) at boot
     fatal: list = field(default_factory=list)
 
 
@@ -120,6 +123,10 @@ def parse_prod(text: str) -> ProdReport:
             r.lines.append((m.group(1), n))
         elif m := REAPED.match(line):
             r.reaped.append((m.group(1), n))
+            mem = (int(m.group(2)), int(m.group(3))) if m.group(2) else None
+            r.reap_mem.append((m.group(1), mem))
+        elif m := LOADED.match(line):
+            r.loaded = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
         if FATAL.search(line):
             r.fatal.append(line)
     return r
@@ -144,6 +151,16 @@ def verdict_prod(r: ProdReport) -> list:
     after = rogue[0][2] if rogue else -1
     if rogue and not any(app == "rogue" and n > after for app, n in r.reaped):
         problems.append("rogue never reaped")
+    elif rogue:
+        # review-659-2c-hook L1: the reap gives back one app's share (every app has the same quota and blocks).
+        mem = next((mm for app, mm in r.reap_mem if app == "rogue"), None)
+        if r.loaded is None or mem is None:
+            problems.append("rogue reap without PSRAM figures")
+        else:
+            apps, kb, blocks = r.loaded
+            want = (kb - kb // apps, blocks - blocks // apps) if apps else (0, 0)
+            if mem != want:
+                problems.append(f"rogue reap left {mem[0]} KB in {mem[1]} blocks (want {want[0]} KB in {want[1]})")
     workers = sorted({a for a, _ in r.lines if WORKER.match(a)})
     alive = [w for w in workers if sum(1 for a, n in r.lines if a == w and n > after) >= PROD_MIN_AFTER]
     if len(alive) < PROD_MIN_RESIDENT:

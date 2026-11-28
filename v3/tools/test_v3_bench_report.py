@@ -136,6 +136,14 @@ class ProdTests(unittest.TestCase):
     def test_without_the_reap_it_fails(self):
         self.assertEqual(self.problems(without_reap(load_prod())), ["rogue never reaped"])
 
+    def test_a_reap_must_give_back_one_apps_psram(self):
+        # review-659-2c-hook L1: 9 apps in 1152 KB / 18 blocks, so the rogue's reap leaves 1024 KB in 16.
+        for bad in ["1152 KB in 18 blocks", "1024 KB in 17 blocks", "896 KB in 14 blocks"]:
+            text = load_prod().replace("reaped, PSRAM in use 1024 KB in 16 blocks", "reaped, PSRAM in use " + bad)
+            self.assertTrue(any(p.startswith("rogue reap left") for p in self.problems(text)), bad)
+        bare = load_prod().replace(", PSRAM in use 1024 KB in 16 blocks", "")
+        self.assertIn("rogue reap without PSRAM figures", self.problems(bare))
+
     def test_a_reap_before_the_end_does_not_count(self):
         text = without_reap(load_prod()).replace("kernel ready", REAP + "kernel ready")
         self.assertIn("rogue never reaped", self.problems(text))
