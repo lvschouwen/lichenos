@@ -179,8 +179,44 @@ pub fn mem_metrics(r: &Reply) -> crate::perf::Measured {
     m
 }
 
-/// Send one command and parse its reply.
+/// Bytes a pool's `used` may sit above its starting value after a cycle before it counts as a leak. Pools hand out
+/// whole pages, so a process that came and went must leave `used` exactly where it was.
+pub const LEAK_TOLERANCE: f64 = 0.0;
+
+/// What a cycle left behind compared with the memory collected before the first cycle (both from [`mem_metrics`]):
+/// a pool whose `used` grew past the tolerance, or a process count that did not return. A pool or key missing on
+/// one side is skipped, never a leak, so a lost reply cannot fail a cycle. Peaks are not judged: they only grow.
+pub fn leak_problems(start: &crate::perf::Measured, now: &crate::perf::Measured) -> Vec<String> {
+    let mut p = Vec::new();
+    for (k, base) in start {
+        let Some(cur) = now.get(k) else { continue };
+        let key = if k == "mem.procs" { "count" } else { "used" };
+        let (Some(&b), Some(&c)) = (base.get(key), cur.get(key)) else { continue };
+        if c > b + LEAK_TOLERANCE {
+            p.push(format!("leak: {k} {key} {b} -> {c} (grew by {})", c - b));
+        }
+    }
+    p
+}
+
+/// Times a read-only command is asked again after `err reason=busy` (the kernel's snap is still unanswered).
+const BUSY_RETRIES: u32 = 5;
+
+/// Send one command and parse its reply, one line at a time (each waits for its terminator). `busy` means retry
+/// later: read-only commands are asked again; `run` and `kill` are never repeated, their `busy` is the reply.
 pub fn request(t: &mut dyn Transport, port: &str, cmd: &Cmd) -> Result<Reply> {
+    let mut r = request_once(t, port, cmd)?;
+    let state_changing = matches!(cmd, Cmd::Run(_) | Cmd::Kill(_));
+    for _ in 0..BUSY_RETRIES {
+        if state_changing || r.err.as_deref() != Some("busy") {
+            break;
+        }
+        r = request_once(t, port, cmd)?;
+    }
+    Ok(r)
+}
+
+fn request_once(t: &mut dyn Transport, port: &str, cmd: &Cmd) -> Result<Reply> {
     let line = cmd.line().map_err(BenchError::Usage)?;
     let out = t.run(&Remote::Console { port: port.to_string(), line: line.clone() })?;
     match out.code {
@@ -390,6 +426,32 @@ mod tests {
         let mut b = console(&["ps count=0\nok"]);
         let e = lifecycle_cycle(&mut b, P, "heartbeat", 1, 1).unwrap_err();
         assert_eq!(e.exit_code(), 4, "a garbled faults reply ends as a bench error: {e}");
+    }
+
+    fn mem_reply(psram: u32, procs: u32) -> String {
+        format!("mem pools=1 procs={procs}\npool name=psram total=100000 used={psram} peak=90000\nok")
+    }
+
+    #[test]
+    fn memory_that_does_not_come_back_is_a_leak() {
+        let m = |s: &str| mem_metrics(&parse_reply(s).unwrap());
+        let start = m(&mem_reply(4096, 1));
+        assert!(leak_problems(&start, &m(&mem_reply(4096, 1))).is_empty());
+        assert!(leak_problems(&start, &m(&mem_reply(2048, 1))).is_empty(), "less is not a leak");
+        let grown = leak_problems(&start, &m(&mem_reply(8192, 1)));
+        assert_eq!(grown, ["leak: mem.pool.psram used 4096 -> 8192 (grew by 4096)"]);
+        let procs = leak_problems(&start, &m(&mem_reply(4096, 2)));
+        assert_eq!(procs, ["leak: mem.procs count 1 -> 2 (grew by 1)"]);
+        assert!(leak_problems(&start, &Default::default()).is_empty(), "a lost reply is not a leak");
+        assert!(leak_problems(&Default::default(), &m(&mem_reply(8192, 9))).is_empty(), "no baseline, no verdict");
+    }
+
+    #[test]
+    fn busy_is_retried_for_reads_but_never_for_run_or_kill() {
+        let mut b = console(&["err reason=busy", "err reason=busy", "ps count=0\nok"]);
+        assert_eq!(request(&mut b, P, &Cmd::Ps).unwrap().err, None);
+        let mut b = console(&["err reason=busy", "run app=x state=requested\nok"]);
+        assert_eq!(request(&mut b, P, &Cmd::Run("x".into())).unwrap().err.as_deref(), Some("busy"));
     }
 
     #[test]

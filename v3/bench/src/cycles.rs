@@ -68,6 +68,18 @@ fn reboot_cycles(t: &mut dyn Transport, port: &str, o: &LoopOpts, out: &mut Vec<
     Ok(())
 }
 
+/// One `mem` collection; a lost, refused or garbled reply gives none (never an error: the loop goes on).
+fn mem_now(t: &mut dyn Transport, port: &str, what: &str) -> crate::perf::Measured {
+    match diag::request(t, port, &diag::Cmd::Mem) {
+        Ok(mem) if mem.err.is_none() => diag::mem_metrics(&mem),
+        Ok(_) => Default::default(),
+        Err(e) => {
+            eprintln!("loop: {what}: no mem collected ({e})");
+            Default::default()
+        }
+    }
+}
+
 /// `polls`: how many `ps` reads each wait for the app to appear or go may take.
 pub fn lifecycle_loop(t: &mut dyn Transport, port: &str, app: &str, cycles: u32, stop_on_fail: bool) -> LoopOutcome {
     let mut out = Vec::new();
@@ -83,18 +95,14 @@ fn lifecycle_cycles(
     stop_on_fail: bool,
     out: &mut Vec<RunEntry>,
 ) -> Result<()> {
+    let start = mem_now(t, port, "baseline");
     for i in 1..=cycles {
-        let r = diag::lifecycle_cycle(t, port, app, i, 10)?;
+        let mut r = diag::lifecycle_cycle(t, port, app, i, 10)?;
         // the memory collection after each cycle: a pool that keeps growing over the cycles is a leak to look at
         // never fatal: a lost or garbled mem reply costs this cycle its metrics, not the cycle or the loop
-        let perf = match diag::request(t, port, &diag::Cmd::Mem) {
-            Ok(mem) if mem.err.is_none() => diag::mem_metrics(&mem),
-            Ok(_) => Default::default(),
-            Err(e) => {
-                eprintln!("loop: cycle {i}: no mem collected ({e})");
-                Default::default()
-            }
-        };
+        let perf = mem_now(t, port, &format!("cycle {i}"));
+        // memory must be back at its starting value after every cycle (#661): the first cycle that leaks fails
+        r.problems.extend(diag::leak_problems(&start, &perf));
         let e = RunEntry { label: format!("cycle {i} ({app})"), report: Report::default(), problems: r.problems, perf };
         let line = cycle_line(i, cycles, &e, "");
         eprintln!("loop: {line}");
@@ -175,7 +183,9 @@ mod tests {
     #[test]
     fn lifecycle_cycles_are_logged() {
         let mut b = FakeBadge::new(&badge_table());
-        b.console = ["faults count=0\nok", "ok", "err reason=bad_app_name"].map(String::from).to_vec();
+        b.console = ["mem pools=0 procs=1\nok", "faults count=0\nok", "ok", "err reason=bad_app_name"]
+            .map(String::from)
+            .to_vec();
         let r = lifecycle_loop(&mut b, P, "nope", 2, true).runs;
         assert_eq!(r.len(), 1);
         assert_eq!(b.serial_log, ["--- lichen-bench cycle 1/2 FAIL verdict=fail app nope"]);
@@ -186,6 +196,7 @@ mod tests {
     fn each_lifecycle_cycle_collects_mem_and_reboot_cycles_their_boot_times() {
         let mut b = FakeBadge::new(&badge_table());
         b.console = [
+            "mem pools=1 procs=1\npool name=psram total=100 used=40 peak=50\nok",
             "faults count=0\nok",
             "ok",
             "err reason=bad_app_name",
@@ -197,12 +208,47 @@ mod tests {
         assert_eq!(r[0].perf["mem.pool.psram"]["used"], 40.0);
         let mut b = FakeBadge::new(&badge_table());
         b.console =
-            ["faults count=0\nok", "ok", "err reason=bad_app_name", "mem pools=1 procs=1"].map(String::from).to_vec();
+            ["mem pools=1 procs=1", "faults count=0\nok", "ok", "err reason=bad_app_name", "mem pools=1 procs=1"]
+                .map(String::from)
+                .to_vec();
         let o = lifecycle_loop(&mut b, P, "nope", 1, true);
         assert!(o.error.is_none() && o.runs.len() == 1, "a reply without its terminator keeps the cycle");
         let mut b = FakeBadge::new(&badge_table());
         b.capture_output = format!("{RUN_OK}--- capture banner_ms=412 ready_ms=-\n").into_bytes();
         let r = reboot_loop(&mut b, P, &opts(1)).runs;
         assert_eq!(r[0].perf["bench.boot"]["banner_ms"], 412.0);
+    }
+
+    /// A recorded clean lifecycle: run, show up in ps, kill, gone, no new fault; `after` is the mem reply after it.
+    fn recorded_cycle(after: &str) -> Vec<String> {
+        [
+            "faults count=0\nok",
+            "ok",
+            "run app=heartbeat state=requested\nok",
+            "ps count=1\nproc pid=4 name=heartbeat state=ready cycles=0\nok",
+            "kill pid=4 state=requested\nok",
+            "ok",
+            "faults count=0\nok",
+            after,
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn a_leak_fails_the_first_cycle_that_does_not_give_the_memory_back() {
+        let mem = |used: u32, procs: u32| {
+            format!("mem pools=1 procs={procs}\npool name=psram total=100000 used={used} peak=90000\nok")
+        };
+        let mut b = FakeBadge::new(&badge_table());
+        let mut script = vec![mem(4096, 1)];
+        script.extend(recorded_cycle(&mem(4096, 1)));
+        script.extend(recorded_cycle(&mem(8192, 1)));
+        b.console = script;
+        let r = lifecycle_loop(&mut b, P, "heartbeat", 2, false).runs;
+        assert_eq!(r.len(), 2);
+        assert!(r[0].pass(), "{:?}", r[0].problems);
+        assert_eq!(r[1].problems, ["leak: mem.pool.psram used 4096 -> 8192 (grew by 4096)"]);
+        assert_eq!(b.serial_log[1], "--- lichen-bench cycle 2/2 FAIL verdict=fail app heartbeat");
     }
 }
