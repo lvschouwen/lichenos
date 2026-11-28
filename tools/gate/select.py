@@ -39,6 +39,8 @@ def _match(path, pats):
 def classify(path):
     """Return (gates, reason) for one repo-relative path. infra and unknown list every gate; select() drops the
     ones whose tree is absent from the pushed sha."""
+    if path == ".gitattributes" or path.endswith("/.gitattributes"):
+        return ALL, "infra"  # can mark files binary or give them a diff driver, which would hide lines from the scan
     if path.startswith(CLAUDE_DOC_DIRS) and not path.endswith(".md"):
         return ALL, "infra"  # scripts and assets there run code or steer agents; only the markdown is docs
     for name, pats, gates in (("infra", INFRA, ALL), ("v3", V3, ["v3"]), ("v2", V2, ["v2"]), ("docs", DOCS, ["docs"])):
@@ -139,7 +141,8 @@ def _commit_scan(repo, commit, parent):
         path = raw.decode("utf-8", "surrogateescape")
         if not _docs_class(path):
             continue
-        diff = _git(repo, *g, "diff", "-U0", "--no-color", "--no-renames", parent, commit, "--",
+        diff = _git(repo, *g, "diff", "-U0", "--no-color", "--no-renames", "--text", "--no-textconv",
+                    "--no-ext-diff", parent, commit, "--",
                     ":(literal)" + path).stdout.decode("utf-8", "replace")
         in_hunk = False
         for line in diff.splitlines():
