@@ -61,7 +61,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 ## Live (2026-11-28 23:45, owner back; autonomous run per the owner's 23:00 brief on #642: W3 merge, IPI perf, #675/#677 retro, W4)
 - Start with `orchestration/tools/recover.sh`, then the latest comments on #659, #660, #642. Live records: `~/.local/state/lichen-orch/`.
 - v3 pushes: main gates and benches, the OWNER runs `! git -C <slot> push origin HEAD:v3` (the classifier refuses main's push). Lane by lane, in the order A, D, F, E, G.
-- A c6960ab8 (wt-7, hook + fixture + L1) and D d1175a7a (wt-1, on A): review ok, gate stamped, badge benched (#659 and #660 comments). Pushing wt-1 lands both.
+- A c6960ab8 (wt-7, hook + fixture + L1) and D d1175a7a (wt-1, on A): review ok, gate stamped, badge benched (#659 and #660 comments). F 8a9fa41e (wt-9) is on them, benched too: pushing wt-9 lands A+D+F. State at 00:10: the latest #642 comment. The badge was off USB from 23:45:28; main holds ~/badge-logs/bench.lock until it is back.
 - Next: F (wt-9, 308c4fe7), then E (wt-8, 3ce4a406, with L6 and the model test; carry cce8a568 M1 after D), then G (wt-5, b540413e). Each one is rebased onto the pushed v3, then gated and benched.
 - Running: perf-659-2e (wt-10, the ipi_rtt bisect, RAM bench via v3-load-ram.sh), impl-666 (wt-11, #678 #680 #679 gate fixes, main + v3), fix-615 (wt-12, #681 crash-loop policy).
 - W4 plan (plan-v3-next): K1 #682, K2 (#676 L3), P1 fault_containment PERF, T1 soak tooling, S1 #681; then the #616 cutover (owner: /storage is dropped, full erase ok).
