@@ -3162,3 +3162,6 @@ add_executable(pmp_fmt_test ${CMAKE_CURRENT_SOURCE_DIR}/pmp_fmt_test.c ${CMAKE_C
 target_include_directories(pmp_fmt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../firmware/components/crash)
 target_compile_options(pmp_fmt_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME pmp_fmt_test COMMAND pmp_fmt_test)
+
+# Orchestration records, lane/review writers and recover.sh against temp git repos (#667)
+add_test(NAME orchestration_records_test COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../orchestration/tools/test_records.py)

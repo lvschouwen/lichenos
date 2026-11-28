@@ -21,7 +21,7 @@ HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
 
 def git(repo, *args):
-    r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True)
+    r = subprocess.run(["git", "--no-optional-locks", "-C", repo] + list(args), capture_output=True, text=True)
     return r.returncode, r.stdout.strip()
 
 
@@ -279,9 +279,13 @@ def report_bench(bench_dir, out, actions):
         out.append("lock: none")
     exe = shutil.which("lichen-bench")
     if exe:
-        r = subprocess.run([exe, "job", "list"], capture_output=True, text=True, timeout=20)
-        if r.returncode == 0:
-            out.append("jobs: " + (r.stdout.strip() or "(none)").replace("\n", "\n  "))
+        try:
+            r = subprocess.run([exe, "job", "list"], capture_output=True, text=True, timeout=20)
+        except (subprocess.TimeoutExpired, OSError):
+            r = None
+        if r is not None and r.returncode == 0:
+            lines = sorted(l for l in r.stdout.strip().splitlines() if l.strip())
+            out.append("jobs: " + ("\n  ".join(lines) or "(none)"))
             return
     out.append("jobs: not available (lichen-bench job list, #668)")
 

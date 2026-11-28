@@ -130,7 +130,43 @@ class LaneAndReviewTools(Base):
         self.assertIn("status=fixed:abcdef1 file=a.rs:1", text)
 
 
+class Hardening(Base):
+    ARGS = ["--sev", "low", "--file", "x", "--summary", "s", "--fix", "f"]
+
+    def test_path_traversal_is_refused(self):
+        for a in (["add", "../../evil", "r"], ["add", "9", "../../evil"], ["add", "9", "a/b"], ["add", "9", ".."]):
+            with self.assertRaises(AssertionError):
+                self.review(*a, *self.ARGS)
+        with self.assertRaises(AssertionError):
+            self.lane("../x", status="implementing")
+        self.assertEqual([n for n in os.listdir(self.root) if n.endswith(".md")], [])
+        rd = os.path.join(self.orch, "reviews")
+        self.assertEqual([n for n in os.listdir(rd) if n != ".lock"] if os.path.isdir(rd) else [], [])
+
+    def test_concurrent_adds_lose_nothing(self):
+        procs = [subprocess.Popen([sys.executable, os.path.join(HERE, "review.py"), "add", "9", "rev-9",
+                                   "--sev", "high", "--file", "x:%d" % i, "--summary", "s", "--fix", "f"],
+                                  env=dict(os.environ, **self.env)) for i in range(8)]
+        for p in procs:
+            self.assertEqual(p.wait(), 0)
+        r = o.parse_review(o.read(o.review_path(9, "rev-9", self.orch)))
+        self.assertEqual(sorted(f["id"] for f in r["findings"]), sorted("H%d" % i for i in range(1, 9)))
+
+    def test_resolve_reason_with_backslash(self):
+        self.review("add", "9", "rev-9", *self.ARGS)
+        self.review("resolve", "9", "L1", "wontfix", "keep \\1 as is")
+        self.assertIn("status=wontfix:keep-\\1-as-is", o.read(o.review_path(9, "rev-9", self.orch)))
+
+
 class Recover(Base):
+    def test_recover_does_not_touch_the_index(self):
+        wt = self.slot("wt-9", "feat/9-x")
+        os.utime(os.path.join(wt, "a.txt"), (1, 1))  # stat-dirty: a plain git status would rewrite the index
+        index = self.git("rev-parse", "--path-format=absolute", "--git-path", "index", cwd=wt)
+        before = os.stat(index).st_mtime_ns
+        self.recover()
+        self.assertEqual(os.stat(index).st_mtime_ns, before)
+
     def test_dirty_slot_is_preserved(self):
         wt = self.slot("wt-1", "feat/1-x")
         tip = self.commit("feat: x (#1)", "x.txt", cwd=wt)
@@ -254,7 +290,7 @@ class PublishReview(Base):
         self.review("add", "12", "rev-12", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f")
         path = o.review_path(12, "rev-12", self.orch)
         out = run(["bash", os.path.join(HERE, "publish-review.sh"), path], env=self.env)
-        self.assertEqual(out, "gh issue comment 12 --body-file %s" % path)
+        self.assertEqual(out, "gh issue comment 12 -R lvschouwen/lichenos-why2025-badge --body-file %s" % path)
 
 
 if __name__ == "__main__":

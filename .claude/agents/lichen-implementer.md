@@ -58,6 +58,6 @@ Commit locally with a conventional message referencing the issue (`feat(ui): ...
 ## v3 branches and records
 
 - On a v3 branch (based on origin/v3) the gate is `tools/gate/check.sh v3` or `./v3/check.sh`, not `firmware/build.sh`. v2 is paused.
-- Badge access only through the main checkout's `tools/v3-load-ram.sh`, and only when the brief says so.
+- Badge access only through the #614 carve-out: RAM-only, locked, no flash write, only the main checkout's `tools/v3-load-ram.sh` as one plain command, and only when the brief says so.
 - Keep your lane record current: `orchestration/tools/lane.py set <issue> owner=.. slot=.. branch=.. base=.. status=.. next=..`. Format: `orchestration/records.md`.
 - Commit a `wip(<scope>): ... (#n)` checkpoint whenever you have working progress, then `lane.py set <issue> checkpoint=<sha> status=wip-checkpoint next="<next step>"`. A wip commit is never merge-ready: squash or reword it and set `status=ready-for-review` at hand-back. A resumed agent starts from `recover.sh` and the lane's `checkpoint` and `next`.

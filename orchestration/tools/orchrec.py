@@ -3,6 +3,7 @@
 Stdlib only. Every write is tmp + rename under an advisory lock, so a session killed mid-write leaves
 the old file intact.
 """
+import contextlib
 import fcntl
 import os
 import re
@@ -39,11 +40,28 @@ def clean(value):
     return value.strip()
 
 
-def atomic_write(path, text):
-    d = os.path.dirname(path)
+_HELD = set()
+
+
+@contextlib.contextmanager
+def locked(d):
+    """Exclusive lock on the record dir; re-entrant in one process so load+save can share it."""
+    if d in _HELD:
+        yield
+        return
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, ".lock"), "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
+        _HELD.add(d)
+        try:
+            yield
+        finally:
+            _HELD.discard(d)
+
+
+def atomic_write(path, text):
+    d = os.path.dirname(path)
+    with locked(d):
         fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
         try:
             with os.fdopen(fd, "w") as f:
@@ -64,7 +82,20 @@ def read(path):
 
 # ---- lanes -------------------------------------------------------------------------------------
 
+def check_issue(issue):
+    if not re.fullmatch(r"[0-9]+", str(issue)):
+        die("bad issue %r (digits only)" % (issue,))
+    return str(issue)
+
+
+def check_reviewer(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(name)) or ".." in str(name):
+        die("bad reviewer name %r" % (name,))
+    return str(name)
+
+
 def lane_path(issue, base=None):
+    check_issue(issue)
     return os.path.join(base or state_dir(), "lanes", "%s.md" % issue)
 
 
@@ -89,6 +120,7 @@ def load_lane(path):
 # ---- reviews -----------------------------------------------------------------------------------
 
 def review_files(issue, base=None):
+    check_issue(issue)
     d = os.path.join(base or state_dir(), "reviews")
     if not os.path.isdir(d):
         return []
@@ -97,6 +129,8 @@ def review_files(issue, base=None):
 
 
 def review_path(issue, reviewer, base=None):
+    check_issue(issue)
+    check_reviewer(reviewer)
     return os.path.join(base or state_dir(), "reviews", "%s-%s.md" % (issue, reviewer))
 
 

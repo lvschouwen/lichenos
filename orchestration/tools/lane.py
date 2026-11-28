@@ -11,6 +11,12 @@ import orchrec as o  # noqa: E402
 
 def cmd_set(a):
     path = o.lane_path(a.issue)
+    with o.locked(os.path.dirname(path)):
+        _set_locked(a, path)
+    print(path)
+
+
+def _set_locked(a, path):
     rec = o.load_lane(path)
     rec.setdefault("issue", str(a.issue))
     for kv in a.pairs:
@@ -24,7 +30,6 @@ def cmd_set(a):
         o.die("status must be one of: " + " | ".join(o.LANE_STATUS))
     rec["updated"] = o.now_iso()
     o.atomic_write(path, o.render_lane(rec))
-    print(path)
 
 
 def cmd_show(a):

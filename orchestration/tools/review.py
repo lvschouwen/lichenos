@@ -102,7 +102,7 @@ def cmd_resolve(a):
     for i, l in enumerate(finds):
         f = o.parse_finding(l)
         if f and f["id"] == a.id:
-            finds[i] = re.sub(r"status=\S+", "status=" + token, l, count=1)
+            finds[i] = re.sub(r"status=\S+", lambda _m: "status=" + token, l, count=1)
             save(path, head, secs)
             return
     o.die("no finding " + a.id)
@@ -110,6 +110,14 @@ def cmd_resolve(a):
 
 def cmd_show(a):
     sys.stdout.write(o.read(target(a)))
+
+
+def locked_cmd(fn):
+    """Hold the record lock over the whole read-modify-write, not just the final rename."""
+    def run(a):
+        with o.locked(os.path.join(o.state_dir(), "reviews")):
+            return fn(a)
+    return run
 
 
 def main(argv=None):
@@ -124,25 +132,25 @@ def main(argv=None):
     s.add_argument("--fix", required=True)
     s.add_argument("--scenario")
     s.add_argument("--range")
-    s.set_defaults(fn=cmd_add)
+    s.set_defaults(fn=locked_cmd(cmd_add))
     s = sub.add_parser("coverage")
     s.add_argument("issue")
     s.add_argument("--reviewer")
     s.add_argument("--done")
     s.add_argument("--remaining")
-    s.set_defaults(fn=cmd_coverage)
+    s.set_defaults(fn=locked_cmd(cmd_coverage))
     s = sub.add_parser("verdict")
     s.add_argument("issue")
     s.add_argument("text", nargs="+")
     s.add_argument("--reviewer")
-    s.set_defaults(fn=cmd_verdict)
+    s.set_defaults(fn=locked_cmd(cmd_verdict))
     s = sub.add_parser("resolve")
     s.add_argument("issue")
     s.add_argument("id")
     s.add_argument("status")
     s.add_argument("detail", nargs="?")
     s.add_argument("--reviewer")
-    s.set_defaults(fn=cmd_resolve)
+    s.set_defaults(fn=locked_cmd(cmd_resolve))
     s = sub.add_parser("show")
     s.add_argument("issue")
     s.add_argument("--reviewer")
