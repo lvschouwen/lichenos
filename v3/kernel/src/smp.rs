@@ -373,10 +373,17 @@ impl Link {
     /// With core 0 sleeping on its doorbell, an empty queue clears the doorbell and looks again (`after_bell`), so the
     /// `wfi` that follows wakes for any message pushed after that look.
     pub fn try_recv(&mut self) -> Option<Msg> {
-        let exited = C1_EXIT.load(core::sync::atomic::Ordering::Acquire) != 0;
+        let mut exited = C1_EXIT.load(core::sync::atomic::Ordering::Acquire) != 0;
         let mut m = self.rx.pop();
         if m.is_none() && self.bell {
             m = self.after_bell();
+            // review-659-2e L6: an exit posted after the load above rang the doorbell that `after_bell` just cleared;
+            // read the flag again so it is acted on now, not at the next tick. Its last pop still follows the load
+            // (review-659 H1): an end report core 1 pushed before it posted the exit is taken first.
+            if m.is_none() && !exited && C1_EXIT.load(core::sync::atomic::Ordering::Acquire) != 0 {
+                exited = true;
+                m = self.rx.pop();
+            }
         }
         if m.is_none() && exited {
             self.check_alive();
