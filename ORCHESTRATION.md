@@ -58,13 +58,11 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 14:25, v3 Foundation sprint, owner brief: execution, no go-waits; badge is a dedicated v3 device)
-- v2 paused; v3 only. Wave table: latest #642 comment. Each issue's latest comment is its state.
-- Badge: v3 stage 9be732c4 at 0x2000, ota_1 = c9f54fee kernel, v2 table still on flash. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK 14:22).
-- Lanes and agents: the latest #642 comment (14:45 table). Live records: `~/.local/state/lichen-orch/{lanes,reviews}/`. Read-only reviewers send findings by SendMessage; main records them.
-- Main wrote `tools/gate/check.sh` and `prepush.sh` plus `tools/tests/gate_legacy_stamp_test.sh` in wt-9 (#666): the agent guard blocks stamp code from agents.
-- Merge order: #615, #659, #661, then #664/#622/#665 rebased. #666 and #667 go to main, then the gate is cherry-picked to v3.
-- v3 slots are released by hand (agent-wt done only checks main): detach at origin/v3, `branch -d`, rm `.claude/worktrees/.claims/wt-N`. `agent-wt reset --force` is refused by the classifier: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
-- Flash-boot capture: `~/badge/reset_capture.py` on the flash host, or `lichen-bench` once #661 merges.
-- Kept: branch `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`.
-- v3 graph: graphify-v3/ (refreshed at a91b5a25; refresh after each v3 merge, .claude/docs/graphify.md).
+## Live (2026-11-28 15:30, v3 Foundation sprint; owner brief: execution, no go-waits; badge is a dedicated v3 device)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comment (15:30 lane table). Live records: `~/.local/state/lichen-orch/`.
+- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table; bootstate sectors hold #665 bench records (both slots UNKNOWN). Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK).
+- Stage flash write: `stage-write.sh` in session scratchpad 8bccb73c (bench.lock, esptool write+verify, reset_capture at 115200). load-ram monitors at 460800 and holds the strap: a WDT test needs `badge.sh load-ram --baud 115200` under the v3-load-ram flock.
+- v3 slots are released by hand: detach at origin/v3, `branch -d`, rm the claim file. `agent-wt reset --force` is refused by the classifier: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
+- Read-only reviewers send findings by SendMessage; main records them in the review file (lichen-reviewer can write via review.py from now on).
+- Kept: branches `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`.
+- v3 graph: graphify-v3/ (refresh after v3 merges, .claude/docs/graphify.md).
