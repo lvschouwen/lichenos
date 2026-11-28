@@ -1,7 +1,8 @@
 //! The second HP core (#612 checkpoint 3): its start, the two mailbox queues, and the loop core 1 runs.
 //!
-//! Core 1 runs the same trap vector as core 0 with per-hart state (boot_esp32p4.S indexes k_ctx and the fault stack
-//! by mhartid, `_start1` gives it its own kernel and trap stacks, mtrap keeps one State per hart). Its tick is its own
+//! Core 1 runs the same trap vector as core 0 with per-hart state (a check build: boot_check_esp32p4.S indexes k_ctx
+//! and the fault stack by mhartid, `_start1` gives it its own stacks, mtrap keeps one State per hart; prod: both harts
+//! on task_trap_entry). Its tick is its own
 //! CLINT compare and CLIC line 7, both programmed through core 1's own view of those blocks.
 //!
 //! Console rule: the console ring is a single-context `Global` that only core 0 uses. Core 1 always writes straight
@@ -65,6 +66,10 @@ pub const OP_PROCS: u32 = 9;
 /// Core 1 -> core 0 (#619): process a[0] on core 1 made syscall a[1]; for WRITE a[2] is the length of the bytes in
 /// that process's bounce buffer (`forward`). Reply (on TO_C1) a = [process, result as isize, 0, 0, 0, 0].
 pub const OP_SYS: u32 = 10;
+/// Core 1 -> core 0, prod only (#659, review H1): a process on core 1 ended; a = `lichen_kcore::sched::end_encode`.
+/// Core 0 prints it and sends no reply.
+#[cfg(not(feature = "check"))]
+pub const OP_END: u32 = 11;
 /// Set on every reply.
 pub const REPLY: u32 = 0x8000_0000;
 
@@ -151,6 +156,21 @@ pub fn post_exit(code: u32) {
     C1_EXIT.store(code.saturating_add(1), core::sync::atomic::Ordering::Release);
 }
 
+/// Set by core 0's `exit` in prod: core 1 stops its processes too (`prod::ProdSup::poll`), so nothing keeps running
+/// against a console nobody serves.
+#[cfg(not(feature = "check"))]
+static C0_STOPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(feature = "check"))]
+pub fn post_stop() {
+    C0_STOPPED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(not(feature = "check"))]
+pub fn core0_stopped() -> bool {
+    C0_STOPPED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Core 0's ends of the two queues.
 pub struct Link {
     tx: Producer<'static, Msg, QLEN>,
@@ -193,19 +213,21 @@ impl Link {
     /// The next message from core 1, or None at `deadline`. Ends the run if core 1 has exited.
     pub fn recv(&mut self, deadline: u64) -> Option<Msg> {
         loop {
-            if let Some(m) = self.rx.pop() {
+            if let Some(m) = self.try_recv() {
                 return Some(m);
             }
-            self.check_alive();
             if hw::clint::mtime() >= deadline {
                 return None;
             }
         }
     }
-    /// Non-blocking. Ends the run if core 1 has exited.
+    /// Non-blocking. Ends the run if core 1 has exited, but only once its queue is empty: the exit flag is read
+    /// before the pop, and core 1 posts it after its last push, so whatever it sent before it stopped (prod's end
+    /// reports) is taken first (review-659 H1).
     pub fn try_recv(&mut self) -> Option<Msg> {
+        let exited = C1_EXIT.load(core::sync::atomic::Ordering::Acquire) != 0;
         let m = self.rx.pop();
-        if m.is_none() {
+        if m.is_none() && exited {
             self.check_alive();
         }
         m
@@ -285,14 +307,21 @@ impl Link {
                 "core 1 exited with code {} (its dump is above)",
                 c - 1
             );
-            #[cfg(not(feature = "check"))]
-            kprintln!("kernel: core 1 stopped with code {} (its dump is above)", c - 1);
+            // A check run ends fatal whatever core 1's code was (END has no code); prod stops with core 1's own code
+            // (review-659 L1: it printed c - 1, then stopped with c).
+            #[cfg(feature = "check")]
             platform::exit(c);
+            #[cfg(not(feature = "check"))]
+            {
+                kprintln!("kernel: core 1 stopped with code {}", c - 1);
+                platform::exit(c - 1);
+            }
         }
     }
 }
 
-/// Hart 1's Rust entry, from `_start1` (own stack, mtvec = trap_entry, mscratch = its trap stack top).
+/// Hart 1's Rust entry, from `_start1` (own stack; a check build: mtvec = trap_entry, mscratch = its trap stack top;
+/// prod: mtvec = task_trap_entry, mscratch = 0).
 #[no_mangle]
 extern "C" fn kmain1() -> ! {
     let mtvec = hw::trap::mtvec();

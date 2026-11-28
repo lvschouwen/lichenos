@@ -76,16 +76,18 @@ if grep -q 'feature "bench-experiments"' <<<"$tree"; then
 fi
 
 step "prod contains no check code (#659)"
-# The check-only markers: the harness canary, the bring-up's U entry and fault target, the U stub page, and the
-# bench protocol's BEGIN rows. The check image must have every one (the guard's self-test); prod none.
+# The check-only markers: the harness canary, the bring-up's U entry and fault target, the U stub page, the bring-up
+# trap vector with its U return and context (review-659 M3: prod has one vector, task_trap_entry), task_leave (prod's
+# processes never hand the hart back), and the bench protocol's BEGIN rows. The check image must have every one (the
+# guard's self-test); prod none.
 NM="$SYSROOT_BIN/llvm-nm"
 check_only() { # elf bin: prints the markers found
-  "$NM" "$1" | awk '$3 == "KCANARY" || $3 == "run_user" || $3 == "planted_fault" || $3 == "u_echo" { print $3 }'
+  "$NM" "$1" | awk '$3 ~ /^(KCANARY|run_user|planted_fault|u_echo|trap_entry|to_kernel|k_ctx|task_leave)$/ { print $3 }'
   if grep -aq 'BEGIN ' "$2"; then echo 'BEGIN string'; fi
 }
 found=$(check_only target/lichen/esp32p4/kernel-check.elf target/lichen/esp32p4/kernel-check.bin | wc -l)
-if [ "$found" -ne 5 ]; then
-  echo "guard self-test failed: the check image shows $found of 5 check-only markers" >&2
+if [ "$found" -ne 9 ]; then
+  echo "guard self-test failed: the check image shows $found of 9 check-only markers" >&2
   exit 1
 fi
 leak=$(check_only target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.bin)
@@ -93,11 +95,15 @@ if [ -n "$leak" ]; then
   echo "prod image contains check-only code: $leak" >&2
   exit 1
 fi
-echo "prod: no check-only marker (the check image has all 5)"
+echo "prod: no check-only marker (the check image has all 9)"
 
 step "image check (RAM-only, inside the limits), both profiles"
+# prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
+PROD_LOAD_LIMIT=153600
 for k in kernel kernel-check; do
-  python3 -I tools/check_image.py target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
+  limit=()
+  if [ $k = kernel ]; then limit=(--load-limit $PROD_LOAD_LIMIT); fi
+  python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
 done
@@ -125,6 +131,7 @@ done
 for k in kernel kernel-check; do
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x2ABD0 = 175056, #658)"
 done
+echo "prod load gate: $PROD_LOAD_LIMIT bytes (#659, checked in the image check)"
 
 step "licences (MIT or Apache-2.0 only)"
 python3 -I tools/check_licences.py

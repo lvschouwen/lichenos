@@ -81,9 +81,16 @@ mod tests;
 
 #[cfg(feature = "qemu-virt")]
 core::arch::global_asm!(include_str!("boot.S"));
-core::arch::global_asm!(include_str!("trap.S"));
-#[cfg(feature = "esp32p4")]
-core::arch::global_asm!(include_str!("boot_esp32p4.S"));
+// LICHEN_CHECK selects the profile's parts of the shared asm (#659): prod links one trap vector (task_trap_entry) and
+// no task_leave; the bring-up vector and its U entry are boot_check_esp32p4.S's.
+#[cfg(feature = "check")]
+core::arch::global_asm!(".equ LICHEN_CHECK, 1", include_str!("trap.S"));
+#[cfg(not(feature = "check"))]
+core::arch::global_asm!(".equ LICHEN_CHECK, 0", include_str!("trap.S"));
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+core::arch::global_asm!(".equ LICHEN_CHECK, 1", include_str!("boot_esp32p4.S"));
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+core::arch::global_asm!(".equ LICHEN_CHECK, 0", include_str!("boot_esp32p4.S"));
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 core::arch::global_asm!(include_str!("boot_check_esp32p4.S"));
 

@@ -31,6 +31,23 @@ pub mod err {
     pub const ENOSYS: isize = -38;
 }
 
+/// The test app `rogue`'s modes (its a0), shared by the app and the kernels that start it (review-659 L4): a drift
+/// here would silently change what a stage or prod runs. Not part of the app ABI proper.
+pub mod rogue {
+    /// Store to the other app's memory (a1): must fault; the kernel ends only this process.
+    pub const CRASH: usize = 0;
+    /// Spin for ever (never faults; only the cycle budget ends it).
+    pub const SPIN: usize = 1;
+    /// Exit with `EXIT_CODE` at once.
+    pub const EXIT: usize = 2;
+    pub const EXIT_CODE: isize = 77;
+    /// A flood of full-size WRITEs for ever (#619).
+    pub const WRITE_LOOP: usize = 3;
+    /// `PINGS` one-byte WRITEs, a newline, then exit 0.
+    pub const PING: usize = 4;
+    pub const PINGS: u32 = 100;
+}
+
 /// Longest WRITE the kernel accepts in one call.
 pub const WRITE_MAX: usize = 256;
 

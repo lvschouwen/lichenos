@@ -64,6 +64,23 @@ pub fn check_return(k: &sched::Kernel, next: *const Context) {
 #[no_mangle]
 extern "C" fn kernel_fault() -> ! {
     platform::enter_fatal();
-    kprintln!("KERNEL FAULT mcause={:#x} mepc={:#x} mtval={:#x}", csr::mcause(), csr::mepc(), csr::mtval());
+    // The tick off first: should the dump fault again, task_kernel_trap's wfi loop then parks instead of spinning on a
+    // pending level (review-659 H2).
+    #[cfg(feature = "esp32p4")]
+    platform::timer_stop();
+    kprintln!(
+        "KERNEL FAULT core {} mcause={:#x} mepc={:#x} mtval={:#x}",
+        hart(),
+        csr::mcause(),
+        csr::mepc(),
+        csr::mtval()
+    );
     platform::exit(3)
+}
+
+fn hart() -> usize {
+    #[cfg(feature = "esp32p4")]
+    return crate::smp::hartid();
+    #[cfg(not(feature = "esp32p4"))]
+    0
 }

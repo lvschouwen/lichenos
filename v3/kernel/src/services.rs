@@ -136,6 +136,16 @@ pub fn settle() {
     }
 }
 
+/// End any open app line, so the kernel line core 0 prints next starts a line of its own (prod's end reports).
+#[cfg(not(feature = "check"))]
+pub fn close_lines() {
+    // SAFETY: core 0's service loop; the only reference for this call.
+    let s = unsafe { svc() };
+    if s.lines.close() {
+        kprint!("\n");
+    }
+}
+
 #[cfg(feature = "check")]
 pub fn take_stats() -> Stats {
     // SAFETY: core 0 between stages; the only reference for this call.

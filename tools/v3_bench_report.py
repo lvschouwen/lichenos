@@ -2,6 +2,7 @@
 """Summarise a v3 bench log (the UART output of a load-ram run) into a table and a verdict (#611).
 
     v3_bench_report.py <log> [--require ID ...] [--no-default-require]
+    v3_bench_report.py --prod <log>
 
 The log is the protocol of v3/kcore/src/check.rs: a banner `lichen-v3 <build id> platform <p> ...`, lines
 `CHECK <id> <PASS|FAIL|INFO> <detail>`, `BEGIN <id>` before risky steps, and a last line `END <reason>`. ROM and esptool
@@ -10,6 +11,10 @@ noise, CRLF and ANSI escapes are ignored. Exit codes (stable, for wrappers):
   1  anything else: no END (a hang or crash: the last BEGIN is named), END not ok, a FAIL, a missing required id
   2  the log is unreadable or usage is wrong
 Default required ids: boot.hart image.layout c6.strap c6.en l2.cache l2.fit.
+
+--prod judges a run of the persistent kernel (#659, `--follow`): no CHECK rows and no END, it runs until the host
+resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` is seen, the rogue ends with `exit 0`, the
+worker prints at least PROD_MIN_AFTER lines after that end and never ends, and no stop, fault or panic line appears.
 """
 import re
 import sys
@@ -21,6 +26,12 @@ BANNER = re.compile(r"lichen-v3 (\S+) platform (\S+)")
 CHECK = re.compile(r"^CHECK (\S+) (PASS|FAIL|INFO)(?: (.*))?$")
 BEGIN = re.compile(r"^BEGIN (\S+)")
 END = re.compile(r"^END(?: (.*))?$")
+PROD_BANNER = re.compile(r"lichen-v3 (\S+) platform (\S+) abi \S+ prod$")
+READY = re.compile(r"^kernel ready: (\d+) apps")
+APP_END = re.compile(r"^kernel: app (\S+) ended: (.*) at tick (\d+)$")
+APP_LINE = re.compile(r"^\[c1 (\S+)\] ")
+FATAL = re.compile(r"KERNEL (STOP|FAULT|PANIC)|NESTED FAULT|^core1: exit|^kernel: core 1 stopped|^kernel: app .* refused")
+PROD_MIN_AFTER = 2
 
 
 @dataclass
@@ -71,6 +82,63 @@ def verdict(r: Report, required: list) -> list:
     return problems
 
 
+@dataclass
+class ProdReport:
+    build_id: str = ""
+    ready: "int | None" = None
+    ends: list = field(default_factory=list)  # (app, how, line number)
+    lines: list = field(default_factory=list)  # (app, line number)
+    fatal: list = field(default_factory=list)
+
+
+def parse_prod(text: str) -> ProdReport:
+    r = ProdReport()
+    for n, raw in enumerate(text.replace("\r", "\n").split("\n")):
+        line = ANSI.sub("", raw).strip()
+        if m := PROD_BANNER.search(line):
+            r.build_id = m.group(1)
+        elif m := READY.match(line):
+            r.ready = int(m.group(1))
+        elif m := APP_END.match(line):
+            r.ends.append((m.group(1), m.group(2), n))
+        elif m := APP_LINE.match(line):
+            r.lines.append((m.group(1), n))
+        if FATAL.search(line):
+            r.fatal.append(line)
+    return r
+
+
+def verdict_prod(r: ProdReport) -> list:
+    """Problems of a prod run, empty when it is clean: the worker runs for good, the rogue pings and exits 0."""
+    problems = []
+    if not r.build_id:
+        problems.append("no prod banner")
+    if r.ready is None:
+        problems.append("no 'kernel ready'")
+    problems.extend(f"stop line: {f}" for f in r.fatal)
+    rogue = [e for e in r.ends if e[0] == "rogue"]
+    if not rogue:
+        problems.append("rogue never ended")
+    elif rogue[0][1] != "exit 0":
+        problems.append(f"rogue ended: {rogue[0][1]}")
+    problems.extend(f"worker ended: {how}" for app, how, _ in r.ends if app == "worker")
+    after = rogue[0][2] if rogue else -1
+    alive = sum(1 for app, n in r.lines if app == "worker" and n > after)
+    if alive < PROD_MIN_AFTER:
+        problems.append(f"worker printed {alive} lines after the rogue's end (want {PROD_MIN_AFTER})")
+    return problems
+
+
+def render_prod(r: ProdReport, problems: list) -> str:
+    out = [f"build {r.build_id or '?'}  prod  apps {r.ready if r.ready is not None else '?'}"]
+    out.extend(f"  end {app}: {how}" for app, how, _ in r.ends)
+    for app in sorted({a for a, _ in r.lines}):
+        out.append(f"  lines {app}: {sum(1 for a, _ in r.lines if a == app)}")
+    out.append("RESULT: " + ("PASS" if not problems else "FAIL"))
+    out.extend(f"  - {p}" for p in problems)
+    return "\n".join(out)
+
+
 def render(r: Report, problems: list) -> str:
     out = [f"build {r.build_id or '?'}  platform {r.platform or '?'}  END {r.end if r.end is not None else '(none)'}"]
     width = max([len(c[0]) for c in r.checks] + [2])
@@ -83,12 +151,15 @@ def render(r: Report, problems: list) -> str:
 
 def main(argv: list) -> int:
     args = argv[1:]
-    required, use_default, path = [], True, None
+    required, use_default, path, prod = [], True, None, False
     i = 0
     while i < len(args):
         if args[i] == "--require" and i + 1 < len(args):
             required.append(args[i + 1])
             i += 2
+        elif args[i] == "--prod":
+            prod = True
+            i += 1
         elif args[i] == "--no-default-require":
             use_default = False
             i += 1
@@ -106,6 +177,11 @@ def main(argv: list) -> int:
     except OSError as e:
         print(f"v3_bench_report: {e}", file=sys.stderr)
         return 2
+    if prod:
+        pr = parse_prod(text)
+        problems = verdict_prod(pr)
+        print(render_prod(pr, problems))
+        return 1 if problems else 0
     r = parse(text)
     problems = verdict(r, (DEFAULT_REQUIRED if use_default else []) + required)
     print(render(r, problems))

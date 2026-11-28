@@ -16,16 +16,8 @@ static ROGUE_SLOT0: &[u8] = include_bytes!(env!("LICHEN_APP_ROGUE0"));
 /// The worker is process 0 (slot 0), the rogue process 1 (slot 1); idle is `procs::IDLE`.
 pub const WORKER_SLOT: usize = 0;
 pub const ROGUE_SLOT: usize = 1;
-/// apps/rogue's modes (its a0).
-pub const CRASH: usize = 0;
-pub const SPIN: usize = 1;
-pub const EXIT: usize = 2;
-pub const WRITE_LOOP: usize = 3;
-pub const PING: usize = 4;
-/// apps/rogue's PING mode: this many one-byte WRITEs, then a newline.
-pub const PINGS: u32 = 100;
-/// The exit code of rogue's EXIT mode.
-pub const ROGUE_EXIT_CODE: isize = 77;
+/// apps/rogue's modes (its a0), PING's count of one-byte WRITEs and EXIT's code: one definition in lichen_abi.
+pub use lichen_abi::rogue::{CRASH, EXIT, EXIT_CODE as ROGUE_EXIT_CODE, PING, PINGS, SPIN, WRITE_LOOP};
 /// Where in the worker's data the crashing rogue stores: inside its canary block, so a store that got through would
 /// also end the worker.
 pub const TARGET_OFFSET: usize = 64;

@@ -6,12 +6,15 @@
 //! 4. the scheduler: core 1 starts, core 0 loads the apps into core 1's table and hands it over (OP_PROCS); core 1 runs
 //!    them under its 1 ms tick for good, core 0 serves their forwarded syscalls and sleeps in `wfi` between requests.
 //!
-//! Nothing here writes flash. A fault on the boot vector (`m_trap`), a nested trap or a kernel stop logs what it can
-//! and parks; a crash record and a bounded reset come with #615's boot contract.
+//! One trap vector (task_trap_entry, trap.S) on both harts from their first instruction: with mscratch 0 a trap in
+//! kernel code is `kernel_fault`. Each app's end is printed by core 0 (OP_END from core 1); once no app is left core 1
+//! stops, and core 0 after it. Nothing here writes flash. A fault or a kernel stop logs what it can and parks with the
+//! tick off; a crash record and a bounded reset come with #615's boot contract.
 use crate::platform::{self, hw};
-use crate::sched::{self, Kernel, State, Supervise};
+use crate::sched::{self, Kernel, State, Supervise, MAX_PROCS};
 use crate::smp::{self, Link, Msg, REPLY};
 use crate::{csr, kprintln, loader, trap};
+use lichen_kcore::sched::{end_decode, end_encode, EndLine};
 
 pub const BUILD_ID: &str = env!("LICHEN_BUILD_ID");
 
@@ -26,12 +29,14 @@ const UP_MS: u64 = 2000;
 /// rogue in its PING mode makes 100 forwarded one-byte WRITEs and a newline, then exits 0 and is reclaimed.
 static WORKER: &[u8] = include_bytes!(env!("LICHEN_APP_WORKER"));
 static ROGUE: &[u8] = include_bytes!(env!("LICHEN_APP_ROGUE"));
-/// apps/rogue's a0 for PING.
-const ROGUE_PING: usize = 4;
 /// apps/worker's a0: a forwarded WRITE every this many rounds, so each app shows on the console that it is alive.
 /// 1 << 22 printed one line per app about every 28 s at CPU 360 with two apps running (bench, 980d5990): this is
 /// about one every 3.5 s.
 const PING_EVERY: usize = 1 << 19;
+/// The apps by process index (name, image, a0): core 0 loads them and names them in their end lines.
+static APPS: [(&str, &[u8], usize); 2] = [("worker", WORKER, PING_EVERY), ("rogue", ROGUE, lichen_abi::rogue::PING)];
+/// How long core 1 tries to hand its last end reports to core 0 before it stops anyway.
+const REPORT_MS: u64 = 100;
 
 /// kmain's prod path: boot, start the apps, then serve them for good.
 pub fn run(hart: usize, boot_info: *const u8) -> ! {
@@ -147,15 +152,14 @@ fn load_apps() -> usize {
     let k = unsafe { sched::of(1) };
     // An ended app gives its memory and view back at once.
     k.reclaim = true;
-    let apps: [(&'static str, &[u8], usize); 2] = [("worker", WORKER, PING_EVERY), ("rogue", ROGUE, ROGUE_PING)];
-    for (i, (name, img, a0)) in apps.iter().enumerate() {
+    for (i, (name, img, a0)) in APPS.iter().enumerate() {
         if let Err(e) = loader::load(k, i, name, img, app_region(i), [*a0, 0, 0, 0], None) {
             kprintln!("kernel: app {name} refused: {e:?}");
             stop("an app image was refused", 2);
         }
     }
     k.current = 0;
-    apps.len()
+    APPS.len()
 }
 
 /// Core 0 for good: answer core 1's requests (`services`), and sleep in `wfi` between them. Core 0's own tick wakes
@@ -165,7 +169,9 @@ fn serve(l: &mut Link) -> ! {
     platform::timer_init();
     loop {
         while let Some(m) = l.try_recv() {
-            if m.op & REPLY == 0 {
+            if m.op == smp::OP_END {
+                report_end(m);
+            } else if m.op & REPLY == 0 {
                 crate::services::request(l, m);
             } else {
                 l.drop_stale();
@@ -176,6 +182,17 @@ fn serve(l: &mut Link) -> ! {
         hw::trap::wfi();
         platform::timer_rearm();
     }
+}
+
+/// Core 1's OP_END: print the app's end on a line of its own.
+fn report_end(m: Msg) {
+    let Some((i, end, ticks)) = end_decode(m.a) else {
+        kprintln!("kernel: core 1 reported an end it does not encode ({:#x})", m.a[1]);
+        return;
+    };
+    let name = APPS.get(i).map_or("?", |a| a.0);
+    crate::services::close_lines();
+    kprintln!("kernel: {}", EndLine { name, end, ticks });
 }
 
 /// Core 1 on OP_PROCS: run the table core 0 loaded, for good. Its trap path from here on is the task vector
@@ -221,50 +238,80 @@ impl Supervise for ProdSup {
     fn poll(k: &mut Kernel) {
         // Replies to forwarded calls wake their callers; they run at their next turn.
         crate::forward::drain(k);
+        report_ends(k);
+        if smp::core0_stopped() {
+            // Nobody serves the console or the calls any more: stop here too rather than run blind.
+            stop("core 0 stopped", 5);
+        }
     }
-    /// Every app is blocked on a forwarded call or ended: core 1 sleeps in `wfi` inside the trap (MIE is clear, the
-    /// pending tick line wakes it), counts the ticks and takes the replies until an app is Ready.
+    /// Every app is blocked on a forwarded call or ended. With one still alive, core 1 sleeps in `wfi` inside the
+    /// trap (MIE is clear, the pending tick line wakes it), counts the ticks and takes the replies until an app is
+    /// Ready. With none left it stops (`all_ended`).
     fn nothing_runnable(k: &mut Kernel) {
+        if !k.procs.iter().any(|p| p.state.alive()) {
+            all_ended(k);
+        }
         let line = lichen_kcore::trap::IRQ_MTIMER as usize;
+        // The wait is idle time, not the kernel's (review-659 L3): the kernel's span ends here and starts again after
+        // it; each wfi is metered on its own (at most one tick), so no span gets near the u32 wrap of mcycle's low word.
+        k.kernel_time.charge(csr::mcycle() as u32);
         while !k.procs.iter().any(|p| p.state == State::Ready) {
+            k.idle_time.resume(csr::mcycle() as u32);
             hw::trap::wfi();
+            k.idle_time.charge(csr::mcycle() as u32);
+            k.idle_wakeups = k.idle_wakeups.wrapping_add(1);
             if hw::clic::line(line)[0] & 1 != 0 {
                 platform::timer_rearm();
                 k.ticks += 1;
             }
             crate::forward::drain(k);
+            report_ends(k);
+            if smp::core0_stopped() {
+                // A blocked caller's reply will never come: stop here, as `poll` does.
+                stop("core 0 stopped", 5);
+            }
+        }
+        k.kernel_time.resume(csr::mcycle() as u32);
+    }
+    /// Only core 1 runs processes in prod, and its console is core 0's service. A process on core 0 (phase 2) would
+    /// forward to itself and wait for good (review-659 L5).
+    fn forwards(_k: &Kernel) -> bool {
+        smp::hartid() == 1
+    }
+}
+
+/// Hand core 0 an OP_END for every process that ended since the last call; one the full mailbox refused is tried again
+/// at the next trap. True once every ended process is reported. Core 1's trap path only.
+fn report_ends(k: &mut Kernel) -> bool {
+    let mut all = true;
+    for i in 0..MAX_PROCS {
+        let p = &mut k.procs[i];
+        if p.state != State::Ended || p.end_reported {
+            continue;
+        }
+        let Some(end) = p.end else { continue };
+        let m = Msg { op: smp::OP_END, seq: 0, a: end_encode(i, end, p.ended_tick) };
+        // SAFETY: core 1's trap path; the mailbox loop holds no borrow meanwhile (prod never returns to it).
+        if unsafe { smp::c1() }.tx.push(m).is_ok() {
+            p.end_reported = true;
+        } else {
+            all = false;
         }
     }
-    /// Only core 1 runs processes in prod, and its console is core 0's service.
-    fn forwards(_k: &Kernel) -> bool {
-        true
+    all
+}
+
+/// No app is left: report the last ends, then stop core 1 with code 0. Core 1 prints nothing itself (its raw output
+/// would run into core 0's end lines): core 0 takes the reports first (`Link::try_recv`), then logs the stop and
+/// parks too. The tick goes off first, so neither hart spins.
+fn all_ended(k: &mut Kernel) -> ! {
+    let deadline = after_ms(REPORT_MS);
+    while !report_ends(k) && hw::clint::mtime() < deadline {
+        core::hint::spin_loop();
     }
-}
-
-/// The boot trap vector (boot_esp32p4.S `trap_entry`) until a hart switches to the task vector. prod never sets MIE
-/// there, so whatever arrives is an exception in kernel code: log it and stop.
-#[no_mangle]
-extern "C" fn m_trap(_frame: *mut u8) -> usize {
-    platform::enter_fatal();
-    fault_line("KERNEL FAULT");
-    platform::exit(3)
-}
-
-/// A trap while the boot vector handled one (mscratch was 0).
-#[no_mangle]
-extern "C" fn nested_fault() -> ! {
-    platform::enter_fatal();
-    fault_line("NESTED FAULT");
-    platform::exit(4)
-}
-
-/// The panic record's fields (#659: cause, epc, tval, core); the record itself comes with #615.
-fn fault_line(tag: &str) {
-    kprintln!(
-        "{tag} core {} mcause={:#010x} mepc={:#010x} mtval={:#010x}",
-        smp::hartid(),
-        hw::trap::mcause(),
-        hw::trap::mepc(),
-        hw::trap::mtval()
-    );
+    platform::timer_stop();
+    smp::post_exit(0);
+    loop {
+        hw::trap::wfi();
+    }
 }

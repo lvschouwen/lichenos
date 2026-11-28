@@ -2,8 +2,9 @@
 # = x0..x31 at 4*i, pc at 128, the mcycle of the trap entry at 132 (see trap.rs). Invariant: while a process runs,
 # mscratch holds its Context; while the kernel runs, mscratch is 0. A trap taken in the kernel therefore finds 0 after
 # the swap and goes to task_kernel_trap, never through a process's context. On the P4 this is a second vector next to
-# boot_esp32p4.S's trap_entry (hence the names): core 0's harness installs it for good once the bring-up rows are done;
-# core 1 installs it for the process stage and puts trap_entry back after task_leave (#617). mcause is never written
+# boot_check_esp32p4.S's trap_entry in a check build (hence the names): core 0's harness installs it for good once the
+# bring-up rows are done; core 1 installs it for the process stage and puts trap_entry back after task_leave (#617).
+# prod (#659) has this vector only, on both harts from their first instruction (boot_esp32p4.S). mcause is never written
 # (CLIC aliases mpp/mpie/mpil there).
 .section .text.trap, "ax"
 .balign 256
@@ -119,6 +120,8 @@ task_restore:
     lw x10, 40(x10)
     mret
 
+.if LICHEN_CHECK
+# Check builds only (#659: prod's processes never hand the hart back, so prod links no way out of task_run).
 # task_leave(v) -> !: from trap context (mscratch is 0), return v from this hart's task_run. The trap frames below the
 # saved sp are dropped; the caller restores mtvec and mscratch for whatever runs next. a0 = v passes through.
 .global task_leave
@@ -154,6 +157,7 @@ task_leave:
     li t0, 0x80
     csrc mstatus, t0
     mret
+.endif
 
 # A trap in the kernel: the swap above left a0 = 0 and the kernel's a0 in mscratch. Swap back, so mscratch is 0 again
 # while the kernel runs (any further trap also lands here), and report on a stack of its own, not over the frames of

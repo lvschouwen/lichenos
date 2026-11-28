@@ -5,21 +5,14 @@
 
 use lichen_abi as abi;
 
-/// a0: store to the other app's memory (must fault; the kernel ends only this process).
-const CRASH: usize = 0;
-/// a0: spin for ever (never faults; only the cycle budget ends it).
-const SPIN: usize = 1;
-/// a0: exit with `EXIT_CODE` at once. Its image replaces another app's in the same slot (the ICache case): the code
-/// that runs is this one only if the instruction fetch sees the new bytes.
-const EXIT: usize = 2;
-const EXIT_CODE: isize = 77;
-/// a0: a flood of full-size WRITEs for ever (#619). Each one is forwarded to core 0's console and blocks this process
-/// until core 0 answers; the worker must keep running meanwhile. Exit 5: WRITE was refused (EPERM, not forwarded);
-/// exit 6: a WRITE came back with less than it wrote.
-const WRITE_LOOP: usize = 3;
-/// a0: PINGS one-byte WRITEs, each checked (exit 6 if short), a newline, then exit 0: the round-trip latency run.
-const PING: usize = 4;
-const PINGS: u32 = 100;
+// a0, the mode (lichen_abi::rogue, shared with the kernel): CRASH stores to the other app's memory (must fault; the
+// kernel ends only this process); SPIN spins for ever (only the cycle budget ends it); EXIT exits with EXIT_CODE at
+// once (its image replaces another app's in the same slot, the ICache case: the code that runs is this one only if
+// the instruction fetch sees the new bytes); WRITE_LOOP floods full-size WRITEs for ever (#619: each is forwarded to
+// core 0's console and blocks this process until core 0 answers; exit 5: WRITE was refused, EPERM, not forwarded;
+// exit 6: a WRITE came back with less than it wrote); PING makes PINGS one-byte WRITEs, each checked (exit 6 if
+// short), a newline, then exits 0 (the round-trip latency run).
+use abi::rogue::{CRASH, EXIT, EXIT_CODE, PING, PINGS, SPIN, WRITE_LOOP};
 
 /// WRITEs that came back complete, the first word of the data region (`.data.first`, apps/app.ld.in): core 0 reads it
 /// after the stage.

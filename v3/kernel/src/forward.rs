@@ -14,7 +14,8 @@
 //!   metered and its cycle budget still ends it.
 //! - Core 0 holds a WRITE while its console is short of room (`services`): the caller stays blocked, so the flood
 //!   goes at the UART's rate (about 66 bytes per ms on the #619 bench) and never pushes the kernel's rows out of the log ring.
-//! - Latency: when no other process can run, core 1 waits for the reply inside the trap for up to FAST_WAIT_US
+//! - Latency (check builds; prod has no doorbell yet and does not wait, see `write`): when no other process can run,
+//!   core 1 waits for the reply inside the trap for up to FAST_WAIT_US
 //!   (`fast` in the counts) instead of switching to idle, which would leave the reply until the next tick. The wait
 //!   is billed to the caller whether the reply came or not.
 //! - A process that ends with a call in flight leaves its slot lent (`Calls::cancel`): core 0 may still read its
@@ -29,7 +30,7 @@ use crate::{csr, timebase};
 use lichen_abi::{err, sys, WRITE_MAX};
 use lichen_kcore::account::bill_service;
 
-/// How long core 1 waits in the trap for a reply when nothing else can run: a few round trips (the #619 bench measured
+/// How long core 1 waits in the trap for a reply when nothing else can run (check builds only, see `write`): a few round trips (the #619 bench measured
 /// a forwarded WRITE at 30.7 us median, 32.7 us p95 at 40 MHz), so a reply core 0 holds back does not keep the trap
 /// (and core 1's tick) waiting; that call is answered at a later trap instead. The spin is billed to the caller.
 const FAST_WAIT_US: u64 = 50;
@@ -106,7 +107,10 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
     p.call_entry = p.ctx.entry_cycle as u32;
     p.call_woken = false;
     bill_service(&mut p.meter, &mut k.kernel_time, csr::mcycle() as u32);
-    if others_ready(k, cur) {
+    // prod (#659, review M2): no wait. Core 0 polls its mailbox once per tick there (no cross-core doorbell yet), so
+    // a reply cannot come within FAST_WAIT_US and the spin would only burn core 1; the caller blocks and core 1 waits
+    // in `nothing_runnable`'s wfi. An IPI from core 0 brings the fast path back (phase 2).
+    if others_ready(k, cur) || !cfg!(feature = "check") {
         return true;
     }
     let deadline = hw::clint::mtime() + timebase::us_to_ticks(FAST_WAIT_US);

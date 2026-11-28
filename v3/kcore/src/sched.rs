@@ -18,9 +18,90 @@ pub fn past_deadline(now: u64, deadline: Option<u64>) -> bool {
     deadline.is_some_and(|d| now >= d)
 }
 
+/// How a process ended (#617).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum End {
+    Exit(isize),
+    Fault { cause: usize, tval: usize, pc: usize },
+    Budget,
+}
+
+const END_EXIT: u32 = 0;
+const END_FAULT: u32 = 1;
+const END_BUDGET: u32 = 2;
+
+/// A process end as core 1 reports it to core 0 (#659, OP_END): a = [process, kind, v0, v1, v2, the hart's tick count
+/// at the end (low word)]. Exit: v0 = the code; Fault: v0..v2 = cause, tval, pc. The ESP32-P4 is 32-bit, so nothing is
+/// cut there; on a 64-bit host the low words travel.
+pub fn end_encode(proc: usize, end: End, ticks: u64) -> [u32; 6] {
+    let (kind, v) = match end {
+        End::Exit(c) => (END_EXIT, [c as u32, 0, 0]),
+        End::Fault { cause, tval, pc } => (END_FAULT, [cause as u32, tval as u32, pc as u32]),
+        End::Budget => (END_BUDGET, [0; 3]),
+    };
+    [proc as u32, kind, v[0], v[1], v[2], ticks as u32]
+}
+
+/// The inverse of `end_encode`: (process, end, ticks), or None for a kind it does not know.
+pub fn end_decode(a: [u32; 6]) -> Option<(usize, End, u32)> {
+    let end = match a[1] {
+        END_EXIT => End::Exit(a[2] as i32 as isize),
+        END_FAULT => End::Fault { cause: a[2] as usize, tval: a[3] as usize, pc: a[4] as usize },
+        END_BUDGET => End::Budget,
+        _ => return None,
+    };
+    Some((a[0] as usize, end, a[5]))
+}
+
+/// The console line for a process end (prod, #659): `app <name> ended: <how> at tick <n>`. The bench judge
+/// (tools/v3_bench_report.py --prod) reads it.
+pub struct EndLine<'a> {
+    pub name: &'a str,
+    pub end: End,
+    pub ticks: u32,
+}
+impl core::fmt::Display for EndLine<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "app {} ended: ", self.name)?;
+        match self.end {
+            End::Exit(c) => write!(f, "exit {c}")?,
+            End::Fault { cause, tval, pc } => write!(f, "fault cause {cause} pc {pc:#010x} tval {tval:#010x}")?,
+            End::Budget => write!(f, "budget")?,
+        }
+        write!(f, " at tick {}", self.ticks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_end_survives_the_mailbox() {
+        for end in
+            [End::Exit(0), End::Exit(-7), End::Fault { cause: 7, tval: 0x4FF2_0040, pc: 0x4FF6_0010 }, End::Budget]
+        {
+            assert_eq!(end_decode(end_encode(1, end, 0x1_0000_0005)), Some((1, end, 5)));
+        }
+    }
+
+    #[test]
+    fn an_unknown_end_kind_is_refused() {
+        assert_eq!(end_decode([0, 3, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn the_end_line_is_what_the_bench_judge_reads() {
+        extern crate std;
+        use std::string::ToString;
+        let line = |end| EndLine { name: "rogue", end, ticks: 42 }.to_string();
+        assert_eq!(line(End::Exit(0)), "app rogue ended: exit 0 at tick 42");
+        assert_eq!(line(End::Budget), "app rogue ended: budget at tick 42");
+        assert_eq!(
+            line(End::Fault { cause: 7, tval: 0x10, pc: 0x4FF6_0010 }),
+            "app rogue ended: fault cause 7 pc 0x4ff60010 tval 0x00000010 at tick 42"
+        );
+    }
 
     #[test]
     fn round_robin_skips_what_cannot_run() {

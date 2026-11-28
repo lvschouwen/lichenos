@@ -36,12 +36,7 @@ impl State {
         matches!(self, State::Ready | State::Blocked)
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum End {
-    Exit(isize),
-    Fault { cause: usize, tval: usize, pc: usize },
-    Budget,
-}
+pub use lichen_kcore::sched::End;
 
 pub use lichen_kcore::image::Slot;
 
@@ -82,6 +77,9 @@ pub struct Pcb {
     pub call_n: u32,
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
     pub call_max: u32,
+    /// prod (#659): core 0 has this process's end (OP_END), so it is reported once.
+    #[cfg_attr(feature = "check", allow(dead_code))]
+    pub end_reported: bool,
 }
 impl Pcb {
     pub const EMPTY: Self = Self {
@@ -105,6 +103,7 @@ impl Pcb {
         call_woken: false,
         call_n: 0,
         call_max: 0,
+        end_reported: false,
     };
 }
 
@@ -235,6 +234,11 @@ pub struct Kernel {
     /// The kernel's own time: trap entry to the resume of the next process, summed over every trap. With the meters of
     /// the processes it adds up to the stage's wall clock (`stage_cycles`).
     pub kernel_time: Meter,
+    /// prod (#659, review L3): core 1's time in `wfi` with nothing Ready, and how often it woke there.
+    #[cfg(not(feature = "check"))]
+    pub idle_time: Meter,
+    #[cfg(not(feature = "check"))]
+    pub idle_wakeups: u32,
     /// mcycle the stage took on its hart (set by `procs::stage`): the wall clock the meters add up to.
     #[cfg(feature = "check")]
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
@@ -277,6 +281,10 @@ impl Kernel {
             deadline: None,
             reclaim: false,
             kernel_time: Meter::new(),
+            #[cfg(not(feature = "check"))]
+            idle_time: Meter::new(),
+            #[cfg(not(feature = "check"))]
+            idle_wakeups: 0,
             #[cfg(feature = "check")]
             stage_cycles: 0,
             preempts: [[0; MAX_PROCS]; MAX_PROCS],

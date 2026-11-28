@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Check the v3 ESP32-P4 bring-up image is RAM-only and inside the limits (#611).
 
-    check_image.py <kernel.elf> <kernel.bin>
+    check_image.py [--load-limit BYTES] <kernel.elf> <kernel.bin>
     check_image.py --ram-text <image.elf>
+
+--load-limit: the bytes the ROM loads (the sum of the bin's segments) must not pass BYTES. The prod kernel's gate
+(#659: 150 KB, 153600) sits below the window's own limit, so prod's growth is caught before it eats the window.
 
 --ram-text: the `.text.ram*` input sections (cache maintenance, platform psram/map.rs), bounded by the link-script symbols
 _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
@@ -76,6 +79,25 @@ def check_ram_text_bytes(d: bytes) -> list[str]:
     return []
 
 
+def bin_load_bytes(d: bytes) -> int:
+    """The bytes the ROM copies in: the sum of the image's segment sizes."""
+    if len(d) < 24 or d[0] != 0xE9:
+        raise ValueError("not an esptool image")
+    total, off = 0, 24
+    for _ in range(d[1]):
+        if off + 8 > len(d):
+            raise ValueError("truncated image")
+        _addr, size = struct.unpack_from("<II", d, off)
+        total += size
+        off += 8 + size
+    return total
+
+
+def check_load_limit(d: bytes, limit: int) -> list[str]:
+    n = bin_load_bytes(d)
+    return [f"bin loads {n} bytes, over the limit of {limit}"] if n > limit else []
+
+
 def check_bin_bytes(d: bytes) -> list[str]:
     if len(d) < 24 or d[0] != 0xE9:
         raise ValueError("not an esptool image")
@@ -111,18 +133,33 @@ def main(argv: list[str]) -> int:
         if not errs:
             print("check_image: .text.ram is in L2MEM")
         return 1 if errs else 0
+    limit = None
+    if len(argv) == 5 and argv[1] == "--load-limit":
+        try:
+            limit = int(argv[2], 0)
+        except ValueError:
+            print(__doc__, file=sys.stderr)
+            return 2
+        argv = argv[:1] + argv[3:]
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2
     try:
-        errs = check_elf_bytes(open(argv[1], "rb").read()) + check_bin_bytes(open(argv[2], "rb").read())
+        with open(argv[2], "rb") as f:
+            b = f.read()
+        with open(argv[1], "rb") as f:
+            errs = check_elf_bytes(f.read()) + check_bin_bytes(b)
+        if limit is not None:
+            errs += check_load_limit(b, limit)
+            load = bin_load_bytes(b)
     except (OSError, ValueError, struct.error) as e:
         print(f"check_image: {e}", file=sys.stderr)
         return 2
     for e in errs:
         print(f"check_image: {e}")
     if not errs:
-        print("check_image: RAM-only, inside the limits")
+        extra = f", loads {load} of {limit} bytes" if limit is not None else ""
+        print(f"check_image: RAM-only, inside the limits{extra}")
     return 1 if errs else 0
 
 

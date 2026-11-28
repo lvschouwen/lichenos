@@ -51,6 +51,65 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(problems, ["no banner", "END fatal"])
 
 
+PROD = os.path.join(HERE, "fixtures", "prod-ok.log")
+
+
+def load_prod() -> str:
+    with open(PROD, encoding="utf-8") as f:
+        return f.read()
+
+
+class ProdTests(unittest.TestCase):
+    """#659 review M4: the persistent kernel's bench run (fixture from the 2026-11-28 prod run, trimmed)."""
+
+    def problems(self, text):
+        return rep.verdict_prod(rep.parse_prod(text))
+
+    def test_fixture_is_clean(self):
+        r = rep.parse_prod(load_prod())
+        self.assertEqual((r.build_id, r.ready), ("c668a736-dirty", 2))
+        self.assertEqual([(a, h) for a, h, _ in r.ends], [("rogue", "exit 0")])
+        self.assertEqual(self.problems(load_prod()), [])
+
+    def test_a_check_banner_is_not_prod(self):
+        text = load_prod().replace("abi 1 prod", "abi 1 check")
+        self.assertIn("no prod banner", self.problems(text))
+
+    def test_no_kernel_ready(self):
+        self.assertIn("no 'kernel ready'", self.problems(load_prod().replace("kernel ready", "kernel not ready")))
+
+    def test_rogue_must_end_with_exit_0(self):
+        text = load_prod().replace("ended: exit 0", "ended: fault cause 7 pc 0x4ff60010 tval 0x00000010")
+        self.assertTrue(any(p.startswith("rogue ended: fault") for p in self.problems(text)))
+        self.assertIn("rogue never ended", self.problems(load_prod().replace("kernel: app rogue ended", "x")))
+
+    def test_the_worker_must_go_on_after_the_rogue(self):
+        text = load_prod().replace("[c1 worker] w\n", "", 4)
+        self.assertTrue(any("worker printed 1 lines" in p for p in self.problems(text)))
+
+    def test_a_worker_end_fails(self):
+        text = load_prod().replace("load-ram: followed", "kernel: app worker ended: exit 7 at tick 9000\nload-ram: followed")
+        self.assertIn("worker ended: exit 7", self.problems(text))
+
+    def test_stop_fault_and_panic_lines_fail(self):
+        for line in [
+            "KERNEL STOP code 0: core 0 parked",
+            "KERNEL FAULT core 1 mcause=0x7 mepc=0x4ff10000 mtval=0x0",
+            "KERNEL PANIC: oops",
+            "core1: exit code 5; core 0 ends the run",
+            "kernel: core 1 stopped with code 5",
+        ]:
+            text = load_prod().replace("load-ram: followed", line + "\nload-ram: followed")
+            self.assertTrue(any(p.startswith("stop line") for p in self.problems(text)), line)
+
+    def test_cli(self):
+        ok = subprocess.run([sys.executable, "-I", TOOL, "--prod", PROD], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("RESULT: PASS", ok.stdout)
+        # a prod log judged as a check run fails: no END, no CHECK rows
+        self.assertEqual(subprocess.run([sys.executable, "-I", TOOL, PROD], capture_output=True).returncode, 1)
+
+
 class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, "-I", TOOL, *args], capture_output=True, text=True)

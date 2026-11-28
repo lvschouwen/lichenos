@@ -50,7 +50,8 @@ pub fn timer_init() {
 pub fn timer_rearm() {
     hw::clint::set_cmp(hw::clint::mtime() + tick());
 }
-#[cfg(feature = "check")]
+/// This hart's tick off: the CLIC line masked and the compare disarmed. Every park calls it (review-659 H2): with the
+/// line enabled and nobody rearming, the level stays pending and `wfi` returns at once, so the hart would spin hot.
 pub fn timer_stop() {
     hw::clic::set_enabled(lichen_kcore::trap::IRQ_MTIMER as usize, false);
     hw::clint::disarm();
@@ -162,6 +163,7 @@ pub fn exit(code: u32) -> ! {
         // and ends the run with END fatal, so no row can follow an END.
         crate::kprintln!("core1: exit code {code}; core 0 ends the run");
         crate::smp::post_exit(code);
+        timer_stop();
         loop {
             hw::trap::wfi();
         }
@@ -172,14 +174,20 @@ pub fn exit(code: u32) -> ! {
         let _ = lichen_kcore::check::write_end(&mut crate::console::Console, reason);
     }
     #[cfg(not(feature = "check"))]
-    crate::kprintln!("KERNEL STOP code {code}: core 0 parked");
+    {
+        crate::smp::post_stop();
+        crate::kprintln!("KERNEL STOP code {code}: core 0 parked");
+    }
     park()
 }
 
 pub fn park() -> ! {
     flush();
+    // The tick is the only CLIC line the kernel enables (a stray one is masked when it arrives): with it off, nothing
+    // can wake this hart, and `wfi` parks it instead of returning at once on a pending level.
+    timer_stop();
     loop {
-        // SAFETY: wait for interrupt; nothing is enabled, so this parks the hart.
+        // SAFETY: wait for interrupt; with the tick off nothing enabled is pending, so this parks the hart.
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     }
 }

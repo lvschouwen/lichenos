@@ -100,5 +100,43 @@ class BinTests(unittest.TestCase):
             ci.check_bin_bytes(binimg(0x4FF10000, [(0x4FF10000, 16)])[:26])
 
 
+
+class LoadLimitTests(unittest.TestCase):
+    """#659 review M1: prod's own load gate (153600 B), below the window's limit."""
+
+    def img(self, *sizes):
+        return binimg(0x4FF10000, [(0x4FF10000 + 0x10000 * i, n) for i, n in enumerate(sizes)])
+
+    def test_the_load_is_the_sum_of_the_segments(self):
+        self.assertEqual(ci.bin_load_bytes(self.img(0x1000, 0x200)), 0x1200)
+
+    def test_at_the_limit_passes(self):
+        self.assertEqual(ci.check_load_limit(self.img(153600), 153600), [])
+
+    def test_over_the_limit_fails(self):
+        errs = ci.check_load_limit(self.img(150000, 3601), 153600)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("153601", errs[0])
+
+
+class CliTests(unittest.TestCase):
+    def run_main(self, tmp, *opts, size=0x1000):
+        import os
+        e, b = os.path.join(tmp, "k.elf"), os.path.join(tmp, "k.bin")
+        with open(e, "wb") as f:
+            f.write(elf([(0x4FF10000, size, size)]))
+        with open(b, "wb") as f:
+            f.write(binimg(0x4FF10000, [(0x4FF10000, size)]))
+        return ci.main(["check_image.py", *opts, e, b])
+
+    def test_limit_option(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_main(tmp), 0)
+            self.assertEqual(self.run_main(tmp, "--load-limit", "4096"), 0)
+            self.assertEqual(self.run_main(tmp, "--load-limit", "4095"), 1)
+            self.assertEqual(self.run_main(tmp, "--load-limit", "many"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
