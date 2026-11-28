@@ -9,6 +9,7 @@ pub mod crash;
 pub mod forward;
 pub mod handles;
 pub mod image;
+pub mod ipi;
 pub mod l2;
 pub mod life;
 pub mod mailbox;

@@ -277,6 +277,10 @@ mod stage {
         let all = (1 << WORKERS) - 1;
         let killed = (0..WORKERS).all(|i| d.kill(i));
         let reaped = d.wait(STEP_MS * 4, |d| d.freed & all == all);
+        // Nothing alive on core 1 now: it sleeps in `wait_ready`, where the doorbell rows wake it (#659 phase 2e).
+        if killed && reaped {
+            crate::bringup_ipi::run(t, d.l);
+        }
         let seq = d.l.next_seq();
         let sent = d.l.ctl_send(Msg { op: smp::OP_STOP, seq, a: [0; 6] }, after_ms(100));
         let left = d.wait(STEP_MS, |d| d.done.is_some());

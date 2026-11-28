@@ -56,8 +56,10 @@ pub fn timer_rearm() {
 }
 /// This hart's tick off: the CLIC line masked and the compare disarmed. Every park calls it (review-659 H2): with the
 /// line enabled and nobody rearming, the level stays pending and `wfi` returns at once, so the hart would spin hot.
+/// The doorbell (#659 phase 2e) goes off with it: the other hart may still ring a parked one.
 pub fn timer_stop() {
     hw::clic::set_enabled(lichen_kcore::trap::IRQ_MTIMER as usize, false);
+    hw::core1::doorbell_enable(false);
     hw::clint::disarm();
 }
 pub fn is_timer_irq(code: usize) -> bool {
@@ -197,8 +199,8 @@ pub fn exit(code: u32) -> ! {
 
 pub fn park() -> ! {
     flush();
-    // The tick is the only CLIC line the kernel enables (a stray one is masked when it arrives): with it off, nothing
-    // can wake this hart, and `wfi` parks it instead of returning at once on a pending level.
+    // The tick and the doorbell are the only CLIC lines the kernel enables (a stray one is masked when it arrives):
+    // with both off, nothing can wake this hart, and `wfi` parks it instead of returning at once on a pending level.
     timer_stop();
     loop {
         // SAFETY: wait for interrupt; with the tick off nothing enabled is pending, so this parks the hart.

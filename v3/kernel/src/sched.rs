@@ -272,6 +272,11 @@ pub struct Kernel {
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
     #[cfg_attr(feature = "check-a", allow(dead_code))]
     pub idle_wakeups: u32,
+    /// What ended those `wfi`s (#659 phase 2e: tick, doorbell, neither; `smp::idle_woke`), kept across `reset` so the
+    /// counters core 1 publishes only move forward.
+    #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+    #[cfg_attr(feature = "check-a", allow(dead_code))]
+    pub wakes: lichen_kcore::ipi::Wakes,
     /// A view with PSRAM grants was dropped (`drop_view`) or a process was installed in the current slot: the next
     /// return to U goes through a real PMP reload, which publishes the drop (#664 fence) and loads the right view.
     pub reload: bool,
@@ -328,6 +333,7 @@ impl Kernel {
             kernel_time: Meter::new(),
             idle_time: Meter::new(),
             idle_wakeups: 0,
+            wakes: lichen_kcore::ipi::Wakes::new(),
             reload: false,
             #[cfg(feature = "check")]
             stop: false,
@@ -343,10 +349,11 @@ impl Kernel {
     /// Back to the boot state (core 0 before it fills core 1's table).
     #[cfg(all(feature = "esp32p4", feature = "check"))]
     pub fn reset(&mut self) {
-        let calls = self.calls.carry();
+        let (calls, wakes) = (self.calls.carry(), self.wakes);
         *self = Self::new();
         // Sequence numbers go on across stages: a reply left over from the last stage can never wake this one's calls.
         self.calls = calls;
+        self.wakes = wakes;
     }
 }
 
@@ -607,7 +614,7 @@ pub fn report_ends(k: &mut Kernel) -> bool {
             a: lichen_kcore::sched::end_encode(i, end, p.ended_tick),
         };
         // SAFETY: core 1's trap path; its mailbox loop holds no borrow meanwhile (it waits in the stage or never runs).
-        if unsafe { crate::smp::c1() }.tx.push(m).is_ok() {
+        if unsafe { crate::smp::c1() }.send(m).is_ok() {
             p.end_reported = true;
         } else {
             all = false;
@@ -616,7 +623,8 @@ pub fn report_ends(k: &mut Kernel) -> bool {
     all
 }
 
-/// Nothing is Ready: sleep in `wfi` inside the trap (MIE is clear, the pending tick line wakes it), count the ticks and
+/// Nothing is Ready: sleep in `wfi` inside the trap (MIE is clear; the pending tick line or core 0's doorbell, #659
+/// phase 2e, wakes it), count the ticks and
 /// run the supervisor's `each` (control requests, replies, end reports) until a process is Ready. Every view dropped
 /// meanwhile is published at once (`pmp::ack_drops`, review-664 F3): no switch may come for a while, and core 0's
 /// reaper waits for it. The wait is idle time, not the kernel's (review-659 L3): each wfi is metered on its own (at
@@ -630,13 +638,17 @@ pub fn wait_ready(k: &mut Kernel, mut each: impl FnMut(&mut Kernel)) {
     pmp::ack_drops();
     while !k.procs.iter().any(|p| p.state == State::Ready) {
         k.idle_time.resume(csr::mcycle() as u32);
-        hw::trap::wfi();
+        crate::smp::idle_wfi();
         k.idle_time.charge(csr::mcycle() as u32);
         k.idle_wakeups = k.idle_wakeups.wrapping_add(1);
-        if hw::clic::line(line)[0] & 1 != 0 {
+        // Only a pending tick rearms (and beats, `health`): a doorbell wake leaves the tick and the heartbeat alone.
+        let tick = hw::clic::line(line)[0] & 1 != 0;
+        if tick {
             platform::timer_rearm();
             k.ticks += 1;
         }
+        // The doorbell is cleared before `each` reads the queues (`lichen_kcore::ipi::take`).
+        crate::smp::idle_woke(k, tick);
         each(k);
         pmp::ack_drops();
     }

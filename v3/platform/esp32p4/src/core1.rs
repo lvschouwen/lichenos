@@ -98,3 +98,63 @@ pub unsafe fn stall(poll_limit: u32) -> bool {
     write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
     (0..poll_limit).any(|_| read32(CORESTALLED_ST) & 2 != 0)
 }
+
+// The cross-core doorbell (#659 phase 2e): IDF's crosscore interrupt. HP_SYSTEM_CPU_INT_FROM_CPU_n drives interrupt
+// source FROM_CPU_INTRn while it holds 1 (a level; IDF crosscore_int_ll.h raises it with 1 and its ISR clears it with
+// 0). Each hart routes the source for itself (n = its hartid) through its own interrupt matrix to one CLIC line of its
+// own; both harts reach both registers (HP_SYSTEM and the matrices are peripherals, not core-local windows), so the
+// other hart rings and this one clears.
+
+/// HP_SYSTEM_CPU_INT_FROM_CPU_0_REG and _1_REG (hw_ver1 hp_system_reg.h, DR_REG_HP_SYS_BASE + 0x10 / + 0x14).
+const FROM_CPU: [usize; 2] = [0x500E_5010, 0x500E_5014];
+/// INTERRUPT_CORE{0,1}_CPU_INT_FROM_CPU_{0,1}_MAP_REG (hw_ver1 interrupt_core0_reg.h + 0x13c / + 0x140; core 1's
+/// matrix is DR_REG_INTERRUPT_CORE1_BASE = core 0's + 0x800): hart n's map of source FROM_CPU_INTRn.
+const MAP: [usize; 2] = [0x500D_6000 + 0x13C, 0x500D_6800 + 0x140];
+/// The map field (bits 5:0) holds the CLIC id itself, the external line + 16 (IDF `intr_matrix_route` adds
+/// RV_EXTERNAL_INT_OFFSET before `interrupt_clic_ll_route` writes it).
+const MAP_MASK: u32 = 0x3F;
+/// The doorbell's CLIC id on both harts: external line 24, used by nothing else in the kernel.
+pub const DOORBELL_LINE: usize = 16 + 24;
+
+/// Route hart `hart`'s doorbell source to `DOORBELL_LINE` in that hart's matrix, the line masked, level, mode M, at
+/// the tick's level. Returns whether the map read back. Call it on hart `hart` (it configures this core's CLIC).
+pub fn doorbell_route(hart: usize) -> bool {
+    let Some(&map) = MAP.get(hart) else { return false };
+    crate::clic::configure(DOORBELL_LINE, crate::clic::ATTR_M_LEVEL, crate::clic::CTL_MAX);
+    // SAFETY: this hart's matrix entry for its own doorbell source; nothing else routes that source.
+    unsafe {
+        crate::mmio::modify32(map, MAP_MASK, DOORBELL_LINE as u32);
+        read32(map) & MAP_MASK == DOORBELL_LINE as u32
+    }
+}
+
+/// Ring hart `hart`'s doorbell (the other hart's, or this hart's own in its boot probe). The caller orders the
+/// message it announces before this store.
+pub fn doorbell_ring(hart: usize) {
+    if let Some(&r) = FROM_CPU.get(hart) {
+        // SAFETY: the crosscore register of `hart`; a store only raises its interrupt source.
+        unsafe { write32(r, 1) };
+    }
+}
+
+/// Clear this hart's doorbell (`hart` is its hartid) and read the register back, so the clear has reached it before
+/// the caller reads its queues.
+pub fn doorbell_clear(hart: usize) {
+    if let Some(&r) = FROM_CPU.get(hart) {
+        // SAFETY: as `doorbell_ring`; the read has no side effects.
+        unsafe {
+            write32(r, 0);
+            let _ = read32(r);
+        }
+    }
+}
+
+/// The doorbell line is up in this hart's CLIC.
+pub fn doorbell_pending() -> bool {
+    crate::clic::line(DOORBELL_LINE)[0] & 1 != 0
+}
+
+/// Let the doorbell wake this hart's `wfi` (and, with MIE set, interrupt it: callers enable it only where MIE is clear).
+pub fn doorbell_enable(on: bool) {
+    crate::clic::set_enabled(DOORBELL_LINE, on);
+}

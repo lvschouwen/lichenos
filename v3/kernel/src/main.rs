@@ -86,6 +86,8 @@ mod bringup_core1;
 mod bringup_flash;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_fwd;
+#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
+mod bringup_ipi;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_iso;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

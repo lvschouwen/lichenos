@@ -16,6 +16,15 @@
 //! mailbox loop) takes it. `Link::call` matches its own replies by sequence number, dropping stale ones after a
 //! timeout (review L1); core 1's loop drops any reply it finds (an answer to a call whose stage already ended).
 //!
+//! The doorbell (#659 phase 2e, review-659 M2): whoever pushes a message for the other hart rings that hart's doorbell
+//! (`ring`) after the push, so a hart asleep in `wfi` wakes at once instead of at its next 1 ms tick. Each hart probes
+//! its own doorbell at boot (`probe_doorbell`) and uses it only if the probe held; without it the tick still wakes it,
+//! so a doorbell that fails costs latency, never a hang. Core 0 (prod) keeps its line enabled for good (it never sets
+//! MIE, so the line only ends a `wfi`) and clears it in `Link::try_recv` when its queue is empty; core 1 enables its line
+//! only around the `wfi` of `sched::wait_ready` (MIE is clear there; its U processes must never take it as an
+//! interrupt) and clears it after each wake there (`idle_woke`). Both clear before they read their queues
+//! (`lichen_kcore::ipi::take`).
+//!
 //! For #619 (review L6): the PMA is programmed on core 0 only (bringup_pmp). Core 1 still runs on the ROM PMA, which
 //! is enough for L2MEM, and forwarding keeps core 1 there (the bounce buffers are kernel bss); before core 1 touches
 //! flash or PSRAM, or runs U code that does, it must program its own PMA (the PMA CSRs are per hart, like the PMP).
@@ -23,6 +32,8 @@ use crate::kprintln;
 #[cfg(feature = "check")]
 use crate::mtrap;
 use crate::platform::{self, hw};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use lichen_kcore::ipi::{self, Probe, Taken, Wakes};
 use lichen_kcore::mailbox::{Consumer, Producer, Spsc};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -208,6 +219,20 @@ pub struct C1Ends {
     pub ctl_rx: Consumer<'static, Msg, CTL_QLEN>,
     pub ctl_tx: Producer<'static, Msg, CTL_QLEN>,
 }
+impl C1Ends {
+    /// Push a message for core 0 (forwarded calls, end reports, mailbox replies) and ring its doorbell.
+    pub fn send(&mut self, m: Msg) -> Result<(), Msg> {
+        self.tx.push(m)?;
+        ring(0);
+        Ok(())
+    }
+    /// Push a control reply for core 0 and ring its doorbell.
+    pub fn ctl_reply(&mut self, m: Msg) -> Result<(), Msg> {
+        self.ctl_tx.push(m)?;
+        ring(0);
+        Ok(())
+    }
+}
 static C1: crate::global::Global<core::mem::MaybeUninit<C1Ends>> =
     crate::global::Global::new(core::mem::MaybeUninit::uninit());
 
@@ -249,6 +274,10 @@ pub struct Link {
     ctl_rx: Consumer<'static, Msg, CTL_QLEN>,
     seq: u32,
     stale: u32,
+    /// Core 0 sleeps on its doorbell (prod; a check row for its span): `try_recv` clears it when the queue is empty.
+    bell: bool,
+    /// Core 0's doorbell wakes as `try_recv` saw them.
+    wakes: Wakes,
 }
 
 /// Set once `start` released core 1 (#655: a clock switch must come before, it cannot re-arm core 1's timer).
@@ -261,6 +290,8 @@ pub fn core1_started() -> bool {
 /// Start core 1 at `_start1`. Core 0 must print nothing until `Link::recv` returns UP (see the console rule).
 /// Returns the link and the stall polls, or None if core 1 stayed stalled.
 pub fn start() -> Option<(Link, u32)> {
+    // Before core 1 runs: its UP rings this doorbell, which the probe would take for a line something else drives.
+    probe_doorbell(0);
     C1_STARTED.store(true, core::sync::atomic::Ordering::Relaxed);
     // Everything core 0 wrote so far (bss, the console ring) is ordered before core 1 can run.
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -269,10 +300,22 @@ pub fn start() -> Option<(Link, u32)> {
     // SAFETY: core 0 is the only producer of TO_C1 and the only consumer of TO_C0; Link is created once.
     // SAFETY: as above, for the control queues.
     let (ctl_tx, ctl_rx) = unsafe { (CTL_C1.producer(), CTL_C0.consumer()) };
-    Some((
-        Link { tx: unsafe { TO_C1.producer() }, rx: unsafe { TO_C0.consumer() }, ctl_tx, ctl_rx, seq: 0, stale: 0 },
-        polls,
-    ))
+    #[cfg_attr(feature = "check", allow(unused_mut))]
+    let mut l = Link {
+        tx: unsafe { TO_C1.producer() },
+        rx: unsafe { TO_C0.consumer() },
+        ctl_tx,
+        ctl_rx,
+        seq: 0,
+        stale: 0,
+        bell: false,
+        wakes: Wakes::new(),
+    };
+    // prod: core 0 never sets MIE, so its doorbell only ends the `wfi` of `serve`. A check build takes interrupts on
+    // core 0 (mtrap's wait windows), where the line would be a stray: there only `bringup_ipi` turns it on, for its span.
+    #[cfg(not(feature = "check"))]
+    l.sleep_on_bell(true);
+    Some((l, polls))
 }
 
 impl Link {
@@ -281,7 +324,10 @@ impl Link {
         let mut m = m;
         loop {
             match self.tx.push(m) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    ring(1);
+                    return true;
+                }
                 Err(back) if hw::clint::mtime() < deadline => m = back,
                 Err(_) => return false,
             }
@@ -292,7 +338,10 @@ impl Link {
         let mut m = m;
         loop {
             match self.ctl_tx.push(m) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    ring(1);
+                    return true;
+                }
                 Err(back) if hw::clint::mtime() < deadline => m = back,
                 Err(_) => return false,
             }
@@ -317,13 +366,45 @@ impl Link {
     /// Non-blocking. Ends the run if core 1 has exited, but only once its queue is empty: the exit flag is read
     /// before the pop, and core 1 posts it after its last push, so whatever it sent before it stopped (prod's end
     /// reports) is taken first (review-659 H1).
+    ///
+    /// With core 0 sleeping on its doorbell, an empty queue clears the doorbell and looks again (`after_bell`), so the
+    /// `wfi` that follows wakes for any message pushed after that look.
     pub fn try_recv(&mut self) -> Option<Msg> {
         let exited = C1_EXIT.load(core::sync::atomic::Ordering::Acquire) != 0;
-        let m = self.rx.pop();
+        let mut m = self.rx.pop();
+        if m.is_none() && self.bell {
+            m = self.after_bell();
+        }
         if m.is_none() && exited {
             self.check_alive();
         }
         m
+    }
+    /// The queue was empty: clear the doorbell if it is up (`ipi::take`) and look again. The clear comes first: core 1
+    /// pushes, then rings, so a ring this clear removes announced a push the second look sees. A doorbell still up
+    /// after its clear with nothing queued counts toward the stuck run, which masks it (fail closed: the tick of
+    /// `serve` still wakes core 0).
+    fn after_bell(&mut self) -> Option<Msg> {
+        let t = ipi::take(&mut HwBell(0));
+        if !t.bell {
+            return None;
+        }
+        let m = self.rx.pop();
+        if self.wakes.note(false, Taken { bell: true, held: t.held && m.is_none() }) {
+            self.sleep_on_bell(false);
+            kprintln!("kernel: core 0's doorbell stays up after its clear: masked, core 0 polls on its tick");
+        }
+        m
+    }
+    /// Core 0 sleeps on its doorbell, or stops (its line masked). Only with a probe that held.
+    pub fn sleep_on_bell(&mut self, on: bool) {
+        self.bell = on && doorbell(0) == Probe::Ok;
+        hw::core1::doorbell_enable(self.bell);
+    }
+    /// Core 0's doorbell wakes (`try_recv`).
+    #[cfg_attr(any(not(feature = "check"), feature = "check-a"), allow(dead_code))]
+    pub fn wakes(&self) -> Wakes {
+        self.wakes
     }
     /// A fresh sequence number, never reused within a run.
     pub fn next_seq(&mut self) -> u32 {
@@ -413,6 +494,113 @@ impl Link {
     }
 }
 
+/// Every earlier access, memory and device, is performed before any later one. The doorbell needs both directions:
+/// a push (memory) before the ring (device store), and a clear (device store) before the queue reads (memory). A
+/// `fence rw, rw` (what `atomic::fence` emits) does not order device accesses on RISC-V. Not `nomem`: it is also a
+/// compiler barrier for the accesses around it.
+fn fence_io() {
+    // SAFETY: a fence only orders this hart's accesses.
+    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
+}
+
+/// Ring hart `hart`'s doorbell for a message just pushed for it. The fence orders the push before the ring, so the
+/// woken hart's look at its queue after its clear finds the message (`lichen_kcore::ipi::take`). Harmless while that
+/// hart does not sleep on it (the line stays up until its next clear).
+pub fn ring(hart: usize) {
+    fence_io();
+    hw::core1::doorbell_ring(hart);
+}
+
+/// This hart's doorbell as `lichen_kcore::ipi` drives it; `clear` reads back and fences, so the queue reads that
+/// follow come after the clear.
+struct HwBell(usize);
+impl ipi::Bell for HwBell {
+    fn pending(&self) -> bool {
+        hw::core1::doorbell_pending()
+    }
+    fn clear(&mut self) {
+        hw::core1::doorbell_clear(self.0);
+        fence_io();
+    }
+}
+
+/// Each hart's probe result (`Probe` as u32), written by that hart before core 1's UP (which publishes core 1's).
+static DOORBELL: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Hart `hart`'s doorbell probe result.
+pub fn doorbell(hart: usize) -> Probe {
+    DOORBELL.get(hart).map_or(Probe::Unset, |d| Probe::from_u32(d.load(Ordering::Acquire)))
+}
+
+/// Probe this hart's doorbell (`hart` = its hartid), its line masked and MIE clear: route it, then the line must be
+/// low, rise on a ring of its own and drop on the clear, each within the settle reads (`Probe`).
+fn probe_doorbell(hart: usize) {
+    hw::core1::doorbell_enable(false);
+    let routed = hw::core1::doorbell_route(hart);
+    hw::core1::doorbell_clear(hart);
+    let settle = |up: bool| (0..ipi::SETTLE_READS).any(|_| hw::core1::doorbell_pending() == up);
+    let before = !settle(false);
+    hw::core1::doorbell_ring(hart);
+    let rose = settle(true);
+    hw::core1::doorbell_clear(hart);
+    let dropped = settle(false);
+    DOORBELL[hart].store(Probe::judge(routed, before, rose, dropped) as u32, Ordering::Release);
+}
+
+/// Core 1 sleeps on its doorbell in `sched::wait_ready` (its probe held, and it was not masked as stuck since).
+static C1_BELL: AtomicBool = AtomicBool::new(false);
+
+/// Core 1's idle counters for core 0 (#659 review L3/L6), published by `idle_woke` after every idle wake. Each word on
+/// its own (Relaxed): a reader gets counters that may be one wake apart, and compares differences (all wrap). Read
+/// by check-b's `ipi.wake` today; prod's console (#660) is its reader to come.
+#[cfg_attr(any(not(feature = "check"), feature = "check-a"), allow(dead_code))]
+pub struct IdleStats {
+    /// Core 1's cycles in `wfi` with nothing Ready, in units of 1024 (wraps after about 3.4 h at 360 MHz).
+    pub idle_kcycles: u32,
+    /// Its wakes out of that `wfi`, by cause (`lichen_kcore::ipi::Wakes`).
+    pub wakes: Wakes,
+    pub ticks: u32,
+}
+static C1_IDLE: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+
+/// Core 1's idle counters, from any hart.
+#[cfg_attr(any(not(feature = "check"), feature = "check-a"), allow(dead_code))]
+pub fn core1_idle() -> IdleStats {
+    let w = |i: usize| C1_IDLE[i].load(Ordering::Relaxed);
+    IdleStats {
+        idle_kcycles: w(0),
+        wakes: Wakes { tick: w(1), bell: w(2), other: w(3), held: w(4), run: 0, masked: w(5) != 0 },
+        ticks: w(6),
+    }
+}
+
+/// Core 1, `sched::wait_ready`: the `wfi`, with its doorbell able to end it.
+pub fn idle_wfi() {
+    let bell = C1_BELL.load(Ordering::Relaxed);
+    if bell {
+        hw::core1::doorbell_enable(true);
+    }
+    hw::trap::wfi();
+    if bell {
+        hw::core1::doorbell_enable(false);
+    }
+}
+
+/// Core 1, `sched::wait_ready`, after a wake and before the supervisor reads the queues: clear the doorbell
+/// (`ipi::take`), count the wake (`tick`: the tick was pending), mask a stuck doorbell, publish the counters.
+pub fn idle_woke(k: &mut crate::sched::Kernel, tick: bool) {
+    let t = if C1_BELL.load(Ordering::Relaxed) { ipi::take(&mut HwBell(1)) } else { Taken::default() };
+    if k.wakes.note(tick, t) {
+        // Fail closed: from here core 1 waits for its tick only (its line is already masked outside `idle_wfi`).
+        C1_BELL.store(false, Ordering::Relaxed);
+    }
+    let w = &k.wakes;
+    let v = [(k.idle_time.cycles() >> 10) as u32, w.tick, w.bell, w.other, w.held, w.masked as u32, k.ticks as u32];
+    for (a, v) in C1_IDLE.iter().zip(v) {
+        a.store(v, Ordering::Relaxed);
+    }
+}
+
 /// Hart 1's Rust entry, from `_start1` (own stack; a check build: mtvec = trap_entry, mscratch = its trap stack top;
 /// prod: mtvec = task_trap_entry, mscratch = 0).
 #[no_mangle]
@@ -421,6 +609,9 @@ extern "C" fn kmain1() -> ! {
     kprintln!("core1: up, mhartid={} mtvec={mtvec:#010x}; its own PMA and PMP follow", hartid());
     // Before anything on core 1 touches flash or PSRAM (#619 L6): the UP push below publishes it (release).
     C1_PMA.store(program_pma(), core::sync::atomic::Ordering::Relaxed);
+    // Core 0 rings this doorbell only after UP, so nothing else drives it during the probe; the UP push publishes it.
+    probe_doorbell(1);
+    C1_BELL.store(doorbell(1) == Probe::Ok, Ordering::Relaxed);
     crate::pmp::report();
     let cfg = core::array::from_fn::<u32, 4, _>(|w| {
         (0..4).fold(0u32, |acc, b| acc | (crate::pmp::cfg_byte(w * 4 + b) as u32) << (8 * b))
@@ -494,8 +685,8 @@ extern "C" fn kmain1() -> ! {
 /// slow or gone: retry.
 fn reply(m: Msg) {
     // SAFETY: core 1's mailbox loop, outside any stage; the borrow ends in this call.
-    let tx = unsafe { &mut c1().tx };
-    while tx.push(m).is_err() {
+    let ends = unsafe { c1() };
+    while ends.send(m).is_err() {
         core::hint::spin_loop();
     }
 }

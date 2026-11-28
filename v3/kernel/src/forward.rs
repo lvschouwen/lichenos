@@ -1,8 +1,8 @@
 //! Syscall forwarding, core 1's side (#619). A U process on core 1 makes a service syscall (WRITE today); core 1's
 //! kernel checks the range (syscall.rs), copies the bytes into the process's bounce buffer here, sends OP_SYS to core
 //! 0 and blocks the caller. Core 0's `services` answers on TO_C1; `drain` (after every trap on core 1, and in the
-//! short wait below) makes the caller Ready with the result in a0. Core 1 touches no hardware for this: the queues and
-//! the bounce buffers are L2MEM it already uses (it stays on the ROM PMA, see `smp`).
+//! short wait below) makes the caller Ready with the result in a0. The queues and the bounce buffers are L2MEM; the only
+//! hardware core 1 touches for a call is core 0's doorbell (`smp::ring`, #659 phase 2e).
 //!
 //! Fairness, the design:
 //! - One call in flight per process (`Calls`): a blocked caller cannot trap again, so a flood is one request at a
@@ -14,7 +14,8 @@
 //!   metered and its cycle budget still ends it.
 //! - Core 0 holds a WRITE while its console is short of room (`services`): the caller stays blocked, so the flood
 //!   goes at the UART's rate (about 66 bytes per ms on the #619 bench) and never pushes the kernel's rows out of the log ring.
-//! - Latency (check builds; prod has no doorbell yet and does not wait, see `write`): when no other process can run,
+//! - Latency (check builds, whose core 0 polls in `Link::call`; prod sleeps on the doorbells instead, see `write`):
+//!   when no other process can run,
 //!   core 1 waits for the reply inside the trap for up to FAST_WAIT_US
 //!   (`fast` in the counts) instead of switching to idle, which would leave the reply until the next tick. The wait
 //!   is billed to the caller whether the reply came or not.
@@ -95,7 +96,7 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
     b.len = len;
     let m = Msg { op: OP_SYS, seq, a: [cur as u32, sys::WRITE as u32, len as u32, 0, 0, 0] };
     // SAFETY: core 1's trap path during a stage; the mailbox loop holds no borrow meanwhile.
-    if unsafe { smp::c1() }.tx.push(m).is_err() {
+    if unsafe { smp::c1() }.send(m).is_err() {
         k.calls.withdraw(cur);
         k.fwd.refused += 1;
         k.procs[cur].ctx.regs[10] = err::EAGAIN as usize;
@@ -107,9 +108,9 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
     p.call_entry = p.ctx.entry_cycle as u32;
     p.call_woken = false;
     bill_service(&mut p.meter, &mut k.kernel_time, csr::mcycle() as u32);
-    // prod (#659, review M2): no wait. Core 0 polls its mailbox once per tick there (no cross-core doorbell yet), so
-    // a reply cannot come within FAST_WAIT_US and the spin would only burn core 1; the caller blocks and core 1 waits
-    // in `nothing_runnable`'s wfi. An IPI from core 0 brings the fast path back (phase 2).
+    // prod (#659, review M2): no spin. The push above rang core 0's doorbell, which ends its `wfi` in `serve` at once;
+    // its reply rings core 1's, which ends the `wfi` in `nothing_runnable` (`sched::wait_ready`). So the caller
+    // blocks and core 1 sleeps for the round trip instead of spinning through it (phase 2e).
     if others_ready(k, cur) || !cfg!(feature = "check") {
         return true;
     }

@@ -154,7 +154,7 @@ pub fn control(k: &mut Kernel) {
         // SAFETY: core 1's trap path; the mailbox loop holds no borrow meanwhile (it waits in the stage or never runs).
         let ends = unsafe { smp::c1() };
         if let Some(r) = k.ctl_out.take() {
-            if let Err(r) = ends.ctl_tx.push(r) {
+            if let Err(r) = ends.ctl_reply(r) {
                 k.ctl_out = Some(r);
                 return;
             }
