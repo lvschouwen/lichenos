@@ -2,6 +2,7 @@
 # tools/gate/prepush.sh in temp repos with fake gate commands (#666): which gates run for a range, the stamp skip,
 # the wip guard, a failing gate, a missing or zero base. Standalone: bash tools/tests/gate_prepush_test.sh
 set -uo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these; -C does not override them (#671)
 src=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 root=$(mktemp -d)
 trap 'cd /; find "$root" -delete' EXIT

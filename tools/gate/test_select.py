@@ -8,6 +8,12 @@ import sys
 import tempfile
 import unittest
 
+# A pre-push hook exports GIT_DIR and friends, and `git -C` does not override them: without this the tests would
+# rewrite the repository that is being pushed (#671). Cleared for this process and everything it spawns.
+for _v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+           "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_QUARANTINE_PATH"):
+    os.environ.pop(_v, None)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("gate_select", os.path.join(HERE, "select.py"))
 gs = importlib.util.module_from_spec(spec)
