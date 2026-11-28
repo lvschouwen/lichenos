@@ -2,7 +2,7 @@
 //! header: magic, ABI version, entry, heap start, image end. Everything in the header is checked against the slot
 //! before a single byte is copied; a bad image is refused and nothing runs. A PSRAM image (#659) is linked at a fixed
 //! place in the arenas: `psram_place` turns its link addresses into the two blocks `Palloc::alloc_at` must give.
-use crate::palloc::{u_region_ok, Kind, CACHED_BASE, GUARD, PAGE};
+use crate::palloc::{u_region_ok, Kind, CACHED_BASE, GUARD, KERNEL_PSRAM, PAGE};
 use crate::pmp::{Region, R, W, X};
 use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 
@@ -93,13 +93,14 @@ pub enum PlaceError {
     Data,
     /// Text and data are closer than `GUARD`.
     Overlap,
-    /// A region is within `GUARD` of a range the kernel keeps for itself.
+    /// A region is within `GUARD` of a range the kernel keeps for itself (`KERNEL_PSRAM`, or one passed in).
     Kernel,
 }
 
 /// Where in PSRAM an image linked for `s` (its cached-alias U addresses, apps/app.ld.in) must live, checked against
 /// the arenas and the kernel's own ranges (physical `(offset, bytes)`) before anything is allocated or copied. The
-/// image is linked there and not relocatable, so the only valid place is its link address.
+/// image is linked there and not relocatable, so the only valid place is its link address. `KERNEL_PSRAM` is always
+/// refused; `kernel` adds ranges on top (an empty slice never switches the check off).
 pub fn psram_place(
     s: &Slot,
     exec: (usize, usize),
@@ -118,7 +119,7 @@ pub fn psram_place(
     if near(text, data, len, len) {
         return Err(PlaceError::Overlap);
     }
-    if kernel.iter().any(|&(k, kl)| near(text, k, len, kl) || near(data, k, len, kl)) {
+    if core::iter::once(&KERNEL_PSRAM).chain(kernel).any(|&(k, kl)| near(text, k, len, kl) || near(data, k, len, kl)) {
         return Err(PlaceError::Kernel);
     }
     Ok(Place { text, data, len })
@@ -201,7 +202,9 @@ mod tests {
 
     mod psram {
         use super::*;
-        use crate::palloc::{Palloc, Scrub, DATA_ARENA, EXEC_ARENA, HOLE_END, HOLE_START, PSRAM_BYTES, UNCACHED_BASE};
+        use crate::palloc::{
+            Palloc, Scrub, DATA_ARENA, EXEC_ARENA, HOLE_END, HOLE_START, KERNEL_PSRAM, PSRAM_BYTES, UNCACHED_BASE,
+        };
 
         const LEN: usize = 0x1_0000;
         /// Text 64 KB into the exec arena, data at the start of the data arena (just past the hole).
@@ -265,6 +268,21 @@ mod tests {
             assert!(k(0x2_0000 + GUARD, PAGE).is_ok(), "one guard away");
         }
 
+        /// The kernel's PSRAM is refused even when the arenas a caller passes cover it and no range is passed in.
+        #[test]
+        fn the_kernel_psram_is_refused_with_an_empty_kernel_list() {
+            let wide = (0, HOLE_START);
+            let s = |text: usize| Slot { text: CACHED_BASE + text, data: A.data, len: LEN };
+            assert_eq!(psram_place(&s(KERNEL_PSRAM.0), wide, DATA_ARENA, &[]), Err(PlaceError::Kernel));
+            assert_eq!(
+                psram_place(&s(KERNEL_PSRAM.0 - LEN), wide, DATA_ARENA, &[]),
+                Err(PlaceError::Kernel),
+                "touching"
+            );
+            assert_eq!(psram_place(&s(HOLE_START - LEN), wide, DATA_ARENA, &[]), Err(PlaceError::Kernel), "its top");
+            assert!(psram_place(&s(KERNEL_PSRAM.0 - 2 * LEN), wide, DATA_ARENA, &[]).is_ok(), "a guard below");
+        }
+
         /// An image linked for place A is refused at place B: its header points into A (#659: no relocation).
         #[test]
         fn an_image_linked_for_one_place_is_refused_at_another() {
@@ -291,7 +309,7 @@ mod tests {
                     prop_assert!(p.text >= EXEC_ARENA.0 && p.text + len <= EXEC_ARENA.0 + EXEC_ARENA.1);
                     prop_assert!(p.data >= DATA_ARENA.0 && p.data + len <= DATA_ARENA.0 + DATA_ARENA.1);
                     prop_assert!(!near(p.text, p.data, len, len));
-                    prop_assert!(kernel.iter().all(|&(o, l)| !near(p.text, o, len, l) && !near(p.data, o, len, l)));
+                    prop_assert!(kernel.iter().chain([&KERNEL_PSRAM]).all(|&(o, l)| !near(p.text, o, len, l) && !near(p.data, o, len, l)));
                     let mut a = Palloc::EMPTY;
                     a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
                     a.set_quota(0, 2 * len).unwrap();

@@ -51,6 +51,10 @@ pub const OWNER_BLOCKS: usize = 4;
 /// stays out of both (the kernel's own buffers later, and a gap far wider than a guard).
 pub const EXEC_ARENA: (usize, usize) = (0, 0x40_0000);
 pub const DATA_ARENA: (usize, usize) = (HOLE_END, PSRAM_BYTES - HOLE_END);
+/// The kernel's own PSRAM (physical `(offset, bytes)`): between the exec arena and the excluded range. No app block
+/// is ever placed in or next to it (`image::psram_place` refuses it whatever arenas it is given).
+pub const KERNEL_PSRAM: (usize, usize) = (EXEC_ARENA.0 + EXEC_ARENA.1, HOLE_START - (EXEC_ARENA.0 + EXEC_ARENA.1));
+const _: () = assert!(KERNEL_PSRAM.0 == 0x40_0000 && KERNEL_PSRAM.0 + KERNEL_PSRAM.1 == 0x54_0000);
 /// A slot whose generation reaches this is retired, never reused: an old handle can never match again (review L1).
 const GEN_MAX: u32 = 0xFF_FFFF;
 /// Live blocks at most.
