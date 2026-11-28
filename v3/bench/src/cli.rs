@@ -5,6 +5,7 @@ use crate::lock::{self, BenchGuard};
 use crate::ops;
 use crate::port;
 use crate::transport::Ssh;
+use crate::{image, loadram, perf, report};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use std::path::{Path, PathBuf};
 
@@ -78,6 +79,140 @@ pub fn command() -> Command {
                 .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
                 .arg(hold_arg()),
         )
+        .subcommand(
+            Command::new("load-ram")
+                .about("run a RAM image (ELF or esptool image) through the ROM download mode: checked against the L2MEM window first, nothing written to flash, hard-reset back into the flashed slot at the end")
+                .arg(port_arg())
+                .arg(Arg::new("image").required(true).value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("timeout").long("timeout").value_parser(value_parser!(u32).range(1..=900)).help("seconds (default 20, with --follow 120)"))
+                .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).help("ignore END, run to the timeout"))
+                .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
+                .arg(Arg::new("require-banner").long("require-banner").action(ArgAction::SetTrue).help("a missing 'lichen-v3 ' banner fails the run"))
+                .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
+                .arg(hold_arg()),
+        )
+        .subcommand(
+            Command::new("report")
+                .about("summarise run logs (CHECK/END/crash/PERF) with the commit, config and conditions as JSON and markdown; exit 1 when a run fails")
+                .arg(Arg::new("logs").required(true).num_args(1..).value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("require").long("require").action(ArgAction::Append))
+                .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
+                .arg(Arg::new("commit").long("commit").help("commit id (default: git rev-parse --short=8 HEAD)"))
+                .arg(Arg::new("config").long("config").action(ArgAction::Append).value_parser(report::parse_kv).help("key=value, repeatable"))
+                .arg(Arg::new("condition").long("condition").action(ArgAction::Append).value_parser(report::parse_kv).help("key=value, repeatable"))
+                .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("md").long("md").value_parser(value_parser!(PathBuf))),
+        )
+        .subcommand(
+            Command::new("perf")
+                .about("PERF lines of a log against v3/perf/targets.toml and the best.toml ratchet; writes results/<build>.json; exit 1 on a regression")
+                .arg(Arg::new("log").long("log").required(true).value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("build").long("build").required(true))
+                .arg(Arg::new("update-best").long("update-best").action(ArgAction::SetTrue))
+                .arg(Arg::new("perf-dir").long("perf-dir").value_parser(value_parser!(PathBuf)).hide(true)),
+        )
+        .subcommand(
+            Command::new("check-image")
+                .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>")
+                .arg(Arg::new("files").required(true).num_args(1..=2).value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue)),
+        )
+}
+
+fn opt_kv(m: &ArgMatches, id: &str) -> Vec<(String, String)> {
+    m.get_many::<(String, String)>(id).into_iter().flatten().cloned().collect()
+}
+
+fn cmd_load_ram(m: &ArgMatches) -> Result<i32> {
+    let follow = m.get_flag("follow");
+    let secs = m.get_one::<u32>("timeout").copied().unwrap_or(if follow { 120 } else { 20 });
+    let input = loadram::read_input(m.get_one::<PathBuf>("image").expect("required"))?;
+    let bin = loadram::prepare(&input, loadram::elf2image_local)?;
+    let o = loadram::LoadRamOpts {
+        secs,
+        follow,
+        judge: ops::Judge {
+            required: m.get_many::<String>("require").into_iter().flatten().cloned().collect(),
+            follow,
+            need_banner: m.get_flag("require-banner"),
+        },
+    };
+    let mut b = badge(m)?;
+    let r = loadram::load_ram(&mut b.ssh, &b.port, &bin, &o)?;
+    if let Some(p) = m.get_one::<PathBuf>("log") {
+        write_file(p, r.log.as_bytes())?;
+    }
+    println!("\n{}", crate::logparse::render(&r.report, &r.problems));
+    Ok(if r.pass() { 0 } else { 1 })
+}
+
+fn cmd_report(m: &ArgMatches) -> Result<i32> {
+    let req = required(m);
+    let mut runs = Vec::new();
+    for p in m.get_many::<PathBuf>("logs").into_iter().flatten() {
+        let text = String::from_utf8_lossy(&read_file(p)?).into_owned();
+        let label = p.file_name().map_or("log".into(), |n| n.to_string_lossy().into_owned());
+        runs.push(report::RunEntry::from_log(&label, &text, &req));
+    }
+    let r = report::BenchReport {
+        commit: m.get_one::<String>("commit").cloned().unwrap_or_else(report::current_commit),
+        config: opt_kv(m, "config"),
+        conditions: opt_kv(m, "condition"),
+        runs,
+    };
+    for e in &r.runs {
+        println!("{}\n", crate::logparse::render(&e.report, &e.problems));
+    }
+    let md = r.to_markdown();
+    print!("{md}");
+    if let Some(p) = m.get_one::<PathBuf>("json") {
+        write_file(p, r.to_json().render().as_bytes())?;
+    }
+    if let Some(p) = m.get_one::<PathBuf>("md") {
+        write_file(p, md.as_bytes())?;
+    }
+    Ok(if r.pass() { 0 } else { 1 })
+}
+
+fn cmd_perf(m: &ArgMatches) -> Result<i32> {
+    let log = String::from_utf8_lossy(&read_file(m.get_one::<PathBuf>("log").expect("required"))?).into_owned();
+    let dir = m.get_one::<PathBuf>("perf-dir").cloned().unwrap_or_else(perf::perf_dir);
+    let build = m.get_one::<String>("build").expect("required");
+    let o = perf::run(&dir, &log, build, m.get_flag("update-best")).map_err(BenchError::Usage)?;
+    for w in &o.warnings {
+        eprintln!("warning: {w}");
+    }
+    println!("{}", o.table);
+    if !o.unknown.is_empty() {
+        println!("not in targets.toml (ignored): {}", o.unknown.join(", "));
+    }
+    for r in &o.regressions {
+        eprintln!("REGRESSION: {r}");
+    }
+    Ok(if o.regressions.is_empty() { 0 } else { 1 })
+}
+
+fn cmd_check_image(m: &ArgMatches) -> Result<i32> {
+    let files: Vec<&PathBuf> = m.get_many::<PathBuf>("files").into_iter().flatten().collect();
+    let errs = match (m.get_flag("ram-text"), files.as_slice()) {
+        (true, [elf]) => image::check_ram_text(&read_file(elf)?),
+        (false, [elf, bin]) => {
+            let (elf, bin) = (read_file(elf)?, read_file(bin)?);
+            image::check_elf(&elf).and_then(|mut e| {
+                e.extend(image::check_bin(&bin)?);
+                Ok(e)
+            })
+        }
+        _ => return usage("check-image <kernel.elf> <kernel.bin> | --ram-text <elf>"),
+    }
+    .map_err(BenchError::Usage)?;
+    for e in &errs {
+        println!("check-image: {e}");
+    }
+    if errs.is_empty() {
+        println!("check-image: clean");
+    }
+    Ok(if errs.is_empty() { 0 } else { 1 })
 }
 
 /// What every badge command needs: the validated port, the lock, the transport.
@@ -169,6 +304,10 @@ pub fn main_with(args: Vec<String>) -> i32 {
         Some(("write-region", s)) => cmd_write_region(s),
         Some(("read-region", s)) => cmd_read_region(s),
         Some(("run", s)) => cmd_run(s),
+        Some(("load-ram", s)) => cmd_load_ram(s),
+        Some(("report", s)) => cmd_report(s),
+        Some(("perf", s)) => cmd_perf(s),
+        Some(("check-image", s)) => cmd_check_image(s),
         _ => usage("unknown command"),
     };
     match res {

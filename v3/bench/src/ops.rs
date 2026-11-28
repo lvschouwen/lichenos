@@ -60,7 +60,7 @@ pub fn read_table(t: &mut dyn Transport, port: &str) -> Result<std::result::Resu
 }
 
 /// Upload `data` and check the flash host has exactly those bytes.
-fn upload_checked(t: &mut dyn Transport, data: &[u8], f: RemoteFile) -> Result<()> {
+pub fn upload_checked(t: &mut dyn Transport, data: &[u8], f: RemoteFile) -> Result<()> {
     t.put(data, f)?;
     let out = t.run(&Remote::Sha256(f))?;
     let got = out.text().split_whitespace().next().unwrap_or("").to_string();
@@ -174,11 +174,22 @@ pub fn run(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> 
         console_baud: o.console_baud,
         follow: o.follow,
     };
-    judge(t.run(&Remote::Capture(cap))?, &o.required, written)
+    let j = Judge { required: o.required.clone(), follow: o.follow, need_banner: true };
+    judge(t.run(&Remote::Capture(cap))?, &j, written)
+}
+
+/// How a capture is judged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Judge {
+    pub required: Vec<String>,
+    /// The run was followed to its time limit: a missing END is expected.
+    pub follow: bool,
+    /// A missing `lichen-v3 ` banner is a problem (a probe may have none: load-ram).
+    pub need_banner: bool,
 }
 
 /// Turn a capture's output into a verdict.
-pub fn judge(out: Output, required: &[String], written: Option<Written>) -> Result<RunResult> {
+pub fn judge(out: Output, j: &Judge, written: Option<Written>) -> Result<RunResult> {
     match out.code {
         PAUSE_REFUSED => return refused("the serial logger did not release the port"),
         4 => return refused("the capture helper says the chip is not an ESP32-P4"),
@@ -187,10 +198,11 @@ pub fn judge(out: Output, required: &[String], written: Option<Written>) -> Resu
     }
     let log = out.text();
     let report = logparse::parse(&log);
-    let mut problems = logparse::verdict(&report, required);
+    let mut problems = logparse::verdict(&report, &j.required);
     if out.code == 5 && !problems.iter().any(|p| p == "no banner") {
         problems.insert(0, "no banner within the boot timeout".into());
     }
+    problems.retain(|p| (j.need_banner || p != "no banner") && !(j.follow && p.starts_with("no END")));
     Ok(RunResult { log, report, problems, written, capture_code: out.code })
 }
 
@@ -350,7 +362,7 @@ mod tests {
     #[test]
     fn no_banner_within_the_boot_timeout_fails() {
         let out = Output { code: 5, stdout: b"ESP-ROM:esp32p4\n".to_vec() };
-        let r = judge(out, &[], None).unwrap();
+        let r = judge(out, &Judge { need_banner: true, ..Judge::default() }, None).unwrap();
         assert!(r.problems.iter().any(|p| p.contains("no banner")));
     }
 

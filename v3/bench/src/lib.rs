@@ -16,11 +16,16 @@
 pub mod cli;
 pub mod error;
 pub mod esptool;
+pub mod image;
 pub mod json;
+pub mod loadram;
 pub mod lock;
 pub mod logparse;
+pub mod minitoml;
 pub mod ops;
+pub mod perf;
 pub mod port;
 pub mod region;
 pub mod remote;
+pub mod report;
 pub mod transport;

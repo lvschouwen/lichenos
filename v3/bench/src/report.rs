@@ -1,0 +1,197 @@
+//! The bench report (#661): commit id, config, conditions and results, as JSON and a short markdown block. One
+//! entry per run, so a `loop` of N cycles and a single log share the format.
+use crate::json::Json;
+use crate::logparse::{self, Report};
+use crate::perf;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunEntry {
+    pub label: String,
+    pub report: Report,
+    pub problems: Vec<String>,
+    pub perf: perf::Measured,
+}
+
+impl RunEntry {
+    pub fn from_log(label: &str, log: &str, required: &[String]) -> RunEntry {
+        let report = logparse::parse(log);
+        let problems = logparse::verdict(&report, required);
+        RunEntry { label: label.into(), report, problems, perf: perf::parse_log(log).0 }
+    }
+    pub fn pass(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BenchReport {
+    pub commit: String,
+    /// What was run: image, slot, clocks, kind of run.
+    pub config: Vec<(String, String)>,
+    /// Under what: power, reset kind, cable, host, temperature notes.
+    pub conditions: Vec<(String, String)>,
+    pub runs: Vec<RunEntry>,
+}
+
+/// `key=value` from the command line; the key is a plain word so the JSON and markdown stay readable.
+pub fn parse_kv(s: &str) -> Result<(String, String), String> {
+    let (k, v) = s.split_once('=').ok_or_else(|| format!("'{s}' is not key=value"))?;
+    if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return Err(format!("'{k}' is not a plain key"));
+    }
+    Ok((k.into(), v.into()))
+}
+
+fn kv_json(kv: &[(String, String)]) -> Json {
+    Json::Obj(kv.iter().map(|(k, v)| (k.clone(), Json::str(v))).collect())
+}
+
+impl BenchReport {
+    pub fn pass(&self) -> bool {
+        !self.runs.is_empty() && self.runs.iter().all(RunEntry::pass)
+    }
+
+    pub fn to_json(&self) -> Json {
+        let runs = self
+            .runs
+            .iter()
+            .map(|r| {
+                let checks = r
+                    .report
+                    .checks
+                    .iter()
+                    .map(|c| {
+                        Json::obj(vec![
+                            ("id", Json::str(&c.id)),
+                            ("verdict", Json::str(&c.verdict)),
+                            ("detail", Json::str(&c.detail)),
+                        ])
+                    })
+                    .collect();
+                Json::obj(vec![
+                    ("label", Json::str(&r.label)),
+                    ("verdict", Json::str(if r.pass() { "PASS" } else { "FAIL" })),
+                    ("build_id", Json::str(&r.report.build_id)),
+                    ("platform", Json::str(&r.report.platform)),
+                    ("end", r.report.end.as_ref().map_or(Json::Null, Json::str)),
+                    ("problems", Json::Arr(r.problems.iter().map(Json::str).collect())),
+                    ("checks", Json::Arr(checks)),
+                    ("perf", perf::metrics_json(&r.perf)),
+                ])
+            })
+            .collect();
+        let passed = self.runs.iter().filter(|r| r.pass()).count();
+        Json::obj(vec![
+            ("commit", Json::str(&self.commit)),
+            ("verdict", Json::str(if self.pass() { "PASS" } else { "FAIL" })),
+            ("passed", Json::Num(passed as f64)),
+            ("total", Json::Num(self.runs.len() as f64)),
+            ("config", kv_json(&self.config)),
+            ("conditions", kv_json(&self.conditions)),
+            ("runs", Json::Arr(runs)),
+        ])
+    }
+
+    pub fn to_markdown(&self) -> String {
+        let passed = self.runs.iter().filter(|r| r.pass()).count();
+        let kv = |v: &[(String, String)]| {
+            if v.is_empty() {
+                "-".to_string()
+            } else {
+                v.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
+            }
+        };
+        let mut s = format!(
+            "### v3 bench: {} ({passed}/{} runs)\n\ncommit `{}`; config: {}; conditions: {}\n\n| run | build | END | verdict | problems |\n|---|---|---|---|---|\n",
+            if self.pass() { "PASS" } else { "FAIL" },
+            self.runs.len(),
+            self.commit,
+            kv(&self.config),
+            kv(&self.conditions)
+        );
+        for r in &self.runs {
+            let probs = if r.problems.is_empty() { "-".into() } else { r.problems.join("; ").replace('|', "/") };
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {probs} |\n",
+                r.label,
+                if r.report.build_id.is_empty() { "?" } else { &r.report.build_id },
+                r.report.end.as_deref().unwrap_or("(none)"),
+                if r.pass() { "PASS" } else { "FAIL" }
+            ));
+        }
+        s
+    }
+}
+
+/// The commit of the checkout this runs in (`git rev-parse --short=8 HEAD`), or "unknown".
+pub fn current_commit() -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUN_OK: &str = include_str!("../../tools/fixtures/run-ok.log");
+
+    fn report(logs: &[&str]) -> BenchReport {
+        BenchReport {
+            commit: "684cf5f3".into(),
+            config: vec![("slot".into(), "ota_0".into())],
+            conditions: vec![("reset".into(), "hard-reset".into())],
+            runs: logs
+                .iter()
+                .enumerate()
+                .map(|(i, l)| RunEntry::from_log(&format!("cycle {}", i + 1), l, &logparse::default_required()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn json_carries_commit_config_conditions_and_per_run_results() {
+        let j = report(&[RUN_OK, "END fatal\n"]).to_json().render();
+        for want in [
+            "\"commit\": \"684cf5f3\"",
+            "\"verdict\": \"FAIL\"",
+            "\"passed\": 1",
+            "\"total\": 2",
+            "\"slot\": \"ota_0\"",
+            "\"reset\": \"hard-reset\"",
+            "\"label\": \"cycle 2\"",
+            "\"END fatal\"",
+            "\"id\": \"c6.en\"",
+        ] {
+            assert!(j.contains(want), "{want} not in {j}");
+        }
+    }
+
+    #[test]
+    fn perf_lines_are_in_the_report() {
+        let log = RUN_OK.replace("END ok", "PERF kernel.ctx_switch cycles=120\nEND ok");
+        let j = report(&[&log]).to_json().render();
+        assert!(j.contains("\"kernel.ctx_switch\""), "{j}");
+        assert!(j.contains("\"cycles\": 120"), "{j}");
+    }
+
+    #[test]
+    fn markdown_is_short_and_names_the_verdict() {
+        let md = report(&[RUN_OK]).to_markdown();
+        assert!(md.starts_with("### v3 bench: PASS (1/1 runs)"));
+        assert!(md.contains("| cycle 1 | 151b0540 | ok | PASS | - |"), "{md}");
+        assert!(!report(&[]).pass(), "no run is no pass");
+    }
+
+    #[test]
+    fn kv_needs_a_plain_key() {
+        assert_eq!(parse_kv("cpu=360"), Ok(("cpu".into(), "360".into())));
+        assert!(parse_kv("novalue").is_err());
+        assert!(parse_kv("a b=1").is_err());
+    }
+}
