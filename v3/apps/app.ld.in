@@ -1,4 +1,4 @@
-/* Lichen v3 PoC app image: linked at its slot's fixed addresses (the build fills @TEXT@ @DATA@ @LEN@).
+/* Lichen v3 PoC app image: linked at its slot's fixed addresses (the build fills @TEXT@ @DATA@ @LEN@ and the windows).
    Image = header + text + rodata + .data initialisers, all in TEXT (RX); .data/.bss/heap/stack live in DATA (RW). */
 ENTRY(_start)
 MEMORY {
@@ -16,3 +16,8 @@ SECTIONS {
   _heap_start = ALIGN(_ebss, 16);
   /DISCARD/ : { *(.eh_frame*) *(.comment) *(.riscv.attributes) }
 }
+/* The link must stay inside its window (#659 W2 A: the PSRAM places of kcore life::link_slot, or the two L2MEM / qemu
+   slots); build.sh refuses a second link at one place, so links never overlap. */
+ASSERT(ORIGIN(TEXT) >= @TWIN0@ && ORIGIN(TEXT) + LENGTH(TEXT) <= @TWIN1@, "app text outside its link window")
+ASSERT(ORIGIN(DATA) >= @DWIN0@ && ORIGIN(DATA) + LENGTH(DATA) <= @DWIN1@, "app data outside its link window")
+ASSERT(_image_end <= ORIGIN(TEXT) + LENGTH(TEXT), "app image larger than its text region")

@@ -1,47 +1,87 @@
-//! The process manager (#659): the apps prod starts at boot, their load into core 1's table, and core 1's side, which
-//! runs them for good under `ProdSup`.
-use super::{after_ms, stop};
+//! The process manager (#659): the apps prod starts at boot, their start into core 1's table, core 0's side of their
+//! lifecycle (ends, reaps, control replies), and core 1's side, which runs them for good under `ProdSup`. The
+//! mechanics are shared with the check-b lifecycle stage: `reaper` (core 0), `loader::control` and `sched` (core 1);
+//! this file holds prod's app table and policy.
+use super::stop;
 use crate::platform::{self, hw};
-use crate::sched::{self, Kernel, State, Supervise, MAX_PROCS};
-use crate::smp::{self, Msg};
-use crate::{csr, kprintln, loader, trap};
-use lichen_kcore::sched::end_encode;
+use crate::reaper::{self, Event, IMAGES, PLACED, ROGUE};
+use crate::sched::{self, Kernel, State, Supervise};
+use crate::smp::{self, Link};
+use crate::{csr, kprintln, trap};
+use lichen_kcore::sched::End;
 
-/// The apps prod starts at boot, each linked for its own app region (v3/build.sh). Phase 1 of #659: the regions are
-/// the L2MEM app slots (`app_region`); the #621 allocator replaces them in phase 2. The worker runs for good; the
-/// rogue in its PING mode makes 100 forwarded one-byte WRITEs and a newline, then exits 0 and is reclaimed.
-static WORKER: &[u8] = include_bytes!(env!("LICHEN_APP_WORKER"));
-static ROGUE: &[u8] = include_bytes!(env!("LICHEN_APP_ROGUE"));
 /// apps/worker's a0: a forwarded WRITE every this many rounds, so each app shows on the console that it is alive.
-/// 1 << 22 printed one line per app about every 28 s at CPU 360 with two apps running (bench, 980d5990): this is
-/// about one every 3.5 s.
+/// 1 << 19 was one line about every 3.5 s with two apps at CPU 360 (980d5990); with nine sharing core 1, each prints
+/// about every 15 s.
 const PING_EVERY: usize = 1 << 19;
-/// The apps by process index (name, image, a0): core 0 loads them and names them in their end lines.
-pub(super) static APPS: [(&str, &[u8], usize); 2] =
-    [("worker", WORKER, PING_EVERY), ("rogue", ROGUE, lichen_abi::rogue::PING)];
-/// How long core 1 tries to hand its last end reports to core 0 before it stops anyway.
-const REPORT_MS: u64 = 100;
+/// The apps by place = process index (name, a0), all from PSRAM (#659 W2 A): eight workers that run for good and the
+/// rogue in its PING mode, which makes 100 forwarded one-byte WRITEs and a newline, exits 0 and is reaped.
+pub(super) static APPS: [(&str, usize); PLACED] = [
+    ("worker0", PING_EVERY),
+    ("worker1", PING_EVERY),
+    ("worker2", PING_EVERY),
+    ("worker3", PING_EVERY),
+    ("worker4", PING_EVERY),
+    ("worker5", PING_EVERY),
+    ("worker6", PING_EVERY),
+    ("worker7", PING_EVERY),
+    ("rogue", lichen_abi::rogue::PING),
+];
+const _: () = assert!(ROGUE == PLACED - 1);
 
-/// App region `i`: phase 1 runs the apps in the L2MEM app slots, the one seam #621's regions replace.
-fn app_region(i: usize) -> lichen_kcore::image::Slot {
-    platform::slot(i)
-}
-
-/// Core 0 fills core 1's table (core 1 waits in its mailbox loop and does not touch it until OP_PROCS). Returns the
-/// number of apps loaded; a refused image stops the kernel.
+/// Core 0 fills core 1's table from PSRAM (core 1 waits in its mailbox loop and does not touch it until OP_PROCS).
+/// Returns the number of apps started; a refused image stops the kernel.
 pub(super) fn load_apps() -> usize {
+    // Core 1 fetches and reads the apps in PSRAM: it must run on the kernel's PMA table (smp `kmain1`, review-662a).
+    if smp::core1_pma() != smp::PMA_OK {
+        kprintln!("kernel: core 1's PMA status {}", smp::core1_pma());
+        stop("core 1 is not on the kernel's PMA table", 4);
+    }
     // SAFETY: core 1 does not use its Kernel before OP_PROCS; this is the only reference to it.
     let k = unsafe { sched::of(1) };
-    // An ended app gives its memory and view back at once.
+    // An ended L2MEM process would give its slot back at once; PSRAM processes always give their view back.
     k.reclaim = true;
-    for (i, (name, img, a0)) in APPS.iter().enumerate() {
-        if let Err(e) = loader::load(k, i, name, img, app_region(i), [*a0, 0, 0, 0], None) {
+    for (i, (name, a0)) in APPS.iter().enumerate() {
+        if let Err(e) = reaper::start_boot(k, i, name, IMAGES[i], [*a0, 0, 0, 0]) {
             kprintln!("kernel: app {name} refused: {e:?}");
             stop("an app image was refused", 2);
         }
     }
     k.current = 0;
+    let m = reaper::mem();
+    kprintln!("kernel: {} apps in PSRAM, {} KB in {} blocks", APPS.len(), m.bytes / 1024, m.blocks);
     APPS.len()
+}
+
+// Called from prod/serve.rs once its two-line hook lands (#659 W2 A, pending the owner: the edit was refused here).
+#[allow(dead_code)]
+/// Core 0, from `serve`: core 1 reported process `i`'s end (already printed). Its place goes to the reaper.
+pub(super) fn ended(i: usize, end: End) {
+    reaper::ended(i, end);
+}
+
+// Called from prod/serve.rs once its two-line hook lands (#659 W2 A, pending the owner: the edit was refused here).
+#[allow(dead_code)]
+/// Core 0, every round of `serve`: the control replies, then the reaps that can go through now.
+pub(super) fn poll(l: &mut Link) {
+    while let Some(m) = l.ctl_recv() {
+        match reaper::on_reply(m) {
+            Event::Started(i, false) => kprintln!("kernel: app {} refused by core 1 (slot busy)", name(i)),
+            Event::Unknown(m) => kprintln!("kernel: control reply {:#x} matches no request", m.op),
+            _ => {}
+        }
+    }
+    let freed = reaper::poll();
+    if freed != 0 {
+        let m = reaper::mem();
+        for i in (0..PLACED).filter(|i| freed & 1 << i != 0) {
+            kprintln!("kernel: app {} reaped, PSRAM in use {} KB in {} blocks", name(i), m.bytes / 1024, m.blocks);
+        }
+    }
+}
+
+fn name(i: usize) -> &'static str {
+    APPS.get(i).map_or("?", |a| a.0)
 }
 
 /// Core 1 on OP_PROCS: run the table core 0 loaded, for good. Its trap path from here on is the task vector
@@ -85,82 +125,25 @@ pub fn core1_run() -> ! {
 pub struct ProdSup;
 impl Supervise for ProdSup {
     fn poll(k: &mut Kernel) {
-        // Replies to forwarded calls wake their callers; they run at their next turn.
+        // Core 0's control requests (start, kill, snapshot), then the replies to forwarded calls, which wake their
+        // callers (they run at their next turn), then the end reports.
+        crate::loader::control(k);
         crate::forward::drain(k);
-        report_ends(k);
+        sched::report_ends(k);
         if smp::core0_stopped() {
             // Nobody serves the console or the calls any more: stop here too rather than run blind.
             stop("core 0 stopped", 5);
         }
     }
-    /// Every app is blocked on a forwarded call or ended. With one still alive, core 1 sleeps in `wfi` inside the
-    /// trap (MIE is clear, the pending tick line wakes it), counts the ticks and takes the replies until an app is
-    /// Ready. With none left it stops (`all_ended`).
+    /// Every app is blocked on a forwarded call or ended, or none is left: core 1 sleeps in `wfi` inside the trap and
+    /// takes the replies and core 0's requests until an app is Ready (`sched::wait_ready`). No app left is a state
+    /// like any other: core 0 may start one (OP_START).
     fn nothing_runnable(k: &mut Kernel) {
-        if !k.procs.iter().any(|p| p.state.alive()) {
-            all_ended(k);
-        }
-        let line = lichen_kcore::trap::IRQ_MTIMER as usize;
-        // The wait is idle time, not the kernel's (review-659 L3): the kernel's span ends here and starts again after
-        // it; each wfi is metered on its own (at most one tick), so no span gets near the u32 wrap of mcycle's low word.
-        k.kernel_time.charge(csr::mcycle() as u32);
-        while !k.procs.iter().any(|p| p.state == State::Ready) {
-            k.idle_time.resume(csr::mcycle() as u32);
-            hw::trap::wfi();
-            k.idle_time.charge(csr::mcycle() as u32);
-            k.idle_wakeups = k.idle_wakeups.wrapping_add(1);
-            if hw::clic::line(line)[0] & 1 != 0 {
-                platform::timer_rearm();
-                k.ticks += 1;
-            }
-            crate::forward::drain(k);
-            report_ends(k);
-            if smp::core0_stopped() {
-                // A blocked caller's reply will never come: stop here, as `poll` does.
-                stop("core 0 stopped", 5);
-            }
-        }
-        k.kernel_time.resume(csr::mcycle() as u32);
+        sched::wait_ready(k, Self::poll);
     }
     /// Only core 1 runs processes in prod, and its console is core 0's service. A process on core 0 (phase 2) would
     /// forward to itself and wait for good (review-659 L5).
     fn forwards(_k: &Kernel) -> bool {
         smp::hartid() == 1
-    }
-}
-
-/// Hand core 0 an OP_END for every process that ended since the last call; one the full mailbox refused is tried again
-/// at the next trap. True once every ended process is reported. Core 1's trap path only.
-fn report_ends(k: &mut Kernel) -> bool {
-    let mut all = true;
-    for i in 0..MAX_PROCS {
-        let p = &mut k.procs[i];
-        if p.state != State::Ended || p.end_reported {
-            continue;
-        }
-        let Some(end) = p.end else { continue };
-        let m = Msg { op: smp::OP_END, seq: 0, a: end_encode(i, end, p.ended_tick) };
-        // SAFETY: core 1's trap path; the mailbox loop holds no borrow meanwhile (prod never returns to it).
-        if unsafe { smp::c1() }.tx.push(m).is_ok() {
-            p.end_reported = true;
-        } else {
-            all = false;
-        }
-    }
-    all
-}
-
-/// No app is left: report the last ends, then stop core 1 with code 0. Core 1 prints nothing itself (its raw output
-/// would run into core 0's end lines): core 0 takes the reports first (`Link::try_recv`), then logs the stop and
-/// parks too. The tick goes off first, so neither hart spins.
-fn all_ended(k: &mut Kernel) -> ! {
-    let deadline = after_ms(REPORT_MS);
-    while !report_ends(k) && hw::clint::mtime() < deadline {
-        core::hint::spin_loop();
-    }
-    platform::timer_stop();
-    smp::post_exit(0);
-    loop {
-        hw::trap::wfi();
     }
 }

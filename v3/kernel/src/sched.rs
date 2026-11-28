@@ -17,8 +17,9 @@ use lichen_kcore::forward::Calls;
 use lichen_kcore::sched::{over_budget, pick_next};
 use lichen_kcore::view::View;
 
-/// Process slots per hart: two apps and an idle process.
-pub const MAX_PROCS: usize = 3;
+/// Process slots per hart (#659 W2 A): at least 8 resident apps and room to start more (a check stage uses three: two
+/// apps and an idle process).
+pub const MAX_PROCS: usize = 10;
 const HARTS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,6 +81,9 @@ pub struct Pcb {
     /// prod (#659): core 0 has this process's end (OP_END), so it is reported once.
     #[cfg_attr(feature = "check", allow(dead_code))]
     pub end_reported: bool,
+    /// The process runs from PSRAM blocks core 0's reaper owns (#659 W2 A): at its end only its view is dropped here
+    /// (`pmp::view_dropped`, on this hart), the zeroing is the reaper's.
+    pub psram: bool,
 }
 impl Pcb {
     pub const EMPTY: Self = Self {
@@ -104,6 +108,7 @@ impl Pcb {
         call_n: 0,
         call_max: 0,
         end_reported: false,
+        psram: false,
     };
 }
 
@@ -119,6 +124,15 @@ pub trait Supervise {
     fn forwards(k: &Kernel) -> bool;
 }
 
+/// Drop process `p`'s view, if it holds one (#664/#670): a view with PSRAM grants must reach `pmp::view_dropped` on
+/// the hart it was built for, or its owner's blocks are never reaped. The next reload publishes the drop (`reload`).
+pub fn drop_view(k: &mut Kernel, i: usize) {
+    if let Some(v) = k.procs[i].view.take() {
+        k.reload |= v.tag().is_some();
+        pmp::view_dropped(v);
+    }
+}
+
 #[cfg(feature = "check")]
 pub type Sup = CheckSup;
 #[cfg(not(feature = "check"))]
@@ -132,6 +146,10 @@ pub enum Supervisor {
     Harness,
     #[cfg(feature = "esp32p4")]
     Procs,
+    /// The check-b lifecycle stage (#659 W2 A, `bringup_life`): PSRAM processes started, killed and reaped while
+    /// they run, with prod's control path. check-b only (check-a has no room for it).
+    #[cfg(all(feature = "esp32p4", not(feature = "check-a")))]
+    Life,
 }
 
 /// The check build's supervisor: whatever the hart's table names (`Kernel::sup`).
@@ -144,19 +162,30 @@ impl Supervise for CheckSup {
             Supervisor::Harness => crate::tests::poll(k),
             #[cfg(feature = "esp32p4")]
             Supervisor::Procs => crate::procs::poll(k),
+            #[cfg(all(feature = "esp32p4", not(feature = "check-a")))]
+            Supervisor::Life => crate::bringup_life::poll(k),
         }
     }
     fn nothing_runnable(k: &mut Kernel) {
+        #[cfg(all(feature = "esp32p4", not(feature = "check-a")))]
+        if k.sup == Supervisor::Life {
+            return crate::bringup_life::nothing_runnable(k);
+        }
         kprintln!("sched: nothing runnable");
         match k.sup {
             Supervisor::Harness => crate::tests::finish(k),
             #[cfg(feature = "esp32p4")]
             Supervisor::Procs => crate::procs::finish(k),
+            #[cfg(all(feature = "esp32p4", not(feature = "check-a")))]
+            Supervisor::Life => unreachable!(),
         }
     }
     #[cfg(feature = "esp32p4")]
     fn forwards(k: &Kernel) -> bool {
-        k.sup == Supervisor::Procs
+        #[cfg(not(feature = "check-a"))]
+        return matches!(k.sup, Supervisor::Procs | Supervisor::Life);
+        #[cfg(feature = "check-a")]
+        return k.sup == Supervisor::Procs;
     }
 }
 
@@ -234,11 +263,25 @@ pub struct Kernel {
     /// The kernel's own time: trap entry to the resume of the next process, summed over every trap. With the meters of
     /// the processes it adds up to the stage's wall clock (`stage_cycles`).
     pub kernel_time: Meter,
-    /// prod (#659, review L3): core 1's time in `wfi` with nothing Ready, and how often it woke there.
-    #[cfg(not(feature = "check"))]
+    /// Core 1's time in `wfi` with nothing Ready, and how often it woke there (#659, review L3; `wait_ready`).
+    #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+    #[cfg_attr(feature = "check-a", allow(dead_code))]
     pub idle_time: Meter,
-    #[cfg(not(feature = "check"))]
+    #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+    #[cfg_attr(feature = "check-a", allow(dead_code))]
     pub idle_wakeups: u32,
+    /// A view with PSRAM grants was dropped (`drop_view`) or a process was installed in the current slot: the next
+    /// return to U goes through a real PMP reload, which publishes the drop (#664 fence) and loads the right view.
+    pub reload: bool,
+    /// The check-b lifecycle stage ends once this is set (OP_STOP) and no process is alive.
+    #[cfg(feature = "check")]
+    #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+    #[cfg_attr(feature = "check-a", allow(dead_code))]
+    pub stop: bool,
+    /// A control reply the full queue refused, sent again before the next request is taken (`control`).
+    #[cfg(feature = "esp32p4")]
+    #[cfg_attr(feature = "check-a", allow(dead_code))]
+    pub ctl_out: Option<crate::smp::Msg>,
     /// mcycle the stage took on its hart (set by `procs::stage`): the wall clock the meters add up to.
     #[cfg(feature = "check")]
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
@@ -281,10 +324,13 @@ impl Kernel {
             deadline: None,
             reclaim: false,
             kernel_time: Meter::new(),
-            #[cfg(not(feature = "check"))]
             idle_time: Meter::new(),
-            #[cfg(not(feature = "check"))]
             idle_wakeups: 0,
+            reload: false,
+            #[cfg(feature = "check")]
+            stop: false,
+            #[cfg(feature = "esp32p4")]
+            ctl_out: None,
             #[cfg(feature = "check")]
             stage_cycles: 0,
             preempts: [[0; MAX_PROCS]; MAX_PROCS],
@@ -380,14 +426,19 @@ pub fn end_proc(k: &mut Kernel, i: usize, why: End) {
     // A call in flight is forgotten: its late reply is stale and cannot wake the next process in this slot.
     k.calls.cancel(i);
     k.handles.release_owner(i);
-    if k.reclaim && Some(i) != k.idle {
+    if k.procs[i].psram {
+        // A PSRAM process always gives its view back: core 0's reaper frees and zeroes its blocks once this hart
+        // published the drop (#664). Zeroing 128 KB here, in the trap with the tick masked, is not this hart's job.
+        drop_view(k, i);
+    } else if k.reclaim && Some(i) != k.idle {
         reclaim(&mut k.procs[i]);
+        drop_view(k, i);
     }
 }
 
-/// Zero what the process held in its slot and forget its PMP view. The kernel is in M mode, so the process's own view
-/// (still loaded until the next switch) does not stand in the way. The idle process is never reclaimed: its "slot" is
-/// the kernel's U stub page.
+/// Zero what the process held in its L2MEM slot. The kernel is in M mode, so the process's own view (still loaded
+/// until the next switch) does not stand in the way. The idle process is never reclaimed: its "slot" is the kernel's U
+/// stub page. Its view goes with `drop_view`.
 fn reclaim(p: &mut Pcb) {
     let c0 = csr::mcycle() as u32;
     for (addr, len) in reclaim_ranges(&p.slot, p.image_len) {
@@ -396,7 +447,6 @@ fn reclaim(p: &mut Pcb) {
         // hart runs it.
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
     }
-    p.view = None;
     p.reclaim_cycles = (csr::mcycle() as u32).wrapping_sub(c0);
 }
 
@@ -451,7 +501,8 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     }
     Sup::poll(k);
     mark!(marks[2]);
-    if !switch && k.procs[cur].state == State::Ready && keep_running(k, cur) {
+    // A drop to publish or a new process in this slot (`reload`): through `schedule`, which reloads the PMP.
+    if !switch && k.procs[cur].state == State::Ready && !k.reload && keep_running(k, cur) {
         return &mut k.procs[cur].ctx;
     }
     let next = schedule(k);
@@ -511,6 +562,7 @@ fn load_view(k: &mut Kernel, i: usize) {
     #[cfg(feature = "perf")]
     let c0 = csr::mcycle() as u32;
     let _writes = pmp::switch(v);
+    k.reload = false;
     #[cfg(feature = "perf")]
     {
         let c = (csr::mcycle() as u32).wrapping_sub(c0);
@@ -529,9 +581,64 @@ pub fn schedule(k: &mut Kernel) -> *mut Context {
         }
         Sup::nothing_runnable(k);
     };
-    if i != k.current || !k.procs[i].view.as_ref().is_some_and(pmp::holds) {
+    if i != k.current || k.reload || !k.procs[i].view.as_ref().is_some_and(pmp::holds) {
         load_view(k, i);
     }
     k.current = i;
     &mut k.procs[i].ctx
+}
+
+/// Hand core 0 an OP_END for every process that ended since the last call; one the full mailbox refused is tried again
+/// at the next trap. True once every ended process is reported. Core 1's trap path only (prod and the lifecycle stage).
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(feature = "check-a", allow(dead_code))]
+pub fn report_ends(k: &mut Kernel) -> bool {
+    let mut all = true;
+    for (i, p) in k.procs.iter_mut().enumerate() {
+        if p.state != State::Ended || p.end_reported {
+            continue;
+        }
+        let Some(end) = p.end else { continue };
+        let m = crate::smp::Msg {
+            op: crate::smp::OP_END,
+            seq: 0,
+            a: lichen_kcore::sched::end_encode(i, end, p.ended_tick),
+        };
+        // SAFETY: core 1's trap path; its mailbox loop holds no borrow meanwhile (it waits in the stage or never runs).
+        if unsafe { crate::smp::c1() }.tx.push(m).is_ok() {
+            p.end_reported = true;
+        } else {
+            all = false;
+        }
+    }
+    all
+}
+
+/// Nothing is Ready: sleep in `wfi` inside the trap (MIE is clear, the pending tick line wakes it), count the ticks and
+/// run the supervisor's `each` (control requests, replies, end reports) until a process is Ready. Every view dropped
+/// meanwhile is published at once (`pmp::ack_drops`, review-664 F3): no switch may come for a while, and core 0's
+/// reaper waits for it. The wait is idle time, not the kernel's (review-659 L3): each wfi is metered on its own (at
+/// most one tick), so no span gets near the u32 wrap of mcycle's low word.
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(feature = "check-a", allow(dead_code))]
+pub fn wait_ready(k: &mut Kernel, mut each: impl FnMut(&mut Kernel)) {
+    use crate::platform::hw;
+    let line = lichen_kcore::trap::IRQ_MTIMER as usize;
+    k.kernel_time.charge(csr::mcycle() as u32);
+    pmp::ack_drops();
+    while !k.procs.iter().any(|p| p.state == State::Ready) {
+        k.idle_time.resume(csr::mcycle() as u32);
+        hw::trap::wfi();
+        k.idle_time.charge(csr::mcycle() as u32);
+        k.idle_wakeups = k.idle_wakeups.wrapping_add(1);
+        if hw::clic::line(line)[0] & 1 != 0 {
+            platform::timer_rearm();
+            k.ticks += 1;
+        }
+        each(k);
+        pmp::ack_drops();
+    }
+    // ack_drops loaded a view that grants nothing: the process that is Ready now gets its own (`schedule`).
+    k.reload = true;
+    k.kernel_time.resume(csr::mcycle() as u32);
 }

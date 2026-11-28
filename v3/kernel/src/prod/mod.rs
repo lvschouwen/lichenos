@@ -9,8 +9,8 @@
 //!    them under its 1 ms tick for good, core 0 serves their forwarded syscalls and sleeps in `wfi` between requests.
 //!
 //! One trap vector (task_trap_entry, trap.S) on both harts from their first instruction: with mscratch 0 a trap in
-//! kernel code is `kernel_fault`. Each app's end is printed by core 0 (OP_END from core 1); once no app is left core 1
-//! stops, and core 0 after it. Nothing here writes flash. A fault or a kernel stop logs what it can and parks with the
+//! kernel code is `kernel_fault`. Each app's end is printed by core 0 (OP_END from core 1) and its place reaped
+//! (`procmgr`, #659 W2 A); with no app left core 1 idles in `wfi` with its tick (and heartbeat) running. Nothing here writes flash. A fault or a kernel stop logs what it can and parks with the
 //! tick off; a crash record and a bounded reset come with #615's boot contract.
 //!
 //! Split by role (#659 phase 2), so the phase 2 slices each own one file:

@@ -1,11 +1,17 @@
 //! App image loader. An image is linked for one slot (fixed addresses, see apps/app.ld.in) and starts with a header:
 //! magic, ABI version, entry, heap start, image end. Everything in the header is checked against the slot before a
 //! single byte is copied; a bad image is refused and nothing runs. The process's PMP view is planned here too (#617).
+//!
+//! PSRAM apps (#659 W2 A): core 0's reaper places, loads and views an image (`reaper::prepare`) and hands the result
+//! over as a `Prepared`; `install` makes it a process. Before OP_PROCS core 0 installs straight into core 1's table;
+//! later through `post` and OP_START, which core 1 takes in its trap path (`control`).
 use crate::sched::{Kernel, Pcb, State};
 use crate::trap::Context;
 
 pub use lichen_kcore::image::{validate, LoadError, Slot, STACK_RESERVE};
 
+// prod loads no L2MEM app since #659 W2 A (its apps are PSRAM ones, `install`); the check stages still do.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
 pub fn load(
     k: &mut Kernel,
     i: usize,
@@ -37,6 +43,8 @@ pub fn load(
     ctx.regs[10..14].copy_from_slice(&args);
     // The view is planned and checked here, once: a switch to this process only loads it (#617).
     let view = Some(crate::pmp::app_view(slot.text, slot.data, slot.len));
+    // The slot's last view goes through the drop hook, never just overwritten (#664: its owner would stay ViewLive).
+    crate::sched::drop_view(k, i);
     k.procs[i] = Pcb {
         state: State::Ready,
         ctx,
@@ -50,4 +58,169 @@ pub fn load(
         ..Pcb::EMPTY
     };
     Ok(())
+}
+
+/// A PSRAM process core 0 prepared (`reaper::prepare`): its place, entry, heap start, image length and its view, built
+/// for hart 1 from the grants of its two blocks.
+#[cfg(feature = "esp32p4")]
+pub struct Prepared {
+    pub name: &'static str,
+    pub slot: Slot,
+    pub entry: usize,
+    pub heap: usize,
+    pub image_len: usize,
+    pub view: lichen_kcore::view::View,
+}
+
+/// Make `p` process `i`, Ready with `args` in a0..a3. Refused (and `p` handed back) while slot `i` holds a live process
+/// or is lent to a forwarded call of its last one (#619). The slot's last view is dropped first (`drop_view`).
+#[cfg(feature = "esp32p4")]
+// The Prepared goes back to the caller on a refusal: its view must still reach `pmp::view_dropped` on its hart.
+#[allow(clippy::result_large_err)]
+pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Result<(), Prepared> {
+    if i >= crate::sched::MAX_PROCS || k.procs[i].state.alive() || k.calls.busy(i) {
+        return Err(p);
+    }
+    crate::sched::drop_view(k, i);
+    let mut ctx = Context::ZERO;
+    ctx.pc = p.entry;
+    ctx.regs[2] = p.slot.data + p.slot.len; // sp
+    ctx.regs[10..14].copy_from_slice(&args);
+    k.procs[i] = Pcb {
+        state: State::Ready,
+        ctx,
+        name: p.name,
+        slot: p.slot,
+        view: Some(p.view),
+        heap_start: p.heap,
+        brk: p.heap,
+        image_len: p.image_len,
+        psram: true,
+        ..Pcb::EMPTY
+    };
+    // The slot may be the current one (its process just ended): its view must be loaded before U runs again.
+    k.reload = true;
+    Ok(())
+}
+
+/// The hand-off cells, by core 1 process index (#659 W2 A): a `View` is neither Copy nor small, so it does not travel
+/// in a message. Ownership moves with the messages, as the bounce buffers' does (forward.rs): core 0 owns cell `i`
+/// until it pushes OP_START for it (release), core 1 from its pop (acquire) until its reply, core 0 again after it.
+#[cfg(feature = "esp32p4")]
+struct Handoff {
+    /// Uninitialised in .bss (an `Option<Prepared>` table sat in .data: 1.8 KB of the loaded image); `full` says
+    /// whether `p` holds a value.
+    p: core::mem::MaybeUninit<Prepared>,
+    full: bool,
+}
+#[cfg(feature = "esp32p4")]
+static HANDOFF: [crate::global::Global<Handoff>; crate::sched::MAX_PROCS] =
+    [const { crate::global::Global::new(Handoff { p: core::mem::MaybeUninit::uninit(), full: false }) };
+        crate::sched::MAX_PROCS];
+
+/// Core 0: put `p` in cell `i` before OP_START. Hands `p` back if the cell is taken (a start still in flight).
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(feature = "check-a", allow(dead_code))]
+#[allow(clippy::result_large_err)] // as `install`
+pub fn post(i: usize, p: Prepared) -> Result<(), Prepared> {
+    let Some(c) = HANDOFF.get(i) else { return Err(p) };
+    // SAFETY: core 0 owns the cell between core 1's last reply for `i` and the next OP_START (see HANDOFF).
+    let c = unsafe { c.get() };
+    if c.full {
+        return Err(p);
+    }
+    c.p.write(p);
+    c.full = true;
+    Ok(())
+}
+
+/// Core 1, on OP_START: take cell `i`.
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(feature = "check-a", allow(dead_code))]
+fn take(i: usize) -> Option<Prepared> {
+    // SAFETY: core 1 owns the cell from the OP_START pop until its reply (see HANDOFF).
+    let c = unsafe { HANDOFF.get(i)?.get() };
+    // SAFETY: `full` says `p` was written by `post` and not taken since.
+    core::mem::take(&mut c.full).then(|| unsafe { c.p.assume_init_read() })
+}
+
+/// Core 1's trap path: the control requests core 0 queued (OP_START, OP_KILL, OP_SNAP; check-b adds OP_STOP). One
+/// reply per request on the control queue; a reply the full queue refused is sent before the next request is taken.
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(feature = "check-a", allow(dead_code))]
+pub fn control(k: &mut Kernel) {
+    use crate::smp::{self, Msg, REPLY};
+    loop {
+        // SAFETY: core 1's trap path; the mailbox loop holds no borrow meanwhile (it waits in the stage or never runs).
+        let ends = unsafe { smp::c1() };
+        if let Some(r) = k.ctl_out.take() {
+            if let Err(r) = ends.ctl_tx.push(r) {
+                k.ctl_out = Some(r);
+                return;
+            }
+        }
+        let Some(m) = ends.ctl_rx.pop() else { return };
+        let a = request(k, m);
+        k.ctl_out = Some(Msg { op: m.op | REPLY, seq: m.seq, a });
+    }
+}
+
+/// One control request on core 1: the reply words.
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(feature = "check-a", allow(dead_code))]
+fn request(k: &mut Kernel, m: crate::smp::Msg) -> [u32; 6] {
+    use crate::smp;
+    use lichen_kcore::life::{CTL_BAD, CTL_BUSY, CTL_EMPTY, CTL_NOT_ALIVE, CTL_OK};
+    let i = m.a[0] as usize;
+    if i >= crate::sched::MAX_PROCS {
+        return [m.a[0], CTL_BAD, 0, 0, 0, 0];
+    }
+    let code = match m.op {
+        smp::OP_START => match take(i) {
+            None => CTL_EMPTY,
+            Some(p) => match install(k, i, p, core::array::from_fn(|n| m.a[1 + n] as usize)) {
+                Ok(()) => {
+                    // Code core 0 loaded since this hart last ran must be fetched fresh: core 0 synced both ICaches
+                    // (`psram::load_image`), fence.i is the fetching hart's own.
+                    // SAFETY: fence.i only orders this hart's instruction fetch after earlier stores.
+                    unsafe { core::arch::asm!(".option push", ".option arch, +zifencei", "fence.i", ".option pop") };
+                    CTL_OK
+                }
+                Err(p) => {
+                    // Refused: its view still goes through this hart's drop hook, or the owner stays ViewLive and
+                    // its blocks are never reaped.
+                    k.reload = true;
+                    crate::pmp::view_dropped(p.view);
+                    CTL_BUSY
+                }
+            },
+        },
+        smp::OP_KILL if k.procs[i].state.alive() => {
+            crate::sched::end_proc(k, i, crate::sched::End::Killed);
+            CTL_OK
+        }
+        smp::OP_KILL => CTL_NOT_ALIVE,
+        smp::OP_SNAP => return snap(k, i).encode(),
+        #[cfg(feature = "check")]
+        smp::OP_STOP => {
+            k.stop = true;
+            CTL_OK
+        }
+        _ => CTL_BAD,
+    };
+    [m.a[0], code, 0, 0, 0, 0]
+}
+
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(feature = "check-a", allow(dead_code))]
+fn snap(k: &Kernel, i: usize) -> lichen_kcore::life::Snap {
+    use lichen_kcore::life::{Snap, SNAP_BLOCKED, SNAP_ENDED, SNAP_FREE, SNAP_READY};
+    let p = &k.procs[i];
+    let state = match p.state {
+        State::Free => SNAP_FREE,
+        State::Ready => SNAP_READY,
+        State::Blocked => SNAP_BLOCKED,
+        State::Ended => SNAP_ENDED,
+    };
+    Snap { proc: i, state, ticks: p.ticks, syscalls: p.syscalls, cycles: p.meter.cycles() }
 }

@@ -10,6 +10,7 @@ pub mod forward;
 pub mod handles;
 pub mod image;
 pub mod l2;
+pub mod life;
 pub mod mailbox;
 pub mod nor;
 pub mod palloc;

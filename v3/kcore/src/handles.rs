@@ -2,8 +2,10 @@
 //! closing or the owner's death bumps the generation, so stale copies and copies stolen from another app fail.
 use lichen_abi::err;
 
-pub const SLOTS: usize = 8;
+/// Handles in the table, all processes of a hart together (#659 W2 A: 9 resident apps open one each, room to spare).
+pub const SLOTS: usize = 32;
 pub const PER_APP: usize = 4;
+const _: () = assert!(SLOTS.is_multiple_of(PER_APP));
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -87,10 +89,11 @@ mod tests {
             assert!(h.open(0) >= 0);
         }
         assert_eq!(h.open(0), err::EMFILE);
-        for _ in 0..(SLOTS - PER_APP) {
-            assert!(h.open(1) >= 0);
+        // The rest of the table, PER_APP per owner (SLOTS is a multiple of PER_APP).
+        for n in 0..(SLOTS - PER_APP) {
+            assert!(h.open(1 + n / PER_APP) >= 0);
         }
-        assert_eq!(h.open(2), err::EMFILE);
+        assert_eq!(h.open(SLOTS), err::EMFILE);
     }
     #[test]
     fn release_owner_invalidates_copies() {

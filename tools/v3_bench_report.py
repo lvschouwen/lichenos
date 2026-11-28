@@ -14,8 +14,10 @@ Default required ids: boot.hart image.layout c6.strap c6.en l2.cache l2.fit. A b
 half's own ids (HALF_REQUIRED): check-a timer.ticks psram.init, check-b proc.run iso.summary.
 
 --prod judges a run of the persistent kernel (#659, `--follow`): no CHECK rows and no END, it runs until the host
-resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` is seen, the rogue ends with `exit 0`, the
-worker prints at least PROD_MIN_AFTER lines after that end and never ends, and no stop, fault or panic line appears.
+resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` names at least PROD_MIN_APPS apps (#659 W2 A:
+eight resident workers and the rogue, all from PSRAM), the rogue ends with `exit 0` and is reaped after that, at least
+PROD_MIN_RESIDENT distinct workers each print at least PROD_MIN_AFTER lines after the rogue's end and none ends, and
+no stop, fault, panic or refusal line appears.
 """
 import re
 import sys
@@ -35,8 +37,12 @@ PROD_BANNER = re.compile(r"lichen-v3 (\S+) platform (\S+) abi \S+ prod$")
 READY = re.compile(r"^kernel ready: (\d+) apps")
 APP_END = re.compile(r"^kernel: app (\S+) ended: (.*) at tick (\d+)$")
 APP_LINE = re.compile(r"^\[c1 (\S+)\] ")
+REAPED = re.compile(r"^kernel: app (\S+) reaped")
 FATAL = re.compile(r"KERNEL (STOP|FAULT|PANIC)|NESTED FAULT|^core1: exit|^kernel: core 1 stopped|^kernel: app .* refused")
 PROD_MIN_AFTER = 2
+PROD_MIN_APPS = 9
+PROD_MIN_RESIDENT = 8
+WORKER = re.compile(r"^worker\d*$")
 
 
 @dataclass
@@ -96,6 +102,7 @@ class ProdReport:
     ready: "int | None" = None
     ends: list = field(default_factory=list)  # (app, how, line number)
     lines: list = field(default_factory=list)  # (app, line number)
+    reaped: list = field(default_factory=list)  # (app, line number)
     fatal: list = field(default_factory=list)
 
 
@@ -111,29 +118,38 @@ def parse_prod(text: str) -> ProdReport:
             r.ends.append((m.group(1), m.group(2), n))
         elif m := APP_LINE.match(line):
             r.lines.append((m.group(1), n))
+        elif m := REAPED.match(line):
+            r.reaped.append((m.group(1), n))
         if FATAL.search(line):
             r.fatal.append(line)
     return r
 
 
 def verdict_prod(r: ProdReport) -> list:
-    """Problems of a prod run, empty when it is clean: the worker runs for good, the rogue pings and exits 0."""
+    """Problems of a prod run, empty when it is clean: the workers run for good, the rogue pings, exits 0, is reaped."""
     problems = []
     if not r.build_id:
         problems.append("no prod banner")
     if r.ready is None:
         problems.append("no 'kernel ready'")
+    elif r.ready < PROD_MIN_APPS:
+        problems.append(f"kernel ready with {r.ready} apps (want {PROD_MIN_APPS})")
     problems.extend(f"stop line: {f}" for f in r.fatal)
     rogue = [e for e in r.ends if e[0] == "rogue"]
     if not rogue:
         problems.append("rogue never ended")
     elif rogue[0][1] != "exit 0":
         problems.append(f"rogue ended: {rogue[0][1]}")
-    problems.extend(f"worker ended: {how}" for app, how, _ in r.ends if app == "worker")
+    problems.extend(f"{app} ended: {how}" for app, how, _ in r.ends if WORKER.match(app))
     after = rogue[0][2] if rogue else -1
-    alive = sum(1 for app, n in r.lines if app == "worker" and n > after)
-    if alive < PROD_MIN_AFTER:
-        problems.append(f"worker printed {alive} lines after the rogue's end (want {PROD_MIN_AFTER})")
+    if rogue and not any(app == "rogue" and n > after for app, n in r.reaped):
+        problems.append("rogue never reaped")
+    workers = sorted({a for a, _ in r.lines if WORKER.match(a)})
+    alive = [w for w in workers if sum(1 for a, n in r.lines if a == w and n > after) >= PROD_MIN_AFTER]
+    if len(alive) < PROD_MIN_RESIDENT:
+        problems.append(
+            f"{len(alive)} workers printed {PROD_MIN_AFTER} lines after the rogue's end (want {PROD_MIN_RESIDENT})"
+        )
     return problems
 
 
@@ -208,6 +224,7 @@ def parse_console(text: str, sent: list) -> list:
 def render_prod(r: ProdReport, problems: list) -> str:
     out = [f"build {r.build_id or '?'}  prod  apps {r.ready if r.ready is not None else '?'}"]
     out.extend(f"  end {app}: {how}" for app, how, _ in r.ends)
+    out.extend(f"  reaped {app}" for app, _ in r.reaped)
     for app in sorted({a for a, _ in r.lines}):
         out.append(f"  lines {app}: {sum(1 for a, _ in r.lines if a == app)}")
     out.append("RESULT: " + ("PASS" if not problems else "FAIL"))

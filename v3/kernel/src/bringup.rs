@@ -234,7 +234,10 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     } else {
         u_page();
     }
-    let core1 = crate::bringup_core1::run(&mut t);
+    let mut core1 = crate::bringup_core1::run(&mut t);
+    // #659 W2 A: core 1's PMA read back (both halves), then check-b's PSRAM lifecycle stage on core 1.
+    crate::bringup_life::core1_pma(&mut t, &mut core1);
+    crate::bringup_life::run(&mut t, &mut core1);
     if PLATFORM_ROWS {
         // Core-local U rows go last: a hang there must not hide the rows before them.
         crate::bringup_u::core_local_rows(&mut t);

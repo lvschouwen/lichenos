@@ -1,2 +1,387 @@
-//! The lifecycle bench rows (#659 phase 2, check-b): an empty seam until the lifecycle slice fills it, so that slice
-//! never edits main.rs.
+//! The lifecycle rows (#659 W2 A): core 1's PMA read back (both halves, review-662a), and on check-b the PSRAM process
+//! lifecycle with prod's own mechanics. Core 0 starts the eight workers from PSRAM into core 1's table (`reaper`), core
+//! 1 runs them in the lifecycle stage (`stage`, supervisor `Life`: prod's control, end reports and `wfi` wait), and
+//! core 0 drives exit, fault and kill of the rogue, then 100 kill/reap/start cycles of the workers, while core 1 runs.
+//! The memory counters (`reaper::mem`) must come back to where they were after each step, and to the boot value after
+//! the stop: nothing leaks.
+//!
+//! Core 1 prints nothing here (its console is raw); core 0 judges from the end reports, the control replies and the
+//! snapshots.
+use crate::bringup::{begin, record};
+use crate::smp::{self, Link};
+use lichen_kcore::check::Tally;
+
+/// `core1.pma`: core 1 programmed `core1_entries` over the ROM table in `kmain1` and reads every one back; no entry is
+/// locked and the uncached PSRAM alias is read-only for M there too (#662's alias rule).
+pub fn core1_pma(t: &mut Tally, l: &mut Option<Link>) {
+    let Some(l) = l.as_mut() else { return };
+    begin("core1.pma");
+    let r = l.call(smp::OP_PMA, [0; 6], 100).map(|m| m.a);
+    let want = (1 << lichen_kcore::pma::core1_entries().len()) - 1;
+    let ok = r.is_some_and(|a| a[0] == smp::PMA_OK && a[1] == want && a[2] == 0 && a[3] == 1);
+    let a = r.unwrap_or([u32::MAX; 6]);
+    record(
+        t,
+        "core1.pma",
+        Some(ok),
+        format_args!(
+            "status {} (1 = programmed over the ROM table), entries read back {:#x} of {want:#x}, {} locked, alias rule {}",
+            a[0], a[1], a[2], a[3]
+        ),
+    );
+}
+
+/// The lifecycle stage is check-b's (check-a has no room for it): a check-a build has no rows here.
+#[cfg(feature = "check-a")]
+pub fn run(_t: &mut Tally, _l: &mut Option<Link>) {}
+
+#[cfg(not(feature = "check-a"))]
+pub use stage::{nothing_runnable, poll, run, stage};
+
+/// check-b's lifecycle stage and its rows (see the module doc).
+#[cfg(not(feature = "check-a"))]
+mod stage {
+    use crate::bringup::{begin, record, PLATFORM_ROWS, PROCESS_ROWS};
+    use crate::platform::{self, hw};
+    use crate::reaper::{self, Event, IMAGES, ROGUE, WORKERS};
+    use crate::sched::{self, Kernel, State, Supervisor, MAX_PROCS};
+    use crate::smp::{self, Link, Msg, REPLY};
+    use crate::{csr, trap};
+    use lichen_abi::rogue;
+    use lichen_kcore::check::Tally;
+    use lichen_kcore::life::{Mem, Snap, QUOTA};
+    use lichen_kcore::sched::{end_decode, End};
+
+    /// The stage's deadline: far above what the rows need (the 100 cycles take well under a second).
+    const STAGE_MS: u32 = 30_000;
+    const CYCLES: usize = 100;
+    /// How long one step (an end, a reap, a start, a snapshot) may take; core 1 answers at its next trap (1 ms tick).
+    const STEP_MS: u64 = 500;
+    /// Worker names by place; they run silent here (a0 = 0: no WRITE), so the log holds only the rows.
+    const NAMES: [&str; WORKERS] = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"];
+    /// The rogue's CRASH target: inside worker 0's data, which only worker 0's view grants.
+    const CRASH_OFFSET: usize = 64;
+
+    fn after_ms(ms: u64) -> u64 {
+        hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000)
+    }
+
+    /// What core 0 heard from core 1 during the stage.
+    struct Driver<'a> {
+        l: &'a mut Link,
+        /// The last end each process reported.
+        ends: [Option<End>; MAX_PROCS],
+        /// OP_START replies: installed or refused.
+        started: [Option<bool>; MAX_PROCS],
+        snaps: [Option<Snap>; MAX_PROCS],
+        /// Places reaped since the mask was last cleared.
+        freed: u32,
+        /// The stage's reply (core 1 left it).
+        done: Option<[u32; 6]>,
+        /// Ends nobody asked for (a worker that ended by itself: its canary or handle check failed).
+        stray: u32,
+    }
+
+    impl Driver<'_> {
+        /// One round: the forwarded calls and end reports, the control replies, the reaps.
+        fn pump(&mut self) {
+            while let Some(m) = self.l.try_recv() {
+                if m.op == smp::OP_END {
+                    if let Some((i, end, _)) = end_decode(m.a).filter(|e| e.0 < MAX_PROCS) {
+                        self.ends[i] = Some(end);
+                        // A worker ends only when killed here: any other end is its canary or handle check failing.
+                        self.stray += (i < WORKERS && end != End::Killed) as u32;
+                        reaper::ended(i, end);
+                    }
+                } else if m.op == smp::OP_LIFE | REPLY {
+                    self.done = Some(m.a);
+                } else if m.op & REPLY == 0 {
+                    crate::services::request(self.l, m);
+                } else {
+                    self.l.drop_stale();
+                }
+            }
+            while let Some(m) = self.l.ctl_recv() {
+                match reaper::on_reply(m) {
+                    Event::Started(i, ok) => self.started[i] = Some(ok),
+                    Event::Snap(s) if s.proc < MAX_PROCS => self.snaps[s.proc] = Some(s),
+                    _ => {}
+                }
+            }
+            self.freed |= reaper::poll();
+            crate::services::poll(self.l);
+        }
+        /// Pump until `cond` or `ms` have passed; whether `cond` held.
+        fn wait(&mut self, ms: u64, cond: impl Fn(&Self) -> bool) -> bool {
+            let deadline = after_ms(ms);
+            loop {
+                self.pump();
+                if cond(self) {
+                    return true;
+                }
+                if hw::clint::mtime() >= deadline {
+                    return false;
+                }
+            }
+        }
+        /// Start image `i` as process `i` and wait for core 1's reply.
+        fn start(&mut self, i: usize, name: &'static str, args: [usize; 4]) -> bool {
+            self.started[i] = None;
+            reaper::start(self.l, i, name, IMAGES[i], args).is_ok()
+                && self.wait(STEP_MS, |d| d.started[i].is_some())
+                && self.started[i] == Some(true)
+        }
+        /// Wait for process `i`'s end, then for its reap. Returns the end.
+        fn end_and_reap(&mut self, i: usize) -> Option<End> {
+            if !self.wait(STEP_MS, |d| d.ends[i].is_some()) {
+                return None;
+            }
+            let end = self.ends[i].take();
+            self.wait(STEP_MS, |d| d.freed & 1 << i != 0).then_some(end?)
+        }
+        fn kill(&mut self, i: usize) -> bool {
+            reaper::kill(self.l, i) == Ok(true)
+        }
+        /// Every worker's snapshot: alive, and each ran since the last call (`ticks` moved on).
+        fn residents_alive(&mut self) -> bool {
+            self.snaps = [None; MAX_PROCS];
+            for i in 0..WORKERS {
+                reaper::snap(self.l, i);
+                if !self.wait(STEP_MS, |d| d.snaps[i].is_some()) {
+                    return false;
+                }
+            }
+            self.snaps[..WORKERS].iter().all(|s| s.is_some_and(|s| s.alive()))
+        }
+    }
+
+    /// The check-b lifecycle rows (see the module doc). Core 1 must wait in its mailbox loop.
+    pub fn run(t: &mut Tally, l: &mut Option<Link>) {
+        if !PROCESS_ROWS {
+            return;
+        }
+        let Some(l) = l.as_mut() else { return };
+        begin("life.boot");
+        // check-b has no PSRAM row of its own: bring it up here (check-a's PSRAM rows did, in a full check build).
+        let up = PLATFORM_ROWS || crate::psram::up().is_ok();
+        let m0 = reaper::mem();
+        // SAFETY: core 1 waits in its mailbox loop (it does not touch its table until OP_LIFE); the only reference.
+        let k = unsafe { sched::of(1) };
+        k.reset();
+        k.sup = Supervisor::Life;
+        k.reclaim = true;
+        let boot = up && (0..WORKERS).all(|i| reaper::start_boot(k, i, NAMES[i], IMAGES[i], [0; 4]).is_ok());
+        k.current = 0;
+        let m1 = reaper::mem();
+        let want = Mem { bytes: m0.bytes + WORKERS * QUOTA, blocks: m0.blocks + 2 * WORKERS };
+        record(
+            t,
+            "life.boot",
+            Some(boot && m1 == want),
+            format_args!("{WORKERS} workers placed in PSRAM (up {up}): {} KB in {} blocks", m1.bytes / 1024, m1.blocks),
+        );
+        if !boot {
+            return;
+        }
+        let seq = l.next_seq();
+        if !l.send(Msg { op: smp::OP_LIFE, seq, a: [STAGE_MS, 0, 0, 0, 0, 0] }, after_ms(100)) {
+            record(t, "life.stage", Some(false), format_args!("core 1 took no OP_LIFE"));
+            return;
+        }
+        let mut d = Driver {
+            l,
+            ends: [None; MAX_PROCS],
+            started: [None; MAX_PROCS],
+            snaps: [None; MAX_PROCS],
+            freed: 0,
+            done: None,
+            stray: 0,
+        };
+        d.wait(50, |_| false);
+        begin("life.resident");
+        let alive = d.residents_alive();
+        record(t, "life.resident", Some(alive), format_args!("{WORKERS} PSRAM processes alive on core 1 after 50 ms"));
+        rogue_rows(t, &mut d, m1);
+        begin("life.loop");
+        let c0 = reaper::counters();
+        let t0 = hw::clint::mtime();
+        let cycles = (0..CYCLES).take_while(|&n| cycle(&mut d, n % WORKERS)).count();
+        let us = crate::timebase::ticks_to_us(hw::clint::mtime() - t0);
+        let c = reaper::counters();
+        let alive = d.residents_alive();
+        let m = reaper::mem();
+        record(
+            t,
+            "life.loop",
+            Some(cycles == CYCLES && alive && m == m1 && d.stray == 0),
+            format_args!(
+                "{cycles} of {CYCLES} kill/reap/start cycles in {} ms, workers alive {alive}, mem {} KB in {} blocks \
+                 (before {} KB in {}), {} reap waits",
+                us / 1000,
+                m.bytes / 1024,
+                m.blocks,
+                m1.bytes / 1024,
+                m1.blocks,
+                c.reap_waits - c0.reap_waits
+            ),
+        );
+        stop(t, &mut d, m0);
+    }
+
+    /// One kill/reap/start cycle of worker `i`.
+    fn cycle(d: &mut Driver, i: usize) -> bool {
+        d.freed &= !(1 << i);
+        d.kill(i) && d.end_and_reap(i) == Some(End::Killed) && d.start(i, NAMES[i], [0; 4])
+    }
+
+    /// The rogue at place 8, one life per end kind: exit, fault (a store into worker 0's data), kill. After each reap the
+    /// memory counters are what they were with the workers alone.
+    fn rogue_rows(t: &mut Tally, d: &mut Driver, m1: Mem) {
+        let w0 = lichen_kcore::life::link_slot(0).map_or(0, |s| s.data) + CRASH_OFFSET;
+        let cases: [(&str, usize, usize); 3] =
+            [("life.exit", rogue::EXIT, 0), ("life.fault", rogue::CRASH, w0), ("life.kill", rogue::SPIN, 0)];
+        for (id, mode, a1) in cases {
+            begin(id);
+            d.freed &= !(1 << ROGUE);
+            let started = d.start(ROGUE, "rogue", [mode, a1, 0, 0]);
+            if started && mode == rogue::SPIN {
+                d.wait(5, |_| false);
+                d.kill(ROGUE);
+            }
+            let end = if started { d.end_and_reap(ROGUE) } else { None };
+            let want = match mode {
+                rogue::EXIT => end == Some(End::Exit(rogue::EXIT_CODE)),
+                rogue::CRASH => matches!(end, Some(End::Fault { cause: 7, tval, .. }) if tval == w0),
+                _ => end == Some(End::Killed),
+            };
+            let m = reaper::mem();
+            record(
+                t,
+                id,
+                Some(started && want && m == m1),
+                format_args!(
+                    "rogue mode {mode}: started {started}, end {end:?}, reaped; mem {} KB in {} blocks",
+                    m.bytes / 1024,
+                    m.blocks
+                ),
+            );
+        }
+    }
+
+    /// Kill every worker, wait for their reaps, end the stage: the memory counters are back at the boot value and the book
+    /// is settled (every life that began was reaped).
+    fn stop(t: &mut Tally, d: &mut Driver, m0: Mem) {
+        begin("life.stop");
+        d.freed = 0;
+        let all = (1 << WORKERS) - 1;
+        let killed = (0..WORKERS).all(|i| d.kill(i));
+        let reaped = d.wait(STEP_MS * 4, |d| d.freed & all == all);
+        let seq = d.l.next_seq();
+        let sent = d.l.ctl_send(Msg { op: smp::OP_STOP, seq, a: [0; 6] }, after_ms(100));
+        let left = d.wait(STEP_MS, |d| d.done.is_some());
+        let m = reaper::mem();
+        let c = reaper::counters();
+        let outcome = d.done.map_or(u32::MAX, |a| a[0]);
+        record(
+            t,
+            "life.stop",
+            Some(killed && reaped && sent && left && outcome == DONE && m == m0 && reaper::settled()),
+            format_args!(
+                "stage {outcome} (0 = done), mem {} KB in {} blocks (boot {} KB in {}); started {} exits {} faults {} kills \
+                 {} reaped {} refused {} dirty {}",
+                m.bytes / 1024,
+                m.blocks,
+                m0.bytes / 1024,
+                m0.blocks,
+                c.started,
+                c.exits,
+                c.faults,
+                c.kills,
+                c.reaped,
+                c.refused,
+                c.dirty_reaps
+            ),
+        );
+    }
+
+    /// `stage` reply a[0].
+    const DONE: u32 = 0;
+    const TIMED_OUT: u32 = 1;
+    const NOT_PREPARED: u32 = 3;
+
+    /// Set on core 1 around `stage`'s task_run: `leave` refuses to task_leave outside it.
+    static IN_LIFE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// Core 1, on OP_LIFE: run the table core 0 filled until OP_STOP with no process alive, or `deadline_ms`. Core 0's
+    /// control requests are taken at every trap meanwhile. Reply a = [outcome, ticks, idle wakeups, 0, 0, 0].
+    pub fn stage(deadline_ms: u32) -> [u32; 6] {
+        if hw::trap::mintstatus() != 0 || (hw::trap::mcause() >> 16) & 0xFF != 0 {
+            return [NOT_PREPARED, 0, 0, 0, 0, 0];
+        }
+        smp::uninhibit_mcycle();
+        let (mtvec, mscratch) = (hw::trap::mtvec() as usize, csr::mscratch());
+        let ctx = {
+            // SAFETY: core 0 handed this table over with OP_LIFE and touches it again only after the reply; the only
+            // reference on this hart. The borrow ends before task_run, whose traps take their own.
+            let k = unsafe { sched::this() };
+            if k.sup != Supervisor::Life || k.procs[k.current].state != State::Ready {
+                return [NOT_PREPARED, 0, 0, 0, 0, 0];
+            }
+            k.deadline = Some(hw::clint::mtime() + crate::timebase::us_to_ticks(deadline_ms as u64 * 1000));
+            // mscratch = 0 before the vector: MIE is clear here, so nothing traps in between.
+            csr::clear_mscratch();
+            csr::set_mtvec(trap::task_trap_entry as *const () as usize | platform::MTVEC_MODE);
+            platform::timer_init();
+            let ctx = sched::schedule_current(k);
+            csr::mstatus_return_to_user();
+            trap::check_return(k, ctx);
+            ctx
+        };
+        IN_LIFE.store(true, core::sync::atomic::Ordering::Relaxed);
+        // Code core 0 loaded since this hart last ran must be fetched fresh: fence.i on the fetching hart.
+        // SAFETY: fence.i only orders this hart's instruction fetch after earlier stores.
+        unsafe { core::arch::asm!(".option push", ".option arch, +zifencei", "fence.i", ".option pop") };
+        let depth = crate::global::trap_depth();
+        // SAFETY: ctx is process 0's context from the loader: MPP = U, its view loaded and checked, the vector and the
+        // tick are this hart's. Control comes back only through task_leave (`leave`).
+        let outcome = unsafe { trap::task_run(ctx) } as u32;
+        crate::global::restore_trap_depth(depth);
+        IN_LIFE.store(false, core::sync::atomic::Ordering::Relaxed);
+        platform::timer_stop();
+        csr::set_mtvec(mtvec);
+        csr::set_mscratch(mscratch);
+        // SAFETY: the stage is over, no trap handler borrow is live (task_leave dropped those frames).
+        let k = unsafe { sched::this() };
+        [outcome, k.ticks as u32, k.idle_wakeups, 0, 0, 0]
+    }
+
+    /// The stage's supervisor after every trap on core 1: prod's (control, replies, end reports), plus the stage's end.
+    pub fn poll(k: &mut Kernel) {
+        crate::loader::control(k);
+        crate::forward::drain(k);
+        let reported = sched::report_ends(k);
+        if lichen_kcore::sched::past_deadline(hw::clint::mtime(), k.deadline) {
+            leave(TIMED_OUT);
+        }
+        if k.stop && reported && !k.procs.iter().any(|p| p.state.alive()) {
+            leave(DONE);
+        }
+    }
+
+    /// Nothing is Ready: wait in `wfi` for core 0's next request, as prod does.
+    pub fn nothing_runnable(k: &mut Kernel) {
+        sched::wait_ready(k, poll);
+    }
+
+    fn leave(outcome: u32) -> ! {
+        if !IN_LIFE.load(core::sync::atomic::Ordering::Relaxed) || smp::hartid() != 1 {
+            platform::enter_fatal();
+            crate::kprintln!("life: stage end outside core 1's stage: halting");
+            platform::exit(5);
+        }
+        // Every view dropped so far is published before core 1 leaves: core 0 reaps after the reply.
+        crate::pmp::ack_drops();
+        // SAFETY: on core 1 inside `stage`'s task_run (IN_LIFE, checked above): task_kctx[1] holds `stage`'s frame.
+        unsafe { trap::task_leave(outcome as usize) }
+    }
+}

@@ -3,7 +3,8 @@
 #   ./build.sh qemu-virt [run]   the #607 isolation harness: apps first (each linked for its slot), then the kernel
 #   ./build.sh esp32p4 [prod|check]
 #                                RAM-only images for load-ram, both profiles unless one is named (#659):
-#                                prod  target/lichen/esp32p4/kernel.bin (+ .elf): the persistent kernel, worker + rogue(PING)
+#                                prod  target/lichen/esp32p4/kernel.bin (+ .elf): the persistent kernel, 8 workers +
+#                                      rogue(PING) from PSRAM (#659 W2 A: each linked for its own place, `papp`)
 #                                check the bring-up rows in two images, each inside the load window (#659 phase 2),
 #                                      both built with `perf` and after the same preamble rows:
 #                                      kernel-check-a.bin (+ .elf): the platform rows
@@ -27,18 +28,40 @@ case $PLAT in
   esp32p4) TEXT0=$((0x4FF60000)); DATA0=$((0x4FF70000)); LEN=$((0x8000)) ;;
   *) echo "unknown platform $PLAT" >&2; exit 2 ;;
 esac
-app() { # name slot [output name: a second link of one crate for another slot, #618]
-  local out=${3:-$1} ld=$PWD/$OUT/${3:-$1}.ld
-  sed -e "s/@TEXT@/$(printf 0x%x $((TEXT0 + $2 * LEN)))/" -e "s/@DATA@/$(printf 0x%x $((DATA0 + $2 * LEN)))/" \
-      -e "s/@LEN@/$(printf 0x%x $LEN)/" apps/app.ld.in > "$ld"
-  LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-$out-$PLAT"
-  "$OBJCOPY" -O binary "target/app-$out-$PLAT/$TARGET/release/$1" "$OUT/$out.bin"
+# The L2MEM / qemu-virt app slots: two of them, text and data windows of 2 * LEN each.
+SLOTS=2
+# The PSRAM link places (#659 W2 A): place i's text at PTEXT0 + i * PSTRIDE and data at PDATA0 + i * PSTRIDE, PLEN each,
+# inside the windows of PLACES places. The same numbers as kcore palloc EXEC_LINK / DATA_LINK / LINK_STRIDE /
+# LINK_REGION over CACHED_BASE (kcore life::link_slot; its test the_link_places_are_the_ones_build_sh_links pins them).
+PTEXT0=$((0x48000000)); PDATA0=$((0x485C0000)); PSTRIDE=$((0x20000)); PLEN=$((0x10000)); PLACES=16
+link() { # crate output text data len text-window-start text-window-end data-window-start data-window-end
+  local ld=$PWD/$OUT/$2.ld
+  # app.ld.in asserts the regions lie inside their windows; the build fails at link time otherwise.
+  sed -e "s/@TEXT@/$(printf 0x%x "$3")/" -e "s/@DATA@/$(printf 0x%x "$4")/" -e "s/@LEN@/$(printf 0x%x "$5")/" \
+      -e "s/@TWIN0@/$(printf 0x%x "$6")/" -e "s/@TWIN1@/$(printf 0x%x "$7")/" \
+      -e "s/@DWIN0@/$(printf 0x%x "$8")/" -e "s/@DWIN1@/$(printf 0x%x "$9")/" apps/app.ld.in > "$ld"
+  LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-$2-$PLAT"
+  "$OBJCOPY" -O binary "target/app-$2-$PLAT/$TARGET/release/$1" "$OUT/$2.bin"
   # The loader refuses an image whose header end differs from its length (an app with no rodata or data once ended on
   # a 2-byte boundary, #618): fail here, not at load.
-  local end want=$((TEXT0 + $2 * LEN + $(stat -c %s "$OUT/$out.bin")))
-  end=$(od -An -t u4 -j16 -N4 "$OUT/$out.bin" | tr -d ' ')
-  [ "$end" = "$want" ] || { echo "app $out: header image end $end != slot text + length $want" >&2; exit 1; }
-  echo "app $out: $(stat -c %s "$OUT/$out.bin") bytes"
+  local end want=$(($3 + $(stat -c %s "$OUT/$2.bin")))
+  end=$(od -An -t u4 -j16 -N4 "$OUT/$2.bin" | tr -d ' ')
+  [ "$end" = "$want" ] || { echo "app $2: header image end $end != slot text + length $want" >&2; exit 1; }
+  echo "app $2: $(stat -c %s "$OUT/$2.bin") bytes"
+}
+app() { # name slot [output name: a second link of one crate for another slot, #618]
+  [ "$2" -lt $SLOTS ] || { echo "app $1: no slot $2" >&2; exit 1; }
+  link "$1" "${3:-$1}" $((TEXT0 + $2 * LEN)) $((DATA0 + $2 * LEN)) $LEN \
+    $TEXT0 $((TEXT0 + SLOTS * LEN)) $DATA0 $((DATA0 + SLOTS * LEN))
+}
+declare -A PLACED=()
+papp() { # name place: the crate linked for PSRAM place n, output placeN (#659 W2 A)
+  [ "$2" -lt $PLACES ] || { echo "papp $1: no place $2 (there are $PLACES)" >&2; exit 1; }
+  # One link per place: two images at one place would overlap (no relocation, one live instance per image).
+  [ -z "${PLACED[$2]:-}" ] || { echo "papp $1: place $2 is ${PLACED[$2]}'s already" >&2; exit 1; }
+  PLACED[$2]=$1
+  link "$1" "place$2" $((PTEXT0 + $2 * PSTRIDE)) $((PDATA0 + $2 * PSTRIDE)) $PLEN \
+    $PTEXT0 $((PTEXT0 + PLACES * PSTRIDE)) $PDATA0 $((PDATA0 + PLACES * PSTRIDE))
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
@@ -60,10 +83,15 @@ else
   app worker 0
   app rogue 1
   app rogue 0 rogue0 # the same crate for slot 0: the ICache case loads it over what ran there
+  # The PSRAM apps (#659 W2 A): prod's residents and the check-b lifecycle stage's, one link per place.
+  for n in 0 1 2 3 4 5 6 7; do papp worker $n; done
+  papp rogue 8
+  papps=()
+  for n in 0 1 2 3 4 5 6 7 8; do papps+=("LICHEN_PAPP_$n=$PWD/$OUT/place$n.bin"); done
   kernel() { # profile features output-name
     LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
-    LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin \
+    LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
     cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
       --target-dir "target/kernel-esp32p4-$1"
     cp "target/kernel-esp32p4-$1/$TARGET/release/lichen-kernel" "$OUT/$3.elf"

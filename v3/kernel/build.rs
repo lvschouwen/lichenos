@@ -19,6 +19,11 @@ fn main() {
     } else if plat == "esp32p4" {
         apps = vec![("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue")];
     }
+    // The PSRAM app links (#659 W2 A, build.sh `papp`): place n's image, in prod and the check images alike.
+    let placed: Vec<(String, String)> = (0..9).map(|n| (format!("LICHEN_PAPP_{n}"), format!("place{n}"))).collect();
+    if plat == "esp32p4" {
+        apps.extend(placed.iter().map(|(v, a)| (v.as_str(), a.as_str())));
+    }
     for (v, app) in apps {
         println!("cargo:rerun-if-env-changed={v}");
         let p = std::env::var(v).unwrap_or_else(|_| format!("{dir}/../target/lichen/{plat}/{app}.bin"));

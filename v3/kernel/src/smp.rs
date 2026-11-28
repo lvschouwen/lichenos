@@ -66,18 +66,85 @@ pub const OP_PROCS: u32 = 9;
 /// Core 1 -> core 0 (#619): process a[0] on core 1 made syscall a[1]; for WRITE a[2] is the length of the bytes in
 /// that process's bounce buffer (`forward`). Reply (on TO_C1) a = [process, result as isize, 0, 0, 0, 0].
 pub const OP_SYS: u32 = 10;
-/// Core 1 -> core 0, prod only (#659, review H1): a process on core 1 ended; a = `lichen_kcore::sched::end_encode`.
-/// Core 0 prints it and sends no reply.
-#[cfg(not(feature = "check"))]
+/// Core 1 -> core 0 (#659, review H1): a process on core 1 ended; a = `lichen_kcore::sched::end_encode`. Core 0
+/// prints it, hands it to the reaper and sends no reply. Prod and the check-b lifecycle stage (`bringup_life`).
 pub const OP_END: u32 = 11;
+/// The control requests (#659 W2 A), on their own queues (`Link::ctl_send`, `sched::control`), so they never mix with
+/// the forwarded calls: core 0 -> core 1, taken in core 1's trap path while its processes run. Reply on the control
+/// queue back, a[1] = `lichen_kcore::life::CTL_*`.
+/// Install the process core 0 placed for slot a[0] (`loader::post`), args a[1..5].
+pub const OP_START: u32 = 12;
+/// End process a[0] (`End::Killed`); its end comes as OP_END like any other.
+pub const OP_KILL: u32 = 13;
+/// Process a[0] as core 1 sees it: reply a = `lichen_kcore::life::Snap::encode`.
+pub const OP_SNAP: u32 = 14;
+/// check-b (`bringup_life`): run the lifecycle stage on core 1 until OP_STOP and no process alive, or a[0] ms.
+#[cfg(all(feature = "check", not(feature = "check-a")))]
+pub const OP_LIFE: u32 = 15;
+/// check-b: end the lifecycle stage once no process is alive.
+#[cfg(feature = "check")]
+pub const OP_STOP: u32 = 16;
+/// check: core 1 reads its PMA back. Reply a = [`C1_PMA` status, mask of `core1_entries` that read back, entries with
+/// the L bit, the alias rule (#662) holds on the table it read, 0, 0].
+#[cfg(feature = "check")]
+pub const OP_PMA: u32 = 17;
 /// Set on every reply.
 pub const REPLY: u32 = 0x8000_0000;
 
-const QLEN: usize = 16;
+/// 32 (#659 W2 A): up to MAX_PROCS forwarded calls and MAX_PROCS end reports can be on their way at once.
+const QLEN: usize = 32;
 /// Core 0 produces, core 1 consumes.
 static TO_C1: Spsc<Msg, QLEN> = Spsc::new();
 /// Core 1 produces, core 0 consumes.
 static TO_C0: Spsc<Msg, QLEN> = Spsc::new();
+/// The control queues (#659 W2 A): core 0 sends one request at a time and waits for its reply, so a few suffice.
+const CTL_QLEN: usize = 4;
+static CTL_C1: Spsc<Msg, CTL_QLEN> = Spsc::new();
+static CTL_C0: Spsc<Msg, CTL_QLEN> = Spsc::new();
+
+/// Core 1's PMA (#659 W2 A, review-662a): what `kmain1` found and did, before UP. Core 1 runs app code and reads app
+/// memory in PSRAM, so it programs the kernel's table over the ROM's itself (the PMA CSRs are per hart).
+pub const PMA_UNSET: u32 = 0;
+/// `core1_entries` written and every one read back.
+pub const PMA_OK: u32 = 1;
+/// The table was not the ROM's: left alone.
+pub const PMA_NOT_ROM: u32 = 2;
+/// Written, but an entry did not read back.
+pub const PMA_MISMATCH: u32 = 3;
+static C1_PMA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(PMA_UNSET);
+
+/// Core 1's PMA status, from core 0 after UP (`kmain1` stores it before its UP push).
+pub fn core1_pma() -> u32 {
+    C1_PMA.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Program this hart's PMA with `core1_entries` over the ROM table and read it back (core 1, before UP).
+fn program_pma() -> u32 {
+    use lichen_kcore::pma as ka;
+    let mut table = [ka::Entry::default(); ka::ENTRIES];
+    for (i, e) in table.iter_mut().enumerate() {
+        let (cfg, addr) = hw::pma::read(i);
+        *e = ka::Entry { cfg, addr };
+    }
+    if !ka::programmable_with(&table, &ka::core1_entries()) {
+        return PMA_NOT_ROM;
+    }
+    for (i, e) in ka::core1_entries() {
+        hw::pma::write(i, e.cfg, e.addr);
+    }
+    hw::pma::fence();
+    if pma_readback() == (1 << ka::core1_entries().len()) - 1 {
+        PMA_OK
+    } else {
+        PMA_MISMATCH
+    }
+}
+
+/// The mask of `core1_entries` this hart's PMA holds.
+fn pma_readback() -> u32 {
+    let e = lichen_kcore::pma::core1_entries();
+    e.iter().enumerate().fold(0, |m, (n, (i, x))| m | ((hw::pma::read(*i) == (x.cfg, x.addr)) as u32) << n)
+}
 /// The word OP_COHERE stores to (bench evidence for the shared L1 DCache).
 #[cfg(feature = "check")]
 pub static COHERE_WORD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -138,6 +205,8 @@ static C1_EXIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 pub struct C1Ends {
     pub rx: Consumer<'static, Msg, QLEN>,
     pub tx: Producer<'static, Msg, QLEN>,
+    pub ctl_rx: Consumer<'static, Msg, CTL_QLEN>,
+    pub ctl_tx: Producer<'static, Msg, CTL_QLEN>,
 }
 static C1: crate::global::Global<core::mem::MaybeUninit<C1Ends>> =
     crate::global::Global::new(core::mem::MaybeUninit::uninit());
@@ -175,6 +244,9 @@ pub fn core0_stopped() -> bool {
 pub struct Link {
     tx: Producer<'static, Msg, QLEN>,
     rx: Consumer<'static, Msg, QLEN>,
+    ctl_tx: Producer<'static, Msg, CTL_QLEN>,
+    #[cfg_attr(feature = "check-a", allow(dead_code))]
+    ctl_rx: Consumer<'static, Msg, CTL_QLEN>,
     seq: u32,
     stale: u32,
 }
@@ -195,7 +267,12 @@ pub fn start() -> Option<(Link, u32)> {
     // SAFETY: _start1 sets up its own stacks and mtvec (boot_esp32p4.S); this is the only call (bringup runs once).
     let polls = unsafe { hw::core1::start(_start1 as *const () as usize, 1_000_000) }?;
     // SAFETY: core 0 is the only producer of TO_C1 and the only consumer of TO_C0; Link is created once.
-    Some((Link { tx: unsafe { TO_C1.producer() }, rx: unsafe { TO_C0.consumer() }, seq: 0, stale: 0 }, polls))
+    // SAFETY: as above, for the control queues.
+    let (ctl_tx, ctl_rx) = unsafe { (CTL_C1.producer(), CTL_C0.consumer()) };
+    Some((
+        Link { tx: unsafe { TO_C1.producer() }, rx: unsafe { TO_C0.consumer() }, ctl_tx, ctl_rx, seq: 0, stale: 0 },
+        polls,
+    ))
 }
 
 impl Link {
@@ -209,6 +286,22 @@ impl Link {
                 Err(_) => return false,
             }
         }
+    }
+    /// Queue a control request (OP_START, OP_KILL, OP_SNAP; core 1 takes it at its next trap), bounded like `send`.
+    pub fn ctl_send(&mut self, m: Msg, deadline: u64) -> bool {
+        let mut m = m;
+        loop {
+            match self.ctl_tx.push(m) {
+                Ok(()) => return true,
+                Err(back) if hw::clint::mtime() < deadline => m = back,
+                Err(_) => return false,
+            }
+        }
+    }
+    /// A control reply from core 1, non-blocking.
+    #[cfg_attr(feature = "check-a", allow(dead_code))]
+    pub fn ctl_recv(&mut self) -> Option<Msg> {
+        self.ctl_rx.pop()
     }
     /// The next message from core 1, or None at `deadline`. Ends the run if core 1 has exited.
     pub fn recv(&mut self, deadline: u64) -> Option<Msg> {
@@ -325,14 +418,22 @@ impl Link {
 #[no_mangle]
 extern "C" fn kmain1() -> ! {
     let mtvec = hw::trap::mtvec();
-    kprintln!("core1: up, mhartid={} mtvec={mtvec:#010x}; its own PMP follows", hartid());
+    kprintln!("core1: up, mhartid={} mtvec={mtvec:#010x}; its own PMA and PMP follow", hartid());
+    // Before anything on core 1 touches flash or PSRAM (#619 L6): the UP push below publishes it (release).
+    C1_PMA.store(program_pma(), core::sync::atomic::Ordering::Relaxed);
     crate::pmp::report();
     let cfg = core::array::from_fn::<u32, 4, _>(|w| {
         (0..4).fold(0u32, |acc, b| acc | (crate::pmp::cfg_byte(w * 4 + b) as u32) << (8 * b))
     });
     // SAFETY: hart 1 is the only consumer of TO_C1 and the only producer of TO_C0; kmain1 runs once, before anything
     // on core 1 calls `c1`.
-    unsafe { C1.get() }.write(C1Ends { rx: unsafe { TO_C1.consumer() }, tx: unsafe { TO_C0.producer() } });
+    unsafe { C1.get() }.write(C1Ends {
+        rx: unsafe { TO_C1.consumer() },
+        tx: unsafe { TO_C0.producer() },
+        // SAFETY: as above, for the control queues.
+        ctl_rx: unsafe { CTL_C1.consumer() },
+        ctl_tx: unsafe { CTL_C0.producer() },
+    });
     let up = Msg { op: OP_UP, seq: 0, a: [hartid() as u32, mtvec, cfg[0], cfg[1], cfg[2], cfg[3]] };
     reply(up);
     loop {
@@ -363,6 +464,17 @@ extern "C" fn kmain1() -> ! {
             OP_URUN => u_run(m.a[0] as usize, m.a[1] as usize, m.a[2], m.a[3], m.a[4] as usize),
             #[cfg(feature = "check")]
             OP_PROCS => crate::procs::stage(m.a[0], m.a[1]),
+            #[cfg(all(feature = "check", not(feature = "check-a")))]
+            OP_LIFE => crate::bringup_life::stage(m.a[0]),
+            #[cfg(feature = "check")]
+            OP_PMA => {
+                let t: [lichen_kcore::pma::Entry; lichen_kcore::pma::ENTRIES] = core::array::from_fn(|i| {
+                    let (cfg, addr) = hw::pma::read(i);
+                    lichen_kcore::pma::Entry { cfg, addr }
+                });
+                let locks = t.iter().filter(|e| e.cfg & lichen_kcore::pma::LOCK != 0).count() as u32;
+                [core1_pma(), pma_readback(), locks, lichen_kcore::pma::alias_rule_ok(&t) as u32, 0, 0]
+            }
             #[cfg(feature = "check")]
             OP_BOOT => {
                 [hw::trap::hwlp_state(), hw::trap::pie_state(), hw::trap::mcounteren(), hw::trap::mstatus(), 0, 0]

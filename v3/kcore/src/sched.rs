@@ -22,13 +22,20 @@ pub fn past_deadline(now: u64, deadline: Option<u64>) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum End {
     Exit(isize),
-    Fault { cause: usize, tval: usize, pc: usize },
+    Fault {
+        cause: usize,
+        tval: usize,
+        pc: usize,
+    },
     Budget,
+    /// Ended by the kernel on core 0's request (#659 W2 A, OP_KILL).
+    Killed,
 }
 
 const END_EXIT: u32 = 0;
 const END_FAULT: u32 = 1;
 const END_BUDGET: u32 = 2;
+const END_KILLED: u32 = 3;
 
 /// A process end as core 1 reports it to core 0 (#659, OP_END): a = [process, kind, v0, v1, v2, the hart's tick count
 /// at the end (low word)]. Exit: v0 = the code; Fault: v0..v2 = cause, tval, pc. The ESP32-P4 is 32-bit, so nothing is
@@ -38,6 +45,7 @@ pub fn end_encode(proc: usize, end: End, ticks: u64) -> [u32; 6] {
         End::Exit(c) => (END_EXIT, [c as u32, 0, 0]),
         End::Fault { cause, tval, pc } => (END_FAULT, [cause as u32, tval as u32, pc as u32]),
         End::Budget => (END_BUDGET, [0; 3]),
+        End::Killed => (END_KILLED, [0; 3]),
     };
     [proc as u32, kind, v[0], v[1], v[2], ticks as u32]
 }
@@ -48,6 +56,7 @@ pub fn end_decode(a: [u32; 6]) -> Option<(usize, End, u32)> {
         END_EXIT => End::Exit(a[2] as i32 as isize),
         END_FAULT => End::Fault { cause: a[2] as usize, tval: a[3] as usize, pc: a[4] as usize },
         END_BUDGET => End::Budget,
+        END_KILLED => End::Killed,
         _ => return None,
     };
     Some((a[0] as usize, end, a[5]))
@@ -67,6 +76,7 @@ impl core::fmt::Display for EndLine<'_> {
             End::Exit(c) => write!(f, "exit {c}")?,
             End::Fault { cause, tval, pc } => write!(f, "fault cause {cause} pc {pc:#010x} tval {tval:#010x}")?,
             End::Budget => write!(f, "budget")?,
+            End::Killed => write!(f, "killed")?,
         }
         write!(f, " at tick {}", self.ticks)
     }
@@ -78,16 +88,20 @@ mod tests {
 
     #[test]
     fn an_end_survives_the_mailbox() {
-        for end in
-            [End::Exit(0), End::Exit(-7), End::Fault { cause: 7, tval: 0x4FF2_0040, pc: 0x4FF6_0010 }, End::Budget]
-        {
+        for end in [
+            End::Exit(0),
+            End::Exit(-7),
+            End::Fault { cause: 7, tval: 0x4FF2_0040, pc: 0x4FF6_0010 },
+            End::Budget,
+            End::Killed,
+        ] {
             assert_eq!(end_decode(end_encode(1, end, 0x1_0000_0005)), Some((1, end, 5)));
         }
     }
 
     #[test]
     fn an_unknown_end_kind_is_refused() {
-        assert_eq!(end_decode([0, 3, 0, 0, 0, 0]), None);
+        assert_eq!(end_decode([0, 4, 0, 0, 0, 0]), None);
     }
 
     #[test]
@@ -97,6 +111,7 @@ mod tests {
         let line = |end| EndLine { name: "rogue", end, ticks: 42 }.to_string();
         assert_eq!(line(End::Exit(0)), "app rogue ended: exit 0 at tick 42");
         assert_eq!(line(End::Budget), "app rogue ended: budget at tick 42");
+        assert_eq!(line(End::Killed), "app rogue ended: killed at tick 42");
         assert_eq!(
             line(End::Fault { cause: 7, tval: 0x10, pc: 0x4FF6_0010 }),
             "app rogue ended: fault cause 7 pc 0x4ff60010 tval 0x00000010 at tick 42"

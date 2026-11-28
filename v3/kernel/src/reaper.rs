@@ -1,3 +1,259 @@
-//! The reaper (#659 phase 2): gives an ended process's memory, view and owner id back. An empty seam until the
-//! lifecycle slice fills it; its `mod` line in main.rs is in both esp32p4 profiles, so the slice gates what it needs
-//! from inside this file and never edits main.rs.
+//! The reaper and core 0's side of the process lifecycle (#659 W2 A): PSRAM apps placed, started, killed and given
+//! back. Core 0, thread context only (the PSRAM allocator's rule, `psram::with`); core 1's side is `loader::control`
+//! and `sched::end_proc`. The state machine and the counters are `lichen_kcore::life` (host-tested).
+//!
+//! - **Start:** `prepare` checks the image against its link place (`life::link_slot`, `image::validate`,
+//!   `image::psram_place`), sets the owner's quota, takes the two blocks at the place (`psram::alloc_at`: zeroed),
+//!   copies the image in (`psram::load_image`: both ICaches synced), grants both blocks for hart 1 and builds the view
+//!   from those grants (`psram::view`, #670). Before OP_PROCS the result goes straight into core 1's table
+//!   (`start_boot`), later through the hand-off cell and OP_START (`start`). A start that fails on core 0 gives its
+//!   blocks back at once (they were never in a view).
+//! - **End:** core 1 drops the process's view on its own hart (`pmp::view_dropped`) and reports the end (OP_END);
+//!   `ended` books it, and `poll` retries `psram::release_owner` until hart 1 has published the drop with a verified
+//!   PMP reload (#664). Only then is the place free again, so an owner id never carries two lives (review-664 F4).
+//! - **Identity:** place = core 1 process index = palloc owner: one live instance per image (no relocation).
+#![cfg_attr(feature = "check-a", allow(dead_code))]
+use crate::global::Global;
+use crate::loader::{self, Prepared};
+use crate::platform;
+use crate::psram;
+use crate::sched::{Kernel, MAX_PROCS};
+use crate::smp::{self, Link, Msg};
+use lichen_kcore::image::{psram_place, validate, LoadError, PlaceError};
+use lichen_kcore::life::{self, Book, Counters, LifeError, Phase, Reap, Snap, CTL_OK};
+use lichen_kcore::palloc::{Error, Kind};
+use lichen_kcore::sched::End;
+
+/// How long core 0 waits for room in the control queue; core 1 takes a request at every trap (1 ms tick).
+const CTL_MS: u64 = 100;
+
+#[derive(PartialEq, Eq, Debug)]
+pub enum StartError {
+    Life(LifeError),
+    Place(PlaceError),
+    Image(LoadError),
+    Alloc(Error),
+    /// The copy or the cache sync failed: the code must not run.
+    Code,
+}
+impl From<LifeError> for StartError {
+    fn from(e: LifeError) -> Self {
+        StartError::Life(e)
+    }
+}
+impl From<Error> for StartError {
+    fn from(e: Error) -> Self {
+        StartError::Alloc(e)
+    }
+}
+
+static BOOK: Global<Book<MAX_PROCS>> = Global::new(Book::new());
+
+/// Core 0's book. Halts off core 0 or inside a trap handler, like the allocator it drives.
+fn book() -> &'static mut Book<MAX_PROCS> {
+    if smp::hartid() != 0 || crate::global::in_trap() {
+        platform::enter_fatal();
+        crate::kprintln!("KERNEL: reaper used off core 0's thread context: halting");
+        platform::exit(4);
+    }
+    // SAFETY: core 0 outside any trap handler (checked above), and no caller keeps the reference across a call here.
+    unsafe { BOOK.get() }
+}
+
+/// Place, load and view `img` for place `i` (see the module doc). On an error nothing of it is left.
+pub fn prepare(i: usize, name: &'static str, img: &[u8]) -> Result<Prepared, StartError> {
+    let slot = life::link_slot(i).ok_or(StartError::Life(LifeError::BadPlace))?;
+    let (entry, heap) = validate(img, &slot).map_err(StartError::Image)?;
+    let place = psram_place(&slot, psram::EXEC_ARENA, psram::DATA_ARENA, &[]).map_err(StartError::Place)?;
+    psram::set_quota(i, life::QUOTA)?;
+    let viewed = (|| {
+        let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.len)?;
+        let (hd, _) = psram::alloc_at(i, Kind::Data, place.data, place.len)?;
+        if !psram::load_image(i, hx, img) {
+            return Err(StartError::Code);
+        }
+        let (Some(gx), Some(gd)) = (psram::grant(i, hx, 1), psram::grant(i, hd, 1)) else {
+            return Err(StartError::Alloc(Error::BadHandle));
+        };
+        Ok(psram::view(&[gx.region(), gd.region()], &[gx, gd], &mut None)?)
+    })();
+    match viewed {
+        Ok(view) => Ok(Prepared { name, slot, entry, heap, image_len: img.len(), view }),
+        Err(e) => {
+            // Never in a view: release_owner frees at once (no hart to wait for).
+            if psram::release_owner(i).is_err() {
+                crate::kprintln!("reaper: place {i} kept its blocks after a failed start");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Before OP_PROCS: start `img` as process `i` straight in core 1's table `k` (core 1 does not use it yet).
+pub fn start_boot(
+    k: &mut Kernel,
+    i: usize,
+    name: &'static str,
+    img: &[u8],
+    args: [usize; 4],
+) -> Result<(), StartError> {
+    book().begin_start(i)?;
+    let p = prepare(i, name, img).inspect_err(|_| {
+        let _ = book().start_failed(i);
+    })?;
+    if loader::install(k, i, p, args).is_err() {
+        // A free slot before core 1 ran: cannot happen. The view (hart 1's) cannot be dropped here on core 0.
+        crate::kprintln!("KERNEL: core 1's slot {i} refused a boot start: halting");
+        platform::exit(4);
+    }
+    book().started(i, true)?;
+    Ok(())
+}
+
+// prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+/// Start `img` as process `i` on the running core 1: prepared here, installed there at its next trap (OP_START). The
+/// outcome comes back as a control reply (`on_reply`).
+pub fn start(l: &mut Link, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> Result<(), StartError> {
+    book().begin_start(i)?;
+    let p = prepare(i, name, img).inspect_err(|_| {
+        let _ = book().start_failed(i);
+    })?;
+    // From here the view must reach core 1: it was built for hart 1, and only hart 1 can drop it.
+    if loader::post(i, p).is_err() {
+        crate::kprintln!("KERNEL: hand-off cell {i} taken while its place was free: halting");
+        platform::exit(4);
+    }
+    let a = [i as u32, args[0] as u32, args[1] as u32, args[2] as u32, args[3] as u32, 0];
+    let seq = l.next_seq();
+    if !l.ctl_send(Msg { op: smp::OP_START, seq, a }, after(CTL_MS)) {
+        crate::kprintln!("KERNEL: core 1 takes no control request: halting");
+        platform::exit(5);
+    }
+    Ok(())
+}
+
+// prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+/// Ask core 1 to end process `i`. Ok(false): a kill is already on its way. The end comes as OP_END.
+pub fn kill(l: &mut Link, i: usize) -> Result<bool, StartError> {
+    if !book().kill(i)? {
+        return Ok(false);
+    }
+    ctl(l, smp::OP_KILL, i);
+    Ok(true)
+}
+
+// prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+/// Ask core 1 for process `i`'s snapshot (the reply: `Event::Snap`).
+pub fn snap(l: &mut Link, i: usize) {
+    ctl(l, smp::OP_SNAP, i);
+}
+
+fn ctl(l: &mut Link, op: u32, i: usize) {
+    let seq = l.next_seq();
+    if !l.ctl_send(Msg { op, seq, a: [i as u32, 0, 0, 0, 0, 0] }, after(CTL_MS)) {
+        crate::kprintln!("KERNEL: core 1 takes no control request: halting");
+        platform::exit(5);
+    }
+}
+
+fn after(ms: u64) -> u64 {
+    crate::platform::hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000)
+}
+
+/// What a control reply said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// OP_START: installed (true) or refused (false: the place goes to its reap).
+    Started(usize, bool),
+    /// OP_KILL: core 1's answer (`life::CTL_*`).
+    Kill(usize, u32),
+    Snap(Snap),
+    /// A reply that matches no request.
+    Unknown(Msg),
+}
+
+/// Book core 1's reply to a control request.
+pub fn on_reply(m: Msg) -> Event {
+    let (i, code) = (m.a[0] as usize, m.a[1]);
+    match m.op & !smp::REPLY {
+        smp::OP_START if book().started(i, code == CTL_OK).is_ok() => Event::Started(i, code == CTL_OK),
+        smp::OP_KILL => Event::Kill(i, code),
+        smp::OP_SNAP => Snap::decode(m.a).map_or(Event::Unknown(m), Event::Snap),
+        _ => Event::Unknown(m),
+    }
+}
+
+/// Core 1 reported process `i`'s end: its place waits for the reap (`poll`).
+pub fn ended(i: usize, end: End) {
+    // The end and the OP_START reply travel on different queues: an app that ends at once can be reported before
+    // core 0 read the reply. It was installed, or it could not have ended; the late reply is then ignored.
+    if book().phase(i) == Some(Phase::Starting) {
+        let _ = book().started(i, true);
+    }
+    if let Err(e) = book().ended(i, end) {
+        crate::kprintln!("reaper: end of process {i} out of phase ({e:?})");
+    }
+}
+
+/// Try the reap of every place waiting for it. Returns the mask of places freed by this call.
+pub fn poll() -> u32 {
+    let mut freed = 0;
+    for i in 0..MAX_PROCS {
+        if book().phase(i) != Some(Phase::Reaping) {
+            continue;
+        }
+        let r = match psram::release_owner(i) {
+            Ok(zeroed) => Reap::Done { zeroed },
+            // Hart 1 has not published the drop yet (or its shadow still shows the view): next time.
+            Err(Error::InView | Error::Visible) => Reap::Wait,
+            Err(e) => {
+                crate::kprintln!("reaper: place {i} not reaped: {e:?}");
+                Reap::Wait
+            }
+        };
+        if book().reaped(i, r) == Ok(true) {
+            freed |= 1 << i;
+        }
+    }
+    freed
+}
+
+// prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+pub fn counters() -> Counters {
+    book().counters
+}
+
+// prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+/// Settled: nothing starting or waiting for its reap (`Book::settled`).
+pub fn settled() -> bool {
+    book().settled()
+}
+
+/// The PSRAM app memory counters.
+pub fn mem() -> life::Mem {
+    psram::mem()
+}
+
+/// The PSRAM app images, by link place (v3/build.sh `papp`): the worker linked for places 0..7, the rogue for place 8.
+/// Each is one image for one place (no relocation), so it runs once at a time.
+pub static IMAGES: [&[u8]; PLACED] = [
+    include_bytes!(env!("LICHEN_PAPP_0")),
+    include_bytes!(env!("LICHEN_PAPP_1")),
+    include_bytes!(env!("LICHEN_PAPP_2")),
+    include_bytes!(env!("LICHEN_PAPP_3")),
+    include_bytes!(env!("LICHEN_PAPP_4")),
+    include_bytes!(env!("LICHEN_PAPP_5")),
+    include_bytes!(env!("LICHEN_PAPP_6")),
+    include_bytes!(env!("LICHEN_PAPP_7")),
+    include_bytes!(env!("LICHEN_PAPP_8")),
+];
+/// Images linked: `WORKERS` workers, then the rogue.
+pub const PLACED: usize = 9;
+pub const WORKERS: usize = 8;
+pub const ROGUE: usize = 8;
+const _: () = assert!(PLACED <= MAX_PROCS && PLACED <= life::PLACES && ROGUE == WORKERS);

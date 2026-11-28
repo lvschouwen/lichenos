@@ -71,22 +71,25 @@ fn fresh(quota: usize) -> Palloc {
     a
 }
 
-fn arena_of(k: Kind) -> (usize, usize) {
-    if k == Kind::Exec {
-        EXEC
-    } else {
-        DATA
-    }
+/// The (exec, data) arenas a test runs on: the small test pair, or the P4's own (review-659-2b L3).
+type Arenas = [(usize, usize); 2];
+const TEST: Arenas = [EXEC, DATA];
+const P4: Arenas = [EXEC_ARENA, DATA_ARENA];
+
+fn arena_of(ar: &Arenas, k: Kind) -> (usize, usize) {
+    ar[k as usize]
 }
 
-/// Is there any size-aligned run of `len` bytes in `kind`'s arena that keeps GUARD from every live block? (The
-/// brute-force answer `alloc`'s NoSpace must agree with.)
-fn fits(blocks: &[Block], kind: Kind, len: usize) -> bool {
-    let (base, size) = arena_of(kind);
+/// Is there any size-aligned run of `len` bytes in `kind`'s arena that keeps GUARD from every live block and from
+/// both link windows (first-fit `alloc` leaves those to `alloc_at`)? The brute-force answer `alloc`'s NoSpace must
+/// agree with.
+fn fits(ar: &Arenas, blocks: &[Block], kind: Kind, len: usize) -> bool {
+    let (base, size) = arena_of(ar, kind);
+    let linked = |o: usize| LINKS.iter().any(|&(w, wl)| o < w + wl + GUARD && w < o + len + GUARD);
     (base.next_multiple_of(len)..base + size)
         .step_by(len)
         .take_while(|o| o + len <= base + size)
-        .any(|o| clear(blocks, kind, o, len))
+        .any(|o| !linked(o) && clear(blocks, kind, o, len))
 }
 
 /// Does `off .. off + len` keep GUARD from every live block of `kind`?
@@ -94,10 +97,10 @@ fn clear(blocks: &[Block], kind: Kind, off: usize, len: usize) -> bool {
     blocks.iter().filter(|b| b.kind == kind).all(|b| off + len + GUARD <= b.off || b.off + b.len + GUARD <= off)
 }
 
-fn check_invariants(a: &Palloc, quota: &[usize; OWNERS]) {
+fn check_invariants(ar: &Arenas, a: &Palloc, quota: &[usize; OWNERS]) {
     let live: Vec<Block> = a.blocks().collect();
     for (i, b) in live.iter().enumerate() {
-        let (base, size) = arena_of(b.kind);
+        let (base, size) = arena_of(ar, b.kind);
         assert!(b.len.is_power_of_two() && b.len >= PAGE && b.off % b.len == 0, "{b:x?} not NAPOT-shaped");
         assert!(b.off >= base && b.off + b.len <= base + size, "{b:x?} outside its arena");
         assert!(!overlaps(b.off, b.len, HOLE_START, HOLE_END - HOLE_START));
@@ -154,140 +157,165 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+fn quotas() -> impl Strategy<Value = [usize; OWNERS]> {
+    proptest::array::uniform16(prop_oneof![Just(0usize), Just(4 * PAGE), Just(16 * PAGE), Just(1 << 20)])
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(400))]
 
     /// Any sequence of allocs, frees (right owner, wrong owner, stale handles), releases and failing zeroings keeps
     /// every rule of the module doc, and every refusal is the right one.
     #[test]
-    fn every_sequence_keeps_the_rules(quotas in proptest::array::uniform16(prop_oneof![Just(0usize), Just(4 * PAGE), Just(16 * PAGE), Just(1 << 20)]),
-                                      ops in proptest::collection::vec(op(), 1..80)) {
-        let mut a = Palloc::EMPTY;
-        a.configure(EXEC, DATA).unwrap();
-        for (o, q) in quotas.iter().enumerate() {
-            a.set_quota(o, *q).unwrap();
-        }
-        let mut mem = Mem::new();
-        let mut issued: Vec<(Handle, Block, bool)> = Vec::new(); // (handle, block, still live)
-        let mut ever: [HashSet<usize>; 2] = [HashSet::new(), HashSet::new()];
-        for op in ops {
-            match op {
-                Op::Alloc { owner, exec, pages_log2 } => {
-                    let kind = if exec { Kind::Exec } else { Kind::Data };
-                    let len = PAGE << pages_log2;
-                    let before: Vec<Block> = a.blocks().collect();
-                    let fail = mem.fail;
-                    match a.alloc(owner, kind, len, &mut mem) {
-                        Ok((h, b)) => {
-                            prop_assert!(owner < OWNERS && b.owner == owner && b.kind == kind && b.len == len);
-                            prop_assert!(mem.all(&b, 0), "{b:x?} granted with old contents");
-                            for p in (b.off..b.off + b.len).step_by(PAGE) {
-                                ever[kind as usize].insert(p / PAGE);
-                            }
-                            // The owner writes all of it.
-                            mem.write(b.off, b.len, owner as u8 + 1);
-                            issued.push((h, b, true));
-                        }
-                        Err(e) => {
-                            prop_assert_eq!(&a.blocks().collect::<Vec<_>>(), &before, "a refused alloc changed the blocks");
-                            let want = if owner >= OWNERS {
-                                Error::BadOwner
-                            } else if a.usage(owner) + len > quotas[owner] {
-                                Error::Quota
-                            } else if before.iter().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
-                                Error::BlockLimit
-                            } else if before.len() == BLOCKS {
-                                Error::NoSlot
-                            } else if !fits(&before, kind, len) {
-                                Error::NoSpace
-                            } else {
-                                prop_assert!(fail, "Scrub without a failing zeroing");
-                                Error::Scrub
-                            };
-                            prop_assert_eq!(e, want);
-                        }
-                    }
-                }
-                Op::Free { pick, as_owner } => {
-                    if issued.is_empty() {
-                        continue;
-                    }
-                    let i = pick % issued.len();
-                    let (h, b, live) = issued[i];
-                    let who = as_owner.unwrap_or(b.owner);
-                    let fail = mem.fail;
-                    match a.free(who, h, &NONE, &mut mem) {
-                        Ok(zeroed) => {
-                            prop_assert!(live && who == b.owner);
-                            prop_assert_eq!(zeroed, !fail);
-                            if zeroed {
-                                prop_assert!(mem.all(&b, 0), "{b:x?} freed but not zero");
-                            }
-                            issued[i].2 = false;
-                        }
-                        Err(e) => {
-                            prop_assert_eq!(e, Error::BadHandle);
-                            prop_assert!(!live || who != b.owner, "a live block's own owner was refused");
-                        }
-                    }
-                }
-                Op::Release { owner } => {
-                    prop_assert_eq!(a.release_owner(owner, &NONE, &mut mem).map(|_| ()), Ok(()), "never granted: no view to wait for");
-                    prop_assert!(a.blocks().all(|b| b.owner != owner));
-                    for e in issued.iter_mut().filter(|e| e.1.owner == owner) {
-                        e.2 = false;
-                    }
-                }
-                Op::AllocAt { owner, exec, pages_log2, page } => {
-                    let kind = if exec { Kind::Exec } else { Kind::Data };
-                    let (len, (base, size)) = (PAGE << pages_log2, arena_of(kind));
-                    let off = base + page * PAGE - 2 * PAGE;
-                    let before: Vec<Block> = a.blocks().collect();
-                    let fail = mem.fail;
-                    match a.alloc_at(owner, kind, off, len, &mut mem) {
-                        Ok((h, b)) => {
-                            prop_assert_eq!(b, Block { off, len, kind, owner }, "placed exactly where asked");
-                            prop_assert!(mem.all(&b, 0), "{b:x?} granted with old contents");
-                            for p in (b.off..b.off + b.len).step_by(PAGE) {
-                                ever[kind as usize].insert(p / PAGE);
-                            }
-                            mem.write(b.off, b.len, owner as u8 + 1);
-                            issued.push((h, b, true));
-                        }
-                        Err(e) => {
-                            prop_assert_eq!(&a.blocks().collect::<Vec<_>>(), &before, "a refused alloc_at changed the blocks");
-                            // The same precedence as `alloc`, then the place: alignment, arena, neighbours (nothing is
-                            // ever revoked here: no grants, so every free and release goes through).
-                            let want = if owner >= OWNERS {
-                                Error::BadOwner
-                            } else if a.usage(owner) + len > quotas[owner] {
-                                Error::Quota
-                            } else if before.iter().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
-                                Error::BlockLimit
-                            } else if before.len() == BLOCKS {
-                                Error::NoSlot
-                            } else if !off.is_multiple_of(len) {
-                                Error::Misaligned
-                            } else if off < base || off + len > base + size {
-                                Error::OutOfArena
-                            } else if !clear(&before, kind, off, len) {
-                                Error::Busy
-                            } else {
-                                prop_assert!(fail, "Scrub without a failing zeroing");
-                                Error::Scrub
-                            };
-                            prop_assert_eq!(e, want);
-                        }
-                    }
-                }
-                Op::FailNextZero => mem.fail = true,
-            }
-            check_invariants(&a, &quotas);
-            // A page that was ever executable was never writable, and the reverse. (Holds by construction while the
-            // arenas are disjoint; kept as the end-to-end statement of the X/W split.)
-            prop_assert!(ever[0].is_disjoint(&ever[1]));
-        }
+    fn every_sequence_keeps_the_rules(quotas in quotas(), ops in proptest::collection::vec(op(), 1..80)) {
+        run_sequence(&TEST, &quotas, ops)?;
     }
+
+    /// The same on the P4's own arenas, where the link windows sit at both arena bases (review-659-2b L3).
+    #[test]
+    fn every_sequence_keeps_the_rules_on_the_p4_arenas(quotas in quotas(), ops in proptest::collection::vec(op(), 1..80)) {
+        run_sequence(&P4, &quotas, ops)?;
+    }
+}
+
+fn run_sequence(ar: &Arenas, quotas: &[usize; OWNERS], ops: Vec<Op>) -> Result<(), TestCaseError> {
+    let mut a = Palloc::EMPTY;
+    a.configure(ar[0], ar[1]).unwrap();
+    for (o, q) in quotas.iter().enumerate() {
+        a.set_quota(o, *q).unwrap();
+    }
+    let mut mem = Mem { exec: ar[0], ..Mem::new() };
+    let mut issued: Vec<(Handle, Block, bool)> = Vec::new(); // (handle, block, still live)
+    let mut ever: [HashSet<usize>; 2] = [HashSet::new(), HashSet::new()];
+    for op in ops {
+        match op {
+            Op::Alloc { owner, exec, pages_log2 } => {
+                let kind = if exec { Kind::Exec } else { Kind::Data };
+                let len = PAGE << pages_log2;
+                let before: Vec<Block> = a.blocks().collect();
+                let fail = mem.fail;
+                match a.alloc(owner, kind, len, &mut mem) {
+                    Ok((h, b)) => {
+                        prop_assert!(owner < OWNERS && b.owner == owner && b.kind == kind && b.len == len);
+                        prop_assert!(mem.all(&b, 0), "{b:x?} granted with old contents");
+                        for p in (b.off..b.off + b.len).step_by(PAGE) {
+                            ever[kind as usize].insert(p / PAGE);
+                        }
+                        // The owner writes all of it.
+                        mem.write(b.off, b.len, owner as u8 + 1);
+                        issued.push((h, b, true));
+                    }
+                    Err(e) => {
+                        prop_assert_eq!(&a.blocks().collect::<Vec<_>>(), &before, "a refused alloc changed the blocks");
+                        let want = if owner >= OWNERS {
+                            Error::BadOwner
+                        } else if a.usage(owner) + len > quotas[owner] {
+                            Error::Quota
+                        } else if before.iter().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
+                            Error::BlockLimit
+                        } else if before.len() == BLOCKS {
+                            Error::NoSlot
+                        } else if !fits(ar, &before, kind, len) {
+                            Error::NoSpace
+                        } else {
+                            prop_assert!(fail, "Scrub without a failing zeroing");
+                            Error::Scrub
+                        };
+                        prop_assert_eq!(e, want);
+                    }
+                }
+            }
+            Op::Free { pick, as_owner } => {
+                if issued.is_empty() {
+                    continue;
+                }
+                let i = pick % issued.len();
+                let (h, b, live) = issued[i];
+                let who = as_owner.unwrap_or(b.owner);
+                let fail = mem.fail;
+                match a.free(who, h, &NONE, &mut mem) {
+                    Ok(zeroed) => {
+                        prop_assert!(live && who == b.owner);
+                        prop_assert_eq!(zeroed, !fail);
+                        if zeroed {
+                            prop_assert!(mem.all(&b, 0), "{b:x?} freed but not zero");
+                        }
+                        issued[i].2 = false;
+                    }
+                    Err(e) => {
+                        prop_assert_eq!(e, Error::BadHandle);
+                        prop_assert!(!live || who != b.owner, "a live block's own owner was refused");
+                    }
+                }
+            }
+            Op::Release { owner } => {
+                prop_assert_eq!(
+                    a.release_owner(owner, &NONE, &mut mem).map(|_| ()),
+                    Ok(()),
+                    "never granted: no view to wait for"
+                );
+                prop_assert!(a.blocks().all(|b| b.owner != owner));
+                for e in issued.iter_mut().filter(|e| e.1.owner == owner) {
+                    e.2 = false;
+                }
+            }
+            Op::AllocAt { owner, exec, pages_log2, page } => {
+                let kind = if exec { Kind::Exec } else { Kind::Data };
+                let (len, (base, size)) = (PAGE << pages_log2, arena_of(ar, kind));
+                let off = (base + page * PAGE).saturating_sub(2 * PAGE);
+                let before: Vec<Block> = a.blocks().collect();
+                let fail = mem.fail;
+                match a.alloc_at(owner, kind, off, len, &mut mem) {
+                    Ok((h, b)) => {
+                        prop_assert_eq!(b, Block { off, len, kind, owner }, "placed exactly where asked");
+                        prop_assert!(mem.all(&b, 0), "{b:x?} granted with old contents");
+                        for p in (b.off..b.off + b.len).step_by(PAGE) {
+                            ever[kind as usize].insert(p / PAGE);
+                        }
+                        mem.write(b.off, b.len, owner as u8 + 1);
+                        issued.push((h, b, true));
+                    }
+                    Err(e) => {
+                        prop_assert_eq!(
+                            &a.blocks().collect::<Vec<_>>(),
+                            &before,
+                            "a refused alloc_at changed the blocks"
+                        );
+                        // The same precedence as `alloc`, then the place: alignment, arena, neighbours (nothing is
+                        // ever revoked here: no grants, so every free and release goes through).
+                        let want = if owner >= OWNERS {
+                            Error::BadOwner
+                        } else if a.usage(owner) + len > quotas[owner] {
+                            Error::Quota
+                        } else if before.iter().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
+                            Error::BlockLimit
+                        } else if before.len() == BLOCKS {
+                            Error::NoSlot
+                        } else if !off.is_multiple_of(len) {
+                            Error::Misaligned
+                        } else if off < base || off + len > base + size {
+                            Error::OutOfArena
+                        } else if !clear(&before, kind, off, len) {
+                            Error::Busy
+                        } else {
+                            prop_assert!(fail, "Scrub without a failing zeroing");
+                            Error::Scrub
+                        };
+                        prop_assert_eq!(e, want);
+                    }
+                }
+            }
+            Op::FailNextZero => mem.fail = true,
+        }
+        check_invariants(ar, &a, quotas);
+        // A page that was ever executable was never writable, and the reverse. (Holds by construction while the
+        // arenas are disjoint; kept as the end-to-end statement of the X/W split.)
+        prop_assert!(ever[0].is_disjoint(&ever[1]));
+    }
+    Ok(())
+}
+
+proptest! {
 
     /// U regions from any block are cached-alias only; any region touching the uncached alias or the hole is refused.
     #[test]

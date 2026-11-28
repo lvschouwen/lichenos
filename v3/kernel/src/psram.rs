@@ -24,9 +24,9 @@
 //! - **Single context:** core 0 only and never from a trap handler, both enforced (`with` halts on another hart or
 //!   inside `m_trap`/`trap_handler`, `global::in_trap`); the bring-up and, later, the loader and the reaper.
 //!   `end_proc` runs in a trap and must leave the reaping to core 0's thread context.
-//! - **Core 1:** the exec zeroing drops both cores' ICaches, but `fence.i` runs on core 0 only. Core 1 has no PSRAM
-//!   PMA entry yet (smp.rs); once it runs PSRAM code it must `fence.i` on every switch into a process whose exec block
-//!   was loaded or reused since that core last ran it.
+//! - **Core 1:** the exec zeroing drops both cores' ICaches, but `fence.i` runs on core 0 only. Core 1 programs its
+//!   own PMA (smp.rs `kmain1`, #659 W2 A) and runs `fence.i` when it installs a process core 0 loaded
+//!   (`loader::control`, and once before its first process at boot).
 use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
@@ -118,6 +118,14 @@ pub fn set_quota(owner: usize, bytes: usize) -> Result<(), Error> {
 pub fn alloc(owner: usize, kind: Kind, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc(owner, kind, len, &mut CachedZero))
 }
+/// The block of `len` bytes at physical `off` for `owner`: an image's link place (#659, `Palloc::alloc_at`).
+pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Handle, Block), Error> {
+    with(|a| a.alloc_at(owner, kind, off, len, &mut CachedZero))
+}
+/// The app memory counters (#659 W2 A): bytes held and live blocks, over every owner.
+pub fn mem() -> lichen_kcore::life::Mem {
+    with(|a| lichen_kcore::life::Mem { bytes: a.blocks().map(|b| b.len).sum(), blocks: a.blocks().count() })
+}
 pub fn usage(owner: usize) -> usize {
     with(|a| a.usage(owner))
 }
@@ -157,6 +165,21 @@ pub fn load_code(owner: usize, h: Handle, code: &[u32]) -> bool {
     // Like the zeroing: code whose writes may not have reached the chip must not run (review-621 low). The flags are
     // sticky (nothing clears them), so once set, every code load and every zeroing fails until the next boot: fail
     // closed on purpose, a controller that dropped data once is not trusted again (review-664 F6).
+    synced && mspi_errors() == 0
+}
+
+/// `load_code` for an image as the build embeds it (bytes, any alignment): copied into `owner`'s exec block `h` and
+/// made visible to instruction fetch on both cores. Loading while core 1 runs other processes from PSRAM is fine: the
+/// block belongs to no live process yet (no view reaches it), and `sync_icache` drops only this range.
+pub fn load_image(owner: usize, h: Handle, img: &[u8]) -> bool {
+    let Some(b) = block(owner, h).filter(|b| b.kind == Kind::Exec && img.len() <= b.len) else { return false };
+    let Some(a) = map::cached_range(b.off, b.len) else { return false };
+    // SAFETY: the owner's live exec block (looked up above), mapped; on core 0 (`block` checked it); no view of any
+    // hart reaches it yet, so nothing executes or reads it meanwhile.
+    let synced = unsafe {
+        core::ptr::copy_nonoverlapping(img.as_ptr(), a as *mut u8, img.len());
+        hw::cache::sync_icache(a, img.len()) == 0
+    };
     synced && mspi_errors() == 0
 }
 

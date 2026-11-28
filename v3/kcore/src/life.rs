@@ -1,0 +1,417 @@
+//! The process lifecycle of PSRAM apps (#659 W2 A). Pure logic: the kernel's `reaper` (core 0) keeps one `Book` and
+//! drives it, `sched` (core 1) runs the processes.
+//!
+//! - **Places:** an app image is linked for one place of the link windows (`link_slot`): text at
+//!   `CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE`, data at `CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE`, `LINK_REGION`
+//!   each. No relocation, so one live instance per image: place = process index = palloc owner.
+//! - **Phases, per place:** `Free` -> `Starting` (core 0 placed, loaded and viewed it, core 1 has not installed it yet)
+//!   -> `Running` -> `Reaping` (it ended; core 0 gives its blocks back once no view on core 1 reaches them) -> `Free`.
+//!   A start core 1 refused goes to `Reaping` too: its blocks were granted and viewed. A place is reused only after its
+//!   reap went through, so an owner id never carries two lives (review-664 F4).
+//! - **Accounting:** what ended how, what was reaped, how often a reap had to wait for core 1's acknowledgement, and
+//!   the memory counters (`Mem`) a run/kill loop must leave unchanged.
+use crate::image::Slot;
+use crate::palloc::{CACHED_BASE, DATA_LINK, EXEC_LINK, LINK_REGION, LINK_STRIDE};
+use crate::sched::End;
+
+/// Link places in each window.
+pub const PLACES: usize = EXEC_LINK.1 / LINK_STRIDE;
+const _: () = assert!(PLACES == DATA_LINK.1 / LINK_STRIDE && PLACES == 16);
+/// The quota of one process: its text and its data block.
+pub const QUOTA: usize = 2 * LINK_REGION;
+
+/// The U addresses an image linked for place `i` uses (v3/build.sh `papp` links with the same numbers; the test
+/// `the_link_places_are_the_ones_build_sh_links` pins them).
+pub fn link_slot(i: usize) -> Option<Slot> {
+    (i < PLACES).then(|| Slot {
+        text: CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE,
+        data: CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
+        len: LINK_REGION,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Free,
+    Starting,
+    Running,
+    Reaping,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LifeError {
+    /// No such place.
+    BadPlace,
+    /// The place is not in the phase the step needs (it holds this one).
+    Phase(Phase),
+}
+
+/// What a reap attempt did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reap {
+    /// The blocks are back (`zeroed`: every zeroing succeeded; a failed one is caught up before the next grant).
+    Done { zeroed: bool },
+    /// A view on core 1 may still reach them: try again later.
+    Wait,
+}
+
+/// The counters since boot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Counters {
+    pub started: u32,
+    /// Starts core 1 refused (the slot was still lent to a forwarded call).
+    pub refused: u32,
+    pub exits: u32,
+    pub faults: u32,
+    pub budgets: u32,
+    pub kills: u32,
+    pub reaped: u32,
+    /// Reap attempts that had to wait for core 1's acknowledgement.
+    pub reap_waits: u32,
+    /// Reaps whose zeroing failed (those pages stay dirty until the next grant zeroes them).
+    pub dirty_reaps: u32,
+}
+impl Counters {
+    /// Every process that ended or was refused has been reaped, and nothing else.
+    pub fn ends(&self) -> u32 {
+        self.exits + self.faults + self.budgets + self.kills
+    }
+}
+
+/// Core 0's book of the places.
+pub struct Book<const N: usize> {
+    phase: [Phase; N],
+    kill_sent: [bool; N],
+    pub counters: Counters,
+}
+
+impl<const N: usize> Book<N> {
+    pub const fn new() -> Self {
+        Self {
+            phase: [Phase::Free; N],
+            kill_sent: [false; N],
+            counters: Counters {
+                started: 0,
+                refused: 0,
+                exits: 0,
+                faults: 0,
+                budgets: 0,
+                kills: 0,
+                reaped: 0,
+                reap_waits: 0,
+                dirty_reaps: 0,
+            },
+        }
+    }
+
+    pub fn phase(&self, i: usize) -> Option<Phase> {
+        self.phase.get(i).copied()
+    }
+
+    fn step(&mut self, i: usize, from: Phase, to: Phase) -> Result<(), LifeError> {
+        let p = self.phase.get_mut(i).ok_or(LifeError::BadPlace)?;
+        if *p != from {
+            return Err(LifeError::Phase(*p));
+        }
+        *p = to;
+        Ok(())
+    }
+
+    /// Core 0 is about to place, load and view an image at place `i`.
+    pub fn begin_start(&mut self, i: usize) -> Result<(), LifeError> {
+        self.step(i, Phase::Free, Phase::Starting)
+    }
+
+    /// The start failed on core 0 before anything was viewed: its blocks (if any) are already back.
+    pub fn start_failed(&mut self, i: usize) -> Result<(), LifeError> {
+        self.step(i, Phase::Starting, Phase::Free)
+    }
+
+    /// Core 1 installed it (`ok`) or refused it (its blocks were viewed: they must be reaped).
+    pub fn started(&mut self, i: usize, ok: bool) -> Result<(), LifeError> {
+        self.step(i, Phase::Starting, if ok { Phase::Running } else { Phase::Reaping })?;
+        self.kill_sent[i] = false;
+        if ok {
+            self.counters.started += 1;
+        } else {
+            self.counters.refused += 1;
+        }
+        Ok(())
+    }
+
+    /// A kill of a running process: Ok(true) the first time (send OP_KILL), Ok(false) once one was sent.
+    pub fn kill(&mut self, i: usize) -> Result<bool, LifeError> {
+        match self.phase(i) {
+            None => Err(LifeError::BadPlace),
+            Some(Phase::Running) => Ok(!core::mem::replace(&mut self.kill_sent[i], true)),
+            Some(p) => Err(LifeError::Phase(p)),
+        }
+    }
+
+    /// Core 1 reported the process's end.
+    pub fn ended(&mut self, i: usize, end: End) -> Result<(), LifeError> {
+        self.step(i, Phase::Running, Phase::Reaping)?;
+        let c = &mut self.counters;
+        match end {
+            End::Exit(_) => c.exits += 1,
+            End::Fault { .. } => c.faults += 1,
+            End::Budget => c.budgets += 1,
+            End::Killed => c.kills += 1,
+        }
+        Ok(())
+    }
+
+    /// The outcome of a reap attempt for place `i`. Ok(true) once the place is free again.
+    pub fn reaped(&mut self, i: usize, r: Reap) -> Result<bool, LifeError> {
+        match r {
+            Reap::Wait => {
+                match self.phase(i) {
+                    None => return Err(LifeError::BadPlace),
+                    Some(Phase::Reaping) => {}
+                    Some(p) => return Err(LifeError::Phase(p)),
+                }
+                self.counters.reap_waits += 1;
+                Ok(false)
+            }
+            Reap::Done { zeroed } => {
+                self.step(i, Phase::Reaping, Phase::Free)?;
+                self.counters.reaped += 1;
+                self.counters.dirty_reaps += !zeroed as u32;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Places in `p`.
+    pub fn count(&self, p: Phase) -> usize {
+        self.phase.iter().filter(|&&x| x == p).count()
+    }
+
+    /// The places waiting for their reap.
+    pub fn reaping(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..N).filter(|&i| self.phase[i] == Phase::Reaping)
+    }
+
+    /// Settled: nothing is starting or waiting for its reap, and every life that began has been reaped once it ended.
+    pub fn settled(&self) -> bool {
+        let c = &self.counters;
+        self.count(Phase::Starting) == 0
+            && self.count(Phase::Reaping) == 0
+            && c.reaped == c.ends() + c.refused
+            && c.started == c.ends() + self.count(Phase::Running) as u32
+    }
+}
+
+impl<const N: usize> Default for Book<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The PSRAM app memory counters: bytes held and live blocks, over every owner. A run/kill loop that ends with the
+/// same residents must leave both where they were.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Mem {
+    pub bytes: usize,
+    pub blocks: usize,
+}
+
+/// Process state codes in a snapshot (OP_SNAP).
+pub const SNAP_FREE: u32 = 0;
+pub const SNAP_READY: u32 = 1;
+pub const SNAP_BLOCKED: u32 = 2;
+pub const SNAP_ENDED: u32 = 3;
+
+/// One process as core 1 sees it (OP_SNAP's reply): state code, CPU ticks, syscalls, CPU cycles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Snap {
+    pub proc: usize,
+    pub state: u32,
+    pub ticks: u32,
+    pub syscalls: u32,
+    pub cycles: u64,
+}
+impl Snap {
+    /// The reply words: [process, state, ticks, syscalls, cycles low, cycles high].
+    pub fn encode(&self) -> [u32; 6] {
+        [self.proc as u32, self.state, self.ticks, self.syscalls, self.cycles as u32, (self.cycles >> 32) as u32]
+    }
+    pub fn decode(a: [u32; 6]) -> Option<Snap> {
+        (a[1] <= SNAP_ENDED).then_some(Snap {
+            proc: a[0] as usize,
+            state: a[1],
+            ticks: a[2],
+            syscalls: a[3],
+            cycles: a[4] as u64 | (a[5] as u64) << 32,
+        })
+    }
+    pub fn alive(&self) -> bool {
+        self.state == SNAP_READY || self.state == SNAP_BLOCKED
+    }
+}
+
+/// Core 1's answer to a control request (OP_START, OP_KILL, OP_SNAP), reply word 1.
+pub const CTL_OK: u32 = 0;
+/// No such process slot.
+pub const CTL_BAD: u32 = 1;
+/// OP_START: the slot holds a live process, or its last process ended with a forwarded call in flight (#619).
+pub const CTL_BUSY: u32 = 2;
+/// OP_START: core 0 handed nothing over for the slot.
+pub const CTL_EMPTY: u32 = 3;
+/// OP_KILL: the process is not alive (it ended already: its end report is on its way).
+pub const CTL_NOT_ALIVE: u32 = 4;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::psram_place;
+    use crate::palloc::{DATA_ARENA, EXEC_ARENA, GUARD, PAGE};
+
+    #[test]
+    fn the_link_places_are_the_ones_build_sh_links() {
+        // v3/build.sh: PTEXT0=0x48000000 PDATA0=0x485C0000 PSTRIDE=0x20000 PLEN=0x10000 PLACES=16.
+        assert_eq!(link_slot(0), Some(Slot { text: 0x4800_0000, data: 0x485C_0000, len: 0x1_0000 }));
+        assert_eq!(link_slot(15), Some(Slot { text: 0x481E_0000, data: 0x487A_0000, len: 0x1_0000 }));
+        assert_eq!(link_slot(16), None);
+    }
+
+    #[test]
+    fn every_link_place_is_placed_at_its_link_address_and_none_overlap() {
+        let mut places = std::vec::Vec::new();
+        for i in 0..PLACES {
+            let s = link_slot(i).unwrap();
+            let p = psram_place(&s, EXEC_ARENA, DATA_ARENA, &[]).expect("a link place psram_place refuses");
+            assert_eq!((p.text, p.data, p.len), (s.text - CACHED_BASE, s.data - CACHED_BASE, s.len));
+            places.push(p);
+        }
+        for (i, a) in places.iter().enumerate() {
+            for b in &places[i + 1..] {
+                for (x, y) in [(a.text, b.text), (a.data, b.data)] {
+                    assert!(x + a.len + GUARD <= y || y + b.len + GUARD <= x, "places closer than GUARD");
+                }
+            }
+        }
+        assert!(QUOTA.is_multiple_of(PAGE));
+    }
+
+    #[test]
+    fn a_life_goes_free_starting_running_reaping_free() {
+        let mut b = Book::<4>::new();
+        assert_eq!(b.begin_start(1), Ok(()));
+        assert_eq!(b.begin_start(1), Err(LifeError::Phase(Phase::Starting)), "one live instance per image");
+        assert_eq!(b.started(1, true), Ok(()));
+        assert_eq!(b.phase(1), Some(Phase::Running));
+        assert_eq!(b.ended(1, End::Exit(0)), Ok(()));
+        assert_eq!(b.begin_start(1), Err(LifeError::Phase(Phase::Reaping)), "never reused before its reap");
+        assert_eq!(b.reaped(1, Reap::Wait), Ok(false));
+        assert_eq!(b.reaped(1, Reap::Done { zeroed: true }), Ok(true));
+        assert_eq!(b.phase(1), Some(Phase::Free));
+        assert!(b.settled());
+        let c = b.counters;
+        assert_eq!((c.started, c.exits, c.reaped, c.reap_waits), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn a_refused_start_is_reaped_and_a_failed_one_is_free_at_once() {
+        let mut b = Book::<2>::new();
+        b.begin_start(0).unwrap();
+        assert_eq!(b.started(0, false), Ok(()));
+        assert_eq!(b.phase(0), Some(Phase::Reaping));
+        assert!(!b.settled());
+        b.reaped(0, Reap::Done { zeroed: false }).unwrap();
+        b.begin_start(0).unwrap();
+        assert_eq!(b.start_failed(0), Ok(()));
+        assert_eq!(b.phase(0), Some(Phase::Free));
+        assert!(b.settled());
+        assert_eq!((b.counters.refused, b.counters.dirty_reaps, b.counters.started), (1, 1, 0));
+    }
+
+    #[test]
+    fn steps_out_of_phase_and_bad_places_are_refused_without_a_change() {
+        let mut b = Book::<2>::new();
+        assert_eq!(b.started(0, true), Err(LifeError::Phase(Phase::Free)));
+        assert_eq!(b.ended(0, End::Killed), Err(LifeError::Phase(Phase::Free)));
+        assert_eq!(b.reaped(0, Reap::Done { zeroed: true }), Err(LifeError::Phase(Phase::Free)));
+        assert_eq!(b.reaped(0, Reap::Wait), Err(LifeError::Phase(Phase::Free)));
+        assert_eq!(b.kill(0), Err(LifeError::Phase(Phase::Free)));
+        assert_eq!(b.begin_start(2), Err(LifeError::BadPlace));
+        assert_eq!(b.kill(2), Err(LifeError::BadPlace));
+        assert_eq!(b.counters, Counters::default());
+        assert!(b.settled());
+    }
+
+    #[test]
+    fn a_kill_is_sent_once_per_life() {
+        let mut b = Book::<1>::new();
+        b.begin_start(0).unwrap();
+        b.started(0, true).unwrap();
+        assert_eq!(b.kill(0), Ok(true));
+        assert_eq!(b.kill(0), Ok(false));
+        b.ended(0, End::Killed).unwrap();
+        assert_eq!(b.kill(0), Err(LifeError::Phase(Phase::Reaping)));
+        b.reaped(0, Reap::Done { zeroed: true }).unwrap();
+        b.begin_start(0).unwrap();
+        b.started(0, true).unwrap();
+        assert_eq!(b.kill(0), Ok(true), "the next life gets its own kill");
+        assert_eq!(b.counters.kills, 1);
+    }
+
+    #[test]
+    fn every_end_kind_is_counted_once() {
+        let mut b = Book::<4>::new();
+        let ends = [End::Exit(77), End::Fault { cause: 7, tval: 0, pc: 0 }, End::Budget, End::Killed];
+        for (i, e) in ends.into_iter().enumerate() {
+            b.begin_start(i).unwrap();
+            b.started(i, true).unwrap();
+            b.ended(i, e).unwrap();
+        }
+        let c = b.counters;
+        assert_eq!((c.exits, c.faults, c.budgets, c.kills, c.ends()), (1, 1, 1, 1, 4));
+        assert_eq!(b.reaping().collect::<std::vec::Vec<_>>(), [0, 1, 2, 3]);
+        assert!(!b.settled());
+        for i in 0..4 {
+            b.reaped(i, Reap::Done { zeroed: true }).unwrap();
+        }
+        assert!(b.settled());
+    }
+
+    #[test]
+    fn a_snapshot_survives_the_mailbox() {
+        let s = Snap { proc: 7, state: SNAP_BLOCKED, ticks: 9, syscalls: 3, cycles: 0x1_2345_6789 };
+        assert_eq!(Snap::decode(s.encode()), Some(s));
+        assert!(s.alive());
+        assert_eq!(Snap::decode([0, 4, 0, 0, 0, 0]), None);
+        assert!(!Snap::decode([0, SNAP_ENDED, 0, 0, 0, 0]).unwrap().alive());
+    }
+
+    extern crate std;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Any sequence of lifecycle steps keeps the book consistent: a place is in exactly one phase, the counters
+        /// add up (every start ended, is running or was reaped), and a refused step changes nothing.
+        #[test]
+        fn any_sequence_keeps_the_counters_consistent(ops in proptest::collection::vec((0usize..5, 0u8..6), 1..200)) {
+            let mut b = Book::<4>::new();
+            for (i, op) in ops {
+                let before = (b.phase(i), b.counters);
+                let r = match op {
+                    0 => b.begin_start(i).map(|_| ()),
+                    1 => b.started(i, true),
+                    2 => b.started(i, false),
+                    3 => b.kill(i).map(|_| ()),
+                    4 => b.ended(i, End::Killed),
+                    _ => b.reaped(i, Reap::Done { zeroed: true }).map(|_| ()),
+                };
+                if r.is_err() {
+                    prop_assert_eq!((b.phase(i), b.counters), before);
+                }
+                let c = b.counters;
+                let running = b.count(Phase::Running) as u32;
+                let reaping = b.count(Phase::Reaping) as u32;
+                prop_assert_eq!(c.started, c.ends() + running);
+                prop_assert_eq!(c.reaped + reaping, c.ends() + c.refused);
+            }
+        }
+    }
+}

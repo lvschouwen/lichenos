@@ -1,0 +1,47 @@
+Connecting....
+Detecting chip type... ESP32-P4
+
+lichen-v3 60e39347-dirty platform esp32p4 abi 1 prod
+kernel: boot info a1=0x14; bootstate: nothing (no BootInfo: load-ram)
+pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
+pmp: discovery: 16 of 16 entries free, locked mask 0x0000
+kernel: mtime 39999001 Hz at boot (80043 ticks over 32018 SYSTIMER ticks)
+clk: after: measured Some(359) MHz
+kernel: CPU 359 MHz, mtime 359994500 Hz (clock generation 1 -> 2, switch 239703 us by SYSTIMER)
+kernel: PSRAM up at 120 MHz, mapped
+kernel: APM sealed for U on both cores, no pad on CORE_GPIO
+core1: up, mhartid=1 mtvec=0x4ff10903; its own PMA and PMP follow
+pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
+pmp: discovery: 16 of 16 entries free, locked mask 0x0000
+kernel: 9 apps in PSRAM, 1152 KB in 18 blocks
+kernel ready: 9 apps on core 1, core 0 serves
+[c1 rogue] ....................................................................................................
+kernel: app rogue ended: exit 0 at tick 816
+[c1 worker1] w
+[c1 worker3] w
+[c1 worker5] w
+[c1 worker7] w
+[c1 worker2] w
+[c1 worker4] w
+[c1 worker6] w
+[c1 worker0] w
+[c1 worker1] w
+[c1 worker3] w
+[c1 worker5] w
+[c1 worker7] w
+[c1 worker2] w
+[c1 worker4] w
+[c1 worker6] w
+[c1 worker0] w
+[c1 worker1] w
+[c1 worker3] w
+[c1 worker5] w
+[c1 worker7] w
+[c1 worker2] w
+[c1 worker4] w
+[c1 worker6] w
+[c1 worker0] w
+
+load-ram: followed for 60 s
+Hard resetting via RTS pin...
+load-ram: hard reset sent, the badge boots its active slot
