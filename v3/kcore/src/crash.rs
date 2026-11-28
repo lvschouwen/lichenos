@@ -140,6 +140,55 @@ pub fn may_reset(count: u8) -> bool {
     count <= RESET_BUDGET
 }
 
+/// Stop code of the Hang record a boot writes for the RWDT reset before it (no kernel code ran to record that one).
+pub const CODE_RWDT: u32 = 7;
+
+/// ROM reset reasons (esp_rom esp32p4 rom/rtc.h) that are the RWDT's: HP_SYS_LP_WDT_RESET (stage 0 RESET_SYSTEM, the
+/// kernel's setting), HP_CORE_LP_WDT_RESET and CHIP_LP_WDT_RESET.
+pub const RWDT_RESETS: [u32; 3] = [9, 13, 16];
+
+/// After a crash record: reset the badge, or halt (RWDT off, park).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Reset,
+    Halt,
+}
+
+/// What the boot handed the kernel, as the health policy needs it. The default is the load-ram dev path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BootFacts {
+    /// A stage boot: the BootInfo was accepted.
+    pub stage: bool,
+    /// The stage booted a TRIAL (BootInfo FLAG_TRIAL).
+    pub trial: bool,
+    /// Core 0's raw ROM reset reason from the BootInfo (0 without one).
+    pub reset_reason: u32,
+}
+
+impl BootFacts {
+    /// `bootstate::confirm_good` only on a stage boot: without a BootInfo it writes nothing but would still clear the
+    /// stage's LP_STORE13 backstop (review-659-2d M3), which a load-ram run must leave alone.
+    pub fn confirms(&self) -> bool {
+        self.stage
+    }
+
+    /// Reset or halt for a crash whose run count is `count`. A TRIAL boot always resets (review-659-2d M2): the stage's
+    /// attempt bits bound it and fall back to the GOOD slot, which a halt here would never let happen.
+    pub fn after_crash(&self, count: u8) -> Action {
+        if self.trial || may_reset(count) {
+            Action::Reset
+        } else {
+            Action::Halt
+        }
+    }
+
+    /// Was this boot caused by the RWDT? Then it is counted as a hang (review-659-2d M1): a kernel that wedges after
+    /// every confirm writes no record itself, so the budget would never see it.
+    pub fn counts_rwdt_reset(&self) -> bool {
+        self.stage && RWDT_RESETS.contains(&self.reset_reason)
+    }
+}
+
 /// What one `Watch::step` asks core 0 to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Step {
@@ -281,6 +330,46 @@ mod tests {
         }
         assert_eq!(resets, RESET_BUDGET);
         assert_eq!(next_count(Some(rec(Kind::Stop, 15))), 15, "saturates");
+    }
+
+    #[test]
+    fn a_load_ram_boot_never_confirms() {
+        // review-659-2d M3: confirming without a BootInfo cleared the stage's LP_STORE13 backstop
+        assert!(!BootFacts::default().confirms());
+        assert!(BootFacts { stage: true, ..BootFacts::default() }.confirms());
+    }
+
+    #[test]
+    fn a_trial_boot_resets_past_the_budget() {
+        // review-659-2d M2: halting a trial would keep the stage from falling back to the GOOD slot
+        let trial = BootFacts { stage: true, trial: true, reset_reason: 3 };
+        assert_eq!(trial.after_crash(RESET_BUDGET + 1), Action::Reset);
+        assert_eq!(trial.after_crash(15), Action::Reset);
+        let good = BootFacts { trial: false, ..trial };
+        assert_eq!(good.after_crash(RESET_BUDGET), Action::Reset);
+        assert_eq!(good.after_crash(RESET_BUDGET + 1), Action::Halt);
+    }
+
+    #[test]
+    fn an_rwdt_reset_counts_on_a_stage_boot_only() {
+        // review-659-2d M1: the RWDT resets the badge without a record; the next boot counts it
+        let stage = |r| BootFacts { stage: true, trial: false, reset_reason: r };
+        for r in RWDT_RESETS {
+            assert!(stage(r).counts_rwdt_reset(), "{r}");
+            assert!(!BootFacts { reset_reason: r, ..BootFacts::default() }.counts_rwdt_reset(), "load-ram {r}");
+        }
+        for r in [0, 1, 3, 7, 18] {
+            assert!(!stage(r).counts_rwdt_reset(), "{r}");
+        }
+        // three RWDT boots in a row reset, the fourth halts
+        let mut prev = None;
+        let mut actions = std::vec::Vec::new();
+        for _ in 0..4 {
+            let r = Record::new(Kind::Hang, 0, 0, CODE_RWDT, 0, prev);
+            actions.push(stage(9).after_crash(r.count));
+            prev = Some(r);
+        }
+        assert_eq!(actions, [Action::Reset, Action::Reset, Action::Reset, Action::Halt]);
     }
 
     fn beats_at(t: u64) -> [u32; 2] {

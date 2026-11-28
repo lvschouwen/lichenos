@@ -135,8 +135,14 @@ impl core::fmt::Display for Boot {
 /// `on_boot` for whatever kmain recognised in a1 (prod's entry, before anything else touches the hardware).
 pub fn at_boot(info: Option<Result<BootInfo, BootInfoError>>) -> Boot {
     // A stage boot (or the health bench image): the crash path stores and resets from here on (#659 phase 2).
-    if cfg!(feature = "health-bench") || matches!(info, Some(Ok(_))) {
-        crate::health::arm();
+    match &info {
+        Some(Ok(i)) => crate::health::arm(crate::health::BootFacts {
+            stage: true,
+            trial: i.flags & bootinfo::FLAG_TRIAL != 0,
+            reset_reason: i.reset_reason[0],
+        }),
+        _ if cfg!(feature = "health-bench") => crate::health::arm(crate::health::BootFacts::default()),
+        _ => {}
     }
     match info {
         None => Boot::NoBootInfo,

@@ -18,12 +18,15 @@ use crate::global::Global;
 use crate::kprintln;
 use crate::platform::hw;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use lichen_kcore::crash::{self as kc, Kind, Record, Watch};
+pub use lichen_kcore::crash::BootFacts;
+use lichen_kcore::crash::{self as kc, Action, Kind, Record, Watch};
 
 static BEATS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// Set by `arm` (a stage boot, from BootInfo on; the bench image always): a crash is stored and resets, and `ready`
 /// takes the RWDT over.
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// What the boot handed over (`arm`); the default (load-ram) until then. Core 0 only.
+static FACTS: Global<BootFacts> = Global::new(BootFacts { stage: false, trial: false, reset_reason: 0 });
 /// The first crash of this boot is recorded; later ones (core 0 stopping after core 1) keep it.
 static RECORDED: AtomicBool = AtomicBool::new(false);
 /// Core 0's watch, set by `ready`, used only by `poll`.
@@ -95,8 +98,15 @@ fn now_ms() -> u64 {
 /// Arm the crash path (store and reset) from the moment the BootInfo is accepted, so a stop or panic anywhere in boot
 /// is recorded and counted too (the stage's 10 s RWDT is still running then; `ready` retimes it). kmain's
 /// `bootstate::at_boot` calls it; the bench image arms from the start.
-pub fn arm() {
+pub fn arm(facts: BootFacts) {
+    // SAFETY: core 0 at boot, before core 1 runs and before anything reads FACTS.
+    unsafe { *FACTS.get() = facts };
     ARMED.store(true, Ordering::Release);
+}
+
+fn facts() -> BootFacts {
+    // SAFETY: core 0 only (ready, poll, reset_or_halt); a copy, written once by `arm` before.
+    unsafe { *FACTS.get() }
 }
 
 /// Core 0, once, after `kernel ready` and before `serve`.
@@ -113,6 +123,9 @@ pub fn ready() {
     match last {
         Some(r) => kprintln!("kernel: last crash: {}", Line(&r, None)),
         None => kprintln!("kernel: no crash record"),
+    }
+    if armed && facts().counts_rwdt_reset() {
+        count_rwdt_reset(last);
     }
     if armed {
         hw::rwdt::set_timeout(kc::RWDT_MS);
@@ -181,6 +194,14 @@ fn bench(now: u64) -> bool {
 
 #[cfg(not(feature = "health-bench"))]
 fn confirm() {
+    if !(ARMED.load(Ordering::Acquire) && facts().confirms()) {
+        // review-659-2d M3: without a BootInfo confirm writes nothing but would clear the stage's LP_STORE13 backstop.
+        kprintln!(
+            "kernel: healthy for {} s: no confirm (load-ram: the stage's backstop is left alone)",
+            kc::CONFIRM_MS / 1000
+        );
+        return;
+    }
     let c = crate::bootstate::confirm_good();
     kprintln!("kernel: healthy for {} s: confirm {}", kc::CONFIRM_MS / 1000, Confirmed(&c));
 }
@@ -271,6 +292,23 @@ pub fn record_here(kind: Kind, code: u32) {
     record(kind, crate::smp::hartid(), cause as u32, epc as u32, tval, code);
 }
 
+/// This boot is the RWDT's reset (review-659-2d M1): count it as a hang in the store (this boot's own crash, if any,
+/// counts on from it), and past the budget halt here, before the watchdog is fed again.
+fn count_rwdt_reset(last: Option<Record>) {
+    let r = Record::new(Kind::Hang, 0, 0, kc::CODE_RWDT, 0, last);
+    hw::rwdt::crash_store_write(r.encode());
+    let f = facts();
+    kprintln!("kernel: this boot follows an RWDT reset (reason {}): counted, {}", f.reset_reason, Line(&r, None));
+    if f.after_crash(r.count) == Action::Halt {
+        hw::rwdt::off();
+        kprintln!("kernel: {} resets in a row: halted, RWDT off ({HALT_HINT})", r.count);
+        crate::platform::park();
+    }
+}
+
+/// How the owner gets past a halt (review-659-2d L5): a system reset keeps LP_STORE.
+const HALT_HINT: &str = "power-cycle to retry; a reset keeps the count, 10 min healthy clears it";
+
 /// Core 0 after the record: reset while the run of crash resets is within the budget; past it, the RWDT off and back
 /// to the caller, which parks. Unarmed (load-ram): back to the caller at once.
 pub fn reset_or_halt() {
@@ -278,11 +316,13 @@ pub fn reset_or_halt() {
         return;
     }
     let count = Record::decode(hw::rwdt::crash_store_read()).map_or(1, |r| r.count);
-    if kc::may_reset(count) {
-        kprintln!("kernel: system reset (crash {count} of {} in a row)", kc::RESET_BUDGET);
+    let f = facts();
+    if f.after_crash(count) == Action::Reset {
+        let trial = if f.trial { ", a TRIAL: the stage's attempts bound it" } else { "" };
+        kprintln!("kernel: system reset (crash {count} in a row, budget {}{trial})", kc::RESET_BUDGET);
         crate::platform::flush();
         hw::rwdt::system_reset();
     }
     hw::rwdt::off();
-    kprintln!("kernel: {count} crash resets in a row: halted, RWDT off (power-cycle or reset to retry)");
+    kprintln!("kernel: {count} crash resets in a row: halted, RWDT off ({HALT_HINT})");
 }
