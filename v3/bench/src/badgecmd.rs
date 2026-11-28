@@ -102,8 +102,12 @@ pub fn cmd_write_region(m: &ArgMatches, env: &Env) -> Result<i32> {
     let path = m.get_one::<PathBuf>("file").expect("required");
     let data = read_file(path)?;
     let offset = *m.get_one::<u32>("offset").expect("required");
-    let allow =
-        Allow { boot_region: m.get_flag("boot-region"), force_data: m.get_flag("force-data"), gap: m.get_flag("gap") };
+    let allow = Allow {
+        boot_region: m.get_flag("boot-region"),
+        force_data: m.get_flag("force-data"),
+        gap: m.get_flag("gap"),
+        chip_erased: false,
+    };
     let flags: String =
         [(allow.boot_region, " --boot-region"), (allow.force_data, " --force-data"), (allow.gap, " --gap")]
             .iter()

@@ -253,14 +253,14 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
             // the paths carry "$HOME" for the remote shell: quote every other word
             let words: Vec<String> =
                 argv.iter().map(|a| if a.starts_with(DIR) { a.clone() } else { shell_quote(a) }).collect();
-            // review-661 M1/N4: esptool never writes to the ssh channel: its output goes to a file under the port lock
-            // (so no SIGPIPE either) and is shown when it is done. The shell ignores SIGHUP and SIGPIPE, but GNU
-            // `timeout` installs its own SIGHUP handler and forwards the signal to its child, which an ignore set
-            // before `timeout` does not survive; so esptool runs under `nohup` INSIDE the timeout, which sets SIGHUP
-            // to ignored right before the exec. The time limit still ends it (SIGTERM, then SIGKILL after 10 s).
+            // review-661 M1, #673 L8: esptool never writes to the ssh channel: its output goes to a file under the
+            // port lock (so a lost link means no SIGPIPE) and is shown when it is done. SIGHUP is NOT defended
+            // against, and cannot be under `timeout`: GNU timeout catches it, forwards it and arms its `-k` timer, so
+            // esptool would get SIGKILL 10 s later whatever it ignores (no `nohup`, which only looked safe). The risk
+            // is accepted because sshd sends no SIGHUP to a session without a pty, and lichen-bench never asks for one.
             format!(
                 "{PORT_GUARD}O=\"$B\"/v3-esptool.out; trap '' HUP PIPE; \
-timeout -k 10 {} nohup {VENV}/esptool {} </dev/null >\"$O\" 2>&1; rc=$?; cat \"$O\" 2>/dev/null; exit $rc",
+timeout -k 10 {} {VENV}/esptool {} </dev/null >\"$O\" 2>&1; rc=$?; cat \"$O\" 2>/dev/null; exit $rc",
                 esptool_secs(&inv.op),
                 words.join(" ")
             )
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn every_command_has_a_remote_time_limit() {
         let inv = Invocation::new(P, Op::ChipId, After::NoReset);
-        assert!(render(&Remote::Esptool(inv)).unwrap().contains(&format!("timeout -k 10 60 nohup {VENV}/esptool")));
+        assert!(render(&Remote::Esptool(inv)).unwrap().contains(&format!("timeout -k 10 60 {VENV}/esptool")));
         let read = Op::ReadFlash { offset: 0, len: 0x100_0000, file: RemoteFile::Readback };
         assert_eq!(esptool_secs(&read), 1084, "a whole-flash read fits its limit");
         assert!(esptool_secs(&read) <= PORT_CMD_MAX_SECS);

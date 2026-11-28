@@ -39,10 +39,12 @@ pub struct Allow {
     pub force_data: bool,
     /// `--gap`: a range wholly in one unpartitioned gap (and only that).
     pub gap: bool,
+    /// This job erased the whole chip (`deploy --erase-all`): an erased table then really means no data.
+    pub chip_erased: bool,
 }
 
 impl Allow {
-    pub const NONE: Allow = Allow { boot_region: false, force_data: false, gap: false };
+    pub const NONE: Allow = Allow { boot_region: false, force_data: false, gap: false, chip_erased: false };
     pub const BOOT: Allow = Allow { boot_region: true, ..Allow::NONE };
     pub const DATA: Allow = Allow { force_data: true, ..Allow::NONE };
     pub const GAP: Allow = Allow { gap: true, ..Allow::NONE };
@@ -213,8 +215,9 @@ pub fn validate_table_image(bytes: &[u8]) -> Result<Table> {
     Ok(t)
 }
 
-/// Why `ops::read_table` found no table: the sector read all 0xFF (erased flash, nothing to guard). Any other
-/// reason is a table that does not parse over flash that may hold data.
+/// Why `ops::read_table` found no table: the sector read all 0xFF. That is NOT proof of an empty chip (#673): a
+/// table write cut after its erase leaves 0x8000 erased with the old data partitions intact behind it. Only a
+/// whole-chip erase by the same job ([`Allow::chip_erased`]) proves there is nothing to guard.
 pub const TABLE_ERASED: &str = "erased (all 0xFF)";
 
 /// The data partitions of `current` (the table on the badge now) that `offset..end` overlaps, by name.
@@ -392,7 +395,7 @@ pub mod tests {
         assert!(check_allow(Ok(&past), 0x30000, 0x1000, Allow::GAP).is_err(), "an insane table has no gaps either");
     }
 
-    const GAP_DATA: Allow = Allow { gap: true, force_data: true, boot_region: false };
+    const GAP_DATA: Allow = Allow { gap: true, force_data: true, ..Allow::NONE };
 
     /// The lead's conditions for `--gap` (#661): refused without the flag, never across a gap edge, never below
     /// 0x9000, and `--force-data` beside it widens nothing.
@@ -543,7 +546,7 @@ pub mod tests {
         #[test]
         fn accepted_writes_stay_inside(offset in 0u32..0x0100_0000, len in 0u64..0x50_0000, boot: bool, data: bool, gap: bool, v2: bool) {
             let table = parse_table(&if v2 { v2_table() } else { foundation_table() }).unwrap();
-            if let Ok(target) = check_allow(Ok(&table), offset, len, Allow { boot_region: boot, force_data: data, gap }) {
+            if let Ok(target) = check_allow(Ok(&table), offset, len, Allow { boot_region: boot, force_data: data, gap, chip_erased: false }) {
                 prop_assert!(offset.is_multiple_of(SECTOR));
                 match target {
                     Target::Boot { offset: o, end } => prop_assert!(o >= BOOT_WRITABLE && end <= BOOT_END && boot),

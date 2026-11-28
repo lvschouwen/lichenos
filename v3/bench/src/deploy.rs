@@ -25,7 +25,10 @@
 //! it needs a whole layout (stage, table and at least one slot) and is the only path to esptool's chip erase.
 //!
 //! Data partitions (deploy `blank` lines, the data partitions of a backup) need `--force-data`; without it the
-//! whole deploy is refused while it is planned, before the first write, never halfway (see `region`).
+//! whole deploy is refused while it is planned, before the first write, never halfway (see `region`). A table
+//! deploy without `--erase-all` reads the badge's current table and guards its data partitions; when that table is
+//! unusable (erased, corrupt, or parsed without its MD5) it is refused unless `--force-data`: an erased 0x8000 can be
+//! a table write cut after its erase, with the old data intact behind it (#673).
 //!
 //! `recover --image <known-good> [--slot ota_0]` writes a known-good slot image. `recover --backup <file>` restores a
 //! whole-flash backup (`badge.sh backup`) after its `.sha256` matched: from 0x2000 (0x0-0x1FFF is never written),
@@ -150,7 +153,7 @@ pub struct Step {
 
 impl Step {
     fn allow(&self) -> Allow {
-        Allow { boot_region: self.boot_region, force_data: self.force_data, gap: false }
+        Allow { boot_region: self.boot_region, force_data: self.force_data, ..Allow::NONE }
     }
 }
 
@@ -293,7 +296,8 @@ pub fn execute(
     for (i, s) in steps.iter().enumerate() {
         let after = if i + 1 == steps.len() { After::HardReset } else { After::NoReset };
         eprintln!("deploy: {}", s.what);
-        match write_region_inner(t, port, s.offset, &s.data, s.allow(), after) {
+        let allow = Allow { chip_erased: erase.is_some(), ..s.allow() };
+        match write_region_inner(t, port, s.offset, &s.data, allow, after) {
             Ok(w) => done.push(w),
             Err(BenchError::Refused(m)) if i > 0 || erase.is_some() => {
                 return bench(format!("stopped after {i} of {} writes, the layout is incomplete: {m}", steps.len()))
@@ -336,14 +340,12 @@ pub fn deploy(
             match ops::read_table(t, port)? {
                 Ok(cur) if !force_data => guard_current_data(&cur, &files[i], &steps)?,
                 Ok(_) => {}
-                Err(why) if why == region::TABLE_ERASED => {
-                    eprintln!("deploy: the badge's table is erased: no current data to guard")
-                }
                 Err(_) if force_data => {}
+                // #673 L9a: an erased 0x8000 may be a cut table write over intact data: never "empty" by itself
                 Err(why) => {
                     return refused(format!(
-                        "the badge's table at 0x8000 is not erased but does not parse ({why}): its data cannot be \
-                         guarded: needs --force-data or --erase-all"
+                        "the badge's table at 0x8000 is unusable ({why}): the data behind it cannot be guarded: \
+                         needs --force-data or --erase-all"
                     ))
                 }
             }
@@ -524,7 +526,8 @@ mod tests {
     fn a_whole_layout_writes_in_order_with_one_reset_at_the_end() {
         let (m, f) = whole();
         let mut b = FakeBadge::new(&[0xFF; 0xC00]);
-        let steps = plan(&m, &f, Err("erased"), false, false).unwrap();
+        // an erased 0x8000 without a chip erase by this job: the owner says the data may go (#673)
+        let steps = plan(&m, &f, Err("erased"), false, true).unwrap();
         execute(&mut b, P, &steps, None).unwrap();
         assert_eq!(&b.flash[0x2000..0x2000 + f[0].len()], &f[0][..]);
         assert_eq!(&b.flash[0x8000..0x8C00], &f[1][..]);
@@ -615,6 +618,82 @@ mod tests {
         assert!(b.flash[..0x2000].iter().all(|&x| x == 0xFF), "0x0-0x1FFF never written");
     }
 
+    /// A v2 badge whose table write was cut (#673 L9): 0x8000 erased, or only its first 256-byte page programmed,
+    /// with the v2 data partitions still intact behind it.
+    fn v2_data_with_table(table: &[u8]) -> FakeBadge {
+        use crate::region::tests::v2_table;
+        let mut b = FakeBadge::new(&v2_table());
+        for (o, n) in [(0x9000, 0x6000), (0xF000, 0x2000), (0x11000, 0x1000)] {
+            b.flash[o..o + n].fill(0x5A); // nvs, otadata, phy_init
+        }
+        b.flash[0x8000..0x9000].fill(0xFF);
+        b.flash[0x8000..0x8000 + table.len()].copy_from_slice(table);
+        b
+    }
+
+    fn half_written_foundation_table() -> Vec<u8> {
+        let mut t = foundation_table();
+        t[0x100..].fill(0xFF); // page 1 (entry 8 and the MD5 entry) never programmed
+        assert!(region::parse_table(&t).is_ok_and(|p| !p.md5_checked), "parses, without its MD5");
+        t
+    }
+
+    fn foundation_manifest(dir: &Path, with_stage: bool) -> std::path::PathBuf {
+        std::fs::write(dir.join("s.bin"), esp_image(0x4FF28ED0, 0x200)).unwrap();
+        std::fs::write(dir.join("t.bin"), foundation_table()).unwrap();
+        std::fs::write(dir.join("k.bin"), esp_image(0x4FF10000, 0x100)).unwrap();
+        let m = dir.join("foundation.txt");
+        let stage = if with_stage { "stage 0x2000 s.bin\n" } else { "" };
+        std::fs::write(&m, format!("{stage}table 0x8000 t.bin\nslot kernel_a k.bin\n")).unwrap();
+        m
+    }
+
+    #[test]
+    fn an_erased_table_over_intact_data_refuses_a_table_deploy() {
+        let dir = crate::lock::tests::tmpdir("deploy-673a");
+        let m = foundation_manifest(&dir, true);
+        let mut b = v2_data_with_table(&[]);
+        let e = deploy(&mut b, P, &m, false, false).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(e.to_string().contains("--force-data or --erase-all"), "{e}");
+        assert!(!b.wrote(), "kernel_a never lands on nvs/otadata/phy_init");
+        assert!(b.flash[0x11000..0x12000].iter().all(|&x| x == 0x5A));
+        let mut b = v2_data_with_table(&[]);
+        deploy(&mut b, P, &m, true, false).unwrap();
+        assert_eq!(b.flash[0x10000], 0xE9, "--erase-all");
+        let mut b = v2_data_with_table(&[]);
+        deploy(&mut b, P, &m, false, true).unwrap();
+        assert_eq!(b.flash[0x10000], 0xE9, "--force-data");
+    }
+
+    #[test]
+    fn a_half_written_table_is_not_trusted_by_the_data_guard() {
+        let dir = crate::lock::tests::tmpdir("deploy-673b");
+        let m = foundation_manifest(&dir, false);
+        let mut b = v2_data_with_table(&half_written_foundation_table());
+        let e = deploy(&mut b, P, &m, false, false).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(e.to_string().contains("MD5"), "{e}");
+        assert!(!b.wrote());
+        let mut b = v2_data_with_table(&half_written_foundation_table());
+        deploy(&mut b, P, &m, false, true).unwrap();
+        assert_eq!(b.flash[0x10000], 0xE9);
+    }
+
+    #[test]
+    fn write_region_of_a_table_over_an_erased_or_half_written_one_needs_force_data() {
+        use crate::region::Allow;
+        for cur in [Vec::new(), half_written_foundation_table()] {
+            let mut b = v2_data_with_table(&cur);
+            let e =
+                ops::write_region(&mut b, P, 0x8000, &foundation_table(), Allow::BOOT, After::HardReset).unwrap_err();
+            assert_eq!(e.exit_code(), 3, "{e}");
+            assert!(!b.wrote());
+            let forced = Allow { force_data: true, ..Allow::BOOT };
+            ops::write_region(&mut b, P, 0x8000, &foundation_table(), forced, After::HardReset).unwrap();
+        }
+    }
+
     #[test]
     fn a_corrupt_current_table_refuses_a_table_deploy_unless_forced() {
         let dir = crate::lock::tests::tmpdir("deploy-n2");
@@ -626,13 +705,16 @@ mod tests {
         corrupt[4] ^= 1;
         let mut b = FakeBadge::new(&corrupt);
         let e = deploy(&mut b, P, &m, false, false).unwrap_err();
-        assert!(e.to_string().contains("not erased but does not parse"), "{e}");
+        assert!(e.to_string().contains("is unusable (the MD5 entry does not match)"), "{e}");
         assert!(!b.wrote());
         let mut b = FakeBadge::new(&corrupt);
         deploy(&mut b, P, &m, false, true).unwrap();
+        // #673: an erased table is no proof of an empty chip any more
         let mut b = FakeBadge::new(&[0xFF; 0xC00]);
-        deploy(&mut b, P, &m, false, false).unwrap();
-        assert_eq!(b.flash[0x42_0000], 0xE9, "an erased table has no data to guard");
+        assert!(deploy(&mut b, P, &m, false, false).is_err());
+        assert!(!b.wrote());
+        deploy(&mut b, P, &m, false, true).unwrap();
+        assert_eq!(b.flash[0x42_0000], 0xE9, "with --force-data");
     }
 
     /// N3: the guard sees the sector-rounded range esptool erases, not just the bytes.

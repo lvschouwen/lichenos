@@ -61,7 +61,12 @@ pub fn read_table(t: &mut dyn Transport, port: &str) -> Result<std::result::Resu
     if bytes.iter().all(|&b| b == 0xFF) {
         return Ok(Err(region::TABLE_ERASED.into()));
     }
-    Ok(region::parse_table(&bytes))
+    // #673 L9b: a table that parses but is not sane (above all: without its MD5 entry, as a write cut between its
+    // two 256-byte pages leaves it) is no table to trust: nothing is placed by it and no guard reads it
+    Ok(region::parse_table(&bytes).and_then(|t| match region::table_sane(&t) {
+        Ok(()) => Ok(t),
+        Err(why) => Err(format!("{why} (a half-written table?)")),
+    }))
 }
 
 /// Upload `data` and check the flash host has exactly those bytes.
@@ -153,11 +158,12 @@ pub fn write_region_inner(
                     ));
                 }
             }
-            (Err(why), false) if why == region::TABLE_ERASED => {}
-            // review-661 N2: a corrupt table may still sit over data nobody can name: never guess
+            // #673: an erased 0x8000 proves nothing (a cut table write) unless this job erased the chip
+            (Err(_), false) if allow.chip_erased => {}
+            // review-661 N2, #673: an erased, corrupt or half-written table may sit over data nobody can name
             (Err(why), false) => {
                 return refused(format!(
-                    "the badge's table at 0x8000 is not erased but does not parse ({why}): its data cannot be guarded, \
+                    "the badge's table at 0x8000 is unusable ({why}): the data behind it cannot be guarded, \
                      replacing it needs --force-data"
                 ))
             }
@@ -467,12 +473,15 @@ mod tests {
         corrupt[4] ^= 1; // the MD5 no longer matches
         let mut b = FakeBadge::new(&corrupt);
         let e = write_region(&mut b, P, 0x8000, &badge_table(), Allow::BOOT, After::HardReset).unwrap_err();
-        assert!(e.to_string().contains("not erased but does not parse"), "{e}");
+        assert!(e.to_string().contains("is unusable (the MD5 entry does not match)"), "{e}");
         assert!(!b.wrote());
         let forced = Allow { force_data: true, ..Allow::BOOT };
         write_region(&mut b, P, 0x8000, &badge_table(), forced, After::HardReset).unwrap();
+        // #673: an erased table needs the flag too (a cut table write leaves 0x8000 erased over intact data)
         let mut erased = FakeBadge::new(&[0xFF; 0xC00]);
-        write_region(&mut erased, P, 0x8000, &badge_table(), Allow::BOOT, After::HardReset).unwrap();
+        assert!(write_region(&mut erased, P, 0x8000, &badge_table(), Allow::BOOT, After::HardReset).is_err());
+        assert!(!erased.wrote());
+        write_region(&mut erased, P, 0x8000, &badge_table(), forced, After::HardReset).unwrap();
     }
 
     #[test]
