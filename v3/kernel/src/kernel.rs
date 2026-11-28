@@ -26,7 +26,9 @@ const UP_MS: u64 = 2000;
 static WORKER: &[u8] = include_bytes!(env!("LICHEN_APP_WORKER"));
 static WORKER1: &[u8] = include_bytes!(env!("LICHEN_APP_WORKER1"));
 /// apps/worker's a0: a forwarded WRITE every this many rounds, so each app shows on the console that it is alive.
-const PING_EVERY: usize = 1 << 22;
+/// 1 << 22 printed one line per app about every 28 s at CPU 360 with both apps running (bench, 980d5990): this is
+/// about one every 3.5 s.
+const PING_EVERY: usize = 1 << 19;
 
 /// kmain's prod path: boot, start the apps, then serve them for good.
 pub fn run(hart: usize, boot_info: *const u8) -> ! {
