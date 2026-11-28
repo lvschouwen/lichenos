@@ -15,5 +15,3 @@ boot-core = { path = "../boot-core" }
 [features]
 # Bench aid: print every ROM flash read (pack.sh --trace).
 trace = []
-# The step-1 read-only proof (verify both slots, report, never jump).
-proof = []

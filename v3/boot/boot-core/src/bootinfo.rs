@@ -1,87 +1,164 @@
-//! BootInfo: what the stage hands the kernel in a1. Entry contract, both routes: a0 = hart id, a1 = a pointer to this
-//! structure when the stage booted the kernel. Under load-ram the ROM leaves a junk a1 (0x14 was seen, #611), so the
-//! kernel recognises a BootInfo by magic + address range + alignment, never by "a1 is not NULL".
+//! BootInfo v2: what the stage hands the kernel in a1 (#615 boot contract). Entry contract, both routes: a0 = hart id;
+//! a1 = `ADDR_ESP32P4` exactly when the stage booted the kernel. Under load-ram the ROM leaves junk in a1 (0x14), so
+//! the kernel accepts a BootInfo only at that exact address with the magic, the same major version, a size of at least
+//! `SIZE` and a good CRC; it copies the block into its .bss before using it. No BootInfo = the load-ram dev path: no
+//! trial, no watchdog handover.
+//!
+//! Layout (little-endian), 128 bytes:
+//!
+//! | off | size | field |
+//! |---|---|---|
+//! | 0 | 4 | magic `LBI1` |
+//! | 4 | 2 | major (2) |
+//! | 6 | 2 | size (128; a later minor may grow it, the CRC still covers the first 128) |
+//! | 8 | 4 | crc32 (`crc32_le(u32::MAX, ..)`) over bytes 0..128 with this field 0 |
+//! | 12 | 4 | stage build id |
+//! | 16 | 1 | slot (0 = kernel_a, 1 = kernel_b) |
+//! | 17 | 1 | flags (`FLAG_*`) |
+//! | 18 | 1 | attempts used by this trial before this boot |
+//! | 19 | 1 | skipped slot (0xFF none) |
+//! | 20 | 1 | skip reason (`bootstate::Reason`) |
+//! | 21 | 3 | reserved, 0 |
+//! | 24 | 4 | partition offset |
+//! | 28 | 4 | partition size |
+//! | 32 | 4 | image length |
+//! | 36 | 4 | entry |
+//! | 40 | 32 | image sha256 |
+//! | 72 | 8 | raw reset reason, core 0 and core 1 (u32 each) |
+//! | 80 | 4 | bootstate seq (0 without a record) |
+//! | 84 | 4 | L2 cache size register |
+//! | 88 | 4 | layout id (0 = the flash table is not `layout::LAYOUT_ID`'s: do not write bootstate) |
+//! | 92 | 4 | reserved, 0 |
+//! | 96 | 8 | mtime at the jump |
+//! | 104 | 24 | reserved, 0 |
+use crate::crc::crc32_le;
 
 pub const MAGIC: u32 = 0x3149_424C; // "LBI1" little-endian
-pub const VERSION: u16 = 1;
-pub const SIZE: usize = 64;
+pub const MAJOR: u16 = 2;
+pub const SIZE: usize = 128;
+/// Where the ESP32-P4 stage puts it (handoff page 0x4FF0F000 + 0xC00) and the only a1 the kernel accepts.
+pub const ADDR_ESP32P4: u32 = 0x4FF0_FC00;
+pub const SKIPPED_NONE: u8 = 0xFF;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The slot runs a trial: the kernel burns one attempt bit right after validating BootInfo.
+pub const FLAG_TRIAL: u8 = 1 << 0;
+/// The preferred slot was not the one booted.
+pub const FLAG_FALLBACK: u8 = 1 << 1;
+/// Nothing normal verified: boot without apps.
+pub const FLAG_SAFE: u8 = 1 << 2;
+/// The slot's sha does not match bootstate (or there is none): bootable, no trial.
+pub const FLAG_UNKNOWN: u8 = 1 << 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BootInfo {
-    /// 0xFF = factory, else the OTA slot number.
+    pub stage_build: u32,
     pub slot: u8,
+    pub flags: u8,
+    pub attempts: u8,
+    pub skipped_slot: u8,
+    pub skip_reason: u8,
     pub partition_offset: u32,
     pub partition_size: u32,
     pub image_len: u32,
     pub entry: u32,
-    pub flags: u32,
     pub sha256: [u8; 32],
+    pub reset_reason: [u32; 2],
+    pub bootstate_seq: u32,
+    pub l2_cache_reg: u32,
+    pub layout_id: u32,
+    pub mtime: u64,
 }
 
-pub const SLOT_FACTORY: u8 = 0xFF;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootInfoError {
+    Magic,
+    Major(u16),
+    /// Smaller than this version's `SIZE`.
+    Size(u16),
+    Crc,
+}
+
+fn put(b: &mut [u8], at: usize, v: &[u8]) {
+    b[at..at + v.len()].copy_from_slice(v);
+}
 
 impl BootInfo {
-    /// Layout (little-endian): magic u32, version u16, size u16, slot u32, partition_offset, partition_size,
-    /// image_len, entry, flags (u32 each), sha256 [32], then 4 reserved zero bytes. 64 bytes.
     pub fn to_bytes(&self) -> [u8; SIZE] {
         let mut b = [0u8; SIZE];
-        b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-        b[4..6].copy_from_slice(&VERSION.to_le_bytes());
-        b[6..8].copy_from_slice(&(SIZE as u16).to_le_bytes());
-        b[8..12].copy_from_slice(&(self.slot as u32).to_le_bytes());
-        b[12..16].copy_from_slice(&self.partition_offset.to_le_bytes());
-        b[16..20].copy_from_slice(&self.partition_size.to_le_bytes());
-        b[20..24].copy_from_slice(&self.image_len.to_le_bytes());
-        b[24..28].copy_from_slice(&self.entry.to_le_bytes());
-        b[28..32].copy_from_slice(&self.flags.to_le_bytes());
-        b[32..64].copy_from_slice(&self.sha256);
+        put(&mut b, 0, &MAGIC.to_le_bytes());
+        put(&mut b, 4, &MAJOR.to_le_bytes());
+        put(&mut b, 6, &(SIZE as u16).to_le_bytes());
+        put(&mut b, 12, &self.stage_build.to_le_bytes());
+        put(&mut b, 16, &[self.slot, self.flags, self.attempts, self.skipped_slot, self.skip_reason]);
+        put(&mut b, 24, &self.partition_offset.to_le_bytes());
+        put(&mut b, 28, &self.partition_size.to_le_bytes());
+        put(&mut b, 32, &self.image_len.to_le_bytes());
+        put(&mut b, 36, &self.entry.to_le_bytes());
+        put(&mut b, 40, &self.sha256);
+        put(&mut b, 72, &self.reset_reason[0].to_le_bytes());
+        put(&mut b, 76, &self.reset_reason[1].to_le_bytes());
+        put(&mut b, 80, &self.bootstate_seq.to_le_bytes());
+        put(&mut b, 84, &self.l2_cache_reg.to_le_bytes());
+        put(&mut b, 88, &self.layout_id.to_le_bytes());
+        put(&mut b, 96, &self.mtime.to_le_bytes());
+        let crc = crc32_le(u32::MAX, &b);
+        put(&mut b, 8, &crc.to_le_bytes());
         b
     }
 
-    /// `None` unless magic, version and size all match.
-    pub fn from_bytes(b: &[u8; SIZE]) -> Option<BootInfo> {
+    /// Check magic, major, size and CRC, then decode.
+    pub fn from_bytes(b: &[u8; SIZE]) -> Result<BootInfo, BootInfoError> {
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        if w(0) != MAGIC
-            || u16::from_le_bytes([b[4], b[5]]) != VERSION
-            || u16::from_le_bytes([b[6], b[7]]) as usize != SIZE
-        {
-            return None;
+        let h = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+        if w(0) != MAGIC {
+            return Err(BootInfoError::Magic);
         }
-        if w(8) > 0xFF {
-            return None;
+        if h(4) != MAJOR {
+            return Err(BootInfoError::Major(h(4)));
+        }
+        if (h(6) as usize) < SIZE {
+            return Err(BootInfoError::Size(h(6)));
+        }
+        let mut z = *b;
+        z[8..12].fill(0);
+        if crc32_le(u32::MAX, &z) != w(8) {
+            return Err(BootInfoError::Crc);
         }
         let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(&b[32..64]);
-        Some(BootInfo {
-            slot: w(8) as u8,
-            partition_offset: w(12),
-            partition_size: w(16),
-            image_len: w(20),
-            entry: w(24),
-            flags: w(28),
+        sha256.copy_from_slice(&b[40..72]);
+        Ok(BootInfo {
+            stage_build: w(12),
+            slot: b[16],
+            flags: b[17],
+            attempts: b[18],
+            skipped_slot: b[19],
+            skip_reason: b[20],
+            partition_offset: w(24),
+            partition_size: w(28),
+            image_len: w(32),
+            entry: w(36),
             sha256,
+            reset_reason: [w(72), w(76)],
+            bootstate_seq: w(80),
+            l2_cache_reg: w(84),
+            layout_id: w(88),
+            mtime: u64::from(w(96)) | u64::from(w(100)) << 32,
         })
     }
 }
 
-/// Could `a1` point at a BootInfo? 4-byte aligned and the whole structure inside `[ram_start, ram_end)`.
-/// Cheap, pure, and checked before the pointer is dereferenced.
-pub fn plausible_pointer(a1: usize, ram_start: usize, ram_end: usize) -> bool {
-    a1.is_multiple_of(4) && a1 >= ram_start && a1.checked_add(SIZE).is_some_and(|e| e <= ram_end)
-}
-
-/// Recognise a BootInfo at `a1`: `plausible_pointer`, then magic, version and size.
+/// The kernel's gate: a1 must be exactly `expected`; only then are the `SIZE` bytes read (and copied, so the caller
+/// owns them before the handoff page is reused).
 ///
 /// # Safety
-/// If `a1` passes `plausible_pointer`, the `SIZE` bytes there must be readable (the range is real RAM). A junk a1
-/// that fails the range check is never dereferenced.
-pub unsafe fn recognise(a1: usize, ram_start: usize, ram_end: usize) -> Option<BootInfo> {
-    if !plausible_pointer(a1, ram_start, ram_end) {
+/// If `a1 == expected`, the `SIZE` bytes at `expected` must be readable RAM.
+pub unsafe fn recognise(a1: usize, expected: u32) -> Option<Result<BootInfo, BootInfoError>> {
+    if a1 != expected as usize {
         return None;
     }
-    // SAFETY: caller guarantees the range is readable RAM; `a1` is aligned, in range and SIZE bytes fit.
+    // SAFETY: per the caller, `expected` is readable RAM; it is 4-aligned by the stage's layout.
     let raw = unsafe { core::ptr::read_volatile(a1 as *const [u8; SIZE]) };
-    BootInfo::from_bytes(&raw)
+    Some(BootInfo::from_bytes(&raw))
 }
 
 #[cfg(test)]
@@ -91,82 +168,81 @@ mod tests {
 
     fn sample() -> BootInfo {
         BootInfo {
+            stage_build: 0xC9F5_4FEE,
             slot: 1,
-            partition_offset: 0x42_0000,
-            partition_size: 0x40_0000,
-            image_len: 0x1234,
+            flags: FLAG_TRIAL | FLAG_FALLBACK,
+            attempts: 2,
+            skipped_slot: 0,
+            skip_reason: 1,
+            partition_offset: 0x21_0000,
+            partition_size: 0x20_0000,
+            image_len: 0x1_6900,
             entry: 0x4FF1_0000,
-            flags: 0,
             sha256: [0xAB; 32],
+            reset_reason: [3, 0x15],
+            bootstate_seq: 9,
+            l2_cache_reg: 0x400,
+            layout_id: 1,
+            mtime: 0x1_2345_6789,
         }
     }
 
     #[test]
-    fn roundtrip() {
+    fn golden_and_roundtrip() {
         let b = sample().to_bytes();
-        assert_eq!(&b[0..4], b"LBI1");
-        assert_eq!(BootInfo::from_bytes(&b), Some(sample()));
+        assert_eq!(&b[0..8], &[b'L', b'B', b'I', b'1', 2, 0, 128, 0]);
+        assert_eq!(&b[16..24], &[1, 3, 2, 0, 1, 0, 0, 0]);
+        assert_eq!(&b[24..28], &0x21_0000u32.to_le_bytes());
+        assert_eq!(&b[96..104], &0x1_2345_6789u64.to_le_bytes());
+        assert!(b[104..].iter().all(|&x| x == 0) && b[92..96].iter().all(|&x| x == 0));
+        assert_eq!(BootInfo::from_bytes(&b), Ok(sample()));
     }
 
     #[test]
-    fn rejects_wrong_tags() {
-        let mut b = sample().to_bytes();
+    fn refusals() {
+        let good = sample().to_bytes();
+        let mut b = good;
         b[0] ^= 1;
-        assert_eq!(BootInfo::from_bytes(&b), None);
-        let mut b = sample().to_bytes();
-        b[4] = 9;
-        assert_eq!(BootInfo::from_bytes(&b), None);
-        let mut b = sample().to_bytes();
-        b[6] = 63;
-        assert_eq!(BootInfo::from_bytes(&b), None);
-        let mut b = sample().to_bytes();
-        b[9] = 1; // slot > 0xFF
-        assert_eq!(BootInfo::from_bytes(&b), None);
+        assert_eq!(BootInfo::from_bytes(&b), Err(BootInfoError::Magic));
+        let mut b = good;
+        b[4] = 1; // v1
+        assert_eq!(BootInfo::from_bytes(&b), Err(BootInfoError::Major(1)));
+        let mut b = good;
+        b[6] = 64;
+        assert_eq!(BootInfo::from_bytes(&b), Err(BootInfoError::Size(64)));
+        for i in [12usize, 16, 40, 71, 100, 127] {
+            let mut b = good;
+            b[i] ^= 0x40;
+            assert_eq!(BootInfo::from_bytes(&b), Err(BootInfoError::Crc), "byte {i}");
+        }
+        // a larger minor: accepted, the CRC covers the first 128 bytes
+        let mut b = good;
+        b[6] = 160;
+        let mut z = b;
+        z[8..12].fill(0);
+        let c = crc32_le(u32::MAX, &z);
+        b[8..12].copy_from_slice(&c.to_le_bytes());
+        assert!(BootInfo::from_bytes(&b).is_ok());
     }
 
     #[test]
-    fn junk_a1_is_not_a_pointer() {
-        let (s, e) = (0x4FF0_0000, 0x4FFC_0000);
-        assert!(!plausible_pointer(0, s, e));
-        assert!(!plausible_pointer(0x14, s, e)); // what the ROM leaves under load-ram (#611)
-        assert!(!plausible_pointer(0x4FF4_0001, s, e)); // misaligned
-        assert!(!plausible_pointer(0x4FFB_FFE0, s, e)); // structure would cross the end
-        assert!(!plausible_pointer(usize::MAX - 3, s, e));
-        assert!(plausible_pointer(0x4FF4_0000, s, e));
-        assert!(plausible_pointer(0x4FFB_FFC0, s, e));
-    }
-
-    #[test]
-    fn recognise_reads_only_plausible_pointers() {
-        // 0x14 and 0 are rejected before any dereference (this would segfault otherwise).
-        // SAFETY: neither address passes the range check, so nothing is read.
+    fn only_the_exact_address_is_read() {
+        // SAFETY: neither address equals `expected`, so nothing is read.
         unsafe {
-            assert_eq!(recognise(0x14, 0x1000, 0x2000), None);
-            assert_eq!(recognise(0, 0x1000, 0x2000), None);
+            assert_eq!(recognise(0x14, ADDR_ESP32P4), None);
+            assert_eq!(recognise(ADDR_ESP32P4 as usize + 4, ADDR_ESP32P4), None);
         }
-        let mut buf = [0u32; 32];
-        let bytes = sample().to_bytes();
-        for (i, c) in bytes.chunks(4).enumerate() {
-            buf[i] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        let p = buf.as_ptr() as usize;
-        // SAFETY: the range is exactly `buf`, which is live and aligned to 4.
-        let got = unsafe { recognise(p, p, p + SIZE) };
-        assert_eq!(got, Some(sample()));
+        let buf: std::boxed::Box<[u8; SIZE]> = std::boxed::Box::new(sample().to_bytes());
+        let p = &*buf as *const [u8; SIZE] as usize;
+        // SAFETY: `p` is the live boxed buffer of SIZE bytes.
+        assert_eq!(unsafe { recognise(p, p as u32) }, if p <= u32::MAX as usize { Some(Ok(sample())) } else { None });
     }
 
     proptest! {
         #[test]
-        fn arbitrary_bytes_never_panic(b in proptest::array::uniform32(any::<u8>()), c in proptest::array::uniform32(any::<u8>())) {
-            let mut raw = [0u8; SIZE];
-            raw[..32].copy_from_slice(&b);
-            raw[32..].copy_from_slice(&c);
-            let _ = BootInfo::from_bytes(&raw);
-        }
-
-        #[test]
-        fn plausible_never_overflows(a in any::<usize>(), s in any::<usize>(), e in any::<usize>()) {
-            let _ = plausible_pointer(a, s, e);
+        fn arbitrary_bytes_never_panic(v in proptest::collection::vec(any::<u8>(), SIZE)) {
+            let b: [u8; SIZE] = v.try_into().unwrap();
+            let _ = BootInfo::from_bytes(&b);
         }
     }
 }

@@ -180,6 +180,37 @@ const FORBIDDEN: [Range; 2] = [HANDOFF, ROM_RESERVED];
 pub const MEMORY_MAP: MemoryMap<'static> = MemoryMap { ram: &RAM, forbidden: &FORBIDDEN, mapped: &MAPPED };
 
 const L2_CACHESIZE_CONF: usize = 0x3FF1_0000 + 0x278;
+const _: () = assert!(HANDOFF.start + boot_core::handoff::BOOTINFO_OFF == boot_core::bootinfo::ADDR_ESP32P4);
+
+/// The stage build id for BootInfo: `LICHEN_STAGE_BUILD` (hex, check.sh passes the commit's short sha), else 0.
+pub const STAGE_BUILD: u32 = match option_env!("LICHEN_STAGE_BUILD") {
+    Some(s) => match u32::from_str_radix(s, 16) {
+        Ok(v) => v,
+        Err(_) => 0,
+    },
+    None => 0,
+};
+
+/// ROM `rtc_get_reset_reason(cpu)` (esp32p4.rom.ld and rom.eco0_4.ld: 0x4fc00018): the raw reset cause per core.
+const ROM_RTC_GET_RESET_REASON: usize = 0x4FC0_0018;
+
+pub fn reset_reasons() -> [u32; 2] {
+    // SAFETY: a fixed ROM entry point of this chip; it reads the LP reset-cause registers.
+    let f: extern "C" fn(u32) -> u32 = unsafe { core::mem::transmute(ROM_RTC_GET_RESET_REASON) };
+    [f(0), f(1)]
+}
+
+/// The CLINT's shared mtime (platform/esp32p4 clint.rs: 0x2000BFF8), read hi-lo-hi for a consistent 64-bit value.
+pub fn mtime() -> u64 {
+    const LO: usize = 0x2000_BFF8;
+    loop {
+        // SAFETY: CLINT mtime registers, reads without side effects; M-mode may access them.
+        let (h, l, h2) = unsafe { (rd(LO + 4), rd(LO), rd(LO + 4)) };
+        if h == h2 {
+            return u64::from(h) << 32 | u64::from(l);
+        }
+    }
+}
 /// ROM `Cache_Invalidate_Addr(map, addr, size)` (esp32p4.rom.ld and rom.eco0_4.ld); the kernel's cache.rs uses it too.
 const ROM_CACHE_INVALIDATE_ADDR: usize = 0x4FC0_03E4;
 const MAP_L1_ICACHE: u32 = 0b11;

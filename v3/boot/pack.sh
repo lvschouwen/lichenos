@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 TARGET=riscv32imac-unknown-none-elf
+# BootInfo stage_build: the commit the stage is built from (8 hex digits)
+export LICHEN_STAGE_BUILD=${LICHEN_STAGE_BUILD:-$(git rev-parse --short=8 HEAD 2>/dev/null || echo 0)}
 case ${1:-} in
   --trace|--low)
     mode=$1; shift

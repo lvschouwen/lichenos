@@ -9,6 +9,8 @@ TARGET=riscv32imac-unknown-none-elf
 STAGE_LIMIT=24576 # the ROM reads the stage from flash 0x2000..0x7FFF
 step() { printf '\n== %s\n' "$*"; }
 export CARGO_TERM_COLOR=never
+# BootInfo stage_build: the commit the stage is built from (8 hex digits)
+export LICHEN_STAGE_BUILD=${LICHEN_STAGE_BUILD:-$(git rev-parse --short=8 HEAD 2>/dev/null || echo 0)}
 
 step "rustfmt"
 cargo fmt --all -- --check
@@ -63,16 +65,20 @@ python3 -I "$GEN" -q --flash-size 16MB target/stage/table.csv target/stage/table
 cmp target/stage/table.bin target/stage/table-idf.bin || { echo "layout table differs from gen_esp32part's" >&2; exit 1; }
 grep -v '^#' target/stage/table.csv
 
-step "the stage and the kernel agree (BootInfo tag, load window, staging base)"
+step "the stage and the kernel agree (one BootInfo definition, load window, staging base)"
 num() { sed -n "s/^$2 = \(0x[0-9A-Fa-f_]*\|[0-9]*\);.*/\1/p" "$1" | head -1; }
 same() {
   [ -n "$1" ] && [ "$1" = "$2" ] || { echo "drift: $3 ($1 vs $2)" >&2; exit 1; }
   echo "$3: $1"
 }
-BI=boot-core/src/bootinfo.rs K=../kernel/src/bringup.rs MEM=../platform/esp32p4/src/mem.rs HW=boot-esp32p4/src/hw.rs
-same "$(num $BI 'pub const MAGIC: u32')" "$(num $K 'const BOOT_INFO_MAGIC: u32')" "BootInfo magic"
-same "$(num $BI 'pub const VERSION: u16')" "$(num $K 'const BOOT_INFO_VERSION: u16')" "BootInfo version"
-same "$(num $BI 'pub const SIZE: usize')" "$(num $K 'const BOOT_INFO_SIZE: usize')" "BootInfo size"
+K=../kernel/src/bringup.rs MEM=../platform/esp32p4/src/mem.rs HW=boot-esp32p4/src/hw.rs
+# BootInfo, bootstate and the layout have one definition, boot-core, which the kernel depends on (no hash crates)
+grep -q 'boot_core::bootinfo' $K || { echo "drift: the kernel no longer reads BootInfo through boot_core" >&2; exit 1; }
+if cargo tree --locked --manifest-path ../Cargo.toml -p lichen-kernel --no-default-features --features esp32p4 -e normal \
+    | grep -E ' (sha2|md-5) v'; then
+  echo "the kernel pulls a hash crate through boot-core (use default-features = false)" >&2; exit 1
+fi
+echo "kernel: boot-core without the loader feature"
 WIN=$(sed -n 's/^pub const WINDOW: Range = Range::new(\(0x[0-9A-F_]*\), \(0x[0-9A-F_]*\));/\1 \2/p' $HW)
 same "${WIN% *}" "$(num $MEM 'pub const LOAD_BASE: usize')" "window start = kernel LOAD_BASE"
 same "${WIN#* }" "$(num $MEM 'pub const LOAD_LIMIT: usize')" "window end = kernel LOAD_LIMIT"

@@ -13,7 +13,6 @@ pub const TYPE_DATA: u8 = 0x01;
 pub const SUBTYPE_FACTORY: u8 = 0x00;
 pub const SUBTYPE_OTA_0: u8 = 0x10;
 pub const SUBTYPE_OTA_MAX: u8 = 0x1F;
-pub const SUBTYPE_DATA_OTA: u8 = 0x00;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
@@ -54,12 +53,6 @@ impl Table {
     }
     pub fn find(&self, ptype: u8, subtype: u8) -> Option<&Entry> {
         self.entries().iter().find(|e| e.ptype == ptype && e.subtype == subtype)
-    }
-    pub fn otadata(&self) -> Option<&Entry> {
-        self.find(TYPE_DATA, SUBTYPE_DATA_OTA)
-    }
-    pub fn factory(&self) -> Option<&Entry> {
-        self.find(TYPE_APP, SUBTYPE_FACTORY)
     }
     /// The OTA app partition with subtype `ota_0 + n`.
     pub fn ota(&self, n: u8) -> Option<&Entry> {
@@ -164,11 +157,11 @@ pub(crate) mod tests {
         let t = parse(&table_bytes(true)).unwrap();
         assert!(t.md5_checked);
         assert_eq!(t.entries().len(), 4);
-        assert_eq!(t.otadata().unwrap().offset, 0x11000);
+        assert_eq!(t.find(TYPE_DATA, 0x00).unwrap().offset, 0x11000);
         assert_eq!(t.ota(0).unwrap().offset, 0x20000);
         assert_eq!(t.ota(1).unwrap().subtype, 0x11);
         assert_eq!(t.ota_count(), 2);
-        assert!(t.factory().is_none());
+        assert!(t.find(TYPE_APP, SUBTYPE_FACTORY).is_none());
         assert_eq!(&t.entries()[2].name[..5], b"ota_0");
     }
 

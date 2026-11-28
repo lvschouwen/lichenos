@@ -4,6 +4,7 @@
 use crate::mtrap;
 use crate::platform::{self, hw};
 use crate::{kcheck, kprintln};
+use boot_core::bootinfo;
 use lichen_kcore::check::{Tally, Verdict};
 use lichen_kcore::l2;
 use lichen_kcore::perf::Us;
@@ -62,47 +63,56 @@ pub fn record(t: &mut Tally, id: &str, ok: Option<bool>, detail: core::fmt::Argu
     kcheck!(id, v, "{detail}");
 }
 
-/// The BootInfo tag the v3 boot stage writes (v3/boot/boot-core/src/bootinfo.rs, which holds the layout and the
-/// tests; boot/check.sh pins these three numbers to it): magic "LBI1", version 1, 64 bytes.
-const BOOT_INFO_MAGIC: u32 = 0x3149_424C;
-const BOOT_INFO_VERSION: u16 = 1;
-const BOOT_INFO_SIZE: usize = 64;
+/// The stage's BootInfo, copied into .bss before anything uses it: the handoff page it came from is free memory
+/// (DMA pool A, #662) once the kernel runs.
+static mut BOOT_INFO_COPY: [u8; bootinfo::SIZE] = [0; bootinfo::SIZE];
 
-/// CHECK boot.info: PASS when a1 points at a tagged BootInfo (stage-booted), INFO otherwise (load-ram leaves junk in
-/// a1). The pointer is range-checked before it is read. The stage puts the BootInfo in its handoff page below LOAD_BASE,
-/// which no kernel memory covers, so it is intact here.
+/// CHECK boot.info: PASS when a1 is exactly the stage's BootInfo address and the block there is valid (magic, major,
+/// size, CRC: boot_core::bootinfo, the one definition); INFO without it (load-ram leaves junk in a1, 0x14); FAIL when a1
+/// is the address but the block is bad. The pointer is compared, never range-guessed, before anything is read.
 fn boot_info_row(t: &mut Tally, a1: usize) {
-    if !lichen_kcore::trap::boot_info_in_range(a1, BOOT_INFO_SIZE, hw::mem::L2MEM_BASE, l2::L2MEM_END) {
-        record(t, "boot.info", None, format_args!("a1={a1:#x} (not a boot-info pointer: load-ram)"));
+    if a1 != bootinfo::ADDR_ESP32P4 as usize {
+        record(t, "boot.info", None, format_args!("a1={a1:#x} (no BootInfo: load-ram, no trial, no WDT handover)"));
         return;
     }
-    // SAFETY: a1 is 4-byte aligned and the whole structure lies in L2MEM (checked above), which is readable RAM.
-    let b = unsafe { core::ptr::read_volatile(a1 as *const [u8; BOOT_INFO_SIZE]) };
-    let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    let tagged = w(0) == BOOT_INFO_MAGIC
-        && u16::from_le_bytes([b[4], b[5]]) == BOOT_INFO_VERSION
-        && u16::from_le_bytes([b[6], b[7]]) as usize == BOOT_INFO_SIZE;
-    if !tagged {
-        record(t, "boot.info", None, format_args!("a1={a1:#x} in L2MEM, no LBI1 tag (magic {:#010x})", w(0)));
-        return;
-    }
-    record(
-        t,
-        "boot.info",
-        Some(true),
-        format_args!(
-            "a1={a1:#x} LBI1 v1 slot {} part {:#x}+{:#x} len {:#x} entry {:#x} sha256 {:02x}{:02x}{:02x}{:02x}..",
-            w(8),
-            w(12),
-            w(16),
-            w(20),
-            w(24),
-            b[32],
-            b[33],
-            b[34],
-            b[35]
+    // SAFETY: a1 is exactly the stage's handoff address, readable L2MEM; the copy goes to this module's own static,
+    // written once here on core 0 before core 1 runs.
+    let info = unsafe {
+        let raw = core::ptr::read_volatile(a1 as *const [u8; bootinfo::SIZE]);
+        core::ptr::addr_of_mut!(BOOT_INFO_COPY).write(raw);
+        bootinfo::BootInfo::from_bytes(&*core::ptr::addr_of!(BOOT_INFO_COPY))
+    };
+    match info {
+        Ok(i) => record(
+            t,
+            "boot.info",
+            Some(true),
+            format_args!(
+                "a1={a1:#x} LBI1 v{} slot {} flags {:#04x} attempts {} skipped {:#04x}/{} part {:#x}+{:#x} len {:#x} \
+                 entry {:#x} sha256 {:02x}{:02x}{:02x}{:02x}.. seq {} layout {} stage {:08x} rst {:#x}/{:#x}",
+                bootinfo::MAJOR,
+                i.slot,
+                i.flags,
+                i.attempts,
+                i.skipped_slot,
+                i.skip_reason,
+                i.partition_offset,
+                i.partition_size,
+                i.image_len,
+                i.entry,
+                i.sha256[0],
+                i.sha256[1],
+                i.sha256[2],
+                i.sha256[3],
+                i.bootstate_seq,
+                i.layout_id,
+                i.stage_build,
+                i.reset_reason[0],
+                i.reset_reason[1]
+            ),
         ),
-    );
+        Err(e) => record(t, "boot.info", Some(false), format_args!("a1={a1:#x} is the BootInfo address but {e:?}")),
+    }
 }
 
 pub fn run(hart: usize, boot_info: *const u8) -> ! {

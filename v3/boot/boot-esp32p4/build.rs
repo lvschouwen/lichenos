@@ -5,6 +5,7 @@ fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let out = std::env::var("OUT_DIR").unwrap();
     println!("cargo:rerun-if-env-changed=LICHEN_BOOT_BASE");
+    println!("cargo:rerun-if-env-changed=LICHEN_STAGE_BUILD");
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=src/boot.S");
     let base = std::env::var("LICHEN_BOOT_BASE").unwrap_or_else(|_| "0x4FF28ED0".into());

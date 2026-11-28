@@ -23,11 +23,7 @@ pub mod image;
 pub mod layout;
 pub mod mem;
 #[cfg(feature = "loader")]
-pub mod otadata;
-#[cfg(feature = "loader")]
 pub mod partition;
-#[cfg(feature = "loader")]
-pub mod proof;
 pub mod select;
 
 #[cfg(test)]

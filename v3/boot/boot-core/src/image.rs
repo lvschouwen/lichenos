@@ -228,6 +228,41 @@ pub fn verify_into<F: FlashRead>(
     Ok(v)
 }
 
+/// The SHA-256 an image claims (its appended digest), from a walk of the headers only: no segment data is read and
+/// nothing is hashed. `None` when the walk fails or no digest is appended. The selector classifies slots with it
+/// (the UNKNOWN rule) before choosing; `verify` later proves or refutes the claim.
+pub fn claimed_digest<F: FlashRead>(flash: &mut F, base: u32, max_len: u32) -> Option<[u8; 32]> {
+    let mut hdr = [0u8; HEADER_LEN as usize];
+    if max_len < HEADER_LEN {
+        return None;
+    }
+    flash.read(base, &mut hdr).ok()?;
+    if hdr[0] != MAGIC || hdr[1] == 0 || hdr[1] as usize > MAX_SEGMENTS || hdr[23] != 1 {
+        return None;
+    }
+    let mut pos = HEADER_LEN;
+    for _ in 0..hdr[1] {
+        let mut sh = [0u8; 8];
+        if max_len - pos < 8 {
+            return None;
+        }
+        flash.read(base + pos, &mut sh).ok()?;
+        let len = u32::from_le_bytes([sh[4], sh[5], sh[6], sh[7]]);
+        pos += 8;
+        if len > max_len - pos {
+            return None;
+        }
+        pos += len;
+    }
+    pos += 16 - (pos % 16); // padding and the checksum byte end a 16-byte block
+    if pos > max_len || max_len - pos < 32 {
+        return None;
+    }
+    let mut d = [0u8; 32];
+    flash.read(base + pos, &mut d).ok()?;
+    Some(d)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadError {
     /// Segment `index` is not `Ram` per the memory map.
@@ -417,10 +452,27 @@ mod tests {
         assert_eq!(check_loadable(&verified(0x4FF1_0100, &segs()), &MAP), Err(LoadError::EntryOutsideSegments));
     }
 
+    #[test]
+    fn the_claimed_digest_is_the_appended_one() {
+        let img = build_image(0x4FF1_0000, &segs(), true);
+        let n = img.len() as u32;
+        let want: [u8; 32] = img[img.len() - 32..].try_into().unwrap();
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, img.clone()), 0, n), Some(want));
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, img.clone()), 0, n - 1), None, "digest past the partition");
+        let plain = build_image(0x4FF1_0000, &segs(), false);
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, plain.clone()), 0, plain.len() as u32), None);
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, std::vec![0xFF; 64]), 0, 64), None, "erased");
+        // a corrupt body still claims the digest: only verify can refute it
+        let mut bad = img.clone();
+        bad[40] ^= 1;
+        assert_eq!(claimed_digest(&mut VecFlash::at(0, bad), 0, n), Some(want));
+    }
+
     proptest! {
         /// Arbitrary bytes in flash never panic, and accepted images obey their own shape.
         #[test]
         fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..600), max in 0u32..2000) {
+            let _ = claimed_digest(&mut VecFlash::at(0, bytes.clone()), 0, max);
             let mut f = VecFlash::at(0, bytes);
             if let Ok(v) = verify(&mut f, 0, max, OPTS, &mut nop) {
                 prop_assert!(v.image_len <= max);

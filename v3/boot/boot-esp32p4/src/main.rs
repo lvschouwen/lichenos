@@ -1,9 +1,9 @@
-//! Lichen v3 boot stage for the ESP32-P4 (#615). Loaded with load-ram (or, one day, by the ROM from flash 0x2000), it
-//! prints, switches off the ROM's watchdogs, reads the partition table and otadata, and walks the boot order: each slot
-//! is SHA-256-verified while it is staged, a failing slot falls back to the next, and the first good one is handed to
-//! the trampoline, which copies it over the window (this stage included) and jumps to its header entry with a0 = hart
-//! id, a1 = the BootInfo. No bootable slot: the reason, then park. It never writes flash, never touches the eFuse
-//! controller and does no MMU, clock, PSRAM or C6-pin work. Feature `proof`: the step-1 read-only report, no jump.
+//! Lichen v3 boot stage for the ESP32-P4 (#615). Loaded by the ROM from flash 0x2000 (or with load-ram), it prints,
+//! handles the ROM's watchdogs, reads the partition table and bootstate, and chooses a kernel slot by the boot contract
+//! (boot_core::select): each candidate is SHA-256-verified while it is staged, a failing slot falls back to the next,
+//! and the first good one is handed to the trampoline, which copies it over the window (this stage included) and jumps
+//! to its header entry with a0 = hart id, a1 = BootInfo v2. It never writes flash, never touches the eFuse controller
+//! and does no MMU, clock, PSRAM or C6-pin work.
 #![no_std]
 #![no_main]
 
@@ -48,25 +48,22 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
     con.hex32(hw::flash_set_size() as u32);
     con.put(b'\n');
     let mut flash = hw::RomFlash;
-    let cfg = boot_core::proof::ProofConfig {
+    let cfg = boot_core::boot::BootConfig {
         chip_id: boot_core::image::CHIP_ID_ESP32P4,
-        table_offset: boot_core::partition::TABLE_OFFSET,
+        table_offset: boot_core::layout::TABLE_OFFSET,
+        backstop: 0,
     };
-    if cfg!(feature = "proof") {
-        boot_core::proof::run(&mut flash, &mut con, &MEMORY_MAP, cfg, &mut || {});
-    } else {
-        let reason = boot(&mut flash, &mut con, cfg, hart);
-        con.puts("END boot: no bootable slot: ");
-        con.line(reason);
-    }
+    let reason = boot(&mut flash, &mut con, cfg, hart);
+    con.puts("END boot: no bootable slot: ");
+    con.line(reason);
     Uart::drain();
     park()
 }
 
 /// Select, stage and jump. Returns only the reason nothing was jumped to.
-fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::proof::ProofConfig, hart: u32) -> &'static str {
+fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConfig, hart: u32) -> &'static str {
     use boot_core::handoff::{l2_carve_start, Layout, L2MEM_END};
-    con.line("LBOOT boot v1: verify, stage, jump");
+    con.line("LBOOT boot v2: bootstate, verify, stage, jump");
     con.line("step: layout");
     let reg = hw::l2_cachesize_reg();
     con.puts("l2 cache size reg ");
@@ -107,7 +104,7 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::proof::ProofCo
     con.line("layout ok");
     // SAFETY: validate passed, so STAGING is RAM nothing else uses; this is the only reference to it.
     let staging = unsafe { hw::staging() };
-    let chosen = match boot_core::boot::select(flash, con, &MEMORY_MAP, &layout, cfg, staging, &mut || {}) {
+    let mut chosen = match boot_core::boot::select(flash, con, &MEMORY_MAP, &layout, cfg, staging, &mut || {}) {
         Ok(c) => c,
         Err(e) => return boot_core::boot::reason(e),
     };
@@ -124,8 +121,30 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::proof::ProofCo
     con.puts(" len ");
     con.hex32(chosen.plan.len);
     con.put(b'\n');
+    let i = &mut chosen.info;
+    i.stage_build = hw::STAGE_BUILD;
+    i.reset_reason = hw::reset_reasons();
+    i.l2_cache_reg = reg;
+    con.puts("bootinfo: slot ");
+    con.dec(i.slot as u32);
+    con.puts(" flags ");
+    con.hex_bytes(&[i.flags]);
+    con.puts(" attempts ");
+    con.dec(i.attempts as u32);
+    con.puts(" skipped ");
+    con.hex_bytes(&[i.skipped_slot, i.skip_reason]);
+    con.puts(" seq ");
+    con.dec(i.bootstate_seq);
+    con.puts(" layout ");
+    con.dec(i.layout_id);
+    con.puts(" rst ");
+    con.hex32(i.reset_reason[0]);
+    con.put(b' ');
+    con.hex32(i.reset_reason[1]);
+    con.put(b'\n');
     hw::print_pmp_pma(con);
     Uart::drain();
+    i.mtime = hw::mtime();
     // SAFETY: the layout validated, `plan` came from select with it, interrupts are off (boot.S).
     let why = unsafe { hw::jump(hart, &chosen.plan, &chosen.info.to_bytes()) };
     con.puts("FAIL jump: ");
