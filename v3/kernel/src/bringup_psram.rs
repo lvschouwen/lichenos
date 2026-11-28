@@ -8,13 +8,15 @@
 //! of the owner dropped and load the stub-only view (`unload`): `psram::release_owner` refuses while a loaded view
 //! still reaches the blocks, or before core 0 acknowledged dropping its views of them (#664).
 use crate::bringup::{begin, record};
+use crate::global::Global;
 use crate::platform::{self, hw};
 use crate::{kprintln, mtrap, psram};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::mem::MaybeUninit;
 use lichen_kcore::check::Tally;
 use lichen_kcore::palloc::OWNERS;
 use lichen_kcore::palloc::{Block, Error, Handle, Kind, CACHED_BASE, HOLE_START, PAGE, UNCACHED_BASE};
 use lichen_kcore::pmp::{Region, R, X};
+use lichen_kcore::view::View;
 
 extern "C" {
     static _utext: u8;
@@ -69,21 +71,40 @@ fn stub_region() -> Region {
     Region { base: utext as u32, end: (utext + UPAGE) as u64, perm: R | X }
 }
 
-/// The newest grant per owner: the sequence number the rows' views of it were built from.
-static SEQ: [AtomicU32; OWNERS] = [const { AtomicU32::new(0) }; OWNERS];
+/// The newest view per owner the rows built (core 0 only, like the rows): what `unload` reports dropped. Dropping
+/// the newest covers the older ones too (they can no longer be loaded).
+/// MaybeUninit plus a flag rather than `Option<View>`: None of it is not all zero, which would put ~1 KB in .data.
+static VIEWS: Global<([MaybeUninit<View>; OWNERS], [bool; OWNERS])> =
+    Global::new(([const { MaybeUninit::uninit() }; OWNERS], [false; OWNERS]));
 
-/// `app`'s block for a view on core 0, its grant recorded in SEQ.
-fn granted(app: &App) -> Region {
-    let Some((r, seq)) = psram::grant(app.owner, app.h, 0) else { platform::exit(4) };
-    SEQ[app.owner].fetch_max(seq, Ordering::Relaxed);
+/// Load a view of `app`'s block for core 0 (with `extra`, the stub page or nothing) and keep it in VIEWS. Returns
+/// the block's region.
+fn load_granted(app: &App, extra: &[Region]) -> Region {
+    let Some(g) = psram::grant(app.owner, app.h, 0) else { platform::exit(4) };
+    let r = g.region();
+    let mut regions = [r; 2];
+    regions[1..1 + extra.len()].copy_from_slice(extra);
+    let v = crate::pmp::checked_grants(&regions[..1 + extra.len()], &[g]);
+    // SAFETY: core 0's bring-up rows, the only user; no other reference is live.
+    let (views, set) = unsafe { VIEWS.get() };
+    (views[app.owner], set[app.owner]) = (MaybeUninit::new(v), true);
+    crate::pmp::load_view(&v);
     r
 }
 
 /// Load the view of `app`: the stub page R+X and its block. Returns sp (the block's top).
 fn view_of(app: &App) -> usize {
-    let r = granted(app);
-    crate::pmp::load(crate::pmp::checked(&[stub_region(), r]).plan());
-    r.end as usize
+    load_granted(app, &[stub_region()]).end as usize
+}
+
+/// Report the rows' newest view of `owner` dropped (nothing for an owner without one).
+fn drop_views(owner: usize) {
+    // SAFETY: core 0's bring-up rows, the only user; no other reference is live.
+    let (views, set) = unsafe { VIEWS.get() };
+    if core::mem::take(&mut set[owner]) {
+        // SAFETY: `set` says load_granted wrote this entry.
+        crate::pmp::view_dropped(unsafe { views[owner].assume_init_ref() });
+    }
 }
 
 /// The stub page only: no PSRAM is reachable.
@@ -95,7 +116,7 @@ fn stub_view() {
 /// publishes the drops. The owners' blocks may be released after this.
 fn unload(owners: &[usize]) {
     for &o in owners {
-        crate::pmp::views_dropped(o, SEQ[o].load(Ordering::Relaxed));
+        drop_views(o);
     }
     stub_view();
 }
@@ -284,7 +305,7 @@ fn zero_row(t: &mut Tally, a: App, ax: App, b: App) {
     // The reap fence (#664): unloaded but not acknowledged, then acknowledged but not reloaded since: both refused.
     stub_view();
     let unacked = psram::release_owner(0).is_none();
-    crate::pmp::views_dropped(0, SEQ[0].load(Ordering::Relaxed));
+    drop_views(0);
     let unreloaded = psram::release_owner(0).is_none();
     stub_view();
     let zeroed = psram::release_owner(0);
@@ -331,8 +352,7 @@ fn icache_row(t: &mut Tally) {
     begin("psram.icache");
     let _ = psram::set_quota(3, QUOTA).and(psram::set_quota(4, QUOTA));
     let run = |x: &App| {
-        let r = granted(x);
-        crate::pmp::load(crate::pmp::checked(&[r]).plan());
+        let r = load_granted(x, &[]);
         mtrap::run_u(r.base as usize, r.end as usize, 0, 0)
     };
     let e = get(3, Kind::Exec, PAGE);

@@ -20,6 +20,11 @@ impl<T> Global<T> {
     pub unsafe fn get(&self) -> &mut T {
         &mut *self.0.get()
     }
+    /// The raw pointer, for a read that takes no reference (`pmp::any_shadow_grants`).
+    #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+    pub const fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
 }
 
 /// Trap handlers running on each hart (#664): `TrapScope` counts one for as long as a trap handler runs, so code that

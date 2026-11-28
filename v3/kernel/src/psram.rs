@@ -12,12 +12,13 @@
 //!   revoked or another owner's handle gets nothing. The region is the block's cached alias, refused if
 //!   `palloc::u_region_ok` refuses it (the uncached alias, the hole, W+X).
 //! - **Reclaim (#664):** `release_owner` revokes the owner's blocks (no grant after), then frees and zeroes them only
-//!   when no view on either hart can reach them: every hart a block was granted to must have reported the owner's
-//!   views dropped (`pmp::views_dropped`, with the newest grant's sequence number) and completed a verified PMP reload
-//!   since (`pmp::Published`, the fence in `palloc::fence`). The calling hart's loaded view is checked as well. Until
-//!   then it returns None and keeps them; a grant never acknowledged keeps its block for good (fails closed).
-//!   Contract for the process side (#659): the view built from a grant for hart h is loaded only on h, kept with
-//!   its sequence number, and `pmp::views_dropped` is called on h once all of the owner's views there are gone.
+//!   when no view on either hart can reach them: every hart a block was granted to must have dropped the views built
+//!   from it (`pmp::view_dropped`, the tag comes from the view) and completed a verified PMP reload since
+//!   (`pmp::Published`, the fence in `palloc::fence`). Until then it returns None and keeps them; a grant never
+//!   acknowledged keeps its block for good (fails closed). Enforced on the hart side: a view reaches PSRAM only as a
+//!   tagged `View::with_grants`, and `pmp` halts rather than load one on another hart or one a drop covers. Both
+//!   harts' shadows are checked as well (defence in depth). The process side (#659) has to call
+//!   `pmp::view_dropped` for every view it drops; a view never reported keeps its block.
 //! - **Metadata:** the allocator is a zero-initialised static, so it lives in bss in L2MEM. Nothing in-band in PSRAM.
 //! - **Single context:** core 0 only and never from a trap handler, both enforced (`with` halts on another hart or
 //!   inside `m_trap`/`trap_handler`, `global::in_trap`); the bring-up and, later, the loader and the reaper.
@@ -29,8 +30,7 @@ use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
 use hw::psram::{self, map};
-use lichen_kcore::palloc::{self, Block, Error, Handle, Kind, Palloc, Scrub, UNCACHED_BASE};
-use lichen_kcore::pmp::Region;
+use lichen_kcore::palloc::{self, Block, Error, Grant, Handle, Kind, Palloc, Scrub, UNCACHED_BASE};
 
 const PAGES: usize = map::MAPPED_BYTES / map::PAGE_BYTES;
 pub use palloc::{DATA_ARENA, EXEC_ARENA};
@@ -122,16 +122,11 @@ fn block(owner: usize, h: Handle) -> Option<Block> {
     with(|a| a.block(owner, h))
 }
 
-/// The U region of `owner`'s live block `h` for a view that `hart` loads, and the grant's sequence number (keep it
-/// with the view, pass it to `pmp::views_dropped` when the view goes). None for a stale, revoked or foreign handle,
-/// or a region `u_region_ok` refuses.
-pub fn grant(owner: usize, h: Handle, hart: usize) -> Option<(Region, u32)> {
-    let b = block(owner, h)?;
-    let r = palloc::u_region(&b);
-    if !palloc::u_region_ok(&r) {
-        return None;
-    }
-    with(|a| a.grant(owner, h, hart)).ok().map(|(_, seq)| (r, seq))
+/// `owner`'s live block `h` for a view that `hart` loads: its U region (the cached alias, `u_region_ok`) and tag.
+/// Build the view with `pmp::checked_grants`, load it only on `hart`, and pass it to `pmp::view_dropped` when it
+/// goes. None for a stale, revoked or foreign handle.
+pub fn grant(owner: usize, h: Handle, hart: usize) -> Option<Grant> {
+    with(|a| a.grant(owner, h, hart)).ok()
 }
 
 /// Copy `code` into `owner`'s exec block `h` and make it visible to instruction fetch (both ICaches, `fence.i` on
@@ -157,21 +152,22 @@ pub fn writeback(off: usize, len: usize) -> bool {
     map::cached_range(off, len).is_some_and(|a| unsafe { map::cache_writeback(a, len) } == 0)
 }
 
-/// Does this hart's loaded view reach `b` through either alias?
-fn visible(b: &Block) -> bool {
+/// Does either hart's loaded view (per the shadows) reach `b` through either alias?
+fn reachable(b: &Block) -> bool {
     let c = palloc::CACHED_BASE + b.off;
     let u = UNCACHED_BASE + b.off;
-    crate::pmp::shadow_grants_any(c, c + b.len) || crate::pmp::shadow_grants_any(u, u + b.len)
+    crate::pmp::any_shadow_grants(c, c + b.len) || crate::pmp::any_shadow_grants(u, u + b.len)
 }
 
 /// Every block of `owner` back, zeroed: the reaper for a process's end, run by core 0. Revokes them first (no grant
 /// after, even when nothing is freed). None (nothing freed) while a view may still reach one of them: this hart's
-/// loaded view, or a hart that has not acknowledged dropping its views (`pmp::views_dropped`, then a reload).
+/// loaded view or the other's, or a hart that has not acknowledged dropping its views (`pmp::view_dropped`, then a
+/// reload).
 /// Some(false): freed, but a zeroing failed, so those pages stay dirty and are zeroed before the next grant.
 pub fn release_owner(owner: usize) -> Option<bool> {
     with(|a| {
         a.revoke(owner);
-        if a.blocks().any(|b| b.owner == owner && visible(&b)) {
+        if a.blocks().any(|b| b.owner == owner && reachable(&b)) {
             return None;
         }
         a.release_owner(owner, &crate::pmp::Published, &mut CachedZero).ok()

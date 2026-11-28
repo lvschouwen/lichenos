@@ -6,7 +6,7 @@
 use crate::global::Global;
 use crate::kprintln;
 use core::sync::atomic::{AtomicU32, Ordering};
-use lichen_kcore::palloc::{Acks, Drops, OWNERS};
+use lichen_kcore::palloc::{fence, Acks, Drops, Grant, Tag, OWNERS};
 use lichen_kcore::pmp::{self, Entry, Region, ENTRIES};
 use lichen_kcore::view::{self, View};
 
@@ -83,13 +83,38 @@ const _: () = assert!(HARTS == lichen_kcore::palloc::HARTS);
 static DROPS: [Global<Drops>; HARTS] = [const { Global::new(Drops::EMPTY) }; HARTS];
 static DROPPED: [[AtomicU32; OWNERS]; HARTS] = [const { [const { AtomicU32::new(0) }; OWNERS] }; HARTS];
 
-/// The reap fence hook: this hart has dropped every view of PSRAM `owner` it held, saved (its PCBs) and current, the
-/// newest built from grant `seq` (`psram::grant`). Published at this hart's next verified PMP load or switch, never
-/// before: until then the dropped view may still be the loaded one. False for an owner out of range.
+/// The reap fence hook: this hart has dropped view `v` (a process ended; its PCB no longer holds it). For a view with
+/// PSRAM, its tag is recorded and published at this hart's next verified PMP load or switch, never before: until then
+/// the dropped view may still be the loaded one. From now on no view of that owner up to that grant loads on this
+/// hart (`check_tag`). Halts for another hart's view: it was never this hart's to drop.
 #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
-pub fn views_dropped(owner: usize, seq: u32) -> bool {
+pub fn view_dropped(v: &View) {
+    let Some(t) = v.tag() else { return };
+    if t.hart() != hart() {
+        kprintln!("pmp: hart {} drops a view granted for hart {}: halting", hart(), t.hart());
+        crate::platform::exit(4);
+    }
     // SAFETY: this hart's drops, MIE clear, no other reference to them exists (the other hart uses its own).
-    unsafe { DROPS[hart()].get() }.dropped(owner, seq)
+    unsafe { DROPS[hart()].get() }.dropped(&t);
+}
+
+/// Halt unless this hart may load a view tagged `t` (`fence::may_load`): it is this hart's, and no drop, published,
+/// pending or taken by this reload (`taken`), covers it (review-664 F1, F2).
+fn check_tag(t: Option<Tag>, taken: &Drops) {
+    let Some(t) = t else { return };
+    let o = t.owner();
+    // SAFETY: this hart's drops, MIE clear, no other reference to them exists.
+    let pending = unsafe { DROPS[hart()].get() }.pending(o);
+    let acked = taken.pending(o).max(pending).max(DROPPED[hart()][o].load(Ordering::Relaxed));
+    if !fence::may_load(&t, hart(), acked) {
+        kprintln!(
+            "pmp: hart {} refused a view of owner {o} for hart {} (seq {}, dropped {acked}): halting",
+            hart(),
+            t.hart(),
+            t.seq()
+        );
+        crate::platform::exit(4);
+    }
 }
 
 /// Start of a reload: the drops it publishes once verified (empty, one load, when nothing was dropped).
@@ -208,11 +233,23 @@ pub fn report() -> pmp::Discovery {
 #[cfg(feature = "check")]
 #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
 pub fn load(want: &pmp::Plan) -> usize {
-    if !pmp::view_ok(want.entries(), gran()) {
-        kprintln!("pmp: unsafe view (fixed window/deny-all missing, or an entry touches the window; #646): halting");
+    // View::new: view_ok, and no PSRAM (that comes only as a tagged View, `load_view`).
+    if View::new(*want, gran()).is_none() {
+        kprintln!("pmp: unsafe view (#646 fixed entries or window), or PSRAM without a grant (#664): halting");
         crate::platform::exit(4);
     }
-    write_plan(want)
+    write_plan(want, None)
+}
+
+/// `load` for a checked view, PSRAM grants included: refused on another hart, or once a drop covers it.
+#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+#[cfg(feature = "check")]
+pub fn load_view(v: &View) -> usize {
+    if v.gran() != gran() {
+        kprintln!("pmp: view checked at granularity {}, this hart has {}: halting", v.gran(), gran());
+        crate::platform::exit(4);
+    }
+    write_plan(v.plan(), v.tag())
 }
 
 /// Does the hardware hold what the shadow says, all 16 entries as they read back (review-617 hardening)? 16 CSR reads
@@ -224,12 +261,18 @@ pub fn shadow_matches() -> bool {
     read_entries().iter().zip(sh.iter()).all(|(hw, s)| *hw == pmp::readback(*s, g))
 }
 
-/// Does the view this hart holds (per the shadow) give U any permission on `[lo, hi)`? The PSRAM zeroing refuses
-/// while it does (#621).
+/// Does either hart's shadow give U any permission on `[lo, hi)`? Defence in depth for the reap (review-664 F2), on
+/// top of the fence: the other hart's shadow is read word by word with volatile reads while that hart may be
+/// rewriting it, so a read can be torn. It is only a second check: the fence (`Published`) is what makes the reap safe.
 #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
-pub fn shadow_grants_any(lo: usize, hi: usize) -> bool {
-    // SAFETY: this hart's shadow, MIE clear, no other reference to it exists (the other hart uses its own).
-    pmp::grants_any(unsafe { SHADOW[hart()].get() }, lo as u64, hi as u64)
+pub fn any_shadow_grants(lo: usize, hi: usize) -> bool {
+    (0..HARTS).any(|h| {
+        let p = SHADOW[h].as_ptr() as *const Entry;
+        // SAFETY: a static array of ENTRIES plain-data entries, always initialised; volatile reads take no reference
+        // and tolerate the other hart's concurrent stores (the value may be torn, see above).
+        let sh: [Entry; ENTRIES] = core::array::from_fn(|i| unsafe { core::ptr::read_volatile(p.add(i)) });
+        pmp::grants_any(&sh, lo as u64, hi as u64)
+    })
 }
 
 /// Is the view the hardware holds (per the shadow) a safe one? `run_u` asserts it before every U entry.
@@ -243,12 +286,13 @@ pub fn view_loaded() -> bool {
 /// `load` without the view check. Only the #646 hang reproducer uses it (probe builds).
 #[cfg(feature = "probe-646")]
 pub fn load_unchecked(want: &pmp::Plan) -> usize {
-    write_plan(want)
+    write_plan(want, None)
 }
 
 #[cfg(feature = "check")]
-fn write_plan(want: &pmp::Plan) -> usize {
+fn write_plan(want: &pmp::Plan, tag: Option<Tag>) -> usize {
     let drops = take_drops();
+    check_tag(tag, &drops);
     // SAFETY: this hart's shadow, MIE clear, no other reference to it exists (the other hart uses its own).
     let sh = unsafe { SHADOW[hart()].get() };
     let mut writes = 0;
@@ -304,6 +348,19 @@ pub fn app_view(text: usize, data: usize, len: usize) -> View {
     checked(&[r(text, pmp::R | pmp::X), r(data, pmp::R | pmp::W)])
 }
 
+/// `checked` for a view with PSRAM: `regions` (the grants' regions among them) planned and tagged with `grants`
+/// (`View::with_grants`). Exits on a plan error, an unsafe view, or PSRAM no grant covers.
+#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+pub fn checked_grants(regions: &[Region], grants: &[Grant]) -> View {
+    match pmp::plan(regions, gran()).map(|p| View::with_grants(p, gran(), grants)) {
+        Ok(Some(v)) => v,
+        _ => {
+            kprintln!("pmp: a planned PSRAM view is not safe or not covered by its grants (#664): halting");
+            crate::platform::exit(4)
+        }
+    }
+}
+
 /// Plan `regions` and check the result once (`View::new`, the #646 rule). Exits on a plan error or an unsafe view.
 pub fn checked(regions: &[Region]) -> View {
     match pmp::plan(regions, gran()).map(|p| View::new(p, gran())) {
@@ -328,6 +385,7 @@ pub fn switch(v: &View) -> u32 {
         crate::platform::exit(4);
     }
     let drops = take_drops();
+    check_tag(v.tag(), &drops);
     // SAFETY: this hart's shadow, MIE clear, no other reference to it exists (the other hart uses its own).
     let sh = unsafe { SHADOW[hart()].get() };
     let d = view::diff(sh, v);

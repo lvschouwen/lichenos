@@ -5,18 +5,54 @@
 //! hardware, a readback of all 16) at 96 us median at the 40 MHz ROM clock. A switch between two app views differs in
 //! two addresses, so the switch path checks the view once at load (`View::new`), diffs against the shadow in memory,
 //! and reads back only what it wrote.
-use crate::pmp::{needs_write, readback, view_ok, Entry, Plan, ENTRIES};
+use crate::palloc::{Grant, Tag, CACHED_BASE, PSRAM_BYTES, UNCACHED_BASE};
+use crate::pmp::{grants_only_within, needs_write, readback, view_ok, Entry, Plan, Region, ENTRIES};
 
-/// A plan that passed `view_ok` at granularity `gran`. Only `new` builds one, so a View is always a safe U view (#646:
-/// the fixed window and deny-all entries, nothing earlier touching the window).
+/// A plan that passed `view_ok` at granularity `gran`. Only `new` and `with_grants` build one, so a View is always a
+/// safe U view (#646: the fixed window and deny-all entries, nothing earlier touching the window), and one that reaches
+/// PSRAM carries the tag of the grants it was built from (#664).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct View {
     plan: Plan,
     gran: u32,
+    tag: Option<Tag>,
 }
+
+/// Both PSRAM aliases (cached and uncached).
+const PSRAM_WINDOWS: [(u64, u64); 2] = [
+    (CACHED_BASE as u64, (CACHED_BASE + PSRAM_BYTES) as u64),
+    (UNCACHED_BASE as u64, (UNCACHED_BASE + PSRAM_BYTES) as u64),
+];
+
+/// Does `plan` reach PSRAM only inside `allowed`?
+fn psram_only_within(plan: &Plan, gran: u32, allowed: &[Region]) -> bool {
+    PSRAM_WINDOWS.iter().all(|&(lo, hi)| grants_only_within(plan.entries(), gran, lo, hi, allowed))
+}
+
 impl View {
+    /// A view with no PSRAM in it (refused otherwise: PSRAM comes only through `with_grants`).
     pub fn new(plan: Plan, gran: u32) -> Option<View> {
-        view_ok(plan.entries(), gran).then_some(View { plan, gran })
+        (view_ok(plan.entries(), gran) && psram_only_within(&plan, gran, &[])).then_some(View { plan, gran, tag: None })
+    }
+    /// A view whose PSRAM is exactly within `grants`: all for one hart and one owner, tagged with the newest sequence
+    /// number. None for no grants, mixed harts or owners, or PSRAM in the plan that no grant covers.
+    pub fn with_grants(plan: Plan, gran: u32, grants: &[Grant]) -> Option<View> {
+        let first = grants.first()?.tag();
+        let same = grants.iter().all(|g| g.tag().hart() == first.hart() && g.tag().owner() == first.owner());
+        let tag = grants.iter().map(Grant::tag).max_by_key(Tag::seq)?;
+        let mut regions = [Region { base: 0, end: 0, perm: 0 }; 8];
+        if !same || grants.len() > regions.len() {
+            return None;
+        }
+        for (r, g) in regions.iter_mut().zip(grants) {
+            *r = g.region();
+        }
+        let ok = view_ok(plan.entries(), gran) && psram_only_within(&plan, gran, &regions[..grants.len()]);
+        ok.then_some(View { plan, gran, tag: Some(tag) })
+    }
+    /// Where the view's PSRAM came from; None for a view without PSRAM.
+    pub fn tag(&self) -> Option<Tag> {
+        self.tag
     }
     pub fn entries(&self) -> &[Entry; ENTRIES] {
         self.plan.entries()
@@ -164,6 +200,44 @@ mod tests {
         let just_below = plan(&[Region { base: 0x1FFF_FFF8, end: 0x2000_0000, perm: R }], 4).unwrap();
         assert!(View::new(just_below, 4).is_some());
         assert!(View::new(just_below, 1 << 30).is_none());
+    }
+
+    #[test]
+    fn psram_only_through_grants_of_one_hart_and_owner() {
+        use crate::palloc::{Kind, Palloc, Scrub};
+        struct Z;
+        impl Scrub for Z {
+            fn zero(&mut self, _: usize, _: usize, _: Kind) -> bool {
+                true
+            }
+        }
+        let mut a = Palloc::EMPTY;
+        a.configure((0, 0x10_0000), (0x20_0000, 0x10_0000)).unwrap();
+        a.set_quota(0, 1 << 20).unwrap();
+        a.set_quota(1, 1 << 20).unwrap();
+        let (h0, _) = a.alloc(0, Kind::Data, 0x1000, &mut Z).unwrap();
+        let (h1, _) = a.alloc(1, Kind::Data, 0x1000, &mut Z).unwrap();
+        let g0 = a.grant(0, h0, 1).unwrap();
+        let g0b = a.grant(0, h0, 1).unwrap();
+        let g1 = a.grant(1, h1, 1).unwrap();
+        let p = |rs: &[Region]| plan(rs, GRAN_P4).unwrap();
+        let r0 = g0.region();
+        // Before #664 any plan made a View: a PSRAM region without a grant must now be refused.
+        assert!(View::new(p(&[r0]), GRAN_P4).is_none(), "PSRAM without a grant");
+        let unc = Region { base: (r0.base as usize - CACHED_BASE + UNCACHED_BASE) as u32, end: 0, perm: R };
+        let unc = Region { end: unc.base as u64 + 0x1000, ..unc };
+        assert!(View::new(p(&[unc]), GRAN_P4).is_none(), "the uncached alias");
+        let v = View::with_grants(p(&[r0]), GRAN_P4, &[g0, g0b]).unwrap();
+        assert_eq!(v.tag(), Some(g0b.tag()), "tagged with the newest grant");
+        assert_eq!((v.tag().unwrap().hart(), v.tag().unwrap().owner()), (1, 0));
+        assert!(View::with_grants(p(&[r0, g1.region()]), GRAN_P4, &[g0, g1]).is_none(), "two owners");
+        assert!(View::with_grants(p(&[r0, g1.region()]), GRAN_P4, &[g0]).is_none(), "PSRAM no grant covers");
+        let wider = Region { end: r0.end + 0x1000, ..r0 };
+        assert!(View::with_grants(p(&[wider]), GRAN_P4, &[g0]).is_none(), "past the grant");
+        let rx = Region { perm: R | X, ..r0 };
+        assert!(View::with_grants(p(&[rx]), GRAN_P4, &[g0]).is_none(), "more permission than granted");
+        assert!(View::with_grants(p(&[]), GRAN_P4, &[]).is_none(), "no grants");
+        assert!(View::new(p(&[]), GRAN_P4).is_some_and(|v| v.tag().is_none()));
     }
 
     #[test]

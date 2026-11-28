@@ -47,6 +47,22 @@ impl Entry {
     }
 }
 
+/// Does every entry of `entries` (as the hardware holds it at `gran`) that gives U a permission on some byte of
+/// `[lo, hi)` lie inside one of `allowed`, with no permission `allowed` does not give there? (#664: a view reaches
+/// PSRAM only through the grants it was built from.)
+pub fn grants_only_within(entries: &[Entry; ENTRIES], gran: u32, lo: u64, hi: u64, allowed: &[Region]) -> bool {
+    let rb: [Entry; ENTRIES] = core::array::from_fn(|i| readback(entries[i], gran));
+    (0..ENTRIES).all(|i| {
+        let perm = rb[i].cfg & PERM_MASK;
+        match entry_range(&rb, i) {
+            Some((a, b)) if perm != 0 && a < hi && lo < b => {
+                allowed.iter().any(|r| r.base as u64 <= a && b <= r.end && perm & !r.perm == 0)
+            }
+            _ => true,
+        }
+    })
+}
+
 /// One U-visible region: bytes `base..end` (end exclusive, up to 4 GiB) with R/W/X bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Region {

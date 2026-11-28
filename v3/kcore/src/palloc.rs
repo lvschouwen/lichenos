@@ -23,7 +23,7 @@
 //!
 //! Single context: the kernel owns one `Palloc` and calls it from core 0 only.
 use crate::pmp::{Region, R, W, X};
-pub use fence::{Acks, Drops, HARTS};
+pub use fence::{Acks, Drops, Tag, HARTS};
 
 pub mod fence;
 
@@ -105,6 +105,27 @@ pub enum Error {
 /// not run in the next owner's block.
 pub trait Scrub {
     fn zero(&mut self, off: usize, len: usize, kind: Kind) -> bool;
+}
+
+/// One grant (#664): the block's U region, for a view on one hart, with its sequence number. Only `Palloc::grant`
+/// builds one, so a view built from grants (`View::with_grants`) carries the hart, owner and sequence number the
+/// allocator issued, never ones a caller made up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Grant {
+    region: Region,
+    block: Block,
+    tag: Tag,
+}
+impl Grant {
+    pub fn region(&self) -> Region {
+        self.region
+    }
+    pub fn block(&self) -> Block {
+        self.block
+    }
+    pub fn tag(&self) -> Tag {
+        self.tag
+    }
 }
 
 /// A block handle: generation << 8 | index. Stale after `free`.
@@ -295,18 +316,24 @@ impl Palloc {
         self.lookup(owner, h).filter(|&i| !self.slots[i].revoked).and_then(|i| self.slots[i].get())
     }
 
-    /// Grant `owner`'s block `h` to a view that `hart` will load. Returns the block and the grant's sequence number:
-    /// whoever keeps the view keeps the number and passes it to `Drops::dropped` when the view goes. Refused for a
-    /// revoked block, so once revoked, no new view can reach it.
-    pub fn grant(&mut self, owner: usize, h: Handle, hart: usize) -> Result<(Block, u32), Error> {
+    /// Grant `owner`'s block `h` to a view that `hart` will load: its U region (`u_region`; refused with `BadHandle`
+    /// if `u_region_ok` refuses it) tagged with hart, owner and a fresh sequence number. The view built from it carries
+    /// the tag, and dropping that view acknowledges it (`fence`). Refused for a revoked block, so once revoked, no new
+    /// view can reach it.
+    pub fn grant(&mut self, owner: usize, h: Handle, hart: usize) -> Result<Grant, Error> {
         let i = self.lookup(owner, h).ok_or(Error::BadHandle)?;
         if self.slots[i].revoked {
             return Err(Error::Revoked);
         }
+        let block = self.slots[i].block;
+        let region = u_region(&block);
+        if !u_region_ok(&region) {
+            return Err(Error::BadHandle);
+        }
         let seq = self.seq.checked_add(1).filter(|_| hart < HARTS).ok_or(Error::BadHart)?;
         self.seq = seq;
         self.slots[i].exposed[hart] = seq;
-        Ok((self.slots[i].block, seq))
+        Ok(Grant { region, block, tag: Tag { hart: hart as u8, owner: owner as u8, seq } })
     }
 
     /// The last grant sequence number issued (0: none yet).
