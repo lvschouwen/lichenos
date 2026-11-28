@@ -58,13 +58,13 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 16:10, v3 Foundation sprint; owner brief: autonomous, merge continuously, cutover when prod is ready; badge is a dedicated v3 device)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comment (lane table). Live records: `~/.local/state/lichen-orch/`.
-- #671 (until closed): the gate tests rewrite the real repo when run inside the pre-push hook (inherited GIT_DIR). No push that selects the v2 gate on main, and no v3 push of a tree with tools/gate (chore/666-v3-gates), until #671 lands. Docs-only pushes to main and v3 pushes of trees without tools/gate are safe. After any accident: check `.git/config` core.bare, local user.*, and `git reflog show main`.
-- v3 tip cebfd2f5 (#665, #670 merged). v3 pushes are not yet gated by tools/gate (#666 port to v3 in wt-9): run `./v3/check.sh` by hand before each v3 push. The v3 bench report tool is on v3 only: run a slot's copy (`<slot>/tools/v3_bench_report.py`).
-- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table; bootstate sectors hold #665 bench records (seq 14 sector 1, both slots UNKNOWN). Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK).
-- Stage flash write: `stage-write.sh` in session scratchpad 8bccb73c (bench.lock, esptool write+verify, reset_capture at 115200). load-ram monitors at 460800 and holds the strap: a WDT test needs `badge.sh load-ram --baud 115200` under the v3-load-ram flock.
-- v3 slots are released by hand: detach at origin/v3, `branch -d`, rm the claim file. `agent-wt reset --force` is refused by the classifier: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
-- Read-only reviewers send findings by SendMessage; main records them in the review file (lichen-reviewer can write via review.py from now on).
-- Kept: branches `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`.
+## Live (2026-11-28 17:20, v3 Foundation; owner away, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comments. Live records: `~/.local/state/lichen-orch/`.
+- #671 (until closed): no push that selects the v2 gate on main, and no v3 push of a tree with tools/gate, until #671 lands (fix in wt-10, v3 port in wt-9, delta review-671 pending). Docs-only main pushes and v3 pushes without tools/gate are safe. After any push: `.git/config` core.bare, local user.*, `git reflog show main`.
+- v3 tip 60e39347 (W1 done: S1 04f51c63, S3 fc6bb314, S2 60e39347). Push v3 from the slot (`git -C <slot> push origin HEAD:v3`): the main checkout's hook refuses a non-HEAD commit. Run `./v3/check.sh` in the slot first.
+- W2 running: A #659-2c impl-659-2c wt-7; B #659-2d impl-659-2d wt-5; C #660-b impl-660b wt-6. #667 F1-F8 impl-667 wt-4 (main base). Merge order A, B, C.
+- Bench (RAM only): `tools/v3-load-ram.sh <slot>/v3/target/lichen/esp32p4/kernel-check-{a,b}.bin --timeout 60`, prod `kernel.bin --follow --timeout 60`; judge with `<slot>/tools/v3_bench_report.py [--prod]`.
+- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line).
+- v3 slots are released by hand: detach at origin/v3, rm the claim file (no branch deletion in this block). `agent-wt reset --force` is refused: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
+- Kept: branches `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`, stray `side` (owner decides).
 - v3 graph: graphify-v3/ (refresh after v3 merges, .claude/docs/graphify.md).
