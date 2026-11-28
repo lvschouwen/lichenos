@@ -256,7 +256,7 @@ pub fn plan(
                 Step { offset: *o, data: data.clone(), boot_region: true, force_data: false, what }
             }
             (Kind::Table, Where::Offset(o)) => {
-                Step { offset: *o, data: data.clone(), boot_region: true, force_data: false, what }
+                Step { offset: *o, data: data.clone(), boot_region: true, force_data, what }
             }
             (Kind::Slot, Where::Slot(name)) => slot_step(table, name, data, what)?,
             (Kind::Blank, Where::Slot(name)) => blank_step(table, name, what, force_data)?,
@@ -321,10 +321,25 @@ pub fn deploy(
         .iter()
         .map(|e| if e.kind == Kind::Blank { Ok(Vec::new()) } else { crate::cli::read_file(&dir.join(&e.file)) })
         .collect::<Result<Vec<_>>>()?;
-    if erase_all || entries.iter().any(|e| e.kind == Kind::Table) {
-        // everything is checked against the manifest itself: nothing to read from the badge first
-        let steps = plan(&entries, &files, Err("not read"), erase_all, force_data)?;
-        let r = execute(t, port, &steps, EraseAllConfirmed::from_deploy_flag(erase_all));
+    if erase_all {
+        // the chip is erased first: there is no current data to protect, everything is checked against the manifest
+        let steps = plan(&entries, &files, Err("not read"), true, force_data)?;
+        let r = execute(t, port, &steps, EraseAllConfirmed::from_deploy_flag(true));
+        return released(t, port, r);
+    }
+    if let Some(i) = entries.iter().position(|e| e.kind == Kind::Table) {
+        // a new table without --erase-all: its writes are placed by it, but the data under them is the CURRENT
+        // table's (review-661 H1), so that table is read and guarded before the first write
+        let r = (|| {
+            let steps = plan(&entries, &files, Err("not read"), false, force_data)?;
+            require_p4(t, port)?;
+            match ops::read_table(t, port)? {
+                Ok(cur) if !force_data => guard_current_data(&cur, &files[i], &steps)?,
+                Ok(_) => {}
+                Err(why) => eprintln!("deploy: the badge has no readable table ({why}): no current data to guard"),
+            }
+            execute(t, port, &steps, None)
+        })();
         return released(t, port, r);
     }
     let r = (|| {
@@ -334,6 +349,25 @@ pub fn deploy(
         execute(t, port, &steps, None)
     })();
     released(t, port, r)
+}
+
+/// Refuse a new table that reshapes the current table's data partitions, and any step that overlaps one of them.
+fn guard_current_data(cur: &Table, new_table: &[u8], steps: &[Step]) -> Result<()> {
+    let new = region::validate_table_image(new_table)?;
+    let mut hit = region::reshaped_data(cur, &new);
+    for s in steps.iter().filter(|s| !s.boot_region) {
+        let end = s.offset.saturating_add(s.data.len() as u32);
+        hit.extend(region::data_overlaps(cur, s.offset, end));
+    }
+    hit.sort();
+    hit.dedup();
+    if hit.is_empty() {
+        return Ok(());
+    }
+    refused(format!(
+        "the new layout overlaps the badge's current data partitions {}: needs --force-data or --erase-all",
+        hit.join(", ")
+    ))
 }
 
 /// `recover --image`: a known-good slot image into `slot` (checked like a deploy slot), hard-reset into it.
@@ -509,6 +543,52 @@ mod tests {
         let bad = parse_manifest("table 0x8000 t.bin\nblank kernel_a -\n").unwrap();
         assert!(plan(&bad, &[foundation_table(), vec![]], Err("x"), false, false).is_err(), "blank never wipes a slot");
         assert!(parse_manifest("blank bootstate_a file.bin\n").is_err());
+    }
+
+    /// H1: the Foundation layout over the v2 table without --erase-all or --force-data is refused before anything
+    /// is written; the current table is what is guarded, not the new one.
+    #[test]
+    fn a_new_table_over_current_data_needs_force_data_or_erase_all() {
+        use crate::region::tests::v2_table;
+        let dir = crate::lock::tests::tmpdir("deploy-h1");
+        let k = esp_image(0x4FF10000, 0x100);
+        std::fs::write(dir.join("s.bin"), esp_image(0x4FF28ED0, 0x200)).unwrap();
+        std::fs::write(dir.join("t.bin"), foundation_table()).unwrap();
+        std::fs::write(dir.join("v2.bin"), v2_table()).unwrap();
+        std::fs::write(dir.join("k.bin"), &k).unwrap();
+        let m = dir.join("foundation.txt");
+        std::fs::write(&m, "stage 0x2000 s.bin\ntable 0x8000 t.bin\nslot kernel_a k.bin\nslot kernel_b k.bin\n")
+            .unwrap();
+        let mut b = FakeBadge::new(&v2_table());
+        let e = deploy(&mut b, P, &m, false, false).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        for name in ["nvs", "otadata", "phy_init"] {
+            assert!(e.to_string().contains(name), "{name}: {e}");
+        }
+        assert!(!b.wrote(), "nothing written");
+        let mut b = FakeBadge::new(&v2_table());
+        deploy(&mut b, P, &m, false, true).unwrap();
+        assert_eq!(&b.flash[0x10000..0x10000 + k.len()], &k[..], "with --force-data");
+        // the same table again with a slot: nothing of the current data is touched, no flag needed
+        let same = dir.join("same.txt");
+        std::fs::write(&same, "table 0x8000 v2.bin\nslot ota_1 k.bin\n").unwrap();
+        let mut b = FakeBadge::new(&v2_table());
+        deploy(&mut b, P, &same, false, false).unwrap();
+        assert_eq!(b.flash[0x42_0000], 0xE9);
+    }
+
+    #[test]
+    fn write_region_of_a_table_guards_the_current_data_partitions() {
+        use crate::region::tests::v2_table;
+        use crate::region::Allow;
+        let mut b = FakeBadge::new(&v2_table());
+        let e = ops::write_region(&mut b, P, 0x8000, &foundation_table(), Allow::BOOT, After::HardReset).unwrap_err();
+        assert!(e.to_string().contains("--force-data") && e.to_string().contains("phy_init"), "{e}");
+        assert!(!b.wrote());
+        ops::write_region(&mut b, P, 0x8000, &v2_table(), Allow::BOOT, After::HardReset).unwrap();
+        let forced = Allow { force_data: true, ..Allow::BOOT };
+        ops::write_region(&mut b, P, 0x8000, &foundation_table(), forced, After::HardReset).unwrap();
+        assert_eq!(&b.flash[0x8000..0x8C00], &foundation_table()[..]);
     }
 
     #[test]

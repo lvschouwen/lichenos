@@ -71,8 +71,13 @@ fn check(line: &str) -> Option<Check> {
     Some(Check { id: id.into(), verdict: verdict.into(), detail: parts.next().unwrap_or("").into() })
 }
 
+/// A crash line: the v3 kernel's own fault and panic reports (kprintln in v3/kernel: `KERNEL FAULT`, `NESTED FAULT`,
+/// `KERNEL PANIC: ...`), Rust panics, and the IDF ones.
 pub fn is_crash(line: &str) -> bool {
-    line.starts_with("FATAL")
+    line.contains("KERNEL FAULT")
+        || line.contains("NESTED FAULT")
+        || line.contains("KERNEL PANIC")
+        || line.starts_with("FATAL")
         || line.contains("Guru Meditation")
         || line.contains("panicked at")
         || line.contains("abort()")
@@ -219,6 +224,21 @@ mod tests {
     fn end_fatal_and_no_banner() {
         let p = verdict(&parse("FATAL trap mcause=0x2\nEND fatal\n"), &[]);
         assert_eq!(p, ["no banner", "END fatal", "crash: FATAL trap mcause=0x2"]);
+    }
+
+    #[test]
+    fn v3_kernel_faults_and_panics_are_crashes() {
+        for l in [
+            "KERNEL FAULT mcause=0x7 mepc=0x4ff10020 mtval=0x0",
+            "KERNEL FAULT (U trap with no U run)",
+            "NESTED FAULT",
+            "KERNEL PANIC: index out of bounds",
+        ] {
+            assert!(is_crash(l), "{l}");
+            let r = parse(&format!("lichen-v3 abc platform esp32p4\n{l}\n"));
+            assert_eq!(verdict_code(&verdict(&r, &[])), "crash", "{l}");
+        }
+        assert!(!is_crash("CHECK faults PASS count=0"));
     }
 
     #[test]

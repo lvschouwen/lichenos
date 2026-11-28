@@ -199,10 +199,35 @@ pub fn live_pids(r: &Reply, app: &str) -> Vec<u8> {
         .collect()
 }
 
-fn faults(t: &mut dyn Transport, port: &str) -> Result<u64> {
+/// What `faults` says: how many records it holds (bounded by the kernel's ring) and the newest one's identity, its
+/// fields except `idx` (the newest is always idx 0). Review-661 M2: a full ring keeps its count while a new fault
+/// pushes the oldest out, so only the newest record tells whether anything new happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Faults {
+    pub count: u64,
+    pub newest: Option<String>,
+}
+
+/// The `faults` reply as [`Faults`]; a reply without `faults count=<n>` is an error, never "no faults".
+pub fn parse_faults(r: &Reply) -> std::result::Result<Faults, String> {
+    let count = r
+        .find("faults")
+        .next()
+        .and_then(|f| f.get("count")?.parse().ok())
+        .ok_or("the faults reply has no 'faults count=<n>' line")?;
+    let newest = r.find("fault").next().map(|f| {
+        let id: Vec<String> = f.fields.iter().filter(|(k, _)| k != "idx").map(|(k, v)| format!("{k}={v}")).collect();
+        id.join(" ")
+    });
+    if count > 0 && newest.is_none() {
+        return Err(format!("the faults reply counts {count} but lists none"));
+    }
+    Ok(Faults { count, newest })
+}
+
+fn faults(t: &mut dyn Transport, port: &str) -> Result<Faults> {
     let r = request(t, port, &Cmd::Faults)?;
-    let n = r.find("faults").next().and_then(|f| f.get("count")?.parse().ok()).unwrap_or(0);
-    Ok(n)
+    parse_faults(&r).map_err(BenchError::Bench)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,8 +274,10 @@ pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32,
         }
     }
     let after = faults(t, port)?;
-    if after > before {
-        problems.push(format!("{} new fault(s) during the cycle", after - before));
+    if after.newest.is_some() && after.newest != before.newest {
+        let more = after.count.saturating_sub(before.count);
+        let n = if more > 0 { format!("{more} new fault(s)") } else { "a new fault".into() };
+        problems.push(format!("{n} during the cycle, newest {}", after.newest.unwrap_or_default()));
     }
     Ok(CycleOutcome { cycle, problems })
 }
@@ -325,16 +352,58 @@ mod tests {
         assert!(j.contains("\"tag\": \"memproc\"") && j.contains("\"used\": \"512\""), "{j}");
     }
 
+    const F1: &str = "fault idx=0 pid=4 cause=0x00000007 pc=0x4ff10020 tval=0x00000000 cycle=900";
+    const F2: &str = "fault idx=0 pid=4 cause=0x00000005 pc=0x4ff10040 tval=0x00000000 cycle=1200";
+
+    #[test]
+    fn faults_are_judged_by_the_newest_record_and_a_bad_reply_is_an_error() {
+        let p = |s: &str| parse_faults(&parse_reply(s).unwrap());
+        assert_eq!(p("faults count=0\nok"), Ok(Faults { count: 0, newest: None }));
+        let one = p(&format!("faults count=1\n{F1}\nok")).unwrap();
+        assert_eq!(one.newest.as_deref(), Some("pid=4 cause=0x00000007 pc=0x4ff10020 tval=0x00000000 cycle=900"));
+        assert!(p("ok").is_err(), "no count line is no 'zero faults'");
+        assert!(p("faults count=2\nok").is_err(), "a count without records");
+        // a full ring (count 8 before and after): the newest record changed, so the cycle faulted
+        let full = |newest: &str| {
+            let mut s = format!("faults count=8\n{newest}\n");
+            for i in 1..8 {
+                s.push_str(&format!("fault idx={i} pid=2 cause=0x00000002 pc=0x4ff10000 tval=0x00000000 cycle={i}\n"));
+            }
+            s + "ok"
+        };
+        let mut b = console(&[
+            &full(F1),
+            "ok",
+            "run app=heartbeat state=requested\nok",
+            "proc pid=5 name=heartbeat state=ready cycles=0\nok",
+            "kill pid=5 state=requested\nok",
+            "ok",
+            &full(F2),
+        ]);
+        let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 1).unwrap();
+        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
+        assert!(
+            o.problems[0].starts_with("a new fault during the cycle, newest pid=4 cause=0x00000005"),
+            "{:?}",
+            o.problems
+        );
+        let mut b = console(&["ps count=0\nok"]);
+        let e = lifecycle_cycle(&mut b, P, "heartbeat", 1, 1).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "a garbled faults reply ends as a bench error: {e}");
+    }
+
     #[test]
     fn a_stuck_app_a_refused_run_and_a_new_fault_fail() {
+        let f1 = format!("faults count=1\n{F1}\nok");
+        let f2 = format!("faults count=2\n{F2}\n{}\nok", F1.replace("idx=0", "idx=1"));
         let mut b = console(&[
-            "faults count=1\nok",
+            &f1,
             "ok",
             "run app=heartbeat state=requested\nok",
             "proc pid=4 name=heartbeat state=run cycles=0\nok",
             "kill pid=4 state=requested\nok",
             "proc pid=4 name=heartbeat state=run cycles=5\nok",
-            "faults count=2\nok",
+            &f2,
         ]);
         let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 1).unwrap();
         assert_eq!(o.problems.len(), 2, "{:?}", o.problems);

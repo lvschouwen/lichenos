@@ -213,6 +213,34 @@ pub fn validate_table_image(bytes: &[u8]) -> Result<Table> {
     Ok(t)
 }
 
+/// The data partitions of `current` (the table on the badge now) that `offset..end` overlaps, by name.
+pub fn data_overlaps(current: &Table, offset: u32, end: u32) -> Vec<String> {
+    current
+        .entries()
+        .iter()
+        .filter(|e| e.ptype != partition::TYPE_APP && offset < e.offset.saturating_add(e.size) && e.offset < end)
+        .map(entry_name)
+        .collect()
+}
+
+/// What a new table would do to the data of the current one (review-661 H1): the current data partitions that a
+/// partition of `new` overlaps without being that very partition (same offset, size, type and subtype). Writes
+/// placed by the new table could then land on that data without `--force-data`.
+pub fn reshaped_data(current: &Table, new: &Table) -> Vec<String> {
+    let same = |a: &Entry, b: &Entry| (a.offset, a.size, a.ptype, a.subtype) == (b.offset, b.size, b.ptype, b.subtype);
+    current
+        .entries()
+        .iter()
+        .filter(|c| c.ptype != partition::TYPE_APP)
+        .filter(|c| {
+            new.entries().iter().any(|n| {
+                n.offset < c.offset.saturating_add(c.size) && c.offset < n.offset.saturating_add(n.size) && !same(c, n)
+            })
+        })
+        .map(entry_name)
+        .collect()
+}
+
 /// The partition named `name` in `t`.
 pub fn find_by_name<'a>(t: &'a Table, name: &str) -> Option<&'a Entry> {
     t.entries().iter().find(|e| entry_name(e) == name)

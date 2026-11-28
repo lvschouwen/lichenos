@@ -115,7 +115,7 @@ pub fn cmd_write_region(m: &ArgMatches, env: &Env) -> Result<i32> {
     let port = b.port.clone();
     logged(&mut b.ssh, Via::Port, "write-region", &summary, |t| {
         let w = ops::write_region(t, &port, offset, &data, allow, After::HardReset)?;
-        println!("wrote {} bytes, sha256 {}, {}; en-reset", w.bytes, w.sha256, w.target.describe());
+        println!("wrote {} bytes, sha256 {}, {}; hard-reset (EN)", w.bytes, w.sha256, w.target.describe());
         Ok((0, "verified".into()))
     })
 }
@@ -128,7 +128,11 @@ pub fn cmd_read_region(m: &ArgMatches, env: &Env) -> Result<i32> {
     logged(&mut b.ssh, Via::Port, "read-region", &format!("0x{offset:x} {len} B"), |t| {
         let data = ops::read_region(t, &port, offset, len)?;
         write_file(&out, &data)?;
-        println!("read 0x{offset:x}+0x{len:x} into {}, sha256 {}; en-reset", out.display(), ops::sha256_hex(&data));
+        println!(
+            "read 0x{offset:x}+0x{len:x} into {}, sha256 {}; hard-reset (EN)",
+            out.display(),
+            ops::sha256_hex(&data)
+        );
         Ok((0, "read".into()))
     })
 }
@@ -191,7 +195,10 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
         let mut e = report::RunEntry::from_run("run", &r);
         if let (false, Some((img, slot))) = (r.pass(), recover) {
             let w = deploy::recover_image(t, &port, &img, &slot)?;
-            println!("recovered {slot} to the known-good image ({} bytes, sha256 {}); en-reset", w.bytes, w.sha256);
+            println!(
+                "recovered {slot} to the known-good image ({} bytes, sha256 {}); hard-reset (EN)",
+                w.bytes, w.sha256
+            );
             verdict.push_str(&format!(", recovered {slot}"));
             e.problems.push(format!("recovered {slot} to the known-good image"));
         }
@@ -256,7 +263,7 @@ pub fn cmd_deploy(m: &ArgMatches, env: &Env) -> Result<i32> {
         for w in &done {
             println!("wrote {} bytes, sha256 {}, {}", w.bytes, w.sha256, w.target.describe());
         }
-        println!("deploy: {} writes verified; en-reset", done.len());
+        println!("deploy: {} writes verified; hard-reset (EN)", done.len());
         Ok((0, format!("{} writes verified", done.len())))
     })
 }
@@ -270,7 +277,7 @@ pub fn cmd_recover(m: &ArgMatches, env: &Env) -> Result<i32> {
             let port = b.port.clone();
             logged(&mut b.ssh, Via::Port, "recover", &format!("--image {} slot={slot}", file_name(p)), |t| {
                 let w = deploy::recover_image(t, &port, &data, &slot)?;
-                println!("recovered: {} bytes, sha256 {}, {}; en-reset", w.bytes, w.sha256, w.target.describe());
+                println!("recovered: {} bytes, sha256 {}, {}; hard-reset (EN)", w.bytes, w.sha256, w.target.describe());
                 Ok((0, format!("{slot} verified")))
             })
         }
@@ -280,7 +287,7 @@ pub fn cmd_recover(m: &ArgMatches, env: &Env) -> Result<i32> {
             let port = b.port.clone();
             logged(&mut b.ssh, Via::Port, "recover", &format!("--backup {}", file_name(p)), |t| {
                 let done = deploy::recover_backup(t, &port, p, force_data)?;
-                println!("restored {} regions from {}; en-reset", done.len(), p.display());
+                println!("restored {} regions from {}; hard-reset (EN)", done.len(), p.display());
                 Ok((0, format!("{} regions verified", done.len())))
             })
         }
@@ -332,7 +339,7 @@ fn loop_end(o: &cycles::LoopOutcome) -> String {
 
 /// The report covers every finished cycle, also when a bench error ended the loop early; that error is then the
 /// exit (4), after the report is written.
-fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome, reset: &str) -> Result<i32> {
+fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome, reset: &[(&str, &str)]) -> Result<i32> {
     let code = kv_report(m, o.runs, reset)?;
     match o.error {
         Some(e) => {

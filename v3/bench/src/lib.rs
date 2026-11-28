@@ -16,7 +16,8 @@
 //! - every badge-touching run holds `~/badge-logs/bench.lock` and `v3-load-ram.lock` ([`lock`]), and on the flash
 //!   host one job lock with one serial-logger pause for the whole job ([`remote::job_hold`]); every remote command
 //!   has a time limit there;
-//! - an EN reset is reported as `en-reset`, never as a power cycle or a cold boot ([`report::RESET_EN`]).
+//! - an EN reset is reported as `reset=hard-reset method=en`, never as a power cycle or a cold boot
+//!   ([`report::RESET_EN`]).
 pub mod badgecmd;
 pub mod benchlog;
 pub mod cli;

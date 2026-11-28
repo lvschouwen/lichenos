@@ -85,11 +85,11 @@ pub struct Written {
 pub fn release(t: &mut dyn Transport, port: &str) {
     match t.run(&Remote::Esptool(Invocation::new(port, Op::ChipId, After::HardReset))) {
         Ok(o) if o.code == 0 => {
-            eprintln!("lichen-bench: nothing written; en-reset back into the flashed image");
-            benchlog::log(t, "refused, nothing written: en-reset");
+            eprintln!("lichen-bench: nothing written; hard-reset (EN) back into the flashed image");
+            benchlog::log(t, "refused, nothing written: hard-reset (EN)");
         }
         _ => eprintln!(
-            "lichen-bench: nothing written; the en-reset after the refusal failed too (badge may sit in download mode)"
+            "lichen-bench: nothing written; the hard-reset (EN) after the refusal failed too (badge may sit in download mode)"
         ),
     }
 }
@@ -108,7 +108,7 @@ pub fn released<T>(t: &mut dyn Transport, port: &str, r: Result<T>) -> Result<T>
 }
 
 /// Write `data` at `offset` after every check (see `region`; `allow` is `--boot-region` and `--force-data`), then
-/// verify it by reading it back. `after` is what the badge does once the verify is done. A refusal en-resets the
+/// verify it by reading it back. `after` is what the badge does once the verify is done. A refusal hard-resets (EN) the
 /// badge back into its image.
 pub fn write_region(
     t: &mut dyn Transport,
@@ -134,10 +134,20 @@ pub fn write_region_inner(
     require_p4(t, port)?;
     let table = read_table(t, port)?;
     let target = region::check_allow(table.as_ref().map_err(|e| e.as_str()), offset, data.len() as u64, allow)?;
-    // a write over 0x8000 replaces the table: it must be one
+    // a write over 0x8000 replaces the table: it must be one, and it must not lay new partitions over the data
+    // partitions of the table on the badge now unless --force-data (review-661 H1)
     if offset <= region::TABLE_OFFSET && offset as u64 + data.len() as u64 > region::TABLE_OFFSET as u64 {
         let at = (region::TABLE_OFFSET - offset) as usize;
-        region::validate_table_image(&data[at..])?;
+        let new = region::validate_table_image(&data[at..])?;
+        if let (Ok(cur), false) = (&table, allow.force_data) {
+            let hit = region::reshaped_data(cur, &new);
+            if !hit.is_empty() {
+                return refused(format!(
+                    "the new table lays partitions over the badge's data partitions {}: needs --force-data",
+                    hit.join(", ")
+                ));
+            }
+        }
     }
     eprintln!("write-region: {} ({} bytes)", target.describe(), data.len());
     upload_checked(t, data, RemoteFile::Write)?;
@@ -145,7 +155,7 @@ pub fn write_region_inner(
     esptool(t, port, Op::VerifyFlash { offset, file: RemoteFile::Write }, after, "read-back verify")
         .map_err(|e| BenchError::Bench(format!("the written range does not read back: {e}")))?;
     eprintln!("write-region: read back and verified");
-    let reset = if after == After::HardReset { ", en-reset" } else { "" };
+    let reset = if after == After::HardReset { ", hard-reset (EN)" } else { "" };
     let part = match &target {
         Target::Partition { name, .. } => format!(" ({name})"),
         Target::Boot { .. } => " (boot area)".into(),
@@ -172,7 +182,7 @@ fn read_region_inner(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -
     if data.len() != len as usize {
         return bench(format!("read returned {} bytes, asked for {len}", data.len()));
     }
-    benchlog::log(t, &format!("read-region 0x{offset:x} {len} B, en-reset"));
+    benchlog::log(t, &format!("read-region 0x{offset:x} {len} B, hard-reset (EN)"));
     Ok(data)
 }
 
@@ -501,14 +511,14 @@ mod tests {
     fn the_serial_log_gets_a_line_per_esptool_step_without_the_port() {
         let mut b = badge();
         write_region(&mut b, P, 0x42_0000, &[7; 92416], Allow::NONE, After::HardReset).unwrap();
-        assert_eq!(b.serial_log, ["--- lichen-bench write-region 0x420000 92416 B verified (ota_1), en-reset"]);
+        assert_eq!(b.serial_log, ["--- lichen-bench write-region 0x420000 92416 B verified (ota_1), hard-reset (EN)"]);
         read_region(&mut b, P, 0x8000, 0x1000).unwrap();
         assert!(write_region(&mut b, P, 0x11000, &[1; 4], Allow::NONE, After::HardReset).is_err());
         assert_eq!(
             b.serial_log[1..],
             [
-                "--- lichen-bench read-region 0x8000 4096 B, en-reset",
-                "--- lichen-bench refused, nothing written: en-reset"
+                "--- lichen-bench read-region 0x8000 4096 B, hard-reset (EN)",
+                "--- lichen-bench refused, nothing written: hard-reset (EN)"
             ]
         );
         assert!(b.serial_log.iter().all(|l| !l.contains("/dev/")));
@@ -600,6 +610,45 @@ mod tests {
             let ok =
                 std::process::Command::new("sh").args(["-n", "-c", s]).status().map(|s| s.success()).unwrap_or(true);
             assert!(ok, "sh -n refuses: {s}");
+        }
+    }
+
+    /// L5: what `remote::render` passes is exactly what the helper's own argument check accepts, for both modes,
+    /// with the image path expanded the way the remote shell expands it.
+    #[test]
+    fn the_rendered_capture_argv_is_what_the_helper_accepts() {
+        let has_py = std::process::Command::new("python3").arg("-V").output().is_ok_and(|o| o.status.success());
+        if !has_py {
+            return;
+        }
+        let home = crate::lock::tests::tmpdir("contract");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/remote");
+        let check = format!(
+            "import sys; sys.path.insert(0, {dir:?}); import capture; a = capture.parse_args(sys.argv[1:]); \
+             print(a); sys.exit(0 if a else 1)"
+        );
+        for (mode, follow, ready) in
+            [(CaptureMode::Reset, false, 0), (CaptureMode::LoadRam, true, 0), (CaptureMode::Reset, false, 10)]
+        {
+            let c = Capture {
+                port: P.into(),
+                mode,
+                secs: 30,
+                boot_secs: 10,
+                baud: 460800,
+                console_baud: 115200,
+                follow,
+                ready_secs: ready,
+            };
+            let s = crate::remote::render(&Remote::Capture(c)).unwrap();
+            let args = s.split("capture.py ").nth(1).unwrap();
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("python3 -I -c {} {args}", crate::port::shell_quote(&check)))
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{mode:?}: the helper refuses {args}: {out:?}");
         }
     }
 

@@ -1,7 +1,10 @@
 """Host tests for the flash-host helper capture.py (#661): its own argument check and the log mirror."""
 import io
 import os
+import signal
 import sys
+import tempfile
+import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -125,6 +128,107 @@ class MirrorTests(unittest.TestCase):
         m.feed(b"c\nd")
         m.close("reset: end (rc 0)")
         self.assertEqual(f.getvalue(), "T --- v3 reset: start\nT a\nT bc\nT d\nT --- v3 reset: end (rc 0)\n")
+
+
+class FakeEsp:
+    def __init__(self, chip, chunks):
+        self.CHIP_NAME = chip
+        self._port = MainSerial(chunks)
+        self.resets = 0
+
+    def hard_reset(self):
+        self.resets += 1
+
+
+class MainSerial:
+    def __init__(self, chunks):
+        self.chunks, self.in_waiting, self.closed, self.baudrate, self.timeout = list(chunks), 0, False, 0, None
+
+    def read(self, n):
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def close(self):
+        self.closed = True
+
+
+class StillThere:
+    def __init__(self, fd):
+        pass
+
+    def gone(self):
+        return False
+
+
+class MainTests(unittest.TestCase):
+    """main() end to end with esptool faked (review-661 L5): the chip check, the reset and load-ram paths, the log
+    mirror and the exit codes lichen-bench's judge maps."""
+
+    def run_main(self, argv, chip="ESP32-P4", chunks=(b"lichen-v3 abc platform esp32p4\n", b"END ok\n")):
+        esp = FakeEsp(chip, chunks)
+        calls = []
+        cmds = types.ModuleType("esptool.cmds")
+        cmds.detect_chip = lambda port, baud, before: calls.append(("detect", port, baud, before)) or esp
+        cmds.load_ram = lambda e, image: calls.append(("load_ram", image))
+        saved = {k: sys.modules.get(k) for k in ("esptool", "esptool.cmds")}
+        sys.modules["esptool"], sys.modules["esptool.cmds"] = types.ModuleType("esptool"), cmds
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
+        old = (sys.argv, sys.stdout, capture.CallerWatch, os.environ.get("HOME"))
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "badge-logs"))
+        out = io.BytesIO()
+        try:
+            os.environ["HOME"] = home
+            sys.argv = ["capture.py"] + argv
+            wrapper = io.TextIOWrapper(out)  # kept referenced: a collected wrapper closes `out`
+            sys.stdout = wrapper
+            capture.CallerWatch = StillThere
+            rc = capture.main()
+            sys.stdout.flush()
+        finally:
+            sys.argv, sys.stdout, capture.CallerWatch = old[0], old[1], old[2]
+            if old[3] is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old[3]
+            for s, h in handlers.items():
+                signal.signal(s, h)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        log_path = os.path.join(home, "badge-logs", "badge-serial.log")
+        log = open(log_path).read() if os.path.exists(log_path) else ""
+        wrapper.flush()
+        return rc, esp, calls, out.getvalue().decode(), log
+
+    def test_reset_reads_the_boot_and_mirrors_it(self):
+        rc, esp, calls, out, log = self.run_main(["reset", P, "30", "10", "460800", "115200", "0", "0"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [("detect", P, 460800, "default-reset")])
+        self.assertEqual((esp.resets, esp._port.baudrate, esp._port.closed), (1, 115200, True))
+        self.assertIn("END ok", out)
+        self.assertIn("--- capture banner_ms=", out)
+        self.assertIn("--- v3 reset: start", log)
+        self.assertIn("--- v3 reset: end (rc 0)", log)
+
+    def test_another_chip_is_refused_with_4(self):
+        rc, esp, calls, out, log = self.run_main(["reset", P, "30", "10", "460800", "115200", "0", "0"], chip="ESP32-C6")
+        self.assertEqual((rc, esp.resets, esp._port.closed), (4, 0, True))
+
+    def test_load_ram_loads_the_fixed_image_and_resets_at_the_end(self):
+        rc, esp, calls, out, log = self.run_main(
+            ["load-ram", P, "20", "10", "460800", "115200", "0", "0", capture.IMAGE])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[1], ("load_ram", capture.IMAGE))
+        self.assertEqual(esp.resets, 1, "the reset back into the flashed slot")
+
+    def test_a_hang_is_3_and_bad_arguments_are_2(self):
+        rc, *_ = self.run_main(["reset", P, "1", "1", "460800", "115200", "0", "0"],
+                               chunks=[b"lichen-v3 abc platform p\n"])
+        self.assertEqual(rc, 3)
+        rc, *_ = self.run_main(["reset", "/dev/ttyUSB0", "30", "10", "460800", "115200", "0", "0"])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

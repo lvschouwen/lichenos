@@ -7,7 +7,7 @@ file to ~/badge/v3/capture.py and runs it with the serial logger paused; it neve
 
 Both connect through esptool's ROM download mode first (detect_chip, default-reset) and refuse anything that is not an
 ESP32-P4. load-ram then loads the image into SRAM and runs it (nothing is written to flash) and hard-resets at the
-end into the flashed slot. reset en-resets (EN through RTS: a system reset, not a power cycle) into the flashed image
+end into the flashed slot. reset hard-resets (EN through RTS: a system reset, not a power cycle) into the flashed image
 and reads its boot; the badge keeps running afterwards. The output is read on the same port handle, because a fresh
 open resets the badge, and printed raw; lichen-bench parses it. The run ends at a line 'END ...' (unless follow), when
 no 'lichen-v3 ' banner came within boot_secs, or after secs. ready_secs > 0 is the prod profile (#659, a prod kernel
@@ -192,7 +192,7 @@ def main() -> int:
         else:
             ser.baudrate = console_baud  # before the reset: the ROM banner comes right after it
             esp.hard_reset()
-            print("capture: en-reset sent, reading the boot", file=sys.stderr)
+            print("capture: hard-reset (EN) sent, reading the boot", file=sys.stderr)
         times = Times()
         ser.timeout = 0.2
         caller = CallerWatch(sys.stdin.fileno() if sys.stdin else None)
@@ -209,7 +209,7 @@ def main() -> int:
         if mode == "load-ram":
             time.sleep(0.2)
             esp.hard_reset()
-            print("capture: en-reset sent, the badge boots its flashed slot", file=sys.stderr)
+            print("capture: hard-reset (EN) sent, the badge boots its flashed slot", file=sys.stderr)
         ser.close()
     return rc
 

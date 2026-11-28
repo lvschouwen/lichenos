@@ -4,29 +4,32 @@ use crate::json::Json;
 use crate::logparse::{self, Report};
 use crate::perf;
 
-/// The `reset` condition of a run that reset the badge through EN (esptool's `hard-reset`, the CH340's RTS line): a
-/// system reset with power kept, never a power cycle or a cold boot (the flash host cannot cut the badge's power).
-pub const RESET_EN: &str = "en-reset";
-/// The `reset` condition of a run that resets nothing (diag commands, app lifecycle loops).
-pub const RESET_NONE: &str = "none";
+/// The conditions of a run that reset the badge through EN (esptool's `hard-reset`, the CH340's RTS line): a system
+/// reset with power kept (main's decision, review-661 L2: `reset=hard-reset method=en`). Never a power cycle or a
+/// cold boot: the flash host cannot cut the badge's power.
+pub const RESET_EN: &[(&str, &str)] = &[("reset", "hard-reset"), ("method", "en")];
+/// The condition of a run that resets nothing (diag commands, app lifecycle loops).
+pub const RESET_NONE: &[(&str, &str)] = &[("reset", "none")];
+/// Saved logs: this tool did not see their resets.
+pub const RESET_UNKNOWN: &[(&str, &str)] = &[];
 
-/// A `--condition reset=...` the owner gave must say what the run really does.
-pub fn check_reset_condition(conditions: &[(String, String)], reset: &str) -> Result<(), String> {
-    match conditions.iter().find(|(k, _)| k == "reset") {
-        Some((_, v)) if v != reset => {
-            Err(format!("--condition reset={v} does not match this run: its resets are '{reset}'"))
+/// A `--condition reset=...` or `method=...` the owner gave must say what the run really does.
+pub fn check_reset_condition(conditions: &[(String, String)], reset: &[(&str, &str)]) -> Result<(), String> {
+    for (key, want) in reset {
+        if let Some((_, v)) = conditions.iter().find(|(k, _)| k == key).filter(|(_, v)| v != want) {
+            return Err(format!("--condition {key}={v} does not match this run: it is {key}={want}"));
         }
-        _ => Ok(()),
     }
+    Ok(())
 }
 
-/// `conditions` with `reset=<reset>` first, unless it is already there (empty `reset`: a report of saved logs,
-/// whose resets this tool did not see).
-pub fn with_reset(conditions: Vec<(String, String)>, reset: &str) -> Vec<(String, String)> {
-    if reset.is_empty() || conditions.iter().any(|(k, _)| k == "reset") {
-        return conditions;
-    }
-    let mut c = vec![("reset".to_string(), reset.to_string())];
+/// `conditions` with the run's reset conditions first, each unless it is already there.
+pub fn with_reset(conditions: Vec<(String, String)>, reset: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut c: Vec<(String, String)> = reset
+        .iter()
+        .filter(|(k, _)| !conditions.iter().any(|(ck, _)| ck == k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
     c.extend(conditions);
     c
 }
@@ -213,7 +216,8 @@ mod tests {
             "\"passed\": 1",
             "\"total\": 2",
             "\"slot\": \"ota_0\"",
-            "\"reset\": \"en-reset\"",
+            "\"reset\": \"hard-reset\"",
+            "\"method\": \"en\"",
             "\"code\": \"pass\"",
             "\"code\": \"no_banner\"",
             "\"label\": \"cycle 2\"",
@@ -251,15 +255,17 @@ mod tests {
     #[test]
     fn an_en_reset_is_never_called_a_power_cycle() {
         let c = with_reset(Vec::new(), RESET_EN);
-        assert_eq!(c, [("reset".to_string(), "en-reset".to_string())]);
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(c, [pair("reset", "hard-reset"), pair("method", "en")]);
         let j = report(&[RUN_OK]).to_json().render() + &report(&[RUN_OK]).to_markdown();
-        for bad in ["power", "cold", "hard-reset"] {
+        for bad in ["power", "cold"] {
             assert!(!j.contains(bad), "{bad} in {j}");
         }
+        assert!(check_reset_condition(&[pair("method", "rts")], RESET_EN).is_err());
         let given = vec![("reset".to_string(), "power-cycle".to_string())];
         assert!(check_reset_condition(&given, RESET_EN).is_err());
         assert!(check_reset_condition(&with_reset(Vec::new(), RESET_EN), RESET_EN).is_ok());
-        assert_eq!(with_reset(Vec::new(), ""), Vec::<(String, String)>::new());
+        assert_eq!(with_reset(Vec::new(), RESET_UNKNOWN), Vec::<(String, String)>::new());
     }
 
     #[test]

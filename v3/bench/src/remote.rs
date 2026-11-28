@@ -24,7 +24,8 @@ pub const DIR: &str = "\"$HOME\"/badge/v3";
 /// - the session prints `held`, then reads its stdin until EOF: lichen-bench closes it at the end of the job, and
 ///   when lichen-bench dies (Ctrl-C, a lost link) ssh's channel closes, which is the same EOF;
 /// - at the end it first waits (bounded by [`PORT_CMD_MAX_SECS`]) for `v3-port.lock`, so a port command orphaned by
-///   a lost link finishes before the logger may reopen the port; only then is the pause removed.
+///   a lost link finishes before the logger may reopen the port; only then is the pause removed. Its notes go to
+///   `~/badge-logs/v3-job.log`, never to the (maybe closed) ssh channel.
 ///
 /// `pause` is false for jobs that talk to the badge through the logger's own console socket (diag commands, app
 /// lifecycle loops): those need the logger on the port and run no port command.
@@ -33,7 +34,7 @@ pub fn job_hold(pause: bool) -> String {
         "if [ -e \"$P.pause\" ] && [ -z \"$(find \"$P.pause\" -mmin +10 2>/dev/null)\" ]; then \
 echo 'refusing: another tool has the serial logger paused (v2 badge.sh mid-use?)' >&2; exit 75; fi; \
 i=0; while [ -e \"$P.paused\" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; \
-L=0; pgrep -f '[s]erial_log.py' >/dev/null && L=1; \
+L=0; pgrep -f \"$LOGGER_RE\" >/dev/null && L=1; \
 if [ $L = 1 ] && [ -e \"$P.paused\" ]; then echo 'refusing: the serial logger says paused, but nobody asked it to' >&2; exit 75; fi; \
 : > \"$P.pause\"; MINE=1; \
 if [ $L = 1 ]; then i=0; while [ ! -e \"$P.paused\" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; \
@@ -43,10 +44,10 @@ if [ $L = 1 ]; then i=0; while [ ! -e \"$P.paused\" ] && [ $i -lt 50 ]; do sleep
         ""
     };
     format!(
-        "B=\"$HOME\"/badge-logs; P=\"$B\"/badge-serial.log; MINE=0; R=; mkdir -p \"$B\" {DIR} || exit 1; \
+        "{LOGGER_RE_SET}B=\"$HOME\"/badge-logs; P=\"$B\"/badge-serial.log; MINE=0; R=; mkdir -p \"$B\" {DIR} || exit 1; \
 exec 9>\"$B\"/v3-job.lock; \
 flock -n 9 || {{ echo 'refusing: another job holds the badge on the flash host' >&2; exit 75; }}; \
-job_end() {{ exec 7>\"$B\"/v3-port.lock; \
+job_end() {{ exec >>\"$B\"/v3-job.log 2>&1 7>\"$B\"/v3-port.lock; \
 flock -w {wait} 7 || {{ echo 'warning: a port command still runs; the logger pause is left to go stale' >&2; MINE=0; }}; \
 [ -n \"$R\" ] && kill \"$R\" 2>/dev/null; [ \"$MINE\" = 1 ] && rm -f \"$P.pause\"; rm -f \"$B\"/v3-job.owner; }}; \
 trap job_end EXIT; trap 'exit 1' HUP INT TERM; \
@@ -56,17 +57,23 @@ printf '%s\\n' \"$J\" > \"$B\"/v3-job.owner || exit 1; \
     )
 }
 
+/// The serial logger DAEMON (`serial_log.py [<port> [<log>]]`), never its clients (`serial_log.py --session ...`,
+/// run by the console path): review-661 L4. pgrep -f takes an extended regex over the whole command line.
+pub const LOGGER_RE: &str = "[s]erial_log[.]py( [^-]|$)";
+const LOGGER_RE_SET: &str = "LOGGER_RE='[s]erial_log[.]py( [^-]|$)'; ";
+
 /// The prefix of every command that opens the badge's port on the flash host:
 /// - its own job ([`job_hold`]) must still hold the flash host: `v3-job.owner` names `$J` and `v3-job.lock` is held;
 /// - `flock -n` on `v3-port.lock` (fd 8, inherited by `timeout` and esptool or the helper), so a command orphaned
 ///   by a lost link still holds it: the job's end waits for it, and nothing else opens the CH340 meanwhile;
 /// - the logger must be paused (by the job) or not running.
-pub const PORT_GUARD: &str = "B=\"$HOME\"/badge-logs; P=\"$B\"/badge-serial.log; \
+pub const PORT_GUARD: &str =
+    "LOGGER_RE='[s]erial_log[.]py( [^-]|$)'; B=\"$HOME\"/badge-logs; P=\"$B\"/badge-serial.log; \
 { [ -n \"$J\" ] && [ \"$(cat \"$B\"/v3-job.owner 2>/dev/null)\" = \"$J\" ] && ! flock -n \"$B\"/v3-job.lock true; } || \
 { echo 'refusing: this command is not inside its own live lichen-bench job on the flash host' >&2; exit 75; }; \
 exec 8>\"$B\"/v3-port.lock; \
 flock -n 8 || { echo 'refusing: another command still has the badge port' >&2; exit 75; }; \
-if pgrep -f '[s]erial_log.py' >/dev/null && [ ! -e \"$P.paused\" ]; then \
+if pgrep -f \"$LOGGER_RE\" >/dev/null && [ ! -e \"$P.paused\" ]; then \
 echo 'refusing: the serial logger has the port (the job did not pause it)' >&2; exit 75; fi; ";
 /// The remote exit code of a refused job or port command (the reason is on stderr, relayed to ours).
 pub const PORT_REFUSED: i32 = 75;
@@ -233,10 +240,10 @@ pub fn capture_secs(c: &Capture) -> u32 {
 
 /// The remote shell text for `cmd`, or why it is refused. The job token `$J` is set by the transport.
 pub fn render(cmd: &Remote) -> Result<String, String> {
-    let mkdir = format!("mkdir -p {DIR} \"$HOME\"/badge-logs");
+    let mkdir = format!("timeout 30 mkdir -p {DIR} \"$HOME\"/badge-logs");
     Ok(match cmd {
         Remote::Prepare => mkdir,
-        Remote::Put(f) => format!("{mkdir} && cat > {}", f.path()),
+        Remote::Put(f) => format!("{mkdir} && timeout {FILE_CMD_SECS} cat > {}", f.path()),
         Remote::Get(f) => format!("timeout {FILE_CMD_SECS} cat {}", f.path()),
         Remote::Sha256(f) => format!("timeout {FILE_CMD_SECS} sha256sum {}", f.path()),
         Remote::Esptool(inv) => {
@@ -246,7 +253,15 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
             // the paths carry "$HOME" for the remote shell: quote every other word
             let words: Vec<String> =
                 argv.iter().map(|a| if a.starts_with(DIR) { a.clone() } else { shell_quote(a) }).collect();
-            format!("{PORT_GUARD}timeout -k 10 {} {VENV}/esptool {}", esptool_secs(&inv.op), words.join(" "))
+            // review-661 M1: esptool never writes to the ssh channel. Its output goes to a file under the port lock,
+            // with SIGHUP and SIGPIPE ignored (inherited by esptool), so a lost link cannot kill it mid-write; the
+            // file is shown when it is done.
+            format!(
+                "{PORT_GUARD}O=\"$B\"/v3-esptool.out; trap '' HUP PIPE; \
+timeout -k 10 {} {VENV}/esptool {} </dev/null >\"$O\" 2>&1; rc=$?; cat \"$O\" 2>/dev/null; exit $rc",
+                esptool_secs(&inv.op),
+                words.join(" ")
+            )
         }
         Remote::Capture(c) => {
             validate_port(&c.port, Some(&c.port)).map_err(|e| e.to_string())?;
@@ -283,8 +298,10 @@ pub fn render(cmd: &Remote) -> Result<String, String> {
             if !log_text_ok(text) {
                 return Err("a serial-log line must be 1..240 printable ASCII bytes".into());
             }
+            // the text is the inner shell's $1, so the outer quoting is the only one
             format!(
-                "mkdir -p \"$HOME\"/badge-logs && printf '%s %s\\n' \"$(date +%H:%M:%S)\" {} >> {SERIAL_LOG}",
+                "timeout 30 sh -c 'mkdir -p \"$HOME\"/badge-logs && printf \"%s %s\\n\" \"$(date +%H:%M:%S)\" \"$1\" \
+>> \"$HOME\"/badge-logs/badge-serial.log' lichen-bench {}",
                 shell_quote(text)
             )
         }
@@ -317,9 +334,9 @@ mod tests {
         let s = render(&Remote::Esptool(inv)).unwrap();
         assert!(s.starts_with(PORT_GUARD));
         assert!(
-            s.ends_with(&format!(
+            s.contains(&format!(
                 "{VENV}/esptool --chip esp32p4 --port {P} --baud 460800 --before default-reset \
-             --after no-reset read-flash 0x8000 0xc00 \"$HOME\"/badge/v3/table.bin"
+             --after no-reset read-flash 0x8000 0xc00 \"$HOME\"/badge/v3/table.bin </dev/null >\"$O\" 2>&1"
             )),
             "{s}"
         );
@@ -395,7 +412,8 @@ mod tests {
 
     /// Whether these shell tests can run here: flock present, and no real serial logger on this machine.
     fn shell_tests_run() -> bool {
-        has("flock") && !(has("pgrep") && sh("sh", Path::new("/"), "x", "pgrep -f '[s]erial_log.py'").status.success())
+        has("flock")
+            && !(has("pgrep") && sh("sh", Path::new("/"), "x", &format!("pgrep -f '{LOGGER_RE}'")).status.success())
     }
 
     /// H1/H2 on a real shell: one job at a time, port commands only inside their own live job, one pause for the
@@ -432,6 +450,52 @@ mod tests {
         }
     }
 
+    /// M1 on a real shell: the caller's pipes close (a lost ssh link) while esptool runs and prints. esptool still
+    /// finishes, and the job's end removes the pause only after it did.
+    #[test]
+    fn a_lost_link_neither_kills_esptool_nor_ends_the_pause_before_it() {
+        if !shell_tests_run() || !has("timeout") {
+            return;
+        }
+        for shell in shells() {
+            let d = crate::lock::tests::tmpdir(&format!("lostlink-{shell}"));
+            let venv = d.join("badge-venv/bin");
+            std::fs::create_dir_all(&venv).unwrap();
+            // prints (to a channel that is gone by then), then records when it finished
+            let fake = "#!/bin/sh\nsleep 1\nfor i in 1 2 3 4 5 6 7 8; do echo progress $i; echo err $i >&2; done\n\
+                        date +%s%N > \"$HOME\"/written\n";
+            std::fs::write(venv.join("esptool"), fake).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(venv.join("esptool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut job = hold(shell, &d, "aaaa1111", true).expect("held");
+            let inv = Invocation::new(P, Op::ChipId, After::NoReset);
+            let mut cmd = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!("J=aaaa1111; {}", render(&Remote::Esptool(inv)).unwrap()))
+                .env("HOME", &d)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300)); // the guard passed, esptool runs
+            drop((cmd.stdin.take(), cmd.stdout.take(), cmd.stderr.take())); // the link is gone
+            drop(job.stdin.take());
+            assert!(job.wait().unwrap().success(), "{shell}");
+            let ended = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let written: u128 = std::fs::read_to_string(d.join("written"))
+                .unwrap_or_else(|_| panic!("{shell}: esptool was killed by the lost link"))
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(written <= ended, "{shell}: the job ended before esptool finished");
+            assert!(!d.join("badge-logs/badge-serial.log.pause").exists(), "{shell}: the pause ends after it");
+            let out = std::fs::read_to_string(d.join("badge-logs/v3-esptool.out")).unwrap();
+            assert!(out.contains("progress 8") && out.contains("err 8"), "{shell}: {out}");
+            let _ = cmd.wait();
+        }
+    }
+
     #[test]
     fn a_fresh_foreign_pause_refuses_the_job_and_stays() {
         if !shell_tests_run() {
@@ -449,6 +513,42 @@ mod tests {
             assert!(!pause.exists(), "{shell}: a console job does not pause the logger");
             end(job);
         }
+    }
+
+    /// L3: every command has a remote time limit, the file ones too.
+    #[test]
+    fn file_commands_have_time_limits_too() {
+        assert!(render(&Remote::Prepare).unwrap().starts_with("timeout 30 mkdir -p "));
+        let put = render(&Remote::Put(RemoteFile::Write)).unwrap();
+        assert!(put.contains(&format!("timeout {FILE_CMD_SECS} cat > ")), "{put}");
+    }
+
+    /// L4: the pause logic looks for the logger daemon, never for a console client of it.
+    #[test]
+    fn the_logger_pattern_matches_the_daemon_only() {
+        if !has("grep") {
+            return;
+        }
+        let matches = |cmdline: &str| {
+            std::process::Command::new("grep")
+                .args(["-Eq", LOGGER_RE])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    use std::io::Write;
+                    c.stdin.take().unwrap().write_all(cmdline.as_bytes())?;
+                    c.wait()
+                })
+                .map(|s| s.success())
+                .unwrap()
+        };
+        assert!(matches("python3 /home/u/badge/serial_log.py /dev/serial/by-id/usb-1a86-port0"));
+        assert!(matches("python3 /home/u/badge/serial_log.py"));
+        assert!(matches("python3 serial_log.py /dev/serial/by-id/x /home/u/badge-logs/badge-serial.log"));
+        assert!(!matches("python -I /home/u/badge/serial_log.py --b64 --session /dev/serial/by-id/x cHM= 1 5 ok"));
+        assert!(!matches("python3 /home/u/badge/serial_log.py --monitor /dev/serial/by-id/x"));
+        assert!(!matches("tail -f serial_log.pyc"));
+        assert!(job_hold(true).starts_with(LOGGER_RE_SET) && PORT_GUARD.starts_with(LOGGER_RE_SET));
     }
 
     #[test]
@@ -479,8 +579,15 @@ mod tests {
     #[test]
     fn log_lines_and_console_lines_are_validated() {
         let s = render(&Remote::LogLine("--- lichen-bench run start".into())).unwrap();
-        assert!(s.ends_with(">> \"$HOME\"/badge-logs/badge-serial.log"), "{s}");
-        assert!(s.contains("'--- lichen-bench run start'"));
+        assert!(s.starts_with("timeout 30 sh -c "), "{s}");
+        assert!(s.ends_with(" lichen-bench '--- lichen-bench run start'"), "{s}");
+        // on a real shell: the line lands in the log as one line, quotes and $ untouched
+        let d = crate::lock::tests::tmpdir("logline");
+        let text = "--- it's $HOME `x`";
+        let out = sh("sh", &d, "x", &render(&Remote::LogLine(text.into())).unwrap());
+        assert!(out.status.success(), "{out:?}");
+        let log = std::fs::read_to_string(d.join("badge-logs/badge-serial.log")).unwrap();
+        assert!(log.ends_with(&format!(" {text}\n")) && log.lines().count() == 1, "{log}");
         assert!(render(&Remote::LogLine("a\nb".into())).is_err());
         assert!(render(&Remote::LogLine(String::new())).is_err());
         let c = render(&Remote::Console { port: P.into(), line: "run heartbeat".into() }).unwrap();
