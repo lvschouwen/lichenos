@@ -58,6 +58,9 @@ pub fn read_table(t: &mut dyn Transport, port: &str) -> Result<std::result::Resu
     if bytes.len() != region::TABLE_READ_LEN as usize {
         return bench(format!("partition table read returned {} bytes", bytes.len()));
     }
+    if bytes.iter().all(|&b| b == 0xFF) {
+        return Ok(Err(region::TABLE_ERASED.into()));
+    }
     Ok(region::parse_table(&bytes))
 }
 
@@ -139,13 +142,24 @@ pub fn write_region_inner(
     if offset <= region::TABLE_OFFSET && offset as u64 + data.len() as u64 > region::TABLE_OFFSET as u64 {
         let at = (region::TABLE_OFFSET - offset) as usize;
         let new = region::validate_table_image(&data[at..])?;
-        if let (Ok(cur), false) = (&table, allow.force_data) {
-            let hit = region::reshaped_data(cur, &new);
-            if !hit.is_empty() {
+        match (&table, allow.force_data) {
+            (_, true) => {}
+            (Ok(cur), false) => {
+                let hit = region::reshaped_data(cur, &new);
+                if !hit.is_empty() {
+                    return refused(format!(
+                        "the new table lays partitions over the badge's data partitions {}: needs --force-data",
+                        hit.join(", ")
+                    ));
+                }
+            }
+            (Err(why), false) if why == region::TABLE_ERASED => {}
+            // review-661 N2: a corrupt table may still sit over data nobody can name: never guess
+            (Err(why), false) => {
                 return refused(format!(
-                    "the new table lays partitions over the badge's data partitions {}: needs --force-data",
-                    hit.join(", ")
-                ));
+                    "the badge's table at 0x8000 is not erased but does not parse ({why}): its data cannot be guarded, \
+                     replacing it needs --force-data"
+                ))
             }
         }
     }
@@ -445,6 +459,20 @@ mod tests {
         assert_eq!(read_region(&mut b, P, 0x12000, 0x1000).unwrap(), pat);
         write_region(&mut b, P, 0x12000, &[0xFF; 0x1000], Allow::GAP, After::HardReset).unwrap();
         assert!(b.flash[0x11000..0x20000].iter().all(|&x| x == 0xFF), "phy_init and the gap as they were");
+    }
+
+    #[test]
+    fn a_corrupt_current_table_is_replaced_only_with_force_data() {
+        let mut corrupt = crate::region::tests::v2_table();
+        corrupt[4] ^= 1; // the MD5 no longer matches
+        let mut b = FakeBadge::new(&corrupt);
+        let e = write_region(&mut b, P, 0x8000, &badge_table(), Allow::BOOT, After::HardReset).unwrap_err();
+        assert!(e.to_string().contains("not erased but does not parse"), "{e}");
+        assert!(!b.wrote());
+        let forced = Allow { force_data: true, ..Allow::BOOT };
+        write_region(&mut b, P, 0x8000, &badge_table(), forced, After::HardReset).unwrap();
+        let mut erased = FakeBadge::new(&[0xFF; 0xC00]);
+        write_region(&mut erased, P, 0x8000, &badge_table(), Allow::BOOT, After::HardReset).unwrap();
     }
 
     #[test]

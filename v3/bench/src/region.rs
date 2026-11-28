@@ -213,6 +213,10 @@ pub fn validate_table_image(bytes: &[u8]) -> Result<Table> {
     Ok(t)
 }
 
+/// Why `ops::read_table` found no table: the sector read all 0xFF (erased flash, nothing to guard). Any other
+/// reason is a table that does not parse over flash that may hold data.
+pub const TABLE_ERASED: &str = "erased (all 0xFF)";
+
 /// The data partitions of `current` (the table on the badge now) that `offset..end` overlaps, by name.
 pub fn data_overlaps(current: &Table, offset: u32, end: u32) -> Vec<String> {
     current

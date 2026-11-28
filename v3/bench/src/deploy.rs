@@ -336,7 +336,16 @@ pub fn deploy(
             match ops::read_table(t, port)? {
                 Ok(cur) if !force_data => guard_current_data(&cur, &files[i], &steps)?,
                 Ok(_) => {}
-                Err(why) => eprintln!("deploy: the badge has no readable table ({why}): no current data to guard"),
+                Err(why) if why == region::TABLE_ERASED => {
+                    eprintln!("deploy: the badge's table is erased: no current data to guard")
+                }
+                Err(_) if force_data => {}
+                Err(why) => {
+                    return refused(format!(
+                        "the badge's table at 0x8000 is not erased but does not parse ({why}): its data cannot be \
+                         guarded: needs --force-data or --erase-all"
+                    ))
+                }
             }
             execute(t, port, &steps, None)
         })();
@@ -356,7 +365,9 @@ fn guard_current_data(cur: &Table, new_table: &[u8], steps: &[Step]) -> Result<(
     let new = region::validate_table_image(new_table)?;
     let mut hit = region::reshaped_data(cur, &new);
     for s in steps.iter().filter(|s| !s.boot_region) {
-        let end = s.offset.saturating_add(s.data.len() as u32);
+        // review-661 N3: esptool erases whole sectors, so the range is the sector-rounded one (as region::span)
+        let len = (s.data.len() as u64).div_ceil(region::SECTOR as u64) * region::SECTOR as u64;
+        let end = (s.offset as u64 + len).min(region::FLASH_SIZE as u64) as u32;
         hit.extend(region::data_overlaps(cur, s.offset, end));
     }
     hit.sort();
@@ -397,7 +408,9 @@ pub fn backup_steps(data: &[u8], force_data: bool) -> Result<Vec<Step>> {
         offset: BOOT_WRITABLE,
         data: data[BOOT_WRITABLE as usize..BOOT_END as usize].to_vec(),
         boot_region: true,
-        force_data: false,
+        // review-661 N1: the boot area carries the backup's table, which replaces the badge's: the same
+        // --force-data that allows its data partitions allows that (a v2 restore over the #616 layout)
+        force_data,
         what: "boot area".into(),
     }];
     for e in t.entries() {
@@ -575,6 +588,64 @@ mod tests {
         let mut b = FakeBadge::new(&v2_table());
         deploy(&mut b, P, &same, false, false).unwrap();
         assert_eq!(b.flash[0x42_0000], 0xE9);
+    }
+
+    /// N1: the #616 rollback path. A v2 backup over a badge in the Foundation layout: refused without --force-data
+    /// (nothing written), restored byte for byte from 0x2000 with it.
+    #[test]
+    fn a_v2_backup_restores_over_the_foundation_layout_with_force_data() {
+        use crate::region::tests::v2_table;
+        let mut img: Vec<u8> = (0..region::FLASH_SIZE).map(|i| (i % 251) as u8).collect();
+        img[0x2000] = 0xE9;
+        let t = v2_table();
+        img[0x8000..0x9000].fill(0xFF);
+        img[0x8000..0x8000 + t.len()].copy_from_slice(&t);
+        img[0x12000..0x20000].fill(0xFF); // the v2 gap: a backup of it holds whatever is there; erased here
+        let dir = crate::lock::tests::tmpdir("backup-n1");
+        let p = dir.join("badge-esp32p4-n1.bin");
+        std::fs::write(&p, &img).unwrap();
+        std::fs::write(dir.join("badge-esp32p4-n1.bin.sha256"), format!("{}  x\n", ops::sha256_hex(&img))).unwrap();
+        let mut b = FakeBadge::new(&foundation_table());
+        let e = recover_backup(&mut b, P, &p, false).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(!b.wrote(), "nothing written");
+        let mut b = FakeBadge::new(&foundation_table());
+        recover_backup(&mut b, P, &p, true).unwrap();
+        assert!(b.flash[0x2000..] == img[0x2000..], "restored byte for byte from 0x2000");
+        assert!(b.flash[..0x2000].iter().all(|&x| x == 0xFF), "0x0-0x1FFF never written");
+    }
+
+    #[test]
+    fn a_corrupt_current_table_refuses_a_table_deploy_unless_forced() {
+        let dir = crate::lock::tests::tmpdir("deploy-n2");
+        std::fs::write(dir.join("t.bin"), badge_table()).unwrap();
+        std::fs::write(dir.join("k.bin"), esp_image(0x4FF10000, 0x40)).unwrap();
+        let m = dir.join("m.txt");
+        std::fs::write(&m, "table 0x8000 t.bin\nslot ota_1 k.bin\n").unwrap();
+        let mut corrupt = badge_table();
+        corrupt[4] ^= 1;
+        let mut b = FakeBadge::new(&corrupt);
+        let e = deploy(&mut b, P, &m, false, false).unwrap_err();
+        assert!(e.to_string().contains("not erased but does not parse"), "{e}");
+        assert!(!b.wrote());
+        let mut b = FakeBadge::new(&corrupt);
+        deploy(&mut b, P, &m, false, true).unwrap();
+        let mut b = FakeBadge::new(&[0xFF; 0xC00]);
+        deploy(&mut b, P, &m, false, false).unwrap();
+        assert_eq!(b.flash[0x42_0000], 0xE9, "an erased table has no data to guard");
+    }
+
+    /// N3: the guard sees the sector-rounded range esptool erases, not just the bytes.
+    #[test]
+    fn the_data_guard_rounds_a_step_up_to_whole_sectors() {
+        use crate::region::tests::{entry, table_bytes};
+        let cur_bytes =
+            table_bytes(&[entry(0, 0x10, 0x20000, 0xC00, "a", 0), entry(1, 0x82, 0x20C00, 0x400, "d", 0)], true);
+        let cur = region::parse_table(&cur_bytes).unwrap();
+        let step =
+            Step { offset: 0x20000, data: vec![1; 0x800], boot_region: false, force_data: false, what: "s".into() };
+        let e = guard_current_data(&cur, &cur_bytes, &[step]).unwrap_err();
+        assert!(e.to_string().contains(" d:"), "0x20000..0x21000 erases d at 0x20C00: {e}");
     }
 
     #[test]
