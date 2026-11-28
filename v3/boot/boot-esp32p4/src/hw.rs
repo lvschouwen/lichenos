@@ -1,5 +1,6 @@
-//! The chip glue: UART0 console, the watchdogs the ROM arms, ROM flash read, the memory map. Register numbers are
-//! from the v1.0 headers (hw_ver1). Nothing here touches the eFuse controller, the clocks, the MMU/cache or PSRAM.
+//! The chip glue: UART0 console, the watchdogs the ROM arms, ROM flash read, the memory map and the jump. Register
+//! numbers are from the v1.0 headers (hw_ver1). Nothing here touches the eFuse controller, the clocks, the MMU or
+//! PSRAM; the only cache work is the write-back and ICache invalidate a loader needs before code it wrote runs.
 use boot_core::console::Console;
 use boot_core::flash::{FlashError, FlashRead};
 use boot_core::mem::{MemoryMap, Range};
@@ -157,12 +158,92 @@ impl FlashRead for RomFlash {
     }
 }
 
-// ---- memory map ----
-/// Loaded bytes of a stage-booted kernel: 0x4FF10000 up to the stage window (kernel/link-esp32p4.ld).
-const RAM: [Range; 1] = [Range::new(0x4FF1_0000, 0x4FF2_8ED0)];
-/// The window the ROM loads the stage into.
-const STAGE_WINDOW: [Range; 1] = [Range::new(0x4FF2_8ED0, 0x4FF3_ABD0)];
+// ---- memory map and the jump (#615 after #658) ----
+/// The kernel's load window (kernel/link-esp32p4.ld LOAD, platform/esp32p4 mem.rs LOAD_BASE..LOAD_LIMIT). It covers
+/// the window the ROM loads this stage into, so the stage stages a kernel and the trampoline copies it.
+pub const WINDOW: Range = Range::new(0x4FF1_0000, 0x4FF3_ABD0);
+/// Staging: the start of the kernel's NOLOAD memory (its bss, stacks and app slots), unused until the kernel runs and
+/// zeroed or overwritten by it. IDF's SRAM_HIGH for rev < 3; checked against the L2 cache carve at run time.
+pub const STAGING: Range = Range::new(0x4FF4_0000, 0x4FF4_0000 + (WINDOW.end - WINDOW.start));
+/// The handoff page: trampoline, its stack, the BootInfo. Just below the window, in IDF's SRAM_LOW (app memory, so
+/// the ROM keeps nothing there after it hands over), and named by no kernel file: the kernel's bss zeroing, stacks and
+/// slots are all at 0x4FF40000 and above, so the BootInfo survives until the kernel reads it.
+pub const HANDOFF: Range = Range::new(0x4FF0_F000, 0x4FF1_0000);
+/// ROM data and stack for rev < 3 (IDF bootloader.memory.ld.in: usable DRAM ends at 0x4FF3ABD0; SRAM_HIGH starts at
+/// 0x4FF40000). The ROM flash read and cache calls use it, so nothing may be written there.
+pub const ROM_RESERVED: Range = Range::new(0x4FF3_ABD0, 0x4FF4_0000);
 /// Flash-mapped address space (IROM/DROM).
 const MAPPED: [Range; 1] = [Range::new(0x4000_0000, 0x4C00_0000)];
+const RAM: [Range; 1] = [WINDOW];
+const FORBIDDEN: [Range; 2] = [HANDOFF, ROM_RESERVED];
 
-pub const MEMORY_MAP: MemoryMap<'static> = MemoryMap { ram: &RAM, forbidden: &STAGE_WINDOW, mapped: &MAPPED };
+pub const MEMORY_MAP: MemoryMap<'static> = MemoryMap { ram: &RAM, forbidden: &FORBIDDEN, mapped: &MAPPED };
+
+const L2_CACHESIZE_CONF: usize = 0x3FF1_0000 + 0x278;
+/// ROM `Cache_Invalidate_Addr(map, addr, size)` (esp32p4.rom.ld and rom.eco0_4.ld); the kernel's cache.rs uses it too.
+const ROM_CACHE_INVALIDATE_ADDR: usize = 0x4FC0_03E4;
+const MAP_L1_ICACHE: u32 = 0b11;
+
+extern "C" {
+    static _stage_start: u8;
+    static _stack_top: u8;
+    static lboot_tramp_start: u8;
+    static lboot_tramp_end: u8;
+    fn lboot_dcache_writeback(addr: u32, size: u32) -> u32;
+}
+
+/// Raw CACHE_L2_CACHE_CACHESIZE_CONF_REG.
+pub fn l2_cachesize_reg() -> u32 {
+    // SAFETY: a cache controller configuration register, a read without side effects.
+    unsafe { rd(L2_CACHESIZE_CONF) }
+}
+
+/// The running stage: from its first byte to the top of its stack (link.ld).
+pub fn stage_range() -> Range {
+    // Linker symbols: `&raw const` takes their addresses without reading them.
+    Range::new(&raw const _stage_start as u32, &raw const _stack_top as u32)
+}
+
+pub fn tramp_len() -> u32 {
+    // Linker symbols: `&raw const` takes their addresses without reading them.
+    (&raw const lboot_tramp_end as u32) - (&raw const lboot_tramp_start as u32)
+}
+
+/// The staging buffer as a slice.
+///
+/// # Safety
+/// Call once, after `Layout::validate` passed for `STAGING`: the range is then plain RAM that nothing else uses
+/// (not the stage, not the ROM, not the cache).
+pub unsafe fn staging() -> &'static mut [u8] {
+    // SAFETY: per the caller, STAGING is unused RAM; it is 4-aligned and this is the only reference to it.
+    unsafe { core::slice::from_raw_parts_mut(STAGING.start as *mut u8, (STAGING.end - STAGING.start) as usize) }
+}
+
+/// Copy the trampoline and the BootInfo into the handoff page, make the page fetchable and run the trampoline, which
+/// does not return. Returns only when a cache operation on the page failed (the page must not run then).
+///
+/// # Safety
+/// The layout passed `validate` and `plan` came from `boot::select` with it: the handoff page is unused RAM below the
+/// window, staging holds the verified kernel, and interrupts are off.
+pub unsafe fn jump(hart: u32, plan: &boot_core::handoff::Plan, info: &[u8; boot_core::bootinfo::SIZE]) -> &'static str {
+    // SAFETY: per the caller; the trampoline section and the handoff page are disjoint (validate), the BootInfo sits at
+    // BOOTINFO_OFF past the trampoline and its stack room, and the ROM routine has the C signature below.
+    unsafe {
+        let src = &raw const lboot_tramp_start;
+        core::ptr::copy_nonoverlapping(src, HANDOFF.start as *mut u8, tramp_len() as usize);
+        core::ptr::write_volatile(plan.boot_info as *mut [u8; boot_core::bootinfo::SIZE], *info);
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+        let len = HANDOFF.end - HANDOFF.start;
+        if lboot_dcache_writeback(HANDOFF.start, len) != 0 {
+            return "handoff page write-back timed out";
+        }
+        let inv: extern "C" fn(u32, u32, u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ADDR);
+        if inv(MAP_L1_ICACHE, HANDOFF.start, len) != 0 {
+            return "handoff page ICache invalidate failed";
+        }
+        core::arch::asm!("fence", "fence.i", options(nostack));
+        type Tramp = extern "C" fn(u32, u32, u32, u32, u32, u32, u32, u32) -> !;
+        let t: Tramp = core::mem::transmute(HANDOFF.start as usize);
+        t(hart, plan.boot_info, plan.dst, plan.src, plan.len, plan.entry, plan.sync_addr, plan.sync_size)
+    }
+}

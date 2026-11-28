@@ -76,7 +76,7 @@ pub fn run<F: FlashRead, C: Console>(
                 con.puts("verify ");
                 slot_name(con, slot);
                 con.puts(": FAIL ");
-                con.line(image_err(e));
+                print_image_err(con, e);
             }
         }
     }
@@ -97,13 +97,13 @@ fn end<C: Console>(con: &mut C, out: Outcome) -> Outcome {
     out
 }
 
-fn read_table<F: FlashRead>(flash: &mut F, offset: u32) -> Result<Table, PartError> {
+pub(crate) fn read_table<F: FlashRead>(flash: &mut F, offset: u32) -> Result<Table, PartError> {
     let mut buf = [0u8; partition::TABLE_LEN];
     flash.read(offset, &mut buf).map_err(|_| PartError::Empty)?;
     partition::parse(&buf)
 }
 
-fn read_otadata<F: FlashRead, C: Console>(flash: &mut F, table: &Table, con: &mut C) -> Option<[Select; 2]> {
+pub(crate) fn read_otadata<F: FlashRead, C: Console>(flash: &mut F, table: &Table, con: &mut C) -> Option<[Select; 2]> {
     let p = table.otadata()?;
     if p.size < 2 * otadata::SECTOR {
         con.line("otadata: partition smaller than two sectors, ignored");
@@ -133,7 +133,7 @@ fn read_otadata<F: FlashRead, C: Console>(flash: &mut F, table: &Table, con: &mu
     Some(sel)
 }
 
-fn print_table<C: Console>(con: &mut C, t: &Table) {
+pub(crate) fn print_table<C: Console>(con: &mut C, t: &Table) {
     for e in t.entries() {
         print_entry(con, e);
     }
@@ -187,7 +187,7 @@ fn print_ok<C: Console>(con: &mut C, slot: Slot, v: &Verified, map: &MemoryMap) 
     }
 }
 
-fn slot_name<C: Console>(con: &mut C, s: Slot) {
+pub(crate) fn slot_name<C: Console>(con: &mut C, s: Slot) {
     match s {
         Slot::Factory => con.puts("factory"),
         Slot::Ota(n) => {
@@ -197,18 +197,18 @@ fn slot_name<C: Console>(con: &mut C, s: Slot) {
     }
 }
 
-fn class_name(c: SegClass) -> &'static str {
+pub(crate) fn class_name(c: SegClass) -> &'static str {
     match c {
         SegClass::Ram => "ram",
         SegClass::Mapped => "flash-mapped",
-        SegClass::Forbidden => "forbidden (stage window)",
+        SegClass::Forbidden => "forbidden (handoff page or ROM memory)",
         SegClass::Overflow => "overflow",
         SegClass::Unaligned => "unaligned load address",
         SegClass::Outside => "outside the map",
     }
 }
 
-fn part_err(e: PartError) -> &'static str {
+pub(crate) fn part_err(e: PartError) -> &'static str {
     match e {
         PartError::BadMagic(_) => "bad entry magic",
         PartError::TooMany => "too many entries",
@@ -218,8 +218,21 @@ fn part_err(e: PartError) -> &'static str {
     }
 }
 
+/// The reason line for a failed image, ending the line.
+pub(crate) fn print_image_err<C: Console>(con: &mut C, e: ImageError) {
+    if let ImageError::NotLoadable { index, class } = e {
+        con.puts("not loadable by this stage, segment ");
+        con.dec(index as u32);
+        con.puts(" is ");
+        con.line(class_name(class));
+    } else {
+        con.line(image_err(e));
+    }
+}
+
 fn image_err(e: ImageError) -> &'static str {
     match e {
+        ImageError::NotLoadable { .. } => "not loadable by this stage",
         ImageError::Flash => "flash read",
         ImageError::BadMagic(0xFF) => "erased (no image)",
         ImageError::BadMagic(_) => "bad magic",

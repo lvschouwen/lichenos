@@ -6,10 +6,12 @@
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod boot;
 pub mod bootinfo;
 pub mod console;
 pub mod crc;
 pub mod flash;
+pub mod handoff;
 pub mod image;
 pub mod mem;
 pub mod otadata;

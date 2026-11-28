@@ -1,5 +1,5 @@
-//! Memory map and segment bounds. A segment may only be copied into an allowlisted RAM range, and never over the
-//! stage's own ROM-load window.
+//! Memory map and segment bounds. A segment may only be copied into an allowlisted RAM range, and never over a
+//! forbidden one (the handoff page, the ROM's memory).
 
 /// Half-open address range `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl Range {
 pub struct MemoryMap<'a> {
     /// Where a loaded segment may go.
     pub ram: &'a [Range],
-    /// Never loaded over (the stage itself); checked before `ram`.
+    /// Never loaded over (the handoff page, ROM data); checked before `ram`.
     pub forbidden: &'a [Range],
     /// Flash-mapped windows: a segment there belongs to a flash-mapped (IDF style) image, which this stage cannot copy.
     pub mapped: &'a [Range],
@@ -79,24 +79,25 @@ impl MemoryMap<'_> {
 mod tests {
     use super::*;
 
-    const RAM: [Range; 1] = [Range::new(0x4FF1_0000, 0x4FF2_8ED0)];
-    const FORB: [Range; 1] = [Range::new(0x4FF2_8ED0, 0x4FF3_ABD0)];
+    const RAM: [Range; 1] = [Range::new(0x4FF1_0000, 0x4FF3_ABD0)];
+    const FORB: [Range; 2] = [Range::new(0x4FF0_F000, 0x4FF1_0000), Range::new(0x4FF3_ABD0, 0x4FF4_0000)];
     const MAPPED: [Range; 1] = [Range::new(0x4000_0000, 0x4C00_0000)];
     const MAP: MemoryMap = MemoryMap { ram: &RAM, forbidden: &FORB, mapped: &MAPPED };
 
     #[test]
     fn classes() {
         assert_eq!(MAP.classify(0x4FF1_0000, 0x100), SegClass::Ram);
-        assert_eq!(MAP.classify(0x4FF2_8E00, 0xD0), SegClass::Ram); // ends exactly at the window
-        assert_eq!(MAP.classify(0x4FF2_8E00, 0xD1), SegClass::Forbidden);
-        assert_eq!(MAP.classify(0x4FF2_8ED0, 1), SegClass::Forbidden);
-        assert_eq!(MAP.classify(0x4FF3_ABCC, 4), SegClass::Forbidden);
-        assert_eq!(MAP.classify(0x4FF3_ABD0, 4), SegClass::Outside);
-        assert_eq!(MAP.classify(0x4FF0_FFFC, 8), SegClass::Outside); // starts below the RAM range
+        assert_eq!(MAP.classify(0x4FF2_8E00, 0x1000), SegClass::Ram); // over the stage's ROM window: staged, fine
+        assert_eq!(MAP.classify(0x4FF3_AB00, 0xD0), SegClass::Ram); // ends exactly at the ROM's memory
+        assert_eq!(MAP.classify(0x4FF3_AB00, 0xD4), SegClass::Forbidden);
+        assert_eq!(MAP.classify(0x4FF3_ABD0, 4), SegClass::Forbidden);
+        assert_eq!(MAP.classify(0x4FF0_FFFC, 8), SegClass::Forbidden); // the handoff page
+        assert_eq!(MAP.classify(0x4FF4_0000, 4), SegClass::Outside);
+        assert_eq!(MAP.classify(0x4FF0_0000, 8), SegClass::Outside); // below the handoff page
         assert_eq!(MAP.classify(0x4200_0020, 0x1000), SegClass::Mapped);
         assert_eq!(MAP.classify(0xFFFF_FFF0, 0x20), SegClass::Overflow);
         assert_eq!(MAP.classify(0x1234, 0), SegClass::Ram);
         assert_eq!(MAP.classify(0x4FF1_0001, 8), SegClass::Unaligned);
-        assert_eq!(MAP.classify(0x4FF2_8ED2, 8), SegClass::Unaligned); // alignment first, even in the window
+        assert_eq!(MAP.classify(0x4FF3_ABD2, 8), SegClass::Unaligned); // alignment first, even in a forbidden range
     }
 }

@@ -62,6 +62,49 @@ pub fn record(t: &mut Tally, id: &str, ok: Option<bool>, detail: core::fmt::Argu
     kcheck!(id, v, "{detail}");
 }
 
+/// The BootInfo tag the v3 boot stage writes (v3/boot/boot-core/src/bootinfo.rs, which holds the layout and the
+/// tests; boot/check.sh pins these three numbers to it): magic "LBI1", version 1, 64 bytes.
+const BOOT_INFO_MAGIC: u32 = 0x3149_424C;
+const BOOT_INFO_VERSION: u16 = 1;
+const BOOT_INFO_SIZE: usize = 64;
+
+/// CHECK boot.info: PASS when a1 points at a tagged BootInfo (stage-booted), INFO otherwise (load-ram leaves junk in
+/// a1). The pointer is range-checked before it is read. The stage puts the BootInfo in its handoff page below LOAD_BASE,
+/// which no kernel memory covers, so it is intact here.
+fn boot_info_row(t: &mut Tally, a1: usize) {
+    if !lichen_kcore::trap::boot_info_in_range(a1, BOOT_INFO_SIZE, hw::mem::L2MEM_BASE, l2::L2MEM_END) {
+        record(t, "boot.info", None, format_args!("a1={a1:#x} (not a boot-info pointer: load-ram)"));
+        return;
+    }
+    // SAFETY: a1 is 4-byte aligned and the whole structure lies in L2MEM (checked above), which is readable RAM.
+    let b = unsafe { core::ptr::read_volatile(a1 as *const [u8; BOOT_INFO_SIZE]) };
+    let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let tagged = w(0) == BOOT_INFO_MAGIC
+        && u16::from_le_bytes([b[4], b[5]]) == BOOT_INFO_VERSION
+        && u16::from_le_bytes([b[6], b[7]]) as usize == BOOT_INFO_SIZE;
+    if !tagged {
+        record(t, "boot.info", None, format_args!("a1={a1:#x} in L2MEM, no LBI1 tag (magic {:#010x})", w(0)));
+        return;
+    }
+    record(
+        t,
+        "boot.info",
+        Some(true),
+        format_args!(
+            "a1={a1:#x} LBI1 v1 slot {} part {:#x}+{:#x} len {:#x} entry {:#x} sha256 {:02x}{:02x}{:02x}{:02x}..",
+            w(8),
+            w(12),
+            w(16),
+            w(20),
+            w(24),
+            b[32],
+            b[33],
+            b[34],
+            b[35]
+        ),
+    );
+}
+
 pub fn run(hart: usize, boot_info: *const u8) -> ! {
     platform::init();
     hw::uart::spin(2_000_000); // esptool is still reading the MEM_END reply
@@ -74,24 +117,7 @@ pub fn run(hart: usize, boot_info: *const u8) -> ! {
     let mut t = Tally::new();
 
     record(&mut t, "boot.hart", Some(hartid() == 0 && hart == 0), format_args!("mhartid={} a0={hart}", hartid()));
-    record(
-        &mut t,
-        "boot.info",
-        None,
-        format_args!(
-            "a1={boot_info:p} ({})",
-            if lichen_kcore::trap::boot_info_in_range(
-                boot_info as usize,
-                16,
-                hw::mem::L2MEM_BASE,
-                lichen_kcore::l2::L2MEM_END
-            ) {
-                "in L2MEM, magic not checked yet (#615)"
-            } else {
-                "not a boot-info pointer"
-            }
-        ),
-    );
+    boot_info_row(&mut t, boot_info as usize);
 
     // SAFETY: linker-defined symbols; only their addresses are used.
     let (ls, le, ns, ne) = unsafe { (addr(&_load_start), addr(&_load_end), addr(&_noload_start), addr(&_noload_end)) };

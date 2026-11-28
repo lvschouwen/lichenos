@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The v3 boot stage gate (#615): fmt, clippy -D warnings, host tests (proptest), the stage build, the real packer's
-# output verified by the core parser, the 24 KB size gate and the licence check. Standalone: main wires it into
-# v3/check.sh at merge. Never `--workspace` for the target build (boot-core is host code).
+# The v3 boot stage gate (#615): fmt, clippy -D warnings, host tests (proptest), the stage build, the trampoline's
+# position independence, the real packer's output verified by the core parser, the 24 KB size gate and the licence
+# check. Standalone: main wires it into v3/check.sh at merge. Never `--workspace` for the target build (boot-core is host code).
 set -euo pipefail
 cd "$(dirname "$0")"
 HOST=x86_64-unknown-linux-gnu
@@ -27,6 +27,16 @@ ELF=target/stage/$TARGET/release/boot-esp32p4
 OUT=target/stage/stage.bin
 ./pack.sh "$ELF" "$OUT"
 
+step "the trampoline is position-independent (same bytes at two link addresses)"
+LOW=target/variant--low/$TARGET/release/boot-esp32p4
+LICHEN_BOOT_BASE=0x4FF10000 cargo build --locked -q --release -p boot-esp32p4 --target $TARGET --target-dir target/variant--low
+SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
+"$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$ELF" target/stage/tramp.bin
+"$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$LOW" target/stage/tramp-low.bin
+[ -s target/stage/tramp.bin ] || { echo "no .tramp section" >&2; exit 1; }
+cmp target/stage/tramp.bin target/stage/tramp-low.bin || { echo "trampoline bytes depend on the link address" >&2; exit 1; }
+echo "trampoline: $(stat -c %s target/stage/tramp.bin) bytes, identical at both link addresses"
+
 step "the real packer's image passes the core parser"
 cargo run --locked -q -p boot-core --example verify --target $HOST -- "$OUT"
 
@@ -34,8 +44,22 @@ step "size gate (<= $STAGE_LIMIT bytes, the 0x2000..0x7FFF slot)"
 SIZE=$(stat -c %s "$OUT")
 echo "stage image: $SIZE bytes (limit $STAGE_LIMIT)"
 [ "$SIZE" -le "$STAGE_LIMIT" ] || { echo "stage image too large" >&2; exit 1; }
-SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
 "$SYSROOT_BIN/llvm-size" "$ELF"
+
+step "the stage and the kernel agree (BootInfo tag, load window, staging base)"
+num() { sed -n "s/^$2 = \(0x[0-9A-Fa-f_]*\|[0-9]*\);.*/\1/p" "$1" | head -1; }
+same() {
+  [ -n "$1" ] && [ "$1" = "$2" ] || { echo "drift: $3 ($1 vs $2)" >&2; exit 1; }
+  echo "$3: $1"
+}
+BI=boot-core/src/bootinfo.rs K=../kernel/src/bringup.rs MEM=../platform/esp32p4/src/mem.rs HW=boot-esp32p4/src/hw.rs
+same "$(num $BI 'pub const MAGIC: u32')" "$(num $K 'const BOOT_INFO_MAGIC: u32')" "BootInfo magic"
+same "$(num $BI 'pub const VERSION: u16')" "$(num $K 'const BOOT_INFO_VERSION: u16')" "BootInfo version"
+same "$(num $BI 'pub const SIZE: usize')" "$(num $K 'const BOOT_INFO_SIZE: usize')" "BootInfo size"
+WIN=$(sed -n 's/^pub const WINDOW: Range = Range::new(\(0x[0-9A-F_]*\), \(0x[0-9A-F_]*\));/\1 \2/p' $HW)
+same "${WIN% *}" "$(num $MEM 'pub const LOAD_BASE: usize')" "window start = kernel LOAD_BASE"
+same "${WIN#* }" "$(num $MEM 'pub const LOAD_LIMIT: usize')" "window end = kernel LOAD_LIMIT"
+same "$(sed -n 's/^pub const STAGING: Range = Range::new(\(0x[0-9A-F_]*\),.*/\1/p' $HW)" "$(num $MEM 'pub const NOLOAD_BASE: usize')" "staging = kernel NOLOAD_BASE"
 
 step "licences (MIT or Apache-2.0 only)"
 cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin

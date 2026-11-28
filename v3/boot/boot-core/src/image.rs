@@ -32,6 +32,11 @@ pub enum ImageError {
     BadHash,
     /// `require_hash` was set and the image has no appended SHA-256.
     NoHash,
+    /// The `Loader` refused segment `index` from its header, before its data was read.
+    NotLoadable {
+        index: usize,
+        class: SegClass,
+    },
 }
 
 impl From<FlashError> for ImageError {
@@ -79,6 +84,26 @@ pub struct VerifyOpts {
     pub require_hash: bool,
 }
 
+/// Receives an image's segments while `verify_into` streams them. The one flash read that is hashed is also the one
+/// that is stored, so the bytes a stage jumps to are exactly the bytes that were verified (no second read).
+pub trait Loader {
+    /// Segment `index` at `load_addr`, `len` bytes, announced before any of its data. `Err(class)` refuses the whole
+    /// image at once: an image this stage cannot load is not hashed to the end first.
+    fn segment(&mut self, index: usize, load_addr: u32, len: u32) -> Result<(), SegClass>;
+    /// `data` belongs at `addr`, inside the segment announced last. The loader bounds every write itself.
+    fn data(&mut self, addr: u32, data: &[u8]);
+}
+
+/// Verify only: every segment accepted, no data kept.
+pub struct NoLoad;
+
+impl Loader for NoLoad {
+    fn segment(&mut self, _: usize, _: u32, _: u32) -> Result<(), SegClass> {
+        Ok(())
+    }
+    fn data(&mut self, _: u32, _: &[u8]) {}
+}
+
 /// Parse and verify the image at flash `base`, which may be at most `max_len` bytes (the partition size).
 /// `tick` runs once per chunk read, for the watchdog.
 pub fn verify<F: FlashRead>(
@@ -87,6 +112,19 @@ pub fn verify<F: FlashRead>(
     max_len: u32,
     opts: VerifyOpts,
     tick: &mut dyn FnMut(),
+) -> Result<Verified, ImageError> {
+    verify_into(flash, base, max_len, opts, tick, &mut NoLoad)
+}
+
+/// `verify`, handing every segment header and data chunk to `loader` as it is read. On an error the loader may hold
+/// part of the image: it is scratch until this returns `Ok`.
+pub fn verify_into<F: FlashRead>(
+    flash: &mut F,
+    base: u32,
+    max_len: u32,
+    opts: VerifyOpts,
+    tick: &mut dyn FnMut(),
+    loader: &mut dyn Loader,
 ) -> Result<Verified, ImageError> {
     let mut sha = Sha256::new();
     let mut hdr = [0u8; HEADER_LEN as usize];
@@ -141,6 +179,7 @@ pub fn verify<F: FlashRead>(
         if len > max_len - pos {
             return Err(ImageError::TooLong);
         }
+        loader.segment(i, load_addr, len).map_err(|class| ImageError::NotLoadable { index: i, class })?;
         v.segments[i] = Segment { load_addr, len, data_off: pos };
         let mut left = len;
         let mut off = base + pos;
@@ -149,6 +188,7 @@ pub fn verify<F: FlashRead>(
             let k = left.min(CHUNK as u32) as usize;
             flash.read(off, &mut buf[..k])?;
             sha.update(&buf[..k]);
+            loader.data(load_addr.wrapping_add(len - left), &buf[..k]);
             for &b in &buf[..k] {
                 xor ^= b;
             }
@@ -339,8 +379,10 @@ mod tests {
         assert_eq!(verify(&mut VecFlash::at(0, img), 0, n, OPTS, &mut nop), Err(ImageError::TooLong));
     }
 
-    const RAM: [Range; 1] = [Range::new(0x4FF1_0000, 0x4FF2_8ED0)];
-    const FORB: [Range; 1] = [Range::new(0x4FF2_8ED0, 0x4FF3_ABD0)];
+    // The badge map since #658: the kernel window may overlap the stage (it is staged); the handoff page and the ROM's
+    // memory may not be loaded.
+    const RAM: [Range; 1] = [Range::new(0x4FF1_0000, 0x4FF3_ABD0)];
+    const FORB: [Range; 2] = [Range::new(0x4FF0_F000, 0x4FF1_0000), Range::new(0x4FF3_ABD0, 0x4FF4_0000)];
     const MAPPED: [Range; 1] = [Range::new(0x4000_0000, 0x4C00_0000)];
     const MAP: MemoryMap = MemoryMap { ram: &RAM, forbidden: &FORB, mapped: &MAPPED };
 
@@ -355,8 +397,10 @@ mod tests {
     }
 
     #[test]
-    fn refuses_the_stage_window() {
+    fn refuses_rom_memory_but_not_the_stage_window() {
         let s = vec![(0x4FF1_0000, vec![0u8; 8]), (0x4FF2_8ECC, vec![0u8; 8])];
+        assert_eq!(check_loadable(&verified(0x4FF1_0000, &s), &MAP), Ok(()));
+        let s = vec![(0x4FF1_0000, vec![0u8; 8]), (0x4FF3_ABCC, vec![0u8; 8])];
         assert_eq!(
             check_loadable(&verified(0x4FF1_0000, &s), &MAP),
             Err(LoadError::Segment { index: 1, class: SegClass::Forbidden })
@@ -404,7 +448,7 @@ mod tests {
             if check_loadable(&v, &MAP).is_ok() {
                 for sg in v.segments() {
                     if sg.len != 0 {
-                        prop_assert!(sg.load_addr >= 0x4FF1_0000 && sg.load_addr as u64 + sg.len as u64 <= 0x4FF2_8ED0);
+                        prop_assert!(sg.load_addr >= 0x4FF1_0000 && sg.load_addr as u64 + sg.len as u64 <= 0x4FF3_ABD0);
                     }
                 }
             }
