@@ -123,14 +123,13 @@ done
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
 PROD_LOAD_LIMIT=153600
-for k in kernel kernel-check-a kernel-check-b; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622; do
   limit=()
   if [ $k = kernel ]; then limit=(--load-limit $PROD_LOAD_LIMIT); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
 done
-python3 -I tools/check_image.py target/lichen/esp32p4/kernel-probe-622.elf target/lichen/esp32p4/kernel-probe-622.bin
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram
 
 step "QEMU harness (21 isolation cases)"
@@ -148,12 +147,12 @@ fi
 
 step "size report"
 for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check-a.elf \
-  target/lichen/esp32p4/kernel-check-b.elf \
+  target/lichen/esp32p4/kernel-check-b.elf target/lichen/esp32p4/kernel-probe-622.elf \
   target/kernel-qemu-virt/$TARGET/release/lichen-kernel; do
   echo "$img"
   "$SYSROOT_BIN/llvm-size" "$img"
 done
-for k in kernel kernel-check-a kernel-check-b; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622; do
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x2ABD0 = 175056, #658)"
 done
 echo "prod load gate: $PROD_LOAD_LIMIT bytes (#659, checked in the image check)"

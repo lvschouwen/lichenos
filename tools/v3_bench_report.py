@@ -10,7 +10,8 @@ noise, CRLF and ANSI escapes are ignored. Exit codes (stable, for wrappers):
   0  END seen with reason ok, no FAIL, banner seen, every required id present and not FAIL
   1  anything else: no END (a hang or crash: the last BEGIN is named), END not ok, a FAIL, a missing required id
   2  the log is unreadable or usage is wrong
-Default required ids: boot.hart image.layout c6.strap c6.en l2.cache l2.fit.
+Default required ids: boot.hart image.layout c6.strap c6.en l2.cache l2.fit. A banner naming a check half adds that
+half's own ids (HALF_REQUIRED): check-a timer.ticks psram.init, check-b proc.run iso.summary.
 
 --prod judges a run of the persistent kernel (#659, `--follow`): no CHECK rows and no END, it runs until the host
 resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` is seen, the rogue ends with `exit 0`, the
@@ -21,6 +22,10 @@ import sys
 from dataclasses import dataclass, field
 
 DEFAULT_REQUIRED = ["boot.hart", "image.layout", "c6.strap", "c6.en", "l2.cache", "l2.fit"]
+# The check image's halves (#659 phase 2) share their preamble rows: a half named in the banner must also show some of
+# its own, or a half that skipped them all would pass on the preamble alone (review-659-2a L1).
+HALF = re.compile(r"lichen-v3 \S+ platform \S+ abi \S+ (check-a|check-b)\b")
+HALF_REQUIRED = {"check-a": ["timer.ticks", "psram.init"], "check-b": ["proc.run", "iso.summary"]}
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 BANNER = re.compile(r"lichen-v3 (\S+) platform (\S+)")
 CHECK = re.compile(r"^CHECK (\S+) (PASS|FAIL|INFO)(?: (.*))?$")
@@ -38,6 +43,7 @@ PROD_MIN_AFTER = 2
 class Report:
     build_id: str = ""
     platform: str = ""
+    half: str = ""  # check-a or check-b from the banner; empty for a full check image
     checks: list = field(default_factory=list)  # (id, verdict, detail)
     last_begin: str = ""
     began_unfinished: bool = False
@@ -50,6 +56,8 @@ def parse(text: str) -> Report:
         line = ANSI.sub("", raw).strip()
         if m := BANNER.search(line):
             r.build_id, r.platform = m.group(1), m.group(2)
+            h = HALF.search(line)
+            r.half = h.group(1) if h else ""
         elif m := CHECK.match(line):
             r.checks.append((m.group(1), m.group(2), m.group(3) or ""))
         elif m := BEGIN.match(line):
@@ -76,7 +84,7 @@ def verdict(r: Report, required: list) -> list:
     for cid, v, detail in r.checks:
         if v == "FAIL":
             problems.append(f"FAIL {cid}: {detail}")
-    for cid in required:
+    for cid in required + [c for c in HALF_REQUIRED.get(r.half, []) if c not in required]:
         if cid not in seen:
             problems.append(f"missing {cid}")
     return problems

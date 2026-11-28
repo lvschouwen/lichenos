@@ -51,6 +51,28 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(problems, ["no banner", "END fatal"])
 
 
+class HalfTests(unittest.TestCase):
+    """review-659-2a L1: a check half named in the banner must show its own rows, not only the shared preamble."""
+
+    def half(self, name, extra=""):
+        text = load().replace("platform esp32p4 abi 1", f"platform esp32p4 abi 1 {name}", 1)
+        return text.replace("\nEND ok", f"\n{extra}END ok", 1)
+
+    def test_the_banner_names_the_half(self):
+        self.assertEqual(rep.parse(self.half("check-a")).half, "check-a")
+        self.assertEqual(rep.parse(load()).half, "")
+
+    def test_a_half_with_only_preamble_rows_fails(self):
+        for name, ids in rep.HALF_REQUIRED.items():
+            problems = rep.verdict(rep.parse(self.half(name)), rep.DEFAULT_REQUIRED)
+            self.assertEqual(problems, [f"missing {i}" for i in ids], name)
+
+    def test_a_half_with_its_own_rows_passes(self):
+        for name, ids in rep.HALF_REQUIRED.items():
+            rows = "".join(f"CHECK {i} PASS ok\n" for i in ids)
+            self.assertEqual(rep.verdict(rep.parse(self.half(name, rows)), rep.DEFAULT_REQUIRED), [], name)
+
+
 PROD = os.path.join(HERE, "fixtures", "prod-ok.log")
 
 

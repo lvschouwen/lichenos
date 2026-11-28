@@ -23,6 +23,15 @@ pub const BUILD_ID: &str = env!("LICHEN_BUILD_ID");
 /// both. Plain `if`s, not `cfg`s: the skipped half still type-checks and lints, and LTO drops it from the image.
 pub const PLATFORM_ROWS: bool = !cfg!(feature = "check-b");
 pub const PROCESS_ROWS: bool = !cfg!(feature = "check-a");
+/// The half in the banner (review-659-2a L1): the bench report then requires the half's own rows, so a half that
+/// skipped all of them cannot end `END ok` on its preamble alone.
+const HALF: &str = if cfg!(feature = "check-a") {
+    "check-a"
+} else if cfg!(feature = "check-b") {
+    "check-b"
+} else {
+    "check"
+};
 
 extern "C" {
     static _load_start: u8;
@@ -147,7 +156,7 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     hw::uart::spin(2_000_000); // esptool is still reading the MEM_END reply
     kprintln!("");
     kprintln!(
-        "lichen-v3 {BUILD_ID} platform {} abi {} (#612 traps + tick, #613 isolation, RAM only)",
+        "lichen-v3 {BUILD_ID} platform {} abi {} {HALF} (#612 traps + tick, #613 isolation, RAM only)",
         platform::NAME,
         lichen_abi::ABI_VERSION
     );
