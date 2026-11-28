@@ -7,7 +7,7 @@
 //! - `esp32p4` without `check` (prod): the persistent kernel (`prod`): it boots, starts its apps on core 1, serves
 //!   them from core 0 and runs for good. No row, harness or test stub is compiled in.
 //!
-//! Neither writes flash. `perf` adds the scheduler's cycle samples to either profile.
+//! Flash writes: only `bootstate` (bootstate A/B, #665). `perf` adds the scheduler's cycle samples to either profile.
 #![no_std]
 #![no_main]
 
@@ -30,6 +30,11 @@ mod syscall;
 mod trap;
 use lichen_kcore::handles;
 
+// Bootstate writes (#665), the kernel's only flash writes (bootstate A/B): the check rows call them today, prod from
+// #659 phase 2.
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+mod bootstate;
 #[cfg(feature = "esp32p4")]
 mod forward;
 // prod brings PSRAM up but loads no app there yet: the allocator's API (alloc, grant, load_code, release_owner) is
@@ -56,6 +61,8 @@ mod bringup;
 mod bringup_apps;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_core1;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_flash;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_fwd;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

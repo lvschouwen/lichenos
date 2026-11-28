@@ -15,20 +15,29 @@ export LICHEN_STAGE_BUILD=${LICHEN_STAGE_BUILD:-$(git rev-parse --short=8 HEAD 2
 step "rustfmt"
 cargo fmt --all -- --check
 
-step "host tests (boot-core; proptest)"
-cargo test --locked -q -p boot-core --target $HOST
+step "host tests (boot-core; proptest; the kernel's writer included, #665)"
+cargo test --locked -q -p boot-core --features writer --target $HOST
 
 step "clippy -D warnings"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p boot-core --all-targets --target $HOST -- -D warnings
-# the kernel's view of boot-core (layout, bootstate, BootInfo; no hash crates)
-"${CL[@]}" -p boot-core --no-default-features --all-targets --target $HOST -- -D warnings
-cargo build --locked -q -p boot-core --no-default-features --target $TARGET --target-dir target/clippy
+"${CL[@]}" -p boot-core --features writer --all-targets --target $HOST -- -D warnings
+# the kernel's view of boot-core (layout, bootstate, BootInfo, the writer; no hash crates)
+"${CL[@]}" -p boot-core --no-default-features --features writer --all-targets --target $HOST -- -D warnings
+cargo build --locked -q -p boot-core --no-default-features --features writer --target $TARGET --target-dir target/clippy
 "${CL[@]}" -p boot-esp32p4 --target $TARGET -- -D warnings
 # every feature of the chip crate, alone (review-615b L5: download-on-fail was never clippied)
 for f in handover download-on-fail wdttest dltest trace; do
   "${CL[@]}" -p boot-esp32p4 --features $f --target $TARGET -- -D warnings
 done
+
+step "the stage stays flash-read-only: no bootstate writer in its tree (#665)"
+stage_tree=$(cargo tree --locked -p boot-esp32p4 -e features)
+grep -q 'feature "loader"' <<<"$stage_tree" || { echo "guard self-test failed: no loader feature in the stage tree" >&2; exit 1; }
+if grep -q 'feature "writer"' <<<"$stage_tree"; then
+  echo "the stage's boot-core has the writer feature" >&2; exit 1
+fi
+echo "stage: boot-core without writer"
 
 step "stage build (esp32p4, release)"
 cargo build --locked -q --release -p boot-esp32p4 --target $TARGET --target-dir target/stage

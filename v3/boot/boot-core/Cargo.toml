@@ -9,6 +9,8 @@ license.workspace = true
 # constants, bootstate and BootInfo only, so it pulls neither hash crate.
 default = ["loader"]
 loader = ["dep:sha2", "dep:md-5"]
+# The bootstate writer (#665): the kernel enables it, the stage never does (check.sh guards that).
+writer = []
 
 [dependencies]
 sha2 = { version = "0.11", default-features = false, optional = true }

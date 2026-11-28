@@ -2,10 +2,10 @@
 use crate::mmio::{modify32, read32};
 
 const SYSTIMER: usize = 0x500E_2000;
-const CONF: usize = SYSTIMER; // clk_en bit 31
-const OP: usize = SYSTIMER + 0x04; // update bit 30, value_valid bit 29
-const HI: usize = SYSTIMER + 0x40; // [19:0]
-const LO: usize = SYSTIMER + 0x44;
+pub(crate) const CONF: usize = SYSTIMER; // clk_en bit 31
+pub(crate) const OP: usize = SYSTIMER + 0x04; // update bit 30, value_valid bit 29
+pub(crate) const HI: usize = SYSTIMER + 0x40; // [19:0]
+pub(crate) const LO: usize = SYSTIMER + 0x44;
 pub const TICKS_PER_US: u64 = 16;
 /// HP_SYS_CLKRST PERI_CLK_CTRL21: systimer_clk_src_sel bit 29 (0 = XTAL, 1 = RC_FAST; IDF systimer_ll.h).
 const CLKRST_PERI_CLK_CTRL21: usize = 0x500E_6098;

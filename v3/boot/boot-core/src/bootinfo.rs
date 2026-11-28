@@ -30,7 +30,8 @@
 //! | 88 | 4 | layout id (0 = the flash table is not `layout::LAYOUT_ID`'s: do not write bootstate) |
 //! | 92 | 4 | reserved, 0 |
 //! | 96 | 8 | mtime at the jump |
-//! | 104 | 24 | reserved, 0 |
+//! | 104 | 8 | the skipped slot's claimed sha256[0..8] (zero without a skip or a claim; #665: BAD binds it) |
+//! | 112 | 16 | reserved, 0 |
 use crate::crc::crc32_le;
 
 pub const MAGIC: u32 = 0x3149_424C; // "LBI1" little-endian
@@ -67,6 +68,9 @@ pub struct BootInfo {
     pub l2_cache_reg: u32,
     pub layout_id: u32,
     pub mtime: u64,
+    /// The claimed sha256[0..8] of `skipped_slot` (from its header walk), zero when nothing was skipped or the walk
+    /// failed: the kernel's BAD record binds this, so the mark belongs to the image that failed.
+    pub skipped_sha8: [u8; 8],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +105,7 @@ impl BootInfo {
         put(&mut b, 84, &self.l2_cache_reg.to_le_bytes());
         put(&mut b, 88, &self.layout_id.to_le_bytes());
         put(&mut b, 96, &self.mtime.to_le_bytes());
+        put(&mut b, 104, &self.skipped_sha8);
         let crc = crc32_le(u32::MAX, &b);
         put(&mut b, 8, &crc.to_le_bytes());
         b
@@ -126,6 +131,8 @@ impl BootInfo {
         }
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(&b[40..72]);
+        let mut skipped_sha8 = [0u8; 8];
+        skipped_sha8.copy_from_slice(&b[104..112]);
         Ok(BootInfo {
             stage_build: w(12),
             slot: b[16],
@@ -143,6 +150,7 @@ impl BootInfo {
             l2_cache_reg: w(84),
             layout_id: w(88),
             mtime: u64::from(w(96)) | u64::from(w(100)) << 32,
+            skipped_sha8,
         })
     }
 }
@@ -184,6 +192,7 @@ mod tests {
             l2_cache_reg: 0x400,
             layout_id: 1,
             mtime: 0x1_2345_6789,
+            skipped_sha8: *b"SKIPSHA8",
         }
     }
 
@@ -194,7 +203,8 @@ mod tests {
         assert_eq!(&b[16..24], &[1, 3, 2, 0, 1, 0, 0, 0]);
         assert_eq!(&b[24..28], &0x21_0000u32.to_le_bytes());
         assert_eq!(&b[96..104], &0x1_2345_6789u64.to_le_bytes());
-        assert!(b[104..].iter().all(|&x| x == 0) && b[92..96].iter().all(|&x| x == 0));
+        assert_eq!(&b[104..112], b"SKIPSHA8");
+        assert!(b[112..].iter().all(|&x| x == 0) && b[92..96].iter().all(|&x| x == 0));
         assert_eq!(BootInfo::from_bytes(&b), Ok(sample()));
     }
 

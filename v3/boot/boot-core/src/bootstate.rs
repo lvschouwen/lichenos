@@ -14,18 +14,24 @@
 //! | 12 | 12 | slot 0: state u8, bad_reason u8, reserved u16 = 0, sha256[0..8] binding |
 //! | 24 | 12 | slot 1, the same |
 //! | 36 | 4 | crc32 (`crc32_le(u32::MAX, ..)`) over bytes 0..36 |
-//! | 40 | 32 | attempt bitmap: erased = 0xFF; each trial boot programs one more bit 1 -> 0 (no erase) |
+//! | 40 | 8 | gap: erased (0xFF), never programmed |
+//! | 48 | 32 | attempt bitmap: erased = 0xFF; each trial boot programs one more bit 1 -> 0 (no erase) |
 //!
 //! The bitmap sits after the CRC because it changes without a rewrite. Attempts used = the number of 0 bits.
+//! The writer (feature `writer`, kernel only) is `bootstate_write`.
 use crate::crc::crc32_le;
 
 pub const MAGIC: u32 = 0x3153_424C; // "LBS1" little-endian
 pub const VERSION: u8 = 1;
 pub const SECTOR: u32 = 0x1000;
 pub const CRC_END: usize = 36;
-pub const BITMAP_OFF: usize = 40;
+/// The bitmap starts on its own 16-byte unit, apart from the CRC (#665 review L4): NOR parts with on-die ECC program
+/// in 16-byte units, and a second program into the CRC's unit would break its ECC. Decided before any record existed
+/// on a badge, so the magic stays `LBS1`.
+pub const BITMAP_OFF: usize = 48;
 pub const BITMAP_LEN: usize = 32;
 pub const RECORD_LEN: usize = BITMAP_OFF + BITMAP_LEN;
+const _: () = assert!(BITMAP_OFF.is_multiple_of(16) && (CRC_END + 3) / 16 < BITMAP_OFF / 16);
 /// A preferred TRIAL slot gets this many attempts.
 pub const MAX_ATTEMPTS: u32 = 3;
 
@@ -132,14 +138,17 @@ impl Record {
         }
         let crc = crc32_le(u32::MAX, &b[..CRC_END]);
         b[CRC_END..CRC_END + 4].copy_from_slice(&crc.to_le_bytes());
-        b[BITMAP_OFF..].fill(0xFF);
+        b[CRC_END + 4..].fill(0xFF); // the gap and the bitmap stay erased
         b
     }
 
-    /// `None` unless magic, version, CRC, the preferred slot and both states are valid.
+    /// `None` unless magic, version, CRC, the preferred slot and both states are valid. A CRC of 0xFFFF_FFFF is
+    /// refused even when it matches: that is an erased CRC field, so a record whose CRC program has not started can
+    /// never parse (#665; the writer skips any seq that would produce it).
     pub fn parse(b: &[u8; RECORD_LEN]) -> Option<Record> {
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        if w(0) != MAGIC || b[9] != VERSION || w(CRC_END) != crc32_le(u32::MAX, &b[..CRC_END]) || b[8] > 1 {
+        let crc = w(CRC_END);
+        if w(0) != MAGIC || b[9] != VERSION || crc == u32::MAX || crc != crc32_le(u32::MAX, &b[..CRC_END]) || b[8] > 1 {
             return None;
         }
         let slot = |i: usize| -> Option<SlotRecord> {
@@ -277,6 +286,51 @@ pub(crate) mod tests {
         let mut b = rec(1, 0, State::Bad, State::Empty);
         b.slots[0].bad_reason = Attempts;
         assert_eq!(Record::parse(&b.to_bytes()), Some(b), "a stored ATTEMPTS still parses");
+    }
+
+    /// Solve for the 4 bytes at `at` that make the CRC over 0..CRC_END equal `target` (the CRC is affine over GF(2)).
+    fn forge_crc(b: &mut [u8; RECORD_LEN], at: usize, target: u32) {
+        let crc = |b: &[u8; RECORD_LEN]| crc32_le(u32::MAX, &b[..CRC_END]);
+        b[at..at + 4].fill(0);
+        let c0 = crc(b);
+        // columns: the CRC change of each of the 32 bits, then Gauss-Jordan elimination
+        let mut rows: std::vec::Vec<(u32, u32)> = (0..32)
+            .map(|k| {
+                let mut t = *b;
+                t[at + k / 8] ^= 1 << (k % 8);
+                (crc(&t) ^ c0, 1u32 << k)
+            })
+            .collect();
+        let mut want = target ^ c0;
+        let mut x = 0u32;
+        for bit in 0..32 {
+            let Some(p) = rows.iter().position(|r| r.0 >> bit & 1 == 1) else { continue };
+            let piv = rows.swap_remove(p);
+            for r in rows.iter_mut().filter(|r| r.0 >> bit & 1 == 1) {
+                *r = (r.0 ^ piv.0, r.1 ^ piv.1);
+            }
+            if want >> bit & 1 == 1 {
+                want ^= piv.0;
+                x ^= piv.1;
+            }
+        }
+        assert_eq!(want, 0, "the 4 bytes span the CRC space");
+        b[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        assert_eq!(crc(b), target);
+    }
+
+    /// #665: an erased CRC field (0xFFFF_FFFF) never parses, even over fields whose CRC happens to be that value, so a
+    /// record whose CRC program has not started is always refused.
+    #[test]
+    fn an_erased_crc_field_is_refused_even_when_it_matches() {
+        let mut b = rec(3, 0, State::Good, State::Trial).to_bytes();
+        forge_crc(&mut b, 28, u32::MAX); // slot 1's sha8 bytes carry the forge
+        b[CRC_END..CRC_END + 4].fill(0xFF);
+        assert_eq!(Record::parse(&b), None);
+        // the same forge to another value parses: the refusal is about the erased value only
+        forge_crc(&mut b, 28, 0x1234_5678);
+        b[CRC_END..CRC_END + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(Record::parse(&b).is_some());
     }
 
     proptest! {

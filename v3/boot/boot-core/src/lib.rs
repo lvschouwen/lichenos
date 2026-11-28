@@ -5,7 +5,9 @@
 //! Feature `loader` (default) is the stage's image path: ESP image verify, the partition table, staging and the jump.
 //! Without it (the kernel's view) the crate is the shared contract only: the flash layout, bootstate and BootInfo.
 //!
-//! Invariants: nothing in here writes flash or touches the eFuse controller; a flash read is the only I/O.
+//! Feature `writer` (the kernel only, never the stage) adds `bootstate_write`: the bootstate writer over a `FlashWrite`.
+//!
+//! Invariants: without `writer` nothing in here writes flash; nothing touches the eFuse controller.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -13,6 +15,8 @@
 pub mod boot;
 pub mod bootinfo;
 pub mod bootstate;
+#[cfg(feature = "writer")]
+pub mod bootstate_write;
 pub mod console;
 pub mod crc;
 #[cfg(feature = "loader")]

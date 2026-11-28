@@ -145,6 +145,8 @@ pub fn select<F: FlashRead, C: Console>(
         | (m.safe as u8 * bootinfo::FLAG_SAFE)
         | (m.unknown as u8 * bootinfo::FLAG_UNKNOWN);
     let (skipped_slot, skip_reason) = choice.skipped.map_or((bootinfo::SKIPPED_NONE, 0), |(s, r)| (s, r as u8));
+    // The image the skip is about, so the kernel's BAD binds it (#665); zero without a skip or a claim.
+    let skipped_sha8 = choice.skipped.and_then(|(s, _)| claims[s as usize & 1].ok()).map_or([0; 8], sha8);
     let info = BootInfo {
         slot: choice.slot,
         flags,
@@ -158,6 +160,7 @@ pub fn select<F: FlashRead, C: Console>(
         sha256: v.sha256,
         bootstate_seq: seq,
         layout_id,
+        skipped_sha8,
         ..BootInfo::default()
     };
     Ok(Chosen { choice, plan, info, backstop: select::backstop_next(cfg.backstop, seq, choice.slot, m.trial) })
@@ -433,6 +436,7 @@ mod tests {
         let c = r.unwrap();
         assert_eq!(c.info.slot, 0);
         assert_eq!(c.info.flags, bootinfo::FLAG_UNKNOWN);
+        assert_eq!(c.info.skipped_sha8, [0; 8], "nothing skipped");
         assert_eq!(c.info.layout_id, 1);
         assert_eq!(c.info.partition_offset, 0x1_0000);
         assert_eq!(Backstop::decode(c.backstop, 0), Backstop { trial: 0, jumps: [1, 0] }, "an UNKNOWN jump counts");
@@ -450,6 +454,8 @@ mod tests {
         let (res, t) = run(&mut v3(&bad, &b, Some(r)), 0);
         let c = res.unwrap();
         assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (1, 0, Reason::Sha as u8));
+        // the claim of the image that failed (its appended digest), for the kernel's BAD binding (#665)
+        assert_eq!(c.info.skipped_sha8, sha8_of(&a));
         assert_eq!(c.info.flags, bootinfo::FLAG_FALLBACK);
         assert!(t.contains("load kernel_a: FAIL sha256 mismatch"), "{t}");
         assert!(t.contains("load kernel_b: OK"), "{t}");
@@ -469,6 +475,7 @@ mod tests {
         let (res, t) = run(&mut v3(&a, &b, Some(r)), store);
         let c = res.unwrap();
         assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (0, 1, Reason::Attempts as u8));
+        assert_eq!(c.info.skipped_sha8, sha8_of(&b));
         assert_eq!(c.info.flags, bootinfo::FLAG_FALLBACK);
         assert!(t.contains("backstop: trial 3 jumps 0 0\n"), "{t}");
         // the trial count survives the fallback boot: the next boot still sees the trial exhausted (review-615 M1)

@@ -1,4 +1,5 @@
-//! The one I/O the stage does: read flash. There is deliberately no write or erase in this trait.
+//! The one I/O the stage does: read flash. There is deliberately no write or erase in this trait; the kernel's
+//! `bootstate_write::FlashWrite` (feature `writer`) extends it.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashError;

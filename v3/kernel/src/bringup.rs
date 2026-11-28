@@ -105,6 +105,17 @@ fn boot_info_row(t: &mut Tally, a1: usize, info: BootArg) {
         ),
         Err(e) => record(t, "boot.info", Some(false), format_args!("a1={a1:#x} is the BootInfo address but {e:?}")),
     }
+    if let Ok(i) = info {
+        // The trial bit right after validation, before PSRAM, the C6 or any app (#665).
+        let w = crate::bootstate::on_boot(&i);
+        let failed = |s| matches!(s, crate::bootstate::Step::Failed(..));
+        record(
+            t,
+            "boot.state",
+            Some(!failed(w.trial) && !failed(w.skipped)),
+            format_args!("trial: {}; skipped slot: {}", w.trial, w.skipped),
+        );
+    }
     let (c0, hold) = hw::rwdt::state();
     // INFO: the slice build hands over no RWDT until #659 feeds it; the row shows which build booted.
     record(
@@ -131,6 +142,7 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
 
     record(&mut t, "boot.hart", Some(hartid() == 0 && hart == 0), format_args!("mhartid={} a0={hart}", hartid()));
     boot_info_row(&mut t, a1, info);
+    crate::bringup_flash::run(&mut t);
 
     // SAFETY: linker-defined symbols; only their addresses are used.
     let (ls, le, ns, ne) = unsafe { (addr(&_load_start), addr(&_load_end), addr(&_noload_start), addr(&_noload_end)) };

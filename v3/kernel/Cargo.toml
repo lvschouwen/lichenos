@@ -25,8 +25,9 @@ probe-646 = ["check", "lichen-kcore/probe-646"]
 soak-646 = ["check"]
 
 [dependencies]
-# The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates).
-boot-core = { path = "../boot/boot-core", default-features = false }
+# The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates), and
+# the bootstate writer (#665), which the stage never enables.
+boot-core = { path = "../boot/boot-core", default-features = false, features = ["writer"] }
 lichen-abi = { path = "../abi" }
 lichen-kcore = { path = "../kcore" }
 lichen-platform-esp32p4 = { path = "../platform/esp32p4", optional = true }

@@ -8,3 +8,7 @@ description = "ESP32-P4 (rev v1.0) hardware layer: hand-written registers, no es
 [features]
 # Rev 1.0 runs the CPU at 360 MHz and the PSRAM at 120 MHz. 400 / 160 MHz are probe experiments (#645), never for the kernel.
 bench-experiments = []
+
+[dependencies]
+# The flash layout and the bootstate writer's FlashWrite trait (#665); no hash crates (no loader feature).
+boot-core = { path = "../../boot/boot-core", default-features = false, features = ["writer"] }
