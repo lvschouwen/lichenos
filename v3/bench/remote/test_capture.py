@@ -204,9 +204,10 @@ class SendTests(unittest.TestCase):
     def test_an_err_and_a_silent_command_still_move_on(self):
         port, out = self.run_sends(["wdt", "up", "help"], {"wdt": b"err reason=unknown_command\n", "up": None,
                                                            "help": b"help cmds=ver,boot\nok\n"})
-        self.assertEqual(port.written, b"wdt\r\nup\r\nup\r\nhelp\r\n", "one retry for the silent one")
-        for want in ("--- reply wdt err", "--- resend up", "--- reply up no_reply", "--- reply help ok"):
+        self.assertEqual(port.written, b"wdt\r\nup\r\nup\r\n", "one retry for the silent one, then nothing more")
+        for want in ("--- reply wdt err", "--- resend up", "--- reply up no_reply"):
             self.assertIn(want, out)
+        self.assertNotIn("send help", out, "review-674 M1: sending stops at a silent word")
 
     def test_log_noise_between_reply_lines_is_ignored(self):
         port, out = self.run_sends(["ver", "up"], {
@@ -241,25 +242,52 @@ class SendTests(unittest.TestCase):
         self.assertLess(text.index("--- reply ver ok"), text.index("--- send boot"))
         self.assertIn("--- reply boot ok", text)
 
-    def test_a_late_reply_of_an_earlier_command_is_not_taken_for_the_next(self):
+    def test_a_late_reply_is_never_taken_for_the_next_word(self):
+        """review-674 L3: ver's first answer comes after its timeout (the retry is out by then); it counts for ver,
+        the retry's duplicate lands in the drain, and boot gets only its own reply."""
+        clock = Clock()
+        port = PortRecorder({"ver": None, "boot": b"boot slot=1 reset=sw count=2\nok\n"})
+        out = bytearray()
+        s = capture.Sender(port, ["ver", "boot"], 1, out.extend, clock)
+        s.step(b"kernel ready\n")
+        while b"ver\r\nver\r\n" not in port.written:
+            clock.t += 0.1
+            s.step(b"")
+        s.step(b"ver kernel=late stage=b build=c\nok\n")  # the first try's answer, late
+        self.assertIsNone(s.cur, "ver is answered; the line drains before boot")
+        s.step(b"ver kernel=dup stage=b build=c\nok\nerr reason=busy\n")  # the retry's duplicate, in the drain
+        while s.cur is None and not s.done:
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(s.cur, "boot")
+        while not s.done:
+            clock.t += 0.1
+            s.step(port.pending.pop(0) if port.pending else b"")
+        text = out.decode()
+        self.assertIn("--- got ver kernel=late stage=b build=c\n\n--- got ok\n\n--- reply ver ok", text)
+        self.assertIn("--- got boot slot=1 reset=sw count=2\n\n--- got ok\n\n--- reply boot ok", text)
+        self.assertNotIn("dup", text.split("--- send boot")[1], "the duplicate never reaches boot's reply")
+
+    def test_a_late_reply_after_no_reply_is_ignored_and_nothing_more_is_sent(self):
         clock = Clock()
         port = PortRecorder({"ver": None, "boot": None})
         out = bytearray()
         s = capture.Sender(port, ["ver", "boot"], 1, out.extend, clock)
         s.step(b"kernel ready\n")
-        while s.cur == "ver":  # ver gets no reply at all: retried, then no_reply
+        while not s.done:
             clock.t += 0.1
             s.step(b"")
-        self.assertEqual(s.cur, "boot")
-        s.step(b"ver kernel=a stage=b build=c\nok\n")  # the late answer to ver arrives in boot's window
-        self.assertEqual(s.cur, "boot", "a ver reply is not boot's")
-        s.step(b"err reason=busy\n")  # an untagged err right after a retried command: maybe ver's duplicate
-        self.assertEqual(s.cur, "boot")
-        s.step(b"boot slot=1 reset=sw count=2\nok\n")
-        text = out.decode()
-        self.assertTrue(s.done)
-        self.assertIn("--- reply ver no_reply", text)
-        self.assertIn("--- reply boot ok", text)
+        s.step(b"ver kernel=a stage=b build=c\nok\n")
+        self.assertEqual(port.written, b"ver\r\nver\r\n")
+        self.assertIn("--- reply ver no_reply", out.decode())
+
+    def test_noise_between_a_head_and_its_ok_and_wrong_shapes_are_ignored(self):
+        port, out = self.run_sends(["mem"], {"mem": b"pool name=x total=1 used=1 peak=1\nmem pools=1 procs=1\n"
+                                                    b"I (3) app: noise\nmem pools=9 procs=9\nproc pid=1 name=a state=run cycles=1\n"
+                                                    b"pool name=dma total=10 used=4 peak=5 extra=1\npool name=dma total=10 used=4 peak=5\n"
+                                                    b"err reason=busy\nok\n"})
+        got = [l[len("--- got "):] for l in out.split("\n") if l.startswith("--- got ")]
+        self.assertEqual(got, ["mem pools=1 procs=1", "pool name=dma total=10 used=4 peak=5", "ok"])
 
     def test_a_banner_without_kernel_ready_sends_after_the_grace(self):
         port, out = self.run_sends(["ver"], {"ver": b"ver kernel=a stage=b build=c\nok\n"},
@@ -279,7 +307,8 @@ class SendTests(unittest.TestCase):
                          (fixed, (3, ["ver", "run heartbeat"])))
         for bad in (["send"], ["send", "3"], ["send", "0", "ver"], ["send", "61", "ver"], ["send", "3", "Ver"],
                     ["send", "3", "ver;x"], ["send", "3", "a" * 33], ["send", "3"] + ["ver"] * 17,
-                    ["send", "3", ""]):
+                    ["send", "3", ""], ["send", "3", " "], ["send", "3", " ver"], ["send", "3", "ver "],
+                    ["send", "3", "run  x"]):
             self.assertIsNone(capture.split_send(fixed + bad), bad)
 
 

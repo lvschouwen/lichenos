@@ -167,10 +167,12 @@ pub struct Capture {
 /// The most send words one run takes (#674).
 pub const SEND_MAX: usize = 16;
 
-/// A send word (#674): 1..=32 of `[a-z0-9 ]`. With CR LF these are the only bytes lichen-bench ever has written to
+/// A send word (#674): `[a-z0-9]` words joined by single spaces, 1..=32 bytes; never blank, never a leading,
+/// trailing or double space (review-674 L2). With CR LF these are the only bytes lichen-bench ever has written to
 /// the badge's UART; the console's own grammar (v3/kcore/src/console.rs) decides what they mean.
 pub fn send_word_ok(w: &str) -> bool {
-    (1..=32).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ')
+    (1..=32).contains(&w.len())
+        && w.split(' ').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
 /// At most [`SEND_MAX`] words, each [`send_word_ok`], or why not.
@@ -678,6 +680,10 @@ mod tests {
             vec!["a".repeat(33)],
             vec![String::new()],
             vec!["ver".to_string(); 17],
+            vec![" ".into()],
+            vec![" ver".into()],
+            vec!["ver ".into()],
+            vec!["run  x".into()],
         ] {
             assert!(render(&Remote::Capture(Capture { send: words.clone(), ..send.clone() })).is_err(), "{words:?}");
         }

@@ -8,9 +8,10 @@ file to ~/badge/v3/capture.py and runs it with the serial logger paused; it neve
 
 send (#674): diag console commands for the running kernel (v3/kcore/src/console.rs). The first is written once the
 kernel printed 'kernel ready' (or SEND_GRACE_S after its 'lichen-v3 ' banner, for a kernel without that line); each
-next one only after the reply to the one before ended (its own tagged lines closed by 'ok', or 'err reason=...'); a
-command without a reply within reply_secs is sent once more, then recorded as no_reply. Every
-word matches [a-z0-9 ]{1,32}, at most 16 of them, and the only bytes ever written to the UART are a word and CR LF.
+next one only after the reply to the one before ended (its head record first, its own records, then 'ok'; or 'err
+reason=...'; log lines ignored). A word without a reply within reply_secs is written once more; silent again, it is
+no_reply and nothing after it is written. Every word is [a-z0-9] words joined by single spaces, 1..32 bytes, at most
+16 of them, and the only bytes ever written to the UART are a word and CR LF.
 Each exchange is framed in the output as '--- send <word>' [... '--- resend <word>'] ... then the accepted reply
 as '--- got <line>' lines and '--- reply <word> ok|err|no_reply'; the run ends
 (exit 0) after the last reply.
@@ -47,7 +48,8 @@ IMAGE = os.path.expanduser("~/badge/v3/load-ram.bin")
 # a line that starts with 'kernel ready', the rule lichen-bench's parser uses too (#659's prod end of boot)
 READY = re.compile(rb"(^|[\r\n])kernel ready")
 # a diag console word (#674): the console's own grammar is narrower; this is the byte set that may reach the UART
-WORD = re.compile(r"[a-z0-9 ]{1,32}")
+# words of [a-z0-9] joined by single spaces, 1..32 bytes (review-674 L2: no blank, leading or trailing space)
+WORD = re.compile(r"(?=.{1,32}$)[a-z0-9]+( [a-z0-9]+)*")
 MAX_WORDS = 16
 # no 'kernel ready' this long after the banner: send anyway (a kernel that does not print it)
 SEND_GRACE_S = 3.0
@@ -67,41 +69,77 @@ def split_send(argv):
     return fixed, (int(rest[0]), words)
 
 
-# the record tags of the console's replies (v3/kcore/src/console.rs); a command's own reply carries its tags
-REPLY_TAGS = {"mem": ("mem", "pool", "memproc"), "ps": ("ps", "proc"), "faults": ("faults", "fault")}
-KNOWN_TAGS = {"ver", "boot", "up", "clk", "mem", "pool", "memproc", "ps", "proc", "faults", "fault", "ipc", "wdt",
-              "run", "kill", "help"}
+# The console's reply schema (v3/kcore/src/console.rs; the same table as tools/v3_bench_report.py's parse_console,
+# #660): per command, its record tags with their exact keys in order; the first tag is the head record.
+SCHEMA = {
+    "ver": {"ver": ["kernel", "stage", "build"]},
+    "boot": {"boot": ["slot", "reset", "count"]},
+    "up": {"up": ["ms"]},
+    "clk": {"clk": ["cpu_hz", "psram_hz"]},
+    "ipc": {"ipc": ["sent", "recv", "dropped", "syscalls"]},
+    "wdt": {"wdt": ["enabled", "timeout_ms", "feeds", "since_feed_ms"]},
+    "help": {"help": ["cmds"]},
+    "mem": {"mem": ["pools", "procs"], "pool": ["name", "total", "used", "peak"], "memproc": ["pid", "name", "used"]},
+    "ps": {"ps": ["count"], "proc": ["pid", "name", "state", "cycles"]},
+    "faults": {"faults": ["count"], "fault": ["idx", "pid", "cause", "pc", "tval", "cycle"]},
+    "run": {"run": ["app", "state"]},
+    "kill": {"kill": ["pid", "state"]},
+}
+KV = re.compile(r"(\w+)=(\S*)")
+ERR = re.compile(r"err reason=\w+")
 
 
-def own_tags(word):
-    first = word.split(" ", 1)[0]
-    return REPLY_TAGS.get(first, (first,))
+def is_record(line, schema):
+    """Whether `line` is a record of `schema`: a known tag, then exactly its keys in order."""
+    words = line.split(" ")
+    keys = schema.get(words[0])
+    if keys is None or len(words) != len(keys) + 1:
+        return False
+    return all((m := KV.fullmatch(w)) and m.group(1) == k for w, k in zip(words[1:], keys))
 
 
-def record_tag(text):
-    """The tag of a console record line ('tag key=value ...'), or None for anything else (log noise)."""
-    tag, _, rest = text.partition(" ")
-    return tag if tag.isalpha() and tag.islower() and "=" in rest else None
+class Reply:
+    """The strict reply grammar (review-674 L1, as parse_console): the command's head record first and once, then
+    its other records, closed by 'ok'; or 'err reason=<x>' with no record before it. Any other line (log output, an
+    echo, another command's reply) is ignored."""
+
+    def __init__(self, word):
+        self.schema = SCHEMA.get(word.split(" ", 1)[0], {})
+        self.head = next(iter(self.schema), None)
+        self.lines = []
+
+    def feed(self, line):
+        """The terminator status ('ok' or 'err') when `line` ends the reply, else None."""
+        if is_record(line, self.schema):
+            is_head = line.split(" ", 1)[0] == self.head
+            if is_head != bool(self.lines):  # the head first, and only once
+                self.lines.append(line)
+        elif line == "ok" and self.lines:
+            self.lines.append(line)
+            return "ok"
+        elif not self.lines and ERR.fullmatch(line):
+            self.lines.append(line)
+            return "err"
+        return None
 
 
 class Sender:
     """Writes the send words one at a time and frames each reply (see the module text).
 
-    Pairing (review-660b L2/L4): a reply is the record lines tagged with the command just sent, closed by 'ok' or
-    'err reason=<x>'; other lines (log output) are ignored. A group of another command's tagged lines (a late reply)
-    is skipped up to its own terminator, and an 'ok' with none of our tagged lines before it is not ours either. The
-    console drops a request silently when its ring is nearly full, so a command without a reply is sent once more;
-    after a second silence it is recorded as no_reply and the next one goes out. Only then may a late answer to the
-    first try still arrive: an untagged 'err' that could be that duplicate is skipped once."""
+    Pairing (review-674 M1, review-660b L4): each word waits for its own reply ([`Reply`], schema-checked, so another
+    command's late reply never matches). The console drops a request silently when its ring is nearly full, so a word
+    without a reply is written once more; when that one is answered, the line is drained for reply_secs before the
+    next word, so the answer to the first try cannot reach the next word either. A word silent twice is no_reply and
+    ends the sending: the words after it are never written (lichen-bench reports them not_sent, the run fails)."""
 
     def __init__(self, ser, words, reply_secs, out, clock=time.monotonic):
         self.ser, self.words, self.reply_secs, self.out, self.clock = ser, list(words), reply_secs, out, clock
         self.seen, self.banner_at, self.cur, self.deadline, self.line = bytearray(), None, None, 0.0, b""
-        self.tries, self.mine, self.foreign, self.stray_err, self.got = 0, False, False, False, []
+        self.tries, self.reply, self.drain_until = 0, None, None
 
     @property
     def done(self):
-        return not self.words and self.cur is None
+        return not self.words and self.cur is None and self.drain_until is None
 
     def note(self, text):
         self.out(("\n--- " + text + "\n").encode())
@@ -111,44 +149,34 @@ class Sender:
             raise ValueError("not a send word")
         self.note(f"{how} {word}")
         self.ser.write(word.encode("ascii") + b"\r\n")
-        self.deadline, self.mine, self.got = self.clock() + self.reply_secs, False, []
+        self.deadline, self.reply, self.line = self.clock() + self.reply_secs, Reply(word), b""
 
     def send_next(self):
         self.cur, self.tries = self.words.pop(0), 1
         self.write(self.cur, "send")
 
-    def finish(self, how, terminator=None):
+    def finish(self, how):
         # the reply as accepted, so lichen-bench parses exactly these lines, never the log around them
-        for line in self.got + ([terminator] if terminator else []):
+        for line in self.reply.lines if how != "no_reply" else []:
             self.note(f"got {line}")
         self.note(f"reply {self.cur} {how}")
-        self.cur = None
-        if self.words:
+        retried, self.cur = self.tries > 1, None
+        if how == "no_reply":
+            self.words = []  # stop: nothing after a silent word is ever written
+        elif self.words and retried:
+            self.drain_until = self.clock() + self.reply_secs
+        elif self.words:
             self.send_next()
-
-    def line_in(self, text):
-        """One whole UART line while a reply is awaited."""
-        terminator = text == "ok" or text.startswith("err reason=")
-        if not terminator:
-            tag = record_tag(text)
-            if tag in own_tags(self.cur):
-                self.mine = True
-                self.got.append(text)
-            elif tag in KNOWN_TAGS:
-                self.foreign = True  # another command's (late) reply
-            return
-        if self.foreign:
-            self.foreign = False  # the end of that other reply
-        elif text == "ok" and self.mine:
-            self.finish("ok", text)
-        elif text != "ok" and not self.mine and self.stray_err:
-            self.stray_err = False  # maybe the late answer to a retried command
-        elif text != "ok":
-            self.finish("err", text)
 
     def step(self, chunk):
         """Feed what the UART gave (may be empty); sends and frames as due."""
         now = self.clock()
+        if self.drain_until is not None:
+            self.line = b""
+            if now >= self.drain_until:
+                self.drain_until = None
+                self.send_next()
+            return
         if self.cur is None:
             self.seen += chunk
             if self.banner_at is None and b"lichen-v3 " in self.seen:
@@ -160,12 +188,13 @@ class Sender:
             return
         *lines, self.line = (self.line + chunk).split(b"\n")
         for raw in lines:
-            if self.cur is None:
-                break
-            self.line_in(raw.rstrip(b"\r").decode("ascii", "replace"))
-        if self.cur is not None and self.clock() >= self.deadline:
+            status = self.reply.feed(raw.rstrip(b"\r").decode("ascii", "replace").strip())
+            if status:
+                self.finish(status)
+                return  # the rest of this chunk is before the next word was written: not its reply
+        if self.clock() >= self.deadline:
             if self.tries == 1:
-                self.tries, self.stray_err = 2, True
+                self.tries = 2
                 self.write(self.cur, "resend")
             else:
                 self.finish("no_reply")

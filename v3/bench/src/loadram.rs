@@ -14,10 +14,13 @@
 //! UART, and nothing touches flash, so the #614 RAM-only carve-out holds. The replies are parsed with the diag
 //! console's own parser ([`crate::diag::parse_reply`]): an `err`, a `no_reply` or a word never sent fails the run.
 //!
-//! The reply grammar is strict (review-660b L2): a reply is the record lines tagged with the command just sent,
-//! closed by `ok` or `err reason=<x>`; interleaved log lines are ignored. The console drops a request silently when
-//! its ring is nearly full (review-660b L4), so the helper waits for each reply, retries a silent command once, then
-//! records `no_reply` and goes on; a late reply of another command never pairs with the one awaited.
+//! The reply grammar is strict (review-674 L1, the rule of `tools/v3_bench_report.py` parse_console, #660): per
+//! command a schema of record tags with their exact keys in order ([`reply_schema`]); the head record first and
+//! once, then the command's other records, closed by `ok`; or `err reason=<x>` with no record before it. Any other
+//! line (log output, an echo, another command's reply) is ignored. The console drops a request silently when its
+//! ring is nearly full (review-660b L4): the helper writes a silent word once more; silent again, it is `no_reply`
+//! and nothing after it is written (review-674 M1), so a late reply can never pair with a later word; those are
+//! `not_sent`, and the run fails.
 use crate::diag::{self, Reply};
 use crate::error::{bench, io, refused, Result};
 use crate::image;
@@ -114,8 +117,8 @@ pub struct LoadRamOpts {
     pub reply_secs: u32,
 }
 
-/// One sent word and what came back: `ok`, `err` (the console refused it), `no_reply` (silent twice), or `not sent`
-/// (the kernel never came up far enough, or the run ended first).
+/// One sent word and what came back: `ok`, `err` (the console refused it), `no_reply` (silent twice), or `not_sent`
+/// (after a no_reply, before the kernel came up, or when the run ended first).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendReply {
     pub word: String,
@@ -129,44 +132,65 @@ impl SendReply {
     }
 }
 
-/// The record tags of a command's own reply (v3/kcore/src/console.rs).
-pub fn reply_tags(word: &str) -> &'static [&'static str] {
+/// A command's reply schema (v3/kcore/src/console.rs, as parse_console's SCHEMA): its record tags with their exact
+/// keys in order, the head record first.
+pub fn reply_schema(word: &str) -> &'static [(&'static str, &'static [&'static str])] {
     match word.split(' ').next().unwrap_or("") {
-        "mem" => &["mem", "pool", "memproc"],
-        "ps" => &["ps", "proc"],
-        "faults" => &["faults", "fault"],
-        "ver" => &["ver"],
-        "boot" => &["boot"],
-        "up" => &["up"],
-        "clk" => &["clk"],
-        "ipc" => &["ipc"],
-        "wdt" => &["wdt"],
-        "run" => &["run"],
-        "kill" => &["kill"],
-        "help" => &["help"],
+        "ver" => &[("ver", &["kernel", "stage", "build"])],
+        "boot" => &[("boot", &["slot", "reset", "count"])],
+        "up" => &[("up", &["ms"])],
+        "clk" => &[("clk", &["cpu_hz", "psram_hz"])],
+        "ipc" => &[("ipc", &["sent", "recv", "dropped", "syscalls"])],
+        "wdt" => &[("wdt", &["enabled", "timeout_ms", "feeds", "since_feed_ms"])],
+        "help" => &[("help", &["cmds"])],
+        "mem" => &[
+            ("mem", &["pools", "procs"]),
+            ("pool", &["name", "total", "used", "peak"]),
+            ("memproc", &["pid", "name", "used"]),
+        ],
+        "ps" => &[("ps", &["count"]), ("proc", &["pid", "name", "state", "cycles"])],
+        "faults" => &[("faults", &["count"]), ("fault", &["idx", "pid", "cause", "pc", "tval", "cycle"])],
+        "run" => &[("run", &["app", "state"])],
+        "kill" => &[("kill", &["pid", "state"])],
         _ => &[],
     }
 }
 
-/// The reply to `word` out of `lines` by the strict grammar: its own tagged record lines, closed by `ok` (only after
-/// at least one of them) or `err reason=<x>`; any other line is log output and ignored.
+/// The tag of `line` when it is a record of `schema` (a known tag, then exactly its keys in order, `key=value` with
+/// a `\w+` key and no space in the value).
+fn record_of(line: &str, schema: &'static [(&'static str, &'static [&'static str])]) -> Option<&'static str> {
+    let mut words = line.split(' ');
+    let tag = words.next()?;
+    let (name, keys) = schema.iter().find(|(t, _)| *t == tag)?;
+    let vals: Vec<&str> = words.collect();
+    let ok = vals.len() == keys.len()
+        && vals.iter().zip(keys.iter()).all(|(w, k)| {
+            w.split_once('=')
+                .is_some_and(|(key, _)| key == *k && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        });
+    ok.then_some(*name)
+}
+
+/// The reply to `word` out of `lines` by the strict grammar: the head record first and once, the command's other
+/// records, then `ok`; or `err reason=<x>` (a `\w+` reason) with no record before it. Other lines are ignored.
 pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
-    let own = reply_tags(word);
+    let schema = reply_schema(word);
+    let head = schema.first().map(|(t, _)| *t)?;
     let mut mine: Vec<&str> = Vec::new();
     for &l in lines {
-        let terminator = l == "ok" || l.starts_with("err reason=");
-        if !terminator {
-            let tag = l.split_once(' ').filter(|(_, rest)| rest.contains('=')).map(|(t, _)| t);
-            if tag.is_some_and(|t| own.contains(&t)) {
+        if let Some(tag) = record_of(l, schema) {
+            if (tag == head) == mine.is_empty() {
                 mine.push(l);
             }
-            continue;
+        } else if l == "ok" && !mine.is_empty() {
+            mine.push(l);
+            return diag::parse_reply(&mine.join("\n")).ok();
+        } else if mine.is_empty()
+            && l.strip_prefix("err reason=")
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return diag::parse_reply(l).ok();
         }
-        if l == "ok" && mine.is_empty() {
-            continue;
-        }
-        mine.push(l);
-        return diag::parse_reply(&mine.join("\n")).ok();
     }
     None
 }
@@ -194,7 +218,7 @@ pub fn send_replies(log: &str, words: &[String]) -> Vec<SendReply> {
         .enumerate()
         .map(|(i, w)| match found.get(i).filter(|f| &f.word == w) {
             Some(f) => f.clone(),
-            None => SendReply { word: w.clone(), status: "not sent".into(), reply: None },
+            None => SendReply { word: w.clone(), status: "not_sent".into(), reply: None },
         })
         .collect()
 }
@@ -303,10 +327,10 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
 --- got err reason=unknown_command\n--- reply wdt err\n--- send up\n--- resend up\n--- reply up no_reply\n";
         let replies = send_replies(log, &words(&["wdt", "up", "help"]));
         let st: Vec<&str> = replies.iter().map(|r| r.status.as_str()).collect();
-        assert_eq!(st, ["err", "no_reply", "not sent"]);
+        assert_eq!(st, ["err", "no_reply", "not_sent"]);
         assert_eq!(
             send_problems(&replies),
-            ["send wdt: err unknown_command", "send up: no_reply", "send help: not sent"]
+            ["send wdt: err unknown_command", "send up: no_reply", "send help: not_sent"]
         );
         let mut b = FakeBadge::new(&badge_table());
         b.capture_output = log.as_bytes().to_vec();
@@ -332,10 +356,30 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
         let r = pick_reply("mem", &lines).unwrap();
         let tags: Vec<&str> = r.records.iter().map(|x| x.tag.as_str()).collect();
         assert_eq!(tags, ["mem", "pool", "memproc"]);
-        assert_eq!(pick_reply("ver", &["noise x=1", "ok"]), None, "an ok without its tagged line is not ver's");
+        assert_eq!(pick_reply("ver", &["noise x=1", "ok"]), None, "an ok without its head record is not ver's");
         assert_eq!(pick_reply("ver", &["ok", "ver kernel=a stage=b build=c", "ok"]).unwrap().records.len(), 1);
         let e = pick_reply("wdt", &["log a=b", "err reason=unknown_command"]).unwrap();
         assert_eq!(e.err.as_deref(), Some("unknown_command"));
+        // review-674 L1: exact keys in order, the head first and once, err only before any record
+        let strict = pick_reply(
+            "mem",
+            &[
+                "pool name=x total=1 used=1 peak=1", // before the head
+                "mem pools=1 procs=1",
+                "mem pools=9 procs=9",                          // a second head
+                "pool name=dma total=10 used=4 peak=5 extra=1", // a key too many
+                "pool total=10 name=dma used=4 peak=5",         // keys out of order
+                "pool name=dma total=10 used=4 peak=5",
+                "err reason=busy", // after a record: not this reply's end
+                "ok",
+            ],
+        )
+        .unwrap();
+        let got: Vec<String> =
+            strict.records.iter().map(|r| format!("{} {:?}", r.tag, r.get("pools").or(r.get("name")))).collect();
+        assert_eq!(got, ["mem Some(\"1\")", "pool Some(\"dma\")"]);
+        assert_eq!(pick_reply("ver", &["ver kernel=a stage=b", "ok"]), None, "a key short");
+        assert_eq!(pick_reply("frob", &["frob a=1", "ok"]), None, "no schema, no reply");
         // the log's own UART text is never read: only the helper's accepted lines
         let log = "--- send up\nup ms=999\nok\n--- got up ms=1234\n--- got ok\n--- reply up ok\n";
         let got = send_replies(log, &words(&["up"]));
