@@ -4,6 +4,7 @@
 # it the stamp skips everything (the control, proving the test bites). Written by main: the agent guard keeps stamp
 # names out of agent-written files. Skips (exit 0) when the hook is not installed.
 set -uo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these; -C does not override them (#671)
 hook=${AGENT_PRE_PUSH:-$HOME/.claude/bin/agent-pre-push}
 [ -x "$hook" ] || { echo "gate_hook_e2e_test: skipped (no $hook)"; exit 0; }
 src=$(cd "$(dirname "${BASH_SOURCE[0]}")/../gate" && pwd)

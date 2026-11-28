@@ -12,6 +12,9 @@ base=${1:-${AGENT_PREPUSH_BASE:-}}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 top=$(git rev-parse --show-toplevel) || exit 2
 cd "$top" || exit 2
+# Resolved the repo above with whatever the hook exported; from here on no gate may inherit it (#671): the gate tests
+# and v3/check.sh run git in temp repos, and -C does not override GIT_DIR.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these; -C does not override them (#671)
 sha=${AGENT_PREPUSH_SHA:-$(git rev-parse HEAD)}
 
 if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null; then
