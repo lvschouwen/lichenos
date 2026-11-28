@@ -95,6 +95,13 @@ class SelectTest(unittest.TestCase):
     def test_skill_scripts_are_infra_markdown_is_docs(self):
         self.assertEqual(gs.classify(".claude/skills/x/run.sh"), (["docs", "v3", "v2"], "infra"))
         self.assertEqual(gs.classify(".claude/skills/x/SKILL.md"), (["docs"], "docs"))
+        for p in (".claude/agents/x.json", ".claude/rules/x.sh", ".claude/docs/x.py"):
+            self.assertEqual(gs.classify(p), (["docs", "v3", "v2"], "infra"), p)
+        self.assertEqual(gs.classify(".claude/agents/x.md"), (["docs"], "docs"))
+
+    def test_git_error_keeps_every_gate(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(gs.available_gates(t, "deadbeef" * 5), ["docs", "v3", "v2"])  # not a repo: errors
 
     def test_infra_without_v3_or_v2_tree_selects_what_exists(self):
         with tempfile.TemporaryDirectory() as t:  # a main-like repo: no v3/, only the v2 entry point

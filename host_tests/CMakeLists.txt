@@ -2499,6 +2499,7 @@ add_test(NAME badge_console_ctrl_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/.
 add_test(NAME gate_select_test COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gate/test_select.py)
 add_test(NAME gate_prepush_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_prepush_test.sh)
 add_test(NAME gate_legacy_stamp_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_legacy_stamp_test.sh)
+add_test(NAME gate_hook_e2e_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_hook_e2e_test.sh)
 
 # Battery model (#11): V to percent, warn/off with dwell, MAX17048 decode, ADC divider
 add_executable(battery_model_test

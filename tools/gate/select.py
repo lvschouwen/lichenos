@@ -28,6 +28,9 @@ DOCS = ("docs/*", ".claude/agents/*", ".claude/rules/*", ".claude/docs/*", ".cla
         "orchestration/*.md", "orchestration/*/*.md", "*.md", "AUTHORS", "THANKS", "COPYING")
 
 
+CLAUDE_DOC_DIRS = (".claude/agents/", ".claude/rules/", ".claude/docs/", ".claude/skills/")
+
+
 def _match(path, pats):
     # fnmatch's * crosses slashes, which is what the directory globs above want
     return any(fnmatch.fnmatchcase(path, p) for p in pats)
@@ -36,8 +39,8 @@ def _match(path, pats):
 def classify(path):
     """Return (gates, reason) for one repo-relative path. infra and unknown list every gate; select() drops the
     ones whose tree is absent from the pushed sha."""
-    if path.startswith(".claude/skills/") and not path.endswith(".md"):
-        return ALL, "infra"  # skill scripts and assets run code; only the markdown is docs
+    if path.startswith(CLAUDE_DOC_DIRS) and not path.endswith(".md"):
+        return ALL, "infra"  # scripts and assets there run code or steer agents; only the markdown is docs
     for name, pats, gates in (("infra", INFRA, ALL), ("v3", V3, ["v3"]), ("v2", V2, ["v2"]), ("docs", DOCS, ["docs"])):
         if _match(path, pats):
             return gates, name
@@ -77,7 +80,9 @@ def available_gates(repo, sha):
     (main has no v3/, so an infra push there must not demand ./v3/check.sh)."""
     gates = ["docs"]
     for gate, entry in (("v3", "v3/check.sh"), ("v2", "firmware/build.sh")):
-        if _git(repo, "cat-file", "-e", f"{sha}:{entry}").returncode == 0:
+        # ls-tree: exit 0 with no output is a missing path; a git error says nothing, so the gate stays selected
+        r = _git(repo, "ls-tree", "--name-only", sha, "--", entry)
+        if r.returncode != 0 or r.stdout.strip():
             gates.append(gate)
     return gates
 
