@@ -86,7 +86,8 @@ fn existing(bench_path: &Path, i_hold_bench: bool) -> Result<(File, Option<Creat
     }
     let f = File::open(bench_path).map_err(|e| crate::error::io("bench.lock", e))?;
     try_flock(&f, "bench.lock")?;
-    if !ours {
+    if !ours || i_hold_bench {
+        // main says the file is its claim (it may have touched a stale one): never remove it
         return Ok((f, None));
     }
     eprintln!("lichen-bench: taking over a stale bench.lock ({})", text.trim());
@@ -194,6 +195,14 @@ pub mod tests {
             assert!(g.created_lock());
         }
         assert!(!d.join(BENCH_LOCK).exists());
+    }
+
+    #[test]
+    fn with_the_flag_a_stale_marked_lock_stays_mains() {
+        let d = tmpdir("stale-main");
+        std::fs::write(d.join(BENCH_LOCK), format!("{MARKER}4242\n")).unwrap();
+        drop(acquire(&d, true).unwrap());
+        assert!(d.join(BENCH_LOCK).exists());
     }
 
     #[test]

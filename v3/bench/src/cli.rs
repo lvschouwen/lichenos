@@ -282,6 +282,7 @@ fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
         write_file(p, r.log.as_bytes())?;
     }
     println!("\n{}", crate::logparse::render(&r.report, &r.problems));
+    print_perf(&r.log);
     Ok(if r.pass() { 0 } else { 1 })
 }
 
@@ -419,6 +420,14 @@ fn cmd_read_region(m: &ArgMatches, env: &Env) -> Result<i32> {
     Ok(0)
 }
 
+/// The PERF values a run printed, one line per metric (the ratchet is the `perf` subcommand's).
+fn print_perf(log: &str) {
+    for (metric, vals) in perf::parse_log(log).0 {
+        let kv: Vec<String> = vals.iter().map(|(k, v)| format!("{k}={}", perf::fmt(Some(*v)))).collect();
+        println!("PERF {metric} {}", kv.join(" "));
+    }
+}
+
 pub fn required(m: &ArgMatches) -> Vec<String> {
     let mut r = if m.get_flag("no-default-require") { Vec::new() } else { crate::logparse::default_required() };
     r.extend(m.get_many::<String>("require").into_iter().flatten().cloned());
@@ -454,6 +463,7 @@ fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
         write_file(p, r.log.as_bytes())?;
     }
     println!("\n{}", crate::logparse::render(&r.report, &r.problems));
+    print_perf(&r.log);
     if let (false, Some((img, slot))) = (r.pass(), recover) {
         let w = deploy::recover_image(&mut b.ssh, &b.port, &img, &slot)?;
         println!("recovered {slot} to the known-good image ({} bytes, sha256 {}); hard-reset", w.bytes, w.sha256);

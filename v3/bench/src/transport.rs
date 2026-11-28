@@ -11,19 +11,37 @@ pub struct Output {
     pub stdout: Vec<u8>,
 }
 
-/// Whether `line` carries a MAC address: six hex pairs joined by `:` or `-` (esptool prints the chip's on connect).
-fn has_mac(line: &[u8]) -> bool {
+/// Mask every MAC address (six hex pairs joined by `:` or `-`; esptool prints the chip's on connect) as
+/// `xx:xx:xx:xx:xx:xx`, in place: the line stays (a CHECK line keeps its verdict), the address never reaches the
+/// terminal, a saved log or a report.
+pub fn mask_mac(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
     let hex = |b: u8| b.is_ascii_hexdigit();
-    line.windows(17).any(|w| {
+    let mut i = 0;
+    while i + 17 <= out.len() {
+        let w = &out[i..i + 17];
         let sep = w[2];
-        (sep == b':' || sep == b'-')
-            && (0..6).all(|i| hex(w[3 * i]) && hex(w[3 * i + 1]) && (i == 5 || w[3 * i + 2] == sep))
-    })
+        let is_mac = (sep == b':' || sep == b'-')
+            && (0..6).all(|k| hex(w[3 * k]) && hex(w[3 * k + 1]) && (k == 5 || w[3 * k + 2] == sep));
+        if is_mac {
+            for k in 0..6 {
+                out[i + 3 * k] = b'x';
+                out[i + 3 * k + 1] = b'x';
+            }
+            i += 17;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
-/// Drop every line with a MAC address in it: it never reaches the terminal, a saved log or a report.
-pub fn without_mac(data: &[u8]) -> Vec<u8> {
-    data.split_inclusive(|&b| b == b'\n').filter(|l| !has_mac(l)).flatten().copied().collect()
+/// What of a command's output is masked: the badge's own text (esptool, the UART capture), never a file download.
+pub fn shown(cmd: &Remote, data: &[u8]) -> Vec<u8> {
+    match cmd {
+        Remote::Esptool(_) | Remote::Capture(_) => mask_mac(data),
+        _ => data.to_vec(),
+    }
 }
 
 impl Output {
@@ -82,7 +100,7 @@ impl Transport for Ssh {
                     // whole lines only, so the MAC filter sees each line complete
                     if let Some(end) = out.iter().rposition(|&b| b == b'\n').map(|i| i + 1).filter(|&e| e > shown) {
                         let mut o = std::io::stdout().lock();
-                        let _ = o.write_all(&without_mac(&out[shown..end]));
+                        let _ = o.write_all(&mask_mac(&out[shown..end]));
                         let _ = o.flush();
                         shown = end;
                     }
@@ -90,9 +108,9 @@ impl Transport for Ssh {
             }
         }
         if live && shown < out.len() {
-            let _ = std::io::stdout().lock().write_all(&without_mac(&out[shown..]));
+            let _ = std::io::stdout().lock().write_all(&mask_mac(&out[shown..]));
         }
-        let out = without_mac(&out);
+        let out = self::shown(cmd, &out);
         let status = child.wait().map_err(|e| io("ssh", e))?;
         // ssh's own failures are 255; a signal has no code
         match status.code() {
@@ -132,12 +150,23 @@ impl Transport for Ssh {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::esptool::{After, Invocation, Op};
+
     #[test]
-    fn mac_lines_are_dropped() {
-        let got = super::without_mac(
-            b"Chip type: ESP32-P4\nMAC: 00:11:22:aa:BB:55\nBASE MAC 0a-1b-2c-3d-4e-5f x\nCHECK hmac PASS 12:34\nlast",
-        );
-        assert_eq!(got, b"Chip type: ESP32-P4\nCHECK hmac PASS 12:34\nlast");
+    fn macs_are_masked_in_place_and_the_line_stays() {
+        let got = mask_mac(b"MAC: 00:11:22:aa:BB:55\nCHECK x FAIL peer 0a-1b-2c-3d-4e-5f\nCHECK hmac PASS 12:34\n");
+        assert_eq!(got, b"MAC: xx:xx:xx:xx:xx:xx\nCHECK x FAIL peer xx-xx-xx-xx-xx-xx\nCHECK hmac PASS 12:34\n");
+        let r = crate::logparse::parse(&String::from_utf8_lossy(&got));
+        assert_eq!(r.checks[0].verdict, "FAIL", "a masked line keeps its verdict");
+    }
+
+    #[test]
+    fn a_file_download_is_never_masked() {
+        let bin = b"\x0011:22:33:44:55:66\xff".to_vec();
+        assert_eq!(shown(&Remote::Get(RemoteFile::Table), &bin), bin);
+        let inv = Invocation::new("/dev/serial/by-id/usb-1a86_x", Op::ChipId, After::NoReset);
+        assert_ne!(shown(&Remote::Esptool(inv), &bin), bin);
     }
 }
 
@@ -202,11 +231,6 @@ pub mod fake {
         }
 
         fn esptool(&mut self, inv: &crate::esptool::Invocation) -> Output {
-            if let Some((n, chip)) = &self.chip_after_writes {
-                if self.writes >= *n {
-                    self.chip = chip.clone();
-                }
-            }
             let fail = |m: &str| Output { code: 2, stdout: m.as_bytes().to_vec() };
             if self.chip != "ESP32-P4" {
                 return fail("A fatal error occurred: This chip is not ESP32-P4. Wrong --chip argument?");
@@ -261,6 +285,12 @@ pub mod fake {
             let script = render(cmd).map_err(crate::error::BenchError::Refused)?;
             self.log.push(script);
             self.ops.push(cmd.clone());
+            if let Some((n, chip)) = &self.chip_after_writes {
+                if self.writes >= *n {
+                    self.chip = chip.clone();
+                }
+            }
+
             let paused = matches!(cmd, Remote::Esptool(_) | Remote::Capture(_));
             if paused && self.logger_stuck {
                 return Ok(Output { code: PAUSE_REFUSED, stdout: Vec::new() });

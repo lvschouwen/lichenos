@@ -139,14 +139,15 @@ pub fn write_region_inner(
 
 /// Read `len` bytes at `offset` (anywhere in the 16 MB flash).
 pub fn read_region(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -> Result<Vec<u8>> {
+    // an argument refusal touches nothing, so there is nothing to release
+    if len == 0 || offset as u64 + len as u64 > region::FLASH_SIZE as u64 {
+        return refused(format!("0x{offset:x}+0x{len:x} is not inside the 16 MB flash"));
+    }
     let r = read_region_inner(t, port, offset, len);
     released(t, port, r)
 }
 
 fn read_region_inner(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -> Result<Vec<u8>> {
-    if len == 0 || offset as u64 + len as u64 > region::FLASH_SIZE as u64 {
-        return refused(format!("0x{offset:x}+0x{len:x} is not inside the 16 MB flash"));
-    }
     require_p4(t, port)?;
     esptool(t, port, Op::ReadFlash { offset, len, file: RemoteFile::Readback }, After::HardReset, "read")?;
     let data = t.get(RemoteFile::Readback)?;
@@ -219,7 +220,14 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
         follow: o.follow,
     };
     let j = Judge { required: o.required.clone(), follow: o.follow, need_banner: true };
-    judge(t.run(&Remote::Capture(cap))?, &j, written)
+    let had_write = written.is_some();
+    match judge(t.run(&Remote::Capture(cap))?, &j, written) {
+        // the slot was written: a refusal now is no longer "nothing written"
+        Err(BenchError::Refused(m)) if had_write => {
+            bench(format!("the slot was written, then the capture was refused: {m}"))
+        }
+        r => r,
+    }
 }
 
 /// How a capture is judged.
@@ -378,6 +386,23 @@ mod tests {
         let e = write_region(&mut b, P, 0x20000, &[7; 64], false, After::HardReset).unwrap_err();
         assert_eq!(e.exit_code(), 3);
         assert!(!b.wrote());
+    }
+
+    #[test]
+    fn a_refusal_after_the_slot_write_is_a_bench_error() {
+        let mut b = badge();
+        b.chip_after_writes = Some((1, "ESP32-C6".into()));
+        let e = run(&mut b, P, &opts(Some((vec![0xE9; 64], "ota_0".into())))).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(b.wrote());
+    }
+
+    #[test]
+    fn a_bad_read_range_never_contacts_the_badge() {
+        let mut b = badge();
+        assert!(read_region(&mut b, P, 0xFFFFFF, 2).is_err());
+        assert!(read_region(&mut b, P, 0, 0).is_err());
+        assert!(b.ops.is_empty());
     }
 
     #[test]
