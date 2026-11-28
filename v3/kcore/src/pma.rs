@@ -5,7 +5,11 @@
 //! kernel adds explicit cacheable entries for L2MEM, flash and PSRAM, plus unlocked no-permission fences over the two unused
 //! holes inside the whitelist, at indices below the ROM's whitelist (entry 15,
 //! `0xc000001d` / `0x11ffffff` = NAPOT 0x4000_0000 + 256 MiB, RWX, cacheable) and leaves that one in place, so no
-//! address the kernel already uses changes attributes. Entries are never locked (L, bit 29, stays clear): the bench has
+//! address the kernel already uses changes attributes. One more entry covers the uncached PSRAM alias read-only and
+//! non-cacheable for M as well (#662): single-word stores through it corrupt data (#620), so a stray one traps instead.
+//! Both harts program the same table (`core1_entries`); none of it changes the cacheability of a window the L2 cache
+//! serves (`l2_sync_needed`), so programming it needs no L2 maintenance beyond the boot-time invalidate that
+//! `psram::up` does before the first PSRAM map. Entries are never locked (L, bit 29, stays clear): the bench has
 //! not yet shown whether a locked PMA fence traps or hangs.
 
 pub const EN: u32 = 1;
@@ -31,6 +35,9 @@ pub const FLASH_BASE: u32 = 0x4000_0000;
 pub const FLASH_LEN: u64 = 64 << 20;
 pub const PSRAM_BASE: u32 = 0x4800_0000;
 pub const PSRAM_LEN: u64 = 64 << 20;
+/// The non-cacheable alias of a cached window is the same bytes this far up (SOC_NON_CACHEABLE_OFFSET_*).
+pub const UNCACHED_OFFSET: u32 = 0x4000_0000;
+pub const PSRAM_NC_BASE: u32 = PSRAM_BASE + UNCACHED_OFFSET;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Entry {
@@ -50,9 +57,10 @@ pub const GAP2_TOP: u32 = 0x4FC0_0000;
 /// Valid, no permissions (a fence: access faults). Never locked.
 pub const FENCE: u32 = EN;
 
-/// The entries the kernel adds, as (index, entry): cacheable RWX for L2MEM, flash and PSRAM, then unlocked
-/// no-permission fences over the two unused holes (the second is a TOR pair: base holder, then top).
-pub const fn kernel_entries() -> [(usize, Entry); 6] {
+/// The entries the kernel adds, as (index, entry): cacheable RWX for L2MEM, flash and PSRAM, unlocked
+/// no-permission fences over the two unused holes (the second is a TOR pair: base holder, then top), and the
+/// uncached PSRAM alias read-only and non-cacheable (the one write path to PSRAM is the cached alias, or DMA).
+pub const fn kernel_entries() -> [(usize, Entry); 7] {
     [
         (0, napot(L2MEM_BASE, L2MEM_LEN, RWX)),
         (1, napot(FLASH_BASE, FLASH_LEN, RWX)),
@@ -60,7 +68,41 @@ pub const fn kernel_entries() -> [(usize, Entry); 6] {
         (3, napot(GAP1_BASE, GAP1_LEN, 0)),
         (4, Entry { cfg: FENCE, addr: GAP2_BASE >> 2 }),
         (5, Entry { cfg: TOR | FENCE, addr: GAP2_TOP >> 2 }),
+        (6, napot(PSRAM_NC_BASE, PSRAM_LEN, R | NONCACHEABLE)),
     ]
+}
+
+/// Core 1's table: the same as core 0's, so no address has different attributes depending on the hart. PMA CSRs are
+/// per hart; core 1 programs these itself before it touches flash or PSRAM (#619 L6, W2-A).
+pub const fn core1_entries() -> [(usize, Entry); 7] {
+    kernel_entries()
+}
+
+/// The windows the L2 cache serves (flash and PSRAM, cached aliases); L2MEM itself is behind L1 only.
+pub const L2_WINDOWS: [(u32, u64); 2] = [(FLASH_BASE, FLASH_LEN), (PSRAM_BASE, PSRAM_LEN)];
+/// The resolution the table checks below probe at: the PSRAM MMU page, smaller than any entry the kernel writes.
+pub const PROBE_STEP: u32 = 0x1_0000;
+
+/// Does going from table `before` to `after` change the cacheability of any address the L2 cache serves? Then lines
+/// cached under the old attributes would be stale, and the change needs a write-back and invalidate of that range.
+pub fn l2_sync_needed(before: &[Entry; ENTRIES], after: &[Entry; ENTRIES]) -> bool {
+    let cacheable = |t: &[Entry; ENTRIES], a: u32| lookup(t, a).map(|d| d.cacheable);
+    L2_WINDOWS.iter().any(|&(base, len)| {
+        (0..(len / PROBE_STEP as u64) as u32).any(|i| {
+            let a = base + i * PROBE_STEP;
+            cacheable(before, a) != cacheable(after, a)
+        })
+    })
+}
+
+/// The alias rule (#662): every physical range has at most one path M can write it through. PSRAM is reachable at
+/// `PSRAM_BASE` (cached) and `PSRAM_NC_BASE` (uncached); the uncached one must grant no W. No matching entry counts
+/// as writable (the hardware default is not a rule).
+pub fn alias_rule_ok(t: &[Entry; ENTRIES]) -> bool {
+    (0..(PSRAM_LEN / PROBE_STEP as u64) as u32).all(|i| {
+        let nc = PSRAM_NC_BASE + i * PROBE_STEP;
+        lookup(t, nc).is_some_and(|d| d.perm & W == 0 && !d.cacheable)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,8 +148,21 @@ pub fn rom_anchor_ok(t: &[Entry; ENTRIES]) -> bool {
 /// May the kernel program its entries? Its slots must be unlocked and OFF, and entry 15 must be the ROM's. Anything
 /// else (a bootloader left its locked table) means the kernel does not touch PMA and reports instead.
 pub fn programmable(t: &[Entry; ENTRIES]) -> bool {
-    rom_anchor_ok(t)
-        && kernel_entries().iter().all(|(i, _)| t[*i].cfg & (LOCK | EN) == 0 && t[*i].cfg >> MODE_SHIFT == 0)
+    programmable_with(t, &kernel_entries())
+}
+
+/// `programmable` for any entry list (core 1's table, W2-A).
+pub fn programmable_with(t: &[Entry; ENTRIES], entries: &[(usize, Entry)]) -> bool {
+    rom_anchor_ok(t) && entries.iter().all(|(i, _)| t[*i].cfg & (LOCK | EN) == 0 && t[*i].cfg >> MODE_SHIFT == 0)
+}
+
+/// `t` with `entries` written over it: what the hart's table is after programming.
+pub fn applied(t: &[Entry; ENTRIES], entries: &[(usize, Entry)]) -> [Entry; ENTRIES] {
+    let mut out = *t;
+    for &(i, e) in entries {
+        out[i] = e;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -223,5 +278,88 @@ mod tests {
         let mut t = rom_table();
         t[ROM_ENTRY] = Entry { cfg: LOCK | NAPOT | EN, addr: 0 };
         assert!(!rom_anchor_ok(&t));
+    }
+
+    fn programmed(entries: &[(usize, Entry)]) -> [Entry; ENTRIES] {
+        applied(&rom_table(), entries)
+    }
+
+    /// #662: the uncached PSRAM alias is read-only and non-cacheable for M; the cached alias stays RWX.
+    #[test]
+    fn uncached_psram_is_read_only_for_m() {
+        let t = programmed(&kernel_entries());
+        for a in [0x8800_0000u32, 0x8954_0000, 0x8BFF_FFFC] {
+            let d = lookup(&t, a).unwrap();
+            assert_eq!((d.perm, d.cacheable, d.locked), (R, false, false), "{a:#x}");
+        }
+        for a in [0x4800_0000u32, 0x4BFF_FFFC] {
+            assert_eq!(lookup(&t, a).map(|d| (d.perm, d.cacheable)), Some((RWX, true)), "{a:#x}");
+        }
+        // Next to it nothing changes: the flash alias below and the ROM/L2MEM aliases above keep the default.
+        for a in [0x87FF_FFFCu32, 0x8C00_0000, 0x8FF7_0000] {
+            assert_eq!(lookup(&t, a), None, "{a:#x}");
+        }
+    }
+
+    /// The alias rule holds only with the kernel's entries: the ROM table leaves the uncached alias at the hardware
+    /// default, which counts as writable.
+    #[test]
+    fn alias_rule_needs_the_uncached_entry() {
+        assert!(!alias_rule_ok(&rom_table()));
+        assert!(alias_rule_ok(&programmed(&kernel_entries())));
+        let without: [(usize, Entry); 6] = core::array::from_fn(|i| kernel_entries()[i]);
+        assert!(!alias_rule_ok(&programmed(&without)));
+        // A writable or cacheable uncached entry breaks it too.
+        for attrs in [R | W, R | X | W, R] {
+            let mut e = kernel_entries();
+            e[6].1 = napot(PSRAM_NC_BASE, PSRAM_LEN, attrs);
+            assert!(!alias_rule_ok(&programmed(&e)), "{attrs:#x}");
+        }
+        // Covering only half the alias leaves the upper half writable.
+        let mut e = kernel_entries();
+        e[6].1 = napot(PSRAM_NC_BASE, PSRAM_LEN / 2, R | NONCACHEABLE);
+        assert!(!alias_rule_ok(&programmed(&e)));
+    }
+
+    /// Both harts get one table, and it is programmable from the ROM state on either.
+    #[test]
+    fn core1_table_matches_core0_everywhere() {
+        let (t0, t1) = (programmed(&kernel_entries()), programmed(&core1_entries()));
+        assert!(programmable_with(&rom_table(), &core1_entries()));
+        for a in (0u32..=0xFFFF).map(|i| i << 16) {
+            assert_eq!(lookup(&t0, a), lookup(&t1, a), "{a:#x}");
+        }
+        assert!(alias_rule_ok(&t1));
+    }
+
+    /// #647 item 3: programming the table changes no cacheability L2 serves, so neither hart needs L2 maintenance for
+    /// it (core 1 programs its own while core 0 already has PSRAM live, W2-A). A change that does is detected.
+    #[test]
+    fn programming_needs_no_l2_sync_and_a_flip_is_detected() {
+        let rom = rom_table();
+        assert!(!l2_sync_needed(&rom, &programmed(&kernel_entries())));
+        assert!(!l2_sync_needed(&rom, &programmed(&core1_entries())));
+        let mut e = kernel_entries();
+        e[2].1 = napot(PSRAM_BASE, PSRAM_LEN, RWX | NONCACHEABLE);
+        assert!(l2_sync_needed(&rom, &programmed(&e)));
+        // One noncacheable 64 KB page at the end of the flash window is enough (entry 0: the lowest match wins).
+        let mut t = programmed(&kernel_entries());
+        t[7] = t[0];
+        t[0] = napot(0x43FF_0000, 0x1_0000, RWX | NONCACHEABLE);
+        assert!(l2_sync_needed(&rom, &t));
+        // Outside the L2 windows (the uncached alias itself) it is not an L2 matter.
+        let mut t = programmed(&kernel_entries());
+        t[7] = napot(0x8C00_0000, 0x1_0000, RWX | NONCACHEABLE);
+        assert!(!l2_sync_needed(&programmed(&kernel_entries()), &t));
+    }
+
+    #[test]
+    fn programmable_with_refuses_a_used_slot() {
+        let mut t = rom_table();
+        t[6] = napot(0x4FF0_0000, 0x1000, RWX);
+        assert!(!programmable(&t));
+        assert!(!programmable_with(&t, &core1_entries()));
+        let five: [(usize, Entry); 6] = core::array::from_fn(|i| kernel_entries()[i]);
+        assert!(programmable_with(&t, &five));
     }
 }

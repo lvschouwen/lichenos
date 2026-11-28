@@ -1,4 +1,6 @@
 """Host tests for check_image.py: synthetic ELF and esptool images."""
+import os
+import re
 import struct
 import unittest
 
@@ -119,12 +121,133 @@ class LoadLimitTests(unittest.TestCase):
         self.assertIn("153601", errs[0])
 
 
+def mapped_elf(segs=None, sections=None, syms=None, drop=()):
+    """A kernel-like ELF32: program headers `segs` (paddr, filesz, memsz), allocated sections (name, nobits, addr,
+    size), and a symbol table with the link script's __map_* symbols and edge markers (overridden by `syms`, minus
+    the names in `drop`)."""
+    size = 0x1000
+    segs = segs if segs is not None else [(0x4FF10000, size, size), (0x4FF40000, 0, 0x4800)]
+    sections = sections if sections is not None else [
+        (b".text", False, 0x4FF10000, size),
+        (b".bss", True, 0x4FF40000, 0x800),
+        (b".stack", True, 0x4FF40800, 0x4000),
+        (b".udata", True, 0x4FF70000, 0x1000),
+    ]
+    sym = {b"__map_" + k.encode(): v for k, v in ci.MAP.items()}
+    sym.update({b"_load_start": 0x4FF10000, b"_load_end": 0x4FF10000 + size, b"_noload_start": 0x4FF40000,
+                b"_noload_end": 0x4FF44800})
+    sym.update(syms or {})
+    for k in drop:
+        sym.pop(k)
+    d = bytearray(52 + 32 * len(segs))
+    d[:4] = b"\x7fELF"
+    d[4], d[5] = 1, 1
+    struct.pack_into("<I", d, 0x1C, 52)
+    struct.pack_into("<HH", d, 0x2A, 32, len(segs))
+    for i, (pa, fs, ms) in enumerate(segs):
+        struct.pack_into("<8I", d, 52 + 32 * i, 1, 0, pa, pa, fs, ms, 6, 4)
+    shstr, strtab, symtab = b"\0", b"\0", bytes(16)
+    for name, value in sym.items():
+        symtab += struct.pack("<IIIBBH", len(strtab), value, 0, 0, 0, 0xFFF1)
+        strtab += name + b"\0"
+    names = []
+    for n in [s[0] for s in sections] + [b".symtab", b".strtab", b".shstrtab"]:
+        names.append(len(shstr))
+        shstr += n + b"\0"
+    symoff = len(d)
+    d += symtab
+    stroff = len(d)
+    d += strtab
+    shstroff = len(d)
+    d += shstr
+    shoff = len(d)
+    n = len(sections)
+    struct.pack_into("<I", d, 0x20, shoff)
+    struct.pack_into("<HHH", d, 0x2E, 40, n + 4, n + 3)
+    d += bytes(40)
+    for i, (_name, nobits, addr, sz) in enumerate(sections):
+        d += struct.pack("<10I", names[i], 8 if nobits else 1, 2 | 4, addr, 0, sz, 0, 0, 4, 0)
+    d += struct.pack("<10I", names[n], 2, 0, 0, symoff, len(symtab), n + 2, 0, 4, 16)
+    d += struct.pack("<10I", names[n + 1], 3, 0, 0, stroff, len(strtab), 0, 0, 1, 0)
+    d += struct.pack("<10I", names[n + 2], 3, 0, 0, shstroff, len(shstr), 0, 0, 1, 0)
+    return bytes(d)
+
+
+class MapTests(unittest.TestCase):
+    """#662: the image keeps the memory map; each violating fixture fails."""
+
+    def test_clean(self):
+        self.assertEqual(ci.check_map_bytes(mapped_elf()), [])
+
+    def test_drifted_map_symbol(self):
+        errs = ci.check_map_bytes(mapped_elf(syms={b"__map_slots": 0x4FF68000}))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("__map_slots", errs[0])
+
+    def test_missing_map_symbol_fails_closed(self):
+        self.assertIn("missing", ci.check_map_bytes(mapped_elf(drop=[b"__map_rom"]))[0])
+        self.assertTrue(ci.check_map_bytes(mapped_elf(drop=[b"_noload_end"])))
+
+    def test_kernel_noload_into_the_slots(self):
+        secs = [(b".text", False, 0x4FF10000, 0x1000), (b".stack1", True, 0x4FF5F000, 0x2000)]
+        errs = ci.check_map_bytes(mapped_elf(sections=secs, syms={b"_noload_end": 0x4FF61000}))
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(any(".stack1" in e for e in errs))
+
+    def test_loaded_section_in_the_handoff_page(self):
+        errs = ci.check_map_bytes(mapped_elf(sections=[(b".data", False, 0x4FF0FC00, 0x80)]))
+        self.assertIn("outside load", errs[0])
+
+    def test_loaded_section_in_the_rom_reserve(self):
+        self.assertTrue(ci.check_map_bytes(mapped_elf(sections=[(b".rodata", False, 0x4FF3AB00, 0x200)])))
+
+    def test_udata_outside_the_slots(self):
+        self.assertTrue(ci.check_map_bytes(mapped_elf(sections=[(b".udata", True, 0x4FF50000, 0x1000)])))
+
+    def test_nobits_in_the_l2_cache(self):
+        self.assertTrue(ci.check_map_bytes(mapped_elf(sections=[(b".bss", True, 0x4FF80000, 0x10)])))
+
+    def test_overlapping_sections(self):
+        secs = [(b".text", False, 0x4FF10000, 0x1000), (b".rodata", False, 0x4FF10800, 0x100)]
+        self.assertTrue(any("overlap" in e for e in ci.check_map_bytes(mapped_elf(sections=secs))))
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def rust_consts(path):
+    """`pub const NAME: usize = 0x...;` lines of a Rust file, as {NAME: value}."""
+    with open(path) as f:
+        src = f.read()
+    return {m[1]: int(m[2].replace("_", ""), 16) for m in re.finditer(r"pub const (\w+): usize = (0x[0-9A-Fa-f_]+);", src)}
+
+
+class MapSourcesTests(unittest.TestCase):
+    """#662: MAP, platform/esp32p4/src/mem.rs and the link script's __map_* lines are one map."""
+
+    def test_mem_rs_matches(self):
+        c = rust_consts(os.path.join(HERE, "..", "platform", "esp32p4", "src", "mem.rs"))
+        want = {"L2MEM_BASE": "l2mem", "HANDOFF_BASE": "handoff", "LOAD_BASE": "load", "LOAD_LIMIT": "rom",
+                "NOLOAD_BASE": "noload", "KERNEL_NOLOAD_LIMIT": "slots", "NOLOAD_LIMIT": "l2cache",
+                "L2MEM_END": "l2mem_end"}
+        for name, key in want.items():
+            self.assertEqual(c[name], ci.MAP[key], name)
+
+    def test_link_script_matches(self):
+        with open(os.path.join(HERE, "..", "kernel", "link-esp32p4.ld")) as f:
+            src = f.read()
+        got = {m[1]: int(m[2], 16) for m in re.finditer(r"^__map_(\w+) = (0x[0-9A-Fa-f]+);", src, re.M)}
+        self.assertEqual(got, ci.MAP)
+        self.assertIn(f"ORIGIN = {ci.MAP['load']:#X}".replace("0X", "0x"), src)
+        self.assertIn(f"ORIGIN = {ci.MAP['noload']:#X}".replace("0X", "0x"), src)
+
+
 class CliTests(unittest.TestCase):
-    def run_main(self, tmp, *opts, size=0x1000):
-        import os
+    def run_main(self, tmp, *opts, size=0x1000, drop=()):
         e, b = os.path.join(tmp, "k.elf"), os.path.join(tmp, "k.bin")
         with open(e, "wb") as f:
-            f.write(elf([(0x4FF10000, size, size)]))
+            f.write(mapped_elf(segs=[(0x4FF10000, size, size)], sections=[(b".text", False, 0x4FF10000, size)],
+                               syms={b"_load_end": 0x4FF10000 + size}, drop=drop))
         with open(b, "wb") as f:
             f.write(binimg(0x4FF10000, [(0x4FF10000, size)]))
         return ci.main(["check_image.py", *opts, e, b])
@@ -136,6 +259,12 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.run_main(tmp, "--load-limit", "4096"), 0)
             self.assertEqual(self.run_main(tmp, "--load-limit", "4095"), 1)
             self.assertEqual(self.run_main(tmp, "--load-limit", "many"), 2)
+
+    def test_map_finding_fails_the_run(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            # A clean image except for one missing map symbol (a link script without the #662 map).
+            self.assertEqual(self.run_main(tmp, drop=[b"__map_handoff"]), 1)
 
 
 if __name__ == "__main__":

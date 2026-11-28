@@ -1,20 +1,95 @@
-//! The RAM-only memory map of the v3 bring-up image (#611), as used by `kernel/link-esp32p4.ld` and checked again on
-//! the finished image by `v3/tools/check_image.py`. Keep the three files in step.
+//! The memory map of the v3 kernel on the ESP32-P4 (#611, #658, #662), as used by `kernel/link-esp32p4.ld` and checked
+//! again on the finished image by `v3/tools/check_image.py` (whose test reads this file). Keep the three in step;
+//! `docs/v3-memory-map.md` is the table and names the assert behind each row.
 //!
-//! The ROM download mode (esptool load-ram) loads segments into L2MEM and jumps to the entry. The loaded image must
-//! end below `LOAD_LIMIT`; NOLOAD memory (bss, stacks, slots) starts at `NOLOAD_BASE` and
-//! stops at the L2 cache carve.
+//! L2MEM, low to high: free (nothing linked), the stage's handoff page, the loaded kernel (`LOAD_BASE..LOAD_LIMIT`),
+//! the ROM's data and stack, the kernel's NOLOAD memory (bss, stacks), the fixed L2MEM app slots (check image only,
+//! retired by #662b) and the L2 cache carve. The regions tile L2MEM without a gap or an overlap (asserted below).
 
 /// Start of L2MEM.
 pub const L2MEM_BASE: usize = 0x4FF0_0000;
+/// The stage's handoff page (trampoline, its stack, the BootInfo at `boot_core::bootinfo::ADDR_ESP32P4`): the kernel
+/// links nothing here, so the BootInfo survives until the kernel copies it.
+pub const HANDOFF_BASE: usize = 0x4FF0_F000;
 /// Where esptool's rev1 stub keeps its text; load-ram is known to leave it alone. The image loads from here.
 pub const LOAD_BASE: usize = 0x4FF1_0000;
 /// The loaded image must end below this: IDF's own bound for what the ROM loads (the ROM stack at 0x4FF3AFC0 is above it).
 /// Since #658 this covers the window where the ROM puts the v3 boot stage (0x4FF28ED0..0x4FF3ABD0): the stage stages the
-/// kernel at `NOLOAD_BASE` and a trampoline in the handoff page below `LOAD_BASE` copies it here (#615).
+/// kernel at `NOLOAD_BASE` and a trampoline in the handoff page copies it here (#615).
 pub const LOAD_LIMIT: usize = 0x4FF3_ABD0;
-/// NOLOAD memory starts here: nothing the ROM writes while loading reaches it.
+/// NOLOAD memory starts here: nothing the ROM writes while loading reaches it. `LOAD_LIMIT..NOLOAD_BASE` is the ROM's
+/// data and stack (rev < 3), never written.
 pub const NOLOAD_BASE: usize = 0x4FF4_0000;
+/// The kernel's own NOLOAD memory (bss, both harts' stacks) ends here; the L2MEM app slots follow.
+pub const KERNEL_NOLOAD_LIMIT: usize = 0x4FF6_0000;
+/// The fixed L2MEM app slots (`lichen_kcore::slots`): text at 0x4FF60000, data at 0x4FF70000 (the U data page).
+pub const SLOTS_BASE: usize = KERNEL_NOLOAD_LIMIT;
+pub const UDATA: usize = 0x4FF7_0000;
 /// NOLOAD memory ends here: the carve of the 256 KB cache that the P4 reset value implies (0x4FFC0000 - 256 KB).
 /// The kernel reads the real size at boot and CHECKs it.
 pub const NOLOAD_LIMIT: usize = 0x4FF8_0000;
+/// End of L2MEM (768 KB); `NOLOAD_LIMIT..L2MEM_END` is the L2 cache.
+pub const L2MEM_END: usize = 0x4FFC_0000;
+
+/// PSRAM cached alias (the only CPU write path) and its uncached alias (read-only for M by PMA entry 6, #662).
+pub const PSRAM_CACHED: usize = 0x4800_0000;
+pub const PSRAM_UNCACHED: usize = 0x8800_0000;
+/// The uncached alias of L2MEM: reads only (mailbox evidence), no PMA entry; U is kept out by PMP and APM.
+pub const L2MEM_UNCACHED: usize = 0x8FF0_0000;
+
+/// The L2MEM regions in address order, `(start, end, name)`; consecutive and covering `L2MEM_BASE..L2MEM_END`.
+pub const L2MEM_REGIONS: [(usize, usize, &str); 7] = [
+    (L2MEM_BASE, HANDOFF_BASE, "free"),
+    (HANDOFF_BASE, LOAD_BASE, "handoff"),
+    (LOAD_BASE, LOAD_LIMIT, "load"),
+    (LOAD_LIMIT, NOLOAD_BASE, "rom"),
+    (NOLOAD_BASE, KERNEL_NOLOAD_LIMIT, "noload"),
+    (SLOTS_BASE, NOLOAD_LIMIT, "slots"),
+    (NOLOAD_LIMIT, L2MEM_END, "l2cache"),
+];
+
+const fn tiles() -> bool {
+    let r = &L2MEM_REGIONS;
+    let mut i = 0;
+    while i < r.len() {
+        let prev_end = if i == 0 { L2MEM_BASE } else { r[i - 1].1 };
+        if r[i].0 != prev_end || r[i].0 >= r[i].1 {
+            return false;
+        }
+        i += 1;
+    }
+    r[r.len() - 1].1 == L2MEM_END
+}
+// The map is consistent with itself and with the boot stage, at no image cost (the kcore constants are asserted
+// against it in kernel/src/bringup_map.rs).
+const _: () = assert!(tiles(), "L2MEM regions must tile L2MEM in order");
+// The BootInfo (0x4FF0FC00) lies in the handoff page, which the kernel never links over.
+const _: () = assert!(
+    HANDOFF_BASE <= boot_core::bootinfo::ADDR_ESP32P4 as usize
+        && (boot_core::bootinfo::ADDR_ESP32P4 as usize) + boot_core::bootinfo::SIZE <= LOAD_BASE
+);
+const _: () = assert!(PSRAM_CACHED == crate::psram::map::CACHED_BASE);
+const _: () = assert!(PSRAM_UNCACHED == PSRAM_CACHED + crate::psram::map::UNCACHED_OFFSET);
+const _: () = assert!(L2MEM_UNCACHED == L2MEM_BASE + crate::mailbox::UNCACHED_OFFSET);
+
+/// The region `a` falls in, by name; None outside L2MEM.
+pub fn region_of(a: usize) -> Option<&'static str> {
+    L2MEM_REGIONS.iter().find(|r| a >= r.0 && a < r.1).map(|r| r.2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_tile_l2mem() {
+        assert!(tiles());
+        assert_eq!(region_of(0x4FF0_FC00), Some("handoff"));
+        assert_eq!(region_of(LOAD_LIMIT - 1), Some("load"));
+        assert_eq!(region_of(LOAD_LIMIT), Some("rom"));
+        assert_eq!(region_of(UDATA), Some("slots"));
+        assert_eq!(region_of(L2MEM_END - 1), Some("l2cache"));
+        assert_eq!(region_of(L2MEM_END), None);
+        assert_eq!(region_of(L2MEM_BASE - 1), None);
+    }
+}

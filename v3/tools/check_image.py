@@ -13,6 +13,10 @@ _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
 ELF: every PT_LOAD with file content lies in the load window [LOAD_BASE, LOAD_LIMIT); every PT_LOAD without file
 content (NOLOAD: bss, stacks) lies in [NOLOAD_BASE, NOLOAD_LIMIT); nothing is mapped anywhere else (no flash, no
 cache window). BIN (the esptool image the ROM loads): same window for every segment, and the entry is inside it.
+MAP (#662, same mode): the link script's __map_* symbols equal MAP below (and test_check_image.py holds MAP against
+platform/esp32p4/src/mem.rs and the link script's own lines); every allocated section lies in its region (loaded in
+`load`, NOLOAD in `noload`, only .udata in `slots`), no two overlap; the link markers sit at the region edges. A
+missing symbol is a finding.
 The numbers mirror platform/esp32p4/src/mem.rs and kernel/link-esp32p4.ld.
 Exit 0 = clean, 1 = findings (printed), 2 = unreadable input.
 """
@@ -26,6 +30,19 @@ NOLOAD_LIMIT = 0x4FF80000
 PT_LOAD = 1
 L2MEM_BASE = 0x4FF00000
 L2MEM_LIMIT = 0x4FFC0000
+# The L2MEM regions in address order (#662): name -> start; each ends where the next starts, the last at l2mem_end.
+MAP = {
+    "l2mem": 0x4FF00000,  # free: nothing linked
+    "handoff": 0x4FF0F000,  # the stage's handoff page (BootInfo)
+    "load": LOAD_BASE,
+    "rom": LOAD_LIMIT,  # ROM data and stack
+    "noload": NOLOAD_BASE,  # kernel bss and stacks
+    "slots": 0x4FF60000,  # fixed L2MEM app slots
+    "l2cache": NOLOAD_LIMIT,
+    "l2mem_end": L2MEM_LIMIT,
+}
+SHT_NOBITS = 8
+SHF_ALLOC = 2
 
 
 def check_elf_bytes(d: bytes) -> list[str]:
@@ -77,6 +94,69 @@ def check_ram_text_bytes(d: bytes) -> list[str]:
     if not (lo < hi and L2MEM_BASE <= lo and hi <= L2MEM_LIMIT):
         return [f".text.ram {lo:#x}..{hi:#x} is empty or not inside L2MEM {L2MEM_BASE:#x}..{L2MEM_LIMIT:#x}"]
     return []
+
+
+def elf_sections_and_symbols(d: bytes):
+    """[(name, type, flags, addr, size)] of every section, and {name: value} of the symbol table."""
+    if d[:4] != b"\x7fELF" or d[4] != 1 or d[5] != 1:
+        raise ValueError("not a little-endian ELF32")
+    shoff, = struct.unpack_from("<I", d, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x2E)
+    raw = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
+    names = raw[shstrndx][4] if 0 < shstrndx < shnum else None
+
+    def cstr(base, off):
+        return d[base + off:d.index(b"\0", base + off)]
+
+    secs, syms = [], {}
+    for sh_name, typ, flags, addr, off, size, link, *_ in raw:
+        secs.append((cstr(names, sh_name) if names is not None else b"", typ, flags, addr, size))
+        if typ == 2:  # SHT_SYMTAB
+            stroff = raw[link][4]
+            for i in range(size // 16):
+                st_name, st_value, *_ = struct.unpack_from("<IIIBBH", d, off + 16 * i)
+                syms[cstr(stroff, st_name)] = st_value
+    return secs, syms
+
+
+def region_bounds() -> dict:
+    keys = list(MAP)
+    return {k: (MAP[k], MAP[keys[i + 1]]) for i, k in enumerate(keys[:-1])}
+
+
+def check_map_bytes(d: bytes) -> list[str]:
+    """#662: the link script's map, every allocated section inside its region, the link markers at the edges."""
+    secs, syms = elf_sections_and_symbols(d)
+    errs = []
+    for k, v in MAP.items():
+        got = syms.get(b"__map_" + k.encode())
+        if got != v:
+            errs.append(f"map: __map_{k} is {'missing' if got is None else hex(got)}, want {v:#x}")
+    reg = region_bounds()
+    spans = []
+    for name, typ, flags, addr, size in secs:
+        if not flags & SHF_ALLOC or size == 0:
+            continue
+        want = "slots" if name == b".udata" else ("noload" if typ == SHT_NOBITS else "load")
+        lo, hi = reg[want]
+        if not (lo <= addr and addr + size <= hi):
+            errs.append(f"map: section {name.decode()} {addr:#x}..{addr + size:#x} outside {want} {lo:#x}..{hi:#x}")
+        spans.append((addr, addr + size, name.decode()))
+    spans.sort()
+    for (_a, a_end, a), (b_lo, _b, b) in zip(spans, spans[1:]):
+        if b_lo < a_end:
+            errs.append(f"map: sections {a} and {b} overlap")
+    edges = [
+        (b"_load_start", "==", MAP["load"]),
+        (b"_load_end", "<=", MAP["rom"]),
+        (b"_noload_start", "==", MAP["noload"]),
+        (b"_noload_end", "<=", MAP["slots"]),
+    ]
+    for sym, op, v in edges:
+        got = syms.get(sym)
+        if got is None or not (got == v if op == "==" else got <= v):
+            errs.append(f"map: {sym.decode()} is {got if got is None else hex(got)}, want {op} {v:#x}")
+    return errs
 
 
 def bin_load_bytes(d: bytes) -> int:
@@ -148,7 +228,8 @@ def main(argv: list[str]) -> int:
         with open(argv[2], "rb") as f:
             b = f.read()
         with open(argv[1], "rb") as f:
-            errs = check_elf_bytes(f.read()) + check_bin_bytes(b)
+            e = f.read()
+            errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b)
         if limit is not None:
             errs += check_load_limit(b, limit)
             load = bin_load_bytes(b)
@@ -159,7 +240,7 @@ def main(argv: list[str]) -> int:
         print(f"check_image: {e}")
     if not errs:
         extra = f", loads {load} of {limit} bytes" if limit is not None else ""
-        print(f"check_image: RAM-only, inside the limits{extra}")
+        print(f"check_image: RAM-only, inside the limits and the memory map{extra}")
     return 1 if errs else 0
 
 

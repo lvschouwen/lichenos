@@ -1,0 +1,64 @@
+# v3 memory map (ESP32-P4)
+
+Today's layout (#662a). The source of truth is `v3/kernel/link-esp32p4.ld` (the `__map_*` symbols), with the same
+numbers in `v3/platform/esp32p4/src/mem.rs` and the `MAP` table of `v3/tools/check_image.py`. Every row names what
+enforces it:
+
+- **ld:** a link-time `ASSERT` in the script.
+- **mem.rs:** a `const` assert in the platform crate, or in `kernel/src/bringup_map.rs`. Both cost no image bytes.
+- **check_image:** `check_image.py <elf> <bin>` on every esp32p4 image in the gate.
+- **row:** a CHECK row of the check image.
+- **host:** a host test.
+
+#662b moves app memory out of L2MEM and updates this file.
+
+## L2MEM (0x4FF00000-0x4FFC0000, 768 KB)
+
+| range | use | enforced by |
+|---|---|---|
+| 0x4FF00000-0x4FF0F000 | free: nothing linked | ld (region order), check_image (no section outside its region) |
+| 0x4FF0F000-0x4FF10000 | stage handoff page: trampoline, its stack, BootInfo at 0x4FF0FC00 | mem.rs (BootInfo inside the page), check_image |
+| 0x4FF10000-0x4FF3ABD0 | kernel LOAD: `.text` (`.text.boot`, then `.text.ram`), `.utext`, `.rodata`, `.data` | ld (`ORIGIN`/`LENGTH`, `_load_end`, `.text.ram` inside), check_image (sections, segments, bin), row `map.table` |
+| 0x4FF3ABD0-0x4FF40000 | ROM data and stack (rev < 3), never written | ld, check_image |
+| 0x4FF40000-0x4FF60000 | kernel NOLOAD: `.bss`, both harts' kernel, trap and fault stacks; the stage's staging copy at boot | ld (`_noload_start`, `_noload_end`), check_image, row `map.table` |
+| 0x4FF60000-0x4FF80000 | fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000 | ld (`_udata`), mem.rs (`slots` constants), check_image (only `.udata` here), row `map.table` |
+| 0x4FF80000-0x4FFC0000 | L2 cache (256 KB at reset) | ld (`NOLOAD` ends here), check_image, row `l2.fit` (live cache size) |
+
+All rows also rely on two more checks:
+
+- ld and mem.rs: the regions tile L2MEM in order.
+- check_image: no two allocated sections overlap.
+
+## PSRAM (32 MB chip, physical offsets)
+
+| offset | use | enforced by |
+|---|---|---|
+| 0x000000-0x400000 | exec arena (`palloc::EXEC_ARENA`) | host (palloc) |
+| 0x400000-0x540000 | unassigned; the `map.nc-store` row's scratch word is at 0x500000 | mem.rs (outside both arenas, below the hole) |
+| 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | host (`psram::map`, palloc) |
+| 0x5C0000-0x2000000 | data arena (`palloc::DATA_ARENA`) | host (palloc) |
+
+## Aliases and PMA
+
+| window | path | M | U | enforced by |
+|---|---|---|---|---|
+| 0x48000000 + 64 MB | PSRAM cached: the only CPU write path | RWX, cacheable (PMA 2) | tagged grants only (#664) | host (pma, palloc), row `map.table` |
+| 0x88000000 + 64 MB | PSRAM uncached | R only, non-cacheable (PMA 6): a store traps | never | host (`alias_rule_ok`), rows `map.table` and `map.nc-store` |
+| 0x4FF00000 + 1 MB | L2MEM cached | RWX, cacheable (PMA 0) | PMP views only | host |
+| 0x8FF00000 + 768 KB | L2MEM uncached | reads only by rule (mailbox evidence), no PMA entry | PMP and APM deny | rows `u.deny.uncached`, APM |
+| 0x40000000 + 64 MB | flash: not mapped at runtime (no XIP) | RWX (PMA 1), nothing mapped | never | — |
+
+The alias rule is that every physical range has at most one path M can write it through. PSRAM keeps it in hardware:
+`pma::alias_rule_ok` holds for the live table (row `map.table`), and a deliberate store through the uncached alias
+traps (row `map.nc-store`). For L2MEM it is a code rule only.
+
+## Per-hart PMA and L2 maintenance
+
+- **One table for both harts.** The PMA is per hart. Core 1 programs `pma::core1_entries()` itself (W2-A), which is
+  core 0's table. A host test checks that both give the same attributes at every 64 KB.
+- **No L2 maintenance for the table.** The table changes no cacheability inside the windows the L2 cache serves, so
+  programming it on either hart needs none (`pma::l2_sync_needed`, host). Core 1 can program it while core 0 already
+  has PSRAM live.
+- **The boot invalidate.** The L2 tags are undefined after a download-mode boot. `psram::up` invalidates all of L2
+  before the first PSRAM map, which comes after core 0's PMA is programmed, in both profiles.
+- **Remaps.** A remap writes back and invalidates the old pages, then invalidates the new ones (`psram::map::map_pages`).
