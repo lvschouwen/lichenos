@@ -223,6 +223,19 @@ class Recover(Base):
         self.assertIn("FLAG: checkpoint %s behind branch tip" % old, out)
         self.assertIn("FLAG: record older than branch tip", out)
 
+    def test_bare_slot_name_resolves_like_a_path(self):
+        wt = self.slot("wt-4", "feat/4-bare")
+        tip = self.commit("feat: x (#4)", "x.txt", cwd=wt)
+        with open(os.path.join(wt, "a.txt"), "a") as f:
+            f.write("edit\n")
+        self.lane(4, slot="wt-4", branch="feat/4-bare", checkpoint=tip, status="ready-for-review", next="n")
+        out = self.recover()
+        self.assertNotIn("missing", out)
+        self.assertIn("FLAG: slot dirty (1 files) but record says ready-for-review", out)
+        self.lane(4, slot="wt-99")
+        self.assertIn("FLAG: slot %s missing" % os.path.join(self.repo, ".claude", "worktrees", "wt-99"),
+                      self.recover())
+
     def test_missing_branch_and_foreign_checkpoint(self):
         self.lane_raw(5, "issue: 5\nbranch: feat/5-gone\ncheckpoint: deadbeef\nstatus: implementing\n"
                          "next: n\nupdated: 2026-11-28T10:00:00+00:00\n")

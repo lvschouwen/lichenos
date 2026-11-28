@@ -141,10 +141,18 @@ def load_dir(orch, sub, loader):
     return [(n[:-3], loader(o.read(os.path.join(d, n)))) for n in sorted(os.listdir(d)) if n.endswith(".md")]
 
 
-def reconcile_lane(repo, rec, by_branch, by_path):
+def resolve_slot(slot, main_path):
+    """A record may hold the bare slot name (wt-4) or the absolute path."""
+    if slot and not os.path.isabs(slot):
+        return os.path.join(main_path, ".claude", "worktrees", slot)
+    return slot
+
+
+def reconcile_lane(repo, rec, by_branch, by_path, main_path):
     """-> (flags, facts); facts feed the report and the next actions."""
     flags, facts = [], {"tip": "", "wip": []}
-    status, branch, slot = rec.get("status", "?"), rec.get("branch", ""), rec.get("slot", "")
+    status, branch = rec.get("status", "?"), rec.get("branch", "")
+    slot = resolve_slot(rec.get("slot", ""), main_path)
     if status == "merged":
         return flags, facts
     ref = "refs/heads/" + branch
@@ -186,13 +194,14 @@ def lane_action(issue, rec, wt):
 def report_lanes(repo, orch, infos, out, actions):
     by_branch = {w["branch"]: w for w in infos if not w.get("missing")}
     by_path = {w["path"]: w for w in infos}
+    main_path = next((w["path"] for w in infos if w["main"]), repo)
     out.append("== LANES ==")
     result = {}
     ls = load_dir(orch, "lanes", o.parse_lane)
     if not ls:
         out.append("(no lane records)")
     for issue, rec in ls:
-        flags, facts = reconcile_lane(repo, rec, by_branch, by_path)
+        flags, facts = reconcile_lane(repo, rec, by_branch, by_path, main_path)
         result[issue] = (rec, facts)
         status = rec.get("status", "?")
         out.append("#%s %s [%s] branch %s tip %s checkpoint %s" % (
