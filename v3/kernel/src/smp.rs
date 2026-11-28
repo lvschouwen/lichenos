@@ -493,8 +493,9 @@ impl ipi::Inbox for Link {
             self.sleep_on_bell(false);
             kprintln!("kernel: core 0's doorbell stays up after its clear: masked, core 0 polls on its tick");
         }
-        // Core 0 meters no idle time and counts no ticks here (`serve` owns its wfi): only the wakes are published.
-        IDLE[0].publish(&IdleStats { wakes: self.wakes, ..IdleStats::default() });
+        // Core 0 meters no idle time and counts no ticks here (`serve` owns its wfi): only the wakes are published, and
+        // of those only the words that changed (`Board::publish_wakes`; this runs between the wake and the reply's pop).
+        IDLE[0].publish_wakes(&self.wakes);
     }
 }
 

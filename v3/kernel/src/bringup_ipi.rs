@@ -7,8 +7,7 @@
 //!              Core 1's counters (`smp::IDLE`) must show the doorbell wakes, and its tick going on meanwhile
 //!              (its heartbeat in prod, `health`). The detail carries both cores' idle counters over the row.
 //!   PERF kernel.ipi_rtt  that round trip, both harts asleep, in mtime ticks (mtime runs at the CPU clock at 360 MHz).
-//!              Not in perf/targets.toml yet (every entry there needs a target; measure first): the report lists it as
-//!              ignored.
+//!              Its target is in perf/targets.toml (p95, from the bench, #659 perf).
 use crate::bringup::{begin, record};
 use crate::platform::{self, hw};
 use crate::smp::{self, Link, Msg, REPLY};

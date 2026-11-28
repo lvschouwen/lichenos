@@ -203,6 +203,21 @@ v2_source = "n/a, v2 has no cross-core mailbox; target set from the v3 measureme
 target = 15
 ratchet = false
 
+["kernel.ipi_rtt"]
+# Core 0 -> core 1 -> core 0 control round trip (OP_SNAP) with both harts asleep in wfi, woken by the cross-core
+# doorbells (#659 phase 2e, check-b ipi.wake), 360 MHz CPU / 120 MHz PSRAM. Measured on the bench, N=3 load-ram runs
+# each: 5107cc38 (E) p95 3.71-3.76, median 3.64-3.65; W3 integration 85e6fd1d p95 4.37-4.43, median 4.31-4.32 (core 0
+# published its idle board through a call and a copy on the wake path); with the board storing only changed words
+# p95 3.88-3.91, median 3.74. Without the doorbells a round waits for the 1 ms tick. The target keeps headroom over
+# the measurement; the stretch is about the E figure (p95 3.71-3.76).
+key = "p95_us"
+direction = "lower"
+v2 = "todo"
+v2_source = "n/a, v2 has no cross-core doorbell; target set from the v3 measurement"
+target = 5
+stretch = 3.75
+ratchet = false
+
 ["kernel.fault_containment"]
 key = "p95_ms"
 direction = "lower"

@@ -157,13 +157,25 @@ impl Board {
     pub const fn new() -> Self {
         Self { w: [const { AtomicU32::new(0) }; 7] }
     }
-    /// The owning hart, after each wake.
+    /// The owning hart, after each wake. Field by field, inlined, and only the words that changed are stored (a wake
+    /// changes one to three of the seven): the owner is their only writer, so its load reads back its own last store.
+    /// Core 0 publishes between its doorbell wake and the reply's pop (`Inbox::rung` in `recv`); there, the out-of-line
+    /// publish of all seven words through a copy cost kernel.ipi_rtt 0.66 us (3.65 -> 4.31 median), and this form
+    /// takes it back to 3.74 (bench, #659 perf; five unconditional inline stores measured 3.82).
+    #[inline(always)]
     pub fn publish(&self, s: &IdleStats) {
-        let w = &s.wakes;
-        let v = [s.idle_kcycles, w.tick, w.bell, w.other, w.held, w.masked as u32, s.ticks];
-        for (a, v) in self.w.iter().zip(v) {
-            a.store(v, Ordering::Relaxed);
-        }
+        put(&self.w[0], s.idle_kcycles);
+        self.publish_wakes(&s.wakes);
+        put(&self.w[6], s.ticks);
+    }
+    /// The owning hart, its wake counters only (a hart that meters no idle time or ticks: they stay 0).
+    #[inline(always)]
+    pub fn publish_wakes(&self, w: &Wakes) {
+        put(&self.w[1], w.tick);
+        put(&self.w[2], w.bell);
+        put(&self.w[3], w.other);
+        put(&self.w[4], w.held);
+        put(&self.w[5], w.masked as u32);
     }
     /// Any hart.
     pub fn read(&self) -> IdleStats {
@@ -173,6 +185,14 @@ impl Board {
             wakes: Wakes { tick: w(1), bell: w(2), other: w(3), held: w(4), run: 0, masked: w(5) != 0 },
             ticks: w(6),
         }
+    }
+}
+
+/// Store `v` unless the word holds it already (the owner's own word: no other hart writes it).
+#[inline(always)]
+fn put(a: &AtomicU32, v: u32) {
+    if a.load(Ordering::Relaxed) != v {
+        a.store(v, Ordering::Relaxed);
     }
 }
 
@@ -573,6 +593,24 @@ mod tests {
             assert_eq!(run(&s, flag_last), Some(Bad::LeftReport));
             assert_eq!(run(&s, recv), None);
         }
+    }
+
+    #[test]
+    fn a_board_publishes_a_partial_change_and_a_return_to_zero() {
+        // `publish` stores only the words that differ from the last publish: the others must read back unchanged,
+        // and a word going back to 0 (a wrapped counter, `masked` never does) is still stored.
+        let b = Board::new();
+        let s = IdleStats { idle_kcycles: 3, wakes: Wakes { bell: 1, ..Wakes::default() }, ticks: 2 };
+        b.publish(&s);
+        let t = IdleStats { wakes: Wakes { bell: 2, ..s.wakes }, ..s };
+        b.publish(&t);
+        assert_eq!(b.read(), t);
+        let u = IdleStats { idle_kcycles: 0, ..t };
+        b.publish(&u);
+        assert_eq!(b.read(), u);
+        // `publish_wakes` leaves the idle time and the ticks alone.
+        b.publish_wakes(&Wakes { bell: 9, masked: true, ..Wakes::default() });
+        assert_eq!(b.read(), IdleStats { wakes: Wakes { bell: 9, masked: true, ..Wakes::default() }, ..u });
     }
 
     #[test]
