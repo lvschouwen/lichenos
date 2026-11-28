@@ -1,8 +1,9 @@
 //! Kernel health (#659 phase 2, prod only): the RWDT fed from the healthy path, the crash record, the bounded reset
 //! and `bootstate::confirm_good`. The policy is `lichen_kcore::crash` (host-tested); this is the glue.
 //!
-//! - Heartbeats: each hart's tick bumps its counter (`beat`, from `platform::timer_rearm`): core 1's trap path and
-//!   idle loop, core 0's serve loop. A hart stuck with its tick dead stops beating.
+//! - Heartbeats: each rearm bumps the hart's counter (`beat`, from `platform::timer_rearm`): core 1's trap path and
+//!   idle loop on its tick only, so core 1 stuck with its tick dead stops beating; core 0's serve loop on every pass,
+//!   doorbell wakes included (#659 phase 2e), so core 0's beat says its serve loop runs (review-659-2e L3).
 //! - `ready` (core 0, after `kernel ready`): takes the RWDT over at `RWDT_MS` (the stage handed it over at 10 s) and
 //!   starts the watch. `poll` (core 0's serve loop) feeds only when both heartbeats advanced, confirms the boot after
 //!   `CONFIRM_MS` healthy, clears the crash count after `STABLE_MS`, and turns a heartbeat silent for `HANG_MS` into a

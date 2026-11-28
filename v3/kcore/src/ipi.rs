@@ -5,6 +5,8 @@
 //! - `Wakes`: what woke the hart (tick, doorbell, neither) and the fail-closed rule for a doorbell that will not
 //!   clear. A hart without a working doorbell still wakes on its 1 ms tick, so masking one costs latency, not a hang.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 /// The doorbell of the hart that runs the code: its line as this hart's CLIC sees it, and the register that drives it.
 pub trait Bell {
     /// The line is up (this hart's CLIC pending bit).
@@ -88,6 +90,53 @@ impl Wakes {
             return true;
         }
         false
+    }
+}
+
+/// One hart's idle counters as another hart reads them (`Board`). Every field wraps; readers compare differences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleStats {
+    /// Cycles in `wfi` with nothing to do, in units of 1024 (wraps after about 3.4 h at 360 MHz); 0 where the hart
+    /// does not meter its wait.
+    pub idle_kcycles: u32,
+    /// Its wakes by cause (`run` is not published and reads 0).
+    pub wakes: Wakes,
+    /// Its ticks taken while idle; 0 where the hart does not count them.
+    pub ticks: u32,
+}
+
+/// One hart's `IdleStats`, written by that hart and read by any: one word per counter (Relaxed), so a reader may see
+/// counters one wake apart, never a torn word. u32 words: the target has no 64-bit atomics.
+pub struct Board {
+    w: [AtomicU32; 7],
+}
+
+impl Board {
+    pub const fn new() -> Self {
+        Self { w: [const { AtomicU32::new(0) }; 7] }
+    }
+    /// The owning hart, after each wake.
+    pub fn publish(&self, s: &IdleStats) {
+        let w = &s.wakes;
+        let v = [s.idle_kcycles, w.tick, w.bell, w.other, w.held, w.masked as u32, s.ticks];
+        for (a, v) in self.w.iter().zip(v) {
+            a.store(v, Ordering::Relaxed);
+        }
+    }
+    /// Any hart.
+    pub fn read(&self) -> IdleStats {
+        let w = |i: usize| self.w[i].load(Ordering::Relaxed);
+        IdleStats {
+            idle_kcycles: w(0),
+            wakes: Wakes { tick: w(1), bell: w(2), other: w(3), held: w(4), run: 0, masked: w(5) != 0 },
+            ticks: w(6),
+        }
+    }
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -281,6 +330,20 @@ mod tests {
         let mut w = Wakes { tick: u32::MAX, bell: u32::MAX, ..Wakes::new() };
         w.note(true, Taken { bell: true, held: false });
         assert_eq!((w.tick, w.bell), (0, 0));
+    }
+
+    #[test]
+    fn a_board_reads_back_what_was_published() {
+        let b = Board::new();
+        assert_eq!(b.read(), IdleStats::default());
+        let s = IdleStats {
+            idle_kcycles: 7,
+            wakes: Wakes { tick: 1, bell: 2, other: 3, held: 4, run: 9, masked: true },
+            ticks: 5,
+        };
+        b.publish(&s);
+        // `run` is the owner's state, not published.
+        assert_eq!(b.read(), IdleStats { wakes: Wakes { run: 0, ..s.wakes }, ..s });
     }
 
     #[test]

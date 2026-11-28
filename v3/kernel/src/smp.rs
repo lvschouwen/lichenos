@@ -33,7 +33,7 @@ use crate::kprintln;
 use crate::mtrap;
 use crate::platform::{self, hw};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use lichen_kcore::ipi::{self, Probe, Taken, Wakes};
+use lichen_kcore::ipi::{self, Board, IdleStats, Probe, Taken, Wakes};
 use lichen_kcore::mailbox::{Consumer, Producer, Spsc};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -215,9 +215,10 @@ static C1_EXIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 /// stage runs (the loop waits inside `procs::stage` then), by its trap path (`forward`). Core 1 only.
 pub struct C1Ends {
     pub rx: Consumer<'static, Msg, QLEN>,
-    pub tx: Producer<'static, Msg, QLEN>,
+    /// Private: every push for core 0 goes through `send` or `ctl_reply`, which ring its doorbell.
+    tx: Producer<'static, Msg, QLEN>,
     pub ctl_rx: Consumer<'static, Msg, CTL_QLEN>,
-    pub ctl_tx: Producer<'static, Msg, CTL_QLEN>,
+    ctl_tx: Producer<'static, Msg, CTL_QLEN>,
 }
 impl C1Ends {
     /// Push a message for core 0 (forwarded calls, end reports, mailbox replies) and ring its doorbell.
@@ -248,6 +249,8 @@ pub unsafe fn c1() -> &'static mut C1Ends {
 /// Hart 1 is done for good with `code`; core 0 ends the run (see the console rule).
 pub fn post_exit(code: u32) {
     C1_EXIT.store(code.saturating_add(1), core::sync::atomic::Ordering::Release);
+    // Like a push: core 0's serve wakes now, not at its next tick (`ring` orders the store before the ring).
+    ring(0);
 }
 
 /// Set by core 0's `exit` in prod: core 1 stops its processes too (`prod::ProdSup::poll`), so nothing keeps running
@@ -394,17 +397,14 @@ impl Link {
             self.sleep_on_bell(false);
             kprintln!("kernel: core 0's doorbell stays up after its clear: masked, core 0 polls on its tick");
         }
+        // Core 0 meters no idle time and counts no ticks here (`serve` owns its wfi): only the wakes are published.
+        IDLE[0].publish(&IdleStats { wakes: self.wakes, ..IdleStats::default() });
         m
     }
     /// Core 0 sleeps on its doorbell, or stops (its line masked). Only with a probe that held.
     pub fn sleep_on_bell(&mut self, on: bool) {
         self.bell = on && doorbell(0) == Probe::Ok;
         hw::core1::doorbell_enable(self.bell);
-    }
-    /// Core 0's doorbell wakes (`try_recv`).
-    #[cfg_attr(any(not(feature = "check"), feature = "check-a"), allow(dead_code))]
-    pub fn wakes(&self) -> Wakes {
-        self.wakes
     }
     /// A fresh sequence number, never reused within a run.
     pub fn next_seq(&mut self) -> u32 {
@@ -550,33 +550,16 @@ fn probe_doorbell(hart: usize) {
 /// Core 1 sleeps on its doorbell in `sched::wait_ready` (its probe held, and it was not masked as stuck since).
 static C1_BELL: AtomicBool = AtomicBool::new(false);
 
-/// Core 1's idle counters for core 0 (#659 review L3/L6), published by `idle_woke` after every idle wake. Each word on
-/// its own (Relaxed): a reader gets counters that may be one wake apart, and compares differences (all wrap). Read
-/// by check-b's `ipi.wake` today; prod's console (#660) is its reader to come.
-#[cfg_attr(any(not(feature = "check"), feature = "check-a"), allow(dead_code))]
-pub struct IdleStats {
-    /// Core 1's cycles in `wfi` with nothing Ready, in units of 1024 (wraps after about 3.4 h at 360 MHz).
-    pub idle_kcycles: u32,
-    /// Its wakes out of that `wfi`, by cause (`lichen_kcore::ipi::Wakes`).
-    pub wakes: Wakes,
-    pub ticks: u32,
-}
-static C1_IDLE: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+/// Each hart's idle counters (#659 review L3/L6), the read-out API for any hart: `smp::IDLE[hart].read()`. Core 1
+/// publishes after every idle wake in `sched::wait_ready` (`idle_woke`): idle cycles, wakes by cause, idle ticks.
+/// Core 0 publishes its doorbell wakes from `Link::try_recv` (no idle time or ticks: `serve` owns its wfi).
+pub static IDLE: [Board; 2] = [Board::new(), Board::new()];
 
-/// Core 1's idle counters, from any hart.
-#[cfg_attr(any(not(feature = "check"), feature = "check-a"), allow(dead_code))]
-pub fn core1_idle() -> IdleStats {
-    let w = |i: usize| C1_IDLE[i].load(Ordering::Relaxed);
-    IdleStats {
-        idle_kcycles: w(0),
-        wakes: Wakes { tick: w(1), bell: w(2), other: w(3), held: w(4), run: 0, masked: w(5) != 0 },
-        ticks: w(6),
-    }
-}
-
-/// Core 1, `sched::wait_ready`: the `wfi`, with its doorbell able to end it.
+/// Core 1, `sched::wait_ready`: the `wfi`, with its doorbell able to end it. Core 1's doorbell only (review-659-2e
+/// L4): on another hart (a phase 2 process on core 0, `ProdSup::forwards`) it is a plain `wfi` on the tick, since
+/// core 0's doorbell belongs to its `Link`.
 pub fn idle_wfi() {
-    let bell = C1_BELL.load(Ordering::Relaxed);
+    let bell = hartid() == 1 && C1_BELL.load(Ordering::Relaxed);
     if bell {
         hw::core1::doorbell_enable(true);
     }
@@ -588,17 +571,18 @@ pub fn idle_wfi() {
 
 /// Core 1, `sched::wait_ready`, after a wake and before the supervisor reads the queues: clear the doorbell
 /// (`ipi::take`), count the wake (`tick`: the tick was pending), mask a stuck doorbell, publish the counters.
+/// Core 1 only, like `idle_wfi`: another hart neither clears core 1's doorbell nor publishes as core 1.
 pub fn idle_woke(k: &mut crate::sched::Kernel, tick: bool) {
+    if hartid() != 1 {
+        return;
+    }
     let t = if C1_BELL.load(Ordering::Relaxed) { ipi::take(&mut HwBell(1)) } else { Taken::default() };
     if k.wakes.note(tick, t) {
         // Fail closed: from here core 1 waits for its tick only (its line is already masked outside `idle_wfi`).
         C1_BELL.store(false, Ordering::Relaxed);
     }
-    let w = &k.wakes;
-    let v = [(k.idle_time.cycles() >> 10) as u32, w.tick, w.bell, w.other, w.held, w.masked as u32, k.ticks as u32];
-    for (a, v) in C1_IDLE.iter().zip(v) {
-        a.store(v, Ordering::Relaxed);
-    }
+    let s = IdleStats { idle_kcycles: (k.idle_time.cycles() >> 10) as u32, wakes: k.wakes, ticks: k.ticks as u32 };
+    IDLE[1].publish(&s);
 }
 
 /// Hart 1's Rust entry, from `_start1` (own stack; a check build: mtvec = trap_entry, mscratch = its trap stack top;

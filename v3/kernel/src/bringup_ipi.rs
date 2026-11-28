@@ -4,7 +4,7 @@
 //!   ipi.wake   core 0 sleeps in `wfi` on its own doorbell, its 1 ms tick as the backstop, as prod's `serve` does. Each
 //!              round sends OP_SNAP (core 0 rings core 1), core 1 wakes, answers and rings back, core 0 wakes. Without
 //!              the doorbells each round waits for core 1's next tick (0 to 1 ms); with them it must stay far under one.
-//!              Core 1's counters (`smp::core1_idle`) must show the doorbell wakes, and its tick going on meanwhile
+//!              Core 1's counters (`smp::IDLE`) must show the doorbell wakes, and its tick going on meanwhile
 //!              (its heartbeat in prod, `health`). The detail carries both cores' idle counters over the row.
 //!   PERF kernel.ipi_rtt  that round trip, both harts asleep, in mtime ticks (mtime runs at the CPU clock at 360 MHz).
 //!              Not in perf/targets.toml yet (every entry there needs a target; measure first): the report lists it as
@@ -37,8 +37,8 @@ pub fn run(t: &mut Tally, l: &mut Link) {
         return;
     }
     begin("ipi.wake");
-    let i1 = smp::core1_idle();
-    let w0 = l.wakes();
+    let i1 = smp::IDLE[1].read();
+    let w0 = smp::IDLE[0].read().wakes;
     platform::timer_init();
     l.sleep_on_bell(true);
     let mut c0 = C0Idle::default();
@@ -52,7 +52,7 @@ pub fn run(t: &mut Tally, l: &mut Link) {
     let ticks0 = hold(l, &mut c0);
     l.sleep_on_bell(false);
     platform::timer_stop();
-    let (c, w) = (smp::core1_idle(), l.wakes());
+    let (c, w) = (smp::IDLE[1].read(), smp::IDLE[0].read().wakes);
     let c1_bell = c.wakes.bell.wrapping_sub(i1.wakes.bell);
     let c1_ticks = c.ticks.wrapping_sub(ticks0);
     let c0_bell = w.bell.wrapping_sub(w0.bell);
@@ -159,7 +159,7 @@ fn sleep(c0: &mut C0Idle) {
 
 /// HOLD_MS with nothing sent, core 0 asleep as in `round`. Returns core 1's tick count before it.
 fn hold(l: &mut Link, c0: &mut C0Idle) -> u32 {
-    let before = smp::core1_idle().ticks;
+    let before = smp::IDLE[1].read().ticks;
     let deadline = hw::clint::mtime() + crate::timebase::us_to_ticks(HOLD_MS * 1000);
     while hw::clint::mtime() < deadline {
         while let Some(m) = l.try_recv() {

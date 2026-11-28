@@ -48,7 +48,9 @@ pub fn timer_init() {
 }
 /// The next deadline, one period from now. `set_cmp` reads back, so the level line has dropped before the mret.
 /// In prod each rearm is this hart's heartbeat (`health::beat`): every tick core 1 takes, in a trap or idle, and every
-/// pass of core 0's serve loop goes through here, so a hart whose tick stopped stops feeding the RWDT.
+/// pass of core 0's serve loop goes through here. Core 1 rearms only on a pending tick, so its beat stops with its
+/// tick. Core 0's serve rearms after every wake, and a doorbell wake (#659 phase 2e) is one: its beat shows that the
+/// serve loop runs, not that its tick does (review-659-2e L3; `health::poll` runs in that same loop on mtime).
 pub fn timer_rearm() {
     hw::clint::set_cmp(hw::clint::mtime() + tick());
     #[cfg(not(feature = "check"))]
