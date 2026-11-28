@@ -58,15 +58,13 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 21:00, v3 Foundation; owner away until ~22:00, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (state 21:00 has the final lane table and owner sequence). Live records: `~/.local/state/lichen-orch/`.
-- main ed8c4f2b (#675, #667, #677). v3 9c775641 (#666, W2 B and C, #665, #676, #677; benches PASS incl. health-bench panic/hang). Since #677 a dirty tree always runs the gate. After every push check `.git/config` core.bare, local user.*, `git reflog show main`.
-- v3 push: in the slot run `bash tools/gate/check.sh v3` first (it stamps; a long unstamped hook lost the SSH connection once), then `git -C <slot> push origin HEAD:v3`.
-- **W3 is STACKED on unmerged A. Never `push origin HEAD:v3` from wt-1, wt-5, wt-6, wt-7, wt-8 or wt-9.** A, D, F, G review-ok; E ok-after M1 (607d96c0 delta in review). Benched: A, E, F (at 22115ce2); D only console at dfd8116e; G host-only. wt-6 = local integration branch chore/642-w3-integration (impl-659-2e). SHAs in the #642 21:00 table: A c8dab55c (wt-7), D 34418572 (wt-1), E 607d96c0 (wt-8), F 308c4fe7 (wt-9), G b540413e (wt-5, on D).
-  - A is HELD for the owner serve.rs hook (needs-lucas, #659; placement note there). Never make the hook for an agent.
-  - Owner sequence: hook in wt-7, a prod --follow run shows the reap, regen the prod fixture, merge A; then rebase, gate, bench and merge D, F, E, G one at a time.
-- Health-bench modes: `LICHEN_HEALTH_BENCH=<panic|hang|wdt|budget> ./build.sh esp32p4 health-bench` in a slot's v3/. Check images: profile `check` builds check-a and check-b.
-- Bench (RAM only): `tools/v3-load-ram.sh <slot>/v3/target/lichen/esp32p4/kernel-check-{a,b}.bin --timeout 60`; prod `kernel.bin --follow --timeout 60`; judge with `<slot>/tools/v3_bench_report.py [--prod]`. Console: build `<v3 slot>/v3/bench` (`cargo build -q --release --target x86_64-unknown-linux-gnu --manifest-path <slot>/v3/bench/Cargo.toml`), then `lichen-bench load-ram "$(cat ~/.config/why2025-badge/port)" <img> --follow --timeout 60 --send <cmd>...`.
+## Live (2026-11-28 23:45, owner back; autonomous run per the owner's 23:00 brief on #642: W3 merge, IPI perf, #675/#677 retro, W4)
+- Start with `orchestration/tools/recover.sh`, then the latest comments on #659, #660, #642. Live records: `~/.local/state/lichen-orch/`.
+- v3 pushes: main gates and benches, the OWNER runs `! git -C <slot> push origin HEAD:v3` (the classifier refuses main's push). Lane by lane, in the order A, D, F, E, G.
+- A c6960ab8 (wt-7, hook + fixture + L1) and D d1175a7a (wt-1, on A): review ok, gate stamped, badge benched (#659 and #660 comments). Pushing wt-1 lands both.
+- Next: F (wt-9, 308c4fe7), then E (wt-8, 3ce4a406, with L6 and the model test; carry cce8a568 M1 after D), then G (wt-5, b540413e). Each one is rebased onto the pushed v3, then gated and benched.
+- Running: perf-659-2e (wt-10, the ipi_rtt bisect, RAM bench via v3-load-ram.sh), impl-666 (wt-11, #678 #680 #679 gate fixes, main + v3), fix-615 (wt-12, #681 crash-loop policy).
+- W4 plan (plan-v3-next): K1 #682, K2 (#676 L3), P1 fault_containment PERF, T1 soak tooling, S1 #681; then the #616 cutover (owner: /storage is dropped, full erase ok).
 - Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line).
 - v3 slots are released by hand: detach at origin/v3, rm the claim file (no branch deletion in this block). `agent-wt reset --force` is refused: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`. Free for reuse: wt-6 (677 merged), wt-10 (671), wt-4 (667, main tree).
 - Kept: branches `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`, stray `side` (owner decides).
