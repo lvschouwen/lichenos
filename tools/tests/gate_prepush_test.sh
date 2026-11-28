@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# tools/gate/prepush.sh in temp repos with fake gate commands (#666): which gates run for a range, the stamp skip,
+# the wip guard, a failing gate, a missing or zero base. Standalone: bash tools/tests/gate_prepush_test.sh
+set -uo pipefail
+src=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+root=$(mktemp -d)
+trap 'cd /; find "$root" -delete' EXIT
+touch "$root/.gate-test-root" # check.sh honours the fake gates only under a marked temp root
+export GATE_TEST_ROOT=$root
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1" >&2; fails=$((fails + 1)); }
+
+# new_repo <name>: a repo under $root with the gate scripts and one base commit; sets base and leaves the shell
+# inside it. Never call it in $(...): the cd would be lost and later git commands would hit the real checkout.
+new_repo() {
+  local d=$root/$1
+  mkdir -p "$d/tools/gate" && cd "$d" || exit 1
+  git init -q -b main . || exit 1
+  [ "$(git rev-parse --show-toplevel)" = "$d" ] || exit 1
+  git config user.email t@example.invalid && git config user.name t
+  echo ran.log >> .git/info/exclude
+  cp "$src"/tools/gate/{select.py,check.sh,prepush.sh} tools/gate/
+  echo x > README.md && git add -A && git commit -q -m base || exit 1
+  base=$(git rev-parse HEAD)
+}
+commit() { # commit <msg> <path>...
+  local m=$1; shift
+  for p in "$@"; do mkdir -p "$(dirname "$p")"; echo "$RANDOM" > "$p"; done
+  git add -A && git commit -q -m "$m"
+}
+# run <base> [env...]: sets out and rc; the fake gates append their name to ran.log (excluded from the tree check)
+run() {
+  local base=$1; shift
+  : > ran.log
+  out=$(env GATE_CMD_V2='echo v2 >> ran.log' GATE_CMD_V3='echo v3 >> ran.log' "$@" \
+    AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1)
+  rc=$?
+}
+ran() { tr '\n' ' ' < ran.log; }
+expect() { # expect <label> <rc> <ran>
+  if [ "$rc" = "$2" ] && [ "$(ran)" = "$3" ]; then ok "$1"; else bad "$1: rc=$rc ran='$(ran)' want rc=$2 ran='$3'"; echo "$out" >&2; fi
+}
+
+new_repo docs
+commit docs "docs/a.md"
+run "$base"; expect "docs only runs no v2/v3 gate" 0 ""
+grep -q "selects: docs$" <<<"$out" && ok "docs only selects docs" || bad "docs only selects docs: $out"
+run "$base"; grep -q "docs: green stamp" <<<"$out" && ok "docs stamp skips the rerun" || bad "docs stamp: $out"
+commit leak "docs/b.md"; echo "gateway 10.1.2.3" >> docs/b.md; git commit -qam leak
+run "$base"; expect "private IPv4 in an added doc line refuses" 1 ""
+new_repo docs2
+commit ws "docs/c.md"; echo "trailing  " >> docs/c.md; git commit -qam ws2
+run "$base"; expect "git diff --check whitespace refuses" 1 ""
+
+new_repo v3only
+commit v3 "v3/boot/a.rs"
+run "$base"; expect "v3 only runs v3" 0 "v3 "
+run "$base"; expect "v3 stamp skips the second run" 0 ""
+grep -q "v3: green stamp" <<<"$out" && ok "skip says why" || bad "skip says why: $out"
+
+new_repo v2only
+commit v2 "firmware/a.c"
+run "$base"; expect "v2 only runs v2" 0 "v2 "
+run "$base"; expect "v2 stamp skips" 0 ""
+
+new_repo mixed
+commit m "firmware/a.c" "v3/a.rs" "docs/a.md"
+run "$base"; expect "mixed runs v3 then v2" 0 "v3 v2 "
+
+new_repo infra
+commit i "tools/x.sh"
+run "$base"; expect "infra runs every gate" 0 "v3 v2 "
+new_repo unknown
+commit u "weird.dat"
+run "$base"; expect "unknown top-level file runs every gate" 0 "v3 v2 "
+
+new_repo revert
+commit add "firmware/a.c"; git rm -q firmware/a.c; git commit -qm rm
+commit d "docs/a.md"
+run "$base"; expect "a reverted v2 path still runs v2" 0 "v2 "
+
+new_repo fail
+commit f "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; exit 3'; expect "a failing gate refuses" 1 "v2 "
+run "$base"; expect "a failed gate left no stamp, the rerun runs it" 0 "v2 "
+
+new_repo wip
+commit "wip(tools): checkpoint (#1)" "docs/a.md"
+commit "docs: real" "docs/b.md"
+run "$base"; expect "a wip subject refuses" 1 ""
+grep -q "wip(tools)" <<<"$out" && ok "wip message names the commit" || bad "wip message: $out"
+
+new_repo nobase
+commit n "docs/a.md"
+run ""; expect "no base selects all gates and the docs gate fails closed" 1 ""
+grep -q "selects: docs v3 v2" <<<"$out" && ok "no base selects all" || bad "no base selects all: $out"
+run "0000000000000000000000000000000000000000"; expect "zero base fails closed" 1 ""
+run "ffffffffffffffffffffffffffffffffffffffff"; expect "an unknown base fails closed" 1 ""
+
+new_repo v3missing
+commit v "v3/a.rs"
+# no GATE_TEST_ROOT here: with it the fake-gate path would skip the missing-script check
+out=$(env -u GATE_TEST_ROOT AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
+[ "$rc" != 0 ] && grep -q "v3/check.sh is missing" <<<"$out" && ok "v3 without v3/check.sh fails closed" || bad "v3 missing: rc=$rc $out"
+
+new_repo override
+commit o "firmware/a.c"
+: > ran.log
+out=$(GATE_TEST_ROOT=/nonexistent GATE_CMD_V2='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
+[ "$rc" != 0 ] && [ ! -s ran.log ] && ok "override ignored outside GATE_TEST_ROOT" || bad "override honoured outside root: rc=$rc $out"
+
+[ "$fails" = 0 ] && echo "gate_prepush_test: all passed" || { echo "gate_prepush_test: $fails failed" >&2; exit 1; }
