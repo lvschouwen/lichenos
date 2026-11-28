@@ -302,6 +302,10 @@ fn count_rwdt_reset(last: Option<Record>) {
     if f.after_crash(r.count) == Action::Halt {
         hw::rwdt::off();
         kprintln!("kernel: {} resets in a row: halted, RWDT off ({HALT_HINT})", r.count);
+        kprintln!("kernel: core 0 parked");
+        crate::platform::flush();
+        // Core 1 stops too, as after a crash halt (review-659-2d L7): its apps' forwarded calls would block for good.
+        crate::smp::post_stop();
         crate::platform::park();
     }
 }
