@@ -21,6 +21,8 @@ pub(super) fn serve(l: &mut Link) -> ! {
             }
         }
         crate::services::poll(l);
+        // After the try_recv loop: once E's doorbell clear runs there, no control-reply wake is lost (review-659-2e).
+        super::procmgr::poll(l);
         crate::health::poll();
         platform::console_pump();
         crate::diag::poll();
@@ -38,4 +40,5 @@ fn report_end(m: Msg) {
     let name = APPS.get(i).map_or("?", |a| a.0);
     crate::services::close_lines();
     kprintln!("kernel: {}", EndLine { name, end, ticks });
+    super::procmgr::ended(i, end);
 }

@@ -53,15 +53,11 @@ pub(super) fn load_apps() -> usize {
     APPS.len()
 }
 
-// Called from prod/serve.rs once its two-line hook lands (#659 W2 A, pending the owner: the edit was refused here).
-#[allow(dead_code)]
 /// Core 0, from `serve`: core 1 reported process `i`'s end (already printed). Its place goes to the reaper.
 pub(super) fn ended(i: usize, end: End) {
     reaper::ended(i, end);
 }
 
-// Called from prod/serve.rs once its two-line hook lands (#659 W2 A, pending the owner: the edit was refused here).
-#[allow(dead_code)]
 /// Core 0, every round of `serve`: the control replies, then the reaps that can go through now.
 pub(super) fn poll(l: &mut Link) {
     while let Some(m) = l.ctl_recv() {
