@@ -58,14 +58,13 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 20:30, v3 Foundation; owner away until ~22:00, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (state 20:30 has the lane table, plan ~17:00). Live records: `~/.local/state/lichen-orch/`.
-- main f5c31d9a (#675, #667, #677). v3 9c775641 (#666, W2 B and C, #665, #676, #677; benches PASS incl. health-bench panic/hang). Since #677 a dirty tree always runs the gate. After every push check `.git/config` core.bare, local user.*, `git reflog show main`.
+## Live (2026-11-28 21:00, v3 Foundation; owner away until ~22:00, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (state 21:00 has the final lane table and owner sequence). Live records: `~/.local/state/lichen-orch/`.
+- main ed8c4f2b (#675, #667, #677). v3 9c775641 (#666, W2 B and C, #665, #676, #677; benches PASS incl. health-bench panic/hang). Since #677 a dirty tree always runs the gate. After every push check `.git/config` core.bare, local user.*, `git reflog show main`.
 - v3 push: in the slot run `bash tools/gate/check.sh v3` first (it stamps; a long unstamped hook lost the SSH connection once), then `git -C <slot> push origin HEAD:v3`.
-- **W3 is STACKED on unmerged A (c8dab55c). Never `push origin HEAD:v3` from wt-1, wt-7, wt-8 or wt-9.**
-  - A #659-2c: wt-7 c8dab55c, review-ok, HELD for the owner serve.rs hook (needs-lucas, #659). Never make the hook for an agent.
-  - Owner sequence: hook in wt-7, a prod --follow run shows the reap, regen the prod fixture, merge A; then rebase, bench and merge W3 one at a time.
-  - D #660-c impl-660c wt-1 dfd8116e (review ok); E #659-2e impl-659-2e wt-8 (implementing; lane record `659-2e`); F #662b wt-9 308c4fe7 (review ok). G #661-b impl-661b wt-5 on D dfd8116e (+ review-659-2c L3). D review ok; impl-660c fixing L1 L2 L4.
+- **W3 is STACKED on unmerged A. Never `push origin HEAD:v3` from wt-1, wt-5, wt-7, wt-8 or wt-9.** All lanes are review-ok and benched; SHAs in the #642 21:00 table: A c8dab55c (wt-7), D 34418572 (wt-1), E 607d96c0 (wt-8), F 308c4fe7 (wt-9), G b540413e (wt-5, on D).
+  - A is HELD for the owner serve.rs hook (needs-lucas, #659; placement note there). Never make the hook for an agent.
+  - Owner sequence: hook in wt-7, a prod --follow run shows the reap, regen the prod fixture, merge A; then rebase, gate, bench and merge D, F, E, G one at a time.
 - Health-bench modes: `LICHEN_HEALTH_BENCH=<panic|hang|wdt|budget> ./build.sh esp32p4 health-bench` in a slot's v3/. Check images: profile `check` builds check-a and check-b.
 - Bench (RAM only): `tools/v3-load-ram.sh <slot>/v3/target/lichen/esp32p4/kernel-check-{a,b}.bin --timeout 60`; prod `kernel.bin --follow --timeout 60`; judge with `<slot>/tools/v3_bench_report.py [--prod]`. Console: build `<v3 slot>/v3/bench` (`cargo build -q --release --target x86_64-unknown-linux-gnu --manifest-path <slot>/v3/bench/Cargo.toml`), then `lichen-bench load-ram "$(cat ~/.config/why2025-badge/port)" <img> --follow --timeout 60 --send <cmd>...`.
 - Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line).
