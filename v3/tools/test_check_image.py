@@ -242,6 +242,19 @@ class MapSourcesTests(unittest.TestCase):
         self.assertIn(f"ORIGIN = {ci.MAP['noload']:#X}".replace("0X", "0x"), src)
 
 
+    def test_boot_stage_matches(self):
+        """The stage (its own workspace) names the handoff page, the load window and the ROM reserve by literal."""
+        with open(os.path.join(HERE, "..", "boot", "boot-esp32p4", "src", "hw.rs")) as f:
+            src = f.read()
+        got = {m[1]: (int(m[2].replace("_", ""), 16), int(m[3].replace("_", ""), 16))
+               for m in re.finditer(r"pub const (\w+): Range = Range::new\((0x[0-9A-Fa-f_]+), (0x[0-9A-Fa-f_]+)\);", src)}
+        self.assertEqual(got["HANDOFF"], (ci.MAP["handoff"], ci.MAP["load"]))
+        self.assertEqual(got["WINDOW"], (ci.MAP["load"], ci.MAP["rom"]))
+        self.assertEqual(got["ROM_RESERVED"], (ci.MAP["rom"], ci.MAP["noload"]))
+        self.assertIn("Range::new(0x4FF4_0000, 0x4FF4_0000 + (WINDOW.end - WINDOW.start))", src)
+        self.assertEqual(ci.MAP["noload"], 0x4FF40000)
+
+
 class CliTests(unittest.TestCase):
     def run_main(self, tmp, *opts, size=0x1000, drop=()):
         e, b = os.path.join(tmp, "k.elf"), os.path.join(tmp, "k.bin")

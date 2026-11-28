@@ -50,6 +50,9 @@ SECTIONS {
   ASSERT(ORIGIN(LOAD) == __map_load && ORIGIN(LOAD) + LENGTH(LOAD) == __map_rom, "LOAD must be the load region (#662)")
   ASSERT(ORIGIN(NOLOAD) == __map_noload && ORIGIN(NOLOAD) + LENGTH(NOLOAD) == __map_l2cache,
          "NOLOAD must run from the kernel NOLOAD region to the L2 cache carve (#662)")
+  /* The stage stages the whole load region at __map_noload (boot-esp32p4 hw.rs STAGING), over NOLOAD and the slots:
+     the copy must stay below the cache carve. */
+  ASSERT(__map_noload + (__map_rom - __map_load) <= __map_l2cache, "the boot staging copy runs into the L2 cache (#662)")
   /* Each output range inside its region. */
   ASSERT(_load_start == __map_load && _load_end <= __map_rom, "loaded image runs into the ROM stack area (#658)")
   ASSERT(_ram_text_start >= _load_start && _ram_text_end <= _load_end, ".text.ram must be in the loaded image (#662)")
