@@ -58,19 +58,17 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 17:35, v3 Foundation; owner away ~4 h from 17:35, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (state 17:25, plan ~17:00, table 16:15). Live records: `~/.local/state/lichen-orch/`.
-- #671 and #672 closed (main d48fb10d): the push restriction is lifted. Still check after every push: `.git/config` core.bare, local user.*, `git reflog show main`.
-- v3 tip 0a762605 (W1 merged; #674 load-ram --send merged). Push v3 from the slot (`git -C <slot> push origin HEAD:v3`), because the main checkout's hook refuses a non-HEAD commit. Run `./v3/check.sh` in the slot first.
-- Next for main:
-  - #666 v3 gates (wt-9, review-671 ok): rebase, `./v3/check.sh`, push to v3. It is the first v3 tree with tools/gate, so check the config afterwards.
-  - #667 (wt-4 35292827): rebase on main, agent-check, push.
-- W2 merge order A, B, C:
-  - A #659-2c: impl-659-2c, wt-7. The serve.rs hook is needs-lucas, because the classifier refused the edit (#659 comment). Never make it for the agent.
-  - B #659-2d: impl-659-2d, wt-5, at eb11dfc1, in review-659-2d (Opus).
-  - C #660-b: impl-660b, wt-6, ready. Its rebase notes are in lane 660.
+## Live (2026-11-28 18:25, v3 Foundation; owner away until ~22:00, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (state 18:25, plan ~17:00). Live records: `~/.local/state/lichen-orch/`.
+- main 9176b725 (#675, #667 merged). v3 0a725ef3 (#666 gates, W2 B merged). After every push check `.git/config` core.bare, local user.*, `git reflog show main`.
+- v3 push: in the slot run `bash tools/gate/check.sh v3` first (it stamps; a long unstamped hook lost the SSH connection once), then `git -C <slot> push origin HEAD:v3`.
+- W2, merge order now B (done), C, A:
+  - C #660-b: impl-660b, wt-6, rebasing onto B (serve.rs, bootstate.rs, wdt -> health::feed_stats). Then the merge and one RAM bench for B+C.
+  - A #659-2c: wt-7 932f4929, done and benched; waits on the owner serve.rs hook (needs-lucas, #659). Never make it for the agent.
+- Lane record 659 is shared by A and B (one record per issue): it currently describes B; A's state is in its `blockers`.
+- Held: #665 H1/H2 (bootstate) dispatched after C (collision with B/C). W3 after A.
 - Bench (RAM only): `tools/v3-load-ram.sh <slot>/v3/target/lichen/esp32p4/kernel-check-{a,b}.bin --timeout 60`; prod `kernel.bin --follow --timeout 60`; judge with `<slot>/tools/v3_bench_report.py [--prod]`. Console: build `<v3 slot>/v3/bench` (`cargo build -q --release --target x86_64-unknown-linux-gnu --manifest-path <slot>/v3/bench/Cargo.toml`), then `lichen-bench load-ram "$(cat ~/.config/why2025-badge/port)" <img> --follow --timeout 60 --send <cmd>...`.
-- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line); B's stage-boot flash steps wait for the owner.
-- v3 slots are released by hand: detach at origin/v3, rm the claim file (no branch deletion in this block). `agent-wt reset --force` is refused: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
+- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line).
+- v3 slots are released by hand: detach at origin/v3, rm the claim file (no branch deletion in this block). `agent-wt reset --force` is refused: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`. Free for reuse: wt-1 (662), wt-8 (674), wt-9 (666), wt-10 (671), wt-4 (667, main tree).
 - Kept: branches `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`, stray `side` (owner decides).
 - v3 graph: graphify-v3/ (refresh after v3 merges, .claude/docs/graphify.md).
