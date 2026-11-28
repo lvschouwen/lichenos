@@ -63,9 +63,10 @@ if [ "$gate" = docs ]; then
   # by another history (a leak added, then removed) must not reuse a clean stamp.
   key="docs-$(git rev-parse HEAD)-${base:0:12}"
 fi
-if [ -f "$dir/.green-$key" ] \
+# A stamp covers HEAD's tree only: uncommitted work always runs the gate (#677).
+if clean && { [ -f "$dir/.green-$key" ] \
   || { [ "$gate" = v2 ] && [ -f "firmware/build/.green-$tree" ]; } \
-  || { [ "$gate" = v3 ] && [ -f "v3/target/.green-$tree" ]; }; then
+  || { [ "$gate" = v3 ] && [ -f "v3/target/.green-$tree" ]; }; }; then
   echo "gate $gate: green stamp for tree ${tree:0:12}, skipped"
   exit 0
 fi
