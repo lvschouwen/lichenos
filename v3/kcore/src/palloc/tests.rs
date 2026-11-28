@@ -58,8 +58,9 @@ fn view_of(a: &mut Palloc, g: Grant) -> crate::view::View {
     a.view(p, crate::pmp::GRAN_P4, &[g], &mut None, &NONE).unwrap()
 }
 
-const EXEC: (usize, usize) = (0x10_0000, 64 * PAGE);
-const DATA: (usize, usize) = (0x20_0000, 256 * PAGE);
+// Clear of the link windows (EXEC_LINK, DATA_LINK), which first-fit alloc never uses.
+const EXEC: (usize, usize) = (0x30_0000, 64 * PAGE);
+const DATA: (usize, usize) = (0x100_0000, 256 * PAGE);
 
 fn fresh(quota: usize) -> Palloc {
     let mut a = Palloc::EMPTY;
@@ -395,16 +396,47 @@ fn the_constants_match_the_p4_map() {
 }
 
 #[test]
-fn the_p4_arenas_configure_and_exec_starts_at_page_zero() {
+fn the_p4_arenas_configure_and_first_fit_starts_past_the_link_windows() {
     let mut a = Palloc::EMPTY;
     assert_eq!(a.configure(EXEC_ARENA, DATA_ARENA), Ok(()));
     a.set_quota(0, 1 << 20).unwrap();
     let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
     let (_, e) = a.alloc(0, Kind::Exec, PAGE, &mut mem).unwrap();
-    assert_eq!(e.off, 0, "page 0 is a valid exec page");
+    assert_eq!(e.off, EXEC_LINK.0 + EXEC_LINK.1 + GUARD, "the first exec page past the window and its guard");
     let (_, d) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
-    assert_eq!(d.off, HOLE_END);
+    assert_eq!(d.off, DATA_LINK.0 + DATA_LINK.1 + GUARD);
     assert!(u_region_ok(&u_region(&e)) && u_region_ok(&u_region(&d)));
+    let (_, z) = a.alloc_at(0, Kind::Exec, 0, PAGE, &mut mem).unwrap();
+    assert_eq!(z.off, 0, "page 0 is a valid exec page, for alloc_at");
+}
+
+proptest! {
+    /// Review-659-2b M2: on the P4 arenas, first-fit `alloc` never returns a block in or within GUARD of a link
+    /// window, whatever the sizes and frees before it.
+    #[test]
+    fn alloc_never_takes_a_link_window(ops in proptest::collection::vec((0..OWNERS, any::<bool>(), 0u32..10, any::<bool>()), 1..60)) {
+        let mut a = Palloc::EMPTY;
+        a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+        for o in 0..OWNERS {
+            a.set_quota(o, 64 << 20).unwrap();
+        }
+        let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+        let mut held = Vec::new();
+        for (owner, exec, log2, free) in ops {
+            if free && !held.is_empty() {
+                let (o, h) = held.swap_remove(owner % held.len());
+                prop_assert_eq!(a.free(o, h, &NONE, &mut mem).map(|_| ()), Ok(()));
+                continue;
+            }
+            let kind = if exec { Kind::Exec } else { Kind::Data };
+            if let Ok((h, b)) = a.alloc(owner, kind, PAGE << log2, &mut mem) {
+                for (w, wl) in [EXEC_LINK, DATA_LINK] {
+                    prop_assert!(b.off + b.len + GUARD <= w || w + wl + GUARD <= b.off, "{b:x?} near window {w:#x}+{wl:#x}");
+                }
+                held.push((owner, h));
+            }
+        }
+    }
 }
 
 #[test]

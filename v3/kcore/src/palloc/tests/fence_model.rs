@@ -215,6 +215,9 @@ struct Model {
     acks: Published,
     /// Every allocation: handle, block, still live (the oracle's own record).
     issued: Vec<(Handle, Block, bool)>,
+    /// Per allocation (same index): revoked by a revoke, a free or a release, as the model saw it (for the expected
+    /// `alloc_at` refusal, review-659-2b L2).
+    revoked: Vec<bool>,
     mutant: Mutant,
     /// A reload refused its view: the kernel halted, nothing runs any more.
     halted: bool,
@@ -228,6 +231,7 @@ impl Model {
             harts: [HartM::new(), HartM::new()],
             acks: Published([[0; OWNERS]; HARTS], mutant),
             issued: Vec::new(),
+            revoked: Vec::new(),
             mutant,
             halted: false,
         }
@@ -340,12 +344,20 @@ impl Model {
     }
 
     /// `alloc_at` with its own oracle, independent of the allocator's books: the block is where it was asked for, keeps
-    /// GUARD from every allocation the model still counts live, is in no view on either hart, and reads zero.
+    /// GUARD from every allocation the model still counts live, is in no view on either hart, and reads zero; a
+    /// refusal is the one the model's own record predicts (review-659-2b L2).
     fn alloc_at(&mut self, owner: usize, exec: bool, len: usize, page: usize) -> Result<(), String> {
         let kind = if exec { Kind::Exec } else { Kind::Data };
         let off = if exec { EXEC.0 } else { DATA.0 } + page * PAGE;
+        let want = self.alloc_at_refusal(owner, kind, off, len);
+        let fail = self.mem.fail;
         match self.a.alloc_at(owner, kind, off, len, &mut self.mem) {
             Ok((h, b)) => {
+                if let Some(e) = want {
+                    return Err(format!(
+                        "alloc_at {off:#x}+{len:#x} for {owner} went through, the model expected {e:?}"
+                    ));
+                }
                 if b.off != off || b.len != len || !self.mem.all(&b, 0) {
                     return Err(format!("alloc_at {off:#x}+{len:#x} gave {b:x?}, or dirty"));
                 }
@@ -361,13 +373,51 @@ impl Model {
                     }
                 }
                 self.issued.push((h, b, true));
+                self.revoked.push(false);
             }
-            Err(
-                Error::Misaligned | Error::Busy | Error::InView | Error::Revoked | Error::BlockLimit | Error::Scrub,
-            ) => {}
-            Err(e) => return Err(format!("alloc_at: {e:?}")),
+            Err(e) => {
+                let want = want.or(fail.then_some(Error::Scrub));
+                if Some(e) != want {
+                    return Err(format!("alloc_at {off:#x}+{len:#x} for {owner}: {e:?}, the model expected {want:?}"));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The refusal `alloc_at` must give, from the model's record alone (None: it must go through, bar a failing
+    /// zeroing). Quota, slots and the arena bounds cannot run out here (two owners, small blocks, pages 0..8).
+    fn alloc_at_refusal(&self, owner: usize, kind: Kind, off: usize, len: usize) -> Option<Error> {
+        let live: Vec<usize> = (0..self.issued.len()).filter(|&i| self.issued[i].2).collect();
+        let mine = || live.iter().filter(|&&i| self.issued[i].1.owner == owner);
+        let near = |b: &Block| b.kind == kind && b.off < off + len + GUARD && off < b.off + b.len + GUARD;
+        let close: Vec<usize> = live.iter().copied().filter(|&i| near(&self.issued[i].1)).collect();
+        if mine().any(|&i| self.revoked[i]) {
+            Some(Error::Revoked)
+        } else if mine().count() >= OWNER_BLOCKS {
+            Some(Error::BlockLimit)
+        } else if !off.is_multiple_of(len) {
+            Some(Error::Misaligned)
+        } else if close.iter().any(|&i| !self.revoked[i]) {
+            Some(Error::Busy)
+        } else if !close.is_empty() {
+            Some(Error::InView)
+        } else {
+            None
+        }
+    }
+
+    /// `release_owner`, which revokes all of `owner`'s blocks first, refused or not.
+    fn release(&mut self, owner: usize) -> Result<bool, Error> {
+        self.revoke_all(owner);
+        self.a.release_owner(owner, &self.acks, &mut self.mem)
+    }
+
+    /// The model's record of a revoke: every live allocation of `owner`.
+    fn revoke_all(&mut self, owner: usize) {
+        for i in (0..self.issued.len()).filter(|&i| self.issued[i].2 && self.issued[i].1.owner == owner) {
+            self.revoked[i] = true;
+        }
     }
 
     fn step(&mut self, op: &Op) -> Result<(), String> {
@@ -383,6 +433,7 @@ impl Model {
                         return Err(format!("{b:x?} granted dirty"));
                     }
                     self.issued.push((h, b, true));
+                    self.revoked.push(false);
                 }
             }
             Op::AllocAt { owner, exec, pages_log2, page } => self.alloc_at(owner, exec, PAGE << pages_log2, page)?,
@@ -462,10 +513,15 @@ impl Model {
                     }
                 }
             }
-            Op::Revoke { owner } => self.a.revoke(owner),
+            Op::Revoke { owner } => {
+                self.a.revoke(owner);
+                self.revoke_all(owner);
+            }
             Op::Free { pick } => {
                 let Some(i) = self.pick(pick) else { return Ok(()) };
-                let (h, b, _) = self.issued[i];
+                let (h, b, live) = self.issued[i];
+                // `free` revokes a live block before it checks the fence.
+                self.revoked[i] |= live;
                 match self.a.free(b.owner, h, &self.acks, &mut self.mem) {
                     Ok(_) | Err(Error::BadHandle) => {}
                     Err(Error::InView) => {
@@ -476,7 +532,7 @@ impl Model {
                     Err(e) => return Err(format!("free: {e:?}")),
                 }
             }
-            Op::Release { owner } => match self.a.release_owner(owner, &self.acks, &mut self.mem) {
+            Op::Release { owner } => match self.release(owner) {
                 Ok(_) => {
                     if self.a.blocks().any(|b| b.owner == owner) {
                         return Err(format!("owner {owner} released but holds blocks"));

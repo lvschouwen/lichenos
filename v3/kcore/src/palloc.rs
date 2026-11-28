@@ -55,10 +55,32 @@ pub const DATA_ARENA: (usize, usize) = (HOLE_END, PSRAM_BYTES - HOLE_END);
 /// is ever placed in or next to it (`image::psram_place` refuses it whatever arenas it is given).
 pub const KERNEL_PSRAM: (usize, usize) = (EXEC_ARENA.0 + EXEC_ARENA.1, HOLE_START - (EXEC_ARENA.0 + EXEC_ARENA.1));
 const _: () = assert!(KERNEL_PSRAM.0 == 0x40_0000 && KERNEL_PSRAM.0 + KERNEL_PSRAM.1 == 0x54_0000);
+/// The link windows (#659, review-659-2b M2), physical `(offset, bytes)`: where app images are linked (`alloc_at`,
+/// `image::psram_place`). First-fit `alloc` never places a block in a window or within `GUARD` of one, so a heap or
+/// stack can never sit on an image's link address and the start order never decides whether an image can start.
+/// 2 MB each: 16 images of up to 64 KB text and 64 KB data at a 128 KB stride (the gap keeps the guards).
+pub const EXEC_LINK: (usize, usize) = (EXEC_ARENA.0, 0x20_0000);
+pub const DATA_LINK: (usize, usize) = (DATA_ARENA.0, 0x20_0000);
+/// The stride and largest region of the 16 link places in each window.
+pub const LINK_STRIDE: usize = 0x2_0000;
+pub const LINK_REGION: usize = 0x1_0000;
+const LINKS: [(usize, usize); 2] = [EXEC_LINK, DATA_LINK];
+const _: () = assert!(
+    EXEC_LINK.0 + EXEC_LINK.1 <= EXEC_ARENA.0 + EXEC_ARENA.1
+        && DATA_LINK.0 + DATA_LINK.1 <= DATA_ARENA.0 + DATA_ARENA.1
+);
+const _: () = assert!(EXEC_LINK.1 / LINK_STRIDE >= 16 && DATA_LINK.1 / LINK_STRIDE >= 16);
+const _: () = assert!(
+    LINK_STRIDE >= LINK_REGION + GUARD
+        && EXEC_LINK.0.is_multiple_of(LINK_STRIDE)
+        && DATA_LINK.0.is_multiple_of(LINK_STRIDE)
+);
 /// A slot whose generation reaches this is retired, never reused: an old handle can never match again (review L1).
 const GEN_MAX: u32 = 0xFF_FFFF;
-/// Live blocks at most.
-pub const BLOCKS: usize = 32;
+/// Live blocks at most: every owner can hold its `OWNER_BLOCKS` (review-659-2b L1).
+pub const BLOCKS: usize = OWNERS * OWNER_BLOCKS;
+// A handle keeps the slot index in its low 8 bits.
+const _: () = assert!(BLOCKS <= 256);
 
 const WORDS: usize = MAX_PAGES / 32;
 
@@ -121,8 +143,10 @@ pub enum Error {
     Misaligned,
     /// `alloc_at`: the range is not inside the arena of its kind.
     OutOfArena,
-    /// `alloc_at`: a live, unrevoked block lies within `GUARD` of the range (for an image: it is already running).
-    /// A range only revoked blocks are near gets `InView` instead: retry once they are reaped.
+    /// `alloc_at`: another instance of the image linked there is live (a live, unrevoked block within `GUARD` of
+    /// the range). First-fit `alloc` never places a block in or next to a link window, so inside a window only
+    /// `alloc_at` blocks, i.e. images, can be in the way. A place only an ended instance's revoked blocks are near gets
+    /// `InView` instead: retry once they are reaped.
     Busy,
 }
 
@@ -192,10 +216,13 @@ struct Arena {
 impl Arena {
     const EMPTY: Arena = Arena { base: 0, pages: 0, used: Bits::ZERO, clean: Bits::ZERO };
 
-    /// The first size-aligned run of `n` pages with no used page within `GUARD` on either side.
+    /// The first size-aligned run of `n` pages with no used page within `GUARD` on either side, and none in or within
+    /// `GUARD` of a link window (those are `alloc_at`'s alone).
     fn find(&self, n: usize) -> Option<usize> {
         let first = (self.base / PAGE).next_multiple_of(n) - self.base / PAGE;
-        (first..self.pages).step_by(n).take_while(|p| p + n <= self.pages).find(|&p| self.room(p, n))
+        let off = |p: usize| self.base + p * PAGE;
+        let linked = |p: usize| LINKS.iter().any(|&(w, wl)| off(p) < w + wl + GUARD && w < off(p) + n * PAGE + GUARD);
+        (first..self.pages).step_by(n).take_while(|p| p + n <= self.pages).find(|&p| !linked(p) && self.room(p, n))
     }
 
     /// Pages `p .. p + n` (inside the arena) and `GUARD` on either side hold no used page.
@@ -310,8 +337,9 @@ impl Palloc {
     /// The zeroed block of `len` bytes at physical offset `off` for `owner` (#659: an app image linked at a fixed
     /// address; no relocation, so one live instance per image). Every rule of `alloc` holds: only the place is
     /// chosen by the caller, and it must be NAPOT-aligned, inside `kind`'s arena and `GUARD` away from every live
-    /// block. A block there that is still running gets `Busy`; one only revoked blocks are near (an ended instance
-    /// whose views are not yet acknowledged) gets `InView`.
+    /// block. While another instance of the image is live the place gets `Busy`; while only an ended instance's
+    /// revoked blocks are near it (views not yet acknowledged), `InView`. Inside a link window nothing else can hold
+    /// the place: first-fit `alloc` stays out of the windows.
     pub fn alloc_at(
         &mut self,
         owner: usize,

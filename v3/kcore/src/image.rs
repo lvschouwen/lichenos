@@ -2,7 +2,7 @@
 //! header: magic, ABI version, entry, heap start, image end. Everything in the header is checked against the slot
 //! before a single byte is copied; a bad image is refused and nothing runs. A PSRAM image (#659) is linked at a fixed
 //! place in the arenas: `psram_place` turns its link addresses into the two blocks `Palloc::alloc_at` must give.
-use crate::palloc::{u_region_ok, Kind, CACHED_BASE, GUARD, KERNEL_PSRAM, PAGE};
+use crate::palloc::{u_region_ok, Kind, CACHED_BASE, DATA_LINK, EXEC_LINK, GUARD, KERNEL_PSRAM, PAGE};
 use crate::pmp::{Region, R, W, X};
 use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 
@@ -95,6 +95,8 @@ pub enum PlaceError {
     Overlap,
     /// A region is within `GUARD` of a range the kernel keeps for itself (`KERNEL_PSRAM`, or one passed in).
     Kernel,
+    /// Text is not inside `EXEC_LINK` or data not inside `DATA_LINK`: only there is a place never taken by `alloc`.
+    Window,
 }
 
 /// Where in PSRAM an image linked for `s` (its cached-alias U addresses, apps/app.ld.in) must live, checked against
@@ -121,6 +123,10 @@ pub fn psram_place(
     }
     if core::iter::once(&KERNEL_PSRAM).chain(kernel).any(|&(k, kl)| near(text, k, len, kl) || near(data, k, len, kl)) {
         return Err(PlaceError::Kernel);
+    }
+    let inside = |o: usize, (w, wl): (usize, usize)| o >= w && o + len <= w + wl;
+    if !inside(text, EXEC_LINK) || !inside(data, DATA_LINK) {
+        return Err(PlaceError::Window);
     }
     Ok(Place { text, data, len })
 }
@@ -203,7 +209,8 @@ mod tests {
     mod psram {
         use super::*;
         use crate::palloc::{
-            Palloc, Scrub, DATA_ARENA, EXEC_ARENA, HOLE_END, HOLE_START, KERNEL_PSRAM, PSRAM_BYTES, UNCACHED_BASE,
+            Palloc, Scrub, DATA_ARENA, EXEC_ARENA, HOLE_END, HOLE_START, KERNEL_PSRAM, LINK_REGION, LINK_STRIDE,
+            PSRAM_BYTES, UNCACHED_BASE,
         };
 
         const LEN: usize = 0x1_0000;
@@ -247,7 +254,15 @@ mod tests {
             assert_eq!(at(t, CACHED_BASE + PSRAM_BYTES, LEN), Err(PlaceError::Data), "past the chip");
             assert_eq!(
                 at(t, CACHED_BASE + PSRAM_BYTES - LEN, LEN),
-                Ok(Place { text: 0x1_0000, data: PSRAM_BYTES - LEN, len: LEN })
+                Err(PlaceError::Window),
+                "in the arena, past the window"
+            );
+            assert_eq!(at(CACHED_BASE + EXEC_LINK.1, d, LEN), Err(PlaceError::Window), "text just past its window");
+            let last = DATA_LINK.0 + DATA_LINK.1 - LEN;
+            assert_eq!(
+                at(t, CACHED_BASE + last, LEN),
+                Ok(Place { text: 0x1_0000, data: last, len: LEN }),
+                "the last place"
             );
             assert_eq!(at(0x1_0000, d, LEN), Err(PlaceError::Text), "not PSRAM at all (an L2MEM-style address)");
             assert_eq!(at(usize::MAX & !(LEN - 1), d, LEN), Err(PlaceError::Text), "wraps");
@@ -260,7 +275,7 @@ mod tests {
             let s = |text: usize, data: usize| Slot { text: CACHED_BASE + text, data: CACHED_BASE + data, len: LEN };
             assert_eq!(psram_place(&s(0, 0), all, all, &[]), Err(PlaceError::Overlap));
             assert_eq!(psram_place(&s(0, LEN), all, all, &[]), Err(PlaceError::Overlap), "touching: no guard");
-            assert!(psram_place(&s(0, 2 * LEN), all, all, &[]).is_ok());
+            assert_eq!(psram_place(&s(0, 2 * LEN), all, all, &[]), Err(PlaceError::Window), "apart, but no window");
             let k = |off: usize, len: usize| psram_place(&A, EXEC_ARENA, DATA_ARENA, &[(off, len)]);
             assert_eq!(k(0x1_0000 + PAGE, PAGE), Err(PlaceError::Kernel), "inside the text");
             assert_eq!(k(0x2_0000, PAGE), Err(PlaceError::Kernel), "within a guard of the text");
@@ -280,7 +295,47 @@ mod tests {
                 "touching"
             );
             assert_eq!(psram_place(&s(HOLE_START - LEN), wide, DATA_ARENA, &[]), Err(PlaceError::Kernel), "its top");
-            assert!(psram_place(&s(KERNEL_PSRAM.0 - 2 * LEN), wide, DATA_ARENA, &[]).is_ok(), "a guard below");
+            // Data too: a data arena that covers the kernel's range still never places data in it or touching it.
+            let wide_data = (KERNEL_PSRAM.0 - 0x10_0000, HOLE_START - (KERNEL_PSRAM.0 - 0x10_0000));
+            let d = |data: usize| Slot { text: A.text, data: CACHED_BASE + data, len: LEN };
+            assert_eq!(
+                psram_place(&d(KERNEL_PSRAM.0), EXEC_ARENA, wide_data, &[]),
+                Err(PlaceError::Kernel),
+                "data in it"
+            );
+            let touching = psram_place(&d(KERNEL_PSRAM.0 - LEN), EXEC_ARENA, wide_data, &[]);
+            assert_eq!(touching, Err(PlaceError::Kernel), "data touching it");
+            let top = psram_place(&d(HOLE_START - LEN), EXEC_ARENA, wide_data, &[]);
+            assert_eq!(top, Err(PlaceError::Kernel), "data at its top");
+            // A guard below it is no longer the kernel's, but it is outside the exec link window.
+            let below = psram_place(&s(KERNEL_PSRAM.0 - 2 * LEN), wide, DATA_ARENA, &[]);
+            assert_eq!(below, Err(PlaceError::Window));
+        }
+
+        /// Review-659-2b M2: heaps and stacks allocated first never take a link place, so all 16 images linked at the
+        /// window's places still start, whatever ran before them.
+        #[test]
+        fn heaps_first_then_every_linked_image_still_gets_its_place() {
+            let mut a = Palloc::EMPTY;
+            a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+            for o in 0..crate::palloc::OWNERS {
+                a.set_quota(o, 8 << 20).unwrap();
+                // Two first-fit blocks per owner, of both kinds and growing sizes, before any image starts.
+                a.alloc(o, Kind::Data, PAGE << (o % 6), &mut Zero).unwrap();
+                a.alloc(o, Kind::Exec, PAGE << (o % 4), &mut Zero).unwrap();
+            }
+            for i in 0..16 {
+                let s = Slot {
+                    text: CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE,
+                    data: CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
+                    len: LINK_REGION,
+                };
+                let p = psram_place(&s, EXEC_ARENA, DATA_ARENA, &[]).unwrap();
+                for (kind, off, l) in p.blocks() {
+                    let r = a.alloc_at(i, kind, off, l, &mut Zero);
+                    assert_eq!(r.map(|(_, b)| (b.off, b.kind)), Ok((off, kind)), "image {i}");
+                }
+            }
         }
 
         /// An image linked for place A is refused at place B: its header points into A (#659: no relocation).
@@ -298,7 +353,7 @@ mod tests {
             /// kernel ranges, and `alloc_at` gives exactly those blocks on a fresh allocator.
             #[test]
             fn an_accepted_link_is_exactly_what_alloc_at_gives(
-                text in 0usize..0x80_0000, data in 0usize..PSRAM_BYTES + 0x10_0000, len_log2 in 10u32..20,
+                text in 0usize..0x30_0000, data in HOLE_START..HOLE_END + 0x30_0000, len_log2 in 10u32..20,
                 k in proptest::option::of((0usize..PSRAM_BYTES, 1usize..0x4_0000)),
             ) {
                 let len = 1usize << len_log2;
@@ -308,6 +363,8 @@ mod tests {
                     prop_assert!(p.len == len && len >= PAGE && p.text % len == 0 && p.data % len == 0);
                     prop_assert!(p.text >= EXEC_ARENA.0 && p.text + len <= EXEC_ARENA.0 + EXEC_ARENA.1);
                     prop_assert!(p.data >= DATA_ARENA.0 && p.data + len <= DATA_ARENA.0 + DATA_ARENA.1);
+                    prop_assert!(p.text >= EXEC_LINK.0 && p.text + len <= EXEC_LINK.0 + EXEC_LINK.1);
+                    prop_assert!(p.data >= DATA_LINK.0 && p.data + len <= DATA_LINK.0 + DATA_LINK.1);
                     prop_assert!(!near(p.text, p.data, len, len));
                     prop_assert!(kernel.iter().chain([&KERNEL_PSRAM]).all(|&(o, l)| !near(p.text, o, len, l) && !near(p.data, o, len, l)));
                     let mut a = Palloc::EMPTY;
