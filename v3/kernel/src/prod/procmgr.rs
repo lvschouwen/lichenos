@@ -75,7 +75,7 @@ pub(super) fn poll(l: &mut Link) {
         match reaper::on_reply(m) {
             Event::Started(i, false) => kprintln!("kernel: app {} refused by core 1 (slot busy)", name(i)),
             Event::Unknown(m) => kprintln!("kernel: control reply {:#x} matches no request", m.op),
-            Event::Snap(s) => crate::diag::on_snap(s),
+            Event::Snap(s) => crate::diag::on_snap(s, m.seq),
             // OP_KILL's answer: a process that was not alive any more has its end report on its way.
             Event::Started(..) | Event::Kill(..) => {}
         }

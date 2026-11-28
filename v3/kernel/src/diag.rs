@@ -29,7 +29,7 @@ use lichen_kcore::console::{
     Rx, Snapshot, VersionInfo, WdtInfo,
 };
 use lichen_kcore::life::{LifeError, Snap};
-use lichen_kcore::procdiag::{self as pd, FaultLog, Gather, SnapGather};
+use lichen_kcore::procdiag::{self as pd, FaultLog, Step};
 use lichen_kcore::sched::End;
 
 /// RX bytes taken per `poll`: bounds the time spent here when the host streams.
@@ -51,20 +51,9 @@ const _: () = assert!(pd::reply_room(&Command::Ps, MAX_PROCS, 0, 0) <= 2048);
 const _: () = assert!(pd::reply_room(&Command::Mem, MAX_PROCS, 1, 0) <= 2048);
 const _: () = assert!(pd::reply_room(&Command::Faults, 0, 0, FAULTS) <= 2048);
 
-enum Job {
-    Idle,
-    /// Waiting for the process manager to take it.
-    Posted {
-        cmd: Command,
-        rounds: u32,
-    },
-    /// `ps`, gathering core 1's snapshots into `Desk::gather`.
-    Gather,
-}
-
 struct Desk {
-    job: Job,
-    gather: SnapGather<MAX_PROCS>,
+    /// The request in flight (`procdiag::Desk`: posting, aging, the `ps` gather; host-tested).
+    req: pd::Desk<MAX_PROCS>,
     faults: FaultLog<FAULTS>,
     /// The process manager's apps by place: (name, a0).
     apps: &'static [(&'static str, usize)],
@@ -73,8 +62,12 @@ struct Desk {
 }
 
 static RX: Global<Rx> = Global::new(Rx::new());
-static DESK: Global<Desk> =
-    Global::new(Desk { job: Job::Idle, gather: SnapGather::new(0, 0), faults: FaultLog::new(), apps: &[], peak: 0 });
+static DESK: Global<Desk> = Global::new(Desk {
+    req: pd::Desk::new(UNTAKEN_ROUNDS, GATHER_ROUNDS),
+    faults: FaultLog::new(),
+    apps: &[],
+    peak: 0,
+});
 
 /// Core 0's console desk. Every caller is core 0's service loop outside a trap (`poll`, and the process manager's
 /// round); no caller keeps the reference across a call into this file.
@@ -92,13 +85,8 @@ pub fn poll() {
 }
 
 fn age_posted() {
-    let d = desk();
-    if let Job::Posted { rounds, .. } = &mut d.job {
-        *rounds += 1;
-        if *rounds > UNTAKEN_ROUNDS {
-            d.job = Job::Idle;
-            late_error("no_procmgr");
-        }
+    if let Some(reason) = desk().req.age() {
+        late_error(reason);
     }
 }
 
@@ -125,7 +113,7 @@ fn act(a: Action) {
         }
         Action::Do(c) => c,
     };
-    if !matches!(desk().job, Job::Idle) {
+    if desk().req.busy() {
         if room(BUSY_ROOM) {
             reply_error("busy");
         }
@@ -143,7 +131,13 @@ fn act(a: Action) {
                 reply_error("no_process");
             }
         }
-        Command::Ps | Command::Run(_) | Command::Kill(_) => desk().job = Job::Posted { cmd, rounds: 0 },
+        Command::Ps | Command::Run(_) | Command::Kill(_) => {
+            if let Err(reason) = desk().req.post(cmd) {
+                if room(ERR_ROOM) {
+                    reply_error(reason);
+                }
+            }
+        }
         Command::Mem => reply_mem(),
         Command::Faults => reply_faults(),
         _ => {
@@ -182,40 +176,23 @@ pub fn on_end(i: usize, end: End) {
     }
 }
 
-/// Core 1's OP_SNAP reply: `ps`'s gather takes it if it asked for it.
-pub fn on_snap(s: Snap) {
-    let d = desk();
-    if matches!(d.job, Job::Gather) {
-        d.gather.on_snap(s);
-    }
+/// Core 1's OP_SNAP reply with sequence number `seq`: `ps`'s gather takes it if it is the reply to its request.
+pub fn on_snap(s: Snap, seq: u32) {
+    desk().req.on_snap(s, seq);
 }
 
 /// The process manager's round (core 0's service loop, outside a trap): carry out the request `poll` posted, or
 /// carry `ps`'s gather one step on. At most one control message is sent per round.
 pub fn drive(l: &mut Link) {
-    let d = desk();
-    match &mut d.job {
-        Job::Idle => {}
-        Job::Posted { cmd, .. } => {
-            let cmd = *cmd;
-            d.job = Job::Idle;
-            take(l, cmd);
+    match desk().req.step() {
+        Step::Idle | Step::Wait => {}
+        Step::Take(cmd) => take(l, cmd),
+        Step::Ask(i) => {
+            let seq = reaper::snap(l, i);
+            desk().req.sent(seq);
         }
-        Job::Gather => match d.gather.round() {
-            Gather::Pending => {
-                if let Some(i) = d.gather.ask() {
-                    reaper::snap(l, i);
-                }
-            }
-            Gather::Done => {
-                d.job = Job::Idle;
-                reply_ps();
-            }
-            Gather::Timeout => {
-                d.job = Job::Idle;
-                late_error("timeout");
-            }
-        },
+        Step::Done => reply_ps(),
+        Step::Fail(reason) => late_error(reason),
     }
 }
 
@@ -224,9 +201,7 @@ fn take(l: &mut Link, cmd: Command) {
     match cmd {
         Command::Ps => {
             let want = (0..apps.len()).filter(|&i| psram::usage(i) > 0).fold(0u32, |m, i| m | 1 << i);
-            let d = desk();
-            d.gather = SnapGather::new(want, GATHER_ROUNDS);
-            d.job = Job::Gather;
+            desk().req.begin_gather(want);
         }
         Command::Run(a) => {
             let Some(i) = pd::place_named(a.as_str(), apps) else { return late_error("unknown_app") };
@@ -238,8 +213,9 @@ fn take(l: &mut Link, cmd: Command) {
                 }
                 Err(StartError::Life(LifeError::Phase(_))) => late_error("running"),
                 Err(e) => {
-                    kprintln!("diag: run {name} refused: {e:?}");
                     late_error("start_failed");
+                    // After the terminator, so the reply window holds key=value lines only (review-660c L4).
+                    kprintln!("diag: run {name} refused: {e:?}");
                 }
             }
         }
@@ -256,7 +232,7 @@ fn take(l: &mut Link, cmd: Command) {
 
 fn reply_ps() {
     let d = desk();
-    let (apps, g) = (d.apps, &d.gather);
+    let (apps, g) = (d.apps, d.req.gather());
     let mut rows = [EMPTY; MAX_PROCS];
     let mut n = 0;
     for (i, (name, _)) in apps.iter().enumerate() {

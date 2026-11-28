@@ -81,11 +81,13 @@ pub enum Gather {
 
 /// `ps`'s snapshot gather: one OP_SNAP outstanding at a time (core 1's control queue holds 4, and a full one stops
 /// the kernel after 100 ms), so the snapshots of up to `N` places arrive over several service rounds. A gather that
-/// does not finish within `limit` rounds times out (the console answers an error, never a partial table).
+/// does not finish within `limit` rounds times out (the console answers an error, never a partial table). Replies are
+/// matched by the request's sequence number (review-660c L2), so a late reply of an earlier request never counts.
 pub struct SnapGather<const N: usize> {
     want: u32,
     got: [Option<Snap>; N],
-    out: Option<usize>,
+    /// The place asked for and, once sent, its request's sequence number.
+    out: Option<(usize, Option<u32>)>,
     rounds: u32,
     limit: u32,
 }
@@ -96,18 +98,28 @@ impl<const N: usize> SnapGather<N> {
         Self { want: want & keep, got: [None; N], out: None, rounds: 0, limit }
     }
     /// The place to ask core 1 for now: None while a request is outstanding or when every wanted place answered.
+    /// The caller sends the request and books its sequence number with `sent`.
     pub fn ask(&mut self) -> Option<usize> {
         if self.out.is_some() {
             return None;
         }
         let i = (0..N).find(|&i| self.want & 1 << i != 0 && self.got[i].is_none())?;
-        self.out = Some(i);
+        self.out = Some((i, None));
         Some(i)
     }
-    /// Book a snapshot reply. Only the outstanding place's reply counts: a late reply of an earlier, timed-out gather
-    /// for another place is dropped (false).
-    pub fn on_snap(&mut self, s: Snap) -> bool {
-        if self.out != Some(s.proc) {
+    /// The request `ask` named went out as `seq`.
+    pub fn sent(&mut self, seq: u32) {
+        if let Some((_, s)) = &mut self.out {
+            *s = Some(seq);
+        }
+    }
+    /// The sequence number of the request still unanswered, if one is.
+    pub fn outstanding(&self) -> Option<u32> {
+        self.out.and_then(|(_, s)| s)
+    }
+    /// Book a snapshot reply with sequence number `seq`. Only the reply to the outstanding request counts.
+    pub fn on_snap(&mut self, s: Snap, seq: u32) -> bool {
+        if self.out != Some((s.proc, Some(seq))) {
             return false;
         }
         self.got[s.proc] = Some(s);
@@ -128,6 +140,117 @@ impl<const N: usize> SnapGather<N> {
     }
     pub fn snap(&self, i: usize) -> Option<Snap> {
         self.got.get(i).copied().flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    Idle,
+    /// Waiting for the process manager to take it, for `rounds` service rounds so far.
+    Posted {
+        cmd: Command,
+        rounds: u32,
+    },
+    /// `ps`, gathering core 1's snapshots.
+    Gather,
+}
+
+/// What the process manager's round must do for the console (`Desk::step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Idle,
+    /// Carry out a posted `ps`, `run` or `kill` (a `ps` continues with `begin_gather`).
+    Take(Command),
+    /// Send OP_SNAP for this place and book its sequence number (`sent`).
+    Ask(usize),
+    /// Wait for the outstanding snapshot.
+    Wait,
+    /// Every snapshot is in: render `ps` from `gather()`.
+    Done,
+    /// Answer `err reason=<token>`.
+    Fail(&'static str),
+}
+
+/// The console's process requests (#660 W3 D): one in flight at a time, posted by the console's poll and carried out
+/// by the process manager's round. A request nobody takes within `untaken` rounds is refused (`no_procmgr`), a gather
+/// past its limit is refused (`timeout`), and `ps` is refused (`busy`) while a timed-out snapshot request is still
+/// unanswered, so at most one stale OP_SNAP is ever queued on core 1 (review-660c L2).
+pub struct Desk<const N: usize> {
+    job: Job,
+    gather: SnapGather<N>,
+    /// A timed-out gather's request that core 1 has not answered yet.
+    orphan: Option<u32>,
+    untaken: u32,
+    gather_rounds: u32,
+}
+impl<const N: usize> Desk<N> {
+    pub const fn new(untaken: u32, gather_rounds: u32) -> Self {
+        Self { job: Job::Idle, gather: SnapGather::new(0, 0), orphan: None, untaken, gather_rounds }
+    }
+    /// Post `cmd` (`ps`, `run` or `kill`); Err is the refusal token.
+    pub fn post(&mut self, cmd: Command) -> Result<(), &'static str> {
+        if self.job != Job::Idle || (cmd == Command::Ps && self.orphan.is_some()) {
+            return Err("busy");
+        }
+        self.job = Job::Posted { cmd, rounds: 0 };
+        Ok(())
+    }
+    /// A request is in flight: every other console line meanwhile gets `busy`.
+    pub fn busy(&self) -> bool {
+        self.job != Job::Idle
+    }
+    /// The console's poll: one more round for a posted request; Some(token) when it is refused.
+    pub fn age(&mut self) -> Option<&'static str> {
+        if let Job::Posted { rounds, .. } = &mut self.job {
+            *rounds += 1;
+            if *rounds > self.untaken {
+                self.job = Job::Idle;
+                return Some("no_procmgr");
+            }
+        }
+        None
+    }
+    /// The process manager's round.
+    pub fn step(&mut self) -> Step {
+        match self.job {
+            Job::Idle => Step::Idle,
+            Job::Posted { cmd, .. } => {
+                self.job = Job::Idle;
+                Step::Take(cmd)
+            }
+            Job::Gather => match self.gather.round() {
+                Gather::Pending => self.gather.ask().map_or(Step::Wait, Step::Ask),
+                Gather::Done => {
+                    self.job = Job::Idle;
+                    Step::Done
+                }
+                Gather::Timeout => {
+                    self.orphan = self.gather.outstanding();
+                    self.job = Job::Idle;
+                    Step::Fail("timeout")
+                }
+            },
+        }
+    }
+    /// A taken `ps`: gather the places in `want`.
+    pub fn begin_gather(&mut self, want: u32) {
+        self.gather = SnapGather::new(want, self.gather_rounds);
+        self.job = Job::Gather;
+    }
+    /// The OP_SNAP that `Step::Ask` named went out as `seq`.
+    pub fn sent(&mut self, seq: u32) {
+        self.gather.sent(seq);
+    }
+    /// Core 1's OP_SNAP reply with sequence number `seq`: true when the gather took it.
+    pub fn on_snap(&mut self, s: Snap, seq: u32) -> bool {
+        if self.orphan == Some(seq) {
+            self.orphan = None;
+            return false;
+        }
+        self.job == Job::Gather && self.gather.on_snap(s, seq)
+    }
+    pub fn gather(&self) -> &SnapGather<N> {
+        &self.gather
     }
 }
 
@@ -311,14 +434,17 @@ mod tests {
     fn gather_asks_one_place_at_a_time_and_completes() {
         let mut g = SnapGather::<10>::new(0b1_0000_0101, 50);
         assert_eq!(g.ask(), Some(0));
+        g.sent(40);
         assert_eq!(g.ask(), None, "one outstanding");
         assert_eq!(g.round(), Gather::Pending);
-        assert!(g.on_snap(snap(0)));
+        assert!(g.on_snap(snap(0), 40));
         assert_eq!(g.ask(), Some(2));
-        assert!(g.on_snap(snap(2)));
+        g.sent(41);
+        assert!(g.on_snap(snap(2), 41));
         assert_eq!(g.round(), Gather::Pending);
         assert_eq!(g.ask(), Some(8));
-        assert!(g.on_snap(snap(8)));
+        g.sent(42);
+        assert!(g.on_snap(snap(8), 42));
         assert_eq!(g.ask(), None);
         assert_eq!(g.round(), Gather::Done);
         assert_eq!(g.snap(8).map(|s| s.cycles), Some(108));
@@ -328,20 +454,114 @@ mod tests {
     #[test]
     fn gather_drops_a_reply_it_did_not_ask_for() {
         let mut g = SnapGather::<10>::new(0b11, 50);
-        assert!(!g.on_snap(snap(0)), "nothing outstanding");
+        assert!(!g.on_snap(snap(0), 1), "nothing outstanding");
         assert_eq!(g.ask(), Some(0));
-        assert!(!g.on_snap(snap(1)), "a late reply for another place");
-        assert_eq!(g.snap(1), None);
-        assert!(g.on_snap(snap(0)));
+        assert!(!g.on_snap(snap(0), 1), "asked but not sent yet");
+        g.sent(7);
+        assert!(!g.on_snap(snap(1), 7), "another place");
+        // review-660c L2: the same place, but the late reply of an earlier request.
+        assert!(!g.on_snap(snap(0), 6));
+        assert_eq!(g.snap(0), None);
+        assert!(g.on_snap(snap(0), 7));
     }
 
     #[test]
     fn gather_times_out_when_core_1_does_not_answer() {
         let mut g = SnapGather::<10>::new(0b1, 3);
         assert_eq!(g.ask(), Some(0));
+        g.sent(5);
         assert_eq!(g.round(), Gather::Pending);
         assert_eq!(g.round(), Gather::Pending);
         assert_eq!(g.round(), Gather::Timeout);
+        assert_eq!(g.outstanding(), Some(5));
+    }
+
+    fn run(name: &str) -> Command {
+        Command::Run(crate::console::AppName::new(name).unwrap())
+    }
+
+    #[test]
+    fn desk_hands_a_posted_request_over_once_and_is_busy_meanwhile() {
+        let mut d = Desk::<10>::new(4, 200);
+        assert!(!d.busy());
+        assert_eq!(d.step(), Step::Idle);
+        d.post(run("rogue")).unwrap();
+        assert!(d.busy());
+        assert_eq!(d.post(Command::Kill(1)), Err("busy"));
+        assert_eq!(d.age(), None);
+        assert_eq!(d.step(), Step::Take(run("rogue")));
+        assert!(!d.busy());
+        assert_eq!(d.step(), Step::Idle);
+        assert_eq!(d.age(), None);
+    }
+
+    #[test]
+    fn desk_refuses_a_request_nobody_takes() {
+        let mut d = Desk::<10>::new(4, 200);
+        d.post(Command::Ps).unwrap();
+        for _ in 0..4 {
+            assert_eq!(d.age(), None);
+        }
+        assert_eq!(d.age(), Some("no_procmgr"));
+        assert!(!d.busy(), "the console takes lines again");
+        assert_eq!(d.step(), Step::Idle);
+        d.post(Command::Ps).unwrap();
+    }
+
+    #[test]
+    fn desk_runs_a_ps_gather_to_done() {
+        let mut d = Desk::<10>::new(4, 200);
+        d.post(Command::Ps).unwrap();
+        assert_eq!(d.step(), Step::Take(Command::Ps));
+        d.begin_gather(0b11);
+        assert!(d.busy());
+        assert_eq!(d.age(), None, "a gather does not age out on the console side");
+        assert_eq!(d.step(), Step::Ask(0));
+        d.sent(10);
+        assert_eq!(d.step(), Step::Wait);
+        assert!(d.on_snap(snap(0), 10));
+        assert_eq!(d.step(), Step::Ask(1));
+        d.sent(11);
+        assert!(d.on_snap(snap(1), 11));
+        assert_eq!(d.step(), Step::Done);
+        assert!(!d.busy());
+        assert_eq!(d.gather().snap(1).map(|s| s.proc), Some(1));
+        assert!(!d.on_snap(snap(1), 11), "idle: a reply is dropped");
+    }
+
+    #[test]
+    fn desk_times_out_and_holds_ps_until_the_stale_snapshot_is_answered() {
+        let mut d = Desk::<10>::new(4, 2);
+        d.post(Command::Ps).unwrap();
+        assert_eq!(d.step(), Step::Take(Command::Ps));
+        d.begin_gather(0b1);
+        assert_eq!(d.step(), Step::Ask(0));
+        d.sent(20);
+        assert_eq!(d.step(), Step::Fail("timeout"));
+        assert!(!d.busy(), "back to idle after a timeout");
+        // Other commands go through; ps waits for core 1 to answer the stale request.
+        d.post(Command::Kill(1)).unwrap();
+        assert_eq!(d.step(), Step::Take(Command::Kill(1)));
+        assert_eq!(d.post(Command::Ps), Err("busy"));
+        // The late reply arrives: it answers nothing, and ps is free again.
+        assert!(!d.on_snap(snap(0), 20));
+        d.post(Command::Ps).unwrap();
+        assert_eq!(d.step(), Step::Take(Command::Ps));
+        d.begin_gather(0b1);
+        assert_eq!(d.step(), Step::Ask(0));
+        d.sent(21);
+        assert!(!d.on_snap(snap(0), 20), "the old reply never answers the new ps");
+        assert!(d.on_snap(snap(0), 21));
+        assert_eq!(d.step(), Step::Done);
+    }
+
+    #[test]
+    fn an_empty_ps_is_done_at_once() {
+        let mut d = Desk::<10>::new(4, 200);
+        d.post(Command::Ps).unwrap();
+        assert_eq!(d.step(), Step::Take(Command::Ps));
+        d.begin_gather(0);
+        assert_eq!(d.step(), Step::Done);
     }
 
     #[test]

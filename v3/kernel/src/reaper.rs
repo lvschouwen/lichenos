@@ -148,17 +148,18 @@ pub fn kill(l: &mut Link, i: usize) -> Result<bool, StartError> {
 
 // prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
 #[cfg_attr(not(feature = "check"), allow(dead_code))]
-/// Ask core 1 for process `i`'s snapshot (the reply: `Event::Snap`).
-pub fn snap(l: &mut Link, i: usize) {
-    ctl(l, smp::OP_SNAP, i);
+/// Ask core 1 for process `i`'s snapshot (the reply: `Event::Snap`, whose message carries the returned seq).
+pub fn snap(l: &mut Link, i: usize) -> u32 {
+    ctl(l, smp::OP_SNAP, i)
 }
 
-fn ctl(l: &mut Link, op: u32, i: usize) {
+fn ctl(l: &mut Link, op: u32, i: usize) -> u32 {
     let seq = l.next_seq();
     if !l.ctl_send(Msg { op, seq, a: [i as u32, 0, 0, 0, 0, 0] }, after(CTL_MS)) {
         crate::kprintln!("KERNEL: core 1 takes no control request: halting");
         platform::exit(5);
     }
+    seq
 }
 
 fn after(ms: u64) -> u64 {

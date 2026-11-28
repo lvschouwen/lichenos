@@ -18,6 +18,7 @@
 //!                           then m x  memproc pid=<n> name=<s> used=<n>
 //! ps count=<n>              then n x  proc pid=<n> name=<s> state=<ready|run|blocked|zombie> cycles=<n>
 //! faults count=<n>          then n x  fault idx=<n> pid=<n> cause=0x.. pc=0x.. tval=0x.. cycle=<n>   (newest first)
+//!                           (cycle= is core 0's CPU-cycle time at booking the end report, a round after the fault)
 //! run app=<s> state=requested         kill pid=<n> state=requested      help cmds=<a,b,...>
 //! ```
 use core::fmt::{self, Display, Write};
