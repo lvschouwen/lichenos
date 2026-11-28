@@ -58,13 +58,19 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 17:20, v3 Foundation; owner away, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comments. Live records: `~/.local/state/lichen-orch/`.
-- #671 (until closed): no push that selects the v2 gate on main, and no v3 push of a tree with tools/gate, until #671 lands (fix in wt-10, v3 port in wt-9, delta review-671 pending). Docs-only main pushes and v3 pushes without tools/gate are safe. After any push: `.git/config` core.bare, local user.*, `git reflog show main`.
-- v3 tip 60e39347 (W1 done: S1 04f51c63, S3 fc6bb314, S2 60e39347). Push v3 from the slot (`git -C <slot> push origin HEAD:v3`): the main checkout's hook refuses a non-HEAD commit. Run `./v3/check.sh` in the slot first.
-- W2 running: A #659-2c impl-659-2c wt-7; B #659-2d impl-659-2d wt-5; C #660-b impl-660b wt-6. #667 F1-F8 impl-667 wt-4 (main base). Merge order A, B, C.
-- Bench (RAM only): `tools/v3-load-ram.sh <slot>/v3/target/lichen/esp32p4/kernel-check-{a,b}.bin --timeout 60`, prod `kernel.bin --follow --timeout 60`; judge with `<slot>/tools/v3_bench_report.py [--prod]`.
-- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line).
+## Live (2026-11-28 17:35, v3 Foundation; owner away ~4 h from 17:35, autonomous block plan on #642 ~17:00: queue, stop line, never-block rule)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (state 17:25, plan ~17:00, table 16:15). Live records: `~/.local/state/lichen-orch/`.
+- #671 and #672 closed (main d48fb10d): the push restriction is lifted. Still check after every push: `.git/config` core.bare, local user.*, `git reflog show main`.
+- v3 tip 0a762605 (W1 merged; #674 load-ram --send merged). Push v3 from the slot (`git -C <slot> push origin HEAD:v3`), because the main checkout's hook refuses a non-HEAD commit. Run `./v3/check.sh` in the slot first.
+- Next for main:
+  - #666 v3 gates (wt-9, review-671 ok): rebase, `./v3/check.sh`, push to v3. It is the first v3 tree with tools/gate, so check the config afterwards.
+  - #667 (wt-4 35292827): rebase on main, agent-check, push.
+- W2 merge order A, B, C:
+  - A #659-2c: impl-659-2c, wt-7. The serve.rs hook is needs-lucas, because the classifier refused the edit (#659 comment). Never make it for the agent.
+  - B #659-2d: impl-659-2d, wt-5, at eb11dfc1, in review-659-2d (Opus).
+  - C #660-b: impl-660b, wt-6, ready. Its rebase notes are in lane 660.
+- Bench (RAM only): `tools/v3-load-ram.sh <slot>/v3/target/lichen/esp32p4/kernel-check-{a,b}.bin --timeout 60`; prod `kernel.bin --follow --timeout 60`; judge with `<slot>/tools/v3_bench_report.py [--prod]`. Console: build `<v3 slot>/v3/bench` (`cargo build -q --release --target x86_64-unknown-linux-gnu --manifest-path <slot>/v3/bench/Cargo.toml`), then `lichen-bench load-ram "$(cat ~/.config/why2025-badge/port)" <img> --follow --timeout 60 --send <cmd>...`.
+- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line); B's stage-boot flash steps wait for the owner.
 - v3 slots are released by hand: detach at origin/v3, rm the claim file (no branch deletion in this block). `agent-wt reset --force` is refused: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
 - Kept: branches `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`, stray `side` (owner decides).
 - v3 graph: graphify-v3/ (refresh after v3 merges, .claude/docs/graphify.md).
