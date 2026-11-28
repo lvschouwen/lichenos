@@ -106,7 +106,7 @@ pub fn start_boot(
         crate::kprintln!("KERNEL: core 1's slot {i} refused a boot start: halting");
         platform::exit(4);
     }
-    book().started(i, true)?;
+    book().started_at_boot(i)?;
     Ok(())
 }
 
@@ -126,6 +126,8 @@ pub fn start(l: &mut Link, i: usize, name: &'static str, img: &[u8], args: [usiz
     }
     let a = [i as u32, args[0] as u32, args[1] as u32, args[2] as u32, args[3] as u32, 0];
     let seq = l.next_seq();
+    // Only the reply to this request books the start (review-659-2c M1: a late reply of the last life must not).
+    book().sent(i, seq)?;
     if !l.ctl_send(Msg { op: smp::OP_START, seq, a }, after(CTL_MS)) {
         crate::kprintln!("KERNEL: core 1 takes no control request: halting");
         platform::exit(5);
@@ -179,7 +181,7 @@ pub enum Event {
 pub fn on_reply(m: Msg) -> Event {
     let (i, code) = (m.a[0] as usize, m.a[1]);
     match m.op & !smp::REPLY {
-        smp::OP_START if book().started(i, code == CTL_OK).is_ok() => Event::Started(i, code == CTL_OK),
+        smp::OP_START if book().started(i, code == CTL_OK, m.seq).is_ok() => Event::Started(i, code == CTL_OK),
         smp::OP_KILL => Event::Kill(i, code),
         smp::OP_SNAP => Snap::decode(m.a).map_or(Event::Unknown(m), Event::Snap),
         _ => Event::Unknown(m),
@@ -188,11 +190,7 @@ pub fn on_reply(m: Msg) -> Event {
 
 /// Core 1 reported process `i`'s end: its place waits for the reap (`poll`).
 pub fn ended(i: usize, end: End) {
-    // The end and the OP_START reply travel on different queues: an app that ends at once can be reported before
-    // core 0 read the reply. It was installed, or it could not have ended; the late reply is then ignored.
-    if book().phase(i) == Some(Phase::Starting) {
-        let _ = book().started(i, true);
-    }
+    // An end that overtook its OP_START reply (another queue) books the start too (`Book::ended`).
     if let Err(e) = book().ended(i, end) {
         crate::kprintln!("reaper: end of process {i} out of phase ({e:?})");
     }
@@ -210,7 +208,10 @@ pub fn poll() -> u32 {
             // Hart 1 has not published the drop yet (or its shadow still shows the view): next time.
             Err(Error::InView | Error::Visible) => Reap::Wait,
             Err(e) => {
-                crate::kprintln!("reaper: place {i} not reaped: {e:?}");
+                // Once per life: poll runs every serve round (review-659-2c L4).
+                if book().first_failure(i) {
+                    crate::kprintln!("reaper: place {i} not reaped: {e:?}");
+                }
                 Reap::Wait
             }
         };

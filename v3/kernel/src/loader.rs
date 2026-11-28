@@ -173,7 +173,9 @@ fn request(k: &mut Kernel, m: crate::smp::Msg) -> [u32; 6] {
     use lichen_kcore::life::{CTL_BAD, CTL_BUSY, CTL_EMPTY, CTL_NOT_ALIVE, CTL_OK};
     let i = m.a[0] as usize;
     if i >= crate::sched::MAX_PROCS {
-        return [m.a[0], CTL_BAD, 0, 0, 0, 0];
+        // A snapshot of no process must not decode as one (review-659-2c L1: CTL_BAD == SNAP_READY).
+        let code = if m.op == smp::OP_SNAP { lichen_kcore::life::SNAP_BAD } else { CTL_BAD };
+        return [m.a[0], code, 0, 0, 0, 0];
     }
     let code = match m.op {
         smp::OP_START => match take(i) {

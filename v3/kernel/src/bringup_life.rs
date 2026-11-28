@@ -142,7 +142,8 @@ mod stage {
         fn kill(&mut self, i: usize) -> bool {
             reaper::kill(self.l, i) == Ok(true)
         }
-        /// Every worker's snapshot: alive, and each ran since the last call (`ticks` moved on).
+        /// Every worker's snapshot says alive (Ready or Blocked). Whether each one ran since the last call is not
+        /// checked (review-659-2c L3).
         fn residents_alive(&mut self) -> bool {
             self.snaps = [None; MAX_PROCS];
             for i in 0..WORKERS {

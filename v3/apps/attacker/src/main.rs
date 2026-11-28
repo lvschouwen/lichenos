@@ -108,7 +108,8 @@ fn handles(stolen: usize) -> isize {
     if abi::handle_close(h) != err::EBADF {
         return 6;
     }
-    for idx in 0..16usize {
+    // Past the table too (kcore handles::SLOTS is 32 since #659 W2 A): an index beyond it must fail as well.
+    for idx in 0..64usize {
         for gen in 0..8usize {
             if abi::handle_use(gen << 8 | idx) != err::EBADF {
                 return 7;

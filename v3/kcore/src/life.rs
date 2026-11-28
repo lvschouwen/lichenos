@@ -44,6 +44,9 @@ pub enum LifeError {
     BadPlace,
     /// The place is not in the phase the step needs (it holds this one).
     Phase(Phase),
+    /// An OP_START reply whose sequence number is not the one of this life's request (review-659-2c M1): a late reply
+    /// of an earlier life, held back on core 1 while that life ran and ended.
+    Stale,
 }
 
 /// What a reap attempt did.
@@ -82,6 +85,12 @@ impl Counters {
 pub struct Book<const N: usize> {
     phase: [Phase; N],
     kill_sent: [bool; N],
+    /// The OP_START request of the place's current start (`sent`); None once its reply or its end was booked.
+    start_seq: [Option<u32>; N],
+    /// This life's reap had to wait once already / reported a failure once already (review-659-2c L4: count and log
+    /// once per life, not once per poll).
+    waited: [bool; N],
+    failed: [bool; N],
     pub counters: Counters,
 }
 
@@ -90,6 +99,9 @@ impl<const N: usize> Book<N> {
         Self {
             phase: [Phase::Free; N],
             kill_sent: [false; N],
+            start_seq: [None; N],
+            waited: [false; N],
+            failed: [false; N],
             counters: Counters {
                 started: 0,
                 refused: 0,
@@ -127,10 +139,44 @@ impl<const N: usize> Book<N> {
         self.step(i, Phase::Starting, Phase::Free)
     }
 
-    /// Core 1 installed it (`ok`) or refused it (its blocks were viewed: they must be reaped).
-    pub fn started(&mut self, i: usize, ok: bool) -> Result<(), LifeError> {
+    /// The OP_START for the place's start went out with sequence number `seq`: only its reply is booked (`started`).
+    pub fn sent(&mut self, i: usize, seq: u32) -> Result<(), LifeError> {
+        match self.phase(i) {
+            None => Err(LifeError::BadPlace),
+            Some(Phase::Starting) => {
+                self.start_seq[i] = Some(seq);
+                Ok(())
+            }
+            Some(p) => Err(LifeError::Phase(p)),
+        }
+    }
+
+    /// Core 1 replied to OP_START `seq`: installed (`ok`) or refused (its blocks were viewed: they must be reaped). A
+    /// reply to any other request is `Stale` and changes nothing.
+    pub fn started(&mut self, i: usize, ok: bool, seq: u32) -> Result<(), LifeError> {
+        match self.phase(i) {
+            None => return Err(LifeError::BadPlace),
+            Some(Phase::Starting) if self.start_seq[i] == Some(seq) => {}
+            Some(Phase::Starting) => return Err(LifeError::Stale),
+            Some(p) => return Err(LifeError::Phase(p)),
+        }
+        self.start_seq[i] = None;
+        self.begin_life(i, ok)
+    }
+
+    /// Before core 1 runs: the start went straight into its table, no request and no reply.
+    pub fn started_at_boot(&mut self, i: usize) -> Result<(), LifeError> {
+        match self.phase(i) {
+            None => Err(LifeError::BadPlace),
+            Some(Phase::Starting) if self.start_seq[i].is_none() => self.begin_life(i, true),
+            Some(Phase::Starting) => Err(LifeError::Stale),
+            Some(p) => Err(LifeError::Phase(p)),
+        }
+    }
+
+    fn begin_life(&mut self, i: usize, ok: bool) -> Result<(), LifeError> {
         self.step(i, Phase::Starting, if ok { Phase::Running } else { Phase::Reaping })?;
-        self.kill_sent[i] = false;
+        (self.kill_sent[i], self.waited[i], self.failed[i]) = (false, false, false);
         if ok {
             self.counters.started += 1;
         } else {
@@ -148,8 +194,13 @@ impl<const N: usize> Book<N> {
         }
     }
 
-    /// Core 1 reported the process's end.
+    /// Core 1 reported the process's end. A place still Starting was installed (or it could not have ended): its end
+    /// overtook the OP_START reply, which travels on another queue. That reply is then stale (`started`).
     pub fn ended(&mut self, i: usize, end: End) -> Result<(), LifeError> {
+        if self.phase(i) == Some(Phase::Starting) && self.start_seq[i].is_some() {
+            self.start_seq[i] = None;
+            self.begin_life(i, true)?;
+        }
         self.step(i, Phase::Running, Phase::Reaping)?;
         let c = &mut self.counters;
         match end {
@@ -170,7 +221,7 @@ impl<const N: usize> Book<N> {
                     Some(Phase::Reaping) => {}
                     Some(p) => return Err(LifeError::Phase(p)),
                 }
-                self.counters.reap_waits += 1;
+                self.counters.reap_waits += !core::mem::replace(&mut self.waited[i], true) as u32;
                 Ok(false)
             }
             Reap::Done { zeroed } => {
@@ -180,6 +231,11 @@ impl<const N: usize> Book<N> {
                 Ok(true)
             }
         }
+    }
+
+    /// A reap of place `i` failed for a reason other than waiting: true the first time in this life (log it once).
+    pub fn first_failure(&mut self, i: usize) -> bool {
+        self.failed.get_mut(i).is_some_and(|f| !core::mem::replace(f, true))
     }
 
     /// Places in `p`.
@@ -216,11 +272,13 @@ pub struct Mem {
     pub blocks: usize,
 }
 
-/// Process state codes in a snapshot (OP_SNAP).
+/// Process state codes in a snapshot (OP_SNAP). `SNAP_BAD` (no such process) is past them all, so `decode` refuses it
+/// (review-659-2c L1: CTL_BAD's 1 read as READY).
 pub const SNAP_FREE: u32 = 0;
 pub const SNAP_READY: u32 = 1;
 pub const SNAP_BLOCKED: u32 = 2;
 pub const SNAP_ENDED: u32 = 3;
+pub const SNAP_BAD: u32 = 0xFF;
 
 /// One process as core 1 sees it (OP_SNAP's reply): state code, CPU ticks, syscalls, CPU cycles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -299,7 +357,8 @@ mod tests {
         let mut b = Book::<4>::new();
         assert_eq!(b.begin_start(1), Ok(()));
         assert_eq!(b.begin_start(1), Err(LifeError::Phase(Phase::Starting)), "one live instance per image");
-        assert_eq!(b.started(1, true), Ok(()));
+        b.sent(1, 7).unwrap();
+        assert_eq!(b.started(1, true, 7), Ok(()));
         assert_eq!(b.phase(1), Some(Phase::Running));
         assert_eq!(b.ended(1, End::Exit(0)), Ok(()));
         assert_eq!(b.begin_start(1), Err(LifeError::Phase(Phase::Reaping)), "never reused before its reap");
@@ -315,7 +374,8 @@ mod tests {
     fn a_refused_start_is_reaped_and_a_failed_one_is_free_at_once() {
         let mut b = Book::<2>::new();
         b.begin_start(0).unwrap();
-        assert_eq!(b.started(0, false), Ok(()));
+        b.sent(0, 3).unwrap();
+        assert_eq!(b.started(0, false, 3), Ok(()));
         assert_eq!(b.phase(0), Some(Phase::Reaping));
         assert!(!b.settled());
         b.reaped(0, Reap::Done { zeroed: false }).unwrap();
@@ -329,7 +389,8 @@ mod tests {
     #[test]
     fn steps_out_of_phase_and_bad_places_are_refused_without_a_change() {
         let mut b = Book::<2>::new();
-        assert_eq!(b.started(0, true), Err(LifeError::Phase(Phase::Free)));
+        assert_eq!(b.started(0, true, 0), Err(LifeError::Phase(Phase::Free)));
+        assert_eq!(b.sent(0, 1), Err(LifeError::Phase(Phase::Free)));
         assert_eq!(b.ended(0, End::Killed), Err(LifeError::Phase(Phase::Free)));
         assert_eq!(b.reaped(0, Reap::Done { zeroed: true }), Err(LifeError::Phase(Phase::Free)));
         assert_eq!(b.reaped(0, Reap::Wait), Err(LifeError::Phase(Phase::Free)));
@@ -344,14 +405,14 @@ mod tests {
     fn a_kill_is_sent_once_per_life() {
         let mut b = Book::<1>::new();
         b.begin_start(0).unwrap();
-        b.started(0, true).unwrap();
+        b.started_at_boot(0).unwrap();
         assert_eq!(b.kill(0), Ok(true));
         assert_eq!(b.kill(0), Ok(false));
         b.ended(0, End::Killed).unwrap();
         assert_eq!(b.kill(0), Err(LifeError::Phase(Phase::Reaping)));
         b.reaped(0, Reap::Done { zeroed: true }).unwrap();
         b.begin_start(0).unwrap();
-        b.started(0, true).unwrap();
+        b.started_at_boot(0).unwrap();
         assert_eq!(b.kill(0), Ok(true), "the next life gets its own kill");
         assert_eq!(b.counters.kills, 1);
     }
@@ -362,7 +423,7 @@ mod tests {
         let ends = [End::Exit(77), End::Fault { cause: 7, tval: 0, pc: 0 }, End::Budget, End::Killed];
         for (i, e) in ends.into_iter().enumerate() {
             b.begin_start(i).unwrap();
-            b.started(i, true).unwrap();
+            b.started_at_boot(i).unwrap();
             b.ended(i, e).unwrap();
         }
         let c = b.counters;
@@ -375,12 +436,56 @@ mod tests {
         assert!(b.settled());
     }
 
+    /// review-659-2c M1: life A's OP_START reply, held back on core 1 while A ran and ended, must not book life B.
+    #[test]
+    fn a_late_start_reply_never_books_the_next_life() {
+        let mut b = Book::<1>::new();
+        b.begin_start(0).unwrap();
+        b.sent(0, 10).unwrap();
+        // A's end overtakes its reply: A was installed.
+        b.ended(0, End::Exit(0)).unwrap();
+        b.reaped(0, Reap::Done { zeroed: true }).unwrap();
+        b.begin_start(0).unwrap();
+        b.sent(0, 11).unwrap();
+        assert_eq!(b.started(0, true, 10), Err(LifeError::Stale), "A's late reply");
+        assert_eq!(b.phase(0), Some(Phase::Starting));
+        // B is refused: its own reply sends it to the reap, so the place cannot leak.
+        assert_eq!(b.started(0, false, 11), Ok(()));
+        assert_eq!(b.phase(0), Some(Phase::Reaping));
+        b.reaped(0, Reap::Done { zeroed: true }).unwrap();
+        assert!(b.settled());
+        assert_eq!((b.counters.started, b.counters.refused, b.counters.exits), (1, 1, 1));
+    }
+
+    /// review-659-2c L4: a reap that keeps waiting is counted once per life, a failure reported once per life.
+    #[test]
+    fn waits_and_failures_count_once_per_life() {
+        let mut b = Book::<1>::new();
+        b.begin_start(0).unwrap();
+        b.started_at_boot(0).unwrap();
+        b.ended(0, End::Killed).unwrap();
+        for _ in 0..5 {
+            assert_eq!(b.reaped(0, Reap::Wait), Ok(false));
+        }
+        assert!(b.first_failure(0));
+        assert!(!b.first_failure(0));
+        assert_eq!(b.counters.reap_waits, 1);
+        b.reaped(0, Reap::Done { zeroed: true }).unwrap();
+        b.begin_start(0).unwrap();
+        b.started_at_boot(0).unwrap();
+        b.ended(0, End::Killed).unwrap();
+        b.reaped(0, Reap::Wait).unwrap();
+        assert!(b.first_failure(0), "the next life reports again");
+        assert_eq!(b.counters.reap_waits, 2);
+    }
+
     #[test]
     fn a_snapshot_survives_the_mailbox() {
         let s = Snap { proc: 7, state: SNAP_BLOCKED, ticks: 9, syscalls: 3, cycles: 0x1_2345_6789 };
         assert_eq!(Snap::decode(s.encode()), Some(s));
         assert!(s.alive());
         assert_eq!(Snap::decode([0, 4, 0, 0, 0, 0]), None);
+        assert_eq!(Snap::decode([12, SNAP_BAD, 0, 0, 0, 0]), None, "no such process is not a READY one");
         assert!(!Snap::decode([0, SNAP_ENDED, 0, 0, 0, 0]).unwrap().alive());
     }
 
@@ -397,8 +502,8 @@ mod tests {
                 let before = (b.phase(i), b.counters);
                 let r = match op {
                     0 => b.begin_start(i).map(|_| ()),
-                    1 => b.started(i, true),
-                    2 => b.started(i, false),
+                    1 => b.started_at_boot(i),
+                    2 => b.sent(i, 9).and_then(|_| b.started(i, false, 9)),
                     3 => b.kill(i).map(|_| ()),
                     4 => b.ended(i, End::Killed),
                     _ => b.reaped(i, Reap::Done { zeroed: true }).map(|_| ()),
