@@ -1,11 +1,7 @@
 //! The command line (clap builder API: the derive macros pull a Unicode-3.0 dependency).
+use crate::badgecmd::{self, Env};
 use crate::error::{io, usage, BenchError, Result};
-use crate::esptool::After;
-use crate::lock::{self, BenchGuard};
-use crate::ops;
-use crate::port;
-use crate::transport::Ssh;
-use crate::{cycles, deploy, diag, image, loadram, perf, report};
+use crate::{image, perf, report};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use std::path::{Path, PathBuf};
 
@@ -84,13 +80,15 @@ fn def_run() -> Command {
                 .arg(Arg::new("slot").long("slot").help("app partition the image (and --recover) goes to: required with an image"))
                 .arg(Arg::new("reset-only").long("reset-only").action(ArgAction::SetTrue).help("write nothing: hard-reset and capture"))
                 .arg(secs("timeout", "30", "seconds until the run is cut off"))
-                .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner to appear"))
+                .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner to appear (at most --timeout)"))
                 .arg(Arg::new("console-baud").long("console-baud").value_parser(value_parser!(u32)).default_value("115200"))
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).help("ignore END, run to the timeout"))
                 .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
                 .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
                 .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
                 .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot when the run fails"))
+                .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
+                .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
                 .arg(hold_arg())
 }
 
@@ -155,13 +153,16 @@ fn def_loop() -> Command {
                 .arg(Arg::new("cycles").long("cycles").required(true).value_parser(value_parser!(u32).range(1..=10000)))
                 .arg(Arg::new("lifecycle").long("lifecycle").help("app id: start/stop cycles over the diag console instead of reboots"))
                 .arg(secs("timeout", "30", "seconds until a cycle is cut off"))
-                .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner"))
+                .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner (at most --timeout)"))
                 .arg(Arg::new("console-baud").long("console-baud").value_parser(value_parser!(u32)).default_value("115200"))
                 .arg(Arg::new("require").long("require").action(ArgAction::Append))
                 .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
                 .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot after a failed cycle"))
                 .arg(Arg::new("slot").long("slot").help("app partition for --recover (required with it)"))
                 .arg(Arg::new("stop-on-fail").long("stop-on-fail").action(ArgAction::SetTrue))
+                .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).hide(true))
+                .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
+                .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
                 .arg(Arg::new("commit").long("commit"))
                 .arg(Arg::new("config").long("config").action(ArgAction::Append).value_parser(report::parse_kv))
                 .arg(Arg::new("condition").long("condition").action(ArgAction::Append).value_parser(report::parse_kv))
@@ -177,37 +178,7 @@ fn def_check_image() -> Command {
         .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue))
 }
 
-fn cmd_deploy(m: &ArgMatches, env: &Env) -> Result<i32> {
-    let manifest = m.get_one::<PathBuf>("manifest").expect("required").clone();
-    let mut b = badge(m, env)?;
-    let done = deploy::deploy(&mut b.ssh, &b.port, &manifest, m.get_flag("erase-all"))?;
-    for w in &done {
-        println!("wrote {} bytes, sha256 {}, {}", w.bytes, w.sha256, w.target.describe());
-    }
-    println!("deploy: {} writes verified; hard-reset", done.len());
-    Ok(0)
-}
-
-fn cmd_recover(m: &ArgMatches, env: &Env) -> Result<i32> {
-    match (m.get_one::<PathBuf>("image"), m.get_one::<PathBuf>("backup")) {
-        (Some(p), None) => {
-            let slot = slot_arg(m, "recover --image")?;
-            let data = known_good(p)?;
-            let mut b = badge(m, env)?;
-            let w = deploy::recover_image(&mut b.ssh, &b.port, &data, &slot)?;
-            println!("recovered: {} bytes, sha256 {}, {}; hard-reset", w.bytes, w.sha256, w.target.describe());
-        }
-        (None, Some(p)) => {
-            let mut b = badge(m, env)?;
-            let done = deploy::recover_backup(&mut b.ssh, &b.port, p)?;
-            println!("restored {} regions from {}; hard-reset", done.len(), p.display());
-        }
-        _ => return usage("recover: give --image <known-good> or --backup <file>"),
-    }
-    Ok(0)
-}
-
-fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>) -> Result<i32> {
+pub(crate) fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>) -> Result<i32> {
     let r = report::BenchReport {
         commit: m.get_one::<String>("commit").cloned().unwrap_or_else(report::current_commit),
         config: opt_kv(m, "config"),
@@ -225,65 +196,8 @@ fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>) -> Result<i32> {
     Ok(if r.pass() { 0 } else { 1 })
 }
 
-fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
-    let cycles = *m.get_one::<u32>("cycles").expect("required");
-    let stop = m.get_flag("stop-on-fail");
-    if let Some(app) = m.get_one::<String>("lifecycle") {
-        let _b = badge(m, env)?; // the console belongs to the bench like any other badge step
-        let runs = cycles::lifecycle_loop(&mut diag::NotBuilt, app, cycles, stop)?;
-        return kv_report(m, runs);
-    }
-    let recover = match m.get_one::<PathBuf>("recover") {
-        Some(p) => Some((known_good(p)?, slot_arg(m, "loop --recover")?)),
-        None => None,
-    };
-    let o = cycles::LoopOpts {
-        cycles,
-        run: ops::RunOpts {
-            image: None,
-            secs: *m.get_one::<u32>("timeout").expect("default"),
-            boot_secs: *m.get_one::<u32>("boot-timeout").expect("default"),
-            console_baud: *m.get_one::<u32>("console-baud").expect("default"),
-            follow: false,
-            required: required(m),
-        },
-        recover,
-        stop_on_fail: stop,
-    };
-    if o.run.boot_secs > o.run.secs {
-        return usage("loop: --boot-timeout is longer than --timeout");
-    }
-    let mut b = badge(m, env)?;
-    let runs = cycles::reboot_loop(&mut b.ssh, &b.port, &o)?;
-    kv_report(m, runs)
-}
-
 fn opt_kv(m: &ArgMatches, id: &str) -> Vec<(String, String)> {
     m.get_many::<(String, String)>(id).into_iter().flatten().cloned().collect()
-}
-
-fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
-    let follow = m.get_flag("follow");
-    let secs = m.get_one::<u32>("timeout").copied().unwrap_or(if follow { 120 } else { 20 });
-    let input = loadram::read_input(m.get_one::<PathBuf>("image").expect("required"))?;
-    let bin = loadram::prepare(&input, loadram::elf2image_local)?;
-    let o = loadram::LoadRamOpts {
-        secs,
-        follow,
-        judge: ops::Judge {
-            required: m.get_many::<String>("require").into_iter().flatten().cloned().collect(),
-            follow,
-            need_banner: m.get_flag("require-banner"),
-        },
-    };
-    let mut b = badge(m, env)?;
-    let r = loadram::load_ram(&mut b.ssh, &b.port, &bin, &o)?;
-    if let Some(p) = m.get_one::<PathBuf>("log") {
-        write_file(p, r.log.as_bytes())?;
-    }
-    println!("\n{}", crate::logparse::render(&r.report, &r.problems));
-    print_perf(&r.log);
-    Ok(if r.pass() { 0 } else { 1 })
 }
 
 fn cmd_report(m: &ArgMatches) -> Result<i32> {
@@ -341,58 +255,6 @@ fn cmd_check_image(m: &ArgMatches) -> Result<i32> {
     Ok(if errs.is_empty() { 0 } else { 1 })
 }
 
-/// What every badge command needs: the validated port, the lock, the transport.
-pub struct Badge {
-    pub port: String,
-    pub ssh: Ssh,
-    _guard: BenchGuard,
-}
-
-/// Where a badge command finds the configured port, the flash host and the lock directory (tests inject their own).
-#[derive(Debug, Clone)]
-pub struct Env {
-    pub port: Option<String>,
-    pub host: Option<String>,
-    pub lock_dir: PathBuf,
-}
-
-impl Env {
-    pub fn from_system() -> Env {
-        Env {
-            port: port::read_config_line("port"),
-            host: std::env::var("BADGE_HOST").ok().or_else(|| port::read_config_line("host")),
-            lock_dir: lock::default_dir(),
-        }
-    }
-}
-
-/// The slot an image goes to: always named, never a default (which slot holds the owner's working image is not
-/// something to guess).
-fn slot_arg(m: &ArgMatches, what: &str) -> Result<String> {
-    m.get_one::<String>("slot")
-        .cloned()
-        .ok_or_else(|| BenchError::Usage(format!("{what} needs --slot <app partition>")))
-}
-
-/// A known-good image is checked before anything touches the badge, so a recovery can never fail on its own image.
-fn known_good(p: &Path) -> Result<Vec<u8>> {
-    let data = read_file(p)?;
-    deploy::check_known_good(&data, data.len() as u32, "the known-good image")?;
-    Ok(data)
-}
-
-/// Port first (no lock for a wrong port), then the lock, then the host: nothing reaches ssh before both checks.
-pub fn badge(m: &ArgMatches, env: &Env) -> Result<Badge> {
-    let p = m.get_one::<String>("port").cloned().unwrap_or_default();
-    port::validate_port(&p, env.port.as_deref())?;
-    let guard = lock::acquire(&env.lock_dir, m.get_flag("i-hold-bench"))?;
-    let Some(host) = env.host.as_ref().map(|h| h.split_whitespace().collect::<String>()) else {
-        return usage("no badge host: put its ssh name in ~/.config/why2025-badge/host (or BADGE_HOST)");
-    };
-    port::validate_host(&host)?;
-    Ok(Badge { port: p, ssh: Ssh { host, live: true }, _guard: guard })
-}
-
 pub fn read_file(p: &Path) -> Result<Vec<u8>> {
     std::fs::read(p).map_err(|e| BenchError::Usage(format!("cannot read {}: {e}", p.display())))
 }
@@ -401,27 +263,8 @@ pub fn write_file(p: &Path, data: &[u8]) -> Result<()> {
     std::fs::write(p, data).map_err(|e| io(&format!("write {}", p.display()), e))
 }
 
-fn cmd_write_region(m: &ArgMatches, env: &Env) -> Result<i32> {
-    let data = read_file(m.get_one::<PathBuf>("file").expect("required"))?;
-    let offset = *m.get_one::<u32>("offset").expect("required");
-    let mut b = badge(m, env)?;
-    let w = ops::write_region(&mut b.ssh, &b.port, offset, &data, m.get_flag("boot-region"), After::HardReset)?;
-    println!("wrote {} bytes, sha256 {}, {}; hard-reset", w.bytes, w.sha256, w.target.describe());
-    Ok(0)
-}
-
-fn cmd_read_region(m: &ArgMatches, env: &Env) -> Result<i32> {
-    let out = m.get_one::<PathBuf>("out").expect("required").clone();
-    let (offset, len) = (*m.get_one::<u32>("offset").expect("required"), *m.get_one::<u32>("len").expect("required"));
-    let mut b = badge(m, env)?;
-    let data = ops::read_region(&mut b.ssh, &b.port, offset, len)?;
-    write_file(&out, &data)?;
-    println!("read 0x{offset:x}+0x{len:x} into {}, sha256 {}; hard-reset", out.display(), ops::sha256_hex(&data));
-    Ok(0)
-}
-
 /// The PERF values a run printed, one line per metric (the ratchet is the `perf` subcommand's).
-fn print_perf(log: &str) {
+pub(crate) fn print_perf(log: &str) {
     for (metric, vals) in perf::parse_log(log).0 {
         let kv: Vec<String> = vals.iter().map(|(k, v)| format!("{k}={}", perf::fmt(Some(*v)))).collect();
         println!("PERF {metric} {}", kv.join(" "));
@@ -432,43 +275,6 @@ pub fn required(m: &ArgMatches) -> Vec<String> {
     let mut r = if m.get_flag("no-default-require") { Vec::new() } else { crate::logparse::default_required() };
     r.extend(m.get_many::<String>("require").into_iter().flatten().cloned());
     r
-}
-
-fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
-    let reset_only = m.get_flag("reset-only");
-    let image = match (m.get_one::<PathBuf>("image"), reset_only) {
-        (Some(_), true) => return usage("run: an image and --reset-only exclude each other"),
-        (None, false) => return usage("run: give the slot image, or --reset-only"),
-        (Some(p), false) => Some((read_file(p)?, slot_arg(m, "run <image>")?)),
-        (None, true) => None,
-    };
-    let o = ops::RunOpts {
-        image,
-        secs: *m.get_one::<u32>("timeout").expect("default"),
-        boot_secs: *m.get_one::<u32>("boot-timeout").expect("default"),
-        console_baud: *m.get_one::<u32>("console-baud").expect("default"),
-        follow: m.get_flag("follow"),
-        required: required(m),
-    };
-    if o.boot_secs > o.secs {
-        return usage("run: --boot-timeout is longer than --timeout");
-    }
-    let recover = match m.get_one::<PathBuf>("recover") {
-        Some(p) => Some((known_good(p)?, slot_arg(m, "run --recover")?)),
-        None => None,
-    };
-    let mut b = badge(m, env)?;
-    let r = ops::run(&mut b.ssh, &b.port, &o)?;
-    if let Some(p) = m.get_one::<PathBuf>("log") {
-        write_file(p, r.log.as_bytes())?;
-    }
-    println!("\n{}", crate::logparse::render(&r.report, &r.problems));
-    print_perf(&r.log);
-    if let (false, Some((img, slot))) = (r.pass(), recover) {
-        let w = deploy::recover_image(&mut b.ssh, &b.port, &img, &slot)?;
-        println!("recovered {slot} to the known-good image ({} bytes, sha256 {}); hard-reset", w.bytes, w.sha256);
-    }
-    Ok(if r.pass() { 0 } else { 1 })
 }
 
 /// Run the command line; returns the process exit code.
@@ -492,16 +298,16 @@ pub fn main_with(args: Vec<String>) -> i32 {
 /// Run parsed arguments against `env`.
 pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
     match m.subcommand() {
-        Some(("write-region", s)) => cmd_write_region(s, env),
-        Some(("read-region", s)) => cmd_read_region(s, env),
-        Some(("run", s)) => cmd_run(s, env),
-        Some(("load-ram", s)) => cmd_load_ram(s, env),
+        Some(("write-region", s)) => badgecmd::cmd_write_region(s, env),
+        Some(("read-region", s)) => badgecmd::cmd_read_region(s, env),
+        Some(("run", s)) => badgecmd::cmd_run(s, env),
+        Some(("load-ram", s)) => badgecmd::cmd_load_ram(s, env),
         Some(("report", s)) => cmd_report(s),
         Some(("perf", s)) => cmd_perf(s),
         Some(("check-image", s)) => cmd_check_image(s),
-        Some(("deploy", s)) => cmd_deploy(s, env),
-        Some(("recover", s)) => cmd_recover(s, env),
-        Some(("loop", s)) => cmd_loop(s, env),
+        Some(("deploy", s)) => badgecmd::cmd_deploy(s, env),
+        Some(("recover", s)) => badgecmd::cmd_recover(s, env),
+        Some(("loop", s)) => badgecmd::cmd_loop(s, env),
         _ => usage("unknown command"),
     }
 }
@@ -567,7 +373,7 @@ mod tests {
         let env = Env { port: None, host: Some("flash-host".into()), lock_dir: d.join("logs") };
         for a in badge_commands(&d) {
             assert!(refusal(&a, &env).contains("port"), "{a:?}");
-            assert!(!d.join("logs").join(lock::BENCH_LOCK).exists(), "{a:?}: no lock for a wrong port");
+            assert!(!d.join("logs").join(crate::lock::BENCH_LOCK).exists(), "{a:?}: no lock for a wrong port");
         }
     }
 
@@ -575,7 +381,7 @@ mod tests {
     fn every_badge_command_refuses_while_main_holds_the_bench() {
         let d = crate::lock::tests::tmpdir("cli-lock");
         std::fs::create_dir_all(d.join("logs")).unwrap();
-        std::fs::write(d.join("logs").join(lock::BENCH_LOCK), b"").unwrap();
+        std::fs::write(d.join("logs").join(crate::lock::BENCH_LOCK), b"").unwrap();
         let env = Env { port: Some(P.into()), host: Some("flash-host".into()), lock_dir: d.join("logs") };
         for a in badge_commands(&d) {
             assert!(refusal(&a, &env).contains("main holds the bench"), "{a:?}");

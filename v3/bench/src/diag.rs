@@ -1,163 +1,141 @@
-//! The diag console line protocol for app lifecycle loops (#661 designs it, #660 builds the kernel side; until then
-//! [`NotBuilt`] is the only [`DiagConsole`] and a lifecycle loop stops with a bench error).
+//! The diag console client for app lifecycle loops, against the reply grammar of `v3/kcore/src/console.rs` (#660):
+//! a reply is lines `tag key=value ...` and ends with exactly one terminator line, `ok` or `err reason=<token>`.
+//! Values never contain a space or `=`.
 //!
-//! One request line, then reply lines until the one that closes it:
-//!
-//! ```text
-//! > DIAG <seq> <verb> key=value ...
-//! < DIAG <seq> <status> key=value ...     status: ok | err | busy
-//! ```
-//!
-//! - `seq` is 1..=65535 and matches a reply to its request (other console output in between is ignored);
-//! - verbs are a closed set ([`Verb`]): `ping`, `app.list`, `app.start name=<id>`, `app.stop name=<id>`,
-//!   `app.status name=<id>`, `mem`; nothing on air, nothing that writes flash;
-//! - keys are `[a-z0-9_.]{1,32}`; values are `[A-Za-z0-9._:/-]{0,64}` and anything else is percent-encoded
-//!   (`%20`), so a line never carries a control character, a space inside a value or a second protocol line;
-//! - a reply line is at most 256 bytes; `err` replies carry `why=<code>`.
-use crate::error::{bench, Result};
+//! Commands are a closed set ([`Cmd`]): the read-only records plus `run <app>` and `kill <pid>`, nothing that
+//! transmits or writes flash. The transport is the running serial logger's console socket ([`Remote::Console`]): the
+//! logger keeps the port, so nothing is paused and the owner's log shows every line (`>> run heartbeat`).
+use crate::error::{bench, BenchError, Result};
+use crate::remote::Remote;
+use crate::transport::Transport;
 
-pub const MAX_LINE: usize = 256;
+/// Longest app name `run` accepts (console.rs APP_NAME_MAX).
+pub const APP_NAME_MAX: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verb {
-    Ping,
-    AppList,
-    AppStart,
-    AppStop,
-    AppStatus,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd {
+    Ver,
+    Boot,
+    Up,
+    Clk,
     Mem,
+    Ps,
+    Ipc,
+    Faults,
+    Wdt,
+    Run(String),
+    Kill(u8),
 }
 
-impl Verb {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Verb::Ping => "ping",
-            Verb::AppList => "app.list",
-            Verb::AppStart => "app.start",
-            Verb::AppStop => "app.stop",
-            Verb::AppStatus => "app.status",
-            Verb::Mem => "mem",
-        }
-    }
-    fn needs_name(self) -> bool {
-        matches!(self, Verb::AppStart | Verb::AppStop | Verb::AppStatus)
+/// The console's own AppName rule: 1..=16 of `[a-z0-9_-]`.
+pub fn app_name_ok(s: &str) -> bool {
+    (1..=APP_NAME_MAX).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+impl Cmd {
+    pub fn line(&self) -> std::result::Result<String, String> {
+        Ok(match self {
+            Cmd::Ver => "ver".into(),
+            Cmd::Boot => "boot".into(),
+            Cmd::Up => "up".into(),
+            Cmd::Clk => "clk".into(),
+            Cmd::Mem => "mem".into(),
+            Cmd::Ps => "ps".into(),
+            Cmd::Ipc => "ipc".into(),
+            Cmd::Faults => "faults".into(),
+            Cmd::Wdt => "wdt".into(),
+            Cmd::Run(app) if app_name_ok(app) => format!("run {app}"),
+            Cmd::Run(app) => return Err(format!("'{app}' is not an app name ([a-z0-9_-], 1..16)")),
+            Cmd::Kill(0) => return Err("pid 0 is the kernel".into()),
+            Cmd::Kill(pid) => format!("kill {pid}"),
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request {
-    pub seq: u16,
-    pub verb: Verb,
-    pub args: Vec<(String, String)>,
+pub struct Record {
+    pub tag: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl Record {
+    pub fn get(&self, k: &str) -> Option<&str> {
+        self.fields.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
-    pub seq: u16,
-    pub status: String,
-    pub fields: Vec<(String, String)>,
+    pub records: Vec<Record>,
+    /// None = `ok`; Some(reason) = `err reason=<token>`.
+    pub err: Option<String>,
 }
 
 impl Reply {
-    pub fn get(&self, k: &str) -> Option<&str> {
-        self.fields.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str())
-    }
-    pub fn ok(&self) -> bool {
-        self.status == "ok"
+    pub fn find<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = &'a Record> + 'a {
+        self.records.iter().filter(move |r| r.tag == tag)
     }
 }
 
-fn key_ok(k: &str) -> bool {
-    (1..=32).contains(&k.len())
-        && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
-}
-
-fn plain(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"._:/-".contains(&b)
-}
-
-pub fn encode_value(v: &str) -> String {
-    v.bytes().map(|b| if plain(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-pub fn decode_value(v: &str) -> Option<String> {
-    let b = v.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(h, 16).ok()?);
-            i += 3;
-        } else if plain(b[i]) {
-            out.push(b[i]);
-            i += 1;
-        } else {
-            return None;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-impl Request {
-    pub fn new(seq: u16, verb: Verb, name: Option<&str>) -> std::result::Result<Request, String> {
-        if seq == 0 {
-            return Err("seq starts at 1".into());
-        }
-        let args = match (verb.needs_name(), name) {
-            (true, Some(n))
-                if !n.is_empty()
-                    && n.len() <= 32
-                    && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') =>
-            {
-                vec![("name".to_string(), n.to_string())]
-            }
-            (true, _) => return Err(format!("{} needs name=<app id> ([a-z0-9_-], 1..32)", verb.as_str())),
-            (false, None) => Vec::new(),
-            (false, Some(_)) => return Err(format!("{} takes no name", verb.as_str())),
-        };
-        Ok(Request { seq, verb, args })
-    }
-
-    pub fn line(&self) -> String {
-        let mut s = format!("DIAG {} {}", self.seq, self.verb.as_str());
-        for (k, v) in &self.args {
-            s.push_str(&format!(" {k}={}", encode_value(v)));
-        }
-        s
-    }
-}
-
-/// The reply line for `seq`, or None for any other console line (also a malformed one).
-pub fn parse_reply(line: &str, seq: u16) -> Option<Reply> {
-    if line.len() > MAX_LINE {
-        return None;
-    }
-    let mut w = line.trim_end_matches(['\r', '\n']).split(' ');
-    (w.next()? == "DIAG").then_some(())?;
-    let s: u16 = w.next()?.parse().ok()?;
-    let status = w.next().filter(|s| matches!(*s, "ok" | "err" | "busy"))?;
+/// One record line, or None for any other console output (an app's or the kernel's own log line in between).
+fn record(line: &str) -> Option<Record> {
+    let mut w = line.split(' ');
+    let tag = w.next().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_lowercase()))?;
     let fields = w
-        .map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            key_ok(k).then_some(())?;
-            Some((k.to_string(), decode_value(v)?))
-        })
+        .map(|kv| kv.split_once('=').filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| (k.into(), v.into())))
         .collect::<Option<Vec<_>>>()?;
-    (s == seq).then(|| Reply { seq, status: status.into(), fields })
+    Some(Record { tag: tag.into(), fields })
 }
 
-/// The transport for diag requests: the console through the serial logger's socket once #660 exists.
-pub trait DiagConsole {
-    fn request(&mut self, req: &Request) -> Result<Reply>;
-}
-
-/// The stub until #660: every request is a bench error, so no lifecycle loop can pass by accident.
-pub struct NotBuilt;
-impl DiagConsole for NotBuilt {
-    fn request(&mut self, req: &Request) -> Result<Reply> {
-        bench(format!("the diag console is #660, not built yet ({})", req.line()))
+/// Parse what came back for one command. The logger echoes the sent line as `>> ...`; its notes start `--- `.
+pub fn parse_reply(text: &str) -> std::result::Result<Reply, String> {
+    let mut records = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.starts_with(">> ") || line.starts_with("--- ") {
+            if line.starts_with("--- refused") {
+                return Err(line.to_string());
+            }
+            continue;
+        }
+        if line == "ok" {
+            return Ok(Reply { records, err: None });
+        }
+        if let Some(reason) = line.strip_prefix("err reason=") {
+            return Ok(Reply { records, err: Some(reason.to_string()) });
+        }
+        if let Some(r) = record(line) {
+            records.push(r);
+        }
     }
+    Err("no ok or err line in the reply".into())
+}
+
+/// Send one command and parse its reply.
+pub fn request(t: &mut dyn Transport, port: &str, cmd: &Cmd) -> Result<Reply> {
+    let line = cmd.line().map_err(BenchError::Usage)?;
+    let out = t.run(&Remote::Console { port: port.to_string(), line: line.clone() })?;
+    match out.code {
+        0 => {}
+        3 => return bench("the diag console needs the serial logger running (its socket is not usable for this port)"),
+        c => return bench(format!("console client exit {c} for '{line}'")),
+    }
+    parse_reply(&out.text()).map_err(|e| BenchError::Bench(format!("'{line}': {e}")))
+}
+
+/// The pids of live (not zombie) processes named `app` in a `ps` reply.
+pub fn live_pids(r: &Reply, app: &str) -> Vec<u8> {
+    r.find("proc")
+        .filter(|p| p.get("name") == Some(app) && p.get("state") != Some("zombie"))
+        .filter_map(|p| p.get("pid")?.parse().ok())
+        .collect()
+}
+
+fn faults(t: &mut dyn Transport, port: &str) -> Result<u64> {
+    let r = request(t, port, &Cmd::Faults)?;
+    let n = r.find("faults").next().and_then(|f| f.get("count")?.parse().ok()).unwrap_or(0);
+    Ok(n)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,28 +144,44 @@ pub struct CycleOutcome {
     pub problems: Vec<String>,
 }
 
-/// One app lifecycle cycle: start, status must say running, stop, status must say stopped.
-pub fn lifecycle_cycle(c: &mut dyn DiagConsole, app: &str, cycle: u32, seq: &mut u16) -> Result<CycleOutcome> {
+/// One app lifecycle: `run <app>` is accepted, the app shows up in `ps`, `kill <pid>` is accepted, it is gone from
+/// `ps`, and `faults` counted nothing new. `polls` bounds each wait for `ps` to show the change.
+pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32, polls: u32) -> Result<CycleOutcome> {
     let mut problems = Vec::new();
-    let steps = [
-        (Verb::AppStart, None),
-        (Verb::AppStatus, Some("running")),
-        (Verb::AppStop, None),
-        (Verb::AppStatus, Some("stopped")),
-    ];
-    for (verb, want) in steps {
-        *seq = seq.checked_add(1).unwrap_or(1);
-        let req = Request::new(*seq, verb, Some(app)).map_err(crate::error::BenchError::Usage)?;
-        let r = c.request(&req)?;
-        if !r.ok() {
-            problems.push(format!("{} {}: {} {}", verb.as_str(), app, r.status, r.get("why").unwrap_or("")));
+    let before = faults(t, port)?;
+    let run = request(t, port, &Cmd::Run(app.into()))?;
+    if let Some(e) = run.err {
+        problems.push(format!("run {app}: err {e}"));
+        return Ok(CycleOutcome { cycle, problems });
+    }
+    let mut pid = None;
+    for _ in 0..polls {
+        if let Some(p) = live_pids(&request(t, port, &Cmd::Ps)?, app).first() {
+            pid = Some(*p);
             break;
         }
-        if let Some(w) = want {
-            if r.get("state") != Some(w) {
-                problems.push(format!("{} {app}: state {} (want {w})", verb.as_str(), r.get("state").unwrap_or("?")));
+    }
+    let Some(pid) = pid else {
+        problems.push(format!("{app} never showed up in ps"));
+        return Ok(CycleOutcome { cycle, problems });
+    };
+    if let Some(e) = request(t, port, &Cmd::Kill(pid))?.err {
+        problems.push(format!("kill {pid}: err {e}"));
+    } else {
+        let mut gone = false;
+        for _ in 0..polls {
+            if !live_pids(&request(t, port, &Cmd::Ps)?, app).contains(&pid) {
+                gone = true;
+                break;
             }
         }
+        if !gone {
+            problems.push(format!("{app} (pid {pid}) still in ps after kill"));
+        }
+    }
+    let after = faults(t, port)?;
+    if after > before {
+        problems.push(format!("{} new fault(s) during the cycle", after - before));
     }
     Ok(CycleOutcome { cycle, problems })
 }
@@ -195,62 +189,68 @@ pub fn lifecycle_cycle(c: &mut dyn DiagConsole, app: &str, cycle: u32, seq: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::region::tests::badge_table;
+    use crate::transport::fake::FakeBadge;
+
+    const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
 
     #[test]
-    fn requests_render_with_a_closed_verb_set() {
-        assert_eq!(
-            Request::new(7, Verb::AppStart, Some("heartbeat")).unwrap().line(),
-            "DIAG 7 app.start name=heartbeat"
-        );
-        assert_eq!(Request::new(1, Verb::Ping, None).unwrap().line(), "DIAG 1 ping");
-        assert!(Request::new(1, Verb::AppStart, None).is_err());
-        assert!(Request::new(1, Verb::AppStart, Some("a b")).is_err());
-        assert!(Request::new(1, Verb::Ping, Some("x")).is_err());
-        assert!(Request::new(0, Verb::Ping, None).is_err());
+    fn commands_are_a_closed_set() {
+        assert_eq!(Cmd::Run("heartbeat".into()).line().unwrap(), "run heartbeat");
+        assert_eq!(Cmd::Kill(3).line().unwrap(), "kill 3");
+        assert!(Cmd::Run("Heart beat".into()).line().is_err());
+        assert!(Cmd::Run("a".repeat(17)).line().is_err());
+        assert!(Cmd::Kill(0).line().is_err());
     }
 
     #[test]
-    fn replies_parse_and_match_their_seq() {
-        let r = parse_reply("DIAG 7 ok name=heartbeat state=running pid=3\r\n", 7).unwrap();
-        assert!(r.ok());
-        assert_eq!(r.get("state"), Some("running"));
-        assert_eq!(parse_reply("DIAG 8 ok", 7), None, "another request's reply");
-        assert_eq!(parse_reply("CHECK x PASS", 7), None);
-        assert_eq!(parse_reply("DIAG 7 maybe", 7), None);
-        assert_eq!(parse_reply("DIAG 7 ok BAD=1", 7), None);
-        assert_eq!(parse_reply(&format!("DIAG 7 ok k={}", "a".repeat(300)), 7), None);
-        assert_eq!(parse_reply("DIAG 7 err why=no%20such%20app", 7).unwrap().get("why"), Some("no such app"));
+    fn replies_follow_the_console_grammar() {
+        let r = parse_reply(">> ps\nps count=2\nproc pid=1 name=init state=run cycles=9\nI (5) app: noise\nproc pid=3 name=heartbeat state=ready cycles=1\nok\n").unwrap();
+        assert_eq!(r.err, None);
+        assert_eq!(live_pids(&r, "heartbeat"), [3]);
+        let e = parse_reply("err reason=unknown_command\n").unwrap();
+        assert_eq!(e.err.as_deref(), Some("unknown_command"));
+        assert!(parse_reply("ps count=0\n").is_err(), "no terminator");
+        assert!(parse_reply("--- refused: port lost\n").is_err());
+        let z = parse_reply("proc pid=3 name=heartbeat state=zombie cycles=1\nok\n").unwrap();
+        assert!(live_pids(&z, "heartbeat").is_empty());
+    }
+
+    fn console(replies: &[&str]) -> FakeBadge {
+        let mut b = FakeBadge::new(&badge_table());
+        b.console = replies.iter().map(|s| s.to_string()).collect();
+        b
     }
 
     #[test]
-    fn values_round_trip_and_never_carry_spaces_or_controls() {
-        for v in ["plain", "a b", "x\ny", "100%", "ünï"] {
-            let e = encode_value(v);
-            assert!(e.bytes().all(|b| plain(b) || b == b'%'), "{e}");
-            assert_eq!(decode_value(&e).as_deref(), Some(v));
-        }
-        assert_eq!(decode_value("a b"), None);
-        assert_eq!(decode_value("%G1"), None);
-    }
-
-    struct Fake(Vec<&'static str>);
-    impl DiagConsole for Fake {
-        fn request(&mut self, req: &Request) -> Result<Reply> {
-            let r = self.0.remove(0);
-            parse_reply(&format!("DIAG {} {r}", req.seq), req.seq).ok_or(crate::error::BenchError::Bench("bad".into()))
-        }
+    fn a_clean_lifecycle_passes() {
+        let mut b = console(&[
+            "faults count=0\nok",
+            "run app=heartbeat state=requested\nok",
+            "ps count=1\nproc pid=4 name=heartbeat state=ready cycles=0\nok",
+            "kill pid=4 state=requested\nok",
+            "ps count=0\nok",
+            "faults count=0\nok",
+        ]);
+        let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 3).unwrap();
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
+        assert!(b.log.iter().any(|s| s.contains("--session")));
+        assert!(!b.log.iter().any(|s| s.contains(".pause")), "the console never pauses the logger");
     }
 
     #[test]
-    fn a_lifecycle_cycle_checks_each_state() {
-        let mut seq = 0;
-        let mut ok = Fake(vec!["ok", "ok state=running", "ok", "ok state=stopped"]);
-        assert!(lifecycle_cycle(&mut ok, "heartbeat", 1, &mut seq).unwrap().problems.is_empty());
-        assert_eq!(seq, 4);
-        let mut stuck = Fake(vec!["ok", "ok state=running", "ok", "ok state=running"]);
-        assert_eq!(lifecycle_cycle(&mut stuck, "heartbeat", 2, &mut seq).unwrap().problems.len(), 1);
-        let mut err = Fake(vec!["err why=no_such_app"]);
-        assert!(lifecycle_cycle(&mut err, "nope", 3, &mut seq).unwrap().problems[0].contains("no_such_app"));
-        assert!(lifecycle_cycle(&mut NotBuilt, "heartbeat", 1, &mut seq).is_err(), "the stub never passes");
+    fn a_stuck_app_a_refused_run_and_a_new_fault_fail() {
+        let mut b = console(&[
+            "faults count=1\nok",
+            "run app=heartbeat state=requested\nok",
+            "proc pid=4 name=heartbeat state=run cycles=0\nok",
+            "kill pid=4 state=requested\nok",
+            "proc pid=4 name=heartbeat state=run cycles=5\nok",
+            "faults count=2\nok",
+        ]);
+        let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 1).unwrap();
+        assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
+        let mut b = console(&["faults count=0\nok", "err reason=bad_app_name\nok"]);
+        assert!(lifecycle_cycle(&mut b, P, "nope", 2, 1).unwrap().problems[0].contains("bad_app_name"));
     }
 }

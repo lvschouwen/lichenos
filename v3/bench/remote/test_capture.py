@@ -12,26 +12,82 @@ P = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
 
 class ArgTests(unittest.TestCase):
     def test_reset_and_load_ram_parse(self):
-        self.assertEqual(capture.parse_args(["reset", P, "30", "10", "460800", "115200", "0"]),
-                         ("reset", P, 30, 10, 460800, 115200, False, None))
-        got = capture.parse_args(["load-ram", P, "20", "20", "460800", "115200", "1", capture.IMAGE])
-        self.assertEqual(got[6:], (True, capture.IMAGE))
+        self.assertEqual(capture.parse_args(["reset", P, "30", "10", "460800", "115200", "0", "0"]),
+                         ("reset", P, 30, 10, 460800, 115200, False, 0, None))
+        got = capture.parse_args(["load-ram", P, "20", "20", "460800", "115200", "1", "0", capture.IMAGE])
+        self.assertEqual(got[6:], (True, 0, capture.IMAGE))
+        self.assertEqual(capture.parse_args(["reset", P, "60", "10", "460800", "115200", "0", "10"])[7], 10)
 
     def test_anything_else_is_refused(self):
         bad = [
-            ["erase", P, "30", "10", "460800", "115200", "0"],
-            ["reset", "/dev/ttyUSB0", "30", "10", "460800", "115200", "0"],
-            ["reset", P + ";reboot", "30", "10", "460800", "115200", "0"],
-            ["reset", P, "30", "40", "460800", "115200", "0"],
-            ["reset", P, "30", "0", "460800", "115200", "0"],
-            ["reset", P, "-1", "10", "460800", "115200", "0"],
-            ["reset", P, "30", "10", "460800", "115200", "2"],
-            ["reset", P, "30", "10", "460800", "115200", "0", "extra"],
-            ["load-ram", P, "20", "10", "460800", "115200", "0", "/tmp/other.bin"],
-            ["load-ram", P, "20", "10", "460800", "115200", "0"],
+            ["erase", P, "30", "10", "460800", "115200", "0", "0"],
+            ["reset", "/dev/ttyUSB0", "30", "10", "460800", "115200", "0", "0"],
+            ["reset", P + ";reboot", "30", "10", "460800", "115200", "0", "0"],
+            ["reset", P, "30", "40", "460800", "115200", "0", "0"],
+            ["reset", P, "30", "0", "460800", "115200", "0", "0"],
+            ["reset", P, "-1", "10", "460800", "115200", "0", "0"],
+            ["reset", P, "30", "10", "460800", "115200", "2", "0"],
+            ["reset", P, "30", "10", "460800", "115200", "0", "0", "extra"],
+            ["load-ram", P, "20", "10", "460800", "115200", "0", "0", "/tmp/other.bin"],
+            ["load-ram", P, "20", "10", "460800", "115200", "0", "0"],
         ]
         for argv in bad:
             self.assertIsNone(capture.parse_args(argv), argv)
+
+
+class FakeSerial:
+    def __init__(self, chunks, clock):
+        self.chunks, self.clock, self.in_waiting = list(chunks), clock, 0
+
+    def read(self, n):
+        self.clock.t += 0.1
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+class ReadTests(unittest.TestCase):
+    def run_read(self, chunks, secs=5, boot=2, follow=False, ready=0):
+        clock = Clock()
+        orig = capture.time.monotonic
+        capture.time.monotonic = clock
+        out = io.BytesIO()
+        old = sys.stdout
+        sys.stdout = io.TextIOWrapper(out)
+        try:
+            times = capture.Times(clock)
+            rc = capture.read_until(FakeSerial(chunks, clock), secs, boot, follow, ready, None, times)
+        finally:
+            sys.stdout.flush()
+            sys.stdout = old
+            capture.time.monotonic = orig
+        return rc, times
+
+    def test_end_and_timing(self):
+        rc, t = self.run_read([b"rst:0x1\n", b"lichen-v3 x platform esp32p4\n", b"END ok\n"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.line(), "--- capture banner_ms=200 ready_ms=-")
+
+    def test_endless_is_not_end(self):
+        rc, _ = self.run_read([b"lichen-v3 x platform p\n", b"ENDLESS\n"], secs=1)
+        self.assertEqual(rc, 3)
+
+    def test_no_banner(self):
+        rc, _ = self.run_read([b"noise\n"] * 40, secs=10, boot=2)
+        self.assertEqual(rc, 5)
+
+    def test_prod_settles_after_kernel_ready(self):
+        rc, t = self.run_read([b"lichen-v3 x platform p\n", b"kernel ready\n"] + [b"tick\n"] * 100, secs=60, ready=1)
+        self.assertEqual(rc, 0)
+        self.assertEqual(t.ready, 200)
+        rc, _ = self.run_read([b"lichen-v3 x platform p\n"] + [b"tick\n"] * 100, secs=3, ready=1)
+        self.assertEqual(rc, 3)
 
 
 class MirrorTests(unittest.TestCase):

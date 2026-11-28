@@ -39,7 +39,7 @@ pub fn mask_mac(data: &[u8]) -> Vec<u8> {
 /// What of a command's output is masked: the badge's own text (esptool, the UART capture), never a file download.
 pub fn shown(cmd: &Remote, data: &[u8]) -> Vec<u8> {
     match cmd {
-        Remote::Esptool(_) | Remote::Capture(_) => mask_mac(data),
+        Remote::Esptool(_) | Remote::Capture(_) | Remote::Console { .. } => mask_mac(data),
         _ => data.to_vec(),
     }
 }
@@ -57,6 +57,15 @@ pub trait Transport {
     fn put(&mut self, data: &[u8], f: RemoteFile) -> Result<()>;
     /// Read the fixed remote file `f`.
     fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>>;
+    /// Append one line to the owner's serial log on the flash host. The only writer of `--- lichen-bench` lines:
+    /// callers go through `benchlog::log`, which builds and sanitises the text.
+    fn log_line(&mut self, text: &str) -> Result<()> {
+        let out = self.run(&Remote::LogLine(text.to_string()))?;
+        if out.code != 0 {
+            return bench(format!("appending to the serial log failed (exit {})", out.code));
+        }
+        Ok(())
+    }
 }
 
 /// ssh to the flash host. The host is validated by `cli::badge` (`port::validate_host`); `--` ends ssh's options before it, and the
@@ -200,6 +209,10 @@ pub mod fake {
         /// After this many verified writes the chip answers as another one (a refusal halfway through a job).
         pub chip_after_writes: Option<(usize, String)>,
         writes: usize,
+        /// Every `--- lichen-bench` line written to the serial log, in order.
+        pub serial_log: Vec<String>,
+        /// Console replies, one per Console command, in order.
+        pub console: Vec<String>,
     }
 
     impl FakeBadge {
@@ -220,6 +233,8 @@ pub mod fake {
                 resets: 0,
                 chip_after_writes: None,
                 writes: 0,
+                serial_log: Vec::new(),
+                console: Vec::new(),
             }
         }
 
@@ -304,6 +319,15 @@ pub mod fake {
                     Output { code: 0, stdout: format!("{hex}  {}\n", f.name()).into_bytes() }
                 }
                 Remote::Esptool(inv) => self.esptool(inv),
+                Remote::LogLine(_) => Output::default(),
+                Remote::Console { .. } => {
+                    let reply = if self.console.is_empty() {
+                        "err reason=no_reply".to_string()
+                    } else {
+                        self.console.remove(0)
+                    };
+                    Output { code: 0, stdout: reply.into_bytes() }
+                }
                 Remote::Capture(c) => {
                     if self.chip != "ESP32-P4" {
                         return Ok(Output { code: 4, stdout: Vec::new() });
@@ -330,6 +354,12 @@ pub mod fake {
         fn get(&mut self, f: RemoteFile) -> Result<Vec<u8>> {
             self.ops.push(Remote::Get(f));
             Ok(self.files.get(&f).cloned().unwrap_or_default())
+        }
+
+        fn log_line(&mut self, text: &str) -> Result<()> {
+            render(&Remote::LogLine(text.to_string())).map_err(crate::error::BenchError::Refused)?;
+            self.serial_log.push(text.to_string());
+            Ok(())
         }
     }
 }

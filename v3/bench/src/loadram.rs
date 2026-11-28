@@ -111,6 +111,7 @@ pub fn load_ram(t: &mut dyn Transport, port: &str, bin: &[u8], o: &LoadRamOpts) 
         baud: crate::esptool::BAUD,
         console_baud: 115200,
         follow: o.follow,
+        ready_secs: 0,
     };
     ops::judge(t.run(&Remote::Capture(cap))?, &Judge { follow: o.follow, ..o.judge.clone() }, None)
 }

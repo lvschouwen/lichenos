@@ -6,8 +6,16 @@
 //! # kind  where   file
 //! stage   0x2000  stage.bin              # the v3 boot stage (#615), <= 24 KB, an ESP image for the P4
 //! table   0x8000  partition-table.bin    # validated as a table (MD5, nothing below 0x9000, no overlap)
-//! slot    ota_0   kernel.bin             # an app partition by name, from the manifest's table if it has one
+//! blank   bootstate_a  -                 # a data partition erased to 0xFF (bootstate: no record = UNKNOWN, bootable)
+//! blank   bootstate_b  -
+//! slot    kernel_a  kernel.bin           # an app partition by name, from the manifest's table if it has one
+//! slot    kernel_b  kernel.bin
 //! ```
+//!
+//! That is the v3 Foundation layout of #616 (stage 0x2000, table 0x8000, two bootstate sectors, kernel_a/kernel_b);
+//! the first cutover from v2 is the same manifest with `--erase-all`. The table file comes from boot-core's layout
+//! generator (#615, `v3/boot/boot-core` `layout`, not landed yet): lichen-bench takes every offset and name from that
+//! table, never from constants of its own, so it follows the layout without a change here.
 //!
 //! Everything is planned and checked before the first byte is written: every file read once, the table parsed,
 //! every slot placed and its image verified with the stage's own parser (boot-core: magic, chip id, checksum,
@@ -44,6 +52,8 @@ pub enum Where {
 pub enum Kind {
     Stage,
     Table,
+    /// A data partition erased to 0xFF (the file column is `-`).
+    Blank,
     Slot,
 }
 
@@ -65,8 +75,15 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Entry>> {
         }
         let w: Vec<&str> = line.split_whitespace().collect();
         let [kind, at, file] = w[..] else {
-            return usage(format!("manifest line {}: expected '<stage|table|slot> <where> <file>'", n + 1));
+            return usage(format!("manifest line {}: expected '<stage|table|blank|slot> <where> <file>'", n + 1));
         };
+        if kind == "blank" {
+            if file != "-" {
+                return usage(format!("manifest line {}: a blank line takes '-' as its file", n + 1));
+            }
+            out.push(Entry { kind: Kind::Blank, at: Where::Slot(at.to_string()), file: "-".into(), line: n + 1 });
+            continue;
+        }
         if file.starts_with('/') || file.split('/').any(|p| p == ".." || p.is_empty()) {
             return usage(format!(
                 "manifest line {}: '{file}' must be a relative path inside the manifest's directory",
@@ -130,7 +147,8 @@ fn rank(k: &Kind) -> u8 {
     match k {
         Kind::Stage => 0,
         Kind::Table => 1,
-        Kind::Slot => 2,
+        Kind::Blank => 2,
+        Kind::Slot => 3,
     }
 }
 
@@ -154,6 +172,22 @@ fn slot_step(t: std::result::Result<&Table, &str>, name: &str, data: &[u8], what
     check_known_good(data, p.size, &what)?;
     region::check(Ok(t), p.offset, data.len() as u64, false)?;
     Ok(Step { offset: p.offset, data: data.to_vec(), boot_region: false, what })
+}
+
+/// A data partition erased to 0xFF (written as 0xFF bytes and verified like any other write).
+fn blank_step(t: std::result::Result<&Table, &str>, name: &str, what: String) -> Result<Step> {
+    let t = t.map_err(|why| BenchError::Refused(format!("{what}: no table to find '{name}' in: {why}")))?;
+    let Some(p) = region::find_by_name(t, name) else {
+        return refused(format!("{what}: no partition '{name}'"));
+    };
+    if p.ptype == TYPE_APP {
+        return refused(format!("{what}: '{name}' is an app slot: blank takes data partitions only"));
+    }
+    if p.size > 0x10_0000 {
+        return refused(format!("{what}: '{name}' is {} bytes: blank is for small records (at most 1 MB)", p.size));
+    }
+    region::check(Ok(t), p.offset, p.size as u64, false)?;
+    Ok(Step { offset: p.offset, data: vec![0xFF; p.size as usize], boot_region: false, what })
 }
 
 /// What a slot image (and a known-good image for recovery) must be: an ESP image the v3 stage accepts within
@@ -210,6 +244,7 @@ pub fn plan(
             }
             (Kind::Table, Where::Offset(o)) => Step { offset: *o, data: data.clone(), boot_region: true, what },
             (Kind::Slot, Where::Slot(name)) => slot_step(table, name, data, what)?,
+            (Kind::Blank, Where::Slot(name)) => blank_step(table, name, what)?,
             _ => return usage(format!("{what}: kind and place do not match")),
         };
         if step.boot_region {
@@ -237,6 +272,7 @@ pub fn execute(
             PAUSE_REFUSED => return refused("the serial logger did not release the port"),
             c => return bench(format!("chip erase failed: esptool exit {c}")),
         }
+        crate::benchlog::log(t, "whole chip erased (deploy cutover)");
     }
     let mut done = Vec::new();
     for (i, s) in steps.iter().enumerate() {
@@ -260,7 +296,10 @@ pub fn deploy(t: &mut dyn Transport, port: &str, manifest: &Path, erase_all: boo
         std::fs::read_to_string(manifest).map_err(|e| BenchError::Usage(format!("{}: {e}", manifest.display())))?;
     let entries = parse_manifest(&text)?;
     let dir = manifest.parent().unwrap_or(Path::new("."));
-    let files = entries.iter().map(|e| crate::cli::read_file(&dir.join(&e.file))).collect::<Result<Vec<_>>>()?;
+    let files = entries
+        .iter()
+        .map(|e| if e.kind == Kind::Blank { Ok(Vec::new()) } else { crate::cli::read_file(&dir.join(&e.file)) })
+        .collect::<Result<Vec<_>>>()?;
     if erase_all || entries.iter().any(|e| e.kind == Kind::Table) {
         // everything is checked against the manifest itself: nothing to read from the badge first
         let steps = plan(&entries, &files, Err("not read"), erase_all)?;
@@ -420,6 +459,45 @@ mod tests {
         assert_eq!(&b.flash[0x8000..0x8C00], &f[1][..]);
         assert_eq!(&b.flash[0x42_0000..0x42_0000 + f[3].len()], &f[3][..]);
         assert_eq!(b.resets, 1, "no hard reset into a half-written layout");
+    }
+
+    /// The #616 Foundation table: nvs-free, bootstate A/B (data 0x50), kernel_a/kernel_b.
+    fn foundation_table() -> Vec<u8> {
+        use crate::region::tests::{entry, table_bytes};
+        table_bytes(
+            &[
+                entry(1, 0x50, 0x9000, 0x1000, "bootstate_a", 0),
+                entry(1, 0x50, 0xA000, 0x1000, "bootstate_b", 0),
+                entry(0, 0x10, 0x10000, 0x20_0000, "kernel_a", 0),
+                entry(0, 0x11, 0x21_0000, 0x20_0000, "kernel_b", 0),
+                entry(1, 0x82, 0x96_0000, 0x6A_0000, "storage", 0),
+            ],
+            true,
+        )
+    }
+
+    #[test]
+    fn the_foundation_cutover_writes_stage_table_blank_bootstates_and_both_kernels() {
+        let m = parse_manifest(
+            "stage 0x2000 s.bin\ntable 0x8000 t.bin\nblank bootstate_a -\nblank bootstate_b -\nslot kernel_a k.bin\nslot kernel_b k.bin\n",
+        )
+        .unwrap();
+        let k = esp_image(0x4FF10000, 0x100);
+        let f = vec![esp_image(0x4FF28ED0, 0x200), foundation_table(), vec![], vec![], k.clone(), k.clone()];
+        let steps = plan(&m, &f, Err("erased"), true).unwrap();
+        assert_eq!(
+            steps.iter().map(|s| s.offset).collect::<Vec<_>>(),
+            [0x2000, 0x8000, 0x9000, 0xA000, 0x10000, 0x21_0000]
+        );
+        let mut b = FakeBadge::new(&badge_table());
+        b.flash[0x9000] = 0x12; // an old record
+        execute(&mut b, P, &steps, EraseAllConfirmed::from_deploy_flag(true)).unwrap();
+        assert!(b.flash[0x9000..0xB000].iter().all(|&x| x == 0xFF), "no bootstate record: both slots UNKNOWN");
+        assert_eq!(&b.flash[0x21_0000..0x21_0000 + k.len()], &k[..]);
+        assert_eq!(b.resets, 1);
+        let bad = parse_manifest("table 0x8000 t.bin\nblank kernel_a -\n").unwrap();
+        assert!(plan(&bad, &[foundation_table(), vec![]], Err("x"), false).is_err(), "blank never wipes a slot");
+        assert!(parse_manifest("blank bootstate_a file.bin\n").is_err());
     }
 
     #[test]

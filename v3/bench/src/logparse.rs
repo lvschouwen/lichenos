@@ -27,6 +27,8 @@ pub struct Report {
     pub crashes: Vec<String>,
     /// ROM reset banners seen after the v3 banner and before END.
     pub resets: u32,
+    /// A `kernel ready` line was seen (the prod profile's end of boot, #659).
+    pub ready: bool,
 }
 
 /// Remove `ESC [ ... letter` sequences.
@@ -93,6 +95,8 @@ pub fn parse(text: &str) -> Report {
             r.crashes.push(line);
         } else if line.starts_with("rst:0x") && !r.build_id.is_empty() {
             r.resets += 1;
+        } else if line.starts_with("kernel ready") {
+            r.ready = true;
         }
     }
     r
@@ -123,6 +127,29 @@ pub fn verdict(r: &Report, required: &[String]) -> Vec<String> {
     p
 }
 
+/// One word for the verdict, for logs and wrappers: pass, no_banner, no_end, no_ready, crash, reset, fail, missing.
+pub fn verdict_code(problems: &[String]) -> &'static str {
+    let Some(p) = problems.first() else { return "pass" };
+    let has = |pre: &str| problems.iter().any(|p| p.starts_with(pre));
+    if has("crash") {
+        "crash"
+    } else if has("the badge reset") {
+        "reset"
+    } else if p.starts_with("no banner") {
+        "no_banner"
+    } else if has("no END") {
+        "no_end"
+    } else if has("no kernel ready") {
+        "no_ready"
+    } else if has("FAIL ") || has("END ") {
+        "fail"
+    } else if has("missing ") {
+        "missing"
+    } else {
+        "fail"
+    }
+}
+
 pub fn render(r: &Report, problems: &[String]) -> String {
     let end = r.end.clone().unwrap_or_else(|| "(none)".into());
     let or_q = |s: &str| if s.is_empty() { "?".to_string() } else { s.to_string() };
@@ -131,7 +158,11 @@ pub fn render(r: &Report, problems: &[String]) -> String {
     for c in &r.checks {
         out.push(format!("  {:<width$}  {}  {}", c.id, c.verdict, c.detail).trim_end().to_string());
     }
-    out.push(format!("RESULT: {}", if problems.is_empty() { "PASS" } else { "FAIL" }));
+    out.push(format!(
+        "RESULT: {} verdict={}",
+        if problems.is_empty() { "PASS" } else { "FAIL" },
+        verdict_code(problems)
+    ));
     out.extend(problems.iter().map(|p| format!("  - {p}")));
     out.join("\n")
 }
@@ -208,10 +239,21 @@ mod tests {
     }
 
     #[test]
+    fn verdict_codes() {
+        let v = |log: &str| verdict_code(&verdict(&parse(log), &[])).to_string();
+        assert_eq!(v(FIXTURE), "pass");
+        assert_eq!(v("ESP-ROM:esp32p4\nI (30) boot: v2 app\n"), "no_banner");
+        assert_eq!(v(FIXTURE.split("BEGIN l2").next().unwrap()), "no_end");
+        assert_eq!(v(&FIXTURE.replace("CHECK c6.en PASS", "CHECK c6.en FAIL")), "fail");
+        assert_eq!(v(&FIXTURE.replace("BEGIN l2", "panicked at x")), "crash");
+        assert_eq!(verdict_code(&["missing x".into()]), "missing");
+    }
+
+    #[test]
     fn render_names_the_result() {
         let r = parse(FIXTURE);
         let s = render(&r, &verdict(&r, &default_required()));
         assert!(s.starts_with("build 151b0540  platform esp32p4  END ok"));
-        assert!(s.ends_with("RESULT: PASS"));
+        assert!(s.ends_with("RESULT: PASS verdict=pass"));
     }
 }

@@ -1,5 +1,6 @@
 //! The badge operations behind `write-region`, `read-region` and `run`, over any [`Transport`]. The caller holds the
 //! bench lock and has validated the port.
+use crate::benchlog;
 use crate::error::{bench, refused, BenchError, Result};
 use crate::esptool::{After, Invocation, Op};
 use crate::logparse;
@@ -82,7 +83,10 @@ pub struct Written {
 /// it never boots a half-written range.
 pub fn release(t: &mut dyn Transport, port: &str) {
     match t.run(&Remote::Esptool(Invocation::new(port, Op::ChipId, After::HardReset))) {
-        Ok(o) if o.code == 0 => eprintln!("lichen-bench: nothing written; hard-reset back into the flashed image"),
+        Ok(o) if o.code == 0 => {
+            eprintln!("lichen-bench: nothing written; hard-reset back into the flashed image");
+            benchlog::log(t, "refused, nothing written: hard-reset");
+        }
         _ => eprintln!("lichen-bench: nothing written; the hard reset after the refusal failed too (badge may sit in download mode)"),
     }
 }
@@ -134,6 +138,12 @@ pub fn write_region_inner(
     esptool(t, port, Op::VerifyFlash { offset, file: RemoteFile::Write }, after, "read-back verify")
         .map_err(|e| BenchError::Bench(format!("the written range does not read back: {e}")))?;
     eprintln!("write-region: read back and verified");
+    let reset = if after == After::HardReset { ", hard-reset" } else { "" };
+    let part = match &target {
+        Target::Partition { name, .. } => format!(" ({name})"),
+        Target::Boot { .. } => " (boot area)".into(),
+    };
+    benchlog::log(t, &format!("write-region 0x{offset:x} {} B verified{part}{reset}", data.len()));
     Ok(Written { target, bytes: data.len(), sha256: sha256_hex(data) })
 }
 
@@ -154,6 +164,7 @@ fn read_region_inner(t: &mut dyn Transport, port: &str, offset: u32, len: u32) -
     if data.len() != len as usize {
         return bench(format!("read returned {} bytes, asked for {len}", data.len()));
     }
+    benchlog::log(t, &format!("read-region 0x{offset:x} {len} B, hard-reset"));
     Ok(data)
 }
 
@@ -166,6 +177,9 @@ pub struct RunOpts {
     pub console_baud: u32,
     pub follow: bool,
     pub required: Vec<String>,
+    /// Prod profile (#659): pass on `kernel ready` and then this many seconds without a crash or reset; None = the
+    /// check profile, which ends at END.
+    pub prod_settle: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,12 +189,29 @@ pub struct RunResult {
     pub problems: Vec<String>,
     pub written: Option<Written>,
     pub capture_code: i32,
+    /// From the reset (or the RAM load) to the `lichen-v3 ` banner and to `kernel ready`, as the helper timed them.
+    pub banner_ms: Option<u32>,
+    pub ready_ms: Option<u32>,
 }
 
 impl RunResult {
     pub fn pass(&self) -> bool {
         self.problems.is_empty()
     }
+    pub fn verdict(&self) -> &'static str {
+        logparse::verdict_code(&self.problems)
+    }
+    /// ` boot 412 ms` (to `kernel ready` when there is one, else to the banner), or empty.
+    pub fn boot_note(&self) -> String {
+        self.ready_ms.or(self.banner_ms).map_or(String::new(), |ms| format!(" boot {ms} ms"))
+    }
+}
+
+/// The helper's last line: `--- capture banner_ms=<n|-> ready_ms=<n|->`.
+pub fn capture_times(log: &str) -> (Option<u32>, Option<u32>) {
+    let Some(l) = log.lines().rev().find(|l| l.starts_with("--- capture ")) else { return (None, None) };
+    let get = |k: &str| l.split_whitespace().find_map(|w| w.strip_prefix(k)).and_then(|v| v.parse().ok());
+    (get("banner_ms="), get("ready_ms="))
 }
 
 /// Write the image into its slot (unless reset-only), hard-reset into it and judge its boot log. Which slot the stage
@@ -218,8 +249,9 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
         baud: crate::esptool::BAUD,
         console_baud: o.console_baud,
         follow: o.follow,
+        ready_secs: o.prod_settle.unwrap_or(0),
     };
-    let j = Judge { required: o.required.clone(), follow: o.follow, need_banner: true };
+    let j = Judge { required: o.required.clone(), follow: o.follow, need_banner: true, prod: o.prod_settle.is_some() };
     let had_write = written.is_some();
     match judge(t.run(&Remote::Capture(cap))?, &j, written) {
         // the slot was written: a refusal now is no longer "nothing written"
@@ -238,6 +270,8 @@ pub struct Judge {
     pub follow: bool,
     /// A missing `lichen-v3 ` banner is a problem (a probe may have none: load-ram).
     pub need_banner: bool,
+    /// Prod profile: no END is expected, `kernel ready` is required.
+    pub prod: bool,
 }
 
 /// Turn a capture's output into a verdict. Only the helper's own outcomes (0 END or followed, 3 no END, 5 no banner)
@@ -257,8 +291,12 @@ pub fn judge(out: Output, j: &Judge, written: Option<Written>) -> Result<RunResu
     if out.code == 5 && !problems.iter().any(|p| p == "no banner") {
         problems.insert(0, "no banner within the boot timeout".into());
     }
-    problems.retain(|p| (j.need_banner || p != "no banner") && !(j.follow && p.starts_with("no END")));
-    Ok(RunResult { log, report, problems, written, capture_code: out.code })
+    problems.retain(|p| (j.need_banner || p != "no banner") && !((j.follow || j.prod) && p.starts_with("no END")));
+    if j.prod && !report.ready {
+        problems.push("no kernel ready".into());
+    }
+    let (banner_ms, ready_ms) = capture_times(&log);
+    Ok(RunResult { log, report, problems, written, capture_code: out.code, banner_ms, ready_ms })
 }
 
 #[cfg(test)]
@@ -406,6 +444,43 @@ mod tests {
     }
 
     #[test]
+    fn the_serial_log_gets_a_line_per_esptool_step_without_the_port() {
+        let mut b = badge();
+        write_region(&mut b, P, 0x42_0000, &[7; 92416], false, After::HardReset).unwrap();
+        assert_eq!(b.serial_log, ["--- lichen-bench write-region 0x420000 92416 B verified (ota_1), hard-reset"]);
+        read_region(&mut b, P, 0x8000, 0x1000).unwrap();
+        assert!(write_region(&mut b, P, 0x11000, &[1; 4], false, After::HardReset).is_err());
+        assert_eq!(
+            b.serial_log[1..],
+            [
+                "--- lichen-bench read-region 0x8000 4096 B, hard-reset",
+                "--- lichen-bench refused, nothing written: hard-reset"
+            ]
+        );
+        assert!(b.serial_log.iter().all(|l| !l.contains("/dev/")));
+    }
+
+    #[test]
+    fn prod_passes_on_kernel_ready_without_end() {
+        let out = |s: &str| Output { code: 0, stdout: s.as_bytes().to_vec() };
+        let prod = Judge { need_banner: true, prod: true, ..Judge::default() };
+        let ok = judge(
+            out("lichen-v3 abc platform esp32p4\nkernel ready\n--- capture banner_ms=120 ready_ms=412\n"),
+            &prod,
+            None,
+        )
+        .unwrap();
+        assert!(ok.pass(), "{:?}", ok.problems);
+        assert_eq!((ok.banner_ms, ok.ready_ms, ok.boot_note().as_str()), (Some(120), Some(412), " boot 412 ms"));
+        let none = judge(out("lichen-v3 abc platform esp32p4\n"), &prod, None).unwrap();
+        assert_eq!(none.problems, ["no kernel ready"]);
+        let crashed = judge(out("lichen-v3 abc platform esp32p4\nkernel ready\npanicked at x\n"), &prod, None).unwrap();
+        assert_eq!(crashed.verdict(), "crash");
+        let reset = judge(out("lichen-v3 abc platform esp32p4\nkernel ready\nrst:0x7 (USB)\n"), &prod, None).unwrap();
+        assert_eq!(reset.verdict(), "reset");
+    }
+
+    #[test]
     fn read_region_reads_what_is_there() {
         let mut b = badge();
         b.flash[0x20000..0x20004].copy_from_slice(b"LICH");
@@ -421,6 +496,7 @@ mod tests {
             console_baud: 115200,
             follow: false,
             required: logparse::default_required(),
+            prod_settle: None,
         }
     }
 
