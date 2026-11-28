@@ -1,0 +1,471 @@
+//! `deploy` and `recover` (#661): write a v3 layout, or bring the badge back to a known-good state.
+//!
+//! A layout manifest is a text file, one write per line, paths relative to the manifest:
+//!
+//! ```text
+//! # kind  where   file
+//! stage   0x2000  stage.bin              # the v3 boot stage (#615), <= 24 KB, an ESP image for the P4
+//! table   0x8000  partition-table.bin    # validated as a table (MD5, nothing below 0x9000, no overlap)
+//! slot    ota_0   kernel.bin             # an app partition by name, from the manifest's table if it has one
+//! ```
+//!
+//! Everything is planned and checked before the first byte is written: every file read once, the table parsed,
+//! every slot placed and its image verified with the stage's own parser (boot-core: magic, chip id, checksum,
+//! appended SHA-256, fits the partition) and the RAM window of `check-image`. Then the writes go in manifest order
+//! through `write-region` (each re-checked against the table on the badge at that moment), with no hard reset until
+//! the last one is verified: the badge never boots a half-written layout. `--erase-all` erases the whole chip first;
+//! it needs a whole layout (stage, table and at least one slot) and is the only path to esptool's chip erase.
+//!
+//! `recover --image <known-good> [--slot ota_0]` writes a known-good slot image. `recover --backup <file>` restores a
+//! whole-flash backup (`badge.sh backup`) after its `.sha256` matched: from 0x2000 (0x0-0x1FFF is never written),
+//! the boot area first, then each partition of the backup's own table.
+use crate::error::{bench, refused, usage, Result};
+use crate::esptool::{After, EraseAllConfirmed, Invocation, Op};
+use crate::image;
+use crate::ops::{self, require_p4, write_region, Written};
+use crate::region::{self, BOOT_END, BOOT_WRITABLE, TABLE_OFFSET};
+use crate::remote::{Remote, PAUSE_REFUSED};
+use crate::transport::Transport;
+use boot_core::flash::{FlashError, FlashRead};
+use boot_core::image::{verify, VerifyOpts, CHIP_ID_ESP32P4};
+use boot_core::partition::{Table, TYPE_APP};
+use std::path::Path;
+
+/// The ROM reads the stage from 0x2000..0x7FFF.
+pub const STAGE_LIMIT: usize = 0x6000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Where {
+    Offset(u32),
+    Slot(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Stage,
+    Table,
+    Slot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub at: Where,
+    pub file: String,
+    pub line: usize,
+}
+
+/// Parse a manifest. File names are plain relative paths (no `..`, not absolute).
+pub fn parse_manifest(text: &str) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let [kind, at, file] = w[..] else {
+            return usage(format!("manifest line {}: expected '<stage|table|slot> <where> <file>'", n + 1));
+        };
+        if file.starts_with('/') || file.split('/').any(|p| p == ".." || p.is_empty()) {
+            return usage(format!(
+                "manifest line {}: '{file}' must be a relative path inside the manifest's directory",
+                n + 1
+            ));
+        }
+        let num = |s: &str| {
+            crate::cli::parse_u32(s)
+                .map_err(|e| crate::error::BenchError::Usage(format!("manifest line {}: {e}", n + 1)))
+        };
+        let (kind, at) = match kind {
+            "stage" => (Kind::Stage, Where::Offset(num(at)?)),
+            "table" => (Kind::Table, Where::Offset(num(at)?)),
+            "slot" => (Kind::Slot, Where::Slot(at.to_string())),
+            k => return usage(format!("manifest line {}: unknown kind '{k}'", n + 1)),
+        };
+        match (&kind, &at) {
+            (Kind::Stage, Where::Offset(o)) if *o != BOOT_WRITABLE => {
+                return usage(format!("manifest line {}: the stage goes at 0x2000", n + 1))
+            }
+            (Kind::Table, Where::Offset(o)) if *o != TABLE_OFFSET => {
+                return usage(format!("manifest line {}: the table goes at 0x8000", n + 1))
+            }
+            _ => {}
+        }
+        out.push(Entry { kind, at, file: file.to_string(), line: n + 1 });
+    }
+    if out.is_empty() {
+        return usage("the manifest names nothing to write");
+    }
+    Ok(out)
+}
+
+struct Bytes<'a>(&'a [u8]);
+impl FlashRead for Bytes<'_> {
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> std::result::Result<(), FlashError> {
+        let o = offset as usize;
+        buf.copy_from_slice(self.0.get(o..o + buf.len()).ok_or(FlashError)?);
+        Ok(())
+    }
+}
+
+/// The stage's own acceptance of an ESP image of at most `max_len` bytes (chip id, checksum, appended SHA-256).
+pub fn verify_esp_image(data: &[u8], max_len: u32, what: &str) -> Result<()> {
+    let opts = VerifyOpts { chip_id: CHIP_ID_ESP32P4, require_hash: true };
+    match verify(&mut Bytes(data), 0, max_len.min(data.len() as u32), opts, &mut || {}) {
+        Ok(_) => Ok(()),
+        Err(e) => refused(format!("{what} is not an image the v3 stage accepts: {e:?}")),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub offset: u32,
+    pub data: Vec<u8>,
+    pub boot_region: bool,
+    pub what: String,
+}
+
+/// Check everything and turn the manifest into writes. `badge_table` is the table on the badge now (used for slots
+/// when the manifest has no table).
+pub fn plan(
+    entries: &[Entry],
+    files: &[Vec<u8>],
+    badge_table: std::result::Result<&Table, &str>,
+    erase_all: bool,
+) -> Result<Vec<Step>> {
+    let new_table = match entries.iter().position(|e| e.kind == Kind::Table) {
+        Some(i) => Some(region::validate_table_image(&files[i])?),
+        None => None,
+    };
+    if erase_all {
+        let has = |k: Kind| entries.iter().any(|e| e.kind == k);
+        if !(has(Kind::Stage) && has(Kind::Table) && has(Kind::Slot)) {
+            return refused("--erase-all needs a whole layout: a stage, a table and at least one slot");
+        }
+    }
+    let table: std::result::Result<&Table, &str> = match &new_table {
+        Some(t) => Ok(t),
+        None if erase_all => Err("erased"),
+        None => badge_table,
+    };
+    let mut steps = Vec::new();
+    for (e, data) in entries.iter().zip(files) {
+        let what = format!(
+            "line {} ({} {})",
+            e.line,
+            e.file,
+            match &e.at {
+                Where::Offset(o) => format!("0x{o:x}"),
+                Where::Slot(s) => s.clone(),
+            }
+        );
+        let step = match (&e.kind, &e.at) {
+            (Kind::Stage, Where::Offset(o)) => {
+                if data.len() > STAGE_LIMIT {
+                    return refused(format!(
+                        "{what}: the stage is {} bytes, the ROM reads at most {STAGE_LIMIT}",
+                        data.len()
+                    ));
+                }
+                verify_esp_image(data, STAGE_LIMIT as u32, &what)?;
+                Step { offset: *o, data: data.clone(), boot_region: true, what }
+            }
+            (Kind::Table, Where::Offset(o)) => Step { offset: *o, data: data.clone(), boot_region: true, what },
+            (Kind::Slot, Where::Slot(name)) => {
+                let t = table.map_err(|why| {
+                    crate::error::BenchError::Refused(format!("{what}: no table to find '{name}' in: {why}"))
+                })?;
+                let Some(p) = region::find_by_name(t, name) else {
+                    return refused(format!("{what}: no partition '{name}'"));
+                };
+                if p.ptype != TYPE_APP {
+                    return refused(format!("{what}: '{name}' is not an app partition"));
+                }
+                verify_esp_image(data, p.size, &what)?;
+                let errs =
+                    image::check_bin(data).map_err(|e| crate::error::BenchError::Refused(format!("{what}: {e}")))?;
+                if !errs.is_empty() {
+                    return refused(format!("{what}: outside the v3 RAM window: {}", errs.join("; ")));
+                }
+                region::check(Ok(t), p.offset, data.len() as u64, false)?;
+                Step { offset: p.offset, data: data.clone(), boot_region: false, what }
+            }
+            _ => return usage(format!("{what}: kind and place do not match")),
+        };
+        if step.boot_region {
+            region::check(Err("not needed"), step.offset, step.data.len() as u64, true)?;
+        }
+        steps.push(step);
+    }
+    Ok(steps)
+}
+
+/// Write the planned steps; only the last one ends in a hard reset.
+pub fn execute(
+    t: &mut dyn Transport,
+    port: &str,
+    steps: &[Step],
+    erase: Option<EraseAllConfirmed>,
+) -> Result<Vec<Written>> {
+    require_p4(t, port)?;
+    if let Some(c) = erase {
+        eprintln!("deploy: erasing the whole chip (--erase-all)");
+        let out = t.run(&Remote::Esptool(Invocation::new(port, Op::EraseAll(c), After::NoReset)))?;
+        match out.code {
+            0 => {}
+            PAUSE_REFUSED => return refused("the serial logger did not release the port"),
+            c => return bench(format!("chip erase failed: esptool exit {c}")),
+        }
+    }
+    let mut done = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        let after = if i + 1 == steps.len() { After::HardReset } else { After::NoReset };
+        eprintln!("deploy: {}", s.what);
+        done.push(write_region(t, port, s.offset, &s.data, s.boot_region, after)?);
+    }
+    Ok(done)
+}
+
+/// Read a manifest and its files, plan against the badge's table, write.
+pub fn deploy(t: &mut dyn Transport, port: &str, manifest: &Path, erase_all: bool) -> Result<Vec<Written>> {
+    let text = std::fs::read_to_string(manifest)
+        .map_err(|e| crate::error::BenchError::Usage(format!("{}: {e}", manifest.display())))?;
+    let entries = parse_manifest(&text)?;
+    let dir = manifest.parent().unwrap_or(Path::new("."));
+    let files = entries.iter().map(|e| crate::cli::read_file(&dir.join(&e.file))).collect::<Result<Vec<_>>>()?;
+    let badge = if erase_all || entries.iter().any(|e| e.kind == Kind::Table) {
+        Err("not read".to_string())
+    } else {
+        require_p4(t, port)?;
+        ops::read_table(t, port)?
+    };
+    let steps = plan(&entries, &files, badge.as_ref().map_err(|e| e.as_str()), erase_all)?;
+    execute(t, port, &steps, EraseAllConfirmed::from_deploy_flag(erase_all))
+}
+
+/// `recover --image`: a known-good slot image into `slot` (checked like a deploy slot), hard-reset into it.
+pub fn recover_image(t: &mut dyn Transport, port: &str, data: &[u8], slot: &str) -> Result<Written> {
+    require_p4(t, port)?;
+    let table = ops::read_table(t, port)?;
+    let e = Entry { kind: Kind::Slot, at: Where::Slot(slot.into()), file: "known-good".into(), line: 0 };
+    let steps = plan(std::slice::from_ref(&e), &[data.to_vec()], table.as_ref().map_err(|e| e.as_str()), false)?;
+    Ok(execute(t, port, &steps, None)?.remove(0))
+}
+
+/// The writes that restore a whole-flash backup: the boot area from 0x2000 with its table, then every partition of
+/// the backup's own table. Gaps between partitions and 0x0-0x1FFF are never written.
+pub fn backup_steps(data: &[u8]) -> Result<Vec<Step>> {
+    if data.len() != region::FLASH_SIZE as usize {
+        return refused(format!("a whole-flash backup is {} bytes, this one is {}", region::FLASH_SIZE, data.len()));
+    }
+    let t = region::validate_table_image(
+        &data[TABLE_OFFSET as usize..TABLE_OFFSET as usize + region::TABLE_READ_LEN as usize],
+    )?;
+    let mut steps = vec![Step {
+        offset: BOOT_WRITABLE,
+        data: data[BOOT_WRITABLE as usize..BOOT_END as usize].to_vec(),
+        boot_region: true,
+        what: "boot area".into(),
+    }];
+    for e in t.entries() {
+        let (o, n) = (e.offset as usize, e.size as usize);
+        steps.push(Step {
+            offset: e.offset,
+            data: data[o..o + n].to_vec(),
+            boot_region: false,
+            what: format!("partition {}", region::entry_name(e)),
+        });
+    }
+    Ok(steps)
+}
+
+/// `recover --backup`: the `.sha256` next to the file must match, and the backup must be an esp32p4 one by name.
+pub fn recover_backup(t: &mut dyn Transport, port: &str, path: &Path) -> Result<Vec<Written>> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !name.starts_with("badge-esp32p4-") {
+        return refused(format!("{name} is not named as an esp32p4 backup (badge-esp32p4-...)"));
+    }
+    let data = crate::cli::read_file(path)?;
+    let sha_path = path.with_file_name(format!("{name}.sha256"));
+    let sha = std::fs::read_to_string(&sha_path).map_err(|_| {
+        crate::error::BenchError::Refused(format!("no {} to verify the backup with", sha_path.display()))
+    })?;
+    if sha.split_whitespace().next() != Some(ops::sha256_hex(&data).as_str()) {
+        return refused(format!("{name} does not match its .sha256"));
+    }
+    let steps = backup_steps(&data)?;
+    execute(t, port, &steps, None)
+}
+
+#[cfg(test)]
+pub mod tests_support {
+    use boot_core::image::CHIP_ID_ESP32P4;
+    use sha2::{Digest, Sha256};
+
+    /// A P4 ESP image with one segment at `addr`, checksum and appended SHA-256, as elf2image writes it.
+    pub fn esp_image(addr: u32, len: usize) -> Vec<u8> {
+        let mut d = vec![0xE9, 1, 0x02, 0x00];
+        d.extend_from_slice(&addr.to_le_bytes());
+        d.extend_from_slice(&[0xEE, 0, 0, 0]);
+        d.extend_from_slice(&CHIP_ID_ESP32P4.to_le_bytes());
+        d.extend_from_slice(&[0; 9]);
+        d.push(1); // hash appended
+        d.extend_from_slice(&addr.to_le_bytes());
+        d.extend_from_slice(&(len as u32).to_le_bytes());
+        let body: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        d.extend_from_slice(&body);
+        let mut ck = 0xEFu8;
+        for b in &body {
+            ck ^= b;
+        }
+        while d.len() % 16 != 15 {
+            d.push(0);
+        }
+        d.push(ck);
+        let h = Sha256::digest(&d);
+        d.extend_from_slice(&h);
+        d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::esp_image;
+    use super::*;
+    use crate::region::tests::badge_table;
+    use crate::transport::fake::FakeBadge;
+
+    const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
+
+    #[test]
+    fn the_test_image_is_one_the_stage_accepts() {
+        verify_esp_image(&esp_image(0x4FF10000, 64), 0x10000, "t").unwrap();
+        let mut bad = esp_image(0x4FF10000, 64);
+        bad[40] ^= 1;
+        assert!(verify_esp_image(&bad, 0x10000, "t").is_err());
+    }
+
+    #[test]
+    fn manifest_parsing() {
+        let m =
+            parse_manifest("# layout\nstage 0x2000 stage.bin\ntable 0x8000 pt.bin # c\nslot ota_0 k.bin\n").unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[2].at, Where::Slot("ota_0".into()));
+        for bad in [
+            "stage 0x3000 s.bin",
+            "table 0x9000 t.bin",
+            "slot ota_0 /etc/passwd",
+            "slot ota_0 ../k.bin",
+            "blob 0 x",
+            "slot ota_0",
+            "",
+        ] {
+            assert!(parse_manifest(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn whole() -> (Vec<Entry>, Vec<Vec<u8>>) {
+        let m = parse_manifest("stage 0x2000 s.bin\ntable 0x8000 t.bin\nslot ota_0 k.bin\nslot ota_1 k.bin\n").unwrap();
+        let k = esp_image(0x4FF10000, 0x100);
+        (m, vec![esp_image(0x4FF28ED0, 0x200), badge_table(), k.clone(), k])
+    }
+
+    #[test]
+    fn a_whole_layout_writes_in_order_with_one_reset_at_the_end() {
+        let (m, f) = whole();
+        let mut b = FakeBadge::new(&[0xFF; 0xC00]);
+        let steps = plan(&m, &f, Err("erased"), false).unwrap();
+        execute(&mut b, P, &steps, None).unwrap();
+        assert_eq!(&b.flash[0x2000..0x2000 + f[0].len()], &f[0][..]);
+        assert_eq!(&b.flash[0x8000..0x8C00], &f[1][..]);
+        assert_eq!(&b.flash[0x42_0000..0x42_0000 + f[3].len()], &f[3][..]);
+        assert_eq!(b.resets, 1, "no hard reset into a half-written layout");
+    }
+
+    #[test]
+    fn everything_is_checked_before_the_first_write() {
+        let (m, mut f) = whole();
+        let last = f.len() - 1;
+        f[last][30] ^= 1; // the last slot image is damaged
+        assert!(plan(&m, &f, Err("erased"), false).is_err());
+        let (m, mut f) = whole();
+        f[0] = vec![0xE9; STAGE_LIMIT + 1];
+        assert!(plan(&m, &f, Err("erased"), false).is_err(), "a stage past 0x7FFF");
+        let (m, mut f) = whole();
+        f[2] = esp_image(0x4200_0000, 0x100);
+        assert!(plan(&m, &f, Err("erased"), false).is_err(), "a slot image outside the RAM window");
+    }
+
+    #[test]
+    fn slots_without_a_table_in_the_manifest_use_the_badges() {
+        let m = parse_manifest("slot ota_1 k.bin\n").unwrap();
+        let f = vec![esp_image(0x4FF10000, 0x100)];
+        let t = region::parse_table(&badge_table()).unwrap();
+        assert_eq!(plan(&m, &f, Ok(&t), false).unwrap()[0].offset, 0x42_0000);
+        assert!(plan(&m, &f, Err("unreadable"), false).is_err());
+        let m = parse_manifest("slot storage k.bin\n").unwrap();
+        assert!(plan(&m, &f, Ok(&t), false).is_err(), "a data partition is no slot");
+    }
+
+    #[test]
+    fn erase_all_needs_a_whole_layout_and_is_the_only_chip_erase() {
+        let m = parse_manifest("slot ota_0 k.bin\n").unwrap();
+        let t = region::parse_table(&badge_table()).unwrap();
+        assert!(plan(&m, &[esp_image(0x4FF10000, 16)], Ok(&t), true).is_err());
+        let (m, f) = whole();
+        let mut b = FakeBadge::new(&badge_table());
+        b.flash[0x80_0000] = 0;
+        let steps = plan(&m, &f, Err("erased"), true).unwrap();
+        execute(&mut b, P, &steps, EraseAllConfirmed::from_deploy_flag(true)).unwrap();
+        assert_eq!(b.flash[0x80_0000], 0xFF, "erased");
+        assert!(b.log.iter().filter(|s| s.contains("erase-flash")).count() == 1);
+        let mut b = FakeBadge::new(&badge_table());
+        execute(&mut b, P, &steps, EraseAllConfirmed::from_deploy_flag(false)).unwrap();
+        assert!(!b.log.iter().any(|s| s.contains("erase-flash")));
+    }
+
+    #[test]
+    fn recover_writes_a_checked_known_good_slot() {
+        let mut b = FakeBadge::new(&badge_table());
+        let k = esp_image(0x4FF10000, 0x80);
+        recover_image(&mut b, P, &k, "ota_0").unwrap();
+        assert_eq!(&b.flash[0x20000..0x20000 + k.len()], &k[..]);
+        assert!(recover_image(&mut FakeBadge::new(&badge_table()), P, &[0xE9; 64], "ota_0").is_err());
+    }
+
+    #[test]
+    fn a_backup_restores_from_0x2000_partition_by_partition() {
+        let mut img = vec![0xFFu8; region::FLASH_SIZE as usize];
+        img[0..4].copy_from_slice(b"ROM!");
+        img[0x2000] = 0xE9;
+        let t = badge_table();
+        img[0x8000..0x8000 + t.len()].copy_from_slice(&t);
+        img[0x9000] = 0x42; // nvs
+        img[0x11000] = 0x77; // a gap: never written
+        let steps = backup_steps(&img).unwrap();
+        assert_eq!(steps[0].offset, 0x2000);
+        assert_eq!(steps.len(), 6);
+        let mut b = FakeBadge::new(&[0xFF; 0xC00]);
+        b.flash[0..4].copy_from_slice(b"keep");
+        execute(&mut b, P, &steps, None).unwrap();
+        assert_eq!(&b.flash[0..4], b"keep", "0x0-0x1FFF is never written");
+        assert_eq!((b.flash[0x2000], b.flash[0x9000], b.flash[0x11000]), (0xE9, 0x42, 0xFF));
+        assert!(backup_steps(&img[..0x10000]).is_err());
+    }
+
+    #[test]
+    fn a_backup_needs_its_sha256_and_a_p4_name() {
+        let d = crate::lock::tests::tmpdir("backup");
+        let p = d.join("badge-esp32p4-x.bin");
+        std::fs::write(&p, b"short").unwrap();
+        let mut b = FakeBadge::new(&badge_table());
+        assert!(recover_backup(&mut b, P, &p).is_err(), "no .sha256");
+        std::fs::write(d.join("badge-esp32p4-x.bin.sha256"), "00  badge-esp32p4-x.bin\n").unwrap();
+        assert!(recover_backup(&mut b, P, &p).is_err(), "mismatch");
+        let c6 = d.join("badge-esp32c6-x.bin");
+        std::fs::write(&c6, b"x").unwrap();
+        assert!(recover_backup(&mut b, P, &c6).is_err());
+        assert!(!b.wrote());
+    }
+}

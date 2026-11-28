@@ -5,7 +5,7 @@ use crate::lock::{self, BenchGuard};
 use crate::ops;
 use crate::port;
 use crate::transport::Ssh;
-use crate::{image, loadram, perf, report};
+use crate::{cycles, deploy, diag, image, loadram, perf, report};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use std::path::{Path, PathBuf};
 
@@ -42,29 +42,42 @@ fn secs(name: &'static str, default: &'static str, help: &'static str) -> Arg {
 }
 
 pub fn command() -> Command {
-    Command::new("lichen-bench")
-        .about(ABOUT)
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("write-region")
+    Command::new("lichen-bench").about(ABOUT).subcommand_required(true).subcommands([
+        def_write_region(),
+        def_read_region(),
+        def_run(),
+        def_load_ram(),
+        def_report(),
+        def_perf(),
+        def_deploy(),
+        def_recover(),
+        def_loop(),
+        def_check_image(),
+    ])
+}
+
+fn def_write_region() -> Command {
+    Command::new("write-region")
                 .about("write <file> at <offset>: inside exactly one partition of the badge's table (or 0x2000..0x8FFF with --boot-region), chip esp32p4, then read back and verified")
                 .arg(port_arg())
                 .arg(num("offset", "flash offset, 4 KB aligned"))
                 .arg(Arg::new("file").required(true).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("boot-region").long("boot-region").action(ArgAction::SetTrue).help("allow 0x2000..0x8FFF (stage, partition table)"))
-                .arg(hold_arg()),
-        )
-        .subcommand(
-            Command::new("read-region")
-                .about("read <len> bytes at <offset> into <out> (prints its sha256)")
-                .arg(port_arg())
-                .arg(num("offset", "flash offset"))
-                .arg(num("len", "bytes"))
-                .arg(Arg::new("out").required(true).value_parser(value_parser!(PathBuf)))
-                .arg(hold_arg()),
-        )
-        .subcommand(
-            Command::new("run")
+                .arg(hold_arg())
+}
+
+fn def_read_region() -> Command {
+    Command::new("read-region")
+        .about("read <len> bytes at <offset> into <out> (prints its sha256)")
+        .arg(port_arg())
+        .arg(num("offset", "flash offset"))
+        .arg(num("len", "bytes"))
+        .arg(Arg::new("out").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(hold_arg())
+}
+
+fn def_run() -> Command {
+    Command::new("run")
                 .about("write <image> into --slot, hard-reset (EN) into it and judge the boot log: CHECK/END/crash parsing, verdict as exit code")
                 .arg(port_arg())
                 .arg(Arg::new("image").value_parser(value_parser!(PathBuf)).help("the slot image (an esptool app image); not with --reset-only"))
@@ -77,10 +90,12 @@ pub fn command() -> Command {
                 .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
                 .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
                 .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
-                .arg(hold_arg()),
-        )
-        .subcommand(
-            Command::new("load-ram")
+                .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot when the run fails"))
+                .arg(hold_arg())
+}
+
+fn def_load_ram() -> Command {
+    Command::new("load-ram")
                 .about("run a RAM image (ELF or esptool image) through the ROM download mode: checked against the L2MEM window first, nothing written to flash, hard-reset back into the flashed slot at the end")
                 .arg(port_arg())
                 .arg(Arg::new("image").required(true).value_parser(value_parser!(PathBuf)))
@@ -89,10 +104,11 @@ pub fn command() -> Command {
                 .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
                 .arg(Arg::new("require-banner").long("require-banner").action(ArgAction::SetTrue).help("a missing 'lichen-v3 ' banner fails the run"))
                 .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
-                .arg(hold_arg()),
-        )
-        .subcommand(
-            Command::new("report")
+                .arg(hold_arg())
+}
+
+fn def_report() -> Command {
+    Command::new("report")
                 .about("summarise run logs (CHECK/END/crash/PERF) with the commit, config and conditions as JSON and markdown; exit 1 when a run fails")
                 .arg(Arg::new("logs").required(true).num_args(1..).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("require").long("require").action(ArgAction::Append))
@@ -101,22 +117,146 @@ pub fn command() -> Command {
                 .arg(Arg::new("config").long("config").action(ArgAction::Append).value_parser(report::parse_kv).help("key=value, repeatable"))
                 .arg(Arg::new("condition").long("condition").action(ArgAction::Append).value_parser(report::parse_kv).help("key=value, repeatable"))
                 .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)))
-                .arg(Arg::new("md").long("md").value_parser(value_parser!(PathBuf))),
-        )
-        .subcommand(
-            Command::new("perf")
+                .arg(Arg::new("md").long("md").value_parser(value_parser!(PathBuf)))
+}
+
+fn def_perf() -> Command {
+    Command::new("perf")
                 .about("PERF lines of a log against v3/perf/targets.toml and the best.toml ratchet; writes results/<build>.json; exit 1 on a regression")
                 .arg(Arg::new("log").long("log").required(true).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("build").long("build").required(true))
                 .arg(Arg::new("update-best").long("update-best").action(ArgAction::SetTrue))
-                .arg(Arg::new("perf-dir").long("perf-dir").value_parser(value_parser!(PathBuf)).hide(true)),
-        )
-        .subcommand(
-            Command::new("check-image")
-                .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>")
-                .arg(Arg::new("files").required(true).num_args(1..=2).value_parser(value_parser!(PathBuf)))
-                .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue)),
-        )
+                .arg(Arg::new("perf-dir").long("perf-dir").value_parser(value_parser!(PathBuf)).hide(true))
+}
+
+fn def_deploy() -> Command {
+    Command::new("deploy")
+                .about("write a layout manifest (stage / table / slot lines): everything checked first, written in order, verified, one hard-reset at the end")
+                .arg(port_arg())
+                .arg(Arg::new("manifest").required(true).value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("erase-all").long("erase-all").action(ArgAction::SetTrue).help("erase the WHOLE chip first (NVS and storage too); needs a whole layout"))
+                .arg(hold_arg())
+}
+
+fn def_recover() -> Command {
+    Command::new("recover")
+                .about("write a known-good slot image (--image, checked like a deploy slot) or restore a whole-flash backup (--backup, .sha256 checked, from 0x2000 partition by partition)")
+                .arg(port_arg())
+                .arg(Arg::new("image").long("image").value_parser(value_parser!(PathBuf)).conflicts_with("backup"))
+                .arg(Arg::new("backup").long("backup").value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("slot").long("slot").default_value("ota_0"))
+                .arg(hold_arg())
+}
+
+fn def_loop() -> Command {
+    Command::new("loop")
+                .about("repeat hard-reset (EN) boots of the flashed image, or app lifecycles over the diag console (#660), with a verdict per cycle and a report")
+                .arg(port_arg())
+                .arg(Arg::new("cycles").long("cycles").required(true).value_parser(value_parser!(u32).range(1..=10000)))
+                .arg(Arg::new("lifecycle").long("lifecycle").help("app id: start/stop cycles over the diag console instead of reboots"))
+                .arg(secs("timeout", "30", "seconds until a cycle is cut off"))
+                .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner"))
+                .arg(Arg::new("console-baud").long("console-baud").value_parser(value_parser!(u32)).default_value("115200"))
+                .arg(Arg::new("require").long("require").action(ArgAction::Append))
+                .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
+                .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot after a failed cycle"))
+                .arg(Arg::new("slot").long("slot").default_value("ota_0"))
+                .arg(Arg::new("stop-on-fail").long("stop-on-fail").action(ArgAction::SetTrue))
+                .arg(Arg::new("commit").long("commit"))
+                .arg(Arg::new("config").long("config").action(ArgAction::Append).value_parser(report::parse_kv))
+                .arg(Arg::new("condition").long("condition").action(ArgAction::Append).value_parser(report::parse_kv))
+                .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)))
+                .arg(Arg::new("md").long("md").value_parser(value_parser!(PathBuf)))
+                .arg(hold_arg())
+}
+
+fn def_check_image() -> Command {
+    Command::new("check-image")
+        .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>")
+        .arg(Arg::new("files").required(true).num_args(1..=2).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue))
+}
+
+fn cmd_deploy(m: &ArgMatches) -> Result<i32> {
+    let manifest = m.get_one::<PathBuf>("manifest").expect("required").clone();
+    let mut b = badge(m)?;
+    let done = deploy::deploy(&mut b.ssh, &b.port, &manifest, m.get_flag("erase-all"))?;
+    for w in &done {
+        println!("wrote {} bytes, sha256 {}, {}", w.bytes, w.sha256, w.target.describe());
+    }
+    println!("deploy: {} writes verified; hard-reset", done.len());
+    Ok(0)
+}
+
+fn cmd_recover(m: &ArgMatches) -> Result<i32> {
+    let slot = m.get_one::<String>("slot").expect("default").clone();
+    match (m.get_one::<PathBuf>("image"), m.get_one::<PathBuf>("backup")) {
+        (Some(p), None) => {
+            let data = read_file(p)?;
+            let mut b = badge(m)?;
+            let w = deploy::recover_image(&mut b.ssh, &b.port, &data, &slot)?;
+            println!("recovered: {} bytes, sha256 {}, {}; hard-reset", w.bytes, w.sha256, w.target.describe());
+        }
+        (None, Some(p)) => {
+            let mut b = badge(m)?;
+            let done = deploy::recover_backup(&mut b.ssh, &b.port, p)?;
+            println!("restored {} regions from {}; hard-reset", done.len(), p.display());
+        }
+        _ => return usage("recover: give --image <known-good> or --backup <file>"),
+    }
+    Ok(0)
+}
+
+fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>) -> Result<i32> {
+    let r = report::BenchReport {
+        commit: m.get_one::<String>("commit").cloned().unwrap_or_else(report::current_commit),
+        config: opt_kv(m, "config"),
+        conditions: opt_kv(m, "condition"),
+        runs,
+    };
+    let md = r.to_markdown();
+    print!("{md}");
+    if let Some(p) = m.get_one::<PathBuf>("json") {
+        write_file(p, r.to_json().render().as_bytes())?;
+    }
+    if let Some(p) = m.get_one::<PathBuf>("md") {
+        write_file(p, md.as_bytes())?;
+    }
+    Ok(if r.pass() { 0 } else { 1 })
+}
+
+fn cmd_loop(m: &ArgMatches) -> Result<i32> {
+    let cycles = *m.get_one::<u32>("cycles").expect("required");
+    let stop = m.get_flag("stop-on-fail");
+    if let Some(app) = m.get_one::<String>("lifecycle") {
+        let _b = badge(m)?; // the console belongs to the bench like any other badge step
+        let runs = cycles::lifecycle_loop(&mut diag::NotBuilt, app, cycles, stop)?;
+        return kv_report(m, runs);
+    }
+    let slot = m.get_one::<String>("slot").expect("default").clone();
+    let recover = match m.get_one::<PathBuf>("recover") {
+        Some(p) => Some((read_file(p)?, slot)),
+        None => None,
+    };
+    let o = cycles::LoopOpts {
+        cycles,
+        run: ops::RunOpts {
+            image: None,
+            secs: *m.get_one::<u32>("timeout").expect("default"),
+            boot_secs: *m.get_one::<u32>("boot-timeout").expect("default"),
+            console_baud: *m.get_one::<u32>("console-baud").expect("default"),
+            follow: false,
+            required: required(m),
+        },
+        recover,
+        stop_on_fail: stop,
+    };
+    if o.run.boot_secs > o.run.secs {
+        return usage("loop: --boot-timeout is longer than --timeout");
+    }
+    let mut b = badge(m)?;
+    let runs = cycles::reboot_loop(&mut b.ssh, &b.port, &o)?;
+    kv_report(m, runs)
 }
 
 fn opt_kv(m: &ArgMatches, id: &str) -> Vec<(String, String)> {
@@ -154,24 +294,10 @@ fn cmd_report(m: &ArgMatches) -> Result<i32> {
         let label = p.file_name().map_or("log".into(), |n| n.to_string_lossy().into_owned());
         runs.push(report::RunEntry::from_log(&label, &text, &req));
     }
-    let r = report::BenchReport {
-        commit: m.get_one::<String>("commit").cloned().unwrap_or_else(report::current_commit),
-        config: opt_kv(m, "config"),
-        conditions: opt_kv(m, "condition"),
-        runs,
-    };
-    for e in &r.runs {
+    for e in &runs {
         println!("{}\n", crate::logparse::render(&e.report, &e.problems));
     }
-    let md = r.to_markdown();
-    print!("{md}");
-    if let Some(p) = m.get_one::<PathBuf>("json") {
-        write_file(p, r.to_json().render().as_bytes())?;
-    }
-    if let Some(p) = m.get_one::<PathBuf>("md") {
-        write_file(p, md.as_bytes())?;
-    }
-    Ok(if r.pass() { 0 } else { 1 })
+    kv_report(m, runs)
 }
 
 fn cmd_perf(m: &ArgMatches) -> Result<i32> {
@@ -282,12 +408,21 @@ fn cmd_run(m: &ArgMatches) -> Result<i32> {
     if o.boot_secs > o.secs {
         return usage("run: --boot-timeout is longer than --timeout");
     }
+    let recover = match m.get_one::<PathBuf>("recover") {
+        Some(p) => Some(read_file(p)?),
+        None => None,
+    };
     let mut b = badge(m)?;
     let r = ops::run(&mut b.ssh, &b.port, &o)?;
     if let Some(p) = m.get_one::<PathBuf>("log") {
         write_file(p, r.log.as_bytes())?;
     }
     println!("\n{}", crate::logparse::render(&r.report, &r.problems));
+    if let (false, Some(img)) = (r.pass(), recover) {
+        let slot = m.get_one::<String>("slot").expect("default");
+        let w = deploy::recover_image(&mut b.ssh, &b.port, &img, slot)?;
+        println!("recovered {slot} to the known-good image ({} bytes, sha256 {}); hard-reset", w.bytes, w.sha256);
+    }
     Ok(if r.pass() { 0 } else { 1 })
 }
 
@@ -308,6 +443,9 @@ pub fn main_with(args: Vec<String>) -> i32 {
         Some(("report", s)) => cmd_report(s),
         Some(("perf", s)) => cmd_perf(s),
         Some(("check-image", s)) => cmd_check_image(s),
+        Some(("deploy", s)) => cmd_deploy(s),
+        Some(("recover", s)) => cmd_recover(s),
+        Some(("loop", s)) => cmd_loop(s),
         _ => usage("unknown command"),
     };
     match res {

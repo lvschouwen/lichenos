@@ -22,7 +22,6 @@ const FORBIDDEN: &[&str] =
 pub struct EraseAllConfirmed(());
 
 impl EraseAllConfirmed {
-    #[allow(dead_code)] // the deploy subcommand (next commit) is the only caller
     pub(crate) fn from_deploy_flag(erase_all: bool) -> Option<Self> {
         erase_all.then_some(EraseAllConfirmed(()))
     }

@@ -14,6 +14,9 @@
 //! - the port is the owner's configured by-id path of the P4's CH340, never the C6's USB-JTAG ([`port`]);
 //! - every badge-touching run holds `~/badge-logs/bench.lock` and `v3-load-ram.lock` ([`lock`]).
 pub mod cli;
+pub mod cycles;
+pub mod deploy;
+pub mod diag;
 pub mod error;
 pub mod esptool;
 pub mod image;
