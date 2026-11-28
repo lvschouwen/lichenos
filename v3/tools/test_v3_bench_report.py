@@ -105,8 +105,8 @@ class HalfTests(unittest.TestCase):
             self.assertEqual(rep.verdict(rep.parse(self.half(name, rows)), rep.DEFAULT_REQUIRED), [], name)
 
 
-# The 2026-11-28 prod run of #659 W2 A (60 s, trimmed): 9 apps from PSRAM, the rogue's exit; no reap line, because
-# prod/serve.rs's reaper hook is pending (`with_reap` adds the line the hook prints).
+# The 2026-11-28 prod run of #659 W2 A with the serve.rs reaper hook (db36835f, 60 s, trimmed): 9 apps from PSRAM, the
+# rogue's exit and its reap (`without_reap` drops that line).
 PROD = os.path.join(HERE, "fixtures", "prod-9apps.log")
 REAP = "kernel: app rogue reaped, PSRAM in use 1024 KB in 16 blocks\n"
 
@@ -116,8 +116,9 @@ def load_prod() -> str:
         return f.read()
 
 
-def with_reap(text: str) -> str:
-    return text.replace("[c1 worker1] w\n", REAP + "[c1 worker1] w\n", 1)
+def without_reap(text: str) -> str:
+    assert REAP in text
+    return text.replace(REAP, "", 1)
 
 
 class ProdTests(unittest.TestCase):
@@ -126,42 +127,42 @@ class ProdTests(unittest.TestCase):
     def problems(self, text):
         return rep.verdict_prod(rep.parse_prod(text))
 
-    def test_the_bench_run_lacks_only_the_reap(self):
+    def test_the_bench_run_is_clean(self):
         r = rep.parse_prod(load_prod())
-        self.assertEqual((r.build_id, r.ready), ("60e39347-dirty", 9))
+        self.assertEqual((r.build_id, r.ready), ("db36835f", 9))
         self.assertEqual([(a, h) for a, h, _ in r.ends], [("rogue", "exit 0")])
-        self.assertEqual(self.problems(load_prod()), ["rogue never reaped"])
+        self.assertEqual(self.problems(load_prod()), [])
 
-    def test_with_the_reap_it_is_clean(self):
-        self.assertEqual(self.problems(with_reap(load_prod())), [])
+    def test_without_the_reap_it_fails(self):
+        self.assertEqual(self.problems(without_reap(load_prod())), ["rogue never reaped"])
 
     def test_a_reap_before_the_end_does_not_count(self):
-        text = load_prod().replace("kernel ready", REAP + "kernel ready")
+        text = without_reap(load_prod()).replace("kernel ready", REAP + "kernel ready")
         self.assertIn("rogue never reaped", self.problems(text))
 
     def test_fewer_apps_fail(self):
-        text = with_reap(load_prod()).replace("kernel ready: 9 apps", "kernel ready: 2 apps")
+        text = load_prod().replace("kernel ready: 9 apps", "kernel ready: 2 apps")
         self.assertIn("kernel ready with 2 apps (want 9)", self.problems(text))
 
     def test_a_check_banner_is_not_prod(self):
-        text = with_reap(load_prod()).replace("abi 1 prod", "abi 1 check")
+        text = load_prod().replace("abi 1 prod", "abi 1 check")
         self.assertIn("no prod banner", self.problems(text))
 
     def test_no_kernel_ready(self):
-        text = with_reap(load_prod()).replace("kernel ready", "kernel not ready")
+        text = load_prod().replace("kernel ready", "kernel not ready")
         self.assertIn("no 'kernel ready'", self.problems(text))
 
     def test_rogue_must_end_with_exit_0(self):
-        text = with_reap(load_prod()).replace("ended: exit 0", "ended: fault cause 7 pc 0x4ff60010 tval 0x00000010")
+        text = load_prod().replace("ended: exit 0", "ended: fault cause 7 pc 0x4ff60010 tval 0x00000010")
         self.assertTrue(any(p.startswith("rogue ended: fault") for p in self.problems(text)))
-        self.assertIn("rogue never ended", self.problems(load_prod().replace("kernel: app rogue ended", "x")))
+        self.assertIn("rogue never ended", self.problems(without_reap(load_prod()).replace("kernel: app rogue ended", "x")))
 
     def test_every_resident_must_go_on_after_the_rogue(self):
-        text = with_reap(load_prod()).replace("[c1 worker6] w\n", "", 2)
+        text = load_prod().replace("[c1 worker6] w\n", "", 2)
         self.assertTrue(any("7 workers printed 2 lines" in p for p in self.problems(text)))
 
     def test_a_worker_end_fails(self):
-        text = with_reap(load_prod()).replace(
+        text = load_prod().replace(
             "load-ram: followed", "kernel: app worker3 ended: exit 7 at tick 9000\nload-ram: followed"
         )
         self.assertIn("worker3 ended: exit 7", self.problems(text))
@@ -175,13 +176,13 @@ class ProdTests(unittest.TestCase):
             "kernel: core 1 stopped with code 5",
             "kernel: app worker2 refused by core 1 (slot busy)",
         ]:
-            text = with_reap(load_prod()).replace("load-ram: followed", line + "\nload-ram: followed")
+            text = load_prod().replace("load-ram: followed", line + "\nload-ram: followed")
             self.assertTrue(any(p.startswith("stop line") for p in self.problems(text)), line)
 
     def test_cli(self):
-        bad = subprocess.run([sys.executable, "-I", TOOL, "--prod", PROD], capture_output=True, text=True)
-        self.assertEqual(bad.returncode, 1, bad.stdout)
-        self.assertIn("rogue never reaped", bad.stdout)
+        ok = subprocess.run([sys.executable, "-I", TOOL, "--prod", PROD], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("RESULT: PASS", ok.stdout)
         # a prod log judged as a check run fails: no END, no CHECK rows
         self.assertEqual(subprocess.run([sys.executable, "-I", TOOL, PROD], capture_output=True).returncode, 1)
 

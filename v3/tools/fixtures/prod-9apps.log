@@ -1,13 +1,21 @@
 Connecting....
 Detecting chip type... ESP32-P4
 
-lichen-v3 60e39347-dirty platform esp32p4 abi 1 prod
+lichen-v3 db36835f platform esp32p4 abi 1 prod
 kernel: boot info a1=0x14; bootstate: nothing (no BootInfo: load-ram)
 pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
 pmp: discovery: 16 of 16 entries free, locked mask 0x0000
-kernel: mtime 39999001 Hz at boot (80043 ticks over 32018 SYSTIMER ticks)
+kernel: mtime 39992257 Hz at boot (80057 ticks over 32029 SYSTIMER ticks)
 clk: after: measured Some(359) MHz
-kernel: CPU 359 MHz, mtime 359994500 Hz (clock generation 1 -> 2, switch 239703 us by SYSTIMER)
+kernel: CPU 359 MHz, mtime 360013250 Hz (clock generation 1 -> 2, switch 239644 us by SYSTIMER)
+psram: ldo: efuse blk_version=3 vo2_dref=12 vo2_mul=2; programming dref=12 mul=2 for 1800 mV on channel 2
+psram: ldo: now xpd=1 sw_owner=1 tieh=0 dref=12 mul=2
+psram: mpll: configured 480 MHz, analog registers read back 480 MHz
+psram: ctrl: module clock on, reset, MPLL source, bus clock 480 / 4 = 120 MHz (words 0x00030103 / 0x00030103 read back), DLL on
+psram: chip: modes before: mr0=0x28 mr1=0x8d mr2=0xdf mr3=0xa0 mr4=0x40 mr8=0x4b
+psram: chip: vendor=0xd density=7 (32 MB) good_die=6 mr0=0x28 mr4=0x40 (refresh=0) mr8=0x4b
+psram: ctrl: AXI dummies rd 18 wr 8 bits, SPIMEM2+0x40 = 0x01f7c479 read back
+psram: tune: phase eye [true, true, true, true]; phase id 0 (run 4), delay line id 13 data 0 dqs 2 (run 27); good reads of 100 per delay line: [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 66, 0, 0, 0]
 kernel: PSRAM up at 120 MHz, mapped
 kernel: APM sealed for U on both cores, no pad on CORE_GPIO
 core1: up, mhartid=1 mtvec=0x4ff10903; its own PMA and PMP follow
@@ -15,32 +23,36 @@ pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
 pmp: discovery: 16 of 16 entries free, locked mask 0x0000
 kernel: 9 apps in PSRAM, 1152 KB in 18 blocks
 kernel ready: 9 apps on core 1, core 0 serves
+kernel: no crash record
+kernel: load-ram: RWDT not armed, a crash parks (no reset, nothing stored)
 [c1 rogue] ....................................................................................................
 kernel: app rogue ended: exit 0 at tick 816
+kernel: app rogue reaped, PSRAM in use 1024 KB in 16 blocks
+kernel: healthy for 10 s: no confirm (load-ram: the stage's backstop is left alone)
 [c1 worker1] w
-[c1 worker3] w
+[c1 worker2] w
+[c1 worker4] w
 [c1 worker5] w
+[c1 worker6] w
+[c1 worker0] w
+[c1 worker3] w
 [c1 worker7] w
 [c1 worker2] w
 [c1 worker4] w
 [c1 worker6] w
 [c1 worker0] w
+[c1 worker5] w
 [c1 worker1] w
 [c1 worker3] w
-[c1 worker5] w
 [c1 worker7] w
 [c1 worker2] w
 [c1 worker4] w
-[c1 worker6] w
 [c1 worker0] w
-[c1 worker1] w
-[c1 worker3] w
+[c1 worker6] w
 [c1 worker5] w
 [c1 worker7] w
-[c1 worker2] w
-[c1 worker4] w
-[c1 worker6] w
-[c1 worker0] w
+[c1 worker1] w
+[c1 worker3] w
 
 load-ram: followed for 60 s
 Hard resetting via RTS pin...
