@@ -12,6 +12,8 @@
 //! Bootstate is not written without a BootInfo (load-ram) or when its layout_id is not the v3 layout's.
 use crate::global::Global;
 use crate::platform::hw::{self, flash::Fail, flash::SpiFlash};
+#[cfg(not(feature = "check"))]
+use boot_core::bootinfo::BootInfoError;
 use boot_core::bootinfo::{self, BootInfo};
 use boot_core::bootstate::State;
 use boot_core::bootstate_write::{self as bw, WriteError};
@@ -105,6 +107,38 @@ pub fn on_boot(info: &BootInfo) -> OnBoot {
     let trial = burn(&mut f, info);
     let skipped = mark_skipped(&mut f, info);
     OnBoot { trial, skipped }
+}
+
+/// What the boot path did with what kmain found in a1, for prod's log line (check builds have the boot.state row).
+#[cfg(not(feature = "check"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boot {
+    /// a1 is not the BootInfo address (load-ram): nothing written.
+    NoBootInfo,
+    /// a1 is the address but the block is bad: nothing written.
+    Invalid(BootInfoError),
+    Ran(OnBoot),
+}
+
+#[cfg(not(feature = "check"))]
+impl core::fmt::Display for Boot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Boot::NoBootInfo => write!(f, "nothing (no BootInfo: load-ram)"),
+            Boot::Invalid(e) => write!(f, "nothing (BootInfo invalid: {e:?})"),
+            Boot::Ran(w) => write!(f, "trial: {}; skipped slot: {}", w.trial, w.skipped),
+        }
+    }
+}
+
+#[cfg(not(feature = "check"))]
+/// `on_boot` for whatever kmain recognised in a1 (prod's entry, before anything else touches the hardware).
+pub fn at_boot(info: Option<Result<BootInfo, BootInfoError>>) -> Boot {
+    match info {
+        None => Boot::NoBootInfo,
+        Some(Err(e)) => Boot::Invalid(e),
+        Some(Ok(i)) => Boot::Ran(on_boot(&i)),
+    }
 }
 
 /// The booted slot GOOD (v3 layout), then the LP_STORE13 backstop cleared; nothing on a SAFE boot, no clear after a

@@ -26,8 +26,9 @@ pub const VERSION: u8 = 1;
 pub const SECTOR: u32 = 0x1000;
 pub const CRC_END: usize = 36;
 /// The bitmap starts on its own 16-byte unit, apart from the CRC (#665 review L4): NOR parts with on-die ECC program
-/// in 16-byte units, and a second program into the CRC's unit would break its ECC. Decided before any record existed
-/// on a badge, so the magic stays `LBS1`.
+/// in 16-byte units, and a second program into the CRC's unit would break its ECC. The magic stays `LBS1`: the only
+/// records written before the move are the #665 bench's (bitmap at 40). They still parse: bits they burned at 40..47
+/// are ignored, and the record the bench left on the badge (seq 6, GOOD) has none.
 pub const BITMAP_OFF: usize = 48;
 pub const BITMAP_LEN: usize = 32;
 pub const RECORD_LEN: usize = BITMAP_OFF + BITMAP_LEN;

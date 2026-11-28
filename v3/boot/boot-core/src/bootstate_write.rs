@@ -68,20 +68,34 @@ pub const fn sector_offset(s: u8) -> u32 {
     BOOTSTATE.offset + (s as u32 & 1) * SECTOR
 }
 
-/// Read both sectors and pick, as the stage does: a sector whose read fails counts as erased (review-665 L3), so the
-/// writer sees what the stage would see. A failed read of the newest record therefore makes the older one current,
-/// and the next update overwrites the unreadable sector, exactly as the stage's view allows.
+/// Read both sectors and pick, for a write: any failed read is `Err(Flash)` (review-665 M3). The writer must not
+/// act on a partial view: with the newest record unreadable for a moment, the older record would look current and the
+/// next update would overwrite the newest one (a confirmed GOOD) with a successor of the older.
 pub fn read_current<F: FlashRead>(f: &mut F) -> Result<Current, WriteError> {
+    let mut raw = [[0u8; RECORD_LEN]; 2];
+    for (s, r) in raw.iter_mut().enumerate() {
+        f.read(sector_offset(s as u8), r)?;
+    }
+    Ok(current_of(raw))
+}
+
+/// What the stage sees: a sector whose read fails counts as erased (review-665 L3). For display and checks only;
+/// never the base of a write (`read_current`).
+pub fn read_view<F: FlashRead>(f: &mut F) -> Current {
     let mut raw = [[0u8; RECORD_LEN]; 2];
     for (s, r) in raw.iter_mut().enumerate() {
         if f.read(sector_offset(s as u8), r).is_err() {
             r.fill(0xFF);
         }
     }
-    Ok(match pick(&raw[0], &raw[1]) {
+    current_of(raw)
+}
+
+fn current_of(raw: [[u8; RECORD_LEN]; 2]) -> Current {
+    match pick(&raw[0], &raw[1]) {
         Some((rec, s)) => Current { rec: Some(rec), sector: s, raw: raw[s as usize] },
         None => Current { rec: None, sector: 0, raw: raw[0] },
-    })
+    }
 }
 
 /// Burn the next attempt bit of the current record, which must have seq `expect_seq`. Returns the attempts now used.
@@ -251,6 +265,11 @@ pub struct Confirm {
 /// on every boot that is not SAFE, UNKNOWN and foreign layouts included. The clear comes after the write and is
 /// skipped when the write failed, so a kernel that cannot record GOOD keeps counting toward the stage's fallback.
 /// `flash` is `None` when the driver handle could not be taken.
+///
+/// GOOD also makes the booted slot preferred, even when it booted as a fallback (the preferred slot was skipped, for
+/// example UNCONFIRMED after its unconfirmed jumps ran out; review-665 L6, kept on purpose): the slot that just proved
+/// itself stable for 10 s is the one to boot first, while the passed-over slot keeps its recorded state (a GOOD slot is
+/// never rolled back automatically) and stays the fallback.
 pub fn confirm<F: FlashWrite>(
     flash: Option<&mut F>,
     info: Option<&BootInfo>,
@@ -612,24 +631,52 @@ mod tests {
         assert!(!c.backstop_cleared);
     }
 
-    /// review-665 L3: an unreadable sector counts as erased, as in the stage.
-    #[test]
-    fn an_unreadable_sector_reads_as_erased() {
-        struct Flaky(Nor, u32);
-        impl FlashRead for Flaky {
-            fn read(&mut self, o: u32, b: &mut [u8]) -> Result<(), FlashError> {
-                if o == self.1 {
-                    return Err(FlashError);
-                }
-                self.0.read(o, b)
+    struct Flaky(Nor, u32);
+    impl FlashRead for Flaky {
+        fn read(&mut self, o: u32, b: &mut [u8]) -> Result<(), FlashError> {
+            if o == self.1 {
+                return Err(FlashError);
             }
+            self.0.read(o, b)
         }
+    }
+    impl FlashWrite for Flaky {
+        fn erase_sector(&mut self, o: u32) -> Result<(), FlashError> {
+            self.0.erase_sector(o)
+        }
+        fn program(&mut self, o: u32, d: &[u8]) -> Result<(), FlashError> {
+            self.0.program(o, d)
+        }
+    }
+
+    /// review-665 L3: the view counts an unreadable sector as erased, as the stage does.
+    #[test]
+    fn the_view_reads_an_unreadable_sector_as_erased() {
         let (a, b, cur) = two_records(20, 0);
         // B holds the newer record; B unreadable: A is current, as the stage would see it
-        let c = read_current(&mut Flaky(Nor::new(&a, &b), sector_offset(1))).unwrap();
+        let c = read_view(&mut Flaky(Nor::new(&a, &b), sector_offset(1)));
         assert_eq!((c.rec.map(|r| r.seq), c.sector), (Some(cur.seq - 1), 0));
-        let c = read_current(&mut Flaky(Nor::new(&a, &b), sector_offset(0))).unwrap();
+        let c = read_view(&mut Flaky(Nor::new(&a, &b), sector_offset(0)));
         assert_eq!((c.rec, c.sector), (Some(cur), 1));
+    }
+
+    /// review-665 M3: a write never acts on a partial view. B (the newest record) unreadable during an update or a
+    /// burn: Err(Flash), and nothing is erased or programmed, so the newest record survives the glitch.
+    #[test]
+    fn a_failed_sector_read_stops_every_write() {
+        let (a, b, cur) = two_records(20, 1);
+        for change in [Change::Good { slot: 0, sha8: [7; 8] }, Change::Trial { slot: 1, sha8: [8; 8] }] {
+            let mut f = Flaky(Nor::new(&a, &b), sector_offset(1));
+            assert_eq!(update(&mut f, change), Err(WriteError::Flash));
+            assert_eq!(f.0.ops, 0, "no erase, no program");
+        }
+        let mut f = Flaky(Nor::new(&a, &b), sector_offset(1));
+        assert_eq!(burn_attempt(&mut f, cur.seq), Err(WriteError::Flash));
+        assert_eq!(f.0.ops, 0);
+        assert_eq!(read_current(&mut Flaky(Nor::new(&a, &b), sector_offset(0))), Err(WriteError::Flash));
+        // readable again: the update proceeds from the newest record
+        let mut n = Nor::new(&a, &b);
+        assert_eq!(update(&mut n, Change::Good { slot: 0, sha8: [7; 8] }).unwrap().unwrap().seq, cur.seq + 1);
     }
 
     #[test]

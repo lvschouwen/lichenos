@@ -30,10 +30,9 @@ mod syscall;
 mod trap;
 use lichen_kcore::handles;
 
-// Bootstate writes (#665), the kernel's only flash writes (bootstate A/B): the check rows call them today, prod from
-// #659 phase 2.
+// Bootstate writes (#665), the kernel's only flash writes (bootstate A/B): kmain (prod) and the check rows call
+// on_boot; confirm_good is #659 phase 2's.
 #[cfg(feature = "esp32p4")]
-#[cfg_attr(not(feature = "check"), allow(dead_code))]
 mod bootstate;
 #[cfg(feature = "esp32p4")]
 mod forward;
@@ -134,8 +133,11 @@ extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {
     bringup::run(hart, boot_info as usize, info);
     #[cfg(not(feature = "check"))]
     {
-        let _ = info; // prod only logs a1 until the bootstate writer (#665) consumes the copy
-        prod::run(hart, boot_info)
+        // The trial bit (and the skipped slot's BAD) first, before platform init, PSRAM, the C6 and core 1 (#665): a
+        // prod kernel that hangs later has already used its attempt. GOOD is #659 phase 2's: it calls
+        // bootstate::confirm_good() once services have been stable for 10 s.
+        let writes = bootstate::at_boot(info);
+        prod::run(hart, boot_info, writes)
     }
 }
 

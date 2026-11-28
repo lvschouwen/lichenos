@@ -1,6 +1,8 @@
 //! The persistent kernel (#659, the prod profile): the same scheduler, loader, syscalls and trap vector as a check
 //! build, without a single bring-up row. The boot sequence on core 0:
-//! 1. boot info: a1 is only logged until #615 hands over a validated BootInfo (a load-ram boot is the dev path);
+//! 1. boot info: kmain has validated it (#615) and done the bootstate writes, the trial bit first (#665); this logs
+//!    what they did (a load-ram boot is the dev path: no BootInfo, nothing written). GOOD (`bootstate::confirm_good`)
+//!    comes with #659 phase 2, after 10 s of stable services;
 //! 2. memory: core 0's PMA (the kernel's entries over the ROM table);
 //! 3. platform: the mtime rate, the CPU to 360 MHz (#645, #655), PSRAM at 120 MHz;
 //! 4. the scheduler: core 1 starts, core 0 loads the apps into core 1's table and hands it over (OP_PROCS); core 1 runs
@@ -39,7 +41,7 @@ static APPS: [(&str, &[u8], usize); 2] = [("worker", WORKER, PING_EVERY), ("rogu
 const REPORT_MS: u64 = 100;
 
 /// kmain's prod path: boot, start the apps, then serve them for good.
-pub fn run(hart: usize, boot_info: *const u8) -> ! {
+pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) -> ! {
     platform::init();
     hw::uart::spin(2_000_000); // under load-ram esptool is still reading the MEM_END reply
     kprintln!("");
@@ -47,8 +49,8 @@ pub fn run(hart: usize, boot_info: *const u8) -> ! {
     if hart != 0 || smp::hartid() != 0 {
         stop("kmain off core 0", 2);
     }
-    // #615 validates and consumes the boot info; until then a1 is logged, never dereferenced.
-    kprintln!("kernel: boot info a1={boot_info:p} (not interpreted yet, #615)");
+    // kmain validated the BootInfo (#615) and did the bootstate writes before this ran (#665).
+    kprintln!("kernel: boot info a1={boot_info:p}; bootstate: {writes}");
     pma();
     // Core 0's PMP: discovery and granularity before any view is planned (the apps' views are planned here).
     crate::pmp::report();
