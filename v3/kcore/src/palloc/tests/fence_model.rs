@@ -73,33 +73,64 @@ impl Acks for Published {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Alloc { owner: usize, exec: bool, pages_log2: u32 },
-    Grant { pick: usize, hart: usize },
-    Drop { hart: usize, owner: usize },
-    Begin { hart: usize, pick: usize },
-    Write { hart: usize },
-    Publish { hart: usize },
-    Revoke { owner: usize },
-    Free { pick: usize },
-    Release { owner: usize },
-    Scribble { hart: usize },
+    Alloc {
+        owner: usize,
+        exec: bool,
+        pages_log2: u32,
+    },
+    Grant {
+        pick: usize,
+        hart: usize,
+    },
+    Drop {
+        hart: usize,
+        owner: usize,
+    },
+    Begin {
+        hart: usize,
+        pick: usize,
+    },
+    Write {
+        hart: usize,
+    },
+    Publish {
+        hart: usize,
+    },
+    /// Begin, Write and Publish back to back (a whole switch), so long runs reach reaps often enough.
+    Reload {
+        hart: usize,
+        pick: usize,
+    },
+    Revoke {
+        owner: usize,
+    },
+    Free {
+        pick: usize,
+    },
+    Release {
+        owner: usize,
+    },
+    Scribble {
+        hart: usize,
+    },
     FailNextZero,
 }
 
-const MOWNERS: usize = 3;
+const MOWNERS: usize = 2;
 
 fn op() -> impl Strategy<Value = Op> {
     let h = 0..HARTS;
     prop_oneof![
-        3 => (0..MOWNERS, any::<bool>(), 0u32..3).prop_map(|(owner, exec, pages_log2)| Op::Alloc { owner, exec, pages_log2 }),
+        4 => (0..MOWNERS, any::<bool>(), 0u32..3).prop_map(|(owner, exec, pages_log2)| Op::Alloc { owner, exec, pages_log2 }),
         4 => (any::<usize>(), h.clone()).prop_map(|(pick, hart)| Op::Grant { pick, hart }),
-        3 => (h.clone(), 0..MOWNERS).prop_map(|(hart, owner)| Op::Drop { hart, owner }),
+        4 => (h.clone(), 0..MOWNERS).prop_map(|(hart, owner)| Op::Drop { hart, owner }),
         3 => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::Begin { hart, pick }),
         3 => h.clone().prop_map(|hart| Op::Write { hart }),
         3 => h.clone().prop_map(|hart| Op::Publish { hart }),
+        4 => (h.clone(), any::<usize>()).prop_map(|(hart, pick)| Op::Reload { hart, pick }),
         1 => (0..MOWNERS).prop_map(|owner| Op::Revoke { owner }),
         2 => any::<usize>().prop_map(|pick| Op::Free { pick }),
-        3 => (0..MOWNERS).prop_map(|owner| Op::Release { owner }),
+        2 => (0..MOWNERS).prop_map(|owner| Op::Release { owner }),
         2 => h.prop_map(|hart| Op::Scribble { hart }),
         1 => Just(Op::FailNextZero),
     ]
@@ -135,6 +166,15 @@ impl Model {
         }
     }
 
+    /// Mostly a live, unrevoked handle (so runs reach reaps), sometimes any handle ever issued (stale and revoked
+    /// ones must be refused).
+    fn pick(&self, pick: usize) -> Option<(Handle, Block)> {
+        let live: Vec<(Handle, Block)> =
+            self.issued.iter().copied().filter(|(h, b)| self.a.block(b.owner, *h).is_some()).collect();
+        let from = if pick.is_multiple_of(4) || live.is_empty() { &self.issued } else { &live };
+        from.get((pick / 4) % from.len().max(1)).copied()
+    }
+
     /// The blocks of `before` no longer live: what was just freed. Each must be out of every view.
     fn check_freed(&self, before: &[Block]) -> Result<(), String> {
         let now: Vec<Block> = self.a.blocks().collect();
@@ -159,7 +199,7 @@ impl Model {
                 }
             }
             Op::Grant { pick, hart } => {
-                let Some(&(h, b)) = self.issued.get(pick % self.issued.len().max(1)) else { return Ok(()) };
+                let Some((h, b)) = self.pick(pick) else { return Ok(()) };
                 let live = self.a.blocks().any(|x| x == b);
                 match self.a.grant(b.owner, h, hart) {
                     Ok((g, seq)) => {
@@ -211,9 +251,16 @@ impl Model {
                     hm.phase = Phase::Idle;
                 }
             }
+            Op::Reload { hart, pick } => {
+                if self.harts[hart].phase == Phase::Idle {
+                    for op in [Op::Begin { hart, pick }, Op::Write { hart }, Op::Publish { hart }] {
+                        self.step(&op)?;
+                    }
+                }
+            }
             Op::Revoke { owner } => self.a.revoke(owner),
             Op::Free { pick } => {
-                let Some(&(h, b)) = self.issued.get(pick % self.issued.len().max(1)) else { return Ok(()) };
+                let Some((h, b)) = self.pick(pick) else { return Ok(()) };
                 match self.a.free(b.owner, h, &self.acks, &mut self.mem) {
                     Ok(_) | Err(Error::BadHandle) => {}
                     Err(Error::InView) => {
@@ -266,6 +313,32 @@ proptest! {
     fn no_reap_while_any_view_reaches_the_block(ops in proptest::collection::vec(op(), 1..120)) {
         let r = run(Mutant::None, &ops);
         prop_assert!(r.is_ok(), "{}", r.unwrap_err());
+    }
+
+    /// From any state, the full protocol reaps everything: each hart finishes its reload, drops every owner's views
+    /// and reloads with no PSRAM; then every release goes through (checked by the same oracle) and every block left
+    /// reads zero the next time it is granted. Every case ends in reaps of granted blocks, mid-flight ones included.
+    #[test]
+    fn the_protocol_always_reaps_in_the_end(ops in proptest::collection::vec(op(), 1..120)) {
+        let mut m = Model::new(Mutant::None);
+        for op in &ops {
+            let r = m.step(op);
+            prop_assert!(r.is_ok(), "{}", r.unwrap_err());
+        }
+        for hart in 0..HARTS {
+            let mut tail = vec![Op::Write { hart }, Op::Publish { hart }];
+            tail.extend((0..MOWNERS).map(|owner| Op::Drop { hart, owner }));
+            tail.push(Op::Reload { hart, pick: usize::MAX });
+            for op in &tail {
+                let r = m.step(op);
+                prop_assert!(r.is_ok(), "{}", r.unwrap_err());
+            }
+        }
+        for owner in 0..MOWNERS {
+            let r = m.step(&Op::Release { owner });
+            prop_assert!(r.is_ok(), "{}", r.unwrap_err());
+            prop_assert!(m.a.blocks().all(|b| b.owner != owner), "owner {} not reaped", owner);
+        }
     }
 }
 
