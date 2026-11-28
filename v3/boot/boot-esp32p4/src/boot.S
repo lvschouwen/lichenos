@@ -116,6 +116,15 @@ tramp_sync_fail:
 tramp_trap:
     lla a0, tramp_msg_trap
 tramp_report:
+    li t0, 0x50116000           # LP_WDT: RWDT off first, so the park is seen instead of a reset loop (review-615 M2)
+    li t1, 0x50D83AA1
+    sw t1, 0x18(t0)             # WPROTECT key
+    lw t1, 0(t0)                # CONFIG0
+    li t2, 0x80001000           # EN | FLASHBOOT_MOD_EN
+    not t2, t2
+    and t1, t1, t2
+    sw t1, 0(t0)
+    sw zero, 0x18(t0)           # lock
     li t0, 0x500CA000           # UART0
 6:  lbu t1, 0(a0)
     beqz t1, 8f

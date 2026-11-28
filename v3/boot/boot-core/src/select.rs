@@ -14,6 +14,18 @@
 //! a verifying GOOD or UNKNOWN slot only as the preferred slot with attempts left (that is what a trial is); the other
 //! slot's TRIAL (rule 3) runs only when nothing GOOD or UNKNOWN verified. A GOOD preferred slot that verifies always
 //! wins.
+//!
+//! What the kernel owns (the stage only reads; #659 implements these, review-615 M4):
+//! - It burns one attempt bit (`bootstate::next_attempt`) right after it validates a BootInfo with FLAG_TRIAL, before
+//!   PSRAM, the C6 or any app, and writes GOOD once services have been stable for 10 s.
+//! - A new record seq resets the backstop by itself: the LP_STORE value is tagged with the seq's low byte, so a count
+//!   for an older record reads 0 (`backstop_count`).
+//! - Rule 3 has no attempt limit here: the other slot's TRIAL runs on every boot where nothing GOOD or UNKNOWN
+//!   verifies. The kernel must resolve it (GOOD or BAD) and not leave it in TRIAL.
+//! - The stage does not detect reset loops: repeated WDT or panic resets (the reset reasons in BootInfo) put the
+//!   kernel into SAFE mode itself. A GOOD slot is never rolled back automatically.
+//! - It marks `skipped_slot` BAD with `skip_reason` (SHA, HEADER, SEGMENT, ERASED: corrupt; ATTEMPTS: runtime).
+//! - It never writes bootstate when BootInfo's layout_id is 0 (the flash table is not the v3 layout).
 use crate::bootstate::{Reason, Record, State, MAX_ATTEMPTS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,10 +149,12 @@ pub fn backstop_count(store: u32, seq: u32) -> u32 {
     }
 }
 
-/// The value to store before a jump: one more trial jump for `seq`, or 0 for a non-trial boot.
-pub fn backstop_next(store: u32, seq: u32, trial: bool) -> u32 {
+/// The value to store before a jump: one more trial jump for `seq`; unchanged when the preferred trial was skipped as
+/// exhausted (`exhausted`: clearing it would hand the trial new attempts when its bits never burned, review-615 M1);
+/// else 0.
+pub fn backstop_next(store: u32, seq: u32, trial: bool, exhausted: bool) -> u32 {
     if !trial {
-        return 0;
+        return if exhausted { store } else { 0 };
     }
     let n = (backstop_count(store, seq) + 1).min(0xFF);
     BACKSTOP_TAG << 16 | (seq & 0xFF) << 8 | n
@@ -294,16 +308,17 @@ mod tests {
     #[test]
     fn backstop() {
         assert_eq!(backstop_count(0, 5), 0, "power-on value");
-        let a = backstop_next(0, 5, true);
+        let a = backstop_next(0, 5, true, false);
         assert_eq!((a, backstop_count(a, 5)), (0x4C42_0501, 1));
-        let b = backstop_next(a, 5, true);
+        let b = backstop_next(a, 5, true, false);
         assert_eq!(backstop_count(b, 5), 2);
         assert_eq!(backstop_count(b, 6), 0, "a new record seq starts over");
-        assert_eq!(backstop_next(b, 5, false), 0, "a non-trial boot clears it");
+        assert_eq!(backstop_next(b, 5, false, false), 0, "a non-trial boot clears it");
+        assert_eq!(backstop_next(b, 5, false, true), b, "a fallback past an exhausted trial keeps the count");
         assert_eq!(backstop_count(0x1234_0505, 5), 0, "foreign tag");
         let mut v = 0;
         for _ in 0..300 {
-            v = backstop_next(v, 5, true);
+            v = backstop_next(v, 5, true, false);
         }
         assert_eq!(backstop_count(v, 5), 255, "saturates");
         let rec = Record {

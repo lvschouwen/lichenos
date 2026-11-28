@@ -113,8 +113,9 @@ extern "C" fn kmain() -> ! {
     tests::boot(k)
 }
 
-/// Entry contract (same for the stage-booted and the load-ram route): M-mode, interrupts off, a0 = hart id, a1 = pointer
-/// to the boot-info struct (#615 owns it) or NULL under load-ram. The struct is not interpreted here.
+/// Entry contract (same for the stage-booted and the load-ram route): M-mode, interrupts off, a0 = hart id, a1 = the
+/// stage's BootInfo at exactly boot_core::bootinfo::ADDR_ESP32P4 (0x4FF0FC00). Anything but that exact address is the
+/// load-ram dev path (the ROM leaves junk in a1, 0x14 was seen): no trial, no watchdog handover. bringup checks it.
 #[cfg(feature = "esp32p4")]
 #[no_mangle]
 extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {

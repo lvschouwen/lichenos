@@ -13,6 +13,8 @@ pub mod mem;
 pub mod mmio;
 // Owned by #620.
 pub mod psram;
+// The RTC watchdog after the boot stage's handover (#615).
+pub mod rwdt;
 pub mod uart;
 
 // Stubs for #612.

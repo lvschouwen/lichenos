@@ -52,6 +52,13 @@ HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 024f ] || { echo "stage header bytes 2-3 are $HDR, want 024f" >&2; exit 1; }
 echo "header bytes 2-3: $HDR"
 
+step "the slice image: the no-handover build, exactly 24576 B, same header (review-615 H3)"
+./pack.sh --slice target/stage/stage-slice.bin
+[ "$(stat -c %s target/stage/stage-slice.bin)" -eq "$STAGE_LIMIT" ] || { echo "slice image is not $STAGE_LIMIT B" >&2; exit 1; }
+[ "$(od -An -tx1 -j2 -N2 target/stage/stage-slice.bin | tr -d ' ')" = 024f ] || { echo "slice header" >&2; exit 1; }
+grep -q 'backstop: hw::backstop_read(),' boot-esp32p4/src/main.rs || { echo "the stage no longer reads the backstop (review-615 H1)" >&2; exit 1; }
+grep -q '&mut hw::rwdt_feed)' boot-esp32p4/src/main.rs || { echo "the stage no longer feeds the RWDT while it hashes (review-615 H2)" >&2; exit 1; }
+
 step "size gate (<= $STAGE_LIMIT bytes, the 0x2000..0x7FFF slot)"
 SIZE=$(stat -c %s "$OUT")
 echo "stage image: $SIZE bytes (limit $STAGE_LIMIT)"

@@ -1,8 +1,9 @@
-/* v3 bring-up image for the ESP32-P4, loaded by the ROM download mode (esptool load-ram), never written to flash. RAM only:
- * no segment outside L2MEM. Numbers mirror platform/esp32p4/src/mem.rs and v3/tools/check_image.py.
- *  - LOAD   0x4FF10000 up to 0x4FF3ABD0 (#658, IDF's bound below the ROM stack): what the ROM copies in. Above 0x4FF28ED0 it
- *           overlaps the v3 boot stage's window (#615), which must move before it can chain-load such a kernel. It is where esptool's own rev1 stub
- *           keeps its text, so download mode is known to leave it alone.
+/* v3 kernel image for the ESP32-P4, RAM only: loaded by the v3 boot stage from a kernel slot, or by the ROM download mode
+ * (esptool load-ram); no segment outside L2MEM. Numbers mirror platform/esp32p4/src/mem.rs and v3/tools/check_image.py.
+ *  - LOAD   0x4FF10000 up to 0x4FF3ABD0 (#658, IDF's bound below the ROM stack): what gets copied in. It covers the window
+ *           the ROM loads the boot stage into; the stage stages the kernel at NOLOAD_BASE and its trampoline copies it
+ *           here (#615), so the whole range is usable. It is where esptool's own rev1 stub keeps its text, so download
+ *           mode is known to leave it alone.
  *  - NOLOAD from 0x4FF40000 up to the L2 cache carve (0x4FF80000 for the 256 KB reset-state cache; the kernel reads the
  *           real size at boot and CHECKs it): bss and stacks, zeroed by the kernel itself, untouched while loading.
  * .text.trap stays in the script so #612 does not have to edit it. */

@@ -10,8 +10,8 @@ pub const L2MEM_BASE: usize = 0x4FF0_0000;
 /// Where esptool's rev1 stub keeps its text; load-ram is known to leave it alone. The image loads from here.
 pub const LOAD_BASE: usize = 0x4FF1_0000;
 /// The loaded image must end below this: IDF's own bound for what the ROM loads (the ROM stack at 0x4FF3AFC0 is above it).
-/// Since #658 this overlaps the window where the ROM puts the v3 boot stage (0x4FF28ED0..0x4FF3ABD0, #615): the stage must
-/// move out of it before it can chain-load a kernel that ends above 0x4FF28ED0 (it refuses an overlapping segment today).
+/// Since #658 this covers the window where the ROM puts the v3 boot stage (0x4FF28ED0..0x4FF3ABD0): the stage stages the
+/// kernel at `NOLOAD_BASE` and a trampoline in the handoff page below `LOAD_BASE` copies it here (#615).
 pub const LOAD_LIMIT: usize = 0x4FF3_ABD0;
 /// NOLOAD memory starts here: nothing the ROM writes while loading reaches it.
 pub const NOLOAD_BASE: usize = 0x4FF4_0000;

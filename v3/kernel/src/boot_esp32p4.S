@@ -1,5 +1,5 @@
-# Entry contract (load-ram and stage-booted alike): M-mode, interrupts off, a0 = hart id, a1 = boot-info pointer or NULL,
-# no stack assumed. This code only uses t0 and t1 before kmain, so a0 and a1 reach it unchanged.
+# Entry contract (load-ram and stage-booted alike): M-mode, interrupts off, a0 = hart id, a1 = the BootInfo address
+# 0x4FF0FC00 when stage-booted and junk under load-ram (0x14 was seen), no stack assumed. This code only uses t0 and t1 before kmain, so a0 and a1 reach it unchanged.
 # ESP32-P4 entry, reached from the ROM download mode on hart 0. Interrupts off, mtvec set (CLIC mode, as the P4 hardwires
 # it), own stack, mscratch = trap stack top, zero .bss, kmain. Hart 1 (if it ever lands here) parks.
 # LICHEN_CHECK (set by main.rs per profile, #659): a check build boots on the bring-up vector (trap_entry,

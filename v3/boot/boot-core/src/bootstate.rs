@@ -133,10 +133,15 @@ impl Record {
     }
 }
 
+/// `b` is newer than `a` in serial-number arithmetic (RFC 1982 style): the seq may wrap past u32::MAX (review-615 M3).
+pub fn seq_newer(b: u32, a: u32) -> bool {
+    (b.wrapping_sub(a) as i32) > 0
+}
+
 /// The record that counts from the two sector reads, and which sector it came from (0 = A, 1 = B).
 pub fn pick(a: &[u8; RECORD_LEN], b: &[u8; RECORD_LEN]) -> Option<(Record, u8)> {
     match (Record::parse(a), Record::parse(b)) {
-        (Some(x), Some(y)) if y.seq > x.seq => Some((y, 1)),
+        (Some(x), Some(y)) if seq_newer(y.seq, x.seq) => Some((y, 1)),
         (Some(x), _) => Some((x, 0)),
         (None, Some(y)) => Some((y, 1)),
         (None, None) => None,
@@ -222,6 +227,12 @@ pub(crate) mod tests {
         assert_eq!(pick(&a, &torn).map(|(r, s)| (r.seq, s)), Some((4, 0)));
         assert_eq!(pick(&a, &a).map(|(_, s)| s), Some(0), "a tie goes to A");
         assert_eq!(pick(&[0xFF; RECORD_LEN], &[0xFF; RECORD_LEN]), None);
+        // across the wrap: seq 1 follows u32::MAX
+        let old = rec(u32::MAX, 0, State::Good, State::Empty).to_bytes();
+        let new = rec(1, 1, State::Good, State::Trial).to_bytes();
+        assert_eq!(pick(&old, &new).map(|(r, s)| (r.seq, s)), Some((1, 1)));
+        assert_eq!(pick(&new, &old).map(|(r, s)| (r.seq, s)), Some((1, 0)));
+        assert!(seq_newer(0, u32::MAX) && !seq_newer(u32::MAX, 0) && !seq_newer(5, 5));
     }
 
     proptest! {

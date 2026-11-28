@@ -51,8 +51,12 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
     let cfg = boot_core::boot::BootConfig {
         chip_id: boot_core::image::CHIP_ID_ESP32P4,
         table_offset: boot_core::layout::TABLE_OFFSET,
-        backstop: 0,
+        // LP_STORE13 as the last boot left it: the trial backstop (review-615 H1; check.sh pins this line).
+        backstop: hw::backstop_read(),
     };
+    con.puts("backstop reg ");
+    con.hex32(cfg.backstop);
+    con.put(b'\n');
     if cfg!(feature = "wdttest") {
         wdt_test(&mut con);
     }
@@ -150,7 +154,7 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     con.line("layout ok");
     // SAFETY: validate passed, so STAGING is RAM nothing else uses; this is the only reference to it.
     let staging = unsafe { hw::staging() };
-    let mut chosen = match boot_core::boot::select(flash, con, &MEMORY_MAP, &layout, cfg, staging, &mut || {}) {
+    let mut chosen = match boot_core::boot::select(flash, con, &MEMORY_MAP, &layout, cfg, staging, &mut hw::rwdt_feed) {
         Ok(c) => c,
         Err(e) => return boot_core::boot::reason(e),
     };
@@ -244,6 +248,7 @@ extern "C" fn stage_trap(mcause: u32, mepc: u32, mtval: u32) -> ! {
     con.hex32(mtval);
     con.put(b'\n');
     Uart::drain();
+    hw::rwdt_off(); // park visibly instead of a reset loop that hides the trap line (review-615 M2)
     park()
 }
 
@@ -252,5 +257,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     let mut con = Uart;
     con.line("\nLBOOT PANIC");
     Uart::drain();
+    hw::rwdt_off();
     park()
 }

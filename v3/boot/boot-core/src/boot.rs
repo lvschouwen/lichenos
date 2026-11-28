@@ -94,6 +94,7 @@ pub fn select<F: FlashRead, C: Console>(
     let opts = VerifyOpts { chip_id: cfg.chip_id, require_hash: true };
     let mut last: Option<(Plan, image::Verified)> = None;
     let mut verify = |s: u8| -> Result<(), Reason> {
+        tick(); // the watchdog, between slots as well as per chunk
         let p = slots[s as usize].ok_or(Reason::Header)?;
         con.puts("step: load ");
         con.name(&p.name);
@@ -144,7 +145,12 @@ pub fn select<F: FlashRead, C: Console>(
         layout_id,
         ..BootInfo::default()
     };
-    Ok(Chosen { choice, plan, info, backstop: select::backstop_next(cfg.backstop, seq, m.trial) })
+    Ok(Chosen {
+        choice,
+        plan,
+        info,
+        backstop: select::backstop_next(cfg.backstop, seq, m.trial, order.exhausted.is_some()),
+    })
 }
 
 /// A load failure: the reason the bootstate and BootInfo get, and what the console says.
@@ -425,12 +431,15 @@ mod tests {
         assert_eq!((c.info.slot, c.info.flags, c.info.attempts), (1, bootinfo::FLAG_TRIAL, 1));
         assert_eq!(select::backstop_count(c.backstop, 9), 1);
         // two jumps whose bits never burned: the backstop says 3, the trial is over, kernel_a boots
-        let store = select::backstop_next(select::backstop_next(c.backstop, 9, true), 9, true);
+        let store = select::backstop_next(select::backstop_next(c.backstop, 9, true, false), 9, true, false);
         let (res, _) = run(&mut v3(&a, &b, Some(r)), store);
         let c = res.unwrap();
         assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (0, 1, Reason::Attempts as u8));
         assert_eq!(c.info.flags, bootinfo::FLAG_FALLBACK);
-        assert_eq!(c.backstop, 0);
+        // the count survives the fallback boot: the next boot still sees the trial exhausted (review-615 M1)
+        assert_eq!(c.backstop, store);
+        let (res, _) = run(&mut v3(&a, &b, Some(r)), c.backstop);
+        assert_eq!(res.unwrap().info.slot, 0);
     }
 
     #[test]

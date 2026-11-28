@@ -113,6 +113,17 @@ fn boot_info_row(t: &mut Tally, a1: usize) {
         ),
         Err(e) => record(t, "boot.info", Some(false), format_args!("a1={a1:#x} is the BootInfo address but {e:?}")),
     }
+    let (c0, hold) = hw::rwdt::state();
+    // INFO: the slice build hands over no RWDT until #659 feeds it; the row shows which build booted.
+    record(
+        t,
+        "boot.rwdt",
+        None,
+        format_args!(
+            "config0={c0:#010x} hold={hold:#x} (~{} ms) as the stage handed it over; the kernel feed is #659",
+            hw::rwdt::timeout_ms()
+        ),
+    );
 }
 
 pub fn run(hart: usize, boot_info: *const u8) -> ! {
