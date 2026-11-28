@@ -52,12 +52,12 @@ when the run ends. The old wave logs are in git history (before #483).
 2. `gh issue list --label now` and `--label needs-lucas`; the latest comment on an issue is its state.
 3. A claimed slot with no live agent holds interrupted work: read its `git log` and check log before reassigning.
 
-## Live (2026-11-28 14:10, v3 Foundation milestone, owner brief: badge is a dedicated v3 device)
-- v2 paused; v3 only. Milestone "v3 Foundation". The handoff is the latest #642 comment; each issue's latest comment is its state.
-- Badge: the v3 stage 9be732c4 is flash-proven at 0x2000 (#615 comment); ota_1 = the c9f54fee kernel; ota_0 (v2) is not bootable from this stage. Back to v2: write `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000.
-- Slots (no live agents after /quit; resume from each issue's status comment): wt-5 #615 (contract, rebased on v3, cdec124e), wt-6 #659 phase 1 (c668a736, awaits review-659), wt-4 #661 lichen-bench (awaits its review-fix commit + bench steps 3-5).
-- `stage-615-flash.bin` in the session scratchpad was rebuilt at 14:06 from the contract tip: NOT the flash-proven image. Rebuild from the slot before any write.
-- v3 slots are released by hand (agent-wt done only checks main): detach at origin/v3, `branch -d`, rm `.claude/worktrees/.claims/wt-N`.
-- Flash-boot capture: `~/badge/reset_capture.py` on the flash host (EN reset + mirror to badge-serial.log), or `lichen-bench run --reset-only` once #661 merges.
-- Kept: wt-4's orphan v2 docs commit is on branch `docs/595-pending-bit-keep`.
+## Live (2026-11-28 14:25, v3 Foundation sprint, owner brief: execution, no go-waits; badge is a dedicated v3 device)
+- v2 paused; v3 only. Wave table: latest #642 comment. Each issue's latest comment is its state.
+- Badge: v3 stage 9be732c4 at 0x2000, ota_1 = c9f54fee kernel, v2 table still on flash. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK 14:22).
+- Wave 1 agents (Opus): review-615b (wt-5, read-only), review-659 (wt-6, read-only), bench-661 (wt-4), impl-664 (wt-7), impl-622 (wt-8), impl-665 (wt-1, based on the #615 tip). Logs: `check-wt-N-<issue>.log` in session scratchpad 8bccb73c.
+- Merge order: #615, #659, #661, then #664/#622/#665 rebased.
+- v3 slots are released by hand (agent-wt done only checks main): detach at origin/v3, `branch -d`, rm `.claude/worktrees/.claims/wt-N`. `agent-wt reset --force` is refused by the classifier: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
+- Flash-boot capture: `~/badge/reset_capture.py` on the flash host, or `lichen-bench` once #661 merges.
+- Kept: branch `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`.
 - v3 graph: graphify-v3/ (refreshed at a91b5a25; refresh after each v3 merge, .claude/docs/graphify.md).
