@@ -55,8 +55,9 @@ when the run ends. The old wave logs are in git history (before #483).
 ## Live (2026-11-28 14:25, v3 Foundation sprint, owner brief: execution, no go-waits; badge is a dedicated v3 device)
 - v2 paused; v3 only. Wave table: latest #642 comment. Each issue's latest comment is its state.
 - Badge: v3 stage 9be732c4 at 0x2000, ota_1 = c9f54fee kernel, v2 table still on flash. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK 14:22).
-- Wave 1 agents (Opus): review-615b (wt-5, read-only), review-659 (wt-6, read-only), bench-661 (wt-4), impl-664 (wt-7), impl-622 (wt-8), impl-665 (wt-1, based on the #615 tip). Logs: `check-wt-N-<issue>.log` in session scratchpad 8bccb73c.
-- Merge order: #615, #659, #661, then #664/#622/#665 rebased.
+- Lanes and agents: the latest #642 comment (14:45 table). Live records: `~/.local/state/lichen-orch/{lanes,reviews}/`. Read-only reviewers send findings by SendMessage; main records them.
+- Main wrote `tools/gate/check.sh` and `prepush.sh` plus `tools/tests/gate_legacy_stamp_test.sh` in wt-9 (#666): the agent guard blocks stamp code from agents.
+- Merge order: #615, #659, #661, then #664/#622/#665 rebased. #666 and #667 go to main, then the gate is cherry-picked to v3.
 - v3 slots are released by hand (agent-wt done only checks main): detach at origin/v3, `branch -d`, rm `.claude/worktrees/.claims/wt-N`. `agent-wt reset --force` is refused by the classifier: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`.
 - Flash-boot capture: `~/badge/reset_capture.py` on the flash host, or `lichen-bench` once #661 merges.
 - Kept: branch `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`.
