@@ -2501,6 +2501,7 @@ add_test(NAME gate_prepush_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tool
 add_test(NAME gate_legacy_stamp_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_legacy_stamp_test.sh)
 add_test(NAME gate_hook_e2e_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_hook_e2e_test.sh)
 add_test(NAME gate_gitdir_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_gitdir_test.sh)
+add_test(NAME gate_dirty_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_dirty_test.sh)
 add_test(NAME gate_override_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/gate_override_test.sh)
 
 # Battery model (#11): V to percent, warn/off with dwell, MAX17048 decode, ADC divider
