@@ -9,6 +9,8 @@ root=$(mktemp -d)
 trap 'cd /; find "$root" -delete' EXIT
 touch "$root/.gate-test-root" # check.sh honours the fake gates only under a marked temp root
 export GATE_TEST_ROOT=$root
+# these tests commit code without review records; the override is what the review gate (#679) logs into this temp dir
+export LICHEN_ORCH_DIR=$root/orch LICHEN_REVIEW_OVERRIDE=test
 fails=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1" >&2; fails=$((fails + 1)); }
@@ -22,7 +24,7 @@ new_repo() {
   [ "$(git rev-parse --show-toplevel)" = "$d" ] || exit 1
   git config user.email t@example.invalid && git config user.name t
   echo ran.log >> .git/info/exclude
-  cp "$src"/tools/gate/{select.py,check.sh,prepush.sh} tools/gate/
+  cp "$src"/tools/gate/{select.py,check.sh,prepush.sh,review_check.py} tools/gate/
   echo x > README.md
   # both gate entry points exist unless the repo is made "bare" (the second argument), as on main without v3/
   if [ "${2:-}" != bare ]; then mkdir -p v3 firmware; : > v3/check.sh; : > firmware/build.sh; fi

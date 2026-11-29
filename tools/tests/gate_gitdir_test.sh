@@ -15,6 +15,7 @@ src=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 touch "$tmp/.gate-test-root"
+export LICHEN_ORCH_DIR=$tmp/orch LICHEN_REVIEW_OVERRIDE=test # the commits here carry no review records (#679)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 s="$tmp/sacrificial"
@@ -54,7 +55,7 @@ done
 r="$tmp/repo"
 git init -q -b main "$r"
 mkdir -p "$r/tools/gate" "$r/v3"
-cp "$src"/tools/gate/{select.py,check.sh,prepush.sh} "$r/tools/gate/"
+cp "$src"/tools/gate/{select.py,check.sh,prepush.sh,review_check.py} "$r/tools/gate/"
 printf '#!/bin/sh\nexit 0\n' > "$r/v3/check.sh"; chmod +x "$r/v3/check.sh"
 git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm base
 base=$(git -C "$r" rev-parse HEAD)
