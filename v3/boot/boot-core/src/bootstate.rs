@@ -76,6 +76,9 @@ pub enum Reason {
     /// A GOOD or UNKNOWN slot was jumped to `MAX_ATTEMPTS` times without the kernel confirming a boot (the LP_STORE
     /// backstop, review-615b C3). The other slot boots instead; never stored, the slot is not rolled back.
     Unconfirmed = 7,
+    /// The crash count passed this slot over for the other one (#681 `crashloop`): never stored, the slot is not
+    /// rolled back.
+    CrashLoop = 8,
 }
 
 impl Reason {
@@ -89,6 +92,7 @@ impl Reason {
             5 => Reason::Attempts,
             6 => Reason::Flash,
             7 => Reason::Unconfirmed,
+            8 => Reason::CrashLoop,
             _ => return None,
         })
     }
@@ -283,7 +287,8 @@ pub(crate) mod tests {
             assert_eq!(Reason::from_u8(r as u8), Some(r));
         }
         assert!(!Unconfirmed.marks_bad());
-        assert_eq!((Flash as u8, Unconfirmed as u8, Reason::from_u8(8)), (6, 7, Option::None));
+        assert!(!CrashLoop.marks_bad());
+        assert_eq!((Flash as u8, Unconfirmed as u8, CrashLoop as u8, Reason::from_u8(9)), (6, 7, 8, Option::None));
         let mut b = rec(1, 0, State::Bad, State::Empty);
         b.slots[0].bad_reason = Attempts;
         assert_eq!(Record::parse(&b.to_bytes()), Some(b), "a stored ATTEMPTS still parses");

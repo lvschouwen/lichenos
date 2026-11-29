@@ -6,18 +6,21 @@ license.workspace = true
 
 [features]
 # The stage's image path (SHA-256, the partition table with its MD5). The kernel uses default-features = false: layout
-# constants, bootstate and BootInfo only, so it pulls neither hash crate.
+# constants, bootstate and BootInfo only, so it pulls no hash crate (MD5 is boot-core's own, md5.rs).
 default = ["loader"]
-loader = ["dep:sha2", "dep:md-5"]
+loader = ["dep:sha2"]
 # The bootstate writer (#665): the kernel enables it, the stage never does (check.sh guards that).
 writer = []
 
 [dependencies]
 sha2 = { version = "0.11", default-features = false, optional = true }
-md-5 = { version = "0.11", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+# The reference for boot-core's own MD5 (src/md5.rs): the crate's unrolled rounds were 2.6 KB of stage text (#681).
+md5_ref = { package = "md-5", version = "0.11", default-features = false }
+# The composed crash-loop model (tests/crash_loop.rs, #681) runs the kernel's side from its own crate.
+lichen-kcore = { path = "../../kcore" }
 
 [[example]]
 name = "verify"

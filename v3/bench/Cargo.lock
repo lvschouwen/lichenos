@@ -33,7 +33,6 @@ dependencies = [
 name = "boot-core"
 version = "0.1.0"
 dependencies = [
- "md-5",
  "sha2",
 ]
 

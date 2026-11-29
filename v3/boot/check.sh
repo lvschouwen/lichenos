@@ -26,8 +26,10 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p boot-core --no-default-features --features writer --all-targets --target $HOST -- -D warnings
 cargo build --locked -q -p boot-core --no-default-features --features writer --target $TARGET --target-dir target/clippy
 "${CL[@]}" -p boot-esp32p4 --target $TARGET -- -D warnings
-# every feature of the chip crate, alone (review-615b L5: download-on-fail was never clippied)
+# every feature of the chip crate, alone and on top of the defaults (review-615b L5)
+"${CL[@]}" -p boot-esp32p4 --no-default-features --target $TARGET -- -D warnings
 for f in handover download-on-fail wdttest dltest trace; do
+  "${CL[@]}" -p boot-esp32p4 --no-default-features --features $f --target $TARGET -- -D warnings
   "${CL[@]}" -p boot-esp32p4 --features $f --target $TARGET -- -D warnings
 done
 
@@ -49,7 +51,7 @@ step "the trampoline is position-independent (same bytes at two link addresses)"
 LOW=target/variant--low/$TARGET/release/boot-esp32p4
 LICHEN_BOOT_BASE=0x4FF10000 cargo build --locked -q --release -p boot-esp32p4 --target $TARGET --target-dir target/variant--low
 # every bench variant still builds
-for v in --handover --download-on-fail --wdttest --dltest; do ./pack.sh $v target/stage/stage$v.bin >/dev/null; done
+for v in --no-handover --park-on-fail --wdttest --dltest; do ./pack.sh $v target/stage/stage$v.bin >/dev/null; done
 SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$ELF" target/stage/tramp.bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$LOW" target/stage/tramp-low.bin
@@ -65,20 +67,29 @@ HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 024f ] || { echo "stage header bytes 2-3 are $HDR, want 024f" >&2; exit 1; }
 echo "header bytes 2-3: $HDR"
 
-step "the slice image: no RWDT handover, download-on-fail, exactly 24576 B, same header (review-615 H3, 615b C1 C2)"
+step "the slice image: the default build (handover, download-on-fail; #681), exactly 24576 B, same header"
 ./pack.sh --slice target/stage/stage-slice.bin
 [ "$(stat -c %s target/stage/stage-slice.bin)" -eq "$STAGE_LIMIT" ] || { echo "slice image is not $STAGE_LIMIT B" >&2; exit 1; }
 [ "$(od -An -tx1 -j2 -N2 target/stage/stage-slice.bin | tr -d ' ')" = 024f ] || { echo "slice header" >&2; exit 1; }
 # which build hands over the RWDT and which goes to download mode, from the console strings each one keeps
 has() { grep -qaF "$2" "$1"; }
-has target/stage/stage-slice.bin 'RWDT off for the kernel' && ! has target/stage/stage-slice.bin 'RWDT 10 s for the kernel' ||
-  { echo "the slice build hands the kernel an RWDT (review-615b C2)" >&2; exit 1; }
-has target/stage/stage-slice.bin 'forcing ROM download mode' ||
-  { echo "the slice build has no download-on-fail (review-615b C1)" >&2; exit 1; }
-! has "$OUT" 'RWDT 10 s for the kernel' && has target/stage/stage--handover.bin 'RWDT 10 s for the kernel' ||
-  { echo "handover is not opt-in (review-615b C2)" >&2; exit 1; }
-! has "$OUT" 'forcing ROM download mode' || { echo "the default build has download-on-fail" >&2; exit 1; }
-echo "slice: RWDT off at the jump, download-on-fail; handover only in the --handover build"
+for b in "$OUT" target/stage/stage-slice.bin; do
+  has "$b" 'RWDT 10 s for the kernel' && ! has "$b" 'RWDT off for the kernel' ||
+    { echo "$b does not hand the kernel the RWDT (#681 default)" >&2; exit 1; }
+  has "$b" 'forcing ROM download mode' || { echo "$b has no download-on-fail (#681 default)" >&2; exit 1; }
+done
+has target/stage/stage--no-handover.bin 'RWDT off for the kernel' && ! has target/stage/stage--no-handover.bin 'RWDT 10 s' ||
+  { echo "--no-handover still hands over the RWDT" >&2; exit 1; }
+! has target/stage/stage--park-on-fail.bin 'forcing ROM download mode' || { echo "--park-on-fail still resets to download" >&2; exit 1; }
+echo "default and slice: RWDT handed over, download-on-fail; --no-handover and --park-on-fail drop one each"
+# #669: download mode is reached only with the RWDT off (download_reset takes rwdt_off's proof, which only rwdt_off
+# makes), and the no-boot path switches it off before either exit
+grep -q '^pub fn download_reset(_off: RwdtOff) -> ! {' boot-esp32p4/src/hw.rs || { echo "download_reset lost its RwdtOff proof (#669)" >&2; exit 1; }
+grep -q '^pub struct RwdtOff(());' boot-esp32p4/src/hw.rs || { echo "RwdtOff can be made outside hw.rs (#669)" >&2; exit 1; }
+grep -q '    let off = hw::rwdt_off();' boot-esp32p4/src/main.rs || { echo "no_boot does not switch the RWDT off first (#669)" >&2; exit 1; }
+# #681: the stage reads the kernel's crash record and clears it at a new run
+grep -q 'crash: hw::crash_read(),' boot-esp32p4/src/main.rs || { echo "the stage no longer reads the crash record (#681)" >&2; exit 1; }
+grep -q 'hw::crash_clear();' boot-esp32p4/src/main.rs || { echo "the stage no longer clears the crash record at a new run (#681)" >&2; exit 1; }
 grep -q 'backstop: hw::backstop_read(),' boot-esp32p4/src/main.rs || { echo "the stage no longer reads the backstop (review-615 H1)" >&2; exit 1; }
 grep -q '&mut hw::rwdt_feed)' boot-esp32p4/src/main.rs || { echo "the stage no longer feeds the RWDT while it hashes (review-615 H2)" >&2; exit 1; }
 

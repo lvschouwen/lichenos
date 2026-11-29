@@ -6,10 +6,13 @@
 //! the console has cause, epc, tval and core; the stored one keeps what fits two words (no tval): its kind, core,
 //! cause, stop code, epc and the count of crash resets in a row.
 //!
-//! Bounded reset: the stage already counts a crashed boot before GOOD (the trial bit, the LP_STORE13 backstop). What it
-//! cannot see is a kernel that crashes after its 10 s confirm, every boot. So the count here is not cleared by the
-//! confirm, only by `STABLE_MS` of healthy uptime (or a power-on): a crash resets while the count is at most
-//! `RESET_BUDGET`, and the one after that halts with the RWDT off, the record on the console.
+//! Crash loops (#681, owner decision 2026-11-28: recover without USB): the stage already counts a crashed boot before
+//! GOOD (the trial bit, the LP_STORE13 backstop). What it cannot see on its own is a kernel that crashes after its 10 s
+//! confirm, every boot. So the count here is not cleared by the confirm, only by `STABLE_MS` of healthy uptime (or a
+//! power-on), and the stage reads it (boot-core `crashloop`: SAFE from 3, the other slot from 6). On a stage boot every
+//! crash therefore resets; nothing halts. The stage also clears these two words before the jump that starts a new run
+//! (a trial's first jump, the fallback after a trial ran out), so a trial's crashes never land on the slot after it.
+//! Without a stage (load-ram, the health bench) the old budget stands: `RESET_BUDGET` resets, then a halt.
 use crate::trap::Cause;
 
 /// The RWDT's timeout once the kernel owns it (#616 design: prod 5 s).
@@ -24,7 +27,8 @@ pub const HANG_MS: u64 = 3_000;
 pub const CONFIRM_MS: u64 = 10_000;
 /// Healthy uptime after which a crash no longer counts toward the budget: the count clears.
 pub const STABLE_MS: u64 = 600_000;
-/// Crash resets in a row before the kernel halts instead.
+/// Crash resets in a row before a boot without a stage halts instead; on a stage boot, the count from which the stage
+/// boots SAFE (boot-core `crashloop::SAFE_AT`, the same value: tests/crash_loop.rs).
 pub const RESET_BUDGET: u8 = 3;
 
 const TAG: u32 = 0xC7;
@@ -130,9 +134,11 @@ impl Record {
     }
 }
 
-/// The count a new crash gets: one more than the stored run, 1 without one.
+/// The count a new crash gets: one more than the stored run, 1 without one. Once full (15) it steps back to 14 and up
+/// again, so the stage's last crash-loop row, which alternates its two SAFE slots by the count's parity (boot-core
+/// `crashloop`), never sticks to one of them.
 pub fn next_count(prev: Option<Record>) -> u8 {
-    prev.map_or(1, |r| r.count.saturating_add(1).min(COUNT_MAX))
+    prev.map_or(1, |r| if r.count >= COUNT_MAX { COUNT_MAX - 1 } else { r.count + 1 })
 }
 
 /// May this crash reset the badge, or has the run of crash resets used the budget up (halt)?
@@ -172,10 +178,11 @@ impl BootFacts {
         self.stage
     }
 
-    /// Reset or halt for a crash whose run count is `count`. A TRIAL boot always resets (review-659-2d M2): the stage's
-    /// attempt bits bound it and fall back to the GOOD slot, which a halt here would never let happen.
+    /// Reset or halt for a crash whose run count is `count`. A stage boot always resets (#681): the stage reads the
+    /// count and boots SAFE, then the other slot, so a halt here would only stop that recovery. A TRIAL boot is a
+    /// stage boot (review-659-2d M2). Without a stage, the budget: `RESET_BUDGET` resets, then a halt.
     pub fn after_crash(&self, count: u8) -> Action {
-        if self.trial || may_reset(count) {
+        if self.stage || self.trial || may_reset(count) {
             Action::Reset
         } else {
             Action::Halt
@@ -329,7 +336,8 @@ mod tests {
             prev = Record::decode(r.encode());
         }
         assert_eq!(resets, RESET_BUDGET);
-        assert_eq!(next_count(Some(rec(Kind::Stop, 15))), 15, "saturates");
+        assert_eq!(next_count(Some(rec(Kind::Stop, 14))), 15);
+        assert_eq!(next_count(Some(rec(Kind::Stop, 15))), 14, "full: steps between 14 and 15 (#681)");
     }
 
     #[test]
@@ -345,9 +353,14 @@ mod tests {
         let trial = BootFacts { stage: true, trial: true, reset_reason: 3 };
         assert_eq!(trial.after_crash(RESET_BUDGET + 1), Action::Reset);
         assert_eq!(trial.after_crash(15), Action::Reset);
+        // #681: a stage boot never halts, the stage's crash-loop policy takes over; without a stage the budget stands
         let good = BootFacts { trial: false, ..trial };
-        assert_eq!(good.after_crash(RESET_BUDGET), Action::Reset);
-        assert_eq!(good.after_crash(RESET_BUDGET + 1), Action::Halt);
+        for c in 1..=15 {
+            assert_eq!(good.after_crash(c), Action::Reset, "{c}");
+        }
+        let bench = BootFacts::default();
+        assert_eq!(bench.after_crash(RESET_BUDGET), Action::Reset);
+        assert_eq!(bench.after_crash(RESET_BUDGET + 1), Action::Halt);
     }
 
     #[test]
@@ -361,15 +374,16 @@ mod tests {
         for r in [0, 1, 3, 7, 18] {
             assert!(!stage(r).counts_rwdt_reset(), "{r}");
         }
-        // three RWDT boots in a row reset, the fourth halts
+        // RWDT boots in a row keep counting and keep resetting (#681: the stage acts on the count)
         let mut prev = None;
-        let mut actions = std::vec::Vec::new();
+        let mut counts = std::vec::Vec::new();
         for _ in 0..4 {
             let r = Record::new(Kind::Hang, 0, 0, CODE_RWDT, 0, prev);
-            actions.push(stage(9).after_crash(r.count));
+            assert_eq!(stage(9).after_crash(r.count), Action::Reset);
+            counts.push(r.count);
             prev = Some(r);
         }
-        assert_eq!(actions, [Action::Reset, Action::Reset, Action::Reset, Action::Halt]);
+        assert_eq!(counts, [1, 2, 3, 4]);
     }
 
     fn beats_at(t: u64) -> [u32; 2] {

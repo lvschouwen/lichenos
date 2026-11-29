@@ -245,7 +245,8 @@ pub fn skipped_bad(info: &BootInfo) -> Option<Change> {
 /// What `confirm` did with the bootstate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Good {
-    /// A SAFE boot is never confirmed: no write, no backstop clear.
+    /// A SAFE or crash-loop (FLAG_CRASH) boot never marks its slot GOOD, but a healthy one clears the backstop like any
+    /// other confirmed boot (#681: those boots must not count as unconfirmed jumps and push the slot aside).
     Safe,
     /// No BootInfo (load-ram): the stage did not boot this kernel, so neither its bootstate nor its LP_STORE13
     /// backstop is touched (review-659-2d M3).
@@ -280,8 +281,10 @@ pub fn confirm<F: FlashWrite>(
     clear_backstop: impl FnOnce() -> bool,
 ) -> Confirm {
     let Some(info) = info else { return Confirm { good: Good::NoBootInfo, backstop_cleared: false } };
-    if info.flags & bootinfo::FLAG_SAFE != 0 {
-        return Confirm { good: Good::Safe, backstop_cleared: false };
+    // A crash-loop boot (#681) marks nothing GOOD either: the preferred slot, and with it the stage's reference for
+    // the run, stays put until a stable boot clears the count.
+    if info.flags & (bootinfo::FLAG_SAFE | bootinfo::FLAG_CRASH) != 0 {
+        return Confirm { good: Good::Safe, backstop_cleared: clear_backstop() };
     }
     let good = match info {
         i if i.layout_id == LAYOUT_ID => {
@@ -615,10 +618,16 @@ mod tests {
         assert_eq!(l.iter().filter(|x| **x == "backstop").count(), 1);
         assert!(l.iter().take(l.len() - 1).all(|x| *x != "backstop"));
 
-        // SAFE: nothing at all
+        // SAFE: no bootstate write, but the backstop clear (#681)
         let safe = info(1, bootinfo::FLAG_SAFE, bootinfo::SKIPPED_NONE, Reason::None);
-        let c = confirm(Some(&mut Nor::new(&a, &b)), Some(&safe), || panic!("SAFE must not clear"));
-        assert_eq!(c, Confirm { good: Good::Safe, backstop_cleared: false });
+        let mut n = Nor::new(&a, &b);
+        let c = confirm(Some(&mut n), Some(&safe), || true);
+        assert_eq!((c, n.ops), (Confirm { good: Good::Safe, backstop_cleared: true }, 0));
+        // a crash-loop boot of the other slot: the same, so the preferred slot stays the run's reference (#681)
+        let other = info(1, bootinfo::FLAG_CRASH | bootinfo::FLAG_FALLBACK, 0, Reason::CrashLoop);
+        let mut n = Nor::new(&a, &b);
+        let c = confirm(Some(&mut n), Some(&other), || true);
+        assert_eq!((c, n.ops), (Confirm { good: Good::Safe, backstop_cleared: true }, 0));
         // a foreign layout and load-ram: no write, but the clear
         let mut foreign = info(1, 0, bootinfo::SKIPPED_NONE, Reason::None);
         foreign.layout_id = 0;

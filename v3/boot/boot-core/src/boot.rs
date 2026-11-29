@@ -5,6 +5,7 @@
 use crate::bootinfo::{self, BootInfo};
 use crate::bootstate::{self, Reason, Record};
 use crate::console::Console;
+use crate::crashloop;
 use crate::flash::FlashRead;
 use crate::handoff::{self, Layout, Plan, Staging};
 use crate::image::{self, ClaimError, ImageError, LoadError, VerifyOpts};
@@ -21,6 +22,12 @@ pub struct BootConfig {
     pub table_offset: u32,
     /// The LP_STORE backstop value this boot found (`select::Backstop`).
     pub backstop: u32,
+    /// The kernel's crash record words as this boot found them, [LP_STORE12, LP_STORE14] (#681 `crashloop`).
+    pub crash: [u32; 2],
+    /// Core 0's raw reset reason.
+    pub reset_reason: u32,
+    /// The flash chip's JEDEC id (manufacturer << 16 | type << 8 | capacity), None when it could not be read.
+    pub jedec: Option<u32>,
 }
 
 /// What the stage jumps with. `info` lacks what only the chip knows (build id, reset reasons, the L2 register,
@@ -32,6 +39,8 @@ pub struct Chosen {
     pub info: BootInfo,
     /// The LP_STORE backstop value to write before the jump.
     pub backstop: u32,
+    /// Clear the kernel's crash record (LP_STORE12/14) before the jump: this boot starts a new run (`crashloop`).
+    pub clear_crash: bool,
 }
 
 /// Why nothing boots.
@@ -44,6 +53,8 @@ pub enum NoBoot {
     AllFailed([Option<Reason>; 2]),
     /// Staging is shorter than the window (a layout bug; `Layout::validate` catches it first).
     Staging,
+    /// The table ends past the flash chip's JEDEC capacity (#662): its partitions would alias.
+    Capacity,
 }
 
 pub fn select<F: FlashRead, C: Console>(
@@ -62,6 +73,7 @@ pub fn select<F: FlashRead, C: Console>(
         NoBoot::Table(e)
     })?;
     print_table(con, &table);
+    check_capacity(con, &table, cfg.jedec)?;
     let layout_id = if layout::matches(&table) { layout::LAYOUT_ID } else { 0 };
     con.puts("layout id ");
     con.dec(layout_id);
@@ -102,10 +114,10 @@ pub fn select<F: FlashRead, C: Console>(
     con.dec(back.jumps[1]);
     con.put(b'\n');
     let (preferred, attempts) = rec.map_or((0, 0), |r| (r.preferred, select::attempts_used(&r, cfg.backstop)));
-    let mut order = select::order(eff, preferred, attempts, back.looping());
+    let mut normal = select::order(eff, preferred, attempts, back.looping());
     for (i, s) in slots.iter().enumerate() {
         if s.is_none() {
-            order = order.without(i as u8); // review-615b L1: no partition, no candidate, no skip report
+            normal = normal.without(i as u8); // review-615b L1: no partition, no candidate, no skip report
         }
     }
     let opts = VerifyOpts { chip_id: cfg.chip_id, require_hash: true };
@@ -136,14 +148,27 @@ pub fn select<F: FlashRead, C: Console>(
             }
         }
     };
-    let choice = select::choose(&order, &mut verify).map_err(NoBoot::AllFailed)?;
+    let n = select::choose(&normal, &mut verify).map_err(NoBoot::AllFailed)?;
+    // The crash-loop policy on top of the normal choice (#681): it may stage the other slot, then the normal one again.
+    let rwdt = crashloop::RWDT_RESETS.contains(&cfg.reset_reason);
+    let crash = crashloop::plan(n, eff, preferred, attempts, back, crashloop::stored_count(cfg.crash), rwdt);
+    let choice = crashloop::resolve(crash.after, &mut verify).map_err(|e| {
+        let mut r = [None; 2];
+        r[n.slot as usize & 1] = Some(e);
+        NoBoot::AllFailed(r)
+    })?;
+    print_crash(con, &cfg, &crash);
     let (plan, v) = last.ok_or(NoBoot::Staging)?;
     let p = slots[choice.slot as usize].ok_or(NoBoot::NoSlots)?;
     let m = choice.mode;
     let flags = (m.trial as u8 * bootinfo::FLAG_TRIAL)
         | ((choice.slot != preferred) as u8 * bootinfo::FLAG_FALLBACK)
         | (m.safe as u8 * bootinfo::FLAG_SAFE)
-        | (m.unknown as u8 * bootinfo::FLAG_UNKNOWN);
+        | (m.unknown as u8 * bootinfo::FLAG_UNKNOWN)
+        | crash.flag;
+    if crashloop::hint(crash.count, m.safe) {
+        con.line("LBOOT: crash loop, booting SAFE. Recover over USB: hold BOOT and press RESET for ROM download mode");
+    }
     let (skipped_slot, skip_reason) = choice.skipped.map_or((bootinfo::SKIPPED_NONE, 0), |(s, r)| (s, r as u8));
     // The image the skip is about, so the kernel's BAD binds it (#665); zero without a skip or a claim.
     let skipped_sha8 = choice.skipped.and_then(|(s, _)| claims[s as usize & 1].ok()).map_or([0; 8], sha8);
@@ -163,7 +188,54 @@ pub fn select<F: FlashRead, C: Console>(
         skipped_sha8,
         ..BootInfo::default()
     };
-    Ok(Chosen { choice, plan, info, backstop: select::backstop_next(cfg.backstop, seq, choice.slot, m.trial) })
+    let backstop = select::backstop_next(cfg.backstop, seq, choice.slot, m.trial);
+    Ok(Chosen { choice, plan, info, backstop, clear_crash: crash.crashes.fresh })
+}
+
+/// The crash line (#681): what the store and the reset reason said, and the count the policy used.
+fn print_crash<C: Console>(con: &mut C, cfg: &BootConfig, p: &crashloop::Plan) {
+    con.puts("crash: store ");
+    con.hex32(cfg.crash[0]);
+    con.put(b' ');
+    con.hex32(cfg.crash[1]);
+    con.puts(" count ");
+    con.dec(p.crashes.stored);
+    con.puts(" rst ");
+    con.dec(cfg.reset_reason);
+    con.puts(" -> ");
+    con.dec(p.count);
+    con.line(if p.crashes.fresh { " (new run: the store is cleared)" } else { "" });
+}
+
+/// The flash capacity a JEDEC id names (2^capacity code bytes), None for an unreadable or implausible id: then the
+/// stage boots without the check (#662).
+pub fn jedec_capacity(id: u32) -> Option<u32> {
+    let code = id & 0xFF;
+    if id == 0 || id == 0xFF_FFFF || !(0x10..=0x1F).contains(&code) {
+        return None;
+    }
+    Some(1 << code)
+}
+
+/// #662: refuse a table whose last partition ends past the chip (its partitions would alias onto lower ones).
+fn check_capacity<C: Console>(con: &mut C, table: &Table, jedec: Option<u32>) -> Result<(), NoBoot> {
+    let end = table.entries().iter().map(|e| e.offset.saturating_add(e.size)).max().unwrap_or(0);
+    con.puts("flash: jedec ");
+    let Some(cap) = jedec.and_then(jedec_capacity) else {
+        con.line("unknown, capacity not checked");
+        return Ok(());
+    };
+    con.hex32(jedec.unwrap_or(0));
+    con.puts(" capacity ");
+    con.hex32(cap);
+    con.puts(" table end ");
+    con.hex32(end);
+    if end > cap {
+        con.line(": FAIL the table ends past the chip");
+        return Err(NoBoot::Capacity);
+    }
+    con.line(" ok");
+    Ok(())
 }
 
 /// A load failure: the reason the bootstate and BootInfo get, and what the console says.
@@ -370,6 +442,7 @@ pub fn reason(e: NoBoot) -> &'static str {
         NoBoot::NoSlots => "the table has no kernel slot",
         NoBoot::AllFailed(_) => "every slot failed (reasons above)",
         NoBoot::Staging => "staging buffer smaller than the window",
+        NoBoot::Capacity => "the partition table ends past the flash chip (JEDEC capacity)",
     }
 }
 
@@ -391,7 +464,14 @@ mod tests {
         }
     }
 
-    const CFG: BootConfig = BootConfig { chip_id: 18, table_offset: 0x8000, backstop: 0 };
+    const CFG: BootConfig = BootConfig {
+        chip_id: 18,
+        table_offset: 0x8000,
+        backstop: 0,
+        crash: [0, 0],
+        reset_reason: 1,
+        jedec: Some(0xEF_4018),
+    };
 
     fn kernel(fill: u8) -> Vec<u8> {
         build_image(0x4FF1_0000, &[(0x4FF1_0000, vec![fill; 64]), (0x4FF3_0000, vec![4u8; 256])], true)
@@ -419,10 +499,80 @@ mod tests {
     }
 
     fn run<F: FlashRead>(f: &mut F, backstop: u32) -> (Result<Chosen, NoBoot>, String) {
+        run_cfg(f, BootConfig { backstop, ..CFG })
+    }
+
+    fn run_cfg<F: FlashRead>(f: &mut F, cfg: BootConfig) -> (Result<Chosen, NoBoot>, String) {
         let mut c = Buf(Vec::new());
         let mut buf = vec![0u8; (STAGING.end - STAGING.start) as usize];
-        let r = select(f, &mut c, &MAP, &LAYOUT, BootConfig { backstop, ..CFG }, &mut buf, &mut || {});
+        let r = select(f, &mut c, &MAP, &LAYOUT, cfg, &mut buf, &mut || {});
         (r, String::from_utf8(c.0).unwrap())
+    }
+
+    /// The kernel's crash record words with `count` (kcore `Record::encode`; tests/crash_loop.rs pins the format).
+    fn crash_words(count: u32) -> [u32; 2] {
+        let high = 0xC7 << 24 | count << 20 | 1 << 18 | 2 << 4;
+        let x = high ^ 0x5A5A;
+        [high | ((x ^ (x >> 4) ^ (x >> 8) ^ (x >> 12)) & 0xF), 0]
+    }
+
+    #[test]
+    fn the_crash_count_makes_the_boot_safe_then_the_other_slot() {
+        // #681 through the whole boot path: both GOOD, slot 0 preferred
+        let a = kernel(1);
+        let b = kernel(2);
+        let r = rec(0, [(State::Good, sha8_of(&a)), (State::Good, sha8_of(&b))], 0);
+        let at = |n: u32, rst: u32| {
+            run_cfg(&mut v3(&a, &b, Some(r)), BootConfig { crash: crash_words(n), reset_reason: rst, ..CFG })
+        };
+        assert_eq!(crashloop::stored_count(crash_words(4)), 4);
+        let (c, t) = at(2, 3);
+        let c = c.unwrap();
+        assert_eq!((c.info.slot, c.info.flags, c.clear_crash), (0, 0, false));
+        assert!(t.contains("crash: store "), "{t}");
+        assert!(t.contains(" count 2 rst 3 -> 2\n"), "{t}");
+        // 2 stored + this boot follows an RWDT reset = 3: SAFE
+        let (c, t) = at(2, 9);
+        let c = c.unwrap();
+        assert_eq!((c.info.slot, c.info.flags), (0, bootinfo::FLAG_SAFE | bootinfo::FLAG_CRASH));
+        assert!(t.contains("-> 3\n"), "{t}");
+        let c = at(6, 3).0.unwrap();
+        assert_eq!((c.info.slot, c.info.flags), (1, bootinfo::FLAG_FALLBACK | bootinfo::FLAG_CRASH));
+        assert_eq!((c.info.skipped_slot, c.info.skip_reason), (0, Reason::CrashLoop as u8));
+        // nowhere better to go: SAFE with the hint
+        let r = rec(0, [(State::Good, sha8_of(&a)), (State::Bad, sha8_of(&b))], 0);
+        let (c, t) = run_cfg(&mut v3(&a, &b, Some(r)), BootConfig { crash: crash_words(7), ..CFG });
+        assert_eq!(c.unwrap().info.flags, bootinfo::FLAG_SAFE | bootinfo::FLAG_CRASH);
+        assert!(t.contains("LBOOT: crash loop, booting SAFE"), "{t}");
+    }
+
+    #[test]
+    fn a_trials_first_jump_clears_the_crash_store() {
+        let a = kernel(1);
+        let b = kernel(2);
+        let r = rec(1, [(State::Good, sha8_of(&a)), (State::Trial, sha8_of(&b))], 0);
+        let (c, t) = run_cfg(&mut v3(&a, &b, Some(r)), BootConfig { crash: crash_words(5), ..CFG });
+        let c = c.unwrap();
+        assert_eq!((c.info.slot, c.info.flags, c.clear_crash), (1, bootinfo::FLAG_TRIAL, true));
+        assert!(t.contains("(new run: the store is cleared)"), "{t}");
+    }
+
+    #[test]
+    fn a_table_past_the_jedec_capacity_is_refused() {
+        // #662: the v3 table ends at 16 MB; an 8 MB chip (capacity code 0x17) would alias it
+        let a = kernel(1);
+        let b = kernel(2);
+        let (r, t) = run_cfg(&mut v3(&a, &b, None), BootConfig { jedec: Some(0xEF_4017), ..CFG });
+        assert_eq!(r.err(), Some(NoBoot::Capacity));
+        assert!(t.contains("flash: jedec 0x00ef4017 capacity 0x00800000 table end 0x01000000: FAIL"), "{t}");
+        // exactly at the end is fine, and an id that names nothing is not checked
+        let (r, t) = run_cfg(&mut v3(&a, &b, None), CFG);
+        assert!(r.is_ok() && t.contains("capacity 0x01000000 table end 0x01000000 ok"), "{t}");
+        for id in [None, Some(0), Some(0xFF_FFFF), Some(0xEF_40FF), Some(0xEF_400F)] {
+            let (r, t) = run_cfg(&mut v3(&a, &b, None), BootConfig { jedec: id, ..CFG });
+            assert!(r.is_ok() && t.contains("flash: jedec unknown"), "{id:x?} {t}");
+        }
+        assert_eq!((jedec_capacity(0xEF_4018), jedec_capacity(0xC8_4019)), (Some(16 << 20), Some(32 << 20)));
     }
 
     fn rec(pref: u8, s: [(State, [u8; 8]); 2], attempts_bits: u32) -> Record {
@@ -500,7 +650,7 @@ mod tests {
         let (fb, un, safe) = (bootinfo::FLAG_FALLBACK, Reason::Unconfirmed as u8, bootinfo::FLAG_SAFE);
         let normal = (0, 0, bootinfo::SKIPPED_NONE, 0);
         let fell = (1, fb, 0, un);
-        let both = (0, safe, bootinfo::SKIPPED_NONE, 0);
+        let both = (0, safe | bootinfo::FLAG_CRASH, bootinfo::SKIPPED_NONE, 0); // the jumps are a crash count too (#681)
         assert_eq!(slots, [normal, normal, normal, fell, fell, fell, both, both]);
         // the kernel's confirm gives the slots their jumps back
         let c = run(&mut v3(&a, &b, Some(r)), select::BACKSTOP_CONFIRMED).0.unwrap();

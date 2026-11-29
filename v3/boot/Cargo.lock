@@ -27,6 +27,7 @@ dependencies = [
 name = "boot-core"
 version = "0.1.0"
 dependencies = [
+ "lichen-kcore",
  "md-5",
  "proptest",
  "sha2",
@@ -116,6 +117,17 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "lichen-abi"
+version = "0.1.0"
+
+[[package]]
+name = "lichen-kcore"
+version = "0.1.0"
+dependencies = [
+ "lichen-abi",
+]
 
 [[package]]
 name = "md-5"

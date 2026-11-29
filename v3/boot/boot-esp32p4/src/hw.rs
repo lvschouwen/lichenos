@@ -127,8 +127,13 @@ pub fn rwdt_feed() {
     }
 }
 
-/// Switch the RWDT off (before a deliberate park or the download-mode reset).
-pub fn rwdt_off() {
+/// Proof that the RWDT was switched off: `download_reset` takes one, so no path reaches ROM download mode with the
+/// RWDT armed (#669: its config survives the system reset, and download mode never feeds it). Only `rwdt_off` makes
+/// one (the field is private).
+pub struct RwdtOff(());
+
+/// Switch the RWDT off (before a deliberate park or the download-mode reset). Its config survives a system reset.
+pub fn rwdt_off() -> RwdtOff {
     // SAFETY: the RWDT's own unlock/modify/lock sequence.
     unsafe {
         wr(LP_WPROTECT, WDT_KEY);
@@ -136,6 +141,13 @@ pub fn rwdt_off() {
         wr(LP_CONFIG0, c & !(WDT_EN | LP_FLASHBOOT));
         wr(LP_WPROTECT, 0);
     }
+    RwdtOff(())
+}
+
+/// The RWDT's CONFIG0 as it is now (the dltest line).
+pub fn rwdt_config() -> u32 {
+    // SAFETY: the RWDT config register, a read.
+    unsafe { rd(LP_CONFIG0) }
 }
 
 // ---- LP_STORE backstop and the download-mode reset ----
@@ -154,6 +166,24 @@ pub fn backstop_write(v: u32) {
     unsafe { wr(LP_STORE13, v) }
 }
 
+/// The kernel's crash record (kcore crash.rs, #659 phase 2): LP_STORE12 and LP_STORE14 (base + 0x5C, + 0x64), the
+/// same survival as LP_STORE13. The stage reads the count (#681) and clears the pair when a new run starts.
+const LP_STORE12: usize = 0x5011_005C;
+const LP_STORE14: usize = 0x5011_0064;
+
+pub fn crash_read() -> [u32; 2] {
+    // SAFETY: two LP_SYSTEM general-purpose store registers, reads.
+    unsafe { [rd(LP_STORE12), rd(LP_STORE14)] }
+}
+
+pub fn crash_clear() {
+    // SAFETY: the kernel's two store registers; the kernel is not running yet, and [0, 0] is its "no record".
+    unsafe {
+        wr(LP_STORE12, 0);
+        wr(LP_STORE14, 0);
+    }
+}
+
 /// LP_SYSTEM_REG_SYS_CTRL_REG (0x50110008): FORCE_DOWNLOAD_BOOT is bit 2 (lp_system_reg.h hw_ver1 and hw_ver3). No IDF
 /// code drives it on the P4 (the S2/S3 equivalent is RTC_CNTL_FORCE_DOWNLOAD_BOOT in usb_console.c), so the bench
 /// result is the evidence: see pack.sh --dltest.
@@ -162,14 +192,67 @@ const FORCE_DOWNLOAD_BOOT: u32 = 1 << 2;
 /// ROM `software_reset()` (esp32p4.rom.ld and rom.eco0_4.ld: 0x4fc00094), IDF's esp_rom_software_reset_system.
 const ROM_SOFTWARE_RESET: usize = 0x4FC0_0094;
 
-/// RWDT off, force download boot, software system reset: the ROM comes back in UART/USB download mode.
-pub fn download_reset() -> ! {
-    rwdt_off();
+/// Force download boot, software system reset: the ROM comes back in UART/USB download mode. It takes `rwdt_off`'s
+/// proof (#669; check.sh pins this signature).
+pub fn download_reset(_off: RwdtOff) -> ! {
     // SAFETY: an LP_SYSTEM control bit read-modify-write, then the ROM's system reset (no return).
     unsafe {
         wr(LP_SYS_CTRL, rd(LP_SYS_CTRL) | FORCE_DOWNLOAD_BOOT);
         let f: extern "C" fn() -> ! = core::mem::transmute(ROM_SOFTWARE_RESET);
         f()
+    }
+}
+
+// ---- flash: the JEDEC id (#662), one RDID (0x9F) user transaction on SPI1 ----
+// The ROM has no read-id call, so this is the platform driver's transaction (platform/esp32p4 flash.rs `xfer`, IDF's
+// spi_flash_hal_common_command), reduced: command and 24 MISO bits, single line, at the clock the ROM left (RDID
+// runs at full speed on the usual parts). Every register it changes is restored: the ROM's reads use SPI1 after it.
+const SPI1: usize = 0x5008_D000; // DR_REG_FLASH_SPI1_BASE (spi1_mem_c_reg.h hw_ver1)
+const SPI1_CMD: usize = SPI1;
+const SPI1_CTRL: usize = SPI1 + 0x08;
+const SPI1_USER: usize = SPI1 + 0x18;
+const SPI1_USER1: usize = SPI1 + 0x1C;
+const SPI1_USER2: usize = SPI1 + 0x20;
+const SPI1_MISO_DLEN: usize = SPI1 + 0x28;
+const SPI1_MISC: usize = SPI1 + 0x34;
+const SPI1_CACHE_FCTRL: usize = SPI1 + 0x3C;
+const SPI1_W0: usize = SPI1 + 0x58;
+const CMD_USR: u32 = 1 << 18;
+const USER_MISO: u32 = 1 << 28;
+const USER_COMMAND: u32 = 1 << 31;
+/// CTRL's dual, quad, octal and CRC phase bits, and CACHE_FCTRL's 4-byte address and multi-line bits (flash.rs).
+const CTRL_MULTI: u32 = 0x0190_6F70;
+const FCTRL_MULTI: u32 = (1 << 1) | (0x3F << 3);
+const OP_RDID: u32 = 0x9F;
+
+/// manufacturer << 16 | type << 8 | capacity, None when SPI1 is busy, CS0 is off or the transaction did not finish.
+pub fn jedec_id() -> Option<u32> {
+    // SAFETY: SPI1 registers only, while nothing else uses SPI1 (the stage is the only code running and the ROM read
+    // is not in progress); every register changed is put back before returning.
+    unsafe {
+        if rd(SPI1_CMD) != 0 || rd(SPI1_MISC) & 1 != 0 {
+            return None;
+        }
+        let regs = [SPI1_CTRL, SPI1_USER, SPI1_USER1, SPI1_USER2, SPI1_MISO_DLEN, SPI1_CACHE_FCTRL];
+        let saved = regs.map(|r| rd(r));
+        wr(SPI1_CTRL, saved[0] & !CTRL_MULTI);
+        wr(SPI1_CACHE_FCTRL, saved[5] & !FCTRL_MULTI);
+        wr(SPI1_USER, USER_COMMAND | USER_MISO);
+        wr(SPI1_USER1, 0);
+        wr(SPI1_USER2, (7 << 28) | OP_RDID);
+        wr(SPI1_MISO_DLEN, 23);
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+        wr(SPI1_CMD, CMD_USR);
+        let mut spins = 0u32;
+        while rd(SPI1_CMD) != 0 && spins < 200_000 {
+            spins += 1;
+        }
+        let done = rd(SPI1_CMD) == 0;
+        let w = rd(SPI1_W0);
+        for (r, v) in regs.iter().zip(saved) {
+            wr(*r, v);
+        }
+        done.then_some((w & 0xFF) << 16 | (w & 0xFF00) | (w >> 16) & 0xFF)
     }
 }
 

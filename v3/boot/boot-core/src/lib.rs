@@ -18,6 +18,7 @@ pub mod bootstate;
 #[cfg(feature = "writer")]
 pub mod bootstate_write;
 pub mod console;
+pub mod crashloop;
 pub mod crc;
 #[cfg(feature = "loader")]
 pub mod esp32p4;
@@ -27,6 +28,8 @@ pub mod handoff;
 #[cfg(feature = "loader")]
 pub mod image;
 pub mod layout;
+#[cfg(feature = "loader")]
+pub mod md5;
 pub mod mem;
 #[cfg(feature = "loader")]
 pub mod partition;

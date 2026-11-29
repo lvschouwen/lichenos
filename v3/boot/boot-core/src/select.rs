@@ -85,10 +85,19 @@ impl Order {
     pub fn candidates(&self) -> &[Candidate] {
         &self.cands[..self.n]
     }
+    pub(crate) fn empty() -> Order {
+        Order { cands: [Candidate { slot: 0, mode: Mode::default() }; 4], n: 0, passed: None }
+    }
     fn push(&mut self, slot: u8, eff: Eff, safe: bool) {
-        if self.n < 4 && !self.candidates().iter().any(|c| c.slot == slot) {
-            let mode = Mode { trial: !safe && eff == Eff::Trial, safe, unknown: eff == Eff::Unknown };
-            self.cands[self.n] = Candidate { slot, mode };
+        self.push_mode(Candidate {
+            slot,
+            mode: Mode { trial: !safe && eff == Eff::Trial, safe, unknown: eff == Eff::Unknown },
+        });
+    }
+    /// Append `c` unless its slot is already a candidate.
+    pub(crate) fn push_mode(&mut self, c: Candidate) {
+        if self.n < 4 && !self.candidates().iter().any(|x| x.slot == c.slot) {
+            self.cands[self.n] = c;
             self.n += 1;
         }
     }
@@ -120,7 +129,7 @@ pub fn order(eff: [Eff; 2], preferred: u8, attempts: u32, looping: [bool; 2]) ->
     let p = preferred & 1;
     let o = p ^ 1;
     let (ep, eo) = (eff[p as usize], eff[o as usize]);
-    let mut out = Order { cands: [Candidate { slot: 0, mode: Mode::default() }; 4], n: 0, passed: None };
+    let mut out = Order::empty();
     match ep {
         Eff::Good | Eff::Unknown if looping[p as usize] => out.pass(p, Reason::Unconfirmed),
         Eff::Good | Eff::Unknown => out.push(p, ep, false),

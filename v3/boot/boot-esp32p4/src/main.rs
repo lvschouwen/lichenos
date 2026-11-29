@@ -54,6 +54,10 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
         table_offset: boot_core::layout::TABLE_OFFSET,
         // LP_STORE13 as the last boot left it: the trial backstop (review-615 H1; check.sh pins this line).
         backstop: hw::backstop_read(),
+        // The kernel's crash record: its count drives the crash-loop policy (#681).
+        crash: hw::crash_read(),
+        reset_reason: hw::reset_reasons()[0],
+        jedec: hw::jedec_id(),
     };
     con.puts("backstop reg ");
     con.hex32(cfg.backstop);
@@ -65,9 +69,7 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
         wdt_test(&mut con);
     }
     if cfg!(feature = "dltest") {
-        con.line("dltest: forcing download boot now; the ROM must stay in download mode");
-        Uart::drain();
-        hw::download_reset();
+        dl_test(&mut con);
     }
     let reason = boot(&mut flash, &mut con, cfg, hart);
     con.puts("END boot: no bootable slot: ");
@@ -75,18 +77,35 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
     no_boot(&mut con)
 }
 
-/// No bootable slot. The RWDT must not turn this into a reset loop: switch it off, then either go to ROM download
-/// mode (feature `download-on-fail`, the slice build: pack.sh --dltest proved the register on the bench) or park.
+/// No bootable slot. The RWDT must not turn this into a reset loop: switch it off first (its config survives the
+/// reset, and the ROM's download mode never feeds it, #669), then either go to ROM download mode (feature
+/// `download-on-fail`, a default: pack.sh --dltest proved the register on the bench) or park.
 fn no_boot(con: &mut Uart) -> ! {
+    let off = hw::rwdt_off();
     if cfg!(feature = "download-on-fail") {
-        con.line("LBOOT: forcing ROM download mode");
+        con.line("LBOOT: RWDT off, forcing ROM download mode");
         Uart::drain();
-        hw::download_reset();
+        hw::download_reset(off);
     }
-    hw::rwdt_off();
     con.line("LBOOT: parked, RWDT off (recover with the CH340 auto-reset into download mode)");
     Uart::drain();
     park()
+}
+
+/// Bench aid (pack.sh --dltest, #669): the RWDT armed as on every boot (re-armed here, so the test does not lean on
+/// `wdt_init`), switched off, then the download-mode reset. A pass is a ROM that stays in download mode well past
+/// `RWDT_STAGE_MS` (the host still connects after 10 s), and a later plain reset that boots normally.
+fn dl_test(con: &mut Uart) -> ! {
+    hw::rwdt_arm(hw::RWDT_STAGE_MS);
+    con.puts("dltest: rwdt config armed ");
+    con.hex32(hw::rwdt_config());
+    let off = hw::rwdt_off();
+    con.puts(" off ");
+    con.hex32(hw::rwdt_config());
+    con.put(b'\n');
+    con.line("dltest: forcing download boot now; the ROM must stay in download mode for more than 10 s");
+    Uart::drain();
+    hw::download_reset(off)
 }
 
 /// Bench aid (pack.sh --wdttest): feed the RWDT for about 8 s, then stop and count until it resets the chip. A pass
@@ -211,8 +230,10 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     hw::print_pmp_pma(con);
     Uart::drain();
     hw::backstop_write(chosen.backstop);
-    // Opt-in until the kernel feeds the RWDT (#659 phase 2 flips the default): a 10 s RWDT handed to a kernel that
-    // never feeds it resets every boot (review-615b C2).
+    if chosen.clear_crash {
+        hw::crash_clear(); // a new run of crashes starts here (#681 crashloop::fresh)
+    }
+    // A default since the kernel feeds the RWDT (#659 phase 2, #681); pack.sh --no-handover for a kernel that does not.
     if cfg!(feature = "handover") {
         hw::rwdt_arm(hw::RWDT_HANDOVER_MS);
     } else {

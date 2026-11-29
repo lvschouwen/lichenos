@@ -79,8 +79,8 @@ pub fn name_field(name: &str) -> [u8; 16] {
 #[cfg(feature = "loader")]
 mod table {
     use super::*;
+    use crate::md5::Md5;
     use crate::partition::{Table, ENTRY_LEN, TABLE_LEN};
-    use md5::{Digest, Md5};
 
     /// The partition table for `PARTS` in the IDF binary format: one 32-byte entry each (magic AA 50), then the MD5
     /// entry (EB EB, 14 bytes 0xFF, the MD5 of all entries before it), then 0xFF to `TABLE_LEN`.
@@ -102,7 +102,7 @@ mod table {
         let m = PARTS.len() * ENTRY_LEN;
         t[m] = 0xEB;
         t[m + 1] = 0xEB;
-        let digest: [u8; 16] = md5.finalize().into();
+        let digest: [u8; 16] = md5.finalize();
         t[m + 16..m + 32].copy_from_slice(&digest);
         t
     }

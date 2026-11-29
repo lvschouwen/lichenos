@@ -49,6 +49,8 @@ pub const FLAG_FALLBACK: u8 = 1 << 1;
 pub const FLAG_SAFE: u8 = 1 << 2;
 /// The slot's sha does not match bootstate (or there is none): bootable, no trial.
 pub const FLAG_UNKNOWN: u8 = 1 << 3;
+/// The crash count changed this boot (#681 `crashloop`): SAFE, or the other slot. The console has the count.
+pub const FLAG_CRASH: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BootInfo {

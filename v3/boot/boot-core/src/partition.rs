@@ -1,6 +1,6 @@
 //! Partition table (IDF `esp_flash_partitions.h`): 32-byte entries at 0x8000, magic 0x50AA (bytes AA 50), an optional
 //! MD5 entry (bytes EB EB, digest in bytes 16..32 over all entries before it), then 0xFF.
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 
 pub const TABLE_OFFSET: u32 = 0x8000;
 pub const ENTRY_LEN: usize = 32;
@@ -96,7 +96,7 @@ pub fn parse(bytes: &[u8]) -> Result<Table, PartError> {
             }
             (0xEB, 0xEB) => {
                 let want: [u8; 16] = raw[16..32].try_into().unwrap_or([0; 16]);
-                let got: [u8; 16] = md5.finalize().into();
+                let got: [u8; 16] = md5.finalize();
                 if want != got {
                     return Err(PartError::BadMd5);
                 }
@@ -141,7 +141,7 @@ pub(crate) mod tests {
         b.extend(entry_bytes(0, 0x10, 0x20000, 0x40_0000, "ota_0"));
         b.extend(entry_bytes(0, 0x11, 0x42_0000, 0x40_0000, "ota_1"));
         if md5 {
-            let d: [u8; 16] = Md5::digest(&b).into();
+            let d: [u8; 16] = Md5::digest(&b);
             let mut m = [0xFFu8; 32];
             m[0] = 0xEB;
             m[1] = 0xEB;
