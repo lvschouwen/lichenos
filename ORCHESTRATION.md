@@ -58,14 +58,17 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-28 23:45, owner back; autonomous run per the owner's 23:00 brief on #642: W3 merge, IPI perf, #675/#677 retro, W4)
-- Start with `orchestration/tools/recover.sh`, then the latest comments on #659, #660, #642. Live records: `~/.local/state/lichen-orch/`.
-- v3 pushes: main gates and benches, the OWNER runs `! git -C <slot> push origin HEAD:v3` (the classifier refuses main's push). Lane by lane, in the order A, D, F, E, G.
-- A c6960ab8 (wt-7, hook + fixture + L1) and D d1175a7a (wt-1, on A): review ok, gate stamped, badge benched (#659 and #660 comments). F 8a9fa41e (wt-9) is on them, benched too: pushing wt-9 lands A+D+F. State at 00:10: the latest #642 comment. The badge was off USB from 23:45:28; main holds ~/badge-logs/bench.lock until it is back.
-- Next: F (wt-9, 308c4fe7), then E (wt-8, 3ce4a406, with L6 and the model test; carry cce8a568 M1 after D), then G (wt-5, b540413e). Each one is rebased onto the pushed v3, then gated and benched.
-- Running: perf-659-2e (wt-10, the ipi_rtt bisect, RAM bench via v3-load-ram.sh), impl-666 (wt-11, #678 #680 #679 gate fixes, main + v3), fix-615 (wt-12, #681 crash-loop policy).
-- W4 plan (plan-v3-next): K1 #682, K2 (#676 L3), P1 fault_containment PERF, T1 soak tooling, S1 #681; then the #616 cutover (owner: /storage is dropped, full erase ok).
-- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). No flash writes in this block (stop line).
-- v3 slots are released by hand: detach at origin/v3, rm the claim file (no branch deletion in this block). `agent-wt reset --force` is refused: use `git -C <slot> switch -c <branch> <base>` + `agent-wt claim`. Free for reuse: wt-6 (677 merged), wt-10 (671), wt-4 (667, main tree).
-- Kept: branches `docs/595-pending-bit-keep`, `chore/keep-wt1-bb169b1c`, stray `side` (owner decides).
+## Live (2026-11-29 06:00, owner away for days, badge OFF and unplugged: develop in QEMU only)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (checkpoint and look-back, QEMU W4 plan). Live records: `~/.local/state/lichen-orch/`.
+- v3 is at 8a9fa41e (A+D+F). v3 pushes: main gates, the OWNER runs `! git -C <slot> push origin HEAD:v3`. Nothing that owes badge evidence lands on v3 (owner: stack locally, HIL later, `needs-hardware` checklists on the issues).
+- All work is stopped at clean local commits. Slots:
+  - wt-8: E 3ce4a406
+  - wt-10: E plus the ipi_rtt port, 967dcddd
+  - wt-5: G 10dc661f
+  - wt-11: #678/#680/#679, e742adb0. Two security findings are open; v3 lacks orchrec tooling. See #679.
+  - wt-12: #681, 269063c5, owes a review and the chip runs in the #681 checklist.
+  - cce8a568 (`ipc`) is kept on `chore/642-w3-integration` until E carries it.
+- Next: rebuild the local trunk = v3 + 967dcddd stack + cce8a568 + G. Then dispatch Q0 per the #642 plan. Open owner decision first: host-test- or tooling-only, P4-image-identical commits to v3 without the badge?
+- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). Cutover: the new stage before the new kernel (#681).
+- Release slots with `agent-wt done` right after each push. Worktrees with submodules need `rm -rf` + `git worktree prune` (the owner runs it).
 - v3 graph: graphify-v3/ (refresh after v3 merges, .claude/docs/graphify.md).
