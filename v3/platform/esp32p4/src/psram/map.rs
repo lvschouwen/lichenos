@@ -226,12 +226,22 @@ const SYNC_SPINS: u32 = 50_000_000;
 
 static SYNC_BROKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// One sync operation (sticky failure: after one timeout every later call returns 1 without touching the controller); 0 when the controller reported DONE twice, 1 on a timeout. Lives in RAM (`.text.ram`: the linker script
+/// One sync operation (sticky failure: after one timeout every later call returns 1 without touching the controller;
+/// a display timeout is the exception, see `display_writeback`); 0 when the controller reported DONE twice, 1 on a timeout. Lives in RAM (`.text.ram`: the linker script
 /// must keep that input section in internal RAM) and touches registers directly, so it stays safe once the code runs from
 /// flash or PSRAM and the operation covers the lines of the code itself.
 #[inline(never)]
 #[link_section = ".text.ram.cache_sync"]
 unsafe fn sync(ctrl_op: u32, addr: usize, len: usize) -> i32 {
+    sync_flagged(ctrl_op, addr, len, &SYNC_BROKEN)
+}
+
+/// `sync`, with the flag a timeout sets: `SYNC_BROKEN` for every shared caller, `DISPLAY_SYNC_FAILED` for the display
+/// (#684: a display timeout only stops scan-out; palloc's flag keeps its meaning). Every caller refuses while
+/// `SYNC_BROKEN` is set.
+#[inline(never)]
+#[link_section = ".text.ram.cache_sync_flagged"]
+unsafe fn sync_flagged(ctrl_op: u32, addr: usize, len: usize, on_timeout: &core::sync::atomic::AtomicBool) -> i32 {
     use core::ptr::{read_volatile as rd, write_volatile as wr};
     // The caller's memory stores (a fill, a zeroing) must be ordered before the SYNC_CTRL store that starts the
     // operation (I/O): `rw, rw` would not order them against the device write (as in `cache::sync_icache`, #621 M1).
@@ -240,6 +250,18 @@ unsafe fn sync(ctrl_op: u32, addr: usize, len: usize) -> i32 {
     // After a timeout the controller may still be busy with the old operation: refuse everything until the program restarts.
     if SYNC_BROKEN.load(core::sync::atomic::Ordering::Relaxed) {
         return 1;
+    }
+    // A display sync that timed out (#684) may have left the controller busy; it set only the display's flag. Before
+    // starting a shared operation, wait for that one to finish; if it never does, the controller is broken for all.
+    if DISPLAY_SYNC_FAILED.load(core::sync::atomic::Ordering::Relaxed) {
+        let mut n = 0;
+        while rd(SYNC_CTRL as *const u32) & SYNC_DONE == 0 {
+            n += 1;
+            if n > SYNC_SPINS {
+                SYNC_BROKEN.store(true, core::sync::atomic::Ordering::Relaxed);
+                return 1;
+            }
+        }
     }
     let l1 = line_bytes_from_reg(rd(L1D_BLOCKSIZE as *const u32)) as u32;
     let l2 = line_bytes_from_reg(rd(L2_BLOCKSIZE as *const u32)) as u32;
@@ -254,7 +276,7 @@ unsafe fn sync(ctrl_op: u32, addr: usize, len: usize) -> i32 {
         while rd(SYNC_CTRL as *const u32) & SYNC_DONE == 0 {
             n += 1;
             if n > SYNC_SPINS {
-                SYNC_BROKEN.store(true, core::sync::atomic::Ordering::Relaxed);
+                on_timeout.store(true, core::sync::atomic::Ordering::Relaxed);
                 return 1;
             }
         }
@@ -277,6 +299,50 @@ pub unsafe fn cache_writeback(addr: usize, len: usize) -> i32 {
 /// Cache controller registers; one caller.
 pub unsafe fn cache_writeback_invalidate(addr: usize, len: usize) -> i32 {
     sync(WRITEBACK_INVALIDATE_ENA, addr, len)
+}
+
+/// Set by a display write-back that timed out (#684). Display-local: it stops the display's syncs (scan-out degrades
+/// to console-only) and leaves `SYNC_BROKEN`, and with it palloc's scrub, alone.
+static DISPLAY_SYNC_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Why `display_writeback` did not write back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplaySync {
+    /// The range is empty or leaves the framebuffer.
+    Range,
+    /// A display sync timed out earlier (this boot): the display stays off.
+    Failed,
+    /// This sync timed out now: the display stays off from here.
+    Timeout,
+    /// The shared controller is marked broken (`SYNC_BROKEN`): nothing syncs any more.
+    Broken,
+}
+
+/// Write the CPU's pixels in `[off, off + len)` of the framebuffer back to PSRAM (L1D and L2; the lines stay cached), so
+/// the scan-out DMA, which reads PSRAM behind the caches, sees them (#684). Write-back only: the DMA never writes the
+/// framebuffer, so nothing needs invalidating. A timeout latches `DISPLAY_SYNC_FAILED` (never `SYNC_BROKEN`).
+///
+/// # Safety
+/// Cache controller registers, one caller at a time: core 0, outside any trap handler (the kernel's wrapper checks).
+pub unsafe fn display_writeback(fb: &crate::dma::ScanoutBuf, off: u32, len: u32) -> Result<(), DisplaySync> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (addr, len) = fb.range(off, len).ok_or(DisplaySync::Range)?;
+    if SYNC_BROKEN.load(Relaxed) {
+        return Err(DisplaySync::Broken);
+    }
+    if DISPLAY_SYNC_FAILED.load(Relaxed) {
+        return Err(DisplaySync::Failed);
+    }
+    match sync_flagged(WRITEBACK_ENA, addr as usize, len as usize, &DISPLAY_SYNC_FAILED) {
+        0 => Ok(()),
+        _ if SYNC_BROKEN.load(Relaxed) => Err(DisplaySync::Broken),
+        _ => Err(DisplaySync::Timeout),
+    }
+}
+
+/// Has a display write-back timed out this boot?
+pub fn display_sync_failed() -> bool {
+    DISPLAY_SYNC_FAILED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 const ROM_CACHE_INVALIDATE_ADDR: usize = 0x4FC0_03E4;

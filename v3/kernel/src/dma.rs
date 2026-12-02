@@ -2,9 +2,16 @@
 //! `map().buf(..)`, checked against the kernel image and NOLOAD memory minus the U stub page, and against every range
 //! a process can be granted (the U stub page, both app slots, the PSRAM arena). No kernel driver uses DMA yet; the
 //! first one goes through here.
+//!
+//! The display framebuffer (#684) is the one PSRAM range a DMA engine may read: `buf` still refuses it, `scanout`
+//! claims the once-per-boot `DisplayFb` capability on core 0 and returns it as a `ScanoutBuf` (the scan-out source
+//! address, nothing else). `fb_writeback` makes the CPU's pixels visible to that DMA. DMA_PMS stays as the ROM left it
+//! and is never counted as a fence (platform `dma.rs`): the fence is that only this core-0 kernel code programs the
+//! scan-out engine, and U has no MMIO.
 use crate::platform::hw;
-use hw::dma::{DmaMap, Span};
-use lichen_kcore::slots;
+use hw::dma::{DisplayFb, DmaError, DmaMap, ScanoutBuf, Span};
+use hw::psram::map::DisplaySync;
+use lichen_kcore::{palloc, slots};
 
 extern "C" {
     static _load_start: u8;
@@ -30,10 +37,37 @@ pub fn map() -> DmaMap {
     let eutext = unsafe { &_eutext as *const u8 as usize };
     let slots_end = slots::SLOT_DATA + slots::SLOTS * slots::SLOT_LEN;
     let arena = hw::psram::map::CACHED_BASE;
+    let cached = |(off, len): (usize, usize)| Span::new((arena + off) as u32, (arena + off + len) as u32);
     DmaMap::new(
         Span::new(lo as u32, hi as u32),
         Span::new(utext() as u32, eutext as u32),
         Span::new(slots::SLOT_TEXT as u32, slots_end as u32),
         Span::new(arena as u32, (arena + hw::psram::map::MAPPED_BYTES) as u32),
+        cached(palloc::EXEC_ARENA),
+        cached(palloc::DATA_ARENA),
+        cached(palloc::DISPLAY_FB),
     )
+}
+
+/// The display framebuffer as a scan-out source (#684): claims the `DisplayFb` capability (core 0, once per boot) and
+/// checks it through the map. None on any other core or on a second call.
+#[allow(dead_code)] // the display driver lane (#684) is its caller
+pub fn scanout() -> Option<Result<ScanoutBuf, DmaError>> {
+    let cap = DisplayFb::claim(crate::smp::hartid())?;
+    Some(map().display(&cap))
+}
+
+/// Write the framebuffer bytes `[off, off + len)` back to PSRAM before the scan-out DMA may show them (#684). Core 0
+/// outside any trap handler only (halts otherwise: the sync registers take one caller). An error means the display
+/// must stop (a timeout is display-local and leaves palloc's syncs alone).
+#[allow(dead_code)] // the display driver lane (#684) is its caller
+pub fn fb_writeback(fb: &ScanoutBuf, off: u32, len: u32) -> Result<(), DisplaySync> {
+    if crate::smp::hartid() != 0 || crate::global::in_trap() {
+        crate::platform::enter_fatal();
+        crate::kprintln!("KERNEL: framebuffer write-back off core 0 or from a trap: halting");
+        crate::platform::exit(4);
+    }
+    // SAFETY: core 0 outside any trap handler (checked above); the controller's other caller (palloc's scrub) runs
+    // there too, never concurrently.
+    unsafe { hw::psram::map::display_writeback(fb, off, len) }
 }

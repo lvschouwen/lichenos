@@ -100,24 +100,98 @@ impl KernelBuf {
 
 /// The one table every kernel DMA buffer is checked against (review-622 A4): DMA may use the kernel image and its
 /// NOLOAD memory except the U stub page; it may never touch the U stub page, any app slot or the PSRAM arena.
+///
+/// One exception (#684): the display framebuffer, a fixed region of kernel PSRAM inside the arena span. `buf` still
+/// refuses it like any PSRAM; only `display`, given the once-per-boot `DisplayFb` capability, returns it, as a
+/// `ScanoutBuf` that `chain` and `link` do not take. It is checked against the exact process-grantable ranges (stub
+/// page, slots, both PSRAM arenas). No hardware fence backs it: DMA_PMS is not a fence on rev v1.0 (module doc, 3)
+/// and stays as the ROM left it, so the fence is that only core-0 kernel code programs the scan-out engine and its
+/// source address comes from here.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DmaMap {
     kernel: [Span; 2],
     process: [Span; 3],
+    fb: Span,
+    grantable: [Span; 4],
 }
 
 impl DmaMap {
     /// `image` = the kernel's loaded image through its NOLOAD end, `utext` = the U stub page inside it, `slots` =
-    /// every app slot (text and data), `arena` = the PSRAM memory processes are granted.
-    pub const fn new(image: Span, utext: Span, slots: Span, arena: Span) -> DmaMap {
+    /// every app slot (text and data), `arena` = the PSRAM memory processes are granted (the whole cached window: the
+    /// deny `buf` uses). `exec` and `data` = the two PSRAM arenas exactly, `fb` = the display framebuffer (#684):
+    /// inside `arena`, touching none of `utext`, `slots`, `exec`, `data` (a const panic otherwise).
+    pub const fn new(image: Span, utext: Span, slots: Span, arena: Span, exec: Span, data: Span, fb: Span) -> DmaMap {
         assert!(image.lo <= utext.lo && utext.hi <= image.hi, "the U stub page lies outside the kernel image");
+        assert!(fb.lo < fb.hi && arena.holds(fb.lo as u64, fb.hi as u64), "the framebuffer is not in the PSRAM window");
+        let grantable = [utext, slots, exec, data];
+        let mut i = 0;
+        while i < grantable.len() {
+            assert!(!grantable[i].touches(fb.lo as u64, fb.hi as u64), "the framebuffer touches process memory");
+            i += 1;
+        }
         DmaMap {
             kernel: [Span::new(image.lo, utext.lo), Span::new(utext.hi, image.hi)],
             process: [utext, slots, arena],
+            fb,
+            grantable,
         }
     }
     pub fn buf(&self, addr: u32, len: u32, align: u32) -> Result<KernelBuf, DmaError> {
         KernelBuf::new(addr, len, align, &self.kernel, &self.process)
+    }
+    /// The whole display framebuffer, nothing else (no address or length to pass): the scan-out engine's source.
+    pub fn display(&self, _cap: &DisplayFb) -> Result<ScanoutBuf, DmaError> {
+        let b = KernelBuf::new(self.fb.lo, self.fb.hi - self.fb.lo, FB_ALIGN, &[self.fb], &self.grantable)?;
+        Ok(ScanoutBuf { addr: b.addr, len: b.len })
+    }
+}
+
+/// The framebuffer's DMA alignment: one 16-beat burst of 64-bit items (the DW-GDMA source, #684), also the largest
+/// cache line.
+pub const FB_ALIGN: u32 = 128;
+
+/// The right to scan out of the display framebuffer (#684). Private field, neither Clone nor Copy: `claim` hands out
+/// the only one, once per boot, on core 0 (core 0 owns the display). No syscall or handle ever names it.
+#[derive(Debug)]
+pub struct DisplayFb {
+    _p: (),
+}
+static FB_CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+impl DisplayFb {
+    /// The capability, if `hart` is core 0 and nobody claimed it before (this boot).
+    pub fn claim(hart: usize) -> Option<DisplayFb> {
+        claim_from(&FB_CLAIMED, hart)
+    }
+}
+fn claim_from(flag: &core::sync::atomic::AtomicBool, hart: usize) -> Option<DisplayFb> {
+    use core::sync::atomic::Ordering::AcqRel;
+    (hart == 0 && !flag.swap(true, AcqRel)).then_some(DisplayFb { _p: () })
+}
+
+/// The validated scan-out source (#684): the framebuffer's cached-alias range. A type of its own, so it cannot reach
+/// `chain`/`link` (which take a `KernelBuf`), and no Clone/Copy.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScanoutBuf {
+    addr: u32,
+    len: u32,
+}
+impl ScanoutBuf {
+    pub const fn addr(&self) -> u32 {
+        self.addr
+    }
+    pub const fn len(&self) -> u32 {
+        self.len
+    }
+    /// Always false: `display` refuses an empty range.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The absolute range of `[off, off + len)` inside the buffer, or None if it leaves it (or is empty).
+    pub const fn range(&self, off: u32, len: u32) -> Option<(u32, u32)> {
+        match off.checked_add(len) {
+            Some(end) if len != 0 && end <= self.len => Some((self.addr + off, len)),
+            _ => None,
+        }
     }
 }
 
@@ -202,14 +276,26 @@ mod tests {
         assert_eq!(KernelBuf::new(0x4FF7_0000, 64, 8, &k, &PROCESS), Err(DmaError::ProcessMemory));
     }
 
-    #[test]
-    fn the_map_keeps_the_u_stub_page_slots_and_arena_out() {
-        let m = DmaMap::new(
+    // The P4 layout (#684): exec arena 0..0x40_0000, framebuffer 0x41_0000 + 1 MB, data arena from 0x5C_0000.
+    const EXEC: Span = Span::new(0x4800_0000, 0x4840_0000);
+    const DATA: Span = Span::new(0x485C_0000, 0x4A00_0000);
+    const FB: Span = Span::new(0x4841_0000, 0x4851_0000);
+
+    fn p4_map() -> DmaMap {
+        DmaMap::new(
             Span::new(0x4FF1_0000, 0x4FF5_0000),
             Span::new(0x4FF2_A000, 0x4FF2_B000),
             Span::new(0x4FF6_0000, 0x4FF8_0000),
             Span::new(0x4800_0000, 0x4A00_0000),
-        );
+            EXEC,
+            DATA,
+            FB,
+        )
+    }
+
+    #[test]
+    fn the_map_keeps_the_u_stub_page_slots_and_arena_out() {
+        let m = p4_map();
         assert_eq!(m.buf(0x4FF4_0000, 64, 8).map(|b| b.addr()), Ok(0x4FF4_0000));
         assert_eq!(m.buf(0x4FF2_A800, 64, 8), Err(DmaError::ProcessMemory)); // the U stub page
         assert_eq!(m.buf(0x4FF2_9FC0, 128, 8), Err(DmaError::ProcessMemory)); // straddles into it
@@ -234,8 +320,76 @@ mod tests {
             Span::new(0x4FF1_0000, 0x4FF5_0000),
             Span::new(lo, 0x4FF0_1000),
             Span::new(0, 0),
-            Span::new(0, 0),
+            Span::new(0x4800_0000, 0x4A00_0000),
+            EXEC,
+            DATA,
+            FB,
         );
+    }
+
+    /// #684: the generic path refuses the framebuffer like any PSRAM; only the capability returns it, whole.
+    #[test]
+    fn buf_refuses_the_framebuffer_and_display_returns_exactly_it() {
+        let m = p4_map();
+        assert_eq!(m.buf(FB.lo, 64, 8), Err(DmaError::ProcessMemory));
+        assert_eq!(m.buf(FB.lo, FB.hi - FB.lo, FB_ALIGN), Err(DmaError::ProcessMemory));
+        assert_eq!(m.buf(FB.hi - 64, 64, 8), Err(DmaError::ProcessMemory));
+        assert_eq!(m.buf(0x483F_F000, 64, 8), Err(DmaError::ProcessMemory)); // the exec arena's top page
+        let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
+        let fb = m.display(&cap).unwrap();
+        assert_eq!((fb.addr(), fb.len()), (0x4841_0000, 0x10_0000));
+        assert!(fb.len() >= 720 * 720 * 2);
+        assert!(!EXEC.touches(fb.addr() as u64, (fb.addr() + fb.len()) as u64));
+        assert!(!DATA.touches(fb.addr() as u64, (fb.addr() + fb.len()) as u64));
+    }
+
+    #[test]
+    fn the_capability_is_claimed_once_and_only_on_core_0() {
+        let f = core::sync::atomic::AtomicBool::new(false);
+        assert!(claim_from(&f, 1).is_none(), "core 1 never gets it");
+        assert!(claim_from(&f, 0).is_some());
+        assert!(claim_from(&f, 0).is_none(), "a second claim");
+        assert!(claim_from(&f, 1).is_none());
+    }
+
+    #[test]
+    fn scanout_ranges_stay_inside_the_buffer() {
+        let b = ScanoutBuf { addr: 0x4841_0000, len: 0x10_0000 };
+        assert_eq!(b.range(0, 1440), Some((0x4841_0000, 1440)));
+        assert_eq!(b.range(0x10_0000 - 4, 4), Some((0x4850_FFFC, 4)));
+        assert_eq!(b.range(0x10_0000 - 4, 8), None);
+        assert_eq!(b.range(0, 0), None);
+        assert_eq!(b.range(u32::MAX, 2), None);
+    }
+
+    fn map_with_fb(fb: Span) -> DmaMap {
+        DmaMap::new(
+            Span::new(0x4FF1_0000, 0x4FF5_0000),
+            Span::new(0x4FF2_A000, 0x4FF2_B000),
+            Span::new(0x4FF6_0000, 0x4FF8_0000),
+            Span::new(0x4800_0000, 0x4A00_0000),
+            EXEC,
+            DATA,
+            fb,
+        )
+    }
+
+    #[test]
+    #[should_panic(expected = "the framebuffer touches process memory")]
+    fn a_framebuffer_in_the_exec_arena_is_refused() {
+        let _ = map_with_fb(Span::new(core::hint::black_box(0x483F_0000), 0x4850_0000));
+    }
+
+    #[test]
+    #[should_panic(expected = "the framebuffer touches process memory")]
+    fn a_framebuffer_in_the_data_arena_is_refused() {
+        let _ = map_with_fb(Span::new(core::hint::black_box(0x4850_0000), 0x485D_0000));
+    }
+
+    #[test]
+    #[should_panic(expected = "the framebuffer is not in the PSRAM window")]
+    fn a_framebuffer_outside_psram_is_refused() {
+        let _ = map_with_fb(Span::new(core::hint::black_box(0x4FF4_0000), 0x4FF5_0000));
     }
 
     #[test]

@@ -97,6 +97,9 @@ fn dma_policy(t: &mut Tally) {
         ("slot 1 text", platform::slot(1).text, Err(DmaError::ProcessMemory)),
         ("uncached kernel", k + 0x4000_0000, Err(DmaError::NotKernel)),
         ("PSRAM arena", 0x4800_0000, Err(DmaError::ProcessMemory)),
+        // #684: the generic path refuses the display framebuffer; only `dma::scanout` (the capability) returns it.
+        ("display fb", hw::mem::DISPLAY_FB_CACHED, Err(DmaError::ProcessMemory)),
+        ("display fb end", hw::mem::DISPLAY_FB_CACHED + hw::mem::FB_BYTES - 64, Err(DmaError::ProcessMemory)),
         ("AXI-DMA MMIO", 0x5008_A000, Err(DmaError::NotKernel)),
     ];
     let bad = cases.iter().filter(|(_, a, want)| buf(*a) != *want).count();
@@ -108,7 +111,7 @@ fn dma_policy(t: &mut Tally) {
         "dma.policy",
         Some(bad == 0),
         format_args!(
-            "{} cases (kernel bss, U stub page {utext:#x}, slots 0/1, uncached alias, PSRAM arena, MMIO), {bad} \
+            "{} cases (kernel bss, U stub page {utext:#x}, slots 0/1, uncached alias, PSRAM arena, display fb, MMIO), {bad} \
              wrong; kernel image {lo:#x}..{hi:#x}; DMA_PMS is not relied on (APM-560/885)",
             cases.len()
         ),
