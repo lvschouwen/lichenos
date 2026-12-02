@@ -10,6 +10,7 @@
 import argparse
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,12 +37,31 @@ def save(path, head, secs):
     o.atomic_write(path, o.render_sections(head, secs))
 
 
+def resolves(ref):
+    r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], capture_output=True, check=False)
+    return r.returncode == 0
+
+
+def new_range(a):
+    """The range of a new record. The pre-push review gate matches commits against it, so 'unknown' would cover
+    nothing: take --range, else the lane record's base...checkpoint when both resolve (printed), else refuse."""
+    if a.range:
+        return a.range
+    lane = o.load_lane(o.lane_path(a.issue))
+    base, tip = lane.get("base", ""), lane.get("checkpoint", "")
+    if base and tip and resolves(base) and resolves(tip):
+        print("range: %s...%s (from the lane record of #%s)" % (base, tip, a.issue), file=sys.stderr)
+        return "%s...%s" % (base, tip)
+    o.die("no --range given and the lane record of #%s has no base and checkpoint that resolve here; "
+          "pass --range <base>...<tip>" % a.issue)
+
+
 def cmd_add(a):
     path = o.review_path(a.issue, a.reviewer)
     if os.path.exists(path):
         head, secs = load(path)
     else:
-        head = ["issue: %s" % a.issue, "range: %s" % (a.range or "unknown"),
+        head = ["issue: %s" % a.issue, "range: %s" % new_range(a),
                 "reviewer: %s" % a.reviewer, "started: %s" % o.now_iso()]
         secs = []
     letter = o.SEVERITIES[a.sev]
