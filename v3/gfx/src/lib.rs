@@ -1,0 +1,14 @@
+//! First Light renderer (#684): pure drawing into a caller-owned 720x720 RGB565 framebuffer.
+//!
+//! No allocation, no global state, no hardware. The kernel owns the PSRAM framebuffer and passes it in as a
+//! slice plus a stride in pixels; every write is clipped to the panel and to the slice, so a short or oddly
+//! strided buffer loses pixels but never panics and never writes elsewhere.
+#![cfg_attr(not(test), no_std)]
+
+mod frame;
+mod patterns;
+mod status;
+
+pub use frame::{Frame, HEIGHT, WIDTH};
+pub use patterns::{render_bars, render_orientation};
+pub use status::{render_frames, render_status, render_uptime, StatusInfo};

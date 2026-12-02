@@ -1,0 +1,9 @@
+[package]
+name = "lichen-gfx"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen v3 First Light renderer (#684): test patterns and the status screen into a caller-owned RGB565 framebuffer. no_std, no allocation, no hardware."
+
+[dependencies]
+embedded-graphics = { version = "0.8", default-features = false }

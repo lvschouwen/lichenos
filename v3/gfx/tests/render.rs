@@ -1,0 +1,202 @@
+use embedded_graphics::{
+    geometry::Point,
+    pixelcolor::{raw::RawU16, Rgb565},
+    prelude::*,
+};
+use lichen_gfx::*;
+
+const CANARY: u16 = 0xBEEF;
+
+fn px(c: Rgb565) -> u16 {
+    RawU16::from(c).into_inner()
+}
+
+/// A buffer with canary padding: every pixel a render may not write (padding columns, rows past 720) is CANARY.
+fn canary_buf(stride: usize, extra_rows: usize) -> Vec<u16> {
+    vec![CANARY; stride * (HEIGHT as usize + extra_rows)]
+}
+
+fn at(b: &[u16], stride: usize, x: usize, y: usize) -> u16 {
+    b[y * stride + x]
+}
+
+fn assert_canaries(b: &[u16], stride: usize) {
+    for y in 0..HEIGHT as usize + (b.len() / stride - HEIGHT as usize) {
+        for x in 0..stride {
+            let inside = y < HEIGHT as usize && x < WIDTH as usize;
+            if !inside {
+                assert_eq!(at(b, stride, x, y), CANARY, "write outside the panel at {x},{y}");
+            }
+        }
+    }
+}
+
+fn info(uptime_ms: u64, frames: u32) -> StatusInfo<'static> {
+    StatusInfo {
+        build_id: "fw-abc1234",
+        kernel_state: "running",
+        cpu_mhz: 360,
+        psram_mhz: 200,
+        psram_bytes: 32 << 20,
+        uptime_ms,
+        processes: 3,
+        frames,
+    }
+}
+
+fn dump(name: &str, b: &[u16], stride: usize) {
+    let Ok(dir) = std::env::var("LICHEN_GFX_DUMP") else { return };
+    let mut out = b"P6\n720 720\n255\n".to_vec();
+    for y in 0..720 {
+        for x in 0..720 {
+            let v = at(b, stride, x, y);
+            out.extend([((v >> 11) as u8 & 31) << 3, ((v >> 5) as u8 & 63) << 2, (v as u8 & 31) << 3]);
+        }
+    }
+    std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+}
+
+#[test]
+fn bars_have_each_colour() {
+    let mut b = canary_buf(720, 0);
+    render_bars(&mut Frame::new(&mut b, 720));
+    let want = [
+        Rgb565::WHITE,
+        Rgb565::new(31, 63, 0),
+        Rgb565::new(0, 63, 31),
+        Rgb565::new(0, 63, 0),
+        Rgb565::new(31, 0, 31),
+        Rgb565::RED,
+        Rgb565::BLUE,
+        Rgb565::BLACK,
+    ];
+    for (i, c) in want.iter().enumerate() {
+        for (dx, y) in [(0, 0), (45, 300), (89, 659)] {
+            assert_eq!(at(&b, 720, i * 90 + dx, y), px(*c), "bar {i} at +{dx},{y}");
+        }
+    }
+    // The ramp rises left to right and never wraps.
+    assert_eq!(at(&b, 720, 0, 700), 0);
+    assert!(at(&b, 720, 719, 700) > at(&b, 720, 360, 700));
+    assert!(at(&b, 720, 360, 700) > at(&b, 720, 100, 700));
+    dump("bars", &b, 720);
+}
+
+#[test]
+fn orientation_markers_are_distinct_and_in_place() {
+    let mut b = canary_buf(720, 0);
+    render_orientation(&mut Frame::new(&mut b, 720));
+    assert_eq!(at(&b, 720, 50, 50), px(Rgb565::RED));
+    assert_eq!(at(&b, 720, 700, 12), px(Rgb565::new(0, 63, 0)), "green triangle at the top-right corner");
+    assert_eq!(at(&b, 720, 12, 700), px(Rgb565::new(0, 0, 31)));
+    assert_eq!(at(&b, 720, 640, 640), px(Rgb565::WHITE), "L vertical bar");
+    assert_eq!(at(&b, 720, 700, 700), px(Rgb565::WHITE), "L horizontal bar");
+    assert_eq!(at(&b, 720, 640, 700), px(Rgb565::WHITE));
+    assert_eq!(at(&b, 720, 700, 640), 0, "the L is open at the top right");
+    // Not symmetric: the top-left and top-right corners differ, as do top and bottom.
+    assert_ne!(at(&b, 720, 50, 50), at(&b, 720, 700, 12));
+    assert_ne!(at(&b, 720, 50, 50), at(&b, 720, 50, 700));
+    // Border on all four edges, arrow inside, interior black.
+    for (x, y) in [(300, 0), (300, 719), (0, 300), (719, 300)] {
+        assert_eq!(at(&b, 720, x, y), px(Rgb565::WHITE), "border at {x},{y}");
+    }
+    assert_eq!(at(&b, 720, 360, 380), px(Rgb565::new(31, 63, 0)), "arrow shaft");
+    assert_eq!(at(&b, 720, 200, 380), 0);
+    // "TOP" has lit pixels in its box under the top edge and nothing between the box and the arrow.
+    let lit = |x0: usize, x1: usize, y0: usize, y1: usize| {
+        (y0..y1).any(|y| (x0..x1).any(|x| at(&b, 720, x, y) == px(Rgb565::WHITE)))
+    };
+    assert!(lit(330, 390, 20, 90));
+    assert!(!lit(330, 390, 100, 190));
+    dump("orientation", &b, 720);
+}
+
+#[test]
+fn no_write_outside_the_panel_with_odd_strides() {
+    for stride in [720usize, 721, 733, 1000] {
+        let mut b = canary_buf(stride, 3);
+        let mut f = Frame::new(&mut b, stride);
+        render_bars(&mut f);
+        render_orientation(&mut f);
+        render_status(&mut f, &info(1, 2));
+        assert_canaries(&b, stride);
+    }
+}
+
+#[test]
+fn short_buffers_clip_without_panic() {
+    for len in [0usize, 1, 719, 720 * 100 + 7, 720 * 719] {
+        let mut b = vec![CANARY; len];
+        let mut f = Frame::new(&mut b, 720);
+        render_bars(&mut f);
+        render_orientation(&mut f);
+        render_status(&mut f, &info(u64::MAX, u32::MAX));
+    }
+    // A stride smaller than the width overlaps rows but stays inside the slice.
+    let mut b = vec![0u16; 500 * 720];
+    render_status(&mut Frame::new(&mut b, 500), &info(5, 5));
+}
+
+#[test]
+fn status_text_renders_inside_bounds_and_long_strings_are_cut() {
+    let mut b = canary_buf(720, 0);
+    let long = "x".repeat(500);
+    let i = StatusInfo { build_id: &long, kernel_state: "caf\u{e9}\n", ..info(0, 0) };
+    render_status(&mut Frame::new(&mut b, 720), &i);
+    let bg = at(&b, 720, 5, 5);
+    // The title is drawn: lit pixels in its band, none beyond the 30 px right margin of the value column.
+    assert!((70..170).any(|y| (85..635).any(|x| at(&b, 720, x, y) != bg)));
+    for y in 280..640 {
+        for x in 690..720 {
+            assert_eq!(at(&b, 720, x, y), bg, "value overflowed the margin at {x},{y}");
+        }
+    }
+    dump("status", &b, 720);
+}
+
+#[test]
+fn partial_redraw_touches_only_its_rect() {
+    let mut a = canary_buf(720, 0);
+    render_status(&mut Frame::new(&mut a, 720), &info(1_000, 7));
+    let mut b = a.clone();
+    let r = render_uptime(&mut Frame::new(&mut b, 720), 99_900);
+    let (x0, y0) = (r.top_left.x as usize, r.top_left.y as usize);
+    let (x1, y1) = (x0 + r.size.width as usize, y0 + r.size.height as usize);
+    let mut changed = 0;
+    for y in 0..720 {
+        for x in 0..720 {
+            if at(&a, 720, x, y) != at(&b, 720, x, y) {
+                changed += 1;
+                assert!((x0..x1).contains(&x) && (y0..y1).contains(&y), "pixel {x},{y} outside {r:?}");
+            }
+        }
+    }
+    assert!(changed > 0);
+    // The result equals a full redraw at the new value.
+    let mut c = canary_buf(720, 0);
+    render_status(&mut Frame::new(&mut c, 720), &info(99_900, 7));
+    assert_eq!(b, c);
+    // Same for the frame counter.
+    let mut d = b.clone();
+    let r = render_frames(&mut Frame::new(&mut d, 720), 8);
+    let mut e = canary_buf(720, 0);
+    render_status(&mut Frame::new(&mut e, 720), &info(99_900, 8));
+    assert_eq!(d, e);
+    assert_ne!(r, render_uptime(&mut Frame::new(&mut d, 720), 99_900));
+}
+
+#[test]
+fn rect_is_clipped_not_wrapped_at_the_right_edge() {
+    let mut b = canary_buf(733, 0);
+    let mut f = Frame::new(&mut b, 733);
+    let _ = f.fill_solid(
+        &embedded_graphics::primitives::Rectangle::new(
+            Point::new(700, 10),
+            embedded_graphics::geometry::Size::new(100, 2),
+        ),
+        Rgb565::RED,
+    );
+    assert_eq!(at(&b, 733, 719, 10), px(Rgb565::RED));
+    assert_eq!(at(&b, 733, 720, 10), CANARY);
+    assert_eq!(at(&b, 733, 0, 11), CANARY);
+}
