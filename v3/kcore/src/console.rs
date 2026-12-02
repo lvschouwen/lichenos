@@ -11,7 +11,8 @@
 //! are stable; new keys are only ever appended to a line.
 //!
 //! ```text
-//! ver kernel=<s> stage=<s> build=<s>          boot slot=<n> reset=<s> count=<n>      up ms=<n>
+//! ver kernel=<s> stage=<s> build=<s>          up ms=<n>
+//! boot slot=<n> reset=<s> count=<n> apps=<all|none> degraded=<-|safe|pma0|pma1|psram>   (#682)
 //! clk cpu_hz=<n> psram_hz=<n>                 ipc sent=<n> recv=<n> dropped=<n> syscalls=<n>
 //!                                             then 2 x  idle core=<0|1> kcycles=<n> tick=<n> bell=<n> other=<n>
 //!                                                       held=<n> masked=<0|1>   (one line; #659 phase 2e)
@@ -262,6 +263,8 @@ pub struct BootInfo<'a> {
     pub slot: u8,
     pub reset: &'a str,
     pub count: u32,
+    /// The degraded-boot gate's token (`gate::Degraded::token`), None when the apps run (#682).
+    pub degraded: Option<&'a str>,
 }
 #[derive(Clone, Copy)]
 pub struct ClockInfo {
@@ -361,7 +364,10 @@ pub fn render<W: Write>(cmd: &Command, snap: &Snapshot, w: &mut W) -> fmt::Resul
             writeln!(w, "ver kernel={} stage={} build={}", Tok(v.kernel), Tok(v.stage), Tok(v.build))?
         }
         Command::Boot => {
-            writeln!(w, "boot slot={} reset={} count={}", snap.boot.slot, Tok(snap.boot.reset), snap.boot.count)?
+            let b = &snap.boot;
+            let apps = if b.degraded.is_some() { "none" } else { "all" };
+            let why = Tok(b.degraded.unwrap_or(""));
+            writeln!(w, "boot slot={} reset={} count={} apps={apps} degraded={why}", b.slot, Tok(b.reset), b.count)?
         }
         Command::Up => writeln!(w, "up ms={}", snap.uptime_ms)?,
         Command::Clk => writeln!(w, "clk cpu_hz={} psram_hz={}", snap.clock.cpu_hz, snap.clock.psram_hz)?,
@@ -609,7 +615,7 @@ mod tests {
         let faults = [FaultRecord { pid: 1, cause: 5, pc: 0x4000_0010, tval: 0, cycle: 77 }];
         let snap = Snapshot {
             version: VersionInfo { kernel: "0.1.0", stage: "", build: "fw-abc" },
-            boot: BootInfo { slot: 1, reset: "poweron", count: 3 },
+            boot: BootInfo { slot: 1, reset: "poweron", count: 3, degraded: None },
             uptime_ms: 1234,
             clock: ClockInfo { cpu_hz: 400_000_000, psram_hz: 120_000_000 },
             pools: &pools,
@@ -628,7 +634,9 @@ mod tests {
         };
         let t = |c| render_to(&c, &snap);
         assert_eq!(t(Command::Ver), "ver kernel=0.1.0 stage=- build=fw-abc\nok\n");
-        assert_eq!(t(Command::Boot), "boot slot=1 reset=poweron count=3\nok\n");
+        assert_eq!(t(Command::Boot), "boot slot=1 reset=poweron count=3 apps=all degraded=-\nok\n");
+        let safe = Snapshot { boot: BootInfo { degraded: Some("safe"), ..snap.boot }, ..snap };
+        assert_eq!(render_to(&Command::Boot, &safe), "boot slot=1 reset=poweron count=3 apps=none degraded=safe\nok\n");
         assert_eq!(t(Command::Up), "up ms=1234\nok\n");
         assert_eq!(t(Command::Clk), "clk cpu_hz=400000000 psram_hz=120000000\nok\n");
         assert_eq!(
@@ -681,7 +689,7 @@ mod tests {
     fn empty_snap() -> Snapshot<'static> {
         Snapshot {
             version: VersionInfo { kernel: "k", stage: "s", build: "b" },
-            boot: BootInfo { slot: 0, reset: "r", count: 0 },
+            boot: BootInfo { slot: 0, reset: "r", count: 0, degraded: None },
             uptime_ms: 0,
             clock: ClockInfo { cpu_hz: 0, psram_hz: 0 },
             pools: &[],

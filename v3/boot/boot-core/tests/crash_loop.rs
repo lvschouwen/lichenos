@@ -8,6 +8,8 @@ use boot_core::bootstate::{Reason, Record, SlotRecord, State};
 use boot_core::crashloop::{self, stored_count, Seen};
 use boot_core::select::{self, choose, effective, BACKSTOP_CONFIRMED};
 use lichen_kcore::crash::{self as kc, Action, BootFacts, Kind};
+use lichen_kcore::gate;
+use lichen_kcore::palloc::PSRAM_BYTES;
 
 /// What an image does once booted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +20,7 @@ enum Image {
     CrashEarly,
     /// A recorded crash after the confirm, before stable.
     CrashLate,
-    /// Its apps crash it after the confirm; without apps (SAFE) it is healthy.
+    /// Its apps crash it after the confirm; without apps (a SAFE boot, which kcore `gate` degrades) it is healthy.
     AppsCrash,
     /// Healthy to stable.
     Healthy,
@@ -109,19 +111,21 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
         b.crash = r.encode();
         last = Some(r);
     }
-    let safe = boot.flags & FLAG_SAFE != 0;
+    // prod's degraded-boot gate (#682 K1): a SAFE boot starts no apps (PMA and PSRAM are fine in the model)
+    let found = gate::Facts { safe: boot.flags & FLAG_SAFE != 0, pma: [true; 2], psram_bytes: Some(PSRAM_BYTES) };
+    let degraded = gate::gate(&found).is_some();
     let crash_late = match image {
         Image::CrashEarly => None,
         Image::CrashLate => Some(()),
-        Image::AppsCrash if !safe => Some(()),
+        Image::AppsCrash if !degraded => Some(()),
         _ => {
-            confirm(b, boot, safe);
+            confirm(b, boot, degraded);
             b.crash = [0, 0]; // stable
             return true;
         }
     };
     if crash_late.is_some() {
-        confirm(b, boot, safe);
+        confirm(b, boot, degraded);
     }
     let r = kc::Record::new(Kind::Panic, 0, 0, 2, 0, last);
     b.crash = r.encode();
@@ -130,10 +134,10 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     false
 }
 
-/// The 10 s confirm (boot-core `bootstate_write::confirm`): GOOD unless SAFE or a crash-loop boot, then the backstop
-/// clear.
-fn confirm(b: &mut Badge, boot: Boot, safe: bool) {
-    if !safe && boot.flags & FLAG_CRASH == 0 {
+/// The 10 s confirm (boot-core `bootstate_write::confirm` via the kernel's `confirm_good`): GOOD unless SAFE, a
+/// crash-loop or a degraded boot, then the backstop clear.
+fn confirm(b: &mut Badge, boot: Boot, degraded: bool) {
+    if !degraded && boot.flags & (FLAG_SAFE | FLAG_CRASH) == 0 {
         let s = boot.slot as usize;
         let already = b.rec.is_some_and(|r| r.slots[s].state == State::Good && r.preferred == boot.slot);
         if !already {

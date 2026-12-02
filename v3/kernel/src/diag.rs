@@ -311,7 +311,12 @@ fn reply(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[FaultR
             build: BUILD_ID,
         },
         // No BootInfo under load-ram: slot 0, count 0, reset "none".
-        boot: BootView { slot: booted.map_or(0, |i| i.slot), reset, count: booted.map_or(0, |i| i.attempts as u32) },
+        boot: BootView {
+            slot: booted.map_or(0, |i| i.slot),
+            reset,
+            count: booted.map_or(0, |i| i.attempts as u32),
+            degraded: crate::health::degraded().map(|d| d.token()),
+        },
         uptime_ms: crate::timebase::now_us() / 1000,
         clock: ClockInfo { cpu_hz: CPU_HZ, psram_hz: PSRAM_HZ },
         pools,

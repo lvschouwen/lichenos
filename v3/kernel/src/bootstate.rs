@@ -5,9 +5,11 @@
 //! - `on_boot`, right after BootInfo is validated and before PSRAM, the C6 or any app: burns this trial's attempt bit,
 //!   then marks the slot the stage skipped BAD when `Reason::marks_bad` says so (never on FLASH or UNCONFIRMED),
 //!   bound to that image's claimed sha8, the attempts carried over (the new seq also resets the LP_STORE backstop).
-//! - `confirm_good`, for prod once services have been stable for 10 s (#659 phase 2 calls it): the booted slot GOOD
-//!   and preferred, then the LP_STORE13 backstop cleared, on every boot that is not SAFE, UNKNOWN and a foreign layout
-//!   included (review-615b C3: otherwise 3 warm resets make the stage pass the slot over).
+//! - `confirm_good`, for prod once services have been stable for 10 s (`health`): the booted slot GOOD and preferred,
+//!   then the LP_STORE13 backstop cleared, UNKNOWN and a foreign layout included (review-615b C3: otherwise 3 warm
+//!   resets make the stage pass the slot over). A SAFE boot, a crash-loop boot (FLAG_CRASH, #681) and a degraded boot
+//!   (#682 K1: no apps ran, so it proves nothing) write no GOOD and leave the preferred slot alone, but still clear
+//!   the backstop (`bootstate_write::confirm`, `Good::Safe`).
 //!
 //! Bootstate is not written without a BootInfo (load-ram) or when its layout_id is not the v3 layout's.
 use crate::global::Global;
@@ -151,12 +153,16 @@ pub fn at_boot(info: Option<Result<BootInfo, BootInfoError>>) -> Boot {
     }
 }
 
-/// The booted slot GOOD (v3 layout), then the LP_STORE13 backstop cleared; nothing on a SAFE boot, no clear after a
-/// failed write (`bootstate_write::confirm`). prod's `health` calls it after 10 s of healthy uptime (#659 phase 2).
+/// The booted slot GOOD (v3 layout), then the LP_STORE13 backstop cleared; no clear after a failed write. A SAFE,
+/// FLAG_CRASH or `degraded` boot (#682: no apps ran) writes no GOOD and only clears the backstop
+/// (`bootstate_write::confirm`). prod's `health` calls it after 10 s of healthy uptime (#659 phase 2).
 #[cfg_attr(any(feature = "check", feature = "health-bench"), allow(dead_code))]
-pub fn confirm_good() -> bw::Confirm {
+pub fn confirm_good(degraded: bool) -> bw::Confirm {
     // SAFETY: core 0; `on_boot` wrote it before anything that calls this ran.
-    let info = unsafe { *BOOTED.get() };
+    let mut info = unsafe { *BOOTED.get() };
+    if let Some(i) = info.as_mut().filter(|_| degraded) {
+        i.flags |= bootinfo::FLAG_SAFE; // the writer's SAFE rule: no GOOD, the backstop cleared
+    }
     let mut f = SpiFlash::take();
     bw::confirm(f.as_mut(), info.as_ref(), hw::backstop::confirm)
 }

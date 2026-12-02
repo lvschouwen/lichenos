@@ -21,6 +21,7 @@ use crate::platform::hw;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub use lichen_kcore::crash::BootFacts;
 use lichen_kcore::crash::{self as kc, Action, Kind, Record, Watch};
+use lichen_kcore::gate::{self, Degraded};
 
 static BEATS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// Set by `arm` (a stage boot, from BootInfo on; the bench image always): a crash is stored and resets, and `ready`
@@ -35,6 +36,8 @@ static RECORDED: AtomicBool = AtomicBool::new(false);
 static STORED: AtomicBool = AtomicBool::new(false);
 /// How long core 0 waits for another hart's record to land before it resets on whatever the store holds.
 const STORED_WAIT_US: u64 = 1_000;
+/// The degraded-boot gate's answer (#682 K1), set once by prod's boot before `ready`; core 0 only.
+static DEGRADED: Global<Option<Degraded>> = Global::new(None);
 /// Core 0's watch, set by `ready`, used only by `poll`.
 static WATCH: Global<Option<Watch>> = Global::new(None);
 
@@ -69,7 +72,8 @@ pub fn feed_stats() -> FeedStats {
 
 /// The bench image's fault injection (`LICHEN_HEALTH_BENCH` at build time): `hang` silences core 1's heartbeat,
 /// `wdt` stops core 0's feed, `panic` panics core 0, each `BENCH_AT_MS` after `ready`; `budget` seeds the store at
-/// the reset budget first, so its panic halts.
+/// the reset budget first, so its panic halts; `safe` makes the boot SAFE for the degraded-boot gate (#682), so a
+/// load-ram run shows `apps: none (SAFE)` with core 1 idle.
 #[cfg(feature = "health-bench")]
 const BENCH: &str = match option_env!("LICHEN_HEALTH_BENCH") {
     Some(m) => m,
@@ -109,6 +113,27 @@ pub fn arm(facts: BootFacts) {
     ARMED.store(true, Ordering::Release);
 }
 
+/// Record the degraded-boot gate's answer (prod's boot, core 0, before `ready`): the watch expects core 0's heartbeat
+/// only, the confirm writes no GOOD, and the console's `boot` reply names the reason.
+pub fn set_degraded(d: Option<Degraded>) {
+    // SAFETY: core 0 at boot, before `ready`, `poll` and the console read it; no other reference is live.
+    unsafe { *DEGRADED.get() = d };
+}
+
+/// The health bench's `safe` injection (#682): the gate sees a SAFE boot without a BootInfo. Always false elsewhere.
+pub fn bench_safe() -> bool {
+    #[cfg(feature = "health-bench")]
+    return BENCH == "safe";
+    #[cfg(not(feature = "health-bench"))]
+    false
+}
+
+/// The degraded-boot reason, None when the apps run. Core 0 only.
+pub fn degraded() -> Option<Degraded> {
+    // SAFETY: core 0 only; a copy, written once by `set_degraded` before anything reads it.
+    unsafe { *DEGRADED.get() }
+}
+
 fn facts() -> BootFacts {
     // SAFETY: core 0 only (ready, poll, reset_or_halt); a copy, written once by `arm` before.
     unsafe { *FACTS.get() }
@@ -144,7 +169,7 @@ pub fn ready() {
     }
     let now = now_ms();
     // SAFETY: core 0, before `serve` (the only caller of `poll`); no other reference to WATCH is live.
-    unsafe { *WATCH.get() = Some(Watch::new(now, beats())) };
+    unsafe { *WATCH.get() = Some(Watch::cores(now, beats(), gate::beating(degraded()))) };
     #[cfg(feature = "health-bench")]
     {
         // SAFETY: core 0 only, as WATCH.
@@ -207,8 +232,17 @@ fn confirm() {
         );
         return;
     }
-    let c = crate::bootstate::confirm_good();
-    kprintln!("kernel: healthy for {} s: confirm {}", kc::CONFIRM_MS / 1000, Confirmed(&c));
+    let d = degraded();
+    let c = crate::bootstate::confirm_good(d.is_some());
+    match d {
+        Some(d) => kprintln!(
+            "kernel: healthy for {} s: confirm {} (degraded: {})",
+            kc::CONFIRM_MS / 1000,
+            Confirmed(&c),
+            d.reason()
+        ),
+        None => kprintln!("kernel: healthy for {} s: confirm {}", kc::CONFIRM_MS / 1000, Confirmed(&c)),
+    }
 }
 
 #[cfg(feature = "health-bench")]

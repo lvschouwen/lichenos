@@ -347,7 +347,7 @@ mod tests {
     fn worst(cmd: &Command, procs: &[ProcInfo], pools: &[PoolInfo], faults: &[FaultRecord]) -> usize {
         let snap = Snapshot {
             version: VersionInfo { kernel: "lichen-v3", stage: "-", build: "-" },
-            boot: BootInfo { slot: 0, reset: "none", count: 0 },
+            boot: BootInfo { slot: 0, reset: "none", count: 0, degraded: None },
             uptime_ms: 0,
             clock: ClockInfo { cpu_hz: 0, psram_hz: 0 },
             pools,
@@ -375,7 +375,7 @@ mod tests {
         };
         let mut snap = Snapshot {
             version: VersionInfo { kernel: "-", stage: "-", build: "-" },
-            boot: BootInfo { slot: 0, reset: "none", count: 0 },
+            boot: BootInfo { slot: 0, reset: "none", count: 0, degraded: None },
             uptime_ms: 0,
             clock: ClockInfo { cpu_hz: 0, psram_hz: 0 },
             pools: &[],

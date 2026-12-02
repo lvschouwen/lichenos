@@ -35,7 +35,7 @@ probe-622 = ["check-a", "esp32p4", "lichen-platform-esp32p4/probe-622"]
 
 # The #659 phase 2 health bench image (prod + this, `./build.sh esp32p4 health-bench`, never release): the RWDT and
 # the crash reset armed under load-ram, confirm_good against a RAM copy of bootstate (no flash write), and the fault
-# injection named by LICHEN_HEALTH_BENCH at build time (hang, wdt, panic).
+# injection named by LICHEN_HEALTH_BENCH at build time (hang, wdt, panic, budget, safe).
 health-bench = ["esp32p4"]
 
 [dependencies]

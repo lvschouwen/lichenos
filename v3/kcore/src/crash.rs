@@ -222,11 +222,18 @@ pub struct Watch {
     confirmed: bool,
     stable: bool,
     hung: bool,
+    /// The cores whose heartbeat counts (`gate::beating`): a degraded boot's core 1 has no tick and never beats.
+    watched: [bool; 2],
 }
 
 impl Watch {
     /// The watch from `now` with the heartbeats as they are: both count as just seen.
     pub fn new(now: u64, beats: [u32; 2]) -> Watch {
+        Watch::cores(now, beats, [true; 2])
+    }
+
+    /// As `new`, watching only the cores in `watched` (#682: a degraded boot starts no apps, so core 1 never beats).
+    pub fn cores(now: u64, beats: [u32; 2], watched: [bool; 2]) -> Watch {
         Watch {
             last_feed: now,
             at_feed: beats,
@@ -236,6 +243,7 @@ impl Watch {
             confirmed: false,
             stable: false,
             hung: false,
+            watched,
         }
     }
 
@@ -247,7 +255,7 @@ impl Watch {
                 self.seen[i] = now;
             }
         }
-        if let Some(h) = (0..2).find(|&i| now.saturating_sub(self.seen[i]) >= HANG_MS) {
+        if let Some(h) = (0..2).find(|&i| self.watched[i] && now.saturating_sub(self.seen[i]) >= HANG_MS) {
             self.run = None;
             if !self.hung {
                 self.hung = true;
@@ -256,7 +264,7 @@ impl Watch {
             return s;
         }
         let since = now.saturating_sub(self.last_feed);
-        if since >= FEED_MS && (0..2).all(|i| beats[i] != self.at_feed[i]) {
+        if since >= FEED_MS && (0..2).all(|i| !self.watched[i] || beats[i] != self.at_feed[i]) {
             if since >= GAP_MS {
                 self.run = None;
             }
@@ -426,6 +434,30 @@ mod tests {
         }
         assert_eq!(last_feed, 1_000, "no feed once core 1 is silent");
         assert_eq!(hang, Some((1, 1_000 + HANG_MS)));
+    }
+
+    #[test]
+    fn a_degraded_boot_watches_core_0_only() {
+        // #682: no apps, so core 1 never beats; the boot still feeds, confirms and reaches stable, never a hang
+        let mut w = Watch::cores(0, [0, 0], crate::gate::beating(Some(crate::gate::Degraded::Safe)));
+        let (mut feeds, mut confirm, mut stable) = (0, None, None);
+        for t in (5..=STABLE_MS + 10).step_by(5) {
+            let s = w.step(t, [t as u32, 0]);
+            assert_eq!(s.hang, None, "{t}");
+            feeds += s.feed as u32;
+            if s.confirm {
+                confirm = Some(t);
+            }
+            if s.stable {
+                stable = Some(t);
+            }
+        }
+        assert!(feeds > 0);
+        assert_eq!((confirm, stable), (Some(CONFIRM_MS), Some(STABLE_MS)));
+        // core 0 silent is still a hang
+        let mut w = Watch::cores(0, [0, 0], [true, false]);
+        let hang = (1..=5_000u64).find_map(|t| w.step(t, [t.min(1_000) as u32, 0]).hang.map(|h| (h, t)));
+        assert_eq!(hang, Some((0, 1_000 + HANG_MS)));
     }
 
     #[test]

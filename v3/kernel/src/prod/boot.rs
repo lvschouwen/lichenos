@@ -1,9 +1,10 @@
-//! kmain's prod path on core 0: boot info, PMA, clock, PSRAM, the APM seal, core 1 up, the apps handed over, then
-//! `serve` for good.
+//! kmain's prod path on core 0: boot info, PMA, clock, PSRAM, the APM seal, core 1 up, the degraded-boot gate (#682),
+//! the apps handed over unless the boot is degraded, then `serve` for good.
 use super::{after_ms, stop, BUILD_ID};
 use crate::kprintln;
 use crate::platform::{self, hw};
 use crate::smp::{self, Link, Msg};
+use lichen_kcore::gate;
 
 /// The production clock (#645 owner decision: CPU 360, PSRAM 120 on rev 1.0).
 const CPU_MHZ: u32 = 360;
@@ -22,14 +23,20 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) ->
     }
     // kmain validated the BootInfo (#615) and did the bootstate writes before this ran (#665).
     kprintln!("kernel: boot info a1={boot_info:p}; bootstate: {writes}");
-    pma();
+    let pma0 = pma();
     // Core 0's PMP: discovery and granularity before any view is planned (the apps' views are planned here).
     crate::pmp::report();
     clock();
-    match crate::psram::up() {
-        Ok(_) => kprintln!("kernel: PSRAM up at 120 MHz, mapped"),
-        Err(why) => kprintln!("kernel: PSRAM not up ({why}); apps do not use it yet"),
-    }
+    let psram = match crate::psram::up() {
+        Ok(i) => {
+            kprintln!("kernel: PSRAM up at 120 MHz, mapped, {} MB", i.size_bytes >> 20);
+            Some(i.size_bytes as usize)
+        }
+        Err(why) => {
+            kprintln!("kernel: PSRAM not up ({why})");
+            None
+        }
+    };
     // #622: every UM allow bit of both cores cleared and no pad on CORE_GPIO before any U code runs. The U entries
     // halt until this held (csr::require_sealed), so it comes before core 1 starts.
     if !hw::apm::lockdown().ok() {
@@ -39,11 +46,26 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) ->
     // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
     platform::flush();
     let mut l = start_core1();
-    let n = super::procmgr::load_apps();
-    let seq = l.next_seq();
-    if !l.send(Msg { op: smp::OP_PROCS, seq, a: [0; 6] }, after_ms(100)) {
-        stop("core 1 took no OP_PROCS", 5);
-    }
+    // #682 K1: the degraded-boot gate, before any app is loaded. A degraded boot keeps core 1 in its mailbox loop
+    // (no OP_PROCS: no apps, no tick), core 0 serves the console, and the watch expects core 0's heartbeat only.
+    let safe = crate::bootstate::booted().is_some_and(|i| i.flags & boot_core::bootinfo::FLAG_SAFE != 0)
+        || crate::health::bench_safe();
+    let degraded = gate::gate(&gate::Facts { safe, pma: [pma0, smp::core1_pma() == smp::PMA_OK], psram_bytes: psram });
+    crate::health::set_degraded(degraded);
+    let n = match degraded {
+        None => {
+            let n = super::procmgr::load_apps();
+            let seq = l.next_seq();
+            if !l.send(Msg { op: smp::OP_PROCS, seq, a: [0; 6] }, after_ms(100)) {
+                stop("core 1 took no OP_PROCS", 5);
+            }
+            n
+        }
+        Some(d) => {
+            kprintln!("apps: none ({})", d.reason());
+            0
+        }
+    };
     kprintln!("kernel ready: {n} apps on core 1, core 0 serves");
     crate::health::ready();
     platform::flush();
@@ -52,8 +74,8 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) ->
 
 /// Core 0's PMA: the kernel's entries (`kcore::pma::kernel_entries`: L2MEM, flash, PSRAM cacheable RWX, two fences,
 /// the uncached PSRAM alias read-only, #662) over the ROM table, read back. A table that is not the ROM's is left
-/// alone, as the check build does.
-fn pma() {
+/// alone, as the check build does, and the boot is degraded (false: no apps, #682).
+fn pma() -> bool {
     use lichen_kcore::pma as ka;
     let mut table = [ka::Entry::default(); ka::ENTRIES];
     for (i, e) in table.iter_mut().enumerate() {
@@ -62,7 +84,7 @@ fn pma() {
     }
     if !ka::programmable(&table) {
         kprintln!("kernel: PMA is not the ROM table, left untouched");
-        return;
+        return false;
     }
     for (i, e) in ka::kernel_entries() {
         hw::pma::write(i, e.cfg, e.addr);
@@ -71,6 +93,7 @@ fn pma() {
     if !ka::kernel_entries().iter().all(|(i, e)| hw::pma::read(*i) == (e.cfg, e.addr)) {
         stop("PMA entries did not read back", 4);
     }
+    true
 }
 
 /// The mtime rate, then the CPU to 360 MHz through `timebase::switch`. Fails closed: with the rate unknown or the CPU
