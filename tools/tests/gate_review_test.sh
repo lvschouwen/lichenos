@@ -30,7 +30,7 @@ commit() { # commit <msg> <path>
   mkdir -p "$(dirname "$r/$2")"; echo "$RANDOM" >> "$r/$2"; git -C "$r" add -A; git_t -C "$r" commit -qm "$1"
 }
 review() { # review <issue> <name> <verdict> [finding-status]
-  { printf 'issue: %s\nrange: a..b\nreviewer: %s\nstarted: now\n## findings\n' "$1" "$2"
+  { printf 'issue: %s\nrange: %s\nreviewer: %s\nstarted: now\n## findings\n' "$1" "${RANGE:-$base..$(git -C "$r" rev-parse HEAD)}" "$2"
     printf -- '- [M1] severity=medium status=%s file=a:1 | d | scenario: s | fix: f\n' "${4:-open}"
     printf '## coverage\n- done: x\n- remaining: none\n## verdict\n%s\n' "$3"; } > "$orch/reviews/$1-$2.md"
 }
@@ -69,6 +69,38 @@ newrepo merge; commit "fix: a (#5)" firmware/a.c; review 5 rv ok-to-merge
 git -C "$r" checkout -q -b side "$base"; commit "docs: side" docs/s.md; git -C "$r" checkout -q main
 git_t -C "$r" merge -q --no-ff -m "merge side" side
 check; expect "a merge commit itself needs no review" 0
+
+# a merge carrying code that no parent has (evil merge) needs a review of its own; the merge itself is a code commit
+newrepo evilmerge; commit "fix: a (#5)" firmware/a.c
+git -C "$r" checkout -q -b side "$base"; commit "docs: side" docs/s.md; git -C "$r" checkout -q main
+git_t -C "$r" merge -q --no-ff --no-commit side; echo evil > "$r/firmware/evil.c"; git -C "$r" add -A
+git_t -C "$r" commit -qm "merge side"
+review 5 rv ok-to-merge
+check; expect "a merge that adds code beyond its parents is refused" 1
+grep -q "no issue" <<<"$out" && ok "the refusal names the merge as a commit without an issue" || bad "merge text: $out"
+
+# the docs exemption is the gate's own docs class: a .md under tools/, .claude/ or orchestration/tools is code
+for f in tools/x.md .claude/hooks/n.md orchestration/tools/n.md; do
+  newrepo "mdcode$RANDOM"; commit "docs: note (#5)" "$f"
+  check; expect "a markdown file at $f is not exempt as docs" 1
+done
+newrepo mddocs; commit "docs: note" docs/ok.md; commit "docs: rules" .claude/rules/r.md
+check; expect "markdown under docs/ and .claude/rules/ stays exempt" 0
+
+# review range: a later commit under an old ok review is refused; a rebased commit keeps coverage by patch-id
+newrepo later; commit "fix: a (#5)" firmware/a.c; review 5 rv ok-to-merge
+commit "fix: b (#5)" firmware/b.c
+check; expect "a commit after the reviewed range is refused" 1
+grep -q "not covered" <<<"$out" && grep -q "fix: b" <<<"$out" && ok "the refusal names the uncovered commit" || bad "later text: $out"
+grep -q "fix: a" <<<"$out" && bad "the covered commit is named as uncovered: $out" || ok "the covered commit is not named"
+review 5 rv2 ok-to-merge; check; expect "a second ok record covering the new tip passes" 0
+
+newrepo rebased; commit "fix: a (#5)" firmware/a.c; old=$(git -C "$r" rev-parse HEAD); review 5 rv ok-to-merge
+git -C "$r" checkout -q "$base"; commit "docs: moved base" docs/m.md; base=$(git -C "$r" rev-parse HEAD)
+git_t -C "$r" cherry-pick "$old" >/dev/null
+check; expect "a rebased commit keeps its coverage by patch-id" 0
+RANGE=unknown review 5 rv ok-to-merge; check; expect "an unknown range covers nothing" 1
+RANGE="nosuchref..alsonot" review 5 rv ok-to-merge; check; expect "an unresolvable range covers nothing" 1
 
 newrepo noorchrec noorchrec; commit "fix: a (#5)" firmware/a.c; review 5 rv ok-to-merge
 check; expect "a tree without orchrec.py fails closed" 1
