@@ -56,6 +56,10 @@ newrepo; echo dirty >> "$r/sub/s.txt"; git -C "$r" config diff.ignoreSubmodules 
 expect_runs "dirty submodule, diff.ignoreSubmodules=all"
 newrepo; echo wip > "$r/sub/untracked.txt"; git -C "$r" config submodule.sub.ignore all
 expect_runs "untracked file inside a submodule, ignore=all"
+newrepo; echo more >> "$r/tracked.txt"; git -C "$r" update-index --assume-unchanged tracked.txt
+expect_runs "modified file hidden by assume-unchanged"
+newrepo; echo more >> "$r/tracked.txt"; git -C "$r" update-index --skip-worktree tracked.txt
+expect_runs "modified file hidden by skip-worktree"
 newrepo; printf 'garbage' > "$r/.git/index"
 expect_runs "unreadable index (a git status error is not clean)"
 

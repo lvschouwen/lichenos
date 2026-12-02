@@ -53,7 +53,10 @@ cmd_for() {
 # The flags win over status.showUntrackedFiles, submodule.<name>.ignore and diff.ignoreSubmodules, so config cannot make
 # a dirty tree look clean (#678). A git error is "not clean": the stamp is not trusted and not written.
 clean() {
-  local st
+  local st flagged
+  # assume-unchanged (lowercase tag) and skip-worktree (S) entries are invisible to status
+  flagged=$(git ls-files -v) || return 1
+  grep -qE '^([a-z]|S) ' <<<"$flagged" && return 1
   st=$(git status --porcelain --untracked-files=all --ignore-submodules=none -- . ':!dependencies.lock') || return 1
   [ -z "$st" ]
 }

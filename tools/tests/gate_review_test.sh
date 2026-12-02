@@ -29,11 +29,17 @@ newrepo() {
 commit() { # commit <msg> <path>
   mkdir -p "$(dirname "$r/$2")"; echo "$RANDOM" >> "$r/$2"; git -C "$r" add -A; git_t -C "$r" commit -qm "$1"
 }
+# The range is fixed when a record is created (full SHAs, like review.py stores it) and kept on later calls, so a
+# commit made after the review is really outside it; RANGE=<text> overrides.
 review() { # review <issue> <name> <verdict> [finding-status]
-  { printf 'issue: %s\nrange: %s\nreviewer: %s\nstarted: now\n## findings\n' "$1" "${RANGE:-$base..$(git -C "$r" rev-parse HEAD)}" "$2"
+  local f="$orch/reviews/$1-$2.md" rng="${RANGE:-}"
+  [ -n "$rng" ] || { [ -f "$f" ] && rng=$(sed -n 's/^range: //p' "$f"); }
+  [ -n "$rng" ] || rng="$(git -C "$r" rev-parse "$base")..$(git -C "$r" rev-parse HEAD)"
+  { printf 'issue: %s\nrange: %s\nreviewer: %s\nstarted: now\n## findings\n' "$1" "$rng" "$2"
     printf -- '- [M1] severity=medium status=%s file=a:1 | d | scenario: s | fix: f\n' "${4:-open}"
     printf '## coverage\n- done: x\n- remaining: none\n## verdict\n%s\n' "$3"; } > "$orch/reviews/$1-$2.md"
 }
+rv() { (cd "$r" && env LICHEN_ORCH_DIR="$orch" python3 -I "$src/orchestration/tools/review.py" "$@"); }  # the real review.py
 # check [env...]: review_check.py over base..HEAD; sets out and rc
 check() { out=$(cd "$r" && env LICHEN_ORCH_DIR="$orch" "$@" python3 -I tools/gate/review_check.py "$base" HEAD 2>&1); rc=$?; }
 expect() { if [ "$rc" = "$2" ]; then ok "$1"; else bad "$1: rc=$rc want $2: $out"; fi; }
@@ -101,6 +107,76 @@ git_t -C "$r" cherry-pick "$old" >/dev/null
 check; expect "a rebased commit keeps its coverage by patch-id" 0
 RANGE=unknown review 5 rv ok-to-merge; check; expect "an unknown range covers nothing" 1
 RANGE="nosuchref..alsonot" review 5 rv ok-to-merge; check; expect "an unresolvable range covers nothing" 1
+
+# H1: only full-SHA ranges count; a branch name, --all, HEAD or origin/<b> covers nothing
+newrepo branchrange; git -C "$r" checkout -q -b fix/x; commit "fix: a (#5)" firmware/a.c
+for rng in "$base..fix/x" "--all" "HEAD" "origin/main...HEAD" "$base...HEAD"; do
+  RANGE="$rng" review 5 rv ok-to-merge; check; expect "a non-SHA range ($rng) covers nothing" 1
+done
+head=$(git -C "$r" rev-parse HEAD)
+RANGE="$base...$head" review 5 rv ok-to-merge; check; expect "a full-SHA range covers its commits" 0
+find "$orch/reviews" -name '5-*' -delete
+git -C "$r" update-ref refs/remotes/origin/main "$base"; git -C "$r" update-ref refs/remotes/origin/other "$head"
+out=$(cd "$r" && env LICHEN_ORCH_DIR="$orch" python3 -I tools/gate/review_check.py 0000000000000000000000000000000000000000 HEAD 2>&1); rc=$?
+expect "no valid base: an unreviewed commit on a non-gated remote-tracking ref is still checked" 1
+
+# M1: the real review.py flow: ok-after, fix commit, resolve verified <fix> covers the fix; extend covers later work
+newrepo flow; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null
+grep -qE '^range: [0-9a-f]{40}\.\.[0-9a-f]{40}$' "$orch/reviews/5-rv.md" && ok "review.py stores full SHAs" || bad "range: $(sed -n 2p "$orch/reviews/5-rv.md")"
+rv verdict 5 "ok-after: M1"
+commit "fix: review fix (#5)" firmware/a.c; fix=$(git -C "$r" rev-parse HEAD)
+rv resolve 5 M1 verified "${fix:0:9}"
+check; expect "a fix commit named by resolve verified is covered" 0
+commit "fix: later (#5)" firmware/b.c
+check; expect "a commit after the delta review is refused" 1
+rv extend 5 --to HEAD; check; expect "review.py extend covers it" 0
+newrepo flow2; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null
+commit "fix: more (#5)" firmware/a.c
+rv extend 5 --to HEAD 2>/dev/null && bad "extend with an open finding must be refused" || ok "extend is refused while a finding is open"
+rv add 5 rv2 --sev low --file a:1 --summary s --fix f --range "not-a-ref..HEAD" 2>/dev/null && bad "an unresolvable range must be refused" || ok "review.py refuses a range that does not resolve"
+
+# M3: agent and skill definitions are policy, reviewed like code
+newrepo policy; commit "docs: tidy agent (#5)" .claude/agents/lichen-implementer.md
+check; expect "an agent definition needs a review" 1
+newrepo policy2; commit "docs: tidy skill (#5)" .claude/skills/x/SKILL.md
+check; expect "a skill needs a review" 1
+
+# M4: submodule pointer moves are code even when config says to ignore submodules
+newrepo subm; sub="$tmp/subsrc"; git init -q -b main "$sub"; echo s > "$sub/s"; git -C "$sub" add -A; git_t -C "$sub" commit -qm s
+git_t -C "$r" -c protocol.file.allow=always submodule add -q "$sub" sub >/dev/null 2>&1; git_t -C "$r" commit -qm "add sub (#5)" ; base=$(git -C "$r" rev-parse HEAD)
+echo t >> "$sub/s"; git -C "$sub" add -A; git_t -C "$sub" commit -qm t
+git -C "$r/sub" -c protocol.file.allow=always pull -q origin main 2>/dev/null; git -C "$r" add sub; git_t -C "$r" commit -qm "bump sub (#6)"
+git -C "$r" config submodule.sub.ignore all; git -C "$r" config diff.ignoreSubmodules all
+check; expect "a submodule bump with ignore=all is still a code commit" 1
+
+# L1: patch-id counts binary content and whitespace
+newrepo bin; mkdir -p "$r/firmware"; printf 'a\0b' > "$r/firmware/x.bin"
+git -C "$r" add -A; git_t -C "$r" commit -qm "bin (#5)"; base=$(git -C "$r" rev-parse HEAD)
+printf 'a\0c' > "$r/firmware/x.bin"; git -C "$r" add -A; git_t -C "$r" commit -qm "bin one (#5)"; review 5 rv ok-to-merge
+printf 'a\0d' > "$r/firmware/x.bin"; git -C "$r" add -A; git_t -C "$r" commit -qm "bin two (#5)"
+check; expect "a binary-only change is not covered by another binary change of the same path" 1
+
+newrepo ws; mkdir -p "$r/firmware"; printf 'if x:\n  y\n' > "$r/firmware/w.py"; git -C "$r" add -A; git_t -C "$r" commit -qm "w (#5)"
+review 5 rv ok-to-merge
+git -C "$r" checkout -q -b alt "$base"; mkdir -p "$r/firmware"; printf 'if x:\n    y\n' > "$r/firmware/w.py"; git -C "$r" add -A; git_t -C "$r" commit -qm "w (#5)"
+check; expect "a re-indented copy of a reviewed change is not covered" 1
+
+# M2 and M5 through prepush.sh
+newrepo selfjudge; commit "fix(firmware): a (#5)" firmware/a.c; : > "$r/firmware/build.sh"; review 5 rv ok-to-merge
+git -C "$r" add -A; git_t -C "$r" commit -qm "build (#5)"; review 5 rv ok-to-merge
+base=$(git -C "$r" rev-parse HEAD); echo ran.log >> "$r/.git/info/exclude"
+printf '\n_c = classify\ndef classify(p):\n    return (["docs"], "docs")\n' >> "$r/tools/gate/select.py"
+commit "fix: widen docs (#8)" firmware/b.c
+push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_V2='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); }
+out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "a push that widens select.classify is judged by the base's copy and refused" || bad "selfjudge: rc=$rc $out"
+newrepo hidden; commit "fix(firmware): a (#5)" firmware/a.c; : > "$r/firmware/build.sh"; git -C "$r" add -A; git_t -C "$r" commit -qm "b (#5)"
+review 5 rv ok-to-merge; base=$(git -C "$r" rev-parse "$base"); echo ran.log >> "$r/.git/info/exclude"
+git -C "$r" update-index --skip-worktree firmware/a.c
+out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "skip-worktree" <<<"$out" && ok "prepush refuses skip-worktree entries" || bad "skip-worktree: rc=$rc $out"
+git -C "$r" update-index --no-skip-worktree firmware/a.c; git -C "$r" update-index --assume-unchanged firmware/a.c
+out=$(push); rc=$?; [ "$rc" != 0 ] && ok "prepush refuses assume-unchanged entries" || bad "assume-unchanged: rc=$rc $out"
 
 newrepo noorchrec noorchrec; commit "fix: a (#5)" firmware/a.c; review 5 rv ok-to-merge
 check; expect "a tree without orchrec.py fails closed" 1

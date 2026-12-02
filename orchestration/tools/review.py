@@ -5,6 +5,7 @@
   review coverage <issue> [--reviewer R] [--done ..] [--remaining ..]
   review verdict <issue> <verdict...> [--reviewer R]
   review resolve <issue> <id> <fixed|verified|wontfix|open> [sha-or-reason] [--reviewer R]
+  review extend <issue> --to <sha> [--reviewer R]   move the range end to a descendant once no finding is open
   review show <issue> [--reviewer R]
 """
 import argparse
@@ -37,23 +38,55 @@ def save(path, head, secs):
     o.atomic_write(path, o.render_sections(head, secs))
 
 
-def resolves(ref):
-    r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], capture_output=True, check=False)
-    return r.returncode == 0
+def full_sha(ref):
+    """The full commit SHA of a ref in the current repo, or None."""
+    if ref.startswith("-"):
+        return None
+    r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"],
+                       capture_output=True, text=True, check=False)
+    return r.stdout.strip() if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", r.stdout.strip()) else None
+
+
+def resolve_range(spec):
+    """'A..B' or 'A...B' with both ends resolved to full SHAs. The pre-push review gate matches commits against the
+    stored range and accepts only SHAs: a branch name would move with later commits, origin/<b> would go empty."""
+    m = re.fullmatch(r"(.+?)(\.\.\.?)(.+)", spec.strip())
+    left, right = (full_sha(m.group(1)), full_sha(m.group(3))) if m else (None, None)
+    if not left or not right:
+        o.die("range '%s' must be <base>..<tip> or <base>...<tip> with both ends resolving to commits here" % spec)
+    return "%s%s%s" % (left, m.group(2), right)
 
 
 def new_range(a):
-    """The range of a new record. The pre-push review gate matches commits against it, so 'unknown' would cover
-    nothing: take --range, else the lane record's base...checkpoint when both resolve (printed), else refuse."""
+    """The range of a new record: --range, else the lane record's base...checkpoint (printed), else refuse."""
     if a.range:
-        return a.range
+        return resolve_range(a.range)
     lane = o.load_lane(o.lane_path(a.issue))
     base, tip = lane.get("base", ""), lane.get("checkpoint", "")
-    if base and tip and resolves(base) and resolves(tip):
-        print("range: %s...%s (from the lane record of #%s)" % (base, tip, a.issue), file=sys.stderr)
-        return "%s...%s" % (base, tip)
+    if base and tip and full_sha(base) and full_sha(tip):
+        rng = resolve_range("%s...%s" % (base, tip))
+        print("range: %s (from the lane record of #%s)" % (rng, a.issue), file=sys.stderr)
+        return rng
     o.die("no --range given and the lane record of #%s has no base and checkpoint that resolve here; "
           "pass --range <base>...<tip>" % a.issue)
+
+
+def cmd_extend(a):
+    path = target(a)
+    head, secs = load(path)
+    new = full_sha(a.to)
+    if not new:
+        o.die("--to %s does not resolve to a commit here" % a.to)
+    idx = next((i for i, l in enumerate(head) if l.startswith("range:")), None)
+    m = re.fullmatch(r"range:\s*([0-9a-f]{40})(\.\.\.?)([0-9a-f]{40})", head[idx].strip()) if idx is not None else None
+    if not m:
+        o.die("the record's range is not <sha>..<sha>; it cannot be extended")
+    if any(f["status"] == "open" for f in (o.parse_finding(l) for l in o.section(secs, "findings")) if f):
+        o.die("a finding is still open: extend the range only after the delta review resolved it")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", m.group(3), new], check=False).returncode != 0:
+        o.die("%s is not a descendant of the current range end" % a.to)
+    head[idx] = "range: %s%s%s" % (m.group(1), m.group(2), new)
+    save(path, head, secs)
 
 
 def cmd_add(a):
@@ -113,6 +146,8 @@ def cmd_resolve(a):
         o.die("status must be one of: " + " | ".join(o.FINDING_STATUS))
     if a.status in ("fixed", "verified") and not (a.detail and re.fullmatch(r"[0-9a-f]{7,40}", a.detail)):
         o.die("%s needs a commit sha" % a.status)
+    if a.status in ("fixed", "verified"):
+        a.detail = full_sha(a.detail) or a.detail  # the gate counts only full SHAs
     if a.status == "wontfix" and not a.detail:
         o.die("wontfix needs a reason")
     token = a.status
@@ -171,6 +206,11 @@ def main(argv=None):
     s.add_argument("detail", nargs="?")
     s.add_argument("--reviewer")
     s.set_defaults(fn=locked_cmd(cmd_resolve))
+    s = sub.add_parser("extend")
+    s.add_argument("issue")
+    s.add_argument("--to", required=True)
+    s.add_argument("--reviewer")
+    s.set_defaults(fn=locked_cmd(cmd_extend))
     s = sub.add_parser("show")
     s.add_argument("issue")
     s.add_argument("--reviewer")

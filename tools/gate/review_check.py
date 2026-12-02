@@ -6,7 +6,9 @@
 Every commit in BASE..SHA (without a valid BASE: the commits no remote has) that touches anything beyond docs
 (paths whose select.classify reason is "docs"; a merge counts by what it adds beyond its parents, git diff-tree --cc) needs an issue in its subject ("(#N)") and a review record for that issue in $LICHEN_ORCH_DIR/reviews with an
 ok verdict: at least one record, all of them ok (orchrec.verdict_ok, the rule recover.py uses for "ready to merge"), and the commit must lie in the
-"range:" of one of those records, by SHA or by patch-id (a rebase keeps coverage); a later commit is not covered.
+"range:" of one of those records (full SHAs only, <sha40>..<sha40> or <sha40>...<sha40>, as review.py stores it), or
+be a commit a finding of a record names as fixed:/verified:, by SHA or by patch-id (a rebase or a cherry-pick keeps
+coverage); a later commit is not covered.
 A range of docs-only commits needs nothing. Fail closed: no readable records, no orchrec.py in the pushed tree, or
 an unparsable record refuses the push.
 
@@ -43,7 +45,8 @@ def commits(repo, base, sha, select):
     if select.valid_base(repo, base, sha):
         r = git(repo, "rev-list", "--reverse", f"{base}..{sha}")
     else:
-        r = git(repo, "rev-list", "--reverse", sha, "--not", "--remotes")
+        # only the gated branches count as already pushed: a commit on some other remote-tracking ref was never reviewed
+        r = git(repo, "rev-list", "--reverse", sha, "--not", "--remotes=origin/main", "--remotes=origin/v3")
     if r.returncode != 0:
         raise RuntimeError("git rev-list failed: " + r.stderr.strip())
     return r.stdout.split()
@@ -58,11 +61,13 @@ def commit_info(repo, commit, select):
         raise RuntimeError("git show failed: " + r.stderr.strip())
     parents, _, subject = r.stdout.rstrip("\n").partition("\0")
     parents = parents.split()
+    # plumbing with --ignore-submodules=none: diff.ignoreSubmodules and submodule.<n>.ignore cannot hide a pointer move
+    flags = ["-r", "--no-renames", "--name-only", "-z", "--no-commit-id", "--ignore-submodules=none", "--no-ext-diff",
+             "--no-textconv"]
     if len(parents) > 1:
-        d = git(repo, "diff-tree", "--cc", "-r", "--no-renames", "--name-only", "-z", "--no-commit-id", commit)
+        d = git(repo, "diff-tree", "--cc", *flags, commit)
     else:
-        parent = parents[0] if parents else select.EMPTY_TREE
-        d = git(repo, "diff", "--no-renames", "--name-only", "-z", parent, commit)
+        d = git(repo, "diff-tree", "--root", *flags, commit)
     if d.returncode != 0:
         raise RuntimeError("git diff failed: " + d.stderr.strip())
     paths = [p for p in d.stdout.split("\0") if p]
@@ -72,29 +77,36 @@ def commit_info(repo, commit, select):
 
 def patch_id(repo, commit):
     """Stable patch-id of one commit (survives a rebase); None for a merge or when git cannot compute it."""
-    show = subprocess.run(["git", "-C", repo, "show", "--no-ext-diff", "--no-textconv", "--format=", "-p", commit],
-                          capture_output=True, check=False)
+    # --binary and --full-index so a binary-only change has content in the id; --verbatim so whitespace counts
+    show = subprocess.run(["git", "-C", repo, "show", "--no-ext-diff", "--no-textconv", "--binary", "--full-index",
+                           "--format=", "-p", commit], capture_output=True, check=False)
     if show.returncode != 0 or not show.stdout:
         return None
-    r = subprocess.run(["git", "-C", repo, "patch-id", "--stable"], input=show.stdout, capture_output=True, check=False)
+    r = subprocess.run(["git", "-C", repo, "patch-id", "--verbatim"], input=show.stdout, capture_output=True,
+                       check=False)
     out = r.stdout.decode().split()
     return out[0] if r.returncode == 0 and out else None
 
 
+RANGE_RE = re.compile(r"^([0-9a-f]{40})(\.\.\.?)([0-9a-f]{40})$")
+
+
 def range_commits(repo, rng):
-    """Commits named by a review record's range (A..B, A...B or a bare tip); empty when it does not resolve."""
+    """Commits named by a review record's range. Only full SHAs count (review.py resolves them when it creates the
+    record): a branch name would grow with later commits, a remote-tracking left side goes empty once the base moves,
+    and an option-like word must never reach git. Anything else covers nothing."""
     parts = (rng or "").split()
-    if not parts or parts[0] == "unknown":
+    m = RANGE_RE.match(parts[0]) if parts else None
+    if not m:
         return []
-    left, sep, right = re.split(r"(\.\.\.?)", parts[0], maxsplit=1) if ".." in parts[0] else (None, "", parts[0])
-    spec = f"{left}..{right}" if sep else right
-    r = git(repo, "rev-list", "--max-count=2000", spec)
+    r = git(repo, "rev-list", "--max-count=2000", "--end-of-options", f"{m.group(1)}..{m.group(3)}")
     return r.stdout.split() if r.returncode == 0 else []
 
 
-def covered(repo, commit, record_ranges, cache):
-    """True when some record's range holds the commit by SHA or by patch-id (a rebased commit keeps its coverage)."""
-    sets = [set(range_commits(repo, rng)) for rng in record_ranges]
+def covered(repo, commit, records, cache):
+    """True when some record covers the commit by SHA or by patch-id (a rebased or cherry-picked commit keeps its
+    coverage). records = [(range, [shas named by fixed:/verified: findings])]."""
+    sets = [set(range_commits(repo, rng)) | set(fixes) for rng, fixes in records]
     if any(commit in s for s in sets):
         return True
     members = set().union(*sets) if sets else set()
@@ -126,7 +138,9 @@ def review_ok(orchrec, orch, issue):
             return False, f"{os.path.basename(path)} is unreadable ({e})", []
         if not orchrec.verdict_ok(rev):
             return False, f"{os.path.basename(path)}: verdict '{rev['verdict']}' is not ok", []
-        ranges.append(rev["meta"].get("range", ""))
+        fixes = [f["detail"] for f in rev["findings"] if f["status"] in ("fixed", "verified")
+                 and re.fullmatch(r"[0-9a-f]{40}", f["detail"] or "")]
+        ranges.append((rev["meta"].get("range", ""), fixes))
     return True, "", ranges
 
 
@@ -167,7 +181,9 @@ def main(argv):
         return 0
 
     problems = []
-    orchrec_path = os.path.join(repo, "orchestration", "tools", "orchrec.py")
+    # beside the running copy: prepush.sh runs the BASE commit's copy of this gate, so the pushed tree cannot rewrite
+    # the rules it is judged by (tools/gate/ and orchestration/tools/ sit at the same depth in every tree)
+    orchrec_path = os.path.join(HERE, "..", "..", "orchestration", "tools", "orchrec.py")
     orch = os.environ.get("LICHEN_ORCH_DIR") or os.path.expanduser("~/.local/state/lichen-orch")
     orchrec = None
     if os.path.isfile(orchrec_path):

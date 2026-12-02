@@ -19,6 +19,33 @@ cd "$top" || exit 2
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them, and a -c on the push must not steer the status check (#671, #678)
 sha=${AGENT_PREPUSH_SHA:-$(git rev-parse HEAD)}
 
+# assume-unchanged (lowercase tag) and skip-worktree (S) entries hide local edits from git status, so the gates could
+# test content that is not the pushed commit (#679, M5)
+hidden=$(git ls-files -v) || { echo "gate: git ls-files failed; failing closed" >&2; exit 1; }
+hidden=$(grep -E '^([a-z]|S) ' <<<"$hidden")
+if [ -n "$hidden" ]; then
+  echo "gate: index entries flagged assume-unchanged or skip-worktree hide local edits; clear them (git update-index --no-assume-unchanged --no-skip-worktree <path>) and push again:" >&2
+  printf '%s\n' "$hidden" >&2
+  exit 1
+fi
+
+# The rules judge the push, so the push must not rewrite them: when the base is valid, review_check.py, select.py and
+# orchrec.py are the BASE commit's copies (a file the base lacks falls back to the pushed tree, which is only the
+# bootstrap case: no gate existed to bypass). The commit that introduces a gate change is therefore judged by the old
+# gate and the next push by the new one.
+gdir=$(mktemp -d) || exit 2
+trap 'find "$gdir" -delete' EXIT
+for f in tools/gate/review_check.py tools/gate/select.py orchestration/tools/orchrec.py; do
+  mkdir -p "$gdir/$(dirname "$f")"
+  if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null && git show "$base:$f" > "$gdir/$f" 2>/dev/null; then
+    :
+  else
+    # the failed redirect above leaves an empty file: an absent file must stay absent (the check fails closed on it)
+    find "$gdir/$f" -delete 2>/dev/null
+    cp "$top/$f" "$gdir/$f" 2>/dev/null || :
+  fi
+done
+
 if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null; then
   subjects=$(git log --format=%s "$base..$sha")
 else
@@ -31,9 +58,9 @@ if printf '%s\n' "$subjects" | grep -qiE '^[[:space:]]*\[?wip([^[:alpha:]]|$)'; 
 fi
 
 # 2. review requirement (#679): code commits for an issue need an ok review record; the owner override is logged
-python3 -I "$here/review_check.py" "$base" "$sha" || exit 1
+python3 -I "$gdir/tools/gate/review_check.py" "$base" "$sha" || exit 1
 
-sel=$(python3 -I "$here/select.py" select "$base" "$sha") || { echo "gate: select.py failed" >&2; exit 1; }
+sel=$(python3 -I "$gdir/tools/gate/select.py" select "$base" "$sha") || { echo "gate: select.py failed" >&2; exit 1; }
 gates=$(printf '%s' "$sel" | python3 -I -c 'import json,sys; print(" ".join(json.load(sys.stdin)["gates"]))') \
   || { echo "gate: unreadable selection" >&2; exit 1; }
 [ -n "$gates" ] || { echo "gate: nothing selected for a non-empty push; failing closed" >&2; exit 1; }

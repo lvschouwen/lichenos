@@ -98,17 +98,18 @@ class LaneAndReviewTools(Base):
             self.lane(7, status="done-ish")
 
     def test_review_add_assigns_ids_and_stays_parseable(self):
-        a = ["add", "9", "rev-9", "--file", "x.c:1", "--summary", "s", "--fix", "f", "--range", "origin/main...abc"]
-        self.assertEqual(self.review(*a, "--sev", "high", "--range", "origin/main...abc"), "H1")
+        a = ["add", "9", "rev-9", "--file", "x.c:1", "--summary", "s", "--fix", "f", "--range", "origin/main...main"]
+        self.assertEqual(self.review(*a, "--sev", "high", "--range", "origin/main...main"), "H1")
         self.assertEqual(self.review(*a, "--sev", "high"), "H2")
         self.assertEqual(self.review(*a, "--sev", "medium", "--scenario", "boom"), "M1")
         r = o.parse_review(o.read(o.review_path(9, "rev-9", self.orch)))
         self.assertEqual([f["id"] for f in r["findings"]], ["H1", "H2", "M1"])
         self.assertEqual(r["verdict"], "pending")
-        self.assertEqual(r["meta"]["range"], "origin/main...abc")
+        sha = self.git("rev-parse", "main")
+        self.assertEqual(r["meta"]["range"], sha + "..." + sha)  # stored as full SHAs
 
     def test_resolve_coverage_verdict(self):
-        a = ["add", "9", "rev-9", "--sev", "high", "--file", "x.c:1", "--summary", "s", "--fix", "f", "--range", "a...b"]
+        a = ["add", "9", "rev-9", "--sev", "high", "--file", "x.c:1", "--summary", "s", "--fix", "f", "--range", "main...main"]
         self.review(*a)
         self.review("coverage", "9", "--done", "x.c", "--remaining", "y.c")
         self.review("verdict", "9", "ok-after:", "H1")
@@ -139,7 +140,7 @@ class LaneAndReviewTools(Base):
 
 
 class Hardening(Base):
-    ARGS = ["--sev", "low", "--file", "x", "--summary", "s", "--fix", "f", "--range", "a...b"]
+    ARGS = ["--sev", "low", "--file", "x", "--summary", "s", "--fix", "f", "--range", "main...main"]
 
     def test_path_traversal_is_refused(self):
         for a in (["add", "../../evil", "r"], ["add", "9", "../../evil"], ["add", "9", "a/b"], ["add", "9", ".."]):
@@ -154,7 +155,7 @@ class Hardening(Base):
     def test_concurrent_adds_lose_nothing(self):
         procs = [subprocess.Popen([sys.executable, os.path.join(HERE, "review.py"), "add", "9", "rev-9",
                                    "--sev", "high", "--file", "x:%d" % i, "--summary", "s", "--fix", "f",
-                                   "--range", "a...b"],
+                                   "--range", "main...main"],
                                   env=dict(os.environ, **self.env)) for i in range(8)]
         for p in procs:
             self.assertEqual(p.wait(), 0)
@@ -210,7 +211,7 @@ class Recover(Base):
         self.lane(2, slot=wt, branch="feat/2-x", checkpoint=wip, status="ready-to-merge", next="merge")
         os.makedirs(os.path.join(self.orch, "reviews"), exist_ok=True)
         self.review("add", "2", "rev-2", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f",
-                    "--range", "a...b")
+                    "--range", "main...main")
         self.review("verdict", "2", "ok-to-merge")
         out = self.recover()
         self.assertIn("wip commits: " + wip, out)
@@ -222,7 +223,7 @@ class Recover(Base):
         tip = self.commit("feat: x (#3)", "x.txt", cwd=wt)
         self.lane(3, slot=wt, branch="feat/3-x", checkpoint=tip, status="ready-to-merge", next="merge")
         self.assertIn("#3 not ready: no ok review verdict", self.recover())
-        self.review("add", "3", "rev-3", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "a...b")
+        self.review("add", "3", "rev-3", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "main...main")
         self.review("verdict", "3", "ok-to-merge")
         out = self.recover()
         self.assertIn("== READY TO MERGE ==\n#3 feat/3-x (tip %s)" % tip, out)
@@ -304,7 +305,7 @@ class Recover(Base):
         wt = self.slot("wt-8", "feat/8-x")
         wip = self.commit("wip(x): a (#8)", "x.txt", cwd=wt)
         self.lane(8, slot=wt, branch="feat/8-x", checkpoint=wip, status="wip-checkpoint", next="n")
-        self.review("add", "8", "rev-8", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "a...b")
+        self.review("add", "8", "rev-8", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "main...main")
         before = self.git("status", "--porcelain", cwd=wt), self.git("worktree", "list")
         a, b = self.recover(), self.recover()
         self.assertEqual(a, b)
@@ -323,7 +324,7 @@ def o_lock():
 
 class PublishReview(Base):
     def test_prints_command_without_posting(self):
-        self.review("add", "12", "rev-12", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "a...b")
+        self.review("add", "12", "rev-12", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "main...main")
         path = o.review_path(12, "rev-12", self.orch)
         out = run(["bash", os.path.join(HERE, "publish-review.sh"), path], env=self.env)
         self.assertEqual(out, "gh issue comment 12 -R lvschouwen/lichenos-why2025-badge --body-file %s" % path)
