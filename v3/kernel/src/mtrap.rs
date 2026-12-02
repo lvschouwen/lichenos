@@ -198,6 +198,17 @@ fn dump(tag: &str, mcause: u32, c: Cause) {
         icm.cpu_hole_addr,
         icm.cpu_hole_info
     );
+    // #684: a DMA master's hole (the scan-out DMA reading where it may not), with the master's name.
+    let m = hw::trap::hole_info(icm.sys_hole_info);
+    kprintln!(
+        "{tag} icm sys_hole {} addr={:#010x} info={:#010x} master {} uid {} {}",
+        if icm.int_raw & hw::trap::ICM_SYS_HOLE != 0 { "set" } else { "clear" },
+        icm.sys_hole_addr,
+        icm.sys_hole_info,
+        hw::trap::icm_master(m.cid),
+        m.uid,
+        if m.illegal { "illegal address" } else { "no permission" }
+    );
 }
 
 fn on_timer(s: &mut State) {

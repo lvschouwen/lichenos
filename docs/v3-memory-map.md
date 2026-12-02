@@ -33,6 +33,17 @@ page. It refuses the slots, the stub page and the PSRAM cached window: these are
 (`kernel/src/dma.rs`, platform `dma.rs`). This is enforced by host tests (platform `dma`) and row `dma.policy`. No kernel
 driver uses DMA yet. The free range below the handoff page is not a DMA pool yet.
 
+**DMA, the one PSRAM exception (#684):** the display framebuffer. `buf` still refuses it (row `dma.policy`); only
+`DmaMap::display`, given the once-per-boot core-0 `DisplayFb` capability (`kernel/src/dma.rs::scanout`), returns it, as a
+`ScanoutBuf` the descriptor helpers do not take. It is checked against the exact process-grantable ranges (stub page,
+slots, both arenas). No hardware fence backs it: DMA_PMS is not a fence on rev v1.0 (APM-560/885) and stays as the ROM
+left it; HP_PERI_PMS gates CPU register access only. The fence is software: only core-0 kernel code programs the
+scan-out engine (U has no MMIO: PMP, plus the UM bits of DW-GDMA and DSI; the DSI/CSI bridge FIFOs at 0x50104000 have
+no UM bit, rows `u.deny.*brg-*`), and its source address comes from `ScanoutBuf`. The CPU draws through the cached
+alias and calls `dma::fb_writeback` (L1D+L2 write-back) before the DMA may show the pixels; a timeout there is
+display-local and leaves palloc's sync flag alone. A master's refused access latches the ICM SYS addrhole record
+(master CID 5/6 = the DW-GDMA), printed in every fault dump.
+
 All rows also rely on two more checks:
 
 - ld and mem.rs: the regions tile L2MEM in order.
@@ -43,7 +54,10 @@ All rows also rely on two more checks:
 | offset | use | enforced by |
 |---|---|---|
 | 0x000000-0x400000 | exec arena (`palloc::EXEC_ARENA`) | host (palloc) |
-| 0x400000-0x540000 | kernel PSRAM (`palloc::KERNEL_PSRAM`, pending from #659-2b: no app region in it); the `map.nc-store` row's scratch word is at 0x500000 | mem.rs (`bringup_map.rs`: outside both arenas, below the hole) |
+| 0x400000-0x540000 | kernel PSRAM (`palloc::KERNEL_PSRAM`): no arena may overlap it (`Palloc::configure`) and no U region may touch it in either alias (`u_region_ok`, #684) | host (palloc: `configure_refuses_bad_arenas`, `kernel_psram_and_the_framebuffer_are_never_a_u_region`, the `u_regions_never_reach_the_uncached_alias` proptest, the P4 sequence proptest's invariants) |
+| 0x400000-0x410000 | guard page: kernel PSRAM, unused, between the exec arena's top and the framebuffer | mem.rs (`palloc::DISPLAY_FB` asserts) |
+| 0x410000-0x510000 | **display framebuffer** (`palloc::DISPLAY_FB`, platform `mem::PSRAM_DISPLAY_FB`, #684): 16 whole 64 KB pages, 720x720 RGB565 = 1,036,800 B used; scan-out DMA source | mem.rs (fits, page-aligned, in kernel PSRAM, outside both arenas, below the hole, kcore = platform, `bringup_map.rs`), host (platform `dma`), rows `dma.policy`, `u.deny.fb-*` |
+| 0x510000-0x540000 | kernel PSRAM, free; the `map.nc-store` row's scratch word is at 0x530000 (moved from 0x500000 by #684) | mem.rs (`bringup_map.rs`: outside both arenas and the framebuffer, below the hole) |
 | 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | mem.rs (`kernel/src/psram.rs`: palloc's hole = `map::EXCLUDED_*`), host (`psram::map`, palloc) |
 | 0x5C0000-0x2000000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
 

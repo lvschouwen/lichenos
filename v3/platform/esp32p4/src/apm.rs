@@ -270,7 +270,7 @@ pub const MEMORY: [Window; 4] = [
 
 /// Every register window from 0x3FF0_0000 and 0x5000_0000 up, sorted, with its gate. Gaps between windows hold
 /// nothing (reg_base.h names no block there).
-pub const MMIO: [Window; 85] = [
+pub const MMIO: [Window; 87] = [
     w("trace0", 0x3FF0_4000, K4, hp(0, 6)),
     w("trace1", 0x3FF0_5000, K4, hp(0, 7)),
     w("cpu-bus-mon", 0x3FF0_6000, K4, hp(0, 8)),
@@ -346,6 +346,10 @@ pub const MMIO: [Window; 85] = [
     w("hp-sys", 0x500E_5000, K4, hp(3, 3)),
     w("hp-clkrst", 0x500E_6000, K4, hp(3, 4)),
     w("lp-rom", 0x5010_0000, 4 * K4, Gate::None),
+    // The MIPI CSI and DSI bridge FIFOs (MIPI_CSI_BRG_MEM_BASE / MIPI_DSI_BRG_MEM_BASE, hw_ver1 reg_base.h; #684): the
+    // scan-out DMA writes the DSI one. No UM bit is known for them, so only the PMP fences U (rows u.deny.*brg-*).
+    w("csi-brg-mem", 0x5010_4000, K4, Gate::None),
+    w("dsi-brg-mem", 0x5010_5000, K4, Gate::None),
     w("lp-sram", 0x5010_8000, 8 * K4, lp(23)),
     w("lp-sys", 0x5011_0000, K4, lp(0)),
     w("lp-clkrst", 0x5011_1000, K4, lp(1)),
@@ -450,12 +454,12 @@ mod tests {
 
     #[test]
     fn windows_are_sorted_and_disjoint() {
-        let v: [&Window; 103] = {
+        let v: [&Window; 105] = {
             let mut it = all();
             core::array::from_fn(|_| it.next().unwrap())
         };
-        assert!(all().nth(103).is_none());
-        let mut mm: [&Window; 99] = core::array::from_fn(|i| v[i]);
+        assert!(all().nth(105).is_none());
+        let mut mm: [&Window; 101] = core::array::from_fn(|i| v[i]);
         mm.sort_by_key(|w| w.base);
         for p in mm.windows(2) {
             assert!(p[0].base + p[0].len <= p[1].base, "{} overlaps {}", p[0].name, p[1].name);
@@ -464,7 +468,7 @@ mod tests {
             assert!(w.len != 0 && w.base & 0x7FF == 0, "{}", w.name);
         }
         // mmio() itself is in address order.
-        let b: [usize; 99] = core::array::from_fn(|i| v[i].base);
+        let b: [usize; 101] = core::array::from_fn(|i| v[i].base);
         assert!(b.windows(2).all(|p| p[0] < p[1]));
     }
 
@@ -530,6 +534,11 @@ mod tests {
         assert_eq!(expect(0x5008_2000), Expect::Fault); // regdma, REG1 bit 4
         assert_eq!(expect(0x500E_3000), Expect::Unfenced); // mem-mon
         assert_eq!(expect(0x5008_B000), Expect::Hole);
+        // #684: the bridge FIFOs are windows now, reported as unfenced by the APM (the PMP is their fence).
+        assert_eq!(window_of(0x5010_5000).map(|w| w.name), Some("dsi-brg-mem"));
+        assert_eq!(expect(0x5010_5000), Expect::Unfenced);
+        assert_eq!(expect(0x5010_4FFC), Expect::Unfenced);
+        assert_eq!(expect(0x5010_6000), Expect::Hole);
         assert_eq!(expect(0x3FF0_0000), Expect::Hole); // an ICM address hole: M faults there too
         assert_eq!(expect(0x3FF1_F000), Expect::Fault); // cache
         assert_eq!(expect(0x5012_EFFC), Expect::Fault); // hp2lp-pms

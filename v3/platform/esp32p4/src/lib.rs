@@ -16,6 +16,7 @@ pub mod dma;
 // The kernel's flash writer (#665): bootstate A/B only.
 pub mod flash;
 pub mod gpio;
+pub mod icm;
 pub mod mem;
 pub mod mmio;
 // Owned by #620.

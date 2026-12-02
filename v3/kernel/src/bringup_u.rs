@@ -201,6 +201,22 @@ const CORE_LOCAL: [Case; 9] = [
     ("u.deny.jump-cpusub", bu_jump, 0x2FFF_FFF0, 1),
 ];
 
+/// The display (#684): U reaches neither the framebuffer (either alias) nor the scan-out engine's registers, nor the
+/// DSI/CSI bridge FIFOs, which no APM bit fences (`hw::apm` window `Gate::None`): only the PMP stops U there.
+const FB: usize = hw::mem::DISPLAY_FB_CACHED;
+const DISPLAY: [Case; 10] = [
+    ("u.deny.fb-load", u_load, FB, 5),
+    ("u.deny.fb-store", u_store, FB, 7),
+    ("u.deny.jump-fb", bu_jump, FB, 1),
+    ("u.deny.fb-nc-load", u_load, FB + 0x4000_0000, 5),
+    ("u.deny.fb-end-load", u_load, FB + hw::mem::FB_BYTES - 4, 5),
+    ("u.deny.gdma-load", u_load, 0x5008_1000, 5),
+    ("u.deny.dsi-load", u_load, 0x500A_0000, 5),
+    ("u.deny.dsibrg-load", u_load, 0x5010_5000, 5),
+    ("u.deny.dsibrg-store", u_store, 0x5010_5000, 7),
+    ("u.deny.csibrg-load", u_load, 0x5010_4000, 5),
+];
+
 fn deny(t: &mut Tally, utext: usize, udata: usize, sp: usize) {
     let cases: [Case; 10] = [
         ("u.deny.text-store", u_store, utext + 0x800, 7),
@@ -215,6 +231,7 @@ fn deny(t: &mut Tally, utext: usize, udata: usize, sp: usize) {
         ("u.deny.tcm-store", u_store, 0x3010_0000, 7),
     ];
     run_cases(t, sp, &cases);
+    run_cases(t, sp, &DISPLAY);
 }
 
 /// Core-local rows: LAST in the bench order, because a hang here must not hide the rows before them. Every U view

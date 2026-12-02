@@ -45,11 +45,15 @@ pub fn wfi() {
     unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
 }
 
-/// The AXI ICM "CPU address hole" record (icm_sys_reg.h, DR_REG_AXI_ICM_BASE): the P4's only bus-fault record that
-/// latches a CPU access to an unmapped address (#608 run 9). A PMP or APM fault leaves it alone.
+/// The AXI ICM address-hole records (icm_sys_reg.h, DR_REG_AXI_ICM_BASE). The CPU record is the P4's only bus-fault
+/// record that latches a CPU access to an unmapped address (#608 run 9); a PMP or APM fault leaves it alone. The SYS
+/// record (#684) latches a bus MASTER's (DMA engine's) access to an address it may not reach, with the master's id: the
+/// detector for a scan-out DMA that reads outside what it can reach (a CPU fault record never sees a DMA master).
 #[derive(Clone, Copy, Debug)]
 pub struct IcmRecord {
     pub int_raw: u32,
+    pub sys_hole_addr: u32,
+    pub sys_hole_info: u32,
     pub cpu_hole_addr: u32,
     pub cpu_hole_info: u32,
 }
@@ -57,6 +61,14 @@ const ICM: usize = 0x500A_4000;
 pub fn icm_record() -> IcmRecord {
     // SAFETY: AXI ICM status registers, reads without side effects.
     unsafe {
-        IcmRecord { int_raw: read32(ICM + 0x0C), cpu_hole_addr: read32(ICM + 0x40), cpu_hole_info: read32(ICM + 0x44) }
+        IcmRecord {
+            int_raw: read32(ICM + 0x0C),
+            sys_hole_addr: read32(ICM + 0x38),
+            sys_hole_info: read32(ICM + 0x3C),
+            cpu_hole_addr: read32(ICM + 0x40),
+            cpu_hole_info: read32(ICM + 0x44),
+        }
     }
 }
+
+pub use crate::icm::{hole_info, icm_master, HoleInfo, ICM_CPU_HOLE, ICM_SYS_HOLE};
