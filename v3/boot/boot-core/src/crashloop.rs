@@ -28,8 +28,8 @@
 //! that one only later, in its `ready`), or the normal choice's unconfirmed jumps in LP_STORE13 if that is more: a
 //! kernel that dies before `ready` every boot records nothing, and only the jumps move.
 use crate::bootinfo;
-use crate::bootstate::Reason;
-use crate::select::{Backstop, Candidate, Choice, Eff, Mode};
+use crate::bootstate::{Reason, Record};
+use crate::select::{self, Backstop, Candidate, Choice, Eff, Mode, Order};
 
 pub const SAFE_AT: u32 = 3;
 pub const OTHER_AT: u32 = 6;
@@ -111,33 +111,99 @@ pub struct Plan {
     pub flag: u8,
 }
 
-/// `n` = the normal choice (`select::choose` over `select::order`: verified, so it is the slot that really boots and
-/// the reference for "the other slot"); `stored` = `stored_count` of LP_STORE12/14; `rwdt` = this boot follows an
-/// RWDT reset. The stage and the host model (tests/crash_loop.rs) both go through this and `resolve`.
-pub fn plan(n: Choice, eff: [Eff; 2], preferred: u8, attempts: u32, back: Backstop, stored: u32, rwdt: bool) -> Plan {
+/// What the stage read before it chose: the inputs `select` and the host model (tests/crash_loop.rs) both hand to
+/// `normal` and `finish`, so the two compose the same way (review-681 L3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub eff: [Eff; 2],
+    /// Which slots have a partition: a missing one is never a candidate, not even "the other slot" (review-681 L2).
+    pub present: [bool; 2],
+    pub preferred: u8,
+    /// The current trial's attempts (`select::attempts_used`).
+    pub attempts: u32,
+    /// LP_STORE13 as read, and the record seq it is bound to (the next value comes from `select::backstop_next`).
+    pub store: u32,
+    pub seq: u32,
+    pub back: Backstop,
+    /// `stored_count` of LP_STORE12/14.
+    pub stored: u32,
+    /// This boot follows an RWDT reset (core 0's reset reason is in `RWDT_RESETS`).
+    pub rwdt: bool,
+}
+
+impl Seen {
+    /// `rec` = the bootstate record, `store` = LP_STORE13, `crash` = [LP_STORE12, LP_STORE14], `reset_reason` = core
+    /// 0's raw ROM reset reason.
+    pub fn read(
+        eff: [Eff; 2],
+        present: [bool; 2],
+        rec: Option<&Record>,
+        store: u32,
+        crash: [u32; 2],
+        reset_reason: u32,
+    ) -> Seen {
+        let seq = rec.map_or(0, |r| r.seq);
+        let (preferred, attempts) = rec.map_or((0, 0), |r| (r.preferred, select::attempts_used(r, store)));
+        Seen {
+            eff,
+            present,
+            preferred,
+            attempts,
+            store,
+            seq,
+            back: Backstop::decode(store, seq),
+            stored: stored_count(crash),
+            rwdt: RWDT_RESETS.contains(&reset_reason),
+        }
+    }
+
+    /// The normal order (`select::order`) without the slots that have no partition (review-615b L1: no candidate, no
+    /// skip report).
+    pub fn normal(&self) -> Order {
+        let mut o = select::order(self.eff, self.preferred, self.attempts, self.back.looping());
+        for s in 0..2u8 {
+            if !self.present[s as usize] {
+                o = o.without(s);
+            }
+        }
+        o
+    }
+}
+
+/// The policy for the normal choice `n` (`select::choose` over `Seen::normal`: verified, so it is the slot that
+/// really boots and the reference for "the other slot").
+pub fn plan(n: Choice, s: &Seen) -> Plan {
     let slot = n.slot as usize & 1;
-    let bounded = n.mode.trial && n.slot == preferred & 1;
+    let back = s.back;
+    let bounded = n.mode.trial && n.slot == s.preferred & 1;
     // all unconfirmed jumps to that slot: a trial's are counted apart (Backstop::trial)
     let jumps = back.jumps[slot] + if n.mode.trial { back.trial } else { 0 };
-    let fresh = (bounded && attempts == 0 && back.trial == 0)
-        || (!n.mode.trial && matches!(n.skipped, Some((_, Reason::Attempts))) && back.jumps[slot] == 0);
-    let crashes = Crashes { stored, rwdt, jumps, fresh };
+    // A new run: a bounded trial's first jump, or the first fallback jump after a trial ran out of attempts. That
+    // trial never confirmed, so LP_STORE13 still holds its jumps then (back.trial > 0); after any confirm or a
+    // power-on it does not, so a stale Attempts skip (its BAD write failed) cannot clear the count every boot
+    // (review-681 L1).
+    let fresh = (bounded && s.attempts == 0 && back.trial == 0)
+        || (!n.mode.trial
+            && matches!(n.skipped, Some((_, Reason::Attempts)))
+            && back.jumps[slot] == 0
+            && back.trial > 0);
+    let crashes = Crashes { stored: s.stored, rwdt: s.rwdt, jumps, fresh };
     let count = crashes.count();
     let lv = level(count);
     let flag = if lv != Level::Normal && !bounded { bootinfo::FLAG_CRASH } else { 0 };
-    let after = if lv == Level::Normal || bounded { After::Keep(n) } else { crash(n, eff, count, back.looping()) };
+    let after = if lv == Level::Normal || bounded { After::Keep(n) } else { crash(n, s, count) };
     Plan { after, crashes, count, flag }
 }
 
-/// Past `SAFE_AT`: the normal choice SAFE, or the other slot first (`looping` = `Backstop::looping`: a slot that keeps
-/// dying before its confirm is not tried).
-fn crash(n: Choice, eff: [Eff; 2], count: u32, looping: [bool; 2]) -> After {
+/// Past `SAFE_AT`: the normal choice SAFE, or the other slot first. Never a slot without a partition, and never one
+/// that keeps dying before its confirm (`Backstop::looping`).
+fn crash(n: Choice, s: &Seen, count: u32) -> After {
     let fallback = Choice { mode: Mode { trial: false, safe: true, ..n.mode }, ..n };
     let other = n.slot ^ 1;
-    let o = eff[other as usize];
+    let o = s.eff[other as usize];
     let mode = |safe| Mode { trial: false, safe, unknown: o == Eff::Unknown };
     match level(count) {
-        _ if looping[other as usize] => After::Keep(fallback),
+        _ if !s.present[other as usize] || s.back.looping()[other as usize] => After::Keep(fallback),
         Level::Other if matches!(o, Eff::Good | Eff::Unknown) => {
             After::Try { other: Candidate { slot: other, mode: mode(false) }, fallback }
         }
@@ -163,6 +229,32 @@ pub fn resolve(after: After, verify: &mut dyn FnMut(u8) -> Result<(), Reason>) -
     }
 }
 
+/// Everything the stage decides after the normal choice: the boot, its BootInfo flags, the LP_STORE13 value to write
+/// before the jump, and whether to clear LP_STORE12/14 first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finished {
+    pub choice: Choice,
+    pub plan: Plan,
+    pub flags: u8,
+    pub backstop: u32,
+    pub clear_crash: bool,
+}
+
+/// The composition after `select::choose` (review-681 L3: `boot::select` and the host model both call this): the
+/// crash policy, its resolution, the flags and the backstop.
+pub fn finish(n: Choice, s: &Seen, verify: &mut dyn FnMut(u8) -> Result<(), Reason>) -> Result<Finished, Reason> {
+    let plan = plan(n, s);
+    let choice = resolve(plan.after, verify)?;
+    let m = choice.mode;
+    let flags = (m.trial as u8 * bootinfo::FLAG_TRIAL)
+        | ((choice.slot != s.preferred) as u8 * bootinfo::FLAG_FALLBACK)
+        | (m.safe as u8 * bootinfo::FLAG_SAFE)
+        | (m.unknown as u8 * bootinfo::FLAG_UNKNOWN)
+        | plan.flag;
+    let backstop = select::backstop_next(s.store, s.seq, choice.slot, m.trial);
+    Ok(Finished { choice, plan, flags, backstop, clear_crash: plan.crashes.fresh })
+}
+
 /// The download-mode hint is due: the policy is past SAFE and the boot is SAFE (it had no better slot to go to).
 pub fn hint(count: u32, safe: bool) -> bool {
     level(count) >= Level::Other && safe
@@ -171,17 +263,26 @@ pub fn hint(count: u32, safe: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::select::{choose, order};
+    use crate::select::{self, choose, order};
 
     const EFFS: [Eff; 5] = [Eff::Unknown, Eff::Empty, Eff::Trial, Eff::Good, Eff::Bad];
 
+    fn seen(eff: [Eff; 2], p: u8, a: u32, back: Backstop, stored: u32) -> Seen {
+        let store = back.encode(0);
+        Seen { eff, present: [true; 2], preferred: p, attempts: a, store, seq: 0, back, stored, rwdt: false }
+    }
+
+    fn pick_s(s: &Seen, ok: [bool; 2]) -> Option<(Choice, Plan)> {
+        let mut v = |x: u8| if ok[x as usize] { Ok(()) } else { Err(Reason::Sha) };
+        let n = choose(&s.normal(), &mut v).ok()?;
+        let f = finish(n, s, &mut v).expect("the fallback verified before");
+        Some((f.choice, f.plan))
+    }
+
     fn pick_l(eff: [Eff; 2], p: u8, a: u32, count: u32, ok: [bool; 2], lp: [bool; 2]) -> Option<(Choice, Plan)> {
-        let mut v = |s: u8| if ok[s as usize] { Ok(()) } else { Err(Reason::Sha) };
-        let n = choose(&order(eff, p, a, [false; 2]), &mut v).ok()?;
-        let back = Backstop { trial: 0, jumps: lp.map(|l| if l { 3 } else { 0 }) };
         // the count as stored, with the jumps folded in by `plan` (looping slots add 3)
-        let plan = plan(n, eff, p, a, back, count, false);
-        Some((resolve(plan.after, &mut v).expect("the fallback verified before"), plan))
+        let back = Backstop { trial: 0, jumps: lp.map(|l| if l { 3 } else { 0 }) };
+        pick_s(&seen(eff, p, a, back, count), ok)
     }
 
     fn pick(eff: [Eff; 2], p: u8, a: u32, count: u32, ok: [bool; 2]) -> Option<Choice> {
@@ -295,22 +396,59 @@ mod tests {
         let ok = |_| Ok(());
         let n = |eff, p, a| choose(&order(eff, p, a, [false; 2]), &mut { ok }).unwrap();
         let back = Backstop::default();
-        let fresh = |c: Choice, a, back| plan(c, [Eff::Good, Eff::Trial], 1, a, back, 5, false).crashes.fresh;
+        let t = [Eff::Good, Eff::Trial];
+        let fresh = |c: Choice, a, back| plan(c, &seen(t, 1, a, back, 5)).crashes.fresh;
         // a trial's first jump, not its second
-        assert!(fresh(n([Eff::Good, Eff::Trial], 1, 0), 0, back));
-        assert!(!fresh(n([Eff::Good, Eff::Trial], 1, 1), 1, Backstop { trial: 1, jumps: [0; 2] }));
-        // the first jump to the GOOD slot after the trial ran out, and not the ones after it
-        let out = n([Eff::Good, Eff::Trial], 1, 3);
-        assert!(fresh(out, 3, back));
+        assert!(fresh(n(t, 1, 0), 0, back));
+        assert!(!fresh(n(t, 1, 1), 1, Backstop { trial: 1, jumps: [0; 2] }));
+        // the first jump to the GOOD slot after the trial ran out (its jumps still in LP_STORE13), not the ones after
+        let out = n(t, 1, 3);
+        assert!(fresh(out, 3, Backstop { trial: 3, jumps: [0, 0] }));
         assert!(!fresh(out, 3, Backstop { trial: 3, jumps: [1, 0] }));
-        assert!(!plan(n([Eff::Good, Eff::Good], 0, 0), [Eff::Good; 2], 0, 0, back, 5, false).crashes.fresh);
+        // review-681 L1: the trial still recorded TRIAL (its BAD write failed) after a confirm cleared LP_STORE13
+        // (BACKSTOP_CONFIRMED decodes as no jumps at all): no new run, the count stands
+        let confirmed = Backstop::decode(select::BACKSTOP_CONFIRMED, 0);
+        assert!(!fresh(out, 3, confirmed));
+        assert_eq!(plan(out, &seen(t, 1, 3, confirmed, 5)).count, 5);
+        assert!(!plan(n([Eff::Good, Eff::Good], 0, 0), &seen([Eff::Good; 2], 0, 0, back, 5)).crashes.fresh);
         // an unbounded trial (rule 3) starts nothing
-        let t = n([Eff::Trial, Eff::Bad], 1, 0);
-        assert!(!plan(t, [Eff::Trial, Eff::Bad], 1, 0, back, 5, false).crashes.fresh);
+        let u = n([Eff::Trial, Eff::Bad], 1, 0);
+        assert!(!plan(u, &seen([Eff::Trial, Eff::Bad], 1, 0, back, 5)).crashes.fresh);
         let c = Crashes { stored: 5, rwdt: true, jumps: 2, fresh: false };
         assert_eq!(c.count(), 6);
         assert_eq!(Crashes { jumps: 9, ..c }.count(), 9, "unrecorded early deaths count through the jumps");
         assert_eq!(Crashes { fresh: true, ..c }.count(), 0);
+    }
+
+    #[test]
+    fn a_slot_without_a_partition_is_never_the_other_slot() {
+        // review-681 L2: no ota_1 partition (its state UNKNOWN for want of bootstate): 6..=8 and 9.. stay on the
+        // normal choice SAFE and never try slot 1
+        let u = [Eff::Unknown; 2];
+        for c in 0..=16 {
+            let s = Seen { present: [true, false], ..seen(u, 0, 0, Backstop::default(), c) };
+            let mut tried = std::vec::Vec::new();
+            let mut v = |x: u8| {
+                tried.push(x);
+                Ok(())
+            };
+            let n = choose(&s.normal(), &mut v).unwrap();
+            let f = finish(n, &s, &mut v).unwrap();
+            assert_eq!((f.choice.slot, f.choice.mode.safe, f.choice.skipped), (0, c >= SAFE_AT, None), "{c}");
+            assert!(!tried.contains(&1), "{c}: tried the missing slot");
+        }
+    }
+
+    #[test]
+    fn finish_sets_the_flags_and_the_backstop() {
+        let g = [Eff::Good, Eff::Good];
+        let s = Seen { seq: 7, store: 0, ..seen(g, 0, 0, Backstop::default(), 6) };
+        let mut v = |_| Ok(());
+        let f = finish(choose(&s.normal(), &mut v).unwrap(), &s, &mut v).unwrap();
+        assert_eq!(f.choice.slot, 1);
+        assert_eq!(f.flags, bootinfo::FLAG_FALLBACK | bootinfo::FLAG_CRASH);
+        assert_eq!(Backstop::decode(f.backstop, 7), Backstop { trial: 0, jumps: [0, 1] });
+        assert!(!f.clear_crash);
     }
 
     #[test]

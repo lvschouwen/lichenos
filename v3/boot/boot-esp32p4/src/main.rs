@@ -57,7 +57,8 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
         // The kernel's crash record: its count drives the crash-loop policy (#681).
         crash: hw::crash_read(),
         reset_reason: hw::reset_reasons()[0],
-        jedec: hw::jedec_id(),
+        // Three agreeing RDID reads or none (review-681 M1): a misread must not refuse the table.
+        jedec: boot_core::boot::jedec_agreed(&mut hw::jedec_id),
     };
     con.puts("backstop reg ");
     con.hex32(cfg.backstop);

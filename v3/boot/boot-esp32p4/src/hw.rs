@@ -206,7 +206,9 @@ pub fn download_reset(_off: RwdtOff) -> ! {
 // ---- flash: the JEDEC id (#662), one RDID (0x9F) user transaction on SPI1 ----
 // The ROM has no read-id call, so this is the platform driver's transaction (platform/esp32p4 flash.rs `xfer`, IDF's
 // spi_flash_hal_common_command), reduced: command and 24 MISO bits, single line, at the clock the ROM left (RDID
-// runs at full speed on the usual parts). Every register it changes is restored: the ROM's reads use SPI1 after it.
+// runs at full speed on the usual parts). USER is read-modify-write (review-681 M1): only the phase bits change, the
+// ROM's ck_out_edge and the rest stay. Every register changed is restored after a finished transaction: the ROM's
+// reads use SPI1 after it. The caller reads three times and trusts only agreeing ids (boot-core `jedec_agreed`).
 const SPI1: usize = 0x5008_D000; // DR_REG_FLASH_SPI1_BASE (spi1_mem_c_reg.h hw_ver1)
 const SPI1_CMD: usize = SPI1;
 const SPI1_CTRL: usize = SPI1 + 0x08;
@@ -218,17 +220,22 @@ const SPI1_MISC: usize = SPI1 + 0x34;
 const SPI1_CACHE_FCTRL: usize = SPI1 + 0x3C;
 const SPI1_W0: usize = SPI1 + 0x58;
 const CMD_USR: u32 = 1 << 18;
+const USER_MOSI: u32 = 1 << 27;
 const USER_MISO: u32 = 1 << 28;
+const USER_DUMMY: u32 = 1 << 29;
+const USER_ADDR: u32 = 1 << 30;
 const USER_COMMAND: u32 = 1 << 31;
 /// CTRL's dual, quad, octal and CRC phase bits, and CACHE_FCTRL's 4-byte address and multi-line bits (flash.rs).
 const CTRL_MULTI: u32 = 0x0190_6F70;
 const FCTRL_MULTI: u32 = (1 << 1) | (0x3F << 3);
 const OP_RDID: u32 = 0x9F;
 
-/// manufacturer << 16 | type << 8 | capacity, None when SPI1 is busy, CS0 is off or the transaction did not finish.
+/// One RDID: manufacturer << 16 | type << 8 | capacity, None when SPI1 is busy, CS0 is off or the transaction did not
+/// finish. After a timeout nothing is touched any more (the transaction may still be in flight; writing its registers
+/// or CMD could corrupt it): the registers stay as set here, and the next call finds USR busy and returns None.
 pub fn jedec_id() -> Option<u32> {
     // SAFETY: SPI1 registers only, while nothing else uses SPI1 (the stage is the only code running and the ROM read
-    // is not in progress); every register changed is put back before returning.
+    // is not in progress); every register changed is put back once the transaction finished.
     unsafe {
         if rd(SPI1_CMD) != 0 || rd(SPI1_MISC) & 1 != 0 {
             return None;
@@ -237,22 +244,24 @@ pub fn jedec_id() -> Option<u32> {
         let saved = regs.map(|r| rd(r));
         wr(SPI1_CTRL, saved[0] & !CTRL_MULTI);
         wr(SPI1_CACHE_FCTRL, saved[5] & !FCTRL_MULTI);
-        wr(SPI1_USER, USER_COMMAND | USER_MISO);
+        wr(SPI1_USER, saved[1] & !(USER_ADDR | USER_DUMMY | USER_MOSI) | USER_COMMAND | USER_MISO);
         wr(SPI1_USER1, 0);
         wr(SPI1_USER2, (7 << 28) | OP_RDID);
         wr(SPI1_MISO_DLEN, 23);
         core::arch::asm!("fence iorw, iorw", options(nostack));
         wr(SPI1_CMD, CMD_USR);
         let mut spins = 0u32;
-        while rd(SPI1_CMD) != 0 && spins < 200_000 {
+        while rd(SPI1_CMD) != 0 {
             spins += 1;
+            if spins >= 200_000 {
+                return None;
+            }
         }
-        let done = rd(SPI1_CMD) == 0;
         let w = rd(SPI1_W0);
         for (r, v) in regs.iter().zip(saved) {
             wr(*r, v);
         }
-        done.then_some((w & 0xFF) << 16 | (w & 0xFF00) | (w >> 16) & 0xFF)
+        Some((w & 0xFF) << 16 | (w & 0xFF00) | (w >> 16) & 0xFF)
     }
 }
 

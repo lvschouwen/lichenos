@@ -12,7 +12,7 @@ use crate::image::{self, ClaimError, ImageError, LoadError, VerifyOpts};
 use crate::layout;
 use crate::mem::{MemoryMap, SegClass};
 use crate::partition::{self, Entry, PartError, Table};
-use crate::select::{self, Backstop, Choice, Eff};
+use crate::select::{self, Choice, Eff};
 
 /// The chip- and layout-specific numbers (the C6 stage passes its own).
 #[derive(Debug, Clone, Copy)]
@@ -104,8 +104,9 @@ pub fn select<F: FlashRead, C: Console>(
         }
         con.put(b'\n');
     }
-    let seq = rec.map_or(0, |r| r.seq);
-    let back = Backstop::decode(cfg.backstop, seq);
+    let present = slots.map(|s| s.is_some());
+    let seen = crashloop::Seen::read(eff, present, rec.as_ref(), cfg.backstop, cfg.crash, cfg.reset_reason);
+    let back = seen.back;
     con.puts("backstop: trial ");
     con.dec(back.trial);
     con.puts(" jumps ");
@@ -113,18 +114,13 @@ pub fn select<F: FlashRead, C: Console>(
     con.put(b' ');
     con.dec(back.jumps[1]);
     con.put(b'\n');
-    let (preferred, attempts) = rec.map_or((0, 0), |r| (r.preferred, select::attempts_used(&r, cfg.backstop)));
-    let mut normal = select::order(eff, preferred, attempts, back.looping());
-    for (i, s) in slots.iter().enumerate() {
-        if s.is_none() {
-            normal = normal.without(i as u8); // review-615b L1: no partition, no candidate, no skip report
-        }
-    }
+    let normal = seen.normal();
     let opts = VerifyOpts { chip_id: cfg.chip_id, require_hash: true };
     let mut last: Option<(Plan, image::Verified)> = None;
     let mut verify = |s: u8| -> Result<(), Reason> {
         tick(); // the watchdog, between slots as well as per chunk
-        let Some(p) = slots[s as usize] else { return Err(Reason::None) }; // never: `without` dropped it
+                // never: `Seen::normal` drops a slot without a partition and `crashloop` never tries one (review-681 L2)
+        let Some(p) = slots[s as usize] else { return Err(Reason::None) };
         con.puts("step: load ");
         con.name(&p.name);
         con.put(b'\n');
@@ -150,23 +146,16 @@ pub fn select<F: FlashRead, C: Console>(
     };
     let n = select::choose(&normal, &mut verify).map_err(NoBoot::AllFailed)?;
     // The crash-loop policy on top of the normal choice (#681): it may stage the other slot, then the normal one again.
-    let rwdt = crashloop::RWDT_RESETS.contains(&cfg.reset_reason);
-    let crash = crashloop::plan(n, eff, preferred, attempts, back, crashloop::stored_count(cfg.crash), rwdt);
-    let choice = crashloop::resolve(crash.after, &mut verify).map_err(|e| {
+    let fin = crashloop::finish(n, &seen, &mut verify).map_err(|e| {
         let mut r = [None; 2];
         r[n.slot as usize & 1] = Some(e);
         NoBoot::AllFailed(r)
     })?;
-    print_crash(con, &cfg, &crash);
+    print_crash(con, &cfg, &fin.plan);
     let (plan, v) = last.ok_or(NoBoot::Staging)?;
+    let choice = fin.choice;
     let p = slots[choice.slot as usize].ok_or(NoBoot::NoSlots)?;
-    let m = choice.mode;
-    let flags = (m.trial as u8 * bootinfo::FLAG_TRIAL)
-        | ((choice.slot != preferred) as u8 * bootinfo::FLAG_FALLBACK)
-        | (m.safe as u8 * bootinfo::FLAG_SAFE)
-        | (m.unknown as u8 * bootinfo::FLAG_UNKNOWN)
-        | crash.flag;
-    if crashloop::hint(crash.count, m.safe) {
+    if crashloop::hint(fin.plan.count, choice.mode.safe) {
         con.line("LBOOT: crash loop, booting SAFE. Recover over USB: hold BOOT and press RESET for ROM download mode");
     }
     let (skipped_slot, skip_reason) = choice.skipped.map_or((bootinfo::SKIPPED_NONE, 0), |(s, r)| (s, r as u8));
@@ -174,8 +163,8 @@ pub fn select<F: FlashRead, C: Console>(
     let skipped_sha8 = choice.skipped.and_then(|(s, _)| claims[s as usize & 1].ok()).map_or([0; 8], sha8);
     let info = BootInfo {
         slot: choice.slot,
-        flags,
-        attempts: attempts.min(0xFF) as u8,
+        flags: fin.flags,
+        attempts: seen.attempts.min(0xFF) as u8,
         skipped_slot,
         skip_reason,
         partition_offset: p.offset,
@@ -183,13 +172,12 @@ pub fn select<F: FlashRead, C: Console>(
         image_len: v.image_len,
         entry: v.entry,
         sha256: v.sha256,
-        bootstate_seq: seq,
+        bootstate_seq: seen.seq,
         layout_id,
         skipped_sha8,
         ..BootInfo::default()
     };
-    let backstop = select::backstop_next(cfg.backstop, seq, choice.slot, m.trial);
-    Ok(Chosen { choice, plan, info, backstop, clear_crash: crash.crashes.fresh })
+    Ok(Chosen { choice, plan, info, backstop: fin.backstop, clear_crash: fin.clear_crash })
 }
 
 /// The crash line (#681): what the store and the reset reason said, and the count the policy used.
@@ -215,6 +203,23 @@ pub fn jedec_capacity(id: u32) -> Option<u32> {
         return None;
     }
     Some(1 << code)
+}
+
+/// RDID reads before the id counts (review-681 M1).
+pub const JEDEC_READS: usize = 3;
+
+/// The JEDEC id from `JEDEC_READS` reads of `read` (one RDID transaction each, None when it did not finish), None
+/// unless every read finished, all agree and `jedec_capacity` accepts the id. One noisy read must never refuse the
+/// table: a refusal sends the badge to download mode, so anything doubtful boots without the capacity check. Stops at
+/// the first unfinished read (a transaction may still be in flight; no second one is started).
+pub fn jedec_agreed(read: &mut dyn FnMut() -> Option<u32>) -> Option<u32> {
+    let first = read()?;
+    for _ in 1..JEDEC_READS {
+        if read()? != first {
+            return None;
+        }
+    }
+    jedec_capacity(first).map(|_| first)
 }
 
 /// #662: refuse a table whose last partition ends past the chip (its partitions would alias onto lower ones).
@@ -452,6 +457,7 @@ mod tests {
     use crate::bootstate::{SlotRecord, State};
     use crate::handoff::tests::{LAYOUT, MAP, STAGING};
     use crate::partition::tests::{entry_bytes, table_bytes};
+    use crate::select::Backstop;
     use crate::testutil::{build_image, FlakyFlash, VecFlash};
     use std::string::String;
     use std::vec;
@@ -573,6 +579,28 @@ mod tests {
             assert!(r.is_ok() && t.contains("flash: jedec unknown"), "{id:x?} {t}");
         }
         assert_eq!((jedec_capacity(0xEF_4018), jedec_capacity(0xC8_4019)), (Some(16 << 20), Some(32 << 20)));
+    }
+
+    #[test]
+    fn the_jedec_id_counts_only_when_three_reads_agree() {
+        // review-681 M1: a single read whose low byte lands in the plausible range must not refuse the table
+        let reads = |seq: Vec<Option<u32>>| {
+            let mut it = seq.into_iter();
+            let mut n = 0;
+            let id = jedec_agreed(&mut || {
+                n += 1;
+                it.next().flatten()
+            });
+            (id, n)
+        };
+        let ok = Some(0xEF_4018);
+        assert_eq!(reads(vec![ok, ok, ok]), (ok, 3));
+        assert_eq!(reads(vec![ok, Some(0xEF_4017), ok]), (None, 2), "a mismatch");
+        assert_eq!(reads(vec![Some(0x12_3417), Some(0x55_0017), ok]), (None, 2));
+        assert_eq!(reads(vec![ok, None, ok]), (None, 2), "a timeout ends the reads");
+        assert_eq!(reads(vec![None, ok, ok]), (None, 1));
+        assert_eq!(reads(vec![Some(0xFF_FFFF); 3]), (None, 3), "agreeing but implausible");
+        assert_eq!(reads(vec![Some(0xEF_40FF); 3]), (None, 3));
     }
 
     fn rec(pref: u8, s: [(State, [u8; 8]); 2], attempts_bits: u32) -> Record {
@@ -714,6 +742,14 @@ mod tests {
         let mut f = VecFlash::sparse(0x30_0000, &[(0x8000, &t), (0x1_0000, &a)]);
         let c = run(&mut f, 0).0.unwrap();
         assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (0, bootinfo::SKIPPED_NONE, 0));
+        // review-681 L2: the crash rows that try the other slot never try a missing one, nor report it skipped
+        for n in [6, 9] {
+            let (c, t) = run_cfg(&mut f, BootConfig { crash: crash_words(n), ..CFG });
+            let c = c.unwrap();
+            assert_eq!((c.info.slot, c.info.skipped_slot), (0, bootinfo::SKIPPED_NONE), "{n} {t}");
+            assert_eq!(c.info.flags & bootinfo::FLAG_SAFE, bootinfo::FLAG_SAFE, "{n}");
+            assert_eq!(t.matches("step: load ").count(), 1, "{n}: loaded once {t}");
+        }
         let bad = build_image(0x4200_0020, &[(0x4200_0020, vec![1u8; 64])], true);
         let mut f = VecFlash::sparse(0x30_0000, &[(0x8000, &t), (0x1_0000, &bad)]);
         assert_eq!(run(&mut f, 0).0.err(), Some(NoBoot::AllFailed([Some(Reason::Segment), None])));

@@ -5,8 +5,8 @@
 //! starting counts runs until a boot reaches stable or the run is long enough to be a loop.
 use boot_core::bootinfo::{FLAG_CRASH, FLAG_SAFE, FLAG_TRIAL};
 use boot_core::bootstate::{Reason, Record, SlotRecord, State};
-use boot_core::crashloop::{self, plan, stored_count};
-use boot_core::select::{self, attempts_used, backstop_next, choose, effective, order, Backstop, BACKSTOP_CONFIRMED};
+use boot_core::crashloop::{self, stored_count, Seen};
+use boot_core::select::{self, choose, effective, BACKSTOP_CONFIRMED};
 use lichen_kcore::crash::{self as kc, Action, BootFacts, Kind};
 
 /// What an image does once booted.
@@ -64,24 +64,20 @@ fn rewrite(rec: &mut Option<Record>, f: impl FnOnce(&mut Record)) {
     *rec = Some(r);
 }
 
-/// One stage pass: what it boots, and the registers it leaves.
+/// One stage pass: what it boots, and the registers it leaves. The composition is boot-core's own (`Seen::read`,
+/// `Seen::normal`, `choose`, `finish`: the calls `boot::select` makes, review-681 L3); only the flash is modelled.
 fn stage(b: &mut Badge) -> Boot {
     let eff = [0, 1].map(|i| effective(b.rec.as_ref(), i, Some(sha8(i))));
-    let seq = b.rec.map_or(0, |r| r.seq);
-    let back = Backstop::decode(b.lp13, seq);
-    let (preferred, attempts) = b.rec.map_or((0, 0), |r| (r.preferred, attempts_used(&r, b.lp13)));
-    let normal = order(eff, preferred, attempts, back.looping());
-    let rwdt = crashloop::RWDT_RESETS.contains(&b.reset_reason);
+    let seen = Seen::read(eff, [true; 2], b.rec.as_ref(), b.lp13, b.crash, b.reset_reason);
     let valid = b.valid;
     let mut verify = |s: u8| if valid[s as usize] { Ok(()) } else { Err(Reason::Sha) };
-    let n = choose(&normal, &mut verify).expect("a slot verifies: something boots");
-    let p = plan(n, eff, preferred, attempts, back, stored_count(b.crash), rwdt);
-    let c = crashloop::resolve(p.after, &mut verify).expect("the fallback verified before");
-    if p.crashes.fresh {
+    let n = choose(&seen.normal(), &mut verify).expect("a slot verifies: something boots");
+    let f = crashloop::finish(n, &seen, &mut verify).expect("the fallback verified before");
+    if f.clear_crash {
         b.crash = [0, 0];
     }
-    b.lp13 = backstop_next(b.lp13, seq, c.slot, c.mode.trial);
-    let flags = (c.mode.trial as u8 * FLAG_TRIAL) | (c.mode.safe as u8 * FLAG_SAFE) | p.flag;
+    b.lp13 = f.backstop;
+    let c = f.choice;
     // the kernel's on_boot: the trial bit, then BAD for a skip whose reason marks BAD
     if c.mode.trial {
         if let Some(r) = b.rec.as_mut() {
@@ -96,7 +92,7 @@ fn stage(b: &mut Badge) -> Boot {
             });
         }
     }
-    Boot { slot: c.slot, flags, count: p.count }
+    Boot { slot: c.slot, flags: f.flags, count: f.plan.count }
 }
 
 /// One kernel run on a stage boot. Returns true when it reached stable.
