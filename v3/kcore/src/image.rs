@@ -288,25 +288,26 @@ mod tests {
         fn the_kernel_psram_is_refused_with_an_empty_kernel_list() {
             let wide = (0, HOLE_START);
             let s = |text: usize| Slot { text: CACHED_BASE + text, data: A.data, len: LEN };
-            assert_eq!(psram_place(&s(KERNEL_PSRAM.0), wide, DATA_ARENA, &[]), Err(PlaceError::Kernel));
+            // Inside it, `u_region_ok` already refuses the U range (#684), so the text is not even a U address.
+            assert_eq!(psram_place(&s(KERNEL_PSRAM.0), wide, DATA_ARENA, &[]), Err(PlaceError::Text));
             assert_eq!(
                 psram_place(&s(KERNEL_PSRAM.0 - LEN), wide, DATA_ARENA, &[]),
                 Err(PlaceError::Kernel),
                 "touching"
             );
-            assert_eq!(psram_place(&s(HOLE_START - LEN), wide, DATA_ARENA, &[]), Err(PlaceError::Kernel), "its top");
+            assert_eq!(psram_place(&s(HOLE_START - LEN), wide, DATA_ARENA, &[]), Err(PlaceError::Text), "its top");
             // Data too: a data arena that covers the kernel's range still never places data in it or touching it.
             let wide_data = (KERNEL_PSRAM.0 - 0x10_0000, HOLE_START - (KERNEL_PSRAM.0 - 0x10_0000));
             let d = |data: usize| Slot { text: A.text, data: CACHED_BASE + data, len: LEN };
             assert_eq!(
                 psram_place(&d(KERNEL_PSRAM.0), EXEC_ARENA, wide_data, &[]),
-                Err(PlaceError::Kernel),
+                Err(PlaceError::Data),
                 "data in it"
             );
             let touching = psram_place(&d(KERNEL_PSRAM.0 - LEN), EXEC_ARENA, wide_data, &[]);
             assert_eq!(touching, Err(PlaceError::Kernel), "data touching it");
             let top = psram_place(&d(HOLE_START - LEN), EXEC_ARENA, wide_data, &[]);
-            assert_eq!(top, Err(PlaceError::Kernel), "data at its top");
+            assert_eq!(top, Err(PlaceError::Data), "data at its top");
             // A guard below it is no longer the kernel's, but it is outside the exec link window.
             let below = psram_place(&s(KERNEL_PSRAM.0 - 2 * LEN), wide, DATA_ARENA, &[]);
             assert_eq!(below, Err(PlaceError::Window));

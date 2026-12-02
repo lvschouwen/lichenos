@@ -104,6 +104,8 @@ fn check_invariants(ar: &Arenas, a: &Palloc, quota: &[usize; OWNERS]) {
         assert!(b.len.is_power_of_two() && b.len >= PAGE && b.off % b.len == 0, "{b:x?} not NAPOT-shaped");
         assert!(b.off >= base && b.off + b.len <= base + size, "{b:x?} outside its arena");
         assert!(!overlaps(b.off, b.len, HOLE_START, HOLE_END - HOLE_START));
+        assert!(!overlaps(b.off, b.len, KERNEL_PSRAM.0, KERNEL_PSRAM.1), "{b:x?} in kernel PSRAM");
+        assert!(!overlaps(b.off, b.len, DISPLAY_FB.0, DISPLAY_FB.1), "{b:x?} on the framebuffer");
         let r = u_region(b);
         assert!(u_region_ok(&r), "{r:x?}");
         assert_eq!(r.perm, if b.kind == Kind::Exec { R | X } else { R | W });
@@ -326,8 +328,9 @@ proptest! {
         prop_assert!(!u_region_ok(&unc));
         let cached = Region { base: (CACHED_BASE as u64 + base) as u32, end: CACHED_BASE as u64 + base + len, perm };
         let in_hole = base < HOLE_END as u64 && (HOLE_START as u64) < base + len;
+        let in_kernel = base < (KERNEL_PSRAM.0 + KERNEL_PSRAM.1) as u64 && (KERNEL_PSRAM.0 as u64) < base + len;
         let past = base + len > PSRAM_BYTES as u64;
-        prop_assert_eq!(u_region_ok(&cached), !in_hole && !past && perm & (W | X) != (W | X));
+        prop_assert_eq!(u_region_ok(&cached), !in_hole && !in_kernel && !past && perm & (W | X) != (W | X));
     }
 }
 
@@ -336,14 +339,17 @@ fn configure_refuses_bad_arenas() {
     let mut a = Palloc::EMPTY;
     assert_eq!(a.alloc(0, Kind::Data, PAGE, &mut Mem::new()), Err(Error::NotReady));
     for (e, d) in [
-        ((HOLE_START - PAGE, 2 * PAGE), DATA),    // exec runs into the hole
-        (EXEC, (HOLE_END - PAGE, PAGE)),          // data inside the hole
-        (EXEC, (EXEC.0 + EXEC.1, PAGE)),          // touching: no guard between
-        (EXEC, (EXEC.0 - GUARD, GUARD)),          // touching from below
-        ((EXEC.0 + 1, PAGE), DATA),               // unaligned
-        (EXEC, (PSRAM_BYTES - PAGE, 2 * PAGE)),   // past the chip
-        (EXEC, (0x30_0000, 0)),                   // empty
-        ((usize::MAX & !(PAGE - 1), PAGE), DATA), // wraps
+        ((HOLE_START - PAGE, 2 * PAGE), DATA),                  // exec runs into the hole
+        (EXEC, (HOLE_END - PAGE, PAGE)),                        // data inside the hole
+        (EXEC, (EXEC.0 + EXEC.1, PAGE)),                        // touching: no guard between
+        (EXEC, (EXEC.0 - GUARD, GUARD)),                        // touching from below
+        ((EXEC.0 + 1, PAGE), DATA),                             // unaligned
+        (EXEC, (PSRAM_BYTES - PAGE, 2 * PAGE)),                 // past the chip
+        (EXEC, (0x30_0000, 0)),                                 // empty
+        ((usize::MAX & !(PAGE - 1), PAGE), DATA),               // wraps
+        ((0, KERNEL_PSRAM.0 + PAGE), DATA),                     // exec runs into kernel PSRAM (#684)
+        (EXEC, (DISPLAY_FB.0, PAGE)),                           // data on the framebuffer
+        (EXEC, (KERNEL_PSRAM.0 + KERNEL_PSRAM.1 - PAGE, PAGE)), // data in kernel PSRAM's top page
     ] {
         assert_eq!(a.configure(e, d), Err(Error::BadArena), "{e:x?} {d:x?}");
     }
@@ -702,3 +708,32 @@ fn the_last_owner_is_placed_viewed_acknowledged_and_reaped() {
 }
 
 mod fence_model;
+
+/// #684: no U region can name kernel PSRAM, so none can name the framebuffer, in either alias; the P4 arenas still
+/// configure (the exec arena ends exactly where kernel PSRAM starts).
+#[test]
+fn kernel_psram_and_the_framebuffer_are_never_a_u_region() {
+    for (off, len) in [KERNEL_PSRAM, DISPLAY_FB, (DISPLAY_FB.0, PAGE), (KERNEL_PSRAM.0 + KERNEL_PSRAM.1 - PAGE, PAGE)] {
+        for perm in [R, R | W, R | X] {
+            let c = Region { base: (CACHED_BASE + off) as u32, end: (CACHED_BASE + off + len) as u64, perm };
+            assert!(!u_region_ok(&c), "{c:x?}");
+            let u = Region { base: (UNCACHED_BASE + off) as u32, end: (UNCACHED_BASE + off + len) as u64, perm };
+            assert!(!u_region_ok(&u), "{u:x?}");
+        }
+    }
+    // A NAPOT region straddling the exec arena's top into kernel PSRAM.
+    let s = Region {
+        base: (CACHED_BASE + KERNEL_PSRAM.0 - PAGE) as u32,
+        end: (CACHED_BASE + KERNEL_PSRAM.0 + PAGE) as u64,
+        perm: R,
+    };
+    assert!(!u_region_ok(&s));
+    let below = Region {
+        base: (CACHED_BASE + KERNEL_PSRAM.0 - PAGE) as u32,
+        end: (CACHED_BASE + KERNEL_PSRAM.0) as u64,
+        perm: R | X,
+    };
+    assert!(u_region_ok(&below), "the exec arena's top page stays grantable");
+    let mut a = Palloc::EMPTY;
+    assert_eq!(a.configure(EXEC_ARENA, DATA_ARENA), Ok(()));
+}

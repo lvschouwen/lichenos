@@ -38,6 +38,18 @@ pub const PSRAM_UNCACHED: usize = 0x8800_0000;
 /// The uncached alias of L2MEM: reads only (mailbox evidence), no PMA entry; U is kept out by PMP and APM.
 pub const L2MEM_UNCACHED: usize = 0x8FF0_0000;
 
+/// The display framebuffer (#684), physical PSRAM `(offset, bytes)`: 16 whole MMU pages in kernel PSRAM
+/// (0x40_0000..0x54_0000, kcore `palloc::KERNEL_PSRAM`), one page above its base. kcore `palloc::DISPLAY_FB` is the same
+/// (asserted in kernel/src/bringup_map.rs). 720x720 RGB565 fills `FB_BYTES` of it.
+pub const PSRAM_DISPLAY_FB: (usize, usize) = (0x41_0000, 0x10_0000);
+pub const FB_BYTES: usize = 720 * 720 * 2;
+/// Its cached-alias address: what the CPU draws through and what the scan-out DMA reads (the DMA bypasses the cache).
+pub const DISPLAY_FB_CACHED: usize = PSRAM_CACHED + PSRAM_DISPLAY_FB.0;
+const _: () =
+    assert!(PSRAM_DISPLAY_FB.1 >= FB_BYTES && PSRAM_DISPLAY_FB.0.is_multiple_of(crate::psram::map::PAGE_BYTES));
+const _: () = assert!(PSRAM_DISPLAY_FB.1.is_multiple_of(crate::psram::map::PAGE_BYTES));
+const _: () = assert!(PSRAM_DISPLAY_FB.0 + PSRAM_DISPLAY_FB.1 <= crate::psram::map::EXCLUDED_START);
+
 /// The L2MEM regions in address order, `(start, end, name)`; consecutive and covering `L2MEM_BASE..L2MEM_END`.
 pub const L2MEM_REGIONS: [(usize, usize, &str); 7] = [
     (L2MEM_BASE, HANDOFF_BASE, "free"),

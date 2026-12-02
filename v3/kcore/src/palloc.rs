@@ -55,6 +55,24 @@ pub const DATA_ARENA: (usize, usize) = (HOLE_END, PSRAM_BYTES - HOLE_END);
 /// is ever placed in or next to it (`image::psram_place` refuses it whatever arenas it is given).
 pub const KERNEL_PSRAM: (usize, usize) = (EXEC_ARENA.0 + EXEC_ARENA.1, HOLE_START - (EXEC_ARENA.0 + EXEC_ARENA.1));
 const _: () = assert!(KERNEL_PSRAM.0 == 0x40_0000 && KERNEL_PSRAM.0 + KERNEL_PSRAM.1 == 0x54_0000);
+/// The display framebuffer (#684): 720x720 RGB565, scanned out by the display DMA. Physical `(offset, bytes)`, 16 whole
+/// 64 KB MMU pages inside `KERNEL_PSRAM`, one page above its base so a kernel write that ran off the buffer's start
+/// lands in kernel PSRAM, never in the exec arena's top block. No arena, grant, view or link place ever covers it
+/// (`configure` and `u_region_ok` refuse `KERNEL_PSRAM`); only the kernel's display service names it, through the
+/// platform's `DisplayFb` capability (`docs/v3-memory-map.md`).
+pub const FB_WIDTH: usize = 720;
+pub const FB_HEIGHT: usize = 720;
+pub const FB_BYTES_PER_PIXEL: usize = 2;
+pub const FB_BYTES: usize = FB_WIDTH * FB_HEIGHT * FB_BYTES_PER_PIXEL;
+/// The MMU page (platform `map::PAGE_BYTES`): the region's alignment and its guard below.
+pub const FB_PAGE: usize = 0x1_0000;
+pub const DISPLAY_FB: (usize, usize) = (KERNEL_PSRAM.0 + FB_PAGE, 0x10_0000);
+const _: () = assert!(DISPLAY_FB.1 >= FB_BYTES, "the framebuffer does not fit its region");
+const _: () =
+    assert!(DISPLAY_FB.0.is_multiple_of(FB_PAGE) && DISPLAY_FB.1.is_multiple_of(FB_PAGE), "not whole MMU pages");
+const _: () = assert!(DISPLAY_FB.0 >= KERNEL_PSRAM.0 + FB_PAGE, "no guard page above the exec arena");
+const _: () = assert!(DISPLAY_FB.0 + DISPLAY_FB.1 <= KERNEL_PSRAM.0 + KERNEL_PSRAM.1, "outside kernel PSRAM");
+const _: () = assert!(DISPLAY_FB.0 + DISPLAY_FB.1 <= HOLE_START, "runs into the #620 hole");
 /// The link windows (#659, review-659-2b M2), physical `(offset, bytes)`: where app images are linked (`alloc_at`,
 /// `image::psram_place`). First-fit `alloc` never places a block in a window or within `GUARD` of one, so a heap or
 /// stack can never sit on an image's link address and the start order never decides whether an image can start.
@@ -103,7 +121,8 @@ pub struct Block {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// `configure`: an arena that is unaligned, empty, outside the chip, in the excluded range, or too close to the other.
+    /// `configure`: an arena that is unaligned, empty, outside the chip, in the excluded range or `KERNEL_PSRAM`, or too
+    /// close to the other.
     BadArena,
     /// Not configured yet.
     NotReady,
@@ -296,6 +315,7 @@ impl Palloc {
                 && l % PAGE == 0
                 && b.checked_add(l).is_some_and(|e| e <= PSRAM_BYTES)
                 && !overlaps(b, l, HOLE_START, HOLE_END - HOLE_START)
+                && !overlaps(b, l, KERNEL_PSRAM.0, KERNEL_PSRAM.1)
         };
         if !ok(exec) || !ok(data) || overlaps(exec.0, exec.1 + GUARD, data.0, data.1 + GUARD) {
             return Err(Error::BadArena);
@@ -532,17 +552,20 @@ pub fn u_region(b: &Block) -> Region {
     Region { base: base as u32, end: (base + b.len) as u64, perm: if b.kind == Kind::Exec { R | X } else { R | W } }
 }
 
-/// May a U view carry `r` as PSRAM memory? Only inside the cached alias, outside the excluded range, and W^X; a
-/// region touching the uncached alias never.
+/// May a U view carry `r` as PSRAM memory? Only inside the cached alias, outside the excluded range and the kernel's
+/// own PSRAM (`KERNEL_PSRAM`, the display framebuffer with it, #684), and W^X; a region touching the uncached alias
+/// never.
 pub fn u_region_ok(r: &Region) -> bool {
     let (b, e) = (r.base as u64, r.end);
     let cached = (CACHED_BASE as u64, (CACHED_BASE + PSRAM_BYTES) as u64);
     let hole = ((CACHED_BASE + HOLE_START) as u64, (CACHED_BASE + HOLE_END) as u64);
     let uncached = (UNCACHED_BASE as u64, (UNCACHED_BASE + PSRAM_BYTES) as u64);
+    let kernel = ((CACHED_BASE + KERNEL_PSRAM.0) as u64, (CACHED_BASE + KERNEL_PSRAM.0 + KERNEL_PSRAM.1) as u64);
     b < e
         && b >= cached.0
         && e <= cached.1
         && !(b < hole.1 && hole.0 < e)
+        && !(b < kernel.1 && kernel.0 < e)
         && !(b < uncached.1 && uncached.0 < e)
         && r.perm & (W | X) != (W | X)
 }
