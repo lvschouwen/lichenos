@@ -85,7 +85,7 @@ fn paint(fb: &ScanoutBuf) -> Result<(), &'static str> {
 }
 
 /// The pixels the read-back checks (lichen-gfx's, host-tested against its renderer).
-const PROBES: [(usize, usize, u16); 5] = lichen_gfx::FIRST_LIGHT_PROBES;
+const PROBES: [(usize, usize, u32); 6] = lichen_gfx::FIRST_LIGHT_PROBES;
 
 /// The uncached read-back: the slack marker and `PROBES`; true when all match.
 fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
@@ -95,9 +95,9 @@ fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
     let mark = rd(fb.region_len() as usize - 4);
     let mut got = [0u32; PROBES.len()];
     let mut ok = mark == FB_MARK;
-    for (i, (x, y, c)) in PROBES.iter().enumerate() {
+    for (i, (x, y, word)) in PROBES.iter().enumerate() {
         got[i] = rd((y * lichen_gfx::WIDTH as usize + x) * 2);
-        ok &= got[i] == *c as u32 | (*c as u32) << 16;
+        ok &= got[i] == *word;
     }
     (ok, mark, got)
 }
@@ -113,7 +113,7 @@ fn framebuffer() -> Option<video::Source> {
     kcheck!(
         "disp.fb",
         if ok { Pass } else { Fail },
-        "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000)",
+        "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000 ffff0000)",
         fb.addr(),
         fb.addr() as usize - hw::psram::map::CACHED_BASE,
         fb.len(),

@@ -213,12 +213,18 @@ fn rect_is_clipped_not_wrapped_at_the_right_edge() {
 fn first_light_holds_its_probes_and_both_patterns() {
     let mut b = vec![0u16; (WIDTH * HEIGHT) as usize];
     render_first_light(&mut b).unwrap();
-    for (x, y, c) in FIRST_LIGHT_PROBES {
+    for (x, y, word) in FIRST_LIGHT_PROBES {
         assert_eq!(x % 2, 0);
-        // both halves of the u32 at the probe: the pixel and its right neighbour
-        assert_eq!((at(&b, 720, x, y), at(&b, 720, x + 1, y)), (c, c), "probe {x},{y}");
+        // the little-endian u32 at the probe: pixel x low, pixel x + 1 high
+        assert_eq!((at(&b, 720, x, y), at(&b, 720, x + 1, y)), (word as u16, (word >> 16) as u16), "probe {x},{y}");
     }
-    // the orientation markers outside the band survive: red top-left, blue bottom-left
+    // at least one probe tells the two halves apart (review-684 L12): a halfword swap or a one-pixel shift fails it
+    assert!(FIRST_LIGHT_PROBES.iter().any(|p| p.2 as u16 != (p.2 >> 16) as u16));
+    let edge = FIRST_LIGHT_PROBES[5];
+    assert_ne!(at(&b, 720, edge.0 - 1, edge.1) as u32 | (at(&b, 720, edge.0, edge.1) as u32) << 16, edge.2); // shifted left
+    assert_ne!(at(&b, 720, edge.0 + 1, edge.1) as u32 | (at(&b, 720, edge.0 + 2, edge.1) as u32) << 16, edge.2); // right
+    assert_ne!(edge.2.rotate_left(16), edge.2); // swapped halves
+                                                // the orientation markers outside the band survive: red top-left, blue bottom-left
     assert_eq!(at(&b, 720, 20, 20), px(Rgb565::RED));
     assert_eq!(at(&b, 720, 20, 700), px(Rgb565::BLUE));
     // each bar colour shows in the band, left to right
