@@ -43,15 +43,20 @@ One per reviewer, appended as each finding is confirmed, never only at the end (
 
 - Ids: severity letter (C, H, M, L) plus the next number for that letter.
 - Status token (no spaces): `open`, `fixed:<sha>`, `verified:<sha>`, `wontfix:<reason-with-dashes>`, `deferred:#N`. The older `fixed <sha>` is read too.
-  `review.py resolve` stores `verified` and `fixed` as full SHAs (`review.py normalize` converts old records once). `deferred:#N` is the
-  reviewer's decision to move a finding to follow-up issue N; resolve checks that N is open (`gh issue view`). `fixed` is the implementer's
-  claim: it closes a finding for the verdict but never makes a commit count as reviewed (#679 M7).
+  `review.py resolve` stores `verified` as a full SHA that must resolve and descend from the record's range base, and `fixed` as a full SHA when
+  it resolves (a short one is kept otherwise; `fixed` never counts as coverage). `review.py normalize` converts old records once; it only
+  touches hex tokens, a branch name in a range is reported as unresolved, never frozen. `deferred:#N` is the reviewer's decision to move a
+  finding to follow-up issue N: N must be open (`gh issue view`), not the record's own issue and not the #642 epic, and never for a
+  critical or high finding (a deferred critical or high is read as open).
 - Other `## ` sections (for example "phase 2") are free text and survive rewrites.
-- A review is ok when the verdict is `ok-to-merge`, or `ok-after: ids` and every listed id is fixed, verified, wontfix or deferred.
-- `review.py extend <issue> --to <sha>` moves the range end (two-dot or three-dot, kept) once every finding is `verified` or `deferred`.
-- Coverage rule of the pre-push gate (#686): a code commit is covered when it lies in the `range:` of any ok record (whatever issue the
-  record or the commit names, because the reviewer read every commit in the range), or is named by a `verified:` finding, or has the
-  patch-id of such a commit. A pending or not-ok record of the commit's own issue still blocks it. Docs-only commits need nothing.
+- A review is ok when the verdict is `ok-to-merge`, or `ok-after: ids` and every listed id is fixed, verified, wontfix or deferred (a deferred critical or high does not count).
+- `review.py extend <issue> --to <sha>` moves the range end (two-dot or three-dot, a trailing note is kept) once every finding is `verified`, `deferred` or
+  `wontfix` (open and fixed still refuse). The new end must descend from the old one: a rebase that changed code gets a delta review with a fresh `--range`, there is no
+  override flag. It also refuses new commits that name an issue other than the record's own and the ones its `also:` line lists.
+- `also: #N #M` (header line, written by the reviewer with `review.py also <issue> #N ...`): the other issues whose commits the range holds and
+  the reviewer read. Coverage rule of the pre-push gate (#686): a code commit is covered by an ok record when it lies in the record's `range:`
+  (or is named by one of its `verified:` findings, or has the patch-id of such a commit) and every issue the commit names is the record's own
+  or listed in its `also:`. A pending or not-ok record of the commit's own issue still blocks it. Docs-only commits need nothing.
 - A review with verdict `pending` is resumed as a delta: `<range end>..<branch tip>` when the branch moved.
 
 ## Commits

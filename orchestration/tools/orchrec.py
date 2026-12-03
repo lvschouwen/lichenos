@@ -196,6 +196,11 @@ def parse_review(text):
             "verdict": vlines[0] if vlines else "pending"}
 
 
+def is_closed(f):
+    """A finding is closed when fixed, verified, wontfix or deferred; a deferred critical or high one stays open (#686)."""
+    return f["status"] in CLOSED and not (f["status"] == "deferred" and f["severity"] in ("critical", "high"))
+
+
 def verdict_ok(rev):
     """ok-to-merge, or ok-after whose listed findings are all closed."""
     v = rev["verdict"]
@@ -204,7 +209,7 @@ def verdict_ok(rev):
     if v.startswith("ok-after"):
         ids = [x.strip() for x in v.split(":", 1)[1].split(",") if x.strip()] if ":" in v else []
         by_id = {f["id"]: f for f in rev["findings"]}
-        return all(i in by_id and by_id[i]["status"] in CLOSED for i in ids)
+        return all(i in by_id and is_closed(by_id[i]) for i in ids)
     return False
 
 

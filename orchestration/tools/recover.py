@@ -242,7 +242,7 @@ def report_reviews(repo, orch, lane_res, out, actions):
     for name, r in rs:
         issue = r["meta"].get("issue", name.split("-", 1)[0])
         verdicts.setdefault(issue, []).append(o.verdict_ok(r))
-        op = [f for f in r["findings"] if f["status"] not in o.CLOSED]
+        op = [f for f in r["findings"] if not o.is_closed(f)]
         out.append("%s.md: verdict %s, %d findings (%d open)" % (name, r["verdict"], len(r["findings"]), len(op)))
         if r["verdict"].startswith("pending"):
             rem = r["coverage"]["remaining"] or "unknown"

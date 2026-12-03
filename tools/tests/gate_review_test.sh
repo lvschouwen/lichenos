@@ -35,7 +35,8 @@ review() { # review <issue> <name> <verdict> [finding-status]
   local f="$orch/reviews/$1-$2.md" rng="${RANGE:-}"
   [ -n "$rng" ] || { [ -f "$f" ] && rng=$(sed -n 's/^range: //p' "$f"); }
   [ -n "$rng" ] || rng="$(git -C "$r" rev-parse "$base")..$(git -C "$r" rev-parse HEAD)"
-  { printf 'issue: %s\nrange: %s\nreviewer: %s\nstarted: now\n## findings\n' "$1" "$rng" "$2"
+  { printf 'issue: %s\nrange: %s\n' "$1" "$rng"; [ -z "${ALSO:-}" ] || printf 'also: %s\n' "$ALSO"
+    printf 'reviewer: %s\nstarted: now\n## findings\n' "$2"
     printf -- '- [M1] severity=medium status=%s file=a:1 | d | scenario: s | fix: f\n' "${4:-open}"
     printf '## coverage\n- done: x\n- remaining: none\n## verdict\n%s\n' "$3"; } > "$orch/reviews/$1-$2.md"
 }
@@ -65,7 +66,8 @@ newrepo noissue; commit "fix(firmware): thing" firmware/a.c; review 5 rv ok-to-m
 check; expect "a code commit without an issue in its subject is refused" 1
 
 newrepo twoissues; commit "fix(firmware): both (#5, #6)" firmware/a.c; review 5 rv ok-to-merge
-check; expect "a commit naming two issues is covered by the record of one (the reviewer read the range)" 0
+check; expect "a commit naming two issues is not covered by a record of one issue only" 1
+ALSO="#6" review 5 rv ok-to-merge; check; expect "an also: #6 line from the reviewer covers the commit" 0
 review 6 rv not-ok; check; expect "a not-ok record of a named issue still blocks it" 1
 
 newrepo mixed; commit "docs: a (#5)" docs/a.md; review 5 rv ok-to-merge; commit "fix: code (#7)" tools/x.sh
@@ -139,9 +141,12 @@ rv add 5 rv2 --sev low --file a:1 --summary s --fix f --range "not-a-ref..HEAD" 
 
 # #686 bug 3: a record covers every commit in its range whatever issue the commit names
 newrepo crossissue; commit "fix: other work (#9)" firmware/a.c; commit "fix: more (#10)" firmware/b.c; review 5 rv ok-to-merge
-check; expect "commits of other issues inside a reviewed range are covered" 0
+check; expect "commits of issues the record does not list are not covered, even inside its range" 1
+ALSO="#9 #10" review 5 rv ok-to-merge; check; expect "commits of issues listed in also: are covered" 0
+ALSO="#9" review 5 rv ok-to-merge; check; expect "an issue missing from also: stays uncovered" 1
+ALSO="#9 #10" review 5 rv ok-to-merge
 commit "fix: after (#9)" firmware/c.c
-check; expect "a commit of another issue after the range is not covered" 1
+check; expect "a commit of a listed issue after the range is not covered" 1
 
 # #686 bug 1: resolve verified stores the full SHA; normalize converts a record with short SHAs once
 newrepo shortsha; commit "fix: a (#5)" firmware/a.c
@@ -179,20 +184,70 @@ rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base...HEAD" >
 commit "fix: fix (#5)" firmware/a.c; fix=$(git -C "$r" rev-parse HEAD); rv resolve 5 M1 verified "$fix"
 rv extend 5 --to HEAD && grep -q "range: $base\.\.\.$fix" "$orch/reviews/5-rv.md" && ok "extend accepts a three-dot range and keeps it" || bad "threedot: $(sed -n 2p "$orch/reviews/5-rv.md")"
 
-# extend --rebased: the reviewed commit was cherry-picked onto a moved base, so the old end is no ancestor of the new tip
+# H1: no --rebased; extend refuses an end that does not descend from the range end, and new commits naming other issues
 newrepo rebasedext; commit "fix: a (#5)" firmware/a.c; old=$(git -C "$r" rev-parse HEAD)
-rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..$old" >/dev/null; rv resolve 5 M1 verified "$old"
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..$old" >/dev/null; rv resolve 5 M1 verified "$old"; rv verdict 5 ok-to-merge
 git -C "$r" checkout -q -b moved "$base"; commit "docs: moved" docs/m.md; git_t -C "$r" cherry-pick "$old" >/dev/null; commit "fix: later (#5)" firmware/b.c
 rv extend 5 --to HEAD 2>/dev/null && bad "extend to a non-descendant must be refused" || ok "extend refuses an end that does not descend from the range end"
-rv verdict 5 ok-to-merge; rv extend 5 --to HEAD --rebased && ok "extend --rebased accepts a tip that descends from the range base" || bad "rebased extend"
-check; expect "after extend --rebased the later commit is covered" 0
+rv extend 5 --to HEAD --rebased 2>/dev/null && bad "--rebased must not exist" || ok "extend has no --rebased"
+check; expect "the later commit stays uncovered (a rebase that changed code needs a fresh range)" 1
+newrepo foreignext; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null; f1=$(git -C "$r" rev-parse HEAD); rv resolve 5 M1 verified "$f1"
+commit "fix: other issue (#999)" firmware/o.c
+rv extend 5 --to HEAD 2>/dev/null && bad "extend over a commit naming an unlisted issue must be refused" || ok "extend refuses new commits that name an issue the record does not list"
+rv also 5 "#999"; rv extend 5 --to HEAD && ok "after also: #999 extend accepts them" || bad "extend after also"
+grep -q "^also: #999" "$orch/reviews/5-rv.md" && ok "review.py also writes the header line" || bad "also line: $(sed -n 1,4p "$orch/reviews/5-rv.md")"
+# verified must descend from the range base
+newrepo outside; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null
+git -C "$r" update-ref refs/heads/lone "$(git -C "$r" commit-tree -m lone "$(git -C "$r" rev-parse "$base^{tree}")")"
+lone=$(git -C "$r" rev-parse lone)
+rv resolve 5 M1 verified "$lone" 2>/dev/null && bad "a verified sha outside the range base's history must be refused" || ok "verified needs a sha descending from the range base"
 
-# L2: a merge that silently drops a side's change is a code commit (--remerge-diff, --cc listed nothing)
+# M3: deferred for critical or high is refused, so are the record's own issue and the epic; a deferred C/H is open
+newrepo defer; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev high --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null; rv add 5 rv --sev low --file a:2 --summary s --fix f >/dev/null
+rvg resolve 5 H1 deferred "#77" 2>/dev/null && bad "deferred must be refused for a high finding" || ok "deferred is refused for a high finding"
+rvg resolve 5 L1 deferred "#5" 2>/dev/null && bad "deferred to the record's own issue must be refused" || ok "deferred to the own issue is refused"
+rvg resolve 5 L1 deferred "#642" 2>/dev/null && bad "deferred to the epic must be refused" || ok "deferred to the #642 epic is refused"
+# a deferred high written into the record by hand still leaves the verdict not ok
+sed -i 's/status=open file=a:1/status=deferred:#77 file=a:1/' "$orch/reviews/5-rv.md"; rv verdict 5 "ok-after: H1"
+check; expect "a deferred high finding does not make ok-after: H1 ok" 1
+
+# extend accepts wontfix like the verdict does; open and fixed still refuse
+newrepo wontfix; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev low --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null; commit "fix: b (#5)" firmware/b.c
+rv extend 5 --to HEAD 2>/dev/null && bad "extend over an open finding must be refused" || ok "extend refuses an open finding"
+rv resolve 5 L1 fixed "$(git -C "$r" rev-parse HEAD)"; rv extend 5 --to HEAD 2>/dev/null && bad "extend over a fixed finding must be refused" || ok "extend refuses a fixed finding"
+rv resolve 5 L1 wontfix "not-worth-it"; rv verdict 5 ok-to-merge; rv extend 5 --to HEAD && ok "extend accepts a wontfix finding" || bad "extend wontfix"
+check; expect "after extend over a wontfix finding the later commit is covered" 0
+
+# L1: extend keeps the note of a range line; L3: normalize never freezes a branch name
+newrepo notes; commit "fix: a (#5)" firmware/a.c; commit "fix: b (#5)" firmware/b.c
+rv add 5 rv --sev low --file a:1 --summary s --fix f --range "$base..HEAD~1" >/dev/null; h1=$(git -C "$r" rev-parse HEAD~1); h2=$(git -C "$r" rev-parse HEAD)
+rv resolve 5 L1 verified "$h1"; sed -i "s|^range: .*|& (7 commits, a note)|" "$orch/reviews/5-rv.md"
+rv extend 5 --to HEAD && grep -q "^range: $base\.\.$h2 (7 commits, a note)" "$orch/reviews/5-rv.md" && ok "extend parses a range line with a note and keeps it" || bad "note: $(sed -n 2p "$orch/reviews/5-rv.md")"
+newrepo branchname; commit "fix: a (#5)" firmware/a.c; git -C "$r" branch fix/x
+printf 'issue: 5\nrange: origin/main...fix/x\nreviewer: rv\nstarted: now\n## findings\n## coverage\n- done: x\n- remaining: none\n## verdict\nok-to-merge\n' > "$orch/reviews/5-rv.md"
+out=$(rv normalize 2>&1); grep -q "^range: origin/main...fix/x" "$orch/reviews/5-rv.md" && grep -q "unresolved" <<<"$out" && ok "normalize leaves a branch-name range alone and reports it" || bad "normalize branch: $out $(sed -n 2p "$orch/reviews/5-rv.md")"
+
+# L2: a merge that silently drops a covered side's change is a code commit of its own (--remerge-diff; --cc listed
+# nothing). The side commit is covered by a second record, so only the merge can be the refused one.
 newrepo dropmerge; commit "fix: a (#5)" firmware/a.c; review 5 rv ok-to-merge
-git -C "$r" checkout -q -b side "$base"; commit "fix: side (#5)" firmware/s.c; git -C "$r" checkout -q main
-review 5 rv ok-to-merge
-git_t -C "$r" merge -q --no-ff -s ours -m "merge side" side
+git -C "$r" checkout -q -b side "$base"; commit "fix: side (#5)" firmware/s.c; sidesha=$(git -C "$r" rev-parse HEAD); git -C "$r" checkout -q main
+RANGE="$base..$sidesha" review 5 rv2 ok-to-merge
+git_t -C "$r" merge -q --no-ff -m "merge clean" side
+check; expect "a clean merge of a covered side needs nothing of its own" 0
+git -C "$r" reset -q --hard HEAD~1
+git_t -C "$r" merge -q --no-ff -s ours -m "merge drops side" side
 check; expect "a merge that drops the side's change needs a review of its own" 1
+grep -q "merge drops side" <<<"$out" && ok "the refusal names the merge commit" || bad "dropmerge text: $out"
+
+# L2 (#686): an octopus merge is refused explicitly
+newrepo octopus; git -C "$r" checkout -q -b s1 "$base"; commit "docs: s1" docs/s1.md; git -C "$r" checkout -q -b s2 "$base"; commit "docs: s2" docs/s2.md
+git -C "$r" checkout -q main; git_t -C "$r" merge -q --no-ff -m "octopus" s1 s2 2>/dev/null
+check; expect "an octopus merge is refused" 1
+grep -q "octopus" <<<"$out" && ok "the refusal says octopus" || bad "octopus text: $out"
 
 # M3: agent and skill definitions are policy, reviewed like code
 newrepo policy; commit "docs: tidy agent (#5)" .claude/agents/lichen-implementer.md
