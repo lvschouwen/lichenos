@@ -4,13 +4,16 @@
 //! reset, host and D-PHY power-up, the PHY PLL, lock, lane stop state, and the panel reset on GPIO17. The register
 //! sequence is display-spec sections 1-3, itself IDF v6.1's `esp_lcd_new_dsi_bus` with v2's configuration.
 //! Stage 2, `link` and `dcs`: the host's command-mode setup, DCS writes and BTA reads of the panel (section 4).
+//! Stage 3, `panel` and `bono`: the ST7703 init in command mode (section 5).
 //!
 //! The sequence is written against `Hw`, so the host tests drive it with a fake register file and clock: every wait
 //! is bounded by time AND by a poll backstop (a timer that stops must not hang the boot), and a failure unwinds what
 //! was done in reverse and returns, so the kernel carries on console-only.
+pub mod bono;
 pub mod dcs;
 pub mod ldo;
 pub mod link;
+pub mod panel;
 pub mod pll;
 pub mod regs;
 #[cfg(test)]
@@ -65,6 +68,8 @@ pub enum Step {
     HostCfg,
     /// Stage 2: a DCS write did not leave the FIFOs (value: `cmd_pkt_status`).
     Dcs,
+    /// Stage 3: an init command did not leave the FIFOs (value: see `panel::init`).
+    Init,
 }
 impl Step {
     pub const fn name(self) -> &'static str {
@@ -79,6 +84,7 @@ impl Step {
             Step::Reset => "reset",
             Step::HostCfg => "host-cfg",
             Step::Dcs => "dcs",
+            Step::Init => "init",
         }
     }
 }
@@ -145,12 +151,16 @@ pub enum Event {
     Read(u8, Result<dcs::Read, dcs::ReadFail>),
     /// A DCS write: the command, its parameter count, time and error words.
     Write(u8, usize, dcs::Sent),
+    /// Stage 3: the panel init went out.
+    Init(panel::InitReport),
+    /// Stage 3: RDDPM after the init (evidence only).
+    PowerMode(Result<dcs::Read, dcs::ReadFail>),
     /// The failure was unwound down to and including this step.
     Unwound(Step),
 }
 
 /// The state the bring-up leaves on success: PHY locked, panel out of reset, host in command mode with the panel
-/// answering (or not) to DCS.
+/// answering (or not) to DCS reads, the panel initialised (sleep out, display on) in command mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Up {
     pub phy: PhyReport,
@@ -216,13 +226,18 @@ pub fn delay(hw: &mut impl Hw, us: u64) -> bool {
     false
 }
 
-/// The display bring-up so far (stages 1 and 2). On failure everything done so far is unwound (`unwind`) before it returns.
+/// The display bring-up so far (stages 1 to 3). On failure everything done so far is unwound (`unwind`) before it returns.
 pub fn up(hw: &mut impl Hw, ev: &mut dyn FnMut(Event)) -> Result<Up, Fail> {
     // The panel reset pin is driven to its released level first, as `esp_lcd_new_panel_st7703` does.
     hw.gpio_out(PANEL_RESET_PIN, false);
     let Some(t0) = hw.now_us() else { return Err(Fail { step: Step::Timer, value: 0, waited_us: 0 }) };
     let saved_ldo = (hw.read(LDO_VO3), hw.read(LDO_VO3_ANA));
-    let r = sequence(hw, ev, saved_ldo).and_then(|phy| link::link(hw, ev).map(|_| phy));
+    let r = sequence(hw, ev, saved_ldo).and_then(|phy| {
+        link::link(hw, ev)?;
+        ev(Event::Init(panel::init(hw)?));
+        ev(Event::PowerMode(dcs::read(hw, 0x0A, 1)));
+        Ok(phy)
+    });
     match r {
         Ok(phy) => Ok(Up { phy, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0) }),
         Err(f) => {

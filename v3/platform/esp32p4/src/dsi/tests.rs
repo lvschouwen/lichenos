@@ -14,6 +14,8 @@ use std::vec::Vec;
 struct Fake {
     regs: HashMap<usize, u32>,
     writes: Vec<(usize, u32)>,
+    /// The clock at each write.
+    times: Vec<u64>,
     gpio: Vec<(u32, bool)>,
     level17: bool,
     now: u64,
@@ -28,6 +30,8 @@ struct Fake {
     lp_rx_pending: bool,
     bta_silent: bool,
     cmd_stuck: bool,
+    /// The command FIFO stops draining once this many headers were written.
+    stuck_at: usize,
 }
 impl Fake {
     fn new() -> Fake {
@@ -41,6 +45,7 @@ impl Fake {
         Fake {
             regs,
             writes: Vec::new(),
+            times: Vec::new(),
             gpio: Vec::new(),
             level17: false,
             now: 1_000,
@@ -57,6 +62,7 @@ impl Fake {
             lp_rx_pending: false,
             bta_silent: false,
             cmd_stuck: false,
+            stuck_at: usize::MAX,
         }
     }
     fn headers(&self) -> Vec<u32> {
@@ -75,7 +81,7 @@ impl Hw for Fake {
                 | (if after(self.stop_after) { PHY_STOPSTATE_2LANES } else { 0 });
         }
         match addr {
-            CMD_PKT_STATUS if self.cmd_stuck => 0,
+            CMD_PKT_STATUS if self.cmd_stuck || self.headers().len() >= self.stuck_at => 0,
             CMD_PKT_STATUS => GEN_CMD_EMPTY | GEN_PLD_W_EMPTY | if self.rx.is_empty() { GEN_PLD_R_EMPTY } else { 0 },
             GEN_PLD_DATA => self.rx.pop_front().unwrap_or(0),
             INT_ST1 => core::mem::take(&mut self.lp_rx_pending) as u32 * TO_LP_RX,
@@ -84,6 +90,7 @@ impl Hw for Fake {
     }
     fn write(&mut self, addr: usize, v: u32) {
         self.writes.push((addr, v));
+        self.times.push(self.now);
         self.regs.insert(addr, v);
         if addr == GEN_HDR && v & 0x3F == dcs::DT_DCS_READ_0 as u32 {
             match self.answers.get(&((v >> 8) as u8)) {
@@ -132,8 +139,8 @@ fn happy_path_locks_stops_and_resets_the_panel() {
     assert!(up.phy.lock_us >= 300 && up.phy.lock_us < PLL_LOCK_US);
     // the panel reset pulse: low, low, high, low; the 135 ms of waits are in the total
     assert_eq!(f.gpio, [(17, false), (17, false), (17, true), (17, false)]);
-    assert!(up.took_us >= RESET_PRE_US + RESET_PULSE_US + RESET_POST_US + LDO_SETTLE_US);
-    assert_eq!(evs.len(), 6 + 1 + 5 + 3 + 2);
+    assert!(up.took_us >= RESET_PRE_US + RESET_PULSE_US + RESET_POST_US + LDO_SETTLE_US + 300_000);
+    assert_eq!(evs.len(), 6 + 1 + 5 + 3 + 2 + 2);
     assert!(matches!(evs[5], Event::Reset { released: true, .. }));
     // the LDO: 9/6 uncalibrated, enabled, software owned, the current limit off again
     let Event::Ldo(l) = evs[0] else { panic!("{:?}", evs[0]) };
@@ -320,7 +327,7 @@ fn reads_then_writes_then_readbacks() {
     assert_eq!(h[..4], [0x0000_0337, 0x0000_0406, 0x0000_0137, 0x0000_DA06]);
     // the three writes after the five reads, then the two readbacks
     assert_eq!(h[10..13], [0x0055_3A15, 0x0000_3615, 0x0000_0539]);
-    assert_eq!(h[13..], [0x0000_0137, 0x0000_0C06, 0x0000_0137, 0x0000_0B06]);
+    assert_eq!(h[13..17], [0x0000_0137, 0x0000_0C06, 0x0000_0137, 0x0000_0B06]);
     let reads: Vec<_> =
         evs.iter().filter_map(|e| if let Event::Read(c, r) = e { Some((*c, *r)) } else { None }).collect();
     let id = reads[0].1.unwrap();
@@ -388,4 +395,60 @@ fn a_host_word_that_does_not_stick_fails_host_cfg() {
     let e = up(&mut d, &mut |_| {}).unwrap_err();
     assert_eq!((e.step, e.value), (Step::HostCfg, 5));
     assert!(d.0.headers().is_empty()); // no panel traffic
+}
+
+// ---- stage 3 ---------------------------------------------------------------------------------------------------------
+
+/// Headers written by stages 1-2: 5 reads x 2, 3 writes, 2 readbacks x 2.
+const STAGE2_HEADERS: usize = 17;
+
+#[test]
+fn the_bono_table_is_v2s_shape() {
+    assert_eq!(bono::INIT.len(), 24);
+    assert_eq!(bono::INIT[0].0, 0xB9);
+    assert_eq!(
+        &bono::INIT[22..].iter().map(|c| (c.0, c.1.len(), c.2)).collect::<Vec<_>>()[..],
+        [(0x11, 0, 250), (0x29, 0, 50)]
+    );
+    assert!(bono::INIT.iter().all(|c| dcs::encode(c.0, c.1).is_some()));
+    assert_eq!(bono::INIT.iter().map(|c| c.1.len()).max(), Some(63)); // E9
+}
+
+#[test]
+fn init_sends_madctl_colmod_then_the_table_with_its_delays() {
+    let mut f = Fake::new();
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let h = f.headers();
+    let init = &h[STAGE2_HEADERS..STAGE2_HEADERS + 26];
+    assert_eq!(init[..2], [0x0000_3615, 0x0055_3A15]);
+    let want: Vec<u32> = bono::INIT.iter().map(|c| dcs::encode(c.0, c.1).unwrap().hdr).collect();
+    assert_eq!(init[2..], want[..]);
+    assert_eq!(init[24..], [0x0000_1105, 0x0000_2905]);
+    // the long writes' payload went out in order: E9's 64 bytes are 16 words starting C8 10 0A after the command
+    let pld = f.wrote(GEN_PLD_DATA);
+    let e9 = dcs::encode(0xE9, bono::INIT[19].1).unwrap();
+    assert!(pld.windows(16).any(|w| w == &e9.words[..16]));
+    // the 250 ms after sleep out and the 50 ms after display on
+    let at = |v: u32| f.writes.iter().position(|w| w == &(GEN_HDR, v)).unwrap();
+    let (i11, i29) = (at(0x1105), at(0x2905));
+    assert!(f.times[i29] - f.times[i11] >= 250_000);
+    assert!(*f.times.last().unwrap() - f.times[i29] >= 50_000);
+    let Some(Event::Init(rep)) = evs.iter().find(|e| matches!(e, Event::Init(_))) else { panic!() };
+    assert_eq!(rep.cmds, 26);
+    assert!(rep.us >= 300_000);
+    assert!(matches!(evs[evs.len() - 1], Event::PowerMode(Ok(_))));
+}
+
+#[test]
+fn an_init_command_that_never_drains_names_its_index_and_unwinds() {
+    let mut f = Fake::new();
+    let saved = (f.regs[&LDO_VO3], f.regs[&LDO_VO3_ANA]);
+    f.stuck_at = STAGE2_HEADERS + 6; // the 6th init command (index 5, B3) goes in, never out
+    let (r, evs) = run(&mut f);
+    let e = r.unwrap_err();
+    assert_eq!((e.step, e.value >> 24), (Step::Init, 5));
+    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Init)));
+    assert_unwound(&f, saved);
+    assert!(!f.headers().contains(&0x0000_1105)); // never got to sleep out
 }
