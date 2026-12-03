@@ -16,6 +16,46 @@ def crate(name, version, lic="MIT OR Apache-2.0", files=None, images=("kernel",)
             "files": [("LICENSE-MIT", f"MIT text of {name}")] if files is None else files, "images": list(images)}
 
 
+TREE = """lichen-kernel v0.1.0 (/ws/v3/kernel)
+embedded-graphics v0.8.2
+az v1.2.1
+az v1.2.1 (*)
+num-traits v0.2.19
+lichen-gfx v0.1.0 (/ws/v3/gfx)
+"""
+
+
+class TreeTests(unittest.TestCase):
+    def test_workspace_paths_dropped_and_duplicates_merged(self):
+        self.assertEqual(gn.parse_tree(TREE), {("embedded-graphics", "0.8.2"), ("az", "1.2.1"),
+                                               ("num-traits", "0.2.19")})
+
+    def test_proc_macros_are_excluded_by_the_edge_filter(self):
+        # cargo itself drops them (and their subtree) with `-e normal,no-proc-macro`; pin the argument.
+        seen = []
+        with mock.patch.object(gn, "run", lambda args, cwd: seen.append(args) or TREE):
+            gn.linked(".", ["-p", "x"])
+        self.assertIn("normal,no-proc-macro", seen[0])
+
+
+class LicenceFileTests(unittest.TestCase):
+    def pkg(self, files):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: [os.remove(os.path.join(d, f)) for f in os.listdir(d)] and None or os.rmdir(d))
+        for name, text in files.items():
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        return {"manifest_path": os.path.join(d, "Cargo.toml")}
+
+    def test_reads_licence_and_notice_files_only(self):
+        got = gn.read_licences(self.pkg({"LICENSE-MIT": "m\r\n", "LICENSE-APACHE": "a", "NOTICE": "n",
+                                         "README.md": "r", "Cargo.toml": "c"}))
+        self.assertEqual(got, [("LICENSE-APACHE", "a"), ("LICENSE-MIT", "m"), ("NOTICE", "n")])
+
+    def test_no_files_leads_to_the_fallback(self):
+        self.assertEqual(gn.read_licences(self.pkg({"Cargo.toml": "c"})), [])
+
+
 class RenderTests(unittest.TestCase):
     def test_deterministic_and_lists_every_crate(self):
         cs = [crate("a", "1.0.0"), crate("b", "2.0.0")]

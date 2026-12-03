@@ -49,7 +49,7 @@ registry sources (offline); the gate (`tools/gen_notices.py --check`) fails when
 artefact: it ships next to every released image (there is no release packaging list in v3 yet; whoever adds one must
 include this file).
 
-Byte-identity proof for a tooling-only commit: `build.sh` stamps the git sha into the kernel, so pin it on both sides,
-e.g. `LICHEN_BUILD_ID=pinned00 ./build.sh esp32p4 prod` and `LICHEN_STAGE_BUILD=pinned0 boot/pack.sh --slice out.bin` at
+Byte-identity proof for a tooling-only commit: `build.sh` stamps the git sha into the kernel, so pin it on both sides (a dedicated variable, so an exported LICHEN_BUILD_ID cannot rename a build),
+e.g. `LICHEN_PIN_BUILD_ID=pinned00 ./build.sh esp32p4 prod` and `LICHEN_STAGE_BUILD=pinned0 boot/pack.sh --slice out.bin` at
 the base commit and at the new one (a clean `git worktree` each), then compare the sha256 of `kernel.bin`, the app
 images and the slice. Unset, the id is the sha as before.

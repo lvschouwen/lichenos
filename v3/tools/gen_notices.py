@@ -56,16 +56,22 @@ def run(args: list, cwd: str) -> str:
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
-def linked(wsdir: str, sel: list) -> set:
-    """(name, version) of the registry crates linked into one image."""
-    out = run(["cargo", "tree", "--offline", "--locked", "-e", "normal", "--target", TARGET, "--prefix", "none",
-               *sel], os.path.join(V3, wsdir))
+def parse_tree(out: str) -> set:
+    """(name, version) of the registry crates in `cargo tree --prefix none` output."""
     found = set()
     for line in out.splitlines():
-        m = TREE_LINE.match(line.replace(" (*)", "").replace(" (proc-macro)", "").strip())
+        m = TREE_LINE.match(line.replace(" (*)", "").strip())
         if m and not (m.group(3) or "").startswith("/"):  # a path in parentheses = a workspace crate
             found.add((m.group(1), m.group(2)))
     return found
+
+
+def linked(wsdir: str, sel: list) -> set:
+    """(name, version) of the registry crates linked into one image."""
+    # no-proc-macro: a proc-macro crate runs on the host and is not linked, nor are its own dependencies.
+    out = run(["cargo", "tree", "--offline", "--locked", "-e", "normal,no-proc-macro", "--target", TARGET,
+               "--prefix", "none", *sel], os.path.join(V3, wsdir))
+    return parse_tree(out)
 
 
 def packages(wsdir: str) -> dict:
