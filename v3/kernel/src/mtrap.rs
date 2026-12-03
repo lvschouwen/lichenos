@@ -198,16 +198,17 @@ fn dump(tag: &str, mcause: u32, c: Cause) {
         icm.cpu_hole_addr,
         icm.cpu_hole_info
     );
-    // #684: a DMA master's hole (the scan-out DMA reading where it may not), with the master's name.
+    // #684: a DMA master's hole (the scan-out DMA reading where it may not). Raw fields only: the meaning of b8 and the
+    // id's nibble order are bench-owed (review-684 L3, platform `icm`).
     let m = hw::trap::hole_info(icm.sys_hole_info);
     kprintln!(
-        "{tag} icm sys_hole {} addr={:#010x} info={:#010x} master {} uid {} {}",
+        "{tag} icm sys_hole {} addr={:#010x} info={:#010x} id={:#04x} b8={} b9={}",
         if icm.int_raw & hw::trap::ICM_SYS_HOLE != 0 { "set" } else { "clear" },
         icm.sys_hole_addr,
         icm.sys_hole_info,
-        hw::trap::icm_master(m.cid),
-        m.uid,
-        if m.illegal { "illegal address" } else { "no permission" }
+        m.id,
+        m.b8 as u8,
+        m.b9 as u8
     );
 }
 

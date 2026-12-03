@@ -42,7 +42,7 @@ scan-out engine (U has no MMIO: PMP, plus the UM bits of DW-GDMA and DSI; the DS
 no UM bit, rows `u.deny.*brg-*`), and its source address comes from `ScanoutBuf`. The CPU draws through the cached
 alias and calls `dma::fb_writeback` (L1D+L2 write-back) before the DMA may show the pixels; a timeout there is
 display-local and leaves palloc's sync flag alone. A master's refused access latches the ICM SYS addrhole record
-(master CID 5/6 = the DW-GDMA), printed in every fault dump.
+(raw master id and bits 8/9, printed in every fault dump; which id is the DW-GDMA and what bit 8 means is bench-owed).
 
 All rows also rely on two more checks:
 

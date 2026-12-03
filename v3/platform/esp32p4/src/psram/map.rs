@@ -224,64 +224,165 @@ pub const fn sync_range(addr: u32, len: u32, line: u32) -> Option<(u32, u32)> {
 /// Polls of SYNC_DONE before a sync gives up (50 M polls of a few cycles each: seconds, far beyond the longest legitimate sync).
 const SYNC_SPINS: u32 = 50_000_000;
 
-static SYNC_BROKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The two sync latches (#684). `broken`: a shared sync timed out, the controller may still be busy, so every caller
+/// refuses until the program restarts. `display_failed`: a display write-back timed out; only the display stops
+/// (scan-out degrades to console-only) and palloc's scrub keeps working.
+struct SyncFlags {
+    broken: core::sync::atomic::AtomicBool,
+    display_failed: core::sync::atomic::AtomicBool,
+}
+impl SyncFlags {
+    const fn new() -> Self {
+        use core::sync::atomic::AtomicBool;
+        SyncFlags { broken: AtomicBool::new(false), display_failed: AtomicBool::new(false) }
+    }
+}
+static FLAGS: SyncFlags = SyncFlags::new();
 
-/// One sync operation (sticky failure: after one timeout every later call returns 1 without touching the controller;
-/// a display timeout is the exception, see `display_writeback`); 0 when the controller reported DONE twice, 1 on a timeout. Lives in RAM (`.text.ram`: the linker script
+/// Who started a sync, i.e. which latch its timeout sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caller {
+    Shared,
+    Display,
+}
+
+/// The sync registers as the latch logic sees them (review-684 M1): `Regs` on the hardware, a scripted controller in
+/// the host tests.
+trait SyncRegs {
+    /// SYNC_CTRL reports DONE.
+    fn done(&mut self) -> bool;
+    /// The larger of the L1D and L2 line, in bytes.
+    fn line(&mut self) -> u32;
+    /// Program SYNC_MAP, SYNC_ADDR and SYNC_SIZE.
+    fn set_range(&mut self, addr: u32, size: u32);
+    /// Write SYNC_CTRL, which starts the operation.
+    fn start(&mut self, op: u32);
+}
+
+/// The cache controller itself. Every method is `inline(always)`, so the code stays inside its `.text.ram` caller.
+struct Regs;
+impl SyncRegs for Regs {
+    #[inline(always)]
+    fn done(&mut self) -> bool {
+        // SAFETY: a read of the cache controller's SYNC_CTRL, no side effect.
+        unsafe { core::ptr::read_volatile(SYNC_CTRL as *const u32) & SYNC_DONE != 0 }
+    }
+    #[inline(always)]
+    fn line(&mut self) -> u32 {
+        // SAFETY: reads of the cache controller's block-size registers, no side effect.
+        let (l1, l2) = unsafe {
+            (
+                core::ptr::read_volatile(L1D_BLOCKSIZE as *const u32),
+                core::ptr::read_volatile(L2_BLOCKSIZE as *const u32),
+            )
+        };
+        line_bytes_from_reg(l1).max(line_bytes_from_reg(l2)) as u32
+    }
+    #[inline(always)]
+    fn set_range(&mut self, addr: u32, size: u32) {
+        // SAFETY: the sync registers; the callers (`sync`, `sync_display`) are the controller's only users, one at a time.
+        unsafe {
+            core::ptr::write_volatile(SYNC_MAP as *mut u32, MAP_DATA);
+            core::ptr::write_volatile(SYNC_ADDR as *mut u32, addr);
+            core::ptr::write_volatile(SYNC_SIZE as *mut u32, size);
+        }
+    }
+    #[inline(always)]
+    fn start(&mut self, op: u32) {
+        // SAFETY: as `set_range`.
+        unsafe { core::ptr::write_volatile(SYNC_CTRL as *mut u32, op) }
+    }
+}
+
+/// Poll DONE at most `spins` times; false if it never came.
+#[inline(always)]
+fn wait_done<R: SyncRegs>(r: &mut R, spins: u32) -> bool {
+    let mut n = 0;
+    while !r.done() {
+        n += 1;
+        if n > spins {
+            return false;
+        }
+    }
+    true
+}
+
+/// One sync operation and its latch decisions (review-684 M1, host-tested): 0 when the controller reported DONE twice,
+/// 1 on a timeout or while `broken` is set. A timeout latches `broken` for a shared caller and only `display_failed`
+/// for the display. While `display_failed` is set, the timed-out display operation may still run: wait for it first,
+/// and if it never ends the controller is broken for everyone.
+#[inline(always)]
+fn sync_with<R: SyncRegs>(r: &mut R, f: &SyncFlags, who: Caller, op: u32, addr: u32, len: u32, spins: u32) -> i32 {
+    use core::sync::atomic::Ordering::Relaxed;
+    if f.broken.load(Relaxed) {
+        return 1;
+    }
+    if f.display_failed.load(Relaxed) && !wait_done(r, spins) {
+        f.broken.store(true, Relaxed);
+        return 1;
+    }
+    let Some((a, s)) = sync_range(addr, len, r.line()) else { return 0 };
+    r.set_range(a, s);
+    // IDF issues the operation twice, "to avoid sync loss": the ROM versions do it once and are replaced in IDF on the P4
+    for _ in 0..2 {
+        r.start(op);
+        if !wait_done(r, spins) {
+            let latch = match who {
+                Caller::Shared => &f.broken,
+                Caller::Display => &f.display_failed,
+            };
+            latch.store(true, Relaxed);
+            return 1;
+        }
+    }
+    0
+}
+
+/// `display_writeback`'s decisions over a range `ScanoutBuf::range` already checked (None = it left the buffer).
+#[inline(always)]
+fn display_with<R: SyncRegs>(
+    r: &mut R,
+    f: &SyncFlags,
+    range: Option<(u32, u32)>,
+    spins: u32,
+) -> Result<(), DisplaySync> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (addr, len) = range.ok_or(DisplaySync::Range)?;
+    if f.broken.load(Relaxed) {
+        return Err(DisplaySync::Broken);
+    }
+    if f.display_failed.load(Relaxed) {
+        return Err(DisplaySync::Failed);
+    }
+    match sync_with(r, f, Caller::Display, WRITEBACK_ENA, addr, len, spins) {
+        0 => Ok(()),
+        _ if f.broken.load(Relaxed) => Err(DisplaySync::Broken),
+        _ => Err(DisplaySync::Timeout),
+    }
+}
+
+/// One shared sync operation (sticky failure: after one timeout every later call returns 1 without touching the
+/// controller); 0 when the controller reported DONE twice, 1 on a timeout. Lives in RAM (`.text.ram`: the linker script
 /// must keep that input section in internal RAM) and touches registers directly, so it stays safe once the code runs from
 /// flash or PSRAM and the operation covers the lines of the code itself.
 #[inline(never)]
 #[link_section = ".text.ram.cache_sync"]
 unsafe fn sync(ctrl_op: u32, addr: usize, len: usize) -> i32 {
-    sync_flagged(ctrl_op, addr, len, &SYNC_BROKEN)
-}
-
-/// `sync`, with the flag a timeout sets: `SYNC_BROKEN` for every shared caller, `DISPLAY_SYNC_FAILED` for the display
-/// (#684: a display timeout only stops scan-out; palloc's flag keeps its meaning). Every caller refuses while
-/// `SYNC_BROKEN` is set.
-#[inline(never)]
-#[link_section = ".text.ram.cache_sync_flagged"]
-unsafe fn sync_flagged(ctrl_op: u32, addr: usize, len: usize, on_timeout: &core::sync::atomic::AtomicBool) -> i32 {
-    use core::ptr::{read_volatile as rd, write_volatile as wr};
     // The caller's memory stores (a fill, a zeroing) must be ordered before the SYNC_CTRL store that starts the
     // operation (I/O): `rw, rw` would not order them against the device write (as in `cache::sync_icache`, #621 M1).
     #[cfg(target_arch = "riscv32")]
     core::arch::asm!("fence iorw, iorw", options(nostack));
-    // After a timeout the controller may still be busy with the old operation: refuse everything until the program restarts.
-    if SYNC_BROKEN.load(core::sync::atomic::Ordering::Relaxed) {
-        return 1;
-    }
-    // A display sync that timed out (#684) may have left the controller busy; it set only the display's flag. Before
-    // starting a shared operation, wait for that one to finish; if it never does, the controller is broken for all.
-    if DISPLAY_SYNC_FAILED.load(core::sync::atomic::Ordering::Relaxed) {
-        let mut n = 0;
-        while rd(SYNC_CTRL as *const u32) & SYNC_DONE == 0 {
-            n += 1;
-            if n > SYNC_SPINS {
-                SYNC_BROKEN.store(true, core::sync::atomic::Ordering::Relaxed);
-                return 1;
-            }
-        }
-    }
-    let l1 = line_bytes_from_reg(rd(L1D_BLOCKSIZE as *const u32)) as u32;
-    let l2 = line_bytes_from_reg(rd(L2_BLOCKSIZE as *const u32)) as u32;
-    let Some((a, s)) = sync_range(addr as u32, len as u32, l1.max(l2)) else { return 0 };
-    wr(SYNC_MAP as *mut u32, MAP_DATA);
-    wr(SYNC_ADDR as *mut u32, a);
-    wr(SYNC_SIZE as *mut u32, s);
-    // IDF issues the operation twice, "to avoid sync loss": the ROM versions do it once and are replaced in IDF on the P4
-    for _ in 0..2 {
-        wr(SYNC_CTRL as *mut u32, ctrl_op);
-        let mut n = 0;
-        while rd(SYNC_CTRL as *const u32) & SYNC_DONE == 0 {
-            n += 1;
-            if n > SYNC_SPINS {
-                on_timeout.store(true, core::sync::atomic::Ordering::Relaxed);
-                return 1;
-            }
-        }
-    }
-    0
+    sync_with(&mut Regs, &FLAGS, Caller::Shared, ctrl_op, addr as u32, len as u32, SYNC_SPINS)
+}
+
+/// The display's write-back (#684), in RAM like `sync`.
+#[inline(never)]
+#[link_section = ".text.ram.cache_sync_display"]
+unsafe fn sync_display(range: Option<(u32, u32)>) -> Result<(), DisplaySync> {
+    // As in `sync`: the CPU's pixel stores before the SYNC_CTRL store.
+    #[cfg(target_arch = "riscv32")]
+    core::arch::asm!("fence iorw, iorw", options(nostack));
+    display_with(&mut Regs, &FLAGS, range, SYNC_SPINS)
 }
 
 /// Write dirty lines of `[addr, addr + len)` back to PSRAM, keeping them cached (IDF's patched `Cache_WriteBack_Addr`). Returns 0,
@@ -301,10 +402,6 @@ pub unsafe fn cache_writeback_invalidate(addr: usize, len: usize) -> i32 {
     sync(WRITEBACK_INVALIDATE_ENA, addr, len)
 }
 
-/// Set by a display write-back that timed out (#684). Display-local: it stops the display's syncs (scan-out degrades
-/// to console-only) and leaves `SYNC_BROKEN`, and with it palloc's scrub, alone.
-static DISPLAY_SYNC_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
 /// Why `display_writeback` did not write back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplaySync {
@@ -314,35 +411,24 @@ pub enum DisplaySync {
     Failed,
     /// This sync timed out now: the display stays off from here.
     Timeout,
-    /// The shared controller is marked broken (`SYNC_BROKEN`): nothing syncs any more.
+    /// The shared controller is marked broken: nothing syncs any more.
     Broken,
 }
 
 /// Write the CPU's pixels in `[off, off + len)` of the framebuffer back to PSRAM (L1D and L2; the lines stay cached), so
 /// the scan-out DMA, which reads PSRAM behind the caches, sees them (#684). Write-back only: the DMA never writes the
-/// framebuffer, so nothing needs invalidating. A timeout latches `DISPLAY_SYNC_FAILED` (never `SYNC_BROKEN`).
+/// framebuffer, so nothing needs invalidating. A timeout latches the display's failure, never the shared one
+/// (`display_with`).
 ///
 /// # Safety
 /// Cache controller registers, one caller at a time: core 0, outside any trap handler (the kernel's wrapper checks).
 pub unsafe fn display_writeback(fb: &crate::dma::ScanoutBuf, off: u32, len: u32) -> Result<(), DisplaySync> {
-    use core::sync::atomic::Ordering::Relaxed;
-    let (addr, len) = fb.range(off, len).ok_or(DisplaySync::Range)?;
-    if SYNC_BROKEN.load(Relaxed) {
-        return Err(DisplaySync::Broken);
-    }
-    if DISPLAY_SYNC_FAILED.load(Relaxed) {
-        return Err(DisplaySync::Failed);
-    }
-    match sync_flagged(WRITEBACK_ENA, addr as usize, len as usize, &DISPLAY_SYNC_FAILED) {
-        0 => Ok(()),
-        _ if SYNC_BROKEN.load(Relaxed) => Err(DisplaySync::Broken),
-        _ => Err(DisplaySync::Timeout),
-    }
+    sync_display(fb.range(off, len))
 }
 
 /// Has a display write-back timed out this boot?
 pub fn display_sync_failed() -> bool {
-    DISPLAY_SYNC_FAILED.load(core::sync::atomic::Ordering::Relaxed)
+    FLAGS.display_failed.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 const ROM_CACHE_INVALIDATE_ADDR: usize = 0x4FC0_03E4;
@@ -500,5 +586,111 @@ mod tests {
         assert_eq!(mmu_word(0x10), 0xC10);
         assert_eq!(mmu_word(511), 0xC00 | 511);
         assert_eq!(mmu_word(0xFFFF), 0xC00 | 0x3FF); // page numbers are 10 bits
+    }
+
+    /// A scripted cache controller (review-684 M1). `left` = polls until DONE (an operation still running), refilled
+    /// with `busy` on every start; `stuck` = DONE never comes.
+    #[derive(Default)]
+    struct Ctl {
+        left: u32,
+        busy: u32,
+        stuck: bool,
+        polls: u32,
+        starts: u32,
+        polls_before_start: Option<u32>,
+    }
+    impl SyncRegs for Ctl {
+        fn done(&mut self) -> bool {
+            self.polls += 1;
+            if self.stuck || self.left > 0 {
+                self.left = self.left.saturating_sub(1);
+                return false;
+            }
+            true
+        }
+        fn line(&mut self) -> u32 {
+            128
+        }
+        fn set_range(&mut self, _: u32, _: u32) {}
+        fn start(&mut self, _: u32) {
+            self.polls_before_start.get_or_insert(self.polls);
+            self.starts += 1;
+            self.left = self.busy;
+        }
+    }
+
+    const SPINS: u32 = 100;
+    const FB: Option<(u32, u32)> = Some((0x4841_0000, 1440));
+
+    fn flags(broken: bool, display_failed: bool) -> SyncFlags {
+        let f = SyncFlags::new();
+        f.broken.store(broken, core::sync::atomic::Ordering::Relaxed);
+        f.display_failed.store(display_failed, core::sync::atomic::Ordering::Relaxed);
+        f
+    }
+    fn latches(f: &SyncFlags) -> (bool, bool) {
+        use core::sync::atomic::Ordering::Relaxed;
+        (f.broken.load(Relaxed), f.display_failed.load(Relaxed))
+    }
+    fn shared(c: &mut Ctl, f: &SyncFlags) -> i32 {
+        sync_with(c, f, Caller::Shared, WRITEBACK_ENA, 0x4800_0000, 4096, SPINS)
+    }
+
+    #[test]
+    fn a_display_timeout_latches_only_the_display() {
+        let (mut c, f) = (Ctl { stuck: true, ..Ctl::default() }, flags(false, false));
+        assert_eq!(display_with(&mut c, &f, FB, SPINS), Err(DisplaySync::Timeout));
+        assert_eq!(latches(&f), (false, true), "SYNC_BROKEN stays clear: palloc's scrub keeps working");
+        assert_eq!(display_with(&mut c, &f, FB, SPINS), Err(DisplaySync::Failed));
+        assert_eq!(c.starts, 1, "the display never touches the controller again");
+    }
+
+    #[test]
+    fn a_shared_sync_after_a_display_timeout_waits_for_it_then_runs() {
+        let (mut c, f) = (Ctl { left: 30, busy: 3, ..Ctl::default() }, flags(false, true));
+        assert_eq!(shared(&mut c, &f), 0);
+        assert_eq!(c.polls_before_start, Some(31), "waited out the display's operation before starting");
+        assert_eq!(c.starts, 2);
+        assert_eq!(latches(&f), (false, true));
+        // Without an earlier display timeout nothing is polled before the start.
+        let (mut c, f) = (Ctl { busy: 3, ..Ctl::default() }, flags(false, false));
+        assert_eq!(shared(&mut c, &f), 0);
+        assert_eq!(c.polls_before_start, Some(0));
+    }
+
+    #[test]
+    fn a_display_operation_that_never_ends_breaks_the_shared_syncs() {
+        let (mut c, f) = (Ctl { stuck: true, ..Ctl::default() }, flags(false, true));
+        assert_eq!(shared(&mut c, &f), 1);
+        assert_eq!(c.starts, 0, "no operation started on a busy controller");
+        assert_eq!(latches(&f), (true, true));
+        assert_eq!(shared(&mut c, &f), 1);
+        assert_eq!(display_with(&mut c, &f, FB, SPINS), Err(DisplaySync::Broken));
+        assert_eq!(c.starts, 0);
+    }
+
+    #[test]
+    fn a_shared_timeout_breaks_everything() {
+        let (mut c, f) = (Ctl { stuck: true, ..Ctl::default() }, flags(false, false));
+        assert_eq!(shared(&mut c, &f), 1);
+        assert_eq!(latches(&f), (true, false));
+        let polls = c.polls;
+        assert_eq!(shared(&mut c, &f), 1);
+        assert_eq!(display_with(&mut c, &f, FB, SPINS), Err(DisplaySync::Broken));
+        assert_eq!((c.starts, c.polls), (1, polls), "nothing touches the controller after it broke");
+    }
+
+    #[test]
+    fn display_ranges_and_successes() {
+        let (mut c, f) = (Ctl { busy: 2, ..Ctl::default() }, flags(false, false));
+        assert_eq!(display_with(&mut c, &f, None, SPINS), Err(DisplaySync::Range));
+        assert_eq!(c.starts, 0);
+        assert_eq!(display_with(&mut c, &f, FB, SPINS), Ok(()));
+        assert_eq!(c.starts, 2, "issued twice, as IDF does");
+        assert_eq!(latches(&f), (false, false));
+        // A range check comes first: even a broken controller reports Range for a bad range.
+        assert_eq!(display_with(&mut c, &flags(true, true), None, SPINS), Err(DisplaySync::Range));
+        assert_eq!(display_with(&mut c, &flags(true, true), FB, SPINS), Err(DisplaySync::Broken));
+        assert_eq!(display_with(&mut c, &flags(false, true), FB, SPINS), Err(DisplaySync::Failed));
     }
 }

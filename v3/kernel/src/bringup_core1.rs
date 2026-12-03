@@ -436,24 +436,37 @@ fn u_deny(t: &mut Tally, l: &mut Link) {
         ("core1.u-deny.clint-store", 0x2000_4000, true),
     ];
     for (id, addr, store) in cases {
-        begin(id);
-        let f: unsafe extern "C" fn() = if store { u_store } else { u_load };
-        let Some([code, tval, epc, _, exited, _]) = u_run(l, f, addr) else {
-            record(t, id, Some(false), format_args!("no reply within 100 ms (core 1 hung?)"));
+        let (f, want): (unsafe extern "C" fn(), u32) = if store { (u_store, 7) } else { (u_load, 5) };
+        if !u_deny_one(t, l, id, f, addr, want) {
             return;
-        };
-        let want = if store { 7 } else { 5 };
-        record(
-            t,
-            id,
-            Some(code == want && tval == addr && exited == 0),
-            format_args!(
-                "U {} {addr:#010x} on core 1: code {code} ({}) mtval {tval:#x} mepc {epc:#x} (want code {want})",
-                if store { "store" } else { "load" },
-                lichen_kcore::trap::exception_name(code as u16)
-            ),
-        );
+        }
     }
+    // review-684 L4: the display deny rows (framebuffer, scan-out DMA, DSI host and bridge) under core 1's view too.
+    for &(id, f, addr, want) in &crate::bringup_u::DISPLAY {
+        let id = Id::new("core1.", id);
+        if !u_deny_one(t, l, id.as_str(), f, addr as u32, want as u32) {
+            return;
+        }
+    }
+}
+
+/// One U access on core 1 that must fault with `want` at `addr`. False if core 1 did not answer (the caller stops).
+fn u_deny_one(t: &mut Tally, l: &mut Link, id: &str, f: unsafe extern "C" fn(), addr: u32, want: u32) -> bool {
+    begin(id);
+    let Some([code, tval, epc, _, exited, _]) = u_run(l, f, addr) else {
+        record(t, id, Some(false), format_args!("no reply within 100 ms (core 1 hung?)"));
+        return false;
+    };
+    record(
+        t,
+        id,
+        Some(code == want && tval == addr && exited == 0),
+        format_args!(
+            "U access {addr:#010x} on core 1: code {code} ({}) mtval {tval:#x} mepc {epc:#x} (want code {want})",
+            lichen_kcore::trap::exception_name(code as u16)
+        ),
+    );
+    true
 }
 
 /// Review M-a: the CLIC driver takes ids 0..47 (16 internal + 32 external at n + 16). On core 0, line 47 (external

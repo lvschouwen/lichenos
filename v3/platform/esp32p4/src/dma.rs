@@ -139,9 +139,15 @@ impl DmaMap {
     pub fn buf(&self, addr: u32, len: u32, align: u32) -> Result<KernelBuf, DmaError> {
         KernelBuf::new(addr, len, align, &self.kernel, &self.process)
     }
-    /// The whole display framebuffer, nothing else (no address or length to pass): the scan-out engine's source.
-    pub fn display(&self, _cap: &DisplayFb) -> Result<ScanoutBuf, DmaError> {
+    /// The whole display framebuffer, nothing else (no address or length to pass): the scan-out engine's source. Takes
+    /// the capability by value (review-684 L1): one claim yields exactly one `ScanoutBuf`. A region smaller than one
+    /// frame is `TooLong`.
+    pub fn display(&self, cap: DisplayFb) -> Result<ScanoutBuf, DmaError> {
+        let DisplayFb { _p: () } = cap;
         let b = KernelBuf::new(self.fb.lo, self.fb.hi - self.fb.lo, FB_ALIGN, &[self.fb], &self.grantable)?;
+        if b.len < FRAME_BYTES {
+            return Err(DmaError::TooLong);
+        }
         Ok(ScanoutBuf { addr: b.addr, len: b.len })
     }
 }
@@ -149,6 +155,10 @@ impl DmaMap {
 /// The framebuffer's DMA alignment: one 16-beat burst of 64-bit items (the DW-GDMA source, #684), also the largest
 /// cache line.
 pub const FB_ALIGN: u32 = 128;
+/// One 720x720 RGB565 frame (`mem::FB_BYTES`, 8100 bursts): what the scan-out engine reads per frame, less than the
+/// region (review-684 L2).
+pub const FRAME_BYTES: u32 = crate::mem::FB_BYTES as u32;
+const _: () = assert!(FRAME_BYTES.is_multiple_of(FB_ALIGN));
 
 /// The right to scan out of the display framebuffer (#684). Private field, neither Clone nor Copy: `claim` hands out
 /// the only one, once per boot, on core 0 (core 0 owns the display). No syscall or handle ever names it.
@@ -156,20 +166,25 @@ pub const FB_ALIGN: u32 = 128;
 pub struct DisplayFb {
     _p: (),
 }
+#[cfg_attr(not(target_arch = "riscv32"), allow(dead_code))]
 static FB_CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 impl DisplayFb {
-    /// The capability, if `hart` is core 0 and nobody claimed it before (this boot).
-    pub fn claim(hart: usize) -> Option<DisplayFb> {
-        claim_from(&FB_CLAIMED, hart)
+    /// The capability, if the calling hart is core 0 (read here from mhartid, never taken from the caller: review-684
+    /// L1) and nobody claimed it before (this boot).
+    #[cfg(target_arch = "riscv32")]
+    pub fn claim() -> Option<DisplayFb> {
+        claim_from(&FB_CLAIMED, crate::trap::mhartid() as usize)
     }
 }
+#[cfg_attr(not(target_arch = "riscv32"), allow(dead_code))]
 fn claim_from(flag: &core::sync::atomic::AtomicBool, hart: usize) -> Option<DisplayFb> {
     use core::sync::atomic::Ordering::AcqRel;
     (hart == 0 && !flag.swap(true, AcqRel)).then_some(DisplayFb { _p: () })
 }
 
 /// The validated scan-out source (#684): the framebuffer's cached-alias range. A type of its own, so it cannot reach
-/// `chain`/`link` (which take a `KernelBuf`), and no Clone/Copy.
+/// `chain`/`link` (which take a `KernelBuf`), and no Clone/Copy. `len` is one frame (what the engine reads),
+/// `region_len` the whole region (what `range` bounds).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ScanoutBuf {
     addr: u32,
@@ -179,12 +194,17 @@ impl ScanoutBuf {
     pub const fn addr(&self) -> u32 {
         self.addr
     }
+    /// One frame, `FRAME_BYTES` (720x720x2): the scan-out transfer length. Never the region (review-684 L2).
     pub const fn len(&self) -> u32 {
+        FRAME_BYTES
+    }
+    /// The whole framebuffer region (16 MMU pages), of which the frame is the start.
+    pub const fn region_len(&self) -> u32 {
         self.len
     }
-    /// Always false: `display` refuses an empty range.
+    /// Always false: `display` refuses a region smaller than a frame.
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        false
     }
     /// The absolute range of `[off, off + len)` inside the buffer, or None if it leaves it (or is empty).
     pub const fn range(&self, off: u32, len: u32) -> Option<(u32, u32)> {
@@ -336,11 +356,29 @@ mod tests {
         assert_eq!(m.buf(FB.hi - 64, 64, 8), Err(DmaError::ProcessMemory));
         assert_eq!(m.buf(0x483F_F000, 64, 8), Err(DmaError::ProcessMemory)); // the exec arena's top page
         let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
-        let fb = m.display(&cap).unwrap();
-        assert_eq!((fb.addr(), fb.len()), (0x4841_0000, 0x10_0000));
-        assert!(fb.len() >= 720 * 720 * 2);
-        assert!(!EXEC.touches(fb.addr() as u64, (fb.addr() + fb.len()) as u64));
-        assert!(!DATA.touches(fb.addr() as u64, (fb.addr() + fb.len()) as u64));
+        let fb = m.display(cap).unwrap();
+        assert_eq!((fb.addr(), fb.region_len()), (0x4841_0000, 0x10_0000));
+        assert!(!EXEC.touches(fb.addr() as u64, (fb.addr() + fb.region_len()) as u64));
+        assert!(!DATA.touches(fb.addr() as u64, (fb.addr() + fb.region_len()) as u64));
+    }
+
+    /// review-684 L2: the scan-out length is one frame, not the 1 MiB region (11 776 bytes, about 8 lines, more).
+    #[test]
+    fn the_scanout_length_is_one_frame() {
+        let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
+        let fb = p4_map().display(cap).unwrap();
+        assert_eq!(fb.len(), 1_036_800);
+        assert_eq!(fb.len(), 720 * 720 * 2);
+        assert_eq!(fb.len() % FB_ALIGN, 0);
+        assert_eq!(fb.region_len() - fb.len(), 11_776);
+        assert!(!fb.is_empty());
+    }
+
+    #[test]
+    fn a_region_smaller_than_a_frame_is_refused() {
+        let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
+        let m = map_with_fb(Span::new(0x4841_0000, 0x4841_0000 + 0xF_0000));
+        assert_eq!(m.display(cap), Err(DmaError::TooLong));
     }
 
     #[test]

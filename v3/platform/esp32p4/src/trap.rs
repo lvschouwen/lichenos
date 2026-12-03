@@ -24,6 +24,7 @@ csr_read!(hwlp_state, "0x7f1");
 csr_read!(pie_state, "0x7f2");
 
 csr_read!(mcounteren, "0x306");
+csr_read!(mhartid, "mhartid");
 
 /// Set mstatus.MIE: M-level interrupts are taken in M-mode from here on. A compiler memory barrier (no `nomem`):
 /// the handler writes kernel state, so loads after this call must not be cached from before it.
@@ -71,4 +72,4 @@ pub fn icm_record() -> IcmRecord {
     }
 }
 
-pub use crate::icm::{hole_info, icm_master, HoleInfo, ICM_CPU_HOLE, ICM_SYS_HOLE};
+pub use crate::icm::{hole_info, HoleInfo, ICM_CPU_HOLE, ICM_SYS_HOLE};
