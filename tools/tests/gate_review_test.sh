@@ -222,6 +222,14 @@ rv resolve 5 L1 fixed "$(git -C "$r" rev-parse HEAD)"; rv extend 5 --to HEAD 2>/
 rv resolve 5 L1 wontfix "not-worth-it"; rv verdict 5 ok-to-merge; rv extend 5 --to HEAD && ok "extend accepts a wontfix finding" || bad "extend wontfix"
 check; expect "after extend over a wontfix finding the later commit is covered" 0
 
+# wontfix on a critical or high finding is open: resolve refuses it, a hand-edited record does not pass verdict or extend
+newrepo wontfixhigh; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev high --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null; commit "fix: b (#5)" firmware/b.c
+rv resolve 5 H1 wontfix "not-worth-it" 2>/dev/null && bad "wontfix must be refused for a high finding" || ok "resolve refuses wontfix for a high finding"
+sed -i 's/status=open file=a:1/status=wontfix:not-worth-it file=a:1/' "$orch/reviews/5-rv.md"; rv verdict 5 "ok-after: H1"
+rv extend 5 --to HEAD 2>/dev/null && bad "extend over a wontfix high must be refused" || ok "extend refuses a wontfix high finding"
+check; expect "a wontfix high finding does not make ok-after: H1 ok" 1
+
 # L1: extend keeps the note of a range line; L3: normalize never freezes a branch name
 newrepo notes; commit "fix: a (#5)" firmware/a.c; commit "fix: b (#5)" firmware/b.c
 rv add 5 rv --sev low --file a:1 --summary s --fix f --range "$base..HEAD~1" >/dev/null; h1=$(git -C "$r" rev-parse HEAD~1); h2=$(git -C "$r" rev-parse HEAD)

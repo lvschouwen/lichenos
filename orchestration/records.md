@@ -47,9 +47,9 @@ One per reviewer, appended as each finding is confirmed, never only at the end (
   it resolves (a short one is kept otherwise; `fixed` never counts as coverage). `review.py normalize` converts old records once; it only
   touches hex tokens, a branch name in a range is reported as unresolved, never frozen. `deferred:#N` is the reviewer's decision to move a
   finding to follow-up issue N: N must be open (`gh issue view`), not the record's own issue and not the #642 epic, and never for a
-  critical or high finding (a deferred critical or high is read as open).
+  critical or high finding; `wontfix` is refused for those too (a wontfix or deferred critical or high is read as open).
 - Other `## ` sections (for example "phase 2") are free text and survive rewrites.
-- A review is ok when the verdict is `ok-to-merge`, or `ok-after: ids` and every listed id is fixed, verified, wontfix or deferred (a deferred critical or high does not count).
+- A review is ok when the verdict is `ok-to-merge`, or `ok-after: ids` and every listed id is fixed, verified, wontfix or deferred (a wontfix or deferred critical or high does not count).
 - `review.py extend <issue> --to <sha>` moves the range end (two-dot or three-dot, a trailing note is kept) once every finding is `verified`, `deferred` or
   `wontfix` (open and fixed still refuse). The new end must descend from the old one: a rebase that changed code gets a delta review with a fresh `--range`, there is no
   override flag. It also refuses new commits that name an issue other than the record's own and the ones its `also:` line lists.

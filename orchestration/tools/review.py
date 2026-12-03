@@ -7,7 +7,7 @@
   review resolve <issue> <id> <fixed|verified|wontfix|deferred|open> [sha-reason-or-#issue] [--reviewer R]
       verified stores the full SHA; deferred:#N needs an open follow-up issue N (gh issue view)
   review extend <issue> --to <sha> [--reviewer R]   move the range end to a descendant once every finding is
-      verified, deferred or wontfix (fixed is the implementer's claim and never counts, a deferred critical or high is open);
+      verified, deferred or wontfix (fixed is the implementer's claim and never counts, a wontfix or deferred critical or high is open);
       both range forms and a trailing note; refuses new commits that name an issue the record does not list
   review also <issue> #N [#N ...] [--reviewer R]   the reviewer names the other issues whose commits the range holds
       and was read (the `also:` line; the gate lets this record cover only commits of its own issue and these)
@@ -93,7 +93,7 @@ def cmd_extend(a):
     idx, left, op, right, note = rl
     if any(not o.is_closed(f) or f["status"] not in ("verified", "deferred", "wontfix")
            for f in (o.parse_finding(l) for l in o.section(secs, "findings")) if f):
-        o.die("a finding is not verified, deferred or wontfix (a deferred critical or high counts as open): extend the range "
+        o.die("a finding is not verified, deferred or wontfix (a wontfix or deferred critical or high counts as open): extend the range "
               "only after the reviewer verified every finding (fixed is a claim)")
     if subprocess.run(["git", "merge-base", "--is-ancestor", right, new], check=False).returncode != 0:
         o.die("%s is not a descendant of the current range end; a rebase that changed code gets a delta review with "
@@ -269,6 +269,9 @@ def cmd_resolve(a):
             o.die("follow-up issue %s is not open (or gh cannot read it); open one first" % a.detail)
     if a.status == "wontfix" and not a.detail:
         o.die("wontfix needs a reason")
+    if a.status == "wontfix" and any(f and f["id"] == a.id and f["severity"] in ("critical", "high")
+                                     for f in (o.parse_finding(l) for l in o.section(secs, "findings"))):
+        o.die("a critical or high finding cannot be waved off as wontfix: fix it or the verdict is not ok")
     token = a.status
     if a.detail and a.status != "open":
         token += ":" + re.sub(r"\s+", "-", o.clean(a.detail))

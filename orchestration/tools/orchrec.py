@@ -197,8 +197,9 @@ def parse_review(text):
 
 
 def is_closed(f):
-    """A finding is closed when fixed, verified, wontfix or deferred; a deferred critical or high one stays open (#686)."""
-    return f["status"] in CLOSED and not (f["status"] == "deferred" and f["severity"] in ("critical", "high"))
+    """A finding is closed when fixed, verified, wontfix or deferred; a wontfix or deferred critical or high one stays
+    open, so a record edit cannot wave a serious finding off (#686)."""
+    return f["status"] in CLOSED and not (f["status"] in ("deferred", "wontfix") and f["severity"] in ("critical", "high"))
 
 
 def verdict_ok(rev):
