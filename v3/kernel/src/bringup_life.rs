@@ -12,21 +12,28 @@ use crate::smp::{self, Link};
 use lichen_kcore::check::Tally;
 
 /// `core1.pma`: core 1 programmed `core1_entries` over the ROM table in `kmain1` and reads every one back; no entry is
-/// locked and the uncached PSRAM alias is read-only for M there too (#662's alias rule).
+/// locked and the uncached PSRAM alias is read-only for M there too (#662's alias rule). The table core 1 read before
+/// programming is reported, not assumed (review-662a L2): programmable, and which entries were in use (the ROM's: 15).
 pub fn core1_pma(t: &mut Tally, l: &mut Option<Link>) {
     let Some(l) = l.as_mut() else { return };
     begin("core1.pma");
     let r = l.call(smp::OP_PMA, [0; 6], 100).map(|m| m.a);
     let want = (1 << lichen_kcore::pma::core1_entries().len()) - 1;
-    let ok = r.is_some_and(|a| a[0] == smp::PMA_OK && a[1] == want && a[2] == 0 && a[3] == 1);
+    let ok = r.is_some_and(|a| a[0] == smp::PMA_OK && a[1] == want && a[2] == 0 && a[3] == 1 && a[4] >> 31 == 1);
     let a = r.unwrap_or([u32::MAX; 6]);
     record(
         t,
         "core1.pma",
         Some(ok),
         format_args!(
-            "status {} (1 = programmed over the ROM table), entries read back {:#x} of {want:#x}, {} locked, alias rule {}",
-            a[0], a[1], a[2], a[3]
+            "status {} (1 = programmed over the ROM table), entries read back {:#x} of {want:#x}, {} locked, alias rule {}; \
+             before: programmable {}, entries in use {:#06x}",
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4] >> 31,
+            a[4] & 0xFFFF
         ),
     );
 }

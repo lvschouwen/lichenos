@@ -163,6 +163,7 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     let mut t = Tally::new();
 
     record(&mut t, "boot.hart", Some(hartid() == 0 && hart == 0), format_args!("mhartid={} a0={hart}", hartid()));
+    let handoff = crate::bootstate::handoff(&info);
     boot_info_row(&mut t, a1, info);
     if PLATFORM_ROWS {
         crate::bringup_flash::run(&mut t);
@@ -242,8 +243,10 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
         // Core-local U rows go last: a hang there must not hide the rows before them.
         crate::bringup_u::core_local_rows(&mut t);
         let psram = crate::bringup_psram::run(&mut t);
-        crate::bringup_map::nc_store(&mut t, psram);
+        crate::bringup_map::nc_store(&mut t, psram.is_some());
         crate::bringup_apm::core0(&mut t);
+        // #682: the degraded-boot gate over what this boot measured, then each reason injected
+        crate::bringup_gate::run(&mut t, handoff, [pma.ok(), crate::smp::core1_pma() == crate::smp::PMA_OK], psram);
     }
     // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).
     crate::bringup_core1::park(&mut t, core1);

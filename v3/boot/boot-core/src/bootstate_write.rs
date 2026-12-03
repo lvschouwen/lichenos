@@ -303,6 +303,22 @@ pub fn confirm<F: FlashWrite>(
     Confirm { good, backstop_cleared }
 }
 
+/// The kernel's 10 s confirm (#682): `confirm`, where a `degraded` boot (the gate started no apps) counts as SAFE:
+/// no GOOD for a slot whose apps never ran, the backstop still cleared. The kernel's `confirm_good` and the composed
+/// crash-loop model (tests/crash_loop.rs) both call this, so neither keeps its own copy of the rule (review-681 L4).
+pub fn confirm_boot<F: FlashWrite>(
+    flash: Option<&mut F>,
+    info: Option<&BootInfo>,
+    degraded: bool,
+    clear_backstop: impl FnOnce() -> bool,
+) -> Confirm {
+    let mut info = info.copied();
+    if let Some(i) = info.as_mut().filter(|_| degraded) {
+        i.flags |= bootinfo::FLAG_SAFE;
+    }
+    confirm(flash, info.as_ref(), clear_backstop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +668,22 @@ mod tests {
         assert_eq!(c, Confirm { good: Good::Failed(WriteError::Flash), backstop_cleared: false });
         let c = confirm::<Nor>(None, Some(&ok), || panic!("no clear without the flash"));
         assert!(!c.backstop_cleared);
+    }
+
+    /// #682: a degraded boot is confirmed as SAFE (no write, the clear); a healthy one as `confirm` does; without a
+    /// BootInfo degraded changes nothing.
+    #[test]
+    fn a_degraded_confirm_writes_no_good() {
+        let (a, b, _) = two_records(40, 1);
+        let ok = info(1, 0, bootinfo::SKIPPED_NONE, Reason::None);
+        let mut n = Nor::new(&a, &b);
+        let c = confirm_boot(Some(&mut n), Some(&ok), true, || true);
+        assert_eq!((c, n.ops), (Confirm { good: Good::Safe, backstop_cleared: true }, 0));
+        let mut n = Nor::new(&a, &b);
+        let c = confirm_boot(Some(&mut n), Some(&ok), false, || true);
+        assert!(matches!(c.good, Good::Wrote(r) if r.slots[1].state == State::Good) && c.backstop_cleared);
+        let c = confirm_boot::<Nor>(None, None, true, || panic!("no clear without a BootInfo"));
+        assert_eq!(c, Confirm { good: Good::NoBootInfo, backstop_cleared: false });
     }
 
     struct Flaky(Nor, u32);

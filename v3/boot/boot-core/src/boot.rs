@@ -118,8 +118,9 @@ pub fn select<F: FlashRead, C: Console>(
     let opts = VerifyOpts { chip_id: cfg.chip_id, require_hash: true };
     let mut last: Option<(Plan, image::Verified)> = None;
     let mut verify = |s: u8| -> Result<(), Reason> {
-        tick(); // the watchdog, between slots as well as per chunk
-                // never: `Seen::normal` drops a slot without a partition and `crashloop` never tries one (review-681 L2)
+        // the watchdog, between slots as well as per chunk
+        tick();
+        // never: `Seen::normal` drops a slot without a partition and `crashloop` never tries one (review-681 L2)
         let Some(p) = slots[s as usize] else { return Err(Reason::None) };
         con.puts("step: load ");
         con.name(&p.name);

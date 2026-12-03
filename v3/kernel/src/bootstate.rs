@@ -14,7 +14,6 @@
 //! Bootstate is not written without a BootInfo (load-ram) or when its layout_id is not the v3 layout's.
 use crate::global::Global;
 use crate::platform::hw::{self, flash::Fail, flash::SpiFlash};
-#[cfg(not(feature = "check"))]
 use boot_core::bootinfo::BootInfoError;
 use boot_core::bootinfo::{self, BootInfo};
 use boot_core::bootstate::State;
@@ -133,18 +132,31 @@ impl core::fmt::Display for Boot {
     }
 }
 
+/// What kmain found in a1, for the degraded-boot gate and the health policy (kcore `gate::Handoff`, host-tested there).
+/// check-b has no gate rows (they need check-a's PSRAM).
+#[cfg_attr(feature = "check-b", allow(dead_code))]
+pub fn handoff(info: &Option<Result<BootInfo, BootInfoError>>) -> lichen_kcore::gate::Handoff {
+    use lichen_kcore::gate::Handoff;
+    match info {
+        None => Handoff::LoadRam,
+        Some(Err(_)) => Handoff::Invalid,
+        Some(Ok(i)) => Handoff::Stage {
+            safe: i.flags & bootinfo::FLAG_SAFE != 0,
+            trial: i.flags & bootinfo::FLAG_TRIAL != 0,
+            reset_reason: i.reset_reason[0],
+        },
+    }
+}
+
 #[cfg(not(feature = "check"))]
 /// `on_boot` for whatever kmain recognised in a1 (prod's entry, before anything else touches the hardware).
 pub fn at_boot(info: Option<Result<BootInfo, BootInfoError>>) -> Boot {
-    // A stage boot (or the health bench image): the crash path stores and resets from here on (#659 phase 2).
-    match &info {
-        Some(Ok(i)) => crate::health::arm(crate::health::BootFacts {
-            stage: true,
-            trial: i.flags & bootinfo::FLAG_TRIAL != 0,
-            reset_reason: i.reset_reason[0],
-        }),
-        _ if cfg!(feature = "health-bench") => crate::health::arm(crate::health::BootFacts::default()),
-        _ => {}
+    // A stage boot, a bad BootInfo too (review-681 L5: a stage ran and its RWDT is live), or the health bench image:
+    // the crash path stores and resets from here on (#659 phase 2).
+    match handoff(&info).boot_facts() {
+        Some(f) => crate::health::arm(f),
+        None if cfg!(feature = "health-bench") => crate::health::arm(crate::health::BootFacts::default()),
+        None => {}
     }
     match info {
         None => Boot::NoBootInfo,
@@ -159,12 +171,9 @@ pub fn at_boot(info: Option<Result<BootInfo, BootInfoError>>) -> Boot {
 #[cfg_attr(any(feature = "check", feature = "health-bench"), allow(dead_code))]
 pub fn confirm_good(degraded: bool) -> bw::Confirm {
     // SAFETY: core 0; `on_boot` wrote it before anything that calls this ran.
-    let mut info = unsafe { *BOOTED.get() };
-    if let Some(i) = info.as_mut().filter(|_| degraded) {
-        i.flags |= bootinfo::FLAG_SAFE; // the writer's SAFE rule: no GOOD, the backstop cleared
-    }
+    let info = unsafe { *BOOTED.get() };
     let mut f = SpiFlash::take();
-    bw::confirm(f.as_mut(), info.as_ref(), hw::backstop::confirm)
+    bw::confirm_boot(f.as_mut(), info.as_ref(), degraded, hw::backstop::confirm)
 }
 
 /// The health bench image (#659 phase 2, feature `health-bench`): `confirm_good` against a RAM copy of bootstate A/B,
@@ -237,7 +246,9 @@ pub mod dry {
             }
             BootInfo { slot, layout_id: layout::LAYOUT_ID, sha256, ..BootInfo::default() }
         });
-        dry.confirm = Some(bw::confirm(Some(&mut sink), Some(&info), || true));
+        // A degraded bench run (`safe`) confirms as prod would: no GOOD.
+        let degraded = crate::health::degraded().is_some();
+        dry.confirm = Some(bw::confirm_boot(Some(&mut sink), Some(&info), degraded, || true));
         dry.after = bw::read_current(&mut sink).ok().and_then(|c| c.rec);
         dry
     }

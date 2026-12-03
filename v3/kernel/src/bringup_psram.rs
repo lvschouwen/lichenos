@@ -133,15 +133,16 @@ fn unload(owners: &[usize]) {
 }
 
 /// The PSRAM rows; returns whether PSRAM came up and is mapped (later rows that touch it need that, #662 M2).
-pub fn run(t: &mut Tally) -> bool {
+pub fn run(t: &mut Tally) -> Option<usize> {
     begin("psram.init");
     let info = match psram::up() {
         Ok(i) => i,
         Err(why) => {
             record(t, "psram.init", Some(false), format_args!("{why} failed: no PSRAM rows"));
-            return false;
+            return None;
         }
     };
+    let size = Some(info.size_bytes as usize);
     let tune = info.tuned.map(|t| (t.phase_id as u32, t.data_dl, t.dqs_dl)).unwrap_or_default();
     let cpu = hw::clock::measure_mhz();
     let mhz = hw::psram::current_mhz();
@@ -173,7 +174,7 @@ pub fn run(t: &mut Tally) -> bool {
             tune.2
         ),
     );
-    let Some((a, ax, b)) = alloc_rows(t) else { return true };
+    let Some((a, ax, b)) = alloc_rows(t) else { return size };
     limit_row(t);
     let a_sp = view_of(&a);
     own_rows(t, &a, &b, a_sp);
@@ -182,7 +183,7 @@ pub fn run(t: &mut Tally) -> bool {
     icache_row(t);
     let errs = psram::mspi_errors();
     record(t, "psram.mspi", Some(errs == 0), format_args!("MSPI FIFO error flags {errs:#x} after the rows (want 0)"));
-    true
+    size
 }
 
 /// Owners 0 and 1 get a data block each; an exec block for 0; a block over 0's quota is refused.

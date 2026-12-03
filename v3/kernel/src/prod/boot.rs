@@ -13,7 +13,7 @@ const CPU_TOL_PCT: u32 = 1;
 const UP_MS: u64 = 2000;
 
 /// kmain's prod path: boot, start the apps, then serve them for good.
-pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) -> ! {
+pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, handoff: gate::Handoff) -> ! {
     platform::init();
     hw::uart::spin(2_000_000); // under load-ram esptool is still reading the MEM_END reply
     kprintln!("");
@@ -48,9 +48,11 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot) ->
     let mut l = start_core1();
     // #682 K1: the degraded-boot gate, before any app is loaded. A degraded boot keeps core 1 in its mailbox loop
     // (no OP_PROCS: no apps, no tick), core 0 serves the console, and the watch expects core 0's heartbeat only.
-    let safe = crate::bootstate::booted().is_some_and(|i| i.flags & boot_core::bootinfo::FLAG_SAFE != 0)
-        || crate::health::bench_safe();
-    let degraded = gate::gate(&gate::Facts { safe, pma: [pma0, smp::core1_pma() == smp::PMA_OK], psram_bytes: psram });
+    let boot = match crate::health::bench_safe() {
+        true => gate::Handoff::Stage { safe: true, trial: false, reset_reason: 0 },
+        false => handoff,
+    };
+    let degraded = gate::gate(&gate::Facts { boot, pma: [pma0, smp::core1_pma() == smp::PMA_OK], psram_bytes: psram });
     crate::health::set_degraded(degraded);
     let n = match degraded {
         None => {

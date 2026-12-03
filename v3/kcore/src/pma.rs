@@ -165,6 +165,47 @@ pub fn applied(t: &[Entry; ENTRIES], entries: &[(usize, Entry)]) -> [Entry; ENTR
     out
 }
 
+/// Core 1's PMA outcome (#659 W2-A); the values are smp.rs's `PMA_*` status words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum Core1Pma {
+    /// `core1_entries` written and every one read back.
+    Ok = 1,
+    /// The table was not the ROM's: left alone.
+    NotRom = 2,
+    /// Written, but an entry did not read back.
+    Mismatch = 3,
+}
+
+/// The mask of `entries` that `t` holds as written (bit n = entries[n]).
+pub fn readback_mask(t: &[Entry; ENTRIES], entries: &[(usize, Entry)]) -> u32 {
+    entries.iter().enumerate().fold(0, |m, (n, &(i, e))| m | ((t[i] == e) as u32) << n)
+}
+
+/// Core 1's decision on the table it read before programming (review-662a L2: core 1's ROM state is read, not
+/// assumed): None = program `core1_entries`, Some(NotRom) = leave it alone.
+pub fn core1_plan(before: &[Entry; ENTRIES]) -> Option<Core1Pma> {
+    (!programmable_with(before, &core1_entries())).then_some(Core1Pma::NotRom)
+}
+
+/// Core 1's outcome from the table it read back after programming.
+pub fn core1_outcome(after: &[Entry; ENTRIES]) -> Core1Pma {
+    let e = core1_entries();
+    if readback_mask(after, &e) == (1 << e.len()) - 1 {
+        Core1Pma::Ok
+    } else {
+        Core1Pma::Mismatch
+    }
+}
+
+/// What core 1 saw before programming, for the `core1.pma` row: bit 31 = `core1_plan` would program, bits 0..15 =
+/// the entries in use (valid or a mode set; the ROM's is entry 15 alone).
+pub fn core1_seen(before: &[Entry; ENTRIES]) -> u32 {
+    let in_use = |e: &Entry| e.cfg & EN != 0 || e.cfg >> MODE_SHIFT != 0;
+    let used = before.iter().enumerate().fold(0, |m, (i, e)| m | (in_use(e) as u32) << i);
+    ((core1_plan(before).is_none() as u32) << 31) | used
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,15 +362,48 @@ mod tests {
         assert!(!alias_rule_ok(&programmed(&e)));
     }
 
-    /// Both harts get one table, and it is programmable from the ROM state on either.
+    /// Core 1's table, judged against literal attributes rather than against core 0's function (review-662a L2: the
+    /// old comparison of `core1_entries` with `kernel_entries` could not fail), and its decisions over tables that are
+    /// not the ROM's.
     #[test]
-    fn core1_table_matches_core0_everywhere() {
-        let (t0, t1) = (programmed(&kernel_entries()), programmed(&core1_entries()));
-        assert!(programmable_with(&rom_table(), &core1_entries()));
-        for a in (0u32..=0xFFFF).map(|i| i << 16) {
-            assert_eq!(lookup(&t0, a), lookup(&t1, a), "{a:#x}");
-        }
+    fn core1_programs_the_expected_attributes_or_refuses() {
+        let t1 = applied(&rom_table(), &core1_entries());
+        let at = |a: u32| lookup(&t1, a).map(|d| (d.perm, d.cacheable, d.locked));
+        assert_eq!(at(0x4FF0_0000), Some((RWX, true, false)), "L2MEM");
+        assert_eq!(at(0x4FFF_FFFC), Some((RWX, true, false)), "L2MEM end");
+        assert_eq!(at(0x4000_0000), Some((RWX, true, false)), "flash");
+        assert_eq!(at(0x4800_0000), Some((RWX, true, false)), "PSRAM cached");
+        assert_eq!(at(0x4BFF_FFFC), Some((RWX, true, false)), "PSRAM cached end");
+        assert_eq!(at(0x4400_0000), Some((0, true, false)), "gap 1 fenced");
+        assert_eq!(at(0x4C00_0000), Some((0, true, false)), "gap 2 fenced");
+        assert_eq!(at(0x4FBF_FFFC), Some((0, true, false)), "gap 2 end fenced");
+        assert_eq!(at(0x8800_0000), Some((R, false, false)), "PSRAM uncached alias read-only");
+        assert_eq!(at(0x4FC0_0000), Some((RWX, true, false)), "the ROM whitelist above gap 2");
+        assert_eq!(at(0x6000_0000), None, "outside every entry");
         assert!(alias_rule_ok(&t1));
+
+        // the ROM state: programmed, and read back whole
+        assert_eq!(core1_plan(&rom_table()), None);
+        assert_eq!(core1_outcome(&t1), Core1Pma::Ok);
+        assert_eq!(core1_seen(&rom_table()), 1 << 31 | 1 << ROM_ENTRY);
+        // not the ROM's: entry 15 different, a kernel slot used, a kernel slot locked
+        let mut other = rom_table();
+        other[ROM_ENTRY] = napot(0x4000_0000, 128 << 20, RWX);
+        let mut used = rom_table();
+        used[6] = napot(0x4FF0_0000, 0x1000, RWX);
+        let mut locked = rom_table();
+        locked[2].cfg |= LOCK;
+        for t in [other, used, locked] {
+            assert_eq!(core1_plan(&t), Some(Core1Pma::NotRom), "{t:x?}");
+            assert_eq!(core1_seen(&t) >> 31, 0);
+        }
+        assert_eq!(core1_seen(&used) & 0xFFFF, 1 << 6 | 1 << ROM_ENTRY);
+        // an entry that did not read back
+        let mut bad = t1;
+        bad[6].cfg |= W;
+        assert_eq!(core1_outcome(&bad), Core1Pma::Mismatch);
+        assert_eq!(readback_mask(&bad, &core1_entries()), 0x3F);
+        assert_eq!(core1_outcome(&rom_table()), Core1Pma::Mismatch);
     }
 
     /// #647 item 3: programming the table changes no cacheability L2 serves, so neither hart needs L2 maintenance for

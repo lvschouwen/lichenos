@@ -96,7 +96,8 @@ pub const OP_LIFE: u32 = 15;
 #[cfg(feature = "check")]
 pub const OP_STOP: u32 = 16;
 /// check: core 1 reads its PMA back. Reply a = [`C1_PMA` status, mask of `core1_entries` that read back, entries with
-/// the L bit, the alias rule (#662) holds on the table it read, 0, 0].
+/// the L bit, the alias rule (#662) holds on the table it read, `pma::core1_seen` of the table before programming
+/// (review-662a L2), 0].
 #[cfg(feature = "check")]
 pub const OP_PMA: u32 = 17;
 /// Set on every reply.
@@ -116,13 +117,12 @@ static CTL_C0: Spsc<Msg, CTL_QLEN> = Spsc::new();
 /// Core 1's PMA (#659 W2 A, review-662a): what `kmain1` found and did, before UP. Core 1 runs app code and reads app
 /// memory in PSRAM, so it programs the kernel's table over the ROM's itself (the PMA CSRs are per hart).
 pub const PMA_UNSET: u32 = 0;
-/// `core1_entries` written and every one read back.
-pub const PMA_OK: u32 = 1;
-/// The table was not the ROM's: left alone.
-pub const PMA_NOT_ROM: u32 = 2;
-/// Written, but an entry did not read back.
-pub const PMA_MISMATCH: u32 = 3;
+/// `core1_entries` written and every one read back (kcore `pma::Core1Pma`, host-tested there).
+pub const PMA_OK: u32 = lichen_kcore::pma::Core1Pma::Ok as u32;
 static C1_PMA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(PMA_UNSET);
+/// `pma::core1_seen` of the table core 1 read before it programmed (review-662a L2), for the `core1.pma` row.
+#[cfg(feature = "check")]
+static C1_PMA_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Core 1's PMA status, from core 0 after UP (`kmain1` stores it before its UP push).
 pub fn core1_pma() -> u32 {
@@ -132,29 +132,25 @@ pub fn core1_pma() -> u32 {
 /// Program this hart's PMA with `core1_entries` over the ROM table and read it back (core 1, before UP).
 fn program_pma() -> u32 {
     use lichen_kcore::pma as ka;
-    let mut table = [ka::Entry::default(); ka::ENTRIES];
-    for (i, e) in table.iter_mut().enumerate() {
-        let (cfg, addr) = hw::pma::read(i);
-        *e = ka::Entry { cfg, addr };
-    }
-    if !ka::programmable_with(&table, &ka::core1_entries()) {
-        return PMA_NOT_ROM;
+    let before = pma_table();
+    #[cfg(feature = "check")]
+    C1_PMA_SEEN.store(ka::core1_seen(&before), core::sync::atomic::Ordering::Relaxed);
+    if let Some(refused) = ka::core1_plan(&before) {
+        return refused as u32;
     }
     for (i, e) in ka::core1_entries() {
         hw::pma::write(i, e.cfg, e.addr);
     }
     hw::pma::fence();
-    if pma_readback() == (1 << ka::core1_entries().len()) - 1 {
-        PMA_OK
-    } else {
-        PMA_MISMATCH
-    }
+    ka::core1_outcome(&pma_table()) as u32
 }
 
-/// The mask of `core1_entries` this hart's PMA holds.
-fn pma_readback() -> u32 {
-    let e = lichen_kcore::pma::core1_entries();
-    e.iter().enumerate().fold(0, |m, (n, (i, x))| m | ((hw::pma::read(*i) == (x.cfg, x.addr)) as u32) << n)
+/// This hart's PMA table as it reads back.
+fn pma_table() -> [lichen_kcore::pma::Entry; lichen_kcore::pma::ENTRIES] {
+    core::array::from_fn(|i| {
+        let (cfg, addr) = hw::pma::read(i);
+        lichen_kcore::pma::Entry { cfg, addr }
+    })
 }
 /// The word OP_COHERE stores to (bench evidence for the shared L1 DCache).
 #[cfg(feature = "check")]
@@ -650,12 +646,12 @@ extern "C" fn kmain1() -> ! {
             OP_LIFE => crate::bringup_life::stage(m.a[0]),
             #[cfg(feature = "check")]
             OP_PMA => {
-                let t: [lichen_kcore::pma::Entry; lichen_kcore::pma::ENTRIES] = core::array::from_fn(|i| {
-                    let (cfg, addr) = hw::pma::read(i);
-                    lichen_kcore::pma::Entry { cfg, addr }
-                });
-                let locks = t.iter().filter(|e| e.cfg & lichen_kcore::pma::LOCK != 0).count() as u32;
-                [core1_pma(), pma_readback(), locks, lichen_kcore::pma::alias_rule_ok(&t) as u32, 0, 0]
+                use lichen_kcore::pma as ka;
+                let t = pma_table();
+                let locks = t.iter().filter(|e| e.cfg & ka::LOCK != 0).count() as u32;
+                let read_back = ka::readback_mask(&t, &ka::core1_entries());
+                let seen = C1_PMA_SEEN.load(core::sync::atomic::Ordering::Relaxed);
+                [core1_pma(), read_back, locks, ka::alias_rule_ok(&t) as u32, seen, 0]
             }
             #[cfg(feature = "check")]
             OP_BOOT => {

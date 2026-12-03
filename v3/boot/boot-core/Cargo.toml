@@ -22,6 +22,11 @@ md5_ref = { package = "md-5", version = "0.11", default-features = false }
 # The composed crash-loop model (tests/crash_loop.rs, #681) runs the kernel's side from its own crate.
 lichen-kcore = { path = "../../kcore" }
 
+# The composed model drives the kernel's bootstate writer (review-681 L4).
+[[test]]
+name = "crash_loop"
+required-features = ["writer"]
+
 [[example]]
 name = "verify"
 required-features = ["loader"]

@@ -185,6 +185,14 @@ pub struct PmaBoot {
     locks: u32,
 }
 
+impl PmaBoot {
+    /// Core 0 runs on the kernel's table, as prod's `boot::pma` decides it (the degraded-boot gate's core 0 fact).
+    #[cfg_attr(feature = "check-b", allow(dead_code))]
+    pub fn ok(&self) -> bool {
+        self.rom && self.read_back
+    }
+}
+
 /// The PMA manager, in the preamble both check halves share (#662 M1): the kernel's entries (`kcore::pma`: L2MEM,
 /// flash and PSRAM cacheable RWX, two fences, the uncached PSRAM alias read-only) over the ROM table, unlocked, as
 /// prod's `boot::pma` does. A table that is not the ROM's is left alone (`map.table` then fails).
