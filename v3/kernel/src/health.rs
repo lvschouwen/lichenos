@@ -212,14 +212,15 @@ pub fn poll() {
     }
 }
 
+#[cfg(all(feature = "crash-test", feature = "health-bench"))]
+compile_error!("crash-test and health-bench are separate bench images: build one or the other");
+
 /// The #681 checklist kernel (feature `crash-test`): a recorded panic `AFTER_MS` after every confirm, before stable.
 ///
 /// Bench (review-685 L3): flash it into ONE slot only, with a prod kernel GOOD in the other. In both slots (or as the
 /// only bootable slot, today's table) the badge alternates SAFE boots forever and needs a USB reflash. Its normal boots
 /// confirm it GOOD, so after checklist step 3 reflash that slot with prod: otherwise a GOOD fallback is left behind that
 /// panics 15 s into every boot.
-#[cfg(all(feature = "crash-test", feature = "health-bench"))]
-compile_error!("crash-test and health-bench are separate bench images: build one or the other");
 #[cfg(feature = "crash-test")]
 mod crash_test {
     use crate::global::Global;
