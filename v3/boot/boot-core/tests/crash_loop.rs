@@ -437,6 +437,7 @@ fn every_combination_recovers_when_it_can() {
         }
     }
     assert_eq!(n, 5 * 5 * 4 * 4 * 2 * 8 * 3 * 2 * 3);
+    // #685: the looping-slot gap; its fix flips this to 0 and adds AppsCrashEarly to the model
     assert_eq!(gaps, 8, "the known gap's cases (looping_gap): a change here is a policy change");
 }
 
