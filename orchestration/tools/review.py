@@ -238,6 +238,22 @@ def open_issue(num):
     return r.returncode == 0 and r.stdout.strip() == "OPEN"
 
 
+def verified_refusal(rl, sha):
+    """Why a verified SHA cannot count, or None: it must be one non-merge commit inside the range or after its end
+    (a fix elsewhere gets a delta review with a fresh --range; a merge brings in commits nobody read)."""
+    _, left, _, right, _ = rl
+    parents = subprocess.run(["git", "rev-list", "--parents", "-n", "1", sha], capture_output=True, text=True,
+                             check=False).stdout.split()
+    if len(parents) > 2:
+        return "%s is a merge commit" % sha[:12]
+    inside = subprocess.run(["git", "rev-list", "%s..%s" % (left, right)], capture_output=True, text=True,
+                            check=False).stdout.split()
+    after = subprocess.run(["git", "merge-base", "--is-ancestor", right, sha], check=False).returncode == 0
+    if sha not in inside and not after:
+        return "%s lies neither in the record's range nor after its end" % sha[:12]
+    return None
+
+
 def cmd_resolve(a):
     path = target(a)
     head, secs = load(path)
@@ -251,11 +267,10 @@ def cmd_resolve(a):
             o.die("verified needs a sha that resolves to a commit here (the gate counts only full SHAs)")
         a.detail = full or a.detail
     if a.status == "verified":
-        left = (range_line(head) or (None,) * 5)[1]
-        if not left or subprocess.run(["git", "merge-base", "--is-ancestor", left, a.detail],
-                                      check=False).returncode != 0:
-            o.die("verified needs a sha that descends from the record's range base (a fix outside the reviewed branch "
-                  "gets a delta review with a fresh --range)")
+        rl = range_line(head)
+        why = verified_refusal(rl, a.detail) if rl else "the record's range does not resolve to <sha>..<sha> here"
+        if why:
+            o.die("verified: " + why)
     if a.status == "deferred":
         if not (a.detail and re.fullmatch(r"#\d+", a.detail)):
             o.die("deferred needs the follow-up issue as #N")

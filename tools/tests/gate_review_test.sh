@@ -204,6 +204,17 @@ git -C "$r" update-ref refs/heads/lone "$(git -C "$r" commit-tree -m lone "$(git
 lone=$(git -C "$r" rev-parse lone)
 rv resolve 5 M1 verified "$lone" 2>/dev/null && bad "a verified sha outside the range base's history must be refused" || ok "verified needs a sha descending from the range base"
 
+# L9: a verified sha is one non-merge commit in the range or after its end; a merge of main into the branch is refused
+newrepo vmerge; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null; a1=$(git -C "$r" rev-parse HEAD)
+git -C "$r" checkout -q -b mainline "$base"; commit "docs: elsewhere" docs/e.md; git -C "$r" checkout -q main
+git_t -C "$r" merge -q --no-ff -m "merge mainline into the branch (#5)" mainline; mg=$(git -C "$r" rev-parse HEAD)
+rv resolve 5 M1 verified "$mg" 2>/dev/null && bad "a merge commit must be refused as verified" || ok "verified refuses a merge commit"
+rv resolve 5 M1 verified "$(git -C "$r" rev-parse mainline)" 2>/dev/null && bad "a commit outside the range must be refused" || ok "verified refuses a commit outside the range and not after its end"
+rv resolve 5 M1 verified "$a1" && ok "verified accepts a commit inside the range" || bad "verified in range"
+commit "fix: after (#5)" firmware/b.c
+rv resolve 5 M1 verified "$(git -C "$r" rev-parse HEAD)" && ok "verified accepts a commit after the range end" || bad "verified after"
+
 # M3: deferred for critical or high is refused, so are the record's own issue and the epic; a deferred C/H is open
 newrepo defer; commit "fix: a (#5)" firmware/a.c
 rv add 5 rv --sev high --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null; rv add 5 rv --sev low --file a:2 --summary s --fix f >/dev/null
@@ -253,9 +264,10 @@ grep -q "merge drops side" <<<"$out" && ok "the refusal names the merge commit" 
 
 # L2 (#686): an octopus merge is refused explicitly
 newrepo octopus; git -C "$r" checkout -q -b s1 "$base"; commit "docs: s1" docs/s1.md; git -C "$r" checkout -q -b s2 "$base"; commit "docs: s2" docs/s2.md
-git -C "$r" checkout -q main; git_t -C "$r" merge -q --no-ff -m "octopus" s1 s2 2>/dev/null
+git -C "$r" checkout -q main; git_t -C "$r" merge -q --no-ff -m "merge s1 s2 (#5)" s1 s2 2>/dev/null
+review 5 rv ok-to-merge
 check; expect "an octopus merge is refused" 1
-grep -q "octopus" <<<"$out" && ok "the refusal says octopus" || bad "octopus text: $out"
+grep -q "is an octopus merge" <<<"$out" && ok "the refusal says octopus" || bad "octopus text: $out"
 
 # M3: agent and skill definitions are policy, reviewed like code
 newrepo policy; commit "docs: tidy agent (#5)" .claude/agents/lichen-implementer.md

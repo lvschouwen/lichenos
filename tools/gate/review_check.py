@@ -4,7 +4,7 @@
   review_check.py BASE SHA
 
 Every commit in BASE..SHA (without a valid BASE: the commits no remote has) that touches anything beyond docs
-(paths whose select.classify reason is "docs"; a merge counts by what it adds beyond its parents, git diff-tree --cc) needs an issue in its subject ("(#N)") and must be covered by an ok review record
+(paths whose select.classify reason is "docs"; a merge counts by what it changes against an automatic re-merge, git show --remerge-diff; an octopus merge is refused) needs an issue in its subject ("(#N)") and must be covered by an ok review record
 (orchrec.verdict_ok, the rule recover.py uses for "ready to merge"): the commit lies in the "range:" of an ok record
 (full SHAs only, <sha40>..<sha40> or <sha40>...<sha40>, as review.py stores it), or is a commit a finding of that record
 names as verified: (by SHA or by patch-id, so a rebase or a cherry-pick keeps coverage; fixed: never counts). A record
