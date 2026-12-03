@@ -29,7 +29,7 @@ else
   echo "skipped: no nightly miri (rustup component add --toolchain nightly miri rust-src)"
 fi
 
-step "python tests (bench report, image check, licence check)"
+step "python tests (bench report, image check, licence check, notices)"
 python3 -I -m unittest discover -s tools -p 'test_*.py'
 
 # The pre-push gate selector and its tests live in the repo-level tools/ (#666); cheap, and a wrong selector would
@@ -190,6 +190,9 @@ echo "prod load gate: $PROD_LOAD_LIMIT bytes (#659, checked in the image check)"
 
 step "licences (MIT or Apache-2.0 only)"
 python3 -I tools/check_licences.py
+
+step "third-party notices are current (#687)"
+python3 -I tools/gen_notices.py --check
 
 step "boot stage (#615): its own workspace and gate"
 ./boot/check.sh
