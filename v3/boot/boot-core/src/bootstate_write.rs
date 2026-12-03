@@ -286,19 +286,7 @@ pub fn confirm<F: FlashWrite>(
     if info.flags & (bootinfo::FLAG_SAFE | bootinfo::FLAG_CRASH) != 0 {
         return Confirm { good: Good::Safe, backstop_cleared: clear_backstop() };
     }
-    let good = match info {
-        i if i.layout_id == LAYOUT_ID => {
-            let mut sha8 = [0u8; 8];
-            sha8.copy_from_slice(&i.sha256[..8]);
-            match flash.map(|f| update(f, Change::Good { slot: i.slot & 1, sha8 })) {
-                Some(Ok(Some(r))) => Good::Wrote(r),
-                Some(Ok(None)) => Good::Already,
-                Some(Err(e)) => Good::Failed(e),
-                None => Good::Failed(WriteError::Flash),
-            }
-        }
-        _ => Good::NoWrite,
-    };
+    let good = if info.layout_id == LAYOUT_ID { write_good(flash, info) } else { Good::NoWrite };
     let backstop_cleared = !matches!(good, Good::Failed(_)) && clear_backstop();
     Confirm { good, backstop_cleared }
 }
@@ -317,6 +305,32 @@ pub fn confirm_boot<F: FlashWrite>(
         i.flags |= bootinfo::FLAG_SAFE;
     }
     confirm(flash, info.as_ref(), clear_backstop)
+}
+
+/// At stable (`STABLE_MS` healthy, #681 K2): a crash-loop boot that ran its apps (FLAG_CRASH, not SAFE, not
+/// `degraded`) is the slot the policy recovered to, typically the other slot from count 6. Its 10 s confirm wrote no
+/// GOOD (`confirm`: the run's reference stays put while the run lasts); now that it is over, GOOD + preferred, so the
+/// next reset boots this slot rather than the one that crashed. None when there is nothing to write: no BootInfo, not
+/// such a boot, or a foreign layout.
+pub fn stable<F: FlashWrite>(flash: Option<&mut F>, info: Option<&BootInfo>, degraded: bool) -> Option<Good> {
+    let i = info?;
+    let recovered = i.flags & bootinfo::FLAG_CRASH != 0 && i.flags & bootinfo::FLAG_SAFE == 0 && !degraded;
+    if !recovered || i.layout_id != LAYOUT_ID {
+        return None;
+    }
+    Some(write_good(flash, i))
+}
+
+/// The booted slot GOOD + preferred, bound to its sha256[0..8].
+fn write_good<F: FlashWrite>(flash: Option<&mut F>, i: &BootInfo) -> Good {
+    let mut sha8 = [0u8; 8];
+    sha8.copy_from_slice(&i.sha256[..8]);
+    match flash.map(|f| update(f, Change::Good { slot: i.slot & 1, sha8 })) {
+        Some(Ok(Some(r))) => Good::Wrote(r),
+        Some(Ok(None)) => Good::Already,
+        Some(Err(e)) => Good::Failed(e),
+        None => Good::Failed(WriteError::Flash),
+    }
 }
 
 #[cfg(test)]
@@ -668,6 +682,28 @@ mod tests {
         assert_eq!(c, Confirm { good: Good::Failed(WriteError::Flash), backstop_cleared: false });
         let c = confirm::<Nor>(None, Some(&ok), || panic!("no clear without the flash"));
         assert!(!c.backstop_cleared);
+    }
+
+    /// #681 K2: stable promotes only a crash-loop boot that ran its apps (FLAG_CRASH, not SAFE, not degraded).
+    #[test]
+    fn stable_promotes_only_a_recovered_crash_loop_boot() {
+        let (a, b, _) = two_records(40, 1);
+        let other = info(1, bootinfo::FLAG_CRASH | bootinfo::FLAG_FALLBACK, 0, Reason::CrashLoop);
+        let mut n = Nor::new(&a, &b);
+        assert!(matches!(stable(Some(&mut n), Some(&other), false),
+            Some(Good::Wrote(r)) if r.slots[1].state == State::Good && r.preferred == 1));
+        for (flags, degraded) in
+            [(0, false), (bootinfo::FLAG_CRASH | bootinfo::FLAG_SAFE, false), (bootinfo::FLAG_CRASH, true)]
+        {
+            let i = info(1, flags, bootinfo::SKIPPED_NONE, Reason::None);
+            let mut n = Nor::new(&a, &b);
+            assert_eq!((stable(Some(&mut n), Some(&i), degraded), n.ops), (None, 0), "{flags:#x} {degraded}");
+        }
+        assert_eq!(stable::<Nor>(None, None, false), None);
+        let mut foreign = other;
+        foreign.layout_id = 0;
+        assert_eq!(stable::<Nor>(None, Some(&foreign), false), None);
+        assert_eq!(stable::<Nor>(None, Some(&other), false), Some(Good::Failed(WriteError::Flash)));
     }
 
     /// #682: a degraded boot is confirmed as SAFE (no write, the clear); a healthy one as `confirm` does; without a

@@ -15,7 +15,8 @@
 //! first candidate, so a preferred slot that never verifies (today's table: ota_0 is an IDF image) is no reference.
 //! A boot with FLAG_CRASH never changes bootstate (its
 //! confirm only clears the backstop, `bootstate_write::confirm`), so the preferred slot and with it the normal choice
-//! stay put for the whole run; a slot that keeps dying before its confirm (`Backstop::looping`) is not the other slot.
+//! stay put for the whole run; a slot that keeps dying before its confirm (`Backstop::looping`) is not the other slot,
+//! except in the last row once the normal choice loops too (#685).
 //! From 3 on BootInfo carries FLAG_CRASH, and from 6 on, when the policy has nowhere better to go, the stage prints the
 //! download-mode hint. Nothing halts: the kernel resets after every crash on a stage boot, and once its count is full
 //! it steps 14, 15, 14, ..., so the last row keeps trying both slots.
@@ -196,14 +197,20 @@ pub fn plan(n: Choice, s: &Seen) -> Plan {
 }
 
 /// Past `SAFE_AT`: the normal choice SAFE, or the other slot first. Never a slot without a partition, and never one
-/// that keeps dying before its confirm (`Backstop::looping`).
+/// that keeps dying before its confirm (`Backstop::looping`) unless the normal choice loops too: then the last row
+/// alternates them SAFE (#685).
 fn crash(n: Choice, s: &Seen, count: u32) -> After {
     let fallback = Choice { mode: Mode { trial: false, safe: true, ..n.mode }, ..n };
     let other = n.slot ^ 1;
     let o = s.eff[other as usize];
     let mode = |safe| Mode { trial: false, safe, unknown: o == Eff::Unknown };
-    match level(count) {
-        _ if !s.present[other as usize] || s.back.looping()[other as usize] => After::Keep(fallback),
+    let lv = level(count);
+    match lv {
+        _ if !s.present[other as usize] => After::Keep(fallback),
+        // a looping other slot only once the normal choice loops too (#685): both then take turns SAFE
+        _ if s.back.looping()[other as usize] && (lv == Level::Other || !s.back.looping()[n.slot as usize & 1]) => {
+            After::Keep(fallback)
+        }
         Level::Other if matches!(o, Eff::Good | Eff::Unknown) => {
             After::Try { other: Candidate { slot: other, mode: mode(false) }, fallback }
         }
@@ -313,6 +320,23 @@ mod tests {
         // the other slot does not verify: the normal choice SAFE, the other's failure reported
         let r = pick(g, 0, 0, 7, [true, false]).unwrap();
         assert_eq!((r.slot, r.mode.safe, r.skipped), (0, true, Some((1, Reason::Sha))));
+    }
+
+    /// #685: a looping other slot is never tried at 6-8, nor at 9+ while the normal choice runs; once both loop, the
+    /// last row alternates them SAFE, so the one that is healthy without apps gets its confirming boot.
+    #[test]
+    fn a_looping_other_slot_takes_its_safe_turn_only_when_both_loop() {
+        let g = [Eff::Good, Eff::Good];
+        let row = |c, lp| pick_l(g, 0, 0, c, [true, true], lp).map(|x| (x.0.slot, x.0.mode.safe));
+        for c in 6..=16 {
+            assert_eq!(row(c, [false, true]), Some((0, true)), "{c}: the other loops, the normal choice does not");
+        }
+        for c in 6..=8 {
+            assert_eq!(row(c, [true, true]), Some((0, true)), "{c}");
+        }
+        for c in 9..=16 {
+            assert_eq!(row(c, [true, true]), Some((c as u8 % 2, true)), "{c}: both loop, they take turns");
+        }
     }
 
     #[test]

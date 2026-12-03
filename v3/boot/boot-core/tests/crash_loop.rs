@@ -27,10 +27,13 @@ enum Image {
     CrashLate,
     /// Its apps crash it after the confirm; without apps (a SAFE boot, which kcore `gate` degrades) it is healthy.
     AppsCrash,
+    /// Its apps crash it before the 10 s confirm; without apps it is healthy (#685 way in b).
+    AppsCrashEarly,
     /// Healthy to stable.
     Healthy,
 }
-const IMAGES: [Image; 5] = [Image::DiesEarly, Image::CrashEarly, Image::CrashLate, Image::AppsCrash, Image::Healthy];
+const IMAGES: [Image; 6] =
+    [Image::DiesEarly, Image::CrashEarly, Image::CrashLate, Image::AppsCrash, Image::AppsCrashEarly, Image::Healthy];
 
 /// Reset reasons (ROM rom/rtc.h): a software reset, the RWDT's system reset.
 const RST_SW: u32 = 3;
@@ -197,11 +200,12 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     let degraded = gate::gate(&found).is_some();
     let crash_late = match image {
         Image::CrashEarly => false,
+        Image::AppsCrashEarly if !degraded => false,
         Image::CrashLate => true,
         Image::AppsCrash if !degraded => true,
         _ => {
             confirm(b, boot, degraded);
-            b.crash = [0, 0]; // stable
+            stable(b, boot, degraded);
             return true;
         }
     };
@@ -232,6 +236,15 @@ fn confirm(b: &mut Badge, boot: Boot, degraded: bool) {
     }
     assert_eq!(c.backstop_cleared, b.lp13 == BACKSTOP_CONFIRMED && !matches!(c.good, Good::Failed(_)));
     assert!(!wrote || (!degraded && boot.flags & (FLAG_SAFE | FLAG_CRASH) == 0), "GOOD only for a normal boot");
+}
+
+/// `STABLE_MS` healthy: the kernel's `stable_good` (boot-core `bootstate_write::stable`: GOOD + preferred for a
+/// crash-loop boot that ran its apps, #681 K2), then the crash count cleared.
+fn stable(b: &mut Badge, boot: Boot, degraded: bool) {
+    let g = bw::stable(Some(&mut b.flash), Some(&boot.info), degraded);
+    let recovered = boot.flags & FLAG_CRASH != 0 && boot.flags & FLAG_SAFE == 0 && !degraded && b.setup.v3;
+    assert_eq!(g.is_some(), recovered, "{boot:?}");
+    b.crash = [0, 0];
 }
 
 fn record(states: [State; 2], preferred: u8) -> Option<Record> {
@@ -398,13 +411,57 @@ fn a_failed_good_write_keeps_the_backstop() {
     assert_eq!(slots(&v)[..4], [N1, N1, N1, S1]);
 }
 
+/// #685: a looping GOOD slot that is healthy without apps gets the SAFE boot that confirms it, instead of a BAD or
+/// EMPTY preferred slot that verifies but dies taking every SAFE boot. (a) every GOOD + preferred write fails;
+/// (b) no flash error, the apps crash it before the confirm.
+#[test]
+fn a_looping_good_slot_gets_its_safe_boot() {
+    let fail = Setup { v3: true, fail_good: true };
+    for (images, setup) in [
+        ([Image::DiesEarly, Image::AppsCrash], fail),
+        ([Image::CrashEarly, Image::AppsCrash], fail),
+        ([Image::DiesEarly, Image::AppsCrashEarly], V3),
+        ([Image::CrashEarly, Image::AppsCrashEarly], V3),
+    ] {
+        for s0 in [State::Bad, State::Empty] {
+            let (v, ok) = run_s(record([s0, State::Good], 0), images, [true; 2], 0, 30, setup);
+            assert!(ok, "{images:?} {s0:?} {setup:?}: {:?}", slots(&v));
+            assert_eq!(slots(&v), [N1, N1, N1, S1], "{images:?} {s0:?} {setup:?}");
+        }
+    }
+}
+
+/// #681 K2: the slot a crash loop recovered to (count 6: the other slot, FLAG_CRASH, apps running) is made GOOD and
+/// preferred at stable, so the next reset boots it and not the slot that crashed.
+#[test]
+fn stable_after_a_crash_loop_recovery_moves_the_preference() {
+    let mut b = badge(record([State::Good, State::Good], 0), [true; 2], 0, V3);
+    let images = [Image::CrashLate, Image::Healthy];
+    let mut seen = Vec::new();
+    loop {
+        let boot = stage(&mut b);
+        seen.push(boot);
+        if kernel(&mut b, boot, images[boot.slot as usize]) {
+            break;
+        }
+        assert!(seen.len() < 20);
+    }
+    assert_eq!(slots(&seen), [N, N, N, S, S, S, N1]);
+    assert_ne!(seen[6].flags & FLAG_CRASH, 0);
+    assert_eq!(b.rec().map(|r| (r.preferred, r.slots[1].state)), Some((1, State::Good)));
+    // a reset later (any warm reset): slot 1, a normal boot with a fresh count
+    b.reset_reason = RST_SW;
+    let next = stage(&mut b);
+    assert_eq!((next.slot, next.flags & (FLAG_SAFE | FLAG_CRASH), next.count), (1, 0, 0));
+}
+
 /// Every image pair x slot states x preferred x starting count x layout x a failing GOOD write: a stage boot never
 /// halts, something always boots, and when any slot's image is healthy at least without apps, a boot reaches stable
-/// within 20.
+/// within 20. No exception remains (#685 closed the looping-slot gap that the failing write exposed).
 #[test]
 fn every_combination_recovers_when_it_can() {
     let states = [State::Good, State::Trial, State::Bad, State::Empty];
-    let (mut n, mut gaps) = (0, 0);
+    let mut n = 0;
     for i0 in IMAGES {
         for i1 in IMAGES {
             for s0 in states {
@@ -420,13 +477,10 @@ fn every_combination_recovers_when_it_can() {
                                         "{i0:?}/{i1:?} {s0:?}/{s1:?} p={p} stored={stored} rec={} {setup:?} valid={valid:?}",
                                         rec.is_some()
                                     );
-                                    let saveable = [i0, i1]
-                                        .iter()
-                                        .zip(valid)
-                                        .any(|(i, ok)| ok && matches!(i, Image::Healthy | Image::AppsCrash));
-                                    let gap = !ok && saveable && looping_gap(&v, [i0, i1], setup);
-                                    assert!(ok == saveable || gap, "{ctx}: ok={ok} {:?}", slots(&v));
-                                    gaps += gap as usize;
+                                    let saveable = [i0, i1].iter().zip(valid).any(|(i, ok)| {
+                                        ok && matches!(i, Image::Healthy | Image::AppsCrash | Image::AppsCrashEarly)
+                                    });
+                                    assert_eq!(ok, saveable, "{ctx}: {:?}", slots(&v));
                                     n += 1;
                                 }
                             }
@@ -436,23 +490,7 @@ fn every_combination_recovers_when_it_can() {
             }
         }
     }
-    assert_eq!(n, 5 * 5 * 4 * 4 * 2 * 8 * 3 * 2 * 3);
-    // #685: the looping-slot gap; its fix flips this to 0 and adds AppsCrashEarly to the model
-    assert_eq!(gaps, 8, "the known gap's cases (looping_gap): a change here is a policy change");
-}
-
-/// A known gap of the stage's policy, found by the failing-GOOD-write knob (review-681 L4, reported, not fixed here):
-/// the GOOD slot is not preferred (the preferred one is BAD or EMPTY), its apps crash it, and every confirm's write of
-/// GOOD + preferred fails, so the backstop is never cleared. After three normal boots its unconfirmed jumps make it
-/// `Backstop::looping`, which `crashloop::crash` never picks as the other slot, so the stage keeps booting the other,
-/// unsaveable slot SAFE and never gives the looping slot the SAFE boot that would confirm it (a SAFE confirm writes
-/// nothing and clears the backstop). The same happens without a flash error when the apps crash before the confirm.
-fn looping_gap(v: &[Boot], images: [Image; 2], setup: Setup) -> bool {
-    let a = v[0].slot;
-    setup.fail_good
-        && images[a as usize] == Image::AppsCrash
-        && v[..3].iter().all(|b| b.slot == a && b.flags & FLAG_SAFE == 0)
-        && v[3..].iter().all(|b| b.slot != a && b.flags & FLAG_SAFE != 0)
+    assert_eq!(n, 6 * 6 * 4 * 4 * 2 * 8 * 3 * 2 * 3);
 }
 
 /// boot-core reads the count from the words kcore writes: every record kcore encodes, and every word pair.

@@ -198,14 +198,26 @@ pub fn poll() {
     if s.confirm {
         confirm();
     }
-    if s.stable && ARMED.load(Ordering::Relaxed) && Record::decode(hw::rwdt::crash_store_read()).is_some() {
-        hw::rwdt::crash_store_write([0, 0]);
-        kprintln!("kernel: stable for {} s: crash count cleared", kc::STABLE_MS / 1000);
+    if s.stable && ARMED.load(Ordering::Relaxed) {
+        stable();
     }
     if let Some(core) = s.hang {
         kprintln!("kernel: core {core} heartbeat silent for {} ms", kc::HANG_MS);
         record(Kind::Hang, core, 0, 0, 0, 6);
         crate::platform::exit(6);
+    }
+}
+
+/// `STABLE_MS` healthy on an armed boot: the slot a crash loop recovered to becomes GOOD and preferred first (#681
+/// K2; the health bench writes no flash), then the crash count is cleared.
+fn stable() {
+    #[cfg(not(feature = "health-bench"))]
+    if let Some(g) = crate::bootstate::stable_good(degraded().is_some()) {
+        kprintln!("kernel: stable for {} s after a crash loop: {}", kc::STABLE_MS / 1000, GoodLine(g));
+    }
+    if Record::decode(hw::rwdt::crash_store_read()).is_some() {
+        hw::rwdt::crash_store_write([0, 0]);
+        kprintln!("kernel: stable for {} s: crash count cleared", kc::STABLE_MS / 1000);
     }
 }
 
@@ -267,16 +279,23 @@ fn confirm() {
 struct Confirmed<'a>(&'a boot_core::bootstate_write::Confirm);
 impl core::fmt::Display for Confirmed<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}, backstop cleared {}", GoodLine(self.0.good), self.0.backstop_cleared)
+    }
+}
+
+/// What a GOOD write did, by hand for the same reason.
+struct GoodLine(boot_core::bootstate_write::Good);
+impl core::fmt::Display for GoodLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         use boot_core::bootstate_write::Good;
-        match self.0.good {
-            Good::Safe => write!(f, "nothing (SAFE boot)")?,
-            Good::NoBootInfo => write!(f, "nothing (no valid BootInfo)")?,
-            Good::NoWrite => write!(f, "no bootstate write (a foreign layout)")?,
-            Good::Wrote(r) => write!(f, "GOOD written, seq {}", r.seq)?,
-            Good::Already => write!(f, "already GOOD")?,
-            Good::Failed(e) => write!(f, "FAILED {e:?}")?,
+        match self.0 {
+            Good::Safe => write!(f, "nothing (SAFE or crash-loop boot)"),
+            Good::NoBootInfo => write!(f, "nothing (no valid BootInfo)"),
+            Good::NoWrite => write!(f, "no bootstate write (a foreign layout)"),
+            Good::Wrote(r) => write!(f, "GOOD written, seq {}", r.seq),
+            Good::Already => write!(f, "already GOOD"),
+            Good::Failed(e) => write!(f, "FAILED {e:?}"),
         }
-        write!(f, ", backstop cleared {}", self.0.backstop_cleared)
     }
 }
 

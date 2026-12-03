@@ -10,7 +10,9 @@
 //! 1. p if GOOD or UNKNOWN and not looping, or TRIAL with fewer than `MAX_ATTEMPTS` attempts used;
 //! 2. o if GOOD or UNKNOWN and not looping;
 //! 3. o if TRIAL;
-//! 4. any slot not yet tried, with the SAFE flag (no apps).
+//! 4. any slot not yet tried, with the SAFE flag (no apps): a recorded GOOD, UNKNOWN or TRIAL slot before a BAD or
+//!    EMPTY one, looping or not (#685: a looping GOOD slot whose apps crash it is saved only by a SAFE boot, which
+//!    confirms it; a BAD preferred slot that still verifies would otherwise take every SAFE boot).
 //!
 //! Every candidate is verified (SHA-256) before it can be chosen; a slot that fails is never tried twice, and a slot
 //! that verifies always boots (the backstop only reorders). A TRIAL beats a verifying GOOD or UNKNOWN slot only as the
@@ -142,8 +144,11 @@ pub fn order(eff: [Eff; 2], preferred: u8, attempts: u32, looping: [bool; 2]) ->
         Eff::Good | Eff::Unknown | Eff::Trial => out.push(o, eo, false),
         _ => {}
     }
-    out.push(p, ep, true);
-    out.push(o, eo, true);
+    // Rule 4: the preferred slot first, unless it is BAD or EMPTY and the other is not (#685).
+    let weak = |e: Eff| matches!(e, Eff::Bad | Eff::Empty);
+    let (first, second) = if weak(ep) && !weak(eo) { ((o, eo), (p, ep)) } else { ((p, ep), (o, eo)) };
+    out.push(first.0, first.1, true);
+    out.push(second.0, second.1, true);
     out
 }
 
@@ -265,7 +270,9 @@ mod tests {
 
     fn reference(eff: [Eff; 2], p: u8, attempts: u32, lp: [bool; 2], ok: [bool; 2]) -> Option<(u8, Mode)> {
         let t = |s| tier(eff, p, attempts, lp, s);
-        (0..2u8).filter(|&s| ok[s as usize]).min_by_key(|&s| (t(s), s != p)).map(|s| {
+        // among the SAFE (tier 4) slots a BAD or EMPTY one comes last (#685)
+        let weak = |s: u8| matches!(eff[s as usize], Eff::Bad | Eff::Empty);
+        (0..2u8).filter(|&s| ok[s as usize]).min_by_key(|&s| (t(s), weak(s), s != p)).map(|s| {
             let e = eff[s as usize];
             (s, Mode { trial: t(s) < 4 && e == Eff::Trial, safe: t(s) == 4, unknown: e == Eff::Unknown })
         })
@@ -399,6 +406,14 @@ mod tests {
         // a looping other slot that would not have run first is not reported
         let r = run_l([Eff::Good, Eff::Good], 0, 0, [false, true], [true, true]).0.unwrap();
         assert_eq!((r.slot, r.skipped), (0, None));
+        // #685: a BAD preferred slot that verifies does not take the SAFE boot from a looping GOOD one
+        let r = run_l([Eff::Bad, Eff::Good], 0, 0, [false, true], [true, true]).0.unwrap();
+        assert_eq!((r.slot, r.mode.safe, r.skipped), (1, true, None));
+        let r = run_l([Eff::Empty, Eff::Unknown], 0, 0, [false, true], [true, true]).0.unwrap();
+        assert_eq!((r.slot, r.mode.safe), (1, true));
+        // and when the GOOD one does not verify, the BAD one still boots SAFE
+        let r = run_l([Eff::Bad, Eff::Good], 0, 0, [false, true], [true, false]).0.unwrap();
+        assert_eq!((r.slot, r.mode.safe, r.skipped), (0, true, Some((1, Reason::Unconfirmed))));
         // a preferred trial with attempts left is not held back by its own jump count
         let r = run_l([Eff::Good, Eff::Trial], 1, 1, [false, true], [true, true]).0.unwrap();
         assert_eq!((r.slot, r.mode.trial), (1, true));

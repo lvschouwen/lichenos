@@ -10,6 +10,9 @@
 //!   resets make the stage pass the slot over). A SAFE boot, a crash-loop boot (FLAG_CRASH, #681) and a degraded boot
 //!   (#682 K1: no apps ran, so it proves nothing) write no GOOD and leave the preferred slot alone, but still clear
 //!   the backstop (`bootstate_write::confirm`, `Good::Safe`).
+//! - `stable_good`, at `STABLE_MS` healthy (#681 K2): a crash-loop boot that ran its apps (FLAG_CRASH, not SAFE, not
+//!   degraded: the slot the policy recovered to) is now made GOOD and preferred (`bootstate_write::stable`), so the
+//!   next reset boots it and not the slot that crashed.
 //!
 //! Bootstate is not written without a BootInfo (load-ram) or when its layout_id is not the v3 layout's.
 use crate::global::Global;
@@ -174,6 +177,15 @@ pub fn confirm_good(degraded: bool) -> bw::Confirm {
     let info = unsafe { *BOOTED.get() };
     let mut f = SpiFlash::take();
     bw::confirm_boot(f.as_mut(), info.as_ref(), degraded, hw::backstop::confirm)
+}
+
+/// At stable (#681 K2): GOOD + preferred for a crash-loop boot that ran its apps; None when there is nothing to write.
+#[cfg_attr(any(feature = "check", feature = "health-bench"), allow(dead_code))]
+pub fn stable_good(degraded: bool) -> Option<bw::Good> {
+    // SAFETY: core 0; `on_boot` wrote it before anything that calls this ran.
+    let info = unsafe { *BOOTED.get() };
+    let mut f = SpiFlash::take();
+    bw::stable(f.as_mut(), info.as_ref(), degraded)
 }
 
 /// The health bench image (#659 phase 2, feature `health-bench`): `confirm_good` against a RAM copy of bootstate A/B,
