@@ -44,6 +44,8 @@ struct Fake {
     /// The bridge latches one underrun as scan-out starts (a start-up transient), none after.
     underrun_at_start: bool,
     gdma_reset_stuck: bool,
+    /// The DMA channel never stops once enabled (#689 L1).
+    chen_stuck: bool,
     /// The command FIFO stops draining once this many headers were written.
     stuck_at: usize,
 }
@@ -79,6 +81,7 @@ impl Fake {
             bta_silent: false,
             cmd_stuck: false,
             stuck_at: usize::MAX,
+            chen_stuck: false,
             scan_at: None,
             done_cleared: 0,
             dma_dead: false,
@@ -105,6 +108,7 @@ impl Hw for Fake {
                 | (if after(self.stop_after) { PHY_STOPSTATE_2LANES } else { 0 });
         }
         match addr {
+            video::GDMA_CHEN0 if self.chen_stuck && self.scan_at.is_some() => 0x101,
             video::CH0_STATUS0 => match self.scan_at {
                 // 62.45 Hz: one block of FRAME_ITEMS every 16 013 us
                 Some(t) if !self.dma_dead && !self.status_frozen => {
@@ -160,7 +164,7 @@ impl Hw for Fake {
         if addr == video::CH0_INT_CLR0 && v & video::BLOCK_DONE != 0 {
             self.done_cleared = self.now;
         }
-        if addr == video::GDMA_CHEN0 {
+        if addr == video::GDMA_CHEN0 && !(self.chen_stuck && self.scan_at.is_some()) {
             self.scan_at = (v & 1 != 0).then_some(self.now);
             if v & 1 != 0 && self.underrun_at_start {
                 self.regs.insert(video::BRG_INT_RAW, video::BRG_UNDERRUN);
@@ -792,9 +796,25 @@ fn a_watch_on_a_live_scan_is_ok_and_a_dead_one_tears_down_display_off_first() {
     let _ = judge(&mut f, &mut w); // stall 1, confirmed over CONFIRM_US
     assert_eq!(judge(&mut f, &mut w), watch::Verdict::Dead(watch::Dead::Stalled));
     let before = f.headers().len();
-    assert!(watch::teardown(&mut f, w.saved_ldo));
+    let t = watch::teardown(&mut f, w.saved_ldo);
+    assert!(t.off_sent && t.chen & 1 == 0);
     // display off went out before the unwind, then everything is down with the panel held in reset
     assert_eq!(f.headers()[before..], [0x0000_2805]);
     assert_unwound_reset(&f, saved, true);
     assert_eq!(f.regs[&video::GDMA_CHEN0], 0x100);
+}
+
+#[test]
+fn a_channel_that_does_not_stop_is_reported_and_not_reset_under_its_burst() {
+    // #689 L1: a stuck channel may hold an AXI read open; power_off would reset DW-GDMA under it
+    let mut f = Fake::new();
+    let up = run(&mut f).0.unwrap();
+    f.chen_stuck = true;
+    let t = watch::teardown(&mut f, up.saved_ldo);
+    assert_eq!(t.chen & 1, 1);
+    assert_eq!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0); // no controller reset
+    assert_ne!(f.regs[&video::SOC_CLK_CTRL0] & video::GDMA_CPU_CLK_EN, 0); // clocks left on
+                                                                           // everything else still went down: the panel held in reset, the DSI host off
+    assert_eq!((f.regs[&PHY_RSTZ], f.regs[&PWR_UP]), (0, 0));
+    assert_eq!(f.gpio.last(), Some(&(17, true)));
 }

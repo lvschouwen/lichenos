@@ -403,10 +403,16 @@ pub fn power_off(hw: &mut impl Hw) {
 
 /// Stop scan-out (display-spec section 10, steps 1-2): the channel disabled (and waited for, bounded), the bridge's
 /// DPI output and the bridge off.
-pub fn stop(hw: &mut impl Hw) {
+///
+/// Returns `chen0` after the wait (#689 L1): bit 0 still set means the channel did not stop (it may be mid-burst
+/// with an AXI read open), so the caller must not reset the controller under it (`power_off`).
+pub fn stop(hw: &mut impl Hw) -> u32 {
     hw.write(GDMA_CHEN0, 0x100);
-    let _ = wait_until(hw, GDMA_CHEN0, RESET_US, |v| v & 1 == 0);
+    let chen = match wait_until(hw, GDMA_CHEN0, RESET_US, |v| v & 1 == 0) {
+        Ok((_, v)) | Err((_, v)) => v,
+    };
     modify(hw, BRG_DPI_MISC_CONFIG, 1, 0);
     hw.write(BRG_DPI_CONFIG_UPDATE, 1);
     modify(hw, BRG_EN, 1, 0);
+    chen
 }

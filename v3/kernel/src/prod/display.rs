@@ -184,17 +184,19 @@ pub fn poll() {
             kcheck!("disp.health", Info, "underrun latched at sample {} (later ones counted only)", watch.samples)
         }
         watch::Verdict::Dead(why) => {
-            let off = watch::teardown(&mut Board, watch.saved_ldo);
+            let t = watch::teardown(&mut Board, watch.saved_ldo);
             kcheck!(
                 "disp.health",
                 Fail,
-                "scan-out dead ({why:?}) at sample {}: chen={:#x} dma_st={:#x} status={} fifo={}; display off sent={}",
+                "scan-out dead ({why:?}) at sample {}: chen={:#x} dma_st={:#x} status={} fifo={}; display off sent={} chen after stop={:#x}{}",
                 watch.samples,
                 s.chen,
                 s.dma_st,
                 s.status,
                 s.depth,
-                off
+                t.off_sent,
+                t.chen,
+                if t.chen & 1 != 0 { " (did not stop: DW-GDMA left unreset)" } else { "" }
             );
             kprintln!("kernel: display off (scan-out died), console only");
             *w = None;

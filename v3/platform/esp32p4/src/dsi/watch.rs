@@ -132,12 +132,21 @@ impl Watch {
     }
 }
 
+/// What a teardown did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Teardown {
+    /// Display off (0x28) went out.
+    pub off_sent: bool,
+    /// `chen0` after the channel stop: bit 0 set means it did not stop and DW-GDMA was left unreset (#689 L1).
+    pub chen: u32,
+}
+
 /// Tear a running display down: display off in video mode (bounded; a failure does not stop the teardown), then the
-/// full unwind from the last stage, which holds the panel in reset. True if 0x28 went out.
-pub fn teardown(hw: &mut impl Hw, saved_ldo: (u32, u32)) -> bool {
-    let off = panel::display_off(hw, DONE_VIDEO_MODE_US).is_ok();
-    unwind(hw, Step::Scan, saved_ldo);
-    off
+/// full unwind from the last stage, which holds the panel in reset.
+pub fn teardown(hw: &mut impl Hw, saved_ldo: (u32, u32)) -> Teardown {
+    let off_sent = panel::display_off(hw, DONE_VIDEO_MODE_US).is_ok();
+    let chen = unwind(hw, Step::Scan, saved_ldo).unwrap_or(0);
+    Teardown { off_sent, chen }
 }
 
 #[cfg(test)]

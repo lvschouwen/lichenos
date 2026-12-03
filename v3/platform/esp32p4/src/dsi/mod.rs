@@ -486,11 +486,18 @@ fn panel_reset(hw: &mut impl Hw) -> Option<bool> {
 /// bridge DPI output and bridge off, DW-GDMA in reset and unclocked), host to command mode and the PHY
 /// and host powered down, the PHY and DPI clocks off, the bridge back in reset and the DSI APB clock off (review-684
 /// L5: nothing reads the DSI registers after this), the LDO words as they were before, the panel reset pin low, or
-/// held asserted (high) after a failed init (L7).
-pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) {
+/// held asserted (high) after a failed init (L7). Returns `chen0` after the channel stop when scan-out was running
+/// (`video::stop`), None before it.
+pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) -> Option<u32> {
+    let mut chen = None;
     if at >= Step::Video {
-        video::stop(hw);
-        video::power_off(hw);
+        let c = video::stop(hw);
+        // A channel that did not stop may hold an AXI read open: resetting the controller under it risks a bus hang
+        // (#689 L1). It is left clocked and enabled-but-stopping; the caller reports it.
+        if c & 1 == 0 {
+            video::power_off(hw);
+        }
+        chen = Some(c);
     }
     if at >= Step::PllLock {
         hw.write(MODE_CFG, 1);
@@ -509,4 +516,5 @@ pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) {
     // A failed init may have left the panel half-programmed or awake with no link: hold it in reset (review-684 L7).
     // Before the init it is released, as `up` left it.
     hw.gpio_out(PANEL_RESET_PIN, at >= Step::Init);
+    chen
 }
