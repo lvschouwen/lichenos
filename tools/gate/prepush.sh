@@ -9,8 +9,16 @@
 # With no usable base the range is "every commit not on a remote", and select.py picks all gates.
 set -uo pipefail
 set -f
+# Nothing the pusher exports may steer the base-copy hand-over (#679): the outer run passes it to the base copy as
+# positional arguments (--gate-inner <gbase> <here> <base>) and the inner run verifies them.
+unset LICHEN_GATE_BASE LICHEN_PREPUSH_HERE
+inner=
+if [ "${1:-}" = --gate-inner ]; then
+  inner=1; igbase=${2:-}; ihere=${3:-}; shift 3 2>/dev/null || exit 2
+fi
 base=${1:-${AGENT_PREPUSH_BASE:-}}
-here=${LICHEN_PREPUSH_HERE:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
+self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+here=${ihere:-$self}
 top=$(git rev-parse --show-toplevel) || exit 2
 cd "$top" || exit 2
 # Resolved the repo above with whatever the hook exported; from here on no gate may inherit it (#671): the gate tests
@@ -22,28 +30,29 @@ sha=${AGENT_PREPUSH_SHA:-$(git rev-parse HEAD)}
 # gbase: the commit the gate's own files come from (#679, L6). The base when it is valid; with an empty or invalid base
 # (force push, remote sha not fetched) the merge-base with origin/main or origin/v3, so a gate-editing commit never
 # judges itself; none of them = fail closed.
-gbase=${LICHEN_GATE_BASE:-}
-if [ -z "$gbase" ]; then
-  if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null; then
-    gbase=$base
-  else
-    for rb in origin/main origin/v3; do
-      gbase=$(git merge-base "$sha" "$rb" 2>/dev/null) && [ -n "$gbase" ] && break
-      gbase=
-    done
-  fi
+gbase=
+if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null; then
+  gbase=$base
+else
+  for rb in origin/main origin/v3; do
+    gbase=$(git merge-base "$sha" "$rb" 2>/dev/null) && [ -n "$gbase" ] && break
+    gbase=
+  done
 fi
 if [ -z "$gbase" ]; then
   echo "gate: no valid base and no merge-base with origin/main or origin/v3, so the gate files cannot be taken from a trusted commit; failing closed" >&2
   exit 1
 fi
 # This script is itself a gate file (#679, M6): the pushed tree's copy must not decide whether review_check runs, so the
-# base commit's copy runs instead (a base without the file is the bootstrap case and runs this one). It finds the
-# tree's check.sh through LICHEN_PREPUSH_HERE; the marker stops the second run from re-executing.
-if [ -z "${LICHEN_GATE_BASE:-}" ]; then
+# base commit's copy runs instead (a base without the file is the bootstrap case and runs this one). The inner run
+# must be the temp copy the outer run made (outside the repo tree) and must compute the same gbase itself.
+if [ -n "$inner" ]; then
+  case "$self/" in "$top"/*) echo "gate: --gate-inner from inside the repo tree; refused" >&2; exit 1 ;; esac
+  [ "$igbase" = "$gbase" ] || { echo "gate: --gate-inner base does not match the computed one; refused" >&2; exit 1; }
+else
   pdir=$(mktemp -d) || exit 2
   if git show "$gbase:tools/gate/prepush.sh" > "$pdir/prepush.sh" 2>/dev/null && [ -s "$pdir/prepush.sh" ]; then
-    LICHEN_GATE_BASE=$gbase LICHEN_PREPUSH_HERE=$here bash "$pdir/prepush.sh" "$@"; rc=$?
+    bash "$pdir/prepush.sh" --gate-inner "$gbase" "$here" "$base"; rc=$?
     find "$pdir" -delete
     exit "$rc"
   fi

@@ -188,6 +188,12 @@ push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_V2='echo 
 grep -q 'review_check.py" ' "$r/tools/gate/prepush.sh" && bad "test setup: the review line is still in prepush.sh"
 out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "a commit removing the review_check line from prepush.sh is still refused" || bad "selfhook: rc=$rc $out"
 
+# the hand-over to the base copy cannot be steered from the environment or by calling the inner mode from the tree
+out=$(LICHEN_GATE_BASE=$base LICHEN_PREPUSH_HERE="$r/tools/gate" push); rc=$?
+[ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "an exported LICHEN_GATE_BASE does not skip the base copy" || bad "envmarker: rc=$rc $out"
+out=$(cd "$r" && AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh --gate-inner "$base" "$r/tools/gate" "$base" 2>&1); rc=$?
+[ "$rc" != 0 ] && grep -q "refused" <<<"$out" && ok "--gate-inner from inside the repo tree is refused" || bad "inner: rc=$rc $out"
+
 # L6: an invalid base takes the gate files from the merge-base with origin/main (or origin/v3), else fails closed
 PB=0000000000000000000000000000000000000000
 out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "failing closed" <<<"$out" && ok "an invalid base without origin/main or origin/v3 fails closed" || bad "nobase: rc=$rc $out"
