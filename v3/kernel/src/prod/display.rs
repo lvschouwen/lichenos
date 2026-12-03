@@ -48,15 +48,18 @@ static WATCH: Global<Option<(watch::Watch, u64)>> = Global::new(None);
 /// The bring-up scan's rate (`Scan::fps_x100`), for the status screen (stage 6). Core 0 only.
 static BOOT_FPS: Global<Option<u32>> = Global::new(None);
 
-/// The framebuffer while scan-out runs (None before `up` and after a teardown): the status screen's (stage 6) only
-/// way in, so it never draws into or reads registers of a display that is off. Core 0's serve loop only.
-pub(super) fn live() -> Option<&'static mut ScanoutBuf> {
-    // SAFETY: core 0's thread context only, as `poll`; neither static is written outside `up` and `poll`.
-    unsafe { WATCH.get().as_ref().and(FB.get().as_mut()) }
+/// Run `f` on the framebuffer while scan-out runs; None (and `f` not run) before `up` and after a teardown. The
+/// status screen's (stage 6) only way in, so it never draws into a display that is off. The borrow ends with `f`
+/// (review-684-s6 L1). Core 0's serve loop only.
+pub(super) fn with_live<R>(f: impl FnOnce(&mut ScanoutBuf) -> R) -> Option<R> {
+    // SAFETY: core 0's thread context only, as `poll`, never from a trap; neither static is written outside `up` and
+    // `poll`, and `f` cannot reach either (it gets the buffer, not the statics), so this is the only reference.
+    let fb = unsafe { WATCH.get().as_ref().and(FB.get().as_mut()) }?;
+    Some(f(fb))
 }
 
 pub(super) fn boot_fps_x100() -> Option<u32> {
-    // SAFETY: as `live`.
+    // SAFETY: core 0's thread context only; written once in `up`.
     unsafe { *BOOT_FPS.get() }
 }
 

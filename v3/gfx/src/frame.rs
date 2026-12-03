@@ -25,7 +25,7 @@ impl<'a> Frame<'a> {
     }
 
     /// The rows written since the last call, `[first, end)`, and forget them.
-    pub fn take_dirty(&mut self) -> Option<(u32, u32)> {
+    pub(crate) fn take_dirty(&mut self) -> Option<(u32, u32)> {
         self.dirty.take()
     }
 

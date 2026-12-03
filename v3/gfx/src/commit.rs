@@ -3,7 +3,13 @@
 //! partly stale frame and nothing reports it. `FrameMut` is a `Frame` that, on `commit` or drop, writes back
 //! exactly the rows drawn into, rounded out to whole cache lines. The kernel hands out the framebuffer only as one.
 use crate::frame::Frame;
-use core::ops::{Deref, DerefMut};
+use embedded_graphics::{
+    geometry::{OriginDimensions, Size},
+    pixelcolor::Rgb565,
+    prelude::*,
+    primitives::Rectangle,
+    Pixel,
+};
 
 /// The write-back granule: the largest cache line (and the framebuffer's DMA alignment, platform `dma::FB_ALIGN`).
 pub const LINE: u32 = 128;
@@ -29,7 +35,48 @@ pub const fn span(rows: (u32, u32), stride_bytes: u32, len: u32) -> Option<(u32,
     }
 }
 
-/// A `Frame` whose drawing is written back when it is committed or dropped.
+/// A `Frame` whose drawing is written back when it is committed or dropped. It is a `DrawTarget` itself and gives no
+/// way to the `Frame` inside:
+///
+/// ```
+/// use lichen_gfx::*;
+/// struct Wb(Vec<(u32, u32)>);
+/// impl WriteBack for &mut Wb {
+///     fn write_back(&mut self, off: u32, len: u32) -> bool {
+///         self.0.push((off, len));
+///         true
+///     }
+/// }
+/// let (mut px, mut wb) = (vec![0u16; 720 * 720], Wb(Vec::new()));
+/// let mut g = FrameMut::new(Frame::new(&mut px, 720).unwrap(), &mut wb);
+/// render_field(&mut g, 2, &Field::EMPTY);
+/// assert!(g.commit());
+/// assert_eq!(wb.0.len(), 1);
+/// ```
+///
+/// Neither the dirty rows nor the frame can be reached through it:
+///
+/// ```compile_fail
+/// use lichen_gfx::*;
+/// struct Wb;
+/// impl WriteBack for Wb {
+///     fn write_back(&mut self, _: u32, _: u32) -> bool { true }
+/// }
+/// let mut px = vec![0u16; 720 * 720];
+/// let mut g = FrameMut::new(Frame::new(&mut px, 720).unwrap(), Wb);
+/// let _ = g.take_dirty();
+/// ```
+///
+/// ```compile_fail
+/// use lichen_gfx::*;
+/// struct Wb;
+/// impl WriteBack for Wb {
+///     fn write_back(&mut self, _: u32, _: u32) -> bool { true }
+/// }
+/// let mut px = vec![0u16; 720 * 720];
+/// let mut g = FrameMut::new(Frame::new(&mut px, 720).unwrap(), Wb);
+/// let f: &mut Frame = &mut g;
+/// ```
 pub struct FrameMut<'a, W: WriteBack> {
     frame: Frame<'a>,
     wb: W,
@@ -54,16 +101,22 @@ impl<'a, W: WriteBack> FrameMut<'a, W> {
     }
 }
 
-impl<'a, W: WriteBack> Deref for FrameMut<'a, W> {
-    type Target = Frame<'a>;
-    fn deref(&self) -> &Frame<'a> {
-        &self.frame
+/// Drawing goes through the guard itself, never through a `&mut Frame` (review-684-s6 L2): with one, a caller could
+/// take the dirty rows or swap the frame and skip the write-back.
+impl<W: WriteBack> OriginDimensions for FrameMut<'_, W> {
+    fn size(&self) -> Size {
+        self.frame.size()
     }
 }
 
-impl<'a, W: WriteBack> DerefMut for FrameMut<'a, W> {
-    fn deref_mut(&mut self) -> &mut Frame<'a> {
-        &mut self.frame
+impl<W: WriteBack> DrawTarget for FrameMut<'_, W> {
+    type Color = Rgb565;
+    type Error = core::convert::Infallible;
+    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
+        self.frame.draw_iter(pixels)
+    }
+    fn fill_solid(&mut self, area: &Rectangle, color: Rgb565) -> Result<(), Self::Error> {
+        self.frame.fill_solid(area, color)
     }
 }
 

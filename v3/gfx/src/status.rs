@@ -5,7 +5,7 @@
 //! the cells' text; the kernel keeps the last text it drew and redraws only the cells whose text changed
 //! (`render_field`), each pixel of a cell written once (the text is padded to the cell, never cleared first), so a
 //! cell scanned out mid-update shows old and new text for one frame, never a blank.
-use crate::frame::{Frame, HEIGHT, WIDTH};
+use crate::frame::{HEIGHT, WIDTH};
 use core::fmt::Write;
 use embedded_graphics::{
     geometry::OriginDimensions,
@@ -221,7 +221,7 @@ fn colour(i: usize, f: &Field) -> Rgb565 {
 
 /// Draw cell `i` with `f`, padded with spaces to the cell: every pixel of the cell is written once, nothing outside
 /// it. Returns the cell's rectangle (empty for an `i` past `FIELDS`).
-pub fn render_field(fb: &mut Frame, i: usize, f: &Field) -> Rectangle {
+pub fn render_field(fb: &mut impl Target, i: usize, f: &Field) -> Rectangle {
     let (x, y, scale, chars) = cell(i);
     if scale == 0 {
         return field_rect(i);
@@ -234,7 +234,7 @@ pub fn render_field(fb: &mut Frame, i: usize, f: &Field) -> Rectangle {
 }
 
 /// Full redraw: background, the wordmark and its mark, the labels, every cell.
-pub fn render_screen(fb: &mut Frame, s: &Status) {
+pub fn render_screen(fb: &mut impl Target, s: &Status) {
     fill(fb, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)), BG);
     wordmark(fb);
     fill(fb, Rectangle::new(Point::new(LABEL_X, 212), Size::new(WIDTH - 2 * LABEL_X as u32, 2)), RULE);
@@ -249,7 +249,7 @@ pub fn render_screen(fb: &mut Frame, s: &Status) {
 
 /// "lichen" (the logo wordmark is lowercase) in teal, "OS v3" in amber, "First Light" under it, and the
 /// symbiosis mark: amber nodes (the P4) and teal nodes (the C6) woven into one mesh.
-fn wordmark(fb: &mut Frame) {
+fn wordmark(fb: &mut impl Target) {
     text(fb, "lichen", LABEL_X, 40, 5, TEAL, BG);
     text(fb, "OS v3", LABEL_X + 6 * CH_W * 5 + 20, 100, 2, AMBER, BG);
     text(fb, "First Light", LABEL_X, 150, 2, DIM, BG);
@@ -314,18 +314,18 @@ impl Refresh {
 }
 
 /// Draws through a DrawTarget at an integer pixel scale (the built-in fonts have one size).
-struct Scaled<'a, 'b> {
-    fb: &'a mut Frame<'b>,
+struct Scaled<'a, D> {
+    fb: &'a mut D,
     scale: u32,
 }
 
-impl OriginDimensions for Scaled<'_, '_> {
+impl<D> OriginDimensions for Scaled<'_, D> {
     fn size(&self) -> Size {
         Size::new(WIDTH / self.scale, HEIGHT / self.scale)
     }
 }
 
-impl DrawTarget for Scaled<'_, '_> {
+impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Scaled<'_, D> {
     type Color = Rgb565;
     type Error = core::convert::Infallible;
     fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
@@ -338,13 +338,17 @@ impl DrawTarget for Scaled<'_, '_> {
     }
 }
 
-fn fill(fb: &mut Frame, r: Rectangle, c: Rgb565) {
+/// Every drawing function takes any RGB565 target: a bare `Frame` at boot, the kernel's `FrameMut` at runtime.
+pub trait Target: DrawTarget<Color = Rgb565> {}
+impl<D: DrawTarget<Color = Rgb565>> Target for D {}
+
+fn fill(fb: &mut impl Target, r: Rectangle, c: Rgb565) {
     let _ = r.into_styled(PrimitiveStyle::with_fill(c)).draw(fb);
 }
 
 /// Text at pixel `(x, y)` (top-left), `scale` times the 10x20 font, on `bg`. `x` and `y` are multiples of `scale`
 /// for an exact position (they are divided by it).
-pub(crate) fn text(fb: &mut Frame, s: &str, x: i32, y: i32, scale: u32, fg: Rgb565, bg: Rgb565) {
+pub(crate) fn text(fb: &mut impl Target, s: &str, x: i32, y: i32, scale: u32, fg: Rgb565, bg: Rgb565) {
     let st = MonoTextStyleBuilder::new().font(&FONT_10X20).text_color(fg).background_color(bg).build();
     let mut t = Scaled { fb, scale };
     let at = Point::new(x / scale as i32, y / scale as i32);

@@ -8,7 +8,7 @@
 //!   block progress does not move in reload mode): a cell may tear for one frame. It is padded, never cleared, so a
 //!   torn cell shows old and new text, never a blank.
 //! - Every draw goes through `dma::frame_mut` (#689 audit L3), whose commit writes back exactly the rows drawn.
-//! - Only while the display runs (`display::live`): a teardown stops it, and nothing here touches DSI or DW-GDMA
+//! - Only while the display runs (`display::with_live`): a teardown stops it, and nothing here touches DSI or DW-GDMA
 //!   registers after that. A failed write-back stops the screen (logged once); the display itself stays as it is.
 use crate::global::Global;
 use crate::kprintln;
@@ -123,7 +123,11 @@ pub(super) fn poll() {
     if s.phase == Phase::Off {
         return;
     }
-    let Some(fb) = super::display::live() else { return };
+    super::display::with_live(|fb| step(s, fb));
+}
+
+/// One round with the display running.
+fn step(s: &mut State, fb: &mut hw::dma::ScanoutBuf) {
     let now = now_ms();
     if s.phase == Phase::Wait {
         if s.show_ms != 0 && now >= s.show_ms {
