@@ -6,10 +6,13 @@
 //! A stall needs care (review-684 H1): in vertical blanking the reload DMA fills the bridge FIFO and waits, so the
 //! block progress and the FIFO depth read the same at every frame's blank (about 5.8 % of the time). Two samples
 //! 500 ms apart both landing there is about 1 in 300, so a plain compare would tear a healthy display down every few
-//! minutes. A sample equal to the previous one is only a suspect: `still` re-reads for up to `CONFIRM_US` (more than a
+//! minutes. The first proof of life is the channel's BLOCK_TFR_DONE latch (set once per frame block with
+//! `ioc_blktfr`, cleared at every sample): latched since the last sample means at least one frame went out. Without
+//! it, a sample equal to the previous one is only a suspect: `still` re-reads for up to `CONFIRM_US` (more than a
 //! 16 ms frame), and a stall is only one that held through that window in `STALLS_TO_DEAD` consecutive polls.
 use super::video::{
-    BRG_FIFO_FLOW_STATUS, BRG_INT_CLR, BRG_INT_RAW, BRG_UNDERRUN, CH0_ERRORS, CH0_INT_ST0, CH0_STATUS0, GDMA_CHEN0,
+    BLOCK_DONE, BRG_FIFO_FLOW_STATUS, BRG_INT_CLR, BRG_INT_RAW, BRG_UNDERRUN, CH0_ERRORS, CH0_INT_CLR0, CH0_INT_ST0,
+    CH0_STATUS0, GDMA_CHEN0,
 };
 use super::{panel, poll, unwind, Hw, Step, DONE_VIDEO_MODE_US};
 
@@ -31,12 +34,16 @@ pub struct Sample {
     pub underrun: bool,
     pub status: u32,
     pub depth: u32,
+    /// BLOCK_TFR_DONE was latched: a frame block completed since the last sample (cleared here).
+    pub done: bool,
 }
 
 pub fn sample(hw: &mut impl Hw) -> Sample {
+    let dma_st = hw.read(CH0_INT_ST0);
     let s = Sample {
         chen: hw.read(GDMA_CHEN0),
-        dma_st: hw.read(CH0_INT_ST0),
+        dma_st,
+        done: dma_st & BLOCK_DONE != 0,
         underrun: hw.read(BRG_INT_RAW) & BRG_UNDERRUN != 0,
         status: hw.read(CH0_STATUS0) & 0x3F_FFFF,
         depth: hw.read(BRG_FIFO_FLOW_STATUS) & 0x3FFF,
@@ -44,15 +51,20 @@ pub fn sample(hw: &mut impl Hw) -> Sample {
     if s.underrun {
         hw.write(BRG_INT_CLR, BRG_UNDERRUN); // count each sample period at most once
     }
+    if s.done {
+        hw.write(CH0_INT_CLR0, BLOCK_DONE);
+    }
     s
 }
 
-/// Re-read the block progress and FIFO depth for up to `CONFIRM_US`, bounded like every wait (`poll`): true only if
+/// Re-read the block-done latch, the block progress and the FIFO depth for up to `CONFIRM_US`, bounded like every wait (`poll`): true only if
 /// neither moved from `s` over the whole window. A clock that stops or stops answering is not a stall of the engine:
 /// false, nothing is torn down on the watch's own timing failure.
 pub fn still(hw: &mut impl Hw, s: &Sample) -> bool {
     let moved = poll(hw, CONFIRM_US, |hw| {
-        hw.read(CH0_STATUS0) & 0x3F_FFFF != s.status || hw.read(BRG_FIFO_FLOW_STATUS) & 0x3FFF != s.depth
+        hw.read(CH0_INT_ST0) & BLOCK_DONE != 0
+            || hw.read(CH0_STATUS0) & 0x3F_FFFF != s.status
+            || hw.read(BRG_FIFO_FLOW_STATUS) & 0x3FFF != s.depth
     });
     matches!(moved, Err(dt) if dt > CONFIRM_US)
 }
@@ -106,7 +118,7 @@ impl Watch {
         if s.dma_st & CH0_ERRORS != 0 {
             return Verdict::Dead(Dead::DmaError(s.dma_st));
         }
-        let suspect = prev.is_some_and(|p| p.status == s.status && p.depth == s.depth);
+        let suspect = !s.done && prev.is_some_and(|p| p.status == s.status && p.depth == s.depth);
         self.suspects += suspect as u32;
         self.stalls = if suspect && still() { self.stalls + 1 } else { 0 };
         if self.stalls >= STALLS_TO_DEAD {
@@ -133,7 +145,7 @@ mod tests {
     use super::*;
 
     const fn at(status: u32, depth: u32) -> Sample {
-        Sample { chen: 0x101, dma_st: 0, underrun: false, status, depth }
+        Sample { chen: 0x101, dma_st: 0, underrun: false, status, depth, done: false }
     }
     const MOVED: fn() -> bool = || false;
     const STILL: fn() -> bool = || true;
@@ -165,6 +177,16 @@ mod tests {
         assert_eq!(w.judge(at(1, 1), STILL), Verdict::Ok);
         assert_eq!(w.judge(at(1, 1), MOVED), Verdict::Ok);
         assert_eq!(w.judge(at(1, 1), STILL), Verdict::Ok);
+    }
+
+    #[test]
+    fn a_block_done_latch_is_life_even_with_still_counters() {
+        // bench 2026-12-03: in reload mode cmpltd_blk_tfr_size reads a constant; the latch is the frame proof
+        let mut w = Watch::new((0, 0));
+        for _ in 0..100 {
+            assert_eq!(w.judge(Sample { done: true, ..at(129_599, 3) }, STILL), Verdict::Ok);
+        }
+        assert_eq!((w.suspects, w.stalls), (0, 0));
     }
 
     #[test]

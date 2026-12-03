@@ -235,12 +235,15 @@ fn read_row(cmd: u8, r: &Result<hw::dsi::dcs::Read, hw::dsi::dcs::ReadFail>) {
     let id = cmd_id(cmd, false);
     match r {
         Ok(r) => {
-            let want = match cmd {
-                0x0C => Some(0x55),
-                0x0B => Some(0x00),
-                _ => None,
+            // RDDCOLMOD: bits 6:4 the DPI format, 101 = 16 bpp; the ST7703 answers 0x50 to COLMOD 0x55 (bench
+            // 2026-12-03: it keeps no DBI format over DSI video), so only the DPI field is judged.
+            let first = r.bytes[..r.n].first().copied();
+            let ok = match cmd {
+                0x0C => first.is_some_and(|b| b & 0x70 == 0x50),
+                0x0B => first == Some(0x00),
+                _ => false,
             };
-            let v = if want.is_some() && want == r.bytes[..r.n].first().copied() { Pass } else { Info };
+            let v = if ok { Pass } else { Info };
             kcheck!(
                 id,
                 v,
@@ -389,12 +392,14 @@ fn row(e: &Event) {
             kcheck!(
                 "disp.scan",
                 if s.healthy() { Pass } else { Fail },
-                "fps={}.{:02} frames={} in {} us changes={} fifo_changes={} max_gap={} us underrun={} (start {}) dsi_st1={:#x} (start {:#x}) dma_st={:#x} common={:#x} fifo={}",
+                "fps={}.{:02} blocks={} drops={} in {} us changes={} last={} fifo_changes={} max_gap={} us underrun={} (start {}) dsi_st1={:#x} (start {:#x}) dma_st={:#x} common={:#x} fifo={}",
                 fps / 100,
                 fps % 100,
+                s.blocks,
                 s.frames,
                 s.window_us,
                 s.changes,
+                s.last,
                 s.fifo_changes,
                 s.max_gap_us,
                 s.underrun as u8,

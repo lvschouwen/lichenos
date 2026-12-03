@@ -109,6 +109,9 @@ const CH0_INT_ST_ENA0: usize = CH0 + 0x80;
 pub const CH0_INT_ST0: usize = CH0 + 0x88;
 const CH0_INT_SIG_ENA0: usize = CH0 + 0x90;
 pub const CH0_ERRORS: u32 = 0x3FE0;
+pub const BLOCK_DONE: u32 = 1 << 0;
+/// `int_clr0`: write 1 to clear a status bit.
+pub const CH0_INT_CLR0: usize = CH0 + 0x98;
 
 /// The bridge's write port (`MIPI_DSI_BRG_MEM_BASE`): the fixed destination, a peripheral endpoint, not a buffer.
 pub const BRIDGE_FIFO: u32 = 0x5010_5000;
@@ -121,10 +124,12 @@ pub const GDMA_SYS_CLK_EN: u32 = 1 << 5;
 pub const RST_EN_GDMA: u32 = 1 << 21;
 
 /// CTL lo: src master 1 (memory) INCR, dst master 0 (the bridge) FIXED, 64-bit both sides, src msize 512 items, dst
-/// msize 256 items. CTL hi: arlen 16 and awlen 16 enabled; `ioc_blktfr`, `last` and `valid` all 0 (reload mode, no
-/// latched block-done status that could hold the next reload, display-spec 6d).
+/// msize 256 items. CTL hi: arlen 16 and awlen 16 enabled, `ioc_blktfr` (b26) set so BLOCK_TFR_DONE latches once per
+/// frame block: the frame counter, since `cmpltd_blk_tfr_size` reads a constant 129 599 in reload mode. `last` and
+/// `valid` 0 (reload mode). Bench 2026-12-03: with ioc set, 63 blocks in 1 s, and a latch left uncleared for 100 ms
+/// did not hold the next reload (the bridge FIFO kept moving, no underrun), so a slow reader cannot stall scan-out.
 pub const CTL_LO: u32 = 0x001E_1B41;
-pub const CTL_HI: u32 = 0x0010_8840;
+pub const CTL_HI: u32 = 0x0410_8840;
 /// cfg hi: M2P with the DMAC as flow controller (tt_fc 1), hardware handshake both sides, dst peripheral 0 (DSI),
 /// priority 1, src_osr_lmt 4 (5 outstanding), dst_osr_lmt 1.
 const CFG1_MASK: u32 = 0x7 | (1 << 3) | (1 << 4) | (3 << 12) | (7 << 17) | (0xF << 23) | (0xF << 27);
@@ -207,7 +212,9 @@ fn gdma_channel(hw: &mut impl Hw, src: Source) -> Result<(), VideoFail> {
     hw.write(CH0_BLOCK_TS0, src.items - 1);
     hw.write(CH0_CTL0, CTL_LO);
     hw.write(CH0_CTL1, CTL_HI);
-    hw.write(CH0_INT_ST_ENA0, CH0_ERRORS); // error status only: BLOCK_TFR_DONE stays clear
+    // Error status, plus BLOCK_TFR_DONE (bit 0) as the frame counter: `cmpltd_blk_tfr_size` does not move in reload
+    // mode (bench 2026-12-03: 0 changes in 1 s with the FIFO moving). Status only, never an interrupt line.
+    hw.write(CH0_INT_ST_ENA0, CH0_ERRORS | BLOCK_DONE);
     hw.write(CH0_INT_SIG_ENA0, 0);
     let ok = hw.read(CH0_SAR0) == src.addr
         && hw.read(CH0_BLOCK_TS0) & 0x3F_FFFF == src.items - 1
@@ -252,22 +259,26 @@ pub fn start(hw: &mut impl Hw, src: Source) -> Result<VideoReport, VideoFail> {
     host_dpi(hw)?;
     bridge(hw)?;
     hw.write(BRG_INT_CLR, BRG_UNDERRUN);
-    hw.write(GDMA_CHEN0, 0x101);
-    hw.write(MODE_CFG, 0);
-    modify(hw, BRG_DPI_MISC_CONFIG, 0, 1);
-    hw.write(BRG_DPI_CONFIG_UPDATE, 1);
+    // The channel words are read back before the enable: once it runs, SAR and CTL hi track the transfer (bench
+    // 2026-12-03: SAR read 0x48410200 a moment after the enable).
     let sar = hw.read(CH0_SAR0);
-    Ok(VideoReport {
+    let mut r = VideoReport {
         sar,
         sar_ok: sar == src.addr,
         dar: hw.read(CH0_DAR0),
         block_ts: hw.read(CH0_BLOCK_TS0),
         ctl: (hw.read(CH0_CTL0), hw.read(CH0_CTL1)),
         cfg: (hw.read(CH0_CFG0), hw.read(CH0_CFG1)),
-        chen: hw.read(GDMA_CHEN0),
-        mode_cfg: hw.read(MODE_CFG),
-        dpi_misc: hw.read(BRG_DPI_MISC_CONFIG),
-    })
+        chen: 0,
+        mode_cfg: 0,
+        dpi_misc: 0,
+    };
+    hw.write(GDMA_CHEN0, 0x101);
+    hw.write(MODE_CFG, 0);
+    modify(hw, BRG_DPI_MISC_CONFIG, 0, 1);
+    hw.write(BRG_DPI_CONFIG_UPDATE, 1);
+    (r.chen, r.mode_cfg, r.dpi_misc) = (hw.read(GDMA_CHEN0), hw.read(MODE_CFG), hw.read(BRG_DPI_MISC_CONFIG));
+    Ok(r)
 }
 
 /// The tier-2 reading over one window.
@@ -275,6 +286,8 @@ pub fn start(hw: &mut impl Hw, src: Source) -> Result<VideoReport, VideoFail> {
 pub struct Scan {
     /// New blocks seen (`cmpltd_blk_tfr_size` dropped).
     pub frames: u32,
+    /// BLOCK_TFR_DONE latches seen and cleared: one per completed frame block, if the engine raises it.
+    pub blocks: u32,
     /// Polls whose value differed from the one before: the engine moves even if no drop was seen.
     pub changes: u32,
     pub window_us: u64,
@@ -300,8 +313,12 @@ pub struct Scan {
 }
 impl Scan {
     /// Frames per second x 100.
+    /// Frames per second x 100, from the BLOCK_TFR_DONE count where the engine raises it, else the progress drops.
     pub fn fps_x100(&self) -> u64 {
-        (self.frames as u64 * 100_000_000).checked_div(self.window_us).unwrap_or(0)
+        (self.counted() as u64 * 100_000_000).checked_div(self.window_us).unwrap_or(0)
+    }
+    pub fn counted(&self) -> u32 {
+        self.blocks.max(self.frames)
     }
     /// 62.45 Hz expected: 61-64 counts as running at rate; no underrun anywhere and no DMA error.
     pub fn healthy(&self) -> bool {
@@ -313,7 +330,9 @@ impl Scan {
     /// The engine reported an error, or neither its block progress nor the bridge FIFO moved: scan-out is not
     /// running. One still counter alone is not enough (`cmpltd_blk_tfr_size` in reload mode is bench-owed).
     pub fn dead(&self) -> bool {
-        self.clock_stalled || self.dma_st & CH0_ERRORS != 0 || (self.changes == 0 && self.fifo_changes == 0)
+        self.clock_stalled
+            || self.dma_st & CH0_ERRORS != 0
+            || (self.changes == 0 && self.fifo_changes == 0 && self.blocks == 0)
     }
 }
 
@@ -321,6 +340,7 @@ impl Scan {
 pub fn measure(hw: &mut impl Hw, window_us: u64) -> Scan {
     let mut s = Scan {
         frames: 0,
+        blocks: 0,
         changes: 0,
         window_us: 0,
         max_gap_us: 0,
@@ -353,6 +373,10 @@ pub fn measure(hw: &mut impl Hw, window_us: u64) -> Scan {
         s.max_gap_us = s.max_gap_us.max(t.saturating_sub(t_prev));
         t_prev = t;
         s.frames += (v < last) as u32;
+        if hw.read(CH0_INT_ST0) & BLOCK_DONE != 0 {
+            hw.write(CH0_INT_CLR0, BLOCK_DONE);
+            s.blocks += 1;
+        }
         s.changes += (v != last) as u32;
         s.fifo_changes += (d != last_depth) as u32;
         (last, last_depth) = (v, d);

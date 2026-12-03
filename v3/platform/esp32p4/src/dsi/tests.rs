@@ -33,8 +33,9 @@ struct Fake {
     lp_rx_pending: bool,
     bta_silent: bool,
     cmd_stuck: bool,
-    /// Scan-out: when the channel was enabled (None: stopped), and the failure knobs.
+    /// Scan-out: when the channel was enabled (None: stopped), the last BLOCK_TFR_DONE clear, and the failure knobs.
     scan_at: Option<u64>,
+    done_cleared: u64,
     dma_dead: bool,
     /// The block-progress counter stands still while the engine runs (the bridge FIFO still moves).
     status_frozen: bool,
@@ -79,6 +80,7 @@ impl Fake {
             cmd_stuck: false,
             stuck_at: usize::MAX,
             scan_at: None,
+            done_cleared: 0,
             dma_dead: false,
             status_frozen: false,
             dma_err: false,
@@ -114,7 +116,14 @@ impl Hw for Fake {
                 Some(_) if !self.dma_dead => (self.now % 700) as u32,
                 _ => 0,
             },
-            video::CH0_INT_ST0 => (self.dma_err as u32) << 5,
+            // BLOCK_TFR_DONE latches at every frame-block end (16 013 us) since the last clear, as on the bench
+            video::CH0_INT_ST0 => {
+                let done = match self.scan_at {
+                    Some(t) if !self.dma_dead => (self.now - t) / 16_013 > (self.done_cleared.max(t) - t) / 16_013,
+                    _ => false,
+                };
+                (self.dma_err as u32) << 5 | done as u32
+            }
             video::BRG_INT_RAW => self.underrun as u32 | self.regs.get(&video::BRG_INT_RAW).unwrap_or(&0),
             0x5008_1058 => self.gdma_reset_stuck as u32, // GDMA reset0: self-clearing unless stuck
             CMD_PKT_STATUS if self.cmd_stuck || self.headers().len() >= self.stuck_at => 0,
@@ -147,6 +156,9 @@ impl Hw for Fake {
         }
         if addr == video::BRG_INT_CLR {
             self.regs.remove(&video::BRG_INT_RAW); // write-to-clear latch
+        }
+        if addr == video::CH0_INT_CLR0 && v & video::BLOCK_DONE != 0 {
+            self.done_cleared = self.now;
         }
         if addr == video::GDMA_CHEN0 {
             self.scan_at = (v & 1 != 0).then_some(self.now);
@@ -594,7 +606,7 @@ fn scan_out_programs_reload_mode_from_the_framebuffer() {
     r.unwrap();
     let Some(Event::Video(v)) = evs.iter().find(|e| matches!(e, Event::Video(_))) else { panic!() };
     assert_eq!((v.sar, v.dar, v.block_ts), (0x4841_0000, 0x5010_5000, 129_599));
-    assert_eq!(v.ctl, (0x001E_1B41, 0x0010_8840));
+    assert_eq!(v.ctl, (0x001E_1B41, 0x0410_8840)); // ioc_blktfr: the frame counter
     assert_eq!((v.cfg.0 & 0xF, v.cfg.1), (0x5, 0x0A02_0001));
     assert_eq!((v.chen, v.mode_cfg, v.dpi_misc), (0x101, 0, 0x2FC1));
     assert_eq!(f.regs[&0x500A_080C], 0x8001_FA40); // raw_num_cfg
@@ -604,8 +616,9 @@ fn scan_out_programs_reload_mode_from_the_framebuffer() {
     assert_eq!(f.regs[&0x500A_0834], 0x0004_0014);
     assert_eq!(f.regs[&0x500A_0038], 0x0000_FF02); // vid_mode_cfg
     assert_eq!(f.regs[&0x500A_0050], 2620);
-    assert_eq!(f.regs[&0x5008_1180], 0x3FE0); // error status only, BLOCK_TFR_DONE clear
-                                              // start order: channel, host video mode, bridge DPI output
+    // error status plus BLOCK_TFR_DONE, never an interrupt line
+    assert_eq!((f.regs[&0x5008_1180], f.regs[&0x5008_1190]), (0x3FE1, 0));
+    // start order: channel, host video mode, bridge DPI output
     let pos = |a: usize, v: u32| f.writes.iter().position(|w| w == &(a, v)).unwrap();
     assert!(pos(video::GDMA_CHEN0, 0x101) < pos(MODE_CFG, 0));
     assert!(pos(MODE_CFG, 0) < pos(video::BRG_DPI_MISC_CONFIG, 0x2FC1));
@@ -617,14 +630,15 @@ fn the_frame_count_is_tier_two() {
     let (r, evs) = run(&mut f);
     r.unwrap();
     let Some(Event::Scan(s)) = evs.iter().find(|e| matches!(e, Event::Scan(_))) else { panic!() };
-    // 200 ms at 62.45 Hz: 12 or 13 drops
-    assert!((12..=13).contains(&s.frames), "{s:?}");
+    // 200 ms at 62.45 Hz: 12 or 13 BLOCK_TFR_DONE latches, each counted once (cleared when seen)
+    assert!((12..=13).contains(&s.blocks), "{s:?}");
+    assert_eq!(s.counted(), s.blocks.max(s.frames));
     assert!(s.max_gap_us < 16_000 && !s.underrun && !s.dead());
     // the full-window verdict uses the 1 s numbers: 62 frames in 1 s is healthy, 0 or underrun is not
-    let one_s = video::Scan { frames: 62, window_us: 1_000_000, ..*s };
+    let one_s = video::Scan { blocks: 62, frames: 0, window_us: 1_000_000, ..*s };
     assert!(one_s.healthy());
     assert!(!video::Scan { underrun: true, ..one_s }.healthy());
-    assert!(!video::Scan { frames: 40, ..one_s }.healthy());
+    assert!(!video::Scan { blocks: 40, ..one_s }.healthy());
 }
 
 #[test]
@@ -647,12 +661,13 @@ fn a_dead_engine_fails_the_scan_and_unwinds_with_the_panel_held_in_reset() {
 
 #[test]
 fn a_still_block_counter_with_a_moving_fifo_is_alive_not_unwound() {
+    // the bench's reload mode: cmpltd_blk_tfr_size constant, the FIFO and BLOCK_TFR_DONE alive
     let mut f = Fake::new();
     f.status_frozen = true;
     let (r, evs) = run(&mut f);
     let up = r.unwrap();
-    assert!(!up.scan.dead() && up.scan.changes == 0 && up.scan.fifo_changes > 0);
-    assert!(!up.scan.healthy()); // no frame count: reported as not healthy, the display stays up
+    assert!(!up.scan.dead() && up.scan.changes == 0 && up.scan.fifo_changes > 0 && up.scan.blocks > 0);
+    assert_eq!(up.scan.counted(), up.scan.blocks);
     assert!(!evs.iter().any(|e| matches!(e, Event::Unwound(_))));
 }
 
