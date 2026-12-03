@@ -23,7 +23,8 @@ top=$(git rev-parse --show-toplevel) || exit 2
 cd "$top" || exit 2
 # Resolved the repo above with whatever the hook exported; from here on no gate may inherit it (#671): the gate tests
 # and v3/check.sh run git in temp repos, and -C does not override GIT_DIR.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these; -C does not override them (#671)
+# shellcheck disable=SC2046
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them, and a -c on the push must not steer the status check (#671, #678)
 
 case $gate in docs|v3|v2) ;; *) echo "gate: unknown gate '$gate' (docs|v3|v2)" >&2; exit 2 ;; esac
 
@@ -49,7 +50,16 @@ cmd_for() {
   esac
 }
 
-clean() { [ -z "$(git status --porcelain -- . ':!dependencies.lock')" ]; }
+# The flags win over status.showUntrackedFiles, submodule.<name>.ignore and diff.ignoreSubmodules, so config cannot make
+# a dirty tree look clean (#678). A git error is "not clean": the stamp is not trusted and not written.
+clean() {
+  local st flagged
+  # assume-unchanged (lowercase tag) and skip-worktree (S) entries are invisible to status
+  flagged=$(git ls-files -v) || return 1
+  grep -qE '^([a-z]|S) ' <<<"$flagged" && return 1
+  st=$(git status --porcelain --untracked-files=all --ignore-submodules=none -- . ':!dependencies.lock') || return 1
+  [ -z "$st" ]
+}
 tree=$(git rev-parse 'HEAD^{tree}')
 dir="$(git rev-parse --path-format=absolute --git-common-dir)/agent-green"
 key="$gate-$tree"

@@ -9,6 +9,8 @@ root=$(mktemp -d)
 trap 'cd /; find "$root" -delete' EXIT
 touch "$root/.gate-test-root" # check.sh honours the fake gates only under a marked temp root
 export GATE_TEST_ROOT=$root
+# these tests commit code without review records; the override is what the review gate (#679) logs into this temp dir
+export LICHEN_ORCH_DIR=$root/orch LICHEN_REVIEW_OVERRIDE=test
 fails=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1" >&2; fails=$((fails + 1)); }
@@ -22,7 +24,7 @@ new_repo() {
   [ "$(git rev-parse --show-toplevel)" = "$d" ] || exit 1
   git config user.email t@example.invalid && git config user.name t
   echo ran.log >> .git/info/exclude
-  cp "$src"/tools/gate/{select.py,check.sh,prepush.sh} tools/gate/
+  cp "$src"/tools/gate/{select.py,check.sh,prepush.sh,review_check.py} tools/gate/
   echo x > README.md
   # both gate entry points exist unless the repo is made "bare" (the second argument), as on main without v3/
   if [ "${2:-}" != bare ]; then mkdir -p v3 firmware; : > v3/check.sh; : > firmware/build.sh; fi
@@ -61,6 +63,21 @@ run "$base"; expect "git diff --check whitespace refuses" 1 ""
 new_repo attrs
 echo '*.md -whitespace' > .gitattributes; printf 'trailing  \n' > docs.md; git add -A; git commit -qm attrs
 run "$base"; expect "a pushed .gitattributes cannot switch off the whitespace check" 1 ""
+
+# #680: a tree that changes while the gates run is refused even though every gate passed
+new_repo race1
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z >> README.md'; expect "a tracked file edited during the gates refuses" 1 "v2 "
+grep -q "changed while the gates ran" <<<"$out" && ok "the change is named" || bad "change message: $out"
+new_repo race2
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z > new-untracked.txt'; expect "an untracked file created during the gates refuses" 1 "v2 "
+new_repo race3
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; git commit -q --allow-empty -m moved'; expect "HEAD moving during the gates refuses" 1 "v2 "
+new_repo race4
+commit r "firmware/a.c"
+run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z >> dependencies.lock'; expect "dependencies.lock rewritten by the build is tolerated" 0 "v2 "
 
 new_repo v3only
 commit v3 "v3/boot/a.rs"
@@ -119,6 +136,9 @@ done
 
 new_repo nobase
 commit n "docs/a.md"
+run ""; expect "no base and no origin/main or origin/v3 fails closed before any gate" 1 ""
+grep -q "failing closed" <<<"$out" && ok "the no-base refusal says why" || bad "no base text: $out"
+git update-ref refs/remotes/origin/main "$base"
 run ""; expect "no base selects all gates and the docs gate fails closed" 1 ""
 grep -q "selects: docs v3 v2" <<<"$out" && ok "no base selects all" || bad "no base selects all: $out"
 run "0000000000000000000000000000000000000000"; expect "zero base fails closed" 1 ""

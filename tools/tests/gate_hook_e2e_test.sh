@@ -13,13 +13,14 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 touch "$tmp/.gate-test-root"
 export GATE_TEST_ROOT=$tmp
+export LICHEN_ORCH_DIR=$tmp/orch LICHEN_REVIEW_OVERRIDE=test # the commits here carry no review records (#679)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 g() { git -c user.email=t@example.invalid -c user.name=t "$@"; }
 
 r="$tmp/repo"
 git init -q -b main "$r"
 mkdir -p "$r/tools/gate" "$r/.claude" "$r/firmware" "$r/v3" "$r/docs"
-cp "$src/select.py" "$src/check.sh" "$src/prepush.sh" "$r/tools/gate/"
+cp "$src/select.py" "$src/check.sh" "$src/prepush.sh" "$src/review_check.py" "$r/tools/gate/"
 printf '#!/bin/sh\nexit 0\n' > "$r/firmware/build.sh"
 printf '#!/bin/sh\nexit 0\n' > "$r/v3/check.sh"
 chmod +x "$r/firmware/build.sh" "$r/v3/check.sh"

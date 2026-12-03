@@ -36,7 +36,9 @@ python3 -I -m unittest discover -s tools -p 'test_*.py'
 # let a push through unchecked.
 step "pre-push gate tests (#666)"
 python3 -I ../tools/gate/test_select.py
-for t in gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test; do bash "../tools/tests/$t.sh"; done
+for t in gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test gate_dirty_test gate_review_test; do bash "../tools/tests/$t.sh"; done
+# the review records and the gate that reads them (#679, #686)
+python3 -I ../orchestration/tools/test_records.py
 
 step "release build: qemu-virt (apps first, then the kernel)"
 ./build.sh qemu-virt

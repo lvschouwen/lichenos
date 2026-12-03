@@ -24,7 +24,10 @@ INFRA = ("tools/*", ".claude/hooks/*", ".claude/settings*.json", ".claude/agent-
 V3 = ("v3/*",)
 V2 = ("firmware/*", "c6/*", "host_tests/*", "sdapps/*", "shared/*", "third_party/*", "meshcore/*", "esp_hosted/*",
       "meshcore", "esp_hosted")
-DOCS = ("docs/*", ".claude/agents/*", ".claude/rules/*", ".claude/docs/*", ".claude/skills/*",
+# Agent definitions and skills are executable policy (tools:, hooks:, allowed-tools in the frontmatter): the docs
+# gate scans them, but the review gate treats them as code (#679).
+POLICY = (".claude/agents/*", ".claude/skills/*")
+DOCS = ("docs/*", ".claude/rules/*", ".claude/docs/*",
         "orchestration/*.md", "orchestration/*/*.md", "*.md", "AUTHORS", "THANKS", "COPYING")
 
 
@@ -43,7 +46,8 @@ def classify(path):
         return ALL, "infra"  # can mark files binary or give them a diff driver, which would hide lines from the scan
     if path.startswith(CLAUDE_DOC_DIRS) and not path.endswith(".md"):
         return ALL, "infra"  # scripts and assets there run code or steer agents; only the markdown is docs
-    for name, pats, gates in (("infra", INFRA, ALL), ("v3", V3, ["v3"]), ("v2", V2, ["v2"]), ("docs", DOCS, ["docs"])):
+    for name, pats, gates in (("infra", INFRA, ALL), ("v3", V3, ["v3"]), ("v2", V2, ["v2"]), ("policy", POLICY, ["docs"]),
+                              ("docs", DOCS, ["docs"])):
         if _match(path, pats):
             return gates, name
     return ALL, "unknown"
@@ -64,7 +68,9 @@ def valid_base(repo, base, sha):
 
 def touched_paths(repo, base, sha):
     paths = set()
-    out = _git(repo, "diff", "--name-status", "-M", "-z", base, sha).stdout.split(b"\0")
+    # plumbing with --ignore-submodules=none: diff.ignoreSubmodules and submodule.<n>.ignore cannot hide a pointer move
+    out = _git(repo, "diff-tree", "-r", "--name-status", "-M", "-z", "--ignore-submodules=none", "--no-ext-diff",
+               "--no-textconv", base, sha).stdout.split(b"\0")
     i = 0
     while i < len(out) and out[i]:
         status = out[i].decode()
@@ -72,7 +78,7 @@ def touched_paths(repo, base, sha):
         paths.update(p.decode("utf-8", "surrogateescape") for p in out[i + 1:i + 1 + n])
         i += 1 + n
     # per-commit, no rename detection: both sides of a rename show up; -m lists merge commits against each parent
-    log = _git(repo, "log", "-m", "--no-renames", "--name-only", "--format=", "-z", f"{base}..{sha}").stdout
+    log = _git(repo, "log", "-m", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "--name-only", "--format=", "-z", f"{base}..{sha}").stdout
     paths.update(p.decode("utf-8", "surrogateescape") for p in log.split(b"\0") if p)
     return sorted(paths)
 
@@ -124,7 +130,7 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def _docs_class(path):
-    return classify(path)[1] == "docs" or path.endswith(".md")
+    return classify(path)[1] in ("docs", "policy") or path.endswith(".md")
 
 
 def _commit_scan(repo, commit, parent):

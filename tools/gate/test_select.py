@@ -102,10 +102,11 @@ class SelectTest(unittest.TestCase):
 
     def test_skill_scripts_are_infra_markdown_is_docs(self):
         self.assertEqual(gs.classify(".claude/skills/x/run.sh"), (["docs", "v3", "v2"], "infra"))
-        self.assertEqual(gs.classify(".claude/skills/x/SKILL.md"), (["docs"], "docs"))
+        self.assertEqual(gs.classify(".claude/skills/x/SKILL.md"), (["docs"], "policy"))
         for p in (".claude/agents/x.json", ".claude/rules/x.sh", ".claude/docs/x.py"):
             self.assertEqual(gs.classify(p), (["docs", "v3", "v2"], "infra"), p)
-        self.assertEqual(gs.classify(".claude/agents/x.md"), (["docs"], "docs"))
+        self.assertEqual(gs.classify(".claude/agents/x.md"), (["docs"], "policy"))  # frontmatter is policy, reviewed
+        self.assertEqual(gs.classify(".claude/rules/x.md"), (["docs"], "docs"))
 
     def test_git_error_keeps_every_gate(self):
         with tempfile.TemporaryDirectory() as t:
@@ -129,6 +130,21 @@ class SelectTest(unittest.TestCase):
             r.commit("infra")
             self.assertEqual(r.sel(base)["gates"], ["docs"])
             self.assertEqual(r.sel("0" * 40)["gates"], ["docs"])
+
+    def test_submodule_bump_counts_despite_ignore_config(self):
+        with tempfile.TemporaryDirectory() as t:
+            sub = os.path.join(t, "sub")
+            os.makedirs(sub)
+            Repo(sub)
+            self.r.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "meshcore")
+            mid = self.r.commit("add sub")
+            subprocess.run(["git", "-C", sub, "commit", "-q", "--allow-empty", "-m", "n"], check=True)
+            self.r.git("-C", "meshcore", "-c", "protocol.file.allow=always", "pull", "-q", "origin", "main")
+            self.r.git("config", "submodule.meshcore.ignore", "all")
+            self.r.git("config", "diff.ignoreSubmodules", "all")
+            self.r.commit("bump")
+            self.assertIn("meshcore", self.r.sel(mid)["paths"])
+            self.assertIn("v2", self.r.sel(mid)["gates"])
 
     def test_delete_counts(self):
         self.r.write("firmware/a.c")
