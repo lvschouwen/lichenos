@@ -20,6 +20,10 @@ compile_error!("qemu-virt runs only the #607 harness: it is a check build");
 
 #[cfg(all(feature = "check-a", feature = "check-b"))]
 compile_error!("check-a and check-b are the two halves of the check image: enable one, or `check` for both");
+// The display stop bench (#684) is prod plus one hook in the prod display service: with `check` that service is not
+// built and the bench would vanish silently; next to another bench image the two hooks would mix (review-684-trunk L1).
+#[cfg(all(feature = "display-bench", any(feature = "check", feature = "health-bench", feature = "crash-test")))]
+compile_error!("display-bench is its own bench image: not with check, health-bench or crash-test");
 
 mod console;
 mod global;

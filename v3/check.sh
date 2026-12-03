@@ -170,19 +170,24 @@ for k in kernel kernel-check-a kernel-check-b kernel-health-bench kernel-display
 done
 echo "crash-test: only in kernel-crash-test"
 
-step "display-bench stays out of prod (#684)"
+step "display-bench stays out of every other image (#684, review-684-trunk L1)"
+# The stop bench's symbol (#[inline(never)]) and its row text in the loaded image, as the crash-test guard does.
+db_syms='stop_bench'
+db_text='display stop bench'
 db_nm=$("$NM" -C target/lichen/esp32p4/kernel-display-bench.elf)
-if ! grep -q 'stop_bench' <<<"$db_nm"; then
-  echo "guard self-test failed: the display-bench image has no stop_bench" >&2
+if ! grep -q "$db_syms" <<<"$db_nm" || ! grep -aq "$db_text" target/lichen/esp32p4/kernel-display-bench.bin; then
+  echo "guard self-test failed: the display-bench image shows no stop_bench symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-health-bench kernel-crash-test; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test; do
+  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
-  if grep -q 'stop_bench' <<<"$k_nm"; then
+  if grep -q "$db_syms" <<<"$k_nm" || grep -aq "$db_text" target/lichen/esp32p4/$k.bin; then
     echo "display-bench code in $k" >&2
     exit 1
   fi
 done
+echo "display-bench: only in kernel-display-bench"
 
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
