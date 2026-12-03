@@ -153,6 +153,7 @@ pub fn teardown(hw: &mut impl Hw, saved_ldo: (u32, u32)) -> Teardown {
         chen: 0,
         disable_us: 0,
         suspend_us: None,
+        suspend_acked: false,
         abort_us: None,
     });
     Teardown { off_sent, stop }

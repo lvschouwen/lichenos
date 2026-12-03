@@ -22,6 +22,8 @@ enum StopMode {
     NeedsSuspend,
     /// Only an abort stops it.
     NeedsAbort,
+    /// The first disable is ignored, the suspend is never acknowledged, the second disable takes (review-684-dsi L3).
+    SecondDisable,
     /// Nothing stops it (#689 L1).
     Stuck,
 }
@@ -130,6 +132,11 @@ impl Fake {
                 StopMode::Immediate => self.scan_at = None,
                 StopMode::AtBlockEnd => self.disable_at = Some(t + ((self.now - t) / 16_013 + 1) * 16_013),
                 StopMode::NeedsSuspend if self.suspended => (self.scan_at, self.suspended) = (None, false),
+                StopMode::SecondDisable
+                    if self.wrote(video::GDMA_CHEN0).iter().filter(|w| **w == 0x100).count() >= 2 =>
+                {
+                    self.scan_at = None
+                }
                 _ => {}
             },
             (video::CHEN0_SUSPEND, Some(_)) if self.stop_mode == StopMode::NeedsSuspend => self.suspended = true,
@@ -284,8 +291,9 @@ fn happy_path_locks_stops_and_resets_the_panel() {
     let Event::Ldo(l) = evs[0] else { panic!("{:?}", evs[0]) };
     assert_eq!((l.dref, l.mul), (9, 6));
     assert_eq!(l.after.0 & (LDO_XPD | LDO_FORCE_TIEH_SEL | LDO_TIEH_SEL | LDO_TIEH), LDO_XPD | LDO_FORCE_TIEH_SEL);
-    assert_eq!(l.after.1 >> 23, (9 << 5) | (1 << 3) | 6); // dref 9, en_vdet, mul 6, en_cur_lim 0
-                                                          // the SPLL trigger words
+    // dref 9, en_vdet, mul 6, en_cur_lim 0
+    assert_eq!(l.after.1 >> 23, (9 << 5) | (1 << 3) | 6);
+    // the SPLL trigger words
     assert_eq!(f.wrote(PMU_IMM_HP_CK_POWER), [0x1100_0000, 0x0004_0000]);
 }
 
@@ -878,8 +886,9 @@ fn a_channel_that_does_not_stop_is_reported_and_not_reset_under_its_burst() {
     f.stop_mode = StopMode::Stuck;
     let t = watch::teardown(&mut f, up.saved_ldo);
     assert_eq!((t.stop.via, t.stop.chen & 1), (video::StopVia::Stuck, 1));
-    assert!(t.stop.suspend_us.is_some() && t.stop.abort_us.is_some()); // every step was tried first
-                                                                       // no controller reset, its clocks left on
+    // every step was tried first
+    assert!(t.stop.suspend_us.is_some() && t.stop.abort_us.is_some());
+    // no controller reset, its clocks left on
     assert_eq!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
     assert_ne!(f.regs[&video::SOC_CLK_CTRL0] & video::GDMA_CPU_CLK_EN, 0);
     // review-684-dsi M1: nor the bridge it writes: enabled, DPI output on, out of reset, DSI APB clock on
@@ -954,7 +963,7 @@ fn a_disable_that_waits_for_the_block_end_is_still_a_plain_disable() {
 #[test]
 fn a_disable_that_needs_a_suspend_escalates_once() {
     let (f, s) = teardown_with(StopMode::NeedsSuspend);
-    assert_eq!((s.via, s.chen, s.abort_us), (video::StopVia::Suspended, 0, None));
+    assert_eq!((s.via, s.chen, s.abort_us, s.suspend_acked), (video::StopVia::Suspended, 0, None, true));
     assert!(s.disable_us > video::DISABLE_US && s.suspend_us.is_some());
     // suspend (bits 16 + 24), then the disable again
     let w = f.wrote(video::GDMA_CHEN0);
@@ -968,8 +977,9 @@ fn a_channel_only_an_abort_stops_is_aborted_through_chen1() {
     let (f, s) = teardown_with(StopMode::NeedsAbort);
     assert_eq!((s.via, s.chen), (video::StopVia::Aborted, 0));
     assert!(s.suspend_us.is_some() && s.abort_us.is_some());
-    assert_eq!(f.wrote(video::GDMA_CHEN1), [0x101]); // ch_abort bit 0 + ch_abort_we bit 8
-                                                     // stopped, so the rest of the teardown ran: DW-GDMA reset, the bridge off
+    // ch_abort bit 0 + ch_abort_we bit 8
+    assert_eq!(f.wrote(video::GDMA_CHEN1), [0x101]);
+    // stopped, so the rest of the teardown ran: DW-GDMA reset, the bridge off
     assert_ne!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
     assert_eq!(f.regs[&0x500A_0804] & 1, 0);
 }
@@ -980,4 +990,12 @@ fn the_stop_steps_are_each_bounded() {
     assert!(s.disable_us <= video::DISABLE_US + 10);
     assert!(s.suspend_us.unwrap() <= video::SUSPEND_US + video::RESET_US + 20);
     assert!(s.abort_us.unwrap() <= video::ABORT_US + video::RESET_US + 20);
+}
+
+#[test]
+fn a_suspend_that_is_never_acknowledged_is_recorded_as_such() {
+    // review-684-dsi L3: the CH_SUSPENDED wait times out and only the second disable takes
+    let (_, s) = teardown_with(StopMode::SecondDisable);
+    assert_eq!((s.via, s.chen, s.suspend_acked, s.abort_us), (video::StopVia::Suspended, 0, false, None));
+    assert!(s.suspend_us.unwrap() > video::SUSPEND_US); // the full suspend wait ran out
 }

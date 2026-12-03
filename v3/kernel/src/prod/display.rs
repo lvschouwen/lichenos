@@ -431,7 +431,8 @@ impl core::fmt::Display for StopText<'_> {
         let s = self.0;
         write!(f, "stop via {:?} chen={:#x} disable {} us", s.via, s.chen, s.disable_us)?;
         if let Some(t) = s.suspend_us {
-            write!(f, ", suspend {t} us")?;
+            let ack = if s.suspend_acked { "acked" } else { "not acked, second disable" };
+            write!(f, ", suspend {t} us ({ack})")?;
         }
         if let Some(t) = s.abort_us {
             write!(f, ", abort {t} us")?;

@@ -440,6 +440,9 @@ pub struct Stop {
     pub chen: u32,
     pub disable_us: u64,
     pub suspend_us: Option<u64>,
+    /// Whether the suspend step saw `CH_SUSPENDED` (review-684-dsi L3): `StopVia::Suspended` with `false` means
+    /// the suspend timed out and only the second disable took. False when no suspend ran.
+    pub suspend_acked: bool,
     pub abort_us: Option<u64>,
 }
 impl Stop {
@@ -461,13 +464,16 @@ fn off(hw: &mut impl Hw, us: u64) -> (bool, u64) {
 pub fn stop_channel(hw: &mut impl Hw) -> Stop {
     hw.write(GDMA_CHEN0, 0x100);
     let (ok, disable_us) = off(hw, DISABLE_US);
-    let mut s = Stop { via: StopVia::Disabled, chen: 0, disable_us, suspend_us: None, abort_us: None };
+    let mut s =
+        Stop { via: StopVia::Disabled, chen: 0, disable_us, suspend_us: None, suspend_acked: false, abort_us: None };
     if !ok {
         hw.write(GDMA_CHEN0, CHEN0_SUSPEND);
-        let t = wait_until(hw, CH0_INT_ST0, SUSPEND_US, |v| v & CH_SUSPENDED != 0).map_or_else(|(t, _)| t, |(t, _)| t);
+        let acked = wait_until(hw, CH0_INT_ST0, SUSPEND_US, |v| v & CH_SUSPENDED != 0);
+        let t = acked.map_or_else(|(t, _)| t, |(t, _)| t);
         hw.write(GDMA_CHEN0, 0x100);
         let (ok, t2) = off(hw, RESET_US);
         s.suspend_us = Some(t + t2);
+        s.suspend_acked = acked.is_ok();
         s.via = StopVia::Suspended;
         if !ok {
             hw.write(GDMA_CHEN1, 0x101);
