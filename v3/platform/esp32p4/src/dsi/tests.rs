@@ -177,7 +177,7 @@ impl Hw for Fake {
 }
 
 /// The framebuffer as the kernel hands it over: the cached alias of the reserved region, one frame of items.
-const SRC: video::Source = video::Source { addr: 0x4841_0000, items: video::FRAME_ITEMS };
+const SRC: video::Source = video::Source::for_test(0x4841_0000);
 
 fn run(f: &mut Fake) -> (Result<Up, Fail>, Vec<Event>) {
     let mut evs = Vec::new();
@@ -306,7 +306,8 @@ fn a_timer_that_stops_cannot_hang_a_wait() {
 fn wait_bits_is_bounded_by_polls_on_a_frozen_clock() {
     let mut f = Fake::new();
     f.freeze_at = 0;
-    assert_eq!(wait_bits(&mut f, PHY_STATUS, PHY_LOCK, 10), Err((10, 0)));
+    // the stall bound ends it (review-684 L10), well before MAX_POLLS
+    assert_eq!(wait_bits(&mut f, PHY_STATUS, PHY_LOCK, 10), Err((0, 0)));
 }
 
 #[test]
@@ -636,6 +637,10 @@ fn a_dead_engine_fails_the_scan_and_unwinds_with_the_panel_held_in_reset() {
     assert_eq!(e.step, Step::Scan);
     assert_eq!(evs.last(), Some(&Event::Unwound(Step::Scan)));
     assert_unwound_reset(&f, saved, true);
+    // review-684 L11: power_off ran, DW-GDMA in reset with both clocks off (not left to assert_unwound's guard)
+    assert_ne!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
+    assert_eq!(f.regs[&video::SOC_CLK_CTRL0] & video::GDMA_CPU_CLK_EN, 0);
+    assert_eq!(f.regs[&SOC_CLK_CTRL1] & video::GDMA_SYS_CLK_EN, 0);
     assert_eq!(f.regs[&video::GDMA_CHEN0], 0x100); // the channel off
     assert_eq!(f.regs[&video::BRG_DPI_MISC_CONFIG] & 1, 0); // the DPI output off
 }
@@ -684,4 +689,67 @@ fn a_stuck_dma_reset_fails_video_before_display_on() {
     assert_eq!((e.step, e.value >> 24), (Step::Video, 1));
     assert!(!f.headers().contains(&0x0000_2905));
     assert_eq!(f.gpio.last(), Some(&(17, true)));
+}
+
+// ---- review-684 L8, L10 ----------------------------------------------------------------------------------------------
+
+#[test]
+fn the_sar_readback_is_checked_against_the_claimed_address() {
+    let mut f = Fake::new();
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let Some(Event::Video(v)) = evs.iter().find(|e| matches!(e, Event::Video(_))) else { panic!() };
+    assert!(v.sar_ok && v.sar == SRC.addr());
+    assert_eq!(SRC.items() * 8, crate::dma::FRAME_BYTES);
+}
+
+#[test]
+fn a_clock_that_stops_during_the_scan_ends_it_and_degrades() {
+    // The clock freezes once the frame count runs: it must end after STALL_POLLS, not MAX_POLLS,
+    // and the bring-up unwinds (console-only) with the panel held in reset.
+    let mut f = Fake::new();
+    let saved = (f.regs[&LDO_VO3], f.regs[&LDO_VO3_ANA]);
+    let mut evs = Vec::new();
+    let r = {
+        let mut g = FreezeOnScan(&mut f);
+        up(&mut g, SRC, &mut |e| evs.push(e))
+    };
+    let e = r.unwrap_err();
+    let Some(Event::Scan(s)) = evs.iter().find(|e| matches!(e, Event::Scan(_))) else { panic!("{evs:?}") };
+    assert!(s.clock_stalled && s.dead());
+    assert_eq!(e.step, Step::Scan);
+    assert_unwound_reset(&f, saved, true);
+}
+
+#[test]
+fn a_stopped_clock_ends_a_wait_after_stall_polls() {
+    let mut f = Fake::new();
+    f.freeze_at = 0;
+    let before = f.writes.len();
+    assert!(!delay(&mut f, 1_000));
+    assert!(poll(&mut f, 1_000, |_| false).is_err());
+    assert_eq!(f.writes.len(), before);
+}
+
+/// Freezes the fake's clock at the frame count's first read of the channel's progress.
+struct FreezeOnScan<'a>(&'a mut Fake);
+impl Hw for FreezeOnScan<'_> {
+    fn read(&mut self, a: usize) -> u32 {
+        if a == video::CH0_STATUS0 {
+            self.0.freeze_at = 0; // the frame count has started
+        }
+        self.0.read(a)
+    }
+    fn write(&mut self, a: usize, v: u32) {
+        self.0.write(a, v)
+    }
+    fn now_us(&mut self) -> Option<u64> {
+        self.0.now_us()
+    }
+    fn gpio_out(&mut self, p: u32, l: bool) {
+        self.0.gpio_out(p, l)
+    }
+    fn gpio_in(&mut self, p: u32) -> bool {
+        self.0.gpio_in(p)
+    }
 }

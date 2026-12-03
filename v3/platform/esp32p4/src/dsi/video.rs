@@ -7,7 +7,7 @@
 //! Evidence without interrupts: the channel's `cmpltd_blk_tfr_size` (items done in the current block) drops at every
 //! new frame, so a busy-poll counts frames; the bridge's underrun bit latches in `int_raw` whatever `int_ena` says.
 use super::regs::*;
-use super::{modify, wait_until, Hw, MAX_POLLS};
+use super::{modify, wait_until, Elapsed, Hw, MAX_POLLS};
 
 // ---- the host's DPI side (base 0x500A_0000) -------------------------------------------------------------------------
 const DPI_VCID: usize = HOST + 0x00C;
@@ -136,7 +136,9 @@ pub const RESET_US: u64 = 1_000;
 /// What was programmed, read back, for one row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoReport {
+    /// SAR read back, and whether it is the claimed framebuffer's address (the kernel FAILs disp.dma otherwise).
     pub sar: u32,
+    pub sar_ok: bool,
     pub dar: u32,
     pub block_ts: u32,
     pub ctl: (u32, u32),
@@ -156,12 +158,31 @@ pub enum VideoFail {
     Program(u32),
 }
 
-/// The scan-out source: the framebuffer's cached-alias address and the items per frame. Built by the kernel from
-/// its `ScanoutBuf` (`dma::scanout`): only that address ever goes into SAR.
+/// The scan-out source: the framebuffer's cached-alias address and the 64-bit items per frame. Only built from a
+/// `ScanoutBuf` (review-684 L8): private fields, so only the claimed address goes into SAR and items x 8 is the
+/// buffer's frame length, never more than its region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Source {
-    pub addr: u32,
-    pub items: u32,
+    addr: u32,
+    items: u32,
+}
+impl From<&crate::dma::ScanoutBuf> for Source {
+    fn from(fb: &crate::dma::ScanoutBuf) -> Source {
+        Source { addr: fb.addr(), items: fb.len() / 8 }
+    }
+}
+impl Source {
+    pub const fn addr(&self) -> u32 {
+        self.addr
+    }
+    pub const fn items(&self) -> u32 {
+        self.items
+    }
+    /// The host tests' framebuffer: the reserved region's cached alias and one frame.
+    #[cfg(test)]
+    pub(crate) const fn for_test(addr: u32) -> Source {
+        Source { addr, items: FRAME_ITEMS }
+    }
 }
 
 fn gdma_reset(hw: &mut impl Hw) -> Result<(), VideoFail> {
@@ -235,8 +256,10 @@ pub fn start(hw: &mut impl Hw, src: Source) -> Result<VideoReport, VideoFail> {
     hw.write(MODE_CFG, 0);
     modify(hw, BRG_DPI_MISC_CONFIG, 0, 1);
     hw.write(BRG_DPI_CONFIG_UPDATE, 1);
+    let sar = hw.read(CH0_SAR0);
     Ok(VideoReport {
-        sar: hw.read(CH0_SAR0),
+        sar,
+        sar_ok: sar == src.addr,
         dar: hw.read(CH0_DAR0),
         block_ts: hw.read(CH0_BLOCK_TS0),
         ctl: (hw.read(CH0_CTL0), hw.read(CH0_CTL1)),
@@ -272,6 +295,8 @@ pub struct Scan {
     pub dma_common: u32,
     pub fifo_depth: u32,
     pub last: u32,
+    /// The clock stopped (or stopped answering) during the window: nothing in it can be trusted (review-684 L10).
+    pub clock_stalled: bool,
 }
 impl Scan {
     /// Frames per second x 100.
@@ -288,11 +313,11 @@ impl Scan {
     /// The engine reported an error, or neither its block progress nor the bridge FIFO moved: scan-out is not
     /// running. One still counter alone is not enough (`cmpltd_blk_tfr_size` in reload mode is bench-owed).
     pub fn dead(&self) -> bool {
-        self.dma_st & CH0_ERRORS != 0 || (self.changes == 0 && self.fifo_changes == 0)
+        self.clock_stalled || self.dma_st & CH0_ERRORS != 0 || (self.changes == 0 && self.fifo_changes == 0)
     }
 }
 
-/// Busy-poll the channel's progress for `window_us` (bounded also by `MAX_POLLS`).
+/// Busy-poll the channel's progress for `window_us` (bounded also by `MAX_POLLS`, and ended by a stopped clock).
 pub fn measure(hw: &mut impl Hw, window_us: u64) -> Scan {
     let mut s = Scan {
         frames: 0,
@@ -308,22 +333,30 @@ pub fn measure(hw: &mut impl Hw, window_us: u64) -> Scan {
         dma_common: 0,
         fifo_depth: 0,
         last: 0,
+        clock_stalled: false,
     };
     hw.write(BRG_INT_CLR, BRG_UNDERRUN);
-    let Some(t0) = hw.now_us() else { return s };
+    let Some(mut clock) = Elapsed::start(hw) else {
+        s.clock_stalled = true;
+        return s;
+    };
+    let mut t_prev = 0;
     let depth = |hw: &mut _| Hw::read(hw, BRG_FIFO_FLOW_STATUS) & 0x3FFF;
-    let (mut last, mut last_depth, mut t_prev) = (hw.read(CH0_STATUS0) & 0x3F_FFFF, depth(hw), t0);
+    let (mut last, mut last_depth) = (hw.read(CH0_STATUS0) & 0x3F_FFFF, depth(hw));
     for _ in 0..MAX_POLLS {
         let v = hw.read(CH0_STATUS0) & 0x3F_FFFF;
         let d = depth(hw);
-        let Some(t) = hw.now_us() else { break };
+        let Some(t) = clock.tick(hw) else {
+            s.clock_stalled = true;
+            break;
+        };
         s.max_gap_us = s.max_gap_us.max(t.saturating_sub(t_prev));
         t_prev = t;
         s.frames += (v < last) as u32;
         s.changes += (v != last) as u32;
         s.fifo_changes += (d != last_depth) as u32;
         (last, last_depth) = (v, d);
-        s.window_us = t.saturating_sub(t0);
+        s.window_us = t;
         if s.window_us >= window_us {
             break;
         }

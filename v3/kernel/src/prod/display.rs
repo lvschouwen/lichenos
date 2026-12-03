@@ -120,7 +120,7 @@ fn framebuffer() -> Option<video::Source> {
     if !ok {
         return None;
     }
-    let src = video::Source { addr: fb.addr(), items: fb.len() / 8 };
+    let src = video::Source::from(&fb);
     // SAFETY: core 0 at boot, the only access to FB so far.
     unsafe { *FB.get() = Some(fb) };
     Some(src)
@@ -325,7 +325,7 @@ fn row(e: &Event) {
         },
         Event::Video(v) => kcheck!(
             "disp.dma",
-            Pass,
+            if v.sar_ok { Pass } else { Fail },
             "reload sar={:#010x} dar={:#010x} block_ts={} ctl={:#010x}/{:#010x} cfg={:#x}/{:#010x} chen={:#x} mode={} dpi_misc={:#x}",
             v.sar,
             v.dar,

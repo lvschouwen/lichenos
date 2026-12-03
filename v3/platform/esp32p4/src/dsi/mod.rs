@@ -53,6 +53,39 @@ pub const RESET_POST_US: u64 = 120_000;
 pub const MAX_POLLS: u32 = 50_000_000;
 #[cfg(test)]
 pub const MAX_POLLS: u32 = 100_000;
+/// Polls in a row with `now_us` standing still after which a wait gives up (review-684 L10): a clock that stopped
+/// ends the wait at once and the display degrades to console-only, instead of spinning to `MAX_POLLS` (seconds at
+/// 360 MHz, past the 5 s RWDT on a flash boot). Real polls take tens of ns against a 1 us tick, so 10 000 still polls
+/// is a stopped clock, never a slow one.
+#[cfg(not(test))]
+pub const STALL_POLLS: u32 = 10_000;
+#[cfg(test)]
+pub const STALL_POLLS: u32 = 50;
+
+/// Elapsed time for a bounded wait: `tick` gives the microseconds since `start`, or None once the timer stopped
+/// answering or has not advanced for `STALL_POLLS` ticks.
+pub struct Elapsed {
+    t0: u64,
+    last: u64,
+    still: u32,
+}
+impl Elapsed {
+    pub fn start(hw: &mut impl Hw) -> Option<Elapsed> {
+        hw.now_us().map(|t| Elapsed { t0: t, last: t, still: 0 })
+    }
+    pub fn tick(&mut self, hw: &mut impl Hw) -> Option<u64> {
+        let t = hw.now_us()?;
+        if t == self.last {
+            self.still += 1;
+            if self.still >= STALL_POLLS {
+                return None;
+            }
+        } else {
+            (self.last, self.still) = (t, 0);
+        }
+        Some(t.saturating_sub(self.t0))
+    }
+}
 
 /// Where the bring-up stopped. Ordered: the failing step and everything before it is unwound. A delay that fails
 /// (the timer stopped) fails the step it belongs to, with value 0.
@@ -193,13 +226,14 @@ fn modify(hw: &mut impl Hw, addr: usize, clear: u32, set: u32) {
 }
 
 /// Call `done` until it returns true, for at most `budget_us` and `MAX_POLLS` calls. Ok(us) or Err(us); a dead
-/// timer is an Err at once.
+/// timer is an Err at once, a stopped one after `STALL_POLLS`.
 pub fn poll<H: Hw>(hw: &mut H, budget_us: u64, mut done: impl FnMut(&mut H) -> bool) -> Result<u64, u64> {
-    let Some(t0) = hw.now_us() else { return Err(0) };
+    let Some(mut clock) = Elapsed::start(hw) else { return Err(0) };
+    let mut dt = 0;
     for _ in 0..MAX_POLLS {
         let ok = done(hw);
-        let Some(t) = hw.now_us() else { return Err(0) };
-        let dt = t.saturating_sub(t0);
+        let Some(t) = clock.tick(hw) else { return Err(dt) };
+        dt = t;
         if ok {
             return Ok(dt);
         }
@@ -233,12 +267,12 @@ pub fn wait_bits(hw: &mut impl Hw, addr: usize, mask: u32, budget_us: u64) -> Re
     wait_until(hw, addr, budget_us, |v| v & mask == mask)
 }
 
-/// Wait `us`, bounded by `MAX_POLLS`. False if the timer is dead or stopped advancing.
+/// Wait `us`, bounded by `MAX_POLLS` and `STALL_POLLS`. False if the timer is dead or stopped advancing.
 pub fn delay(hw: &mut impl Hw, us: u64) -> bool {
-    let Some(t0) = hw.now_us() else { return false };
+    let Some(mut clock) = Elapsed::start(hw) else { return false };
     for _ in 0..MAX_POLLS {
-        match hw.now_us() {
-            Some(t) if t.saturating_sub(t0) >= us => return true,
+        match clock.tick(hw) {
+            Some(t) if t >= us => return true,
             Some(_) => {}
             None => return false,
         }

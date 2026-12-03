@@ -129,8 +129,8 @@ pub struct Read {
     pub errs: Errs,
     /// Words left in the read FIFO before this read started (a late answer to an earlier one), drained and dropped.
     pub stale: usize,
-    /// Words of this answer beyond the two the read keeps (8 bytes, of which the first `MAX_READ` are used), drained
-    /// and dropped so the next read starts empty.
+    /// Words of this answer after the first two (the read keeps two words, 8 bytes, of which the first `MAX_READ`
+    /// are used), drained and dropped so the next read starts empty.
     pub extra: usize,
 }
 
