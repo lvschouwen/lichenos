@@ -62,3 +62,28 @@ pub fn render_orientation(fb: &mut Frame) {
     fill(fb, cx - 20, 300, 40, 140, YELLOW);
     crate::status::text(fb, "TOP", cx - 45, 24, 3, WHITE, BLACK);
 }
+
+/// Rows of the colour-bar band over the orientation pattern in `render_first_light`: clear of the arrow (rows
+/// 200..440) and the bottom corner markers (from row 611).
+pub const BAND: (usize, usize) = (450, 600);
+
+/// Pixels whose colour `render_first_light` guarantees, for a read-back check after the frame reaches memory:
+/// (x, y, RGB565). x is even and each sits in a solid area, so the little-endian u32 at the pixel holds the colour
+/// in both halves: a byte-order or colour slip shows as a different word.
+pub const FIRST_LIGHT_PROBES: [(usize, usize, u16); 5] = [
+    (50, 50, 0xF800),   // top-left marker: red
+    (360, 250, 0xFFE0), // arrow head: yellow
+    (44, 520, 0xFFFF),  // bar 0: white
+    (494, 520, 0xF800), // bar 5: red
+    (360, 650, 0x0000), // background between the bottom markers: black
+];
+
+/// The stage-5 bring-up screen in one frame (#684): the orientation pattern with the colour bars in a band across
+/// it. `pix` is the 720-wide frame (stride `WIDTH`). None if `pix` cannot hold the band (a frame view was refused).
+pub fn render_first_light(pix: &mut [u16]) -> Option<()> {
+    let w = WIDTH as usize;
+    render_orientation(&mut Frame::new(pix, w)?);
+    let band = pix.get_mut(BAND.0 * w..BAND.1 * w)?;
+    render_bars(&mut Frame::new(band, w)?);
+    Some(())
+}

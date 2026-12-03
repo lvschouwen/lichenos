@@ -151,6 +151,7 @@ version = "0.1.0"
 dependencies = [
  "boot-core",
  "lichen-abi",
+ "lichen-gfx",
  "lichen-kcore",
  "lichen-platform-esp32p4",
 ]

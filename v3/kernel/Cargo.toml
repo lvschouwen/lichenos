@@ -44,4 +44,6 @@ health-bench = ["esp32p4"]
 boot-core = { path = "../boot/boot-core", default-features = false, features = ["writer"] }
 lichen-abi = { path = "../abi" }
 lichen-kcore = { path = "../kcore" }
+# #684 First Light: the prod display service renders its test pattern and status screen with it.
+lichen-gfx = { path = "../gfx" }
 lichen-platform-esp32p4 = { path = "../platform/esp32p4", optional = true }

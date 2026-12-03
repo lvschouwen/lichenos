@@ -10,5 +10,5 @@ mod patterns;
 mod status;
 
 pub use frame::{Frame, HEIGHT, WIDTH};
-pub use patterns::{render_bars, render_orientation};
+pub use patterns::{render_bars, render_first_light, render_orientation, BAND, FIRST_LIGHT_PROBES};
 pub use status::{render_frames, render_status, render_uptime, StatusInfo};

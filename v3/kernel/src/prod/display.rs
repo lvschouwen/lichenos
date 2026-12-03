@@ -2,8 +2,9 @@
 //! the panel. Stage 1: power, clocks, D-PHY up to stop state and the panel reset; stage 2: the host's command mode,
 //! BTA reads of the panel's id and power mode, and DCS writes with readbacks; stage 3: the ST7703 init (BONO table)
 //! in command mode up to sleep out (display on waits for scan-out, review-684 M3), then its power mode read back;
-//! stage 4: DPI scan-out of the reserved framebuffer (cleared to black here, written back) in DW-GDMA reload mode,
-//! display on behind it, and a 1 s frame count (`hw::dsi::up`). One CHECK row per fact so the bench can judge it without seeing the panel. A failure is unwound
+//! stage 4: DPI scan-out of the reserved framebuffer in DW-GDMA reload mode, display on behind it, and a 1 s frame
+//! count (`hw::dsi::up`); stage 5: the frame holds the orientation pattern with a colour-bar band (lichen-gfx), drawn
+//! and written back before the DMA starts. One CHECK row per fact so the bench can judge it without seeing the panel. A failure is unwound
 //! by the platform sequence and ends here as `disp.state FAIL off (<step>)`; boot carries on console-only.
 use crate::global::Global;
 use crate::platform::{self, hw};
@@ -43,51 +44,80 @@ static FB: Global<Option<ScanoutBuf>> = Global::new(None);
 /// uncached alias, it shows the write-back reaches PSRAM.
 const FB_MARK: u32 = 0x4C49_4348;
 
-/// Claim the framebuffer, clear the frame to black and write it back before any DMA may read it (display-spec 6a).
-fn framebuffer() -> Option<video::Source> {
+/// Claim the framebuffer (PSRAM must be up: with it down the window may be unmapped and a store would fault).
+fn claim() -> Option<ScanoutBuf> {
     if !crate::psram::is_up() {
         kcheck!("disp.fb", Fail, "PSRAM is not up: no framebuffer");
         return None;
     }
-    let fb = match crate::dma::scanout() {
-        Some(Ok(fb)) => fb,
+    match crate::dma::scanout() {
+        Some(Ok(fb)) => Some(fb),
         Some(Err(e)) => {
             kcheck!("disp.fb", Fail, "the map refused the framebuffer: {e:?}");
-            return None;
+            None
         }
         None => {
             kcheck!("disp.fb", Fail, "framebuffer already claimed or not on core 0");
-            return None;
+            None
         }
-    };
-    let words = fb.region_len() as usize / 4;
-    // SAFETY: the ScanoutBuf is the kernel's reserved PSRAM region (#684 DISPLAY_FB), mapped through the cached alias
-    // and claimed once on core 0; no app view reaches it, nothing else writes it and no DMA reads it yet.
-    let px = unsafe { core::slice::from_raw_parts_mut(fb.addr() as *mut u32, words) };
-    px[..fb.len() as usize / 4].fill(0);
-    px[words - 1] = FB_MARK;
-    if let Err(e) = crate::dma::fb_writeback(&fb, 0, fb.region_len()) {
-        kcheck!("disp.fb", Fail, "write-back failed: {e:?}");
+    }
+}
+
+/// Clear the region, draw the orientation pattern with the colour-bar band across it (`render_first_light`), mark the slack and
+/// write it all back before any DMA reads it (display-spec 6a, step 6). Err: why the frame could not be drawn.
+fn paint(fb: &ScanoutBuf) -> Result<(), &'static str> {
+    let (words, frame_px) = (fb.region_len() as usize / 4, fb.len() as usize / 2);
+    {
+        // SAFETY: the ScanoutBuf is the kernel's reserved PSRAM region (#684 DISPLAY_FB), mapped through the cached
+        // alias and claimed once on core 0; no app view reaches it, nothing else writes it and no DMA reads it yet.
+        let w = unsafe { core::slice::from_raw_parts_mut(fb.addr() as *mut u32, words) };
+        w.fill(0);
+        w[words - 1] = FB_MARK;
+    }
+    // SAFETY: as above; the u32 view is gone, this is the only reference, over the frame only.
+    let px = unsafe { core::slice::from_raw_parts_mut(fb.addr() as *mut u16, frame_px) };
+    lichen_gfx::render_first_light(px).ok_or("lichen-gfx refused the frame (Frame::new None)")?;
+    crate::dma::fb_writeback(fb, 0, fb.region_len()).map_err(|_| "write-back failed")
+}
+
+/// The pixels the read-back checks (lichen-gfx's, host-tested against its renderer).
+const PROBES: [(usize, usize, u16); 5] = lichen_gfx::FIRST_LIGHT_PROBES;
+
+/// The uncached read-back: the slack marker and `PROBES`; true when all match.
+fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
+    let base = fb.addr() as usize - hw::psram::map::CACHED_BASE;
+    // SAFETY: reads of the uncached alias inside the mapped window (offsets checked by the callee), never a write.
+    let rd = |off: usize| unsafe { hw::psram::map::uncached_read32(base + off) };
+    let mark = rd(fb.region_len() as usize - 4);
+    let mut got = [0u32; PROBES.len()];
+    let mut ok = mark == FB_MARK;
+    for (i, (x, y, c)) in PROBES.iter().enumerate() {
+        got[i] = rd((y * lichen_gfx::WIDTH as usize + x) * 2);
+        ok &= got[i] == *c as u32 | (*c as u32) << 16;
+    }
+    (ok, mark, got)
+}
+
+/// Claim, draw and check the framebuffer; the scan-out source if all of it held.
+fn framebuffer() -> Option<video::Source> {
+    let fb = claim()?;
+    if let Err(why) = paint(&fb) {
+        kcheck!("disp.fb", Fail, "{why}");
         return None;
     }
-    let off = fb.addr() as usize - hw::psram::map::CACHED_BASE;
-    // SAFETY: a read of the uncached alias inside the mapped window (offset checked by the callee), never a write.
-    let (first, mark) = unsafe {
-        (hw::psram::map::uncached_read32(off), hw::psram::map::uncached_read32(off + fb.region_len() as usize - 4))
-    };
-    let v = if first == 0 && mark == FB_MARK { Pass } else { Fail };
+    let (ok, mark, got) = verify(&fb);
     kcheck!(
         "disp.fb",
-        v,
-        "addr={:#010x} phys={:#x} frame={} region={} cleared, uncached first={:#x} mark={:#010x}",
+        if ok { Pass } else { Fail },
+        "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000)",
         fb.addr(),
-        off,
+        fb.addr() as usize - hw::psram::map::CACHED_BASE,
         fb.len(),
         fb.region_len(),
-        first,
-        mark
+        mark,
+        got
     );
-    if v == Fail {
+    if !ok {
         return None;
     }
     let src = video::Source { addr: fb.addr(), items: fb.len() / 8 };
@@ -115,7 +145,12 @@ pub fn up() {
             // healthy, so the bench sees it in the verdict too.
             let v = if up.scan.healthy() { Pass } else { Fail };
             let how = if up.scan.healthy() { "healthy" } else { "scan unhealthy, see disp.scan" };
-            kcheck!("disp.state", v, "scan-out running, display on ({how}), stage 4, bring-up {} us", up.took_us)
+            kcheck!(
+                "disp.state",
+                v,
+                "scan-out running, display on, orientation + bars ({how}), stage 5, bring-up {} us",
+                up.took_us
+            )
         }
         Err(f) => {
             kcheck!("disp.state", Fail, "off ({}) value={:#010x} waited={} us", f.step.name(), f.value, f.waited_us);

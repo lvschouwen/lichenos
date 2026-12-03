@@ -208,3 +208,32 @@ fn rect_is_clipped_not_wrapped_at_the_right_edge() {
     assert_eq!(at(&b, 733, 720, 10), CANARY);
     assert_eq!(at(&b, 733, 0, 11), CANARY);
 }
+
+#[test]
+fn first_light_holds_its_probes_and_both_patterns() {
+    let mut b = vec![0u16; (WIDTH * HEIGHT) as usize];
+    render_first_light(&mut b).unwrap();
+    for (x, y, c) in FIRST_LIGHT_PROBES {
+        assert_eq!(x % 2, 0);
+        // both halves of the u32 at the probe: the pixel and its right neighbour
+        assert_eq!((at(&b, 720, x, y), at(&b, 720, x + 1, y)), (c, c), "probe {x},{y}");
+    }
+    // the orientation markers outside the band survive: red top-left, blue bottom-left
+    assert_eq!(at(&b, 720, 20, 20), px(Rgb565::RED));
+    assert_eq!(at(&b, 720, 20, 700), px(Rgb565::BLUE));
+    // each bar colour shows in the band, left to right
+    let y = (BAND.0 + BAND.1) / 2;
+    let want = [0xFFFF, 0xFFE0, 0x07FF, 0x07E0, 0xF81F, 0xF800, 0x001F, 0x0000];
+    for (i, c) in want.iter().enumerate() {
+        assert_eq!(at(&b, 720, i * 90 + 45, y), *c, "bar {i}");
+    }
+    // the band ends where it says: the row after it is the orientation pattern's black
+    assert_eq!(at(&b, 720, 360, BAND.1), 0);
+    dump("first_light", &b, 720);
+}
+
+#[test]
+fn first_light_refuses_a_frame_too_short_for_the_band() {
+    let mut b = vec![0u16; 720 * 500];
+    assert_eq!(render_first_light(&mut b), None);
+}
