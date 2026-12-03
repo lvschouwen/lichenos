@@ -59,7 +59,7 @@ fn dump(name: &str, b: &[u16], stride: usize) {
 #[test]
 fn bars_have_each_colour() {
     let mut b = canary_buf(720, 0);
-    render_bars(&mut Frame::new(&mut b, 720));
+    render_bars(&mut Frame::new(&mut b, 720).unwrap());
     let want = [
         Rgb565::WHITE,
         Rgb565::new(31, 63, 0),
@@ -85,7 +85,7 @@ fn bars_have_each_colour() {
 #[test]
 fn orientation_markers_are_distinct_and_in_place() {
     let mut b = canary_buf(720, 0);
-    render_orientation(&mut Frame::new(&mut b, 720));
+    render_orientation(&mut Frame::new(&mut b, 720).unwrap());
     assert_eq!(at(&b, 720, 50, 50), px(Rgb565::RED));
     assert_eq!(at(&b, 720, 700, 12), px(Rgb565::new(0, 63, 0)), "green triangle at the top-right corner");
     assert_eq!(at(&b, 720, 12, 700), px(Rgb565::new(0, 0, 31)));
@@ -115,7 +115,7 @@ fn orientation_markers_are_distinct_and_in_place() {
 fn no_write_outside_the_panel_with_odd_strides() {
     for stride in [720usize, 721, 733, 1000] {
         let mut b = canary_buf(stride, 3);
-        let mut f = Frame::new(&mut b, stride);
+        let mut f = Frame::new(&mut b, stride).unwrap();
         render_bars(&mut f);
         render_orientation(&mut f);
         render_status(&mut f, &info(1, 2));
@@ -127,14 +127,22 @@ fn no_write_outside_the_panel_with_odd_strides() {
 fn short_buffers_clip_without_panic() {
     for len in [0usize, 1, 719, 720 * 100 + 7, 720 * 719] {
         let mut b = vec![CANARY; len];
-        let mut f = Frame::new(&mut b, 720);
+        let mut f = Frame::new(&mut b, 720).unwrap();
         render_bars(&mut f);
         render_orientation(&mut f);
         render_status(&mut f, &info(u64::MAX, u32::MAX));
     }
-    // A stride smaller than the width overlaps rows but stays inside the slice.
-    let mut b = vec![0u16; 500 * 720];
-    render_status(&mut Frame::new(&mut b, 500), &info(5, 5));
+}
+
+/// review-684-gfx L1: a stride below the width would overlap rows, so `new` refuses it.
+#[test]
+fn a_stride_below_the_width_is_refused() {
+    let mut b = vec![0u16; 721 * 720];
+    for stride in [0usize, 1, 500, 719] {
+        assert!(Frame::new(&mut b, stride).is_none(), "stride {stride}");
+    }
+    assert!(Frame::new(&mut b, 720).is_some());
+    assert!(Frame::new(&mut b, 721).is_some());
 }
 
 #[test]
@@ -142,10 +150,10 @@ fn status_text_renders_inside_bounds_and_long_strings_are_cut() {
     let mut b = canary_buf(720, 0);
     let long = "x".repeat(500);
     let i = StatusInfo { build_id: &long, kernel_state: "caf\u{e9}\n", ..info(0, 0) };
-    render_status(&mut Frame::new(&mut b, 720), &i);
+    render_status(&mut Frame::new(&mut b, 720).unwrap(), &i);
     let bg = at(&b, 720, 5, 5);
     // The title is drawn: lit pixels in its band, none beyond the 30 px right margin of the value column.
-    assert!((70..170).any(|y| (85..635).any(|x| at(&b, 720, x, y) != bg)));
+    assert!((70..170).any(|y| (60..660).any(|x| at(&b, 720, x, y) != bg)));
     for y in 280..640 {
         for x in 690..720 {
             assert_eq!(at(&b, 720, x, y), bg, "value overflowed the margin at {x},{y}");
@@ -157,9 +165,9 @@ fn status_text_renders_inside_bounds_and_long_strings_are_cut() {
 #[test]
 fn partial_redraw_touches_only_its_rect() {
     let mut a = canary_buf(720, 0);
-    render_status(&mut Frame::new(&mut a, 720), &info(1_000, 7));
+    render_status(&mut Frame::new(&mut a, 720).unwrap(), &info(1_000, 7));
     let mut b = a.clone();
-    let r = render_uptime(&mut Frame::new(&mut b, 720), 99_900);
+    let r = render_uptime(&mut Frame::new(&mut b, 720).unwrap(), 99_900);
     let (x0, y0) = (r.top_left.x as usize, r.top_left.y as usize);
     let (x1, y1) = (x0 + r.size.width as usize, y0 + r.size.height as usize);
     let mut changed = 0;
@@ -174,21 +182,21 @@ fn partial_redraw_touches_only_its_rect() {
     assert!(changed > 0);
     // The result equals a full redraw at the new value.
     let mut c = canary_buf(720, 0);
-    render_status(&mut Frame::new(&mut c, 720), &info(99_900, 7));
+    render_status(&mut Frame::new(&mut c, 720).unwrap(), &info(99_900, 7));
     assert_eq!(b, c);
     // Same for the frame counter.
     let mut d = b.clone();
-    let r = render_frames(&mut Frame::new(&mut d, 720), 8);
+    let r = render_frames(&mut Frame::new(&mut d, 720).unwrap(), 8);
     let mut e = canary_buf(720, 0);
-    render_status(&mut Frame::new(&mut e, 720), &info(99_900, 8));
+    render_status(&mut Frame::new(&mut e, 720).unwrap(), &info(99_900, 8));
     assert_eq!(d, e);
-    assert_ne!(r, render_uptime(&mut Frame::new(&mut d, 720), 99_900));
+    assert_ne!(r, render_uptime(&mut Frame::new(&mut d, 720).unwrap(), 99_900));
 }
 
 #[test]
 fn rect_is_clipped_not_wrapped_at_the_right_edge() {
     let mut b = canary_buf(733, 0);
-    let mut f = Frame::new(&mut b, 733);
+    let mut f = Frame::new(&mut b, 733).unwrap();
     let _ = f.fill_solid(
         &embedded_graphics::primitives::Rectangle::new(
             Point::new(700, 10),

@@ -10,15 +10,16 @@ use embedded_graphics::{
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 720;
 
-/// A 720x720 RGB565 view over `pix`, `stride` pixels per row.
+/// A 720x720 RGB565 view over `pix`, `stride` pixels per row (at least `WIDTH`).
 pub struct Frame<'a> {
     pix: &'a mut [u16],
     stride: usize,
 }
 
 impl<'a> Frame<'a> {
-    pub fn new(pix: &'a mut [u16], stride: usize) -> Self {
-        Frame { pix, stride }
+    /// None for a stride below `WIDTH` (rows would overlap, review-684-gfx L1). A short `pix` is fine: drawing clips.
+    pub fn new(pix: &'a mut [u16], stride: usize) -> Option<Self> {
+        (stride >= WIDTH as usize).then_some(Frame { pix, stride })
     }
 
     fn put_row(&mut self, y: usize, x0: usize, x1: usize, raw: u16) {

@@ -133,8 +133,8 @@ fn fmt_uptime(b: &mut Buf, ms: u64) {
 /// Full redraw: background, title, labels and every value.
 pub fn render_status(fb: &mut Frame, info: &StatusInfo) {
     fill(fb, fb.bounding_box(), BG);
-    // 11 characters at scale 5 are 550 px wide, centred.
-    text(fb, "LichenOS v3", (WIDTH as i32 - 11 * CH_W * 5) / 2, 70, 5, TEAL, BG);
+    // 12 characters at scale 5 are 600 px wide, centred.
+    text(fb, "Lichen OS v3", (WIDTH as i32 - 12 * CH_W * 5) / 2, 70, 5, TEAL, BG);
     text(fb, "First Light", (WIDTH as i32 - 11 * CH_W * 3) / 2, 190, 3, AMBER, BG);
     fill(fb, Rectangle::new(Point::new(LABEL_X, 270), Size::new(WIDTH - 2 * LABEL_X as u32, 2)), RULE);
     for (row, name) in

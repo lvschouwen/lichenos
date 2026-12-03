@@ -30,7 +30,7 @@ pub fn render_bars(fb: &mut Frame) {
     for (i, c) in BARS.iter().enumerate() {
         fill(fb, (i as u32 * bw) as i32, 0, bw, HEIGHT - RAMP_H, *c);
     }
-    // 64 steps of 11 px (704 px) plus a black tail: the ramp's end must not wrap to white.
+    // 64 grey levels over the full width (x * 64 / 720, about 11.25 px each), clamped at 63 so the end never wraps.
     for x in 0..WIDTH {
         let g = (x * 64 / WIDTH).min(63) as u8;
         fill(fb, x as i32, (HEIGHT - RAMP_H) as i32, 1, RAMP_H, Rgb565::new(g >> 1, g, g >> 1));
