@@ -21,6 +21,7 @@ use crate::kprintln;
 use crate::platform::{self, hw};
 
 mod boot;
+mod display;
 mod procmgr;
 mod serve;
 

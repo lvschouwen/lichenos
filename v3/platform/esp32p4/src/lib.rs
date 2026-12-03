@@ -12,7 +12,9 @@ pub mod backstop;
 pub mod c6;
 pub mod cache;
 pub mod clock;
+// #684 First Light: the MIPI DSI display path.
 pub mod dma;
+pub mod dsi;
 // The kernel's flash writer (#665): bootstate A/B only.
 pub mod flash;
 pub mod gpio;

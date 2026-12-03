@@ -1,0 +1,357 @@
+//! The MIPI DSI display path of the badge (#684 First Light): ST7703 720x720 panel, 2 lanes at 1000 Mbps.
+//!
+//! Stage 1, here: the VO3 LDO (VDD_MIPI_DPHY 2.5 V), the SPLL power-up, the DSI APB/PHY/DPI clocks and the bridge
+//! reset, host and D-PHY power-up, the PHY PLL, lock, lane stop state, and the panel reset on GPIO17. The register
+//! sequence is display-spec sections 1-3, itself IDF v6.1's `esp_lcd_new_dsi_bus` with v2's configuration.
+//!
+//! The sequence is written against `Hw`, so the host tests drive it with a fake register file and clock: every wait
+//! is bounded by time AND by a poll backstop (a timer that stops must not hang the boot), and a failure unwinds what
+//! was done in reverse and returns, so the kernel carries on console-only.
+pub mod ldo;
+pub mod pll;
+pub mod regs;
+#[cfg(test)]
+mod tests;
+
+use regs::*;
+
+/// What the sequence needs from the board. The kernel implements it on `mmio`, `gpio` and its own timebase.
+pub trait Hw {
+    fn read(&mut self, addr: usize) -> u32;
+    fn write(&mut self, addr: usize, v: u32);
+    /// Monotonic microseconds; `None` if the timer does not answer.
+    fn now_us(&mut self) -> Option<u64>;
+    fn gpio_out(&mut self, pin: u32, level: bool);
+    fn gpio_in(&mut self, pin: u32) -> bool;
+}
+
+/// Bounds of the waits, from display-spec section 3 (IDF waits forever).
+pub const PLL_LOCK_US: u64 = 10_000;
+pub const STOP_STATE_US: u64 = 10_000;
+/// IDF has no settle wait after the LDO; 1 ms costs nothing.
+pub const LDO_SETTLE_US: u64 = 1_000;
+/// After the SPLL power-up trigger.
+pub const SPLL_SETTLE_US: u64 = 50;
+/// The panel reset (`esp_lcd_st7703.c` `panel_st7703_reset`): inactive 5 ms, asserted 10 ms, released 120 ms
+/// before the first command.
+pub const RESET_PRE_US: u64 = 5_000;
+pub const RESET_PULSE_US: u64 = 10_000;
+pub const RESET_POST_US: u64 = 120_000;
+/// The backstop on polls per wait: far above what any real wait needs (a 120 ms delay at one poll per ~50 ns is
+/// 2.4 M), and it ends a wait on a timer that stopped advancing. The host tests use a small one so that a frozen fake
+/// clock ends quickly; the logic is the same.
+#[cfg(not(test))]
+pub const MAX_POLLS: u32 = 50_000_000;
+#[cfg(test)]
+pub const MAX_POLLS: u32 = 100_000;
+
+/// Where the bring-up stopped. Ordered: the failing step and everything before it is unwound. A delay that fails
+/// (the timer stopped) fails the step it belongs to, with value 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    /// The timer did not answer before anything was done.
+    Timer,
+    Ldo,
+    Spll,
+    Clk,
+    Host,
+    PllLock,
+    StopState,
+    Reset,
+}
+impl Step {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Step::Timer => "timer",
+            Step::Ldo => "ldo",
+            Step::Spll => "spll",
+            Step::Clk => "clk",
+            Step::Host => "host",
+            Step::PllLock => "pll-lock",
+            Step::StopState => "stop-state",
+            Step::Reset => "reset",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fail {
+    pub step: Step,
+    /// The register value that decided it (PHY status, a clock word), 0 where none.
+    pub value: u32,
+    /// How long the failing wait ran.
+    pub waited_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LdoReport {
+    pub efuse: ldo::Vo3Efuse,
+    pub dref: u8,
+    pub mul: u8,
+    /// (`pmu_ext_ldo`, `pmu_ext_ldo_ana`) before and after.
+    pub before: (u32, u32),
+    pub after: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClkReport {
+    pub ref_clk_ctrl1: u32,
+    pub ref_clk_ctrl2: u32,
+    pub peri_clk_ctrl02: u32,
+    pub peri_clk_ctrl03: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdReport {
+    pub version: u32,
+    /// Bridge `dma_req_cfg` before anything writes it.
+    pub brg_dma_req_cfg: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhyReport {
+    pub pll: pll::Pll,
+    pub phy_rstz: u32,
+    pub lock_us: u64,
+    pub stop_us: u64,
+    pub status: u32,
+}
+
+/// One evidence record per step, handed to the caller as it happens (the kernel prints one row each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Ldo(LdoReport),
+    Spll,
+    Clk(ClkReport),
+    Id(IdReport),
+    Phy(PhyReport),
+    /// The pin read back low at the end.
+    Reset {
+        released: bool,
+        took_us: u64,
+    },
+    /// The failure was unwound down to and including this step.
+    Unwound(Step),
+}
+
+/// The state stage 1 leaves on success: PHY locked and stopped, panel out of reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Up {
+    pub phy: PhyReport,
+    pub took_us: u64,
+}
+
+fn modify(hw: &mut impl Hw, addr: usize, clear: u32, set: u32) {
+    let v = hw.read(addr);
+    hw.write(addr, (v & !clear) | set);
+}
+
+/// Poll `addr` until `(v & mask) == mask`, for at most `budget_us` and `MAX_POLLS` reads. Ok(us, value), or
+/// Err(us, last value).
+pub fn wait_bits(hw: &mut impl Hw, addr: usize, mask: u32, budget_us: u64) -> Result<(u64, u32), (u64, u32)> {
+    let Some(t0) = hw.now_us() else { return Err((0, hw.read(addr))) };
+    let mut v = 0;
+    for _ in 0..MAX_POLLS {
+        v = hw.read(addr);
+        let Some(t) = hw.now_us() else { return Err((0, v)) };
+        let dt = t.saturating_sub(t0);
+        if v & mask == mask {
+            return Ok((dt, v));
+        }
+        if dt > budget_us {
+            return Err((dt, v));
+        }
+    }
+    Err((budget_us, v))
+}
+
+/// Wait `us`, bounded by `MAX_POLLS`. False if the timer is dead or stopped advancing.
+pub fn delay(hw: &mut impl Hw, us: u64) -> bool {
+    let Some(t0) = hw.now_us() else { return false };
+    for _ in 0..MAX_POLLS {
+        match hw.now_us() {
+            Some(t) if t.saturating_sub(t0) >= us => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Stage 1 of the display bring-up. On failure everything done so far is unwound (`unwind`) before it returns.
+pub fn up(hw: &mut impl Hw, ev: &mut dyn FnMut(Event)) -> Result<Up, Fail> {
+    // The panel reset pin is driven to its released level first, as `esp_lcd_new_panel_st7703` does.
+    hw.gpio_out(PANEL_RESET_PIN, false);
+    let Some(t0) = hw.now_us() else { return Err(Fail { step: Step::Timer, value: 0, waited_us: 0 }) };
+    let saved_ldo = (hw.read(LDO_VO3), hw.read(LDO_VO3_ANA));
+    let r = sequence(hw, ev, saved_ldo);
+    match r {
+        Ok(phy) => Ok(Up { phy, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0) }),
+        Err(f) => {
+            unwind(hw, f.step, saved_ldo);
+            ev(Event::Unwound(f.step));
+            Err(f)
+        }
+    }
+}
+
+fn sequence(hw: &mut impl Hw, ev: &mut dyn FnMut(Event), saved_ldo: (u32, u32)) -> Result<PhyReport, Fail> {
+    let fail = |step, value, waited_us| Fail { step, value, waited_us };
+    let l = ldo_on(hw, saved_ldo).map_err(|v| fail(Step::Ldo, v, 0))?;
+    ev(Event::Ldo(l));
+    spll_on(hw).then_some(()).ok_or(fail(Step::Spll, 0, 0))?;
+    ev(Event::Spll);
+    ev(Event::Clk(clocks_on(hw).map_err(|v| fail(Step::Clk, v, 0))?));
+    let id = IdReport { version: hw.read(VERSION), brg_dma_req_cfg: hw.read(BRG_DMA_REQ_CFG) };
+    ev(Event::Id(id));
+    // A host that reads all zeros or all ones is not clocked or not out of reset: touching more of it would fault.
+    if id.version == 0 || id.version == !0 {
+        return Err(fail(Step::Host, id.version, 0));
+    }
+    let phy = phy_up(hw)?;
+    ev(Event::Phy(phy));
+    let t = hw.now_us().unwrap_or(0);
+    let released = panel_reset(hw);
+    let took_us = hw.now_us().unwrap_or(t).saturating_sub(t);
+    ev(Event::Reset { released: released == Some(true), took_us });
+    match released {
+        Some(true) => Ok(phy),
+        Some(false) => Err(fail(Step::Reset, 1, took_us)),
+        None => Err(fail(Step::Reset, 0, took_us)),
+    }
+}
+
+/// `esp_ldo_acquire_channel` for a software-owned fixed channel: current limit on, voltage, owner = software, ripple
+/// suppression, enable, current limit off; then settle. Err(`pmu_ext_ldo`) if the words do not read back as written,
+/// Err(0) if the settle delay failed.
+fn ldo_on(hw: &mut impl Hw, before: (u32, u32)) -> Result<LdoReport, u32> {
+    let efuse = ldo::decode_efuse(hw.read(EFUSE_RD_MAC_SYS_2), hw.read(EFUSE_RD_MAC_SYS_3));
+    let (dref, mul) = ldo::dref_mul(ldo::VO3_MV, &efuse);
+    let field = ((dref as u32) << ANA_DREF_SHIFT) | ((mul as u32) << ANA_MUL_SHIFT);
+    modify(hw, LDO_VO3_ANA, 0, ANA_EN_CUR_LIM);
+    modify(hw, LDO_VO3, LDO_TIEH, 0); // Vref * mul, not the 3.3 V rail
+    modify(hw, LDO_VO3_ANA, ANA_DREF | ANA_MUL, field);
+    modify(hw, LDO_VO3, LDO_TIEH_SEL, LDO_FORCE_TIEH_SEL);
+    modify(hw, LDO_VO3_ANA, 0, ANA_EN_VDET);
+    modify(hw, LDO_VO3, 0, LDO_XPD);
+    modify(hw, LDO_VO3_ANA, ANA_EN_CUR_LIM, 0);
+    if !delay(hw, LDO_SETTLE_US) {
+        return Err(0);
+    }
+    let after = (hw.read(LDO_VO3), hw.read(LDO_VO3_ANA));
+    let ok = after.0 & (LDO_XPD | LDO_FORCE_TIEH_SEL | LDO_TIEH_SEL | LDO_TIEH) == LDO_XPD | LDO_FORCE_TIEH_SEL
+        && after.1 & (ANA_DREF | ANA_MUL | ANA_EN_CUR_LIM) == field;
+    ok.then_some(LdoReport { efuse, dref, mul, before, after }).ok_or(after.0)
+}
+
+/// PLL_F20M and PLL_F240M come from SPLL, which v3's clock code never powers (it powers CPLL only). Idempotent, in
+/// the style of the CPLL lines of `clock.rs`; the proof is the PHY PLL lock.
+fn spll_on(hw: &mut impl Hw) -> bool {
+    // Write-trigger bits: plain writes, the zero bits trigger nothing.
+    hw.write(PMU_IMM_HP_CK_POWER, IMM_SPLL_POWER);
+    hw.write(PMU_IMM_HP_CK_POWER, IMM_SPLL_GATE);
+    delay(hw, SPLL_SETTLE_US)
+}
+
+/// The APB clock and the bridge reset first (a DSI register access before them may fault), then PLL_F20M as the
+/// PHY config clock and PLL reference, and the 48 MHz DPI clock. Err(word) names the word that did not read back.
+fn clocks_on(hw: &mut impl Hw) -> Result<ClkReport, u32> {
+    modify(hw, SOC_CLK_CTRL1, 0, DSI_SYS_CLK_EN);
+    let c1 = hw.read(SOC_CLK_CTRL1);
+    if c1 & DSI_SYS_CLK_EN == 0 {
+        return Err(c1);
+    }
+    modify(hw, HP_RST_EN0, 0, RST_EN_DSI_BRG);
+    modify(hw, HP_RST_EN0, RST_EN_DSI_BRG, 0);
+    modify(hw, REF_CLK_CTRL2, 0, REF_20M_EN);
+    modify(hw, REF_CLK_CTRL1, 0, REF_240M_EN);
+    modify(hw, PERI_CLK_CTRL02, DPHY_CLK_SRC, 0);
+    let dpi = (DPICLK_SRC_PLL_F240M << DPICLK_SRC_SHIFT) | (DPICLK_DIV_48MHZ << DPICLK_DIV_SHIFT);
+    modify(hw, PERI_CLK_CTRL03, DPICLK_SRC | DPICLK_DIV, DPHY_CFG_CLK_EN | DPHY_PLL_REFCLK_EN | dpi);
+    modify(hw, PERI_CLK_CTRL03, 0, DPICLK_EN);
+    let r = ClkReport {
+        ref_clk_ctrl1: hw.read(REF_CLK_CTRL1),
+        ref_clk_ctrl2: hw.read(REF_CLK_CTRL2),
+        peri_clk_ctrl02: hw.read(PERI_CLK_CTRL02),
+        peri_clk_ctrl03: hw.read(PERI_CLK_CTRL03),
+    };
+    if !clocks_ok(&r) {
+        return Err(r.peri_clk_ctrl03);
+    }
+    Ok(r)
+}
+
+/// The four clock words as stage 1 needs them; the 20 MHz divider is the reset value, never written, but the PHY
+/// PLL maths depends on it.
+pub fn clocks_ok(r: &ClkReport) -> bool {
+    let p3 = DPHY_CFG_CLK_EN | DPHY_PLL_REFCLK_EN | DPICLK_EN;
+    let dpi = (DPICLK_SRC_PLL_F240M << DPICLK_SRC_SHIFT) | (DPICLK_DIV_48MHZ << DPICLK_DIV_SHIFT);
+    r.ref_clk_ctrl1 & REF_240M_EN != 0
+        && (r.ref_clk_ctrl1 & REF_20M_DIV) >> REF_20M_DIV_SHIFT == REF_20M_DIV_RESET
+        && r.ref_clk_ctrl2 & REF_20M_EN != 0
+        && r.peri_clk_ctrl02 & DPHY_CLK_SRC == 0
+        && r.peri_clk_ctrl03 & (p3 | DPICLK_SRC | DPICLK_DIV) == p3 | dpi
+}
+
+/// `mipi_dsi_hal_init` then `mipi_dsi_hal_configure_phy_pll`, then the bounded lock and stop-state waits.
+fn phy_up(hw: &mut impl Hw) -> Result<PhyReport, Fail> {
+    let fail = |step, value, waited_us| Fail { step, value, waited_us };
+    let Some(pll) = pll::configure(pll::REF_MHZ, pll::LANE_MBPS) else { return Err(fail(Step::Host, 0, 0)) };
+    modify(hw, PHY_IF_CFG, N_LANES, 1); // two data lanes
+    hw.write(PWR_UP, 1);
+    modify(hw, PHY_RSTZ, 0, PHY_SHUTDOWNZ);
+    modify(hw, PHY_RSTZ, PHY_RSTZ_BIT, 0);
+    modify(hw, PHY_RSTZ, 0, PHY_RSTZ_BIT);
+    modify(hw, PHY_RSTZ, 0, PHY_ENABLECLK);
+    modify(hw, PHY_RSTZ, 0, PHY_FORCEPLL);
+    let phy_rstz = hw.read(PHY_RSTZ);
+    for (a, v) in pll::writes(&pll, pll::LANE_MBPS) {
+        phy_write(hw, a, v);
+    }
+    let (lock_us, _) = wait_bits(hw, PHY_STATUS, PHY_LOCK, PLL_LOCK_US).map_err(|(t, v)| fail(Step::PllLock, v, t))?;
+    let (stop_us, status) =
+        wait_bits(hw, PHY_STATUS, PHY_STOPSTATE_2LANES, STOP_STATE_US).map_err(|(t, v)| fail(Step::StopState, v, t))?;
+    Ok(PhyReport { pll, phy_rstz, lock_us, stop_us, status })
+}
+
+/// One PHY register through the test interface (`mipi_dsi_hal_phy_write_register`): the address latches on the
+/// falling edge of testclk, the data on the rising edge. testclr is never pulsed, as IDF.
+pub fn phy_write(hw: &mut impl Hw, addr: u8, val: u8) {
+    hw.write(PHY_TST_CTRL0, 0);
+    hw.write(PHY_TST_CTRL1, TST_EN | addr as u32);
+    hw.write(PHY_TST_CTRL0, TST_CLK);
+    hw.write(PHY_TST_CTRL0, 0);
+    hw.write(PHY_TST_CTRL1, val as u32);
+    hw.write(PHY_TST_CTRL0, TST_CLK);
+    hw.write(PHY_TST_CTRL0, 0);
+}
+
+/// Released, asserted (high), released. Some(level read back low), None if a delay failed.
+fn panel_reset(hw: &mut impl Hw) -> Option<bool> {
+    hw.gpio_out(PANEL_RESET_PIN, false);
+    delay(hw, RESET_PRE_US).then_some(())?;
+    hw.gpio_out(PANEL_RESET_PIN, true);
+    let ok = delay(hw, RESET_PULSE_US);
+    hw.gpio_out(PANEL_RESET_PIN, false); // released even when the delay failed
+    (ok && delay(hw, RESET_POST_US)).then_some(())?;
+    Some(!hw.gpio_in(PANEL_RESET_PIN))
+}
+
+/// Undo stage 1 in reverse (display-spec section 10) for a failure at `at`: host to command mode and the PHY and
+/// host powered down, the PHY and DPI clocks off, the LDO words as they were before, the panel reset pin low. The
+/// DSI APB clock stays on so the registers can still be read for diagnosis.
+pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) {
+    if at >= Step::PllLock {
+        hw.write(MODE_CFG, 1);
+        hw.write(PHY_RSTZ, 0);
+        hw.write(PWR_UP, 0);
+    }
+    if at >= Step::Clk {
+        modify(hw, PERI_CLK_CTRL03, DPICLK_EN | DPHY_CFG_CLK_EN | DPHY_PLL_REFCLK_EN, 0);
+    }
+    if at >= Step::Ldo {
+        hw.write(LDO_VO3_ANA, saved_ldo.1);
+        hw.write(LDO_VO3, saved_ldo.0);
+    }
+    hw.gpio_out(PANEL_RESET_PIN, false);
+}
