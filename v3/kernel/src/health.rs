@@ -213,6 +213,13 @@ pub fn poll() {
 }
 
 /// The #681 checklist kernel (feature `crash-test`): a recorded panic `AFTER_MS` after every confirm, before stable.
+///
+/// Bench (review-685 L3): flash it into ONE slot only, with a prod kernel GOOD in the other. In both slots (or as the
+/// only bootable slot, today's table) the badge alternates SAFE boots forever and needs a USB reflash. Its normal boots
+/// confirm it GOOD, so after checklist step 3 reflash that slot with prod: otherwise a GOOD fallback is left behind that
+/// panics 15 s into every boot.
+#[cfg(all(feature = "crash-test", feature = "health-bench"))]
+compile_error!("crash-test and health-bench are separate bench images: build one or the other");
 #[cfg(feature = "crash-test")]
 mod crash_test {
     use crate::global::Global;
@@ -235,11 +242,17 @@ mod crash_test {
 }
 
 /// `STABLE_MS` healthy on an armed boot: the slot a crash loop recovered to becomes GOOD and preferred first (#681
-/// K2; the health bench writes no flash), then the crash count is cleared.
+/// K2; the health bench writes no flash), then the crash count is cleared. When that write fails the count stays, as
+/// the confirm keeps the backstop after a failed write: the next reset then goes straight back to this slot (row 6)
+/// instead of crashing through the old preferred one first (review-685 L2; boot-core tests/crash_loop.rs).
 fn stable() {
     #[cfg(not(feature = "health-bench"))]
     if let Some(g) = crate::bootstate::stable_good(degraded().is_some()) {
         kprintln!("kernel: stable for {} s after a crash loop: {}", kc::STABLE_MS / 1000, GoodLine(g));
+        if matches!(g, boot_core::bootstate_write::Good::Failed(_)) {
+            kprintln!("kernel: crash count kept (the GOOD write failed)");
+            return;
+        }
     }
     if Record::decode(hw::rwdt::crash_store_read()).is_some() {
         hw::rwdt::crash_store_write([0, 0]);

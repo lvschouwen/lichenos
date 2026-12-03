@@ -39,7 +39,8 @@ probe-622 = ["check-a", "esp32p4", "lichen-platform-esp32p4/probe-622"]
 health-bench = ["esp32p4"]
 # The #681 checklist step 3 image (prod + this, `./build.sh esp32p4 crash-test`, bench only, never release): the real
 # confirm (flash writes included) at 10 s, then a panic `CRASH_TEST_MS` later on every boot, before stable, so the
-# stage's crash-loop rows (SAFE from 3, the other slot from 6) can be watched. Not with health-bench.
+# stage's crash-loop rows (SAFE from 3, the other slot from 6) can be watched. Not with health-bench (compile_error).
+# Bench: ONE slot only, prod GOOD in the other; reflash that slot with prod after step 3 (review-685 L3).
 crash-test = ["esp32p4"]
 
 [dependencies]

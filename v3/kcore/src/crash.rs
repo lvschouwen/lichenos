@@ -135,8 +135,8 @@ impl Record {
 }
 
 /// The count a new crash gets: one more than the stored run, 1 without one. Once full (15) it steps back to 14 and up
-/// again, so the stage's last crash-loop row, which alternates its two SAFE slots by the count's parity (boot-core
-/// `crashloop`), never sticks to one of them.
+/// again, so the count stays in the stage's last crash-loop row (boot-core `crashloop`, which takes turns by its own
+/// LP_STORE13 jumps since review-685 L1).
 pub fn next_count(prev: Option<Record>) -> u8 {
     prev.map_or(1, |r| if r.count >= COUNT_MAX { COUNT_MAX - 1 } else { r.count + 1 })
 }

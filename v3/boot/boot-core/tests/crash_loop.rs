@@ -11,7 +11,7 @@ use boot_core::bootstate_write::{self as bw, FlashWrite, Good};
 use boot_core::crashloop::{self, stored_count, Seen};
 use boot_core::flash::{FlashError, FlashRead};
 use boot_core::layout::{BOOTSTATE, LAYOUT_ID};
-use boot_core::select::{self, choose, effective, BACKSTOP_CONFIRMED};
+use boot_core::select::{self, choose, effective, Backstop, BACKSTOP_CONFIRMED};
 use lichen_kcore::crash::{self as kc, Action, BootFacts, Kind};
 use lichen_kcore::gate;
 use lichen_kcore::palloc::PSRAM_BYTES;
@@ -239,12 +239,18 @@ fn confirm(b: &mut Badge, boot: Boot, degraded: bool) {
 }
 
 /// `STABLE_MS` healthy: the kernel's `stable_good` (boot-core `bootstate_write::stable`: GOOD + preferred for a
-/// crash-loop boot that ran its apps, #681 K2), then the crash count cleared.
+/// crash-loop boot that ran its apps, #681 K2), then the crash count cleared, unless that write failed: then the count
+/// stays, so the next reset goes straight back to this slot instead of crashing through the old one (review-685 L2).
+/// The failing-write knob fails this write too.
 fn stable(b: &mut Badge, boot: Boot, degraded: bool) {
+    b.flash.fail = b.setup.fail_good;
     let g = bw::stable(Some(&mut b.flash), Some(&boot.info), degraded);
+    b.flash.fail = false;
     let recovered = boot.flags & FLAG_CRASH != 0 && boot.flags & FLAG_SAFE == 0 && !degraded && b.setup.v3;
     assert_eq!(g.is_some(), recovered, "{boot:?}");
-    b.crash = [0, 0];
+    if !matches!(g, Some(Good::Failed(_))) {
+        b.crash = [0, 0];
+    }
 }
 
 fn record(states: [State; 2], preferred: u8) -> Option<Record> {
@@ -282,12 +288,16 @@ fn run_s(
     boots: usize,
     setup: Setup,
 ) -> (Vec<Boot>, bool) {
-    let mut b = badge(rec, valid, stored, setup);
+    run_b(&mut badge(rec, valid, stored, setup), images, boots)
+}
+
+/// Boots `b` until a boot reaches stable, at most `boots` times.
+fn run_b(b: &mut Badge, images: [Image; 2], boots: usize) -> (Vec<Boot>, bool) {
     let mut seen = Vec::new();
     for _ in 0..boots {
-        let boot = stage(&mut b);
+        let boot = stage(b);
         seen.push(boot);
-        if kernel(&mut b, boot, images[boot.slot as usize]) {
+        if kernel(b, boot, images[boot.slot as usize]) {
             return (seen, true);
         }
     }
@@ -453,6 +463,51 @@ fn stable_after_a_crash_loop_recovery_moves_the_preference() {
     b.reset_reason = RST_SW;
     let next = stage(&mut b);
     assert_eq!((next.slot, next.flags & (FLAG_SAFE | FLAG_CRASH), next.count), (1, 0, 0));
+}
+
+/// review-685 L1: an inherited LP state with a count that never moves (stored 14 or 15 and an RWDT reset: 15 or 16 on
+/// every boot while one slot hangs before `ready`, even SAFE, and both slots looping). The last row took turns by the
+/// count's parity and so stayed on one slot; it now takes turns by the stage's own jumps and the other slot recovers.
+#[test]
+fn a_frozen_count_does_not_pin_the_last_row() {
+    let mut n = 0;
+    for stored in [14u8, 15] {
+        for hang in [0usize, 1] {
+            for jumps in [3u32, 9, 15] {
+                for saver in [Image::Healthy, Image::AppsCrash, Image::AppsCrashEarly] {
+                    for p in 0..2u8 {
+                        let mut images = [saver; 2];
+                        images[hang] = Image::DiesEarly;
+                        let mut b = badge(record([State::Good, State::Good], p), [true; 2], stored, V3);
+                        b.reset_reason = RST_RWDT;
+                        b.lp13 = Backstop { trial: 0, jumps: [jumps; 2] }.encode(1);
+                        let (v, ok) = run_b(&mut b, images, 8);
+                        assert!(ok, "stored {stored} hang {hang} jumps {jumps} {saver:?} p={p}: {:?}", slots(&v));
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(n, 72);
+}
+
+/// review-685 L2: a failed GOOD + preferred write at stable keeps the count, so the next reset goes straight to the
+/// recovered slot (row 6) instead of three normal and three SAFE crashes on the old preferred one.
+#[test]
+fn a_failed_write_at_stable_keeps_the_count() {
+    let fail = Setup { v3: true, fail_good: true };
+    let mut b = badge(record([State::Good, State::Good], 0), [true; 2], 0, fail);
+    let images = [Image::CrashLate, Image::Healthy];
+    let (v, ok) = run_b(&mut b, images, 20);
+    assert!(ok);
+    assert_eq!(slots(&v), [N, N, N, S, S, S, N1]);
+    assert_eq!(b.rec().map(|r| r.preferred), Some(0), "the write failed");
+    assert_eq!(stored_count(b.crash), 6, "the count was kept");
+    // the next warm reset: the recovered slot at once, not the old preferred one
+    b.reset_reason = RST_SW;
+    let next = stage(&mut b);
+    assert_eq!((next.slot, next.flags & FLAG_SAFE), (1, 0));
 }
 
 /// Every image pair x slot states x preferred x starting count x layout x a failing GOOD write: a stage boot never

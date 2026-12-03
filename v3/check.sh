@@ -159,7 +159,9 @@ if ! grep -q "$ct_syms" <<<"$ct_nm" || ! grep -aq 'crash test' target/lichen/esp
   exit 1
 fi
 for k in kernel kernel-check-a kernel-check-b kernel-health-bench; do
-  if grep -q "$ct_syms" <<<"$("$NM" -C target/lichen/esp32p4/$k.elf)" || grep -aq 'crash test' target/lichen/esp32p4/$k.bin; then
+  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
+  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if grep -q "$ct_syms" <<<"$k_nm" || grep -aq 'crash test' target/lichen/esp32p4/$k.bin; then
     echo "crash-test code in $k" >&2
     exit 1
   fi

@@ -187,9 +187,11 @@ pub fn choose(order: &Order, verify: &mut dyn FnMut(u8) -> Result<(), Reason>) -
 
 /// The LP_STORE13 backstop (survives SW, panic and WDT system resets; a power-on clears it): what the stage jumped to
 /// since the last confirmed boot, for one bootstate seq. Bits 31..24 `BACKSTOP_TAG`, 23..16 the seq's low byte, 15..12
-/// trial jumps, 11..8 zero, 7..4 slot 1's and 3..0 slot 0's non-trial jumps. Counts saturate at 15.
+/// trial jumps, 11..8 zero, 7..4 slot 1's and 3..0 slot 0's non-trial jumps. Counts saturate at 15; once both slots'
+/// are full, a jump to one drops the other to 14 instead, so the crash loop's last row (which boots the slot with fewer
+/// jumps) keeps taking turns (review-685 L1).
 ///
-/// The stage only ever adds to it. It reads as all zero after a power-on, for another seq, for a foreign value, and
+/// The stage only ever adds to it, but for that drop. It reads as all zero after a power-on, for another seq, for a foreign value, and
 /// after the kernel writes `BACKSTOP_CONFIRMED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Backstop {
@@ -230,7 +232,12 @@ pub fn backstop_next(store: u32, seq: u32, slot: u8, trial: bool) -> u32 {
     if trial {
         b.trial += 1;
     } else {
-        b.jumps[slot as usize & 1] += 1;
+        let s = slot as usize & 1;
+        if b.jumps[s] >= COUNT_MAX && b.jumps[s ^ 1] >= COUNT_MAX {
+            b.jumps[s ^ 1] = COUNT_MAX - 1;
+        } else {
+            b.jumps[s] += 1;
+        }
     }
     b.encode(seq)
 }
@@ -463,6 +470,12 @@ mod tests {
         assert_eq!(Backstop::decode(d, 5), Backstop { trial: 2, jumps: [2, 1] });
         assert_eq!(Backstop::decode(d, 5).looping(), [false, false]);
         assert_eq!(Backstop::decode(backstop_next(d, 5, 0, false), 5).looping(), [true, false]);
+        // review-685 L1: once both slots' counts are full, a jump to one drops the other to 14 (the last row's turn)
+        let full = Backstop { trial: 0, jumps: [15, 15] }.encode(5);
+        assert_eq!(Backstop::decode(backstop_next(full, 5, 1, false), 5).jumps, [14, 15]);
+        assert_eq!(Backstop::decode(backstop_next(full, 5, 0, false), 5).jumps, [15, 14]);
+        let one = Backstop { trial: 0, jumps: [15, 3] }.encode(5);
+        assert_eq!(Backstop::decode(backstop_next(one, 5, 0, false), 5).jumps, [15, 3], "one full count saturates");
         assert_eq!(Backstop::decode(0x1234_0505, 5), Backstop::default(), "foreign tag");
         assert_eq!(Backstop::decode(0x4C05_0100, 5), Backstop::default(), "reserved bits set");
         for seq in [0, 0x44, 0x4D, 5] {

@@ -9,7 +9,7 @@
 //! | 0..=2 | the normal choice (`select::order`) |
 //! | 3..=5 | the normal choice, SAFE (no apps) |
 //! | 6..=8 | the other slot if it is GOOD or UNKNOWN and verifies (not SAFE); else the normal choice SAFE |
-//! | 9.. | odd: the other slot SAFE if it verifies, even: the normal choice SAFE (the two take turns) |
+//! | 9.. | the two slots take turns SAFE: fewer LP_STORE13 jumps first; a tie: odd count the other, even the normal |
 //!
 //! "The other slot" is the other one of the normal choice: the slot `select` would boot (verified), not merely its
 //! first candidate, so a preferred slot that never verifies (today's table: ota_0 is an IDF image) is no reference.
@@ -18,8 +18,9 @@
 //! stay put for the whole run; a slot that keeps dying before its confirm (`Backstop::looping`) is not the other slot,
 //! except in the last row once the normal choice loops too (#685).
 //! From 3 on BootInfo carries FLAG_CRASH, and from 6 on, when the policy has nowhere better to go, the stage prints the
-//! download-mode hint. Nothing halts: the kernel resets after every crash on a stage boot, and once its count is full
-//! it steps 14, 15, 14, ..., so the last row keeps trying both slots.
+//! download-mode hint. Nothing halts: the kernel resets after every crash on a stage boot. The last row takes turns by
+//! the jumps the stage itself counts in LP_STORE13 (`select::backstop_next` keeps two saturated counts apart), and by
+//! the count only on a tie: an image that hangs before `ready` never moves the count (review-685 L1).
 //!
 //! The preferred slot's TRIAL is bounded by its attempts, not by this count, and is never overridden (the other slot's
 //! TRIAL, select rule 3, has no attempt limit, so the count governs it). Its
@@ -214,12 +215,19 @@ fn crash(n: Choice, s: &Seen, count: u32) -> After {
         Level::Other if matches!(o, Eff::Good | Eff::Unknown) => {
             After::Try { other: Candidate { slot: other, mode: mode(false) }, fallback }
         }
-        // the last row alternates the two slots SAFE (the kernel's count steps 14, 15, 14, ... once it is full)
-        Level::OtherSafe if count % 2 == 1 => {
+        // the last row: both take turns SAFE, the one the stage jumped to less often first, on a tie by the count's
+        // parity. A boot that hangs before `ready` moves the jumps but not the count, one that confirms clears the
+        // jumps but its crash moves the count, so neither can pin one slot (review-685 L1).
+        Level::OtherSafe if last_row_other(s.back.jumps[other as usize], s.back.jumps[n.slot as usize & 1], count) => {
             After::Try { other: Candidate { slot: other, mode: mode(true) }, fallback }
         }
         _ => After::Keep(fallback),
     }
+}
+
+/// The last row's turn: the other slot when it has fewer unconfirmed jumps, or as many and the count is odd.
+fn last_row_other(other_jumps: u32, normal_jumps: u32, count: u32) -> bool {
+    other_jumps < normal_jumps || (other_jumps == normal_jumps && count % 2 == 1)
 }
 
 /// The boot `after` ends in. `verify` stages a slot (the staging buffer holds only the last one, so the fallback is
@@ -337,6 +345,22 @@ mod tests {
         for c in 9..=16 {
             assert_eq!(row(c, [true, true]), Some((c as u8 % 2, true)), "{c}: both loop, they take turns");
         }
+    }
+
+    /// review-685 L1: the last row goes by the jumps first, by the count's parity only on a tie.
+    #[test]
+    fn the_last_row_takes_turns_by_the_jumps() {
+        let g = [Eff::Good, Eff::Good];
+        for c in [9u32, 10, 15, 16] {
+            let at = |j: [u32; 2]| {
+                let s = seen(g, 0, 0, Backstop { trial: 0, jumps: j }, c);
+                pick_s(&s, [true, true]).map(|x| (x.0.slot, x.0.mode.safe))
+            };
+            assert_eq!(at([5, 4]), Some((1, true)), "{c}: the other slot jumped less");
+            assert_eq!(at([4, 5]), Some((0, true)), "{c}: the normal choice jumped less");
+            assert_eq!(at([4, 4]), Some(((c % 2) as u8, true)), "{c}: a tie goes by the parity");
+        }
+        assert!(last_row_other(0, 1, 10) && !last_row_other(1, 0, 9) && last_row_other(2, 2, 9));
     }
 
     #[test]
