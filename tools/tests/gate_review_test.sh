@@ -201,6 +201,19 @@ git -C "$r" update-ref refs/remotes/origin/main "$base"
 out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "an invalid base loads the gate from the merge-base with origin/main and refuses" || bad "mbbase: rc=$rc $out"
 unset PB
 
+# M8: a base whose prepush.sh predates the hand-over (landing base bc9e8c5c) still works: the whole base tools/gate is
+# copied next to it and it is run with the old interface
+if git -C "$src" cat-file -e bc9e8c5c:tools/gate/prepush.sh 2>/dev/null; then
+  newrepo oldbase; mkdir -p "$r/firmware"; : > "$r/firmware/build.sh"
+  git -C "$src" show bc9e8c5c:tools/gate/prepush.sh > "$r/tools/gate/prepush.sh"
+  git -C "$r" add -A; git_t -C "$r" commit -qm "old gate (#5)"; base=$(git -C "$r" rev-parse HEAD); echo ran.log >> "$r/.git/info/exclude"
+  cp "$src/tools/gate/prepush.sh" "$r/tools/gate/prepush.sh"  # the pushed tree has the new script, the base the old one
+  commit "fix: a (#5)" firmware/a.c; review 5 rv ok-to-merge
+  out=$(push); rc=$?; [ "$rc" = 0 ] && grep -q v2 "$r/ran.log" && ok "a base prepush.sh older than the hand-over still runs and passes" || bad "oldbase: rc=$rc $out"
+else
+  echo "skip M8 test: bc9e8c5c not available"
+fi
+
 # M7: only verified SHAs cover; a fixed: claim and extend over a non-verified finding are refused
 newrepo claim; commit "fix: a (#5)" firmware/a.c
 rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null

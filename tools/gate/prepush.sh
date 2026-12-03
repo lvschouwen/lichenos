@@ -51,8 +51,15 @@ if [ -n "$inner" ]; then
   [ "$igbase" = "$gbase" ] || { echo "gate: --gate-inner base does not match the computed one; refused" >&2; exit 1; }
 else
   pdir=$(mktemp -d) || exit 2
-  if git show "$gbase:tools/gate/prepush.sh" > "$pdir/prepush.sh" 2>/dev/null && [ -s "$pdir/prepush.sh" ]; then
-    bash "$pdir/prepush.sh" --gate-inner "$gbase" "$here" "$base"; rc=$?
+  # the whole tools/gate of the base (a base copy finds select.py and check.sh next to itself), with check.sh from the
+  # pushed tree as designed; a base copy that predates --gate-inner is run with the old interface (base only)
+  if git archive "$gbase" tools/gate 2>/dev/null | tar -x -C "$pdir" 2>/dev/null && [ -s "$pdir/tools/gate/prepush.sh" ]; then
+    cp "$here/check.sh" "$pdir/tools/gate/check.sh" 2>/dev/null || :
+    if grep -q -e '--gate-inner' "$pdir/tools/gate/prepush.sh"; then
+      bash "$pdir/tools/gate/prepush.sh" --gate-inner "$gbase" "$here" "$base"; rc=$?
+    else
+      bash "$pdir/tools/gate/prepush.sh" "$base"; rc=$?
+    fi
     find "$pdir" -delete
     exit "$rc"
   fi
