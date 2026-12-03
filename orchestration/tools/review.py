@@ -4,8 +4,12 @@
   review add <issue> <reviewer> --sev high --file f:l --summary .. --fix .. [--scenario ..] [--range ..]
   review coverage <issue> [--reviewer R] [--done ..] [--remaining ..]
   review verdict <issue> <verdict...> [--reviewer R]
-  review resolve <issue> <id> <fixed|verified|wontfix|open> [sha-or-reason] [--reviewer R]
-  review extend <issue> --to <sha> [--reviewer R]   move the range end to a descendant once no finding is open
+  review resolve <issue> <id> <fixed|verified|wontfix|deferred|open> [sha-reason-or-#issue] [--reviewer R]
+      verified stores the full SHA; deferred:#N needs an open follow-up issue N (gh issue view)
+  review extend <issue> --to <sha> [--reviewer R]   move the range end to a descendant once every finding is
+      verified or deferred (fixed is the implementer's claim and never counts); both range forms;
+      --rebased when the reviewed commits were rebased (the new end need only descend from the range base)
+  review normalize [issue]   rewrite short SHAs (range ends, fixed:/verified:) of existing records to full SHAs
   review show <issue> [--reviewer R]
 """
 import argparse
@@ -78,15 +82,54 @@ def cmd_extend(a):
     if not new:
         o.die("--to %s does not resolve to a commit here" % a.to)
     idx = next((i for i, l in enumerate(head) if l.startswith("range:")), None)
-    m = re.fullmatch(r"range:\s*([0-9a-f]{40})(\.\.\.?)([0-9a-f]{40})", head[idx].strip()) if idx is not None else None
-    if not m:
-        o.die("the record's range is not <sha>..<sha>; it cannot be extended")
-    if any(f["status"] != "verified" for f in (o.parse_finding(l) for l in o.section(secs, "findings")) if f):
-        o.die("a finding is not verified: extend the range only after the reviewer verified every finding (fixed is a claim)")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", m.group(3), new], check=False).returncode != 0:
-        o.die("%s is not a descendant of the current range end" % a.to)
-    head[idx] = "range: %s%s%s" % (m.group(1), m.group(2), new)
+    m = re.fullmatch(r"range:\s*(\S+?)(\.\.\.?)(\S+)", head[idx].strip()) if idx is not None else None
+    left, right = (full_sha(m.group(1)), full_sha(m.group(3))) if m else (None, None)
+    if not left or not right:
+        o.die("the record's range does not resolve to <sha>..<sha> here; it cannot be extended")
+    if any(f["status"] not in ("verified", "deferred")
+           for f in (o.parse_finding(l) for l in o.section(secs, "findings")) if f):
+        o.die("a finding is not verified or deferred: extend the range only after the reviewer verified every "
+              "finding (fixed is a claim)")
+    anc = lambda x: subprocess.run(["git", "merge-base", "--is-ancestor", x, new], check=False).returncode == 0
+    if not anc(right if not a.rebased else left):
+        o.die("%s is not a descendant of the current range %s (a rebased branch: --rebased, base must be an ancestor)"
+              % (a.to, "end" if not a.rebased else "base"))
+    head[idx] = "range: %s%s%s" % (left, m.group(2), new)
     save(path, head, secs)
+
+
+def normalize_record(path):
+    """Full SHAs for the range ends and the fixed:/verified: details of one record; returns the unresolved tokens."""
+    head, secs = load(path)
+    bad = []
+
+    def full(tok):
+        f = full_sha(tok)
+        if not f:
+            bad.append(tok)
+        return f or tok
+
+    for i, l in enumerate(head):
+        m = re.fullmatch(r"range:\s*(\S+?)(\.\.\.?)(\S+)(.*)", l.strip())
+        if m:
+            head[i] = "range: %s%s%s%s" % (full(m.group(1)), m.group(2), full(m.group(3)), m.group(4))
+    finds = o.section(secs, "findings")
+    for i, l in enumerate(finds):
+        f = o.parse_finding(l)
+        if f and f["status"] in ("fixed", "verified") and f["detail"] and not f["detail"].startswith("#"):
+            finds[i] = re.sub(r"status=(fixed|verified)[: ][0-9a-f]{7,40}",
+                              lambda _m: "status=%s:%s" % (f["status"], full(f["detail"])), l, count=1)
+    save(path, head, secs)
+    return bad
+
+
+def cmd_normalize(a):
+    d = os.path.join(o.state_dir(), "reviews")
+    files = o.review_files(a.issue) if a.issue else sorted(
+        os.path.join(d, n) for n in os.listdir(d) if n.endswith(".md")) if os.path.isdir(d) else []
+    for path in files:
+        bad = normalize_record(path)
+        print("%s%s" % (os.path.basename(path), ("  unresolved: " + " ".join(bad)) if bad else ""))
 
 
 def cmd_add(a):
@@ -139,6 +182,13 @@ def cmd_verdict(a):
     save(path, head, secs)
 
 
+def open_issue(num):
+    """True when GitHub says issue num is open (a deferred finding must point at live follow-up work)."""
+    r = subprocess.run(["gh", "issue", "view", num, "--json", "state", "--jq", ".state"], capture_output=True,
+                       text=True, check=False)
+    return r.returncode == 0 and r.stdout.strip() == "OPEN"
+
+
 def cmd_resolve(a):
     path = target(a)
     head, secs = load(path)
@@ -147,7 +197,15 @@ def cmd_resolve(a):
     if a.status in ("fixed", "verified") and not (a.detail and re.fullmatch(r"[0-9a-f]{7,40}", a.detail)):
         o.die("%s needs a commit sha" % a.status)
     if a.status in ("fixed", "verified"):
-        a.detail = full_sha(a.detail) or a.detail  # the gate counts only full SHAs
+        full = full_sha(a.detail)
+        if not full and a.status == "verified":
+            o.die("verified needs a sha that resolves to a commit here (the gate counts only full SHAs)")
+        a.detail = full or a.detail
+    if a.status == "deferred":
+        if not (a.detail and re.fullmatch(r"#\d+", a.detail)):
+            o.die("deferred needs the follow-up issue as #N")
+        if not open_issue(a.detail[1:]):
+            o.die("follow-up issue %s is not open (or gh cannot read it); open one first" % a.detail)
     if a.status == "wontfix" and not a.detail:
         o.die("wontfix needs a reason")
     token = a.status
@@ -206,10 +264,15 @@ def main(argv=None):
     s.add_argument("detail", nargs="?")
     s.add_argument("--reviewer")
     s.set_defaults(fn=locked_cmd(cmd_resolve))
+    s = sub.add_parser("normalize")
+    s.add_argument("issue", nargs="?")
+    s.set_defaults(fn=locked_cmd(cmd_normalize))
     s = sub.add_parser("extend")
     s.add_argument("issue")
     s.add_argument("--to", required=True)
     s.add_argument("--reviewer")
+    s.add_argument("--rebased", action="store_true",
+                   help="the reviewed commits were rebased: the new end need only descend from the range base")
     s.set_defaults(fn=locked_cmd(cmd_extend))
     s = sub.add_parser("show")
     s.add_argument("issue")

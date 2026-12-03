@@ -16,8 +16,8 @@ LANE_KEYS = ["issue", "owner", "slot", "branch", "base", "checkpoint", "status",
 LANE_STATUS = ["implementing", "wip-checkpoint", "ready-for-review", "review-fixes",
                "ready-to-merge", "merged", "blocked"]
 SEVERITIES = {"critical": "C", "high": "H", "medium": "M", "low": "L"}
-FINDING_STATUS = ["open", "fixed", "wontfix", "verified"]
-CLOSED = ("fixed", "wontfix", "verified")
+FINDING_STATUS = ["open", "fixed", "wontfix", "verified", "deferred"]
+CLOSED = ("fixed", "wontfix", "verified", "deferred")
 
 
 def die(msg):
@@ -175,7 +175,7 @@ def parse_finding(line):
         return None
     rest = m.group(2)
     sev = re.search(r"severity=(\S+)", rest)
-    st = re.search(r"status=(\w+)(?:[: ]([0-9a-f]{7,40}))?", rest)
+    st = re.search(r"status=(\w+)(?:[: ](#\d+|[0-9a-f]{7,40}))?", rest)
     fl = re.search(r"file=(\S+)", rest)
     return {"id": m.group(1), "severity": sev.group(1) if sev else "?",
             "status": st.group(1) if st else "open", "detail": st.group(2) if st and st.group(2) else "",

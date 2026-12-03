@@ -4,11 +4,12 @@
   review_check.py BASE SHA
 
 Every commit in BASE..SHA (without a valid BASE: the commits no remote has) that touches anything beyond docs
-(paths whose select.classify reason is "docs"; a merge counts by what it adds beyond its parents, git diff-tree --cc) needs an issue in its subject ("(#N)") and a review record for that issue in $LICHEN_ORCH_DIR/reviews with an
-ok verdict: at least one record, all of them ok (orchrec.verdict_ok, the rule recover.py uses for "ready to merge"), and the commit must lie in the
-"range:" of one of those records (full SHAs only, <sha40>..<sha40> or <sha40>...<sha40>, as review.py stores it), or
-be a commit a finding of a record names as fixed:/verified:, by SHA or by patch-id (a rebase or a cherry-pick keeps
-coverage); a later commit is not covered.
+(paths whose select.classify reason is "docs"; a merge counts by what it adds beyond its parents, git diff-tree --cc) needs an issue in its subject ("(#N)") and must be covered by an ok review record
+(orchrec.verdict_ok, the rule recover.py uses for "ready to merge"): the commit lies in the "range:" of some ok record
+(full SHAs only, <sha40>..<sha40> or <sha40>...<sha40>, as review.py stores it), or is a commit a finding of an ok record
+names as verified: (by SHA or by patch-id, so a rebase or a cherry-pick keeps coverage; fixed: never counts), whatever
+issue the record or the commit names, because the reviewer read every commit in the range (#686). A record of the
+commit's own issue that is pending or not ok still blocks it. A later commit is not covered.
 A range of docs-only commits needs nothing. Fail closed: no readable records, no orchrec.py in the pushed tree, or
 an unparsable record refuses the push.
 
@@ -53,9 +54,9 @@ def commits(repo, base, sha, select):
 
 
 def commit_info(repo, commit, select):
-    """(subject, parents, non-docs paths) of one commit. A merge is diffed with --cc: the paths whose merged content
-    differs from every parent (conflict resolutions and code added in the merge itself), so a merge cannot carry
-    code that no review saw; what it takes unchanged from a parent is in that parent's own commits."""
+    """(subject, parents, non-docs paths) of one commit. A merge is diffed with --remerge-diff: the paths where the
+    merge differs from an automatic re-merge (conflict resolutions, code added in the merge itself, a side's change
+    dropped), so a merge cannot carry code that no review saw; what merges cleanly is in the parents' own commits."""
     r = git(repo, "show", "-s", "--format=%P%x00%s", commit)
     if r.returncode != 0:
         raise RuntimeError("git show failed: " + r.stderr.strip())
@@ -65,7 +66,10 @@ def commit_info(repo, commit, select):
     flags = ["-r", "--no-renames", "--name-only", "-z", "--no-commit-id", "--ignore-submodules=none", "--no-ext-diff",
              "--no-textconv"]
     if len(parents) > 1:
-        d = git(repo, "diff-tree", "--cc", *flags, commit)
+        # --remerge-diff (git >= 2.36): the merge against a fresh automatic re-merge, so conflict resolutions, code
+        # added in the merge and a side's reviewed change silently dropped all show (--cc hid the last)
+        d = git(repo, "show", "--remerge-diff", "--format=", "--name-only", "-z", "--no-renames", "--ignore-submodules=none",
+                "--no-ext-diff", "--no-textconv", commit)
     else:
         d = git(repo, "diff-tree", "--root", *flags, commit)
     if d.returncode != 0:
@@ -103,18 +107,15 @@ def range_commits(repo, rng):
     return r.stdout.split() if r.returncode == 0 else []
 
 
-def covered(repo, commit, records, cache):
-    """True when some record covers the commit by SHA or by patch-id (a rebased or cherry-picked commit keeps its
-    coverage). records = [(range, [shas named by fixed:/verified: findings])]."""
-    sets = [set(range_commits(repo, rng)) | set(fixes) for rng, fixes in records]
+def covered(repo, commit, sets, cache):
+    """True when some ok record covers the commit by SHA or by patch-id (a rebased or cherry-picked commit keeps its
+    coverage). sets = one set of SHAs per ok record: its range plus the verified: SHAs of its findings."""
     if any(commit in s for s in sets):
         return True
     members = set().union(*sets) if sets else set()
     if not members:
         return False
-    if "ids" not in cache:
-        cache["ids"] = {}
-    ids = cache["ids"]
+    ids = cache.setdefault("ids", {})
     for m in members:
         if m not in ids:
             ids[m] = patch_id(repo, m)
@@ -126,22 +127,28 @@ def issues_of(subject):
     return sorted(set(re.findall(r"#(\d+)", subject)), key=int)
 
 
-def review_ok(orchrec, orch, issue):
-    files = orchrec.review_files(issue, base=orch)
-    if not files:
-        return False, "no review record", []
-    ranges = []
-    for path in files:
+def load_all(orchrec, orch):
+    """Every review record in the state dir: {issue: [(ok, why, cover)]}, cover = (range, [verified SHAs]).
+    A record that cannot be read counts as not ok, for its own issue only."""
+    d = os.path.join(orch, "reviews")
+    recs = {}
+    for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        m = re.fullmatch(r"(\d+)-.+\.md", n)
+        if not m:
+            continue
         try:
-            rev = orchrec.parse_review(orchrec.read(path))
+            rev = orchrec.parse_review(orchrec.read(os.path.join(d, n)))
         except Exception as e:  # unparsable record: fail closed
-            return False, f"{os.path.basename(path)} is unreadable ({e})", []
+            recs.setdefault(m.group(1), []).append((False, f"{n} is unreadable ({e})", None))
+            continue
         if not orchrec.verdict_ok(rev):
-            return False, f"{os.path.basename(path)}: verdict '{rev['verdict']}' is not ok", []
+            recs.setdefault(m.group(1), []).append((False, f"{n}: verdict '{rev['verdict']}' is not ok", None))
+            continue
+        # only the reviewer's verified: counts; fixed: is the implementer's own claim (#679 M7)
         fixes = [f["detail"] for f in rev["findings"] if f["status"] == "verified"
                  and re.fullmatch(r"[0-9a-f]{40}", f["detail"] or "")]
-        ranges.append((rev["meta"].get("range", ""), fixes))
-    return True, "", ranges
+        recs.setdefault(m.group(1), []).append((True, "", (rev["meta"].get("range", ""), fixes)))
+    return recs
 
 
 def log_override(orch, reason, waived, sha, ref):
@@ -189,6 +196,10 @@ def main(argv):
     if os.path.isfile(orchrec_path):
         orchrec = _load("orchrec", orchrec_path)
         orch = orchrec.state_dir()
+    recs = load_all(orchrec, orch) if orchrec is not None else {}
+    sets = [set(range_commits(repo, rng)) | set(fixes) for ok_recs in recs.values()
+            for ok, _, cover in ok_recs if ok for rng, fixes in [cover]]
+    cache = {}
     for issue, cs in sorted(needed.items(), key=lambda kv: (kv[0] is None, int(kv[0] or 0))):
         if issue is None:
             problems.append(("(no issue)", "a code commit without an issue in its subject", [t for _, t in cs]))
@@ -196,14 +207,16 @@ def main(argv):
             problems.append((f"#{issue}", "orchestration/tools/orchrec.py is missing in this tree, reviews cannot be read",
                              [t for _, t in cs]))
         else:
-            ok, why, ranges = review_ok(orchrec, orch, issue)
-            if not ok:
-                problems.append((f"#{issue}", why, [t for _, t in cs]))
+            own = recs.get(issue, [])
+            bad = [why for ok, why, _ in own if not ok]
+            if bad:  # a pending or not-ok record of the commit's own issue blocks it
+                problems.append((f"#{issue}", bad[0], [t for _, t in cs]))
                 continue
-            cache = {}
-            gap = [t for c, t in cs if not covered(repo, c, ranges, cache)]
+            # a record covers every commit in its range whatever issue the commit names: the reviewer read them
+            gap = [t for c, t in cs if not covered(repo, c, sets, cache)]
             if gap:
-                problems.append((f"#{issue}", "commits not covered by the range of any ok review record", gap))
+                problems.append((f"#{issue}", "commits not covered by the range of any ok review record" if own
+                                 else "no review record", gap))
     if not problems:
         print("review gate: every code commit has an ok review (" + ", ".join(f"#{i}" for i in needed if i) + ")")
         return 0
