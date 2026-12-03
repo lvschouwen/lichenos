@@ -48,6 +48,8 @@ step "release build: esp32p4 probe-622 (the #622 APM probe bench image)"
 ./build.sh esp32p4 probe-622
 step "release build: esp32p4 health-bench (the #659 health bench image, #676)"
 ./build.sh esp32p4 health-bench
+step "release build: esp32p4 crash-test (the #681 checklist kernel, #685)"
+./build.sh esp32p4 crash-test
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -76,7 +78,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -149,14 +151,29 @@ for k in kernel kernel-check-a kernel-check-b; do
 done
 echo "health-bench: only in kernel-health-bench"
 
+step "crash-test stays out of prod and the check images (#685)"
+ct_syms='health::crash_test::'
+ct_nm=$("$NM" -C target/lichen/esp32p4/kernel-crash-test.elf)
+if ! grep -q "$ct_syms" <<<"$ct_nm" || ! grep -aq 'crash test' target/lichen/esp32p4/kernel-crash-test.bin; then
+  echo "guard self-test failed: the crash-test image shows no crash-test symbol or text" >&2
+  exit 1
+fi
+for k in kernel kernel-check-a kernel-check-b kernel-health-bench; do
+  if grep -q "$ct_syms" <<<"$("$NM" -C target/lichen/esp32p4/$k.elf)" || grep -aq 'crash test' target/lichen/esp32p4/$k.bin; then
+    echo "crash-test code in $k" >&2
+    exit 1
+  fi
+done
+echo "crash-test: only in kernel-crash-test"
+
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
 PROD_LOAD_LIMIT=153600
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test; do
   limit=()
-  # The health-bench image is prod plus the bench: the same load gate.
+  # The health-bench and crash-test images are prod plus a bench hook: the same load gate.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
-  if [ $k = kernel ] || [ $k = kernel-health-bench ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
+  if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
