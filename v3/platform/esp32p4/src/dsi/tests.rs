@@ -763,14 +763,19 @@ fn a_watch_on_a_live_scan_is_ok_and_a_dead_one_tears_down_display_off_first() {
     let up = run(&mut f).0.unwrap();
     assert_eq!(up.saved_ldo, saved);
     let mut w = watch::Watch::new(up.saved_ldo);
-    let a = watch::sample(&mut f);
+    let judge = |f: &mut Fake, w: &mut watch::Watch| {
+        let s = watch::sample(f);
+        w.judge(s, || watch::still(f, &s))
+    };
+    assert_eq!(judge(&mut f, &mut w), watch::Verdict::Ok);
     for _ in 0..1234 {
         f.now_us(); // time passes between samples
     }
-    assert_eq!((w.judge(a), w.judge(watch::sample(&mut f))), (watch::Verdict::Ok, watch::Verdict::Ok));
+    assert_eq!(judge(&mut f, &mut w), watch::Verdict::Ok);
     f.dma_dead = true;
-    let _ = w.judge(watch::sample(&mut f));
-    assert_eq!(w.judge(watch::sample(&mut f)), watch::Verdict::Dead(watch::Dead::Stalled));
+    let _ = judge(&mut f, &mut w); // the first still sample: nothing to compare with that is still
+    let _ = judge(&mut f, &mut w); // stall 1, confirmed over CONFIRM_US
+    assert_eq!(judge(&mut f, &mut w), watch::Verdict::Dead(watch::Dead::Stalled));
     let before = f.headers().len();
     assert!(watch::teardown(&mut f, w.saved_ldo));
     // display off went out before the unwind, then everything is down with the panel held in reset

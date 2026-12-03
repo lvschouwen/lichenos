@@ -1,16 +1,27 @@
 //! The scan-out health watch after bring-up (review-684 L9): core 0 samples the engine every `PERIOD_US` from its
-//! serve loop. A dead scan-out (channel disabled, a DMA error, or neither the block progress nor the bridge FIFO moved
-//! since the last sample) is torn down: display off (0x28), then the full unwind with the panel held in reset. So a
+//! serve loop. A dead scan-out (channel disabled, a DMA error, or a stall: see below) is torn down: display off (0x28), then the full unwind with the panel held in reset. So a
 //! failure after boot never leaves the glass on with no video behind it (the M3 risk). An underrun is reported once
 //! and not torn down: the image may still be usable.
+//!
+//! A stall needs care (review-684 H1): in vertical blanking the reload DMA fills the bridge FIFO and waits, so the
+//! block progress and the FIFO depth read the same at every frame's blank (about 5.8 % of the time). Two samples
+//! 500 ms apart both landing there is about 1 in 300, so a plain compare would tear a healthy display down every few
+//! minutes. A sample equal to the previous one is only a suspect: `still` re-reads for up to `CONFIRM_US` (more than a
+//! 16 ms frame), and a stall is only one that held through that window in `STALLS_TO_DEAD` consecutive polls.
 use super::video::{
     BRG_FIFO_FLOW_STATUS, BRG_INT_CLR, BRG_INT_RAW, BRG_UNDERRUN, CH0_ERRORS, CH0_INT_ST0, CH0_STATUS0, GDMA_CHEN0,
 };
-use super::{panel, unwind, Hw, Step, DONE_VIDEO_MODE_US};
+use super::{panel, poll, unwind, Hw, Step, DONE_VIDEO_MODE_US};
 
 /// How often the serve loop samples (a frame is 16 ms; two samples at the same block position by chance is about
 /// 1 in 129 600, and the FIFO depth must also match).
 pub const PERIOD_US: u64 = 500_000;
+
+/// How long a suspect sample is re-read in the same poll: longer than one frame (16.0 ms), so blanking always ends
+/// inside it on a live engine. The worst-case cost of a poll: this busy-wait, only when a sample is a suspect.
+pub const CONFIRM_US: u64 = 20_000;
+/// Consecutive polls whose stall held through the whole `CONFIRM_US` window before the engine counts as dead.
+pub const STALLS_TO_DEAD: u32 = 2;
 
 /// One sample of the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,13 +47,24 @@ pub fn sample(hw: &mut impl Hw) -> Sample {
     s
 }
 
+/// Re-read the block progress and FIFO depth for up to `CONFIRM_US`, bounded like every wait (`poll`): true only if
+/// neither moved from `s` over the whole window. A clock that stops or stops answering is not a stall of the engine:
+/// false, nothing is torn down on the watch's own timing failure.
+pub fn still(hw: &mut impl Hw, s: &Sample) -> bool {
+    let moved = poll(hw, CONFIRM_US, |hw| {
+        hw.read(CH0_STATUS0) & 0x3F_FFFF != s.status || hw.read(BRG_FIFO_FLOW_STATUS) & 0x3FFF != s.depth
+    });
+    matches!(moved, Err(dt) if dt > CONFIRM_US)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dead {
     /// The channel's enable bit dropped.
     Disabled,
     /// A decode or slave error, or an invalid shadow register (`ch0 int_st0`).
     DmaError(u32),
-    /// Neither the block progress nor the bridge FIFO moved between two samples.
+    /// Neither the block progress nor the bridge FIFO moved through a full `CONFIRM_US` window, in
+    /// `STALLS_TO_DEAD` consecutive polls.
     Stalled,
 }
 
@@ -62,14 +84,20 @@ pub enum Verdict {
 pub struct Watch {
     pub saved_ldo: (u32, u32),
     last: Option<Sample>,
+    /// Consecutive polls with a confirmed stall.
+    pub stalls: u32,
+    /// Polls whose sample was a suspect (equal to the previous one), confirmed or not: the `CONFIRM_US` busy-waits.
+    pub suspects: u32,
     pub underruns: u32,
     pub samples: u32,
 }
 impl Watch {
     pub const fn new(saved_ldo: (u32, u32)) -> Watch {
-        Watch { saved_ldo, last: None, underruns: 0, samples: 0 }
+        Watch { saved_ldo, last: None, stalls: 0, suspects: 0, underruns: 0, samples: 0 }
     }
-    pub fn judge(&mut self, s: Sample) -> Verdict {
+    /// Judge one sample. `still` (normally `watch::still` on the hardware) runs only for a suspect: a sample whose
+    /// block progress and FIFO depth both equal the previous sample's.
+    pub fn judge(&mut self, s: Sample, still: impl FnOnce() -> bool) -> Verdict {
         self.samples += 1;
         let prev = self.last.replace(s);
         if s.chen & 1 == 0 {
@@ -78,7 +106,10 @@ impl Watch {
         if s.dma_st & CH0_ERRORS != 0 {
             return Verdict::Dead(Dead::DmaError(s.dma_st));
         }
-        if prev.is_some_and(|p| p.status == s.status && p.depth == s.depth) {
+        let suspect = prev.is_some_and(|p| p.status == s.status && p.depth == s.depth);
+        self.suspects += suspect as u32;
+        self.stalls = if suspect && still() { self.stalls + 1 } else { 0 };
+        if self.stalls >= STALLS_TO_DEAD {
             return Verdict::Dead(Dead::Stalled);
         }
         if s.underrun {
@@ -104,37 +135,144 @@ mod tests {
     const fn at(status: u32, depth: u32) -> Sample {
         Sample { chen: 0x101, dma_st: 0, underrun: false, status, depth }
     }
+    const MOVED: fn() -> bool = || false;
+    const STILL: fn() -> bool = || true;
 
     #[test]
     fn a_moving_engine_is_ok() {
         let mut w = Watch::new((0, 0));
-        assert_eq!(w.judge(at(10, 5)), Verdict::Ok);
-        assert_eq!(w.judge(at(90_000, 5)), Verdict::Ok);
-        assert_eq!(w.judge(at(90_000, 6)), Verdict::Ok); // the FIFO moved
+        assert_eq!(w.judge(at(10, 5), STILL), Verdict::Ok);
+        assert_eq!(w.judge(at(90_000, 5), STILL), Verdict::Ok);
+        assert_eq!(w.judge(at(90_000, 6), STILL), Verdict::Ok); // the FIFO moved
+        assert_eq!(w.suspects, 0); // `still` never ran
     }
 
     #[test]
-    fn a_still_engine_is_dead_from_the_second_sample() {
+    fn an_equal_sample_is_only_a_suspect_until_confirmed_twice() {
+        // review-684 H1: two samples in vertical blanking read the same; the re-read sees the next frame start.
         let mut w = Watch::new((0, 0));
-        assert_eq!(w.judge(at(7, 3)), Verdict::Ok); // nothing to compare with yet
-        assert_eq!(w.judge(at(7, 3)), Verdict::Dead(Dead::Stalled));
+        assert_eq!(w.judge(at(7, 3), STILL), Verdict::Ok); // nothing to compare with yet
+        for _ in 0..1000 {
+            assert_eq!(w.judge(at(7, 3), MOVED), Verdict::Ok);
+        }
+        assert_eq!((w.stalls, w.suspects), (0, 1000));
+        // a real stall: confirmed in two consecutive polls
+        assert_eq!(w.judge(at(7, 3), STILL), Verdict::Ok);
+        assert_eq!(w.judge(at(7, 3), STILL), Verdict::Dead(Dead::Stalled));
+        // one unconfirmed poll in between resets the count
+        let mut w = Watch::new((0, 0));
+        let _ = w.judge(at(1, 1), STILL);
+        assert_eq!(w.judge(at(1, 1), STILL), Verdict::Ok);
+        assert_eq!(w.judge(at(1, 1), MOVED), Verdict::Ok);
+        assert_eq!(w.judge(at(1, 1), STILL), Verdict::Ok);
     }
 
     #[test]
     fn disabled_and_errors_are_dead_at_once() {
         let mut w = Watch::new((0, 0));
-        assert_eq!(w.judge(Sample { chen: 0x100, ..at(1, 1) }), Verdict::Dead(Dead::Disabled));
+        assert_eq!(w.judge(Sample { chen: 0x100, ..at(1, 1) }, STILL), Verdict::Dead(Dead::Disabled));
         let mut w = Watch::new((0, 0));
-        assert_eq!(w.judge(Sample { dma_st: 1 << 5, ..at(1, 1) }), Verdict::Dead(Dead::DmaError(1 << 5)));
+        assert_eq!(w.judge(Sample { dma_st: 1 << 5, ..at(1, 1) }, STILL), Verdict::Dead(Dead::DmaError(1 << 5)));
         // BLOCK_TFR_DONE alone (bit 0) is not an error
-        assert_eq!(Watch::new((0, 0)).judge(Sample { dma_st: 1, ..at(1, 1) }), Verdict::Ok);
+        assert_eq!(Watch::new((0, 0)).judge(Sample { dma_st: 1, ..at(1, 1) }, STILL), Verdict::Ok);
     }
 
     #[test]
     fn underruns_are_counted_and_reported_first_once() {
         let mut w = Watch::new((0, 0));
-        assert_eq!(w.judge(Sample { underrun: true, ..at(1, 1) }), Verdict::Underrun { first: true });
-        assert_eq!(w.judge(Sample { underrun: true, ..at(2, 1) }), Verdict::Underrun { first: false });
+        assert_eq!(w.judge(Sample { underrun: true, ..at(1, 1) }, STILL), Verdict::Underrun { first: true });
+        assert_eq!(w.judge(Sample { underrun: true, ..at(2, 1) }, STILL), Verdict::Underrun { first: false });
         assert_eq!(w.underruns, 2);
+    }
+
+    /// A live reload engine at 62.45 Hz: 16 013 us frames, the last 1 000 us blanking, where the block progress and
+    /// the FIFO depth hold one value. `frozen`: the engine stopped, everything constant. 5 us per clock read.
+    struct Scan {
+        now: u64,
+        frozen: bool,
+    }
+    const FRAME_US: u64 = 16_013;
+    const BLANK_FROM: u64 = 15_013;
+    impl Hw for Scan {
+        fn read(&mut self, a: usize) -> u32 {
+            let phase = self.now % FRAME_US;
+            let blank = self.frozen || phase >= BLANK_FROM;
+            match a {
+                GDMA_CHEN0 => 0x101,
+                CH0_STATUS0 => {
+                    if blank {
+                        129_000
+                    } else {
+                        (phase * 8) as u32
+                    }
+                }
+                BRG_FIFO_FLOW_STATUS => {
+                    if blank {
+                        1024
+                    } else {
+                        (phase % 700) as u32
+                    }
+                }
+                _ => 0,
+            }
+        }
+        fn write(&mut self, _: usize, _: u32) {}
+        fn now_us(&mut self) -> Option<u64> {
+            self.now += 5;
+            Some(self.now)
+        }
+        fn gpio_out(&mut self, _: u32, _: bool) {}
+        fn gpio_in(&mut self, _: u32) -> bool {
+            false
+        }
+    }
+
+    /// Sample at the start of a blanking, every poll: the worst case for a plain compare.
+    fn sample_in_blank(h: &mut Scan, w: &mut Watch) -> Verdict {
+        h.now = (h.now / FRAME_US + 31) * FRAME_US + BLANK_FROM + 10; // ~500 ms on, inside the blank
+        let s = sample(h);
+        w.judge(s, || still(h, &s))
+    }
+
+    #[test]
+    fn a_live_engine_sampled_in_blanking_every_time_stays_ok() {
+        let (mut h, mut w) = (Scan { now: 0, frozen: false }, Watch::new((0, 0)));
+        for _ in 0..500 {
+            assert_eq!(sample_in_blank(&mut h, &mut w), Verdict::Ok);
+        }
+        assert_eq!((w.suspects, w.stalls), (499, 0)); // every poll after the first was a suspect, none confirmed
+    }
+
+    #[test]
+    fn a_frozen_engine_is_dead_after_two_confirmed_polls() {
+        let (mut h, mut w) = (Scan { now: 0, frozen: true }, Watch::new((0, 0)));
+        assert_eq!(sample_in_blank(&mut h, &mut w), Verdict::Ok); // first sample
+        assert_eq!(sample_in_blank(&mut h, &mut w), Verdict::Ok); // stall 1
+        assert_eq!(sample_in_blank(&mut h, &mut w), Verdict::Dead(Dead::Stalled));
+        // stall 2
+    }
+
+    #[test]
+    fn the_confirm_window_is_bounded_and_a_stopped_clock_is_not_a_stall() {
+        let mut h = Scan { now: 0, frozen: true };
+        let s = sample(&mut h);
+        let t0 = h.now;
+        assert!(still(&mut h, &s));
+        assert!(h.now - t0 <= CONFIRM_US + 20); // the busy-wait ends at the window
+        struct Stopped;
+        impl Hw for Stopped {
+            fn read(&mut self, _: usize) -> u32 {
+                0
+            }
+            fn write(&mut self, _: usize, _: u32) {}
+            fn now_us(&mut self) -> Option<u64> {
+                Some(1)
+            }
+            fn gpio_out(&mut self, _: u32, _: bool) {}
+            fn gpio_in(&mut self, _: u32) -> bool {
+                false
+            }
+        }
+        assert!(!still(&mut Stopped, &Sample { status: 0, depth: 0, ..at(0, 0) }));
     }
 }

@@ -178,7 +178,7 @@ pub fn poll() {
     }
     *next = now + watch::PERIOD_US;
     let s = watch::sample(&mut Board);
-    match watch.judge(s) {
+    match watch.judge(s, || watch::still(&mut Board, &s)) {
         watch::Verdict::Ok | watch::Verdict::Underrun { first: false } => {}
         watch::Verdict::Underrun { first: true } => {
             kcheck!("disp.health", Info, "underrun latched at sample {} (later ones counted only)", watch.samples)
