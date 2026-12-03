@@ -50,6 +50,8 @@ step "release build: esp32p4 health-bench (the #659 health bench image, #676)"
 ./build.sh esp32p4 health-bench
 step "release build: esp32p4 crash-test (the #681 checklist kernel, #685)"
 ./build.sh esp32p4 crash-test
+step "release build: esp32p4 display-bench (the #684 display stop bench image)"
+./build.sh esp32p4 display-bench
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -78,7 +80,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,display-bench; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -158,7 +160,7 @@ if ! grep -q "$ct_syms" <<<"$ct_nm" || ! grep -aq 'crash test' target/lichen/esp
   echo "guard self-test failed: the crash-test image shows no crash-test symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-health-bench; do
+for k in kernel kernel-check-a kernel-check-b kernel-health-bench kernel-display-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -q "$ct_syms" <<<"$k_nm" || grep -aq 'crash test' target/lichen/esp32p4/$k.bin; then
@@ -168,14 +170,28 @@ for k in kernel kernel-check-a kernel-check-b kernel-health-bench; do
 done
 echo "crash-test: only in kernel-crash-test"
 
+step "display-bench stays out of prod (#684)"
+db_nm=$("$NM" -C target/lichen/esp32p4/kernel-display-bench.elf)
+if ! grep -q 'stop_bench' <<<"$db_nm"; then
+  echo "guard self-test failed: the display-bench image has no stop_bench" >&2
+  exit 1
+fi
+for k in kernel kernel-health-bench kernel-crash-test; do
+  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if grep -q 'stop_bench' <<<"$k_nm"; then
+    echo "display-bench code in $k" >&2
+    exit 1
+  fi
+done
+
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
 PROD_LOAD_LIMIT=153600
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench; do
   limit=()
-  # The health-bench and crash-test images are prod plus a bench hook: the same load gate.
+  # The health-bench, crash-test and display-bench images are prod plus a bench hook: the same load gate.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
-  if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
+  if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-display-bench ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf

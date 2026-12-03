@@ -1,11 +1,12 @@
-//! The display, a core-0 kernel service (#684 First Light). No syscall and no capability reaches it: apps never see
-//! the panel. Stage 1: power, clocks, D-PHY up to stop state and the panel reset; stage 2: the host's command mode,
-//! BTA reads of the panel's id and power mode, and DCS writes with readbacks; stage 3: the ST7703 init (BONO table)
-//! in command mode up to sleep out (display on waits for scan-out, review-684 M3), then its power mode read back;
-//! stage 4: DPI scan-out of the reserved framebuffer in DW-GDMA reload mode, display on behind it, and a 1 s frame
-//! count (`hw::dsi::up`); stage 5: the frame holds the orientation pattern with a colour-bar band (lichen-gfx), drawn
-//! and written back before the DMA starts. One CHECK row per fact so the bench can judge it without seeing the panel. A failure is unwound
-//! by the platform sequence and ends here as `disp.state FAIL off (<step>)`; boot carries on console-only.
+//! The display, a core-0 kernel service (#684 First Light). No syscall and no capability reaches it: apps never see the
+//! panel. Stage 1: power, clocks, D-PHY up to stop state and the panel reset; stage 2: the host's command mode, BTA
+//! reads of the panel's id and power mode, and DCS writes with readbacks; stage 3: the ST7703 init (BONO table) in
+//! command mode up to sleep out (display on waits for scan-out, review-684 M3), then its power mode read back; stage 4:
+//! DPI scan-out of the reserved framebuffer in DW-GDMA reload mode, display on behind it, and a 1 s frame count
+//! (`hw::dsi::up`); stage 5: the frame holds the orientation pattern with a colour-bar band (lichen-gfx), drawn and
+//! written back before the DMA starts. One CHECK row per fact so the bench can judge it without seeing the panel. A
+//! failure is unwound by the platform sequence and ends here as `disp.state FAIL off (<step>)`; boot carries on
+//! console-only.
 use crate::global::Global;
 use crate::platform::{self, hw};
 use crate::{kcheck, kprintln};
@@ -17,8 +18,8 @@ use lichen_kcore::check::Verdict::{Fail, Info, Pass};
 struct Board;
 impl Hw for Board {
     fn read(&mut self, addr: usize) -> u32 {
-        // SAFETY: `hw::dsi` reads only the registers of its `regs` module (PMU, eFuse read data, HP_SYS_CLKRST, the
-        // DSI host and bridge), all of them side-effect free on read, and the DSI ones only after their APB clock is on.
+        // SAFETY: `hw::dsi` reads only the registers of its `regs` module (PMU, eFuse read data, HP_SYS_CLKRST, the DSI
+        // host and bridge), all of them side-effect free on read, and the DSI ones only after their APB clock is on.
         unsafe { hw::mmio::read32(addr) }
     }
     fn write(&mut self, addr: usize, v: u32) {
@@ -67,8 +68,9 @@ fn claim() -> Option<ScanoutBuf> {
     }
 }
 
-/// Clear the region, draw the orientation pattern with the colour-bar band across it (`render_first_light`), mark the slack and
-/// write it all back before any DMA reads it (display-spec 6a, step 6). Err: why the frame could not be drawn.
+/// Clear the region, draw the orientation pattern with the colour-bar band across it (`render_first_light`), mark the
+/// slack and write it all back before any DMA reads it (display-spec 6a, step 6). Err: why the frame could not be
+/// drawn.
 fn paint(fb: &ScanoutBuf) -> Result<(), &'static str> {
     let (words, frame_px) = (fb.region_len() as usize / 4, fb.len() as usize / 2);
     {
@@ -156,7 +158,9 @@ pub fn up() {
                 v,
                 "scan-out running, display on, orientation + bars ({how}), stage 5, bring-up {} us",
                 up.took_us
-            )
+            );
+            #[cfg(feature = "display-bench")]
+            stop_bench(up.saved_ldo);
         }
         Err(f) => {
             kcheck!("disp.state", Fail, "off ({}) value={:#010x} waited={} us", f.step.name(), f.value, f.waited_us);
@@ -188,15 +192,14 @@ pub fn poll() {
             kcheck!(
                 "disp.health",
                 Fail,
-                "scan-out dead ({why:?}) at sample {}: chen={:#x} dma_st={:#x} status={} fifo={}; display off sent={} chen after stop={:#x}{}",
+                "scan-out dead ({why:?}) at sample {}: chen={:#x} dma_st={:#x} status={} fifo={}; display off sent={} {}",
                 watch.samples,
                 s.chen,
                 s.dma_st,
                 s.status,
                 s.depth,
                 t.off_sent,
-                t.chen,
-                if t.chen & 1 != 0 { " (did not stop: DW-GDMA left unreset)" } else { "" }
+                StopText(&t.stop)
             );
             kprintln!("kernel: display off (scan-out died), console only");
             *w = None;
@@ -413,15 +416,53 @@ fn row(e: &Event) {
                 s.fifo_depth
             )
         }
-        Event::Unwound(s, chen) => match chen {
-            Some(c) if c & 1 != 0 => kcheck!(
-                "disp.unwind",
-                Fail,
-                "{}: chen after stop={c:#x}, did not stop: video path left as it was (DW-GDMA, bridge, DSI clocks), panel held in reset",
-                s.name()
-            ),
-            Some(c) => kcheck!("disp.unwind", Info, "{} and everything before it undone, chen after stop={c:#x}", s.name()),
+        Event::Unwound(s, stop) => match stop {
+            Some(st) if !st.stopped() => kcheck!("disp.unwind", Fail, "{}: {}", s.name(), StopText(&st)),
+            Some(st) => kcheck!("disp.unwind", Info, "{} and everything before it undone, {}", s.name(), StopText(&st)),
             None => kcheck!("disp.unwind", Info, "{} and everything before it undone", s.name()),
         },
     }
+}
+
+/// A channel stop for a row: how it stopped, `chen0` after it, and what each escalation step took.
+struct StopText<'a>(&'a video::Stop);
+impl core::fmt::Display for StopText<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let s = self.0;
+        write!(f, "stop via {:?} chen={:#x} disable {} us", s.via, s.chen, s.disable_us)?;
+        if let Some(t) = s.suspend_us {
+            write!(f, ", suspend {t} us")?;
+        }
+        if let Some(t) = s.abort_us {
+            write!(f, ", abort {t} us")?;
+        }
+        if !s.stopped() {
+            f.write_str(
+                ": did not stop, video path left as it was (DW-GDMA, bridge, DSI clocks), panel held in reset",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The stop bench (feature `display-bench`, never prod): once scan-out is up and counted, tear it down through the
+/// real path (`watch::teardown`: display off, the escalating channel stop, the unwind) and report each step's time
+/// (review-684-dsi M3). The display is off afterwards; the rest of the boot carries on.
+#[cfg(feature = "display-bench")]
+#[inline(never)] // its symbol is check.sh's marker that the bench stays out of prod
+fn stop_bench(saved_ldo: (u32, u32)) {
+    // SAFETY: core 0 at boot, before the serve loop polls it: the watch must not see the torn-down engine.
+    unsafe { *WATCH.get() = None };
+    let t0 = crate::timebase::now_us();
+    let t = watch::teardown(&mut Board, saved_ldo);
+    let v = if t.stop.stopped() { Pass } else { Fail };
+    let took = crate::timebase::now_us() - t0;
+    kcheck!(
+        "disp.stop",
+        v,
+        "display stop bench: display off sent={}, {}, teardown {} us",
+        t.off_sent,
+        StopText(&t.stop),
+        took
+    );
 }

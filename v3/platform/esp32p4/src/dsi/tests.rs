@@ -11,6 +11,21 @@ use std::vec::Vec;
 /// `freeze_at`, after which it stands still (a stopped timer). The panel answers a DCS read from `answers`; a
 /// command it has no answer for raises the host's LP receive timeout, or nothing at all when `bta_silent`.
 /// `cmd_stuck` keeps the command FIFO from ever draining.
+/// How the fake's channel takes a stop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopMode {
+    /// A plain disable takes at once.
+    Immediate,
+    /// A plain disable takes at the end of the current frame block.
+    AtBlockEnd,
+    /// A plain disable is ignored until the channel is suspended.
+    NeedsSuspend,
+    /// Only an abort stops it.
+    NeedsAbort,
+    /// Nothing stops it (#689 L1).
+    Stuck,
+}
+
 struct Fake {
     regs: HashMap<usize, u32>,
     writes: Vec<(usize, u32)>,
@@ -47,8 +62,11 @@ struct Fake {
     /// The bridge latches one underrun as scan-out starts (a start-up transient), none after.
     underrun_at_start: bool,
     gdma_reset_stuck: bool,
-    /// The DMA channel never stops once enabled (#689 L1).
-    chen_stuck: bool,
+    /// How the DMA channel answers a stop (review-684-dsi M3), and the stop's state.
+    stop_mode: StopMode,
+    disable_at: Option<u64>,
+    suspended: bool,
+    aborting: bool,
     /// The command FIFO stops draining once this many headers were written.
     stuck_at: usize,
 }
@@ -84,7 +102,10 @@ impl Fake {
             bta_silent: false,
             cmd_stuck: false,
             stuck_at: usize::MAX,
-            chen_stuck: false,
+            stop_mode: StopMode::Immediate,
+            disable_at: None,
+            suspended: false,
+            aborting: false,
             scan_at: None,
             done_cleared: 0,
             dead_at: None,
@@ -94,6 +115,25 @@ impl Fake {
             underrun: false,
             underrun_at_start: false,
             gdma_reset_stuck: false,
+        }
+    }
+    /// The channel's enable register: start, the stop modes, suspend.
+    fn chen_write(&mut self, v: u32) {
+        match (v, self.scan_at) {
+            (0x101, _) => {
+                self.scan_at = Some(self.now);
+                if self.underrun_at_start {
+                    self.regs.insert(video::BRG_INT_RAW, video::BRG_UNDERRUN);
+                }
+            }
+            (0x100, Some(t)) => match self.stop_mode {
+                StopMode::Immediate => self.scan_at = None,
+                StopMode::AtBlockEnd => self.disable_at = Some(t + ((self.now - t) / 16_013 + 1) * 16_013),
+                StopMode::NeedsSuspend if self.suspended => (self.scan_at, self.suspended) = (None, false),
+                _ => {}
+            },
+            (video::CHEN0_SUSPEND, Some(_)) if self.stop_mode == StopMode::NeedsSuspend => self.suspended = true,
+            _ => {}
         }
     }
     fn headers(&self) -> Vec<u32> {
@@ -116,8 +156,18 @@ impl Hw for Fake {
             return (if after(self.lock_after) { PHY_LOCK } else { 0 })
                 | (if after(self.stop_after) { PHY_STOPSTATE_2LANES } else { 0 });
         }
+        if self.disable_at.is_some_and(|t| self.now >= t) {
+            (self.scan_at, self.disable_at) = (None, None);
+        }
         match addr {
-            video::GDMA_CHEN0 if self.chen_stuck && self.scan_at.is_some() => 0x101,
+            video::GDMA_CHEN0 => self.scan_at.is_some() as u32,
+            video::GDMA_CHEN1 => {
+                if self.aborting {
+                    0x101
+                } else {
+                    0
+                }
+            }
             // once running, SAR tracks the transfer (bench 2026-12-03: 0x48410200 a moment after the enable)
             video::CH0_SAR0 if self.scan_at.is_some() => self.regs.get(&addr).unwrap_or(&0) + 0x200,
             video::CH0_STATUS0 => match self.scan_at {
@@ -138,7 +188,7 @@ impl Hw for Fake {
                     Some(t) => eng.saturating_sub(t) / 16_013 > self.done_cleared.max(t).saturating_sub(t) / 16_013,
                     _ => false,
                 };
-                (self.dma_err as u32) << 5 | done as u32
+                (self.dma_err as u32) << 5 | done as u32 | if self.suspended { video::CH_SUSPENDED } else { 0 }
             }
             video::BRG_INT_RAW => self.underrun as u32 | self.regs.get(&video::BRG_INT_RAW).unwrap_or(&0),
             0x5008_1058 => self.gdma_reset_stuck as u32, // GDMA reset0: self-clearing unless stuck
@@ -176,10 +226,13 @@ impl Hw for Fake {
         if addr == video::CH0_INT_CLR0 && v & video::BLOCK_DONE != 0 {
             self.done_cleared = self.now;
         }
-        if addr == video::GDMA_CHEN0 && !(self.chen_stuck && self.scan_at.is_some()) {
-            self.scan_at = (v & 1 != 0).then_some(self.now);
-            if v & 1 != 0 && self.underrun_at_start {
-                self.regs.insert(video::BRG_INT_RAW, video::BRG_UNDERRUN);
+        if addr == video::GDMA_CHEN0 {
+            self.chen_write(v);
+        }
+        if addr == video::GDMA_CHEN1 && v == 0x101 && self.scan_at.is_some() {
+            match self.stop_mode {
+                StopMode::Stuck => self.aborting = true,
+                _ => self.scan_at = None,
             }
         }
         if addr == PHY_TST_CTRL1 && v == 0x81 {
@@ -252,8 +305,9 @@ fn clocks_and_phy_words_are_the_specs() {
     let tst1 = f.wrote(PHY_TST_CTRL1);
     assert_eq!(tst1, [0x10044, 0x54, 0x10022, 0x88, 0x10019, 0x30, 0x10017, 0x00, 0x10018, 0x11, 0x10018, 0x81]);
     assert_eq!(f.wrote(PHY_TST_CTRL0).len(), 6 * 5);
-    assert!(f.wrote(PHY_TST_CTRL0).iter().all(|v| v & 1 == 0)); // testclr never pulsed
-                                                                // the APB clock is on before the first DSI host or bridge access
+    // testclr never pulsed
+    assert!(f.wrote(PHY_TST_CTRL0).iter().all(|v| v & 1 == 0));
+    // the APB clock is on before the first DSI host or bridge access
     let first_dsi = f.writes.iter().position(|w| (HOST..HOST + 0x1000).contains(&w.0)).unwrap();
     let apb = f.writes.iter().position(|w| w.0 == SOC_CLK_CTRL1).unwrap();
     assert!(apb < first_dsi);
@@ -624,7 +678,7 @@ fn scan_out_programs_reload_mode_from_the_framebuffer() {
     assert_eq!((v.sar, v.dar, v.block_ts), (0x4841_0000, 0x5010_5000, 129_599));
     assert_eq!(v.ctl, (0x001E_1B41, 0x0410_8840)); // ioc_blktfr: the frame counter
     assert_eq!((v.cfg.0 & 0xF, v.cfg.1), (0x5, 0x0A02_0001));
-    assert_eq!((v.chen, v.mode_cfg, v.dpi_misc), (0x101, 0, 0x2FC1));
+    assert_eq!((v.chen, v.mode_cfg, v.dpi_misc), (0x1, 0, 0x2FC1)); // the enable bits, as the bench read
     assert_eq!(f.regs[&0x500A_080C], 0x8001_FA40); // raw_num_cfg
     assert_eq!(f.regs[&0x500A_0838], 0x02D0_03EE); // dpi_h_cfg0
     assert_eq!(f.regs[&0x500A_083C], 0x003C_0078);
@@ -633,7 +687,7 @@ fn scan_out_programs_reload_mode_from_the_framebuffer() {
     assert_eq!(f.regs[&0x500A_0038], 0x0000_FF02); // vid_mode_cfg
     assert_eq!(f.regs[&0x500A_0050], 2620);
     // error status plus BLOCK_TFR_DONE, never an interrupt line
-    assert_eq!((f.regs[&0x5008_1180], f.regs[&0x5008_1190]), (0x3FE1, 0));
+    assert_eq!((f.regs[&0x5008_1180], f.regs[&0x5008_1190]), (0xE000_3FE1, 0));
     // start order: channel, host video mode, bridge DPI output
     let pos = |a: usize, v: u32| f.writes.iter().position(|w| w == &(a, v)).unwrap();
     assert!(pos(video::GDMA_CHEN0, 0x101) < pos(MODE_CFG, 0));
@@ -665,7 +719,7 @@ fn a_dead_engine_fails_the_scan_and_unwinds_with_the_panel_held_in_reset() {
     let (r, evs) = run(&mut f);
     let e = r.unwrap_err();
     assert_eq!(e.step, Step::Scan);
-    assert!(matches!(evs.last(), Some(&Event::Unwound(Step::Scan, Some(c))) if c & 1 == 0));
+    assert!(matches!(evs.last(), Some(&Event::Unwound(Step::Scan, Some(st))) if st.via == video::StopVia::Disabled));
     assert_unwound_reset(&f, saved, true);
     // review-684 L11: power_off ran, DW-GDMA in reset with both clocks off (not left to assert_unwound's guard)
     assert_ne!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
@@ -809,7 +863,7 @@ fn a_watch_on_a_live_scan_is_ok_and_a_dead_one_tears_down_display_off_first() {
     assert_eq!(judge(&mut f, &mut w), watch::Verdict::Dead(watch::Dead::Stalled));
     let before = f.headers().len();
     let t = watch::teardown(&mut f, w.saved_ldo);
-    assert!(t.off_sent && t.chen & 1 == 0);
+    assert!(t.off_sent && t.stop.stopped() && t.stop.chen & 1 == 0);
     // display off went out before the unwind, then everything is down with the panel held in reset
     assert_eq!(f.headers()[before..], [0x0000_2805]);
     assert_unwound_reset(&f, saved, true);
@@ -821,10 +875,11 @@ fn a_channel_that_does_not_stop_is_reported_and_not_reset_under_its_burst() {
     // #689 L1: a stuck channel may hold an AXI read open; power_off would reset DW-GDMA under it
     let mut f = Fake::new();
     let up = run(&mut f).0.unwrap();
-    f.chen_stuck = true;
+    f.stop_mode = StopMode::Stuck;
     let t = watch::teardown(&mut f, up.saved_ldo);
-    assert_eq!(t.chen & 1, 1);
-    // no controller reset, its clocks left on
+    assert_eq!((t.stop.via, t.stop.chen & 1), (video::StopVia::Stuck, 1));
+    assert!(t.stop.suspend_us.is_some() && t.stop.abort_us.is_some()); // every step was tried first
+                                                                       // no controller reset, its clocks left on
     assert_eq!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
     assert_ne!(f.regs[&video::SOC_CLK_CTRL0] & video::GDMA_CPU_CLK_EN, 0);
     // review-684-dsi M1: nor the bridge it writes: enabled, DPI output on, out of reset, DSI APB clock on
@@ -867,4 +922,62 @@ fn the_watch_needs_its_latch_clear_to_see_a_dead_engine() {
     };
     assert_eq!(verdict, watch::Verdict::Dead(watch::Dead::Stalled));
     assert!(polls <= watch::STALLS_TO_DEAD + 1, "dead after {polls} polls");
+}
+
+// ---- review-684-dsi M3: the escalating channel stop ------------------------------------------------------------------
+
+/// Bring scan-out up, set how the channel takes a stop, tear down; the stop as reported.
+fn teardown_with(mode: StopMode) -> (Fake, video::Stop) {
+    let mut f = Fake::new();
+    let up = run(&mut f).0.unwrap();
+    f.stop_mode = mode;
+    let t = watch::teardown(&mut f, up.saved_ldo);
+    (f, t.stop)
+}
+
+#[test]
+fn a_disable_that_takes_at_once_needs_no_escalation() {
+    let (f, s) = teardown_with(StopMode::Immediate);
+    assert_eq!((s.via, s.chen, s.suspend_us, s.abort_us), (video::StopVia::Disabled, 0, None, None));
+    assert!(f.wrote(video::GDMA_CHEN1).is_empty() && !f.wrote(video::GDMA_CHEN0).contains(&video::CHEN0_SUSPEND));
+}
+
+#[test]
+fn a_disable_that_waits_for_the_block_end_is_still_a_plain_disable() {
+    // the M3 case: CH_EN drops only when the current 16 ms reload block ends; a 1 ms wait would have called it stuck
+    let (f, s) = teardown_with(StopMode::AtBlockEnd);
+    assert_eq!((s.via, s.chen, s.suspend_us), (video::StopVia::Disabled, 0, None));
+    assert!(s.disable_us > video::RESET_US && s.disable_us <= 16_013, "{s:?}");
+    assert_eq!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, video::RST_EN_GDMA); // then the normal power-off
+}
+
+#[test]
+fn a_disable_that_needs_a_suspend_escalates_once() {
+    let (f, s) = teardown_with(StopMode::NeedsSuspend);
+    assert_eq!((s.via, s.chen, s.abort_us), (video::StopVia::Suspended, 0, None));
+    assert!(s.disable_us > video::DISABLE_US && s.suspend_us.is_some());
+    // suspend (bits 16 + 24), then the disable again
+    let w = f.wrote(video::GDMA_CHEN0);
+    let i = w.iter().position(|v| *v == video::CHEN0_SUSPEND).unwrap();
+    assert_eq!(w[i + 1], 0x100);
+    assert!(f.wrote(video::GDMA_CHEN1).is_empty());
+}
+
+#[test]
+fn a_channel_only_an_abort_stops_is_aborted_through_chen1() {
+    let (f, s) = teardown_with(StopMode::NeedsAbort);
+    assert_eq!((s.via, s.chen), (video::StopVia::Aborted, 0));
+    assert!(s.suspend_us.is_some() && s.abort_us.is_some());
+    assert_eq!(f.wrote(video::GDMA_CHEN1), [0x101]); // ch_abort bit 0 + ch_abort_we bit 8
+                                                     // stopped, so the rest of the teardown ran: DW-GDMA reset, the bridge off
+    assert_ne!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
+    assert_eq!(f.regs[&0x500A_0804] & 1, 0);
+}
+
+#[test]
+fn the_stop_steps_are_each_bounded() {
+    let (_, s) = teardown_with(StopMode::Stuck);
+    assert!(s.disable_us <= video::DISABLE_US + 10);
+    assert!(s.suspend_us.unwrap() <= video::SUSPEND_US + video::RESET_US + 20);
+    assert!(s.abort_us.unwrap() <= video::ABORT_US + video::RESET_US + 20);
 }

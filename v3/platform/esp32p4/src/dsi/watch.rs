@@ -1,7 +1,7 @@
-//! The scan-out health watch after bring-up (review-684 L9): core 0 samples the engine every `PERIOD_US` from its
-//! serve loop. A dead scan-out (channel disabled, a DMA error, or a stall: see below) is torn down: display off (0x28), then the full unwind with the panel held in reset. So a
-//! failure after boot never leaves the glass on with no video behind it (the M3 risk). An underrun is reported once
-//! and not torn down: the image may still be usable.
+//! The scan-out health watch after bring-up (review-684 L9): core 0 samples the engine every `PERIOD_US` from its serve
+//! loop. A dead scan-out (channel disabled, a DMA error, or a stall: see below) is torn down: display off (0x28), then
+//! the full unwind with the panel held in reset. So a failure after boot never leaves the glass on with no video behind
+//! it (the M3 risk). An underrun is reported once and not torn down: the image may still be usable.
 //!
 //! A stall needs care (review-684 H1): in vertical blanking the reload DMA fills the bridge FIFO and waits, so the
 //! block progress and the FIFO depth read the same at every frame's blank (about 5.8 % of the time). Two samples
@@ -10,6 +10,7 @@
 //! `ioc_blktfr`, cleared at every sample): latched since the last sample means at least one frame went out. Without
 //! it, a sample equal to the previous one is only a suspect: `still` re-reads for up to `CONFIRM_US` (more than a
 //! 16 ms frame), and a stall is only one that held through that window in `STALLS_TO_DEAD` consecutive polls.
+use super::video::{Stop, StopVia};
 use super::video::{
     BLOCK_DONE, BRG_FIFO_FLOW_STATUS, BRG_INT_CLR, BRG_INT_RAW, BRG_UNDERRUN, CH0_ERRORS, CH0_INT_CLR0, CH0_INT_ST0,
     CH0_STATUS0, GDMA_CHEN0,
@@ -57,9 +58,9 @@ pub fn sample(hw: &mut impl Hw) -> Sample {
     s
 }
 
-/// Re-read the block-done latch, the block progress and the FIFO depth for up to `CONFIRM_US`, bounded like every
-/// wait (`poll`): true only if none moved from `s` over the whole window. A clock that stops or stops answering is not a stall of the engine:
-/// false, nothing is torn down on the watch's own timing failure.
+/// Re-read the block-done latch, the block progress and the FIFO depth for up to `CONFIRM_US`, bounded like every wait
+/// (`poll`): true only if none moved from `s` over the whole window. A clock that stops or stops answering is not a
+/// stall of the engine: false, nothing is torn down on the watch's own timing failure.
 pub fn still(hw: &mut impl Hw, s: &Sample) -> bool {
     let moved = poll(hw, CONFIRM_US, |hw| {
         hw.read(CH0_INT_ST0) & BLOCK_DONE != 0
@@ -137,16 +138,24 @@ impl Watch {
 pub struct Teardown {
     /// Display off (0x28) went out.
     pub off_sent: bool,
-    /// `chen0` after the channel stop: bit 0 set means it did not stop and DW-GDMA was left unreset (#689 L1).
-    pub chen: u32,
+    /// The channel stop and its steps; `StopVia::Stuck` means DW-GDMA and the video path were left as they were
+    /// (#689 L1).
+    pub stop: Stop,
 }
 
 /// Tear a running display down: display off in video mode (bounded; a failure does not stop the teardown), then the
 /// full unwind from the last stage, which holds the panel in reset.
 pub fn teardown(hw: &mut impl Hw, saved_ldo: (u32, u32)) -> Teardown {
     let off_sent = panel::display_off(hw, DONE_VIDEO_MODE_US).is_ok();
-    let chen = unwind(hw, Step::Scan, saved_ldo).unwrap_or(0);
-    Teardown { off_sent, chen }
+    // Step::Scan is past Step::Video: the unwind always stops the channel and reports it.
+    let stop = unwind(hw, Step::Scan, saved_ldo).unwrap_or(Stop {
+        via: StopVia::Disabled,
+        chen: 0,
+        disable_us: 0,
+        suspend_us: None,
+        abort_us: None,
+    });
+    Teardown { off_sent, stop }
 }
 
 #[cfg(test)]

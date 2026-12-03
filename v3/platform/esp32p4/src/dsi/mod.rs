@@ -207,9 +207,9 @@ pub enum Event {
     DisplayOn(panel::InitReport),
     /// Stage 4: the frame count over the scan window (tier 2).
     Scan(video::Scan),
-    /// The failure was unwound down to and including this step; with scan-out running, `chen0` after the channel
-    /// stop (bit 0 set: it did not stop and the video path was left as it was, #689 L1).
-    Unwound(Step, Option<u32>),
+    /// The failure was unwound down to and including this step; with scan-out running, how the channel stopped
+    /// (`StopVia::Stuck`: it did not, and the video path was left as it was, #689 L1).
+    Unwound(Step, Option<video::Stop>),
 }
 
 /// The state the bring-up leaves on success: PHY locked, panel out of reset, host in command mode with the panel
@@ -487,16 +487,16 @@ fn panel_reset(hw: &mut impl Hw) -> Option<bool> {
 /// bridge DPI output and bridge off, DW-GDMA in reset and unclocked), host to command mode and the PHY
 /// and host powered down, the PHY and DPI clocks off, the bridge back in reset and the DSI APB clock off (review-684
 /// L5: nothing reads the DSI registers after this), the LDO words as they were before, the panel reset pin low, or
-/// held asserted (high) after a failed init (L7). Returns `chen0` after the channel stop when scan-out was running
-/// (`video::stop`), None before it; a channel that did not stop ends the unwind there (the panel held in reset).
-pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) -> Option<u32> {
+/// held asserted (high) after a failed init (L7). Returns the channel stop when scan-out was running (`video::stop`),
+/// None before it; a channel that did not stop ends the unwind there (the panel held in reset).
+pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) -> Option<video::Stop> {
     let mut chen = None;
     if at >= Step::Video {
         let c = video::stop(hw);
         // A channel that did not stop may hold an AXI burst open: resetting the controller, or the bridge it writes,
         // or gating the DSI clocks under it risks a bus hang (#689 L1, review-684-dsi M1). The whole video path is
         // left as it is; only the panel is held in reset. The caller reports it.
-        if c & 1 != 0 {
+        if !c.stopped() {
             hw.gpio_out(PANEL_RESET_PIN, true);
             return Some(c);
         }

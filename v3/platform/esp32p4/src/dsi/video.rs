@@ -213,8 +213,9 @@ fn gdma_channel(hw: &mut impl Hw, src: Source) -> Result<(), VideoFail> {
     hw.write(CH0_CTL0, CTL_LO);
     hw.write(CH0_CTL1, CTL_HI);
     // Error status, plus BLOCK_TFR_DONE (bit 0) as the frame counter: `cmpltd_blk_tfr_size` does not move in reload
-    // mode (bench 2026-12-03: 0 changes in 1 s with the FIFO moving). Status only, never an interrupt line.
-    hw.write(CH0_INT_ST_ENA0, CH0_ERRORS | BLOCK_DONE);
+    // mode (bench 2026-12-03: 0 changes in 1 s with the FIFO moving); and the suspend/disable/abort events the stop
+    // escalation waits on (`stop_channel`, their reset value is on). Status only, never an interrupt line.
+    hw.write(CH0_INT_ST_ENA0, CH0_ERRORS | BLOCK_DONE | CH_STOP_EVENTS);
     hw.write(CH0_INT_SIG_ENA0, 0);
     let ok = hw.read(CH0_SAR0) == src.addr
         && hw.read(CH0_BLOCK_TS0) & 0x3F_FFFF == src.items - 1
@@ -401,22 +402,95 @@ pub fn power_off(hw: &mut impl Hw) {
     modify(hw, SOC_CLK_CTRL1, GDMA_SYS_CLK_EN, 0);
 }
 
-/// Stop scan-out (display-spec section 10, steps 1-2): the channel disabled (and waited for, bounded), then, only
-/// if it stopped, the bridge's DPI output and the bridge off.
-///
-/// Returns `chen0` after the wait (#689 L1): bit 0 still set means the channel did not stop (it may be mid-burst
-/// with an AXI read open), so the caller must not reset the controller under it (`power_off`).
-pub fn stop(hw: &mut impl Hw) -> u32 {
+/// `chen1`: `ch_abort` [3:0], `ch_abort_we` [11:8] (hw_ver1 `dw_gdma_struct.h` ch1_abort bit 0, ch1_abort_we bit 8;
+/// IDF `dw_gdma_ll_channel_abort` writes 0x101 << ch and waits for it to clear).
+pub const GDMA_CHEN1: usize = GDMA + 0x01C;
+/// `chen0` suspend for channel 0: `ch1_susp` bit 16 with its write enable `ch1_susp_we` bit 24 (hw_ver1
+/// `dw_gdma_struct.h`; IDF `dw_gdma_ll_channel_suspend` writes 0x1010000 << ch).
+pub const CHEN0_SUSPEND: u32 = 0x0101_0000;
+/// Channel status `ch_suspended_intstat` (bit 29), with `ch_disabled` 30 and `ch_aborted` 31 (hw_ver1
+/// `dw_gdma_struct.h`, IDF `DW_GDMA_LL_CHANNEL_EVENT_SUSPENDED`); status only, their `int_st_ena0` bits are set at
+/// start.
+pub const CH_SUSPENDED: u32 = 1 << 29;
+pub const CH_STOP_EVENTS: u32 = (1 << 29) | (1 << 30) | (1 << 31);
+/// Each stop step's bound. A plain disable may only take effect at the end of the current block (a 16 ms frame in
+/// reload mode; Linux dw-axi-dmac waits up to 50 ms), so the first wait covers more than a frame.
+pub const DISABLE_US: u64 = 20_000;
+pub const SUSPEND_US: u64 = 20_000;
+pub const ABORT_US: u64 = 20_000;
+
+/// How the channel stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopVia {
+    /// A plain `chen0` disable.
+    Disabled,
+    /// Suspended, then disabled.
+    Suspended,
+    /// Aborted through `chen1`.
+    Aborted,
+    /// None of them: the channel is still enabled and may hold an AXI burst open.
+    Stuck,
+}
+
+/// A stop and what each step took (None: the step did not run).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    pub via: StopVia,
+    /// `chen0` at the end: bit 0 set unless the channel stopped.
+    pub chen: u32,
+    pub disable_us: u64,
+    pub suspend_us: Option<u64>,
+    pub abort_us: Option<u64>,
+}
+impl Stop {
+    pub const fn stopped(&self) -> bool {
+        !matches!(self.via, StopVia::Stuck)
+    }
+}
+
+fn off(hw: &mut impl Hw, us: u64) -> (bool, u64) {
+    match wait_until(hw, GDMA_CHEN0, us, |v| v & 1 == 0) {
+        Ok((t, _)) => (true, t),
+        Err((t, _)) => (false, t),
+    }
+}
+
+/// Stop the channel, escalating (review-684-dsi M3): (1) a plain disable, waited for up to `DISABLE_US`, more than a
+/// frame; (2) suspend, wait for `CH_SUSPENDED`, then disable; (3) abort through `chen1`, waited for; (4) only if all
+/// fail, `StopVia::Stuck`.
+pub fn stop_channel(hw: &mut impl Hw) -> Stop {
     hw.write(GDMA_CHEN0, 0x100);
-    let chen = match wait_until(hw, GDMA_CHEN0, RESET_US, |v| v & 1 == 0) {
-        Ok((_, v)) | Err((_, v)) => v,
-    };
-    // The bridge is the stuck channel's write target: with a burst still open it stays enabled and draining
-    // (review-684-dsi M1).
-    if chen & 1 == 0 {
+    let (ok, disable_us) = off(hw, DISABLE_US);
+    let mut s = Stop { via: StopVia::Disabled, chen: 0, disable_us, suspend_us: None, abort_us: None };
+    if !ok {
+        hw.write(GDMA_CHEN0, CHEN0_SUSPEND);
+        let t = wait_until(hw, CH0_INT_ST0, SUSPEND_US, |v| v & CH_SUSPENDED != 0).map_or_else(|(t, _)| t, |(t, _)| t);
+        hw.write(GDMA_CHEN0, 0x100);
+        let (ok, t2) = off(hw, RESET_US);
+        s.suspend_us = Some(t + t2);
+        s.via = StopVia::Suspended;
+        if !ok {
+            hw.write(GDMA_CHEN1, 0x101);
+            let r = wait_until(hw, GDMA_CHEN1, ABORT_US, |v| v & 0x101 == 0);
+            let (ok, t3) = off(hw, RESET_US);
+            s.abort_us = Some(r.map_or_else(|(t, _)| t, |(t, _)| t) + t3);
+            s.via = if ok && r.is_ok() { StopVia::Aborted } else { StopVia::Stuck };
+        }
+    }
+    s.chen = hw.read(GDMA_CHEN0);
+    s
+}
+
+/// Stop scan-out (display-spec section 10, steps 1-2): the channel stopped (`stop_channel`), then, only if it
+/// stopped, the bridge's DPI output and the bridge off. A stuck channel (#689 L1) may hold an AXI burst open into
+/// the bridge: the bridge stays enabled and draining (review-684-dsi M1) and the caller must not reset the
+/// controller under it (`power_off`).
+pub fn stop(hw: &mut impl Hw) -> Stop {
+    let s = stop_channel(hw);
+    if s.stopped() {
         modify(hw, BRG_DPI_MISC_CONFIG, 1, 0);
         hw.write(BRG_DPI_CONFIG_UPDATE, 1);
         modify(hw, BRG_EN, 1, 0);
     }
-    chen
+    s
 }
