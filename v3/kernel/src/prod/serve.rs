@@ -24,6 +24,7 @@ pub(super) fn serve(l: &mut Link) -> ! {
         // After the try_recv loop: once E's doorbell clear runs there, no control-reply wake is lost (review-659-2e).
         super::procmgr::poll(l);
         crate::health::poll();
+        super::display::poll();
         platform::console_pump();
         crate::diag::poll();
         hw::trap::wfi();

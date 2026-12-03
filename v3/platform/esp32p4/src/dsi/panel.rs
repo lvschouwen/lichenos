@@ -46,6 +46,11 @@ pub fn display_on(hw: &mut impl Hw, done_us: u64) -> Result<InitReport, Fail> {
     send(hw, core::iter::once(&DISPLAY_ON), done_us)
 }
 
+/// Display off (0x28), for a teardown while video may still run: `done_us` is the video-mode bound.
+pub fn display_off(hw: &mut impl Hw, done_us: u64) -> Result<InitReport, Fail> {
+    send(hw, core::iter::once(&(0x28, &[][..], 0)), done_us)
+}
+
 fn send<'a>(
     hw: &mut impl Hw,
     cmds: impl Iterator<Item = &'a (u8, &'a [u8], u16)>,

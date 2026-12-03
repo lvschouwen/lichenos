@@ -753,3 +753,28 @@ impl Hw for FreezeOnScan<'_> {
         self.0.gpio_in(p)
     }
 }
+
+// ---- review-684 L9: the watch after bring-up -------------------------------------------------------------------------
+
+#[test]
+fn a_watch_on_a_live_scan_is_ok_and_a_dead_one_tears_down_display_off_first() {
+    let mut f = Fake::new();
+    let saved = (f.regs[&LDO_VO3], f.regs[&LDO_VO3_ANA]);
+    let up = run(&mut f).0.unwrap();
+    assert_eq!(up.saved_ldo, saved);
+    let mut w = watch::Watch::new(up.saved_ldo);
+    let a = watch::sample(&mut f);
+    for _ in 0..1234 {
+        f.now_us(); // time passes between samples
+    }
+    assert_eq!((w.judge(a), w.judge(watch::sample(&mut f))), (watch::Verdict::Ok, watch::Verdict::Ok));
+    f.dma_dead = true;
+    let _ = w.judge(watch::sample(&mut f));
+    assert_eq!(w.judge(watch::sample(&mut f)), watch::Verdict::Dead(watch::Dead::Stalled));
+    let before = f.headers().len();
+    assert!(watch::teardown(&mut f, w.saved_ldo));
+    // display off went out before the unwind, then everything is down with the panel held in reset
+    assert_eq!(f.headers()[before..], [0x0000_2805]);
+    assert_unwound_reset(&f, saved, true);
+    assert_eq!(f.regs[&video::GDMA_CHEN0], 0x100);
+}

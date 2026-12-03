@@ -21,6 +21,7 @@ pub mod regs;
 #[cfg(test)]
 mod tests;
 pub mod video;
+pub mod watch;
 
 use regs::*;
 
@@ -218,6 +219,8 @@ pub struct Up {
     /// The tier-2 reading: running, but possibly off-rate or underrunning (`Scan::healthy`).
     pub scan: video::Scan,
     pub took_us: u64,
+    /// The LDO words before the bring-up, for a later teardown (`watch::teardown`).
+    pub saved_ldo: (u32, u32),
 }
 
 fn modify(hw: &mut impl Hw, addr: usize, clear: u32, set: u32) {
@@ -303,7 +306,7 @@ pub fn up(hw: &mut impl Hw, src: video::Source, ev: &mut dyn FnMut(Event)) -> Re
         Ok((phy, scan))
     });
     match r {
-        Ok((phy, scan)) => Ok(Up { phy, scan, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0) }),
+        Ok((phy, scan)) => Ok(Up { phy, scan, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0), saved_ldo }),
         Err(f) => {
             unwind(hw, f.step, saved_ldo);
             ev(Event::Unwound(f.step));

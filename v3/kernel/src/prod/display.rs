@@ -10,7 +10,7 @@ use crate::global::Global;
 use crate::platform::{self, hw};
 use crate::{kcheck, kprintln};
 use hw::dma::ScanoutBuf;
-use hw::dsi::{video, Event, Hw};
+use hw::dsi::{video, watch, Event, Hw};
 use lichen_kcore::check::Verdict::{Fail, Info, Pass};
 
 /// The board behind `hw::dsi::Hw`: MMIO, the GPIO pads and the kernel's timebase (mtime, measured against SYSTIMER).
@@ -39,6 +39,10 @@ impl Hw for Board {
 
 /// The scan-out source, claimed once at boot; the renderer (stage 5) draws into it. Core 0 only.
 static FB: Global<Option<ScanoutBuf>> = Global::new(None);
+
+/// The running display's watch and its next sample time (review-684 L9); None when the display is off. Core 0 only:
+/// `up` sets it at boot, `poll` from the serve loop.
+static WATCH: Global<Option<(watch::Watch, u64)>> = Global::new(None);
 
 /// A word in the region's slack after the frame (never scanned out): written, written back and read through the
 /// uncached alias, it shows the write-back reaches PSRAM.
@@ -143,6 +147,8 @@ pub fn up() {
         Ok(up) => {
             // Running either way (the display stays up for the owner's eyes); FAIL when the tier-2 reading is not
             // healthy, so the bench sees it in the verdict too.
+            // SAFETY: core 0 at boot, before the serve loop polls it.
+            unsafe { *WATCH.get() = Some((watch::Watch::new(up.saved_ldo), crate::timebase::now_us())) };
             let v = if up.scan.healthy() { Pass } else { Fail };
             let how = if up.scan.healthy() { "healthy" } else { "scan unhealthy, see disp.scan" };
             kcheck!(
@@ -158,6 +164,42 @@ pub fn up() {
         }
     }
     platform::flush();
+}
+
+/// From core 0's serve loop: every `watch::PERIOD_US`, sample the scan-out. A dead one is torn down (display off,
+/// then the full unwind with the panel held in reset) and the display stays off; an underrun is reported once.
+pub fn poll() {
+    // SAFETY: core 0 only (the serve loop), never from a trap; `up` set it before the loop started.
+    let w = unsafe { WATCH.get() };
+    let Some((watch, next)) = w else { return };
+    let now = crate::timebase::now_us();
+    if now < *next {
+        return;
+    }
+    *next = now + watch::PERIOD_US;
+    let s = watch::sample(&mut Board);
+    match watch.judge(s) {
+        watch::Verdict::Ok | watch::Verdict::Underrun { first: false } => {}
+        watch::Verdict::Underrun { first: true } => {
+            kcheck!("disp.health", Info, "underrun latched at sample {} (later ones counted only)", watch.samples)
+        }
+        watch::Verdict::Dead(why) => {
+            let off = watch::teardown(&mut Board, watch.saved_ldo);
+            kcheck!(
+                "disp.health",
+                Fail,
+                "scan-out dead ({why:?}) at sample {}: chen={:#x} dma_st={:#x} status={} fifo={}; display off sent={}",
+                watch.samples,
+                s.chen,
+                s.dma_st,
+                s.status,
+                s.depth,
+                off
+            );
+            kprintln!("kernel: display off (scan-out died), console only");
+            *w = None;
+        }
+    }
 }
 
 /// The C6 boots its own flash image, which lights the backlight (GPIO15, 30 %) as its first action, before any P4
