@@ -43,8 +43,9 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
         stop("APM lockdown did not hold (#622)", 4);
     }
     kprintln!("kernel: APM sealed for U on both cores, no pad on CORE_GPIO");
-    super::display::up(); // #684: core 0 owns the display; a failure leaves the console only
-                          // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
+    // #684: core 0 owns the display; a failure leaves the console only.
+    super::display::up();
+    // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
     platform::flush();
     let mut l = start_core1();
     // #682 K1: the degraded-boot gate, before any app is loaded. A degraded boot keeps core 1 in its mailbox loop

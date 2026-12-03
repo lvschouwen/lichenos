@@ -390,9 +390,9 @@ fn panel_reset(hw: &mut impl Hw) -> Option<bool> {
     Some(!hw.gpio_in(PANEL_RESET_PIN))
 }
 
-/// Undo stage 1 in reverse (display-spec section 10) for a failure at `at`: host to command mode and the PHY and
-/// host powered down, the PHY and DPI clocks off, the LDO words as they were before, the panel reset pin low. The
-/// DSI APB clock stays on so the registers can still be read for diagnosis.
+/// Undo the bring-up in reverse (display-spec section 10) for a failure at `at`: host to command mode and the PHY
+/// and host powered down, the PHY and DPI clocks off, the bridge back in reset and the DSI APB clock off (review-684
+/// L5: nothing reads the DSI registers after this), the LDO words as they were before, the panel reset pin low.
 pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) {
     if at >= Step::PllLock {
         hw.write(MODE_CFG, 1);
@@ -401,6 +401,8 @@ pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) {
     }
     if at >= Step::Clk {
         modify(hw, PERI_CLK_CTRL03, DPICLK_EN | DPHY_CFG_CLK_EN | DPHY_PLL_REFCLK_EN, 0);
+        modify(hw, HP_RST_EN0, 0, RST_EN_DSI_BRG);
+        modify(hw, SOC_CLK_CTRL1, DSI_SYS_CLK_EN, 0);
     }
     if at >= Step::Ldo {
         hw.write(LDO_VO3_ANA, saved_ldo.1);

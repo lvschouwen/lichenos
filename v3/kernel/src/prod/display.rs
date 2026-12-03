@@ -92,18 +92,20 @@ fn read_row(cmd: u8, r: &Result<hw::dsi::dcs::Read, hw::dsi::dcs::ReadFail>) {
             kcheck!(
                 id,
                 v,
-                "{:#04x} -> {:02x?} in {} us st0={:#x} st1={:#x}",
+                "{:#04x} -> {:02x?} in {} us st0={:#x} st1={:#x} stale={} extra={}",
                 cmd,
                 &r.bytes[..r.n],
                 r.us,
                 r.errs.st0,
-                r.errs.st1
+                r.errs.st1,
+                r.stale,
+                r.extra
             )
         }
         Err(f) => kcheck!(
             id,
             Info,
-            "{:#04x} no answer ({}) in {} us status={:#x} st0={:#x} st1={:#x}",
+            "{:#04x} no answer ({}) in {} us status={:#x} st0={:#x} st1={:#x} stale={}",
             cmd,
             if f.fifo {
                 "fifo full"
@@ -115,7 +117,8 @@ fn read_row(cmd: u8, r: &Result<hw::dsi::dcs::Read, hw::dsi::dcs::ReadFail>) {
             f.us,
             f.status,
             f.errs.st0,
-            f.errs.st1
+            f.errs.st1,
+            f.stale
         ),
     }
 }
@@ -206,7 +209,7 @@ fn row(e: &Event) {
             Ok(r) => {
                 let pm = r.bytes[..r.n].first().copied();
                 let v = if pm == Some(hw::dsi::panel::PM_AFTER_INIT) { Pass } else { Info };
-                kcheck!("disp.pm.init", v, "rddpm {:02x?} (want 9c) in {} us", &r.bytes[..r.n], r.us)
+                kcheck!("disp.pm.init", v, "rddpm {:02x?} (want 9c) in {} us stale={}", &r.bytes[..r.n], r.us, r.stale)
             }
             Err(f) => kcheck!("disp.pm.init", Info, "rddpm no answer in {} us lp_rx_timeout={}", f.us, f.lp_rx_timeout),
         },

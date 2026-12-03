@@ -16,6 +16,8 @@ pub const DT_SET_MAX_RETURN: u8 = 0x37;
 pub const MAX_PAYLOAD: usize = 128;
 /// A read returns at most this many bytes here (RDDID: 3).
 pub const MAX_READ: usize = 4;
+/// The most words one drain of the read FIFO takes: far above anything a DCS answer holds, a bound only.
+pub const MAX_DRAIN: usize = 64;
 
 /// Bounds: a FIFO slot 5 ms, a command's completion 20 ms in command mode (a 64-byte LP packet at ~18 MHz escape
 /// clock is under 1 ms), a read with its BTA 50 ms.
@@ -125,6 +127,10 @@ pub struct Read {
     pub n: usize,
     pub us: u64,
     pub errs: Errs,
+    /// Words left in the read FIFO before this read started (a late answer to an earlier one), drained and dropped.
+    pub stale: usize,
+    /// Words of this answer beyond `MAX_READ`, drained and dropped so the next read starts empty.
+    pub extra: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,11 +143,15 @@ pub struct ReadFail {
     pub errs: Errs,
     /// A FIFO stayed full before anything was sent.
     pub fifo: bool,
+    /// As `Read::stale`.
+    pub stale: usize,
 }
 
 /// A DCS read (DT 0x06) of `len` bytes: Set Maximum Return Packet Size first, command mode, BTA on, receive on VC 0;
 /// then wait for the answer in the read FIFO, aborting on the host's LP receive timeout and after `READ_US` in any
 /// case. `bta_en` goes back off afterwards, so the write path stays the one v2 ran (which never read).
+/// The read FIFO is drained before (a late answer to an earlier read is counted as `stale`, never credited to this
+/// command) and to empty after a successful read, as IDF does (an over-long answer is counted as `extra`).
 pub fn read(hw: &mut impl Hw, cmd: u8, len: usize) -> Result<Read, ReadFail> {
     let t0 = hw.now_us().unwrap_or(0);
     let r = read_inner(hw, cmd, len.min(MAX_READ), t0);
@@ -149,8 +159,19 @@ pub fn read(hw: &mut impl Hw, cmd: u8, len: usize) -> Result<Read, ReadFail> {
     r
 }
 
+/// Read and drop up to `MAX_DRAIN` words; how many there were.
+fn drain(hw: &mut impl Hw) -> usize {
+    let mut n = 0;
+    while n < MAX_DRAIN && hw.read(CMD_PKT_STATUS) & GEN_PLD_R_EMPTY == 0 {
+        hw.read(GEN_PLD_DATA);
+        n += 1;
+    }
+    n
+}
+
 fn read_inner(hw: &mut impl Hw, cmd: u8, len: usize, t0: u64) -> Result<Read, ReadFail> {
-    let fifo_fail = |s| ReadFail { status: s, lp_rx_timeout: false, us: 0, errs: Errs::default(), fifo: true };
+    let stale = drain(hw);
+    let fifo_fail = |s| ReadFail { status: s, lp_rx_timeout: false, us: 0, errs: Errs::default(), fifo: true, stale };
     not_full(hw, GEN_CMD_FULL).map_err(|e| fifo_fail(if let DcsFail::Fifo(s) = e { s } else { 0 }))?;
     hw.write(GEN_HDR, header(DT_SET_MAX_RETURN, 0, len as u8));
     hw.write(MODE_CFG, 1);
@@ -169,18 +190,19 @@ fn read_inner(hw: &mut impl Hw, cmd: u8, len: usize, t0: u64) -> Result<Read, Re
     let us = hw.now_us().unwrap_or(t0).saturating_sub(t0);
     let lp_rx_timeout = e.st1 & TO_LP_RX != 0;
     if r.is_err() || lp_rx_timeout || status & GEN_PLD_R_EMPTY != 0 {
-        return Err(ReadFail { status, lp_rx_timeout, us, errs: e, fifo: false });
+        return Err(ReadFail { status, lp_rx_timeout, us, errs: e, fifo: false, stale });
     }
     let mut words = [0u32; MAX_READ / 4 + 1];
     let mut k = 0;
     let mut s = status;
-    // Drain what arrived; bounded by the buffer, the rest of an over-long answer stays in the FIFO.
+    // Keep what fits, then drain the rest of an over-long answer so the next read starts empty.
     while s & GEN_PLD_R_EMPTY == 0 && k < words.len() {
         words[k] = hw.read(GEN_PLD_DATA);
         k += 1;
         s = hw.read(CMD_PKT_STATUS);
     }
+    let extra = drain(hw);
     let mut bytes = [0u8; MAX_READ];
     let n = unpack(&words[..k], len, &mut bytes);
-    Ok(Read { bytes, n, us, errs: e })
+    Ok(Read { bytes, n, us, errs: e, stale, extra })
 }

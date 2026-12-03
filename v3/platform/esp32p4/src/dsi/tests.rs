@@ -27,6 +27,9 @@ struct Fake {
     stop_after: Option<u64>,
     answers: HashMap<u8, Vec<u8>>,
     rx: VecDeque<u32>,
+    /// Commands whose answer arrives late: after the read gave up (when `bta_en` goes back off).
+    late: Vec<u8>,
+    late_rx: Vec<u32>,
     lp_rx_pending: bool,
     bta_silent: bool,
     cmd_stuck: bool,
@@ -59,6 +62,8 @@ impl Fake {
                 .into_iter()
                 .collect(),
             rx: VecDeque::new(),
+            late: Vec::new(),
+            late_rx: Vec::new(),
             lp_rx_pending: false,
             bta_silent: false,
             cmd_stuck: false,
@@ -93,12 +98,21 @@ impl Hw for Fake {
         self.times.push(self.now);
         self.regs.insert(addr, v);
         if addr == GEN_HDR && v & 0x3F == dcs::DT_DCS_READ_0 as u32 {
-            match self.answers.get(&((v >> 8) as u8)) {
-                Some(b) => {
-                    b.chunks(4).for_each(|c| self.rx.push_back(c.iter().rev().fold(0, |w, x| w << 8 | *x as u32)))
-                }
-                None => self.lp_rx_pending = !self.bta_silent,
+            let cmd = (v >> 8) as u8;
+            let words: Vec<u32> = match self.answers.get(&cmd) {
+                Some(b) => b.chunks(4).map(|c| c.iter().rev().fold(0, |w, x| w << 8 | *x as u32)).collect(),
+                None => Vec::new(),
+            };
+            if words.is_empty() || self.late.contains(&cmd) {
+                self.late_rx = words; // a late answer arrives once the read gave up
+                self.lp_rx_pending = !self.bta_silent;
+            } else {
+                self.rx.extend(words);
             }
+        }
+        if addr == PCKHDL_CFG && v & BTA_EN == 0 {
+            let late = core::mem::take(&mut self.late_rx);
+            self.rx.extend(late);
         }
         if addr == PHY_TST_CTRL1 && v == 0x81 {
             self.phy_on_at = Some(self.now); // the last PLL write: the PLL starts locking
@@ -177,6 +191,11 @@ fn assert_unwound(f: &Fake, saved: (u32, u32)) {
     assert_eq!(f.regs[&LDO_VO3], saved.0);
     assert_eq!(f.regs[&LDO_VO3_ANA], saved.1);
     assert_eq!(f.regs.get(&PERI_CLK_CTRL03).unwrap_or(&0) & (DPICLK_EN | DPHY_CFG_CLK_EN | DPHY_PLL_REFCLK_EN), 0);
+    // past the clock step: the bridge back in reset, the DSI APB clock off (review-684 L5)
+    if f.wrote(SOC_CLK_CTRL1).iter().any(|v| v & DSI_SYS_CLK_EN != 0) {
+        assert_eq!(f.regs[&SOC_CLK_CTRL1] & DSI_SYS_CLK_EN, 0);
+        assert_ne!(f.regs[&HP_RST_EN0] & RST_EN_DSI_BRG, 0);
+    }
     assert_eq!(f.gpio.last(), Some(&(17, false)));
 }
 
@@ -334,8 +353,9 @@ fn reads_then_writes_then_readbacks() {
     assert_eq!((id.n, &id.bytes[..3]), (3, &[0x38, 0x21, 0x1F][..]));
     assert!(reads[1].1.unwrap_err().lp_rx_timeout); // RDID1 has no answer in the fake: the LP receive timeout
     assert!(reads[1].1.unwrap_err().us < dcs::READ_US);
-    assert_eq!((reads[5].0, reads[5].1.unwrap().bytes[0]), (0x0C, 0x55)); // COLMOD took
-                                                                          // bta_en goes back off after every read; the writes run without it, as v2's
+    // COLMOD took
+    assert_eq!((reads[5].0, reads[5].1.unwrap().bytes[0]), (0x0C, 0x55));
+    // bta_en goes back off after every read; the writes run without it, as v2's
     assert_eq!(f.regs[&PCKHDL_CFG] & BTA_EN, 0);
     assert_eq!(f.regs[&GEN_VCID] & 3, 0);
     assert_eq!(f.regs[&MODE_CFG], 1);
@@ -451,4 +471,39 @@ fn an_init_command_that_never_drains_names_its_index_and_unwinds() {
     assert_eq!(evs.last(), Some(&Event::Unwound(Step::Init)));
     assert_unwound(&f, saved);
     assert!(!f.headers().contains(&0x0000_1105)); // never got to sleep out
+}
+
+// ---- review-684 M2: the read FIFO -------------------------------------------------------------------------------------
+
+fn reads_of(evs: &[Event]) -> Vec<(u8, Result<dcs::Read, dcs::ReadFail>)> {
+    evs.iter().filter_map(|e| if let Event::Read(c, r) = e { Some((*c, *r)) } else { None }).collect()
+}
+
+#[test]
+fn a_late_answer_is_never_credited_to_the_next_read() {
+    let mut f = Fake::new();
+    f.answers.insert(0xDA, vec![0xAA]);
+    f.answers.insert(0xDB, vec![0xBB]);
+    f.late.push(0xDA); // RDID1's answer comes after its read gave up
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let reads = reads_of(&evs);
+    assert_eq!(reads[1].0, 0xDA);
+    assert!(reads[1].1.is_err());
+    let db = reads[2].1.unwrap();
+    assert_eq!((reads[2].0, db.bytes[0], db.stale), (0xDB, 0xBB, 1));
+}
+
+#[test]
+fn an_over_long_answer_is_drained_and_not_credited_to_the_next_read() {
+    let mut f = Fake::new();
+    f.answers.insert(0x04, vec![0x38, 0x21, 0x1F, 0x00, 1, 2, 3, 4, 5, 6, 7, 8]); // three words for a 3-byte read
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let reads = reads_of(&evs);
+    let id = reads[0].1.unwrap();
+    assert_eq!((id.n, id.extra), (3, 1));
+    // RDID1 has no answer: it must time out, not return the leftover word
+    let da = reads[1].1.unwrap_err();
+    assert_eq!((da.stale, da.lp_rx_timeout), (0, true));
 }
