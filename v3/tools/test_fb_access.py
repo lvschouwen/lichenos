@@ -24,9 +24,12 @@ VIEW_CALLS = {
 }
 
 # The framebuffer's address constants, and its address as a literal.
-CONST = re.compile(r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB)\b|0x4841_?0000", re.S)
+# Also what rebuilds it (review-684-s6b L4): kcore's KERNEL_PSRAM base plus FB_PAGE, and its offset 0x41_0000.
+CONST = re.compile(r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB|KERNEL_PSRAM|FB_PAGE)\b|0x4841_?0000|0x41_?0000\b", re.S)
 CONST_FILES = {
-    "kcore/src/palloc.rs",  # defines DISPLAY_FB
+    "kcore/src/palloc.rs",  # defines DISPLAY_FB, KERNEL_PSRAM and FB_PAGE
+    "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM
+    "platform/esp32p4/src/flash.rs",  # 0x41_0000 there is a flash offset (sysdata), not the framebuffer
     "kcore/src/palloc/tests.rs",  # allocator tests keep off it
     "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB and DISPLAY_FB_CACHED
     "platform/esp32p4/src/dma.rs",  # the map's host tests
@@ -100,6 +103,18 @@ class SelfTest(unittest.TestCase):
             "let p = 0x48410000usize as *mut u16;",
         ]:
             self.assertEqual(const_files([("kernel/src/prod/status.rs", src)]), {"kernel/src/prod/status.rs"}, src)
+
+    def test_the_pieces_it_can_be_rebuilt_from_are_found(self):
+        for src in [
+            "let p = (CACHED_BASE + palloc::KERNEL_PSRAM.0 + palloc::FB_PAGE) as *mut u16;",
+            "let a = CACHED_BASE + lichen_kcore::palloc::KERNEL_PSRAM.0;",
+            "let off = palloc::FB_PAGE;",
+            "let p = (CACHED_BASE + 0x41_0000) as *mut u16;",
+            "let p = (CACHED_BASE + 0x410000) as *mut u16;",
+        ]:
+            self.assertEqual(const_files([("kernel/src/prod/status.rs", src)]), {"kernel/src/prod/status.rs"}, src)
+        # A longer literal that only starts the same is not the offset.
+        self.assertEqual(const_files([("kernel/src/x.rs", "let a = 0x41_0000_0000u64;")]), set())
 
     def test_comments_do_not_count(self):
         files = [("kernel/src/prod/status.rs", "// DISPLAY_FB_CACHED and fb.draw_parts()\n/* 0x4841_0000 */")]

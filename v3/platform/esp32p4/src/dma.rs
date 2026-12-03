@@ -215,6 +215,9 @@ fn claim_from(flag: &core::sync::atomic::AtomicBool, hart: usize) -> Option<Disp
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FbAddr(u32);
 impl FbAddr {
+    pub(crate) const fn new(a: u32) -> FbAddr {
+        FbAddr(a)
+    }
     pub(crate) const fn get(self) -> u32 {
         self.0
     }

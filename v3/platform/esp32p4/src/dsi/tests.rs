@@ -683,7 +683,7 @@ fn scan_out_programs_reload_mode_from_the_framebuffer() {
     let (r, evs) = run(&mut f);
     r.unwrap();
     let Some(Event::Video(v)) = evs.iter().find(|e| matches!(e, Event::Video(_))) else { panic!() };
-    assert_eq!((v.sar, v.dar, v.block_ts), (0x4841_0000, 0x5010_5000, 129_599));
+    assert_eq!((v.sar.get(), v.dar, v.block_ts), (0x4841_0000, 0x5010_5000, 129_599));
     assert_eq!(v.ctl, (0x001E_1B41, 0x0410_8840)); // ioc_blktfr: the frame counter
     assert_eq!((v.cfg.0 & 0xF, v.cfg.1), (0x5, 0x0A02_0001));
     assert_eq!((v.chen, v.mode_cfg, v.dpi_misc), (0x1, 0, 0x2FC1)); // the enable bits, as the bench read
@@ -792,7 +792,7 @@ fn the_sar_readback_is_checked_against_the_claimed_address() {
     let (r, evs) = run(&mut f);
     r.unwrap();
     let Some(Event::Video(v)) = evs.iter().find(|e| matches!(e, Event::Video(_))) else { panic!() };
-    assert!(v.sar_ok && v.sar == SRC.addr());
+    assert!(v.sar_ok && v.sar.get() == SRC.addr());
     assert_eq!(SRC.items() * 8, crate::dma::FRAME_BYTES);
 }
 

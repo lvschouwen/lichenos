@@ -142,7 +142,8 @@ pub const RESET_US: u64 = 1_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoReport {
     /// SAR read back, and whether it is the claimed framebuffer's address (the kernel FAILs disp.dma otherwise).
-    pub sar: u32,
+    /// SAR as read back, opaque (review-684-s6b L4: the framebuffer's address leaves the platform only as `FbAddr`).
+    pub sar: crate::dma::FbAddr,
     pub sar_ok: bool,
     pub dar: u32,
     pub block_ts: u32,
@@ -177,7 +178,9 @@ impl From<&crate::dma::ScanoutBuf> for Source {
     }
 }
 impl Source {
-    pub const fn addr(&self) -> u32 {
+    /// The address, for the platform's host tests only (review-684-s6b L4).
+    #[cfg(test)]
+    pub(crate) const fn addr(&self) -> u32 {
         self.addr
     }
     pub const fn items(&self) -> u32 {
@@ -264,7 +267,7 @@ pub fn start(hw: &mut impl Hw, src: Source) -> Result<VideoReport, VideoFail> {
     // 2026-12-03: SAR read 0x48410200 a moment after the enable).
     let sar = hw.read(CH0_SAR0);
     let mut r = VideoReport {
-        sar,
+        sar: crate::dma::FbAddr::new(sar),
         sar_ok: sar == src.addr,
         dar: hw.read(CH0_DAR0),
         block_ts: hw.read(CH0_BLOCK_TS0),
