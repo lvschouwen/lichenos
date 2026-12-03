@@ -16,7 +16,8 @@
 //! Split by role (#659 phase 2), so the phase 2 slices each own one file:
 //! - `boot`: kmain's prod path on core 0, from the banner to `kernel ready` (PMA, clock, PSRAM, APM, core 1 up);
 //! - `serve`: core 0 for good, the services core 1 forwards to it and the end lines;
-//! - `procmgr`: the apps, their load into core 1's table and core 1's supervisor (`ProdSup`).
+//! - `procmgr`: the apps, their load into core 1's table and core 1's supervisor (`ProdSup`);
+//! - `display`: the panel (#684 stages 1-5); `status`: the status screen on it (stage 6).
 use crate::kprintln;
 use crate::platform::{self, hw};
 
@@ -24,9 +25,11 @@ mod boot;
 mod display;
 mod procmgr;
 mod serve;
+mod status;
 
 pub use boot::run;
 pub use procmgr::{core1_run, ProdSup};
+pub use status::note_boot;
 
 /// The banner's build id (v3/build.sh: the git sha, "-dirty" for an unclean tree).
 pub const BUILD_ID: &str = env!("LICHEN_BUILD_ID");

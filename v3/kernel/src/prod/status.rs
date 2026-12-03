@@ -1,0 +1,170 @@
+//! The status screen (#684 stage 6), a core-0 service in `serve`'s loop. Layout and formatting are lichen-gfx's
+//! (host-tested); this file gathers what the kernel already knows and decides when to draw.
+//!
+//! - `SHOW_AFTER_MS` after `kernel ready` the bring-up pattern gives way to the full screen (one full redraw and
+//!   write-back; that frame may tear once).
+//! - From then on, on whole seconds, the fields are formatted again and only the cells whose text changed are
+//!   redrawn, one cell per serve round (lichen-gfx `Refresh`). Single buffer, no scan-position wait (the DW-GDMA's
+//!   block progress does not move in reload mode): a cell may tear for one frame. It is padded, never cleared, so a
+//!   torn cell shows old and new text, never a blank.
+//! - Every draw goes through `dma::frame_mut` (#689 audit L3), whose commit writes back exactly the rows drawn.
+//! - Only while the display runs (`display::live`): a teardown stops it, and nothing here touches DSI or DW-GDMA
+//!   registers after that. A failed write-back stops the screen (logged once); the display itself stays as it is.
+use crate::global::Global;
+use crate::kprintln;
+use crate::platform::hw;
+use lichen_gfx::{Boot, Crash, Field, Refresh, Status, FIELDS};
+
+/// The bring-up pattern stays this long after `kernel ready` (the owner sees stage 5 first).
+const SHOW_AFTER_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Before `init`, or waiting for `SHOW_AFTER_MS`.
+    Wait,
+    Live,
+    /// A write-back failed: the screen is not updated any more.
+    Off,
+}
+
+struct State {
+    phase: Phase,
+    boot: Boot,
+    cpu_mhz: Option<u32>,
+    psram_bytes: Option<u32>,
+    started: u32,
+    crash: Option<lichen_kcore::crash::Record>,
+    /// `kernel ready` plus `SHOW_AFTER_MS`, in ms of uptime; 0 before `init`.
+    show_ms: u64,
+    /// When to format and which cell to draw (lichen-gfx, host-tested).
+    refresh: Refresh,
+}
+
+static STATE: Global<State> = Global::new(State {
+    phase: Phase::Wait,
+    boot: Boot::LoadRam,
+    cpu_mhz: None,
+    psram_bytes: None,
+    started: 0,
+    crash: None,
+    show_ms: 0,
+    refresh: Refresh::new(),
+});
+
+/// The text on the glass per cell: a static of its own, all zero, so it stays in .bss (State's enums are not).
+static SHOWN: Global<[Field; FIELDS]> = Global::new([Field::EMPTY; FIELDS]);
+
+fn shown() -> &'static mut [Field; FIELDS] {
+    // SAFETY: as `state`.
+    unsafe { SHOWN.get() }
+}
+
+fn state() -> &'static mut State {
+    // SAFETY: core 0's thread context only (kmain's prod path, then `serve`), never from a trap; no caller keeps the
+    // reference across a call into this file.
+    unsafe { STATE.get() }
+}
+
+fn now_ms() -> u64 {
+    crate::timebase::now_us() / 1000
+}
+
+/// kmain, before the BootInfo is consumed: how the stage handed over.
+pub fn note_boot(info: &Option<Result<boot_core::bootinfo::BootInfo, boot_core::bootinfo::BootInfoError>>) {
+    use boot_core::bootinfo::{FLAG_SAFE, FLAG_TRIAL};
+    state().boot = match info {
+        None => Boot::LoadRam,
+        Some(Err(_)) => Boot::Invalid,
+        Some(Ok(i)) => Boot::Stage { slot: i.slot, safe: i.flags & FLAG_SAFE != 0, trial: i.flags & FLAG_TRIAL != 0 },
+    };
+}
+
+/// Boot, at `kernel ready`: what was measured on the way. The crash store is read now, before a stable run clears it.
+pub(super) fn init(cpu_mhz: Option<u32>, psram_bytes: Option<usize>, started: usize) {
+    let s = state();
+    s.cpu_mhz = cpu_mhz;
+    s.psram_bytes = psram_bytes.map(|b| b as u32);
+    s.started = started as u32;
+    s.crash = lichen_kcore::crash::Record::decode(hw::rwdt::crash_store_read());
+    s.show_ms = now_ms() + SHOW_AFTER_MS;
+}
+
+fn status(s: &State) -> Status<'static> {
+    use lichen_kcore::crash::Kind;
+    let m = crate::reaper::mem();
+    Status {
+        build: super::BUILD_ID,
+        boot: s.boot,
+        cpu_mhz: s.cpu_mhz,
+        psram_bytes: s.psram_bytes,
+        app_mem: s.psram_bytes.map(|_| (m.blocks as u32, m.bytes as u32)),
+        apps: Some((crate::reaper::running() as u32, s.started)),
+        fps_x100: super::display::boot_fps_x100(),
+        // No runtime frame counter on the trunk (no IRQ; the progress register is bench-owed).
+        frames: None,
+        crash: s.crash.map(|r| Crash {
+            kind: match r.kind {
+                Kind::Stop => "stop",
+                Kind::Panic => "panic",
+                Kind::Hang => "hang",
+            },
+            core: r.core,
+            code: r.code,
+            epc: r.epc,
+            count: r.count,
+        }),
+        uptime_ms: now_ms(),
+    }
+}
+
+/// From `serve`, every round.
+pub(super) fn poll() {
+    let s = state();
+    if s.phase == Phase::Off {
+        return;
+    }
+    let Some(fb) = super::display::live() else { return };
+    let now = now_ms();
+    if s.phase == Phase::Wait {
+        if s.show_ms != 0 && now >= s.show_ms {
+            full(s, fb, now);
+        }
+        return;
+    }
+    if s.refresh.due(now) {
+        let f = lichen_gfx::fields(&status(s));
+        s.refresh.changed(shown(), &f);
+        *shown() = f;
+    }
+    if let Some(i) = s.refresh.next_cell() {
+        cell(s, fb, i);
+    }
+}
+
+fn full(s: &mut State, fb: &mut hw::dma::ScanoutBuf, now: u64) {
+    let t0 = crate::timebase::now_us();
+    let st = status(s);
+    let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
+    lichen_gfx::render_screen(&mut f, &st);
+    if !f.commit() {
+        return off(s, "write-back failed");
+    }
+    *shown() = lichen_gfx::fields(&st);
+    s.phase = Phase::Live;
+    let _ = s.refresh.due(now);
+    kprintln!("kernel: status screen up, drawn and written back in {} us", crate::timebase::now_us() - t0);
+}
+
+/// Draw cell `i`; the guard writes its rows back.
+fn cell(s: &mut State, fb: &mut hw::dma::ScanoutBuf, i: usize) {
+    let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
+    lichen_gfx::render_field(&mut f, i, &shown()[i]);
+    if !f.commit() {
+        off(s, "write-back failed");
+    }
+}
+
+fn off(s: &mut State, why: &str) {
+    s.phase = Phase::Off;
+    kprintln!("kernel: status screen stopped ({why}); the display keeps its last frame");
+}

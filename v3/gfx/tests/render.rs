@@ -31,16 +31,18 @@ fn assert_canaries(b: &[u16], stride: usize) {
     }
 }
 
-fn info(uptime_ms: u64, frames: u32) -> StatusInfo<'static> {
-    StatusInfo {
-        build_id: "fw-abc1234",
-        kernel_state: "running",
-        cpu_mhz: 360,
-        psram_mhz: 200,
-        psram_bytes: 32 << 20,
+fn status(uptime_ms: u64) -> Status<'static> {
+    Status {
+        build: "fw-abc1234",
+        boot: Boot::Stage { slot: 1, safe: false, trial: true },
+        cpu_mhz: Some(360),
+        psram_bytes: Some(32 << 20),
+        app_mem: Some((18, 576 << 10)),
+        apps: Some((8, 9)),
+        fps_x100: Some(6245),
+        frames: None,
+        crash: None,
         uptime_ms,
-        processes: 3,
-        frames,
     }
 }
 
@@ -118,7 +120,7 @@ fn no_write_outside_the_panel_with_odd_strides() {
         let mut f = Frame::new(&mut b, stride).unwrap();
         render_bars(&mut f);
         render_orientation(&mut f);
-        render_status(&mut f, &info(1, 2));
+        render_screen(&mut f, &status(1));
         assert_canaries(&b, stride);
     }
 }
@@ -130,7 +132,7 @@ fn short_buffers_clip_without_panic() {
         let mut f = Frame::new(&mut b, 720).unwrap();
         render_bars(&mut f);
         render_orientation(&mut f);
-        render_status(&mut f, &info(u64::MAX, u32::MAX));
+        render_screen(&mut f, &status(u64::MAX));
     }
 }
 
@@ -143,54 +145,6 @@ fn a_stride_below_the_width_is_refused() {
     }
     assert!(Frame::new(&mut b, 720).is_some());
     assert!(Frame::new(&mut b, 721).is_some());
-}
-
-#[test]
-fn status_text_renders_inside_bounds_and_long_strings_are_cut() {
-    let mut b = canary_buf(720, 0);
-    let long = "x".repeat(500);
-    let i = StatusInfo { build_id: &long, kernel_state: "caf\u{e9}\n", ..info(0, 0) };
-    render_status(&mut Frame::new(&mut b, 720).unwrap(), &i);
-    let bg = at(&b, 720, 5, 5);
-    // The title is drawn: lit pixels in its band, none beyond the 30 px right margin of the value column.
-    assert!((70..170).any(|y| (60..660).any(|x| at(&b, 720, x, y) != bg)));
-    for y in 280..640 {
-        for x in 690..720 {
-            assert_eq!(at(&b, 720, x, y), bg, "value overflowed the margin at {x},{y}");
-        }
-    }
-    dump("status", &b, 720);
-}
-
-#[test]
-fn partial_redraw_touches_only_its_rect() {
-    let mut a = canary_buf(720, 0);
-    render_status(&mut Frame::new(&mut a, 720).unwrap(), &info(1_000, 7));
-    let mut b = a.clone();
-    let r = render_uptime(&mut Frame::new(&mut b, 720).unwrap(), 99_900);
-    let (x0, y0) = (r.top_left.x as usize, r.top_left.y as usize);
-    let (x1, y1) = (x0 + r.size.width as usize, y0 + r.size.height as usize);
-    let mut changed = 0;
-    for y in 0..720 {
-        for x in 0..720 {
-            if at(&a, 720, x, y) != at(&b, 720, x, y) {
-                changed += 1;
-                assert!((x0..x1).contains(&x) && (y0..y1).contains(&y), "pixel {x},{y} outside {r:?}");
-            }
-        }
-    }
-    assert!(changed > 0);
-    // The result equals a full redraw at the new value.
-    let mut c = canary_buf(720, 0);
-    render_status(&mut Frame::new(&mut c, 720).unwrap(), &info(99_900, 7));
-    assert_eq!(b, c);
-    // Same for the frame counter.
-    let mut d = b.clone();
-    let r = render_frames(&mut Frame::new(&mut d, 720).unwrap(), 8);
-    let mut e = canary_buf(720, 0);
-    render_status(&mut Frame::new(&mut e, 720).unwrap(), &info(99_900, 8));
-    assert_eq!(d, e);
-    assert_ne!(r, render_uptime(&mut Frame::new(&mut d, 720).unwrap(), 99_900));
 }
 
 #[test]

@@ -167,6 +167,7 @@ extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {
         // prod kernel that hangs later has already used its attempt. GOOD is #659 phase 2's: it calls
         // bootstate::confirm_good() once services have been stable for 10 s.
         let handoff = bootstate::handoff(&info);
+        prod::note_boot(&info);
         let writes = bootstate::at_boot(info);
         prod::run(hart, boot_info, writes, handoff)
     }

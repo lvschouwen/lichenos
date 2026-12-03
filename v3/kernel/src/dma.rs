@@ -72,3 +72,24 @@ pub fn fb_writeback(fb: &ScanoutBuf, off: u32, len: u32) -> Result<(), DisplaySy
     // there too, never concurrently.
     unsafe { hw::psram::map::display_writeback(fb, off, len) }
 }
+
+/// The write-back behind a `FrameMut`: the framebuffer's `fb_writeback`.
+pub struct FbWriteBack<'a>(&'a ScanoutBuf);
+impl lichen_gfx::WriteBack for FbWriteBack<'_> {
+    fn write_back(&mut self, off: u32, len: u32) -> bool {
+        fb_writeback(self.0, off, len).is_ok()
+    }
+}
+
+/// The only way to draw into the framebuffer while it is scanned out (#689 audit L3): a `Frame` over its one frame
+/// that writes back exactly the rows drawn into, on commit or drop (lichen-gfx `FrameMut`, host-tested). The `&mut`
+/// makes it one at a time. None only if lichen-gfx refused the geometry.
+#[allow(dead_code)] // the status screen (prod, #684 stage 6) is its caller
+pub fn frame_mut(fb: &mut ScanoutBuf) -> Option<lichen_gfx::FrameMut<'_, FbWriteBack<'_>>> {
+    // SAFETY: the ScanoutBuf is the kernel's framebuffer region, claimed once on core 0 and mapped through the cached
+    // alias; no app view reaches it and the DMA only reads it. The `&mut` borrow is the only way in, so this slice is
+    // the only reference to the frame's pixels for its lifetime.
+    let px = unsafe { core::slice::from_raw_parts_mut(fb.addr() as *mut u16, fb.len() as usize / 2) };
+    let frame = lichen_gfx::Frame::new(px, lichen_gfx::WIDTH as usize)?;
+    Some(lichen_gfx::FrameMut::new(frame, FbWriteBack(fb)))
+}

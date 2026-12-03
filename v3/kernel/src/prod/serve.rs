@@ -25,6 +25,7 @@ pub(super) fn serve(l: &mut Link) -> ! {
         super::procmgr::poll(l);
         crate::health::poll();
         super::display::poll();
+        super::status::poll();
         platform::console_pump();
         crate::diag::poll();
         hw::trap::wfi();

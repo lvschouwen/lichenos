@@ -26,7 +26,7 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     let pma0 = pma();
     // Core 0's PMP: discovery and granularity before any view is planned (the apps' views are planned here).
     crate::pmp::report();
-    clock();
+    let cpu_mhz = clock();
     let psram = match crate::psram::up() {
         Ok(i) => {
             kprintln!("kernel: PSRAM up at 120 MHz, mapped, {} MB", i.size_bytes >> 20);
@@ -70,6 +70,7 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
             0
         }
     };
+    super::status::init(cpu_mhz, psram, n);
     kprintln!("kernel ready: {n} apps on core 1, core 0 serves");
     crate::health::ready();
     platform::flush();
@@ -101,8 +102,8 @@ fn pma() -> bool {
 }
 
 /// The mtime rate, then the CPU to 360 MHz through `timebase::switch`. Fails closed: with the rate unknown or the CPU
-/// not at its clock, PSRAM must not come up at 120 MHz and no tick can be trusted.
-fn clock() {
+/// not at its clock, PSRAM must not come up at 120 MHz and no tick can be trusted. Returns the measured CPU MHz.
+fn clock() -> Option<u32> {
     let m = crate::timebase::boot();
     let Some(hz) = m.hz else { stop("mtime rate not measured", 4) };
     kprintln!("kernel: mtime {hz} Hz at boot ({} ticks over {} SYSTIMER ticks)", m.mtime_ticks, m.systimer_ticks);
@@ -127,6 +128,7 @@ fn clock() {
         sw.new.gen,
         sw.sys_ticks / 16
     );
+    mhz
 }
 
 /// Start core 1 and wait for its UP (core 0 prints nothing meanwhile: core 1 owns the console until then).

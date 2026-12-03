@@ -236,6 +236,12 @@ pub fn settled() -> bool {
     book().settled()
 }
 
+/// Places whose process runs (started and not ended): the status screen's app count (#684 stage 6).
+#[cfg_attr(feature = "check", allow(dead_code))]
+pub fn running() -> usize {
+    book().count(Phase::Running)
+}
+
 /// The PSRAM app memory counters.
 pub fn mem() -> life::Mem {
     psram::mem()

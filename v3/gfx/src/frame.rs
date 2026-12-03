@@ -14,12 +14,29 @@ pub const HEIGHT: u32 = 720;
 pub struct Frame<'a> {
     pix: &'a mut [u16],
     stride: usize,
+    /// Rows `[first, end)` written since the last `take_dirty` (#689 L3: what the write-back must cover).
+    dirty: Option<(u32, u32)>,
 }
 
 impl<'a> Frame<'a> {
     /// None for a stride below `WIDTH` (rows would overlap, review-684-gfx L1). A short `pix` is fine: drawing clips.
     pub fn new(pix: &'a mut [u16], stride: usize) -> Option<Self> {
-        (stride >= WIDTH as usize).then_some(Frame { pix, stride })
+        (stride >= WIDTH as usize).then_some(Frame { pix, stride, dirty: None })
+    }
+
+    /// The rows written since the last call, `[first, end)`, and forget them.
+    pub fn take_dirty(&mut self) -> Option<(u32, u32)> {
+        self.dirty.take()
+    }
+
+    /// Bytes per row.
+    pub fn stride_bytes(&self) -> usize {
+        self.stride * 2
+    }
+
+    /// Bytes of pixels behind the frame.
+    pub fn len_bytes(&self) -> usize {
+        self.pix.len() * 2
     }
 
     fn put_row(&mut self, y: usize, x0: usize, x1: usize, raw: u16) {
@@ -29,6 +46,8 @@ impl<'a> Frame<'a> {
         let end = end.min(self.pix.len());
         if start < end {
             self.pix[start..end].fill(raw);
+            let y = y as u32;
+            self.dirty = Some(self.dirty.map_or((y, y + 1), |(a, b)| (a.min(y), b.max(y + 1))));
         }
     }
 }

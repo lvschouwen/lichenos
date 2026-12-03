@@ -45,6 +45,21 @@ static FB: Global<Option<ScanoutBuf>> = Global::new(None);
 /// `up` sets it at boot, `poll` from the serve loop.
 static WATCH: Global<Option<(watch::Watch, u64)>> = Global::new(None);
 
+/// The bring-up scan's rate (`Scan::fps_x100`), for the status screen (stage 6). Core 0 only.
+static BOOT_FPS: Global<Option<u32>> = Global::new(None);
+
+/// The framebuffer while scan-out runs (None before `up` and after a teardown): the status screen's (stage 6) only
+/// way in, so it never draws into or reads registers of a display that is off. Core 0's serve loop only.
+pub(super) fn live() -> Option<&'static mut ScanoutBuf> {
+    // SAFETY: core 0's thread context only, as `poll`; neither static is written outside `up` and `poll`.
+    unsafe { WATCH.get().as_ref().and(FB.get().as_mut()) }
+}
+
+pub(super) fn boot_fps_x100() -> Option<u32> {
+    // SAFETY: as `live`.
+    unsafe { *BOOT_FPS.get() }
+}
+
 /// A word in the region's slack after the frame (never scanned out): written, written back and read through the
 /// uncached alias, it shows the write-back reaches PSRAM.
 const FB_MARK: u32 = 0x4C49_4348;
@@ -151,6 +166,9 @@ pub fn up() {
             // healthy, so the bench sees it in the verdict too.
             // SAFETY: core 0 at boot, before the serve loop polls it.
             unsafe { *WATCH.get() = Some((watch::Watch::new(up.saved_ldo), crate::timebase::now_us())) };
+            // SAFETY: as WATCH.
+            // No frame counted (BLOCK_TFR_DONE or a progress drop): no rate to show.
+            unsafe { *BOOT_FPS.get() = (up.scan.counted() > 0).then_some(up.scan.fps_x100() as u32) };
             let v = if up.scan.healthy() { Pass } else { Fail };
             let how = if up.scan.healthy() { "healthy" } else { "scan unhealthy, see disp.scan" };
             kcheck!(
