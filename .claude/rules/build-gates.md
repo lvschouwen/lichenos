@@ -15,4 +15,3 @@ paths:
 ## Review gate (#679, #686)
 - `tools/gate/prepush.sh` runs `tools/gate/review_check.py` before any gate: every code commit in the pushed range (anything the classifier does not call docs; merges by `--remerge-diff`, octopus merges refused) needs an issue in its subject and must be covered by an ok review record in the orchestration state dir (`orchestration/records.md`: the `also:` line, `verified:`/`deferred:#N`, `review.py extend|normalize|also`). A record covers only commits of its own issue and of the issues its reviewer lists with `also:`. Owner override: `LICHEN_REVIEW_OVERRIDE=<reason>`, logged. The gate files (`prepush.sh` itself, `review_check.py`, `select.py`, `orchrec.py`) come from the base commit, so a push cannot rewrite the rules it is judged by.
 - Tests: `gate_review_test`, `gate_dirty_test` and `orchestration/tools/test_records.py`, run by `v3/check.sh`.
-
