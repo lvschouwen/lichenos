@@ -173,7 +173,7 @@ pub struct Source {
 }
 impl From<&crate::dma::ScanoutBuf> for Source {
     fn from(fb: &crate::dma::ScanoutBuf) -> Source {
-        Source { addr: fb.addr(), items: fb.len() / 8 }
+        Source { addr: fb.addr().get(), items: fb.len() / 8 }
     }
 }
 impl Source {

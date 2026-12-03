@@ -182,6 +182,54 @@ fn claim_from(flag: &core::sync::atomic::AtomicBool, hart: usize) -> Option<Disp
     (hart == 0 && !flag.swap(true, AcqRel)).then_some(DisplayFb { _p: () })
 }
 
+/// The framebuffer's address, opaque (review-684-s6b L3). It prints (`{:#010x}`) and compares, but outside this crate
+/// it never becomes an integer or a pointer, so the framebuffer's pixels are reached only through `ScanoutBuf`'s
+/// `unsafe` views (`region_words`, `draw_parts`), and the kernel's callers of those are pinned (v3/tools/test_fb_access.py).
+///
+/// ```
+/// fn show(fb: &lichen_platform_esp32p4::dma::ScanoutBuf) -> lichen_platform_esp32p4::dma::FbAddr {
+///     fb.addr()
+/// }
+/// ```
+/// ```compile_fail
+/// fn ptr(fb: &lichen_platform_esp32p4::dma::ScanoutBuf) -> *mut u16 {
+///     fb.addr() as *mut u16
+/// }
+/// ```
+/// ```compile_fail
+/// fn int(fb: &lichen_platform_esp32p4::dma::ScanoutBuf) -> usize {
+///     fb.addr() as usize
+/// }
+/// ```
+/// ```compile_fail
+/// fn split(fb: &lichen_platform_esp32p4::dma::ScanoutBuf) -> *mut u16 {
+///     let a = fb.addr();
+///     a.0 as *mut u16
+/// }
+/// ```
+/// ```compile_fail
+/// fn get(fb: &lichen_platform_esp32p4::dma::ScanoutBuf) -> u32 {
+///     fb.addr().get()
+/// }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FbAddr(u32);
+impl FbAddr {
+    pub(crate) const fn get(self) -> u32 {
+        self.0
+    }
+}
+impl core::fmt::LowerHex for FbAddr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+impl core::fmt::Debug for FbAddr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:#010x}", self.0)
+    }
+}
+
 /// The validated scan-out source (#684): the framebuffer's cached-alias range. A type of its own, so it cannot reach
 /// `chain`/`link` (which take a `KernelBuf`), and no Clone/Copy. `len` is one frame (what the engine reads),
 /// `region_len` the whole region (what `range` bounds).
@@ -191,8 +239,42 @@ pub struct ScanoutBuf {
     len: u32,
 }
 impl ScanoutBuf {
-    pub const fn addr(&self) -> u32 {
-        self.addr
+    /// The cached-alias address, opaque (`FbAddr`).
+    pub const fn addr(&self) -> FbAddr {
+        FbAddr(self.addr)
+    }
+    /// The physical PSRAM offset (the address less the cached window's base), opaque: for logs.
+    pub const fn phys(&self) -> FbAddr {
+        FbAddr(self.addr - crate::psram::map::CACHED_BASE as u32)
+    }
+    /// The whole region as words: the boot paint's view (clear, mark the slack), before the DMA reads it.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped (its cached alias); nothing reads the region through the DMA yet, or the
+    /// caller writes back before it does. The `&mut` makes it the only view.
+    pub unsafe fn region_words(&mut self) -> &mut [u32] {
+        core::slice::from_raw_parts_mut(self.addr as *mut u32, self.len as usize / 4)
+    }
+    /// The frame's pixels and the buffer itself (for the write-back after drawing): the only way to draw into it.
+    ///
+    /// # Safety
+    /// As `region_words`; what is drawn reaches the DMA only after a write-back of its rows (the kernel's
+    /// `dma::frame_mut` guard does it).
+    pub unsafe fn draw_parts(&mut self) -> (&mut [u16], &Self) {
+        let px = core::slice::from_raw_parts_mut(self.addr as *mut u16, FRAME_BYTES as usize / 2);
+        (px, &*self)
+    }
+    /// The region's word at byte `off`, read through the uncached alias (what the DMA sees); None past the region or
+    /// unaligned.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped.
+    pub unsafe fn uncached_word(&self, off: u32) -> Option<u32> {
+        let (a, _) = self.range(off, 4)?;
+        if off & 3 != 0 {
+            return None;
+        }
+        Some(crate::psram::map::uncached_read32(a as usize - crate::psram::map::CACHED_BASE))
     }
     /// One frame, `FRAME_BYTES` (720x720x2): the scan-out transfer length. Never the region (review-684 L2).
     pub const fn len(&self) -> u32 {
@@ -206,8 +288,9 @@ impl ScanoutBuf {
     pub const fn is_empty(&self) -> bool {
         false
     }
-    /// The absolute range of `[off, off + len)` inside the buffer, or None if it leaves it (or is empty).
-    pub const fn range(&self, off: u32, len: u32) -> Option<(u32, u32)> {
+    /// The absolute range of `[off, off + len)` inside the buffer, or None if it leaves it (or is empty). Crate-only:
+    /// the address stays inside the platform.
+    pub(crate) const fn range(&self, off: u32, len: u32) -> Option<(u32, u32)> {
         match off.checked_add(len) {
             Some(end) if len != 0 && end <= self.len => Some((self.addr + off, len)),
             _ => None,
@@ -357,9 +440,10 @@ mod tests {
         assert_eq!(m.buf(0x483F_F000, 64, 8), Err(DmaError::ProcessMemory)); // the exec arena's top page
         let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
         let fb = m.display(cap).unwrap();
-        assert_eq!((fb.addr(), fb.region_len()), (0x4841_0000, 0x10_0000));
-        assert!(!EXEC.touches(fb.addr() as u64, (fb.addr() + fb.region_len()) as u64));
-        assert!(!DATA.touches(fb.addr() as u64, (fb.addr() + fb.region_len()) as u64));
+        assert_eq!((fb.addr().get(), fb.region_len()), (0x4841_0000, 0x10_0000));
+        assert_eq!(fb.phys().get(), 0x41_0000);
+        assert!(!EXEC.touches(fb.addr().get() as u64, (fb.addr().get() + fb.region_len()) as u64));
+        assert!(!DATA.touches(fb.addr().get() as u64, (fb.addr().get() + fb.region_len()) as u64));
     }
 
     /// review-684 L2: the scan-out length is one frame, not the 1 MiB region (11 776 bytes, about 8 lines, more).

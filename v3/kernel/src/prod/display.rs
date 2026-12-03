@@ -48,14 +48,28 @@ static WATCH: Global<Option<(watch::Watch, u64)>> = Global::new(None);
 /// The bring-up scan's rate (`Scan::fps_x100`), for the status screen (stage 6). Core 0 only.
 static BOOT_FPS: Global<Option<u32>> = Global::new(None);
 
-/// Run `f` on the framebuffer while scan-out runs; None (and `f` not run) before `up` and after a teardown. The
-/// status screen's (stage 6) only way in, so it never draws into a display that is off. The borrow ends with `f`
-/// (review-684-s6 L1). Core 0's serve loop only.
+/// Set while `with_live` runs its closure: a nested call gets None instead of a second `&mut` (review-684-s6b L1).
+static IN_LIVE: Global<bool> = Global::new(false);
+
+/// Run `f` on the framebuffer while scan-out runs; None (and `f` not run) before `up`, after a teardown, and when
+/// nested inside another `with_live` (never nest it: the inner call does nothing). The status screen's (stage 6)
+/// only way in, so it never draws into a display that is off. The borrow ends with `f` (review-684-s6 L1). Core 0's
+/// serve loop only.
 pub(super) fn with_live<R>(f: impl FnOnce(&mut ScanoutBuf) -> R) -> Option<R> {
-    // SAFETY: core 0's thread context only, as `poll`, never from a trap; neither static is written outside `up` and
-    // `poll`, and `f` cannot reach either (it gets the buffer, not the statics), so this is the only reference.
-    let fb = unsafe { WATCH.get().as_ref().and(FB.get().as_mut()) }?;
-    Some(f(fb))
+    // SAFETY: core 0's thread context only (the serve loop), never from a trap, so nothing runs between these
+    // accesses but `f` itself. `IN_LIVE` refuses a nested call, `up` (which writes FB and WATCH) has run before the
+    // loop, and `poll` (which clears WATCH) is not reachable from `f`'s caller (status::poll): the `&mut` handed to `f`
+    // is the only reference to FB's buffer while `f` runs.
+    unsafe {
+        if *IN_LIVE.get() {
+            return None;
+        }
+        let fb = WATCH.get().as_ref().and(FB.get().as_mut())?;
+        *IN_LIVE.get() = true;
+        let r = f(fb);
+        *IN_LIVE.get() = false;
+        Some(r)
+    }
 }
 
 pub(super) fn boot_fps_x100() -> Option<u32> {
@@ -89,17 +103,18 @@ fn claim() -> Option<ScanoutBuf> {
 /// Clear the region, draw the orientation pattern with the colour-bar band across it (`render_first_light`), mark the
 /// slack and write it all back before any DMA reads it (display-spec 6a, step 6). Err: why the frame could not be
 /// drawn.
-fn paint(fb: &ScanoutBuf) -> Result<(), &'static str> {
-    let (words, frame_px) = (fb.region_len() as usize / 4, fb.len() as usize / 2);
+fn paint(fb: &mut ScanoutBuf) -> Result<(), &'static str> {
     {
-        // SAFETY: the ScanoutBuf is the kernel's reserved PSRAM region (#684 DISPLAY_FB), mapped through the cached
-        // alias and claimed once on core 0; no app view reaches it, nothing else writes it and no DMA reads it yet.
-        let w = unsafe { core::slice::from_raw_parts_mut(fb.addr() as *mut u32, words) };
+        // SAFETY: the ScanoutBuf is the kernel's reserved PSRAM region (#684 DISPLAY_FB), PSRAM is up (`claim`), and
+        // no DMA reads it yet; the whole region is written back below.
+        let w = unsafe { fb.region_words() };
         w.fill(0);
-        w[words - 1] = FB_MARK;
+        if let Some(last) = w.last_mut() {
+            *last = FB_MARK;
+        }
     }
-    // SAFETY: as above; the u32 view is gone, this is the only reference, over the frame only.
-    let px = unsafe { core::slice::from_raw_parts_mut(fb.addr() as *mut u16, frame_px) };
+    // SAFETY: as above; the word view is gone. Written back below, before the DMA starts.
+    let (px, _) = unsafe { fb.draw_parts() };
     lichen_gfx::render_first_light(px).ok_or("lichen-gfx refused the frame (Frame::new None)")?;
     crate::dma::fb_writeback(fb, 0, fb.region_len()).map_err(|_| "write-back failed")
 }
@@ -109,9 +124,8 @@ const PROBES: [(usize, usize, u32); 6] = lichen_gfx::FIRST_LIGHT_PROBES;
 
 /// The uncached read-back: the slack marker and `PROBES`; true when all match.
 fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
-    let base = fb.addr() as usize - hw::psram::map::CACHED_BASE;
-    // SAFETY: reads of the uncached alias inside the mapped window (offsets checked by the callee), never a write.
-    let rd = |off: usize| unsafe { hw::psram::map::uncached_read32(base + off) };
+    // SAFETY: PSRAM is up (`claim`); reads of the uncached alias inside the region (checked by the callee).
+    let rd = |off: usize| unsafe { fb.uncached_word(off as u32) }.unwrap_or(0);
     let mark = rd(fb.region_len() as usize - 4);
     let mut got = [0u32; PROBES.len()];
     let mut ok = mark == FB_MARK;
@@ -124,8 +138,8 @@ fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
 
 /// Claim, draw and check the framebuffer; the scan-out source if all of it held.
 fn framebuffer() -> Option<video::Source> {
-    let fb = claim()?;
-    if let Err(why) = paint(&fb) {
+    let mut fb = claim()?;
+    if let Err(why) = paint(&mut fb) {
         kcheck!("disp.fb", Fail, "{why}");
         return None;
     }
@@ -135,7 +149,7 @@ fn framebuffer() -> Option<video::Source> {
         if ok { Pass } else { Fail },
         "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000 ffff0000)",
         fb.addr(),
-        fb.addr() as usize - hw::psram::map::CACHED_BASE,
+        fb.phys(),
         fb.len(),
         fb.region_len(),
         mark,

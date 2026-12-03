@@ -86,10 +86,9 @@ impl lichen_gfx::WriteBack for FbWriteBack<'_> {
 /// makes it one at a time. None only if lichen-gfx refused the geometry.
 #[allow(dead_code)] // the status screen (prod, #684 stage 6) is its caller
 pub fn frame_mut(fb: &mut ScanoutBuf) -> Option<lichen_gfx::FrameMut<'_, FbWriteBack<'_>>> {
-    // SAFETY: the ScanoutBuf is the kernel's framebuffer region, claimed once on core 0 and mapped through the cached
-    // alias; no app view reaches it and the DMA only reads it. The `&mut` borrow is the only way in, so this slice is
-    // the only reference to the frame's pixels for its lifetime.
-    let px = unsafe { core::slice::from_raw_parts_mut(fb.addr() as *mut u16, fb.len() as usize / 2) };
+    // SAFETY: the ScanoutBuf is the kernel's framebuffer region, claimed once on core 0 after PSRAM came up; the
+    // `&mut` borrow makes these the only views for the guard's lifetime, and the guard writes back what it draws.
+    let (px, fb) = unsafe { fb.draw_parts() };
     let frame = lichen_gfx::Frame::new(px, lichen_gfx::WIDTH as usize)?;
     Some(lichen_gfx::FrameMut::new(frame, FbWriteBack(fb)))
 }

@@ -1,52 +1,110 @@
-"""#689 audit L3: after scan-out starts, the only mutable way into the display framebuffer is kernel
-`dma::frame_mut` (lichen-gfx `FrameMut`, which writes back what it drew). Before scan-out, `display::paint` draws
-the bring-up frame and writes the whole region back itself. This pins both: no other kernel source turns a
-`ScanoutBuf`'s address into a mutable pointer, and `paint` runs only from `framebuffer`, before the DMA starts."""
+"""#689 audit L3, review-684-s6b L3: after scan-out starts, the only mutable way into the display framebuffer is
+kernel `dma::frame_mut` (lichen-gfx `FrameMut`, which writes back what it drew).
+
+The type system does most of it: `ScanoutBuf::addr()` is an opaque `FbAddr` that never becomes an integer or a
+pointer outside the platform crate (compile_fail doc tests in platform `dma.rs`), so the pixels are reached only
+through `ScanoutBuf`'s unsafe views. What a type cannot say is pinned here, by whole-file search (no per-line regex):
+
+- the views `region_words` and `draw_parts` are called only by the boot paint (before the DMA starts) and by
+  `frame_mut`, the exact number of times;
+- the framebuffer's fixed address cannot be rebuilt from its constants: they appear only in the files that define,
+  assert or deny-test it."""
 import pathlib
 import re
 import unittest
 
-KERNEL = pathlib.Path(__file__).resolve().parent.parent / "kernel" / "src"
-# A ScanoutBuf's address made into a mutable pointer (`fb.addr() as *mut ..`, any receiver name).
-MUT_FB = re.compile(r"\.addr\(\)\s+as\s+\*mut\b")
-ALLOWED = {("dma.rs", "frame_mut"), ("prod/display.rs", "paint")}
+V3 = pathlib.Path(__file__).resolve().parent.parent
+TREES = [V3 / "kernel" / "src", V3 / "platform" / "esp32p4" / "src", V3 / "kcore" / "src"]
+
+# Calls of the unsafe views (whitespace and newlines allowed between the name and the parenthesis).
+VIEW = re.compile(r"\.\s*(region_words|draw_parts)\s*\(", re.S)
+VIEW_CALLS = {
+    "kernel/src/dma.rs": {"draw_parts": 1},  # frame_mut
+    "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1},  # paint, before scan-out
+}
+
+# The framebuffer's address constants, and its address as a literal.
+CONST = re.compile(r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB)\b|0x4841_?0000", re.S)
+CONST_FILES = {
+    "kcore/src/palloc.rs",  # defines DISPLAY_FB
+    "kcore/src/palloc/tests.rs",  # allocator tests keep off it
+    "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB and DISPLAY_FB_CACHED
+    "platform/esp32p4/src/dma.rs",  # the map's host tests
+    "platform/esp32p4/src/psram/map.rs",  # write-back host tests (a range value)
+    "platform/esp32p4/src/dsi/tests.rs",  # scan-out host tests (a Source value)
+    "kernel/src/dma.rs",  # the DmaMap's framebuffer span (map(), the claim checks it)
+    "kernel/src/bringup_map.rs",  # const asserts (check only)
+    "kernel/src/bringup_u.rs",  # U deny rows: U loads it and must fault (check only)
+    "kernel/src/bringup_apm.rs",  # DMA map deny rows (check only)
+}
 
 
-def enclosing_fn(lines, i):
-    for j in range(i, -1, -1):
-        m = re.match(r"\s*(?:pub(?:\([a-z]+\))?\s+)?(?:unsafe\s+)?fn\s+(\w+)", lines[j])
-        if m:
-            return m.group(1)
-    return None
+def strip_comments(src: str) -> str:
+    """Drop // and /* */ comments (doc comments too); string literals are kept as they are."""
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return re.sub(r"//[^\n]*", "", src)
 
 
-def mutable_fb_sites():
-    sites = set()
-    for p in sorted(KERNEL.rglob("*.rs")):
-        lines = p.read_text().splitlines()
-        for i, line in enumerate(lines):
-            if MUT_FB.search(line):
-                sites.add((p.relative_to(KERNEL).as_posix(), enclosing_fn(lines, i)))
-    return sites
+def sources():
+    for tree in TREES:
+        for p in sorted(tree.rglob("*.rs")):
+            yield p.relative_to(V3).as_posix(), p.read_text()
+
+
+def view_calls(files):
+    found = {}
+    for name, src in files:
+        for m in VIEW.finditer(strip_comments(src)):
+            found.setdefault(name, {}).setdefault(m.group(1), 0)
+            found[name][m.group(1)] += 1
+    return found
+
+
+def const_files(files):
+    return {name for name, src in files if CONST.search(strip_comments(src))}
 
 
 class FramebufferAccess(unittest.TestCase):
-    def test_only_frame_mut_and_the_boot_paint_make_the_framebuffer_mutable(self):
-        sites = mutable_fb_sites()
-        self.assertIn(("dma.rs", "frame_mut"), sites, "the guard's own site moved: update this test")
-        self.assertLessEqual(sites, ALLOWED, f"a new mutable framebuffer path: {sites - ALLOWED}")
+    def test_the_views_are_called_only_by_frame_mut_and_the_boot_paint(self):
+        self.assertEqual(view_calls(sources()), VIEW_CALLS)
+
+    def test_the_address_constants_stay_in_their_files(self):
+        found = const_files(sources())
+        self.assertLessEqual(found, CONST_FILES, f"the framebuffer's address used in {found - CONST_FILES}")
+        self.assertIn("platform/esp32p4/src/mem.rs", found, "the definition moved: update this test")
 
     def test_paint_runs_only_before_scan_out(self):
-        src = (KERNEL / "prod" / "display.rs").read_text()
-        lines = src.splitlines()
-        calls = [enclosing_fn(lines, i) for i, l in enumerate(lines) if re.search(r"\bpaint\(&", l)]
-        self.assertEqual(calls, ["framebuffer"], "paint must only run while the frame is prepared, before up()")
-        # framebuffer() hands the source to hw::dsi::up afterwards: the DMA starts after paint.
-        self.assertLess(src.index("let Some(src) = framebuffer()"), src.index("hw::dsi::up("))
+        src = strip_comments((V3 / "kernel" / "src" / "prod" / "display.rs").read_text())
+        self.assertEqual(len(re.findall(r"\bpaint\s*\(", src)), 2, "the definition and one call")
+        self.assertLess(src.index("paint(&mut fb)"), src.index("hw::dsi::up("), "paint runs before the DMA starts")
 
-    def test_the_pattern_catches_a_new_site(self):
-        self.assertTrue(MUT_FB.search("let p = fb.addr() as *mut u16;"))
-        self.assertFalse(MUT_FB.search("let p = fb.addr() as *const u16;"))
+
+class SelfTest(unittest.TestCase):
+    """review-684-s6b L3 (a)-(d): what the old per-line regex missed. (a)-(c) no longer compile (platform doc tests);
+    the views and constants are found however they are spelled."""
+
+    def test_a_view_call_anywhere_else_is_found(self):
+        files = [("kernel/src/prod/status.rs", "let (px, _) = unsafe { fb\n    .draw_parts() };")]
+        self.assertEqual(view_calls(files), {"kernel/src/prod/status.rs": {"draw_parts": 1}})
+
+    def test_a_second_call_in_an_allowed_file_is_found(self):
+        files = [("kernel/src/dma.rs", "fb.draw_parts(); let c = || unsafe { fb.draw_parts() };")]
+        self.assertNotEqual(view_calls(files), {"kernel/src/dma.rs": {"draw_parts": 1}})
+
+    def test_the_constants_are_found_split_cast_or_spelled_out(self):
+        for src in [
+            "let p = hw::mem::DISPLAY_FB_CACHED as *mut u16;",  # (d) cast directly
+            "let p = (CACHED_BASE + palloc::DISPLAY_FB.0)\n    as usize as *mut u16;",  # (b) (c) (d)
+            "let a = hw::mem::DISPLAY_FB_CACHED;\nlet p = a as *mut u16;",  # (a) via a binding
+            "let p = 0x4841_0000 as *mut u16;",
+            "let p = 0x48410000usize as *mut u16;",
+        ]:
+            self.assertEqual(const_files([("kernel/src/prod/status.rs", src)]), {"kernel/src/prod/status.rs"}, src)
+
+    def test_comments_do_not_count(self):
+        files = [("kernel/src/prod/status.rs", "// DISPLAY_FB_CACHED and fb.draw_parts()\n/* 0x4841_0000 */")]
+        self.assertEqual(const_files(files), set())
+        self.assertEqual(view_calls(files), {})
 
 
 if __name__ == "__main__":
