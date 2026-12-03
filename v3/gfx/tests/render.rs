@@ -16,8 +16,15 @@ fn canary_buf(stride: usize, extra_rows: usize) -> Vec<u16> {
     vec![CANARY; stride * (HEIGHT as usize + extra_rows)]
 }
 
-fn at(b: &[u16], stride: usize, x: usize, y: usize) -> u16 {
+/// The physical (stored) pixel at column `x`, row `y`.
+fn phys(b: &[u16], stride: usize, x: usize, y: usize) -> u16 {
     b[y * stride + x]
+}
+
+/// The logical (upright, as on the glass) pixel at `(x, y)`.
+fn at(b: &[u16], stride: usize, x: usize, y: usize) -> u16 {
+    let (c, r) = to_phys(x as u32, y as u32);
+    phys(b, stride, c as usize, r as usize)
 }
 
 fn assert_canaries(b: &[u16], stride: usize) {
@@ -25,7 +32,7 @@ fn assert_canaries(b: &[u16], stride: usize) {
         for x in 0..stride {
             let inside = y < HEIGHT as usize && x < WIDTH as usize;
             if !inside {
-                assert_eq!(at(b, stride, x, y), CANARY, "write outside the panel at {x},{y}");
+                assert_eq!(phys(b, stride, x, y), CANARY, "write outside the panel at {x},{y}");
             }
         }
     }
@@ -46,16 +53,19 @@ fn status(uptime_ms: u64) -> Status<'static> {
     }
 }
 
+/// `<name>.ppm`: the physical framebuffer as stored (turned clockwise); `<name>-glass.ppm`: as the panel shows it.
 fn dump(name: &str, b: &[u16], stride: usize) {
     let Ok(dir) = std::env::var("LICHEN_GFX_DUMP") else { return };
-    let mut out = b"P6\n720 720\n255\n".to_vec();
-    for y in 0..720 {
-        for x in 0..720 {
-            let v = at(b, stride, x, y);
-            out.extend([((v >> 11) as u8 & 31) << 3, ((v >> 5) as u8 & 63) << 2, (v as u8 & 31) << 3]);
+    for (suffix, f) in [("", phys as fn(&[u16], usize, usize, usize) -> u16), ("-glass", at)] {
+        let mut out = b"P6\n720 720\n255\n".to_vec();
+        for y in 0..720 {
+            for x in 0..720 {
+                let v = f(b, stride, x, y);
+                out.extend([((v >> 11) as u8 & 31) << 3, ((v >> 5) as u8 & 63) << 2, (v as u8 & 31) << 3]);
+            }
         }
+        std::fs::write(format!("{dir}/{name}{suffix}.ppm"), out).unwrap();
     }
-    std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
 }
 
 #[test]
@@ -159,8 +169,9 @@ fn rect_is_clipped_not_wrapped_at_the_right_edge() {
         Rgb565::RED,
     );
     assert_eq!(at(&b, 733, 719, 10), px(Rgb565::RED));
-    assert_eq!(at(&b, 733, 720, 10), CANARY);
+    assert_eq!(at(&b, 733, 719, 12), CANARY);
     assert_eq!(at(&b, 733, 0, 11), CANARY);
+    assert_canaries(&b, 733);
 }
 
 #[test]
@@ -170,13 +181,13 @@ fn first_light_holds_its_probes_and_both_patterns() {
     for (x, y, word) in FIRST_LIGHT_PROBES {
         assert_eq!(x % 2, 0);
         // the little-endian u32 at the probe: pixel x low, pixel x + 1 high
-        assert_eq!((at(&b, 720, x, y), at(&b, 720, x + 1, y)), (word as u16, (word >> 16) as u16), "probe {x},{y}");
+        assert_eq!((phys(&b, 720, x, y), phys(&b, 720, x + 1, y)), (word as u16, (word >> 16) as u16), "probe {x},{y}");
     }
     // at least one probe tells the two halves apart (review-684 L12): a halfword swap or a one-pixel shift fails it
     assert!(FIRST_LIGHT_PROBES.iter().any(|p| p.2 as u16 != (p.2 >> 16) as u16));
     let edge = FIRST_LIGHT_PROBES[5];
-    assert_ne!(at(&b, 720, edge.0 - 1, edge.1) as u32 | (at(&b, 720, edge.0, edge.1) as u32) << 16, edge.2); // shifted left
-    assert_ne!(at(&b, 720, edge.0 + 1, edge.1) as u32 | (at(&b, 720, edge.0 + 2, edge.1) as u32) << 16, edge.2); // right
+    assert_ne!(phys(&b, 720, edge.0 - 1, edge.1) as u32 | (phys(&b, 720, edge.0, edge.1) as u32) << 16, edge.2); // shifted left
+    assert_ne!(phys(&b, 720, edge.0 + 1, edge.1) as u32 | (phys(&b, 720, edge.0 + 2, edge.1) as u32) << 16, edge.2); // right
     assert_ne!(edge.2.rotate_left(16), edge.2); // swapped halves
                                                 // the orientation markers outside the band survive: red top-left, blue bottom-left
     assert_eq!(at(&b, 720, 20, 20), px(Rgb565::RED));
@@ -190,6 +201,43 @@ fn first_light_holds_its_probes_and_both_patterns() {
     // the band ends where it says: the row after it is the orientation pattern's black
     assert_eq!(at(&b, 720, 360, BAND.1), 0);
     dump("first_light", &b, 720);
+}
+
+/// The panel shows the framebuffer turned 90 degrees counter-clockwise, so a logical pixel lands turned clockwise:
+/// logical (x, y) at physical column 719 - y, row x.
+#[test]
+fn logical_corners_land_turned_clockwise() {
+    for ((x, y), off) in
+        [((0, 0), 719), ((719, 0), 719 * 720 + 719), ((0, 719), 0), ((719, 719), 719 * 720), ((10, 3), 10 * 720 + 716)]
+    {
+        let mut b = vec![0u16; 720 * 720];
+        let _ = Frame::new(&mut b, 720).unwrap().fill_solid(
+            &embedded_graphics::primitives::Rectangle::new(
+                Point::new(x, y),
+                embedded_graphics::geometry::Size::new(1, 1),
+            ),
+            Rgb565::RED,
+        );
+        let lit: Vec<usize> = (0..b.len()).filter(|&i| b[i] != 0).collect();
+        assert_eq!(lit, [off], "logical ({x}, {y})");
+    }
+}
+
+/// The up arrow (and "TOP") is upright on the glass: in the stored frame it points right, its head at higher columns
+/// than its shaft, and "TOP" sits in the rightmost columns.
+#[test]
+fn the_arrow_is_stored_pointing_right_so_the_glass_shows_it_up() {
+    let mut b = vec![0u16; 720 * 720];
+    render_orientation(&mut Frame::new(&mut b, 720).unwrap());
+    let yellow = px(Rgb565::new(31, 63, 0));
+    // Logical: head rows 200..300, shaft 300..440 at x 340..380. Stored: row 360, head columns 420..519, shaft 280..419.
+    assert_eq!(phys(&b, 720, 500, 360), yellow, "head, stored right");
+    assert_eq!(phys(&b, 720, 350, 360), yellow, "shaft, stored left of the head");
+    assert_eq!(phys(&b, 720, 250, 360), 0, "nothing past the shaft's tail");
+    assert_eq!(at(&b, 720, 360, 220), yellow, "on the glass the head is up");
+    let white = px(Rgb565::WHITE);
+    assert!((300..420).any(|r| (650..700).any(|c| phys(&b, 720, c, r) == white)), "TOP in the right columns");
+    dump("orientation_arrow", &b, 720);
 }
 
 #[test]

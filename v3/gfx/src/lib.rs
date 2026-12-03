@@ -12,7 +12,7 @@ mod patterns;
 mod status;
 
 pub use commit::{span, FrameMut, WriteBack, LINE};
-pub use frame::{Frame, HEIGHT, WIDTH};
+pub use frame::{to_phys, Frame, HEIGHT, WIDTH};
 pub use patterns::{render_bars, render_first_light, render_orientation, BAND, FIRST_LIGHT_PROBES};
 pub use status::{
     field_rect, fields, render_field, render_screen, Boot, Crash, Field, Refresh, Status, FIELDS, FIELD_MAX, PERIOD_MS,

@@ -111,9 +111,9 @@ fn the_screen_covers_the_panel_and_keeps_its_margins() {
     let b = screen(&full());
     assert!(b.iter().all(|&p| p != CANARY), "every pixel drawn");
     let bg = px(Rgb565::new(2, 6, 4));
-    assert_eq!(b[5 * 720 + 5], bg, "#101820 background");
+    assert_eq!(lg(&b, 5, 5), bg, "#101820 background");
     // The wordmark, the rows and the uptime are drawn; the right 30 px margin of the rows stays background.
-    let lit = |x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).any(|y| (x0..x1).any(|x| b[y * 720 + x] != bg));
+    let lit = |x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).any(|y| (x0..x1).any(|x| lg(&b, x, y) != bg));
     assert!(lit(60, 360, 40, 140), "wordmark");
     assert!(lit(540, 660, 56, 176), "mark");
     assert!(lit(230, 690, 232, 526), "rows");
@@ -139,7 +139,7 @@ fn a_field_redraw_touches_only_its_cell_and_equals_a_full_redraw() {
     let a = screen(&before);
     for y in 0..720 {
         for x in 0..720 {
-            if a[y * 720 + x] != b[y * 720 + x] {
+            if lg(&a, x, y) != lg(&b, x, y) {
                 let inside = cells.iter().any(|r| {
                     let (x0, y0) = (r.top_left.x as usize, r.top_left.y as usize);
                     (x0..x0 + r.size.width as usize).contains(&x) && (y0..y0 + r.size.height as usize).contains(&y)
@@ -203,11 +203,25 @@ fn only_changed_cells_are_queued_lowest_first() {
     assert_eq!(r.next_cell(), None);
 }
 
+/// The logical (upright, as on the glass) pixel at `(x, y)` of a 720-stride framebuffer.
+fn lg(b: &[u16], x: usize, y: usize) -> u16 {
+    let (c, r) = to_phys(x as u32, y as u32);
+    b[r as usize * 720 + c as usize]
+}
+
+/// `<name>.ppm`: the physical framebuffer as stored (turned clockwise); `<name>-glass.ppm`: as the panel shows it.
 fn dump(name: &str, b: &[u16]) {
     let Ok(dir) = std::env::var("LICHEN_GFX_DUMP") else { return };
-    let mut out = b"P6\n720 720\n255\n".to_vec();
-    for &v in b {
-        out.extend([((v >> 11) as u8 & 31) << 3, ((v >> 5) as u8 & 63) << 2, (v as u8 & 31) << 3]);
-    }
-    std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+    let ppm = |px: &dyn Fn(usize, usize) -> u16| {
+        let mut out = b"P6\n720 720\n255\n".to_vec();
+        for y in 0..720 {
+            for x in 0..720 {
+                let v = px(x, y);
+                out.extend([((v >> 11) as u8 & 31) << 3, ((v >> 5) as u8 & 63) << 2, (v as u8 & 31) << 3]);
+            }
+        }
+        out
+    };
+    std::fs::write(format!("{dir}/{name}.ppm"), ppm(&|x, y| b[y * 720 + x])).unwrap();
+    std::fs::write(format!("{dir}/{name}-glass.ppm"), ppm(&|x, y| lg(b, x, y))).unwrap();
 }

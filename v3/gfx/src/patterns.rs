@@ -26,14 +26,19 @@ fn fill(fb: &mut Frame, x: i32, y: i32, w: u32, h: u32, c: Rgb565) {
 
 /// Eight vertical bars (90 px each) over a left-to-right grey ramp in the bottom `RAMP_H` rows.
 pub fn render_bars(fb: &mut Frame) {
+    bars_in(fb, 0, HEIGHT);
+}
+
+/// `render_bars` in logical rows `[y0, y0 + h)`.
+fn bars_in(fb: &mut Frame, y0: u32, h: u32) {
     let bw = WIDTH / 8;
     for (i, c) in BARS.iter().enumerate() {
-        fill(fb, (i as u32 * bw) as i32, 0, bw, HEIGHT - RAMP_H, *c);
+        fill(fb, (i as u32 * bw) as i32, y0 as i32, bw, h - RAMP_H, *c);
     }
     // 64 grey levels over the full width (x * 64 / 720, about 11.25 px each), clamped at 63 so the end never wraps.
     for x in 0..WIDTH {
         let g = (x * 64 / WIDTH).min(63) as u8;
-        fill(fb, x as i32, (HEIGHT - RAMP_H) as i32, 1, RAMP_H, Rgb565::new(g >> 1, g, g >> 1));
+        fill(fb, x as i32, (y0 + h - RAMP_H) as i32, 1, RAMP_H, Rgb565::new(g >> 1, g, g >> 1));
     }
 }
 
@@ -67,26 +72,30 @@ pub fn render_orientation(fb: &mut Frame) {
 /// 200..440) and the bottom corner markers (from row 611).
 pub const BAND: (usize, usize) = (450, 600);
 
-/// Words `render_first_light` guarantees, for a read-back check after the frame reaches memory: (x, y, u32). x is
-/// even, so the little-endian word at the pixel holds pixel x in its low half and pixel x + 1 in its high half.
-/// Five sit in solid areas (the colour in both halves: a colour or byte-order slip shows); the last straddles the
-/// left edge of the white L's vertical bar (x 611), black then white, so a halfword swap or a one-pixel shift
-/// shows too (review-684 L12).
+/// Words `render_first_light` guarantees, for a read-back check after the frame reaches memory: PHYSICAL (column,
+/// row, u32) in the framebuffer, which holds the picture turned clockwise (`to_phys`). The column is even, so the
+/// little-endian word holds physical pixel x in its low half and x + 1 in its high half: logical (row, 719 - x) and
+/// the logical pixel above it. Five sit in solid areas (the colour in both halves: a colour or byte-order slip
+/// shows); the last straddles the top edge of the white L's horizontal bar (logical row 681 white, 680 black at
+/// logical x 660), so a halfword swap or a one-pixel shift shows too (review-684 L12).
 pub const FIRST_LIGHT_PROBES: [(usize, usize, u32); 6] = [
-    (50, 50, 0xF800_F800),   // top-left marker: red
-    (360, 250, 0xFFE0_FFE0), // arrow head: yellow
-    (44, 520, 0xFFFF_FFFF),  // bar 0: white
-    (494, 520, 0xF800_F800), // bar 5: red
-    (360, 650, 0x0000_0000), // background between the bottom markers: black
-    (610, 650, 0xFFFF_0000), // x 610 black, x 611 the L's first white column
+    (668, 50, 0xF800_F800),  // logical (50, 51): top-left marker, red
+    (468, 360, 0xFFE0_FFE0), // logical (360, 251): arrow head, yellow
+    (218, 44, 0xFFFF_FFFF),  // logical (44, 501): bar 0, white
+    (218, 494, 0xF800_F800), // logical (494, 501): bar 5, red
+    (68, 360, 0x0000_0000),  // logical (360, 651): background between the bottom markers, black
+    (38, 660, 0x0000_FFFF),  // logical (660, 681) white, (660, 680) above it black
 ];
 
 /// The stage-5 bring-up screen in one frame (#684): the orientation pattern with the colour bars in a band across
-/// it. `pix` is the 720-wide frame (stride `WIDTH`). None if `pix` cannot hold the band (a frame view was refused).
+/// it, upright on the glass (drawn turned, `to_phys`). `pix` is the 720-wide frame (stride `WIDTH`). None if `pix`
+/// cannot hold a whole frame.
 pub fn render_first_light(pix: &mut [u16]) -> Option<()> {
-    let w = WIDTH as usize;
-    render_orientation(&mut Frame::new(pix, w)?);
-    let band = pix.get_mut(BAND.0 * w..BAND.1 * w)?;
-    render_bars(&mut Frame::new(band, w)?);
+    if pix.len() < (WIDTH * HEIGHT) as usize {
+        return None;
+    }
+    let mut f = Frame::new(pix, WIDTH as usize)?;
+    render_orientation(&mut f);
+    bars_in(&mut f, BAND.0 as u32, (BAND.1 - BAND.0) as u32);
     Some(())
 }

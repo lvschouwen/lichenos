@@ -147,7 +147,7 @@ fn framebuffer() -> Option<video::Source> {
     kcheck!(
         "disp.fb",
         if ok { Pass } else { Fail },
-        "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000 ffff0000)",
+        "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000 0000ffff)",
         fb.addr(),
         fb.phys(),
         fb.len(),
