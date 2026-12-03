@@ -3,11 +3,14 @@
 //! Stage 1, here: the VO3 LDO (VDD_MIPI_DPHY 2.5 V), the SPLL power-up, the DSI APB/PHY/DPI clocks and the bridge
 //! reset, host and D-PHY power-up, the PHY PLL, lock, lane stop state, and the panel reset on GPIO17. The register
 //! sequence is display-spec sections 1-3, itself IDF v6.1's `esp_lcd_new_dsi_bus` with v2's configuration.
+//! Stage 2, `link` and `dcs`: the host's command-mode setup, DCS writes and BTA reads of the panel (section 4).
 //!
 //! The sequence is written against `Hw`, so the host tests drive it with a fake register file and clock: every wait
 //! is bounded by time AND by a poll backstop (a timer that stops must not hang the boot), and a failure unwinds what
 //! was done in reverse and returns, so the kernel carries on console-only.
+pub mod dcs;
 pub mod ldo;
+pub mod link;
 pub mod pll;
 pub mod regs;
 #[cfg(test)]
@@ -58,6 +61,10 @@ pub enum Step {
     PllLock,
     StopState,
     Reset,
+    /// Stage 2: the host's command-mode words did not read back (value: their index in `link::HOST_SETUP`).
+    HostCfg,
+    /// Stage 2: a DCS write did not leave the FIFOs (value: `cmd_pkt_status`).
+    Dcs,
 }
 impl Step {
     pub const fn name(self) -> &'static str {
@@ -70,6 +77,8 @@ impl Step {
             Step::PllLock => "pll-lock",
             Step::StopState => "stop-state",
             Step::Reset => "reset",
+            Step::HostCfg => "host-cfg",
+            Step::Dcs => "dcs",
         }
     }
 }
@@ -130,11 +139,18 @@ pub enum Event {
         released: bool,
         took_us: u64,
     },
+    /// Stage 2: the host words of `link::HOST_SETUP` and `cmd_mode_cfg`, read back.
+    Host([u32; 10]),
+    /// A DCS read: the command and what came back (or why nothing did).
+    Read(u8, Result<dcs::Read, dcs::ReadFail>),
+    /// A DCS write: the command, its parameter count, time and error words.
+    Write(u8, usize, dcs::Sent),
     /// The failure was unwound down to and including this step.
     Unwound(Step),
 }
 
-/// The state stage 1 leaves on success: PHY locked and stopped, panel out of reset.
+/// The state the bring-up leaves on success: PHY locked, panel out of reset, host in command mode with the panel
+/// answering (or not) to DCS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Up {
     pub phy: PhyReport,
@@ -146,23 +162,45 @@ fn modify(hw: &mut impl Hw, addr: usize, clear: u32, set: u32) {
     hw.write(addr, (v & !clear) | set);
 }
 
-/// Poll `addr` until `(v & mask) == mask`, for at most `budget_us` and `MAX_POLLS` reads. Ok(us, value), or
-/// Err(us, last value).
-pub fn wait_bits(hw: &mut impl Hw, addr: usize, mask: u32, budget_us: u64) -> Result<(u64, u32), (u64, u32)> {
-    let Some(t0) = hw.now_us() else { return Err((0, hw.read(addr))) };
-    let mut v = 0;
+/// Call `done` until it returns true, for at most `budget_us` and `MAX_POLLS` calls. Ok(us) or Err(us); a dead
+/// timer is an Err at once.
+pub fn poll<H: Hw>(hw: &mut H, budget_us: u64, mut done: impl FnMut(&mut H) -> bool) -> Result<u64, u64> {
+    let Some(t0) = hw.now_us() else { return Err(0) };
     for _ in 0..MAX_POLLS {
-        v = hw.read(addr);
-        let Some(t) = hw.now_us() else { return Err((0, v)) };
+        let ok = done(hw);
+        let Some(t) = hw.now_us() else { return Err(0) };
         let dt = t.saturating_sub(t0);
-        if v & mask == mask {
-            return Ok((dt, v));
+        if ok {
+            return Ok(dt);
         }
         if dt > budget_us {
-            return Err((dt, v));
+            return Err(dt);
         }
     }
-    Err((budget_us, v))
+    Err(budget_us)
+}
+
+/// Poll `addr` until `pred(v)`, bounded as `poll`. Ok(us, value), or Err(us, last value).
+pub fn wait_until<H: Hw>(
+    hw: &mut H,
+    addr: usize,
+    budget_us: u64,
+    pred: impl Fn(u32) -> bool,
+) -> Result<(u64, u32), (u64, u32)> {
+    let mut v = 0;
+    let r = poll(hw, budget_us, |hw| {
+        v = hw.read(addr);
+        pred(v)
+    });
+    match r {
+        Ok(us) => Ok((us, v)),
+        Err(us) => Err((us, if us == 0 { hw.read(addr) } else { v })),
+    }
+}
+
+/// Poll `addr` until `(v & mask) == mask`, bounded as `poll`.
+pub fn wait_bits(hw: &mut impl Hw, addr: usize, mask: u32, budget_us: u64) -> Result<(u64, u32), (u64, u32)> {
+    wait_until(hw, addr, budget_us, |v| v & mask == mask)
 }
 
 /// Wait `us`, bounded by `MAX_POLLS`. False if the timer is dead or stopped advancing.
@@ -178,13 +216,13 @@ pub fn delay(hw: &mut impl Hw, us: u64) -> bool {
     false
 }
 
-/// Stage 1 of the display bring-up. On failure everything done so far is unwound (`unwind`) before it returns.
+/// The display bring-up so far (stages 1 and 2). On failure everything done so far is unwound (`unwind`) before it returns.
 pub fn up(hw: &mut impl Hw, ev: &mut dyn FnMut(Event)) -> Result<Up, Fail> {
     // The panel reset pin is driven to its released level first, as `esp_lcd_new_panel_st7703` does.
     hw.gpio_out(PANEL_RESET_PIN, false);
     let Some(t0) = hw.now_us() else { return Err(Fail { step: Step::Timer, value: 0, waited_us: 0 }) };
     let saved_ldo = (hw.read(LDO_VO3), hw.read(LDO_VO3_ANA));
-    let r = sequence(hw, ev, saved_ldo);
+    let r = sequence(hw, ev, saved_ldo).and_then(|phy| link::link(hw, ev).map(|_| phy));
     match r {
         Ok(phy) => Ok(Up { phy, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0) }),
         Err(f) => {

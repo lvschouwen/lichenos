@@ -1,6 +1,7 @@
 //! The display, a core-0 kernel service (#684 First Light). No syscall and no capability reaches it: apps never see
-//! the panel. Stage 1: power, clocks, D-PHY up to stop state and the panel reset (`hw::dsi::up`), one CHECK row per
-//! fact so the bench can judge it without seeing the panel. A failure is unwound by the platform sequence and ends
+//! the panel. Stage 1: power, clocks, D-PHY up to stop state and the panel reset; stage 2: the host's command mode,
+//! BTA reads of the panel's id and power mode, and DCS writes with readbacks (`hw::dsi::up`). One CHECK row per fact
+//! so the bench can judge it without seeing the panel. A failure is unwound by the platform sequence and ends
 //! here as `disp.state FAIL off (<step>)`; boot carries on console-only.
 use crate::platform::{self, hw};
 use crate::{kcheck, kprintln};
@@ -33,18 +34,89 @@ impl Hw for Board {
 
 /// Bring the display path up as far as this stage goes. Never stops the kernel.
 pub fn up() {
+    c6();
     let r = hw::dsi::up(&mut Board, &mut |e| {
         row(&e);
         platform::flush();
     });
     match r {
-        Ok(up) => kcheck!("disp.state", Pass, "phy-up stage 1 in {} us", up.took_us),
+        Ok(up) => kcheck!("disp.state", Pass, "command mode, stage 2, in {} us", up.took_us),
         Err(f) => {
             kcheck!("disp.state", Fail, "off ({}) value={:#010x} waited={} us", f.step.name(), f.value, f.waited_us);
             kprintln!("kernel: display off ({}), console only", f.step.name());
         }
     }
     platform::flush();
+}
+
+/// The C6 boots its own flash image, which lights the backlight (GPIO15, 30 %) as its first action, before any P4
+/// traffic (display-spec 1c; owner decision (a), 2026-12-03). Its radio services idle until the P4 configures them,
+/// which this kernel never does. The same release and rows as the check images.
+fn c6() {
+    hw::c6::release();
+    let (strap, en) = (hw::c6::strap_level(), hw::c6::en_level());
+    kcheck!("c6.strap", if strap { Pass } else { Fail }, "gpio13 level={}", strap as u8);
+    kcheck!("c6.en", if en { Pass } else { Fail }, "gpio12 level={}", en as u8);
+}
+
+/// Row ids for the panel commands stage 2 sends.
+fn cmd_id(cmd: u8, write: bool) -> &'static str {
+    match (cmd, write) {
+        (0x04, false) => "disp.id.rddid",
+        (0xDA, false) => "disp.id.rdid1",
+        (0xDB, false) => "disp.id.rdid2",
+        (0xDC, false) => "disp.id.rdid3",
+        (0x0A, false) => "disp.pm",
+        (0x0C, false) => "disp.rb.colmod",
+        (0x0B, false) => "disp.rb.madctl",
+        (0x3A, true) => "disp.wr.colmod",
+        (0x36, true) => "disp.wr.madctl",
+        (0x2A, true) => "disp.wr.caset",
+        (_, false) => "disp.rd",
+        (_, true) => "disp.wr",
+    }
+}
+
+/// A read is evidence, never a failure (display-spec 4): INFO, except a readback that shows its write took.
+fn read_row(cmd: u8, r: &Result<hw::dsi::dcs::Read, hw::dsi::dcs::ReadFail>) {
+    let id = cmd_id(cmd, false);
+    match r {
+        Ok(r) => {
+            let want = match cmd {
+                0x0C => Some(0x55),
+                0x0B => Some(0x00),
+                _ => None,
+            };
+            let v = if want.is_some() && want == r.bytes[..r.n].first().copied() { Pass } else { Info };
+            kcheck!(
+                id,
+                v,
+                "{:#04x} -> {:02x?} in {} us st0={:#x} st1={:#x}",
+                cmd,
+                &r.bytes[..r.n],
+                r.us,
+                r.errs.st0,
+                r.errs.st1
+            )
+        }
+        Err(f) => kcheck!(
+            id,
+            Info,
+            "{:#04x} no answer ({}) in {} us status={:#x} st0={:#x} st1={:#x}",
+            cmd,
+            if f.fifo {
+                "fifo full"
+            } else if f.lp_rx_timeout {
+                "lp rx timeout"
+            } else {
+                "timebox"
+            },
+            f.us,
+            f.status,
+            f.errs.st0,
+            f.errs.st1
+        ),
+    }
 }
 
 fn row(e: &Event) {
@@ -75,9 +147,9 @@ fn row(e: &Event) {
             c.peri_clk_ctrl03
         ),
         Event::Id(i) => {
-            let want = i.version == hw::dsi::regs::VERSION_RESET
+            let known = hw::dsi::regs::VERSIONS_KNOWN.contains(&i.version)
                 && i.brg_dma_req_cfg & hw::dsi::regs::BRG_BURST_LEN == hw::dsi::regs::BRG_BURST_LEN_RESET;
-            let v = if want { Pass } else { Info };
+            let v = if known { Pass } else { Info };
             kcheck!("disp.dsi.id", v, "version={:#010x} brg_dma_req_cfg={:#010x}", i.version, i.brg_dma_req_cfg)
         }
         Event::Phy(p) => kcheck!(
@@ -95,6 +167,26 @@ fn row(e: &Event) {
         Event::Reset { released, took_us } => {
             let v = if released { Pass } else { Fail };
             kcheck!("disp.rst", v, "gpio17 pulse 5/10/120 ms, reads {} after, {} us", if released { 0 } else { 1 }, took_us)
+        }
+        Event::Host(w) => kcheck!(
+            "disp.host",
+            Pass,
+            "mode={:#x} lpclk={:#x} tmr={:#010x} tmr_lpclk={:#010x} pckhdl={:#x} clkmgr={:#06x} to_cnt={:#x} rd_time={} if={:#06x} cmd_mode={:#010x}",
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
+            w[5],
+            w[6],
+            w[7],
+            w[8],
+            w[9]
+        ),
+        Event::Read(cmd, ref r) => read_row(cmd, r),
+        Event::Write(cmd, n, s) => {
+            let v = if s.errs.st0 == 0 && s.errs.st1 == 0 { Pass } else { Info };
+            kcheck!(cmd_id(cmd, true), v, "{:#04x} {} params in {} us st0={:#x} st1={:#x}", cmd, n, s.us, s.errs.st0, s.errs.st1)
         }
         Event::Unwound(s) => kcheck!("disp.unwind", Info, "{} and everything before it undone", s.name()),
     }

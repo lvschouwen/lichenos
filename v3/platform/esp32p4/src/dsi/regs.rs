@@ -70,22 +70,69 @@ pub const RST_EN_DSI_BRG: u32 = 1 << 26;
 
 // ---- DSI host (DW MIPI DSI) -----------------------------------------------------------------------------------------
 pub const HOST: usize = 0x500A_0000;
-/// `version`, RO: "130*", DW DSI 1.30a.
+/// `version`, RO. The hw_ver1 header's reset value is "130*" (DW DSI 1.30a); the badge's rev 1.0 chip reads "141*"
+/// (1.41a, stage 1 bench 2026-12-03) and its registers behave as the header describes. Both are known.
 pub const VERSION: usize = HOST;
-pub const VERSION_RESET: u32 = 0x3133_302A;
+pub const VERSIONS_KNOWN: [u32; 2] = [0x3134_312A, 0x3133_302A];
 /// `pwr_up.shutdownz` bit 0.
 pub const PWR_UP: usize = HOST + 0x004;
+/// `clkmgr_cfg`: `tx_esc_clk_division` [7:0], `to_clk_division` [15:8].
+pub const CLKMGR_CFG: usize = HOST + 0x008;
+/// `pckhdl_cfg`: `eotp_tx_en` b0, `bta_en` b2, `ecc_rx_en` b3, `crc_rx_en` b4, `eotp_tx_lp_en` b5.
+pub const PCKHDL_CFG: usize = HOST + 0x02C;
+pub const EOTP_TX_EN: u32 = 1 << 0;
+pub const BTA_EN: u32 = 1 << 2;
+pub const ECC_RX_EN: u32 = 1 << 3;
+pub const CRC_RX_EN: u32 = 1 << 4;
+pub const EOTP_TX_LP_EN: u32 = 1 << 5;
+/// `gen_vcid.gen_vcid_rx` [1:0].
+pub const GEN_VCID: usize = HOST + 0x030;
 /// `mode_cfg.cmd_video_mode` bit 0: 1 = command mode.
 pub const MODE_CFG: usize = HOST + 0x034;
+/// `cmd_mode_cfg`: `ack_rqst_en` b1, every generic and DCS transfer in LP (bits 8-14, 16-19) and `max_rd_pkt_size`
+/// b24 in LP, `tear_fx_en` 0 (`esp_lcd_new_panel_io_dbi`).
+pub const CMD_MODE_CFG: usize = HOST + 0x068;
+pub const CMD_MODE_LP_ACK: u32 = 0x010F_7F02;
+/// `gen_hdr`: `(wc_msb << 16) | (wc_lsb << 8) | (vc << 6) | dt`.
+pub const GEN_HDR: usize = HOST + 0x06C;
+/// `gen_pld_data`: the payload FIFO, written for long packets, read for responses.
+pub const GEN_PLD_DATA: usize = HOST + 0x070;
+/// `cmd_pkt_status`.
+pub const CMD_PKT_STATUS: usize = HOST + 0x074;
+pub const GEN_CMD_EMPTY: u32 = 1 << 0;
+pub const GEN_CMD_FULL: u32 = 1 << 1;
+pub const GEN_PLD_W_EMPTY: u32 = 1 << 2;
+pub const GEN_PLD_W_FULL: u32 = 1 << 3;
+pub const GEN_PLD_R_EMPTY: u32 = 1 << 4;
+pub const GEN_RD_CMD_BUSY: u32 = 1 << 6;
+/// `to_cnt_cfg`: `lprx_to_cnt` [15:0], `hstx_to_cnt` [31:16]; then the hs_rd, lp_rd, hs_wr, lp_wr and bta timeout
+/// counts, one word each at 0x07C..0x08C.
+pub const TO_CNT_CFG: usize = HOST + 0x078;
+pub const RD_WR_BTA_TO: [usize; 5] = [HOST + 0x07C, HOST + 0x080, HOST + 0x084, HOST + 0x088, HOST + 0x08C];
+/// `lpclk_ctrl`: `phy_txrequestclkhs` b0, `auto_clklane_ctrl` b1.
+pub const LPCLK_CTRL: usize = HOST + 0x094;
+/// `phy_tmr_lpclk_cfg`: clock lane lp2hs [9:0], hs2lp [25:16].
+pub const PHY_TMR_LPCLK_CFG: usize = HOST + 0x098;
+/// `phy_tmr_cfg`: data lanes lp2hs [9:0], hs2lp [25:16].
+pub const PHY_TMR_CFG: usize = HOST + 0x09C;
+/// `int_st0`: ack_with_err_0..15 [15:0], D-PHY errors [20:16]. `int_st1`: to_hs_tx b0, to_lp_rx b1, ECC, CRC, packet
+/// size, EoTp, dpi_pld_wr_err b7, gen_* FIFO errors b8-12, dpi_buff_pld_under b19. Read once per command and OR-ed
+/// into a sticky log: whether they clear on read is not settled (the header says RO).
+pub const INT_ST0: usize = HOST + 0x0BC;
+pub const INT_ST1: usize = HOST + 0x0C0;
+pub const TO_LP_RX: u32 = 1 << 1;
+/// `phy_tmr_rd_cfg.max_rd_time` [14:0].
+pub const PHY_TMR_RD_CFG: usize = HOST + 0x0F4;
 /// `phy_rstz`: `phy_shutdownz` b0, `phy_rstz` b1, `phy_enableclk` b2, `phy_forcepll` b3.
 pub const PHY_RSTZ: usize = HOST + 0x0A0;
 pub const PHY_SHUTDOWNZ: u32 = 1 << 0;
 pub const PHY_RSTZ_BIT: u32 = 1 << 1;
 pub const PHY_ENABLECLK: u32 = 1 << 2;
 pub const PHY_FORCEPLL: u32 = 1 << 3;
-/// `phy_if_cfg.n_lanes` [1:0] = data lanes - 1.
+/// `phy_if_cfg.n_lanes` [1:0] = data lanes - 1, `phy_stop_wait_time` [15:8].
 pub const PHY_IF_CFG: usize = HOST + 0x0A4;
 pub const N_LANES: u32 = 3;
+pub const STOP_WAIT: u32 = 0xFF << 8;
 /// `phy_status`: `phy_lock` b0, clock lane stop b2, lane 0 stop b4, lane 1 stop b7
 /// (`mipi_dsi_phy_ll_are_lanes_stopped` for two lanes).
 pub const PHY_STATUS: usize = HOST + 0x0B0;

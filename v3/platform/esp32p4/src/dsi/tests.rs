@@ -1,12 +1,16 @@
-//! Stage 1 against a fake register file and clock: the happy path's writes, and every timeout ending in an unwind
-//! and a return (the console-only degrade), never a hang.
+//! Stages 1 and 2 against a fake register file, clock and panel: the happy path's writes, and every timeout ending in
+//! an unwind and a return (the console-only degrade), never a hang.
 extern crate std;
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::vec;
 use std::vec::Vec;
 
 /// Registers hold what was written (reset values preset); `phy_status` is synthesised from the clock. Every
-/// `now_us` advances the clock by `step_us` (5 µs: the 135 ms reset stays under the test poll backstop) until `freeze_at`, after which it stands still (a stopped timer).
+/// `now_us` advances the clock by `step_us` (5 µs: the 135 ms reset stays under the test poll backstop) until
+/// `freeze_at`, after which it stands still (a stopped timer). The panel answers a DCS read from `answers`; a
+/// command it has no answer for raises the host's LP receive timeout, or nothing at all when `bta_silent`.
+/// `cmd_stuck` keeps the command FIFO from ever draining.
 struct Fake {
     regs: HashMap<usize, u32>,
     writes: Vec<(usize, u32)>,
@@ -19,11 +23,16 @@ struct Fake {
     phy_on_at: Option<u64>,
     lock_after: Option<u64>,
     stop_after: Option<u64>,
+    answers: HashMap<u8, Vec<u8>>,
+    rx: VecDeque<u32>,
+    lp_rx_pending: bool,
+    bta_silent: bool,
+    cmd_stuck: bool,
 }
 impl Fake {
     fn new() -> Fake {
         let mut regs = HashMap::new();
-        regs.insert(VERSION, VERSION_RESET);
+        regs.insert(VERSION, VERSIONS_KNOWN[0]);
         regs.insert(BRG_DMA_REQ_CFG, BRG_BURST_LEN_RESET);
         regs.insert(REF_CLK_CTRL1, REF_240M_EN | (REF_20M_DIV_RESET << REF_20M_DIV_SHIFT));
         regs.insert(REF_CLK_CTRL2, REF_20M_EN);
@@ -41,7 +50,17 @@ impl Fake {
             phy_on_at: None,
             lock_after: Some(300),
             stop_after: Some(600),
+            answers: [(0x04, vec![0x38, 0x21, 0x1F]), (0x0A, vec![0x08]), (0x0C, vec![0x55]), (0x0B, vec![0x00])]
+                .into_iter()
+                .collect(),
+            rx: VecDeque::new(),
+            lp_rx_pending: false,
+            bta_silent: false,
+            cmd_stuck: false,
         }
+    }
+    fn headers(&self) -> Vec<u32> {
+        self.wrote(GEN_HDR)
     }
     fn wrote(&self, addr: usize) -> Vec<u32> {
         self.writes.iter().filter(|w| w.0 == addr).map(|w| w.1).collect()
@@ -55,11 +74,25 @@ impl Hw for Fake {
             return (if after(self.lock_after) { PHY_LOCK } else { 0 })
                 | (if after(self.stop_after) { PHY_STOPSTATE_2LANES } else { 0 });
         }
-        *self.regs.get(&addr).unwrap_or(&0)
+        match addr {
+            CMD_PKT_STATUS if self.cmd_stuck => 0,
+            CMD_PKT_STATUS => GEN_CMD_EMPTY | GEN_PLD_W_EMPTY | if self.rx.is_empty() { GEN_PLD_R_EMPTY } else { 0 },
+            GEN_PLD_DATA => self.rx.pop_front().unwrap_or(0),
+            INT_ST1 => core::mem::take(&mut self.lp_rx_pending) as u32 * TO_LP_RX,
+            _ => *self.regs.get(&addr).unwrap_or(&0),
+        }
     }
     fn write(&mut self, addr: usize, v: u32) {
         self.writes.push((addr, v));
         self.regs.insert(addr, v);
+        if addr == GEN_HDR && v & 0x3F == dcs::DT_DCS_READ_0 as u32 {
+            match self.answers.get(&((v >> 8) as u8)) {
+                Some(b) => {
+                    b.chunks(4).for_each(|c| self.rx.push_back(c.iter().rev().fold(0, |w, x| w << 8 | *x as u32)))
+                }
+                None => self.lp_rx_pending = !self.bta_silent,
+            }
+        }
         if addr == PHY_TST_CTRL1 && v == 0x81 {
             self.phy_on_at = Some(self.now); // the last PLL write: the PLL starts locking
         }
@@ -100,7 +133,7 @@ fn happy_path_locks_stops_and_resets_the_panel() {
     // the panel reset pulse: low, low, high, low; the 135 ms of waits are in the total
     assert_eq!(f.gpio, [(17, false), (17, false), (17, true), (17, false)]);
     assert!(up.took_us >= RESET_PRE_US + RESET_PULSE_US + RESET_POST_US + LDO_SETTLE_US);
-    assert_eq!(evs.len(), 6);
+    assert_eq!(evs.len(), 6 + 1 + 5 + 3 + 2);
     assert!(matches!(evs[5], Event::Reset { released: true, .. }));
     // the LDO: 9/6 uncalibrated, enabled, software owned, the current limit off again
     let Event::Ldo(l) = evs[0] else { panic!("{:?}", evs[0]) };
@@ -119,7 +152,7 @@ fn clocks_and_phy_words_are_the_specs() {
     assert_eq!(f.regs[&PERI_CLK_CTRL02] >> 30, 0);
     assert_eq!(f.regs[&SOC_CLK_CTRL1], DSI_SYS_CLK_EN);
     assert_eq!(f.wrote(HP_RST_EN0), [RST_EN_DSI_BRG, 0]); // the bridge reset pulse
-    assert_eq!(f.regs[&PHY_IF_CFG], 1);
+    assert_eq!(f.regs[&PHY_IF_CFG], 0x3F01);
     assert_eq!(f.regs[&PWR_UP], 1);
     assert_eq!(f.wrote(PHY_RSTZ), [0x1, 0x1, 0x3, 0x7, 0xF]);
     // the test interface: per pair, testen + address, then the data; in IDF's order
@@ -238,4 +271,121 @@ fn a_reset_pin_that_stays_high_fails_and_unwinds() {
     let e = up(&mut s, &mut |_| {}).unwrap_err();
     assert_eq!((e.step, e.value), (Step::Reset, 1));
     assert_eq!(s.0.regs[&PWR_UP], 0);
+}
+
+// ---- stage 2 ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn packets_are_idfs() {
+    let p = dcs::encode(0x11, &[]).unwrap();
+    assert_eq!((p.hdr, p.n_words), (0x0000_1105, 0)); // short write 0: cmd in the low header byte
+    let p = dcs::encode(0xBC, &[0x4E]).unwrap();
+    assert_eq!((p.hdr, p.n_words), (0x004E_BC15, 0)); // short write 1, vendor command too
+    let p = dcs::encode(0xB9, &[0xF1, 0x12, 0x83]).unwrap();
+    assert_eq!((p.hdr, &p.words[..p.n_words]), (0x0000_0439, &[0x8312_F1B9][..]));
+    let p = dcs::encode(0x2A, &[0, 0, 2, 0xCF]).unwrap();
+    assert_eq!((p.hdr, &p.words[..p.n_words]), (0x0000_0539, &[0x0200_002A, 0xCF][..]));
+    let long = [0xAAu8; 127];
+    assert_eq!(dcs::encode(0xE9, &long).unwrap().n_words, 32);
+    assert_eq!(dcs::encode(0xE9, &[0; 128]), None);
+}
+
+#[test]
+fn unpack_is_little_endian_and_bounded() {
+    let mut out = [0u8; dcs::MAX_READ];
+    assert_eq!(dcs::unpack(&[0x001F_2138], 3, &mut out), 3);
+    assert_eq!(out[..3], [0x38, 0x21, 0x1F]);
+    assert_eq!(dcs::unpack(&[0x0403_0201, 0x0807_0605], 9, &mut out), 4);
+}
+
+#[test]
+fn host_setup_and_command_mode_words() {
+    let mut f = Fake::new();
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let Some(Event::Host(w)) = evs.iter().find(|e| matches!(e, Event::Host(_))) else { panic!() };
+    assert_eq!(w[..], [1, 3, 0x0032_0068, 0x002E_0080, 0x19, 0x0D07, 0x7FFF, 6000, 0x3F01, 0x010F_7F02]);
+    for a in RD_WR_BTA_TO {
+        assert_eq!(f.regs[&a], 0);
+    }
+}
+
+#[test]
+fn reads_then_writes_then_readbacks() {
+    let mut f = Fake::new();
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    // each read: Set Maximum Return Packet Size (len), then DCS read 0 (cmd)
+    let h = f.headers();
+    assert_eq!(h[..4], [0x0000_0337, 0x0000_0406, 0x0000_0137, 0x0000_DA06]);
+    // the three writes after the five reads, then the two readbacks
+    assert_eq!(h[10..13], [0x0055_3A15, 0x0000_3615, 0x0000_0539]);
+    assert_eq!(h[13..], [0x0000_0137, 0x0000_0C06, 0x0000_0137, 0x0000_0B06]);
+    let reads: Vec<_> =
+        evs.iter().filter_map(|e| if let Event::Read(c, r) = e { Some((*c, *r)) } else { None }).collect();
+    let id = reads[0].1.unwrap();
+    assert_eq!((id.n, &id.bytes[..3]), (3, &[0x38, 0x21, 0x1F][..]));
+    assert!(reads[1].1.unwrap_err().lp_rx_timeout); // RDID1 has no answer in the fake: the LP receive timeout
+    assert!(reads[1].1.unwrap_err().us < dcs::READ_US);
+    assert_eq!((reads[5].0, reads[5].1.unwrap().bytes[0]), (0x0C, 0x55)); // COLMOD took
+                                                                          // bta_en goes back off after every read; the writes run without it, as v2's
+    assert_eq!(f.regs[&PCKHDL_CFG] & BTA_EN, 0);
+    assert_eq!(f.regs[&GEN_VCID] & 3, 0);
+    assert_eq!(f.regs[&MODE_CFG], 1);
+}
+
+#[test]
+fn a_silent_bta_costs_the_timebox_and_is_never_a_failure() {
+    let mut f = Fake::new();
+    f.answers.clear();
+    f.bta_silent = true;
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let fails: Vec<_> =
+        evs.iter().filter_map(|e| if let Event::Read(_, Err(x)) = e { Some(*x) } else { None }).collect();
+    assert_eq!(fails.len(), 7);
+    assert!(fails.iter().all(|x| !x.lp_rx_timeout && x.us > dcs::READ_US && x.status & GEN_PLD_R_EMPTY != 0));
+}
+
+#[test]
+fn a_write_that_never_drains_fails_and_unwinds() {
+    let mut f = Fake::new();
+    let saved = (f.regs[&LDO_VO3], f.regs[&LDO_VO3_ANA]);
+    f.cmd_stuck = true;
+    let (r, evs) = run(&mut f);
+    let e = r.unwrap_err();
+    assert_eq!((e.step, e.value), (Step::Dcs, 0));
+    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Dcs)));
+    assert_unwound(&f, saved);
+    assert_eq!((f.regs[&PHY_RSTZ], f.regs[&PWR_UP]), (0, 0));
+}
+
+#[test]
+fn a_host_word_that_does_not_stick_fails_host_cfg() {
+    struct Deaf(Fake);
+    impl Hw for Deaf {
+        fn read(&mut self, a: usize) -> u32 {
+            if a == CLKMGR_CFG {
+                0
+            } else {
+                self.0.read(a)
+            }
+        }
+        fn write(&mut self, a: usize, v: u32) {
+            self.0.write(a, v)
+        }
+        fn now_us(&mut self) -> Option<u64> {
+            self.0.now_us()
+        }
+        fn gpio_out(&mut self, p: u32, l: bool) {
+            self.0.gpio_out(p, l)
+        }
+        fn gpio_in(&mut self, p: u32) -> bool {
+            self.0.gpio_in(p)
+        }
+    }
+    let mut d = Deaf(Fake::new());
+    let e = up(&mut d, &mut |_| {}).unwrap_err();
+    assert_eq!((e.step, e.value), (Step::HostCfg, 5));
+    assert!(d.0.headers().is_empty()); // no panel traffic
 }
