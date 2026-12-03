@@ -12,6 +12,8 @@
 #                                      linked for the P4 slots (#613)
 #   ./build.sh esp32p4 probe-622 check-a plus the #622 APM probe rows (bench only, never release):
 #                                target/lichen/esp32p4/kernel-probe-622.bin (+ .elf)
+#   ./build.sh esp32p4 crash-test prod that panics 5 s after every confirm (#681 checklist step 3, bench only):
+#                                target/lichen/esp32p4/kernel-crash-test.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -107,6 +109,7 @@ else
     check) checks ;;
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
     health-bench) kernel health-bench esp32p4,health-bench kernel-health-bench ;;
+    crash-test) kernel crash-test esp32p4,crash-test kernel-crash-test ;;
     both) kernel prod esp32p4 kernel; checks ;;
     *) echo "unknown profile $2 (prod, check or probe-622)" >&2; exit 2 ;;
   esac

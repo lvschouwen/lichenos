@@ -197,7 +197,11 @@ pub fn poll() {
     }
     if s.confirm {
         confirm();
+        #[cfg(feature = "crash-test")]
+        crash_test::arm(now);
     }
+    #[cfg(feature = "crash-test")]
+    crash_test::poll(now);
     if s.stable && ARMED.load(Ordering::Relaxed) {
         stable();
     }
@@ -205,6 +209,28 @@ pub fn poll() {
         kprintln!("kernel: core {core} heartbeat silent for {} ms", kc::HANG_MS);
         record(Kind::Hang, core, 0, 0, 0, 6);
         crate::platform::exit(6);
+    }
+}
+
+/// The #681 checklist kernel (feature `crash-test`): a recorded panic `AFTER_MS` after every confirm, before stable.
+#[cfg(feature = "crash-test")]
+mod crash_test {
+    use crate::global::Global;
+    const AFTER_MS: u64 = 5_000;
+    /// The panic's time, set by the confirm; core 0 only.
+    static AT: Global<Option<u64>> = Global::new(None);
+
+    pub fn arm(now: u64) {
+        // SAFETY: core 0's serve loop only; no other reference is live.
+        unsafe { *AT.get() = Some(now + AFTER_MS) };
+        crate::kprintln!("kernel: crash test: panic in {} ms (after the confirm, before stable)", AFTER_MS);
+    }
+
+    pub fn poll(now: u64) {
+        // SAFETY: as `arm`.
+        if unsafe { *AT.get() }.is_some_and(|t| now >= t) {
+            panic!("crash test: after the confirm");
+        }
     }
 }
 
