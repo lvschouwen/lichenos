@@ -6,6 +6,10 @@
 //! stage runs the command-mode order (`init_in_command_mode` in the Espressif driver: the table, then video), which
 //! display-spec section 5 keeps as the fallback. Stage 4 decides which order stays. Only writes are relied on: the
 //! power-mode read after the table is evidence.
+//!
+//! Display on is held back (review-684 M3): `init` stops after sleep out, so the glass is never driven with display
+//! on and no video behind it, a state v2 never ran and an image-retention / DC-bias risk if the badge sits on such an
+//! image. `display_on` sends the table's last entry once scan-out runs (stage 4), the order v2 used.
 use super::dcs::{self, DcsFail, Errs};
 use super::{bono, delay, Fail, Hw, Step};
 
@@ -15,7 +19,7 @@ pub const PRE: [(u8, &[u8], u16); 2] = [(0x36, &[0x00], 0), (0x3A, &[0x55], 0)];
 /// What the init did, for one row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitReport {
-    /// Commands sent (2 + the table).
+    /// Commands sent (2 + the table up to sleep out: 25).
     pub cmds: u32,
     /// The whole init, delays included.
     pub us: u64,
@@ -25,15 +29,33 @@ pub struct InitReport {
     pub errs: Errs,
 }
 
-/// Send `PRE` then `bono::INIT` in command mode, each bounded (`dcs::DONE_CMD_MODE_US`), each delay after its
-/// command. Err: `Step::Init` with value `index << 24 | cmd_pkt_status` (index into PRE ++ INIT; 0xFF_FFFF where a
-/// delay failed).
+/// The table without its last entry, display on.
+const UNTIL_SLEEP_OUT: &[(u8, &[u8], u16)] = bono::INIT.split_last().unwrap().1;
+const DISPLAY_ON: (u8, &[u8], u16) = bono::INIT[bono::INIT.len() - 1];
+const _: () = assert!(DISPLAY_ON.0 == 0x29 && UNTIL_SLEEP_OUT[UNTIL_SLEEP_OUT.len() - 1].0 == 0x11);
+
+/// Send `PRE` then `bono::INIT` up to and including sleep out in command mode, each bounded
+/// (`dcs::DONE_CMD_MODE_US`), each delay after its command. Err: `Step::Init` with value `index << 24 |
+/// cmd_pkt_status` (index into PRE ++ INIT; 0xFF_FFFF where a delay failed).
 pub fn init(hw: &mut impl Hw) -> Result<InitReport, Fail> {
+    send(hw, PRE.iter().chain(UNTIL_SLEEP_OUT.iter()), dcs::DONE_CMD_MODE_US)
+}
+
+/// Display on (the table's last entry and its 50 ms), for when video runs: `done_us` is the video-mode bound.
+pub fn display_on(hw: &mut impl Hw, done_us: u64) -> Result<InitReport, Fail> {
+    send(hw, core::iter::once(&DISPLAY_ON), done_us)
+}
+
+fn send<'a>(
+    hw: &mut impl Hw,
+    cmds: impl Iterator<Item = &'a (u8, &'a [u8], u16)>,
+    done_us: u64,
+) -> Result<InitReport, Fail> {
     let t0 = hw.now_us().unwrap_or(0);
     let mut r = InitReport { cmds: 0, us: 0, max_us: 0, errs: Errs::default() };
-    for (i, (cmd, params, ms)) in PRE.iter().chain(bono::INIT.iter()).enumerate() {
+    for (i, (cmd, params, ms)) in cmds.enumerate() {
         let fail = |v: u32| Fail { step: Step::Init, value: (i as u32) << 24 | (v & 0xFF_FFFF), waited_us: 0 };
-        let s = dcs::write(hw, *cmd, params, dcs::DONE_CMD_MODE_US).map_err(|e| match e {
+        let s = dcs::write(hw, *cmd, params, done_us).map_err(|e| match e {
             DcsFail::Fifo(v) | DcsFail::Done(v) => fail(v),
             DcsFail::TooLong => fail(0),
         })?;
@@ -49,5 +71,6 @@ pub fn init(hw: &mut impl Hw) -> Result<InitReport, Fail> {
     Ok(r)
 }
 
-/// RDDPM after the init: 0x9C by the DCS bits (booster on, sleep out, normal mode, display on). Evidence only.
-pub const PM_AFTER_INIT: u8 = 0x9C;
+/// RDDPM after the init: 0x98 by the DCS bits (booster on, sleep out, normal mode; display still off). Evidence
+/// only. After `display_on` it would be 0x9C.
+pub const PM_AFTER_INIT: u8 = 0x98;

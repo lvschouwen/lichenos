@@ -153,7 +153,7 @@ fn happy_path_locks_stops_and_resets_the_panel() {
     assert!(up.phy.lock_us >= 300 && up.phy.lock_us < PLL_LOCK_US);
     // the panel reset pulse: low, low, high, low; the 135 ms of waits are in the total
     assert_eq!(f.gpio, [(17, false), (17, false), (17, true), (17, false)]);
-    assert!(up.took_us >= RESET_PRE_US + RESET_PULSE_US + RESET_POST_US + LDO_SETTLE_US + 300_000);
+    assert!(up.took_us >= RESET_PRE_US + RESET_PULSE_US + RESET_POST_US + LDO_SETTLE_US + 250_000);
     assert_eq!(evs.len(), 6 + 1 + 5 + 3 + 2 + 2);
     assert!(matches!(evs[5], Event::Reset { released: true, .. }));
     // the LDO: 9/6 uncalibrated, enabled, software owned, the current limit off again
@@ -188,6 +188,11 @@ fn clocks_and_phy_words_are_the_specs() {
 }
 
 fn assert_unwound(f: &Fake, saved: (u32, u32)) {
+    assert_unwound_reset(f, saved, false)
+}
+
+/// `reset_held`: a failed init leaves the panel held in reset (GPIO17 high), any earlier failure leaves it released.
+fn assert_unwound_reset(f: &Fake, saved: (u32, u32), reset_held: bool) {
     assert_eq!(f.regs[&LDO_VO3], saved.0);
     assert_eq!(f.regs[&LDO_VO3_ANA], saved.1);
     assert_eq!(f.regs.get(&PERI_CLK_CTRL03).unwrap_or(&0) & (DPICLK_EN | DPHY_CFG_CLK_EN | DPHY_PLL_REFCLK_EN), 0);
@@ -196,7 +201,7 @@ fn assert_unwound(f: &Fake, saved: (u32, u32)) {
         assert_eq!(f.regs[&SOC_CLK_CTRL1] & DSI_SYS_CLK_EN, 0);
         assert_ne!(f.regs[&HP_RST_EN0] & RST_EN_DSI_BRG, 0);
     }
-    assert_eq!(f.gpio.last(), Some(&(17, false)));
+    assert_eq!(f.gpio.last(), Some(&(17, reset_held)));
 }
 
 #[test]
@@ -440,23 +445,25 @@ fn init_sends_madctl_colmod_then_the_table_with_its_delays() {
     let (r, evs) = run(&mut f);
     r.unwrap();
     let h = f.headers();
-    let init = &h[STAGE2_HEADERS..STAGE2_HEADERS + 26];
+    let init = &h[STAGE2_HEADERS..STAGE2_HEADERS + 25];
     assert_eq!(init[..2], [0x0000_3615, 0x0055_3A15]);
     let want: Vec<u32> = bono::INIT.iter().map(|c| dcs::encode(c.0, c.1).unwrap().hdr).collect();
-    assert_eq!(init[2..], want[..]);
-    assert_eq!(init[24..], [0x0000_1105, 0x0000_2905]);
+    assert_eq!(init[2..], want[..23]);
+    assert_eq!(init[24], 0x0000_1105);
+    // review-684 M3: display on never goes out in command mode
+    assert!(!h.contains(&0x0000_2905));
     // the long writes' payload went out in order: E9's 64 bytes are 16 words starting C8 10 0A after the command
     let pld = f.wrote(GEN_PLD_DATA);
     let e9 = dcs::encode(0xE9, bono::INIT[19].1).unwrap();
     assert!(pld.windows(16).any(|w| w == &e9.words[..16]));
-    // the 250 ms after sleep out and the 50 ms after display on
     let at = |v: u32| f.writes.iter().position(|w| w == &(GEN_HDR, v)).unwrap();
-    let (i11, i29) = (at(0x1105), at(0x2905));
-    assert!(f.times[i29] - f.times[i11] >= 250_000);
-    assert!(*f.times.last().unwrap() - f.times[i29] >= 50_000);
+    let i11 = at(0x1105);
+    // the 250 ms after sleep out: the power-mode read's header comes after it
+    let i_pm = f.writes.iter().rposition(|w| w == &(GEN_HDR, 0x0000_0A06)).unwrap();
+    assert!(f.times[i_pm] - f.times[i11] >= 250_000);
     let Some(Event::Init(rep)) = evs.iter().find(|e| matches!(e, Event::Init(_))) else { panic!() };
-    assert_eq!(rep.cmds, 26);
-    assert!(rep.us >= 300_000);
+    assert_eq!(rep.cmds, 25);
+    assert!(rep.us >= 250_000);
     assert!(matches!(evs[evs.len() - 1], Event::PowerMode(Ok(_))));
 }
 
@@ -469,8 +476,17 @@ fn an_init_command_that_never_drains_names_its_index_and_unwinds() {
     let e = r.unwrap_err();
     assert_eq!((e.step, e.value >> 24), (Step::Init, 5));
     assert_eq!(evs.last(), Some(&Event::Unwound(Step::Init)));
-    assert_unwound(&f, saved);
+    // review-684 L7: the half-programmed panel is held in reset
+    assert_unwound_reset(&f, saved, true);
     assert!(!f.headers().contains(&0x0000_1105)); // never got to sleep out
+}
+
+#[test]
+fn display_on_is_the_tables_last_entry_with_its_delay() {
+    let mut f = Fake::new();
+    let r = panel::display_on(&mut f, 100_000).unwrap();
+    assert_eq!((f.headers(), r.cmds), (vec![0x0000_2905], 1));
+    assert!(r.us >= 50_000);
 }
 
 // ---- review-684 M2: the read FIFO -------------------------------------------------------------------------------------

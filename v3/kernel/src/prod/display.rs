@@ -1,9 +1,9 @@
 //! The display, a core-0 kernel service (#684 First Light). No syscall and no capability reaches it: apps never see
 //! the panel. Stage 1: power, clocks, D-PHY up to stop state and the panel reset; stage 2: the host's command mode,
 //! BTA reads of the panel's id and power mode, and DCS writes with readbacks; stage 3: the ST7703 init (BONO table)
-//! in command mode, then its power mode read back (`hw::dsi::up`). One CHECK row per fact
-//! so the bench can judge it without seeing the panel. A failure is unwound by the platform sequence and ends
-//! here as `disp.state FAIL off (<step>)`; boot carries on console-only.
+//! in command mode up to sleep out (display on waits for scan-out, review-684 M3), then its power mode read back
+//! (`hw::dsi::up`). One CHECK row per fact so the bench can judge it without seeing the panel. A failure is unwound
+//! by the platform sequence and ends here as `disp.state FAIL off (<step>)`; boot carries on console-only.
 use crate::platform::{self, hw};
 use crate::{kcheck, kprintln};
 use hw::dsi::{Event, Hw};
@@ -41,7 +41,9 @@ pub fn up() {
         platform::flush();
     });
     match r {
-        Ok(up) => kcheck!("disp.state", Pass, "panel initialised in command mode, stage 3, in {} us", up.took_us),
+        Ok(up) => {
+            kcheck!("disp.state", Pass, "panel initialised to sleep out in command mode, stage 3, in {} us", up.took_us)
+        }
         Err(f) => {
             kcheck!("disp.state", Fail, "off ({}) value={:#010x} waited={} us", f.step.name(), f.value, f.waited_us);
             kprintln!("kernel: display off ({}), console only", f.step.name());
@@ -197,7 +199,7 @@ fn row(e: &Event) {
             kcheck!(
                 "disp.init",
                 v,
-                "madctl 00, colmod 55, bono table: {} cmds in {} us (slowest {} us) st0={:#x} st1={:#x}",
+                "madctl 00, colmod 55, bono table to sleep out (display on waits for video): {} cmds in {} us (slowest {} us) st0={:#x} st1={:#x}",
                 r.cmds,
                 r.us,
                 r.max_us,
@@ -209,7 +211,7 @@ fn row(e: &Event) {
             Ok(r) => {
                 let pm = r.bytes[..r.n].first().copied();
                 let v = if pm == Some(hw::dsi::panel::PM_AFTER_INIT) { Pass } else { Info };
-                kcheck!("disp.pm.init", v, "rddpm {:02x?} (want 9c) in {} us stale={}", &r.bytes[..r.n], r.us, r.stale)
+                kcheck!("disp.pm.init", v, "rddpm {:02x?} (want 98) in {} us stale={}", &r.bytes[..r.n], r.us, r.stale)
             }
             Err(f) => kcheck!("disp.pm.init", Info, "rddpm no answer in {} us lp_rx_timeout={}", f.us, f.lp_rx_timeout),
         },
