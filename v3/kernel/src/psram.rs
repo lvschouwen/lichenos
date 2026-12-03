@@ -88,7 +88,18 @@ pub fn up() -> Result<psram::Info, &'static str> {
         return Err("map");
     }
     with(|a| a.configure(EXEC_ARENA, DATA_ARENA)).map_err(|_| "arenas")?;
+    UP.store(true, core::sync::atomic::Ordering::Release);
     Ok(info)
+}
+
+/// Set once `up` succeeded: PSRAM initialised, the window mapped, the arenas configured.
+static UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether `up` succeeded this boot. The display (#684) asks before it touches its framebuffer: with PSRAM down the
+/// window may be unmapped, and a store there would fault instead of degrading.
+#[cfg_attr(feature = "check", allow(dead_code))] // the display is prod-only so far
+pub fn is_up() -> bool {
+    UP.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Halt unless on core 0 outside any trap handler: the allocator's `Global` is unlocked (a trap that used it would

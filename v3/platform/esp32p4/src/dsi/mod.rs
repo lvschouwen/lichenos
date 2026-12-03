@@ -5,6 +5,8 @@
 //! sequence is display-spec sections 1-3, itself IDF v6.1's `esp_lcd_new_dsi_bus` with v2's configuration.
 //! Stage 2, `link` and `dcs`: the host's command-mode setup, DCS writes and BTA reads of the panel (section 4).
 //! Stage 3, `panel` and `bono`: the ST7703 init in command mode (section 5).
+//! Stage 4, `video`: DPI scan-out from the kernel's framebuffer in DW-GDMA reload mode, display on behind it, and a
+//! frame count (section 6).
 //!
 //! The sequence is written against `Hw`, so the host tests drive it with a fake register file and clock: every wait
 //! is bounded by time AND by a poll backstop (a timer that stops must not hang the boot), and a failure unwinds what
@@ -18,6 +20,7 @@ pub mod pll;
 pub mod regs;
 #[cfg(test)]
 mod tests;
+pub mod video;
 
 use regs::*;
 
@@ -70,6 +73,12 @@ pub enum Step {
     Dcs,
     /// Stage 3: an init command did not leave the FIFOs (value: see `panel::init`).
     Init,
+    /// Stage 4: the DMA reset or a video word (value: see `video::VideoFail`, packed by `video_fail`).
+    Video,
+    /// Stage 4: display on did not go out in video mode (value as `Init`).
+    DisplayOn,
+    /// Stage 4: the engine did not move or reported an error over the scan window (value: `ch0 int_st0`).
+    Scan,
 }
 impl Step {
     pub const fn name(self) -> &'static str {
@@ -85,6 +94,9 @@ impl Step {
             Step::HostCfg => "host-cfg",
             Step::Dcs => "dcs",
             Step::Init => "init",
+            Step::Video => "video",
+            Step::DisplayOn => "display-on",
+            Step::Scan => "scan",
         }
     }
 }
@@ -155,6 +167,12 @@ pub enum Event {
     Init(panel::InitReport),
     /// Stage 3: RDDPM after the init (evidence only).
     PowerMode(Result<dcs::Read, dcs::ReadFail>),
+    /// Stage 4: scan-out programmed and started (words read back).
+    Video(video::VideoReport),
+    /// Stage 4: display on, sent in video mode.
+    DisplayOn(panel::InitReport),
+    /// Stage 4: the frame count over the scan window (tier 2).
+    Scan(video::Scan),
     /// The failure was unwound down to and including this step.
     Unwound(Step),
 }
@@ -164,6 +182,8 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Up {
     pub phy: PhyReport,
+    /// The tier-2 reading: running, but possibly off-rate or underrunning (`Scan::healthy`).
+    pub scan: video::Scan,
     pub took_us: u64,
 }
 
@@ -226,8 +246,17 @@ pub fn delay(hw: &mut impl Hw, us: u64) -> bool {
     false
 }
 
-/// The display bring-up so far (stages 1 to 3). On failure everything done so far is unwound (`unwind`) before it returns.
-pub fn up(hw: &mut impl Hw, ev: &mut dyn FnMut(Event)) -> Result<Up, Fail> {
+/// The scan window: 1 s as display-spec step 9 (about 62 frames). Host tests use a short one.
+#[cfg(not(test))]
+pub const SCAN_US: u64 = 1_000_000;
+#[cfg(test)]
+pub const SCAN_US: u64 = 200_000;
+/// A command's completion bound in video mode: LP commands only go out in blanking, a frame is 16 ms.
+pub const DONE_VIDEO_MODE_US: u64 = 100_000;
+
+/// The display bring-up so far (stages 1 to 4), scanning out of `src` (the framebuffer, cleared and written back by
+/// the caller). On failure everything done so far is unwound (`unwind`) before it returns.
+pub fn up(hw: &mut impl Hw, src: video::Source, ev: &mut dyn FnMut(Event)) -> Result<Up, Fail> {
     // The panel reset pin is driven to its released level first, as `esp_lcd_new_panel_st7703` does.
     hw.gpio_out(PANEL_RESET_PIN, false);
     let Some(t0) = hw.now_us() else { return Err(Fail { step: Step::Timer, value: 0, waited_us: 0 }) };
@@ -236,10 +265,11 @@ pub fn up(hw: &mut impl Hw, ev: &mut dyn FnMut(Event)) -> Result<Up, Fail> {
         link::link(hw, ev)?;
         ev(Event::Init(panel::init(hw)?));
         ev(Event::PowerMode(dcs::read(hw, 0x0A, 1)));
-        Ok(phy)
+        let scan = scan_out(hw, src, ev)?;
+        Ok((phy, scan))
     });
     match r {
-        Ok(phy) => Ok(Up { phy, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0) }),
+        Ok((phy, scan)) => Ok(Up { phy, scan, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0) }),
         Err(f) => {
             unwind(hw, f.step, saved_ldo);
             ev(Event::Unwound(f.step));
@@ -271,6 +301,31 @@ fn sequence(hw: &mut impl Hw, ev: &mut dyn FnMut(Event), saved_ldo: (u32, u32)) 
         Some(true) => Ok(phy),
         Some(false) => Err(fail(Step::Reset, 1, took_us)),
         None => Err(fail(Step::Reset, 0, took_us)),
+    }
+}
+
+/// Stage 4: start scan-out, then display on behind it (v2's order: the glass only ever shows a driven stream), then
+/// count frames. A count that shows the engine dead fails the step; a live but off-rate or underrunning scan is
+/// reported, not unwound, so the owner can still look at it.
+fn scan_out(hw: &mut impl Hw, src: video::Source, ev: &mut dyn FnMut(Event)) -> Result<video::Scan, Fail> {
+    let v = video::start(hw, src).map_err(|e| Fail { step: Step::Video, value: video_fail(e), waited_us: 0 })?;
+    ev(Event::Video(v));
+    let on = panel::display_on(hw, DONE_VIDEO_MODE_US).map_err(|f| Fail { step: Step::DisplayOn, ..f })?;
+    ev(Event::DisplayOn(on));
+    let s = video::measure(hw, SCAN_US);
+    ev(Event::Scan(s));
+    if s.dead() {
+        return Err(Fail { step: Step::Scan, value: s.dma_st, waited_us: s.window_us });
+    }
+    Ok(s)
+}
+
+/// `VideoFail` as one word: kind in the top byte (1 DMA reset, 2 host word, 3 program), detail below.
+pub fn video_fail(e: video::VideoFail) -> u32 {
+    match e {
+        video::VideoFail::DmaReset(v) => 1 << 24 | (v & 0xFF_FFFF),
+        video::VideoFail::HostWord(i) => 2 << 24 | i as u32,
+        video::VideoFail::Program(v) => 3 << 24 | (v & 0xFF_FFFF),
     }
 }
 
@@ -390,11 +445,16 @@ fn panel_reset(hw: &mut impl Hw) -> Option<bool> {
     Some(!hw.gpio_in(PANEL_RESET_PIN))
 }
 
-/// Undo the bring-up in reverse (display-spec section 10) for a failure at `at`: host to command mode and the PHY
+/// Undo the bring-up in reverse (display-spec section 10) for a failure at `at`: scan-out stopped (DMA channel off,
+/// bridge DPI output and bridge off, DW-GDMA in reset and unclocked), host to command mode and the PHY
 /// and host powered down, the PHY and DPI clocks off, the bridge back in reset and the DSI APB clock off (review-684
 /// L5: nothing reads the DSI registers after this), the LDO words as they were before, the panel reset pin low, or
 /// held asserted (high) after a failed init (L7).
 pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) {
+    if at >= Step::Video {
+        video::stop(hw);
+        video::power_off(hw);
+    }
     if at >= Step::PllLock {
         hw.write(MODE_CFG, 1);
         hw.write(PHY_RSTZ, 0);

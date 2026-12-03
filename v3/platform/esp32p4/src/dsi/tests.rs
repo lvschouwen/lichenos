@@ -33,6 +33,16 @@ struct Fake {
     lp_rx_pending: bool,
     bta_silent: bool,
     cmd_stuck: bool,
+    /// Scan-out: when the channel was enabled (None: stopped), and the failure knobs.
+    scan_at: Option<u64>,
+    dma_dead: bool,
+    /// The block-progress counter stands still while the engine runs (the bridge FIFO still moves).
+    status_frozen: bool,
+    dma_err: bool,
+    underrun: bool,
+    /// The bridge latches one underrun as scan-out starts (a start-up transient), none after.
+    underrun_at_start: bool,
+    gdma_reset_stuck: bool,
     /// The command FIFO stops draining once this many headers were written.
     stuck_at: usize,
 }
@@ -68,6 +78,13 @@ impl Fake {
             bta_silent: false,
             cmd_stuck: false,
             stuck_at: usize::MAX,
+            scan_at: None,
+            dma_dead: false,
+            status_frozen: false,
+            dma_err: false,
+            underrun: false,
+            underrun_at_start: false,
+            gdma_reset_stuck: false,
         }
     }
     fn headers(&self) -> Vec<u32> {
@@ -86,6 +103,20 @@ impl Hw for Fake {
                 | (if after(self.stop_after) { PHY_STOPSTATE_2LANES } else { 0 });
         }
         match addr {
+            video::CH0_STATUS0 => match self.scan_at {
+                // 62.45 Hz: one block of FRAME_ITEMS every 16 013 us
+                Some(t) if !self.dma_dead && !self.status_frozen => {
+                    (((self.now - t) % 16_013) * video::FRAME_ITEMS as u64 / 16_013) as u32
+                }
+                _ => 0,
+            },
+            video::BRG_FIFO_FLOW_STATUS => match self.scan_at {
+                Some(_) if !self.dma_dead => (self.now % 700) as u32,
+                _ => 0,
+            },
+            video::CH0_INT_ST0 => (self.dma_err as u32) << 5,
+            video::BRG_INT_RAW => self.underrun as u32 | self.regs.get(&video::BRG_INT_RAW).unwrap_or(&0),
+            0x5008_1058 => self.gdma_reset_stuck as u32, // GDMA reset0: self-clearing unless stuck
             CMD_PKT_STATUS if self.cmd_stuck || self.headers().len() >= self.stuck_at => 0,
             CMD_PKT_STATUS => GEN_CMD_EMPTY | GEN_PLD_W_EMPTY | if self.rx.is_empty() { GEN_PLD_R_EMPTY } else { 0 },
             GEN_PLD_DATA => self.rx.pop_front().unwrap_or(0),
@@ -114,6 +145,15 @@ impl Hw for Fake {
             let late = core::mem::take(&mut self.late_rx);
             self.rx.extend(late);
         }
+        if addr == video::BRG_INT_CLR {
+            self.regs.remove(&video::BRG_INT_RAW); // write-to-clear latch
+        }
+        if addr == video::GDMA_CHEN0 {
+            self.scan_at = (v & 1 != 0).then_some(self.now);
+            if v & 1 != 0 && self.underrun_at_start {
+                self.regs.insert(video::BRG_INT_RAW, video::BRG_UNDERRUN);
+            }
+        }
         if addr == PHY_TST_CTRL1 && v == 0x81 {
             self.phy_on_at = Some(self.now); // the last PLL write: the PLL starts locking
         }
@@ -136,9 +176,12 @@ impl Hw for Fake {
     }
 }
 
+/// The framebuffer as the kernel hands it over: the cached alias of the reserved region, one frame of items.
+const SRC: video::Source = video::Source { addr: 0x4841_0000, items: video::FRAME_ITEMS };
+
 fn run(f: &mut Fake) -> (Result<Up, Fail>, Vec<Event>) {
     let mut evs = Vec::new();
-    let r = up(f, &mut |e| evs.push(e));
+    let r = up(f, SRC, &mut |e| evs.push(e));
     (r, evs)
 }
 
@@ -154,7 +197,7 @@ fn happy_path_locks_stops_and_resets_the_panel() {
     // the panel reset pulse: low, low, high, low; the 135 ms of waits are in the total
     assert_eq!(f.gpio, [(17, false), (17, false), (17, true), (17, false)]);
     assert!(up.took_us >= RESET_PRE_US + RESET_PULSE_US + RESET_POST_US + LDO_SETTLE_US + 250_000);
-    assert_eq!(evs.len(), 6 + 1 + 5 + 3 + 2 + 2);
+    assert_eq!(evs.len(), 6 + 1 + 5 + 3 + 2 + 2 + 3);
     assert!(matches!(evs[5], Event::Reset { released: true, .. }));
     // the LDO: 9/6 uncalibrated, enabled, software owned, the current limit off again
     let Event::Ldo(l) = evs[0] else { panic!("{:?}", evs[0]) };
@@ -171,8 +214,9 @@ fn clocks_and_phy_words_are_the_specs() {
     run(&mut f).0.unwrap();
     assert_eq!(f.regs[&PERI_CLK_CTRL03], 0x0000_04A3); // div 4, en, src 1, refclk en, cfg en
     assert_eq!(f.regs[&PERI_CLK_CTRL02] >> 30, 0);
-    assert_eq!(f.regs[&SOC_CLK_CTRL1], DSI_SYS_CLK_EN);
-    assert_eq!(f.wrote(HP_RST_EN0), [RST_EN_DSI_BRG, 0]); // the bridge reset pulse
+    assert_eq!(f.regs[&SOC_CLK_CTRL1] & DSI_SYS_CLK_EN, DSI_SYS_CLK_EN);
+    // the bridge reset pulse, then (stage 4) the DW-GDMA reset pulse
+    assert_eq!(f.wrote(HP_RST_EN0), [RST_EN_DSI_BRG, 0, 1 << 21, 0]);
     assert_eq!(f.regs[&PHY_IF_CFG], 0x3F01);
     assert_eq!(f.regs[&PWR_UP], 1);
     assert_eq!(f.wrote(PHY_RSTZ), [0x1, 0x1, 0x3, 0x7, 0xF]);
@@ -196,6 +240,12 @@ fn assert_unwound_reset(f: &Fake, saved: (u32, u32), reset_held: bool) {
     assert_eq!(f.regs[&LDO_VO3], saved.0);
     assert_eq!(f.regs[&LDO_VO3_ANA], saved.1);
     assert_eq!(f.regs.get(&PERI_CLK_CTRL03).unwrap_or(&0) & (DPICLK_EN | DPHY_CFG_CLK_EN | DPHY_PLL_REFCLK_EN), 0);
+    // past the video step: DW-GDMA back in reset with its clocks off
+    if f.wrote(video::SOC_CLK_CTRL0).iter().any(|v| v & video::GDMA_CPU_CLK_EN != 0) {
+        assert_eq!(f.regs[&video::SOC_CLK_CTRL0] & video::GDMA_CPU_CLK_EN, 0);
+        assert_eq!(f.regs[&SOC_CLK_CTRL1] & video::GDMA_SYS_CLK_EN, 0);
+        assert_ne!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
+    }
     // past the clock step: the bridge back in reset, the DSI APB clock off (review-684 L5)
     if f.wrote(SOC_CLK_CTRL1).iter().any(|v| v & DSI_SYS_CLK_EN != 0) {
         assert_eq!(f.regs[&SOC_CLK_CTRL1] & DSI_SYS_CLK_EN, 0);
@@ -299,7 +349,7 @@ fn a_reset_pin_that_stays_high_fails_and_unwinds() {
         }
     }
     let mut s = Stuck(Fake::new());
-    let e = up(&mut s, &mut |_| {}).unwrap_err();
+    let e = up(&mut s, SRC, &mut |_| {}).unwrap_err();
     assert_eq!((e.step, e.value), (Step::Reset, 1));
     assert_eq!(s.0.regs[&PWR_UP], 0);
 }
@@ -363,7 +413,8 @@ fn reads_then_writes_then_readbacks() {
     // bta_en goes back off after every read; the writes run without it, as v2's
     assert_eq!(f.regs[&PCKHDL_CFG] & BTA_EN, 0);
     assert_eq!(f.regs[&GEN_VCID] & 3, 0);
-    assert_eq!(f.regs[&MODE_CFG], 1);
+    // command mode for the reads and the init; stage 4 ends in video mode
+    assert_eq!(f.regs[&MODE_CFG], 0);
 }
 
 #[test]
@@ -417,7 +468,7 @@ fn a_host_word_that_does_not_stick_fails_host_cfg() {
         }
     }
     let mut d = Deaf(Fake::new());
-    let e = up(&mut d, &mut |_| {}).unwrap_err();
+    let e = up(&mut d, SRC, &mut |_| {}).unwrap_err();
     assert_eq!((e.step, e.value), (Step::HostCfg, 5));
     assert!(d.0.headers().is_empty()); // no panel traffic
 }
@@ -450,8 +501,11 @@ fn init_sends_madctl_colmod_then_the_table_with_its_delays() {
     let want: Vec<u32> = bono::INIT.iter().map(|c| dcs::encode(c.0, c.1).unwrap().hdr).collect();
     assert_eq!(init[2..], want[..23]);
     assert_eq!(init[24], 0x0000_1105);
-    // review-684 M3: display on never goes out in command mode
-    assert!(!h.contains(&0x0000_2905));
+    // review-684 M3: display on never goes out in command mode, only once video runs (stage 4)
+    let on = f.writes.iter().position(|w| w == &(GEN_HDR, 0x0000_2905)).unwrap();
+    let video = f.writes.iter().position(|w| w == &(video::GDMA_CHEN0, 0x101)).unwrap();
+    let mode = f.writes.iter().rposition(|w| w == &(MODE_CFG, 0)).unwrap();
+    assert!(video < mode && mode < on);
     // the long writes' payload went out in order: E9's 64 bytes are 16 words starting C8 10 0A after the command
     let pld = f.wrote(GEN_PLD_DATA);
     let e9 = dcs::encode(0xE9, bono::INIT[19].1).unwrap();
@@ -464,7 +518,7 @@ fn init_sends_madctl_colmod_then_the_table_with_its_delays() {
     let Some(Event::Init(rep)) = evs.iter().find(|e| matches!(e, Event::Init(_))) else { panic!() };
     assert_eq!(rep.cmds, 25);
     assert!(rep.us >= 250_000);
-    assert!(matches!(evs[evs.len() - 1], Event::PowerMode(Ok(_))));
+    assert!(evs.iter().any(|e| matches!(e, Event::PowerMode(Ok(_)))));
 }
 
 #[test]
@@ -522,4 +576,112 @@ fn an_over_long_answer_is_drained_and_not_credited_to_the_next_read() {
     // RDID1 has no answer: it must time out, not return the leftover word
     let da = reads[1].1.unwrap_err();
     assert_eq!((da.stale, da.lp_rx_timeout), (0, true));
+}
+
+// ---- stage 4 ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn host_timing_is_idfs_rounding() {
+    assert_eq!(video::HOST_H, (156, 313, 2620));
+    assert_eq!((video::HTOTAL, video::VTOTAL, video::FRAME_ITEMS), (1006, 764, 129_600));
+}
+
+#[test]
+fn scan_out_programs_reload_mode_from_the_framebuffer() {
+    let mut f = Fake::new();
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let Some(Event::Video(v)) = evs.iter().find(|e| matches!(e, Event::Video(_))) else { panic!() };
+    assert_eq!((v.sar, v.dar, v.block_ts), (0x4841_0000, 0x5010_5000, 129_599));
+    assert_eq!(v.ctl, (0x001E_1B41, 0x0010_8840));
+    assert_eq!((v.cfg.0 & 0xF, v.cfg.1), (0x5, 0x0A02_0001));
+    assert_eq!((v.chen, v.mode_cfg, v.dpi_misc), (0x101, 0, 0x2FC1));
+    assert_eq!(f.regs[&0x500A_080C], 0x8001_FA40); // raw_num_cfg
+    assert_eq!(f.regs[&0x500A_0838], 0x02D0_03EE); // dpi_h_cfg0
+    assert_eq!(f.regs[&0x500A_083C], 0x003C_0078);
+    assert_eq!(f.regs[&0x500A_0830], 0x02D0_02FC);
+    assert_eq!(f.regs[&0x500A_0834], 0x0004_0014);
+    assert_eq!(f.regs[&0x500A_0038], 0x0000_FF02); // vid_mode_cfg
+    assert_eq!(f.regs[&0x500A_0050], 2620);
+    assert_eq!(f.regs[&0x5008_1180], 0x3FE0); // error status only, BLOCK_TFR_DONE clear
+                                              // start order: channel, host video mode, bridge DPI output
+    let pos = |a: usize, v: u32| f.writes.iter().position(|w| w == &(a, v)).unwrap();
+    assert!(pos(video::GDMA_CHEN0, 0x101) < pos(MODE_CFG, 0));
+    assert!(pos(MODE_CFG, 0) < pos(video::BRG_DPI_MISC_CONFIG, 0x2FC1));
+}
+
+#[test]
+fn the_frame_count_is_tier_two() {
+    let mut f = Fake::new();
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let Some(Event::Scan(s)) = evs.iter().find(|e| matches!(e, Event::Scan(_))) else { panic!() };
+    // 200 ms at 62.45 Hz: 12 or 13 drops
+    assert!((12..=13).contains(&s.frames), "{s:?}");
+    assert!(s.max_gap_us < 16_000 && !s.underrun && !s.dead());
+    // the full-window verdict uses the 1 s numbers: 62 frames in 1 s is healthy, 0 or underrun is not
+    let one_s = video::Scan { frames: 62, window_us: 1_000_000, ..*s };
+    assert!(one_s.healthy());
+    assert!(!video::Scan { underrun: true, ..one_s }.healthy());
+    assert!(!video::Scan { frames: 40, ..one_s }.healthy());
+}
+
+#[test]
+fn a_dead_engine_fails_the_scan_and_unwinds_with_the_panel_held_in_reset() {
+    let mut f = Fake::new();
+    let saved = (f.regs[&LDO_VO3], f.regs[&LDO_VO3_ANA]);
+    f.dma_dead = true;
+    let (r, evs) = run(&mut f);
+    let e = r.unwrap_err();
+    assert_eq!(e.step, Step::Scan);
+    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Scan)));
+    assert_unwound_reset(&f, saved, true);
+    assert_eq!(f.regs[&video::GDMA_CHEN0], 0x100); // the channel off
+    assert_eq!(f.regs[&video::BRG_DPI_MISC_CONFIG] & 1, 0); // the DPI output off
+}
+
+#[test]
+fn a_still_block_counter_with_a_moving_fifo_is_alive_not_unwound() {
+    let mut f = Fake::new();
+    f.status_frozen = true;
+    let (r, evs) = run(&mut f);
+    let up = r.unwrap();
+    assert!(!up.scan.dead() && up.scan.changes == 0 && up.scan.fifo_changes > 0);
+    assert!(!up.scan.healthy()); // no frame count: reported as not healthy, the display stays up
+    assert!(!evs.iter().any(|e| matches!(e, Event::Unwound(_))));
+}
+
+#[test]
+fn a_start_up_underrun_is_reported_apart_from_the_window() {
+    let mut f = Fake::new();
+    f.underrun_at_start = true;
+    let up = run(&mut f).0.unwrap();
+    assert!(up.scan.start_underrun && !up.scan.underrun);
+}
+
+#[test]
+fn a_dma_error_is_dead_even_while_it_moves() {
+    let mut f = Fake::new();
+    f.dma_err = true;
+    assert_eq!(run(&mut f).0.unwrap_err().step, Step::Scan);
+}
+
+#[test]
+fn an_underrun_is_reported_not_unwound() {
+    let mut f = Fake::new();
+    f.underrun = true;
+    let (r, evs) = run(&mut f);
+    r.unwrap();
+    let Some(Event::Scan(s)) = evs.iter().find(|e| matches!(e, Event::Scan(_))) else { panic!() };
+    assert!(s.underrun && !s.healthy());
+}
+
+#[test]
+fn a_stuck_dma_reset_fails_video_before_display_on() {
+    let mut f = Fake::new();
+    f.gdma_reset_stuck = true;
+    let e = run(&mut f).0.unwrap_err();
+    assert_eq!((e.step, e.value >> 24), (Step::Video, 1));
+    assert!(!f.headers().contains(&0x0000_2905));
+    assert_eq!(f.gpio.last(), Some(&(17, true)));
 }
