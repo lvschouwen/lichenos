@@ -81,8 +81,8 @@ def cmd_extend(a):
     m = re.fullmatch(r"range:\s*([0-9a-f]{40})(\.\.\.?)([0-9a-f]{40})", head[idx].strip()) if idx is not None else None
     if not m:
         o.die("the record's range is not <sha>..<sha>; it cannot be extended")
-    if any(f["status"] == "open" for f in (o.parse_finding(l) for l in o.section(secs, "findings")) if f):
-        o.die("a finding is still open: extend the range only after the delta review resolved it")
+    if any(f["status"] != "verified" for f in (o.parse_finding(l) for l in o.section(secs, "findings")) if f):
+        o.die("a finding is not verified: extend the range only after the reviewer verified every finding (fixed is a claim)")
     if subprocess.run(["git", "merge-base", "--is-ancestor", m.group(3), new], check=False).returncode != 0:
         o.die("%s is not a descendant of the current range end" % a.to)
     head[idx] = "range: %s%s%s" % (m.group(1), m.group(2), new)

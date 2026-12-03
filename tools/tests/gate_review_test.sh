@@ -178,6 +178,34 @@ out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "skip-worktree" <<<"$out" && ok "p
 git -C "$r" update-index --no-skip-worktree firmware/a.c; git -C "$r" update-index --assume-unchanged firmware/a.c
 out=$(push); rc=$?; [ "$rc" != 0 ] && ok "prepush refuses assume-unchanged entries" || bad "assume-unchanged: rc=$rc $out"
 
+# M6: prepush.sh is a gate file too; a commit that drops its review_check line is judged by the base's copy
+newrepo selfhook; mkdir -p "$r/firmware"; : > "$r/firmware/build.sh"
+git -C "$r" add -A; git_t -C "$r" commit -qm "build (#5)"; review 5 rv ok-to-merge
+base=$(git -C "$r" rev-parse HEAD); echo ran.log >> "$r/.git/info/exclude"
+sed -i '/review_check.py" "\$base"/d' "$r/tools/gate/prepush.sh"; echo "# edit" >> "$r/tools/gate/prepush.sh"
+git -C "$r" add -A; git_t -C "$r" commit -qm "fix: drop the review step (#8)"
+push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_V2='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "${PB:-$base}" 2>&1); }
+grep -q 'review_check.py" ' "$r/tools/gate/prepush.sh" && bad "test setup: the review line is still in prepush.sh"
+out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "a commit removing the review_check line from prepush.sh is still refused" || bad "selfhook: rc=$rc $out"
+
+# L6: an invalid base takes the gate files from the merge-base with origin/main (or origin/v3), else fails closed
+PB=0000000000000000000000000000000000000000
+out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "failing closed" <<<"$out" && ok "an invalid base without origin/main or origin/v3 fails closed" || bad "nobase: rc=$rc $out"
+git -C "$r" update-ref refs/remotes/origin/main "$base"
+out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "an invalid base loads the gate from the merge-base with origin/main and refuses" || bad "mbbase: rc=$rc $out"
+unset PB
+
+# M7: only verified SHAs cover; a fixed: claim and extend over a non-verified finding are refused
+newrepo claim; commit "fix: a (#5)" firmware/a.c
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null
+rv verdict 5 "ok-after: M1"
+commit "fix: unreviewed (#5)" firmware/b.c; u=$(git -C "$r" rev-parse HEAD)
+rv resolve 5 M1 fixed "${u:0:9}"
+check; expect "a fixed: SHA does not cover an unreviewed commit" 1
+rv extend 5 --to HEAD 2>/dev/null && bad "extend over a fixed (not verified) finding must be refused" || ok "extend is refused while a finding is only fixed"
+check; expect "the refused extend left the commit uncovered" 1
+rv resolve 5 M1 verified "${u:0:9}"; check; expect "the same SHA as verified covers it" 0
+
 newrepo noorchrec noorchrec; commit "fix: a (#5)" firmware/a.c; review 5 rv ok-to-merge
 check; expect "a tree without orchrec.py fails closed" 1
 

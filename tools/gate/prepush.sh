@@ -10,7 +10,7 @@
 set -uo pipefail
 set -f
 base=${1:-${AGENT_PREPUSH_BASE:-}}
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+here=${LICHEN_PREPUSH_HERE:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 top=$(git rev-parse --show-toplevel) || exit 2
 cd "$top" || exit 2
 # Resolved the repo above with whatever the hook exported; from here on no gate may inherit it (#671): the gate tests
@@ -18,6 +18,37 @@ cd "$top" || exit 2
 # shellcheck disable=SC2046
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them, and a -c on the push must not steer the status check (#671, #678)
 sha=${AGENT_PREPUSH_SHA:-$(git rev-parse HEAD)}
+
+# gbase: the commit the gate's own files come from (#679, L6). The base when it is valid; with an empty or invalid base
+# (force push, remote sha not fetched) the merge-base with origin/main or origin/v3, so a gate-editing commit never
+# judges itself; none of them = fail closed.
+gbase=${LICHEN_GATE_BASE:-}
+if [ -z "$gbase" ]; then
+  if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null; then
+    gbase=$base
+  else
+    for rb in origin/main origin/v3; do
+      gbase=$(git merge-base "$sha" "$rb" 2>/dev/null) && [ -n "$gbase" ] && break
+      gbase=
+    done
+  fi
+fi
+if [ -z "$gbase" ]; then
+  echo "gate: no valid base and no merge-base with origin/main or origin/v3, so the gate files cannot be taken from a trusted commit; failing closed" >&2
+  exit 1
+fi
+# This script is itself a gate file (#679, M6): the pushed tree's copy must not decide whether review_check runs, so the
+# base commit's copy runs instead (a base without the file is the bootstrap case and runs this one). It finds the
+# tree's check.sh through LICHEN_PREPUSH_HERE; the marker stops the second run from re-executing.
+if [ -z "${LICHEN_GATE_BASE:-}" ]; then
+  pdir=$(mktemp -d) || exit 2
+  if git show "$gbase:tools/gate/prepush.sh" > "$pdir/prepush.sh" 2>/dev/null && [ -s "$pdir/prepush.sh" ]; then
+    LICHEN_GATE_BASE=$gbase LICHEN_PREPUSH_HERE=$here bash "$pdir/prepush.sh" "$@"; rc=$?
+    find "$pdir" -delete
+    exit "$rc"
+  fi
+  find "$pdir" -delete
+fi
 
 # assume-unchanged (lowercase tag) and skip-worktree (S) entries hide local edits from git status, so the gates could
 # test content that is not the pushed commit (#679, M5)
@@ -37,7 +68,7 @@ gdir=$(mktemp -d) || exit 2
 trap 'find "$gdir" -delete' EXIT
 for f in tools/gate/review_check.py tools/gate/select.py orchestration/tools/orchrec.py; do
   mkdir -p "$gdir/$(dirname "$f")"
-  if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null && git show "$base:$f" > "$gdir/$f" 2>/dev/null; then
+  if git show "$gbase:$f" > "$gdir/$f" 2>/dev/null; then
     :
   else
     # the failed redirect above leaves an empty file: an absent file must stay absent (the check fails closed on it)

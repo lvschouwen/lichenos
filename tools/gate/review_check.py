@@ -138,7 +138,7 @@ def review_ok(orchrec, orch, issue):
             return False, f"{os.path.basename(path)} is unreadable ({e})", []
         if not orchrec.verdict_ok(rev):
             return False, f"{os.path.basename(path)}: verdict '{rev['verdict']}' is not ok", []
-        fixes = [f["detail"] for f in rev["findings"] if f["status"] in ("fixed", "verified")
+        fixes = [f["detail"] for f in rev["findings"] if f["status"] == "verified"
                  and re.fullmatch(r"[0-9a-f]{40}", f["detail"] or "")]
         ranges.append((rev["meta"].get("range", ""), fixes))
     return True, "", ranges

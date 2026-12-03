@@ -136,6 +136,9 @@ done
 
 new_repo nobase
 commit n "docs/a.md"
+run ""; expect "no base and no origin/main or origin/v3 fails closed before any gate" 1 ""
+grep -q "failing closed" <<<"$out" && ok "the no-base refusal says why" || bad "no base text: $out"
+git update-ref refs/remotes/origin/main "$base"
 run ""; expect "no base selects all gates and the docs gate fails closed" 1 ""
 grep -q "selects: docs v3 v2" <<<"$out" && ok "no base selects all" || bad "no base selects all: $out"
 run "0000000000000000000000000000000000000000"; expect "zero base fails closed" 1 ""
