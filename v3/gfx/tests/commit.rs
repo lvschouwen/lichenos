@@ -18,8 +18,13 @@ impl WriteBack for Rec<'_> {
 const ROW: u32 = 1440;
 const LEN: u32 = 720 * 720 * 2;
 
-/// Each written-back range covers its physical rows and is whole cache lines. A logical rectangle's physical rows
-/// are its logical columns (the frame is drawn turned, `to_phys`).
+/// The physical rows of logical columns `[x0, x1)`: mirrored, `[720 - x1, 720 - x0)` (the frame is drawn turned,
+/// `to_phys`).
+fn rows(x0: u32, x1: u32) -> (u32, u32) {
+    (720 - x1, 720 - x0)
+}
+
+/// Each written-back range covers its physical rows and is whole cache lines.
 fn covers(log: &[(u32, u32)], y0: u32, y1: u32) {
     assert_eq!(log.len(), 1, "one write-back: {log:?}");
     let (off, len) = log[0];
@@ -46,7 +51,7 @@ fn a_committed_draw_writes_back_exactly_its_rows() {
     let f = Frame::new(&mut b, 720).unwrap();
     let mut g = FrameMut::new(f, Rec { log: &log, ok: true });
     let r = render_field(&mut g, 9, &fields(&status())[9]);
-    let (y0, y1) = (r.top_left.x as u32, r.top_left.x as u32 + r.size.width);
+    let (y0, y1) = rows(r.top_left.x as u32, r.top_left.x as u32 + r.size.width);
     assert!(g.commit());
     covers(&log.borrow(), y0, y1);
 }
@@ -60,7 +65,8 @@ fn a_dropped_guard_writes_back_too_and_nothing_drawn_writes_nothing() {
         render_field(&mut g, 0, &fields(&status())[0]);
     }
     let r = field_rect(0);
-    covers(&log.borrow(), r.top_left.x as u32, r.top_left.x as u32 + r.size.width);
+    let (y0, y1) = rows(r.top_left.x as u32, r.top_left.x as u32 + r.size.width);
+    covers(&log.borrow(), y0, y1);
     log.borrow_mut().clear();
     let g = FrameMut::new(Frame::new(&mut b, 720).unwrap(), Rec { log: &log, ok: true });
     assert!(g.commit());
@@ -78,7 +84,8 @@ fn two_cells_write_back_the_rows_between_them_and_a_failure_is_reported() {
     assert!(!g.commit(), "the write-back's failure comes back");
     let x0 = a.top_left.x.min(c.top_left.x) as u32;
     let x1 = (a.top_left.x as u32 + a.size.width).max(c.top_left.x as u32 + c.size.width);
-    covers(&log.borrow(), x0, x1);
+    let (y0, y1) = rows(x0, x1);
+    covers(&log.borrow(), y0, y1);
 }
 
 #[test]

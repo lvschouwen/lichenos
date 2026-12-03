@@ -203,12 +203,11 @@ fn first_light_holds_its_probes_and_both_patterns() {
     dump("first_light", &b, 720);
 }
 
-/// The panel shows the framebuffer turned 90 degrees counter-clockwise, so a logical pixel lands turned clockwise:
-/// logical (x, y) at physical column 719 - y, row x.
+/// A logical pixel lands turned counter-clockwise (v2's mapping): logical (x, y) at physical column y, row 719 - x.
 #[test]
-fn logical_corners_land_turned_clockwise() {
+fn logical_corners_land_turned_counter_clockwise() {
     for ((x, y), off) in
-        [((0, 0), 719), ((719, 0), 719 * 720 + 719), ((0, 719), 0), ((719, 719), 719 * 720), ((10, 3), 10 * 720 + 716)]
+        [((0, 0), 719 * 720), ((719, 0), 0), ((0, 719), 719 * 720 + 719), ((719, 719), 719), ((10, 3), 709 * 720 + 3)]
     {
         let mut b = vec![0u16; 720 * 720];
         let _ = Frame::new(&mut b, 720).unwrap().fill_solid(
@@ -223,20 +222,20 @@ fn logical_corners_land_turned_clockwise() {
     }
 }
 
-/// The up arrow (and "TOP") is upright on the glass: in the stored frame it points right, its head at higher columns
-/// than its shaft, and "TOP" sits in the rightmost columns.
+/// The up arrow (and "TOP") is upright on the glass: in the stored frame it points left, its head at lower columns
+/// than its shaft, and "TOP" sits in the leftmost columns.
 #[test]
-fn the_arrow_is_stored_pointing_right_so_the_glass_shows_it_up() {
+fn the_arrow_is_stored_pointing_left_so_the_glass_shows_it_up() {
     let mut b = vec![0u16; 720 * 720];
     render_orientation(&mut Frame::new(&mut b, 720).unwrap());
     let yellow = px(Rgb565::new(31, 63, 0));
-    // Logical: head rows 200..300, shaft 300..440 at x 340..380. Stored: row 360, head columns 420..519, shaft 280..419.
-    assert_eq!(phys(&b, 720, 500, 360), yellow, "head, stored right");
-    assert_eq!(phys(&b, 720, 350, 360), yellow, "shaft, stored left of the head");
-    assert_eq!(phys(&b, 720, 250, 360), 0, "nothing past the shaft's tail");
+    // Logical: head rows 200..300, shaft 300..440 at x 340..380. Stored: row 359, head columns 200..299, shaft 300..439.
+    assert_eq!(phys(&b, 720, 280, 359), yellow, "head, stored left");
+    assert_eq!(phys(&b, 720, 350, 359), yellow, "shaft, stored right of the head");
+    assert_eq!(phys(&b, 720, 180, 359), 0, "nothing past the tip");
     assert_eq!(at(&b, 720, 360, 220), yellow, "on the glass the head is up");
     let white = px(Rgb565::WHITE);
-    assert!((300..420).any(|r| (650..700).any(|c| phys(&b, 720, c, r) == white)), "TOP in the right columns");
+    assert!((300..420).any(|r| (20..90).any(|c| phys(&b, 720, c, r) == white)), "TOP in the left columns");
     dump("orientation_arrow", &b, 720);
 }
 

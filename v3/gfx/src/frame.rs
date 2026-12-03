@@ -10,12 +10,12 @@ use embedded_graphics::{
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 720;
 
-/// Where logical (upright) pixel `(x, y)` lies in the framebuffer: `(column, row)`. The panel is mounted on its side
-/// and shows the framebuffer turned 90 degrees counter-clockwise (owner's eyes on the badge, 2026-12-03: unrotated
-/// text ran bottom to top), so the frame is drawn turned 90 degrees clockwise: the logical top edge is the
-/// framebuffer's right column, the logical left edge its top row.
+/// Where logical (upright) pixel `(x, y)` lies in the framebuffer: `(column, row)`. The panel is mounted on its side;
+/// the frame is drawn turned 90 degrees counter-clockwise, v2's mapping (LVGL rotate90, host_tests/display_rot_test.c:
+/// UI (x, y) at panel column y, row 719 - x), confirmed on the glass (2026-12-03: the clockwise turn showed upside
+/// down). The logical top edge is the framebuffer's left column, the logical left edge its bottom row.
 pub const fn to_phys(x: u32, y: u32) -> (u32, u32) {
-    (WIDTH - 1 - y, x)
+    (y, WIDTH - 1 - x)
 }
 
 /// A 720x720 RGB565 view over `pix`, `stride` pixels per row (at least `WIDTH`). Drawing takes logical (upright)
@@ -50,10 +50,10 @@ impl<'a> Frame<'a> {
     }
 
     /// Fill logical columns `[x0, x1)` of logical rows `[y0, y1)` (already inside the panel): physical rows
-    /// `[x0, x1)`, physical columns `(WIDTH - y1, WIDTH - y0]`.
+    /// `[WIDTH - x1, WIDTH - x0)`, physical columns `[y0, y1)`.
     fn fill_logical(&mut self, x0: u32, x1: u32, y0: u32, y1: u32, raw: u16) {
-        let (c0, c1) = ((WIDTH - y1) as usize, (WIDTH - y0) as usize);
-        for row in x0..x1 {
+        let (c0, c1) = (y0 as usize, y1 as usize);
+        for row in WIDTH - x1..WIDTH - x0 {
             let base = (row as usize).saturating_mul(self.stride);
             // A short buffer clips here instead of panicking.
             let (start, end) = (base.saturating_add(c0), base.saturating_add(c1).min(self.pix.len()));

@@ -73,18 +73,18 @@ pub fn render_orientation(fb: &mut Frame) {
 pub const BAND: (usize, usize) = (450, 600);
 
 /// Words `render_first_light` guarantees, for a read-back check after the frame reaches memory: PHYSICAL (column,
-/// row, u32) in the framebuffer, which holds the picture turned clockwise (`to_phys`). The column is even, so the
-/// little-endian word holds physical pixel x in its low half and x + 1 in its high half: logical (row, 719 - x) and
-/// the logical pixel above it. Five sit in solid areas (the colour in both halves: a colour or byte-order slip
-/// shows); the last straddles the top edge of the white L's horizontal bar (logical row 681 white, 680 black at
+/// row, u32) in the framebuffer, which holds the picture turned counter-clockwise (`to_phys`). The column is even, so
+/// the little-endian word holds physical pixel x in its low half and x + 1 in its high half: logical (719 - row, x)
+/// and the logical pixel below it. Five sit in solid areas (the colour in both halves: a colour or byte-order slip
+/// shows); the last straddles the bottom edge of the white L's horizontal bar (logical row 710 white, 711 black at
 /// logical x 660), so a halfword swap or a one-pixel shift shows too (review-684 L12).
 pub const FIRST_LIGHT_PROBES: [(usize, usize, u32); 6] = [
-    (668, 50, 0xF800_F800),  // logical (50, 51): top-left marker, red
-    (468, 360, 0xFFE0_FFE0), // logical (360, 251): arrow head, yellow
-    (218, 44, 0xFFFF_FFFF),  // logical (44, 501): bar 0, white
-    (218, 494, 0xF800_F800), // logical (494, 501): bar 5, red
-    (68, 360, 0x0000_0000),  // logical (360, 651): background between the bottom markers, black
-    (38, 660, 0x0000_FFFF),  // logical (660, 681) white, (660, 680) above it black
+    (50, 669, 0xF800_F800),  // logical (50, 50): top-left marker, red
+    (250, 359, 0xFFE0_FFE0), // logical (360, 250): arrow head, yellow
+    (500, 675, 0xFFFF_FFFF), // logical (44, 500): bar 0, white
+    (500, 225, 0xF800_F800), // logical (494, 500): bar 5, red
+    (650, 359, 0x0000_0000), // logical (360, 650): background between the bottom markers, black
+    (710, 59, 0x0000_FFFF),  // logical (660, 710) white, (660, 711) below it black
 ];
 
 /// The stage-5 bring-up screen in one frame (#684): the orientation pattern with the colour bars in a band across
