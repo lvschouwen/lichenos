@@ -58,17 +58,9 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-11-29 06:00, owner away for days, badge OFF and unplugged: develop in QEMU only)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comments (checkpoint and look-back, QEMU W4 plan). Live records: `~/.local/state/lichen-orch/`.
-- v3 is at 8a9fa41e (A+D+F). v3 pushes: main gates, the OWNER runs `! git -C <slot> push origin HEAD:v3`. Nothing that owes badge evidence lands on v3 (owner: stack locally, HIL later, `needs-hardware` checklists on the issues).
-- All work is stopped at clean local commits. Slots:
-  - wt-8: E 3ce4a406
-  - wt-10: E plus the ipi_rtt port, 967dcddd
-  - wt-5: G 10dc661f
-  - wt-11: #678/#680/#679, e742adb0. Two security findings are open; v3 lacks orchrec tooling. See #679.
-  - wt-12: #681, 269063c5, owes a review and the chip runs in the #681 checklist.
-  - cce8a568 (`ipc`) is kept on `chore/642-w3-integration` until E carries it.
-- Next: rebuild the local trunk = v3 + 967dcddd stack + cce8a568 + G. Then dispatch Q0 per the #642 plan. Open owner decision first: host-test- or tooling-only, P4-image-identical commits to v3 without the badge?
-- Badge: v3 stage 7f80953e at 0x2000, ota_1 = c9f54fee kernel, v2 table. Back to v2: `~/badge-backups/stock-bootloader-0x2000-0x7fff.bin` at 0x2000; full images `badge-esp32p4-ttyUSB1-20261127-190658.bin` (sha OK). Cutover: the new stage before the new kernel (#681).
-- Release slots with `agent-wt done` right after each push. Worktrees with submodules need `rm -rf` + `git worktree prune` (the owner runs it).
-- v3 graph: graphify-v3/ (refresh after v3 merges, .claude/docs/graphify.md).
+## Live (2026-12-03 evening, First Light run: badge ON the flash host)
+- Start with `orchestration/tools/recover.sh`, then the latest #642/#684 comments. Live records: `~/.local/state/lichen-orch/`.
+- Trunk `chore/642-first-light-trunk` (wt-13) @ 6ece2c42 = v3 8a9fa41e + 86 commits, gate v3 green, owes the bench. Main merges into it; it goes to v3 after the bench (owner: tooling/host-test-only P4-image-identical commits may land without the badge).
+- Teammates and slots: dsi-684 wt-14 (#684 stages 2-5 on the badge, sole load-ram user), fix-681 wt-12 (#685), gate-679 wt-11 (#686, off main), lic-687 wt-15 (#687), mem-684 wt-8 (#684 stage 6).
+- Flash writes (#681 stage, #616 cutover) are main only, under `~/badge-logs/bench.lock`, stage before kernel. Backups: `~/badge-backups/`.
+- Old branches feat/659-2e-ipi-idle (E, no slot), perf/659-2e-on-e (wt-10) and feat/661-b-lifecycle-loops (wt-5) were rebased into the trunk; check `git cherry` before `agent-wt done` or deleting them.
