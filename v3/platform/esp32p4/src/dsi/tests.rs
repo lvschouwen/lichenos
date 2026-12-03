@@ -36,6 +36,9 @@ struct Fake {
     /// Scan-out: when the channel was enabled (None: stopped), the last BLOCK_TFR_DONE clear, and the failure knobs.
     scan_at: Option<u64>,
     done_cleared: u64,
+    /// When `dma_dead` was first seen: the engine stops there, its counters freeze and the BLOCK_TFR_DONE latch holds
+    /// whatever completed before it until cleared (review-684-dsi M2).
+    dead_at: Option<u64>,
     dma_dead: bool,
     /// The block-progress counter stands still while the engine runs (the bridge FIFO still moves).
     status_frozen: bool,
@@ -84,6 +87,7 @@ impl Fake {
             chen_stuck: false,
             scan_at: None,
             done_cleared: 0,
+            dead_at: None,
             dma_dead: false,
             status_frozen: false,
             dma_err: false,
@@ -101,6 +105,11 @@ impl Fake {
 }
 impl Hw for Fake {
     fn read(&mut self, addr: usize) -> u32 {
+        if self.dma_dead && self.dead_at.is_none() {
+            self.dead_at = Some(self.now);
+        }
+        // the engine's own time: frozen at its death
+        let eng = self.dead_at.map_or(self.now, |d| d.min(self.now));
         if addr == PHY_STATUS {
             let since = self.phy_on_at.map(|t| self.now - t);
             let after = |d: Option<u64>| matches!((since, d), (Some(s), Some(d)) if s >= d);
@@ -109,21 +118,24 @@ impl Hw for Fake {
         }
         match addr {
             video::GDMA_CHEN0 if self.chen_stuck && self.scan_at.is_some() => 0x101,
+            // once running, SAR tracks the transfer (bench 2026-12-03: 0x48410200 a moment after the enable)
+            video::CH0_SAR0 if self.scan_at.is_some() => self.regs.get(&addr).unwrap_or(&0) + 0x200,
             video::CH0_STATUS0 => match self.scan_at {
                 // 62.45 Hz: one block of FRAME_ITEMS every 16 013 us
-                Some(t) if !self.dma_dead && !self.status_frozen => {
+                Some(t) if self.dead_at.is_none() && !self.status_frozen => {
                     (((self.now - t) % 16_013) * video::FRAME_ITEMS as u64 / 16_013) as u32
                 }
                 _ => 0,
             },
             video::BRG_FIFO_FLOW_STATUS => match self.scan_at {
-                Some(_) if !self.dma_dead => (self.now % 700) as u32,
+                Some(_) => (eng % 700) as u32, // a dead engine's FIFO stands at its last depth
                 _ => 0,
             },
             // BLOCK_TFR_DONE latches at every frame-block end (16 013 us) since the last clear, as on the bench
             video::CH0_INT_ST0 => {
+                // held until cleared: any block end in (last clear, engine time]
                 let done = match self.scan_at {
-                    Some(t) if !self.dma_dead => (self.now - t) / 16_013 > (self.done_cleared.max(t) - t) / 16_013,
+                    Some(t) => eng.saturating_sub(t) / 16_013 > self.done_cleared.max(t).saturating_sub(t) / 16_013,
                     _ => false,
                 };
                 (self.dma_err as u32) << 5 | done as u32
@@ -279,7 +291,7 @@ fn pll_never_locks_times_out_and_unwinds() {
     let e = r.unwrap_err();
     assert_eq!(e.step, Step::PllLock);
     assert!(e.waited_us > PLL_LOCK_US && e.waited_us < PLL_LOCK_US + 10);
-    assert_eq!(evs.last(), Some(&Event::Unwound(Step::PllLock)));
+    assert_eq!(evs.last(), Some(&Event::Unwound(Step::PllLock, None)));
     assert_unwound(&f, saved);
     assert_eq!((f.regs[&MODE_CFG], f.regs[&PHY_RSTZ], f.regs[&PWR_UP]), (1, 0, 0));
     // the panel was never reset: only the initial and the unwind's low
@@ -455,7 +467,7 @@ fn a_write_that_never_drains_fails_and_unwinds() {
     let (r, evs) = run(&mut f);
     let e = r.unwrap_err();
     assert_eq!((e.step, e.value), (Step::Dcs, 0));
-    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Dcs)));
+    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Dcs, None)));
     assert_unwound(&f, saved);
     assert_eq!((f.regs[&PHY_RSTZ], f.regs[&PWR_UP]), (0, 0));
 }
@@ -546,7 +558,7 @@ fn an_init_command_that_never_drains_names_its_index_and_unwinds() {
     let (r, evs) = run(&mut f);
     let e = r.unwrap_err();
     assert_eq!((e.step, e.value >> 24), (Step::Init, 5));
-    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Init)));
+    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Init, None)));
     // review-684 L7: the half-programmed panel is held in reset
     assert_unwound_reset(&f, saved, true);
     assert!(!f.headers().contains(&0x0000_1105)); // never got to sleep out
@@ -653,7 +665,7 @@ fn a_dead_engine_fails_the_scan_and_unwinds_with_the_panel_held_in_reset() {
     let (r, evs) = run(&mut f);
     let e = r.unwrap_err();
     assert_eq!(e.step, Step::Scan);
-    assert_eq!(evs.last(), Some(&Event::Unwound(Step::Scan)));
+    assert!(matches!(evs.last(), Some(&Event::Unwound(Step::Scan, Some(c))) if c & 1 == 0));
     assert_unwound_reset(&f, saved, true);
     // review-684 L11: power_off ran, DW-GDMA in reset with both clocks off (not left to assert_unwound's guard)
     assert_ne!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
@@ -672,7 +684,7 @@ fn a_still_block_counter_with_a_moving_fifo_is_alive_not_unwound() {
     let up = r.unwrap();
     assert!(!up.scan.dead() && up.scan.changes == 0 && up.scan.fifo_changes > 0 && up.scan.blocks > 0);
     assert_eq!(up.scan.counted(), up.scan.blocks);
-    assert!(!evs.iter().any(|e| matches!(e, Event::Unwound(_))));
+    assert!(!evs.iter().any(|e| matches!(e, Event::Unwound(..))));
 }
 
 #[test]
@@ -812,9 +824,47 @@ fn a_channel_that_does_not_stop_is_reported_and_not_reset_under_its_burst() {
     f.chen_stuck = true;
     let t = watch::teardown(&mut f, up.saved_ldo);
     assert_eq!(t.chen & 1, 1);
-    assert_eq!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0); // no controller reset
-    assert_ne!(f.regs[&video::SOC_CLK_CTRL0] & video::GDMA_CPU_CLK_EN, 0); // clocks left on
-                                                                           // everything else still went down: the panel held in reset, the DSI host off
-    assert_eq!((f.regs[&PHY_RSTZ], f.regs[&PWR_UP]), (0, 0));
+    // no controller reset, its clocks left on
+    assert_eq!(f.regs[&HP_RST_EN0] & video::RST_EN_GDMA, 0);
+    assert_ne!(f.regs[&video::SOC_CLK_CTRL0] & video::GDMA_CPU_CLK_EN, 0);
+    // review-684-dsi M1: nor the bridge it writes: enabled, DPI output on, out of reset, DSI APB clock on
+    assert_eq!(f.regs[&0x500A_0804] & 1, 1);
+    assert_eq!(f.regs[&video::BRG_DPI_MISC_CONFIG] & 1, 1);
+    assert_eq!(f.regs[&HP_RST_EN0] & RST_EN_DSI_BRG, 0);
+    assert_ne!(f.regs[&SOC_CLK_CTRL1] & DSI_SYS_CLK_EN, 0);
+    // the host and PHY stay up too (the bridge drains into them); only the panel is held in reset
+    assert_eq!((f.regs[&PHY_RSTZ], f.regs[&PWR_UP]), (0xF, 1));
     assert_eq!(f.gpio.last(), Some(&(17, true)));
+}
+
+#[test]
+fn the_watch_needs_its_latch_clear_to_see_a_dead_engine() {
+    // review-684-dsi M2: the bench's reload mode (progress counter still), N healthy periods with the latch cleared
+    // at each sample, then the engine dies: Dead(Stalled) within STALLS_TO_DEAD + 1 polls. Without the clear in
+    // `watch::sample` the held latch would read as life for ever.
+    let mut f = Fake::new();
+    f.status_frozen = true;
+    let up = run(&mut f).0.unwrap();
+    let mut w = watch::Watch::new(up.saved_ldo);
+    let poll = |f: &mut Fake, w: &mut watch::Watch| {
+        for _ in 0..4_000 {
+            f.now_us(); // ~20 ms between samples, more than a frame
+        }
+        let s = watch::sample(f);
+        (s.done, w.judge(s, || watch::still(f, &s)))
+    };
+    for _ in 0..20 {
+        assert_eq!(poll(&mut f, &mut w), (true, watch::Verdict::Ok));
+    }
+    f.dma_dead = true;
+    let mut polls = 0;
+    let verdict = loop {
+        polls += 1;
+        let (_, v) = poll(&mut f, &mut w);
+        if v != watch::Verdict::Ok || polls > 10 {
+            break v;
+        }
+    };
+    assert_eq!(verdict, watch::Verdict::Dead(watch::Dead::Stalled));
+    assert!(polls <= watch::STALLS_TO_DEAD + 1, "dead after {polls} polls");
 }

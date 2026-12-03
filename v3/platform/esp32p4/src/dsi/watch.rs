@@ -57,8 +57,8 @@ pub fn sample(hw: &mut impl Hw) -> Sample {
     s
 }
 
-/// Re-read the block-done latch, the block progress and the FIFO depth for up to `CONFIRM_US`, bounded like every wait (`poll`): true only if
-/// neither moved from `s` over the whole window. A clock that stops or stops answering is not a stall of the engine:
+/// Re-read the block-done latch, the block progress and the FIFO depth for up to `CONFIRM_US`, bounded like every
+/// wait (`poll`): true only if none moved from `s` over the whole window. A clock that stops or stops answering is not a stall of the engine:
 /// false, nothing is torn down on the watch's own timing failure.
 pub fn still(hw: &mut impl Hw, s: &Sample) -> bool {
     let moved = poll(hw, CONFIRM_US, |hw| {

@@ -207,3 +207,23 @@ fn read_inner(hw: &mut impl Hw, cmd: u8, len: usize, t0: u64) -> Result<Read, Re
     let n = unpack(&words[..k], len, &mut bytes);
     Ok(Read { bytes, n, us, errs: e, stale, extra })
 }
+
+/// Whether an RDDCOLMOD answer says RGB565 on the video interface: bits 6:4 (the DPI format) = 101. The ST7703
+/// answers 0x50 to COLMOD 0x55 over DSI video (bench 2026-12-03: it keeps no DBI format), so only that field counts.
+pub const fn colmod_is_rgb565(b: u8) -> bool {
+    b & 0x70 == 0x50
+}
+
+#[cfg(test)]
+mod colmod_tests {
+    use super::colmod_is_rgb565;
+
+    #[test]
+    fn only_the_dpi_field_is_judged() {
+        assert!(colmod_is_rgb565(0x50)); // what the panel answers
+        assert!(colmod_is_rgb565(0x55)); // what was written
+        assert!(!colmod_is_rgb565(0x77)); // 24 bpp
+        assert!(!colmod_is_rgb565(0x66)); // 18 bpp
+        assert!(!colmod_is_rgb565(0x05)); // DBI field only
+    }
+}

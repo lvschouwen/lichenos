@@ -207,8 +207,9 @@ pub enum Event {
     DisplayOn(panel::InitReport),
     /// Stage 4: the frame count over the scan window (tier 2).
     Scan(video::Scan),
-    /// The failure was unwound down to and including this step.
-    Unwound(Step),
+    /// The failure was unwound down to and including this step; with scan-out running, `chen0` after the channel
+    /// stop (bit 0 set: it did not stop and the video path was left as it was, #689 L1).
+    Unwound(Step, Option<u32>),
 }
 
 /// The state the bring-up leaves on success: PHY locked, panel out of reset, host in command mode with the panel
@@ -308,8 +309,8 @@ pub fn up(hw: &mut impl Hw, src: video::Source, ev: &mut dyn FnMut(Event)) -> Re
     match r {
         Ok((phy, scan)) => Ok(Up { phy, scan, took_us: hw.now_us().unwrap_or(t0).saturating_sub(t0), saved_ldo }),
         Err(f) => {
-            unwind(hw, f.step, saved_ldo);
-            ev(Event::Unwound(f.step));
+            let chen = unwind(hw, f.step, saved_ldo);
+            ev(Event::Unwound(f.step, chen));
             Err(f)
         }
     }
@@ -487,16 +488,19 @@ fn panel_reset(hw: &mut impl Hw) -> Option<bool> {
 /// and host powered down, the PHY and DPI clocks off, the bridge back in reset and the DSI APB clock off (review-684
 /// L5: nothing reads the DSI registers after this), the LDO words as they were before, the panel reset pin low, or
 /// held asserted (high) after a failed init (L7). Returns `chen0` after the channel stop when scan-out was running
-/// (`video::stop`), None before it.
+/// (`video::stop`), None before it; a channel that did not stop ends the unwind there (the panel held in reset).
 pub fn unwind(hw: &mut impl Hw, at: Step, saved_ldo: (u32, u32)) -> Option<u32> {
     let mut chen = None;
     if at >= Step::Video {
         let c = video::stop(hw);
-        // A channel that did not stop may hold an AXI read open: resetting the controller under it risks a bus hang
-        // (#689 L1). It is left clocked and enabled-but-stopping; the caller reports it.
-        if c & 1 == 0 {
-            video::power_off(hw);
+        // A channel that did not stop may hold an AXI burst open: resetting the controller, or the bridge it writes,
+        // or gating the DSI clocks under it risks a bus hang (#689 L1, review-684-dsi M1). The whole video path is
+        // left as it is; only the panel is held in reset. The caller reports it.
+        if c & 1 != 0 {
+            hw.gpio_out(PANEL_RESET_PIN, true);
+            return Some(c);
         }
+        video::power_off(hw);
         chen = Some(c);
     }
     if at >= Step::PllLock {

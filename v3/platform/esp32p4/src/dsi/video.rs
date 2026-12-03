@@ -312,7 +312,6 @@ pub struct Scan {
     pub clock_stalled: bool,
 }
 impl Scan {
-    /// Frames per second x 100.
     /// Frames per second x 100, from the BLOCK_TFR_DONE count where the engine raises it, else the progress drops.
     pub fn fps_x100(&self) -> u64 {
         (self.counted() as u64 * 100_000_000).checked_div(self.window_us).unwrap_or(0)
@@ -327,8 +326,9 @@ impl Scan {
             && self.dsi_st1 & ((1 << 19) | (1 << 7)) == 0
             && self.dma_st & CH0_ERRORS == 0
     }
-    /// The engine reported an error, or neither its block progress nor the bridge FIFO moved: scan-out is not
-    /// running. One still counter alone is not enough (`cmpltd_blk_tfr_size` in reload mode is bench-owed).
+    /// The engine reported an error, or none of the block-done latch, the block progress and the bridge FIFO moved:
+    /// scan-out is not running. One still counter alone is not enough (bench 2026-12-03: `cmpltd_blk_tfr_size`
+    /// reads a constant in reload mode while frames go out).
     pub fn dead(&self) -> bool {
         self.clock_stalled
             || self.dma_st & CH0_ERRORS != 0
@@ -401,8 +401,8 @@ pub fn power_off(hw: &mut impl Hw) {
     modify(hw, SOC_CLK_CTRL1, GDMA_SYS_CLK_EN, 0);
 }
 
-/// Stop scan-out (display-spec section 10, steps 1-2): the channel disabled (and waited for, bounded), the bridge's
-/// DPI output and the bridge off.
+/// Stop scan-out (display-spec section 10, steps 1-2): the channel disabled (and waited for, bounded), then, only
+/// if it stopped, the bridge's DPI output and the bridge off.
 ///
 /// Returns `chen0` after the wait (#689 L1): bit 0 still set means the channel did not stop (it may be mid-burst
 /// with an AXI read open), so the caller must not reset the controller under it (`power_off`).
@@ -411,8 +411,12 @@ pub fn stop(hw: &mut impl Hw) -> u32 {
     let chen = match wait_until(hw, GDMA_CHEN0, RESET_US, |v| v & 1 == 0) {
         Ok((_, v)) | Err((_, v)) => v,
     };
-    modify(hw, BRG_DPI_MISC_CONFIG, 1, 0);
-    hw.write(BRG_DPI_CONFIG_UPDATE, 1);
-    modify(hw, BRG_EN, 1, 0);
+    // The bridge is the stuck channel's write target: with a burst still open it stays enabled and draining
+    // (review-684-dsi M1).
+    if chen & 1 == 0 {
+        modify(hw, BRG_DPI_MISC_CONFIG, 1, 0);
+        hw.write(BRG_DPI_CONFIG_UPDATE, 1);
+        modify(hw, BRG_EN, 1, 0);
+    }
     chen
 }

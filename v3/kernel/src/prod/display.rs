@@ -241,7 +241,7 @@ fn read_row(cmd: u8, r: &Result<hw::dsi::dcs::Read, hw::dsi::dcs::ReadFail>) {
             // 2026-12-03: it keeps no DBI format over DSI video), so only the DPI field is judged.
             let first = r.bytes[..r.n].first().copied();
             let ok = match cmd {
-                0x0C => first.is_some_and(|b| b & 0x70 == 0x50),
+                0x0C => first.is_some_and(hw::dsi::dcs::colmod_is_rgb565),
                 0x0B => first == Some(0x00),
                 _ => false,
             };
@@ -394,7 +394,7 @@ fn row(e: &Event) {
             kcheck!(
                 "disp.scan",
                 if s.healthy() { Pass } else { Fail },
-                "fps={}.{:02} blocks={} drops={} in {} us changes={} last={} fifo_changes={} max_gap={} us underrun={} (start {}) dsi_st1={:#x} (start {:#x}) dma_st={:#x} common={:#x} fifo={}",
+                "fps={}.{:02} blocks={} wraps={} in {} us changes={} last={} fifo_changes={} max_gap={} us underrun={} (start {}) dsi_st1={:#x} (start {:#x}) dma_st={:#x} common={:#x} fifo={}",
                 fps / 100,
                 fps % 100,
                 s.blocks,
@@ -413,6 +413,15 @@ fn row(e: &Event) {
                 s.fifo_depth
             )
         }
-        Event::Unwound(s) => kcheck!("disp.unwind", Info, "{} and everything before it undone", s.name()),
+        Event::Unwound(s, chen) => match chen {
+            Some(c) if c & 1 != 0 => kcheck!(
+                "disp.unwind",
+                Fail,
+                "{}: chen after stop={c:#x}, did not stop: video path left as it was (DW-GDMA, bridge, DSI clocks), panel held in reset",
+                s.name()
+            ),
+            Some(c) => kcheck!("disp.unwind", Info, "{} and everything before it undone, chen after stop={c:#x}", s.name()),
+            None => kcheck!("disp.unwind", Info, "{} and everything before it undone", s.name()),
+        },
     }
 }
