@@ -53,7 +53,7 @@ fn status(uptime_ms: u64) -> Status<'static> {
     }
 }
 
-/// `<name>.ppm`: the physical framebuffer as stored (turned clockwise); `<name>-glass.ppm`: as the panel shows it.
+/// `<name>.ppm`: the physical framebuffer as stored (turned counter-clockwise); `<name>-glass.ppm`: as the panel shows it.
 fn dump(name: &str, b: &[u16], stride: usize) {
     let Ok(dir) = std::env::var("LICHEN_GFX_DUMP") else { return };
     for (suffix, f) in [("", phys as fn(&[u16], usize, usize, usize) -> u16), ("-glass", at)] {
@@ -186,10 +186,13 @@ fn first_light_holds_its_probes_and_both_patterns() {
     // at least one probe tells the two halves apart (review-684 L12): a halfword swap or a one-pixel shift fails it
     assert!(FIRST_LIGHT_PROBES.iter().any(|p| p.2 as u16 != (p.2 >> 16) as u16));
     let edge = FIRST_LIGHT_PROBES[5];
-    assert_ne!(phys(&b, 720, edge.0 - 1, edge.1) as u32 | (phys(&b, 720, edge.0, edge.1) as u32) << 16, edge.2); // shifted left
-    assert_ne!(phys(&b, 720, edge.0 + 1, edge.1) as u32 | (phys(&b, 720, edge.0 + 2, edge.1) as u32) << 16, edge.2); // right
-    assert_ne!(edge.2.rotate_left(16), edge.2); // swapped halves
-                                                // the orientation markers outside the band survive: red top-left, blue bottom-left
+    // shifted one pixel left
+    assert_ne!(phys(&b, 720, edge.0 - 1, edge.1) as u32 | (phys(&b, 720, edge.0, edge.1) as u32) << 16, edge.2);
+    // shifted one pixel right
+    assert_ne!(phys(&b, 720, edge.0 + 1, edge.1) as u32 | (phys(&b, 720, edge.0 + 2, edge.1) as u32) << 16, edge.2);
+    // swapped halves
+    assert_ne!(edge.2.rotate_left(16), edge.2);
+    // the orientation markers outside the band survive: red top-left, blue bottom-left
     assert_eq!(at(&b, 720, 20, 20), px(Rgb565::RED));
     assert_eq!(at(&b, 720, 20, 700), px(Rgb565::BLUE));
     // each bar colour shows in the band, left to right

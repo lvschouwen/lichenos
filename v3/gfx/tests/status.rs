@@ -209,7 +209,7 @@ fn lg(b: &[u16], x: usize, y: usize) -> u16 {
     b[r as usize * 720 + c as usize]
 }
 
-/// `<name>.ppm`: the physical framebuffer as stored (turned clockwise); `<name>-glass.ppm`: as the panel shows it.
+/// `<name>.ppm`: the physical framebuffer as stored (turned counter-clockwise); `<name>-glass.ppm`: as the panel shows it.
 fn dump(name: &str, b: &[u16]) {
     let Ok(dir) = std::env::var("LICHEN_GFX_DUMP") else { return };
     let ppm = |px: &dyn Fn(usize, usize) -> u16| {
