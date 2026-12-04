@@ -25,10 +25,21 @@ pub(super) fn serve(l: &mut Link) -> ! {
         super::procmgr::poll(l);
         crate::health::poll();
         super::display::poll();
-        super::status::poll();
+        // The #689 bench draws first; the status screen takes over once it is done.
+        #[cfg(feature = "gfx-bench")]
+        let bench = super::gfxbench::poll();
+        #[cfg(not(feature = "gfx-bench"))]
+        let bench = false;
+        if !bench {
+            super::status::poll();
+        }
         platform::console_pump();
         crate::diag::poll();
+        #[cfg(feature = "gfx-bench")]
+        let w0 = crate::timebase::now_us();
         hw::trap::wfi();
+        #[cfg(feature = "gfx-bench")]
+        super::gfxbench::idle_us(crate::timebase::now_us() - w0);
         platform::timer_rearm();
     }
 }

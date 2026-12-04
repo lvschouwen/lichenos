@@ -16,6 +16,8 @@
 #                                target/lichen/esp32p4/kernel-crash-test.bin (+ .elf)
 #   ./build.sh esp32p4 crash-test-late crash-test, but from a stored count of 2 it panics after STABLE_MS (#681):
 #                                target/lichen/esp32p4/kernel-crash-test-late.bin (+ .elf)
+#   ./build.sh esp32p4 gfx-bench prod plus the #689 graphics bench (bench only, never release), two images:
+#                                kernel-gfx-bench.bin (ROM L2, 64 B lines) and kernel-gfx-bench-l2-128.bin (128 B)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -114,7 +116,9 @@ else
     crash-test) kernel crash-test esp32p4,crash-test kernel-crash-test ;;
     crash-test-late) kernel crash-test-late esp32p4,crash-test-late kernel-crash-test-late ;;
     display-bench) kernel display-bench esp32p4,display-bench kernel-display-bench ;;
+    gfx-bench) kernel gfx-bench esp32p4,gfx-bench kernel-gfx-bench
+      kernel gfx-bench-l2-128 esp32p4,gfx-bench-l2-128 kernel-gfx-bench-l2-128 ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late or display-bench)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench or gfx-bench)" >&2; exit 2 ;;
   esac
 fi

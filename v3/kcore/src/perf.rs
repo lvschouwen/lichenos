@@ -67,6 +67,31 @@ pub fn cycles_to_us100(cycles: u32, hz: u64) -> u64 {
     (cycles as u64 * 100_000_000 + hz / 2) / hz
 }
 
+/// MB/s in hundredths from bytes moved in `us` microseconds (1 MB = 10^6 bytes, as #648's perf lab counts). 0 for no
+/// time.
+pub fn mb_s_x100(bytes: u64, us: u64) -> u64 {
+    if us == 0 {
+        return 0;
+    }
+    (bytes as u128 * 100 / us as u128) as u64
+}
+
+/// Frames per second in hundredths for a frame time of `us` microseconds (#689); 0 for no time.
+pub fn fps_x100(us: u64) -> u64 {
+    if us == 0 {
+        return 0;
+    }
+    100_000_000 / us
+}
+
+/// `part` of `whole` in hundredths of a percent, at most 100.00 (#689: a core's busy share); 0 for no `whole`.
+pub fn pct_x100(part: u64, whole: u64) -> u64 {
+    if whole == 0 {
+        return 0;
+    }
+    (part as u128 * 10_000 / whole as u128).min(10_000) as u64
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -117,5 +142,19 @@ mod tests {
         assert_eq!(at(360, 360_000_000), "1.00");
         assert_eq!(at(2000, 360_000_000), "5.56");
         assert_eq!(at(5, 0), "0.00");
+    }
+    #[test]
+    fn gfx_bench_rates() {
+        // 4 MB in 37 736 us is #648 C1's 111.3 MB/s read; 16.0 ms per frame is 62.50 fps
+        assert_eq!(mb_s_x100(4 << 20, 37_736), 11_114);
+        assert_eq!(mb_s_x100(1, 0), 0);
+        assert_eq!(fps_x100(16_000), 6_250);
+        assert_eq!(fps_x100(0), 0);
+        assert_eq!(format!("{}", Us100(fps_x100(33_333))), "30.00");
+        assert_eq!(pct_x100(250, 1000), 2_500);
+        assert_eq!(pct_x100(2000, 1000), 10_000); // clamped
+        assert_eq!(pct_x100(1, 0), 0);
+        // a whole second of PSRAM at the 120 MHz x16 DDR wire rate does not overflow
+        assert_eq!(mb_s_x100(480_000_000, 1_000_000), 48_000);
     }
 }

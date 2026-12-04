@@ -32,6 +32,9 @@ ratchet = false
 
 # ---- Graphics and input ----
 ["gfx.fps"]
+# v3 (#689, gfx-bench): the whole status screen (fill plus text) redrawn into the live single framebuffer and written
+# back, 1 / median frame time; the panel's own refresh is gfx.panel_hz. The v2 figure is a different workload (DOOM on
+# a canvas) kept for history. `milestone` is the first graphical UI's 30 FPS (#689 owner table); 60 is the mature UI.
 key = "fps"
 direction = "higher"
 v2 = 15
@@ -39,6 +42,112 @@ v2_fw = "todo"
 v2_conditions = "DOOM 320x200 on the #526 LVGL canvas; clocks todo"
 v2_source = "docs/app-api.md (video path section)"
 target = 60
+milestone = 30
+ratchet = false
+
+["gfx.frame_time"]
+# The gfx.fps frames' p95 (draw plus write-back), #689. 33.3 ms is the 30 FPS milestone, 16.7 ms one panel frame.
+key = "p95_ms"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded"
+target = 33.3
+stretch = 16.7
+ratchet = false
+
+["gfx.fill_full"]
+# One colour over the whole frame plus its write-back (gfx-bench): the CPU's full-redraw ceiling. Bandwidth bound:
+# 1 036 800 B at #648 C1's 75.8 MB/s write is 13.7 ms (73 fps) with no scan-out; scan-out's 64.7 MB/s competes.
+# Provisional (#689, no v3 run yet): a full redraw must fit the 30 FPS milestone; 60 needs 128 B lines or DMA fills.
+key = "fps"
+direction = "higher"
+v2 = "todo"
+v2_source = "none recorded"
+target = 30
+stretch = 60
+ratchet = false
+
+["gfx.band_v"]
+# A logical 80 x 720 band = 80 whole physical rows (115 200 B, contiguous), drawn and written back (gfx-bench).
+# Provisional: 115 200 B at 75.8 MB/s is 1.5 ms plus the write-back.
+key = "p95_ms"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded"
+target = 4
+stretch = 2
+ratchet = false
+
+["gfx.band_h"]
+# A logical 720 x 80 band = 160 B in every physical row (the panel is on its side): strided writes, and FrameMut writes
+# back the whole frame (rows booked whole). Against gfx.band_v it prices the rotation (#689). Provisional: within one
+# panel frame; the stretch is band_v's, what a dirty-rectangle write-back (instead of whole rows) would give.
+key = "p95_ms"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded"
+target = 16.7
+stretch = 4
+ratchet = false
+
+["gfx.cell"]
+# One status cell redrawn and written back: the kernel's share of input.to_display (the rest is the input path and
+# up to one 16 ms scan).
+key = "p95_ms"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded"
+target = 2
+ratchet = false
+
+["gfx.panel_hz"]
+# The panel's refresh (DPI scan-out), measured by the bring-up scan over 1 s; never the rendered rate.
+key = "hz"
+direction = "higher"
+v2 = "todo"
+v2_source = "v2 ran the same panel timing; no rate recorded"
+target = 60
+ratchet = false
+
+["disp.underruns"]
+# The display watch's underrun count since boot (sample periods with the bridge underrun latched, #684). First Light's
+# bar: 0 (#689 owner table).
+key = "count"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded"
+target = 0
+ratchet = false
+
+["psram.bw_idle"]
+# #648's sequential loops (4 MB) in the kernel (gfx-bench), no scan-out, core 1 not started. The same loops as #648 C1
+# (CPU 360, PSRAM 120, 256 KB L2 / 64 B lines: copy 46.7, read 111.3, write 75.8 MB/s), so the target is that run:
+# a lower value means the kernel's path differs from the lab's. 128 B lines (C4): copy 69.6.
+key = "copy_mb_s"
+direction = "higher"
+v2 = "todo"
+v2_source = "no v2 MB/s figure in the repo (#648 phase 0)"
+target = 46.7
+stretch = 69.6
+ratchet = false
+
+["psram.bw_scan"]
+# As psram.bw_idle with the 720x720 scan-out reading 64.7 MB/s from PSRAM (62.45 Hz) behind it. Provisional: the copy
+# keeps at least 70 % of C1's 46.7 MB/s; set from the first badge run.
+key = "copy_mb_s"
+direction = "higher"
+v2 = "todo"
+v2_source = "none recorded"
+target = 32.7
+ratchet = false
+
+["psram.bw_load"]
+# As psram.bw_scan with the apps running on core 1 (from core 0's serve loop). Provisional, as psram.bw_scan.
+key = "copy_mb_s"
+direction = "higher"
+v2 = "todo"
+v2_source = "none recorded"
+target = 32.7
 ratchet = false
 
 ["gfx.video_fps"]

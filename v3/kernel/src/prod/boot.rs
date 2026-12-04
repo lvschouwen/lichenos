@@ -27,6 +27,8 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     // Core 0's PMP: discovery and granularity before any view is planned (the apps' views are planned here).
     crate::pmp::report();
     let cpu_mhz = clock();
+    #[cfg(feature = "gfx-bench")]
+    super::gfxbench::l2_setup();
     let psram = match crate::psram::up() {
         Ok(i) => {
             kprintln!("kernel: PSRAM up at 120 MHz, mapped, {} MB", i.size_bytes >> 20);
@@ -43,8 +45,13 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
         stop("APM lockdown did not hold (#622)", 4);
     }
     kprintln!("kernel: APM sealed for U on both cores, no pad on CORE_GPIO");
+    // #689: PSRAM bandwidth with no scan-out and core 1 not started, then with scan-out.
+    #[cfg(feature = "gfx-bench")]
+    super::gfxbench::bw(Some("psram.bw_idle"));
     // #684: core 0 owns the display; a failure leaves the console only.
     super::display::up();
+    #[cfg(feature = "gfx-bench")]
+    super::gfxbench::bw(Some("psram.bw_scan"));
     // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
     platform::flush();
     let mut l = start_core1();

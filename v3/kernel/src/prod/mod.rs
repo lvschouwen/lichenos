@@ -17,12 +17,15 @@
 //! - `boot`: kmain's prod path on core 0, from the banner to `kernel ready` (PMA, clock, PSRAM, APM, core 1 up);
 //! - `serve`: core 0 for good, the services core 1 forwards to it and the end lines;
 //! - `procmgr`: the apps, their load into core 1's table and core 1's supervisor (`ProdSup`);
-//! - `display`: the panel (#684 stages 1-5); `status`: the status screen on it (stage 6).
+//! - `display`: the panel (#684 stages 1-5); `status`: the status screen on it (stage 6); `gfxbench`: the #689
+//!   graphics bench (feature `gfx-bench`, never release).
 use crate::kprintln;
 use crate::platform::{self, hw};
 
 mod boot;
 mod display;
+#[cfg(feature = "gfx-bench")]
+mod gfxbench;
 mod procmgr;
 mod serve;
 mod status;

@@ -3,11 +3,18 @@ use crate::mmio::read32;
 
 const CACHE: usize = 0x3FF1_0000; // DR_REG_CACHE_BASE
 const L2_CACHESIZE_CONF: usize = CACHE + 0x278; // one-hot size, see lichen_kcore::l2
+const L2_BLOCKSIZE_CONF: usize = CACHE + 0x27C; // one-hot line size, see psram::map::line_bytes_from_reg
 
 /// Raw CACHE_L2_CACHE_CACHESIZE_CONF_REG; decode it with `lichen_kcore::l2::cache_size_bytes`.
 pub fn l2_cachesize_reg() -> u32 {
     // SAFETY: a cache controller configuration register, a read without side effects.
     unsafe { read32(L2_CACHESIZE_CONF) }
+}
+
+/// Raw CACHE_L2_CACHE_BLOCKSIZE_CONF_REG (the L2 line); decode it with `psram::map::line_bytes_from_reg`.
+pub fn l2_blocksize_reg() -> u32 {
+    // SAFETY: a cache controller configuration register, a read without side effects.
+    unsafe { read32(L2_BLOCKSIZE_CONF) }
 }
 
 /// ROM `Cache_Invalidate_Addr(map, addr, size)` (esp32p4.rom.ld); IDF calls the ROM version for the ICache too
