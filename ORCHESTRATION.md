@@ -58,8 +58,29 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-04, First Light run: badge ON the flash host)
-- Start with `orchestration/tools/recover.sh`, then the latest #642 comment. Live records: `~/.local/state/lichen-orch/`.
-- The First Light trunk is in **v3 = 09a7c007** (fast-forward from 8e9783b7 on 2026-12-04): #659 #661 #681 #682 #684 #685 #687 #689 #692 #693. The #692/#693 bench and #681 steps 0-4 (dltest included) passed from flash. Next: #616 (v3 layout; K2 and the stable-clears row of #681 wait for it). #696 deferred (owner).
-- Flash writes are main only, under `~/badge-logs/bench.lock` plus the load-ram flock, with a read-back before every write. Backups: `~/badge-backups/`. Flash state: the v3 stage (sha a8b216b1) at 0x2000, and the trunk prod kernel 09a7c007 in ota_1 (since 2026-12-04).
-- The other slots are detached and free. Their old branch names are kept: every commit is in the trunk, and `agent-wt done` refuses them because it checks against main.
+## Live (2026-12-04 ~12:55, #616 run: badge ON the flash host, owner remote)
+- Start with `orchestration/tools/recover.sh`, then the latest comments on #616, #681 and #662. Live records: `~/.local/state/lichen-orch/`.
+- v3 = **5c823e73** (pushed; 09a7c007 + #698). The badge runs the #616 layout:
+  - stage a8b216b1;
+  - the generated table;
+  - kernel_a = crash-test 5c823e73 (the #681 K2 run);
+  - kernel_b = prod 5c823e73.
+- Manifests and images: `~/badge-backups/cutover-616/`.
+- First Light backup: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`. Restore it with `recover --backup --force-data` (proven).
+- `~/badge-logs/bench.lock` is held by main. No USB reset while K2 runs: it would clear the count.
+- Slots:
+  - wt-1: the trunk (read-only reference).
+  - wt-2: perf/689-gfx-bench (perf-689, review-689 lows).
+  - wt-3: docs/662-psram-arch 64a9a117 (+ the L1 doc fix; review-662 says close).
+  - wt-4: fix/698 (merged).
+  - wt-5: feat/681-crash-test-late (impl-681late).
+- Next, in order:
+  1. K2 at 600 s.
+  2. Prod back into kernel_a.
+  3. The crash-test-late row.
+  4. #682 K1.
+  5. The #697 fix.
+  6. The v2 restore drill, then a redeploy.
+  7. The gfx-bench runs (#689).
+  8. Close #662, #698, #681, #685 and #682 with their evidence.
+- #696 is deferred.
