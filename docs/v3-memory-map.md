@@ -74,7 +74,7 @@ mailbox, `.text.ram` (cache maintenance, PSRAM init and map), the console and th
 
 Image growth is measured rather than planned. `check_image.py --prod --load-limit` fails the gate when a prod image
 loads more than 153600 B (`PROD_LOAD_LIMIT`, `v3/check.sh`). That stays below the load window's own limit. The prod
-`kernel.bin` is 139968 B at `09a7c007`. If the limit is reached, cold kernel code moves to an M-only PSRAM segment
+`kernel.bin` is about 140 KB (prod load gate 153600 B, `v3/check.sh`). If the limit is reached, cold kernel code moves to an M-only PSRAM segment
 (#616 design, 2026-11-28).
 
 ## Fixed, and verified at boot
