@@ -58,27 +58,24 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-04 ~12:55, #616 run: badge ON the flash host, owner remote)
-- Start with `orchestration/tools/recover.sh`, then the latest comments on #616, #681 and #662. Live records: `~/.local/state/lichen-orch/`.
-- v3 = **ef99c667** (pushed; 09a7c007 + #698 + #662 docs). The badge runs the #616 layout:
+## Live (2026-12-04 ~13:55, #616 run: badge ON the flash host, owner remote)
+- Start with `orchestration/tools/recover.sh`, then the latest comments on #616 and #697. Live records: `~/.local/state/lichen-orch/`.
+- v3 = **d1722ab5** (pushed). The badge runs the #616 layout, back in the cutover state:
   - stage a8b216b1;
   - the generated table;
-  - kernel_a = prod 5c823e73 (UNKNOWN);
-  - kernel_b = prod 5c823e73 (GOOD, preferred, seq 2).
-- Manifests and images: `~/badge-backups/cutover-616/`.
+  - kernel_a = prod 5c823e73 (GOOD, preferred, seq 1);
+  - kernel_b = prod 5c823e73.
+- Manifests and images: `~/badge-backups/cutover-616/` (`restore-prod.manifest` returns to this state).
 - First Light backup: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`. Restore it with `recover --backup --force-data` (proven).
 - `~/badge-logs/bench.lock` is held by main.
 - Slots:
-  - wt-1: the trunk (read-only reference).
-  - wt-2: perf/689-gfx-bench (perf-689, review-689 lows).
-  - wt-3: docs/662-psram-arch, merged (#662 closed).
-  - wt-4: fix/698 (merged).
-  - wt-5: feat/681-crash-test-late (impl-681late).
+  - wt-1: the trunk (read-only reference; its `v3/bench/target/release/lichen-bench` is the bench tool).
+  - wt-2: perf/689-gfx-bench (perf-689, reviewed).
+  - wt-3: free.
+  - wt-4: fix/697-bad-corrupt-binding (impl-697, Opus, running).
+  - wt-5: free.
 - Next, in order:
-  1. The crash-test-late row (impl-681late, wt-5).
-  2. #682 K1.
-  3. The #697 fix.
-  4. The v2 restore drill, then a redeploy.
-  5. The gfx-bench runs (#689, wt-2 8b0787b8, reviewed).
-  6. Close #698, #681, #685 and #682 with their evidence.
+  1. #697: review the fix (impl-697), merge, bench a corrupt-then-rewrite on the badge.
+  2. The v2 restore drill, then a redeploy.
+  3. The gfx-bench runs (#689, wt-2 8b0787b8, reviewed).
 - #696 is deferred.
