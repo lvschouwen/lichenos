@@ -8,7 +8,8 @@
 //!   starts the watch. `poll` (core 0's serve loop) feeds only when both heartbeats advanced, confirms the boot after
 //!   `CONFIRM_MS` healthy, clears the crash count after `STABLE_MS`, and turns a heartbeat silent for `HANG_MS` into a
 //!   hang crash.
-//! - Crash: `record` on the hart that failed (first writer wins: core 1's record survives core 0's follow-up stop),
+//! - Crash: `record` on the hart that failed (first writer wins: core 1's record survives core 0's follow-up stop; the
+//!   store's this-boot mark makes that hold even for a record that gets past `RECORDED`, #693),
 //!   then `reset_or_halt` on core 0: a system reset while the run of crash resets is within `RESET_BUDGET`, else the
 //!   RWDT off and park. The RWDT stays armed through the dump, so a hung crash path still resets.
 //!
@@ -29,7 +30,8 @@ static BEATS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static ARMED: AtomicBool = AtomicBool::new(false);
 /// What the boot handed over (`arm`); the default (load-ram) until then. Core 0 only.
 static FACTS: Global<BootFacts> = Global::new(BootFacts { stage: false, trial: false, reset_reason: 0 });
-/// The first crash of this boot is recorded; later ones (core 0 stopping after core 1) keep it.
+/// The first crash of this boot is recorded; later ones (core 0 stopping after core 1) keep it. A fast path only: the
+/// authority is the store's this-boot mark (`kc::on_crash`), which held where this flag did not (#693).
 static RECORDED: AtomicBool = AtomicBool::new(false);
 /// Set once the recording hart has finished with the store (written or not): `reset_or_halt` must read the count it
 /// left, not the one before (review-659-2d L4).
@@ -110,6 +112,11 @@ fn now_ms() -> u64 {
 pub fn arm(facts: BootFacts) {
     // SAFETY: core 0 at boot, before core 1 runs and before anything reads FACTS.
     unsafe { *FACTS.get() = facts };
+    // The previous boot's crash is counted: clear its this-boot mark so this boot's own first crash counts (#693).
+    // Before ARMED, so no crash of this boot can be recorded against the old mark.
+    if let Some(w) = kc::at_arm(hw::rwdt::crash_store_read()) {
+        hw::rwdt::crash_store_write(w);
+    }
     ARMED.store(true, Ordering::Release);
 }
 
@@ -371,11 +378,17 @@ pub fn record(kind: Kind, core: usize, mcause: u32, epc: u32, tval: usize, code:
     if RECORDED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let prev = Record::decode(hw::rwdt::crash_store_read());
-    let r = Record::new(kind, core, mcause, code, epc, prev);
-    let stored = ARMED.load(Ordering::Acquire) && hw::rwdt::crash_store_write(r.encode());
+    let words = hw::rwdt::crash_store_read();
+    let (r, how) = if ARMED.load(Ordering::Acquire) {
+        match kc::on_crash(words, kind, core, mcause, code, epc) {
+            (r, Some(w)) => (r, if hw::rwdt::crash_store_write(w) { "stored" } else { "not stored" }),
+            (r, None) => (r, "kept: this boot's crash is already stored"),
+        }
+    } else {
+        (Record::new(kind, core, mcause, code, epc, Record::decode(words)), "not stored")
+    };
     STORED.store(true, Ordering::Release);
-    kprintln!("KERNEL CRASH RECORD {} ({})", Line(&r, Some(tval)), if stored { "stored" } else { "not stored" });
+    kprintln!("KERNEL CRASH RECORD {} ({how})", Line(&r, Some(tval)));
 }
 
 /// Stop code 3: `trap::kernel_fault`, whose trap CSRs are the fault's own.

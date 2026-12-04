@@ -182,6 +182,10 @@ fn on_boot(b: &mut Badge, i: &BootInfo) {
 /// One kernel run on a stage boot. Returns true when it reached stable.
 fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     let facts = BootFacts { stage: true, trial: boot.flags & FLAG_TRIAL != 0, reset_reason: b.reset_reason };
+    // bootstate::at_boot: health::arm (the previous crash's this-boot mark cleared, #693), then on_boot
+    if let Some(w) = kc::at_arm(b.crash) {
+        b.crash = w;
+    }
     on_boot(b, &boot.info);
     if image == Image::DiesEarly {
         b.reset_reason = RST_RWDT;
@@ -212,8 +216,12 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     if crash_late {
         confirm(b, boot, degraded);
     }
-    let r = kc::Record::new(Kind::Panic, 0, 0, 2, 0, last);
-    b.crash = r.encode();
+    let (r, w) = kc::on_crash(b.crash, Kind::Panic, 0, 0, 2, 0);
+    b.crash = w.expect("this boot's first crash is stored");
+    assert_eq!(r.count, kc::next_count(last), "one crash, one count");
+    // #693: core 1 then stops (code 3) as a consequence; it neither counts nor lowers the count
+    let (_, again) = kc::on_crash(b.crash, Kind::Stop, 1, 1, 3, 0x4FF0_0100);
+    assert_eq!(again, None, "the follow-up stop keeps the store");
     assert_eq!(facts.after_crash(r.count), Action::Reset, "a stage boot never halts");
     b.reset_reason = RST_SW;
     false
@@ -554,8 +562,10 @@ fn the_stage_reads_the_kernels_count() {
     for kind in [Kind::Stop, Kind::Panic, Kind::Hang] {
         for count in 1..=15u8 {
             for epc in [0, 0x4FF1_2344, u32::MAX] {
-                let r = kc::Record { count, epc, ..kc::Record::new(kind, 1, 0x3800_0005, 3, epc, None) };
-                assert_eq!(stored_count(r.encode()), count as u32);
+                for this_boot in [false, true] {
+                    let r = kc::Record { count, epc, this_boot, ..kc::Record::new(kind, 1, 0x3800_0005, 3, epc, None) };
+                    assert_eq!(stored_count(r.encode()), count as u32, "the this-boot mark is the kernel's (#693)");
+                }
             }
         }
     }

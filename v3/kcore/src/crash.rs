@@ -13,6 +13,12 @@
 //! crash therefore resets; nothing halts. The stage also clears these two words before the jump that starts a new run
 //! (a trial's first jump, the fallback after a trial ran out), so a trial's crashes never land on the slot after it.
 //! Without a stage (load-ram, the health bench) the old budget stands: `RESET_BUDGET` resets, then a halt.
+//!
+//! One crash, one count (#693): the record carries a this-boot mark (bit 0 of the epc word, always 0 in an epc). The
+//! crash that records sets it; any later record before the next boot's `arm` finds it and keeps the store as it is.
+//! So a core stopped as a consequence of the other's crash (bench: core 1's code-3 stop, written after core 0's panic
+//! and its system reset) neither counts again nor lowers the count. The mark lives in the store, not in RAM, because
+//! the RAM once-flag did not stop that second record. `arm` clears it on every armed boot, before anything can crash.
 use crate::trap::Cause;
 
 /// The RWDT's timeout once the kernel owns it (#616 design: prod 5 s).
@@ -77,6 +83,8 @@ pub struct Record {
     pub epc: u32,
     /// Crash resets in a row, this one included (1..=15, saturating).
     pub count: u8,
+    /// Recorded by the current boot (`on_crash`); the next boot's `arm` clears it (`at_arm`). The stage ignores it.
+    pub this_boot: bool,
 }
 
 fn check(w0_high: u32, epc: u32) -> u32 {
@@ -94,13 +102,15 @@ impl Record {
             interrupt: c.interrupt,
             cause: c.code.min(255) as u8,
             code: code.min(CODE_MAX as u32) as u8,
-            epc,
+            epc: epc & !1,
             count: next_count(prev),
+            this_boot: false,
         }
     }
 
     /// The two store words: [LP_STORE12, LP_STORE14].
     /// word 0: tag 31..24, count 23..20, kind 19..18, core 17, interrupt 16, cause 15..8, code 7..4, check 3..0.
+    /// word 1: epc 31..1, this boot 0 (an epc is at least 2-byte aligned). The check covers all of word 1.
     pub fn encode(&self) -> [u32; 2] {
         let high = TAG << 24
             | (self.count.min(COUNT_MAX) as u32) << 20
@@ -109,7 +119,8 @@ impl Record {
             | (self.interrupt as u32) << 16
             | (self.cause as u32) << 8
             | (self.code.min(CODE_MAX) as u32) << 4;
-        [high | check(high, self.epc), self.epc]
+        let w1 = self.epc & !1 | self.this_boot as u32;
+        [high | check(high, w1), w1]
     }
 
     /// None for anything the kernel did not write: a power-on 0, a foreign tag, a bad check, a zero count.
@@ -128,10 +139,39 @@ impl Record {
             interrupt: (w[0] >> 16) & 1 != 0,
             cause: (w[0] >> 8) as u8,
             code: ((w[0] >> 4) & 0xF) as u8,
-            epc: w[1],
+            epc: w[1] & !1,
             count,
+            this_boot: w[1] & 1 != 0,
         })
     }
+}
+
+/// A crash now, against the store words `stored`: the record to log, and the words to write, or None to keep the
+/// store because this boot's crash is already in it (#693: only that first record counts; a later one, the other core
+/// stopping after it, would count the same crash twice or, from 15, write the lower 14 over it).
+pub fn on_crash(
+    stored: [u32; 2],
+    kind: Kind,
+    core: usize,
+    mcause: u32,
+    code: u32,
+    epc: u32,
+) -> (Record, Option<[u32; 2]>) {
+    let prev = Record::decode(stored);
+    let r = Record::new(kind, core, mcause, code, epc, prev);
+    match prev {
+        Some(p) if p.this_boot => (Record { count: p.count, this_boot: true, ..r }, None),
+        _ => {
+            let r = Record { this_boot: true, ..r };
+            (r, Some(r.encode()))
+        }
+    }
+}
+
+/// An armed boot's start (core 0, before core 1 runs): the words that clear the previous boot's this-boot mark, so
+/// this boot's own first crash counts; None when there is nothing to change.
+pub fn at_arm(stored: [u32; 2]) -> Option<[u32; 2]> {
+    Record::decode(stored).filter(|r| r.this_boot).map(|r| Record { this_boot: false, ..r }.encode())
 }
 
 /// The count a new crash gets: one more than the stored run, 1 without one. Once full (15) it steps back to 14 and up
@@ -297,15 +337,17 @@ mod tests {
     use proptest::prelude::*;
 
     fn rec(kind: Kind, count: u8) -> Record {
-        Record { kind, core: 1, interrupt: false, cause: 5, code: 3, epc: 0x4FF1_2344, count }
+        Record { kind, core: 1, interrupt: false, cause: 5, code: 3, epc: 0x4FF1_2344, count, this_boot: false }
     }
 
     #[test]
     fn a_record_round_trips() {
         for kind in [Kind::Stop, Kind::Panic, Kind::Hang] {
             for count in 1..=15 {
-                let r = rec(kind, count);
-                assert_eq!(Record::decode(r.encode()), Some(r));
+                for this_boot in [false, true] {
+                    let r = Record { this_boot, ..rec(kind, count) };
+                    assert_eq!(Record::decode(r.encode()), Some(r));
+                }
             }
         }
     }
@@ -329,6 +371,67 @@ mod tests {
         let r2 = Record::new(Kind::Panic, 1, 0x8000_0007, 99, 0, Some(r));
         assert_eq!((r2.interrupt, r2.cause, r2.code, r2.count, r2.core), (true, 7, 15, 2, 1));
         assert_eq!(Record::new(Kind::Stop, 0, 0xFFF, 0, 0, None).cause, 255, "saturates");
+    }
+
+    /// What the store holds after `on_crash` (written or kept).
+    fn crash(store: &mut [u32; 2], kind: Kind, core: usize, code: u32) -> Record {
+        let (r, w) = on_crash(*store, kind, core, 0x3800_0001, code, 0x4FF0_1236);
+        if let Some(w) = w {
+            *store = w;
+        }
+        assert_eq!(Record::decode(*store).map(|s| s.count), Some(r.count), "the logged count is the stored one");
+        r
+    }
+
+    /// The next boot: `arm` clears the mark.
+    fn boot(store: &mut [u32; 2]) {
+        if let Some(w) = at_arm(*store) {
+            *store = w;
+        }
+    }
+
+    #[test]
+    fn a_panic_and_the_other_cores_stop_count_once() {
+        // #693 bench: core 0 panics, core 1 then stops with code 3; the store went 0, 2, 4, ...
+        let mut store = [0, 0];
+        for n in 1..=5u8 {
+            boot(&mut store);
+            assert_eq!(crash(&mut store, Kind::Panic, 0, 2).count, n);
+            let before = store;
+            assert_eq!(crash(&mut store, Kind::Stop, 1, 3).count, n, "the follow-up stop keeps the count");
+            assert_eq!(store, before, "and the record");
+            let r = Record::decode(store).unwrap();
+            assert_eq!((r.kind, r.core, r.this_boot), (Kind::Panic, 0, true), "the first crash's record");
+        }
+    }
+
+    #[test]
+    fn a_lower_count_arriving_last_never_lowers_the_store() {
+        // #693 bench: core 0 stored 15, core 1 then 14 (the full count's step back), and the store stuck at 14
+        let mut store = rec(Kind::Panic, 14).encode();
+        boot(&mut store);
+        assert_eq!(crash(&mut store, Kind::Stop, 0, 5).count, 15);
+        crash(&mut store, Kind::Stop, 1, 3);
+        assert_eq!(Record::decode(store).unwrap().count, 15, "not 14");
+        // the full count still takes turns 15, 14, 15 across boots (one crash each)
+        let mut counts = std::vec::Vec::new();
+        for _ in 0..3 {
+            boot(&mut store);
+            counts.push(crash(&mut store, Kind::Panic, 0, 2).count);
+            crash(&mut store, Kind::Stop, 1, 3);
+        }
+        assert_eq!(counts, [14, 15, 14]);
+    }
+
+    #[test]
+    fn arm_clears_only_the_mark() {
+        assert_eq!(at_arm([0, 0]), None, "power-on");
+        let unmarked = rec(Kind::Hang, 4).encode();
+        assert_eq!(at_arm(unmarked), None);
+        let marked = Record { this_boot: true, ..rec(Kind::Hang, 4) }.encode();
+        assert_eq!(at_arm(marked), Some(unmarked));
+        // an epc is never odd; a stray bit 0 is not kept in it
+        assert_eq!(Record::new(Kind::Stop, 0, 0, 3, 0x4FF0_0003, None).epc, 0x4FF0_0002);
     }
 
     #[test]
