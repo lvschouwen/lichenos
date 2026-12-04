@@ -60,6 +60,6 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 
 ## Live (2026-12-04, First Light run: badge ON the flash host)
 - Start with `orchestration/tools/recover.sh`, then the latest #642 comment. Live records: `~/.local/state/lichen-orch/`.
-- Trunk `chore/642-first-light-trunk` (wt-13, also pushed to origin as a backup) @ 09a7c007 = v3 8e9783b7 + #659 #661 #681 #682 #684 #685 #687 #689 #693 #692. Gate v3 green; review gate v3..trunk green. It goes to v3 after the bench in `~/.local/state/lichen-orch/first-light/bench-692-693.md` (owner's go) and #681 step 4, then #616.
+- Trunk `chore/642-first-light-trunk` (wt-1, also pushed to origin as a backup) @ 09a7c007 = v3 8e9783b7 + #659 #661 #681 #682 #684 #685 #687 #689 #693 #692. Gate v3 green; review gate v3..trunk green. It goes to v3 after the bench in `~/.local/state/lichen-orch/first-light/bench-692-693.md` (owner's go) and #681 step 4, then #616.
 - Flash writes are main only, under `~/badge-logs/bench.lock` plus the load-ram flock, with a read-back before every write. Backups: `~/badge-backups/`. Flash state: the v3 stage (sha a8b216b1) at 0x2000, and the trunk prod kernel 5d62d964 in ota_1 (not yet 09a7c007).
 - The other slots are detached and free. Their old branch names are kept: every commit is in the trunk, and `agent-wt done` refuses them because it checks against main.
