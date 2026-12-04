@@ -65,8 +65,8 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Manifests and images: `~/badge-backups/cutover-616/`. v2 restore: `recover --backup …20261127-190658.bin --force-data` (proven 12-04).
   First Light: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`.
 - `~/badge-logs/bench.lock` is held by main (bench commands need `--i-hold-bench`).
-- Slots: wt-1 the trunk (its `v3/bench/target/release/lichen-bench` is the bench tool); wt-2 perf/689-gfx-bench rebased on 07ad3630 (baefc4ec, gate green, not pushed); wt-3..wt-5 free.
+- Slots: wt-1 the trunk (its `v3/bench/target/release/lichen-bench` is the bench tool); wt-2 perf/689-gfx-bench at 17129a8d (rebased on 07ad3630, gate green, review pending, not pushed); wt-3..wt-5 free.
 - Next, in order:
-  1. #689 gfx-bench load-ram runs (logs in the session scratchpad), post results, merge wt-2.
-  2. #659/#661: G's 100-cycle `loop --lifecycle` on the flashed prod kernel.
+  1. #689: delta review baefc4ec..17129a8d (wt-2, gate stamped), then push wt-2 HEAD to v3 (review gate refused without it); one load-ram run per image for disp.underruns; `agent-wt done wt-2`. State on #689.
+  2. #659/#661: lifecycle 100/100 PASS on flash; the owner decides what is left before close.
 - #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
