@@ -1,7 +1,7 @@
 //! The kernel's one DMA map (#622, review-622 A4): every DMA buffer the kernel hands an engine comes from
 //! `map().buf(..)`, checked against the kernel image and NOLOAD memory minus the U stub page, and against every range
-//! a process can be granted (the U stub page, both app slots, the PSRAM arena). No kernel driver uses DMA yet; the
-//! first one goes through here.
+//! a process can be granted (the U stub page, both app slots, both PSRAM arenas). No kernel driver uses `buf` yet;
+//! the first one goes through here.
 //!
 //! The display framebuffer (#684) is the one PSRAM range a DMA engine may read: `buf` still refuses it, `scanout`
 //! claims the once-per-boot `DisplayFb` capability on core 0 and returns it as a `ScanoutBuf` (the scan-out source
@@ -41,6 +41,9 @@ pub fn map() -> DmaMap {
     DmaMap::new(
         Span::new(lo as u32, hi as u32),
         Span::new(utext() as u32, eutext as u32),
+        // Prod links nothing into the L2MEM app slots (#662b), but keeps refusing them on purpose (review-662b L2):
+        // the freed 128 KB has no owner yet. When it gets one (a DMA pool), this span becomes check-only or that
+        // owner's span.
         Span::new(slots::SLOT_TEXT as u32, slots_end as u32),
         Span::new(arena as u32, (arena + hw::psram::map::MAPPED_BYTES) as u32),
         cached(palloc::EXEC_ARENA),

@@ -1,6 +1,6 @@
 # v3 memory map (ESP32-P4)
 
-Today's layout (#662a). The source of truth is `v3/kernel/link-esp32p4.ld` (the `__map_*` symbols), with the same
+The layout as built (#662a, #662b). The source of truth is `v3/kernel/link-esp32p4.ld` (the `__map_*` symbols), with the same
 numbers in `v3/platform/esp32p4/src/mem.rs` and the `MAP` table of `v3/tools/check_image.py`. Every row names what
 enforces it:
 
@@ -21,7 +21,7 @@ fixed-slot rows. The link script keys on `__lichen_check`, which `kernel/build.r
 |---|---|---|
 | 0x4FF00000-0x4FF0F000 | free: nothing linked | ld (region order), check_image (no section outside its region) |
 | 0x4FF0F000-0x4FF10000 | stage handoff page: trampoline, its stack, BootInfo at 0x4FF0FC00 | mem.rs (BootInfo inside the page), check_image |
-| 0x4FF10000-0x4FF3ABD0 | kernel LOAD: `.text` (`.text.boot`, then `.text.ram`), `.utext`, `.rodata`, `.data` | ld (`ORIGIN`/`LENGTH`, `_load_end`, `.text.ram` inside), check_image (sections, segments, bin), row `map.table` |
+| 0x4FF10000-0x4FF3ABD0 | kernel LOAD: `.text` (`.text.boot`, then `.text.ram`, the trap vectors `.text.trap`, the rest), `.utext`, `.rodata`, `.data` | ld (`ORIGIN`/`LENGTH`, `_load_end`, `.text.ram` inside), check_image (sections, segments, bin), row `map.table` |
 | 0x4FF3ABD0-0x4FF40000 | ROM data and stack (rev < 3), never written | ld, check_image |
 | 0x4FF40000-0x4FF60000 | kernel NOLOAD: `.bss`, both harts' kernel, trap and fault stacks | ld (`_noload_start`, `_noload_end`), check_image, row `map.table` |
 | 0x4FF60000-0x4FF80000 | **check images:** fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000. **prod:** free, nothing linked | ld (`_udata`; prod: `_eudata == _udata`), mem.rs (`slots` constants), check_image (check: only `.udata` here; prod: `--prod`, no section in the range), host (`ProdProfileTests`), row `map.table` |
@@ -54,12 +54,44 @@ All rows also rely on two more checks:
 | offset | use | enforced by |
 |---|---|---|
 | 0x000000-0x400000 | exec arena (`palloc::EXEC_ARENA`) | host (palloc) |
+| 0x000000-0x200000 | in the exec arena: `palloc::EXEC_LINK`, the 16 text link places of the PSRAM apps (128 KB stride, 64 KB each, #659); only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PTEXT0`, `PSTRIDE`, `PLEN`), host (`life::link_slot` against the build.sh values, `image::psram_place`) |
 | 0x400000-0x540000 | kernel PSRAM (`palloc::KERNEL_PSRAM`): no arena may overlap it (`Palloc::configure`) and no U region may touch it in either alias (`u_region_ok`, #684) | host (palloc: `configure_refuses_bad_arenas`, `kernel_psram_and_the_framebuffer_are_never_a_u_region`, the `u_regions_never_reach_the_uncached_alias` proptest, the P4 sequence proptest's invariants) |
 | 0x400000-0x410000 | guard page: kernel PSRAM, unused, between the exec arena's top and the framebuffer | mem.rs (`palloc::DISPLAY_FB` asserts) |
 | 0x410000-0x510000 | **display framebuffer** (`palloc::DISPLAY_FB`, platform `mem::PSRAM_DISPLAY_FB`, #684): 16 whole 64 KB pages, 720x720 RGB565 = 1,036,800 B used; scan-out DMA source | mem.rs (fits, page-aligned, in kernel PSRAM, outside both arenas, below the hole, kcore = platform, `bringup_map.rs`), host (platform `dma`), rows `dma.policy`, `u.deny.fb-*` |
 | 0x510000-0x540000 | kernel PSRAM, free; the `map.nc-store` row's scratch word is at 0x530000 (moved from 0x500000 by #684) | mem.rs (`bringup_map.rs`: outside both arenas and the framebuffer, below the hole) |
 | 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | mem.rs (`kernel/src/psram.rs`: palloc's hole = `map::EXCLUDED_*`), host (`psram::map`, palloc) |
 | 0x5C0000-0x2000000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
+| 0x5C0000-0x7C0000 | in the data arena: `palloc::DATA_LINK`, the 16 data link places (same stride and size); only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PDATA0`), host (`life::link_slot`, `image::psram_place`) |
+
+The whole chip is mapped once at boot (`psram::map::map_identity`, 64 KB MMU pages), except the hole. App memory is
+handed out by `lichen_kcore::palloc` in power-of-two NAPOT blocks of 4 KB pages with 4 KB guards (#621).
+
+## Flash (no XIP)
+
+The kernel never runs from flash, and nothing maps flash at runtime. So a flash write needs no cache-off window (the v2
+#31 lesson). All kernel code is in L2MEM: the trap vectors, the scheduler, syscall dispatch, the PMP switch, the
+mailbox, `.text.ram` (cache maintenance, PSRAM init and map), the console and the timebase.
+
+Image growth is measured rather than planned. `check_image.py --prod --load-limit` fails the gate when a prod image
+loads more than 153600 B (`PROD_LOAD_LIMIT`, `v3/check.sh`). That stays below the load window's own limit. The prod
+`kernel.bin` is 139968 B at `09a7c007`. If the limit is reached, cold kernel code moves to an M-only PSRAM segment
+(#616 design, 2026-11-28).
+
+## Fixed, and verified at boot
+
+Fixed at build time: everything in the tables above. The link script, `mem.rs`, `palloc` and `check_image.py` assert
+it, and the PMA table is a `const` (`pma::kernel_entries`). So is the flash layout (boot-core `layout.rs`,
+`FLASH_SIZE` 16 MB).
+
+Compared with the chip at boot:
+
+| value | read from | if it disagrees | evidence |
+|---|---|---|---|
+| PSRAM size against `palloc::PSRAM_BYTES` (32 MB) | MR2 density after init (platform `psram::mspi` `ModeRegs::size_bytes`) | **smaller:** the degraded-boot gate starts no apps. It prints `apps: none (PSRAM down or short)`, and the console's `boot` reply shows `degraded=psram` (kcore `gate.rs`, `prod/boot.rs`). **larger:** fine, the extra stays unused | host (`gate` tests); check-a rows `gate.found`, `gate.psram` |
+| Flash capacity against the partition table's end | JEDEC id (RDID); the stage reads it three times (boot-core `jedec_agreed`) | the stage refuses the table (`NoBoot::Capacity`, download mode). An unreadable or implausible id boots without the check | host (boot-core); badge: `flash: jedec 0x000b4018 capacity 0x01000000 table end 0x01000000 ok` (#681) |
+| PMA table, each core | read back after programming; core 1 reads its own (`pma::core1_plan`, `core1_outcome`) | either core off the kernel's table: the degraded-boot gate starts no apps (`PMA core N not the kernel's table`) | host (pma, gate); rows `map.table`, `core1.pma`, `gate.pma0`, `gate.pma1` |
+| L2 cache size against the 256 KB carve | `CACHE_L2_CACHE_CACHESIZE_CONF` | row FAIL (check images only) | row `l2.fit` |
+| Cache line size | `*_BLOCKSIZE_CONF`, read at every sync (`map::line_bytes_from_reg`; a zero read counts as 64 B) | none: syncs follow the live value | host (`psram::map`) |
 
 ## Aliases and PMA
 

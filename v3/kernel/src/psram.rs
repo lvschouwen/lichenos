@@ -22,7 +22,7 @@
 //!   `pmp::view_dropped` for every view it drops; a view never reported keeps its block.
 //! - **Metadata:** the allocator is a zero-initialised static, so it lives in bss in L2MEM. Nothing in-band in PSRAM.
 //! - **Single context:** core 0 only and never from a trap handler, both enforced (`with` halts on another hart or
-//!   inside `m_trap`/`trap_handler`, `global::in_trap`); the bring-up and, later, the loader and the reaper.
+//!   inside `m_trap`/`trap_handler`, `global::in_trap`); its callers are the bring-up, the loader and the reaper.
 //!   `end_proc` runs in a trap and must leave the reaping to core 0's thread context.
 //! - **Core 1:** the exec zeroing drops both cores' ICaches, but `fence.i` runs on core 0 only. Core 1 programs its
 //!   own PMA (smp.rs `kmain1`, #659 W2 A) and runs `fence.i` when it installs a process core 0 loaded

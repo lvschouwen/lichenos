@@ -48,7 +48,7 @@ pub const OWNERS: usize = 16;
 /// already carries the app's text and data. Past it a view could not be planned and the kernel would halt (review M5).
 pub const OWNER_BLOCKS: usize = 4;
 /// The ESP32-P4 arenas (physical): code below the excluded range, stacks and heaps above it. 0x40_0000..0x54_0000
-/// stays out of both (the kernel's own buffers later, and a gap far wider than a guard).
+/// stays out of both: it is `KERNEL_PSRAM` (the display framebuffer, #684), far wider than a guard.
 pub const EXEC_ARENA: (usize, usize) = (0, 0x40_0000);
 pub const DATA_ARENA: (usize, usize) = (HOLE_END, PSRAM_BYTES - HOLE_END);
 /// The kernel's own PSRAM (physical `(offset, bytes)`): between the exec arena and the excluded range. No app block
