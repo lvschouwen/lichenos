@@ -6,16 +6,16 @@
 //! # kind  where   file
 //! stage   0x2000  stage.bin              # the v3 boot stage (#615), <= 24 KB, an ESP image for the P4
 //! table   0x8000  partition-table.bin    # validated as a table (MD5, nothing below 0x9000, no overlap)
-//! blank   bootstate_a  -                 # a data partition erased to 0xFF (bootstate: no record = UNKNOWN, bootable)
-//! blank   bootstate_b  -
+//! blank   bootstate  -                   # a data partition erased to 0xFF (bootstate: no record = UNKNOWN, bootable)
 //! slot    kernel_a  kernel.bin           # an app partition by name, from the manifest's table if it has one
 //! slot    kernel_b  kernel.bin
 //! ```
 //!
-//! That is the v3 Foundation layout of #616 (stage 0x2000, table 0x8000, two bootstate sectors, kernel_a/kernel_b);
-//! the first cutover from v2 is the same manifest with `--erase-all`. The table file comes from boot-core's layout
-//! generator (#615, `v3/boot/boot-core` `layout`, not landed yet): lichen-bench takes every offset and name from that
-//! table, never from constants of its own, so it follows the layout without a change here.
+//! That is the v3 Foundation layout of #616 (stage 0x2000, table 0x8000, one bootstate partition of two sectors,
+//! kernel_a/kernel_b); the first cutover from v2 is the same manifest with `--erase-all`. The table file comes from
+//! boot-core's layout generator (`v3/boot/boot-core` `layout::table_bytes`, `cargo run --example layout_table`):
+//! lichen-bench takes every offset and name from that table, never from constants of its own, so it follows the
+//! layout without a change here.
 //!
 //! Everything is planned and checked before the first byte is written: every file read once, the table parsed,
 //! every slot placed and its image verified with the stage's own parser (boot-core: magic, chip id, checksum,
@@ -536,29 +536,27 @@ mod tests {
     }
 
     #[test]
-    fn the_foundation_cutover_writes_stage_table_blank_bootstates_and_both_kernels() {
+    fn the_foundation_cutover_writes_stage_table_blank_bootstate_and_both_kernels() {
         let m = parse_manifest(
-            "stage 0x2000 s.bin\ntable 0x8000 t.bin\nblank bootstate_a -\nblank bootstate_b -\nslot kernel_a k.bin\nslot kernel_b k.bin\n",
+            "stage 0x2000 s.bin\ntable 0x8000 t.bin\nblank bootstate -\nslot kernel_a k.bin\nslot kernel_b k.bin\n",
         )
         .unwrap();
         let k = esp_image(0x4FF10000, 0x100);
-        let f = vec![esp_image(0x4FF28ED0, 0x200), foundation_table(), vec![], vec![], k.clone(), k.clone()];
+        let f = vec![esp_image(0x4FF28ED0, 0x200), foundation_table(), vec![], k.clone(), k.clone()];
         let e = plan(&m, &f, Err("erased"), true, false).unwrap_err().to_string();
-        assert!(e.contains("bootstate_a") && e.contains("--force-data"), "{e}");
+        assert!(e.contains("bootstate") && e.contains("--force-data"), "{e}");
         let steps = plan(&m, &f, Err("erased"), true, true).unwrap();
-        assert_eq!(
-            steps.iter().map(|s| s.offset).collect::<Vec<_>>(),
-            [0x2000, 0x8000, 0x9000, 0xA000, 0x10000, 0x21_0000]
-        );
+        assert_eq!(steps.iter().map(|s| s.offset).collect::<Vec<_>>(), [0x2000, 0x8000, 0x9000, 0x10000, 0x21_0000]);
         let mut b = FakeBadge::new(&badge_table());
-        b.flash[0x9000] = 0x12; // an old record
+        b.flash[0x9000] = 0x12; // an old record in each sector: one blank covers both
+        b.flash[0xA000] = 0x34;
         execute(&mut b, P, &steps, EraseAllConfirmed::from_deploy_flag(true)).unwrap();
         assert!(b.flash[0x9000..0xB000].iter().all(|&x| x == 0xFF), "no bootstate record: both slots UNKNOWN");
         assert_eq!(&b.flash[0x21_0000..0x21_0000 + k.len()], &k[..]);
         assert_eq!(b.resets, 1);
         let bad = parse_manifest("table 0x8000 t.bin\nblank kernel_a -\n").unwrap();
         assert!(plan(&bad, &[foundation_table(), vec![]], Err("x"), false, false).is_err(), "blank never wipes a slot");
-        assert!(parse_manifest("blank bootstate_a file.bin\n").is_err());
+        assert!(parse_manifest("blank bootstate file.bin\n").is_err());
     }
 
     /// H1: the Foundation layout over the v2 table without --erase-all or --force-data is refused before anything

@@ -319,24 +319,10 @@ pub mod tests {
         )
     }
 
-    /// The #616 Foundation table (issue comment of 2026-11-28): bootstate A/B (data 0x50), kernel_a/kernel_b, then
-    /// the data partitions. Subtypes other than bootstate's are this fixture's choice; the layout comes from the
-    /// generator, never from here.
+    /// The #616 Foundation table exactly as the badge gets it: boot-core's generated table (`layout::table_bytes`,
+    /// the stage's own definition), never a hand-made copy (#698).
     pub fn foundation_table() -> Vec<u8> {
-        table_bytes(
-            &[
-                entry(1, 0x50, 0x9000, 0x1000, "bootstate_a", 0),
-                entry(1, 0x50, 0xA000, 0x1000, "bootstate_b", 0),
-                entry(0, 0x10, 0x10000, 0x20_0000, "kernel_a", 0),
-                entry(0, 0x11, 0x21_0000, 0x20_0000, "kernel_b", 0),
-                entry(1, 0x51, 0x41_0000, 0x1_0000, "sysdata", 0),
-                entry(1, 0x03, 0x42_0000, 0x4_0000, "crash", 0),
-                entry(1, 0x40, 0x46_0000, 0x30_0000, "assets", 0),
-                entry(1, 0x41, 0x76_0000, 0x20_0000, "c6img", 0),
-                entry(1, 0x83, 0x96_0000, 0x6A_0000, "storage", 0),
-            ],
-            true,
-        )
+        boot_core::layout::table_bytes().to_vec()
     }
 
     fn t() -> Table {
@@ -371,10 +357,14 @@ pub mod tests {
         );
         assert!(check(Ok(&f), 0x9000, 0x1000, false).is_err(), "bootstate needs --force-data");
         assert!(check_allow(Ok(&f), 0xA000, 0x1000, Allow::DATA).is_ok());
-        assert!(check_allow(Ok(&f), 0xB000, 0x1000, Allow::DATA).is_err(), "reserved-boot is in no partition");
+        assert!(
+            matches!(check_allow(Ok(&f), 0x9000, 0x2000, Allow::DATA), Ok(Target::Partition { ref name, .. }) if name == "bootstate"),
+            "one bootstate partition, both sectors"
+        );
+        assert!(check(Ok(&f), 0xB000, 0x1000, false).is_err(), "rsvboot is a data partition: --force-data");
+        assert!(check_allow(Ok(&f), 0xB000, 0x5000, Allow::DATA).is_ok());
+        assert!(check_allow(Ok(&f), 0xB000, 0x5001, Allow::DATA).is_err(), "one byte into kernel_a");
         assert!(check_allow(Ok(&f), 0x2000, 0x1000, Allow::DATA).is_err());
-        assert_eq!(check_allow(Ok(&f), 0xB000, 0x5000, Allow::GAP), Ok(Target::Gap { offset: 0xB000, end: 0x10000 }));
-        assert!(check_allow(Ok(&f), 0xB000, 0x5001, Allow::GAP).is_err(), "one byte into kernel_a");
         assert!(check(Ok(&f), 0x20_F000, 0x2000, false).is_err(), "kernel_a into kernel_b");
     }
 
@@ -422,29 +412,19 @@ pub mod tests {
         assert_eq!(check_allow(Ok(&v2), 0x12000, 0x1000, GAP_DATA), check_allow(Ok(&v2), 0x12000, 0x1000, Allow::GAP));
     }
 
-    /// #616 leaves one gap at or above 0x9000, reserved-boot 0xB000..0xFFFF; it is a gap only while the table has no
-    /// partition there.
+    /// The #616 table covers everything from 0x9000 to the end of the flash (rsvboot holds 0xB000..0xFFFF), so `--gap`
+    /// finds nothing; reserved-boot takes a write only as the data partition it is.
     #[test]
-    fn reserved_boot_is_a_gap_only_while_the_table_has_nothing_there() {
+    fn the_foundation_table_leaves_no_gap() {
         let f = parse_table(&foundation_table()).unwrap();
         let gaps: Vec<u32> = (0x9000..FLASH_SIZE)
             .step_by(SECTOR as usize)
             .filter(|o| check_allow(Ok(&f), *o, 1, Allow::GAP).is_ok())
             .collect();
-        assert_eq!(gaps, (0xB000..0x10000).step_by(SECTOR as usize).collect::<Vec<u32>>(), "the only gap");
-        let mut entries = vec![entry(1, 0x52, 0xB000, 0x5000, "panic", 0)];
-        entries.extend(
-            [
-                entry(1, 0x50, 0x9000, 0x1000, "bootstate_a", 0),
-                entry(1, 0x50, 0xA000, 0x1000, "bootstate_b", 0),
-                entry(0, 0x10, 0x10000, 0x20_0000, "kernel_a", 0),
-            ]
-            .iter()
-            .copied(),
-        );
-        let with_record = parse_table(&table_bytes(&entries, true)).unwrap();
-        assert!(check_allow(Ok(&with_record), 0xB000, 0x1000, Allow::GAP).is_err(), "a partition now");
-        assert!(check_allow(Ok(&with_record), 0xB000, 0x1000, Allow::DATA).is_ok());
+        assert_eq!(gaps, Vec::<u32>::new(), "no gap");
+        assert!(check_allow(Ok(&f), 0xB000, 0x1000, Allow::GAP).is_err(), "rsvboot is a partition");
+        let got = check_allow(Ok(&f), 0xB000, 0x1000, Allow::DATA).unwrap();
+        assert!(matches!(got, Target::Partition { name: ref n, .. } if n == "rsvboot"), "{got:?}");
     }
 
     /// The bench's read-back test target with `--force-data`: v2 coredump today, #616 crash after the cutover.

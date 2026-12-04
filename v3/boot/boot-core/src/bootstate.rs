@@ -1,6 +1,6 @@
 //! Bootstate (#616): which kernel slot to boot and how each slot has fared. Two redundant records, one per 4 KB sector
 //! of the bootstate partition (A at +0, B at +0x1000). Only the kernel writes them: it erases and writes the older
-//! sector, the CRC last, so a torn write leaves the other record standing. The stage only reads.
+//! sector, the CRC's 16-byte unit last, so a torn write leaves the other record standing. The stage only reads.
 //!
 //! Record layout (little-endian), `RECORD_LEN` bytes from the sector start:
 //!
@@ -29,6 +29,10 @@ pub const CRC_END: usize = 36;
 /// in 16-byte units, and a second program into the CRC's unit would break its ECC. The magic stays `LBS1`: the only
 /// records written before the move are the #665 bench's (bitmap at 40). They still parse: bits they burned at 40..47
 /// are ignored, and the record the bench left on the badge (seq 6, GOOD) has none.
+///
+/// The bitmap itself needs a part that allows repeated partial programs of a unit: every attempt programs one more
+/// bit into a unit that already holds earlier ones. The badge's part (JEDEC 0x0B4018, XTX XT25F, no on-die ECC) does,
+/// and #665 proved it on the badge. A part with on-die ECC would need one unit per attempt (#698).
 pub const BITMAP_OFF: usize = 48;
 pub const BITMAP_LEN: usize = 32;
 pub const RECORD_LEN: usize = BITMAP_OFF + BITMAP_LEN;

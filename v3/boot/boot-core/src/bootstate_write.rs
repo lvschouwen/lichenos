@@ -5,16 +5,21 @@
 //! - `burn_attempt`: program the next attempt bit of the current record (one byte, 1 -> 0, no erase). The bitmap is
 //!   outside the CRC, so the record stays valid whether the bit made it or not.
 //! - `update`: a new record at seq + 1 in the sector the reader did NOT pick (the older one, or A when neither is
-//!   valid). Order: erase, verify erased; program the fields and the carried attempt bitmap, verify; program the CRC
-//!   alone, last; verify that the reader now picks the new record.
+//!   valid). Order: erase, verify erased; program bytes 0..32 and the bitmap units that hold a carried attempt bit
+//!   (an all-erased unit is not programmed), verify; program the unit 32..48 (slot 1's last four bytes, the CRC, the
+//!   erased gap) as one program, last; verify that the reader now picks the new record. No 16-byte unit is
+//!   programmed twice in an update (#698), so a NOR part with on-die ECC takes the record as well.
 //!
 //! Why a cut leaves the previous record standing (host-tested op by op, `tests::every_cut_point`):
 //! - The picked sector is never erased or programmed by `update`, and `burn_attempt` only clears one bitmap bit there.
-//! - Until the CRC program starts, the target's CRC field is erased (0xFFFF_FFFF), and `Record::parse` refuses that
+//! - Until the last program starts, the target's CRC field is erased (0xFFFF_FFFF), and `Record::parse` refuses that
 //!   value outright, so no partial erase or partial field program can parse, whatever the field bytes hold. The writer
 //!   never produces a record whose CRC is 0xFFFF_FFFF (it skips that seq).
-//! - A program only clears bits, so a partial CRC program reads as the CRC with some 1 bits still set: it equals the
-//!   CRC only when every bit has landed. By then fields and bitmap are complete and read back.
+//! - A program only clears bits, so a partial last program reads as the CRC with some 1 bits still set and bytes
+//!   32..36 with some bits not yet cleared. Bytes 0..32 and the bitmap are complete and read back by then. A torn
+//!   last unit parses only when its CRC matches its own partial field bytes: the same 2^-32 chance as a garbled
+//!   record, whichever order the part lands the bits in (the cut tests tear in ascending byte order, so they see the
+//!   fields whole before any CRC bit).
 //! - Residual: a torn erase of the target can leave its OLD record (seq - 1, older than the picked one) intact or
 //!   garbled; intact it still loses to the newer seq, garbled it fails the CRC (2^-32 chance of a collision).
 use crate::bootinfo::{self, BootInfo};
@@ -22,6 +27,12 @@ use crate::bootstate::{pick, Reason, Record, SlotRecord, State, BITMAP_LEN, BITM
 use crate::crc::crc32_le;
 use crate::flash::{FlashError, FlashRead};
 use crate::layout::{BOOTSTATE, LAYOUT_ID};
+
+/// The program unit of NOR parts with on-die ECC (#665 review L4, #698).
+const UNIT: usize = 16;
+/// The start of the unit that holds the CRC (32..48: slot 1's last four bytes, the CRC, the gap).
+const CRC_UNIT: usize = CRC_END / UNIT * UNIT;
+const _: () = assert!(CRC_UNIT == 32 && CRC_END + 4 <= BITMAP_OFF && BITMAP_OFF.is_multiple_of(UNIT));
 
 /// Erase and program for the bootstate driver. NOR semantics: an erase sets a 4 KB sector to 0xFF; a program can only
 /// clear bits (each byte becomes old & new).
@@ -191,7 +202,7 @@ pub fn record_bytes(rec: &Record, prev: u32) -> (Record, [u8; RECORD_LEN]) {
     }
 }
 
-/// Apply `change` and write the result to the older sector, CRC last. `Ok(None)` when nothing had to change.
+/// Apply `change` and write the result to the older sector, the CRC's unit last. `Ok(None)` when nothing had to change.
 pub fn update<F: FlashWrite>(f: &mut F, change: Change) -> Result<Option<Record>, WriteError> {
     if let Change::Bad { reason, .. } = change {
         if !reason.marks_bad() {
@@ -210,14 +221,20 @@ pub fn update<F: FlashWrite>(f: &mut F, change: Change) -> Result<Option<Record>
     if back.iter().any(|&x| x != 0xFF) {
         return Err(WriteError::Verify);
     }
-    // Fields and bitmap first, the CRC alone afterwards: until it lands the CRC field reads 0xFFFF_FFFF (refused).
-    f.program(off, &bytes[..CRC_END])?;
-    f.program(off + BITMAP_OFF as u32, &bytes[BITMAP_OFF..])?;
+    // Each 16-byte unit is programmed at most once (#698): bytes 0..32, then the bitmap's units that hold a burnt bit,
+    // and last the unit with the CRC (fields 32..36, the CRC, the erased gap) in one program. Until that one lands
+    // the CRC field reads 0xFFFF_FFFF (refused).
+    f.program(off, &bytes[..CRC_UNIT])?;
+    for (k, unit) in bytes[BITMAP_OFF..].chunks(UNIT).enumerate() {
+        if unit.iter().any(|&x| x != 0xFF) {
+            f.program(off + (BITMAP_OFF + k * UNIT) as u32, unit)?;
+        }
+    }
     f.read(off, &mut back)?;
-    if back[..CRC_END] != bytes[..CRC_END] || back[BITMAP_OFF..] != bytes[BITMAP_OFF..] {
+    if back[..CRC_UNIT] != bytes[..CRC_UNIT] || back[BITMAP_OFF..] != bytes[BITMAP_OFF..] {
         return Err(WriteError::Verify);
     }
-    f.program(off + CRC_END as u32, &bytes[CRC_END..CRC_END + 4])?;
+    f.program(off + CRC_UNIT as u32, &bytes[CRC_UNIT..BITMAP_OFF])?;
     let after = read_current(f)?;
     if after.rec != Some(want) || after.sector != target || after.raw != bytes {
         return Err(WriteError::Verify);
@@ -352,6 +369,8 @@ mod tests {
         budget: Option<usize>,
         mask: u8,
         dead: bool,
+        /// Every program call as (offset, data), for the unit-sequence test.
+        progs: Vec<(u32, Vec<u8>)>,
     }
 
     impl Nor {
@@ -359,7 +378,7 @@ mod tests {
             let mut mem = std::vec![0xFFu8; LEN];
             mem[..RECORD_LEN].copy_from_slice(a);
             mem[SECTOR as usize..SECTOR as usize + RECORD_LEN].copy_from_slice(b);
-            Nor { mem, ops: 0, budget: None, mask: 0, dead: false }
+            Nor { mem, ops: 0, budget: None, mask: 0, dead: false, progs: Vec::new() }
         }
         /// One byte operation: Ok(true) = complete, Ok(false) = the torn op (apply partly), Err = no power.
         fn step(&mut self) -> Result<bool, FlashError> {
@@ -411,6 +430,7 @@ mod tests {
         }
         fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
             let i = Nor::idx(offset, data.len())?;
+            self.progs.push((offset, data.to_vec()));
             for (k, &v) in data.iter().enumerate() {
                 let old = self.mem[i + k];
                 let whole = self.step()?;
@@ -509,6 +529,66 @@ mod tests {
                 every_cut(a, b, &MASKS, |n| update(n, c).is_ok());
             }
         }
+    }
+
+    /// #698: an update programs no 16-byte unit twice (on-die-ECC NOR programs whole units, and a second program
+    /// into one breaks its ECC) and never programs bytes that are all erased (0xFF), whatever the carried bitmap.
+    #[test]
+    fn an_update_programs_each_unit_once_and_never_an_erased_one() {
+        const UNIT: u32 = 16;
+        let blank = [0xFFu8; RECORD_LEN];
+        for attempts in [0, 1, 2, 9, 128, 200] {
+            let (a, b, _) = two_records(40, attempts);
+            for (a, b) in [(a, b), (b, a), (blank, blank)] {
+                let changes = [
+                    Change::Good { slot: 1, sha8: [0xB1; 8] },
+                    Change::Bad { slot: 0, reason: Reason::Sha, sha8: None, min_attempts: attempts },
+                    Change::Trial { slot: 0, sha8: [0x77; 8] },
+                ];
+                for c in changes {
+                    let mut n = Nor::new(&a, &b);
+                    assert!(update(&mut n, c).is_ok());
+                    let mut count = std::collections::BTreeMap::<u32, u32>::new();
+                    for (off, data) in &n.progs {
+                        assert!(data.iter().any(|&x| x != 0xFF), "an all-0xFF program at {off:#x} ({attempts}, {c:?})");
+                        let (first, last) = (off / UNIT, (off + data.len() as u32 - 1) / UNIT);
+                        for u in first..=last {
+                            let lo = (u * UNIT).max(*off) - off;
+                            let hi = ((u + 1) * UNIT).min(off + data.len() as u32) - off;
+                            let part = &data[lo as usize..hi as usize];
+                            assert!(part.iter().any(|&x| x != 0xFF), "an all-0xFF unit {u} ({attempts}, {c:?})");
+                            *count.entry(u).or_default() += 1;
+                        }
+                    }
+                    for (u, k) in count {
+                        assert_eq!(k, 1, "unit {u} programmed {k} times ({attempts}, {c:?}): {:?}", n.progs);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cut tests tear the last program in ascending byte order. A part may land its bits in any order: the CRC
+    /// whole while bytes 32..36 still hold some 1 bits must not parse either (#698).
+    #[test]
+    fn a_crc_that_lands_before_its_unit_fields_does_not_parse() {
+        let (_, _, mut cur) = two_records(40, 3);
+        cur.slots[1].sha8 = [0x00, 0x5A, 0x7E, 0xC3, 0x00, 0x5A, 0x7E, 0xC3];
+        let (want, bytes) = record_bytes(&cur, 40);
+        assert_eq!(Record::parse(&bytes), Some(want));
+        let mut checked = 0;
+        for byte in CRC_UNIT..CRC_END {
+            for bit in 0..8 {
+                let mut torn = bytes;
+                if torn[byte] & (1 << bit) != 0 {
+                    continue; // already 1: nothing left to land
+                }
+                torn[byte] |= 1 << bit;
+                assert_eq!(Record::parse(&torn), None, "byte {byte} bit {bit}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 16);
     }
 
     #[test]
