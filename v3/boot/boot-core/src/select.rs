@@ -61,7 +61,9 @@ pub fn effective(rec: Option<&Record>, slot: usize, claimed: Option<[u8; 8]>) ->
         State::Empty => Eff::Empty,
         State::Trial => Eff::Trial,
         State::Good => Eff::Good,
-        State::Bad if s.bad_reason.marks_bad() && s.bad_reason != Reason::Attempts => Eff::Unknown,
+        // A still corrupt slot fails its verify again and is re-marked; the kernel's write is a no-op then, but for
+        // one convergent write when the skip carries a higher attempt count (a rule-3 TRIAL boot, review-697 L2).
+        State::Bad if s.bad_reason.corrupt() => Eff::Unknown,
         State::Bad => Eff::Bad,
     }
 }

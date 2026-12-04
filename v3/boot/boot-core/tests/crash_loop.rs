@@ -262,7 +262,12 @@ fn stable(b: &mut Badge, boot: Boot, degraded: bool) {
 }
 
 fn record(states: [State; 2], preferred: u8) -> Option<Record> {
-    let slot = |i: usize| SlotRecord { state: states[i], bad_reason: Reason::None, sha8: sha8(i) };
+    record_r(states.map(|s| (s, Reason::None)), preferred)
+}
+
+/// A record with each slot's BAD reason as well (#697: a corruption mark is re-verified, a runtime one is not).
+fn record_r(slots: [(State, Reason); 2], preferred: u8) -> Option<Record> {
+    let slot = |i: usize| SlotRecord { state: slots[i].0, bad_reason: slots[i].1, sha8: sha8(i) };
     Some(Record { seq: 1, preferred, slots: [slot(0), slot(1)], attempts: 0 })
 }
 
@@ -523,7 +528,15 @@ fn a_failed_write_at_stable_keeps_the_count() {
 /// within 20. No exception remains (#685 closed the looping-slot gap that the failing write exposed).
 #[test]
 fn every_combination_recovers_when_it_can() {
-    let states = [State::Good, State::Trial, State::Bad, State::Empty];
+    // BAD as the writer leaves it: ATTEMPTS (runtime), and SHA (corruption, re-verified: with a valid image that is a
+    // healed slot, review-697 L1)
+    let states = [
+        (State::Good, Reason::None),
+        (State::Trial, Reason::None),
+        (State::Bad, Reason::Attempts),
+        (State::Bad, Reason::Sha),
+        (State::Empty, Reason::None),
+    ];
     let mut n = 0;
     for i0 in IMAGES {
         for i1 in IMAGES {
@@ -531,7 +544,7 @@ fn every_combination_recovers_when_it_can() {
                 for s1 in states {
                     for p in 0..2u8 {
                         for stored in [0u8, 2, 3, 5, 6, 8, 9, 15] {
-                            let setups = [(record([s0, s1], p), true), (None, true), (None, false)];
+                            let setups = [(record_r([s0, s1], p), true), (None, true), (None, false)];
                             for ((rec, v3), fail_good) in setups.into_iter().flat_map(|x| [(x, false), (x, true)]) {
                                 for valid in [[true, true], [false, true], [true, false]] {
                                     let setup = Setup { v3, fail_good };
@@ -553,7 +566,7 @@ fn every_combination_recovers_when_it_can() {
             }
         }
     }
-    assert_eq!(n, 6 * 6 * 4 * 4 * 2 * 8 * 3 * 2 * 3);
+    assert_eq!(n, 6 * 6 * 5 * 5 * 2 * 8 * 3 * 2 * 3);
 }
 
 /// boot-core reads the count from the words kcore writes: every record kcore encodes, and every word pair.

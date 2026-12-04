@@ -3,7 +3,7 @@
 //! while staging them, until one verifies, stages without strays and plans. No bootable slot returns the reason.
 //! Read-only: flash reads are the only I/O, and the only memory written is the staging buffer the caller hands in.
 use crate::bootinfo::{self, BootInfo};
-use crate::bootstate::{self, Reason, Record};
+use crate::bootstate::{self, Reason, Record, State};
 use crate::console::Console;
 use crate::crashloop;
 use crate::flash::FlashRead;
@@ -96,6 +96,10 @@ pub fn select<F: FlashRead, C: Console>(
         con.dec(i as u32);
         con.put(b' ');
         con.puts(eff_name(eff[i]));
+        // the recorded corruption mark the stage re-verifies (#697), so the boot log still shows it
+        if rec.as_ref().is_some_and(|r| r.slots[i].state == State::Bad && r.slots[i].bad_reason.corrupt()) {
+            con.puts(" (BAD corrupt, re-verify)");
+        }
         con.puts(" claim ");
         match claims[i] {
             Ok(c) => con.hex_bytes(&c[..8]),
@@ -763,7 +767,7 @@ mod tests {
         let r = rec(0, [(State::Bad, [0x55; 8]), (State::Good, sha8_of(&b))], 0);
         let (res, t) = run(&mut v3(&a, &b, Some(r)), 0);
         assert_eq!(res.unwrap().info.slot, 0);
-        assert!(t.contains("slot 0 UNKNOWN"), "{t}");
+        assert!(t.contains("slot 0 UNKNOWN claim "), "{t}");
     }
 
     /// #697 end to end, through the kernel's own BAD decision (`bootstate_write::skipped_bad`): the corrupt slot 0 is
@@ -785,10 +789,15 @@ mod tests {
         let (c, t) = run(&mut v3(&a, &b, Some(marked)), 0);
         let c = c.unwrap();
         assert_eq!((c.info.slot, c.info.flags), (0, bootinfo::FLAG_UNKNOWN), "{t}");
-        assert!(t.contains("slot 0 UNKNOWN"), "{t}");
+        assert!(t.contains("slot 0 UNKNOWN (BAD corrupt, re-verify) claim "), "{t}");
         // not rewritten, still corrupt: skipped again, and the kernel's mark is already there (no flash write)
-        let c = run(&mut v3(corrupt, &b, Some(marked)), 0).0.unwrap();
+        let (c, t) = run(&mut v3(corrupt, &b, Some(marked)), 0);
+        let c = c.unwrap();
         assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (1, 0, Reason::Sha as u8));
+        assert!(
+            t.contains("slot 0 UNKNOWN (BAD corrupt, re-verify) claim ") && t.contains("load kernel_a: FAIL"),
+            "{t}"
+        );
         assert_eq!(apply(Some(&marked), skipped_bad(&c.info).unwrap()), None);
         // the fallback boot made slot 1 GOOD and preferred; when slot 1 fails later, the healed slot 0 still boots
         let confirmed = apply(Some(&marked), Change::Good { slot: 1, sha8: sha8_of(&b) }).unwrap();

@@ -108,6 +108,11 @@ impl Reason {
         matches!(self, Reason::Sha | Reason::Header | Reason::Segment | Reason::Erased | Reason::Attempts)
     }
 
+    /// A corruption reason (SHA, HEADER, SEGMENT, ERASED): a BAD mark for it is re-verified, not trusted (#697).
+    pub fn corrupt(self) -> bool {
+        self.marks_bad() && self != Reason::Attempts
+    }
+
     /// A valid stored `bad_reason`: NONE or a reason that marks BAD.
     fn storable(self) -> bool {
         self == Reason::None || self.marks_bad()
