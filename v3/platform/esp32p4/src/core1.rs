@@ -70,8 +70,9 @@ pub fn running() -> bool {
 /// The start steps a found register state needs (pure, host-tested), in IDF's `start_other_core` order: `unstall`
 /// (`esp_cpu_unstall(1)`, a stall code other than 0xFF found: 0x86 is what a reset issued from core 0 leaves, #692),
 /// then `clock_on` and `release` as `cpu_utility_ll_enable_clock_and_reset_app_cpu` (only the writes that change
-/// something). There is no abort step: the stalled-status bit is only observed, never waited on to the end of the start
-/// (IDF does not read it at all), so no found state ends the start early.
+/// something). There is no abort step: IDF's `cpu_utility_ll_unstall_cpu` waits on the stalled-status bit without a
+/// bound; `start` bounds that wait (`UNSTALL_POLLS`) and only reports a bit still set, so no found state ends the start
+/// early (review-692 L2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartPlan {
     pub unstall: bool,
@@ -86,6 +87,12 @@ pub const fn start_plan(clk_ctrl0: u32, rst_en0: u32, pmu_sw_stall: u32) -> Star
         release: rst_en0 & RST_EN_CORE1 != 0,
     }
 }
+
+/// The stalled-bit poll bound for `start`: every bench start so far saw the bit clear at once (#612 and #681:
+/// "unstalled after 0 polls"), so any real wait is short. 1000 reads of an HP_SYSTEM register take well under 1 ms
+/// even at the 40 MHz ROM clock (tens of cycles each), so a bit that never drops costs a post-reset boot under 1 ms,
+/// where 1,000,000 cost up to a second.
+pub const UNSTALL_POLLS: u32 = 1000;
 
 /// What `start` did and saw, for the boot log.
 #[derive(Clone, Copy, Debug)]
@@ -153,8 +160,9 @@ pub unsafe fn reclaim() -> Found {
 }
 
 /// Unstall, clock on, out of reset, then hand `entry` to the ROM, in IDF's `start_other_core` order. The stalled-status
-/// bit is polled at most `poll_limit` times after the unstall and only reported (`Started::still_stalled`): the bit
-/// can stay set while core 1 is held in reset, and IDF never reads it, so the start always goes on (#692).
+/// bit is polled at most `poll_limit` times after the unstall and only reported (`Started::still_stalled`): IDF waits
+/// on it unbounded, but it may stay set while core 1 is held in reset (a boot after `prepare_system_reset` left stall
+/// code 0x86), so the start goes on and the UP decides (#692).
 ///
 /// # Safety
 /// `entry` must be code that is safe to run on hart 1 in M-mode with no stack (it sets up its own), and core 1
@@ -203,64 +211,49 @@ pub unsafe fn stall(poll_limit: u32) -> bool {
     (0..poll_limit).any(|_| read32(CORESTALLED_ST) & 2 != 0)
 }
 
-/// LP_CLKRST_HPCPU_RESET_CTRL0_REG bit 13 HPCORE0_SW_RESET (write-trigger), core 0's twin of `HPCORE1_SW_RESET`.
-const HPCORE0_SW_RESET: u32 = 1 << 13;
-
-/// What `quiesce_for_reset` does to the other core when it runs on `hart` (pure, host-tested): IDF `esp_restart_noos`
-/// resets and stalls the OTHER core, never its own. Core 1 is also stalled (`esp_cpu_stall(1)`); core 0 is only
-/// reset, never stalled: the PMU keeps the stall code across the system reset, and a core 0 stalled from the last
-/// boot would never boot again (IDF's restart from core 1 unstalls core 0 before its reset for the same reason).
+/// What `prepare_system_reset` may do on `hart` (pure, host-tested): on core 0, IDF `esp_restart_noos`'s other-core
+/// half (reset core 1, stall it) and the clock restore; on core 1, neither (review-692 L1). IDF's restart from core 1
+/// needs its own order (stall core 0, then at the very end reset(0), unstall(0), reset(1)) and today no reset is
+/// issued from core 1 (`health::reset_or_halt` runs on core 0); a core 1 that ever does only clears the boot word,
+/// and `reclaim` at the next boot covers core 1 and its clock-switch path covers the CPU clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Quiesce {
-    pub other: usize,
-    /// LP_CLKRST_HPCPU_RESET_CTRL0 write-trigger bit that resets `other`.
-    pub reset_bit: u32,
-    /// Also write `other`'s PMU stall code 0x86 (core 1 only).
-    pub stall: bool,
+pub struct ResetPrep {
+    /// Pulse HPCORE1_SW_RESET and write core 1's stall code 0x86 (`esp_cpu_reset(1)`, `esp_cpu_stall(1)`).
+    pub quiesce_core1: bool,
+    /// `clock::cpu_to_default_for_reset` (IDF `rtc_clk_cpu_set_to_default_config`).
+    pub clock_default: bool,
 }
 
-pub const fn quiesce_plan(hart: usize) -> Quiesce {
-    if hart & 1 == 0 {
-        Quiesce { other: 1, reset_bit: HPCORE1_SW_RESET, stall: true }
-    } else {
-        Quiesce { other: 0, reset_bit: HPCORE0_SW_RESET, stall: false }
-    }
+pub const fn reset_prep(hart: usize) -> ResetPrep {
+    let core0 = hart == 0;
+    ResetPrep { quiesce_core1: core0, clock_default: core0 }
 }
 
-/// IDF `esp_restart_noos`'s other-core half, for the hart that is about to issue a software system reset (#692): the
-/// ROM's app-CPU boot word cleared (`ets_set_appcpu_boot_addr(0)`), then the other core reset and, if it is core 1,
-/// stalled (`quiesce_plan`). The next boot then finds core 1 in the ROM with no entry to jump to, even if the reset
-/// leaves it running; a reset issued from core 1, or by the RWDT, is covered by `reclaim` at the next boot. The
-/// stall code 0x86 survives the reset; `start` writes 0xFF before it polls the stalled bit.
+/// IDF `esp_restart_noos` before a software system reset (#692), the parts the reset itself keeps: the ROM's app-CPU
+/// boot word cleared (`ets_set_appcpu_boot_addr(0)`, always), then, on core 0 (`reset_prep`), core 1 reset and
+/// stalled, and the CPU clock back to its power-on state. The bench showed what this undoes: core 1 out of reset after
+/// the reset (RST_EN0 was 0, not 0x100), the CPU still on CPLL (360 MHz before the kernel's switch). The stall code
+/// 0x86 survives the reset; `start` writes 0xFF and does not depend on the stalled bit.
 ///
 /// # Safety
-/// Either hart, with nothing to come back to: whatever the other core was doing stops.
-pub unsafe fn quiesce_for_reset() {
+/// Either hart, with nothing to come back to: the reset must follow at once.
+pub unsafe fn prepare_system_reset() {
     write32(BOOT_ADDR_HP_CORE1, 0);
     // The host build (tests) has no mhartid and never runs this; the badge reads the hart, never takes it from a caller.
     #[cfg(target_arch = "riscv32")]
     let hart = crate::trap::mhartid() as usize;
     #[cfg(not(target_arch = "riscv32"))]
     let hart = 0;
-    let q = quiesce_plan(hart);
-    let v = read32(HPCPU_RESET_CTRL0);
-    write32(HPCPU_RESET_CTRL0, v | q.reset_bit);
-    if q.stall {
+    let p = reset_prep(hart);
+    if p.quiesce_core1 {
+        let v = read32(HPCPU_RESET_CTRL0);
+        write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
         let v = read32(PMU_SW_STALL);
         write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
     }
-}
-
-/// Everything IDF's `esp_restart_noos` puts back before a software system reset that the reset itself keeps (#692):
-/// the other core quiesced (`quiesce_for_reset`, never this hart), then the CPU clock back to its power-on state
-/// (`clock::cpu_to_default_for_reset`). The bench showed both surviving the reset: core 1 out of reset (RST_EN0 was 0,
-/// not 0x100) and the CPU still on CPLL (measured 360 MHz before the kernel's switch).
-///
-/// # Safety
-/// Either hart, with nothing to come back to: the reset must follow at once.
-pub unsafe fn prepare_system_reset() {
-    quiesce_for_reset();
-    crate::clock::cpu_to_default_for_reset();
+    if p.clock_default {
+        crate::clock::cpu_to_default_for_reset();
+    }
 }
 
 /// The ROM's app-CPU boot word as it is now, for a failure line.
@@ -340,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_reset_from_core_0_leaves_stall_code_0x86_and_the_start_still_runs_in_full() {
-        // quiesce_for_reset on core 0 stalls core 1 (0x86 in [23:16]); the PMU keeps it, and the HP side may hold
+        // prepare_system_reset on core 0 stalls core 1 (0x86 in [23:16]); the PMU keeps it, and the HP side may hold
         // core 1 in reset or not. Either way: unstall, clock on if off, release if held. No step aborts.
         let stall = 0x0086_0000;
         assert_eq!(start_plan(PO_CLK, PO_RST, stall), StartPlan { unstall: true, clock_on: true, release: true });
@@ -376,14 +369,11 @@ mod tests {
     }
 
     #[test]
-    fn quiesce_never_touches_its_own_hart() {
-        // From core 0: core 1 reset (bit 29) and stalled, as IDF esp_restart_noos.
-        assert_eq!(quiesce_plan(0), Quiesce { other: 1, reset_bit: 1 << 29, stall: true });
-        // From core 1 (a core-1 crash or stop path): core 0 reset (bit 13), never stalled across the reset.
-        assert_eq!(quiesce_plan(1), Quiesce { other: 0, reset_bit: 1 << 13, stall: false });
-        for hart in 0..2 {
-            assert_ne!(quiesce_plan(hart).other, hart);
-        }
+    fn reset_prep_only_from_core_0_and_never_on_its_own_hart() {
+        // Core 0 (the only caller today): core 1 reset and stalled, the clock back to default, as IDF.
+        assert_eq!(reset_prep(0), ResetPrep { quiesce_core1: true, clock_default: true });
+        // Core 1 never resets or stalls itself, and leaves core 0 and the clock alone (review-692 L1).
+        assert_eq!(reset_prep(1), ResetPrep { quiesce_core1: false, clock_default: false });
     }
 
     #[test]

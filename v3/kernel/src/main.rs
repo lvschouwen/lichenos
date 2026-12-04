@@ -160,7 +160,8 @@ extern "C" fn kmain() -> ! {
 #[no_mangle]
 extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {
     // Before anything else (#692): core 1 back to its power-on state, so a software reset's leftovers cannot run.
-    smp::reclaim_core1();
+    // SAFETY: core 0 (hart 1 parks in _start), the first statement of kmain: nothing holds C1_FOUND.
+    unsafe { smp::reclaim_core1() };
     // Then, before anything can reuse the handoff page (DMA pool A, #662): copy the BootInfo out (review-615b L4).
     // SAFETY: recognise reads only when a1 is exactly ADDR_ESP32P4, the stage's handoff page in L2MEM, readable RAM.
     let info = unsafe { boot_core::bootinfo::recognise(boot_info as usize, boot_core::bootinfo::ADDR_ESP32P4) };

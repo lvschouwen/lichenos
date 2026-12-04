@@ -119,13 +119,14 @@ fn with_core1(mode: u32, cpu_mhz: u64, f: impl FnOnce()) -> Option<(u64, u32)> {
 
 fn start_core1() -> bool {
     // SAFETY: core 1 is in its ROM state (nothing started it yet in this image); `_start1` sets up its own stacks and needs no bss init.
-    let s = unsafe { core1::start(_start1 as *const () as usize, 1_000_000) };
-    // #692: a stall bit still set is not fatal to the start; whether core 1 answers decides.
-    let ok = core1::running();
+    let s = unsafe { core1::start(_start1 as *const () as usize, core1::UNSTALL_POLLS) };
+    // #692: the start itself always goes on, so core 1's first answer decides (review-692 L3): an idle job it must take
+    // within 100 ms and finish when stopped.
+    let ok = with_core1(IDLE, 1, || {}).is_some();
     check(
         "648.core1",
         if ok { Verdict::Info } else { Verdict::Fail },
-        format_args!("core 1 start: {s:?}, running {ok}"),
+        format_args!("core 1 start: {s:?}, first idle job answered {ok}"),
     );
     ok
 }

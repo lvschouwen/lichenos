@@ -285,12 +285,15 @@ static C1_FOUND: crate::global::Global<Option<hw::core1::Found>> = crate::global
 
 /// Core 0's first act (#692): put core 1 back to its power-on state, whatever the reset before this boot left (a
 /// software system reset keeps the ROM's boot word, so a core 1 out of reset would run the previous boot's code).
-pub fn reclaim_core1() {
+///
+/// # Safety
+/// Core 0, at the top of `kmain`, once: no reference to C1_FOUND may be live (review-692 L4).
+pub unsafe fn reclaim_core1() {
+    debug_assert!(hartid() == 0, "reclaim_core1 runs on core 0");
     if core1_started() {
         return;
     }
-    // SAFETY: core 0 at the top of kmain, core 1 not started in this boot (checked above); no reference to C1_FOUND
-    // exists yet.
+    // SAFETY: the caller's contract, and core 1 not started in this boot (checked above).
     unsafe {
         let found = hw::core1::reclaim();
         *C1_FOUND.get() = Some(found);
@@ -358,7 +361,7 @@ pub fn start() -> (Link, hw::core1::Started) {
     // Everything core 0 wrote so far (bss, the console ring) is ordered before core 1 can run.
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: _start1 sets up its own stacks and mtvec (boot_esp32p4.S); this is the only call (bringup runs once).
-    let started = unsafe { hw::core1::start(_start1 as *const () as usize, 1_000_000) };
+    let started = unsafe { hw::core1::start(_start1 as *const () as usize, hw::core1::UNSTALL_POLLS) };
     // SAFETY: core 0 is the only producer of TO_C1 and the only consumer of TO_C0; Link is created once.
     // SAFETY: as above, for the control queues.
     let (ctl_tx, ctl_rx) = unsafe { (CTL_C1.producer(), CTL_C0.consumer()) };
