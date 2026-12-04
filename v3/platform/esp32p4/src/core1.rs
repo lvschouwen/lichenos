@@ -180,18 +180,52 @@ pub unsafe fn stall(poll_limit: u32) -> bool {
     (0..poll_limit).any(|_| read32(CORESTALLED_ST) & 2 != 0)
 }
 
-/// IDF `esp_restart_noos`'s core 1 half, for core 0 just before a software system reset (#692): the ROM's boot word
-/// cleared (`ets_set_appcpu_boot_addr(0)`) and core 1 reset (`esp_cpu_reset(1)`), so the next boot finds it waiting
-/// in the ROM with no entry to jump to, even if the reset leaves it running; `reclaim` handles the resets that skip
-/// this (the RWDT's). IDF also stalls core 1 (code 0x86); that is left out on purpose: the PMU keeps the code across
-/// the reset, and `start` polls the stalled bit after unstalling (IDF does not), a combination with no bench data.
+/// LP_CLKRST_HPCPU_RESET_CTRL0_REG bit 13 HPCORE0_SW_RESET (write-trigger), core 0's twin of `HPCORE1_SW_RESET`.
+const HPCORE0_SW_RESET: u32 = 1 << 13;
+
+/// What `quiesce_for_reset` does to the other core when it runs on `hart` (pure, host-tested): IDF `esp_restart_noos`
+/// resets and stalls the OTHER core, never its own. Core 1 is also stalled (`esp_cpu_stall(1)`); core 0 is only
+/// reset, never stalled: the PMU keeps the stall code across the system reset, and a core 0 stalled from the last
+/// boot would never boot again (IDF's restart from core 1 unstalls core 0 before its reset for the same reason).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quiesce {
+    pub other: usize,
+    /// LP_CLKRST_HPCPU_RESET_CTRL0 write-trigger bit that resets `other`.
+    pub reset_bit: u32,
+    /// Also write `other`'s PMU stall code 0x86 (core 1 only).
+    pub stall: bool,
+}
+
+pub const fn quiesce_plan(hart: usize) -> Quiesce {
+    if hart & 1 == 0 {
+        Quiesce { other: 1, reset_bit: HPCORE1_SW_RESET, stall: true }
+    } else {
+        Quiesce { other: 0, reset_bit: HPCORE0_SW_RESET, stall: false }
+    }
+}
+
+/// IDF `esp_restart_noos`'s other-core half, for the hart that is about to issue a software system reset (#692): the
+/// ROM's app-CPU boot word cleared (`ets_set_appcpu_boot_addr(0)`), then the other core reset and, if it is core 1,
+/// stalled (`quiesce_plan`). The next boot then finds core 1 in the ROM with no entry to jump to, even if the reset
+/// leaves it running; a reset issued from core 1, or by the RWDT, is covered by `reclaim` at the next boot. The
+/// stall code 0x86 survives the reset; `start` writes 0xFF before it polls the stalled bit.
 ///
 /// # Safety
-/// Core 0 only, with nothing to come back to: whatever core 1 was doing stops.
+/// Either hart, with nothing to come back to: whatever the other core was doing stops.
 pub unsafe fn quiesce_for_reset() {
     write32(BOOT_ADDR_HP_CORE1, 0);
+    // The host build (tests) has no mhartid and never runs this; the badge reads the hart, never takes it from a caller.
+    #[cfg(target_arch = "riscv32")]
+    let hart = crate::trap::mhartid() as usize;
+    #[cfg(not(target_arch = "riscv32"))]
+    let hart = 0;
+    let q = quiesce_plan(hart);
     let v = read32(HPCPU_RESET_CTRL0);
-    write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
+    write32(HPCPU_RESET_CTRL0, v | q.reset_bit);
+    if q.stall {
+        let v = read32(PMU_SW_STALL);
+        write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
+    }
 }
 
 /// The ROM's app-CPU boot word as it is now, for a failure line.
@@ -290,6 +324,17 @@ mod tests {
     fn out_of_reset_with_the_clock_off_is_reclaimed_too() {
         assert!(must_reclaim(0));
         assert_eq!(start_plan(PO_CLK, rst_en0_held(0)), StartPlan { clock_on: true, release: true });
+    }
+
+    #[test]
+    fn quiesce_never_touches_its_own_hart() {
+        // From core 0: core 1 reset (bit 29) and stalled, as IDF esp_restart_noos.
+        assert_eq!(quiesce_plan(0), Quiesce { other: 1, reset_bit: 1 << 29, stall: true });
+        // From core 1 (a core-1 crash or stop path): core 0 reset (bit 13), never stalled across the reset.
+        assert_eq!(quiesce_plan(1), Quiesce { other: 0, reset_bit: 1 << 13, stall: false });
+        for hart in 0..2 {
+            assert_ne!(quiesce_plan(hart).other, hart);
+        }
     }
 
     #[test]
