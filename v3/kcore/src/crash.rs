@@ -181,6 +181,21 @@ pub fn next_count(prev: Option<Record>) -> u8 {
     prev.map_or(1, |r| if r.count >= COUNT_MAX { COUNT_MAX - 1 } else { r.count + 1 })
 }
 
+/// When the `crash-test-late` bench image (#681) panics, after the confirm at `now`: while the stored count is below
+/// `LATE_FROM_COUNT` it crashes early (`early_ms` on, before stable, so the count grows); from there it waits past
+/// `STABLE_MS` so `stable()` clears the count first and the next crash starts a new run at 1. The count stays below
+/// the SAFE row (3), so SAFE is never reached.
+pub const LATE_FROM_COUNT: u8 = 2;
+pub const LATE_SLACK_MS: u64 = 10_000;
+pub fn crash_test_late_at(count: u8, now: u64, early_ms: u64) -> (u64, bool) {
+    if count < LATE_FROM_COUNT {
+        (now + early_ms, false)
+    } else {
+        // `now` is the confirm (CONFIRM_MS up), so stable is STABLE_MS - CONFIRM_MS later.
+        (now + (STABLE_MS - CONFIRM_MS) + LATE_SLACK_MS, true)
+    }
+}
+
 /// May this crash reset the badge, or has the run of crash resets used the budget up (halt)?
 pub fn may_reset(count: u8) -> bool {
     count <= RESET_BUDGET
@@ -499,6 +514,24 @@ mod tests {
 
     fn beats_at(t: u64) -> [u32; 2] {
         [t as u32, (t / 2) as u32]
+    }
+
+    #[test]
+    fn crash_test_late_is_early_below_two_and_after_stable_from_two() {
+        for (count, late) in [(0u8, false), (1, false), (2, true), (3, true)] {
+            let (at, is_late) = crash_test_late_at(count, CONFIRM_MS, 5_000);
+            assert_eq!(is_late, late, "count {count}");
+            assert_eq!(at, if late { STABLE_MS + LATE_SLACK_MS } else { CONFIRM_MS + 5_000 });
+        }
+        // The late panic must fall after the stable step of a real Watch (count cleared first).
+        let mut w = Watch::new(0, [0, 0]);
+        let mut stable = None;
+        for t in 1..=STABLE_MS + 1 {
+            if w.step(t, beats_at(t)).stable {
+                stable = Some(t);
+            }
+        }
+        assert!(crash_test_late_at(2, CONFIRM_MS, 5_000).0 > stable.unwrap());
     }
 
     #[test]

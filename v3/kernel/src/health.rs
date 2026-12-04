@@ -246,10 +246,32 @@ mod crash_test {
     /// The panic's time, set by the confirm; core 0 only.
     static AT: Global<Option<u64>> = Global::new(None);
 
+    #[cfg(not(feature = "crash-test-late"))]
     pub fn arm(now: u64) {
         // SAFETY: core 0's serve loop only; no other reference is live.
         unsafe { *AT.get() = Some(now + AFTER_MS) };
         crate::kprintln!("kernel: crash test: panic in {} ms (after the confirm, before stable)", AFTER_MS);
+    }
+
+    /// The late variant (#681 "stable clears the count" row): early while this boot's stored count is below 2, else
+    /// after `stable()` has cleared it. The count is the store's, as the stage and `ready` read it.
+    #[cfg(feature = "crash-test-late")]
+    pub fn arm(now: u64) {
+        let count = super::Record::decode(super::hw::rwdt::crash_store_read()).map_or(0, |r| r.count);
+        let (at, late) = super::kc::crash_test_late_at(count, now, AFTER_MS);
+        // SAFETY: core 0's serve loop only; no other reference is live.
+        unsafe { *AT.get() = Some(at) };
+        if late {
+            crate::kprintln!(
+                "kernel: crash test late: LATE armed, count {count}, panic in {} ms (after stable)",
+                at - now
+            );
+        } else {
+            crate::kprintln!(
+                "kernel: crash test late: EARLY armed, count {count}, panic in {} ms (before stable)",
+                at - now
+            );
+        }
     }
 
     pub fn poll(now: u64) {

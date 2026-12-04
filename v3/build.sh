@@ -14,6 +14,8 @@
 #                                target/lichen/esp32p4/kernel-probe-622.bin (+ .elf)
 #   ./build.sh esp32p4 crash-test prod that panics 5 s after every confirm (#681 checklist step 3, bench only):
 #                                target/lichen/esp32p4/kernel-crash-test.bin (+ .elf)
+#   ./build.sh esp32p4 crash-test-late crash-test, but from a stored count of 2 it panics after STABLE_MS (#681):
+#                                target/lichen/esp32p4/kernel-crash-test-late.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -110,8 +112,9 @@ else
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
     health-bench) kernel health-bench esp32p4,health-bench kernel-health-bench ;;
     crash-test) kernel crash-test esp32p4,crash-test kernel-crash-test ;;
+    crash-test-late) kernel crash-test-late esp32p4,crash-test-late kernel-crash-test-late ;;
     display-bench) kernel display-bench esp32p4,display-bench kernel-display-bench ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test or display-bench)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late or display-bench)" >&2; exit 2 ;;
   esac
 fi
