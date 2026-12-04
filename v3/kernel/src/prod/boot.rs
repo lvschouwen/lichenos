@@ -133,6 +133,8 @@ fn clock() -> Option<u32> {
 
 /// Start core 1 and wait for its UP (core 0 prints nothing meanwhile: core 1 owns the console until then).
 fn start_core1() -> Link {
+    kprintln!("kernel: core 1 at boot: {}", smp::FoundLine);
+    platform::flush();
     let Some((mut l, _)) = smp::start() else { stop("core 1 stayed stalled", 5) };
     match l.recv(after_ms(UP_MS)) {
         Some(m) if m.op == smp::OP_UP && m.a[0] == 1 => l,

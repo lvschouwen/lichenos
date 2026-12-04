@@ -66,6 +66,7 @@ pub fn run(t: &mut Tally) -> Option<Link> {
     clic_top_line(t);
     begin("core1.start");
     let before = hw::core1::regs();
+    kprintln!("core1: at boot {}", smp::FoundLine);
     kprintln!("core1: before {}", RegsLine(before));
     begin("core1.up");
     let Some((mut l, polls)) = smp::start() else {

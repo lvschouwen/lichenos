@@ -5,6 +5,12 @@
 //! not stalled; its CLIC clock (bit 1) is already on. Rule (run 1): an M access from core 0 to core 1's CPU-subsystem
 //! windows (its CLIC at 0x2081_0000) while core 1 is in reset stalls core 0 until reset. This module never touches
 //! them, before or after the start: each core programs its own CLIC and CLINT compare through its own view.
+//!
+//! After a software system reset (#692) the LP domain keeps what the previous boot left: the ROM's app-CPU boot word
+//! (`BOOT_ADDR_HP_CORE1`, LP_SYSTEM) and the PMU stall code. ROM `main` on hart 1 spins until that word is non-zero,
+//! then jumps to it, so a core 1 that is not held in reset runs the previous boot's `_start1` against RAM the stage
+//! is reloading. IDF never meets that state: `esp_restart_noos` resets and stalls core 1 and clears the word first.
+//! `reclaim` puts core 1 back to the power-on state from whatever it finds, before the kernel relies on it.
 use crate::mmio::{read32, write32};
 
 /// HP_SYS_CLKRST_SOC_CLK_CTRL0_REG: bit 1 CORE1_CLIC_CLK_EN, bit 4 CORE1_CPU_CLK_EN.
@@ -21,6 +27,17 @@ const STALL_CODE_MASK: u32 = 0x00FF_0000;
 const STALL_CODE_RUN: u32 = 0x00FF_0000;
 /// ROM `void ets_set_appcpu_boot_addr(uint32_t)` (esp32p4.rom.ld): the ROM on core 1 waits for this word.
 const ETS_SET_APPCPU_BOOT_ADDR: usize = 0x4FC0_00A8;
+/// LP_SYSTEM_REG_BOOT_ADDR_HP_CORE1_REG (lp_system_reg.h hw_ver1, DR_REG_LP_SYS_BASE + 0x164): the word that ROM
+/// stores (`ets_set_appcpu_boot_addr` is `sw a0, 0x164(0x5011_0000)`) and core 1's ROM `main` polls. LP domain:
+/// a software system reset keeps it, like LP_STORE12/14 (bench #681).
+const BOOT_ADDR_HP_CORE1: usize = 0x5011_0164;
+/// LP_CLKRST_HPCPU_RESET_CTRL0_REG bit 29 HPCORE1_SW_RESET (write-trigger): IDF `esp_cpu_reset(1)`
+/// (`cpu_utility_ll_reset_cpu`). Core 1 restarts in the ROM.
+const HPCPU_RESET_CTRL0: usize = 0x5011_1014;
+const HPCORE1_SW_RESET: u32 = 1 << 29;
+/// LP_CLKRST_HPCPU_RESET_CTRL0_REG's neighbour at + 0x10 (LP_CLKRST base + 0x10): core 1's reset cause is [19:14],
+/// its flag bit 20 (the ROM's `do_core1_wake` reads the same field). Read only, for the boot log.
+const HPCPU_RESET_CAUSE: usize = 0x5011_1010;
 
 /// The start registers, for the bench log.
 #[derive(Clone, Copy, Debug)]
@@ -50,13 +67,77 @@ pub fn running() -> bool {
     r.clk_ctrl0 & CORE1_CPU_CLK_EN != 0 && r.rst_en0 & RST_EN_CORE1 == 0
 }
 
+/// The start steps a found register state needs (pure, host-tested): `clock_on` and `release` as IDF's
+/// `cpu_utility_ll_enable_clock_and_reset_app_cpu` (only the writes that change something).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartPlan {
+    pub clock_on: bool,
+    pub release: bool,
+}
+
+pub const fn start_plan(clk_ctrl0: u32, rst_en0: u32) -> StartPlan {
+    StartPlan { clock_on: clk_ctrl0 & CORE1_CPU_CLK_EN == 0, release: rst_en0 & RST_EN_CORE1 != 0 }
+}
+
+/// Whether `reclaim` must reset core 1 (pure, host-tested): it is out of reset, so it may be running whatever the
+/// previous boot left (the power-on state holds it in reset, RST_EN0 bit 8).
+pub const fn must_reclaim(rst_en0: u32) -> bool {
+    rst_en0 & RST_EN_CORE1 == 0
+}
+
+/// RST_EN0 with core 1 held in reset, the other bits kept.
+pub const fn rst_en0_held(rst_en0: u32) -> u32 {
+    rst_en0 | RST_EN_CORE1
+}
+
+/// What `reclaim` found, for the boot log (#692).
+#[derive(Clone, Copy, Debug)]
+pub struct Found {
+    pub regs: Regs,
+    /// The ROM's app-CPU boot word as found (0 after a power-on; the previous boot's entry after a software reset).
+    pub boot_addr: u32,
+    /// LP_CLKRST's reset-cause word as found (core 1's cause in [19:14]).
+    pub reset_cause: u32,
+    /// Core 1 was out of reset and `reclaim` reset it.
+    pub reset: bool,
+}
+
+/// Return core 1 to its power-on state from any prior state (#692): the ROM's boot word cleared, so a core 1 that
+/// restarts waits in the ROM instead of jumping to a stale entry; and, if core 1 is out of reset, IDF's reset of it
+/// (`esp_cpu_reset(1)`, the LP_CLKRST pulse that is safe while it runs), then held in reset (RST_EN0 bit 8) as the
+/// ROM leaves it. Idempotent; after a power-on it only rewrites the zero boot word. Call it on core 0 before anything
+/// relies on core 1 being idle, and before `start`.
+pub fn reclaim() -> Found {
+    // SAFETY: LP_SYSTEM's boot word, LP_CLKRST's reset control and cause, and the HP clock/reset registers of the
+    // whole chip (not core 1's own windows, which are never touched). Clearing the word only makes a restarting core 1
+    // wait in the ROM; resetting core 1 is what IDF does before every restart. Core 1 runs nothing of this boot yet.
+    unsafe {
+        let found = Found {
+            regs: regs(),
+            boot_addr: read32(BOOT_ADDR_HP_CORE1),
+            reset_cause: read32(HPCPU_RESET_CAUSE),
+            reset: false,
+        };
+        write32(BOOT_ADDR_HP_CORE1, 0);
+        if !must_reclaim(found.regs.rst_en0) {
+            return found;
+        }
+        let v = read32(HPCPU_RESET_CTRL0);
+        write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
+        write32(RST_EN0, rst_en0_held(read32(RST_EN0)));
+        Found { reset: true, ..found }
+    }
+}
+
 /// Unstall, clock on, out of reset, then hand `entry` to the ROM. Returns the stall-bit polls it took, or None if
 /// core 1 stayed stalled (then nothing else was done). `poll_limit` bounds that wait.
 ///
 /// # Safety
 /// `entry` must be code that is safe to run on hart 1 in M-mode with no stack (it sets up its own), and core 1
-/// must still be in its ROM state (call this once per boot).
+/// must still be in its ROM state (call this once per boot). It calls `reclaim` first, so a software system reset's
+/// leftovers (#692) are cleared even when nothing else did.
 pub unsafe fn start(entry: usize, poll_limit: u32) -> Option<u32> {
+    reclaim();
     // esp_cpu_unstall(1): stall code 0xFF, then wait for the stalled bit to drop.
     let v = read32(PMU_SW_STALL);
     write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_RUN);
@@ -68,13 +149,12 @@ pub unsafe fn start(entry: usize, poll_limit: u32) -> Option<u32> {
         }
     }
     // cpu_utility_ll_enable_clock_and_reset_app_cpu(): clock on, then out of reset.
-    let v = read32(CLK_CTRL0);
-    if v & CORE1_CPU_CLK_EN == 0 {
-        write32(CLK_CTRL0, v | CORE1_CPU_CLK_EN);
+    let plan = start_plan(read32(CLK_CTRL0), read32(RST_EN0));
+    if plan.clock_on {
+        write32(CLK_CTRL0, read32(CLK_CTRL0) | CORE1_CPU_CLK_EN);
     }
-    let v = read32(RST_EN0);
-    if v & RST_EN_CORE1 != 0 {
-        write32(RST_EN0, v & !RST_EN_CORE1);
+    if plan.release {
+        write32(RST_EN0, read32(RST_EN0) & !RST_EN_CORE1);
     }
     // SAFETY (caller + ROM ABI): the documented ROM entry point at its esp32p4.rom.ld address, a C function of one u32.
     let set_boot: extern "C" fn(u32) = core::mem::transmute(ETS_SET_APPCPU_BOOT_ADDR);
@@ -97,6 +177,21 @@ pub unsafe fn stall(poll_limit: u32) -> bool {
     let v = read32(PMU_SW_STALL);
     write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
     (0..poll_limit).any(|_| read32(CORESTALLED_ST) & 2 != 0)
+}
+
+/// IDF `esp_restart_noos`'s core 1 half, for core 0 just before a software system reset (#692): the ROM's boot word
+/// cleared (`ets_set_appcpu_boot_addr(0)`), core 1 reset (`esp_cpu_reset(1)`) and stalled (`esp_cpu_stall(1)`). The
+/// next boot then finds core 1 waiting in the ROM, stalled, with no entry to jump to, even if the reset leaves it
+/// running; `reclaim` handles the resets that skip this (the RWDT's).
+///
+/// # Safety
+/// Core 0 only, with nothing to come back to: whatever core 1 was doing stops.
+pub unsafe fn quiesce_for_reset() {
+    write32(BOOT_ADDR_HP_CORE1, 0);
+    let v = read32(HPCPU_RESET_CTRL0);
+    write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
+    let v = read32(PMU_SW_STALL);
+    write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
 }
 
 // The cross-core doorbell (#659 phase 2e): IDF's crosscore interrupt. HP_SYSTEM_CPU_INT_FROM_CPU_n drives interrupt
@@ -157,4 +252,43 @@ pub fn doorbell_pending() -> bool {
 /// Let the doorbell wake this hart's `wfi` (and, with MIE set, interrupt it: callers enable it only where MIE is clear).
 pub fn doorbell_enable(on: bool) {
     crate::clic::set_enabled(DOORBELL_LINE, on);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The power-on capture (#612): clk_ctrl0=0xe6df97af rst_en0=0x00000100, and after the start 0xe6df97bf / 0.
+    const PO_CLK: u32 = 0xE6DF_97AF;
+    const PO_RST: u32 = 0x0000_0100;
+
+    #[test]
+    fn power_on_state_needs_no_reclaim_and_a_full_start() {
+        assert!(!must_reclaim(PO_RST));
+        assert_eq!(start_plan(PO_CLK, PO_RST), StartPlan { clock_on: true, release: true });
+    }
+
+    #[test]
+    fn a_core_1_left_running_is_reclaimed_back_to_the_power_on_start() {
+        // What a reset that does not put core 1 back in reset leaves (#692): clock on, out of reset.
+        let (clk, rst) = (0xE6DF_97BF, 0);
+        assert!(must_reclaim(rst));
+        let held = rst_en0_held(rst);
+        assert_eq!(held, PO_RST);
+        assert!(!must_reclaim(held), "reclaim is idempotent");
+        // Clock already on: only the release remains, the same final writes as from power-on.
+        assert_eq!(start_plan(clk, held), StartPlan { clock_on: false, release: true });
+    }
+
+    #[test]
+    fn out_of_reset_with_the_clock_off_is_reclaimed_too() {
+        assert!(must_reclaim(0));
+        assert_eq!(start_plan(PO_CLK, rst_en0_held(0)), StartPlan { clock_on: true, release: true });
+    }
+
+    #[test]
+    fn holding_core_1_keeps_the_other_reset_bits() {
+        assert_eq!(rst_en0_held(0xFFFF_FEFF), 0xFFFF_FFFF);
+        assert_eq!(rst_en0_held(0x0000_0400), 0x0000_0500);
+    }
 }

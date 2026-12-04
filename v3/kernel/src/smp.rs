@@ -279,6 +279,41 @@ pub struct Link {
     wakes: Wakes,
 }
 
+/// What core 0 found of core 1 at its first instruction (#692), before `reclaim_core1` reset it: written once by
+/// core 0 in `kmain`, read by core 0 for the boot log.
+static C1_FOUND: crate::global::Global<Option<hw::core1::Found>> = crate::global::Global::new(None);
+
+/// Core 0's first act (#692): put core 1 back to its power-on state, whatever the reset before this boot left (a
+/// software system reset keeps the ROM's boot word, so a core 1 out of reset would run the previous boot's code).
+pub fn reclaim_core1() {
+    let found = hw::core1::reclaim();
+    // SAFETY: core 0 at its first instruction of kmain; no reference to C1_FOUND exists yet.
+    unsafe { *C1_FOUND.get() = Some(found) };
+}
+
+/// The boot-log line for what `reclaim_core1` found.
+pub struct FoundLine;
+impl core::fmt::Display for FoundLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SAFETY: read on core 0 after kmain's single write; no &mut is live.
+        let Some(c) = (unsafe { *C1_FOUND.as_ptr() }) else { return write!(f, "not recorded") };
+        let r = c.regs;
+        write!(
+            f,
+            "clk_ctrl0={:#010x} rst_en0={:#010x} pmu_sw_stall={:#010x} corestalled_st={:#010x} boot_addr={:#010x} \
+             reset_cause={:#010x} (core 1 {:#x}): {}",
+            r.clk_ctrl0,
+            r.rst_en0,
+            r.pmu_sw_stall,
+            r.corestalled_st,
+            c.boot_addr,
+            c.reset_cause,
+            (c.reset_cause >> 14) & 0x3F,
+            if c.reset { "out of reset, reset and held" } else { "held in reset (power-on state)" }
+        )
+    }
+}
+
 /// Set once `start` released core 1 (#655: a clock switch must come before, it cannot re-arm core 1's timer).
 static C1_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
