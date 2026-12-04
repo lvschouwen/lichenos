@@ -58,9 +58,8 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-03 evening, First Light run: badge ON the flash host)
-- Start with `orchestration/tools/recover.sh`, then the latest #642/#684 comments. Live records: `~/.local/state/lichen-orch/`.
-- Trunk `chore/642-first-light-trunk` (wt-13) @ 6ece2c42 = v3 8a9fa41e + 86 commits, gate v3 green, owes the bench. Main merges into it; it goes to v3 after the bench (owner: tooling/host-test-only P4-image-identical commits may land without the badge).
-- Teammates and slots: dsi-684 wt-14 (#684 stages 2-5 on the badge, sole load-ram user), fix-681 wt-12 (#685), gate-679 wt-11 (#686, off main), lic-687 wt-15 (#687), mem-684 wt-8 (#684 stage 6).
-- Flash writes (#681 stage, #616 cutover) are main only, under `~/badge-logs/bench.lock`, stage before kernel. Backups: `~/badge-backups/`.
-- Old branches feat/659-2e-ipi-idle (E, no slot), perf/659-2e-on-e (wt-10) and feat/661-b-lifecycle-loops (wt-5) were rebased into the trunk; check `git cherry` before `agent-wt done` or deleting them.
+## Live (2026-12-04, First Light run: badge ON the flash host)
+- Start with `orchestration/tools/recover.sh`, then the latest #642 comment. Live records: `~/.local/state/lichen-orch/`.
+- Trunk `chore/642-first-light-trunk` (wt-13, also pushed to origin as a backup) @ 09a7c007 = v3 8e9783b7 + #659 #661 #681 #682 #684 #685 #687 #689 #693 #692. Gate v3 green; review gate v3..trunk green. It goes to v3 after the bench in `~/.local/state/lichen-orch/first-light/bench-692-693.md` (owner's go) and #681 step 4, then #616.
+- Flash writes are main only, under `~/badge-logs/bench.lock` plus the load-ram flock, with a read-back before every write. Backups: `~/badge-backups/`. Flash state: the v3 stage (sha a8b216b1) at 0x2000, and the trunk prod kernel 5d62d964 in ota_1 (not yet 09a7c007).
+- The other slots are detached and free. Their old branch names are kept: every commit is in the trunk, and `agent-wt done` refuses them because it checks against main.
