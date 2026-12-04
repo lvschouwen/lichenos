@@ -72,6 +72,18 @@ class Evaluate(unittest.TestCase):
         rows, _ = self.rows({"mem.dma_free": {"bytes": 110}})
         self.assertEqual(rows["mem.dma_free"]["status"], "miss")
 
+    def test_milestone(self):
+        # #689 review L5: a miss of the target that meets the milestone says so; past the milestone it is a miss
+        hi = {"direction": "higher", "target": 60, "milestone": 30}
+        self.assertEqual(pr.status_of(hi, 41.2), "milestone")
+        self.assertEqual(pr.status_of(hi, 30), "milestone")
+        self.assertEqual(pr.status_of(hi, 29.9), "miss")
+        self.assertEqual(pr.status_of(hi, 60), "ok")
+        lo = {"direction": "lower", "target": 16.7, "milestone": 33.3}
+        self.assertEqual(pr.status_of(lo, 20), "milestone")
+        self.assertEqual(pr.status_of(lo, 40), "miss")
+        self.assertEqual(pr.status_of({"direction": "higher", "target": 60}, 41.2), "miss")
+
     def test_ratchet_lower(self):
         best = {"syscall.local": {"value": 4.0}}
         _, reg = self.rows({"syscall.local": {"p95_us": 4.4}}, best)  # exactly +10 %: inside tolerance

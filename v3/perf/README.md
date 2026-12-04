@@ -17,7 +17,8 @@ same metric replaces an earlier one.
     python3 -I v3/tools/perf_report.py --log <load-ram log> --build <id> [--update-best]
 
 Prints metric | v2 | v3 | target | % vs v2 | status | commit and writes `results/<id>.json`. Status is `ok`,
-`stretch`, `miss`, `REGRESS` or `-` (not measured: skipped, never a failure).
+`stretch`, `milestone` (the target missed, an interim `milestone` value met), `miss`, `REGRESS` or `-` (not
+measured: skipped, never a failure).
 
 ## Ratchet
 

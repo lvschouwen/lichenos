@@ -2,8 +2,10 @@
 //! live display, printed as PERF lines (`v3/perf/targets.toml`) and CHECK rows.
 //!
 //! - PSRAM bandwidth (`bw`): #648's loops (4 MB sequential read, write with its write-back, copy) over a kernel-owned
-//!   8 MB data block, at three loads: `idle` (before the display: no scan-out, core 1 not started), `scan` (scan-out
-//!   running, core 1 not started) and `load` (scan-out plus the apps on core 1, from the serve loop).
+//!   8 MB data block, at three points: `idle` (before the display: no scan-out, core 1 not started), `scan` (scan-out
+//!   running, core 1 not started) and `apps` (scan-out plus prod's resident apps on core 1, from the serve loop).
+//!   The resident workers spin on a small canary block (cache-resident, little PSRAM traffic), so `apps` is not "under app load": a PSRAM-heavy core 1 load (and
+//!   128 B lines under it) is still owed (review-689 L6).
 //! - Rendering (`poll`, from core 0's serve loop in place of the status screen until it is done): `N` frames of each
 //!   test, one frame per serve round, each timed as draw then write-back (`FrameMut::commit`). Rendered FPS is
 //!   1 / median frame time, counted apart from the panel's refresh (the bring-up scan's rate).
@@ -59,7 +61,7 @@ enum Phase {
         t0: u64,
         idle0: u64,
     },
-    Load,
+    Apps,
     Run {
         t: usize,
         i: usize,
@@ -115,6 +117,20 @@ fn scratch() -> Option<usize> {
     *s
 }
 static SCRATCH: Global<Option<usize>> = Global::new(None);
+
+/// Give the scratch block back once the bench is done (review-689 L4): the status screen's app-memory line and the
+/// console's `mem` then count the apps only. While the bench runs, `mem` includes it (owner 15).
+fn release_scratch() {
+    // SAFETY: as `state`.
+    let s = unsafe { SCRATCH.get() };
+    if s.take().is_none() {
+        return;
+    }
+    match crate::psram::release_owner(OWNER) {
+        Ok(true) => kprintln!("gfx-bench: scratch block (8 MB, owner {OWNER}) released"),
+        r => kprintln!("gfx-bench: scratch block (owner {OWNER}) not released ({r:?}): app memory counts it"),
+    }
+}
 
 #[inline(never)]
 fn read_words(base: usize, words: usize) -> u32 {
@@ -226,9 +242,13 @@ pub fn l2_setup() {
         }
     }
     let now = l2();
+    // A block-size register reading 0 decodes to 64 B in `line_bytes_from_reg` (the sync path's safe fallback); here
+    // it is a failed read-back, never a 64 B line (review-689 L3).
+    let block = hw::cache::l2_blocksize_reg();
+    let ok = block != 0 && now.1 == WANT_LINE && now.0 == 256 << 10;
     kcheck!(
         "gfx.l2",
-        if now.1 == WANT_LINE && now.0 == 256 << 10 { Pass } else { Fail },
+        if ok { Pass } else { Fail },
         "L2 {} KB, {} B lines (ROM {} KB / {} B; want 256 KB / {} B) size_reg={:#x} block_reg={:#x}",
         now.0 >> 10,
         now.1,
@@ -236,7 +256,7 @@ pub fn l2_setup() {
         rom.1,
         WANT_LINE,
         hw::cache::l2_cachesize_reg(),
-        hw::cache::l2_blocksize_reg()
+        block
     );
 }
 
@@ -267,16 +287,18 @@ pub(super) fn poll() -> bool {
         Phase::Idle { t0, idle0 } if now - t0 >= IDLE_US => {
             let busy = (now - t0).saturating_sub(idle_total() - idle0);
             kprintln!("PERF cpu.os pct={} core=0 window_us={}", Us100(pct_x100(busy, now - t0)), now - t0);
-            s.phase = Phase::Load;
+            s.phase = Phase::Apps;
         }
         Phase::Idle { .. } => {}
-        Phase::Load => {
-            bw(Some("psram.bw_load"));
+        Phase::Apps => {
+            bw(Some("psram.bw_apps"));
             s.phase = Phase::Run { t: 0, i: 0 };
         }
         Phase::Run { t, i } => {
-            if super::display::with_live(|fb| frame(s, fb, TESTS[t].0, i)).is_none() {
-                return off(s, "display not live");
+            match super::display::with_live(|fb| frame(s, fb, TESTS[t].0, i)) {
+                None => return off(s, "display not live"),
+                Some(Err(why)) => return off(s, why),
+                Some(Ok(())) => {}
             }
             s.phase = if i + 1 < N {
                 Phase::Run { t, i: i + 1 }
@@ -295,7 +317,7 @@ pub(super) fn poll() -> bool {
             let ok = r == Some(lichen_gfx::BENCH_CRC);
             s.crc_ok &= ok;
             kcheck!(
-                if first { "gfx.crc" } else { "gfx.crc.load" },
+                if first { "gfx.crc" } else { "gfx.crc.stress" },
                 if ok { Pass } else { Fail },
                 "frame crc {:#010x?} via the uncached alias, want {:#010x}{}",
                 r,
@@ -313,9 +335,10 @@ pub(super) fn poll() -> bool {
 }
 
 /// One timed frame of test `t`: draw, then the write-back.
-fn frame(s: &mut State, fb: &mut hw::dma::ScanoutBuf, t: Test, i: usize) {
+/// One timed frame of test `t`. Err: no sample was taken (the bench stops and fails, never reports stale samples).
+fn frame(s: &mut State, fb: &mut hw::dma::ScanoutBuf, t: Test, i: usize) -> Result<(), &'static str> {
     let now = crate::timebase::now_us;
-    let Some(mut f) = crate::dma::frame_mut(fb) else { return };
+    let Some(mut f) = crate::dma::frame_mut(fb) else { return Err("frame refused") };
     let t0 = now();
     match t {
         Test::Fill(k) => lichen_gfx::bench_fill(&mut f, k, i as u32),
@@ -329,10 +352,11 @@ fn frame(s: &mut State, fb: &mut hw::dma::ScanoutBuf, t: Test, i: usize) {
     let ok = f.commit();
     let t2 = now();
     if !ok {
-        kprintln!("gfx-bench: write-back failed");
+        return Err("write-back failed");
     }
     s.draw[i] = (t1 - t0) as u32;
     s.total[i] = (t2 - t0) as u32;
+    Ok(())
 }
 
 /// The PERF line of one test: the median frame (draw plus write-back) as fps, p50/p95, and the split.
@@ -374,16 +398,24 @@ fn crc(fb: &mut hw::dma::ScanoutBuf, draw: bool) -> Option<u32> {
 
 fn finish(s: &mut State) -> Phase {
     let u = super::display::underruns().unwrap_or(0);
-    kprintln!("PERF disp.underruns count={u} bench={}", u.saturating_sub(s.underruns0));
+    // The watch latches and clears the bridge's underrun flag once per sample: the counts are sample periods with at
+    // least one underrun, not underrun events.
+    kprintln!(
+        "PERF disp.underruns count={u} bench={} sample_ms={} (counts are watch sample periods with an underrun, not events)",
+        u.saturating_sub(s.underruns0),
+        hw::dsi::watch::PERIOD_US / 1000
+    );
     if let Some(f) = super::display::boot_fps_x100() {
         kprintln!("PERF gfx.panel_hz hz={}", Us100(f as u64));
     }
+    release_scratch();
     kcheck!("gfx.bench", if s.crc_ok { Pass } else { Fail }, "graphics bench done, the status screen takes over");
     Phase::Done
 }
 
 fn off(s: &mut State, why: &str) -> bool {
-    kprintln!("gfx-bench: stopped ({why})");
+    kcheck!("gfx.bench", Fail, "graphics bench stopped ({why}): no PERF line after this point is from it");
+    release_scratch();
     s.phase = Phase::Done;
     false
 }

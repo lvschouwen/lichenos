@@ -7,6 +7,7 @@
 # target      absolute goal; omitted when it is relative (target_pct, computed against v2 once v2 is known)
 # target_pct  relative goal in percent against v2 (negative = lower than v2)
 # stretch     optional stretch goal
+# milestone   optional interim goal short of the target; a miss that meets it reports `milestone` (#689)
 # ratchet     true once the metric is measurable on a v3 build; only then can it fail the gate
 # tolerance_pct  allowed worsening against best.toml before the ratchet fails (default 5)
 # Metrics for subsystems that do not exist yet stay ratchet = false and never block bring-up.
@@ -35,6 +36,7 @@ ratchet = false
 # v3 (#689, gfx-bench): the whole status screen (fill plus text) redrawn into the live single framebuffer and written
 # back, 1 / median frame time; the panel's own refresh is gfx.panel_hz. The v2 figure is a different workload (DOOM on
 # a canvas) kept for history. `milestone` is the first graphical UI's 30 FPS (#689 owner table); 60 is the mature UI.
+# A value that misses the target but meets the milestone reports `milestone` (perf_report.py, lichen-bench perf).
 key = "fps"
 direction = "higher"
 v2 = 15
@@ -110,8 +112,8 @@ target = 60
 ratchet = false
 
 ["disp.underruns"]
-# The display watch's underrun count since boot (sample periods with the bridge underrun latched, #684). First Light's
-# bar: 0 (#689 owner table).
+# The display watch's underrun count since boot, in SAMPLE PERIODS (500 ms, `sample_ms` on the line) with the bridge
+# underrun latched, not underrun events (#684): many underruns in one period count once. First Light's bar: 0 (#689).
 key = "count"
 direction = "lower"
 v2 = "todo"
@@ -141,8 +143,10 @@ v2_source = "none recorded"
 target = 32.7
 ratchet = false
 
-["psram.bw_load"]
-# As psram.bw_scan with the apps running on core 1 (from core 0's serve loop). Provisional, as psram.bw_scan.
+["psram.bw_apps"]
+# As psram.bw_scan with prod's resident apps on core 1 (from core 0's serve loop). The workers spin on a small,
+# cache-resident canary block: this is not a PSRAM-heavy app load (still owed, review-689 L6). Provisional, as
+# psram.bw_scan.
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"

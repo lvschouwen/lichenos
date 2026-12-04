@@ -79,6 +79,8 @@ pub struct Target {
     pub v2: Option<f64>,
     pub target: Option<f64>,
     pub stretch: Option<f64>,
+    /// An interim goal short of the target (#689: gfx.fps 30 before 60).
+    pub milestone: Option<f64>,
     pub ratchet: bool,
     pub tol: f64,
 }
@@ -105,6 +107,7 @@ pub fn targets(t: &Table) -> Result<BTreeMap<String, Target>, String> {
                 v2,
                 target,
                 stretch: num("stretch"),
+                milestone: num("milestone"),
                 ratchet,
                 tol: num("tolerance_pct").unwrap_or(DEFAULT_TOL),
             },
@@ -145,10 +148,12 @@ fn status_of(t: &Target, value: Option<f64>) -> &'static str {
     if t.stretch.is_some_and(|s| !worse(t.lower_better, v, s)) {
         return "stretch";
     }
-    if worse(t.lower_better, v, tgt) {
-        "miss"
-    } else {
+    if !worse(t.lower_better, v, tgt) {
         "ok"
+    } else if t.milestone.is_some_and(|m| !worse(t.lower_better, v, m)) {
+        "milestone"
+    } else {
+        "miss"
     }
 }
 
@@ -385,6 +390,25 @@ mod tests {
         assert_eq!(r["syscall.local"].delta_pct, None, "v2 todo");
         let (r, _) = rows(&m(&[("mem.dma_free", "bytes", 110.0)]), &[]);
         assert_eq!(r["mem.dma_free"].status, "miss");
+    }
+
+    #[test]
+    fn milestone() {
+        // #689 review L5: a target miss that meets the milestone says so; past the milestone it is a miss
+        let t = |dir: &str, extra: &str| {
+            let src = format!("[\"g\"]\nkey = \"fps\"\ndirection = \"{dir}\"\nv2 = \"todo\"\n{extra}\n");
+            targets(&minitoml::parse(&src).unwrap()).unwrap().remove("g").unwrap()
+        };
+        let hi = t("higher", "target = 60\nmilestone = 30");
+        assert_eq!(hi.milestone, Some(30.0));
+        assert_eq!(status_of(&hi, Some(41.2)), "milestone");
+        assert_eq!(status_of(&hi, Some(30.0)), "milestone");
+        assert_eq!(status_of(&hi, Some(29.9)), "miss");
+        assert_eq!(status_of(&hi, Some(60.0)), "ok");
+        let lo = t("lower", "target = 16.7\nmilestone = 33.3");
+        assert_eq!(status_of(&lo, Some(20.0)), "milestone");
+        assert_eq!(status_of(&lo, Some(40.0)), "miss");
+        assert_eq!(status_of(&t("higher", "target = 60"), Some(41.2)), "miss");
     }
 
     #[test]

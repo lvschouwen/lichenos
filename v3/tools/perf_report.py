@@ -69,7 +69,12 @@ def status_of(t, value):
         return "no-target"
     if "stretch" in t and not worse(d, value, float(t["stretch"])):
         return "stretch"
-    return "ok" if not worse(d, value, tgt) else "miss"
+    if not worse(d, value, tgt):
+        return "ok"
+    # an interim milestone (#689: gfx.fps 30 before 60): met, the target still missed
+    if "milestone" in t and not worse(d, value, float(t["milestone"])):
+        return "milestone"
+    return "miss"
 
 
 def evaluate(targets, best, measured, build, tol_override=None):
