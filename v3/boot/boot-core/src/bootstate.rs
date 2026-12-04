@@ -14,7 +14,7 @@
 //! | 12 | 12 | slot 0: state u8, bad_reason u8, reserved u16 = 0, sha256[0..8] binding |
 //! | 24 | 12 | slot 1, the same |
 //! | 36 | 4 | crc32 (`crc32_le(u32::MAX, ..)`) over bytes 0..36 |
-//! | 40 | 8 | gap: erased (0xFF), never programmed |
+//! | 40 | 8 | gap: erased (0xFF); the writer's last program covers it with 0xFF, which changes no bit |
 //! | 48 | 32 | attempt bitmap: erased = 0xFF; each trial boot programs one more bit 1 -> 0 (no erase) |
 //!
 //! The bitmap sits after the CRC because it changes without a rewrite. Attempts used = the number of 0 bits.

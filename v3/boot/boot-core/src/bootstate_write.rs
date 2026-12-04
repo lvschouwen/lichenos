@@ -568,29 +568,6 @@ mod tests {
         }
     }
 
-    /// The cut tests tear the last program in ascending byte order. A part may land its bits in any order: the CRC
-    /// whole while bytes 32..36 still hold some 1 bits must not parse either (#698).
-    #[test]
-    fn a_crc_that_lands_before_its_unit_fields_does_not_parse() {
-        let (_, _, mut cur) = two_records(40, 3);
-        cur.slots[1].sha8 = [0x00, 0x5A, 0x7E, 0xC3, 0x00, 0x5A, 0x7E, 0xC3];
-        let (want, bytes) = record_bytes(&cur, 40);
-        assert_eq!(Record::parse(&bytes), Some(want));
-        let mut checked = 0;
-        for byte in CRC_UNIT..CRC_END {
-            for bit in 0..8 {
-                let mut torn = bytes;
-                if torn[byte] & (1 << bit) != 0 {
-                    continue; // already 1: nothing left to land
-                }
-                torn[byte] |= 1 << bit;
-                assert_eq!(Record::parse(&torn), None, "byte {byte} bit {bit}");
-                checked += 1;
-            }
-        }
-        assert!(checked > 16);
-    }
-
     #[test]
     fn every_cut_point_of_a_burn_keeps_the_record() {
         for attempts in [0, 1, 7, 8, 200] {
@@ -928,6 +905,24 @@ mod tests {
     }
 
     proptest! {
+        /// The cut tests tear the last program in ascending byte order, so they always see bytes 32..36 whole before
+        /// any CRC bit. A part may land the unit's bits in any order and stop anywhere (#698): every partial landing
+        /// of bytes 32..40 (some of the bits the program clears still 1, in fields and CRC alike) is refused, unless
+        /// it happens to match the CRC (2^-32, the documented residual).
+        #[test]
+        fn a_torn_last_unit_does_not_parse(seq in any::<u32>(), sha8 in any::<[u8; 8]>(), keep in any::<[u8; 8]>()) {
+            let (_, _, mut cur) = two_records(40, 3);
+            cur.slots[1].sha8 = sha8;
+            let (want, bytes) = record_bytes(&cur, seq);
+            prop_assert_eq!(Record::parse(&bytes), Some(want));
+            let mut torn = bytes;
+            for (k, m) in keep.iter().enumerate() {
+                torn[CRC_UNIT + k] |= m; // a bit of `keep` the program should clear stays 1
+            }
+            prop_assume!(torn != bytes);
+            prop_assert_eq!(Record::parse(&torn), None);
+        }
+
         /// Random records, change, cut point and partial mask: the reader still returns exactly the previous record
         /// or the complete new one.
         #[test]
