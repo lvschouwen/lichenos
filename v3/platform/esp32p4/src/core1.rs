@@ -100,6 +100,8 @@ pub struct Found {
     pub reset_cause: u32,
     /// Core 1 was out of reset and `reclaim` reset it.
     pub reset: bool,
+    /// The CPU clock tree as found (`clock::tree`): source word, cpu, mem/sys and apb dividers.
+    pub clock: [u32; 4],
 }
 
 /// Return core 1 to its power-on state from any prior state (#692): the ROM's boot word cleared, so a core 1 that
@@ -118,6 +120,7 @@ pub unsafe fn reclaim() -> Found {
         boot_addr: read32(BOOT_ADDR_HP_CORE1),
         reset_cause: read32(HPCPU_RESET_CAUSE),
         reset: false,
+        clock: crate::clock::tree(),
     };
     write32(BOOT_ADDR_HP_CORE1, 0);
     if !must_reclaim(found.regs.rst_en0) {
@@ -226,6 +229,18 @@ pub unsafe fn quiesce_for_reset() {
         let v = read32(PMU_SW_STALL);
         write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
     }
+}
+
+/// Everything IDF's `esp_restart_noos` puts back before a software system reset that the reset itself keeps (#692):
+/// the other core quiesced (`quiesce_for_reset`, never this hart), then the CPU clock back to its power-on state
+/// (`clock::cpu_to_default_for_reset`). The bench showed both surviving the reset: core 1 out of reset (RST_EN0 was 0,
+/// not 0x100) and the CPU still on CPLL (measured 360 MHz before the kernel's switch).
+///
+/// # Safety
+/// Either hart, with nothing to come back to: the reset must follow at once.
+pub unsafe fn prepare_system_reset() {
+    quiesce_for_reset();
+    crate::clock::cpu_to_default_for_reset();
 }
 
 /// The ROM's app-CPU boot word as it is now, for a failure line.

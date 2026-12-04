@@ -324,7 +324,8 @@ impl core::fmt::Display for FoundLine {
         write!(
             f,
             "clk_ctrl0={:#010x} rst_en0={:#010x} pmu_sw_stall={:#010x} corestalled_st={:#010x} boot_addr={:#010x} \
-             reset_cause={:#010x} (core 1 {:#x}): {}",
+             reset_cause={:#010x} (core 1 {:#x}): {}; clock src {:#x} (0 XTAL, 1 CPLL) root0={:#010x} \
+             root1={:#010x} root2={:#010x}",
             r.clk_ctrl0,
             r.rst_en0,
             r.pmu_sw_stall,
@@ -332,7 +333,11 @@ impl core::fmt::Display for FoundLine {
             c.boot_addr,
             c.reset_cause,
             (c.reset_cause >> 14) & 0x3F,
-            if c.reset { "out of reset, reset and held" } else { "held in reset (power-on state)" }
+            if c.reset { "out of reset, reset and held" } else { "held in reset (power-on state)" },
+            c.clock[0] & 3,
+            c.clock[1],
+            c.clock[2],
+            c.clock[3]
         )
     }
 }

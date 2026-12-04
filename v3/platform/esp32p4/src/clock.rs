@@ -357,6 +357,36 @@ const fn within_pct(a: u32, b: u32, pct: u32) -> bool {
     b != 0 && diff * 100 <= b as u64 * pct as u64
 }
 
+/// The CPU clock tree words as they are: [hp_root_clk_src_sel word (LP_CLKRST + 0x40), ROOT0 (cpu div), ROOT1
+/// (mem/sys div), ROOT2 (apb div)]. The source word is LP domain and survives a software system reset (#692: such a
+/// boot starts on CPLL at 360 MHz, a power-on one on XTAL at 40).
+pub fn tree() -> [u32; 4] {
+    // SAFETY: clock configuration registers, reads without side effects.
+    unsafe { [read32(LP_CLKRST_HP_CLK_CTRL), read32(ROOT0), read32(ROOT1), read32(ROOT2)] }
+}
+
+/// IDF `rtc_clk_cpu_set_to_default_config` (rtc_clk_cpu_freq_to_xtal(40, 1, to_default)), which `esp_restart_noos`
+/// runs before every restart (#692): CPU source XTAL first (the mux has no update bit), then the power-on dividers
+/// cpu 1, mem 2, sys 1, apb 2, then a bus update. The CPLL stays on, as IDF leaves it. The next boot's stage and
+/// kernel then start from the clock state a power-on gives them.
+///
+/// # Safety
+/// Right before a system reset, running from RAM: the CPU (and core 1, if it still runs) drops to 40 MHz.
+pub unsafe fn cpu_to_default_for_reset() {
+    let [src, r0, r1, r2] = default_tree(tree());
+    write32(LP_CLKRST_HP_CLK_CTRL, src);
+    write32(ROOT0, r0);
+    write32(ROOT1, r1);
+    write32(ROOT2, r2);
+    bus_update();
+}
+
+/// The `tree` words with IDF's to-default values in place (pure, host-tested): source XTAL (0), cpu div 1 (fields 0),
+/// mem div 2 (register 1), sys div 1 (0), apb div 2 (register 1); every other bit kept.
+pub const fn default_tree(t: [u32; 4]) -> [u32; 4] {
+    [t[0] & !3, t[1] & !0x1FFF_FFE0, (t[2] & !0xFF00_00FF) | 1, (t[3] & !0x00FF_0000) | (1 << 16)]
+}
+
 unsafe fn bus_update() {
     modify32(ROOT0, 0, 1 << 4);
     while read32(ROOT0) & (1 << 4) != 0 {}
@@ -365,6 +395,20 @@ unsafe fn bus_update() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_tree_is_the_power_on_tree() {
+        // #692 bench: the power-on boot's "was" values (src word 0x1ffffffc, root0 0, mem div register 1, apb
+        // 0x00010000) and the kernel's 360 MHz tree (src 0x1ffffffd = CPLL, the same dividers): both map to power-on.
+        let power_on = [0x1FFF_FFFC, 0, 1, 0x0001_0000];
+        assert_eq!(default_tree([0x1FFF_FFFD, 0, 1, 0x0001_0000]), power_on);
+        assert_eq!(default_tree(power_on), power_on);
+        // The stage's 1:1 dividers (cpu, mem, sys, apb all 1) go back too; bits outside the fields stay.
+        assert_eq!(
+            default_tree([0x1FFF_FFFD, 0x1FFF_FFE0, 0xFF00_0000, 0xFF00_0000]),
+            [0x1FFF_FFFC, 0, 1, 0xFF01_0000]
+        );
+    }
 
     #[test]
     fn rom_delay_scale_is_never_a_literal() {
