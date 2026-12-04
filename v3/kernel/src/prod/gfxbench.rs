@@ -399,12 +399,11 @@ fn crc(fb: &mut hw::dma::ScanoutBuf, draw: bool) -> Option<u32> {
 fn finish(s: &mut State) -> Phase {
     let u = super::display::underruns().unwrap_or(0);
     // The watch latches and clears the bridge's underrun flag once per sample: the counts are sample periods with at
-    // least one underrun, not underrun events.
-    kprintln!(
-        "PERF disp.underruns count={u} bench={} sample_ms={} (counts are watch sample periods with an underrun, not events)",
-        u.saturating_sub(s.underruns0),
-        hw::dsi::watch::PERIOD_US / 1000
-    );
+    // least one underrun, not underrun events. A PERF line carries key=value pairs only (tools/test_perf_lines.py), so
+    // the unit is said on a plain line of its own.
+    let ms = hw::dsi::watch::PERIOD_US / 1000;
+    kprintln!("PERF disp.underruns count={u} bench={} sample_ms={ms}", u.saturating_sub(s.underruns0));
+    kprintln!("gfx-bench: disp.underruns counts {ms} ms watch sample periods with an underrun, not underrun events");
     if let Some(f) = super::display::boot_fps_x100() {
         kprintln!("PERF gfx.panel_hz hz={}", Us100(f as u64));
     }

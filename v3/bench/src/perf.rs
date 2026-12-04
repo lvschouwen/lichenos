@@ -361,6 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn gfx_bench_underrun_line() {
+        // #689: the gfx-bench underrun line as the kernel prints it now parses; the free-text tail the badge printed
+        // at baefc4ec did not (the count was never recorded)
+        let (u, w) = parse_log("PERF disp.underruns count=0 bench=0 sample_ms=500\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(u["disp.underruns"]["count"], 0.0);
+        assert_eq!(u["disp.underruns"]["sample_ms"], 500.0);
+        let (u, w) = parse_log("PERF disp.underruns count=0 bench=0 sample_ms=500 (counts are periods)\n");
+        assert!(u.is_empty() && w.len() == 1 && w[0].contains("not a PERF line"), "{w:?}");
+    }
+
+    #[test]
     fn not_perf() {
         let (got, warn) = parse_log("PERFORMANCE fine\nsomething PERF x a=1\n");
         assert!(got.is_empty());
