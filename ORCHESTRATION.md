@@ -60,27 +60,25 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 
 ## Live (2026-12-04 ~12:55, #616 run: badge ON the flash host, owner remote)
 - Start with `orchestration/tools/recover.sh`, then the latest comments on #616, #681 and #662. Live records: `~/.local/state/lichen-orch/`.
-- v3 = **5c823e73** (pushed; 09a7c007 + #698). The badge runs the #616 layout:
+- v3 = **ef99c667** (pushed; 09a7c007 + #698 + #662 docs). The badge runs the #616 layout:
   - stage a8b216b1;
   - the generated table;
-  - kernel_a = crash-test 5c823e73 (the #681 K2 run);
-  - kernel_b = prod 5c823e73.
+  - kernel_a = prod 5c823e73 (UNKNOWN);
+  - kernel_b = prod 5c823e73 (GOOD, preferred, seq 2).
 - Manifests and images: `~/badge-backups/cutover-616/`.
 - First Light backup: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`. Restore it with `recover --backup --force-data` (proven).
-- `~/badge-logs/bench.lock` is held by main. No USB reset while K2 runs: it would clear the count.
+- `~/badge-logs/bench.lock` is held by main.
 - Slots:
   - wt-1: the trunk (read-only reference).
   - wt-2: perf/689-gfx-bench (perf-689, review-689 lows).
-  - wt-3: docs/662-psram-arch 64a9a117 (+ the L1 doc fix; review-662 says close).
+  - wt-3: docs/662-psram-arch, merged (#662 closed).
   - wt-4: fix/698 (merged).
   - wt-5: feat/681-crash-test-late (impl-681late).
 - Next, in order:
-  1. K2 at 600 s.
-  2. Prod back into kernel_a.
-  3. The crash-test-late row.
-  4. #682 K1.
-  5. The #697 fix.
-  6. The v2 restore drill, then a redeploy.
-  7. The gfx-bench runs (#689).
-  8. Close #662, #698, #681, #685 and #682 with their evidence.
+  1. The crash-test-late row (impl-681late, wt-5).
+  2. #682 K1.
+  3. The #697 fix.
+  4. The v2 restore drill, then a redeploy.
+  5. The gfx-bench runs (#689, wt-2 8b0787b8, reviewed).
+  6. Close #698, #681, #685 and #682 with their evidence.
 - #696 is deferred.
