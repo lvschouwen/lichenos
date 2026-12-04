@@ -58,10 +58,10 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-04 ~13:55, #616 run: badge ON the flash host, owner remote)
-- Start with `orchestration/tools/recover.sh`, then the latest comments on #616 and #697. Live records: `~/.local/state/lichen-orch/`.
-- v3 = **d1722ab5** (pushed). The badge runs the #616 layout, back in the cutover state:
-  - stage a8b216b1;
+## Live (2026-12-04 ~14:30, #616 run: badge ON the flash host, owner remote)
+- Start with `orchestration/tools/recover.sh`, then the latest comments on #616. Live records: `~/.local/state/lichen-orch/`.
+- v3 = **07ad3630** (pushed). The badge runs the #616 layout, in the cutover state:
+  - stage **d5b208f8** (`pack.sh --slice` from 07ad3630, #697; the old a8b216b1 is `stage.bin`);
   - the generated table;
   - kernel_a = prod 5c823e73 (GOOD, preferred, seq 1);
   - kernel_b = prod 5c823e73.
@@ -72,10 +72,9 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   - wt-1: the trunk (read-only reference; its `v3/bench/target/release/lichen-bench` is the bench tool).
   - wt-2: perf/689-gfx-bench (perf-689, reviewed).
   - wt-3: free.
-  - wt-4: fix/697-bad-corrupt-binding (impl-697, Opus, running).
+  - wt-4: free.
   - wt-5: free.
 - Next, in order:
-  1. #697: review the fix (impl-697), merge, bench a corrupt-then-rewrite on the badge.
-  2. The v2 restore drill, then a redeploy.
-  3. The gfx-bench runs (#689, wt-2 8b0787b8, reviewed).
+  1. The v2 restore drill, then a redeploy (the stage to redeploy is d5b208f8).
+  2. The gfx-bench runs (#689, wt-2 8b0787b8, reviewed).
 - #696 is deferred.
