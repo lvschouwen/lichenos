@@ -766,6 +766,58 @@ mod tests {
         assert!(t.contains("slot 0 UNKNOWN"), "{t}");
     }
 
+    /// #697 end to end, through the kernel's own BAD decision (`bootstate_write::skipped_bad`): the corrupt slot 0 is
+    /// skipped and marked BAD; the same good image written back boots again, not SAFE; left corrupt, it is skipped again
+    /// and the kernel's mark needs no write; and the rewrite boots also once slot 1 (made GOOD and preferred by the
+    /// fallback boot) fails.
+    #[cfg(feature = "writer")]
+    fn a_good_rewrite_heals_a_corruption_mark(corrupt: &[u8]) {
+        use crate::bootstate_write::{apply, skipped_bad, Change};
+        let a = kernel(1);
+        let b = kernel(2);
+        let r = rec(0, [(State::Good, sha8_of(&a)), (State::Good, sha8_of(&b))], 0);
+        let c = run(&mut v3(corrupt, &b, Some(r)), 0).0.unwrap();
+        assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (1, 0, Reason::Sha as u8));
+        assert_eq!(c.info.skipped_sha8, sha8_of(corrupt), "bound to the claim");
+        let marked = apply(Some(&r), skipped_bad(&c.info).unwrap()).unwrap();
+        assert_eq!((marked.slots[0].state, marked.slots[0].bad_reason), (State::Bad, Reason::Sha));
+        // the same good image written back: slot 0 boots, UNKNOWN, not SAFE
+        let (c, t) = run(&mut v3(&a, &b, Some(marked)), 0);
+        let c = c.unwrap();
+        assert_eq!((c.info.slot, c.info.flags), (0, bootinfo::FLAG_UNKNOWN), "{t}");
+        assert!(t.contains("slot 0 UNKNOWN"), "{t}");
+        // not rewritten, still corrupt: skipped again, and the kernel's mark is already there (no flash write)
+        let c = run(&mut v3(corrupt, &b, Some(marked)), 0).0.unwrap();
+        assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (1, 0, Reason::Sha as u8));
+        assert_eq!(apply(Some(&marked), skipped_bad(&c.info).unwrap()), None);
+        // the fallback boot made slot 1 GOOD and preferred; when slot 1 fails later, the healed slot 0 still boots
+        let confirmed = apply(Some(&marked), Change::Good { slot: 1, sha8: sha8_of(&b) }).unwrap();
+        let mut b_bad = b.clone();
+        b_bad[40] ^= 1;
+        let c = run(&mut v3(&a, &b_bad, Some(confirmed)), 0).0.unwrap();
+        assert_eq!((c.info.slot, c.info.flags & bootinfo::FLAG_SAFE), (0, 0));
+    }
+
+    #[cfg(feature = "writer")]
+    #[test]
+    fn a_body_corrupt_slot_rewritten_with_the_same_image_boots_again() {
+        let mut bad = kernel(1);
+        bad[40] ^= 0x10; // a byte of segment 0's data: the claim (the appended digest) is unchanged
+        assert_eq!(sha8_of(&bad), sha8_of(&kernel(1)));
+        a_good_rewrite_heals_a_corruption_mark(&bad);
+    }
+
+    #[cfg(feature = "writer")]
+    #[test]
+    fn a_digest_tail_corrupt_slot_rewritten_with_the_same_image_boots_again() {
+        // the #616 hardware case: one byte of the appended SHA-256 past its first 8, the body intact
+        let mut bad = kernel(1);
+        let n = bad.len();
+        bad[n - 5] ^= 0x01;
+        assert_eq!(sha8_of(&bad), sha8_of(&kernel(1)));
+        a_good_rewrite_heals_a_corruption_mark(&bad);
+    }
+
     #[test]
     fn only_bad_slots_boot_safe_and_nothing_verifying_is_no_boot() {
         let a = kernel(1);

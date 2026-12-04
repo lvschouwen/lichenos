@@ -5,6 +5,8 @@
 //! - `on_boot`, right after BootInfo is validated and before PSRAM, the C6 or any app: burns this trial's attempt bit,
 //!   then marks the slot the stage skipped BAD when `Reason::marks_bad` says so (never on FLASH or UNCONFIRMED),
 //!   bound to that image's claimed sha8, the attempts carried over (the new seq also resets the LP_STORE backstop).
+//!   The stage reads a corruption mark (SHA, HEADER, SEGMENT, ERASED) as UNKNOWN and verifies the slot again (#697):
+//!   a good rewrite of the same image boots, a still corrupt one is skipped again and its mark needs no new write.
 //! - `confirm_good`, for prod once services have been stable for 10 s (`health`): the booted slot GOOD and preferred,
 //!   then the LP_STORE13 backstop cleared, UNKNOWN and a foreign layout included (review-615b C3: otherwise 3 warm
 //!   resets make the stage pass the slot over). A SAFE boot, a crash-loop boot (FLAG_CRASH, #681) and a degraded boot

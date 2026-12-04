@@ -3,7 +3,11 @@
 //! oracle.
 //!
 //! Effective state: no record, or a slot whose claimed sha256[0..8] differs from its record's binding, is UNKNOWN:
-//! bootable, no trial (an esptool dev write needs no bootstate work). Otherwise the recorded state counts.
+//! bootable, no trial (an esptool dev write needs no bootstate work). A BAD mark for corruption (SHA, HEADER, SEGMENT,
+//! ERASED) is UNKNOWN too (#697): it describes bytes that failed verification, and every candidate is verified
+//! anyway, so a slot that is still corrupt is skipped again while a rewrite of the same image boots. Its binding
+//! cannot tell the two apart: a body flip keeps the claim, and a flip in the appended digest's tail keeps its first 8
+//! bytes. Otherwise the recorded state counts; a runtime BAD (ATTEMPTS) stays BAD.
 //!
 //! Order (p = preferred, o = the other slot; "looping" = jumped to `MAX_ATTEMPTS` times without a confirmed boot, see
 //! `Backstop`):
@@ -57,6 +61,7 @@ pub fn effective(rec: Option<&Record>, slot: usize, claimed: Option<[u8; 8]>) ->
         State::Empty => Eff::Empty,
         State::Trial => Eff::Trial,
         State::Good => Eff::Good,
+        State::Bad if s.bad_reason.marks_bad() && s.bad_reason != Reason::Attempts => Eff::Unknown,
         State::Bad => Eff::Bad,
     }
 }
@@ -452,6 +457,23 @@ mod tests {
         assert_eq!(effective(Some(&rec), 0, None), Eff::Bad, "an unreadable header keeps the record");
         assert_eq!(effective(Some(&rec), 1, Some([2; 8])), Eff::Good);
         assert_eq!(effective(None, 1, Some([2; 8])), Eff::Unknown);
+    }
+
+    /// #697: a corruption mark is UNKNOWN whatever its binding (verification decides); a runtime BAD keeps its state.
+    #[test]
+    fn a_corruption_mark_is_unknown_and_a_runtime_bad_stays() {
+        use Reason::*;
+        for (reason, eff) in
+            [(Sha, Eff::Unknown), (Header, Eff::Unknown), (Segment, Eff::Unknown), (Erased, Eff::Unknown)]
+                .into_iter()
+                .chain([(Attempts, Eff::Bad), (None, Eff::Bad)])
+        {
+            let s = SlotRecord { state: State::Bad, bad_reason: reason, sha8: [1; 8] };
+            let rec = Record { seq: 3, preferred: 0, slots: [s; 2], attempts: 0 };
+            for claim in [Some([1; 8]), Option::None] {
+                assert_eq!(effective(Some(&rec), 0, claim), eff, "{reason:?} claim {claim:?}");
+            }
+        }
     }
 
     #[test]
