@@ -126,7 +126,7 @@ const ROM_SOFTWARE_RESET: usize = 0x4FC0_0094;
 /// armed watchdog still does.
 pub fn system_reset() -> ! {
     // SAFETY: the reset follows, so stopping the other core costs nothing; IDF does the same first (#692).
-    unsafe { crate::core1::quiesce_for_reset() };
+    unsafe { crate::core1::prepare_system_reset() };
     // SAFETY: a fixed ROM entry point of this chip that does not return.
     unsafe {
         let f: extern "C" fn() -> ! = core::mem::transmute(ROM_SOFTWARE_RESET);
