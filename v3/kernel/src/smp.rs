@@ -286,9 +286,32 @@ static C1_FOUND: crate::global::Global<Option<hw::core1::Found>> = crate::global
 /// Core 0's first act (#692): put core 1 back to its power-on state, whatever the reset before this boot left (a
 /// software system reset keeps the ROM's boot word, so a core 1 out of reset would run the previous boot's code).
 pub fn reclaim_core1() {
-    let found = hw::core1::reclaim();
-    // SAFETY: core 0 at its first instruction of kmain; no reference to C1_FOUND exists yet.
-    unsafe { *C1_FOUND.get() = Some(found) };
+    if core1_started() {
+        return;
+    }
+    // SAFETY: core 0 at the top of kmain, core 1 not started in this boot (checked above); no reference to C1_FOUND
+    // exists yet.
+    unsafe {
+        let found = hw::core1::reclaim();
+        *C1_FOUND.get() = Some(found);
+    }
+}
+
+/// Core 1's start registers and the ROM boot word as they are now, for the `no UP` failure line (#692).
+pub struct NowLine;
+impl core::fmt::Display for NowLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let r = hw::core1::regs();
+        write!(
+            f,
+            "clk_ctrl0={:#010x} rst_en0={:#010x} pmu_sw_stall={:#010x} corestalled_st={:#010x} boot_addr={:#010x}",
+            r.clk_ctrl0,
+            r.rst_en0,
+            r.pmu_sw_stall,
+            r.corestalled_st,
+            hw::core1::boot_addr()
+        )
+    }
 }
 
 /// The boot-log line for what `reclaim_core1` found.

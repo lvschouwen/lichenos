@@ -84,7 +84,12 @@ pub fn run(t: &mut Tally) -> Option<Link> {
     );
     let Some(up) = up.filter(|m| m.op == smp::OP_UP) else {
         let op = up.map_or(0, |m| m.op);
-        record(t, "core1.up", Some(false), format_args!("no UP from core 1 within 2 s (got op {op:#x})"));
+        record(
+            t,
+            "core1.up",
+            Some(false),
+            format_args!("no UP from core 1 within 2 s (got op {op:#x}); now {}", smp::NowLine),
+        );
         return None;
     };
     let [hart, mtvec, c0, c1, c2, c3] = up.a;

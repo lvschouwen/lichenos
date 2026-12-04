@@ -105,28 +105,28 @@ pub struct Found {
 /// Return core 1 to its power-on state from any prior state (#692): the ROM's boot word cleared, so a core 1 that
 /// restarts waits in the ROM instead of jumping to a stale entry; and, if core 1 is out of reset, IDF's reset of it
 /// (`esp_cpu_reset(1)`, the LP_CLKRST pulse that is safe while it runs), then held in reset (RST_EN0 bit 8) as the
-/// ROM leaves it. Idempotent; after a power-on it only rewrites the zero boot word. Call it on core 0 before anything
-/// relies on core 1 being idle, and before `start`.
-pub fn reclaim() -> Found {
-    // SAFETY: LP_SYSTEM's boot word, LP_CLKRST's reset control and cause, and the HP clock/reset registers of the
-    // whole chip (not core 1's own windows, which are never touched). Clearing the word only makes a restarting core 1
-    // wait in the ROM; resetting core 1 is what IDF does before every restart. Core 1 runs nothing of this boot yet.
-    unsafe {
-        let found = Found {
-            regs: regs(),
-            boot_addr: read32(BOOT_ADDR_HP_CORE1),
-            reset_cause: read32(HPCPU_RESET_CAUSE),
-            reset: false,
-        };
-        write32(BOOT_ADDR_HP_CORE1, 0);
-        if !must_reclaim(found.regs.rst_en0) {
-            return found;
-        }
-        let v = read32(HPCPU_RESET_CTRL0);
-        write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
-        write32(RST_EN0, rst_en0_held(read32(RST_EN0)));
-        Found { reset: true, ..found }
+/// ROM leaves it. Idempotent; after a power-on it only rewrites the zero boot word.
+///
+/// # Safety
+/// Core 0 only, and core 1 not started in this boot (`start` not yet called): this resets whatever core 1 runs.
+pub unsafe fn reclaim() -> Found {
+    // LP_SYSTEM's boot word, LP_CLKRST's reset control and cause, and the HP clock/reset registers of the whole chip
+    // (not core 1's own windows, which are never touched). Clearing the word only makes a restarting core 1 wait in
+    // the ROM; resetting core 1 is what IDF does before every restart.
+    let found = Found {
+        regs: regs(),
+        boot_addr: read32(BOOT_ADDR_HP_CORE1),
+        reset_cause: read32(HPCPU_RESET_CAUSE),
+        reset: false,
+    };
+    write32(BOOT_ADDR_HP_CORE1, 0);
+    if !must_reclaim(found.regs.rst_en0) {
+        return found;
     }
+    let v = read32(HPCPU_RESET_CTRL0);
+    write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
+    write32(RST_EN0, rst_en0_held(read32(RST_EN0)));
+    Found { reset: true, ..found }
 }
 
 /// Unstall, clock on, out of reset, then hand `entry` to the ROM. Returns the stall-bit polls it took, or None if
@@ -137,6 +137,7 @@ pub fn reclaim() -> Found {
 /// must still be in its ROM state (call this once per boot). It calls `reclaim` first, so a software system reset's
 /// leftovers (#692) are cleared even when nothing else did.
 pub unsafe fn start(entry: usize, poll_limit: u32) -> Option<u32> {
+    // SAFETY: the caller's contract (core 1 still in its ROM state, not started this boot) is reclaim's.
     reclaim();
     // esp_cpu_unstall(1): stall code 0xFF, then wait for the stalled bit to drop.
     let v = read32(PMU_SW_STALL);
@@ -180,9 +181,10 @@ pub unsafe fn stall(poll_limit: u32) -> bool {
 }
 
 /// IDF `esp_restart_noos`'s core 1 half, for core 0 just before a software system reset (#692): the ROM's boot word
-/// cleared (`ets_set_appcpu_boot_addr(0)`), core 1 reset (`esp_cpu_reset(1)`) and stalled (`esp_cpu_stall(1)`). The
-/// next boot then finds core 1 waiting in the ROM, stalled, with no entry to jump to, even if the reset leaves it
-/// running; `reclaim` handles the resets that skip this (the RWDT's).
+/// cleared (`ets_set_appcpu_boot_addr(0)`) and core 1 reset (`esp_cpu_reset(1)`), so the next boot finds it waiting
+/// in the ROM with no entry to jump to, even if the reset leaves it running; `reclaim` handles the resets that skip
+/// this (the RWDT's). IDF also stalls core 1 (code 0x86); that is left out on purpose: the PMU keeps the code across
+/// the reset, and `start` polls the stalled bit after unstalling (IDF does not), a combination with no bench data.
 ///
 /// # Safety
 /// Core 0 only, with nothing to come back to: whatever core 1 was doing stops.
@@ -190,8 +192,12 @@ pub unsafe fn quiesce_for_reset() {
     write32(BOOT_ADDR_HP_CORE1, 0);
     let v = read32(HPCPU_RESET_CTRL0);
     write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
-    let v = read32(PMU_SW_STALL);
-    write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
+}
+
+/// The ROM's app-CPU boot word as it is now, for a failure line.
+pub fn boot_addr() -> u32 {
+    // SAFETY: an LP_SYSTEM register, a read without side effects.
+    unsafe { read32(BOOT_ADDR_HP_CORE1) }
 }
 
 // The cross-core doorbell (#659 phase 2e): IDF's crosscore interrupt. HP_SYSTEM_CPU_INT_FROM_CPU_n drives interrupt

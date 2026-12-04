@@ -138,6 +138,9 @@ fn start_core1() -> Link {
     let Some((mut l, _)) = smp::start() else { stop("core 1 stayed stalled", 5) };
     match l.recv(after_ms(UP_MS)) {
         Some(m) if m.op == smp::OP_UP && m.a[0] == 1 => l,
-        _ => stop("no UP from core 1", 5),
+        _ => {
+            kprintln!("kernel: core 1 now: {}", smp::NowLine);
+            stop("no UP from core 1", 5)
+        }
     }
 }
