@@ -69,10 +69,7 @@ pub fn run(t: &mut Tally) -> Option<Link> {
     kprintln!("core1: at boot {}", smp::FoundLine);
     kprintln!("core1: before {}", RegsLine(before));
     begin("core1.up");
-    let Some((mut l, polls)) = smp::start() else {
-        record(t, "core1.start", Some(false), format_args!("core 1 stayed stalled"));
-        return None;
-    };
+    let (mut l, started) = smp::start();
     // Silent until UP: core 1 owns the console meanwhile.
     let up = l.recv(after_ms(2000));
     let after = hw::core1::regs();
@@ -80,7 +77,7 @@ pub fn run(t: &mut Tally) -> Option<Link> {
         t,
         "core1.start",
         Some(hw::core1::running()),
-        format_args!("unstalled after {polls} polls, clock on, out of reset; after {}", RegsLine(after)),
+        format_args!("{}; clock on, out of reset; after {}", smp::StartedLine(started), RegsLine(after)),
     );
     let Some(up) = up.filter(|m| m.op == smp::OP_UP) else {
         let op = up.map_or(0, |m| m.op);

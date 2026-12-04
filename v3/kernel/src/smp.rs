@@ -350,15 +350,15 @@ pub fn core1_started() -> bool {
 }
 
 /// Start core 1 at `_start1`. Core 0 must print nothing until `Link::recv` returns UP (see the console rule).
-/// Returns the link and the stall polls, or None if core 1 stayed stalled.
-pub fn start() -> Option<(Link, u32)> {
+/// Returns the link and what the start saw (#692: a stall bit still set is reported, never fatal).
+pub fn start() -> (Link, hw::core1::Started) {
     // Before core 1 runs: its UP rings this doorbell, which the probe would take for a line something else drives.
     probe_doorbell(0);
     C1_STARTED.store(true, core::sync::atomic::Ordering::Relaxed);
     // Everything core 0 wrote so far (bss, the console ring) is ordered before core 1 can run.
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: _start1 sets up its own stacks and mtvec (boot_esp32p4.S); this is the only call (bringup runs once).
-    let polls = unsafe { hw::core1::start(_start1 as *const () as usize, 1_000_000) }?;
+    let started = unsafe { hw::core1::start(_start1 as *const () as usize, 1_000_000) };
     // SAFETY: core 0 is the only producer of TO_C1 and the only consumer of TO_C0; Link is created once.
     // SAFETY: as above, for the control queues.
     let (ctl_tx, ctl_rx) = unsafe { (CTL_C1.producer(), CTL_C0.consumer()) };
@@ -377,7 +377,25 @@ pub fn start() -> Option<(Link, u32)> {
     // core 0 (mtrap's wait windows), where the line would be a stray: there only `bringup_ipi` turns it on, for its span.
     #[cfg(not(feature = "check"))]
     l.sleep_on_bell(true);
-    Some((l, polls))
+    (l, started)
+}
+
+/// The boot-log line for what `start` did and saw (#692).
+pub struct StartedLine(pub hw::core1::Started);
+impl core::fmt::Display for StartedLine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let s = self.0;
+        write!(
+            f,
+            "stall code found {:#04x}, unstall {} clock_on {} release {}, {} stall-bit polls, still stalled {:#010x}",
+            (s.stall_found >> 16) & 0xFF,
+            s.plan.unstall,
+            s.plan.clock_on,
+            s.plan.release,
+            s.polls,
+            s.still_stalled
+        )
+    }
 }
 
 impl Link {

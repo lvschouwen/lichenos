@@ -135,8 +135,11 @@ fn clock() -> Option<u32> {
 fn start_core1() -> Link {
     kprintln!("kernel: core 1 at boot: {}", smp::FoundLine);
     platform::flush();
-    let Some((mut l, _)) = smp::start() else { stop("core 1 stayed stalled", 5) };
-    match l.recv(after_ms(UP_MS)) {
+    let (mut l, started) = smp::start();
+    let up = l.recv(after_ms(UP_MS));
+    // After UP (or its deadline) the console is core 0's again.
+    kprintln!("kernel: core 1 start: {}", smp::StartedLine(started));
+    match up {
         Some(m) if m.op == smp::OP_UP && m.a[0] == 1 => l,
         _ => {
             kprintln!("kernel: core 1 now: {}", smp::NowLine);

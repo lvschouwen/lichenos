@@ -67,16 +67,36 @@ pub fn running() -> bool {
     r.clk_ctrl0 & CORE1_CPU_CLK_EN != 0 && r.rst_en0 & RST_EN_CORE1 == 0
 }
 
-/// The start steps a found register state needs (pure, host-tested): `clock_on` and `release` as IDF's
-/// `cpu_utility_ll_enable_clock_and_reset_app_cpu` (only the writes that change something).
+/// The start steps a found register state needs (pure, host-tested), in IDF's `start_other_core` order: `unstall`
+/// (`esp_cpu_unstall(1)`, a stall code other than 0xFF found: 0x86 is what a reset issued from core 0 leaves, #692),
+/// then `clock_on` and `release` as `cpu_utility_ll_enable_clock_and_reset_app_cpu` (only the writes that change
+/// something). There is no abort step: the stalled-status bit is only observed, never waited on to the end of the start
+/// (IDF does not read it at all), so no found state ends the start early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartPlan {
+    pub unstall: bool,
     pub clock_on: bool,
     pub release: bool,
 }
 
-pub const fn start_plan(clk_ctrl0: u32, rst_en0: u32) -> StartPlan {
-    StartPlan { clock_on: clk_ctrl0 & CORE1_CPU_CLK_EN == 0, release: rst_en0 & RST_EN_CORE1 != 0 }
+pub const fn start_plan(clk_ctrl0: u32, rst_en0: u32, pmu_sw_stall: u32) -> StartPlan {
+    StartPlan {
+        unstall: pmu_sw_stall & STALL_CODE_MASK != STALL_CODE_RUN,
+        clock_on: clk_ctrl0 & CORE1_CPU_CLK_EN == 0,
+        release: rst_en0 & RST_EN_CORE1 != 0,
+    }
+}
+
+/// What `start` did and saw, for the boot log.
+#[derive(Clone, Copy, Debug)]
+pub struct Started {
+    pub plan: StartPlan,
+    /// PMU_CPU_SW_STALL as found.
+    pub stall_found: u32,
+    /// Polls of the stalled-status bit after the unstall (bounded by `poll_limit`).
+    pub polls: u32,
+    /// The stalled-status word if its core 1 bit was still set when the bounded poll ended (else 0). Logged, not fatal.
+    pub still_stalled: u32,
 }
 
 /// Whether `reclaim` must reset core 1 (pure, host-tested): it is out of reset, so it may be running whatever the
@@ -132,28 +152,28 @@ pub unsafe fn reclaim() -> Found {
     Found { reset: true, ..found }
 }
 
-/// Unstall, clock on, out of reset, then hand `entry` to the ROM. Returns the stall-bit polls it took, or None if
-/// core 1 stayed stalled (then nothing else was done). `poll_limit` bounds that wait.
+/// Unstall, clock on, out of reset, then hand `entry` to the ROM, in IDF's `start_other_core` order. The stalled-status
+/// bit is polled at most `poll_limit` times after the unstall and only reported (`Started::still_stalled`): the bit
+/// can stay set while core 1 is held in reset, and IDF never reads it, so the start always goes on (#692).
 ///
 /// # Safety
 /// `entry` must be code that is safe to run on hart 1 in M-mode with no stack (it sets up its own), and core 1
 /// must still be in its ROM state (call this once per boot). It calls `reclaim` first, so a software system reset's
 /// leftovers (#692) are cleared even when nothing else did.
-pub unsafe fn start(entry: usize, poll_limit: u32) -> Option<u32> {
-    // SAFETY: the caller's contract (core 1 still in its ROM state, not started this boot) is reclaim's.
+pub unsafe fn start(entry: usize, poll_limit: u32) -> Started {
+    // The caller's contract (core 1 still in its ROM state, not started this boot) is reclaim's.
     reclaim();
-    // esp_cpu_unstall(1): stall code 0xFF, then wait for the stalled bit to drop.
-    let v = read32(PMU_SW_STALL);
-    write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_RUN);
+    let stall_found = read32(PMU_SW_STALL);
+    let plan = start_plan(read32(CLK_CTRL0), read32(RST_EN0), stall_found);
+    // esp_cpu_unstall(1): stall code 0xFF (written always: it is idempotent).
+    write32(PMU_SW_STALL, (read32(PMU_SW_STALL) & !STALL_CODE_MASK) | STALL_CODE_RUN);
     let mut polls = 0;
-    while read32(CORESTALLED_ST) & 2 != 0 {
+    while read32(CORESTALLED_ST) & 2 != 0 && polls < poll_limit {
         polls += 1;
-        if polls >= poll_limit {
-            return None;
-        }
     }
+    let st = read32(CORESTALLED_ST);
+    let still_stalled = if st & 2 != 0 { st } else { 0 };
     // cpu_utility_ll_enable_clock_and_reset_app_cpu(): clock on, then out of reset.
-    let plan = start_plan(read32(CLK_CTRL0), read32(RST_EN0));
     if plan.clock_on {
         write32(CLK_CTRL0, read32(CLK_CTRL0) | CORE1_CPU_CLK_EN);
     }
@@ -163,7 +183,7 @@ pub unsafe fn start(entry: usize, poll_limit: u32) -> Option<u32> {
     // SAFETY (caller + ROM ABI): the documented ROM entry point at its esp32p4.rom.ld address, a C function of one u32.
     let set_boot: extern "C" fn(u32) = core::mem::transmute(ETS_SET_APPCPU_BOOT_ADDR);
     set_boot(entry as u32);
-    Some(polls)
+    Started { plan, stall_found, polls, still_stalled }
 }
 
 /// PMU stall code for HP core 1 that stops it (IDF `esp_cpu_stall`, `pmu_ll_hp_set_sw_stall_code` 0x86).
@@ -316,11 +336,25 @@ mod tests {
     // The power-on capture (#612): clk_ctrl0=0xe6df97af rst_en0=0x00000100, and after the start 0xe6df97bf / 0.
     const PO_CLK: u32 = 0xE6DF_97AF;
     const PO_RST: u32 = 0x0000_0100;
+    const PO_STALL: u32 = 0;
+
+    #[test]
+    fn a_reset_from_core_0_leaves_stall_code_0x86_and_the_start_still_runs_in_full() {
+        // quiesce_for_reset on core 0 stalls core 1 (0x86 in [23:16]); the PMU keeps it, and the HP side may hold
+        // core 1 in reset or not. Either way: unstall, clock on if off, release if held. No step aborts.
+        let stall = 0x0086_0000;
+        assert_eq!(start_plan(PO_CLK, PO_RST, stall), StartPlan { unstall: true, clock_on: true, release: true });
+        assert_eq!(
+            start_plan(PO_CLK | CORE1_CPU_CLK_EN, rst_en0_held(0), stall | 0xFF00_0000),
+            StartPlan { unstall: true, clock_on: false, release: true },
+            "core 0's own stall code (bits 31:24) does not count"
+        );
+    }
 
     #[test]
     fn power_on_state_needs_no_reclaim_and_a_full_start() {
         assert!(!must_reclaim(PO_RST));
-        assert_eq!(start_plan(PO_CLK, PO_RST), StartPlan { clock_on: true, release: true });
+        assert_eq!(start_plan(PO_CLK, PO_RST, PO_STALL), StartPlan { unstall: true, clock_on: true, release: true });
     }
 
     #[test]
@@ -332,13 +366,13 @@ mod tests {
         assert_eq!(held, PO_RST);
         assert!(!must_reclaim(held), "reclaim is idempotent");
         // Clock already on: only the release remains, the same final writes as from power-on.
-        assert_eq!(start_plan(clk, held), StartPlan { clock_on: false, release: true });
+        assert_eq!(start_plan(clk, held, 0x00FF_0000), StartPlan { unstall: false, clock_on: false, release: true });
     }
 
     #[test]
     fn out_of_reset_with_the_clock_off_is_reclaimed_too() {
         assert!(must_reclaim(0));
-        assert_eq!(start_plan(PO_CLK, rst_en0_held(0)), StartPlan { clock_on: true, release: true });
+        assert_eq!(start_plan(PO_CLK, rst_en0_held(0), 0), StartPlan { unstall: true, clock_on: true, release: true });
     }
 
     #[test]
