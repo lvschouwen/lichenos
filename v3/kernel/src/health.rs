@@ -33,6 +33,9 @@ static FACTS: Global<BootFacts> = Global::new(BootFacts { stage: false, trial: f
 /// The first crash of this boot is recorded; later ones (core 0 stopping after core 1) keep it. A fast path only: the
 /// authority is the store's this-boot mark (`kc::on_crash`), which held where this flag did not (#693).
 static RECORDED: AtomicBool = AtomicBool::new(false);
+/// `arm` could not clear the previous crash's this-boot mark (the write did not read back): reported by `ready`, as
+/// `arm` runs before the console is up (review-693 L1).
+static MARK_KEPT: AtomicBool = AtomicBool::new(false);
 /// Set once the recording hart has finished with the store (written or not): `reset_or_halt` must read the count it
 /// left, not the one before (review-659-2d L4).
 static STORED: AtomicBool = AtomicBool::new(false);
@@ -114,8 +117,13 @@ pub fn arm(facts: BootFacts) {
     unsafe { *FACTS.get() = facts };
     // The previous boot's crash is counted: clear its this-boot mark so this boot's own first crash counts (#693).
     // Before ARMED, so no crash of this boot can be recorded against the old mark.
+    // Two words, STORE14 first (`crash_store_write`): a reset between them leaves the marked epc word under the old
+    // word 0, whose check then fails (only bit 0 changed), read as no record (count 0) by the kernel and the stage,
+    // so the crash-loop count restarts at 1 (review-693 L2).
+    // Accepted: the window is two register writes once per boot after a crash, and a lost count costs at most one
+    // more round of crashes before SAFE; keeping the mark out of the check would need a stage rebuild.
     if let Some(w) = kc::at_arm(hw::rwdt::crash_store_read()) {
-        hw::rwdt::crash_store_write(w);
+        MARK_KEPT.store(!hw::rwdt::crash_store_write(w), Ordering::Relaxed);
     }
     ARMED.store(true, Ordering::Release);
 }
@@ -160,6 +168,9 @@ pub fn ready() {
     match last {
         Some(r) => kprintln!("kernel: last crash: {}", Line(&r, None)),
         None => kprintln!("kernel: no crash record"),
+    }
+    if MARK_KEPT.load(Ordering::Relaxed) {
+        kprintln!("kernel: crash store: this-boot mark not cleared (write failed): this boot's crash will not count");
     }
     if armed && facts().counts_rwdt_reset() {
         count_rwdt_reset(last);

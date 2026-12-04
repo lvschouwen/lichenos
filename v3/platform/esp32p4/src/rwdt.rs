@@ -105,7 +105,10 @@ pub fn crash_store_read() -> [u32; 2] {
     unsafe { [read32(LP_STORE12), read32(LP_STORE14)] }
 }
 
-/// Write the crash store; true when both words read back.
+/// Write the crash store; true when both words read back. STORE14 (the epc word) first, then STORE12 (tag, count,
+/// check): a reset between the two leaves the new epc word under the old word 0. Its 4-bit check then almost always
+/// fails, read as no record (count 0) by the kernel and the stage; otherwise it reads as the old count. Accepted
+/// (review-693 L2): two register writes wide, and the cost is a crash-loop count that restarts or misses one.
 pub fn crash_store_write(w: [u32; 2]) -> bool {
     // SAFETY: LP_SYSTEM general-purpose store registers nothing else in the kernel, the stage or the ROM uses.
     unsafe {
