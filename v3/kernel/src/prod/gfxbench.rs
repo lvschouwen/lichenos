@@ -55,25 +55,31 @@ const TESTS: [(Test, &str); 5] = [
 enum Phase {
     Start,
     Wait(u64),
-    Idle { t0: u64, idle0: u64 },
+    Idle {
+        t0: u64,
+        idle0: u64,
+    },
     Load,
-    Run { t: usize, i: usize },
+    Run {
+        t: usize,
+        i: usize,
+    },
     Crc,
-    Stress,
+    /// PSRAM stress passes left (one per serve round).
+    Stress(u32),
     Crc2,
     Done,
 }
 
 struct State {
     phase: Phase,
-    scratch: Option<usize>,
     draw: [u32; N],
     total: [u32; N],
     crc_ok: bool,
     underruns0: u32,
 }
 static STATE: Global<State> =
-    Global::new(State { phase: Phase::Start, scratch: None, draw: [0; N], total: [0; N], crc_ok: true, underruns0: 0 });
+    Global::new(State { phase: Phase::Start, draw: [0; N], total: [0; N], crc_ok: true, underruns0: 0 });
 /// Core 0's time in `wfi` since boot, in us (serve loop, `idle_us`).
 static IDLE: Global<u64> = Global::new(0);
 
@@ -95,17 +101,20 @@ fn idle_total() -> u64 {
 }
 
 /// The 8 MB scratch block's cached address, allocated once (palloc zeroes it).
+/// Its own static, not `State`: `poll` holds `&mut State` while it calls `bw`.
 fn scratch() -> Option<usize> {
-    let s = state();
-    if s.scratch.is_none() && crate::psram::is_up() {
+    // SAFETY: as `state`; the only reference to SCRATCH, dropped on return.
+    let s = unsafe { SCRATCH.get() };
+    if s.is_none() && crate::psram::is_up() {
         let got = crate::psram::set_quota(OWNER, 2 * SEQ).and_then(|_| crate::psram::alloc(OWNER, Kind::Data, 2 * SEQ));
         match got {
-            Ok((_, b)) => s.scratch = Some(CACHED_BASE + b.off),
+            Ok((_, b)) => *s = Some(CACHED_BASE + b.off),
             Err(e) => kprintln!("gfx-bench: no scratch block ({e:?})"),
         }
     }
-    s.scratch
+    *s
 }
+static SCRATCH: Global<Option<usize>> = Global::new(None);
 
 #[inline(never)]
 fn read_words(base: usize, words: usize) -> u32 {
@@ -153,9 +162,10 @@ fn copy_words(dst: usize, src: usize, words: usize) {
     }
 }
 
-fn wb_inv(a: usize, len: usize) {
+/// False when the controller timed out (that latches the shared sync broken for palloc too: reported, never hidden).
+fn wb_inv(a: usize, len: usize) -> bool {
     // SAFETY: core 0 outside a trap (the sync registers' one caller); the range is the bench's own block.
-    let _ = unsafe { map::cache_writeback_invalidate(a, len) };
+    unsafe { map::cache_writeback_invalidate(a, len) == 0 }
 }
 
 /// #648's sequence (`probe-perf` `psram_seq`): cold read, write timed with its write-back, copy timed with its
@@ -164,27 +174,33 @@ fn wb_inv(a: usize, len: usize) {
 pub fn bw(metric: Option<&str>) {
     let Some(a) = scratch() else { return };
     let b = a + SEQ;
-    wb_inv(a, 2 * SEQ);
+    let mut ok = wb_inv(a, 2 * SEQ);
     let now = crate::timebase::now_us;
     let t0 = now();
     let s = read_words(a, SEQ / 4);
     let t1 = now();
     write_words(b, SEQ / 4, s);
     let t2 = now();
-    wb_inv(b, SEQ);
+    ok &= wb_inv(b, SEQ);
     let t3 = now();
     copy_words(b, a, SEQ / 4);
-    wb_inv(b, SEQ);
+    ok &= wb_inv(b, SEQ);
     let t4 = now();
+    if !ok {
+        kcheck!("gfx.bw", Fail, "a cache write-back timed out: no rate");
+        return;
+    }
     let Some(m) = metric else { return };
     let r = |us| Us100(mb_s_x100(SEQ as u64, us));
     kprintln!(
-        "PERF {m} copy_mb_s={} read_mb_s={} write_mb_s={} store_mb_s={} l2_line_b={}",
+        "PERF {m} copy_mb_s={} read_mb_s={} write_mb_s={} store_mb_s={} l2_line_b={} scan={} apps={}",
         r(t4 - t3),
         r(t1 - t0),
         r(t3 - t1),
         r(t2 - t1),
-        l2().1
+        l2().1,
+        super::display::underruns().is_some() as u8,
+        crate::reaper::running()
     );
 }
 
@@ -222,6 +238,15 @@ pub fn l2_setup() {
         hw::cache::l2_cachesize_reg(),
         hw::cache::l2_blocksize_reg()
     );
+}
+
+/// Boot, right after `display::up`: the bandwidth with scan-out behind it, only if the display came up.
+pub fn bw_scan() {
+    if super::display::underruns().is_none() {
+        kprintln!("gfx-bench: display off, no psram.bw_scan");
+        return;
+    }
+    bw(Some("psram.bw_scan"));
 }
 
 /// From the serve loop in place of the status screen: true while the bench runs (the screen waits).
@@ -277,13 +302,11 @@ pub(super) fn poll() -> bool {
                 lichen_gfx::BENCH_CRC,
                 if first { ", after the render tests" } else { ", after a PSRAM stress under scan-out and apps" }
             );
-            s.phase = if first { Phase::Stress } else { finish(s) };
+            s.phase = if first { Phase::Stress(3) } else { finish(s) };
         }
-        Phase::Stress => {
-            for _ in 0..3 {
-                bw(None);
-            }
-            s.phase = Phase::Crc2;
+        Phase::Stress(n) => {
+            bw(None);
+            s.phase = if n > 1 { Phase::Stress(n - 1) } else { Phase::Crc2 };
         }
     }
     true
