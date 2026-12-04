@@ -58,23 +58,15 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-04 ~14:30, #616 run: badge ON the flash host, owner remote)
+## Live (2026-12-04 ~17:45, #616 run: badge ON the flash host, owner away)
 - Start with `orchestration/tools/recover.sh`, then the latest comments on #616. Live records: `~/.local/state/lichen-orch/`.
-- v3 = **07ad3630** (pushed). The badge runs the #616 layout, in the cutover state:
-  - stage **d5b208f8** (`pack.sh --slice` from 07ad3630, #697; the old a8b216b1 is `stage.bin`);
-  - the generated table;
-  - kernel_a = prod 5c823e73 (GOOD, preferred, seq 1);
-  - kernel_b = prod 5c823e73.
-- Manifests and images: `~/badge-backups/cutover-616/` (`restore-prod.manifest` returns to this state).
-- First Light backup: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`. Restore it with `recover --backup --force-data` (proven).
-- `~/badge-logs/bench.lock` is held by main.
-- Slots:
-  - wt-1: the trunk (read-only reference; its `v3/bench/target/release/lichen-bench` is the bench tool).
-  - wt-2: perf/689-gfx-bench (perf-689, reviewed).
-  - wt-3: free.
-  - wt-4: free.
-  - wt-5: free.
+- v3 = **07ad3630** (pushed). The badge runs the #616 layout, redeployed after the v2 drill (`cutover-616/redeploy.manifest`):
+  stage d5b208f8, table 759ea743, prod 5c823e73 in kernel_a and kernel_b, bootstate seq 1 slot 0 GOOD.
+- Manifests and images: `~/badge-backups/cutover-616/`. v2 restore: `recover --backup …20261127-190658.bin --force-data` (proven 12-04).
+  First Light: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`.
+- `~/badge-logs/bench.lock` is held by main (bench commands need `--i-hold-bench`).
+- Slots: wt-1 the trunk (its `v3/bench/target/release/lichen-bench` is the bench tool); wt-2 perf/689-gfx-bench rebased on 07ad3630 (baefc4ec, gate green, not pushed); wt-3..wt-5 free.
 - Next, in order:
-  1. The v2 restore drill, then a redeploy (the stage to redeploy is d5b208f8).
-  2. The gfx-bench runs (#689, wt-2 8b0787b8, reviewed).
-- #696 is deferred.
+  1. #689 gfx-bench load-ram runs (logs in the session scratchpad), post results, merge wt-2.
+  2. #659/#661: G's 100-cycle `loop --lifecycle` on the flashed prod kernel.
+- #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
