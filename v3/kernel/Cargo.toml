@@ -53,6 +53,7 @@ display-bench = ["esp32p4"]
 # underrun count, as PERF lines; at boot, before the apps, core 1 hammers 4 MB of PSRAM while core 0 checks the frame
 # CRC under scan-out (#701 A, `gfx.hammer`). It runs prod's L2, 256 KB / 128 B lines (#701); the l2-64 variant
 # (`gfx-bench-l2-64`) keeps the ROM's 64 B lines for comparison (`psram::l2_line`); otherwise the image is the same.
+# Load-ram only: the boot-time passes can outlast the stage's 10 s handover RWDT on a flashed boot (review-701 L5).
 gfx-bench = ["esp32p4"]
 gfx-bench-l2-64 = ["gfx-bench"]
 

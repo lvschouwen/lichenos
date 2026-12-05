@@ -96,6 +96,10 @@ pub fn up() -> Result<psram::Info, &'static str> {
 
 /// The L2 line this image runs with: prod's 128 B (#701), or the ROM's 64 B in the gfx-bench comparison image.
 const L2_LINE: usize = if cfg!(feature = "gfx-bench-l2-64") { 64 } else { lichen_kcore::l2::LINE };
+/// The row's want, one literal per variant (only the chosen one is in the image): check.sh greps it in each image, so
+/// the 64 B variant is tied to its line, not just to differing bytes (review-701 L7).
+const L2_WANT: &str =
+    if cfg!(feature = "gfx-bench-l2-64") { "want 256 KB / 64 B lines" } else { "want 256 KB / 128 B lines" };
 
 /// #701: the L2 at 256 KB / 8 ways / 128 B lines (`Cache_Set_L2_Cache_Mode(10, 8, 4)`, as v2 and #648 C4), then an
 /// invalidate-all, before PSRAM init; the `l2.line` row reads it back. A failed read-back is an Err: PSRAM stays down
@@ -122,6 +126,11 @@ fn l2_line() -> Result<(), &'static str> {
         // before it grants it). Mode then invalidate-all is IDF's `cache_hal_init_l2_cache` order, and the one the
         // #689 bench ran. The size stays 256 KB (`plan` refuses any other), so the L2MEM carve the stage checked does
         // not move. This holds the same on a flashed stage boot as under load-ram.
+        // Core 1 in check-a/b: the ROM routine reconfigures L2 only; core 1's fetches and mailbox polls stay in L2MEM
+        // through L1. Bench: check-a and check-b at 886093c9 passed l2.line, the core 1 rows after it and END ok.
+        // Keep path (no switch, so no invalidate here): a reset that left the L2 at 128 B gets no invalidate before
+        // init, which needs none (init talks to the chip through the MSPI registers, not the cache); `up` invalidates
+        // all of L2 after init and before the first map, so no line from before the reset survives into the map.
         rc = unsafe {
             map::cache_set_l2_mode(l2::MODE.0, l2::MODE.1, l2::MODE.2);
             map::cache_invalidate_all_l2()
@@ -132,7 +141,7 @@ fn l2_line() -> Result<(), &'static str> {
     crate::kcheck!(
         "l2.line",
         if ok { Pass } else { Fail },
-        "size_reg={:#x} block_reg={:#x} (ROM's {:#x}), want 256 KB / {L2_LINE} B lines",
+        "size_reg={:#x} block_reg={:#x} (ROM's {:#x}), {L2_WANT}",
         now.0,
         now.1,
         rom.1

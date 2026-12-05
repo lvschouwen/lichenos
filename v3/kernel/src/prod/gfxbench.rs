@@ -1,6 +1,10 @@
 //! The graphics bench (#689; feature `gfx-bench`, prod plus this, never release): the #689 metrics measured on the
 //! live display, printed as PERF lines (`v3/perf/targets.toml`) and CHECK rows.
 //!
+//! Load-ram only, never flashed (review-701 L5): before `kernel ready` it adds the bandwidth passes and the hammer's
+//! 6-9 s (`gfxhammer`), which on a stage boot run inside the stage's 10 s handover RWDT and can reset the badge
+//! mid-bench (counted as a crash). Nothing here feeds the watchdog.
+//!
 //! - PSRAM bandwidth (`bw`): #648's loops (4 MB sequential read, write with its write-back, copy) over a kernel-owned
 //!   8 MB data block, at three points: `idle` (before the display: no scan-out, core 1 not started), `scan` (scan-out
 //!   running, core 1 not started) and `apps` (scan-out plus prod's resident apps on core 1, from the serve loop).
@@ -107,7 +111,12 @@ pub(super) fn scratch() -> Option<(usize, usize)> {
         let got = crate::psram::set_quota(OWNER, 3 * SEQ).and_then(|_| Ok((alloc(2 * SEQ)?, alloc(SEQ)?)));
         match got {
             Ok(b) => *s = Some(b),
-            Err(e) => kprintln!("gfx-bench: no scratch block ({e:?})"),
+            Err(e) => {
+                // The 8 MB may have been granted before the 4 MB failed: SCRATCH stays None, so `release_scratch`
+                // would never give it back (review-701 L6).
+                let _ = crate::psram::release_owner(OWNER);
+                kprintln!("gfx-bench: no scratch block ({e:?})");
+            }
         }
     }
     *s

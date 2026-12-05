@@ -18,7 +18,8 @@
 #                                target/lichen/esp32p4/kernel-crash-test-late.bin (+ .elf)
 #   ./build.sh esp32p4 gfx-bench prod plus the #689 graphics bench (bench only, never release), two images:
 #                                kernel-gfx-bench.bin (prod's L2, 128 B lines, #701) and kernel-gfx-bench-l2-64.bin
-#                                (the ROM's 64 B lines, for comparison)
+#                                (the ROM's 64 B lines, for comparison). Load-ram only, never flashed: its boot-time
+#                                hammer can outlast the stage's 10 s handover RWDT (review-701 L5)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"

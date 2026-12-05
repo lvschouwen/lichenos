@@ -230,13 +230,20 @@ for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-ben
 done
 echo "gfx-bench: only in kernel-gfx-bench and kernel-gfx-bench-l2-64"
 
-step "the two gfx-bench images differ (#701, 689-review-trunk L1)"
-# Same build id, so equal bins mean the l2-64 feature no longer reaches psram::l2_line and both images run 128 B.
-if cmp -s target/lichen/esp32p4/kernel-gfx-bench.bin target/lichen/esp32p4/kernel-gfx-bench-l2-64.bin; then
-  echo "kernel-gfx-bench.bin and kernel-gfx-bench-l2-64.bin are identical" >&2
-  exit 1
-fi
-echo "gfx-bench: kernel-gfx-bench.bin and kernel-gfx-bench-l2-64.bin differ"
+step "each image wants its own L2 line (#701, 689-review-trunk L1, review-701 L7)"
+# psram::L2_WANT puts exactly one of the two literals in an image: prod, the check halves and kernel-gfx-bench want
+# 128 B; only kernel-gfx-bench-l2-64 wants 64 B. Differing bytes alone could be feature-hash noise.
+want128='want 256 KB / 128 B lines'
+want64='want 256 KB / 64 B lines'
+for k in kernel kernel-check-a kernel-check-b kernel-gfx-bench kernel-gfx-bench-l2-64; do
+  b=target/lichen/esp32p4/$k.bin
+  if [ $k = kernel-gfx-bench-l2-64 ]; then have=$want64; lack=$want128; else have=$want128; lack=$want64; fi
+  if ! grep -aqF "$have" "$b" || grep -aqF "$lack" "$b"; then
+    echo "$k.bin: L2 line literal wrong (want '$have', never '$lack')" >&2
+    exit 1
+  fi
+done
+echo "L2 line: 128 B in prod, check-a/b and kernel-gfx-bench; 64 B only in kernel-gfx-bench-l2-64"
 
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.

@@ -124,33 +124,36 @@ ratchet = false
 ["psram.bw_idle"]
 # #648's sequential loops (4 MB) in the kernel (gfx-bench), no scan-out, core 1 not started. The same loops as #648 C4
 # (CPU 360, PSRAM 120, 256 KB L2 / 128 B lines, prod since #701: copy 69.6 MB/s), so the target is that run: a lower
-# value means the kernel's path differs from the lab's. #689 median of 3: 69.7 (128 B), 46.8 (64 B, C1's 46.7).
+# value means the kernel's path differs from the lab's. #689 median of 3: 69.7 (128 B), 46.8 (64 B, C1's 46.7). The
+# target is 3 % under C4's 69.6, so run-to-run noise does not report a miss (review-701 L3).
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"
 v2_source = "no v2 MB/s figure in the repo (#648 phase 0)"
-target = 69.6
+target = 67.5
 ratchet = false
 
 ["psram.bw_scan"]
 # As psram.bw_idle with the 720x720 scan-out reading 64.7 MB/s from PSRAM (62.45 Hz) behind it. The #689 median of 3
-# with 128 B lines (prod since #701); 36.4 with 64 B.
+# with 128 B lines (prod since #701) is 54.4, 36.4 with 64 B; the target is 3 % under it, so run-to-run noise does
+# not report a miss (review-701 L3).
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"
 v2_source = "none recorded"
-target = 54.4
+target = 52.8
 ratchet = false
 
 ["psram.bw_apps"]
 # As psram.bw_scan with prod's resident apps on core 1 (from core 0's serve loop). The workers spin on a small,
 # cache-resident canary block: this is not a PSRAM-heavy app load (that is gfx-bench's `gfx.hammer` pass, #701). The
-# #689 median of 3 with 128 B lines (prod since #701); 36.0 with 64 B.
+# #689 median of 3 with 128 B lines (prod since #701) is 53.8, 36.0 with 64 B; the target is 3 % under it (review-701
+# L3).
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"
 v2_source = "none recorded"
-target = 53.8
+target = 52.2
 ratchet = false
 
 ["gfx.video_fps"]
