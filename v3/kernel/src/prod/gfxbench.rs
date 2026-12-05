@@ -222,40 +222,6 @@ pub(super) fn l2() -> (usize, usize) {
     (size, map::line_bytes_from_reg(hw::cache::l2_blocksize_reg()))
 }
 
-/// The L2 line this image wants: 128 B in the `gfx-bench-l2-128` variant (#689 item 3), the ROM's 64 B otherwise.
-const WANT_LINE: usize = if cfg!(feature = "gfx-bench-l2-128") { 128 } else { 64 };
-
-/// Boot, before `psram::up` (whose invalidate-all follows): in the 128 B variant, 256 KB / 8 ways / 128 B lines as
-/// #648 C4 and v2 (`Cache_Set_L2_Cache_Mode(10, 8, 4)`); the size stays the ROM's 256 KB, so only the line changes.
-pub fn l2_setup() {
-    let rom = l2();
-    if cfg!(feature = "gfx-bench-l2-128") && rom.1 != 128 {
-        // SAFETY: core 0 at boot before PSRAM is mapped: nothing is cached through L2 (RAM-only image, no flash
-        // mapping in use); the invalidate-all below drops whatever tags the mode change left.
-        unsafe {
-            map::cache_set_l2_mode(10, 8, 4);
-            map::cache_invalidate_all_l2();
-        }
-    }
-    let now = l2();
-    // A block-size register reading 0 decodes to 64 B in `line_bytes_from_reg` (the sync path's safe fallback); here
-    // it is a failed read-back, never a 64 B line (review-689 L3).
-    let block = hw::cache::l2_blocksize_reg();
-    let ok = block != 0 && now.1 == WANT_LINE && now.0 == 256 << 10;
-    kcheck!(
-        "gfx.l2",
-        if ok { Pass } else { Fail },
-        "L2 {} KB, {} B lines (ROM {} KB / {} B; want 256 KB / {} B) size_reg={:#x} block_reg={:#x}",
-        now.0 >> 10,
-        now.1,
-        rom.0 >> 10,
-        rom.1,
-        WANT_LINE,
-        hw::cache::l2_cachesize_reg(),
-        block
-    );
-}
-
 /// Boot, right after `display::up`: the bandwidth with scan-out behind it, only if the display came up.
 pub fn bw_scan() {
     if super::display::underruns().is_none() {

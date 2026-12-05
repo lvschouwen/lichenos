@@ -27,8 +27,6 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     // Core 0's PMP: discovery and granularity before any view is planned (the apps' views are planned here).
     crate::pmp::report();
     let cpu_mhz = clock();
-    #[cfg(feature = "gfx-bench")]
-    super::gfxbench::l2_setup();
     let psram = match crate::psram::up() {
         Ok(i) => {
             kprintln!("kernel: PSRAM up at 120 MHz, mapped, {} MB", i.size_bytes >> 20);

@@ -4,7 +4,7 @@
 //!    what they did (a load-ram boot is the dev path: no BootInfo, nothing written). GOOD (`bootstate::confirm_good`)
 //!    comes with #659 phase 2, after 10 s of stable services;
 //! 2. memory: core 0's PMA (the kernel's entries over the ROM table);
-//! 3. platform: the mtime rate, the CPU to 360 MHz (#645, #655), PSRAM at 120 MHz;
+//! 3. platform: the mtime rate, the CPU to 360 MHz (#645, #655), the L2 at 128 B lines and PSRAM at 120 MHz (#701);
 //! 4. the scheduler: core 1 starts, core 0 loads the apps into core 1's table and hands it over (OP_PROCS); core 1 runs
 //!    them under its 1 ms tick for good, core 0 serves their forwarded syscalls and sleeps in `wfi` between requests.
 //!

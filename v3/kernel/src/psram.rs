@@ -75,9 +75,11 @@ impl Scrub for CachedZero {
     }
 }
 
-/// Bring PSRAM up at 120 MHz and map it. Returns the init summary, or why it failed.
+/// Bring PSRAM up at 120 MHz and map it, with the L2 at 256 KB / 128 B lines first (`l2_line`). Returns the init
+/// summary, or why it failed.
 pub fn up() -> Result<psram::Info, &'static str> {
     on_core0();
+    l2_line()?;
     // SAFETY: the one caller, core 0 during bring-up; nothing else uses PSRAM, MPLL or the MSPI pins.
     let info =
         unsafe { psram::init(psram::Upto::Tuned, psram::TuneOverride::default(), &mut |a| kprintln!("psram: {a}")) }
@@ -90,6 +92,56 @@ pub fn up() -> Result<psram::Info, &'static str> {
     with(|a| a.configure(EXEC_ARENA, DATA_ARENA)).map_err(|_| "arenas")?;
     UP.store(true, core::sync::atomic::Ordering::Release);
     Ok(info)
+}
+
+/// The L2 line this image runs with: prod's 128 B (#701), or the ROM's 64 B in the gfx-bench comparison image.
+const L2_LINE: usize = if cfg!(feature = "gfx-bench-l2-64") { 64 } else { lichen_kcore::l2::LINE };
+
+/// #701: the L2 at 256 KB / 8 ways / 128 B lines (`Cache_Set_L2_Cache_Mode(10, 8, 4)`, as v2 and #648 C4), then an
+/// invalidate-all, before PSRAM init; the `l2.line` row reads it back. A failed read-back is an Err: PSRAM stays down
+/// (no init, no map), so prod's degraded-boot gate starts no app (`gate::Degraded::Psram`) and the 10 s confirm counts
+/// the boot as SAFE (no GOOD, the backstop cleared: `bootstate_write::confirm_boot`), and the
+/// check kernel's `psram.init` row fails. Never a silent 64 B line, and nothing here resets.
+fn l2_line() -> Result<(), &'static str> {
+    use lichen_kcore::check::Verdict::{Fail, Pass};
+    use lichen_kcore::l2;
+    let rom = (hw::cache::l2_cachesize_reg(), hw::cache::l2_blocksize_reg());
+    let plan = l2::plan(rom.0, rom.1, L2_LINE);
+    let mut rc = 0;
+    if plan == l2::Plan::Switch {
+        // SAFETY: core 0 (checked by `up`), before PSRAM init and before any map this boot. The callers:
+        // - prod boot (`prod::boot`): core 1 not started yet;
+        // - check-a (`bringup_psram`) and check-b (`bringup_life`): core 1 is up but waits in its mailbox loop, which
+        //   runs from and polls L2MEM; L2MEM sits behind L1 only (`pma::L2_WINDOWS`: L2 serves the flash and PSRAM
+        //   windows), and core 1 has not touched either (its PSRAM work comes after this, from core 0's requests).
+        // Nothing reads flash through the cache: the kernel is a RAM-only image and maps no flash (#662, SPI1
+        // register transactions only), and the ROM and the stage do no MMU or PSRAM work. So what L2 holds is clean
+        // flash lines from the ROM's or the stage's loads, undefined tags after a download-mode boot, or, after a
+        // warm reset of a flashed boot (crash, RWDT), possibly the last kernel's dirty PSRAM lines. The invalidate-all
+        // drops all of it without a write-back; that boot's PSRAM data is dead anyway (palloc zeroes every block
+        // before it grants it). Mode then invalidate-all is IDF's `cache_hal_init_l2_cache` order, and the one the
+        // #689 bench ran. The size stays 256 KB (`plan` refuses any other), so the L2MEM carve the stage checked does
+        // not move. This holds the same on a flashed stage boot as under load-ram.
+        rc = unsafe {
+            map::cache_set_l2_mode(l2::MODE.0, l2::MODE.1, l2::MODE.2);
+            map::cache_invalidate_all_l2()
+        };
+    }
+    let now = (hw::cache::l2_cachesize_reg(), hw::cache::l2_blocksize_reg());
+    let ok = plan != l2::Plan::Refuse && rc == 0 && l2::readback_ok(now.0, now.1, L2_LINE);
+    crate::kcheck!(
+        "l2.line",
+        if ok { Pass } else { Fail },
+        "size_reg={:#x} block_reg={:#x} (ROM's {:#x}), want 256 KB / {L2_LINE} B lines",
+        now.0,
+        now.1,
+        rom.1
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err("L2 line read-back")
+    }
 }
 
 /// Set once `up` succeeded: PSRAM initialised, the window mapped, the arenas configured.

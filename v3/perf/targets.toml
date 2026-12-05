@@ -60,13 +60,13 @@ ratchet = false
 ["gfx.fill_full"]
 # One colour over the whole frame plus its write-back (gfx-bench): the CPU's full-redraw ceiling. Bandwidth bound:
 # 1 036 800 B at #648 C1's 75.8 MB/s write is 13.7 ms (73 fps) with no scan-out; scan-out's 64.7 MB/s competes.
-# Provisional (#689, no v3 run yet): a full redraw must fit the 30 FPS milestone; 60 needs 128 B lines or DMA fills.
+# #689 median of 3 under scan-out: 53.9 fps with 64 B lines, 76.5 with 128 B (prod since #701), so the old stretch,
+# 60, is the target now.
 key = "fps"
 direction = "higher"
 v2 = "todo"
 v2_source = "none recorded"
-target = 30
-stretch = 60
+target = 60
 ratchet = false
 
 ["gfx.band_v"]
@@ -122,36 +122,35 @@ target = 0
 ratchet = false
 
 ["psram.bw_idle"]
-# #648's sequential loops (4 MB) in the kernel (gfx-bench), no scan-out, core 1 not started. The same loops as #648 C1
-# (CPU 360, PSRAM 120, 256 KB L2 / 64 B lines: copy 46.7, read 111.3, write 75.8 MB/s), so the target is that run:
-# a lower value means the kernel's path differs from the lab's. 128 B lines (C4): copy 69.6.
+# #648's sequential loops (4 MB) in the kernel (gfx-bench), no scan-out, core 1 not started. The same loops as #648 C4
+# (CPU 360, PSRAM 120, 256 KB L2 / 128 B lines, prod since #701: copy 69.6 MB/s), so the target is that run: a lower
+# value means the kernel's path differs from the lab's. #689 median of 3: 69.7 (128 B), 46.8 (64 B, C1's 46.7).
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"
 v2_source = "no v2 MB/s figure in the repo (#648 phase 0)"
-target = 46.7
-stretch = 69.6
+target = 69.6
 ratchet = false
 
 ["psram.bw_scan"]
-# As psram.bw_idle with the 720x720 scan-out reading 64.7 MB/s from PSRAM (62.45 Hz) behind it. Provisional: the copy
-# keeps at least 70 % of C1's 46.7 MB/s; set from the first badge run.
+# As psram.bw_idle with the 720x720 scan-out reading 64.7 MB/s from PSRAM (62.45 Hz) behind it. The #689 median of 3
+# with 128 B lines (prod since #701); 36.4 with 64 B.
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"
 v2_source = "none recorded"
-target = 32.7
+target = 54.4
 ratchet = false
 
 ["psram.bw_apps"]
 # As psram.bw_scan with prod's resident apps on core 1 (from core 0's serve loop). The workers spin on a small,
-# cache-resident canary block: this is not a PSRAM-heavy app load (still owed, review-689 L6). Provisional, as
-# psram.bw_scan.
+# cache-resident canary block: this is not a PSRAM-heavy app load (that is gfx-bench's `gfx.hammer` pass, #701). The
+# #689 median of 3 with 128 B lines (prod since #701); 36.0 with 64 B.
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"
 v2_source = "none recorded"
-target = 32.7
+target = 53.8
 ratchet = false
 
 ["gfx.video_fps"]

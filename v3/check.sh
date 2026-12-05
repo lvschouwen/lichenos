@@ -54,7 +54,7 @@ step "release build: esp32p4 crash-test-late (the #681 stable-clears-the-count b
 ./build.sh esp32p4 crash-test-late
 step "release build: esp32p4 display-bench (the #684 display stop bench image)"
 ./build.sh esp32p4 display-bench
-step "release build: esp32p4 gfx-bench (the #689 graphics bench images, 64 B and 128 B L2 lines)"
+step "release build: esp32p4 gfx-bench (the #689 graphics bench images: prod's 128 B L2 lines, and 64 B, #701)"
 ./build.sh esp32p4 gfx-bench
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
@@ -84,7 +84,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-128; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -212,7 +212,7 @@ step "gfx-bench stays out of every other image (#689)"
 # both variants must have all three.
 gb_syms='gfxbench::bw|gfxhammer::core1'
 gb_text='graphics bench done'
-for g in kernel-gfx-bench kernel-gfx-bench-l2-128; do
+for g in kernel-gfx-bench kernel-gfx-bench-l2-64; do
   gb_nm=$("$NM" -C target/lichen/esp32p4/$g.elf)
   if ! grep -q 'gfxbench::bw' <<<"$gb_nm" || ! grep -q 'gfxhammer::core1' <<<"$gb_nm" ||
     ! grep -aq "$gb_text" target/lichen/esp32p4/$g.bin; then
@@ -228,18 +228,26 @@ for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-ben
     exit 1
   fi
 done
-echo "gfx-bench: only in kernel-gfx-bench and kernel-gfx-bench-l2-128"
+echo "gfx-bench: only in kernel-gfx-bench and kernel-gfx-bench-l2-64"
+
+step "the two gfx-bench images differ (#701, 689-review-trunk L1)"
+# Same build id, so equal bins mean the l2-64 feature no longer reaches psram::l2_line and both images run 128 B.
+if cmp -s target/lichen/esp32p4/kernel-gfx-bench.bin target/lichen/esp32p4/kernel-gfx-bench-l2-64.bin; then
+  echo "kernel-gfx-bench.bin and kernel-gfx-bench-l2-64.bin are identical" >&2
+  exit 1
+fi
+echo "gfx-bench: kernel-gfx-bench.bin and kernel-gfx-bench-l2-64.bin differ"
 
 step "image check (RAM-only, inside the limits), both profiles"
 # prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
 PROD_LOAD_LIMIT=153600
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-  kernel-gfx-bench kernel-gfx-bench-l2-128; do
+  kernel-gfx-bench kernel-gfx-bench-l2-64; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same load gate.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
-    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-128 ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
+    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
