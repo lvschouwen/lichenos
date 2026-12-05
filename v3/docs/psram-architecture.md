@@ -1,13 +1,13 @@
 # v3 PSRAM memory architecture (#662)
 
-Status: **proposal, not adopted.** #662 closed without it: the adopted memory map is `docs/v3-memory-map.md`, and the L2MEM DMA pool moved to #630. Kept on v3 as design input (owner, 2026-12-05). It was written against v3 `09a7c007`; the L2 line it assumes (the ROM's 64 B) changes with #701.
+Status: **proposal, not adopted.** #662 closed without it, because it revisits carves the owner had settled (the palloc map, `KERNEL_PSRAM` with its fixed framebuffer, the arenas, the #620 hole; see D1 and D2 in §10). The adopted memory map is `docs/v3-memory-map.md`, and the L2MEM DMA pool moved to #630. Kept on v3 as design input (owner, 2026-12-05). It was written against v3 `09a7c007`; the L2 line it assumes (the ROM's 64 B) changes with #701.
 
 Chip: ESP32-P4 rev v1.0, CPU 360 MHz, 32 MB in-package AP Memory PSRAM (x16, 120 MHz DDR), L2 cache 256 KB, ROM line state 64 B.
 
 The owner's rules were: keep it simple, prefer dynamic allocation over fixed partitions, validate every decision on the hardware, and set baselines.
 
 Evidence tags:
-- **V**: validated, by a badge measurement or by source (IDF v6.1 at `~/esp/esp-idf-v6.1-head/components`, cited as relative paths).
+- **V**: validated, by a badge measurement or by source (IDF v6.1 `components/`, cited as relative paths).
 - **A**: arithmetic on validated numbers.
 - **M-n**: needs badge measurement n (see the last section). Main runs those.
 
@@ -229,7 +229,7 @@ Additions:
   - M-3 measures it under scan-out, and also an AXI-GDMA fill from a zeroed internal buffer as the alternative.
 - **Fragmentation:**
   - The block count is bounded: 72 slots, at most 4 per app.
-  - Kernel blocks sit at the top and apps fill from the bottom.
+  - Kernel page runs are taken first fit from the bottom at boot, before any app (§3.1, §3.3); apps fill above them.
   - Link places are fixed, so restarting an app never moves its images.
   - Per-owner guards remove the halving (§3.3).
   - Today's counters are enough to watch it: `mem.psram_used`, plus a new `mem.psram_largest_free` (the largest free NAPOT block), reported in prod.
