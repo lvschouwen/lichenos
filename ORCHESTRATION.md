@@ -58,16 +58,15 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-04 ~17:45, #616 run: badge ON the flash host, owner away)
-- Start with `orchestration/tools/recover.sh`, then the latest comments on #616. Live records: `~/.local/state/lichen-orch/`.
-- v3 = **07ad3630** (pushed). The badge runs the #616 layout, redeployed after the v2 drill (`cutover-616/redeploy.manifest`):
-  stage d5b208f8, table 759ea743, prod 5c823e73 in kernel_a and kernel_b, bootstate seq 1 slot 0 GOOD.
-- Manifests and images: `~/badge-backups/cutover-616/`. v2 restore: `recover --backup …20261127-190658.bin --force-data` (proven 12-04).
-  First Light: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`.
-- `~/badge-logs/bench.lock` is held by main (bench commands need `--i-hold-bench`).
-- Slots: all detached (wt-2/wt-3 on origin/v3). wt-1's built `v3/bench/target/release/lichen-bench` is still the bench tool (a copy in wt-2 too). `agent-wt done` checks against main only: for v3 slots detach + `agent-wt release`; branch deletion is the owner's (`git branch -D` is denied). #689 perf JSONs: `~/.local/state/lichen-orch/perf-689/`.
-- v3 = **704c66df**. The badge runs the #616 layout from `~/badge-backups/deploy-701/deploy.manifest`: stage d5b208f8, table 759ea743, prod 704c66df (128 B L2) in kernel_a and kernel_b, bootstate seq 1 GOOD (12-05 09:40). No local bench.lock.
+## Live (2026-12-05, after #701: badge ON the flash host)
+- Start with `orchestration/tools/recover.sh` (no flags 12-05), then the latest comments on #659/#661. Live records: `~/.local/state/lichen-orch/`.
+- v3 = **704c66df** (pushed; local `v3` fast-forwarded). All work merged: no open PRs, every slot clean and detached at origin/v3 (wt-1..5) or origin/main (wt-6..8).
+- The badge runs the #616 layout from `~/badge-backups/deploy-701/deploy.manifest`: stage d5b208f8, table 759ea743, prod 704c66df (128 B L2)
+  in kernel_a and kernel_b, bootstate seq 1 GOOD (12-05 09:40). No bench.lock.
+- Backups: v2 restore `recover --backup …20261127-190658.bin --force-data` (proven 12-04); First Light
+  `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`; #616 manifests `~/badge-backups/cutover-616/`.
+- Bench tool: `v3/bench/target/release/lichen-bench` built in wt-1 (copy in wt-2); rebuild it there if the slot was rebuilt.
+  `agent-wt done` checks against main only: for v3 slots detach + `agent-wt release`; branch deletion is the owner's (`git branch -D` is denied).
 - Next, in order:
   1. #659/#661: lifecycle 100/100 PASS on flash; the owner decides what is left before close.
-  2. (#701 warm-reset check done 12-05: ROM resets L2 to 64 B on a SW reset; prod restored GOOD.)
-- #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
+  2. #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
