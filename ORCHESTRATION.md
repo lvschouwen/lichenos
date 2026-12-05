@@ -69,5 +69,5 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - v3 = **704c66df**. The badge runs the #616 layout from `~/badge-backups/deploy-701/deploy.manifest`: stage d5b208f8, table 759ea743, prod 704c66df (128 B L2) in kernel_a and kernel_b, bootstate seq 1 GOOD (12-05 09:40). No local bench.lock.
 - Next, in order:
   1. #659/#661: lifecycle 100/100 PASS on flash; the owner decides what is left before close.
-  2. Optional (owner's call): the review-701 L4 warm-reset check (`701-review-trunk` L1).
+  2. (#701 warm-reset check done 12-05: ROM resets L2 to 64 B on a SW reset; prod restored GOOD.)
 - #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
