@@ -65,9 +65,8 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Manifests and images: `~/badge-backups/cutover-616/`. v2 restore: `recover --backup …20261127-190658.bin --force-data` (proven 12-04).
   First Light: `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`.
 - `~/badge-logs/bench.lock` is held by main (bench commands need `--i-hold-bench`).
-- Slots: wt-1 the trunk (its `v3/bench/target/release/lichen-bench` is the bench tool); wt-2 perf/689-gfx-bench at 17129a8d (rebased on 07ad3630, gate green, review pending, not pushed); wt-3..wt-5 free.
+- Slots: wt-1 the trunk (its `v3/bench/target/release/lichen-bench` is the bench tool); wt-2 feat/701-l2-128-default (impl-701, opus, from origin/v3 17129a8d); wt-3..wt-5 free. `agent-wt done` checks against main only: for v3 slots use `agent-wt release` (merged local branches perf/689-gfx-bench etc. left in place).
 - Next, in order:
-  1. #689: delta review baefc4ec..17129a8d (wt-2, gate stamped), then push wt-2 HEAD to v3 (review gate refused without it); one load-ram run per image for disp.underruns; `agent-wt done wt-2`. State on #689.
+  1. #701: impl-701 delivers commit A (core 1 PSRAM hammer under scan-out, bench only) and B (prod 128 B). Main load-rams the A image; dirty means B is dropped and the issue stops. Then an Opus lichen-reviewer, push, prod/check boot on the badge, flashed prod confirms GOOD. Plan: #701 comment.
   2. #659/#661: lifecycle 100/100 PASS on flash; the owner decides what is left before close.
-  3. #701: 128 B L2 as the prod default (owner decided 12-05), after #689 merges; PSRAM-heavy integrity pass first.
 - #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
