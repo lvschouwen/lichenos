@@ -69,4 +69,5 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Next, in order:
   1. #689: delta review baefc4ec..17129a8d (wt-2, gate stamped), then push wt-2 HEAD to v3 (review gate refused without it); one load-ram run per image for disp.underruns; `agent-wt done wt-2`. State on #689.
   2. #659/#661: lifecycle 100/100 PASS on flash; the owner decides what is left before close.
+  3. #701: 128 B L2 as the prod default (owner decided 12-05), after #689 merges; PSRAM-heavy integrity pass first.
 - #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
