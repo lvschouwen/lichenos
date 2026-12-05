@@ -4,14 +4,16 @@
 //! - PSRAM bandwidth (`bw`): #648's loops (4 MB sequential read, write with its write-back, copy) over a kernel-owned
 //!   8 MB data block, at three points: `idle` (before the display: no scan-out, core 1 not started), `scan` (scan-out
 //!   running, core 1 not started) and `apps` (scan-out plus prod's resident apps on core 1, from the serve loop).
-//!   The resident workers spin on a small canary block (cache-resident, little PSRAM traffic), so `apps` is not "under app load": a PSRAM-heavy core 1 load (and
-//!   128 B lines under it) is still owed (review-689 L6).
+//!   The resident workers spin on a small canary block (cache-resident, little PSRAM traffic), so `apps` is not "under
+//!   app load"; the PSRAM-heavy core 1 load review-689 L6 asked for is `gfxhammer`'s pass (#701 A).
 //! - Rendering (`poll`, from core 0's serve loop in place of the status screen until it is done): `N` frames of each
 //!   test, one frame per serve round, each timed as draw then write-back (`FrameMut::commit`). Rendered FPS is
 //!   1 / median frame time, counted apart from the panel's refresh (the bring-up scan's rate).
 //! - Core 0's busy share over an idle window (the serve loop's time outside `wfi`, `idle_us`).
 //! - Integrity: the bench's status screen drawn and written back (`FrameMut`), then read through the uncached alias (what the DMA sees)
-//!   and its CRC compared with the host-pinned `BENCH_CRC`, before and after a bandwidth stress (#689 audit L2).
+//!   and its CRC compared with the host-pinned `BENCH_CRC` after the render tests. The stress pass under it is the
+//!   hammer's (`gfxhammer`, #701 A: core 1 writing and verifying 4 MB, core 0 bandwidth passes between CRC reads, at
+//!   boot with scan-out on); it replaced #689's three `bw` passes under the resident apps, which load no PSRAM.
 //! - Underruns: the display watch's count; the bench never reads or clears the scan-out latches itself.
 //!
 //! Not measured here: core 1's busy share (needs an idle hook in the scheduler, a risk area) and input-to-display
@@ -29,7 +31,7 @@ use lichen_kcore::perf::{fps_x100, mb_s_x100, median_p95, pct_x100, Us100};
 /// The palloc owner of the scratch block: past every app (procmgr's owners count up from 0).
 const OWNER: usize = OWNERS - 1;
 /// #648's sequential size: 16 times the 256 KB L2, so the cache cannot hold it.
-const SEQ: usize = 4 << 20;
+pub(super) const SEQ: usize = 4 << 20;
 /// Frames per render test.
 const N: usize = 32;
 /// After the first poll: the scan-out runs a few watch samples before the bench starts.
@@ -57,27 +59,19 @@ const TESTS: [(Test, &str); 5] = [
 enum Phase {
     Start,
     Wait(u64),
-    Idle {
-        t0: u64,
-        idle0: u64,
-    },
+    Idle { t0: u64, idle0: u64 },
     Apps,
-    Run {
-        t: usize,
-        i: usize,
-    },
+    Run { t: usize, i: usize },
     Crc,
-    /// PSRAM stress passes left (one per serve round).
-    Stress(u32),
-    Crc2,
     Done,
 }
 
-struct State {
+pub(super) struct State {
     phase: Phase,
     draw: [u32; N],
     total: [u32; N],
-    crc_ok: bool,
+    /// Every CRC so far, and the hammer pass (`gfxhammer`), clean: the `gfx.bench` row's verdict.
+    pub(super) crc_ok: bool,
     underruns0: u32,
 }
 static STATE: Global<State> =
@@ -85,7 +79,7 @@ static STATE: Global<State> =
 /// Core 0's time in `wfi` since boot, in us (serve loop, `idle_us`).
 static IDLE: Global<u64> = Global::new(0);
 
-fn state() -> &'static mut State {
+pub(super) fn state() -> &'static mut State {
     // SAFETY: core 0's thread context only (boot, then the serve loop), never from a trap; no caller keeps the
     // reference across a call into this file.
     unsafe { STATE.get() }
@@ -102,21 +96,23 @@ fn idle_total() -> u64 {
     unsafe { *IDLE.get() }
 }
 
-/// The 8 MB scratch block's cached address, allocated once (palloc zeroes it).
+/// The scratch blocks' cached addresses, allocated once (palloc zeroes them): `bw`'s 8 MB and the hammer's 4 MB
+/// (`gfxhammer`, #701 A), one owner, so one release gives both back.
 /// Its own static, not `State`: `poll` holds `&mut State` while it calls `bw`.
-fn scratch() -> Option<usize> {
+pub(super) fn scratch() -> Option<(usize, usize)> {
     // SAFETY: as `state`; the only reference to SCRATCH, dropped on return.
     let s = unsafe { SCRATCH.get() };
     if s.is_none() && crate::psram::is_up() {
-        let got = crate::psram::set_quota(OWNER, 2 * SEQ).and_then(|_| crate::psram::alloc(OWNER, Kind::Data, 2 * SEQ));
+        let alloc = |len| crate::psram::alloc(OWNER, Kind::Data, len).map(|(_, b)| CACHED_BASE + b.off);
+        let got = crate::psram::set_quota(OWNER, 3 * SEQ).and_then(|_| Ok((alloc(2 * SEQ)?, alloc(SEQ)?)));
         match got {
-            Ok((_, b)) => *s = Some(CACHED_BASE + b.off),
+            Ok(b) => *s = Some(b),
             Err(e) => kprintln!("gfx-bench: no scratch block ({e:?})"),
         }
     }
     *s
 }
-static SCRATCH: Global<Option<usize>> = Global::new(None);
+static SCRATCH: Global<Option<(usize, usize)>> = Global::new(None);
 
 /// Give the scratch block back once the bench is done (review-689 L4): the status screen's app-memory line and the
 /// console's `mem` then count the apps only. While the bench runs, `mem` includes it (owner 15).
@@ -127,7 +123,7 @@ fn release_scratch() {
         return;
     }
     match crate::psram::release_owner(OWNER) {
-        Ok(true) => kprintln!("gfx-bench: scratch block (8 MB, owner {OWNER}) released"),
+        Ok(true) => kprintln!("gfx-bench: scratch blocks (12 MB, owner {OWNER}) released"),
         r => kprintln!("gfx-bench: scratch block (owner {OWNER}) not released ({r:?}): app memory counts it"),
     }
 }
@@ -188,7 +184,7 @@ fn wb_inv(a: usize, len: usize) -> bool {
 /// write-back. `metric` None: a stress run, nothing printed.
 #[inline(never)] // its symbol is check.sh's marker that the bench stays out of every other image
 pub fn bw(metric: Option<&str>) {
-    let Some(a) = scratch() else { return };
+    let Some((a, _)) = scratch() else { return };
     let b = a + SEQ;
     let mut ok = wb_inv(a, 2 * SEQ);
     let now = crate::timebase::now_us;
@@ -221,7 +217,7 @@ pub fn bw(metric: Option<&str>) {
 }
 
 /// The L2 cache as configured now: (bytes, line bytes); 0 bytes for a size register the decoder does not know.
-fn l2() -> (usize, usize) {
+pub(super) fn l2() -> (usize, usize) {
     let size = lichen_kcore::l2::cache_size_bytes(hw::cache::l2_cachesize_reg()).unwrap_or(0);
     (size, map::line_bytes_from_reg(hw::cache::l2_blocksize_reg()))
 }
@@ -311,24 +307,18 @@ pub(super) fn poll() -> bool {
                 }
             };
         }
-        Phase::Crc | Phase::Crc2 => {
-            let first = s.phase == Phase::Crc;
-            let Some(r) = super::display::with_live(|fb| crc(fb, first)) else { return off(s, "display not live") };
+        Phase::Crc => {
+            let Some(r) = super::display::with_live(|fb| crc(fb, true)) else { return off(s, "display not live") };
             let ok = r == Some(lichen_gfx::BENCH_CRC);
             s.crc_ok &= ok;
             kcheck!(
-                if first { "gfx.crc" } else { "gfx.crc.stress" },
+                "gfx.crc",
                 if ok { Pass } else { Fail },
-                "frame crc {:#010x?} via the uncached alias, want {:#010x}{}",
+                "frame crc {:#010x?} via the uncached alias, want {:#010x}, after the render tests",
                 r,
-                lichen_gfx::BENCH_CRC,
-                if first { ", after the render tests" } else { ", after a PSRAM stress under scan-out and apps" }
+                lichen_gfx::BENCH_CRC
             );
-            s.phase = if first { Phase::Stress(3) } else { finish(s) };
-        }
-        Phase::Stress(n) => {
-            bw(None);
-            s.phase = if n > 1 { Phase::Stress(n - 1) } else { Phase::Crc2 };
+            s.phase = finish(s);
         }
     }
     true
@@ -378,7 +368,7 @@ fn report(s: &mut State, metric: &str) {
 
 /// Draw the bench screen (first pass only) through the guard, which writes it back; then the CRC of the frame read
 /// through the uncached alias, what the DMA sees.
-fn crc(fb: &mut hw::dma::ScanoutBuf, draw: bool) -> Option<u32> {
+pub(super) fn crc(fb: &mut hw::dma::ScanoutBuf, draw: bool) -> Option<u32> {
     if draw {
         let mut f = crate::dma::frame_mut(fb)?;
         lichen_gfx::render_screen(&mut f, &lichen_gfx::bench_status(0));

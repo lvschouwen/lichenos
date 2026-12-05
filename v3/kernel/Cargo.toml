@@ -50,7 +50,8 @@ crash-test-late = ["crash-test"]
 display-bench = ["esp32p4"]
 # The #689 graphics bench (prod + this, `./build.sh esp32p4 gfx-bench`, never release): PSRAM bandwidth without and
 # with scan-out and apps, render frame times on the live display, core 0's busy share, a full-frame CRC, the
-# underrun count, as PERF lines. The l2-128 variant (`gfx-bench-l2-128`) sets L2 to 256 KB / 128 B lines before PSRAM
+# underrun count, as PERF lines; at boot, before the apps, core 1 hammers 4 MB of PSRAM while core 0 checks the frame
+# CRC under scan-out (#701 A, `gfx.hammer`). The l2-128 variant (`gfx-bench-l2-128`) sets L2 to 256 KB / 128 B lines before PSRAM
 # comes up (#689 item 3); otherwise the image is the same.
 gfx-bench = ["esp32p4"]
 gfx-bench-l2-128 = ["gfx-bench"]

@@ -18,7 +18,7 @@
 //! - `serve`: core 0 for good, the services core 1 forwards to it and the end lines;
 //! - `procmgr`: the apps, their load into core 1's table and core 1's supervisor (`ProdSup`);
 //! - `display`: the panel (#684 stages 1-5); `status`: the status screen on it (stage 6); `gfxbench`: the #689
-//!   graphics bench (feature `gfx-bench`, never release).
+//!   graphics bench, `gfxhammer` its PSRAM hammer on core 1 (#701; feature `gfx-bench`, never release).
 use crate::kprintln;
 use crate::platform::{self, hw};
 
@@ -26,11 +26,15 @@ mod boot;
 mod display;
 #[cfg(feature = "gfx-bench")]
 mod gfxbench;
+#[cfg(feature = "gfx-bench")]
+mod gfxhammer;
 mod procmgr;
 mod serve;
 mod status;
 
 pub use boot::run;
+#[cfg(feature = "gfx-bench")]
+pub use gfxhammer::core1 as hammer_core1;
 pub use procmgr::{core1_run, ProdSup};
 pub use status::note_boot;
 

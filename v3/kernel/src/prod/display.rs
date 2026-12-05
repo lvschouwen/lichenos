@@ -54,11 +54,11 @@ static IN_LIVE: Global<bool> = Global::new(false);
 /// Run `f` on the framebuffer while scan-out runs; None (and `f` not run) before `up`, after a teardown, and when
 /// nested inside another `with_live` (never nest it: the inner call does nothing). The status screen's (stage 6)
 /// only way in, so it never draws into a display that is off. The borrow ends with `f` (review-684-s6 L1). Core 0's
-/// serve loop only.
+/// thread context only: the serve loop, and the gfx-bench hammer pass at boot after `up` (#701).
 pub(super) fn with_live<R>(f: impl FnOnce(&mut ScanoutBuf) -> R) -> Option<R> {
-    // SAFETY: core 0's thread context only (the serve loop), never from a trap, so nothing runs between these
-    // accesses but `f` itself. `IN_LIVE` refuses a nested call, `up` (which writes FB and WATCH) has run before the
-    // loop, and `poll` (which clears WATCH) is not reachable from `f`'s caller (status::poll): the `&mut` handed to `f`
+    // SAFETY: core 0's thread context only (the serve loop; the gfx-bench hammer at boot, after `up`), never from a
+    // trap, so nothing runs between these accesses but `f` itself. `IN_LIVE` refuses a nested call, `up` (which
+    // writes FB and WATCH) has run before either caller, and `poll` (which clears WATCH) is not reachable from `f`'s caller (status::poll): the `&mut` handed to `f`
     // is the only reference to FB's buffer while `f` runs.
     unsafe {
         if *IN_LIVE.get() {
@@ -213,10 +213,12 @@ pub fn up() {
     platform::flush();
 }
 
-/// From core 0's serve loop: every `watch::PERIOD_US`, sample the scan-out. A dead one is torn down (display off,
+/// From core 0's serve loop (and the gfx-bench hammer pass at boot, #701): every `watch::PERIOD_US`, sample the
+/// scan-out. A dead one is torn down (display off,
 /// then the full unwind with the panel held in reset) and the display stays off; an underrun is reported once.
 pub fn poll() {
-    // SAFETY: core 0 only (the serve loop), never from a trap; `up` set it before the loop started.
+    // SAFETY: core 0 only (the serve loop, or the gfx-bench hammer after `up`), never from a trap; `up` set it before
+    // either.
     let w = unsafe { WATCH.get() };
     let Some((watch, next)) = w else { return };
     let now = crate::timebase::now_us();

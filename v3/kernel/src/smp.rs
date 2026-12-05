@@ -100,6 +100,11 @@ pub const OP_STOP: u32 = 16;
 /// (review-662a L2), 0].
 #[cfg(feature = "check")]
 pub const OP_PMA: u32 = 17;
+/// gfx-bench (#701 A): core 1 hammers a PSRAM block until core 0's stop, before the apps (`prod::gfxhammer`).
+/// a = [cached address, bytes, mtime bound lo, hi, 0, 0]; reply a = [rounds, wrong words, first wrong address, want,
+/// got, 0].
+#[cfg(all(feature = "gfx-bench", not(feature = "check")))]
+pub const OP_HAMMER: u32 = 18;
 /// Set on every reply.
 pub const REPLY: u32 = 0x8000_0000;
 
@@ -711,6 +716,8 @@ extern "C" fn kmain1() -> ! {
         let a = match m.op {
             #[cfg(not(feature = "check"))]
             OP_PROCS => crate::prod::core1_run(),
+            #[cfg(all(feature = "gfx-bench", not(feature = "check")))]
+            OP_HAMMER => crate::prod::hammer_core1(m.a),
             #[cfg(feature = "check")]
             OP_PING => m.a.map(|x| !x),
             #[cfg(feature = "check")]

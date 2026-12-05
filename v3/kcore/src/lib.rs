@@ -8,6 +8,7 @@ pub mod console;
 pub mod crash;
 pub mod forward;
 pub mod gate;
+pub mod hammer;
 pub mod handles;
 pub mod image;
 pub mod ipi;

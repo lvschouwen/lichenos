@@ -208,20 +208,22 @@ done
 echo "display-bench: only in kernel-display-bench"
 
 step "gfx-bench stays out of every other image (#689)"
-# The bench's bandwidth loop (#[inline(never)]) and its done row in the loaded image; both variants must have them.
-gb_syms='gfxbench::bw'
+# The bench's bandwidth loop and core 1's hammer (#701 A; both #[inline(never)]) and its done row in the loaded image;
+# both variants must have all three.
+gb_syms='gfxbench::bw|gfxhammer::core1'
 gb_text='graphics bench done'
 for g in kernel-gfx-bench kernel-gfx-bench-l2-128; do
   gb_nm=$("$NM" -C target/lichen/esp32p4/$g.elf)
-  if ! grep -q "$gb_syms" <<<"$gb_nm" || ! grep -aq "$gb_text" target/lichen/esp32p4/$g.bin; then
-    echo "guard self-test failed: $g shows no gfxbench::bw symbol or text" >&2
+  if ! grep -q 'gfxbench::bw' <<<"$gb_nm" || ! grep -q 'gfxhammer::core1' <<<"$gb_nm" ||
+    ! grep -aq "$gb_text" target/lichen/esp32p4/$g.bin; then
+    echo "guard self-test failed: $g shows no gfxbench::bw or gfxhammer::core1 symbol, or no text" >&2
     exit 1
   fi
 done
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
-  if grep -q "$gb_syms" <<<"$k_nm" || grep -aq "$gb_text" target/lichen/esp32p4/$k.bin; then
+  if grep -Eq "$gb_syms" <<<"$k_nm" || grep -aq "$gb_text" target/lichen/esp32p4/$k.bin; then
     echo "gfx-bench code in $k" >&2
     exit 1
   fi
