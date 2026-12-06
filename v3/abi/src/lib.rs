@@ -1,10 +1,28 @@
-//! Lichen v3 PoC application ABI (version 1).
+//! Lichen v3 application ABI (version 1), the one authoritative definition (#624; the contract is v3/docs/abi.md).
 //!
-//! The ABI is registers and numbers only, never Rust layouts: `ecall` with the syscall number in a7, arguments in
-//! a0..a2, the result in a0. A result in [-4095, -1] is an error code; anything else is a value. That keeps it callable
-//! from C and C++ apps unchanged.
+//! The ABI is registers, numbers and byte-level layouts only, never Rust layouts: `ecall` with the syscall number in
+//! a7, arguments in a0..a5, the result in a0 (a1 too for a 64-bit result). A result in [-4095, -1] is an error code;
+//! anything else is a value. That keeps it callable from C and C++ apps unchanged.
+//!
+//! - `sys`: syscall numbers; `calls::TABLE` their arity, result kind and feature group.
+//! - `err`: error codes. `version`: ABI version acceptance and feature discovery.
+//! - `rights`: handle kinds and rights (reduce-only). `kobj`: copy-in/copy-out structs of the syscalls.
+//! - `wire`, `msg`, `svc`: the versioned service messages (fs, gfx, input, system, proc).
 #![no_std]
 
+pub mod calls;
+pub mod kobj;
+pub mod msg;
+pub mod rights;
+pub mod svc;
+#[cfg(test)]
+mod testkit;
+pub mod version;
+pub mod wire;
+
+/// The ABI version an image header carries and this kernel runs. Additive changes (new syscalls, new service ops)
+/// keep it and are discovered through `version::features`; only an incompatible change bumps it. apps/app.ld.in
+/// writes the same number into every image header (`LONG(1)`).
 pub const ABI_VERSION: u32 = 1;
 /// "LAPP", little endian: the first word of every app image.
 pub const IMAGE_MAGIC: u32 = 0x5050_414C;
@@ -18,6 +36,32 @@ pub mod sys {
     pub const HANDLE_OPEN: usize = 5;
     pub const HANDLE_USE: usize = 6;
     pub const HANDLE_CLOSE: usize = 7;
+    // #624: the full primitive set. Numbers are never reused; `calls::TABLE` is the reference.
+    pub const ABI_QUERY: usize = 8;
+    pub const PROC_INFO: usize = 9;
+    pub const MEMINFO: usize = 10;
+    pub const TIME_MONO: usize = 11;
+    pub const SLEEP: usize = 12;
+    pub const HANDLE_DUP: usize = 13;
+    pub const HANDLE_INFO: usize = 14;
+    pub const NOTIFY_CREATE: usize = 15;
+    pub const NOTIFY_SIGNAL: usize = 16;
+    pub const EVENT_WAIT: usize = 17;
+    pub const TIMER_CREATE: usize = 18;
+    pub const TIMER_SET: usize = 19;
+    pub const TIMER_CANCEL: usize = 20;
+    pub const SHM_CREATE: usize = 21;
+    pub const SHM_MAP: usize = 22;
+    pub const SHM_UNMAP: usize = 23;
+    pub const SHM_REVOKE: usize = 24;
+    pub const EP_CREATE: usize = 25;
+    pub const IPC_SEND: usize = 26;
+    pub const IPC_RECV: usize = 27;
+    pub const IPC_CALL: usize = 28;
+    pub const IPC_REPLY: usize = 29;
+    pub const SVC_CONNECT: usize = 30;
+    /// One past the highest number; everything at or above is ENOSYS.
+    pub const COUNT: usize = 31;
 }
 
 pub mod err {
@@ -29,6 +73,33 @@ pub mod err {
     pub const EINVAL: isize = -22;
     pub const EMFILE: isize = -24;
     pub const ENOSYS: isize = -38;
+    // #624. The numbers are Linux's, so C code and newlib map them unchanged.
+    pub const ENOENT: isize = -2;
+    pub const EINTR: isize = -4;
+    pub const EIO: isize = -5;
+    pub const E2BIG: isize = -7;
+    pub const EACCES: isize = -13;
+    pub const EBUSY: isize = -16;
+    pub const EEXIST: isize = -17;
+    pub const ENODEV: isize = -19;
+    pub const ENOTDIR: isize = -20;
+    pub const EISDIR: isize = -21;
+    pub const ENOSPC: isize = -28;
+    pub const EROFS: isize = -30;
+    pub const ERANGE: isize = -34;
+    pub const ENAMETOOLONG: isize = -36;
+    pub const ENOTEMPTY: isize = -39;
+    pub const EPROTO: isize = -71;
+    pub const ENOTSUP: isize = -95;
+    pub const ETIMEDOUT: isize = -110;
+    /// The object behind a handle was revoked by its owner (an SHM grant): the handle stays until closed. Linux's
+    /// EKEYREVOKED number.
+    pub const EREVOKED: isize = -128;
+
+    /// Whether `r` is in the error range [-4095, -1].
+    pub const fn is_code(r: isize) -> bool {
+        r >= -4095 && r < 0
+    }
 }
 
 /// The test app `rogue`'s modes (its a0), shared by the app and the kernels that start it (review-659 L4): a drift
@@ -52,7 +123,7 @@ pub mod rogue {
 pub const WRITE_MAX: usize = 256;
 
 pub fn is_err(r: isize) -> bool {
-    (-4095..0).contains(&r)
+    err::is_code(r)
 }
 
 #[cfg(target_arch = "riscv32")]
@@ -71,6 +142,26 @@ pub fn syscall(n: usize, a0: usize, a1: usize, a2: usize) -> isize {
 #[cfg(not(target_arch = "riscv32"))]
 pub fn syscall(_n: usize, _a0: usize, _a1: usize, _a2: usize) -> isize {
     err::ENOSYS
+}
+
+/// The full calling convention (#624): up to six arguments in a0..a5; returns (a0, a1). a1 is meaningful only for a
+/// `calls::Ret::Pair` syscall (TIME_MONO); the kernel writes no other register.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+pub fn syscall6(n: usize, a: [usize; 6]) -> (isize, usize) {
+    let (r0, r1): (isize, usize);
+    // SAFETY: as `syscall`: the kernel validates every argument and writes only a0 and a1 back; a pointer argument is
+    // checked against the caller's own regions before the kernel copies in or out.
+    unsafe {
+        core::arch::asm!("ecall", inlateout("a0") a[0] => r0, inlateout("a1") a[1] => r1, in("a2") a[2],
+                         in("a3") a[3], in("a4") a[4], in("a5") a[5], in("a7") n, options(nostack));
+    }
+    (r0, r1)
+}
+
+#[cfg(not(target_arch = "riscv32"))]
+pub fn syscall6(_n: usize, _a: [usize; 6]) -> (isize, usize) {
+    (err::ENOSYS, 0)
 }
 
 // The kernel ends the task on EXIT, so the loop is never reached; an app that survives has nowhere to go.
@@ -96,6 +187,10 @@ pub fn handle_use(h: usize) -> isize {
 }
 pub fn handle_close(h: usize) -> isize {
     syscall(sys::HANDLE_CLOSE, h, 0, 0)
+}
+/// The kernel's ABI features (`version::feat`); a kernel without ABI_QUERY has the v1 base only.
+pub fn features() -> u32 {
+    version::features_from(syscall(sys::ABI_QUERY, version::query::FEATURES, 0, 0))
 }
 
 /// A fixed-size line buffer so apps can format without an allocator.

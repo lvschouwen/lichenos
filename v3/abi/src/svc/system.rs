@@ -1,0 +1,411 @@
+//! The system service, protocol version 1 (#624): log, system information, health, settings, power, updates and
+//! the state of the C6, the network and the radio. Every op is checked against the caller's manifest; POWER, UPDATE
+//! and SETTING_SET are for system apps (settings, updater) only, and radio keys are read-only (the registry's rule).
+//! Nothing here carries an address, a MAC, an SSID or a key: status is state and numbers only.
+use super::{id, payload};
+use crate::msg::Kind;
+use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
+
+pub const VERSION: u8 = 1;
+pub const LOG_MAX: usize = 200;
+pub const KEY_MAX: usize = 32;
+pub const VALUE_MAX: usize = 160;
+/// A build id or firmware version label (`fw-<sha>`).
+pub const LABEL_MAX: usize = 40;
+
+pub mod op {
+    pub const LOG: u16 = 1;
+    pub const SYSINFO: u16 = 2;
+    pub const HEALTH: u16 = 3;
+    pub const SETTING_GET: u16 = 4;
+    pub const SETTING_SET: u16 = 5;
+    pub const POWER: u16 = 6;
+    pub const UPDATE_STATUS: u16 = 7;
+    pub const UPDATE: u16 = 8;
+    pub const C6_STATUS: u16 = 9;
+    pub const NET_STATUS: u16 = 10;
+    pub const RADIO_STATUS: u16 = 11;
+}
+
+wire_enum! {
+    pub enum Level {
+        Error = 1,
+        Warn = 2,
+        Info = 3,
+        Debug = 4,
+    }
+}
+
+wire_enum! {
+    pub enum PowerOp {
+        Reboot = 1,
+        PowerOff = 2,
+        Sleep = 3,
+    }
+}
+
+wire_enum! {
+    pub enum UpdateOp {
+        Check = 1,
+        Apply = 2,
+        Cancel = 3,
+    }
+}
+
+wire_enum! {
+    pub enum UpdateState {
+        Idle = 0,
+        Checking = 1,
+        Downloading = 2,
+        Staged = 3,
+        Applying = 4,
+        Failed = 5,
+    }
+}
+
+wire_enum! {
+    pub enum LinkState {
+        Off = 0,
+        Booting = 1,
+        Up = 2,
+        Fault = 3,
+    }
+}
+
+wire_enum! {
+    pub enum WifiState {
+        Off = 0,
+        Scanning = 1,
+        Connecting = 2,
+        Connected = 3,
+    }
+}
+
+wire_enum! {
+    pub enum RadioState {
+        Off = 0,
+        Idle = 1,
+        Rx = 2,
+        Tx = 3,
+        Fault = 4,
+    }
+}
+
+/// Wire: build (str), abi u32, uptime_us u64, cpu_mhz u16, psram_bytes u32, flash_bytes u32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysInfo<'a> {
+    pub build: &'a str,
+    pub abi: u32,
+    pub uptime_us: u64,
+    pub cpu_mhz: u16,
+    pub psram_bytes: u32,
+    pub flash_bytes: u32,
+}
+
+/// Wire: internal_free u32, psram_free u32, procs u16, faults u32, temp_mc i32, battery_mv u16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub internal_free: u32,
+    pub psram_free: u32,
+    pub procs: u16,
+    /// Processes ended by a fault since boot.
+    pub faults: u32,
+    /// Chip temperature in milli-degrees Celsius.
+    pub temp_mc: i32,
+    /// 0 when there is no battery reading.
+    pub battery_mv: u16,
+}
+
+/// Wire: state u8, progress u8 (0..=100), staged (str, the staged image's label, empty for none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Update<'a> {
+    pub state: UpdateState,
+    pub progress: u8,
+    pub staged: &'a str,
+}
+
+/// Wire: state u8, fw (str), resets u32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct C6<'a> {
+    pub state: LinkState,
+    pub fw: &'a str,
+    /// C6 resets since boot.
+    pub resets: u32,
+}
+
+/// Wire: wifi u8, rssi i8 (dBm, 0 when not connected), has_ip bool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Net {
+    pub wifi: WifiState,
+    pub rssi: i8,
+    pub has_ip: bool,
+}
+
+/// Wire: lora u8, freq_khz u32, airplane bool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Radio {
+    pub lora: RadioState,
+    pub freq_khz: u32,
+    pub airplane: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    Log { level: Level, text: &'a str },
+    SysInfo,
+    Health,
+    SettingGet { key: &'a str },
+    SettingSet { key: &'a str, value: &'a [u8] },
+    Power { op: PowerOp },
+    UpdateStatus,
+    Update { op: UpdateOp },
+    C6Status,
+    NetStatus,
+    RadioStatus,
+}
+
+impl<'a> Request<'a> {
+    fn op_of(&self) -> u16 {
+        match self {
+            Request::Log { .. } => op::LOG,
+            Request::SysInfo => op::SYSINFO,
+            Request::Health => op::HEALTH,
+            Request::SettingGet { .. } => op::SETTING_GET,
+            Request::SettingSet { .. } => op::SETTING_SET,
+            Request::Power { .. } => op::POWER,
+            Request::UpdateStatus => op::UPDATE_STATUS,
+            Request::Update { .. } => op::UPDATE,
+            Request::C6Status => op::C6_STATUS,
+            Request::NetStatus => op::NET_STATUS,
+            Request::RadioStatus => op::RADIO_STATUS,
+        }
+    }
+    fn put_body(&self, w: &mut Writer) -> WireResult<()> {
+        match *self {
+            Request::Log { level, text } => {
+                level.put(w)?;
+                w.str(text, LOG_MAX)
+            }
+            Request::SettingGet { key } => w.str(key, KEY_MAX),
+            Request::SettingSet { key, value } => {
+                w.str(key, KEY_MAX)?;
+                w.bytes(value, VALUE_MAX)
+            }
+            Request::Power { op } => op.put(w),
+            Request::Update { op } => op.put(w),
+            Request::SysInfo | Request::Health | Request::UpdateStatus => Ok(()),
+            Request::C6Status | Request::NetStatus | Request::RadioStatus => Ok(()),
+        }
+    }
+    fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
+        Ok(match op {
+            op::LOG => Request::Log { level: Level::get(r)?, text: r.str(LOG_MAX)? },
+            op::SYSINFO => Request::SysInfo,
+            op::HEALTH => Request::Health,
+            op::SETTING_GET => Request::SettingGet { key: r.str(KEY_MAX)? },
+            op::SETTING_SET => Request::SettingSet { key: r.str(KEY_MAX)?, value: r.bytes(VALUE_MAX)? },
+            op::POWER => Request::Power { op: PowerOp::get(r)? },
+            op::UPDATE_STATUS => Request::UpdateStatus,
+            op::UPDATE => Request::Update { op: UpdateOp::get(r)? },
+            op::C6_STATUS => Request::C6Status,
+            op::NET_STATUS => Request::NetStatus,
+            op::RADIO_STATUS => Request::RadioStatus,
+            _ => return Err(WireError::UnknownOp),
+        })
+    }
+}
+payload!(Request<'a>, id::SYSTEM, VERSION, Kind::Request);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply<'a> {
+    Logged,
+    SysInfo(SysInfo<'a>),
+    Health(Health),
+    Setting {
+        value: &'a [u8],
+    },
+    SettingSet,
+    /// Sent before the badge acts on it.
+    PowerAccepted,
+    UpdateStatus(Update<'a>),
+    UpdateAccepted,
+    C6(C6<'a>),
+    Net(Net),
+    Radio(Radio),
+}
+
+impl<'a> Reply<'a> {
+    fn op_of(&self) -> u16 {
+        match self {
+            Reply::Logged => op::LOG,
+            Reply::SysInfo(_) => op::SYSINFO,
+            Reply::Health(_) => op::HEALTH,
+            Reply::Setting { .. } => op::SETTING_GET,
+            Reply::SettingSet => op::SETTING_SET,
+            Reply::PowerAccepted => op::POWER,
+            Reply::UpdateStatus(_) => op::UPDATE_STATUS,
+            Reply::UpdateAccepted => op::UPDATE,
+            Reply::C6(_) => op::C6_STATUS,
+            Reply::Net(_) => op::NET_STATUS,
+            Reply::Radio(_) => op::RADIO_STATUS,
+        }
+    }
+    fn put_body(&self, w: &mut Writer) -> WireResult<()> {
+        match *self {
+            Reply::Logged | Reply::SettingSet | Reply::PowerAccepted | Reply::UpdateAccepted => Ok(()),
+            Reply::SysInfo(s) => {
+                w.str(s.build, LABEL_MAX)?;
+                w.u32(s.abi)?;
+                w.u64(s.uptime_us)?;
+                w.u16(s.cpu_mhz)?;
+                w.u32(s.psram_bytes)?;
+                w.u32(s.flash_bytes)
+            }
+            Reply::Health(h) => {
+                w.u32(h.internal_free)?;
+                w.u32(h.psram_free)?;
+                w.u16(h.procs)?;
+                w.u32(h.faults)?;
+                w.i32(h.temp_mc)?;
+                w.u16(h.battery_mv)
+            }
+            Reply::Setting { value } => w.bytes(value, VALUE_MAX),
+            Reply::UpdateStatus(u) => {
+                if u.progress > 100 {
+                    return Err(WireError::BadValue);
+                }
+                u.state.put(w)?;
+                w.u8(u.progress)?;
+                w.str(u.staged, LABEL_MAX)
+            }
+            Reply::C6(c) => {
+                c.state.put(w)?;
+                w.str(c.fw, LABEL_MAX)?;
+                w.u32(c.resets)
+            }
+            Reply::Net(n) => {
+                n.wifi.put(w)?;
+                w.i8(n.rssi)?;
+                w.bool(n.has_ip)
+            }
+            Reply::Radio(r) => {
+                r.lora.put(w)?;
+                w.u32(r.freq_khz)?;
+                w.bool(r.airplane)
+            }
+        }
+    }
+    fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
+        Ok(match op {
+            op::LOG => Reply::Logged,
+            op::SYSINFO => Reply::SysInfo(SysInfo {
+                build: r.str(LABEL_MAX)?,
+                abi: r.u32()?,
+                uptime_us: r.u64()?,
+                cpu_mhz: r.u16()?,
+                psram_bytes: r.u32()?,
+                flash_bytes: r.u32()?,
+            }),
+            op::HEALTH => Reply::Health(Health {
+                internal_free: r.u32()?,
+                psram_free: r.u32()?,
+                procs: r.u16()?,
+                faults: r.u32()?,
+                temp_mc: r.i32()?,
+                battery_mv: r.u16()?,
+            }),
+            op::SETTING_GET => Reply::Setting { value: r.bytes(VALUE_MAX)? },
+            op::SETTING_SET => Reply::SettingSet,
+            op::POWER => Reply::PowerAccepted,
+            op::UPDATE_STATUS => {
+                let (state, progress) = (UpdateState::get(r)?, r.u8()?);
+                if progress > 100 {
+                    return Err(WireError::BadValue);
+                }
+                Reply::UpdateStatus(Update { state, progress, staged: r.str(LABEL_MAX)? })
+            }
+            op::UPDATE => Reply::UpdateAccepted,
+            op::C6_STATUS => Reply::C6(C6 { state: LinkState::get(r)?, fw: r.str(LABEL_MAX)?, resets: r.u32()? }),
+            op::NET_STATUS => Reply::Net(Net { wifi: WifiState::get(r)?, rssi: r.i8()?, has_ip: r.bool()? }),
+            op::RADIO_STATUS => {
+                Reply::Radio(Radio { lora: RadioState::get(r)?, freq_khz: r.u32()?, airplane: r.bool()? })
+            }
+            _ => return Err(WireError::UnknownOp),
+        })
+    }
+}
+payload!(Reply<'a>, id::SYSTEM, VERSION, Kind::Reply);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msg::{encode, MSG_MAX};
+    use crate::testkit::check_payload;
+
+    #[test]
+    fn fuzz_requests() {
+        let ops = check_payload!(
+            Request,
+            &[
+                Request::Log { level: Level::Warn, text: "low battery" },
+                Request::SysInfo,
+                Request::Health,
+                Request::SettingGet { key: "display.brightness" },
+                Request::SettingSet { key: "display.brightness", value: &[80] },
+                Request::Power { op: PowerOp::Reboot },
+                Request::UpdateStatus,
+                Request::Update { op: UpdateOp::Apply },
+                Request::C6Status,
+                Request::NetStatus,
+                Request::RadioStatus,
+            ]
+        );
+        assert!((op::LOG..=op::RADIO_STATUS).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn fuzz_replies() {
+        let ops = check_payload!(
+            Reply,
+            &[
+                Reply::Logged,
+                Reply::SysInfo(SysInfo {
+                    build: "fw-b8cb44c6",
+                    abi: 1,
+                    uptime_us: 1 << 33,
+                    cpu_mhz: 360,
+                    psram_bytes: 32 << 20,
+                    flash_bytes: 16 << 20,
+                }),
+                Reply::Health(Health {
+                    internal_free: 100_000,
+                    psram_free: 20 << 20,
+                    procs: 9,
+                    faults: 0,
+                    temp_mc: -5_000,
+                    battery_mv: 3_900,
+                }),
+                Reply::Setting { value: b"80" },
+                Reply::SettingSet,
+                Reply::PowerAccepted,
+                Reply::UpdateStatus(Update { state: UpdateState::Downloading, progress: 42, staged: "" }),
+                Reply::UpdateAccepted,
+                Reply::C6(C6 { state: LinkState::Up, fw: "c6-1.2.3", resets: 1 }),
+                Reply::Net(Net { wifi: WifiState::Connected, rssi: -61, has_ip: true }),
+                Reply::Radio(Radio { lora: RadioState::Rx, freq_khz: 869_618, airplane: false }),
+            ]
+        );
+        assert!((op::LOG..=op::RADIO_STATUS).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn rejects() {
+        let mut buf = [0u8; MSG_MAX];
+        let pct = Reply::UpdateStatus(Update { state: UpdateState::Idle, progress: 101, staged: "" });
+        assert_eq!(encode(&pct, 1, &mut buf), Err(WireError::BadValue));
+        let key = core::str::from_utf8(&[b'k'; KEY_MAX + 1]).unwrap();
+        assert_eq!(encode(&Request::SettingGet { key }, 1, &mut buf), Err(WireError::TooLong));
+        let value = [0u8; VALUE_MAX + 1];
+        assert_eq!(encode(&Request::SettingSet { key: "k", value: &value }, 1, &mut buf), Err(WireError::TooLong));
+    }
+}
