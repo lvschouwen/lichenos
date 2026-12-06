@@ -40,6 +40,13 @@ fn texts(s: &Status) -> Vec<String> {
 }
 
 #[test]
+fn the_stages_rwdt_record_shows_only_its_count() {
+    // review-696-d2 L1: the zeros the kernel passes for its core and pc are not shown as values
+    let s = Status { crash: Some(Crash { kind: "rwdt", core: 0, code: 7, epc: 0, count: 3 }), ..full() };
+    assert_eq!(texts(&s)[8], "rwdt x3");
+}
+
+#[test]
 fn every_value_is_formatted() {
     assert_eq!(
         texts(&full()),

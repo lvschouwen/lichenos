@@ -90,7 +90,6 @@ pub(super) fn init(cpu_mhz: Option<u32>, psram_bytes: Option<usize>, started: us
 }
 
 fn status(s: &State) -> Status<'static> {
-    use lichen_kcore::crash::Kind;
     let m = crate::reaper::mem();
     Status {
         build: super::BUILD_ID,
@@ -104,12 +103,7 @@ fn status(s: &State) -> Status<'static> {
         frames: None,
         // review-696-d1 L1: the stage's RWDT record keeps an older epc word, so its core and pc are reported as 0
         crash: s.crash.map(|r| Crash {
-            kind: match r.kind {
-                _ if r.by_stage() => "rwdt",
-                Kind::Stop => "stop",
-                Kind::Panic => "panic",
-                Kind::Hang => "hang",
-            },
+            kind: r.kind_name(),
             core: if r.by_stage() { 0 } else { r.core },
             code: r.code,
             epc: if r.by_stage() { 0 } else { r.epc },

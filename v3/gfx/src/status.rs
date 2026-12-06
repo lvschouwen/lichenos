@@ -172,6 +172,8 @@ pub fn fields(s: &Status) -> [Field; FIELDS] {
         notice(
             field(|f| match s.crash {
                 None => f.write_str("none"),
+                // the stage's RWDT record has no core or pc of its own (kcore `Record::kind_name`, review-696-d2 L1)
+                Some(c) if c.kind == "rwdt" => write!(f, "rwdt x{}", c.count),
                 Some(c) => write!(f, "{} core {} code {} pc {:#010x} x{}", c.kind, c.core, c.code, c.epc, c.count),
             }),
             s.crash.is_some(),

@@ -224,6 +224,17 @@ impl Record {
     pub fn by_stage(&self) -> bool {
         self.kind == Kind::Hang && self.code == CODE_RWDT as u8
     }
+
+    /// The kind as the status screen names it (gfx `status`): "rwdt" for the stage's record, whose core and epc the
+    /// screen then leaves out (review-696-d2 L1).
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind {
+            _ if self.by_stage() => "rwdt",
+            Kind::Stop => "stop",
+            Kind::Panic => "panic",
+            Kind::Hang => "hang",
+        }
+    }
 }
 
 /// What the stage made of the RWDT reset before this boot, from the record it left (review-696 L2).
@@ -576,6 +587,10 @@ mod tests {
             assert_eq!(rwdt_case(Some(r)), RwdtCase::Tail);
         }
         assert_eq!(rwdt_case(None), RwdtCase::NewRun);
+        // the status screen's name (gfx tests/status.rs pins the "rwdt" line)
+        assert_eq!(stage.kind_name(), "rwdt");
+        let names = [Kind::Stop, Kind::Panic, Kind::Hang].map(|k| Record { code: 6, ..rec(k, 1) }.kind_name());
+        assert_eq!(names, ["stop", "panic", "hang"]);
     }
 
     fn beats_at(t: u64) -> [u32; 2] {
