@@ -58,20 +58,10 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-06 ~18:15, stop point)
-- Start with `orchestration/tools/recover.sh`, then `ListAgents`. Live records: `~/.local/state/lichen-orch/`.
-- v3 = **b8cb44c6** (merged today: #699 5f5899d5 closed; #695 45f1b88d, #703 cc7f1b2d, #696 6474caee and #663 b8cb44c6 open until the bench). The badge runs 704c66df (#616 layout, deploy-701 manifest); nothing flashed today.
-- **No badge flash, deploy or OTA until C1 works (load-ram allowed for C0/C1 dev)** (owner, #642). Then ONE combined P4 + C6 session, in order:
-  1. The P4 deploy: the stage plus BOTH kernel slots (rule on #696), with #695, #696, #703, #663, #623.
-  2. C0: back up the C6 flash, then a restore drill.
-  3. The reference slave onto the C6 through C0.
-  4. The C1 link tests.
-  Bench checks per issue are on #695, #696, #703, #663 and #623. load-ram IS allowed for C0/C1 development (owner, #642).
-- **C6 design approved** (doc status updated). plan-c6 (Plan, Opus) returns the C0/C1 wave table, issue texts (new issues plus rewrites of #636/#638) and the bench script. Main posts them on #642 and waits for the owner's go.
-- **Storage policy** (#642, #711): flash holds only the OS and core apps (home, settings, status, updater); everything else comes from SD.
-- **Agents in flight:** (plan-c6 still running; its result goes on #642 for the owner's go)
-  - impl-623 (wt-3): fixing rev-623-d1 L1-L3 (flood-row flake + 'w' noise, TO_C1/CTL_C0 rows, long comment) in one commit, then rebase onto origin/v3. Then rev-623 delta review, then merge. Old record 623-rev-623: rev-623 marks M1, L1-L8 fixed:38283e1c (verify 0 open).
-- Slots free: wt-1 (holds the lichen-bench build at 5f5899d5), wt-2, wt-4, wt-5, wt-6, wt-7, wt-8.
-- Filed today: #706 #707 #708 #709 #710 #711.
-- v3 merges: `git -C <slot> push origin HEAD:refs/heads/v3` from the reviewed slot (pre-push gate runs there), then detach + `agent-wt release` (agent-wt done only knows main); branch deletion is denied to Claude, so the owner runs `git branch -D <branch>`.
-- Owner deletes merged local branches: feat/663-perf-emitters (merged at b8cb44c6).
+## Live (2026-12-06 ~18:40, Core Release wave 1)
+- Objective: the Core Release (owner directive 2026-12-06), checklist #724, milestone "Core Release". #642's plan-c6 is approved (go = directive; Q1/Q3-Q5 recommended answers).
+- v3 = b8cb44c6. Hold: no flash/deploy/OTA until C1 works (load-ram allowed for C0/C1 dev); then ONE combined P4+C6 session (order on #642).
+- Agents in flight (wave 1): impl-624 wt-2 (ABI contract, opus), impl-718 wt-4 (P4 GPIO/UART1), impl-719 wt-5 (c6img + ROM loader, opus), impl-721 wt-6 (lichen-link), impl-700 wt-7 (gfx text), rev-623-d2 (delta f9c86839 in wt-3; gate green, push to v3 after ok), triage (haiku, read-only table; main applies).
+- Wave 2 candidates: #624 kernel dispatch, #720 (C0), #722 (SDMMC host core, also slot 0 SD), FAT service against a block-device trait (#630), #723 ref slave, #627 SDK.
+- Graph: v3 graph default (`--graph graphify-v3/src/graphify-out/graph.json`); refresh after each v3 merge (.claude/docs/graphify.md).
+- v3 merges: `git -C <slot> push origin HEAD:refs/heads/v3` from the reviewed slot (pre-push gate runs there), then detach + `agent-wt release`; the owner deletes merged branches.
