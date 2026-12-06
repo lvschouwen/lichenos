@@ -435,3 +435,114 @@ mod tests {
         assert!(!within_pct(0, 0, 5));
     }
 }
+
+/// The SDMMC host's gate, reset, source and divider (#718); the host driver itself is #722. Slot 0 (the SD card) and
+/// slot 1 (the C6) share this one controller, so there is one clock and one reset. Words from IDF 6.1 `sdmmc_ll.h`
+/// (esp_hal_sd/esp32p4) and `hp_sys_clkrst_reg.h` / `lp_clkrst_reg.h` (hw_ver1).
+pub mod sdmmc {
+    use super::HP_CLKRST;
+    use crate::mmio::modify32;
+
+    // HP_SYS_CLKRST SOC_CLK_CTRL1 (+0x18): SDMMC_SYS_CLK_EN bit 14.
+    const SOC_CLK_CTRL1: usize = HP_CLKRST + 0x18;
+    const SYS_CLK_EN: u32 = 1 << 14;
+    // LP_CLKRST HP_SDMMC_EMAC_RST_CTRL (0x50111000 + 0x4C): RST_EN_SDMMC bit 28.
+    const LP_RST_CTRL: usize = 0x5011_104C;
+    const RST_EN: u32 = 1 << 28;
+    // PERI_CLK_CTRL01 (+0x34): SDIO_HS_MODE bit 22, SDIO_LS_CLK_SRC_SEL bit 23 (0 PLL160M, 1 SDIO PLL 200 MHz),
+    // SDIO_LS_CLK_EN bit 24.
+    const CTRL01: usize = HP_CLKRST + 0x34;
+    const HS_MODE: u32 = 1 << 22;
+    const SRC_SEL: u32 = 1 << 23;
+    const LS_CLK_EN: u32 = 1 << 24;
+    // PERI_CLK_CTRL02 (+0x38): EDGE_CFG_UPDATE bit 8, EDGE_L [12:9], EDGE_H [16:13], EDGE_N [20:17].
+    const CTRL02: usize = HP_CLKRST + 0x38;
+    const UPDATE: u32 = 1 << 8;
+    const EDGES_MASK: u32 = 0xFFF << 9;
+    /// The source this module selects: PLL_F160M. (The 200 MHz SDIO PLL needs its own enable; not set up here.)
+    pub const SOURCE_HZ: u32 = 160_000_000;
+    /// The widest divider the 4-bit edge fields can express.
+    pub const DIV_MAX: u32 = 16;
+
+    /// The divider words: the clock is high for `h + 1` and low for `l + 1` source cycles, `n` the period minus one.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Edges {
+        pub h: u32,
+        pub n: u32,
+        pub l: u32,
+        /// Divide by 1: bypass the divider (SDIO_HS_MODE).
+        pub hs: bool,
+    }
+    /// IDF `sdmmc_ll_set_clock_div`: for div > 1, h = div/2 - 1, n = l = div - 1; div 1 is the HS bypass with all zero.
+    /// `None` for 0 or more than `DIV_MAX`.
+    pub const fn edges(div: u32) -> Option<Edges> {
+        if div == 0 || div > DIV_MAX {
+            return None;
+        }
+        if div == 1 {
+            return Some(Edges { h: 0, n: 0, l: 0, hs: true });
+        }
+        Some(Edges { h: div / 2 - 1, n: div - 1, l: div - 1, hs: false })
+    }
+    /// The host clock the controller sees for `div`.
+    pub const fn host_hz(div: u32) -> u32 {
+        SOURCE_HZ / div
+    }
+    pub const fn edges_word(e: Edges) -> u32 {
+        e.l << 9 | e.h << 13 | e.n << 17
+    }
+
+    /// Gate the controller on, pulse its reset and select PLL_F160M as the source. The divider is `set_div`'s.
+    pub fn enable() {
+        // SAFETY: HP_SYS_CLKRST / LP_CLKRST bits of the SDMMC host, read-modify-write of those bits only, in IDF's order
+        // (bus clock, reset, source). Nothing else uses the controller yet.
+        unsafe {
+            modify32(SOC_CLK_CTRL1, 0, SYS_CLK_EN);
+            modify32(LP_RST_CTRL, 0, RST_EN);
+            modify32(LP_RST_CTRL, RST_EN, 0);
+            modify32(CTRL01, SRC_SEL, LS_CLK_EN);
+        }
+    }
+    /// Set the host clock divider (`edges`), latched by the update strobe.
+    pub fn set_div(div: u32) -> bool {
+        let Some(e) = edges(div) else { return false };
+        // SAFETY: PERI_CLK_CTRL01/02 SDIO fields; the update bit is a strobe and is written back to 0.
+        unsafe {
+            modify32(CTRL01, HS_MODE, if e.hs { HS_MODE } else { 0 });
+            modify32(CTRL02, EDGES_MASK | UPDATE, edges_word(e) | UPDATE);
+            modify32(CTRL02, UPDATE, 0);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn registers_match_the_v1_headers() {
+            assert_eq!(SOC_CLK_CTRL1, 0x500E_6018);
+            assert_eq!(CTRL01, 0x500E_6034); // HP_SYS_CLKRST_PERI_CLK_CTRL01_REG
+            assert_eq!(CTRL02, 0x500E_6038);
+            assert_eq!(LP_RST_CTRL, 0x5011_1000 + 0x4C); // LP_CLKRST_HP_SDMMC_EMAC_RST_CTRL_REG
+        }
+        #[test]
+        fn dividers_follow_idf() {
+            assert_eq!(edges(0), None);
+            assert_eq!(edges(17), None);
+            assert_eq!(edges(1), Some(Edges { h: 0, n: 0, l: 0, hs: true }));
+            assert_eq!(edges(2), Some(Edges { h: 0, n: 1, l: 1, hs: false })); // SDMMC_LL_DEFAULT_DIV
+            assert_eq!(edges(3), Some(Edges { h: 0, n: 2, l: 2, hs: false }));
+            assert_eq!(edges(16), Some(Edges { h: 7, n: 15, l: 15, hs: false }));
+            assert_eq!(host_hz(2), 80_000_000);
+        }
+        #[test]
+        fn edges_fit_their_fields() {
+            for div in 1..=DIV_MAX {
+                let w = edges_word(edges(div).unwrap());
+                assert_eq!(w & !EDGES_MASK, 0, "div {div}");
+            }
+            assert_eq!(edges_word(Edges { h: 0, n: 1, l: 1, hs: false }), 1 << 9 | 1 << 17);
+        }
+    }
+}

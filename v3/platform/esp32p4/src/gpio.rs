@@ -1,40 +1,220 @@
-//! HP GPIO (pins 0..31) as plain outputs, via the GPIO matrix and IO_MUX.
+//! HP GPIO (pins 0..54, both register banks) through the GPIO matrix and IO_MUX: plain outputs, peripheral output and
+//! input routing, input enable, pulls and drive strength. Register addresses are from the v1.0 headers
+//! (`soc/esp32p4/register/hw_ver1/soc/gpio_reg.h`, `io_mux_reg.h`), signal numbers from `soc/gpio_sig_map.h` (IDF 6.1).
 use crate::mmio::{modify32, read32, write32};
 
 const GPIO: usize = 0x500E_0000; // DR_REG_GPIO_BASE
-const OUT_W1TS: usize = GPIO + 0x08;
-const OUT_W1TC: usize = GPIO + 0x0C;
-const ENABLE_W1TS: usize = GPIO + 0x24;
-const IN: usize = GPIO + 0x3C;
-const FUNC_OUT_SEL_CFG: usize = GPIO + 0x558; // + 4 * pin
-const IO_MUX: usize = 0x500E_1000; // DR_REG_IO_MUX_BASE; pin n at + 4 + 4 * n
+                                 // Two banks: pins 0..31 in the first register, 32..54 in the second (gpio_reg.h: GPIO_OUT_W1TS_REG +0x08 /
+                                 // GPIO_OUT1_W1TS_REG +0x14, W1TC +0x0C / +0x18, GPIO_ENABLE_W1TS_REG +0x24 / ENABLE1 +0x30, W1TC +0x28 / +0x34,
+                                 // GPIO_IN_REG +0x3C / GPIO_IN1_REG +0x40).
+const OUT_W1TS: [usize; 2] = [GPIO + 0x08, GPIO + 0x14];
+const OUT_W1TC: [usize; 2] = [GPIO + 0x0C, GPIO + 0x18];
+const ENABLE_W1TS: [usize; 2] = [GPIO + 0x24, GPIO + 0x30];
+const ENABLE_W1TC: [usize; 2] = [GPIO + 0x28, GPIO + 0x34];
+const IN: [usize; 2] = [GPIO + 0x3C, GPIO + 0x40];
+const FUNC_OUT_SEL_CFG: usize = GPIO + 0x558; // + 4 * pin (GPIO_FUNC0_OUT_SEL_CFG_REG)
+const IO_MUX: usize = 0x500E_1000; // DR_REG_IO_MUX_BASE; pin n at + 4 + 4 * n (PERIPHS_IO_MUX_U_PAD_GPIO0 = +0x4, GPIO54 = +0xDC)
 const SIG_GPIO_OUT: u32 = 256; // "simple GPIO output": the pin follows GPIO_OUT
+                               // FUNCn_OUT_SEL_CFG: OUT_SEL [8:0], OUT_INV_SEL bit 9, OEN_SEL bit 10 (1: GPIO_ENABLE, 0: the peripheral), OEN_INV_SEL bit 11.
+const OUT_SEL_MASK: u32 = 0x1FF;
+const OUT_INV: u32 = 1 << 9;
+const OEN_FROM_GPIO: u32 = 1 << 10;
+// IO_MUX pad word: FUN_PD bit 7, FUN_PU bit 8, FUN_IE bit 9, FUN_DRV [11:10], MCU_SEL [14:12] (1 = GPIO function).
+const FUN_PD: u32 = 1 << 7;
+const FUN_PU: u32 = 1 << 8;
+const FUN_IE: u32 = 1 << 9;
+const FUN_DRV_MASK: u32 = 0x3 << 10;
 const MCU_SEL_MASK: u32 = 0x7 << 12;
 const MCU_SEL_GPIO: u32 = 1 << 12;
-const FUN_IE: u32 = 1 << 9;
+/// SOC_GPIO_PIN_COUNT.
+pub const PADS: usize = 55;
 
 fn check_pin(pin: u32) {
-    assert!(pin < 32, "gpio: only pins 0..31 are in the first register bank");
+    assert!((pin as usize) < PADS, "gpio: pins are 0..54");
+}
+
+/// (bank, bit mask) of `pin`. Panics for a pin that does not exist.
+pub const fn bank_bit(pin: u32) -> (usize, u32) {
+    assert!((pin as usize) < PADS, "gpio: pins are 0..54");
+    if pin < 32 {
+        (0, 1 << pin)
+    } else {
+        (1, 1 << (pin - 32))
+    }
 }
 
 /// Make `pin` a push-pull output at `level`, with the input path on so `level_in` reads the pad back.
 /// The level is latched before the output is enabled, so the pad never glitches through the other level.
 pub fn output(pin: u32, level: bool) {
     check_pin(pin);
+    let (bank, bit) = bank_bit(pin);
     // SAFETY: GPIO matrix / IO_MUX / GPIO registers of this chip for a valid pin; this is the pin's whole setup.
     unsafe {
-        write32(if level { OUT_W1TS } else { OUT_W1TC }, 1 << pin);
+        write32(if level { OUT_W1TS[bank] } else { OUT_W1TC[bank] }, bit);
         write32(FUNC_OUT_SEL_CFG + 4 * pin as usize, SIG_GPIO_OUT);
         modify32(IO_MUX + 4 + 4 * pin as usize, MCU_SEL_MASK, MCU_SEL_GPIO | FUN_IE);
-        write32(ENABLE_W1TS, 1 << pin);
+        write32(ENABLE_W1TS[bank], bit);
     }
 }
 /// The level on the pad (needs the input path on, which `output` does).
 pub fn level_in(pin: u32) -> bool {
     check_pin(pin);
-    // SAFETY: GPIO_IN, a read without side effects.
-    let v = unsafe { read32(IN) };
-    v & (1 << pin) != 0
+    let (bank, bit) = bank_bit(pin);
+    // SAFETY: GPIO_IN / GPIO_IN1, a read without side effects.
+    let v = unsafe { read32(IN[bank]) };
+    v & bit != 0
+}
+/// Stop driving `pin` (the pad floats or follows its pull).
+pub fn output_disable(pin: u32) {
+    check_pin(pin);
+    let (bank, bit) = bank_bit(pin);
+    // SAFETY: GPIO_ENABLE_W1TC of this pin's bank, a write-1-to-clear of one bit.
+    unsafe { write32(ENABLE_W1TC[bank], bit) };
+}
+
+/// Internal resistor on a pad (FUN_PU / FUN_PD).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pull {
+    None,
+    Up,
+    Down,
+}
+/// Drive strength (FUN_DRV, 0 weakest .. 3 strongest; IDF's default is 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drive {
+    Cap0 = 0,
+    Cap1 = 1,
+    Cap2 = 2,
+    Cap3 = 3,
+}
+/// A pad's IO_MUX setup for the GPIO matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pad {
+    pub input: bool,
+    pub pull: Pull,
+    pub drive: Drive,
+}
+/// The IO_MUX word for `p`, from the pad's `old` word: the function select goes to GPIO (function 1, which is what the
+/// matrix needs) and the other bits stay.
+pub const fn pad_word(old: u32, p: Pad) -> u32 {
+    let mut w = old & !(MCU_SEL_MASK | FUN_IE | FUN_PU | FUN_PD | FUN_DRV_MASK);
+    w |= MCU_SEL_GPIO | ((p.drive as u32) << 10);
+    if p.input {
+        w |= FUN_IE;
+    }
+    match p.pull {
+        Pull::None => {}
+        Pull::Up => w |= FUN_PU,
+        Pull::Down => w |= FUN_PD,
+    }
+    w
+}
+/// Set a pad's function, input enable, pull and drive strength.
+pub fn configure_pad(pin: u32, p: Pad) {
+    check_pin(pin);
+    let addr = IO_MUX + 4 + 4 * pin as usize;
+    // SAFETY: the IO_MUX word of a valid pad; read-modify-write of this pad only.
+    unsafe { write32(addr, pad_word(read32(addr), p)) };
+}
+
+/// Why a routing request was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteError {
+    /// No such pad (0..54).
+    Pin,
+    /// A signal number outside what the matrix has for this direction.
+    Signal,
+    /// A CORE_GPIO signal: U-mode owns that bundle (#609, #622), the kernel never routes a pad to or from it.
+    CoreGpio,
+}
+/// Where a pad's output enable comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Oen {
+    /// The peripheral decides (UART TX, SPI MOSI, ...).
+    Peripheral,
+    /// GPIO_ENABLE: the pad drives while the bit is set (`route_output` sets it).
+    Gpio,
+}
+/// FUNCn_OUT_SEL_CFG word for routing output `signal` to a pad. Signal 256 (the plain GPIO output) is `output`'s.
+pub const fn out_sel_word(signal: u32, oen: Oen, invert: bool) -> Result<u32, RouteError> {
+    if signal >= 256 {
+        return Err(RouteError::Signal);
+    }
+    if signal >= *CORE_GPIO_OUT.start() && signal <= *CORE_GPIO_OUT.end() {
+        return Err(RouteError::CoreGpio);
+    }
+    let mut w = signal & OUT_SEL_MASK;
+    if invert {
+        w |= OUT_INV;
+    }
+    if matches!(oen, Oen::Gpio) {
+        w |= OEN_FROM_GPIO;
+    }
+    Ok(w)
+}
+/// FUNCm_IN_SEL_CFG word for feeding input `signal` from `pin` through the matrix: pad [5:0], IN_INV_SEL bit 6,
+/// SIG_IN_SEL bit 7 (1 = through the matrix, not the IO_MUX bypass).
+pub const fn in_sel_word(signal: u32, pin: u32, invert: bool) -> Result<u32, RouteError> {
+    if signal == 0 || signal > 255 {
+        return Err(RouteError::Signal);
+    }
+    if signal >= *CORE_GPIO_IN.start() && signal <= *CORE_GPIO_IN.end() {
+        return Err(RouteError::CoreGpio);
+    }
+    if pin as usize >= PADS {
+        return Err(RouteError::Pin);
+    }
+    Ok(pin | (1 << 7) | if invert { 1 << 6 } else { 0 })
+}
+/// Route peripheral output `signal` to `pin`. The pad becomes a GPIO-function pad with the input path left as it was;
+/// with `Oen::Gpio` the pad's GPIO_ENABLE bit is set as well.
+pub fn route_output(pin: u32, signal: u32, oen: Oen, invert: bool) -> Result<(), RouteError> {
+    if pin as usize >= PADS {
+        return Err(RouteError::Pin);
+    }
+    let word = out_sel_word(signal, oen, invert)?;
+    let (bank, bit) = bank_bit(pin);
+    let mux = IO_MUX + 4 + 4 * pin as usize;
+    // SAFETY: matrix, IO_MUX and GPIO_ENABLE registers of a valid pin; the signal passed the CORE_GPIO check.
+    unsafe {
+        write32(FUNC_OUT_SEL_CFG + 4 * pin as usize, word);
+        modify32(mux, MCU_SEL_MASK, MCU_SEL_GPIO);
+        if matches!(oen, Oen::Gpio) {
+            write32(ENABLE_W1TS[bank], bit);
+        }
+    }
+    Ok(())
+}
+/// Feed peripheral input `signal` from `pin` through the matrix; the pad's input path is switched on.
+pub fn route_input(pin: u32, signal: u32, invert: bool) -> Result<(), RouteError> {
+    let word = in_sel_word(signal, pin, invert)?;
+    let mux = IO_MUX + 4 + 4 * pin as usize;
+    // SAFETY: matrix and IO_MUX registers of a valid pin and a signal that passed the CORE_GPIO check.
+    unsafe {
+        modify32(mux, MCU_SEL_MASK, MCU_SEL_GPIO | FUN_IE);
+        write32(FUNC_IN_SEL_CFG + 4 * signal as usize, word);
+    }
+    Ok(())
+}
+
+/// Matrix signal numbers (soc/gpio_sig_map.h, ESP32-P4), pinned by the tests below.
+pub mod sig {
+    /// UART1_TXD_PAD_OUT_IDX / UART1_RXD_PAD_IN_IDX.
+    pub const U1TXD_OUT: u32 = 13;
+    pub const U1RXD_IN: u32 = 13;
+    /// SDMMC slot 1 goes through the matrix; the header names its signals SD_CARD_C*_2 (slot 0 is IO_MUX only, pads 39..48).
+    /// Out and in numbers are equal: SD_CARD_CCLK_2_PAD_OUT_IDX, SD_CARD_CCMD_2_PAD_{IN,OUT}_IDX, SD_CARD_CDATA<n>_2_PAD_{IN,OUT}_IDX.
+    pub const SD1_CCLK_OUT: u32 = 0;
+    pub const SD1_CCMD: u32 = 1;
+    /// SD_CARD_CDATA0..7_2 (0..=7).
+    pub const fn sd1_data(n: u32) -> u32 {
+        assert!(n < 8);
+        2 + n
+    }
+    /// SD_CARD_DETECT_N_2 / INT_N_2 / WRITE_PRT_2 (inputs only).
+    pub const SD1_DETECT_N_IN: u32 = 127;
+    pub const SD1_INT_N_IN: u32 = 129;
+    pub const SD1_WRITE_PRT_IN: u32 = 131;
 }
 
 /// The dedicated-GPIO ("CORE_GPIO") signals of the GPIO matrix (gpio_sig_map.h): outputs 214-241
@@ -43,8 +223,6 @@ pub fn level_in(pin: u32) -> bool {
 /// assertion (#622).
 pub const CORE_GPIO_OUT: core::ops::RangeInclusive<u32> = 214..=241;
 pub const CORE_GPIO_IN: core::ops::RangeInclusive<u32> = 214..=245;
-/// SOC_GPIO_PIN_COUNT.
-pub const PADS: usize = 55;
 // Signal n's GPIO_FUNCn_IN_SEL_CFG_REG is at + 4 * n (FUNC1 = GPIO + 0x15C, FUNC214 = GPIO + 0x4B0; there is no FUNC0).
 const FUNC_IN_SEL_CFG: usize = GPIO + 0x158;
 const IN_SEL_MASK: u32 = 0x3F;
@@ -104,6 +282,79 @@ mod tests {
         assert_eq!(FUNC_IN_SEL_CFG + 4 * 214, 0x500E_04B0); // GPIO_FUNC214_IN_SEL_CFG_REG
         assert_eq!(FUNC_IN_SEL_CFG + 4 * 245, 0x500E_052C); // GPIO_FUNC245_IN_SEL_CFG_REG
         assert_eq!(FUNC_OUT_SEL_CFG + 4 * 54, 0x500E_0630); // GPIO_FUNC54_OUT_SEL_CFG_REG
+    }
+
+    #[test]
+    fn banks_split_at_32() {
+        assert_eq!(bank_bit(0), (0, 1));
+        assert_eq!(bank_bit(31), (0, 1 << 31));
+        assert_eq!(bank_bit(32), (1, 1));
+        assert_eq!(bank_bit(54), (1, 1 << 22));
+    }
+
+    #[test]
+    #[should_panic]
+    fn pin_55_does_not_exist() {
+        bank_bit(55);
+    }
+
+    #[test]
+    fn bank_registers_match_the_v1_headers() {
+        assert_eq!(
+            [OUT_W1TS[1], OUT_W1TC[1], ENABLE_W1TS[1], ENABLE_W1TC[1], IN[1]],
+            [0x500E_0014, 0x500E_0018, 0x500E_0030, 0x500E_0034, 0x500E_0040]
+        );
+        assert_eq!(
+            [OUT_W1TS[0], OUT_W1TC[0], ENABLE_W1TS[0], ENABLE_W1TC[0], IN[0]],
+            [0x500E_0008, 0x500E_000C, 0x500E_0024, 0x500E_0028, 0x500E_003C]
+        );
+        assert_eq!(IO_MUX + 4 + 4 * 54, 0x500E_10DC); // PERIPHS_IO_MUX_U_PAD_GPIO54
+    }
+
+    #[test]
+    fn matrix_signal_numbers_are_the_idf_ones() {
+        assert_eq!((sig::U1TXD_OUT, sig::U1RXD_IN), (13, 13));
+        assert_eq!((sig::SD1_CCLK_OUT, sig::SD1_CCMD), (0, 1));
+        for n in 0..8 {
+            assert_eq!(sig::sd1_data(n), 2 + n);
+        }
+        assert_eq!(sig::sd1_data(7), 9);
+        assert_eq!((sig::SD1_DETECT_N_IN, sig::SD1_INT_N_IN, sig::SD1_WRITE_PRT_IN), (127, 129, 131));
+    }
+
+    #[test]
+    fn output_words() {
+        assert_eq!(out_sel_word(sig::U1TXD_OUT, Oen::Peripheral, false), Ok(13));
+        assert_eq!(out_sel_word(sig::U1TXD_OUT, Oen::Gpio, true), Ok(13 | 1 << 9 | 1 << 10));
+        assert_eq!(out_sel_word(256, Oen::Gpio, false), Err(RouteError::Signal));
+        assert_eq!(out_sel_word(213, Oen::Peripheral, false), Ok(213));
+        assert_eq!(out_sel_word(214, Oen::Peripheral, false), Err(RouteError::CoreGpio));
+        assert_eq!(out_sel_word(241, Oen::Peripheral, false), Err(RouteError::CoreGpio));
+        assert_eq!(out_sel_word(242, Oen::Peripheral, false), Ok(242));
+    }
+
+    #[test]
+    fn input_words() {
+        assert_eq!(in_sel_word(sig::U1RXD_IN, 15, false), Ok(15 | 1 << 7));
+        assert_eq!(in_sel_word(sig::U1RXD_IN, 54, true), Ok(54 | 1 << 7 | 1 << 6));
+        assert_eq!(in_sel_word(0, 15, false), Err(RouteError::Signal)); // there is no FUNC0_IN_SEL
+        assert_eq!(in_sel_word(256, 15, false), Err(RouteError::Signal));
+        assert_eq!(in_sel_word(13, 55, false), Err(RouteError::Pin));
+        assert_eq!(in_sel_word(214, 1, false), Err(RouteError::CoreGpio));
+        assert_eq!(in_sel_word(245, 1, false), Err(RouteError::CoreGpio));
+        assert_eq!(in_sel_word(246, 1, false), Ok(1 | 1 << 7));
+        // The register of signal 13 (FUNC13_IN_SEL_CFG_REG).
+        assert_eq!(FUNC_IN_SEL_CFG + 4 * 13, 0x500E_018C);
+    }
+
+    #[test]
+    fn pad_words() {
+        let p = Pad { input: true, pull: Pull::Up, drive: Drive::Cap3 };
+        assert_eq!(pad_word(0, p), 1 << 12 | FUN_IE | FUN_PU | 3 << 10);
+        let p = Pad { input: false, pull: Pull::Down, drive: Drive::Cap0 };
+        // Stale function, input, pull-up and drive bits go; unrelated bits (here bit 0, SLP_OE) stay.
+        assert_eq!(pad_word(0x7 << 12 | FUN_IE | FUN_PU | 3 << 10 | 1, p), 1 << 12 | FUN_PD | 1);
+        assert_eq!(pad_word(0, Pad { input: false, pull: Pull::None, drive: Drive::Cap2 }), 1 << 12 | 2 << 10);
     }
 
     #[test]
