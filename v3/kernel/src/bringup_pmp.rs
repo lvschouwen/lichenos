@@ -475,7 +475,7 @@ fn syscall_perf(udata: usize) {
     begin("perf.syscall");
     pmp::apply(addrs().0, udata, UPAGE);
     if src() != Src::Mcycle {
-        kprintln!("perf: syscall.local skipped: no cycle counter");
+        kprintln!("perf: kernel.syscall.local skipped: no cycle counter");
         return;
     }
     const SAMPLES: usize = 256;
@@ -485,7 +485,7 @@ fn syscall_perf(udata: usize) {
     // SAFETY: as above.
     unsafe { bp_write_counteren(0) };
     if u.echoes as usize != SAMPLES || u.fault.is_some() {
-        kprintln!("perf: syscall.local skipped: {} echoes, fault {}", u.echoes, u.fault.is_some());
+        kprintln!("perf: kernel.syscall.local skipped: {} echoes, fault {}", u.echoes, u.fault.is_some());
         return;
     }
     let mut s = [0u32; SAMPLES];
@@ -494,7 +494,7 @@ fn syscall_perf(udata: usize) {
         *v = unsafe { core::ptr::read_volatile((udata + 4 * i) as *const u32) };
     }
     print_perf(
-        "syscall.local",
+        "kernel.syscall.local",
         &mut s,
         "U rdcycle around one echo ecall (two rdcycle included), only the 10 ms run_u watchdog tick",
     );

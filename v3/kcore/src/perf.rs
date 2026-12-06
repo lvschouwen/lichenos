@@ -92,6 +92,33 @@ pub fn pct_x100(part: u64, whole: u64) -> u64 {
     (part as u128 * 10_000 / whole as u128).min(10_000) as u64
 }
 
+/// Microseconds, shown as milliseconds with three decimals (`1.234`): a metric whose target is in ms (#663). A u32:
+/// 71 minutes of microseconds, and 32-bit division is a few instructions on this core where 64-bit is a library call.
+#[derive(Clone, Copy)]
+pub struct Ms3(pub u32);
+impl fmt::Display for Ms3 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{:03}", self.0 / 1000, self.0 % 1000)
+    }
+}
+
+/// CPU cycles at `hz` as whole microseconds, rounded (0 for an unknown clock).
+pub fn cycles_to_us(cycles: u32, hz: u64) -> u64 {
+    if hz == 0 {
+        return 0;
+    }
+    (cycles as u64 * 1_000_000 + hz / 2) / hz
+}
+
+/// Microseconds from the stage's jump to `kernel ready` (#663): the mtime ticks from the BootInfo stamp to the boot
+/// epoch's start, at that epoch's rate (mtime changes rate at the 360 MHz switch, so the later part is the kernel
+/// clock's own `since_epoch_us`). `jump` after the epoch start (a bad stamp) counts as 0 rather than wrapping. One
+/// 64-bit division only (this is in the prod image, the load window is full); saturates at `u32::MAX` (71 minutes).
+pub fn jump_to_ready_us(jump_mtime: u64, epoch_mtime0: u64, epoch_hz: u64, since_epoch_us: u64) -> u32 {
+    let gap = epoch_mtime0.saturating_sub(jump_mtime).saturating_mul(1_000_000).checked_div(epoch_hz).unwrap_or(0);
+    u32::try_from(gap.saturating_add(since_epoch_us)).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -156,5 +183,25 @@ mod tests {
         assert_eq!(pct_x100(1, 0), 0);
         // a whole second of PSRAM at the 120 MHz x16 DDR wire rate does not overflow
         assert_eq!(mb_s_x100(480_000_000, 1_000_000), 48_000);
+    }
+
+    #[test]
+    fn fault_containment_units() {
+        // 1800 cycles at 360 MHz are 5 us; 36 000 are 100 us, written as ms with three decimals.
+        assert_eq!(cycles_to_us(1800, 360_000_000), 5);
+        assert_eq!(cycles_to_us(36_000, 360_000_000), 100);
+        assert_eq!(cycles_to_us(5, 0), 0);
+        assert_eq!(format!("{}", Ms3(cycles_to_us(36_000, 360_000_000) as u32)), "0.100");
+        assert_eq!(format!("{}", Ms3(1_234_567)), "1234.567");
+        assert_eq!(format!("{}", Ms3(0)), "0.000");
+    }
+    #[test]
+    fn jump_to_ready_adds_the_two_clock_generations() {
+        // 2 ms of boot clock (40 MHz) between the jump and the epoch start, then 600 ms of kernel clock.
+        assert_eq!(jump_to_ready_us(1_000, 81_000, 40_000_000, 600_000), 2_000 + 600_000);
+        // a stamp after the epoch start does not wrap
+        assert_eq!(jump_to_ready_us(90_000, 81_000, 40_000_000, 600_000), 600_000);
+        assert_eq!(jump_to_ready_us(0, 40_000_000, 0, 7), 7); // unknown rate: only the kernel's own part
+        assert_eq!(jump_to_ready_us(0, u64::MAX, 40_000_000, 0), u32::MAX); // saturates
     }
 }

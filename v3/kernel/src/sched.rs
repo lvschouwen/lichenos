@@ -240,6 +240,10 @@ pub struct SwitchPerf {
     /// The last tick-driven switch, mcycle from the entry stamp at: on_trap's start, the tick handled (rearm and
     /// budget), the supervisor done, the next process scheduled (PMP reload included). Printed as a breakdown.
     pub marks: [u32; 4],
+    /// mcycle from the trap entry stamp of a U-mode fault to the next process scheduled (#663): the victim ended
+    /// (handles released, view dropped, memory reclaimed where `reclaim` is on) and the PMP loaded for its successor.
+    /// The restore path and mret are not included, as for `switch`.
+    pub fault: Samples,
 }
 
 /// One hart's process kernel. The switch samples live apart, in `PERF`.
@@ -378,6 +382,7 @@ static PERF: [Global<SwitchPerf>; HARTS] = [const {
         last_pmp: (0, 0),
         pending: false,
         marks: [0; 4],
+        fault: Samples::new(),
     })
 }; HARTS];
 
@@ -477,6 +482,8 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     let (irq, code) = (cause.interrupt, cause.code as usize);
     let mut switch = false;
     let mut tick = false;
+    #[cfg(feature = "perf")]
+    let mut faulted = false;
     if irq {
         if platform::is_timer_irq(code) {
             platform::timer_rearm();
@@ -500,6 +507,10 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
         switch = syscall::dispatch(k, cur);
     } else {
         let pc = k.procs[cur].ctx.pc;
+        #[cfg(feature = "perf")]
+        {
+            faulted = true;
+        }
         end_proc(k, cur, End::Fault { cause: code, tval: mtval, pc });
     }
     // After the trap's own outcome, so a fault or an exit keeps its cause; any trap can end a process that is over.
@@ -515,6 +526,11 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
         return &mut k.procs[cur].ctx;
     }
     let next = schedule(k);
+    #[cfg(feature = "perf")]
+    if faulted {
+        // SAFETY: this hart's samples; trap context, the only reference.
+        unsafe { perf() }.fault.push((csr::mcycle() as u32).wrapping_sub(entry));
+    }
     // A switch that ended a process zeroed its memory inside the trap: not a switch cost, so no sample.
     let ended = k.procs[cur].state == State::Ended;
     if tick && k.current != cur && !ended {

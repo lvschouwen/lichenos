@@ -176,6 +176,11 @@ mod stage {
         // SAFETY: core 1 waits in its mailbox loop (it does not touch its table until OP_LIFE); the only reference.
         let k = unsafe { sched::of(1) };
         k.reset();
+        #[cfg(feature = "perf")]
+        {
+            // SAFETY: as `k`, core 1 is in its mailbox loop; the fault samples of an earlier stage are not this one's.
+            unsafe { sched::perf_of(1) }.fault.n = 0;
+        }
         k.sup = Supervisor::Life;
         k.reclaim = true;
         let boot = up && (0..WORKERS).all(|i| reaper::start_boot(k, i, NAMES[i], IMAGES[i], [0; 4]).is_ok());
@@ -210,6 +215,8 @@ mod stage {
         let alive = d.residents_alive();
         record(t, "life.resident", Some(alive), format_args!("{WORKERS} PSRAM processes alive on core 1 after 50 ms"));
         rogue_rows(t, &mut d, m1);
+        #[cfg(feature = "perf")]
+        fault_samples(t, &mut d, m1);
         begin("life.loop");
         let c0 = reaper::counters();
         let t0 = hw::clint::mtime();
@@ -234,6 +241,70 @@ mod stage {
             ),
         );
         stop(t, &mut d, m0);
+        // Core 1 is back in its mailbox loop (the stop reply): its samples are core 0's to read.
+        #[cfg(feature = "perf")]
+        {
+            // SAFETY: as `k` above, core 1 is done with its samples.
+            fault_line(unsafe { sched::perf_of(1) });
+        }
+    }
+
+    /// Rogue faults the p95 of `kernel.fault_containment` is taken over (#663): the `life.fault` case above is the
+    /// first, these are the rest of one set of `FAULTS`.
+    #[cfg(feature = "perf")]
+    const FAULTS: usize = 32;
+
+    /// More rogue lives that end in the same fault as `life.fault`; core 1 stamps each (`SwitchPerf::fault`).
+    #[cfg(feature = "perf")]
+    fn fault_samples(t: &mut Tally, d: &mut Driver, m1: Mem) {
+        begin("life.fault_perf");
+        let w0 = lichen_kcore::life::link_slot(0).map_or(0, |s| s.data) + CRASH_OFFSET;
+        let mut good = 0;
+        for _ in 1..FAULTS {
+            d.freed &= !(1 << ROGUE);
+            let end = d.start(ROGUE, "rogue", [rogue::CRASH, w0, 0, 0]).then(|| d.end_and_reap(ROGUE)).flatten();
+            good += matches!(end, Some(End::Fault { cause: 7, tval, .. }) if tval == w0) as usize;
+        }
+        let m = reaper::mem();
+        record(
+            t,
+            "life.fault_perf",
+            Some(good == FAULTS - 1 && m == m1),
+            format_args!(
+                "{good} of {} more rogue faults ended as the first did, mem {} KB in {} blocks",
+                FAULTS - 1,
+                m.bytes / 1024,
+                m.blocks
+            ),
+        );
+    }
+
+    /// The PERF line of the fault samples: trap entry of a U fault to the next process scheduled, on core 1.
+    #[cfg(feature = "perf")]
+    fn fault_line(p: &mut sched::SwitchPerf) {
+        use lichen_kcore::perf::{self, Ms3, Us100};
+        let hz = crate::timebase::hz();
+        let s = &mut p.fault.buf[..p.fault.n];
+        let n = s.len();
+        let (lo, hi) = (s.iter().copied().min().unwrap_or(0), s.iter().copied().max().unwrap_or(0));
+        let Some((med, p95)) = perf::median_p95(s) else {
+            crate::kprintln!("perf: kernel.fault_containment: no fault sample, no PERF line");
+            return;
+        };
+        let us = |c: u32| Us100(perf::cycles_to_us100(c, hz));
+        crate::kprintln!(
+            "perf: kernel.fault_containment = core 1 U fault, trap entry stamp to the next process scheduled (victim \
+             ended, PSRAM view dropped, PMP reloaded; restore and mret not included); cycles at the mtime rate"
+        );
+        crate::kprintln!(
+            "PERF kernel.fault_containment median_us={} p95_us={} min_us={} max_us={} p95_ms={} n={n} median_cycles={med} \
+             cpu_hz={hz}",
+            us(med),
+            us(p95),
+            us(lo),
+            us(hi),
+            Ms3(perf::cycles_to_us(p95, hz) as u32)
+        );
     }
 
     /// One kill/reap/start cycle of worker `i`.

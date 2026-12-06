@@ -23,6 +23,17 @@ v2_source = "#205"
 target = 2000
 ratchet = false
 
+["boot.kernel_ready"]
+# Stage jump (BootInfo mtime) to the `kernel ready` line, printed by prod's boot (#663): the kernel's own boot only, the
+# ROM and the stage come before it. The target is a placeholder inside boot.first_frame's 2000 ms (the report format needs
+# one), not a measurement: set it from the first flashed prod reading (run 4).
+key = "ms"
+direction = "lower"
+v2 = "todo"
+v2_source = "n/a, v2 has no comparable stamp (#205 stamps the first frame, boot.first_frame)"
+target = 1000
+ratchet = false
+
 ["boot.launcher"]
 key = "ms"
 direction = "lower"
@@ -309,13 +320,16 @@ ratchet = false
 
 ["kernel.mailbox_rtt"]
 # Core 0 -> core 1 -> core 0 message round trip over the SPSC mailbox (#612 checkpoint 3), polled, no syscall work:
-# the transport under kernel.syscall.xcore (#619). The target is from a measurement, not from v2: p95 11.12 us at the
-# 40 MHz boot clock (4f4bf99b, e3733a9e); it tightens once the kernel runs the CPU at 360 MHz.
+# the transport under kernel.syscall.xcore (#619). Measured at the production clock (CPU 360 MHz, PSRAM 120 MHz, load-ram
+# check-a runs of the #659 W3 builds, #683): p95 1.49-1.60 us, median 1.49-1.57. The old target of 15 us came from the
+# 40 MHz boot clock (p95 11.12 us) and could not catch a regression any more. Target with about 60 % headroom over the
+# worst p95; the stretch is the best measurement.
 key = "p95_us"
 direction = "lower"
 v2 = "todo"
 v2_source = "n/a, v2 has no cross-core mailbox; target set from the v3 measurement"
-target = 15
+target = 2.5
+stretch = 1.5
 ratchet = false
 
 ["kernel.ipi_rtt"]
