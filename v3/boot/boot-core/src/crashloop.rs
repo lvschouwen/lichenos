@@ -20,15 +20,23 @@
 //! From 3 on BootInfo carries FLAG_CRASH, and from 6 on, when the policy has nowhere better to go, the stage prints the
 //! download-mode hint. Nothing halts: the kernel resets after every crash on a stage boot. The last row takes turns by
 //! the jumps the stage itself counts in LP_STORE13 (`select::backstop_next` keeps two saturated counts apart), and by
-//! the count only on a tie: an image that hangs before `ready` never moves the count (review-685 L1).
+//! the count only on a tie: a count alone could pin one slot (review-685 L1: before #696 an image that hung before
+//! `ready` never moved it; now the stage counts that RWDT reset, but a full count only steps between 14 and 15).
 //!
 //! The preferred slot's TRIAL is bounded by its attempts, not by this count, and is never overridden (the other slot's
 //! TRIAL, select rule 3, has no attempt limit, so the count governs it). Its
 //! crashes would land on the slot after it, so two boots start a new run (`Crashes::fresh`, the stage clears
 //! LP_STORE12/14 before the jump): a trial's first jump, and the first jump to the fallback after a trial ran out of
-//! attempts. The count this boot sees is the stored one plus one when this boot follows an RWDT reset (the kernel adds
-//! that one only later, in its `ready`), or the normal choice's unconfirmed jumps in LP_STORE13 if that is more: a
-//! kernel that dies before `ready` every boot records nothing, and only the jumps move.
+//! attempts. The count this boot sees is the stored one plus one when this boot follows an RWDT reset the store has
+//! not counted (the stage writes that one before the jump), or the normal choice's unconfirmed jumps in LP_STORE13 if
+//! that is more: a kernel that dies before `ready` records nothing itself, and its jumps move as the stage's count.
+//!
+//! One crash, one count (#696): the stage owns the record's this-boot mark (bit 0 of LP_STORE14, kcore `crash`), the
+//! only code that runs on every boot. A mark it finds was set by the boot just before (the stage clears it before
+//! every jump, `store_next`), so an RWDT reset with the mark set is the tail of a crash that boot recorded and adds
+//! nothing; without the mark (no record, a wedge, a hang before the kernel's `arm`) the stage counts the RWDT reset in
+//! the store itself, as a hang record. The mark is outside the record's check and each write changes one word, so a
+//! reset in between leaves the old record or the new one, never a torn one (#676 review-L1).
 use crate::bootinfo;
 use crate::bootstate::{Reason, Record};
 use crate::select::{self, Backstop, Candidate, Choice, Eff, Mode, Order};
@@ -39,6 +47,10 @@ pub const OTHER_SAFE_AT: u32 = 9;
 
 /// kcore crash.rs `TAG`, in bits 31..24 of LP_STORE12.
 pub const CRASH_TAG: u32 = 0xC7;
+/// kcore crash.rs: `Kind::Hang`'s bits, `CODE_RWDT`, `COUNT_MAX`.
+const KIND_HANG: u32 = 2;
+const CODE_RWDT: u32 = 7;
+const COUNT_MAX: u32 = 15;
 /// ROM reset reasons that are the RWDT's (kcore crash.rs `RWDT_RESETS`): HP_SYS_LP_WDT_RESET, HP_CORE_LP_WDT_RESET,
 /// CHIP_LP_WDT_RESET.
 pub const RWDT_RESETS: [u32; 3] = [9, 13, 16];
@@ -46,13 +58,37 @@ pub const RWDT_RESETS: [u32; 3] = [9, 13, 16];
 /// The crash count in the kernel's record words [LP_STORE12, LP_STORE14]; 0 for no record (power-on, foreign, bad
 /// check). Word 0: tag 31..24, count 23..20, kind 19..18, ..., check 3..0 (kcore `Record::encode`).
 pub fn stored_count(w: [u32; 2]) -> u32 {
-    let high = w[0] & !0xF;
-    let x = high ^ w[1] ^ (w[1] >> 16) ^ 0x5A5A;
-    let check = (x ^ (x >> 4) ^ (x >> 8) ^ (x >> 12)) & 0xF;
-    if w[0] >> 24 != CRASH_TAG || w[0] & 0xF != check || (w[0] >> 18) & 3 == 3 {
+    if w[0] >> 24 != CRASH_TAG || w[0] & 0xF != check(w[0], w[1]) || (w[0] >> 18) & 3 == 3 {
         return 0;
     }
     (w[0] >> 20) & 0xF
+}
+
+/// kcore crash.rs `check`: over word 0's high bits and word 1 without its this-boot mark.
+fn check(w0: u32, w1: u32) -> u32 {
+    let w1 = w1 & !1;
+    let x = w0 & !0xF ^ w1 ^ (w1 >> 16) ^ 0x5A5A;
+    (x ^ (x >> 4) ^ (x >> 8) ^ (x >> 12)) & 0xF
+}
+
+/// The record's this-boot mark: set by the crash the boot before recorded (kcore `on_crash`).
+pub fn marked(w: [u32; 2]) -> bool {
+    stored_count(w) != 0 && w[1] & 1 != 0
+}
+
+/// The words to write before the jump (#696), None to keep the store: for an RWDT reset the store has not counted
+/// (`counted`), a hang record one up (kcore `next_count`; core 0, code `CODE_RWDT`, the epc word kept so only LP_STORE12
+/// changes); else the boot before's this-boot mark cleared (only LP_STORE14 changes).
+pub fn store_next(w: [u32; 2], counted: bool) -> Option<[u32; 2]> {
+    if counted {
+        let n = stored_count(w);
+        let w1 = if n == 0 { 0 } else { w[1] };
+        let n = if n >= COUNT_MAX { COUNT_MAX - 1 } else { n + 1 };
+        let high = CRASH_TAG << 24 | n << 20 | KIND_HANG << 18 | CODE_RWDT << 4;
+        Some([high | check(high, w1), w1])
+    } else {
+        marked(w).then_some([w[0], w[1] & !1])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,7 +113,7 @@ pub fn level(count: u32) -> Level {
 pub struct Crashes {
     /// The kernel's stored count (`stored_count`).
     pub stored: u32,
-    /// This boot follows an RWDT reset (core 0's reset reason is in `RWDT_RESETS`).
+    /// This boot follows an RWDT reset that the store has not counted (#696: the boot before recorded no crash).
     pub rwdt: bool,
     /// The normal first choice's unconfirmed jumps (LP_STORE13): a kernel that dies before it can record anything
     /// (before its `ready`) still adds one per boot here.
@@ -127,9 +163,11 @@ pub struct Seen {
     pub store: u32,
     pub seq: u32,
     pub back: Backstop,
-    /// `stored_count` of LP_STORE12/14.
+    /// LP_STORE12/14 as read, and their `stored_count`.
+    pub crash: [u32; 2],
     pub stored: u32,
-    /// This boot follows an RWDT reset (core 0's reset reason is in `RWDT_RESETS`).
+    /// This boot follows an RWDT reset (core 0's reset reason is in `RWDT_RESETS`) and the boot before recorded no
+    /// crash (no this-boot mark, #696): the stage counts it.
     pub rwdt: bool,
 }
 
@@ -154,8 +192,9 @@ impl Seen {
             store,
             seq,
             back: Backstop::decode(store, seq),
+            crash,
             stored: stored_count(crash),
-            rwdt: RWDT_RESETS.contains(&reset_reason),
+            rwdt: RWDT_RESETS.contains(&reset_reason) && !marked(crash),
         }
     }
 
@@ -216,8 +255,9 @@ fn crash(n: Choice, s: &Seen, count: u32) -> After {
             After::Try { other: Candidate { slot: other, mode: mode(false) }, fallback }
         }
         // the last row: both take turns SAFE, the one the stage jumped to less often first, on a tie by the count's
-        // parity. A boot that hangs before `ready` moves the jumps but not the count, one that confirms clears the
-        // jumps but its crash moves the count, so neither can pin one slot (review-685 L1).
+        // parity. A boot that hangs before `ready` moves the jumps (and the count only by the stage's RWDT count,
+        // which steps 14/15 once full), one that confirms clears the jumps but its crash moves the count, so neither
+        // can pin one slot (review-685 L1).
         Level::OtherSafe if last_row_other(s.back.jumps[other as usize], s.back.jumps[n.slot as usize & 1], count) => {
             After::Try { other: Candidate { slot: other, mode: mode(true) }, fallback }
         }
@@ -245,7 +285,7 @@ pub fn resolve(after: After, verify: &mut dyn FnMut(u8) -> Result<(), Reason>) -
 }
 
 /// Everything the stage decides after the normal choice: the boot, its BootInfo flags, the LP_STORE13 value to write
-/// before the jump, and whether to clear LP_STORE12/14 first.
+/// before the jump, and whether to clear LP_STORE12/14 first or what to write there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finished {
     pub choice: Choice,
@@ -253,6 +293,8 @@ pub struct Finished {
     pub flags: u8,
     pub backstop: u32,
     pub clear_crash: bool,
+    /// Without a clear: `store_next`, the words to write to LP_STORE12/14 (#696).
+    pub crash_write: Option<[u32; 2]>,
 }
 
 /// The composition after `select::choose` (review-681 L3: `boot::select` and the host model both call this): the
@@ -267,7 +309,9 @@ pub fn finish(n: Choice, s: &Seen, verify: &mut dyn FnMut(u8) -> Result<(), Reas
         | (m.unknown as u8 * bootinfo::FLAG_UNKNOWN)
         | plan.flag;
     let backstop = select::backstop_next(s.store, s.seq, choice.slot, m.trial);
-    Ok(Finished { choice, plan, flags, backstop, clear_crash: plan.crashes.fresh })
+    let fresh = plan.crashes.fresh;
+    let crash_write = if fresh { None } else { store_next(s.crash, s.rwdt) };
+    Ok(Finished { choice, plan, flags, backstop, clear_crash: fresh, crash_write })
 }
 
 /// The download-mode hint is due: the policy is past SAFE and the boot is SAFE (it had no better slot to go to).
@@ -284,7 +328,18 @@ mod tests {
 
     fn seen(eff: [Eff; 2], p: u8, a: u32, back: Backstop, stored: u32) -> Seen {
         let store = back.encode(0);
-        Seen { eff, present: [true; 2], preferred: p, attempts: a, store, seq: 0, back, stored, rwdt: false }
+        Seen {
+            eff,
+            present: [true; 2],
+            preferred: p,
+            attempts: a,
+            store,
+            seq: 0,
+            back,
+            crash: [0; 2],
+            stored,
+            rwdt: false,
+        }
     }
 
     fn pick_s(s: &Seen, ok: [bool; 2]) -> Option<(Choice, Plan)> {
@@ -497,6 +552,7 @@ mod tests {
         assert_eq!(f.flags, bootinfo::FLAG_FALLBACK | bootinfo::FLAG_CRASH);
         assert_eq!(Backstop::decode(f.backstop, 7), Backstop { trial: 0, jumps: [0, 1] });
         assert!(!f.clear_crash);
+        assert_eq!(f.crash_write, None, "no record, no RWDT: nothing to write");
     }
 
     #[test]

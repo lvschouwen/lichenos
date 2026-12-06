@@ -220,6 +220,15 @@ pub fn crash_clear() {
     }
 }
 
+/// STORE14 first, as the kernel writes; `crashloop::store_next` changes one word, so a reset between is no tear.
+pub fn crash_write(w: [u32; 2]) {
+    // SAFETY: as `crash_clear`; the words are a record kcore decodes.
+    unsafe {
+        wr(LP_STORE14, w[1]);
+        wr(LP_STORE12, w[0]);
+    }
+}
+
 /// LP_SYSTEM_REG_SYS_CTRL_REG (0x50110008): FORCE_DOWNLOAD_BOOT is bit 2 (lp_system_reg.h hw_ver1 and hw_ver3). No IDF
 /// code drives it on the P4 (the S2/S3 equivalent is RTC_CNTL_FORCE_DOWNLOAD_BOOT in usb_console.c), so the bench
 /// result is the evidence: see pack.sh --dltest.

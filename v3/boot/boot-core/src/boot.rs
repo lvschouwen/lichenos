@@ -41,6 +41,8 @@ pub struct Chosen {
     pub backstop: u32,
     /// Clear the kernel's crash record (LP_STORE12/14) before the jump: this boot starts a new run (`crashloop`).
     pub clear_crash: bool,
+    /// Else the words to write there (#696, `crashloop::store_next`): an RWDT reset counted, or a this-boot mark cleared.
+    pub crash_write: Option<[u32; 2]>,
 }
 
 /// Why nothing boots.
@@ -182,7 +184,14 @@ pub fn select<F: FlashRead, C: Console>(
         skipped_sha8,
         ..BootInfo::default()
     };
-    Ok(Chosen { choice, plan, info, backstop: fin.backstop, clear_crash: fin.clear_crash })
+    Ok(Chosen {
+        choice,
+        plan,
+        info,
+        backstop: fin.backstop,
+        clear_crash: fin.clear_crash,
+        crash_write: fin.crash_write,
+    })
 }
 
 /// The crash line (#681): what the store and the reset reason said, and the count the policy used.
@@ -542,11 +551,17 @@ mod tests {
         assert_eq!((c.info.slot, c.info.flags, c.clear_crash), (0, 0, false));
         assert!(t.contains("crash: store "), "{t}");
         assert!(t.contains(" count 2 rst 3 -> 2\n"), "{t}");
-        // 2 stored + this boot follows an RWDT reset = 3: SAFE
+        // 2 stored + this boot follows an RWDT reset = 3: SAFE, and the stage writes that count (#696)
         let (c, t) = at(2, 9);
         let c = c.unwrap();
+        assert_eq!(c.crash_write.map(crashloop::stored_count), Some(3));
+        assert_eq!(at(2, 3).0.unwrap().crash_write, None, "no RWDT reset, no mark: nothing to write");
         assert_eq!((c.info.slot, c.info.flags), (0, bootinfo::FLAG_SAFE | bootinfo::FLAG_CRASH));
         assert!(t.contains("-> 3\n"), "{t}");
+        // the boot before recorded its crash (the mark): the RWDT reset is its tail, only the mark is cleared
+        let marked = [crash_words(2)[0], 1];
+        let c = run_cfg(&mut v3(&a, &b, Some(r)), BootConfig { crash: marked, reset_reason: 9, ..CFG }).0.unwrap();
+        assert_eq!((c.info.flags, c.crash_write), (0, Some(crash_words(2))));
         let c = at(6, 3).0.unwrap();
         assert_eq!((c.info.slot, c.info.flags), (1, bootinfo::FLAG_FALLBACK | bootinfo::FLAG_CRASH));
         assert_eq!((c.info.skipped_slot, c.info.skip_reason), (0, Reason::CrashLoop as u8));
@@ -564,7 +579,7 @@ mod tests {
         let r = rec(1, [(State::Good, sha8_of(&a)), (State::Trial, sha8_of(&b))], 0);
         let (c, t) = run_cfg(&mut v3(&a, &b, Some(r)), BootConfig { crash: crash_words(5), ..CFG });
         let c = c.unwrap();
-        assert_eq!((c.info.slot, c.info.flags, c.clear_crash), (1, bootinfo::FLAG_TRIAL, true));
+        assert_eq!((c.info.slot, c.info.flags, c.clear_crash, c.crash_write), (1, bootinfo::FLAG_TRIAL, true, None));
         assert!(t.contains("(new run: the store is cleared)"), "{t}");
     }
 

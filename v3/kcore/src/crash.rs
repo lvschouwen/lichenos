@@ -18,7 +18,12 @@
 //! crash that records sets it; any later record before the next boot's `arm` finds it and keeps the store as it is.
 //! So a core stopped as a consequence of the other's crash (bench: core 1's code-3 stop, written after core 0's panic
 //! and its system reset) neither counts again nor lowers the count. The mark lives in the store, not in RAM, because
-//! the RAM once-flag did not stop that second record. `arm` clears it on every armed boot, before anything can crash.
+//! the RAM once-flag did not stop that second record. The stage clears it before every jump (#696, boot-core
+//! `crashloop::store_next`), so a mark the stage finds is the boot before's: an RWDT reset after a recorded crash is
+//! that crash's tail and the stage adds nothing, while an RWDT reset without one (a wedge, a hang before `arm`) is
+//! counted by the stage in the store. `arm` clears it too, for the boots without a stage (the health bench).
+//! The mark is outside the check, so clearing it is one word (LP_STORE14) and a reset mid-write tears nothing (#676
+//! review-L1: it used to restart the count at 1).
 use crate::trap::Cause;
 
 /// The RWDT's timeout once the kernel owns it (#616 design: prod 5 s).
@@ -83,11 +88,14 @@ pub struct Record {
     pub epc: u32,
     /// Crash resets in a row, this one included (1..=15, saturating).
     pub count: u8,
-    /// Recorded by the current boot (`on_crash`); the next boot's `arm` clears it (`at_arm`). The stage ignores it.
+    /// Recorded by the current boot (`on_crash`); the stage clears it before the next jump (#696), and `arm`
+    /// (`at_arm`) on a boot without a stage.
     pub this_boot: bool,
 }
 
-fn check(w0_high: u32, epc: u32) -> u32 {
+/// Over word 0's high bits and word 1 without its this-boot mark (boot-core `crashloop::check` mirrors it).
+fn check(w0_high: u32, w1: u32) -> u32 {
+    let epc = w1 & !1;
     let x = w0_high ^ epc ^ (epc >> 16) ^ 0x5A5A;
     (x ^ (x >> 4) ^ (x >> 8) ^ (x >> 12)) & 0xF
 }
@@ -110,7 +118,7 @@ impl Record {
 
     /// The two store words: [LP_STORE12, LP_STORE14].
     /// word 0: tag 31..24, count 23..20, kind 19..18, core 17, interrupt 16, cause 15..8, code 7..4, check 3..0.
-    /// word 1: epc 31..1, this boot 0 (an epc is at least 2-byte aligned). The check covers all of word 1.
+    /// word 1: epc 31..1, this boot 0 (an epc is at least 2-byte aligned). The check covers word 1 but the mark.
     pub fn encode(&self) -> [u32; 2] {
         let high = TAG << 24
             | (self.count.min(COUNT_MAX) as u32) << 20
@@ -169,7 +177,8 @@ pub fn on_crash(
 }
 
 /// An armed boot's start (core 0, before core 1 runs): the words that clear the previous boot's this-boot mark, so
-/// this boot's own first crash counts; None when there is nothing to change.
+/// this boot's own first crash counts; None when there is nothing to change (a stage boot: the stage cleared it).
+/// Only word 1 changes.
 pub fn at_arm(stored: [u32; 2]) -> Option<[u32; 2]> {
     Record::decode(stored).filter(|r| r.this_boot).map(|r| Record { this_boot: false, ..r }.encode())
 }
@@ -181,19 +190,23 @@ pub fn next_count(prev: Option<Record>) -> u8 {
     prev.map_or(1, |r| if r.count >= COUNT_MAX { COUNT_MAX - 1 } else { r.count + 1 })
 }
 
-/// When the `crash-test-late` bench image (#681) panics, after the confirm at `now`: while the stored count is below
-/// `LATE_FROM_COUNT` it crashes early (`early_ms` on, before stable, so the count grows); from there it waits past
-/// `STABLE_MS` so `stable()` clears the count first and the next crash starts a new run at 1. The count stays below
-/// the SAFE row (3), so SAFE is never reached.
+/// When the `crash-test-late` bench image (#681) panics, from the confirm at `now`: while the stored count is below
+/// `LATE_FROM_COUNT` it crashes early (`early_ms` on, before stable, so the count grows): `Some(time)`. From there it
+/// is late: `None` here, and the panic is armed by the watch's own stable step (`crash_test_late_after_stable`), so
+/// `stable()` has cleared the count first and the next crash starts a new run at 1 even when a late feed restarted
+/// the healthy run (681late L1: a fixed confirm + 600 s fell before a moved stable).
+/// From a stored count below `LATE_FROM_COUNT` the count stays below the SAFE row (3). A boot that starts at 2 or
+/// more (an inherited count, 3 and up included: that boot is SAFE already) is late at once, so its count only goes
+/// back to 1 (681late L2).
 pub const LATE_FROM_COUNT: u8 = 2;
 pub const LATE_SLACK_MS: u64 = 10_000;
-pub fn crash_test_late_at(count: u8, now: u64, early_ms: u64) -> (u64, bool) {
-    if count < LATE_FROM_COUNT {
-        (now + early_ms, false)
-    } else {
-        // `now` is the confirm (CONFIRM_MS up), so stable is STABLE_MS - CONFIRM_MS later.
-        (now + (STABLE_MS - CONFIRM_MS) + LATE_SLACK_MS, true)
-    }
+pub fn crash_test_late_at(count: u8, now: u64, early_ms: u64) -> Option<u64> {
+    (count < LATE_FROM_COUNT).then_some(now + early_ms)
+}
+
+/// The late panic's time, from the watch's stable step at `now`.
+pub fn crash_test_late_after_stable(now: u64) -> u64 {
+    now + LATE_SLACK_MS
 }
 
 /// May this crash reset the badge, or has the run of crash resets used the budget up (halt)?
@@ -201,7 +214,8 @@ pub fn may_reset(count: u8) -> bool {
     count <= RESET_BUDGET
 }
 
-/// Stop code of the Hang record a boot writes for the RWDT reset before it (no kernel code ran to record that one).
+/// Stop code of the Hang record the stage writes for an RWDT reset the store has not counted (#696; boot-core
+/// `crashloop::store_next`).
 pub const CODE_RWDT: u32 = 7;
 
 /// ROM reset reasons (esp_rom esp32p4 rom/rtc.h) that are the RWDT's: HP_SYS_LP_WDT_RESET (stage 0 RESET_SYSTEM, the
@@ -244,8 +258,8 @@ impl BootFacts {
         }
     }
 
-    /// Was this boot caused by the RWDT? Then it is counted as a hang (review-659-2d M1): a kernel that wedges after
-    /// every confirm writes no record itself, so the budget would never see it.
+    /// A stage boot caused by the RWDT. The stage has counted it as a hang unless the boot before recorded its crash
+    /// (review-659-2d M1, #696): the kernel only reports it.
     pub fn counts_rwdt_reset(&self) -> bool {
         self.stage && RWDT_RESETS.contains(&self.reset_reason)
     }
@@ -439,6 +453,15 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_is_outside_the_check() {
+        // #676 review-L1: clearing the mark is one word, so a reset between the two writes leaves a valid record
+        let marked = Record { this_boot: true, ..rec(Kind::Panic, 5) };
+        let w = marked.encode();
+        assert_eq!(w[0], rec(Kind::Panic, 5).encode()[0], "word 0 does not depend on the mark");
+        assert_eq!(Record::decode([w[0], w[1] & !1]), Some(rec(Kind::Panic, 5)), "the torn store is the cleared one");
+    }
+
+    #[test]
     fn arm_clears_only_the_mark() {
         assert_eq!(at_arm([0, 0]), None, "power-on");
         let unmarked = rec(Kind::Hang, 4).encode();
@@ -490,8 +513,8 @@ mod tests {
     }
 
     #[test]
-    fn an_rwdt_reset_counts_on_a_stage_boot_only() {
-        // review-659-2d M1: the RWDT resets the badge without a record; the next boot counts it
+    fn an_rwdt_reset_is_reported_on_a_stage_boot_only() {
+        // review-659-2d M1: the RWDT resets the badge without a record; the stage counts it (#696)
         let stage = |r| BootFacts { stage: true, trial: false, reset_reason: r };
         for r in RWDT_RESETS {
             assert!(stage(r).counts_rwdt_reset(), "{r}");
@@ -518,20 +541,45 @@ mod tests {
 
     #[test]
     fn crash_test_late_is_early_below_two_and_after_stable_from_two() {
-        for (count, late) in [(0u8, false), (1, false), (2, true), (3, true)] {
-            let (at, is_late) = crash_test_late_at(count, CONFIRM_MS, 5_000);
-            assert_eq!(is_late, late, "count {count}");
-            assert_eq!(at, if late { STABLE_MS + LATE_SLACK_MS } else { CONFIRM_MS + 5_000 });
+        for count in 0..=15u8 {
+            let at = crash_test_late_at(count, CONFIRM_MS, 5_000);
+            assert_eq!(at, (count < LATE_FROM_COUNT).then_some(CONFIRM_MS + 5_000), "count {count}");
         }
-        // The late panic must fall after the stable step of a real Watch (count cleared first).
-        let mut w = Watch::new(0, [0, 0]);
-        let mut stable = None;
-        for t in 1..=STABLE_MS + 1 {
-            if w.step(t, beats_at(t)).stable {
-                stable = Some(t);
+        // 681late L1: the late panic follows the watch's stable step, also when a late feed moved it
+        for gap in [false, true] {
+            let mut w = Watch::new(0, [0, 0]);
+            let mut late_at = None;
+            for t in 1..=STABLE_MS + 120_000 {
+                // both beats pause 100 s..102 s: the healthy run restarts at 102 s, stable moves with it
+                let b = if gap && (100_000..102_000).contains(&t) { beats_at(100_000) } else { beats_at(t) };
+                if w.step(t, b).stable {
+                    assert_eq!(t, if gap { 102_000 + STABLE_MS } else { STABLE_MS });
+                    late_at = Some(crash_test_late_after_stable(t));
+                }
+            }
+            assert!(late_at.is_some_and(|at| at > STABLE_MS + if gap { 102_000 } else { 0 }), "gap {gap}");
+        }
+    }
+
+    #[test]
+    fn crash_test_late_never_raises_a_count() {
+        // 681late L2: from below 2 the count stays below SAFE; from any inherited count (3 and up too) a late crash
+        // after stable's clear starts again at 1
+        for start in 0..=15u8 {
+            let mut store = if start == 0 { [0, 0] } else { rec(Kind::Panic, start).encode() };
+            for _ in 0..6 {
+                boot(&mut store);
+                let count = Record::decode(store).map_or(0, |r| r.count);
+                if crash_test_late_at(count, CONFIRM_MS, 5_000).is_none() {
+                    store = [0, 0]; // stable() before the late panic
+                }
+                let r = crash(&mut store, Kind::Panic, 0, 2);
+                assert!(r.count <= start.max(LATE_FROM_COUNT), "start {start}: {}", r.count);
+                if start < LATE_FROM_COUNT {
+                    assert!(r.count < RESET_BUDGET, "start {start}");
+                }
             }
         }
-        assert!(crash_test_late_at(2, CONFIRM_MS, 5_000).0 > stable.unwrap());
     }
 
     #[test]

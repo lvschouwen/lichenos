@@ -116,12 +116,9 @@ pub fn arm(facts: BootFacts) {
     // SAFETY: core 0 at boot, before core 1 runs and before anything reads FACTS.
     unsafe { *FACTS.get() = facts };
     // The previous boot's crash is counted: clear its this-boot mark so this boot's own first crash counts (#693).
-    // Before ARMED, so no crash of this boot can be recorded against the old mark.
-    // Two words, STORE14 first (`crash_store_write`): a reset between them leaves the marked epc word under the old
-    // word 0, whose check then fails (only bit 0 changed), read as no record (count 0) by the kernel and the stage,
-    // so the crash-loop count restarts at 1 (review-693 L2).
-    // Accepted: the window is two register writes once per boot after a crash, and a lost count costs at most one
-    // more round of crashes before SAFE; keeping the mark out of the check would need a stage rebuild.
+    // Before ARMED, so no crash of this boot can be recorded against the old mark. A stage boot finds it cleared
+    // already (the stage owns it, #696); this is for the boots without one. Only word 1 changes and the mark is
+    // outside the check, so a reset between the two writes leaves a valid record (#676 review-L1).
     if let Some(w) = kc::at_arm(hw::rwdt::crash_store_read()) {
         MARK_KEPT.store(!hw::rwdt::crash_store_write(w), Ordering::Relaxed);
     }
@@ -173,7 +170,8 @@ pub fn ready() {
         kprintln!("kernel: crash store: this-boot mark not cleared (write failed): this boot's crash will not count");
     }
     if armed && facts().counts_rwdt_reset() {
-        count_rwdt_reset(last);
+        // #696: the stage counted it in the store (the record above) unless the boot before recorded its crash
+        kprintln!("kernel: this boot follows an RWDT reset (reason {}): the stage counts it, unless that boot recorded a crash", facts().reset_reason);
     }
     if armed {
         hw::rwdt::set_timeout(kc::RWDT_MS);
@@ -219,7 +217,12 @@ pub fn poll() {
         crash_test::arm(now);
     }
     #[cfg(feature = "crash-test")]
-    crash_test::poll(now);
+    {
+        if s.stable {
+            crash_test::stable(now);
+        }
+        crash_test::poll(now);
+    }
     if s.stable && ARMED.load(Ordering::Relaxed) {
         stable();
     }
@@ -253,25 +256,38 @@ mod crash_test {
         crate::kprintln!("kernel: crash test: panic in {} ms (after the confirm, before stable)", AFTER_MS);
     }
 
+    #[cfg(not(feature = "crash-test-late"))]
+    pub fn stable(_now: u64) {}
+
     /// The late variant (#681 "stable clears the count" row): early while this boot's stored count is below 2, else
     /// after `stable()` has cleared it. The count is the store's, as the stage and `ready` read it.
     #[cfg(feature = "crash-test-late")]
     pub fn arm(now: u64) {
         let count = super::Record::decode(super::hw::rwdt::crash_store_read()).map_or(0, |r| r.count);
-        let (at, late) = super::kc::crash_test_late_at(count, now, AFTER_MS);
+        let at = super::kc::crash_test_late_at(count, now, AFTER_MS);
         // SAFETY: core 0's serve loop only; no other reference is live.
-        unsafe { *AT.get() = Some(at) };
-        if late {
-            crate::kprintln!(
-                "kernel: crash test late: LATE armed, count {count}, panic in {} ms (after stable)",
-                at - now
-            );
-        } else {
-            crate::kprintln!(
+        unsafe { *AT.get() = at };
+        match at {
+            Some(at) => crate::kprintln!(
                 "kernel: crash test late: EARLY armed, count {count}, panic in {} ms (before stable)",
                 at - now
-            );
+            ),
+            None => crate::kprintln!("kernel: crash test late: LATE armed, count {count}, panic after stable"),
         }
+    }
+
+    /// The watch's stable step (681late L1: it moves when a late feed restarts the run, so the late panic follows it,
+    /// not a fixed time after the confirm). `poll` runs `stable()` in the same pass, before this panic is due.
+    #[cfg(feature = "crash-test-late")]
+    pub fn stable(now: u64) {
+        // SAFETY: core 0's serve loop only, as `arm`; the borrow ends in this call.
+        let slot = unsafe { AT.get() };
+        if slot.is_some() {
+            return; // an EARLY arm (its panic precedes stable)
+        }
+        let at = super::kc::crash_test_late_after_stable(now);
+        *slot = Some(at);
+        crate::kprintln!("kernel: crash test late: stable, panic in {} ms", at - now);
     }
 
     pub fn poll(now: u64) {
@@ -447,24 +463,6 @@ fn wait_stored() {
     let deadline = hw::clint::mtime() + crate::timebase::us_to_ticks(STORED_WAIT_US);
     while !STORED.load(Ordering::Acquire) && hw::clint::mtime() < deadline {
         core::hint::spin_loop();
-    }
-}
-
-/// This boot is the RWDT's reset (review-659-2d M1): count it as a hang in the store (this boot's own crash, if any,
-/// counts on from it), and past the budget halt here, before the watchdog is fed again.
-fn count_rwdt_reset(last: Option<Record>) {
-    let r = Record::new(Kind::Hang, 0, 0, kc::CODE_RWDT, 0, last);
-    hw::rwdt::crash_store_write(r.encode());
-    let f = facts();
-    kprintln!("kernel: this boot follows an RWDT reset (reason {}): counted, {}", f.reset_reason, Line(&r, None));
-    if f.after_crash(r.count) == Action::Halt {
-        hw::rwdt::off();
-        kprintln!("kernel: {} resets in a row: halted, RWDT off ({HALT_HINT})", r.count);
-        kprintln!("kernel: core 0 parked");
-        crate::platform::flush();
-        // Core 1 stops too, as after a crash halt (review-659-2d L7): its apps' forwarded calls would block for good.
-        crate::smp::post_stop();
-        crate::platform::park();
     }
 }
 

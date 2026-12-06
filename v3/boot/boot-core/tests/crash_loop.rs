@@ -19,12 +19,18 @@ use lichen_kcore::palloc::PSRAM_BYTES;
 /// What an image does once booted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Image {
-    /// Hangs before the kernel's `ready`: the RWDT resets the chip, nothing is recorded.
+    /// Hangs before the kernel's `ready`, after `arm`: the RWDT resets the chip; the kernel records nothing, the next
+    /// stage pass counts the RWDT reset (#696).
     DiesEarly,
+    /// Hangs before the kernel's `arm` (#696): nothing of this boot touches the store, not even the previous crash's
+    /// this-boot mark; the RWDT resets the chip.
+    DiesBeforeArm,
     /// A recorded crash before the 10 s confirm.
     CrashEarly,
     /// A recorded crash after the confirm, before stable.
     CrashLate,
+    /// As `CrashLate`, but core 0 never reaches its software reset: the RWDT ends the boot (#696, the `wdt` bench).
+    CrashLateRwdt,
     /// Its apps crash it after the confirm; without apps (a SAFE boot, which kcore `gate` degrades) it is healthy.
     AppsCrash,
     /// Its apps crash it before the 10 s confirm; without apps it is healthy (#685 way in b).
@@ -32,8 +38,16 @@ enum Image {
     /// Healthy to stable.
     Healthy,
 }
-const IMAGES: [Image; 6] =
-    [Image::DiesEarly, Image::CrashEarly, Image::CrashLate, Image::AppsCrash, Image::AppsCrashEarly, Image::Healthy];
+const IMAGES: [Image; 8] = [
+    Image::DiesEarly,
+    Image::DiesBeforeArm,
+    Image::CrashEarly,
+    Image::CrashLate,
+    Image::CrashLateRwdt,
+    Image::AppsCrash,
+    Image::AppsCrashEarly,
+    Image::Healthy,
+];
 
 /// Reset reasons (ROM rom/rtc.h): a software reset, the RWDT's system reset.
 const RST_SW: u32 = 3;
@@ -142,7 +156,10 @@ fn stage(b: &mut Badge) -> Boot {
     let f = crashloop::finish(n, &seen, &mut verify).expect("the fallback verified before");
     if f.clear_crash {
         b.crash = [0, 0];
+    } else if let Some(w) = f.crash_write {
+        b.crash = w;
     }
+    assert!(!crashloop::marked(b.crash), "the stage clears the mark before every jump (#696)");
     b.lp13 = f.backstop;
     let c = f.choice;
     let (skipped_slot, skip_reason) = c.skipped.map_or((SKIPPED_NONE, 0), |(s, r)| (s, r as u8));
@@ -182,6 +199,10 @@ fn on_boot(b: &mut Badge, i: &BootInfo) {
 /// One kernel run on a stage boot. Returns true when it reached stable.
 fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     let facts = BootFacts { stage: true, trial: boot.flags & FLAG_TRIAL != 0, reset_reason: b.reset_reason };
+    if image == Image::DiesBeforeArm {
+        b.reset_reason = RST_RWDT;
+        return false;
+    }
     // bootstate::at_boot: health::arm (the previous crash's this-boot mark cleared, #693), then on_boot
     if let Some(w) = kc::at_arm(b.crash) {
         b.crash = w;
@@ -191,13 +212,8 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
         b.reset_reason = RST_RWDT;
         return false;
     }
-    // ready(): an RWDT reset before this boot is counted
-    let mut last = kc::Record::decode(b.crash);
-    if facts.counts_rwdt_reset() {
-        let r = kc::Record::new(Kind::Hang, 0, 0, kc::CODE_RWDT, 0, last);
-        b.crash = r.encode();
-        last = Some(r);
-    }
+    // ready(): the stage counted an RWDT reset already (#696); the kernel only reports it
+    let last = kc::Record::decode(b.crash);
     // prod's degraded-boot gate (#682 K1): a SAFE boot starts no apps (PMA and PSRAM are fine in the model)
     let handoff = gate::Handoff::Stage { safe: boot.flags & FLAG_SAFE != 0, trial: facts.trial, reset_reason: 0 };
     let found = gate::Facts { boot: handoff, pma: [true; 2], psram_bytes: Some(PSRAM_BYTES) };
@@ -205,7 +221,7 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     let crash_late = match image {
         Image::CrashEarly => false,
         Image::AppsCrashEarly if !degraded => false,
-        Image::CrashLate => true,
+        Image::CrashLate | Image::CrashLateRwdt => true,
         Image::AppsCrash if !degraded => true,
         _ => {
             confirm(b, boot, degraded);
@@ -223,7 +239,7 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     let (_, again) = kc::on_crash(b.crash, Kind::Stop, 1, 1, 3, 0x4FF0_0100);
     assert_eq!(again, None, "the follow-up stop keeps the store");
     assert_eq!(facts.after_crash(r.count), Action::Reset, "a stage boot never halts");
-    b.reset_reason = RST_SW;
+    b.reset_reason = if image == Image::CrashLateRwdt { RST_RWDT } else { RST_SW };
     false
 }
 
@@ -363,9 +379,13 @@ fn a_trial_that_crashes_after_its_confirm_is_a_good_slot_with_a_fresh_count() {
 
 #[test]
 fn a_kernel_that_dies_before_it_records_is_passed_over_by_its_jumps() {
-    let (v, ok) = run(record([State::Good, State::Good], 0), [Image::DiesEarly, Image::Healthy], 0, 30);
-    assert!(ok);
-    assert_eq!(slots(&v), [N, N, N, N1]);
+    // each RWDT reset is now in the store (#696: the stage counts it), so the count reaches 3 with the jumps and the
+    // other slot boots SAFE, as after three recorded early crashes; it was N1 while those resets left no trace
+    for image in [Image::DiesEarly, Image::DiesBeforeArm, Image::CrashEarly] {
+        let (v, ok) = run(record([State::Good, State::Good], 0), [image, Image::Healthy], 0, 30);
+        assert!(ok);
+        assert_eq!(slots(&v), [N, N, N, S1], "{image:?}");
+    }
     // and with no other GOOD slot: SAFE, then the other slot SAFE at 9
     let (v, ok) = run(record([State::Good, State::Bad], 0), [Image::DiesEarly, Image::Healthy], 0, 30);
     assert!(ok);
@@ -478,8 +498,9 @@ fn stable_after_a_crash_loop_recovery_moves_the_preference() {
     assert_eq!((next.slot, next.flags & (FLAG_SAFE | FLAG_CRASH), next.count), (1, 0, 0));
 }
 
-/// review-685 L1: an inherited LP state with a count that never moves (stored 14 or 15 and an RWDT reset: 15 or 16 on
-/// every boot while one slot hangs before `ready`, even SAFE, and both slots looping). The last row took turns by the
+/// review-685 L1: an inherited LP state with a count that hardly moves (stored 14 or 15 and an RWDT reset: before #696
+/// 15 or 16 on every boot while one slot hangs before `ready`; now the stage's RWDT count steps 14/15), even SAFE, and
+/// both slots looping. The last row took turns by the
 /// count's parity and so stayed on one slot; it now takes turns by the stage's own jumps and the other slot recovers.
 #[test]
 fn a_frozen_count_does_not_pin_the_last_row() {
@@ -566,7 +587,78 @@ fn every_combination_recovers_when_it_can() {
             }
         }
     }
-    assert_eq!(n, 6 * 6 * 5 * 5 * 2 * 8 * 3 * 2 * 3);
+    assert_eq!(n, 8 * 8 * 5 * 5 * 2 * 8 * 3 * 2 * 3);
+}
+
+/// Runs the images of `seq` in order on slot 0 (GOOD, no other slot) and returns the count each stage pass used.
+fn counts(seq: &[Image]) -> Vec<u32> {
+    let mut b = badge(record([State::Good, State::Bad], 0), [true, false], 0, V3);
+    let mut v = Vec::new();
+    for &image in seq {
+        let boot = stage(&mut b);
+        assert_eq!(boot.slot, 0);
+        kernel(&mut b, boot, image);
+        v.push(boot.count);
+    }
+    v.push(stage(&mut b).count);
+    v
+}
+
+/// #696: a crash the kernel recorded and the RWDT then ended (core 0 never reached its software reset) counts once;
+/// an RWDT reset the boot before recorded nothing for still counts, a hang before `arm` right after a recorded crash
+/// included (the stage cleared that crash's mark before the jump).
+#[test]
+fn a_crash_counts_once_and_an_unrecorded_rwdt_reset_counts() {
+    use Image::*;
+    // the #692/#693 bench: two crashes, each ended by the RWDT: 1, 2 (was 2, 4)
+    assert_eq!(counts(&[CrashLateRwdt, CrashLateRwdt]), [0, 1, 2]);
+    assert_eq!(counts(&[CrashLateRwdt, CrashLateRwdt, CrashLateRwdt]), [0, 1, 2, 3], "SAFE after the third");
+    // a crash and a software reset, then a hang before arm and the RWDT: 2
+    assert_eq!(counts(&[CrashLate, DiesBeforeArm]), [0, 1, 2]);
+    // the same after an RWDT-ended crash, whose mark the stage found and cleared
+    assert_eq!(counts(&[CrashLateRwdt, DiesBeforeArm, DiesBeforeArm]), [0, 1, 2, 3]);
+    // a wedge after arm (review-659-2d M1), alone and after a crash
+    assert_eq!(counts(&[DiesEarly, DiesEarly]), [0, 1, 2]);
+    assert_eq!(counts(&[CrashEarly, DiesEarly, CrashLateRwdt, DiesBeforeArm]), [0, 1, 2, 3, 4]);
+}
+
+/// #696 + #676 review-L1: every write the stage makes changes one word, so a reset between its two register writes
+/// (LP_STORE14 first) leaves the old record or the new one, never a torn store the kernel or the stage reads as none.
+#[test]
+fn the_stages_store_write_is_never_torn() {
+    let mut n = 0;
+    for kind in [Kind::Stop, Kind::Panic, Kind::Hang] {
+        for count in 0..=15u8 {
+            for this_boot in [false, true] {
+                for rwdt in [false, true] {
+                    let w = if count == 0 {
+                        [0, 0]
+                    } else {
+                        let r = kc::Record::new(kind, 1, 0x3800_0005, 3, 0x4FF1_2344, None);
+                        kc::Record { count, this_boot, ..r }.encode()
+                    };
+                    let counted = rwdt && !crashloop::marked(w);
+                    let Some(next) = crashloop::store_next(w, counted) else {
+                        assert!(!counted && !crashloop::marked(w));
+                        continue;
+                    };
+                    let torn = [w[0], next[1]];
+                    assert!(torn == w || torn == next, "{kind:?} {count} {this_boot} {rwdt}: {torn:x?}");
+                    let r = kc::Record::decode(next).expect("the stage writes a record kcore reads");
+                    assert!(!r.this_boot);
+                    if counted {
+                        assert_eq!((r.kind, r.core, r.code), (Kind::Hang, 0, kc::CODE_RWDT as u8));
+                        let prev = kc::Record::decode(w);
+                        assert_eq!(r.count, kc::next_count(prev), "the kernel's count rule");
+                    } else {
+                        assert_eq!(Some(r), kc::Record::decode(w).map(|p| kc::Record { this_boot: false, ..p }));
+                    }
+                    n += 1;
+                }
+            }
+        }
+    }
+    assert!(n > 0);
 }
 
 /// boot-core reads the count from the words kcore writes: every record kcore encodes, and every word pair.
@@ -593,6 +685,9 @@ fn the_stage_reads_the_kernels_count() {
         }
     }
     assert_eq!(crashloop::RWDT_RESETS, kc::RWDT_RESETS);
+    for w in [[0u32, 0], [0xFFFF_FFFF, 0xFFFF_FFFF]] {
+        assert!(!crashloop::marked(w));
+    }
     assert_eq!(crashloop::SAFE_AT, kc::RESET_BUDGET as u32);
     let _ = select::BACKSTOP_TAG;
 }

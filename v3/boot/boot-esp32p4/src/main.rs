@@ -240,6 +240,8 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     hw::backstop_write(chosen.backstop);
     if chosen.clear_crash {
         hw::crash_clear(); // a new run of crashes starts here (#681 crashloop::fresh)
+    } else if let Some(w) = chosen.crash_write {
+        hw::crash_write(w); // #696: an RWDT reset counted, or the boot before's this-boot mark cleared
     }
     // A default since the kernel feeds the RWDT (#659 phase 2, #681); pack.sh --no-handover for a kernel that does not.
     if cfg!(feature = "handover") {
