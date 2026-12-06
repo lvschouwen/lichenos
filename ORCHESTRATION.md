@@ -67,7 +67,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`; #616 manifests `~/badge-backups/cutover-616/`.
 - Bench tool: `v3/bench/target/release/lichen-bench` built in wt-1 (copy in wt-2); rebuild it there if the slot was rebuilt.
   `agent-wt done` checks against main only: for v3 slots detach + `agent-wt release`; branch deletion is the owner's (`git branch -D` is denied).
-- Badge free: #663 run 3 soak passed (30 h 37 m, closing read on #663 12-06).
+- Badge free: #663 run 3 soak passed (30 h 37 m, closing read on #663 12-06). #616 closed: physical power-on dropped (owner 12-06).
 - Next, in order:
   1. #659/#661: lifecycle 100/100 PASS on flash; the owner decides what is left before close.
-  2. #616: only the real power-on is left (needs-lucas; remote USB cut kept the badge on battery, see #631). #696 deferred.
+  2. #696 deferred.
