@@ -441,7 +441,7 @@ mod tests {
 /// (esp_hal_sd/esp32p4) and `hp_sys_clkrst_reg.h` / `lp_clkrst_reg.h` (hw_ver1).
 pub mod sdmmc {
     use super::HP_CLKRST;
-    use crate::mmio::{modify32, read32};
+    use crate::mmio::{modify32, read32, write32};
 
     // HP_SYS_CLKRST SOC_CLK_CTRL1 (+0x18): SDMMC_SYS_CLK_EN bit 14.
     const SOC_CLK_CTRL1: usize = HP_CLKRST + 0x18;
@@ -459,7 +459,45 @@ pub mod sdmmc {
     const CTRL02: usize = HP_CLKRST + 0x38;
     const UPDATE: u32 = 1 << 8;
     const EDGES_MASK: u32 = 0xFFF << 9;
-    /// The source this module selects: PLL_F160M. (The 200 MHz SDIO PLL needs its own enable; not set up here.)
+    // CTRL02 phase fields (sdmmc_ll_init_phase_delay; hp_sys_clkrst_reg.h lines 1274-1311, all default 0):
+    // SLF_CLK_EDGE_SEL [22:21], DRV_CLK_EDGE_SEL [24:23], SAM_CLK_EDGE_SEL [26:25], SLF/DRV/SAM_CLK_EN bits 27/28/29.
+    const PHASE_MASK: u32 = 0x3 << 21 | 0x3 << 23 | 0x3 << 25 | 0x7 << 27;
+    const PHASE_IDF: u32 = 1 << 23 | 0x7 << 27;
+    // The 200 MHz SDIO PLL (sdmmc_ll_enable_sdio_pll). DR_REG_PMU_BASE = DR_REG_LPAON_BASE (0x5011_0000) + 0x5000,
+    // DR_REG_LP_CLKRST_BASE = LPAON + 0x1000 (reg_base.h lines 11, 130, 135).
+    // PMU_RF_PWC_REG (+0x15C, pmu_reg.h:2562), R/W: SDIO_PLL_XPD bit 25 (pmu_reg.h:2573). Its neighbours power other
+    // RF/PHY blocks (MSPI_PHY_XPD bit 24, PERIF_I2C_RSTB bit 26), so it is a read-modify-write of bit 25 only.
+    const PMU_RF_PWC: usize = 0x5011_515C;
+    const SDIO_PLL_XPD: u32 = 1 << 25;
+    // PMU_IMM_HP_CK_POWER_REG (+0xCC, pmu_reg.h:1563): write-trigger (WT) bits that act when written 1 and read 0.
+    // The same word holds the TIE_LOW / TIE_HIGH triggers of the CPU PLL, the system PLL, the APLL and the XTAL, so
+    // it is written plainly with only the three SDIO PLL bits (IDF's REG_SET_BIT read-modify-write would re-trigger
+    // whatever a read returns): TIE_HIGH_GLOBAL_SDIOPLL_ICG bit 20 (pmu_reg.h:1707), TIE_HIGH_XPD_SDIOPLL_I2C bit 26
+    // (:1749), TIE_HIGH_XPD_SDIOPLL bit 30 (:1777).
+    const PMU_IMM_HP_CK_POWER: usize = 0x5011_50CC;
+    const SDIO_PLL_TIE_HIGH: u32 = 1 << 20 | 1 << 26 | 1 << 30;
+    // LP_CLKRST_HP_CLK_CTRL_REG (+0x40, lp_clkrst_reg.h:661), R/W: HP_SDIO_PLL2/1/0_CLK_EN bits 21/22/23
+    // (lp_clkrst_reg.h:808, 815, 822; default 1). The same word holds the HP root clock select [1:0]: bits 21-23 only.
+    const LP_HP_CLK_CTRL: usize = 0x5011_1040;
+    const SDIO_PLL_CLK_EN: u32 = 0x7 << 21;
+
+    /// The host clock source (CTRL01 SDIO_LS_CLK_SRC_SEL; IDF `soc_periph_sdmmc_clk_src_t`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Source {
+        /// PLL_F160M (SDMMC_CLK_SRC_PLL160M, the default).
+        Pll160,
+        /// The 200 MHz SDIO PLL (SDMMC_CLK_SRC_SDIO_200M, CLK_LL_PLL_SDIO_FREQ_MHZ): what 50 MHz needs.
+        Sdio200,
+    }
+    impl Source {
+        pub const fn hz(self) -> u32 {
+            match self {
+                Source::Pll160 => 160_000_000,
+                Source::Sdio200 => 200_000_000,
+            }
+        }
+    }
+    /// PLL_F160M's rate.
     pub const SOURCE_HZ: u32 = 160_000_000;
     /// The widest divider the 4-bit edge fields can express.
     pub const DIV_MAX: u32 = 16;
@@ -497,9 +535,10 @@ pub mod sdmmc {
         e.l << 9 | e.h << 13 | e.n << 17
     }
 
-    /// Gate the controller on, pulse its reset (only when the gate was off) and select PLL_F160M as the source. The
-    /// divider is `set_div`'s. Exactly one owner calls this, #722's host core (slot 0 and slot 1 share the controller);
-    /// a second call is harmless, it skips the reset so it cannot wipe a running host. Returns whether it reset.
+    /// Gate the controller on and pulse its reset (only when the gate was off). Source, divider and phase are
+    /// `configure`'s. Exactly one owner calls this, #722's host core (slot 0 and slot 1 share the controller); a
+    /// second call is harmless: it skips the reset and leaves the source alone, so it cannot wipe or retune a running
+    /// host. Returns whether it reset.
     pub fn enable() -> bool {
         // SAFETY: HP_SYS_CLKRST / LP_CLKRST bits of the SDMMC host, read-modify-write of those bits only, in IDF's order
         // (bus clock, reset, source). HP_SYS_CLKRST has the boot core as its single writer here.
@@ -510,10 +549,62 @@ pub mod sdmmc {
                 modify32(LP_RST_CTRL, 0, RST_EN);
                 modify32(LP_RST_CTRL, RST_EN, 0);
             }
-            modify32(CTRL01, SRC_SEL, LS_CLK_EN);
             fresh
         }
     }
+    /// CTRL01 with `src` selected and the LS clock on (sdmmc_ll_select_clk_source).
+    pub const fn select_word(old: u32, src: Source) -> u32 {
+        let sel = match src {
+            Source::Pll160 => 0,
+            Source::Sdio200 => SRC_SEL,
+        };
+        (old & !SRC_SEL) | sel | LS_CLK_EN
+    }
+    /// CTRL02 with IDF's phase setup: drive, sample and self clocks on, drive on edge 1, sample and self on edge 0
+    /// (sdmmc_ll_init_phase_delay). Phase 0 is all Lichen uses: the sample-phase tuning is not ported.
+    pub const fn phase_word(old: u32) -> u32 {
+        (old & !PHASE_MASK) | PHASE_IDF
+    }
+    /// The PMU_RF_PWC and LP HP_CLK_CTRL words that power the SDIO PLL and open its outputs, from the old words. The
+    /// PMU_IMM_HP_CK_POWER trigger is the constant `SDIO_PLL_TIE_HIGH`.
+    pub const fn pll_words(rf_pwc: u32, hp_clk_ctrl: u32) -> (u32, u32) {
+        (rf_pwc | SDIO_PLL_XPD, hp_clk_ctrl | SDIO_PLL_CLK_EN)
+    }
+
+    /// Power the 200 MHz SDIO PLL and open its clocks (sdmmc_ll_enable_sdio_pll). Other domains: PMU_RF_PWC and
+    /// HP_CLK_CTRL are read-modify-written in the SDIO bits only; PMU_IMM_HP_CK_POWER gets a plain write of the SDIO
+    /// triggers only (see the constants). Never switched off again: the PLL feeds nothing else.
+    fn enable_sdio_pll() {
+        // SAFETY: LP-domain PMU and LP_CLKRST registers of this chip; only the SDIO PLL bits change (above).
+        unsafe {
+            let (pwc, ctrl) = pll_words(read32(PMU_RF_PWC), read32(LP_HP_CLK_CTRL));
+            write32(PMU_RF_PWC, pwc);
+            write32(PMU_IMM_HP_CK_POWER, SDIO_PLL_TIE_HIGH);
+            write32(LP_HP_CLK_CTRL, ctrl);
+        }
+    }
+
+    /// The host clock as IDF's `sd_host_set_clk_div` sets it: divider, source, phase. The SDIO PLL is powered first
+    /// when it is the source (IDF does it after the select; first means the controller never sees an unpowered
+    /// source). The caller waits 10 us for the clock to settle. False for a divider `edges` refuses.
+    pub fn configure(src: Source, div: u32) -> bool {
+        if edges(div).is_none() {
+            return false;
+        }
+        if src == Source::Sdio200 {
+            enable_sdio_pll();
+        }
+        set_div(div);
+        // SAFETY: CTRL01's SDIO source select and LS enable, CTRL02's SDIO phase fields; read-modify-write of those
+        // bits only, the update bit a strobe written back to 0.
+        unsafe {
+            write32(CTRL01, select_word(read32(CTRL01), src));
+            write32(CTRL02, phase_word(read32(CTRL02)) | UPDATE);
+            modify32(CTRL02, UPDATE, 0);
+        }
+        true
+    }
+
     /// Set the host clock divider (`edges`), latched by the update strobe.
     pub fn set_div(div: u32) -> bool {
         let Some(e) = edges(div) else { return false };
@@ -536,6 +627,37 @@ pub mod sdmmc {
             assert_eq!(CTRL01, 0x500E_6034); // HP_SYS_CLKRST_PERI_CLK_CTRL01_REG
             assert_eq!(CTRL02, 0x500E_6038);
             assert_eq!(LP_RST_CTRL, 0x5011_1000 + 0x4C); // LP_CLKRST_HP_SDMMC_EMAC_RST_CTRL_REG
+        }
+        #[test]
+        fn pll_and_phase_registers_match_the_v1_headers() {
+            assert_eq!(PMU_RF_PWC, 0x5011_0000 + 0x5000 + 0x15C); // PMU_RF_PWC_REG
+            assert_eq!(PMU_IMM_HP_CK_POWER, 0x5011_0000 + 0x5000 + 0xCC); // PMU_IMM_HP_CK_POWER_REG
+            assert_eq!(LP_HP_CLK_CTRL, 0x5011_0000 + 0x1000 + 0x40); // LP_CLKRST_HP_CLK_CTRL_REG
+            assert_eq!(SDIO_PLL_TIE_HIGH, 0x4410_0000);
+        }
+        #[test]
+        fn source_select_words() {
+            assert_eq!(select_word(0, Source::Pll160), 1 << 24); // SDIO_LS_CLK_EN, SRC_SEL 0
+            assert_eq!(select_word(0, Source::Sdio200), 1 << 23 | 1 << 24);
+            assert_eq!(select_word(u32::MAX, Source::Pll160), !(1 << 23)); // other bits kept
+            assert_eq!(select_word(1 << 22, Source::Sdio200) & HS_MODE, HS_MODE); // the divide-by-1 bypass is set_div's
+            assert_eq!((Source::Pll160.hz(), Source::Sdio200.hz()), (160_000_000, 200_000_000));
+        }
+        #[test]
+        fn phase_words_follow_idf() {
+            // drv/sam/slf clk_en = 1, drv edge = 1, sam = slf = 0.
+            assert_eq!(phase_word(0), 1 << 27 | 1 << 28 | 1 << 29 | 1 << 23);
+            // Edge fields cleared; divider, edges and update bit untouched.
+            let w = phase_word(0x3 << 21 | 0x3 << 25 | 0x1F_FFFF);
+            assert_eq!(w, 0x1F_FFFF | 1 << 23 | 0x7 << 27);
+            assert_eq!(phase_word(u32::MAX), !(1 << 24 | 0x3 << 21 | 0x3 << 25));
+        }
+        #[test]
+        fn pll_words_set_only_the_sdio_bits() {
+            assert_eq!(pll_words(0, 0), (1 << 25, 0x7 << 21));
+            let (pwc, ctrl) = pll_words(1 << 24 | 1 << 26, 0x1);
+            assert_eq!(pwc, 1 << 24 | 1 << 25 | 1 << 26); // MSPI PHY and PERIF I2C kept
+            assert_eq!(ctrl, 0x1 | 0x7 << 21); // the HP root clock select kept
         }
         #[test]
         fn dividers_follow_idf() {

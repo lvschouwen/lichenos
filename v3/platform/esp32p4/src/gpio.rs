@@ -222,6 +222,28 @@ pub fn route_input(pin: u32, signal: u32, invert: bool) -> Result<(), RouteError
     Ok(())
 }
 
+/// FUNCm_IN_SEL_CFG word that ties input `signal` to a constant level: IN_SEL = GPIO_MATRIX_CONST_ONE_INPUT (0x3F) or
+/// CONST_ZERO_INPUT (0x3E) (soc/gpio_pins.h), SIG_IN_SEL bit 7 (through the matrix), no inversion. The same signal
+/// checks as `in_sel_word`; no pad is named, so there is no pad to refuse.
+pub const fn tie_word(signal: u32, level: bool) -> Result<u32, RouteError> {
+    if signal == 0 || signal > 255 {
+        return Err(RouteError::Signal);
+    }
+    if signal >= *CORE_GPIO_IN.start() && signal <= *CORE_GPIO_IN.end() {
+        return Err(RouteError::CoreGpio);
+    }
+    Ok(IN_CONST[level as usize] | (1 << 7))
+}
+/// Tie peripheral input `signal` to a constant level (IDF `esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_*_INPUT,
+/// ..)`): the SDMMC's card-detect, write-protect and card-interrupt inputs of a slot without those lines (#722).
+/// Writes only the signal's FUNCm_IN_SEL_CFG word: no pad, no IO_MUX, no GPIO_ENABLE.
+pub fn tie_input(signal: u32, level: bool) -> Result<(), RouteError> {
+    let word = tie_word(signal, level)?;
+    // SAFETY: the input-select word of a signal that passed the range and CORE_GPIO checks; nothing else is written.
+    unsafe { write32(FUNC_IN_SEL_CFG + 4 * signal as usize, word) };
+    Ok(())
+}
+
 /// Matrix signal numbers (soc/gpio_sig_map.h, ESP32-P4), pinned by the tests below.
 pub mod sig {
     /// UART1_TXD_PAD_OUT_IDX / UART1_RXD_PAD_IN_IDX.
@@ -307,6 +329,20 @@ mod tests {
         assert_eq!(FUNC_IN_SEL_CFG + 4 * 214, 0x500E_04B0); // GPIO_FUNC214_IN_SEL_CFG_REG
         assert_eq!(FUNC_IN_SEL_CFG + 4 * 245, 0x500E_052C); // GPIO_FUNC245_IN_SEL_CFG_REG
         assert_eq!(FUNC_OUT_SEL_CFG + 4 * 54, 0x500E_0630); // GPIO_FUNC54_OUT_SEL_CFG_REG
+    }
+
+    #[test]
+    fn tie_words() {
+        assert_eq!(tie_word(sig::SD1_DETECT_N_IN, false), Ok(0x3E | 1 << 7)); // GPIO_MATRIX_CONST_ZERO_INPUT
+        assert_eq!(tie_word(sig::SD1_INT_N_IN, true), Ok(0x3F | 1 << 7)); // GPIO_MATRIX_CONST_ONE_INPUT
+        assert_eq!(tie_word(0, true), Err(RouteError::Signal));
+        assert_eq!(tie_word(256, true), Err(RouteError::Signal));
+        assert_eq!(tie_word(214, false), Err(RouteError::CoreGpio));
+        assert_eq!(tie_word(245, true), Err(RouteError::CoreGpio));
+        // A tied word names no pad: core_gpio_routes counts it as a constant.
+        let w = tie_word(sig::SD1_WRITE_PRT_IN, true).unwrap();
+        assert!(IN_CONST.contains(&(w & IN_SEL_MASK)));
+        assert_eq!(FUNC_IN_SEL_CFG + 4 * 127, 0x500E_0354); // GPIO_FUNC127_IN_SEL_CFG_REG
     }
 
     #[test]

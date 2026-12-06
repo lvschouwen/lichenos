@@ -419,6 +419,11 @@ pub fn route_pins(w: Width) -> Result<(), crate::gpio::RouteError> {
         gpio::route_output(pin, s, Oen::Peripheral, false)?;
         gpio::route_input(pin, s, false)?;
     }
+    // No card-detect, write-protect or interrupt lines on this slot: present, writable, and the SDIO interrupt edge
+    // left to DAT1 (IDF: the interrupt is ~(int_n | card_int | card_detect), so INT_N and CD must sit high and low).
+    gpio::tie_input(sig::SD1_DETECT_N_IN, false)?;
+    gpio::tie_input(sig::SD1_WRITE_PRT_IN, false)?;
+    gpio::tie_input(sig::SD1_INT_N_IN, true)?;
     if w == Width::One {
         gpio::configure_pad(PIN_D[3], io)?;
         gpio::output(PIN_D[3], true);

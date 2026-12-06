@@ -12,8 +12,8 @@
 //! - IDMAC descriptors and data buffers come only from `KernelBuf`s (`dma.rs`): kernel internal RAM outside every
 //!   process span, never PSRAM (#121, #260: DMA from PSRAM flips bits). No raw address enters a descriptor.
 //! - No descriptor refill: a transfer fits the table (4 descriptors, 16 KB), or it is refused.
-//! - No card-detect gate: slot 1 has no CD line and the matrix constants are not routed by `gpio` yet; the slot driver
-//!   decides presence.
+//! - No card-detect gate: slot 1 has no CD line (`sdio::route_pins` ties it to "present"); the slot driver decides
+//!   presence.
 use crate::dma::{DmaError, KernelBuf};
 
 /// DR_REG_SDMMC_BASE (reg_base.h).
@@ -151,20 +151,8 @@ pub enum Width {
 }
 
 /// The source of the host clock (controller-wide, HP_SYS_CLKRST): PLL_F160M, or the 200 MHz SDIO PLL that 50 MHz
-/// needs (sdmmc_ll_select_clk_source).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    Pll160,
-    Sdio200,
-}
-impl Source {
-    pub const fn hz(self) -> u32 {
-        match self {
-            Source::Pll160 => 160_000_000,
-            Source::Sdio200 => 200_000_000,
-        }
-    }
-}
+/// needs.
+pub use crate::clock::sdmmc::Source;
 
 /// The clock of one slot: the controller-wide host divider (1..=16, `clock::sdmmc`) and the slot's card divider
 /// (CLKDIV: 0 = bypass, n = divide by 2n).
@@ -757,7 +745,7 @@ impl Bus for Mmio {
         unsafe { crate::psram::map::cache_writeback_invalidate(addr as usize, len as usize) == 0 }
     }
     fn host_clock(&mut self, src: Source, div: u32) -> bool {
-        src == Source::Pll160 && crate::clock::sdmmc::set_div(div)
+        crate::clock::sdmmc::configure(src, div)
     }
     fn now_us(&mut self) -> Option<u64> {
         crate::psram::systimer::now_us()
