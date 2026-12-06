@@ -11,7 +11,7 @@ noise, CRLF and ANSI escapes are ignored. Exit codes (stable, for wrappers):
   1  anything else: no END (a hang or crash: the last BEGIN is named), END not ok, a FAIL, a missing required id
   2  the log is unreadable or usage is wrong
 Default required ids: boot.hart image.layout c6.strap c6.en l2.cache l2.fit. A banner naming a check half adds that
-half's own ids (HALF_REQUIRED): check-a timer.ticks psram.init, check-b proc.run iso.summary.
+half's own ids (HALF_REQUIRED): check-a timer.ticks psram.init, check-b proc.run iso.summary hostile.summary (#623).
 
 --prod judges a run of the persistent kernel (#659, `--follow`): no CHECK rows and no END, it runs until the host
 resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` names at least PROD_MIN_APPS apps (#659 W2 A:
@@ -27,7 +27,7 @@ DEFAULT_REQUIRED = ["boot.hart", "image.layout", "c6.strap", "c6.en", "l2.cache"
 # The check image's halves (#659 phase 2) share their preamble rows: a half named in the banner must also show some of
 # its own, or a half that skipped them all would pass on the preamble alone (review-659-2a L1).
 HALF = re.compile(r"lichen-v3 \S+ platform \S+ abi \S+ (check-a|check-b)\b")
-HALF_REQUIRED = {"check-a": ["timer.ticks", "psram.init"], "check-b": ["proc.run", "iso.summary"]}
+HALF_REQUIRED = {"check-a": ["timer.ticks", "psram.init"], "check-b": ["proc.run", "iso.summary", "hostile.summary"]}
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 BANNER = re.compile(r"lichen-v3 (\S+) platform (\S+)")
 CHECK = re.compile(r"^CHECK (\S+) (PASS|FAIL|INFO)(?: (.*))?$")

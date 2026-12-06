@@ -134,6 +134,12 @@ pub fn post(i: usize, p: Prepared) -> Result<(), Prepared> {
     Ok(())
 }
 
+/// Hand-off cell `i`'s address, for the #623 hostile rows (address only; 0 past the table).
+#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
+pub fn handoff_addr(i: usize) -> usize {
+    HANDOFF.get(i).map_or(0, |c| c as *const _ as usize)
+}
+
 /// Core 1, on OP_START: take cell `i`.
 #[cfg(feature = "esp32p4")]
 #[cfg_attr(feature = "check-a", allow(dead_code))]

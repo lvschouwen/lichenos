@@ -420,6 +420,12 @@ pub unsafe fn this() -> &'static mut Kernel {
     KERNELS[hart()].get().assume_init_mut()
 }
 
+/// Hart `h`'s Kernel's address, for the #623 hostile rows (address only, no reference into the table).
+#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
+pub fn table_addr(h: usize) -> usize {
+    &KERNELS[h & 1] as *const _ as usize
+}
+
 /// Hart `h`'s Kernel, from another hart: the OP_PROCS hand-off only (see the module doc).
 ///
 /// # Safety

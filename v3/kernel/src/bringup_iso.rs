@@ -4,7 +4,7 @@
 //! (tests.rs, sched.rs); this file only connects them to the bench protocol: a `BEGIN iso.<id>` before each case, one
 //! `CHECK iso.<id>` row per case, a summary row, then the bring-up's last rows and END.
 //!
-//! On top of the 21 shared cases the P4 runs four of its own (tests.rs): FPU, hardware-loop and PIE instructions from
+//! On top of the 24 shared cases the P4 runs four of its own (tests.rs): FPU, hardware-loop and PIE instructions from
 //! U with their state off (illegal), and iso.19, which loads a different image into A's slot after the attacker ran
 //! there and checks the new code runs. That case exercises the ICache invalidate in `hw::cache::sync_icache`; the
 //! others do not (every attacker load writes the same bytes).

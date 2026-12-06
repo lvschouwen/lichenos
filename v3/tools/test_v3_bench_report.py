@@ -114,6 +114,13 @@ class HalfTests(unittest.TestCase):
             rows = "".join(f"CHECK {i} PASS ok\n" for i in ids)
             self.assertEqual(rep.verdict(rep.parse(self.half(name, rows)), rep.DEFAULT_REQUIRED), [], name)
 
+    def test_check_b_without_the_hostile_summary_fails(self):
+        # #623: check-b runs the hostile-app suite; a log that never reached hostile.summary is not a pass.
+        rows = "CHECK proc.run PASS ok\nCHECK iso.summary PASS ok\n"
+        problems = rep.verdict(rep.parse(self.half("check-b", rows)), rep.DEFAULT_REQUIRED)
+        self.assertEqual(problems, ["missing hostile.summary"])
+
+
 
 # The 2026-11-28 prod run of #659 W2 A with the serve.rs reaper hook (db36835f, 60 s, trimmed): 9 apps from PSRAM, the
 # rogue's exit and its reap (`without_reap` drops that line).

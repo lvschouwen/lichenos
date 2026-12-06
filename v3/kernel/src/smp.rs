@@ -119,6 +119,17 @@ const CTL_QLEN: usize = 4;
 static CTL_C1: Spsc<Msg, CTL_QLEN> = Spsc::new();
 static CTL_C0: Spsc<Msg, CTL_QLEN> = Spsc::new();
 
+/// The #623 hostile rows' targets, addresses only: a word inside the storage of TO_C0 (core 0's message queue) and of
+/// CTL_C1 (core 1's control queue). The middle word lies in the slot array, which is all but the two indices.
+#[cfg(all(feature = "check", not(feature = "check-a")))]
+pub fn queue_words() -> [usize; 2] {
+    let mid = |base: usize, len: usize| (base + len / 2) & !3;
+    [
+        mid(&TO_C0 as *const _ as usize, core::mem::size_of_val(&TO_C0)),
+        mid(&CTL_C1 as *const _ as usize, core::mem::size_of_val(&CTL_C1)),
+    ]
+}
+
 /// Core 1's PMA (#659 W2 A, review-662a): what `kmain1` found and did, before UP. Core 1 runs app code and reads app
 /// memory in PSRAM, so it programs the kernel's table over the ROM's itself (the PMA CSRs are per hart).
 pub const PMA_UNSET: u32 = 0;
