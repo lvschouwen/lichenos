@@ -57,7 +57,7 @@ pub mod recv {
     pub const PEER_CLOSED: u32 = 1 << 0;
 }
 
-/// The IPC descriptor every IPC_* call takes (a pointer to it in a1, IPC_REPLY's a0). 52 bytes.
+/// The IPC descriptor every IPC_* call takes (a pointer to it in a1, IPC_REPLY's a0). 56 bytes.
 ///
 /// | off | field         | dir | meaning                                                                       |
 /// |-----|---------------|-----|-------------------------------------------------------------------------------|
@@ -74,8 +74,9 @@ pub mod recv {
 /// | 40  | out_pid       | out | the sender's pid, generation-qualified (`pid`)                                |
 /// | 44  | out_reply     | out | IPC_RECV of a CALL: the token to IPC_REPLY with; 0 for a plain SEND           |
 /// | 48  | out_flags     | out | `recv::*`                                                                     |
+/// | 52  | out_caps      | out | the sender's effective `cap::*`, kernel-attested, never taken from the sender |
 ///
-/// The kernel decodes only the in-words (0..28) and writes only the out-words (28..52) back.
+/// The kernel decodes only the in-words (0..28) and writes only the out-words (28..56) back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IpcDesc {
     pub send_ptr: u32,
@@ -91,10 +92,11 @@ pub struct IpcDesc {
     pub out_pid: u32,
     pub out_reply: u32,
     pub out_flags: u32,
+    pub out_caps: u32,
 }
 
 impl IpcDesc {
-    pub const SIZE: usize = 52;
+    pub const SIZE: usize = 56;
     pub const IN_SIZE: usize = 28;
     pub const OUT_SIZE: usize = Self::SIZE - Self::IN_SIZE;
 
@@ -119,8 +121,8 @@ impl IpcDesc {
         }
         Ok(d)
     }
-    fn out_words(&self) -> [u32; 6] {
-        [self.out_len, self.out_handle, self.out_badge, self.out_pid, self.out_reply, self.out_flags]
+    fn out_words(&self) -> [u32; 7] {
+        [self.out_len, self.out_handle, self.out_badge, self.out_pid, self.out_reply, self.out_flags, self.out_caps]
     }
     /// The app side: all of it.
     pub fn encode(&self, b: &mut [u8; Self::SIZE]) -> WireResult<()> {
@@ -141,7 +143,7 @@ impl IpcDesc {
     pub fn decode_out(&mut self, b: &[u8; Self::SIZE]) {
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         (self.out_len, self.out_handle, self.out_badge) = (w(28), w(32), w(36));
-        (self.out_pid, self.out_reply, self.out_flags) = (w(40), w(44), w(48));
+        (self.out_pid, self.out_reply, self.out_flags, self.out_caps) = (w(40), w(44), w(48), w(52));
     }
 }
 
@@ -301,12 +303,14 @@ mod tests {
         assert_eq!(&b[..4], &[0, 0, 0, 0x48]);
         assert_eq!(b[20], (rights::READ | rights::MAP) as u8);
         assert_eq!(IpcDesc::decode_in(&b), Ok(d));
-        (d.out_len, d.out_handle, d.out_badge, d.out_pid, d.out_reply, d.out_flags) =
-            (9, 0x0203, 5, pid(2, 4).unwrap(), 77, recv::PEER_CLOSED);
+        (d.out_len, d.out_handle, d.out_badge, d.out_pid, d.out_reply, d.out_flags, d.out_caps) =
+            (9, 0x0203, 5, pid(2, 4).unwrap(), 77, recv::PEER_CLOSED, 0xA5);
         let mut out = [0u8; IpcDesc::OUT_SIZE];
         d.encode_out(&mut out).unwrap();
         b[IpcDesc::IN_SIZE..].copy_from_slice(&out);
         assert_eq!(&b[40..44], &[4, 2, 0, 0]);
+        assert_eq!(b[52], 0xA5);
+        assert_eq!(b.len(), 56);
         let mut app = desc();
         app.decode_out(&b);
         assert_eq!(app, d);

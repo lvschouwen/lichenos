@@ -22,23 +22,33 @@ pub enum KeyClass {
     Secret,
 }
 
-/// The first dotted segments whose keys are public (display, sound and similar preferences; radio settings, which are
-/// read-only anyway). Everything else, including Wi-Fi credentials and tokens, is secret: a new key is secret until
-/// someone lists its namespace here.
-pub const PUBLIC_NAMESPACES: [&str; 6] = ["display", "audio", "ui", "input", "time", "radio"];
+/// The settings keys any app may read, an exact allow list (not prefixes: `radio.wifi.psk` is a different key from
+/// `radio.wifi`). Everything else is secret, so a new key fails closed until someone lists it here. Read secrecy is
+/// separate from write protection: radio keys are read-only for everyone yet may still be secret.
+pub const PUBLIC_KEYS: [&str; 10] = [
+    "radio.airplane",
+    "radio.wifi",
+    "radio.lora",
+    "radio.bt",
+    "display.brightness",
+    "display.timeout",
+    "audio.volume",
+    "ui.theme",
+    "input.kbd_backlight",
+    "time.zone",
+];
 
 pub const fn key_class(key: &str) -> KeyClass {
     let k = key.as_bytes();
     let mut i = 0;
-    while i < PUBLIC_NAMESPACES.len() {
-        let ns = PUBLIC_NAMESPACES[i].as_bytes();
-        // the namespace, then a dot and at least one more byte: "display" alone or "displayx.y" is not public
-        if k.len() > ns.len() + 1 && k[ns.len()] == b'.' {
+    while i < PUBLIC_KEYS.len() {
+        let p = PUBLIC_KEYS[i].as_bytes();
+        if k.len() == p.len() {
             let mut j = 0;
-            while j < ns.len() && k[j] == ns[j] {
+            while j < p.len() && k[j] == p[j] {
                 j += 1;
             }
-            if j == ns.len() {
+            if j == p.len() {
                 return KeyClass::Public;
             }
         }
@@ -445,19 +455,20 @@ mod tests {
 
     #[test]
     fn key_classes_fail_closed() {
-        for k in ["display.brightness", "radio.freq", "ui.theme"] {
+        for k in PUBLIC_KEYS {
             assert_eq!(key_class(k), KeyClass::Public, "{k}");
         }
         for k in [
+            "radio.wifi.psk",
+            "radio.lora.key",
+            "ui.lock.pin",
             "net.wifi.psk",
-            "token",
             "display",
             "display.",
-            "displayx.y",
-            "Display.x",
+            "display.brightnes",
+            "display.brightness.x",
+            "Display.brightness",
             "",
-            "x.display.y",
-            "meshcore.key",
         ] {
             assert_eq!(key_class(k), KeyClass::Secret, "{k}");
         }
