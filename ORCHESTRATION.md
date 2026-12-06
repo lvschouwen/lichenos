@@ -58,9 +58,9 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-06 ~19:30, before /clear)
-- Full open state: the latest comment on #724 (lane table, wave 2 order, owner questions). Objective: the Core Release (#724, milestone "Core Release").
-- v3 = 91e7d2a5. Hold: no flash/deploy/OTA until C1 works (load-ram allowed for C0/C1 dev); then ONE combined P4/C6 session (order on #642).
-- Agents (may be gone after /clear; resume from lane records and #724): impl-624/rev-624 wt-2, impl-711/rev-711 wt-7, impl-719/rev-719 wt-5, impl-721/rev-721 wt-6, impl-722 wt-4.
+## Live (2026-12-06 ~20:05, before /clear)
+- Full open state: the latest comment on #724 (merged lanes, #722 in review, wave 2 dispatch list, owner tasks). Objective: the Core Release (#724, milestone "Core Release").
+- v3 = d3feb3db. Hold: no flash/deploy/OTA until C1 works (load-ram allowed for C0/C1 dev); then ONE combined P4/C6 session (order and owner answers on #642).
+- In flight: #722 in wt-4 (rev-722 reviewing e3bb4c46, impl-722 idle for findings). Other slots free.
 - Graph: v3 graph default (`--graph graphify-v3/src/graphify-out/graph.json`); refresh after each v3 merge (.claude/docs/graphify.md).
-- v3 merges: push the reviewed slot's HEAD to v3 (pre-push gate runs there), then detach and `agent-wt release`; the owner deletes merged branches.
+- v3 merges: push the reviewed slot's HEAD to v3 (pre-push gate runs there); a long gate drops SSH, so verify origin/v3 and retry. Then detach and `agent-wt release`; the owner deletes merged branches.
