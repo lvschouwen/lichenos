@@ -1,0 +1,645 @@
+use super::*;
+use crate::frame::{encode, Header};
+use proptest::prelude::*;
+use std::vec;
+use std::vec::Vec;
+
+const ALL: u32 = 0x7F;
+const BT: u32 = Channel::Hci.cap();
+const IMG: u32 = Channel::Image.cap();
+
+fn cfg(caps: u32) -> Config {
+    Config { caps, required: 0, max_frame: 1536, window: 4, credits: [2, 2, 2, 4, 4, 2, 2], build_id: 0xB1D }
+}
+
+fn pair_with(host: Config, dev: Config) -> (Link, Link) {
+    (Link::new(Role::Host, host), Link::new(Role::Device, dev))
+}
+
+/// Runs the handshake; panics unless both ends are up.
+fn up(host: &mut Link, dev: &mut Link, hn: u32, dn: u32) {
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    dev.set_nonce(dn);
+    let n = host.start(hn, &mut b).unwrap();
+    let rx = dev.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Up(_)), "{:?}", rx.event);
+    let rx = host.on_frame(&r[..rx.reply], &mut b).unwrap();
+    assert!(matches!(rx.event, Event::Up(_)), "{:?}", rx.event);
+    assert_eq!((host.state(), dev.state()), (State::Up, State::Up));
+}
+
+fn up_pair(caps: u32) -> (Link, Link) {
+    let (mut h, mut d) = pair_with(cfg(caps), cfg(caps));
+    up(&mut h, &mut d, 11, 22);
+    (h, d)
+}
+
+/// Sends `payload` from `a` and delivers it to `b`; returns what `b` made of it.
+fn xfer(a: &mut Link, b: &mut Link, ch: Channel, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let mut buf = [0u8; 2048];
+    let mut r = [0u8; 8];
+    let n = a.send(ch, payload, &mut buf).unwrap();
+    match b.on_frame(&buf[..n], &mut r)?.event {
+        Event::Data { channel, payload } => {
+            assert_eq!(channel, ch);
+            Ok(payload.to_vec())
+        }
+        e => panic!("not data: {e:?}"),
+    }
+}
+
+/// Carries `from`'s ack and grants on `ch` to `to`.
+fn carry(from: &mut Link, to: &mut Link, ch: Channel) {
+    let mut buf = [0u8; 64];
+    let mut r = [0u8; 8];
+    let n = from.carrier(ch, &mut buf).unwrap();
+    assert_eq!(to.on_frame(&buf[..n], &mut r).unwrap().event, Event::Ack);
+}
+
+fn hello_frame(h: Hello, header_major: u8, out: &mut [u8]) -> usize {
+    let mut body = [0u8; 48];
+    let n = Control::Hello(h).encode(&mut body).unwrap();
+    let hdr =
+        Header { major: header_major, minor: 0, channel: Channel::Control, session: 0, seq: 0, ack: 0, credit: 0 };
+    encode(&hdr, &body[..n], out).unwrap()
+}
+
+fn base_hello(nonce: u32) -> Hello {
+    Hello { major: 1, minor: 0, caps: ALL, max_frame: 1536, window: 4, credits: [2; 7], nonce, build_id: 1 }
+}
+
+// --- handshake matrix ---------------------------------------------------------------------------------------
+
+#[test]
+fn handshake_same_version() {
+    let (h, d) = up_pair(ALL);
+    assert_eq!(h.caps(), ALL);
+    assert_eq!(d.caps(), ALL);
+    assert_eq!(h.tx_credit(Channel::Lora), 4);
+}
+
+#[test]
+fn minor_skew_is_accepted_both_ways() {
+    let (mut h, mut d) = pair_with(cfg(ALL), cfg(ALL));
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    d.set_nonce(2);
+    let mut hello = base_hello(1);
+    hello.minor = 7; // a newer host
+    let n = hello_frame(hello, 1, &mut b);
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    match rx.event {
+        Event::Up(e) => assert_eq!(e.peer_minor, 7),
+        e => panic!("{e:?}"),
+    }
+    // a newer device: its ACK carries minor 9 in the header and body
+    let n = h.start(5, &mut b).unwrap();
+    let _ = n;
+    let ack = Control::HelloAck { hello: Hello { minor: 9, nonce: 6, caps: ALL, ..base_hello(6) }, echo: 5 };
+    let mut body = [0u8; 48];
+    let m = ack.encode(&mut body).unwrap();
+    let hdr = Header { major: 1, minor: 9, channel: Channel::Control, session: 0, seq: 0, ack: 0, credit: 0 };
+    let n = encode(&hdr, &body[..m], &mut r).unwrap();
+    assert!(matches!(h.on_frame(&r[..n], &mut b).unwrap().event, Event::Up(e) if e.peer_minor == 9));
+}
+
+#[test]
+fn caps_are_the_intersection_and_bt_image_stay_off() {
+    let (mut h, mut d) = pair_with(cfg(ALL), cfg(ALL & !BT & !IMG));
+    up(&mut h, &mut d, 1, 2);
+    assert_eq!(h.caps(), ALL & !BT & !IMG);
+    assert_eq!(d.caps(), ALL & !BT & !IMG);
+    let mut buf = [0u8; 2048];
+    assert_eq!(h.send(Channel::Hci, b"x", &mut buf), Err(SendError::ChannelOff));
+    assert_eq!(h.grant(Channel::Image, 1), Err(GrantError::ChannelOff));
+    // a peer that sends on a channel the handshake left off is refused and counted
+    let (mut h2, mut d2) = up_pair(ALL);
+    let n = h2.send(Channel::Hci, b"x", &mut buf).unwrap();
+    d2.caps_for_test(ALL & !BT);
+    let mut r = [0u8; 8];
+    assert_eq!(d2.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::ChannelOff);
+    assert_eq!(d2.counters().refused(Refusal::ChannelOff), 1);
+}
+
+#[test]
+fn required_caps_refused_on_both_ends() {
+    let mut dev_cfg = cfg(ALL & !BT);
+    dev_cfg.required = Channel::Lora.cap();
+    let mut host_cfg = cfg(ALL);
+    host_cfg.required = BT;
+    // the device requires lora: a host without lora is refused
+    let (mut h, mut d) = pair_with(cfg(Channel::Control.cap()), dev_cfg);
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    d.set_nonce(2);
+    let n = h.start(1, &mut b).unwrap();
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Caps, local: true, .. }));
+    let rx = h.on_frame(&r[..rx.reply], &mut b).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Caps, local: false, .. }));
+    assert_eq!(h.state(), State::Down);
+    assert_eq!(d.state(), State::Down);
+    // the host requires BT but the device has none: the host rejects the ACK
+    let (mut h, mut d) = pair_with(host_cfg, cfg(ALL & !BT));
+    d.set_nonce(2);
+    let n = h.start(1, &mut b).unwrap();
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Up(_)));
+    let rx = h.on_frame(&r[..rx.reply], &mut b).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Caps, local: true, .. }), "{:?}", rx.event);
+    assert_eq!((rx.reply, h.state()), (0, State::Down));
+}
+
+#[test]
+fn major_mismatch_is_refused_both_ways_by_header_and_body() {
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    // newer host to us: the header major differs, so decode says Version and the link answers REFUSE
+    let (mut h, mut d) = pair_with(cfg(ALL), cfg(ALL));
+    let n = hello_frame(Hello { major: 2, ..base_hello(1) }, 2, &mut b);
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::MajorMismatch, local: true, peer_major: 2, .. }));
+    assert_eq!(d.state(), State::Down);
+    // the host that sent a HELLO and gets a REFUSE with a foreign header major ends the handshake
+    let _ = h.start(1, &mut b).unwrap();
+    let refuse = Control::Refuse { reason: RefuseReason::MajorMismatch, major: 2, minor: 0 };
+    let mut body = [0u8; 8];
+    let m = refuse.encode(&mut body).unwrap();
+    let hdr = Header { major: 2, minor: 0, channel: Channel::Control, session: 0, seq: 0, ack: 0, credit: 0 };
+    let n = encode(&hdr, &body[..m], &mut r).unwrap();
+    let rx = h.on_frame(&r[..n], &mut b).unwrap();
+    assert!(matches!(
+        rx.event,
+        Event::Refused { reason: RefuseReason::MajorMismatch, local: false, peer_major: 2, .. }
+    ));
+    assert_eq!(h.state(), State::Down);
+    // header fine, body major foreign: refused by the body check
+    let n = hello_frame(Hello { major: 3, ..base_hello(1) }, 1, &mut b);
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::MajorMismatch, .. }));
+    // a foreign-major frame that is not a HELLO is just refused
+    let mut body = [0u8; 8];
+    let m = Control::IdentReq.encode(&mut body).unwrap();
+    let hdr = Header { major: 2, minor: 0, channel: Channel::Control, session: 0, seq: 0, ack: 0, credit: 0 };
+    let n = encode(&hdr, &body[..m], &mut b).unwrap();
+    assert_eq!(d.on_frame(&b[..n], &mut r).unwrap_err(), Refusal::Version);
+}
+
+#[test]
+fn replayed_nonce_is_refused_and_a_fresh_one_restarts() {
+    let (mut h, mut d) = up_pair(ALL);
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    let n = hello_frame(base_hello(11), 1, &mut b); // the nonce `up_pair` used
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Nonce, .. }));
+    assert_eq!(d.counters().nonce_replay, 1);
+    assert_eq!(d.state(), State::Up, "a refused HELLO leaves the session alone");
+    assert!(xfer(&mut h, &mut d, Channel::Lora, b"still works").is_ok());
+    // a new nonce restarts and voids every in-flight sequence
+    let n = hello_frame(base_hello(12), 1, &mut b);
+    d.set_nonce(33);
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Up(Established { restarted: true, .. })));
+}
+
+#[test]
+fn frame_parameters_are_checked() {
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    for bad in [
+        Hello { max_frame: 64, ..base_hello(1) },
+        Hello { window: 0, ..base_hello(1) },
+        Hello { credits: [0, 2, 2, 2, 2, 2, 2], ..base_hello(1) },
+    ] {
+        let (_, mut d) = pair_with(cfg(ALL), cfg(ALL));
+        let n = hello_frame(bad, 1, &mut b);
+        let rx = d.on_frame(&b[..n], &mut r).unwrap();
+        assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Frame, .. }), "{bad:?}");
+    }
+    // a larger max_frame than ours is clamped, not refused
+    let (_, mut d) = pair_with(cfg(ALL), Config { max_frame: 512, ..cfg(ALL) });
+    let n = hello_frame(base_hello(1), 1, &mut b);
+    assert!(matches!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Up(Established { max_frame: 512, .. })));
+}
+
+#[test]
+fn stale_ack_nonce_and_wrong_role_are_refused() {
+    let (mut h, mut d) = pair_with(cfg(ALL), cfg(ALL));
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    d.set_nonce(2);
+    let n = h.start(1, &mut b).unwrap();
+    // the device is not allowed to take a HELLO_ACK, the host not a HELLO
+    assert_eq!(h.on_frame(&b[..n], &mut r).unwrap_err(), Refusal::NotAllowed);
+    let ack = Control::HelloAck { hello: base_hello(2), echo: 99 };
+    let mut body = [0u8; 48];
+    let m = ack.encode(&mut body).unwrap();
+    let hdr = Header { major: 1, minor: 0, channel: Channel::Control, session: 0, seq: 0, ack: 0, credit: 0 };
+    let n = encode(&hdr, &body[..m], &mut r).unwrap();
+    assert_eq!(h.on_frame(&r[..n], &mut b).unwrap_err(), Refusal::StaleSession);
+    assert_eq!(h.state(), State::HelloSent);
+}
+
+#[test]
+fn link_lost_voids_the_session() {
+    let (mut h, mut d) = up_pair(ALL);
+    d.link_lost();
+    assert_eq!(d.state(), State::Down);
+    assert_eq!(d.counters().down, 1);
+    let mut buf = [0u8; 2048];
+    assert_eq!(d.send(Channel::Lora, b"x", &mut buf), Err(SendError::NotUp));
+    let n = h.send(Channel::Lora, b"x", &mut buf).unwrap();
+    let mut r = [0u8; 8];
+    assert_eq!(d.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::NotUp);
+}
+
+// --- sequence -------------------------------------------------------------------------------------------------
+
+#[test]
+fn duplicate_gap_and_old_session_have_their_own_counters() {
+    let (mut h, mut d) = up_pair(ALL);
+    let mut f0 = [0u8; 2048];
+    let mut f1 = [0u8; 2048];
+    let mut f2 = [0u8; 2048];
+    let mut r = [0u8; 8];
+    let n0 = h.send(Channel::Lora, b"a", &mut f0).unwrap();
+    let n1 = h.send(Channel::Lora, b"b", &mut f1).unwrap();
+    let n2 = h.send(Channel::Lora, b"c", &mut f2).unwrap();
+    assert!(d.on_frame(&f0[..n0], &mut r).is_ok());
+    assert_eq!(d.on_frame(&f0[..n0], &mut r).unwrap_err(), Refusal::Duplicate);
+    assert_eq!(d.on_frame(&f2[..n2], &mut r).unwrap_err(), Refusal::Gap);
+    assert!(d.on_frame(&f1[..n1], &mut r).is_ok());
+    assert_eq!(d.counters().refused(Refusal::Duplicate), 1);
+    assert_eq!(d.counters().refused(Refusal::Gap), 1);
+    // after a new handshake the old session's frames are stale, not duplicates
+    let mut b = [0u8; 2048];
+    let mut rr = [0u8; 2048];
+    d.set_nonce(77);
+    let n = hello_frame(base_hello(500), 1, &mut b);
+    d.on_frame(&b[..n], &mut rr).unwrap();
+    assert_eq!(d.on_frame(&f2[..n2], &mut r).unwrap_err(), Refusal::StaleSession);
+    assert_eq!(d.counters().refused(Refusal::StaleSession), 1);
+}
+
+#[test]
+fn sequence_numbers_wrap() {
+    let (mut h, mut d) = up_pair(ALL);
+    h.set_seqs(u32::MAX - 2, u32::MAX - 5);
+    d.set_seqs(u32::MAX - 5, u32::MAX - 2);
+    for i in 0..8u8 {
+        assert_eq!(xfer(&mut h, &mut d, Channel::Lora, &[i]).unwrap(), [i]);
+        d.grant(Channel::Lora, 1).unwrap();
+        carry(&mut d, &mut h, Channel::Lora);
+    }
+    assert!(h.s.tx_next < 8, "the sequence crossed zero");
+    // a duplicate across the wrap is still a duplicate
+    let mut buf = [0u8; 2048];
+    let mut r = [0u8; 8];
+    let n = h.send(Channel::Lora, b"z", &mut buf).unwrap();
+    assert!(d.on_frame(&buf[..n], &mut r).is_ok());
+    assert_eq!(d.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::Duplicate);
+}
+
+#[test]
+fn bad_ack_is_refused() {
+    let (mut h, mut d) = up_pair(ALL);
+    let mut buf = [0u8; 2048];
+    let mut r = [0u8; 8];
+    let n = h.send(Channel::Lora, b"a", &mut buf).unwrap();
+    d.on_frame(&buf[..n], &mut r).unwrap();
+    // the device acks a frame it never sent
+    let hdr = Header { major: 1, minor: 0, channel: Channel::Lora, session: d.s.session, seq: 0, ack: 5, credit: 0 };
+    let n = encode(&hdr, b"x", &mut buf).unwrap();
+    assert_eq!(h.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::BadAck);
+}
+
+// --- credits and window ---------------------------------------------------------------------------------------
+
+#[test]
+fn credits_block_never_drop_and_grants_restore() {
+    let (mut h, mut d) = up_pair(ALL);
+    let mut buf = [0u8; 2048];
+    // Diag has 2 credits
+    xfer(&mut h, &mut d, Channel::Diag, b"1").unwrap();
+    xfer(&mut h, &mut d, Channel::Diag, b"2").unwrap();
+    assert_eq!(h.send(Channel::Diag, b"3", &mut buf), Err(SendError::WouldBlock(Block::Credit)));
+    assert_eq!(h.counters().blocked_credit, 1);
+    // the device frees one buffer and grants it; the grant rides a carrier
+    d.grant(Channel::Diag, 1).unwrap();
+    carry(&mut d, &mut h, Channel::Diag);
+    assert_eq!(h.tx_credit(Channel::Diag), 1);
+    xfer(&mut h, &mut d, Channel::Diag, b"3").unwrap();
+    // a peer that ignores its credit is refused
+    let hdr = Header {
+        major: 1,
+        minor: 0,
+        channel: Channel::Diag,
+        session: d.s.session,
+        seq: d.s.rx_next,
+        ack: 0,
+        credit: 0,
+    };
+    let n = encode(&hdr, b"x", &mut buf).unwrap();
+    let mut r = [0u8; 8];
+    d.s.ack_out = d.s.rx_next; // keep the window out of the way
+    assert_eq!(d.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::CreditOverflow);
+}
+
+#[test]
+fn grants_never_exceed_the_announced_maximum() {
+    let (mut h, mut d) = up_pair(ALL);
+    assert_eq!(d.grant(Channel::Diag, 1), Err(GrantError::Overflow)); // all 2 already announced
+    xfer(&mut h, &mut d, Channel::Diag, b"1").unwrap();
+    d.grant(Channel::Diag, 1).unwrap();
+    assert_eq!(d.grant(Channel::Diag, 1), Err(GrantError::Overflow));
+    assert_eq!(d.grant(Channel::Diag, u16::MAX), Err(GrantError::Overflow));
+    // a forged oversized grant on the wire is refused too
+    let mut buf = [0u8; 64];
+    let hdr =
+        Header { major: 1, minor: 0, channel: Channel::Diag, session: h.s.session, seq: 0, ack: 0, credit: u16::MAX };
+    let n = encode(&hdr, &[], &mut buf).unwrap();
+    let mut r = [0u8; 8];
+    let before = *h.chan(Channel::Diag);
+    assert_eq!(h.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::CreditOverflow);
+    assert_eq!(*h.chan(Channel::Diag), before);
+}
+
+#[test]
+fn window_blocks_until_acked() {
+    let (mut h, mut d) = up_pair(ALL);
+    let mut buf = [0u8; 2048];
+    let mut r = [0u8; 8];
+    for i in 0..4u8 {
+        let n = h.send(Channel::Lora, &[i], &mut buf).unwrap();
+        d.on_frame(&buf[..n], &mut r).unwrap();
+        d.grant(Channel::Lora, 1).unwrap();
+    }
+    // the credits (4) are the limit here; widen it with grants carried back, window 4 still holds
+    carry(&mut d, &mut h, Channel::Lora);
+    assert_eq!(h.in_flight(), 0, "the carrier acked everything");
+    for i in 0..4u8 {
+        let n = h.send(Channel::Lora, &[i], &mut buf).unwrap();
+        d.on_frame(&buf[..n], &mut r).unwrap();
+        d.grant(Channel::Lora, 1).unwrap();
+    }
+    assert_eq!(h.in_flight(), 4);
+    assert_eq!(h.send(Channel::Wifi, b"w", &mut buf), Err(SendError::WouldBlock(Block::Window)));
+    carry(&mut d, &mut h, Channel::Lora);
+    assert!(h.send(Channel::Wifi, b"w", &mut buf).is_ok());
+}
+
+#[test]
+fn receiver_refuses_frames_beyond_its_window() {
+    let (mut h, mut d) = up_pair(ALL);
+    let mut buf = [0u8; 2048];
+    let mut r = [0u8; 8];
+    for _ in 0..4 {
+        let n = h.send(Channel::Lora, b"x", &mut buf).unwrap();
+        d.on_frame(&buf[..n], &mut r).unwrap();
+    }
+    // a fifth frame without the device having acked: the sender is forged past its window
+    h.s.tx_window = 99;
+    h.chan_mut(Channel::Lora).tx_credit = 9;
+    d.chan_mut(Channel::Lora).rx_sent = 9; // the device did grant them: only the window is left to refuse
+    let n = h.send(Channel::Lora, b"x", &mut buf).unwrap();
+    assert_eq!(d.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::WindowOverflow);
+}
+
+#[test]
+fn oversize_and_empty_sends() {
+    let (mut h, _d) = up_pair(ALL);
+    let mut buf = [0u8; 2048];
+    assert_eq!(h.send(Channel::Wifi, &[], &mut buf), Err(SendError::Empty));
+    assert_eq!(h.send(Channel::Wifi, &[0; 1515], &mut buf), Err(SendError::TooLarge));
+    assert_eq!(h.send(Channel::Wifi, &[0; 10], &mut buf[..12]), Err(SendError::BufferTooSmall));
+    assert_eq!(h.tx_credit(Channel::Wifi), 4, "a failed send keeps its credit");
+    assert!(h.send(Channel::Wifi, &[0; 1514], &mut buf).is_ok());
+    assert_eq!(h.carrier(Channel::Wifi, &mut buf), Err(SendError::Nothing));
+}
+
+#[test]
+fn ident_round_trip_on_control() {
+    let (mut h, mut d) = up_pair(ALL);
+    let mut buf = [0u8; 2048];
+    let mut r = [0u8; 8];
+    let n = h.send_control(&Control::IdentReq, &mut buf).unwrap();
+    assert_eq!(d.on_frame(&buf[..n], &mut r).unwrap().event, Event::Control(Control::IdentReq));
+    let ident =
+        crate::msg::Ident { chip: 3, major: 1, minor: 0, build_id: 5, md5: [7; 16], free_heap: 100, min_heap: 50 };
+    let n = d.send_control(&Control::Ident(ident), &mut buf).unwrap();
+    assert_eq!(h.on_frame(&buf[..n], &mut r).unwrap().event, Event::Control(Control::Ident(ident)));
+    assert_eq!(h.send_control(&Control::IdentReq, &mut buf).map(|_| ()), Ok(()));
+    assert_eq!(h.send_control(&Control::Hello(base_hello(1)), &mut buf), Err(SendError::NotAllowed));
+}
+
+// --- no panic, no mutation ------------------------------------------------------------------------------------
+
+fn core_of(l: &Link) -> (Session, [Chan; CHANNELS]) {
+    (l.s, l.chans)
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_bytes_never_panic_and_a_refusal_changes_nothing(
+        bytes in proptest::collection::vec(any::<u8>(), 0..300), state in 0u8..4,
+    ) {
+        let (h, d) = up_pair(ALL);
+        let mut link = match state {
+            0 => Link::new(Role::Device, cfg(ALL)),
+            1 => d,
+            2 => h,
+            _ => { let mut x = Link::new(Role::Host, cfg(ALL)); let mut b = [0u8; 64]; x.start(1, &mut b).unwrap(); x }
+        };
+        let mut reply = [0u8; 2048];
+        let before = core_of(&link);
+        let c0 = *link.counters();
+        if let Err(e) = link.on_frame(&bytes, &mut reply) {
+            prop_assert_eq!(core_of(&link), before);
+            let c1 = *link.counters();
+            let total0: u32 = c0.refused.iter().sum();
+            let total1: u32 = c1.refused.iter().sum();
+            prop_assert_eq!(total1, total0 + 1);
+            prop_assert_eq!(c1.refused(e), c0.refused(e) + 1);
+        }
+    }
+
+    #[test]
+    fn mutated_valid_frames_are_refused_without_effect(
+        flip in 0usize..(8 * 40), pay in proptest::collection::vec(any::<u8>(), 1..16),
+    ) {
+        let (mut h, mut d) = up_pair(ALL);
+        let mut buf = [0u8; 2048];
+        let n = h.send(Channel::Lora, &pay, &mut buf).unwrap();
+        let bit = flip % (8 * n);
+        buf[bit / 8] ^= 1 << (bit % 8);
+        let before = core_of(&d);
+        let mut r = [0u8; 8];
+        prop_assert!(d.on_frame(&buf[..n], &mut r).is_err());
+        prop_assert_eq!(core_of(&d), before);
+    }
+
+    /// Two ends exchange random operations in both directions across the u32 wrap. Credits are never exceeded
+    /// and nothing is lost, reordered or duplicated. Conservation, per direction: the sender's credit equals what
+    /// the receiver announced, and announced + pending + held (delivered, not yet released) is the maximum.
+    #[test]
+    fn credit_conservation_across_the_wrap(ops in proptest::collection::vec((0u8..8, 1u8..4), 1..160), start in any::<u32>()) {
+        let (mut h, mut d) = up_pair(ALL);
+        let start = start | 0xFFFF_FF00; // within 256 frames of the wrap
+        h.set_seqs(start, 7);
+        d.set_seqs(7, start);
+        let (lora, wifi) = (Channel::Lora, Channel::Wifi);
+        let (mut held_l, mut held_w) = (0u32, 0u32);
+        let (mut sent_l, mut sent_w) = (0u8, 0u8);
+        let (mut got_l, mut got_w): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        let mut buf = [0u8; 2048];
+        let mut r = [0u8; 8];
+        for (op, k) in ops {
+            match op {
+                0 => if let Ok(n) = h.send(lora, &[sent_l], &mut buf) {
+                    d.on_frame(&buf[..n], &mut r).unwrap();
+                    got_l.push(sent_l); sent_l = sent_l.wrapping_add(1); held_l += 1;
+                },
+                1 => if let Ok(n) = d.send(wifi, &[sent_w], &mut buf) {
+                    h.on_frame(&buf[..n], &mut r).unwrap();
+                    got_w.push(sent_w); sent_w = sent_w.wrapping_add(1); held_w += 1;
+                },
+                2 => for _ in 0..u32::from(k).min(held_l) { if d.grant(lora, 1).is_ok() { held_l -= 1; } },
+                3 => for _ in 0..u32::from(k).min(held_w) { if h.grant(wifi, 1).is_ok() { held_w -= 1; } },
+                4 => try_carry(&mut d, &mut h, lora),
+                5 => try_carry(&mut h, &mut d, wifi),
+                6 => try_carry(&mut h, &mut d, lora),
+                _ => try_carry(&mut d, &mut h, wifi),
+            }
+            let (c, w) = (d.chan(lora), h.chan(wifi));
+            prop_assert_eq!(h.tx_credit(lora), c.rx_sent);
+            prop_assert_eq!(d.tx_credit(wifi), w.rx_sent);
+            prop_assert_eq!(u32::from(c.rx_sent) + u32::from(c.rx_pending) + held_l, u32::from(c.rx_max));
+            prop_assert_eq!(u32::from(w.rx_sent) + u32::from(w.rx_pending) + held_w, u32::from(w.rx_max));
+        }
+        let want = |n: usize| -> Vec<u8> { (0..n as u32).map(|i| i as u8).collect() };
+        prop_assert_eq!(&got_l, &want(got_l.len()));
+        prop_assert_eq!(&got_w, &want(got_w.len()));
+    }
+}
+
+fn try_carry(from: &mut Link, to: &mut Link, ch: Channel) {
+    let mut buf = [0u8; 64];
+    let mut r = [0u8; 8];
+    if let Ok(n) = from.carrier(ch, &mut buf) {
+        assert_eq!(to.on_frame(&buf[..n], &mut r).unwrap().event, Event::Ack);
+    }
+}
+
+/// Everything the receiver must keep true after any frame it accepted.
+fn invariants_hold(l: &Link) -> bool {
+    l.chans
+        .iter()
+        .all(|c| c.tx_credit <= c.tx_max && u32::from(c.rx_sent) + u32::from(c.rx_pending) <= u32::from(c.rx_max))
+}
+
+/// A frame with a valid CRC whose fields lean on the live link state: this is what a buggy or hostile peer sends.
+#[derive(Clone, Debug)]
+struct Forged {
+    major: u8,
+    channel: u8,
+    session: u8,
+    seq: i8,
+    ack: i8,
+    wild: bool,
+    credit: u8,
+    payload: u8,
+    junk: Vec<u8>,
+}
+
+fn forged() -> impl Strategy<Value = Forged> {
+    (
+        prop_oneof![Just(1u8), Just(1), Just(1), any::<u8>()],
+        0u8..7,
+        0u8..3,
+        -3i8..4,
+        -3i8..4,
+        any::<bool>(),
+        prop_oneof![Just(0u8), Just(0), Just(1), Just(255)],
+        0u8..5,
+        proptest::collection::vec(any::<u8>(), 0..24),
+    )
+        .prop_map(|(major, channel, session, seq, ack, wild, credit, payload, junk)| Forged {
+            major,
+            channel,
+            session,
+            seq,
+            ack,
+            wild,
+            credit,
+            payload,
+            junk,
+        })
+}
+
+fn build(f: &Forged, l: &Link, junk_seq: u32) -> Vec<u8> {
+    let channel = Channel::from_u8(f.channel).unwrap();
+    let session = match f.session {
+        0 => 0,
+        1 => l.s.session,
+        _ => junk_seq as u16,
+    };
+    let (seq, ack) = if f.wild {
+        (junk_seq, junk_seq.rotate_left(7))
+    } else {
+        (l.s.rx_next.wrapping_add(f.seq as u32), l.s.tx_acked.wrapping_add(f.ack as u32))
+    };
+    let credit = if f.credit == 255 { u16::MAX } else { u16::from(f.credit) };
+    let mut ctl = [0u8; 48];
+    let payload: Vec<u8> = match f.payload {
+        0 => vec![],
+        1 => vec![f.junk.first().copied().unwrap_or(1)],
+        2 => f.junk.clone(),
+        3 => {
+            let n = Control::IdentReq.encode(&mut ctl).unwrap();
+            ctl[..n].to_vec()
+        }
+        _ => {
+            let n = Control::Hello(base_hello(junk_seq)).encode(&mut ctl).unwrap();
+            ctl[..n].to_vec()
+        }
+    };
+    let hdr = Header { major: f.major, minor: 0, channel, session, seq, ack, credit };
+    let mut out = vec![0u8; 2048];
+    let n = encode(&hdr, &payload, &mut out).unwrap();
+    out.truncate(n);
+    out
+}
+
+proptest! {
+    /// The state machine against a peer that computes valid CRCs: any refusal leaves the core state unchanged and
+    /// moves exactly one counter; any acceptance keeps the credit invariants. (The substitute for a fuzz target.)
+    #[test]
+    fn valid_crc_garbage_keeps_the_invariants(
+        frames in proptest::collection::vec((forged(), any::<u32>()), 1..40), state in 0u8..4,
+    ) {
+        let (h, d) = up_pair(ALL);
+        let mut link = match state {
+            0 => Link::new(Role::Device, cfg(ALL)),
+            1 => d,
+            2 => h,
+            _ => { let mut x = Link::new(Role::Host, cfg(ALL)); x.start(1, &mut [0u8; 64]).unwrap(); x }
+        };
+        let mut reply = [0u8; 2048];
+        for (f, junk) in frames {
+            let bytes = build(&f, &link, junk);
+            let before = core_of(&link);
+            let c0 = *link.counters();
+            match link.on_frame(&bytes, &mut reply) {
+                Err(e) => {
+                    prop_assert_eq!(core_of(&link), before);
+                    let c1 = *link.counters();
+                    prop_assert_eq!(c1.refused.iter().sum::<u32>(), c0.refused.iter().sum::<u32>() + 1);
+                    prop_assert_eq!(c1.refused(e), c0.refused(e) + 1);
+                }
+                Ok(_) => prop_assert!(invariants_hold(&link)),
+            }
+        }
+    }
+}

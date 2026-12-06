@@ -157,6 +157,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-link"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "lichen-perflab"
 version = "0.1.0"
 dependencies = [

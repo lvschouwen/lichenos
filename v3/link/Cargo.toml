@@ -1,0 +1,9 @@
+[package]
+name = "lichen-link"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen P4 <-> C6 link protocol (#721): framing, channels, handshake, credits, sequence. no_std, no alloc, no unsafe."
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

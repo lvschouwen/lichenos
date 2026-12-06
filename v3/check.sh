@@ -15,8 +15,8 @@ export CARGO_TERM_COLOR=never
 step "rustfmt"
 cargo fmt --all -- --check
 
-step "host tests (kcore, abi; proptest; platform register maths)"
-cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-platform-esp32p4 --target $HOST
+step "host tests (kcore, abi, link; proptest; platform register maths)"
+cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-link -p lichen-platform-esp32p4 --target $HOST
 # The probe-only platform code (psram::dma, the #622 probe clocks) has host tests too.
 cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST
 
@@ -67,7 +67,8 @@ step "perf lab (#648): perflab + probe-perf, own gate"
 
 step "clippy -D warnings"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
-"${CL[@]}" -p lichen-kcore -p lichen-abi -p lichen-gfx --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-link --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-link --target $TARGET -- -D warnings # no_std proof (#721)
 "${CL[@]}" -p lichen-gfx --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-platform-esp32p4 --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-platform-esp32p4 --all-targets --target $HOST -- -D warnings

@@ -1,0 +1,35 @@
+//! Lichen P4 <-> C6 link protocol (#721). Shared by the P4 host and the C6 device; `no_std`, no alloc, no unsafe.
+//!
+//! The crate never touches hardware: frames live in buffers the transport owns. This is the trust boundary between
+//! the two chips, so every decoder step refuses with a typed [`Refusal`] and counts it; nothing here panics (the
+//! lints below forbid indexing, unchecked arithmetic, `unwrap`, `expect` and `panic!` outside tests).
+//!
+//! Layers: [`frame`] (wire header, CRC-32), [`msg`] (control-channel messages), [`link`] (handshake, sequence,
+//! credits, window). The wire format is documented in `shared/link/vectors/README.md`, next to the golden vectors
+//! the C reference slave also tests against.
+#![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic
+    )
+)]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod frame;
+pub mod link;
+pub mod msg;
+
+pub use frame::{
+    decode, encode, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD,
+    VERSION_MAJOR, VERSION_MINOR,
+};
+pub use link::{Block, Config, Counters, Established, Event, GrantError, Link, Role, Rx, SendError, State, MIN_FRAME};
+pub use msg::{Control, Hello, Ident, RefuseReason};
