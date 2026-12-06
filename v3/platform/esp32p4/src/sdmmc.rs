@@ -127,6 +127,7 @@ pub const DMA_ALIGN: u32 = 64;
 /// Bounds of one transaction (IDF: 1 s to take a command, 5 s for a reset; the bus timeouts below are much shorter).
 pub const TAKE_US: u64 = 10_000;
 pub const CMD_US: u64 = 50_000;
+/// The floor of a data phase's deadline (`data_us`).
 pub const DATA_US: u64 = 250_000;
 pub const RESET_US: u64 = 100_000;
 pub const BUSY_US: u64 = 500_000;
@@ -198,6 +199,23 @@ pub const fn source_for(target_hz: u32) -> Source {
         Source::Sdio200
     } else {
         Source::Pll160
+    }
+}
+
+/// A data phase's deadline (review-722 L2): twice the time `len` bytes take on the bus at `hz` over `width`'s lines
+/// (CRC, start and end bits and the card's access time fit in the factor), plus 10 ms, never below `DATA_US`.
+pub const fn data_us(len: u32, hz: u32, width: Width) -> u64 {
+    let lines = match width {
+        Width::One => 1,
+        Width::Four => 4,
+    };
+    let hz = if hz == 0 { 1 } else { hz as u64 };
+    let wire = (len as u64 * 8 / lines) * 1_000_000 / hz;
+    let t = 2 * wire + 10_000;
+    if t < DATA_US {
+        DATA_US
+    } else {
+        t
     }
 }
 
@@ -563,6 +581,41 @@ impl<B: Bus> Host<B> {
     /// Reprogram `slot`'s clock (IDF `sd_host_slot_set_card_clk`): card clock off, dividers, card clock on (with
     /// low-power gating while idle), each latched by a clock-update command; then the timeouts for the new clock.
     fn apply_clock(&mut self, slot: Slot, d: Divs) -> Result<(), Error> {
+        match self.apply_clock_steps(slot, d) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let r = self.restore_clock(slot);
+                Err(if r == Error::Dead { r } else { e })
+            }
+        }
+    }
+
+    /// The CIU did not take a clock update (a source with no clock, review-722 M1): back to PLL_F160M first (the
+    /// reset needs cclk_in), reset, one clock update, and forget what every slot had so both re-apply. Also after a
+    /// refused source (`Clock`). Returns Dead when even that failed, else Stuck.
+    fn restore_clock(&mut self, slot: Slot) -> Error {
+        self.host = None;
+        self.card = [None; 2];
+        self.width = [None; 2];
+        if !self.bus.host_clock(Source::Pll160, PROBE.host) {
+            self.dead = true;
+            return Error::Dead;
+        }
+        self.bus.delay_us(10);
+        self.host = Some((Source::Pll160, PROBE.host));
+        match self.reset() {
+            Ok(()) => {}
+            Err(e) => return e,
+        }
+        self.bus.write(RINTSTS, !INT_IO_BOTH);
+        if self.start(clock_update_word(slot), 0).is_err() {
+            self.dead = true;
+            return Error::Dead;
+        }
+        Error::Stuck
+    }
+
+    fn apply_clock_steps(&mut self, slot: Slot, d: Divs) -> Result<(), Error> {
         let s = slot as u32;
         let ena = self.bus.read(CLKENA) & !(1 << s | 1 << (16 + s));
         self.bus.write(CLKENA, ena);
@@ -701,7 +754,9 @@ impl<B: Bus> Host<B> {
 
     /// Wait for the data phase, then make the buffer visible to the CPU.
     fn finish_data(&mut self, slot: Slot, d: &Data) -> Result<(), Error> {
-        let st = poll(&mut self.bus, DATA_US, |b| data_status(b.read(RINTSTS), b.read(IDSTS), d.write));
+        let st = self.slots[slot as usize];
+        let us = data_us(d.len, st.want.hz(), st.width);
+        let st = poll(&mut self.bus, us, |b| data_status(b.read(RINTSTS), b.read(IDSTS), d.write));
         match st {
             Some(Ok(())) => {}
             Some(Err(e)) => {
@@ -766,15 +821,23 @@ impl Bus for Mmio {
 #[cfg_attr(not(target_arch = "riscv32"), allow(dead_code))]
 static CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The host, once per boot: enables the controller's clock and reset (`clock::sdmmc::enable`, whose one owner this
-/// is) and brings it up on `table`. None on a second call.
+/// The right to own the host: on core 0 (`claim` reads the hart from mhartid, no caller names it), once.
+#[cfg_attr(not(target_arch = "riscv32"), allow(dead_code))]
+fn claim_from(flag: &core::sync::atomic::AtomicBool, hart: usize) -> bool {
+    use core::sync::atomic::Ordering::AcqRel;
+    hart == 0 && !flag.swap(true, AcqRel)
+}
+
+/// The host, once per boot and only on core 0 (mhartid read here, as `dma::DisplayFb::claim`; review-722 L3):
+/// enables the controller's clock and reset (`clock::sdmmc::enable`, whose one owner this is) and brings it up on
+/// `table`. None on another core or a second call.
 ///
 /// # Safety
-/// Core 0 outside any trap handler: the cache sync this host runs takes one caller at a time (as palloc's scrub and
-/// the display write-back), and nothing else drives the SDMMC.
+/// Outside any trap handler: the cache sync this host runs takes one caller at a time (as palloc's scrub and the
+/// display write-back, all on core 0), and nothing else drives the SDMMC.
+#[cfg(target_arch = "riscv32")]
 pub unsafe fn claim(table: KernelBuf) -> Option<Result<Host<Mmio>, Error>> {
-    use core::sync::atomic::Ordering::AcqRel;
-    if CLAIMED.swap(true, AcqRel) {
+    if !claim_from(&CLAIMED, crate::trap::mhartid() as usize) {
         return None;
     }
     crate::clock::sdmmc::enable();

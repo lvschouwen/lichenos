@@ -1,3 +1,4 @@
+extern crate std;
 use super::fake::*;
 use super::*;
 
@@ -339,4 +340,45 @@ fn a_buffer_over_the_table_is_refused() {
     let next = kbuf(TABLE + 64, 64).unwrap();
     assert!(h.transact(Slot::C6, &Cmd::new(53, 0, Resp::Short), Some(&data(&next, 0, 64, 64, false))).is_ok());
     assert_eq!(h.bus.cmds.iter().filter(|c| c.1 == 53).count(), 1, "only the last one reached the bus");
+}
+
+/// review-722 L2: the data deadline follows the transfer; 16 KB at 400 kHz on one line takes 328 ms on the wire.
+#[test]
+fn the_data_deadline_scales_with_the_transfer() {
+    assert_eq!(data_us(512, 50_000_000, Width::Four), DATA_US);
+    let slow = data_us(XFER_MAX, PROBE_HZ, Width::One);
+    assert_eq!(slow, 2 * 327_680 + 10_000);
+    assert_eq!(data_us(XFER_MAX, PROBE_HZ, Width::Four), DATA_US); // 82 ms on the wire
+    assert_eq!(data_us(4, 0, Width::One), 2 * 32_000_000 + 10_000, "no clock: no division by zero");
+    // A 16 KB read at 400 kHz 1-bit that takes 400 ms completes (a fixed 250 ms deadline reset it).
+    let mut h = host(Script(Reply::Short(0), DataReply::Ok));
+    h.bus.data_lag = 400_000;
+    let b = kbuf(BUF, XFER_MAX).unwrap();
+    let r = h.transact(Slot::C6, &Cmd::new(53, 0, Resp::Short), Some(&data(&b, 0, XFER_MAX, 512, false)));
+    assert_eq!(r, Ok([0; 4]));
+    assert_eq!(h.bus.resets, 1);
+}
+
+/// review-722 M1: a source that gives the CIU no clock. The clock update is never taken; the host goes back to
+/// PLL_F160M, resets, and both slots work again.
+#[test]
+fn a_clockless_source_falls_back_and_both_slots_recover() {
+    let mut h = host(Quiet);
+    h.bus.pll200_dead = true;
+    h.set_clock(Slot::C6, 50_000_000).unwrap();
+    assert_eq!(h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None), Err(Error::Stuck));
+    assert!(!h.is_dead());
+    assert_eq!(h.bus.src, Source::Pll160);
+    h.set_clock(Slot::C6, 40_000_000).unwrap();
+    assert!(h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None).is_ok());
+    assert!(h.transact(Slot::Card, &Cmd::new(13, 0, Resp::Short), None).is_ok());
+    assert_eq!(h.bus.cmds.iter().map(|c| (c.0, c.1)).collect::<std::vec::Vec<_>>(), [(1, 52), (0, 13)]);
+}
+
+#[test]
+fn only_core_0_claims_once() {
+    let f = core::sync::atomic::AtomicBool::new(false);
+    assert!(!claim_from(&f, 1));
+    assert!(claim_from(&f, 0));
+    assert!(!claim_from(&f, 0));
 }

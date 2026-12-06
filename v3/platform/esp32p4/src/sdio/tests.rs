@@ -407,3 +407,18 @@ fn a_psram_buffer_never_reaches_the_link() {
     // The link takes `KernelBuf`s only, and PSRAM never becomes one.
     assert!(kbuf(0x4800_0000, 2048).is_err());
 }
+
+/// review-722 M1: the SDIO PLL is selected but gives no clock. The ladder falls back to 40 MHz and slot 0 still works.
+#[test]
+fn a_clockless_sdio_pll_falls_back_to_40_and_slot_0_works() {
+    let mut h = host(C6::new());
+    h.bus().pll200_dead = true;
+    let card = init(&mut h, &DEFAULT, &mut |_| {}).unwrap();
+    assert_eq!(card.hz, 40_000_000);
+    assert!(!h.is_dead());
+    assert_eq!(read_byte(&mut h, 0, CCCR_REV), Ok(0x32));
+    // Slot 0 reaches its bus again (nothing sits there in this fake, so the card stays silent: a timeout, not Stuck).
+    let r = h.transact(Slot::Card, &Cmd::new(13, 0, Resp::Short), None);
+    assert_eq!(r, Err(sdmmc::Error::CmdTimeout));
+    assert_eq!(h.bus().cmds.last().map(|c| (c.0, c.1)), Some((0, 13)));
+}

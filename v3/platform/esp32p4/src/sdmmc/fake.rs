@@ -57,6 +57,13 @@ pub struct FakeBus<C: Card> {
     /// CTRL's reset bits never clear.
     pub stuck_reset: bool,
     pub pll200: bool,
+    /// The SDIO PLL is "powered" but gives no clock: while it is the source the CIU takes no command and no reset
+    /// ends (review-722 M1; the real `configure` cannot tell).
+    pub pll200_dead: bool,
+    pub src: Source,
+    /// The data phase ends this many microseconds after it starts (0: at once).
+    pub data_lag: u64,
+    pending: Option<(u64, u32, u32)>,
     pub cache_fail: bool,
     pub syncs: Vec<(u32, u32)>,
     pub host_clocks: Vec<(Source, u32)>,
@@ -78,6 +85,10 @@ impl<C: Card> FakeBus<C> {
             stuck_take: false,
             stuck_reset: false,
             pll200: true,
+            pll200_dead: false,
+            src: Source::Pll160,
+            data_lag: 0,
+            pending: None,
             cache_fail: false,
             syncs: Vec::new(),
             host_clocks: Vec::new(),
@@ -100,8 +111,12 @@ impl<C: Card> FakeBus<C> {
         *e = (*e & !(0xFF << sh)) | (v as u32) << sh;
     }
 
+    fn no_clock(&self) -> bool {
+        self.pll200_dead && self.src == Source::Sdio200
+    }
+
     fn command(&mut self, w: u32) {
-        if self.stuck_take {
+        if self.stuck_take || self.no_clock() {
             self.regs[CMD / 4] = w;
             return;
         }
@@ -174,13 +189,25 @@ impl<C: Card> FakeBus<C> {
                 }
             }
         }
+        let id = if write { ID_TI } else { ID_RI };
+        if self.data_lag > 0 {
+            self.pending = Some((self.now + self.data_lag, INT_DATA_OVER, id));
+            return;
+        }
         self.regs[RINTSTS / 4] |= INT_DATA_OVER;
-        self.regs[IDSTS / 4] |= if write { ID_TI } else { ID_RI };
+        self.regs[IDSTS / 4] |= id;
     }
 }
 
 impl<C: Card> Bus for FakeBus<C> {
     fn read(&mut self, off: usize) -> u32 {
+        if let Some((due, rint, id)) = self.pending {
+            if self.now >= due {
+                self.regs[RINTSTS / 4] |= rint;
+                self.regs[IDSTS / 4] |= id;
+                self.pending = None;
+            }
+        }
         self.regs[off / 4]
     }
     fn write(&mut self, off: usize, v: u32) {
@@ -190,8 +217,13 @@ impl<C: Card> Bus for FakeBus<C> {
             CTRL => {
                 if v & CTRL_ALL_RESETS != 0 {
                     self.resets += 1;
+                    if v & CTRL_RESET != 0 && !self.no_clock() {
+                        // The CIU reset drops a command it never took (as IDF's recovery relies on).
+                        self.regs[CMD / 4] &= !CMD_START;
+                    }
                 }
-                self.regs[off / 4] = if self.stuck_reset { v } else { v & !CTRL_ALL_RESETS };
+                let stuck = self.stuck_reset || self.no_clock();
+                self.regs[off / 4] = if stuck { v } else { v & !CTRL_ALL_RESETS };
             }
             _ => self.regs[off / 4] = v,
         }
@@ -208,7 +240,11 @@ impl<C: Card> Bus for FakeBus<C> {
     }
     fn host_clock(&mut self, src: Source, div: u32) -> bool {
         self.host_clocks.push((src, div));
-        src == Source::Pll160 || self.pll200
+        let ok = src == Source::Pll160 || self.pll200;
+        if ok {
+            self.src = src;
+        }
+        ok
     }
     fn now_us(&mut self) -> Option<u64> {
         self.now += 1;

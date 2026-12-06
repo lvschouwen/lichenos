@@ -469,13 +469,15 @@ pub mod sdmmc {
     // RF/PHY blocks (MSPI_PHY_XPD bit 24, PERIF_I2C_RSTB bit 26), so it is a read-modify-write of bit 25 only.
     const PMU_RF_PWC: usize = 0x5011_515C;
     const SDIO_PLL_XPD: u32 = 1 << 25;
-    // PMU_IMM_HP_CK_POWER_REG (+0xCC, pmu_reg.h:1563): write-trigger (WT) bits that act when written 1 and read 0.
-    // The same word holds the TIE_LOW / TIE_HIGH triggers of the CPU PLL, the system PLL, the APLL and the XTAL, so
-    // it is written plainly with only the three SDIO PLL bits (IDF's REG_SET_BIT read-modify-write would re-trigger
-    // whatever a read returns): TIE_HIGH_GLOBAL_SDIOPLL_ICG bit 20 (pmu_reg.h:1707), TIE_HIGH_XPD_SDIOPLL_I2C bit 26
-    // (:1749), TIE_HIGH_XPD_SDIOPLL bit 30 (:1777).
+    // PMU_IMM_HP_CK_POWER_REG (+0xCC, pmu_reg.h:1563): write-trigger (WT) bits that act when written 1 and read 0,
+    // except TIE_LOW_CALI_XTAL_ICG bit 0 and TIE_HIGH_CALI_XTAL_ICG bit 16 (pmu_reg.h:1564, 1676), which are R/W. A
+    // WT bit reads 0, so no read-modify-write re-triggers the CPU/system PLL, APLL or XTAL triggers in the same word;
+    // the two R/W bits are what a write must keep, so the word is the old bits 0 and 16 plus the SDIO PLL triggers:
+    // TIE_HIGH_GLOBAL_SDIOPLL_ICG bit 20 (pmu_reg.h:1707), TIE_HIGH_XPD_SDIOPLL_I2C bit 26 (:1749),
+    // TIE_HIGH_XPD_SDIOPLL bit 30 (:1777).
     const PMU_IMM_HP_CK_POWER: usize = 0x5011_50CC;
     const SDIO_PLL_TIE_HIGH: u32 = 1 << 20 | 1 << 26 | 1 << 30;
+    const IMM_RW: u32 = 1 << 0 | 1 << 16;
     // LP_CLKRST_HP_CLK_CTRL_REG (+0x40, lp_clkrst_reg.h:661), R/W: HP_SDIO_PLL2/1/0_CLK_EN bits 21/22/23
     // (lp_clkrst_reg.h:808, 815, 822; default 1). The same word holds the HP root clock select [1:0]: bits 21-23 only.
     const LP_HP_CLK_CTRL: usize = 0x5011_1040;
@@ -565,21 +567,24 @@ pub mod sdmmc {
     pub const fn phase_word(old: u32) -> u32 {
         (old & !PHASE_MASK) | PHASE_IDF
     }
-    /// The PMU_RF_PWC and LP HP_CLK_CTRL words that power the SDIO PLL and open its outputs, from the old words. The
-    /// PMU_IMM_HP_CK_POWER trigger is the constant `SDIO_PLL_TIE_HIGH`.
+    /// PMU_IMM_HP_CK_POWER's word for the SDIO PLL triggers: the R/W bits 0 and 16 as they were, the three triggers.
+    pub const fn imm_word(old: u32) -> u32 {
+        (old & IMM_RW) | SDIO_PLL_TIE_HIGH
+    }
+    /// The PMU_RF_PWC and LP HP_CLK_CTRL words that power the SDIO PLL and open its outputs, from the old words.
     pub const fn pll_words(rf_pwc: u32, hp_clk_ctrl: u32) -> (u32, u32) {
         (rf_pwc | SDIO_PLL_XPD, hp_clk_ctrl | SDIO_PLL_CLK_EN)
     }
 
     /// Power the 200 MHz SDIO PLL and open its clocks (sdmmc_ll_enable_sdio_pll). Other domains: PMU_RF_PWC and
-    /// HP_CLK_CTRL are read-modify-written in the SDIO bits only; PMU_IMM_HP_CK_POWER gets a plain write of the SDIO
-    /// triggers only (see the constants). Never switched off again: the PLL feeds nothing else.
+    /// HP_CLK_CTRL are read-modify-written in the SDIO bits only; PMU_IMM_HP_CK_POWER gets the SDIO triggers with its
+    /// two R/W bits kept (`imm_word`). Never switched off again: the PLL feeds nothing else.
     fn enable_sdio_pll() {
         // SAFETY: LP-domain PMU and LP_CLKRST registers of this chip; only the SDIO PLL bits change (above).
         unsafe {
             let (pwc, ctrl) = pll_words(read32(PMU_RF_PWC), read32(LP_HP_CLK_CTRL));
             write32(PMU_RF_PWC, pwc);
-            write32(PMU_IMM_HP_CK_POWER, SDIO_PLL_TIE_HIGH);
+            write32(PMU_IMM_HP_CK_POWER, imm_word(read32(PMU_IMM_HP_CK_POWER)));
             write32(LP_HP_CLK_CTRL, ctrl);
         }
     }
@@ -634,6 +639,9 @@ pub mod sdmmc {
             assert_eq!(PMU_IMM_HP_CK_POWER, 0x5011_0000 + 0x5000 + 0xCC); // PMU_IMM_HP_CK_POWER_REG
             assert_eq!(LP_HP_CLK_CTRL, 0x5011_0000 + 0x1000 + 0x40); // LP_CLKRST_HP_CLK_CTRL_REG
             assert_eq!(SDIO_PLL_TIE_HIGH, 0x4410_0000);
+            assert_eq!(imm_word(0), 0x4410_0000);
+            assert_eq!(imm_word(u32::MAX), 0x4410_0000 | 1 | 1 << 16); // CALI_XTAL_ICG kept, no other trigger
+            assert_eq!(imm_word(1 << 27 | 1 << 31), 0x4410_0000); // a WT bit read back is never written again
         }
         #[test]
         fn source_select_words() {
