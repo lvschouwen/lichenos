@@ -81,7 +81,7 @@ first payload byte (message type; HELLO is 1). Everything else may change with a
 | 5    | IDENT     | chip u8, major u8, minor u8, build_id u32, md5 16 bytes, free_heap u32, min_heap u32 (32 bytes) |
 
 A message is consumed exactly: any trailing byte, unknown type or unknown REFUSE reason is `BadControl`.
-`caps` bit n enables channel n (bit 0, control, is always required). `credits[n]` is the number of frames on
+`caps` bit n enables channel n (bit 0, control, is always required). Every `credits[n]` must be at most 0x7FFF (a larger value is refused as `frame`, by the device on HELLO and by the host on HELLO_ACK), so the cumulative grant delta mod 2^16 stays unambiguous. `credits[n]` is the number of frames on
 channel n the sender of the message can receive before it grants more; `window` is the number of unacked frames it
 accepts. The IDENT message carries no MAC address.
 
@@ -90,7 +90,7 @@ accepts. The IDENT message carries no MAC address.
 The host (P4) sends HELLO, the device (C6) answers HELLO_ACK or REFUSE. HELLO, HELLO_ACK and REFUSE use session 0,
 channel 0, seq 0, ack 0, credit 0. Device checks, first failure wins: major (header or body) -> `major_mismatch`;
 nonce equal to one of the last 4 accepted ones (a ring; older nonces are accepted again) -> `nonce`; the intersection of caps lacks control or a capability the device
-requires -> `caps`; the agreed frame size (the smaller max_frame) below 128, window 0 or control credits 0 ->
+requires -> `caps`; the agreed frame size (the smaller max_frame) below 128, window 0, control credits 0 or any credits above 0x7FFF ->
 `frame`. A refused HELLO leaves an established session alone. Agreed: caps = intersection, max_frame = the smaller.
 A host that retries after a lost HELLO_ACK must use a fresh nonce. A host that waits for an answer accepts a REFUSE only when its echo equals the nonce of its current HELLO, else it ignores it as `StaleSession` (it answers an earlier attempt). A REFUSE whose header major is foreign (no echo possible) ends the wait.
 

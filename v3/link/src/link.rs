@@ -27,6 +27,9 @@ use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_HELLO, T_HELLO_ACK
 
 /// Smallest agreed frame size: a control message and a header must fit.
 pub const MIN_FRAME: u16 = 128;
+/// Largest credit count a channel may announce: the cumulative grant field is read mod 2^16 as a delta, which is
+/// unambiguous only while a delta stays below half the range.
+pub const MAX_CREDIT: u16 = 0x7FFF;
 /// How many accepted HELLO nonces the device remembers; an older one is accepted again.
 pub const NONCE_RING: usize = 4;
 /// Smallest reply buffer `on_frame` needs: a header and the largest control message.
@@ -61,12 +64,24 @@ pub struct Config {
     pub build_id: u32,
 }
 
+#[allow(clippy::indexing_slicing)] // i < CHANNELS
+const fn credits_ok(c: &[u16; CHANNELS]) -> bool {
+    let mut ok = true;
+    let mut i = 0;
+    while i < CHANNELS {
+        ok &= c[i] <= MAX_CREDIT;
+        i = i.wrapping_add(1);
+    }
+    ok
+}
+
 impl Config {
     pub const fn usable(&self) -> bool {
         self.max_frame >= MIN_FRAME
             && self.max_frame as usize <= MAX_FRAME
             && self.window >= 1
             && self.credits[0] >= 1
+            && credits_ok(&self.credits)
             && self.caps & Channel::Control.cap() != 0
     }
 }
@@ -482,7 +497,12 @@ impl Link {
             return Some(RefuseReason::Caps);
         }
         let frame = h.max_frame.min(self.cfg.max_frame);
-        if !self.cfg.usable() || frame < MIN_FRAME || h.window == 0 || h.credits.first().copied().unwrap_or(0) == 0 {
+        if !self.cfg.usable()
+            || frame < MIN_FRAME
+            || h.window == 0
+            || !credits_ok(&h.credits)
+            || h.credits.first().copied().unwrap_or(0) == 0
+        {
             return Some(RefuseReason::Frame);
         }
         None
@@ -544,6 +564,7 @@ impl Link {
             || a.max_frame < MIN_FRAME
             || a.window == 0
             || session == 0
+            || !credits_ok(&a.credits)
             || a.credits.first().copied().unwrap_or(0) == 0
         {
             Some(RefuseReason::Frame)

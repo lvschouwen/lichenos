@@ -546,6 +546,38 @@ fn a_small_reply_buffer_is_its_own_refusal() {
     assert_eq!(d.on_frame(&b[..n], &mut [0u8; REPLY_MIN]).map(|r| matches!(r.event, Event::Up(_))), Ok(true));
 }
 
+#[test]
+fn announced_credits_above_0x7fff_are_refused_as_frame() {
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    let mut c = [2u16; 7];
+    c[3] = MAX_CREDIT + 1;
+    let (_, mut d) = pair_with(cfg(ALL), cfg(ALL));
+    let n = hello_frame(Hello { credits: c, ..base_hello(1) }, 1, &mut b);
+    assert!(matches!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Refused { reason: RefuseReason::Frame, .. }));
+    c[3] = MAX_CREDIT;
+    let n = hello_frame(Hello { credits: c, ..base_hello(2) }, 1, &mut b);
+    assert!(matches!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Up(_)));
+    // the host rejects an ACK that announces too many, and its own config is unusable
+    let mut h = Link::new(Role::Host, cfg(ALL));
+    h.start(5, &mut b).unwrap();
+    let mut big = [2u16; 7];
+    big[1] = 0x8000;
+    let ack = Control::HelloAck { hello: Hello { credits: big, nonce: 6, ..base_hello(6) }, echo: 5, session: 9 };
+    let mut body = [0u8; 48];
+    let m = ack.encode(&mut body).unwrap();
+    let hdr = Header { major: 1, minor: 0, channel: Channel::Control, session: 0, seq: 0, ack: 0, credit: 0 };
+    let n = encode(&hdr, &body[..m], &mut r).unwrap();
+    assert!(matches!(
+        h.on_frame(&r[..n], &mut b).unwrap().event,
+        Event::Refused { reason: RefuseReason::Frame, local: true, .. }
+    ));
+    let mut bad = cfg(ALL);
+    bad.credits[2] = 0x8000;
+    assert!(!bad.usable());
+    assert_eq!(Link::new(Role::Host, bad).start(1, &mut b), Err(SendError::NotAllowed));
+}
+
 // --- no panic, no mutation ------------------------------------------------------------------------------------
 
 fn core_of(l: &Link) -> (Session, [Chan; CHANNELS]) {
