@@ -25,6 +25,9 @@ pub mod mmio;
 pub mod psram;
 // The RTC watchdog after the boot stage's handover (#615).
 pub mod rwdt;
+// #722: the SDMMC host core (both slots) and SDIO to the C6 on slot 1.
+pub mod sdio;
+pub mod sdmmc;
 pub mod uart;
 
 // Stubs for #612.
