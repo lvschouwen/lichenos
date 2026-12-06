@@ -9,6 +9,8 @@ use lichen_kcore::sched::{end_decode, EndLine};
 /// it every millisecond with MIE clear (wfi wakes on a pending enabled line, the #612 bench), so no trap is taken and
 /// the mailbox is polled at most a tick late; the rearm drops the level line before the next wfi.
 pub(super) fn serve(l: &mut Link) -> ! {
+    // mcycle may be inhibited by the boot chain: without this the idle meter reads 0 with no error (review-703 L1).
+    smp::uninhibit_mcycle();
     platform::timer_init();
     loop {
         while let Some(m) = l.try_recv() {

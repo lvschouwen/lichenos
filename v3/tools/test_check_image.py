@@ -113,7 +113,6 @@ class LoadBytesTests(unittest.TestCase):
         self.assertEqual(ci.bin_load_bytes(self.img(0x1000, 0x200)), 0x1200)
 
 
-
 def mapped_elf(segs=None, sections=None, syms=None, drop=()):
     """A kernel-like ELF32: program headers `segs` (paddr, filesz, memsz), allocated sections (name, nobits, addr,
     size), and a symbol table with the link script's __map_* symbols and edge markers (overridden by `syms`, minus

@@ -140,7 +140,7 @@ impl Wakes {
 }
 
 /// A hart's time in `wfi`, summed in u64 from mcycle's low word (`csr::mcycle`). Each span is a wrapping u32
-/// difference, so a wait that crosses the wrap of 2^32 cycles (11.9 s at 360 MHz) is exact; one wait is at most a tick
+/// difference, so a wait that crosses the wrap of 2^32 cycles is exact (a single span of 2^32 or more, 11.9 s at 360 MHz, would count mod 2^32); one wait is at most a tick
 /// (1 ms) on core 0, far below the wrap, and the sum is u64 (#703).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IdleMeter {
@@ -654,7 +654,8 @@ mod tests {
         assert_eq!((m.cycles(), m.kcycles()), (0, 0));
         m.add_span(1_000, 361_000);
         assert_eq!(m.cycles(), 360_000);
-        // A span across 2^32 (the low word wraps) and one longer than 2^32 (12 s at 360 MHz) are exact.
+        // A span that crosses the wrap of the low word is exact. One of 2^32 cycles or more would count mod 2^32; the 1 ms
+        // tick keeps core 0's far below that.
         m.add_span(0xFFFF_FF00, 0x100);
         assert_eq!(m.cycles(), 360_000 + 0x200);
         // The sum is u64: it passes 2^32 and 2^42 without wrapping, and the published word wraps as a u32.
