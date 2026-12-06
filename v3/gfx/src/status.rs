@@ -320,5 +320,5 @@ fn fill(fb: &mut impl Target, r: Rectangle, c: Rgb565) {
 /// Text at pixel `(x, y)` (top-left), `scale` times the 10x20 font, on `bg`. `x` and `y` are multiples of `scale`
 /// for an exact position (they are divided by it).
 pub(crate) fn text(fb: &mut impl Target, s: &str, x: i32, y: i32, scale: u32, fg: Rgb565, bg: Rgb565) {
-    draw_text(fb, Point::new(x, y), s, &FONT_10X20, scale, fg, bg);
+    draw_text(fb, Point::new(x, y), s, &FONT_10X20, scale, fg, Some(bg));
 }

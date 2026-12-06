@@ -75,7 +75,7 @@ fn the_blitter_matches_embedded_graphics_everywhere() {
         reference(&mut ga, pos, s, font, scale);
         drop(ga);
         let mut gb = FrameMut::new(frame(&mut b), &mut wb);
-        draw_text(&mut gb, pos, s, font, scale as u32, FG, BG);
+        draw_text(&mut gb, pos, s, font, scale as u32, FG, Some(BG));
         drop(gb);
         let (ra, rb) = (wa.0, wb.0);
         assert!(a == b, "pixels differ: {s:?} at {pos:?} scale {scale}");
@@ -87,14 +87,80 @@ fn the_blitter_matches_embedded_graphics_everywhere() {
 fn a_short_buffer_clips_like_the_old_path() {
     let (mut a, mut b) = (vec![0xBEEFu16; 720 * 300], vec![0xBEEFu16; 720 * 300]);
     reference(&mut frame(&mut a), Point::new(100, 40), "short", &FONT_10X20, 2);
-    draw_text(&mut frame(&mut b), Point::new(100, 40), "short", &FONT_10X20, 2, FG, BG);
+    draw_text(&mut frame(&mut b), Point::new(100, 40), "short", &FONT_10X20, 2, FG, Some(BG));
     assert!(a == b);
+}
+
+#[test]
+fn an_absurd_scale_draws_nothing_and_does_not_panic() {
+    for scale in [1u32 << 31, u32::MAX, 214_748_365, 721, 161] {
+        for pos in [Point::new(0, 0), Point::new(i32::MAX, i32::MAX), Point::new(-5, 9)] {
+            let mut a = vec![7u16; 720 * 720];
+            draw_text(&mut frame(&mut a), pos, "x", &FONT_10X20, scale, FG, Some(BG));
+            draw_text(&mut frame(&mut a), pos, "x", &FONT_10X20, scale, FG, None);
+            if scale > 720 {
+                assert!(a.iter().all(|&p| p == 7), "scale {scale} at {pos:?} wrote");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_padded_stride_matches_the_old_path_and_leaves_the_padding() {
+    let (mut a, mut b) = (vec![0xBEEFu16; 800 * 720], vec![0xBEEFu16; 800 * 720]);
+    reference(&mut Frame::new(&mut a, 800).unwrap(), Point::new(100, 40), "stride", &FONT_10X20, 2);
+    let mut f = Frame::new(&mut b, 800).unwrap();
+    assert!(f.blit_text(Point::new(100, 40), "stride", &FONT_10X20, 2, FG, Some(BG)));
+    assert!(a == b);
+    assert!(b.chunks(800).all(|r| r[720..].iter().all(|&p| p == 0xBEEF)));
+}
+
+#[test]
+fn a_run_too_tall_for_the_blitter_takes_the_old_path_with_the_same_pixels() {
+    // 20 px x 33 = 660 > the blitter's 160 px run
+    let (mut a, mut b) = (vec![0xBEEFu16; 720 * 720], vec![0xBEEFu16; 720 * 720]);
+    reference(&mut frame(&mut a), Point::new(33, 0), "A", &FONT_10X20, 33);
+    let mut f = frame(&mut b);
+    assert!(!f.blit_text(Point::new(33, 0), "A", &FONT_10X20, 33, FG, Some(BG)));
+    draw_text(&mut f, Point::new(33, 0), "A", &FONT_10X20, 33, FG, Some(BG));
+    assert!(a == b);
+    assert!(b.iter().any(|&p| p != 0xBEEF));
+}
+
+#[test]
+fn transparent_text_leaves_the_background_and_matches_embedded_graphics() {
+    let mut a = vec![0x1234u16; 720 * 720];
+    draw_text(&mut frame(&mut a), Point::new(40, 40), "Hi", &FONT_10X20, 2, FG, None);
+    assert!(a.contains(&0x1234) && a.iter().any(|&p| p != 0x1234));
+}
+
+#[test]
+fn the_status_screen_text_takes_the_blitter() {
+    let mut px = vec![0u16; 720 * 720];
+    let mut f = frame(&mut px);
+    for (x, y, sc, s) in [(60, 40, 5, "lichen"), (230, 232, 1, "fw-6ece2c42            "), (228, 568, 4, "1:00:00   ")]
+    {
+        assert!(f.blit_text(Point::new(x, y), s, &FONT_10X20, sc, FG, Some(BG)), "{s:?}");
+    }
+    // and declines off the panel, with a line break, and without a background
+    assert!(!f.blit_text(Point::new(700, 0), "far", &FONT_10X20, 1, FG, Some(BG)));
+    assert!(!f.blit_text(Point::new(0, 0), "a\nb", &FONT_10X20, 1, FG, Some(BG)));
+    assert!(!f.blit_text(Point::new(0, 0), "ab", &FONT_10X20, 1, FG, None));
+}
+
+#[test]
+fn text_width_is_the_widest_line() {
+    assert_eq!(text_width("", &FONT_10X20, 3), 0);
+    assert_eq!(text_width("abc", &FONT_10X20, 1), 30);
+    assert_eq!(text_width("abc\nde\r\nfghi", &FONT_10X20, 2), 80);
+    assert_eq!(text_width("abc", &FONT_6X10, 5), 90);
+    assert_eq!(text_width("abc", &FONT_6X10, u32::MAX), u32::MAX);
 }
 
 #[test]
 fn a_scale_of_zero_draws_nothing() {
     let mut a = vec![7u16; 720 * 720];
-    draw_text(&mut frame(&mut a), Point::new(10, 10), "x", &FONT_10X20, 0, FG, BG);
+    draw_text(&mut frame(&mut a), Point::new(10, 10), "x", &FONT_10X20, 0, FG, Some(BG));
     assert!(a.iter().all(|&p| p == 7));
 }
 

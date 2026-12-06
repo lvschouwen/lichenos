@@ -27,7 +27,7 @@ const COLS_MAX: usize = 16;
 /// other `DrawTarget` gets the same pixels, only slowly.
 pub trait Target: DrawTarget<Color = Rgb565> {
     /// Text at pixel `pos` (top-left), `scale` times `font`, `fg` on `bg` (see `draw_text`).
-    fn draw_text(&mut self, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Rgb565)
+    fn draw_text(&mut self, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Option<Rgb565>)
     where
         Self: Sized,
     {
@@ -35,19 +35,57 @@ pub trait Target: DrawTarget<Color = Rgb565> {
     }
 }
 
-/// Text at pixel `pos` (top-left), `scale` times `font`, `fg` on `bg` (every pixel of the text box is written once).
-/// `pos` is divided by `scale` (truncating) first, so a position that is not a multiple of it moves down to one.
-/// Text partly off the panel is clipped. A `scale` of 0 draws nothing.
-pub fn draw_text(fb: &mut impl Target, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Rgb565) {
+/// Text at pixel `pos` (top-left), `scale` times `font`, `fg` on `bg`; with `bg` the whole text box is written once,
+/// with `None` only the glyph pixels (slower: no blitter). A `pos` that is not a multiple of `scale` is truncated
+/// toward zero to one. Text partly off the panel is clipped. A `scale` of 0 (or past the panel width) draws nothing.
+/// `MonoFont` is embedded-graphics' type: to be wrapped before the SDK freeze (#627).
+pub fn draw_text(
+    fb: &mut impl Target,
+    pos: Point,
+    s: &str,
+    font: &MonoFont,
+    scale: u32,
+    fg: Rgb565,
+    bg: Option<Rgb565>,
+) {
     fb.draw_text(pos, s, font, scale, fg, bg);
 }
 
 impl Target for Frame<'_> {
-    fn draw_text(&mut self, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Rgb565) {
-        if !blit(self, pos, s, font, scale, fg, bg) {
+    fn draw_text(&mut self, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Option<Rgb565>) {
+        if !self.blit_text(pos, s, font, scale, fg, bg) {
             draw_text_generic(self, pos, s, font, scale, fg, bg);
         }
     }
+}
+
+impl Frame<'_> {
+    /// The blitter alone: true when it drew the text (or there was nothing to draw), false when it declined and wrote
+    /// nothing (text not wholly on the panel and in the buffer, `bg` None, line breaks, a font or scale it does not
+    /// take). `draw_text` falls back to the generic path then; this is public so a test can pin which path ran.
+    pub fn blit_text(
+        &mut self,
+        pos: Point,
+        s: &str,
+        font: &MonoFont,
+        scale: u32,
+        fg: Rgb565,
+        bg: Option<Rgb565>,
+    ) -> bool {
+        match bg {
+            Some(bg) => blit(self, pos, s, font, scale, fg, bg),
+            None => scale == 0 || s.is_empty(),
+        }
+    }
+}
+
+/// The width in pixels of `s` (its widest line) at `scale`: what a caller needs to right-align or clear text.
+pub fn text_width(s: &str, font: &MonoFont, scale: u32) -> u32 {
+    let step = font.character_size.width.saturating_add(font.character_spacing);
+    let chars = s.split('\n').map(|l| l.trim_end_matches('\r').chars().count()).max().unwrap_or(0) as u32;
+    // The last character carries no spacing after it.
+    let w = (chars.saturating_mul(step)).saturating_sub(if chars > 0 { font.character_spacing } else { 0 });
+    w.saturating_mul(scale)
 }
 
 /// embedded-graphics' text through `Scaled`: any target, any clipping.
@@ -58,12 +96,18 @@ pub(crate) fn draw_text_generic<D: DrawTarget<Color = Rgb565>>(
     font: &MonoFont,
     scale: u32,
     fg: Rgb565,
-    bg: Rgb565,
+    bg: Option<Rgb565>,
 ) {
-    if scale == 0 {
+    // A scale past the panel shows nothing (a glyph pixel would be wider than the panel); stops the maths below too.
+    // Text starting past the right or bottom edge shows nothing, and a position near i32::MAX would overflow below.
+    if scale == 0 || scale > WIDTH || pos.x >= WIDTH as i32 || pos.y >= HEIGHT as i32 {
         return;
     }
-    let st = MonoTextStyleBuilder::new().font(font).text_color(fg).background_color(bg).build();
+    let mut st = MonoTextStyleBuilder::new().font(font).text_color(fg);
+    if let Some(bg) = bg {
+        st = st.background_color(bg);
+    }
+    let st = st.build();
     let mut t = Scaled { fb, scale };
     let at = Point::new(pos.x / scale as i32, pos.y / scale as i32);
     let _ = Text::with_baseline(s, at, st, Baseline::Top).draw(&mut t);
@@ -87,8 +131,13 @@ impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Scaled<'_, D> {
     fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
         let s = self.scale as i32;
         for Pixel(p, c) in pixels {
-            let _ =
-                self.fb.fill_solid(&Rectangle::new(Point::new(p.x * s, p.y * s), Size::new(self.scale, self.scale)), c);
+            let _ = self.fb.fill_solid(
+                &Rectangle::new(
+                    Point::new(p.x.saturating_mul(s), p.y.saturating_mul(s)),
+                    Size::new(self.scale, self.scale),
+                ),
+                c,
+            );
         }
         Ok(())
     }
@@ -132,11 +181,15 @@ impl DrawTarget for Columns {
 /// or the run is too tall): nothing is written then and the generic path draws it, clipped.
 fn blit(f: &mut Frame, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Rgb565) -> bool {
     let (cw, ch) = (font.character_size.width as usize, font.character_size.height as usize);
-    let sc = scale as usize;
     let n = s.chars().count();
     if scale == 0 || n == 0 {
         return true;
     }
+    // Before any multiplication: past RUN_MAX nothing below can overflow, and the run would not fit anyway.
+    if scale as usize > RUN_MAX {
+        return false;
+    }
+    let sc = scale as usize;
     if font.character_spacing != 0
         || cw == 0
         || cw > COLS_MAX
@@ -150,10 +203,15 @@ fn blit(f: &mut Frame, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb
         return false;
     }
     let (x0, y0) = ((pos.x / scale as i32) as usize * sc, (pos.y / scale as i32) as usize * sc);
-    let (w, h) = (n * cw * sc, ch * sc);
+    let h = ch * sc;
+    // n is unbounded: a checked width, so a huge string declines instead of wrapping.
+    let Some(w) = n.checked_mul(cw * sc) else { return false };
     let (stride, len) = f.raw_geometry();
+    let on_panel = x0.checked_add(w).is_some_and(|e| e <= WIDTH as usize) && y0 + h <= HEIGHT as usize;
     // The last physical row written is WIDTH - 1 - x0; its run ends at column y0 + h.
-    if x0 + w > WIDTH as usize || y0 + h > HEIGHT as usize || (WIDTH as usize - 1 - x0) * stride + y0 + h > len {
+    if !on_panel
+        || (WIDTH as usize - 1 - x0).checked_mul(stride).and_then(|b| b.checked_add(y0 + h)).is_none_or(|e| e > len)
+    {
         return false;
     }
     let (fg, bg) = (RawU16::from(fg).into_inner(), RawU16::from(bg).into_inner());

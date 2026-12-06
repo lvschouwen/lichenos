@@ -123,7 +123,7 @@ impl<W: WriteBack> DrawTarget for FrameMut<'_, W> {
 
 /// Text blits straight into the frame; the guard still writes back the rows it touched.
 impl<W: WriteBack> crate::text::Target for FrameMut<'_, W> {
-    fn draw_text(&mut self, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Rgb565) {
+    fn draw_text(&mut self, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Option<Rgb565>) {
         self.frame.draw_text(pos, s, font, scale, fg, bg);
     }
 }

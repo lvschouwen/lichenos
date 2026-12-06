@@ -21,4 +21,4 @@ pub use status::{
     field_rect, fields, render_field, render_screen, Boot, Crash, Field, Refresh, Status, FIELDS, FIELD_MAX, PERIOD_MS,
     ROWS,
 };
-pub use text::{draw_text, Target};
+pub use text::{draw_text, text_width, Target};
