@@ -4,6 +4,8 @@
 //!
 //! Rights only shrink: HANDLE_DUP and an IPC transfer give a subset of what the source holds (`derive`), and
 //! REVOKE never leaves the creator's own handle, so only the creator of a shared-memory object can revoke the copies.
+//! The creator's handle (the one holding REVOKE) cannot move either: it hands out reduced dups, never itself, so an
+//! object is never left without its revoker (#624 review M3).
 use crate::err;
 use crate::wire::wire_enum;
 
@@ -44,6 +46,8 @@ pub const REVOKE: u32 = 1 << 9;
 /// TIMER_SET, TIMER_CANCEL.
 pub const CONTROL: u32 = 1 << 10;
 pub const ALL: u32 = (1 << 11) - 1;
+/// No right: the calls that need none are listed in `calls::TABLE`.
+pub const NONE: u32 = 0;
 
 impl Kind {
     /// The rights that mean something on this kind; a handle never holds others.
@@ -68,9 +72,9 @@ pub const CONNECT: u32 = SEND | DUP;
 
 /// The rights of a handle derived from one holding `have`, asking for `want` (HANDLE_DUP's a1, an IPC transfer's
 /// `send_rights`): `want` must be a subset of `have`, and REVOKE is always dropped. `need` is the right the source
-/// must hold for this derivation (DUP or TRANSFER).
+/// must hold for this derivation (DUP or TRANSFER). A handle holding REVOKE is refused a TRANSFER.
 pub const fn derive(have: u32, want: u32, need: u32) -> Result<u32, isize> {
-    if have & need == 0 {
+    if have & need == 0 || (need == TRANSFER && have & REVOKE != 0) {
         return Err(err::EPERM);
     }
     if want & !ALL != 0 || want & !have != 0 {
@@ -91,7 +95,8 @@ pub const fn info(kind: Kind, rights: u32) -> isize {
 
 /// HANDLE_INFO's result back into kind and rights; None for an error code or a malformed value.
 pub fn parse_info(r: isize) -> Option<(Kind, u32)> {
-    if r < 0 || (r as u32) & !(0xFF << 16 | ALL) != 0 {
+    // on a 64-bit host isize is wider than the register: refuse anything a 32-bit HANDLE_INFO cannot return
+    if r < 0 || r > i32::MAX as isize || (r as u32) & !(0xFF << 16 | ALL) != 0 {
         return None;
     }
     let kind = <Kind as crate::wire::WireEnum>::from_u8((r as u32 >> 16) as u8)?;
@@ -101,22 +106,21 @@ pub fn parse_info(r: isize) -> Option<(Kind, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::Rng;
     use crate::wire::WireEnum;
+    use proptest::prelude::*;
 
-    #[test]
-    fn derive_never_widens() {
-        let mut rng = Rng::new(624);
-        for _ in 0..100_000 {
-            let (have, want) = (rng.next() & ALL, rng.next() & (ALL | 1 << 20));
-            let need = [DUP, TRANSFER][rng.below(2)];
+    proptest! {
+        #[test]
+        fn derive_never_widens(have in 0..=ALL, want in 0u32..1 << 12, transfer in any::<bool>()) {
+            let need = if transfer { TRANSFER } else { DUP };
             match derive(have, want, need) {
                 Ok(got) => {
-                    assert_eq!(got & !have, 0, "widened {have:#x} -> {got:#x}");
-                    assert_eq!(got & REVOKE, 0);
-                    assert!(allows(have, need));
+                    prop_assert_eq!(got & !have, 0, "widened {:#x} -> {:#x}", have, got);
+                    prop_assert_eq!(got & REVOKE, 0);
+                    prop_assert!(allows(have, need));
+                    prop_assert!(need != TRANSFER || have & REVOKE == 0, "the revoker moved");
                 }
-                Err(e) => assert_eq!(e, err::EPERM),
+                Err(e) => prop_assert_eq!(e, err::EPERM),
             }
         }
     }
@@ -125,7 +129,10 @@ mod tests {
     fn derive_cases() {
         let shm = Kind::Shm.create();
         assert_eq!(derive(shm, READ | MAP, DUP), Ok(READ | MAP));
-        assert_eq!(derive(shm, shm, TRANSFER), Ok(shm & !REVOKE));
+        // the creator's handle never moves; a reduced dup of it does
+        assert_eq!(derive(shm, shm & !REVOKE, TRANSFER), Err(err::EPERM));
+        let grant = derive(shm, READ | MAP | TRANSFER, DUP).unwrap();
+        assert_eq!(derive(grant, READ | MAP, TRANSFER), Ok(READ | MAP));
         assert_eq!(derive(READ | MAP, READ | WRITE, DUP), Err(err::EPERM)); // no DUP and a wider want
         assert_eq!(derive(READ | DUP, READ | WRITE, DUP), Err(err::EPERM)); // wider want
         assert_eq!(derive(ALL, 1 << 20, DUP), Err(err::EPERM)); // undefined bit
@@ -147,5 +154,7 @@ mod tests {
         assert_eq!(parse_info(err::EBADF), None);
         assert_eq!(parse_info(9 << 16), None);
         assert_eq!(parse_info((2 << 16 | 1 << 12) as isize), None);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(parse_info((1 << 32) | info(Kind::Shm, READ)), None);
     }
 }

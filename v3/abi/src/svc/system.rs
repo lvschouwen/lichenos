@@ -7,6 +7,8 @@ use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 
 pub const VERSION: u8 = 1;
+/// The oldest protocol version the server still answers (`msg::Payload` versioning).
+pub const VERSION_MIN: u8 = 1;
 pub const LOG_MAX: usize = 200;
 pub const KEY_MAX: usize = 32;
 pub const VALUE_MAX: usize = 160;
@@ -214,7 +216,7 @@ impl<'a> Request<'a> {
         })
     }
 }
-payload!(Request<'a>, id::SYSTEM, VERSION, Kind::Request);
+payload!(Request<'a>, id::SYSTEM, VERSION_MIN, VERSION, Kind::Request);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply<'a> {
@@ -334,7 +336,7 @@ impl<'a> Reply<'a> {
         })
     }
 }
-payload!(Reply<'a>, id::SYSTEM, VERSION, Kind::Reply);
+payload!(Reply<'a>, id::SYSTEM, VERSION_MIN, VERSION, Kind::Reply);
 
 #[cfg(test)]
 mod tests {

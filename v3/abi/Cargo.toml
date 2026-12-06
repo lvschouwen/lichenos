@@ -7,3 +7,7 @@ license.workspace = true
 [features]
 # rt: the app runtime (_start, panic handler). Apps enable it; the kernel never does.
 rt = []
+
+[dev-dependencies]
+# The same as kcore's: the fuzz properties of the wire layouts (#624 review L2). Dev-only, never in an app.
+proptest = { version = "1", default-features = false, features = ["std"] }

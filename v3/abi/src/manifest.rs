@@ -1,0 +1,234 @@
+//! The app manifest blob (#624 decision 8): what an app may do, written by the packager in a fixed little-endian
+//! layout and parsed by the kernel at load (no TOML in the kernel). Where the blob lives in an image (an ELF section
+//! or the image header) is #634's choice; this is only its bytes.
+//!
+//! | field        | type | meaning                                                                      |
+//! |--------------|------|------------------------------------------------------------------------------|
+//! | magic        | u32  | `MAGIC`, "LMAN"                                                              |
+//! | format       | u16  | `FORMAT` (this layout)                                                       |
+//! | abi          | u32  | the ABI version the app was built for (`version::accepts` decides)           |
+//! | caps         | u32  | `cap::*` the app asks for                                                    |
+//! | services     | u32  | bit n set: the app may SVC_CONNECT service id n (`svc::id`); deny by default |
+//! | heap_max     | u32  | most bytes SBRK may give it                                                  |
+//! | shm_max      | u32  | most shared memory it may create, bytes                                      |
+//! | handles      | u16  | most handles it may hold, 1..=`HANDLES_MAX`                                  |
+//! | cpu_permille | u16  | its CPU budget, 1..=1000 (#708)                                              |
+//! | name         | str  | 1..=`svc::proc::NAME_MAX` bytes                                              |
+//! | version      | str  | the app's version label, at most `VERSION_MAX` bytes                         |
+//!
+//! Identity is never taken from the blob: whether an app is a system app comes from where it was loaded (the flash
+//! image and its core-app allow list, the same list as #711's gate), and an app from SD gets at most `cap::SD_CEILING`
+//! whatever its manifest asks for (`effective_caps`).
+use crate::svc::{self, id};
+use crate::wire::{Reader, WireError, WireResult, Writer};
+
+/// "LMAN", little endian.
+pub const MAGIC: u32 = 0x4E41_4D4C;
+pub const FORMAT: u16 = 1;
+pub const VERSION_MAX: usize = 24;
+/// The handle table holds 32 per app (#624 decision 4).
+pub const HANDLES_MAX: u16 = 32;
+/// The longest blob this format can produce.
+pub const MAX_LEN: usize = 30 + 2 + svc::proc::NAME_MAX + 2 + VERSION_MAX;
+
+/// Capabilities beyond connecting to a service: what the privileged ops of a service need (`op_needs`).
+pub mod cap {
+    /// system UPDATE (start, apply, cancel an update).
+    pub const UPDATE: u32 = 1 << 0;
+    /// system POWER (reboot, power off, sleep).
+    pub const POWER: u32 = 1 << 1;
+    /// system SETTING_SET.
+    pub const SETTINGS_WRITE: u32 = 1 << 2;
+    /// Transmitting on a radio (LoRa, Wi-Fi as an access point). Receiving and status need none.
+    pub const RADIO_TX: u32 = 1 << 3;
+    /// Raw device access (a bus or a peripheral outside a service).
+    pub const RAW_DEVICE: u32 = 1 << 4;
+    /// proc SPAWN, WAIT, KILL of its own children.
+    pub const SPAWN: u32 = 1 << 5;
+    /// Network sockets through the C6 (a later service).
+    pub const NET: u32 = 1 << 6;
+    pub const ALL: u32 = (1 << 7) - 1;
+    /// The most an app loaded from SD may hold: never update, power control, settings writes, radio transmit or raw
+    /// devices (#624 decision 8; whether a user may raise it per app is an open owner question).
+    pub const SD_CEILING: u32 = SPAWN | NET;
+}
+
+/// Where an image was loaded from, as the kernel knows it (never as the image claims).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// From the flash image and on its core-app allow list.
+    System,
+    /// From the SD card (or any other place).
+    Sd,
+}
+
+/// The capabilities an app gets: what it asks for, cut to its origin's ceiling.
+pub const fn effective_caps(asked: u32, origin: Origin) -> u32 {
+    match origin {
+        Origin::System => asked & cap::ALL,
+        Origin::Sd => asked & cap::SD_CEILING,
+    }
+}
+
+/// The capability a service op needs on top of the connection (0: none).
+pub const fn op_needs(service: u16, op: u16) -> u32 {
+    match (service, op) {
+        (id::SYSTEM, svc::system::op::POWER) => cap::POWER,
+        (id::SYSTEM, svc::system::op::UPDATE) => cap::UPDATE,
+        (id::SYSTEM, svc::system::op::SETTING_SET) => cap::SETTINGS_WRITE,
+        (id::PROC, _) => cap::SPAWN,
+        _ => 0,
+    }
+}
+
+/// Every defined service id as a `services` bit.
+const SERVICES_ALL: u32 = 1 << id::SYSTEM | 1 << id::PROC | 1 << id::FS | 1 << id::GFX | 1 << id::INPUT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Manifest<'a> {
+    pub abi: u32,
+    pub caps: u32,
+    pub services: u32,
+    pub heap_max: u32,
+    pub shm_max: u32,
+    pub handles: u16,
+    pub cpu_permille: u16,
+    pub name: &'a str,
+    pub version: &'a str,
+}
+
+impl<'a> Manifest<'a> {
+    /// Whether the manifest lets the app connect to service `service`.
+    pub const fn may_connect(&self, service: u16) -> bool {
+        service < 32 && self.services & 1 << service != 0
+    }
+    fn valid(&self) -> bool {
+        !self.name.is_empty() && (1..=HANDLES_MAX).contains(&self.handles) && (1..=1000).contains(&self.cpu_permille)
+    }
+    pub fn encode(&self, buf: &mut [u8]) -> WireResult<usize> {
+        if !self.valid() {
+            return Err(WireError::BadValue);
+        }
+        let mut w = Writer::new(buf);
+        w.u32(MAGIC)?;
+        w.u16(FORMAT)?;
+        w.u32(self.abi)?;
+        w.flags(self.caps, cap::ALL)?;
+        w.flags(self.services, SERVICES_ALL)?;
+        w.u32(self.heap_max)?;
+        w.u32(self.shm_max)?;
+        w.u16(self.handles)?;
+        w.u16(self.cpu_permille)?;
+        w.str(self.name, svc::proc::NAME_MAX)?;
+        w.str(self.version, VERSION_MAX)?;
+        Ok(w.len())
+    }
+    /// Strict: a wrong magic or format, an undefined cap or service bit, a quota out of range, a bad string or a
+    /// trailing byte refuses the image.
+    pub fn decode(b: &'a [u8]) -> WireResult<Self> {
+        let mut r = Reader::new(b);
+        if r.u32()? != MAGIC || r.u16()? != FORMAT {
+            return Err(WireError::Header);
+        }
+        let m = Manifest {
+            abi: r.u32()?,
+            caps: r.flags(cap::ALL)?,
+            services: r.flags(SERVICES_ALL)?,
+            heap_max: r.u32()?,
+            shm_max: r.u32()?,
+            handles: r.u16()?,
+            cpu_permille: r.u16()?,
+            name: r.str(svc::proc::NAME_MAX)?,
+            version: r.str(VERSION_MAX)?,
+        };
+        r.finish()?;
+        if !m.valid() {
+            return Err(WireError::BadValue);
+        }
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const M: Manifest = Manifest {
+        abi: 1,
+        caps: cap::NET | cap::UPDATE,
+        services: 1 << id::FS | 1 << id::GFX | 1 << id::INPUT,
+        heap_max: 1 << 20,
+        shm_max: 1 << 21,
+        handles: 16,
+        cpu_permille: 250,
+        name: "meshcore",
+        version: "0.3.1",
+    };
+
+    #[test]
+    fn round_trip_and_layout() {
+        let mut b = [0u8; MAX_LEN];
+        let n = M.encode(&mut b).unwrap();
+        assert_eq!(&b[..6], b"LMAN\x01\x00");
+        assert_eq!(Manifest::decode(&b[..n]), Ok(M));
+        let longest = Manifest { name: "a-name-of-exactly-thirty-two-byt", version: "v-24-bytes-long-label-xx", ..M };
+        assert_eq!(longest.encode(&mut b), Ok(MAX_LEN));
+    }
+
+    #[test]
+    fn rejects() {
+        let mut b = [0u8; MAX_LEN + 1];
+        let n = M.encode(&mut b).unwrap();
+        assert_eq!(Manifest::decode(&b[..n + 1]), Err(WireError::Trailing));
+        for bad in [
+            Manifest { name: "", ..M },
+            Manifest { handles: 0, ..M },
+            Manifest { handles: HANDLES_MAX + 1, ..M },
+            Manifest { cpu_permille: 0, ..M },
+            Manifest { cpu_permille: 1001, ..M },
+            Manifest { caps: 1 << 7, ..M },
+            Manifest { services: 1 << 6, ..M },
+            Manifest { services: 1, ..M }, // id 0 is never a service
+        ] {
+            assert!(bad.encode(&mut b).is_err(), "{bad:?}");
+        }
+        let mut m = b;
+        m[0] ^= 1;
+        assert_eq!(Manifest::decode(&m[..n]), Err(WireError::Header));
+    }
+
+    #[test]
+    fn sd_apps_stay_under_the_ceiling() {
+        let all = cap::ALL;
+        assert_eq!(effective_caps(all, Origin::System), all);
+        let sd = effective_caps(all, Origin::Sd);
+        for denied in [cap::UPDATE, cap::POWER, cap::SETTINGS_WRITE, cap::RADIO_TX, cap::RAW_DEVICE] {
+            assert_eq!(sd & denied, 0);
+        }
+        assert_eq!(effective_caps(M.caps, Origin::Sd), cap::NET);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::POWER), cap::POWER);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::UPDATE), cap::UPDATE);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::SETTING_SET), cap::SETTINGS_WRITE);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::SETTING_GET), 0);
+        assert_eq!(op_needs(id::FS, svc::fs::op::WRITE), 0);
+        assert!(M.may_connect(id::FS) && !M.may_connect(id::SYSTEM) && !M.may_connect(40));
+    }
+
+    proptest! {
+        #[test]
+        fn mutations_never_panic_and_are_canonical(edits in prop::collection::vec((0usize..MAX_LEN, any::<u8>()), 1..6),
+                                                   len in 0usize..MAX_LEN + 2) {
+            let mut b = [0u8; MAX_LEN + 2];
+            M.encode(&mut b).unwrap();
+            for (i, v) in edits {
+                b[i] = v;
+            }
+            if let Ok(m) = Manifest::decode(&b[..len]) {
+                let mut e = [0u8; MAX_LEN + 2];
+                let n = m.encode(&mut e).unwrap();
+                prop_assert_eq!(&e[..n], &b[..len]);
+            }
+        }
+    }
+}

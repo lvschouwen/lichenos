@@ -7,6 +7,8 @@ use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 
 pub const VERSION: u8 = 1;
+/// The oldest protocol version the server still answers (`msg::Payload` versioning).
+pub const VERSION_MIN: u8 = 1;
 
 pub mod op {
     pub const DISPLAY_INFO: u16 = 1;
@@ -35,7 +37,36 @@ wire_enum! {
     }
 }
 
-/// A rectangle in surface pixels. Wire: x, y, w, h as u16; w and h are non-zero.
+/// The largest surface side, and the bound of every coordinate: with it, `x + w`, `y + h` and `surface_bytes` cannot
+/// overflow, so a server's blit and allocation maths stay in range (review L3).
+pub const DIM_MAX: u16 = 4096;
+
+fn dims_ok(w: u16, h: u16) -> bool {
+    (1..=DIM_MAX).contains(&w) && (1..=DIM_MAX).contains(&h)
+}
+
+impl PixelFormat {
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            PixelFormat::Rgb565 => 2,
+            PixelFormat::Rgb888 => 3,
+            PixelFormat::Argb8888 => 4,
+            PixelFormat::L8 => 1,
+        }
+    }
+}
+
+/// (stride, bytes) of a surface, in checked arithmetic; None for a size outside the bounds.
+pub fn surface_bytes(width: u16, height: u16, format: PixelFormat) -> Option<(u32, u32)> {
+    if !dims_ok(width, height) {
+        return None;
+    }
+    let stride = (width as u32).checked_mul(format.bytes_per_pixel())?;
+    Some((stride, stride.checked_mul(height as u32)?))
+}
+
+/// A rectangle in surface pixels. Wire: x, y, w, h as u16; w and h are non-zero and the rectangle lies inside
+/// DIM_MAX (`x + w <= DIM_MAX`, `y + h <= DIM_MAX`). The server still clips it to the surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: u16,
@@ -45,15 +76,19 @@ pub struct Rect {
 }
 
 impl Rect {
+    fn ok(&self) -> bool {
+        let inside = |o: u16, l: u16| (o as u32) + (l as u32) <= DIM_MAX as u32;
+        dims_ok(self.w, self.h) && inside(self.x, self.w) && inside(self.y, self.h)
+    }
     fn put(&self, w: &mut Writer) -> WireResult<()> {
-        if self.w == 0 || self.h == 0 {
+        if !self.ok() {
             return Err(WireError::BadValue);
         }
         [self.x, self.y, self.w, self.h].iter().try_for_each(|&v| w.u16(v))
     }
     fn get(r: &mut Reader) -> WireResult<Self> {
         let rect = Rect { x: r.u16()?, y: r.u16()?, w: r.u16()?, h: r.u16()? };
-        if rect.w == 0 || rect.h == 0 {
+        if !rect.ok() {
             return Err(WireError::BadValue);
         }
         Ok(rect)
@@ -81,7 +116,7 @@ pub struct SurfaceInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     DisplayInfo,
-    /// Width and height non-zero.
+    /// Width and height in 1..=DIM_MAX.
     SurfaceCreate {
         width: u16,
         height: u16,
@@ -113,7 +148,7 @@ impl Request {
         match *self {
             Request::DisplayInfo => Ok(()),
             Request::SurfaceCreate { width, height, format } => {
-                if width == 0 || height == 0 {
+                if !dims_ok(width, height) {
                     return Err(WireError::BadValue);
                 }
                 w.u16(width)?;
@@ -132,7 +167,7 @@ impl Request {
             op::DISPLAY_INFO => Request::DisplayInfo,
             op::SURFACE_CREATE => {
                 let (width, height, format) = (r.u16()?, r.u16()?, PixelFormat::get(r)?);
-                if width == 0 || height == 0 {
+                if !dims_ok(width, height) {
                     return Err(WireError::BadValue);
                 }
                 Request::SurfaceCreate { width, height, format }
@@ -144,7 +179,7 @@ impl Request {
         })
     }
 }
-payload!(Request, id::GFX, VERSION, Kind::Request);
+payload!(Request, id::GFX, VERSION_MIN, VERSION, Kind::Request);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -200,7 +235,7 @@ impl Reply {
         })
     }
 }
-payload!(Reply, id::GFX, VERSION, Kind::Reply);
+payload!(Reply, id::GFX, VERSION_MIN, VERSION, Kind::Reply);
 
 #[cfg(test)]
 mod tests {
@@ -252,5 +287,19 @@ mod tests {
         assert_eq!(encode(&zero, 1, &mut buf), Err(WireError::BadValue));
         let flat = Request::Damage { surface: 1, rect: Rect { x: 0, y: 0, w: 1, h: 0 } };
         assert_eq!(encode(&flat, 1, &mut buf), Err(WireError::BadValue));
+        let huge = Request::SurfaceCreate { width: 65535, height: 65535, format: PixelFormat::Argb8888 };
+        assert_eq!(encode(&huge, 1, &mut buf), Err(WireError::BadValue));
+        let wraps = Request::Damage { surface: 1, rect: Rect { x: 65000, y: 0, w: 1000, h: 1 } };
+        assert_eq!(encode(&wraps, 1, &mut buf), Err(WireError::BadValue));
+        let edge = Request::Damage { surface: 1, rect: Rect { x: DIM_MAX - 1, y: 0, w: 1, h: DIM_MAX } };
+        assert!(encode(&edge, 1, &mut buf).is_ok());
+    }
+
+    #[test]
+    fn surface_sizes_never_overflow() {
+        assert_eq!(surface_bytes(720, 720, PixelFormat::Rgb565), Some((1440, 1440 * 720)));
+        assert_eq!(surface_bytes(DIM_MAX, DIM_MAX, PixelFormat::Argb8888), Some((16384, 64 << 20)));
+        assert_eq!(surface_bytes(DIM_MAX + 1, 1, PixelFormat::L8), None);
+        assert_eq!(surface_bytes(0, 1, PixelFormat::L8), None);
     }
 }

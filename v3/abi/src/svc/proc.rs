@@ -4,9 +4,11 @@
 //! kill only processes it spawned.
 use super::{id, payload};
 use crate::msg::Kind;
-use crate::wire::{Reader, WireError, WireResult, Writer};
+use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 
 pub const VERSION: u8 = 1;
+/// The oldest protocol version the server still answers (`msg::Payload` versioning).
+pub const VERSION_MIN: u8 = 1;
 /// Longest app name in bytes (as in its manifest).
 pub const NAME_MAX: usize = 32;
 
@@ -57,45 +59,76 @@ impl<'a> Request<'a> {
         })
     }
 }
-payload!(Request<'a>, id::PROC, VERSION, Kind::Request);
+payload!(Request<'a>, id::PROC, VERSION_MIN, VERSION, Kind::Request);
 
+wire_enum! {
+    /// Why the kernel ended a process (WAIT's `Killed`).
+    pub enum EndReason {
+        /// It faulted (an access outside its regions, an illegal instruction).
+        Fault = 1,
+        /// Its CPU budget ran out (#708).
+        Budget = 2,
+        /// KILL by its parent, or the system.
+        Killed = 3,
+        /// It broke a kernel rule (a bad syscall pattern the kernel ends rather than answers).
+        Violation = 4,
+    }
+}
+
+/// WAIT's reply is one of two shapes on the wire: a tag u8 (0 exited, 1 killed) then the code i32 or the reason u8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
     Spawned {
         pid: u32,
     },
-    /// EXIT's code, or a negative error code when the kernel ended it (a fault, the cycle budget, a kill).
+    /// The process called EXIT with `code`, whatever its sign: a negative code is the app's own, never the kernel's.
     Exited {
         code: i32,
     },
-    Killed,
+    /// The kernel ended it.
+    Killed {
+        reason: EndReason,
+    },
+    /// KILL was accepted; WAIT reports the end.
+    KillSent,
 }
 
 impl Reply {
     fn op_of(&self) -> u16 {
         match self {
             Reply::Spawned { .. } => op::SPAWN,
-            Reply::Exited { .. } => op::WAIT,
-            Reply::Killed => op::KILL,
+            Reply::Exited { .. } | Reply::Killed { .. } => op::WAIT,
+            Reply::KillSent => op::KILL,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::Spawned { pid } => w.u32(pid),
-            Reply::Exited { code } => w.i32(code),
-            Reply::Killed => Ok(()),
+            Reply::Exited { code } => {
+                w.u8(0)?;
+                w.i32(code)
+            }
+            Reply::Killed { reason } => {
+                w.u8(1)?;
+                reason.put(w)
+            }
+            Reply::KillSent => Ok(()),
         }
     }
     fn get_body(op: u16, r: &mut Reader) -> WireResult<Self> {
         Ok(match op {
             op::SPAWN => Reply::Spawned { pid: r.u32()? },
-            op::WAIT => Reply::Exited { code: r.i32()? },
-            op::KILL => Reply::Killed,
+            op::WAIT => match r.u8()? {
+                0 => Reply::Exited { code: r.i32()? },
+                1 => Reply::Killed { reason: EndReason::get(r)? },
+                _ => return Err(WireError::BadValue),
+            },
+            op::KILL => Reply::KillSent,
             _ => return Err(WireError::UnknownOp),
         })
     }
 }
-payload!(Reply, id::PROC, VERSION, Kind::Reply);
+payload!(Reply, id::PROC, VERSION_MIN, VERSION, Kind::Reply);
 
 #[cfg(test)]
 mod tests {
@@ -116,8 +149,26 @@ mod tests {
         assert!((op::SPAWN..=op::KILL).all(|o| ops[o as usize]));
         let ops = check_payload!(
             Reply,
-            &[Reply::Spawned { pid: 9 }, Reply::Exited { code: -14 }, Reply::Exited { code: 77 }, Reply::Killed]
+            &[
+                Reply::Spawned { pid: 9 },
+                Reply::Exited { code: -14 },
+                Reply::Exited { code: 77 },
+                Reply::Killed { reason: EndReason::Fault },
+                Reply::Killed { reason: EndReason::Budget },
+                Reply::KillSent,
+            ]
         );
         assert!((op::SPAWN..=op::KILL).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn an_apps_negative_exit_is_not_a_kill() {
+        use crate::msg::{decode, encode, MSG_MAX};
+        let mut buf = [0u8; MSG_MAX];
+        let n = encode(&Reply::Exited { code: -14 }, 1, &mut buf).unwrap();
+        assert_eq!(decode::<Reply>(&buf[..n]).unwrap().1, Ok(Reply::Exited { code: -14 }));
+        let m = encode(&Reply::Killed { reason: EndReason::Fault }, 1, &mut buf).unwrap();
+        assert_ne!(n, m);
+        assert_eq!(decode::<Reply>(&buf[..m]).unwrap().1, Ok(Reply::Killed { reason: EndReason::Fault }));
     }
 }

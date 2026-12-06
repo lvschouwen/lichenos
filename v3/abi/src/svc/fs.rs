@@ -7,6 +7,8 @@ use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 
 pub const VERSION: u8 = 1;
+/// The oldest protocol version the server still answers (`msg::Payload` versioning).
+pub const VERSION_MIN: u8 = 1;
 /// Longest path in bytes. Two paths (RENAME) must fit one message.
 pub const PATH_MAX: usize = 116;
 /// Longest directory entry name in bytes.
@@ -64,12 +66,29 @@ pub struct Stat {
     pub mtime: u64,
 }
 
-/// One READDIR entry. Wire: name (str), kind u8, size u64.
+/// One READDIR entry. Wire: name (str), kind u8, size u64, truncated bool.
+///
+/// A name longer than NAME_MAX (FAT long names reach 765 UTF-8 bytes) is cut at a character boundary (`fit_name`)
+/// and marked `truncated`, and READDIR still advances: an entry is never skipped silently and never repeats. An app
+/// cannot open a truncated name; it shows it as is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirEntry<'a> {
     pub name: &'a str,
     pub kind: FileKind,
     pub size: u64,
+    pub truncated: bool,
+}
+
+/// `name` cut to at most NAME_MAX bytes at a UTF-8 boundary, and whether it was cut.
+pub fn fit_name(name: &str) -> (&str, bool) {
+    if name.len() <= NAME_MAX {
+        return (name, false);
+    }
+    let mut end = NAME_MAX;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&name[..end], true)
 }
 
 /// STATFS's answer. Wire: block_size u32, blocks u64, free u64 (in blocks).
@@ -211,7 +230,7 @@ impl<'a> Request<'a> {
         })
     }
 }
-payload!(Request<'a>, id::FS, VERSION, Kind::Request);
+payload!(Request<'a>, id::FS, VERSION_MIN, VERSION, Kind::Request);
 
 /// Replies (success; a failure is an error reply with a status and no payload).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +298,8 @@ impl<'a> Reply<'a> {
                 w.bool(true)?;
                 w.str(e.name, NAME_MAX)?;
                 e.kind.put(w)?;
-                w.u64(e.size)
+                w.u64(e.size)?;
+                w.bool(e.truncated)
             }
             Reply::StatFs(s) => {
                 w.u32(s.block_size)?;
@@ -310,7 +330,12 @@ impl<'a> Reply<'a> {
             op::STAT => Reply::Stat(Stat { kind: FileKind::get(r)?, size: r.u64()?, mtime: r.u64()? }),
             op::READDIR => Reply::Entry(match r.bool()? {
                 false => None,
-                true => Some(DirEntry { name: r.str(NAME_MAX)?, kind: FileKind::get(r)?, size: r.u64()? }),
+                true => Some(DirEntry {
+                    name: r.str(NAME_MAX)?,
+                    kind: FileKind::get(r)?,
+                    size: r.u64()?,
+                    truncated: r.bool()?,
+                }),
             }),
             op::MKDIR => Reply::Made,
             op::RENAME => Reply::Renamed,
@@ -323,7 +348,7 @@ impl<'a> Reply<'a> {
         })
     }
 }
-payload!(Reply<'a>, id::FS, VERSION, Kind::Reply);
+payload!(Reply<'a>, id::FS, VERSION_MIN, VERSION, Kind::Reply);
 
 #[cfg(test)]
 mod tests {
@@ -360,7 +385,7 @@ mod tests {
             Reply::Written { len: 5 },
             Reply::Sought { pos: u64::MAX },
             Reply::Stat(Stat { kind: FileKind::Dir, size: 0, mtime: 1_765_000_000 }),
-            Reply::Entry(Some(DirEntry { name: "doom.wad", kind: FileKind::File, size: 4_196_020 })),
+            Reply::Entry(Some(DirEntry { name: "doom.wad", kind: FileKind::File, size: 4_196_020, truncated: false })),
             Reply::Entry(None),
             Reply::Made,
             Reply::Renamed,
@@ -380,6 +405,20 @@ mod tests {
     fn fuzz_replies() {
         let ops = check_payload!(Reply, &replies());
         assert!((op::OPEN..=op::CARD).all(|o| ops[o as usize]), "every op has a sample");
+    }
+
+    #[test]
+    fn long_names_are_cut_and_marked() {
+        let long = "ö".repeat(60); // 120 bytes, two per character
+        let (name, cut) = fit_name(&long);
+        assert!(cut && name.len() == NAME_MAX && name.chars().all(|c| c == 'ö'));
+        let odd = ["x", &long].concat(); // the limit falls inside a character
+        let (name, cut) = fit_name(&odd);
+        assert!(cut && name.len() == NAME_MAX - 1);
+        assert_eq!(fit_name("short"), ("short", false));
+        let mut buf = [0u8; MSG_MAX];
+        let e = DirEntry { name, kind: FileKind::File, size: 1, truncated: cut };
+        assert!(encode(&Reply::Entry(Some(e)), 1, &mut buf).is_ok());
     }
 
     #[test]

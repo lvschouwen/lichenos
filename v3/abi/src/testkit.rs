@@ -1,48 +1,46 @@
-//! Fuzz-style checks shared by every layout's tests (#624). proptest is not a dependency of this crate (adding one
-//! would change Cargo.lock for the apps), so this is a small deterministic generator with fixed seeds: every run
-//! covers the same cases, and a failure names the sample.
+//! Fuzz checks shared by every service payload's tests (#624). Two halves: an exhaustive deterministic part (every
+//! truncation, every bit flip, a trailing byte), and proptest for the random part (overwrites of valid messages,
+//! random bodies under every op), so a long run (`PROPTEST_CASES=100000`) explores further and a failure shrinks.
 
-/// xorshift32: deterministic, no dependency.
-pub struct Rng(u32);
-impl Rng {
-    pub fn new(seed: u32) -> Self {
-        Self(seed.max(1))
-    }
-    pub fn next(&mut self) -> u32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.0 = x;
-        x
-    }
-    pub fn below(&mut self, n: usize) -> usize {
-        (self.next() as usize) % n.max(1)
-    }
+pub const CASES: u32 = 1024;
+
+pub fn runner() -> proptest::test_runner::TestRunner {
+    use proptest::test_runner::{Config, TestRunner};
+    let cases = std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(CASES);
+    TestRunner::new(Config { cases, failure_persistence: None, ..Config::default() })
 }
 
-pub const ROUNDS: usize = 4000;
-
 /// `check_payload!(Type, samples)`: for every sample, it encodes and decodes to an equal value, and its bytes survive
-/// these attacks without a panic, where any mutation that still decodes re-encodes to the same bytes (one encoding
-/// per value): every truncation, a trailing byte, every single-bit flip, random byte overwrites, then fully random
-/// buffers with this type's header. A macro, not a generic function: the payload types borrow from the buffer, and
-/// each decode needs the type at the buffer's own lifetime.
+/// these attacks without a panic, where any mutation that still decodes re-encodes (at the header's version) to the
+/// same bytes, one encoding per value:
+/// - every truncation, and every single-bit flip (which must reach successful decodes inside the body, or the
+///   canonical half proves nothing);
+/// - one more body byte with the length field grown to match: `Reader::finish` must refuse it as `Trailing`;
+/// - proptest: random overwrites of a sample, and random bodies under a valid header for ops 0..24.
+///
+/// Returns which ops (mod 64) the samples covered. A macro, not a generic function: the payload types borrow from the
+/// buffer, and each decode needs the type at the buffer's own lifetime.
 macro_rules! check_payload {
     ($ty:ident, $samples:expr) => {{
-        use $crate::msg::{decode, encode, Payload, HEADER_LEN, MSG_MAX};
-        use $crate::testkit::{Rng, ROUNDS};
-        fn canonical(m: &[u8]) {
-            if let Ok((h, Ok(p))) = decode::<$ty>(m) {
-                let mut out = [0u8; MSG_MAX];
-                let n = encode(&p, h.txn, &mut out).expect("a decoded value re-encodes");
-                assert_eq!(&out[..n], m, "{p:?} has two encodings");
+        use proptest::prelude::*;
+        use $crate::msg::{decode, encode, encode_at, Payload, HEADER_LEN, MSG_MAX};
+        use $crate::wire::WireError;
+        /// Whether `m` decodes; panics if it decodes to a value with a second encoding.
+        fn canonical(m: &[u8]) -> bool {
+            match decode::<$ty>(m) {
+                Ok((h, Ok(p))) => {
+                    let mut out = [0u8; MSG_MAX];
+                    let n = encode_at(&p, h.version, h.txn, &mut out).expect("a decoded value re-encodes");
+                    assert_eq!(&out[..n], m, "{p:?} has two encodings");
+                    true
+                }
+                _ => false,
             }
         }
         let samples: &[$ty] = $samples;
         assert!(!samples.is_empty());
-        let mut rng = Rng::new(0x624 ^ <$ty as Payload>::SERVICE as u32 ^ (<$ty as Payload>::KIND as u32) << 16);
         let mut ops = [false; 64];
+        let (mut body_bytes, mut body_hits) = (0, 0);
         for (i, s) in samples.iter().enumerate() {
             ops[s.op() as usize % 64] = true;
             let mut buf = [0u8; MSG_MAX];
@@ -53,35 +51,47 @@ macro_rules! check_payload {
                 assert!(decode::<$ty>(&buf[..cut]).is_err(), "sample {i} cut at {cut} still decodes");
             }
             if n < MSG_MAX {
-                // a trailing byte, with the length field still saying n
-                assert!(decode::<$ty>(&buf[..n + 1]).is_err(), "sample {i} with a trailing byte decodes");
+                let mut long = buf;
+                long[6..8].copy_from_slice(&((n + 1 - HEADER_LEN) as u16).to_le_bytes());
+                long[n] = 0;
+                let e = decode::<$ty>(&long[..n + 1]).map(|_| ());
+                assert_eq!(e, Err(WireError::Trailing), "sample {i}: a trailing body byte");
             }
+            body_bytes += n - HEADER_LEN;
             for bit in 0..n * 8 {
                 let mut m = buf;
                 m[bit / 8] ^= 1 << (bit % 8);
-                canonical(&m[..n]);
+                if canonical(&m[..n]) && bit / 8 >= HEADER_LEN {
+                    body_hits += 1;
+                }
             }
-            for _ in 0..ROUNDS / samples.len() {
-                let mut m = buf;
-                for _ in 0..1 + rng.below(4) {
-                    m[rng.below(n)] = rng.next() as u8;
+        }
+        assert!(body_bytes == 0 || body_hits > 0, "no body mutation ever decoded");
+        let pick = 0..samples.len();
+        let edits = prop::collection::vec((any::<usize>(), any::<u8>()), 1..6);
+        $crate::testkit::runner()
+            .run(&(pick.clone(), edits), |(i, edits)| {
+                let mut m = [0u8; MSG_MAX];
+                let n = encode(&samples[i], 7, &mut m).unwrap();
+                for (at, v) in edits {
+                    m[at % n] = v;
                 }
                 canonical(&m[..n]);
-            }
-        }
-        // a valid header for this type over a random body: reaches every op's decoder with garbage
-        for _ in 0..ROUNDS {
-            let mut m = [0u8; MSG_MAX];
-            let n = HEADER_LEN + rng.below(MSG_MAX - HEADER_LEN + 1);
-            let probe = &samples[rng.below(samples.len())];
-            encode(probe, 7, &mut m).unwrap();
-            for b in m[HEADER_LEN..n].iter_mut() {
-                *b = rng.next() as u8;
-            }
-            m[4..6].copy_from_slice(&(rng.below(24) as u16).to_le_bytes());
-            m[6..8].copy_from_slice(&((n - HEADER_LEN) as u16).to_le_bytes());
-            canonical(&m[..n]);
-        }
+                Ok(())
+            })
+            .unwrap();
+        let body = prop::collection::vec(any::<u8>(), 0..MSG_MAX - HEADER_LEN + 1);
+        $crate::testkit::runner()
+            .run(&(pick, 0u16..24, body), |(i, op, body)| {
+                let mut m = [0u8; MSG_MAX];
+                encode(&samples[i], 7, &mut m).unwrap();
+                m[4..6].copy_from_slice(&op.to_le_bytes());
+                m[6..8].copy_from_slice(&(body.len() as u16).to_le_bytes());
+                m[HEADER_LEN..HEADER_LEN + body.len()].copy_from_slice(&body);
+                canonical(&m[..HEADER_LEN + body.len()]);
+                Ok(())
+            })
+            .unwrap();
         ops
     }};
 }

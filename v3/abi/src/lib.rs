@@ -7,11 +7,15 @@
 //! - `sys`: syscall numbers; `calls::TABLE` their arity, result kind and feature group.
 //! - `err`: error codes. `version`: ABI version acceptance and feature discovery.
 //! - `rights`: handle kinds and rights (reduce-only). `kobj`: copy-in/copy-out structs of the syscalls.
+//! - `manifest`: the app manifest blob, capabilities and the SD-app ceiling.
 //! - `wire`, `msg`, `svc`: the versioned service messages (fs, gfx, input, system, proc).
 #![no_std]
+#[cfg(test)]
+extern crate std;
 
 pub mod calls;
 pub mod kobj;
+pub mod manifest;
 pub mod msg;
 pub mod rights;
 pub mod svc;
@@ -24,6 +28,9 @@ pub mod wire;
 /// keep it and are discovered through `version::features`; only an incompatible change bumps it. apps/app.ld.in
 /// writes the same number into every image header (`LONG(1)`).
 pub const ABI_VERSION: u32 = 1;
+
+/// An error code from `err` (in [-4095, -1]).
+pub type Errno = isize;
 /// "LAPP", little endian: the first word of every app image.
 pub const IMAGE_MAGIC: u32 = 0x5050_414C;
 
@@ -159,9 +166,10 @@ pub fn syscall6(n: usize, a: [usize; 6]) -> (isize, usize) {
     (r0, r1)
 }
 
+/// The host stub answers like a kernel without the call: ENOSYS in a0, a1 left as passed in.
 #[cfg(not(target_arch = "riscv32"))]
-pub fn syscall6(_n: usize, _a: [usize; 6]) -> (isize, usize) {
-    (err::ENOSYS, 0)
+pub fn syscall6(_n: usize, a: [usize; 6]) -> (isize, usize) {
+    (err::ENOSYS, a[1])
 }
 
 // The kernel ends the task on EXIT, so the loop is never reached; an app that survives has nowhere to go.
@@ -187,6 +195,11 @@ pub fn handle_use(h: usize) -> isize {
 }
 pub fn handle_close(h: usize) -> isize {
     syscall(sys::HANDLE_CLOSE, h, 0, 0)
+}
+/// TIME_MONO: microseconds since boot, or the error (ENOSYS on a kernel without `feat::TIME`).
+pub fn time_mono() -> Result<u64, Errno> {
+    let (a0, a1) = syscall6(sys::TIME_MONO, [0, calls::PAIR_ERR_HI, 0, 0, 0, 0]);
+    calls::pair_result(a0, a1)
 }
 /// The kernel's ABI features (`version::feat`); a kernel without ABI_QUERY has the v1 base only.
 pub fn features() -> u32 {

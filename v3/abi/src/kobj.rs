@@ -1,10 +1,12 @@
 //! Structs the syscalls copy in and out of app memory (#624), as fixed little-endian layouts. Pointers are u32: the
 //! ABI is RV32's. The kernel never reads these through a Rust reference into U memory: it checks the range against
-//! the caller's regions, copies the bytes into a kernel buffer, then decodes (copy-in), or encodes into a kernel
-//! buffer and copies that out (copy-out).
+//! the caller's regions (copy-in: readable app memory; copy-out: writable app data, never text), copies the bytes
+//! into a kernel buffer, then decodes (copy-in), or encodes into a kernel buffer and copies that out (copy-out).
 //!
 //! Copy-out (PROC_INFO, MEMINFO) takes (ptr, len): the kernel writes min(len, SIZE) bytes and returns SIZE, so an
-//! app built against a shorter, older struct still works and a newer one learns how much was filled in.
+//! app built against a shorter, older struct still works and a newer one learns how much was filled in. Reserved
+//! copy-out fields are written as zero and ignored on read, so a later kernel may define them in place (review L5).
+//! Copy-in stays strict: the kernel refuses what it does not understand.
 use crate::msg::MSG_MAX;
 use crate::rights;
 use crate::wire::{Reader, WireError, WireResult, Writer};
@@ -17,23 +19,45 @@ fn exact(b: &[u8], size: usize) -> WireResult<Reader<'_>> {
     }
 }
 
-/// The IPC descriptor every IPC_* call takes (a pointer to it in a1, IPC_REPLY's a0). 44 bytes.
+/// A process id as IPC and PROC_INFO report it: generation << 8 | place. The place (the process slot) is reused; the
+/// generation counts its reuses, so a pid names one process for the life of the boot (#624 decision 6).
+pub const fn pid(generation: u32, place: u8) -> u32 {
+    generation << 8 | place as u32
+}
+pub const fn pid_place(pid: u32) -> u8 {
+    pid as u8
+}
+pub const fn pid_generation(pid: u32) -> u32 {
+    pid >> 8
+}
+
+/// `IpcDesc::out_flags` bits; an app ignores bits it does not know.
+pub mod recv {
+    /// Not a message but a kernel event: the process behind connection `out_badge` (pid `out_pid`) ended. The
+    /// connection is closed and its badge is never used again; out_len and out_handle are 0. Servers drop the
+    /// client's state on it (files, surfaces, focus).
+    pub const PEER_CLOSED: u32 = 1 << 0;
+}
+
+/// The IPC descriptor every IPC_* call takes (a pointer to it in a1, IPC_REPLY's a0). 52 bytes.
 ///
-/// | off | field         | dir | meaning                                                                     |
-/// |-----|---------------|-----|-----------------------------------------------------------------------------|
-/// | 0   | send_ptr      | in  | message to send (SEND, CALL, REPLY)                                         |
-/// | 4   | send_len      | in  | its length, at most MSG_MAX                                                 |
-/// | 8   | recv_ptr      | in  | buffer for the received message (RECV, CALL)                                |
-/// | 12  | recv_cap      | in  | its size; a longer message fails with E2BIG and stays queued                |
-/// | 16  | send_handle   | in  | handle moved to the receiver, 0 for none; needs TRANSFER                    |
-/// | 20  | send_rights   | in  | rights the receiver gets: a subset of the sender's (`rights::derive`)       |
-/// | 24  | reply         | in  | IPC_REPLY: the token from IPC_RECV; else 0                                  |
-/// | 28  | out_len       | out | length of the received message                                              |
-/// | 32  | out_handle    | out | handle received with it, 0 for none                                         |
-/// | 36  | out_badge     | out | the kernel's id for the sending connection (servers key client state on it) |
-/// | 40  | out_reply     | out | IPC_RECV of a CALL: the token to IPC_REPLY with; 0 for a plain SEND         |
+/// | off | field         | dir | meaning                                                                       |
+/// |-----|---------------|-----|-------------------------------------------------------------------------------|
+/// | 0   | send_ptr      | in  | message to send (SEND, CALL, REPLY)                                           |
+/// | 4   | send_len      | in  | its length, at most MSG_MAX                                                   |
+/// | 8   | recv_ptr      | in  | buffer for the received message (RECV, CALL)                                  |
+/// | 12  | recv_cap      | in  | its size; a longer message fails with E2BIG and stays queued                  |
+/// | 16  | send_handle   | in  | handle moved to the receiver, 0 for none; needs TRANSFER                      |
+/// | 20  | send_rights   | in  | rights the receiver gets: a subset of the sender's (`rights::derive`)         |
+/// | 24  | reply         | in  | IPC_REPLY: the token from IPC_RECV; else 0                                    |
+/// | 28  | out_len       | out | length of the received message                                                |
+/// | 32  | out_handle    | out | handle received with it, 0 for none                                           |
+/// | 36  | out_badge     | out | the sending connection's id: kernel-assigned, never reused during a boot      |
+/// | 40  | out_pid       | out | the sender's pid, generation-qualified (`pid`)                                |
+/// | 44  | out_reply     | out | IPC_RECV of a CALL: the token to IPC_REPLY with; 0 for a plain SEND           |
+/// | 48  | out_flags     | out | `recv::*`                                                                     |
 ///
-/// The kernel decodes only the in-words (0..28) and writes only the out-words (28..44) back.
+/// The kernel decodes only the in-words (0..28) and writes only the out-words (28..52) back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IpcDesc {
     pub send_ptr: u32,
@@ -46,14 +70,17 @@ pub struct IpcDesc {
     pub out_len: u32,
     pub out_handle: u32,
     pub out_badge: u32,
+    pub out_pid: u32,
     pub out_reply: u32,
+    pub out_flags: u32,
 }
 
 impl IpcDesc {
-    pub const SIZE: usize = 44;
+    pub const SIZE: usize = 52;
     pub const IN_SIZE: usize = 28;
+    pub const OUT_SIZE: usize = Self::SIZE - Self::IN_SIZE;
 
-    /// Copy-in: decodes and checks the in-words of a whole 44-byte descriptor; the out-words are ignored (left 0).
+    /// Copy-in: decodes and checks the in-words of a whole descriptor; the out-words are ignored (left 0).
     pub fn decode_in(b: &[u8]) -> WireResult<Self> {
         let mut r = exact(b, Self::SIZE)?;
         let d = IpcDesc {
@@ -74,37 +101,37 @@ impl IpcDesc {
         }
         Ok(d)
     }
-    /// The app side: all 44 bytes.
+    fn out_words(&self) -> [u32; 6] {
+        [self.out_len, self.out_handle, self.out_badge, self.out_pid, self.out_reply, self.out_flags]
+    }
+    /// The app side: all of it.
     pub fn encode(&self, b: &mut [u8; Self::SIZE]) -> WireResult<()> {
         let mut w = Writer::new(b);
         for v in [self.send_ptr, self.send_len, self.recv_ptr, self.recv_cap, self.send_handle] {
             w.u32(v)?;
         }
         w.flags(self.send_rights, rights::ALL)?;
-        for v in [self.reply, self.out_len, self.out_handle, self.out_badge, self.out_reply] {
-            w.u32(v)?;
-        }
-        Ok(())
+        w.u32(self.reply)?;
+        self.out_words().iter().try_for_each(|&v| w.u32(v))
     }
     /// The kernel side of copy-out: the out-words, written at offset IN_SIZE.
-    pub fn encode_out(&self, b: &mut [u8; Self::SIZE - Self::IN_SIZE]) -> WireResult<()> {
+    pub fn encode_out(&self, b: &mut [u8; Self::OUT_SIZE]) -> WireResult<()> {
         let mut w = Writer::new(b);
-        for v in [self.out_len, self.out_handle, self.out_badge, self.out_reply] {
-            w.u32(v)?;
-        }
-        Ok(())
+        self.out_words().iter().try_for_each(|&v| w.u32(v))
     }
     /// The app side: reads the out-words after the call.
     pub fn decode_out(&mut self, b: &[u8; Self::SIZE]) {
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        (self.out_len, self.out_handle, self.out_badge, self.out_reply) = (w(28), w(32), w(36), w(40));
+        (self.out_len, self.out_handle, self.out_badge) = (w(28), w(32), w(36));
+        (self.out_pid, self.out_reply, self.out_flags) = (w(40), w(44), w(48));
     }
 }
 
-/// PROC_INFO's copy-out. 32 bytes: pid u32, parent u32, abi u32, core u8, three zero bytes, name 16 bytes (UTF-8,
-/// NUL-padded, no NUL inside).
+/// PROC_INFO's copy-out. 48 bytes: pid u32, parent u32, abi u32, core u8, three reserved bytes, name 32 bytes (UTF-8,
+/// NUL-padded, no NUL inside; as long as `svc::proc::NAME_MAX`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcInfo {
+    /// Generation-qualified (`pid`).
     pub pid: u32,
     /// 0 for a process the kernel started.
     pub parent: u32,
@@ -112,24 +139,25 @@ pub struct ProcInfo {
     pub abi: u32,
     /// The hart it runs on.
     pub core: u8,
-    pub name: [u8; 16],
+    pub name: [u8; 32],
 }
 
 impl ProcInfo {
-    pub const SIZE: usize = 32;
+    pub const SIZE: usize = 48;
+    pub const NAME_LEN: usize = 32;
 
-    /// `name` into the fixed field; None if it is longer than 16 bytes or holds a NUL.
-    pub fn name_field(name: &str) -> Option<[u8; 16]> {
+    /// `name` into the fixed field; None if it is longer than NAME_LEN bytes or holds a NUL.
+    pub fn name_field(name: &str) -> Option<[u8; 32]> {
         let b = name.as_bytes();
-        if b.len() > 16 || b.contains(&0) {
+        if b.len() > Self::NAME_LEN || b.contains(&0) {
             return None;
         }
-        let mut f = [0u8; 16];
+        let mut f = [0u8; 32];
         f[..b.len()].copy_from_slice(b);
         Some(f)
     }
     pub fn name(&self) -> Option<&str> {
-        let n = self.name.iter().position(|&c| c == 0).unwrap_or(16);
+        let n = self.name.iter().position(|&c| c == 0).unwrap_or(Self::NAME_LEN);
         if self.name[n..].iter().any(|&c| c != 0) {
             return None;
         }
@@ -147,21 +175,20 @@ impl ProcInfo {
         w.raw(&[0; 3])?;
         w.raw(&self.name)
     }
+    /// The app side; the reserved bytes are ignored.
     pub fn decode(b: &[u8]) -> WireResult<Self> {
         let mut r = exact(b, Self::SIZE)?;
         let (pid, parent, abi, core) = (r.u32()?, r.u32()?, r.u32()?, r.u8()?);
-        if r.raw(3)? != [0; 3] {
-            return Err(WireError::BadValue);
-        }
-        let mut name = [0u8; 16];
-        name.copy_from_slice(r.raw(16)?);
+        r.raw(3)?;
+        let mut name = [0u8; 32];
+        name.copy_from_slice(r.raw(Self::NAME_LEN)?);
         let p = ProcInfo { pid, parent, abi, core, name };
         p.name().ok_or(WireError::BadUtf8)?;
         Ok(p)
     }
 }
 
-/// MEMINFO's copy-out: eight u32, 32 bytes. Addresses are the process's own (U) addresses.
+/// MEMINFO's copy-out: eight u32, 32 bytes (the last reserved). Addresses are the process's own (U) addresses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemInfo {
     pub heap_start: u32,
@@ -188,14 +215,12 @@ impl MemInfo {
         let mut w = Writer::new(b);
         self.words().iter().try_for_each(|&v| w.u32(v))
     }
+    /// The app side; the reserved word is ignored.
     pub fn decode(b: &[u8]) -> WireResult<Self> {
         let mut r = exact(b, Self::SIZE)?;
         let mut v = [0u32; 8];
         for x in v.iter_mut() {
             *x = r.u32()?;
-        }
-        if v[7] != 0 {
-            return Err(WireError::BadValue);
         }
         Ok(MemInfo {
             heap_start: v[0],
@@ -221,7 +246,7 @@ pub const fn copy_out_len(len: usize, size: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::Rng;
+    use proptest::prelude::*;
 
     fn desc() -> IpcDesc {
         IpcDesc {
@@ -235,6 +260,20 @@ mod tests {
             ..Default::default()
         }
     }
+    fn proc_info() -> ProcInfo {
+        ProcInfo { pid: pid(3, 1), parent: 0, abi: 1, core: 1, name: ProcInfo::name_field("worker0").unwrap() }
+    }
+    fn mem_info() -> MemInfo {
+        MemInfo {
+            heap_start: 1,
+            brk: 2,
+            heap_limit: 3,
+            stack_reserve: 4096,
+            shm_mapped: 5,
+            shm_quota: 6,
+            psram_free: 7,
+        }
+    }
 
     #[test]
     fn ipc_desc_round_trip_and_layout() {
@@ -244,13 +283,12 @@ mod tests {
         assert_eq!(&b[..4], &[0, 0, 0, 0x48]);
         assert_eq!(b[20], (rights::READ | rights::MAP) as u8);
         assert_eq!(IpcDesc::decode_in(&b), Ok(d));
-        d.out_len = 9;
-        d.out_handle = 0x0203;
-        d.out_badge = 5;
-        d.out_reply = 77;
-        let mut out = [0u8; IpcDesc::SIZE - IpcDesc::IN_SIZE];
+        (d.out_len, d.out_handle, d.out_badge, d.out_pid, d.out_reply, d.out_flags) =
+            (9, 0x0203, 5, pid(2, 4), 77, recv::PEER_CLOSED);
+        let mut out = [0u8; IpcDesc::OUT_SIZE];
         d.encode_out(&mut out).unwrap();
         b[IpcDesc::IN_SIZE..].copy_from_slice(&out);
+        assert_eq!(&b[40..44], &[4, 2, 0, 0]);
         let mut app = desc();
         app.decode_out(&b);
         assert_eq!(app, d);
@@ -266,104 +304,46 @@ mod tests {
         desc().encode(&mut b).unwrap();
         b[22] = 0x10; // a right this ABI does not define
         assert_eq!(IpcDesc::decode_in(&b), Err(WireError::BadValue));
-        assert_eq!(IpcDesc::decode_in(&b[..43]), Err(WireError::Short));
-        assert_eq!(IpcDesc::decode_in(&[0; 45]), Err(WireError::Trailing));
+        assert_eq!(IpcDesc::decode_in(&b[..IpcDesc::SIZE - 1]), Err(WireError::Short));
+        assert_eq!(IpcDesc::decode_in(&[0; IpcDesc::SIZE + 1]), Err(WireError::Trailing));
     }
 
     #[test]
-    fn proc_info() {
-        let p = ProcInfo { pid: 3, parent: 1, abi: 1, core: 1, name: ProcInfo::name_field("worker0").unwrap() };
+    fn pids() {
+        assert_eq!(pid(3, 1), 0x301);
+        assert_eq!((pid_generation(0x301), pid_place(0x301)), (3, 1));
+        assert_ne!(pid(1, 1), pid(2, 1), "a reused place is another pid");
+    }
+
+    #[test]
+    fn proc_info_layout() {
+        let p = proc_info();
         let mut b = [0u8; ProcInfo::SIZE];
         p.encode(&mut b).unwrap();
         assert_eq!(ProcInfo::decode(&b), Ok(p));
         assert_eq!(p.name(), Some("worker0"));
-        assert_eq!(ProcInfo::name_field("seventeen-bytes!!"), None);
+        let long = "a-name-of-exactly-thirty-two-byt";
+        assert_eq!(long.len(), crate::svc::proc::NAME_MAX);
+        assert!(ProcInfo::name_field(long).is_some(), "every spawnable name fits");
+        assert_eq!(ProcInfo::name_field("a-name-of-exactly-thirty-two-bytx"), None);
         assert_eq!(ProcInfo::name_field("a\0b"), None);
-        let mut bad = b;
-        bad[13] = 1; // reserved
-        assert_eq!(ProcInfo::decode(&bad), Err(WireError::BadValue));
+        let mut res = b;
+        res[13] = 1; // reserved: a later kernel may fill it, an older app ignores it
+        assert_eq!(ProcInfo::decode(&res), Ok(p));
         let mut gap = b;
-        gap[31] = b'x'; // a byte after the NUL padding started
+        gap[47] = b'x'; // a byte after the NUL padding started
         assert_eq!(ProcInfo::decode(&gap), Err(WireError::BadUtf8));
     }
 
     #[test]
-    fn mem_info() {
-        let m = MemInfo {
-            heap_start: 1,
-            brk: 2,
-            heap_limit: 3,
-            stack_reserve: 4096,
-            shm_mapped: 5,
-            shm_quota: 6,
-            psram_free: 7,
-        };
+    fn mem_info_layout() {
+        let m = mem_info();
         let mut b = [0u8; MemInfo::SIZE];
         m.encode(&mut b).unwrap();
+        assert_eq!(&b[28..], &[0; 4]);
         assert_eq!(MemInfo::decode(&b), Ok(m));
         b[28] = 1;
-        assert_eq!(MemInfo::decode(&b), Err(WireError::BadValue));
-    }
-
-    /// Mutations of valid encodings (every bit flip, random overwrites) and random lengths: no panic, and whatever
-    /// still decodes re-encodes to the same bytes.
-    #[test]
-    fn fuzz_copy_in_never_panics_and_is_canonical() {
-        let mut rng = Rng::new(0x6240);
-        let mut d = [0u8; IpcDesc::SIZE];
-        desc().encode(&mut d).unwrap();
-        let mut p = [0u8; ProcInfo::SIZE];
-        ProcInfo { pid: 3, parent: 1, abi: 1, core: 1, name: ProcInfo::name_field("app").unwrap() }
-            .encode(&mut p)
-            .unwrap();
-        let mut m = [0u8; MemInfo::SIZE];
-        MemInfo { heap_start: 1, brk: 2, heap_limit: 3, stack_reserve: 4, shm_mapped: 5, shm_quota: 6, psram_free: 7 }
-            .encode(&mut m)
-            .unwrap();
-        let mut hits = [0usize; 3];
-        let mut check = |b: &[u8], which: usize| {
-            let mut e = [0u8; IpcDesc::SIZE];
-            let ok = match which {
-                0 => {
-                    IpcDesc::decode_in(b).and_then(|x| x.encode(&mut e)).is_ok()
-                        && e[..IpcDesc::IN_SIZE] == b[..IpcDesc::IN_SIZE]
-                }
-                1 => {
-                    ProcInfo::decode(b).and_then(|x| x.encode((&mut e[..32]).try_into().unwrap())).is_ok()
-                        && e[..32] == *b
-                }
-                _ => {
-                    MemInfo::decode(b).and_then(|x| x.encode((&mut e[..32]).try_into().unwrap())).is_ok()
-                        && e[..32] == *b
-                }
-            };
-            let decodes = match which {
-                0 => IpcDesc::decode_in(b).is_ok(),
-                1 => ProcInfo::decode(b).is_ok(),
-                _ => MemInfo::decode(b).is_ok(),
-            };
-            assert_eq!(ok, decodes, "kind {which}: {b:?} decodes but is not canonical");
-            hits[which] += decodes as usize;
-        };
-        for (which, base) in [&d[..], &p[..], &m[..]].into_iter().enumerate() {
-            for bit in 0..base.len() * 8 {
-                let mut x = [0u8; IpcDesc::SIZE];
-                x[..base.len()].copy_from_slice(base);
-                x[bit / 8] ^= 1 << (bit % 8);
-                check(&x[..base.len()], which);
-            }
-            for _ in 0..5000 {
-                let mut x = [0u8; IpcDesc::SIZE + 4];
-                x[..base.len()].copy_from_slice(base);
-                for _ in 0..1 + rng.below(4) {
-                    x[rng.below(base.len())] = rng.next() as u8;
-                }
-                let n = if rng.below(8) == 0 { rng.below(x.len() + 1) } else { base.len() };
-                check(&x[..n], which);
-            }
-        }
-        // the mutations must reach successful decodes, or the canonical half proves nothing
-        assert!(hits.iter().all(|&h| h > 100), "{hits:?}");
+        assert_eq!(MemInfo::decode(&b), Ok(m), "the reserved word is ignored on read");
     }
 
     #[test]
@@ -371,5 +351,72 @@ mod tests {
         assert_eq!(copy_out_len(0, 32), 0);
         assert_eq!(copy_out_len(16, 32), 16);
         assert_eq!(copy_out_len(64, 32), 32);
+    }
+
+    /// Re-encoding what decoded: the same bytes outside the reserved ones.
+    fn check(which: usize, b: &[u8]) -> bool {
+        match which {
+            0 => IpcDesc::decode_in(b).is_ok_and(|x| {
+                let mut e = [0u8; IpcDesc::SIZE];
+                x.encode(&mut e).is_ok() && e[..IpcDesc::IN_SIZE] == b[..IpcDesc::IN_SIZE]
+            }),
+            1 => ProcInfo::decode(b).is_ok_and(|x| {
+                let mut e = [0u8; ProcInfo::SIZE];
+                x.encode(&mut e).is_ok() && e[..13] == b[..13] && e[16..] == b[16..]
+            }),
+            _ => MemInfo::decode(b).is_ok_and(|x| {
+                let mut e = [0u8; MemInfo::SIZE];
+                x.encode(&mut e).is_ok() && e[..28] == b[..28]
+            }),
+        }
+    }
+    fn decodes(which: usize, b: &[u8]) -> bool {
+        match which {
+            0 => IpcDesc::decode_in(b).is_ok(),
+            1 => ProcInfo::decode(b).is_ok(),
+            _ => MemInfo::decode(b).is_ok(),
+        }
+    }
+    fn base(which: usize) -> ([u8; IpcDesc::SIZE], usize) {
+        let mut x = [0u8; IpcDesc::SIZE];
+        match which {
+            0 => desc().encode(&mut x).unwrap(),
+            1 => proc_info().encode((&mut x[..ProcInfo::SIZE]).try_into().unwrap()).unwrap(),
+            _ => mem_info().encode((&mut x[..MemInfo::SIZE]).try_into().unwrap()).unwrap(),
+        }
+        (x, [IpcDesc::SIZE, ProcInfo::SIZE, MemInfo::SIZE][which])
+    }
+
+    /// Every single-bit flip of a valid encoding: no panic, canonical where it decodes, and the flips must reach
+    /// successful decodes (or the canonical half proves nothing).
+    #[test]
+    fn bit_flips_are_canonical() {
+        for which in 0..3 {
+            let (b, n) = base(which);
+            let mut hits = 0;
+            for bit in 0..n * 8 {
+                let mut x = b;
+                x[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(check(which, &x[..n]), decodes(which, &x[..n]), "kind {which} bit {bit}");
+                hits += decodes(which, &x[..n]) as usize;
+            }
+            assert!(hits > n * 2, "kind {which}: {hits} decodes");
+        }
+    }
+
+    proptest! {
+        /// Random overwrites and lengths of a valid encoding: no panic, canonical where it decodes.
+        #[test]
+        fn mutations_are_canonical(which in 0usize..3, edits in prop::collection::vec((0usize..64, any::<u8>()), 1..6),
+                                   cut in prop::option::weighted(0.2, 0usize..IpcDesc::SIZE + 4)) {
+            let (b, n) = base(which);
+            let mut x = [0u8; IpcDesc::SIZE + 4];
+            x[..IpcDesc::SIZE].copy_from_slice(&b);
+            for (i, v) in edits {
+                x[i % n] = v;
+            }
+            let len = cut.unwrap_or(n);
+            prop_assert_eq!(check(which, &x[..len]), decodes(which, &x[..len]));
+        }
     }
 }

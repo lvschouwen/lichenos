@@ -22,7 +22,8 @@ pub mod query {
     pub const FEATURES: usize = 1;
     /// `msg::MSG_MAX`, the largest service message.
     pub const MSG_MAX: usize = 2;
-    /// The protocol version the kernel routes for service a1 (`svc::*`), or ENOENT.
+    /// The protocol versions the server of service a1 (`svc::id`) speaks, `msg::service_versions` = min << 8 | cur;
+    /// ENOENT for a service that does not exist.
     pub const SERVICE_VERSION: usize = 3;
 }
 
@@ -53,7 +54,8 @@ pub mod feat {
 /// The feature bitmap from ABI_QUERY(FEATURES)'s raw result `r`: ENOSYS (an older kernel) or any other error means
 /// the base only; BASE is always set, and bits this ABI does not define are dropped.
 pub const fn features_from(r: isize) -> u32 {
-    if err::is_code(r) {
+    // on a 64-bit host isize is wider than a register: anything outside 0..2^31 is not a bitmap (review L6)
+    if err::is_code(r) || r < 0 || r > i32::MAX as isize {
         return feat::BASE;
     }
     (r as u32 & feat::ALL) | feat::BASE
@@ -80,6 +82,9 @@ mod tests {
         assert_eq!(features_from(0), feat::BASE);
         assert_eq!(features_from((feat::IPC | feat::SHM) as isize), feat::BASE | feat::IPC | feat::SHM);
         assert_eq!(features_from(0x7FFF_FFFF), feat::ALL);
+        assert_eq!(features_from(-5000), feat::BASE);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(features_from((1 << 32) | feat::IPC as isize), feat::BASE);
         const { assert!(feat::ALL < 1 << 31) };
     }
 

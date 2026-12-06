@@ -20,39 +20,44 @@ pub mod id {
     pub const INPUT: u16 = 5;
 }
 
-/// The protocol version this ABI defines for service `service`, or None for an unknown id.
-pub const fn version(service: u16) -> Option<u8> {
+/// The protocol versions (min, cur) this ABI defines for service `service`, or None for an unknown id. A server speaks
+/// every version in the range (`msg::Payload`); ABI_QUERY(SERVICE_VERSION) reports it as `msg::service_versions`.
+pub const fn versions(service: u16) -> Option<(u8, u8)> {
     match service {
-        id::SYSTEM => Some(system::VERSION),
-        id::PROC => Some(proc::VERSION),
-        id::FS => Some(fs::VERSION),
-        id::GFX => Some(gfx::VERSION),
-        id::INPUT => Some(input::VERSION),
+        id::SYSTEM => Some((system::VERSION_MIN, system::VERSION)),
+        id::PROC => Some((proc::VERSION_MIN, proc::VERSION)),
+        id::FS => Some((fs::VERSION_MIN, fs::VERSION)),
+        id::GFX => Some((gfx::VERSION_MIN, gfx::VERSION)),
+        id::INPUT => Some((input::VERSION_MIN, input::VERSION)),
         _ => None,
     }
 }
 
-/// Implements `msg::Payload` for a service enum: the service, version and kind constants plus `op`, `put` and `get`
-/// delegated to the enum's own `op_of`, `put_body` and `get_body`.
+/// Implements `msg::Payload` for a service enum at a single protocol version: the service, version and kind
+/// constants plus `op`, `put` and `get` delegated to the enum's own `op_of`, `put_body` and `get_body`.
 macro_rules! payload {
-    ($ty:ident<'a>, $svc:expr, $ver:expr, $kind:expr) => {
-        $crate::svc::payload!(@impl $ty<'a>, $svc, $ver, $kind);
+    ($ty:ident<'a>, $svc:expr, $min:expr, $ver:expr, $kind:expr) => {
+        $crate::svc::payload!(@impl $ty<'a>, $svc, $min, $ver, $kind);
     };
-    ($ty:ident, $svc:expr, $ver:expr, $kind:expr) => {
-        $crate::svc::payload!(@impl $ty, $svc, $ver, $kind);
+    ($ty:ident, $svc:expr, $min:expr, $ver:expr, $kind:expr) => {
+        $crate::svc::payload!(@impl $ty, $svc, $min, $ver, $kind);
     };
-    (@impl $ty:ty, $svc:expr, $ver:expr, $kind:expr) => {
+    (@impl $ty:ty, $svc:expr, $min:expr, $ver:expr, $kind:expr) => {
+        const _: () = assert!($min == $ver, "a body that spans versions implements Payload by hand");
+        // Every service is at its first version (min == cur), so the bodies do not branch on it yet; a service that
+        // moves to v2 implements `put`/`get` with the version itself.
         impl<'a> $crate::msg::Payload<'a> for $ty {
             const SERVICE: u16 = $svc;
+            const VERSION_MIN: u8 = $min;
             const VERSION: u8 = $ver;
             const KIND: $crate::msg::Kind = $kind;
             fn op(&self) -> u16 {
                 self.op_of()
             }
-            fn put(&self, w: &mut $crate::wire::Writer) -> $crate::wire::WireResult<()> {
+            fn put(&self, _version: u8, w: &mut $crate::wire::Writer) -> $crate::wire::WireResult<()> {
                 self.put_body(w)
             }
-            fn get(op: u16, r: &mut $crate::wire::Reader<'a>) -> $crate::wire::WireResult<Self> {
+            fn get(op: u16, _version: u8, r: &mut $crate::wire::Reader<'a>) -> $crate::wire::WireResult<Self> {
                 Self::get_body(op, r)
             }
         }
@@ -68,10 +73,10 @@ mod tests {
     fn ids_distinct_and_versioned() {
         let ids = [id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT];
         for (i, a) in ids.iter().enumerate() {
-            assert!(*a != 0 && version(*a).is_some_and(|v| v > 0));
+            assert!(*a != 0 && versions(*a).is_some_and(|(min, cur)| min > 0 && min <= cur));
             assert!(ids[i + 1..].iter().all(|b| b != a));
         }
-        assert_eq!(version(0), None);
-        assert_eq!(version(6), None);
+        assert_eq!(versions(0), None);
+        assert_eq!(versions(6), None);
     }
 }
