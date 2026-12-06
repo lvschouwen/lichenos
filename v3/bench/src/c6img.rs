@@ -100,16 +100,10 @@ pub fn check_table(table: &[u8], ota_len: u32, app_len: u32) -> Result<()> {
 
 /// Pack the parts (in flash order) into a bundle: header, then each part at its data offset, gaps 0xFF.
 pub fn pack(parts: &[(u32, Vec<u8>)], label: &str) -> Result<Vec<u8>> {
-    let specs: Vec<PartSpec> = parts
-        .iter()
-        .map(|(o, d)| {
-            let len = u32::try_from(d.len()).unwrap_or(u32::MAX);
-            PartSpec { flash_offset: *o, len, md5: md5(d), sha256: sha256(d) }
-        })
-        .collect();
+    let specs: Vec<PartSpec> = parts.iter().map(|(o, d)| PartSpec::of(*o, d, md5(d), sha256(d))).collect();
     let h =
         c6img::encode(&specs, label.as_bytes(), &sha256).map_err(|e| BenchError::Refused(format!("c6img: {e:?}")))?;
-    let b = c6img::parse(&h, c6img::BUNDLE_MAX, &sha256).map_err(|e| BenchError::Refused(format!("{e:?}")))?;
+    let b = c6img::parse(&h, c6img::BUNDLE_MAX).map_err(|e| BenchError::Refused(format!("{e:?}")))?;
     let mut out = h.to_vec();
     for (p, (_, d)) in b.parts().iter().zip(parts) {
         out.resize(p.data_offset as usize, 0xFF);
@@ -118,6 +112,24 @@ pub fn pack(parts: &[(u32, Vec<u8>)], label: &str) -> Result<Vec<u8>> {
     // the packer and the reader must agree on every byte (the kernel reads it with the same parser)
     c6img::verify(&out, &sha256, &md5).map_err(|e| BenchError::Refused(format!("c6img verify: {e:?}")))?;
     Ok(out)
+}
+
+/// ESP image header: magic 0xE9 at byte 0, the extended header's chip id (u16) at bytes 12..14.
+const IMAGE_MAGIC: u8 = 0xE9;
+/// The ESP32-C6's image chip id (ESP-IDF `esp_chip_id_t`).
+pub const CHIP_ID_C6: u16 = 13;
+
+/// The bootloader and the app must be ESP32-C6 images (review-719 L3): another chip's build with the same offsets
+/// would leave the C6 unbootable after a restore.
+pub fn check_chip(what: &str, path: &str, data: &[u8]) -> Result<()> {
+    if data.len() < 24 || data[0] != IMAGE_MAGIC {
+        return refused(format!("{what} ({path}) is not an ESP image (no 0xE9 header)"));
+    }
+    let id = u16::from_le_bytes([data[12], data[13]]);
+    if id != CHIP_ID_C6 {
+        return refused(format!("{what} ({path}) is for chip id {id}, not the ESP32-C6 ({CHIP_ID_C6})"));
+    }
+    Ok(())
 }
 
 /// `c6img pack <build dir> -o <file> [--label L]`: returns the bundle and prints its size against the partition.
@@ -142,6 +154,9 @@ pub fn pack_build(dir: &Path, label: Option<&str>) -> Result<Vec<u8>> {
         // the C6 ROM path writes and MD5s whole words (kcore c6rom refuses other lengths)
         if data.len() % 4 != 0 {
             return refused(format!("{what} ({p}) is {} B, not a multiple of 4", data.len()));
+        }
+        if matches!(*off, BOOTLOADER_AT | APP_AT) {
+            check_chip(what, p, &data)?;
         }
         parts.push((*off, data));
     }
@@ -198,6 +213,16 @@ mod tests {
         t
     }
 
+    /// `len` bytes of `fill` with an ESP image header for chip `id` (0xE9, chip id at 12..14).
+    fn image(len: usize, fill: u8, id: u16) -> Vec<u8> {
+        let mut v = vec![fill; len];
+        if len >= 24 {
+            v[0] = 0xE9;
+            v[12..14].copy_from_slice(&id.to_le_bytes());
+        }
+        v
+    }
+
     fn write_build(dir: &Path, table: &[u8], app: &[u8]) {
         std::fs::create_dir_all(dir.join("bootloader")).unwrap();
         std::fs::create_dir_all(dir.join("partition_table")).unwrap();
@@ -211,7 +236,7 @@ mod tests {
             "{\n    \"project_version\":    \"c6-ab48eac605a2\",\n}\n",
         )
         .unwrap();
-        std::fs::write(dir.join("bootloader/bootloader.bin"), vec![0xE9; 21472]).unwrap();
+        std::fs::write(dir.join("bootloader/bootloader.bin"), image(21472, 0x11, CHIP_ID_C6)).unwrap();
         std::fs::write(dir.join("partition_table/partition-table.bin"), table).unwrap();
         std::fs::write(dir.join("ota_data_initial.bin"), vec![0xFF; 8192]).unwrap();
         std::fs::write(dir.join("network_adapter.bin"), app).unwrap();
@@ -226,13 +251,13 @@ mod tests {
     #[test]
     fn a_c6_build_packs_and_verifies() {
         let d = tmp("ok");
-        write_build(&d, &table(APP_AT, OTADATA_AT), &vec![0x5A; 100_000]);
+        write_build(&d, &table(APP_AT, OTADATA_AT), &image(100_000, 0x5A, CHIP_ID_C6));
         let out = pack_build(&d, None).unwrap();
         let b = c6img::verify(&out, &sha256, &md5).unwrap();
         assert_eq!(b.label(), b"c6-ab48eac605a2");
         let offs: Vec<u32> = b.parts().iter().map(|p| p.flash_offset).collect();
         assert_eq!(offs, [0x0, 0x8000, 0xD000, 0x10000]);
-        assert_eq!(&out[b.parts()[3].data_offset as usize..][..4], &[0x5A; 4]);
+        assert_eq!(&out[b.parts()[3].data_offset as usize..][..2], &[0xE9, 0x5A]);
         assert_eq!(
             pack_build(&d, Some("fw-1")).map(|o| c6img::verify(&o, &sha256, &md5).unwrap().label().to_vec()),
             Ok(b"fw-1".to_vec())
@@ -250,9 +275,9 @@ mod tests {
     #[test]
     fn a_table_that_does_not_boot_the_bundled_app_is_refused() {
         let d = tmp("table");
-        write_build(&d, &table(0x20000, OTADATA_AT), &[1; 64]);
+        write_build(&d, &table(0x20000, OTADATA_AT), &image(64, 1, CHIP_ID_C6));
         assert!(refusal(pack_build(&d, None)).contains("boots the app at 0x20000"));
-        write_build(&d, &table(APP_AT, 0xE000), &[1; 64]);
+        write_build(&d, &table(APP_AT, 0xE000), &image(64, 1, CHIP_ID_C6));
         assert!(refusal(pack_build(&d, None)).contains("otadata"));
         // an app larger than its partition
         let mut t = table(APP_AT, OTADATA_AT);
@@ -260,7 +285,7 @@ mod tests {
         let n = 5 * 32;
         let m = md5(&t[..n]);
         t[n + 16..n + 32].copy_from_slice(&m);
-        write_build(&d, &t, &[1; 0x200]);
+        write_build(&d, &t, &image(0x200, 1, CHIP_ID_C6));
         assert!(refusal(pack_build(&d, None)).contains("its partition holds 256 B"));
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -268,10 +293,25 @@ mod tests {
     #[test]
     fn an_app_over_the_partition_size_is_refused() {
         let d = tmp("big");
-        write_build(&d, &table(APP_AT, OTADATA_AT), &vec![1; 0x20_0000]);
+        write_build(&d, &table(APP_AT, OTADATA_AT), &image(0x20_0000, 1, CHIP_ID_C6));
         assert!(refusal(pack_build(&d, None)).contains("TooBig"));
         write_build(&d, &table(APP_AT, OTADATA_AT), &[1; 65]);
         assert!(refusal(pack_build(&d, None)).contains("not a multiple of 4"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn another_chips_images_are_refused() {
+        let d = tmp("chip");
+        // an ESP32-C3 app (chip id 5) with the C6's offsets
+        write_build(&d, &table(APP_AT, OTADATA_AT), &image(0x200, 1, 5));
+        assert!(refusal(pack_build(&d, None)).contains("chip id 5, not the ESP32-C6"));
+        write_build(&d, &table(APP_AT, OTADATA_AT), &[1; 0x200]);
+        assert!(refusal(pack_build(&d, None)).contains("not an ESP image"));
+        // the bootloader is checked too
+        write_build(&d, &table(APP_AT, OTADATA_AT), &image(0x200, 1, CHIP_ID_C6));
+        std::fs::write(d.join("bootloader/bootloader.bin"), image(21472, 0, 18)).unwrap();
+        assert!(refusal(pack_build(&d, None)).contains("bootloader"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

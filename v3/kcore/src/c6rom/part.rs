@@ -1,0 +1,71 @@
+//! The part check before a write (review-719 M1): the kernel streams a part of the c6img bundle through `PartCheck`
+//! before anything erases the C6, and only a passed check yields the `Verified` that `Job::Write` takes. Hash-free:
+//! the c6img header carries a CRC-32 per part for exactly this (its SHA-256s are the bench's check).
+use super::{in_flash, RomError, SECTOR};
+
+/// CRC-32 as zlib and `esp_rom_crc32_le(0, ..)`: reflected 0xEDB88320, inverted on entry and exit, so it chains
+/// (`crc32(crc32(0, a), b) == crc32(0, a ++ b)`). The same function as boot-core's `crc::crc32_le`, which a boot-core
+/// test pins this to (kcore cannot depend on boot-core).
+pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+        }
+    }
+    !c
+}
+
+/// A part to write, as the c6img header describes it (`c6img::Part`: flash offset, length, CRC-32, MD5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub offset: u32,
+    pub len: u32,
+    pub crc32: u32,
+    pub md5: [u8; 16],
+}
+
+/// Proof that a part's bytes matched its CRC-32 and that it is writable (sector-aligned, whole words, inside the 8 MB).
+/// The field is private to this module: only `PartCheck::finish` makes one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verified(Part);
+
+impl Verified {
+    pub fn part(&self) -> Part {
+        self.0
+    }
+}
+
+/// The streaming check: feed the part's bytes in order, in chunks of any size, then `finish`.
+#[derive(Debug, Clone)]
+pub struct PartCheck {
+    part: Part,
+    crc: u32,
+    seen: u64,
+}
+
+impl PartCheck {
+    pub fn new(part: Part) -> PartCheck {
+        PartCheck { part, crc: 0, seen: 0 }
+    }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.crc = crc32(self.crc, chunk);
+        self.seen += chunk.len() as u64;
+    }
+
+    pub fn finish(self) -> Result<Verified, RomError> {
+        let p = self.part;
+        if !p.offset.is_multiple_of(SECTOR) || !p.len.is_multiple_of(4) || !in_flash(p.offset, p.len) {
+            return Err(RomError::BadArg);
+        }
+        if self.seen != u64::from(p.len) {
+            return Err(RomError::PartLength);
+        }
+        if self.crc != p.crc32 {
+            return Err(RomError::PartCrc);
+        }
+        Ok(Verified(p))
+    }
+}

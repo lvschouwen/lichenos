@@ -266,6 +266,8 @@ enum Fault {
     Reject,
     /// Answer with 120 frames for another op first.
     Flood,
+    /// Answer normally, but only when the next request arrives (a reply that comes after its timeout).
+    Late,
 }
 
 struct Fake {
@@ -282,6 +284,8 @@ struct Fake {
     counts: [usize; 256],
     ops: Vec<u8>,
     begun: Option<(u32, u32)>,
+    /// A held reply (Fault::Late), sent when the next request comes in.
+    late: Vec<u8>,
 }
 
 impl Fake {
@@ -299,6 +303,7 @@ impl Fake {
             counts: [0; 256],
             ops: Vec::new(),
             begun: None,
+            late: Vec::new(),
         }
     }
 
@@ -355,11 +360,13 @@ impl Fake {
         assert_eq!(u16::from_le_bytes([f[2], f[3]]) as usize, p.len(), "length field");
         assert!(Op::from_u8(op).is_some(), "op {op:#x} outside the allowlist");
         self.ops.push(op);
+        let held = std::mem::take(&mut self.late);
+        self.out.extend_from_slice(&held);
         let nth = self.counts[op as usize];
         self.counts[op as usize] += 1;
         let fault = self.faults.iter().find(|x| x.0 == op && x.1 == nth).map_or(Fault::None, |x| x.2);
         match fault {
-            Fault::None => {}
+            Fault::None | Fault::Late => {}
             Fault::Stall => return,
             Fault::BadStatus => return self.send(op, 0, &[1, 0x06, 0, 0]),
             Fault::Short => return self.send(op, 0, &[0, 0, 0, 0]),
@@ -371,6 +378,15 @@ impl Fake {
                 return;
             }
         }
+        let mark = self.out.len();
+        self.answer(op, f);
+        if fault == Fault::Late {
+            self.late = self.out.split_off(mark);
+        }
+    }
+
+    fn answer(&mut self, op: u8, f: &[u8]) {
+        let p = &f[8..];
         let ok = [0u8, 0, 0, 0];
         match Op::from_u8(op).unwrap() {
             Op::Sync => {
@@ -382,6 +398,8 @@ impl Fake {
                     self.send(op, 0x1234_5678, &ok);
                 }
             }
+            // secure download mode refuses register reads (review-719 L2)
+            Op::ReadReg if self.flags & FLAG_SECURE_DOWNLOAD != 0 => self.send(op, 0, &[1, 0x06, 0, 0]),
             Op::ReadReg => {
                 assert!(Reg::ALL.iter().any(|r| r.addr() == Self::word(p, 0)));
                 self.send(op, 0xC0DB_C0DB, &ok); // a value that needs escaping
@@ -466,6 +484,21 @@ fn run(s: &mut Session, rom: &mut Fake, job: Job) -> Poll {
     run_io(s, rom, job, &mut NoIo)
 }
 
+/// A write job for `data` at `offset`: the part streamed through `PartCheck`, as the kernel must before any erase.
+fn wv(offset: u32, data: &[u8], md5: [u8; 16]) -> Job {
+    let mut c = PartCheck::new(Part { offset, len: data.len() as u32, crc32: crc32(0, data), md5 });
+    for chunk in data.chunks(700) {
+        c.update(chunk);
+    }
+    Job::Write(c.finish().unwrap())
+}
+
+fn check(offset: u32, data: &[u8]) -> Result<Verified, RomError> {
+    let mut c = PartCheck::new(Part { offset, len: data.len() as u32, crc32: crc32(0, data), md5: [0; 16] });
+    c.update(data);
+    c.finish()
+}
+
 fn info(s: &mut Session, rom: &mut Fake) -> Poll {
     run(s, rom, Job::Info)
 }
@@ -477,7 +510,8 @@ fn info_identifies_an_unsecured_c6() {
     let Poll::Done(Outcome::Info(i)) = info(&mut s, &mut rom) else { panic!() };
     assert_eq!((i.chip_id, i.magic, i.api_version), (13, 0xC0DB_C0DB, 3));
     assert!(s.verified());
-    assert_eq!(rom.ops, [0x08, 0x0A, 0x14]);
+    // security info before the register read (review-719 L2)
+    assert_eq!(rom.ops, [0x08, 0x14, 0x0A]);
 }
 
 #[test]
@@ -511,11 +545,12 @@ fn flash_jobs_need_info_first_and_a_valid_range() {
     let mut rom = Fake::new();
     assert!(matches!(info(&mut s, &mut rom), Poll::Done(_)));
     assert_eq!(s.start(Job::Md5 { addr: FLASH_SIZE - 1, len: 2 }), Err(RomError::BadArg));
-    let w = Job::Write { offset: 0x800, len: 16, md5: [0; 16] };
-    assert_eq!(s.start(w), Err(RomError::BadArg));
+    // an unaligned or odd-length part never becomes a Verified, so it cannot reach Job::Write
+    assert_eq!(check(0x800, &[0; 16]), Err(RomError::BadArg));
     assert_eq!(s.start(Job::ChangeBaud(0)), Err(RomError::BadArg));
     // the ROM path writes whole words: a length that is not a multiple of 4 is refused
-    assert_eq!(s.start(Job::Write { offset: 0, len: 6, md5: [0; 16] }), Err(RomError::BadArg));
+    assert_eq!(check(0, &[0; 6]), Err(RomError::BadArg));
+    assert_eq!(check(FLASH_SIZE - SECTOR, &[0; SECTOR as usize + 4]), Err(RomError::BadArg));
     s.start(Job::Md5 { addr: 0, len: 16 }).unwrap();
     assert_eq!(s.start(Job::Info), Err(RomError::Busy));
 }
@@ -545,7 +580,7 @@ fn write_then_md5_check_end_to_end() {
     let mut s = Session::new(115_200);
     info(&mut s, &mut rom);
     let mut io = Image::with_part(part.clone());
-    let r = run_io(&mut s, &mut rom, Job::Write { offset: 0x10000, len: 5000, md5: want }, &mut io);
+    let r = run_io(&mut s, &mut rom, wv(0x10000, &part, want), &mut io);
     assert_eq!(r, Poll::Done(Outcome::Written));
     assert_eq!(&rom.flash[0x10000..0x10000 + 5000], &part[..]);
     assert!(rom.flash[0x10000 + 5000..0x12000].iter().all(|&b| b == 0xFF));
@@ -562,10 +597,9 @@ fn a_write_whose_rom_md5_differs_fails() {
     let mut rom = Fake::new();
     let mut s = Session::new(115_200);
     info(&mut s, &mut rom);
-    let w = Job::Write { offset: 0x20000, len: 100, md5: [0; 16] };
-    let r = run_io(&mut s, &mut rom, w, &mut Image::with_part(vec![7; 100]));
+    let r = run_io(&mut s, &mut rom, wv(0x20000, &[7; 100], [0; 16]), &mut Image::with_part(vec![7; 100]));
     assert_eq!(r, Poll::Failed(RomError::Md5Mismatch));
-    let r = run(&mut s, &mut rom, w);
+    let r = run(&mut s, &mut rom, wv(0x20000, &[7; 100], [0; 16]));
     assert_eq!(r, Poll::Failed(RomError::Source));
 }
 
@@ -665,7 +699,7 @@ fn a_stalled_reply_times_out_after_its_allowance() {
     // a stalled erase waits for the per-MB erase allowance, not the default
     let (mut s, mut rom) = after_info(vec![(0x02, 0, Fault::Stall)]);
     let mut now = 0;
-    s.start(Job::Write { offset: 0, len: 0x10_0000, md5: [0; 16] }).unwrap();
+    s.start(wv(0, &vec![1; 0x10_0000], [0; 16])).unwrap();
     let mut io = Image::with_part(vec![1; 0x10_0000]);
     assert_eq!(drive(&mut s, &mut rom, &mut now, &mut io), Poll::Failed(RomError::Timeout(Op::FlashBegin)));
     assert!(now >= per_mb_us(ERASE_US_PER_MB, 0x10_0000), "{now}");
@@ -674,8 +708,7 @@ fn a_stalled_reply_times_out_after_its_allowance() {
 #[test]
 fn bad_status_short_reply_reject_and_flood() {
     let (mut s, mut rom) = after_info(vec![(0x02, 0, Fault::BadStatus)]);
-    let r =
-        run_io(&mut s, &mut rom, Job::Write { offset: 0, len: 12, md5: [0; 16] }, &mut Image::with_part(vec![1; 12]));
+    let r = run_io(&mut s, &mut rom, wv(0, &[1; 12], [0; 16]), &mut Image::with_part(vec![1; 12]));
     assert_eq!(r, Poll::Failed(RomError::Status { op: Op::FlashBegin, reason: 6 }));
     // a failed status is a proper reply: the link stays in step
     assert!(s.verified());
@@ -701,7 +734,7 @@ fn a_timeout_needs_a_resync_before_the_next_flash_job() {
     assert_eq!(run(&mut s, &mut rom, Job::Md5 { addr: 0, len: 4 }), Poll::Failed(RomError::Timeout(Op::SpiFlashMd5)));
     assert!(!s.verified());
     assert_eq!(s.start(Job::Read { addr: 0, len: 64 }), Err(RomError::NotVerified));
-    assert_eq!(s.start(Job::Write { offset: 0, len: 4, md5: [0; 16] }), Err(RomError::NotVerified));
+    assert_eq!(s.start(wv(0, &[0; 4], [0; 16])), Err(RomError::NotVerified));
     assert!(matches!(info(&mut s, &mut rom), Poll::Done(_)));
     // the re-sync attaches again before the next flash command
     let before = rom.ops.len();
@@ -716,7 +749,7 @@ fn every_request_a_whole_run_sends_is_on_the_allowlist() {
     info(&mut s, &mut rom);
     run(&mut s, &mut rom, Job::ChangeBaud(460_800));
     let m = md5(&[3; 2048]);
-    let w = Job::Write { offset: 0x1000, len: 2048, md5: m };
+    let w = wv(0x1000, &[3; 2048], m);
     assert_eq!(run_io(&mut s, &mut rom, w, &mut Image::with_part(vec![3; 2048])), Poll::Done(Outcome::Written));
     assert!(matches!(
         run_io(&mut s, &mut rom, Job::Read { addr: 0x1000, len: 200 }, &mut Image::default()),
@@ -755,7 +788,7 @@ proptest! {
         info(&mut s, &mut rom);
         let mut io = Image::with_part(data.clone());
         s.attached = true;
-        s.start(Job::Write { offset: 0, len: data.len() as u32, md5: [0; 16] }).unwrap();
+        s.start(wv(0, &data, [0; 16])).unwrap();
         s.poll(0, &mut io); // FLASH_BEGIN
         let mut sent = Vec::new();
         let mut buf = vec![0u8; cut];
@@ -804,7 +837,7 @@ proptest! {
             0 => Job::Info,
             1 => Job::Md5 { addr: 0, len: 64 },
             2 => Job::Read { addr: 0, len: 0x1_0040 },
-            _ => Job::Write { offset: 0, len: 3000, md5: [0; 16] },
+            _ => wv(0, &[0; 3000], [0; 16]),
         };
         s.start(j).unwrap();
         for t in 0..polls {
@@ -823,4 +856,65 @@ fn the_session_fits_its_ram_budget() {
     let n = core::mem::size_of::<Session>();
     std::println!("Session: {n} B");
     assert!(n <= 1024 + 1126, "{n}");
+}
+
+/// review-719 M1: a part whose bytes do not match the header's CRC-32 (an interrupted write-region, flash rot) is
+/// refused by the streaming check, so no `Verified` exists and nothing is erased; a short read is refused too.
+#[test]
+fn a_corrupt_part_is_refused_before_any_erase() {
+    let good: Vec<u8> = (0..4096u32).map(|i| (i * 7) as u8).collect();
+    let part = Part { offset: 0x10000, len: 4096, crc32: crc32(0, &good), md5: md5(&good) };
+    let mut bad = good.clone();
+    bad[2049] ^= 0x10;
+    let mut c = PartCheck::new(part);
+    for chunk in bad.chunks(512) {
+        c.update(chunk);
+    }
+    assert_eq!(c.finish(), Err(RomError::PartCrc));
+    let mut c = PartCheck::new(part);
+    c.update(&good[..4092]);
+    assert_eq!(c.finish(), Err(RomError::PartLength));
+    let mut c = PartCheck::new(part);
+    c.update(&good);
+    c.update(&[0; 4]);
+    assert_eq!(c.finish(), Err(RomError::PartLength));
+    // the good bytes pass, in any chunking
+    let mut c = PartCheck::new(part);
+    for chunk in good.chunks(13) {
+        c.update(chunk);
+    }
+    assert_eq!(c.finish().map(|v| v.part()), Ok(part));
+    assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926); // the zlib check value
+}
+
+/// The source is read twice (check, write): bytes that changed in between are caught before the last block is sent,
+/// and the ROM never gets the MD5 request that would end the write.
+#[test]
+fn bytes_that_change_after_the_check_stop_the_write() {
+    let mut rom = Fake::new();
+    let mut s = Session::new(115_200);
+    info(&mut s, &mut rom);
+    let good = vec![5u8; 3000];
+    let mut changed = good.clone();
+    changed[100] = 6;
+    let r = run_io(&mut s, &mut rom, wv(0x30000, &good, md5(&good)), &mut Image::with_part(changed));
+    assert_eq!(r, Poll::Failed(RomError::PartChanged));
+    let data_blocks = rom.ops.iter().filter(|&&o| o == 0x03).count();
+    assert_eq!(data_blocks, 2, "the third (last) block must not be sent");
+    assert!(!rom.ops.contains(&0x13));
+}
+
+/// review-719 L4: a reply that arrives after its timeout, during the re-sync, is a stray; the next MD5 job returns
+/// the fresh value, not the stale one.
+#[test]
+fn a_late_reply_after_the_timeout_is_never_taken() {
+    let (mut s, mut rom) = after_info(vec![(0x13, 0, Fault::Late)]);
+    rom.flash[0..4].copy_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(run(&mut s, &mut rom, Job::Md5 { addr: 0, len: 4 }), Poll::Failed(RomError::Timeout(Op::SpiFlashMd5)));
+    rom.flash[0..4].copy_from_slice(&[9, 9, 9, 9]);
+    // the stale MD5 reply goes out when the re-sync's SYNC comes in
+    assert!(matches!(info(&mut s, &mut rom), Poll::Done(_)));
+    assert!(rom.late.is_empty());
+    let fresh = md5(&[9, 9, 9, 9]);
+    assert_eq!(run(&mut s, &mut rom, Job::Md5 { addr: 0, len: 4 }), Poll::Done(Outcome::Md5(fresh)));
 }

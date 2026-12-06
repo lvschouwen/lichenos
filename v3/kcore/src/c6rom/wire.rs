@@ -179,6 +179,12 @@ pub enum RomError {
     SecureDownload,
     /// The ROM's MD5 of the written range differs from the part's.
     Md5Mismatch,
+    /// A part check saw more or fewer bytes than the part's length.
+    PartLength,
+    /// A part's bytes do not match its CRC-32: nothing is erased.
+    PartCrc,
+    /// The bytes `Io::part` gave while writing differ from the ones that were verified (seen at the last block).
+    PartChanged,
     /// The caller's `Io` refused (`Source`: `part`; `Sink`: `data` or `erased`).
     Source,
     Sink,

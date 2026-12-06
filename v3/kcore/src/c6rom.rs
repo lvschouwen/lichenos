@@ -17,7 +17,9 @@
 //! Flash jobs (`Md5`, `Read`, `Write`, `FlashEnd`) are refused until an `Info` job has seen a C6 with secure boot,
 //! flash encryption and secure download all off.
 
+mod part;
 mod wire;
+pub use part::{crc32, Part, PartCheck, Verified};
 pub use wire::*;
 use wire::{in_flash, seal_flash_data, DATA_HDR, HDR, ROM_INVALID_RECV_MSG};
 
@@ -91,9 +93,9 @@ pub struct NoIo;
 impl Io for NoIo {}
 
 /// A job for the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Job {
-    /// SYNC, the chip-detect word, GET_SECURITY_INFO; refuses a secured or foreign chip.
+    /// SYNC, GET_SECURITY_INFO, the chip-detect word; refuses a secured or foreign chip before anything else.
     Info,
     /// CHANGE_BAUDRATE: on `Done(Baud)` the caller switches its UART (the ROM replies at the old rate).
     ChangeBaud(u32),
@@ -106,12 +108,10 @@ pub enum Job {
         addr: u32,
         len: u32,
     },
-    /// Erase and write `len` bytes at `offset` from `Io::part`, then check the ROM's MD5 of the range against `md5`.
-    Write {
-        offset: u32,
-        len: u32,
-        md5: [u8; 16],
-    },
+    /// Erase and write a part whose bytes passed `PartCheck` (nothing else makes a `Verified`, so an unchecked or
+    /// corrupt part never reaches FLASH_BEGIN), reading them again from `Io::part`; the bytes are checked against the
+    /// CRC once more as they are sent, then the ROM's MD5 of the range against the part's MD5.
+    Write(Verified),
     /// FLASH_END with "no reboot": per the pinned source the ROM then leaves the loader and runs the flashed app, so
     /// it is never part of `Write` (whose MD5 check needs the loader) and is the last thing a restore sends, if
     /// anything. Afterwards the session needs a new `Info`.
@@ -174,12 +174,14 @@ pub struct Session {
     addr: u32,
     len: u32,
     md5: [u8; 16],
+    crc_want: u32,
+    crc: u32,
     new_baud: u32,
     pos: u32,
     block_end: u32,
     seq: u32,
     erased: u32,
-    magic: u32,
+    info: ChipInfo,
     // the request in flight
     raw: [u8; RAW_MAX],
     raw_len: usize,
@@ -213,12 +215,14 @@ impl Session {
             addr: 0,
             len: 0,
             md5: [0; 16],
+            crc_want: 0,
+            crc: 0,
             new_baud: 0,
             pos: 0,
             block_end: 0,
             seq: 0,
             erased: 0,
-            magic: 0,
+            info: ChipInfo { magic: 0, flags: 0, crypt_cnt: 0, key_purposes: [0; 7], chip_id: 0, api_version: 0 },
             raw: [0; RAW_MAX],
             raw_len: 0,
             tx_at: 0,
@@ -271,10 +275,12 @@ impl Session {
             }
             Job::Md5 { addr, len } if in_flash(addr, len) => self.set_range(Kind::Md5, addr, len, Step::Md5),
             Job::Read { addr, len } if in_flash(addr, len) => self.set_range(Kind::Read, addr, len, Step::BlockMd5),
-            // the ROM path writes and MD5s whole 4-byte words (the pinned source pads images to 4 B before both)
-            Job::Write { offset, len, md5 } if offset % SECTOR == 0 && len % 4 == 0 && in_flash(offset, len) => {
-                self.md5 = md5;
-                self.set_range(Kind::Write, offset, len, Step::Begin)
+            // `PartCheck::finish` checked the geometry: sector-aligned, whole words (the ROM path pads to 4 B before
+            // the erase and the MD5), inside the 8 MB
+            Job::Write(v) => {
+                let p = v.part();
+                (self.md5, self.crc_want, self.crc) = (p.md5, p.crc32, 0);
+                self.set_range(Kind::Write, p.offset, p.len, Step::Begin)
             }
             Job::FlashEnd => (Kind::End, Step::End),
             _ => return Err(RomError::BadArg),
@@ -453,8 +459,14 @@ impl Session {
     /// The next FLASH_DATA block, read from the source straight into the request buffer.
     fn issue_data(&mut self, now: u64, io: &mut dyn Io) -> Result<(), RomError> {
         let n = (self.len - self.pos).min(BLOCK as u32) as usize;
-        if !io.part(self.pos, &mut self.raw[HDR + DATA_HDR..HDR + DATA_HDR + n]) {
+        let data = &mut self.raw[HDR + DATA_HDR..HDR + DATA_HDR + n];
+        if !io.part(self.pos, data) {
             return Err(RomError::Source);
+        }
+        // the source is read twice (check, then write): a change in between is caught before the last block goes out
+        self.crc = crc32(self.crc, data);
+        if self.pos + n as u32 == self.len && self.crc != self.crc_want {
+            return Err(RomError::PartChanged);
         }
         let len = seal_flash_data(&mut self.raw, self.seq, n);
         self.arm(Op::FlashData, len, 0, now);
@@ -478,13 +490,16 @@ impl Session {
     fn on_reply(&mut self, io: &mut dyn Io) -> Result<Option<Outcome>, RomError> {
         match self.step {
             // SYNC and CHANGE_BAUDRATE replies are taken as they come (esptool reads no status for them)
-            Step::Sync => self.step = Step::ChipMagic,
+            // security info first (review-719 L2): in secure download mode the ROM refuses READ_REG, so asking it
+            // first would hide the reason
+            Step::Sync => self.step = Step::SecInfo,
+            Step::SecInfo => self.on_sec_info()?,
             Step::ChipMagic => {
                 self.reply_data(Op::ReadReg)?;
-                self.magic = self.reply_value;
-                self.step = Step::SecInfo;
+                self.info.magic = self.reply_value;
+                self.verified = true;
+                return Ok(Some(Outcome::Info(self.info)));
             }
-            Step::SecInfo => return self.on_sec_info().map(Some),
             Step::Baud => {
                 self.baud = self.new_baud;
                 return Ok(Some(Outcome::Baud(self.baud)));
@@ -505,8 +520,9 @@ impl Session {
             Step::BlockMd5 | Step::ReadChunk => return self.on_read(io),
             Step::Begin | Step::Data | Step::Verify => return self.on_write(),
             Step::End => {
+                // UNPROVEN (review-719 L5, a #720 bench item): whether the ROM answers FLASH_END before it leaves the
+                // loader. If it does not, this job ends as Timeout(FlashEnd) although the C6 is running its app.
                 self.reply_data(Op::FlashEnd)?;
-                // what the ROM keeps of the SPI setup after FLASH_END is unproven: attach again before the next job
                 (self.attached, self.verified) = (false, false);
                 return Ok(Some(Outcome::Ended));
             }
@@ -522,12 +538,12 @@ impl Session {
         }
     }
 
-    fn on_sec_info(&mut self) -> Result<Outcome, RomError> {
+    fn on_sec_info(&mut self) -> Result<(), RomError> {
         let d = self.reply_data(Op::GetSecurityInfo)?;
-        let info = ChipInfo::parse(self.magic, d).ok_or(RomError::BadReply(Op::GetSecurityInfo))?;
+        let info = ChipInfo::parse(0, d).ok_or(RomError::BadReply(Op::GetSecurityInfo))?;
         info.check()?;
-        self.verified = true;
-        Ok(Outcome::Info(info))
+        (self.info, self.step) = (info, Step::ChipMagic);
+        Ok(())
     }
 
     fn md5_reply(&self) -> Result<[u8; 16], RomError> {
