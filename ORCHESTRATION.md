@@ -72,9 +72,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   touch sched.rs on_trap only, rebases after #703), wt-3 #623 (impl-623, check-b, decisions on #623), wt-4 #696 (impl-696,
   stage owns the mark, decisions on #696), wt-6 #695 (impl-695), wt-7 #699 (impl-699). Merge order: #703, #695, then #696.
   #695 + #696 = ONE stage+kernel deploy, owner go before the write. Review: lichen-reviewer (Opus) for #623/#695/#696/#703.
-- **Old v2 issues (#11-#582, 127):** owner approved carry-over then close. Agent carry-v2 drafts to scratchpad `carry/`
-  (per-v3-issue comments, backlog.md, close-map.tsv); main posts them, creates the backlog issue, closes all 127 not planned.
-  Triage table: scratchpad `v2-triage.md`.
+- Old v2 issues: all closed 12-06 (carry-over comments on #628-#641, ideas in backlog #705).
 - **C6 Rust kernel:** design `docs/superpowers/specs/2026-12-06-c6-rust-kernel-design.md` (approach 1 thin C6, owner
   decisions 1-3 + builder calls 4-7 in it). Waits for owner approval of the doc; then: epic, rewrite #636-#638, override note
   on #606, superpowers:writing-plans.
