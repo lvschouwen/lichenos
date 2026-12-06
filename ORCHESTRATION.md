@@ -74,4 +74,4 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   - impl-663 (wt-2, 6c5beedb on cc7f1b2d): rev-663 ok-to-merge with L1-L4 low; impl-663 fixes them in one commit, then rev-663 checks the delta and main merges.
 - Slots free: wt-1 (holds the lichen-bench build at 5f5899d5), wt-4, wt-5, wt-6, wt-7, wt-8.
 - Filed today: #706 #707 #708 #709 #710 #711.
-- v3 merges: `git -C <slot> push origin HEAD:refs/heads/v3` from the reviewed slot (pre-push gate runs there), then detach + `agent-wt release` (agent-wt done only knows main; branch fix/696-crash-count-once left for deletion).
+- v3 merges: `git -C <slot> push origin HEAD:refs/heads/v3` from the reviewed slot (pre-push gate runs there), then detach + `agent-wt release` (agent-wt done only knows main); branch deletion is denied to Claude, so the owner runs `git branch -D <branch>`.
