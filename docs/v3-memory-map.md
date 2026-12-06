@@ -72,9 +72,9 @@ The kernel never runs from flash, and nothing maps flash at runtime. So a flash 
 #31 lesson). All kernel code is in L2MEM: the trap vectors, the scheduler, syscall dispatch, the PMP switch, the
 mailbox, `.text.ram` (cache maintenance, PSRAM init and map), the console and the timebase.
 
-Image growth is measured rather than planned. `check_image.py --prod --load-limit` fails the gate when a prod image
-loads more than 153600 B (`PROD_LOAD_LIMIT`, `v3/check.sh`). That stays below the load window's own limit. The prod
-`kernel.bin` is about 140 KB (prod load gate 153600 B, `v3/check.sh`). If the limit is reached, cold kernel code moves to an M-only PSRAM segment
+Image growth is measured rather than planned. The only load limit is the load window (175056 B, the linker's
+`LOAD_LIMIT`, checked by `check_image.py`); the prod `kernel.bin` is about 140 KB. If the window is reached, cold kernel
+code moves to an M-only PSRAM segment
 (#616 design, 2026-11-28).
 
 ## Fixed, and verified at boot

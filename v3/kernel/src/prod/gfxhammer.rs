@@ -95,7 +95,7 @@ pub fn run(l: &mut Link) {
     let a = r.a;
     let ok = a[0] > 0 && a[1] == 0 && s[0] > 0 && s[1] == 0 && s[2] == 0;
     gfxbench::state().crc_ok &= ok;
-    // Few format arguments: the gfx-bench images sit near the load gate.
+    // Few format arguments: the gfx-bench images are the biggest prod images.
     kcheck!(
         "gfx.hammer",
         if ok { Pass } else { Fail },

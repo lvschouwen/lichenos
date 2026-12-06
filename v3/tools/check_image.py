@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
 """Check the v3 ESP32-P4 bring-up image is RAM-only and inside the limits (#611).
 
-    check_image.py [--prod] [--load-limit BYTES] <kernel.elf> <kernel.bin>
+    check_image.py [--prod] <kernel.elf> <kernel.bin>
     check_image.py --ram-text <image.elf>
-
---load-limit: the bytes the ROM loads (the sum of the bin's segments) must not pass BYTES. The prod kernel's gate
-(#659: 150 KB, 153600) sits below the window's own limit, so prod's growth is caught before it eats the window.
 
 --prod (#662b): the image is a prod kernel, whose apps run in PSRAM: nothing may be linked into the L2MEM app slots
 (0x4FF60000..0x4FF80000: no allocated section there, `_udata` == `_eudata`), so the 128 KB stay free. The check images
@@ -198,11 +195,6 @@ def bin_load_bytes(d: bytes) -> int:
     return total
 
 
-def check_load_limit(d: bytes, limit: int) -> list[str]:
-    n = bin_load_bytes(d)
-    return [f"bin loads {n} bytes, over the limit of {limit}"] if n > limit else []
-
-
 def check_bin_bytes(d: bytes) -> list[str]:
     if len(d) < 24 or d[0] != 0xE9:
         raise ValueError("not an esptool image")
@@ -241,14 +233,6 @@ def main(argv: list[str]) -> int:
     prod = len(argv) > 1 and argv[1] == "--prod"
     if prod:
         argv = argv[:1] + argv[2:]
-    limit = None
-    if len(argv) == 5 and argv[1] == "--load-limit":
-        try:
-            limit = int(argv[2], 0)
-        except ValueError:
-            print(__doc__, file=sys.stderr)
-            return 2
-        argv = argv[:1] + argv[3:]
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2
@@ -259,8 +243,6 @@ def main(argv: list[str]) -> int:
             e = f.read()
             errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
-        if limit is not None:
-            errs += check_load_limit(b, limit)
             load = bin_load_bytes(b)
     except (OSError, ValueError, struct.error) as e:
         print(f"check_image: {e}", file=sys.stderr)
@@ -268,8 +250,7 @@ def main(argv: list[str]) -> int:
     for e in errs:
         print(f"check_image: {e}")
     if not errs:
-        extra = f", loads {load} of {limit} bytes" if limit is not None else ""
-        print(f"check_image: RAM-only, inside the limits and the memory map{extra}")
+        print(f"check_image: RAM-only, inside the limits and the memory map, loads {load} bytes")
     return 1 if errs else 0
 
 

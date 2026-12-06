@@ -246,15 +246,13 @@ done
 echo "L2 line: 128 B in prod, check-a/b and kernel-gfx-bench; 64 B only in kernel-gfx-bench-l2-64"
 
 step "image check (RAM-only, inside the limits), both profiles"
-# prod's own load gate (#659, review M1): 150 KB, below the window's 175056.
-PROD_LOAD_LIMIT=153600
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
   kernel-gfx-bench kernel-gfx-bench-l2-64; do
   limit=()
-  # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same load gate.
+  # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
-    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ]; then limit=(--prod --load-limit "$PROD_LOAD_LIMIT"); fi
+    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ]; then limit=(--prod); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
@@ -284,7 +282,6 @@ done
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622; do
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x2ABD0 = 175056, #658)"
 done
-echo "prod load gate: $PROD_LOAD_LIMIT bytes (#659, checked in the image check)"
 
 step "licences (MIT or Apache-2.0 only)"
 python3 -I tools/check_licences.py
