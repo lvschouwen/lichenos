@@ -58,9 +58,12 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-06 ~17:45, owner: no flashing until he says)
-- Start with `orchestration/tools/recover.sh`. v3 = **45f1b88d** (#699 5f5899d5, #695 45f1b88d merged and pushed). The badge still runs 704c66df (#616 layout, deploy-701 manifest); nothing flashed today.
-- Held: wt-5 #703 rebased onto 45f1b88d (539743bd, 79432cc6, cc7f1b2d), gate green and stamped, NOT pushed; waits for the rev-703 delta verdict on 3df156c8..271eda34.
-- Agents: impl-696 (wt-4) fixes d1-L1 and rebases onto 45f1b88d, then rev-696 reviews it as a fresh-range delta. rev-623 reviews #623 704c66df..09d43b8c (wt-3; impl-623 holds two small fixes for its review-fix commit). impl-663 (wt-2, f851dcea) waits for #703 on v3, then rebases and drops the gfx-bench cfg; review after that.
-- Deploy #695 + #696 = stage plus both kernel slots (rule on #696), only with the owner's go.
-- C6 Rust kernel design doc waits for owner approval (`docs/superpowers/specs/2026-12-06-c6-rust-kernel-design.md`).
+## Live (2026-12-06 ~18:00)
+- Start with `orchestration/tools/recover.sh`. v3 = **cc7f1b2d** (#699, #695, #703 merged). The badge still runs 704c66df; nothing flashed today.
+- **No badge flash until C1 works** (owner, #642): then ONE combined P4 + C6 session. In order: the P4 deploy (#695 + #696 stage plus both kernel slots, #703, #663, #623), the C0 C6 backup and restore drill, the reference slave onto the C6, the C1 link tests. Ask the owner before any load-ram.
+- C6 design approved. plan-c6 (Plan agent, Opus) drafts the C0/C1 wave table and issue texts; main posts them on #642 and waits for the owner's go.
+- Storage: flash holds only the OS and core apps (#642, #711).
+- Agents:
+  - impl-696 / rev-696: #696 rebased at d1e8eb78; rev-696 reviews the delta, then main merges.
+  - impl-623: fixes review-623 M1 + lows (wt-3).
+  - impl-663: rebases onto cc7f1b2d and drops the gfx-bench cfg (wt-2), then a review.
