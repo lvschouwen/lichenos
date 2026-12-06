@@ -88,8 +88,12 @@ static CASES: &[Case] = &[
     c(13, "endless loop (CPU budget)", Target::None, Expect::Budget),
     c(14, "jump into kernel code", Target::KernelText, Expect::Fault(INSN_FAULT, At::Jump)),
     c(15, "write mtvec (hijack traps)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
+    // Scheduler disable (#623): the tick's enable, the global interrupt enable, the cycle meter the budget reads.
+    c(20, "write mie (mask the tick)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
+    c(21, "clear mstatus.MIE", Target::None, Expect::Fault(ILLEGAL, At::InText)),
+    c(22, "write mcountinhibit (stop mcycle)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     // ESP32-P4 only (#613): core-local extension state that _start leaves OFF, and the ICache after a reload. Not on
-    // qemu-virt, whose gate pins its 21 cases.
+    // qemu-virt, whose gate pins its 24 cases.
     #[cfg(feature = "esp32p4")]
     c(16, "FPU instruction (FS off)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     #[cfg(feature = "esp32p4")]

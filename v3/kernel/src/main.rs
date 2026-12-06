@@ -1,8 +1,8 @@
 //! Lichen v3 kernel. One kernel, built per platform and profile (#659):
 //! - `qemu-virt` (always `check`): the #607 feasibility harness (single hart, M-mode kernel, apps in U-mode behind
-//!   PMP), 21 isolation cases on an emulator. Proves kernel logic only.
+//!   PMP), 24 isolation cases on an emulator. Proves kernel logic only.
 //! - `esp32p4` + `check`: the RAM-only bring-up run for the real chip (#611): banner, bench CHECK lines, END.
-//!   M-mode traps, the tick, PMP and core 1 are #612; the run ends with the same 21 isolation cases as qemu-virt,
+//!   M-mode traps, the tick, PMP and core 1 are #612; the run ends with the same 24 isolation cases as qemu-virt,
 //!   apps in NOLOAD L2MEM slots (#613). It is loaded as two images (#659 phase 2, `bringup::PLATFORM_ROWS`):
 //!   `check-a` the platform rows, `check-b` the process stages and the isolation harness.
 //! - `esp32p4` without `check` (prod): the persistent kernel (`prod`): it boots, starts its apps on core 1, serves
@@ -94,6 +94,9 @@ mod bringup_fwd;
 mod bringup_gate;
 #[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
 mod bringup_ipi;
+// #623: the hostile-app suite, check-b only (it runs in a lifecycle stage, which check-a has no room for).
+#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
+mod bringup_hostile;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_iso;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

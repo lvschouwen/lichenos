@@ -94,8 +94,10 @@ else
   # The PSRAM apps (#659 W2 A): prod's residents and the check-b lifecycle stage's, one link per place.
   for n in 0 1 2 3 4 5 6 7; do papp worker $n; done
   papp rogue 8
+  # The #623 hostile app: the attacker linked like the residents, for PSRAM place 9 (check-b embeds it, prod never).
+  papp attacker 9
   papps=()
-  for n in 0 1 2 3 4 5 6 7 8; do papps+=("LICHEN_PAPP_$n=$PWD/$OUT/place$n.bin"); done
+  for n in 0 1 2 3 4 5 6 7 8 9; do papps+=("LICHEN_PAPP_$n=$PWD/$OUT/place$n.bin"); done
   kernel() { # profile features output-name
     LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \

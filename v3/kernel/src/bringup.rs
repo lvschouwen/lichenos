@@ -239,6 +239,9 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     // #659 W2 A: core 1's PMA read back (both halves), then check-b's PSRAM lifecycle stage on core 1.
     crate::bringup_life::core1_pma(&mut t, &mut core1);
     crate::bringup_life::run(&mut t, &mut core1);
+    // #623: the hostile-app suite, a PSRAM attacker next to a victim on core 1, in a lifecycle stage of its own.
+    #[cfg(not(feature = "check-a"))]
+    crate::bringup_hostile::run(&mut t, &mut core1);
     if PLATFORM_ROWS {
         // Core-local U rows go last: a hang there must not hide the rows before them.
         crate::bringup_u::core_local_rows(&mut t);

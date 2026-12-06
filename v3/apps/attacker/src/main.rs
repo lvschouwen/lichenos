@@ -1,7 +1,9 @@
 //! App A: one deliberate violation per test id (a0). a1 = the test's target (address or handle; for 4 a spot in this
 //! app's own data, for 5 its own entry), a2 = app B's data base, a3 = a kernel data address. The kernel checks that
 //! each fault points at a1 (tests.rs). A fault test that reaches its `return 100` means the protection did NOT
-//! trigger. Cases 16..18 are ESP32-P4 extension state (the qemu-virt kernel never runs them).
+//! trigger. Cases 16..18 are ESP32-P4 extension state (the qemu-virt kernel never runs them). Cases 20..22 are the
+//! scheduler-disable CSRs (both platforms); 23..27 are the #623 hostile suite's own (bringup_hostile, ESP32-P4: this
+//! crate linked for PSRAM place 9, run on core 1 next to a victim app).
 #![no_std]
 #![no_main]
 
@@ -58,10 +60,37 @@ pub extern "C" fn app_main(test: usize, a1: usize, a2: usize, a3: usize) -> isiz
             17 => core::arch::asm!(".word 0x0042502b"),
             // A PIE vector load (bringup_shapes.rs `u.shape.pie-vld`, the same word). PIE state is off.
             18 => core::arch::asm!(".word 0x0201223b"),
+            // Scheduler disable (#623): mask the tick in mie, clear mstatus.MIE, stop mcycle (the cycle budget's meter).
+            20 => core::arch::asm!("csrw mie, zero"),
+            21 => core::arch::asm!("csrci mstatus, 8"),
+            22 => core::arch::asm!("csrw mcountinhibit, {0}", in(reg) usize::MAX),
+            // U wfi is illegal on the P4 (#657): a process may not park the hart.
+            23 => core::arch::asm!("wfi"),
+            24 => core::arch::asm!("ebreak"),
+            // Any syscall, raw: a1 = number, a2 and a3 its first two arguments; the exit code is the kernel's answer.
+            25 => return abi::syscall(a1, a2, a3, 0),
+            26 => return dive(0) as isize,
+            27 => loop {
+                if abi::write(".") != 1 {
+                    return 6;
+                }
+            },
             _ => return -1,
         }
     }
     100
+}
+
+/// Case 26: recurse until the stack leaves this app's data region at its floor; the store there must fault, so the
+/// return value is never reached.
+#[inline(never)]
+fn dive(depth: usize) -> usize {
+    let mut frame = [depth as u8; 256];
+    core::hint::black_box(&mut frame);
+    if depth == usize::MAX {
+        return 0;
+    }
+    dive(depth + 1) + frame[1] as usize
 }
 
 fn syscall_args(other_app: usize, kernel: usize) -> isize {

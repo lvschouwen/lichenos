@@ -21,6 +21,8 @@ fn main() {
     let check = std::env::var("CARGO_FEATURE_CHECK").is_ok();
     if plat == "esp32p4" && check {
         apps.extend([("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue"), ("LICHEN_APP_ROGUE0", "rogue0")]);
+        // The #623 hostile suite's attacker, linked for PSRAM place 9 (build.sh `papp attacker 9`): check images only.
+        apps.push(("LICHEN_PAPP_9", "place9"));
     } else if plat == "esp32p4" {
         apps = vec![("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue")];
     }

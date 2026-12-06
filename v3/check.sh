@@ -230,6 +230,22 @@ for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-ben
 done
 echo "gfx-bench: only in kernel-gfx-bench and kernel-gfx-bench-l2-64"
 
+step "the hostile suite is check-b's only (#623)"
+# Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.
+hs_text='hostile.summary'
+if ! grep -aq "$hs_text" target/lichen/esp32p4/kernel-check-b.bin; then
+  echo "guard self-test failed: kernel-check-b.bin has no hostile row text" >&2
+  exit 1
+fi
+for k in kernel kernel-check-a kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
+  kernel-gfx-bench kernel-gfx-bench-l2-64; do
+  if grep -aq "$hs_text" target/lichen/esp32p4/$k.bin; then
+    echo "hostile suite in $k" >&2
+    exit 1
+  fi
+done
+echo "hostile suite: only in kernel-check-b"
+
 step "each image wants its own L2 line (#701, 689-review-trunk L1, review-701 L7)"
 # psram::L2_WANT puts exactly one of the two literals in an image: prod, the check halves and kernel-gfx-bench want
 # 128 B; only kernel-gfx-bench-l2-64 wants 64 B. Differing bytes alone could be feature-hash noise.
@@ -259,15 +275,15 @@ for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-ben
 done
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram
 
-step "QEMU harness (21 isolation cases)"
+step "QEMU harness (24 isolation cases, #623 added the scheduler-disable CSRs)"
 QLOG=target/qemu-run.log
 set +e
 timeout 60 qemu-system-riscv32 -machine virt -bios none -nographic -m 128M \
   -kernel target/kernel-qemu-virt/$TARGET/release/lichen-kernel > $QLOG 2>&1
 QRC=$?
 set -e
-grep -E '^(TEST|SUMMARY)' $QLOG | tail -3
-if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 21 pass, 0 fail' $QLOG; then
+grep -E '^(TEST|SUMMARY)' $QLOG # the whole table, one line per case (#623)
+if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 24 pass, 0 fail' $QLOG; then
   echo "QEMU harness failed (exit $QRC); full log in v3/$QLOG" >&2
   exit 1
 fi
