@@ -248,7 +248,10 @@ pub fn mem() -> life::Mem {
 }
 
 /// The PSRAM app images, by link place (v3/build.sh `papp`): the worker linked for places 0..7, the rogue for place 8.
-/// Each is one image for one place (no relocation), so it runs once at a time.
+/// Each is one image for one place (no relocation), so it runs once at a time. Only the images that carry test apps
+/// (`test-apps`: check, health-bench, gfx-bench) embed them; prod's flash holds the OS and core apps only (#711), so
+/// its table is empty until core apps or SD loading exist.
+#[cfg(feature = "test-apps")]
 pub static IMAGES: [&[u8]; PLACED] = [
     include_bytes!(env!("LICHEN_PAPP_0")),
     include_bytes!(env!("LICHEN_PAPP_1")),
@@ -260,8 +263,22 @@ pub static IMAGES: [&[u8]; PLACED] = [
     include_bytes!(env!("LICHEN_PAPP_7")),
     include_bytes!(env!("LICHEN_PAPP_8")),
 ];
+#[cfg(not(feature = "test-apps"))]
+pub static IMAGES: [&[u8]; PLACED] = [];
 /// Images linked: `WORKERS` workers, then the rogue.
+#[cfg(feature = "test-apps")]
 pub const PLACED: usize = 9;
+#[cfg(not(feature = "test-apps"))]
+pub const PLACED: usize = 0;
+#[cfg(feature = "test-apps")]
 pub const WORKERS: usize = 8;
+#[cfg(not(feature = "test-apps"))]
+#[allow(dead_code)]
+pub const WORKERS: usize = 0;
+#[cfg(feature = "test-apps")]
 pub const ROGUE: usize = 8;
+#[cfg(not(feature = "test-apps"))]
+#[allow(dead_code)]
+pub const ROGUE: usize = 0;
+#[cfg(feature = "test-apps")]
 const _: () = assert!(PLACED <= MAX_PROCS && PLACED <= life::PLACES && ROGUE == WORKERS);

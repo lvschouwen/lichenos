@@ -274,6 +274,7 @@ for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-ben
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
 done
+python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/{kernel,kernel-crash-test,kernel-crash-test-late,kernel-display-bench}.elf # #711: no test app in the flash images
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram
 
 step "QEMU harness (24 isolation cases, #623 added the scheduler-disable CSRs)"

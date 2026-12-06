@@ -72,6 +72,46 @@ def elf_with_symbols(syms: dict) -> bytes:
     return bytes(d)
 
 
+def app_image(base=0x48000000, body=64, version=1):
+    """A synthetic app image linked at `base`: LAPP, version, entry, heap start, image end, then filler."""
+    return struct.pack("<5I", 0x5050414C, version, base + 20, base + 0x9000, base + 20 + body) + bytes([0xA5]) * body
+
+
+class CoreAppsTests(unittest.TestCase):
+    def test_a_kernel_without_apps_is_clean(self):
+        self.assertEqual(ci.check_core_apps_bytes(elf([(0x4FF10000, 16, 16)]) + bytes(100)), [])
+
+    def test_an_embedded_test_app_is_a_finding(self):
+        errs = ci.check_core_apps_bytes(bytes(37) + app_image() + bytes(40))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("offset 0x25", errs[0])
+        self.assertIn("84 bytes", errs[0])
+
+    def test_every_embedded_app_is_named(self):
+        d = app_image() + bytes(8) + app_image(base=0x48020000) + app_image(base=0x4FF60000)
+        self.assertEqual(len(ci.check_core_apps_bytes(d)), 3)
+
+    def test_a_core_app_on_the_list_passes(self):
+        import hashlib
+        img = app_image()
+        old = dict(ci.CORE_APPS)
+        ci.CORE_APPS[hashlib.sha256(img).hexdigest()] = "home"
+        try:
+            self.assertEqual(ci.check_core_apps_bytes(bytes(8) + img), [])
+        finally:
+            ci.CORE_APPS.clear()
+            ci.CORE_APPS.update(old)
+
+    def test_the_magic_word_alone_is_not_an_app(self):
+        # version 2, an entry outside every app window, a truncated header: none is an image
+        self.assertEqual(ci.check_core_apps_bytes(app_image(version=2)), [])
+        self.assertEqual(ci.check_core_apps_bytes(app_image(base=0x4FF10000)), [])
+        self.assertEqual(ci.check_core_apps_bytes(app_image()[:12]), [])
+
+    def test_the_allow_list_is_empty_for_now(self):
+        self.assertEqual(ci.CORE_APPS, {})
+
+
 class RamTextTests(unittest.TestCase):
     def test_in_l2mem(self):
         self.assertEqual(ci.check_ram_text_bytes(elf_with_symbols({b"_ram_text_start": 0x4FF10200, b"_ram_text_end": 0x4FF10280})), [])

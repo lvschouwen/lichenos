@@ -17,18 +17,19 @@ fn main() {
     // Without the variables (a plain cargo call, e.g. the gate's esp32p4 clippy) the images build.sh wrote are used.
     // The #618 process-stage apps run on the P4 only, so only that build needs them.
     let mut apps = vec![("LICHEN_APP_HEARTBEAT", "heartbeat"), ("LICHEN_APP_ATTACKER", "attacker")];
-    // prod (#659, no `check`) starts the worker (slot 0) and the rogue (slot 1); it embeds no harness app.
+    // prod (no `check`) embeds no harness app, and since #711 no test app either.
     let check = std::env::var("CARGO_FEATURE_CHECK").is_ok();
     if plat == "esp32p4" && check {
         apps.extend([("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue"), ("LICHEN_APP_ROGUE0", "rogue0")]);
         // The #623 hostile suite's attacker, linked for PSRAM place 9 (build.sh `papp attacker 9`): check images only.
         apps.push(("LICHEN_PAPP_9", "place9"));
     } else if plat == "esp32p4" {
-        apps = vec![("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue")];
+        // prod (#711) embeds no app at all; health-bench and gfx-bench carry the PSRAM test apps (below).
+        apps = vec![];
     }
     // The PSRAM app links (#659 W2 A, build.sh `papp`): place n's image, in prod and the check images alike.
     let placed: Vec<(String, String)> = (0..9).map(|n| (format!("LICHEN_PAPP_{n}"), format!("place{n}"))).collect();
-    if plat == "esp32p4" {
+    if plat == "esp32p4" && std::env::var("CARGO_FEATURE_TEST_APPS").is_ok() {
         apps.extend(placed.iter().map(|(v, a)| (v.as_str(), a.as_str())));
     }
     for (v, app) in apps {

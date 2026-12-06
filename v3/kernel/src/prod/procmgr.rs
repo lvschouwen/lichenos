@@ -4,7 +4,9 @@
 //! this file holds prod's app table and policy.
 use super::stop;
 use crate::platform::{self, hw};
-use crate::reaper::{self, Event, IMAGES, PLACED, ROGUE};
+#[cfg(feature = "test-apps")]
+use crate::reaper::ROGUE;
+use crate::reaper::{self, Event, IMAGES, PLACED};
 use crate::sched::{self, Kernel, State, Supervise};
 use crate::smp::{self, Link};
 use crate::{csr, kprintln, trap};
@@ -13,9 +15,13 @@ use lichen_kcore::sched::End;
 /// apps/worker's a0: a forwarded WRITE every this many rounds, so each app shows on the console that it is alive.
 /// 1 << 19 was one line about every 3.5 s with two apps at CPU 360 (980d5990); with nine sharing core 1, each prints
 /// about every 15 s.
+#[cfg(feature = "test-apps")]
 const PING_EVERY: usize = 1 << 19;
 /// The apps by place = process index (name, a0), all from PSRAM (#659 W2 A): eight workers that run for good and the
-/// rogue in its PING mode, which makes 100 forwarded one-byte WRITEs and a newline, exits 0 and is reaped.
+/// rogue in its PING mode, which makes 100 forwarded one-byte WRITEs and a newline, exits 0 and is reaped. Only the
+/// `test-apps` images (health-bench, gfx-bench) have them; prod's table is empty (#711: the flash holds the OS and
+/// core apps only, and none exist yet), so core 1 idles.
+#[cfg(feature = "test-apps")]
 pub(super) static APPS: [(&str, usize); PLACED] = [
     ("worker0", PING_EVERY),
     ("worker1", PING_EVERY),
@@ -27,6 +33,9 @@ pub(super) static APPS: [(&str, usize); PLACED] = [
     ("worker7", PING_EVERY),
     ("rogue", lichen_abi::rogue::PING),
 ];
+#[cfg(not(feature = "test-apps"))]
+pub(super) static APPS: [(&str, usize); PLACED] = [];
+#[cfg(feature = "test-apps")]
 const _: () = assert!(ROGUE == PLACED - 1);
 // The console's room per reply (`procdiag::reply_room`) counts names of at most APP_NAME_MAX bytes.
 const _: () = {
@@ -106,13 +115,20 @@ pub fn core1_run() -> ! {
         // SAFETY: core 0 handed this table over with OP_PROCS and never touches it again; the only reference on this
         // hart. The borrow ends before task_run, whose traps take their own.
         let k = unsafe { sched::this() };
-        if k.procs[k.current].state != State::Ready {
-            stop("core 1 got no runnable app", 5);
-        }
         // mscratch = 0 before the vector: MIE is clear here, so nothing traps in between.
         csr::clear_mscratch();
         csr::set_mtvec(trap::task_trap_entry as *const () as usize | platform::MTVEC_MODE);
         platform::timer_init();
+        // No app (prod since #711): core 1 idles in `wait_ready` on its tick, beating, and serves core 0's control
+        // requests; it leaves the loop only when a process is Ready (an OP_START), which then runs first.
+        if !k.procs.iter().any(|p| p.state == State::Ready) {
+            sched::wait_ready(k, <ProdSup as Supervise>::poll);
+        }
+        if k.procs[k.current].state != State::Ready {
+            if let Some(i) = k.procs.iter().position(|p| p.state == State::Ready) {
+                k.current = i;
+            }
+        }
         let ctx = sched::schedule_current(k);
         csr::mstatus_return_to_user();
         trap::check_return(k, ctx);

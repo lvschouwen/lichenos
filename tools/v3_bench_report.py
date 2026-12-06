@@ -3,6 +3,7 @@
 
     v3_bench_report.py <log> [--require ID ...] [--no-default-require]
     v3_bench_report.py --prod <log>
+    v3_bench_report.py --prod-apps <log>
 
 The log is the protocol of v3/kcore/src/check.rs: a banner `lichen-v3 <build id> platform <p> ...`, lines
 `CHECK <id> <PASS|FAIL|INFO> <detail>`, `BEGIN <id>` before risky steps, and a last line `END <reason>`. ROM and esptool
@@ -13,7 +14,12 @@ noise, CRLF and ANSI escapes are ignored. Exit codes (stable, for wrappers):
 Default required ids: boot.hart image.layout c6.strap c6.en l2.cache l2.fit. A banner naming a check half adds that
 half's own ids (HALF_REQUIRED): check-a timer.ticks psram.init, check-b proc.run iso.summary hostile.summary (#623).
 
---prod judges a run of the persistent kernel (#659, `--follow`): no CHECK rows and no END, it runs until the host
+--prod judges a run of the prod kernel (#711: the flash holds the OS and core apps only, none exist yet): no CHECK rows
+and no END, it runs until the host resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` names
+PROD_APPS (0) apps and no stop, fault, panic or refusal line appears. Idle core 1 is the verdict, not a gap.
+
+--prod-apps judges a run of a prod kernel that carries the test apps (health-bench, gfx-bench; #659, `--follow`): no
+CHECK rows and no END, it runs until the host
 resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` names at least PROD_MIN_APPS apps (#659 W2 A:
 eight resident workers and the rogue, all from PSRAM), the rogue ends with `exit 0` and is reaped after that, at least
 PROD_MIN_RESIDENT distinct workers each print at least PROD_MIN_AFTER lines after the rogue's end and none ends, and
@@ -42,6 +48,7 @@ LOADED = re.compile(r"^kernel: (\d+) apps in PSRAM, (\d+) KB in (\d+) blocks$")
 FATAL = re.compile(r"KERNEL (STOP|FAULT|PANIC)|NESTED FAULT|^core1: exit|^kernel: core 1 stopped|^kernel: app .* refused")
 PROD_MIN_AFTER = 2
 PROD_MIN_APPS = 9
+PROD_APPS = 0  # core apps in the flash image (#711): none until home, settings, status and the updater exist
 PROD_MIN_RESIDENT = 8
 WORKER = re.compile(r"^worker\d*$")
 
@@ -132,8 +139,27 @@ def parse_prod(text: str) -> ProdReport:
     return r
 
 
+def verdict_prod_idle(r: ProdReport) -> list:
+    """Problems of a prod run (#711), empty when it is clean: the banner, `kernel ready` with PROD_APPS apps, no stop
+    line, and no app output or app end (nothing is embedded that could print one)."""
+    problems = []
+    if not r.build_id:
+        problems.append("no prod banner")
+    if r.ready is None:
+        problems.append("no 'kernel ready'")
+    elif r.ready != PROD_APPS:
+        problems.append(f"kernel ready with {r.ready} apps (want {PROD_APPS})")
+    problems.extend(f"stop line: {f}" for f in r.fatal)
+    problems.extend(f"app {app} ended: {how}" for app, how, _ in r.ends)
+    apps = sorted({a for a, _ in r.lines})
+    if apps:
+        problems.append(f"app output from {', '.join(apps)} (prod embeds no test app)")
+    return problems
+
+
 def verdict_prod(r: ProdReport) -> list:
-    """Problems of a prod run, empty when it is clean: the workers run for good, the rogue pings, exits 0, is reaped."""
+    """Problems of a run of a prod kernel with the test apps, empty when it is clean: the workers run for good, the
+    rogue pings, exits 0, is reaped."""
     problems = []
     if not r.build_id:
         problems.append("no prod banner")
@@ -264,7 +290,7 @@ def render(r: Report, problems: list) -> str:
 
 def main(argv: list) -> int:
     args = argv[1:]
-    required, use_default, path, prod = [], True, None, False
+    required, use_default, path, prod, apps = [], True, None, False, False
     i = 0
     while i < len(args):
         if args[i] == "--require" and i + 1 < len(args):
@@ -272,6 +298,9 @@ def main(argv: list) -> int:
             i += 2
         elif args[i] == "--prod":
             prod = True
+            i += 1
+        elif args[i] == "--prod-apps":
+            prod, apps = True, True
             i += 1
         elif args[i] == "--no-default-require":
             use_default = False
@@ -292,7 +321,7 @@ def main(argv: list) -> int:
         return 2
     if prod:
         pr = parse_prod(text)
-        problems = verdict_prod(pr)
+        problems = (verdict_prod if apps else verdict_prod_idle)(pr)
         print(render_prod(pr, problems))
         return 1 if problems else 0
     r = parse(text)

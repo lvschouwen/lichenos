@@ -205,11 +205,47 @@ class ProdTests(unittest.TestCase):
             self.assertTrue(any(p.startswith("stop line") for p in self.problems(text)), line)
 
     def test_cli(self):
-        ok = subprocess.run([sys.executable, "-I", TOOL, "--prod", PROD], capture_output=True, text=True)
+        ok = subprocess.run([sys.executable, "-I", TOOL, "--prod-apps", PROD], capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stdout)
         self.assertIn("RESULT: PASS", ok.stdout)
         # a prod log judged as a check run fails: no END, no CHECK rows
         self.assertEqual(subprocess.run([sys.executable, "-I", TOOL, PROD], capture_output=True).returncode, 1)
+
+
+# #711: the prod image embeds no test app; its run is the boot to `kernel ready: 0 apps` and an idle core 1.
+PROD0 = os.path.join(HERE, "fixtures", "prod-0apps.log")
+
+
+class ProdIdleTests(unittest.TestCase):
+    def text(self):
+        with open(PROD0, encoding="utf-8") as f:
+            return f.read()
+
+    def problems(self, text):
+        return rep.verdict_prod_idle(rep.parse_prod(text))
+
+    def test_a_prod_boot_with_no_apps_is_clean(self):
+        self.assertEqual(self.problems(self.text()), [])
+
+    def test_the_old_9_app_run_is_not_a_prod_run_now(self):
+        self.assertIn("kernel ready with 9 apps (want 0)", self.problems(load_prod()))
+        self.assertIn("app output from rogue, worker0, worker1, worker2, worker3, worker4, worker5, worker6, worker7 "
+                      "(prod embeds no test app)", self.problems(load_prod()))
+
+    def test_the_test_app_verdict_still_wants_nine(self):
+        self.assertIn("kernel ready with 0 apps (want 9)", rep.verdict_prod(rep.parse_prod(self.text())))
+
+    def test_a_stop_line_or_a_missing_ready_fails(self):
+        t = self.text().replace("load-ram: followed", "KERNEL STOP x\nload-ram: followed")
+        self.assertTrue(any(p.startswith("stop line") for p in self.problems(t)))
+        self.assertIn("no 'kernel ready'", self.problems(self.text().replace("kernel ready", "kernel not ready")))
+
+    def test_cli(self):
+        ok = subprocess.run([sys.executable, "-I", TOOL, "--prod", PROD0], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("RESULT: PASS", ok.stdout)
+        bad = subprocess.run([sys.executable, "-I", TOOL, "--prod", PROD], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 1)
 
 
 class CliTests(unittest.TestCase):

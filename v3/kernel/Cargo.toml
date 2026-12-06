@@ -17,7 +17,10 @@ esp32p4 = ["dep:lichen-platform-esp32p4"]
 # Profiles (#659): without `check` the image is prod, the persistent kernel (boot, services, apps, runs for good).
 # `check` adds the bring-up rows, the isolation harness, the bench mailbox operations and the test stubs; prod never
 # contains any of it (the gate checks the prod ELF for their symbols).
-check = []
+check = ["test-apps"]
+# The test apps (worker x8 and rogue in PSRAM places 0-8): the check, health-bench and gfx-bench images embed them,
+# prod does not (#711: the flash holds the OS and core apps only).
+test-apps = []
 # The check image's halves (#659 phase 2; bringup::PLATFORM_ROWS, PROCESS_ROWS): every row no longer fits one load
 # window. check-a: the platform rows; check-b: the process stages and the isolation harness; both after the same
 # preamble. `check` alone compiles and runs both (clippy, the guards), but its image is not loaded.
@@ -36,7 +39,7 @@ probe-622 = ["check-a", "esp32p4", "lichen-platform-esp32p4/probe-622"]
 # The #659 phase 2 health bench image (prod + this, `./build.sh esp32p4 health-bench`, never release): the RWDT and
 # the crash reset armed under load-ram, confirm_good against a RAM copy of bootstate (no flash write), and the fault
 # injection named by LICHEN_HEALTH_BENCH at build time (hang, wdt, panic, budget, safe).
-health-bench = ["esp32p4"]
+health-bench = ["esp32p4", "test-apps"]
 # The #681 checklist step 3 image (prod + this, `./build.sh esp32p4 crash-test`, bench only, never release): the real
 # confirm (flash writes included) at 10 s, then a panic `CRASH_TEST_MS` later on every boot, before stable, so the
 # stage's crash-loop rows (SAFE from 3, the other slot from 6) can be watched. Not with health-bench (compile_error).
@@ -54,7 +57,7 @@ display-bench = ["esp32p4"]
 # CRC under scan-out (#701 A, `gfx.hammer`). It runs prod's L2, 256 KB / 128 B lines (#701); the l2-64 variant
 # (`gfx-bench-l2-64`) keeps the ROM's 64 B lines for comparison (`psram::l2_line`); otherwise the image is the same.
 # Load-ram only: the boot-time passes can outlast the stage's 10 s handover RWDT on a flashed boot (review-701 L5).
-gfx-bench = ["esp32p4"]
+gfx-bench = ["esp32p4", "test-apps"]
 gfx-bench-l2-64 = ["gfx-bench"]
 
 [dependencies]

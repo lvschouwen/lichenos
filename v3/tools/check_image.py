@@ -3,6 +3,7 @@
 
     check_image.py [--prod] <kernel.elf> <kernel.bin>
     check_image.py --ram-text <image.elf>
+    check_image.py --core-apps-only <kernel.elf>...
 
 --prod (#662b): the image is a prod kernel, whose apps run in PSRAM: nothing may be linked into the L2MEM app slots
 (0x4FF60000..0x4FF80000: no allocated section there, `_udata` == `_eudata`), so the 128 KB stay free. The check images
@@ -10,6 +11,11 @@ keep the slots for their fixed-slot rows and are not given the flag: without it 
 
 --ram-text: the `.text.ram*` input sections (cache maintenance, platform psram/map.rs), bounded by the link-script symbols
 _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
+
+--core-apps-only (#711): the flash holds the OS and the core apps only. Each given prod kernel ELF is scanned for embedded
+app images (the "LAPP" header word, ABI version 1, an entry inside a PSRAM place or an L2MEM slot, an end past the
+entry); one whose sha256 is not in CORE_APPS is a finding. CORE_APPS is empty until home, settings, status and the
+updater exist; the bench images (check, health-bench, gfx-bench) keep their test apps and are not given the flag.
 
 ELF: every PT_LOAD with file content lies in the load window [LOAD_BASE, LOAD_LIMIT); every PT_LOAD without file
 content (NOLOAD: bss, stacks) lies in [NOLOAD_BASE, NOLOAD_LIMIT); nothing is mapped anywhere else (no flash, no
@@ -21,6 +27,7 @@ missing symbol is a finding.
 The numbers mirror platform/esp32p4/src/mem.rs and kernel/link-esp32p4.ld.
 Exit 0 = clean, 1 = findings (printed), 2 = unreadable input.
 """
+import hashlib
 import struct
 import sys
 
@@ -70,6 +77,38 @@ def check_elf_bytes(d: bytes) -> list[str]:
             # a loaded segment with a zero tail would make the ROM load or skip bytes the linker meant to be bss
             errs.append(f"elf segment {i}: memsz {memsz:#x} != filesz {filesz:#x}")
     return errs
+
+
+# Core apps allowed in a prod image (#711): sha256 hex of the whole app image -> name. Empty for now.
+CORE_APPS: dict[str, str] = {}
+APP_MAGIC = struct.pack("<II", 0x5050414C, 1)  # abi IMAGE_MAGIC, ABI_VERSION
+APP_HEADER = 20
+# Where an app links: the PSRAM places and the L2MEM slots (build.sh PTEXT0.., TEXT0).
+APP_TEXT = ((0x48000000, 0x48000000 + 16 * 0x20000), (0x4FF60000, 0x4FF70000))
+
+
+def embedded_apps(d: bytes) -> list[tuple[int, int, str]]:
+    """(file offset, length, sha256) of every app image embedded in the bytes: header word, version, then an entry
+    that is the text base + the 20-byte header inside an app text window, and an image end past it."""
+    out, i = [], d.find(APP_MAGIC)
+    while i >= 0:
+        if i + APP_HEADER <= len(d):
+            entry, _heap, end = struct.unpack_from("<III", d, i + 8)
+            base = entry - APP_HEADER
+            if any(lo <= base < hi for lo, hi in APP_TEXT) and end > entry and end - base <= len(d) - i:
+                blob = d[i:i + end - base]
+                out.append((i, len(blob), hashlib.sha256(blob).hexdigest()))
+        i = d.find(APP_MAGIC, i + 1)
+    return out
+
+
+def check_core_apps_bytes(d: bytes) -> list[str]:
+    """#711: every app image embedded in a prod kernel must be a core app."""
+    return [
+        f"embeds an app image at file offset {off:#x} ({n} bytes, sha256 {h[:16]}) that is not a core app"
+        for off, n, h in embedded_apps(d)
+        if h not in CORE_APPS
+    ]
 
 
 def check_ram_text_bytes(d: bytes) -> list[str]:
@@ -230,6 +269,20 @@ def main(argv: list[str]) -> int:
         if not errs:
             print("check_image: .text.ram is in L2MEM")
         return 1 if errs else 0
+    if len(argv) > 2 and argv[1] == "--core-apps-only":
+        bad = 0
+        for path in argv[2:]:
+            try:
+                errs = check_core_apps_bytes(open(path, "rb").read())
+            except OSError as e:
+                print(f"check_image: {e}", file=sys.stderr)
+                return 2
+            for e in errs:
+                print(f"check_image: {path}: {e}")
+            bad += bool(errs)
+        if not bad:
+            print(f"check_image: no non-core app embedded in {len(argv) - 2} prod image(s)")
+        return 1 if bad else 0
     prod = len(argv) > 1 and argv[1] == "--prod"
     if prod:
         argv = argv[:1] + argv[2:]
