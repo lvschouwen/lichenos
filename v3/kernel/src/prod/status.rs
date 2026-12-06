@@ -31,10 +31,8 @@ struct State {
     phase: Phase,
     boot: Boot,
     /// mtime at the stage's jump (BootInfo, #663); 0 without a stage (load-ram, an invalid BootInfo).
-    #[cfg(not(feature = "gfx-bench"))]
     jump_mtime: u64,
     /// The boot epoch (start mtime, rate) `timebase::switch` replaced, for the same line (#663).
-    #[cfg(not(feature = "gfx-bench"))]
     epoch0: (u64, u64),
     cpu_mhz: Option<u32>,
     psram_bytes: Option<u32>,
@@ -49,9 +47,7 @@ struct State {
 static STATE: Global<State> = Global::new(State {
     phase: Phase::Wait,
     boot: Boot::LoadRam,
-    #[cfg(not(feature = "gfx-bench"))]
     jump_mtime: 0,
-    #[cfg(not(feature = "gfx-bench"))]
     epoch0: (0, 0),
     cpu_mhz: None,
     psram_bytes: None,
@@ -87,7 +83,6 @@ pub fn note_boot(info: &Option<Result<boot_core::bootinfo::BootInfo, boot_core::
         Some(Err(_)) => Boot::Invalid,
         Some(Ok(i)) => Boot::Stage { slot: i.slot, safe: i.flags & FLAG_SAFE != 0, trial: i.flags & FLAG_TRIAL != 0 },
     };
-    #[cfg(not(feature = "gfx-bench"))]
     {
         state().jump_mtime = match info {
             Some(Ok(i)) => i.mtime,
@@ -97,13 +92,11 @@ pub fn note_boot(info: &Option<Result<boot_core::bootinfo::BootInfo, boot_core::
 }
 
 /// The boot clock's epoch, kept for `boot_stamp` (#663).
-#[cfg(not(feature = "gfx-bench"))]
 pub(super) fn note_epoch(e: &lichen_kcore::timebase::Epoch) {
     state().epoch0 = (e.mtime0, e.hz);
 }
 
 /// (mtime at the stage's jump, the boot epoch's start mtime, its rate); None when the stage did not start the kernel.
-#[cfg(not(feature = "gfx-bench"))]
 pub(super) fn boot_stamp() -> Option<(u64, u64, u64)> {
     let s = state();
     Some((s.jump_mtime, s.epoch0.0, s.epoch0.1)).filter(|t| t.0 != 0)

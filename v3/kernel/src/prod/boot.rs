@@ -80,7 +80,6 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     };
     super::status::init(cpu_mhz, psram, n);
     kprintln!("kernel ready: {n} apps on core 1, core 0 serves");
-    #[cfg(not(feature = "gfx-bench"))]
     ready_perf();
     crate::health::ready();
     platform::flush();
@@ -138,7 +137,6 @@ fn clock() -> Option<u32> {
         sw.new.gen,
         sw.sys_ticks / 16
     );
-    #[cfg(not(feature = "gfx-bench"))]
     super::status::note_epoch(&sw.old);
     mhz
 }
@@ -146,10 +144,6 @@ fn clock() -> Option<u32> {
 /// #663: boot to kernel-ready, from the stage's jump (the BootInfo's mtime) to here. The jump to the first epoch is
 /// counted at the boot clock's rate, the rest by the kernel clock (mtime changes rate at the 360 MHz switch). The
 /// time before the jump (ROM, stage) is not in it: mtime's origin there is not known to be the reset.
-///
-/// Not in the gfx-bench images: their load window (153600 bytes) has 16 bytes to spare, and they measure graphics, not
-/// boot; the plain prod image and every other bench image carry it.
-#[cfg(not(feature = "gfx-bench"))]
 fn ready_perf() {
     // Load-ram has no stage, so no number (and no note line: the image is small, #663).
     if let Some((jump, mtime0, hz)) = super::status::boot_stamp() {
