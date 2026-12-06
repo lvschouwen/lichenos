@@ -3,6 +3,7 @@
 //! partly stale frame and nothing reports it. `FrameMut` is a `Frame` that, on `commit` or drop, writes back
 //! exactly the rows drawn into, rounded out to whole cache lines. The kernel hands out the framebuffer only as one.
 use crate::frame::Frame;
+use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::{
     geometry::{OriginDimensions, Size},
     pixelcolor::Rgb565,
@@ -117,6 +118,13 @@ impl<W: WriteBack> DrawTarget for FrameMut<'_, W> {
     }
     fn fill_solid(&mut self, area: &Rectangle, color: Rgb565) -> Result<(), Self::Error> {
         self.frame.fill_solid(area, color)
+    }
+}
+
+/// Text blits straight into the frame; the guard still writes back the rows it touched.
+impl<W: WriteBack> crate::text::Target for FrameMut<'_, W> {
+    fn draw_text(&mut self, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Rgb565) {
+        self.frame.draw_text(pos, s, font, scale, fg, bg);
     }
 }
 

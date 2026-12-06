@@ -6,15 +6,13 @@
 //! (`render_field`), each pixel of a cell written once (the text is padded to the cell, never cleared first), so a
 //! cell scanned out mid-update shows old and new text for one frame, never a blank.
 use crate::frame::{HEIGHT, WIDTH};
+use crate::text::{draw_text, Target};
 use core::fmt::Write;
 use embedded_graphics::{
-    geometry::OriginDimensions,
-    mono_font::{ascii::FONT_10X20, MonoTextStyleBuilder},
+    mono_font::ascii::FONT_10X20,
     pixelcolor::Rgb565,
     prelude::*,
     primitives::{PrimitiveStyle, Rectangle},
-    text::{Baseline, Text},
-    Pixel,
 };
 
 // The brand palette (firmware theme.h: THEME_BG #101820, THEME_TEXT, THEME_DIM, THEME_AMBER, THEME_TEAL) in RGB565.
@@ -315,35 +313,6 @@ impl Refresh {
     }
 }
 
-/// Draws through a DrawTarget at an integer pixel scale (the built-in fonts have one size).
-struct Scaled<'a, D> {
-    fb: &'a mut D,
-    scale: u32,
-}
-
-impl<D> OriginDimensions for Scaled<'_, D> {
-    fn size(&self) -> Size {
-        Size::new(WIDTH / self.scale, HEIGHT / self.scale)
-    }
-}
-
-impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Scaled<'_, D> {
-    type Color = Rgb565;
-    type Error = core::convert::Infallible;
-    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
-        let s = self.scale as i32;
-        for Pixel(p, c) in pixels {
-            let _ =
-                self.fb.fill_solid(&Rectangle::new(Point::new(p.x * s, p.y * s), Size::new(self.scale, self.scale)), c);
-        }
-        Ok(())
-    }
-}
-
-/// Every drawing function takes any RGB565 target: a bare `Frame` at boot, the kernel's `FrameMut` at runtime.
-pub trait Target: DrawTarget<Color = Rgb565> {}
-impl<D: DrawTarget<Color = Rgb565>> Target for D {}
-
 fn fill(fb: &mut impl Target, r: Rectangle, c: Rgb565) {
     let _ = r.into_styled(PrimitiveStyle::with_fill(c)).draw(fb);
 }
@@ -351,8 +320,5 @@ fn fill(fb: &mut impl Target, r: Rectangle, c: Rgb565) {
 /// Text at pixel `(x, y)` (top-left), `scale` times the 10x20 font, on `bg`. `x` and `y` are multiples of `scale`
 /// for an exact position (they are divided by it).
 pub(crate) fn text(fb: &mut impl Target, s: &str, x: i32, y: i32, scale: u32, fg: Rgb565, bg: Rgb565) {
-    let st = MonoTextStyleBuilder::new().font(&FONT_10X20).text_color(fg).background_color(bg).build();
-    let mut t = Scaled { fb, scale };
-    let at = Point::new(x / scale as i32, y / scale as i32);
-    let _ = Text::with_baseline(s, at, st, Baseline::Top).draw(&mut t);
+    draw_text(fb, Point::new(x, y), s, &FONT_10X20, scale, fg, bg);
 }

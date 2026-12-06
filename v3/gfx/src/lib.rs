@@ -11,6 +11,7 @@ mod commit;
 mod frame;
 mod patterns;
 mod status;
+mod text;
 
 pub use bench::{bench_fill, bench_status, fill_rect, frame_crc, Crc32, Fill, BAND_PX, BENCH_CRC};
 pub use commit::{span, FrameMut, WriteBack, LINE};
@@ -20,3 +21,4 @@ pub use status::{
     field_rect, fields, render_field, render_screen, Boot, Crash, Field, Refresh, Status, FIELDS, FIELD_MAX, PERIOD_MS,
     ROWS,
 };
+pub use text::{draw_text, Target};

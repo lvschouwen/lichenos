@@ -39,6 +39,21 @@ impl<'a> Frame<'a> {
         self.dirty.take()
     }
 
+    /// Row stride in pixels and pixels in the buffer, for the text blitter's bounds check.
+    pub(crate) fn raw_geometry(&self) -> (usize, usize) {
+        (self.stride, self.pix.len())
+    }
+
+    /// The pixels, for the text blitter (which has checked its bounds and then calls `mark_rows`).
+    pub(crate) fn raw_pixels(&mut self) -> &mut [u16] {
+        self.pix
+    }
+
+    /// Book physical rows `[a, b)` as written.
+    pub(crate) fn mark_rows(&mut self, a: u32, b: u32) {
+        self.dirty = Some(self.dirty.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
+    }
+
     /// Bytes per row.
     pub fn stride_bytes(&self) -> usize {
         self.stride * 2
