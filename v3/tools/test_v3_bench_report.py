@@ -217,6 +217,9 @@ PROD0 = os.path.join(HERE, "fixtures", "prod-0apps.log")
 
 
 class ProdIdleTests(unittest.TestCase):
+    """The fixture prod-0apps.log is SYNTHETIC (the 9-app capture with the apps removed); the combined flash replaces
+    it with a real capture."""
+
     def text(self):
         with open(PROD0, encoding="utf-8") as f:
             return f.read()
@@ -231,6 +234,16 @@ class ProdIdleTests(unittest.TestCase):
         self.assertIn("kernel ready with 9 apps (want 0)", self.problems(load_prod()))
         self.assertIn("app output from rogue, worker0, worker1, worker2, worker3, worker4, worker5, worker6, worker7 "
                       "(prod embeds no test app)", self.problems(load_prod()))
+
+    def test_a_degraded_boot_is_not_a_prod_run(self):
+        t = self.text().replace("kernel: 0 apps in PSRAM", "apps: none (SAFE)\nkernel: 0 apps in PSRAM")
+        self.assertIn("degraded boot: apps: none (SAFE)", self.problems(t))
+        t = self.text().replace("healthy for 10 s: no confirm", "healthy for 10 s: confirm ok (degraded: SAFE)")
+        self.assertTrue(any(p.startswith("degraded confirm") for p in self.problems(t)))
+
+    def test_a_log_cut_short_before_the_health_window_fails(self):
+        t = "\n".join(l for l in self.text().split("\n") if "healthy for" not in l)
+        self.assertTrue(any("healthy for N s" in p for p in self.problems(t)))
 
     def test_the_test_app_verdict_still_wants_nine(self):
         self.assertIn("kernel ready with 0 apps (want 9)", rep.verdict_prod(rep.parse_prod(self.text())))

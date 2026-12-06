@@ -46,6 +46,8 @@ APP_LINE = re.compile(r"^\[c1 (\S+)\] ")
 REAPED = re.compile(r"^kernel: app (\S+) reaped(?:, PSRAM in use (\d+) KB in (\d+) blocks)?")
 LOADED = re.compile(r"^kernel: (\d+) apps in PSRAM, (\d+) KB in (\d+) blocks$")
 FATAL = re.compile(r"KERNEL (STOP|FAULT|PANIC)|NESTED FAULT|^core1: exit|^kernel: core 1 stopped|^kernel: app .* refused")
+HEALTHY = re.compile(r"^kernel: healthy for (\d+) s")
+DEGRADED_BOOT = re.compile(r"^apps: none \(")
 PROD_MIN_AFTER = 2
 PROD_MIN_APPS = 9
 PROD_APPS = 0  # core apps in the flash image (#711): none until home, settings, status and the updater exist
@@ -114,6 +116,8 @@ class ProdReport:
     reap_mem: list = field(default_factory=list)  # (app, KB, blocks) the reap line reports in use after it, or None
     loaded: "tuple | None" = None  # (apps, KB, blocks) at boot
     fatal: list = field(default_factory=list)
+    degraded: list = field(default_factory=list)  # `apps: none (<reason>)` lines: the degraded-boot gate fired (#682)
+    healthy: list = field(default_factory=list)  # `kernel: healthy for N s ...` lines
 
 
 def parse_prod(text: str) -> ProdReport:
@@ -134,6 +138,10 @@ def parse_prod(text: str) -> ProdReport:
             r.reap_mem.append((m.group(1), mem))
         elif m := LOADED.match(line):
             r.loaded = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if DEGRADED_BOOT.match(line):
+            r.degraded.append(line)
+        if HEALTHY.match(line):
+            r.healthy.append(line)
         if FATAL.search(line):
             r.fatal.append(line)
     return r
@@ -150,6 +158,11 @@ def verdict_prod_idle(r: ProdReport) -> list:
     elif r.ready != PROD_APPS:
         problems.append(f"kernel ready with {r.ready} apps (want {PROD_APPS})")
     problems.extend(f"stop line: {f}" for f in r.fatal)
+    # A degraded boot also prints zero apps: only a boot that reached its health window undegraded is a prod boot.
+    problems.extend(f"degraded boot: {d}" for d in r.degraded)
+    if not r.healthy:
+        problems.append("no 'kernel: healthy for N s' line (log cut short before the health window)")
+    problems.extend(f"degraded confirm: {h}" for h in r.healthy if "(degraded" in h)
     problems.extend(f"app {app} ended: {how}" for app, how, _ in r.ends)
     apps = sorted({a for a, _ in r.lines})
     if apps:

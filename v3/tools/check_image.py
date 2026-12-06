@@ -13,8 +13,7 @@ keep the slots for their fixed-slot rows and are not given the flag: without it 
 _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
 
 --core-apps-only (#711): the flash holds the OS and the core apps only. Each given prod kernel ELF is scanned for embedded
-app images (the "LAPP" header word, ABI version 1, an entry inside a PSRAM place or an L2MEM slot, an end past the
-entry); one whose sha256 is not in CORE_APPS is a finding. CORE_APPS is empty until home, settings, status and the
+app images (the "LAPP" header word of any ABI version, an entry 20 bytes past the text base, an end past the entry); one whose sha256 is not in CORE_APPS is a finding. CORE_APPS is empty until home, settings, status and the
 updater exist; the bench images (check, health-bench, gfx-bench) keep their test apps and are not given the flag.
 
 ELF: every PT_LOAD with file content lies in the load window [LOAD_BASE, LOAD_LIMIT); every PT_LOAD without file
@@ -81,23 +80,22 @@ def check_elf_bytes(d: bytes) -> list[str]:
 
 # Core apps allowed in a prod image (#711): sha256 hex of the whole app image -> name. Empty for now.
 CORE_APPS: dict[str, str] = {}
-APP_MAGIC = struct.pack("<II", 0x5050414C, 1)  # abi IMAGE_MAGIC, ABI_VERSION
-APP_HEADER = 20
-# Where an app links: the PSRAM places and the L2MEM slots (build.sh PTEXT0.., TEXT0).
-APP_TEXT = ((0x48000000, 0x48000000 + 16 * 0x20000), (0x4FF60000, 0x4FF70000))
+APP_MAGIC = struct.pack("<I", 0x5050414C)  # abi IMAGE_MAGIC, "LAPP"
+APP_HEADER = 20  # magic, ABI version, entry, heap start, image end
+APP_MAX = 1 << 20  # no app image is larger than this (a link place is 64 KB); bounds a stray magic word
 
 
 def embedded_apps(d: bytes) -> list[tuple[int, int, str]]:
-    """(file offset, length, sha256) of every app image embedded in the bytes: header word, version, then an entry
-    that is the text base + the 20-byte header inside an app text window, and an image end past it."""
+    """(file offset, length, sha256) of every app image embedded in the bytes. Any ABI version and any link address:
+    the header is the magic word, then entry = text base + 20 and an image end past the entry, so a new ABI version or
+    a new link place cannot slip through. Image length = end - text base."""
     out, i = [], d.find(APP_MAGIC)
     while i >= 0:
         if i + APP_HEADER <= len(d):
             entry, _heap, end = struct.unpack_from("<III", d, i + 8)
-            base = entry - APP_HEADER
-            if any(lo <= base < hi for lo, hi in APP_TEXT) and end > entry and end - base <= len(d) - i:
-                blob = d[i:i + end - base]
-                out.append((i, len(blob), hashlib.sha256(blob).hexdigest()))
+            n = end - (entry - APP_HEADER)
+            if entry >= APP_HEADER and end > entry and n <= min(APP_MAX, len(d) - i):
+                out.append((i, n, hashlib.sha256(d[i:i + n]).hexdigest()))
         i = d.find(APP_MAGIC, i + 1)
     return out
 

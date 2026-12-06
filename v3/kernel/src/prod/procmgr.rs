@@ -112,8 +112,10 @@ pub fn core1_run() -> ! {
     }
     smp::uninhibit_mcycle();
     let ctx = {
-        // SAFETY: core 0 handed this table over with OP_PROCS and never touches it again; the only reference on this
-        // hart. The borrow ends before task_run, whose traps take their own.
+        // SAFETY: core 0 handed this table over with OP_PROCS; from then on it only talks to core 1 through the mailbox
+        // and control queues (an OP_START is installed by core 1's `loader::control`), never through the table. This is
+        // the only reference on this hart, and it ends before task_run, whose traps take their own (also across the
+        // `wait_ready` idle loop below, whose `ProdSup::poll` calls work on this same `k`).
         let k = unsafe { sched::this() };
         // mscratch = 0 before the vector: MIE is clear here, so nothing traps in between.
         csr::clear_mscratch();

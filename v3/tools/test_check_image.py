@@ -102,11 +102,20 @@ class CoreAppsTests(unittest.TestCase):
             ci.CORE_APPS.clear()
             ci.CORE_APPS.update(old)
 
-    def test_the_magic_word_alone_is_not_an_app(self):
-        # version 2, an entry outside every app window, a truncated header: none is an image
-        self.assertEqual(ci.check_core_apps_bytes(app_image(version=2)), [])
-        self.assertEqual(ci.check_core_apps_bytes(app_image(base=0x4FF10000)), [])
+    def test_any_abi_version_and_any_link_place_is_found(self):
+        self.assertEqual(len(ci.check_core_apps_bytes(app_image(version=2))), 1)
+        self.assertEqual(len(ci.check_core_apps_bytes(app_image(version=0xFFFF))), 1)
+        self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x4FF10000))), 1)
+        self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x48400000))), 1)
+
+    def test_a_stray_magic_word_is_not_an_app(self):
+        # a truncated header, an end before the entry, an image larger than any link place
         self.assertEqual(ci.check_core_apps_bytes(app_image()[:12]), [])
+        bad = bytearray(app_image())
+        struct.pack_into("<I", bad, 16, 0x48000000)
+        self.assertEqual(ci.check_core_apps_bytes(bytes(bad)), [])
+        struct.pack_into("<I", bad, 16, 0x48000000 + 20 + (2 << 20))
+        self.assertEqual(ci.check_core_apps_bytes(bytes(bad) + bytes(3 << 20)), [])
 
     def test_the_allow_list_is_empty_for_now(self):
         self.assertEqual(ci.CORE_APPS, {})
