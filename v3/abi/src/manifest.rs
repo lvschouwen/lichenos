@@ -48,7 +48,10 @@ pub mod cap {
     pub const SPAWN: u32 = 1 << 5;
     /// Network sockets through the C6 (a later service).
     pub const NET: u32 = 1 << 6;
-    pub const ALL: u32 = (1 << 7) - 1;
+    /// system SETTING_GET of a secret key (`svc::system::key_class`): Wi-Fi credentials, tokens. Outside `SD_CEILING`,
+    /// so only a system app from flash can hold it.
+    pub const SETTINGS_READ_SECRET: u32 = 1 << 7;
+    pub const ALL: u32 = (1 << 8) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, radio transmit or raw
     /// devices (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET;
@@ -97,6 +100,56 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
     }
 }
 
+/// The capability a system SETTING_GET of `key` needs (0 for a public key). `op_needs` cannot see the key, so the
+/// system server MUST call this for every SETTING_GET, after decoding the key, and refuse EPERM when the caller's
+/// effective caps lack it. Fail closed: `key_class` calls every key outside the public namespaces secret.
+pub const fn setting_get_needs(key: &str) -> u32 {
+    match svc::system::key_class(key) {
+        svc::system::KeyClass::Public => 0,
+        svc::system::KeyClass::Secret => cap::SETTINGS_READ_SECRET,
+    }
+}
+
+/// The resource quotas of a process (the manifest's four numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub heap_max: u32,
+    pub shm_max: u32,
+    pub handles: u16,
+    pub cpu_permille: u16,
+}
+
+impl Limits {
+    /// Fieldwise minimum.
+    pub const fn min(self, o: Limits) -> Limits {
+        Limits {
+            heap_max: if self.heap_max < o.heap_max { self.heap_max } else { o.heap_max },
+            shm_max: if self.shm_max < o.shm_max { self.shm_max } else { o.shm_max },
+            handles: if self.handles < o.handles { self.handles } else { o.handles },
+            cpu_permille: if self.cpu_permille < o.cpu_permille { self.cpu_permille } else { o.cpu_permille },
+        }
+    }
+}
+
+/// The most an app loaded from SD may hold, whatever its manifest asks for. Conservative defaults, owner-adjustable.
+pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20, shm_max: 256 << 10, handles: 16, cpu_permille: 500 };
+
+/// The quotas an app gets: what it asks for, cut to its origin's ceiling (System has none beyond the manifest's
+/// own validation).
+pub const fn effective_limits(m: &Manifest, origin: Origin) -> Limits {
+    let asked = m.limits();
+    match origin {
+        Origin::System => asked,
+        Origin::Sd => asked.min(SD_LIMITS),
+    }
+}
+
+/// The quotas a spawned child gets: its own effective limits, cut to its parent's, so a tree started by an SD app
+/// never exceeds the root or `SD_LIMITS` in any field (the quota twin of `spawn_caps`).
+pub const fn spawn_limits(parent: Limits, child_asked: &Manifest, child_origin: Origin) -> Limits {
+    effective_limits(child_asked, child_origin).min(parent)
+}
+
 /// Every defined service id as a `services` bit.
 const SERVICES_ALL: u32 = 1 << id::SYSTEM | 1 << id::PROC | 1 << id::FS | 1 << id::GFX | 1 << id::INPUT;
 
@@ -125,6 +178,14 @@ impl<'a> Manifest<'a> {
     /// Whether the manifest lets the app connect to service `service`.
     pub const fn may_connect(&self, service: u16) -> bool {
         service < 32 && self.services & 1 << service != 0
+    }
+    pub const fn limits(&self) -> Limits {
+        Limits {
+            heap_max: self.heap_max,
+            shm_max: self.shm_max,
+            handles: self.handles,
+            cpu_permille: self.cpu_permille,
+        }
     }
     fn valid(&self) -> bool {
         !self.name.is_empty() && (1..=HANDLES_MAX).contains(&self.handles) && (1..=1000).contains(&self.cpu_permille)
@@ -190,6 +251,8 @@ mod tests {
         version: "0.3.1",
     };
 
+    const SD_CEILING_HAS_NO_SECRET: u32 = cap::SD_CEILING & cap::SETTINGS_READ_SECRET;
+
     #[test]
     fn round_trip_and_layout() {
         let mut b = [0u8; MAX_LEN];
@@ -211,7 +274,7 @@ mod tests {
             Manifest { handles: HANDLES_MAX + 1, ..M },
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
-            Manifest { caps: 1 << 7, ..M },
+            Manifest { caps: 1 << 8, ..M },
             Manifest { services: 1 << 6, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
@@ -236,6 +299,10 @@ mod tests {
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::SETTING_SET), cap::SETTINGS_WRITE);
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::SETTING_GET), 0);
         assert_eq!(op_needs(id::FS, svc::fs::op::WRITE), 0);
+        assert_eq!(setting_get_needs("display.brightness"), 0);
+        assert_eq!(setting_get_needs("net.wifi.psk"), cap::SETTINGS_READ_SECRET);
+        assert_eq!(setting_get_needs(""), cap::SETTINGS_READ_SECRET, "unknown is secret");
+        assert_eq!(SD_CEILING_HAS_NO_SECRET, 0);
         assert!(M.may_connect(id::FS) && !M.may_connect(id::SYSTEM) && !M.may_connect(40));
     }
 
@@ -252,6 +319,26 @@ mod tests {
                 assert_eq!(spawn_caps(parent, child_asked, Origin::System) & privileged, 0);
             }
         }
+    }
+
+    /// An SD app, or any descendant of one, never satisfies a secret settings read.
+    #[test]
+    fn sd_never_reads_secrets() {
+        let secret = cap::SETTINGS_READ_SECRET;
+        assert_eq!(effective_caps(cap::ALL, Origin::Sd) & secret, 0);
+        assert_eq!(spawn_caps(cap::ALL, cap::ALL, Origin::Sd) & secret, 0);
+        assert_eq!(spawn_caps(effective_caps(cap::ALL, Origin::Sd), cap::ALL, Origin::System) & secret, 0);
+        assert_ne!(effective_caps(cap::ALL, Origin::System) & secret, 0);
+    }
+
+    #[test]
+    fn limits_ceiling_and_clamp() {
+        let big = Manifest { heap_max: u32::MAX, shm_max: u32::MAX, handles: 32, cpu_permille: 1000, ..M };
+        assert_eq!(effective_limits(&big, Origin::Sd), SD_LIMITS);
+        assert_eq!(effective_limits(&big, Origin::System), big.limits());
+        assert_eq!(effective_limits(&M, Origin::Sd).handles, 16);
+        let parent = Limits { heap_max: 4096, shm_max: 0, handles: 2, cpu_permille: 10 };
+        assert_eq!(spawn_limits(parent, &big, Origin::System), parent);
     }
 
     #[test]
@@ -295,6 +382,29 @@ mod tests {
                 prop_assert_eq!(got & !cap::SD_CEILING, 0);
                 prop_assert_eq!(got & (cap::UPDATE | cap::POWER | cap::SETTINGS_WRITE), 0);
                 (origin, held) = (child, got);
+            }
+        }
+
+        /// Any chain of spawns from an SD root: no descendant exceeds the root or SD_LIMITS in any field.
+        #[test]
+        fn sd_trees_never_exceed_the_root_limits(
+            root in (any::<u32>(), any::<u32>(), 1..=HANDLES_MAX, 1..=1000u16),
+            chain in prop::collection::vec((any::<u32>(), any::<u32>(), 1..=HANDLES_MAX, 1..=1000u16, any::<bool>()), 1..6)) {
+            let mk = |t: (u32, u32, u16, u16)| Manifest { heap_max: t.0, shm_max: t.1, handles: t.2, cpu_permille: t.3, ..M };
+            let root = effective_limits(&mk(root), Origin::Sd);
+            let mut held = root;
+            for (h, s, n, c, sys) in chain {
+                let origin = if sys { Origin::System } else { Origin::Sd };
+                let got = spawn_limits(held, &mk((h, s, n, c)), origin);
+                for (v, r, cap) in [
+                    (got.heap_max, root.heap_max, SD_LIMITS.heap_max),
+                    (got.shm_max, root.shm_max, SD_LIMITS.shm_max),
+                    (got.handles as u32, root.handles as u32, SD_LIMITS.handles as u32),
+                    (got.cpu_permille as u32, root.cpu_permille as u32, SD_LIMITS.cpu_permille as u32),
+                ] {
+                    prop_assert!(v <= r && v <= cap);
+                }
+                held = got;
             }
         }
 

@@ -15,6 +15,38 @@ pub const VALUE_MAX: usize = 160;
 /// A build id or firmware version label (`fw-<sha>`).
 pub const LABEL_MAX: usize = 40;
 
+/// Whether a settings key may be read by any app or only by one holding `cap::SETTINGS_READ_SECRET`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyClass {
+    Public,
+    Secret,
+}
+
+/// The first dotted segments whose keys are public (display, sound and similar preferences; radio settings, which are
+/// read-only anyway). Everything else, including Wi-Fi credentials and tokens, is secret: a new key is secret until
+/// someone lists its namespace here.
+pub const PUBLIC_NAMESPACES: [&str; 6] = ["display", "audio", "ui", "input", "time", "radio"];
+
+pub const fn key_class(key: &str) -> KeyClass {
+    let k = key.as_bytes();
+    let mut i = 0;
+    while i < PUBLIC_NAMESPACES.len() {
+        let ns = PUBLIC_NAMESPACES[i].as_bytes();
+        // the namespace, then a dot and at least one more byte: "display" alone or "displayx.y" is not public
+        if k.len() > ns.len() + 1 && k[ns.len()] == b'.' {
+            let mut j = 0;
+            while j < ns.len() && k[j] == ns[j] {
+                j += 1;
+            }
+            if j == ns.len() {
+                return KeyClass::Public;
+            }
+        }
+        i += 1;
+    }
+    KeyClass::Secret
+}
+
 pub mod op {
     pub const LOG: u16 = 1;
     pub const SYSINFO: u16 = 2;
@@ -409,5 +441,25 @@ mod tests {
         assert_eq!(encode(&Request::SettingGet { key }, 1, &mut buf), Err(WireError::TooLong));
         let value = [0u8; VALUE_MAX + 1];
         assert_eq!(encode(&Request::SettingSet { key: "k", value: &value }, 1, &mut buf), Err(WireError::TooLong));
+    }
+
+    #[test]
+    fn key_classes_fail_closed() {
+        for k in ["display.brightness", "radio.freq", "ui.theme"] {
+            assert_eq!(key_class(k), KeyClass::Public, "{k}");
+        }
+        for k in [
+            "net.wifi.psk",
+            "token",
+            "display",
+            "display.",
+            "displayx.y",
+            "Display.x",
+            "",
+            "x.display.y",
+            "meshcore.key",
+        ] {
+            assert_eq!(key_class(k), KeyClass::Secret, "{k}");
+        }
     }
 }
