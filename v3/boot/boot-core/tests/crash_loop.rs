@@ -141,6 +141,9 @@ struct Boot {
     flags: u8,
     count: u32,
     info: BootInfo,
+    /// The stage's RWDT decision: counted (+1), and whether it started a new run.
+    rwdt: bool,
+    fresh: bool,
 }
 
 /// One stage pass: what it boots, the BootInfo it hands over, and the registers it leaves. The composition is
@@ -178,7 +181,7 @@ fn stage(b: &mut Badge) -> Boot {
         reset_reason: [b.reset_reason, b.reset_reason],
         ..BootInfo::default()
     };
-    Boot { slot: c.slot, flags: f.flags, count: f.plan.count, info }
+    Boot { slot: c.slot, flags: f.flags, count: f.plan.count, info, rwdt: f.plan.crashes.rwdt, fresh: f.clear_crash }
 }
 
 /// The kernel's `bootstate::on_boot` (v3 layout only): the trial bit for a TRIAL of the record the stage read (the
@@ -214,6 +217,15 @@ fn kernel(b: &mut Badge, boot: Boot, image: Image) -> bool {
     }
     // ready(): the stage counted an RWDT reset already (#696); the kernel only reports it
     let last = kc::Record::decode(b.crash);
+    if facts.counts_rwdt_reset() {
+        // review-696 L2: the kernel's line names the stage's decision, read from the record alone
+        let want = match (boot.fresh, boot.rwdt) {
+            (true, _) => kc::RwdtCase::NewRun,
+            (false, true) => kc::RwdtCase::Counted,
+            (false, false) => kc::RwdtCase::Tail,
+        };
+        assert_eq!(kc::rwdt_case(last), want, "{boot:?}");
+    }
     // prod's degraded-boot gate (#682 K1): a SAFE boot starts no apps (PMA and PSRAM are fine in the model)
     let handoff = gate::Handoff::Stage { safe: boot.flags & FLAG_SAFE != 0, trial: facts.trial, reset_reason: 0 };
     let found = gate::Facts { boot: handoff, pma: [true; 2], psram_bytes: Some(PSRAM_BYTES) };

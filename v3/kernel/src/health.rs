@@ -170,8 +170,13 @@ pub fn ready() {
         kprintln!("kernel: crash store: this-boot mark not cleared (write failed): this boot's crash will not count");
     }
     if armed && facts().counts_rwdt_reset() {
-        // #696: the stage counted it in the store (the record above) unless the boot before recorded its crash
-        kprintln!("kernel: this boot follows an RWDT reset (reason {}): the stage counts it, unless that boot recorded a crash", facts().reset_reason);
+        // #696: the stage decided (review-696 L2: say which case)
+        let how = match kc::rwdt_case(last) {
+            kc::RwdtCase::Counted => "counted by the stage as a hang, +1",
+            kc::RwdtCase::Tail => "the tail of the crash recorded before it, +0",
+            kc::RwdtCase::NewRun => "not counted, a new run",
+        };
+        kprintln!("kernel: this boot follows an RWDT reset (reason {}): {how}", facts().reset_reason);
     }
     if armed {
         hw::rwdt::set_timeout(kc::RWDT_MS);
@@ -400,6 +405,15 @@ struct Line<'a>(&'a Record, Option<usize>);
 impl core::fmt::Display for Line<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let r = self.0;
+        if r.by_stage() {
+            // review-696 L1: the stage's record keeps an older epc word; no core, cause or epc of this hang exist
+            return write!(
+                f,
+                "hang (an RWDT reset, recorded by the stage), crash {} in a row (budget {})",
+                r.count,
+                kc::RESET_BUDGET
+            );
+        }
         let kind = match r.kind {
             Kind::Stop => "stop",
             Kind::Panic => "panic",

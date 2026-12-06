@@ -64,7 +64,9 @@ pub fn stored_count(w: [u32; 2]) -> u32 {
     (w[0] >> 20) & 0xF
 }
 
-/// kcore crash.rs `check`: over word 0's high bits and word 1 without its this-boot mark.
+/// kcore crash.rs `check`: over word 0's high bits and word 1 without its this-boot mark. No code reads the format
+/// before #696 (one dev badge, no migrations): the #695/#696 deploy writes the stage and both kernel slots (kernel_a
+/// and kernel_b) with the new kernel.
 fn check(w0: u32, w1: u32) -> u32 {
     let w1 = w1 & !1;
     let x = w0 & !0xF ^ w1 ^ (w1 >> 16) ^ 0x5A5A;

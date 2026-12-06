@@ -218,6 +218,35 @@ pub fn may_reset(count: u8) -> bool {
 /// `crashloop::store_next`).
 pub const CODE_RWDT: u32 = 7;
 
+impl Record {
+    /// The stage's record of an RWDT reset (`CODE_RWDT`): it keeps the previous record's epc word (one-word write), so
+    /// its core and epc say nothing about this hang (review-696 L1). The kernel's own hang records use code 6.
+    pub fn by_stage(&self) -> bool {
+        self.kind == Kind::Hang && self.code == CODE_RWDT as u8
+    }
+}
+
+/// What the stage made of the RWDT reset before this boot, from the record it left (review-696 L2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RwdtCase {
+    /// No record left: the stage started a new run (it cleared the store).
+    NewRun,
+    /// The stage's hang record: the boot before recorded nothing, the reset counted one.
+    Counted,
+    /// A kernel record: the boot before recorded its crash (its mark), the reset was that crash's tail, +0.
+    Tail,
+}
+
+/// The case for the record found at `ready`. A mark is only ever set by a kernel record (never `by_stage`), and a
+/// counted reset always leaves the stage's record, so the record alone tells them apart.
+pub fn rwdt_case(last: Option<Record>) -> RwdtCase {
+    match last {
+        None => RwdtCase::NewRun,
+        Some(r) if r.by_stage() => RwdtCase::Counted,
+        Some(_) => RwdtCase::Tail,
+    }
+}
+
 /// ROM reset reasons (esp_rom esp32p4 rom/rtc.h) that are the RWDT's: HP_SYS_LP_WDT_RESET (stage 0 RESET_SYSTEM, the
 /// kernel's setting), HP_CORE_LP_WDT_RESET and CHIP_LP_WDT_RESET.
 pub const RWDT_RESETS: [u32; 3] = [9, 13, 16];
@@ -533,6 +562,20 @@ mod tests {
             prev = Some(r);
         }
         assert_eq!(counts, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_rwdt_case_is_read_from_the_record() {
+        // review-696 L1/L2: the stage's hang record (code 7) against the kernel's records (its hang is code 6)
+        let stage = Record { core: 0, code: CODE_RWDT as u8, ..rec(Kind::Hang, 3) };
+        assert!(stage.by_stage());
+        assert_eq!(rwdt_case(Some(stage)), RwdtCase::Counted);
+        for (kind, code) in [(Kind::Hang, 6u8), (Kind::Panic, 2), (Kind::Stop, 3), (Kind::Stop, 7)] {
+            let r = Record { code, ..rec(kind, 3) };
+            assert!(!r.by_stage(), "{kind:?} {code}");
+            assert_eq!(rwdt_case(Some(r)), RwdtCase::Tail);
+        }
+        assert_eq!(rwdt_case(None), RwdtCase::NewRun);
     }
 
     fn beats_at(t: u64) -> [u32; 2] {

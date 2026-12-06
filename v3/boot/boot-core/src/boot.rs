@@ -206,7 +206,16 @@ fn print_crash<C: Console>(con: &mut C, cfg: &BootConfig, p: &crashloop::Plan) {
     con.dec(cfg.reset_reason);
     con.puts(" -> ");
     con.dec(p.count);
-    con.line(if p.crashes.fresh { " (new run: the store is cleared)" } else { "" });
+    // #696: which RWDT case this was (review-696 L2): counted as a hang here, or the recorded crash's own tail
+    con.line(if p.crashes.fresh {
+        " (new run: the store is cleared)"
+    } else if p.crashes.rwdt {
+        " (RWDT reset: a hang, +1)"
+    } else if crashloop::RWDT_RESETS.contains(&cfg.reset_reason) {
+        " (RWDT reset: the recorded crash's tail, +0)"
+    } else {
+        ""
+    });
 }
 
 /// The flash capacity a JEDEC id names (2^capacity code bytes), None for an unreadable or implausible id: then the
@@ -557,11 +566,13 @@ mod tests {
         assert_eq!(c.crash_write.map(crashloop::stored_count), Some(3));
         assert_eq!(at(2, 3).0.unwrap().crash_write, None, "no RWDT reset, no mark: nothing to write");
         assert_eq!((c.info.slot, c.info.flags), (0, bootinfo::FLAG_SAFE | bootinfo::FLAG_CRASH));
-        assert!(t.contains("-> 3\n"), "{t}");
+        assert!(t.contains("-> 3 (RWDT reset: a hang, +1)\n"), "{t}");
         // the boot before recorded its crash (the mark): the RWDT reset is its tail, only the mark is cleared
         let marked = [crash_words(2)[0], 1];
-        let c = run_cfg(&mut v3(&a, &b, Some(r)), BootConfig { crash: marked, reset_reason: 9, ..CFG }).0.unwrap();
+        let (c, t) = run_cfg(&mut v3(&a, &b, Some(r)), BootConfig { crash: marked, reset_reason: 9, ..CFG });
+        let c = c.unwrap();
         assert_eq!((c.info.flags, c.crash_write), (0, Some(crash_words(2))));
+        assert!(t.contains("-> 2 (RWDT reset: the recorded crash's tail, +0)\n"), "{t}");
         let c = at(6, 3).0.unwrap();
         assert_eq!((c.info.slot, c.info.flags), (1, bootinfo::FLAG_FALLBACK | bootinfo::FLAG_CRASH));
         assert_eq!((c.info.skipped_slot, c.info.skip_reason), (0, Reason::CrashLoop as u8));
