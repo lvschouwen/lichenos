@@ -61,12 +61,12 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 ## Live (2026-12-06 ~18:05, before /clear)
 - Start with `orchestration/tools/recover.sh`, then `ListAgents`. Live records: `~/.local/state/lichen-orch/`.
 - v3 = **cc7f1b2d** (merged today: #699 5f5899d5 closed; #695 45f1b88d and #703 cc7f1b2d open until the bench). The badge runs 704c66df (#616 layout, deploy-701 manifest); nothing flashed today.
-- **No badge flash, deploy, OTA or load-ram until C1 works** (owner, #642). Then ONE combined P4 + C6 session, in order:
+- **No badge flash, deploy or OTA until C1 works (load-ram allowed for C0/C1 dev)** (owner, #642). Then ONE combined P4 + C6 session, in order:
   1. The P4 deploy: the stage plus BOTH kernel slots (rule on #696), with #695, #696, #703, #663, #623.
   2. C0: back up the C6 flash, then a restore drill.
   3. The reference slave onto the C6 through C0.
   4. The C1 link tests.
-  Bench checks per issue are on #695, #696, #703, #663 and #623. Ask the owner whether load-ram is allowed for C0/C1 development.
+  Bench checks per issue are on #695, #696, #703, #663 and #623. load-ram IS allowed for C0/C1 development (owner, #642).
 - **C6 design approved** (doc status updated). plan-c6 (Plan, Opus) returns the C0/C1 wave table, issue texts (new issues plus rewrites of #636/#638) and the bench script. Main posts them on #642 and waits for the owner's go.
 - **Storage policy** (#642, #711): flash holds only the OS and core apps (home, settings, status, updater); everything else comes from SD.
 - **Agents in flight:**
