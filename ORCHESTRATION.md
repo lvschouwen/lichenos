@@ -58,12 +58,20 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-06 ~18:00)
-- Start with `orchestration/tools/recover.sh`. v3 = **cc7f1b2d** (#699, #695, #703 merged). The badge still runs 704c66df; nothing flashed today.
-- **No badge flash until C1 works** (owner, #642): then ONE combined P4 + C6 session. In order: the P4 deploy (#695 + #696 stage plus both kernel slots, #703, #663, #623), the C0 C6 backup and restore drill, the reference slave onto the C6, the C1 link tests. Ask the owner before any load-ram.
-- C6 design approved. plan-c6 (Plan agent, Opus) drafts the C0/C1 wave table and issue texts; main posts them on #642 and waits for the owner's go.
-- Storage: flash holds only the OS and core apps (#642, #711).
-- Agents:
-  - impl-696 / rev-696: #696 rebased at d1e8eb78; rev-696 reviews the delta, then main merges.
-  - impl-623: fixes review-623 M1 + lows (wt-3).
-  - impl-663: rebases onto cc7f1b2d and drops the gfx-bench cfg (wt-2), then a review.
+## Live (2026-12-06 ~18:05, before /clear)
+- Start with `orchestration/tools/recover.sh`, then `ListAgents`. Live records: `~/.local/state/lichen-orch/`.
+- v3 = **cc7f1b2d** (merged today: #699 5f5899d5 closed; #695 45f1b88d and #703 cc7f1b2d open until the bench). The badge runs 704c66df (#616 layout, deploy-701 manifest); nothing flashed today.
+- **No badge flash, deploy, OTA or load-ram until C1 works** (owner, #642). Then ONE combined P4 + C6 session, in order:
+  1. The P4 deploy: the stage plus BOTH kernel slots (rule on #696), with #695, #696, #703, #663, #623.
+  2. C0: back up the C6 flash, then a restore drill.
+  3. The reference slave onto the C6 through C0.
+  4. The C1 link tests.
+  Bench checks per issue are on #695, #696, #703, #663 and #623. Ask the owner whether load-ram is allowed for C0/C1 development.
+- **C6 design approved** (doc status updated). plan-c6 (Plan, Opus) returns the C0/C1 wave table, issue texts (new issues plus rewrites of #636/#638) and the bench script. Main posts them on #642 and waits for the owner's go.
+- **Storage policy** (#642, #711): flash holds only the OS and core apps (home, settings, status, updater); everything else comes from SD.
+- **Agents in flight:**
+  - impl-696 (wt-4): d2-L1 (the gfx status line for "rwdt" prints only kind + count, plus a status mapping test), then a rebase onto cc7f1b2d and the gate. Then rev-696 reviews the delta as a fresh-range record, and main merges (ok-to-merge so far: records rev-696, -d1, -d2).
+  - impl-623 (wt-3): review-623 M1 (store rows for the mailbox queues, the place-9 hand-off cell, core 1's table, plus one uncached alias) and L1-L8 + README/HALF_REQUIRED, one commit on 09d43b8c. Then rev-623 reviews the delta.
+  - impl-663 (wt-2, f851dcea): rebase onto cc7f1b2d, drop the gfx-bench cfg. Then a review (lichen-reviewer; ask it whether the fault_containment cpu_hz caller can be host-tested).
+- Slots free: wt-1 (holds the lichen-bench build at 5f5899d5), wt-5, wt-6, wt-7, wt-8.
+- Filed today: #706 #707 #708 #709 #710 #711.
