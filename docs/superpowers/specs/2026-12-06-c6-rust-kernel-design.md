@@ -1,6 +1,6 @@
 # C6 Rust kernel: design
 
-Status: draft for owner approval (2026-12-06). It overrides the #606 recommendation (keep IDF on the C6), now that v2 is retired. Roadmap home: M7 (#636, #637, #638) under the v3 roadmap epic #642.
+Status: **approved by the owner, 2026-12-06** (#642). It overrides the #606 recommendation (keep IDF on the C6), now that v2 is retired. Roadmap home: M7 (#636, #637, #638) under the v3 roadmap epic #642. The first C6 flash is combined with the queued P4 work in one badge session after C1 (#642).
 
 ## Intent
 
