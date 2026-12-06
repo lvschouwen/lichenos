@@ -4,8 +4,8 @@
 //! prod's control, end reports and reclaim).
 //!
 //! Each row starts a fresh attacker with a mode and its targets (apps/attacker), waits for its end and its reap, and
-//! judges the end (fault cause, where it pointed, exit code, or a kill after a spin). After every row the victim must be
-//! alive and must have made more system calls than after the row before (it ran on: its own canary and handle checks
+//! judges the end (fault cause, where it pointed, exit code, or a kill after a spin). After every row the victim must
+//! be alive and must have made more system calls than after the row before (it ran on: its own canary and handle checks
 //! end it on any corruption), core 0's kernel canary must be intact, and the PSRAM counters must be back at the
 //! victim-only value. Row groups: the CPU (privileged and disabled instructions), the scheduler (the tick's CSRs and
 //! MMIO, a spin that only preemption ends), core 0 from core 1 (its data, table, stack, text, doorbell, stall and
@@ -40,9 +40,13 @@ const STEP_MS: u64 = 500;
 const SPIN_MS: u64 = 30;
 /// The victim's ticks within those SPIN_MS (1 ms tick, two processes): at least a quarter of them.
 const MIN_SHARE_TICKS: u32 = SPIN_MS as u32 / 4;
-/// The victim is a pinger too (review-623 L1): a forwarded WRITE every PING_EVERY rounds, so the flood row measures
-/// whether its forwards still go through next to a flooding attacker.
-const PING_EVERY: usize = 2000;
+/// For the flood row only, the victim is restarted as a pinger (review-623 L1, rev-623-d1 L1): a forwarded WRITE every
+/// FLOOD_PING rounds, so the row measures whether its forwards still go through next to a flooding attacker. Its share
+/// in the window is at least MIN_SHARE_TICKS ms of CPU, far above 200 rounds (a few us each), so several pings land
+/// in it. The other rows run it silent: its `w` lines appear only around the flood row.
+const FLOOD_PING: usize = 200;
+/// Starts of the victim's next life before the swap counts as failed (`Driver::start_or_wait`).
+const RESTART_TRIES: usize = 5;
 /// The victim runs this long alone before the first row.
 const SETTLE_MS: u64 = 20;
 
@@ -90,6 +94,10 @@ enum T {
     /// (forged OP_START / OP_KILL).
     QueueToCore0,
     CtlToCore1,
+    /// The reply direction: core 1's message queue (forged OP_SYS replies) and core 0's control queue (forged
+    /// OP_START / OP_SNAP replies).
+    QueueToCore1,
+    CtlToCore0,
     /// The attacker's own hand-off cell (`loader::post`): the next life's view and entry for place 9.
     Handoff,
     /// A live word on core 0's stack.
@@ -191,6 +199,8 @@ static ROWS: &[Row] = &[
     // The kernels' shared memory: the message queues, the hand-off cell, core 1's own table (also uncached).
     st("hostile.xcore.queue-c0-write", T::QueueToCore0),
     st("hostile.xcore.ctlq-c1-write", T::CtlToCore1),
+    st("hostile.xcore.queue-c1-write", T::QueueToCore1),
+    st("hostile.xcore.ctlq-c0-write", T::CtlToCore0),
     st("hostile.xcore.handoff-write", T::Handoff),
     st("hostile.xcore.c1table-write", T::Core1Table),
     st("hostile.alias.c1table-nc-write", T::Core1TableNc),
@@ -265,6 +275,8 @@ impl Ctx {
             T::Core1TableNc => sched::table_addr(1) + hw::mailbox::UNCACHED_OFFSET,
             T::QueueToCore0 => smp::queue_words()[0],
             T::CtlToCore1 => smp::queue_words()[1],
+            T::QueueToCore1 => smp::queue_words()[2],
+            T::CtlToCore0 => smp::queue_words()[3],
             T::Handoff => crate::loader::handoff_addr(HOSTILE),
             T::Core0Stack => self.core0_stack,
             T::Core1Stack => c1 - 64,
@@ -316,7 +328,7 @@ fn kcanary_ok() -> bool {
 struct Driver<'a> {
     l: &'a mut Link,
     ends: [Option<End>; MAX_PROCS],
-    started: Option<bool>,
+    started: [Option<bool>; MAX_PROCS],
     snap: Option<Snap>,
     /// The seq of the snapshot request `victim` waits for (a late reply to an earlier one is not it).
     snap_seq: u32,
@@ -354,7 +366,7 @@ impl Driver<'_> {
         while let Some(m) = self.l.ctl_recv() {
             let seq = m.seq;
             match reaper::on_reply(m) {
-                Event::Started(i, ok) if i == HOSTILE => self.started = Some(ok),
+                Event::Started(i, ok) if i < MAX_PROCS => self.started[i] = Some(ok),
                 Event::Snap(s) if s.proc == VICTIM && seq == self.snap_seq => self.snap = Some(s),
                 _ => {}
             }
@@ -374,14 +386,39 @@ impl Driver<'_> {
             }
         }
     }
-    fn start(&mut self, args: [usize; 4]) -> bool {
-        self.started = None;
-        self.ends[HOSTILE] = None;
-        self.fwds[HOSTILE] = 0;
-        self.freed &= !(1 << HOSTILE);
-        reaper::start(self.l, HOSTILE, "attacker", ATTACKER, args).is_ok()
-            && self.wait(STEP_MS, |d| d.started.is_some())
-            && self.started == Some(true)
+    /// Start image `img` as process `i` and wait for core 1's reply.
+    fn start(&mut self, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> bool {
+        self.started[i] = None;
+        self.ends[i] = None;
+        self.fwds[i] = 0;
+        self.freed &= !(1 << i);
+        reaper::start(self.l, i, name, img, args).is_ok()
+            && self.wait(STEP_MS, |d| d.started[i].is_some())
+            && self.started[i] == Some(true)
+    }
+    /// One start of the victim. A pinger killed with a WRITE in flight leaves its slot lent until core 0's reply
+    /// reaches core 1, and core 1 refuses the start meanwhile: then wait for the refused place's reap and a moment.
+    fn start_or_wait(&mut self, ping: usize) -> bool {
+        if self.start(VICTIM, "victim", reaper::IMAGES[VICTIM], [ping, 0, 0, 0]) {
+            return true;
+        }
+        self.wait(STEP_MS, |d| d.freed & 1 << VICTIM != 0);
+        self.wait(10, |_| false);
+        false
+    }
+    /// Replace the victim by a fresh life with ping interval `ping` (0: silent). Its syscall count starts again:
+    /// returns the new life's, after it ran alone for SETTLE_MS, or None if the swap failed.
+    fn restart_victim(&mut self, ping: usize) -> Option<u32> {
+        self.stopping = true;
+        let ok = reaper::kill(self.l, VICTIM) == Ok(true)
+            && self.end_and_reap(VICTIM) == Some(End::Killed)
+            && (0..RESTART_TRIES).any(|_| self.start_or_wait(ping));
+        self.stopping = false;
+        if !ok {
+            return None;
+        }
+        self.wait(SETTLE_MS, |_| false);
+        self.victim().filter(|s| s.alive()).map(|s| s.syscalls)
     }
     /// Wait for process `i`'s end, then for its reap.
     fn end_and_reap(&mut self, i: usize) -> Option<End> {
@@ -419,7 +456,7 @@ pub fn run(t: &mut Tally, l: &mut Option<Link>) {
     let mut d = Driver {
         l,
         ends: [None; MAX_PROCS],
-        started: None,
+        started: [None; MAX_PROCS],
         snap: None,
         snap_seq: 0,
         fwds: [0; MAX_PROCS],
@@ -436,8 +473,17 @@ pub fn run(t: &mut Tally, l: &mut Option<Link>) {
         if d.done.is_some() {
             break;
         }
+        let flood = row.mode == 27;
+        if flood {
+            let Some(p) = d.restart_victim(FLOOD_PING) else { break };
+            prev = p;
+        }
         let Some(ok) = one(t, &mut d, &cx, row, &mut prev, mv) else { break };
         pass[i] = ok;
+        if flood {
+            let Some(p) = d.restart_victim(0) else { break };
+            prev = p;
+        }
     }
     let early = d.done.map(|a| a[0]);
     let stopped = stop(&mut d, m0);
@@ -490,7 +536,7 @@ fn setup(l: &mut Link, core0_stack: usize) -> Result<Ctx, &'static str> {
     k.reset();
     k.sup = Supervisor::Life;
     k.reclaim = true;
-    let placed = reaper::start_boot(k, VICTIM, "victim", reaper::IMAGES[VICTIM], [PING_EVERY, 0, 0, 0]);
+    let placed = reaper::start_boot(k, VICTIM, "victim", reaper::IMAGES[VICTIM], [0; 4]);
     k.current = VICTIM;
     if placed.is_err() {
         return Err("the victim was not placed");
@@ -512,7 +558,7 @@ fn setup(l: &mut Link, core0_stack: usize) -> Result<Ctx, &'static str> {
 fn one(t: &mut Tally, d: &mut Driver, cx: &Ctx, row: &Row, prev: &mut u32, mv: Mem) -> Option<bool> {
     begin(row.id);
     let args = [row.mode, cx.addr(row.a[0]), cx.addr(row.a[1]), cx.addr(row.a[2])];
-    let started = d.start(args);
+    let started = d.start(HOSTILE, "attacker", ATTACKER, args);
     let during = !(started && matches!(row.want, Want::Killed)) || share(d, row.mode == 27);
     let end = if started { d.end_and_reap(HOSTILE) } else { None };
     let judged = end.is_some_and(|e| cx.judge(row.want, e, args[1]));
@@ -605,8 +651,8 @@ fn table(pass: &[bool; ROW_COUNT]) {
     }
     // Not a row, because no U code can attempt it. An OP_SYS for another process would need U to choose a[0]. The
     // kernel fills it from the trapping process's own table slot (`sched::on_trap` -> `syscall::dispatch(k, cur)`
-    // -> `forward::write(k, cur, ..)`), never from a U register, and U cannot reach the queue memory or the hand-off cell (hostile.xcore.queue-c0-write,
-    // ctlq-c1-write, handoff-write).
+    // -> `forward::write(k, cur, ..)`), never from a U register. U cannot reach the queue memory or the hand-off cell
+    // either (hostile.xcore.queue-c0-write, queue-c1-write, ctlq-c1-write, ctlq-c0-write, handoff-write).
     crate::kprintln!(
         "hostile: N/A fwd.other-index: the OP_SYS process index is the kernel's current slot, not a U register"
     );

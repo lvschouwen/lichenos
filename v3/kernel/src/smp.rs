@@ -119,14 +119,16 @@ const CTL_QLEN: usize = 4;
 static CTL_C1: Spsc<Msg, CTL_QLEN> = Spsc::new();
 static CTL_C0: Spsc<Msg, CTL_QLEN> = Spsc::new();
 
-/// The #623 hostile rows' targets, addresses only: a word inside the storage of TO_C0 (core 0's message queue) and of
-/// CTL_C1 (core 1's control queue). The middle word lies in the slot array, which is all but the two indices.
+/// The #623 hostile rows' targets, addresses only: a word inside the storage of TO_C0, CTL_C1, TO_C1 and CTL_C0, in
+/// that order. The middle word lies in the slot array, which is all but the two indices.
 #[cfg(all(feature = "check", not(feature = "check-a")))]
-pub fn queue_words() -> [usize; 2] {
+pub fn queue_words() -> [usize; 4] {
     let mid = |base: usize, len: usize| (base + len / 2) & !3;
     [
         mid(&TO_C0 as *const _ as usize, core::mem::size_of_val(&TO_C0)),
         mid(&CTL_C1 as *const _ as usize, core::mem::size_of_val(&CTL_C1)),
+        mid(&TO_C1 as *const _ as usize, core::mem::size_of_val(&TO_C1)),
+        mid(&CTL_C0 as *const _ as usize, core::mem::size_of_val(&CTL_C0)),
     ]
 }
 
