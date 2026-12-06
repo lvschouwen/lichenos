@@ -90,6 +90,7 @@ grep -q '    let off = hw::rwdt_off();' boot-esp32p4/src/main.rs || { echo "no_b
 # #681: the stage reads the kernel's crash record and clears it at a new run
 grep -q 'crash: hw::crash_read(),' boot-esp32p4/src/main.rs || { echo "the stage no longer reads the crash record (#681)" >&2; exit 1; }
 grep -q 'hw::crash_clear();' boot-esp32p4/src/main.rs || { echo "the stage no longer clears the crash record at a new run (#681)" >&2; exit 1; }
+grep -q 'hw::crash_write(w);' boot-esp32p4/src/main.rs || { echo "the stage no longer counts an RWDT reset or clears the crash mark (#696)" >&2; exit 1; }
 grep -q 'backstop: hw::backstop_read(),' boot-esp32p4/src/main.rs || { echo "the stage no longer reads the backstop (review-615 H1)" >&2; exit 1; }
 grep -q '&mut hw::rwdt_feed)' boot-esp32p4/src/main.rs || { echo "the stage no longer feeds the RWDT while it hashes (review-615 H2)" >&2; exit 1; }
 # #695: core 1 held and its boot word cleared before the stage writes its bss (and long before the kernel copy)
