@@ -143,8 +143,8 @@ pub fn core1_run() -> ! {
     // Code core 0 loaded since this hart last ran must be fetched fresh: fence.i on the fetching hart.
     // SAFETY: fence.i only orders this hart's instruction fetch after earlier stores.
     unsafe { core::arch::asm!(".option push", ".option arch, +zifencei", "fence.i", ".option pop") };
-    // SAFETY: ctx is app 0's context from the loader: MPP = U, its view loaded and checked, the vector and the tick
-    // are this hart's. Nothing calls task_leave in prod, so this does not return.
+    // SAFETY: ctx is the context of the process `schedule_current` picked (the table's current one, or the first one
+    // that became Ready while idle): MPP = U, its view loaded and checked, the vector and the tick are this hart's. Nothing calls task_leave in prod, so this does not return.
     unsafe { trap::task_run(ctx) };
     stop("core 1 left its processes", 5)
 }
