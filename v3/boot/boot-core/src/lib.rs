@@ -7,6 +7,9 @@
 //!
 //! Feature `writer` (the kernel only, never the stage) adds `bootstate_write`: the bootstate writer over a `FlashWrite`.
 //!
+//! Feature `c6img` (the kernel and the bench, #719) adds the C6 bundle format; it brings no hash crate (the caller
+//! passes its SHA-256), so the kernel's view stays hash-free.
+//!
 //! Invariants: without `writer` nothing in here writes flash; nothing touches the eFuse controller.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -17,6 +20,8 @@ pub mod bootinfo;
 pub mod bootstate;
 #[cfg(feature = "writer")]
 pub mod bootstate_write;
+#[cfg(feature = "c6img")]
+pub mod c6img;
 pub mod console;
 pub mod crashloop;
 pub mod crc;

@@ -1,0 +1,304 @@
+//! `lichen-bench c6img pack` (#719): the C6's four flash parts from a `c6/` (or `c6/ref_slave/`) build, packed into
+//! the c6img bundle (boot-core's `c6img`, the format the kernel reads back). Host only: nothing here touches the badge;
+//! the bundle goes to the P4 with `write-region --force-data <c6img offset>`, the existing write path.
+//!
+//! The parts come from the build's `flash_args` (what `idf.py flash` writes) and must be exactly bootloader@0x0,
+//! partition-table@0x8000, ota_data_initial@0xd000 and the app@0x10000. The partition table inside the bundle is
+//! checked against them: its boot app (factory, else ota_0) starts at the app's offset and holds it, its otadata
+//! partition sits at the ota_data offset, and nothing ends past the C6's 8 MB. A bundle the C6 could not boot from is
+//! refused before it is written anywhere.
+use crate::error::{refused, usage, BenchError, Result};
+use boot_core::c6img::{self, PartSpec, C6_FLASH_SIZE};
+use boot_core::md5::Md5;
+use boot_core::partition::{self, SUBTYPE_FACTORY, SUBTYPE_OTA_0, TYPE_APP, TYPE_DATA};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub const BOOTLOADER_AT: u32 = 0x0;
+pub const TABLE_AT: u32 = 0x8000;
+pub const OTADATA_AT: u32 = 0xD000;
+pub const APP_AT: u32 = 0x10000;
+/// The four parts in flash order, with the `flash_args` path each one comes from (the app's name varies per project).
+const EXPECTED: [(u32, &str); 4] =
+    [(BOOTLOADER_AT, "bootloader"), (TABLE_AT, "partition table"), (OTADATA_AT, "ota_data"), (APP_AT, "app")];
+/// IDF's otadata partition: type data, subtype ota (0x00).
+const SUBTYPE_OTADATA: u8 = 0x00;
+
+pub fn sha256(d: &[u8]) -> [u8; 32] {
+    Sha256::digest(d).into()
+}
+
+pub fn md5(d: &[u8]) -> [u8; 16] {
+    Md5::digest(d)
+}
+
+/// `flash_args`: a first line of esptool options, then `<offset> <path>` lines. Returns (offset, path) in file order.
+pub fn parse_flash_args(text: &str) -> Result<Vec<(u32, String)>> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("--")) {
+        let mut f = line.split_whitespace();
+        let (Some(off), Some(path), None) = (f.next(), f.next(), f.next()) else {
+            return usage(format!("flash_args: cannot read '{line}'"));
+        };
+        let off = crate::cli::parse_u32(off).map_err(|e| BenchError::Usage(format!("flash_args: {e}")))?;
+        out.push((off, path.to_string()));
+    }
+    Ok(out)
+}
+
+/// The four parts' paths, in flash order; anything else in `flash_args` is refused.
+pub fn expected_parts(args: &[(u32, String)]) -> Result<[String; 4]> {
+    let offs: Vec<u32> = args.iter().map(|a| a.0).collect();
+    let want: Vec<u32> = EXPECTED.iter().map(|e| e.0).collect();
+    if offs != want {
+        let got: Vec<String> = offs.iter().map(|o| format!("{o:#x}")).collect();
+        return refused(format!(
+            "flash_args lists [{}]; a C6 bundle is exactly bootloader@0x0, partition table@0x8000, ota_data@0xd000, app@0x10000",
+            got.join(", ")
+        ));
+    }
+    Ok(std::array::from_fn(|i| args[i].1.clone()))
+}
+
+/// The label: `project_version` from `project_description.json` (the `c6/` build's commit), unless given.
+pub fn label_from_description(text: &str) -> Option<String> {
+    let rest = &text[text.find("\"project_version\"")? + "\"project_version\"".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// The bundle's partition table against the parts: refuses what the C6 could not boot.
+pub fn check_table(table: &[u8], ota_len: u32, app_len: u32) -> Result<()> {
+    let t = partition::parse(table).map_err(|e| BenchError::Refused(format!("C6 partition table: {e:?}")))?;
+    if !t.md5_checked {
+        return refused("C6 partition table has no MD5 entry");
+    }
+    let boot = t.find(TYPE_APP, SUBTYPE_FACTORY).or_else(|| t.find(TYPE_APP, SUBTYPE_OTA_0));
+    let Some(boot) = boot else { return refused("C6 partition table has no factory or ota_0 app partition") };
+    if boot.offset != APP_AT {
+        return refused(format!(
+            "C6 partition table boots the app at {:#x}, the bundle's app is at {APP_AT:#x}",
+            boot.offset
+        ));
+    }
+    if app_len > boot.size {
+        return refused(format!("C6 app is {app_len} B, its partition holds {} B", boot.size));
+    }
+    match t.find(TYPE_DATA, SUBTYPE_OTADATA) {
+        Some(o) if o.offset == OTADATA_AT && ota_len <= o.size => {}
+        _ => {
+            return refused(format!(
+                "C6 partition table has no otadata partition at {OTADATA_AT:#x} holding {ota_len} B"
+            ))
+        }
+    }
+    if let Some(e) = t.entries().iter().find(|e| e.offset.saturating_add(e.size) > C6_FLASH_SIZE) {
+        return refused(format!("C6 partition at {:#x} ends past the C6's 8 MB", e.offset));
+    }
+    Ok(())
+}
+
+/// Pack the parts (in flash order) into a bundle: header, then each part at its data offset, gaps 0xFF.
+pub fn pack(parts: &[(u32, Vec<u8>)], label: &str) -> Result<Vec<u8>> {
+    let specs: Vec<PartSpec> = parts
+        .iter()
+        .map(|(o, d)| {
+            let len = u32::try_from(d.len()).unwrap_or(u32::MAX);
+            PartSpec { flash_offset: *o, len, md5: md5(d), sha256: sha256(d) }
+        })
+        .collect();
+    let h =
+        c6img::encode(&specs, label.as_bytes(), &sha256).map_err(|e| BenchError::Refused(format!("c6img: {e:?}")))?;
+    let b = c6img::parse(&h, c6img::BUNDLE_MAX, &sha256).map_err(|e| BenchError::Refused(format!("{e:?}")))?;
+    let mut out = h.to_vec();
+    for (p, (_, d)) in b.parts().iter().zip(parts) {
+        out.resize(p.data_offset as usize, 0xFF);
+        out.extend_from_slice(d);
+    }
+    // the packer and the reader must agree on every byte (the kernel reads it with the same parser)
+    c6img::verify(&out, &sha256, &md5).map_err(|e| BenchError::Refused(format!("c6img verify: {e:?}")))?;
+    Ok(out)
+}
+
+/// `c6img pack <build dir> -o <file> [--label L]`: returns the bundle and prints its size against the partition.
+pub fn pack_build(dir: &Path, label: Option<&str>) -> Result<Vec<u8>> {
+    let args = parse_flash_args(&std::fs::read_to_string(dir.join("flash_args")).map_err(|e| {
+        BenchError::Usage(format!("{}: {e} (a c6/ build directory?)", dir.join("flash_args").display()))
+    })?)?;
+    let paths = expected_parts(&args)?;
+    let label = match label {
+        Some(l) => l.to_string(),
+        None => std::fs::read_to_string(dir.join("project_description.json"))
+            .ok()
+            .and_then(|t| label_from_description(&t))
+            .ok_or_else(|| BenchError::Usage("no project_version in project_description.json: pass --label".into()))?,
+    };
+    let mut parts = Vec::new();
+    for ((off, what), p) in EXPECTED.iter().zip(&paths) {
+        let data = crate::cli::read_file(&dir.join(p))?;
+        if data.is_empty() {
+            return refused(format!("{what} ({p}) is empty"));
+        }
+        // the C6 ROM path writes and MD5s whole words (kcore c6rom refuses other lengths)
+        if data.len() % 4 != 0 {
+            return refused(format!("{what} ({p}) is {} B, not a multiple of 4", data.len()));
+        }
+        parts.push((*off, data));
+    }
+    check_table(&parts[1].1, parts[2].1.len() as u32, parts[3].1.len() as u32)?;
+    let out = pack(&parts, &label)?;
+    println!(
+        "c6img: {} B of {} B ({:.1} %), label {label}, parts {}",
+        out.len(),
+        c6img::BUNDLE_MAX,
+        out.len() as f64 * 100.0 / f64::from(c6img::BUNDLE_MAX),
+        EXPECTED
+            .iter()
+            .zip(&parts)
+            .map(|((o, w), (_, d))| format!("{w}@{o:#x}:{}", d.len()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ptype: u8, subtype: u8, offset: u32, size: u32, name: &str) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..2].copy_from_slice(&[0xAA, 0x50]);
+        e[2] = ptype;
+        e[3] = subtype;
+        e[4..8].copy_from_slice(&offset.to_le_bytes());
+        e[8..12].copy_from_slice(&size.to_le_bytes());
+        e[12..12 + name.len()].copy_from_slice(name.as_bytes());
+        e
+    }
+
+    fn table(app_at: u32, ota_at: u32) -> Vec<u8> {
+        // nvs, otadata, phy_init, ota_0, ota_1: the c6/ table
+        let mut t = Vec::new();
+        for e in [
+            entry(TYPE_DATA, 0x02, 0x9000, 0x4000, "nvs"),
+            entry(TYPE_DATA, SUBTYPE_OTADATA, ota_at, 0x2000, "otadata"),
+            entry(TYPE_DATA, 0x01, 0xF000, 0x1000, "phy_init"),
+            entry(TYPE_APP, SUBTYPE_OTA_0, app_at, 0x30_0000, "ota_0"),
+            entry(TYPE_APP, SUBTYPE_OTA_0 + 1, 0x31_0000, 0x30_0000, "ota_1"),
+        ] {
+            t.extend_from_slice(&e);
+        }
+        let mut m = [0xFFu8; 32];
+        m[0] = 0xEB;
+        m[1] = 0xEB;
+        m[16..].copy_from_slice(&md5(&t));
+        t.extend_from_slice(&m);
+        t.resize(3072, 0xFF);
+        t
+    }
+
+    fn write_build(dir: &Path, table: &[u8], app: &[u8]) {
+        std::fs::create_dir_all(dir.join("bootloader")).unwrap();
+        std::fs::create_dir_all(dir.join("partition_table")).unwrap();
+        std::fs::write(
+            dir.join("flash_args"),
+            "--flash-mode dio --flash-freq 80m --flash-size 8MB\n0x0 bootloader/bootloader.bin\n0x8000 partition_table/partition-table.bin\n0xd000 ota_data_initial.bin\n0x10000 network_adapter.bin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("project_description.json"),
+            "{\n    \"project_version\":    \"c6-ab48eac605a2\",\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("bootloader/bootloader.bin"), vec![0xE9; 21472]).unwrap();
+        std::fs::write(dir.join("partition_table/partition-table.bin"), table).unwrap();
+        std::fs::write(dir.join("ota_data_initial.bin"), vec![0xFF; 8192]).unwrap();
+        std::fs::write(dir.join("network_adapter.bin"), app).unwrap();
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("lichen-bench-c6img-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn a_c6_build_packs_and_verifies() {
+        let d = tmp("ok");
+        write_build(&d, &table(APP_AT, OTADATA_AT), &vec![0x5A; 100_000]);
+        let out = pack_build(&d, None).unwrap();
+        let b = c6img::verify(&out, &sha256, &md5).unwrap();
+        assert_eq!(b.label(), b"c6-ab48eac605a2");
+        let offs: Vec<u32> = b.parts().iter().map(|p| p.flash_offset).collect();
+        assert_eq!(offs, [0x0, 0x8000, 0xD000, 0x10000]);
+        assert_eq!(&out[b.parts()[3].data_offset as usize..][..4], &[0x5A; 4]);
+        assert_eq!(
+            pack_build(&d, Some("fw-1")).map(|o| c6img::verify(&o, &sha256, &md5).unwrap().label().to_vec()),
+            Ok(b"fw-1".to_vec())
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn refusal(r: Result<Vec<u8>>) -> String {
+        match r {
+            Err(BenchError::Refused(m)) => m,
+            other => panic!("expected a refusal, got {:?}", other.map(|v| v.len())),
+        }
+    }
+
+    #[test]
+    fn a_table_that_does_not_boot_the_bundled_app_is_refused() {
+        let d = tmp("table");
+        write_build(&d, &table(0x20000, OTADATA_AT), &[1; 64]);
+        assert!(refusal(pack_build(&d, None)).contains("boots the app at 0x20000"));
+        write_build(&d, &table(APP_AT, 0xE000), &[1; 64]);
+        assert!(refusal(pack_build(&d, None)).contains("otadata"));
+        // an app larger than its partition
+        let mut t = table(APP_AT, OTADATA_AT);
+        t[3 * 32 + 8..3 * 32 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        let n = 5 * 32;
+        let m = md5(&t[..n]);
+        t[n + 16..n + 32].copy_from_slice(&m);
+        write_build(&d, &t, &[1; 0x200]);
+        assert!(refusal(pack_build(&d, None)).contains("its partition holds 256 B"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_app_over_the_partition_size_is_refused() {
+        let d = tmp("big");
+        write_build(&d, &table(APP_AT, OTADATA_AT), &vec![1; 0x20_0000]);
+        assert!(refusal(pack_build(&d, None)).contains("TooBig"));
+        write_build(&d, &table(APP_AT, OTADATA_AT), &[1; 65]);
+        assert!(refusal(pack_build(&d, None)).contains("not a multiple of 4"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn flash_args_must_be_the_four_parts() {
+        let a = |s: &str| parse_flash_args(s).unwrap();
+        assert!(expected_parts(&a("0x0 b.bin\n0x8000 t.bin\n0xd000 o.bin\n0x10000 app.bin\n")).is_ok());
+        assert!(expected_parts(&a("0x0 b.bin\n0x8000 t.bin\n0x10000 app.bin\n")).is_err());
+        assert!(expected_parts(&a("0x0 b.bin\n0x8000 t.bin\n0xd000 o.bin\n0x20000 app.bin\n")).is_err());
+        assert!(expected_parts(&a("0x0 b.bin\n0x8000 t.bin\n0xd000 o.bin\n0x10000 a.bin\n0x110000 s.bin\n")).is_err());
+        assert!(parse_flash_args("0x0 a b\n").is_err());
+        assert!(parse_flash_args("zz a\n").is_err());
+    }
+
+    #[test]
+    fn the_label_comes_from_the_project_description() {
+        assert_eq!(label_from_description("{ \"project_version\":  \"c6-1\", }").as_deref(), Some("c6-1"));
+        assert_eq!(label_from_description("{}"), None);
+    }
+
+    /// Today's c6/ build (#719 done-when; 1,709,968 B on 2026-12-06). Ignored in the gate: c6/build is gitignored
+    /// and may be missing or half-built in a slot. Run with `cargo test -- --ignored todays_c6`.
+    #[test]
+    #[ignore]
+    fn todays_c6_build_packs_within_the_partition() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c6/build");
+        let out = pack_build(&dir, None).unwrap();
+        assert!(out.len() as u32 <= c6img::BUNDLE_MAX);
+    }
+}

@@ -20,6 +20,7 @@
 //!   ([`report::RESET_EN`]).
 pub mod badgecmd;
 pub mod benchlog;
+pub mod c6img;
 pub mod cli;
 pub mod cycles;
 pub mod deploy;

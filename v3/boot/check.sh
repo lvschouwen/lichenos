@@ -15,16 +15,20 @@ export LICHEN_STAGE_BUILD=${LICHEN_STAGE_BUILD:-$(git rev-parse --short=8 HEAD 2
 step "rustfmt"
 cargo fmt --all -- --check
 
-step "host tests (boot-core; proptest; the kernel's writer included, #665)"
-cargo test --locked -q -p boot-core --features writer --target $HOST
+step "host tests (boot-core; proptest; the kernel's writer and the c6img format included, #665, #719)"
+cargo test --locked -q -p boot-core --features writer,c6img --target $HOST
 
 step "clippy -D warnings"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p boot-core --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p boot-core --features writer --all-targets --target $HOST -- -D warnings
-# the kernel's view of boot-core (layout, bootstate, BootInfo, the writer; no hash crates)
-"${CL[@]}" -p boot-core --no-default-features --features writer --all-targets --target $HOST -- -D warnings
-cargo build --locked -q -p boot-core --no-default-features --features writer --target $TARGET --target-dir target/clippy
+"${CL[@]}" -p boot-core --features writer,c6img --all-targets --target $HOST -- -D warnings
+# the kernel's view of boot-core (layout, bootstate, BootInfo, the writer; no hash crates), today and with the c6img
+# format the C6 restore path will add (#719)
+for f in writer writer,c6img; do
+  "${CL[@]}" -p boot-core --no-default-features --features $f --all-targets --target $HOST -- -D warnings
+  cargo build --locked -q -p boot-core --no-default-features --features $f --target $TARGET --target-dir target/clippy
+done
 "${CL[@]}" -p boot-esp32p4 --target $TARGET -- -D warnings
 # every feature of the chip crate, alone and on top of the defaults (review-615b L5)
 "${CL[@]}" -p boot-esp32p4 --no-default-features --target $TARGET -- -D warnings

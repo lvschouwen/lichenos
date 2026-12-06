@@ -1,7 +1,7 @@
 //! The command line (clap builder API: the derive macros pull a Unicode-3.0 dependency).
 use crate::badgecmd::{self, Env};
 use crate::error::{io, usage, BenchError, Result};
-use crate::{image, perf, report};
+use crate::{c6img, image, perf, report};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use std::path::{Path, PathBuf};
 
@@ -79,6 +79,7 @@ pub fn command() -> Command {
         def_loop(),
         def_check_image(),
         def_diag(),
+        def_c6img(),
     ])
 }
 
@@ -228,6 +229,24 @@ fn def_check_image() -> Command {
         .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue))
 }
 
+fn def_c6img() -> Command {
+    Command::new("c6img").about("the C6 restore bundle (#719); host only, writes nothing to the badge").subcommand_required(true).subcommand(
+        Command::new("pack")
+            .about("pack bootloader@0x0, partition-table@0x8000, ota_data@0xd000 and the app@0x10000 of a c6/ build into a c6img bundle (write it with write-region --force-data at the c6img offset)")
+            .arg(Arg::new("build-dir").required(true).value_parser(value_parser!(PathBuf)).help("the c6/ (or c6/ref_slave/) build directory"))
+            .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("label").long("label").help("label (default: project_version of project_description.json)")),
+    )
+}
+
+fn cmd_c6img(m: &ArgMatches) -> Result<i32> {
+    let Some(("pack", s)) = m.subcommand() else { return usage("c6img pack <build dir> -o <file>") };
+    let dir = s.get_one::<PathBuf>("build-dir").expect("required");
+    let out = c6img::pack_build(dir, s.get_one::<String>("label").map(String::as_str))?;
+    write_file(s.get_one::<PathBuf>("out").expect("required"), &out)?;
+    Ok(0)
+}
+
 /// The report of `runs`; `reset` is what the runs did to the badge (`report::RESET_EN`, `RESET_NONE`, or
 /// `RESET_UNKNOWN` for saved logs), set as conditions.
 pub(crate) fn kv_report(m: &ArgMatches, runs: Vec<report::RunEntry>, reset: &[(&str, &str)]) -> Result<i32> {
@@ -363,6 +382,7 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("recover", s)) => badgecmd::cmd_recover(s, env),
         Some(("loop", s)) => badgecmd::cmd_loop(s, env),
         Some(("diag", s)) => badgecmd::cmd_diag(s, env),
+        Some(("c6img", s)) => cmd_c6img(s),
         _ => usage("unknown command"),
     }
 }

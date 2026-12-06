@@ -11,6 +11,9 @@ default = ["loader"]
 loader = ["dep:sha2"]
 # The bootstate writer (#665): the kernel enables it, the stage never does (check.sh guards that).
 writer = []
+# The c6img bundle format (#719): the kernel (the C6 restore path) and the bench (the packer). No dependency: the
+# caller passes its SHA-256.
+c6img = []
 
 [dependencies]
 sha2 = { version = "0.11", default-features = false, optional = true }

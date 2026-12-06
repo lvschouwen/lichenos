@@ -1,0 +1,604 @@
+//! The C6 ROM loader protocol (#719): the C6 recovery path. The P4 holds the C6 in download mode and talks to its ROM
+//! loader over UART: identify the chip, refuse a secured one, read and MD5 its flash, and write a part from the c6img
+//! bundle. Pure and non-blocking: `Session` is a step machine the kernel drives with `next_tx` (bytes to send),
+//! `feed_rx` (bytes received) and `poll(now, io)` (progress, done or error); it never waits, owns no hardware and
+//! borrows nothing between calls, so it can live in a static.
+//!
+//! Wire format (SLIP frames; a request is direction 0, op, payload length u16, checksum u32, payload; a reply is
+//! direction 1, op, length u16, value u32, data with the status after the expected data). The numbers are taken from
+//! the facts in esptool 5.7.0 (IDF 6.1's env: loader.py, targets/esp32c6.py), read for facts only, no code copied
+//! (GPL). None of it has run against a real C6 yet: every protocol number here is UNPROVEN until the C0 bench (#720).
+//!
+//! Allowlist (the security boundary): `Cmd` is the only way to build a request and has exactly SYNC, READ_REG (only
+//! the `Reg` addresses), GET_SECURITY_INFO, CHANGE_BAUDRATE, SPI_ATTACH, SPI_SET_PARAMS (8 MB), FLASH_BEGIN,
+//! FLASH_DATA (1 KB blocks), FLASH_END (no reboot), SPI_FLASH_MD5 and READ_FLASH_SLOW (64 B). There is no
+//! WRITE_REG and no MEM_*: no register write and no RAM upload, so no eFuse-controller write path exists.
+//!
+//! Flash jobs (`Md5`, `Read`, `Write`, `FlashEnd`) are refused until an `Info` job has seen a C6 with secure boot,
+//! flash encryption and secure download all off.
+
+mod wire;
+pub use wire::*;
+use wire::{in_flash, seal_flash_data, DATA_HDR, HDR, ROM_INVALID_RECV_MSG};
+
+/// SYNC attempts before `Info` gives up (the ROM may still be printing its boot text after the reset).
+const SYNC_TRIES: u8 = 10;
+/// Frames that are not the awaited reply (the extra SYNC replies, noise) tolerated per command.
+const MAX_STRAY: u16 = 100;
+
+/// What `Info` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChipInfo {
+    pub magic: u32,
+    pub flags: u32,
+    pub crypt_cnt: u8,
+    pub key_purposes: [u8; 7],
+    pub chip_id: u32,
+    pub api_version: u32,
+}
+
+impl ChipInfo {
+    /// GET_SECURITY_INFO's 20 bytes: flags u32, crypt count u8, 7 key purposes, chip id u32, API version u32.
+    pub fn parse(magic: u32, d: &[u8]) -> Option<ChipInfo> {
+        let w = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        if d.len() < 20 {
+            return None;
+        }
+        let mut key_purposes = [0u8; 7];
+        key_purposes.copy_from_slice(&d[5..12]);
+        Some(ChipInfo { magic, flags: w(0), crypt_cnt: d[4], key_purposes, chip_id: w(12), api_version: w(16) })
+    }
+
+    /// Refuse anything but an unsecured C6. Flash encryption is on when the crypt count has an odd number of bits
+    /// set (the IDF rule); secure download mode would refuse the flash reads.
+    pub fn check(&self) -> Result<(), RomError> {
+        if self.chip_id != CHIP_ID_C6 {
+            return Err(RomError::WrongChip(self.chip_id));
+        }
+        if self.flags & FLAG_SECURE_BOOT != 0 {
+            return Err(RomError::SecureBoot);
+        }
+        if self.crypt_cnt.count_ones() % 2 == 1 {
+            return Err(RomError::FlashEncryption);
+        }
+        if self.flags & FLAG_SECURE_DOWNLOAD != 0 {
+            return Err(RomError::SecureDownload);
+        }
+        Ok(())
+    }
+}
+
+/// The caller's side of the data, passed to every `poll` (so a session holds no borrow and can be a static): where
+/// `write` takes the part's bytes from (the c6img partition) and where `read` puts the C6's flash. A `false` fails the
+/// job. The defaults refuse, so a caller implements only what its jobs use.
+pub trait Io {
+    /// `buf.len()` bytes of the part being written, from `offset` within the part.
+    fn part(&mut self, _offset: u32, _buf: &mut [u8]) -> bool {
+        false
+    }
+    /// Bytes `read` got from the C6's flash at `addr`.
+    fn data(&mut self, _addr: u32, _bytes: &[u8]) -> bool {
+        false
+    }
+    /// A 64 KB block at `addr` that the ROM's MD5 shows erased (not read).
+    fn erased(&mut self, _addr: u32, _len: u32) -> bool {
+        false
+    }
+}
+
+/// For jobs that move no data (`Info`, `ChangeBaud`, `Md5`, `FlashEnd`).
+pub struct NoIo;
+impl Io for NoIo {}
+
+/// A job for the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    /// SYNC, the chip-detect word, GET_SECURITY_INFO; refuses a secured or foreign chip.
+    Info,
+    /// CHANGE_BAUDRATE: on `Done(Baud)` the caller switches its UART (the ROM replies at the old rate).
+    ChangeBaud(u32),
+    Md5 {
+        addr: u32,
+        len: u32,
+    },
+    /// Read `len` bytes from `addr` into `Io::data`, reporting 64 KB blocks whose MD5 says erased to `Io::erased`.
+    Read {
+        addr: u32,
+        len: u32,
+    },
+    /// Erase and write `len` bytes at `offset` from `Io::part`, then check the ROM's MD5 of the range against `md5`.
+    Write {
+        offset: u32,
+        len: u32,
+        md5: [u8; 16],
+    },
+    /// FLASH_END with "no reboot": per the pinned source the ROM then leaves the loader and runs the flashed app, so
+    /// it is never part of `Write` (whose MD5 check needs the loader) and is the last thing a restore sends, if
+    /// anything. Afterwards the session needs a new `Info`.
+    FlashEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Info(ChipInfo),
+    Baud(u32),
+    Md5([u8; 16]),
+    /// How many 64 KB blocks were skipped as erased.
+    Read {
+        erased_blocks: u32,
+    },
+    Written,
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Poll {
+    Idle,
+    Progress { done: u32, total: u32 },
+    Done(Outcome),
+    Failed(RomError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Info,
+    Baud,
+    Md5,
+    Read,
+    Write,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Sync,
+    ChipMagic,
+    SecInfo,
+    Baud,
+    Attach,
+    SetParams,
+    Md5,
+    BlockMd5,
+    ReadChunk,
+    Begin,
+    Data,
+    Verify,
+    End,
+}
+
+/// The step machine. About 1.2 KB: the request buffer (one 1 KB block), the frame decoder and the kept reply.
+pub struct Session {
+    kind: Option<Kind>,
+    step: Step,
+    // job parameters and progress
+    addr: u32,
+    len: u32,
+    md5: [u8; 16],
+    new_baud: u32,
+    pos: u32,
+    block_end: u32,
+    seq: u32,
+    erased: u32,
+    magic: u32,
+    // the request in flight
+    raw: [u8; RAW_MAX],
+    raw_len: usize,
+    tx_at: usize,
+    tx_active: bool,
+    esc_pending: Option<u8>,
+    waiting: Option<Op>,
+    issued: bool,
+    deadline: u64,
+    sync_tries: u8,
+    strays: u16,
+    // the reply
+    rx: SlipDecoder,
+    reply: [u8; RX_MAX],
+    reply_len: usize,
+    reply_value: u32,
+    have_reply: bool,
+    failed: Option<RomError>,
+    // link state
+    baud: u32,
+    attached: bool,
+    verified: bool,
+}
+
+impl Session {
+    /// A session over a UART at `baud` (the ROM auto-bauds on SYNC).
+    pub const fn new(baud: u32) -> Session {
+        Session {
+            kind: None,
+            step: Step::Sync,
+            addr: 0,
+            len: 0,
+            md5: [0; 16],
+            new_baud: 0,
+            pos: 0,
+            block_end: 0,
+            seq: 0,
+            erased: 0,
+            magic: 0,
+            raw: [0; RAW_MAX],
+            raw_len: 0,
+            tx_at: 0,
+            tx_active: false,
+            esc_pending: None,
+            waiting: None,
+            issued: false,
+            deadline: 0,
+            sync_tries: 0,
+            strays: 0,
+            rx: SlipDecoder::new(),
+            reply: [0; RX_MAX],
+            reply_len: 0,
+            reply_value: 0,
+            have_reply: false,
+            failed: None,
+            baud,
+            attached: false,
+            verified: false,
+        }
+    }
+
+    pub fn baud(&self) -> u32 {
+        self.baud
+    }
+
+    /// Has an `Info` job passed (flash jobs allowed)?
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    /// Start a job. Flash jobs need a passed `Info`; their ranges are checked here, before anything is sent.
+    pub fn start(&mut self, job: Job) -> Result<(), RomError> {
+        if self.kind.is_some() {
+            return Err(RomError::Busy);
+        }
+        let flash = !matches!(job, Job::Info | Job::ChangeBaud(_));
+        if flash && !self.verified {
+            return Err(RomError::NotVerified);
+        }
+        let (kind, step) = match job {
+            Job::Info => {
+                // a new SYNC is a new link: attach and verify again
+                (self.attached, self.verified) = (false, false);
+                (Kind::Info, Step::Sync)
+            }
+            Job::ChangeBaud(b) if b > 0 => {
+                self.new_baud = b;
+                (Kind::Baud, Step::Baud)
+            }
+            Job::Md5 { addr, len } if in_flash(addr, len) => self.set_range(Kind::Md5, addr, len, Step::Md5),
+            Job::Read { addr, len } if in_flash(addr, len) => self.set_range(Kind::Read, addr, len, Step::BlockMd5),
+            // the ROM path writes and MD5s whole 4-byte words (the pinned source pads images to 4 B before both)
+            Job::Write { offset, len, md5 } if offset % SECTOR == 0 && len % 4 == 0 && in_flash(offset, len) => {
+                self.md5 = md5;
+                self.set_range(Kind::Write, offset, len, Step::Begin)
+            }
+            Job::FlashEnd => (Kind::End, Step::End),
+            _ => return Err(RomError::BadArg),
+        };
+        self.kind = Some(kind);
+        (self.seq, self.erased, self.sync_tries) = (0, 0, 0);
+        (self.issued, self.have_reply, self.failed) = (false, false, None);
+        self.step = if flash && !self.attached && kind != Kind::End { Step::Attach } else { step };
+        if self.step == Step::BlockMd5 {
+            // a read starts on a whole 64 KB block or on a partial one (len > 0, so never done here)
+            self.read_next_step();
+        }
+        Ok(())
+    }
+
+    fn set_range(&mut self, kind: Kind, addr: u32, len: u32, first: Step) -> (Kind, Step) {
+        (self.addr, self.len, self.pos) = (addr, len, if kind == Kind::Read { addr } else { 0 });
+        (kind, first)
+    }
+
+    /// Up to `out.len()` bytes of the request in flight, SLIP-encoded; 0 when there is nothing to send.
+    pub fn next_tx(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            if let Some(b) = self.esc_pending.take() {
+                out[n] = b;
+                n += 1;
+                continue;
+            }
+            if !self.tx_active {
+                break;
+            }
+            out[n] = if self.tx_at == 0 {
+                SLIP_END
+            } else if self.tx_at <= self.raw_len {
+                match self.raw[self.tx_at - 1] {
+                    SLIP_END => (SLIP_ESC, self.esc_pending = Some(SLIP_ESC_END)).0,
+                    SLIP_ESC => (SLIP_ESC, self.esc_pending = Some(SLIP_ESC_ESC)).0,
+                    b => b,
+                }
+            } else {
+                self.tx_active = false;
+                SLIP_END
+            };
+            self.tx_at += 1;
+            n += 1;
+        }
+        n
+    }
+
+    /// Bytes from the UART. Never blocks and never fails: a problem is reported by the next `poll`.
+    pub fn feed_rx(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if let Some(n) = self.rx.push(b) {
+                self.on_frame(n);
+            }
+        }
+    }
+
+    fn on_frame(&mut self, n: usize) {
+        let Some(r) = parse_reply(&self.rx.buf[..n]) else { return self.stray() };
+        let Some(want) = self.waiting else { return };
+        if r.op == want as u8 {
+            self.reply_len = r.data.len();
+            self.reply[..r.data.len()].copy_from_slice(r.data);
+            self.reply_value = r.value;
+            self.have_reply = true;
+            self.waiting = None;
+        } else if r.data.len() >= 2 && r.data[0] != 0 && r.data[1] == ROM_INVALID_RECV_MSG {
+            self.failed.get_or_insert(RomError::Rejected(want));
+        } else {
+            self.stray();
+        }
+    }
+
+    fn stray(&mut self) {
+        if self.waiting.is_some() {
+            self.strays += 1;
+            if self.strays > MAX_STRAY {
+                self.failed.get_or_insert(RomError::Stray);
+            }
+        }
+    }
+
+    /// Drive the job: issue the next request, take a reply, or time out. `now` in microseconds, monotonic.
+    pub fn poll(&mut self, now: u64, io: &mut dyn Io) -> Poll {
+        if self.kind.is_none() {
+            return Poll::Idle;
+        }
+        if let Some(e) = self.failed.take() {
+            return self.finish(Err(e));
+        }
+        if self.have_reply {
+            self.have_reply = false;
+            self.issued = false;
+            match self.on_reply(io) {
+                Ok(Some(o)) => return self.finish(Ok(o)),
+                Ok(None) => {}
+                Err(e) => return self.finish(Err(e)),
+            }
+        } else if self.issued && now >= self.deadline {
+            let op = self.waiting.unwrap_or(Op::Sync);
+            if self.step == Step::Sync && self.sync_tries < SYNC_TRIES {
+                self.issued = false;
+            } else {
+                return self.finish(Err(RomError::Timeout(op)));
+            }
+        }
+        if !self.issued {
+            if let Err(e) = self.issue(now, io) {
+                return self.finish(Err(e));
+            }
+        }
+        let (done, total) = self.progress();
+        Poll::Progress { done, total }
+    }
+
+    fn finish(&mut self, r: Result<Outcome, RomError>) -> Poll {
+        (self.kind, self.waiting) = (None, None);
+        (self.tx_active, self.esc_pending, self.issued) = (false, None, false);
+        match r {
+            Ok(o) => Poll::Done(o),
+            Err(e) => {
+                // A secured chip is never verified. After a lost reply (timeout, noise, a rejected request) a late
+                // reply could be taken for the next request with the same op and shift every reply after it, so
+                // the link must be re-synced: a new `Info` (SYNC) before the next flash job.
+                if matches!(
+                    e,
+                    RomError::WrongChip(_)
+                        | RomError::SecureBoot
+                        | RomError::FlashEncryption
+                        | RomError::SecureDownload
+                        | RomError::Timeout(_)
+                        | RomError::Stray
+                        | RomError::Rejected(_)
+                ) {
+                    (self.verified, self.attached) = (false, false);
+                }
+                Poll::Failed(e)
+            }
+        }
+    }
+
+    fn progress(&self) -> (u32, u32) {
+        match self.kind {
+            Some(Kind::Read) => (self.pos - self.addr, self.len),
+            Some(Kind::Write) => (self.pos, self.len),
+            _ => (0, 1),
+        }
+    }
+
+    /// The request of the current step, into `raw`; arms the deadline.
+    fn issue(&mut self, now: u64, io: &mut dyn Io) -> Result<(), RomError> {
+        let (cmd, size) = match self.step {
+            Step::Sync => {
+                self.sync_tries += 1;
+                (Cmd::Sync, 0)
+            }
+            Step::ChipMagic => (Cmd::ReadReg(Reg::ChipMagic), 0),
+            Step::SecInfo => (Cmd::GetSecurityInfo, 0),
+            Step::Baud => (Cmd::ChangeBaudrate(self.new_baud), 0),
+            Step::Attach => (Cmd::SpiAttach, 0),
+            Step::SetParams => (Cmd::SpiSetParams, 0),
+            Step::Md5 | Step::Verify => (Cmd::SpiFlashMd5 { addr: self.addr, size: self.len }, self.len),
+            Step::BlockMd5 => (Cmd::SpiFlashMd5 { addr: self.pos, size: MD5_BLOCK }, MD5_BLOCK),
+            Step::ReadChunk => (Cmd::ReadFlashSlow { addr: self.pos, len: self.chunk() }, 0),
+            Step::Begin => (Cmd::FlashBegin { offset: self.addr, size: self.len }, self.len),
+            Step::Data => return self.issue_data(now, io),
+            Step::End => (Cmd::FlashEnd, 0),
+        };
+        let n = cmd.encode(&mut self.raw)?;
+        self.arm(cmd.op(), n, size, now);
+        Ok(())
+    }
+
+    /// The next FLASH_DATA block, read from the source straight into the request buffer.
+    fn issue_data(&mut self, now: u64, io: &mut dyn Io) -> Result<(), RomError> {
+        let n = (self.len - self.pos).min(BLOCK as u32) as usize;
+        if !io.part(self.pos, &mut self.raw[HDR + DATA_HDR..HDR + DATA_HDR + n]) {
+            return Err(RomError::Source);
+        }
+        let len = seal_flash_data(&mut self.raw, self.seq, n);
+        self.arm(Op::FlashData, len, 0, now);
+        Ok(())
+    }
+
+    fn arm(&mut self, op: Op, raw_len: usize, size: u32, now: u64) {
+        (self.raw_len, self.tx_at, self.tx_active, self.esc_pending) = (raw_len, 0, true, None);
+        (self.waiting, self.issued, self.strays) = (Some(op), true, 0);
+        self.deadline = now.saturating_add(timeout_us(op, raw_len, size, self.baud));
+    }
+
+    fn chunk(&self) -> u32 {
+        (self.block_end - self.pos).min(READ_CHUNK)
+    }
+
+    fn reply_data(&self, op: Op) -> Result<&[u8], RomError> {
+        check_status(op, &self.reply[..self.reply_len], op.reply_len())
+    }
+
+    fn on_reply(&mut self, io: &mut dyn Io) -> Result<Option<Outcome>, RomError> {
+        match self.step {
+            // SYNC and CHANGE_BAUDRATE replies are taken as they come (esptool reads no status for them)
+            Step::Sync => self.step = Step::ChipMagic,
+            Step::ChipMagic => {
+                self.reply_data(Op::ReadReg)?;
+                self.magic = self.reply_value;
+                self.step = Step::SecInfo;
+            }
+            Step::SecInfo => return self.on_sec_info().map(Some),
+            Step::Baud => {
+                self.baud = self.new_baud;
+                return Ok(Some(Outcome::Baud(self.baud)));
+            }
+            Step::Attach => {
+                self.reply_data(Op::SpiAttach)?;
+                self.step = Step::SetParams;
+            }
+            Step::SetParams => {
+                self.reply_data(Op::SpiSetParams)?;
+                self.attached = true;
+                self.step = self.first_flash_step();
+                if self.step == Step::BlockMd5 {
+                    return Ok(self.read_next_step());
+                }
+            }
+            Step::Md5 => return Ok(Some(Outcome::Md5(self.md5_reply()?))),
+            Step::BlockMd5 | Step::ReadChunk => return self.on_read(io),
+            Step::Begin | Step::Data | Step::Verify => return self.on_write(),
+            Step::End => {
+                self.reply_data(Op::FlashEnd)?;
+                // what the ROM keeps of the SPI setup after FLASH_END is unproven: attach again before the next job
+                (self.attached, self.verified) = (false, false);
+                return Ok(Some(Outcome::Ended));
+            }
+        }
+        Ok(None)
+    }
+
+    fn first_flash_step(&self) -> Step {
+        match self.kind {
+            Some(Kind::Md5) => Step::Md5,
+            Some(Kind::Read) => Step::BlockMd5,
+            _ => Step::Begin,
+        }
+    }
+
+    fn on_sec_info(&mut self) -> Result<Outcome, RomError> {
+        let d = self.reply_data(Op::GetSecurityInfo)?;
+        let info = ChipInfo::parse(self.magic, d).ok_or(RomError::BadReply(Op::GetSecurityInfo))?;
+        info.check()?;
+        self.verified = true;
+        Ok(Outcome::Info(info))
+    }
+
+    fn md5_reply(&self) -> Result<[u8; 16], RomError> {
+        parse_md5_hex(self.reply_data(Op::SpiFlashMd5)?).ok_or(RomError::BadReply(Op::SpiFlashMd5))
+    }
+
+    /// Pick the read's next step at `pos`: done, MD5 a whole aligned 64 KB block, or read up to the next boundary.
+    fn read_next_step(&mut self) -> Option<Outcome> {
+        let end = self.addr + self.len;
+        if self.pos >= end {
+            return Some(Outcome::Read { erased_blocks: self.erased });
+        }
+        if self.pos.is_multiple_of(MD5_BLOCK) && end - self.pos >= MD5_BLOCK {
+            self.step = Step::BlockMd5;
+        } else {
+            self.block_end = ((self.pos / MD5_BLOCK + 1) * MD5_BLOCK).min(end);
+            self.step = Step::ReadChunk;
+        }
+        None
+    }
+
+    fn on_read(&mut self, io: &mut dyn Io) -> Result<Option<Outcome>, RomError> {
+        if self.step == Step::BlockMd5 {
+            if self.md5_reply()? == ERASED_BLOCK_MD5 {
+                if !io.erased(self.pos, MD5_BLOCK) {
+                    return Err(RomError::Sink);
+                }
+                self.erased += 1;
+                self.pos += MD5_BLOCK;
+                return Ok(self.read_next_step());
+            }
+            (self.block_end, self.step) = (self.pos + MD5_BLOCK, Step::ReadChunk);
+            return Ok(None);
+        }
+        let n = self.chunk();
+        // the ROM always sends 64 bytes; only the first `n` were asked for
+        let d = check_status(Op::ReadFlashSlow, &self.reply[..self.reply_len], READ_CHUNK as usize)?;
+        if !io.data(self.pos, &d[..n as usize]) {
+            return Err(RomError::Sink);
+        }
+        self.pos += n;
+        if self.pos < self.block_end {
+            return Ok(None);
+        }
+        Ok(self.read_next_step())
+    }
+
+    fn on_write(&mut self) -> Result<Option<Outcome>, RomError> {
+        match self.step {
+            Step::Begin => {
+                self.reply_data(Op::FlashBegin)?;
+                self.step = Step::Data;
+            }
+            Step::Data => {
+                self.reply_data(Op::FlashData)?;
+                self.pos = (self.pos + BLOCK as u32).min(self.len);
+                self.seq += 1;
+                if self.pos >= self.len {
+                    self.step = Step::Verify;
+                }
+            }
+            _ => {
+                if self.md5_reply()? != self.md5 {
+                    return Err(RomError::Md5Mismatch);
+                }
+                return Ok(Some(Outcome::Written));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests;
