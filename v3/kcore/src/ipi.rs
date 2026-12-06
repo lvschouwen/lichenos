@@ -112,6 +112,10 @@ impl Wakes {
     pub const fn new() -> Self {
         Self { tick: 0, bell: 0, other: 0, held: 0, run: 0, masked: false }
     }
+    /// One wake of a hart that cannot see the doorbell here (core 0's `serve` after its `wfi`): the tick was pending.
+    pub fn tick_wake(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+    }
     /// One wake: `tick` says the tick was pending, `t` is what `take` saw. Returns true when the doorbell must be
     /// masked now (once: later calls return false).
     pub fn note(&mut self, tick: bool, t: Taken) -> bool {
@@ -132,6 +136,31 @@ impl Wakes {
             return true;
         }
         false
+    }
+}
+
+/// A hart's time in `wfi`, summed in u64 from mcycle's low word (`csr::mcycle`). Each span is a wrapping u32
+/// difference, so a wait that crosses the wrap of 2^32 cycles (11.9 s at 360 MHz) is exact; one wait is at most a tick
+/// (1 ms) on core 0, far below the wrap, and the sum is u64 (#703).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleMeter {
+    cycles: u64,
+}
+
+impl IdleMeter {
+    pub const fn new() -> Self {
+        Self { cycles: 0 }
+    }
+    /// One `wfi` that began at cycle count (low word) `before` and ended at `after`.
+    pub fn add_span(&mut self, before: u32, after: u32) {
+        self.cycles = self.cycles.wrapping_add(after.wrapping_sub(before) as u64);
+    }
+    pub fn cycles(&self) -> u64 {
+        self.cycles
+    }
+    /// The published form: units of 1024 cycles, wrapping as a u32 (`IdleStats::idle_kcycles`).
+    pub fn kcycles(&self) -> u32 {
+        (self.cycles >> 10) as u32
     }
 }
 
@@ -167,6 +196,12 @@ impl Board {
         put(&self.w[0], s.idle_kcycles);
         self.publish_wakes(&s.wakes);
         put(&self.w[6], s.ticks);
+    }
+    /// The owning hart, its idle time and its tick wakes only (core 0's `Link::idle_wake`; the other words are
+    /// `publish_wakes`'). Two words, not the seven: it runs on every pass of core 0's serve loop.
+    pub fn publish_idle(&self, kcycles: u32, tick_wakes: u32) {
+        put(&self.w[0], kcycles);
+        put(&self.w[1], tick_wakes);
     }
     /// The owning hart, its wake counters only (a hart that meters no idle time or ticks: they stay 0).
     #[inline(always)]
@@ -611,6 +646,39 @@ mod tests {
         // `publish_wakes` leaves the idle time and the ticks alone.
         b.publish_wakes(&Wakes { bell: 9, masked: true, ..Wakes::default() });
         assert_eq!(b.read(), IdleStats { wakes: Wakes { bell: 9, masked: true, ..Wakes::default() }, ..u });
+    }
+
+    #[test]
+    fn an_idle_meter_sums_spans_across_the_low_word_wrap() {
+        let mut m = IdleMeter::new();
+        assert_eq!((m.cycles(), m.kcycles()), (0, 0));
+        m.add_span(1_000, 361_000);
+        assert_eq!(m.cycles(), 360_000);
+        // A span across 2^32 (the low word wraps) and one longer than 2^32 (12 s at 360 MHz) are exact.
+        m.add_span(0xFFFF_FF00, 0x100);
+        assert_eq!(m.cycles(), 360_000 + 0x200);
+        // The sum is u64: it passes 2^32 and 2^42 without wrapping, and the published word wraps as a u32.
+        let mut w = IdleMeter::new();
+        for _ in 0..4 {
+            w.add_span(0, 0xFFFF_F000);
+        }
+        assert_eq!(w.cycles(), 4 * 0xFFFF_F000);
+        assert_eq!(w.kcycles(), ((4 * 0xFFFF_F000u64) >> 10) as u32);
+        let before = w.kcycles();
+        w.add_span(77, 77);
+        assert_eq!(w.kcycles(), before);
+    }
+
+    #[test]
+    fn publish_idle_leaves_the_wakes_alone() {
+        let b = Board::new();
+        b.publish_wakes(&Wakes { bell: 4, ..Wakes::default() });
+        b.publish_idle(9, 3);
+        assert_eq!((b.read().idle_kcycles, b.read().wakes.tick), (9, 3));
+        assert_eq!(b.read().wakes.bell, 4);
+        let mut w = Wakes::new();
+        w.tick_wake();
+        assert_eq!((w.tick, w.bell, w.other), (1, 0, 0));
     }
 
     #[test]

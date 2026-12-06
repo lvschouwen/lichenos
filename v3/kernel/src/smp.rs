@@ -282,6 +282,9 @@ pub struct Link {
     bell: bool,
     /// Core 0's doorbell wakes as `try_recv` saw them.
     wakes: Wakes,
+    /// Core 0's time in `serve`'s `wfi` (#703).
+    #[cfg_attr(feature = "check", allow(dead_code))]
+    idle: ipi::IdleMeter,
 }
 
 /// What core 0 found of core 1 at its first instruction (#692), before `reclaim_core1` reset it: written once by
@@ -380,6 +383,7 @@ pub fn start() -> (Link, hw::core1::Started) {
         stale: 0,
         bell: false,
         wakes: Wakes::new(),
+        idle: ipi::IdleMeter::new(),
     };
     // prod: core 0 never sets MIE, so its doorbell only ends the `wfi` of `serve`. A check build takes interrupts on
     // core 0 (mtrap's wait windows), where the line would be a stray: there only `bringup_ipi` turns it on, for its span.
@@ -407,6 +411,17 @@ impl core::fmt::Display for StartedLine {
 }
 
 impl Link {
+    /// Core 0, `serve`, after its `wfi` that ran from cycle count `before` to `after` (`csr::mcycle`, low word): count the
+    /// idle time and, if `tick` (its tick was pending), the tick wake, and publish both. The doorbell wakes are
+    /// counted in `try_recv` as before; this adds nothing to the wake path.
+    #[cfg(not(feature = "check"))]
+    pub fn idle_wake(&mut self, before: u32, after: u32, tick: bool) {
+        self.idle.add_span(before, after);
+        if tick {
+            self.wakes.tick_wake();
+        }
+        IDLE[0].publish_idle(self.idle.kcycles(), self.wakes.tick);
+    }
     /// Queue a request; waits (bounded by `deadline`, an mtime value) while the queue is full.
     pub fn send(&mut self, m: Msg, deadline: u64) -> bool {
         let mut m = m;
@@ -578,7 +593,7 @@ impl ipi::Inbox for Link {
             self.sleep_on_bell(false);
             kprintln!("kernel: core 0's doorbell stays up after its clear: masked, core 0 polls on its tick");
         }
-        // Core 0 meters no idle time and counts no ticks here (`serve` owns its wfi): only the wakes are published, and
+        // Core 0 meters no idle time and counts no ticks here (`serve` owns its wfi, `idle_wake`): only the wakes, and
         // of those only the words that changed (`Board::publish_wakes`; this runs between the wake and the reply's pop).
         IDLE[0].publish_wakes(&self.wakes);
     }
@@ -644,7 +659,8 @@ static C1_BELL: AtomicBool = AtomicBool::new(false);
 
 /// Each hart's idle counters (#659 review L3/L6), the read-out API for any hart: `smp::IDLE[hart].read()`. Core 1
 /// publishes after every idle wake in `sched::wait_ready` (`idle_woke`): idle cycles, wakes by cause, idle ticks.
-/// Core 0 publishes its doorbell wakes from `Link::try_recv` (no idle time or ticks: `serve` owns its wfi).
+/// Core 0 publishes its doorbell wakes from `Link::try_recv`, and its idle time and tick wakes after the `wfi` of
+/// `serve` (`Link::idle_wake`, #703).
 pub static IDLE: [Board; 2] = [Board::new(), Board::new()];
 
 /// Core 1, `sched::wait_ready`: the `wfi`, with its doorbell able to end it. Core 1's doorbell only (review-659-2e

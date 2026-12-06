@@ -37,9 +37,14 @@ pub(super) fn serve(l: &mut Link) -> ! {
         crate::diag::poll();
         #[cfg(feature = "gfx-bench")]
         let w0 = crate::timebase::now_us();
+        let before = crate::csr::mcycle() as u32;
         hw::trap::wfi();
+        let after = crate::csr::mcycle() as u32;
         #[cfg(feature = "gfx-bench")]
         super::gfxbench::idle_us(crate::timebase::now_us() - w0);
+        // Before the rearm drops the level line: was it the tick that ended the wait (#703)?
+        let tick = hw::clic::line(lichen_kcore::trap::IRQ_MTIMER as usize)[0] & 1 != 0;
+        l.idle_wake(before, after, tick);
         platform::timer_rearm();
     }
 }
