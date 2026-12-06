@@ -69,5 +69,5 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   `agent-wt done` checks against main only: for v3 slots detach + `agent-wt release`; branch deletion is the owner's (`git branch -D` is denied).
 - Badge free: #663 run 3 soak passed (30 h 37 m, closing read on #663 12-06). #616 closed: physical power-on dropped (owner 12-06).
 - Next, in order:
-  1. #659/#661: lifecycle 100/100 PASS on flash; the owner decides what is left before close.
+  1. #703: core 0 idle accounting (split from #659, not a blocker).
   2. #696 deferred.
