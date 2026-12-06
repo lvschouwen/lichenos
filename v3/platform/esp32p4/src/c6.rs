@@ -2,7 +2,7 @@
 //! download mode, high = its own flash), GPIO12 is the C6 EN (reset). Sequences as v2's flasher
 //! (esp-serial-flasher `esp32_uart_enter_bootloader`: reset hold 100 ms, boot hold 50 ms).
 //!
-//! GPIO12 also resets the TCA8418 keyboard chip (#629): every EN pulse here, `enter_rom`, `release` and `hold_reset`,
+//! GPIO12 also resets the TCA8418 keyboard chip (#629): every EN pulse here, `enter_rom`, `reset_pulse` and `hold_reset` (not the level-only `release`),
 //! resets the keyboard controller too, so its configuration has to be written again afterwards.
 use crate::gpio;
 use crate::psram::systimer;
@@ -22,6 +22,8 @@ pub enum Step {
     En(bool),
     WaitUs(u32),
 }
+/// The level-only release (no pulse, no wait): strap high first, then EN high.
+pub const RELEASE: [Step; 2] = [Step::Strap(true), Step::En(true)];
 /// ROM download mode: strap low, EN low, hold, EN high, hold while the ROM samples, strap high.
 pub const ENTER_ROM: [Step; 6] = [
     Step::Strap(false),
@@ -31,17 +33,22 @@ pub const ENTER_ROM: [Step; 6] = [
     Step::WaitUs(BOOT_HOLD_US),
     Step::Strap(true),
 ];
-/// Normal boot from the C6's flash: strap high first, then an EN pulse. The C6 samples the strap when EN rises.
-pub const RELEASE: [Step; 4] = [Step::Strap(true), Step::En(false), Step::WaitUs(RESET_HOLD_US), Step::En(true)];
+/// A reset that boots the C6 from its own flash: strap high first, then an EN pulse. The C6 samples the strap when EN rises.
+pub const RESET_PULSE: [Step; 4] = [Step::Strap(true), Step::En(false), Step::WaitUs(RESET_HOLD_US), Step::En(true)];
 /// Hold the C6 in reset: strap high so the next reset boots normally, EN low and left there.
 pub const HOLD_RESET: [Step; 2] = [Step::Strap(true), Step::En(false)];
 
-/// Wait by SYSTIMER so the delay does not move with the CPU clock; a dead timer falls back to a long spin.
+/// Wait by SYSTIMER so the delay does not move with the CPU clock. A dead timer falls back to a long spin, and a timer
+/// that answers but does not advance ends after a bounded number of polls (each poll takes well over 10 ns, so
+/// 100 polls per microsecond is more than the wait needs).
 fn wait_us(us: u32) {
     match systimer::now_ticks() {
         Some(t0) => {
             let want = us as u64 * systimer::TICKS_PER_US;
-            while systimer::now_ticks().is_some_and(|t| systimer::elapsed(t0, t) < want) {}
+            let mut polls = us as u64 * 100 + 1000;
+            while polls > 0 && systimer::now_ticks().is_some_and(|t| systimer::elapsed(t0, t) < want) {
+                polls -= 1;
+            }
         }
         None => uart::spin(us.saturating_mul(400)), // at least a cycle per 1/400 us
     }
@@ -60,9 +67,14 @@ fn run(steps: &[Step]) {
 pub fn enter_rom() {
     run(&ENTER_ROM);
 }
-/// Strap first, then an EN pulse: the C6 boots its own flash. Blocks about 100 ms. Resets the TCA8418.
+/// Level-only release, as prod boot has always done it: strap high, then EN high, no pulse and no wait. Use it when the
+/// C6 is not running yet (power-on); `reset_pulse` is the one for a running C6.
 pub fn release() {
     run(&RELEASE);
+}
+/// Reset a running C6 so it boots its own flash: strap high, EN pulse. Blocks about 100 ms. Resets the TCA8418.
+pub fn reset_pulse() {
+    run(&RESET_PULSE);
 }
 /// Hold the C6 in reset until `release` or `enter_rom`. Resets the TCA8418 and keeps it in reset.
 pub fn hold_reset() {
@@ -110,10 +122,15 @@ mod tests {
         assert_eq!(ENTER_ROM[2], Step::WaitUs(RESET_HOLD_US));
     }
     #[test]
-    fn release_has_the_strap_high_before_and_when_en_rises() {
-        let t = trace::<3>(&RELEASE);
+    fn reset_pulse_has_the_strap_high_before_and_when_en_rises() {
+        let t = trace::<3>(&RESET_PULSE);
         assert_eq!(t, [(true, true), (true, false), (true, true)]);
-        assert_eq!(RELEASE[0], Step::Strap(true));
+        assert_eq!(RESET_PULSE[0], Step::Strap(true));
+    }
+    #[test]
+    fn release_is_level_only_as_prod_boot_was() {
+        // Byte-for-byte the old order: strap high, EN high, nothing else (no pulse, no wait).
+        assert_eq!(RELEASE, [Step::Strap(true), Step::En(true)]);
     }
     #[test]
     fn hold_reset_ends_with_en_low_and_strap_high() {

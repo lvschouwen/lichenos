@@ -151,7 +151,11 @@ pub mod u1 {
     }
     /// The baud rate a divider gives (rounded down).
     pub const fn actual_baud(sclk_hz: u32, d: Divider) -> u32 {
-        (((sclk_hz as u64) << 4) / (((d.int << 4 | d.frag) * d.sclk_div) as u64)) as u32
+        let den = ((d.int << 4 | d.frag) * d.sclk_div) as u64;
+        if den == 0 {
+            return 0;
+        }
+        (((sclk_hz as u64) << 4) / den) as u32
     }
 
     /// Why `init` did not finish.
@@ -163,6 +167,10 @@ pub mod u1 {
         Update,
     }
 
+    /// Latch the `*_SYNC` registers and wait (bounded) for the strobe to clear.
+    ///
+    /// # Safety
+    /// UART1's clocks must be on (`init` does that first), or the strobe never clears and this returns false.
     unsafe fn update() -> bool {
         write32(REG_UPDATE, 1);
         for _ in 0..UPDATE_POLLS {
@@ -176,8 +184,13 @@ pub mod u1 {
     /// call again to change the baud rate; the FIFOs are emptied each time.
     pub fn init(src: Source, baud: u32) -> Result<(), Error> {
         let d = divider(src.hz(), baud).ok_or(Error::Baud)?;
+        // The pins first, so the FIFO reset below sees an idle-high RX line and the C6 never sees TX float.
+        let _ = gpio::route_output(TX_PIN, sig::U1TXD_OUT, Oen::Peripheral, false);
+        let _ = gpio::configure_pad(RX_PIN, gpio::Pad { input: true, pull: Pull::Up, drive: gpio::Drive::Cap2 });
+        let _ = gpio::route_input(RX_PIN, sig::U1RXD_IN, false);
         // SAFETY: HP_SYS_CLKRST and UART1 registers of this chip, in IDF's order. The clock-control registers are shared
-        // with other peripherals, so each write is a read-modify-write of this UART's bits only.
+        // with other peripherals; each write is a read-modify-write of this UART's bits only, which is only safe while
+        // the boot core is the single writer of HP_SYS_CLKRST (no other core or interrupt touches it).
         unsafe {
             modify32(SOC_CLK_CTRL1, 0, SYS_CLK_EN);
             modify32(SOC_CLK_CTRL2, 0, APB_CLK_EN);
@@ -196,10 +209,6 @@ pub mod u1 {
                 return Err(Error::Update);
             }
         }
-        // The RX pad idles high through its pull-up while the C6 is in reset.
-        let _ = gpio::route_output(TX_PIN, sig::U1TXD_OUT, Oen::Peripheral, false);
-        gpio::configure_pad(RX_PIN, gpio::Pad { input: true, pull: Pull::Up, drive: gpio::Drive::Cap2 });
-        let _ = gpio::route_input(RX_PIN, sig::U1RXD_IN, false);
         Ok(())
     }
 
@@ -269,6 +278,7 @@ pub mod u1 {
         #[test]
         fn unreachable_bauds_are_refused() {
             assert_eq!(divider(40_000_000, 0), None);
+            assert_eq!(actual_baud(40_000_000, Divider { sclk_div: 1, int: 0, frag: 0 }), 0);
             assert_eq!(divider(40_000_000, 40_000_001), None); // divider below 1.0
             assert_eq!(divider(40_000_000, 20_000_000), Some(Divider { sclk_div: 1, int: 2, frag: 0 }));
             assert_eq!(divider(40_000_000, 1), None); // tree divider above 256

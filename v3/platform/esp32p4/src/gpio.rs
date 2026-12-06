@@ -110,11 +110,35 @@ pub const fn pad_word(old: u32, p: Pad) -> u32 {
     w
 }
 /// Set a pad's function, input enable, pull and drive strength.
-pub fn configure_pad(pin: u32, p: Pad) {
-    check_pin(pin);
+pub fn configure_pad(pin: u32, p: Pad) -> Result<(), RouteError> {
+    routable(pin)?;
     let addr = IO_MUX + 4 + 4 * pin as usize;
-    // SAFETY: the IO_MUX word of a valid pad; read-modify-write of this pad only.
+    // SAFETY: the IO_MUX word of a valid, non-reserved pad; read-modify-write of this pad only.
     unsafe { write32(addr, pad_word(read32(addr), p)) };
+    Ok(())
+}
+
+/// Pads the matrix API never routes: UART0 console TX/RX (37, 38) and the C6 EN / strap (12, 13).
+pub const RESERVED_PINS: [u32; 4] = [12, 13, 37, 38];
+const fn reserved(pin: u32) -> bool {
+    let mut i = 0;
+    while i < RESERVED_PINS.len() {
+        if RESERVED_PINS[i] == pin {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+/// Pin check for the routing API: exists and is not the kernel's.
+pub const fn routable(pin: u32) -> Result<(), RouteError> {
+    if pin as usize >= PADS {
+        Err(RouteError::Pin)
+    } else if reserved(pin) {
+        Err(RouteError::Reserved)
+    } else {
+        Ok(())
+    }
 }
 
 /// Why a routing request was refused.
@@ -124,6 +148,9 @@ pub enum RouteError {
     Pin,
     /// A signal number outside what the matrix has for this direction.
     Signal,
+    /// A pad the kernel owns: the console (37, 38) and the C6 EN / boot strap (12, 13, driven only by `c6.rs`). The PSRAM
+    /// and flash interfaces are dedicated pads outside the matrix.
+    Reserved,
     /// A CORE_GPIO signal: U-mode owns that bundle (#609, #622), the kernel never routes a pad to or from it.
     CoreGpio,
 }
@@ -161,17 +188,15 @@ pub const fn in_sel_word(signal: u32, pin: u32, invert: bool) -> Result<u32, Rou
     if signal >= *CORE_GPIO_IN.start() && signal <= *CORE_GPIO_IN.end() {
         return Err(RouteError::CoreGpio);
     }
-    if pin as usize >= PADS {
-        return Err(RouteError::Pin);
+    if let Err(e) = routable(pin) {
+        return Err(e);
     }
     Ok(pin | (1 << 7) | if invert { 1 << 6 } else { 0 })
 }
 /// Route peripheral output `signal` to `pin`. The pad becomes a GPIO-function pad with the input path left as it was;
 /// with `Oen::Gpio` the pad's GPIO_ENABLE bit is set as well.
 pub fn route_output(pin: u32, signal: u32, oen: Oen, invert: bool) -> Result<(), RouteError> {
-    if pin as usize >= PADS {
-        return Err(RouteError::Pin);
-    }
+    routable(pin)?;
     let word = out_sel_word(signal, oen, invert)?;
     let (bank, bit) = bank_bit(pin);
     let mux = IO_MUX + 4 + 4 * pin as usize;
@@ -340,6 +365,12 @@ mod tests {
         assert_eq!(in_sel_word(0, 15, false), Err(RouteError::Signal)); // there is no FUNC0_IN_SEL
         assert_eq!(in_sel_word(256, 15, false), Err(RouteError::Signal));
         assert_eq!(in_sel_word(13, 55, false), Err(RouteError::Pin));
+        for pin in RESERVED_PINS {
+            assert_eq!(in_sel_word(13, pin, false), Err(RouteError::Reserved));
+            assert_eq!(routable(pin), Err(RouteError::Reserved));
+        }
+        assert_eq!(routable(16), Ok(()));
+        assert_eq!(routable(15), Ok(()));
         assert_eq!(in_sel_word(214, 1, false), Err(RouteError::CoreGpio));
         assert_eq!(in_sel_word(245, 1, false), Err(RouteError::CoreGpio));
         assert_eq!(in_sel_word(246, 1, false), Ok(1 | 1 << 7));

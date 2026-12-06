@@ -441,7 +441,7 @@ mod tests {
 /// (esp_hal_sd/esp32p4) and `hp_sys_clkrst_reg.h` / `lp_clkrst_reg.h` (hw_ver1).
 pub mod sdmmc {
     use super::HP_CLKRST;
-    use crate::mmio::modify32;
+    use crate::mmio::{modify32, read32};
 
     // HP_SYS_CLKRST SOC_CLK_CTRL1 (+0x18): SDMMC_SYS_CLK_EN bit 14.
     const SOC_CLK_CTRL1: usize = HP_CLKRST + 0x18;
@@ -464,7 +464,9 @@ pub mod sdmmc {
     /// The widest divider the 4-bit edge fields can express.
     pub const DIV_MAX: u32 = 16;
 
-    /// The divider words: the clock is high for `h + 1` and low for `l + 1` source cycles, `n` the period minus one.
+    /// The divider words as IDF programs them (EDGE_H / EDGE_N / EDGE_L of PERI_CLK_CTRL02): edge positions within the
+    /// divided period, counted in source cycles from zero, `n` being the last cycle (period minus one). The header does not
+    /// document them further, so the values are IDF's and nothing else is promised.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Edges {
         pub h: u32,
@@ -486,21 +488,30 @@ pub mod sdmmc {
     }
     /// The host clock the controller sees for `div`.
     pub const fn host_hz(div: u32) -> u32 {
-        SOURCE_HZ / div
+        match SOURCE_HZ.checked_div(div) {
+            Some(hz) => hz,
+            None => 0,
+        }
     }
     pub const fn edges_word(e: Edges) -> u32 {
         e.l << 9 | e.h << 13 | e.n << 17
     }
 
-    /// Gate the controller on, pulse its reset and select PLL_F160M as the source. The divider is `set_div`'s.
-    pub fn enable() {
+    /// Gate the controller on, pulse its reset (only when the gate was off) and select PLL_F160M as the source. The
+    /// divider is `set_div`'s. Exactly one owner calls this, #722's host core (slot 0 and slot 1 share the controller);
+    /// a second call is harmless, it skips the reset so it cannot wipe a running host. Returns whether it reset.
+    pub fn enable() -> bool {
         // SAFETY: HP_SYS_CLKRST / LP_CLKRST bits of the SDMMC host, read-modify-write of those bits only, in IDF's order
-        // (bus clock, reset, source). Nothing else uses the controller yet.
+        // (bus clock, reset, source). HP_SYS_CLKRST has the boot core as its single writer here.
         unsafe {
+            let fresh = read32(SOC_CLK_CTRL1) & SYS_CLK_EN == 0;
             modify32(SOC_CLK_CTRL1, 0, SYS_CLK_EN);
-            modify32(LP_RST_CTRL, 0, RST_EN);
-            modify32(LP_RST_CTRL, RST_EN, 0);
+            if fresh {
+                modify32(LP_RST_CTRL, 0, RST_EN);
+                modify32(LP_RST_CTRL, RST_EN, 0);
+            }
             modify32(CTRL01, SRC_SEL, LS_CLK_EN);
+            fresh
         }
     }
     /// Set the host clock divider (`edges`), latched by the update strobe.
@@ -535,6 +546,7 @@ pub mod sdmmc {
             assert_eq!(edges(3), Some(Edges { h: 0, n: 2, l: 2, hs: false }));
             assert_eq!(edges(16), Some(Edges { h: 7, n: 15, l: 15, hs: false }));
             assert_eq!(host_hz(2), 80_000_000);
+            assert_eq!(host_hz(0), 0);
         }
         #[test]
         fn edges_fit_their_fields() {
