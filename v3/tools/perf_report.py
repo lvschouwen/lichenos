@@ -65,6 +65,8 @@ def status_of(t, value):
     if value is None:
         return "-"
     tgt, d = target_of(t), t["direction"]
+    if t.get("pending"):
+        return "no target yet"
     if tgt is None:
         return "no-target"
     if "stretch" in t and not worse(d, value, float(t["stretch"])):

@@ -147,9 +147,21 @@ class RealFiles(unittest.TestCase):
             self.assertIn(m["direction"], ("lower", "higher"), name)
             self.assertTrue(m["key"], name)
             self.assertIn("v2", m, name)
-            self.assertTrue("target" in m or "target_pct" in m, name)
+            if m.get("pending"):
+                self.assertFalse("target" in m or "target_pct" in m, f"{name}: pending with a target")
+            else:
+                self.assertTrue("target" in m or "target_pct" in m, name)
             if isinstance(m["v2"], str):
                 self.assertEqual(m["v2"], "todo", name)
+
+    def test_pending_metric_reports_no_target_yet(self):
+        t = {"direction": "lower", "key": "ms", "v2": "todo", "pending": True}
+        self.assertEqual(pr.status_of(t, 1234.0), "no target yet")
+        self.assertEqual(pr.status_of(t, None), "-")
+        rows, reg = pr.evaluate({"b.k": t}, {}, {"b.k": {"ms": 1234.0}}, "t1")
+        self.assertEqual((rows["b.k"]["status"] if isinstance(rows, dict) else rows[0]["status"]), "no target yet")
+        self.assertEqual(reg, [])
+        self.assertIsNone(pr.target_of(t))
 
     def test_dma_goals(self):
         t = pr.load_toml(REAL / "targets.toml")

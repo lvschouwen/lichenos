@@ -186,6 +186,14 @@ mod tests {
     }
 
     #[test]
+    fn same_cycles_scale_with_the_cpu_clock() {
+        // #663: the fault samples are mcycle; a CPU at 120 MHz takes three times as long as at 360 MHz for them, so
+        // converting at the wrong clock (the mtime rate, say) is off by exactly that factor.
+        assert_eq!(cycles_to_us100(7200, 360_000_000), 2000);
+        assert_eq!(cycles_to_us100(7200, 120_000_000), 6000);
+        assert_eq!(cycles_to_us(7200, 120_000_000), 3 * cycles_to_us(7200, 360_000_000));
+    }
+    #[test]
     fn fault_containment_units() {
         // 1800 cycles at 360 MHz are 5 us; 36 000 are 100 us, written as ms with three decimals.
         assert_eq!(cycles_to_us(1800, 360_000_000), 5);

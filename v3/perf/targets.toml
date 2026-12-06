@@ -8,6 +8,7 @@
 # target_pct  relative goal in percent against v2 (negative = lower than v2)
 # stretch     optional stretch goal
 # milestone   optional interim goal short of the target; a miss that meets it reports `milestone` (#689)
+# pending     true: measured but no target yet (no `target`); the report says "no target yet" and never fails it
 # ratchet     true once the metric is measurable on a v3 build; only then can it fail the gate
 # tolerance_pct  allowed worsening against best.toml before the ratchet fails (default 5)
 # Metrics for subsystems that do not exist yet stay ratchet = false and never block bring-up.
@@ -25,13 +26,13 @@ ratchet = false
 
 ["boot.kernel_ready"]
 # Stage jump (BootInfo mtime) to the `kernel ready` line, printed by prod's boot (#663): the kernel's own boot only, the
-# ROM and the stage come before it. The target is a placeholder inside boot.first_frame's 2000 ms (the report format needs
-# one), not a measurement: set it from the first flashed prod reading (run 4).
+# ROM and the stage come before it. `pending = true`: no target until the first prod boot from flash has been measured
+# (the wave bench); the report then says "no target yet" and never passes or fails it.
 key = "ms"
 direction = "lower"
 v2 = "todo"
 v2_source = "n/a, v2 has no comparable stamp (#205 stamps the first frame, boot.first_frame)"
-target = 1000
+pending = true
 ratchet = false
 
 ["boot.launcher"]

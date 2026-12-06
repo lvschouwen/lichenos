@@ -241,7 +241,7 @@ fn clic1_sweep(t: &mut Tally) {
 /// CPU clock from mcycle against mtime over 2 ms, at the mtime rate measured against SYSTIMER at boot (#654), so the
 /// result is anchored to the fixed 16 MHz reference. Clears mcountinhibit.CY first if a boot stage left mcycle stopped.
 /// Returns (hz, mcountinhibit as found).
-fn cpu_hz() -> (u64, u32) {
+pub(crate) fn cpu_hz() -> (u64, u32) {
     let inhibit = smp::mcountinhibit();
     if inhibit & 1 != 0 {
         smp::uninhibit_mcycle();

@@ -83,6 +83,8 @@ pub struct Target {
     pub milestone: Option<f64>,
     pub ratchet: bool,
     pub tol: f64,
+    /// Not measured on a real boot yet (`pending = true`, no target): reported as "no target yet", never pass or fail.
+    pub pending: bool,
 }
 
 pub fn targets(t: &Table) -> Result<BTreeMap<String, Target>, String> {
@@ -99,6 +101,12 @@ pub fn targets(t: &Table) -> Result<BTreeMap<String, Target>, String> {
         let v2 = num("v2");
         let target = num("target").or_else(|| Some(v2? * (1.0 + num("target_pct")? / 100.0)));
         let ratchet = matches!(m.get("ratchet"), Some(Value::Bool(true)));
+        let pending = matches!(m.get("pending"), Some(Value::Bool(true)));
+        if pending && (m.contains_key("target") || m.contains_key("target_pct")) {
+            return Err(format!(
+                "{name}: pending = true with a target (a pending metric has none until it is measured)"
+            ));
+        }
         out.insert(
             name.clone(),
             Target {
@@ -110,6 +118,7 @@ pub fn targets(t: &Table) -> Result<BTreeMap<String, Target>, String> {
                 milestone: num("milestone"),
                 ratchet,
                 tol: num("tolerance_pct").unwrap_or(DEFAULT_TOL),
+                pending,
             },
         );
     }
@@ -144,6 +153,9 @@ fn beyond_tolerance(lower_better: bool, now: f64, best: f64, tol_pct: f64) -> bo
 
 fn status_of(t: &Target, value: Option<f64>) -> &'static str {
     let Some(v) = value else { return "-" };
+    if t.pending {
+        return "no target yet";
+    }
     let Some(tgt) = t.target else { return "no-target" };
     if t.stretch.is_some_and(|s| !worse(t.lower_better, v, s)) {
         return "stretch";
@@ -441,6 +453,16 @@ mod tests {
     }
 
     #[test]
+    fn pending_metric_has_no_target_yet() {
+        let src = "[\"b.k\"]\nkey = \"ms\"\ndirection = \"lower\"\nv2 = \"todo\"\npending = true\nratchet = false\n";
+        let t = targets(&minitoml::parse(src).unwrap()).unwrap();
+        assert_eq!(status_of(&t["b.k"], Some(1234.0)), "no target yet");
+        assert_eq!(status_of(&t["b.k"], None), "-");
+        let bad = format!("{src}target = 1000\n");
+        assert!(targets(&minitoml::parse(&bad).unwrap()).unwrap_err().contains("pending"));
+    }
+
+    #[test]
     fn not_ratcheted_never_fails() {
         let (_, reg) = rows(&m(&[("boot.first_frame", "ms", 9999.0)]), &[("boot.first_frame", 1.0)]);
         assert!(reg.is_empty());
@@ -491,7 +513,9 @@ mod tests {
         for (name, v) in &raw {
             let mt = v.as_table().unwrap();
             assert!(mt.contains_key("v2"), "{name}");
-            assert!(mt.contains_key("target") || mt.contains_key("target_pct"), "{name}");
+            let has_target = mt.contains_key("target") || mt.contains_key("target_pct");
+            // a pending metric has no target yet, every other one has (targets() rejects pending with a target)
+            assert_eq!(has_target, !tg[name].pending, "{name}");
             if let Some(s) = mt["v2"].as_str() {
                 assert_eq!(s, "todo", "{name}");
             }

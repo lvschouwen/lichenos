@@ -283,7 +283,10 @@ mod stage {
     #[cfg(feature = "perf")]
     fn fault_line(p: &mut sched::SwitchPerf) {
         use lichen_kcore::perf::{self, Ms3, Us100};
-        let hz = crate::timebase::hz();
+        // Core 1's mcycle counts CPU cycles, whatever the mtime rate is: the CPU clock, measured now (mcycle against
+        // mtime). The clock cannot change during the run: `timebase::switch` halts once core 1 has started, and the
+        // stage runs after it.
+        let hz = crate::bringup_core1::cpu_hz().0;
         let s = &mut p.fault.buf[..p.fault.n];
         let n = s.len();
         let (lo, hi) = (s.iter().copied().min().unwrap_or(0), s.iter().copied().max().unwrap_or(0));
@@ -294,7 +297,7 @@ mod stage {
         let us = |c: u32| Us100(perf::cycles_to_us100(c, hz));
         crate::kprintln!(
             "perf: kernel.fault_containment = core 1 U fault, trap entry stamp to the next process scheduled (victim \
-             ended, PSRAM view dropped, PMP reloaded; restore and mret not included); cycles at the mtime rate"
+             ended, PSRAM view dropped, PMP reloaded; restore and mret not included); cycles at the measured CPU clock"
         );
         crate::kprintln!(
             "PERF kernel.fault_containment median_us={} p95_us={} min_us={} max_us={} p95_ms={} n={n} median_cycles={med} \
