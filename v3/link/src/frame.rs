@@ -119,10 +119,12 @@ pub enum Refusal {
     BadControl,
     /// A well-formed message that is not allowed here (wrong role, state, direction or handshake fields).
     NotAllowed,
+    /// Local, not a peer fault: the caller's reply buffer cannot hold the answer (see `link::REPLY_MIN`).
+    ReplyBuffer,
 }
 
 impl Refusal {
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 18;
 }
 
 /// The decoded header of a frame; the length is the payload slice's.

@@ -4,8 +4,8 @@
 //! | type | name      | layout after the type byte                                                              |
 //! |------|-----------|-----------------------------------------------------------------------------------------|
 //! | 1    | HELLO     | major u8, minor u8, caps u32, max_frame u16, window u16, credits 7 x u16, nonce u32, build_id u32 |
-//! | 2    | HELLO_ACK | the HELLO layout (the answerer's values), then echo u32 (the HELLO nonce)               |
-//! | 3    | REFUSE    | reason u8 (1 major, 2 caps, 3 frame, 4 nonce), major u8, minor u8 (the refuser's)       |
+//! | 2    | HELLO_ACK | the HELLO layout (the answerer's values), then echo u32 (the HELLO nonce), session u16  |
+//! | 3    | REFUSE    | reason u8 (1 major, 2 caps, 3 frame, 4 nonce), major u8, minor u8 (the refuser's), echo u32 |
 //! | 4    | IDENT_REQ | nothing                                                                                 |
 //! | 5    | IDENT     | chip u8, major u8, minor u8, build_id u32, md5 16 B, free_heap u32, min_heap u32        |
 //!
@@ -71,8 +71,8 @@ pub struct Ident {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
     Hello(Hello),
-    HelloAck { hello: Hello, echo: u32 },
-    Refuse { reason: RefuseReason, major: u8, minor: u8 },
+    HelloAck { hello: Hello, echo: u32, session: u16 },
+    Refuse { reason: RefuseReason, major: u8, minor: u8, echo: u32 },
     IdentReq,
     Ident(Ident),
 }
@@ -149,12 +149,16 @@ impl Control {
                 w.put(&[T_HELLO])?;
                 put_hello(&mut w, h)?;
             }
-            Control::HelloAck { hello, echo } => {
+            Control::HelloAck { hello, echo, session } => {
                 w.put(&[T_HELLO_ACK])?;
                 put_hello(&mut w, hello)?;
                 w.put(&echo.to_le_bytes())?;
+                w.put(&session.to_le_bytes())?;
             }
-            Control::Refuse { reason, major, minor } => w.put(&[T_REFUSE, *reason as u8, *major, *minor])?,
+            Control::Refuse { reason, major, minor, echo } => {
+                w.put(&[T_REFUSE, *reason as u8, *major, *minor])?;
+                w.put(&echo.to_le_bytes())?;
+            }
             Control::IdentReq => w.put(&[T_IDENT_REQ])?,
             Control::Ident(i) => {
                 w.put(&[T_IDENT, i.chip, i.major, i.minor])?;
@@ -174,9 +178,14 @@ impl Control {
             T_HELLO => Control::Hello(get_hello(&mut r)?),
             T_HELLO_ACK => {
                 let hello = get_hello(&mut r)?;
-                Control::HelloAck { hello, echo: r.u32()? }
+                Control::HelloAck { hello, echo: r.u32()?, session: r.u16()? }
             }
-            T_REFUSE => Control::Refuse { reason: RefuseReason::from_u8(r.u8()?)?, major: r.u8()?, minor: r.u8()? },
+            T_REFUSE => Control::Refuse {
+                reason: RefuseReason::from_u8(r.u8()?)?,
+                major: r.u8()?,
+                minor: r.u8()?,
+                echo: r.u32()?,
+            },
             T_IDENT_REQ => Control::IdentReq,
             T_IDENT => {
                 let (chip, major, minor, build_id) = (r.u8()?, r.u8()?, r.u8()?, r.u32()?);
@@ -212,8 +221,8 @@ mod tests {
     fn sizes() {
         let mut b = [0u8; MAX_CONTROL];
         assert_eq!(Control::Hello(hello()).encode(&mut b), Some(33));
-        assert_eq!(Control::HelloAck { hello: hello(), echo: 1 }.encode(&mut b), Some(37));
-        assert_eq!(Control::Refuse { reason: RefuseReason::Caps, major: 1, minor: 0 }.encode(&mut b), Some(4));
+        assert_eq!(Control::HelloAck { hello: hello(), echo: 1, session: 2 }.encode(&mut b), Some(39));
+        assert_eq!(Control::Refuse { reason: RefuseReason::Caps, major: 1, minor: 0, echo: 3 }.encode(&mut b), Some(8));
         assert_eq!(Control::IdentReq.encode(&mut b), Some(1));
         let i = Ident { chip: 1, major: 1, minor: 0, build_id: 2, md5: [3; 16], free_heap: 4, min_heap: 5 };
         assert_eq!(Control::Ident(i).encode(&mut b), Some(32));
@@ -226,7 +235,7 @@ mod tests {
         let n = Control::IdentReq.encode(&mut b).unwrap();
         assert!(Control::decode(&b[..n]).is_some());
         assert!(Control::decode(&[T_IDENT_REQ, 0]).is_none());
-        assert!(Control::decode(&[T_REFUSE, 9, 1, 0]).is_none());
+        assert!(Control::decode(&[T_REFUSE, 9, 1, 0, 0, 0, 0, 0]).is_none());
         assert!(Control::decode(&[]).is_none());
         assert!(Control::decode(&[99]).is_none());
     }

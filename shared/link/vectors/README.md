@@ -16,7 +16,7 @@ little endian. Maximum frame 1536 bytes (three 512-byte SDIO blocks), header 22 
 
 | off | size | field   | meaning |
 |-----|------|---------|---------|
-| 0   | 1    | major   | protocol major (1). The only byte that is a contract across majors. |
+| 0   | 1    | major   | protocol major (1). |
 | 1   | 1    | minor   | protocol minor (0); informational, a different minor is accepted. |
 | 2   | 1    | channel | 0 control, 1 diag, 2 backlight, 3 lora, 4 wifi, 5 hci, 6 image (reserved). Append-only. |
 | 3   | 1    | flags   | reserved, must be 0. |
@@ -24,7 +24,7 @@ little endian. Maximum frame 1536 bytes (three 512-byte SDIO blocks), header 22 
 | 6   | 2    | session | 0 during the handshake; afterwards a tag derived from both nonces (never 0). |
 | 8   | 4    | seq     | per-direction sequence number of this frame. |
 | 12  | 4    | ack     | cumulative: the next sequence number the sender expects from the receiver. |
-| 16  | 2    | credit  | credits granted to the receiver for `channel`, added to the credits it holds. |
+| 16  | 2    | credit  | cumulative credits the sender has granted the receiver on `channel` since the session began, mod 2^16 (0 in handshake frames). |
 | 18  | 4    | crc     | CRC-32 over bytes 0..18 followed by the payload. |
 
 CRC-32 is the IEEE 802.3 one: reflected, polynomial 0xEDB88320, initial value 0xFFFFFFFF, final xor 0xFFFFFFFF,
@@ -66,13 +66,17 @@ waiting) is `NotAllowed`; a HELLO_ACK echoing a nonce other than the host's is `
 A refused frame changes no link state; it only bumps its counter. Consequence: a refused payload frame that was in
 sequence does not advance the receiver, so every later frame from that sender is a `Gap` until a new handshake.
 
+Fixed across every major, so a newer-major HELLO can still be recognised and answered: byte 0 (major), length at 4..6,
+CRC at 18..22, the CRC parameters, the header length of 22, channel 0 with session 0 for handshake frames and the
+first payload byte (message type; HELLO is 1). Everything else may change with a major.
+
 ## Control messages (channel 0, first payload byte = type)
 
 | type | name      | layout after the type byte |
 |------|-----------|----------------------------|
 | 1    | HELLO     | major u8, minor u8, caps u32, max_frame u16, window u16, credits 7 x u16, nonce u32, build_id u32 (33 bytes in all) |
-| 2    | HELLO_ACK | the HELLO layout with the answerer's values, then echo u32 = the HELLO's nonce (37 bytes) |
-| 3    | REFUSE    | reason u8 (1 major, 2 caps, 3 frame, 4 nonce), major u8, minor u8 of the refuser (4 bytes) |
+| 2    | HELLO_ACK | the HELLO layout with the answerer's values, then echo u32 = the HELLO's nonce, session u16 = the session tag (39 bytes) |
+| 3    | REFUSE    | reason u8 (1 major, 2 caps, 3 frame, 4 nonce), major u8, minor u8 of the refuser, echo u32 = the refused HELLO's nonce (8 bytes; echo 0 when the HELLO's major is foreign and its nonce position is unknown) |
 | 4    | IDENT_REQ | nothing (1 byte) |
 | 5    | IDENT     | chip u8, major u8, minor u8, build_id u32, md5 16 bytes, free_heap u32, min_heap u32 (32 bytes) |
 
@@ -85,13 +89,15 @@ accepts. The IDENT message carries no MAC address.
 
 The host (P4) sends HELLO, the device (C6) answers HELLO_ACK or REFUSE. HELLO, HELLO_ACK and REFUSE use session 0,
 channel 0, seq 0, ack 0, credit 0. Device checks, first failure wins: major (header or body) -> `major_mismatch`;
-nonce equal to the last accepted one -> `nonce`; the intersection of caps lacks control or a capability the device
+nonce equal to one of the last 4 accepted ones (a ring; older nonces are accepted again) -> `nonce`; the intersection of caps lacks control or a capability the device
 requires -> `caps`; the agreed frame size (the smaller max_frame) below 128, window 0 or control credits 0 ->
 `frame`. A refused HELLO leaves an established session alone. Agreed: caps = intersection, max_frame = the smaller.
-A host that retries after a lost HELLO_ACK must use a fresh nonce.
+A host that retries after a lost HELLO_ACK must use a fresh nonce. A host that waits for an answer accepts a REFUSE only when its echo equals the nonce of its current HELLO, else it ignores it as `StaleSession` (it answers an earlier attempt). A REFUSE whose header major is foreign (no echo possible) ends the wait.
 
-After HELLO_ACK both ends use session tag = fold16(host_nonce ^ rotl32(device_nonce, 13)) (0 becomes 1), and both
-sequence numbers restart at 0. A new accepted HELLO voids every in-flight sequence of the old session.
+The device chooses the session tag and sends it in HELLO_ACK; the host adopts it (0 is refused as `frame`). The device
+computes x = host_nonce ^ rotl32(device_nonce, 13) (u32), t = (x >> 16) ^ (x & 0xFFFF) (u16); if t is 0 it becomes 1;
+if t equals the tag of the device's previous session it is incremented by 1 (a result of 0 becomes 1), so a new
+session never reuses the old tag. Both sequence numbers restart at 0 and all credit totals at 0. A new accepted HELLO voids every in-flight sequence of the old session.
 
 ## Sequence, credits and window
 
@@ -102,7 +108,13 @@ sequence numbers restart at 0. A new accepted HELLO voids every in-flight sequen
 - `ack` must lie between the oldest unacked seq and the next seq to send, else `BadAck`.
 - The window is frames sent and not yet acked. A sender without credit or window gets `WouldBlock` and keeps the
   frame; a receiver refuses a data frame without credit (`CreditOverflow`) or beyond its window (`WindowOverflow`).
-- A receiver grants credit only for free buffers and never above the maximum it announced in HELLO.
+- A receiver grants credit only for free buffers and never above the maximum it announced in HELLO. The credit
+  field is cumulative: a receiving end keeps the last total it saw per channel, adds `field - seen` (mod 2^16) to its
+  credit, and refuses `CreditOverflow` if that would exceed the announced maximum. So a duplicated frame grants
+  nothing twice. Every frame on a channel (data or carrier) carries that channel's current total.
+- A frame is committed when it is built: the sender's seq, credit and ack bookkeeping advance, so it must transmit
+  the frame or declare the link lost and handshake again.
+- `ReplyBuffer` is a local refusal, never on the wire: the reply buffer of the receive call was smaller than 22 + 40.
 
 ## Vector files
 
@@ -113,10 +125,11 @@ Lines starting with `#` are comments; every other line is `field | field | ...` 
 - `control.txt`: `name | control payload hex | expected`: `refuse BadControl` or the decoded message
   (`HELLO ...`, `HELLO_ACK ...`, `REFUSE ...`, `IDENT_REQ`, `IDENT ...`).
 - `handshake.txt`: `scenario | direction | frame hex | what the receiving end concludes`. Every scenario starts with
-  fresh links: a device (C6) with caps 0x7f (scenario `caps-intersection`: 0x1f), max_frame 1536, window 4, credits
-  per channel 2,2,2,4,4,2,2, build_id 0xaabbccdd and local nonce 0x55667788; the host has the same config and sends
+  fresh links: a device (C6) with caps 0x7f, max_frame 1536, window 4, credits per channel 2,2,2,4,4,2,2 (scenario
+  `caps-intersection`: caps 0x1f; `stale-refuse`: the device requires caps 0x08 and the host has only caps 0x01;
+  `window-and-frame-size`: device max_frame 512 and 8 lora credits), build_id 0xaabbccdd and local nonce 0x55667788; the host has the same config and sends
   HELLO with nonce 0x11223344. A device implementation feeds every `H->D` line to its receive path, and must
   conclude exactly the note (`device Up caps=... `, `device refuse Duplicate`, `device Refused Nonce local=true`,
   ...) and answer with exactly the next `D->H` line when it has a reply. The `D->H` notes are what a host
   concludes and are for the host driver's tests (they come from the Rust host, which in `session-refusals` and
-  `caps-intersection` is not replayed). Scenario `session-refusals` pins the session-frame order above.
+  `caps-intersection` is not replayed). Scenario `session-refusals`, `not-up` and `window-and-frame-size` pin the session-frame order above.

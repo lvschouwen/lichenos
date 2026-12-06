@@ -157,9 +157,11 @@ fn describe_control(p: &[u8]) -> String {
     match Control::decode(p) {
         None => "refuse BadControl".into(),
         Some(Control::Hello(h)) => format!("HELLO {}", hello_fields(&h)),
-        Some(Control::HelloAck { hello, echo }) => format!("HELLO_ACK {} echo={echo:#010x}", hello_fields(&hello)),
-        Some(Control::Refuse { reason, major, minor }) => {
-            format!("REFUSE reason={reason:?} major={major} minor={minor}")
+        Some(Control::HelloAck { hello, echo, session }) => {
+            format!("HELLO_ACK {} echo={echo:#010x} session={session:#06x}", hello_fields(&hello))
+        }
+        Some(Control::Refuse { reason, major, minor, echo }) => {
+            format!("REFUSE reason={reason:?} major={major} minor={minor} echo={echo:#010x}")
         }
         Some(Control::IdentReq) => "IDENT_REQ".into(),
         Some(Control::Ident(i)) => format!(
@@ -199,7 +201,7 @@ fn control_cases() -> Vec<(&'static str, Vec<u8>)> {
     let hello = enc(Control::Hello(hello_body()));
     let mut hello_extra = hello.clone();
     hello_extra.push(0);
-    let mut bad_reason = enc(Control::Refuse { reason: RefuseReason::Caps, major: 1, minor: 0 });
+    let mut bad_reason = enc(Control::Refuse { reason: RefuseReason::Caps, major: 1, minor: 0, echo: 0x1122_3344 });
     bad_reason[1] = 9;
     vec![
         ("hello", hello.clone()),
@@ -207,12 +209,19 @@ fn control_cases() -> Vec<(&'static str, Vec<u8>)> {
         ("hello-major-2", enc(Control::Hello(Hello { major: 2, ..hello_body() }))),
         (
             "hello-ack",
-            enc(Control::HelloAck { hello: Hello { nonce: 0x5566_7788, ..hello_body() }, echo: 0x1122_3344 }),
+            enc(Control::HelloAck {
+                hello: Hello { nonce: 0x5566_7788, ..hello_body() },
+                echo: 0x1122_3344,
+                session: 0x3be6,
+            }),
         ),
-        ("refuse-major", enc(Control::Refuse { reason: RefuseReason::MajorMismatch, major: 1, minor: 0 })),
-        ("refuse-caps", enc(Control::Refuse { reason: RefuseReason::Caps, major: 1, minor: 0 })),
-        ("refuse-frame", enc(Control::Refuse { reason: RefuseReason::Frame, major: 1, minor: 0 })),
-        ("refuse-nonce", enc(Control::Refuse { reason: RefuseReason::Nonce, major: 1, minor: 0 })),
+        (
+            "refuse-major",
+            enc(Control::Refuse { reason: RefuseReason::MajorMismatch, major: 1, minor: 0, echo: 0x1122_3344 }),
+        ),
+        ("refuse-caps", enc(Control::Refuse { reason: RefuseReason::Caps, major: 1, minor: 0, echo: 0x1122_3344 })),
+        ("refuse-frame", enc(Control::Refuse { reason: RefuseReason::Frame, major: 1, minor: 0, echo: 0x1122_3344 })),
+        ("refuse-nonce", enc(Control::Refuse { reason: RefuseReason::Nonce, major: 1, minor: 0, echo: 0x1122_3344 })),
         ("ident-req", enc(Control::IdentReq)),
         ("ident", enc(Control::Ident(ident()))),
         ("bad-empty", vec![]),
@@ -238,6 +247,20 @@ fn host_cfg() -> Config {
 /// `device` is the config of the C6 end; the transcript uses caps without BT and image for the narrow scenario.
 fn dev_cfg(caps: u32) -> Config {
     Config { caps, ..host_cfg() }
+}
+
+/// The configs of a scenario: (host, device). The README lists them.
+fn cfgs(name: &str) -> (Config, Config) {
+    match name {
+        "caps-intersection" => (host_cfg(), dev_cfg(0x7F & !(1 << 5) & !(1 << 6))),
+        "stale-refuse" => (Config { caps: 0x01, ..host_cfg() }, Config { required: 1 << 3, ..dev_cfg(0x7F) }),
+        "window-and-frame-size" => {
+            let mut d = Config { max_frame: 512, ..dev_cfg(0x7F) };
+            d.credits[3] = 8;
+            (host_cfg(), d)
+        }
+        _ => (host_cfg(), dev_cfg(0x7F)),
+    }
 }
 
 fn describe_rx(who: &str, r: Result<lichen_link::link::Rx<'_>, Refusal>) -> (String, usize) {
@@ -266,7 +289,8 @@ fn describe_rx(who: &str, r: Result<lichen_link::link::Rx<'_>, Refusal>) -> (Str
 }
 
 /// One scenario: scripted host actions, the device answering; every frame is recorded in order.
-fn scenario(name: &str, host: Config, dev: Config, script: &dyn Fn(&mut Rec)) -> Vec<String> {
+fn scenario(name: &str, script: &dyn Fn(&mut Rec)) -> Vec<String> {
+    let (host, dev) = cfgs(name);
     let mut rec =
         Rec { name: name.into(), host: Link::new(Role::Host, host), dev: Link::new(Role::Device, dev), lines: vec![] };
     rec.dev.set_nonce(0x5566_7788);
@@ -307,7 +331,7 @@ impl Rec {
 
 fn transcripts() -> Vec<String> {
     let mut out = vec![];
-    out.extend(scenario("handshake-and-traffic", host_cfg(), dev_cfg(0x7F), &|r| {
+    out.extend(scenario("handshake-and-traffic", &|r| {
         let h = r.hello(0x1122_3344);
         r.h2d(&h);
         let mut b = [0u8; 2048];
@@ -320,7 +344,7 @@ fn transcripts() -> Vec<String> {
         r.h2d(&f);
         r.h2d(&f); // the same frame again: a duplicate
     }));
-    out.extend(scenario("caps-intersection", host_cfg(), dev_cfg(0x7F & !(1 << 5) & !(1 << 6)), &|r| {
+    out.extend(scenario("caps-intersection", &|r| {
         let h = r.hello(0x1122_3344);
         r.h2d(&h);
         let mut b = [0u8; 2048];
@@ -331,14 +355,14 @@ fn transcripts() -> Vec<String> {
         r.h2d(&Raw { session: s, seq: 9, ack: 0, credit: 0, ..Raw::new(5, b"x") }.bytes());
         // channel off wins over a wrong seq
     }));
-    out.extend(scenario("replayed-nonce", host_cfg(), dev_cfg(0x7F), &|r| {
+    out.extend(scenario("replayed-nonce", &|r| {
         let h = r.hello(0x1122_3344);
         r.h2d(&h);
         r.h2d(&h); // the same HELLO again: refused, the session stays
         let h2 = r.hello(0x1122_3345);
         r.h2d(&h2); // a fresh nonce restarts the session
     }));
-    out.extend(scenario("session-refusals", host_cfg(), dev_cfg(0x7F), &|r| {
+    out.extend(scenario("session-refusals", &|r| {
         let h = r.hello(0x1122_3344);
         r.h2d(&h);
         let s = r.dev.session();
@@ -364,7 +388,32 @@ fn transcripts() -> Vec<String> {
         let n = r.host.send(Channel::Lora, &[7], &mut b).unwrap();
         r.h2d(&b[..n]); // the real next frame (seq 2) is accepted
     }));
-    out.extend(scenario("major-mismatch", host_cfg(), dev_cfg(0x7F), &|r| {
+    out.extend(scenario("not-up", &|r| {
+        let forged = Raw { session: 0x1234, seq: 0, ack: 0, credit: 0, ..Raw::new(3, b"x") }.bytes();
+        r.h2d(&forged); // a session frame before any handshake
+    }));
+    out.extend(scenario("stale-refuse", &|r| {
+        let first = r.hello(0x1122_3344);
+        let retry = r.hello(0x1122_3345); // the host timed out and tries again with a fresh nonce
+        r.h2d(&first); // the late REFUSE of the first attempt must not end the second
+        r.h2d(&retry);
+    }));
+    out.extend(scenario("window-and-frame-size", &|r| {
+        let h = r.hello(0x1122_3344);
+        r.h2d(&h);
+        let s = r.dev.session();
+        let mut b = [0u8; 2048];
+        for i in 0..4u8 {
+            let n = r.host.send(Channel::Lora, &[i], &mut b).unwrap();
+            r.h2d(&b[..n]);
+        }
+        // the device has not acked: a fifth frame is beyond its window of 4 although it has the credit
+        r.h2d(&Raw { session: s, seq: 4, ack: 0, credit: 0, ..Raw::new(3, b"x") }.bytes());
+        // the agreed frame size is 512: the largest payload is 490
+        r.h2d(&Raw { session: s, seq: 4, ack: 0, credit: 0, ..Raw::new(3, &[0x55; 491]) }.bytes());
+        r.h2d(&Raw { session: s, seq: 4, ack: 0, credit: 0, ..Raw::new(3, &[0x55; 490]) }.bytes());
+    }));
+    out.extend(scenario("major-mismatch", &|r| {
         let _ = r.hello(0x1122_3344); // the host waits for the answer, as a real one would
         let mut body = [0u8; 48];
         let n = Control::Hello(Hello { major: 2, ..hello_body() }).encode(&mut body).unwrap();
@@ -429,12 +478,11 @@ fn handshake_transcripts_are_byte_stable_and_a_fresh_device_replays_them() {
         &render("scenario | direction | frame hex | what the receiving end concludes (see README.md)", transcripts()),
     );
     let mut devs: std::collections::HashMap<String, (Link, Option<Vec<u8>>)> = Default::default();
-    let caps_of = |name: &str| if name == "caps-intersection" { 0x7F & !(1 << 5) & !(1 << 6) } else { 0x7F };
     for l in data_lines("handshake.txt") {
         let p: Vec<&str> = l.splitn(4, " | ").collect();
         let (name, dir, frame, note) = (p[0], p[1], unhex(p[2]), p[3]);
         let entry = devs.entry(name.into()).or_insert_with(|| {
-            let mut d = Link::new(Role::Device, dev_cfg(caps_of(name)));
+            let mut d = Link::new(Role::Device, cfgs(name).1);
             d.set_nonce(0x5566_7788);
             (d, None)
         });

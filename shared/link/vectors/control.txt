@@ -4,16 +4,16 @@
 hello | 0101007f00000000060400020002000200040004000200020044332211ddccbbaa | HELLO major=1 minor=0 caps=0x7f max_frame=1536 window=4 credits=2,2,2,4,4,2,2 nonce=0x11223344 build_id=0xaabbccdd
 hello-minor-skew | 0101077f00000000060400020002000200040004000200020044332211ddccbbaa | HELLO major=1 minor=7 caps=0x7f max_frame=1536 window=4 credits=2,2,2,4,4,2,2 nonce=0x11223344 build_id=0xaabbccdd
 hello-major-2 | 0102007f00000000060400020002000200040004000200020044332211ddccbbaa | HELLO major=2 minor=0 caps=0x7f max_frame=1536 window=4 credits=2,2,2,4,4,2,2 nonce=0x11223344 build_id=0xaabbccdd
-hello-ack | 0201007f00000000060400020002000200040004000200020088776655ddccbbaa44332211 | HELLO_ACK major=1 minor=0 caps=0x7f max_frame=1536 window=4 credits=2,2,2,4,4,2,2 nonce=0x55667788 build_id=0xaabbccdd echo=0x11223344
-refuse-major | 03010100 | REFUSE reason=MajorMismatch major=1 minor=0
-refuse-caps | 03020100 | REFUSE reason=Caps major=1 minor=0
-refuse-frame | 03030100 | REFUSE reason=Frame major=1 minor=0
-refuse-nonce | 03040100 | REFUSE reason=Nonce major=1 minor=0
+hello-ack | 0201007f00000000060400020002000200040004000200020088776655ddccbbaa44332211e63b | HELLO_ACK major=1 minor=0 caps=0x7f max_frame=1536 window=4 credits=2,2,2,4,4,2,2 nonce=0x55667788 build_id=0xaabbccdd echo=0x11223344 session=0x3be6
+refuse-major | 0301010044332211 | REFUSE reason=MajorMismatch major=1 minor=0 echo=0x11223344
+refuse-caps | 0302010044332211 | REFUSE reason=Caps major=1 minor=0 echo=0x11223344
+refuse-frame | 0303010044332211 | REFUSE reason=Frame major=1 minor=0 echo=0x11223344
+refuse-nonce | 0304010044332211 | REFUSE reason=Nonce major=1 minor=0 echo=0x11223344
 ident-req | 04 | IDENT_REQ
 ident | 05030100ddccbbaa000102030405060708090a0b0c0d0e0fa086010060ea0000 | IDENT chip=3 major=1 minor=0 build_id=0xaabbccdd md5=000102030405060708090a0b0c0d0e0f free_heap=100000 min_heap=60000
 bad-empty |  | refuse BadControl
 bad-unknown-type | 7f | refuse BadControl
 bad-hello-truncated | 0101007f00000000060400020002000200040004000200020044332211ddccbb | refuse BadControl
 bad-hello-trailing | 0101007f00000000060400020002000200040004000200020044332211ddccbbaa00 | refuse BadControl
-bad-refuse-reason | 03090100 | refuse BadControl
+bad-refuse-reason | 0309010044332211 | refuse BadControl
 bad-ident-req-trailing | 0400 | refuse BadControl

@@ -4,13 +4,18 @@
 //!
 //! Rules (the C reference slave implements the same):
 //! - Handshake frames use session 0, channel 0, seq 0, ack 0, credit 0. After HELLO_ACK both ends use the session tag
-//!   derived from the two nonces and restart both sequences at 0. A HELLO with a nonce equal to the last accepted
-//!   one is refused (`Nonce`), so a host that retries after a lost ACK must send a fresh nonce.
+//!   the device chose (sent in HELLO_ACK) and restart both sequences at 0. A HELLO with a nonce among the last
+//!   [`NONCE_RING`] accepted ones is refused (`Nonce`), so a host that retries after a lost ACK must send a fresh nonce.
 //! - Every frame carries the cumulative ack. A frame with a payload takes one sequence number, one channel credit
 //!   and one window slot (window = frames sent and not yet acked). An empty frame (a carrier) takes none of them and
 //!   carries only ack and credit grants; its seq is the sender's next, so a lost frame still shows as a gap.
-//! - Credits: the receiver grants with [`Link::grant`] only when it has a free buffer; grants ride on the next frame
-//!   or carrier of that channel. A sender without credit or window gets `WouldBlock`, nothing is dropped.
+//! - Credits: the receiver grants with [`Link::grant`] only when it has a free buffer. The header credit field is the
+//!   CUMULATIVE number of credits granted on that channel (mod 2^16) since the session began, on every frame of the
+//!   channel; the sender applies the difference to what it saw last, so a duplicated frame grants nothing twice. A sender without credit or window gets `WouldBlock`, nothing is dropped.
+//! - Commit on encode: `send`, `send_control`, `carrier` and `start` update the link when they build a frame. The
+//!   caller must transmit that buffer; if it cannot, the peer would see a gap, so call [`Link::link_lost`] and
+//!   handshake again.
+//! - `on_frame` needs a reply buffer of at least [`REPLY_MIN`] bytes; a smaller one is `Refusal::ReplyBuffer`.
 //! - A refused frame changes no link state and bumps exactly one counter.
 //! - HELLO refusal precedence on the device: Major, Nonce, Caps, Frame.
 
@@ -22,6 +27,10 @@ use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_HELLO, T_HELLO_ACK
 
 /// Smallest agreed frame size: a control message and a header must fit.
 pub const MIN_FRAME: u16 = 128;
+/// How many accepted HELLO nonces the device remembers; an older one is accepted again.
+pub const NONCE_RING: usize = 4;
+/// Smallest reply buffer `on_frame` needs: a header and the largest control message.
+pub const REPLY_MIN: usize = HEADER_LEN + MAX_CONTROL;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -62,7 +71,7 @@ impl Config {
     }
 }
 
-/// Per-channel state, 10 bytes.
+/// Per-channel state, 14 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Chan {
     /// Frames this end may still send on the channel, and the most it can ever hold (the peer's announcement).
@@ -72,6 +81,10 @@ struct Chan {
     rx_sent: u16,
     rx_pending: u16,
     rx_max: u16,
+    /// The peer's cumulative grant total last seen (the header credit field), and ours announced so far. Grants
+    /// are cumulative so a duplicated frame changes nothing.
+    tx_seen: u16,
+    rx_total: u16,
 }
 
 /// Link-wide session state, at most 64 bytes.
@@ -89,8 +102,11 @@ struct Session {
     /// The ack value of the last frame this end transmitted.
     ack_out: u32,
     nonce: u32,
-    last_nonce: u32,
-    have_last: bool,
+    /// The last [`NONCE_RING`] accepted HELLO nonces (device), and the previous session tag.
+    recent: [u32; NONCE_RING],
+    recent_len: u8,
+    recent_pos: u8,
+    last_session: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<Chan>() <= 16);
@@ -192,15 +208,20 @@ pub struct Link {
     counters: Counters,
 }
 
-/// Tag shared by both ends after the handshake; never 0 (0 is the handshake session).
-fn session_tag(host_nonce: u32, device_nonce: u32) -> u16 {
+/// Tag the device picks and sends in HELLO_ACK; never 0 (0 is the handshake session) and never `previous`.
+fn session_tag(host_nonce: u32, device_nonce: u32, previous: u16) -> u16 {
     let x = host_nonce ^ device_nonce.rotate_left(13);
-    let t = ((x >> 16) ^ x) as u16;
+    let mut t = ((x >> 16) ^ (x & 0xFFFF)) as u16;
     if t == 0 {
-        1
-    } else {
-        t
+        t = 1;
     }
+    if t == previous {
+        t = t.wrapping_add(1);
+        if t == 0 {
+            t = 1;
+        }
+    }
+    t
 }
 
 fn masked(credits: &[u16; CHANNELS], caps: u32) -> [u16; CHANNELS] {
@@ -238,10 +259,13 @@ impl Link {
                 rx_next: 0,
                 ack_out: 0,
                 nonce: 0,
-                last_nonce: 0,
-                have_last: false,
+                recent: [0; NONCE_RING],
+                recent_len: 0,
+                recent_pos: 0,
+                last_session: 0,
             },
-            chans: [Chan { tx_credit: 0, tx_max: 0, rx_sent: 0, rx_pending: 0, rx_max: 0 }; CHANNELS],
+            chans: [Chan { tx_credit: 0, tx_max: 0, rx_sent: 0, rx_pending: 0, rx_max: 0, tx_seen: 0, rx_total: 0 };
+                CHANNELS],
             counters: Counters {
                 refused: [0; Refusal::COUNT],
                 hello_refused: 0,
@@ -284,6 +308,17 @@ impl Link {
     /// True when a carrier would tell the peer something (a new ack or a grant on any channel).
     pub fn needs_carrier(&self) -> bool {
         self.s.state == State::Up && (self.s.rx_next != self.s.ack_out || self.chans.iter().any(|c| c.rx_pending != 0))
+    }
+
+    fn seen_nonce(&self, n: u32) -> bool {
+        self.s.recent.iter().take(usize::from(self.s.recent_len)).any(|r| *r == n)
+    }
+
+    #[allow(clippy::indexing_slicing)] // recent_pos is kept below NONCE_RING
+    fn remember_nonce(&mut self, n: u32) {
+        self.s.recent[usize::from(self.s.recent_pos)] = n;
+        self.s.recent_pos = (usize::from(self.s.recent_pos).wrapping_add(1) % NONCE_RING) as u8;
+        self.s.recent_len = self.s.recent_len.saturating_add(1).min(NONCE_RING as u8);
     }
 
     /// The device's nonce for its next HELLO_ACK; the caller refreshes it from a random source after each handshake.
@@ -405,7 +440,7 @@ impl Link {
                 };
                 Ok(Rx { event, reply: 0 })
             }
-            (Role::Device, _, Some(T_HELLO)) => self.refuse(RefuseReason::MajorMismatch, maj, min, reply),
+            (Role::Device, _, Some(T_HELLO)) => self.refuse(RefuseReason::MajorMismatch, (maj, min), 0, reply), // no echo: the nonce's place is unknown across majors
             _ => Err(Refusal::Version),
         }
     }
@@ -419,8 +454,11 @@ impl Link {
         let waiting = self.s.state == State::HelloSent;
         match (self.s.role, msg) {
             (Role::Device, Control::Hello(hello)) => self.on_hello(&hello, reply),
-            (Role::Host, Control::HelloAck { hello, echo }) if waiting => self.on_ack(&hello, echo),
-            (Role::Host, Control::Refuse { reason, major, minor }) if waiting => {
+            (Role::Host, Control::HelloAck { hello, echo, session }) if waiting => self.on_ack(&hello, echo, session),
+            (Role::Host, Control::Refuse { reason, major, minor, echo }) if waiting => {
+                if echo != self.s.nonce {
+                    return Err(Refusal::StaleSession); // an answer to an earlier attempt
+                }
                 self.s.state = State::Down;
                 Ok(Rx {
                     event: Event::Refused { reason, local: false, peer_major: major, peer_minor: minor },
@@ -436,7 +474,7 @@ impl Link {
         if h.major != VERSION_MAJOR {
             return Some(RefuseReason::MajorMismatch);
         }
-        if self.s.have_last && h.nonce == self.s.last_nonce {
+        if self.seen_nonce(h.nonce) {
             return Some(RefuseReason::Nonce);
         }
         let caps = h.caps & self.cfg.caps & KNOWN_CAPS;
@@ -450,9 +488,16 @@ impl Link {
         None
     }
 
-    fn refuse<'a>(&mut self, reason: RefuseReason, pmaj: u8, pmin: u8, reply: &mut [u8]) -> Result<Rx<'a>, Refusal> {
-        let msg = Control::Refuse { reason, major: VERSION_MAJOR, minor: VERSION_MINOR };
-        let n = self.handshake_frame(&msg, reply).ok_or(Refusal::Oversize)?;
+    fn refuse<'a>(
+        &mut self,
+        reason: RefuseReason,
+        peer: (u8, u8),
+        echo: u32,
+        reply: &mut [u8],
+    ) -> Result<Rx<'a>, Refusal> {
+        let (pmaj, pmin) = peer;
+        let msg = Control::Refuse { reason, major: VERSION_MAJOR, minor: VERSION_MINOR, echo };
+        let n = self.handshake_frame(&msg, reply).ok_or(Refusal::ReplyBuffer)?;
         Counters::bump(&mut self.counters.hello_refused);
         if reason == RefuseReason::Nonce {
             Counters::bump(&mut self.counters.nonce_replay);
@@ -463,22 +508,16 @@ impl Link {
 
     fn on_hello<'a>(&mut self, h: &Hello, reply: &mut [u8]) -> Result<Rx<'a>, Refusal> {
         if let Some(reason) = self.judge_hello(h) {
-            return self.refuse(reason, h.major, h.minor, reply);
+            return self.refuse(reason, (h.major, h.minor), h.nonce, reply);
         }
         let caps = h.caps & self.cfg.caps & KNOWN_CAPS;
         let max_frame = h.max_frame.min(self.cfg.max_frame);
-        let ack = Control::HelloAck { hello: self.hello_body(caps, max_frame), echo: h.nonce };
-        let n = self.handshake_frame(&ack, reply).ok_or(Refusal::Oversize)?;
-        let p = Params {
-            session: session_tag(h.nonce, self.s.nonce),
-            caps,
-            max_frame,
-            peer_window: h.window,
-            tx_credits: masked(&h.credits, caps),
-        };
+        let session = session_tag(h.nonce, self.s.nonce, self.s.last_session);
+        let ack = Control::HelloAck { hello: self.hello_body(caps, max_frame), echo: h.nonce, session };
+        let n = self.handshake_frame(&ack, reply).ok_or(Refusal::ReplyBuffer)?;
+        let p = Params { session, caps, max_frame, peer_window: h.window, tx_credits: masked(&h.credits, caps) };
         let restarted = self.establish(&p);
-        self.s.last_nonce = h.nonce;
-        self.s.have_last = true;
+        self.remember_nonce(h.nonce);
         let up = Established {
             caps,
             max_frame,
@@ -490,7 +529,7 @@ impl Link {
         Ok(Rx { event: Event::Up(up), reply: n })
     }
 
-    fn on_ack<'a>(&mut self, a: &Hello, echo: u32) -> Result<Rx<'a>, Refusal> {
+    fn on_ack<'a>(&mut self, a: &Hello, echo: u32, session: u16) -> Result<Rx<'a>, Refusal> {
         if echo != self.s.nonce {
             return Err(Refusal::StaleSession);
         }
@@ -504,6 +543,7 @@ impl Link {
         } else if a.max_frame > self.cfg.max_frame
             || a.max_frame < MIN_FRAME
             || a.window == 0
+            || session == 0
             || a.credits.first().copied().unwrap_or(0) == 0
         {
             Some(RefuseReason::Frame)
@@ -516,7 +556,7 @@ impl Link {
             return Ok(Rx { event, reply: 0 });
         }
         let p = Params {
-            session: session_tag(self.s.nonce, a.nonce),
+            session,
             caps: a.caps,
             max_frame: a.max_frame,
             peer_window: a.window,
@@ -539,6 +579,7 @@ impl Link {
         let restarted = self.s.state == State::Up;
         self.s.state = State::Up;
         self.s.session = p.session;
+        self.s.last_session = p.session;
         self.s.caps = p.caps;
         self.s.max_frame = p.max_frame;
         self.s.tx_window = p.peer_window;
@@ -548,7 +589,7 @@ impl Link {
         self.s.ack_out = 0;
         let rx = masked(&self.cfg.credits, p.caps);
         for ((ch, tx), rx) in self.chans.iter_mut().zip(p.tx_credits).zip(rx) {
-            *ch = Chan { tx_credit: tx, tx_max: tx, rx_sent: rx, rx_pending: 0, rx_max: rx };
+            *ch = Chan { tx_credit: tx, tx_max: tx, rx_sent: rx, rx_pending: 0, rx_max: rx, tx_seen: 0, rx_total: 0 };
         }
         Counters::bump(&mut self.counters.up);
         restarted
@@ -560,6 +601,7 @@ impl Link {
         self.s.tx_acked = h.ack;
         let c = self.chan_mut(h.channel);
         c.tx_credit = chk.credit;
+        c.tx_seen = chk.seen;
         let event = if f.payload.is_empty() {
             Event::Ack
         } else {
@@ -603,7 +645,9 @@ impl Link {
         if data && h.seq.wrapping_sub(s.ack_out) >= u32::from(self.cfg.window) {
             return Err(Refusal::WindowOverflow);
         }
-        let credit = c.tx_credit.checked_add(h.credit).filter(|v| *v <= c.tx_max).ok_or(Refusal::CreditOverflow)?;
+        // the field is the peer's cumulative total: only the part we have not seen is new
+        let grant = h.credit.wrapping_sub(c.tx_seen);
+        let credit = c.tx_credit.checked_add(grant).filter(|v| *v <= c.tx_max).ok_or(Refusal::CreditOverflow)?;
         let control = if data && h.channel == Channel::Control {
             match Control::decode(f.payload) {
                 Some(m @ (Control::IdentReq | Control::Ident(_))) => Some(m),
@@ -613,14 +657,14 @@ impl Link {
         } else {
             None
         };
-        Ok(Checked { credit, control })
+        Ok(Checked { credit, seen: h.credit, control })
     }
 
     /// Builds a payload frame on `ch` into `out`. Consumes one credit, one window slot and one sequence number.
     pub fn send(&mut self, ch: Channel, payload: &[u8], out: &mut [u8]) -> Result<usize, SendError> {
         self.can_send(ch, payload.len())?;
         let c = *self.chan(ch);
-        let hdr = self.hdr0(self.s.session, ch, self.s.tx_next, self.s.rx_next, c.rx_pending);
+        let hdr = self.hdr0(self.s.session, ch, self.s.tx_next, self.s.rx_next, c.rx_total.wrapping_add(c.rx_pending));
         let n = encode(&hdr, payload, out).map_err(|e| match e {
             EncodeError::TooLarge => SendError::TooLarge,
             EncodeError::BufferTooSmall => SendError::BufferTooSmall,
@@ -669,7 +713,8 @@ impl Link {
         if pending == 0 && self.s.rx_next == self.s.ack_out {
             return Err(SendError::Nothing);
         }
-        let hdr = self.hdr0(self.s.session, ch, self.s.tx_next, self.s.rx_next, pending);
+        let total = self.chan(ch).rx_total.wrapping_add(pending);
+        let hdr = self.hdr0(self.s.session, ch, self.s.tx_next, self.s.rx_next, total);
         let n = encode(&hdr, &[], out).map_err(|_| SendError::BufferTooSmall)?;
         self.announced(ch);
         Ok(n)
@@ -680,6 +725,7 @@ impl Link {
         self.s.ack_out = self.s.rx_next;
         let c = self.chan_mut(ch);
         c.rx_sent = c.rx_sent.saturating_add(c.rx_pending);
+        c.rx_total = c.rx_total.wrapping_add(c.rx_pending);
         c.rx_pending = 0;
     }
 
@@ -711,6 +757,7 @@ impl Link {
 
 struct Checked {
     credit: u16,
+    seen: u16,
     control: Option<Control>,
 }
 
