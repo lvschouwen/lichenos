@@ -218,6 +218,7 @@ pub fn request_with_pause(t: &mut dyn Transport, port: &str, cmd: &Cmd, pause: s
     // console or a boot). The kernel dropped that whole line, which also resynced its assembler: asking again once
     // is clean. Read-only commands only; `run` and `kill` keep the reply as it came.
     if !state_changing && r.err.as_deref() == Some("bad_byte") {
+        std::thread::sleep(pause);
         r = request_once(t, port, cmd)?;
     }
     for _ in 0..BUSY_RETRIES {

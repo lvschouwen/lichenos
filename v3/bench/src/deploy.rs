@@ -860,7 +860,10 @@ mod tests {
         assert!(backup_steps(&img, false).is_err(), "nvs, storage: a backup restores data only with --force-data");
         let steps = backup_steps(&img, true).unwrap();
         assert_eq!(steps[0].offset, 0x2000);
-        assert!(steps.iter().any(|s| s.gap && s.offset <= 0x11000 && s.offset as usize + s.data.len() > 0x11000));
+        // badge_table: gaps below ota_0, between ota_1 and storage, and the 16 MB tail after storage
+        let gaps: Vec<(u32, usize)> = steps.iter().filter(|s| s.gap).map(|s| (s.offset, s.data.len())).collect();
+        assert_eq!(gaps, [(0x11000, 0xF000), (0x82_0000, 0x32_0000), (0xFF_0000, 0x1_0000)]);
+        assert_eq!(steps.len(), 1 + 5 + 3);
         let mut b = FakeBadge::new(&[0xFF; 0xC00]);
         b.flash[0x11000] = 0x33; // v3 bytes in the gap
         b.flash[0..4].copy_from_slice(b"keep");
@@ -872,6 +875,28 @@ mod tests {
             "the gap is byte-identical"
         );
         assert!(backup_steps(&img[..0x10000], true).is_err());
+    }
+
+    #[test]
+    fn a_backup_with_entries_out_of_order_still_finds_every_gap() {
+        use crate::region::tests::{entry, table_bytes};
+        // ota_1 and ota_0 before nvs and otadata; the last entry by offset ends at 0x820000, the tail gap follows
+        let t = table_bytes(
+            &[
+                entry(0, 0x11, 0x42_0000, 0x40_0000, "ota_1", 0),
+                entry(0, 0x10, 0x20000, 0x40_0000, "ota_0", 0),
+                entry(1, 0x00, 0xF000, 0x2000, "otadata", 0),
+                entry(1, 0x02, 0x9000, 0x6000, "nvs", 0),
+            ],
+            true,
+        );
+        let mut img = vec![0xFFu8; region::FLASH_SIZE as usize];
+        img[0x8000..0x8000 + t.len()].copy_from_slice(&t);
+        img[0x82_0000] = 0x55; // the tail gap
+        let steps = backup_steps(&img, true).unwrap();
+        let gaps: Vec<(u32, usize)> = steps.iter().filter(|s| s.gap).map(|s| (s.offset, s.data.len())).collect();
+        assert_eq!(gaps, [(0x11000, 0xF000), (0x82_0000, 0x7E_0000)]);
+        assert_eq!(steps.len(), 1 + 4 + 2);
     }
 
     #[test]
