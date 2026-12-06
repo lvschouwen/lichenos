@@ -59,7 +59,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
 ## Live (2026-12-05, after #701: badge ON the flash host)
-- Start with `orchestration/tools/recover.sh` (no flags 12-05), then the latest comments on #659/#661. Live records: `~/.local/state/lichen-orch/`.
+- Start with `orchestration/tools/recover.sh` (no flags 12-05), then the latest comments on #663. Live records: `~/.local/state/lichen-orch/`.
 - v3 = **704c66df** (pushed; local `v3` fast-forwarded). All work merged: no open PRs, every slot clean and detached at origin/v3 (wt-1..5) or origin/main (wt-6..8).
 - The badge runs the #616 layout from `~/badge-backups/deploy-701/deploy.manifest`: stage d5b208f8, table 759ea743, prod 704c66df (128 B L2)
   in kernel_a and kernel_b, bootstate seq 1 GOOD (12-05 09:40). No bench.lock.
