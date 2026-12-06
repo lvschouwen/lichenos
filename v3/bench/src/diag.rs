@@ -214,6 +214,12 @@ const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 pub fn request_with_pause(t: &mut dyn Transport, port: &str, cmd: &Cmd, pause: std::time::Duration) -> Result<Reply> {
     let mut r = request_once(t, port, cmd)?;
     let state_changing = matches!(cmd, Cmd::Run(_) | Cmd::Kill(_));
+    // #699: the logger sends only printable bytes, so a `bad_byte` is a stray byte on the UART (first RX after an idle
+    // console or a boot). The kernel dropped that whole line, which also resynced its assembler: asking again once
+    // is clean. Read-only commands only; `run` and `kill` keep the reply as it came.
+    if !state_changing && r.err.as_deref() == Some("bad_byte") {
+        r = request_once(t, port, cmd)?;
+    }
     for _ in 0..BUSY_RETRIES {
         if state_changing || r.err.as_deref() != Some("busy") {
             break;
@@ -495,6 +501,21 @@ mod tests {
         let mut b = console_owned(steps(&[z, z, "faults count=0\nok"]));
         let o = lifecycle_cycle(&mut b, P, "heartbeat", 1, 2).unwrap();
         assert_eq!(o.problems, ["heartbeat (pid 4) not reaped: still in ps 2 reads after kill"]);
+    }
+
+    #[test]
+    fn a_stray_byte_on_the_first_read_is_asked_again_once_for_reads_only() {
+        // #699: the first read after a boot or an idle console got `err reason=bad_byte`; the retry was clean
+        let mut b = console(&["err reason=bad_byte", "ver kernel=k stage=s build=b\nok"]);
+        let r = request(&mut b, P, &Cmd::Ver).unwrap();
+        assert_eq!(r.err, None);
+        assert_eq!(r.find("ver").count(), 1);
+        // only once: a second bad_byte is the reply
+        let mut b = console(&["err reason=bad_byte", "err reason=bad_byte", "ok"]);
+        assert_eq!(request(&mut b, P, &Cmd::Ver).unwrap().err.as_deref(), Some("bad_byte"));
+        // run is never repeated
+        let mut b = console(&["err reason=bad_byte", "run app=x state=requested\nok"]);
+        assert_eq!(request(&mut b, P, &Cmd::Run("x".into())).unwrap().err.as_deref(), Some("bad_byte"));
     }
 
     #[test]

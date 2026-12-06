@@ -148,12 +148,14 @@ pub struct Step {
     pub boot_region: bool,
     /// A data partition, allowed by `--force-data` when the step was planned.
     pub force_data: bool,
+    /// An unpartitioned gap above 0x9000, only a whole-flash backup restore writes one.
+    pub gap: bool,
     pub what: String,
 }
 
 impl Step {
     fn allow(&self) -> Allow {
-        Allow { boot_region: self.boot_region, force_data: self.force_data, ..Allow::NONE }
+        Allow { boot_region: self.boot_region, force_data: self.force_data, gap: self.gap, ..Allow::NONE }
     }
 }
 
@@ -185,7 +187,7 @@ fn slot_step(t: std::result::Result<&Table, &str>, name: &str, data: &[u8], what
     }
     check_known_good(data, p.size, &what)?;
     region::check(Ok(t), p.offset, data.len() as u64, false)?;
-    Ok(Step { offset: p.offset, data: data.to_vec(), boot_region: false, force_data: false, what })
+    Ok(Step { offset: p.offset, data: data.to_vec(), boot_region: false, force_data: false, gap: false, what })
 }
 
 /// A data partition erased to 0xFF (written as 0xFF bytes and verified like any other write).
@@ -202,7 +204,7 @@ fn blank_step(t: std::result::Result<&Table, &str>, name: &str, what: String, fo
     }
     region::check_allow(Ok(t), p.offset, p.size as u64, Allow { force_data, ..Allow::NONE })
         .map_err(|e| BenchError::Refused(format!("{what}: {}", e.to_string().trim_start_matches("refusing: "))))?;
-    Ok(Step { offset: p.offset, data: vec![0xFF; p.size as usize], boot_region: false, force_data, what })
+    Ok(Step { offset: p.offset, data: vec![0xFF; p.size as usize], boot_region: false, force_data, gap: false, what })
 }
 
 /// What a slot image (and a known-good image for recovery) must be: an ESP image the v3 stage accepts within
@@ -256,10 +258,10 @@ pub fn plan(
                     ));
                 }
                 verify_esp_image(data, STAGE_LIMIT as u32, &what)?;
-                Step { offset: *o, data: data.clone(), boot_region: true, force_data: false, what }
+                Step { offset: *o, data: data.clone(), boot_region: true, force_data: false, gap: false, what }
             }
             (Kind::Table, Where::Offset(o)) => {
-                Step { offset: *o, data: data.clone(), boot_region: true, force_data, what }
+                Step { offset: *o, data: data.clone(), boot_region: true, force_data, gap: false, what }
             }
             (Kind::Slot, Where::Slot(name)) => slot_step(table, name, data, what)?,
             (Kind::Blank, Where::Slot(name)) => blank_step(table, name, what, force_data)?,
@@ -397,8 +399,9 @@ pub fn recover_image(t: &mut dyn Transport, port: &str, data: &[u8], slot: &str)
 }
 
 /// The writes that restore a whole-flash backup: the boot area from 0x2000 with its table, then every partition of
-/// the backup's own table, each checked against that table here, before anything is written. Gaps between
-/// partitions and 0x0-0x1FFF are never written.
+/// the backup's own table, then every unpartitioned gap above 0x9000 (review-616 L4: a restore is byte-identical
+/// only when the gaps are written too, v3 bytes would stay there). Each is checked against that table here, before
+/// anything is written. 0x0-0x1FFF is never written.
 pub fn backup_steps(data: &[u8], force_data: bool) -> Result<Vec<Step>> {
     if data.len() != region::FLASH_SIZE as usize {
         return refused(format!("a whole-flash backup is {} bytes, this one is {}", region::FLASH_SIZE, data.len()));
@@ -413,6 +416,7 @@ pub fn backup_steps(data: &[u8], force_data: bool) -> Result<Vec<Step>> {
         // review-661 N1: the boot area carries the backup's table, which replaces the badge's: the same
         // --force-data that allows its data partitions allows that (a v2 restore over the #616 layout)
         force_data,
+        gap: false,
         what: "boot area".into(),
     }];
     for e in t.entries() {
@@ -422,8 +426,26 @@ pub fn backup_steps(data: &[u8], force_data: bool) -> Result<Vec<Step>> {
             data: data[o..o + n].to_vec(),
             boot_region: false,
             force_data,
+            gap: false,
             what: format!("partition {}", region::entry_name(e)),
         });
+    }
+    let mut parts: Vec<(usize, usize)> =
+        t.entries().iter().map(|e| (e.offset as usize, (e.offset + e.size) as usize)).collect();
+    parts.sort_unstable();
+    let mut at = BOOT_END as usize;
+    for (o, end) in parts.into_iter().chain([(region::FLASH_SIZE as usize, region::FLASH_SIZE as usize)]) {
+        if o > at {
+            steps.push(Step {
+                offset: at as u32,
+                data: data[at..o].to_vec(),
+                boot_region: false,
+                force_data: false,
+                gap: true,
+                what: format!("gap 0x{at:x}..0x{o:x}"),
+            });
+        }
+        at = at.max(end);
     }
     for s in &steps {
         region::check_allow(Ok(&t), s.offset, s.data.len() as u64, s.allow())?;
@@ -722,8 +744,14 @@ mod tests {
         let cur_bytes =
             table_bytes(&[entry(0, 0x10, 0x20000, 0xC00, "a", 0), entry(1, 0x82, 0x20C00, 0x400, "d", 0)], true);
         let cur = region::parse_table(&cur_bytes).unwrap();
-        let step =
-            Step { offset: 0x20000, data: vec![1; 0x800], boot_region: false, force_data: false, what: "s".into() };
+        let step = Step {
+            offset: 0x20000,
+            data: vec![1; 0x800],
+            boot_region: false,
+            force_data: false,
+            gap: false,
+            what: "s".into(),
+        };
         let e = guard_current_data(&cur, &cur_bytes, &[step]).unwrap_err();
         assert!(e.to_string().contains(" d:"), "0x20000..0x21000 erases d at 0x20C00: {e}");
     }
@@ -828,16 +856,21 @@ mod tests {
         let t = badge_table();
         img[0x8000..0x8000 + t.len()].copy_from_slice(&t);
         img[0x9000] = 0x42; // nvs
-        img[0x11000] = 0x77; // a gap: never written
+        img[0x11000] = 0x77; // a gap: restored too (review-616 L4)
         assert!(backup_steps(&img, false).is_err(), "nvs, storage: a backup restores data only with --force-data");
         let steps = backup_steps(&img, true).unwrap();
         assert_eq!(steps[0].offset, 0x2000);
-        assert_eq!(steps.len(), 6);
+        assert!(steps.iter().any(|s| s.gap && s.offset <= 0x11000 && s.offset as usize + s.data.len() > 0x11000));
         let mut b = FakeBadge::new(&[0xFF; 0xC00]);
+        b.flash[0x11000] = 0x33; // v3 bytes in the gap
         b.flash[0..4].copy_from_slice(b"keep");
         execute(&mut b, P, &steps, None).unwrap();
         assert_eq!(&b.flash[0..4], b"keep", "0x0-0x1FFF is never written");
-        assert_eq!((b.flash[0x2000], b.flash[0x9000], b.flash[0x11000]), (0xE9, 0x42, 0xFF));
+        assert_eq!(
+            (b.flash[0x2000], b.flash[0x9000], b.flash[0x11000]),
+            (0xE9, 0x42, 0x77),
+            "the gap is byte-identical"
+        );
         assert!(backup_steps(&img[..0x10000], true).is_err());
     }
 
