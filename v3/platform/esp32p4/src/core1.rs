@@ -107,7 +107,9 @@ pub struct Started {
 }
 
 /// Whether `reclaim` must reset core 1 (pure, host-tested): it is out of reset, so it may be running whatever the
-/// previous boot left (the power-on state holds it in reset, RST_EN0 bit 8).
+/// previous boot left (the power-on state holds it in reset, RST_EN0 bit 8). The stage makes the same decision at its
+/// entry (#695, `boot_core::esp32p4::core1_hold`, loader-only so not linkable here); the host test
+/// `the_stage_and_the_kernel_decide_alike` holds the two copies equal.
 pub const fn must_reclaim(rst_en0: u32) -> bool {
     rst_en0 & RST_EN_CORE1 == 0
 }
@@ -322,9 +324,32 @@ pub fn doorbell_enable(on: bool) {
     crate::clic::set_enabled(DOORBELL_LINE, on);
 }
 
+/// The stage's copy of the decision (#695), compiled into the host tests only. boot-core's `esp32p4` module is behind
+/// its `loader` feature (sha2), which the kernel's dependency leaves off; the file itself is dependency-free.
+#[cfg(test)]
+#[path = "../../../boot/boot-core/src/esp32p4.rs"]
+mod stage_esp32p4;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stage_and_the_kernel_decide_alike() {
+        // review-695 L1: one decision in two crates. Every bit alone and with bit 8, plus the bench captures.
+        assert_eq!(stage_esp32p4::RST_EN_CORE1, RST_EN_CORE1);
+        let singles = (0..32).flat_map(|b| {
+            let bit = 1u32 << b;
+            [bit, bit | RST_EN_CORE1, !bit, !bit & !RST_EN_CORE1]
+        });
+        for v in [0, u32::MAX, PO_RST, 0x0000_0A01].into_iter().chain(singles) {
+            let stage = stage_esp32p4::core1_hold(v);
+            assert_eq!(stage.is_some(), must_reclaim(v), "{v:#x}");
+            if let Some(held) = stage {
+                assert_eq!(held, rst_en0_held(v), "{v:#x}");
+            }
+        }
+    }
 
     // The power-on capture (#612): clk_ctrl0=0xe6df97af rst_en0=0x00000100, and after the start 0xe6df97bf / 0.
     const PO_CLK: u32 = 0xE6DF_97AF;

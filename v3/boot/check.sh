@@ -93,8 +93,10 @@ grep -q 'hw::crash_clear();' boot-esp32p4/src/main.rs || { echo "the stage no lo
 grep -q 'backstop: hw::backstop_read(),' boot-esp32p4/src/main.rs || { echo "the stage no longer reads the backstop (review-615 H1)" >&2; exit 1; }
 grep -q '&mut hw::rwdt_feed)' boot-esp32p4/src/main.rs || { echo "the stage no longer feeds the RWDT while it hashes (review-615 H2)" >&2; exit 1; }
 # #695: core 1 held and its boot word cleared before the stage writes its bss (and long before the kernel copy)
-awk '/^ *call stage_core1_hold/{h=NR} /^ *la t0, _sbss/{b=NR} END{exit !(h && b && h<b)}' boot-esp32p4/src/boot.S ||
-  { echo "the stage no longer holds core 1 before the bss clear (#695)" >&2; exit 1; }
+# on its stack (la sp first, review-695 L2)
+awk '/^ *la sp, _stack_top/&&!s{s=NR} /^ *call stage_core1_hold/{h=NR} /^ *la t0, _sbss/{b=NR}
+  END{exit !(s && h && b && s<h && h<b)}' boot-esp32p4/src/boot.S ||
+  { echo "the stage no longer holds core 1 on its stack before the bss clear (#695)" >&2; exit 1; }
 
 step "size gate (<= $STAGE_LIMIT bytes, the 0x2000..0x7FFF slot)"
 SIZE=$(stat -c %s "$OUT")

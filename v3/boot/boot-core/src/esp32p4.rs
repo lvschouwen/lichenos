@@ -22,6 +22,8 @@ pub const RST_EN_CORE1: u32 = 1 << 8;
 /// decision. `None`: core 1 is held in reset already (power-on), only the boot word is cleared. `Some(v)`: core 1 is
 /// out of reset (left so by a software or RWDT system reset) and may run the previous kernel's `_start1` over the RAM
 /// the stage is about to reload; pulse its LP_CLKRST reset, then write `v` (RST_EN0 with bit 8 set, the rest kept).
+/// Same decision as the kernel's `platform/esp32p4/src/core1.rs` `must_reclaim`/`rst_en0_held`; that crate's host test
+/// compiles this file in and holds the two equal (review-695 L1). Keep this file free of crate dependencies for it.
 pub const fn core1_hold(rst_en0: u32) -> Option<u32> {
     if rst_en0 & RST_EN_CORE1 != 0 {
         None
