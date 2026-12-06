@@ -147,8 +147,9 @@ fn clock() -> Option<u32> {
 fn ready_perf() {
     // Load-ram has no stage, so no number (and no note line: the image is small, #663).
     if let Some((jump, mtime0, hz)) = super::status::boot_stamp() {
-        let us = lichen_kcore::perf::jump_to_ready_us(jump, mtime0, hz, crate::timebase::now_us());
-        kprintln!("PERF boot.kernel_ready ms={}", lichen_kcore::perf::Ms3(us));
+        if let Some(us) = lichen_kcore::perf::jump_to_ready_us(jump, mtime0, hz, crate::timebase::now_us()) {
+            kprintln!("PERF boot.kernel_ready ms={}", lichen_kcore::perf::Ms3(us));
+        }
     }
 }
 

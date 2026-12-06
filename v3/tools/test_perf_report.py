@@ -159,7 +159,7 @@ class RealFiles(unittest.TestCase):
         self.assertEqual(pr.status_of(t, 1234.0), "no target yet")
         self.assertEqual(pr.status_of(t, None), "-")
         rows, reg = pr.evaluate({"b.k": t}, {}, {"b.k": {"ms": 1234.0}}, "t1")
-        self.assertEqual((rows["b.k"]["status"] if isinstance(rows, dict) else rows[0]["status"]), "no target yet")
+        self.assertEqual([r["status"] for r in rows], ["no target yet"])  # evaluate() returns (list of rows, regressions)
         self.assertEqual(reg, [])
         self.assertIsNone(pr.target_of(t))
 

@@ -287,26 +287,24 @@ mod stage {
         // mtime). The clock cannot change during the run: `timebase::switch` halts once core 1 has started, and the
         // stage runs after it.
         let hz = crate::bringup_core1::cpu_hz().0;
-        let s = &mut p.fault.buf[..p.fault.n];
-        let n = s.len();
-        let (lo, hi) = (s.iter().copied().min().unwrap_or(0), s.iter().copied().max().unwrap_or(0));
-        let Some((med, p95)) = perf::median_p95(s) else {
+        let Some(f) = perf::fault_stats(&mut p.fault.buf[..p.fault.n], hz) else {
             crate::kprintln!("perf: kernel.fault_containment: no fault sample, no PERF line");
             return;
         };
-        let us = |c: u32| Us100(perf::cycles_to_us100(c, hz));
         crate::kprintln!(
             "perf: kernel.fault_containment = core 1 U fault, trap entry stamp to the next process scheduled (victim \
              ended, PSRAM view dropped, PMP reloaded; restore and mret not included); cycles at the measured CPU clock"
         );
         crate::kprintln!(
-            "PERF kernel.fault_containment median_us={} p95_us={} min_us={} max_us={} p95_ms={} n={n} median_cycles={med} \
+            "PERF kernel.fault_containment median_us={} p95_us={} min_us={} max_us={} p95_ms={} n={} median_cycles={} \
              cpu_hz={hz}",
-            us(med),
-            us(p95),
-            us(lo),
-            us(hi),
-            Ms3(perf::cycles_to_us(p95, hz) as u32)
+            Us100(f.median_us100),
+            Us100(f.p95_us100),
+            Us100(f.min_us100),
+            Us100(f.max_us100),
+            Ms3(f.p95_us),
+            f.n,
+            f.median_cycles
         );
     }
 

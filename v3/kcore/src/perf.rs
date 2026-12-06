@@ -112,11 +112,45 @@ pub fn cycles_to_us(cycles: u32, hz: u64) -> u64 {
 
 /// Microseconds from the stage's jump to `kernel ready` (#663): the mtime ticks from the BootInfo stamp to the boot
 /// epoch's start, at that epoch's rate (mtime changes rate at the 360 MHz switch, so the later part is the kernel
-/// clock's own `since_epoch_us`). `jump` after the epoch start (a bad stamp) counts as 0 rather than wrapping. One
-/// 64-bit division only (this is in the prod image, the load window is full); saturates at `u32::MAX` (71 minutes).
-pub fn jump_to_ready_us(jump_mtime: u64, epoch_mtime0: u64, epoch_hz: u64, since_epoch_us: u64) -> u32 {
-    let gap = epoch_mtime0.saturating_sub(jump_mtime).saturating_mul(1_000_000).checked_div(epoch_hz).unwrap_or(0);
-    u32::try_from(gap.saturating_add(since_epoch_us)).unwrap_or(u32::MAX)
+/// clock's own `since_epoch_us`). None for a stamp after the epoch start or an unknown rate: no number is better than
+/// a wrong one. One 64-bit division only (this is in the prod image); saturates at `u32::MAX` (71 minutes).
+pub fn jump_to_ready_us(jump_mtime: u64, epoch_mtime0: u64, epoch_hz: u64, since_epoch_us: u64) -> Option<u32> {
+    let ticks = epoch_mtime0.checked_sub(jump_mtime)?;
+    let gap = ticks.saturating_mul(1_000_000).checked_div(epoch_hz)?;
+    Some(u32::try_from(gap.saturating_add(since_epoch_us)).unwrap_or(u32::MAX))
+}
+
+/// The CPU clock in Hz from a cycle delta and the mtime delta over the same window, at the mtime rate `mtime_hz`.
+/// 0 for an empty window.
+pub fn hz_from(cycle_delta: u32, mtime_delta: u64, mtime_hz: u64) -> u64 {
+    (cycle_delta as u64 * mtime_hz).checked_div(mtime_delta).unwrap_or(0)
+}
+
+/// The fault-containment samples (#663) as the PERF line prints them, at the CPU clock `hz`.
+pub struct FaultStats {
+    pub n: usize,
+    pub median_cycles: u32,
+    pub median_us100: u64,
+    pub p95_us100: u64,
+    pub min_us100: u64,
+    pub max_us100: u64,
+    /// The p95 in whole microseconds, for `Ms3` (`p95_ms`).
+    pub p95_us: u32,
+}
+
+/// Statistics of fault samples in cycles (sorts `s`); None without samples.
+pub fn fault_stats(s: &mut [u32], hz: u64) -> Option<FaultStats> {
+    let (med, p95) = median_p95(s)?;
+    let (lo, hi) = (s[0], s[s.len() - 1]); // sorted by median_p95
+    Some(FaultStats {
+        n: s.len(),
+        median_cycles: med,
+        median_us100: cycles_to_us100(med, hz),
+        p95_us100: cycles_to_us100(p95, hz),
+        min_us100: cycles_to_us100(lo, hz),
+        max_us100: cycles_to_us100(hi, hz),
+        p95_us: cycles_to_us(p95, hz) as u32,
+    })
 }
 
 #[cfg(test)]
@@ -206,10 +240,34 @@ mod tests {
     #[test]
     fn jump_to_ready_adds_the_two_clock_generations() {
         // 2 ms of boot clock (40 MHz) between the jump and the epoch start, then 600 ms of kernel clock.
-        assert_eq!(jump_to_ready_us(1_000, 81_000, 40_000_000, 600_000), 2_000 + 600_000);
-        // a stamp after the epoch start does not wrap
-        assert_eq!(jump_to_ready_us(90_000, 81_000, 40_000_000, 600_000), 600_000);
-        assert_eq!(jump_to_ready_us(0, 40_000_000, 0, 7), 7); // unknown rate: only the kernel's own part
-        assert_eq!(jump_to_ready_us(0, u64::MAX, 40_000_000, 0), u32::MAX); // saturates
+        assert_eq!(jump_to_ready_us(1_000, 81_000, 40_000_000, 600_000), Some(2_000 + 600_000));
+        assert_eq!(jump_to_ready_us(0, u64::MAX, 40_000_000, 0), Some(u32::MAX));
+        // saturates
+    }
+    #[test]
+    fn jump_to_ready_has_no_number_for_a_bad_stamp() {
+        // a stamp after the epoch start, or an unknown rate: no line, not a made-up gap of 0
+        assert_eq!(jump_to_ready_us(90_000, 81_000, 40_000_000, 600_000), None);
+        assert_eq!(jump_to_ready_us(0, 40_000_000, 0, 7), None);
+    }
+    #[test]
+    fn cpu_clock_from_a_window() {
+        // 2 ms at mtime 360 MHz: 720 000 mtime ticks, the same in CPU cycles
+        assert_eq!(hz_from(720_000, 720_000, 360_000_000), 360_000_000);
+        // mtime at 16 MHz (a boot clock), CPU 120 MHz: 32 000 ticks and 240 000 cycles in 2 ms
+        assert_eq!(hz_from(240_000, 32_000, 16_000_000), 120_000_000);
+        assert_eq!(hz_from(5, 0, 16_000_000), 0);
+    }
+    #[test]
+    fn fault_stats_follow_the_clock_they_are_given() {
+        let mk = || [3600u32, 7200, 7200, 10_800, 36_000];
+        let a = fault_stats(&mut mk(), 360_000_000).unwrap();
+        assert_eq!((a.n, a.median_cycles, a.median_us100, a.min_us100, a.max_us100), (5, 7200, 2000, 1000, 10_000));
+        assert_eq!(format!("{}", Ms3(a.p95_us)), "0.100"); // 36 000 cycles = 100 us
+                                                           // the same cycles at 16 MHz are 22.5 times as long: the wrong clock would show here
+        let b = fault_stats(&mut mk(), 16_000_000).unwrap();
+        assert_eq!(b.median_us100, 45_000);
+        assert_eq!(format!("{}", Ms3(b.p95_us)), "2.250");
+        assert!(fault_stats(&mut [], 360_000_000).is_none());
     }
 }
