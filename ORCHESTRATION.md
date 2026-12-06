@@ -67,13 +67,17 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   `~/badge-backups/badge-esp32p4-first-light-09a7c007-20261204-113017.bin`; #616 manifests `~/badge-backups/cutover-616/`.
 - Bench tool: `v3/bench/target/release/lichen-bench` built in wt-1 (copy in wt-2); rebuild it there if the slot was rebuilt.
   `agent-wt done` checks against main only: for v3 slots detach + `agent-wt release`; branch deletion is the owner's (`git branch -D` is denied).
-- **Bench busy (2026-12-06 16:33 on):** #663 run 1 (100 EN reboots, `loop --prod`) then run 2 (1000 `--lifecycle rogue`), one
-  background job in main; reports in the session scratchpad (`663/reboot.md`, `663/lifecycle.md`), post them on #663.
-  Limitations for the results page: the reboot loop judges CHECK lines + 10 s settle, not a diag `ps` per cycle; `rogue` exits 0
-  only (no fault/kill). Hands off the badge until both end.
-- **Agents (Foundation plan on #610, owner go 12-06):** wt-5 #703 impl-703; W1: wt-2 #663 perf emitters (impl-663), wt-3 #623
-  (impl-623), wt-4 #696 (impl-696), wt-6 #695 (impl-695), wt-7 #699 (impl-699). #695 + #696 go to flash as ONE stage write,
-  owner go before the write. W2 waits for #703's merge.
+- **Badge free** (12-06 ~17:30). #663 run 1 PASS 100/100; run 2 stopped at 106/107 on a bench kill race (#704, fix then re-run).
+- **Agents running (Foundation plan on #610, owner go 12-06):** wt-5 #703 impl-703; W1: wt-2 #663 perf emitters (impl-663, may
+  touch sched.rs on_trap only, rebases after #703), wt-3 #623 (impl-623, check-b, decisions on #623), wt-4 #696 (impl-696,
+  stage owns the mark, decisions on #696), wt-6 #695 (impl-695), wt-7 #699 (impl-699). Merge order: #703, #695, then #696.
+  #695 + #696 = ONE stage+kernel deploy, owner go before the write. Review: lichen-reviewer (Opus) for #623/#695/#696/#703.
+- **Old v2 issues (#11-#582, 127):** owner approved carry-over then close. Agent carry-v2 drafts to scratchpad `carry/`
+  (per-v3-issue comments, backlog.md, close-map.tsv); main posts them, creates the backlog issue, closes all 127 not planned.
+  Triage table: scratchpad `v2-triage.md`.
+- **C6 Rust kernel:** design `docs/superpowers/specs/2026-12-06-c6-rust-kernel-design.md` (approach 1 thin C6, owner
+  decisions 1-3 + builder calls 4-7 in it). Waits for owner approval of the doc; then: epic, rewrite #636-#638, override note
+  on #606, superpowers:writing-plans.
 - Next, in order:
   1. #703: core 0 idle accounting (split from #659, not a blocker).
   2. #696 deferred.
