@@ -1,5 +1,6 @@
-# Stage entry (ROM hands over in M-mode, hart 0, interrupts off). Only t0 and t1 are used before stage_main, so a0
-# (hart id) and a1 reach it unchanged. Hart 1, should it ever arrive, parks. A trap reports and parks.
+# Stage entry (ROM hands over in M-mode, hart 0, interrupts off). a1 reaches stage_main unchanged (kept in s1 across
+# stage_core1_hold, which returns what it found in a0/a1 for a2/a3); a0 is re-read from mhartid. Hart 1, should it
+# ever arrive, parks. A trap reports and parks.
 .option norvc
 
 .section .text.boot, "ax"
@@ -12,6 +13,11 @@ _start:
     csrr t0, mhartid
     bnez t0, park
     la sp, _stack_top
+    mv s1, a1                    # stage_core1_hold is C ABI: a1 survives in s1 (callee-saved)
+    call stage_core1_hold        # #695: core 1 held, its boot word cleared, before the bss clear and the copy
+    mv a2, a0                    # RST_EN0 as found
+    mv a3, a1                    # core 1's boot word as found
+    mv a1, s1
     la t0, _sbss
     la t1, _ebss
 1:  bgeu t0, t1, 2f

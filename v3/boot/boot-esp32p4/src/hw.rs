@@ -1,6 +1,7 @@
 //! The chip glue: UART0 console, the watchdogs the ROM arms, ROM flash read, the memory map and the jump. Register
-//! numbers are from the v1.0 headers (hw_ver1). Nothing here touches the eFuse controller, the clocks, the MMU or
-//! PSRAM; the only cache work is the write-back and ICache invalidate a loader needs before code it wrote runs.
+//! numbers are from the v1.0 headers (hw_ver1). Nothing here touches the eFuse controller, the clock tree, the MMU or
+//! PSRAM; the only cache work is the write-back and ICache invalidate a loader needs before code it wrote runs, and
+//! the only HP_SYS_CLKRST write is core 1's reset hold (#695).
 use boot_core::console::Console;
 use boot_core::flash::{FlashError, FlashRead};
 use boot_core::mem::{MemoryMap, Range};
@@ -14,6 +15,41 @@ unsafe fn rd(addr: usize) -> u32 {
 unsafe fn wr(addr: usize, v: u32) {
     // SAFETY: caller passes a 4-byte aligned M-mode writable register.
     unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+}
+
+// ---- HP core 1 at entry (#695) ----
+/// HP_SYS_CLKRST_HP_RST_EN0_REG (hp_sys_clkrst_reg.h hw_ver1, DR_REG_HP_SYS_CLKRST_BASE 0x500E6000 + 0xC0); bit 8 is
+/// boot_core::esp32p4::RST_EN_CORE1. The kernel's platform core1.rs uses the same registers (#692).
+const RST_EN0: usize = 0x500E_60C0;
+/// LP_SYSTEM_REG_BOOT_ADDR_HP_CORE1_REG (lp_system_reg.h hw_ver1, DR_REG_LP_SYS_BASE 0x50110000 + 0x164): the word
+/// core 1's ROM `main` polls and then jumps to (`ets_set_appcpu_boot_addr`). LP domain: system resets keep it.
+const BOOT_ADDR_HP_CORE1: usize = 0x5011_0164;
+/// LP_CLKRST_HPCPU_RESET_CTRL0_REG (lp_clkrst_reg.h hw_ver1, DR_REG_LP_CLKRST_BASE 0x50111000 + 0x14), bit 29
+/// LP_CLKRST_HPCORE1_SW_RESET: IDF `esp_cpu_reset(1)`, the pulse that is safe while core 1 runs.
+const HPCPU_RESET_CTRL0: usize = 0x5011_1014;
+const HPCORE1_SW_RESET: u32 = 1 << 29;
+
+/// Called from boot.S before the bss clear, on a stack and nothing else (no statics): an RWDT reset skips the kernel's
+/// `prepare_system_reset`, so core 1 may be out of reset and running the previous kernel's `_start1` from the boot
+/// word while the stage clears its bss and copies the new kernel over the old one. The kernel's `core1::reclaim` order
+/// (#692): boot word cleared, so a restarting core 1 waits in the ROM; then, only if core 1 is out of reset, its reset
+/// pulse and the RST_EN0 hold. Returns what it found for `stage_main`'s line: RST_EN0 in the low word, the boot word in
+/// the high word. Core 1's own CPU-subsystem windows are never touched.
+#[no_mangle]
+extern "C" fn stage_core1_hold() -> u64 {
+    // SAFETY: LP_SYSTEM, LP_CLKRST and HP_SYS_CLKRST registers of the whole chip, core 0 at the stage's first
+    // instructions (hart 1 parked in boot.S): nothing in this boot has started core 1.
+    unsafe {
+        let rst_en0 = rd(RST_EN0);
+        let boot_addr = rd(BOOT_ADDR_HP_CORE1);
+        wr(BOOT_ADDR_HP_CORE1, 0);
+        if boot_core::esp32p4::core1_hold(rst_en0).is_some() {
+            wr(HPCPU_RESET_CTRL0, rd(HPCPU_RESET_CTRL0) | HPCORE1_SW_RESET);
+            // Re-read, as the kernel does: only bit 8 changes, whatever else moved since the first read.
+            wr(RST_EN0, rd(RST_EN0) | boot_core::esp32p4::RST_EN_CORE1);
+        }
+        u64::from(boot_addr) << 32 | u64::from(rst_en0)
+    }
 }
 
 // ---- console: UART0, as the ROM left it (115200 8N1) ----

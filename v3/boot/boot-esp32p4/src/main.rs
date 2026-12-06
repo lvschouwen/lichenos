@@ -3,7 +3,8 @@
 //! (boot_core::select): each candidate is SHA-256-verified while it is staged, a failing slot falls back to the next,
 //! and the first good one is handed to the trampoline, which copies it over the window (this stage included) and jumps
 //! to its header entry with a0 = hart id, a1 = BootInfo v2. It never writes flash, never touches the eFuse controller
-//! and does no MMU, clock, PSRAM or C6-pin work.
+//! and does no MMU, clock-tree, PSRAM or C6-pin work. Its first act (boot.S, before the bss clear) holds HP core 1 in
+//! reset and clears its ROM boot word (#695): no reset class may leave core 1 running the old kernel over the new one.
 #![no_std]
 #![no_main]
 
@@ -17,9 +18,9 @@ use hw::{Uart, MEMORY_MAP};
 core::arch::global_asm!(include_str!("boot.S"));
 
 /// Entry contract: a0 = hart id, a1 = junk under load-ram (the ROM leaves 0x14) and not used by this stage. The kernel
-/// gets the same a0 and the BootInfo in a1.
+/// gets the same a0 and the BootInfo in a1. a2/a3 = RST_EN0 and core 1's boot word as `stage_core1_hold` found them.
 #[no_mangle]
-extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
+extern "C" fn stage_main(hart: u32, a1: u32, c1_rst_en0: u32, c1_boot: u32) -> ! {
     // The ROM's watchdogs before the first print (review M2): a flash boot arms them, and printing takes time.
     let before = hw::wdt_state();
     hw::wdt_init();
@@ -32,6 +33,12 @@ extern "C" fn stage_main(hart: u32, a1: u32) -> ! {
     con.puts(" a1 ");
     con.hex32(a1);
     con.put(b'\n');
+    // What the reset left of core 1 (#695): bit 8 clear means it was out of reset and is now held.
+    con.puts("core1 rst_en0 ");
+    con.hex32(c1_rst_en0);
+    con.puts(" boot ");
+    con.hex32(c1_boot);
+    con.line(if boot_core::esp32p4::core1_hold(c1_rst_en0).is_some() { " reset+held" } else { " held" });
     for (tag, w) in [("wdt before: ", before), ("wdt after:  ", after)] {
         con.puts(tag);
         con.puts("timg0 ");
