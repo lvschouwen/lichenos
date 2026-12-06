@@ -58,9 +58,9 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-06 ~18:05, before /clear)
+## Live (2026-12-06 ~18:15, stop point)
 - Start with `orchestration/tools/recover.sh`, then `ListAgents`. Live records: `~/.local/state/lichen-orch/`.
-- v3 = **6474caee** (merged today: #699 5f5899d5 closed; #695 45f1b88d, #703 cc7f1b2d and #696 6474caee open until the bench). The badge runs 704c66df (#616 layout, deploy-701 manifest); nothing flashed today.
+- v3 = **b8cb44c6** (merged today: #699 5f5899d5 closed; #695 45f1b88d, #703 cc7f1b2d, #696 6474caee and #663 b8cb44c6 open until the bench). The badge runs 704c66df (#616 layout, deploy-701 manifest); nothing flashed today.
 - **No badge flash, deploy or OTA until C1 works (load-ram allowed for C0/C1 dev)** (owner, #642). Then ONE combined P4 + C6 session, in order:
   1. The P4 deploy: the stage plus BOTH kernel slots (rule on #696), with #695, #696, #703, #663, #623.
   2. C0: back up the C6 flash, then a restore drill.
@@ -69,9 +69,9 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   Bench checks per issue are on #695, #696, #703, #663 and #623. load-ram IS allowed for C0/C1 development (owner, #642).
 - **C6 design approved** (doc status updated). plan-c6 (Plan, Opus) returns the C0/C1 wave table, issue texts (new issues plus rewrites of #636/#638) and the bench script. Main posts them on #642 and waits for the owner's go.
 - **Storage policy** (#642, #711): flash holds only the OS and core apps (home, settings, status, updater); everything else comes from SD.
-- **Agents in flight:**
-  - impl-623 (wt-3): review-623 M1 (store rows for the mailbox queues, the place-9 hand-off cell, core 1's table, plus one uncached alias) and L1-L8 + README/HALF_REQUIRED, one commit on 09d43b8c. Then rev-623 reviews the delta.
-  - impl-663 (wt-2, 6c5beedb on cc7f1b2d): rev-663 ok-to-merge with L1-L4 low; impl-663 fixes them in one commit, then rev-663 checks the delta and main merges.
-- Slots free: wt-1 (holds the lichen-bench build at 5f5899d5), wt-4, wt-5, wt-6, wt-7, wt-8.
+- **Agents in flight:** (plan-c6 still running; its result goes on #642 for the owner's go)
+  - impl-623 (wt-3): fixing rev-623-d1 L1-L3 (flood-row flake + 'w' noise, TO_C1/CTL_C0 rows, long comment) in one commit, then rebase onto origin/v3. Then rev-623 delta review, then merge. Old record 623-rev-623: rev-623 marks M1, L1-L8 fixed:38283e1c (verify 0 open).
+- Slots free: wt-1 (holds the lichen-bench build at 5f5899d5), wt-2, wt-4, wt-5, wt-6, wt-7, wt-8.
 - Filed today: #706 #707 #708 #709 #710 #711.
 - v3 merges: `git -C <slot> push origin HEAD:refs/heads/v3` from the reviewed slot (pre-push gate runs there), then detach + `agent-wt release` (agent-wt done only knows main); branch deletion is denied to Claude, so the owner runs `git branch -D <branch>`.
+- Owner deletes merged local branches: feat/663-perf-emitters (merged at b8cb44c6).
