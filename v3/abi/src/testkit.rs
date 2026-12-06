@@ -13,8 +13,8 @@ pub fn runner() -> proptest::test_runner::TestRunner {
 /// `check_payload!(Type, samples)`: for every sample, it encodes and decodes to an equal value, and its bytes survive
 /// these attacks without a panic, where any mutation that still decodes re-encodes (at the header's version) to the
 /// same bytes, one encoding per value:
-/// - every truncation, and every single-bit flip (which must reach successful decodes inside the body, or the
-///   canonical half proves nothing);
+/// - every truncation, and every single-bit flip (for every op with a body, some flips inside the body must still
+///   decode, or the canonical half proves nothing for that op);
 /// - one more body byte with the length field grown to match: `Reader::finish` must refuse it as `Trailing`;
 /// - proptest: random overwrites of a sample, and random bodies under a valid header for ops 0..24.
 ///
@@ -40,7 +40,8 @@ macro_rules! check_payload {
         let samples: &[$ty] = $samples;
         assert!(!samples.is_empty());
         let mut ops = [false; 64];
-        let (mut body_bytes, mut body_hits) = (0, 0);
+        // per op: body bytes flipped, and flips that still decoded (review L9: reach is per op, not overall)
+        let (mut body_bytes, mut body_hits) = ([0usize; 64], [0usize; 64]);
         for (i, s) in samples.iter().enumerate() {
             ops[s.op() as usize % 64] = true;
             let mut buf = [0u8; MSG_MAX];
@@ -57,16 +58,19 @@ macro_rules! check_payload {
                 let e = decode::<$ty>(&long[..n + 1]).map(|_| ());
                 assert_eq!(e, Err(WireError::Trailing), "sample {i}: a trailing body byte");
             }
-            body_bytes += n - HEADER_LEN;
+            let o = s.op() as usize % 64;
+            body_bytes[o] += n - HEADER_LEN;
             for bit in 0..n * 8 {
                 let mut m = buf;
                 m[bit / 8] ^= 1 << (bit % 8);
                 if canonical(&m[..n]) && bit / 8 >= HEADER_LEN {
-                    body_hits += 1;
+                    body_hits[o] += 1;
                 }
             }
         }
-        assert!(body_bytes == 0 || body_hits > 0, "no body mutation ever decoded");
+        for o in 0..64 {
+            assert!(body_bytes[o] == 0 || body_hits[o] > 0, "op {o}: no body mutation ever decoded");
+        }
         let pick = 0..samples.len();
         let edits = prop::collection::vec((any::<usize>(), any::<u8>()), 1..6);
         $crate::testkit::runner()

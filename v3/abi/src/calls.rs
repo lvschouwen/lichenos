@@ -27,6 +27,8 @@ pub struct HandleArg {
     pub kind: Option<Kind>,
     /// Checked with `rights::allows` before anything else; `rights::NONE` only where the table says why.
     pub needs: u32,
+    /// 0 is allowed and means "none" (SVC_CONNECT's notify): then nothing is checked.
+    pub optional: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +47,11 @@ const fn c(nr: usize, name: &'static str, args: u8, ret: Ret, feature: u32) -> C
 }
 /// `base` whose argument `arg` is a handle of `kind` holding `needs`.
 const fn h(base: Call, arg: u8, kind: Option<Kind>, needs: u32) -> Call {
-    Call { handle: Some(HandleArg { arg, kind, needs }), ..base }
+    Call { handle: Some(HandleArg { arg, kind, needs, optional: false }), ..base }
+}
+/// `h` for an argument that may be 0 ("none").
+const fn h_opt(base: Call, arg: u8, kind: Option<Kind>, needs: u32) -> Call {
+    Call { handle: Some(HandleArg { arg, kind, needs, optional: true }), ..base }
 }
 
 use rights::{CONTROL, DUP, MAP, NONE, READ, RECV, REVOKE, SEND, SIGNAL, WAIT};
@@ -88,8 +94,9 @@ pub const TABLE: [Call; sys::COUNT] = [
     h(c(sys::IPC_CALL, "ipc_call(ep, desc, timeout_us)", 3, Value, feat::IPC), 0, Some(Endpoint), SEND),
     // the reply token in the descriptor, not a handle: bound to the receiving process, single use (abi.md)
     c(sys::IPC_REPLY, "ipc_reply(desc)", 1, Value, feat::IPC),
-    // the service signals bit `bit` of `notify` when it has something to pull (signal then pull, abi.md)
-    h(c(sys::SVC_CONNECT, "svc_connect(service, notify, bit) -> endpoint", 3, Handle, feat::SVC), 1, Some(Notify), SIGNAL),
+    // the service signals bit `bit` of `notify` when it has something to pull (signal then pull, abi.md); notify 0:
+    // no events (`svc_connect_args`)
+    h_opt(c(sys::SVC_CONNECT, "svc_connect(service, notify, bit) -> endpoint", 3, Handle, feat::SVC), 1, Some(Notify), SIGNAL),
 ];
 
 /// The right `IpcDesc::send_handle` must hold (on top of the call's own); see `rights::derive`.
@@ -102,6 +109,17 @@ pub const TIMEOUT_FOREVER: u32 = u32::MAX;
 pub const NOTIFY_BITS: u32 = 0x00FF_FFFF;
 /// SVC_CONNECT's `bit` is an index below this.
 pub const NOTIFY_BIT_COUNT: u32 = NOTIFY_BITS.count_ones();
+
+/// SVC_CONNECT's argument check (review L8). `notify` 0 means "no events" (the app only calls; it never learns of
+/// service events) and then `bit` must be 0. Otherwise `bit` is below NOTIFY_BIT_COUNT, else EINVAL. The kernel then
+/// checks state this cannot see: `notify` holds SIGNAL (`TABLE`), and no other connection of the caller already uses
+/// that bit of that notification (EBUSY), so one bit always names one connection.
+pub const fn svc_connect_args(notify: u32, bit: u32) -> Result<(), Errno> {
+    if (notify == 0 && bit != 0) || bit >= NOTIFY_BIT_COUNT {
+        return Err(err::EINVAL);
+    }
+    Ok(())
+}
 
 /// SHM_MAP's prot (a1).
 pub mod prot {
@@ -187,6 +205,8 @@ mod tests {
             }
         }
         assert_eq!(TABLE[sys::TIMER_CREATE].handle.unwrap().needs, SIGNAL);
+        // only SVC_CONNECT's notify may be 0 ("no events")
+        assert!(TABLE.iter().all(|c| c.handle.is_none_or(|h| h.optional == (c.nr == sys::SVC_CONNECT))));
     }
 
     #[test]
@@ -215,6 +235,16 @@ mod tests {
     fn limits_keep_results_non_negative() {
         const { assert!(NOTIFY_BITS < 1 << 31) };
         assert_eq!(NOTIFY_BIT_COUNT, 24);
+    }
+
+    #[test]
+    fn svc_connect_arguments() {
+        assert_eq!(svc_connect_args(0, 0), Ok(()), "no events");
+        assert_eq!(svc_connect_args(0, 3), Err(err::EINVAL));
+        assert_eq!(svc_connect_args(0x105, 0), Ok(()));
+        assert_eq!(svc_connect_args(0x105, 23), Ok(()));
+        assert_eq!(svc_connect_args(0x105, 24), Err(err::EINVAL));
+        assert_eq!(svc_connect_args(0x105, u32::MAX), Err(err::EINVAL));
         assert_eq!(prot::ALL, 3);
     }
 }

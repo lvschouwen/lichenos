@@ -6,7 +6,7 @@
 //! |--------------|------|------------------------------------------------------------------------------|
 //! | magic        | u32  | `MAGIC`, "LMAN"                                                              |
 //! | format       | u16  | `FORMAT` (this layout)                                                       |
-//! | abi          | u32  | the ABI version the app was built for (`version::accepts` decides)           |
+//! | abi          | u32  | the ABI version; must equal the image header's word (`check_abi`)            |
 //! | caps         | u32  | `cap::*` the app asks for                                                    |
 //! | services     | u32  | bit n set: the app may SVC_CONNECT service id n (`svc::id`); deny by default |
 //! | heap_max     | u32  | most bytes SBRK may give it                                                  |
@@ -21,6 +21,7 @@
 //! whatever its manifest asks for (`effective_caps`).
 use crate::svc::{self, id};
 use crate::wire::{Reader, WireError, WireResult, Writer};
+use crate::{err, Errno};
 
 /// "LMAN", little endian.
 pub const MAGIC: u32 = 0x4E41_4D4C;
@@ -70,6 +71,21 @@ pub const fn effective_caps(asked: u32, origin: Origin) -> u32 {
     }
 }
 
+/// Whether a process loaded from `parent` may spawn an image loaded from `child` (proc SPAWN, on top of the parent's
+/// `cap::SPAWN`): an SD app never starts a system image, which would run with the system ceiling. EPERM otherwise.
+pub const fn may_spawn(parent: Origin, child: Origin) -> Result<(), Errno> {
+    match (parent, child) {
+        (Origin::Sd, Origin::System) => Err(err::EPERM),
+        _ => Ok(()),
+    }
+}
+
+/// The capabilities a spawned child gets: what its manifest asks for, cut to its own origin's ceiling and to what its
+/// parent holds, so no process ever hands out more than it has and a whole SD-started tree stays under the SD ceiling.
+pub const fn spawn_caps(parent_effective: u32, child_asked: u32, child_origin: Origin) -> u32 {
+    effective_caps(child_asked, child_origin) & parent_effective
+}
+
 /// The capability a service op needs on top of the connection (0: none).
 pub const fn op_needs(service: u16, op: u16) -> u32 {
     match (service, op) {
@@ -98,6 +114,14 @@ pub struct Manifest<'a> {
 }
 
 impl<'a> Manifest<'a> {
+    /// The load-time ABI check (review L10): the manifest's `abi` must equal the image header's ABI word, and that
+    /// version must be one the kernel runs (`version::accepts`). EINVAL otherwise; the image is refused.
+    pub const fn check_abi(&self, header_abi: u32) -> Result<(), Errno> {
+        if self.abi != header_abi || !crate::version::accepts(header_abi) {
+            return Err(err::EINVAL);
+        }
+        Ok(())
+    }
     /// Whether the manifest lets the app connect to service `service`.
     pub const fn may_connect(&self, service: u16) -> bool {
         service < 32 && self.services & 1 << service != 0
@@ -215,7 +239,65 @@ mod tests {
         assert!(M.may_connect(id::FS) && !M.may_connect(id::SYSTEM) && !M.may_connect(40));
     }
 
+    /// Review H1: however an SD parent asks, no child of it (of either origin) holds UPDATE, POWER or SETTINGS_WRITE.
+    #[test]
+    fn sd_parent_never_hands_out_system_caps() {
+        let privileged = cap::UPDATE | cap::POWER | cap::SETTINGS_WRITE;
+        for parent_asked in 0..=cap::ALL {
+            let parent = effective_caps(parent_asked, Origin::Sd);
+            for child_asked in 0..=cap::ALL {
+                assert_eq!(spawn_caps(parent, child_asked, Origin::Sd) & privileged, 0);
+                // a system image is refused outright; even if a kernel skipped that, the parent mask still holds
+                assert_eq!(may_spawn(Origin::Sd, Origin::System), Err(err::EPERM));
+                assert_eq!(spawn_caps(parent, child_asked, Origin::System) & privileged, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_abi_must_match_the_header() {
+        assert_eq!(M.check_abi(1), Ok(()));
+        assert_eq!(M.check_abi(2), Err(err::EINVAL), "manifest and header disagree");
+        let future = Manifest { abi: 99, ..M };
+        assert_eq!(future.check_abi(99), Err(err::EINVAL), "both say an ABI the kernel does not run");
+    }
+
+    #[test]
+    fn spawn_rules() {
+        assert_eq!(may_spawn(Origin::Sd, Origin::System), Err(err::EPERM));
+        assert_eq!(may_spawn(Origin::Sd, Origin::Sd), Ok(()));
+        assert_eq!(may_spawn(Origin::System, Origin::System), Ok(()));
+        assert_eq!(may_spawn(Origin::System, Origin::Sd), Ok(()));
+        // a system parent with only SPAWN cannot give a system child POWER
+        assert_eq!(spawn_caps(cap::SPAWN, cap::POWER | cap::SPAWN, Origin::System), cap::SPAWN);
+        // an SD child of a system parent still stops at the SD ceiling
+        assert_eq!(spawn_caps(cap::ALL, cap::ALL, Origin::Sd), cap::SD_CEILING);
+    }
+
     proptest! {
+        /// Any chain of spawns from an SD app: every refused step stops the chain, and every process in it holds a
+        /// subset of its parent's capabilities, so a grandchild never exceeds its SD grandparent's ceiling.
+        #[test]
+        fn sd_trees_never_exceed_the_root(root_asked in 0..=cap::ALL,
+                                          chain in prop::collection::vec((0..=cap::ALL, any::<bool>()), 1..6)) {
+            let root = effective_caps(root_asked, Origin::Sd);
+            let (mut origin, mut held) = (Origin::Sd, root);
+            for (asked, system_image) in chain {
+                let child = if system_image { Origin::System } else { Origin::Sd };
+                if may_spawn(origin, child).is_err() {
+                    prop_assert_eq!(origin, Origin::Sd);
+                    prop_assert_eq!(child, Origin::System);
+                    break;
+                }
+                let got = spawn_caps(held, asked, child);
+                prop_assert_eq!(got & !held, 0);
+                prop_assert_eq!(got & !root, 0);
+                prop_assert_eq!(got & !cap::SD_CEILING, 0);
+                prop_assert_eq!(got & (cap::UPDATE | cap::POWER | cap::SETTINGS_WRITE), 0);
+                (origin, held) = (child, got);
+            }
+        }
+
         #[test]
         fn mutations_never_panic_and_are_canonical(edits in prop::collection::vec((0usize..MAX_LEN, any::<u8>()), 1..6),
                                                    len in 0usize..MAX_LEN + 2) {

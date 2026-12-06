@@ -21,8 +21,26 @@ fn exact(b: &[u8], size: usize) -> WireResult<Reader<'_>> {
 
 /// A process id as IPC and PROC_INFO report it: generation << 8 | place. The place (the process slot) is reused; the
 /// generation counts its reuses, so a pid names one process for the life of the boot (#624 decision 6).
-pub const fn pid(generation: u32, place: u8) -> u32 {
-    generation << 8 | place as u32
+///
+/// Generations run 1..=`GENERATION_MAX` (24 bits), so a pid is never 0: pid 0 (`PID_NONE`) means "none" or "the
+/// kernel" in every layout. `next_generation` wraps from GENERATION_MAX back to 1; a pid can then repeat only after
+/// 2^24 - 1 reuses of one place within a boot (review L7), far beyond a badge's day.
+pub const PID_NONE: u32 = 0;
+pub const GENERATION_MAX: u32 = (1 << 24) - 1;
+/// None for generation 0 or one over GENERATION_MAX: neither is a pid.
+pub const fn pid(generation: u32, place: u8) -> Option<u32> {
+    if generation == 0 || generation > GENERATION_MAX {
+        return None;
+    }
+    Some(generation << 8 | place as u32)
+}
+/// The generation a place gets at its next use.
+pub const fn next_generation(generation: u32) -> u32 {
+    if generation >= GENERATION_MAX {
+        1
+    } else {
+        generation + 1
+    }
 }
 pub const fn pid_place(pid: u32) -> u8 {
     pid as u8
@@ -261,7 +279,7 @@ mod tests {
         }
     }
     fn proc_info() -> ProcInfo {
-        ProcInfo { pid: pid(3, 1), parent: 0, abi: 1, core: 1, name: ProcInfo::name_field("worker0").unwrap() }
+        ProcInfo { pid: pid(3, 1).unwrap(), parent: 0, abi: 1, core: 1, name: ProcInfo::name_field("worker0").unwrap() }
     }
     fn mem_info() -> MemInfo {
         MemInfo {
@@ -284,7 +302,7 @@ mod tests {
         assert_eq!(b[20], (rights::READ | rights::MAP) as u8);
         assert_eq!(IpcDesc::decode_in(&b), Ok(d));
         (d.out_len, d.out_handle, d.out_badge, d.out_pid, d.out_reply, d.out_flags) =
-            (9, 0x0203, 5, pid(2, 4), 77, recv::PEER_CLOSED);
+            (9, 0x0203, 5, pid(2, 4).unwrap(), 77, recv::PEER_CLOSED);
         let mut out = [0u8; IpcDesc::OUT_SIZE];
         d.encode_out(&mut out).unwrap();
         b[IpcDesc::IN_SIZE..].copy_from_slice(&out);
@@ -310,9 +328,16 @@ mod tests {
 
     #[test]
     fn pids() {
-        assert_eq!(pid(3, 1), 0x301);
+        assert_eq!(pid(3, 1), Some(0x301));
         assert_eq!((pid_generation(0x301), pid_place(0x301)), (3, 1));
         assert_ne!(pid(1, 1), pid(2, 1), "a reused place is another pid");
+        // generation 0 never exists, so no pid is PID_NONE, place 0 included
+        assert_eq!(pid(0, 0), None);
+        assert_eq!(pid(1, 0), Some(0x100));
+        assert_eq!(pid(GENERATION_MAX + 1, 0), None);
+        assert_eq!(pid(GENERATION_MAX, 255), Some(u32::MAX));
+        assert_eq!(next_generation(1), 2);
+        assert_eq!(next_generation(GENERATION_MAX), 1, "the wrap skips 0");
     }
 
     #[test]

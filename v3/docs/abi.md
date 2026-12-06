@@ -76,7 +76,7 @@ Wave 2 (kernel dispatch) wires all of this in. Main's decisions on wave 1's open
 | 27 | ipc_recv(ep, desc, timeout_us) | 0 | IPC | Endpoint: RECV |
 | 28 | ipc_call(ep, desc, timeout_us) | 0 | IPC | Endpoint: SEND |
 | 29 | ipc_reply(desc) | 0 | IPC | (a reply token, not a handle) |
-| 30 | svc_connect(service, notify, bit) | endpoint handle | SVC | Notify: SIGNAL |
+| 30 | svc_connect(service, notify, bit) | endpoint handle | SVC | Notify: SIGNAL (notify 0 = no events) |
 
 `IpcDesc::send_handle` needs TRANSFER on top (`calls::DESC_HANDLE_NEEDS`). Timeouts are u32 µs: 0 polls and `u32::MAX` waits for ever. Wait and notify are notification objects. A timer signals bits on a notification. Spawning a process, and waiting for or killing it, goes through the proc service, not a syscall.
 
@@ -86,6 +86,7 @@ The rules each row implies, which wave 2 implements and tests:
 - **SHM_MAP** always needs READ; prot WRITE without READ is refused with EINVAL (`calls::shm_map_needs`), because a write-only PMP region is a reserved encoding on RISC-V.
 - **IPC_REPLY's token** is bound to the process that received the call, and it is single-use. The kernel checks both, so a token guessed or copied into another process answers nothing (EBADF).
 - **A handle move is atomic.** On any failure (E2BIG because the message stays queued, the receiver's table is full, a missing right), the handle stays with the sender and nothing moves.
+- **SVC_CONNECT:** notify 0 means "no events": the app only calls, and then `bit` must be 0. Otherwise `bit` must be below 24 (EINVAL), and no other connection of the caller may already use that bit of that notification (EBUSY), so one bit always names one connection (`calls::svc_connect_args` checks the arguments; the kernel checks the rest).
 - **SHM_REVOKE unmaps everywhere before it returns.** The kernel removes every copy's mapping, reprograms the other hart's PMP by IPI, and waits for that hart's acknowledgement. A holder's next access faults, and its handle answers EREVOKED until closed.
 
 ## Handles and rights (`rights`)
@@ -100,7 +101,7 @@ The rules each row implies, which wave 2 implements and tests:
 ## Copy-in and copy-out structs (`kobj`)
 
 - `IpcDesc`, 52 bytes, all u32. The in-words are send_ptr, send_len (≤ MSG_MAX), recv_ptr, recv_cap, send_handle, send_rights and reply. The out-words are out_len, out_handle, out_badge, out_pid, out_reply and out_flags. The kernel decodes only the in-words and writes back only the out-words. A non-zero send_rights without a handle is refused, and so is an undefined right bit.
-- **IPC identity (decision 6):** `out_badge` is the sending connection's id. The kernel assigns it from a monotonic counter and never reuses it during a boot. `out_pid` is generation-qualified, `generation << 8 | place` (`kobj::pid`), so a reused place is a different pid.
+- **IPC identity (decision 6):** `out_badge` is the sending connection's id. The kernel assigns it from a monotonic counter and never reuses it during a boot. `out_pid` is generation-qualified, `generation << 8 | place` (`kobj::pid`), so a reused place is a different pid. Generations run from 1 to 2^24 - 1, so no pid is 0: pid 0 (`PID_NONE`) means "none" or "the kernel". `next_generation` wraps back to 1, which means a pid can repeat only after 2^24 - 1 reuses of one place within a boot.
 - **PEER_CLOSED:** when a connection's process ends, the server's IPC_RECV returns a kernel event instead of a message: `out_flags` = `recv::PEER_CLOSED`, `out_badge` and `out_pid` name the closed connection, and out_len = 0. The server drops that client's state (files, surfaces, focus) and never confuses a new app with a dead one.
 - `ProcInfo`, 48 bytes: pid (generation-qualified), parent, abi, core u8, 3 reserved bytes, name[32] (UTF-8, NUL-padded; as long as `proc::NAME_MAX`, so every spawnable name fits).
 - `MemInfo`, 32 bytes: heap_start, brk, heap_limit, stack_reserve, shm_mapped, shm_quota, psram_free, and a reserved word.
@@ -108,8 +109,10 @@ The rules each row implies, which wave 2 implements and tests:
 ## App manifest (`manifest`, decision 8)
 
 - The packager writes a fixed little-endian blob, and the kernel parses only that (no TOML in the kernel). Its container (an ELF section or the image header) is #634's call. The fields are magic "LMAN", format, abi, caps, services (bit n = may SVC_CONNECT service n; deny by default), heap_max, shm_max, handles (1..=32), cpu_permille (1..=1000, #708), name (1..=32 bytes) and version (≤ 24 bytes). Decoding is strict.
+- **ABI check at load:** the manifest's `abi` must equal the image header's ABI word, and that version must be one the kernel runs (`Manifest::check_abi`, EINVAL otherwise). An image whose two words disagree is refused.
 - **System-app identity comes from the load origin**, never from the blob: an image from the flash image on its core-app allow list (the same list as #711's gate) is `Origin::System`; anything else is `Origin::Sd`.
 - **SD rights ceiling:** an SD app gets at most `cap::SD_CEILING` (SPAWN, NET), whatever its manifest asks for (`manifest::effective_caps`). It never gets UPDATE, POWER, SETTINGS_WRITE, RADIO_TX or RAW_DEVICE. `manifest::op_needs` names the capability a privileged service op needs: system POWER, UPDATE, SETTING_SET, and the proc service. Whether a user may raise the ceiling per app is an open owner question.
+- **Spawn (proc SPAWN):** the parent needs `cap::SPAWN`. A parent loaded from SD may not spawn a system (flash, allow-listed) image: `manifest::may_spawn` answers EPERM, because the child would otherwise run under the system ceiling. A child gets `manifest::spawn_caps(parent_effective, child_asked, child_origin)`: what its manifest asks for, cut to its own origin's ceiling and to what the parent holds. No process hands out a capability it does not have, so every process in a tree started by an SD app, grandchildren included, stays within that app's own capabilities and the SD ceiling.
 
 ## Service messages (`wire`, `msg`, `svc`)
 
