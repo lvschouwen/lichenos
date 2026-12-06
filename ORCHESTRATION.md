@@ -58,10 +58,10 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-06 ~18:40, Core Release wave 1)
-- Objective: the Core Release (owner directive 2026-12-06), checklist #724, milestone "Core Release". #642's plan-c6 is approved (go = directive; Q1/Q3-Q5 recommended answers).
-- v3 = b8cb44c6. Hold: no flash/deploy/OTA until C1 works (load-ram allowed for C0/C1 dev); then ONE combined P4+C6 session (order on #642).
-- Agents in flight (wave 1): impl-624 wt-2 (ABI contract, opus), impl-718 wt-4 (P4 GPIO/UART1), impl-719 wt-5 (c6img + ROM loader, opus), impl-721 wt-6 (lichen-link), impl-700 wt-7 (gfx text), rev-623-d2 (delta f9c86839 in wt-3; gate green, push to v3 after ok), triage (haiku, read-only table; main applies).
-- Wave 2 candidates: #624 kernel dispatch, #720 (C0), #722 (SDMMC host core, also slot 0 SD), FAT service against a block-device trait (#630), #723 ref slave, #627 SDK.
+## Live (2026-12-06 ~19:05, Core Release wave 1)
+- Objective: the Core Release (owner directive 2026-12-06), checklist #724, milestone "Core Release"; backlog triaged (#724 comment). plan-c6 approved; Q3-Q5 answered with defaults (to confirm with the owner before the combined session).
+- v3 = 74c6edff (merged today: #623 f9c86839, #700 74c6edff; both open until the combined bench). Hold: no flash/deploy/OTA until C1 works (load-ram allowed for C0/C1 dev); then ONE combined P4+C6 session (order on #642).
+- In flight: impl-624 wt-2 (ABI contract 3c254f48; rev-624 Opus reviewing; decisions for wave 2 on #624), impl-718 wt-4 (c275c667; rev-718 delta), impl-719 wt-5 (c6img + ROM loader), impl-721 wt-6 (lichen-link; holds v3/Cargo.toml + check.sh), impl-711 wt-7 (prod without test apps).
+- Wave 2: one Opus lane lands a table-driven dispatch skeleton (#624 kernel side), then #625 and #626 (+#708 CPU budget) behind it; #722 after #718; #720 after #718+#719; #723 after #721; FAT service crate after #721 (workspace members); #627 SDK after the contract.
 - Graph: v3 graph default (`--graph graphify-v3/src/graphify-out/graph.json`); refresh after each v3 merge (.claude/docs/graphify.md).
-- v3 merges: `git -C <slot> push origin HEAD:refs/heads/v3` from the reviewed slot (pre-push gate runs there), then detach + `agent-wt release`; the owner deletes merged branches.
+- v3 merges: `git -C <slot> push origin HEAD:refs/heads/v3` from the reviewed slot (pre-push gate runs there), then detach + `agent-wt release`; the owner deletes merged branches (feat/623-hostile-suite, fix/700-gfx-text-render).
