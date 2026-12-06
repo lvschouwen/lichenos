@@ -102,15 +102,17 @@ fn status(s: &State) -> Status<'static> {
         fps_x100: super::display::boot_fps_x100(),
         // No runtime frame counter on the trunk (no IRQ; the progress register is bench-owed).
         frames: None,
+        // review-696-d1 L1: the stage's RWDT record keeps an older epc word, so its core and pc are reported as 0
         crash: s.crash.map(|r| Crash {
             kind: match r.kind {
+                _ if r.by_stage() => "rwdt",
                 Kind::Stop => "stop",
                 Kind::Panic => "panic",
                 Kind::Hang => "hang",
             },
-            core: r.core,
+            core: if r.by_stage() { 0 } else { r.core },
             code: r.code,
-            epc: r.epc,
+            epc: if r.by_stage() { 0 } else { r.epc },
             count: r.count,
         }),
         uptime_ms: now_ms(),
