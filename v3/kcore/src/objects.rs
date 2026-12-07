@@ -230,13 +230,6 @@ impl<const P: usize> Objects<P> {
         self.badge = self.badge.max(last);
     }
 
-    /// Back to `new` except the badge counter, which goes on, so a badge is never reused within a boot.
-    pub fn reset(&mut self) {
-        let badge = self.badge;
-        *self = Self::new();
-        self.badge = badge;
-    }
-
     pub fn wait_of(&self, p: usize) -> Wait {
         self.waits.get(p).map_or(Wait::None, |w| w.wait)
     }

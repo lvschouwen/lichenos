@@ -9,7 +9,7 @@ use crate::loader::STACK_RESERVE;
 use crate::sched::{end_proc, End, Kernel, Pcb, State};
 use lichen_abi::kobj::{copy_out_len, MemInfo, ProcInfo};
 use lichen_abi::{err, sys, WRITE_MAX};
-use lichen_kcore::forward::{user_range, Dir};
+use lichen_kcore::forward::{user_buf, Dir};
 use lichen_kcore::objects::Step;
 use lichen_kcore::syscall::{abi_query, gate, Checked};
 
@@ -101,7 +101,10 @@ fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Out {
     if len > WRITE_MAX {
         return Out::Ret(err::EINVAL);
     }
-    if !user_range(&k.procs[cur].slot, ptr, len, Dir::In) {
+    if len == 0 {
+        return Out::Ret(0); // nothing to print; the pointer of an empty buffer is never checked (abi.md)
+    }
+    if !user_buf(&k.procs[cur].slot, ptr, len, Dir::In) {
         return Out::Ret(err::EFAULT);
     }
     match forward_write(k, cur, ptr, len) {
@@ -109,7 +112,8 @@ fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Out {
         Some(false) => Out::Stays,
         None => {
             let mut buf = [0u8; WRITE_MAX];
-            // SAFETY: [ptr, ptr+len) lies inside the caller's own slot (checked above), which is mapped RAM.
+            // SAFETY: len > 0 (an empty WRITE returned above), and [ptr, ptr+len) lies inside the caller's own slot
+            // (checked above), which is mapped RAM; so `ptr` is a valid, non-null source.
             unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), len) };
             kprint!("[{}] ", k.procs[cur].name);
             for &b in &buf[..len] {
@@ -137,10 +141,16 @@ fn sbrk(t: &mut Pcb, incr: isize) -> isize {
 }
 
 /// Copy-out (#624 decision 3): min(len, SIZE) bytes of `bytes` to [ptr, ...), which must be the caller's writable
-/// data; returns SIZE (`kobj::copy_out_len`), or EFAULT with nothing written.
+/// data; returns SIZE (`kobj::copy_out_len`), or EFAULT with nothing written. A length of 0 writes nothing and its
+/// pointer is never checked (abi.md, rev-625 L1): it asks only for SIZE.
 fn copy_out(p: &Pcb, ptr: usize, len: usize, bytes: &[u8]) -> isize {
     let n = copy_out_len(len, bytes.len());
-    if !user_range(&p.slot, ptr, n, Dir::Out) {
+    if n == 0 {
+        // nothing to write, and the pointer may be anything (0 included): copy_nonoverlapping wants a valid, non-null
+        // pointer even for zero bytes, so it is never called with it (security review of rev-625 L1)
+        return bytes.len() as isize;
+    }
+    if !user_buf(&p.slot, ptr, n, Dir::Out) {
         return err::EFAULT;
     }
     // SAFETY: [ptr, ptr+n) lies inside the caller's own data region (checked above), mapped RAM the kernel may write;
