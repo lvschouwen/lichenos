@@ -74,6 +74,11 @@ fn st() -> &'static mut Input {
     unsafe { STATE.get() }
 }
 
+/// The service is started (between `start` and `stop`).
+pub fn running() -> bool {
+    st().running
+}
+
 /// Bring the bus up, claim the lines and start configuring the chip (the first `poll`s do it). `int_pin` is the P4 pad
 /// the chip's ~INT is wired to, if any.
 pub fn start(int_pin: Option<u32>) -> Result<(), StartError> {

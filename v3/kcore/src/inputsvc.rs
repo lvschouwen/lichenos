@@ -85,6 +85,8 @@ struct Client {
     resync: bool,
     /// Events waited since the last signal.
     signal: bool,
+    /// What the glue attached (the IPC connection's number), handed back with `take_ready_tagged`.
+    tag: u8,
     dropped: u32,
 }
 
@@ -105,6 +107,7 @@ impl Client {
             down: 0,
             resync: false,
             signal: false,
+            tag: 0,
             dropped: 0,
         }
     }
@@ -184,12 +187,31 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
     }
 
     pub fn connect(&mut self, id: ClientId) -> Result<(), Error> {
+        self.connect_tagged(id, 0)
+    }
+
+    /// As `connect`, with a tag the glue wants back when the client is signalled (its connection number).
+    pub fn connect_tagged(&mut self, id: ClientId, tag: u8) -> Result<(), Error> {
         if self.slot(id).is_some() {
             return Err(Error::Exists);
         }
         let free = self.clients.iter_mut().find(|c| c.is_none()).ok_or(Error::Full)?;
-        *free = Some(Client::new(id));
+        let mut c = Client::new(id);
+        c.tag = tag;
+        *free = Some(c);
         Ok(())
+    }
+
+    /// Clients connected now: the glue runs the keyboard while there is at least one.
+    pub fn clients(&self) -> usize {
+        self.clients.iter().flatten().count()
+    }
+
+    /// Re-tag a connected client (a new connection of the same process).
+    pub fn set_tag(&mut self, id: ClientId, tag: u8) {
+        if let Some(c) = self.slot(id) {
+            c.tag = tag;
+        }
     }
 
     /// The connection ended (`Services::closed`): its queue and focus go with it.
@@ -237,9 +259,14 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
 
     /// The next client whose queue went from empty to waiting: the glue signals its notification bit.
     pub fn take_ready(&mut self) -> Option<ClientId> {
+        self.take_ready_tagged().map(|(id, _)| id)
+    }
+
+    /// As `take_ready`, with the client's tag.
+    pub fn take_ready_tagged(&mut self) -> Option<(ClientId, u8)> {
         self.clients.iter_mut().flatten().find(|c| c.signal).map(|c| {
             c.signal = false;
-            c.id
+            (c.id, c.tag)
         })
     }
 

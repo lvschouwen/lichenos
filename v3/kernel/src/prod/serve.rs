@@ -27,6 +27,8 @@ pub(super) fn serve(l: &mut Link) -> ! {
                 l.drop_stale();
             }
         }
+        // Before the router's poll, so a key that arrived signals its client in this pass.
+        super::input::poll();
         crate::services::poll(l);
         // After the try_recv loop: once E's doorbell clear runs there, no control-reply wake is lost (review-659-2e).
         super::procmgr::poll(l);
