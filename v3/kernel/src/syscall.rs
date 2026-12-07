@@ -1,15 +1,16 @@
-//! System call dispatch. Every pointer is checked against the caller's own regions with overflow-safe arithmetic,
-//! and the bytes are copied into a kernel buffer before use. On core 1 a WRITE is forwarded to core 0 (#619): the
-//! range is checked and copied here on core 1, and core 0 sees only the kernel's copy, never the U pointer.
+//! System call dispatch (#624), table-driven: `lichen_kcore::syscall::gate` checks the number, the feature group and
+//! the handle argument against `calls::TABLE` before any handler runs. Every pointer is checked against the caller's
+//! own regions per direction (`forward::user_range`: copy-in from readable app memory, copy-out only into writable
+//! app data, never text) with overflow-safe arithmetic, and the bytes go through a kernel buffer. On core 1 a WRITE is
+//! forwarded to core 0 (#619): the range is checked and copied here on core 1, and core 0 sees only the kernel's copy,
+//! never the U pointer.
 use crate::kprint;
 use crate::loader::STACK_RESERVE;
 use crate::sched::{end_proc, End, Kernel, Pcb};
+use lichen_abi::kobj::{copy_out_len, MemInfo, ProcInfo};
 use lichen_abi::{err, sys, WRITE_MAX};
-use lichen_kcore::forward::in_region;
-
-fn user_range_ok(t: &Pcb, ptr: usize, len: usize) -> bool {
-    in_region(ptr, len, t.slot.text, t.slot.len) || in_region(ptr, len, t.slot.data, t.slot.len)
-}
+use lichen_kcore::forward::{user_range, Dir};
+use lichen_kcore::syscall::{abi_query, gate, Checked};
 
 /// Core 1 has no console of its own (its UART path is a raw busy-wait, about 23 ms for a full WRITE with interrupts
 /// off): its WRITE goes to core 0's console service over the mailbox (#619, `forward`). Returns whether the caller
@@ -23,60 +24,146 @@ fn forward_write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Option<b
     None
 }
 
+/// What a handler did: a result for a0, or the caller gave up the CPU (it set a0 itself, or never returns).
+enum Out {
+    Ret(isize),
+    GaveUp,
+    Stays,
+}
+
 /// Returns true when the caller gives up the CPU.
 pub fn dispatch(k: &mut Kernel, cur: usize) -> bool {
     let r = k.procs[cur].ctx.regs;
-    let (n, a0, a1) = (r[17], r[10], r[11]);
-    let ret: isize = match n {
+    let a = [r[10], r[11], r[12], r[13], r[14], r[15]];
+    let out = match gate(r[17], a, &k.handles, cur) {
+        Err(e) => Out::Ret(e),
+        Ok(c) => handle(k, cur, c),
+    };
+    match out {
+        Out::Ret(v) => {
+            // a0 only: no wired call returns a pair (kcore `no_wired_call_is_a_pair`), so a1 stays the caller's
+            k.procs[cur].ctx.regs[10] = v as usize;
+            false
+        }
+        Out::GaveUp => true,
+        Out::Stays => false,
+    }
+}
+
+/// The handler of a call `gate` passed.
+fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
+    let [a0, a1, ..] = c.a;
+    Out::Ret(match c.call.nr {
         sys::EXIT => {
             end_proc(k, cur, End::Exit(a0 as isize));
-            return true;
+            return Out::GaveUp;
         }
-        sys::WRITE => {
-            if a1 > WRITE_MAX {
-                err::EINVAL
-            } else if !user_range_ok(&k.procs[cur], a0, a1) {
-                err::EFAULT
-            } else if let Some(gives_up) = forward_write(k, cur, a0, a1) {
-                return gives_up;
-            } else {
-                let mut buf = [0u8; WRITE_MAX];
-                // SAFETY: [a0, a0+a1) lies inside the caller's own slot (checked above), which is mapped RAM.
-                unsafe { core::ptr::copy_nonoverlapping(a0 as *const u8, buf.as_mut_ptr(), a1) };
-                kprint!("[{}] ", k.procs[cur].name);
-                for &b in &buf[..a1] {
-                    if b == b'\n' || (0x20..0x7F).contains(&b) {
-                        kprint!("{}", b as char);
-                    }
-                }
-                a1 as isize
-            }
-        }
+        sys::WRITE => return write(k, cur, a0, a1),
         sys::YIELD => {
             k.procs[cur].ctx.regs[10] = 0;
-            return true;
+            return Out::GaveUp;
         }
         sys::TICKS => k.ticks as isize,
-        sys::SBRK => {
-            let t = &mut k.procs[cur];
-            let limit = t.slot.data + t.slot.len - STACK_RESERVE;
-            let incr = a0 as isize;
-            match t.brk.checked_add_signed(incr) {
-                Some(nb) if nb < t.heap_start => err::EINVAL,
-                Some(nb) if nb <= limit => {
-                    let old = t.brk;
-                    t.brk = nb;
-                    old as isize
-                }
-                Some(_) => err::ENOMEM,
-                None => err::EINVAL,
-            }
-        }
+        sys::SBRK => sbrk(&mut k.procs[cur], a0 as isize),
         sys::HANDLE_OPEN => k.handles.open(cur),
-        sys::HANDLE_USE => k.handles.check(cur, a0),
+        sys::HANDLE_USE => 0,
         sys::HANDLE_CLOSE => k.handles.close(cur, a0),
+        sys::ABI_QUERY => abi_query(a0, a1),
+        sys::PROC_INFO => proc_info(k, cur, a0, a1),
+        sys::MEMINFO => meminfo(&k.procs[cur], a0, a1),
+        // `gate` passes only wired calls; a wired call without a handler here would be a kernel bug
         _ => err::ENOSYS,
+    })
+}
+
+fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Out {
+    if len > WRITE_MAX {
+        return Out::Ret(err::EINVAL);
+    }
+    if !user_range(&k.procs[cur].slot, ptr, len, Dir::In) {
+        return Out::Ret(err::EFAULT);
+    }
+    match forward_write(k, cur, ptr, len) {
+        Some(true) => Out::GaveUp,
+        Some(false) => Out::Stays,
+        None => {
+            let mut buf = [0u8; WRITE_MAX];
+            // SAFETY: [ptr, ptr+len) lies inside the caller's own slot (checked above), which is mapped RAM.
+            unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), len) };
+            kprint!("[{}] ", k.procs[cur].name);
+            for &b in &buf[..len] {
+                if b == b'\n' || (0x20..0x7F).contains(&b) {
+                    kprint!("{}", b as char);
+                }
+            }
+            Out::Ret(len as isize)
+        }
+    }
+}
+
+fn sbrk(t: &mut Pcb, incr: isize) -> isize {
+    let limit = t.slot.data + t.slot.len - STACK_RESERVE;
+    match t.brk.checked_add_signed(incr) {
+        Some(nb) if nb < t.heap_start => err::EINVAL,
+        Some(nb) if nb <= limit => {
+            let old = t.brk;
+            t.brk = nb;
+            old as isize
+        }
+        Some(_) => err::ENOMEM,
+        None => err::EINVAL,
+    }
+}
+
+/// Copy-out (#624 decision 3): min(len, SIZE) bytes of `bytes` to [ptr, ...), which must be the caller's writable
+/// data; returns SIZE (`kobj::copy_out_len`), or EFAULT with nothing written.
+fn copy_out(p: &Pcb, ptr: usize, len: usize, bytes: &[u8]) -> isize {
+    let n = copy_out_len(len, bytes.len());
+    if !user_range(&p.slot, ptr, n, Dir::Out) {
+        return err::EFAULT;
+    }
+    // SAFETY: [ptr, ptr+n) lies inside the caller's own data region (checked above), mapped RAM the kernel may write;
+    // `bytes` is a kernel buffer, so the two never overlap.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, n) };
+    bytes.len() as isize
+}
+
+fn proc_info(k: &Kernel, cur: usize, ptr: usize, len: usize) -> isize {
+    let p = &k.procs[cur];
+    let info = ProcInfo {
+        pid: p.pid,
+        parent: lichen_abi::kobj::PID_NONE, // every process today is the kernel's
+        abi: p.abi,
+        core: hart() as u8,
+        name: ProcInfo::name_field(p.name).unwrap_or([0; ProcInfo::NAME_LEN]),
     };
-    k.procs[cur].ctx.regs[10] = ret as usize;
-    false
+    let mut b = [0u8; ProcInfo::SIZE];
+    if info.encode(&mut b).is_err() {
+        return err::EINVAL;
+    }
+    copy_out(p, ptr, len, &b)
+}
+
+fn meminfo(p: &Pcb, ptr: usize, len: usize) -> isize {
+    let info = MemInfo {
+        heap_start: p.heap_start as u32,
+        brk: p.brk as u32,
+        heap_limit: (p.slot.data + p.slot.len - STACK_RESERVE) as u32,
+        stack_reserve: STACK_RESERVE as u32,
+        // no shared memory before #626: none mapped, the quota is what this process may create
+        shm_mapped: 0,
+        shm_quota: p.grant.limits.shm_max,
+        psram_free: 0,
+    };
+    let mut b = [0u8; MemInfo::SIZE];
+    // all u32 words: a 32-byte buffer cannot be short
+    let _ = info.encode(&mut b);
+    copy_out(p, ptr, len, &b)
+}
+
+fn hart() -> usize {
+    #[cfg(feature = "esp32p4")]
+    return crate::smp::hartid();
+    #[cfg(not(feature = "esp32p4"))]
+    0
 }

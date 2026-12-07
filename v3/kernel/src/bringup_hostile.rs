@@ -237,6 +237,11 @@ static ROWS: &[Row] = &[
     sc("hostile.fwd.null", sys::WRITE, T::Lit(0), 4, err::EFAULT),
     sc("hostile.fwd.long", sys::WRITE, T::OwnHeader, WRITE_MAX + 1, err::EINVAL),
     sc("hostile.fwd.nosys", 99, N, 0, err::ENOSYS),
+    // Copy-out (#624 decision 3): the kernel writes only the caller's own data, never its text or anyone else's.
+    sc("hostile.abi.out-text", sys::PROC_INFO, T::OwnHeader, 48, err::EFAULT),
+    sc("hostile.abi.out-app", sys::MEMINFO, T::VictimData, 32, err::EFAULT),
+    sc("hostile.abi.out-kdata", sys::PROC_INFO, T::KCanary, 4, err::EFAULT),
+    sc("hostile.abi.out-straddle", sys::MEMINFO, T::OwnDataLast, 8, err::EFAULT),
     // Resource exhaustion: forged and stolen handles and the handle quota, the memory quota, the stack, a WRITE flood.
     r("hostile.res.handles", 11, N, Want::Exit(0)),
     r("hostile.res.sbrk", 12, N, Want::Exit(0)),

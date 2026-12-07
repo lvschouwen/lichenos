@@ -14,14 +14,15 @@ use crate::{csr, kprintln, platform, pmp, syscall};
 use core::mem::MaybeUninit;
 use lichen_kcore::account::{over_cycles, reclaim_ranges, Meter};
 use lichen_kcore::forward::Calls;
+use lichen_kcore::grant::{Grant, Pids};
 use lichen_kcore::sched::{over_budget, pick_next};
 use lichen_kcore::view::View;
 
 /// Process slots per hart (#659 W2 A): at least 8 resident apps and room to start more (a check stage uses three: two
 /// apps and an idle process).
 pub const MAX_PROCS: usize = 10;
-// Every process can hold its PER_APP handles at once: the shared table never runs out first (review-659-2c L5).
-const _: () = assert!(lichen_kcore::handles::SLOTS >= MAX_PROCS * lichen_kcore::handles::PER_APP);
+// A pid's place is its index here (`kobj::pid`): 8 bits.
+const _: () = assert!(MAX_PROCS <= 256);
 const HARTS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,6 +84,12 @@ pub struct Pcb {
     /// prod (#659): core 0 has this process's end (OP_END), so it is reported once.
     #[cfg_attr(feature = "check", allow(dead_code))]
     pub end_reported: bool,
+    /// Generation-qualified (#624 decision 6, `Kernel::pids`); PID_NONE for a free place.
+    pub pid: u32,
+    /// The ABI version from its image header (PROC_INFO).
+    pub abi: u32,
+    /// Its origin, effective caps and quotas (`lichen_kcore::grant`); the handle quota is set from it at load.
+    pub grant: Grant,
     /// The process runs from PSRAM blocks core 0's reaper owns (#659 W2 A): at its end only its view is dropped here
     /// (`pmp::view_dropped`, on this hart), the zeroing is the reaper's.
     pub psram: bool,
@@ -110,6 +117,9 @@ impl Pcb {
         call_n: 0,
         call_max: 0,
         end_reported: false,
+        pid: lichen_abi::kobj::PID_NONE,
+        abi: 0,
+        grant: Grant::builtin(),
         psram: false,
     };
 }
@@ -253,7 +263,9 @@ pub struct Kernel {
     /// The idle process: runs only when nothing else can, never ends on a budget.
     pub idle: Option<usize>,
     pub ticks: u64,
-    pub handles: Handles,
+    pub handles: Handles<MAX_PROCS>,
+    /// Each place's generation: never reset with a stage, so a pid is never reused within a boot (`reset`).
+    pub pids: Pids<MAX_PROCS>,
     #[cfg(feature = "check")]
     pub sup: Supervisor,
     #[cfg(feature = "check")]
@@ -327,6 +339,7 @@ impl Kernel {
             idle: None,
             ticks: 0,
             handles: Handles::new(),
+            pids: Pids::new(),
             #[cfg(feature = "check")]
             sup: Supervisor::Harness,
             #[cfg(feature = "check")]
@@ -353,8 +366,9 @@ impl Kernel {
     /// Back to the boot state (core 0 before it fills core 1's table).
     #[cfg(all(feature = "esp32p4", feature = "check"))]
     pub fn reset(&mut self) {
-        let (calls, wakes) = (self.calls.carry(), self.wakes);
+        let (calls, wakes, pids) = (self.calls.carry(), self.wakes, self.pids);
         *self = Self::new();
+        self.pids = pids;
         // Sequence numbers go on across stages: a reply left over from the last stage can never wake this one's calls.
         self.calls = calls;
         self.wakes = wakes;

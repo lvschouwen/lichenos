@@ -78,7 +78,12 @@ pub fn prepare(i: usize, name: &'static str, img: &[u8]) -> Result<Prepared, Sta
         Ok(psram::view(&[gx.region(), gd.region()], &[gx, gd], &mut None)?)
     })();
     match viewed {
-        Ok(view) => Ok(Prepared { name, slot, entry, heap, image_len: img.len(), view }),
+        Ok(view) => {
+            let abi = lichen_kcore::image::header_abi(img).unwrap_or(0);
+            // built into the kernel image: the flash origin, no manifest yet (#634)
+            let grant = lichen_kcore::grant::Grant::builtin();
+            Ok(Prepared { name, abi, grant, slot, entry, heap, image_len: img.len(), view })
+        }
         Err(e) => {
             // Never in a view: release_owner frees at once (no hart to wait for).
             if psram::release_owner(i).is_err() {

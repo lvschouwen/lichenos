@@ -20,6 +20,26 @@ pub fn in_region(ptr: usize, len: usize, base: usize, size: usize) -> bool {
     }
 }
 
+/// Which way a syscall moves bytes between an app and the kernel (#624 decision 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    /// The kernel reads app memory: the source must be readable, its text (R+X) or its data (R+W).
+    In,
+    /// The kernel writes app memory: the target must be writable app data, never text, so no syscall can patch an
+    /// app's code (W^X holds for the kernel's writes too).
+    Out,
+}
+
+/// `[ptr, ptr + len)` lies inside a region process `s` may move bytes through in direction `dir`. Every copy-in and
+/// copy-out checks this first, with the exact length it then copies.
+pub fn user_range(s: &crate::image::Slot, ptr: usize, len: usize, dir: Dir) -> bool {
+    let data = in_region(ptr, len, s.data, s.len);
+    match dir {
+        Dir::In => data || in_region(ptr, len, s.text, s.len),
+        Dir::Out => data,
+    }
+}
+
 /// One process's slot in `Calls`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
@@ -394,6 +414,61 @@ mod tests {
         let new = next.begin(0).unwrap();
         assert_ne!(old, new);
         assert!(!next.complete(0, old), "the old stage's reply is stale in the new one");
+    }
+
+    /// #624 decision 7: core 0 never blocks on a slow service op. It holds the request and answers after its serve
+    /// iteration, while other processes' calls begin and finish meanwhile; the held caller stays blocked and its late
+    /// reply still wakes exactly it. A reply held past the caller's end only frees the lent slot.
+    #[test]
+    fn a_deferred_reply_wakes_its_caller_after_others_finished() {
+        let mut c = Calls::<3>::new();
+        let slow = c.begin(0).unwrap();
+        for _ in 0..5 {
+            let s = c.begin(1).unwrap();
+            assert!(c.complete(1, s));
+            assert!(c.in_flight(0), "the held call stays in flight");
+        }
+        assert_eq!(c.begin(0), None, "still one call in flight per process");
+        assert!(c.complete(0, slow));
+        assert_eq!(c.stale, 0);
+        let held = c.begin(2).unwrap();
+        c.cancel(2);
+        assert!(!c.complete(2, held), "its caller is gone");
+        assert!(!c.busy(2));
+    }
+
+    fn slot() -> crate::image::Slot {
+        crate::image::Slot { text: 0x1000, data: 0x3000, len: 0x1000 }
+    }
+
+    /// #624 decision 3: no copy-out syscall may write an app's text.
+    #[test]
+    fn a_copy_out_into_text_is_refused() {
+        let s = slot();
+        assert!(user_range(&s, 0x1000, 48, Dir::In), "text is readable");
+        assert!(!user_range(&s, 0x1000, 48, Dir::Out), "but never a copy-out target");
+        assert!(!user_range(&s, 0x1FF0, 0x20, Dir::Out));
+        assert!(user_range(&s, 0x3000, 0x1000, Dir::Out), "the whole data region");
+        assert!(!user_range(&s, 0x3001, 0x1000, Dir::Out), "one past it");
+        assert!(user_range(&s, 0x4000, 0, Dir::Out), "empty, at the end");
+        assert!(!user_range(&s, 0x2000, 0, Dir::Out), "empty, between the regions");
+        assert!(!user_range(&s, usize::MAX, 2, Dir::In), "wraps");
+        assert!(!user_range(&s, 0x3800, usize::MAX, Dir::Out), "wraps");
+    }
+
+    proptest! {
+        #[test]
+        fn copy_out_is_data_only(ptr in 0usize..0x5000, len in 0usize..0x2000) {
+            let s = slot();
+            let out = user_range(&s, ptr, len, Dir::Out);
+            prop_assert_eq!(out, ptr >= 0x3000 && ptr + len <= 0x4000);
+            if out {
+                prop_assert!(user_range(&s, ptr, len, Dir::In), "what may be written may be read");
+            }
+            if ptr < 0x2000 && len > 0 {
+                prop_assert!(!out);
+            }
+        }
     }
 
     #[test]

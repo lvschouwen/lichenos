@@ -7,6 +7,7 @@
 //! later through `post` and OP_START, which core 1 takes in its trap path (`control`).
 use crate::sched::{Kernel, Pcb, State};
 use crate::trap::Context;
+use lichen_kcore::grant::Grant;
 
 pub use lichen_kcore::image::{validate, LoadError, Slot, STACK_RESERVE};
 
@@ -45,6 +46,7 @@ pub fn load(
     let view = Some(crate::pmp::app_view(slot.text, slot.data, slot.len));
     // The slot's last view goes through the drop hook, never just overwritten (#664: its owner would stay ViewLive).
     crate::sched::drop_view(k, i);
+    let abi = lichen_kcore::image::header_abi(blob).unwrap_or(0);
     k.procs[i] = Pcb {
         state: State::Ready,
         ctx,
@@ -55,9 +57,19 @@ pub fn load(
         brk: heap,
         budget,
         image_len: blob.len(),
+        abi,
         ..Pcb::EMPTY
     };
+    start(k, i, Grant::builtin());
     Ok(())
+}
+
+/// Process `i` was just written into its place: its pid (the place's next generation), its grant and the handle
+/// quota that comes with it.
+fn start(k: &mut Kernel, i: usize, grant: Grant) {
+    k.procs[i].pid = k.pids.start(i);
+    k.procs[i].grant = grant;
+    k.handles.set_limit(i, grant.limits.handles as usize);
 }
 
 /// A PSRAM process core 0 prepared (`reaper::prepare`): its place, entry, heap start, image length and its view, built
@@ -65,6 +77,10 @@ pub fn load(
 #[cfg(feature = "esp32p4")]
 pub struct Prepared {
     pub name: &'static str,
+    /// The image header's ABI version (PROC_INFO).
+    pub abi: u32,
+    /// Origin, caps and quotas, from the load origin and the manifest functions only (`lichen_kcore::grant`).
+    pub grant: Grant,
     pub slot: Slot,
     pub entry: usize,
     pub heap: usize,
@@ -81,6 +97,11 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
     if i >= crate::sched::MAX_PROCS || k.procs[i].state.alive() || k.calls.busy(i) {
         return Err(p);
     }
+    // An SD app never takes the places kept for system apps (`grant::admit`); this place is one of the free ones.
+    let free = (0..crate::sched::MAX_PROCS).filter(|&j| !k.procs[j].state.alive() && !k.calls.busy(j)).count();
+    if lichen_kcore::grant::admit(p.grant.origin, free).is_err() {
+        return Err(p);
+    }
     crate::sched::drop_view(k, i);
     let mut ctx = Context::ZERO;
     ctx.pc = p.entry;
@@ -95,9 +116,11 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
         heap_start: p.heap,
         brk: p.heap,
         image_len: p.image_len,
+        abi: p.abi,
         psram: true,
         ..Pcb::EMPTY
     };
+    start(k, i, p.grant);
     // The slot may be the current one (its process just ended): its view must be loaded before U runs again.
     k.reload = true;
     Ok(())

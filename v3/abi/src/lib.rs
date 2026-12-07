@@ -25,8 +25,8 @@ pub mod version;
 pub mod wire;
 
 /// The ABI version an image header carries and this kernel runs. Additive changes (new syscalls, new service ops)
-/// keep it and are discovered through `version::features`; only an incompatible change bumps it. apps/app.ld.in
-/// writes the same number into every image header (`LONG(1)`).
+/// keep it and are discovered through `version::features`; only an incompatible change bumps it. build.sh reads this
+/// line and writes the number into every image header (apps/app.ld.in `@ABI@`), so keep its exact form.
 pub const ABI_VERSION: u32 = 1;
 
 /// An error code from `err` (in [-4095, -1]).

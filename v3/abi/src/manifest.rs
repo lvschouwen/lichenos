@@ -110,6 +110,32 @@ pub const fn setting_get_needs(key: &str) -> u32 {
     }
 }
 
+/// Everything a service request needs from its sender (#624 decision 5): `op_needs`, plus for a system SETTING_GET
+/// `setting_get_needs` of its key (a SETTING_GET whose key the server could not decode is treated as secret: fail
+/// closed). A server checks it against `IpcDesc::out_caps`, which the kernel fills, never against the message.
+pub const fn request_needs(service: u16, op: u16, setting_key: Option<&str>) -> u32 {
+    let key = if service == id::SYSTEM && op == svc::system::op::SETTING_GET {
+        match setting_key {
+            Some(k) => setting_get_needs(k),
+            None => cap::SETTINGS_READ_SECRET,
+        }
+    } else {
+        0
+    };
+    op_needs(service, op) | key
+}
+
+/// The server's gate: Ok when the sender's kernel-attested `out_caps` hold everything `request_needs` names, EPERM
+/// otherwise.
+pub const fn permits(out_caps: u32, service: u16, op: u16, setting_key: Option<&str>) -> Result<(), Errno> {
+    let needs = request_needs(service, op, setting_key);
+    if out_caps & needs == needs {
+        Ok(())
+    } else {
+        Err(err::EPERM)
+    }
+}
+
 /// The resource quotas of a process (the manifest's four numbers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -307,6 +333,17 @@ mod tests {
         assert_eq!(setting_get_needs("display.brightness"), 0);
         assert_eq!(setting_get_needs("net.wifi.psk"), cap::SETTINGS_READ_SECRET);
         assert_eq!(setting_get_needs(""), cap::SETTINGS_READ_SECRET, "unknown is secret");
+        // the server's gate over out_caps (#624 decision 5)
+        use svc::system::op;
+        assert_eq!(permits(0, id::SYSTEM, op::SETTING_GET, Some("display.brightness")), Ok(()));
+        assert_eq!(permits(0, id::SYSTEM, op::SETTING_GET, Some("net.wifi.psk")), Err(err::EPERM));
+        assert_eq!(permits(0, id::SYSTEM, op::SETTING_GET, None), Err(err::EPERM), "undecoded key: secret");
+        assert_eq!(permits(cap::SETTINGS_READ_SECRET, id::SYSTEM, op::SETTING_GET, Some("net.wifi.psk")), Ok(()));
+        assert_eq!(permits(cap::SD_CEILING, id::SYSTEM, op::POWER, None), Err(err::EPERM));
+        assert_eq!(permits(cap::POWER, id::SYSTEM, op::POWER, None), Ok(()));
+        assert_eq!(permits(cap::SPAWN, id::PROC, 1, None), Ok(()));
+        assert_eq!(permits(0, id::PROC, 1, None), Err(err::EPERM));
+        assert_eq!(permits(0, id::FS, 1, Some("net.wifi.psk")), Ok(()), "a key only matters to SETTING_GET");
         assert_eq!(SD_CEILING_HAS_NO_SECRET, 0);
         assert!(M.may_connect(id::FS) && !M.may_connect(id::SYSTEM) && !M.may_connect(40));
     }

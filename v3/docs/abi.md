@@ -2,28 +2,16 @@
 
 The contract between apps and the kernel. `v3/abi` (crate `lichen-abi`) is the one authoritative definition; this page explains it and must agree with it. Rust-first, language-independent: registers, numbers and byte layouts only, never Rust layouts, so a C or C++ app uses it unchanged.
 
-## Today vs #624 (wave 1: the contract only)
+## State of the kernel (#624 wave 2: the dispatch skeleton)
 
-What exists at origin/v3 b8cb44c6:
-
-- **Syscalls:** eight, in `abi/src/lib.rs`: EXIT WRITE YIELD TICKS SBRK HANDLE_OPEN/USE/CLOSE. `ecall`, number in a7, arguments a0..a2, result in a0, an error is in [-4095, -1] (errno style).
-- **Dispatch:** `kernel/src/syscall.rs::dispatch` (from `sched.rs::on_trap`) reads a7, a0, a1 and handles each number inline.
-- **Copy-in:** only WRITE has it. `user_range_ok` accepts the caller's text or data region, without distinguishing permission. The bytes go into a kernel buffer, and on core 1 they are forwarded to core 0's console (`forward.rs`, `services.rs`, one bounce buffer of `WRITE_MAX` = 256 bytes per process). There is no copy-out.
-- **Handles:** `kcore/src/handles.rs` stores generation << 8 | index, per owner, 4 per app. There are no kinds, no rights and no transfer.
-- **ABI version:** the image header word 1 must equal `ABI_VERSION` (`kcore/src/image.rs::validate`, `LoadError::Abi`; `kernel/src/tests.rs` loads version 99 and expects a refusal). This is an equality test, not a range. `apps/app.ld.in` writes the literal `LONG(1)`.
-- **Services:** the console only (a forwarded WRITE). The core 0 <-> core 1 mailbox (`kcore/src/mailbox.rs`, `smp::Msg` = op, seq, six u32) is kernel-internal. There is no IPC between apps, no shared memory, no timers and no feature discovery.
-- **Fuzzing:** none. kcore has proptest for its own logic.
-
-What #624 wave 1 adds (this crate and this page; the kernel is unchanged):
-
-- the full syscall table (numbers 0..7 keep their v1 meaning; 8..30 are new) with the right each handle argument needs, a six-argument calling convention, error codes, ABI version acceptance as a range, and feature discovery;
-- handle kinds and rights with reduce-only derivation;
-- byte layouts for the copy-in and copy-out structs;
-- a versioned service-message header and the fs, gfx, input, system and proc protocols with strict encode and decode;
-- the app manifest blob and the SD-app rights ceiling;
-- fuzz tests: round-trip, every truncation, a trailing byte, and every bit flip (deterministic), plus random overwrites and random bodies (proptest). Any message that decodes must re-encode to the same bytes.
-
-Wave 2 (kernel dispatch) wires all of this in. Main's decisions on wave 1's open questions (#624, 2026-12-06) are folded in below; the kernel-side ones are listed at the end.
+- **Dispatch:** `kernel/src/syscall.rs::dispatch` reads a7 and a0..a5 and passes them through `kcore::syscall::gate`, driven by `calls::TABLE`: a number at or above `sys::COUNT`, or in a feature group the kernel does not wire (`kcore::syscall::FEATURES`), answers ENOSYS; then the handle argument the table names is checked (below); only then does the handler run. The gate is host-fuzzed over any number and six arguments.
+- **Wired today:** BASE (numbers 0..7, unchanged) and INFO (ABI_QUERY, PROC_INFO, MEMINFO). TIME, HANDLE, NOTIFY, TIMER, IPC and SVC follow in #625, SHM in #626; until then they answer ENOSYS and ABI_QUERY(FEATURES) does not report them. No wired call returns a pair, so the kernel writes a0 only.
+- **Copy direction:** `kcore::forward::user_range(slot, ptr, len, Dir)`: copy-in (WRITE) from the caller's text or data, copy-out (PROC_INFO, MEMINFO) only into its data region, never text (decision 3, host-tested).
+- **Handles:** `kcore/src/handles.rs`, one table of 32 entries per process (kind, rights, object, generation; value generation << 8 | index). A process's quota is its grant's `handles` (16 for an image without a manifest).
+- **Process identity:** each place has a generation that moves on at every load and is kept across check stages (`kcore::grant::Pids`); the PCB holds the pid (`kobj::pid`), the header's ABI word and a `Grant` (origin, effective caps, limits) made only by `effective_caps`/`effective_limits` and their spawn twins. Every image today is built into the kernel image without a manifest: the flash origin, no capability, the SD quotas (`Grant::builtin`, fail closed until #634 gives images a manifest). The console's `procdiag::pid_of` (place + 1) is a diagnostic number, not this pid.
+- **ABI version:** `kcore::image::validate` accepts `ABI_VERSION_MIN..=ABI_VERSION` (`version::accepts`); build.sh takes the header word from `ABI_VERSION` in `abi/src/lib.rs` (apps/app.ld.in `@ABI@`).
+- **Forwarding:** core 1's WRITE goes to core 0's console over the mailbox (`forward.rs`, `services.rs`, one 256-byte bounce buffer per process). Core 0 already defers replies: a held WRITE is answered after later calls of other processes, matched by process and sequence number (`kcore::forward::Calls`, host-tested), so a slow service op parks its caller and never blocks core 0 (decision 7). For #625: a reply carries a0 only, nothing is copied out on the reply path, and there is no timeout.
+- **Fuzzing:** the abi crate's message fuzz tests and the gate's, under proptest.
 
 ## Calling convention
 
@@ -42,7 +30,7 @@ Wave 2 (kernel dispatch) wires all of this in. Main's decisions on wave 1's open
 
 ## Syscall table (`calls::TABLE`)
 
-"needs" is the right the handle argument must hold (`calls::HandleArg`), checked before anything else. A test keeps every handle argument (h, ep, notify) named with its right.
+"needs" is the right the handle argument must hold (`calls::HandleArg`), checked before anything else: a value that is not a live handle of the caller, or not of the kind the call takes, answers EBADF; a handle without every right needed answers EPERM. A test keeps every handle argument (h, ep, notify) named with its right.
 
 | nr | call | ret | feature | handle needs |
 |----|------|-----|---------|--------------|
@@ -101,7 +89,8 @@ The rules each row implies, which wave 2 implements and tests:
 ## Copy-in and copy-out structs (`kobj`)
 
 - `IpcDesc`, 56 bytes, all u32. The in-words are send_ptr, send_len (≤ MSG_MAX), recv_ptr, recv_cap, send_handle, send_rights and reply. The out-words are out_len, out_handle, out_badge, out_pid, out_reply, out_flags and out_caps. The kernel decodes only the in-words and writes back only the out-words. A non-zero send_rights without a handle is refused, and so is an undefined right bit.
-- **Sender caps:** IPC_RECV fills `out_caps` with the sender's effective caps for every request. It is kernel-attested and never taken from the sender. A server checks `manifest::setting_get_needs(key)`, POWER and UPDATE (and every `op_needs`) against `out_caps`, never against anything in the message.
+- **Out-words:** the kernel always writes all seven out-words (`kcore::grant::Received`), so nothing stale survives in an app's descriptor. `out_caps` is 0 on PEER_CLOSED and on a reply.
+- **Sender caps:** IPC_RECV fills `out_caps` with the sender's effective caps for every request. It is kernel-attested and never taken from the sender. A server checks `manifest::setting_get_needs(key)`, POWER and UPDATE (and every `op_needs`) against `out_caps`, never against anything in the message; `manifest::permits(out_caps, service, op, key)` is that check in one call.
 - **IPC identity (decision 6):** `out_badge` is the sending connection's id. The kernel assigns it from a monotonic counter and never reuses it during a boot. `out_pid` is generation-qualified, `generation << 8 | place` (`kobj::pid`), so a reused place is a different pid. Generations run from 1 to 2^24 - 1, so no pid is 0: pid 0 (`PID_NONE`) means "none" or "the kernel". `next_generation` wraps back to 1, which means a pid can repeat only after 2^24 - 1 reuses of one place within a boot.
 - **PEER_CLOSED:** when a connection's process ends, the server's IPC_RECV returns a kernel event instead of a message: `out_flags` = `recv::PEER_CLOSED`, `out_badge` and `out_pid` name the closed connection, and out_len = 0. The server drops that client's state (files, surfaces, focus) and never confuses a new app with a dead one.
 - `ProcInfo`, 48 bytes: pid (generation-qualified), parent, abi, core u8, 3 reserved bytes, name[32] (UTF-8, NUL-padded; as long as `proc::NAME_MAX`, so every spawnable name fits).
@@ -144,4 +133,4 @@ The rules each row implies, which wave 2 implements and tests:
 2. `user_range_ok` takes a copy direction (above), and has a test that a text-range target is refused.
 3. Each handle-table entry holds kind, rights and object; PER_APP grows from 4 to 32.
 4. All IPC goes through core 0's forwarding with one call in flight per process. Core 0 never blocks on an app or inside a slow service op: a slow call parks the caller and is answered after the serve iteration.
-5. The kernel fills `out_caps` on IPC_RECV; servers enforce `needs` and `setting_get_needs` against it. Quotas come only from `effective_limits` and `spawn_limits`. The kernel enforces the `needs` column, the atomic move, single-use reply tokens, the cross-hart revoke, PEER_CLOSED, the manifest's services and quotas, and the SD ceiling.
+5. Two checks, by two parties. **Handle rights (kernel-checked):** the `needs` column of the syscall table, against the handle's rights in the kernel's table, before the call runs. **op_needs (caps, server-checked):** a service op's capability (`op_needs`, and `setting_get_needs` for a SETTING_GET), checked by the server against `out_caps`, which the kernel fills on IPC_RECV (`manifest::permits`). Quotas come only from `effective_limits` and `spawn_limits`. The kernel enforces the handle rights, the atomic move, single-use reply tokens, the cross-hart revoke, PEER_CLOSED, the manifest's services and quotas, and the SD ceiling.

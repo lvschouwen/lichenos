@@ -1,4 +1,5 @@
-/* Lichen v3 PoC app image: linked at its slot's fixed addresses (the build fills @TEXT@ @DATA@ @LEN@ and the windows).
+/* Lichen v3 PoC app image: linked at its slot's fixed addresses (the build fills @TEXT@ @DATA@ @LEN@, the windows and
+   @ABI@, lichen-abi's ABI_VERSION).
    Image = header + text + rodata + .data initialisers, all in TEXT (RX); .data/.bss/heap/stack live in DATA (RW). */
 ENTRY(_start)
 MEMORY {
@@ -6,7 +7,7 @@ MEMORY {
   DATA (rw) : ORIGIN = @DATA@, LENGTH = @LEN@
 }
 SECTIONS {
-  .header : { LONG(0x5050414C) LONG(1) LONG(_start) LONG(_heap_start) LONG(_image_end) } > TEXT
+  .header : { LONG(0x5050414C) LONG(@ABI@) LONG(_start) LONG(_heap_start) LONG(_image_end) } > TEXT
   .text : { KEEP(*(.text.start)) *(.text .text.*) . = ALIGN(4); } > TEXT
   .rodata : ALIGN(4) { *(.rodata .rodata.*) *(.srodata .srodata.*) . = ALIGN(4); } > TEXT
   .data : ALIGN(4) { _sdata = .; KEEP(*(.data.first)) *(.data .data.*) *(.sdata .sdata.*) . = ALIGN(4); _edata = .; } > DATA AT> TEXT

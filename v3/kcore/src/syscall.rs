@@ -1,0 +1,219 @@
+//! The syscall front end (#624), driven by `lichen_abi::calls::TABLE`: what every ecall goes through before its
+//! handler runs. In order:
+//! 1. a number at or above `sys::COUNT`, or one whose feature group this kernel does not have (`FEATURES`), answers
+//!    ENOSYS, so `ABI_QUERY(FEATURES)` and the calls that work always agree;
+//! 2. the handle argument the table names is checked against the caller's own table (`Handles::check`): EBADF for a
+//!    value that is not a live handle of the caller or not of the kind the call takes, EPERM when the handle lacks a
+//!    right the call needs. An optional handle of 0 ("none") is not checked.
+//!
+//! Only then does the kernel's handler run; it gets the checked object. Copy-in and copy-out check their ranges with
+//! `forward::user_range`, per direction.
+use crate::handles::{Handles, Obj};
+use lichen_abi::calls::{Call, TABLE};
+use lichen_abi::version::{feat, query};
+use lichen_abi::{err, msg, svc, sys, Errno, ABI_VERSION};
+
+/// The feature groups this kernel wires: every call of each group has a handler. The rest answer ENOSYS until #625
+/// (handles, notify, timers, IPC, SVC_CONNECT) and #626 (shm) land; TIME waits for SLEEP's blocking timer.
+pub const FEATURES: u32 = feat::BASE | feat::INFO;
+
+/// Whether call `nr` has a handler in this kernel.
+pub const fn wired(nr: usize) -> bool {
+    wired_in(FEATURES, nr)
+}
+
+const fn wired_in(features: u32, nr: usize) -> bool {
+    nr < sys::COUNT && TABLE[nr].feature & features != 0
+}
+
+/// A call that passed the front end: its table row, its arguments and the object its handle argument names.
+#[derive(Clone, Copy, Debug)]
+pub struct Checked {
+    pub call: &'static Call,
+    pub a: [usize; 6],
+    pub obj: Option<Obj>,
+}
+
+/// The front end for `owner`'s ecall `nr` with arguments `a` (a0..a5).
+pub fn gate<const N: usize>(nr: usize, a: [usize; 6], h: &Handles<N>, owner: usize) -> Result<Checked, Errno> {
+    gate_for(FEATURES, nr, a, h, owner)
+}
+
+/// `gate` for a kernel wiring `features`: the tests run every row of the table through it, so the handle checks of
+/// the groups #625 and #626 wire are fuzzed before they land.
+pub fn gate_for<const N: usize>(
+    features: u32,
+    nr: usize,
+    a: [usize; 6],
+    h: &Handles<N>,
+    owner: usize,
+) -> Result<Checked, Errno> {
+    if !wired_in(features, nr) {
+        return Err(err::ENOSYS);
+    }
+    let call = &TABLE[nr];
+    let obj = match call.handle {
+        Some(ha) if !(ha.optional && a[ha.arg as usize] == 0) => {
+            Some(h.check(owner, a[ha.arg as usize], ha.kind, ha.needs)?)
+        }
+        _ => None,
+    };
+    Ok(Checked { call, a, obj })
+}
+
+/// ABI_QUERY(sel, arg). Every answer is non-negative or an error code.
+pub fn abi_query(sel: usize, arg: usize) -> isize {
+    match sel {
+        query::VERSION => ABI_VERSION as isize,
+        query::FEATURES => FEATURES as isize,
+        query::MSG_MAX => msg::MSG_MAX as isize,
+        // the protocol range this kernel's build defines for the service; no server answers before #625 wires
+        // SVC_CONNECT, which FEATURES reports
+        query::SERVICE_VERSION => match u16::try_from(arg).ok().and_then(svc::versions) {
+            Some((min, cur)) => msg::service_versions(min, cur),
+            None => err::ENOENT,
+        },
+        _ => err::EINVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::handles::PER_APP;
+    use lichen_abi::calls::Ret;
+    use lichen_abi::rights::{self, Kind};
+    use lichen_abi::version::features_from;
+    use proptest::prelude::*;
+
+    fn table() -> Handles<2> {
+        let mut h = Handles::new();
+        h.set_limit(0, PER_APP);
+        h.set_limit(1, PER_APP);
+        h
+    }
+
+    /// FEATURES names only whole groups, and exactly the wired calls are in them.
+    #[test]
+    fn features_and_wired_calls_agree() {
+        assert_eq!(FEATURES & !feat::ALL, 0);
+        assert_ne!(FEATURES & feat::BASE, 0);
+        for c in TABLE.iter() {
+            assert_eq!(wired(c.nr), FEATURES & c.feature != 0, "{}", c.name);
+        }
+        for nr in [sys::ABI_QUERY, sys::PROC_INFO, sys::MEMINFO] {
+            assert!(wired(nr), "INFO is advertised: all of it is wired");
+        }
+        assert!(!wired(sys::COUNT) && !wired(usize::MAX));
+        assert_eq!(features_from(abi_query(query::FEATURES, 0)), FEATURES);
+    }
+
+    /// No wired call returns a pair: an unwired TIME_MONO is ENOSYS in a0 only, a1 stays what the caller passed.
+    #[test]
+    fn no_wired_call_is_a_pair() {
+        assert!(TABLE.iter().filter(|c| wired(c.nr)).all(|c| c.ret != Ret::Pair));
+    }
+
+    #[test]
+    fn unknown_and_unwired_numbers_are_enosys() {
+        let h = table();
+        for nr in [sys::COUNT, sys::COUNT + 1, 1 << 20, usize::MAX, sys::IPC_CALL, sys::SVC_CONNECT, sys::TIME_MONO] {
+            assert_eq!(gate(nr, [0; 6], &h, 0).err(), Some(err::ENOSYS), "{nr}");
+        }
+    }
+
+    #[test]
+    fn handle_arguments_are_checked_first() {
+        let mut h = table();
+        let legacy = h.open(0) as usize;
+        let notify = h.create(0, Kind::Notify, rights::WAIT, 1) as usize;
+        let ok = |nr, a0| gate(nr, [a0, 0, 0, 0, 0, 0], &h, 0).map(|c| c.obj.map(|o| o.kind));
+        assert_eq!(ok(sys::HANDLE_USE, legacy), Ok(Some(Kind::Legacy)));
+        assert_eq!(ok(sys::HANDLE_USE, notify), Err(err::EBADF), "HANDLE_USE takes a Legacy handle only");
+        assert_eq!(ok(sys::HANDLE_CLOSE, notify), Ok(Some(Kind::Notify)), "any kind may be closed");
+        assert_eq!(ok(sys::HANDLE_USE, 0), Err(err::EBADF));
+        assert_eq!(gate(sys::HANDLE_USE, [legacy, 0, 0, 0, 0, 0], &h, 1).err(), Some(err::EBADF), "not owner 1's");
+        assert_eq!(ok(sys::WRITE, 0), Ok(None), "no handle argument");
+    }
+
+    /// The checks of the groups not wired yet, through the same gate with every feature on.
+    #[test]
+    fn rights_kinds_and_optional_handles() {
+        let mut h = table();
+        let wait_only = h.create(0, Kind::Notify, rights::WAIT, 1) as usize;
+        let signal = h.create(0, Kind::Notify, rights::SIGNAL, 2) as usize;
+        let all = |nr, a: [usize; 6]| gate_for(feat::ALL, nr, a, &h, 0).map(|c| c.obj.map(|o| o.object));
+        assert_eq!(all(sys::NOTIFY_SIGNAL, [wait_only, 1, 0, 0, 0, 0]), Err(err::EPERM), "WAIT cannot signal");
+        assert_eq!(all(sys::EVENT_WAIT, [wait_only, 0, 0, 0, 0, 0]), Ok(Some(1)));
+        assert_eq!(all(sys::TIMER_CREATE, [wait_only, 1, 0, 0, 0, 0]), Err(err::EPERM), "review M3");
+        assert_eq!(all(sys::TIMER_SET, [signal, 0, 0, 0, 0, 0]), Err(err::EBADF), "a Notify is not a Timer");
+        assert_eq!(all(sys::SVC_CONNECT, [1, 0, 0, 0, 0, 0]), Ok(None), "notify 0: no events, nothing checked");
+        assert_eq!(all(sys::SVC_CONNECT, [1, signal, 3, 0, 0, 0]), Ok(Some(2)));
+        assert_eq!(all(sys::SVC_CONNECT, [1, wait_only, 3, 0, 0, 0]), Err(err::EPERM));
+        assert_eq!(all(sys::IPC_SEND, [signal, 0, 0, 0, 0, 0]), Err(err::EBADF));
+        // and this kernel still answers them ENOSYS first
+        assert_eq!(gate(sys::NOTIFY_SIGNAL, [signal, 1, 0, 0, 0, 0], &h, 0).err(), Some(err::ENOSYS));
+    }
+
+    #[test]
+    fn abi_query_answers() {
+        assert_eq!(abi_query(query::VERSION, 0), ABI_VERSION as isize);
+        assert_eq!(abi_query(query::MSG_MAX, 0), 256);
+        assert_eq!(abi_query(query::SERVICE_VERSION, svc::id::FS as usize), msg::service_versions(1, 1));
+        assert_eq!(abi_query(query::SERVICE_VERSION, 0), err::ENOENT);
+        assert_eq!(abi_query(query::SERVICE_VERSION, 1 << 16 | 1), err::ENOENT, "not truncated to a valid id");
+        assert_eq!(abi_query(4, 0), err::EINVAL);
+        assert_eq!(abi_query(usize::MAX, 0), err::EINVAL);
+    }
+
+    proptest! {
+        /// The front end over any number and any six arguments (the issue's fuzz row): it never panics, and it
+        /// passes a call only if it is wired and its handle argument is one of the caller's, of the right kind, with
+        /// every right the table names.
+        #[test]
+        fn the_front_end_never_passes_a_bad_call(nr in prop_oneof![0usize..40, any::<usize>()],
+                                                 a in any::<[usize; 6]>(), pick in any::<[u8; 6]>(),
+                                                 every in any::<bool>()) {
+            // this kernel's groups, or all of them: the checks #625/#626 inherit are fuzzed now
+            let features = if every { feat::ALL } else { FEATURES };
+            let mut h = table();
+            let made = [
+                h.open(0),
+                h.create(0, Kind::Notify, rights::SIGNAL | rights::WAIT, 1),
+                h.create(0, Kind::Endpoint, rights::SEND, 2),
+                h.create(0, Kind::Notify, rights::WAIT | rights::DUP, 3),
+                h.create(0, Kind::Shm, rights::MAP | rights::READ, 4),
+                h.create(0, Kind::Timer, rights::DUP, 5),
+                h.open(1),
+            ];
+            // most arguments are real handles (some of owner 1's) or 0, so the checks past "not a handle" run too
+            let mut a = a;
+            for i in 0..6 {
+                match pick[i] % 4 {
+                    0 => {}
+                    1 => a[i] = 0,
+                    _ => a[i] = made[a[i] % made.len()] as usize,
+                }
+            }
+            match gate_for(features, nr, a, &h, 0) {
+                Ok(c) => {
+                    prop_assert!(wired_in(features, nr));
+                    prop_assert_eq!(c.call.nr, nr);
+                    if let Some(ha) = c.call.handle {
+                        let v = a[ha.arg as usize];
+                        if ha.optional && v == 0 {
+                            prop_assert!(c.obj.is_none());
+                        } else {
+                            let o = h.get(0, v).unwrap();
+                            prop_assert_eq!(c.obj, Some(o));
+                            prop_assert!(ha.kind.is_none_or(|k| k == o.kind));
+                            prop_assert!(rights::allows(o.rights, ha.needs));
+                        }
+                    }
+                }
+                Err(e) => prop_assert!(e == err::ENOSYS || e == err::EBADF || e == err::EPERM),
+            }
+        }
+    }
+}

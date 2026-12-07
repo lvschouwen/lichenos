@@ -1,70 +1,138 @@
-//! Generation-checked handles: value = gen << 8 | idx. A handle is valid only for its owner and only until closed;
-//! closing or the owner's death bumps the generation, so stale copies and copies stolen from another app fail.
+//! The handle table (#624 decision 4): one table of `PER_APP` entries per process, each holding the kind, the rights
+//! and the kernel object a handle names. A handle's value is gen << 8 | index, meaningful only in the process that
+//! holds it: its kind and rights live here, never in the number, so an app cannot forge rights by changing bits.
+//! Closing a handle, or its owner's end, moves the entry's generation on, so stale copies fail.
+//!
+//! Each process's table is its own, so 32 handles per process fit every process at once (the shared 40-entry table
+//! before #624 needed SLOTS >= MAX_PROCS * PER_APP, which 32 per app would put past the 8-bit index). How many a
+//! process may hold is its quota (`set_limit`, from `manifest::effective_limits`), at most PER_APP.
 use lichen_abi::err;
+use lichen_abi::rights::{self, Kind};
+use lichen_abi::wire::WireEnum;
 
-/// Handles in the table, all processes of a hart together: room for every process at its own limit (#659 W2 A,
-/// review-659-2c L5: the kernel asserts SLOTS >= MAX_PROCS * PER_APP), so an app under PER_APP never gets EMFILE
-/// because others filled the table. The index fits the handle's low 8 bits.
-pub const SLOTS: usize = 40;
-pub const PER_APP: usize = 4;
-const _: () = assert!(SLOTS.is_multiple_of(PER_APP) && SLOTS <= 256);
+/// Entries per process: the most any manifest may ask for (`manifest::HANDLES_MAX`).
+pub const PER_APP: usize = lichen_abi::manifest::HANDLES_MAX as usize;
+const _: () = assert!(PER_APP <= 256, "the index must fit a handle's low 8 bits");
 
+/// What a valid handle names: checked against the call's needs before anything else (`syscall::gate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Obj {
+    pub kind: Kind,
+    pub rights: u32,
+    /// The kernel object's index in its kind's pool (0 for a Legacy handle).
+    pub object: u16,
+}
+
+/// 8 bytes: two harts carry MAX_PROCS * PER_APP of these.
 #[derive(Clone, Copy)]
 struct Entry {
-    owner: Option<usize>,
     gen: u16,
+    /// `Kind` as its wire number; 0 = free.
+    kind: u8,
+    rights: u16,
+    object: u16,
 }
-pub struct Handles {
-    e: [Entry; SLOTS],
+const FREE: Entry = Entry { gen: 1, kind: 0, rights: 0, object: 0 };
+
+/// The handle tables of `N` processes (one hart's).
+pub struct Handles<const N: usize> {
+    t: [[Entry; PER_APP]; N],
+    /// Each process's quota (0 until its loader sets it: a process nobody gave a quota holds nothing).
+    limit: [u8; N],
 }
-impl Handles {
+
+impl<const N: usize> Handles<N> {
     pub const fn new() -> Self {
-        Self { e: [Entry { owner: None, gen: 1 }; SLOTS] }
+        Self { t: [[FREE; PER_APP]; N], limit: [0; N] }
     }
-    pub fn open(&mut self, owner: usize) -> isize {
-        if self.e.iter().filter(|e| e.owner == Some(owner)).count() >= PER_APP {
+
+    /// `owner` may hold at most `n` handles (cut to PER_APP). Set at load, before the process runs.
+    pub fn set_limit(&mut self, owner: usize, n: usize) {
+        if let Some(l) = self.limit.get_mut(owner) {
+            *l = n.min(PER_APP) as u8;
+        }
+    }
+
+    pub fn count(&self, owner: usize) -> usize {
+        self.t.get(owner).map_or(0, |t| t.iter().filter(|e| e.kind != 0).count())
+    }
+
+    /// A new handle for `owner` naming `object` of `kind` with `rights` (cut to what `kind` can hold), or EMFILE when
+    /// the owner is at its quota.
+    pub fn create(&mut self, owner: usize, kind: Kind, rights: u32, object: u16) -> isize {
+        if owner >= N || self.count(owner) >= self.limit[owner] as usize {
             return err::EMFILE;
         }
-        match self.e.iter().position(|e| e.owner.is_none()) {
+        let t = &mut self.t[owner];
+        match t.iter().position(|e| e.kind == 0) {
             Some(i) => {
-                self.e[i].owner = Some(owner);
-                ((self.e[i].gen as usize) << 8 | i) as isize
+                let e = &mut t[i];
+                (e.kind, e.rights, e.object) = (kind as u8, (rights & kind.valid()) as u16, object);
+                ((e.gen as usize) << 8 | i) as isize
             }
             None => err::EMFILE,
         }
     }
-    fn lookup(&self, owner: usize, h: usize) -> Option<usize> {
-        let (idx, gen) = (h & 0xFF, h >> 8);
-        (idx < SLOTS && gen <= 0xFFFF && self.e[idx].owner == Some(owner) && self.e[idx].gen as usize == gen)
-            .then_some(idx)
+
+    /// v1's HANDLE_OPEN: a Legacy handle (no object, no rights).
+    pub fn open(&mut self, owner: usize) -> isize {
+        self.create(owner, Kind::Legacy, rights::NONE, 0)
     }
-    pub fn check(&self, owner: usize, h: usize) -> isize {
-        if self.lookup(owner, h).is_some() {
-            0
-        } else {
-            err::EBADF
+
+    fn index(&self, owner: usize, h: usize) -> Option<usize> {
+        let (i, gen) = (h & 0xFF, h >> 8);
+        let e = self.t.get(owner)?.get(i)?;
+        (e.kind != 0 && gen == e.gen as usize).then_some(i)
+    }
+
+    /// What `owner`'s handle `h` names; None for a value that is not one of its live handles.
+    pub fn get(&self, owner: usize, h: usize) -> Option<Obj> {
+        let e = self.t.get(owner)?[self.index(owner, h)?];
+        Some(Obj { kind: Kind::from_u8(e.kind)?, rights: e.rights as u32, object: e.object })
+    }
+
+    /// The check every handle argument gets (`calls::HandleArg`): EBADF unless `h` is a live handle of `owner` of
+    /// `kind` (None: any), then EPERM unless it holds all of `needs`.
+    pub fn check(&self, owner: usize, h: usize, kind: Option<Kind>, needs: u32) -> Result<Obj, isize> {
+        let o = self.get(owner, h).ok_or(err::EBADF)?;
+        if kind.is_some_and(|k| k != o.kind) {
+            return Err(err::EBADF);
         }
+        if !rights::allows(o.rights, needs) {
+            return Err(err::EPERM);
+        }
+        Ok(o)
     }
+
     pub fn close(&mut self, owner: usize, h: usize) -> isize {
-        match self.lookup(owner, h) {
+        match self.index(owner, h) {
             Some(i) => {
-                self.e[i] = Entry { owner: None, gen: self.e[i].gen.wrapping_add(1).max(1) };
+                retire(&mut self.t[owner][i]);
                 0
             }
             None => err::EBADF,
         }
     }
+
+    /// The owner ended: every handle it held goes, and its quota with it.
     pub fn release_owner(&mut self, owner: usize) {
-        for e in self.e.iter_mut().filter(|e| e.owner == Some(owner)) {
-            *e = Entry { owner: None, gen: e.gen.wrapping_add(1).max(1) };
-        }
+        let Some(t) = self.t.get_mut(owner) else { return };
+        t.iter_mut().filter(|e| e.kind != 0).for_each(retire);
+        self.limit[owner] = 0;
     }
+
     pub fn first_of(&self, owner: usize) -> Option<usize> {
-        self.e.iter().position(|e| e.owner == Some(owner)).map(|i| (self.e[i].gen as usize) << 8 | i)
+        let t = self.t.get(owner)?;
+        t.iter().position(|e| e.kind != 0).map(|i| (t[i].gen as usize) << 8 | i)
     }
 }
 
-impl Default for Handles {
+/// Free the entry and move its generation on (never 0), so every copy of the old value fails.
+fn retire(e: &mut Entry) {
+    *e = Entry { gen: e.gen.wrapping_add(1).max(1), ..FREE };
+}
+
+impl<const N: usize> Default for Handles<N> {
     fn default() -> Self {
         Self::new()
     }
@@ -72,44 +140,129 @@ impl Default for Handles {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use lichen_abi::rights::{DUP, SEND, SIGNAL, WAIT};
+    use proptest::prelude::*;
+
+    fn table() -> Handles<4> {
+        let mut h = Handles::new();
+        (0..4).for_each(|o| h.set_limit(o, PER_APP));
+        h
+    }
 
     #[test]
     fn open_check_close() {
-        let mut h = Handles::new();
+        let mut h = table();
         let a = h.open(0) as usize;
-        assert_eq!(h.check(0, a), 0);
-        assert_eq!(h.check(1, a), err::EBADF, "another owner cannot use it");
+        assert!(h.check(0, a, Some(Kind::Legacy), 0).is_ok());
+        assert_eq!(h.check(1, a, None, 0), Err(err::EBADF), "another owner cannot use it");
         assert_eq!(h.close(0, a), 0);
-        assert_eq!(h.check(0, a), err::EBADF, "stale after close");
+        assert_eq!(h.check(0, a, None, 0), Err(err::EBADF), "stale after close");
         assert_eq!(h.close(0, a), err::EBADF);
     }
+
     #[test]
-    fn per_app_and_global_limits() {
-        let mut h = Handles::new();
-        for _ in 0..PER_APP {
-            assert!(h.open(0) >= 0);
+    fn entries_hold_kind_rights_and_object() {
+        let mut h = table();
+        let n = h.create(2, Kind::Notify, SIGNAL | WAIT | SEND, 7) as usize;
+        // SEND is not a Notify right: never stored
+        assert_eq!(h.get(2, n), Some(Obj { kind: Kind::Notify, rights: SIGNAL | WAIT, object: 7 }));
+        assert!(h.check(2, n, Some(Kind::Notify), SIGNAL).is_ok());
+        assert_eq!(h.check(2, n, Some(Kind::Endpoint), 0), Err(err::EBADF), "wrong kind");
+        assert_eq!(h.check(2, n, None, DUP), Err(err::EPERM), "missing right");
+        assert_eq!(h.check(2, n, None, SIGNAL | DUP), Err(err::EPERM), "needs all of them");
+    }
+
+    /// #624 decision 4: 32 per process, every process at once.
+    #[test]
+    fn thirty_two_each_for_every_process() {
+        let mut h = table();
+        for o in 0..4 {
+            for _ in 0..PER_APP {
+                assert!(h.open(o) > 0);
+            }
+            assert_eq!(h.open(o), err::EMFILE);
+        }
+        assert_eq!(PER_APP, 32);
+        assert_eq!(h.open(4), err::EMFILE, "no such owner");
+    }
+
+    #[test]
+    fn the_quota_is_the_limit() {
+        let mut h: Handles<2> = Handles::new();
+        assert_eq!(h.open(0), err::EMFILE, "no quota set: nothing");
+        h.set_limit(0, 16);
+        for _ in 0..16 {
+            assert!(h.open(0) > 0);
         }
         assert_eq!(h.open(0), err::EMFILE);
-        // The rest of the table, PER_APP per owner (SLOTS is a multiple of PER_APP).
-        for n in 0..(SLOTS - PER_APP) {
-            assert!(h.open(1 + n / PER_APP) >= 0);
-        }
-        assert_eq!(h.open(SLOTS), err::EMFILE);
+        h.set_limit(1, 1000);
+        assert_eq!((0..40).filter(|_| h.open(1) > 0).count(), PER_APP, "cut to PER_APP");
+        h.release_owner(0);
+        assert_eq!(h.open(0), err::EMFILE, "the quota goes with the owner");
     }
+
     #[test]
     fn release_owner_invalidates_copies() {
-        let mut h = Handles::new();
+        let mut h = table();
         let a = h.open(3) as usize;
         h.release_owner(3);
-        assert_eq!(h.check(3, a), err::EBADF);
+        assert_eq!(h.check(3, a, None, 0), Err(err::EBADF));
         assert_eq!(h.first_of(3), None);
     }
+
     #[test]
     fn forged_values_fail() {
-        let h = Handles::new();
+        let h = table();
         for v in [0usize, 0xFF, 0x0100_0000, usize::MAX] {
-            assert_eq!(h.check(0, v), err::EBADF);
+            assert_eq!(h.check(0, v, None, 0), Err(err::EBADF));
+        }
+        // an owner past the table is nobody, never a panic
+        let mut h = table();
+        let a = h.open(0) as usize;
+        for o in [4, usize::MAX] {
+            assert_eq!(h.get(o, a), None);
+            assert_eq!(h.check(o, a, None, 0), Err(err::EBADF));
+            assert_eq!(h.close(o, a), err::EBADF);
+            h.release_owner(o);
+            h.set_limit(o, 1);
+            assert_eq!(h.count(o), 0);
+        }
+    }
+
+    proptest! {
+        /// Whatever an app passes, only a value `create` returned to that owner, not closed since, is a handle.
+        #[test]
+        fn only_live_handles_check(ops in prop::collection::vec((0usize..3, 0u8..3, any::<u32>()), 1..80)) {
+            let mut h: Handles<3> = Handles::new();
+            (0..3).for_each(|o| h.set_limit(o, 8));
+            let mut live: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+            for (owner, op, v) in ops {
+                match op {
+                    0 => {
+                        let r = h.create(owner, Kind::Shm, v, 1);
+                        if r > 0 {
+                            live.push((owner, r as usize));
+                        } else {
+                            prop_assert_eq!(r, err::EMFILE);
+                            prop_assert_eq!(h.count(owner), 8);
+                        }
+                    }
+                    1 if !live.is_empty() => {
+                        let (o, x) = live.remove(v as usize % live.len());
+                        prop_assert_eq!(h.close(o, x), 0);
+                        prop_assert_eq!(h.check(o, x, None, 0), Err(err::EBADF));
+                    }
+                    _ => {
+                        let ok = h.check(owner, v as usize, None, 0).is_ok();
+                        prop_assert_eq!(ok, live.contains(&(owner, v as usize)));
+                    }
+                }
+            }
+            for &(o, x) in &live {
+                prop_assert!(h.get(o, x).unwrap().rights & !Kind::Shm.valid() == 0);
+            }
         }
     }
 }

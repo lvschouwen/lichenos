@@ -4,6 +4,8 @@
 //! place in the arenas: `psram_place` turns its link addresses into the two blocks `Palloc::alloc_at` must give.
 use crate::palloc::{u_region_ok, Kind, CACHED_BASE, DATA_LINK, EXEC_LINK, GUARD, KERNEL_PSRAM, PAGE};
 use crate::pmp::{Region, R, W, X};
+use core::ops::RangeInclusive;
+use lichen_abi::version::ABI_VERSION_MIN;
 use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 
 /// Room kept free for the app's stack at the top of its data region; sbrk may not grow into it.
@@ -36,8 +38,19 @@ fn word(b: &[u8], i: usize) -> usize {
     u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]) as usize
 }
 
-/// Check `blob` against slot `s`; returns (entry, heap start) when the image is acceptable.
+/// Check `blob` against slot `s`; returns (entry, heap start) when the image is acceptable. Its ABI version must be
+/// one this kernel runs, `ABI_VERSION_MIN..=ABI_VERSION` (`version::accepts`, #624 decision 1).
 pub fn validate(blob: &[u8], s: &Slot) -> Result<(usize, usize), LoadError> {
+    validate_range(blob, s, ABI_VERSION_MIN..=ABI_VERSION)
+}
+
+/// The image header's ABI version word (what PROC_INFO reports); None for a blob shorter than the header.
+pub fn header_abi(blob: &[u8]) -> Option<u32> {
+    (blob.len() >= HEADER_LEN).then(|| word(blob, 1) as u32)
+}
+
+/// `validate` for a kernel that runs ABI versions `abi`.
+pub fn validate_range(blob: &[u8], s: &Slot, abi: RangeInclusive<u32>) -> Result<(usize, usize), LoadError> {
     if blob.len() < HEADER_LEN {
         return Err(LoadError::TooSmall);
     }
@@ -47,7 +60,7 @@ pub fn validate(blob: &[u8], s: &Slot) -> Result<(usize, usize), LoadError> {
     if word(blob, 0) != IMAGE_MAGIC as usize {
         return Err(LoadError::Magic);
     }
-    if word(blob, 1) != ABI_VERSION as usize {
+    if !u32::try_from(word(blob, 1)).is_ok_and(|v| abi.contains(&v)) {
         return Err(LoadError::Abi);
     }
     let (entry, heap, end) = (word(blob, 2), word(blob, 3), word(blob, 4));
@@ -195,6 +208,27 @@ mod tests {
         assert_eq!(validate(&image(w, 64), &S), Err(LoadError::ImageEnd));
         assert_eq!(validate(&[0; 19], &S), Err(LoadError::TooSmall));
         assert_eq!(validate(&std::vec![0u8; S.len + 1], &S), Err(LoadError::TooBig));
+    }
+    /// The version is a range, not an equality (#624 decision 1): a kernel that still runs v1 next to v2 takes both
+    /// and refuses the rest, and the shipped range is exactly `version::accepts`.
+    #[test]
+    fn the_abi_version_is_a_range() {
+        let with = |v: u32| {
+            let mut w = good();
+            w[1] = v;
+            image(w, 64)
+        };
+        for v in [1, 2] {
+            assert!(validate_range(&with(v), &S, 1..=2).is_ok(), "v{v}");
+        }
+        for v in [0, 3, 99, u32::MAX] {
+            assert_eq!(validate_range(&with(v), &S, 1..=2), Err(LoadError::Abi), "v{v}");
+        }
+        for v in [0, 1, 2, 3, 99, u32::MAX] {
+            assert_eq!(validate(&with(v), &S).is_ok(), lichen_abi::version::accepts(v), "v{v}");
+        }
+        assert_eq!(header_abi(&with(7)), Some(7));
+        assert_eq!(header_abi(&[0; 19]), None);
     }
     /// A slot smaller than STACK_RESERVE used to underflow `len - STACK_RESERVE`.
     #[test]

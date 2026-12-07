@@ -44,12 +44,15 @@ SLOTS=2
 # inside the windows of PLACES places. The same numbers as kcore palloc EXEC_LINK / DATA_LINK / LINK_STRIDE /
 # LINK_REGION over CACHED_BASE (kcore life::link_slot; its test the_link_places_are_the_ones_build_sh_links pins them).
 PTEXT0=$((0x48000000)); PDATA0=$((0x485C0000)); PSTRIDE=$((0x20000)); PLEN=$((0x10000)); PLACES=16
+# The ABI version every image header carries (#624 decision 1): taken from lichen-abi, never written by hand.
+ABI=$(sed -n 's/^pub const ABI_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' abi/src/lib.rs)
+[ -n "$ABI" ] || { echo "ABI_VERSION not found in abi/src/lib.rs" >&2; exit 2; }
 link() { # crate output text data len text-window-start text-window-end data-window-start data-window-end
   local ld=$PWD/$OUT/$2.ld
   # app.ld.in asserts the regions lie inside their windows; the build fails at link time otherwise.
   sed -e "s/@TEXT@/$(printf 0x%x "$3")/" -e "s/@DATA@/$(printf 0x%x "$4")/" -e "s/@LEN@/$(printf 0x%x "$5")/" \
       -e "s/@TWIN0@/$(printf 0x%x "$6")/" -e "s/@TWIN1@/$(printf 0x%x "$7")/" \
-      -e "s/@DWIN0@/$(printf 0x%x "$8")/" -e "s/@DWIN1@/$(printf 0x%x "$9")/" apps/app.ld.in > "$ld"
+      -e "s/@DWIN0@/$(printf 0x%x "$8")/" -e "s/@DWIN1@/$(printf 0x%x "$9")/" -e "s/@ABI@/$ABI/" apps/app.ld.in > "$ld"
   LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-$2-$PLAT"
   "$OBJCOPY" -O binary "target/app-$2-$PLAT/$TARGET/release/$1" "$OUT/$2.bin"
   # The loader refuses an image whose header end differs from its length (an app with no rodata or data once ended on
