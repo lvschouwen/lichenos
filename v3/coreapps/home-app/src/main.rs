@@ -1,0 +1,84 @@
+//! Home as an app image: the grid, the status strip, the launch request. The logic is in `lichen_home` (host-tested);
+//! this is only the event loop over the SDK's gfx and input services.
+#![no_std]
+#![no_main]
+
+use lichen_home::keys::ui_key;
+use lichen_home::{Home, SdkPlatform};
+use lichen_sdk::abi::svc::id;
+use lichen_sdk::events::{fired, Hub};
+use lichen_sdk::gfx::{Gfx, PixelFormat};
+use lichen_sdk::input::{Event, Input, KeyAction};
+use lichen_sdk::manifest::{services, Spec};
+use lichen_sdk::rt::Args;
+use lichen_sdk::{entry, manifest, Error, Result, Sys};
+use lichen_ui::{Key, Surface};
+
+const SPEC: Spec = Spec {
+    name: "Home",
+    version: "0.1.0",
+    caps: 0,
+    services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM, id::PROC]),
+    heap_max: 16 * 1024,
+    shm_max: 1152 * 1024,
+    handles: 16,
+    cpu_permille: 200,
+};
+manifest!(SPEC);
+
+/// How often the SD card and battery are looked at again.
+const REFRESH_US: u64 = 2_000_000;
+
+fn main(_: Args) -> Result<()> {
+    let mut hub = Hub::new(Sys)?;
+    let mut gfx = Gfx::connect(Sys)?;
+    let mut input = Input::connect(Sys, &mut hub)?;
+    let (timer, tick) = hub.timer()?;
+    let info = gfx.display_info()?;
+    let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565)?;
+    input.focus()?;
+    let clock = lichen_sdk::time::Clock(Sys);
+    let mut home = Home::new(SdkPlatform::connect(Sys));
+    let mut key: Option<Key> = None;
+    loop {
+        draw(&mut home, &mut gfx, &mut surface, key.take())?;
+        timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
+        let bits = hub.wait_forever()?;
+        if input.ready(bits) {
+            input.drain(|e| {
+                if let Event::Key(k) = e {
+                    if k.action == KeyAction::Down {
+                        key = key.or(ui_key(k.code));
+                    }
+                }
+            })?;
+        }
+        if fired(bits, tick) {
+            home.refresh();
+        }
+    }
+}
+
+fn draw(
+    home: &mut Home<SdkPlatform<Sys>>,
+    gfx: &mut Gfx,
+    surface: &mut lichen_sdk::gfx::Surface,
+    key: Option<Key>,
+) -> Result<()> {
+    let ((w, h), stride) = (surface.size(), surface.stride());
+    let mut map = surface.map()?;
+    // SAFETY: RGB565 pixels are little-endian u16 and the mapping is page aligned, so no byte is left over.
+    let (head, px, _) = unsafe { map.as_mut_slice().align_to_mut::<u16>() };
+    if !head.is_empty() {
+        return Err(Error::INVAL);
+    }
+    let mut ui = Surface::new(px, w as u32, h as u32, stride / 2).ok_or(Error::INVAL)?;
+    let out = home.frame(&mut ui, key);
+    drop(map);
+    if let Some(d) = out.damage {
+        gfx.damage(surface, lichen_sdk::gfx::Rect { x: d.x as u16, y: d.y as u16, w: d.w as u16, h: d.h as u16 })?;
+        gfx.present(surface)?;
+    }
+    Ok(())
+}
+entry!(main);
