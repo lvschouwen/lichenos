@@ -104,6 +104,18 @@ class WrapperTest(unittest.TestCase):
     def test_too_big_elf_refused(self):
         self.refused(self.put(f"{self.tmp}/a.elf", elf([(RAM, 0x30000, 0x30000)])), "outside the loaded window")
 
+    def test_low_window_images_accepted(self):
+        # #740: kernels load from 0x4FF01000 and probe-low loads a pattern over 0x4FF00000..0x4FF10000
+        for base in (0x4FF00000, 0x4FF01000):
+            with self.subTest(base=hex(base)):
+                path = self.put(f"{self.tmp}/low-{base:x}.bin", image([(base, 0x1000)], entry=base))
+                rc, err = self.run_wrapper(path)
+                self.assertEqual(rc, 0, err)
+
+    def test_window_end_still_refused(self):
+        self.refused(self.put(f"{self.tmp}/a.bin", image([(0x4FF3AF00, 0x200)], entry=0x4FF3AF00)),
+                     "outside the loaded window")
+
     def test_bss_outside_l2mem_refused(self):
         self.refused(self.put(f"{self.tmp}/a.elf", elf([(RAM, 64, 0x200000)])), "outside L2MEM")
 
