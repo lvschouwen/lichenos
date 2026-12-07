@@ -106,6 +106,10 @@ papp_overlay() { # name place k output: a check-row image over places only test 
     [ -z "${PLACED[$j]:-}" ] || [[ "$TEST_PAPPS" == *" ${PLACED[$j]} "* ]] ||
       { echo "papp_overlay $1: place $j is ${PLACED[$j]}'s, not a test image's" >&2; exit 1; }
   done
+  # The overlay claims its places too (rev-749 L5), as a test image: a later real papp over any of them fails the
+  # build, another overlay may still share them.
+  TEST_PAPPS+="$4 "
+  for ((j = $2; j < $2 + (1 << $3); j++)); do PLACED[$j]=$4; done
   plink "$1" "$4" "$2" "$3"
 }
 if [ "$PLAT" = qemu-virt ]; then
