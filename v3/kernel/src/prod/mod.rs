@@ -28,6 +28,7 @@ mod display;
 mod gfxbench;
 #[cfg(feature = "gfx-bench")]
 mod gfxhammer;
+mod input;
 mod procmgr;
 mod serve;
 mod status;

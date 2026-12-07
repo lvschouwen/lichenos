@@ -69,22 +69,26 @@ pub unsafe fn bounce(i: usize) -> &'static mut Bounce {
 /// runs (the isolation harness, qemu-virt).
 struct Hub {
     router: Router<MAX_PROCS>,
-    echo: Svc,
+    svc: Svc,
 }
 
-/// The in-kernel services: the echo test service in check builds and on qemu-virt; prod has none until #630, so it
-/// carries no test service (its router answers SVC_CONNECT(ECHO) as for any absent service).
+/// The in-kernel services: the echo test service in check builds and on qemu-virt; prod carries no test service (its
+/// router answers SVC_CONNECT(ECHO) as for any absent service) but the input service (#633), whose first client starts
+/// the keyboard (`prod::input`). The check images do not hold it: check-a has no room, and kcore's tests drive it.
 #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
 type Svc = Echo;
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
-type Svc = lichen_kcore::ipc::NoServices;
+type Svc = lichen_kcore::inputipc::InputIpc<lichen_kcore::keymap::Badge, INPUT_CLIENTS>;
+/// Processes that may use the input service at once.
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+pub const INPUT_CLIENTS: usize = 8;
 #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
-const fn new_svc() -> Svc {
+fn new_svc() -> Svc {
     Echo::new()
 }
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
-const fn new_svc() -> Svc {
-    lichen_kcore::ipc::NoServices
+fn new_svc() -> Svc {
+    lichen_kcore::inputipc::InputIpc::new(lichen_kcore::keymap::Badge)
 }
 /// Uninitialised in .bss (the router's const form is not all zero bytes, it would take 1.2 KB of the loaded image):
 /// written at its first use.
@@ -101,7 +105,7 @@ unsafe fn hub() -> &'static mut Hub {
         // 1.2 KB router is never built on a stack (core 1's trap path can reach this, by the call graph at least).
         unsafe {
             Router::init_at(core::ptr::addr_of_mut!((*p).router));
-            core::ptr::addr_of_mut!((*p).echo).write(new_svc());
+            core::ptr::addr_of_mut!((*p).svc).write(new_svc());
         }
         HUB_READY.store(true, core::sync::atomic::Ordering::Relaxed);
     }
@@ -236,7 +240,7 @@ fn submit(k: &mut Kernel, cur: usize, req: Req, who: Caller) {
     if MAILBOX_ONLY || <crate::sched::Sup as crate::sched::Supervise>::forwards(k) {
         return crate::forward::ipc(k, cur);
     }
-    direct(k, |hub, port| hub.router.request(cur, who, req, &mut hub.echo, port));
+    direct(k, |hub, port| hub.router.request(cur, who, req, &mut hub.svc, port));
 }
 
 /// The router's answer to place `p` arrived (`live`: the call's process still runs; else it ended and the answer is
@@ -277,10 +281,10 @@ pub fn flush(k: &mut Kernel) {
     loop {
         if let Some((p, tag, why)) = k.ipc.next_cancel() {
             k.ipc.sent(p);
-            direct(k, |hub, port| hub.router.cancel(p, tag, why, &mut hub.echo, port));
+            direct(k, |hub, port| hub.router.cancel(p, tag, why, &mut hub.svc, port));
         } else if let Some(p) = k.ipc.next_gone() {
             k.ipc.gone_sent(p);
-            direct(k, |hub, port| hub.router.ended(p, &mut hub.echo, port));
+            direct(k, |hub, port| hub.router.ended(p, &mut hub.svc, port));
         } else if let Some(n) = k.objects.peek_notice() {
             k.objects.ack_notice(n);
             direct(k, |hub, port| notice(hub, n, port));
@@ -293,7 +297,7 @@ pub fn flush(k: &mut Kernel) {
 fn notice(hub: &mut Hub, n: Notice, port: &mut impl Port) {
     match n {
         Notice::EpClosed(id) => hub.router.ep_closed(id, port),
-        Notice::Disconnect(id) => hub.router.disconnect(id, &mut hub.echo),
+        Notice::Disconnect(id) => hub.router.disconnect(id, &mut hub.svc),
     }
 }
 
@@ -451,7 +455,7 @@ pub mod serve {
         let hub = unsafe { hub() };
         let mut port = Mail { l };
         match req {
-            Some(req) => hub.router.request(p, who, req, &mut hub.echo, &mut port),
+            Some(req) => hub.router.request(p, who, req, &mut hub.svc, &mut port),
             None => port.answer(p, Answer::err(err::EINVAL)),
         }
     }
@@ -463,10 +467,10 @@ pub mod serve {
         let hub = unsafe { hub() };
         let mut port = Mail { l };
         match m.a[0] {
-            1 => hub.router.cancel(m.a[1] as usize, m.a[2], m.a[3] as i32 as isize, &mut hub.echo, &mut port),
+            1 => hub.router.cancel(m.a[1] as usize, m.a[2], m.a[3] as i32 as isize, &mut hub.svc, &mut port),
             2 => super::notice(hub, Notice::EpClosed(m.a[1]), &mut port),
             3 => super::notice(hub, Notice::Disconnect(m.a[1]), &mut port),
-            4 => hub.router.ended(m.a[1] as usize, &mut hub.echo, &mut port),
+            4 => hub.router.ended(m.a[1] as usize, &mut hub.svc, &mut port),
             _ => {}
         }
     }
@@ -483,8 +487,38 @@ pub mod serve {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
         if hub.router.connections() != 0 {
-            hub.router.poll(&mut hub.echo, &mut Mail { l });
+            hub.router.poll(&mut hub.svc, &mut Mail { l });
         }
+    }
+
+    /// Processes connected to the input service.
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    pub fn input_clients() -> usize {
+        if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            return 0;
+        }
+        // SAFETY: as `request`.
+        unsafe { hub() }.svc.clients()
+    }
+
+    /// The serve pass: the clock and the compositor's focus owner (a pid) in, hold-Esc out (true: the shell takes focus
+    /// back), and every raw key event `next` yields fed to the service. Nothing happens before the first connection.
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    pub fn input_pump(
+        now_ms: u32,
+        owner: Option<u32>,
+        mut next: impl FnMut() -> Option<lichen_kcore::input::Raw>,
+    ) -> bool {
+        if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        // SAFETY: as `request`.
+        let hub = unsafe { hub() };
+        let reclaim = hub.svc.update(now_ms, owner).reclaim;
+        while let Some(e) = next() {
+            hub.svc.feed(e);
+        }
+        reclaim
     }
 
     /// A check stage is over (`services::settle`): every parked call is answered EPIPE (core 1 ignores the answers of
@@ -493,8 +527,8 @@ pub mod serve {
     pub fn settle(l: &mut Link) {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
-        hub.router.reset(&mut hub.echo, &mut Mail { l });
-        hub.echo = new_svc();
+        hub.router.reset(&mut hub.svc, &mut Mail { l });
+        hub.svc = new_svc();
         // SAFETY: as `poll`.
         unsafe { *RETRY.get() = Outbox::new() };
     }

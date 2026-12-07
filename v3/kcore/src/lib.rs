@@ -17,6 +17,7 @@ pub mod handles;
 pub mod i2c;
 pub mod image;
 pub mod input;
+pub mod inputipc;
 pub mod inputsvc;
 pub mod ipc;
 pub mod ipi;
