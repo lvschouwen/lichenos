@@ -66,20 +66,13 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~16:00, continuous orchestration; lane table on #724)
-- **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief.
-- Lane rules + collision map for briefs: the session scratchpad `lane-rules.md` (copy on #724). Merge order: #748 -> #625b -> #749 -> #750 -> #626; #629, #735 disjoint.
-- Lanes (slot, branch, owner):
-  - wt-6 claim 746: `bench` (Opus), the only badge holder. Queue: #720 write drill (S3+), #748 load-ram rows, #625 iso.30 (on the post-#748 rebase), #629 check-a.
-  - wt-7 `feat/748-psram-relocation` 33858bdc: review ok; main gates + pushes to v3, then the slot goes to #632.
-  - wt-4 `scratch/625b-on-v3-2`: impl-625 (Opus), group (a)+(b) stack; rebase onto #748, iso.30, squash, Opus review; also settles rev-627-abi H1/M1/M2 in abi.md. SDK side -> impl-627 after.
-  - wt-2 `feat/629-i2c-input-drivers`: impl-629 (Sonnet): rev-629-r3 delta, check-a, merge; then #633.
-  - wt-1 `feat/749-app-groups` (base 33858bdc): impl-748 (Opus).
-  - wt-8 `feat/750-heap-block` (base 33858bdc): impl-750 (Opus).
-  - wt-3 `feat/626-shm-grants` (base e05d86cc = #625a): impl-626 (Sonnet).
-  - wt-5 `feat/735-c6-boot-stage`: impl-735 (Opus); no C6 write before the #720 drill passes.
-- Queued: #632 (wt-7 after #748), #734 after #625 merges, #744 docs (Haiku), UI library, #634/#630 integration after #625b.
+## Live (2026-12-07 ~18:45; full lane state in the latest #724 comment)
+- **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief. Exception (owner 12-07): #633 copies the keyboard positions from v2's tca8418_keymap.h.
+- Lane rules + collision map for briefs: the session scratchpad `lane-rules.md` (also summarised on #724). Merge order: #625 -> #749 -> #750 -> #626; the rest are independent.
+- Slots: wt-1 #749, wt-2 #633, wt-3 #626, wt-4 #625, wt-5 #735, wt-6 bench (746), wt-7 #632, wt-8 #750, wt-9 #652 UI library, wt-10 #734, wt-11 #634.
+- Agents cannot write GitHub issues (hook): `bench` drafts results in the scratchpad, main posts them.
+- Decisions today: #748 rows load-ram only; ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present now, no core-0 IRQ model change; #735 C6 write after rev-735 delta, DIO discovery first, recovery = refslave bundle.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on a v3 commit.
-- A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase.
+- A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase. Rebase-only merges: a review-trunk record with the range-diff (all `=`).
 - #648 experiment parked on origin/exp/648-prefetch, not for merge.
-- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. A long gate drops SSH: verify the origin ref and retry.
+- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. A long gate or push drops SSH: verify the origin ref and retry.
