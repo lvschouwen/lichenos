@@ -1,7 +1,7 @@
 //! Home's behaviour on a scripted platform: grid, paging, focus across a refresh, launch and its failure, SD missing.
 use lichen_home::apps::AppList;
-use lichen_home::home::{hint, launch_failure, strip, PER_PAGE, SEP};
-use lichen_home::platform::{LaunchError, Sd, Status};
+use lichen_home::home::{hint, launch_failure, strip, Focus, PER_PAGE, SEP};
+use lichen_home::platform::{Child, LaunchError, Sd, Status};
 use lichen_home::{Home, Platform};
 use lichen_ui::{Key, Surface};
 
@@ -15,6 +15,7 @@ struct Fake {
     stopped: Vec<u32>,
     stop_result: Result<(), LaunchError>,
     list_calls: usize,
+    child: Child,
 }
 
 impl Fake {
@@ -27,6 +28,7 @@ impl Fake {
             stopped: vec![],
             stop_result: Ok(()),
             list_calls: 0,
+            child: Child::Running,
         }
     }
 }
@@ -45,6 +47,9 @@ impl Platform for Fake {
     fn launch(&mut self, name: &str) -> Result<u32, LaunchError> {
         self.launched.push(name.into());
         self.fail.map_or(Ok(40 + self.launched.len() as u32), Err)
+    }
+    fn poll(&mut self, _: u32) -> Child {
+        self.child
     }
     fn stop(&mut self, pid: u32) -> Result<(), LaunchError> {
         self.stopped.push(pid);
@@ -190,8 +195,10 @@ fn a_started_app_takes_the_screen_and_the_keys() {
     run(&mut h, &mut b, &[Key::Enter]);
     assert!(!h.visible());
     assert_eq!(h.child(), Some("app0"));
-    assert!(h.take_unfocus());
-    assert!(!h.take_unfocus());
+    let mut f = FakeFocus::default();
+    h.sync_focus(&mut f);
+    h.sync_focus(&mut f);
+    assert_eq!((f.unfocused, f.focused), (1, 0));
     let mut s = Surface::new(&mut b, N, N, N as usize).unwrap();
     let out = h.frame(&mut s, Some(Key::Down));
     assert_eq!(out.damage, None);
@@ -286,4 +293,81 @@ fn the_bullet_is_drawn_as_a_dot_not_a_glyph() {
     let row = &b[y * N as usize..(y + 1) * N as usize];
     let dim = (11u16 << 11) | (22 << 5) | 13;
     assert!(row.iter().filter(|&&p| p == dim).count() >= 6);
+}
+
+#[derive(Default)]
+struct FakeFocus {
+    focused: usize,
+    unfocused: usize,
+    fail_unfocus: bool,
+    fail_focus: bool,
+}
+
+impl Focus for FakeFocus {
+    fn focus(&mut self) -> Result<bool, lichen_sdk::Error> {
+        self.focused += 1;
+        if self.fail_focus {
+            Err(lichen_sdk::Error::AGAIN)
+        } else {
+            Ok(true)
+        }
+    }
+    fn unfocus(&mut self) -> Result<(), lichen_sdk::Error> {
+        self.unfocused += 1;
+        if self.fail_unfocus {
+            Err(lichen_sdk::Error::AGAIN)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn a_child_that_ends_while_unfocused_brings_home_back() {
+    let mut h = Home::new(Fake::new(3));
+    let mut b = buf();
+    let mut f = FakeFocus::default();
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.sync_focus(&mut f);
+    h.poll_child();
+    assert!(!h.visible()); // still running: nothing changes
+    h.platform().child = Child::Exited;
+    h.poll_child();
+    assert!(h.visible());
+    assert_eq!((h.child(), h.notice()), (None, "app0 ended."));
+    h.sync_focus(&mut f);
+    assert_eq!((f.unfocused, f.focused), (1, 1));
+    h.sync_focus(&mut f); // asked once
+    assert_eq!(f.focused, 1);
+    let mut s = Surface::new(&mut b, N, N, N as usize).unwrap();
+    assert!(h.frame(&mut s, None).damage.is_some());
+}
+
+#[test]
+fn a_child_that_failed_is_named_so_and_no_longer_running() {
+    let mut h = Home::new(Fake::new(2));
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.platform().child = Child::Failed;
+    h.on_focus(true); // the focus came back first: no "still running" for a dead child
+    assert_eq!((h.child(), h.notice()), (None, "app0 stopped with an error."));
+}
+
+#[test]
+fn a_failing_unfocus_is_not_fatal_and_a_failing_focus_is_retried() {
+    let mut h = Home::new(Fake::new(2));
+    let mut b = buf();
+    let mut f = FakeFocus { fail_unfocus: true, fail_focus: true, ..Default::default() };
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.sync_focus(&mut f);
+    assert_eq!(h.child(), Some("app0")); // carried on
+    h.platform().child = Child::Exited;
+    h.poll_child();
+    h.sync_focus(&mut f);
+    h.sync_focus(&mut f);
+    assert_eq!(f.focused, 2);
+    f.fail_focus = false;
+    h.sync_focus(&mut f);
+    h.sync_focus(&mut f);
+    assert_eq!(f.focused, 3);
 }

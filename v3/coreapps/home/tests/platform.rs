@@ -1,6 +1,6 @@
 //! `SdkPlatform` over the SDK's mock kernel: the card, the SD app directory, battery and the spawn request.
 use lichen_home::apps::AppList;
-use lichen_home::platform::{battery_percent, LaunchError, Sd, SdkPlatform, CORE_APPS};
+use lichen_home::platform::{battery_percent, Child, LaunchError, Sd, SdkPlatform, CORE_APPS};
 use lichen_home::Platform;
 use lichen_sdk::abi::msg::{self, Payload};
 use lichen_sdk::abi::svc::fs::{self, Card, DirEntry, FileKind};
@@ -132,4 +132,33 @@ fn battery_percent_clamps() {
     assert_eq!(battery_percent(3000), Some(0));
     assert_eq!(battery_percent(4200), Some(100));
     assert_eq!(battery_percent(4500), Some(100));
+}
+
+#[test]
+fn poll_reads_the_end_without_blocking() {
+    let os = MockOs::new();
+    let mut codes = vec![
+        proc::Reply::Exited { code: 0 },
+        proc::Reply::Exited { code: 3 },
+        proc::Reply::Killed { reason: proc::EndReason::Fault },
+    ];
+    codes.reverse();
+    os.serve(id::PROC, move |_, bytes| {
+        let (h, _) = msg::decode::<proc::Request>(bytes).unwrap();
+        reply(&h, &codes.pop().unwrap())
+    });
+    let mut p = SdkPlatform::connect(&os);
+    assert_eq!(p.poll(5), Child::Exited);
+    assert_eq!(p.poll(5), Child::Failed);
+    assert_eq!(p.poll(5), Child::Failed);
+    // still running: the zero-timeout call times out
+    os.fail_next_ipc(lichen_sdk::Error::TIMEDOUT);
+    assert_eq!(p.poll(5), Child::Running);
+}
+
+#[test]
+fn poll_of_an_unknown_pid_means_ended() {
+    let os = MockOs::new();
+    serve_proc(&os, Err(lichen_sdk::abi::err::ENOENT));
+    assert_eq!(SdkPlatform::connect(&os).poll(9), Child::Exited);
 }
