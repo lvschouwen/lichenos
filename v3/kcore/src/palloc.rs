@@ -83,7 +83,7 @@ pub const FB_PAGE: usize = 0x1_0000;
 pub const DISPLAY_FB: (usize, usize) = (KERNEL_PSRAM.0 + FB_PAGE, 0x10_0000);
 /// The second framebuffer (#632 double buffering); reserved here, nothing maps or scans it out yet.
 pub const DISPLAY_FB1: (usize, usize) = (DISPLAY_FB.0 + DISPLAY_FB.1 + FB_PAGE, 0x10_0000);
-/// Kernel PSRAM no service owns, below kcold (#743, 0x24_0000): the bring-up's targets live here (the `map.nc-store`
+/// Kernel PSRAM no service owns, below `KCOLD`: the bring-up's targets live here (the `map.nc-store`
 /// scratch word, the hostile `kpsram` rows), so they never hit a framebuffer, an arena or kcold.
 pub const KERNEL_SPARE: (usize, usize) = (0x22_0000, 0x2_0000);
 const fn fb_ok(fb: (usize, usize)) -> bool {
@@ -93,7 +93,15 @@ const _: () = assert!(fb_ok(DISPLAY_FB) && fb_ok(DISPLAY_FB1), "a framebuffer do
 const _: () = assert!(DISPLAY_FB.0 >= KERNEL_PSRAM.0 + FB_PAGE, "no K0 guard page below FB0");
 const _: () = assert!(DISPLAY_FB1.0 >= DISPLAY_FB.0 + DISPLAY_FB.1 + FB_PAGE, "no guard page between FB0 and FB1");
 const _: () = assert!(KERNEL_SPARE.0 >= DISPLAY_FB1.0 + DISPLAY_FB1.1, "the spare overlaps FB1");
-const _: () = assert!(KERNEL_SPARE.0 + KERNEL_SPARE.1 <= 0x24_0000, "the spare runs into kcold (#743)");
+/// kcold (#743, #741 O2): the kernel's cold code, one NAPOT M-mode PMA entry, R+X and never W (`pma::kcold_entry`).
+pub const KCOLD: (usize, usize) = (0x24_0000, 0x4_0000);
+const _: () = assert!(KCOLD.1.is_power_of_two() && KCOLD.0.is_multiple_of(KCOLD.1), "kcold is not one NAPOT region");
+const _: () = assert!(KERNEL_SPARE.0 + KERNEL_SPARE.1 <= KCOLD.0, "the spare runs into kcold");
+const _: () = assert!(
+    KCOLD.0 >= KERNEL_PSRAM.0 && KCOLD.0 + KCOLD.1 <= KERNEL_PSRAM.0 + KERNEL_PSRAM.1,
+    "kcold is not kernel PSRAM"
+);
+const _: () = assert!(KCOLD.0 + KCOLD.1 <= EXEC_ARENA.0, "kcold runs into the exec arena");
 const _: () = assert!(KERNEL_SPARE.0 + KERNEL_SPARE.1 <= KERNEL_PSRAM.0 + KERNEL_PSRAM.1, "outside kernel PSRAM");
 /// The link windows (#659, review-659-2b M2), physical `(offset, bytes)`: where app images are linked (`alloc_at`,
 /// `image::psram_place`). First-fit `alloc` never places a block in a window or within `GUARD` of one, so a heap or

@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(buf(0x4FF5_FFC0, 64).map(|b| b.len()), Ok(64)); // ends exactly at the slot boundary
         assert_eq!(buf(0x4FF7_0000, 64), Err(DmaError::ProcessMemory)); // an app slot
         assert_eq!(buf(0x4FF5_FFC0, 128), Err(DmaError::ProcessMemory)); // straddles into it
-        assert_eq!(buf(0x4800_1000, 64), Err(DmaError::ProcessMemory)); // the PSRAM app arena
+        assert_eq!(buf(0x4800_1000, 64), Err(DmaError::ProcessMemory)); // the K0 guard page: PSRAM, refused (#748)
         assert_eq!(buf(0x8FF4_0000, 64), Err(DmaError::NotKernel)); // the uncached alias of a kernel buffer
         assert_eq!(buf(0x500C_A000, 64), Err(DmaError::NotKernel)); // a peripheral
         assert_eq!(buf(0x4FF0_0000, 0x2000), Err(DmaError::NotKernel)); // starts below the kernel span

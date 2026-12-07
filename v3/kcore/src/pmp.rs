@@ -764,10 +764,10 @@ mod tests {
 
     #[test]
     fn grants_any_sees_a_region_and_ignores_the_deny_all() {
-        let p = plan(&[Region { base: 0x4800_0000, end: 0x4801_0000, perm: R | W }], GRAN_P4).unwrap();
+        let p = plan(&[Region { base: 0x4800_0000, end: 0x4800_8000, perm: R | W }], GRAN_P4).unwrap();
         let e = p.entries();
-        assert!(grants_any(e, 0x4800_FFFC, 0x4801_0004));
-        assert!(!grants_any(e, 0x4801_0000, 0x4802_0000));
+        assert!(grants_any(e, 0x4800_7FFC, 0x4800_8004));
+        assert!(!grants_any(e, 0x4800_8000, 0x4801_8000));
         assert!(!grants_any(e, 0x8800_0000, 0x8801_0000), "deny-all has no permission bits");
         // the fixed window entry is R: it counts for its own range
         assert!(grants_any(e, WINDOW_BASE, WINDOW_BASE + 4));

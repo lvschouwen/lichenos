@@ -463,7 +463,9 @@ fn the_static_first_map_is_the_741_map() {
     // (`configure` refuses both, the guards are inside the arenas).
     assert!(DISPLAY_FB.0 >= FB_PAGE, "the K0 guard page below FB0");
     assert!(end(DISPLAY_FB) + FB_PAGE <= DISPLAY_FB1.0, "a guard page between FB0 and FB1");
-    assert!(end(DISPLAY_FB1) <= KERNEL_SPARE.0 && end(KERNEL_SPARE) <= 0x24_0000, "the spare is below kcold (#743)");
+    assert_eq!(KCOLD, (0x24_0000, 0x4_0000));
+    assert!(end(DISPLAY_FB1) <= KERNEL_SPARE.0 && end(KERNEL_SPARE) <= KCOLD.0, "the spare is below kcold (#743)");
+    assert!(end(KCOLD) <= EXEC_ARENA.0, "kcold is below the exec arena");
     assert!(end(KERNEL_SPARE) <= end(KERNEL_PSRAM) && end(KERNEL_PSRAM) == EXEC_ARENA.0);
     assert!(EXEC_ARENA.0 + GUARD <= EXEC_LINK.0 && end(EXEC_LINK) + GUARD <= end(EXEC_ARENA));
     assert!(end(EXEC_ARENA) == HOLE_START && HOLE_END == DATA_ARENA.0);
@@ -474,7 +476,7 @@ fn the_static_first_map_is_the_741_map() {
         assert!((LINK_PLACES - 1) * LINK_STRIDE + LINK_REGION <= w.1, "{w:x?} holds its places");
     }
     // Nothing the kernel keeps is in an arena.
-    for k in [KERNEL_PSRAM, DISPLAY_FB, DISPLAY_FB1, KERNEL_SPARE] {
+    for k in [KERNEL_PSRAM, DISPLAY_FB, DISPLAY_FB1, KERNEL_SPARE, KCOLD] {
         for a in [EXEC_ARENA, DATA_ARENA] {
             assert!(!overlaps(k.0, k.1, a.0, a.1), "{k:x?} in {a:x?}");
         }

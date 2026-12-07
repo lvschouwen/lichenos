@@ -24,16 +24,17 @@ VIEW_CALLS = {
 }
 
 # The framebuffers' address constants, and their cached addresses as literals (FB0 0x4801_0000, FB1 0x4812_0000, #748).
-# Also what rebuilds them (review-684-s6b L4): kcore's KERNEL_PSRAM base plus FB_PAGE. Their physical offsets (0x1_0000,
-# 0x12_0000) are not searched since #748: 0x1_0000 is every 64 KB length and page in the tree.
+# Also what rebuilds them (review-684-s6b L4): kcore's KERNEL_PSRAM base plus FB_PAGE, and their physical offsets
+# (0x1_0000, 0x12_0000) added to the cached base. The offsets alone are not searched since #748: 0x1_0000 is every 64 KB
+# length and page in the tree (rev-748 L3).
+_END = r"(?![0-9A-Fa-f_])"
 CONST = re.compile(
     r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB1?|KERNEL_PSRAM|FB_PAGE)\b"
-    r"|\b0x48(01|12)_?0000(?![0-9A-Fa-f_])",
+    r"|\b0x48(01|12)_?0000" + _END + r"|\b(CACHED_BASE|PSRAM_CACHED)\s*\+\s*0x(1_?0000|12_?0000)" + _END,
     re.S,
 )
 CONST_FILES = {
     "kcore/src/palloc.rs",  # defines DISPLAY_FB, DISPLAY_FB1, KERNEL_PSRAM and FB_PAGE
-    "kcore/src/pmp.rs",  # PMP planner host tests: 0x4801_0000 is a range end there, not the framebuffer
     "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM
     "kcore/src/palloc/tests.rs",  # allocator tests keep off it
     "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB and DISPLAY_FB_CACHED
@@ -116,10 +117,19 @@ class SelfTest(unittest.TestCase):
             "let p = (CACHED_BASE + palloc::KERNEL_PSRAM.0 + palloc::FB_PAGE) as *mut u16;",
             "let a = CACHED_BASE + lichen_kcore::palloc::KERNEL_PSRAM.0;",
             "let off = palloc::FB_PAGE;",
+            "let p = (CACHED_BASE + 0x1_0000) as *mut u16;",  # FB0's offset next to a base (rev-748 L3)
+            "let p = (hw::mem::PSRAM_CACHED + 0x10000) as *mut u16;",
+            "let p = (palloc::CACHED_BASE +\n 0x12_0000) as *mut u16;",  # FB1's
         ]:
             self.assertEqual(const_files([("kernel/src/prod/status.rs", src)]), {"kernel/src/prod/status.rs"}, src)
         # A longer literal that only starts the same is not the address, and the pre-#748 one is free again.
-        for src in ["let a = 0x4801_0000_0000u64;", "let a = 0x4841_0000;", "let len = 0x1_0000;"]:
+        for src in [
+            "let a = 0x4801_0000_0000u64;",
+            "let a = 0x4841_0000;",
+            "let len = 0x1_0000;",  # the offset alone is any 64 KB length
+            "let a = CACHED_BASE + 0x1_0000_0000;",
+            "let a = CACHED_BASE + 0x10_0000;",
+        ]:
             self.assertEqual(const_files([("kernel/src/x.rs", src)]), set(), src)
 
     def test_comments_do_not_count(self):

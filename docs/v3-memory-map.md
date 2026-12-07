@@ -68,12 +68,12 @@ All rows also rely on two more checks:
 | 0x110000-0x120000 | guard page between the framebuffers | palloc (`DISPLAY_FB1` asserts) |
 | 0x120000-0x220000 | **framebuffer FB1** (`palloc::DISPLAY_FB1`, #632): reserved, nothing maps or scans it out yet (cached 0x48120000) | palloc const asserts, `bringup_map.rs` (outside both arenas, apart from FB0), `tools/test_fb_access.py` |
 | 0x220000-0x240000 | kernel spare (`palloc::KERNEL_SPARE`): the hostile `kpsram` rows' target at 0x220000, the `map.nc-store` scratch word at 0x230000 | palloc and `bringup_map.rs` const asserts (in kernel PSRAM, above FB1, below kcold) |
-| 0x240000-0x280000 | kcold, 256 KB NAPOT R+X (#743) | `pma::kcold_entry` (#743) |
+| 0x240000-0x280000 | kcold (`palloc::KCOLD`), 256 KB NAPOT R+X (#743) | palloc const asserts (NAPOT, above the spare, in kernel PSRAM, below the exec arena), `pma::kcold_entry` and its host tests (#743) |
 | 0x280000-0x540000 | exec arena (`palloc::EXEC_ARENA`, 2.75 MB) | host (palloc) |
-| 0x300000-0x500000 | in the exec arena: `palloc::EXEC_LINK`, the 16 text link places of the PSRAM apps (128 KB stride, 64 KB each, #659), 1 MB-aligned; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PTEXT0`, `PTEND`, `PSTRIDE`, `PLEN`), host (`life::link_slot` against the build.sh values, `image::psram_place`, `an_image_linked_for_the_pre_748_places_is_refused`) |
+| 0x300000-0x500000 | in the exec arena: `palloc::EXEC_LINK`, the 16 text link places of the PSRAM apps (128 KB stride, 64 KB each, #659), 1 MB-aligned; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PTEXT0`, `PTEND`, `PSTRIDE`, `PLEN`, compared with palloc by `v3/tools/test_link_places.py`), host (`life::link_slot` against the build.sh values, `image::psram_place`, `an_image_linked_for_the_pre_748_places_is_refused`) |
 | 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | mem.rs (`kernel/src/psram.rs`: palloc's hole = `map::EXCLUDED_*`), host (`psram::map`, palloc) |
 | 0x5C0000-0x2000000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
-| 0x600000-0x7F0000 | in the data arena: `palloc::DATA_LINK`, the 16 data link places (same stride and size), 1 MB-aligned, ending with its last place so its guard stays clear of 0x800000; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PDATA0`, `PDEND`), host (`life::link_slot`, `image::psram_place`) |
+| 0x600000-0x7F0000 | in the data arena: `palloc::DATA_LINK`, the 16 data link places (same stride and size), 1 MB-aligned, ending with its last place so its guard stays clear of 0x800000; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PDATA0`, `PDEND`, `v3/tools/test_link_places.py`), host (`life::link_slot`, `image::psram_place`) |
 | 0x800000-0x2000000 | in the data arena: first-fit heaps and stacks (8 MB NAPOT slots at 0x800000, 0x1000000, 0x1800000) | host (palloc: `the_p4_arenas_configure_and_first_fit_keeps_off_the_link_windows`) |
 
 `mem`'s pool total is the two arenas: 0x2C0000 + 0x1A40000 = 30,408,704 B (was 31,719,424 B before #748).

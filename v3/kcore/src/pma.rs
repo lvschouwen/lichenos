@@ -463,8 +463,8 @@ mod tests {
 
     /// #743: owner-decided region (#741 O2: physical 0x240000, 256 KiB); the planned entry is R+X without W, the alias rule and
     /// L2 neutrality hold with it, and the prod table is pinned.
-    const COLD_BASE: u32 = PSRAM_BASE + 0x24_0000;
-    const COLD_LEN: u64 = 256 << 10;
+    const COLD_BASE: u32 = PSRAM_BASE + crate::palloc::KCOLD.0 as u32;
+    const COLD_LEN: u64 = crate::palloc::KCOLD.1 as u64;
 
     #[test]
     fn kcold_is_read_execute_no_write_for_m() {
