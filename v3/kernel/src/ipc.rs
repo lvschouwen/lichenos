@@ -254,6 +254,9 @@ pub fn flush(k: &mut Kernel) {
         if let Some((p, tag, why)) = k.ipc.next_cancel() {
             k.ipc.sent(p);
             direct(k, |hub, port| hub.router.cancel(p, tag, why, &mut hub.echo, port));
+        } else if let Some(p) = k.ipc.next_gone() {
+            k.ipc.gone_sent(p);
+            direct(k, |hub, port| hub.router.ended(p, &mut hub.echo, port));
         } else if let Some(n) = k.objects.peek_notice() {
             k.objects.ack_notice(n);
             direct(k, |hub, port| notice(hub, n, port));
@@ -416,7 +419,8 @@ pub mod serve {
         }
     }
 
-    /// Core 1's OP_IPCN: a = [kind, x, y, z]: 1 cancel (place, tag, why), 2 endpoint closed (id), 3 disconnect (id).
+    /// Core 1's OP_IPCN: a = [kind, x, y, z]: 1 cancel (place, tag, why), 2 endpoint closed (id), 3 disconnect (id),
+    /// 4 a place's process ended (place).
     pub fn notice(l: &mut Link, m: Msg) {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
@@ -425,6 +429,7 @@ pub mod serve {
             1 => hub.router.cancel(m.a[1] as usize, m.a[2], m.a[3] as i32 as isize, &mut hub.echo, &mut port),
             2 => super::notice(hub, Notice::EpClosed(m.a[1]), &mut port),
             3 => super::notice(hub, Notice::Disconnect(m.a[1]), &mut port),
+            4 => hub.router.ended(m.a[1] as usize, &mut hub.echo, &mut port),
             _ => {}
         }
     }
@@ -433,16 +438,23 @@ pub mod serve {
     pub fn poll(l: &mut Link) {
         // SAFETY: core 0's service loop; the reference ends with this loop.
         let retry = unsafe { RETRY.get() };
-        for slot in retry.iter_mut() {
+        for slot in retry.iter_mut().filter(|s| s.is_some()) {
             if let Some(m) = *slot {
                 if l.answer(m) {
                     *slot = None;
                 }
             }
         }
+        // nothing connected: no service can hold a call or want a signal, and core 0's wait loop stays as cheap as the
+        // mailbox_rtt rows measured it
+        if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
-        hub.router.poll(&mut hub.echo, &mut Mail { l });
+        if hub.router.connections() != 0 {
+            hub.router.poll(&mut hub.echo, &mut Mail { l });
+        }
     }
 
     /// A check stage is over (`services::settle`): every parked call is answered EPIPE (core 1 ignores the answers of

@@ -191,13 +191,13 @@ impl<const N: usize> Handles<N> {
         Some(i as u8)
     }
 
-    /// Lend `owner`'s handle `h` to an IPC move: what it names comes back, and its entry turns into a reservation
-    /// (its generation moves on, so the old value is stale from now on), so the handle can come back into the same
-    /// slot (`fill`) whatever else happened to the table meanwhile.
+    /// Lend `owner`'s handle `h` to an IPC move: what it names comes back, and its entry turns into a reservation that
+    /// keeps its generation. While lent the value is no handle (`get` answers None for a reservation); if the move is
+    /// refused the handle comes back into the same slot with the same value (`fill`), the one the app still holds; if
+    /// it is consumed the reservation goes (`unreserve`) and the generation moves on.
     pub fn lend(&mut self, owner: usize, h: usize) -> Option<(Obj, u8)> {
         let o = self.get(owner, h)?;
         let i = self.index(owner, h)?;
-        retire(&mut self.t[owner][i]);
         self.t[owner][i].kind = RESERVED;
         Some((o, i as u8))
     }
@@ -344,13 +344,22 @@ mod tests {
         let f = h.fill(0, r, Kind::Notify, SIGNAL, 3, 0);
         assert!(f > 0 && h.check(0, f as usize, Some(Kind::Notify), SIGNAL).is_ok());
         assert_eq!(h.fill(0, r, Kind::Notify, SIGNAL, 3, 0), err::EBADF, "filled once");
-        // lend: the old value goes stale at once, the slot stays held, and the handle can come back into it
+        // lend: no handle while lent, the slot stays held, and a refused move gives back the very same value
         let (o, i) = h.lend(0, a).unwrap();
         assert_eq!(o.kind, Kind::Legacy);
         assert_eq!(h.get(0, a), None);
+        assert_eq!(h.close(0, a), err::EBADF, "not closable while lent");
         assert_eq!(h.open(0), err::EMFILE, "the lent slot still counts");
         let back = h.fill(0, i, o.kind, o.rights, o.object, o.badge);
-        assert!(back > 0 && back as usize != a, "a new value for the same slot");
+        assert_eq!(back as usize, a, "the value the app still holds");
+        // consumed: the reservation goes and the old value is stale for good
+        let (_, i) = h.lend(0, a).unwrap();
+        h.unreserve(0, i);
+        assert_eq!(h.get(0, a), None);
+        let again = h.open(0);
+        assert!(again > 0 && again as usize != a, "a new value for the slot");
+        h.close(0, again as usize);
+        let back = h.open(0);
         let r2 = {
             h.close(0, back as usize);
             h.reserve(0).unwrap()

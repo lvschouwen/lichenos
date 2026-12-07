@@ -213,11 +213,20 @@ pub fn ipc(k: &mut Kernel, cur: usize) {
     wait_fast(k, cur);
 }
 
+/// Tags an ended place in `ipc_notices`.
+const GONE: usize = 1 << 16;
+
 /// The cancels and notices core 0's router is owed, as OP_IPCN, while TO_C0 has room (the rest at the next trap).
 pub fn ipc_notices(k: &mut Kernel) {
     loop {
+        // SAFETY: core 1's trap path; the borrow ends with this statement.
+        if unsafe { smp::c1() }.notice_room() == 0 {
+            return;
+        }
         let m = if let Some((p, tag, why)) = k.ipc.next_cancel() {
             (Msg { op: OP_IPCN, seq: 0, a: [1, p as u32, tag, why as i32 as u32, 0, 0] }, Ok(p))
+        } else if let Some(p) = k.ipc.next_gone() {
+            (Msg { op: OP_IPCN, seq: 0, a: [4, p as u32, 0, 0, 0, 0] }, Ok(p | GONE))
         } else if let Some(n) = k.objects.peek_notice() {
             let a = match n {
                 lichen_kcore::objects::Notice::EpClosed(id) => [2, id, 0, 0, 0, 0],
@@ -232,6 +241,7 @@ pub fn ipc_notices(k: &mut Kernel) {
             return;
         }
         match m.1 {
+            Ok(p) if p & GONE != 0 => k.ipc.gone_sent(p & !GONE),
             Ok(p) => k.ipc.sent(p),
             Err(n) => k.objects.ack_notice(n),
         }
