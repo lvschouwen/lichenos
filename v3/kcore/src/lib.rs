@@ -13,6 +13,7 @@ pub mod gate;
 pub mod grant;
 pub mod hammer;
 pub mod handles;
+pub mod heap;
 pub mod i2c;
 pub mod image;
 pub mod input;

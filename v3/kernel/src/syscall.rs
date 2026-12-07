@@ -93,7 +93,7 @@ fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
             return Out::GaveUp;
         }
         sys::TICKS => k.ticks as isize,
-        sys::SBRK => sbrk(&mut k.procs[cur], a0 as isize),
+        sys::SBRK => k.procs[cur].heap.sbrk(a0 as isize),
         sys::HANDLE_OPEN => k.handles.open(cur),
         sys::HANDLE_USE => 0,
         sys::TIME_MONO => return Out::Pair(crate::objects::now_us()),
@@ -112,7 +112,7 @@ fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Out {
     if len == 0 {
         return Out::Ret(0); // nothing to print; the pointer of an empty buffer is never checked (abi.md)
     }
-    if !user_buf(&k.procs[cur].slot, ptr, len, Dir::In) {
+    if !user_buf(&k.procs[cur].slot, k.procs[cur].heap.block(), ptr, len, Dir::In) {
         return Out::Ret(err::EFAULT);
     }
     match forward_write(k, cur, ptr, len) {
@@ -134,20 +134,6 @@ fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Out {
     }
 }
 
-fn sbrk(t: &mut Pcb, incr: isize) -> isize {
-    let limit = t.slot.data + t.slot.len - STACK_RESERVE;
-    match t.brk.checked_add_signed(incr) {
-        Some(nb) if nb < t.heap_start => err::EINVAL,
-        Some(nb) if nb <= limit => {
-            let old = t.brk;
-            t.brk = nb;
-            old as isize
-        }
-        Some(_) => err::ENOMEM,
-        None => err::EINVAL,
-    }
-}
-
 /// Copy-out (#624 decision 3): min(len, SIZE) bytes of `bytes` to [ptr, ...), which must be the caller's writable
 /// data; returns SIZE (`kobj::copy_out_len`), or EFAULT with nothing written. A length of 0 writes nothing and its
 /// pointer is never checked (abi.md, rev-625 L1): it asks only for SIZE.
@@ -158,7 +144,7 @@ fn copy_out(p: &Pcb, ptr: usize, len: usize, bytes: &[u8]) -> isize {
         // pointer even for zero bytes, so it is never called with it (security review of rev-625 L1)
         return bytes.len() as isize;
     }
-    if !user_buf(&p.slot, ptr, n, Dir::Out) {
+    if !user_buf(&p.slot, p.heap.block(), ptr, n, Dir::Out) {
         return err::EFAULT;
     }
     // SAFETY: [ptr, ptr+n) lies inside the caller's own data region (checked above), mapped RAM the kernel may write;
@@ -185,9 +171,9 @@ fn proc_info(k: &Kernel, cur: usize, ptr: usize, len: usize) -> isize {
 
 fn meminfo(p: &Pcb, ptr: usize, len: usize) -> isize {
     let info = MemInfo {
-        heap_start: p.heap_start as u32,
-        brk: p.brk as u32,
-        heap_limit: (p.slot.data + p.slot.len - STACK_RESERVE) as u32,
+        heap_start: p.heap.start as u32,
+        brk: p.heap.brk as u32,
+        heap_limit: p.heap.end as u32,
         stack_reserve: STACK_RESERVE as u32,
         // no shared memory before #626: none mapped, the quota is what this process may create
         shm_mapped: 0,

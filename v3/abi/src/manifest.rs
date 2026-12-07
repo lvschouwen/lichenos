@@ -158,21 +158,30 @@ impl Limits {
 }
 
 /// The most an app loaded from SD may hold, whatever its manifest asks for. Conservative defaults, owner-adjustable.
+/// heap_max is the exception (#750, #741 O5): it is the default heap, the one an image without a manifest gets
+/// (`kcore::grant::Grant::builtin`) and that stays in place in its data place; a manifest may ask for more, up to
+/// `HEAP_GRANT_MAX` from either origin, and gets a heap block of its own (a grant shown at install like any other).
 pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20, shm_max: 256 << 10, handles: 16, cpu_permille: 500 };
+
+/// The largest heap a manifest may be granted, from either origin (#750, O5's kernel cap): 16 MiB.
+pub const HEAP_GRANT_MAX: u32 = 16 << 20;
 
 /// Process places the kernel keeps for system apps: an SD tree can never fill the table, however many it spawns
 /// (wave 2 enforces it, together with a per-tree budget; `Limits` are per process only).
 pub const RESERVED_SYSTEM_PLACES: usize = 2;
 
 /// The quotas an app gets: what it asks for, cut to its origin's ceiling (System has none beyond the manifest's
-/// own validation). For heap_max and shm_max, 0 means none. Quotas MUST come only from here and `spawn_limits`,
-/// never from the raw manifest fields.
+/// own validation), and heap_max to `HEAP_GRANT_MAX` for both. For heap_max and shm_max, 0 means none. Quotas MUST
+/// come only from here and `spawn_limits`, never from the raw manifest fields.
 pub const fn effective_limits(m: &Manifest, origin: Origin) -> Limits {
     let asked = m.limits();
-    match origin {
+    let cut = match origin {
         Origin::System => asked,
         Origin::Sd => asked.min(SD_LIMITS),
-    }
+    };
+    // the heap is a grant up to HEAP_GRANT_MAX for both origins (O5), not cut to the SD default
+    let heap_max = if asked.heap_max < HEAP_GRANT_MAX { asked.heap_max } else { HEAP_GRANT_MAX };
+    Limits { heap_max, ..cut }
 }
 
 /// The quotas a spawned child gets: its own effective limits, cut to its parent's, so a tree started by an SD app
@@ -376,8 +385,12 @@ mod tests {
     #[test]
     fn limits_ceiling_and_clamp() {
         let big = Manifest { heap_max: u32::MAX, shm_max: u32::MAX, handles: 32, cpu_permille: 1000, ..M };
-        assert_eq!(effective_limits(&big, Origin::Sd), SD_LIMITS);
-        assert_eq!(effective_limits(&big, Origin::System), big.limits());
+        assert_eq!(effective_limits(&big, Origin::Sd), Limits { heap_max: HEAP_GRANT_MAX, ..SD_LIMITS });
+        assert_eq!(effective_limits(&big, Origin::System), Limits { heap_max: HEAP_GRANT_MAX, ..big.limits() });
+        // a heap grant above the SD default, under the cap, is the manifest's own (O5)
+        let doom = Manifest { heap_max: 8 << 20, ..M };
+        assert_eq!(effective_limits(&doom, Origin::Sd).heap_max, 8 << 20);
+        assert_eq!(effective_limits(&M, Origin::Sd).heap_max, M.heap_max);
         assert_eq!(effective_limits(&M, Origin::Sd).handles, 16);
         let parent = Limits { heap_max: 4096, shm_max: 0, handles: 2, cpu_permille: 10 };
         assert_eq!(spawn_limits(parent, &big, Origin::System), parent);
@@ -427,7 +440,8 @@ mod tests {
             }
         }
 
-        /// Any chain of spawns from an SD root: no descendant exceeds the root or SD_LIMITS in any field.
+        /// Any chain of spawns from an SD root: no descendant exceeds the root or SD_LIMITS in any field (the heap:
+        /// `HEAP_GRANT_MAX`).
         #[test]
         fn sd_trees_never_exceed_the_root_limits(
             root in (any::<u32>(), any::<u32>(), 1..=HANDLES_MAX, 1..=1000u16),
@@ -439,7 +453,7 @@ mod tests {
                 let origin = if sys { Origin::System } else { Origin::Sd };
                 let got = spawn_limits(held, &mk((h, s, n, c)), origin);
                 for (v, r, cap) in [
-                    (got.heap_max, root.heap_max, SD_LIMITS.heap_max),
+                    (got.heap_max, root.heap_max, HEAP_GRANT_MAX),
                     (got.shm_max, root.shm_max, SD_LIMITS.shm_max),
                     (got.handles as u32, root.handles as u32, SD_LIMITS.handles as u32),
                     (got.cpu_permille as u32, root.cpu_permille as u32, SD_LIMITS.cpu_permille as u32),

@@ -177,11 +177,11 @@ fn decode(k: &Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<Obj
     }
     let at = if kind == CallKind::Reply { a[0] } else { a[1] };
     let d = desc_in(k, cur, at)?;
-    let s = &k.procs[cur].slot;
+    let (s, heap) = (&k.procs[cur].slot, k.procs[cur].heap.block());
     let sends = kind != CallKind::Recv;
     let receives = matches!(kind, CallKind::Call | CallKind::Recv);
-    if (sends && !user_buf(s, d.send_ptr as usize, d.send_len as usize, Dir::In))
-        || (receives && !user_buf(s, d.recv_ptr as usize, d.recv_cap as usize, Dir::Out))
+    if (sends && !user_buf(s, heap, d.send_ptr as usize, d.send_len as usize, Dir::In))
+        || (receives && !user_buf(s, heap, d.recv_ptr as usize, d.recv_cap as usize, Dir::Out))
     {
         return Err(err::EFAULT);
     }
@@ -221,7 +221,7 @@ fn connect_args(k: &Kernel, cur: usize, a: [usize; 6], obj: Option<Obj>) -> Resu
 /// The caller's descriptor at `at`, copied in and decoded; it must lie in the caller's writable data (the out-words
 /// go back there).
 fn desc_in(k: &Kernel, cur: usize, at: usize) -> Result<IpcDesc, isize> {
-    if !user_range(&k.procs[cur].slot, at, IpcDesc::SIZE, Dir::Out) {
+    if !user_range(&k.procs[cur].slot, k.procs[cur].heap.block(), at, IpcDesc::SIZE, Dir::Out) {
         return Err(err::EFAULT);
     }
     let mut b = [0u8; IpcDesc::SIZE];

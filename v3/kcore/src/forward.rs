@@ -31,9 +31,10 @@ pub enum Dir {
 }
 
 /// `[ptr, ptr + len)` lies inside a region process `s` may move bytes through in direction `dir`. Every copy-in and
-/// copy-out checks this first, with the exact length it then copies.
-pub fn user_range(s: &crate::image::Slot, ptr: usize, len: usize, dir: Dir) -> bool {
-    let data = in_region(ptr, len, s.data, s.len);
+/// copy-out checks this first, with the exact length it then copies. `heap` is the process's heap block (#750,
+/// `heap::Heap::block`), R+W like its data place; None for an in-place heap.
+pub fn user_range(s: &crate::image::Slot, heap: Option<(usize, usize)>, ptr: usize, len: usize, dir: Dir) -> bool {
+    let data = in_region(ptr, len, s.data, s.len) || heap.is_some_and(|(b, n)| in_region(ptr, len, b, n));
     match dir {
         Dir::In => data || in_region(ptr, len, s.text, s.len),
         Dir::Out => data,
@@ -42,8 +43,8 @@ pub fn user_range(s: &crate::image::Slot, ptr: usize, len: usize, dir: Dir) -> b
 
 /// `user_range` for a syscall buffer that may be empty (#625, rev-627-abi H1): a length of 0 means the pointer is
 /// ignored and never checked (an empty Rust slice's pointer is dangling, e.g. 1), since nothing is ever copied.
-pub fn user_buf(s: &crate::image::Slot, ptr: usize, len: usize, dir: Dir) -> bool {
-    len == 0 || user_range(s, ptr, len, dir)
+pub fn user_buf(s: &crate::image::Slot, heap: Option<(usize, usize)>, ptr: usize, len: usize, dir: Dir) -> bool {
+    len == 0 || user_range(s, heap, ptr, len, dir)
 }
 
 /// One process's slot in `Calls`.
@@ -478,15 +479,22 @@ mod tests {
     #[test]
     fn a_copy_out_into_text_is_refused() {
         let s = slot();
-        assert!(user_range(&s, 0x1000, 48, Dir::In), "text is readable");
-        assert!(!user_range(&s, 0x1000, 48, Dir::Out), "but never a copy-out target");
-        assert!(!user_range(&s, 0x1FF0, 0x20, Dir::Out));
-        assert!(user_range(&s, 0x3000, 0x1000, Dir::Out), "the whole data region");
-        assert!(!user_range(&s, 0x3001, 0x1000, Dir::Out), "one past it");
-        assert!(user_range(&s, 0x4000, 0, Dir::Out), "empty, at the end");
-        assert!(!user_range(&s, 0x2000, 0, Dir::Out), "empty, between the regions");
-        assert!(!user_range(&s, usize::MAX, 2, Dir::In), "wraps");
-        assert!(!user_range(&s, 0x3800, usize::MAX, Dir::Out), "wraps");
+        assert!(user_range(&s, None, 0x1000, 48, Dir::In), "text is readable");
+        assert!(!user_range(&s, None, 0x1000, 48, Dir::Out), "but never a copy-out target");
+        assert!(!user_range(&s, None, 0x1FF0, 0x20, Dir::Out));
+        assert!(user_range(&s, None, 0x3000, 0x1000, Dir::Out), "the whole data region");
+        assert!(!user_range(&s, None, 0x3001, 0x1000, Dir::Out), "one past it");
+        assert!(user_range(&s, None, 0x4000, 0, Dir::Out), "empty, at the end");
+        assert!(!user_range(&s, None, 0x2000, 0, Dir::Out), "empty, between the regions");
+        assert!(!user_range(&s, None, usize::MAX, 2, Dir::In), "wraps");
+        assert!(!user_range(&s, None, 0x3800, usize::MAX, Dir::Out), "wraps");
+        // a heap block (#750) is data: both ways, the whole block, not a byte past it
+        let h = Some((0x8000, 0x2000));
+        assert!(user_range(&s, h, 0x8000, 0x2000, Dir::Out));
+        assert!(user_range(&s, h, 0x9FFF, 1, Dir::In));
+        assert!(!user_range(&s, h, 0x9FFF, 2, Dir::Out), "one past the block");
+        assert!(!user_range(&s, None, 0x8000, 4, Dir::In), "no block, nothing there");
+        assert!(!user_range(&s, h, 0x3800, 0x6000, Dir::In), "not across the gap from the data place");
     }
 
     /// rev-627-abi H1: an empty buffer's pointer is ignored (the SDK's empty slice is dangling pointer 1); a non-empty
@@ -494,23 +502,32 @@ mod tests {
     #[test]
     fn an_empty_buffer_is_never_checked() {
         let s = slot();
-        assert!(!user_range(&s, 1, 0, Dir::Out), "user_range alone refuses it");
+        assert!(!user_range(&s, None, 1, 0, Dir::Out), "user_range alone refuses it");
         for (ptr, dir) in [(1, Dir::Out), (0, Dir::In), (usize::MAX, Dir::Out), (0x1000, Dir::Out)] {
-            assert!(user_buf(&s, ptr, 0, dir));
+            assert!(user_buf(&s, None, ptr, 0, dir));
         }
-        assert!(!user_buf(&s, 1, 1, Dir::In));
-        assert!(!user_buf(&s, 0x1000, 4, Dir::Out), "text is still never a copy-out target");
-        assert!(user_buf(&s, 0x3000, 4, Dir::Out));
+        assert!(!user_buf(&s, None, 1, 1, Dir::In));
+        assert!(!user_buf(&s, None, 0x1000, 4, Dir::Out), "text is still never a copy-out target");
+        assert!(user_buf(&s, None, 0x3000, 4, Dir::Out));
+        // the heap block (#750, rev-750 M1): a syscall buffer there is the app's, both ways, and nothing past its end
+        let h = Some((0x8000, 0x2000));
+        for dir in [Dir::In, Dir::Out] {
+            assert!(user_buf(&s, h, 0x8000, 0x2000, dir));
+            assert!(user_buf(&s, h, 0x9FFC, 4, dir));
+            assert!(!user_buf(&s, h, 0x9FFD, 4, dir), "one past the block");
+            assert!(!user_buf(&s, h, 0xA000, 1, dir));
+            assert!(!user_buf(&s, None, 0x8000, 4, dir), "no block, nothing there");
+        }
     }
 
     proptest! {
         #[test]
         fn copy_out_is_data_only(ptr in 0usize..0x5000, len in 0usize..0x2000) {
             let s = slot();
-            let out = user_range(&s, ptr, len, Dir::Out);
+            let out = user_range(&s, None, ptr, len, Dir::Out);
             prop_assert_eq!(out, ptr >= 0x3000 && ptr + len <= 0x4000);
             if out {
-                prop_assert!(user_range(&s, ptr, len, Dir::In), "what may be written may be read");
+                prop_assert!(user_range(&s, None, ptr, len, Dir::In), "what may be written may be read");
             }
             if ptr < 0x2000 && len > 0 {
                 prop_assert!(!out);

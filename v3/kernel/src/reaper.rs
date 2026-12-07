@@ -5,23 +5,28 @@
 //! - **Start:** `prepare` checks the image against its link place (`life::link_slot`, `image::validate`,
 //!   `image::psram_place`), sets the owner's quota, takes the two blocks at the place (`psram::alloc_at`: zeroed),
 //!   copies the image in (`psram::load_image`: both ICaches synced), grants both blocks for hart 1 and builds the view
-//!   from those grants (`psram::view`, #670). Before OP_PROCS the result goes straight into core 1's table
-//!   (`start_boot`), later through the hand-off cell and OP_START (`start`). A start that fails on core 0 gives its
-//!   blocks back at once (they were never in a view).
+//!   from those grants (`psram::view`, #670). A grant above the default heap (#750, `lichen_kcore::heap`) adds a third
+//!   block, the heap block, first-fit in the data band, to the quota, the grants and the view. Before OP_PROCS the
+//!   result goes straight into core 1's table (`start_boot`), later through the hand-off cell and OP_START (`start`).
+//!   A start that fails on core 0 gives its blocks back at once (they were never in a view).
 //! - **End:** core 1 drops the process's view on its own hart (`pmp::view_dropped`) and reports the end (OP_END);
 //!   `ended` books it, and `poll` retries `psram::release_owner` until hart 1 has published the drop with a verified
-//!   PMP reload (#664). Only then is the place free again, so an owner id never carries two lives (review-664 F4).
+//!   PMP reload (#664). It frees every block of the owner, the heap block with the place's two, whatever the end
+//!   (exit, fault, kill, a refused start). Only then is the place free again, so an owner id never carries two lives
+//!   (review-664 F4).
 //! - **Identity:** place = core 1 process index = palloc owner: one live instance per image (no relocation).
 #![cfg_attr(feature = "check-a", allow(dead_code))]
 use crate::global::Global;
-use crate::loader::{self, Prepared};
+use crate::loader::{self, Prepared, STACK_RESERVE};
 use crate::platform;
 use crate::psram;
 use crate::sched::{Kernel, MAX_PROCS};
 use crate::smp::{self, Link, Msg};
+use lichen_kcore::grant::Grant;
+use lichen_kcore::heap::{self, Heap};
 use lichen_kcore::image::{psram_place, validate, LoadError, PlaceError};
 use lichen_kcore::life::{self, Book, Counters, LifeError, Phase, Reap, Snap, CTL_OK};
-use lichen_kcore::palloc::{Error, Kind};
+use lichen_kcore::palloc::{Error, Grant as BlockGrant, Kind, Life, Purpose};
 use lichen_kcore::sched::End;
 
 /// How long core 0 waits for room in the control queue; core 1 takes a request at every trap (1 ms tick).
@@ -35,6 +40,8 @@ pub enum StartError {
     Alloc(Error),
     /// The copy or the cache sync failed: the code must not run.
     Code,
+    /// A heap grant over `heap::CAP` (#750), or a heap block outside the band.
+    Heap,
 }
 impl From<LifeError> for StartError {
     fn from(e: LifeError) -> Self {
@@ -60,12 +67,20 @@ fn book() -> &'static mut Book<MAX_PROCS> {
     unsafe { BOOK.get() }
 }
 
-/// Place, load and view `img` for place `i` (see the module doc). On an error nothing of it is left.
+/// Place, load and view `img` for place `i` (see the module doc). On an error nothing of it is left. Built into the
+/// kernel image: the flash origin, no manifest yet (#634), so `Grant::builtin` and an in-place heap.
 pub fn prepare(i: usize, name: &'static str, img: &[u8]) -> Result<Prepared, StartError> {
+    prepare_with(i, name, img, Grant::builtin())
+}
+
+/// `prepare` with the grant the process runs under: a heap grant above the default gets a heap block (#750).
+pub fn prepare_with(i: usize, name: &'static str, img: &[u8], grant: Grant) -> Result<Prepared, StartError> {
     let slot = life::link_slot(i).ok_or(StartError::Life(LifeError::BadPlace))?;
-    let (entry, heap) = validate(img, &slot).map_err(StartError::Image)?;
+    let (entry, start) = validate(img, &slot).map_err(StartError::Image)?;
     let place = psram_place(&slot, psram::EXEC_ARENA, psram::DATA_ARENA, &[]).map_err(StartError::Place)?;
-    psram::set_quota(i, life::QUOTA)?;
+    let block = heap::block_len(grant.limits.heap_max).map_err(|_| StartError::Heap)?;
+    // the quota is the place's two blocks plus the heap block, exactly: a second heap block is over it
+    psram::set_quota(i, life::QUOTA + block.unwrap_or(0))?;
     let viewed = (|| {
         let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.len)?;
         let (hd, _) = psram::alloc_at(i, Kind::Data, place.data, place.len)?;
@@ -75,13 +90,16 @@ pub fn prepare(i: usize, name: &'static str, img: &[u8]) -> Result<Prepared, Sta
         let (Some(gx), Some(gd)) = (psram::grant(i, hx, 1), psram::grant(i, hd, 1)) else {
             return Err(StartError::Alloc(Error::BadHandle));
         };
-        Ok(psram::view(&[gx.region(), gd.region()], &[gx, gd], &mut None)?)
+        let Some(len) = block else {
+            let h = Heap::in_place(start, slot.data, slot.len, STACK_RESERVE);
+            return Ok((psram::view(&[gx.region(), gd.region()], &[gx, gd], &mut None)?, h));
+        };
+        let (gh, h) = heap_block(i, len, grant.limits.heap_max as usize)?;
+        Ok((psram::view(&[gx.region(), gd.region(), gh.region()], &[gx, gd, gh], &mut None)?, h))
     })();
     match viewed {
-        Ok(view) => {
+        Ok((view, heap)) => {
             let abi = lichen_kcore::image::header_abi(img).unwrap_or(0);
-            // built into the kernel image: the flash origin, no manifest yet (#634)
-            let grant = lichen_kcore::grant::Grant::builtin();
             Ok(Prepared { name, abi, grant, slot, entry, heap, image_len: img.len(), view })
         }
         Err(e) => {
@@ -92,6 +110,18 @@ pub fn prepare(i: usize, name: &'static str, img: &[u8]) -> Result<Prepared, Sta
             Err(e)
         }
     }
+}
+
+/// Process `i`'s heap block of `len` bytes for a grant of `heap_max` (#750): first-fit in the data band, granted for
+/// hart 1. Its U range is the grant's region, the one the view carries. On an error the caller's reap frees it.
+fn heap_block(i: usize, len: usize, heap_max: usize) -> Result<(BlockGrant, Heap), StartError> {
+    let (hh, b) = psram::alloc_with(i, Kind::Data, heap_max, Purpose::AppHeap, Life::Process)?;
+    if b.len != len || !heap::in_band(b.off, b.len) {
+        return Err(StartError::Heap);
+    }
+    let g = psram::grant(i, hh, 1).ok_or(StartError::Alloc(Error::BadHandle))?;
+    let r = g.region();
+    Ok((g, Heap::in_block(r.base as usize, (r.end - r.base as u64) as usize, heap_max)))
 }
 
 /// Before OP_PROCS: start `img` as process `i` straight in core 1's table `k` (core 1 does not use it yet).
@@ -120,8 +150,22 @@ pub fn start_boot(
 /// Start `img` as process `i` on the running core 1: prepared here, installed there at its next trap (OP_START). The
 /// outcome comes back as a control reply (`on_reply`).
 pub fn start(l: &mut Link, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> Result<(), StartError> {
+    start_with(l, i, name, img, args, Grant::builtin())
+}
+
+// The check-b heap rows (#750) start the rogue with a heap grant; prod has no manifests yet (#634).
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+/// `start` under `grant` (`prepare_with`).
+pub fn start_with(
+    l: &mut Link,
+    i: usize,
+    name: &'static str,
+    img: &[u8],
+    args: [usize; 4],
+    grant: Grant,
+) -> Result<(), StartError> {
     book().begin_start(i)?;
-    let p = prepare(i, name, img).inspect_err(|_| {
+    let p = prepare_with(i, name, img, grant).inspect_err(|_| {
         let _ = book().start_failed(i);
     })?;
     // From here the view must reach core 1: it was built for hart 1, and only hart 1 can drop it.

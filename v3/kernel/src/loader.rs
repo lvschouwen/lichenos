@@ -8,6 +8,7 @@
 use crate::sched::{Kernel, Pcb, State};
 use crate::trap::Context;
 use lichen_kcore::grant::Grant;
+use lichen_kcore::heap::Heap;
 
 pub use lichen_kcore::image::{validate, LoadError, Slot, STACK_RESERVE};
 
@@ -54,8 +55,7 @@ pub fn load(
         name,
         slot,
         view,
-        heap_start: heap,
-        brk: heap,
+        heap: Heap::in_place(heap, slot.data, slot.len, STACK_RESERVE),
         budget,
         image_len: blob.len(),
         abi,
@@ -86,7 +86,8 @@ pub struct Prepared {
     pub grant: Grant,
     pub slot: Slot,
     pub entry: usize,
-    pub heap: usize,
+    /// In the data place, or the heap block core 0 took for a grant above the default (#750).
+    pub heap: Heap,
     pub image_len: usize,
     pub view: lichen_kcore::view::View,
 }
@@ -118,8 +119,7 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
         name: p.name,
         slot: p.slot,
         view: Some(p.view),
-        heap_start: p.heap,
-        brk: p.heap,
+        heap: p.heap,
         image_len: p.image_len,
         abi: p.abi,
         psram: true,
