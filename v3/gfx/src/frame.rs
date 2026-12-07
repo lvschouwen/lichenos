@@ -137,3 +137,18 @@ impl DrawTarget for Frame<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A whole-row fill into a short buffer books only the rows it reached (rev-700 L2): 400 full rows and 5 pixels
+    /// of the next make rows 0..401, not the 720 the rectangle names.
+    #[test]
+    fn a_clipped_whole_row_fill_books_only_the_rows_it_wrote() {
+        let mut px = vec![0u16; 720 * 400 + 5];
+        let mut f = Frame::new(&mut px, 720).unwrap();
+        let _ = f.fill_solid(&Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)), Rgb565::new(1, 2, 3));
+        assert_eq!(f.take_dirty(), Some((0, 401)));
+    }
+}
