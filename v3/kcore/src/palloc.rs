@@ -12,7 +12,8 @@
 //! - **Fixed places (#659):** `alloc_at` gives the block at the offset an app image is linked for, under every other
 //!   rule here; a place still held (or within `GUARD` of a live block) is refused, so an image runs once at a time.
 //! - **Quotas:** bytes per owner; an allocation past the quota is refused, `release_owner` frees all of an owner's.
-//! - **Zeroing:** a block is zeroed when it is freed, and any page that was not zeroed since its last use (boot
+//! - **Zeroing:** a block is zeroed when it is freed (one larger than `SCRUB_CHUNK` later, in budgeted passes:
+//!   `scrub_some`, #750 L3), and any page that was not zeroed since its last use (boot
 //!   included: load-ram leaves old PSRAM contents) is zeroed before it is granted. A page is never granted dirty.
 //!   Zeroing is lazy: only the pages an allocation takes, never the whole chip at boot.
 //! - **Reap fence (#664):** a block is freed (and its pages zeroed for reuse) only when no PMP view on either hart,
@@ -34,8 +35,10 @@ use crate::pmp::{Region, R, W, X};
 pub use fence::{Acks, Drops, Tag, HARTS};
 
 pub mod fence;
+mod scrub;
 pub mod stats;
 mod views;
+pub use scrub::{DEFERRED, SCRUB_CHUNK};
 
 pub const PAGE: usize = 4096;
 pub const GUARD: usize = PAGE;
@@ -407,6 +410,8 @@ pub struct Palloc {
     /// Per owner and hart, the tag sequence number of the last PSRAM view built (`view`); it is live until that hart
     /// acknowledges it. 0 = none.
     live: [[u32; HARTS]; OWNERS],
+    /// Freed ranges whose zeroing waits for `scrub_some` (#750 L3).
+    pending: [scrub::Pending; DEFERRED],
 }
 
 const fn overlaps(a: usize, alen: usize, b: usize, blen: usize) -> bool {
@@ -442,6 +447,7 @@ impl Palloc {
         ready: false,
         seq: 0,
         live: [[0; HARTS]; OWNERS],
+        pending: [scrub::Pending::NONE; DEFERRED],
     };
 
     /// Set the two arenas (physical `(offset, bytes)`) and drop every block. Every page starts dirty.
@@ -470,6 +476,7 @@ impl Palloc {
             (s.live, s.retired, s.gen) = (false, false, 0);
         }
         (self.quota, self.usage) = ([0; OWNERS], [0; OWNERS + 1]);
+        self.pending = [scrub::Pending::NONE; DEFERRED];
         (self.peak_total, self.peak_kernel, self.peak_owner) = (0, 0, [0; OWNERS]);
         self.kernel = Bits::ZERO;
         self.ready = true;
@@ -758,14 +765,16 @@ impl Palloc {
         self.slots[i].gen += 1;
         self.slots[i].retired = self.slots[i].gen >= GEN_MAX;
         self.usage[b.owner] -= b.len;
+        // a large block's zeroing waits for `scrub_some` (#750 L3): its pages stay dirty, `take` zeroes them otherwise
+        let later = b.len > SCRUB_CHUNK && self.defer(b.off, b.len, b.kind);
         let a = &mut self.arenas[b.kind as usize];
         let (p, n) = ((b.off - a.base) / PAGE, b.len / PAGE);
         a.used.set(p, n, false);
         if b.owner == KERNEL {
             self.kernel.set(b.off / PAGE, n, false);
         }
-        let zeroed = s.zero(b.off, b.len, b.kind);
-        a.clean.set(p, n, zeroed);
+        let zeroed = later || s.zero(b.off, b.len, b.kind);
+        a.clean.set(p, n, zeroed && !later);
         zeroed
     }
 
