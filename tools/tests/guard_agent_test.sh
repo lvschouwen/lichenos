@@ -103,11 +103,37 @@ expect pass "cat tools/badge.sh"
 expect pass "cat tools/v3-load-ram.sh"
 expect pass "git commit -m 'feat(tools): badge.sh load-ram takes --baud (#614)'"
 expect pass "ls tools"
+# Agents (#726): the main checkout's agent-bench.sh, plain arguments only; slot builds of lichen-bench and the
+# installer are main's
+B=$main/tools/agent-bench.sh
+expect pass "$B claim 726"
+expect pass "$B claim 726 60"
+expect pass "$B 726 deploy PORT layout.txt"
+expect pass "$B 726 load-ram PORT $slot/k.elf --timeout 30"
+expect pass "$B status"
+expect pass "$B release 726"
+expect deny "$slot/tools/agent-bench.sh 726 deploy PORT l.txt"
+expect deny "tools/agent-bench.sh claim 726"
+expect deny "bash $B claim 726"
+expect deny "$B claim 726; tools/badge.sh flash-fw /dev/ttyACM0"
+expect deny "$B 726 run PORT \$(cat x)"
+expect deny "$evil/tools/agent-bench.sh claim 726" agent-1 "$evil"
+expect deny "$slot/v3/bench/target/release/lichen-bench deploy /dev/ttyACM0 l.txt"
+expect deny "./target/release/lichen-bench write-region /dev/ttyACM0 0x10000 a.bin"
+expect deny "cd v3/bench && cargo run --release -q -- x; lichen-bench diag /dev/ttyACM0 mem"
+expect deny "$main/tools/agent-bench-install.sh target/release/lichen-bench"
+expect deny "cp target/release/lichen-bench ~/.local/state/lichen-orch/bin/lichen-bench"
+expect pass "./target/release/lichen-bench report run.log"
+expect pass "./target/release/lichen-bench check-image k.elf k.bin"
+expect pass "cargo test -p lichen-bench"
+expect pass "grep -n claim tools/agent-bench.sh"
 # Main: no agent_id, unchanged
 expect pass "tools/badge.sh load-ram /dev/ttyACM0 k.bin" "" /
 expect pass "tools/badge.sh flash-fw /dev/ttyACM0" "" /
 expect pass "ssh host ls" "" /
 expect pass "tools/v3-load-ram.sh k.bin" "" /
+expect pass "tools/agent-bench-install.sh v3/bench/target/release/lichen-bench" "" /
+expect pass "v3/bench/target/release/lichen-bench deploy /dev/ttyACM0 l.txt" "" /
 expect pass "bash tools/v3-load-ram.sh k.bin; ls" "" /
 expect ask "tools/badge.sh flash-fw /dev/ttyACM0 --wipe-storage" "" /
 expect ask "tools/badge.sh restore /dev/ttyACM0 f.bin --yes" "" /

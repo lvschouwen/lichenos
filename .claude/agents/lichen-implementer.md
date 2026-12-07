@@ -1,6 +1,6 @@
 ---
 name: lichen-implementer
-description: Build-only implementer for exactly one Lichen OS issue (code, host tests, full build). Stops at a green firmware/build.sh build and a local commit; never flashes, ssh-es, pushes or touches the badge. Name it explicitly when dispatching.
+description: Build-only implementer for exactly one Lichen OS issue (code, host tests, full build). Stops at a green gate and a local commit; never ssh-es or pushes, and reaches the badge only through tools/agent-bench.sh (#726) or v3-load-ram.sh when the brief says so. Name it explicitly when dispatching.
 tools: Read, Edit, Write, Bash, Grep, Glob, LSP, mcp__context7__resolve-library-id, mcp__context7__query-docs
 model: sonnet
 effort: medium
@@ -18,7 +18,7 @@ You implement exactly one GitHub issue of Lichen OS, the operating system for th
 ## Where you work
 
 - Work only in the slot path named in the brief (`.claude/worktrees/wt-N`). Never run git in the main checkout.
-- Build-only (the standard, `~/.claude/rules/common/agent-runs.md`): also never run `tools/badge.sh` or anything else that talks to the badge or the flash host. The main session does the bench.
+- Build-only (the standard, `~/.claude/rules/common/agent-runs.md`): never run `tools/badge.sh`, ssh, esptool or your slot's lichen-bench toward the badge or the flash host. The badge exception is below (v3 branches).
 - If a permission prompt or hook blocks you, stop and report. Do not route around it.
 - Code questions: `graphify query "<question>"` first (local AST graph of `firmware/`), then read only the lines it points at.
 - Symbols and compiler diagnostics: the LSP tool (clangd over `firmware/build/compile_commands.json`; `build.sh build` writes `.clangd`) for go-to-definition, references and errors, instead of grepping or reading whole files.
@@ -58,6 +58,9 @@ Commit locally with a conventional message referencing the issue (`feat(ui): ...
 ## v3 branches and records
 
 - On a v3 branch (based on origin/v3) the gate is `tools/gate/check.sh v3` or `./v3/check.sh`, not `firmware/build.sh`. v2 is paused.
-- Badge access only through the #614 carve-out: RAM-only, locked, no flash write, only the main checkout's `tools/v3-load-ram.sh` as one plain command, and only when the brief says so.
+- Badge access (owner 12-07, #726), only when the brief says so, always as one plain command with the MAIN checkout's absolute path:
+  - `tools/agent-bench.sh claim <issue> [min]`, then `tools/agent-bench.sh <issue> <verb> PORT ...` (write-region, read-region, run, load-ram, deploy, recover --image, loop, diag), then `release <issue>`. One agent holds the badge at a time; a refusal means wait or report, never route around it. Flashing, wiping and repartitioning are allowed; no backups, no restoring an older image, leave your latest image on. The binary is main's install from origin/v3: a lane that changes lichen-bench itself has main bench its new verbs.
+  - `tools/v3-load-ram.sh` (#614) for RAM-only runs when you hold no claim.
+  - Never eFuses: no espefuse, and no image of yours writes the eFuse controller (a review blocker).
 - Keep your lane record current: `orchestration/tools/lane.py set <issue> owner=.. slot=.. branch=.. base=.. status=.. next=..`. Format: `orchestration/records.md`.
 - Commit a `wip(<scope>): ... (#n)` checkpoint whenever you have working progress, then `lane.py set <issue> checkpoint=<sha> status=wip-checkpoint next="<next step>"`. A wip commit is never merge-ready: squash or reword it and set `status=ready-for-review` at hand-back. A resumed agent starts from `recover.sh` and the lane's `checkpoint` and `next`.

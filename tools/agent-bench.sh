@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Lock-gated badge access for agents (#726): the second badge-facing command a subagent or teammate may run, next to
+# tools/v3-load-ram.sh (#614). Owner decision 2026-12-07: agents may flash, wipe and reset the dev badge, one agent
+# at a time; eFuses never.
+#
+#   agent-bench.sh claim <issue> [minutes]     take the badge for a session (default 30, max 120); again to extend
+#   agent-bench.sh status                      who holds the badge
+#   agent-bench.sh release <issue>             give it back
+#   agent-bench.sh <issue> <verb> [args...]    run one lichen-bench badge verb under your claim
+#
+# Verbs: write-region read-region run load-ram deploy recover loop diag (`recover --image` only). The literal argument
+# PORT stands for the badge's port (first line of ~/.config/why2025-badge/port). Host-only lichen-bench verbs
+# (report, perf, check-image, c6img) need no badge: run them from your own build.
+#
+# The claim IS ~/badge-logs/bench.lock, holding "agent <issue> <expiry-epoch>". lichen-bench and v3-load-ram.sh
+# refuse while that file exists, so main's own bench runs honour an agent's claim and two agents never overlap. Each
+# verb runs lichen-bench with --i-hold-bench, which flocks the file for the run. An expired claim is taken over only
+# while no run holds that flock; main's own bench.lock (any other content) is never taken over or removed.
+#
+# Trust: the guard hook (.claude/hooks/guard-badge.sh) lets an agent run only the copy of this script in the MAIN
+# checkout, with plain arguments. The binary is main's: $HOME/.local/state/lichen-orch/bin/lichen-bench, installed
+# from a reviewed origin/v3 build by tools/agent-bench-install.sh (main only), never an agent's slot build: the lock
+# and the region checks live in that binary. No esptool, ssh or badge.sh passthrough; any argument naming efuse is
+# refused. Exit: lichen-bench's own codes; 2 usage, 3 refused (nothing touched).
+set -euo pipefail
+PATH=/usr/local/bin:/usr/bin:/bin
+export PATH
+logs=$HOME/badge-logs
+lock=$logs/bench.lock
+bin=$HOME/.local/state/lichen-orch/bin/lichen-bench
+port_file=${XDG_CONFIG_HOME:-$HOME/.config}/why2025-badge/port
+verbs=' write-region read-region run load-ram deploy recover loop diag '
+
+usage() { sed -n '6,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+refuse() { echo "agent-bench: refused: $*" >&2; exit 3; }
+issue_ok() { [[ $1 =~ ^[0-9]{1,6}$ ]] || refuse "issue must be a number, got '$1'"; }
+now() { date +%s; }
+
+# Prints "who expiry" of the current claim file, or nothing when there is none. Main's file prints "main 0".
+holder() {
+    [ -e "$lock" ] || return 0
+    local text
+    text=$(head -c 200 "$lock" 2>/dev/null || true)
+    if [[ $text =~ ^agent\ ([0-9]{1,6})\ ([0-9]{1,12})$'\n'?$ ]]; then
+        echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    else
+        echo "main 0"
+    fi
+}
+
+write_claim() { printf 'agent %s %s\n' "$1" "$(( $(now) + $2 * 60 ))" >&8; }
+
+claim() {
+    local issue=$1 mins=${2:-30}
+    issue_ok "$issue"
+    [[ $mins =~ ^[0-9]{1,3}$ ]] && [ "$mins" -ge 1 ] && [ "$mins" -le 120 ] || refuse "minutes must be 1..120"
+    mkdir -p "$logs"
+    # a new claim: O_EXCL through noclobber, so two agents never both create it
+    if (set -C; exec 8>"$lock") 2>/dev/null; then
+        exec 8>"$lock"
+        write_claim "$issue" "$mins"
+        echo "agent-bench: #$issue holds the badge for $mins min"
+        return
+    fi
+    # an existing file: decide under its flock, so a running lichen-bench or a second claimer is never raced
+    exec 8<>"$lock"
+    flock -n 8 || refuse "a bench run holds the badge right now ($(holder))"
+    local who exp
+    read -r who exp <<<"$(holder)"
+    if [ "$who" = main ]; then
+        refuse "main holds the bench; wait for it"
+    elif [ "$who" != "$issue" ] && [ "$exp" -gt "$(now)" ]; then
+        refuse "#$who holds the badge for $(( (exp - $(now) + 59) / 60 )) more min"
+    fi
+    [ "$who" = "$issue" ] || echo "agent-bench: taking over the expired claim of #$who" >&2
+    : >"$lock"
+    write_claim "$issue" "$mins"
+    echo "agent-bench: #$issue holds the badge for $mins min"
+}
+
+release() {
+    local issue=$1
+    issue_ok "$issue"
+    [ -e "$lock" ] || { echo "agent-bench: no claim to release"; return; }
+    exec 8<"$lock"
+    flock -n 8 || refuse "a bench run still holds the badge"
+    local who exp
+    read -r who exp <<<"$(holder)"
+    [ "$who" = "$issue" ] || refuse "the claim is not #$issue's ($who)"
+    rm -f -- "$lock"
+    echo "agent-bench: #$issue released the badge"
+}
+
+status() {
+    local who exp
+    read -r who exp <<<"$(holder)"
+    if [ -z "${who:-}" ]; then echo "free"
+    elif [ "$who" = main ]; then echo "main holds the bench"
+    elif [ "$exp" -le "$(now)" ]; then echo "#$who (expired, can be taken over)"
+    else echo "#$who for $(( (exp - $(now) + 59) / 60 )) more min"
+    fi
+}
+
+run_verb() {
+    local issue=$1 verb=$2
+    shift 2
+    issue_ok "$issue"
+    [[ $verbs == *" $verb "* ]] || refuse "verb '$verb' is not one of:$verbs"
+    local who exp
+    read -r who exp <<<"$(holder)"
+    [ -n "${who:-}" ] || refuse "no claim: run 'agent-bench.sh claim $issue' first"
+    [ "$who" = "$issue" ] || refuse "the badge is held by $who (not #$issue)"
+    [ "$exp" -gt "$(now)" ] || refuse "your claim expired: claim again"
+    [ -x "$bin" ] || refuse "main has not installed the agents' lichen-bench (tools/agent-bench-install.sh)"
+    local a args=() port=''
+    for a in "$@"; do
+        shopt -s nocasematch
+        [[ $a == *efuse* ]] && refuse "eFuses are never touched (owner rule)"
+        shopt -u nocasematch
+        case $a in
+            --backup|--backup=*) refuse "no whole-flash backup or restore (owner rule: no backups)" ;;
+            --i-hold-bench) continue ;;
+            PORT)
+                port=$(head -n1 "$port_file" 2>/dev/null || true)
+                [[ $port =~ ^/dev/(serial/by-id/[A-Za-z0-9_.:-]+|tty(ACM|USB)[0-9]+)$ ]] ||
+                    refuse "no valid port in ~/.config/why2025-badge/port"
+                a=$port ;;
+        esac
+        args+=("$a")
+    done
+    exec "$bin" "$verb" --i-hold-bench "${args[@]}"
+}
+
+[ $# -ge 1 ] || usage
+case $1 in
+    claim) [ $# -ge 2 ] && [ $# -le 3 ] || usage; claim "$2" "${3:-30}" ;;
+    release) [ $# -eq 2 ] || usage; release "$2" ;;
+    status) [ $# -eq 1 ] || usage; status ;;
+    -h|--help|help) usage ;;
+    *) [ $# -ge 2 ] || usage; run_verb "$@" ;;
+esac

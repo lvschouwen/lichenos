@@ -35,6 +35,7 @@ when the run ends. The old wave logs are in git history (before #483).
   gated console command next to a line that reaches the badge is refused, even inside an issue body or a commit
   message: write such text with Write and pass `--body-file`.
 - A mesh send line to any channel but `#badgetest` in a Bash command is refused, also as issue text.
+- Agents' badge route (#726): `tools/agent-bench.sh claim|<issue> <verb>|release` on the main install `~/.local/state/lichen-orch/bin/lichen-bench` (refresh with `tools/agent-bench-install.sh <origin/v3 build>` after a bench-tool merge). Main checks `tools/agent-bench.sh status` before touching bench.lock.
 - With the badge's allow list ON, Wi-Fi updates, C6 pushes and `fw slot other` are refused (#420).
 
 ## Bench
