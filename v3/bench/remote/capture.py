@@ -202,8 +202,13 @@ class Reply:
 
 
 def ignore_term():
-    for sig in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(sig, signal.SIG_IGN)
+    """Ignores SIGHUP and SIGTERM; returns the handlers they had, for restore_term."""
+    return {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGHUP, signal.SIGTERM)}
+
+
+def restore_term(saved):
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)
 
 
 class Sender:
@@ -219,6 +224,7 @@ class Sender:
         self.ser, self.words, self.reply_secs, self.out, self.clock = ser, list(words), reply_secs, out, clock
         self.seen, self.banner_at, self.cur, self.deadline, self.line = bytearray(), None, None, 0.0, b""
         self.tries, self.reply, self.drain_until, self.sent_at = 0, None, None, 0.0
+        self.prior_term = None  # the SIGHUP/SIGTERM handlers to give back after a c6 write
 
     @property
     def done(self):
@@ -235,7 +241,9 @@ class Sender:
         self.sent_at = self.clock()
         self.deadline, self.reply, self.line = self.sent_at + c6_wait(word, self.reply_secs), Reply(word), b""
         if word.startswith("c6 write"):
-            ignore_term()  # from the first byte on: only wait_out_c6_write / the reply end this wait
+            prior = ignore_term()
+            self.prior_term = self.prior_term or prior  # a resend must not save SIG_IGN as the prior handler
+            # from the first byte on: only wait_out_c6_write / the reply end this wait
         self.ser.write(word.encode("ascii") + b"\r\n")
 
     def hold(self):
@@ -251,9 +259,9 @@ class Sender:
         for line in self.reply.lines if how != "no_reply" else []:
             self.note(f"got {line}")
         self.note(f"reply {self.cur} {how}")
-        if self.cur.startswith("c6 write"):
-            for sig in (signal.SIGHUP, signal.SIGTERM):
-                signal.signal(sig, signal.default_int_handler)
+        if self.prior_term:
+            restore_term(self.prior_term)
+            self.prior_term = None
         retried, self.cur = self.tries > 1, None
         if how == "no_reply":
             self.words = []  # stop: nothing after a silent word is ever written

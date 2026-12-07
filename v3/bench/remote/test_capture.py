@@ -177,6 +177,26 @@ class PortRecorder:
 
 
 class SendTests(unittest.TestCase):
+    def test_a_c6_write_gives_back_the_prior_signal_handlers(self):
+        """rev-733 L1: finish() restores what was installed before, not a hard-coded handler."""
+        def mine(signum, frame):
+            pass
+
+        saved = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
+        try:
+            signal.signal(signal.SIGTERM, mine)
+            signal.signal(signal.SIGHUP, mine)
+            port = PortRecorder({"c6 write x": b"c6 write ok\n"})
+            s = capture.Sender(port, ["c6 write x"], 2, lambda b: None, Clock())
+            s.send_next()
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+            s.finish("no_reply")
+            self.assertIs(signal.getsignal(signal.SIGTERM), mine)
+            self.assertIs(signal.getsignal(signal.SIGHUP), mine)
+        finally:
+            for sig, h in saved.items():
+                signal.signal(sig, h)
+
     def run_sends(self, words, replies, boot=(b"lichen-v3 abc platform esp32p4\n", b"kernel ready\n")):
         clock = Clock()
         port = PortRecorder(replies)
