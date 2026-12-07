@@ -1000,3 +1000,44 @@ fn a_suspend_that_is_never_acknowledged_is_recorded_as_such() {
     assert_eq!((s.via, s.chen, s.suspend_acked, s.abort_us), (video::StopVia::Suspended, 0, false, None));
     assert!(s.suspend_us.unwrap() > video::SUSPEND_US); // the full suspend wait ran out
 }
+
+// ---- #632: the frame latch's one owner, and the scan-out retarget ----------------------------------------------------
+
+#[test]
+fn take_frame_counts_a_latch_once_and_sample_with_leaves_it_alone() {
+    let mut f = Fake::new();
+    run(&mut f).0.unwrap();
+    let _ = video::take_frame(&mut f); // whatever bring-up left latched
+    assert!(!video::take_frame(&mut f), "no frame end since the take");
+    for _ in 0..4_000 {
+        f.now_us(); // more than a frame
+    }
+    // The watch's sample with the count's answer does not touch the latch: the counter still sees the frame.
+    let s = watch::sample_with(&mut f, false);
+    assert!(!s.done);
+    assert!(video::take_frame(&mut f), "the latch was left for its owner");
+    assert!(!video::take_frame(&mut f), "and cleared by it");
+    // Before #632 `sample` cleared the latch itself; it still does, for the boot-time users.
+    for _ in 0..4_000 {
+        f.now_us();
+    }
+    assert!(watch::sample(&mut f).done);
+    assert!(!video::take_frame(&mut f));
+}
+
+#[test]
+fn retarget_writes_sar_and_offsets_place_it_in_a_frame() {
+    let mut f = Fake::new();
+    run(&mut f).0.unwrap();
+    let fb1 = video::Source::for_test(0x4812_0000);
+    let back = video::retarget(&mut f, fb1);
+    assert_eq!(f.wrote(video::CH0_SAR0).last(), Some(&0x4812_0000));
+    assert_eq!(fb1.offset_of(back), Some(0x200), "the fake's running SAR is 0x200 into the source");
+    assert_eq!(SRC.offset_of(back), None, "FB1's address is not in FB0's frame");
+    assert_eq!(fb1.offset_of(video::sar(&mut f)), Some(0x200));
+    // A frame's last item is inside, the byte after it is not (the region's slack is never scanned).
+    let end = |o: u32| crate::dma::FbAddr::new(0x4812_0000 + o);
+    assert_eq!(fb1.offset_of(end(video::FRAME_ITEMS * 8 - 8)), Some(video::FRAME_ITEMS * 8 - 8));
+    assert_eq!(fb1.offset_of(end(video::FRAME_ITEMS * 8)), None);
+    assert_eq!(fb1.offset_of(crate::dma::FbAddr::new(0x4811_FFFE)), None, "below the frame wraps, never matches");
+}

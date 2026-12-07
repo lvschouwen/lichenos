@@ -29,7 +29,7 @@ VIEW_CALLS = {
 # length and page in the tree (rev-748 L3).
 _END = r"(?![0-9A-Fa-f_])"
 CONST = re.compile(
-    r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB1?|KERNEL_PSRAM|FB_PAGE)\b"
+    r"\b(DISPLAY_FB1?_CACHED|PSRAM_DISPLAY_FB1?|DISPLAY_FB1?|KERNEL_PSRAM|FB_PAGE)\b"
     r"|\b0x48(01|12)_?0000" + _END + r"|\b(CACHED_BASE|PSRAM_CACHED)\s*\+\s*0x(1_?0000|12_?0000)" + _END,
     re.S,
 )
@@ -37,7 +37,7 @@ CONST_FILES = {
     "kcore/src/palloc.rs",  # defines DISPLAY_FB, DISPLAY_FB1, KERNEL_PSRAM and FB_PAGE
     "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM
     "kcore/src/palloc/tests.rs",  # allocator tests keep off it
-    "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB and DISPLAY_FB_CACHED
+    "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB(1) and DISPLAY_FB(1)_CACHED
     "platform/esp32p4/src/dma.rs",  # the map's host tests
     "platform/esp32p4/src/psram/map.rs",  # write-back host tests (a range value)
     "platform/esp32p4/src/dsi/tests.rs",  # scan-out host tests (a Source value)

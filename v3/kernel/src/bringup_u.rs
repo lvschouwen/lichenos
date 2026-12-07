@@ -206,12 +206,16 @@ const CORE_LOCAL: [Case; 9] = [
 /// the DSI bridge's own registers (DMA and FIFO config, 0x500A_0800 in the DSI host's 4K window, review-684 L4). Core 1
 /// runs the same table under its own U view (`bringup_core1::u_deny`).
 const FB: usize = hw::mem::DISPLAY_FB_CACHED;
-pub(crate) const DISPLAY: [Case; 11] = [
+/// The second framebuffer (#632), fenced like the first.
+const FB1: usize = hw::mem::DISPLAY_FB1_CACHED;
+pub(crate) const DISPLAY: [Case; 13] = [
     ("u.deny.fb-load", u_load, FB, 5),
     ("u.deny.fb-store", u_store, FB, 7),
     ("u.deny.jump-fb", bu_jump, FB, 1),
     ("u.deny.fb-nc-load", u_load, FB + 0x4000_0000, 5),
     ("u.deny.fb-end-load", u_load, FB + hw::mem::FB_BYTES - 4, 5),
+    ("u.deny.fb1-load", u_load, FB1, 5),
+    ("u.deny.fb1-store", u_store, FB1 + hw::mem::FB_BYTES - 4, 7),
     ("u.deny.gdma-load", u_load, 0x5008_1000, 5),
     ("u.deny.dsi-load", u_load, 0x500A_0000, 5),
     ("u.deny.dsibrg-reg-load", u_load, 0x500A_0800, 5),

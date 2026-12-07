@@ -63,6 +63,7 @@ fn at(src: &[video::Source; 2], a: hw::dma::FbAddr) -> At {
 }
 
 /// Run the probe. Nothing to do when the display is not up.
+#[inline(never)] // its symbol is check.sh's marker that the probe stays out of other images
 pub(super) fn run() {
     let Some(src) = display::with_pair(|fb| {
         let ok = paint_fb1(&mut fb[1]);

@@ -24,6 +24,13 @@ compile_error!("check-a and check-b are the two halves of the check image: enabl
 // built and the bench would vanish silently; next to another bench image the two hooks would mix (review-684-trunk L1).
 #[cfg(all(feature = "display-bench", any(feature = "check", feature = "health-bench", feature = "crash-test")))]
 compile_error!("display-bench is its own bench image: not with check, health-bench or crash-test");
+// The compositor bench (#632) owns both framebuffers in place of the status screen; another bench's display hooks
+// would draw into a buffer it may be flipping to.
+#[cfg(all(
+    feature = "compositor-bench",
+    any(feature = "check", feature = "gfx-bench", feature = "display-bench", feature = "health-bench")
+))]
+compile_error!("compositor-bench is its own bench image: not with check, gfx-bench, display-bench or health-bench");
 
 mod console;
 mod global;

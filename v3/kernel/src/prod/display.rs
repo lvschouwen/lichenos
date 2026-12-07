@@ -116,7 +116,7 @@ pub(super) fn with_pair<R>(f: impl FnOnce(&mut [ScanoutBuf; 2]) -> R) -> Option<
 
 /// The watch's underrun count (sample periods with an underrun latched), None with the display off. The graphics
 /// bench reads it instead of the latches, which the watch alone samples and clears.
-#[cfg(feature = "gfx-bench")]
+#[cfg(any(feature = "gfx-bench", feature = "compositor-bench"))]
 pub(super) fn underruns() -> Option<u32> {
     // SAFETY: core 0's thread context only; written by `up` and `poll` on the same core.
     unsafe { WATCH.get().as_ref().map(|(w, _)| w.underruns) }

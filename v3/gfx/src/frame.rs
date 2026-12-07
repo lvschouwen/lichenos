@@ -64,6 +64,56 @@ impl<'a> Frame<'a> {
         self.pix.len() * 2
     }
 
+    /// Fill the logical rectangle at `(x, y)`, `w x h`, clipped to the panel (#632 compositor).
+    pub(crate) fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, raw: u16) {
+        let (x1, y1) = (x.saturating_add(w).min(WIDTH), y.saturating_add(h).min(HEIGHT));
+        if x < x1 && y < y1 {
+            self.fill_logical(x, x1, y, y1, raw);
+        }
+    }
+
+    /// Copy the logical rectangle at `(x, y)`, `w x h` (clipped to the panel), from `src`, rows of `sstride` pixels,
+    /// whose pixel `(sx, sy)` lands at `(x, y)` (#632 compositor). Source rows past `src` are not copied. A logical
+    /// column is one run of a physical row, so the copy walks the source in bands of `BAND` rows: per logical column,
+    /// a short strided read of the band (cache lines the next column reuses) and one contiguous write.
+    #[allow(clippy::too_many_arguments)] // a rectangle, a picture and an origin: grouping them hides nothing
+    pub(crate) fn blit_rect(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u16], sstride: usize, sx: u32, sy: u32) {
+        const BAND: u32 = 32;
+        let (x1, y1) = (x.saturating_add(w).min(WIDTH), y.saturating_add(h).min(HEIGHT));
+        // Rows the source holds whole from (sx, sy): the rest is clipped.
+        let row_len = (x1.saturating_sub(x)) as usize;
+        let src_rows = match src.len().checked_sub(sx as usize + row_len) {
+            Some(room) if sstride > 0 => (room / sstride) as u32 + 1,
+            _ => 0,
+        };
+        let y1 = y1.min(y.saturating_add(src_rows.saturating_sub(sy)));
+        if x >= x1 || y >= y1 {
+            return;
+        }
+        let len = self.pix.len();
+        let mut band = y;
+        while band < y1 {
+            let end = (band + BAND).min(y1);
+            for lx in x..x1 {
+                let base = ((WIDTH - 1 - lx) as usize).saturating_mul(self.stride);
+                let (d0, d1) = (base + band as usize, (base + end as usize).min(len));
+                if d0 >= d1 {
+                    continue;
+                }
+                let col = (sx + lx - x) as usize;
+                for (i, d) in self.pix[d0..d1].iter_mut().enumerate() {
+                    *d = src[(sy + band - y + i as u32) as usize * sstride + col];
+                }
+            }
+            band = end;
+        }
+        let (r0, r1) = (WIDTH - x1, WIDTH - x);
+        let r1 = r1.min(len.div_ceil(self.stride) as u32);
+        if r0 < r1 {
+            self.mark_rows(r0, r1);
+        }
+    }
+
     /// Fill logical columns `[x0, x1)` of logical rows `[y0, y1)` (already inside the panel): physical rows
     /// `[WIDTH - x1, WIDTH - x0)`, physical columns `[y0, y1)`.
     fn fill_logical(&mut self, x0: u32, x1: u32, y0: u32, y1: u32, raw: u16) {
