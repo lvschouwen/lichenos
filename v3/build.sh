@@ -131,7 +131,8 @@ else
     gfx-bench) kernel gfx-bench esp32p4,gfx-bench kernel-gfx-bench
       kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64 kernel-gfx-bench-l2-64 ;;
     c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
+    compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench or c6-dev)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev or compositor-bench)" >&2; exit 2 ;;
   esac
 fi

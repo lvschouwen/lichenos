@@ -24,6 +24,8 @@ use crate::platform::{self, hw};
 
 mod boot;
 mod display;
+#[cfg(feature = "compositor-bench")]
+mod flipprobe;
 #[cfg(feature = "gfx-bench")]
 mod gfxbench;
 #[cfg(feature = "gfx-bench")]

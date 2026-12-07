@@ -285,6 +285,39 @@ pub fn start(hw: &mut impl Hw, src: Source) -> Result<VideoReport, VideoFail> {
     Ok(r)
 }
 
+/// Take the channel's BLOCK_TFR_DONE latch (#632): true when a frame block completed since the last take, and the
+/// latch cleared. The kernel's frame counter is its one caller after bring-up (the watch gets `done` from that counter,
+/// `watch::sample_with`), so no two readers race for one latch.
+pub fn take_frame(hw: &mut impl Hw) -> bool {
+    let done = hw.read(CH0_INT_ST0) & BLOCK_DONE != 0;
+    if done {
+        hw.write(CH0_INT_CLR0, BLOCK_DONE);
+    }
+    done
+}
+
+/// Point the running scan-out at `src` (#632 flip, mechanism (a) of psram-architecture §9: SAR rewritten while RELOAD
+/// mode runs). Where the write lands (the reload value only, or the live pointer too) is what the flip probe measures;
+/// either way the transfer length stays one frame, so the engine never reads past the new buffer's frame. Returns SAR
+/// read back right after the write.
+pub fn retarget(hw: &mut impl Hw, src: Source) -> crate::dma::FbAddr {
+    hw.write(CH0_SAR0, src.addr);
+    crate::dma::FbAddr::new(hw.read(CH0_SAR0))
+}
+
+/// SAR now, opaque: where the engine reads (it tracks the transfer while the channel runs, bench 2026-12-03).
+pub fn sar(hw: &mut impl Hw) -> crate::dma::FbAddr {
+    crate::dma::FbAddr::new(hw.read(CH0_SAR0))
+}
+
+impl Source {
+    /// `a`'s byte offset inside this source's frame (SAR read while the engine runs on it); None outside it.
+    pub fn offset_of(&self, a: crate::dma::FbAddr) -> Option<u32> {
+        let off = a.get().wrapping_sub(self.addr);
+        (off < self.items * 8).then_some(off)
+    }
+}
+
 /// The tier-2 reading over one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scan {

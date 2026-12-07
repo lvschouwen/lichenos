@@ -41,6 +41,8 @@ const _: () = assert!(
 // The framebuffer (#684): the platform map and kcore agree, it is in kernel PSRAM and outside both arenas.
 const _: () = assert!(m::PSRAM_DISPLAY_FB.0 == palloc::DISPLAY_FB.0 && m::PSRAM_DISPLAY_FB.1 == palloc::DISPLAY_FB.1);
 const _: () =
+    assert!(m::PSRAM_DISPLAY_FB1.0 == palloc::DISPLAY_FB1.0 && m::PSRAM_DISPLAY_FB1.1 == palloc::DISPLAY_FB1.1);
+const _: () =
     assert!(m::PSRAM_DISPLAY_FB.0.is_multiple_of(hw::psram::map::PAGE_BYTES) && m::FB_BYTES == palloc::FB_BYTES);
 const fn apart(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 + a.1 <= b.0 || b.0 + b.1 <= a.0

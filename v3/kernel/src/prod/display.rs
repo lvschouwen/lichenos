@@ -15,7 +15,7 @@ use hw::dsi::{video, watch, Event, Hw};
 use lichen_kcore::check::Verdict::{Fail, Info, Pass};
 
 /// The board behind `hw::dsi::Hw`: MMIO, the GPIO pads and the kernel's timebase (mtime, measured against SYSTIMER).
-struct Board;
+pub(super) struct Board;
 impl Hw for Board {
     fn read(&mut self, addr: usize) -> u32 {
         // SAFETY: `hw::dsi` reads only the registers of its `regs` module (PMU, eFuse read data, HP_SYS_CLKRST, the DSI
@@ -40,6 +40,15 @@ impl Hw for Board {
 
 /// The scan-out source, claimed once at boot; the renderer (stage 5) draws into it. Core 0 only.
 static FB: Global<Option<ScanoutBuf>> = Global::new(None);
+/// The second framebuffer (#632), claimed with FB0 and never scanned out by prod: only the compositor flips to it.
+#[cfg_attr(not(feature = "compositor-bench"), allow(dead_code))]
+static FB1: Global<Option<ScanoutBuf>> = Global::new(None);
+
+/// Frames completed since `up` (#632), counted from the BLOCK_TFR_DONE latch by `frames` alone, the latch's one
+/// owner after bring-up; the watch reads its `done` from here (`watch::sample_with`). Core 0 only.
+static FRAMES: Global<u32> = Global::new(0);
+/// `FRAMES` at the watch's last sample.
+static WATCH_FRAMES: Global<u32> = Global::new(0);
 
 /// The running display's watch and its next sample time (review-684 L9); None when the display is off. Core 0 only:
 /// `up` sets it at boot, `poll` from the serve loop.
@@ -72,6 +81,39 @@ pub(super) fn with_live<R>(f: impl FnOnce(&mut ScanoutBuf) -> R) -> Option<R> {
     }
 }
 
+/// Frames completed since `up` (#632): takes the BLOCK_TFR_DONE latch (`video::take_frame`) and counts it. A latch
+/// is one frame or more: a caller that polls slower than a frame (16 ms) undercounts, never overcounts, so a proof
+/// built on "the count moved" stays sound. Core 0's thread context only.
+pub(super) fn frames() -> u32 {
+    // SAFETY: core 0's thread context only (the serve loop and the boot-time benches after `up`), never from a trap.
+    let n = unsafe { FRAMES.get() };
+    // SAFETY: as `with_live`: the display is up (WATCH set), so the channel's registers are clocked.
+    if unsafe { WATCH.get().is_some() } && video::take_frame(&mut Board) {
+        *n = n.wrapping_add(1);
+    }
+    *n
+}
+
+/// Run `f` on both framebuffers while scan-out runs (#632: the flip probe and the compositor, which own the pair; the
+/// status screen is not in their image). The same rules as `with_live`: None before `up`, after a teardown, nested.
+#[cfg(feature = "compositor-bench")]
+pub(super) fn with_pair<R>(f: impl FnOnce(&mut [ScanoutBuf; 2]) -> R) -> Option<R> {
+    // SAFETY: as `with_live`; the pair is moved out of FB and FB1 for `f` and put back, so `f` holds the only `&mut`.
+    unsafe {
+        if *IN_LIVE.get() || WATCH.get().is_none() {
+            return None;
+        }
+        let pair = [FB.get().take()?, FB1.get().take()?];
+        let mut pair = pair;
+        *IN_LIVE.get() = true;
+        let r = f(&mut pair);
+        *IN_LIVE.get() = false;
+        let [a, b] = pair;
+        (*FB.get(), *FB1.get()) = (Some(a), Some(b));
+        Some(r)
+    }
+}
+
 /// The watch's underrun count (sample periods with an underrun latched), None with the display off. The graphics
 /// bench reads it instead of the latches, which the watch alone samples and clears.
 #[cfg(feature = "gfx-bench")]
@@ -89,8 +131,8 @@ pub(super) fn boot_fps_x100() -> Option<u32> {
 /// uncached alias, it shows the write-back reaches PSRAM.
 const FB_MARK: u32 = 0x4C49_4348;
 
-/// Claim the framebuffer (PSRAM must be up: with it down the window may be unmapped and a store would fault).
-fn claim() -> Option<ScanoutBuf> {
+/// Claim both framebuffers (PSRAM must be up: with it down the window may be unmapped and a store would fault).
+fn claim() -> Option<[ScanoutBuf; 2]> {
     if !crate::psram::is_up() {
         kcheck!("disp.fb", Fail, "PSRAM is not up: no framebuffer");
         return None;
@@ -146,7 +188,7 @@ fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
 
 /// Claim, draw and check the framebuffer; the scan-out source if all of it held.
 fn framebuffer() -> Option<video::Source> {
-    let mut fb = claim()?;
+    let [mut fb, fb1] = claim()?;
     if let Err(why) = paint(&mut fb) {
         kcheck!("disp.fb", Fail, "{why}");
         return None;
@@ -167,8 +209,11 @@ fn framebuffer() -> Option<video::Source> {
         return None;
     }
     let src = video::Source::from(&fb);
-    // SAFETY: core 0 at boot, the only access to FB so far.
-    unsafe { *FB.get() = Some(fb) };
+    // SAFETY: core 0 at boot, the only access to FB and FB1 so far.
+    unsafe {
+        *FB.get() = Some(fb);
+        *FB1.get() = Some(fb1);
+    }
     Some(src)
 }
 
@@ -217,6 +262,8 @@ pub fn up() {
 /// scan-out. A dead one is torn down (display off,
 /// then the full unwind with the panel held in reset) and the display stays off; an underrun is reported once.
 pub fn poll() {
+    // The frame count first: `frames` reads WATCH itself, so it runs before the `&mut` below exists.
+    let n = frames();
     // SAFETY: core 0 only (the serve loop, or the gfx-bench hammer after `up`), never from a trap; `up` set it before
     // either.
     let w = unsafe { WATCH.get() };
@@ -226,7 +273,9 @@ pub fn poll() {
         return;
     }
     *next = now + watch::PERIOD_US;
-    let s = watch::sample(&mut Board);
+    // SAFETY: core 0's thread context, as above.
+    let seen = unsafe { core::mem::replace(WATCH_FRAMES.get(), n) };
+    let s = watch::sample_with(&mut Board, n != seen);
     match watch.judge(s, || watch::still(&mut Board, &s)) {
         watch::Verdict::Ok | watch::Verdict::Underrun { first: false } => {}
         watch::Verdict::Underrun { first: true } => {

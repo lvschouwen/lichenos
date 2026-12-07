@@ -64,6 +64,10 @@ gfx-bench-l2-64 = ["gfx-bench"]
 # c6img partition read. Held to the load window (236,496 B since #740); check.sh keeps its symbols and texts out of every other
 # image. Prod gets no C6-write command (owner Q1).
 c6-dev = ["esp32p4", "boot-core/c6img"]
+# The #632 compositor bench (prod + this, `./build.sh esp32p4 compositor-bench`, never release): at boot the flip probe
+# (SAR rewrite in RELOAD mode, psram-architecture M-4), then the compositor with two in-kernel test clients on both
+# framebuffers in place of the status screen, as PERF lines and CHECK rows. Load-ram only.
+compositor-bench = ["esp32p4"]
 
 [dependencies]
 # The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates), and
