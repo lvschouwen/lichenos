@@ -12,10 +12,12 @@ use lichen_abi as abi;
 // core 0's console and blocks this process until core 0 answers; exit 5: WRITE was refused, EPERM, not forwarded;
 // exit 6: a WRITE came back with less than it wrote); PING makes PINGS one-byte WRITEs, each checked (exit 6 if
 // short), a newline, then exits 0 (the round-trip latency run). The IPC modes (#625): IPC_ECHO calls the echo service
-// on core 0, IPC_SERVE and IPC_CLIENT ping-pong between two apps through the router; WRITES counts the rounds.
+// on core 0, IPC_SERVE and IPC_CLIENT ping-pong between two apps through the router; WRITES counts the rounds. HEAP
+// (#750) runs on a heap block (`heap`).
 use abi::kobj::IpcDesc;
 use abi::rogue::{
-    CRASH, EXIT, EXIT_CODE, IPC_CLIENT, IPC_ECHO, IPC_REFUSED, IPC_ROUNDS, IPC_SERVE, PING, PINGS, SPIN, WRITE_LOOP,
+    CRASH, EXIT, EXIT_CODE, HEAP, HEAP_EXIT, HEAP_PAST, HEAP_SPIN, IPC_CLIENT, IPC_ECHO, IPC_REFUSED, IPC_ROUNDS,
+    IPC_SERVE, PING, PINGS, SPIN, WRITE_LOOP,
 };
 
 /// WRITEs that came back complete, the first word of the data region (`.data.first`, apps/app.ld.in): core 0 reads it
@@ -96,8 +98,49 @@ fn write_all(s: &str) -> Result<(), isize> {
     }
 }
 
+/// One byte written and read back.
+fn poke(at: usize, v: u8) -> bool {
+    // SAFETY: `at` lies inside memory SBRK gave this process (the caller's check), its own heap block.
+    unsafe {
+        core::ptr::write_volatile(at as *mut u8, v);
+        core::ptr::read_volatile(at as *const u8) == v
+    }
+}
+
+/// The HEAP mode (`abi::rogue::HEAP`): `grant` is the heap grant the kernel started it with.
+fn heap(grant: usize, then: usize) -> isize {
+    const PAGE: usize = 4096;
+    let data = core::ptr::addr_of!(WRITES) as usize;
+    let base = abi::sbrk(PAGE as isize);
+    if abi::is_err(base) || (data..data + 0x1_0000).contains(&(base as usize)) {
+        return 10;
+    }
+    let base = base as usize;
+    if abi::sbrk((grant - PAGE) as isize) != (base + PAGE) as isize {
+        return 11;
+    }
+    if !poke(base, 0xA5) || !poke(base + grant - 1, 0x5A) {
+        return 12;
+    }
+    if abi::sbrk(1) != abi::err::ENOMEM {
+        return 13;
+    }
+    match then {
+        HEAP_EXIT => 0,
+        HEAP_SPIN => loop {
+            core::hint::spin_loop();
+        },
+        HEAP_PAST => {
+            // SAFETY: the store past the block is the point: it must fault, and the kernel ends this process on it.
+            unsafe { core::ptr::write_volatile((base + grant.next_power_of_two()) as *mut u32, 0xBAD0_BAD0) };
+            100
+        }
+        _ => 14,
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn app_main(mode: usize, other: usize, _a2: usize, _a3: usize) -> isize {
+pub extern "C" fn app_main(mode: usize, other: usize, a2: usize, _a3: usize) -> isize {
     if abi::is_err(abi::handle_open(1)) {
         return 4;
     }
@@ -139,6 +182,7 @@ pub extern "C" fn app_main(mode: usize, other: usize, _a2: usize, _a3: usize) ->
         }
         IPC_SERVE => return serve(other),
         IPC_CLIENT => return calls(other),
+        HEAP => return heap(other, a2),
         _ => return -1,
     }
     // The store did not fault: isolation failed.

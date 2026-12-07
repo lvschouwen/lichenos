@@ -157,6 +157,14 @@ pub mod rogue {
     pub const IPC_CLIENT: usize = 7;
     pub const IPC_ROUNDS: u32 = 100;
     pub const IPC_REFUSED: isize = 8;
+    /// The heap block (#750; the kernel starts it with a heap grant of a1 bytes): SBRK a page, which must lie past the
+    /// data place; write its first byte and the grant's last, both read back; one byte more is ENOMEM. Then a2 says
+    /// what follows: `HEAP_EXIT` exits 0, `HEAP_SPIN` spins (the kill case), `HEAP_PAST` stores at the block's end
+    /// (the grant rounded up to a power of two), which must fault. Exit codes 10..=14 name the step that failed.
+    pub const HEAP: usize = 8;
+    pub const HEAP_EXIT: usize = 0;
+    pub const HEAP_SPIN: usize = 1;
+    pub const HEAP_PAST: usize = 2;
 }
 
 /// Longest WRITE the kernel accepts in one call.

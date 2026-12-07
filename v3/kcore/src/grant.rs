@@ -185,7 +185,8 @@ mod tests {
         assert_eq!((sys.caps, sys.limits.handles), (cap::ALL, 32));
         let sd = Grant::of(&m(cap::ALL, HANDLES_MAX), Origin::Sd);
         assert_eq!(sd.caps, cap::SD_CEILING);
-        assert_eq!(sd.limits, m(0, 32).limits().min(SD_LIMITS));
+        // the heap is a grant up to the kernel cap (#750, O5), the rest is cut to SD_LIMITS
+        assert_eq!(sd.limits, Limits { heap_max: 4 << 20, ..m(0, 32).limits().min(SD_LIMITS) });
         // spawn: never more than the parent, never a system image from SD, never without SPAWN
         let child = sd.spawn(&m(cap::ALL, HANDLES_MAX), Origin::Sd).unwrap();
         assert_eq!(child.caps & !sd.caps, 0);

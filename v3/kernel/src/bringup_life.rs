@@ -57,6 +57,8 @@ mod stage {
     use crate::{csr, trap};
     use lichen_abi::rogue;
     use lichen_kcore::check::Tally;
+    use lichen_kcore::grant::Grant;
+    use lichen_kcore::heap;
     use lichen_kcore::life::{quota, LifeError, Mem, Snap, QUOTA};
     use lichen_kcore::sched::{end_decode, End};
 
@@ -134,12 +136,12 @@ mod stage {
         }
         /// Start image `i` as process `i` and wait for core 1's reply.
         fn start(&mut self, i: usize, name: &'static str, args: [usize; 4]) -> bool {
-            self.start_img(i, name, IMAGES[i], args)
+            self.start_img(i, name, IMAGES[i], args, Grant::builtin())
         }
-        /// Start `img` as process `i` and wait for core 1's reply.
-        fn start_img(&mut self, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> bool {
+        /// Start `img` as process `i` under `grant` (a heap grant, #750) and wait for core 1's reply.
+        fn start_img(&mut self, i: usize, name: &'static str, img: &[u8], args: [usize; 4], grant: Grant) -> bool {
             self.started[i] = None;
-            reaper::start(self.l, i, name, img, args).is_ok()
+            reaper::start_with(self.l, i, name, img, args, grant).is_ok()
                 && self.wait(STEP_MS, |d| d.started[i].is_some())
                 && self.started[i] == Some(true)
         }
@@ -221,6 +223,7 @@ mod stage {
         record(t, "life.resident", Some(alive), format_args!("{WORKERS} PSRAM processes alive on core 1 after 50 ms"));
         rogue_rows(t, &mut d, m1);
         group_row(t, &mut d, m1);
+        heap_rows(t, &mut d, m1);
         #[cfg(feature = "perf")]
         fault_samples(t, &mut d, m1);
         begin("life.loop");
@@ -366,7 +369,7 @@ mod stage {
     fn group_row(t: &mut Tally, d: &mut Driver, m1: Mem) {
         begin("life.group");
         d.freed &= !(1 << ROGUE);
-        let started = d.start_img(ROGUE, "group8", GROUP8, [rogue::SPIN, 0, 0, 0]);
+        let started = d.start_img(ROGUE, "group8", GROUP8, [rogue::SPIN, 0, 0, 0], Grant::builtin());
         d.wait(5, |_| false);
         let alive = started && d.residents_alive();
         let held = reaper::mem();
@@ -392,6 +395,62 @@ mod stage {
                 m.blocks
             ),
         );
+    }
+
+    /// The rogue's heap grant (#750): above the default, so it gets a heap block, and not a power of two, so the block
+    /// (4 MB, first-fit at the band's start: the workers hold none) is larger than what SBRK gives.
+    const HEAP_GRANT: u32 = 3 << 20;
+
+    /// The rogue on a heap block, one life per end kind (#750): its SBRK past the data place works up to the grant and
+    /// no further (exit 0), it is killed holding the block, and a store at the block's end faults. While it spins the
+    /// counters hold its two place blocks and the heap block (the quota); after each reap they are the workers' alone
+    /// again, and the workers (resident) are alive throughout.
+    fn heap_rows(t: &mut Tally, d: &mut Driver, m1: Mem) {
+        let b = Grant::builtin();
+        let grant = Grant { limits: lichen_abi::manifest::Limits { heap_max: HEAP_GRANT, ..b.limits }, ..b };
+        let len = heap::block_len(HEAP_GRANT).ok().flatten().unwrap_or(0);
+        let end = heap::u_base(heap::BAND) + len;
+        let held = Mem { bytes: m1.bytes + QUOTA + len, blocks: m1.blocks + 3 };
+        let cases = [
+            ("life.heap", rogue::HEAP_EXIT),
+            ("life.heap_kill", rogue::HEAP_SPIN),
+            ("life.heap_fault", rogue::HEAP_PAST),
+        ];
+        for (id, then) in cases {
+            begin(id);
+            d.freed &= !(1 << ROGUE);
+            let started = d.start_img(ROGUE, "rogue", IMAGES[ROGUE], [rogue::HEAP, HEAP_GRANT as usize, then, 0], grant);
+            let during = reaper::mem();
+            if started && then == rogue::HEAP_SPIN {
+                d.wait(5, |_| false);
+                d.kill(ROGUE);
+            }
+            let ended = if started { d.end_and_reap(ROGUE) } else { None };
+            let want = match then {
+                rogue::HEAP_EXIT => ended == Some(End::Exit(0)),
+                rogue::HEAP_SPIN => ended == Some(End::Killed),
+                _ => matches!(ended, Some(End::Fault { cause: 7, tval, .. }) if tval == end),
+            };
+            let m = reaper::mem();
+            // only the spinning life surely still runs when the start's reply is in (the others may be reaped already)
+            let booked = then != rogue::HEAP_SPIN || during == held;
+            let ok = started && want && booked && m == m1 && d.residents_alive();
+            record(
+                t,
+                id,
+                Some(ok),
+                format_args!(
+                    "rogue heap grant {} KB (block {} KB, end {end:#x}): started {started}, end {ended:?}, reaped; \
+                     mem while it ran {} KB in {} blocks, after {} KB in {}",
+                    HEAP_GRANT / 1024,
+                    len / 1024,
+                    during.bytes / 1024,
+                    during.blocks,
+                    m.bytes / 1024,
+                    m.blocks
+                ),
+            );
+        }
     }
 
     /// Kill every worker, wait for their reaps, end the stage: the memory counters are back at the boot value and the book
