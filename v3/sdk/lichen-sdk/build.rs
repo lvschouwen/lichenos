@@ -1,0 +1,39 @@
+//! Writes the app linker script to OUT_DIR and puts OUT_DIR on the link search path, so an app links with
+//! `-C link-arg=-Tlichen-app.ld` (its .cargo/config.toml) and needs no build script of its own.
+//!
+//! Apps are linked at fixed addresses (their slot), so an app cannot choose its own: LICHEN_APP_TEXT, LICHEN_APP_DATA
+//! and LICHEN_APP_LEN (hex or decimal) override the defaults, which are the QEMU harness's first slot.
+use std::{env, fs, path::PathBuf};
+
+const DEFAULTS: [(&str, &str, u64); 3] = [
+    ("@TEXT@", "LICHEN_APP_TEXT", 0x8040_0000),
+    ("@DATA@", "LICHEN_APP_DATA", 0x8080_0000),
+    ("@LEN@", "LICHEN_APP_LEN", 0x1_0000),
+];
+
+fn number(var: &str, default: u64) -> u64 {
+    match env::var(var) {
+        Err(_) => default,
+        Ok(s) => {
+            let s = s.trim();
+            let parsed = match s.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => s.parse(),
+            };
+            parsed.unwrap_or_else(|_| panic!("{var}={s:?} is not a number"))
+        }
+    }
+}
+
+fn main() {
+    let mut ld = fs::read_to_string("link/app.ld.in").expect("link/app.ld.in");
+    ld = ld.replace("@ABI@", &lichen_abi::ABI_VERSION.to_string());
+    for (key, var, default) in DEFAULTS {
+        ld = ld.replace(key, &format!("{:#x}", number(var, default)));
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    fs::write(out.join("lichen-app.ld"), ld).unwrap();
+    println!("cargo:rerun-if-changed=link/app.ld.in");
+    println!("cargo:rustc-link-search=native={}", out.display());
+}

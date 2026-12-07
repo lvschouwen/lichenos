@@ -1,0 +1,23 @@
+/* Lichen v3 app image (#627): the layout of v3/apps/app.ld.in (a test keeps the two in step), with the ABI version
+   filled from lichen-abi and no slot windows (an out-of-tree app cannot know them; the loader checks the addresses).
+   Image = header + text + rodata + .data initialisers, all in TEXT (RX); .data/.bss/heap/stack live in DATA (RW).
+   The manifest blob is a non-alloc section: it stays in the ELF for lichen-pack and out of the loaded image, so the
+   header-end check still holds (where the blob travels is #634's decision). */
+ENTRY(_start)
+MEMORY {
+  TEXT (rx) : ORIGIN = @TEXT@, LENGTH = @LEN@
+  DATA (rw) : ORIGIN = @DATA@, LENGTH = @LEN@
+}
+SECTIONS {
+  .header : { LONG(0x5050414C) LONG(@ABI@) LONG(_start) LONG(_heap_start) LONG(_image_end) } > TEXT
+  .text : { KEEP(*(.text.start)) *(.text .text.*) . = ALIGN(4); } > TEXT
+  .rodata : ALIGN(4) { *(.rodata .rodata.*) *(.srodata .srodata.*) . = ALIGN(4); } > TEXT
+  .data : ALIGN(4) { _sdata = .; KEEP(*(.data.first)) *(.data .data.*) *(.sdata .sdata.*) . = ALIGN(4); _edata = .; } > DATA AT> TEXT
+  _sidata = LOADADDR(.data);
+  _image_end = LOADADDR(.data) + SIZEOF(.data);
+  .bss (NOLOAD) : ALIGN(4) { _sbss = .; *(.bss .bss.*) *(.sbss .sbss.*) *(COMMON) . = ALIGN(4); _ebss = .; } > DATA
+  _heap_start = ALIGN(_ebss, 16);
+  .lichen.manifest 0 (INFO) : { KEEP(*(.lichen.manifest)) }
+  /DISCARD/ : { *(.eh_frame*) *(.comment) *(.riscv.attributes) }
+}
+ASSERT(_image_end <= ORIGIN(TEXT) + LENGTH(TEXT), "app image larger than its text region")

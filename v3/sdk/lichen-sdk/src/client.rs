@@ -1,0 +1,211 @@
+//! The generic service client: connect, speak the right protocol version, one request and one decoded reply per call.
+//! The typed clients (`fs`, `gfx`, `input`, `system`) are thin layers over `Client::call`.
+use crate::abi::calls::{self, TIMEOUT_FOREVER};
+use crate::abi::msg::{self, Payload, MSG_MAX};
+use crate::abi::{svc, sys, version};
+use crate::handle::{Endpoint, Handle, Notify};
+use crate::os::{Error, Os, Received, Result, Sys};
+
+/// A connection to one service.
+#[derive(Debug)]
+pub struct Client<O: Os = Sys> {
+    ep: Endpoint<O>,
+    service: u16,
+    version: u8,
+    txn: u32,
+}
+
+/// The protocol version both sides speak: our newest the server also has, or ENOTSUP when the ranges do not meet.
+/// `server` is ABI_QUERY(SERVICE_VERSION)'s `min << 8 | cur`.
+pub fn negotiate(ours: (u8, u8), server: (u8, u8)) -> Result<u8> {
+    let v = ours.1.min(server.1);
+    if v < ours.0 || v < server.0 {
+        return Err(Error(crate::abi::err::ENOTSUP));
+    }
+    Ok(v)
+}
+
+impl<O: Os> Client<O> {
+    /// Connects to `service` (`svc::id`). With `events` = (notification, bit) the service signals that bit when it has
+    /// something to pull (signal then pull); None: calls only. The manifest must name the service, else EPERM.
+    pub fn connect(os: O, service: u16, events: Option<(&Notify<O>, u32)>) -> Result<Self> {
+        let ours = svc::versions(service).ok_or(Error::INVAL)?;
+        let (notify, bit) = events.map_or((0, 0), |(n, b)| (n.handle().raw(), b));
+        calls::svc_connect_args(notify, bit).map_err(Error)?;
+        // a kernel without ABI_QUERY (or the SERVICE_VERSION selector) cannot tell: speak our newest
+        let version = match os.abi_query(version::query::SERVICE_VERSION, service as usize) {
+            Ok(v) => negotiate(ours, ((v >> 8) as u8, v as u8))?,
+            Err(_) => ours.1,
+        };
+        let h = os.int(sys::SVC_CONNECT, [service as usize, notify as usize, bit as usize, 0])?;
+        let ep = Endpoint(Handle::adopt(os, h as u32, crate::abi::rights::CONNECT));
+        Ok(Client { ep, service, version, txn: 0 })
+    }
+    pub fn service(&self) -> u16 {
+        self.service
+    }
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+    pub fn endpoint(&self) -> &Endpoint<O> {
+        &self.ep
+    }
+    fn next_txn(&mut self) -> u32 {
+        self.txn = self.txn.wrapping_add(1).max(1);
+        self.txn
+    }
+
+    /// Sends `req`, waits for the reply and decodes it into `buf`'s borrow. An error reply is `Err`; a reply that is
+    /// not for this request (wrong transaction or op) or does not decode is EPROTO.
+    pub fn call<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
+        &mut self,
+        req: &Rq,
+        buf: &'b mut [u8; MSG_MAX],
+    ) -> Result<(Rp, Received)> {
+        let txn = self.next_txn();
+        let mut out = [0u8; MSG_MAX];
+        let n = msg::encode_at(req, self.version, txn, &mut out)?;
+        let r = self.ep.call(&out[..n], &mut buf[..], TIMEOUT_FOREVER)?;
+        let buf: &'b [u8; MSG_MAX] = buf;
+        match Self::decode_reply::<Rp>(buf, &r, txn, req.op()) {
+            Ok(p) => Ok((p, r)),
+            Err(e) => {
+                // a reply we refuse must not strand the handle that came with it (32 per app)
+                self.close_received(&r);
+                Err(e)
+            }
+        }
+    }
+
+    fn decode_reply<'b, Rp: Payload<'b>>(buf: &'b [u8; MSG_MAX], r: &Received, txn: u32, op: u16) -> Result<Rp> {
+        let body = buf.get(..r.len).ok_or(Error::PROTO)?;
+        let (h, rep) = msg::decode::<Rp>(body)?;
+        if h.txn != txn || h.op != op {
+            return Err(Error::PROTO);
+        }
+        rep.map_err(|code| Error(code as isize))
+    }
+
+    fn close_received(&self, r: &Received) {
+        if r.handle != 0 {
+            drop(Handle::adopt(self.ep.handle().os(), r.handle, 0));
+        }
+    }
+
+    /// `call` for a service whose replies carry no handle (every one but gfx's SURFACE_CREATE): a handle that comes
+    /// anyway is closed, so a misbehaving server cannot fill the app's table.
+    pub fn call_plain<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
+        &mut self,
+        req: &Rq,
+        buf: &'b mut [u8; MSG_MAX],
+    ) -> Result<Rp> {
+        let (p, r) = self.call(req, buf)?;
+        self.close_received(&r);
+        Ok(p)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use crate::abi::msg::{self, Header, Kind, Payload, MSG_MAX};
+    use crate::mock::Answer;
+
+    /// A server's reply to the request with header `h`, in the version the request spoke.
+    pub fn reply<'a, P: Payload<'a>>(h: &Header, p: &P, handle: Option<u32>) -> Answer {
+        let mut out = [0u8; MSG_MAX];
+        let n = msg::encode_at(p, h.version, h.txn, &mut out).expect("encodes");
+        Answer { bytes: out[..n].to_vec(), handle }
+    }
+    /// An error reply (status `code`, empty payload).
+    pub fn error(h: &Header, code: isize) -> Answer {
+        let mut out = [0u8; MSG_MAX];
+        let n = msg::encode_error(&Header { kind: Kind::Request, ..*h }, code, &mut out).unwrap();
+        Answer { bytes: out[..n].to_vec(), handle: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::svc::{id, input};
+    use crate::client::testutil::{error, reply};
+    use crate::mock::MockOs;
+
+    #[test]
+    fn versions_must_meet() {
+        assert_eq!(negotiate((1, 1), (1, 1)), Ok(1));
+        assert_eq!(negotiate((1, 3), (1, 2)), Ok(2)); // the older server wins
+        assert_eq!(negotiate((2, 3), (1, 1)), Err(Error(crate::abi::err::ENOTSUP)));
+        assert_eq!(negotiate((1, 1), (2, 3)), Err(Error(crate::abi::err::ENOTSUP)));
+    }
+
+    #[test]
+    fn a_call_round_trips_and_errors_surface() {
+        let os = MockOs::new();
+        let mut n = 0;
+        os.serve(id::INPUT, move |_, bytes| {
+            let (h, req) = msg::decode::<input::Request>(bytes).unwrap();
+            n += 1;
+            match req.unwrap() {
+                input::Request::Focus => reply(&h, &input::Reply::Focus { granted: true }, None),
+                input::Request::NextEvent if n == 2 => error(&h, crate::abi::err::EPERM),
+                // a wrong op in the reply is a protocol error
+                _ => reply(&h, &input::Reply::Unfocused, None),
+            }
+        });
+        let mut c = Client::connect(&os, id::INPUT, None).unwrap();
+        let mut buf = [0u8; MSG_MAX];
+        let (rep, _) = c.call::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap();
+        assert_eq!(rep, input::Reply::Focus { granted: true });
+        let e = c.call::<_, input::Reply>(&input::Request::NextEvent, &mut buf).unwrap_err();
+        assert_eq!(e, Error::PERM);
+        let e = c.call::<_, input::Reply>(&input::Request::NextEvent, &mut buf).unwrap_err();
+        assert_eq!(e, Error::PROTO);
+    }
+
+    #[test]
+    fn a_handle_that_comes_with_a_refused_or_unwanted_reply_is_closed() {
+        let os = MockOs::new();
+        let mut n = 0;
+        os.serve(id::INPUT, move |os, bytes| {
+            let (h, _) = msg::decode::<input::Request>(bytes).unwrap();
+            n += 1;
+            let shm = Some(os.new_shm(8));
+            match n {
+                1 => reply(&h, &input::Reply::Unfocused, shm), // right op? no: a Focus request is answered below
+                2 => crate::mock::Answer { handle: shm, ..error(&h, crate::abi::err::EPERM) },
+                _ => reply(&h, &input::Reply::Focus { granted: true }, shm),
+            }
+        });
+        let mut c = Client::connect(&os, id::INPUT, None).unwrap();
+        let mut buf = [0u8; MSG_MAX];
+        let base = os.open_count();
+        // 1: the op of the reply is not the request's: protocol error, and the handle is closed
+        assert!(c.call_plain::<_, input::Reply>(&input::Request::Focus, &mut buf).is_err());
+        assert_eq!(os.open_count(), base);
+        // 2: an error reply that carries a handle
+        assert!(c.call_plain::<_, input::Reply>(&input::Request::Focus, &mut buf).is_err());
+        assert_eq!(os.open_count(), base);
+        // 3: a good reply with a handle nobody asked for
+        assert!(c.call_plain::<_, input::Reply>(&input::Request::Focus, &mut buf).is_ok());
+        assert_eq!(os.open_count(), base);
+    }
+
+    #[test]
+    fn connect_rules() {
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, _| std::vec::Vec::new().into());
+        let hub = crate::events::Hub::new(&os).unwrap();
+        // a bit beyond the 24 is refused before the kernel is asked
+        assert_eq!(Client::connect(&os, id::INPUT, Some((hub.notify(), 24))).unwrap_err(), Error::INVAL);
+        let _a = Client::connect(&os, id::INPUT, Some((hub.notify(), 0))).unwrap();
+        // one bit names one connection
+        assert_eq!(
+            Client::connect(&os, id::INPUT, Some((hub.notify(), 0))).unwrap_err(),
+            Error(crate::abi::err::EBUSY)
+        );
+        assert_eq!(Client::connect(&os, 99, None).unwrap_err(), Error::INVAL);
+        // no server for the service: ENOENT from the kernel
+        assert_eq!(Client::connect(&os, id::FS, None).unwrap_err(), Error::NOENT);
+    }
+}

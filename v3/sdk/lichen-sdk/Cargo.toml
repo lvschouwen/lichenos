@@ -1,0 +1,21 @@
+[package]
+name = "lichen-sdk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "no_std runtime, safe syscall wrappers and service clients for Lichen v3 apps"
+
+[features]
+default = ["heap"]
+# The app heap: SBRK-backed, a `#[global_allocator]` on the target. Off for an app that never allocates.
+heap = ["dep:linked_list_allocator"]
+# The host mock kernel (`lichen_sdk::mock`), for an app's own host tests. Needs std.
+mock = []
+
+[dependencies]
+lichen-abi = { path = "../../abi" }
+# Apache-2.0 OR MIT. default-features = false: no spin lock (an app has one thread), so no lock crate comes along.
+linked_list_allocator = { version = "0.10", default-features = false, optional = true }
+
+[build-dependencies]
+lichen-abi = { path = "../../abi" }

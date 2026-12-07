@@ -1,0 +1,266 @@
+//! The file system service (fs, service 3). A file is a `FileId` the server hands out; the server drops a client's open
+//! files when its process ends (PEER_CLOSED), so a leaked id costs nothing past the app's life, but `close` is still the
+//! polite way. Data moves at most `IO_MAX` bytes per call; `read_to_end` and `write_all` loop.
+use crate::abi::msg::MSG_MAX;
+use crate::abi::svc::fs::{self, Reply, Request};
+use crate::abi::svc::id;
+use crate::client::Client;
+use crate::os::{Error, Os, Result, Sys};
+
+pub use crate::abi::svc::fs::{open, Card, FileKind, FsStat, Stat, Whence, IO_MAX, NAME_MAX, PATH_MAX};
+
+/// An open file or directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId(pub u32);
+
+/// A directory entry, owned (the reply buffer is gone by the time the caller looks).
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    name: [u8; NAME_MAX],
+    len: u8,
+    pub kind: FileKind,
+    pub size: u64,
+    /// The name was longer than `NAME_MAX` and is cut.
+    pub truncated: bool,
+}
+
+impl Entry {
+    pub fn name(&self) -> &str {
+        // the server sends UTF-8 (the decoder checked it) and `from_reply` copies it whole
+        core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("")
+    }
+}
+
+macro_rules! expect {
+    ($rep:expr, $pat:pat => $v:expr) => {
+        match $rep {
+            $pat => Ok($v),
+            _ => Err(Error::PROTO),
+        }
+    };
+}
+
+#[derive(Debug)]
+pub struct Fs<O: Os = Sys> {
+    c: Client<O>,
+}
+
+impl<O: Os> Fs<O> {
+    pub fn connect(os: O) -> Result<Self> {
+        Ok(Fs { c: Client::connect(os, id::FS, None)? })
+    }
+    fn call<'b>(&mut self, req: &Request<'_>, buf: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
+        self.c.call_plain::<_, Reply>(req, buf)
+    }
+    /// Opens `path` with `open::*` flags (`open::DIR` for a directory to list).
+    pub fn open(&mut self, path: &str, flags: u32) -> Result<FileId> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Open { path, flags }, &mut b)?, Reply::Opened { file } => FileId(file))
+    }
+    pub fn close(&mut self, f: FileId) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Close { file: f.0 }, &mut b)?, Reply::Closed => ())
+    }
+    /// One read of at most `IO_MAX` bytes; 0 at end of file.
+    pub fn read(&mut self, f: FileId, out: &mut [u8]) -> Result<usize> {
+        let mut b = [0; MSG_MAX];
+        let len = out.len().min(IO_MAX) as u16;
+        let rep = self.call(&Request::Read { file: f.0, len }, &mut b)?;
+        let Reply::Data { data } = rep else { return Err(Error::PROTO) };
+        if data.len() > out.len() {
+            return Err(Error::PROTO);
+        }
+        out[..data.len()].copy_from_slice(data);
+        Ok(data.len())
+    }
+    /// Reads until `out` is full or the file ends; returns the bytes read.
+    pub fn read_to_end(&mut self, f: FileId, out: &mut [u8]) -> Result<usize> {
+        let mut done = 0;
+        while done < out.len() {
+            match self.read(f, &mut out[done..])? {
+                0 => break,
+                n => done += n,
+            }
+        }
+        Ok(done)
+    }
+    /// One write of at most `IO_MAX` bytes; returns how many the server took.
+    pub fn write(&mut self, f: FileId, data: &[u8]) -> Result<usize> {
+        let mut b = [0; MSG_MAX];
+        let data = &data[..data.len().min(IO_MAX)];
+        expect!(self.call(&Request::Write { file: f.0, data }, &mut b)?, Reply::Written { len } => len as usize)
+    }
+    pub fn write_all(&mut self, f: FileId, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            match self.write(f, data)? {
+                0 => return Err(Error(crate::abi::err::EIO)),
+                n => data = &data[n..],
+            }
+        }
+        Ok(())
+    }
+    pub fn seek(&mut self, f: FileId, whence: Whence, offset: i64) -> Result<u64> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Seek { file: f.0, whence, offset }, &mut b)?, Reply::Sought { pos } => pos)
+    }
+    pub fn stat(&mut self, path: &str) -> Result<Stat> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Stat { path }, &mut b)?, Reply::Stat(s) => s)
+    }
+    /// The next entry of directory `d` (opened with `open::DIR`); None when there are no more.
+    pub fn read_dir(&mut self, d: FileId) -> Result<Option<Entry>> {
+        let mut b = [0; MSG_MAX];
+        let Reply::Entry(e) = self.call(&Request::ReadDir { dir: d.0 }, &mut b)? else { return Err(Error::PROTO) };
+        Ok(e.map(|e| {
+            let mut name = [0; NAME_MAX];
+            let n = e.name.len().min(NAME_MAX);
+            name[..n].copy_from_slice(&e.name.as_bytes()[..n]);
+            Entry { name, len: n as u8, kind: e.kind, size: e.size, truncated: e.truncated }
+        }))
+    }
+    pub fn mkdir(&mut self, path: &str) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::MkDir { path }, &mut b)?, Reply::Made => ())
+    }
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Rename { from, to }, &mut b)?, Reply::Renamed => ())
+    }
+    pub fn remove(&mut self, path: &str) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Remove { path }, &mut b)?, Reply::Removed => ())
+    }
+    pub fn statfs(&mut self, path: &str) -> Result<FsStat> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::StatFs { path }, &mut b)?, Reply::StatFs(s) => s)
+    }
+    pub fn card(&mut self) -> Result<Card> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Card, &mut b)?, Reply::Card(c) => c)
+    }
+    /// Reads a whole small file into `out`; returns its length. Fails with E2BIG when it does not fit.
+    pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize> {
+        let f = self.open(path, open::READ)?;
+        let r = self.read_to_end(f, out).and_then(|n| {
+            // one more byte tells a file that fills `out` exactly from one that is longer
+            let mut probe = [0u8; 1];
+            if n == out.len() && self.read(f, &mut probe)? != 0 {
+                return Err(Error::TOO_BIG);
+            }
+            Ok(n)
+        });
+        let _ = self.close(f);
+        r
+    }
+    /// Creates or truncates `path` and writes `data`.
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let f = self.open(path, open::WRITE | open::CREATE | open::TRUNC)?;
+        let r = self.write_all(f, data);
+        let c = self.close(f);
+        r.and(c)
+    }
+}
+
+/// `fit_name` for callers that build entries themselves.
+pub use fs::fit_name;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::msg;
+    use crate::abi::svc::fs::DirEntry;
+    use crate::client::testutil::{error, reply};
+    use crate::mock::MockOs;
+    use core::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::string::{String, ToString};
+    use std::vec::Vec;
+
+    /// An in-memory file server: files by path, open handles with a position.
+    fn server(os: &MockOs, files: Rc<RefCell<BTreeMap<String, Vec<u8>>>>) {
+        let mut open_files: Vec<(String, usize)> = Vec::new();
+        os.serve(id::FS, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let mut fs = files.borrow_mut();
+            match req.unwrap() {
+                Request::Open { flags, .. } if flags & open::DIR != 0 => {
+                    open_files.push((String::new(), 0));
+                    reply(&h, &Reply::Opened { file: open_files.len() as u32 }, None)
+                }
+                Request::Open { path, flags } => {
+                    if !fs.contains_key(path) {
+                        if flags & open::CREATE == 0 {
+                            return error(&h, crate::abi::err::ENOENT);
+                        }
+                        fs.insert(path.to_string(), Vec::new());
+                    }
+                    if flags & open::TRUNC != 0 {
+                        fs.get_mut(path).unwrap().clear();
+                    }
+                    open_files.push((path.to_string(), 0));
+                    reply(&h, &Reply::Opened { file: open_files.len() as u32 }, None)
+                }
+                Request::Read { file, len } => {
+                    let (p, pos) = &mut open_files[file as usize - 1];
+                    let data = &fs[p.as_str()];
+                    let end = (*pos + len as usize).min(data.len());
+                    let chunk = &data[*pos..end];
+                    *pos = end;
+                    reply(&h, &Reply::Data { data: chunk }, None)
+                }
+                Request::Write { file, data } => {
+                    let (p, _) = &open_files[file as usize - 1];
+                    fs.get_mut(p.as_str()).unwrap().extend_from_slice(data);
+                    reply(&h, &Reply::Written { len: data.len() as u16 }, None)
+                }
+                Request::Close { .. } => reply(&h, &Reply::Closed, None),
+                Request::ReadDir { dir } => {
+                    let (_, pos) = &mut open_files[dir as usize - 1];
+                    let e = fs.iter().nth(*pos).map(|(n, d)| DirEntry {
+                        name: n.as_str(),
+                        kind: FileKind::File,
+                        size: d.len() as u64,
+                        truncated: false,
+                    });
+                    *pos += 1;
+                    reply(&h, &Reply::Entry(e), None)
+                }
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+    }
+
+    #[test]
+    fn write_then_read_a_file_across_chunks() {
+        let os = MockOs::new();
+        let files = Rc::new(RefCell::new(BTreeMap::new()));
+        server(&os, files.clone());
+        let mut fs = Fs::connect(&os).unwrap();
+        let data: Vec<u8> = (0..600u32).map(|i| i as u8).collect(); // three chunks of IO_MAX
+        fs.write_file("/sd/a.bin", &data).unwrap();
+        assert_eq!(files.borrow()["/sd/a.bin"], data);
+        let mut out = [0u8; 1024];
+        let n = fs.read_file("/sd/a.bin", &mut out).unwrap();
+        assert_eq!(&out[..n], &data[..]);
+        // too small a buffer is E2BIG, not a silent cut
+        let mut small = [0u8; 100];
+        assert_eq!(fs.read_file("/sd/a.bin", &mut small), Err(Error::TOO_BIG));
+        let mut exact = [0u8; 600];
+        assert_eq!(fs.read_file("/sd/a.bin", &mut exact), Ok(600));
+        assert_eq!(fs.open("/sd/none", open::READ), Err(Error::NOENT));
+    }
+
+    #[test]
+    fn directory_entries_are_owned_and_end_with_none() {
+        let os = MockOs::new();
+        let files = Rc::new(RefCell::new(BTreeMap::new()));
+        files.borrow_mut().insert("a.txt".to_string(), std::vec![1, 2, 3]);
+        server(&os, files);
+        let mut fs = Fs::connect(&os).unwrap();
+        let d = fs.open("/", open::DIR).unwrap();
+        let e = fs.read_dir(d).unwrap().unwrap();
+        assert_eq!((e.name(), e.size, e.kind), ("a.txt", 3, FileKind::File));
+        assert!(fs.read_dir(d).unwrap().is_none());
+    }
+}

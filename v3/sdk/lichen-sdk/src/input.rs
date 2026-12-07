@@ -1,0 +1,144 @@
+//! The input service (input, service 5): focus, and keys by signal then pull. The service signals the connection's
+//! notification bit when events wait; the app then calls NEXT_EVENT until it answers none, because one signal stands
+//! for any number of queued events and the bit is not signalled again for events already queued.
+use crate::abi::msg::MSG_MAX;
+use crate::abi::svc::id;
+use crate::abi::svc::input::{Reply, Request};
+use crate::client::Client;
+use crate::events::{fired, Hub};
+use crate::os::{Error, Os, Result, Sys};
+
+pub use crate::abi::svc::input::{mods, Event, Key, KeyAction};
+
+#[derive(Debug)]
+pub struct Input<O: Os = Sys> {
+    c: Client<O>,
+    bit: u32,
+}
+
+/// The most events one `drain` takes: a server that never says "none" cannot keep the app in the loop for ever.
+pub const DRAIN_MAX: usize = 1024;
+
+impl<O: Os> Input<O> {
+    /// Connects and binds a fresh bit of the hub's notification to the connection.
+    pub fn connect(os: O, hub: &mut Hub<O>) -> Result<Self> {
+        let bit = hub.alloc_bit()?;
+        match Client::connect(os, id::INPUT, Some((hub.notify(), bit))) {
+            Ok(c) => Ok(Input { c, bit }),
+            Err(e) => {
+                hub.free_bit(bit);
+                Err(e)
+            }
+        }
+    }
+    /// The hub bit that means "input has events".
+    pub fn bit(&self) -> u32 {
+        self.bit
+    }
+    /// Whether `bits` from `Hub::wait` say there is input to pull.
+    pub fn ready(&self, bits: u32) -> bool {
+        fired(bits, self.bit)
+    }
+    fn call(&mut self, req: &Request) -> Result<Reply> {
+        let mut b = [0; MSG_MAX];
+        self.c.call_plain::<_, Reply>(req, &mut b)
+    }
+    /// Asks for keyboard focus; true when granted now (else FOCUS_GAINED is queued when it is).
+    pub fn focus(&mut self) -> Result<bool> {
+        match self.call(&Request::Focus)? {
+            Reply::Focus { granted } => Ok(granted),
+            _ => Err(Error::PROTO),
+        }
+    }
+    pub fn unfocus(&mut self) -> Result<()> {
+        match self.call(&Request::Unfocus)? {
+            Reply::Unfocused => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// The next queued event, None when the queue is empty.
+    pub fn next_event(&mut self) -> Result<Option<Event>> {
+        match self.call(&Request::NextEvent)? {
+            Reply::Next(e) => Ok(e),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// Pulls until none is left (at most `DRAIN_MAX`), calling `f` on each; returns how many.
+    pub fn drain(&mut self, mut f: impl FnMut(Event)) -> Result<usize> {
+        let mut n = 0;
+        while n < DRAIN_MAX {
+            match self.next_event()? {
+                Some(e) => f(e),
+                None => break,
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::msg;
+    use crate::client::testutil::reply;
+    use crate::mock::MockOs;
+    use core::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::vec::Vec;
+
+    fn key(code: u16) -> Event {
+        Event::Key(Key { code, mods: 0, action: KeyAction::Down, text: 0, time_us: 5 })
+    }
+
+    #[test]
+    fn one_signal_with_several_queued_events_drains_them_all() {
+        let os = MockOs::new();
+        let q: Rc<RefCell<VecDeque<Event>>> = Rc::default();
+        let q2 = q.clone();
+        os.serve(id::INPUT, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::NextEvent => reply(&h, &Reply::Next(q2.borrow_mut().pop_front()), None),
+                Request::Focus => reply(&h, &Reply::Focus { granted: true }, None),
+                Request::Unfocus => reply(&h, &Reply::Unfocused, None),
+            }
+        });
+        let mut hub = Hub::new(&os).unwrap();
+        let mut input = Input::connect(&os, &mut hub).unwrap();
+        assert!(input.focus().unwrap());
+        q.borrow_mut().extend([key(4), key(5), Event::FocusLost, key(6)]);
+        os.signal_service(id::INPUT); // ONE signal for four events
+        let bits = hub.wait(0).unwrap();
+        assert!(input.ready(bits));
+        let mut got = Vec::new();
+        assert_eq!(input.drain(|e| got.push(e)), Ok(4));
+        assert_eq!(got, [key(4), key(5), Event::FocusLost, key(6)]);
+        assert_eq!(hub.wait(0), Ok(0), "the signal was taken once");
+        assert_eq!(input.drain(|_| panic!("none left")), Ok(0));
+    }
+
+    #[test]
+    fn a_server_that_never_ends_cannot_trap_the_app() {
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, bytes| {
+            let (h, _) = msg::decode::<Request>(bytes).unwrap();
+            reply(&h, &Reply::Next(Some(Event::FocusGained)), None)
+        });
+        let mut hub = Hub::new(&os).unwrap();
+        let mut input = Input::connect(&os, &mut hub).unwrap();
+        assert_eq!(input.drain(|_| {}), Ok(DRAIN_MAX));
+    }
+
+    #[test]
+    fn two_connections_get_two_bits() {
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, _| Vec::new().into());
+        os.serve(id::GFX, |_, _| Vec::new().into());
+        let mut hub = Hub::new(&os).unwrap();
+        let a = Input::connect(&os, &mut hub).unwrap();
+        let b = hub.alloc_bit().unwrap();
+        assert_ne!(a.bit(), b);
+    }
+}

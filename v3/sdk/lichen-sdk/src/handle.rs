@@ -1,0 +1,366 @@
+//! Owned, typed capability handles. A handle closes when dropped; moving one to another process (`Endpoint::send_handle`)
+//! gives up ownership only when the kernel accepted the move, so the app never closes a handle that now belongs to
+//! someone else, and never leaks one whose move failed.
+use crate::abi::calls::{self, prot};
+use crate::abi::rights::{self, Kind};
+use crate::abi::sys;
+use crate::os::{ret, Error, Io, Move, Os, Received, Result, Sys};
+
+/// Any handle: the number, what the kernel granted, and the right to close it.
+#[derive(Debug)]
+pub struct Handle<O: Os = Sys> {
+    os: O,
+    h: u32,
+    rights: u32,
+}
+
+impl<O: Os> Handle<O> {
+    /// Takes ownership of handle number `h`, which the kernel said holds `rights`.
+    pub fn adopt(os: O, h: u32, rights: u32) -> Self {
+        Handle { os, h, rights }
+    }
+    /// The handle that came with a received message, if any; its rights are read back from the kernel.
+    pub fn from_received(os: O, r: &Received) -> Result<Option<Self>> {
+        if r.handle == 0 {
+            return Ok(None);
+        }
+        let mut h = Handle::adopt(os, r.handle, 0);
+        h.rights = h.info()?.1; // an error drops `h`, which closes it: a handle that came is never leaked
+        Ok(Some(h))
+    }
+    pub fn raw(&self) -> u32 {
+        self.h
+    }
+    /// The rights it held when the SDK got it (a handle's rights never grow).
+    pub fn rights(&self) -> u32 {
+        self.rights
+    }
+    pub fn os(&self) -> O {
+        self.os
+    }
+    /// Gives the number up without closing it (the caller now owns it).
+    pub fn into_raw(self) -> u32 {
+        let h = self.h;
+        core::mem::forget(self);
+        h
+    }
+    pub fn info(&self) -> Result<(Kind, u32)> {
+        self.os.handle_info(self.h)
+    }
+    /// A copy holding `rights`, a subset of this one's (`rights::derive`); needs DUP. Checked here first so the
+    /// refusal is an error and not a kernel round trip.
+    pub fn dup(&self, rights: u32) -> Result<Self> {
+        let want = rights::derive(self.rights, rights, rights::DUP).map_err(Error)?;
+        let h = self.os.handle_dup(self.h, want)?;
+        Ok(Handle::adopt(self.os, h, want))
+    }
+}
+
+impl<O: Os> Drop for Handle<O> {
+    fn drop(&mut self) {
+        let _ = self.os.handle_close(self.h);
+    }
+}
+
+fn create<O: Os>(os: O, nr: usize, a: [usize; 4], kind: Kind) -> Result<Handle<O>> {
+    let h = os.int(nr, a)?;
+    Ok(Handle::adopt(os, h as u32, kind.create()))
+}
+
+/// A notification word: signalled by other holders and by timers and services, waited on with `wait`.
+#[derive(Debug)]
+pub struct Notify<O: Os = Sys>(pub Handle<O>);
+
+impl<O: Os> Notify<O> {
+    pub fn new(os: O) -> Result<Self> {
+        create(os, sys::NOTIFY_CREATE, [0; 4], Kind::Notify).map(Notify)
+    }
+    pub fn signal(&self, bits: u32) -> Result<()> {
+        self.0.os.int(sys::NOTIFY_SIGNAL, [self.0.h as usize, bits as usize, 0, 0]).map(drop)
+    }
+    /// Blocks up to `timeout_us` (`calls::TIMEOUT_POLL` polls, `TIMEOUT_FOREVER` waits) and takes the signalled bits;
+    /// 0 when the time ran out first. (The ABI does not say whether an expired wait answers 0 or ETIMEDOUT; both
+    /// read as "no bits" here.)
+    pub fn wait(&self, timeout_us: u32) -> Result<u32> {
+        match self.0.os.int(sys::EVENT_WAIT, [self.0.h as usize, timeout_us as usize, 0, 0]) {
+            Ok(bits) => Ok(bits as u32 & calls::NOTIFY_BITS),
+            Err(Error::TIMEDOUT) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn poll(&self) -> Result<u32> {
+        self.wait(calls::TIMEOUT_POLL)
+    }
+    pub fn handle(&self) -> &Handle<O> {
+        &self.0
+    }
+}
+
+/// A timer that signals `bits` of a notification at its deadline.
+#[derive(Debug)]
+pub struct Timer<O: Os = Sys>(Handle<O>);
+
+impl<O: Os> Timer<O> {
+    /// Needs SIGNAL on `notify` (the table says why: the timer signals for its creator).
+    pub fn new(notify: &Notify<O>, bits: u32) -> Result<Self> {
+        let os = notify.0.os;
+        create(os, sys::TIMER_CREATE, [notify.0.h as usize, bits as usize, 0, 0], Kind::Timer).map(Timer)
+    }
+    /// Arms the timer for `deadline_us` of `time_mono`, then every `period_us` (0: once). The contract does not say
+    /// whether the deadline is absolute; the SDK treats it as absolute TIME_MONO microseconds.
+    pub fn set(&self, deadline_us: u64, period_us: u32) -> Result<()> {
+        let a = [self.0.h as usize, deadline_us as u32 as usize, (deadline_us >> 32) as usize, period_us as usize];
+        self.0.os.int(sys::TIMER_SET, a).map(drop)
+    }
+    pub fn cancel(&self) -> Result<()> {
+        self.0.os.int(sys::TIMER_CANCEL, [self.0.h as usize, 0, 0, 0]).map(drop)
+    }
+}
+
+/// Shared memory.
+#[derive(Debug)]
+pub struct Shm<O: Os = Sys> {
+    h: Handle<O>,
+    len: usize,
+}
+
+impl<O: Os> Shm<O> {
+    pub fn new(os: O, len: usize) -> Result<Self> {
+        Ok(Shm { h: create(os, sys::SHM_CREATE, [len, 0, 0, 0], Kind::Shm)?, len })
+    }
+    /// A region received from a service (a gfx surface).
+    ///
+    /// # Safety
+    /// `len` must be the size of the object behind `h` (the service said so, and the kernel mapped no more): a larger
+    /// `len` would let a mapping's slice run past the object.
+    pub unsafe fn from_handle(h: Handle<O>, len: usize) -> Self {
+        Shm { h, len }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn handle(&self) -> &Handle<O> {
+        &self.h
+    }
+    /// Takes the region back from every holder of a copy (SHM_REVOKE); needs REVOKE, which only the creator's own
+    /// handle holds. When it returns every mapping elsewhere is gone; the copies answer EREVOKED until closed.
+    pub fn revoke(&self) -> Result<()> {
+        self.h.os.int(sys::SHM_REVOKE, [self.h.h as usize, 0, 0, 0]).map(drop)
+    }
+    /// Maps the region (`prot::READ`, or `prot::ALL` for writable; never write-only). Needs MAP and READ, plus WRITE
+    /// for a writable map (`calls::shm_map_needs`), checked here first. `&mut self`: one view at a time, so two
+    /// writable slices never alias and a drop never unmaps a view still in use.
+    pub fn map(&mut self, p: u32) -> Result<Mapping<'_, O>> {
+        let need = calls::shm_map_needs(p).map_err(Error)?;
+        if !rights::allows(self.h.rights, need) {
+            return Err(Error::PERM);
+        }
+        let addr = ret(self.h.os.call(sys::SHM_MAP, [self.h.h as usize, p as usize, 0, 0, 0, 0]).0)?;
+        Ok(Mapping { shm: self, addr, writable: p & prot::WRITE != 0 })
+    }
+}
+
+/// A mapped view; unmaps when dropped.
+#[derive(Debug)]
+pub struct Mapping<'a, O: Os = Sys> {
+    shm: &'a Shm<O>,
+    addr: usize,
+    writable: bool,
+}
+
+impl<O: Os> Mapping<'_, O> {
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: the kernel mapped the whole object (`len` bytes, from `Shm::new` or the `from_handle` contract) at
+        // `addr` for this process and keeps it mapped until the SHM_UNMAP in Drop (after a revoke by the creator an
+        // access faults and ends the app, it never reads other memory). `Shm::map` took `&mut Shm`, so this is the only
+        // view of the region in this process while the Mapping lives.
+        unsafe { core::slice::from_raw_parts(self.addr as *const u8, self.shm.len) }
+    }
+    /// Panics on a read-only map (a write would fault the app anyway).
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        assert!(self.writable, "mapped read-only");
+        // SAFETY: as `as_slice`; the map is writable, and `&mut self` plus the exclusive `Shm::map` make this the only
+        // view of it in this process.
+        unsafe { core::slice::from_raw_parts_mut(self.addr as *mut u8, self.shm.len) }
+    }
+}
+
+impl<O: Os> Drop for Mapping<'_, O> {
+    fn drop(&mut self) {
+        let _ = self.shm.h.os.int(sys::SHM_UNMAP, [self.shm.h.h as usize, 0, 0, 0]);
+    }
+}
+
+/// An IPC endpoint: a service connection, or a server's own.
+#[derive(Debug)]
+pub struct Endpoint<O: Os = Sys>(pub(crate) Handle<O>);
+
+impl<O: Os> Endpoint<O> {
+    pub fn new(os: O) -> Result<Self> {
+        create(os, sys::EP_CREATE, [0; 4], Kind::Endpoint).map(Endpoint)
+    }
+    pub fn handle(&self) -> &Handle<O> {
+        &self.0
+    }
+    fn ipc(&self, nr: usize, send: &[u8], recv: &mut [u8], moved: Move, timeout: u32) -> Result<Received> {
+        self.0.os.ipc(nr, self.0.h, Io { send, recv, moved, token: 0, timeout })
+    }
+    pub fn send(&self, msg: &[u8]) -> Result<()> {
+        self.ipc(sys::IPC_SEND, msg, &mut [], None, 0).map(drop)
+    }
+    /// Sends `msg` and waits for the reply in `reply`; the kernel refuses a reply longer than `reply` (E2BIG).
+    pub fn call(&self, msg: &[u8], reply: &mut [u8], timeout_us: u32) -> Result<Received> {
+        self.ipc(sys::IPC_CALL, msg, reply, None, timeout_us)
+    }
+    pub fn recv(&self, buf: &mut [u8], timeout_us: u32) -> Result<Received> {
+        self.ipc(sys::IPC_RECV, &[], buf, None, timeout_us)
+    }
+    /// Answers a call received with token `token` (`Received::reply`); the token is single use.
+    pub fn reply(&self, token: u32, msg: &[u8]) -> Result<()> {
+        self.0.os.ipc(sys::IPC_REPLY, self.0.h, Io { send: msg, token, ..Io::default() }).map(drop)
+    }
+    /// Moves `h` to the peer with `rights` (a subset of its own; needs TRANSFER). On success `h` is gone from this
+    /// process and must not be closed; on failure it comes back with the error, still owned.
+    pub fn send_handle(&self, msg: &[u8], h: Handle<O>, rights: u32) -> core::result::Result<(), (Error, Handle<O>)> {
+        let want = match rights::derive(h.rights, rights, rights::TRANSFER) {
+            Ok(w) => w,
+            Err(e) => return Err((Error(e), h)),
+        };
+        match self.ipc(sys::IPC_SEND, msg, &mut [], Some((h.h, want)), 0) {
+            Ok(_) => {
+                h.into_raw();
+                Ok(())
+            }
+            Err(e) => Err((e, h)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockOs;
+    use std::vec::Vec;
+
+    #[test]
+    fn drop_closes_and_into_raw_does_not() {
+        let os = MockOs::new();
+        let n = Notify::new(&os).unwrap();
+        let raw = n.0.raw();
+        assert!(os.is_open(raw));
+        drop(n);
+        assert!(!os.is_open(raw));
+        let n = Notify::new(&os).unwrap();
+        let raw = n.0.into_raw();
+        assert!(os.is_open(raw), "into_raw gives the handle up without closing it");
+    }
+
+    #[test]
+    fn dup_only_shrinks_and_needs_dup() {
+        let os = MockOs::new();
+        let n = Notify::new(&os).unwrap();
+        let w = n.0.dup(rights::WAIT).unwrap();
+        assert_eq!(w.rights(), rights::WAIT);
+        assert_eq!(w.dup(rights::WAIT).unwrap_err(), Error::PERM); // no DUP left
+        assert_eq!(n.0.dup(rights::MAP).unwrap_err(), Error::PERM); // not a subset
+    }
+
+    #[test]
+    fn notify_wait_takes_bits_and_a_timeout_is_zero() {
+        let os = MockOs::new();
+        let n = Notify::new(&os).unwrap();
+        assert_eq!(n.poll(), Ok(0));
+        n.signal(0b101).unwrap();
+        assert_eq!(n.wait(calls::TIMEOUT_FOREVER), Ok(0b101));
+        assert_eq!(n.poll(), Ok(0), "taken");
+    }
+
+    #[test]
+    fn a_transferred_handle_is_not_closed_on_success() {
+        let os = MockOs::new();
+        let ep = os.endpoint_to(7);
+        os.serve(7, |_, _| Vec::new().into());
+        let n = Notify::new(&os).unwrap();
+        let raw = n.0.into_raw();
+        let h = Handle::adopt(&os, raw, Kind::Notify.create());
+        ep.send_handle(b"x", h, rights::SIGNAL).unwrap();
+        assert!(!os.is_open(raw), "the kernel moved it away");
+        assert!(!os.closed().contains(&raw), "and the app did not close it");
+        assert_eq!(os.moved(), [(raw, rights::SIGNAL)]);
+    }
+
+    #[test]
+    fn a_failed_move_gives_the_handle_back() {
+        let os = MockOs::new();
+        let ep = os.endpoint_to(7);
+        os.serve(7, |_, _| Vec::new().into());
+        let n = Notify::new(&os).unwrap();
+        let raw = n.0.into_raw();
+        os.fail_next_ipc(Error::TOO_BIG);
+        let h = Handle::adopt(&os, raw, Kind::Notify.create());
+        let (e, h) = ep.send_handle(b"x", h, rights::SIGNAL).unwrap_err();
+        assert_eq!(e, Error::TOO_BIG);
+        assert!(os.is_open(raw), "still held after the failure");
+        // a right it lacks is refused before the kernel is asked, and the handle still comes back
+        let (e, h) = ep.send_handle(b"x", h, rights::MAP).unwrap_err();
+        assert_eq!(e, Error::PERM);
+        drop(h);
+        assert!(!os.is_open(raw), "owned again, so dropped and closed exactly once");
+        assert_eq!(os.closed(), [raw]);
+    }
+
+    #[test]
+    fn shm_map_is_never_write_only_and_unmaps_on_drop() {
+        let os = MockOs::new();
+        let mut shm = Shm::new(&os, 64).unwrap();
+        assert_eq!(shm.map(prot::WRITE).unwrap_err(), Error::INVAL);
+        let raw = shm.handle().raw();
+        {
+            let mut m = shm.map(prot::ALL).unwrap();
+            m.as_mut_slice()[3] = 9;
+            assert_eq!(m.as_slice().len(), 64);
+            assert_eq!(os.mapped_count(raw), 1);
+        }
+        assert_eq!(os.mapped_count(shm.handle().raw()), 0);
+        // a view without WRITE is refused locally
+        // SAFETY: 64 is the size of the object `shm` created.
+        let mut ro = unsafe { Shm::from_handle(shm.handle().dup(rights::READ | rights::MAP).unwrap(), 64) };
+        assert!(ro.map(prot::READ).is_ok());
+        assert_eq!(ro.map(prot::ALL).unwrap_err(), Error::PERM);
+    }
+
+    #[test]
+    fn only_the_creator_revokes_and_copies_then_fail() {
+        let os = MockOs::new();
+        let mut shm = Shm::new(&os, 16).unwrap();
+        // SAFETY: 16 is the size of the object `shm` created.
+        let mut copy =
+            unsafe { Shm::from_handle(shm.handle().dup(rights::READ | rights::WRITE | rights::MAP).unwrap(), 16) };
+        assert_eq!(copy.revoke().unwrap_err(), Error::PERM, "a copy lacks REVOKE");
+        assert!(copy.map(prot::READ).is_ok());
+        shm.revoke().unwrap();
+        assert_eq!(copy.map(prot::READ).unwrap_err(), Error::REVOKED);
+        assert_eq!(shm.map(prot::READ).unwrap_err(), Error::REVOKED);
+    }
+
+    #[test]
+    fn proc_info_reads_the_process() {
+        let os = MockOs::new();
+        let p = (&os).proc_info().unwrap();
+        assert_eq!((p.pid, p.abi, p.name()), (0x101, crate::abi::ABI_VERSION, Some("mock")));
+    }
+
+    #[test]
+    fn timer_needs_signal_on_its_notification() {
+        let os = MockOs::new();
+        let n = Notify::new(&os).unwrap();
+        let waiter = Notify(n.0.dup(rights::WAIT).unwrap());
+        assert_eq!(Timer::new(&waiter, 1).unwrap_err(), Error::PERM);
+        let t = Timer::new(&n, 1).unwrap();
+        t.set(0x1_0000_0002, 5).unwrap();
+        t.cancel().unwrap();
+    }
+}

@@ -1,0 +1,23 @@
+# The Lichen app template (#627): a workspace of its own, so it builds exactly as an app outside the repo does. To start
+# an app, copy this directory, point `lichen-sdk` at the SDK checkout and rename the bins.
+[package]
+name = "lichen-examples"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+lichen-sdk = { path = "../lichen-sdk" }
+
+[profile.release]
+opt-level = "s"
+debug = true
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

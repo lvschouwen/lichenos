@@ -29,6 +29,7 @@ IMAGES = [
     ("kernel (lichen-kernel, esp32p4)", ".", ["-p", "lichen-kernel", "--no-default-features", "--features", "esp32p4"]),
     ("app worker", ".", ["-p", "worker"]),
     ("app rogue", ".", ["-p", "rogue"]),
+    ("SDK example apps (lichen-examples)", "sdk/examples", ["-p", "lichen-examples"]),
 ]
 
 LICENCE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)([-_.].*)?$", re.I)

@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# The app SDK gate (#627): fmt, host tests (mock kernel), clippy -D warnings on both targets, the example apps built
+# in tree and again from a temp directory outside the repo (the out-of-tree proof), each image checked by lichen-pack,
+# and the licence check. v3/check.sh runs it. Never `--workspace` for the target build.
+set -euo pipefail
+cd "$(dirname "$0")"
+HOST=x86_64-unknown-linux-gnu
+TARGET=riscv32imac-unknown-none-elf
+SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
+step() { printf '\n== sdk: %s\n' "$*"; }
+export CARGO_TERM_COLOR=never
+
+step "the template's toolchain pin is the repo's"
+cmp examples/rust-toolchain.toml ../rust-toolchain.toml
+
+step "rustfmt"
+cargo fmt --all -- --check
+(cd examples && cargo fmt -- --check)
+
+step "host tests (mock kernel; linker script drift; packer)"
+cargo test --locked -q --target $HOST
+
+step "clippy -D warnings"
+CL=(cargo clippy --locked -q --target-dir target/clippy)
+"${CL[@]}" --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-sdk --all-targets --features mock --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-sdk --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-sdk --no-default-features --target $TARGET -- -D warnings # an app that never allocates
+(cd examples && cargo clippy --locked -q --target-dir target/clippy -- -D warnings)
+
+# lichen-pack on a built app: the manifest decodes, names the ABI of the image header, and the header's image end is
+# the text start plus the file length (the check build.sh makes for the kernel's apps).
+pack() { # target-dir
+  local out=$1/$TARGET/release
+  for app in hello graphical filesystem; do
+    "$SYSROOT_BIN/llvm-objcopy" -O binary "$out/$app" "$out/$app.bin"
+    cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- "$out/$app" "$out/$app.bin" -o "$out/$app.manifest"
+  done
+}
+
+step "example apps, in tree"
+(cd examples && cargo build --locked -q --release)
+pack "$PWD/examples/target"
+
+step "example app at another load address (a P4 PSRAM place, via the environment)"
+(cd examples && LICHEN_APP_TEXT=0x48020000 LICHEN_APP_DATA=0x485e0000 LICHEN_APP_LEN=0x10000 \
+  cargo build --locked -q --release --target-dir "$PWD/../target/slot")
+"$SYSROOT_BIN/llvm-objcopy" -O binary "target/slot/$TARGET/release/hello" target/slot/hello.bin
+slot=$(cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- target/slot/$TARGET/release/hello target/slot/hello.bin)
+echo "$slot"
+grep -q 'at 0x48020000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
+
+step "example apps, out of tree (a copy in a temp directory, the SDK by absolute path, offline)"
+tmp=$(mktemp -d)
+mkdir -p "$tmp/app"
+(cd examples && tar --exclude=target -cf - .) | (cd "$tmp/app" && tar -xf -)
+sed -i "s|path = \"../lichen-sdk\"|path = \"$PWD/lichen-sdk\"|" "$tmp/app/Cargo.toml"
+# the sources are outside the repo; the build output goes to sdk/target (gitignored), not into /tmp
+(cd "$tmp/app" && CARGO_TARGET_DIR="$OLDPWD/target/oot" cargo build --locked --offline -q --release)
+pack "$PWD/target/oot"
+
+step "licences (MIT or Apache-2.0 only)"
+python3 -I ../tools/check_licences.py
+(cd examples && python3 -I ../../tools/check_licences.py)
+
+printf '\nsdk/check.sh: OK\n'

@@ -1,0 +1,435 @@
+//! A scripted kernel for host tests (feature `mock`; always built for the SDK's own tests). It keeps a real handle
+//! table with kinds and rights, notifications, timers, shared memory, a program break and a clock, and routes IPC calls
+//! on a service connection to a closure that plays the server. It enforces what the contract says the kernel enforces
+//! (rights, reduce-only derivation, atomic handle moves, SVC_CONNECT's bit rules), so a wrapper that gets one wrong
+//! fails here.
+use crate::abi::rights::{self, Kind};
+use crate::abi::{calls, err, kobj, msg, sys, version};
+use crate::os::{Error, Io, Os, Received, Result};
+use std::boxed::Box;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+/// What a server closure answers: the reply message and, optionally, a handle that comes with it.
+pub struct Answer {
+    pub bytes: Vec<u8>,
+    pub handle: Option<u32>,
+}
+impl From<Vec<u8>> for Answer {
+    fn from(bytes: Vec<u8>) -> Self {
+        Answer { bytes, handle: None }
+    }
+}
+
+type Server = Box<dyn FnMut(&MockOs, &[u8]) -> Answer>;
+
+/// Object state; a duplicated handle clones it, and the shared parts are `Rc`s so both handles see one object.
+#[derive(Clone)]
+enum Data {
+    Notify { bits: Rc<Cell<u32>> },
+    Timer { notify: u32, bits: u32, deadline: u64, period: u32, armed: bool },
+    Shm { buf: Rc<[Cell<u64>]>, len: usize, mapped: Rc<Cell<u32>>, revoked: Rc<Cell<bool>> },
+    Endpoint { service: u16 },
+}
+struct Obj {
+    kind: Kind,
+    rights: u32,
+    data: Data,
+}
+
+#[derive(Default)]
+struct State {
+    next: u32,
+    objs: BTreeMap<u32, Obj>,
+    closed: Vec<u32>,
+    now_us: u64,
+    features: u32,
+    servers: BTreeMap<u16, Server>,
+    /// service -> (notify handle number, bit) bound by SVC_CONNECT
+    bound: BTreeMap<u16, (u32, u32)>,
+    console: Vec<u8>,
+    heap: Vec<u64>,
+    brk: usize,
+    heap_limit: usize,
+    moved: Vec<(u32, u32)>,
+    fail_ipc: Option<Error>,
+    calls: Vec<usize>,
+}
+
+pub struct MockOs {
+    st: RefCell<State>,
+}
+
+impl core::fmt::Debug for MockOs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MockOs")
+    }
+}
+
+impl Default for MockOs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockOs {
+    pub fn new() -> Self {
+        let st = State { next: 1, features: version::feat::ALL, ..Default::default() };
+        MockOs { st: RefCell::new(st) }
+    }
+    /// A kernel that only has the v1 base (no ABI_QUERY, no services).
+    pub fn base_only() -> Self {
+        let os = Self::new();
+        os.st.borrow_mut().features = 0;
+        os
+    }
+    /// Gives the program break `limit` bytes to grow into (SBRK beyond it is ENOMEM).
+    pub fn with_heap(self, limit: usize) -> Self {
+        {
+            let mut s = self.st.borrow_mut();
+            s.heap = vec![0; limit.div_ceil(8)];
+            s.heap_limit = limit;
+        }
+        self
+    }
+    /// Registers a server for `service`; SVC_CONNECT to it then succeeds.
+    pub fn serve(&self, service: u16, f: impl FnMut(&MockOs, &[u8]) -> Answer + 'static) {
+        self.st.borrow_mut().servers.insert(service, Box::new(f));
+    }
+    pub fn is_open(&self, h: u32) -> bool {
+        self.st.borrow().objs.contains_key(&h)
+    }
+    pub fn closed(&self) -> Vec<u32> {
+        self.st.borrow().closed.clone()
+    }
+    pub fn open_count(&self) -> usize {
+        self.st.borrow().objs.len()
+    }
+    pub fn console(&self) -> String {
+        String::from_utf8_lossy(&self.st.borrow().console).into_owned()
+    }
+    /// (handle, rights) pairs the kernel moved out of this process, in order.
+    pub fn moved(&self) -> Vec<(u32, u32)> {
+        self.st.borrow().moved.clone()
+    }
+    /// The next IPC call fails with `e` before anything happens.
+    pub fn fail_next_ipc(&self, e: Error) {
+        self.st.borrow_mut().fail_ipc = Some(e);
+    }
+    pub fn syscalls(&self) -> Vec<usize> {
+        self.st.borrow().calls.clone()
+    }
+    /// Moves the clock on; timers whose deadline has passed signal their bits (a periodic one re-arms).
+    pub fn advance(&self, us: u64) {
+        let mut s = self.st.borrow_mut();
+        s.now_us += us;
+        let now = s.now_us;
+        let mut fire = Vec::new();
+        for o in s.objs.values_mut() {
+            if let Data::Timer { notify, bits, deadline, period, armed } = &mut o.data {
+                if *armed && *deadline <= now {
+                    fire.push((*notify, *bits));
+                    if *period > 0 {
+                        *deadline = now + *period as u64;
+                    } else {
+                        *armed = false;
+                    }
+                }
+            }
+        }
+        for (n, b) in fire {
+            if let Some(Obj { data: Data::Notify { bits }, .. }) = s.objs.get(&n) {
+                bits.set(bits.get() | b);
+            }
+        }
+    }
+    pub fn mapped_count(&self, h: u32) -> u32 {
+        match self.st.borrow().objs.get(&h) {
+            Some(Obj { data: Data::Shm { mapped, .. }, .. }) => mapped.get(),
+            _ => 0,
+        }
+    }
+    /// A shared-memory object as a service grants one: map, read and write; no dup, transfer or revoke.
+    pub fn new_shm(&self, len: usize) -> u32 {
+        self.new_shm_with(len, rights::READ | rights::WRITE | rights::MAP)
+    }
+    /// `new_shm` holding only `granted` rights.
+    pub fn new_shm_with(&self, len: usize, granted: u32) -> u32 {
+        let buf: Rc<[Cell<u64>]> = (0..len.div_ceil(8).max(1)).map(|_| Cell::new(0)).collect();
+        let data = Data::Shm { buf, len, mapped: Rc::new(Cell::new(0)), revoked: Rc::default() };
+        self.add(Kind::Shm, granted, data)
+    }
+    /// Reads the bytes of a shared-memory object (what the "server" sees of the app's pixels).
+    pub fn shm_bytes(&self, h: u32) -> Vec<u8> {
+        match &self.st.borrow().objs[&h].data {
+            Data::Shm { buf, len, .. } => {
+                // SAFETY: a u64 slice viewed as bytes, `len` <= its size.
+                unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, *len) }.to_vec()
+            }
+            _ => panic!("not shm"),
+        }
+    }
+    /// The service signals its bound notification bit (it has events to pull).
+    pub fn signal_service(&self, service: u16) {
+        let (n, bit) = self.st.borrow().bound[&service];
+        if let Some(Obj { data: Data::Notify { bits }, .. }) = self.st.borrow().objs.get(&n) {
+            bits.set(bits.get() | 1 << bit);
+        }
+    }
+    /// An endpoint to `service` without going through SVC_CONNECT, for handle-move tests.
+    pub fn endpoint_to(&self, service: u16) -> crate::handle::Endpoint<&MockOs> {
+        let h = self.add(Kind::Endpoint, rights::CONNECT, Data::Endpoint { service });
+        crate::handle::Endpoint(crate::handle::Handle::adopt(self, h, rights::CONNECT))
+    }
+
+    fn add(&self, kind: Kind, rights: u32, data: Data) -> u32 {
+        let mut s = self.st.borrow_mut();
+        let h = s.next;
+        s.next += 1;
+        s.objs.insert(h, Obj { kind, rights, data });
+        h
+    }
+    fn with<T>(&self, h: u32, need_kind: Option<Kind>, need: u32, f: impl FnOnce(&mut Obj) -> Result<T>) -> Result<T> {
+        let mut s = self.st.borrow_mut();
+        let o = s.objs.get_mut(&h).ok_or(Error::BADF)?;
+        if need_kind.is_some_and(|k| k != o.kind) {
+            return Err(Error::BADF);
+        }
+        if !rights::allows(o.rights, need) {
+            return Err(Error::PERM);
+        }
+        f(o)
+    }
+    fn dispatch(&self, nr: usize, a: [usize; 6]) -> Result<(usize, usize)> {
+        self.st.borrow_mut().calls.push(nr);
+        let h = a[0] as u32;
+        let need = |n: usize| calls::TABLE[n].handle.map_or(0, |x| x.needs);
+        let ok = |v: usize| Ok((v, 0));
+        match nr {
+            sys::YIELD => ok(0),
+            sys::ABI_QUERY => {
+                let s = self.st.borrow();
+                if s.features == 0 {
+                    return Err(Error::NOSYS);
+                }
+                match a[0] {
+                    version::query::VERSION => ok(crate::abi::ABI_VERSION as usize),
+                    version::query::FEATURES => ok(s.features as usize),
+                    version::query::MSG_MAX => ok(msg::MSG_MAX),
+                    version::query::SERVICE_VERSION => match crate::abi::svc::versions(a[1] as u16) {
+                        Some((min, cur)) => ok(msg::service_versions(min, cur) as usize),
+                        None => Err(Error(err::ENOENT)),
+                    },
+                    _ => Err(Error::INVAL),
+                }
+            }
+            sys::TIME_MONO => {
+                let t = self.st.borrow().now_us;
+                Ok((t as u32 as usize, (t >> 32) as usize))
+            }
+            sys::SLEEP => {
+                self.advance(a[0] as u64);
+                ok(0)
+            }
+            sys::SBRK => {
+                let mut s = self.st.borrow_mut();
+                let old = s.brk;
+                let new = old as isize + a[0] as isize;
+                if new < 0 || new as usize > s.heap_limit {
+                    return Err(Error::NOMEM);
+                }
+                s.brk = new as usize;
+                ok(s.heap.as_ptr() as usize + old)
+            }
+            sys::HANDLE_CLOSE => {
+                let mut s = self.st.borrow_mut();
+                s.objs.remove(&h).ok_or(Error::BADF)?;
+                s.closed.push(h);
+                ok(0)
+            }
+            sys::HANDLE_DUP => {
+                let (kind, have, data) = self.with(h, None, rights::DUP, |o| Ok((o.kind, o.rights, o.data.clone())))?;
+                let want = rights::derive(have, a[1] as u32, rights::DUP).map_err(Error)?;
+                ok(self.add(kind, want, data) as usize)
+            }
+            sys::HANDLE_INFO => {
+                let (k, r) = self.with(h, None, 0, |o| Ok((o.kind, o.rights)))?;
+                ok(rights::info(k, r) as usize)
+            }
+            sys::NOTIFY_CREATE => {
+                ok(self.add(Kind::Notify, Kind::Notify.create(), Data::Notify { bits: Rc::default() }) as usize)
+            }
+            sys::NOTIFY_SIGNAL => self.with(h, Some(Kind::Notify), need(nr), |o| {
+                if let Data::Notify { bits } = &o.data {
+                    bits.set(bits.get() | a[1] as u32 & calls::NOTIFY_BITS);
+                }
+                ok(0)
+            }),
+            sys::EVENT_WAIT => self.with(h, Some(Kind::Notify), need(nr), |o| {
+                let Data::Notify { bits } = &o.data else { unreachable!() };
+                if bits.get() == 0 {
+                    return Err(Error::TIMEDOUT);
+                }
+                ok(bits.take() as usize)
+            }),
+            sys::TIMER_CREATE => {
+                self.with(h, Some(Kind::Notify), need(nr), |_| Ok(()))?;
+                let t = Data::Timer { notify: h, bits: a[1] as u32, deadline: 0, period: 0, armed: false };
+                ok(self.add(Kind::Timer, Kind::Timer.create(), t) as usize)
+            }
+            sys::TIMER_SET => self.with(h, Some(Kind::Timer), need(nr), |o| {
+                if let Data::Timer { deadline, period, armed, .. } = &mut o.data {
+                    (*deadline, *period, *armed) = ((a[2] as u64) << 32 | a[1] as u32 as u64, a[3] as u32, true);
+                }
+                ok(0)
+            }),
+            sys::TIMER_CANCEL => self.with(h, Some(Kind::Timer), need(nr), |o| {
+                if let Data::Timer { armed, .. } = &mut o.data {
+                    *armed = false;
+                }
+                ok(0)
+            }),
+            sys::SHM_CREATE => {
+                let id = self.new_shm(a[0]);
+                self.st.borrow_mut().objs.get_mut(&id).unwrap().rights = Kind::Shm.create();
+                ok(id as usize)
+            }
+            sys::SHM_MAP => {
+                let need = calls::shm_map_needs(a[1] as u32).map_err(Error)?;
+                self.with(h, Some(Kind::Shm), need, |o| {
+                    let Data::Shm { buf, mapped, revoked, .. } = &o.data else { unreachable!() };
+                    if revoked.get() {
+                        return Err(Error::REVOKED);
+                    }
+                    mapped.set(mapped.get() + 1);
+                    ok(buf.as_ptr() as usize)
+                })
+            }
+            sys::SHM_UNMAP => self.with(h, Some(Kind::Shm), need(nr), |o| {
+                let Data::Shm { mapped, .. } = &o.data else { unreachable!() };
+                mapped.set(mapped.get().checked_sub(1).ok_or(Error::INVAL)?);
+                ok(0)
+            }),
+            sys::SHM_REVOKE => self.with(h, Some(Kind::Shm), need(nr), |o| {
+                let Data::Shm { revoked, .. } = &o.data else { unreachable!() };
+                revoked.set(true);
+                ok(0)
+            }),
+            sys::EP_CREATE => {
+                ok(self.add(Kind::Endpoint, Kind::Endpoint.create(), Data::Endpoint { service: 0 }) as usize)
+            }
+            sys::SVC_CONNECT => self.connect(a[0] as u16, a[1] as u32, a[2] as u32),
+            _ => Err(Error::NOSYS),
+        }
+    }
+    fn connect(&self, service: u16, notify: u32, bit: u32) -> Result<(usize, usize)> {
+        calls::svc_connect_args(notify, bit).map_err(Error)?;
+        if notify != 0 {
+            self.with(notify, Some(Kind::Notify), rights::SIGNAL, |_| Ok(()))?;
+        }
+        let mut s = self.st.borrow_mut();
+        if !s.servers.contains_key(&service) {
+            return Err(Error(err::ENOENT));
+        }
+        if notify != 0 && s.bound.values().any(|&b| b == (notify, bit)) {
+            return Err(Error(err::EBUSY));
+        }
+        if notify != 0 {
+            s.bound.insert(service, (notify, bit));
+        }
+        drop(s);
+        Ok((self.add(Kind::Endpoint, rights::CONNECT, Data::Endpoint { service }) as usize, 0))
+    }
+}
+
+impl Os for &MockOs {
+    fn call(self, nr: usize, a: [usize; 6]) -> (isize, usize) {
+        match self.dispatch(nr, a) {
+            Ok((v, hi)) => (v as isize, hi),
+            // like the kernel: the error in a0, a1 left as the caller passed it
+            Err(e) => (e.0, a[1]),
+        }
+    }
+    fn write(self, b: &[u8]) -> isize {
+        self.st.borrow_mut().console.extend_from_slice(b);
+        b.len() as isize
+    }
+    fn copy_out(self, nr: usize, out: &mut [u8]) -> isize {
+        if nr == sys::MEMINFO {
+            let s = self.st.borrow();
+            let m = kobj::MemInfo {
+                heap_start: 0,
+                brk: s.brk as u32,
+                heap_limit: s.heap_limit as u32,
+                stack_reserve: 0,
+                shm_mapped: 0,
+                shm_quota: 0,
+                psram_free: 0,
+            };
+            let mut b = [0u8; kobj::MemInfo::SIZE];
+            m.encode(&mut b).unwrap();
+            let n = kobj::copy_out_len(out.len(), b.len());
+            out[..n].copy_from_slice(&b[..n]);
+            return b.len() as isize;
+        }
+        if nr == sys::PROC_INFO {
+            let p = kobj::ProcInfo {
+                pid: 0x101,
+                parent: 0,
+                abi: crate::abi::ABI_VERSION,
+                core: 1,
+                name: kobj::ProcInfo::name_field("mock").unwrap(),
+            };
+            let mut b = [0u8; kobj::ProcInfo::SIZE];
+            p.encode(&mut b).unwrap();
+            let n = kobj::copy_out_len(out.len(), b.len());
+            out[..n].copy_from_slice(&b[..n]);
+            return b.len() as isize;
+        }
+        err::ENOSYS
+    }
+    fn ipc(self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received> {
+        let Io { send, recv, moved, .. } = io;
+        if let Some(e) = self.st.borrow_mut().fail_ipc.take() {
+            return Err(e);
+        }
+        let ep_rights = self.with(ep, Some(Kind::Endpoint), 0, |o| Ok(o.rights))?;
+        if !rights::allows(ep_rights, rights::SEND) {
+            return Err(Error::PERM);
+        }
+        let service = match self.st.borrow().objs[&ep].data {
+            Data::Endpoint { service } => service,
+            _ => unreachable!(),
+        };
+        if let Some((h, want)) = moved {
+            let have = self.with(h, None, 0, |o| Ok(o.rights))?;
+            rights::derive(have, want, rights::TRANSFER).map_err(Error)?;
+        }
+        if nr == sys::IPC_RECV || nr == sys::IPC_REPLY {
+            return Err(Error::AGAIN);
+        }
+        let mut server = self.st.borrow_mut().servers.remove(&service).ok_or(Error::BADF)?;
+        let answer = if nr == sys::IPC_CALL { Some(server(self, send)) } else { None };
+        self.st.borrow_mut().servers.insert(service, server);
+        // the move happens only once the call succeeded; a too-small reply buffer is E2BIG and the handle stays
+        let mut r = Received::default();
+        if let Some(ans) = answer {
+            if ans.bytes.len() > recv.len() {
+                return Err(Error::TOO_BIG);
+            }
+            recv[..ans.bytes.len()].copy_from_slice(&ans.bytes);
+            r.len = ans.bytes.len();
+            r.handle = ans.handle.unwrap_or(0);
+        }
+        if let Some((h, want)) = moved {
+            let mut s = self.st.borrow_mut();
+            s.objs.remove(&h);
+            s.moved.push((h, want));
+        }
+        Ok(r)
+    }
+}

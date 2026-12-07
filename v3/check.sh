@@ -313,6 +313,9 @@ python3 -I tools/gen_notices.py --check
 step "boot stage (#615): its own workspace and gate"
 ./boot/check.sh
 
+step "app SDK (#627): lichen-sdk, lichen-pack and the example apps, own workspace and gate"
+./sdk/check.sh
+
 step "bench tool (#661): lichen-bench, its own workspace and gate"
 ./bench/check.sh
 

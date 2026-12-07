@@ -1,0 +1,11 @@
+# The Lichen v3 app SDK (#627): its own workspace, like boot/ and bench/. `lichen-sdk` is the no_std runtime apps link
+# against (host-tested with a mock kernel), `lichen-pack` the host packer. sdk/examples is the template: its own
+# workspace again, so it builds exactly as an app outside the repo does. Run ./check.sh.
+[workspace]
+resolver = "2"
+members = ["lichen-sdk", "lichen-pack"]
+exclude = ["examples"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"

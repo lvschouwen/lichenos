@@ -1,0 +1,203 @@
+//! The packer's logic: find the manifest section in an app's ELF and check the blob against the built image.
+//!
+//! The container for the manifest inside a shipped image is #634's decision; until then the blob stays out of the loaded
+//! image (the linker script keeps `.lichen.manifest` non-alloc) and this tool is the check that an app's manifest is one
+//! the kernel's decoder accepts, names the ABI the image header names, and that the image's header length is right.
+use lichen_abi::manifest::{effective_caps, effective_limits, Manifest, Origin};
+use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
+
+pub const SECTION: &str = ".lichen.manifest";
+/// The image header: magic, abi, entry, heap_start, image_end (u32 each). `_start` is the first thing in `.text`,
+/// which follows the header, so the text region starts `HEADER_LEN` below the entry.
+pub const HEADER_LEN: u32 = 20;
+
+fn u16le(b: &[u8], at: usize) -> Option<usize> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
+}
+fn u32le(b: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// The bytes of section `name` of a 32-bit little-endian ELF; None when there is no such section.
+pub fn section<'a>(elf: &'a [u8], name: &str) -> Result<Option<&'a [u8]>, String> {
+    let bad = || "malformed ELF".to_string();
+    if elf.get(..4) != Some(b"\x7fELF") || elf.get(4) != Some(&1) || elf.get(5) != Some(&1) {
+        return Err("not a 32-bit little-endian ELF".into());
+    }
+    let shoff = u32le(elf, 0x20).ok_or_else(bad)?;
+    let shentsize = u16le(elf, 0x2E).ok_or_else(bad)?;
+    let shnum = u16le(elf, 0x30).ok_or_else(bad)?;
+    let shstrndx = u16le(elf, 0x32).ok_or_else(bad)?;
+    if shentsize < 40 || shstrndx >= shnum {
+        return Err(bad());
+    }
+    let sh = |i: usize| -> Option<(usize, usize, usize)> {
+        let at = shoff.checked_add(i.checked_mul(shentsize)?)?;
+        Some((u32le(elf, at)?, u32le(elf, at + 16)?, u32le(elf, at + 20)?))
+    };
+    let slice = |off: usize, size: usize| elf.get(off..off.checked_add(size)?);
+    let (_, stroff, strsize) = sh(shstrndx).ok_or_else(bad)?;
+    let strtab = slice(stroff, strsize).ok_or_else(bad)?;
+    for i in 0..shnum {
+        let (n, off, size) = sh(i).ok_or_else(bad)?;
+        let nm = strtab.get(n..).ok_or_else(bad)?;
+        let end = nm.iter().position(|&c| c == 0).ok_or_else(bad)?;
+        if &nm[..end] == name.as_bytes() {
+            return Ok(Some(slice(off, size).ok_or_else(bad)?));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug)]
+pub struct Packed {
+    /// The manifest blob, as the kernel's decoder takes it.
+    pub blob: Vec<u8>,
+    pub summary: String,
+}
+
+/// Checks `elf` (for its manifest) against `bin` (the flat image `objcopy -O binary` made of it).
+pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
+    let blob = section(elf, SECTION)?.ok_or("the ELF has no .lichen.manifest section (use lichen_sdk::manifest!)")?;
+    let m = Manifest::decode(blob).map_err(|e| format!("the manifest does not decode: {e:?}"))?;
+    let word = |i: usize| u32le(bin, i * 4).map(|v| v as u32).ok_or("the image is shorter than its header");
+    if word(0)? != IMAGE_MAGIC {
+        return Err("the image does not start with the app magic".into());
+    }
+    let (abi, entry, end) = (word(1)?, word(2)?, word(4)?);
+    m.check_abi(abi).map_err(|_| {
+        format!("manifest abi {} does not match the image header's {abi} (kernel ABI {ABI_VERSION})", m.abi)
+    })?;
+    let origin = entry.checked_sub(HEADER_LEN).ok_or("the entry lies inside the header")?;
+    if origin.checked_add(bin.len() as u32) != Some(end) {
+        return Err(format!(
+            "the header's image end {end:#x} is not the text start {origin:#x} plus the image length {}",
+            bin.len()
+        ));
+    }
+    let sd = effective_limits(&m, Origin::Sd);
+    let summary = format!(
+        "{} {}: abi {}, image {} bytes at {origin:#x}, manifest {} bytes\n  caps asked {:#x}, an SD app gets {:#x}\n  services {:#x}\n  limits as SD: heap {} shm {} handles {} cpu {}\u{2030}",
+        m.name,
+        m.version,
+        m.abi,
+        bin.len(),
+        blob.len(),
+        m.caps,
+        effective_caps(m.caps, Origin::Sd),
+        m.services,
+        sd.heap_max,
+        sd.shm_max,
+        sd.handles,
+        sd.cpu_permille,
+    );
+    Ok(Packed { blob: blob.to_vec(), summary })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lichen_abi::manifest::cap;
+
+    const BLOB: &[u8] = &[1, 2, 3];
+
+    /// A minimal ELF32 with a shstrtab and one data section.
+    fn elf(section_name: &str, data: &[u8]) -> Vec<u8> {
+        let strtab = [b"\0".as_slice(), b".shstrtab\0", section_name.as_bytes(), b"\0"].concat();
+        let name_off = 1 + ".shstrtab\0".len();
+        let mut e = vec![0u8; 0x34];
+        e[..4].copy_from_slice(b"\x7fELF");
+        e[4] = 1;
+        e[5] = 1;
+        let data_off = e.len();
+        e.extend_from_slice(data);
+        let str_off = e.len();
+        e.extend_from_slice(&strtab);
+        while !e.len().is_multiple_of(4) {
+            e.push(0);
+        }
+        let shoff = e.len();
+        let sh = |name: u32, off: usize, size: usize| {
+            let mut s = vec![0u8; 40];
+            s[0..4].copy_from_slice(&name.to_le_bytes());
+            s[16..20].copy_from_slice(&(off as u32).to_le_bytes());
+            s[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+            s
+        };
+        e.extend(vec![0u8; 40]); // the null section
+        e.extend(sh(name_off as u32, data_off, data.len()));
+        e.extend(sh(1, str_off, strtab.len()));
+        e[0x20..0x24].copy_from_slice(&(shoff as u32).to_le_bytes());
+        e[0x2E..0x30].copy_from_slice(&40u16.to_le_bytes());
+        e[0x30..0x32].copy_from_slice(&3u16.to_le_bytes());
+        e[0x32..0x34].copy_from_slice(&2u16.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn finds_a_section_by_name() {
+        let e = elf(SECTION, BLOB);
+        assert_eq!(section(&e, SECTION), Ok(Some(BLOB)));
+        assert_eq!(section(&e, ".nope"), Ok(None));
+    }
+
+    #[test]
+    fn refuses_a_malformed_elf_without_panicking() {
+        let e = elf(SECTION, BLOB);
+        assert!(section(b"MZ", SECTION).is_err());
+        for cut in [0x10, 0x30, 0x34, e.len() - 30] {
+            assert!(section(&e[..cut], SECTION).is_err(), "cut at {cut}");
+        }
+        let mut huge = e.clone();
+        huge[0x20..0x24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(section(&huge, SECTION).is_err());
+    }
+
+    fn bin(abi: u32, origin: u32, len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        for (i, w) in [IMAGE_MAGIC, abi, origin + HEADER_LEN, 0, origin + len as u32].iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+
+    fn blob(abi: u32) -> Vec<u8> {
+        let m = Manifest {
+            abi,
+            caps: cap::SPAWN | cap::POWER,
+            services: 1 << lichen_abi::svc::id::SYSTEM,
+            heap_max: 1 << 20,
+            shm_max: 0,
+            handles: 8,
+            cpu_permille: 100,
+            name: "t",
+            version: "1",
+        };
+        let mut out = [0u8; lichen_abi::manifest::MAX_LEN];
+        let n = m.encode(&mut out).unwrap();
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn packs_a_consistent_build_and_reports_the_sd_cut() {
+        let elf = elf(SECTION, &blob(ABI_VERSION));
+        let p = pack(&elf, &bin(ABI_VERSION, 0x8040_0000, 100)).unwrap();
+        assert!(p.summary.contains("t 1: abi 1, image 100 bytes at 0x80400000"), "{}", p.summary);
+        // POWER is asked for but an SD app never gets it
+        assert!(p.summary.contains(&format!("an SD app gets {:#x}", cap::SPAWN)), "{}", p.summary);
+    }
+
+    #[test]
+    fn refuses_inconsistent_builds() {
+        let good = elf(SECTION, &blob(ABI_VERSION));
+        assert!(pack(&good, &bin(ABI_VERSION + 1, 0x8040_0000, 100)).unwrap_err().contains("does not match"));
+        let mut short = bin(ABI_VERSION, 0x8040_0000, 100);
+        short.pop();
+        assert!(pack(&good, &short).unwrap_err().contains("image end"));
+        assert!(pack(&elf(".other", BLOB), &bin(ABI_VERSION, 0, 100)).unwrap_err().contains("no .lichen.manifest"));
+        assert!(pack(&elf(SECTION, BLOB), &bin(ABI_VERSION, 0, 100)).unwrap_err().contains("does not decode"));
+        let mut magic = bin(ABI_VERSION, 0x8040_0000, 100);
+        magic[0] ^= 1;
+        assert!(pack(&good, &magic).unwrap_err().contains("magic"));
+    }
+}

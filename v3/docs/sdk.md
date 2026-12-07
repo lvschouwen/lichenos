@@ -1,0 +1,69 @@
+# Lichen v3 app SDK (#627)
+
+Rust-first, `no_std`. Everything lives in `v3/sdk/`, its own Cargo workspace with its own gate (`v3/sdk/check.sh`, run by `v3/check.sh`). The contract it builds on is `v3/abi` and `v3/docs/abi.md`; the SDK only reads it.
+
+| crate | what |
+|-------|------|
+| `lichen-sdk` | runtime (`entry!`, panic, exit), heap, typed handles, events, time, service clients (fs, gfx, input, system), console and log, the manifest macro, the linker script |
+| `lichen-pack` | host tool: reads the manifest from an app's ELF and checks it against the built image |
+| `examples/` | the template: three apps (hello, graphical, filesystem) in a workspace of their own, built exactly as an app outside the repo |
+
+## Writing an app
+
+Copy `sdk/examples`, point the `lichen-sdk` path at the SDK, keep `.cargo/config.toml` (target and linker script) and `rust-toolchain.toml`, and build with plain `cargo build --release`.
+
+```rust
+#![no_std]
+#![no_main]
+use lichen_sdk::manifest::Spec;
+use lichen_sdk::rt::Args;
+use lichen_sdk::{entry, manifest, println};
+
+const SPEC: Spec = Spec { name: "hello", version: "0.1.0", caps: 0, services: 0,
+                          heap_max: 16 * 1024, shm_max: 0, handles: 4, cpu_permille: 50 };
+manifest!(SPEC);
+
+fn main(_: Args) { println!("hello"); }
+entry!(main);
+```
+
+`main` may return `()`, an exit code, or `Result<_, lichen_sdk::Error>` (the error is printed and its code is the exit code). A panic prints its message to the console and ends the app with -99.
+
+## Layers
+
+- `os::Os`: the seam to the kernel, four required methods (integer syscalls, WRITE, copy-out structs, IPC), the rest provided. `Sys` is the real `ecall`; `mock::MockOs` is a scripted kernel (handle table with kinds and rights, notifications, timers, shared memory, SBRK, clock, SVC_CONNECT rules, service servers as closures) for host tests. An app enables the `mock` feature in its dev-dependencies to test its own logic on the host.
+- `handle`: `Notify`, `Timer`, `Shm` (+ `Mapping`; `map` takes `&mut self`, one view at a time; `from_handle` is `unsafe` because the length is trusted), `Endpoint`, all owned and closed on drop. `Endpoint::send_handle` gives up ownership only when the kernel accepted the move; on failure the handle comes back with the error. Rights are checked locally first where the ABI names them (`rights::derive`, `calls::shm_map_needs`), so a refusal is an error and not a round trip.
+- `events::Hub`: one notification and its 24 bits. A service connection or a timer takes a bit from the hub, so no two share one (EBUSY otherwise). Service events are signal then pull: after a signal, drain until none is left (`Input::drain`).
+- `client::Client`: connect (manifest must name the service), protocol version negotiation from ABI_QUERY(SERVICE_VERSION), one `call` per request with transaction and op checks. `fs::Fs`, `gfx::Gfx`, `input::Input`, `system::System` are typed layers over it.
+- `time`: `Clock` over TIME_MONO and SLEEP (long sleeps are several calls), `Instant`.
+- `log`: `print!`/`println!` over WRITE (chunked at 256 bytes, no service needed) and `Logger` over the system service (`log!(logger, Level::Info, ...)`).
+- `heap`: `linked_list_allocator` (Apache-2.0 OR MIT, no default features, so no lock crate) on SBRK, grown 4 KB at a time, registered as the global allocator on the target. A refused SBRK is a null allocation, never a crash. The `heap` feature is on by default; an app that never allocates turns it off.
+
+## Building and loading addresses
+
+The SDK's `build.rs` writes `lichen-app.ld` (the layout of `v3/apps/app.ld.in`, with the ABI word from `lichen-abi`) to its OUT_DIR and adds that directory to the link search path; the app's `.cargo/config.toml` passes `-Tlichen-app.ld`. An app is linked at fixed addresses, so the environment can move it: `LICHEN_APP_TEXT`, `LICHEN_APP_DATA`, `LICHEN_APP_LEN`. The default is the QEMU harness's first slot; the gate builds `hello` at a PSRAM place and checks `lichen-pack` reports it. A test keeps the script's layout identical to `apps/app.ld.in`.
+
+After the build, `llvm-objcopy -O binary app app.bin` gives the flat image and `lichen-pack app app.bin -o app.manifest` checks it: the manifest decodes with the kernel's decoder, its ABI equals the header's, and the header's image end is the text start plus the file length.
+
+## The manifest
+
+`manifest!` encodes the blob at compile time (a bad spec is a compile error) into the ELF section `.lichen.manifest`, which the linker script keeps out of the loaded image. A host test pins the encoder to `abi::manifest::Manifest::encode` and `decode`.
+
+## Soft float versus imafc
+
+Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kernel. `riscv32imafc-unknown-none-elf` is a rustup target for the pinned toolchain (`rustup target list` shows it, so `rustup target add` suffices; not verified by a build here). In this tree the kernel has no floating-point save or restore: a grep of `v3/` finds no FP register or mstatus.FS handling, and the attacker test app notes mstatus.FS is off. So an imafc app would take an illegal-instruction trap on its first FP instruction. Moving to imafc needs, before the SDK freeze: FP context save and restore with mstatus.FS handling in the kernel, an ilp32f ABI for the SDK and every app (ilp32 and ilp32f objects do not link together), and a check of the target's tier and library support. The SDK itself uses no floating point.
+
+## What only has compile coverage
+
+`os::Sys::ipc` (the descriptor crossing, riscv32 only) and the `ecall` glue are not run on the host; the descriptor building (`os::build_desc`) and everything above the `Os` seam are. The runtime's `_start`, the panic handler and the heap's real SBRK need the badge or QEMU, which is a later step.
+
+## Gaps in the ABI contract found while writing this
+
+1. Timer deadline: `timer_set(h, deadline_lo, deadline_hi, period_us)` does not say whether the deadline is absolute TIME_MONO or relative. The SDK assumes absolute.
+2. An expired `event_wait`: the table says "bits taken", not whether a timeout is 0 or ETIMEDOUT. The SDK reads both as "no bits".
+3. The entry arguments (a0..a3 at `_start`) have no defined meaning; `rt::Args` is raw.
+4. Where the manifest blob travels with an image is open (#634); the SDK keeps it in a non-loaded ELF section.
+5. App load addresses are per slot and unknown to an out-of-tree app; the environment variables above are the stopgap, and the kernel's loader or the packaging step should own relocation or a fixed per-app address.
+6. `apps/app.ld.in` still hard-codes `LONG(1)` (decision 1 of #624); the SDK's script generates it.
+7. `abi::manifest`'s `SERVICES_ALL` is private and `Manifest::encode` is not `const`, so the SDK repeats the services mask and the layout (`manifest::Spec::encode`), pinned to the abi by a host test.
+8. (for #626) The size of a shared-memory object is not observable by its holder: SHM_MAP returns an address only and HANDLE_INFO only kind and rights. The SDK therefore computes a gfx surface's size itself (`surface_bytes`), requires the reply to agree, and checks kind and rights, but cannot confirm the object is that large. A `SHM_MAP` that returns the mapped length (or a size in `HANDLE_INFO`) would close this; `Shm::from_handle` stays `unsafe` until then.
