@@ -107,6 +107,9 @@ impl Services for Echo {
         self.closed += 1;
     }
 
+    /// Echo only ever gives the caller's own handle back, which never comes here.
+    fn rejected(&mut self, _svc: u16, _give: Moved) {}
+
     fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
         if core::mem::take(&mut self.release) {
             for h in self.held.iter_mut() {

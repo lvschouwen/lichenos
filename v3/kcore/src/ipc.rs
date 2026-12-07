@@ -275,6 +275,10 @@ pub trait Services {
     fn cancel(&mut self, svc: u16, p: usize) -> Moved;
     /// The connection's last handle is gone (PEER_CLOSED for an in-kernel service).
     fn closed(&mut self, svc: u16, c: &ConnInfo);
+    /// A handle of the service's own that a reply gave could not reach the caller (its buffer was too small, it had
+    /// no free slot, or the call was a SEND): it is the service's again (#632, #626). The caller's own moved handle
+    /// never comes here: it goes back to the caller.
+    fn rejected(&mut self, svc: u16, give: Moved);
     fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent));
 }
 
@@ -292,6 +296,7 @@ impl Services for NoServices {
         Moved::NONE
     }
     fn closed(&mut self, _: u16, _: &ConnInfo) {}
+    fn rejected(&mut self, _: u16, _: Moved) {}
     fn poll(&mut self, _: &mut dyn FnMut(u16, SvcEvent)) {}
 }
 
@@ -316,10 +321,11 @@ enum W {
         token: u32,
         rx: Rx,
     },
-    /// Held by the service of connection `conn`.
+    /// Held by the service of connection `conn`; `own` is the handle the caller moved with the call.
     Held {
         conn: u8,
         rx: Option<Rx>,
+        own: Moved,
     },
 }
 
@@ -631,34 +637,59 @@ impl<const P: usize> Router<P> {
         let info = self.info(i, who);
         let out = svc.call(self.conns[i].service, &info, port.buf(p), len as usize, moved, call.is_none());
         match out {
-            SvcOut::Hold => self.park(p, W::Held { conn: i as u8, rx: call }),
+            SvcOut::Hold => self.park(p, W::Held { conn: i as u8, rx: call, own: moved }),
             SvcOut::Fail(e) => port.answer(p, Answer::back(e, moved)),
-            SvcOut::Reply { len, give } => self.svc_reply(p, call, len, give, port),
+            SvcOut::Reply { len, give } => {
+                if let Some(g) = self.svc_reply(p, call, len, give, moved, port) {
+                    svc.rejected(self.conns[i].service, g);
+                }
+            }
         }
         self.poll(svc, port);
     }
 
     /// A service's reply to place `p` (now, or a held call later).
-    fn svc_reply(&mut self, p: usize, call: Option<Rx>, len: u32, give: Moved, port: &mut impl Port) {
-        let a = match call {
-            // IPC_SEND: no reply bytes; a handle the service gives back is the caller's own
-            None => Answer::back(0, give),
-            Some(rx) if len > rx.cap => {
-                // a service object would be lost here: only the caller's own moved handle is ever given (echo)
-                Answer { a0: err::E2BIG, out: Some(Out { len, ..Out::default() }), ..Answer::back(0, give) }
+    /// A service's reply to place `p` (now, or a held call later); `own` is the handle the caller moved with the call.
+    /// A reply the caller can take is delivered with its handle. One it cannot (a SEND, a buffer too small, no free
+    /// slot): the caller's own handle goes back to it, a handle of the service's is returned here for
+    /// `Services::rejected`.
+    fn svc_reply(
+        &mut self,
+        p: usize,
+        call: Option<Rx>,
+        len: u32,
+        give: Moved,
+        own: Moved,
+        port: &mut impl Port,
+    ) -> Option<Moved> {
+        let a0 = match call {
+            None => 0,
+            Some(rx) if len > rx.cap => err::E2BIG,
+            Some(rx) if give.is_some() && !rx.take => err::EMFILE,
+            Some(_) => {
+                let a = Answer { a0: 0, out: Some(Out { len, ..Out::default() }), give, returned: false, copy: true };
+                self.done(p, a, port);
+                return None;
             }
-            Some(rx) if give.is_some() && !rx.take => Answer { a0: err::EMFILE, ..Answer::back(0, give) },
-            Some(_) => Answer { a0: 0, out: Some(Out { len, ..Out::default() }), give, returned: false, copy: true },
         };
-        self.done(p, a, port);
+        let out = (a0 == err::E2BIG).then_some(Out { len, ..Out::default() });
+        // the caller's own handle comes back to it; one the service consumed (gave nothing back) stays the service's
+        let back = if give.is_some() && give == own { own } else { Moved::NONE };
+        self.done(p, Answer { a0, out, ..Answer::back(0, back) }, port);
+        (give.is_some() && give != own).then_some(give)
     }
 
     /// The services' deferred replies and signals, and signals that found no room before.
     pub fn poll(&mut self, svc: &mut impl Services, port: &mut impl Port) {
-        svc.poll(&mut |_, e| match e {
+        let mut rejected = [None; CONN_MAX];
+        let mut n = 0;
+        svc.poll(&mut |s, e| match e {
             SvcEvent::Reply { p, len, give } => {
-                if let Some(W::Held { rx, .. }) = self.waits.get(p).map(|w| w.w) {
-                    self.svc_reply(p, rx, len, give, port);
+                if let Some(W::Held { rx, own, .. }) = self.waits.get(p).map(|w| w.w) {
+                    if let (Some(g), Some(slot)) = (self.svc_reply(p, rx, len, give, own, port), rejected.get_mut(n)) {
+                        *slot = Some((s, g));
+                        n += 1;
+                    }
                 }
             }
             SvcEvent::Signal { conn } => {
@@ -667,6 +698,9 @@ impl<const P: usize> Router<P> {
                 }
             }
         });
+        for (s, g) in rejected.iter().flatten() {
+            svc.rejected(*s, *g);
+        }
         self.flush_signals(port);
     }
 

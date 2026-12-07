@@ -867,6 +867,67 @@ fn invariant_a_moved_handle_is_in_one_table() {
     s.refs_add_up().unwrap();
 }
 
+/// A service that gives a handle of its own (`OWN`) with every reply and records what came back to it.
+#[derive(Default)]
+struct Giver {
+    rejected: std::vec::Vec<Moved>,
+}
+const OWN: Moved = Moved { kind: Kind::Notify as u8, object: 9, rights: WAIT };
+impl Services for Giver {
+    fn exists(&self, s: u16) -> bool {
+        s == id::ECHO
+    }
+    fn call(&mut self, _: u16, _: &ConnInfo, _: &mut [u8; MSG_MAX], len: usize, _: Moved, _: bool) -> SvcOut {
+        SvcOut::Reply { len: len as u32, give: OWN }
+    }
+    fn cancel(&mut self, _: u16, _: usize) -> Moved {
+        Moved::NONE
+    }
+    fn closed(&mut self, _: u16, _: &ConnInfo) {}
+    fn rejected(&mut self, _: u16, give: Moved) {
+        self.rejected.push(give);
+    }
+    fn poll(&mut self, _: &mut dyn FnMut(u16, SvcEvent)) {}
+}
+
+/// #632/#626: a handle of the service's own that the caller cannot take (a SEND, a reply too long, no free slot) goes
+/// back to the service (`Services::rejected`), never into the caller's lent slot; the caller's own handle goes back
+/// to the caller.
+#[test]
+fn a_service_handle_the_caller_cannot_take_is_rejected() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = Giver::default();
+    let mut w = Wire { bounce: [[0; MSG_MAX]; P], back: VecDeque::new(), answers: [0; P] };
+    let who = Caller { pid: 0x101, services: 1 << id::ECHO, ..Caller::default() };
+    r.request(1, who, Req::Connect { service: id::ECHO, badge: 1 }, &mut svc, &mut w);
+    let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
+    let conn = a.a0 as u32;
+    let mine = Moved { kind: Kind::Notify as u8, object: 3, rights: WAIT };
+    let cases = [
+        (None, 0),                                                     // a SEND
+        (Some(Rx { cap: 2, take: true, poll: false }), err::E2BIG),    // too long
+        (Some(Rx { cap: 64, take: false, poll: false }), err::EMFILE), // no slot
+    ];
+    for (call, want) in cases {
+        r.request(1, who, Req::Send { id: conn, len: 8, moved: mine, call }, &mut svc, &mut w);
+        let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
+        assert_eq!(a.a0, want);
+        assert!(!a.returned && !a.give.is_some(), "the service kept the caller's handle; nothing into its lent slot");
+    }
+    assert_eq!(svc.rejected, [OWN; 3], "each refused service handle went back to the service");
+    // and one the caller can take is delivered
+    r.request(
+        1,
+        who,
+        Req::Send { id: conn, len: 8, moved: Moved::NONE, call: Some(Rx { cap: 64, take: true, poll: false }) },
+        &mut svc,
+        &mut w,
+    );
+    let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
+    assert_eq!((a.a0, a.give, a.returned), (0, OWN, false));
+    assert_eq!(svc.rejected.len(), 3);
+}
+
 #[test]
 fn unused_imports_stay_honest() {
     let _ = (RECV, SIGNAL, Moved::NONE, Rx::default());
