@@ -132,7 +132,14 @@ fn clocks(con: &mut Uart) -> (u32, bool) {
     con.hex32(unsafe { hw::rd(clock::MODEM_LPCON_I2C_MST_CLK_CONF) });
     con.put(b'\n');
     Uart::drain();
-    clock::mspi_80();
+    // IDF rtc_clk_init's order: the analog side, the regulator, the MSPI divider, then the CPU
+    if let Err(e) = clock::analog_init() {
+        clock_fail(con, e);
+        // SAFETY: PCR clock registers, reads.
+        let mhz =
+            unsafe { boot_core::c6clock::cpu_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_CPU_FREQ_CONF)) };
+        return (mhz, false);
+    }
     let bias = clock::regulator_for_160();
     con.puts("clock: hp regulator dbias ");
     con.dec(bias.0);
@@ -143,6 +150,7 @@ fn clocks(con: &mut Uart) -> (u32, bool) {
     con.puts(" sys3 ");
     con.hex32(bias.3);
     con.line(", read only)");
+    clock::mspi_80();
     match clock::cpu_160() {
         Ok(r) => {
             flash::clock_80();
@@ -160,24 +168,7 @@ fn clocks(con: &mut Uart) -> (u32, bool) {
             (r.mhz, true)
         }
         Err(e) => {
-            con.puts("clock: FAIL ");
-            match e {
-                clock::ClockError::RegI2c { reg } => {
-                    con.puts("analog i2c busy at bbpll reg ");
-                    con.dec(reg as u32);
-                }
-                clock::ClockError::Readback { reg, read } => {
-                    con.puts("bbpll reg ");
-                    con.dec(reg as u32);
-                    con.puts(" read back ");
-                    con.hex_bytes(&[read]);
-                }
-                clock::ClockError::PllCal { conf0 } => {
-                    con.puts("bbpll calibration timeout, ana_conf0 ");
-                    con.hex32(conf0);
-                }
-            }
-            con.line(", cpu stays on the ROM clock");
+            clock_fail(con, e);
             // SAFETY: PCR clock registers, reads.
             let mhz = unsafe {
                 boot_core::c6clock::cpu_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_CPU_FREQ_CONF))
@@ -185,6 +176,33 @@ fn clocks(con: &mut Uart) -> (u32, bool) {
             (mhz, false)
         }
     }
+}
+
+/// `clock: FAIL <which step>, cpu stays on the ROM clock`: the step names the regi2c block and register, or the
+/// calibration with ANA_CONF0, so one bench run says which part of the analog sequence failed.
+fn clock_fail(con: &mut Uart, e: clock::ClockError) {
+    con.puts("clock: FAIL ");
+    match e {
+        clock::ClockError::RegI2c { block, reg } => {
+            con.puts("analog i2c busy at block ");
+            con.hex_bytes(&[block]);
+            con.puts(" reg ");
+            con.dec(reg as u32);
+        }
+        clock::ClockError::Readback { block, reg, read } => {
+            con.puts("block ");
+            con.hex_bytes(&[block]);
+            con.puts(" reg ");
+            con.dec(reg as u32);
+            con.puts(" read back ");
+            con.hex_bytes(&[read]);
+        }
+        clock::ClockError::PllCal { conf0 } => {
+            con.puts("bbpll calibration timeout, ana_conf0 ");
+            con.hex32(conf0);
+        }
+    }
+    con.line(", cpu stays on the ROM clock");
 }
 
 /// Three agreeing RDIDs (boot_core::boot::jedec_agreed) and the status registers, read before anything is written.

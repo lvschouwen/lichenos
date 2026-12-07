@@ -35,10 +35,12 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
    so a kernel that dies after its ID line does not look alive to the P4. The kernel clears the count after 10 s up.
 3. MSPI_FAST divider 6 (480/6 = 80 MHz once on the PLL); the HP regulator bias as IDF's `rtc_clk_init` (eFuse
    ACTIVE_HP/LP_DBIAS + 2, defaults 25/26; two eFuse read registers, never a write); CPU to the PLL, 160 MHz (BBPLL
-   configured and calibrated only if the ROM left the CPU on XTAL, which the badge's ROM does: first the analog I2C
-   master is ungated in the PMU's active state, as IDF's `rtc_clk_init` and esp-hal do (bench 2026-12-07: without it
-   the calibration timed out), and every BBPLL register write is read back). Only after that works: the ROM's SPI divider 1 and
-   the 80 MHz dummy fix. A failed switch leaves the flash path as the ROM set it.
+   configured and calibrated only if the ROM left the CPU on XTAL, which the badge's ROM does). The order is IDF
+   `rtc_clk_init`'s: the analog side first (the I2C master ungated in the PMU's active state, its clock on with the
+   160 MHz source, the digital regulator's ENIF_RTC/DIG_DREG set), then the regulator bias, the MSPI divider and the
+   CPU. Every regi2c write is read back, and a failure names the block and register (`clock: FAIL ...`; bench
+   2026-12-07: the first build skipped the analog steps and the calibration timed out). Only after that works: the
+   ROM's SPI divider 1 and the 80 MHz dummy fix. A failed switch leaves the flash path as the ROM set it.
 4. Flash: three agreeing RDIDs and SR1/2/3, printed before any write. The flash clock is read back from the registers.
 5. QIO only with a working clock switch and the flash at 80 MHz (else `clock-failed`), for a part on
    `boot_core::c6flash::QE_PARTS` (else `unknown-part`; there is no default entry). The status write
@@ -56,7 +58,8 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
 - `v3/c6/sched` (host-tested, no unsafe): a fixed table of 8 threads, priorities 0..15 (0 = idle), the highest ready
   priority runs, least recently run first among equals, a 10 ms slice, sleep by absolute tick, block/wake (a wake that
   outranks the current thread switches at once).
-- Tick: SYSTIMER alarm 0, 1 kHz, routed to CPU interrupt 9 on the PLIC (level, priority 2, threshold 1). mtvec is
+- Tick: SYSTIMER alarm 0, 1 kHz, routed to CPU interrupt 9 on the PLIC (level, priority 2, threshold 1) with the
+  line's `mie` bit set (on the C6 both are needed; bench 2026-12-07: with `mie` 0 the tick never trapped). mtvec is
   vectored: 32 four-byte jumps to one trap path that saves a 144-byte frame on the thread's stack, runs the scheduler
   on the kernel stack and resumes whichever frame it picks. Threads call yield, sleep and exit by `ecall`.
 - RWDT: re-armed to 1 s at the first tick and fed by every tick (interrupts alive). MWDT0 (TIMG0, 5 s, RESET_SYSTEM,

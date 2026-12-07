@@ -29,8 +29,9 @@ const UPDATE_DIG_ICG_MODEM_EN: u32 = 1 << 31;
 const UPDATE_DIG_ICG_SWITCH: u32 = 1 << 28;
 const MODEM_LPCON_CLK_CONF_POWER_ST: usize = 0x600A_F000 + 0x20;
 const MODEM_SYSCON_CLK_CONF_POWER_ST: usize = 0x600A_9800 + 0x0C;
-/// MODEM_LPCON_I2C_MST_CLK_CONF_REG (bit 0 CLK_I2C_MST_SEL_160M): reported, left as the ROM set it.
+/// MODEM_LPCON_I2C_MST_CLK_CONF_REG (bit 0 CLK_I2C_MST_SEL_160M): reported as found, then set (analog_init).
 pub const MODEM_LPCON_I2C_MST_CLK_CONF: usize = 0x600A_F000 + 0x10;
+const I2C_MST_SEL_160M: u32 = 1;
 const CLK_I2C_MST_EN: u32 = 1 << 2;
 const I2C_ANA_MST: usize = 0x600A_F800;
 const I2C0_CTRL: usize = I2C_ANA_MST;
@@ -41,11 +42,17 @@ const BBPLL_STOP_FORCE_HIGH: u32 = 1 << 2;
 const BBPLL_STOP_FORCE_LOW: u32 = 1 << 3;
 const BBPLL_CAL_DONE: u32 = 1 << 24;
 const REGI2C_BUSY: u32 = 1 << 25;
-/// ANA_CONF2 bit 9 REGI2C_BBPLL_MST_SEL: set routes the BBPLL to I2C master 0 (regi2c_impl.c regi2c_enable_block).
-const BBPLL_MST_SEL: u32 = 1 << 9;
-/// ANA_CONF1 for the BBPLL: every slave's read mask set but bit 7 (REGI2C_BBPLL_RD_MASK over I2C_ANA_MST_ANA_CONF1_M
-/// = 0xFFFFFF).
-const BBPLL_RD_MASK: u32 = 0x00FF_FFFF & !(1 << 7);
+/// A regi2c slave block (IDF esp32c6 regi2c_impl.c `regi2c_enable_block`): its id, its ANA_CONF2 master-select bit (set
+/// routes it to I2C master 0, else master 1) and its ANA_CONF1 read-enable bit (cleared for the selected block, every
+/// other bit of I2C_ANA_MST_ANA_CONF1_M = 0xFFFFFF set).
+#[derive(Clone, Copy)]
+struct Block {
+    id: u8,
+    mst_sel: u32,
+    rd_bit: u32,
+}
+const BBPLL: Block = Block { id: REGI2C_BBPLL, mst_sel: 1 << 9, rd_bit: 1 << 7 };
+const DIG_REG: Block = Block { id: cc::REGI2C_DIG_REG, mst_sel: 1 << 12, rd_bit: 1 << 10 };
 
 /// What the clock switch found and did, for the stage's lines.
 pub struct ClockReport {
@@ -57,10 +64,10 @@ pub struct ClockReport {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ClockError {
-    /// The analog I2C master stayed busy (at BBPLL register `reg`).
-    RegI2c { reg: u8 },
-    /// BBPLL register `reg` read back `read`: the write did not land.
-    Readback { reg: u8, read: u8 },
+    /// The analog I2C master stayed busy (block `block`, register `reg`).
+    RegI2c { block: u8, reg: u8 },
+    /// Register `reg` of block `block` read back `read`: the write did not land.
+    Readback { block: u8, reg: u8, read: u8 },
     /// The BBPLL calibration did not finish in 10 ms; I2C_ANA_MST_ANA_CONF0 as it was then.
     PllCal { conf0: u32 },
 }
@@ -131,14 +138,12 @@ pub fn cpu_160() -> Result<ClockReport, ClockError> {
 unsafe fn bbpll_480() -> Result<(), ClockError> {
     // SAFETY: as the caller promises; the registers as listed above.
     unsafe {
-        icg_preinit();
         wr(PMU_IMM_HP_CK_POWER, TIE_HIGH_XPD_BB_I2C | TIE_HIGH_XPD_BBPLL | TIE_HIGH_XPD_BBPLL_I2C);
         wr(PMU_IMM_HP_CK_POWER, TIE_HIGH_GLOBAL_BBPLL_ICG);
-        wr(MODEM_LPCON_CLK_CONF, rd(MODEM_LPCON_CLK_CONF) | CLK_I2C_MST_EN);
         // calibration start (clk_ll_bbpll_calibration_start), the analog values, wait, stop
         wr(ANA_CONF0, (rd(ANA_CONF0) & !BBPLL_STOP_FORCE_HIGH) | BBPLL_STOP_FORCE_LOW);
         for w in cc::BBPLL_480M_XTAL40 {
-            regi2c_write(w)?;
+            regi2c_write(BBPLL, w)?;
         }
         // bounded by spins, not SYSTIMER (it may not run): 1_000_000 register reads is well over 10 ms at 40 MHz
         let mut spins = 0u32;
@@ -157,8 +162,25 @@ unsafe fn bbpll_480() -> Result<(), ClockError> {
     }
 }
 
-/// The analog I2C master's clock ungated in the PMU's active state, applied at once (rev: bench 2026-12-07, the
-/// calibration timeout). Only the modem ICG fields change.
+/// The analog side as IDF's rtc_clk_init (and bootloader_hardware_init before it) prepares it, before the regulator
+/// step and any clock change: the I2C master's clock ungated in the PMU's active state (the ICG preinit), its clock
+/// enabled with the 160 MHz source selected (`CLK_I2C_MST_EN`, `CLK_I2C_MST_SEL_160M`, as IDF and esp-hal set them
+/// unconditionally), and the digital regulator's ENIF_RTC_DREG / ENIF_DIG_DREG set (`I2C_DIG_REG` reg 5 and 7, bit 7).
+/// Bench 2026-12-07: without these the BBPLL calibration timed out.
+pub fn analog_init() -> Result<(), ClockError> {
+    // SAFETY: the registers listed above, in IDF's order; nothing else uses them while the stage runs.
+    unsafe {
+        icg_preinit();
+        wr(MODEM_LPCON_CLK_CONF, rd(MODEM_LPCON_CLK_CONF) | CLK_I2C_MST_EN);
+        wr(MODEM_LPCON_I2C_MST_CLK_CONF, rd(MODEM_LPCON_I2C_MST_CLK_CONF) | I2C_MST_SEL_160M);
+        for w in cc::DIG_REG_ENIF {
+            regi2c_write(DIG_REG, w)?;
+        }
+    }
+    Ok(())
+}
+
+/// The analog I2C master's clock ungated in the PMU's active state, applied at once. Only the modem ICG fields change.
 unsafe fn icg_preinit() {
     // SAFETY: PMU and MODEM_LPCON/MODEM_SYSCON clock-gating registers, as IDF's rtc_clk_init writes them first.
     unsafe {
@@ -172,25 +194,25 @@ unsafe fn icg_preinit() {
 
 /// One masked regi2c write to the BBPLL block (IDF regi2c_impl.c `_regi2c_impl_write_mask`): select the block, read
 /// the register, merge the field, write it back, read it back (boot_core::c6clock::regi2c_field_ok).
-unsafe fn regi2c_write(w: RegI2cWrite) -> Result<(), ClockError> {
-    // SAFETY: the analog I2C master registers; the caller enabled its clock.
+unsafe fn regi2c_write(b: Block, w: RegI2cWrite) -> Result<(), ClockError> {
+    // SAFETY: the analog I2C master registers; analog_init enabled its clock.
     unsafe {
-        let ctrl = I2C0_CTRL + if rd(ANA_CONF2) & BBPLL_MST_SEL != 0 { 0 } else { 4 };
-        wr(ANA_CONF1, BBPLL_RD_MASK);
-        let busy = ClockError::RegI2c { reg: w.reg };
+        let ctrl = I2C0_CTRL + if rd(ANA_CONF2) & b.mst_sel != 0 { 0 } else { 4 };
+        wr(ANA_CONF1, 0x00FF_FFFF & !b.rd_bit);
+        let busy = ClockError::RegI2c { block: b.id, reg: w.reg };
         idle(ctrl).ok_or(busy)?;
-        wr(ctrl, cc::regi2c_ctrl(REGI2C_BBPLL, w.reg, None));
+        wr(ctrl, cc::regi2c_ctrl(b.id, w.reg, None));
         idle(ctrl).ok_or(busy)?;
         let old = ((rd(ctrl) >> 16) & 0xFF) as u8;
-        wr(ctrl, cc::regi2c_ctrl(REGI2C_BBPLL, w.reg, Some(cc::regi2c_merge(old, w))));
+        wr(ctrl, cc::regi2c_ctrl(b.id, w.reg, Some(cc::regi2c_merge(old, w))));
         idle(ctrl).ok_or(busy)?;
-        wr(ctrl, cc::regi2c_ctrl(REGI2C_BBPLL, w.reg, None));
+        wr(ctrl, cc::regi2c_ctrl(b.id, w.reg, None));
         idle(ctrl).ok_or(busy)?;
         let read = ((rd(ctrl) >> 16) & 0xFF) as u8;
         if cc::regi2c_field_ok(w, read) {
             Ok(())
         } else {
-            Err(ClockError::Readback { reg: w.reg, read })
+            Err(ClockError::Readback { block: b.id, reg: w.reg, read })
         }
     }
 }
