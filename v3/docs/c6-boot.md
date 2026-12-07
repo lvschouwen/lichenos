@@ -35,7 +35,9 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
    so a kernel that dies after its ID line does not look alive to the P4. The kernel clears the count after 10 s up.
 3. MSPI_FAST divider 6 (480/6 = 80 MHz once on the PLL); the HP regulator bias as IDF's `rtc_clk_init` (eFuse
    ACTIVE_HP/LP_DBIAS + 2, defaults 25/26; two eFuse read registers, never a write); CPU to the PLL, 160 MHz (BBPLL
-   configured and calibrated only if the ROM left the CPU on XTAL). Only after that works: the ROM's SPI divider 1 and
+   configured and calibrated only if the ROM left the CPU on XTAL, which the badge's ROM does: first the analog I2C
+   master is ungated in the PMU's active state, as IDF's `rtc_clk_init` and esp-hal do (bench 2026-12-07: without it
+   the calibration timed out), and every BBPLL register write is read back). Only after that works: the ROM's SPI divider 1 and
    the 80 MHz dummy fix. A failed switch leaves the flash path as the ROM set it.
 4. Flash: three agreeing RDIDs and SR1/2/3, printed before any write. The flash clock is read back from the registers.
 5. QIO only with a working clock switch and the flash at 80 MHz (else `clock-failed`), for a part on

@@ -6,6 +6,27 @@ fn the_c6_verbs_parse() {
     assert_eq!(parse("c6 write c6img"), Ok(C6Cmd::WriteC6img));
     assert_eq!(parse("c6 status"), Ok(C6Cmd::Status));
     assert_eq!(parse("c6 sdio"), Ok(C6Cmd::Sdio));
+    assert_eq!(parse("c6 log 30"), Ok(C6Cmd::Log(30)));
+    assert_eq!(parse("c6 log 120"), Ok(C6Cmd::Log(LOG_MAX_S)));
+}
+
+#[test]
+fn the_log_window_is_bounded() {
+    use ParseError::*;
+    for (l, e) in [
+        ("c6 log", MissingArg),
+        ("c6 log 0", BadArg),
+        ("c6 log 121", BadArg),
+        ("c6 log x", BadArg),
+        ("c6 log -1", BadArg),
+        ("c6 log 30 more", ExtraArgs),
+    ] {
+        assert_eq!(parse(l), Err(e), "{l}");
+    }
+    // like every job but `status`, it waits for an idle bench (a ROM job owns UART1)
+    let busy = State { busy: true, ..State::new() };
+    assert_eq!(check(&C6Cmd::Log(30), &busy), Err("busy"));
+    assert_eq!(check(&C6Cmd::Log(30), &State::new()), Ok(()));
 }
 
 #[test]
