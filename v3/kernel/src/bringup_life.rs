@@ -90,6 +90,8 @@ mod stage {
         done: Option<[u32; 6]>,
         /// Ends nobody asked for (a worker that ended by itself: its canary or handle check failed).
         stray: u32,
+        /// How long the last `start_with` took on core 0 (prepare and post, not core 1's install), µs.
+        start_us: u64,
     }
 
     impl Driver<'_> {
@@ -141,9 +143,10 @@ mod stage {
         /// Start `img` as process `i` under `grant` (a heap grant, #750) and wait for core 1's reply.
         fn start_img(&mut self, i: usize, name: &'static str, img: &[u8], args: [usize; 4], grant: Grant) -> bool {
             self.started[i] = None;
-            reaper::start_with(self.l, i, name, img, args, grant).is_ok()
-                && self.wait(STEP_MS, |d| d.started[i].is_some())
-                && self.started[i] == Some(true)
+            let t0 = hw::clint::mtime();
+            let posted = reaper::start_with(self.l, i, name, img, args, grant).is_ok();
+            self.start_us = crate::timebase::ticks_to_us(hw::clint::mtime() - t0);
+            posted && self.wait(STEP_MS, |d| d.started[i].is_some()) && self.started[i] == Some(true)
         }
         /// Wait for process `i`'s end, then for its reap. Returns the end.
         fn end_and_reap(&mut self, i: usize) -> Option<End> {
@@ -216,6 +219,7 @@ mod stage {
             freed: 0,
             done: None,
             stray: 0,
+            start_us: 0,
         };
         d.wait(50, |_| false);
         begin("life.resident");
@@ -400,29 +404,32 @@ mod stage {
         );
     }
 
-    /// The rogue's heap grant (#750): above the default, so it gets a heap block, and not a power of two, so the block
-    /// (4 MB, first-fit at the band's start: the workers hold none) is larger than what SBRK gives.
+    /// The rogue's heap grants (#750): above the default, so it gets a heap block. 3 MB is not a power of two, so its
+    /// block (4 MB, first-fit at the band's start: the workers hold none) is larger than what SBRK gives; 16 MB is the
+    /// cap, the largest block and the longest zeroing (rev-750 L3: its start and reap are timed).
     const HEAP_GRANT: u32 = 3 << 20;
+    const HEAP_CASES: [(&str, u32, usize); 4] = [
+        ("life.heap", HEAP_GRANT, rogue::HEAP_EXIT),
+        ("life.heap_kill", HEAP_GRANT, rogue::HEAP_SPIN),
+        ("life.heap_fault", HEAP_GRANT, rogue::HEAP_PAST),
+        ("life.heap_cap", lichen_abi::manifest::HEAP_GRANT_MAX, rogue::HEAP_EXIT),
+    ];
 
-    /// The rogue on a heap block, one life per end kind (#750): its SBRK past the data place works up to the grant and
-    /// no further (exit 0), it is killed holding the block, and a store at the block's end faults. While it spins the
+    /// The rogue on a heap block, one life per case (#750): its SBRK past the data place works up to the grant and no
+    /// further (exit 0), it is killed holding the block, and a store at the block's end faults. While it spins the
     /// counters hold its two place blocks and the heap block (the quota); after each reap they are the workers' alone
     /// again, and the workers (resident) are alive throughout.
     fn heap_rows(t: &mut Tally, d: &mut Driver, m1: Mem) {
-        let b = Grant::builtin();
-        let grant = Grant { limits: lichen_abi::manifest::Limits { heap_max: HEAP_GRANT, ..b.limits }, ..b };
-        let len = heap::block_len(HEAP_GRANT).ok().flatten().unwrap_or(0);
-        let end = heap::u_base(heap::BAND) + len;
-        let held = Mem { bytes: m1.bytes + QUOTA + len, blocks: m1.blocks + 3 };
-        let cases = [
-            ("life.heap", rogue::HEAP_EXIT),
-            ("life.heap_kill", rogue::HEAP_SPIN),
-            ("life.heap_fault", rogue::HEAP_PAST),
-        ];
-        for (id, then) in cases {
+        for (id, heap_max, then) in HEAP_CASES {
             begin(id);
+            let b = Grant::builtin();
+            let grant = Grant { limits: lichen_abi::manifest::Limits { heap_max, ..b.limits }, ..b };
+            let len = heap::block_len(heap_max).ok().flatten().unwrap_or(0);
+            let end = heap::u_base(heap::BAND.next_multiple_of(len.max(1))) + len;
+            let held = Mem { bytes: m1.bytes + QUOTA + len, blocks: m1.blocks + 3 };
             d.freed &= !(1 << ROGUE);
-            let started = d.start_img(ROGUE, "rogue", IMAGES[ROGUE], [rogue::HEAP, HEAP_GRANT as usize, then, 0], grant);
+            let started = d.start_img(ROGUE, "rogue", IMAGES[ROGUE], [rogue::HEAP, heap_max as usize, then, 0], grant);
+            let start_us = d.start_us;
             let during = reaper::mem();
             if started && then == rogue::HEAP_SPIN {
                 d.wait(5, |_| false);
@@ -445,13 +452,21 @@ mod stage {
                 format_args!(
                     "rogue heap grant {} KB (block {} KB, end {end:#x}): started {started}, end {ended:?}, reaped; \
                      mem while it ran {} KB in {} blocks, after {} KB in {}",
-                    HEAP_GRANT / 1024,
+                    heap_max / 1024,
                     len / 1024,
                     during.bytes / 1024,
                     during.blocks,
                     m.bytes / 1024,
                     m.blocks
                 ),
+            );
+            // core 0 is busy for each: the start's prepare (alloc and zeroing of dirty pages, load, view) and the reap
+            // (release_owner: the zeroing of every block), both inside its serve loop
+            crate::kprintln!(
+                "PERF mem.heap_block row={id} grant_kb={} block_kb={} start_us={start_us} reap_us={}",
+                heap_max / 1024,
+                len / 1024,
+                reaper::last_reap_us()
             );
         }
     }
