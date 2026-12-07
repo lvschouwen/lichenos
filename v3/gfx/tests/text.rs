@@ -22,6 +22,19 @@ fn reference<D: DrawTarget<Color = Rgb565>>(
     font: &embedded_graphics::mono_font::MonoFont,
     scale: i32,
 ) {
+    reference_colours(f, pos, s, font, scale, FG, BG);
+}
+
+/// `reference` with chosen colours.
+fn reference_colours<D: DrawTarget<Color = Rgb565>>(
+    f: &mut D,
+    pos: Point,
+    s: &str,
+    font: &embedded_graphics::mono_font::MonoFont,
+    scale: i32,
+    fg: Rgb565,
+    bg: Rgb565,
+) {
     struct S<'a, D>(&'a mut D, i32);
     impl<D> OriginDimensions for S<'_, D> {
         fn size(&self) -> Size {
@@ -40,7 +53,7 @@ fn reference<D: DrawTarget<Color = Rgb565>>(
             Ok(())
         }
     }
-    let st = MonoTextStyleBuilder::new().font(font).text_color(FG).background_color(BG).build();
+    let st = MonoTextStyleBuilder::new().font(font).text_color(fg).background_color(bg).build();
     let _ = Text::with_baseline(s, pos / scale, st, Baseline::Top).draw(&mut S(f, scale));
 }
 
@@ -68,7 +81,9 @@ fn the_blitter_matches_embedded_graphics_everywhere() {
         let font = if k % 3 == 0 { &FONT_6X10 } else { &FONT_10X20 };
         // inside, partly off every edge, and not a multiple of the scale
         let pos = Point::new(rnd(900) - 100, rnd(900) - 100);
-        let s = ["Hi", "lichen", "a\nb\t~\u{e9}", "", "Build 0123456789 abcdefghij"][k % 5];
+        let s =
+            ["Hi", "lichen", "a\nb\t~\u{e9}", "", "Build 0123456789 abcdefghij", "aab  b   ", "up 1:02:03          "]
+                [k % 7];
         let (mut a, mut b) = (vec![0xBEEFu16; 720 * 720], vec![0xBEEFu16; 720 * 720]);
         let (mut wa, mut wb) = (Wb(vec![]), Wb(vec![]));
         let mut ga = FrameMut::new(frame(&mut a), &mut wa);
@@ -81,6 +96,28 @@ fn the_blitter_matches_embedded_graphics_everywhere() {
         assert!(a == b, "pixels differ: {s:?} at {pos:?} scale {scale}");
         assert_eq!(ra, rb, "dirty rows differ: {s:?} at {pos:?} scale {scale}");
     }
+}
+
+/// The repeated-character skip (#700 L1): runs of equal characters, then the same text again with another colour
+/// and scale (the decoded glyph must not leak between calls or between runs).
+#[test]
+fn repeated_characters_and_changed_runs_match_embedded_graphics() {
+    let (mut a, mut b) = (vec![0xBEEFu16; 720 * 720], vec![0xBEEFu16; 720 * 720]);
+    let mut fb = frame(&mut b);
+    for (s, x, y, sc, font) in [
+        ("aab  b   ", 20, 20, 1, &FONT_10X20),
+        ("aab  b   ", 20, 60, 2, &FONT_10X20),
+        ("   x   ", 20, 120, 3, &FONT_6X10),
+        ("ab", 20, 200, 1, &FONT_6X10),
+        ("ab", 20, 230, 1, &FONT_10X20),
+    ] {
+        reference(&mut frame(&mut a), Point::new(x, y), s, font, sc);
+        draw_text(&mut fb, Point::new(x, y), s, font, sc as u32, FG, Some(BG));
+    }
+    // colour only: the same text, other colours, drawn by the blitter over itself
+    draw_text(&mut fb, Point::new(20, 20), "aab  b   ", &FONT_10X20, 1, BG, Some(FG));
+    reference_colours(&mut frame(&mut a), Point::new(20, 20), "aab  b   ", &FONT_10X20, 1, BG, FG);
+    assert!(a == b);
 }
 
 #[test]
@@ -197,10 +234,13 @@ fn the_wide_fill_matches_the_pixel_fill() {
         {
             let r = Rectangle::new(Point::new(x, y), Size::new(w, h));
             let (mut a, mut b) = (vec![0u16; len], vec![0u16; len]);
-            let mut fa = Frame::new(&mut a, stride).unwrap();
-            let mut fb = Frame::new(&mut b, stride).unwrap();
+            let (mut wa, mut wb) = (Wb(vec![]), Wb(vec![]));
+            let mut fa = FrameMut::new(Frame::new(&mut a, stride).unwrap(), &mut wa);
+            let mut fb = FrameMut::new(Frame::new(&mut b, stride).unwrap(), &mut wb);
             fa.fill_solid(&r, c).unwrap();
             fb.draw_iter(r.points().map(|p| Pixel(p, c))).unwrap();
+            drop((fa, fb));
+            assert_eq!(wa.0, wb.0, "dirty rows: stride {stride} len {len} rect {r:?}");
             assert!(a == b, "stride {stride} len {len} rect {r:?}");
         }
     }

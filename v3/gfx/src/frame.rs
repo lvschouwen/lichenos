@@ -75,8 +75,9 @@ impl<'a> Frame<'a> {
             let (start, end) = (r0.saturating_mul(self.stride), r1.saturating_mul(self.stride).min(len));
             if start < end {
                 fill_u16(&mut self.pix[start..end], raw);
-                self.dirty =
-                    Some(self.dirty.map_or((r0 as u32, r1 as u32), |(a, b)| (a.min(r0 as u32), b.max(r1 as u32))));
+                // Only the rows the (possibly clipped) span reached; a partly written last row counts, as per row.
+                let r1 = r1.min(end.div_ceil(self.stride));
+                self.mark_rows(r0 as u32, r1 as u32);
             }
             return;
         }
