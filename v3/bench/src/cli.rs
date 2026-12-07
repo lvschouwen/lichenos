@@ -236,13 +236,38 @@ fn def_c6img() -> Command {
             .arg(Arg::new("build-dir").required(true).value_parser(value_parser!(PathBuf)).help("the c6/ (or c6/ref_slave/) build directory"))
             .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("label").long("label").help("label (default: project_version of project_description.json)")),
+    ).subcommand(
+        Command::new("pack-lichen")
+            .about("pack the Lichen C6 layout (#735): the v3 C6 stage@0x0 and kernel@0x10000, single slot, into a c6img bundle")
+            .arg(Arg::new("stage").required(true).value_parser(value_parser!(PathBuf)).help("v3/boot/target/c6stage/stage-c6.bin"))
+            .arg(Arg::new("kernel").required(true).value_parser(value_parser!(PathBuf)).help("v3/c6/target/kernel-c6.bin"))
+            .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("label").long("label").required(true).help("label: the kernel's fw_id (its commit, 8 hex)")),
     )
 }
 
 fn cmd_c6img(m: &ArgMatches) -> Result<i32> {
-    let Some(("pack", s)) = m.subcommand() else { return usage("c6img pack <build dir> -o <file>") };
-    let dir = s.get_one::<PathBuf>("build-dir").expect("required");
-    let out = c6img::pack_build(dir, s.get_one::<String>("label").map(String::as_str))?;
+    let (s, out) = match m.subcommand() {
+        Some(("pack", s)) => {
+            let dir = s.get_one::<PathBuf>("build-dir").expect("required");
+            (s, c6img::pack_build(dir, s.get_one::<String>("label").map(String::as_str))?)
+        }
+        Some(("pack-lichen", s)) => {
+            let stage = read_file(s.get_one::<PathBuf>("stage").expect("required"))?;
+            let kernel = read_file(s.get_one::<PathBuf>("kernel").expect("required"))?;
+            let label = s.get_one::<String>("label").expect("required");
+            let out = c6img::pack_lichen(&stage, &kernel, label)?;
+            println!(
+                "c6img: {} B of {} B, label {label}, stage@0x0:{} kernel@0x10000:{}",
+                out.len(),
+                boot_core::c6img::BUNDLE_MAX,
+                stage.len(),
+                kernel.len()
+            );
+            (s, out)
+        }
+        _ => return usage("c6img pack <build dir> -o <file> | c6img pack-lichen <stage> <kernel> -o <file> --label L"),
+    };
     write_file(s.get_one::<PathBuf>("out").expect("required"), &out)?;
     Ok(0)
 }

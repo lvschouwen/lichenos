@@ -177,9 +177,42 @@ pub fn pack_build(dir: &Path, label: Option<&str>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// `c6img pack-lichen <stage.bin> <kernel.bin> -o <file> --label L` (#735): the Lichen C6 layout, exactly the stage at
+/// `boot_core::c6::STAGE_AT` and the kernel at `KERNEL_AT`, single slot, no partition table. Both must be ESP32-C6
+/// images that fit their slots; the rest of the format is the same bundle the kernel writes through the C6 ROM.
+pub fn pack_lichen(stage: &[u8], kernel: &[u8], label: &str) -> Result<Vec<u8>> {
+    use boot_core::c6::{KERNEL_AT, KERNEL_SLOT, STAGE_AT, STAGE_SLOT};
+    for (what, data, slot) in [("stage", stage, STAGE_SLOT), ("kernel", kernel, KERNEL_SLOT)] {
+        check_chip(what, what, data)?;
+        if data.len() % 4 != 0 {
+            return refused(format!("{what} is {} B, not a multiple of 4", data.len()));
+        }
+        if data.len() as u64 > u64::from(slot) {
+            return refused(format!("{what} is {} B, its C6 slot holds {slot} B", data.len()));
+        }
+    }
+    pack(&[(STAGE_AT, stage.to_vec()), (KERNEL_AT, kernel.to_vec())], label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lichen_layout_is_stage_and_kernel_only() {
+        let (s, k) = (image(10_624, 0x11, CHIP_ID_C6), image(4_896, 0x22, CHIP_ID_C6));
+        let out = pack_lichen(&s, &k, "bb5a5465").unwrap();
+        let b = c6img::parse(&out, c6img::BUNDLE_MAX).unwrap();
+        let offs: Vec<u32> = b.parts().iter().map(|p| p.flash_offset).collect();
+        assert_eq!(offs, [0x0, 0x10000]);
+        let p = b.parts()[1];
+        assert_eq!(&out[p.data_offset as usize..][..k.len()], &k[..]);
+        // refused: another chip's image, a stage over its 32 KB, a length the ROM path cannot write
+        assert!(pack_lichen(&image(64, 1, 18), &k, "x").is_err());
+        assert!(pack_lichen(&image(0x8004, 1, CHIP_ID_C6), &k, "x").is_err());
+        assert!(pack_lichen(&s, &image(4_898, 1, CHIP_ID_C6), "x").is_err());
+        assert!(pack_lichen(&s, &[0u8; 16], "x").is_err());
+    }
 
     fn entry(ptype: u8, subtype: u8, offset: u32, size: u32, name: &str) -> [u8; 32] {
         let mut e = [0u8; 32];

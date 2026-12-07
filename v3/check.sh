@@ -363,6 +363,9 @@ python3 -I tools/gen_notices.py --check
 step "boot stage (#615): its own workspace and gate"
 ./boot/check.sh
 
+step "C6 firmware (#735): the kernel skeleton, its own workspace and gate (after boot/: it packs with boot/pack-c6.sh)"
+./c6/check.sh
+
 step "app SDK (#627): lichen-sdk, lichen-pack and the example apps, own workspace and gate"
 ./sdk/check.sh
 

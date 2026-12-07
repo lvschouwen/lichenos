@@ -1,0 +1,327 @@
+//! Lichen v3 boot stage for the ESP32-C6 (#735, C2 of the 2026-12-07 C6 directive on #642). Single slot: the ROM
+//! loads this stage from flash 0x0; it lights the display backlight, handles the ROM's watchdogs, brings the CPU to
+//! 160 MHz and the flash to 80 MHz, reads the flash's JEDEC ID and status registers, switches to QIO only for a part
+//! on boot_core::c6flash's allowlist, then verifies the kernel image at boot_core::c6::KERNEL_AT (SHA-256 required)
+//! while copying it into the kernel window, and jumps to it with a BootInfo. No bootstate, no A/B, no writes to flash
+//! other than the one quad-enable status write, nothing on the eFuse controller. A kernel that fails is reported and
+//! the stage parks with the RWDT off: the P4 sees no ID line and recovers the C6 through its ROM (directive §2).
+#![no_std]
+#![no_main]
+
+mod clock;
+mod flash;
+mod hw;
+
+use boot_core::c6::{self, BootInfo, FlashReason};
+use boot_core::console::Console;
+use boot_core::image::{self, ImageError, Loader, VerifyOpts};
+use boot_core::mem::SegClass;
+use hw::Uart;
+
+core::arch::global_asm!(include_str!("boot.S"));
+
+/// The commit the stage is built from (pack-c6.sh exports LICHEN_STAGE_BUILD).
+const STAGE_BUILD: u32 = c6::parse_build_id(match option_env!("LICHEN_STAGE_BUILD") {
+    Some(s) => s,
+    None => "0",
+});
+
+/// The BootInfo bytes the kernel reads (a1): in the stage's RAM, which the kernel window never covers.
+static mut BOOTINFO: [u8; c6::BOOTINFO_LEN] = [0; c6::BOOTINFO_LEN];
+
+#[no_mangle]
+extern "C" fn stage_main() -> ! {
+    let t_entry = hw::now_us();
+    let wdt_before = hw::wdt_state();
+    hw::wdt_init();
+    hw::backlight_on();
+    let mut con = Uart;
+    con.line("");
+    con.puts("LC6 stage up build ");
+    con.hex32(STAGE_BUILD);
+    con.puts(" rst ");
+    let rst = hw::reset_reason();
+    con.dec(rst);
+    con.puts(" t_us ");
+    con.dec(t_entry);
+    con.put(b'\n');
+    con.puts("wdt as found: timg0 ");
+    con.hex32(wdt_before[0]);
+    con.puts(" timg1 ");
+    con.hex32(wdt_before[1]);
+    con.puts(" rwdt ");
+    con.hex32(wdt_before[2]);
+    con.puts(" swd ");
+    con.hex32(wdt_before[3]);
+    con.put(b'\n');
+    con.line("backlight: gpio15 high");
+    let cpu_mhz = clocks(&mut con);
+    let (jedec, status, mut reason) = flash_id(&mut con);
+    if reason == FlashReason::Qio {
+        reason = go_qio(&mut con, jedec, status);
+    }
+    // SAFETY: PCR clock registers, reads.
+    let flash_mhz =
+        unsafe { boot_core::c6clock::flash_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_MSPI_CLK_CONF)) };
+    let mut info = BootInfo {
+        stage_build: STAGE_BUILD,
+        reset_reason: rst,
+        jedec: jedec.unwrap_or(0),
+        status: status.unwrap_or(0),
+        qio: reason == FlashReason::Qio,
+        flash_mhz: flash_mhz as u8,
+        reason,
+        cpu_mhz: cpu_mhz as u8,
+        t_entry_us: t_entry,
+        t_jump_us: 0,
+        kernel_len: 0,
+        load_us: 0,
+    };
+    let why = boot(&mut con, &mut info);
+    con.puts("END c6 stage: no kernel: ");
+    con.line(why);
+    con.line("LC6: parked, RWDT off (the P4 recovers the C6 through its ROM)");
+    Uart::drain();
+    hw::rwdt_off();
+    park()
+}
+
+/// MSPI 80, then the CPU to 160 (IDF's order). Returns the CPU MHz the registers now select.
+fn clocks(con: &mut Uart) -> u32 {
+    con.puts("step: clocks; uart0 sclk ");
+    // SAFETY: PCR_UART0_SCLK_CONF, a read (its source must not be the CPU clock).
+    con.hex32(unsafe { hw::rd(hw::PCR_UART0_SCLK_CONF) });
+    con.puts(" mspi ");
+    // SAFETY: PCR clock registers, reads.
+    con.hex32(unsafe { hw::rd(clock::PCR_MSPI_CLK_CONF) });
+    con.puts(" ahb ");
+    // SAFETY: as above.
+    con.hex32(unsafe { hw::rd(clock::PCR_AHB_FREQ_CONF) });
+    con.put(b'\n');
+    Uart::drain();
+    clock::mspi_80();
+    flash::clock_80();
+    match clock::cpu_160() {
+        Ok(r) => {
+            con.puts("clock: sysclk was ");
+            con.hex32(r.sysclk_before);
+            con.puts(" cpu_conf ");
+            con.hex32(r.cpu_conf_before);
+            con.line(if r.pll_configured { " (XTAL: BBPLL configured)" } else { " (already on the PLL)" });
+            con.puts("clock: cpu ");
+            con.dec(r.mhz);
+            con.puts(" MHz, mspi_fast ");
+            // SAFETY: a PCR clock register, a read.
+            con.dec(boot_core::c6clock::mspi_fast_mhz(unsafe { hw::rd(clock::PCR_MSPI_CLK_CONF) }));
+            con.line(" MHz");
+            r.mhz
+        }
+        Err(e) => {
+            con.puts("clock: FAIL ");
+            con.line(match e {
+                clock::ClockError::RegI2c => "analog i2c busy, cpu stays on the ROM clock",
+                clock::ClockError::PllCal => "bbpll calibration timeout, cpu stays on the ROM clock",
+            });
+            // SAFETY: PCR clock registers, reads.
+            unsafe { boot_core::c6clock::cpu_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_CPU_FREQ_CONF)) }
+        }
+    }
+}
+
+/// Three agreeing RDIDs (boot_core::boot::jedec_agreed) and the status registers, read before anything is written.
+/// The reason is `Qio` when the part may be switched.
+fn flash_id(con: &mut Uart) -> (Option<u32>, Option<u32>, FlashReason) {
+    con.line("step: flash id (dio 80)");
+    let jedec = boot_core::boot::jedec_agreed(&mut flash::jedec_id);
+    let status = flash::status();
+    con.puts("flash: jedec ");
+    match jedec {
+        Some(j) => con.hex32(j),
+        None => con.puts("unstable"),
+    }
+    con.puts(" sr1/2/3 ");
+    match status {
+        Some(s) => con.hex32(s),
+        None => con.puts("unread"),
+    }
+    con.put(b'\n');
+    flash::config_param(jedec.unwrap_or(0));
+    let reason = match boot_core::c6flash::qe_part(jedec) {
+        Ok(p) => {
+            con.puts("flash: part ");
+            con.line(p.name);
+            FlashReason::Qio
+        }
+        Err(r) => r,
+    };
+    if cfg!(feature = "dio") {
+        return (jedec, status, FlashReason::Forced);
+    }
+    (jedec, status, reason)
+}
+
+/// Quad-enable and the ROM's QIO mode. Returns `Qio`, or why the flash stays on DIO.
+fn go_qio(con: &mut Uart, jedec: Option<u32>, status: Option<u32>) -> FlashReason {
+    let Ok(part) = boot_core::c6flash::qe_part(jedec) else { return FlashReason::UnknownPart };
+    let Some(before) = status else { return FlashReason::IdUnstable };
+    con.line("step: quad enable");
+    if !flash::quad_enable(part.method, before) {
+        con.line("flash: status unstable, or QE did not read back set");
+        return FlashReason::QeWriteFailed;
+    }
+    con.line("step: qio mode");
+    let rc = flash::set_mode(flash::MODE_QIO);
+    con.puts("flash: qio readmode rc ");
+    con.dec(rc);
+    con.put(b'\n');
+    if rc != 0 {
+        flash::set_mode(flash::MODE_DIO);
+        return FlashReason::QioModeFailed;
+    }
+    FlashReason::Qio
+}
+
+/// Verify and load the kernel, fill in the BootInfo and jump. Returns only why it did not.
+fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
+    let mut loaded = load(con, info.qio);
+    if let (Err(_), Some(why)) = (loaded, c6::dio_retry(info.qio)) {
+        // The SHA-256 is the proof of the quad lines (#735: never fall back silently): retry on DIO and say so.
+        con.line("flash: kernel failed over QIO, retrying on DIO");
+        flash::set_mode(flash::MODE_DIO);
+        info.qio = false;
+        info.reason = why;
+        loaded = load(con, false);
+    }
+    let (v, load_us) = match loaded {
+        Ok(x) => x,
+        Err(e) => return image_err(e),
+    };
+    if let Err(e) = image::check_loadable(&v, &c6::KERNEL_MAP) {
+        con.puts("kernel: not loadable ");
+        con.line(match e {
+            image::LoadError::Segment { .. } => "segment",
+            image::LoadError::EntryOutsideSegments => "entry",
+        });
+        return "kernel not loadable";
+    }
+    info.kernel_len = v.image_len;
+    info.load_us = load_us;
+    if !info.qio {
+        c6::write_flash_diag(con, info);
+    }
+    con.puts("kernel: ");
+    con.dec(v.image_len);
+    con.puts(" B in ");
+    con.dec(load_us);
+    con.puts(" us, entry ");
+    con.hex32(v.entry);
+    con.line(", RWDT 10 s for the kernel");
+    Uart::drain();
+    hw::rwdt_arm(hw::RWDT_HANDOVER_MS);
+    info.t_jump_us = hw::now_us();
+    // SAFETY: the only reference to BOOTINFO, written once right before the jump; the kernel only reads it.
+    let bytes: &'static [u8; c6::BOOTINFO_LEN] = unsafe {
+        let p = &raw mut BOOTINFO;
+        *p = info.to_bytes();
+        &*p
+    };
+    // SAFETY: check_loadable passed: every segment is in the kernel window and was copied by the verified read;
+    // interrupts are off (boot.S).
+    unsafe { hw::jump(v.entry, bytes) }
+}
+
+fn load(con: &mut Uart, qio: bool) -> Result<(image::Verified, u32), ImageError> {
+    con.puts("step: kernel verify+load over ");
+    con.line(if qio { "qio" } else { "dio" });
+    let t0 = hw::now_us();
+    let opts = VerifyOpts { chip_id: c6::CHIP_ID, require_hash: true };
+    let r = image::verify_into(
+        &mut flash::RomFlash,
+        c6::KERNEL_AT,
+        c6::KERNEL_SLOT,
+        opts,
+        &mut hw::rwdt_feed,
+        &mut WindowLoader { seg: None },
+    );
+    let us = hw::now_us().wrapping_sub(t0);
+    if let Err(e) = r {
+        con.puts("kernel: FAIL ");
+        con.line(image_err(e));
+    }
+    r.map(|v| (v, us))
+}
+
+fn image_err(e: ImageError) -> &'static str {
+    match e {
+        ImageError::Flash => "flash read",
+        ImageError::BadMagic(0xFF) => "no kernel (erased)",
+        ImageError::BadMagic(_) => "bad magic",
+        ImageError::BadSegmentCount(_) => "segment count",
+        ImageError::WrongChip(_) => "not an ESP32-C6 image",
+        ImageError::SegmentUnaligned => "segment length",
+        ImageError::TooLong => "longer than the slot",
+        ImageError::BadChecksum => "checksum",
+        ImageError::BadHashFlag(_) | ImageError::NoHash => "no SHA-256 appended",
+        ImageError::BadHash => "SHA-256 mismatch",
+        ImageError::NotLoadable { .. } => "a segment outside the kernel window",
+    }
+}
+
+/// Copies verified bytes straight into the kernel window: every segment is classified against the C6 map before any
+/// of its data, and every write is bounded by the segment it belongs to.
+struct WindowLoader {
+    seg: Option<(u32, u32)>,
+}
+
+impl Loader for WindowLoader {
+    fn segment(&mut self, _: usize, addr: u32, len: u32) -> Result<(), SegClass> {
+        match c6::KERNEL_MAP.classify(addr, len) {
+            SegClass::Ram => {
+                self.seg = Some((addr, addr + len));
+                Ok(())
+            }
+            c => Err(c),
+        }
+    }
+    fn data(&mut self, addr: u32, data: &[u8]) {
+        let Some((s, e)) = self.seg else { return };
+        let Some(end) = addr.checked_add(data.len() as u32) else { return };
+        if addr < s || end > e {
+            return;
+        }
+        // SAFETY: [addr, end) lies in a segment the map classified as kernel-window RAM, which nothing in the stage
+        // uses (the window ends below STAGE_RAM).
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) }
+    }
+}
+
+fn park() -> ! {
+    loop {
+        // SAFETY: wfi has no memory effect.
+        unsafe { core::arch::asm!("wfi") };
+    }
+}
+
+#[no_mangle]
+extern "C" fn stage_trap(mcause: u32, mepc: u32, mtval: u32) -> ! {
+    let mut con = Uart;
+    con.puts("\nLC6 TRAP mcause ");
+    con.hex32(mcause);
+    con.puts(" mepc ");
+    con.hex32(mepc);
+    con.puts(" mtval ");
+    con.hex32(mtval);
+    con.put(b'\n');
+    Uart::drain();
+    hw::rwdt_off();
+    park()
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    let mut con = Uart;
+    con.line("\nLC6 PANIC");
+    Uart::drain();
+    hw::rwdt_off();
+    park()
+}

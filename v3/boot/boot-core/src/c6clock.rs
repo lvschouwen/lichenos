@@ -1,0 +1,191 @@
+//! ESP32-C6 clock register maths for the stage (#735: HP CPU 160 MHz, flash 80 MHz). Pure functions over register
+//! words, so the field placement is host-tested; the stage does the reads and writes.
+//!
+//! Clock tree (ESP32-C6 TRM, chapter "Reset and Clock", the clock tree figure): the BBPLL runs at 480 MHz; with SOC_CLK_SEL = PLL
+//! the HP root is 480 / 3 = 160 MHz (PCR_HS_DIV_NUM, fixed), divided by PCR_CPU_HS_DIV_NUM + 1 for the CPU. MSPI_FAST
+//! (the flash controller's core clock) is 480 / (PCR_MSPI_FAST_HS_DIV_NUM + 1). Field positions from IDF v6.1
+//! soc/esp32c6/register/soc/pcr_reg.h; the sequence is IDF's (bootloader_esp32c6.c `bootloader_hardware_init`, then
+//! rtc_clk.c `rtc_clk_cpu_freq_to_pll_mhz`).
+
+/// PCR_SYSCLK_CONF_REG (PCR base 0x6009_6000 + 0x110): SOC_CLK_SEL [17:16], 0 XTAL, 1 PLL, 2 RC_FAST.
+pub const SYSCLK_SEL_SHIFT: u32 = 16;
+pub const SYSCLK_SEL_XTAL: u32 = 0;
+pub const SYSCLK_SEL_PLL: u32 = 1;
+/// PCR_CPU_FREQ_CONF_REG (+0x118): CPU_LS_DIV_NUM [7:0], CPU_HS_DIV_NUM [15:8], CPU_HS_120M_FORCE [16].
+const CPU_HS_DIV_SHIFT: u32 = 8;
+const CPU_HS_120M_FORCE: u32 = 1 << 16;
+/// PCR_MSPI_CLK_CONF_REG (+0x1C): MSPI_FAST_LS_DIV_NUM [7:0], MSPI_FAST_HS_DIV_NUM [15:8].
+const MSPI_HS_DIV_SHIFT: u32 = 8;
+
+pub const PLL_MHZ: u32 = 480;
+pub const XTAL_MHZ: u32 = 40;
+pub const CPU_MHZ: u32 = 160;
+pub const FLASH_MHZ: u32 = 80;
+
+/// SOC_CLK_SEL from a SYSCLK_CONF word.
+pub const fn soc_clk_sel(sysclk: u32) -> u32 {
+    (sysclk >> SYSCLK_SEL_SHIFT) & 3
+}
+
+/// SYSCLK_CONF with SOC_CLK_SEL = PLL, the other bits kept.
+pub const fn sysclk_pll(sysclk: u32) -> u32 {
+    (sysclk & !(3 << SYSCLK_SEL_SHIFT)) | (SYSCLK_SEL_PLL << SYSCLK_SEL_SHIFT)
+}
+
+/// CPU_FREQ_CONF for `mhz` from the 160 MHz HP root (IDF `clk_ll_cpu_set_hs_divider(480 / mhz)`): divider 3, 6 or 12
+/// (160, 80, 40 MHz) through CPU_HS_DIV_NUM = divider / 3 - 1, and 120 MHz only through the 120M force bit with
+/// CPU_HS_DIV_NUM = 0. `None` for any other frequency.
+pub const fn cpu_freq_conf(reg: u32, mhz: u32) -> Option<u32> {
+    let (num, force) = match mhz {
+        160 => (0, false),
+        120 => (0, true),
+        80 => (1, false),
+        40 => (3, false),
+        _ => return None,
+    };
+    let v = (reg & !(0xFF << CPU_HS_DIV_SHIFT) & !CPU_HS_120M_FORCE) | (num << CPU_HS_DIV_SHIFT);
+    Some(if force { v | CPU_HS_120M_FORCE } else { v })
+}
+
+/// The CPU clock a SYSCLK_CONF / CPU_FREQ_CONF pair selects, in MHz (the stage's report; the kernel measures).
+pub const fn cpu_mhz(sysclk: u32, cpu_conf: u32) -> u32 {
+    match soc_clk_sel(sysclk) {
+        SYSCLK_SEL_XTAL => XTAL_MHZ / ((cpu_conf & 0xFF) + 1),
+        SYSCLK_SEL_PLL => {
+            let num = (cpu_conf >> CPU_HS_DIV_SHIFT) & 0xFF;
+            if num == 0 && cpu_conf & CPU_HS_120M_FORCE != 0 {
+                120
+            } else {
+                PLL_MHZ / 3 / (num + 1)
+            }
+        }
+        2 => 20 / ((cpu_conf & 0xFF) + 1), // RC_FAST, about 17.5 MHz nominal 20
+        _ => 0,
+    }
+}
+
+/// MSPI_CLK_CONF with MSPI_FAST at 480 / 6 = 80 MHz (IDF `clk_ll_mspi_fast_set_hs_divider(6)`: "in 80 MHz flash mode
+/// the ROM sets the divider to 2, fix it here"). The ROM's SPI clock divider is then set to 1 (`config_clk(1, n)`).
+pub const fn mspi_conf_80(reg: u32) -> u32 {
+    (reg & !(0xFF << MSPI_HS_DIV_SHIFT)) | (5 << MSPI_HS_DIV_SHIFT)
+}
+
+/// MSPI_FAST in MHz once the root is the PLL.
+pub const fn mspi_fast_mhz(reg: u32) -> u32 {
+    PLL_MHZ / (((reg >> MSPI_HS_DIV_SHIFT) & 0xFF) + 1)
+}
+
+/// The flash clock the registers give, in MHz, with the ROM's SPI divider at 1 (`config_clk(1, n)`): MSPI_FAST from
+/// the PLL (480 / (HS_DIV_NUM + 1)) when the root is the PLL, else from the root with the LS divider. The ID line
+/// reports this, not the 80 the stage asked for: a CPU left on XTAL leaves the flash slower too.
+pub const fn flash_mhz(sysclk: u32, mspi: u32) -> u32 {
+    match soc_clk_sel(sysclk) {
+        SYSCLK_SEL_PLL => mspi_fast_mhz(mspi),
+        SYSCLK_SEL_XTAL => XTAL_MHZ / ((mspi & 0xFF) + 1),
+        2 => 20 / ((mspi & 0xFF) + 1),
+        _ => 0,
+    }
+}
+
+// ---- BBPLL (only when the ROM left the CPU on XTAL; IDF rtc_clk.c rtc_clk_bbpll_configure) ----
+/// regi2c block id of the BBPLL (soc/esp32c6/include/soc/regi2c_bbpll.h I2C_BBPLL).
+pub const REGI2C_BBPLL: u8 = 0x66;
+
+/// One regi2c write: register, msb, lsb, value (a full-byte write is 7..0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegI2cWrite {
+    pub reg: u8,
+    pub msb: u8,
+    pub lsb: u8,
+    pub value: u8,
+}
+
+const fn w(reg: u8, msb: u8, lsb: u8, value: u8) -> RegI2cWrite {
+    RegI2cWrite { reg, msb, lsb, value }
+}
+
+/// 480 MHz from the 40 MHz crystal (IDF esp32c6 clk_tree_ll.h `clk_ll_bbpll_set_config`, the 40 MHz row: div_ref 0,
+/// div7_0 8, dr1 0, dr3 0, dchgp 5, dcur 3, dbias 2). OC_REF_DIV holds dchgp << 4 | div_ref; OC_DCUR holds
+/// DLREF_SEL 1 << 6 | DHREF_SEL 3 << 4 | dcur.
+pub const BBPLL_480M_XTAL40: [RegI2cWrite; 6] = [
+    w(2, 7, 0, 5 << 4),                  // I2C_BBPLL_OC_REF_DIV 0 (div_ref), OC_DCHGP [6:4] 5
+    w(3, 7, 0, 8),                       // I2C_BBPLL_OC_DIV_7_0
+    w(5, 2, 0, 0),                       // I2C_BBPLL_OC_DR1
+    w(5, 6, 4, 0),                       // I2C_BBPLL_OC_DR3
+    w(6, 7, 0, (1 << 6) | (3 << 4) | 3), // I2C_BBPLL_OC_DCUR (with DLREF_SEL [7:6], DHREF_SEL [5:4])
+    w(9, 1, 0, 2),                       // I2C_BBPLL_OC_VCO_DBIAS
+];
+
+/// The byte a masked regi2c write leaves: `old` with bits msb..=lsb replaced by `value` (IDF regi2c_impl.c
+/// `_regi2c_impl_write_mask`).
+pub const fn regi2c_merge(old: u8, w: RegI2cWrite) -> u8 {
+    let width = w.msb - w.lsb + 1;
+    let field = if width >= 8 { 0xFF } else { ((1u16 << width) - 1) as u8 };
+    (old & !(field << w.lsb)) | ((w.value & field) << w.lsb)
+}
+
+/// The I2C_ANA_MST I2C0_CTRL word for one regi2c transaction (IDF regi2c_impl.c: slave id [7:0], register [15:8],
+/// write flag [24], data [23:16]; BUSY is bit 25).
+pub const fn regi2c_ctrl(block: u8, reg: u8, write: Option<u8>) -> u32 {
+    let base = (block as u32) | ((reg as u32) << 8);
+    match write {
+        Some(d) => base | (1 << 24) | ((d as u32) << 16),
+        None => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_dividers() {
+        let r = 0xA5A5_0003; // ls div and the high bits as found are kept
+        let c160 = cpu_freq_conf(r, 160).unwrap();
+        assert_eq!(c160, 0xA5A4_0003, "HS_DIV_NUM 0, 120M force cleared");
+        assert_eq!(cpu_freq_conf(0, 120), Some(1 << 16));
+        assert_eq!(cpu_freq_conf(0, 80), Some(1 << 8));
+        assert_eq!(cpu_freq_conf(0, 40), Some(3 << 8));
+        assert_eq!(cpu_freq_conf(0, 100), None);
+        let pll = sysclk_pll(0);
+        for mhz in [160, 120, 80, 40] {
+            assert_eq!(cpu_mhz(pll, cpu_freq_conf(0xFFFF_FFFF, mhz).unwrap()), mhz);
+        }
+        assert_eq!(cpu_mhz(0, 0), 40, "XTAL, the ROM's clock");
+        assert_eq!(cpu_mhz(0, 1), 20);
+    }
+
+    #[test]
+    fn sysclk_select_keeps_other_bits() {
+        assert_eq!(sysclk_pll(0xFFFC_FFFF), 0xFFFD_FFFF);
+        assert_eq!(sysclk_pll(0x0002_0000), 0x0001_0000, "RC_FAST -> PLL");
+        assert_eq!(soc_clk_sel(sysclk_pll(0x1234_0000)), SYSCLK_SEL_PLL);
+    }
+
+    #[test]
+    fn mspi_at_80() {
+        assert_eq!(mspi_conf_80(0x0000_0101), 0x0000_0501);
+        assert_eq!(mspi_fast_mhz(mspi_conf_80(0xFFFF_FFFF)), FLASH_MHZ);
+    }
+
+    #[test]
+    fn the_flash_clock_follows_the_root() {
+        let mspi = mspi_conf_80(0);
+        assert_eq!(flash_mhz(sysclk_pll(0), mspi), 80);
+        assert_eq!(flash_mhz(0, mspi), 40, "the CPU stayed on XTAL: not 80");
+        assert_eq!(flash_mhz(0, mspi | 1), 20);
+    }
+
+    #[test]
+    fn bbpll_bytes_and_masks() {
+        assert_eq!(BBPLL_480M_XTAL40[0].value, 0x50);
+        assert_eq!(BBPLL_480M_XTAL40[4].value, 0x73);
+        assert_eq!(regi2c_merge(0xFF, w(5, 2, 0, 0)), 0xF8);
+        assert_eq!(regi2c_merge(0xFF, w(5, 6, 4, 0)), 0x8F);
+        assert_eq!(regi2c_merge(0x00, w(9, 1, 0, 2)), 0x02);
+        assert_eq!(regi2c_merge(0x13, w(2, 7, 0, 0x50)), 0x50, "a full byte replaces everything");
+        assert_eq!(regi2c_merge(0x00, w(9, 1, 0, 0xFF)), 0x03, "the value is clipped to its field");
+        assert_eq!(regi2c_ctrl(REGI2C_BBPLL, 3, Some(8)), 0x0108_0366);
+        assert_eq!(regi2c_ctrl(REGI2C_BBPLL, 3, None), 0x0000_0366);
+    }
+}

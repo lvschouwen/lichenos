@@ -22,6 +22,10 @@ pub mod bootstate;
 pub mod bootstate_write;
 #[cfg(feature = "c6img")]
 pub mod c6img;
+// The ESP32-C6 stage and kernel contract (#735): pure, no feature, no dependency.
+pub mod c6;
+pub mod c6clock;
+pub mod c6flash;
 pub mod console;
 pub mod crashloop;
 pub mod crc;

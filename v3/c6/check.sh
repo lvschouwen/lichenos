@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# The v3 ESP32-C6 firmware gate (#735): fmt, clippy -D warnings, the kernel's release build for riscv32imac, the packed
+# image parsed by boot-core and checked loadable by the C6 stage, its RAM window against boot_core::c6, a size line
+# and the licence check. v3/check.sh runs it. The pure contract (BootInfo, the ID line, the QE allowlist, the clock
+# maths) is host-tested in v3/boot (boot-core), which boot/check.sh runs.
+set -euo pipefail
+cd "$(dirname "$0")"
+HOST=x86_64-unknown-linux-gnu
+TARGET=riscv32imac-unknown-none-elf
+SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
+step() { printf '\n== %s\n' "$*"; }
+export CARGO_TERM_COLOR=never
+# The C6 fw_id (link build_id, the ID line's fw=): the commit the kernel is built from (8 hex digits)
+export LICHEN_C6_BUILD=${LICHEN_C6_BUILD:-$(git rev-parse --short=8 HEAD 2>/dev/null || echo 0)}
+
+step "rustfmt"
+cargo fmt --all -- --check
+
+step "clippy -D warnings (kernel, riscv32imac)"
+cargo clippy --locked -q -p lichen-c6-kernel --target $TARGET --target-dir target/clippy -- -D warnings
+
+step "kernel build (release) and image"
+cargo build --locked -q --release -p lichen-c6-kernel --target $TARGET
+ELF=target/$TARGET/release/lichen-c6-kernel
+OUT=target/kernel-c6.bin
+../boot/pack-c6.sh "$ELF" "$OUT"
+(cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$OUT" c6-kernel)
+HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
+[ "$HDR" = 0230 ] || { echo "C6 kernel header bytes 2-3 are $HDR, want 0230" >&2; exit 1; }
+grep -q 'RAM (rwx) : ORIGIN = 0x40800000, LENGTH = 0x6E610' kernel/link.ld &&
+  grep -q 'pub const KERNEL_WINDOW: Range = Range::new(0x4080_0000, 0x4086_E610);' ../boot/boot-core/src/c6.rs ||
+  { echo "drift: the kernel's link region and boot_core::c6::KERNEL_WINDOW differ" >&2; exit 1; }
+# the ID line is the kernel's (the P4's boot check matches its prefix)
+grep -aq 'lichen-c6 ' "$OUT" || { echo "the kernel image has no ID line prefix" >&2; exit 1; }
+SIZE=$(stat -c %s "$OUT")
+echo "C6 kernel image: $SIZE bytes (slot 0x1F0000 = 2031616, boot_core::c6::KERNEL_SLOT); fw_id $LICHEN_C6_BUILD"
+[ "$SIZE" -le 2031616 ] || { echo "C6 kernel image larger than its slot" >&2; exit 1; }
+"$SYSROOT_BIN/llvm-size" "$ELF"
+
+step "licences (MIT or Apache-2.0 only)"
+cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin
+
+printf '\nv3/c6/check.sh: OK\n'

@@ -1,0 +1,17 @@
+[package]
+name = "boot-esp32c6"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boot-esp32c6"
+test = false
+bench = false
+
+[dependencies]
+boot-core = { path = "../boot-core" }
+
+[features]
+# Bench comparison build (pack-c6.sh --dio): never write the status register, stay on DIO 80 with reason=forced.
+dio = []
