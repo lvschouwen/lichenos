@@ -20,6 +20,7 @@ const P: usize = 4;
 enum ToRouter {
     Req(usize, Caller, Req),
     Cancel(usize, u32, isize),
+    Ended(usize),
     Notice(Notice),
 }
 enum ToClient {
@@ -193,6 +194,10 @@ impl Sim {
             self.to_router.push_back(ToRouter::Cancel(p, tag, why));
             self.c.sent(p);
         }
+        while let Some(p) = self.c.next_gone() {
+            self.to_router.push_back(ToRouter::Ended(p));
+            self.c.gone_sent(p);
+        }
         while let Some(n) = self.o.peek_notice() {
             self.to_router.push_back(ToRouter::Notice(n));
             self.o.ack_notice(n);
@@ -204,6 +209,7 @@ impl Sim {
         match m {
             ToRouter::Req(p, who, req) => self.r.request(p, who, req, &mut self.svc, &mut self.wire),
             ToRouter::Cancel(p, tag, why) => self.r.cancel(p, tag, why, &mut self.svc, &mut self.wire),
+            ToRouter::Ended(p) => self.r.ended(p, &mut self.svc, &mut self.wire),
             ToRouter::Notice(Notice::EpClosed(id)) => self.r.ep_closed(id, &mut self.wire),
             ToRouter::Notice(Notice::Disconnect(id)) => self.r.disconnect(id, &mut self.svc),
         }
@@ -362,7 +368,8 @@ fn a_long_reply_is_the_callers_error() {
     assert_eq!(s.a0(1), Some(err::E2BIG));
     assert_eq!(s.out(1)[0], 9);
     assert_eq!(s.a0(0), Some(0));
-    assert!(s.h.get(0, n as usize).is_none() && s.h.count(0) == 2, "came back into a new value of its slot");
+    assert_eq!(s.h.get(0, n as usize).map(|o| o.kind), Some(Kind::Notify), "the same value, back in its slot");
+    assert_eq!(s.h.count(0), 2);
     s.refs_add_up().unwrap();
     s.reply(0, token, b"ok", (0, 0)).unwrap();
     s.settle();
@@ -381,6 +388,7 @@ fn the_last_receiver_gone_is_epipe() {
     s.settle();
     assert_eq!(s.a0(1), Some(err::EPIPE));
     assert_eq!(s.h.count(1), 2, "the handle came back");
+    assert!(s.h.get(1, n as usize).is_some(), "as the very value the app holds");
     assert_eq!(s.send_on(1, client, b"b", (0, 0)), Err(err::EPIPE), "refused before it leaves");
     s.refs_add_up().unwrap();
 }
@@ -443,6 +451,39 @@ fn first(s: &Sim, p: usize, k: Kind, need: u32) -> isize {
         }
     }
     panic!("no such handle");
+}
+
+/// A server that ends: a caller whose call it had received wakes EPIPE; the server's own receive is withdrawn; its
+/// place stays busy until the router heard.
+#[test]
+fn a_server_that_ends_wakes_its_callers() {
+    let mut s = Sim::new();
+    let (server, c1) = s.pair(0, 1);
+    let d = s.o.dup(1, s.obj(1, c1), SEND, &mut s.h);
+    let c2 = s.give(1, d, 2);
+    s.call_on(1, c1, b"a", 8, (0, 0)).unwrap();
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(0));
+    s.call_on(2, c2, b"b", 8, (0, 0)).unwrap();
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert!(s.r.waits_on(0), "both calls received, neither answered");
+    s.c.orphan(0);
+    assert!(s.c.busy(0), "busy until the router heard");
+    s.kill(0);
+    s.settle();
+    assert_eq!((s.a0(1), s.a0(2)), (Some(err::EPIPE), Some(err::EPIPE)));
+    assert!(!s.r.waits_on(0) && !s.c.busy(0));
+    // killed while parked in RECV: only its own receive goes, answered and let go
+    let (server, client) = s.pair(3, 1);
+    s.recv_on(3, server, 8).unwrap();
+    s.settle();
+    s.kill(3);
+    s.settle();
+    assert!(!s.c.busy(3) && !s.r.parked(3));
+    assert_eq!(s.send_on(1, client, b"x", (0, 0)), Err(err::EPIPE), "nobody receives on it any more");
+    assert_eq!(s.requests, s.wire.answers);
 }
 
 /// Decision 9: a service signals the bound bit once until the client pulls; SVC_CONNECT refuses a taken bit.
@@ -597,6 +638,12 @@ fn run(ops: Vec<Op>) -> Result<Stats, TestCaseError> {
             prop_assert!(s.wire.answers[p] <= s.requests[p], "place {} answered more than asked", p);
         }
     }
+    // the server ends first: no caller may still wait for its reply
+    if s.alive[0] {
+        s.kill(0);
+    }
+    s.settle();
+    prop_assert!(!s.r.waits_on(0), "a caller still waits for a dead server");
     for p in 0..P {
         if s.alive[p] {
             s.kill(p);

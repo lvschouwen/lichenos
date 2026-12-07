@@ -631,6 +631,28 @@ impl<const P: usize> Router<P> {
         self.done(p, Answer::back(why, moved), port);
     }
 
+    /// Place `p`'s process ended: its own call is withdrawn (EPIPE, whatever its tag), and every caller whose call it
+    /// had received and not answered wakes with EPIPE (its token dies with it), so no new process in the place can
+    /// answer an old call.
+    pub fn ended(&mut self, p: usize, svc: &mut impl Services, port: &mut impl Port) {
+        if p >= P {
+            return;
+        }
+        if self.parked(p) {
+            self.cancel(p, self.waits[p].tag, err::EPIPE, svc, port);
+        }
+        for c in 0..P {
+            if matches!(self.waits[c].w, W::Reply { server, .. } if server as usize == p) {
+                self.done(c, Answer::err(err::EPIPE), port);
+            }
+        }
+    }
+
+    /// Whether some place waits for place `p`'s reply (tests: none after `ended(p)`).
+    pub fn waits_on(&self, p: usize) -> bool {
+        self.waits.iter().any(|w| matches!(w.w, W::Reply { server, .. } if server as usize == p))
+    }
+
     /// Endpoint `id` lost its last receiver: its queued senders get EPIPE (their handles back), and so does every
     /// later SEND or CALL on it.
     pub fn ep_closed(&mut self, id: u32, port: &mut impl Port) {
