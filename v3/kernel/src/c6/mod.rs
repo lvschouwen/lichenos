@@ -6,6 +6,11 @@
 //!   out of every other image): the C0 commands on the local console (`c6 info|write c6img|status|sdio`, grammar in
 //!   `lichen_kcore::c6bench`), driven from core 0's serve loop with a time budget per pass (`bench`). Prod gets no
 //!   C6-write command (owner Q1, 2026-12-06).
+//!
+//! A dev-image limit (rev-720 L4): the hold of a dirty C6 (a write that did not verify) lasts until the P4 resets.
+//! After a P4 reset (reboot, RWDT, power) the state starts as running and `boot_release` lets the C6 boot its
+//! half-written flash: the screen may stay dark. It is recoverable, because the C6's ROM loader is mask ROM: boot the
+//! c6-dev image and run `c6 write c6img` again.
 use crate::kcheck;
 use crate::platform::hw;
 use lichen_kcore::check::Verdict::{Fail, Pass};

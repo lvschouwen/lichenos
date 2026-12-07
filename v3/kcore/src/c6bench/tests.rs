@@ -84,3 +84,32 @@ fn a_dirty_write_is_retried_at_most_three_times() {
     assert!(!retry_write(Rom, 1));
     assert_eq!(WRITE_TRIES, 3);
 }
+
+#[test]
+fn only_the_first_write_try_changes_the_rate() {
+    // rev-720 M1: a retry after a dirty failure writes at the ROM's 115200, not at the rate that may have failed
+    assert_eq!(write_baud(1), Some(WRITE_BAUD));
+    assert_eq!(write_baud(2), None);
+    assert_eq!(write_baud(3), None);
+    assert_eq!(WRITE_BAUD, 921_600);
+}
+
+#[test]
+fn a_rom_job_ends_in_one_decision() {
+    use C6State::*;
+    use EndAction::*;
+    // (prev, writes, ok, job_dirty, tries) -> (after, action)
+    let cases = [
+        ((Running, false, true, false, 0), (Running, Release)), // info
+        ((Dirty, false, true, false, 0), (Dirty, Hold)),        // info on a held C6
+        ((Rom, true, true, false, 1), (Running, Release)),      // a write that verified
+        ((Rom, true, false, true, 1), (Dirty, Retry)),          // dirty after try 1
+        ((Dirty, true, false, true, 2), (Dirty, Retry)),
+        ((Dirty, true, false, true, 3), (Dirty, Hold)), // the last try: held, FAIL
+        ((Rom, true, false, false, 1), (Running, Release)), // refused before its first erase
+        ((Dirty, true, false, false, 2), (Dirty, Retry)), // a retry that failed before erasing: still dirty
+    ];
+    for ((p, w, ok, d, t), want) in cases {
+        assert_eq!(end_rom(p, w, ok, d, t), want, "{p:?} writes={w} ok={ok} dirty={d} try={t}");
+    }
+}

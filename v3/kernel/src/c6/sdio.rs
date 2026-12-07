@@ -4,6 +4,12 @@
 //! the C6 into its own flash, wait at least 700 ms for its firmware to bring the slave up, then `sdio::init` (CMD5 to
 //! the clock ladder). The record carries the init result, the card's manufacturer id, bus width, speed and clock, and
 //! ANA_PLL_CTRL0 bit 4 (rev-722 L4: does the SDIO PLL report its calibration on rev 1?).
+//!
+//! Dev-image limit (rev-720 L1): `sdio::init` runs in one serve pass and is bounded by its own retry constants, not
+//! by a pass budget. A slave that answers CMD5 but never reports ready costs up to about 2.2 s (100 OP_COND tries at
+//! 10 ms, then the function-ready polls): no console, IPC or RWDT feed meanwhile, above the health monitor's 1 s gap
+//! (it restarts its stable run) and under its 3 s hang limit. A step machine across passes comes with the C1 link
+//! driver (#636); the init's tries are #722's constants, not a `Config` field, so this command does not shorten them.
 use crate::global::Global;
 use crate::platform::hw::{self, sdio, sdmmc};
 use crate::{kprint, kprintln};
@@ -28,7 +34,8 @@ pub fn start() -> Result<(), &'static str> {
         // SAFETY: only the address of the static is taken; the DMA map checks it lies in kernel RAM.
         let addr = unsafe { TABLE.get() } as *mut Table as u32;
         let table = crate::dma::map().buf(addr, sdmmc::TABLE_BYTES, sdmmc::DMA_ALIGN).map_err(|_| "dma_table")?;
-        // SAFETY: core 0, outside any trap handler, and nothing else drives the SDMMC (no SD card driver yet, #630).
+        // SAFETY: core 0, outside any trap handler. The host has one owner per boot: if another driver (the SD card,
+        // #630) claimed it first, `claim` returns None and this command answers `sdmmc_claimed`.
         match unsafe { sdmmc::claim(table) } {
             Some(Ok(h)) => *host = Some(h),
             Some(Err(_)) => return Err("sdmmc_init"),

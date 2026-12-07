@@ -8,7 +8,9 @@
 //! - After every ROM session the C6 is reset to boot its own flash (`c6::reset_pulse`, never the level-only release),
 //!   UART1 goes back to 115200 and the C6's boot log is copied to the console for `LOG_MS` as `c6log` lines: the proof
 //!   it booted while the screen may be dark. The job's record and terminator follow that window. A C6 whose write did
-//!   not verify is never released (it stays in its ROM loader; `c6 status` says `c6=dirty`).
+//!   not verify is written again in the same command (`c6retry`, at most `WRITE_TRIES` tries in all, the retries at
+//!   115200); after the last it is never released (it stays in its ROM loader; `c6 status` says `c6=dirty`) until a
+//!   write verifies or the P4 resets (`c6` module doc).
 use super::jobs::{Kind, RomJob, Step};
 use super::link::{Link, BASE_BAUD};
 use super::sdio;
@@ -21,7 +23,7 @@ use boot_core::flash::FlashRead;
 use boot_core::layout::C6IMG;
 use boot_core::md5::Md5;
 use core::mem::MaybeUninit;
-use lichen_kcore::c6bench::{self as cb, C6Cmd, C6State, State};
+use lichen_kcore::c6bench::{self as cb, C6Cmd, C6State, EndAction, State};
 use lichen_kcore::c6rom::{crc32, FLAG_SECURE_BOOT, FLAG_SECURE_DOWNLOAD};
 use lichen_kcore::console::{Feed, LineAssembler};
 
@@ -87,6 +89,8 @@ struct Bench {
 /// Uninitialised until the first pass, so the state lives in .bss, not in the loaded image (the load window).
 static BENCH: Global<MaybeUninit<Bench>> = Global::new(MaybeUninit::uninit());
 static READY: Global<bool> = Global::new(false);
+/// The c6img header while `step_check` reads it.
+static HDR: Global<[u8; c6img::HEADER_LEN]> = Global::new([0; c6img::HEADER_LEN]);
 
 impl Bench {
     fn new() -> Bench {
@@ -179,7 +183,10 @@ impl Bench {
             return reply_err(r);
         }
         let r = match cmd {
-            C6Cmd::Info => self.start_rom(Kind::Info),
+            C6Cmd::Info => {
+                self.start_rom(Kind::Info, None);
+                Ok(())
+            }
             C6Cmd::WriteC6img => {
                 self.bundle = None;
                 self.work = Work::Check(Check { bundle: None, part: 0, pos: 0, crc: 0, md5: Md5::new() });
@@ -202,17 +209,24 @@ impl Bench {
 
     // ---- ROM jobs ----
 
-    /// Start a ROM job; its reply comes when it ends.
-    fn start_rom(&mut self, kind: Kind) -> Result<(), &'static str> {
+    /// Start a ROM job; its reply comes when it ends, also when the start itself fails (`c6fail ... held=rom`).
+    /// `dark_start` is a retry's first try's.
+    fn start_rom(&mut self, kind: Kind, dark_start: Option<u64>) {
         kprintln!("c6prog op={} phase=enter", kind.name());
         platform::flush();
-        let job = RomJob::start(kind, &mut self.link)?;
+        // The start resets the C6 into its ROM loader first thing, so from here it is held, also when the start fails
+        // after that (rev-720 L2): `c6 status` and the failure's record say so.
         if self.st.c6 != C6State::Dirty {
             self.st.c6 = C6State::Rom;
         }
-        self.job = Some(job);
-        self.last_prog = now_us();
-        Ok(())
+        let baud = if kind == Kind::Write { cb::write_baud(self.write_tries) } else { None };
+        match RomJob::start(kind, &mut self.link, baud, dark_start) {
+            Ok(job) => {
+                self.job = Some(job);
+                self.last_prog = now_us();
+            }
+            Err(e) => self.fin = Some(Final::Rom(kind, Err(e))),
+        }
     }
 
     fn step_job(&mut self) {
@@ -226,28 +240,29 @@ impl Bench {
         self.end_rom(job, r);
     }
 
-    /// A ROM job ended: release the C6 unless its flash is unverified (`c6bench::after_rom`: a C6 left dirty by an
-    /// earlier write stays held until a write verifies).
+    /// A ROM job ended: release, hold or write again, as `c6bench::end_rom` decides (a C6 left dirty by a write is
+    /// never released onto that flash; a dirty write is retried up to `WRITE_TRIES` times, the retries at 115200).
     fn end_rom(&mut self, job: RomJob, r: Result<(), &'static str>) {
         self.dark_ms = ((now_us() - job.dark_start) / 1000) as u32;
-        self.st.c6 = cb::after_rom(self.st.c6, job.kind == Kind::Write, r.is_ok(), job.dirty);
-        if let Err(e) = r {
-            if job.kind == Kind::Write && cb::retry_write(self.st.c6, self.write_tries) {
+        let writes = job.kind == Kind::Write;
+        let (after, action) = cb::end_rom(self.st.c6, writes, r.is_ok(), job.dirty, self.write_tries);
+        self.st.c6 = after;
+        match action {
+            EndAction::Retry => {
                 // the C6 holds a half-written flash: write the (checked) bundle again in this same command
                 self.write_tries += 1;
-                kprintln!("c6retry op=write try={} reason={e} phase={}", self.write_tries, job.phase_name());
-                if let Err(e2) = self.start_rom(Kind::Write) {
-                    self.fin = Some(Final::Rom(Kind::Write, Err(e2)));
-                }
+                let why = r.err().unwrap_or("-");
+                kprintln!("c6retry op=write try={} reason={why} phase={}", self.write_tries, job.phase_name());
+                self.start_rom(Kind::Write, Some(job.dark_start));
                 return;
             }
-        }
-        // a dirty C6 is never released onto its half-written flash: it stays in its ROM loader
-        if self.st.c6 != C6State::Dirty {
-            // UART1 at the boot log's rate before EN rises, so the ROM's first line is not lost to the old rate
-            let _ = Link::uart(BASE_BAUD);
-            hw::c6::reset_pulse();
-            self.log.start();
+            EndAction::Release => {
+                // UART1 at the boot log's rate before EN rises, so the ROM's first line is not lost to the old rate
+                let _ = Link::uart(BASE_BAUD);
+                hw::c6::reset_pulse();
+                self.log.start();
+            }
+            EndAction::Hold => {}
         }
         self.fin = Some(Final::Rom(job.kind, r));
         self.rec = Some(job);
@@ -274,9 +289,7 @@ impl Bench {
                 let Work::Check(c) = core::mem::replace(&mut self.work, Work::Idle) else { return };
                 self.bundle = c.bundle;
                 self.write_tries = 1;
-                if let Err(e) = self.start_rom(Kind::Write) {
-                    self.fin = Some(Final::Rom(Kind::Write, Err(e)));
-                }
+                self.start_rom(Kind::Write, None);
             }
             Err(r) => {
                 self.work = Work::Idle;
@@ -323,11 +336,17 @@ impl Bench {
             Final::Sdio(r) => return r.map_or_else(reply_err, |_| kprintln!("ok")),
             Final::Rom(k, r) => (k, r),
         };
-        let held = if self.st.c6 == C6State::Dirty { " held=rom" } else { "" };
+        // held: the C6 sits in its ROM loader (a dirty flash, or a job whose start failed after the reset into ROM)
+        let held = if self.st.c6 == C6State::Running { "" } else { " held=rom" };
         let rec = self.rec.take();
         match (rec, r) {
             (Some(j), Err(e)) => {
                 kprintln!("c6fail op={} phase={} dark_ms={}{held}", kind.name(), j.phase_name(), self.dark_ms);
+                return reply_err(e);
+            }
+            // the start failed (the C6 is held) or the bundle check refused it (the C6 untouched)
+            (None, Err(e)) if !held.is_empty() => {
+                kprintln!("c6fail op={} phase=enter dark_ms=0{held}", kind.name());
                 return reply_err(e);
             }
             (None, Err(e)) => return reply_err(e),
@@ -376,9 +395,11 @@ fn step_check(c: &mut Check) -> Result<bool, &'static str> {
     let mut f = hw::flash::SpiFlash::take().ok_or("flash_busy")?;
     let Some(b) = c.bundle else {
         // the header: every field rule and its CRC-32 (the SHA-256s are the bench's, before the partition write)
-        let mut hdr = [0u8; c6img::HEADER_LEN];
-        f.read(C6IMG.offset, &mut hdr).map_err(|_| "flash_read")?;
-        c.bundle = Some(c6img::parse(&hdr, C6IMG.size).map_err(|_| "bad_bundle")?);
+        // SAFETY: core 0's serve loop only, outside any trap; the reference ends with this block (rev-720 L3: the 4 KB
+        // header lives in .bss, off core 0's stack).
+        let hdr = unsafe { HDR.get() };
+        f.read(C6IMG.offset, hdr).map_err(|_| "flash_read")?;
+        c.bundle = Some(c6img::parse(hdr, C6IMG.size).map_err(|_| "bad_bundle")?);
         return Ok(false);
     };
     let Some(p) = b.parts().get(c.part).copied() else { return Ok(true) };

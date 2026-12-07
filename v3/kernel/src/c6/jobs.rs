@@ -3,7 +3,8 @@
 //! `Info` (a secured or foreign chip ends it there, nothing read or written). Then:
 //! - **info:** the first proof of the ROM read path (#642 S2): READ_FLASH_SLOW of 64 B at 0, the ROM's MD5 of 4 KB,
 //!   the same 4 KB read in 64 B commands and hashed by the P4.
-//! - **write:** CHANGE_BAUDRATE to `WRITE_BAUD` (on a failure: a resync at 115200 and the write at that rate), then
+//! - **write:** on the first try CHANGE_BAUDRATE to `WRITE_BAUD` (on a failure: a resync at 115200 and the write at
+//!   that rate), a retry after a dirty failure at 115200 throughout (`c6bench::write_baud`, rev-720 M1); then
 //!   per part of the checked bundle: `PartCheck` over the very `c6img` range that `Job::Write` then sends (rev-719
 //!   note 1), erase and write (FLASH_BEGIN erases), and the ROM's MD5 against the part's. The bytes come from the P4's
 //!   flash each time they are needed (no copy): a change between the check and the write is caught as PartChanged.
@@ -21,9 +22,6 @@ use lichen_kcore::c6rom::{ChipInfo, Io, Job, NoIo, Outcome, Part, PartCheck, Pol
 
 /// ROM work per serve pass: the console still answers within 100 ms and the RWDT is fed every pass.
 const BUDGET_US: u64 = 8_000;
-/// The write's rate: the ROM's own CHANGE_BAUDRATE at 921600 is what esptool uses without its stub. Higher rates are
-/// UNVERIFIED for the ROM (#642 R2); the per-part ROM MD5 catches any corruption.
-pub const WRITE_BAUD: u32 = 921_600;
 /// esptool waits this long after CHANGE_BAUDRATE before it talks at the new rate.
 const SETTLE_US: u64 = 50_000;
 /// Bytes of a part CRC-checked from the P4's flash per pass.
@@ -78,12 +76,21 @@ pub struct RomJob {
     pub written: u32,
     /// A FLASH_BEGIN went out and the flash has not verified since.
     pub dirty: bool,
+    /// The rate a write changes to after `Info` (None: it stays at 115200).
+    write_baud: Option<u32>,
 }
 
 impl RomJob {
-    /// Reset the C6 into its ROM loader and start `kind` (blocks about 150 ms, `Link::enter`).
-    pub fn start(kind: Kind, link: &mut Link) -> Result<RomJob, &'static str> {
-        let dark_start = now_us();
+    /// Reset the C6 into its ROM loader and start `kind` (blocks about 150 ms, `Link::enter`). `write_baud` is the
+    /// rate a write changes to (`c6bench::write_baud` of its try). `dark_start` is when the C6 went dark: a retry
+    /// carries its first try's, so the reported window covers every try.
+    pub fn start(
+        kind: Kind,
+        link: &mut Link,
+        write_baud: Option<u32>,
+        dark_start: Option<u64>,
+    ) -> Result<RomJob, &'static str> {
+        let dark_start = dark_start.unwrap_or_else(now_us);
         link.enter().map_err(reason)?;
         Ok(RomJob {
             kind,
@@ -100,6 +107,7 @@ impl RomJob {
             total: 0,
             written: 0,
             dirty: false,
+            write_baud,
         })
     }
 
@@ -165,8 +173,16 @@ impl RomJob {
                     self.phase = Phase::Magic;
                     return start(link, Job::Read { addr: 0, len: 64 });
                 }
-                self.phase = Phase::Baud;
-                start(link, Job::ChangeBaud(WRITE_BAUD))
+                match self.write_baud {
+                    Some(b) => {
+                        self.phase = Phase::Baud;
+                        start(link, Job::ChangeBaud(b))
+                    }
+                    None => {
+                        self.phase = Phase::PartCheck { i: 0, pos: 0 };
+                        Ok(false)
+                    }
+                }
             }
             (Phase::Baud, Outcome::Baud(b)) => {
                 if !Link::uart(b) {

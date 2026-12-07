@@ -33,7 +33,7 @@ pub mod handoff;
 #[cfg(feature = "loader")]
 pub mod image;
 pub mod layout;
-// MD5 is boot-core's own (no dependency): the stage's table check, and the kernel's C6 restore path (#720).
+// MD5 is boot-core's own (no dependency): the stage's table check, and the kernel's check of the c6img parts (#720).
 #[cfg(any(feature = "loader", feature = "c6img"))]
 pub mod md5;
 pub mod mem;
