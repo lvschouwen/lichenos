@@ -31,7 +31,7 @@ use crate::platform::hw;
 use crate::{kcheck, kprintln};
 use hw::dma::ScanoutBuf;
 use hw::dsi::video;
-use lichen_gfx::{Canvas, Compositor, Error, Flip, Rect, SURFACES};
+use lichen_gfx::{Canvas, Compositor, Error, Flip, Layout, Rect, SURFACES};
 use lichen_kcore::check::Verdict::{Fail, Pass};
 use lichen_kcore::palloc::{Handle, Kind, Life, Purpose, CACHED_BASE};
 
@@ -184,7 +184,8 @@ const CLIENTS: [(u32, Rect, u64); 2] =
 /// Bring the compositor up with its two clients. False (and the compositor off) on any failure.
 fn start() -> bool {
     let mut s = State {
-        comp: Compositor::new(),
+        // Panel order (owner decision 2026-12-07, bench 8f687849): a compose copies runs, it does not rotate.
+        comp: Compositor::new().with_layout(Layout::Panel),
         flip: Flip::new(),
         composes: 0,
         tears: 0,
@@ -230,39 +231,9 @@ fn start() -> bool {
         CLIENTS[0].1.w * CLIENTS[0].1.h,
         CLIENTS[1].1.w * CLIENTS[1].1.h
     );
-    blit_probe(&s);
     // SAFETY: core 0's thread context, the first and only write before `poll` reads it.
     unsafe { *STATE.get() = Some(s) };
     true
-}
-
-/// One-shot measurement at start (team-lead, bench 1fc9bbf9: is the rotated blit's ~66 ns/px the destination buffer
-/// or the rotation?): client A's 400x400 picture copied rotated into FB0 and FB1, and panel-native into FB1, each
-/// timed without its write-back. Both buffers are fully damaged at start, so the first composes repaint them.
-fn blit_probe(s: &State) {
-    let Some(pic) = pixels_of(&s.mem, s.clients[0].id) else { return };
-    let r = Rect::new(0, 0, 400, 400);
-    let time = |fb: &mut ScanoutBuf, native: bool| {
-        let mut f = crate::dma::frame_mut(fb)?;
-        let t = crate::timebase::now_us();
-        if native {
-            f.blit_native(r, pic, 400, 400, 0, 0);
-        } else {
-            f.blit(r, pic, 400, 0, 0);
-        }
-        let us = crate::timebase::now_us() - t;
-        f.commit().then_some(us)
-    };
-    let got = display::with_both(|fb0, fb1| [time(fb0, false), time(fb1, false), time(fb1, true), time(fb1, false)]);
-    kcheck!(
-        "comp.probe",
-        lichen_kcore::check::Verdict::Info,
-        "160000 px copies: rotated into FB0 {:?} us, FB1 {:?} us, panel-native into FB1 {:?} us, rotated into FB1 again {:?} us",
-        got.map(|g| g[0]),
-        got.map(|g| g[1]),
-        got.map(|g| g[2]),
-        got.map(|g| g[3])
-    );
 }
 
 /// A start that failed half-way gives back the blocks it got. Always false.
@@ -273,15 +244,20 @@ fn abandon(s: State) -> bool {
     false
 }
 
-/// Client `c` draws its next picture: background in its own colour, a band 40 px wide moving 8 px per step.
+/// Client `c` draws its next picture in panel order (`Layout::Panel`: logical column x is the run at (w - 1 - x) * h,
+/// top to bottom): background in its own colour, a vertical band 40 px wide moving 8 px per step, striped every
+/// 32 rows.
 fn draw(c: &mut Client, m: &mut SurfaceMem) {
     let (w, h) = (c.at.w as usize, c.at.h as usize);
     let bg = if c.owner == CLIENTS[0].0 { 0x001F } else { 0xF800 }; // blue, red
     let band = (c.step as usize * 8) % w;
-    for (y, row) in m.pixels_mut().chunks_exact_mut(w).take(h).enumerate() {
-        row.fill(bg);
-        let end = (band + 40).min(w);
-        row[band..end].fill(if y % 64 < 32 { 0xFFFF } else { 0xFFE0 });
+    for (i, run) in m.pixels_mut().chunks_exact_mut(h).take(w).enumerate() {
+        let x = w - 1 - i;
+        if (band..band + 40).contains(&x) {
+            run.iter_mut().enumerate().for_each(|(y, p)| *p = if y % 64 < 32 { 0xFFFF } else { 0xFFE0 });
+        } else {
+            run.fill(bg);
+        }
     }
     c.step = c.step.wrapping_add(1);
 }
@@ -362,6 +338,11 @@ impl<C: Canvas> Canvas for Timed<'_, C> {
     fn blit(&mut self, r: Rect, src: &[u16], stride: usize, sx: u32, sy: u32) {
         let t = crate::timebase::now_us();
         self.inner.blit(r, src, stride, sx, sy);
+        (self.blit_us, self.calls) = (self.blit_us + crate::timebase::now_us() - t, self.calls + 1);
+    }
+    fn blit_native(&mut self, r: Rect, src: &[u16], sw: u32, sh: u32, sx: u32, sy: u32) {
+        let t = crate::timebase::now_us();
+        self.inner.blit_native(r, src, sw, sh, sx, sy);
         (self.blit_us, self.calls) = (self.blit_us + crate::timebase::now_us() - t, self.calls + 1);
     }
 }

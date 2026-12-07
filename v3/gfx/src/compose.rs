@@ -155,9 +155,9 @@ pub trait Canvas {
     /// Copy `r` (inside the screen) from `src`, a picture of rows of `stride` pixels whose pixel `(sx, sy)` lands
     /// at `(r.x, r.y)`. The caller has checked that the picture holds every pixel read.
     fn blit(&mut self, r: Rect, src: &[u16], stride: usize, sx: u32, sy: u32);
-    /// Copy `r` from a `sw x sh` picture stored in the panel's orientation (`Frame::blit_native_rect`): the measurement
-    /// of what a panel-native surface layout would cost (#632). Default: nothing (a canvas that cannot).
-    fn blit_native(&mut self, _r: Rect, _src: &[u16], _sw: u32, _sh: u32, _sx: u32, _sy: u32) {}
+    /// Copy `r` from a `sw x sh` picture in panel order (`Layout::Panel`, `Frame::blit_native_rect`): one contiguous
+    /// run per logical column. `(sx, sy)` lands at `(r.x, r.y)`.
+    fn blit_native(&mut self, r: Rect, src: &[u16], sw: u32, sh: u32, sx: u32, sy: u32);
 }
 
 /// Rectangles are clipped to the screen here too, so a caller's slip writes nothing outside the panel.
@@ -789,6 +789,9 @@ mod tests {
         fn blit(&mut self, r: Rect, _: &[u16], _: usize, _: u32, _: u32) {
             self.mark(r);
         }
+        fn blit_native(&mut self, r: Rect, _: &[u16], _: u32, _: u32, _: u32, _: u32) {
+            self.mark(r);
+        }
     }
     impl Count {
         fn mark(&mut self, r: Rect) {
@@ -898,6 +901,9 @@ mod tests {
                 self.0.push((true, r));
             }
             fn blit(&mut self, r: Rect, _: &[u16], _: usize, _: u32, _: u32) {
+                self.0.push((false, r));
+            }
+            fn blit_native(&mut self, r: Rect, _: &[u16], _: u32, _: u32, _: u32, _: u32) {
                 self.0.push((false, r));
             }
         }

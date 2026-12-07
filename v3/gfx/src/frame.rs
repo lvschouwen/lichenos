@@ -121,7 +121,7 @@ impl<'a> Frame<'a> {
     }
 
     /// Copy the logical rectangle at `(x, y)`, `w x h` (clipped to the panel), from a picture stored in the panel's own
-    /// orientation (#632 measurement): logical column c of the `sw x sh` picture is the run `src[(sw - 1 - c) * sh..]`
+    /// orientation (#632 `Layout::Panel`, the compositor's surface order): logical column c of the `sw x sh` picture is the run `src[(sw - 1 - c) * sh..]`
     /// of `sh` pixels, top to bottom, so each logical column is one contiguous copy into one physical row. `(sx, sy)`
     /// lands at `(x, y)`. Columns past `src` are not copied.
     #[allow(clippy::too_many_arguments)] // as blit_rect
