@@ -70,6 +70,10 @@ fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
     let [a0, a1, ..] = c.a;
     if let Some(step) = crate::objects::call(k, cur, c.call.nr, c.a, c.obj) {
         return match step {
+            // SHM_MAP's success is the address in a0 and the object's length in a1 (#626, sdk.md gap 8)
+            Step::Done(v) if c.call.nr == sys::SHM_MAP && !err::is_code(v) => {
+                Out::Pair((c.obj.map_or(0, |o| k.objects.shm.len_of(o)) as u64) << 32 | v as u32 as u64)
+            }
             Step::Done(v) => Out::Ret(v),
             Step::Block => Out::Block,
         };

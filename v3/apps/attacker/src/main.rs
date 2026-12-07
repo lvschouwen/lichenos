@@ -189,9 +189,9 @@ fn shm(pool: usize) -> isize {
         return 3;
     }
     let h = h as usize;
-    let a = call(sys::SHM_MAP, [h, prot::ALL as usize, 0]);
-    if a != pool as isize {
-        return 4;
+    let (a, len) = abi::syscall6(sys::SHM_MAP, [h, prot::ALL as usize, 0, 0, 0, 0]);
+    if a != pool as isize || len != 4096 {
+        return 4; // the address, and the length of the block (100 bytes round up to a page) in a1
     }
     let p = a as usize as *mut u32;
     // SAFETY: the window just mapped, 4096 bytes, read and write.

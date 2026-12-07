@@ -301,12 +301,12 @@ impl MockOs {
             sys::SHM_MAP => {
                 let need = calls::shm_map_needs(a[1] as u32).map_err(Error)?;
                 self.with(h, Some(Kind::Shm), need, |o| {
-                    let Data::Shm { buf, mapped, revoked, .. } = &o.data else { unreachable!() };
+                    let Data::Shm { buf, mapped, revoked, len } = &o.data else { unreachable!() };
                     if revoked.get() {
                         return Err(Error::REVOKED);
                     }
                     mapped.set(mapped.get() + 1);
-                    ok(buf.as_ptr() as usize)
+                    Ok((buf.as_ptr() as usize, *len))
                 })
             }
             sys::SHM_UNMAP => self.with(h, Some(Kind::Shm), need(nr), |o| {

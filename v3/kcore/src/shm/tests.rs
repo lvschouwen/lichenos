@@ -104,6 +104,7 @@ fn create_rounds_to_a_block_and_hands_out_every_right() {
     assert_eq!(o.rights, Kind::Shm.create());
     assert_ne!(o.rights & rights::REVOKE, 0);
     assert_eq!(w.o.shm.usage(0).bytes, PAGE);
+    assert_eq!(w.o.shm.len_of(o), PAGE, "SHM_MAP's a1: the block, not the 100 bytes asked");
     let v2 = w.create(0, 5000, 1 << 20);
     assert_eq!(w.o.shm.usage(0), Usage { objects: 2, bytes: PAGE + 8192, windows: 0, mapped: 0 });
     assert!(v2 > 0);

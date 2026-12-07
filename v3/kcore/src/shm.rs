@@ -201,6 +201,11 @@ impl<const P: usize> Shm<P> {
         s.base as isize
     }
 
+    /// The mapped length of the object `o` names (SHM_MAP's a1), 0 for a stale one.
+    pub fn len_of(&self, o: Obj) -> u32 {
+        self.obj.get(o.object as usize).map_or(0, |s| s.len)
+    }
+
     /// SHM_UNMAP: EINVAL when `owner` has no window on the object.
     pub fn unmap(&mut self, owner: usize, o: Obj) -> isize {
         let Some(w) = self.win.get_mut(owner).and_then(|w| w.iter_mut().find(|w| w.obj as u16 == o.object)) else {

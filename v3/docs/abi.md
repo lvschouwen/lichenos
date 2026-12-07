@@ -71,7 +71,7 @@ Group a (TIME, HANDLE, NOTIFY, TIMER) is wired; group b (IPC and SVC through cor
 | 19 | timer_set(h, deadline_lo, deadline_hi, period_us) | 0 | TIMER | Timer: CONTROL |
 | 20 | timer_cancel(h) | 0 | TIMER | Timer: CONTROL |
 | 21 | shm_create(len) | handle | SHM | |
-| 22 | shm_map(h, prot) | address | SHM | Shm: MAP + READ, + WRITE for prot WRITE |
+| 22 | shm_map(h, prot) | address (a0), length (a1, success only) | SHM | Shm: MAP + READ, + WRITE for prot WRITE |
 | 23 | shm_unmap(h) | 0 | SHM | Shm: MAP |
 | 24 | shm_revoke(h) | 0 | SHM | Shm: REVOKE |
 | 25 | ep_create() | handle | IPC | |
