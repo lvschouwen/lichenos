@@ -64,6 +64,11 @@ LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --tar
 step "release build: probe-psram (#620, stage all)"
 LICHEN_PSRAM_STAGE=all cargo build --locked -q --release -p lichen-probe-psram --target $TARGET --target-dir target/probe-psram
 
+step "release build: probe-low (#740, all three modes)"
+for m in load arm verify; do
+  LICHEN_PROBE_LOW_MODE=$m cargo build --locked -q --release -p lichen-probe-low --target $TARGET --target-dir target/probe-low-$m
+done
+
 step "perf lab (#648): perflab + probe-perf, own gate"
 ./probe-perf/check.sh
 
@@ -78,6 +83,7 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p lichen-probe-psram --target $TARGET -- -D warnings
+LICHEN_PROBE_LOW_MODE=load "${CL[@]}" -p lichen-probe-low --target $TARGET -- -D warnings
 for app in heartbeat attacker; do
   LICHEN_APP_LD=$PWD/target/lichen/qemu-virt/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
@@ -340,9 +346,10 @@ for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check-a
   echo "$img"
   "$SYSROOT_BIN/llvm-size" "$img"
 done
-# kernel-c6-dev (#720): the load window is its limit, like every image's
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-c6-dev; do
-  echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x2ABD0 = 175056, #658)"
+# The load window is every image's limit (#720, #740: 0x4FF01000..0x4FF3ABD0; the ld ASSERTs and check_image enforce it)
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test \
+  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev; do
+  echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x39BD0 = 236496, #740)"
 done
 
 step "licences (MIT or Apache-2.0 only)"

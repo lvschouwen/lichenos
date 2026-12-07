@@ -352,7 +352,7 @@ pub fn link(table: &KernelBuf, out: &mut [DescWords], n: usize) -> Result<(), Dm
 mod tests {
     use super::*;
 
-    const KERNEL: [Span; 1] = [Span::new(0x4FF1_0000, 0x4FF6_0000)];
+    const KERNEL: [Span; 1] = [Span::new(0x4FF0_1000, 0x4FF6_0000)]; // #740: the image from 0x4FF01000
     const PROCESS: [Span; 2] = [Span::new(0x4FF6_0000, 0x4FF8_0000), Span::new(0x4800_0000, 0x4A00_0000)];
 
     fn buf(a: u32, l: u32) -> Result<KernelBuf, DmaError> {
@@ -368,7 +368,9 @@ mod tests {
         assert_eq!(buf(0x4800_1000, 64), Err(DmaError::ProcessMemory)); // the PSRAM app arena
         assert_eq!(buf(0x8FF4_0000, 64), Err(DmaError::NotKernel)); // the uncached alias of a kernel buffer
         assert_eq!(buf(0x500C_A000, 64), Err(DmaError::NotKernel)); // a peripheral
-        assert_eq!(buf(0x4FF0_F000, 0x2000), Err(DmaError::NotKernel)); // starts below the kernel span
+        assert_eq!(buf(0x4FF0_0000, 0x2000), Err(DmaError::NotKernel)); // starts below the kernel span
+        assert_eq!(buf(0x4FF0_0C00, 128), Err(DmaError::NotKernel)); // the handoff page (BootInfo), #740
+        assert_eq!(buf(0x4FF0_1000, 64).map(|b| b.addr()), Ok(0x4FF0_1000)); // the image's first bytes
         assert_eq!(buf(0x4FF4_0000, 0), Err(DmaError::Empty));
         assert_eq!(buf(0x4FF4_0004, 64), Err(DmaError::Unaligned));
         assert_eq!(buf(0x4FF4_0000, 12), Err(DmaError::Unaligned));
@@ -389,7 +391,7 @@ mod tests {
 
     fn p4_map() -> DmaMap {
         DmaMap::new(
-            Span::new(0x4FF1_0000, 0x4FF5_0000),
+            Span::new(0x4FF0_1000, 0x4FF5_0000),
             Span::new(0x4FF2_A000, 0x4FF2_B000),
             Span::new(0x4FF6_0000, 0x4FF8_0000),
             Span::new(0x4800_0000, 0x4A00_0000),
@@ -423,7 +425,7 @@ mod tests {
     fn a_stub_page_outside_the_image_is_refused() {
         let lo = core::hint::black_box(0x4FF0_0000);
         let _ = DmaMap::new(
-            Span::new(0x4FF1_0000, 0x4FF5_0000),
+            Span::new(0x4FF0_1000, 0x4FF5_0000),
             Span::new(lo, 0x4FF0_1000),
             Span::new(0, 0),
             Span::new(0x4800_0000, 0x4A00_0000),
@@ -489,7 +491,7 @@ mod tests {
 
     fn map_with_fb(fb: Span) -> DmaMap {
         DmaMap::new(
-            Span::new(0x4FF1_0000, 0x4FF5_0000),
+            Span::new(0x4FF0_1000, 0x4FF5_0000),
             Span::new(0x4FF2_A000, 0x4FF2_B000),
             Span::new(0x4FF6_0000, 0x4FF8_0000),
             Span::new(0x4800_0000, 0x4A00_0000),

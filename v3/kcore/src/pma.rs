@@ -279,7 +279,8 @@ mod tests {
             after[i] = e;
         }
         let touched = [
-            0x4FF0_0000,
+            0x4FF0_0000, // the handoff page (BootInfo), #740
+            0x4FF0_1000, // the kernel's load window, #740
             0x4FF1_0000,
             0x4FF4_0000,
             0x4FF7_0000,

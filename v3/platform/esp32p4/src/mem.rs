@@ -2,17 +2,19 @@
 //! again on the finished image by `v3/tools/check_image.py` (whose test reads this file). Keep the three in step;
 //! `docs/v3-memory-map.md` is the table and names the assert behind each row.
 //!
-//! L2MEM, low to high: free (nothing linked), the stage's handoff page, the loaded kernel (`LOAD_BASE..LOAD_LIMIT`),
-//! the ROM's data and stack, the kernel's NOLOAD memory (bss, stacks), the fixed L2MEM app slots (check image only,
-//! retired by #662b) and the L2 cache carve. The regions tile L2MEM without a gap or an overlap (asserted below).
+//! L2MEM, low to high: the stage's handoff page, the loaded kernel (`LOAD_BASE..LOAD_LIMIT`), the ROM's data and
+//! stack, the kernel's NOLOAD memory (bss, stacks), the fixed L2MEM app slots (check image only, retired by #662b) and
+//! the L2 cache carve. The regions tile L2MEM without a gap or an overlap (asserted below). #740 moved the handoff
+//! page to the base of L2MEM and the load window down to just above it (the free 60 KB went to the kernel).
 
 /// Start of L2MEM.
 pub const L2MEM_BASE: usize = 0x4FF0_0000;
 /// The stage's handoff page (trampoline, its stack, the BootInfo at `boot_core::bootinfo::ADDR_ESP32P4`): the kernel
-/// links nothing here, so the BootInfo survives until the kernel copies it.
-pub const HANDOFF_BASE: usize = 0x4FF0_F000;
-/// Where esptool's rev1 stub keeps its text; load-ram is known to leave it alone. The image loads from here.
-pub const LOAD_BASE: usize = 0x4FF1_0000;
+/// links nothing here, so the BootInfo survives until the kernel copies it. M-mode only like the rest of L2MEM: PMA
+/// entry 0 covers it, no U grant reaches it.
+pub const HANDOFF_BASE: usize = 0x4FF0_0000;
+/// The image loads from here (#740; load-ram leaves 0x4FF00000..0x4FF10000 alone, the #740 probe-low run).
+pub const LOAD_BASE: usize = 0x4FF0_1000;
 /// The loaded image must end below this: IDF's own bound for what the ROM loads (the ROM stack at 0x4FF3AFC0 is above it).
 /// Since #658 this covers the window where the ROM puts the v3 boot stage (0x4FF28ED0..0x4FF3ABD0): the stage stages the
 /// kernel at `NOLOAD_BASE` and a trampoline in the handoff page copies it here (#615).
@@ -51,8 +53,7 @@ const _: () = assert!(PSRAM_DISPLAY_FB.1.is_multiple_of(crate::psram::map::PAGE_
 const _: () = assert!(PSRAM_DISPLAY_FB.0 + PSRAM_DISPLAY_FB.1 <= crate::psram::map::EXCLUDED_START);
 
 /// The L2MEM regions in address order, `(start, end, name)`; consecutive and covering `L2MEM_BASE..L2MEM_END`.
-pub const L2MEM_REGIONS: [(usize, usize, &str); 7] = [
-    (L2MEM_BASE, HANDOFF_BASE, "free"),
+pub const L2MEM_REGIONS: [(usize, usize, &str); 6] = [
     (HANDOFF_BASE, LOAD_BASE, "handoff"),
     (LOAD_BASE, LOAD_LIMIT, "load"),
     (LOAD_LIMIT, NOLOAD_BASE, "rom"),
@@ -76,11 +77,13 @@ const fn tiles() -> bool {
 // The map is consistent with itself and with the boot stage, at no image cost (the kcore constants are asserted
 // against it in kernel/src/bringup_map.rs).
 const _: () = assert!(tiles(), "L2MEM regions must tile L2MEM in order");
-// The BootInfo (0x4FF0FC00) lies in the handoff page, which the kernel never links over.
+// The BootInfo (0x4FF00C00) lies in the handoff page, which the kernel never links over.
 const _: () = assert!(
     HANDOFF_BASE <= boot_core::bootinfo::ADDR_ESP32P4 as usize
         && (boot_core::bootinfo::ADDR_ESP32P4 as usize) + boot_core::bootinfo::SIZE <= LOAD_BASE
 );
+// The stage's staging copy of the window (boot-esp32p4 hw.rs STAGING, at NOLOAD_BASE) ends below the cache carve.
+const _: () = assert!(NOLOAD_BASE + (LOAD_LIMIT - LOAD_BASE) <= NOLOAD_LIMIT);
 const _: () = assert!(PSRAM_CACHED == crate::psram::map::CACHED_BASE);
 const _: () = assert!(PSRAM_UNCACHED == PSRAM_CACHED + crate::psram::map::UNCACHED_OFFSET);
 const _: () = assert!(L2MEM_UNCACHED == L2MEM_BASE + crate::mailbox::UNCACHED_OFFSET);
@@ -97,7 +100,10 @@ mod tests {
     #[test]
     fn regions_tile_l2mem() {
         assert!(tiles());
-        assert_eq!(region_of(0x4FF0_FC00), Some("handoff"));
+        assert_eq!(region_of(0x4FF0_0C00), Some("handoff"));
+        assert_eq!(region_of(L2MEM_BASE), Some("handoff"));
+        assert_eq!(region_of(0x4FF0_1000), Some("load"));
+        assert_eq!(region_of(0x4FF0_FC00), Some("load"), "the pre-#740 handoff page is kernel image now");
         assert_eq!(region_of(LOAD_LIMIT - 1), Some("load"));
         assert_eq!(region_of(LOAD_LIMIT), Some("rom"));
         assert_eq!(region_of(UDATA), Some("slots"));

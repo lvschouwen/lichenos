@@ -2,10 +2,11 @@
  * (esptool load-ram); no segment outside L2MEM. The map (#662) is the __map_* symbols below: platform/esp32p4/src/mem.rs
  * has the same numbers, v3/tools/check_image.py reads these symbols from the ELF and compares them with its own table,
  * and docs/v3-memory-map.md names the assert behind each row.
- *  - LOAD   0x4FF10000 up to 0x4FF3ABD0 (#658, IDF's bound below the ROM stack): what gets copied in. It covers the window
- *           the ROM loads the boot stage into; the stage stages the kernel at NOLOAD_BASE and its trampoline (in the
- *           handoff page below) copies it here (#615). esptool's own rev1 stub keeps its text here too, so download
- *           mode is known to leave it alone.
+ *  - LOAD   0x4FF01000 up to 0x4FF3ABD0 (#740; the end is #658's, IDF's bound below the ROM stack): what gets copied
+ *           in. It covers the window the ROM loads the boot stage into; the stage stages the kernel at NOLOAD_BASE and
+ *           its trampoline (in the handoff page at 0x4FF00000, below) copies it here (#615). Download mode leaves
+ *           0x4FF00000..0x4FF10000 alone (the #740 probe-low run), and esptool's own rev1 stub keeps its text at
+ *           0x4FF10000.
  *  - NOLOAD from 0x4FF40000: the kernel's bss and stacks below 0x4FF60000, then the fixed L2MEM app slots up to the L2
  *           cache carve (0x4FF80000 for the 256 KB reset-state cache; the kernel reads the real size at boot and CHECKs
  *           it). Only the check images use the slots (build.rs defines __lichen_check for them); prod links nothing
@@ -15,16 +16,16 @@
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 /* The L2MEM regions in address order (absolute symbols, no image bytes). */
-__map_l2mem = 0x4FF00000;     /* free: nothing linked */
-__map_handoff = 0x4FF0F000;   /* the stage's handoff page, BootInfo at 0x4FF0FC00 */
-__map_load = 0x4FF10000;      /* loaded kernel */
+__map_l2mem = 0x4FF00000;     /* the base of L2MEM; nothing is free below the handoff page since #740 */
+__map_handoff = 0x4FF00000;   /* the stage's handoff page, BootInfo at 0x4FF00C00 */
+__map_load = 0x4FF01000;      /* loaded kernel */
 __map_rom = 0x4FF3ABD0;       /* ROM data and stack, never written */
 __map_noload = 0x4FF40000;    /* kernel bss and stacks */
 __map_slots = 0x4FF60000;     /* fixed L2MEM app slots (U data page at 0x4FF70000) */
 __map_l2cache = 0x4FF80000;   /* L2 cache carve */
 __map_l2mem_end = 0x4FFC0000;
 MEMORY {
-  LOAD   (rwx) : ORIGIN = 0x4FF10000, LENGTH = 0x2ABD0
+  LOAD   (rwx) : ORIGIN = 0x4FF01000, LENGTH = 0x39BD0
   NOLOAD (rw)  : ORIGIN = 0x4FF40000, LENGTH = 0x40000
 }
 SECTIONS {
@@ -47,17 +48,20 @@ SECTIONS {
   PROVIDE(_kfault_stack1_top = _fault_stack1_top);
   /DISCARD/ : { *(.eh_frame*) *(.comment) *(.riscv.attributes) }
   /* #662: the regions tile L2MEM in order, and the MEMORY lines are exactly two of them. */
-  ASSERT(__map_l2mem < __map_handoff && __map_handoff < __map_load && __map_load < __map_rom && __map_rom < __map_noload
+  ASSERT(__map_l2mem == __map_handoff && __map_handoff + 0x1000 == __map_load && __map_load < __map_rom && __map_rom < __map_noload
          && __map_noload < __map_slots && __map_slots < __map_l2cache && __map_l2cache < __map_l2mem_end,
          "the L2MEM regions must be in address order (#662)")
   ASSERT(ORIGIN(LOAD) == __map_load && ORIGIN(LOAD) + LENGTH(LOAD) == __map_rom, "LOAD must be the load region (#662)")
   ASSERT(ORIGIN(NOLOAD) == __map_noload && ORIGIN(NOLOAD) + LENGTH(NOLOAD) == __map_l2cache,
          "NOLOAD must run from the kernel NOLOAD region to the L2 cache carve (#662)")
   /* The stage stages the whole load region at __map_noload (boot-esp32p4 hw.rs STAGING), over NOLOAD and the slots:
-     the copy must stay below the cache carve. */
+     the copy must stay below the cache carve (0x4FF79BD0 since #740). */
   ASSERT(__map_noload + (__map_rom - __map_load) <= __map_l2cache, "the boot staging copy runs into the L2 cache (#662)")
   /* Each output range inside its region. */
   ASSERT(_load_start == __map_load && _load_end <= __map_rom, "loaded image runs into the ROM stack area (#658)")
+  /* #740: the stage tells a kernel from before the move by every segment lying at or above 0x4FF10000 (boot-core
+     handoff.rs Layout::legacy); this kernel's first segment must start below that, or it would get the old BootInfo. */
+  ASSERT(_load_start < 0x4FF10000, "the kernel must start below the pre-#740 window (#740)")
   ASSERT(_ram_text_start >= _load_start && _ram_text_end <= _load_end, ".text.ram must be in the loaded image (#662)")
   ASSERT(_noload_start == __map_noload, "NOLOAD must start at the kernel NOLOAD region (#662)")
   ASSERT(_noload_end <= __map_slots, "kernel bss and stacks must stay below the app slots at 0x4FF60000")

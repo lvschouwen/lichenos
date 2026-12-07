@@ -28,7 +28,7 @@ def binimg(entry, segs):
 
 class ElfTests(unittest.TestCase):
     def test_clean(self):
-        self.assertEqual(ci.check_elf_bytes(elf([(0x4FF10000, 0x1000, 0x1000), (0x4FF40000, 0, 0x4800)])), [])
+        self.assertEqual(ci.check_elf_bytes(elf([(0x4FF01000, 0x1000, 0x1000), (0x4FF40000, 0, 0x4800)])), [])
 
     def test_flash_segment_is_refused(self):
         errs = ci.check_elf_bytes(elf([(0x42000000, 0x100, 0x100)]))
@@ -36,11 +36,14 @@ class ElfTests(unittest.TestCase):
         self.assertIn("outside", errs[0])
 
     def test_loaded_image_into_rom_stack(self):
-        self.assertTrue(ci.check_elf_bytes(elf([(0x4FF10000, 0x2B000, 0x2B000)])))
+        self.assertTrue(ci.check_elf_bytes(elf([(0x4FF01000, 0x39C00, 0x39C00)])))
 
     def test_loaded_image_past_the_old_stage_bound(self):
         # #658: the load window ends at 0x4FF3ABD0, so an image past the old 0x4FF28ED0 bound passes
-        self.assertEqual(ci.check_elf_bytes(elf([(0x4FF10000, 0x19000, 0x19000)])), [])
+        self.assertEqual(ci.check_elf_bytes(elf([(0x4FF01000, 0x19000, 0x19000)])), [])
+        # #740: the whole window, 236,496 B from 0x4FF01000, and not a byte below it
+        self.assertEqual(ci.check_elf_bytes(elf([(0x4FF01000, 0x39BD0, 0x39BD0)])), [])
+        self.assertTrue(ci.check_elf_bytes(elf([(0x4FF00C00, 0x100, 0x100)])))
 
     def test_noload_into_cache_carve(self):
         self.assertTrue(ci.check_elf_bytes(elf([(0x4FF40000, 0, 0x50000)])))
@@ -79,7 +82,7 @@ def app_image(base=0x48000000, body=64, version=1):
 
 class CoreAppsTests(unittest.TestCase):
     def test_a_kernel_without_apps_is_clean(self):
-        self.assertEqual(ci.check_core_apps_bytes(elf([(0x4FF10000, 16, 16)]) + bytes(100)), [])
+        self.assertEqual(ci.check_core_apps_bytes(elf([(0x4FF01000, 16, 16)]) + bytes(100)), [])
 
     def test_an_embedded_test_app_is_a_finding(self):
         errs = ci.check_core_apps_bytes(bytes(37) + app_image() + bytes(40))
@@ -105,7 +108,7 @@ class CoreAppsTests(unittest.TestCase):
     def test_any_abi_version_and_any_link_place_is_found(self):
         self.assertEqual(len(ci.check_core_apps_bytes(app_image(version=2))), 1)
         self.assertEqual(len(ci.check_core_apps_bytes(app_image(version=0xFFFF))), 1)
-        self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x4FF10000))), 1)
+        self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x4FF01000))), 1)
         self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x48400000))), 1)
 
     def test_a_stray_magic_word_is_not_an_app(self):
@@ -137,18 +140,18 @@ class RamTextTests(unittest.TestCase):
 
 class BinTests(unittest.TestCase):
     def test_clean(self):
-        self.assertEqual(ci.check_bin_bytes(binimg(0x4FF10000, [(0x4FF10000, 0x190C)])), [])
+        self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x190C)])), [])
 
     def test_flash_mapped_segment(self):
-        errs = ci.check_bin_bytes(binimg(0x4FF10000, [(0x4FF10000, 16), (0x40000000, 16)]))
+        errs = ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 16), (0x40000000, 16)]))
         self.assertEqual(len(errs), 1)
 
     def test_entry_outside(self):
-        self.assertTrue(ci.check_bin_bytes(binimg(0x4FF20000, [(0x4FF10000, 16)])))
+        self.assertTrue(ci.check_bin_bytes(binimg(0x4FF20000, [(0x4FF01000, 16)])))
 
     def test_truncated(self):
         with self.assertRaises(ValueError):
-            ci.check_bin_bytes(binimg(0x4FF10000, [(0x4FF10000, 16)])[:26])
+            ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 16)])[:26])
 
 
 
@@ -156,7 +159,7 @@ class LoadBytesTests(unittest.TestCase):
     """The load size is the sum of the bin's segments; the window (LOAD_LIMIT) is the only limit (#703)."""
 
     def img(self, *sizes):
-        return binimg(0x4FF10000, [(0x4FF10000 + 0x10000 * i, n) for i, n in enumerate(sizes)])
+        return binimg(0x4FF01000, [(0x4FF01000 + 0x10000 * i, n) for i, n in enumerate(sizes)])
 
     def test_the_load_is_the_sum_of_the_segments(self):
         self.assertEqual(ci.bin_load_bytes(self.img(0x1000, 0x200)), 0x1200)
@@ -167,15 +170,15 @@ def mapped_elf(segs=None, sections=None, syms=None, drop=()):
     size), and a symbol table with the link script's __map_* symbols and edge markers (overridden by `syms`, minus
     the names in `drop`)."""
     size = 0x1000
-    segs = segs if segs is not None else [(0x4FF10000, size, size), (0x4FF40000, 0, 0x4800)]
+    segs = segs if segs is not None else [(0x4FF01000, size, size), (0x4FF40000, 0, 0x4800)]
     sections = sections if sections is not None else [
-        (b".text", False, 0x4FF10000, size),
+        (b".text", False, 0x4FF01000, size),
         (b".bss", True, 0x4FF40000, 0x800),
         (b".stack", True, 0x4FF40800, 0x4000),
         (b".udata", True, 0x4FF70000, 0x1000),
     ]
     sym = {b"__map_" + k.encode(): v for k, v in ci.MAP.items()}
-    sym.update({b"_load_start": 0x4FF10000, b"_load_end": 0x4FF10000 + size, b"_noload_start": 0x4FF40000,
+    sym.update({b"_load_start": 0x4FF01000, b"_load_end": 0x4FF01000 + size, b"_noload_start": 0x4FF40000,
                 b"_noload_end": 0x4FF44800})
     sym.update(syms or {})
     for k in drop:
@@ -230,13 +233,13 @@ class MapTests(unittest.TestCase):
         self.assertTrue(ci.check_map_bytes(mapped_elf(drop=[b"_noload_end"])))
 
     def test_kernel_noload_into_the_slots(self):
-        secs = [(b".text", False, 0x4FF10000, 0x1000), (b".stack1", True, 0x4FF5F000, 0x2000)]
+        secs = [(b".text", False, 0x4FF01000, 0x1000), (b".stack1", True, 0x4FF5F000, 0x2000)]
         errs = ci.check_map_bytes(mapped_elf(sections=secs, syms={b"_noload_end": 0x4FF61000}))
         self.assertEqual(len(errs), 2)
         self.assertTrue(any(".stack1" in e for e in errs))
 
     def test_loaded_section_in_the_handoff_page(self):
-        errs = ci.check_map_bytes(mapped_elf(sections=[(b".data", False, 0x4FF0FC00, 0x80)]))
+        errs = ci.check_map_bytes(mapped_elf(sections=[(b".data", False, 0x4FF00C00, 0x80)]))
         self.assertIn("outside load", errs[0])
 
     def test_loaded_section_in_the_rom_reserve(self):
@@ -249,7 +252,7 @@ class MapTests(unittest.TestCase):
         self.assertTrue(ci.check_map_bytes(mapped_elf(sections=[(b".bss", True, 0x4FF80000, 0x10)])))
 
     def test_load_start_off_the_region_edge(self):
-        errs = ci.check_map_bytes(mapped_elf(syms={b"_load_start": 0x4FF10100}))
+        errs = ci.check_map_bytes(mapped_elf(syms={b"_load_start": 0x4FF01100}))
         self.assertEqual(len(errs), 1)
         self.assertIn("_load_start", errs[0])
 
@@ -267,7 +270,7 @@ class MapTests(unittest.TestCase):
         self.assertIn("_noload_start", errs[0])
 
     def test_overlapping_sections(self):
-        secs = [(b".text", False, 0x4FF10000, 0x1000), (b".rodata", False, 0x4FF10800, 0x100)]
+        secs = [(b".text", False, 0x4FF01000, 0x1000), (b".rodata", False, 0x4FF01800, 0x100)]
         self.assertTrue(any("overlap" in e for e in ci.check_map_bytes(mapped_elf(sections=secs))))
 
 
@@ -284,7 +287,7 @@ def rust_consts(path):
 class ProdProfileTests(unittest.TestCase):
     """#662b: a prod image links nothing into the L2MEM app slots; the check images keep the U data page."""
 
-    PROD_SECS = [(b".text", False, 0x4FF10000, 0x1000), (b".bss", True, 0x4FF40000, 0x800),
+    PROD_SECS = [(b".text", False, 0x4FF01000, 0x1000), (b".bss", True, 0x4FF40000, 0x800),
                  (b".stack", True, 0x4FF40800, 0x4000)]
     EMPTY_PAGE = {b"_udata": 0x4FF70000, b"_eudata": 0x4FF70000}
 
@@ -353,6 +356,9 @@ class MapSourcesTests(unittest.TestCase):
         got = {m[1]: (int(m[2].replace("_", ""), 16), int(m[3].replace("_", ""), 16))
                for m in re.finditer(r"pub const (\w+): Range = Range::new\((0x[0-9A-Fa-f_]+), (0x[0-9A-Fa-f_]+)\);", src)}
         self.assertEqual(got["HANDOFF"], (ci.MAP["handoff"], ci.MAP["load"]))
+        # #740: the pre-#740 page, inside today's window, for a kernel linked at 0x4FF10000
+        self.assertEqual(got["LEGACY_HANDOFF"], (0x4FF0F000, 0x4FF10000))
+        self.assertTrue(ci.MAP["load"] <= got["LEGACY_HANDOFF"][0] < got["LEGACY_HANDOFF"][1] < ci.MAP["rom"])
         self.assertEqual(got["WINDOW"], (ci.MAP["load"], ci.MAP["rom"]))
         self.assertEqual(got["ROM_RESERVED"], (ci.MAP["rom"], ci.MAP["noload"]))
         self.assertIn("Range::new(0x4FF4_0000, 0x4FF4_0000 + (WINDOW.end - WINDOW.start))", src)
@@ -364,10 +370,10 @@ class CliTests(unittest.TestCase):
         udata = udata if udata is not None else {b"_udata": 0x4FF70000, b"_eudata": 0x4FF71000}
         e, b = os.path.join(tmp, "k.elf"), os.path.join(tmp, "k.bin")
         with open(e, "wb") as f:
-            f.write(mapped_elf(segs=[(0x4FF10000, size, size)], sections=[(b".text", False, 0x4FF10000, size)],
-                               syms={b"_load_end": 0x4FF10000 + size, **udata}, drop=drop))
+            f.write(mapped_elf(segs=[(0x4FF01000, size, size)], sections=[(b".text", False, 0x4FF01000, size)],
+                               syms={b"_load_end": 0x4FF01000 + size, **udata}, drop=drop))
         with open(b, "wb") as f:
-            f.write(binimg(0x4FF10000, [(0x4FF10000, size)]))
+            f.write(binimg(0x4FF01000, [(0x4FF01000, size)]))
         return ci.main(["check_image.py", *opts, e, b])
 
     def test_prod_option(self):

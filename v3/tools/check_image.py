@@ -30,7 +30,7 @@ import hashlib
 import struct
 import sys
 
-LOAD_BASE = 0x4FF10000
+LOAD_BASE = 0x4FF01000  # #740
 LOAD_LIMIT = 0x4FF3ABD0
 NOLOAD_BASE = 0x4FF40000
 NOLOAD_LIMIT = 0x4FF80000
@@ -39,8 +39,8 @@ L2MEM_BASE = 0x4FF00000
 L2MEM_LIMIT = 0x4FFC0000
 # The L2MEM regions in address order (#662): name -> start; each ends where the next starts, the last at l2mem_end.
 MAP = {
-    "l2mem": 0x4FF00000,  # free: nothing linked
-    "handoff": 0x4FF0F000,  # the stage's handoff page (BootInfo)
+    "l2mem": 0x4FF00000,  # the base of L2MEM: an empty region since #740 (the handoff page starts there)
+    "handoff": 0x4FF00000,  # the stage's handoff page (BootInfo at 0x4FF00C00)
     "load": LOAD_BASE,
     "rom": LOAD_LIMIT,  # ROM data and stack
     "noload": NOLOAD_BASE,  # kernel bss and stacks

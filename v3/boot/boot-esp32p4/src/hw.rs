@@ -382,17 +382,24 @@ impl FlashRead for RomFlash {
     }
 }
 
-// ---- memory map and the jump (#615 after #658) ----
-/// The kernel's load window (kernel/link-esp32p4.ld LOAD, platform/esp32p4 mem.rs LOAD_BASE..LOAD_LIMIT). It covers
-/// the window the ROM loads this stage into, so the stage stages a kernel and the trampoline copies it.
-pub const WINDOW: Range = Range::new(0x4FF1_0000, 0x4FF3_ABD0);
+// ---- memory map and the jump (#615 after #658, #740) ----
+/// The kernel's load window (kernel/link-esp32p4.ld LOAD, platform/esp32p4 mem.rs LOAD_BASE..LOAD_LIMIT): all of
+/// L2MEM above the handoff page up to the ROM's memory (#740). It covers the window the ROM loads this stage into, so
+/// the stage stages a kernel and the trampoline copies it.
+pub const WINDOW: Range = Range::new(0x4FF0_1000, 0x4FF3_ABD0);
 /// Staging: the start of the kernel's NOLOAD memory (its bss, stacks and app slots), unused until the kernel runs and
-/// zeroed or overwritten by it. IDF's SRAM_HIGH for rev < 3; checked against the L2 cache carve at run time.
+/// zeroed or overwritten by it. IDF's SRAM_HIGH for rev < 3; checked against the L2 cache carve at run time
+/// (0x4FF79BD0 < 0x4FF80000, the 256 KB cache's carve).
 pub const STAGING: Range = Range::new(0x4FF4_0000, 0x4FF4_0000 + (WINDOW.end - WINDOW.start));
-/// The handoff page: trampoline, its stack, the BootInfo. Just below the window, in IDF's SRAM_LOW (app memory, so
-/// the ROM keeps nothing there after it hands over), and named by no kernel file: the kernel's bss zeroing, stacks and
-/// slots are all at 0x4FF40000 and above, so the BootInfo survives until the kernel reads it.
-pub const HANDOFF: Range = Range::new(0x4FF0_F000, 0x4FF1_0000);
+/// The handoff page: trampoline, its stack, the BootInfo. The base of L2MEM, just below the window, in IDF's
+/// SRAM_LOW (app memory, so the ROM keeps nothing there after it hands over; the #740 probe-low run checks that load-ram
+/// leaves it alone too), and named by no kernel file: the kernel's bss zeroing, stacks and slots are all at 0x4FF40000
+/// and above, so the BootInfo survives until the kernel reads it.
+pub const HANDOFF: Range = Range::new(0x4FF0_0000, 0x4FF0_1000);
+/// The handoff page before #740, inside today's window: a kernel linked at 0x4FF10000 (every segment at or above
+/// this page's end) still gets its trampoline and BootInfo here (boot-core handoff.rs `Layout::legacy`), so a rollback
+/// to a kernel from before the move keeps its trial and watchdog handover.
+pub const LEGACY_HANDOFF: Range = Range::new(0x4FF0_F000, 0x4FF1_0000);
 /// ROM data and stack for rev < 3 (IDF bootloader.memory.ld.in: usable DRAM ends at 0x4FF3ABD0; SRAM_HIGH starts at
 /// 0x4FF40000). The ROM flash read and cache calls use it, so nothing may be written there.
 pub const ROM_RESERVED: Range = Range::new(0x4FF3_ABD0, 0x4FF4_0000);
@@ -405,6 +412,10 @@ pub const MEMORY_MAP: MemoryMap<'static> = MemoryMap { ram: &RAM, forbidden: &FO
 
 const L2_CACHESIZE_CONF: usize = 0x3FF1_0000 + 0x278;
 const _: () = assert!(HANDOFF.start + boot_core::handoff::BOOTINFO_OFF == boot_core::bootinfo::ADDR_ESP32P4);
+const _: () =
+    assert!(LEGACY_HANDOFF.start + boot_core::handoff::BOOTINFO_OFF == boot_core::bootinfo::ADDR_ESP32P4_LEGACY);
+// Staging ends below the 256 KB L2 cache's carve (the reset size; the stage checks the real one at run time).
+const _: () = assert!(STAGING.end <= 0x4FF8_0000 && HANDOFF.end == WINDOW.start);
 
 /// The stage build id for BootInfo: `LICHEN_STAGE_BUILD` (hex, check.sh passes the commit's short sha), else 0.
 pub const STAGE_BUILD: u32 = match option_env!("LICHEN_STAGE_BUILD") {
@@ -474,31 +485,34 @@ pub unsafe fn staging() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(STAGING.start as *mut u8, (STAGING.end - STAGING.start) as usize) }
 }
 
-/// Copy the trampoline and the BootInfo into the handoff page, make the page fetchable and run the trampoline, which
-/// does not return. Returns only when a cache operation on the page failed (the page must not run then).
+/// Copy the trampoline and the BootInfo into the plan's handoff page (`HANDOFF`, or `LEGACY_HANDOFF` for a pre-#740
+/// kernel), make the page fetchable and run the trampoline, which does not return. Returns only when a cache operation
+/// on the page failed (the page must not run then).
 ///
 /// # Safety
-/// The layout passed `validate` and `plan` came from `boot::select` with it: the handoff page is unused RAM below the
-/// window, staging holds the verified kernel, and interrupts are off.
+/// The layout passed `validate` and `plan` came from `boot::select` with it: the plan's page is unused RAM outside
+/// what the trampoline copies, staging holds the verified kernel, and interrupts are off.
 pub unsafe fn jump(hart: u32, plan: &boot_core::handoff::Plan, info: &[u8; boot_core::bootinfo::SIZE]) -> &'static str {
     // SAFETY: per the caller; the trampoline section and the handoff page are disjoint (validate), the BootInfo sits at
     // BOOTINFO_OFF past the trampoline and its stack room, and the ROM routine has the C signature below.
     unsafe {
         let src = &raw const lboot_tramp_start;
-        core::ptr::copy_nonoverlapping(src, HANDOFF.start as *mut u8, tramp_len() as usize);
+        let page = plan.handoff;
+        core::ptr::copy_nonoverlapping(src, page as *mut u8, tramp_len() as usize);
         core::ptr::write_volatile(plan.boot_info as *mut [u8; boot_core::bootinfo::SIZE], *info);
         core::arch::asm!("fence iorw, iorw", options(nostack));
+        // Both pages are one page long; the BootInfo is inside it (BOOTINFO_OFF + SIZE, Layout::validate).
         let len = HANDOFF.end - HANDOFF.start;
-        if lboot_dcache_writeback(HANDOFF.start, len) != 0 {
+        if lboot_dcache_writeback(page, len) != 0 {
             return "handoff page write-back timed out";
         }
         let inv: extern "C" fn(u32, u32, u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ADDR);
-        if inv(MAP_L1_ICACHE, HANDOFF.start, len) != 0 {
+        if inv(MAP_L1_ICACHE, page, len) != 0 {
             return "handoff page ICache invalidate failed";
         }
         core::arch::asm!("fence", "fence.i", options(nostack));
         type Tramp = extern "C" fn(u32, u32, u32, u32, u32, u32, u32, u32) -> !;
-        let t: Tramp = core::mem::transmute(HANDOFF.start as usize);
+        let t: Tramp = core::mem::transmute(page as usize);
         t(hart, plan.boot_info, plan.dst, plan.src, plan.len, plan.entry, plan.sync_addr, plan.sync_size)
     }
 }

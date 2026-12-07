@@ -479,6 +479,7 @@ mod tests {
     use super::*;
     use crate::bootstate::{SlotRecord, State};
     use crate::handoff::tests::{LAYOUT, MAP, STAGING};
+    use crate::mem::Range;
     use crate::partition::tests::{entry_bytes, table_bytes};
     use crate::select::Backstop;
     use crate::testutil::{build_image, FlakyFlash, VecFlash};
@@ -632,6 +633,114 @@ mod tests {
         assert_eq!(reads(vec![None, ok, ok]), (None, 1));
         assert_eq!(reads(vec![Some(0xFF_FFFF); 3]), (None, 3), "agreeing but implausible");
         assert_eq!(reads(vec![Some(0xEF_40FF); 3]), (None, 3));
+    }
+
+    // ---- #740: the window moved down; the stage boots kernels from either side of the move ----
+
+    /// A kernel linked for the #740 window (0x4FF01000).
+    fn new_kernel(fill: u8) -> Vec<u8> {
+        build_image(0x4FF0_1000, &[(0x4FF0_1000, vec![fill; 64]), (0x4FF3_0000, vec![4u8; 256])], true)
+    }
+
+    /// `select` with its staging buffer, then the jump on a model of L2MEM, in the order hw.rs `jump` and the
+    /// trampoline (boot.S) use: staging is in place, the trampoline and the BootInfo go to the plan's page, the
+    /// trampoline's ROM call uses the stack below the BootInfo, then the copy runs (its stack use is after the copy
+    /// on the badge; before it here, so a copy over the BootInfo or the stack would show). Returns the chosen boot
+    /// and the memory.
+    fn boot_on_model(f: &mut VecFlash, layout: &Layout, map: &MemoryMap) -> (Result<Chosen, NoBoot>, Vec<u8>) {
+        const BASE: u32 = 0x4FF0_0000;
+        let mut c = Buf(Vec::new());
+        let mut buf = vec![0u8; (layout.staging.end - layout.staging.start) as usize];
+        let r = select(f, &mut c, map, layout, CFG, &mut buf, &mut || {});
+        let mut mem = vec![0xEEu8; 0xC_0000];
+        let at = |a: u32| (a - BASE) as usize;
+        let s = at(layout.staging.start);
+        mem[s..s + buf.len()].copy_from_slice(&buf);
+        if let Ok(ch) = &r {
+            let p = ch.plan;
+            mem[at(p.handoff)..at(p.handoff) + 0x300].fill(0x77);
+            let bi = at(p.boot_info);
+            mem[bi..bi + bootinfo::SIZE].copy_from_slice(&ch.info.to_bytes());
+            mem[bi - handoff::TRAMP_STACK as usize..bi].fill(0x55);
+            mem.copy_within(at(p.src)..at(p.src) + p.len as usize, at(p.dst));
+        }
+        (r, mem)
+    }
+
+    /// What a kernel's kmain finds: `recognise` at the address it accepts, on the model.
+    fn kernel_reads(mem: &[u8], a1: u32, accepts: u32) -> Option<Result<BootInfo, bootinfo::BootInfoError>> {
+        (a1 == accepts).then(|| {
+            let o = (a1 - 0x4FF0_0000) as usize;
+            BootInfo::from_bytes(mem[o..o + bootinfo::SIZE].try_into().unwrap())
+        })
+    }
+
+    #[test]
+    fn a_new_kernel_gets_the_new_bootinfo_and_its_whole_image() {
+        let (a, b) = (new_kernel(1), new_kernel(2));
+        let r = rec(1, [(State::Good, sha8_of(&a)), (State::Trial, sha8_of(&b))], 0);
+        let (c, mem) = boot_on_model(&mut v3(&a, &b, Some(r)), &LAYOUT, &MAP);
+        let c = c.unwrap();
+        assert_eq!((c.plan.handoff, c.plan.boot_info), (0x4FF0_0000, bootinfo::ADDR_ESP32P4));
+        let got = kernel_reads(&mem, c.plan.boot_info, bootinfo::ADDR_ESP32P4).unwrap().unwrap();
+        assert_eq!((got.slot, got.flags), (1, bootinfo::FLAG_TRIAL));
+        assert_eq!(&mem[0x1000..0x1040], &[2u8; 64][..], "the image at 0x4FF01000");
+        assert_eq!(&mem[0x3_0000..0x3_0100], &[4u8; 256][..]);
+        assert_eq!(mem[0x300], 0xEE, "the trampoline page past its code is untouched");
+    }
+
+    #[test]
+    fn rollback_across_the_move_gives_the_old_kernel_its_old_bootinfo() {
+        // migration step c: the new stage, kernel_b new and its trial out of attempts, kernel_a from before #740
+        let (a, b) = (kernel(1), new_kernel(2));
+        let r = rec(1, [(State::Good, sha8_of(&a)), (State::Trial, sha8_of(&b))], 0b111);
+        let (c, mem) = boot_on_model(&mut v3(&a, &b, Some(r)), &LAYOUT, &MAP);
+        let c = c.unwrap();
+        assert_eq!((c.info.slot, c.info.skip_reason), (0, Reason::Attempts as u8));
+        assert_eq!((c.plan.handoff, c.plan.dst, c.plan.boot_info), (0x4FF0_F000, 0x4FF1_0000, 0x4FF0_FC00));
+        // the old kernel reads exactly 0x4FF0FC00 (its ADDR_ESP32P4): the BootInfo is there, not under the copy
+        let got = kernel_reads(&mem, c.plan.boot_info, bootinfo::ADDR_ESP32P4_LEGACY).unwrap().unwrap();
+        assert_eq!((got.slot, got.flags), (0, bootinfo::FLAG_FALLBACK));
+        assert_eq!(kernel_reads(&mem, c.plan.boot_info, bootinfo::ADDR_ESP32P4), None, "a new kernel would not");
+        assert_eq!(&mem[0x1_0000..0x1_0040], &[1u8; 64][..], "the image at 0x4FF10000");
+        assert_eq!(mem[0x1000], 0xEE, "nothing copied below the old window");
+    }
+
+    #[test]
+    fn the_new_stage_boots_old_kernels_in_both_slots_as_before() {
+        // migration step a: the stage first, both slots still pre-#740, a trial on kernel_b
+        let (a, b) = (kernel(1), kernel(2));
+        let r = rec(1, [(State::Good, sha8_of(&a)), (State::Trial, sha8_of(&b))], 0);
+        let (c, mem) = boot_on_model(&mut v3(&a, &b, Some(r)), &LAYOUT, &MAP);
+        let c = c.unwrap();
+        let got = kernel_reads(&mem, c.plan.boot_info, bootinfo::ADDR_ESP32P4_LEGACY).unwrap().unwrap();
+        assert_eq!((got.slot, got.flags), (1, bootinfo::FLAG_TRIAL));
+        assert_eq!(&mem[0x1_0000..0x1_0040], &[2u8; 64][..]);
+    }
+
+    #[test]
+    fn an_old_stage_refuses_a_new_kernel_and_boots_the_other_slot() {
+        // the badge's stage before #740 with kernel_b already new (the wrong order): kernel_b is refused at its
+        // first segment and kernel_a (old) boots with its own BootInfo; with both slots new, nothing boots
+        use crate::handoff::tests::OLD_MAP;
+        let old_reserved = [Range::new(0x4FF3_ABD0, 0x4FF4_0000), Range::new(0x4FF8_0000, 0x4FFC_0000)];
+        let old = Layout {
+            window: Range::new(0x4FF1_0000, 0x4FF3_ABD0),
+            staging: Range::new(0x4FF4_0000, 0x4FF6_ABD0),
+            handoff: Range::new(0x4FF0_F000, 0x4FF1_0000),
+            stage: Range::new(0x4FF2_8ED0, 0x4FF3_ABD0),
+            reserved: &old_reserved,
+            legacy: None,
+        };
+        let (a, b) = (kernel(1), new_kernel(2));
+        let r = rec(1, [(State::Good, sha8_of(&a)), (State::Trial, sha8_of(&b))], 0);
+        let (c, mem) = boot_on_model(&mut v3(&a, &b, Some(r)), &old, &OLD_MAP);
+        let c = c.unwrap();
+        assert_eq!((c.info.slot, c.info.skipped_slot, c.info.skip_reason), (0, 1, Reason::Segment as u8));
+        let got = kernel_reads(&mem, c.plan.boot_info, bootinfo::ADDR_ESP32P4_LEGACY).unwrap().unwrap();
+        assert_eq!(got.flags, bootinfo::FLAG_FALLBACK);
+        let (c, _) = boot_on_model(&mut v3(&new_kernel(1), &b, Some(r)), &old, &OLD_MAP);
+        assert_eq!(c.err(), Some(NoBoot::AllFailed([Some(Reason::Segment), Some(Reason::Segment)])));
     }
 
     fn rec(pref: u8, s: [(State, [u8; 8]); 2], attempts_bits: u32) -> Record {

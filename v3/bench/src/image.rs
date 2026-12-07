@@ -1,9 +1,10 @@
 //! Image checks: the v3 RAM image limits (port of `v3/tools/check_image.py`, #611/#658) and the load-ram gate (port of
 //! `tools/v3_load_ram_check.py`, #614). The two keep their own load limits on purpose, as their Python originals do:
-//! the kernel image's window ends at 0x4FF3ABD0 (#658, platform/esp32p4/src/mem.rs), the load-ram gate lets any
-//! probe write up to the ROM stack at 0x4FF3AFC0.
+//! the kernel image's window is 0x4FF01000..0x4FF3ABD0 (#740, #658; platform/esp32p4/src/mem.rs), the load-ram gate
+//! lets any probe write from the base of L2MEM up to the ROM stack at 0x4FF3AFC0. A kernel from before #740 (linked
+//! at 0x4FF10000) is inside the window too: deploy still takes it, for a rollback across the move.
 
-pub const LOAD_BASE: u32 = 0x4FF1_0000;
+pub const LOAD_BASE: u32 = 0x4FF0_1000;
 pub const LOAD_LIMIT: u32 = 0x4FF3_ABD0;
 pub const NOLOAD_BASE: u32 = 0x4FF4_0000;
 pub const NOLOAD_LIMIT: u32 = 0x4FF8_0000;
@@ -306,6 +307,10 @@ pub mod tests {
     fn elf_loaded_into_rom_stack_and_noload_misplaced() {
         assert!(!check_elf(&elf(&[(0x4FF10000, 0x2B000, 0x2B000)])).unwrap().is_empty());
         assert!(check_elf(&elf(&[(0x4FF10000, 0x19000, 0x19000)])).unwrap().is_empty(), "#658 window");
+        // #740: the whole window from 0x4FF01000 (236,496 B), not the handoff page below it
+        assert!(check_elf(&elf(&[(0x4FF01000, 0x39BD0, 0x39BD0)])).unwrap().is_empty(), "#740 window");
+        assert!(!check_elf(&elf(&[(0x4FF01000, 0x39BD4, 0x39BD4)])).unwrap().is_empty());
+        assert!(!check_elf(&elf(&[(0x4FF00C00, 0x80, 0x80)])).unwrap().is_empty(), "the handoff page");
         assert!(!check_elf(&elf(&[(0x4FF40000, 0, 0x50000)])).unwrap().is_empty());
         assert!(!check_elf(&elf(&[(0x4FF30000, 0, 0x1000)])).unwrap().is_empty());
         assert!(check_elf(&b"nope".repeat(20)).is_err());
@@ -357,6 +362,8 @@ pub mod tests {
     #[test]
     fn bin_checks() {
         assert!(check_bin(&binimg(0x4FF10000, &[(0x4FF10000, 0x190C)])).unwrap().is_empty());
+        assert!(check_bin(&binimg(0x4FF01000, &[(0x4FF01000, 0x39BD0)])).unwrap().is_empty(), "#740 window");
+        assert!(!check_bin(&binimg(0x4FF00C00, &[(0x4FF00C00, 0x80)])).unwrap().is_empty(), "the handoff page");
         assert_eq!(check_bin(&binimg(0x4FF10000, &[(0x4FF10000, 16), (0x40000000, 16)])).unwrap().len(), 1);
         assert!(!check_bin(&binimg(0x4FF20000, &[(0x4FF10000, 16)])).unwrap().is_empty());
         assert!(check_bin(&binimg(0x4FF10000, &[(0x4FF10000, 16)])[..26]).is_err());

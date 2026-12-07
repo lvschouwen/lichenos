@@ -1,6 +1,6 @@
 # v3 memory map (ESP32-P4)
 
-The layout as built (#662a, #662b). The source of truth is `v3/kernel/link-esp32p4.ld` (the `__map_*` symbols), with the same
+The layout as built (#662a, #662b, #740). The source of truth is `v3/kernel/link-esp32p4.ld` (the `__map_*` symbols), with the same
 numbers in `v3/platform/esp32p4/src/mem.rs` and the `MAP` table of `v3/tools/check_image.py`. Every row names what
 enforces it:
 
@@ -19,19 +19,20 @@ fixed-slot rows. The link script keys on `__lichen_check`, which `kernel/build.r
 
 | range | use | enforced by |
 |---|---|---|
-| 0x4FF00000-0x4FF0F000 | free: nothing linked | ld (region order), check_image (no section outside its region) |
-| 0x4FF0F000-0x4FF10000 | stage handoff page: trampoline, its stack, BootInfo at 0x4FF0FC00 | mem.rs (BootInfo inside the page), check_image |
-| 0x4FF10000-0x4FF3ABD0 | kernel LOAD: `.text` (`.text.boot`, then `.text.ram`, the trap vectors `.text.trap`, the rest), `.utext`, `.rodata`, `.data` | ld (`ORIGIN`/`LENGTH`, `_load_end`, `.text.ram` inside), check_image (sections, segments, bin), row `map.table` |
+| 0x4FF00000-0x4FF01000 | stage handoff page: trampoline, its stack, BootInfo at 0x4FF00C00 (#740) | ld (region order), mem.rs (BootInfo inside the page), check_image (no section outside its region) |
+| 0x4FF01000-0x4FF3ABD0 | kernel LOAD, 236,496 B (#740): `.text` (`.text.boot`, then `.text.ram`, the trap vectors `.text.trap`, the rest), `.utext`, `.rodata`, `.data` | ld (`ORIGIN`/`LENGTH`, `_load_end`, `.text.ram` inside), check_image (sections, segments, bin), row `map.table` |
+| 0x4FF0F000-0x4FF10000 (boot only, pre-#740 kernels) | inside LOAD: the old handoff page. The stage still uses it for a kernel linked at 0x4FF10000 (every segment at or above 0x4FF10000), with the BootInfo at 0x4FF0FC00 and only 0x4FF10000-0x4FF3ABD0 copied, so a rollback across #740 keeps its trial and watchdog handover | host (boot-core `handoff`, `boot`: the plan per contract, the jump on an L2MEM model, an old stage refusing a new kernel), ld (`_load_start` below 0x4FF10000) |
 | 0x4FF3ABD0-0x4FF40000 | ROM data and stack (rev < 3), never written | ld, check_image |
 | 0x4FF40000-0x4FF60000 | kernel NOLOAD: `.bss`, both harts' kernel, trap and fault stacks | ld (`_noload_start`, `_noload_end`), check_image, row `map.table` |
 | 0x4FF60000-0x4FF80000 | **check images:** fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000. **prod:** free, nothing linked | ld (`_udata`; prod: `_eudata == _udata`), mem.rs (`slots` constants), check_image (check: only `.udata` here; prod: `--prod`, no section in the range), host (`ProdProfileTests`), row `map.table` |
-| 0x4FF40000-0x4FF6ABD0 (boot only) | the stage's staging copy of the kernel (`STAGING` in boot-esp32p4 `hw.rs`), over NOLOAD and the slots; the kernel zeroes or overwrites it | ld (staging below the cache carve), host (`test_check_image`: the stage's `HANDOFF`, `WINDOW`, `ROM_RESERVED`, `STAGING` literals) |
+| 0x4FF40000-0x4FF79BD0 (boot only) | the stage's staging copy of the kernel (`STAGING` in boot-esp32p4 `hw.rs`), over NOLOAD and the slots (the check images' U data page at 0x4FF70000 included, #740); the kernel zeroes or overwrites it | ld, mem.rs and hw.rs (staging below the cache carve), stage `Layout::validate` (against the live carve), host (`test_check_image`: the stage's `HANDOFF`, `LEGACY_HANDOFF`, `WINDOW`, `ROM_RESERVED`, `STAGING` literals) |
 | 0x4FF80000-0x4FFC0000 | L2 cache (256 KB at reset) | ld (`NOLOAD` ends here), check_image, row `l2.fit` (live cache size) |
 
 **DMA (today):** the kernel hands an engine only buffers inside its image through `_noload_end`, minus the U stub
 page. It refuses the slots, the stub page and the PSRAM cached window: these are what a process can be granted
 (`kernel/src/dma.rs`, platform `dma.rs`). This is enforced by host tests (platform `dma`) and row `dma.policy`. No kernel
-driver uses DMA yet. The free range below the handoff page is not a DMA pool yet.
+driver uses DMA yet. Since #740 the image starts at 0x4FF01000, so the span starts there; the handoff page below it is
+never a DMA buffer.
 
 **DMA, the one PSRAM exception (#684):** the display framebuffer. `buf` still refuses it (row `dma.policy`); only
 `DmaMap::display`, given the once-per-boot core-0 `DisplayFb` capability (`kernel/src/dma.rs::scanout`), returns it, as a
@@ -72,7 +73,7 @@ The kernel never runs from flash, and nothing maps flash at runtime. So a flash 
 #31 lesson). All kernel code is in L2MEM: the trap vectors, the scheduler, syscall dispatch, the PMP switch, the
 mailbox, `.text.ram` (cache maintenance, PSRAM init and map), the console and the timebase.
 
-Image growth is measured rather than planned. The only load limit is the load window (175056 B, the linker's
+Image growth is measured rather than planned. The only load limit is the load window (236496 B since #740, the linker's
 `LOAD_LIMIT`, checked by `check_image.py`); the prod `kernel.bin` is about 140 KB. If the window is reached, cold kernel
 code moves to an M-only PSRAM segment
 (#616 design, 2026-11-28).

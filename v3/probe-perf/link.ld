@@ -4,7 +4,7 @@
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 MEMORY {
-  LOAD   (rwx) : ORIGIN = 0x4FF10000, LENGTH = 0x2ABD0
+  LOAD   (rwx) : ORIGIN = 0x4FF01000, LENGTH = 0x28000 /* #740: the kernel's window start, up to NOLOAD */
   NOLOAD (rw)  : ORIGIN = 0x4FF29000, LENGTH = 0x11000
 }
 SECTIONS {

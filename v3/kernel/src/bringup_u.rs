@@ -224,8 +224,8 @@ fn deny(t: &mut Tally, utext: usize, udata: usize, sp: usize) {
     let cases: [Case; 10] = [
         ("u.deny.text-store", u_store, utext + 0x800, 7),
         ("u.deny.jump-data", bu_jump, udata, 1),
-        ("u.deny.jump-ktext", bu_jump, 0x4FF1_0000, 1),
-        ("u.deny.load-ktext", u_load, 0x4FF1_0000, 5),
+        ("u.deny.jump-ktext", bu_jump, 0x4FF0_1000, 1), // the kernel entry (#740)
+        ("u.deny.load-ktext", u_load, 0x4FF0_1000, 5),
         ("u.deny.jump-peri", bu_jump, 0x500C_A000, 1),
         ("u.deny.jump-uncached", bu_jump, udata + 0x4000_0000, 1),
         ("u.deny.jump-lpram", bu_jump, 0x5010_8000, 1),

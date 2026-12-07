@@ -168,10 +168,15 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
         handoff: hw::HANDOFF,
         stage: hw::stage_range(),
         reserved: &reserved,
+        legacy: Some(hw::LEGACY_HANDOFF),
     };
-    for (name, r) in
-        [("window", layout.window), ("staging", layout.staging), ("handoff", layout.handoff), ("stage", layout.stage)]
-    {
+    for (name, r) in [
+        ("window", layout.window),
+        ("staging", layout.staging),
+        ("handoff", layout.handoff),
+        ("legacy", hw::LEGACY_HANDOFF),
+        ("stage", layout.stage),
+    ] {
         con.puts(name);
         con.put(b' ');
         con.hex32(r.start);
@@ -200,6 +205,8 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     con.hex32(hart);
     con.puts(" a1 ");
     con.hex32(chosen.plan.boot_info);
+    con.puts(" page ");
+    con.hex32(chosen.plan.handoff);
     con.puts(" copy ");
     con.hex32(chosen.plan.src);
     con.puts(" -> ");
@@ -264,9 +271,10 @@ fn layout_err(e: boot_core::handoff::LayoutError) -> &'static str {
         LayoutError::StagingTooSmall => "staging smaller than the window",
         LayoutError::Unaligned => "an area is empty or unaligned",
         LayoutError::HandoffTooSmall => "trampoline, stack and BootInfo do not fit the handoff page",
+        LayoutError::Legacy => "the pre-#740 handoff page does not fit the window",
         LayoutError::Overlap(Area::Staging, Area::Reserved) => "staging overlaps ROM memory or the L2 cache",
         LayoutError::Overlap(Area::Stage, _) | LayoutError::Overlap(_, Area::Stage) => {
-            "the stage overlaps staging or the handoff page"
+            "the stage overlaps staging or a handoff page"
         }
         LayoutError::Overlap(..) => "two areas overlap",
     }

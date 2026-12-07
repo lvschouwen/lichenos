@@ -37,8 +37,11 @@ use crate::crc::crc32_le;
 pub const MAGIC: u32 = 0x3149_424C; // "LBI1" little-endian
 pub const MAJOR: u16 = 2;
 pub const SIZE: usize = 128;
-/// Where the ESP32-P4 stage puts it (handoff page 0x4FF0F000 + 0xC00) and the only a1 the kernel accepts.
-pub const ADDR_ESP32P4: u32 = 0x4FF0_FC00;
+/// Where the ESP32-P4 stage puts it (handoff page 0x4FF00000 + 0xC00, #740) and the only a1 the kernel accepts.
+pub const ADDR_ESP32P4: u32 = 0x4FF0_0C00;
+/// Where a pre-#740 kernel (linked at 0x4FF10000) takes it, the only a1 it accepts: the stage still hands it
+/// there (handoff.rs `Layout::legacy`), so a rollback to such a kernel keeps its trial and watchdog handover.
+pub const ADDR_ESP32P4_LEGACY: u32 = 0x4FF0_FC00;
 pub const SKIPPED_NONE: u8 = 0xFF;
 
 /// The slot runs a trial: the kernel burns one attempt bit right after validating BootInfo.

@@ -1,5 +1,6 @@
 // The stage lives where the ROM loads the second stage: 0x4FF28ED0..0x4FF3ABD0 (#615). The RAM proof can be linked
-// lower (LICHEN_BOOT_BASE=0x4FF10000) when the ROM download mode does not leave that window alone; the length is
+// lower (LICHEN_BOOT_BASE=0x4FF10000, never below: the pre-#740 handoff page ends there, #740) when the ROM download
+// mode does not leave that window alone; the length is
 // the same either way. The region holds the loaded image, then bss and the stack.
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
