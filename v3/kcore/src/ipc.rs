@@ -358,6 +358,24 @@ impl<const P: usize> Router<P> {
         }
     }
 
+    /// `new()` written straight into `p`, field by field: the kernel's router is never built on a stack (its trap
+    /// path reaches it; rev-624d H1).
+    ///
+    /// # Safety
+    /// `p` is valid for writes and aligned, and nothing holds a reference into it.
+    pub unsafe fn init_at(p: *mut Self) {
+        use core::ptr::addr_of_mut as at;
+        // SAFETY: every write goes to one field or one array element of `*p`, in bounds (caller's contract).
+        unsafe {
+            let w = at!((*p).waits).cast::<Waiter>();
+            (0..P).for_each(|i| w.add(i).write(Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }));
+            let c = at!((*p).conns).cast::<Conn>();
+            (0..CONN_MAX).for_each(|i| c.add(i).write(CONN0));
+            at!((*p).closed).write([0; EP_MAX]);
+            at!((*p).seq).write(0);
+        }
+    }
+
     /// Whether place `p` has a request the router has not answered yet.
     pub fn parked(&self, p: usize) -> bool {
         self.waits.get(p).is_some_and(|w| w.w != W::Idle)
