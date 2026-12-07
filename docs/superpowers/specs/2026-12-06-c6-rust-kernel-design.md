@@ -2,6 +2,16 @@
 
 Status: **approved by the owner, 2026-12-06** (#642). It overrides the #606 recommendation (keep IDF on the C6), now that v2 is retired. Roadmap home: M7 (#636, #637, #638) under the v3 roadmap epic #642. The first C6 flash is combined with the queued P4 work in one badge session after C1 (#642).
 
+> **Superseded in part by the owner directive of 2026-12-07 (full text and the restructured plan on #642).**
+> - The C6 has **one firmware slot**. Decision 3 below (C6 A/B over the link) is cancelled.
+> - The P4 owns C6 install, compatibility check and recovery, in the prod OS, through the ROM loader only (#734).
+> - Each P4 kernel slot carries its own paired C6 bundle.
+> - Install order: boot sector erased first and written last, and the C6 is never released onto an unverified image.
+> - Boot check: link HELLO, then the UART ID line, then ROM MD5s. Recovery attempts are bounded.
+> - **No temporary C/IDF firmware:** step C1's reference slave (#723) is cancelled. The P4 link is proven against host fakes, golden vectors and an esp_hosted transport interop check, then end to end against our Rust slave (#736).
+> - Targets: C6 160 MHz, flash QIO 80 MHz (never a silent fallback), SDIO 50 MHz 4-bit. Memory layout and diagnostics are designed from the start (#735).
+> - Decision 7's 8 MB backup was dropped on 12-07 (no backups).
+
 ## Intent
 
 The owner wants the whole badge on Lichen's own Rust codebase: the P4 already runs the v3 kernel from flash (#616), and the ESP32-C6 is next. Today the C6 runs the v2-era IDF image from `c6/`: FreeRTOS, esp_hosted (SDIO slave), RadioLib for the SX1262, and the backlight PWM. That image stays the working reference until the Rust C6 replaces it.
@@ -70,9 +80,9 @@ Why it matters: one language, one toolchain and one set of review rules for the 
 
 **Order** (each step proven on the badge before the next):
 1. **C0, recovery first.** P4 kernel: C6 flasher over the ROM loader (strap + EN + UART), read-back verify, a full backup of the C6 flash, and a restore drill of today's IDF image. Nothing else starts before this round trip passes.
-2. **C1, link from the P4 side.** The link protocol crate plus the P4 SDIO host, proven against a small temporary C reference slave in the IDF C6 image that speaks our protocol over IDF's SDIO slave driver. It is deleted after C3.
+2. ~~(superseded 12-07, see banner)~~ **C1, link from the P4 side.** The link protocol crate plus the P4 SDIO host, proven against a small temporary C reference slave in the IDF C6 image that speaks our protocol over IDF's SDIO slave driver. It is deleted after C3.
 3. **C2, C6 kernel skeleton.** The C6 boots through our stage, lights the backlight, feeds its watchdog, answers diag, and handles host loss. No radio yet.
-4. **C3, our SDIO slave.** The Rust slave replaces the reference slave; the link passes the same tests.
+4. ~~(superseded 12-07: no reference slave to replace)~~ **C3, our SDIO slave.** The Rust slave replaces the reference slave; the link passes the same tests.
 5. **C4, LoRa.** RX-only first (pinned presets, rx counts against #badgetest traffic). Then the policy port with its tests, then TX, to #badgetest only.
 6. **C5, Wi-Fi.** Frames over the link to the P4 network service; the C6 caps country and TX power.
 7. **C6, Bluetooth.** HCI over the link to the P4 host; off by default, enabled only through the handshake.
@@ -91,7 +101,7 @@ Why it matters: one language, one toolchain and one set of review rules for the 
 
 1. **Threat model: P4 apps and services.** The C6 checks every request (limits, sequence numbers, a minimum interval on config changes) and refuses anything out of policy, so no app or service on the P4 can misuse the radios. The P4 kernel is trusted; the C6 flasher is kernel-only, behind a capability. A compromised P4 kernel is out of scope until C6 secure boot, which would need an eFuse burn and the owner's explicit permission. #638's acceptance test proves refusal against a hostile P4 *process*.
 2. **Regions: every region behind the MeshCore presets**, not only EU868. This is new work, not a port: v2 never built a region table (shared/lora has only the config limits, the 8 s SEND ceiling and `lora_tx_admit`). Each region's power, duty cycle and airtime limits need an authoritative source (ETSI EN 300 220 for EU, FCC part 15.247 for US 915, and so on), cited in the table and pinned by tests. The research is its own step before C4's TX.
-3. **C6 updates over the link, A/B.** The running C6 writes its inactive slot with an image the P4 sends, verifies it and switches; the boot stage falls back on failure (the same bootstate and crash-loop rules as the P4, boot-core `writer` on the C6 kernel). There is no dark screen. The P4's ROM-loader flasher stays as the recovery path only. This adds an image channel to the link protocol and a flash writer to the C6 kernel.
+3. ~~(cancelled 12-07: single C6 slot, P4-owned ROM-loader install, #734)~~ **C6 updates over the link, A/B.** The running C6 writes its inactive slot with an image the P4 sends, verifies it and switches; the boot stage falls back on failure (the same bootstate and crash-loop rules as the P4, boot-core `writer` on the C6 kernel). There is no dark screen. The P4's ROM-loader flasher stays as the recovery path only. This adds an image channel to the link protocol and a flash writer to the C6 kernel.
 
 ## Builder's calls (settled in main, open to the owner's correction)
 
@@ -105,6 +115,6 @@ Why it matters: one language, one toolchain and one set of review rules for the 
    - If our scheduler is the problem, run upstream esp-rtos as an interim scheduler.
    - The IDF image stays in service until the spike passes.
    - Wi-Fi + BLE coexistence is required for C6, but one radio at a time is acceptable up to then.
-7. **Backup location:** the full 8 MB C6 flash backup is a one-time archive kept on the bench host, made through the P4. The P4's `c6img` partition (2 MB) holds a known-good C6 image for recovery, so goal 5 means "restore a working C6 image using only the P4". C6 images must fit 2 MB; the C6 layout is sized to match.
+7. ~~(backup dropped 12-07; c6img role replaced by the paired bundle per kernel slot, #734)~~ **Backup location:** the full 8 MB C6 flash backup is a one-time archive kept on the bench host, made through the P4. The P4's `c6img` partition (2 MB) holds a known-good C6 image for recovery, so goal 5 means "restore a working C6 image using only the P4". C6 images must fit 2 MB; the C6 layout is sized to match.
 
 Correction to the design above: the radio policy crate is new work (decision 2). Only the config limits, the SEND ceiling and `lora_tx_admit` are ported from `shared/lora`.
