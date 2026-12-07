@@ -38,8 +38,8 @@ fn the_generated_script_has_the_abi_and_the_default_slot() {
     let ld = fs::read_to_string(format!("{}/lichen-app.ld", env!("OUT_DIR"))).unwrap();
     assert!(ld.contains(&format!("LONG({})", lichen_abi::ABI_VERSION)), "the header's ABI word");
     assert!(!ld.contains('@'), "every placeholder is filled");
-    // the environment may move the slot; the default is the QEMU harness's first one
+    // the environment may move the slot; the default is PSRAM place 4, an SD place (#634)
     if std::env::var("LICHEN_APP_TEXT").is_err() {
-        assert!(ld.contains("ORIGIN = 0x80400000"));
+        assert!(ld.contains("ORIGIN = 0x48380000") && ld.contains("ORIGIN = 0x48680000"));
     }
 }
