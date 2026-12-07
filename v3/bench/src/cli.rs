@@ -118,7 +118,7 @@ fn def_run_base() -> Command {
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).help("ignore END, run to the timeout"))
                 .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
                 .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
-                .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
+                .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the log here, host paths under /home, /Users or /root cut to the file name"))
                 .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot when the run fails"))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
                 .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
@@ -141,7 +141,7 @@ fn def_load_ram() -> Command {
                 .arg(Arg::new("send").long("send").action(ArgAction::Append).help("diag console command to send once the kernel is up (#674): [a-z0-9 ]{1,32}, repeatable up to 16, each after the reply to the one before (a silent one is sent once more, then no_reply); the run ends after the last reply"))
                 .arg(Arg::new("reply-timeout").long("reply-timeout").value_parser(value_parser!(u32).range(1..=60)).default_value("3").help("seconds each --send waits for its reply"))
                 .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)).help("save the --send replies as JSON"))
-                .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the raw log here"))
+                .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the log here, host paths under /home, /Users or /root cut to the file name"))
                 .arg(hold_arg())
 }
 
