@@ -65,12 +65,26 @@ impl Ui<'_, '_> {
         }
         sc.top = scroll_into_view(sc.top, sel.unwrap_or(sc.top), n, count);
         let bar = count > n;
-        let w = area.w - SHADOW - if bar { BAR_W + SHADOW } else { 0 };
+        let w = area.w.saturating_sub(SHADOW + if bar { BAR_W + SHADOW } else { 0 });
         for i in 0..n {
-            item(self, sc.top + i, Rect::new(area.x, area.y + i as i32 * (row_h + SHADOW), w, row_h));
+            item(
+                self,
+                sc.top + i,
+                Rect::new(
+                    area.x,
+                    area.y.saturating_add((i as i32).saturating_mul(row_h.saturating_add(SHADOW))),
+                    w,
+                    row_h,
+                ),
+            );
         }
         if bar {
-            self.scroll_bar(Rect::new(area.right() - BAR_W, area.y, BAR_W, area.h - SHADOW), sc.top, n, count);
+            self.scroll_bar(
+                Rect::new(area.right().saturating_sub(BAR_W), area.y, BAR_W, area.h.saturating_sub(SHADOW)),
+                sc.top,
+                n,
+                count,
+            );
         }
     }
 
@@ -79,9 +93,11 @@ impl Ui<'_, '_> {
         let sig = crate::ui::sig(8, NONE, &[top as u32, n as u32, count as u32], "");
         self.widget(NONE, r, sig, |s, r, _| {
             s.fill_rect(r, DIM);
-            let thumb = (r.h as usize * n / count).max(8) as i32;
-            let y = r.y + ((r.h - thumb) as usize * top / (count - n).max(1)) as i32;
-            s.fill_rect(Rect::new(r.x, y, r.w, thumb.min(r.h)), INK);
+            // Thumb of at least 8 px, at most the track; a track shorter than that (or negative) just shows the track.
+            let h = r.h.max(0) as i64;
+            let thumb = (h * n as i64 / count.max(1) as i64).clamp(8.min(h), h);
+            let y = r.y as i64 + (h - thumb) * top as i64 / (count - n).max(1) as i64;
+            s.fill_rect(Rect::new(r.x, y as i32, r.w, thumb as i32), INK);
         });
     }
 }

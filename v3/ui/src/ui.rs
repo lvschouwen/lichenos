@@ -52,6 +52,8 @@ impl State {
     /// Repaint the whole surface next frame.
     pub fn invalidate(&mut self) {
         self.fresh = true;
+        // The new screen may reuse the old list's ids: its Up and Down are spatial until a list says otherwise.
+        self.list = (0, 0);
     }
 }
 
@@ -266,7 +268,7 @@ impl<'a, 'b> Ui<'a, 'b> {
             frame(s, r, hue.colour(), focus);
             s.set_clip(r.inset(PAD));
             let t = TextSize::Card;
-            s.text(r.x + PAD, r.bottom() - PAD - t.height(), title, t, INK);
+            s.text(r.x.saturating_add(PAD), r.bottom().saturating_sub(PAD + t.height()), title, t, INK);
         });
     }
 
@@ -276,13 +278,13 @@ impl<'a, 'b> Ui<'a, 'b> {
         self.widget(id, r, sig, |s, r, focus| {
             frame(s, r, PAPER, focus);
             let t = TextSize::Body;
-            let y = r.y + (r.h - t.height()) / 2;
+            let y = r.y.saturating_add(r.h.saturating_sub(t.height()) / 2);
             let vw = Surface::text_width(value, t);
             // The value keeps its place; the label is clipped before it (ui-standard 3: value always visible).
-            s.set_clip(Rect::new(r.x + PAD, r.y, (r.w - 3 * PAD - vw).max(0), r.h));
-            s.text(r.x + PAD, y, label, t, INK);
+            s.set_clip(Rect::new(r.x.saturating_add(PAD), r.y, r.w.saturating_sub(3 * PAD + vw).max(0), r.h));
+            s.text(r.x.saturating_add(PAD), y, label, t, INK);
             s.set_clip(r.inset(BORDER));
-            s.text(r.right() - PAD - vw, y, value, t, DIM);
+            s.text(r.right().saturating_sub(PAD + vw), y, value, t, DIM);
         });
     }
 
@@ -294,7 +296,13 @@ impl<'a, 'b> Ui<'a, 'b> {
             s.set_clip(r.inset(BORDER));
             let t = TextSize::Body;
             let w = Surface::text_width(label, t);
-            s.text(r.x + (r.w - w).max(0) / 2, r.y + (r.h - t.height()) / 2, label, t, INK);
+            s.text(
+                r.x.saturating_add((r.w - w).max(0) / 2),
+                r.y.saturating_add(r.h.saturating_sub(t.height()) / 2),
+                label,
+                t,
+                INK,
+            );
         });
     }
 
@@ -305,13 +313,20 @@ impl<'a, 'b> Ui<'a, 'b> {
             frame(s, r, PAPER, focus);
             let t = TextSize::Body;
             let (tw, th) = (2 * t.height(), t.height());
-            let track = Rect::new(r.right() - PAD - tw, r.y + (r.h - th) / 2, tw, th);
-            s.set_clip(Rect::new(r.x + PAD, r.y, (track.x - r.x - 2 * PAD).max(0), r.h));
-            s.text(r.x + PAD, r.y + (r.h - t.height()) / 2, label, t, INK);
+            let track =
+                Rect::new(r.right().saturating_sub(PAD + tw), r.y.saturating_add(r.h.saturating_sub(th) / 2), tw, th);
+            s.set_clip(Rect::new(
+                r.x.saturating_add(PAD),
+                r.y,
+                track.x.saturating_sub(r.x).saturating_sub(2 * PAD).max(0),
+                r.h,
+            ));
+            s.text(r.x.saturating_add(PAD), r.y.saturating_add(r.h.saturating_sub(t.height()) / 2), label, t, INK);
             s.set_clip(r.inset(BORDER));
             s.fill_rect(track, if on { Hue::Sky.colour() } else { BG });
             s.stroke_rect(track, BORDER, INK);
-            let knob = Rect::new(if on { track.right() - th + 4 } else { track.x + 4 }, track.y + 4, th - 8, th - 8);
+            let kx = if on { track.right().saturating_sub(th).saturating_add(4) } else { track.x.saturating_add(4) };
+            let knob = Rect::new(kx, track.y.saturating_add(4), th - 8, th - 8);
             s.fill_rect(knob, INK);
         });
     }
@@ -400,7 +415,7 @@ fn reach(id: u16, r: Rect) -> Rect {
 /// Fill, and when focused the hard shadow behind it and an ink outline (ui-standard 6: focus always visible).
 fn frame(s: &mut Surface, r: Rect, fill: Rgb565, focus: bool) {
     if focus {
-        s.fill_rect(Rect::new(r.x + SHADOW, r.y + SHADOW, r.w, r.h), INK);
+        s.fill_rect(Rect::new(r.x.saturating_add(SHADOW), r.y.saturating_add(SHADOW), r.w, r.h), INK);
     }
     s.fill_rect(r, fill);
     if focus {

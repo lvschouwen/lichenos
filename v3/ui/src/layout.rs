@@ -17,7 +17,7 @@ impl VStack {
     /// The next row, `h` tall; the cursor moves past it and the gap.
     pub fn next(&mut self, h: i32) -> Rect {
         let r = Rect::new(self.x, self.y, self.w, h);
-        self.y += h + self.gap;
+        self.y = self.y.saturating_add(h).saturating_add(self.gap);
         r
     }
 
@@ -42,7 +42,7 @@ impl Grid {
     }
 
     pub fn len(&self) -> usize {
-        (self.cols.max(0) * self.rows.max(0)) as usize
+        (self.cols.max(0) as usize).saturating_mul(self.rows.max(0) as usize)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -54,9 +54,11 @@ impl Grid {
         if i >= self.len() {
             return Rect::EMPTY;
         }
-        let (c, r) = (i as i32 % self.cols, i as i32 / self.cols);
-        let cw = (self.area.w - self.gap * (self.cols - 1)) / self.cols;
-        let ch = (self.area.h - self.gap * (self.rows - 1)) / self.rows;
-        Rect::new(self.area.x + c * (cw + self.gap), self.area.y + r * (ch + self.gap), cw, ch)
+        let (c, r) = ((i % self.cols as usize) as i32, (i / self.cols as usize) as i32);
+        let cw = self.area.w.saturating_sub(self.gap.saturating_mul(self.cols - 1)) / self.cols;
+        let ch = self.area.h.saturating_sub(self.gap.saturating_mul(self.rows - 1)) / self.rows;
+        let at =
+            |origin: i32, k: i32, size: i32| origin.saturating_add(k.saturating_mul(size.saturating_add(self.gap)));
+        Rect::new(at(self.area.x, c, cw), at(self.area.y, r, ch), cw, ch)
     }
 }

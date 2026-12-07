@@ -240,29 +240,42 @@ fn overlapping_widget_is_repainted_over_a_changed_one() {
     assert!(buf == fresh(draw));
 }
 
-/// M1: boxes closer than SHADOW (a 2 px gap) and an unchanged neighbour beneath a changed one.
-#[test]
-fn tight_neighbours_and_sub_row_scroll_match_a_fresh_paint() {
+/// Paint `draw(frame)` for frames 0 and 1 on one state, and compare each with a fresh paint at the same focus.
+fn matches_fresh(draw: impl Fn(&mut Ui<'_, '_>, i32)) {
     let mut buf = vec![0u16; 200 * 100];
     let mut st = State::new();
-    // Rows 30 px apart at 24 px tall (6 px gap = SHADOW) shifted by 3 px each frame: neither on a row boundary.
-    for (frame, key) in [(0, None), (1, Some(Key::Down)), (2, Some(Key::Down)), (3, Some(Key::Up))] {
-        let dy = 3 * frame;
-        let draw = |ui: &mut Ui<'_, '_>| {
-            for i in 0..3 {
-                ui.row(i, Rect::new(10, 5 + dy + i as i32 * 22, 120, 24), "row", "v");
-            }
-        };
+    for frame in 0..2 {
         let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
-        Ui::frame(&mut s, &mut st, key, draw);
-        // The reference has the same focus: walk a fresh state to it.
+        Ui::frame(&mut s, &mut st, None, |ui| draw(ui, frame));
         let mut rbuf = vec![0u16; 200 * 100];
         let mut rs = Surface::new(&mut rbuf, 200, 100, 200).unwrap();
         let mut rst = State::new();
         rst.set_focus(st.focus());
-        Ui::frame(&mut rs, &mut rst, None, draw);
+        Ui::frame(&mut rs, &mut rst, None, |ui| draw(ui, frame));
         assert!(buf == rbuf, "frame {frame} differs from a fresh paint");
     }
+}
+
+/// M1 (L6a): two neighbours 4 px closer than a box is tall; only the first changes, the second must come back over it.
+#[test]
+fn unchanged_neighbour_is_repainted_over_a_changed_one() {
+    matches_fresh(|ui, frame| {
+        let value = if frame == 0 { "v" } else { "w" };
+        ui.row(1, Rect::new(10, 10, 120, 30), "A", value);
+        ui.row(2, Rect::new(10, 36, 120, 30), "B", "same");
+    });
+}
+
+/// M1 (L6b): a chain A-B-C where A overlaps B and B overlaps C but A not C; only A changes. B must repaint, and C
+/// after it. Called C, B, A so that a single pass over the table in call order cannot find C before B is marked.
+#[test]
+fn chain_of_overlaps_is_followed_to_the_end() {
+    matches_fresh(|ui, frame| {
+        let value = if frame == 0 { "v" } else { "w" };
+        ui.row(3, Rect::new(10, 60, 120, 30), "C", "c");
+        ui.row(2, Rect::new(10, 36, 120, 30), "B", "b");
+        ui.row(1, Rect::new(10, 12, 120, 30), "A", value);
+    });
 }
 
 /// M2: more widgets than the table holds are reported, repainted next frame, and a shrink leaves no stale pixels.
@@ -349,4 +362,40 @@ fn huge_geometry_does_not_overflow() {
     let _ = big.centre();
     let mut b = vec![0u16; 4];
     assert!(Surface::new(&mut b, 2, 2, usize::MAX).is_none());
+}
+
+/// L4: the list's scroll bar in a track that is 0 to 7 px tall, or negative, neither panics nor draws outside.
+#[test]
+fn scroll_bar_survives_tiny_and_negative_tracks() {
+    for h in 0..16 {
+        let mut buf = vec![0u16; 200 * 100];
+        let mut st = State::new();
+        let mut sc = Scroll::default();
+        let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+        // Track height = area height - SHADOW: h in 0..16 gives -6 to 9.
+        Ui::frame(&mut s, &mut st, None, |ui| {
+            ui.list(Rect::new(10, 10, 150, h), &mut sc, 100, 10, 40, |ui, i, r| ui.row(100 + i as u16, r, "r", "v"));
+        });
+    }
+}
+
+/// L5: after a screen switch the old list must not eat Up and Down on a screen that reuses its ids.
+#[test]
+fn invalidate_forgets_the_old_list() {
+    let mut buf = vec![0u16; 200 * 100];
+    let mut st = State::new();
+    let mut sc = Scroll::default();
+    let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+    Ui::frame(&mut s, &mut st, None, |ui| {
+        ui.list(Rect::new(10, 10, 150, 80), &mut sc, 100, 5, 20, |ui, i, r| ui.row(100 + i as u16, r, "r", "v"));
+    });
+    assert_eq!(st.focus(), 100);
+    st.invalidate();
+    let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+    let cards = |ui: &mut Ui<'_, '_>| {
+        ui.card(100, Rect::new(10, 10, 60, 30), "", Hue::Sun);
+        ui.card(101, Rect::new(10, 56, 60, 30), "", Hue::Sky);
+    };
+    Ui::frame(&mut s, &mut st, Some(Key::Down), cards);
+    assert_eq!(st.focus(), 101);
 }

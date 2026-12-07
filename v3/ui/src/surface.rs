@@ -90,10 +90,12 @@ impl<'a> Surface<'a> {
 
     /// A `t` px outline just inside `r`.
     pub fn stroke_rect(&mut self, r: Rect, t: i32, c: Rgb565) {
+        let (b, rt) = (r.bottom().saturating_sub(t), r.right().saturating_sub(t));
+        let side = r.h.saturating_sub(t.saturating_mul(2));
         self.fill_rect(Rect::new(r.x, r.y, r.w, t), c);
-        self.fill_rect(Rect::new(r.x, r.bottom() - t, r.w, t), c);
-        self.fill_rect(Rect::new(r.x, r.y + t, t, r.h - 2 * t), c);
-        self.fill_rect(Rect::new(r.right() - t, r.y + t, t, r.h - 2 * t), c);
+        self.fill_rect(Rect::new(r.x, b, r.w, t), c);
+        self.fill_rect(Rect::new(r.x, r.y.saturating_add(t), t, side), c);
+        self.fill_rect(Rect::new(rt, r.y.saturating_add(t), t, side), c);
     }
 
     /// Text with its top-left at `(x, y)` over whatever is there, clipped to the clip window. The run-based blitter
