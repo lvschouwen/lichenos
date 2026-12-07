@@ -2,7 +2,7 @@
 # excluded from v3/Cargo.toml, built for riscv32imac only (check.sh). The C6 stage lives in v3/boot (boot-esp32c6).
 [workspace]
 resolver = "2"
-members = ["kernel"]
+members = ["kernel", "sched"]
 
 [workspace.package]
 edition = "2021"

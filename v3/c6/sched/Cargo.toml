@@ -1,0 +1,9 @@
+[package]
+name = "lichen-c6-sched"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen v3 ESP32-C6 scheduler logic (#735): fixed thread table, priorities, round robin, timer preemption, sleep, the MWDT0 feed policy. no_std, no unsafe, host-tested."
+
+[lib]
+test = true

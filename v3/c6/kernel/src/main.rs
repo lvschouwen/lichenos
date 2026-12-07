@@ -1,21 +1,25 @@
-//! Lichen v3 ESP32-C6 kernel, skeleton (#735, C2 of the 2026-12-07 C6 directive on #642). The C6 stage
-//! (v3/boot/boot-esp32c6) loads it from flash 0x10000 into SRAM and jumps here with its BootInfo. It measures the CPU
-//! clock, prints the UART ID line the P4's boot check reads (boot_core::c6::write_id_line), and the flash diag line when
-//! the flash runs DIO, then feeds the RWDT the stage handed over and prints one `c6 up` line every 10 s.
+//! Lichen v3 ESP32-C6 kernel (#735, C2 of the 2026-12-07 C6 directive on #642). The C6 stage (v3/boot/boot-esp32c6)
+//! loads it from flash 0x10000 into SRAM and jumps here with its BootInfo.
 //!
-//! Next (#735's remaining scope): threads with priorities and timer preemption implementing esp-radio's
-//! SchedulerImplementation, MWDT0 under the scheduler, the crash record in LP SRAM, the diag channel, XIP for the
-//! radio blobs.
+//! Boot: measure the CPU clock, print the UART ID line the P4's boot check reads (boot_core::c6::write_id_line) and
+//! the flash diag line when the flash runs DIO, with interrupts still off. Then the threads (lichen_c6_sched: fixed
+//! priorities, round robin among equals, 1 kHz timer preemption, sleep): idle (0), a 30 %-duty load thread (1) that
+//! shows preemption, and the heartbeat (3) printing the scheduler's diag line every 10 s. MWDT0 resets the chip when
+//! the idle thread starves (feature `starve`: the load thread never sleeps, for the bench). If the tick never goes
+//! pending, the kernel says so and stays in the single-threaded loop of the first increment.
+//!
+//! Next (#735): esp-radio's SchedulerImplementation on top of this, the crash record in LP SRAM, the diag channel, XIP
+//! for the radio blobs.
 #![no_std]
 #![no_main]
 
 mod hw;
+mod threads;
+mod tick;
 
 use boot_core::c6::{self, BootInfo, Ident};
 use boot_core::console::Console;
 use hw::Uart;
-
-core::arch::global_asm!(include_str!("start.S"));
 
 /// The C6 firmware id: the commit this kernel is built from (check.sh exports LICHEN_C6_BUILD).
 const FW_ID: u32 = c6::parse_build_id(match option_env!("LICHEN_C6_BUILD") {
@@ -66,11 +70,65 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
         }
         None => con.line("c6 boot: no BootInfo from the stage"),
     }
-    idle(&mut con)
+    sched_start(&mut con)
 }
 
-/// Feed the RWDT and say so every 10 s (SYSTIMER seconds since reset). No interrupts yet: the scheduler brings them.
-fn idle(con: &mut Uart) -> ! {
+const IDLE_WORDS: usize = 256;
+const HB_WORDS: usize = 768;
+const LOAD_WORDS: usize = 256;
+static mut IDLE_STACK: [u32; IDLE_WORDS] = [0; IDLE_WORDS];
+static mut HB_STACK: [u32; HB_WORDS] = [0; HB_WORDS];
+static mut LOAD_STACK: [u32; LOAD_WORDS] = [0; LOAD_WORDS];
+
+/// # Safety
+/// `p` is a static stack handed out once.
+unsafe fn stack<const N: usize>(p: *mut [u32; N]) -> &'static mut [u32] {
+    // SAFETY: as the caller promises: the only reference to that static, ever.
+    unsafe { &mut *p }
+}
+
+/// Spawn the threads, arm the tick and MWDT0, and run them; without a working tick, the single-threaded loop.
+fn sched_start(con: &mut Uart) -> ! {
+    // SAFETY: before any thread runs, interrupts off; each static stack is handed out exactly once, here.
+    let ok = unsafe {
+        threads::spawn(stack(&raw mut IDLE_STACK), idle, None).is_some()
+            && threads::spawn(stack(&raw mut LOAD_STACK), load, Some(1)).is_some()
+            && threads::spawn(stack(&raw mut HB_STACK), heartbeat, Some(3)).is_some()
+    };
+    let t = tick::init();
+    con.puts("c6 sched: tick ");
+    con.dec(tick::HZ);
+    con.puts(" Hz line ");
+    con.dec(tick::LINE);
+    con.puts(" mie ");
+    con.hex32(t.mie);
+    con.puts(" plic_en ");
+    con.hex32(t.plic_enable);
+    con.puts(" thresh ");
+    con.dec(t.plic_thresh);
+    con.puts(if t.raw_seen { " raw" } else { " no-raw" });
+    con.line(if t.pending_seen { " pending ok" } else { " NOT pending" });
+    if !ok || !t.pending_seen {
+        tick::stop();
+        con.line("c6 sched: FAIL, staying single-threaded (no preemption, no MWDT0)");
+        poll_loop(con)
+    }
+    con.puts("c6 sched: threads idle/0 load/1 hb/3, slice ");
+    con.dec(lichen_c6_sched::SLICE_TICKS);
+    con.puts(" ms, mwdt0 ");
+    con.dec(lichen_c6_sched::wdt::MWDT0_TIMEOUT_MS);
+    con.puts(" ms and rwdt 1000 ms from the first tick");
+    con.line(if cfg!(feature = "starve") {
+        ", STARVE build: expect an MWDT0 reset about 7 s from now, rst=7"
+    } else {
+        ""
+    });
+    // SAFETY: all threads spawned, the tick armed; this stack becomes the kernel's trap stack.
+    unsafe { threads::start() }
+}
+
+/// The first increment's loop: feed the RWDT, a line every 10 s.
+fn poll_loop(con: &mut Uart) -> ! {
     let mut next = 10u64;
     loop {
         hw::rwdt_feed();
@@ -84,25 +142,72 @@ fn idle(con: &mut Uart) -> ! {
     }
 }
 
-#[no_mangle]
-extern "C" fn ktrap(mcause: u32, mepc: u32, mtval: u32) -> ! {
-    let mut con = Uart;
-    con.puts("\nc6 TRAP mcause ");
-    con.hex32(mcause);
-    con.puts(" mepc ");
-    con.hex32(mepc);
-    con.puts(" mtval ");
-    con.hex32(mtval);
-    con.put(b'\n');
-    // The RWDT the stage armed is not fed any more: it resets the C6 within 10 s, and the P4 sees the ID line again.
+fn idle() -> ! {
     loop {
-        // SAFETY: wfi has no memory effect.
+        threads::idle_mark();
+        // SAFETY: wfi has no memory effect; the tick wakes it.
         unsafe { core::arch::asm!("wfi") };
+    }
+}
+
+/// 30 ms busy (SYSTIMER spin, preemptible), 70 ms asleep: the heartbeat preempts it, idle gets the rest. With
+/// `starve` it never sleeps, so idle never runs and MWDT0 must reset the chip.
+fn load() -> ! {
+    loop {
+        let t0 = hw::systimer();
+        while hw::systimer().wrapping_sub(t0) < 30 * 16_000 {}
+        if !cfg!(feature = "starve") {
+            threads::sleep_ms(70);
+        }
+    }
+}
+
+/// Once at start (`c6 sched: running`), then every 10 s: `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=.. stray=.. stack_free=idle,load,hb`.
+fn heartbeat() -> ! {
+    // within milliseconds of start: the vector, the first switch, a sleep and its wake all worked
+    threads::sleep_ms(5);
+    let (_, _, ticks, _, _) = threads::snapshot();
+    threads::irq_off(|| {
+        let mut con = Uart;
+        con.puts("c6 sched: running, first wake at tick ");
+        con.dec(ticks as u32);
+        con.put(b'\n');
+    });
+    loop {
+        threads::sleep_ms(10_000);
+        let (st, watch, ticks, stray, unused) = threads::snapshot();
+        threads::irq_off(|| {
+            let mut con = Uart;
+            con.puts("c6 up s=");
+            con.dec((ticks / tick::HZ as u64) as u32);
+            con.puts(" ticks=");
+            con.dec(ticks as u32);
+            con.puts(" sw=");
+            con.dec(st.switches);
+            con.puts(" pre=");
+            con.dec(st.preemptions);
+            con.puts(" load=");
+            con.dec(st.load_permille() / 10);
+            con.puts("% wdt_miss=");
+            con.dec(watch.missed);
+            con.puts(" stray=");
+            con.dec(stray);
+            con.puts(" stack_free=");
+            for (i, u) in unused.iter().take(3).enumerate() {
+                if i > 0 {
+                    con.put(b',');
+                }
+                con.dec(u.unwrap_or(0) as u32);
+            }
+            con.put(b'\n');
+        });
     }
 }
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
+    // SAFETY: masks interrupts for good: the tick stops feeding the watchdogs and the chip resets.
+    unsafe { core::arch::asm!("csrci mstatus, 8", options(nomem, nostack)) };
     let mut con = Uart;
     con.line("\nc6 PANIC");
     loop {
