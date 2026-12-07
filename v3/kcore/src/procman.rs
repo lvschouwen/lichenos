@@ -3,18 +3,21 @@
 //! place of its bare `Book` (#634 increment 2), so there is still one book and one start path.
 //!
 //! - **Start** (`begin`): an SD app never takes a system place (`SYSTEM_PLACES`: images are linked for fixed places,
-//!   so a count alone would let an SD app lock a system image out of its own, rev-634 M2) nor the last
-//!   `RESERVED_SYSTEM_PLACES` (`grant::admit`), its name is `[a-z0-9._-]` and never a built-in app's, and no name runs
-//!   twice; then the book's own checks (`Book::begin_start`, the one call site). A refused start leaves nothing behind.
+//!   so a count would let an SD app lock a system image out of its own, rev-634 M2; with the places kept by name, the
+//!   `RESERVED_SYSTEM_PLACES` count of `grant::admit` would only cost SD places, rev-634b L1, so it is not applied
+//!   here). Its name is `[a-z0-9._-]` and never a built-in app's, and no name runs twice; then the book's own checks
+//!   (`Book::begin_start`, the one call site). A refused start leaves nothing behind.
+//! - **Check stages** link their test images (workers, rogue, attacker) at places 4-9, which are SD places: a check
+//!   build must keep SD loading off while they are placed (rev-634b L2; the wiring that enforces it is #634
+//!   increment 2).
 //! - **End:** the place's entry stays until the book has the place free again (reaped, or a start that failed), so
 //!   `list` shows a process from its start to its reap.
 //! - **Kill:** the book's (`Book::kill`): Ok(true) once, to send OP_KILL.
-use crate::grant::{admit, Grant};
+use crate::grant::Grant;
 use crate::life::{Book, LifeError, Phase, Reap};
 use crate::sched::End;
 use lichen_abi::manifest::Origin;
 use lichen_abi::svc::proc::NAME_MAX;
-use lichen_abi::Errno;
 
 /// The kernel's process slots (kernel `sched::MAX_PROCS`, asserted there): places past them never run.
 pub const PROC_SLOTS: usize = 10;
@@ -22,6 +25,16 @@ pub const PROC_SLOTS: usize = 10;
 /// at places 0-3. An SD app is never started there and never linked there (`elf::sd_place_of`, the SDK's place).
 pub const SYSTEM_PLACES: u32 = 0b1111;
 const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
+/// The built-in core apps (#711) and the places their images are linked for: every one is a system place, so no SD
+/// app can ever hold a core app's place (rev-634b L2).
+pub const CORE_APPS: [(&str, usize); 4] = [("home", 0), ("settings", 1), ("status", 2), ("updater", 3)];
+const _: () = {
+    let mut i = 0;
+    while i < CORE_APPS.len() {
+        assert!(CORE_APPS[i].1 < PROC_SLOTS && SYSTEM_PLACES & (1 << CORE_APPS[i].1) != 0, "a core app at an SD place");
+        i += 1;
+    }
+};
 
 /// May an SD app run at place `i`: inside the process table, outside `SYSTEM_PLACES`.
 pub const fn sd_place(i: usize) -> bool {
@@ -38,8 +51,6 @@ pub fn sd_name_ok(name: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcError {
     Life(LifeError),
-    /// `grant::admit`'s refusal (EAGAIN: an SD app may not take a reserved system place).
-    Admit(Errno),
     /// An SD app named like a built-in app (#516: SD app ids may not shadow built-in ids).
     Shadow,
     /// An app of this name holds that place already (one live instance per app).
@@ -119,7 +130,6 @@ impl<const N: usize> Procs<N> {
         if let Some(p) = self.find(name) {
             return Err(ProcError::Running(p));
         }
-        admit(grant.origin, self.free()).map_err(ProcError::Admit)?;
         self.book.begin_start(i)?;
         let mut e = Entry { name: [0; NAME_MAX], len: name.len() as u8, grant };
         e.name[..name.len()].copy_from_slice(name.as_bytes());

@@ -1,14 +1,24 @@
 //! #634: the process manager's start, list and kill, on a book of the kernel's size (`MAX_PROCS` = 10).
 extern crate std;
 use super::*;
-use lichen_abi::manifest::{cap, Manifest, RESERVED_SYSTEM_PLACES};
-use lichen_abi::{err, ABI_VERSION};
+use lichen_abi::manifest::{cap, Manifest};
+use lichen_abi::ABI_VERSION;
 use proptest::prelude::*;
 use std::string::String;
 use std::vec::Vec;
 
 const N: usize = 10;
 const BUILTIN: &[&str] = &["home", "settings", "status", "updater"];
+
+/// rev-634b L2: the built-in names these tests use are the core apps, each at its own system place.
+#[test]
+fn the_core_apps_are_the_built_ins_at_system_places() {
+    let names: Vec<&str> = CORE_APPS.iter().map(|c| c.0).collect();
+    assert_eq!(names, BUILTIN);
+    for (name, place) in CORE_APPS {
+        assert!(SYSTEM_PLACES & 1 << place != 0 && !sd_place(place), "{name} at {place}");
+    }
+}
 
 fn grant(origin: Origin, caps: u32) -> Grant {
     let m = Manifest {
@@ -86,10 +96,9 @@ fn sd_apps_never_take_a_system_place() {
             p.start_failed(i).unwrap();
         }
     }
-    // SD apps at every SD place but the reserved count, then the system apps at their own places.
+    // SD apps at every SD place, then the system apps at their own places.
     let sd_places: Vec<usize> = (0..N).filter(|&i| sd_place(i)).collect();
-    let room = sd_places.len().min(p.free() - RESERVED_SYSTEM_PLACES);
-    for &i in &sd_places[..room] {
+    for &i in &sd_places {
         assert_eq!(p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN), Ok(()), "SD app at place {i}");
     }
     for (i, name) in BUILTIN.iter().enumerate() {
@@ -98,24 +107,20 @@ fn sd_apps_never_take_a_system_place() {
     assert_eq!(p.begin(N, "far", sd(), BUILTIN), Err(ProcError::SystemPlace));
 }
 
+/// rev-634b L1: the system places are kept by place, so SD apps may fill every SD place (no reserved count on top).
 #[test]
-fn sd_apps_never_take_the_reserved_system_place_count() {
+fn sd_apps_may_fill_every_sd_place() {
     let mut p = Procs::<N>::new();
     let sd_places: Vec<usize> = (0..N).filter(|&i| sd_place(i)).collect();
     // system apps first, so that free places run out while SD places are still open
     for (i, name) in BUILTIN.iter().enumerate() {
         p.begin(i, name, grant(Origin::System, 0), BUILTIN).unwrap();
     }
-    let mut started = 0;
     for &i in &sd_places {
-        if p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN).is_ok() {
-            started += 1;
-        } else {
-            assert_eq!(p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN), Err(ProcError::Admit(err::EAGAIN)));
-        }
+        assert_eq!(p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN), Ok(()), "SD app at place {i}");
     }
-    assert_eq!(started, N - 4 - RESERVED_SYSTEM_PLACES);
-    assert_eq!(p.free(), RESERVED_SYSTEM_PLACES);
+    assert_eq!(sd_places.len(), 6);
+    assert_eq!(p.free(), 0);
 }
 
 /// rev-634 L2: an SD app's name is `[a-z0-9._-]`: case, spaces, invisible characters and escapes cannot dodge the
@@ -166,9 +171,8 @@ proptest! {
             match o {
                 Op::Begin(i, n, is_sd) => {
                     let g = if is_sd { sd() } else { grant(Origin::System, 0) };
-                    let free = p.free();
                     if p.begin(i, names[n as usize], g, BUILTIN).is_ok() && is_sd {
-                        prop_assert!(free > RESERVED_SYSTEM_PLACES);
+                        prop_assert!(sd_place(i), "SD app at system place {}", i);
                         prop_assert!(names[n as usize] != "home");
                     }
                 }
