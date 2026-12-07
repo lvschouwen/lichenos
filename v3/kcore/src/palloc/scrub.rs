@@ -42,7 +42,10 @@ impl Palloc {
     /// Where the first-fit range holds more dirty pages, the range is queued for `scrub_some` and `Dirty` comes back
     /// with nothing taken; a retry after enough passes finds it clean. With the queue full and the range not in it,
     /// the start is refused `Dirty` all the same and the fallback counted (rev-750 L4: never a whole large block
-    /// zeroed inline, up to 134 ms of core 0); the queue drains in passes, and a retry then queues the range.
+    /// zeroed inline, up to 134 ms of core 0); the queue drains in passes, and a retry then queues the range. The
+    /// block lies wholly inside the physical range `within` (#755: its origin's half of the heap band); `NoSpace`
+    /// when that range has no room.
+    #[allow(clippy::too_many_arguments)] // `alloc_with`'s six, plus the range
     pub fn alloc_scrubbed(
         &mut self,
         owner: usize,
@@ -50,6 +53,7 @@ impl Palloc {
         req: usize,
         purpose: super::Purpose,
         life: super::Life,
+        within: (usize, usize),
         s: &mut dyn super::Scrub,
     ) -> Result<(super::Handle, super::Block), super::Error> {
         self.app_owner(owner)?;
@@ -57,7 +61,7 @@ impl Palloc {
         let i = self.admit(owner, kind, w.len)?;
         let a = &self.arenas[kind as usize];
         let n = w.len / PAGE;
-        let p = a.find(n).ok_or(super::Error::NoSpace)?;
+        let p = a.find_in(n, within).ok_or(super::Error::NoSpace)?;
         let dirty = (p..p + n).filter(|&q| !a.clean.get(q)).count() * PAGE;
         let off = a.base + p * PAGE;
         if dirty > SCRUB_PASS {
@@ -163,6 +167,7 @@ mod tests {
         }
     }
     const MB: usize = 1 << 20;
+    const ALL: (usize, usize) = (0, super::super::PSRAM_BYTES);
 
     fn heap(a: &mut Palloc, owner: usize, len: usize, z: &mut Rec) -> usize {
         a.set_quota(owner, 16 * MB).unwrap();
@@ -224,8 +229,9 @@ mod tests {
     fn a_start_on_dirty_pages_waits_for_the_scrub() {
         let (mut a, mut z) = (palloc(), Rec(Vec::new()));
         a.set_quota(1, 16 * MB).unwrap();
-        let ask =
-            |a: &mut Palloc, z: &mut Rec| a.alloc_scrubbed(1, Kind::Data, 4 * MB, Purpose::AppHeap, Life::Process, z);
+        let ask = |a: &mut Palloc, z: &mut Rec| {
+            a.alloc_scrubbed(1, Kind::Data, 4 * MB, Purpose::AppHeap, Life::Process, ALL, z)
+        };
         // every page starts dirty (boot): refused, queued, nothing zeroed or held
         assert_eq!(ask(&mut a, &mut z).map(|r| r.1.off), Err(super::super::Error::Dirty));
         assert!(z.0.is_empty());
@@ -242,9 +248,9 @@ mod tests {
         assert_eq!((b.len, a.usage(1)), (4 * MB, 4 * MB));
         // a block of one pass is never refused; a 256 KB dirty one is (0adfc8b1: its inline zeroing took 2.8 ms)
         a.set_quota(2, MB).unwrap();
-        assert!(a.alloc_scrubbed(2, Kind::Data, SCRUB_PASS, Purpose::AppHeap, Life::Process, &mut z).is_ok());
+        assert!(a.alloc_scrubbed(2, Kind::Data, SCRUB_PASS, Purpose::AppHeap, Life::Process, ALL, &mut z).is_ok());
         a.set_quota(3, MB).unwrap();
-        let big = a.alloc_scrubbed(3, Kind::Data, SCRUB_CHUNK, Purpose::AppHeap, Life::Process, &mut z);
+        let big = a.alloc_scrubbed(3, Kind::Data, SCRUB_CHUNK, Purpose::AppHeap, Life::Process, ALL, &mut z);
         assert_eq!(big.map(|r| r.1.len), Err(super::super::Error::Dirty), "256 KB dirty: more than one pass");
     }
 
@@ -329,7 +335,7 @@ mod tests {
         }
         a.set_quota(1, 16 * MB).unwrap();
         let ask = |a: &mut Palloc, z: &mut Rec| {
-            a.alloc_scrubbed(1, Kind::Data, 4 * MB, Purpose::AppHeap, Life::Process, z).map(|r| r.1)
+            a.alloc_scrubbed(1, Kind::Data, 4 * MB, Purpose::AppHeap, Life::Process, ALL, z).map(|r| r.1)
         };
         assert_eq!(ask(&mut a, &mut z), Err(super::super::Error::Dirty));
         assert_eq!((a.scrub_counts(), a.usage(1), z.0.len()), ((1, 0), 0, 0));

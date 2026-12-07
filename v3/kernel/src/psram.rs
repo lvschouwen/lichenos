@@ -213,8 +213,9 @@ pub fn alloc_scrubbed(
     req: usize,
     purpose: Purpose,
     life: Life,
+    within: (usize, usize),
 ) -> Result<(Handle, Block), Error> {
-    with(|a| a.alloc_scrubbed(owner, kind, req, purpose, life, &mut CachedZero))
+    with(|a| a.alloc_scrubbed(owner, kind, req, purpose, life, within, &mut CachedZero))
 }
 /// The block of `len` bytes at physical `off` for `owner`: an image's link place (#659, `Palloc::alloc_at`).
 pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Handle, Block), Error> {

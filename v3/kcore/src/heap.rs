@@ -13,10 +13,15 @@
 //! - **Band:** a block is at least `BLOCK_MIN`, and a 1 MB-aligned block in the data arena can only start at or above
 //!   0x80_0000 (DATA_LINK and its guard fill 0x60_0000..0x80_0000), so heap blocks live in the 8 MB slots of the
 //!   first-fit band, never below it (`#741` revised map).
+//! - **SD half (#755, option A):** the band is split by origin. An SD app's heap block goes only in `SD_BAND`
+//!   (0x180_0000..0x200_0000: one 8 MB block, or smaller ones), a system app's only in `SYS_BAND` (0x80_0000 up to a
+//!   guard below `SD_BAND`: the 8 MB slot at 0x80_0000 and smaller blocks above it). However many SD apps run, the
+//!   system half keeps its room; an SD start that does not fit its half is refused (`reaper`'s `HeapBudget`), as is an
+//!   SD grant over `SD_HEAP_MAX`. Places stay `RESERVED_SYSTEM_PLACES`' business.
 //! - **Freed with the process:** the block belongs to the process's palloc owner, so the reap's `release_owner` frees
 //!   and zeroes it on every end (exit, fault, kill, a refused start) with the text and data blocks.
 use crate::palloc::{CACHED_BASE, DATA_LINK, GUARD, PAGE, PSRAM_BYTES};
-use lichen_abi::manifest::{heap_block, HEAP_BLOCK_MIN, HEAP_GRANT_MAX, SD_LIMITS};
+use lichen_abi::manifest::{heap_block, Origin, HEAP_BLOCK_MIN, HEAP_GRANT_MAX, SD_HEAP_MAX, SD_LIMITS};
 use lichen_abi::{err, Errno};
 
 /// The heap a process gets without a grant above it: in place.
@@ -31,6 +36,26 @@ pub const BLOCK_MIN: usize = HEAP_BLOCK_MIN as usize;
 pub const BAND: usize = 0x80_0000;
 const _: () = assert!(DEFAULT < CAP && CAP <= PSRAM_BYTES - BAND && BLOCK_MIN.is_power_of_two());
 const _: () = assert!(DATA_LINK.0 + DATA_LINK.1 + GUARD <= BAND && BAND.is_multiple_of(BLOCK_MIN));
+/// The SD half of the band (physical `[lo, hi)`, #755): SD heap blocks only.
+pub const SD_BAND: (usize, usize) = (0x180_0000, PSRAM_BYTES);
+/// The system half: system heap blocks only, ending a guard below `SD_BAND`, so a system block never keeps an SD one
+/// out of the SD half (the guard rule) and the reverse.
+pub const SYS_BAND: (usize, usize) = (BAND, SD_BAND.0 - GUARD);
+const _: () = assert!(SD_BAND.1 - SD_BAND.0 >= SD_HEAP_MAX as usize && SD_BAND.0.is_multiple_of(SD_HEAP_MAX as usize));
+const _: () = assert!(SYS_BAND.0 + HEAP_GRANT_MAX as usize <= SYS_BAND.1, "the system half holds no largest block");
+
+/// The half of the band a heap block of a process loaded from `origin` goes in.
+pub const fn band(origin: Origin) -> (usize, usize) {
+    match origin {
+        Origin::System => SYS_BAND,
+        Origin::Sd => SD_BAND,
+    }
+}
+
+/// May a process from `origin` hold a heap grant of `heap_max` (#755)? An SD grant over `SD_HEAP_MAX` may not.
+pub const fn sd_fits(heap_max: u32, origin: Origin) -> bool {
+    !matches!(origin, Origin::Sd) || heap_max <= SD_HEAP_MAX
+}
 
 /// The heap block a start needs: None to stay in place (`heap_max` at most the default), the block's length for a
 /// grant above it (`manifest::heap_block`: a power of two, at least `BLOCK_MIN`, holding `heap_max`), EINVAL for a
@@ -45,9 +70,11 @@ pub const fn block_len(heap_max: u32) -> Result<Option<usize>, Errno> {
     }
 }
 
-/// Is a heap block at physical `off` of `len` bytes where heap blocks belong? The reaper refuses one that is not.
-pub const fn in_band(off: usize, len: usize) -> bool {
-    off >= BAND && len >= BLOCK_MIN && off.is_multiple_of(len) && len <= PSRAM_BYTES && off <= PSRAM_BYTES - len
+/// Is a heap block at physical `off` of `len` bytes where a heap block of `origin` belongs (its half of the band)? The
+/// reaper refuses one that is not.
+pub const fn in_band(off: usize, len: usize, origin: Origin) -> bool {
+    let (lo, hi) = band(origin);
+    off >= lo && len >= BLOCK_MIN && off.is_multiple_of(len) && len <= hi && off <= hi - len
 }
 
 /// The cached-alias U address of the physical heap block at `off` (`palloc::u_region`'s base).
@@ -112,7 +139,7 @@ mod tests {
     use crate::forward::{user_range, Dir};
     use crate::image::Slot;
     use crate::life::{link_slot, QUOTA};
-    use crate::palloc::{fence, u_region, Error, Kind, Life, Palloc, Purpose, Scrub, DATA_ARENA, EXEC_ARENA};
+    use crate::palloc::{fence, u_region, Block, Error, Kind, Life, Palloc, Purpose, Scrub, DATA_ARENA, EXEC_ARENA};
     use proptest::prelude::*;
 
     struct Zero;
@@ -136,7 +163,7 @@ mod tests {
         assert_eq!(block_len(SD_LIMITS.heap_max + 1), Ok(Some(2 << 20)));
         assert_eq!(block_len(3 << 20), Ok(Some(4 << 20)));
         assert_eq!(block_len(8 << 20), Ok(Some(8 << 20)));
-        assert_eq!(block_len(HEAP_GRANT_MAX), Ok(Some(16 << 20)));
+        assert_eq!(block_len(HEAP_GRANT_MAX), Ok(Some(8 << 20)));
         assert_eq!(block_len(HEAP_GRANT_MAX + 1), Err(err::EINVAL), "over the kernel cap");
         assert_eq!(block_len(u32::MAX), Err(err::EINVAL));
     }
@@ -179,18 +206,52 @@ mod tests {
         assert_eq!(h.sbrk(isize::MIN), err::EINVAL, "wraps");
     }
 
+    /// A heap block for `owner` the way the reaper takes it: in its origin's half of the band, zeroing at most a chunk
+    /// per call (`alloc_scrubbed`), with the scrub passes run in between while the range is `Dirty`.
+    fn heap_in(a: &mut Palloc, owner: usize, heap_max: u32, origin: Origin) -> Result<Block, Error> {
+        loop {
+            let r = a.alloc_scrubbed(
+                owner,
+                Kind::Data,
+                heap_max as usize,
+                Purpose::AppHeap,
+                Life::Process,
+                band(origin),
+                &mut Zero,
+            );
+            match r {
+                Err(Error::Dirty) => {
+                    while a.scrub_pending() > 0 {
+                        a.scrub_some(crate::palloc::SCRUB_CHUNK, &mut Zero);
+                    }
+                }
+                r => return r.map(|r| r.1),
+            }
+        }
+    }
+
     /// The reaper's sequence for a process with a heap block, on the real allocator: text and data at the place, the
-    /// heap first-fit, quota `QUOTA + block`, then the reap.
-    fn start(a: &mut Palloc, owner: usize, heap_max: u32) -> Result<(usize, usize), Error> {
+    /// heap first-fit in its origin's half of the band, quota `QUOTA + block`.
+    fn start_as(a: &mut Palloc, owner: usize, heap_max: u32, origin: Origin) -> Result<(usize, usize), Error> {
         let s = link_slot(owner).unwrap();
         let len = block_len(heap_max).unwrap().unwrap();
         a.set_quota(owner, QUOTA + len)?;
         a.alloc_at(owner, Kind::Exec, s.text - CACHED_BASE, s.len, &mut Zero)?;
         a.alloc_at(owner, Kind::Data, s.data - CACHED_BASE, s.len, &mut Zero)?;
-        let (_, b) = a.alloc_with(owner, Kind::Data, heap_max as usize, Purpose::AppHeap, Life::Process, &mut Zero)?;
-        assert!(in_band(b.off, b.len), "{b:?} outside the band");
+        let b = heap_in(a, owner, heap_max, origin)?;
+        assert!(in_band(b.off, b.len, origin), "{b:?} outside the {origin:?} half");
         assert_eq!(u_region(&b).base as usize, u_base(b.off));
         Ok((b.off, b.len))
+    }
+
+    fn start(a: &mut Palloc, owner: usize, heap_max: u32) -> Result<(usize, usize), Error> {
+        start_as(a, owner, heap_max, Origin::System)
+    }
+
+    fn end(a: &mut Palloc, owner: usize) {
+        a.revoke(owner);
+        assert_eq!(a.release_owner(owner, &AllDropped, &mut Zero), Ok(true));
+        assert_eq!(a.usage(owner), 0);
     }
 
     fn palloc() -> Palloc {
@@ -200,34 +261,75 @@ mod tests {
     }
 
     #[test]
-    fn heap_blocks_take_the_8_mb_slots_and_the_quota() {
+    fn a_system_heap_takes_the_8_mb_slot_and_the_quota() {
         let mut a = palloc();
         assert_eq!(start(&mut a, 8, 8 << 20), Ok((0x80_0000, 8 << 20)));
         assert_eq!(a.usage(8), QUOTA + (8 << 20), "the quota is the place's two blocks plus the heap block");
-        // the next 8 MB slot touches the first one (no guard), so the next 8 MB block takes the one after
-        assert_eq!(start(&mut a, 9, 8 << 20), Ok((0x180_0000, 8 << 20)));
+        // the system half has one 8 MB slot (#755: the one above it is the SD half's)
+        assert_eq!(start(&mut a, 9, 8 << 20), Err(Error::NoSpace));
+        end(&mut a, 9);
         // one heap block per grant: a second one is over the quota
-        assert_eq!(
-            a.alloc_with(8, Kind::Data, PAGE, Purpose::AppHeap, Life::Process, &mut Zero).map(|r| r.1),
-            Err(Error::Quota)
-        );
-        // the heap block is freed at process end, with the place's blocks
-        a.revoke(8);
-        assert_eq!(a.release_owner(8, &AllDropped, &mut Zero), Ok(true));
-        assert_eq!(a.usage(8), 0);
+        assert_eq!(heap_in(&mut a, 8, (1 << 20) + 1, Origin::System), Err(Error::Quota));
+        // the heap block is freed at process end, with the place's blocks, and its slot is free again
+        end(&mut a, 8);
         assert!(a.blocks().all(|b| b.owner != 8));
-        // and its slot is free again for the next large heap (a 16 MB one would overlap owner 9's: no room)
-        assert_eq!(start(&mut a, 10, 16 << 20), Err(Error::NoSpace));
-        a.revoke(10);
-        assert_eq!(a.release_owner(10, &AllDropped, &mut Zero), Ok(true));
-        assert_eq!(start(&mut a, 8, 8 << 20), Ok((0x80_0000, 8 << 20)));
+        assert_eq!(start(&mut a, 9, 8 << 20), Ok((0x80_0000, 8 << 20)));
     }
 
+    /// #755: SD apps fill only their half; the next SD heap finds no room there, and system apps still get theirs.
     #[test]
-    fn a_16_mb_heap_has_one_place_in_the_band() {
+    fn sd_apps_fill_their_half_and_system_apps_keep_their_room() {
         let mut a = palloc();
-        assert_eq!(start(&mut a, 8, HEAP_GRANT_MAX), Ok((0x100_0000, 16 << 20)));
-        assert_eq!(start(&mut a, 9, HEAP_GRANT_MAX), Err(Error::NoSpace));
+        assert_eq!(start_as(&mut a, 8, SD_HEAP_MAX, Origin::Sd), Ok((SD_BAND.0, 8 << 20)));
+        for (o, g) in [(9, SD_HEAP_MAX), (10, (1 << 20) + 1)] {
+            assert_eq!(
+                start_as(&mut a, o, g, Origin::Sd),
+                Err(Error::NoSpace),
+                "SD half full: the reaper's HeapBudget"
+            );
+            end(&mut a, o);
+        }
+        assert_eq!(start_as(&mut a, 11, 8 << 20, Origin::System), Ok((0x80_0000, 8 << 20)));
+        // above the 8 MB block, a guard on: 0x100_0000 touches it, so a 2 MB block goes at 0x120_0000
+        assert_eq!(start_as(&mut a, 12, 2 << 20, Origin::System), Ok((0x120_0000, 2 << 20)));
+        // once the SD app ends, its half takes the next SD heap
+        end(&mut a, 8);
+        assert_eq!(start_as(&mut a, 9, 2 << 20, Origin::Sd), Ok((SD_BAND.0, 2 << 20)));
+    }
+
+    /// #755: an SD grant over `SD_HEAP_MAX` is refused (never clamped); exactly `SD_HEAP_MAX` is accepted.
+    #[test]
+    fn an_sd_grant_over_sd_heap_max_is_refused() {
+        assert!(sd_fits(SD_HEAP_MAX, Origin::Sd) && !sd_fits(SD_HEAP_MAX + 1, Origin::Sd));
+        assert!(sd_fits(HEAP_GRANT_MAX, Origin::System));
+        assert_eq!(block_len(SD_HEAP_MAX), Ok(Some(SD_HEAP_MAX as usize)));
+        assert_eq!(block_len(HEAP_GRANT_MAX + 1), Err(err::EINVAL), "over every origin's cap");
+    }
+
+    /// #755: system heap blocks never enter the SD half, however many there are; the SD half then still takes its
+    /// largest block.
+    #[test]
+    fn a_system_block_never_enters_the_sd_half() {
+        let mut a = palloc();
+        let mut placed = 0;
+        for owner in 0..crate::palloc::OWNERS {
+            a.set_quota(owner, 16 << 20).unwrap();
+            match heap_in(&mut a, owner, (1 << 20) + 1, Origin::System) {
+                Ok(b) => {
+                    assert!(b.off + b.len <= SYS_BAND.1, "{b:?}");
+                    placed += 1;
+                }
+                Err(e) => {
+                    assert_eq!(e, Error::NoSpace);
+                    break;
+                }
+            }
+        }
+        assert!(placed >= 3, "{placed}");
+        let sd = crate::palloc::OWNERS - 1;
+        end(&mut a, sd);
+        a.set_quota(sd, 16 << 20).unwrap();
+        assert_eq!(heap_in(&mut a, sd, SD_HEAP_MAX, Origin::Sd).map(|b| b.off), Ok(SD_BAND.0));
     }
 
     /// Records what was zeroed.
@@ -307,6 +409,23 @@ mod tests {
     }
 
     proptest! {
+        /// #755: any sequence of heap starts and ends from either origin places every block in its own half of the
+        /// band; an SD start never takes system room.
+        #[test]
+        fn every_heap_block_stays_in_its_origins_half(ops in prop::collection::vec((0usize..8, 1u32..=8, any::<bool>()), 1..24)) {
+            let mut a = palloc();
+            for (owner, mb, sd) in ops {
+                let origin = if sd { Origin::Sd } else { Origin::System };
+                a.revoke(owner);
+                prop_assert_eq!(a.release_owner(owner, &AllDropped, &mut Zero), Ok(true));
+                a.set_quota(owner, 16 << 20).unwrap();
+                let grant = (mb << 20).max(DEFAULT as u32 + 1);
+                if let Ok(b) = heap_in(&mut a, owner, grant, origin) {
+                    prop_assert!(in_band(b.off, b.len, origin), "{:?} {:?}", b, origin);
+                }
+            }
+        }
+
         /// Any grant: the block holds it, and SBRK never gives below its base or past its end (the PMP's bound).
         #[test]
         fn the_block_holds_the_grant(heap_max in (DEFAULT as u32 + 1)..=HEAP_GRANT_MAX, steps in prop::collection::vec(-(1isize << 22)..(1isize << 22), 1..20)) {

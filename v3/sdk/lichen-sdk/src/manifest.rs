@@ -69,7 +69,7 @@ impl Spec {
         assert!(self.version.len() <= VERSION_MAX, "version: at most 24 bytes");
         assert!(self.handles >= 1 && self.handles <= HANDLES_MAX, "handles: 1..=32");
         assert!(self.cpu_permille >= 1 && self.cpu_permille <= 1000, "cpu_permille: 1..=1000");
-        assert!(self.heap_max <= HEAP_GRANT_MAX, "heap_max: at most HEAP_GRANT_MAX (16 MiB)");
+        assert!(self.heap_max <= HEAP_GRANT_MAX, "heap_max: at most HEAP_GRANT_MAX (8 MiB)");
         assert!(self.caps & !cap::ALL == 0, "an undefined capability bit");
         assert!(self.services & !SERVICES_ALL == 0, "an undefined service bit");
         let mut b = [0u8; N];
