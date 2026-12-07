@@ -1,338 +1,216 @@
-# v3 PSRAM memory architecture (#662)
+# v3 PSRAM memory architecture (#741, adopted in #744)
 
-Status: **proposal, not adopted.** #662 closed without it, because it revisits carves the owner had settled (the palloc map, `KERNEL_PSRAM` with its fixed framebuffer, the arenas, the #620 hole; see D1 and D2 in §10). The adopted memory map is `docs/v3-memory-map.md`, and the L2MEM DMA pool moved to #630. Kept on v3 as design input (owner, 2026-12-05). It was written against v3 `09a7c007`; the L2 line it assumes (the ROM's 64 B) changes with #701.
+Status: **adopted.** This is the design from the #741 plan. The owner decided O1 to O5 on 2026-12-07 (§9). The layout is in the tree since #748 (`33858bdc`). The constants are in `v3/kcore/src/palloc.rs`.
 
-Chip: ESP32-P4 rev v1.0, CPU 360 MHz, 32 MB in-package AP Memory PSRAM (x16, 120 MHz DDR), L2 cache 256 KB, ROM line state 64 B.
+It replaces the 2026-12-05 proposal. The proposal's 4 MB `KERNEL` quota is dropped: there are no static budgets. Its one-pool layout is deferred (§8).
 
-The owner's rules were: keep it simple, prefer dynamic allocation over fixed partitions, validate every decision on the hardware, and set baselines.
+`docs/v3-memory-map.md` follows this design. It waits for #740.
+
+Chip: ESP32-P4 rev v1.0, CPU 360 MHz, 32 MB in-package PSRAM (x16, 120 MHz DDR), L2 cache 256 KB (#741 plan; #648 for the clock).
 
 Evidence tags:
-- **V**: validated, by a badge measurement or by source (IDF v6.1 `components/`, cited as relative paths).
-- **A**: arithmetic on validated numbers.
-- **M-n**: needs badge measurement n (see the last section). Main runs those.
+- **(#n)** a badge result or a decision in that issue.
+- **row-name** a badge check row (for example `map.nc-store`).
+- **(unverified)** no citation found yet. Do not rely on it.
+- **(A)** arithmetic on cited numbers.
 
-## 1. Summary
+## 1. Physical map
 
-| Topic | Today (v3 `09a7c007`) | Proposed |
+Offsets are PSRAM offsets. The cached alias is `0x4800_0000 + offset`. The uncached alias is `0x8800_0000 + offset`.
+
+| Offset | Use | Constant |
 |---|---|---|
-| Allocation | Two fixed arenas: EXEC 0-4 MB, DATA 5.75-32 MB | **One page pool** over the whole chip. Kind (exec or data) is set per block. |
-| Kernel PSRAM | Fixed `KERNEL_PSRAM` 4-5.25 MB, holding a fixed 1 MB `DISPLAY_FB` | Kernel-owned page runs from the same pool (first fit, so they land in the low band the link window and hole already break up). Never grantable. |
-| Guards | 4 KB between **any** two live blocks | 4 KB between blocks of the **same U owner**, and around every kernel block |
-| Hole 0x540000-0x5C0000 (#620) | Excluded, MMU pages unmapped | **Kept**: quarantine of the chip's marginal band |
-| Link windows (#659) | EXEC_LINK 0-2 MB, DATA_LINK 5.75-7.75 MB | Kept unchanged. They are the image ABI, reserved places inside the pool, not partitions. |
-| MMU | Identity map once at boot, hole unmapped | Unchanged |
-| PMA | Entry 2: cached RWX for M. Entry 6: uncached alias R-only for M. | Unchanged |
-| Framebuffers | 1 fixed 1 MB carve, no room for a second (#689 N1) | N kernel blocks of 1 MB. N = 1 now, 2 when a renderer exists. |
-| DMA on PSRAM | Scan-out reads the fixed FB, checked against a fixed span | Kernel-owned **pinned** blocks only. Pin count in palloc. |
-| Reclamation | Reaper on core 0, #664 fence, zero on free | Unchanged, plus a DMA pin and chunked zeroing |
+| 0x000000-0x010000 | K0 guard page. GAP1 already faults below it. | `KERNEL_PSRAM` |
+| 0x010000-0x110000 | FB0, 1 MiB. The 720 x 720 RGB565 frame is 1,036,800 B (A). | `DISPLAY_FB` |
+| 0x110000-0x120000 | guard | |
+| 0x120000-0x220000 | FB1, reserved for #632 | `DISPLAY_FB1` |
+| 0x220000-0x240000 | kernel spare: the hostile kpsram target at 0x220000, bring-up scratch at 0x230000 | `KERNEL_SPARE` |
+| 0x240000-0x280000 | KCOLD, 256 KiB, one NAPOT region. Prepared, nothing moved (#743). | `KCOLD` |
+| 0x280000-0x540000 | EXEC_ARENA, 2.75 MiB | `EXEC_ARENA` |
+| 0x300000-0x500000 | EXEC_LINK, 16 places of 64 KiB, stride 128 KiB | `EXEC_LINK` |
+| 0x540000-0x5C0000 | the #620 hole, unmapped and refused | `HOLE_START`, `HOLE_END` |
+| 0x5C0000-0x2000000 | DATA_ARENA. It holds DATA_LINK at 0x600000-0x7F0000 (16 places). | `DATA_ARENA`, `DATA_LINK` |
 
-What stays fixed, and why:
-- **The hole (512 KB):** it is the chip's weakest band (§7). It costs no large-block capacity (§3.3).
-- **The two link windows (2 MB each):** the image ABI. There is no relocation (#659), and moving them relinks every app (`v3/build.sh` PTEXT0/PDATA0, `kcore/src/life.rs:330`).
-- **The identity MMU map:** it gives one cached address per physical byte, so the caches never see aliases (§6).
+Rules for the map:
+- `KERNEL_PSRAM` = (0, 0x280000). It is 2.25 MiB of static kernel region plus KCOLD.
+- The link windows start on 1 MiB boundaries (O2). They are the image ABI. Apps link to them, so they do not move without a relink of every app.
+- The static region is kernel-owned and never reachable from U. The kernel checks this with `u_region_ok` and a PMP deny-all (§3).
 
-Everything else is allocated at runtime.
+## 2. Ownership domains
 
-## 2. Ownership
+The allocator splits usable PSRAM into eight domains. `stats()` reports them (`v3/kcore/src/palloc/stats.rs`). They always add up: `kernel + apps + shm + hw + free + guard == usable`.
 
-| Owner | Holds | Rules |
-|---|---|---|
-| **Kernel** (core 0, thread context) | Allocator metadata (bss in L2MEM, nothing in-band in PSRAM); kernel blocks (framebuffers, service buffers, later cold kernel text) | One reserved owner id, `KERNEL`, with its own quota. `grant` refuses it, so no U view ever contains a kernel block. M writes only through the cached alias (PMA 6 traps uncached stores). |
-| **Services** (core-0 kernel services today: display, process manager) | Kernel blocks, booked to `KERNEL` with a purpose tag for `mem.*` reporting | The same as the kernel. A future U-mode service is an ordinary app owner. |
-| **Apps** (U, core 1) | At most `OWNER_BLOCKS` = 4 blocks within their quota: text (exec, at the link place), data (at the link place), stack and heap | Reached only through tagged grants and views (#664, #670). Never the uncached alias, the hole or a kernel block. |
-| **DMA engines** (DW-GDMA scan-out, AXI-GDMA, 2D-DMA/PPA) | Nothing. They **borrow** a pinned kernel block. | Only core-0 kernel code programs them. U has no MMIO, and APM is locked before any U code (#622). A block is freed only after its engine is quiesced (§8). |
-
-**Decision:** apps never touch a framebuffer or a DMA engine. #622 rule 2 (DMA never touches memory a process can be granted) stays as it is.
-
-The later GUI design may want the display service to compose app surfaces with 2D-DMA/PPA. That reverses rule 2 for pinned app blocks, and it is deferred to that design. The pin mechanism in §8 is what it would use, so the change stays small.
-
-## 3. Allocation
-
-### 3.1 One pool, kind per block (replaces EXEC_ARENA / DATA_ARENA)
-
-palloc keeps its algorithm:
-- 4 KB pages;
-- power-of-two blocks aligned to their size, each one NAPOT PMP entry;
-- first fit;
-- quotas;
-- the reap fence;
-- lazy zeroing.
-
-It changes in three ways:
-- **One arena:** the chip minus the hole. `Kind` stays on each block and decides the U permission (R+X or R+W, `u_region`).
-- **Kernel blocks are page runs:** a `KERNEL` block is any whole number of pages, not a power of two, because it never becomes a PMP entry. It is placed first fit from the bottom, like app blocks. The display service allocates its framebuffers at boot, before any app, so they land at 0x201000 and up: the band between EXEC_LINK and the hole that large app blocks cannot use anyway. Placing them top-down instead would break the only 16 MB slot (§3.3).
-- **Link windows stay `alloc_at`-only** (today's rule): first fit never places a block in or next to one.
-
-**Why the fixed X/W boundary can go.** Its rule is "a page never changes arena, so a page an app could once write is never granted executable". That guards against an old writable mapping and a new executable one existing at the same time, and against stale contents running as code. The rest of the design already covers both:
-
-1. **No live alias.** A block is freed only when the reap fence (#664) has proven that no view on either hart can reach it.
-2. **No old contents.** Every freed page is zeroed through the cached alias and written back to the chip (`CachedZero`). A page that may not have been zeroed is never granted (the `clean` bit, failing closed).
-3. **No stale instructions.** Exec contents are written only by the kernel's `load_image`, from a validated image. **New rule:** `take` drops a block from both cores' ICaches **whenever it is granted as Exec**, over the whole block (`sync_icache`), not only the copied code range. A page's previous kind then never matters.
-4. **No W+X at once.** `u_region` gives exec blocks R+X and data blocks R+W. `u_region_ok` and `pmp::plan` reject W+X.
-
-Tests that replace the arena tests (host proptests in `palloc/tests.rs`):
-- (a) A page granted Exec saw `Scrub` or an ICache drop after its last Data life.
-- (b) No live block of one kind overlaps a page that is still reachable from an earlier view of the other kind (the fence proptest, extended to kind changes).
-- (c) The existing W^X and alias proptests.
-
-On the badge: a check row frees a data block that an app wrote, allocates the same pages as Exec for another owner, and runs code there. The old data must not be readable, and the code must run.
-
-### 3.2 Guards only between one U owner's own blocks
-
-Today `Arena::room` refuses any live page within `GUARD` of a new block, whoever owns it.
-
-A guard is a U mechanism only:
-- M ignores PMP, because no entry is locked (`kcore/src/pmp.rs:3-5`).
-- A U access past the end of its block faults in the PMP unless the next block is in the **same** view.
-- Only blocks of the same owner share a view.
-
-So for apps the guard is needed only between two blocks of one U owner, for example a stack overflowing into that app's heap.
-
-**Kernel blocks keep a guard page on both sides, against any neighbour.** It does not trap M. It is a sacrificial page, as `palloc.rs:58-62` already intends for the framebuffer: a kernel pixel loop that runs off a buffer lands in a page no one owns, never in an app block or the other framebuffer.
-
-### 3.3 Capacity (A)
-
-Below: the most blocks of one size that first fit can place, with the hole and both link windows reserved. Computed by a first-fit simulation of palloc's `find` and `room` rules: size-aligned candidates, every live block within the guard refused, reserved ranges kept clear by `GUARD`.
-
-| Layout | 1 MB | 2 MB | 4 MB | 8 MB | 16 MB |
-|---|---|---|---|---|---|
-| Today, DATA_ARENA, global guard | 12 | 6 | 3 | 2 | 1 |
-| One pool, global guard | 13 | 6 | 3 | 2 | 1 |
-| One pool, per-owner guard, no framebuffer | 26 | 12 | 6 | 3 | 1 |
-| **Proposed: per-owner guard, 2 FB page runs at 0x201000 and up** | **25** | **12** | **6** | **3** | **1** |
-| Rejected: 2 FB as 1 MB blocks placed top-down (31-32, 29-30 MB) | 22 | 10 | 5 | 2 | 0 |
-| Proposed, without the hole | 26 | 12 | 6 | 3 | 1 |
-
-- The global guard halves capacity, because two same-size neighbours are always within 4 KB of each other. The per-owner rule removes that loss **between different owners**. The figures assume every block has a different owner. Two blocks of one owner still keep a guard between them, and there are only 16 app owners, so one app with many same-size blocks sees today's halving.
-- The hole costs only its own 512 KB. It sits between EXEC_LINK's 4 MB slot and DATA_LINK, both of which are reserved anyway.
-- Power-of-two rounding wastes up to half a block: a 3 MB heap takes 4 MB. This is accepted, because one NAPOT entry per block is what keeps a view within 8 entries.
-
-### 3.4 Quotas and limits
-
-- Owners: 16 app ids plus `KERNEL`. `KERNEL` gets its own quota, 4 MB at first: 2 framebuffers plus 2 MB of service buffers.
-- `OWNER_BLOCKS`: 4 per app (§5). `KERNEL` gets 8, because it uses no PMP entries.
-- Two framebuffers as page runs: 2 × 254 pages (1 040 384 B each) plus 3 guard pages, 0x201000-0x3FF000.
-- The block table becomes `16 x 4 + 8 = 72` slots. It stays within the handle's 8-bit index.
-
-## 4. Alignment
-
-| Unit | Value | Source | Who needs it |
+| Domain | Stats field | Holds | Who can reach it |
 |---|---|---|---|
-| Cache line (unit of coherency) | L1D 64 B; L2 64 or **128 B** (128 B is forced at 512 KB) | `esp_rom/esp32p4/include/esp32p4/rom/cache.h:24-60` (V); live register `map::line_bytes_from_reg` | Every DMA buffer: base and length in whole **128 B** units, whatever the current mode, so the switch to 128 B lines (#689 item 3) changes nothing |
-| DMA burst | ≤ 128 B into PSRAM | `esp_hal_dma/esp32p4/include/hal/gdma_ll.h:61` "PSRAM controller doesn't support burst access with size > 128 bytes" (V) | AXI-GDMA burst code 4 at most; DW-GDMA 16 × 64-bit beats (as #684 uses) |
-| AXI 4 KB boundary | No burst may cross 4 KB (AMBA AXI rule; 2D-DMA has `page_bound_en`, `dma2d_ll.h:290`) | V (spec) | Met automatically: 128 B-aligned bases and bursts of 128 B or less never cross 4 KB |
-| MSPI alignment for 2D-DMA | 1 B unless flash encryption or PSRAM ECC is on (`esp_hw_support/mspi/esp_mspi_align/esp_mspi_align.c:21-50`, `esp_driver_dma/src/dma2d.c:993-1015`) | V | Neither is on (eFuses untouched; ECC breaks on v1.0, #648 Phase 0). If either were ever enabled, 2D-DMA would also need line pitch and window offsets aligned. |
-| PMP granularity | 128 B | `kcore/src/pmp.rs` `GRAN_P4`, #612 bench (V) | Met by 4 KB pages |
-| Allocation page | 4 KB | palloc | NAPOT ≥ 4 KB, one guard page |
-| MMU page | 64 KB | `psram/map.rs` `PAGE_BYTES` (V) | Only the identity map at boot. No allocation decision depends on it, because the map never changes at runtime. |
-| Framebuffer | A 254-page run (1 040 384 B), 4 KB-aligned, so also 128 B- and burst-aligned | A | 720 × 720 × 2 = 1 036 800 B. 3584 B of slack holds the marker. The DW-GDMA scan-out needs only 128 B alignment (`dma.rs` `FB_ALIGN`). |
+| Hole | `hole` | 0x540000-0x5C0000 | Nobody. MMU unmapped (row `map.nc-store` and the #620 hole), `u_region_ok` refuses it. |
+| Reserved | `reserved` | `KERNEL_PSRAM`: K0 guard, FB0, FB1, spare, KCOLD | M only. U gets a PMP deny-all for these bytes (`u.deny.fb-*`, `hostile.alias.kpsram-*`). |
+| Kernel | `kernel` | Kernel blocks in the arenas: `alloc_kernel`, `reserve`. Owner `KERNEL`. | M only. `grant` and `view` refuse any page of them. |
+| Apps | `apps` | Per process: text, data, stack, heap | The owning process's U view only. |
+| SHM | `shm` | Shared windows (#626) | Each viewer's view, once granted. Planned, see §7. |
+| Hardware | `hw` | DMA buffers in the arenas | M and the engine that the kernel programs. U never. |
+| Free | `free` | Unused pages | Nobody |
+| Guard | `guard_bytes` | Unused pages next to a used one | Nobody |
 
-Rule: **a PSRAM DMA buffer is a whole palloc block, or a 128 B-aligned slice of one whose length is a multiple of 128 B.** No other object may share a cache line with it.
+Each app owns at most `OWNER_BLOCKS` = 4 blocks. Those are text, data, stack and heap. Apps never own kernel or hardware blocks.
 
-## 5. PMP and PMA isolation
+## 3. Protection: hardware versus software
 
-PMA is unchanged:
-- **Entry 2:** PSRAM cached, RWX for M.
-- **Entry 6:** the uncached alias, R-only and non-cacheable for M, so a stray uncached store traps. Row `map.nc-store` is a PASS (#662 2026-11-28).
-- **Core 1** programs the same table itself (`pma::core1_entries`).
+**Facts:**
+- An MMU entry has no permission bits. It protects only by leaving a page unmapped (unverified; the identity map is built once at boot, `psram/map.rs`).
+- No PMP entry is locked, so the PMP binds U only. M ignores PMP (unverified; `kcore/src/pmp.rs:3-5` says so, no badge row yet).
+- APM UM bits cover CPU access to peripherals only. U can't program DMA, because it has no MMIO in its view. APM is locked before any U code (#622).
+- DMA is not isolated by hardware on rev v1.0. The DMA_PMS block is not a fence (APM-560 and APM-885, cited in #741). A misprogrammed engine can reach any PSRAM or L2MEM. Span checks for DMA are software.
+- PMP granularity is 128 B (#612). Blocks are 4 KB pages, so the granularity is met.
+- PMA 6 makes the uncached alias read-only and non-cacheable for M. A stray uncached store traps (row `map.nc-store`, PASS).
 
-PMP per app view (`kcore/src/pmp.rs`):
-- **Entries 0-7:** the dynamic window. Blocks are one NAPOT entry each, lowest index wins.
-- **Entry 14:** the fixed R-only CPU-subsystem window (#646).
-- **Entry 15:** the fixed deny-all.
+**Protection matrix (#741 §2):**
 
-Entry budget for one app:
+| Domain | Hardware enforcement | Software policy | Badge rows |
+|---|---|---|---|
+| Kernel text | PMP: no U fetch | M writes are not blocked. M-mode W^X is software until a PMA R+X entry is proven (W2-c). | `kcold.mexec`, `kcold.mwx` (planned, W2-c) |
+| Kernel data | PMP deny-all for U | Range, owner and kernel-bitmap checks | `u.deny.fb-*`, `hostile.alias.kpsram-*` |
+| App text and data | PMP NAPOT R+X or R+W per hart view. Unowned guard pages fault. | Stack and heap split (`STACK_RESERVE`) | `psram.deny.other-*`, `psram.deny.exec-data` |
+| Framebuffer | PMP: U has no entry | Display service only | `u.deny.fb-*`, `dma.policy` |
+| DMA buffers | U cannot program DMA | Span checks, pinned blocks (§6) | `dma.policy` |
+| SHM | One PMP entry per window | Revocation fence protocol (planned, #626) | revoke row (#626) |
+| Hole | MMU unmapped, PMP deny-all | `u_region_ok` refuses it | #620 (0 bad words outside the hole) |
+| Uncached alias | PMA 6, read-only for M | `u_region_ok` refuses it for U | `map.nc-store` |
 
-| Entries | Use |
+**DMA limit (rev v1.0):** DMA is not a hardware boundary. The docs say so. Span checks (§6) are the only protection against a bad engine programming. This is a known gap, not a decision (no owner decision on DMA).
+
+## 4. Allocator API (palloc, W1-a, in tree)
+
+Constants (`palloc.rs`):
+- `OWNERS` = 16 app owners.
+- `KERNEL` = 16, the kernel's owner id. It is never a process.
+- `KERNEL_BLOCKS` = 16, the kernel's own block slots. Apps cannot use them.
+- `OWNER_BLOCKS` = 4 per app. `APP_BLOCKS` = 64. `BLOCKS` = 80, which fits the 8-bit handle.
+- `PAGE` = 4 KB. `GUARD` = one page.
+
+Block types:
+- `Kind`: `Exec` (U gets R+X) or `Data` (U gets R+W). Never both.
+- `Purpose`: `AppText`, `AppData`, `AppStack`, `AppHeap`, `Shm`, `Framebuffer`, `DmaBuf`, `KernelData`, `KernelText`, `Bench`. A purpose must fit its kind (`Purpose::fits`).
+- `Life`: `Process`, `Service`, `Boot`.
+- `Block`: `off`, `len`, `kind`, `owner`, `req`, `purpose`, `life`. `len - req` is alignment waste.
+
+Calls:
+- `configure(exec, data)`: refuses arenas that overlap `KERNEL_PSRAM`, the hole, or each other.
+- `set_quota(owner, bytes)`: apps only. `KERNEL` has no quota.
+- `alloc(owner, kind, len, scrub)` and `alloc_with`: first fit, size-aligned, guarded.
+- `alloc_kernel(...)`: owner `KERNEL`, no quota, its own slots.
+- `reserve(kind, off, req, purpose, life, scrub)`: a fixed place. Used for the static region and bring-up.
+- `free_kernel(h, scrub)` and `kernel_block(h)`. Kernel blocks are never in a PMP view, so they free without the fence.
+- `alloc_at(...)`: a link place. It refuses a place that is held or within `GUARD` of a live block.
+- `grant`, `free`, `revoke`, `release_owner`, `blocks`: as before. `grant` and `view` refuse any kernel page (the kernel bitmap).
+- `stats()`: returns `Stats` with the eight domains, `largest_free`, `align_waste`, `guard_bytes`, and the peaks `peak_total`, `peak_kernel` and `peak_owner[]`.
+
+Planned diagnostics (W1-d, not yet done):
+- The console `mem` reply gets one psram line: detected, usable, reserved, kernel, apps, shm, hw, free, largest, align_waste, guard, peak.
+- `memproc` gets `peak=`.
+- Perf names `mem.psram_largest_free` and `mem.psram_align_waste` in `v3/perf/targets.toml`. No budget gates (§9).
+- MEMINFO `psram_free` is filled in (W3-a). No ABI change.
+
+## 5. Allocation rules
+
+- **Zeroing.** A block is zeroed when it is freed. A page is never granted dirty. Zeroing is lazy, through `CachedZero`. It writes back, invalidates both ICaches and fails closed (#621 193 PASS, #664 209 PASS).
+- **Reap fence.** A block is freed only after every hart that held it acknowledges dropping the view and reloading its PMP (#664). A grant that was never acknowledged keeps the block.
+- **Kernel blocks** use the kernel bitmap. `grant` and `view` refuse them, so no U view can carry a kernel page, even if a bug reaches `alloc`.
+- **Guards.** Live blocks are at least `GUARD` apart, whoever owns them. Per-owner guards are part of D1 (§8), not adopted.
+- **Link places.** Only `alloc_at` places a block there. First fit never does, and never puts a block within `GUARD` of a window.
+- **Aliases.** The only U address of a block is its cached alias (`u_region`). The uncached alias is never in a U region.
+
+## 6. DMA rules for PSRAM buffers
+
+- A PSRAM DMA buffer is a whole palloc block, or a 128 B-aligned slice whose length is a multiple of 128 B. Source: `gdma_ll.h:61` says PSRAM bursts are at most 128 B (IDF 6.1; no badge row yet). The FB uses `FB_ALIGN` = 128 B (`dma.rs`).
+- A block must not be freed while an engine still reads or writes it. No pin mechanism is adopted yet. The scan-out and the 2D-DMA work (#689, #632) decide it. Open.
+- SD transfers bounce through an internal-RAM DMA buffer and never write PSRAM directly. SDMMC direct-to-PSRAM flipped bits on v2 (#94, #121).
+- The framebuffer path writes back before scan-out (`fb_writeback`, #689 audit). The row-exact write-back is open (#689 L3).
+- The L2 mode switch to 128 B lines runs before `psram::up`. Its invalidate-all would discard a painted framebuffer (#689).
+
+## 7. Large apps (planned, not in tree)
+
+O2 and O3 set the design. Nothing here is built yet. The order is in §10.
+
+**Groups.** A group is 2^k consecutive places. Its first index is divisible by 2^k. The block is 2^k x 64 KiB. Text and data share the index and the length. The other places of the group are held, so `alloc_at` refuses them. Needs a header word and an ABI bump (a later issue).
+
+**Places.** Places 0-7 hold core and small apps. Places 8-15 hold groups: one group of 8, or two groups of 4 (O4).
+
+**Ceiling.** 512 KiB per code block and per data block (O3). Revisit only with a measured need.
+
+**Heaps.** Heap blocks come from first-fit data slots (0x800000 upward, 8 MiB NAPOT slots). A manifest grant asks for a bigger heap. The SD default is 1 MiB. A manifest can ask for more, up to a kernel cap, which the user sees at install (O5). **Open:** the value of the cap.
+
+**DOOM** is the first large app (#741 plan, from the v2 ELF): exec image 293,862 B, data 305,400 B, heap about 6.8 MB. It needs a 512 KiB text block, a 512 KiB data block and an 8 MiB heap block.
+
+**SHM (#626, W2-a).** The allocator gets a multi-viewer primitive: exposure per (slot, viewer, hart), and `unreachable()` requires every viewer's acknowledgement. #626 owns the SHM object, handles, syscalls and revoke, and uses PMP entries 4-7. Today `unreachable()` checks only the block owner (`palloc.rs:490`, #741 plan), so a second viewer would sit outside the fence.
+
+**Cold kernel code.** `.text.kcold.*` goes to KCOLD. The linker asserts that `.text.kcold` is empty today ("no kernel code moves yet"). `check_image` refuses a direct call from resident code into KCOLD (negative fixture). `pma::kcold_entry()` is R+X for M, no W (W1-b). Enabling it needs a row for M-mode execute and W^X (`kcold.mexec`, `kcold.mwx`, W2-c, after #628).
+
+## 8. Deferred, with reasons
+
+| Item | Why deferred |
 |---|---|
-| 0 | text (exec block, R+X) |
-| 1 | data (R+W); in prod today this block also holds the stack and heap |
-| 2-3 | reserved for a separate stack and heap block (`OWNER_BLOCKS` = 4) |
-| 4-7 | free: shared-memory windows and grants later (#662 scope) |
+| **D1. One pool, kind per block** (with per-owner guards) | It gives up "a page never changes kind" by layout. The fence, zeroing and tests would have to carry that rule. Capacity gain (about 12 to 25 x 1 MB) has no measured need yet. |
+| **D2. Framebuffers in the pool** | It moves `u.deny.fb-*` and the display path. Wait for double buffering and the GUI (#632). |
+| Chunked zeroing in the reaper | It needs measurement M-3: zeroing 1 MB and 16 MB under scan-out. |
+| A separate stack block | The software bound `STACK_RESERVE` is enough for now. |
+| Migrating cold code into KCOLD | It needs a multi-segment loader. |
+| Giving back the hole | It needs soak M-6. The hole is the chip's marginal band (§10 D3). |
+| DMA from app memory | #622 rule 2 forbids it until the GUI design asks for it. |
 
-Verified: a prod view carries exactly two regions today, text and data (`kernel/src/reaper.rs:78`). The U stub page (`procs.rs:175`) is in the check-only spinner stage. `OWNER_BLOCKS` = 4 fits entries 0-3. A larger limit needs a decision on shared-memory windows first.
+## 9. Decisions
 
-- **Exec vs data:** the PMP permission follows `Block::kind` (`u_region`). W^X is rejected in three places: `u_region_ok`, `pmp::plan` and the views (#664).
-- **Uncached aliases:** no U view covers 0x8800_0000 and above. `u_region_ok` refuses them. They are reads for M only.
+Owner decisions (latest wins; they supersede the builder's calls the issue body listed for O2 and O3):
 
-Static checks become ownership checks. They replace the fixed-span checks chosen on 2026-11-28 for reviewability:
+- **O1 (2026-12-07): hybrid map.** The design does not replace the fixed map. It keeps a deterministic, auditable physical map. Allocation is dynamic inside each region. Permanent kernel memory and hardware buffers sit at the start of PSRAM. Apps, IPC, filesystem caches and driver buffers are dynamic.
+- **O2 (2026-12-07): large apps use aligned multi-place groups** (§7). Both link windows start on 1 MiB boundaries. KCOLD is 256 KiB at 0x240000. KERNEL_PSRAM = (0, 0x280000).
+- **O3 (2026-12-07): ceiling 512 KiB per code and data block.** No TOR blocks, no per-owner guards. Revisit only with a measured need.
+- **O4 (2026-12-07): places 0-7 hold core and small apps; places 8-15 hold groups.**
+- **O5 (2026-12-07): heaps come through a manifest grant.** The SD default is 1 MiB. A manifest may ask for more, up to a kernel cap shown at install. **Open:** cap value.
+- **DMA: no decision.** The chip cannot isolate DMA masters (§3). The docs say so.
+- **The 4 MB KERNEL quota is dropped.** No budgets. The kernel uses no quota. Reporting uses `stats()`, not a limit.
 
-| Today (static) | Proposed (by ownership) | Test |
+Decisions still open for the owner:
+- Cap value for O5 heap grants.
+- Whether an exec class above 64 KiB is planned (groups answer it, O2).
+
+## 10. Order and waves
+
+Status at `33858bdc`:
+- Done in tree: the static-first map and link places (#748, including the KCOLD constant); the palloc kernel owner, purpose, life, `req`, kernel bitmap, `reserve` and `stats()` (W1-a, #742).
+- Open: W1-b `kcold_entry` planner; W1-d console psram line and `memproc peak=`; W2-a SHM fence (Opus); W2-b `.text.kcold` assert and call scan (after #740); W2-c `kcold.mexec` and `kcold.mwx` rows (after #628); W3-a MEMINFO `psram_free` (after #625); W3-b hostile rows for kernel blocks and SHM alias bypass (after #626).
+- Relocation: done in #748. The map is the one relink.
+
+Next steps after this doc:
+1. Groups (ABI bump, `link_slot(i, k)`, Book, build.sh `papp name place [k]`).
+2. Heap block and manifest grant (Pcb heap region, `sbrk`, `OWNER_BLOCKS` slot 3, manifest `heap_max`).
+3. DOOM port on top of 1 and 2.
+
+`docs/v3-memory-map.md` is updated after #740 lands.
+
+## 11. Measurements still needed
+
+These gate the deferred items. Each runs as a RAM-only `load-ram` at 360/120 MHz.
+
+| # | What | Gates |
 |---|---|---|
-| `u_region_ok` refuses `KERNEL_PSRAM` by range | `grant` refuses owner `KERNEL`. `u_region_ok` keeps the alias, hole and W^X checks. | Host proptest: no `grant` or `view` ever covers a `KERNEL` block, in any operation sequence. |
-| `configure` refuses arenas over `KERNEL_PSRAM`; const asserts place `DISPLAY_FB` | Gone. Kernel blocks are ordinary blocks with an owner no view can carry. | The above, plus the existing fence proptests |
-| `DmaMap` checks the PSRAM fixed span (`fb`, `grantable`) | `DmaMap::psram_buf(handle)` takes a live, **pinned** `KERNEL` block. L2MEM keeps its span checks. | Host: `psram_buf` refuses an app block, a stale handle and an unpinned block. Check rows `u.deny.fb-*` move to the runtime FB address. |
-| Check rows prove U cannot read the FB at a fixed address | The same rows, at the address the display service reports | Check image (#689 N2 stays as it is) |
+| M-3 | Zero 1 MB and 16 MB: CPU cached (64 and 128 B lines) and AXI-GDMA fill, idle and under scan-out. Record the longest core-0 gap. | Chunk size for zeroing |
+| M-6 | Hole soak, 1 h, cached and DMA writes over 0x500000-0x700000 with scan-out on. 0 bad words required. | Giving the hole back (D3) |
+| M-7 | Shared L1 DCache. Core 1 leaves a dirty 4 KB cached buffer. Core 0 writes back and reads through the uncached alias. | Core-0-only cache maintenance (the reaper). **Open:** the reap fence and `mailbox.coherence` are cited as met, but M-7 is not yet recorded. |
 
-What is lost: a reader can no longer see "the FB is never U-reachable" from a const assert. That property now rests on the grant check and the proptests. This is owner decision **D2**.
-
-## 6. DMA suitability and coherency
-
-**Which PSRAM paths are safe for writes** (V, #620 workaround and #648):
-- Cached CPU writes (64 B line write-back bursts): 0 bad words over the whole chip, hole included.
-- DMA writes (AXI-GDMA M2M): the same, 0 bad words.
-- Uncached single-word stores: they flip bit 8 at 0x400 mod 0x800. They are impossible in v3, because PMA 6 makes the alias read-only.
-- SDMMC DMA directly into PSRAM: flipped bits on v2 (#94, #121). It enters through the CPU's aggregate AXI port, `hal/esp32p4/include/hal/axi_icm_ll.h:20`. **Rule:** SD transfers bounce through an internal-RAM DMA buffer and never target PSRAM directly. The bounce cured it on v2 (wave bench 2026-11-25).
-
-**Which engines may touch PSRAM:**
-- DW-GDMA (scan-out, read).
-- AXI-GDMA (`GDMA_LL_AXI_PSRAM_CAPABLE`, `gdma_ll.h:55-56`).
-- 2D-DMA/PPA (`SOC_DMA2D_SUPPORTED`, `SOC_PPA_SUPPORTED`, `soc_caps.h:35,116`).
-
-Each one goes through a pinned kernel block. Bursts are at most 128 B.
-
-**Cache topology** (source read, physical layout **M-7**):
-- The ROM cache map has a bit per core for the ICache (`CACHE_MAP_L1_ICACHE_0/1`), but **one** for the L1 DCache (`CACHE_MAP_L1_DCACHE`), plus L2 (`rom/cache.h:228-231`). That points to one L1 DCache shared by both cores. #648's result fits this: core 0's internal-RAM read fell from 634 to 106 MB/s while core 1 streamed.
-- Consequence, if M-7 confirms it: a write-back issued by core 0 (L1D | L2) covers lines dirtied by core 1. Core-0-only cache maintenance (the reaper's zeroing, any DMA of a buffer core 1 wrote) depends on this.
-- ICaches are per core, so code changes drop both (`sync_icache`).
-
-**Ownership rule for a DMA buffer.** At any moment a buffer belongs either to the CPU or to the device:
-1. **CPU → device**, before a DMA read: a fence, then a write-back of the range (L1D | L2, IDF's double sync, `map::cache_writeback`). Nothing in the range may stay dirty during the transfer.
-2. **Before a DMA write:** write back and invalidate the range, so no dirty line can be evicted over the DMA's data later. During the transfer the CPU does not touch the range.
-3. **Device → CPU**, after a DMA write: invalidate the range before the CPU reads.
-4. **Ranges are whole 128 B lines (§4),** so these operations never touch a neighbour's line.
-
-The framebuffer path already does rule 1, as `fb_writeback` (#689 audit). The open item there is L3, the guard that writes back exactly the rows a draw dirtied. Rules 2 and 3 apply to the first engine that writes PSRAM (2D-DMA/PPA).
-
-**Invariant kept:** the L2 mode switch (128 B lines) runs **before** `psram::up`. Its invalidate-all would discard a painted framebuffer (#689 audit).
-
-## 7. The #620 hole
-
-**What it prevents beyond PMA entry 6:**
-- The defect's known trigger, uncached single-word stores, is already impossible (PMA 6, row `map.nc-store`).
-- Cached and DMA writes inside the hole were clean in #620 (b) and (c) and in #648 C1/C4, but each run lasted only seconds.
-
-**Why keep it anyway:**
-- The band 0x54-0x64 is where the die is marginal. At PSRAM 200 MHz, 16 of the 17 **cached** flips landed there, with the same fingerprint (#648 C3). On v2, the cached flips at 200 MHz sat at 0x55_8C01 (#86).
-- The margin at 120 MHz is unmeasured.
-- Keeping it costs 512 KB, 1.6 % of the chip, and no large-block capacity (§3.3).
-- Giving it back would need a soak, M-6.
-
-**Recommendation:** keep it (D3). It is the one fixed carve justified by hardware.
-
-## 8. Reclamation
-
-The flow is unchanged and works:
-1. `end_proc` runs in a trap on core 1.
-2. The core-0 reaper drains the ended owners.
-3. `release_owner` revokes their blocks.
-4. Blocks are freed only after every hart has acknowledged a verified PMP reload (#664).
-5. They are zeroed through the cached alias and written back. Exec blocks also get the ICache drop on both cores.
-6. A failed zeroing keeps the pages dirty, and they are zeroed again before any grant.
-
-Additions:
-- **DMA pin:** `Palloc::pin(handle)` and `unpin(handle)`, a count per block. `free` and `release_owner` treat a pinned block like a block still in a view: they return `InView` and keep it revoked. Only core-0 driver code pins.
-  - The scan-out stays pinned for as long as the channel runs. RELOAD mode never stops by itself (#689 L1), so `video::stop` unpins only after it has confirmed the channel cleared.
-  - Host proptest: a pinned block is never zeroed or reallocated.
-- **Chunked zeroing:** the reaper zeroes in 64 KB steps and lets the rest of core 0's work run between steps.
-  - Estimate (A, write rate 76 MB/s at 64 B lines, 107 at 128 B): 1 MB takes 9.8-13.8 ms, and 16 MB takes 157-221 ms. That is too long to hold core 0 in one go.
-  - M-3 measures it under scan-out, and also an AXI-GDMA fill from a zeroed internal buffer as the alternative.
-- **Fragmentation:**
-  - The block count is bounded: 72 slots, at most 4 per app.
-  - Kernel page runs are taken first fit from the bottom at boot, before any app (§3.1, §3.3); apps fill above them.
-  - Link places are fixed, so restarting an app never moves its images.
-  - Per-owner guards remove the halving (§3.3).
-  - Today's counters are enough to watch it: `mem.psram_used`, plus a new `mem.psram_largest_free` (the largest free NAPOT block), reported in prod.
-- **Zero at boot:** none (lazy). load-ram leaves old contents, and the `clean` bit covers that.
-
-## 9. Framebuffer
-
-Facts (V unless marked):
-- 720 × 720 RGB565 = 1 036 800 B.
-- Panel 62.45 Hz (`dsi/video.rs:33`), so scan-out reads **64.7 MB/s** from PSRAM continuously (#689 audit). DW-GDMA ch0 runs RELOAD mode with 128 B bursts and never writes memory.
-
-PSRAM rates at 360/120 (#648 C1 and C4, **never measured under scan-out**):
-
-| | 64 B L2 line | 128 B L2 line |
-|---|---|---|
-| Sequential read | 111 MB/s | 181 MB/s |
-| Write | 76 MB/s | 107 MB/s |
-| Copy | 47 MB/s | 70 MB/s |
-| PSRAM → PSRAM DMA (32 B bursts) | 78 MB/s | 78 MB/s |
-
-**What fits** (A, unloaded numbers, so these are estimates):
-- One full-frame CPU fill is 1 036 800 B. At 107 MB/s that is 9.7 ms, against a 16.7 ms frame at 60 FPS, and before scan-out takes its share.
-- A full redraw that also *reads* sources (a copy at 70 MB/s) takes about 15 ms per frame. That leaves no margin at 60 FPS, and is about half the budget at 30 FPS.
-- Expectations, to be measured, not targets:
-  - **30 FPS** with full redraws is plausible.
-  - **60 FPS** needs partial rendering (dirty rectangles), PPA/2D-DMA fills and blits, or both.
-- M-2 and M-5 record the real numbers under scan-out.
-
-**Requirements:**
-1. Framebuffers are **kernel page runs of 254 pages**, allocated by the display service at its start, before any app, so first fit puts them at 0x201000 and up (§3.1, §3.3). The count N is the display service's parameter, not a map constant:
-   - **N = 1** for First Light and stage 6.
-   - **N = 2** (2 MB) when the first renderer lands. Double buffering gives tear-free flips without racing the beam.
-   - With the fixed carve gone, the room is there (§3.3; this closes #689 N1).
-2. **The memory design does not depend on how a flip is made.** Two mechanisms are possible:
-   - (a) rewrite the source address (SAR) while RELOAD mode runs: unverified, M-4;
-   - (b) list mode with a per-frame ISR re-arm. IDF does this: `esp_lcd/dsi/esp_lcd_panel_dpi.c:83-99` re-arms the link list in `mipi_dsi_dma_trans_done_cb`. #628 is the fallback.
-   - Either way the buffers are the same N pinned blocks.
-3. Only the display service writes a framebuffer, through the cached alias, with a row-exact write-back before the frame is shown (#689 L3).
-4. **Single buffer (N = 1):** a draw goes to rows the beam has already passed, or tearing is accepted. The channel's `cmpltd_blk_tfr_size` gives the beam position (`dsi/video.rs:7-8`).
-5. **Double buffer (N = 2):** the renderer draws into the back buffer. The dirty rectangles of the previous frame are copied front → back with 2D-DMA, or redrawn. The copy cost is M-5.
-6. **Scan-out has priority over everything else:** **0 underruns** under any load (#689 First Light target). M-2 checks it against the worst-case mix.
-
-**Metrics** (existing grammar, `v3/perf/targets.toml`):
-- `gfx.fps`, with 30 interim and 60 target.
-- `gfx.video_fps`.
-- From #689 item 4: underruns and PSRAM bandwidth under load.
-- New, from this doc: `mem.psram_largest_free`, and `psram.zero_mb_s` (M-3).
-- perf-689 owns the gfx metrics. This doc cites them and does not define them.
-
-## 10. Owner decisions (fundamental trade-offs)
-
-| # | Decision | Recommendation | Trade-off |
-|---|---|---|---|
-| **D1** | Change two #621 allocator rules: **one pool with a kind per block** instead of fixed EXEC/DATA arenas, and **app guards only between one U owner's blocks** (kernel blocks keep theirs) | **Yes.** With two framebuffers placed, capacity across different owners goes from 12 to 25 × 1 MB and from 6 to 12 × 2 MB, and the 2 MB unused exec tail returns. One owner's own blocks keep today's guard. | "A page never changes kind" is no longer true by layout. It holds through the fence, zeroing and an ICache drop on every exec grant, tested by proptests and a check row (§3.1). |
-| **D2** | **Kernel PSRAM becomes dynamic:** `KERNEL_PSRAM` and `DISPLAY_FB` disappear. Kernel blocks are page runs from the same pool, guarded, and never grantable. `u_region_ok` and `DmaMap` check ownership instead of fixed spans. | **Yes.** It removes the last software carve, and gives the framebuffer count room to grow. | Reviewability: "the FB is never U-reachable" moves from a const assert to a grant check and proptests (§5). |
-| **D3** | **Keep the #620 hole** excluded | **Keep.** 512 KB, no large-block capacity lost, and the chip's known marginal band. | Releasing it would need M-6, a soak, for a 1.6 % gain. |
-
-Not an owner decision now: DMA from app memory (#622 rule 2) stays forbidden until the GUI design asks for it (§2).
-
-## 11. Measurements needed
-
-All are RAM-only `load-ram`, at 360/120, run by main after the #616 bench work.
-
-| # | What | Exactly | Records | Decides |
-|---|---|---|---|---|
-| **M-1** | L2 128 B lines under load | #689 item 3, as specified there: scan-out + app load + the #648 integrity suite + a full-frame CRC | integrity (0 bad), MB/s at 64 B vs 128 B | Whether the 128 B numbers in §9 hold. Alignment needs no change either way (§4). |
-| **M-2** | Scan-out headroom | 60 s each with scan-out running: (a) core 1 streaming cached PSRAM writes, (b) core 0 zeroing 16 MB in 64 KB chunks, (c) AXI-GDMA PSRAM→PSRAM at burst 128 B, (d) a+b+c together. Read the bridge underrun latch and the frame counter. | `gfx.underruns` (target 0), the frame rate, each agent's MB/s | Whether scan-out needs QoS or a throttle on other PSRAM masters. A baseline is recorded. |
-| **M-3** | Zeroing cost | Zero 1 MB and 16 MB: (a) CPU cached at 64 and 128 B lines, idle and under scan-out; (b) AXI-GDMA fill from a 4 KB zeroed internal buffer, burst 128. Also the longest gap in core 0's service loop during (a). | `psram.zero_mb_s`, ms per MB, core-0 gap in µs | The reaper's chunk size, and CPU vs DMA zeroing |
-| **M-4** | Flip in RELOAD mode | Two kernel FBs filled with different solid colours. At a frame boundary (`cmpltd_blk_tfr_size` wraps), write CH0_SAR to FB1 while the channel runs; flip 600 times. | SAR read-back after the wrap, bridge underruns, the frame count staying at 62.45 Hz, plus a visual check by main (the panel colour changes) | Mechanism (a) vs list mode (b, #628) |
-| **M-5** | Copy and compose rates | 1 MB PSRAM→PSRAM by 2D-DMA, by AXI-GDMA (burst 128) and by CPU memcpy, idle and under scan-out. A 2D-DMA fill of 1 MB. | MB/s, CPU-free fraction, underruns | The double-buffer sync cost and the 60 FPS strategy. Coordinate with perf-689 (#689 item 4); run it once, under their metric names. |
-| **M-7** | Shared L1 DCache | Core 1 writes a pattern to a 4 KB cached PSRAM buffer and leaves it dirty, with no sync. Core 0 then writes back the range (L1D, L2), and reads it through the uncached alias. Control: the same with core 0 doing nothing, where the uncached read must still show the old data. | Words that match after core 0's write-back | Whether core-0-only maintenance is sound (§6). If not, core 1 writes back its own dirty lines before it reports an end or a DMA submit. |
-| **M-6** (only if the owner wants the hole back) | Hole soak | 1 h, at 128 B lines with scan-out running: cached and DMA writes over 0x500000-0x700000, address-in-address and random, plus an uncached read-back verify. Count flips in the 0x400 mod 0x800 class. | Bad words (0 required), temperature | D3 |
-
-The density check at boot is still open from #662 2026-11-28: MR2 vs `PSRAM_BYTES` must agree before the pool is configured. It is implementation work, not a measurement.
+Display measurements (scan-out headroom, flip mode, copy rates) belong to #689 and #632. They are not repeated here.
 
 ## 12. Baselines
 
-Today's values, to ratchet against. Use the `v3/perf` names where one exists.
+| Metric | Value | Source |
+|---|---|---|
+| PSRAM seq read / write / copy at 64 B line | 111 / 76 / 47 MB/s | #648 C1 |
+| The same at 128 B line | 181 / 107 / 70 MB/s | #648 C4 |
+| Scan-out read load | 64.7 MB/s at 62.45 Hz | #689 audit |
+| Scan-out underruns | 0 | #689 target |
+| Hole bad words outside the hole | 0 of 8,257,536 | #620 |
+| Cached flips at 200 MHz inside the hole | 16 of 17 | #648 C3 |
+| `mem.psram_largest_free`, `mem.psram_align_waste` | new, not yet reported | W1-d |
 
-| Metric | Current value | Source | Pending |
-|---|---|---|---|
-| PSRAM seq read / write / copy (CPU, 64 B line) | 111 / 76 / 47 MB/s | #648 C1 | M-1 (under load) |
-| The same at 128 B line | 181 / 107 / 70 MB/s | #648 C4 | M-1 |
-| PSRAM → PSRAM DMA (burst 32 B) | 78 MB/s | #648 C1 | M-5 (burst 128, 2D-DMA) |
-| PSRAM dependent-load latency | 517 ns (64 B line), 561 ns (128 B) | #648 C1, C4 | none |
-| Scan-out read load | 64.7 MB/s at 62.45 Hz | #689 audit | M-2 |
-| Scan-out underruns | 0 (First Light) | #689 target, #684 | M-2 under load |
-| Large-block capacity (`mem.psram_largest_free`, new) | 12 × 1 MB (today's rules) | §3.3 (A) | after D1: 25 × 1 MB |
-| Zeroing rate (`psram.zero_mb_s`, new) | not measured; estimate 76-107 MB/s | §8 (A) | M-3 |
-| Flip latency | not measured | none | M-4 |
-| PSRAM in use / clock | `mem.psram_used`, `mem.psram_clock` (120 MHz) | `v3/perf/targets.toml` | none |
+## 13. Why the hole stays
 
-## 13. What changes (implementation lanes, after review)
-
-1. **palloc:**
-   - one arena;
-   - per-owner guard for apps, an all-round guard for `KERNEL` blocks;
-   - page-run (non-NAPOT) blocks for `KERNEL`;
-   - an ICache drop on Exec grants;
-   - `pin` and `unpin`;
-   - 72 slots;
-   - proptests per §3.1, §5 and §8.
-2. **Kernel `psram.rs` and `dma.rs`:** `KERNEL` grants refused; `DmaMap::psram_buf(handle)`; the display service allocates its FB through palloc. `ScanoutBuf` is built from the pinned block. `DisplayFb` stays as the once-per-boot claim.
-3. **Platform `mem.rs`:** `PSRAM_DISPLAY_FB` and `DISPLAY_FB_CACHED` go. The FB address becomes runtime state. The `bringup_map.rs` asserts for it are dropped.
-4. **`docs/v3-memory-map.md`:** the PSRAM rows 56-62 (kernel PSRAM, guard page, framebuffer, free kernel PSRAM, data arena) become one pool row, the link-window rows and the hole row. The DMA paragraph (line 36) points at §6. That edit lands with the code, not with this proposal.
-5. **Reaper:** chunked zeroing, with its chunk size taken from M-3.
+The band 0x54-0x64 is where the die is marginal. At 200 MHz, 16 of 17 cached flips fell there (#648 C3). The margin at 120 MHz is not measured. Keeping the hole costs 512 KB, 1.6 % of the chip, and no link-window capacity (the link windows sit outside it). Giving it back needs M-6. The owner has not asked for it.
