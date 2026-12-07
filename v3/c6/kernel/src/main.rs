@@ -19,6 +19,7 @@ mod tick;
 
 use boot_core::c6::{self, BootInfo, Ident};
 use boot_core::console::Console;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use hw::Uart;
 
 /// The C6 firmware id: the commit this kernel is built from (check.sh exports LICHEN_C6_BUILD).
@@ -79,6 +80,41 @@ const LOAD_WORDS: usize = 256;
 static mut IDLE_STACK: [u32; IDLE_WORDS] = [0; IDLE_WORDS];
 static mut HB_STACK: [u32; HB_WORDS] = [0; HB_WORDS];
 static mut LOAD_STACK: [u32; LOAD_WORDS] = [0; LOAD_WORDS];
+static mut PING_STACK: [u32; LOAD_WORDS] = [0; LOAD_WORDS];
+static mut PONG_STACK: [u32; LOAD_WORDS] = [0; LOAD_WORDS];
+
+/// The wait-queue self-test (the primitive esp-radio's semaphores, queues and timers sit on): ping notifies pong's
+/// queue every 100 ms and waits on its own with a 50 ms deadline; pong waits without one and answers. `IPC_SENT`,
+/// `IPC_DONE` and `IPC_MISSED` go into the heartbeat line: done == sent and missed == 0 is the pass.
+const Q_PING: u16 = 1;
+const Q_PONG: u16 = 2;
+static IPC_SENT: AtomicU32 = AtomicU32::new(0);
+static IPC_DONE: AtomicU32 = AtomicU32::new(0);
+static IPC_MISSED: AtomicU32 = AtomicU32::new(0);
+static IPC_ANSWERED: AtomicU32 = AtomicU32::new(0);
+
+fn ping() -> ! {
+    loop {
+        threads::sleep_ms(100);
+        let n = IPC_SENT.fetch_add(1, Relaxed) + 1;
+        threads::notify(Q_PONG);
+        threads::wait(Q_PING, 50);
+        // the deadline or a stray wake: count it only if pong has not answered this round
+        if IPC_ANSWERED.load(Relaxed) == n {
+            IPC_DONE.fetch_add(1, Relaxed);
+        } else {
+            IPC_MISSED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn pong() -> ! {
+    loop {
+        threads::wait(Q_PONG, 0);
+        IPC_ANSWERED.store(IPC_SENT.load(Relaxed), Relaxed);
+        threads::notify(Q_PING);
+    }
+}
 
 /// # Safety
 /// `p` is a static stack handed out once.
@@ -94,6 +130,8 @@ fn sched_start(con: &mut Uart) -> ! {
         threads::spawn(stack(&raw mut IDLE_STACK), idle, None).is_some()
             && threads::spawn(stack(&raw mut LOAD_STACK), load, Some(1)).is_some()
             && threads::spawn(stack(&raw mut HB_STACK), heartbeat, Some(3)).is_some()
+            && threads::spawn(stack(&raw mut PING_STACK), ping, Some(2)).is_some()
+            && threads::spawn(stack(&raw mut PONG_STACK), pong, Some(2)).is_some()
     };
     let t = tick::init();
     con.puts("c6 sched: tick ");
@@ -113,7 +151,7 @@ fn sched_start(con: &mut Uart) -> ! {
         con.line("c6 sched: FAIL, staying single-threaded (no preemption, no MWDT0)");
         poll_loop(con)
     }
-    con.puts("c6 sched: threads idle/0 load/1 hb/3, slice ");
+    con.puts("c6 sched: threads idle/0 load/1 ping/2 pong/2 hb/3, slice ");
     con.dec(lichen_c6_sched::SLICE_TICKS);
     con.puts(" ms, mwdt0 ");
     con.dec(lichen_c6_sched::wdt::MWDT0_TIMEOUT_MS);
@@ -165,7 +203,8 @@ fn load() -> ! {
     }
 }
 
-/// Once at start (`c6 sched: running`), then every 10 s: `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=.. stray=.. stack_free=idle,load,hb`.
+/// Once at start (`c6 sched: running`), then every 10 s: `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=..
+/// stray=.. ipc=done/sent ipc_miss=.. stack_free=idle,load,hb,ping,pong`.
 fn heartbeat() -> ! {
     // within milliseconds of start: the vector, the first switch, a sleep and its wake all worked
     threads::sleep_ms(5);
@@ -199,8 +238,14 @@ fn heartbeat() -> ! {
             con.dec(watch.missed);
             con.puts(" stray=");
             con.dec(stray);
+            con.puts(" ipc=");
+            con.dec(IPC_DONE.load(Relaxed));
+            con.put(b'/');
+            con.dec(IPC_SENT.load(Relaxed));
+            con.puts(" ipc_miss=");
+            con.dec(IPC_MISSED.load(Relaxed));
             con.puts(" stack_free=");
-            for (i, u) in unused.iter().take(3).enumerate() {
+            for (i, u) in unused.iter().take(5).enumerate() {
                 if i > 0 {
                     con.put(b',');
                 }

@@ -22,6 +22,9 @@ const ECALL_M: u32 = 11;
 const SYS_YIELD: u32 = 0;
 const SYS_SLEEP: u32 = 1;
 const SYS_EXIT: u32 = 2;
+/// Wait on queue a0 for at most a1 ms (0: no deadline); notify queue a0 (the esp-radio wait-queue primitives).
+const SYS_WAIT: u32 = 3;
+const SYS_NOTIFY: u32 = 4;
 /// The RWDT once the tick feeds it: well under MWDT0's idle window plus timeout, so a dead tick resets through it.
 const RWDT_TICK_MS: u32 = 1_000;
 
@@ -180,16 +183,25 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
         k.sched.tick(k.ticks);
         true
     } else if cause == ECALL_M {
-        // SAFETY: the frame's words (start.S layout): mepc, a0 (x10), a7 (x17).
-        let (num, arg) = unsafe {
+        // SAFETY: the frame's words (start.S layout): mepc, a0 (x10), a1 (x11), a7 (x17).
+        let (num, arg, arg1) = unsafe {
             f.write(f.read() + 4); // resume after the ecall
-            (f.add(17).read(), f.add(10).read())
+            (f.add(17).read(), f.add(10).read(), f.add(11).read())
         };
         match num {
             SYS_YIELD => k.sched.yield_now(),
             SYS_SLEEP => k.sched.sleep_until(k.ticks, k.ticks + arg as u64),
             SYS_EXIT => {
                 let _ = k.sched.exit(k.sched.current());
+            }
+            SYS_WAIT => {
+                // a deadline in ms is a wait in us, never early (deadline_after_us)
+                let until =
+                    (arg1 != 0).then(|| lichen_c6_sched::deadline_after_us(k.ticks, arg1 as u64 * 1000, tick::HZ));
+                k.sched.wait(k.ticks, arg as u16, until);
+            }
+            SYS_NOTIFY => {
+                let _ = k.sched.notify(arg as u16);
             }
             _ => {}
         }
@@ -229,9 +241,24 @@ fn fault(cause: u32, thread: Tid) -> ! {
 }
 
 fn ecall(num: u32, arg: u32) {
-    // SAFETY: an M-mode ecall into k_trap, which returns to the next instruction; a0 and a7 are the arguments and
+    ecall2(num, arg, 0);
+}
+
+fn ecall2(num: u32, arg: u32, arg1: u32) {
+    // SAFETY: an M-mode ecall into k_trap, which returns to the next instruction; a0, a1 and a7 are the arguments and
     // the thread's registers are saved and restored around it.
-    unsafe { core::arch::asm!("ecall", in("x17") num, in("x10") arg, options(nostack)) };
+    unsafe { core::arch::asm!("ecall", in("x17") num, in("x10") arg, in("x11") arg1, options(nostack)) };
+}
+
+/// Wait on `queue` until a `notify` or `timeout_ms` (0: none). The caller re-checks its condition afterwards: a wake
+/// says only that something may have changed.
+pub fn wait(queue: u16, timeout_ms: u32) {
+    ecall2(SYS_WAIT, queue as u32, timeout_ms);
+}
+
+/// Wake the highest-priority waiter on `queue` (none: nothing happens).
+pub fn notify(queue: u16) {
+    ecall(SYS_NOTIFY, queue as u32);
 }
 
 pub fn yield_now() {

@@ -61,9 +61,12 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
   XTAL / 20000), armed at the first tick: fed by the tick only while the idle thread ran within the last 2 s, so a
   thread that starves idle resets the chip about 7 s after idle last ran (reason 7). A dead tick resets through the
   RWDT instead. A stray interrupt line is masked and counted (`stray=`).
-- Threads today: idle (0), load (1, 30 ms busy / 70 ms asleep), heartbeat (3): every 10 s
-  `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=.. stray=.. stack_free=<idle>,<load>,<hb>` (bytes never
-  touched).
+- Wait queues (what esp-radio's semaphores, queues and timers sit on): `wait(queue, timeout_ms)` and `notify(queue)`
+  by `ecall`; notify wakes the highest-priority waiter (the longest waiting among equals) and preempts if it outranks
+  the running thread; deadlines never wake early. `set_priority` re-evaluates preemption.
+- Threads today: idle (0), load (1, 30 ms busy / 70 ms asleep), ping and pong (2, a wait-queue round trip every
+  100 ms), heartbeat (3): every 10 s `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=.. stray=.. ipc=<done>/<sent>
+  ipc_miss=.. stack_free=<idle>,<load>,<hb>,<ping>,<pong>` (bytes never touched). Pass: done = sent, ipc_miss = 0.
 - At start the heartbeat sleeps 5 ms and prints `c6 sched: running, first wake at tick N`: the vector, the first
   switch, a sleep and its wake work.
 - Bench build `--features starve` (`target/kernel-c6-starve.bin`): load never sleeps, idle never runs after start;
@@ -83,6 +86,7 @@ The diag line appears only on DIO. `boot_ms` is the time from chip reset to the 
 
 ## Still to come under #735
 
-esp-radio's `SchedulerImplementation` on top of the threads (runtime task creation with stacks from a pool, semaphores,
-queues, timers), the crash record in LP SRAM, the diag channel, the memory-map doc (cache options for rev v0.2, IRAM per path), the §4
+esp-radio's `SchedulerImplementation` on top of the threads (runtime task creation with stacks from a pool, the heap,
+the wait-queue implementation; blocked on the licence decision: esp-sync pulls `riscv` 0.15 and `riscv-pac`, ISC), the
+crash record in LP SRAM, the diag channel, the memory-map doc (cache options for rev v0.2, IRAM per path), the §4
 power note, XIP for the radio blobs, and the esp-radio passive scan spike.
