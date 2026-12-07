@@ -11,6 +11,8 @@
 //!   not verify is written again in the same command (`c6retry`, at most `WRITE_TRIES` tries in all, the retries at
 //!   115200); after the last it is never released (it stays in its ROM loader; `c6 status` says `c6=dirty`) until a
 //!   write verifies or the P4 resets (`c6` module doc).
+//! - `c6 log <s>` copies the C6's UART for `s` seconds (at most `c6bench::LOG_MAX_S`) without touching the C6, then
+//!   ends with `c6log end` and `ok`: a boot that takes longer than `LOG_MS` (a crash loop, #735) stays visible.
 use super::jobs::{Kind, RomJob, Step};
 use super::link::{Link, BASE_BAUD};
 use super::sdio;
@@ -60,6 +62,8 @@ struct Check {
 enum Final {
     Rom(Kind, Result<(), &'static str>),
     Sdio(Result<(), &'static str>),
+    /// `c6 log`: the window ended.
+    Log,
 }
 
 struct LogCopy {
@@ -197,6 +201,17 @@ impl Bench {
                 self.st.c6 = C6State::Running;
                 self.work = Work::Sdio(now_us() + sdio::BOOT_WAIT_US);
             }),
+            C6Cmd::Log(s) => {
+                // UART1 as a job leaves it (115200, FIFOs emptied); the C6 is not touched
+                if Link::uart(BASE_BAUD) {
+                    self.log.start_ms(u64::from(s) * 1000);
+                    self.fin = Some(Final::Log);
+                    kprintln!("c6log window_s={s}");
+                    Ok(())
+                } else {
+                    Err("uart")
+                }
+            }
             C6Cmd::Status => {
                 self.status();
                 Ok(())
@@ -334,6 +349,10 @@ impl Bench {
     fn report(&mut self, f: Final) {
         let (kind, r) = match f {
             Final::Sdio(r) => return r.map_or_else(reply_err, |_| kprintln!("ok")),
+            Final::Log => {
+                kprintln!("c6log end dropped={}", self.log.dropped);
+                return kprintln!("ok");
+            }
             Final::Rom(k, r) => (k, r),
         };
         // held: the C6 sits in its ROM loader (a dirty flash, or a job whose start failed after the reset into ROM)
@@ -436,7 +455,11 @@ impl core::fmt::Display for Hex<'_> {
 
 impl LogCopy {
     fn start(&mut self) {
-        (self.until, self.n) = (Some(now_us() + LOG_MS * 1000), 0);
+        self.start_ms(LOG_MS);
+    }
+
+    fn start_ms(&mut self, ms: u64) {
+        (self.until, self.n) = (Some(now_us() + ms * 1000), 0);
     }
 
     /// Copy the C6's UART output into `c6log` lines until the window ends (printable ASCII only, others as `.`).

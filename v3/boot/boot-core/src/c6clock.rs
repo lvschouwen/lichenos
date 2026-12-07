@@ -135,6 +135,38 @@ pub const fn with_dbias(reg: u32, dbias: u32) -> u32 {
     (reg & !(0x1F << 27)) | ((dbias & 0x1F) << 27)
 }
 
+// ---- the analog I2C master's clock gate in the PMU's active state (bench 2026-12-07: without this the BBPLL
+// calibration timed out, "clock: FAIL bbpll calibration timeout") ----
+// IDF esp32c6 rtc_clk_init.c `rtc_clk_modem_clock_domain_active_state_icg_map_preinit` ("the system clock source (PLL)
+// in the system boot up process needs to use the i2c master peripheral"), and esp-hal 1.2.3 rtc_cntl/rtc/esp32c6.rs
+// `modem_clk_domain_active_state_icg_map_preinit`: the PMU's active state gets modem ICG code 2, and the MODEM_APB,
+// I2C_MST and LP_APB clock domains are ungated in that code; then the PMU applies it at once.
+/// PMU_HP_ICG_MODEM_CODE_ACTIVE (esp-hal ICG_MODEM_CODE_ACTIVE).
+pub const ICG_MODEM_CODE_ACTIVE: u32 = 2;
+
+/// PMU_HP_ACTIVE_ICG_MODEM_REG with HP_ACTIVE_DIG_ICG_MODEM_CODE [31:30] = the active code.
+pub const fn icg_modem_code(reg: u32) -> u32 {
+    (reg & !(3 << 30)) | (ICG_MODEM_CODE_ACTIVE << 30)
+}
+
+/// MODEM_LPCON_CLK_CONF_POWER_ST_REG with CLK_I2C_MST_ST_MAP [27:24] and CLK_LP_APB_ST_MAP [31:28] = only the active
+/// code's bit (no gating in that state).
+pub const fn lpcon_power_st(reg: u32) -> u32 {
+    let map = 1 << ICG_MODEM_CODE_ACTIVE;
+    (reg & !(0xFF << 24)) | (map << 24) | (map << 28)
+}
+
+/// MODEM_SYSCON_CLK_CONF_POWER_ST_REG with CLK_MODEM_APB_ST_MAP [31:28] = only the active code's bit.
+pub const fn syscon_power_st(reg: u32) -> u32 {
+    (reg & !(0xF << 28)) | ((1 << ICG_MODEM_CODE_ACTIVE) << 28)
+}
+
+/// Does a regi2c register read back with `w`'s field as written? (The stage checks every BBPLL write: a write the
+/// analog master never performed fails here, named, instead of as a calibration timeout.)
+pub const fn regi2c_field_ok(w: RegI2cWrite, read: u8) -> bool {
+    regi2c_merge(read, w) == read
+}
+
 // ---- BBPLL (only when the ROM left the CPU on XTAL; IDF rtc_clk.c rtc_clk_bbpll_configure) ----
 /// regi2c block id of the BBPLL (soc/esp32c6/include/soc/regi2c_bbpll.h I2C_BBPLL).
 pub const REGI2C_BBPLL: u8 = 0x66;
@@ -239,6 +271,27 @@ mod tests {
         assert_eq!(regulator_dbias(0, v3), (25, 26), "not burnt: defaults");
         assert_eq!(with_dbias(0xFFFF_FFFF, 25), 0xCFFF_FFFF);
         assert_eq!(with_dbias(0, 31) >> 27, 31);
+    }
+
+    #[test]
+    fn the_icg_preinit_words_ungate_the_i2c_master_in_the_active_state() {
+        assert_eq!(icg_modem_code(0) >> 30, 2);
+        assert_eq!(icg_modem_code(0xFFFF_FFFF), 0xBFFF_FFFF, "only bits 31:30 change");
+        let l = lpcon_power_st(0x00AB_CDEF);
+        assert_eq!((l >> 24) & 0xF, 0b0100, "I2C_MST map: code 2 only");
+        assert_eq!(l >> 28, 0b0100, "LP_APB map: code 2 only");
+        assert_eq!(l & 0x00FF_FFFF, 0x00AB_CDEF);
+        assert_eq!(syscon_power_st(0xFFFF_FFFF), 0x4FFF_FFFF);
+    }
+
+    #[test]
+    fn regi2c_readback_checks_only_the_field() {
+        let w = w(5, 6, 4, 0); // OC_DR3
+        assert!(regi2c_field_ok(w, 0x8F));
+        assert!(!regi2c_field_ok(w, 0x9F), "field bit 4 set: the write did not land");
+        let full = BBPLL_480M_XTAL40[1]; // OC_DIV_7_0 = 8
+        assert!(regi2c_field_ok(full, 8));
+        assert!(!regi2c_field_ok(full, 0));
     }
 
     #[test]

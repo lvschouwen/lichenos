@@ -124,6 +124,12 @@ fn clocks(con: &mut Uart) -> (u32, bool) {
     con.puts(" ahb ");
     // SAFETY: as above.
     con.hex32(unsafe { hw::rd(clock::PCR_AHB_FREQ_CONF) });
+    con.puts(" sysclk ");
+    // SAFETY: as above.
+    con.hex32(unsafe { hw::rd(clock::PCR_SYSCLK_CONF) });
+    con.puts(" i2c_mst_clk ");
+    // SAFETY: a MODEM_LPCON clock register, a read.
+    con.hex32(unsafe { hw::rd(clock::MODEM_LPCON_I2C_MST_CLK_CONF) });
     con.put(b'\n');
     Uart::drain();
     clock::mspi_80();
@@ -155,10 +161,23 @@ fn clocks(con: &mut Uart) -> (u32, bool) {
         }
         Err(e) => {
             con.puts("clock: FAIL ");
-            con.line(match e {
-                clock::ClockError::RegI2c => "analog i2c busy, cpu stays on the ROM clock",
-                clock::ClockError::PllCal => "bbpll calibration timeout, cpu stays on the ROM clock",
-            });
+            match e {
+                clock::ClockError::RegI2c { reg } => {
+                    con.puts("analog i2c busy at bbpll reg ");
+                    con.dec(reg as u32);
+                }
+                clock::ClockError::Readback { reg, read } => {
+                    con.puts("bbpll reg ");
+                    con.dec(reg as u32);
+                    con.puts(" read back ");
+                    con.hex_bytes(&[read]);
+                }
+                clock::ClockError::PllCal { conf0 } => {
+                    con.puts("bbpll calibration timeout, ana_conf0 ");
+                    con.hex32(conf0);
+                }
+            }
+            con.line(", cpu stays on the ROM clock");
             // SAFETY: PCR clock registers, reads.
             let mhz = unsafe {
                 boot_core::c6clock::cpu_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_CPU_FREQ_CONF))

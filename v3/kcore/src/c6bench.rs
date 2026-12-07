@@ -25,7 +25,7 @@
 mod cmd;
 mod policy;
 
-pub use cmd::{is_c6, parse, C6Cmd, ParseError};
+pub use cmd::{is_c6, parse, C6Cmd, ParseError, LOG_MAX_S};
 pub use policy::{
     after_rom, check, end_rom, retry_write, write_baud, C6State, EndAction, State, WRITE_BAUD, WRITE_TRIES,
 };

@@ -9,7 +9,14 @@ pub enum C6Cmd {
     Status,
     /// The #722 S7a SDIO bring-up against the C6's own firmware.
     Sdio,
+    /// Copy the C6's UART to the console as `c6log` lines for this many seconds (1..=LOG_MAX_S) without touching the
+    /// C6: its boot after a write is longer than the 3 s window a ROM job copies (#735 bench: a crash loop of
+    /// watchdog resets takes about 20 s to show).
+    Log(u16),
 }
+
+/// The longest `c6 log` window.
+pub const LOG_MAX_S: u16 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -17,6 +24,8 @@ pub enum ParseError {
     MissingArg,
     ExtraArgs,
     BadSource,
+    /// A number out of range or not a number.
+    BadArg,
 }
 impl ParseError {
     pub const fn reason(self) -> &'static str {
@@ -25,6 +34,7 @@ impl ParseError {
             Self::MissingArg => "missing_arg",
             Self::ExtraArgs => "extra_args",
             Self::BadSource => "bad_source",
+            Self::BadArg => "bad_arg",
         }
     }
 }
@@ -44,6 +54,13 @@ pub fn parse(line: &str) -> Result<C6Cmd, ParseError> {
         "info" => C6Cmd::Info,
         "status" => C6Cmd::Status,
         "sdio" => C6Cmd::Sdio,
+        "log" => {
+            let s: u16 = w.next().ok_or(ParseError::MissingArg)?.parse().map_err(|_| ParseError::BadArg)?;
+            if s == 0 || s > LOG_MAX_S {
+                return Err(ParseError::BadArg);
+            }
+            C6Cmd::Log(s)
+        }
         "write" => match w.next() {
             Some("c6img") => C6Cmd::WriteC6img,
             Some(_) => return Err(ParseError::BadSource),
