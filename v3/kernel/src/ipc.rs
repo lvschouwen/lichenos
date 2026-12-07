@@ -399,9 +399,12 @@ pub mod serve {
     //! Core 0's side of the mailbox way: `services` hands it core 1's OP_SYS IPC requests and OP_IPCN notices.
     use super::*;
     use crate::smp::{Link, Msg, OP_SIGNAL, OP_SYS, REPLY};
+    use lichen_kcore::ipc::outbox::Outbox;
 
-    /// Answers the full queue refused, sent again at the next poll (never dropped: one may carry a handle).
-    static RETRY: Global<[Option<Msg>; MAX_PROCS]> = Global::new([None; MAX_PROCS]);
+    /// Answers the full queue refused, sent again at the next poll, in the order the router gave them: once one
+    /// waits, every later one waits behind it (rev-625b M1: a sender's answer overtaking its receiver's could drop a
+    /// moved handle's last reference before the receiver took its own). Never dropped: one may carry a handle.
+    static RETRY: Global<Outbox<Msg, MAX_PROCS>> = Global::new(Outbox::new());
 
     struct Mail<'a> {
         l: &'a mut Link,
@@ -419,10 +422,13 @@ pub mod serve {
             let b = unsafe { bounce(p) };
             b.ans = a.to_words();
             let m = Msg { op: OP_SYS | REPLY, seq: b.seq, a: [p as u32, a.a0 as i32 as u32, 1, 0, 0, 0] };
-            if !self.l.answer(m) {
-                // SAFETY: core 0's service loop; the reference ends here.
-                let retry = unsafe { RETRY.get() };
-                retry[p] = Some(m);
+            // SAFETY: core 0's service loop; the reference ends here.
+            let retry = unsafe { RETRY.get() };
+            let l = &mut *self.l;
+            if !retry.send(m, |m| l.answer(m)) {
+                // cannot happen: one answer per place in flight, MAX_PROCS slots
+                crate::kprintln!("ipc: answer queue full: halting");
+                crate::platform::exit(4);
             }
         }
         fn signal(&mut self, p: usize, conn: u32) -> bool {
@@ -467,15 +473,8 @@ pub mod serve {
 
     /// Between mailbox polls: refused answers again, then the services' deferred replies and signals.
     pub fn poll(l: &mut Link) {
-        // SAFETY: core 0's service loop; the reference ends with this loop.
-        let retry = unsafe { RETRY.get() };
-        for slot in retry.iter_mut().filter(|s| s.is_some()) {
-            if let Some(m) = *slot {
-                if l.answer(m) {
-                    *slot = None;
-                }
-            }
-        }
+        // SAFETY: core 0's service loop; the reference ends with this call.
+        unsafe { RETRY.get() }.flush(|m| l.answer(m));
         // nothing connected: no service can hold a call or want a signal, and core 0's wait loop stays as cheap as the
         // mailbox_rtt rows measured it
         if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
@@ -497,6 +496,6 @@ pub mod serve {
         hub.router.reset(&mut hub.echo, &mut Mail { l });
         hub.echo = new_svc();
         // SAFETY: as `poll`.
-        unsafe { *RETRY.get() = [None; MAX_PROCS] };
+        unsafe { *RETRY.get() = Outbox::new() };
     }
 }

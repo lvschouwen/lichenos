@@ -58,6 +58,7 @@ impl Peers {
 
     /// A message of place `place` (pid, the badge it sent with) was delivered on endpoint `id`.
     pub fn delivered(&mut self, id: u32, place: usize, pid: u32, badge: u32) {
+        debug_assert!(place < 32, "the router's PLACES_FIT keeps places below 32");
         let t = self.for_id(id);
         let known = |p: &Peer| p.state == State::Active && p.place as usize == place && p.badge == badge;
         if t.peers.iter().any(known) {

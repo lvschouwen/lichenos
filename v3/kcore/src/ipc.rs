@@ -21,6 +21,7 @@ use lichen_abi::kobj::recv;
 
 pub mod client;
 pub mod echo;
+pub mod outbox;
 pub mod peers;
 
 /// The largest message: the bounce buffer of a place (`msg::MSG_MAX`).
@@ -377,9 +378,12 @@ pub const fn ep_index(id: u32) -> usize {
 }
 
 impl<const P: usize> Router<P> {
-    const _PLACES: () = assert!(P < 256, "a token's and a connection's client place is 8 bits");
+    /// Evaluated in `new` and `init_at` (an associated const is checked only where it is used, rev-625b L2): a token's
+    /// and a connection's client place is 8 bits, and `peers` keeps a place bitmask in a u32.
+    const PLACES_FIT: () = assert!(P <= 32, "places fit a token's 8 bits and the peers' u32 bitmask");
 
     pub const fn new() -> Self {
+        let () = Self::PLACES_FIT;
         Self {
             // token_gen 0 reads as 1 (`token`): an all-zero router sits in .bss, not in the loaded image
             waits: [Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }; P],
@@ -397,6 +401,7 @@ impl<const P: usize> Router<P> {
     /// `p` is valid for writes and aligned, and nothing holds a reference into it.
     pub unsafe fn init_at(p: *mut Self) {
         use core::ptr::addr_of_mut as at;
+        let () = Self::PLACES_FIT;
         // SAFETY: every write goes to one field or one array element of `*p`, in bounds (caller's contract).
         unsafe {
             let w = at!((*p).waits).cast::<Waiter>();

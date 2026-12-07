@@ -34,6 +34,33 @@ struct Wire {
     back: VecDeque<ToClient>,
     /// Answers per place, to check "exactly one answer per request".
     answers: [u32; P],
+    /// The queue to the client hart refuses this many answers (rev-625b M1); refused ones wait in order.
+    refuse: u32,
+    out: outbox::Outbox<(usize, Answer), P>,
+}
+impl Wire {
+    fn new() -> Self {
+        Wire {
+            bounce: [[0; MSG_MAX]; P],
+            back: VecDeque::new(),
+            answers: [0; P],
+            refuse: 0,
+            out: outbox::Outbox::new(),
+        }
+    }
+    /// The kernel's poll: refused answers again, oldest first.
+    fn flush(&mut self) {
+        let (back, refuse) = (&mut self.back, &mut self.refuse);
+        self.out.flush(|(p, a)| Self::offer(back, refuse, p, a));
+    }
+    fn offer(back: &mut VecDeque<ToClient>, refuse: &mut u32, p: usize, a: Answer) -> bool {
+        if *refuse > 0 {
+            *refuse -= 1;
+            return false;
+        }
+        back.push_back(ToClient::Answer(p, a));
+        true
+    }
 }
 impl Port for Wire {
     fn copy(&mut self, from: usize, to: usize, len: usize) {
@@ -45,7 +72,8 @@ impl Port for Wire {
     }
     fn answer(&mut self, p: usize, a: Answer) {
         self.answers[p] += 1;
-        self.back.push_back(ToClient::Answer(p, a));
+        let (back, refuse) = (&mut self.back, &mut self.refuse);
+        assert!(self.out.send((p, a), |(p, a)| Self::offer(back, refuse, p, a)), "one answer per place: never full");
     }
     fn signal(&mut self, _p: usize, conn: u32) -> bool {
         self.back.push_back(ToClient::Signal(conn));
@@ -109,7 +137,7 @@ impl Sim {
             m: Mach::default(),
             r: Router::new(),
             svc: Echo::new(),
-            wire: Wire { bounce: [[0; MSG_MAX]; P], back: VecDeque::new(), answers: [0; P] },
+            wire: Wire::new(),
             to_router: VecDeque::new(),
             got: [None; P],
             requests: [0; P],
@@ -244,7 +272,12 @@ impl Sim {
     }
     /// Everything delivered both ways.
     fn settle(&mut self) {
-        while self.router_step() || self.client_step() {}
+        loop {
+            self.wire.flush();
+            if !(self.router_step() || self.client_step()) {
+                break;
+            }
+        }
     }
     fn a0(&mut self, p: usize) -> Option<isize> {
         self.got[p].map(|x| x.a0)
@@ -897,7 +930,7 @@ impl Services for Giver {
 fn a_service_handle_the_caller_cannot_take_is_rejected() {
     let mut r: Router<P> = Router::new();
     let mut svc = Giver::default();
-    let mut w = Wire { bounce: [[0; MSG_MAX]; P], back: VecDeque::new(), answers: [0; P] };
+    let mut w = Wire::new();
     let who = Caller { pid: 0x101, services: 1 << id::ECHO, ..Caller::default() };
     r.request(1, who, Req::Connect { service: id::ECHO, badge: 1 }, &mut svc, &mut w);
     let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
@@ -926,6 +959,34 @@ fn a_service_handle_the_caller_cannot_take_is_rejected() {
     let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
     assert_eq!((a.a0, a.give, a.returned), (0, OWN, false));
     assert_eq!(svc.rejected.len(), 3);
+}
+
+/// rev-625b M1: the queue to the client hart refuses the receiver's answer of a delivery that moves a handle; the
+/// sender's answer must not overtake it, or the client would drop the handle's last reference (the sender's
+/// original) before the receiver took its own, freeing the object in between. In order, the references never reach 0.
+#[test]
+fn a_refused_answer_is_never_overtaken() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let n = s.o.notify_create(1, &mut s.h);
+    let object = s.obj(1, n).object;
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    s.wire.refuse = 2; // the receiver's answer, the first of the delivery, refused twice: when given and when the
+                       // sender's answer comes and tries to flush it first
+    s.send_on(1, client, b"h", (n as u32, WAIT)).unwrap();
+    while s.router_step() {}
+    assert_eq!(s.wire.back.len(), 0, "the sender's answer waits behind the refused one");
+    loop {
+        s.wire.flush();
+        if !s.client_step() {
+            break;
+        }
+        assert!(s.o.refs(Kind::Notify, object) >= 1, "the moved notification was freed in between");
+    }
+    assert_eq!((s.a0(0), s.a0(1)), (Some(0), Some(0)));
+    assert_eq!(s.o.refs(Kind::Notify, object), 1, "one reference: the receiver's handle");
+    s.refs_add_up().unwrap();
 }
 
 #[test]

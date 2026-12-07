@@ -151,9 +151,11 @@ pub fn deadline(now: u64, timeout_us: u32) -> Option<u64> {
 }
 
 impl<const P: usize> Objects<P> {
-    const _PLACES: () = assert!(P <= 255, "a reply token's place is 8 bits, and NOBODY is 255");
+    /// Evaluated in `new` and `init_at` (rev-625b L2): a place is 8 bits, and NOBODY is 255.
+    const PLACES_FIT: () = assert!(P <= 255, "a place is 8 bits, and NOBODY is 255");
 
     pub const fn new() -> Self {
+        let () = Self::PLACES_FIT;
         Self {
             notify: [NOTIFY0; NOTIFY_MAX],
             timer: [TIMER0; TIMER_MAX],
@@ -172,6 +174,7 @@ impl<const P: usize> Objects<P> {
     /// `p` is valid for writes and aligned, and nothing holds a reference into it. What it held is overwritten.
     pub unsafe fn init_at(p: *mut Self) {
         use core::ptr::addr_of_mut as at;
+        let () = Self::PLACES_FIT;
         // SAFETY: every write goes to one field (or one element of an array field) of `*p`, in bounds (caller's
         // contract for `p`).
         unsafe {
