@@ -2,7 +2,7 @@
 //! the P4 (`Role::Host`, sends HELLO) and the C6 (`Role::Device`, answers it). No I/O: the caller hands in received
 //! bytes and gets bytes to transmit in buffers it owns.
 //!
-//! Rules (the C reference slave implements the same):
+//! Rules :
 //! - Handshake frames use session 0, channel 0, seq 0, ack 0, credit 0. After HELLO_ACK both ends use the session tag
 //!   the device chose (sent in HELLO_ACK) and restart both sequences at 0. A HELLO with a nonce among the last
 //!   [`NONCE_RING`] accepted ones is refused (`Nonce`), so a host that retries after a lost ACK must send a fresh nonce.
@@ -16,12 +16,20 @@
 //!   caller must transmit that buffer; if it cannot, the peer would see a gap, so call [`Link::link_lost`] and
 //!   handshake again.
 //! - `on_frame` needs a reply buffer of at least [`REPLY_MIN`] bytes; a smaller one is `Refusal::ReplyBuffer`.
+//! - Window reserve (#636): when both ends speak minor 1 or later and the window has at least 2 slots, the last
+//!   [`CONTROL_RESERVE`] slot is for the control channel alone, so bulk can never fill the window and starve control.
+//!   Both the sender (`WouldBlock`) and the receiver (`WindowOverflow`) apply it; carriers and heartbeats take no slot.
+//! - Heartbeat (#636): with `heartbeat_ms` set, an idle end sends an empty control frame (no new wire message, no
+//!   credit, no window slot). With `loss_ms` set, an end that accepted no frame for that long declares the peer lost:
+//!   [`Link::tick`] reports [`Event::PeerLost`] and the link goes down; the host then starts a new handshake, and a
+//!   device accepts any HELLO whatever state it is in, so either end can reset without the other being re-initialised.
+//!   Time comes only from [`Link::tick`]; `on_frame` stamps liveness with the last tick.
 //! - A refused frame changes no link state and bumps exactly one counter.
 //! - HELLO refusal precedence on the device: Major, Nonce, Caps, Frame.
 
 use crate::frame::{
     decode, encode, peek_raw, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, KNOWN_CAPS,
-    MAX_FRAME, VERSION_MAJOR, VERSION_MINOR,
+    MAX_FRAME, MINOR_DELTAS, VERSION_MAJOR, VERSION_MINOR,
 };
 use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_HELLO, T_HELLO_ACK, T_REFUSE};
 
@@ -30,6 +38,8 @@ pub const MIN_FRAME: u16 = 128;
 /// Largest credit count a channel may announce: the cumulative grant field is read mod 2^16 as a delta, which is
 /// unambiguous only while a delta stays below half the range.
 pub const MAX_CREDIT: u16 = 0x7FFF;
+/// Window slots only the control channel may use (minor 1 and later, window of at least 2).
+pub const CONTROL_RESERVE: u32 = 1;
 /// How many accepted HELLO nonces the device remembers; an older one is accepted again.
 pub const NONCE_RING: usize = 4;
 /// Smallest reply buffer `on_frame` needs: a header and the largest control message.
@@ -62,6 +72,11 @@ pub struct Config {
     pub window: u16,
     pub credits: [u16; CHANNELS],
     pub build_id: u32,
+    /// Send an empty control frame after this many ms without sending anything; 0 = never.
+    pub heartbeat_ms: u32,
+    /// Declare the peer lost after this many ms without an accepted frame; 0 = never. At least twice the peer's
+    /// `heartbeat_ms`, so one lost heartbeat does not drop the link.
+    pub loss_ms: u32,
 }
 
 #[allow(clippy::indexing_slicing)] // i < CHANNELS
@@ -102,7 +117,7 @@ struct Chan {
     rx_total: u16,
 }
 
-/// Link-wide session state, at most 64 bytes.
+/// Link-wide session state, at most 80 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Session {
     role: Role,
@@ -122,10 +137,16 @@ struct Session {
     recent_len: u8,
     recent_pos: u8,
     last_session: u16,
+    /// The peer's protocol minor (0 while down); minor-1 messages and the window reserve need >= 1.
+    peer_minor: u8,
+    /// The clock as of the last [`Link::tick`], the last accepted frame and the last frame built (ms, wrapping).
+    now: u32,
+    last_rx: u32,
+    last_tx: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<Chan>() <= 16);
-const _: () = assert!(core::mem::size_of::<Session>() <= 64);
+const _: () = assert!(core::mem::size_of::<Session>() <= 80);
 
 /// Counters for diagnostics; never reset by the link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -204,8 +225,10 @@ pub enum Event<'a> {
     Data { channel: Channel, payload: &'a [u8] },
     /// IDENT_REQ or IDENT on the control channel.
     Control(Control),
-    /// A carrier: only ack and credit changes.
+    /// A carrier or heartbeat: only ack and credit changes.
     Ack,
+    /// [`Link::tick`]: no frame was accepted for `loss_ms`; the link is down and needs a new handshake.
+    PeerLost,
 }
 
 /// Outcome of one received frame: the event, and how many bytes of `reply` to transmit (0 = none).
@@ -256,6 +279,7 @@ struct Params {
     max_frame: u16,
     peer_window: u16,
     tx_credits: [u16; CHANNELS],
+    peer_minor: u8,
 }
 
 impl Link {
@@ -278,6 +302,10 @@ impl Link {
                 recent_len: 0,
                 recent_pos: 0,
                 last_session: 0,
+                peer_minor: 0,
+                now: 0,
+                last_rx: 0,
+                last_tx: 0,
             },
             chans: [Chan { tx_credit: 0, tx_max: 0, rx_sent: 0, rx_pending: 0, rx_max: 0, tx_seen: 0, rx_total: 0 };
                 CHANNELS],
@@ -350,6 +378,7 @@ impl Link {
         self.s.state = State::Down;
         self.s.session = 0;
         self.s.caps = 0;
+        self.s.peer_minor = 0;
     }
 
     #[allow(clippy::indexing_slicing)] // Channel is 0..CHANNELS by construction
@@ -432,6 +461,7 @@ impl Link {
         let r = if f.header.session == 0 { self.on_handshake(&f, reply) } else { self.on_session(&f) };
         if r.is_ok() {
             Counters::bump(&mut self.counters.rx_ok);
+            self.s.last_rx = self.s.now;
         }
         r
     }
@@ -535,7 +565,14 @@ impl Link {
         let session = session_tag(h.nonce, self.s.nonce, self.s.last_session);
         let ack = Control::HelloAck { hello: self.hello_body(caps, max_frame), echo: h.nonce, session };
         let n = self.handshake_frame(&ack, reply).ok_or(Refusal::ReplyBuffer)?;
-        let p = Params { session, caps, max_frame, peer_window: h.window, tx_credits: masked(&h.credits, caps) };
+        let p = Params {
+            session,
+            caps,
+            max_frame,
+            peer_window: h.window,
+            tx_credits: masked(&h.credits, caps),
+            peer_minor: h.minor,
+        };
         let restarted = self.establish(&p);
         self.remember_nonce(h.nonce);
         let up = Established {
@@ -582,6 +619,7 @@ impl Link {
             max_frame: a.max_frame,
             peer_window: a.window,
             tx_credits: masked(&a.credits, a.caps),
+            peer_minor: a.minor,
         };
         let restarted = self.establish(&p);
         let up = Established {
@@ -608,6 +646,9 @@ impl Link {
         self.s.tx_acked = 0;
         self.s.rx_next = 0;
         self.s.ack_out = 0;
+        self.s.peer_minor = p.peer_minor;
+        self.s.last_rx = self.s.now;
+        self.s.last_tx = self.s.now;
         let rx = masked(&self.cfg.credits, p.caps);
         for ((ch, tx), rx) in self.chans.iter_mut().zip(p.tx_credits).zip(rx) {
             *ch = Chan { tx_credit: tx, tx_max: tx, rx_sent: rx, rx_pending: 0, rx_max: rx, tx_seen: 0, rx_total: 0 };
@@ -663,7 +704,7 @@ impl Link {
         if data && c.rx_sent == 0 {
             return Err(Refusal::CreditOverflow);
         }
-        if data && h.seq.wrapping_sub(s.ack_out) >= u32::from(self.cfg.window) {
+        if data && h.seq.wrapping_sub(s.ack_out) >= self.window_limit(u32::from(self.cfg.window), h.channel) {
             return Err(Refusal::WindowOverflow);
         }
         // the field is the peer's cumulative total: only the part we have not seen is new
@@ -671,7 +712,7 @@ impl Link {
         let credit = c.tx_credit.checked_add(grant).filter(|v| *v <= c.tx_max).ok_or(Refusal::CreditOverflow)?;
         let control = if data && h.channel == Channel::Control {
             match Control::decode(f.payload) {
-                Some(m @ (Control::IdentReq | Control::Ident(_))) => Some(m),
+                Some(m) if self.control_allowed(&m, false) => Some(m),
                 Some(_) => return Err(Refusal::NotAllowed),
                 None => return Err(Refusal::BadControl),
             }
@@ -679,6 +720,30 @@ impl Link {
             None
         };
         Ok(Checked { credit, seen: h.credit, control })
+    }
+
+    /// Slots of `window` that `ch` may fill: bulk channels leave [`CONTROL_RESERVE`] for control when both ends speak
+    /// minor 1 or later and the window has room for both.
+    fn window_limit(&self, window: u32, ch: Channel) -> u32 {
+        if ch != Channel::Control && self.s.peer_minor >= MINOR_DELTAS && window > CONTROL_RESERVE {
+            window.saturating_sub(CONTROL_RESERVE)
+        } else {
+            window
+        }
+    }
+
+    /// Whether this end may carry `m` on the control channel: `sending` for outgoing, else incoming. Minor-1 messages
+    /// need a minor-1 peer, because a minor-0 peer would refuse them and then see a gap on every later frame.
+    fn control_allowed(&self, m: &Control, sending: bool) -> bool {
+        let new = self.s.peer_minor >= MINOR_DELTAS;
+        let (host, dev) = (self.s.role == Role::Host, self.s.role == Role::Device);
+        match m {
+            Control::IdentReq | Control::Ident(_) => true,
+            Control::Quiesce { .. } => new && if sending { host } else { dev },
+            Control::QuiesceAck { .. } => new && if sending { dev } else { host },
+            Control::Error { .. } => new,
+            _ => false,
+        }
     }
 
     /// Builds a payload frame on `ch` into `out`. Consumes one credit, one window slot and one sequence number.
@@ -691,6 +756,7 @@ impl Link {
             EncodeError::BufferTooSmall => SendError::BufferTooSmall,
         })?;
         self.s.tx_next = self.s.tx_next.wrapping_add(1);
+        self.s.last_tx = self.s.now;
         self.chan_mut(ch).tx_credit = c.tx_credit.saturating_sub(1);
         self.announced(ch);
         Counters::bump(&mut self.counters.tx_ok);
@@ -698,6 +764,17 @@ impl Link {
     }
 
     fn can_send(&mut self, ch: Channel, len: usize) -> Result<(), SendError> {
+        let r = self.send_gate(ch, len);
+        match r {
+            Err(SendError::WouldBlock(Block::Credit)) => Counters::bump(&mut self.counters.blocked_credit),
+            Err(SendError::WouldBlock(Block::Window)) => Counters::bump(&mut self.counters.blocked_window),
+            _ => {}
+        }
+        r
+    }
+
+    /// Whether a payload frame of `len` bytes could be built on `ch` now (no counters, no state change).
+    fn send_gate(&self, ch: Channel, len: usize) -> Result<(), SendError> {
         if self.s.state != State::Up {
             return Err(SendError::NotUp);
         }
@@ -711,14 +788,18 @@ impl Link {
             return Err(SendError::TooLarge);
         }
         if self.chan(ch).tx_credit == 0 {
-            Counters::bump(&mut self.counters.blocked_credit);
             return Err(SendError::WouldBlock(Block::Credit));
         }
-        if self.in_flight() >= u32::from(self.s.tx_window) {
-            Counters::bump(&mut self.counters.blocked_window);
+        if self.in_flight() >= self.window_limit(u32::from(self.s.tx_window), ch) {
             return Err(SendError::WouldBlock(Block::Window));
         }
         Ok(())
+    }
+
+    /// True when a frame on `ch` would be accepted by `send` right now: the channel is on, has a credit and a window
+    /// slot (counting the control reserve). The scheduler asks this; it changes nothing.
+    pub fn may_send(&self, ch: Channel) -> bool {
+        self.send_gate(ch, 1).is_ok()
     }
 
     /// An empty frame on `ch` that carries the current ack and any pending grant for `ch`. Takes no credit, no
@@ -738,7 +819,32 @@ impl Link {
         let hdr = self.hdr0(self.s.session, ch, self.s.tx_next, self.s.rx_next, total);
         let n = encode(&hdr, &[], out).map_err(|_| SendError::BufferTooSmall)?;
         self.announced(ch);
+        self.s.last_tx = self.s.now;
         Ok(n)
+    }
+
+    /// Advances the clock (ms, wrapping) and does the timed work: `Some` with `Event::PeerLost` when nothing was
+    /// accepted for `loss_ms` (the link is then down), or `Some` with `Event::Ack` and a heartbeat in `out` to
+    /// transmit when nothing was sent for `heartbeat_ms`. Call it at least every `heartbeat_ms` while up.
+    pub fn tick(&mut self, now_ms: u32, out: &mut [u8]) -> Option<Rx<'static>> {
+        self.s.now = now_ms;
+        if self.s.state != State::Up {
+            return None;
+        }
+        if self.cfg.loss_ms != 0 && now_ms.wrapping_sub(self.s.last_rx) >= self.cfg.loss_ms {
+            self.link_lost();
+            return Some(Rx { event: Event::PeerLost, reply: 0 });
+        }
+        if self.cfg.heartbeat_ms == 0 || now_ms.wrapping_sub(self.s.last_tx) < self.cfg.heartbeat_ms {
+            return None;
+        }
+        let ch = Channel::Control;
+        let total = self.chan(ch).rx_total.wrapping_add(self.chan(ch).rx_pending);
+        let hdr = self.hdr0(self.s.session, ch, self.s.tx_next, self.s.rx_next, total);
+        let n = encode(&hdr, &[], out).ok()?;
+        self.announced(ch);
+        self.s.last_tx = now_ms;
+        Some(Rx { event: Event::Ack, reply: n })
     }
 
     /// Bookkeeping after a frame left: the ack is out and the channel's grants are announced.
@@ -750,9 +856,9 @@ impl Link {
         c.rx_pending = 0;
     }
 
-    /// IDENT_REQ or IDENT on the control channel.
+    /// IDENT_REQ, IDENT and (to a minor-1 peer) the QUIESCE, QUIESCE_ACK and ERROR messages, on the control channel.
     pub fn send_control(&mut self, msg: &Control, out: &mut [u8]) -> Result<usize, SendError> {
-        if !matches!(msg, Control::IdentReq | Control::Ident(_)) {
+        if !self.control_allowed(msg, true) {
             return Err(SendError::NotAllowed);
         }
         let mut body = [0u8; MAX_CONTROL];

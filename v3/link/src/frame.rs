@@ -28,7 +28,11 @@ pub const MAX_PAYLOAD: usize = MAX_FRAME - HEADER_LEN;
 /// Protocol major spoken by this crate.
 pub const VERSION_MAJOR: u8 = 1;
 /// Protocol minor spoken by this crate.
-pub const VERSION_MINOR: u8 = 0;
+/// Minor 1 (#636): QUIESCE, QUIESCE_ACK and ERROR control messages, the control window reserve, heartbeats, and
+/// channel 6 never granted. A minor-0 peer is still accepted, but is never sent a minor-1 message.
+pub const VERSION_MINOR: u8 = 1;
+/// First minor that understands the minor-1 control messages and the window reserve.
+pub const MINOR_DELTAS: u8 = 1;
 /// Number of channels. Numbers are stable and append-only.
 pub const CHANNELS: usize = 7;
 /// Bytes of the header the CRC covers before the payload (everything but the CRC itself).
@@ -82,8 +86,9 @@ impl Channel {
     }
 }
 
-/// Capability bits that exist; others are masked off in the intersection.
-pub const KNOWN_CAPS: u32 = (1u32 << CHANNELS as u32) - 1;
+/// Capability bits that can be granted; others are masked off in the intersection. Channel 6 (`Image`) is reserved
+/// for the A/B update image channel and is never granted: its bit stays 0 until a later minor defines it.
+pub const KNOWN_CAPS: u32 = (1u32 << CHANNELS as u32) - 1 - Channel::Image.cap();
 
 /// Why a frame was refused. Fieldless so it indexes the counters. Order is append-only.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

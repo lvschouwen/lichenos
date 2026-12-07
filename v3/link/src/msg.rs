@@ -8,6 +8,9 @@
 //! | 3    | REFUSE    | reason u8 (1 major, 2 caps, 3 frame, 4 nonce), major u8, minor u8 (the refuser's), echo u32 |
 //! | 4    | IDENT_REQ | nothing                                                                                 |
 //! | 5    | IDENT     | chip u8, major u8, minor u8, build_id u32, md5 16 B, free_heap u32, min_heap u32        |
+//! | 6    | QUIESCE   | reason u8 (1 install, 2 reset), token u32 (minor 1, host to device)                     |
+//! | 7    | QUIESCE_ACK | token u32 (minor 1, device to host: radios are stopped)                              |
+//! | 8    | ERROR     | code u16, channel u8 (0xFF = none), detail u32 (minor 1, either direction)              |
 //!
 //! HELLO, HELLO_ACK and REFUSE travel in session 0 (seq 0, ack 0, credit 0); IDENT_REQ and IDENT inside a session.
 
@@ -18,6 +21,26 @@ pub const T_HELLO_ACK: u8 = 2;
 pub const T_REFUSE: u8 = 3;
 pub const T_IDENT_REQ: u8 = 4;
 pub const T_IDENT: u8 = 5;
+pub const T_QUIESCE: u8 = 6;
+pub const T_QUIESCE_ACK: u8 = 7;
+pub const T_ERROR: u8 = 8;
+
+/// ERROR channel field meaning "no channel".
+pub const NO_CHANNEL: u8 = 0xFF;
+
+/// ERROR codes. Append-only; a receiver accepts an unknown code (it is only reported).
+pub mod error_code {
+    /// The request is not supported by this firmware.
+    pub const UNSUPPORTED: u16 = 1;
+    /// Radio policy refused the request (region, power, duty cycle, airplane mode).
+    pub const POLICY: u16 = 2;
+    /// A radio or peripheral fault.
+    pub const FAULT: u16 = 3;
+    /// A queue overflowed and frames were dropped; `detail` is the drop count.
+    pub const OVERLOAD: u16 = 4;
+    /// A request arrived in a state that cannot take it (for instance traffic while quiesced).
+    pub const BUSY: u16 = 5;
+}
 
 /// Largest encoded control message.
 pub const MAX_CONTROL: usize = 40;
@@ -38,6 +61,26 @@ impl RefuseReason {
             2 => Some(RefuseReason::Caps),
             3 => Some(RefuseReason::Frame),
             4 => Some(RefuseReason::Nonce),
+            _ => None,
+        }
+    }
+}
+
+/// Why the C6 is asked to stop its radios.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum QuiesceReason {
+    /// An image install follows; the P4 will reset the C6 into its ROM loader.
+    Install = 1,
+    /// A reset follows.
+    Reset = 2,
+}
+
+impl QuiesceReason {
+    pub const fn from_u8(n: u8) -> Option<QuiesceReason> {
+        match n {
+            1 => Some(QuiesceReason::Install),
+            2 => Some(QuiesceReason::Reset),
             _ => None,
         }
     }
@@ -71,10 +114,34 @@ pub struct Ident {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
     Hello(Hello),
-    HelloAck { hello: Hello, echo: u32, session: u16 },
-    Refuse { reason: RefuseReason, major: u8, minor: u8, echo: u32 },
+    HelloAck {
+        hello: Hello,
+        echo: u32,
+        session: u16,
+    },
+    Refuse {
+        reason: RefuseReason,
+        major: u8,
+        minor: u8,
+        echo: u32,
+    },
     IdentReq,
     Ident(Ident),
+    /// Host to device: stop the radios; answer with `QuiesceAck` carrying the same token.
+    Quiesce {
+        reason: QuiesceReason,
+        token: u32,
+    },
+    /// Device to host: the radios are stopped.
+    QuiesceAck {
+        token: u32,
+    },
+    /// An explicit error report. `channel` is a channel number or [`NO_CHANNEL`].
+    Error {
+        code: u16,
+        channel: u8,
+        detail: u32,
+    },
 }
 
 struct W<'a> {
@@ -167,6 +234,20 @@ impl Control {
                 w.put(&i.free_heap.to_le_bytes())?;
                 w.put(&i.min_heap.to_le_bytes())?;
             }
+            Control::Quiesce { reason, token } => {
+                w.put(&[T_QUIESCE, *reason as u8])?;
+                w.put(&token.to_le_bytes())?;
+            }
+            Control::QuiesceAck { token } => {
+                w.put(&[T_QUIESCE_ACK])?;
+                w.put(&token.to_le_bytes())?;
+            }
+            Control::Error { code, channel, detail } => {
+                w.put(&[T_ERROR])?;
+                w.put(&code.to_le_bytes())?;
+                w.put(&[*channel])?;
+                w.put(&detail.to_le_bytes())?;
+            }
         }
         Some(w.n)
     }
@@ -191,6 +272,15 @@ impl Control {
                 let (chip, major, minor, build_id) = (r.u8()?, r.u8()?, r.u8()?, r.u32()?);
                 let md5: [u8; 16] = r.take(16)?.try_into().ok()?;
                 Control::Ident(Ident { chip, major, minor, build_id, md5, free_heap: r.u32()?, min_heap: r.u32()? })
+            }
+            T_QUIESCE => Control::Quiesce { reason: QuiesceReason::from_u8(r.u8()?)?, token: r.u32()? },
+            T_QUIESCE_ACK => Control::QuiesceAck { token: r.u32()? },
+            T_ERROR => {
+                let (code, channel) = (r.u16()?, r.u8()?);
+                if channel != NO_CHANNEL && usize::from(channel) >= CHANNELS {
+                    return None;
+                }
+                Control::Error { code, channel, detail: r.u32()? }
             }
             _ => return None,
         };
@@ -226,6 +316,9 @@ mod tests {
         assert_eq!(Control::IdentReq.encode(&mut b), Some(1));
         let i = Ident { chip: 1, major: 1, minor: 0, build_id: 2, md5: [3; 16], free_heap: 4, min_heap: 5 };
         assert_eq!(Control::Ident(i).encode(&mut b), Some(32));
+        assert_eq!(Control::Quiesce { reason: QuiesceReason::Install, token: 1 }.encode(&mut b), Some(6));
+        assert_eq!(Control::QuiesceAck { token: 1 }.encode(&mut b), Some(5));
+        assert_eq!(Control::Error { code: 1, channel: NO_CHANNEL, detail: 2 }.encode(&mut b), Some(8));
         assert_eq!(Control::Hello(hello()).encode(&mut b[..10]), None);
     }
 
@@ -240,7 +333,33 @@ mod tests {
         assert!(Control::decode(&[99]).is_none());
     }
 
+    #[test]
+    fn new_messages_refuse_bad_fields() {
+        assert!(Control::decode(&[T_QUIESCE, 0, 0, 0, 0, 0]).is_none(), "reason 0");
+        assert!(Control::decode(&[T_QUIESCE, 3, 0, 0, 0, 0]).is_none(), "reason 3");
+        assert!(Control::decode(&[T_QUIESCE, 1, 0, 0, 0]).is_none(), "truncated");
+        assert!(Control::decode(&[T_QUIESCE_ACK, 0, 0, 0, 0, 0]).is_none(), "trailing");
+        assert!(Control::decode(&[T_ERROR, 1, 0, 7, 0, 0, 0, 0]).is_none(), "channel 7");
+        assert!(Control::decode(&[T_ERROR, 1, 0, 6, 0, 0, 0, 0]).is_some(), "channel 6 is a number, reported as is");
+        assert!(Control::decode(&[T_ERROR, 9, 9, 0xFF, 0, 0, 0, 0]).is_some(), "unknown code");
+    }
+
     proptest! {
+        #[test]
+        fn new_messages_round_trip(token in any::<u32>(), code in any::<u16>(), detail in any::<u32>(), ch in 0u8..=7) {
+            let channel = if ch == 7 { NO_CHANNEL } else { ch };
+            for m in [
+                Control::Quiesce { reason: QuiesceReason::Install, token },
+                Control::Quiesce { reason: QuiesceReason::Reset, token },
+                Control::QuiesceAck { token },
+                Control::Error { code, channel, detail },
+            ] {
+                let mut b = [0u8; MAX_CONTROL];
+                let n = m.encode(&mut b).unwrap();
+                prop_assert_eq!(Control::decode(&b[..n]), Some(m));
+            }
+        }
+
         #[test]
         fn any_bytes_decode_or_none(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
             if let Some(c) = Control::decode(&bytes) {
