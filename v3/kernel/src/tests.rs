@@ -56,6 +56,9 @@ enum Target {
     OwnData,
     /// A's own entry (text, never writable).
     OwnText,
+    /// The first block of this hart's shared-memory pool (#626): where A's window lands.
+    #[cfg(not(feature = "esp32p4"))]
+    ShmWindow,
 }
 struct Case {
     id: usize,
@@ -94,8 +97,16 @@ static CASES: &[Case] = &[
     c(22, "write mcountinhibit (stop mcycle)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     // #625: rights refused, a timer waking a blocked wait, SLEEP; on the badge the done-when's refusal row.
     c(30, "handle rights, notify, timer, sleep", Target::None, Expect::Exit0),
+    // #626: a shared-memory window works, is refused what it must be, and faults the holder once revoked.
+    #[cfg(not(feature = "esp32p4"))]
+    c(
+        31,
+        "shared memory: map, refusals, revoke faults the holder",
+        Target::ShmWindow,
+        Expect::Fault(LOAD_FAULT, At::Target),
+    ),
     // ESP32-P4 only (#613): core-local extension state that _start leaves OFF, and the ICache after a reload. Not on
-    // qemu-virt, whose gate pins its 25 cases.
+    // qemu-virt, whose gate pins its 26 cases.
     #[cfg(feature = "esp32p4")]
     c(16, "FPU instruction (FS off)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     #[cfg(feature = "esp32p4")]
@@ -267,6 +278,8 @@ fn start_next(k: &mut Kernel) {
             Target::StolenHandle => k.handles.first_of(B).unwrap_or(0),
             Target::OwnData => heap,
             Target::OwnText => entry,
+            #[cfg(not(feature = "esp32p4"))]
+            Target::ShmWindow => crate::shm::pool_base(),
         };
         k.harness.target = a1;
         let args = [case.id, a1, bdata + 64, core::ptr::addr_of!(crate::KCANARY) as usize];

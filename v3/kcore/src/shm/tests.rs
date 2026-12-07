@@ -327,7 +327,10 @@ fn windows_refuse_overlap_x_unaligned_and_a_full_base() {
         .collect();
     let mut full = plan(&rs, g).unwrap();
     assert!(full.used() > pmp::WINDOW_FIRST);
-    assert_eq!(full.set_windows(&[None; WINDOWS], g), Err(pmp::PlanError::Budget));
+    assert_eq!(full.set_windows(&[None; WINDOWS], g), Ok(()), "no window asked: the base's entries stay");
+    let mut ws = [None; WINDOWS];
+    ws[0] = reg(BASE, 4096, R);
+    assert_eq!(full.set_windows(&ws, g), Err(pmp::PlanError::Budget));
 }
 
 #[test]

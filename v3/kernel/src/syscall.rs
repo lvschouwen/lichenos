@@ -91,7 +91,7 @@ fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
         sys::TIME_MONO => return Out::Pair(crate::objects::now_us()),
         sys::ABI_QUERY => abi_query(a0, a1),
         sys::PROC_INFO => proc_info(k, cur, a0, a1),
-        sys::MEMINFO => meminfo(&k.procs[cur], a0, a1),
+        sys::MEMINFO => meminfo(k, cur, a0, a1),
         // `gate` passes only wired calls; a wired call without a handler here would be a kernel bug
         _ => err::ENOSYS,
     })
@@ -175,14 +175,15 @@ fn proc_info(k: &Kernel, cur: usize, ptr: usize, len: usize) -> isize {
     copy_out(p, ptr, len, &b)
 }
 
-fn meminfo(p: &Pcb, ptr: usize, len: usize) -> isize {
+fn meminfo(k: &Kernel, cur: usize, ptr: usize, len: usize) -> isize {
+    let p = &k.procs[cur];
     let info = MemInfo {
         heap_start: p.heap_start as u32,
         brk: p.brk as u32,
         heap_limit: (p.slot.data + p.slot.len - STACK_RESERVE) as u32,
         stack_reserve: STACK_RESERVE as u32,
-        // no shared memory before #626: none mapped, the quota is what this process may create
-        shm_mapped: 0,
+        // bytes of shared memory it has mapped now, and what it may create (#626)
+        shm_mapped: crate::shm::mapped(k, cur),
         shm_quota: p.grant.limits.shm_max,
         psram_free: 0,
     };

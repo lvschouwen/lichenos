@@ -6,7 +6,9 @@
 //! two addresses, so the switch path checks the view once at load (`View::new`), diffs against the shadow in memory,
 //! and reads back only what it wrote.
 use crate::palloc::{Grant, Tag, CACHED_BASE, PSRAM_BYTES, UNCACHED_BASE};
-use crate::pmp::{grants_only_within, needs_write, readback, view_ok, Entry, Plan, PlanError, Region, ENTRIES, WINDOWS};
+use crate::pmp::{
+    grants_only_within, needs_write, readback, view_ok, Entry, Plan, PlanError, Region, ENTRIES, WINDOWS,
+};
 
 /// A plan that passed `view_ok` at granularity `gran`. Only `new` and `with_grants` build one, so a View is always a
 /// safe U view (#646: the fixed window and deny-all entries, nothing earlier touching the window), and one that reaches
@@ -62,6 +64,14 @@ impl View {
     /// (no copy, same tag). Atomic: on an error the view is unchanged. A window never reaches PSRAM (only
     /// `Palloc::view` hands PSRAM out) and the result must pass `view_ok` again.
     pub fn set_windows(&mut self, windows: &[Option<Region>; WINDOWS]) -> Result<(), PlanError> {
+        self.plan = self.with_windows(windows)?;
+        Ok(())
+    }
+    /// Would `set_windows(windows)` succeed? Nothing changes.
+    pub fn windows_fit(&self, windows: &[Option<Region>; WINDOWS]) -> bool {
+        self.with_windows(windows).is_ok()
+    }
+    fn with_windows(&self, windows: &[Option<Region>; WINDOWS]) -> Result<Plan, PlanError> {
         if windows.iter().flatten().any(|w| PSRAM_WINDOWS.iter().any(|&(lo, hi)| (w.base as u64) < hi && lo < w.end)) {
             return Err(PlanError::BadRange);
         }
@@ -70,8 +80,7 @@ impl View {
         if !view_ok(p.entries(), self.gran) {
             return Err(PlanError::CoreLocal);
         }
-        self.plan = p;
-        Ok(())
+        Ok(p)
     }
     /// Where the view's PSRAM came from; None for a view without PSRAM.
     pub fn tag(&self) -> Option<Tag> {

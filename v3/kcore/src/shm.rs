@@ -16,8 +16,8 @@
 use crate::handles::{Handles, Obj};
 use crate::pmp::{Region, R, W, WINDOWS};
 use lichen_abi::calls::{prot, shm_map_needs};
-use lichen_abi::rights::{self, Kind};
 use lichen_abi::err;
+use lichen_abi::rights::{self, Kind};
 
 /// Smallest block (the PMP granule at 128 B is finer; a page keeps the zeroing and the pool simple).
 pub const PAGE: u32 = 4096;
@@ -167,7 +167,8 @@ impl<const P: usize> Shm<P> {
 
     /// `owner`'s handle `hv` is closed or moved: a window mapped through it goes.
     pub fn handle_gone(&mut self, owner: usize, hv: u32) {
-        if let Some(w) = self.win.get_mut(owner).and_then(|w| w.iter_mut().find(|w| w.obj != NO_OBJ && w.handle == hv)) {
+        if let Some(w) = self.win.get_mut(owner).and_then(|w| w.iter_mut().find(|w| w.obj != NO_OBJ && w.handle == hv))
+        {
             *w = NO_WIN;
             self.dirty |= 1 << owner;
         }
@@ -250,7 +251,11 @@ impl<const P: usize> Shm<P> {
         let Some(wins) = self.win.get(p) else { return out };
         for (r, w) in out.iter_mut().zip(wins) {
             if let Some(o) = self.obj.get(w.obj as usize).filter(|o| w.obj != NO_OBJ && o.state == State::Live) {
-                *r = Some(Region { base: o.base, end: o.base as u64 + o.len as u64, perm: if w.write { R | W } else { R } });
+                *r = Some(Region {
+                    base: o.base,
+                    end: o.base as u64 + o.len as u64,
+                    perm: if w.write { R | W } else { R },
+                });
             }
         }
         out

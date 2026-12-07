@@ -35,6 +35,7 @@ mod loader;
 mod objects;
 mod pmp;
 mod sched;
+mod shm;
 mod syscall;
 mod trap;
 use lichen_kcore::handles;

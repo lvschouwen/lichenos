@@ -128,7 +128,8 @@ impl Plan {
     /// iff it lies in a region" stays unambiguous). Entries OFF in a base plan stay the planner's.
     pub fn set_windows(&mut self, windows: &[Option<Region>; WINDOWS], gran: u32) -> Result<(), PlanError> {
         if self.used > WINDOW_FIRST {
-            return Err(PlanError::Budget);
+            // those entries are the base plan's: leave them, unless a window wants one
+            return if windows.iter().all(Option::is_none) { Ok(()) } else { Err(PlanError::Budget) };
         }
         let mut next = self.entries;
         let mut seen = [(0u64, 0u64); WINDOWS];
@@ -141,7 +142,8 @@ impl Plan {
             }
             let e = napot_entry(r, gran).ok_or(PlanError::Unaligned)?;
             let range = (r.base as u64, r.end);
-            let base_hit = (0..self.used).any(|i| entry_range(&self.entries, i).is_some_and(|(a, b)| a < range.1 && range.0 < b));
+            let base_hit =
+                (0..self.used).any(|i| entry_range(&self.entries, i).is_some_and(|(a, b)| a < range.1 && range.0 < b));
             if base_hit || seen[..k].iter().any(|&(a, b)| a < range.1 && range.0 < b) {
                 return Err(PlanError::Overlap);
             }

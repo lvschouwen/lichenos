@@ -77,6 +77,8 @@ pub extern "C" fn app_main(test: usize, a1: usize, a2: usize, a3: usize) -> isiz
             },
             // #625: notifications, timers and handle rights through real traps; 0 when every step answered right.
             30 => return objects(),
+            // #626: a shared-memory window, then its revocation: the last read must fault at a1.
+            31 => return shm(a1),
             _ => return -1,
         }
     }
@@ -167,6 +169,63 @@ fn objects() -> isize {
         }
     }
     0
+}
+
+/// Case 31 (#626): create, map, use, refusals, dup, revoke. `pool` is the address the kernel's first block has. Every
+/// wrong step exits with its number; the last one is a read through the revoked window, which must fault (the kernel
+/// judges mtval == `pool`), so reaching `return 100` means the revocation did not take.
+fn shm(pool: usize) -> isize {
+    use abi::calls::prot;
+    use abi::{rights, sys};
+    let call = |nr: usize, a: [usize; 3]| abi::syscall6(nr, [a[0], a[1], a[2], 0, 0, 0]).0;
+    if abi::features() & abi::version::feat::SHM == 0 {
+        return 1;
+    }
+    if call(sys::SHM_CREATE, [0; 3]) != err::EINVAL || call(sys::SHM_CREATE, [1 << 20, 0, 0]) != err::ENOMEM {
+        return 2; // empty, and past the quota (an image without a manifest gets the SD quota, 256 KB)
+    }
+    let h = call(sys::SHM_CREATE, [100, 0, 0]);
+    if h <= 0 {
+        return 3;
+    }
+    let h = h as usize;
+    let a = call(sys::SHM_MAP, [h, prot::ALL as usize, 0]);
+    if a != pool as isize {
+        return 4;
+    }
+    let p = a as usize as *mut u32;
+    // SAFETY: the window just mapped, 4096 bytes, read and write.
+    unsafe {
+        p.write_volatile(0xA55A_1234);
+        p.add(1023).write_volatile(7);
+        if p.read_volatile() != 0xA55A_1234 || p.add(1023).read_volatile() != 7 {
+            return 5;
+        }
+    }
+    if call(sys::SHM_MAP, [h, prot::READ as usize, 0]) != err::EBUSY {
+        return 6;
+    }
+    let d = call(sys::HANDLE_DUP, [h, (rights::READ | rights::MAP) as usize, 0]);
+    if d <= 0 || call(sys::SHM_UNMAP, [h, 0, 0]) != 0 || call(sys::SHM_UNMAP, [h, 0, 0]) != err::EINVAL {
+        return 7;
+    }
+    let d = d as usize;
+    if call(sys::SHM_MAP, [d, prot::ALL as usize, 0]) != err::EPERM || call(sys::SHM_REVOKE, [d, 0, 0]) != err::EPERM {
+        return 8; // the dup has no WRITE and no REVOKE
+    }
+    if call(sys::SHM_MAP, [d, prot::READ as usize, 0]) != pool as isize {
+        return 9;
+    }
+    // SAFETY: the window mapped read-only through the dup.
+    if unsafe { p.read_volatile() } != 0xA55A_1234 {
+        return 10;
+    }
+    if call(sys::SHM_REVOKE, [h, 0, 0]) != 0 || call(sys::SHM_MAP, [d, prot::READ as usize, 0]) != err::EREVOKED {
+        return 11;
+    }
+    // SAFETY: none: the window is revoked, so this load must fault (the point of the test).
+    unsafe { p.read_volatile() };
+    100
 }
 
 /// Case 26: recurse until the stack leaves this app's data region at its floor; the store there must fault, so the
