@@ -9,8 +9,9 @@ pub const NOLOAD_BASE: u32 = 0x4FF4_0000;
 pub const NOLOAD_LIMIT: u32 = 0x4FF8_0000;
 pub const L2MEM_BASE: u32 = 0x4FF0_0000;
 pub const L2MEM_LIMIT: u32 = 0x4FFC_0000;
-/// v3_load_ram_check.py: every loaded byte inside this window (image start up to the ROM stack).
-pub const LR_LOAD_LO: u32 = 0x4FF1_0000;
+/// v3_load_ram_check.py: every loaded byte inside this window, from the base of L2MEM (#740: the kernel loads from
+/// 0x4FF01000, the probe-low image checks the handoff page too; nothing else runs under load-ram) up to the ROM stack.
+pub const LR_LOAD_LO: u32 = 0x4FF0_0000;
 pub const LR_LOAD_HI: u32 = 0x4FF3_AFC0;
 const MAX_SEGMENTS: u8 = 16;
 const PT_LOAD: u32 = 1;
@@ -365,14 +366,19 @@ pub mod tests {
     fn load_ram_gate() {
         assert!(load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, 0x190C)])).is_empty());
         // up to the ROM stack is allowed here (not by check_elf/check_bin: their window is #658's)
-        assert!(load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, LR_LOAD_HI - LR_LOAD_LO)])).is_empty());
-        assert!(!load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, LR_LOAD_HI - LR_LOAD_LO + 1)])).is_empty());
+        assert!(load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, LR_LOAD_HI - 0x4FF1_0000)])).is_empty());
+        assert!(!load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, LR_LOAD_HI - 0x4FF1_0000 + 1)])).is_empty());
         let flash = load_ram_problems(&binimg(0x4FF10000, &[(0x42000000, 16)]));
         assert!(flash[0].contains("flash-mapped"), "{flash:?}");
         assert!(!load_ram_problems(&binimg(0x40000000, &[(0x4FF10000, 16)])).is_empty(), "entry in flash");
         assert!(!load_ram_problems(&binimg(0x4FF10000, &[])).is_empty());
         assert!(!load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, 16)])[..30]).is_empty());
         assert!(!load_ram_problems(b"garbage").is_empty());
+        // #740: the whole low 64 KB (probe-low, and the kernel from 0x4FF01000), but nothing below L2MEM
+        assert!(load_ram_problems(&binimg(0x4FF10000, &[(0x4FF00000, 0x10000), (0x4FF10000, 16)])).is_empty());
+        assert!(load_ram_problems(&binimg(0x4FF01000, &[(0x4FF01000, 0x39BD0)])).is_empty());
+        assert!(!load_ram_problems(&binimg(0x4FF10000, &[(0x4FEFFFF0, 0x20)])).is_empty());
+        assert!(!load_ram_problems(&binimg(0x4FEFFFFC, &[(0x4FF00000, 0x20)])).is_empty(), "entry below L2MEM");
         assert!(load_ram_problems(&elf(&[(0x4FF10000, 0x100, 0x100), (0x4FF40000, 0, 0x4000)])).is_empty());
         assert!(!load_ram_problems(&elf(&[(0x80000000, 0x100, 0x100)])).is_empty());
         assert!(!load_ram_problems(&elf(&[(0x4FF10000, 0, 0x100000)])).is_empty(), "bss past L2MEM");
