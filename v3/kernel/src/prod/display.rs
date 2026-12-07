@@ -295,7 +295,20 @@ pub fn poll() {
     let seen = unsafe { core::mem::replace(WATCH_FRAMES.get(), n) };
     let s = watch::sample_with(&mut Board, n != seen);
     match watch.judge(s, || watch::still(&mut Board, &s)) {
-        watch::Verdict::Ok | watch::Verdict::Underrun { first: false } => {}
+        watch::Verdict::Ok | watch::Verdict::Underrun { first: false } => {
+            // One proof of life for the bench (#632: the watch printed nothing while healthy): after 10 s.
+            if watch.samples == HEALTH_ROW_AT {
+                kcheck!(
+                    "disp.health",
+                    if watch.underruns == 0 { Pass } else { Info },
+                    "watch running: {} samples, {} underrun periods, {} suspects, {} frames counted",
+                    watch.samples,
+                    watch.underruns,
+                    watch.suspects,
+                    n
+                );
+            }
+        }
         watch::Verdict::Underrun { first: true } => {
             kcheck!("disp.health", Info, "underrun latched at sample {} (later ones counted only)", watch.samples)
         }
@@ -318,6 +331,9 @@ pub fn poll() {
         }
     }
 }
+
+/// The watch sample after which a healthy display prints its one `disp.health` row (20 x 500 ms = 10 s).
+const HEALTH_ROW_AT: u32 = 20;
 
 /// Row ids for the panel commands stage 2 sends.
 fn cmd_id(cmd: u8, write: bool) -> &'static str {
@@ -478,7 +494,9 @@ fn row(e: &Event) {
         Event::Video(v) => kcheck!(
             "disp.dma",
             if v.sar_ok { Pass } else { Fail },
-            "reload sar={:#010x} dar={:#010x} block_ts={} ctl={:#010x}/{:#010x} cfg={:#x}/{:#010x} chen={:#x} mode={} dpi_misc={:#x}",
+            "{} sar={:#010x} dar={:#010x} block_ts={} ctl={:#010x}/{:#010x} cfg={:#x}/{:#010x} chen={:#x} mode={} dpi_misc={:#x}",
+            // List mode (#632) loads SAR, DAR, BLOCK_TS and CTL from the ring at the enable: zero here is expected.
+            if v.cfg.0 & 0xF == video::CFG0_LIST { "list (registers from the ring)" } else { "reload" },
             v.sar,
             v.dar,
             v.block_ts,

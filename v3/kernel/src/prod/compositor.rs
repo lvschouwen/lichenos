@@ -68,6 +68,12 @@ struct State {
     /// Composes so far, and those that found the engine reading the buffer being drawn (tears).
     composes: u32,
     tears: u32,
+    /// The tear detector's self-test: it has seen the engine reading the front buffer (so a SAR read means something).
+    saw_front: bool,
+    /// The shown buffer's sampled-row CRC taken when its flip landed (`front_crc`), and the checks of it before the next
+    /// flip: (checks, mismatches). A mismatch is a write into the buffer on the glass.
+    front: Option<(usize, u32)>,
+    front_checks: (u32, u32),
     mem: [Option<(u32, SurfaceMem)>; SURFACES],
     clients: [Client; 2],
     stats: Stats,
@@ -179,6 +185,9 @@ fn start() -> bool {
         flip: Flip::new(),
         composes: 0,
         tears: 0,
+        saw_front: false,
+        front: None,
+        front_checks: (0, 0),
         mem: [None; SURFACES],
         clients: [Client {
             owner: 0,
@@ -271,6 +280,22 @@ fn scanning(fb: [&ScanoutBuf; 2], b: usize) -> bool {
     video::Source::from(fb[b]).offset_of(video::sar(&mut display::Board)).is_some()
 }
 
+/// Physical rows sampled by `front_crc`: through both test surfaces and the background.
+const CRC_ROWS: [u32; 8] = [40, 130, 220, 310, 400, 490, 580, 670];
+
+/// CRC-32 of `CRC_ROWS` of `fb` as the engine sees it (uncached reads).
+fn front_crc(fb: &ScanoutBuf) -> u32 {
+    let mut c = lichen_gfx::Crc32::new();
+    for row in CRC_ROWS {
+        let base = row * lichen_gfx::WIDTH * 2;
+        for w in 0..lichen_gfx::WIDTH / 2 {
+            // SAFETY: PSRAM is up (the display is); `uncached_word` bounds the read to the region.
+            c.word_le(unsafe { fb.uncached_word(base + w * 4) }.unwrap_or(0));
+        }
+    }
+    c.finish()
+}
+
 /// Point the ring at buffer `b` and write it back; false when the write-back failed.
 fn point(fb0: &mut ScanoutBuf, target: hw::dma::FbAddr) -> bool {
     // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
@@ -280,12 +305,15 @@ fn point(fb0: &mut ScanoutBuf, target: hw::dma::FbAddr) -> bool {
 
 /// Step 1: land a pending flip, re-arm the ring on the buffer it should show. None with the display not up.
 fn land(s: &mut State, now: u64) -> Option<bool> {
-    let State { flip, stats, .. } = s;
+    let State { flip, stats, saw_front, front, .. } = s;
     display::with_both(|fb0, fb1| {
         if let Some(t) = flip.pending() {
             if scanning([fb0, fb1], t) && flip.land() {
                 stats.shown(now);
+                *front = Some((t, front_crc([&*fb0, &*fb1][t])));
             }
+        } else if !*saw_front {
+            *saw_front = scanning([fb0, fb1], flip.front());
         }
         let target = [fb0.addr(), fb1.addr()][flip.pending().unwrap_or(flip.front())];
         point(fb0, target)
@@ -295,7 +323,7 @@ fn land(s: &mut State, now: u64) -> Option<bool> {
 /// Step 3: compose the back buffer, point the ring at it, queue the flip. None with the display not up; false when a
 /// write-back failed (the compositor stops).
 fn compose(s: &mut State, back: usize) -> Option<bool> {
-    let State { comp, mem, stats, flip, tears, composes, .. } = s;
+    let State { comp, mem, stats, flip, tears, composes, front, front_checks, .. } = s;
     display::with_both(|fb0, fb1| {
         let t0 = crate::timebase::now_us();
         let torn = scanning([fb0, fb1], back);
@@ -306,6 +334,11 @@ fn compose(s: &mut State, back: usize) -> Option<bool> {
             return false;
         }
         *tears += (torn || scanning([fb0, fb1], back)) as u32;
+        // The buffer on the glass must be as it was when its flip landed: nothing drew into it.
+        if let Some((b, crc)) = *front {
+            front_checks.0 += 1;
+            front_checks.1 += (front_crc([&*fb0, &*fb1][b]) != crc) as u32;
+        }
         *composes = composes.wrapping_add(1);
         stats.composed(crate::timebase::now_us() - t0, px);
         let target = [fb0.addr(), fb1.addr()][back];
@@ -415,12 +448,19 @@ fn report(s: &mut State, now: u64) {
     );
     // The tearing check (owner, 2026-12-07: the single-buffered image tore visibly): no compose since the start found
     // the engine reading the buffer it drew.
-    let (t, c) = (s.tears, s.composes);
+    let (t, c, seen) = (s.tears, s.composes, s.saw_front);
     kcheck!(
         "comp.tear",
-        if t == 0 && c > 0 { Pass } else { Fail },
-        "{t} composes of {c} since start ran while the engine read the buffer being drawn; {} flips landed",
+        if t == 0 && c > 0 && seen { Pass } else { Fail },
+        "{t} composes of {c} since start ran while the engine read the buffer being drawn; {} flips landed; detector saw the engine on the front: {seen}",
         s.flip.flips
+    );
+    let (n, bad) = s.front_checks;
+    kcheck!(
+        "comp.front",
+        if bad == 0 && n > 0 { Pass } else { Fail },
+        "{bad} of {n} checks found the shown buffer changed between its flip and the next ({} sampled rows, CRC-32)",
+        CRC_ROWS.len()
     );
     st.reported += 1;
     (st.frames0, st.n, st.px) = (Some((now, 0)), 0, 0);
