@@ -59,10 +59,10 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-07 ~06:20, before /clear)
-- Full open state: the 2026-12-07 ~06:20 comment on #724 (badge on 898529e2, bench S2-S5 left, lane table, owner rules).
-- Owner rules 12-07: all badge changes but eFuse allowed; no backups; never restore "prod" after a bench; needs-lucas only after a second opinion.
-- Running: impl-624d wt-2, impl-720 wt-3, impl-723 wt-4, impl-630 wt-5, impl-627 wt-6 (wave 2, base 36bbb04a); impl-648p wt-8 (#648 prefetch, needs a reviewer before its hardware go). Check ListAgents first.
-- Merge order: #630, #627, #723, then #624d and #720 (lichen-reviewer each). Registry files: v3/Cargo.toml, Cargo.lock, THIRD_PARTY_NOTICES.txt, kernel main.rs mod list, v3/check.sh.
-- Bench images: wt-1 detached at 898529e2 (read-only bench build). lichen-bench = wt-1/v3/bench/target/release/lichen-bench, port from ~/.config/why2025-badge/port.
-- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. v3 merges: push the reviewed slot's HEAD to v3; a review record is required (review.py add/coverage/verdict); a long gate drops SSH, verify origin/v3 and retry.
+## Live (2026-12-07 ~06:35, before /clear)
+- Full open state: the 2026-12-07 ~06:35 comment on #724 (lane table, review states, next steps).
+- #726 (agent-bench) is committed on main (71d78627, 08e9be8e), NOT pushed: rev-726 delta review, then the full check on 08e9be8e, push, close, tell impl-648p/impl-720 it is live.
+- Running: impl-630 wt-5, impl-723 wt-4, impl-624d wt-2, impl-648p wt-8 (review fixes, new commits, then delta reviews), impl-627 wt-6, impl-720 wt-3. Reviewers rev-630, rev-723, rev-726. Check ListAgents first.
+- Merge order: #630, #627, #723, then #624d and #720. Registry files: v3/Cargo.toml, Cargo.lock, THIRD_PARTY_NOTICES.txt, kernel main.rs mod list, v3/check.sh.
+- Bench: badge on 898529e2, S2-S5 left. Agents' lichen-bench installed at 898529e2. lichen-bench (main) = wt-1/v3/bench/target/release/lichen-bench.
+- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. v3 merges need a review record; a long gate drops SSH, verify origin/v3 and retry.

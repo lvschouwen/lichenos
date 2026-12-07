@@ -29,7 +29,7 @@ printf '#!/bin/sh\necho "ARGS $*"\n' >"$fake" && chmod +x "$fake"
 printf '/dev/serial/by-id/usb-Test_Badge-if00\n' >"$tmp/.config/why2025-badge/port"
 # a verb under the claim: --i-hold-bench added, PORT substituted, a duplicate hold flag dropped
 check 0 "deploy under the claim" 726 deploy PORT layout.txt --i-hold-bench
-has "ARGS deploy --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 layout.txt"
+has "ARGS deploy --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 $tmp/layout.txt"
 # the claim is bench.lock, in the form lichen-bench treats as not its own (so main's runs refuse while it stands)
 grep -qE '^agent 726 [0-9]+$' "$lock" || { echo "FAIL: claim file: $(cat "$lock")" >&2; fail=1; }
 grep -q '^lichen-bench ' "$lock" && { echo "FAIL: claim looks like lichen-bench's own lock" >&2; fail=1; }
@@ -53,6 +53,14 @@ check 3 "output into the lock dir" 726 run PORT k.bin --log "$tmp/badge-logs/x.l
 check 0 "outputs in tmp pass" 726 read-region PORT 0x0 0x1000 "$tmp/out.bin" --log "$tmp/r.log"
 has "ARGS read-region --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 0x0 0x1000 $tmp/out.bin --log $tmp/r.log"
 check 0 "plain words pass" 726 diag PORT mem
+# a bare name runs from a fresh temp dir, not the caller's cwd; relative paths reach the binary canonical
+printf '#!/bin/sh\necho "ARGS $*"; echo "CWD $PWD"\n' >"$fake"
+mkdir -p "$tmp/slot/sub" && cd "$tmp/slot/sub" || exit 1
+check 0 "bare name" 726 read-region PORT 0x0 0x1000 out
+[[ $out == *"CWD $tmp/slot/sub"* ]] && { echo "FAIL: ran in the caller's cwd: $out" >&2; fail=1; }
+check 0 "relative path made canonical" 726 run PORT ../k.bin --log=./r.log
+has "ARGS run --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 $tmp/slot/k.bin --log=$tmp/slot/sub/r.log"
+cd "$tmp" || exit 1
 # a bad port file is refused before anything runs
 cp "$tmp/.config/why2025-badge/port" "$tmp/port.good"
 printf '/etc/passwd\n' >"$tmp/.config/why2025-badge/port"

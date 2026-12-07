@@ -156,9 +156,13 @@ run_verb() {
             for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
             for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
             [ -n "$ok" ] || refuse "path '$val' is outside your slot and the temp dirs (outputs never go over bench, hook or config files)"
+            # the checked canonical path is what the binary gets
+            if [ "$val" = "$a" ]; then a=$real; else a=${a%%=*}=$real; fi
         fi
         args+=("$a")
     done
+    # a bare name (no / or .) can only land in a fresh empty dir, never next to the caller's files
+    cd "$(mktemp -d "${TMPDIR:-/tmp}/agent-bench.XXXXXX")" || refuse "no temp dir"
     exec "$bin" "$verb" --i-hold-bench "${args[@]}"
 }
 
