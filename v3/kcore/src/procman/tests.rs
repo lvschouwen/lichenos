@@ -10,6 +10,15 @@ use std::vec::Vec;
 const N: usize = 10;
 const BUILTIN: &[&str] = &["home", "settings", "status", "updater"];
 
+/// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 4-9.
+#[test]
+fn may_install_keeps_sd_apps_off_system_places() {
+    for i in 0..N + 2 {
+        assert_eq!(may_install(Origin::System, i), i < N, "system at {i}");
+        assert_eq!(may_install(Origin::Sd, i), (4..N).contains(&i), "SD at {i}");
+    }
+}
+
 /// rev-634b L2: the built-in names these tests use are the core apps, each at its own system place.
 #[test]
 fn the_core_apps_are_the_built_ins_at_system_places() {

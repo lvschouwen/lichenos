@@ -7,7 +7,7 @@
 //! its container): it is a system image by its load origin (decision 8), but gets no capability and the SD quotas
 //! until it has a manifest that asks for more (`Grant::builtin`): fail closed.
 use lichen_abi::kobj::{self, recv, IpcDesc, PID_NONE};
-use lichen_abi::manifest::{self, cap, Limits, Manifest, Origin, RESERVED_SYSTEM_PLACES, SD_LIMITS};
+use lichen_abi::manifest::{self, cap, Limits, Manifest, Origin, SD_LIMITS};
 use lichen_abi::{err, Errno, ABI_VERSION};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,20 +54,6 @@ impl Grant {
             caps: manifest::spawn_caps(self.caps, child.caps, child_origin),
             limits: manifest::spawn_limits(self.limits, child, child_origin),
         })
-    }
-}
-
-/// Whether a process from `origin` may take a place now that `free` places are left: an SD app never takes the last
-/// `RESERVED_SYSTEM_PLACES`, so however many an SD tree spawns, system apps can still start. EAGAIN otherwise.
-pub const fn admit(origin: Origin, free: usize) -> Result<(), Errno> {
-    let keep = match origin {
-        Origin::System => 0,
-        Origin::Sd => RESERVED_SYSTEM_PLACES,
-    };
-    if free > keep {
-        Ok(())
-    } else {
-        Err(err::EAGAIN)
     }
 }
 
@@ -192,16 +178,6 @@ mod tests {
         assert_eq!(sd.spawn(&m(0, 1), Origin::System), Err(err::EPERM));
         assert_eq!(Grant::builtin().spawn(&m(0, 1), Origin::Sd), Err(err::EPERM));
         assert_eq!(sys.spawn(&m(cap::POWER, 8), Origin::System).unwrap().caps, cap::POWER);
-    }
-
-    #[test]
-    fn sd_apps_never_take_the_reserved_places() {
-        assert_eq!(RESERVED_SYSTEM_PLACES, 2);
-        assert_eq!(admit(Origin::Sd, 3), Ok(()));
-        assert_eq!(admit(Origin::Sd, 2), Err(err::EAGAIN));
-        assert_eq!(admit(Origin::Sd, 0), Err(err::EAGAIN));
-        assert_eq!(admit(Origin::System, 1), Ok(()));
-        assert_eq!(admit(Origin::System, 0), Err(err::EAGAIN));
     }
 
     #[test]
