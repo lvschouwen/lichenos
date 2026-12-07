@@ -22,9 +22,10 @@
 # from a reviewed origin/v3 build by tools/agent-bench-install.sh (main only), never an agent's slot build: the lock
 # and the region checks live in that binary. No esptool, ssh or badge.sh passthrough; any argument naming efuse is
 # refused. Every path argument (one holding / or .) must resolve, symlinks followed, inside a slot
-# (<main>/.claude/worktrees/) or a temp dir: images come from there and outputs (read-region's file, --log, --json,
-# --md) go there, never over the bench lock, the installed binary, a hook or config. Exit: lichen-bench's own codes;
-# 2 usage, 3 refused (nothing touched).
+# (<main>/.claude/worktrees/) or /tmp: images come from there and outputs (read-region's file, --log, --json,
+# --md) go there, never over the bench lock, the installed binary, a hook or config. An existing path must be a regular
+# file with one link (a hard link into a slot would otherwise reach the binary or a hook), and the binary must match
+# the sha256 its installer recorded (it is installed 0555). Exit: lichen-bench's own codes; 2 usage, 3 refused.
 set -euo pipefail
 PATH=/usr/local/bin:/usr/bin:/bin
 export PATH
@@ -57,7 +58,7 @@ holder() {
     fi
 }
 
-write_claim() { printf 'agent %s %s\n' "$1" "$(( $(now) + $2 * 60 ))" >&8; }
+write_claim() { printf 'agent %s %s\n' "$1" "$(( $(now) + $2 * 60 ))" >&"${3:-8}"; }
 
 claim() {
     local issue=$1 mins=${2:-30}
@@ -72,7 +73,8 @@ claim() {
         return
     fi
     # an existing file: decide under its flock, so a running lichen-bench or a second claimer is never raced
-    exec 8<>"$lock" || refuse "the bench lock changed while claiming: try again"
+    # read-only: an open that could create would leave an empty file (main's form) after a concurrent release
+    exec 8<"$lock" || refuse "the bench lock changed while claiming: try again"
     flock -n 8 || refuse "a bench run holds the badge right now ($(holder))"
     # a release may have unlinked the file between the open and the flock: then fd 8 is an orphan, try again
     [ /proc/self/fd/8 -ef "$lock" ] || refuse "the bench lock changed while claiming: try again"
@@ -89,8 +91,9 @@ claim() {
         refuse "#$who holds the badge for $(( (exp - $(now) + 59) / 60 )) more min"
     fi
     [ "$who" = "$issue" ] || [ "$who" = run ] || echo "agent-bench: taking over the expired claim of #$who" >&2
-    truncate -s 0 /proc/self/fd/8
-    write_claim "$issue" "$mins"
+    # write through the locked inode itself (/proc/self/fd/8 reaches it even if unlinked meanwhile), never by path
+    exec 9>/proc/self/fd/8
+    write_claim "$issue" "$mins" 9
     echo "agent-bench: #$issue holds the badge for $mins min"
 }
 
@@ -130,9 +133,8 @@ run_verb() {
     [ "$who" = "$issue" ] || refuse "the badge is held by $who (not #$issue)"
     [ "$exp" -gt "$(now)" ] || refuse "your claim expired: claim again"
     [ -x "$bin" ] || refuse "main has not installed the agents' lichen-bench (tools/agent-bench-install.sh)"
-    local a args=() port='' val real ok root
+    local a args=() port='' val real ok root want
     local roots=("$main_root/.claude/worktrees/" /tmp/)
-    [ -n "${TMPDIR:-}" ] && roots+=("${TMPDIR%/}/")
     # never, even inside an allowed root: the lock dir, the installed binary, hooks and config
     local banned=("$logs/" "$HOME/.local/state/lichen-orch/" "$HOME/.claude/" "$HOME/.config/" "$HOME/.ssh/"
         "$main_root/.claude/hooks/" "$main_root/tools/")
@@ -156,13 +158,21 @@ run_verb() {
             for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
             for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
             [ -n "$ok" ] || refuse "path '$val' is outside your slot and the temp dirs (outputs never go over bench, hook or config files)"
+            # M3: realpath leaves a hard link alone, so an existing target must be a plain file with one link
+            if [ -e "$real" ] || [ -L "$real" ]; then
+                [ -f "$real" ] && [ "$(stat -c %h -- "$real")" = 1 ] ||
+                    refuse "path '$val' is not a regular file with a single link"
+            fi
             # the checked canonical path is what the binary gets
             if [ "$val" = "$a" ]; then a=$real; else a=${a%%=*}=$real; fi
         fi
         args+=("$a")
     done
     # a bare name (no / or .) can only land in a fresh empty dir, never next to the caller's files
-    cd "$(mktemp -d "${TMPDIR:-/tmp}/agent-bench.XXXXXX")" || refuse "no temp dir"
+    want=$(cut -d' ' -f1 "$bin.source" 2>/dev/null || true)
+    [ -n "$want" ] && [ "$(sha256sum <"$bin" | cut -d' ' -f1)" = "$want" ] ||
+        refuse "the installed lichen-bench does not match its .source sha256: main reinstalls it (tools/agent-bench-install.sh)"
+    cd "$(mktemp -d /tmp/agent-bench.XXXXXX)" || refuse "no temp dir"
     exec "$bin" "$verb" --i-hold-bench "${args[@]}"
 }
 

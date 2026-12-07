@@ -27,6 +27,9 @@ check 0 "claim" claim 726
 check 3 "binary missing" 726 diag PORT mem; has "not installed"
 printf '#!/bin/sh\necho "ARGS $*"\n' >"$fake" && chmod +x "$fake"
 printf '/dev/serial/by-id/usb-Test_Badge-if00\n' >"$tmp/.config/why2025-badge/port"
+seal() { sha256sum <"$fake" | cut -d' ' -f1 >"$fake.source"; }
+check 3 "binary without a .source" 726 diag PORT mem; has "does not match"
+seal
 # a verb under the claim: --i-hold-bench added, PORT substituted, a duplicate hold flag dropped
 check 0 "deploy under the claim" 726 deploy PORT layout.txt --i-hold-bench
 has "ARGS deploy --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 $tmp/layout.txt"
@@ -53,8 +56,20 @@ check 3 "output into the lock dir" 726 run PORT k.bin --log "$tmp/badge-logs/x.l
 check 0 "outputs in tmp pass" 726 read-region PORT 0x0 0x1000 "$tmp/out.bin" --log "$tmp/r.log"
 has "ARGS read-region --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 0x0 0x1000 $tmp/out.bin --log $tmp/r.log"
 check 0 "plain words pass" 726 diag PORT mem
+# M3: a hard link into tmp (or a slot) to the binary or a hook passes realpath, so it is refused by link count
+ln "$fake" "$tmp/hard.bin"
+check 3 "a hard link to the binary" 726 read-region PORT 0x0 0x1000 "$tmp/hard.bin"; has "single link"
+rm -f "$tmp/hard.bin"
+mkfifo "$tmp/fifo.bin"
+check 3 "a fifo as output" 726 read-region PORT 0x0 0x1000 "$tmp/fifo.bin"; has "single link"
+printf 'x' >"$tmp/plain.bin"
+check 0 "an existing plain file passes" 726 write-region PORT 0x10000 "$tmp/plain.bin"
+# TMPDIR is not an allowed root
+TMPDIR=$tmp/.config check 3 "TMPDIR is no root" 726 run PORT k.bin --log "$tmp/.config/x.log"; has outside
 # a bare name runs from a fresh temp dir, not the caller's cwd; relative paths reach the binary canonical
 printf '#!/bin/sh\necho "ARGS $*"; echo "CWD $PWD"\n' >"$fake"
+check 3 "binary changed after install" 726 diag PORT mem; has "does not match"
+seal
 mkdir -p "$tmp/slot/sub" && cd "$tmp/slot/sub" || exit 1
 check 0 "bare name" 726 read-region PORT 0x0 0x1000 out
 [[ $out == *"CWD $tmp/slot/sub"* ]] && { echo "FAIL: ran in the caller's cwd: $out" >&2; fail=1; }

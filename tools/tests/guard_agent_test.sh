@@ -126,6 +126,8 @@ expect deny "cp target/release/lichen-bench ~/.local/state/lichen-orch/bin/liche
 expect deny "cd v3/bench && cargo run --release -- deploy /dev/ttyACM0 l.txt"
 expect deny "cargo r -q -- write-region /dev/ttyACM0 0x10000 a.bin"
 expect deny "cargo +nightly run -- diag /dev/ttyACM0 mem"
+expect deny "cd v3/bench && cargo run --release deploy /dev/ttyACM0 l.txt"
+expect deny "cargo r -q write-region /dev/ttyACM0 0x10000 a.bin"
 expect deny "\"./target/release/lichen-bench\" deploy /dev/ttyACM0 l.txt"
 expect deny "./target/release/lichen-bench 'run' /dev/ttyACM0 k.bin"
 expect deny "ln -sf x ~/.local/state/lichen-orch/bin/lichen-bench"
