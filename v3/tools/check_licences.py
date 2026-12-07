@@ -13,7 +13,9 @@ import re
 import subprocess
 import sys
 
-ALLOWED = {"MIT", "Apache-2.0"}
+# Unicode-3.0 added by the owner decision of 2026-12-07 (#630): unicode-ident, reached through every proc-macro stack
+# (syn), carries it. Permissive; the licence text ships via gen_notices.py when a crate with it is in an image.
+ALLOWED = {"MIT", "Apache-2.0", "Unicode-3.0"}
 TOKEN = re.compile(r"\(|\)|[^\s()]+")
 
 
@@ -94,9 +96,9 @@ def main(argv: list) -> int:
         return 2
     bad = findings(meta)
     for b in bad:
-        print(f"check_licences: not MIT/Apache-2.0: {b}")
+        print(f"check_licences: not MIT/Apache-2.0/Unicode-3.0: {b}")
     if not bad:
-        print(f"check_licences: {len(meta['packages'])} packages, all MIT or Apache-2.0")
+        print(f"check_licences: {len(meta['packages'])} packages, all MIT, Apache-2.0 or Unicode-3.0")
     return 1 if bad else 0
 
 

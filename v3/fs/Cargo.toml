@@ -1,0 +1,14 @@
+[package]
+name = "lichen-fs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen v3 filesystem service (#630): capability-scoped FAT12/16/32 over a block device, host-tested."
+
+# hadris-fat (MIT) is the FAT engine: no allocator, FAT12/16/32, long names, crash-ordered writes, rename and truncate.
+# Its types never leave this crate (see dev.rs); swapping the engine changes only dev.rs and service.rs.
+[dependencies]
+hadris-fat = { version = "=3.0.0-rc.4", default-features = false, features = ["sync", "write"] }
+hadris-fs = { version = "=3.0.0-rc.4", default-features = false }
+hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features = ["sync"] }
+hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["sync"] }

@@ -16,9 +16,10 @@ class SpdxTests(unittest.TestCase):
         self.assertTrue(cl.allowed("MIT OR GPL-3.0-only"))
         self.assertFalse(cl.allowed("GPL-2.0-only OR GPL-3.0-only"))
         self.assertTrue(cl.allowed("MIT AND Apache-2.0"))
-        self.assertFalse(cl.allowed("MIT AND Unicode-3.0"))
+        self.assertTrue(cl.allowed("MIT AND Unicode-3.0"))  # owner decision 2026-12-07 (#630)
+        self.assertFalse(cl.allowed("MIT AND GPL-3.0-only"))
         self.assertTrue(cl.allowed("(MIT OR Apache-2.0) AND (MIT OR BSD-3-Clause)"))
-        self.assertFalse(cl.allowed("(MIT OR Apache-2.0) AND Unicode-3.0"))
+        self.assertTrue(cl.allowed("(MIT OR Apache-2.0) AND Unicode-3.0"))
 
     def test_legacy_slash_and_with(self):
         self.assertTrue(cl.allowed("MIT/Apache-2.0"))
