@@ -315,6 +315,18 @@ impl<const N: usize> Latency<N> {
     }
 }
 
+/// A bench delivery the wake path did not make (rev-628d L2): the wake that delivered it had the backstop tick
+/// pending and came later than the path takes (`slow_ticks`). A tick that happens to coincide with a fast delivery is
+/// not counted: the tick lands within the few microseconds the path takes only by chance.
+pub const fn rescued(tick_pending: bool, latency: u32, slow: u32) -> bool {
+    tick_pending && latency > slow
+}
+
+/// A latency row's verdict on its samples: none rescued by the tick and p99 within `p99_max`.
+pub fn latency_ok(s: Option<Summary>, rescued: u32, p99_max: u32) -> bool {
+    rescued == 0 && s.is_some_and(|s| s.p99 <= p99_max)
+}
+
 impl<const N: usize> Default for Latency<N> {
     fn default() -> Self {
         Self::new()
@@ -324,6 +336,22 @@ impl<const N: usize> Default for Latency<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delivery_only_the_tick_made_is_rescued_and_fails_the_row() {
+        // SYSTIMER ticks (16 MHz): the path takes ~8 us (128 ticks); the d152e397 throttle samples were 15737 ticks.
+        let slow = 50 * 16;
+        assert!(!rescued(false, 15_737, slow), "a slow wake without the tick is the line's own");
+        assert!(!rescued(true, 128, slow), "the tick coinciding with a fast delivery");
+        assert!(rescued(true, 15_737, slow), "the 1 ms backstop picked it up");
+        let fast = Some(Summary { n: 128, p50: 106, p99: 118, max: 130 });
+        let tick = Some(Summary { n: 128, p50: 141, p99: 15_737, max: 15_737 });
+        let p99_max = 200 * 16;
+        assert!(latency_ok(fast, 0, p99_max));
+        assert!(!latency_ok(fast, 1, p99_max), "one rescued delivery fails it");
+        assert!(!latency_ok(tick, 0, p99_max), "p99 at a tick period fails it");
+        assert!(!latency_ok(None, 0, p99_max), "no samples");
+    }
 
     #[test]
     fn latency_percentiles_use_nearest_rank() {

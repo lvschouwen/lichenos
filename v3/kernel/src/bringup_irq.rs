@@ -20,7 +20,7 @@ use hw::gpio::{self, IntType, Pad};
 use hw::intmtx::{self, src, Core};
 use hw::systimer_alarm as alarm;
 use lichen_kcore::check::Tally;
-use lichen_kcore::irq::{Latency, Summary, Trigger, EXT_BASE, STORM_LIMIT};
+use lichen_kcore::irq::{self as k, Latency, Summary, Trigger, EXT_BASE, STORM_LIMIT};
 
 /// GPIO23: not connected on the module (see the module doc); IO_MUX function 1 is GPIO.
 const PIN: u32 = 23;
@@ -32,6 +32,11 @@ const ALARM_TICKS: u64 = 200 * 16;
 /// Alarms and pad flips per row: enough for a p99 that is not the maximum.
 const ALARMS: usize = 128;
 const FLIPS: usize = 128;
+/// Latency bounds of the timer and pad rows (rev-628d L2), in SYSTIMER ticks: p99 within 200 us (the path measured
+/// 6.6 to 8.1 us at d152e397, a tick rescue is ~1 ms), and a delivery slower than 50 us whose wake had the tick
+/// pending was the backstop's, not the line's.
+const P99_MAX_TICKS: u32 = 200 * 16;
+const SLOW_TICKS: u32 = 50 * 16;
 /// At least this long between pad flips: 125 us, at most 8 a millisecond, under `STORM_LIMIT` (16), so the latency
 /// rows measure delivery and never the storm throttle.
 const FLIP_GAP_TICKS: u64 = 125 * 16;
@@ -95,19 +100,21 @@ fn sweep(t: &mut Tally) {
 static WORST_PASS: AtomicU32 = AtomicU32::new(0);
 
 /// Wake by wake until `id` is delivered to the bench owner or the deadline passes. Returns the SYSTIMER stamp taken
-/// right after the `poll` that delivered it, so a row's raise-to-poll latency is that stamp minus the raise.
-fn wait_for(id: usize) -> Option<u64> {
+/// right after the `poll` that delivered it (a row's raise-to-poll latency is that stamp minus the raise) and whether
+/// the backstop tick was pending at that wake, read before the rearm drops it, as `serve` reads it for `idle_wake`.
+fn wait_for(id: usize) -> Option<(u64, bool)> {
     let t0 = crate::timebase::now_us();
     loop {
         hw::trap::wfi();
         let c0 = crate::csr::mcycle() as u32;
+        let tick = hw::clic::line(lichen_kcore::trap::IRQ_MTIMER as usize)[0] & 1 != 0;
         irq::poll();
         let at = alarm::now();
         let got = irq::take(BENCH) & (1 << (id - EXT_BASE)) != 0;
         platform::timer_rearm();
         WORST_PASS.fetch_max((crate::csr::mcycle() as u32).wrapping_sub(c0), Ordering::Relaxed);
         if got {
-            return at;
+            return at.map(|a| (a, tick));
         }
         if crate::timebase::now_us() - t0 > WAIT_US {
             return None;
@@ -147,14 +154,16 @@ fn timer(t: &mut Tally) {
     };
     WORST_PASS.store(0, Ordering::Relaxed);
     let storms0 = irq::stats().storms;
-    let (mut got, mut held, mut lat) = (0u32, true, Latency::<ALARMS>::new());
+    let (mut got, mut held, mut lat, mut rescued) = (0u32, true, Latency::<ALARMS>::new(), 0u32);
     for _ in 0..ALARMS {
         let Some(now) = alarm::now() else { break };
         let target = now + ALARM_TICKS;
         alarm::arm(target);
         let _ = irq::ack(id, BENCH);
-        let Some(at) = wait_for(id) else { break };
-        lat.push(at.saturating_sub(target).min(u32::MAX as u64) as u32);
+        let Some((at, tick)) = wait_for(id) else { break };
+        let l = at.saturating_sub(target).min(u32::MAX as u64) as u32;
+        rescued += k::rescued(tick, l, SLOW_TICKS) as u32;
+        lat.push(l);
         // Before the clear the source still stands: the line must stay masked, and a poll must not deliver it again.
         held &= alarm::fired() && masked(id) && irq::poll() == 0 && irq::take(BENCH) == 0;
         alarm::clear();
@@ -163,15 +172,18 @@ fn timer(t: &mut Tally) {
     alarm::disarm();
     let storms = irq::stats().storms - storms0;
     let freed = irq::release(id, BENCH).is_ok() && intmtx::map(Core::C0, src::SYSTIMER_TARGET2 as usize) == 0;
+    let sum = lat.summary();
+    let fast = k::latency_ok(sum, rescued, P99_MAX_TICKS);
     record(
         t,
         "irq.timer",
-        Some(got == ALARMS as u32 && held && storms == 0 && freed),
+        Some(got == ALARMS as u32 && held && storms == 0 && fast && freed),
         format_args!(
-            "source {} on id {id}: {got} of {ALARMS} alarms delivered, {}; held masked until acked: {held}; storm \
-             windows {storms}; released: {freed}",
+            "source {} on id {id}: {got} of {ALARMS} alarms delivered, {}; {rescued} rescued by the tick, p99 within \
+             {} us: {fast}; held masked until acked: {held}; storm windows {storms}; released: {freed}",
             src::SYSTIMER_TARGET2,
-            Lat(lat.summary())
+            Lat(sum),
+            P99_MAX_TICKS / 16
         ),
     );
 }
@@ -199,7 +211,7 @@ fn gpio_row(t: &mut Tally) {
     let _ = irq::ack(id, BENCH);
     WORST_PASS.store(0, Ordering::Relaxed);
     let storms0 = irq::stats().storms;
-    let (mut got, mut levels, mut lat) = ([0u32; 2], [0u32; 2], Latency::<FLIPS>::new());
+    let (mut got, mut levels, mut lat, mut rescued) = ([0u32; 2], [0u32; 2], Latency::<FLIPS>::new(), 0u32);
     for i in 0..FLIPS {
         let up = i % 2 == 0;
         // Paced under the storm limit (bench d152e397: back-to-back flips ran ~60 per ms, the line was throttled and
@@ -210,10 +222,12 @@ fn gpio_row(t: &mut Tally) {
         pad(if up { gpio::Pull::Up } else { gpio::Pull::Down });
         let at = wait_for(id);
         // The service: which pin, then clear it at the GPIO block, then ack the line.
-        if let Some(at) = at.filter(|_| gpio::irq_pending(PIN)) {
+        if let Some((at, tick)) = at.filter(|_| gpio::irq_pending(PIN)) {
             got[up as usize] += 1;
             levels[up as usize] += (gpio::level_in(PIN) == up) as u32;
-            lat.push(at.saturating_sub(raised).min(u32::MAX as u64) as u32);
+            let l = at.saturating_sub(raised).min(u32::MAX as u64) as u32;
+            rescued += k::rescued(tick, l, SLOW_TICKS) as u32;
+            lat.push(l);
         }
         // Past the edge (a pull flip settles in well under 1 us) before the clear, so one flip is one delivery.
         hw::uart::spin(2_000);
@@ -225,22 +239,25 @@ fn gpio_row(t: &mut Tally) {
     let _ = gpio::set_pad_raw(PIN, mux0);
     let half = FLIPS as u32 / 2;
     let storms = irq::stats().storms - storms0;
-    let ok = got == [half, half] && levels == [half, half] && storms == 0 && freed;
+    let sum = lat.summary();
+    let fast = k::latency_ok(sum, rescued, P99_MAX_TICKS);
+    let ok = got == [half, half] && levels == [half, half] && storms == 0 && fast && freed;
     record(
         t,
         "irq.gpio",
         Some(ok),
         format_args!(
             "GPIO{PIN} pull flips, source {} on id {id}: level at pull-down {}; delivered {} of {half} rising, {} of \
-             {half} falling, pad level as pulled {} / {}; {} (raise = the pull write); storm windows {storms}; \
-             released: {freed}",
+             {half} falling, pad level as pulled {} / {}; {} (raise = the pull write); {rescued} rescued by the \
+             tick, p99 within {} us: {fast}; storm windows {storms}; released: {freed}",
             src::GPIO_INTR0,
             level0 as u8,
             got[1],
             got[0],
             levels[1],
             levels[0],
-            Lat(lat.summary())
+            Lat(sum),
+            P99_MAX_TICKS / 16
         ),
     );
 }
