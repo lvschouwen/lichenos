@@ -79,8 +79,7 @@ impl<O: Os> Notify<O> {
         self.0.os.int(sys::NOTIFY_SIGNAL, [self.0.h as usize, bits as usize, 0, 0]).map(drop)
     }
     /// Blocks up to `timeout_us` (`calls::TIMEOUT_POLL` polls, `TIMEOUT_FOREVER` waits) and takes the signalled bits;
-    /// 0 when the time ran out first. (The ABI does not say whether an expired wait answers 0 or ETIMEDOUT; both
-    /// read as "no bits" here.)
+    /// 0 when the time ran out first (the kernel answers ETIMEDOUT, abi.md "Kernel objects").
     pub fn wait(&self, timeout_us: u32) -> Result<u32> {
         match self.0.os.int(sys::EVENT_WAIT, [self.0.h as usize, timeout_us as usize, 0, 0]) {
             Ok(bits) => Ok(bits as u32 & calls::NOTIFY_BITS),
@@ -106,8 +105,8 @@ impl<O: Os> Timer<O> {
         let os = notify.0.os;
         create(os, sys::TIMER_CREATE, [notify.0.h as usize, bits as usize, 0, 0], Kind::Timer).map(Timer)
     }
-    /// Arms the timer for `deadline_us` of `time_mono`, then every `period_us` (0: once). The contract does not say
-    /// whether the deadline is absolute; the SDK treats it as absolute TIME_MONO microseconds.
+    /// Arms the timer for `deadline_us`, absolute TIME_MONO microseconds (a deadline already past fires at once), then
+    /// every `period_us` (0: once; missed periods coalesce into one signal). The timer keeps its notification alive.
     pub fn set(&self, deadline_us: u64, period_us: u32) -> Result<()> {
         let a = [self.0.h as usize, deadline_us as u32 as usize, (deadline_us >> 32) as usize, period_us as usize];
         self.0.os.int(sys::TIMER_SET, a).map(drop)

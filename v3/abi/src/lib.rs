@@ -92,6 +92,8 @@ pub mod err {
     pub const ENOTDIR: isize = -20;
     pub const EISDIR: isize = -21;
     pub const ENOSPC: isize = -28;
+    /// #625: SEND or CALL on an endpoint nobody can receive on any more, or a CALL whose server ended.
+    pub const EPIPE: isize = -32;
     pub const EROFS: isize = -30;
     pub const ERANGE: isize = -34;
     pub const ENAMETOOLONG: isize = -36;

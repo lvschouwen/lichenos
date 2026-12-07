@@ -15,6 +15,7 @@ use core::mem::MaybeUninit;
 use lichen_kcore::account::{over_cycles, reclaim_ranges, Meter};
 use lichen_kcore::forward::Calls;
 use lichen_kcore::grant::{Grant, Pids};
+use lichen_kcore::objects::Objects;
 use lichen_kcore::sched::{over_budget, pick_next};
 use lichen_kcore::view::View;
 
@@ -264,6 +265,8 @@ pub struct Kernel {
     pub idle: Option<usize>,
     pub ticks: u64,
     pub handles: Handles<MAX_PROCS>,
+    /// Notifications, timers, endpoints and the processes' waits on them (#625, `objects`).
+    pub objects: Objects<MAX_PROCS>,
     /// Each place's generation: never reset with a stage, so a pid is never reused within a boot (`reset`).
     pub pids: Pids<MAX_PROCS>,
     #[cfg(feature = "check")]
@@ -352,6 +355,7 @@ impl Kernel {
             at!((*p).idle).write(None);
             at!((*p).ticks).write(0);
             Handles::init_at(at!((*p).handles));
+            Objects::init_at(at!((*p).objects));
             // MAX_PROCS * HARTS places fit a pid (asserted at MAX_PROCS)
             at!((*p).pids).write(Pids::of_hart(hart).expect("MAX_PROCS * HARTS places fit a pid"));
             #[cfg(feature = "check")]
@@ -383,11 +387,13 @@ impl Kernel {
     /// Back to the boot state (core 0 before it fills core 1's table), in place.
     #[cfg(all(feature = "esp32p4", feature = "check"))]
     pub fn reset(&mut self) {
-        let (calls, wakes, pids) = (self.calls.carry(), self.wakes, self.pids);
+        let (calls, wakes, pids, badges) = (self.calls.carry(), self.wakes, self.pids, self.objects.badges());
         // SAFETY: `self` is a valid, exclusive Kernel; init_at overwrites it field by field, nothing needs a drop.
         unsafe { Self::init_at(self, 0) };
         // The pids go on (a pid is never reused within a boot) and keep this hart's numbering.
         self.pids = pids;
+        // A badge is never reused within a boot either.
+        self.objects.carry_badges(badges);
         // Sequence numbers go on across stages: a reply left over from the last stage can never wake this one's calls.
         self.calls = calls;
         self.wakes = wakes;
@@ -403,6 +409,7 @@ fn fields_written(k: &Kernel) {
         idle: _,
         ticks: _,
         handles: _,
+        objects: _,
         pids: _,
         #[cfg(feature = "check")]
             sup: _,
@@ -513,7 +520,8 @@ pub fn end_proc(k: &mut Kernel, i: usize, why: End) {
     p.ended_tick = k.ticks;
     // A call in flight is forgotten: its late reply is stale and cannot wake the next process in this slot.
     k.calls.cancel(i);
-    k.handles.release_owner(i);
+    // its waits, its handles (their generation moves on, so copies fail) and the objects they held; its callers wake
+    crate::objects::release(k, i);
     if k.procs[i].psram {
         // A PSRAM process always gives its view back: core 0's reaper frees and zeroes its blocks once this hart
         // published the drop (#664). Zeroing 128 KB here, in the trap with the tick masked, is not this hart's job.
@@ -562,6 +570,7 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
         if platform::is_timer_irq(code) {
             platform::timer_rearm();
             k.ticks += 1;
+            crate::objects::expire(k);
             let p = &mut k.procs[cur];
             p.ticks += 1;
             if Some(cur) != k.idle && over_budget(p.ticks, p.budget) {
@@ -736,6 +745,8 @@ pub fn wait_ready(k: &mut Kernel, mut each: impl FnMut(&mut Kernel)) {
         if tick {
             platform::timer_rearm();
             k.ticks += 1;
+            // a process blocked on a timer or a timeout wakes here when nothing else runs (#625)
+            crate::objects::expire(k);
         }
         // The doorbell is cleared before `each` reads the queues (`lichen_kcore::ipi::take`).
         crate::smp::idle_woke(k, tick);

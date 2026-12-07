@@ -47,6 +47,16 @@ pub fn now_us() -> u64 {
     e.us_at(hw::clint::mtime())
 }
 
+/// `now_us` on either hart (#625: TIME_MONO, timers and IPC timeouts run on core 1). The epoch is written by core 0
+/// only before core 1 starts (`switch` halts otherwise), and core 1's start orders after those writes, so on core 1 it
+/// is read-only data.
+pub fn mono_us() -> u64 {
+    // SAFETY: as above: no write to EPOCH can happen once core 1 runs, and before that only core 0 runs; the copy
+    // ends the borrow at once.
+    let e = unsafe { *EPOCH.get() };
+    e.us_at(hw::clint::mtime())
+}
+
 pub fn us_to_ticks(us: u64) -> u64 {
     timebase::us_to_ticks(us, hz())
 }

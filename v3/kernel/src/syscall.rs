@@ -6,10 +6,11 @@
 //! never the U pointer.
 use crate::kprint;
 use crate::loader::STACK_RESERVE;
-use crate::sched::{end_proc, End, Kernel, Pcb};
+use crate::sched::{end_proc, End, Kernel, Pcb, State};
 use lichen_abi::kobj::{copy_out_len, MemInfo, ProcInfo};
 use lichen_abi::{err, sys, WRITE_MAX};
 use lichen_kcore::forward::{user_range, Dir};
+use lichen_kcore::objects::Step;
 use lichen_kcore::syscall::{abi_query, gate, Checked};
 
 /// Core 1 has no console of its own (its UART path is a raw busy-wait, about 23 ms for a full WRITE with interrupts
@@ -27,6 +28,10 @@ fn forward_write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Option<b
 /// What a handler did: a result for a0, or the caller gave up the CPU (it set a0 itself, or never returns).
 enum Out {
     Ret(isize),
+    /// A u64 in a0 (low) and a1 (high): `calls::Ret::Pair`.
+    Pair(u64),
+    /// The caller waits on an object (#625): it does not run until kcore wakes it.
+    Block,
     GaveUp,
     Stays,
 }
@@ -41,9 +46,19 @@ pub fn dispatch(k: &mut Kernel, cur: usize) -> bool {
     };
     match out {
         Out::Ret(v) => {
-            // a0 only: no wired call returns a pair (kcore `no_wired_call_is_a_pair`), so a1 stays the caller's
+            // a0 only: TIME_MONO, the one wired pair (kcore `only_time_mono_is_a_pair`), returns as `Pair`
             k.procs[cur].ctx.regs[10] = v as usize;
             false
+        }
+        Out::Pair(v) => {
+            k.procs[cur].ctx.regs[10] = v as u32 as usize;
+            k.procs[cur].ctx.regs[11] = (v >> 32) as u32 as usize;
+            false
+        }
+        Out::Block => {
+            // woken by kcore (`objects::Mach::wake`) with its result in a0
+            k.procs[cur].state = State::Blocked;
+            true
         }
         Out::GaveUp => true,
         Out::Stays => false,
@@ -53,6 +68,12 @@ pub fn dispatch(k: &mut Kernel, cur: usize) -> bool {
 /// The handler of a call `gate` passed.
 fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
     let [a0, a1, ..] = c.a;
+    if let Some(step) = crate::objects::call(k, cur, c.call.nr, c.a, c.obj) {
+        return match step {
+            Step::Done(v) => Out::Ret(v),
+            Step::Block => Out::Block,
+        };
+    }
     Out::Ret(match c.call.nr {
         sys::EXIT => {
             end_proc(k, cur, End::Exit(a0 as isize));
@@ -67,7 +88,7 @@ fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
         sys::SBRK => sbrk(&mut k.procs[cur], a0 as isize),
         sys::HANDLE_OPEN => k.handles.open(cur),
         sys::HANDLE_USE => 0,
-        sys::HANDLE_CLOSE => k.handles.close(cur, a0),
+        sys::TIME_MONO => return Out::Pair(crate::objects::now_us()),
         sys::ABI_QUERY => abi_query(a0, a1),
         sys::PROC_INFO => proc_info(k, cur, a0, a1),
         sys::MEMINFO => meminfo(&k.procs[cur], a0, a1),
