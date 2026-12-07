@@ -59,7 +59,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
 ## Live (2026-12-07, wave 2 running)
-- Full open state: #724 (wave table in the 2026-12-07 comment). v3 = 36bbb04a. Hold: no flash/OTA until C1 works.
+- Full open state: #724 (wave table in the 2026-12-07 comment). v3 = 898529e2 (#725 merged). Flash hold lifted (owner 12-07: full badge access, flash freely; no C6 backups).
 - Running (lichen-implementer, base 36bbb04a): impl-624d wt-2 feat/624-kernel-dispatch (Opus), impl-720 wt-3 feat/720-c6-recovery (Opus), impl-723 wt-4 feat/723-c-ref-slave, impl-630 wt-5 feat/630-fat-service, impl-627 wt-6 feat/627-rust-sdk, impl-725 wt-7 fix/725-bench-cli-prod.
 - Side lane #648 prefetch (timeboxed to 12-08): impl-648p wt-8 exp/648-prefetch (Sonnet). Phase A = build, then review before any hardware run; Phase B = load-ram runs after main's go. Results go on #648, nothing merges to prod.
 - Merge order: #725, #630, #627, #723, then #624d and #720 (lichen-reviewer pass each). Registry files: v3/Cargo.toml, Cargo.lock, THIRD_PARTY_NOTICES.txt, kernel main.rs mod list, v3/check.sh.
