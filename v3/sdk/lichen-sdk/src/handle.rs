@@ -134,8 +134,9 @@ impl<O: Os> Shm<O> {
     /// A region received from a service (a gfx surface).
     ///
     /// # Safety
-    /// `len` must be the size of the object behind `h` (the service said so, and the kernel mapped no more): a larger
-    /// `len` would let a mapping's slice run past the object.
+    /// `len` must be the size of the object behind `h` (the service said so). `map` refuses a `len` larger than the
+    /// length the kernel mapped (SHM_MAP's a1), so a wrong `len` cannot reach past the object; the function stays
+    /// `unsafe` for the callers written before that.
     pub unsafe fn from_handle(h: Handle<O>, len: usize) -> Self {
         Shm { h, len }
     }
@@ -161,7 +162,13 @@ impl<O: Os> Shm<O> {
         if !rights::allows(self.h.rights, need) {
             return Err(Error::PERM);
         }
-        let addr = ret(self.h.os.call(sys::SHM_MAP, [self.h.h as usize, p as usize, 0, 0, 0, 0]).0)?;
+        let (a0, mapped) = self.h.os.call(sys::SHM_MAP, [self.h.h as usize, p as usize, 0, 0, 0, 0]);
+        let addr = ret(a0)?;
+        // a1 is the length the kernel mapped: a slice longer than that would run past the object (sdk.md gap 8)
+        if mapped < self.len {
+            let _ = self.h.os.int(sys::SHM_UNMAP, [self.h.h as usize, 0, 0, 0]);
+            return Err(Error::PROTO);
+        }
         Ok(Mapping { shm: self, addr, writable: p & prot::WRITE != 0 })
     }
 }
@@ -357,6 +364,18 @@ mod tests {
         let mut ro = unsafe { Shm::from_handle(shm.handle().dup(rights::READ | rights::MAP).unwrap(), 64) };
         assert!(ro.map(prot::READ).is_ok());
         assert_eq!(ro.map(prot::ALL).unwrap_err(), Error::PERM);
+    }
+
+    /// sdk.md gap 8: a `len` larger than the object is refused at map time, the mapping is undone.
+    #[test]
+    fn a_length_past_the_mapped_object_is_refused() {
+        let os = MockOs::new();
+        let shm = Shm::new(&os, 64).unwrap();
+        let raw = shm.handle().raw();
+        // SAFETY: deliberately wrong (the object is 64 bytes): `map` must refuse it.
+        let mut big = unsafe { Shm::from_handle(shm.handle().dup(rights::READ | rights::MAP).unwrap(), 4096) };
+        assert_eq!(big.map(prot::READ).unwrap_err(), Error::PROTO);
+        assert_eq!(os.mapped_count(raw), 0, "undone");
     }
 
     #[test]

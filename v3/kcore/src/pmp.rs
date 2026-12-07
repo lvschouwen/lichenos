@@ -114,6 +114,52 @@ impl Plan {
     }
 }
 
+/// The first of the entries a shared-memory window takes (#626). Entries 0-1 hold text and data, 2-3 stack and heap
+/// (#750); the four windows are pinned to 4-7, so a revoked window is one cfg byte going OFF in pmpcfg1 and a free
+/// slot is always the same entry.
+pub const WINDOW_FIRST: usize = 4;
+pub const WINDOWS: usize = 4;
+const _: () = assert!(WINDOW_FIRST + WINDOWS <= DYN_BUDGET);
+
+impl Plan {
+    /// The plan with entries `WINDOW_FIRST..` OFF.
+    pub fn cleared_windows(mut self) -> Plan {
+        (WINDOW_FIRST..WINDOW_FIRST + WINDOWS).for_each(|i| self.entries[i] = Entry::OFF);
+        self
+    }
+    /// Put `windows` in entries `WINDOW_FIRST..`: each is one NAPOT entry (R or R+W, never X) or OFF. Atomic: on an
+    /// error the plan is unchanged. Refused when the base plan reaches into those entries (`used() > WINDOW_FIRST`),
+    /// when a window is not NAPOT-shaped at `gran`, or overlaps a base entry or another window (so "a byte is granted
+    /// iff it lies in a region" stays unambiguous). Entries OFF in a base plan stay the planner's.
+    pub fn set_windows(&mut self, windows: &[Option<Region>; WINDOWS], gran: u32) -> Result<(), PlanError> {
+        if self.used > WINDOW_FIRST {
+            // those entries are the base plan's: leave them, unless a window wants one
+            return if windows.iter().all(Option::is_none) { Ok(()) } else { Err(PlanError::Budget) };
+        }
+        let mut next = self.entries;
+        let mut seen = [(0u64, 0u64); WINDOWS];
+        for (k, w) in windows.iter().enumerate() {
+            next[WINDOW_FIRST + k] = Entry::OFF;
+            let Some(r) = w else { continue };
+            check_region(r, gran)?;
+            if r.perm & X != 0 {
+                return Err(PlanError::BadPerm);
+            }
+            let e = napot_entry(r, gran).ok_or(PlanError::Unaligned)?;
+            let range = (r.base as u64, r.end);
+            let base_hit =
+                (0..self.used).any(|i| entry_range(&self.entries, i).is_some_and(|(a, b)| a < range.1 && range.0 < b));
+            if base_hit || seen[..k].iter().any(|&(a, b)| a < range.1 && range.0 < b) {
+                return Err(PlanError::Overlap);
+            }
+            seen[k] = range;
+            next[WINDOW_FIRST + k] = e;
+        }
+        self.entries = next;
+        Ok(())
+    }
+}
+
 fn check_region(r: &Region, gran: u32) -> Result<(), PlanError> {
     if r.end <= r.base as u64 || r.end > SPACE {
         return Err(PlanError::BadRange);

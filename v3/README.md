@@ -19,7 +19,7 @@ under a small Rust kernel that survives every misbehaving app? It is kept off th
 ## Status
 | Where | Result | What it proves |
 |---|---|---|
-| QEMU virt (rv32, 16 PMP, G=4 B) | 27/27 pass, B alive after every case | the kernel logic and the PMP model per the RISC-V spec |
+| QEMU virt (rv32, 16 PMP, G=4 B) | 28/28 pass, B alive after every case | the kernel logic and the PMP model per the RISC-V spec |
 | ESP32-P4 rev v1.0 | not run | nothing yet: the silicon question is open (#604) |
 
 Not covered: DMA masters, the second HP core, the LP core, cache/MMU aliases, interrupts other than the timer.
