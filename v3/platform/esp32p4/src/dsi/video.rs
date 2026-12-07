@@ -102,6 +102,9 @@ pub const CH0_CTL0: usize = CH0 + 0x18;
 pub const CH0_CTL1: usize = CH0 + 0x1C;
 pub const CH0_CFG0: usize = CH0 + 0x20; // src_multblk_type [1:0], dst_multblk_type [3:2]
 pub const CH0_CFG1: usize = CH0 + 0x24;
+/// The first list item's address (`loc0` [31:6], `lms` b0 the master it is fetched through), list mode only (#632).
+pub const CH0_LLP0: usize = CH0 + 0x28;
+const CH0_LLP1: usize = CH0 + 0x2C;
 /// `cmpltd_blk_tfr_size` [21:0]: items done in the current block.
 pub const CH0_STATUS0: usize = CH0 + 0x30;
 const CH0_INT_ST_ENA0: usize = CH0 + 0x80;
@@ -136,6 +139,29 @@ const CFG1_MASK: u32 = 0x7 | (1 << 3) | (1 << 4) | (3 << 12) | (7 << 17) | (0xF 
 pub const CFG1: u32 = 1 | (1 << 17) | (4 << 23) | (1 << 27);
 /// cfg lo: RELOAD on both sides (src_multblk_type 1, dst_multblk_type 1).
 pub const CFG0_RELOAD: u32 = 0x5;
+/// cfg lo: linked list on both sides (src_multblk_type 3, dst_multblk_type 3): the #632 ring probe.
+pub const CFG0_LIST: u32 = 0xF;
+/// A list item's CTL hi `shadowreg_or_lli_valid` (b31) and `_last` (b30).
+pub const LLI_VALID: u32 = 1 << 31;
+pub const LLI_LAST: u32 = 1 << 30;
+/// The list-item master: 1, memory (the same as the source, `CTL_LO` sms).
+const LLI_MASTER: u32 = 1;
+/// A list item: 64 bytes, 64-byte aligned (`dw_gdma_link_list_item_t`); CTL hi is word 9.
+pub const LLI_BYTES: u32 = 64;
+pub const LLI_CTL_HI_WORD: usize = 9;
+
+/// The words of one list item of the scan-out ring (#632 probe, IDF's `dw_gdma_link_list_item_t` layout): a frame from
+/// `sar`, `items` 64-bit items into the bridge, then the item at `next` (64-byte aligned), valid and not last.
+pub const fn lli_words(sar: u32, next: u32, items: u32) -> [u32; 16] {
+    let mut w = [0u32; 16];
+    w[0] = sar;
+    w[2] = BRIDGE_FIFO;
+    w[4] = items - 1;
+    w[6] = (next & !0x3F) | LLI_MASTER;
+    w[8] = CTL_LO;
+    w[LLI_CTL_HI_WORD] = CTL_HI | LLI_VALID;
+    w
+}
 pub const RESET_US: u64 = 1_000;
 
 /// What was programmed, read back, for one row.
@@ -171,10 +197,12 @@ pub enum VideoFail {
 pub struct Source {
     addr: u32,
     items: u32,
+    /// The first list item's address in list mode (#632 ring probe); 0 for RELOAD mode.
+    lli: u32,
 }
 impl From<&crate::dma::ScanoutBuf> for Source {
     fn from(fb: &crate::dma::ScanoutBuf) -> Source {
-        Source { addr: fb.addr().get(), items: fb.len() / 8 }
+        Source { addr: fb.addr().get(), items: fb.len() / 8, lli: 0 }
     }
 }
 impl Source {
@@ -186,10 +214,24 @@ impl Source {
     pub const fn items(&self) -> u32 {
         self.items
     }
+    /// List mode from `fb`'s ring item (#632 probe; `ScanoutBuf::write_lli` wrote it and the kernel wrote it back).
+    pub fn ring(fb: &crate::dma::ScanoutBuf) -> Source {
+        Source { lli: fb.addr().get() + crate::dma::LLI_OFF, ..Source::from(fb) }
+    }
+    /// `a`'s byte offset inside this source's frame (SAR read while the engine runs on it); None outside it.
+    pub fn offset_of(&self, a: crate::dma::FbAddr) -> Option<u32> {
+        let off = a.get().wrapping_sub(self.addr);
+        (off < self.items * 8).then_some(off)
+    }
+    /// The host tests' list-mode source.
+    #[cfg(test)]
+    pub(crate) const fn ring_for_test(addr: u32, lli: u32) -> Source {
+        Source { addr, items: FRAME_ITEMS, lli }
+    }
     /// The host tests' framebuffer: the reserved region's cached alias and one frame.
     #[cfg(test)]
     pub(crate) const fn for_test(addr: u32) -> Source {
-        Source { addr, items: FRAME_ITEMS }
+        Source { addr, items: FRAME_ITEMS, lli: 0 }
     }
 }
 
@@ -204,9 +246,12 @@ fn gdma_reset(hw: &mut impl Hw) -> Result<(), VideoFail> {
     Ok(())
 }
 
-/// Channel 0 in reload mode over `src`; not enabled yet.
+/// Channel 0 in reload mode over `src` (or list mode from its ring item, #632 probe); not enabled yet.
 fn gdma_channel(hw: &mut impl Hw, src: Source) -> Result<(), VideoFail> {
     modify(hw, CH0_CFG1, CFG1_MASK, CFG1);
+    if src.lli != 0 {
+        return gdma_list(hw, src);
+    }
     modify(hw, CH0_CFG0, 0xF, CFG0_RELOAD);
     hw.write(CH0_SAR0, src.addr);
     hw.write(CH0_SAR1, 0);
@@ -224,6 +269,23 @@ fn gdma_channel(hw: &mut impl Hw, src: Source) -> Result<(), VideoFail> {
         && hw.read(CH0_BLOCK_TS0) & 0x3F_FFFF == src.items - 1
         && hw.read(CH0_CFG0) & 0xF == CFG0_RELOAD;
     ok.then_some(()).ok_or(VideoFail::Program(hw.read(CH0_SAR0)))
+}
+
+/// List mode: SAR, DAR, BLOCK_TS and CTL come from the list items the channel fetches; only the first item's
+/// address is programmed (through master 1, memory).
+fn gdma_list(hw: &mut impl Hw, src: Source) -> Result<(), VideoFail> {
+    modify(hw, CH0_CFG0, 0xF, CFG0_LIST);
+    hw.write(CH0_LLP0, (src.lli & !0x3F) | LLI_MASTER);
+    hw.write(CH0_LLP1, 0);
+    hw.write(CH0_INT_ST_ENA0, CH0_ERRORS | BLOCK_DONE | CH_STOP_EVENTS);
+    hw.write(CH0_INT_SIG_ENA0, 0);
+    let ok = hw.read(CH0_LLP0) & !0x3F == src.lli & !0x3F && hw.read(CH0_CFG0) & 0xF == CFG0_LIST;
+    ok.then_some(()).ok_or(VideoFail::Program(hw.read(CH0_LLP0)))
+}
+
+/// SAR now, opaque: where the engine reads (it tracks the transfer while the channel runs, bench 2026-12-03).
+pub fn sar(hw: &mut impl Hw) -> crate::dma::FbAddr {
+    crate::dma::FbAddr::new(hw.read(CH0_SAR0))
 }
 
 fn host_dpi(hw: &mut impl Hw) -> Result<(), VideoFail> {
@@ -268,7 +330,8 @@ pub fn start(hw: &mut impl Hw, src: Source) -> Result<VideoReport, VideoFail> {
     let sar = hw.read(CH0_SAR0);
     let mut r = VideoReport {
         sar: crate::dma::FbAddr::new(sar),
-        sar_ok: sar == src.addr,
+        // List mode loads SAR from the first item at the enable.
+        sar_ok: sar == src.addr || src.lli != 0,
         dar: hw.read(CH0_DAR0),
         block_ts: hw.read(CH0_BLOCK_TS0),
         ctl: (hw.read(CH0_CTL0), hw.read(CH0_CTL1)),

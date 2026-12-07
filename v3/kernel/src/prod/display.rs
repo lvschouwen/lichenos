@@ -15,7 +15,7 @@ use hw::dsi::{video, watch, Event, Hw};
 use lichen_kcore::check::Verdict::{Fail, Info, Pass};
 
 /// The board behind `hw::dsi::Hw`: MMIO, the GPIO pads and the kernel's timebase (mtime, measured against SYSTIMER).
-struct Board;
+pub(super) struct Board;
 impl Hw for Board {
     fn read(&mut self, addr: usize) -> u32 {
         // SAFETY: `hw::dsi` reads only the registers of its `regs` module (PMU, eFuse read data, HP_SYS_CLKRST, the DSI
@@ -95,6 +95,23 @@ pub(super) fn frames() -> u32 {
     *n
 }
 
+/// Run `f` on both framebuffers while scan-out runs (#632 ring probe, which owns both at boot). The same rules as
+/// `with_live`.
+#[cfg(feature = "ring-probe")]
+pub(super) fn with_both<R>(f: impl FnOnce(&mut ScanoutBuf, &mut ScanoutBuf) -> R) -> Option<R> {
+    // SAFETY: as `with_live`; FB and FB1 are two statics, so the two `&mut` are distinct.
+    unsafe {
+        if *IN_LIVE.get() || WATCH.get().is_none() {
+            return None;
+        }
+        let (a, b) = (FB.get().as_mut()?, FB1.get().as_mut()?);
+        *IN_LIVE.get() = true;
+        let r = f(a, b);
+        *IN_LIVE.get() = false;
+        Some(r)
+    }
+}
+
 /// The watch's underrun count (sample periods with an underrun latched), None with the display off. The graphics
 /// bench reads it instead of the latches, which the watch alone samples and clears.
 #[cfg(any(feature = "gfx-bench", feature = "compositor-bench"))]
@@ -169,7 +186,8 @@ fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
 
 /// Claim, draw and check the framebuffer; the scan-out source if all of it held.
 fn framebuffer() -> Option<video::Source> {
-    let [mut fb, fb1] = claim()?;
+    #[allow(unused_mut)] // FB1 is written only by the ring probe
+    let [mut fb, mut fb1] = claim()?;
     if let Err(why) = paint(&mut fb) {
         kcheck!("disp.fb", Fail, "{why}");
         return None;
@@ -189,7 +207,10 @@ fn framebuffer() -> Option<video::Source> {
     if !ok {
         return None;
     }
+    #[cfg(not(feature = "ring-probe"))]
     let src = video::Source::from(&fb);
+    #[cfg(feature = "ring-probe")]
+    let src = super::ringprobe::ring(&mut fb, &mut fb1)?;
     // SAFETY: core 0 at boot, the only access to FB and FB1 so far.
     unsafe {
         *FB.get() = Some(fb);

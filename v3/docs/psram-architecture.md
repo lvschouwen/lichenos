@@ -264,7 +264,7 @@ PSRAM rates at 360/120 (#648 C1 and C4, **never measured under scan-out**):
    - **N = 2** (2 MB) when the first renderer lands. Double buffering gives tear-free flips without racing the beam.
    - With the fixed carve gone, the room is there (§3.3; this closes #689 N1).
 2. **The memory design does not depend on how a flip is made.** Two mechanisms are possible:
-   - (a) rewrite the source address (SAR) while RELOAD mode runs: unverified, M-4;
+   - (a) rewrite the source address (SAR) while RELOAD mode runs: **ruled out** by M-4 (#632, bench 2026-12-07). The write is refused while the channel is enabled (`slvif_wronchen_err`) and comes back to core 0 as a store access fault;
    - (b) list mode with a per-frame ISR re-arm. IDF does this: `esp_lcd/dsi/esp_lcd_panel_dpi.c:83-99` re-arms the link list in `mipi_dsi_dma_trans_done_cb`. #628 is the fallback.
    - Either way the buffers are the same N pinned blocks.
 3. Only the display service writes a framebuffer, through the cached alias, with a row-exact write-back before the frame is shown (#689 L3).

@@ -1061,3 +1061,29 @@ fn a_watch_fed_by_the_frame_counter_still_sees_a_dead_engine() {
     assert_eq!(verdict, watch::Verdict::Dead(watch::Dead::Stalled));
     assert!(polls <= watch::STALLS_TO_DEAD + 1, "dead after {polls} polls");
 }
+
+// ---- #632 probe (c): list mode over a ring of two items --------------------------------------------------------------
+
+#[test]
+fn a_ring_item_is_a_valid_not_last_frame_into_the_bridge() {
+    let w = video::lli_words(0x4812_0000, 0x4801_FD00, video::FRAME_ITEMS);
+    assert_eq!((w[0], w[1], w[2], w[3]), (0x4812_0000, 0, video::BRIDGE_FIFO, 0));
+    assert_eq!(w[4], video::FRAME_ITEMS - 1);
+    assert_eq!(w[6], 0x4801_FD00 | 1, "next item through master 1 (memory)");
+    assert_eq!((w[8], w[video::LLI_CTL_HI_WORD]), (video::CTL_LO, video::CTL_HI | video::LLI_VALID));
+    assert_eq!(w[video::LLI_CTL_HI_WORD] & video::LLI_LAST, 0, "a ring never ends");
+    assert!(w[10..].iter().all(|v| *v == 0));
+    assert_eq!(video::lli_words(0, 0x4801_FD3F, 1)[6], 0x4801_FD00 | 1, "the low six bits are not an address");
+}
+
+#[test]
+fn a_ring_source_programs_list_mode_and_its_first_item_only() {
+    let mut f = Fake::new();
+    let src = video::Source::ring_for_test(0x4801_0000, 0x4801_0000 + crate::dma::LLI_OFF);
+    let r = up(&mut f, src, &mut |_| {});
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(f.regs[&video::CH0_CFG0] & 0xF, video::CFG0_LIST);
+    assert_eq!(f.regs[&video::CH0_LLP0], (0x4801_0000 + crate::dma::LLI_OFF) | 1);
+    assert!(f.wrote(video::CH0_SAR0).is_empty(), "SAR comes from the item, never written");
+    assert!(f.wrote(video::CH0_BLOCK_TS0).is_empty());
+}

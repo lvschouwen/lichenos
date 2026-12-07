@@ -169,6 +169,11 @@ impl DmaMap {
     }
 }
 
+/// Where a framebuffer's scan-out ring item lies (#632 probe): the first bytes of the region's slack after the frame,
+/// never scanned out, 128-byte aligned like the frame.
+pub const LLI_OFF: u32 = FRAME_BYTES;
+const _: () = assert!(LLI_OFF.is_multiple_of(64));
+
 /// The framebuffer's DMA alignment: one 16-beat burst of 64-bit items (the DW-GDMA source, #684), also the largest
 /// cache line.
 pub const FB_ALIGN: u32 = 128;
@@ -295,6 +300,19 @@ impl ScanoutBuf {
             return None;
         }
         Some(crate::psram::map::uncached_read32(a as usize - crate::psram::map::CACHED_BASE))
+    }
+    /// Write this buffer's scan-out ring item (#632 probe) at `LLI_OFF`: a frame from the buffer at `src`, then the item
+    /// of the buffer at `next` (both `addr()` of a `ScanoutBuf`). Through the cached alias: the caller writes
+    /// `[LLI_OFF, LLI_OFF + LLI_BYTES)` back before the engine may fetch it.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped; the slack holds nothing else.
+    pub unsafe fn write_lli(&mut self, src: FbAddr, next: FbAddr) {
+        let w = crate::dsi::video::lli_words(src.0, next.0 + LLI_OFF, FRAME_BYTES / 8);
+        let p = (self.addr + LLI_OFF) as *mut u32;
+        for (i, v) in w.iter().enumerate() {
+            core::ptr::write_volatile(p.add(i), *v);
+        }
     }
     /// One frame, `FRAME_BYTES` (720x720x2): the scan-out transfer length. Never the region (review-684 L2).
     pub const fn len(&self) -> u32 {
