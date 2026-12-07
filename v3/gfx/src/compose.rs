@@ -388,6 +388,19 @@ impl Compositor {
         damage.rects().iter().map(|r| self.compose_rect(*r, dst, &mut pixels)).sum()
     }
 
+    /// What a full compose shows at logical `(x, y)` now: the topmost shown surface's pixel there, or the background
+    /// (also for a missing or short picture, as `compose`). The reference the kernel checks a composed buffer against
+    /// (`comp.correct`), without a third framebuffer.
+    pub fn pixel_at<'p>(&self, x: i32, y: i32, mut pixels: impl FnMut(u32) -> Option<&'p [u16]>) -> u16 {
+        let here = Rect::new(x, y, 1, 1);
+        let Some(s) = self.stack().rev().find(|s| s.shown && !s.at.intersect(&here).is_empty()) else {
+            return BACKGROUND;
+        };
+        let (w, h) = (s.at.w as usize, s.at.h as usize);
+        let i = (y - s.at.y) as usize * w + (x - s.at.x) as usize;
+        pixels(s.id).filter(|p| p.len() >= w * h).map_or(BACKGROUND, |p| p[i])
+    }
+
     /// One damaged rectangle, in horizontal bands cut at the surfaces' top and bottom edges: in a band every shown
     /// surface covers whole rows or none, so from the top surface down each takes the stretches of the band still
     /// uncovered (a blit each), and what no surface covers is filled with the background. Nothing is drawn twice and
@@ -796,6 +809,39 @@ mod tests {
         let n = c.compose(1, &mut cnt, |_| Some(&pic[..]));
         assert_eq!(n, r1.area() + r2.area(), "buffer 1 missed frame 1's damage and has frame 2's");
         assert_eq!(c.compose(0, &mut Count(vec![0; (WIDTH * HEIGHT) as usize]), |_| Some(&pic[..])), r2.area());
+    }
+
+    /// Buffer age with motion: a surface moved every frame, composes alternating between the buffers; after each
+    /// compose its buffer equals a full redraw of the current scene (`pixel_at`), so no stale strip survives.
+    #[test]
+    fn a_moving_surface_leaves_no_stale_pixels_in_either_buffer() {
+        let mut c = Compositor::new();
+        let (a, b) = (c.create(1, 120, 90).unwrap(), c.create(2, 200, 200).unwrap());
+        let (mut pa, pb) = (picture(120, 90, 0x0A0A), picture(200, 200, 0x0B0B));
+        c.place(b, 2, 300, 300).unwrap();
+        c.present(a, 1).unwrap();
+        c.present(b, 2).unwrap();
+        let mut bufs = [vec![SENTINEL; (WIDTH * HEIGHT) as usize], vec![SENTINEL; (WIDTH * HEIGHT) as usize]];
+        for step in 0..12i32 {
+            if step > 0 {
+                c.place(a, 1, step * 37, step * 29).unwrap();
+                pa.iter_mut().for_each(|p| *p = p.wrapping_add(1));
+                c.damage(a, 1, Rect::new(0, 0, 120, 90)).unwrap();
+                c.present(a, 1).unwrap();
+            }
+            let i = step as usize % 2;
+            let pics = |id: u32| Some(if id == a { &pa[..] } else { &pb[..] });
+            c.compose(i, &mut frame(&mut bufs[i]), pics);
+            for y in (0..HEIGHT).step_by(3) {
+                for x in (0..WIDTH).step_by(3) {
+                    assert_eq!(
+                        at(&bufs[i], x, y),
+                        c.pixel_at(x as i32, y as i32, pics),
+                        "step {step} buf {i} ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

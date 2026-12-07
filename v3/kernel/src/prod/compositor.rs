@@ -74,6 +74,9 @@ struct State {
     /// flip: (checks, mismatches). A mismatch is a write into the buffer on the glass.
     front: Option<(usize, u32)>,
     front_checks: (u32, u32),
+    /// Each composed buffer's sampled rows against the scene computed from the surfaces (`expected_crc`):
+    /// (checks, mismatches). A mismatch is stale or wrong content about to be shown.
+    correct: (u32, u32),
     mem: [Option<(u32, SurfaceMem)>; SURFACES],
     clients: [Client; 2],
     stats: Stats,
@@ -188,6 +191,7 @@ fn start() -> bool {
         saw_front: false,
         front: None,
         front_checks: (0, 0),
+        correct: (0, 0),
         mem: [None; SURFACES],
         clients: [Client {
             owner: 0,
@@ -296,6 +300,19 @@ fn front_crc(fb: &ScanoutBuf) -> u32 {
     c.finish()
 }
 
+/// `front_crc` of what a full compose shows now, computed from the surfaces (lichen-gfx `pixel_at`), no framebuffer:
+/// physical row r, column c is logical (WIDTH - 1 - r, c).
+fn expected_crc(comp: &Compositor, mem: &[Option<(u32, SurfaceMem)>; SURFACES]) -> u32 {
+    let mut c = lichen_gfx::Crc32::new();
+    for row in CRC_ROWS {
+        let x = (lichen_gfx::WIDTH - 1 - row) as i32;
+        for y in 0..lichen_gfx::HEIGHT as i32 {
+            c.bytes(&comp.pixel_at(x, y, |id| pixels_of(mem, id)).to_le_bytes());
+        }
+    }
+    c.finish()
+}
+
 /// Point the ring at buffer `b` and write it back; false when the write-back failed.
 fn point(fb0: &mut ScanoutBuf, target: hw::dma::FbAddr) -> bool {
     // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
@@ -323,7 +340,7 @@ fn land(s: &mut State, now: u64) -> Option<bool> {
 /// Step 3: compose the back buffer, point the ring at it, queue the flip. None with the display not up; false when a
 /// write-back failed (the compositor stops).
 fn compose(s: &mut State, back: usize) -> Option<bool> {
-    let State { comp, mem, stats, flip, tears, composes, front, front_checks, .. } = s;
+    let State { comp, mem, stats, flip, tears, composes, front, front_checks, correct, .. } = s;
     display::with_both(|fb0, fb1| {
         let t0 = crate::timebase::now_us();
         let torn = scanning([fb0, fb1], back);
@@ -334,6 +351,9 @@ fn compose(s: &mut State, back: usize) -> Option<bool> {
             return false;
         }
         *tears += (torn || scanning([fb0, fb1], back)) as u32;
+        // What is about to be shown must be the scene, not a stale or partial one (buffer age, team-lead 2026-12-07).
+        correct.0 += 1;
+        correct.1 += (front_crc([&*fb0, &*fb1][back]) != expected_crc(comp, mem)) as u32;
         // The buffer on the glass must be as it was when its flip landed: nothing drew into it.
         if let Some((b, crc)) = *front {
             front_checks.0 += 1;
@@ -454,6 +474,13 @@ fn report(s: &mut State, now: u64) {
         if t == 0 && c > 0 && seen { Pass } else { Fail },
         "{t} composes of {c} since start ran while the engine read the buffer being drawn; {} flips landed; detector saw the engine on the front: {seen}",
         s.flip.flips
+    );
+    let (n, bad) = s.correct;
+    kcheck!(
+        "comp.correct",
+        if bad == 0 && n > 0 { Pass } else { Fail },
+        "{bad} of {n} composed buffers differed from the scene computed from the surfaces ({} sampled rows, CRC-32)",
+        CRC_ROWS.len()
     );
     let (n, bad) = s.front_checks;
     kcheck!(
