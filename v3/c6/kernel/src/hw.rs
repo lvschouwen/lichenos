@@ -64,6 +64,16 @@ pub fn rwdt_feed() {
     }
 }
 
+/// The crash-loop record as the stage left it this boot (its watchdog-reset count, for the diag line).
+pub fn boot_record_read() -> Option<boot_core::c6::BootRecord> {
+    let mut b = [0u8; boot_core::c6::BOOT_RECORD_LEN];
+    for (i, w) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // SAFETY: the record's LP SRAM words, reads.
+        *w = unsafe { rd(boot_core::c6::BOOT_RECORD_AT as usize + 4 * i) }.to_le_bytes();
+    }
+    boot_core::c6::BootRecord::from_bytes(&b)
+}
+
 /// The kernel ran healthy (10 s up): clear the stage's crash-loop count (boot_core::c6::BOOT_RECORD_AT, rev-735 L5).
 pub fn boot_record_clear() {
     let r = boot_core::c6::BootRecord::default().to_bytes();

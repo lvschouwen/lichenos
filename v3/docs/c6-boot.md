@@ -65,8 +65,19 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
   by `ecall`; notify wakes the highest-priority waiter (the longest waiting among equals) and preempts if it outranks
   the running thread; deadlines never wake early. `set_priority` re-evaluates preemption.
 - Threads today: idle (0), load (1, 30 ms busy / 70 ms asleep), ping and pong (2, a wait-queue round trip every
-  100 ms), heartbeat (3): every 10 s `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=.. stray=.. ipc=<done>/<sent>
-  ipc_miss=.. stack_free=<idle>,<load>,<hb>,<ping>,<pong>` (bytes never touched). Pass: done = sent, ipc_miss = 0.
+  100 ms), heartbeat (3): every 10 s the diag line and `c6 ipc done=.. sent=.. miss=..` (pass: done = sent, miss = 0).
+
+## Diag line (directive §7, `v3/c6/diag`)
+
+```
+c6 up s=<uptime> fw=<8 hex> rst=<n> cpu=<MHz measured> load=<%> flash=<qio|dio><MHz> sram_static=<B> sw=<n> pre=<n>
+  wdt_miss=<n> wd_resets=<n> stray=<n> [heap_free=<B> heap_min=<B> heap_big=<B>] stack_free=<B>,<B>,...
+```
+
+One line, fixed key order, fields only appended; a value the C6 cannot measure yet is left out (the heap fields
+appear with the heap). `stack_free` is per thread slot (idle, load, hb, ping, pong today). The UART carries it now; with
+the SDIO slave (N3) the same line is the payload of lichen-link's Diag channel (1), for the P4's line-based diag
+console: a proposal for the P4 side (#636 / N1).
 - At start the heartbeat sleeps 5 ms and prints `c6 sched: running, first wake at tick N`: the vector, the first
   switch, a sleep and its wake work.
 - Bench build `--features starve` (`target/kernel-c6-starve.bin`): load never sleeps, idle never runs after start;
@@ -87,6 +98,6 @@ The diag line appears only on DIO. `boot_ms` is the time from chip reset to the 
 ## Still to come under #735
 
 esp-radio's `SchedulerImplementation` on top of the threads (runtime task creation with stacks from a pool, the heap,
-the wait-queue implementation; blocked on the licence decision: esp-sync pulls `riscv` 0.15 and `riscv-pac`, ISC), the
-crash record in LP SRAM, the diag channel, the memory-map doc (cache options for rev v0.2, IRAM per path), the §4
+the wait-queue implementation; blocked on the licence decision: esp-sync pulls `riscv` 0.15 and `riscv-pac`, ISC),
+the diag line on the link (N3), the memory-map doc (cache options for rev v0.2, IRAM per path), the §4
 power note, XIP for the radio blobs, and the esp-radio passive scan spike.

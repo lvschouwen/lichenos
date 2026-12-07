@@ -1,0 +1,190 @@
+//! The C6's diag line (#735, directive §7): one `key=value` ASCII line with everything the P4's diag path needs to
+//! judge the C6's health. The kernel prints it on the UART every 10 s now; when the SDIO slave (N3) brings the link up,
+//! the same line goes out on lichen-link's Diag channel (channel 1) as its payload, so the P4 shows it unchanged in its
+//! existing line-based diag console. The wire use of channel 1 is a proposal for the P4 side (#636 / N1).
+//!
+//! Field order is fixed and new fields are only appended (the P4 parses by key, but a fixed order keeps lines
+//! comparable by eye). A value the C6 cannot measure yet is left out, never invented.
+//!
+//! `c6 up s=<uptime s> fw=<8 hex> rst=<reset reason> cpu=<MHz measured> load=<%> flash=<qio|dio><MHz>
+//!  sram_static=<B> sw=<switches> pre=<preemptions> wdt_miss=<ticks MWDT0 was not fed> wd_resets=<watchdog resets
+//!  before this boot> stray=<stray interrupts> [heap_free=<B> heap_min=<B> heap_big=<B>] stack_free=<B>,<B>,...`
+#![no_std]
+#![forbid(unsafe_code)]
+
+use boot_core::console::Console;
+
+/// The heap's numbers (low-water mark and largest free block); none until the C6 has a heap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Heap {
+    pub free: u32,
+    pub min_free: u32,
+    pub largest: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Snapshot<'a> {
+    pub uptime_s: u32,
+    pub fw_id: u32,
+    pub reset_reason: Option<u32>,
+    pub cpu_mhz: u32,
+    pub load_permille: u32,
+    /// From the stage's BootInfo; `None` without one.
+    pub flash: Option<(bool, u8)>,
+    /// SRAM the image, bss and stacks take (the link map), of 512 KB.
+    pub sram_static: u32,
+    pub switches: u32,
+    pub preemptions: u32,
+    pub wdt_miss: u32,
+    pub wd_resets: u32,
+    pub stray: u32,
+    pub heap: Option<Heap>,
+    /// Unused bytes per live thread (fill-pattern high-water marks), in thread-slot order.
+    pub stack_free: &'a [u32],
+}
+
+pub const PREFIX: &str = "c6 up s=";
+
+pub fn write_line<C: Console>(c: &mut C, s: &Snapshot) {
+    c.puts(PREFIX);
+    c.dec(s.uptime_s);
+    c.puts(" fw=");
+    for i in (0..8).rev() {
+        c.put(b"0123456789abcdef"[((s.fw_id >> (i * 4)) & 0xF) as usize]);
+    }
+    if let Some(r) = s.reset_reason {
+        c.puts(" rst=");
+        c.dec(r);
+    }
+    c.puts(" cpu=");
+    c.dec(s.cpu_mhz);
+    c.puts(" load=");
+    c.dec(s.load_permille / 10);
+    c.put(b'%');
+    if let Some((qio, mhz)) = s.flash {
+        c.puts(" flash=");
+        c.puts(if qio { "qio" } else { "dio" });
+        c.dec(mhz as u32);
+    }
+    for (k, v) in [
+        (" sram_static=", s.sram_static),
+        (" sw=", s.switches),
+        (" pre=", s.preemptions),
+        (" wdt_miss=", s.wdt_miss),
+        (" wd_resets=", s.wd_resets),
+        (" stray=", s.stray),
+    ] {
+        c.puts(k);
+        c.dec(v);
+    }
+    if let Some(h) = s.heap {
+        for (k, v) in [(" heap_free=", h.free), (" heap_min=", h.min_free), (" heap_big=", h.largest)] {
+            c.puts(k);
+            c.dec(v);
+        }
+    }
+    c.puts(" stack_free=");
+    for (i, v) in s.stack_free.iter().enumerate() {
+        if i > 0 {
+            c.put(b',');
+        }
+        c.dec(*v);
+    }
+    c.put(b'\n');
+}
+
+/// The longest line `write_line` can produce (all fields at their widest, `threads` stacks): a link frame or a UART
+/// buffer that holds this holds every line.
+pub const fn max_len(threads: usize) -> usize {
+    // fixed text and the widest numbers: u32 decimal 10 digits, fw 8 hex
+    let fixed = PREFIX.len() + 10 + " fw=".len() + 8 + " rst=".len() + 10 + " cpu=".len() + 10 + " load=".len() + 3 + 1;
+    let flash = " flash=".len() + 3 + 3;
+    let counters = " sram_static=".len()
+        + " sw=".len()
+        + " pre=".len()
+        + " wdt_miss=".len()
+        + " wd_resets=".len()
+        + " stray=".len()
+        + 6 * 10;
+    let heap = " heap_free=".len() + " heap_min=".len() + " heap_big=".len() + 3 * 10;
+    let stacks = " stack_free=".len() + threads * 11;
+    fixed + flash + counters + heap + stacks + 1
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::string::String;
+    use std::vec::Vec;
+
+    struct Buf(Vec<u8>);
+    impl Console for Buf {
+        fn put(&mut self, b: u8) {
+            self.0.push(b);
+        }
+    }
+    fn line(s: &Snapshot) -> String {
+        let mut b = Buf(Vec::new());
+        write_line(&mut b, s);
+        String::from_utf8(b.0).unwrap()
+    }
+
+    #[test]
+    fn the_line_has_every_field_in_order() {
+        let stacks = [812, 400, 2100, 600, 640];
+        let s = Snapshot {
+            uptime_s: 20,
+            fw_id: 0xba45_cc36,
+            reset_reason: Some(1),
+            cpu_mhz: 160,
+            load_permille: 305,
+            flash: Some((true, 80)),
+            sram_static: 31_606,
+            switches: 4_000,
+            preemptions: 12,
+            wdt_miss: 0,
+            wd_resets: 0,
+            stray: 0,
+            heap: None,
+            stack_free: &stacks,
+        };
+        assert_eq!(
+            line(&s),
+            "c6 up s=20 fw=ba45cc36 rst=1 cpu=160 load=30% flash=qio80 sram_static=31606 sw=4000 pre=12 wdt_miss=0 \
+             wd_resets=0 stray=0 stack_free=812,400,2100,600,640\n"
+        );
+    }
+
+    #[test]
+    fn unknown_values_are_left_out_and_the_heap_appears_when_there_is_one() {
+        let s = Snapshot { stack_free: &[], ..Default::default() };
+        let l = line(&s);
+        assert!(!l.contains("rst=") && !l.contains("flash=") && !l.contains("heap"), "{l}");
+        let h =
+            Snapshot { heap: Some(Heap { free: 1, min_free: 2, largest: 3 }), stack_free: &[], ..Default::default() };
+        assert!(line(&h).contains(" heap_free=1 heap_min=2 heap_big=3 stack_free=\n"));
+    }
+
+    #[test]
+    fn the_widest_line_fits_max_len() {
+        let stacks = [u32::MAX; 8];
+        let s = Snapshot {
+            uptime_s: u32::MAX,
+            fw_id: u32::MAX,
+            reset_reason: Some(u32::MAX),
+            cpu_mhz: u32::MAX,
+            load_permille: 1000,
+            flash: Some((false, 255)),
+            sram_static: u32::MAX,
+            switches: u32::MAX,
+            preemptions: u32::MAX,
+            wdt_miss: u32::MAX,
+            wd_resets: u32::MAX,
+            stray: u32::MAX,
+            heap: Some(Heap { free: u32::MAX, min_free: u32::MAX, largest: u32::MAX }),
+            stack_free: &stacks,
+        };
+        assert!(line(&s).len() <= max_len(8), "{} > {}", line(&s).len(), max_len(8));
+    }
+}
