@@ -195,7 +195,8 @@ impl Default for Xfer {
 }
 
 /// The time a transfer may take: its wire time twice over (9 bit times a byte, start and stop 2 more) plus 1 ms
-/// of slack, which also covers the controller's own SCL timeout firing first.
+/// of slack. The controller's own SCL timeout (`Timing::tout`, about 26 ms) is a backstop only: this deadline, about
+/// 1.2 ms for a 4-byte transaction at 400 kHz, always fires first.
 pub const fn budget_us(t: &Txn, bus_hz: u32) -> u64 {
     (2 * (9 * t.wire_bytes() as u64 + 4) * 1_000_000) / bus_hz as u64 + 1_000
 }

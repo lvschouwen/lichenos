@@ -33,6 +33,8 @@ pub enum StartError {
     Bus(hw::i2c::InitError),
     Irq(irq::Error),
     Pin,
+    /// `start` twice without a `stop`.
+    Running,
 }
 
 struct Input {
@@ -76,12 +78,14 @@ fn st() -> &'static mut Input {
 /// the chip's ~INT is wired to, if any.
 pub fn start(int_pin: Option<u32>) -> Result<(), StartError> {
     let s = st();
+    if s.running {
+        return Err(StartError::Running);
+    }
     hw::i2c::init(BUS_HZ).map_err(StartError::Bus)?;
     s.i2c_line = irq::claim(src::I2C0, INPUT, Trigger::Level, PRIO).map_err(StartError::Irq)?;
     s.int = None;
-    s.running = false;
     if let Err(e) = start_int(s, int_pin) {
-        stop();
+        release_lines(s);
         return Err(e);
     }
     s.xfer = Xfer::new();
@@ -112,9 +116,12 @@ fn start_int(s: &mut Input, int_pin: Option<u32>) -> Result<(), StartError> {
 pub fn stop() {
     let s = st();
     s.running = false;
+    release_lines(s);
+}
+
+fn release_lines(s: &mut Input) {
     hw::i2c::irq_enable(false);
     hw::i2c::abort();
-    // A claim that failed leaves nothing to release; `release` refuses a line that is not this owner's.
     let _ = irq::release(s.i2c_line, INPUT);
     if let Some((id, pin)) = s.int.take() {
         let _ = gpio::set_irq(pin, IntType::Off);
@@ -145,6 +152,9 @@ pub fn poll() {
     }
     pad_irq(s, got);
     if !s.xfer.busy() {
+        if s.kbd.take_bus_suspect() {
+            hw::i2c::clear_bus();
+        }
         let ms = (now / 1000) as u32;
         if let Some(t) = s.kbd.next(ms, done, &mut s.q) {
             begin(s, &t, now);
@@ -162,6 +172,10 @@ fn finish(s: &mut Input, r: Result<(), Error>) -> Result<u8, Error> {
         }
         Err(e) => {
             hw::i2c::abort();
+            // A cut transfer can leave a slave holding SDA: free it like IDF does after a timeout.
+            if matches!(e, Error::Timeout | Error::ArbLost) {
+                hw::i2c::clear_bus();
+            }
             Err(e)
         }
     }
@@ -210,6 +224,7 @@ pub struct Status {
     pub other_events: u32,
     pub int_kicks: u32,
     pub i2c_wakes: u32,
+    pub readbacks: u32,
 }
 
 pub fn status() -> Status {
@@ -222,6 +237,7 @@ pub fn status() -> Status {
         other_events: s.kbd.other_events(),
         int_kicks: s.int_kicks,
         i2c_wakes: s.i2c_wakes,
+        readbacks: s.kbd.readbacks(),
     }
 }
 
