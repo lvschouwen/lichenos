@@ -52,10 +52,6 @@ if [ -n "$agent_id" ]; then
     { [ "${BASH_REMATCH[1]}" = "$trusted" ] || [ "${BASH_REMATCH[1]}" = "$trusted2" ]; }; then
     finish
   fi
-  # the agents' lichen-bench is main's install (#726): agents never replace it or run the installer
-  if printf '%s' "$cmd" | grep -qE 'lichen-orch/bin|agent-bench-install'; then
-    deny "the agents' lichen-bench binary is installed by main only (tools/agent-bench-install.sh, #726)"
-  fi
   # the bench lock is main's: an agent that removed it could load-ram during main's flash or soak. The whole
   # badge-logs dir is off limits (agents get their output on stdout), so a glob like bench.l* is caught too. A text
   # match is a guard against mistakes, not against a hostile agent writing a script.
@@ -63,9 +59,17 @@ if [ -n "$agent_id" ]; then
     deny "the bench lock (badge-logs/bench.lock) is main's bench claim; agents never create, remove or touch it (#614)"
   fi
   cw="(^|[;&|(\`'\"{]|\\b(then|do|else|exec|command|env|sudo|time|xargs|nohup|bash|sh|source|timeout[[:space:]]+[0-9.]+[smh]?))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:];&|'\"]*/)?"
-  # a slot's own lichen-bench build toward the badge (its badge verbs) goes through agent-bench.sh instead (#726);
-  # its host-only verbs (report, perf, check-image, c6img) and cargo runs naming it pass
-  if printf '%s\n' "$cmd" | grep -qE "${cw}(lichen-bench|agent-bench\.sh)[[:space:]]+(write-region|read-region|run|load-ram|deploy|recover|loop|diag|claim|release|status|[0-9]+)([[:space:]]|\$)"; then
+  # the agents' lichen-bench is main's install (#726): agents never run the installer or write into its bin dir (a
+  # grep or a commit message naming them passes)
+  if printf '%s\n' "$cmd" | grep -qE "${cw}agent-bench-install\.sh|(^|[^[:alnum:]_-])(cp|mv|install|ln|rsync|tee|dd|truncate|chmod)[[:space:]][^;&|]*lichen-orch/bin|>[[:space:]]*[^[:space:];&|]*lichen-orch/bin"; then
+    deny "the agents' lichen-bench binary is installed by main only (tools/agent-bench-install.sh, #726)"
+  fi
+  # a slot's own lichen-bench build toward the badge (its badge verbs, also through cargo run or with a quote after
+  # the name) goes through agent-bench.sh instead (#726); its host-only verbs (report, perf, check-image, c6img) pass.
+  # A renamed copy is not caught: a guard against mistakes, as above
+  bv='write-region|read-region|run|load-ram|deploy|recover|loop|diag'
+  if printf '%s\n' "$cmd" | grep -qE "${cw}(lichen-bench|agent-bench\.sh)[\"']?[[:space:]]+[\"']?(${bv}|claim|release|status|[0-9]+)([\"'[:space:]]|\$)" ||
+    printf '%s\n' "$cmd" | grep -qE "${cw}cargo[[:space:]]+(\+[^[:space:]]+[[:space:]]+)?(run|r)([[:space:]][^;&|]*)?[[:space:]]--[[:space:]]+[\"']?(${bv})([\"'[:space:]]|\$)"; then
     deny "agents reach the badge with lichen-bench only through the main checkout's tools/agent-bench.sh, as one plain command (claim <issue>, then <issue> <verb> ...; #726)"
   fi
   if printf '%s\n' "$cmd" | grep -qE "${cw}(badge\.sh|v3-load-ram\.sh|ssh|scp|esptool(\.py)?)([[:space:]]|\$)"; then

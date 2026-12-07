@@ -21,7 +21,10 @@
 # checkout, with plain arguments. The binary is main's: $HOME/.local/state/lichen-orch/bin/lichen-bench, installed
 # from a reviewed origin/v3 build by tools/agent-bench-install.sh (main only), never an agent's slot build: the lock
 # and the region checks live in that binary. No esptool, ssh or badge.sh passthrough; any argument naming efuse is
-# refused. Exit: lichen-bench's own codes; 2 usage, 3 refused (nothing touched).
+# refused. Every path argument (one holding / or .) must resolve, symlinks followed, inside a slot
+# (<main>/.claude/worktrees/) or a temp dir: images come from there and outputs (read-region's file, --log, --json,
+# --md) go there, never over the bench lock, the installed binary, a hook or config. Exit: lichen-bench's own codes;
+# 2 usage, 3 refused (nothing touched).
 set -euo pipefail
 PATH=/usr/local/bin:/usr/bin:/bin
 export PATH
@@ -29,6 +32,9 @@ logs=$HOME/badge-logs
 lock=$logs/bench.lock
 bin=$HOME/.local/state/lichen-orch/bin/lichen-bench
 port_file=${XDG_CONFIG_HOME:-$HOME/.config}/why2025-badge/port
+here=$(cd "$(dirname "$0")" && pwd)
+common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+case $common in /*/.git) main_root=${common%/.git} ;; *) main_root=$(cd "$here/.." && pwd) ;; esac
 verbs=' write-region read-region run load-ram deploy recover loop diag '
 
 usage() { sed -n '6,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
@@ -36,13 +42,16 @@ refuse() { echo "agent-bench: refused: $*" >&2; exit 3; }
 issue_ok() { [[ $1 =~ ^[0-9]{1,6}$ ]] || refuse "issue must be a number, got '$1'"; }
 now() { date +%s; }
 
-# Prints "who expiry" of the current claim file, or nothing when there is none. Main's file prints "main 0".
+# Prints "who expiry" of the current claim file, or nothing when there is none. A lichen-bench run's own lock
+# (MARKER "lichen-bench <pid>") prints "run 0", main's file (anything else) "main 0".
 holder() {
     [ -e "$lock" ] || return 0
     local text
     text=$(head -c 200 "$lock" 2>/dev/null || true)
     if [[ $text =~ ^agent\ ([0-9]{1,6})\ ([0-9]{1,12})$'\n'?$ ]]; then
         echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    elif [[ $text == "lichen-bench "* ]]; then
+        echo "run 0"
     else
         echo "main 0"
     fi
@@ -63,17 +72,24 @@ claim() {
         return
     fi
     # an existing file: decide under its flock, so a running lichen-bench or a second claimer is never raced
-    exec 8<>"$lock"
+    exec 8<>"$lock" || refuse "the bench lock changed while claiming: try again"
     flock -n 8 || refuse "a bench run holds the badge right now ($(holder))"
+    # a release may have unlinked the file between the open and the flock: then fd 8 is an orphan, try again
+    [ /proc/self/fd/8 -ef "$lock" ] || refuse "the bench lock changed while claiming: try again"
     local who exp
     read -r who exp <<<"$(holder)"
-    if [ "$who" = main ]; then
+    if [ -z "${who:-}" ]; then
+        refuse "the bench lock changed while claiming: try again"
+    elif [ "$who" = main ]; then
         refuse "main holds the bench; wait for it"
+    elif [ "$who" = run ]; then
+        # its flock is ours, so the lichen-bench run that wrote it died without cleaning up (as lock.rs does)
+        echo "agent-bench: taking over a stale lichen-bench lock" >&2
     elif [ "$who" != "$issue" ] && [ "$exp" -gt "$(now)" ]; then
         refuse "#$who holds the badge for $(( (exp - $(now) + 59) / 60 )) more min"
     fi
-    [ "$who" = "$issue" ] || echo "agent-bench: taking over the expired claim of #$who" >&2
-    : >"$lock"
+    [ "$who" = "$issue" ] || [ "$who" = run ] || echo "agent-bench: taking over the expired claim of #$who" >&2
+    truncate -s 0 /proc/self/fd/8
     write_claim "$issue" "$mins"
     echo "agent-bench: #$issue holds the badge for $mins min"
 }
@@ -82,8 +98,9 @@ release() {
     local issue=$1
     issue_ok "$issue"
     [ -e "$lock" ] || { echo "agent-bench: no claim to release"; return; }
-    exec 8<"$lock"
+    exec 8<"$lock" || { echo "agent-bench: no claim to release"; return; }
     flock -n 8 || refuse "a bench run still holds the badge"
+    [ /proc/self/fd/8 -ef "$lock" ] || refuse "the bench lock changed while releasing: try again"
     local who exp
     read -r who exp <<<"$(holder)"
     [ "$who" = "$issue" ] || refuse "the claim is not #$issue's ($who)"
@@ -96,6 +113,7 @@ status() {
     read -r who exp <<<"$(holder)"
     if [ -z "${who:-}" ]; then echo "free"
     elif [ "$who" = main ]; then echo "main holds the bench"
+    elif [ "$who" = run ]; then echo "a lichen-bench run holds it (or left a stale lock: claim takes that over)"
     elif [ "$exp" -le "$(now)" ]; then echo "#$who (expired, can be taken over)"
     else echo "#$who for $(( (exp - $(now) + 59) / 60 )) more min"
     fi
@@ -112,7 +130,12 @@ run_verb() {
     [ "$who" = "$issue" ] || refuse "the badge is held by $who (not #$issue)"
     [ "$exp" -gt "$(now)" ] || refuse "your claim expired: claim again"
     [ -x "$bin" ] || refuse "main has not installed the agents' lichen-bench (tools/agent-bench-install.sh)"
-    local a args=() port=''
+    local a args=() port='' val real ok root
+    local roots=("$main_root/.claude/worktrees/" /tmp/)
+    [ -n "${TMPDIR:-}" ] && roots+=("${TMPDIR%/}/")
+    # never, even inside an allowed root: the lock dir, the installed binary, hooks and config
+    local banned=("$logs/" "$HOME/.local/state/lichen-orch/" "$HOME/.claude/" "$HOME/.config/" "$HOME/.ssh/"
+        "$main_root/.claude/hooks/" "$main_root/tools/")
     for a in "$@"; do
         shopt -s nocasematch
         [[ $a == *efuse* ]] && refuse "eFuses are never touched (owner rule)"
@@ -126,6 +149,14 @@ run_verb() {
                     refuse "no valid port in ~/.config/why2025-badge/port"
                 a=$port ;;
         esac
+        # a path (also as --opt=path) must stay in a slot or a temp dir
+        val=${a#--*=}
+        if [ "$a" != "$port" ] && [[ $val == */* || $val == *.* ]]; then
+            real=$(realpath -m -- "$val") ok=''
+            for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
+            for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
+            [ -n "$ok" ] || refuse "path '$val' is outside your slot and the temp dirs (outputs never go over bench, hook or config files)"
+        fi
         args+=("$a")
     done
     exec "$bin" "$verb" --i-hold-bench "${args[@]}"

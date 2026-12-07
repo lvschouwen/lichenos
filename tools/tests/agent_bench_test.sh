@@ -9,6 +9,7 @@ export HOME=$tmp XDG_CONFIG_HOME=$tmp/.config
 mkdir -p "$tmp/.local/state/lichen-orch/bin" "$tmp/.config/why2025-badge"
 fake=$tmp/.local/state/lichen-orch/bin/lichen-bench
 lock=$tmp/badge-logs/bench.lock
+cd "$tmp" || exit 1
 fail=0
 check() { # $1 = expected exit, $2 = label, rest = wrapper args; output in $out
   local want=$1 label=$2
@@ -40,6 +41,23 @@ check 0 "extend own claim" claim 726 90
 check 3 "verb outside the allowlist" 726 c6img pack x
 check 3 "efuse argument" 726 write-region PORT 0x0 burn-EFUSE.bin; has eFuses
 check 3 "whole-flash restore" 726 recover PORT --backup full.bin
+check 3 "backup= form" 726 recover PORT --backup=full.bin
+# H1: paths stay in a slot or a temp dir; outputs never go over the binary, a hook, config or the lock
+check 3 "output over the binary" 726 read-region PORT 0x0 0x1000 "$fake"; has outside
+check 3 "output into a hook" 726 read-region PORT 0x0 0x1000 "$here/../../.claude/hooks/guard-badge.sh"; has outside
+check 3 "--log into the home dir" 726 run PORT k.bin --log=/home/x/.bashrc; has outside
+check 3 "a raw device path" 726 diag /dev/ttyACM0 mem; has outside
+ln -s "$fake" "$tmp/innocent.bin"
+check 3 "a symlink in tmp to the binary" 726 read-region PORT 0x0 0x1000 "$tmp/innocent.bin"; has outside
+check 3 "output into the lock dir" 726 run PORT k.bin --log "$tmp/badge-logs/x.log"; has outside
+check 0 "outputs in tmp pass" 726 read-region PORT 0x0 0x1000 "$tmp/out.bin" --log "$tmp/r.log"
+has "ARGS read-region --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 0x0 0x1000 $tmp/out.bin --log $tmp/r.log"
+check 0 "plain words pass" 726 diag PORT mem
+# a bad port file is refused before anything runs
+cp "$tmp/.config/why2025-badge/port" "$tmp/port.good"
+printf '/etc/passwd\n' >"$tmp/.config/why2025-badge/port"
+check 3 "bad port file" 726 diag PORT mem; has "no valid port"
+cp "$tmp/port.good" "$tmp/.config/why2025-badge/port"
 check 3 "bad issue" claim abc
 check 3 "minutes over the max" claim 726 500
 # a run in progress (flock held) blocks release and takeover
@@ -48,11 +66,25 @@ sleep 0.3
 check 3 "release during a run" release 726; has "still holds"
 wait
 check 0 "release" release 726
+# an own expired claim: verbs refuse, a fresh claim takes it back
+printf 'agent 726 1\n' >"$lock"
+check 3 "own expired claim" 726 diag PORT mem; has expired
+check 0 "reclaim own expired" claim 726
+check 0 "release again" release 726
 [ -e "$lock" ] && { echo "FAIL: release left the lock" >&2; fail=1; }
 # an expired claim is taken over; a live one of main is never touched
 printf 'agent 627 1\n' >"$lock"
 check 0 "take over expired" claim 726; has "expired claim of #627"
 check 3 "release of a claim that is not yours" release 627
+# L2: a stale lichen-bench lock (its run died, flock free) is taken over; a live one is not
+printf 'lichen-bench 4242\n' >"$lock"
+check 3 "verb under a lichen-bench lock" 726 diag PORT mem; has "held by run"
+(flock 9; sleep 3) 9<"$lock" &
+sleep 0.3
+check 3 "live lichen-bench run" claim 726
+wait
+check 0 "stale lichen-bench lock taken over" claim 726; has "stale lichen-bench"
+grep -qE '^agent 726 [0-9]+$' "$lock" || { echo "FAIL: takeover content: $(cat "$lock")" >&2; fail=1; }
 rm -f "$lock"
 : >"$lock"
 check 3 "main's empty bench.lock" claim 726; has "main holds"
