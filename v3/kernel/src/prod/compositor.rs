@@ -6,11 +6,11 @@
 //! `display::ring`). A running channel's registers cannot be written (M-4), but the items are memory the engine
 //! fetches at each frame's end, so a flip is "rewrite every item's source and write them back": the frame after the
 //! next item fetch comes from the new buffer. The flip has landed when the engine's live source address (SAR, read
-//! only) lies in the new buffer; only then is the old front drawn into. Every round also rewrites the ring (the
-//! re-arm, in case the engine clears an item's `valid` as it consumes it).
+//! only) lies in the new buffer; only then is the old front drawn into. The engine leaves the items valid (ring probe
+//! ac783b6a), so nothing re-arms them between flips.
 //!
 //! One serve round (`poll`, core 0, from the serve loop in place of the status screen):
-//! 1. a pending flip lands when SAR is in its buffer; the ring is re-armed on the current target;
+//! 1. a pending flip lands when SAR is in its buffer;
 //! 2. the test clients draw and present (`clients`);
 //! 3. with no flip pending and damage on the back buffer: compose it through `FrameMut` (rows written back), point the
 //!    ring at it and queue the flip. Never a wait for a frame boundary.
@@ -303,7 +303,8 @@ fn point(fb0: &mut ScanoutBuf, target: hw::dma::FbAddr) -> bool {
     crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok()
 }
 
-/// Step 1: land a pending flip, re-arm the ring on the buffer it should show. None with the display not up.
+/// Step 1: land a pending flip. None with the display not up. No re-arm: the engine leaves the ring's items valid
+/// (ring probe ac783b6a: still valid after 1 s and 60 flips), so the ring is written only to flip.
 fn land(s: &mut State, now: u64) -> Option<bool> {
     let State { flip, stats, saw_front, front, .. } = s;
     display::with_both(|fb0, fb1| {
@@ -315,8 +316,7 @@ fn land(s: &mut State, now: u64) -> Option<bool> {
         } else if !*saw_front {
             *saw_front = scanning([fb0, fb1], flip.front());
         }
-        let target = [fb0.addr(), fb1.addr()][flip.pending().unwrap_or(flip.front())];
-        point(fb0, target)
+        true
     })
 }
 

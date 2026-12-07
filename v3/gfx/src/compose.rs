@@ -79,13 +79,30 @@ impl Rect {
     fn area(&self) -> u64 {
         self.w as u64 * self.h as u64
     }
+    /// `self` less `o`, as at most four disjoint rectangles (above, below, left, right of `o`); empty ones are empty.
+    pub fn minus(&self, o: &Rect) -> [Rect; 4] {
+        let i = self.intersect(o);
+        if i.is_empty() {
+            return [*self, Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)];
+        }
+        let (x0, x1, y0, y1) = (self.x as i64, self.x1(), self.y as i64, self.y1());
+        let (ix0, ix1, iy0, iy1) = (i.x as i64, i.x1(), i.y as i64, i.y1());
+        [
+            Rect::from_edges(x0, y0, x1, iy0),
+            Rect::from_edges(x0, iy1, x1, y1),
+            Rect::from_edges(x0, iy0, ix0, iy1),
+            Rect::from_edges(ix1, iy0, x1, iy1),
+        ]
+    }
     fn offset(&self, dx: i32, dy: i32) -> Rect {
         Rect::new(self.x.saturating_add(dx), self.y.saturating_add(dy), self.w, self.h)
     }
 }
 
-/// A set of damaged rectangles, at most `DAMAGE_RECTS`: an added rectangle that overlaps one already held merges
-/// with it, and a full list collapses into its bounding box. It may cover more than was damaged, never less.
+/// A set of disjoint damaged rectangles, at most `DAMAGE_RECTS`: the part of an added rectangle that is already held
+/// is dropped (the rest is split into at most four pieces), and a full list collapses into its bounding box. It may
+/// cover more than was damaged, never less, and no pixel twice: a compose writes each damaged pixel once (bench
+/// da8390a0: merging two overlapping surfaces into their bounding box doubled a frame's pixel writes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Damage {
     rects: [Rect; DAMAGE_RECTS],
@@ -108,20 +125,21 @@ impl Damage {
         if r.is_empty() {
             return;
         }
-        let mut r = r;
-        // Merging can make the grown rectangle overlap another: repeat until nothing overlaps it.
-        while let Some(i) = self.rects().iter().position(|o| !o.intersect(&r).is_empty()) {
-            r = r.union(&self.rects[i]);
-            self.rects[i] = self.rects[self.n - 1];
-            self.n -= 1;
-        }
-        if self.n == DAMAGE_RECTS {
-            let all = self.rects().iter().fold(r, |a, o| a.union(o));
-            (self.rects[0], self.n) = (all, 1);
+        let Some(o) = self.rects().iter().copied().find(|o| !o.intersect(&r).is_empty()) else {
+            if self.n == DAMAGE_RECTS {
+                let all = self.rects().iter().fold(r, |a, o| a.union(o));
+                (self.rects[0], self.n) = (all, 1);
+            } else {
+                self.rects[self.n] = r;
+                self.n += 1;
+            }
             return;
+        };
+        // What `o` does not cover; each piece may still meet other rectangles, so it is added the same way. The
+        // recursion ends: every piece is smaller than `r`, and a full list collapses into one rectangle.
+        for piece in r.minus(&o) {
+            self.add(piece);
         }
-        self.rects[self.n] = r;
-        self.n += 1;
     }
     /// The total area held (rectangles never overlap).
     pub fn area(&self) -> u64 {
@@ -357,9 +375,9 @@ impl Compositor {
         &self.damage[b & 1]
     }
 
-    /// Repaint buffer `b`'s damage into `dst` (bottom to top, from the topmost surface that covers a rectangle
-    /// whole: nothing below an opaque cover is drawn), and forget it. `pixels(id)` gives a surface's picture (rows of
-    /// its width); a surface whose picture is missing or too short shows as background. The pixels written.
+    /// Repaint buffer `b`'s damage into `dst` and forget it; each damaged pixel is written once, from the topmost shown
+    /// surface over it or the background (`compose_rect`). `pixels(id)` gives a surface's picture (rows of its width);
+    /// a surface whose picture is missing or too short shows as background. The pixels written.
     pub fn compose<'p>(
         &mut self,
         b: usize,
@@ -367,34 +385,90 @@ impl Compositor {
         mut pixels: impl FnMut(u32) -> Option<&'p [u16]>,
     ) -> u64 {
         let damage = core::mem::replace(&mut self.damage[b & 1], Damage::EMPTY);
+        damage.rects().iter().map(|r| self.compose_rect(*r, dst, &mut pixels)).sum()
+    }
+
+    /// One damaged rectangle, in horizontal bands cut at the surfaces' top and bottom edges: in a band every shown
+    /// surface covers whole rows or none, so from the top surface down each takes the stretches of the band still
+    /// uncovered (a blit each), and what no surface covers is filled with the background. Nothing is drawn twice and
+    /// a surface wholly under others is never read.
+    fn compose_rect<'p>(
+        &self,
+        r: Rect,
+        dst: &mut impl Canvas,
+        pixels: &mut impl FnMut(u32) -> Option<&'p [u16]>,
+    ) -> u64 {
+        let mut ys = [0i64; 2 * SURFACES + 2];
+        let mut n = 0;
+        let (top, bottom) = (r.y as i64, r.y1());
+        for y in
+            [top, bottom].into_iter().chain(self.stack().filter(|s| s.shown).flat_map(|s| [s.at.y as i64, s.at.y1()]))
+        {
+            if (top..=bottom).contains(&y) && !ys[..n].contains(&y) {
+                ys[n] = y;
+                n += 1;
+            }
+        }
+        ys[..n].sort_unstable();
         let mut written = 0;
-        for r in damage.rects() {
-            let from = self.stack().rev().position(|s| s.shown && s.at.contains(r));
-            let skip = from.map_or(0, |top| self.shown_below(top));
-            if from.is_none() {
-                dst.fill(*r, BACKGROUND);
-                written += r.area();
-            }
-            for s in self.stack().filter(|s| s.shown).skip(skip) {
-                let part = s.at.intersect(r);
-                if part.is_empty() {
-                    continue;
-                }
-                let (sx, sy) = ((part.x - s.at.x) as u32, (part.y - s.at.y) as u32);
-                match pixels(s.id).filter(|p| p.len() >= s.at.w as usize * s.at.h as usize) {
-                    Some(p) => dst.blit(part, p, s.at.w as usize, sx, sy),
-                    None => dst.fill(part, BACKGROUND),
-                }
-                written += part.area();
-            }
+        for w in ys[..n].windows(2) {
+            written += self.compose_band(Rect::from_edges(r.x as i64, w[0], r.x1(), w[1]), dst, pixels);
         }
         written
     }
 
-    /// How many shown surfaces lie below the one `top_from_top` places from the top of the stack.
-    fn shown_below(&self, top_from_top: usize) -> usize {
-        let idx = self.n - 1 - top_from_top;
-        self.order[..idx].iter().filter(|&&o| self.slots[o as usize].is_some_and(|s| s.shown)).count()
+    /// One band of `compose_rect`: every shown surface covers all of its rows or none.
+    fn compose_band<'p>(
+        &self,
+        band: Rect,
+        dst: &mut impl Canvas,
+        pixels: &mut impl FnMut(u32) -> Option<&'p [u16]>,
+    ) -> u64 {
+        // The band's x-stretches no surface has covered yet; a surface splits at most one in two.
+        let mut gaps = [(0i64, 0i64); SURFACES + 1];
+        (gaps[0], gaps[1].0) = ((band.x as i64, band.x1()), 0);
+        let mut ng = 1;
+        let mut written = 0;
+        for s in self.stack().rev().filter(|s| s.shown && !s.at.intersect(&band).is_empty()) {
+            if ng == 0 {
+                break; // covered whole: nothing below is read
+            }
+            let (sx0, sx1) = (s.at.x as i64, s.at.x1());
+            // Asked for only once part of the surface shows.
+            let mut pic: Option<Option<&[u16]>> = None;
+            let mut kept = [(0i64, 0i64); SURFACES + 1];
+            let mut nk = 0;
+            for &(g0, g1) in &gaps[..ng] {
+                let (v0, v1) = (g0.max(sx0), g1.min(sx1));
+                if v0 >= v1 {
+                    kept[nk] = (g0, g1);
+                    nk += 1;
+                    continue;
+                }
+                let part = Rect::from_edges(v0, band.y as i64, v1, band.y1());
+                let (px, py) = ((part.x - s.at.x) as u32, (part.y - s.at.y) as u32);
+                let p =
+                    *pic.get_or_insert_with(|| pixels(s.id).filter(|p| p.len() >= s.at.w as usize * s.at.h as usize));
+                match p {
+                    Some(p) => dst.blit(part, p, s.at.w as usize, px, py),
+                    None => dst.fill(part, BACKGROUND),
+                }
+                written += part.area();
+                for (a, b) in [(g0, v0), (v1, g1)] {
+                    if a < b && nk < kept.len() {
+                        kept[nk] = (a, b);
+                        nk += 1;
+                    }
+                }
+            }
+            (gaps, ng) = (kept, nk);
+        }
+        for &(g0, g1) in &gaps[..ng] {
+            let part = Rect::from_edges(g0, band.y as i64, g1, band.y1());
+            dst.fill(part, BACKGROUND);
+            written += part.area();
+        }
+        written
     }
 }
 
@@ -510,27 +584,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn damage_merges_overlaps_and_collapses_when_full() {
-        let mut d = Damage::EMPTY;
-        d.add(Rect::new(0, 0, 10, 10));
-        d.add(Rect::new(5, 5, 10, 10));
-        assert_eq!(d.rects(), &[Rect::new(0, 0, 15, 15)]);
-        d.add(Rect::new(100, 100, 0, 5));
-        assert_eq!(d.rects().len(), 1, "an empty rectangle is dropped");
-        for i in 0..DAMAGE_RECTS as i32 {
-            d.add(Rect::new(50 + i * 20, 300, 10, 10));
+    /// Every pixel of `want` is in exactly one rectangle of `d`, and `d` holds nothing else.
+    fn covers_exactly(d: &Damage, want: &[Rect]) {
+        let mut n = vec![0u8; (WIDTH * HEIGHT) as usize];
+        for r in d.rects() {
+            for y in r.y..r.y + r.h as i32 {
+                for x in r.x..r.x + r.w as i32 {
+                    n[(y as u32 * WIDTH + x as u32) as usize] += 1;
+                }
+            }
         }
-        assert_eq!(d.rects(), &[Rect::new(0, 0, 50 + 7 * 20 + 10, 310)], "a full list is one bounding box");
+        for y in 0..HEIGHT as i32 {
+            for x in 0..WIDTH as i32 {
+                let inside = want.iter().any(|r| !r.intersect(&Rect::new(x, y, 1, 1)).is_empty());
+                assert_eq!(n[(y as u32 * WIDTH + x as u32) as usize], inside as u8, "({x}, {y})");
+            }
+        }
     }
 
     #[test]
-    fn a_merge_that_grows_into_a_third_rectangle_takes_it_too() {
+    fn damage_keeps_overlaps_disjoint_and_collapses_when_full() {
         let mut d = Damage::EMPTY;
-        d.add(Rect::new(0, 0, 10, 10));
-        d.add(Rect::new(20, 0, 10, 10));
-        d.add(Rect::new(5, 5, 20, 2));
-        assert_eq!(d.rects(), &[Rect::new(0, 0, 30, 10)]);
+        let (a, b) = (Rect::new(0, 0, 10, 10), Rect::new(5, 5, 10, 10));
+        d.add(a);
+        d.add(b);
+        covers_exactly(&d, &[a, b]);
+        assert_eq!(d.area(), 100 + 100 - 25);
+        d.add(Rect::new(2, 2, 3, 3));
+        assert_eq!(d.area(), 175, "a rectangle already held adds nothing");
+        d.add(Rect::new(100, 100, 0, 5));
+        assert_eq!(d.area(), 175, "an empty rectangle is dropped");
+        let mut added = vec![a, b];
+        for i in 0..DAMAGE_RECTS as i32 {
+            let r = Rect::new(50 + i * 20, 300, 10, 10);
+            d.add(r);
+            added.push(r);
+        }
+        // Full lists collapsed on the way: still bounded, disjoint, and covering everything added.
+        assert!(d.rects().len() < DAMAGE_RECTS);
+        for (i, r) in d.rects().iter().enumerate() {
+            assert!(d.rects()[i + 1..].iter().all(|o| o.intersect(r).is_empty()), "overlap in {:?}", d.rects());
+        }
+        for r in &added {
+            assert_eq!(d.rects().iter().map(|o| o.intersect(r).area()).sum::<u64>(), r.area(), "{r:?} not covered");
+        }
+    }
+
+    #[test]
+    fn a_rectangle_across_two_held_ones_adds_only_what_they_miss() {
+        let mut d = Damage::EMPTY;
+        let rs = [Rect::new(0, 0, 10, 10), Rect::new(20, 0, 10, 10), Rect::new(5, 5, 20, 2)];
+        rs.iter().for_each(|r| d.add(*r));
+        covers_exactly(&d, &rs);
+        assert_eq!(d.area(), 100 + 100 + 10 * 2);
+    }
+
+    #[test]
+    fn minus_leaves_four_disjoint_pieces_around_the_hole() {
+        let (r, hole) = (Rect::new(0, 0, 10, 10), Rect::new(3, 4, 2, 2));
+        let p = r.minus(&hole);
+        assert_eq!(p.iter().map(|x| x.area()).sum::<u64>(), 100 - 4);
+        assert_eq!(r.minus(&Rect::new(50, 50, 1, 1))[0], r, "no overlap: itself");
+        assert!(r.minus(&Rect::new(-5, -5, 30, 30)).iter().all(Rect::is_empty), "covered whole: nothing");
     }
 
     #[test]
@@ -607,6 +722,57 @@ mod tests {
             c.compose(i, &mut frame(px), |id| pics.iter().find(|p| p.0 == id).map(|p| &p.1[..]));
             check_screen(px, &[(rb, &pb), (ra, &pa)]);
         }
+    }
+
+    /// A canvas that counts what is written, per pixel (logical), to prove each damaged pixel is written once.
+    struct Count(Vec<u8>);
+    impl Canvas for Count {
+        fn fill(&mut self, r: Rect, _: u16) {
+            self.mark(r);
+        }
+        fn blit(&mut self, r: Rect, _: &[u16], _: usize, _: u32, _: u32) {
+            self.mark(r);
+        }
+    }
+    impl Count {
+        fn mark(&mut self, r: Rect) {
+            for y in r.y..r.y + r.h as i32 {
+                for x in r.x..r.x + r.w as i32 {
+                    self.0[(y as u32 * WIDTH + x as u32) as usize] += 1;
+                }
+            }
+        }
+    }
+
+    /// Bench da8390a0: two overlapping surfaces redrawn whole cost 620k pixel writes a frame (their bounding box filled
+    /// with background, then each surface over it): 25 ms a compose. Every damaged pixel is written exactly once, and
+    /// nothing outside the surfaces is touched when only they changed.
+    #[test]
+    fn overlapping_surfaces_cost_each_damaged_pixel_once() {
+        let mut c = Compositor::new();
+        let (ra, rb) = (Rect::new(40, 80, 400, 400), Rect::new(300, 320, 380, 300));
+        let a = c.create(101, ra.w, ra.h).unwrap();
+        let b = c.create(102, rb.w, rb.h).unwrap();
+        c.place(a, 101, ra.x, ra.y).unwrap();
+        c.place(b, 102, rb.x, rb.y).unwrap();
+        c.present(a, 101).unwrap();
+        c.present(b, 102).unwrap();
+        let (pa, pb) = (picture(ra.w, ra.h, 1), picture(rb.w, rb.h, 2));
+        let mut first = Count(vec![0; (WIDTH * HEIGHT) as usize]);
+        c.compose(0, &mut first, |id| Some(if id == a { &pa[..] } else { &pb[..] }));
+        assert!(first.0.iter().all(|&n| n == 1), "the first compose paints the whole screen once");
+        for _ in 0..2 {
+            c.damage(a, 101, Rect::new(0, 0, ra.w, ra.h)).unwrap();
+            c.present(a, 101).unwrap();
+            c.damage(b, 102, Rect::new(0, 0, rb.w, rb.h)).unwrap();
+            c.present(b, 102).unwrap();
+        }
+        let mut cnt = Count(vec![0; (WIDTH * HEIGHT) as usize]);
+        let written = c.compose(0, &mut cnt, |id| Some(if id == a { &pa[..] } else { &pb[..] }));
+        let union = ra.area() + rb.area() - ra.intersect(&rb).area();
+        assert_eq!(written, union);
+        assert!(cnt.0.iter().all(|&n| n <= 1), "a pixel written twice");
+        assert_eq!(cnt.0.iter().filter(|&&n| n == 1).count() as u64, union);
     }
 
     #[test]
