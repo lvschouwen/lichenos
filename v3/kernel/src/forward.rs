@@ -131,7 +131,7 @@ fn wait_fast(k: &mut Kernel, cur: usize) -> bool {
 /// by core 0 before OP_PROCS, read by core 1 during the stage.
 #[cfg(feature = "perf")]
 static SAMPLE_ONLY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
-#[cfg(feature = "perf")]
+#[cfg(all(feature = "perf", feature = "check", not(feature = "check-a")))]
 pub fn sample_only(p: Option<usize>) {
     SAMPLE_ONLY.store(p.unwrap_or(usize::MAX), core::sync::atomic::Ordering::Release);
 }
