@@ -118,6 +118,25 @@ pub fn configure_pad(pin: u32, p: Pad) -> Result<(), RouteError> {
     Ok(())
 }
 
+/// The IO_MUX word for `p` on the pad's own IO_MUX function `func` (0..=7, a peripheral wired to this pad without the
+/// matrix: SDMMC slot 0 is function 0 on pads 39..48), from the pad's `old` word; the other bits stay.
+pub const fn iomux_word(old: u32, func: u32, p: Pad) -> u32 {
+    let w = pad_word(old, p) & !MCU_SEL_MASK;
+    w | (func & 7) << 12
+}
+/// Put a pad on its IO_MUX function `func` with input enable, pull and drive strength (IDF `gpio_iomux_output` plus
+/// `configure_pin_iomux`'s pad settings).
+pub fn configure_iomux(pin: u32, func: u32, p: Pad) -> Result<(), RouteError> {
+    routable(pin)?;
+    if func > 7 {
+        return Err(RouteError::Signal);
+    }
+    let addr = IO_MUX + 4 + 4 * pin as usize;
+    // SAFETY: the IO_MUX word of a valid, non-reserved pad; read-modify-write of this pad only.
+    unsafe { write32(addr, iomux_word(read32(addr), func, p)) };
+    Ok(())
+}
+
 /// Pads the matrix API never routes: UART0 console TX/RX (37, 38) and the C6 EN / strap (12, 13).
 pub const RESERVED_PINS: [u32; 4] = [12, 13, 37, 38];
 const fn reserved(pin: u32) -> bool {
@@ -336,6 +355,11 @@ pub mod sig {
         assert!(n < 8);
         2 + n
     }
+    /// SD_CARD_DETECT_N_1 / INT_N_1 / WRITE_PRT_1 (slot 0's inputs, through the matrix even though its pads are
+    /// IO_MUX only).
+    pub const SD0_DETECT_N_IN: u32 = 126;
+    pub const SD0_INT_N_IN: u32 = 128;
+    pub const SD0_WRITE_PRT_IN: u32 = 130;
     /// SD_CARD_DETECT_N_2 / INT_N_2 / WRITE_PRT_2 (inputs only).
     pub const SD1_DETECT_N_IN: u32 = 127;
     pub const SD1_INT_N_IN: u32 = 129;

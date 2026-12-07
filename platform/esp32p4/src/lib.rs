@@ -28,7 +28,8 @@ pub mod mmio;
 pub mod psram;
 // The RTC watchdog after the boot stage's handover (#615).
 pub mod rwdt;
-// #722: the SDMMC host core (both slots) and SDIO to the C6 on slot 1.
+// #722: the SDMMC host core (both slots) and SDIO to the C6 on slot 1; #630: the SD card on slot 0.
+pub mod sdcard;
 pub mod sdio;
 pub mod sdmmc;
 // #628: SYSTIMER comparator 2, the timer peripheral routed through the interrupt matrix.

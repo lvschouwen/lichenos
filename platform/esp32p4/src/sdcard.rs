@@ -1,0 +1,406 @@
+//! The SD memory card on SDMMC slot 0 (#630), on the #722 host core. Ported from IDF 6.1's `sdmmc_init.c`,
+//! `sdmmc_cmd.c`, `sdmmc_sd.c` and `sd_pwr_ctrl_by_on_chip_ldo.c` (Apache-2.0); the pins, the LDO channel and the bus
+//! choices are v2's (`firmware/components/sdcard/sdcard.c`, #60, #121, #583).
+//!
+//! What this driver does differently from IDF:
+//! - Bring-up is a step machine (`Probe::step`): each step runs a bounded handful of commands and says how long to
+//!   wait before the next, so core 0's serve loop never spins through ACMD41's up-to-a-second power-up.
+//! - No card-detect line on this slot (CD is tied to "present", `route_pins`): a card that never answers CMD55 is
+//!   `Error::Absent`, a normal outcome the kernel reports, never a fault.
+//! - Single-block transfers only (CMD17 / CMD24): the host core has no auto-stop (`sdmmc::cmd_word`), so no CMD18 /
+//!   CMD25 until it does. One 512-byte block moves per transaction.
+//! - Data moves only through a caller's 512-byte `KernelBuf` (kernel internal RAM, never PSRAM: #121, #260); the
+//!   block's bytes are copied in and out with word accesses (`Bus::mem_read` / `mem_write`).
+//! - Default speed only: 20 MHz (PLL_F160M / 8) over four lines, no CMD6 high-speed switch and no SDIO PLL. VO4 is the
+//!   card's VDD too, so there is no 1.8 V UHS-I switch either (v2 #60).
+use crate::dma::KernelBuf;
+use crate::sdmmc::{self, Bus, Cmd, Data, Host, Resp, Slot, Width};
+
+/// The card's slot: IO_MUX pads 39..44, function 0 (`sdmmc_pins.h`: CLK 43, CMD 44, D0..D3 39..42).
+pub const SLOT: Slot = Slot::Card;
+pub const PIN_CLK: u32 = 43;
+pub const PIN_CMD: u32 = 44;
+pub const PIN_D: [u32; 4] = [39, 40, 41, 42];
+/// SDMMC_LL_IOMUX_FUNC: slot 0's IO_MUX function on its pads.
+pub const IOMUX_FUNC: u32 = 0;
+
+/// Bytes per block: every transfer is one block (SDHC/SDXC fix it, an SDSC card is set to it with CMD16).
+pub const BLOCK: u32 = 512;
+
+// SD commands (Physical Layer Simplified Specification 4.7.4).
+pub const GO_IDLE: u8 = 0;
+pub const ALL_SEND_CID: u8 = 2;
+pub const SEND_RELATIVE_ADDR: u8 = 3;
+pub const SELECT_CARD: u8 = 7;
+pub const SEND_IF_COND: u8 = 8;
+pub const SEND_CSD: u8 = 9;
+pub const SEND_STATUS: u8 = 13;
+pub const SET_BLOCKLEN: u8 = 16;
+pub const READ_SINGLE: u8 = 17;
+pub const WRITE_SINGLE: u8 = 24;
+pub const APP_CMD: u8 = 55;
+/// Application commands (after APP_CMD).
+pub const ACMD_SET_BUS_WIDTH: u8 = 6;
+pub const ACMD_SEND_OP_COND: u8 = 41;
+
+/// CMD8's argument: 2.7-3.6 V and the check pattern 0xAA; a v2 card echoes it.
+pub const IF_COND_ARG: u32 = 0x1AA;
+/// OCR: the 2.7-3.6 V window, HCS (the host takes high capacity), busy (clear while powering up, `OCR_READY` once up).
+pub const OCR_VOLTAGES: u32 = 0x00FF_8000;
+pub const OCR_HCS: u32 = 1 << 30;
+pub const OCR_READY: u32 = 1 << 31;
+/// R1's error bits (IDF `SD_R1_ERRORS`... spelled out: out of range 31, address 30, block length 29, erase sequence
+/// 28, erase parameter 27, write protect 26, lock 24, CRC 23, illegal command 22, ECC 21, CC 20, error 19, CSD
+/// overwrite 16, WP erase skip 15, AKE sequence 3).
+pub const R1_ERRORS: u32 = 0xFDF9_8008;
+/// R1 CURRENT_STATE [12:9]: transfer.
+pub const R1_STATE_TRAN: u32 = 4;
+/// R6's error bits (its status part: CRC 15, illegal command 14, error 13).
+pub const R6_ERRORS: u32 = 0xE000;
+/// ACMD6's argument for four data lines.
+pub const BUS_WIDTH_4: u32 = 2;
+
+/// ACMD41 rounds and the pause between them: a card has a second to power up (spec 4.2.3.1), as IDF's 100 x 10 ms.
+pub const OP_COND_TRIES: u32 = 100;
+pub const OP_COND_PAUSE_US: u32 = 10_000;
+/// The card's VDD ramp before the first command (v2 SD_POWER_UP_MS), and the pause after CMD0.
+pub const POWER_UP_US: u32 = 10_000;
+pub const GO_IDLE_PAUSE_US: u32 = 1_000;
+/// The data clock: PLL_F160M / 8. Default speed (at most 25 MHz) needs no CMD6; v2 ran 20 MHz before #583.
+pub const DATA_HZ: u32 = 20_000_000;
+
+/// Why the card is not usable, or a block transfer failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Host(sdmmc::Error),
+    /// Nothing answered APP_CMD at the first ACMD41 round: no card in the slot (or no power to it).
+    Absent,
+    /// The card answered CMD8 with another pattern or voltage, or its OCR shares no voltage with the host.
+    Unusable,
+    /// ACMD41 never reported the card powered up.
+    NotReady,
+    /// The card flagged an error in its R1 / R6 status (the raw word).
+    Status(u32),
+    /// The CSD is a structure this driver does not read (SDUC), or describes no capacity.
+    Csd,
+    /// A block outside the card, or an address the command cannot carry.
+    Range,
+}
+impl From<sdmmc::Error> for Error {
+    fn from(e: sdmmc::Error) -> Error {
+        Error::Host(e)
+    }
+}
+
+/// A card that came up: selected, four bits wide, at `hz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub rca: u16,
+    /// SDHC / SDXC: block addressing (an SDSC card takes byte addresses).
+    pub high_capacity: bool,
+    /// 512-byte blocks.
+    pub sectors: u64,
+    pub width: Width,
+    pub hz: u32,
+    pub cid: [u32; 4],
+    /// The CSD's permanent or temporary write protection.
+    pub write_protected: bool,
+}
+
+/// What `Probe::step` asks of its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Call `step` again after at least this many microseconds.
+    Wait(u32),
+    Ready(Card),
+    Failed(Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Start,
+    OpCond { v2: bool, round: u32 },
+    Done,
+}
+
+/// The card's bring-up (IDF `sdmmc_card_init` for a memory card) as steps. A step is at most CMD0 + CMD8, or one
+/// ACMD41 round, or the final enumeration (CMD2, CMD3, CMD9, CMD7, CMD16, ACMD6, CMD13): each command is bounded by
+/// the host core's deadlines, so a step without a card costs a few response timeouts (255 clocks at 400 kHz each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probe {
+    state: State,
+}
+impl Default for Probe {
+    fn default() -> Probe {
+        Probe::new()
+    }
+}
+
+impl Probe {
+    pub const fn new() -> Probe {
+        Probe { state: State::Start }
+    }
+
+    /// One step; after `Ready` or `Failed` every further call answers `Failed(NotReady)` (start a new `Probe`).
+    pub fn step<B: Bus>(&mut self, h: &mut Host<B>) -> Step {
+        let r = match self.state {
+            State::Start => self.start(h),
+            State::OpCond { v2, round } => self.op_cond(h, v2, round),
+            State::Done => return Step::Failed(Error::NotReady),
+        };
+        match r {
+            Ok(s) => {
+                if !matches!(s, Step::Wait(_)) {
+                    self.state = State::Done;
+                }
+                s
+            }
+            Err(e) => {
+                self.state = State::Done;
+                Step::Failed(e)
+            }
+        }
+    }
+
+    /// The probing clock, one line, CMD0, then CMD8: an echo is a v2 card, no answer a v1 card (or none at all,
+    /// which the first ACMD41 round tells).
+    fn start<B: Bus>(&mut self, h: &mut Host<B>) -> Result<Step, Error> {
+        h.set_clock(SLOT, sdmmc::PROBE_HZ)?;
+        h.set_width(SLOT, Width::One);
+        h.transact(SLOT, &Cmd::new(GO_IDLE, 0, Resp::None), None)?;
+        h.bus().delay_us(GO_IDLE_PAUSE_US);
+        let v2 = match h.transact(SLOT, &Cmd::new(SEND_IF_COND, IF_COND_ARG, Resp::Short), None) {
+            Ok(r) if r[0] & 0xFFF == IF_COND_ARG => true,
+            Ok(_) => return Err(Error::Unusable),
+            Err(sdmmc::Error::CmdTimeout) => false,
+            Err(e) => return Err(e.into()),
+        };
+        self.state = State::OpCond { v2, round: 0 };
+        self.op_cond(h, v2, 0)
+    }
+
+    /// One ACMD41 round. No answer to the first APP_CMD is an empty slot.
+    fn op_cond<B: Bus>(&mut self, h: &mut Host<B>, v2: bool, round: u32) -> Result<Step, Error> {
+        let arg = OCR_VOLTAGES | if v2 { OCR_HCS } else { 0 };
+        match h.transact(SLOT, &Cmd::new(APP_CMD, 0, Resp::Short), None) {
+            Ok(_) => {}
+            Err(sdmmc::Error::CmdTimeout) if round == 0 => return Err(Error::Absent),
+            Err(e) => return Err(e.into()),
+        }
+        let ocr = h.transact(SLOT, &Cmd::new(ACMD_SEND_OP_COND, arg, Resp::ShortNoCrc), None)?[0];
+        if ocr & OCR_VOLTAGES == 0 {
+            return Err(Error::Unusable);
+        }
+        if ocr & OCR_READY != 0 {
+            return finish(h, v2 && ocr & OCR_HCS != 0).map(Step::Ready);
+        }
+        if round + 1 >= OP_COND_TRIES {
+            return Err(Error::NotReady);
+        }
+        self.state = State::OpCond { v2, round: round + 1 };
+        Ok(Step::Wait(OP_COND_PAUSE_US))
+    }
+}
+
+/// From powered up to selected, four bits wide, at `DATA_HZ`: CID, RCA, CSD, select, block length (SDSC), bus width,
+/// then a status read at the new clock (the first transaction that runs it).
+fn finish<B: Bus>(h: &mut Host<B>, high_capacity: bool) -> Result<Card, Error> {
+    let cid = h.transact(SLOT, &Cmd::new(ALL_SEND_CID, 0, Resp::Long), None)?;
+    let r6 = h.transact(SLOT, &Cmd::new(SEND_RELATIVE_ADDR, 0, Resp::Short), None)?[0];
+    if r6 & R6_ERRORS != 0 {
+        return Err(Error::Status(r6));
+    }
+    let rca = (r6 >> 16) as u16;
+    let arg = (rca as u32) << 16;
+    let csd = h.transact(SLOT, &Cmd::new(SEND_CSD, arg, Resp::Long), None)?;
+    let sectors = csd_sectors(&csd).ok_or(Error::Csd)?;
+    r1(h.transact(SLOT, &Cmd { index: SELECT_CARD, arg, resp: Resp::Short, busy: true }, None)?[0])?;
+    if !high_capacity {
+        r1(h.transact(SLOT, &Cmd::new(SET_BLOCKLEN, BLOCK, Resp::Short), None)?[0])?;
+    }
+    r1(h.transact(SLOT, &Cmd::new(APP_CMD, arg, Resp::Short), None)?[0])?;
+    r1(h.transact(SLOT, &Cmd::new(ACMD_SET_BUS_WIDTH, BUS_WIDTH_4, Resp::Short), None)?[0])?;
+    h.set_width(SLOT, Width::Four);
+    let hz = h.set_clock(SLOT, DATA_HZ)?;
+    status(h, rca)?;
+    Ok(Card {
+        rca,
+        high_capacity,
+        sectors,
+        width: Width::Four,
+        hz,
+        cid,
+        write_protected: csd_bits(&csd, 13, 1) | csd_bits(&csd, 12, 1) != 0,
+    })
+}
+
+/// An R1 with an error bit is `Status`.
+pub const fn r1(r: u32) -> Result<u32, Error> {
+    if r & R1_ERRORS != 0 {
+        Err(Error::Status(r))
+    } else {
+        Ok(r)
+    }
+}
+
+/// CMD13: the card's status, which must be error-free and in the transfer state.
+pub fn status<B: Bus>(h: &mut Host<B>, rca: u16) -> Result<u32, Error> {
+    let r = r1(h.transact(SLOT, &Cmd::new(SEND_STATUS, (rca as u32) << 16, Resp::Short), None)?[0])?;
+    if (r >> 9) & 0xF != R1_STATE_TRAN {
+        return Err(Error::Status(r));
+    }
+    Ok(r)
+}
+
+/// `len` bits of a 128-bit register (CID, CSD) from bit `start`, in the specification's numbering: `r[0]` holds bits
+/// 31..0 (as the controller's RESP0..3 and IDF's `MMC_RSP_BITS`). `len` is at most 32.
+pub const fn csd_bits(r: &[u32; 4], start: u32, len: u32) -> u32 {
+    let w = (start / 32) as usize;
+    let sh = start % 32;
+    let mut v = (r[w] >> sh) as u64;
+    if sh + len > 32 && w + 1 < 4 {
+        v |= (r[w + 1] as u64) << (32 - sh);
+    }
+    let mask = if len >= 32 { u32::MAX as u64 } else { (1u64 << len) - 1 };
+    (v & mask) as u32
+}
+
+/// The card's 512-byte blocks from its CSD (IDF `sdmmc_decode_csd`): structure 1 (SDHC / SDXC) is
+/// (C_SIZE + 1) x 512 KiB; structure 0 (SDSC) is (C_SIZE + 1) x 2^(C_SIZE_MULT + 2) blocks of 2^READ_BL_LEN bytes.
+/// None for SDUC (structure 2) or a READ_BL_LEN outside 9..=11.
+pub const fn csd_sectors(r: &[u32; 4]) -> Option<u64> {
+    match csd_bits(r, 126, 2) {
+        1 => Some((csd_bits(r, 48, 22) as u64 + 1) * 1024),
+        0 => {
+            let bl_len = csd_bits(r, 80, 4);
+            if bl_len < 9 || bl_len > 11 {
+                return None;
+            }
+            let blocks = (csd_bits(r, 62, 12) as u64 + 1) << (csd_bits(r, 47, 3) + 2);
+            Some(blocks << (bl_len - 9))
+        }
+        _ => None,
+    }
+}
+
+/// The address CMD17 / CMD24 take for block `lba`: the block number on a high-capacity card, the byte offset on SDSC.
+pub const fn block_arg(card: &Card, lba: u64) -> Result<u32, Error> {
+    if lba >= card.sectors {
+        return Err(Error::Range);
+    }
+    let a = if card.high_capacity { lba } else { lba * BLOCK as u64 };
+    if a > u32::MAX as u64 {
+        return Err(Error::Range);
+    }
+    Ok(a as u32)
+}
+
+/// Read block `lba` through `bounce` (a `KernelBuf` of at least one block) into `out`.
+pub fn read_block<B: Bus>(
+    h: &mut Host<B>,
+    card: &Card,
+    lba: u64,
+    bounce: &KernelBuf,
+    out: &mut [u8; BLOCK as usize],
+) -> Result<(), Error> {
+    let arg = block_arg(card, lba)?;
+    let d = Data { buf: bounce, off: 0, len: BLOCK, block: BLOCK, write: false };
+    r1(h.transact(SLOT, &Cmd::new(READ_SINGLE, arg, Resp::Short), Some(&d))?[0])?;
+    for (i, w) in out.chunks_exact_mut(4).enumerate() {
+        w.copy_from_slice(&h.bus().mem_read(bounce.addr() + 4 * i as u32).to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Write `data` to block `lba` through `bounce`, wait for the card to finish programming (DAT0 high), and check its
+/// status: Ok means the card took the block.
+pub fn write_block<B: Bus>(
+    h: &mut Host<B>,
+    card: &Card,
+    lba: u64,
+    bounce: &KernelBuf,
+    data: &[u8; BLOCK as usize],
+) -> Result<(), Error> {
+    let arg = block_arg(card, lba)?;
+    if bounce.len() < BLOCK {
+        return Err(Error::Host(sdmmc::Error::Buffer(crate::dma::DmaError::TooLong)));
+    }
+    for (i, w) in data.chunks_exact(4).enumerate() {
+        let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        h.bus().mem_write(bounce.addr() + 4 * i as u32, v);
+    }
+    let d = Data { buf: bounce, off: 0, len: BLOCK, block: BLOCK, write: true };
+    let cmd = Cmd { index: WRITE_SINGLE, arg, resp: Resp::Short, busy: true };
+    r1(h.transact(SLOT, &cmd, Some(&d))?[0])?;
+    status(h, card.rca).map(|_| ())
+}
+
+/// Slot 0's pads on their IO_MUX function (IDF `configure_pin_iomux`: no pull-down, input on, drive 3), the internal
+/// pull-ups on CMD and data on top of the board's (v2 SDMMC_SLOT_FLAG_INTERNAL_PULLUP), and the slot's matrix inputs
+/// tied: card present, not write protected, no SDIO interrupt. All four data pads from the start, as IDF: in 1-bit
+/// mode the controller leaves D3 to its pull-up, which keeps the card out of SPI mode at CMD0. Call after `power_on`
+/// (VO4 is these pads' supply).
+pub fn route_pins() -> Result<(), crate::gpio::RouteError> {
+    use crate::gpio::{self, sig, Drive, Pad, Pull};
+    gpio::configure_iomux(PIN_CLK, IOMUX_FUNC, Pad { input: true, pull: Pull::None, drive: Drive::Cap3 })?;
+    let io = Pad { input: true, pull: Pull::Up, drive: Drive::Cap3 };
+    gpio::configure_iomux(PIN_CMD, IOMUX_FUNC, io)?;
+    for pin in PIN_D {
+        gpio::configure_iomux(pin, IOMUX_FUNC, io)?;
+    }
+    gpio::tie_input(sig::SD0_DETECT_N_IN, false)?;
+    gpio::tie_input(sig::SD0_WRITE_PRT_IN, false)?;
+    gpio::tie_input(sig::SD0_INT_N_IN, true)
+}
+
+/// LDO channel 4 (VO4): VDD_IO_5 (GPIO39..48) and the card's VDD (v2 SD_LDO_CHAN, the M.2 card's schematic).
+pub mod vo4 {
+    const PMU: usize = 0x5011_5000; // DR_REG_PMU_BASE
+    /// `PMU.ext_ldo[4]` (`ldo_ll` index_array {0, 3, 1, 4}: unit 3 = channel 4), two words: pmu_ext_ldo, _ana.
+    const LDO: usize = PMU + 0x1B8 + 4 * 8;
+    const ANA: usize = LDO + 4;
+    // pmu_ext_ldo: force_tieh_sel 7, xpd 8, tieh_sel [11:9], tieh 14. pmu_ext_ldo_ana: en_vdet 26, en_cur_lim 27.
+    const FORCE_TIEH_SEL: u32 = 1 << 7;
+    const XPD: u32 = 1 << 8;
+    const TIEH_SEL: u32 = 7 << 9;
+    const TIEH: u32 = 1 << 14;
+    const EN_VDET: u32 = 1 << 26;
+    const EN_CUR_LIM: u32 = 1 << 27;
+    /// ESP_LDO_VOLTAGE_STABLE_DELAY_US.
+    pub const STABLE_US: u32 = 200;
+
+    /// Whether VO4 already gives the 3.3 V rail (software-owned, bypassed, on), from its raw word.
+    pub const fn is_rail(ldo: u32) -> bool {
+        ldo & (FORCE_TIEH_SEL | XPD | TIEH_SEL | TIEH) == FORCE_TIEH_SEL | XPD | TIEH
+    }
+
+    /// The raw pmu_ext_ldo word of VO4.
+    pub fn word() -> u32 {
+        // SAFETY: a PMU ext_ldo register, a read without side effects.
+        unsafe { crate::mmio::read32(LDO) }
+    }
+
+    /// VO4 at 3300 mV as `sd_pwr_ctrl_new_on_chip_ldo` gets it (`esp_ldo_acquire_channel`: 3300 is the rail itself,
+    /// so the LDO is bypassed): current limit on, tieh (the 3.3 V rail), owner software, ripple suppression, enable,
+    /// current limit off, then the stable delay. Nothing when it is that already. Returns whether it switched it.
+    ///
+    /// # Safety
+    /// Core 0, once per boot before slot 0's pads are used: VO4 also feeds the pads of GPIO39..48.
+    pub unsafe fn on(delay_us: &mut dyn FnMut(u32)) -> bool {
+        use crate::mmio::modify32;
+        if is_rail(word()) {
+            return false;
+        }
+        modify32(ANA, 0, EN_CUR_LIM);
+        modify32(LDO, 0, TIEH);
+        modify32(LDO, TIEH_SEL, FORCE_TIEH_SEL);
+        modify32(ANA, 0, EN_VDET);
+        modify32(LDO, 0, XPD);
+        modify32(ANA, EN_CUR_LIM, 0);
+        delay_us(STABLE_US);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;
