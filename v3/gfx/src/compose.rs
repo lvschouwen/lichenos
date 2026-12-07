@@ -775,6 +775,29 @@ mod tests {
         assert_eq!(cnt.0.iter().filter(|&&n| n == 1).count() as u64, union);
     }
 
+    /// Buffer age (double buffering): a buffer is one flip stale, so its compose repaints this frame's damage and the
+    /// frame before's, which the other buffer drew; never more.
+    #[test]
+    fn the_back_buffer_repaints_this_and_the_previous_frames_damage_only() {
+        let mut c = Compositor::new();
+        let a = c.create(1, 400, 400).unwrap();
+        c.present(a, 1).unwrap();
+        let pic = picture(400, 400, 5);
+        for b in 0..2 {
+            c.compose(b, &mut Count(vec![0; (WIDTH * HEIGHT) as usize]), |_| Some(&pic[..]));
+        }
+        let (r1, r2) = (Rect::new(0, 0, 50, 50), Rect::new(100, 100, 30, 30));
+        c.damage(a, 1, r1).unwrap();
+        c.present(a, 1).unwrap();
+        assert_eq!(c.compose(0, &mut Count(vec![0; (WIDTH * HEIGHT) as usize]), |_| Some(&pic[..])), r1.area());
+        c.damage(a, 1, r2).unwrap();
+        c.present(a, 1).unwrap();
+        let mut cnt = Count(vec![0; (WIDTH * HEIGHT) as usize]);
+        let n = c.compose(1, &mut cnt, |_| Some(&pic[..]));
+        assert_eq!(n, r1.area() + r2.area(), "buffer 1 missed frame 1's damage and has frame 2's");
+        assert_eq!(c.compose(0, &mut Count(vec![0; (WIDTH * HEIGHT) as usize]), |_| Some(&pic[..])), r2.area());
+    }
+
     #[test]
     fn a_single_buffered_compositor_books_buffer_0_only() {
         let mut c = Compositor::single();
