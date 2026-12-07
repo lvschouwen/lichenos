@@ -107,19 +107,24 @@ fn poke(at: usize, v: u8) -> bool {
     }
 }
 
-/// The HEAP mode (`abi::rogue::HEAP`): `grant` is the heap grant the kernel started it with.
+/// The HEAP mode (`abi::rogue::HEAP`): `grant` is the heap grant the kernel started it with; its block (the size
+/// install shows, `manifest::heap_block`) is all the app's (#750 L2).
 fn heap(grant: usize, then: usize) -> isize {
     const PAGE: usize = 4096;
+    let Some(block) = abi::manifest::heap_block(grant as u32).map(|b| b as usize) else { return 14 };
     let data = core::ptr::addr_of!(WRITES) as usize;
     let base = abi::sbrk(PAGE as isize);
     if abi::is_err(base) || (data..data + 0x1_0000).contains(&(base as usize)) {
         return 10;
     }
     let base = base as usize;
-    if abi::sbrk((grant - PAGE) as isize) != (base + PAGE) as isize {
+    // past the grant, to the block's end
+    if abi::sbrk((block - PAGE) as isize) != (base + PAGE) as isize {
         return 11;
     }
-    if !poke(base, 0xA5) || !poke(base + grant - 1, 0x5A) {
+    // the first byte past the grant only where the block is larger (a power-of-two grant fills it)
+    let past = grant < block && !poke(base + grant, 0x3C);
+    if !poke(base, 0xA5) || past || !poke(base + block - 1, 0x5A) {
         return 12;
     }
     if abi::sbrk(1) != abi::err::ENOMEM {
@@ -132,7 +137,7 @@ fn heap(grant: usize, then: usize) -> isize {
         },
         HEAP_PAST => {
             // SAFETY: the store past the block is the point: it must fault, and the kernel ends this process on it.
-            unsafe { core::ptr::write_volatile((base + grant.next_power_of_two()) as *mut u32, 0xBAD0_BAD0) };
+            unsafe { core::ptr::write_volatile((base + block) as *mut u32, 0xBAD0_BAD0) };
             100
         }
         _ => 14,
