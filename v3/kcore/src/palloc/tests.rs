@@ -761,3 +761,35 @@ fn kernel_psram_and_the_framebuffer_are_never_a_u_region() {
     let mut a = Palloc::EMPTY;
     assert_eq!(a.configure(EXEC_ARENA, DATA_ARENA), Ok(()));
 }
+#[test]
+fn the_p4_books_name_the_reserved_range_and_the_hole() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    let s = a.stats();
+    assert_eq!((s.detected, s.hole, s.reserved), (PSRAM_BYTES, HOLE_END - HOLE_START, KERNEL_PSRAM.1));
+    assert_eq!(s.usable, EXEC_ARENA.1 + DATA_ARENA.1);
+    assert_eq!((s.free, s.guard_bytes, s.align_waste), (s.usable, 0, 0));
+    assert!(s.balanced());
+}
+
+#[test]
+fn alloc_with_refuses_the_kernel_as_an_owner() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let r = a.alloc_with(KERNEL, Kind::Data, PAGE, Purpose::AppHeap, Life::Process, &mut mem);
+    assert_eq!(r, Err(Error::BadOwner));
+    let r = a.alloc_with(KERNEL, Kind::Data, PAGE, Purpose::KernelData, Life::Boot, &mut mem);
+    assert_eq!(r, Err(Error::BadOwner));
+    assert_eq!(a.blocks().count(), 0);
+}
+
+#[test]
+fn an_owners_peak_restarts_when_its_blocks_are_released() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    a.alloc(2, Kind::Data, 4 * PAGE, &mut mem).unwrap();
+    assert_eq!(a.stats().peak_owner[2], 4 * PAGE);
+    assert_eq!(a.release_owner(2, &NONE, &mut mem), Ok(true));
+    assert_eq!(a.stats().peak_owner[2], 0);
+    assert_eq!(a.stats().peak_total, 4 * PAGE, "the overall peak stays");
+}

@@ -10,6 +10,7 @@ enum KOp {
     FreeKernel { pick: usize },
     FreeApp { pick: usize },
     Grant { pick: usize },
+    View { pick: usize },
 }
 
 fn kop() -> impl Strategy<Value = KOp> {
@@ -21,6 +22,7 @@ fn kop() -> impl Strategy<Value = KOp> {
         3 => any::<usize>().prop_map(|pick| KOp::FreeKernel { pick }),
         3 => any::<usize>().prop_map(|pick| KOp::FreeApp { pick }),
         3 => any::<usize>().prop_map(|pick| KOp::Grant { pick }),
+        2 => any::<usize>().prop_map(|pick| KOp::View { pick }),
     ]
 }
 
@@ -57,6 +59,7 @@ fn run_books(ar: &Arenas, ops: Vec<KOp>) -> Result<(), TestCaseError> {
     let mut mem = Mem { exec: ar[0], ..Mem::new() };
     let mut apps: Vec<(Handle, Block)> = Vec::new();
     let mut kern: Vec<(Handle, Block)> = Vec::new();
+    let mut views = Vec::new();
     let mut last = a.stats();
     for op in ops {
         let kind = |exec: bool| if exec { Kind::Exec } else { Kind::Data };
@@ -92,11 +95,18 @@ fn run_books(ar: &Arenas, ops: Vec<KOp>) -> Result<(), TestCaseError> {
             KOp::Reserve { exec, page, pages_log2 } => {
                 let (base, _) = ar[kind(exec) as usize];
                 let off = base + page * PAGE;
-                if let Ok(hb) =
-                    a.reserve(kind(exec), off, PAGE << pages_log2, purpose(exec, true), Life::Boot, &mut mem)
-                {
-                    prop_assert_eq!(hb.1.off, off);
-                    kern.push(hb);
+                match a.reserve(kind(exec), off, PAGE << pages_log2, purpose(exec, true), Life::Boot, &mut mem) {
+                    Ok(hb) => {
+                        prop_assert_eq!(hb.1.off, off);
+                        kern.push(hb);
+                    }
+                    Err(e) => prop_assert!(
+                        matches!(
+                            e,
+                            Error::Misaligned | Error::OutOfArena | Error::Busy | Error::BlockLimit | Error::InView
+                        ) && (e != Error::BlockLimit || kern.len() == KERNEL_BLOCKS),
+                        "{e:?}"
+                    ),
                 }
             }
             KOp::FreeKernel { pick } if !kern.is_empty() => {
@@ -107,7 +117,21 @@ fn run_books(ar: &Arenas, ops: Vec<KOp>) -> Result<(), TestCaseError> {
             }
             KOp::FreeApp { pick } if !apps.is_empty() => {
                 let (h, b) = apps.swap_remove(pick % apps.len());
-                prop_assert_eq!(a.free(b.owner, h, &NONE, &mut mem), Ok(true));
+                // A block a view was built with stays (revoked) until its hart acknowledges: nobody does here.
+                let r = a.free(b.owner, h, &NONE, &mut mem);
+                prop_assert!(matches!(r, Ok(true) | Err(Error::InView)), "{r:?}");
+            }
+            KOp::View { pick } if !apps.is_empty() => {
+                let (h, b) = apps[pick % apps.len()];
+                let g = a.grant(b.owner, h, 0).unwrap();
+                let p = crate::pmp::plan(&[g.region()], crate::pmp::GRAN_P4).unwrap();
+                match a.view(p, crate::pmp::GRAN_P4, &[g], &mut None, &NONE) {
+                    Ok(v) => views.push(v),
+                    Err(e) => prop_assert_eq!(e, Error::ViewLive),
+                }
+                // Whatever the view carries, no kernel page is in it.
+                prop_assert!(!a.touches_kernel(&b));
+                prop_assert!(kern.iter().all(|(_, k)| !overlaps(b.off, b.len, k.off, k.len)));
             }
             KOp::Grant { pick } => {
                 // A kernel handle is never an app's, whoever asks; an app block's grant and view miss every kernel page.
@@ -249,16 +273,5 @@ fn reserve_places_a_kernel_block_exactly_and_refuses_a_taken_place() {
     );
     let s = a.stats();
     assert_eq!((s.hw, s.kernel, s.shm, s.apps), (4 * PAGE, 0, 0, 0));
-    assert!(s.balanced());
-}
-
-#[test]
-fn the_p4_books_name_the_reserved_range_and_the_hole() {
-    let mut a = Palloc::EMPTY;
-    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
-    let s = a.stats();
-    assert_eq!((s.detected, s.hole, s.reserved), (PSRAM_BYTES, HOLE_END - HOLE_START, 320 * PAGE));
-    assert_eq!(s.usable, EXEC_ARENA.1 + DATA_ARENA.1);
-    assert_eq!((s.free, s.guard_bytes, s.align_waste), (s.usable, 0, 0));
     assert!(s.balanced());
 }

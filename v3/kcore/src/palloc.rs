@@ -473,6 +473,7 @@ impl Palloc {
         life: Life,
         s: &mut dyn Scrub,
     ) -> Result<(Handle, Block), Error> {
+        self.app_owner(owner)?;
         let w = self.rounded(owner, kind, req, purpose, life)?;
         self.alloc_want(w, s)
     }
@@ -766,6 +767,8 @@ impl Palloc {
                 ok &= self.drop_slot(i, s);
             }
         }
+        // The owner id is reused by the next process in the place: its peak starts from zero (#742 review L3).
+        self.peak_owner[owner] = 0;
         Ok(ok)
     }
 
