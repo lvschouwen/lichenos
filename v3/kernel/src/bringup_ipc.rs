@@ -29,11 +29,9 @@ pub fn run(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
     app(t, l, cpu_hz);
 }
 
-/// The rounds an app counted, the first word of its data (apps/rogue `WRITES`).
-fn rounds(slot: usize) -> u32 {
-    // SAFETY: an aligned word in an app slot's data (L2MEM), written by core 1's rogue; nothing runs there now.
-    unsafe { core::ptr::read_volatile(crate::platform::slot(slot).data as *const u32) }
-}
+// The rounds are judged by the apps' exit codes (each exits 0 only after IPC_ROUNDS checked calls or replies) and by
+// the calls core 1 forwarded. Their round counters cannot be read back: the stages reclaim an ended app's memory
+// (`Kernel::reclaim`), so the word is 0 by the time core 0 looks (the 591aa0ae bench run).
 
 fn refuse(t: &mut Tally, l: &mut Link) {
     if !load(t, "ipc.refuse.load", || apps::prepare_ipc_echo(false)) {
@@ -64,15 +62,16 @@ fn svc(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
     // SAFETY: as in `refuse`.
     let k = unsafe { sched::of(1) };
     let r = &k.procs[WORKER_SLOT];
-    let n = rounds(WORKER_SLOT);
+    // SVC_CONNECT plus IPC_ROUNDS calls, all through core 0
+    let want = IPC_ROUNDS + 1;
     record(
         t,
         "ipc.svc",
-        Some(outcome == procs::DONE && r.end == Some(End::Exit(0)) && n == IPC_ROUNDS && k.calls.stale == 0),
+        Some(outcome == procs::DONE && r.end == Some(End::Exit(0)) && k.fwd.sent == want && k.calls.stale == 0),
         format_args!(
-            "the rogue connected to the echo service and made {n} checked calls (want {IPC_ROUNDS}): ended {:x?} \
-             (want Exit(0); 9 = a call failed, 10 = a wrong reply); core 1 sent {}, answered in the trap {}, later {}, \
-             refused {}, stale {}; stage outcome {outcome}",
+            "the rogue connected to the echo service and made {IPC_ROUNDS} checked calls: ended {:x?} (want Exit(0), \
+             only after every reply matched its request; 9 = a call failed, 10 = a wrong reply); core 1 sent {} (want \
+             {want}), answered in the trap {}, later {}, refused {}, stale {}; stage outcome {outcome}",
             r.end, k.fwd.sent, k.fwd.fast, k.fwd.slow, k.fwd.refused, k.calls.stale
         ),
     );
@@ -95,7 +94,8 @@ fn app(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
     // SAFETY: as in `refuse`.
     let k = unsafe { sched::of(1) };
     let (s, c) = (&k.procs[WORKER_SLOT], &k.procs[ROGUE_SLOT]);
-    let (ns, nc) = (rounds(WORKER_SLOT), rounds(ROGUE_SLOT));
+    // per round: the client's CALL, the server's RECV and REPLY
+    let want = 3 * IPC_ROUNDS;
     record(
         t,
         "ipc.app",
@@ -103,14 +103,13 @@ fn app(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
             outcome == procs::DONE
                 && s.end == Some(End::Exit(0))
                 && c.end == Some(End::Exit(0))
-                && ns == IPC_ROUNDS
-                && nc == IPC_ROUNDS
+                && k.fwd.sent == want
                 && k.calls.stale == 0,
         ),
         format_args!(
-            "two apps ping-ponged through the router: the server answered {ns}, the client got {nc} checked replies \
-             (want {IPC_ROUNDS} each); server ended {:x?}, client {:x?} (want Exit(0); 9/10 client call/reply, 11/12 \
-             server receive/reply); core 1 sent {}, stale {}; stage outcome {outcome}",
+            "two apps ping-ponged {IPC_ROUNDS} rounds through the router: server ended {:x?}, client {:x?} (want \
+             Exit(0) each, only after every round checked; 9/10 client call/reply, 11/12 server receive/reply); core 1 \
+             sent {} (want {want}), stale {}; stage outcome {outcome}",
             s.end, c.end, k.fwd.sent, k.calls.stale
         ),
     );
