@@ -65,7 +65,7 @@ pub fn strip_host_paths(log: &str) -> String {
         match HOST_ROOTS.iter().find(|r| rest.starts_with(*r) && root_at_boundary(log, i)) {
             Some(root) => {
                 let end = rest.find(|c: char| c.is_whitespace() || PATH_END.contains(c)).unwrap_or(rest.len());
-                out.push_str(&home_path_remainder(&rest[root.len()..end]));
+                out.push_str(&home_path_remainder(root, &rest[root.len()..end]));
                 i += end;
             }
             None => {
@@ -80,7 +80,9 @@ pub fn strip_host_paths(log: &str) -> String {
 
 /// What is kept of a path below a home root: the crate path for a registry source, else the base name; a bare root
 /// (`/home/`) becomes `-`.
-fn home_path_remainder(tail: &str) -> String {
+fn home_path_remainder(root: &str, tail: &str) -> String {
+    // below /home/ and /Users/ the first segment is the user name: never kept, so a bare home dir (`/home/u/`) is `-`
+    let tail = if root == "/root/" { tail } else { tail.split_once('/').map_or("", |(_, t)| t) };
     let reg = REGISTRY.trim_start_matches('/');
     if let Some(at) = tail.find(reg) {
         // skip the registry's index dir (`index.crates.io-<hash>/`): keep `<crate>-<version>/<file>:<line>`
@@ -113,6 +115,10 @@ mod tests {
         assert_eq!(strip_host_paths(log), "Loading 'image.bin' to RAM...\nfrom k.bin, b\n");
         assert_eq!(strip_host_paths("CHECK disp.fb PASS addr=0x48410000"), "CHECK disp.fb PASS addr=0x48410000");
         assert_eq!(strip_host_paths("at /home/"), "at -");
+        assert_eq!(strip_host_paths("at /home/u"), "at -");
+        assert_eq!(strip_host_paths("at /home/u/"), "at -");
+        assert_eq!(strip_host_paths("HOME=/Users/u"), "HOME=-");
+        assert_eq!(strip_host_paths("HOME=/home/u/ x"), "HOME=- x");
         assert_eq!(strip_host_paths("/home/u/k.bin start"), "k.bin start");
         assert_eq!(strip_host_paths("(/root/a/b)"), "(b)");
     }
