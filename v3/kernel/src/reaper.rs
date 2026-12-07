@@ -257,6 +257,17 @@ pub fn ended(i: usize, end: End) {
     }
 }
 
+/// mtime ticks the last successful `release_owner` in `poll` took (check builds: the heap rows read it).
+#[cfg(feature = "check")]
+static LAST_REAP: Global<u64> = Global::new(0);
+
+/// The time the last reap that went through took, in µs (check builds, core 0's thread context).
+#[cfg(feature = "check")]
+pub fn last_reap_us() -> u64 {
+    // SAFETY: core 0's thread context (the reaper's rule); read once, no reference kept.
+    crate::timebase::ticks_to_us(unsafe { *LAST_REAP.get() })
+}
+
 /// Try the reap of every place waiting for it. Returns the mask of places freed by this call.
 pub fn poll() -> u32 {
     let mut freed = 0;
@@ -264,8 +275,18 @@ pub fn poll() -> u32 {
         if book().phase(i) != Some(Phase::Reaping) {
             continue;
         }
+        #[cfg(feature = "check")]
+        let t0 = crate::platform::hw::clint::mtime();
         let r = match psram::release_owner(i) {
-            Ok(zeroed) => Reap::Done { zeroed },
+            Ok(zeroed) => {
+                // The heap rows' PERF line (#750, rev-750 L3): how long one reap holds core 0's serve loop.
+                #[cfg(feature = "check")]
+                // SAFETY: core 0's thread context, like `book()`; no reference to the cell is kept.
+                unsafe {
+                    *LAST_REAP.get() = crate::platform::hw::clint::mtime() - t0
+                };
+                Reap::Done { zeroed }
+            }
             // Hart 1 has not published the drop yet (or its shadow still shows the view): next time.
             Err(Error::InView | Error::Visible) => Reap::Wait,
             Err(e) => {
