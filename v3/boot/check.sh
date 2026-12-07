@@ -128,6 +128,11 @@ grep -q 'pub const STAGE_SLOT: u32 = 0x8000;' boot-core/src/c6.rs || { echo "dri
 grep -q 'STAGE (rwx) : ORIGIN = 0x4086E610, LENGTH = 0xE000' boot-esp32c6/link.ld &&
   grep -q 'pub const STAGE_RAM: Range = Range::new(0x4086_E610, 0x4087_C610);' boot-core/src/c6.rs ||
   { echo "drift: the C6 stage's link region and boot_core::c6::STAGE_RAM differ" >&2; exit 1; }
+# rev-735 L5: the stage reads the crash-loop record and parks on a crash loop before it starts the kernel
+grep -q 'let (rec, decision) = c6::next_boot(hw::boot_record_read(), rst);' boot-esp32c6/src/main.rs &&
+  grep -q 'if decision == c6::BootDecision::CrashLoop {' boot-esp32c6/src/main.rs ||
+  { echo "the C6 stage no longer checks the crash-loop record (rev-735 L5)" >&2; exit 1; }
+grep -q 'hw::boot_record_clear()' ../c6/kernel/src/main.rs || { echo "the C6 kernel no longer clears the crash-loop count" >&2; exit 1; }
 "$SYSROOT_BIN/llvm-size" "$C6ELF"
 
 step "size gate (<= $STAGE_LIMIT bytes, the 0x2000..0x7FFF slot)"

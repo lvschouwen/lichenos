@@ -195,7 +195,7 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
         }
         false
     } else {
-        fault(cause, frame)
+        fault(cause, k.sched.current())
     };
     k.sched.schedule(preempt);
     k.sp[k.sched.current().0 as usize]
@@ -203,10 +203,11 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
 
 /// An exception in a thread or the kernel: report and stop. Interrupts stay off, so the tick stops feeding the RWDT
 /// and MWDT0, and the chip resets within their timeouts; the P4 then sees a new ID line with the reset reason.
-fn fault(cause: u32, frame: usize) -> ! {
+/// Takes the thread id, not the kernel state: k_trap's `&mut Kernel` is still live (rev-735 L8). A fault in kmain saved
+/// its frame on the stack this handler now runs on, so mepc comes from the CSR, not the frame.
+fn fault(cause: u32, thread: Tid) -> ! {
     use boot_core::console::Console;
     let mut con = hw::Uart;
-    let _ = frame; // a fault in kmain saved its frame on the stack this handler now runs on: use the CSRs
     let (mepc, mtval): (u32, u32);
     // SAFETY: reads mepc and mtval; nothing nests (interrupts are off), so they are still this trap's.
     unsafe {
@@ -219,8 +220,7 @@ fn fault(cause: u32, frame: usize) -> ! {
     con.puts(" mtval ");
     con.hex32(mtval);
     con.puts(" thread ");
-    // SAFETY: trap context.
-    con.dec(unsafe { k() }.sched.current().0 as u32);
+    con.dec(thread.0 as u32);
     con.put(b'\n');
     loop {
         // SAFETY: wfi has no memory effect.

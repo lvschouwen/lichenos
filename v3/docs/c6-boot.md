@@ -29,7 +29,10 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
 ## Boot flow
 
 1. ROM loads the stage (header DIO, 8 MB, as the esp_hosted bootloader: bytes 2-3 `02 30`).
-2. Stage: MWDT0/1 off, super watchdog auto-feed, RWDT 4 s (fed per flash chunk); backlight GPIO15 high.
+2. Stage: MWDT0/1 off, super watchdog auto-feed, RWDT 4 s (fed per flash chunk); backlight GPIO15 high. The
+   crash-loop record (16 B at the top of LP SRAM, 0x50003FF0, magic + CRC): a watchdog reset counts, any other reset
+   starts over, and at 3 in a row the stage prints `END c6 stage: crash loop` and parks without starting the kernel,
+   so a kernel that dies after its ID line does not look alive to the P4. The kernel clears the count after 10 s up.
 3. MSPI_FAST divider 6 (480/6 = 80 MHz once on the PLL); the HP regulator bias as IDF's `rtc_clk_init` (eFuse
    ACTIVE_HP/LP_DBIAS + 2, defaults 25/26; two eFuse read registers, never a write); CPU to the PLL, 160 MHz (BBPLL
    configured and calibrated only if the ROM left the CPU on XTAL). Only after that works: the ROM's SPI divider 1 and
@@ -64,8 +67,8 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
 - At start the heartbeat sleeps 5 ms and prints `c6 sched: running, first wake at tick N`: the vector, the first
   switch, a sleep and its wake work.
 - Bench build `--features starve` (`target/kernel-c6-starve.bin`): load never sleeps, idle never runs after start;
-  expect an MWDT0 reset about 7 s after start, `rst=7` in the next ID line, and the same again every boot (no
-  `c6 up` line ever).
+  expect an MWDT0 reset about 7 s after start, `rst=7` in the next ID line, twice more, and then the stage's
+  `boot record: watchdog resets in a row 3` and `END c6 stage: crash loop` (parked, no ID line, no `c6 up` ever).
 
 A stage that cannot boot prints `END c6 stage: no kernel: <why>`, switches the RWDT off and parks with the backlight on.
 

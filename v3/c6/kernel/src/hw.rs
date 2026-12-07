@@ -64,6 +64,15 @@ pub fn rwdt_feed() {
     }
 }
 
+/// The kernel ran healthy (10 s up): clear the stage's crash-loop count (boot_core::c6::BOOT_RECORD_AT, rev-735 L5).
+pub fn boot_record_clear() {
+    let r = boot_core::c6::BootRecord::default().to_bytes();
+    for (i, w) in r.as_chunks::<4>().0.iter().enumerate() {
+        // SAFETY: the record's LP SRAM words, which only the stage (before this kernel ran) and this call touch.
+        unsafe { wr(boot_core::c6::BOOT_RECORD_AT as usize + 4 * i, u32::from_le_bytes(*w)) }
+    }
+}
+
 const SYSTIMER_UNIT0_OP: usize = 0x6000_A004;
 const SYSTIMER_UNIT0_HI: usize = 0x6000_A040;
 const SYSTIMER_UNIT0_LO: usize = 0x6000_A044;

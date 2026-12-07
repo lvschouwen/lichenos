@@ -134,6 +134,9 @@ fn poll_loop(con: &mut Uart) -> ! {
         hw::rwdt_feed();
         let s = hw::systimer() / 16_000_000;
         if s >= next {
+            if next == 10 {
+                hw::boot_record_clear();
+            }
             con.puts("c6 up s=");
             con.dec(s as u32);
             con.put(b'\n');
@@ -173,8 +176,12 @@ fn heartbeat() -> ! {
         con.dec(ticks as u32);
         con.put(b'\n');
     });
+    let mut first = true;
     loop {
         threads::sleep_ms(10_000);
+        if core::mem::take(&mut first) {
+            hw::boot_record_clear(); // 10 s healthy: the stage's watchdog-reset count starts over
+        }
         let (st, watch, ticks, stray, unused) = threads::snapshot();
         threads::irq_off(|| {
             let mut con = Uart;
