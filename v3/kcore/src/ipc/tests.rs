@@ -687,6 +687,18 @@ fn the_property_reaches_every_exit() {
     assert!(t.delivered > 0 && t.returned > 0 && t.orphaned > 0 && t.timed_out > 0 && t.too_big > 0, "{t:?}");
 }
 
+#[test]
+fn init_at_is_new() {
+    let mut s = Sim::new();
+    let (server, _) = s.pair(0, 1);
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert!(s.r.parked(0));
+    // SAFETY: `s.r` is a valid, exclusive Router.
+    unsafe { Router::init_at(&mut s.r) };
+    assert!(!s.r.parked(0) && s.r.connections() == 0);
+}
+
 /// The bounce buffer's word forms of a request, a caller and an answer read back as they were written.
 #[test]
 fn words_round_trip() {

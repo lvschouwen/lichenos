@@ -80,7 +80,13 @@ static HUB_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 unsafe fn hub() -> &'static mut Hub {
     let h = HUB.get();
     if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
-        h.write(Hub { router: Router::new(), echo: Echo::new() });
+        let p = h.as_mut_ptr();
+        // SAFETY: the MaybeUninit's storage is valid for writes and nothing refers into it yet; field by field, so the
+        // 1.2 KB router is never built on a stack (core 1's trap path can reach this, by the call graph at least).
+        unsafe {
+            Router::init_at(core::ptr::addr_of_mut!((*p).router));
+            core::ptr::addr_of_mut!((*p).echo).write(Echo::new());
+        }
         HUB_READY.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: written above, or at an earlier first use.
@@ -101,6 +107,7 @@ pub enum Done {
 }
 
 /// EP_CREATE, IPC_SEND/CALL/RECV/REPLY, SVC_CONNECT for process `cur`; None for any other call.
+#[inline(never)]
 pub fn syscall(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Obj>) -> Option<Done> {
     let kind = match nr {
         sys::EP_CREATE => return Some(Done::Now(k.objects.ep_create(cur, &mut k.handles))),
@@ -218,6 +225,7 @@ fn submit(k: &mut Kernel, cur: usize, req: Req, who: Caller) {
 
 /// The router's answer to place `p` arrived (`live`: the call's process still runs; else it ended and the answer is
 /// let go): commit what it carries, copy the reply and the out-words, wake the caller.
+#[inline(never)]
 pub fn answered(k: &mut Kernel, p: usize, a: Answer) {
     let Some(x) = k.ipc.apply(p, a, &mut k.handles, &mut k.objects) else { return };
     if let Some((ptr, len)) = x.copy.filter(|c| c.1 != 0) {
@@ -297,9 +305,11 @@ pub fn signalled(k: &mut Kernel, conn: u32) {
 
 // ---- the direct way: the router on this hart ----
 
-/// What the router asked for during one direct step, applied after it returned (never re-entering the router).
+/// What the router asked for during one direct step, applied after it returned (never re-entering the router). The
+/// answers wait in their places' bounce buffers (as on the mailbox way), only their order is kept here: a delivery's
+/// receiver before its sender, so the receiver takes its reference before the sender's goes.
 struct Direct {
-    answers: [Option<(u8, Answer)>; 2 * MAX_PROCS],
+    order: [u8; 2 * MAX_PROCS],
     signals: [u32; 4],
     n: usize,
     s: usize,
@@ -314,8 +324,10 @@ impl Port for Direct {
         unsafe { &mut bounce(p).buf }
     }
     fn answer(&mut self, p: usize, a: Answer) {
-        if let Some(slot) = self.answers.get_mut(self.n) {
-            *slot = Some((p as u8, a));
+        // SAFETY: place p's call is with the router until this answer is applied (`direct`).
+        unsafe { bounce(p) }.ans = a.to_words();
+        if let Some(slot) = self.order.get_mut(self.n) {
+            *slot = p as u8;
             self.n += 1;
         }
     }
@@ -332,17 +344,20 @@ impl Port for Direct {
 }
 
 /// One router step on this hart, then its answers and signals applied, then whatever that owed, until all is quiet.
+#[inline(never)]
 fn direct(k: &mut Kernel, step: impl FnOnce(&mut Hub, &mut Direct)) {
     #[cfg(feature = "esp32p4")]
     if crate::smp::hartid() != 0 {
         crate::kprintln!("ipc: the direct way on a hart that is not the router's: halting");
         crate::platform::exit(4);
     }
-    let mut d = Direct { answers: [None; 2 * MAX_PROCS], signals: [0; 4], n: 0, s: 0 };
+    let mut d = Direct { order: [0; 2 * MAX_PROCS], signals: [0; 4], n: 0, s: 0 };
     // SAFETY: core 0, inside its own trap; the router's other user (core 0's service loop) does not run meanwhile.
     step(unsafe { hub() }, &mut d);
-    for (p, a) in d.answers.iter().flatten() {
-        answered(k, *p as usize, *a);
+    for &p in &d.order[..d.n] {
+        // SAFETY: the router answered place p in this step; the buffer is the client side's again.
+        let a = Answer::from_words(unsafe { bounce(p as usize) }.ans);
+        answered(k, p as usize, a);
     }
     for &c in &d.signals[..d.s] {
         signalled(k, c);
