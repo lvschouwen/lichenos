@@ -32,9 +32,11 @@
 //!
 //! # Bounds (plan decision e)
 //! Per P4 boot one install session of at most `TRIES_PER_BOOT` tries (`FAST_BAUD`, then `ROM_BAUD` from a fresh ROM
-//! entry); at most `SESSIONS_PER_FW` sessions per fw_id across boots, `SESSIONS_TOTAL` across fw_ids. Then the C6 is held in its ROM loader (dark, no
-//! TX) and reported until `Manager::install` (the `c6 install` command) or a different fw_id. A runtime C6 reset gets
-//! a re-handshake (a HELLO), never a ROM entry or reflash, at most once per `REHANDSHAKE_GAP_MS`.
+//! entry); at most `SESSIONS_PER_FW` sessions per fw_id and `SESSIONS_TOTAL` across fw_ids, both counted across boots
+//! since the C6 last verified. Then the C6 is held in its ROM loader (dark, no TX) and reported. A different fw_id
+//! restarts only the per-fw_id count, and only while the total is below its bound; `Manager::install` (the
+//! `c6 install` command) and a verified install reset both. A runtime C6 reset gets a re-handshake (a HELLO), never a
+//! ROM entry or reflash, at most once per `REHANDSHAKE_GAP_MS`.
 mod machine;
 mod plan;
 pub mod record;
