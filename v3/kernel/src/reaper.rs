@@ -26,7 +26,7 @@ use lichen_kcore::grant::Grant;
 use lichen_kcore::heap::{self, Heap};
 use lichen_kcore::image::{psram_place, validate, LoadError, PlaceError};
 use lichen_kcore::life::{self, Book, Counters, LifeError, Phase, Reap, Snap, CTL_OK};
-use lichen_kcore::palloc::{Error, Grant as BlockGrant, Kind, Life, Purpose};
+use lichen_kcore::palloc::{Error, Kind, Life, Purpose};
 use lichen_kcore::sched::End;
 
 /// How long core 0 waits for room in the control queue; core 1 takes a request at every trap (1 ms tick).
@@ -82,6 +82,11 @@ pub fn prepare_with(i: usize, name: &'static str, img: &[u8], grant: Grant) -> R
     // the quota is the place's two blocks plus the heap block, exactly: a second heap block is over it
     psram::set_quota(i, life::QUOTA + block.unwrap_or(0))?;
     let viewed = (|| {
+        // the heap block first: a start it refuses (`Dirty`, its range waits for the scrub) takes nothing else
+        let heaped = match block {
+            Some(len) => Some(heap_block(i, len, grant.limits.heap_max as usize)?),
+            None => None,
+        };
         let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.len)?;
         let (hd, _) = psram::alloc_at(i, Kind::Data, place.data, place.len)?;
         if !psram::load_image(i, hx, img) {
@@ -90,11 +95,11 @@ pub fn prepare_with(i: usize, name: &'static str, img: &[u8], grant: Grant) -> R
         let (Some(gx), Some(gd)) = (psram::grant(i, hx, 1), psram::grant(i, hd, 1)) else {
             return Err(StartError::Alloc(Error::BadHandle));
         };
-        let Some(len) = block else {
+        let Some((hh, h)) = heaped else {
             let h = Heap::in_place(start, slot.data, slot.len, STACK_RESERVE);
             return Ok((psram::view(&[gx.region(), gd.region()], &[gx, gd], &mut None)?, h));
         };
-        let (gh, h) = heap_block(i, len, grant.limits.heap_max as usize)?;
+        let gh = psram::grant(i, hh, 1).ok_or(StartError::Alloc(Error::BadHandle))?;
         Ok((psram::view(&[gx.region(), gd.region(), gh.region()], &[gx, gd, gh], &mut None)?, h))
     })();
     match viewed {
@@ -112,16 +117,15 @@ pub fn prepare_with(i: usize, name: &'static str, img: &[u8], grant: Grant) -> R
     }
 }
 
-/// Process `i`'s heap block of `len` bytes for a grant of `heap_max` (#750): first-fit in the data band, granted for
-/// hart 1. Its U range is the grant's region, the one the view carries. On an error the caller's reap frees it.
-fn heap_block(i: usize, len: usize, heap_max: usize) -> Result<(BlockGrant, Heap), StartError> {
-    let (hh, b) = psram::alloc_with(i, Kind::Data, heap_max, Purpose::AppHeap, Life::Process)?;
+/// Process `i`'s heap block of `len` bytes for a grant of `heap_max` (#750): first-fit in the data band, zeroing at
+/// most one chunk now (`Dirty` otherwise, #750 L3: retry the start). On an error the caller's reap frees it.
+fn heap_block(i: usize, len: usize, heap_max: usize) -> Result<(lichen_kcore::palloc::Handle, Heap), StartError> {
+    let (hh, b) = psram::alloc_scrubbed(i, Kind::Data, heap_max, Purpose::AppHeap, Life::Process)?;
     if b.len != len || !heap::in_band(b.off, b.len) {
         return Err(StartError::Heap);
     }
-    let g = psram::grant(i, hh, 1).ok_or(StartError::Alloc(Error::BadHandle))?;
-    let r = g.region();
-    Ok((g, Heap::in_block(r.base as usize, (r.end - r.base as u64) as usize)))
+    // the U range is the block's cached alias, the region its grant (and so the view) carries (`palloc::u_region`)
+    Ok((hh, Heap::in_block(heap::u_base(b.off), b.len)))
 }
 
 /// Before OP_PROCS: start `img` as process `i` straight in core 1's table `k` (core 1 does not use it yet).
