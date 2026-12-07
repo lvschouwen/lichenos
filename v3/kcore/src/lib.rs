@@ -28,6 +28,7 @@ pub mod pmp;
 pub mod procdiag;
 pub mod ring;
 pub mod sched;
+pub mod shm;
 pub mod slots;
 pub mod syscall;
 pub mod timebase;

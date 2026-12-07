@@ -13,6 +13,7 @@
 //! - A process that ends (`release_proc`) leaves nothing: its wait, its handles, and its callers (EPIPE).
 use crate::grant::Received;
 use crate::handles::{Handles, Obj};
+use crate::shm::Shm;
 use lichen_abi::calls::{NOTIFY_BITS, TIMEOUT_FOREVER, TIMEOUT_POLL};
 use lichen_abi::err;
 use lichen_abi::kobj::IpcDesc;
@@ -164,6 +165,8 @@ pub struct Objects<const P: usize> {
     ep: [Ep; EP_MAX],
     waits: [Waiter; P],
     usage: [Usage; P],
+    /// Shared-memory objects and windows (#626).
+    pub shm: Shm<P>,
     /// Orders queued senders, receivers and notification waiters (oldest first).
     seq: u32,
     /// The last badge handed out (`next_badge`); never reused within a boot.
@@ -191,6 +194,7 @@ impl<const P: usize> Objects<P> {
             ep: [EP0; EP_MAX],
             waits: [IDLE; P],
             usage: [USAGE0; P],
+            shm: Shm::new(),
             seq: 0,
             badge: 0,
         }
@@ -216,6 +220,7 @@ impl<const P: usize> Objects<P> {
             (0..P).for_each(|i| w.add(i).write(IDLE));
             let u = at!((*p).usage).cast::<Usage>();
             (0..P).for_each(|i| u.add(i).write(USAGE0));
+            Shm::init_at(at!((*p).shm));
             at!((*p).seq).write(0);
             at!((*p).badge).write(0);
         }
@@ -277,7 +282,8 @@ impl<const P: usize> Objects<P> {
                 self.ep[i].refs += 1;
                 self.ep[i].recv_refs += (o.rights & rights::RECV != 0) as u16;
             }
-            Kind::Legacy | Kind::Shm => {}
+            Kind::Shm => self.shm.acquire(o.object),
+            Kind::Legacy => {}
         }
     }
 
@@ -311,7 +317,8 @@ impl<const P: usize> Objects<P> {
                     self.uncharge(c, |u| &mut u.endpoint);
                 }
             }
-            Kind::Legacy | Kind::Shm => {}
+            Kind::Shm => self.shm.release(o),
+            Kind::Legacy => {}
         }
     }
 
@@ -387,6 +394,7 @@ impl<const P: usize> Objects<P> {
     pub fn close(&mut self, owner: usize, hv: usize, h: &mut Handles<P>, m: &mut impl Machine) -> isize {
         match h.remove(owner, hv) {
             Some(o) => {
+                self.shm.handle_gone(owner, hv as u32);
                 self.release(o, m);
                 0
             }
@@ -416,6 +424,7 @@ impl<const P: usize> Objects<P> {
         }
         self.acquire(Obj { rights: r, badge, ..o });
         if let Some(old) = h.remove(owner, msg.handle as usize) {
+            self.shm.handle_gone(owner, msg.handle);
             self.release(old, m);
         }
         Ok(v as u32)
@@ -725,6 +734,7 @@ impl<const P: usize> Objects<P> {
         }
         h.release_owner_with(p, |o| self.release(o, m));
         self.usage[p] = USAGE0;
+        self.shm.release_proc(p);
         let me = p as u8;
         self.notify.iter_mut().filter(|n| n.creator == me).for_each(|n| n.creator = NOBODY);
         self.timer.iter_mut().filter(|t| t.creator == me).for_each(|t| t.creator = NOBODY);
