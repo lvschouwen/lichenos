@@ -2,11 +2,12 @@
 //! files when its process ends (PEER_CLOSED), so a leaked id costs nothing past the app's life, but `close` is still the
 //! polite way. Data moves at most `IO_MAX` bytes per call; `read_to_end` and `write_all` loop.
 use crate::abi::msg::MSG_MAX;
-use crate::abi::svc::fs::{self, Reply, Request};
+use crate::abi::svc::fs::{Reply, Request};
 use crate::abi::svc::id;
 use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
+use crate::abi::svc::fs::{fit_name, DirEntry};
 pub use crate::abi::svc::fs::{open, Card, FileKind, FsStat, Stat, Whence, IO_MAX, NAME_MAX, PATH_MAX};
 
 /// An open file or directory.
@@ -25,6 +26,13 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Copies a reply's entry; a name over `NAME_MAX` is cut at a character boundary and flagged.
+    fn from_reply(e: &DirEntry<'_>) -> Self {
+        let (name, cut) = fit_name(e.name);
+        let mut buf = [0; NAME_MAX];
+        buf[..name.len()].copy_from_slice(name.as_bytes());
+        Entry { name: buf, len: name.len() as u8, kind: e.kind, size: e.size, truncated: e.truncated || cut }
+    }
     pub fn name(&self) -> &str {
         // the server sends UTF-8 (the decoder checked it) and `from_reply` copies it whole
         core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("")
@@ -67,8 +75,8 @@ impl<O: Os> Fs<O> {
         let len = out.len().min(IO_MAX) as u16;
         let rep = self.call(&Request::Read { file: f.0, len }, &mut b)?;
         let Reply::Data { data } = rep else { return Err(Error::PROTO) };
-        if data.len() > out.len() {
-            return Err(Error::PROTO);
+        if data.len() > len as usize {
+            return Err(Error::PROTO); // more than was asked, whatever room the caller has
         }
         out[..data.len()].copy_from_slice(data);
         Ok(data.len())
@@ -88,7 +96,14 @@ impl<O: Os> Fs<O> {
     pub fn write(&mut self, f: FileId, data: &[u8]) -> Result<usize> {
         let mut b = [0; MSG_MAX];
         let data = &data[..data.len().min(IO_MAX)];
-        expect!(self.call(&Request::Write { file: f.0, data }, &mut b)?, Reply::Written { len } => len as usize)
+        let Reply::Written { len } = self.call(&Request::Write { file: f.0, data }, &mut b)? else {
+            return Err(Error::PROTO);
+        };
+        // a server cannot have taken more than it was sent
+        if len as usize > data.len() {
+            return Err(Error::PROTO);
+        }
+        Ok(len as usize)
     }
     pub fn write_all(&mut self, f: FileId, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
@@ -111,12 +126,7 @@ impl<O: Os> Fs<O> {
     pub fn read_dir(&mut self, d: FileId) -> Result<Option<Entry>> {
         let mut b = [0; MSG_MAX];
         let Reply::Entry(e) = self.call(&Request::ReadDir { dir: d.0 }, &mut b)? else { return Err(Error::PROTO) };
-        Ok(e.map(|e| {
-            let mut name = [0; NAME_MAX];
-            let n = e.name.len().min(NAME_MAX);
-            name[..n].copy_from_slice(&e.name.as_bytes()[..n]);
-            Entry { name, len: n as u8, kind: e.kind, size: e.size, truncated: e.truncated }
-        }))
+        Ok(e.as_ref().map(Entry::from_reply))
     }
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
         let mut b = [0; MSG_MAX];
@@ -160,9 +170,6 @@ impl<O: Os> Fs<O> {
         r.and(c)
     }
 }
-
-/// `fit_name` for callers that build entries themselves.
-pub use fs::fit_name;
 
 #[cfg(test)]
 mod tests {
@@ -249,6 +256,41 @@ mod tests {
         let mut exact = [0u8; 600];
         assert_eq!(fs.read_file("/sd/a.bin", &mut exact), Ok(600));
         assert_eq!(fs.open("/sd/none", open::READ), Err(Error::NOENT));
+    }
+
+    #[test]
+    fn a_lying_server_cannot_panic_or_overfill_the_app() {
+        let os = MockOs::new();
+        os.serve(id::FS, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::Write { .. } => reply(&h, &Reply::Written { len: 200 }, None), // for a 10-byte write
+                Request::Read { .. } => reply(&h, &Reply::Data { data: &[7; 224] }, None), // for a 100-byte read
+                Request::Open { .. } => reply(&h, &Reply::Opened { file: 1 }, None),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        let f = fs.open("/x", open::READ).unwrap();
+        assert_eq!(fs.write(f, &[1; 10]), Err(Error::PROTO));
+        assert_eq!(fs.write_all(f, &[1; 10]), Err(Error::PROTO), "an error, not a slice panic");
+        // longer than asked, though it would fit the caller's buffer
+        let mut big = [0u8; 500];
+        assert_eq!(fs.read(f, &mut big[..100]), Err(Error::PROTO));
+        assert_eq!(fs.read(f, &mut big), Ok(224), "exactly what was asked is fine");
+    }
+
+    #[test]
+    fn long_names_are_cut_at_a_character_boundary_and_flagged() {
+        let long = "\u{e9}".repeat(60); // 120 bytes of two-byte characters
+        let (cut, truncated) = fit_name(&long);
+        assert_eq!((cut.len(), truncated), (100, true));
+        let fifty = "\u{e9}".repeat(50);
+        let entry = DirEntry { name: &fifty, kind: FileKind::File, size: 1, truncated: false };
+        let e = Entry::from_reply(&entry);
+        assert_eq!((e.name().len(), e.truncated), (100, false));
+        let odd = DirEntry { name: "a\u{e9}", ..entry };
+        assert_eq!(Entry::from_reply(&odd).name(), "a\u{e9}");
     }
 
     #[test]

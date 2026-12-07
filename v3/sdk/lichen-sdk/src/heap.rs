@@ -55,13 +55,14 @@ impl<B: Brk> GrowHeap<B> {
     /// the heap's top (something else moved the break), in which case the heap is left as it was.
     fn grow(&mut self, want: usize) -> bool {
         let by = round_up(want, STEP);
-        let Ok(old) = self.brk.sbrk(by as isize) else { return false };
+        let Ok(by_signed) = isize::try_from(by) else { return false };
+        let Ok(old) = self.brk.sbrk(by_signed) else { return false };
         if !self.started {
             // The first chunk may start unaligned: skip to 16, the allocator's own alignment need being 8.
             let start = round_up(old, 16);
             let usable = by - (start - old);
             if usable < STEP / 2 {
-                let _ = self.brk.sbrk(-(by as isize));
+                let _ = self.brk.sbrk(-by_signed);
                 return false;
             }
             // SAFETY: [start, start + usable) was just given to this process by SBRK, is used by nothing else and
@@ -71,7 +72,7 @@ impl<B: Brk> GrowHeap<B> {
             return true;
         }
         if old != self.heap.top() as usize {
-            let _ = self.brk.sbrk(-(by as isize));
+            let _ = self.brk.sbrk(-by_signed);
             return false;
         }
         // SAFETY: the new memory is contiguous with the heap's top (checked above) and ours.
@@ -213,6 +214,14 @@ mod tests {
         assert!(!h.alloc(l).is_null());
         h.brk.1 = true;
         assert!(h.alloc(l).is_null(), "non-contiguous growth is refused, not stitched in");
+    }
+
+    #[test]
+    fn a_request_beyond_isize_is_refused_without_moving_the_break() {
+        let (os, _) = heap(64 * 1024);
+        let mut h = GrowHeap::new(SysBrk(&os));
+        assert!(h.alloc(Layout::from_size_align(isize::MAX as usize - 64, 8).unwrap()).is_null());
+        assert_eq!(os.syscalls().iter().filter(|&&n| n == crate::abi::sys::SBRK).count(), 0);
     }
 
     #[test]
