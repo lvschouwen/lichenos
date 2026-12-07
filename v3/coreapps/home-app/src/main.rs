@@ -27,6 +27,7 @@ const SPEC: Spec = Spec {
 manifest!(SPEC);
 
 /// How often the SD card and battery are looked at again.
+const KEYS: usize = 8;
 const REFRESH_US: u64 = 2_000_000;
 
 fn main(_: Args) -> Result<()> {
@@ -36,25 +37,39 @@ fn main(_: Args) -> Result<()> {
     let (timer, tick) = hub.timer()?;
     let info = gfx.display_info()?;
     let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565)?;
-    input.focus()?;
+    let granted = input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut home = Home::new(SdkPlatform::connect(Sys));
-    let mut key: Option<Key> = None;
+    home.on_focus(granted);
+    // Keys of one wake, in order (the queue is drained whole, none dropped); a full batch drops the rest.
+    let mut keys = [None; KEYS];
     loop {
-        draw(&mut home, &mut gfx, &mut surface, key.take())?;
+        draw(&mut home, &mut gfx, &mut surface, None)?;
         timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
         let bits = hub.wait_forever()?;
+        let mut n = 0;
         if input.ready(bits) {
-            input.drain(|e| {
-                if let Event::Key(k) = e {
-                    if k.action == KeyAction::Down {
-                        key = key.or(ui_key(k.code));
+            input.drain(|e| match e {
+                Event::Key(k) if k.action == KeyAction::Down => {
+                    if let (Some(key), true) = (ui_key(k.code), n < KEYS) {
+                        keys[n] = Some(key);
+                        n += 1;
                     }
                 }
+                Event::FocusGained => home.on_focus(true),
+                Event::FocusLost => home.on_focus(false),
+                Event::Key(_) => {}
             })?;
         }
         if fired(bits, tick) {
             home.refresh();
+        }
+        for key in keys[..n].iter().copied() {
+            draw(&mut home, &mut gfx, &mut surface, key)?;
+        }
+        // A launch hands the keyboard to the child; it asks for the focus itself.
+        if home.take_unfocus() {
+            input.unfocus()?;
         }
     }
 }
@@ -65,6 +80,9 @@ fn draw(
     surface: &mut lichen_sdk::gfx::Surface,
     key: Option<Key>,
 ) -> Result<()> {
+    if !home.visible() {
+        return Ok(());
+    }
     let ((w, h), stride) = (surface.size(), surface.stride());
     let mut map = surface.map()?;
     // SAFETY: RGB565 pixels are little-endian u16 and the mapping is page aligned, so no byte is left over.

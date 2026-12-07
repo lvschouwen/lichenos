@@ -1,9 +1,9 @@
 //! The Home screen (#635): a poster-wall grid of the installed apps, a status strip and one pinned hint line
 //! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
-use crate::apps::{AppList, NAME_MAX};
+use crate::apps::{AppList, AppName, NAME_MAX};
 use crate::platform::{LaunchError, Platform, Sd, Status};
 use core::fmt::Write;
-use lichen_ui::{Grid, Hue, Key, Output, Rect, State, Surface, TextSize, Ui, NONE};
+use lichen_ui::{Grid, Hue, Key, Mask, Output, Rect, Sprite, State, Surface, TextSize, Ui, NONE};
 
 pub const COLS: usize = 2;
 pub const ROWS: usize = 3;
@@ -11,6 +11,14 @@ pub const PER_PAGE: usize = COLS * ROWS;
 const MARGIN: i32 = 36;
 const GAP: i32 = 12;
 const LINE: usize = 96;
+/// Between the parts of the strip and the hint (ui-standard R6). The 10x20 font is ASCII only, so the drawer
+/// splits on it and paints a small dot between the parts instead.
+pub const SEP: char = '\u{2022}';
+const DOT: u32 = 8;
+const DOT_GAP: i32 = 12;
+/// The dot's pixels (the dim ink, raw RGB565) and a round 1-bit mask.
+const DOT_PIX: [u16; 64] = [(11 << 11) | (22 << 5) | 13; 64];
+const DOT_MASK: [u8; 8] = [0x3C, 0x7E, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C];
 
 /// A fixed text line that cuts instead of failing (no allocation, and a long name must not break the screen).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,10 +61,10 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
         Sd::Unavailable => l.write_str("SD card not readable: take it out and put it back"),
     };
     if let Some(p) = status.battery_pct {
-        let _ = write!(l, " | Battery {p}%");
+        let _ = write!(l, " {SEP} Battery {p}%");
     }
     if pages > 1 {
-        let _ = write!(l, " | Page {} of {}", page + 1, pages);
+        let _ = write!(l, " {SEP} Page {} of {}", page + 1, pages);
     }
     l
 }
@@ -73,6 +81,20 @@ pub fn launch_failure(name: &str, why: LaunchError) -> Line {
     l
 }
 
+/// The hint line, pinned at the bottom (R6): keys and what they do.
+pub fn hint(pages: usize, child: Option<&str>) -> Line {
+    let mut l = Line::new();
+    let _ = l.write_str("Arrows: move");
+    let _ = write!(l, " {SEP} Enter: open");
+    if pages > 1 {
+        let _ = write!(l, " {SEP} Up and Down: more apps");
+    }
+    if child.is_some() {
+        let _ = write!(l, " {SEP} Back: stop it");
+    }
+    l
+}
+
 pub struct Home<P: Platform> {
     platform: P,
     ui: State,
@@ -80,6 +102,11 @@ pub struct Home<P: Platform> {
     status: Status,
     page: usize,
     notice: Line,
+    /// The app Home started and has not seen end: its process id and name.
+    child: Option<(u32, AppName)>,
+    /// Home owns the keys and the screen. False while the child runs: Home neither draws nor presents.
+    visible: bool,
+    unfocus: bool,
 }
 
 impl<P: Platform> Home<P> {
@@ -91,6 +118,9 @@ impl<P: Platform> Home<P> {
             status: Status { sd: Sd::Unavailable, battery_pct: None },
             page: 0,
             notice: Line::new(),
+            child: None,
+            visible: true,
+            unfocus: false,
         };
         h.refresh();
         h
@@ -105,6 +135,30 @@ impl<P: Platform> Home<P> {
     pub fn notice(&self) -> &str {
         self.notice.as_str()
     }
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+    /// The running child's name.
+    pub fn child(&self) -> Option<&str> {
+        self.child.as_ref().map(|(_, n)| n.as_str())
+    }
+    /// True once after a launch: the caller gives the keyboard focus up so the child can take it.
+    pub fn take_unfocus(&mut self) -> bool {
+        core::mem::take(&mut self.unfocus)
+    }
+    /// The input service's focus events: Home draws only while it has the focus. Regaining it repaints everything
+    /// (the child drew over the screen) and says what is still running.
+    pub fn on_focus(&mut self, gained: bool) {
+        self.visible = gained;
+        if !gained {
+            return;
+        }
+        self.ui.invalidate();
+        if let Some((_, n)) = self.child {
+            self.notice = Line::new();
+            let _ = write!(self.notice, "{} is still running.", n.as_str());
+        }
+    }
     pub fn platform(&mut self) -> &mut P {
         &mut self.platform
     }
@@ -117,15 +171,22 @@ impl<P: Platform> Home<P> {
         (f != NONE).then(|| self.page * PER_PAGE + f as usize).filter(|&i| i < self.apps.len())
     }
 
-    /// Re-reads the list and the strip (an SD card came or went). Focus follows the app, not the index (R6).
+    /// Re-reads the list and the strip (an SD card came or went). Nothing changed: nothing repaints (L1). Focus
+    /// follows the app, not the index (R6).
     pub fn refresh(&mut self) {
+        let mut apps = AppList::new();
+        self.platform.list_apps(&mut apps);
+        let status = self.platform.status();
+        if apps == self.apps && status == self.status {
+            return;
+        }
         let mut keep = [0u8; NAME_MAX];
         let kept = self.focused().and_then(|i| self.apps.get(i)).map(|n| {
             keep[..n.len()].copy_from_slice(n.as_bytes());
             n.len()
         });
-        self.platform.list_apps(&mut self.apps);
-        self.status = self.platform.status();
+        self.apps = apps;
+        self.status = status;
         let at = kept.and_then(|n| core::str::from_utf8(&keep[..n]).ok()).and_then(|n| self.apps.position(n));
         let at = at.unwrap_or(0);
         self.page = (at / PER_PAGE).min(self.pages() - 1);
@@ -161,6 +222,9 @@ impl<P: Platform> Home<P> {
 
     /// One frame: applies `key`, draws what changed, launches on Enter. The returned damage is for the compositor.
     pub fn frame(&mut self, s: &mut Surface, key: Option<Key>) -> Output {
+        if !self.visible {
+            return Output { activated: None, back: false, damage: None, overflow: false };
+        }
         let key = if self.page_key(key) { None } else { key };
         let b = s.bounds();
         let grid = Grid::new(
@@ -170,6 +234,7 @@ impl<P: Platform> Home<P> {
             GAP,
         );
         let strip_line = strip(&self.status, self.page, self.pages());
+        let hint_line = hint(self.pages(), self.child());
         let (apps, page, notice) = (&self.apps, self.page, self.notice);
         let line = |row: i32| Rect::new(MARGIN, b.h - 150 + row * 30, b.w - 2 * MARGIN, 20);
         let out = Ui::frame(s, &mut self.ui, key, |ui| {
@@ -182,28 +247,75 @@ impl<P: Platform> Home<P> {
             if apps.is_empty() {
                 ui.label(grid.cell(0), "No apps yet: copy some onto the SD card.", TextSize::Body, true);
             }
-            ui.label(line(0), strip_line.as_str(), TextSize::Body, true);
+            parts(ui, line(0), strip_line.as_str(), 0);
             ui.label(line(1), notice.as_str(), TextSize::Body, false);
-            ui.label(line(3), "Arrows: move | Enter: open", TextSize::Body, true);
+            parts(ui, line(3), hint_line.as_str(), 8);
         });
         if let Some(slot) = out.activated {
             self.launch(self.page * PER_PAGE + slot as usize);
         }
+        if out.back {
+            self.stop_child();
+        }
         out
     }
 
-    /// The launch request. A failure is shown, never fatal; a success clears the old notice (the app takes over).
+    /// The launch request. A failure is shown, never fatal. A success hands the screen and the keys to the child:
+    /// Home stops drawing until the input service gives the focus back.
     fn launch(&mut self, index: usize) {
+        if let Some((_, running)) = self.child {
+            self.notice = Line::new();
+            let _ = write!(self.notice, "{} is still running. Press Back to stop it first.", running.as_str());
+            self.ui.invalidate();
+            return;
+        }
         let Some(name) = self.apps.get(index) else { return };
-        let mut n = [0u8; NAME_MAX];
-        n[..name.len()].copy_from_slice(name.as_bytes());
-        let name = core::str::from_utf8(&n[..name.len()]).unwrap_or("");
-        let res = self.platform.launch(name);
-        self.notice = match res {
-            Ok(()) => Line::new(),
-            Err(e) => launch_failure(name, e),
-        };
+        let name = AppName::new(name);
+        match self.platform.launch(name.as_str()) {
+            Ok(pid) => {
+                self.child = Some((pid, name));
+                self.notice = Line::new();
+                self.visible = false;
+                self.unfocus = true;
+            }
+            Err(e) => self.notice = launch_failure(name.as_str(), e),
+        }
         self.ui.invalidate();
+    }
+
+    /// Back while a child runs: kill it. "Already gone" is as good as stopped.
+    fn stop_child(&mut self) {
+        let Some((pid, name)) = self.child else { return };
+        self.notice = Line::new();
+        match self.platform.stop(pid) {
+            Ok(()) => {
+                let _ = write!(self.notice, "Stopped {}.", name.as_str());
+                self.child = None;
+            }
+            Err(LaunchError::NotFound) => self.child = None,
+            Err(_) => {
+                let _ = write!(self.notice, "{} did not stop. Try again.", name.as_str());
+            }
+        }
+        self.ui.invalidate();
+    }
+}
+
+/// `text` as dim labels left to right, a dot where `SEP` stands. `tag0` numbers the dots' pictures so two lines
+/// never share one (an icon is skipped as unchanged by its tag).
+fn parts(ui: &mut Ui, row: Rect, text: &str, tag0: u32) {
+    let size = TextSize::Body;
+    let dot = Sprite::new(DOT, DOT, &DOT_PIX, Mask::Bits(&DOT_MASK)).unwrap();
+    let mut x = row.x;
+    for (i, part) in text.split(SEP).enumerate() {
+        let part = part.trim();
+        if i > 0 {
+            ui.icon(x + DOT_GAP, row.y + (size.height() - DOT as i32) / 2, &dot, tag0 + i as u32);
+            x += 2 * DOT_GAP + DOT as i32;
+        }
+        let w = Surface::text_width(part, size);
+        ui.label(Rect::new(x, row.y, (row.right() - x).max(0), row.h), part, size, true);
+        x += w;
     }
 }
 
