@@ -191,6 +191,17 @@ pub fn set_quota(owner: usize, bytes: usize) -> Result<(), Error> {
 pub fn alloc(owner: usize, kind: Kind, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc(owner, kind, len, &mut CachedZero))
 }
+/// A zeroed block for `owner` holding `req` bytes, with a purpose and a life (`Palloc::alloc_with`): the heap block
+/// (#750).
+pub fn alloc_with(
+    owner: usize,
+    kind: Kind,
+    req: usize,
+    purpose: Purpose,
+    life: Life,
+) -> Result<(Handle, Block), Error> {
+    with(|a| a.alloc_with(owner, kind, req, purpose, life, &mut CachedZero))
+}
 /// The block of `len` bytes at physical `off` for `owner`: an image's link place (#659, `Palloc::alloc_at`).
 pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc_at(owner, kind, off, len, &mut CachedZero))

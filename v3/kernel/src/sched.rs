@@ -47,6 +47,7 @@ impl State {
 }
 pub use lichen_kcore::sched::End;
 
+pub use lichen_kcore::heap::Heap;
 pub use lichen_kcore::image::Slot;
 
 /// The process control block.
@@ -57,8 +58,8 @@ pub struct Pcb {
     pub slot: Slot,
     /// The PMP view, planned and checked once at load; every switch to this process loads exactly this.
     pub view: Option<View>,
-    pub heap_start: usize,
-    pub brk: usize,
+    /// Where SBRK's break may move (#750): in the data place, or the heap block core 0's reaper granted.
+    pub heap: Heap,
     /// CPU budget in timer ticks; None = unlimited.
     pub budget: Option<u32>,
     pub ticks: u32,
@@ -108,8 +109,7 @@ impl Pcb {
         name: "",
         slot: Slot { text: 0, data: 0, len: 0 },
         view: None,
-        heap_start: 0,
-        brk: 0,
+        heap: Heap::EMPTY,
         budget: None,
         share: Share::UNLIMITED,
         ticks: 0,
