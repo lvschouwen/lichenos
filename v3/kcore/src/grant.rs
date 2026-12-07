@@ -73,14 +73,27 @@ pub const fn admit(origin: Origin, free: usize) -> Result<(), Errno> {
 
 /// Each place's generation (#624 decision 6): bumped every time a process starts there, so a pid
 /// (`kobj::pid(generation, place)`) names one process for the life of the boot. Never reset with a stage.
+///
+/// A hart's table is one of several (both harts host U processes in check builds), so its places are numbered from
+/// `base` in the pid: hart h's place i is base + i with base = h * N, and no two live processes share a pid
+/// (rev-624d L1).
 #[derive(Clone, Copy, Debug)]
 pub struct Pids<const N: usize> {
+    base: u8,
     gen: [u32; N],
 }
 
 impl<const N: usize> Pids<N> {
-    pub const fn new() -> Self {
-        Self { gen: [0; N] }
+    /// The table whose place 0 is pid place `base`; None when its places do not fit a pid's 8 bits.
+    pub const fn at(base: usize) -> Option<Self> {
+        if base + N > 256 {
+            return None;
+        }
+        Some(Self { base: base as u8, gen: [0; N] })
+    }
+    /// Hart `hart`'s table: places hart * N onwards.
+    pub const fn of_hart(hart: usize) -> Option<Self> {
+        Self::at(hart * N)
     }
     /// A process starts at `place`: its pid (PID_NONE for a place past the table).
     pub fn start(&mut self, place: usize) -> u32 {
@@ -90,16 +103,11 @@ impl<const N: usize> Pids<N> {
     }
     /// The pid of the process that started last at `place`; PID_NONE before the first.
     pub fn pid(&self, place: usize) -> u32 {
-        match (self.gen.get(place), u8::try_from(place)) {
-            (Some(&g), Ok(p)) => kobj::pid(g, p).unwrap_or(PID_NONE),
-            _ => PID_NONE,
+        match self.gen.get(place) {
+            // base + place < 256 (`at`)
+            Some(&g) => kobj::pid(g, self.base + place as u8).unwrap_or(PID_NONE),
+            None => PID_NONE,
         }
-    }
-}
-
-impl<const N: usize> Default for Pids<N> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -144,6 +152,7 @@ impl Received {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use lichen_abi::kobj::pid;
     use lichen_abi::manifest::HANDLES_MAX;
@@ -197,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_reused_place_is_a_new_pid() {
-        let mut p: Pids<10> = Pids::new();
+        let mut p: Pids<10> = Pids::at(0).unwrap();
         assert_eq!(p.pid(3), PID_NONE);
         let a = p.start(3);
         assert_eq!(a, pid(1, 3).unwrap());
@@ -208,6 +217,24 @@ mod tests {
         assert_eq!(p.start(10), PID_NONE);
         assert_eq!(p.pid(10), PID_NONE);
         assert_ne!(p.start(0), PID_NONE, "place 0 still has a non-zero pid");
+    }
+
+    /// rev-624d L1: both harts host processes, so the same place on two harts is two pids.
+    #[test]
+    fn pids_of_two_harts_never_collide() {
+        let (mut h0, mut h1) = (Pids::<10>::of_hart(0).unwrap(), Pids::<10>::of_hart(1).unwrap());
+        let mut seen = std::vec::Vec::new();
+        for i in 0..10 {
+            seen.push(h0.start(i));
+            seen.push(h1.start(i));
+        }
+        assert_eq!(lichen_abi::kobj::pid_place(h1.pid(3)), 13);
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 20);
+        assert!(Pids::<10>::at(246).is_some());
+        assert!(Pids::<10>::at(247).is_none(), "place 256 would not fit");
+        assert!(Pids::<200>::of_hart(1).is_none());
     }
 
     fn words(b: [u8; IpcDesc::OUT_SIZE]) -> [u32; 7] {

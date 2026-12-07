@@ -22,7 +22,8 @@ pub fn load(
     args: [usize; 4],
     budget: Option<u32>,
 ) -> Result<(), LoadError> {
-    if k.calls.busy(i) {
+    // A live process is never overwritten (rev-624d L2), nor a place lent to a forwarded call of its last one.
+    if k.procs[i].state.alive() || k.calls.busy(i) {
         return Err(LoadError::Busy);
     }
     let (entry, heap) = validate(blob, &slot)?;
@@ -69,6 +70,8 @@ pub fn load(
 fn start(k: &mut Kernel, i: usize, grant: Grant) {
     k.procs[i].pid = k.pids.start(i);
     k.procs[i].grant = grant;
+    // Nothing of the place's last process survives into this one, whatever path ended it (rev-624d L2).
+    k.handles.release_owner(i);
     k.handles.set_limit(i, grant.limits.handles as usize);
 }
 

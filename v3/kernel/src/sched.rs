@@ -21,8 +21,8 @@ use lichen_kcore::view::View;
 /// Process slots per hart (#659 W2 A): at least 8 resident apps and room to start more (a check stage uses three: two
 /// apps and an idle process).
 pub const MAX_PROCS: usize = 10;
-// A pid's place is its index here (`kobj::pid`): 8 bits.
-const _: () = assert!(MAX_PROCS <= 256);
+// A pid's place is the hart's base plus the index here (`grant::Pids::of_hart`): 8 bits for both harts.
+const _: () = assert!(MAX_PROCS * HARTS <= 256);
 const HARTS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -332,47 +332,100 @@ impl FwdCount {
     const ZERO: Self = Self { sent: 0, fast: 0, slow: 0, refused: 0 };
 }
 impl Kernel {
-    const fn new() -> Self {
-        Self {
-            procs: [Pcb::EMPTY; MAX_PROCS],
-            current: 0,
-            idle: None,
-            ticks: 0,
-            handles: Handles::new(),
-            pids: Pids::new(),
+    /// Write hart `hart`'s boot state into `p`, field by field (rev-624d H1). A whole Kernel is about 7.7 KB: built on
+    /// a stack and then copied it took core 0's 16 KB stack past its end under kmain's own frames, so it never is.
+    /// `fields_written` makes the build fail when a field is added and not written here.
+    ///
+    /// # Safety
+    /// `p` is valid for writes and aligned, and nothing holds a reference into it. What it held is overwritten, not
+    /// dropped (no field needs a drop).
+    unsafe fn init_at(p: *mut Kernel, hart: usize) {
+        use core::ptr::addr_of_mut as at;
+        // SAFETY: every write below goes to one field of `*p` (caller's contract); the array fields are written one
+        // element or row at a time, each in bounds.
+        unsafe {
+            let procs = at!((*p).procs).cast::<Pcb>();
+            for i in 0..MAX_PROCS {
+                procs.add(i).write(Pcb::EMPTY);
+            }
+            at!((*p).current).write(0);
+            at!((*p).idle).write(None);
+            at!((*p).ticks).write(0);
+            Handles::init_at(at!((*p).handles));
+            // MAX_PROCS * HARTS places fit a pid (asserted at MAX_PROCS)
+            at!((*p).pids).write(Pids::of_hart(hart).expect("MAX_PROCS * HARTS places fit a pid"));
             #[cfg(feature = "check")]
-            sup: Supervisor::Harness,
+            at!((*p).sup).write(Supervisor::Harness);
             #[cfg(feature = "check")]
-            harness: crate::tests::Harness::new(),
+            at!((*p).harness).write(crate::tests::Harness::new());
             #[cfg(feature = "check")]
-            deadline: None,
-            reclaim: false,
-            kernel_time: Meter::new(),
-            idle_time: Meter::new(),
-            idle_wakeups: 0,
-            wakes: lichen_kcore::ipi::Wakes::new(),
-            reload: false,
+            at!((*p).deadline).write(None);
+            at!((*p).reclaim).write(false);
+            at!((*p).kernel_time).write(Meter::new());
+            at!((*p).idle_time).write(Meter::new());
+            at!((*p).idle_wakeups).write(0);
+            at!((*p).wakes).write(lichen_kcore::ipi::Wakes::new());
+            at!((*p).reload).write(false);
             #[cfg(feature = "check")]
-            stop: false,
+            at!((*p).stop).write(false);
             #[cfg(feature = "esp32p4")]
-            ctl_out: None,
+            at!((*p).ctl_out).write(None);
             #[cfg(feature = "check")]
-            stage_cycles: 0,
-            preempts: [[0; MAX_PROCS]; MAX_PROCS],
-            calls: Calls::new(),
-            fwd: FwdCount::ZERO,
+            at!((*p).stage_cycles).write(0);
+            let rows = at!((*p).preempts).cast::<[u32; MAX_PROCS]>();
+            for i in 0..MAX_PROCS {
+                rows.add(i).write([0; MAX_PROCS]);
+            }
+            at!((*p).calls).write(Calls::new());
+            at!((*p).fwd).write(FwdCount::ZERO);
         }
     }
-    /// Back to the boot state (core 0 before it fills core 1's table).
+    /// Back to the boot state (core 0 before it fills core 1's table), in place.
     #[cfg(all(feature = "esp32p4", feature = "check"))]
     pub fn reset(&mut self) {
         let (calls, wakes, pids) = (self.calls.carry(), self.wakes, self.pids);
-        *self = Self::new();
+        // SAFETY: `self` is a valid, exclusive Kernel; init_at overwrites it field by field, nothing needs a drop.
+        unsafe { Self::init_at(self, 0) };
+        // The pids go on (a pid is never reused within a boot) and keep this hart's numbering.
         self.pids = pids;
         // Sequence numbers go on across stages: a reply left over from the last stage can never wake this one's calls.
         self.calls = calls;
         self.wakes = wakes;
     }
+}
+
+/// Every field of Kernel, without `..`: adding one fails the build here until `init_at` writes it too.
+#[allow(dead_code)]
+fn fields_written(k: &Kernel) {
+    let Kernel {
+        procs: _,
+        current: _,
+        idle: _,
+        ticks: _,
+        handles: _,
+        pids: _,
+        #[cfg(feature = "check")]
+            sup: _,
+        #[cfg(feature = "check")]
+            harness: _,
+        #[cfg(feature = "check")]
+            deadline: _,
+        reclaim: _,
+        kernel_time: _,
+        idle_time: _,
+        idle_wakeups: _,
+        wakes: _,
+        reload: _,
+        #[cfg(feature = "check")]
+            stop: _,
+        #[cfg(feature = "esp32p4")]
+            ctl_out: _,
+        #[cfg(feature = "check")]
+            stage_cycles: _,
+        preempts: _,
+        calls: _,
+        fwd: _,
+    } = k;
 }
 
 /// Uninitialised in .bss (a const-initialised table would sit in .data, since the PCBs' None values are not all-zero
@@ -381,9 +434,10 @@ static KERNELS: [Global<MaybeUninit<Kernel>>; HARTS] = [const { Global::new(Mayb
 
 /// Write both harts' tables. Called once by kmain on core 0, before the first `this` / `of` and before core 1 starts.
 pub fn init() {
-    for k in &KERNELS {
-        // SAFETY: called once at boot on core 0, before any reference into KERNELS exists and before core 1 runs.
-        unsafe { k.get() }.write(Kernel::new());
+    for (h, k) in KERNELS.iter().enumerate() {
+        // SAFETY: called once at boot on core 0, before any reference into KERNELS exists and before core 1 runs; the
+        // MaybeUninit's storage is valid for writes.
+        unsafe { Kernel::init_at(k.get().as_mut_ptr(), h) };
     }
 }
 /// All zero, so in .bss: 1 KB per hart that the loaded image does not carry. Same ownership rules as KERNELS.

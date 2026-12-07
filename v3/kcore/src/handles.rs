@@ -46,6 +46,22 @@ impl<const N: usize> Handles<N> {
         Self { t: [[FREE; PER_APP]; N], limit: [0; N] }
     }
 
+    /// `new()` written straight into `p`, one process's table at a time: the kernel's tables (2.5 KB per hart) are
+    /// never built on a stack (rev-624d H1).
+    ///
+    /// # Safety
+    /// `p` is valid for writes and aligned, and nothing holds a reference into it. What it held is overwritten, not
+    /// dropped (nothing here needs a drop).
+    pub unsafe fn init_at(p: *mut Self) {
+        let t = core::ptr::addr_of_mut!((*p).t).cast::<[Entry; PER_APP]>();
+        for o in 0..N {
+            // SAFETY: o < N rows of the array `t` points at (caller's contract for `p`).
+            unsafe { t.add(o).write([FREE; PER_APP]) };
+        }
+        // SAFETY: as above.
+        unsafe { core::ptr::addr_of_mut!((*p).limit).write([0; N]) };
+    }
+
     /// `owner` may hold at most `n` handles (cut to PER_APP). Set at load, before the process runs.
     pub fn set_limit(&mut self, owner: usize, n: usize) {
         if let Some(l) = self.limit.get_mut(owner) {
@@ -201,6 +217,25 @@ mod tests {
         assert_eq!((0..40).filter(|_| h.open(1) > 0).count(), PER_APP, "cut to PER_APP");
         h.release_owner(0);
         assert_eq!(h.open(0), err::EMFILE, "the quota goes with the owner");
+    }
+
+    #[test]
+    fn init_at_is_new() {
+        let mut h = table();
+        let a = h.open(1) as usize;
+        // SAFETY: `h` is a valid, exclusive table.
+        unsafe { Handles::init_at(&mut h) };
+        assert_eq!(h.check(1, a, None, 0), Err(err::EBADF));
+        assert_eq!(h.open(1), err::EMFILE, "quotas back to none");
+        let mut m = core::mem::MaybeUninit::<Handles<4>>::uninit();
+        // SAFETY: the MaybeUninit's storage is valid for writes; it is initialised afterwards.
+        let mut fresh = unsafe {
+            Handles::init_at(m.as_mut_ptr());
+            m.assume_init()
+        };
+        fresh.set_limit(2, 1);
+        assert_eq!(fresh.open(2), 1 << 8, "generation 1, index 0, as `new`");
+        assert_eq!(fresh.count(0), 0);
     }
 
     #[test]

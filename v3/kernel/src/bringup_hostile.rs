@@ -242,6 +242,8 @@ static ROWS: &[Row] = &[
     sc("hostile.abi.out-app", sys::MEMINFO, T::VictimData, 32, err::EFAULT),
     sc("hostile.abi.out-kdata", sys::PROC_INFO, T::KCanary, 4, err::EFAULT),
     sc("hostile.abi.out-straddle", sys::MEMINFO, T::OwnDataLast, 8, err::EFAULT),
+    // The control (rev-624d L3): into its own heap the copy-out works, so the refusals above are the check.
+    sc("hostile.abi.out-own", sys::MEMINFO, T::OwnHeap, 32, 32),
     // Resource exhaustion: forged and stolen handles and the handle quota, the memory quota, the stack, a WRITE flood.
     r("hostile.res.handles", 11, N, Want::Exit(0)),
     r("hostile.res.sbrk", 12, N, Want::Exit(0)),
@@ -577,7 +579,8 @@ fn one(t: &mut Tally, d: &mut Driver, cx: &Ctx, row: &Row, prev: &mut u32, mv: M
     let fwds = d.fwds[HOSTILE];
     let fwds_ok = match (row.mode, row.want) {
         (27, _) => true,
-        (25, Want::Exit(n)) if n > 0 => fwds == 1,
+        // a WRITE that worked was forwarded once; any other call that worked (a copy-out) never is
+        (25, Want::Exit(n)) if n > 0 => fwds == u32::from(matches!(row.a[0], T::Lit(sys::WRITE))),
         _ => fwds == 0,
     };
     let ok = started && judged && during && alive && canary && m == mv && fwds_ok;
