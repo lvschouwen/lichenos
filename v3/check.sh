@@ -366,6 +366,9 @@ step "boot stage (#615): its own workspace and gate"
 step "app SDK (#627): lichen-sdk, lichen-pack and the example apps, own workspace and gate"
 ./sdk/check.sh
 
+step "core apps (#635): Home on the SDK and lichen-ui, own workspace and gate"
+./coreapps/check.sh
+
 step "bench tool (#661): lichen-bench, its own workspace and gate"
 ./bench/check.sh
 

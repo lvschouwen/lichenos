@@ -1,0 +1,18 @@
+# Lichen core apps (#635): SDK app crates, a workspace of their own like sdk/examples (Home first).
+[workspace]
+resolver = "2"
+members = ["home", "home-app"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = "s"
+debug = true
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
