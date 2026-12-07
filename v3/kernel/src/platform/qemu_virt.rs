@@ -47,6 +47,10 @@ fn mtime() -> u64 {
         }
     }
 }
+/// TIME_MONO on qemu-virt.
+pub fn now_us() -> u64 {
+    lichen_kcore::timebase::ticks_to_us(mtime(), MTIME_HZ)
+}
 pub fn timer_init() {
     timer_rearm();
     crate::csr::enable_timer_irq();

@@ -75,10 +75,88 @@ pub extern "C" fn app_main(test: usize, a1: usize, a2: usize, a3: usize) -> isiz
                     return 6;
                 }
             },
+            // #625: notifications, timers and handle rights through real traps; 0 when every step answered right.
+            30 => return objects(),
             _ => return -1,
         }
     }
     100
+}
+
+/// Case 30 (#625): a handle without the right is refused, a stale one is EBADF, a timer wakes a blocked EVENT_WAIT,
+/// SLEEP blocks for its time. The exit code names the first step that went wrong.
+fn objects() -> isize {
+    use abi::{calls, rights, sys};
+    let call = |nr: usize, a: [usize; 4]| abi::syscall6(nr, [a[0], a[1], a[2], a[3], 0, 0]).0;
+    let want =
+        abi::version::feat::TIME | abi::version::feat::HANDLE | abi::version::feat::NOTIFY | abi::version::feat::TIMER;
+    if abi::features() & want != want {
+        return 1;
+    }
+    let n = call(sys::NOTIFY_CREATE, [0; 4]);
+    if n <= 0
+        || rights::parse_info(call(sys::HANDLE_INFO, [n as usize, 0, 0, 0]))
+            != Some((rights::Kind::Notify, rights::Kind::Notify.create()))
+    {
+        return 2;
+    }
+    let n = n as usize;
+    let wait_only = call(sys::HANDLE_DUP, [n, rights::WAIT as usize, 0, 0]);
+    if wait_only <= 0 {
+        return 3;
+    }
+    let w = wait_only as usize;
+    // the refusals: no SIGNAL, no DUP, wider rights, a timer on a WAIT-only handle
+    if call(sys::NOTIFY_SIGNAL, [w, 1, 0, 0]) != err::EPERM
+        || call(sys::HANDLE_DUP, [w, rights::WAIT as usize, 0, 0]) != err::EPERM
+        || call(sys::TIMER_CREATE, [w, 1, 0, 0]) != err::EPERM
+        || call(sys::HANDLE_DUP, [n, (rights::WAIT | rights::SEND) as usize, 0, 0]) != err::EPERM
+    {
+        return 4;
+    }
+    if call(sys::EVENT_WAIT, [w, calls::TIMEOUT_POLL as usize, 0, 0]) != err::ETIMEDOUT {
+        return 5;
+    }
+    if call(sys::NOTIFY_SIGNAL, [n, 0b100, 0, 0]) != 0 || call(sys::EVENT_WAIT, [w, 0, 0, 0]) != 0b100 {
+        return 6;
+    }
+    // a timer 3 ms out wakes the blocked wait with its bits
+    let t = call(sys::TIMER_CREATE, [n, 0b10, 0, 0]);
+    let Ok(t0) = abi::time_mono() else { return 7 };
+    if t <= 0 {
+        return 8;
+    }
+    let at = t0 + 3000;
+    if call(sys::TIMER_SET, [t as usize, at as u32 as usize, (at >> 32) as usize, 0]) != 0 {
+        return 9;
+    }
+    if call(sys::EVENT_WAIT, [w, calls::TIMEOUT_FOREVER as usize, 0, 0]) != 0b10 {
+        return 10;
+    }
+    match abi::time_mono() {
+        Ok(t1) if t1 >= at => {}
+        _ => return 11,
+    }
+    // a wait with a timeout and no signal ends ETIMEDOUT; SLEEP blocks for its time
+    if call(sys::EVENT_WAIT, [w, 2000, 0, 0]) != err::ETIMEDOUT {
+        return 12;
+    }
+    let Ok(s0) = abi::time_mono() else { return 13 };
+    if call(sys::SLEEP, [2000, 0, 0, 0]) != 0 || abi::time_mono().map_or(true, |s1| s1 < s0 + 2000) {
+        return 14;
+    }
+    // closed handles are stale; the timer keeps working on a notification nobody holds, harmlessly
+    if call(sys::HANDLE_CLOSE, [w, 0, 0, 0]) != 0 || call(sys::EVENT_WAIT, [w, 0, 0, 0]) != err::EBADF {
+        return 15;
+    }
+    if call(sys::HANDLE_CLOSE, [n, 0, 0, 0]) != 0 || call(sys::HANDLE_CLOSE, [t as usize, 0, 0, 0]) != 0 {
+        return 16;
+    }
+    // IPC and SVC are not wired yet (#625 group b): ENOSYS
+    if call(sys::EP_CREATE, [0; 4]) != err::ENOSYS {
+        return 17;
+    }
+    0
 }
 
 /// Case 26: recurse until the stack leaves this app's data region at its floor; the store there must fault, so the

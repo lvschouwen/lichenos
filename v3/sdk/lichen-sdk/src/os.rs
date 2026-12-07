@@ -49,6 +49,7 @@ impl Error {
             err::EINVAL => "EINVAL",
             err::EMFILE => "EMFILE",
             err::ENOSPC => "ENOSPC",
+            err::EPIPE => "EPIPE",
             err::ENOSYS => "ENOSYS",
             err::ENOTSUP => "ENOTSUP",
             err::EPROTO => "EPROTO",
@@ -114,6 +115,16 @@ impl Received {
 
 /// The handle moved with an IPC message: (handle, the rights the receiver gets).
 pub type Move = Option<(u32, u32)>;
+
+/// A buffer's (pointer, length) for a descriptor: (0, 0) when it is empty. An empty slice's pointer is dangling (1 for
+/// bytes); the ABI ignores the pointer of an empty buffer, and 0 says so plainly (rev-627-abi H1).
+pub fn span(ptr: u32, len: usize) -> (u32, u32) {
+    if len == 0 {
+        (0, 0)
+    } else {
+        (ptr, len as u32)
+    }
+}
 
 /// The in-words of an IPC descriptor from (pointer, length) pairs; pure, so it is tested on the host. The kernel
 /// refuses a non-zero `send_rights` without a handle, so rights are dropped when there is none.
@@ -218,8 +229,8 @@ impl Os for Sys {
     fn ipc(self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received> {
         let Io { send, recv, moved, token, timeout } = io;
         let d = build_desc(
-            (send.as_ptr() as u32, send.len() as u32),
-            (recv.as_mut_ptr() as u32, recv.len() as u32),
+            span(send.as_ptr() as u32, send.len()),
+            span(recv.as_mut_ptr() as u32, recv.len()),
             moved,
             token,
         );
@@ -256,6 +267,13 @@ mod tests {
         let mut raw = [0u8; IpcDesc::SIZE];
         d.encode(&mut raw).unwrap();
         assert_eq!(IpcDesc::decode_in(&raw).unwrap().send_handle, 7);
+    }
+
+    #[test]
+    fn an_empty_buffer_is_pointer_zero() {
+        let empty: &[u8] = &[];
+        assert_eq!(span(empty.as_ptr() as u32, 0), (0, 0));
+        assert_eq!(span(0x4800_0010, 3), (0x4800_0010, 3));
     }
 
     #[test]

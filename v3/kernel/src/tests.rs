@@ -92,8 +92,10 @@ static CASES: &[Case] = &[
     c(20, "write mie (mask the tick)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     c(21, "clear mstatus.MIE", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     c(22, "write mcountinhibit (stop mcycle)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
+    // #625: rights refused, a timer waking a blocked wait, SLEEP; on the badge the done-when's refusal row.
+    c(30, "handle rights, notify, timer, sleep", Target::None, Expect::Exit0),
     // ESP32-P4 only (#613): core-local extension state that _start leaves OFF, and the ICache after a reload. Not on
-    // qemu-virt, whose gate pins its 24 cases.
+    // qemu-virt, whose gate pins its 25 cases.
     #[cfg(feature = "esp32p4")]
     c(16, "FPU instruction (FS off)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     #[cfg(feature = "esp32p4")]

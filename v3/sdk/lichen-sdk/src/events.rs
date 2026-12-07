@@ -52,7 +52,8 @@ impl<O: Os> Hub<O> {
     pub fn free_bit(&mut self, bit: u32) {
         self.bits.free(bit);
     }
-    /// A timer that signals its own bit; returns it with the bit.
+    /// A timer that signals its own bit; returns it with the bit. Give both back with `drop_timer`, or the bit stays
+    /// taken (24 per hub).
     pub fn timer(&mut self) -> Result<(Timer<O>, u32)> {
         let bit = self.alloc_bit()?;
         match Timer::new(&self.notify, 1 << bit) {
@@ -62,6 +63,11 @@ impl<O: Os> Hub<O> {
                 Err(e)
             }
         }
+    }
+    /// Closes a timer from `timer` and frees its bit (rev-627-abi L1).
+    pub fn drop_timer(&mut self, t: Timer<O>, bit: u32) {
+        drop(t);
+        self.free_bit(bit);
     }
     /// Blocks until some bit is signalled (or the timeout runs out: 0); takes and returns the bits.
     pub fn wait(&self, timeout_us: u32) -> Result<u32> {
@@ -92,6 +98,17 @@ mod tests {
         b.free(5);
         assert_eq!(b.alloc(), Some(5));
         assert!(b.is_taken(5) && !fired(0b10, 0));
+    }
+
+    #[test]
+    fn dropped_timers_give_their_bit_back() {
+        let os = MockOs::new();
+        let mut hub = Hub::new(&os).unwrap();
+        for _ in 0..100 {
+            let (t, bit) = hub.timer().unwrap();
+            hub.drop_timer(t, bit);
+        }
+        assert!(hub.timer().is_ok(), "100 timers made and dropped never ran the hub out");
     }
 
     #[test]
