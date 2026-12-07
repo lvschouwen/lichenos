@@ -40,12 +40,13 @@ const PATH_END: &str = "'\"`()[]{}<>|,;=";
 
 /// Whether a home root at byte `i` starts a path: not preceded by a path character, so a root inside a longer path
 /// (`/mnt/home/x`, `dir=/srv/root/x`) is not the host's home, while any other neighbour (`:`, `[`, `@`, ...) is a
-/// boundary. A run of `/` after `:` or the start of the log counts as a boundary too (`file:///home/u/x`, `//home/u`).
+/// boundary. A run of `/` before the root is judged by the character before the run (`file:///home/u/x`,
+/// `'//home/u'`, ` //home/u` strip; `/mnt//home/x` stays).
 fn root_at_boundary(log: &str, i: usize) -> bool {
     let before = &log[..i];
     let path_char = |c: char| c.is_alphanumeric() || "/._-".contains(c);
     let unslashed = before.trim_end_matches('/');
-    if unslashed.len() < before.len() && unslashed.chars().next_back().is_none_or(|c| c == ':') {
+    if unslashed.len() < before.len() && unslashed.chars().next_back().is_none_or(|c| !path_char(c)) {
         return true;
     }
     before.chars().next_back().is_none_or(|c| !path_char(c))
@@ -139,6 +140,8 @@ mod tests {
         assert_eq!(strip_host_paths("//home/u/x"), "/x");
         assert_eq!(strip_host_paths("a:/home/u/x"), "a:x");
         assert_eq!(strip_host_paths("/mnt//home/x"), "/mnt//home/x");
+        assert_eq!(strip_host_paths(" //home/u/x"), " /x");
+        assert_eq!(strip_host_paths("'//home/u/x'"), "'/x'");
         assert_eq!(strip_host_paths("[/home/u/x]"), "[x]");
         assert_eq!(strip_host_paths("{/Users/u/x} <@/root/u/y>|z"), "{x} <@y>|z");
     }

@@ -2,10 +2,10 @@
 Connecting....
 Detecting chip type... ESP32-P4
 Loading 'load-ram.bin' to RAM...
-Downloading 111272 bytes at 0x4ff10000                                  0.0% 0/2 [0s] 
-Downloading 111272 bytes at 0x4ff10000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s] 
-Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s] 
-Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 2/2 [3s] 
+Downloading 111272 bytes at 0x4ff10000                                  0.0% 0/2 [0s]
+Downloading 111272 bytes at 0x4ff10000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s]
+Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s]
+Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 2/2 [3s]
 Loaded 2 segments from 'load-ram.bin' to RAM, executing at 0x4ff10000.
 
 lichen-v3 de735c3a platform esp32p4 abi 1 prod
