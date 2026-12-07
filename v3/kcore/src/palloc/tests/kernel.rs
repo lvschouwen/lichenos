@@ -60,6 +60,8 @@ fn run_books(ar: &Arenas, ops: Vec<KOp>) -> Result<(), TestCaseError> {
     let mut apps: Vec<(Handle, Block)> = Vec::new();
     let mut kern: Vec<(Handle, Block)> = Vec::new();
     let mut views = Vec::new();
+    // Handles a view was built with: only these may come back `InView`.
+    let mut viewed: HashSet<u32> = HashSet::new();
     let mut last = a.stats();
     for op in ops {
         let kind = |exec: bool| if exec { Kind::Exec } else { Kind::Data };
@@ -119,14 +121,21 @@ fn run_books(ar: &Arenas, ops: Vec<KOp>) -> Result<(), TestCaseError> {
                 let (h, b) = apps.swap_remove(pick % apps.len());
                 // A block a view was built with stays (revoked) until its hart acknowledges: nobody does here.
                 let r = a.free(b.owner, h, &NONE, &mut mem);
-                prop_assert!(matches!(r, Ok(true) | Err(Error::InView)), "{r:?}");
+                if viewed.contains(&h.0) {
+                    prop_assert!(matches!(r, Ok(true) | Err(Error::InView)), "{r:?}");
+                } else {
+                    prop_assert_eq!(r, Ok(true), "a block no view was built with is freed at once");
+                }
             }
             KOp::View { pick } if !apps.is_empty() => {
                 let (h, b) = apps[pick % apps.len()];
                 let g = a.grant(b.owner, h, 0).unwrap();
                 let p = crate::pmp::plan(&[g.region()], crate::pmp::GRAN_P4).unwrap();
                 match a.view(p, crate::pmp::GRAN_P4, &[g], &mut None, &NONE) {
-                    Ok(v) => views.push(v),
+                    Ok(v) => {
+                        views.push(v);
+                        viewed.insert(h.0);
+                    }
                     Err(e) => prop_assert_eq!(e, Error::ViewLive),
                 }
                 // Whatever the view carries, no kernel page is in it.
