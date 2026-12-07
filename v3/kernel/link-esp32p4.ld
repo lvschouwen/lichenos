@@ -4,9 +4,9 @@
  * and docs/v3-memory-map.md names the assert behind each row.
  *  - LOAD   0x4FF01000 up to 0x4FF3ABD0 (#740; the end is #658's, IDF's bound below the ROM stack): what gets copied
  *           in. It covers the window the ROM loads the boot stage into; the stage stages the kernel at NOLOAD_BASE and
- *           its trampoline (in the handoff page at 0x4FF00000, below) copies it here (#615). Download mode leaves
- *           0x4FF00000..0x4FF10000 alone (the #740 probe-low run), and esptool's own rev1 stub keeps its text at
- *           0x4FF10000.
+ *           its trampoline (in the handoff page at 0x4FF00000, below) copies it here (#615). That download mode
+ *           leaves 0x4FF00000..0x4FF10000 alone is what the #740 probe-low image checks on the badge; esptool's own
+ *           rev1 stub keeps its text at 0x4FF10000.
  *  - NOLOAD from 0x4FF40000: the kernel's bss and stacks below 0x4FF60000, then the fixed L2MEM app slots up to the L2
  *           cache carve (0x4FF80000 for the 256 KB reset-state cache; the kernel reads the real size at boot and CHECKs
  *           it). Only the check images use the slots (build.rs defines __lichen_check for them); prod links nothing

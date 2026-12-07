@@ -13,7 +13,8 @@ pub const L2MEM_BASE: usize = 0x4FF0_0000;
 /// links nothing here, so the BootInfo survives until the kernel copies it. M-mode only like the rest of L2MEM: PMA
 /// entry 0 covers it, no U grant reaches it.
 pub const HANDOFF_BASE: usize = 0x4FF0_0000;
-/// The image loads from here (#740; load-ram leaves 0x4FF00000..0x4FF10000 alone, the #740 probe-low run).
+/// The image loads from here (#740). That load-ram and the ROM leave 0x4FF00000..0x4FF10000 alone is what the #740
+/// probe-low image checks on the badge.
 pub const LOAD_BASE: usize = 0x4FF0_1000;
 /// The loaded image must end below this: IDF's own bound for what the ROM loads (the ROM stack at 0x4FF3AFC0 is above it).
 /// Since #658 this covers the window where the ROM puts the v3 boot stage (0x4FF28ED0..0x4FF3ABD0): the stage stages the

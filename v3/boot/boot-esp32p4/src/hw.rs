@@ -392,7 +392,7 @@ pub const WINDOW: Range = Range::new(0x4FF0_1000, 0x4FF3_ABD0);
 /// (0x4FF79BD0 < 0x4FF80000, the 256 KB cache's carve).
 pub const STAGING: Range = Range::new(0x4FF4_0000, 0x4FF4_0000 + (WINDOW.end - WINDOW.start));
 /// The handoff page: trampoline, its stack, the BootInfo. The base of L2MEM, just below the window, in IDF's
-/// SRAM_LOW (app memory, so the ROM keeps nothing there after it hands over; the #740 probe-low run checks that load-ram
+/// SRAM_LOW (app memory, so the ROM keeps nothing there after it hands over; the #740 probe-low image checks that load-ram
 /// leaves it alone too), and named by no kernel file: the kernel's bss zeroing, stacks and slots are all at 0x4FF40000
 /// and above, so the BootInfo survives until the kernel reads it.
 pub const HANDOFF: Range = Range::new(0x4FF0_0000, 0x4FF0_1000);
