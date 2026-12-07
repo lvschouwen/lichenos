@@ -75,3 +75,9 @@ impl Default for AppList {
         Self::new()
     }
 }
+
+impl PartialEq for AppList {
+    fn eq(&self, o: &Self) -> bool {
+        self.n == o.n && self.full == o.full && (0..self.n).all(|i| self.items[i].as_str() == o.items[i].as_str())
+    }
+}

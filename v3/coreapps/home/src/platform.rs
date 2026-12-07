@@ -54,8 +54,10 @@ pub trait Platform {
     /// Refills `out` with the installed apps. Never fails: what cannot be read is left out.
     fn list_apps(&mut self, out: &mut AppList);
     fn status(&mut self) -> Status;
-    /// Asks the process manager to start `name`.
-    fn launch(&mut self, name: &str) -> Result<(), LaunchError>;
+    /// Asks the process manager to start `name`; the new process's id.
+    fn launch(&mut self, name: &str) -> Result<u32, LaunchError>;
+    /// Ends process `pid`, one this platform started. `NotFound` when it is already gone.
+    fn stop(&mut self, pid: u32) -> Result<(), LaunchError>;
 }
 
 /// Battery percent from millivolts (a linear 3.3 V to 4.2 V Li-ion estimate), None for "no reading" (0 mV).
@@ -94,6 +96,12 @@ impl<O: Os> SdkPlatform<O> {
         }
     }
 
+    fn proc_call(&mut self, req: &proc::Request<'_>) -> Result<proc::Reply, LaunchError> {
+        let c = self.proc.as_mut().ok_or(LaunchError::Denied)?;
+        let mut buf = [0; lichen_sdk::abi::msg::MSG_MAX];
+        Ok(c.call_plain::<_, proc::Reply>(req, &mut buf)?)
+    }
+
     fn list_sd(fs: &mut Fs<O>, out: &mut AppList) {
         let Ok(dir) = fs.open(SD_APPS_DIR, open::DIR) else { return };
         while let Ok(Some(e)) = fs.read_dir(dir) {
@@ -125,12 +133,20 @@ impl<O: Os> Platform for SdkPlatform<O> {
         Status { sd, battery_pct }
     }
 
-    fn launch(&mut self, name: &str) -> Result<(), LaunchError> {
-        let c = self.proc.as_mut().ok_or(LaunchError::Denied)?;
-        let mut buf = [0; lichen_sdk::abi::msg::MSG_MAX];
-        match c.call_plain::<_, proc::Reply>(&proc::Request::Spawn { name, arg: 0 }, &mut buf)? {
-            proc::Reply::Spawned { .. } => Ok(()),
+    fn launch(&mut self, name: &str) -> Result<u32, LaunchError> {
+        match self.proc_call(&proc::Request::Spawn { name, arg: 0 })? {
+            proc::Reply::Spawned { pid } => Ok(pid),
             _ => Err(LaunchError::Other),
         }
+    }
+
+    fn stop(&mut self, pid: u32) -> Result<(), LaunchError> {
+        match self.proc_call(&proc::Request::Kill { pid })? {
+            proc::Reply::KillSent => {}
+            _ => return Err(LaunchError::Other),
+        }
+        // The kill is accepted, so the end follows at once: reap it (a caller may wait only for its own children).
+        let _ = self.proc_call(&proc::Request::Wait { pid });
+        Ok(())
     }
 }

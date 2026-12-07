@@ -55,6 +55,10 @@ fn serve_proc(os: &MockOs, result: Result<u32, isize>) {
                 assert_eq!(name, "Settings");
                 reply(&h, &proc::Reply::Spawned { pid })
             }
+            (proc::Request::Kill { pid }, Ok(want)) if pid == want => reply(&h, &proc::Reply::KillSent),
+            (proc::Request::Wait { pid }, Ok(want)) if pid == want => {
+                reply(&h, &proc::Reply::Killed { reason: proc::EndReason::Killed })
+            }
             (_, Err(code)) => error(&h, code),
             _ => error(&h, lichen_sdk::abi::err::ENOSYS),
         }
@@ -110,7 +114,10 @@ fn status_reads_card_and_battery() {
 fn launch_sends_a_spawn_and_maps_errors() {
     let os = MockOs::new();
     serve_proc(&os, Ok(7));
-    assert_eq!(SdkPlatform::connect(&os).launch("Settings"), Ok(()));
+    let mut p = SdkPlatform::connect(&os);
+    assert_eq!(p.launch("Settings"), Ok(7));
+    assert_eq!(p.stop(7), Ok(()));
+    assert_eq!(p.stop(8), Err(LaunchError::Other)); // the scripted kernel answers ENOSYS for a pid it does not know
     let os = MockOs::new();
     serve_proc(&os, Err(lichen_sdk::abi::err::ENOMEM));
     assert_eq!(SdkPlatform::connect(&os).launch("Settings"), Err(LaunchError::NoMemory));
