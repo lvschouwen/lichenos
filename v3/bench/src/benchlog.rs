@@ -40,11 +40,15 @@ const PATH_END: &str = "'\"`()[]{}<>|,;=";
 
 /// Whether a home root at byte `i` starts a path: not preceded by a path character, so a root inside a longer path
 /// (`/mnt/home/x`, `dir=/srv/root/x`) is not the host's home, while any other neighbour (`:`, `[`, `@`, ...) is a
-/// boundary. A URL's `file://` counts as a boundary too, so `file:///home/u/x` loses its user.
+/// boundary. A run of `/` after `:` or the start of the log counts as a boundary too (`file:///home/u/x`, `//home/u`).
 fn root_at_boundary(log: &str, i: usize) -> bool {
     let before = &log[..i];
     let path_char = |c: char| c.is_alphanumeric() || "/._-".contains(c);
-    before.ends_with("://") || before.chars().next_back().is_none_or(|c| !path_char(c))
+    let unslashed = before.trim_end_matches('/');
+    if unslashed.len() < before.len() && unslashed.chars().next_back().is_none_or(|c| c == ':') {
+        return true;
+    }
+    before.chars().next_back().is_none_or(|c| !path_char(c))
 }
 
 /// A cargo registry's source dir: the path after it (crate, version, file) names no host and helps a panic report.
@@ -126,6 +130,9 @@ mod tests {
     fn any_other_neighbour_is_a_boundary() {
         assert_eq!(strip_host_paths("PATH=a:/home/u/b"), "PATH=a:b");
         assert_eq!(strip_host_paths("file:///home/u/x"), "file://x");
+        assert_eq!(strip_host_paths("//home/u/x"), "/x");
+        assert_eq!(strip_host_paths("a:/home/u/x"), "a:x");
+        assert_eq!(strip_host_paths("/mnt//home/x"), "/mnt//home/x");
         assert_eq!(strip_host_paths("[/home/u/x]"), "[x]");
         assert_eq!(strip_host_paths("{/Users/u/x} <@/root/u/y>|z"), "{x} <@y>|z");
     }
