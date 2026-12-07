@@ -19,6 +19,7 @@ pub mod l2;
 pub mod life;
 pub mod mailbox;
 pub mod nor;
+pub mod objects;
 pub mod palloc;
 pub mod perf;
 pub mod pma;

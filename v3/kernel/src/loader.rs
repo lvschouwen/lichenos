@@ -71,7 +71,7 @@ fn start(k: &mut Kernel, i: usize, grant: Grant) {
     k.procs[i].pid = k.pids.start(i);
     k.procs[i].grant = grant;
     // Nothing of the place's last process survives into this one, whatever path ended it (rev-624d L2).
-    k.handles.release_owner(i);
+    crate::objects::release(k, i);
     k.handles.set_limit(i, grant.limits.handles as usize);
 }
 
