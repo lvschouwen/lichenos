@@ -160,8 +160,15 @@ pub trait Os: Copy {
     fn write(self, b: &[u8]) -> isize;
     /// A syscall that fills `out` (PROC_INFO, MEMINFO); returns the struct's full size or an error.
     fn copy_out(self, nr: usize, out: &mut [u8]) -> isize;
-    /// IPC_SEND, IPC_RECV, IPC_CALL (on endpoint `ep`) or IPC_REPLY (`token`): one descriptor, one crossing.
-    fn ipc(self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received>;
+    /// IPC_SEND, IPC_RECV, IPC_CALL (on endpoint `ep`) or IPC_REPLY (`token`): one descriptor, one crossing. The raw
+    /// result and the out-words, read back whatever the result (an E2BIG's `len` is the length needed, #752).
+    fn ipc_raw(self, nr: usize, ep: u32, io: Io<'_>) -> (isize, Received);
+
+    /// `ipc_raw` as a result.
+    fn ipc(self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received> {
+        let (r, out) = self.ipc_raw(nr, ep, io);
+        ret(r).map(|_| out)
+    }
 
     fn int(self, nr: usize, a: [usize; 4]) -> Result<usize> {
         ret(self.call(nr, [a[0], a[1], a[2], a[3], 0, 0]).0)
@@ -226,7 +233,7 @@ impl Os for Sys {
         crate::abi::syscall(nr, out.as_mut_ptr() as usize, out.len(), 0)
     }
     #[cfg(target_arch = "riscv32")]
-    fn ipc(self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received> {
+    fn ipc_raw(self, nr: usize, ep: u32, io: Io<'_>) -> (isize, Received) {
         let Io { send, recv, moved, token, timeout } = io;
         let d = build_desc(
             span(send.as_ptr() as u32, send.len()),
@@ -235,20 +242,21 @@ impl Os for Sys {
             token,
         );
         let mut raw = [0u8; IpcDesc::SIZE];
-        d.encode(&mut raw)?;
+        if let Err(e) = d.encode(&mut raw) {
+            return (Error::from(e).0, Received::default());
+        }
         let p = raw.as_mut_ptr() as usize;
         let r = match nr {
             sys::IPC_REPLY => crate::abi::syscall(nr, p, 0, 0),
             _ => crate::abi::syscall(nr, ep as usize, p, timeout as usize),
         };
-        ret(r)?;
         let mut out = d;
         out.decode_out(&raw);
-        Ok(Received::from_desc(&out))
+        (r, Received::from_desc(&out))
     }
     #[cfg(not(target_arch = "riscv32"))]
-    fn ipc(self, _: usize, _: u32, _: Io<'_>) -> Result<Received> {
-        Err(Error::NOSYS)
+    fn ipc_raw(self, _: usize, _: u32, _: Io<'_>) -> (isize, Received) {
+        (err::ENOSYS, Received::default())
     }
 }
 
