@@ -41,8 +41,16 @@ impl Scheduler {
         let starved = ranked().find(|c| self.passed.get(c.index()).copied().unwrap_or(0) >= STARVE_LIMIT);
         let chosen = if top == Channel::Control { top } else { starved.unwrap_or(top) };
         for ch in PRIORITY {
+            let (queued, can) = (ready & ch.cap() != 0, sendable(ch));
             if let Some(p) = self.passed.get_mut(ch.index()) {
-                *p = if ch == chosen || !sendable(ch) { 0 } else { p.saturating_add(1) };
+                // a queued channel that is only blocked (credit, window) keeps its age: it is waiting, not served
+                *p = if ch == chosen || !queued {
+                    0
+                } else if can {
+                    p.saturating_add(1)
+                } else {
+                    *p
+                };
             }
         }
         Some(chosen)

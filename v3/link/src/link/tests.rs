@@ -1015,12 +1015,12 @@ fn heartbeats_keep_an_idle_link_alive_and_cost_no_credit() {
     let credit = h.tx_credit(Channel::Control);
     let mut beats = 0;
     for t in (0..=2000u32).step_by(25) {
-        if let Some(rx) = h.tick(t, &mut buf) {
+        if let Some(rx) = h.tick(t, &mut buf).unwrap() {
             assert_eq!(rx.event, Event::Ack);
             beats += 1;
             assert_eq!(d.on_frame(&buf[..rx.reply], &mut r).unwrap().event, Event::Ack);
         }
-        if let Some(rx) = d.tick(t, &mut buf) {
+        if let Some(rx) = d.tick(t, &mut buf).unwrap() {
             assert_eq!(rx.event, Event::Ack);
             beats += 1;
             assert_eq!(h.on_frame(&buf[..rx.reply], &mut r).unwrap().event, Event::Ack);
@@ -1040,10 +1040,11 @@ fn silence_declares_the_peer_lost_on_either_end() {
         up(&mut h, &mut d, 1, 2);
         let mut buf = [0u8; 64];
         let l = if host_listens { &mut h } else { &mut d };
-        assert!(l.tick(349, &mut buf).is_none() || l.state() == State::Up);
+        assert!(l.tick(0, &mut buf).unwrap().is_none(), "the first tick only starts the timers");
+        assert!(l.tick(349, &mut buf).unwrap().is_none() || l.state() == State::Up);
         let mut lost = None;
         for t in [350u32, 351] {
-            if let Some(rx) = l.tick(t, &mut buf) {
+            if let Some(rx) = l.tick(t, &mut buf).unwrap() {
                 if rx.event == Event::PeerLost {
                     lost = Some(t);
                     break;
@@ -1053,7 +1054,7 @@ fn silence_declares_the_peer_lost_on_either_end() {
         assert_eq!(lost, Some(350));
         assert_eq!(l.state(), State::Down);
         assert_eq!(l.counters().down, 1);
-        assert!(l.tick(10_000, &mut buf).is_none(), "no second loss, no heartbeat while down");
+        assert!(l.tick(10_000, &mut buf).unwrap().is_none(), "no second loss, no heartbeat while down");
     }
 }
 
@@ -1061,10 +1062,10 @@ fn silence_declares_the_peer_lost_on_either_end() {
 fn clock_wrap_does_not_fake_a_loss() {
     let (mut h, mut d) = pair_with(hb_cfg(), hb_cfg());
     let mut buf = [0u8; 64];
-    h.tick(u32::MAX - 100, &mut buf);
-    d.tick(u32::MAX - 100, &mut buf);
     up(&mut h, &mut d, 1, 2);
-    assert!(h.tick(50, &mut buf).is_none_or(|rx| rx.event == Event::Ack), "151 ms after the handshake");
+    h.tick(u32::MAX - 100, &mut buf).unwrap();
+    d.tick(u32::MAX - 100, &mut buf).unwrap();
+    assert!(h.tick(50, &mut buf).unwrap().is_none_or(|rx| rx.event == Event::Ack), "151 ms after the handshake");
     assert_eq!(h.state(), State::Up);
 }
 
@@ -1082,7 +1083,7 @@ fn device_reset_recovers_by_heartbeat_loss_and_a_new_handshake() {
     let lost = loop {
         t += 25;
         assert!(t < 1000, "never lost");
-        if let Some(rx) = h.tick(t, &mut buf) {
+        if let Some(rx) = h.tick(t, &mut buf).unwrap() {
             if rx.event == Event::PeerLost {
                 break t;
             }
@@ -1107,4 +1108,170 @@ fn host_reset_recovers_without_the_device_reinitialising() {
     let rx = h.on_frame(&r[..rx.reply], &mut b).unwrap();
     assert!(matches!(rx.event, Event::Up(_)));
     assert_eq!(xfer(&mut h, &mut d, Channel::Lora, b"hi").unwrap(), b"hi");
+}
+
+fn tick_all(l: &mut Link, from: u32, to: u32, step: u32) -> Option<u32> {
+    let mut b = [0u8; 64];
+    (from..=to)
+        .step_by(step as usize)
+        .find(|t| matches!(l.tick(*t, &mut b).unwrap(), Some(rx) if rx.event == Event::PeerLost))
+}
+
+#[test]
+fn a_stale_clock_at_handshake_does_not_fake_a_loss() {
+    let (mut h, mut d) = pair_with(hb_cfg(), hb_cfg());
+    let mut b = [0u8; 64];
+    d.tick(0, &mut b).unwrap(); // the device's clock last moved at 0 and is not ticked while down
+    up(&mut h, &mut d, 1, 2); // handshake "at" 5000 ms, but the clock still reads 0
+    assert!(d.tick(5000, &mut b).unwrap().is_none(), "first tick after the handshake only starts the timers");
+    assert_eq!(d.state(), State::Up);
+    assert_eq!(tick_all(&mut d, 5001, 5349, 1), None);
+    assert_eq!(tick_all(&mut d, 5350, 5360, 1), Some(5350), "loss is measured from the first tick");
+}
+
+#[test]
+fn a_new_session_after_a_long_down_period_starts_fresh() {
+    let (mut h, mut d) = pair_with(hb_cfg(), hb_cfg());
+    up(&mut h, &mut d, 1, 2);
+    let mut b = [0u8; 64];
+    d.tick(0, &mut b).unwrap();
+    assert_eq!(tick_all(&mut d, 1, 400, 1), Some(350));
+    d.tick(900, &mut b).unwrap();
+    up(&mut h, &mut d, 3, 4); // the device still thinks it is 900
+    assert!(d.tick(901, &mut b).unwrap().is_none());
+    assert_eq!(d.state(), State::Up, "no flapping");
+}
+
+#[test]
+fn a_minor_zero_peer_gets_no_heartbeat_and_is_never_dropped_for_silence() {
+    let mut d = Link::new(Role::Device, hb_cfg());
+    let (mut b, mut r) = ([0u8; 2048], [0u8; 2048]);
+    d.set_nonce(7);
+    let n = hello_frame(base_hello(1), 1, &mut b); // base_hello speaks minor 0
+    assert!(matches!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Up(e) if e.peer_minor == 0));
+    assert!(d.tick(0, &mut b).unwrap().is_none());
+    assert!(d.tick(5_000, &mut b).unwrap().is_none(), "no heartbeat to a minor-0 peer, no loss either");
+    assert!(d.tick(500_000, &mut b).unwrap().is_none());
+    assert_eq!(d.state(), State::Up);
+}
+
+#[test]
+fn heartbeats_cannot_be_switched_off_between_minor_one_peers() {
+    let (mut h, mut d) = pair_with(cfg(ALL), cfg(ALL)); // heartbeat_ms 0, loss_ms 0
+    up(&mut h, &mut d, 1, 2);
+    let mut b = [0u8; 64];
+    assert!(h.tick(0, &mut b).unwrap().is_none());
+    assert!(h.tick(crate::link::HEARTBEAT_DEFAULT_MS - 1, &mut b).unwrap().is_none());
+    let rx = h.tick(crate::link::HEARTBEAT_DEFAULT_MS, &mut b).unwrap().unwrap();
+    assert_eq!(rx.event, Event::Ack);
+    assert!(rx.reply > 0);
+    assert!(h.tick(1_000_000, &mut b).unwrap().is_some_and(|rx| rx.event == Event::Ack), "loss_ms 0 never drops");
+}
+
+#[test]
+fn a_heartbeat_that_does_not_fit_is_an_error_and_changes_nothing() {
+    let (mut h, mut d) = pair_with(hb_cfg(), hb_cfg());
+    up(&mut h, &mut d, 1, 2);
+    let mut small = [0u8; 4];
+    assert!(h.tick(0, &mut small).unwrap().is_none());
+    assert_eq!(h.tick(100, &mut small), Err(SendError::BufferTooSmall));
+    let mut b = [0u8; 64];
+    let rx = h.tick(100, &mut b).unwrap().unwrap();
+    assert_eq!(d.on_frame(&b[..rx.reply], &mut [0u8; 8]).unwrap().event, Event::Ack);
+}
+
+#[test]
+fn a_refused_hello_is_not_liveness_and_a_restart_forgets_the_peer_minor() {
+    let (mut h, mut d) = pair_with(hb_cfg(), hb_cfg());
+    up(&mut h, &mut d, 1, 2);
+    let (mut b, mut r) = ([0u8; 2048], [0u8; 2048]);
+    d.tick(0, &mut b).unwrap();
+    d.tick(300, &mut b).unwrap();
+    let n = h.start(1, &mut b).unwrap(); // nonce 1 was accepted: the device refuses the replay
+    assert_eq!(h.s.peer_minor, 0, "start clears what the old session knew");
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Refused { local: true, .. }));
+    assert_eq!(d.tick(350, &mut b).unwrap().map(|rx| rx.event), Some(Event::PeerLost));
+    // a refusal of the ACK on the host clears it too
+    let (mut h2, _) = pair_with(Config { required: Channel::Hci.cap(), ..hb_cfg() }, hb_cfg());
+    h2.start(5, &mut b).unwrap();
+    let ack = Control::HelloAck {
+        hello: Hello { nonce: 6, caps: Channel::Control.cap(), ..base_hello(6) },
+        echo: 5,
+        session: 9,
+    };
+    let mut body = [0u8; 48];
+    let m = ack.encode(&mut body).unwrap();
+    let hdr = Header { major: 1, minor: 1, channel: Channel::Control, session: 0, seq: 0, ack: 0, credit: 0 };
+    let n = encode(&hdr, &body[..m], &mut r).unwrap();
+    assert!(matches!(h2.on_frame(&r[..n], &mut b).unwrap().event, Event::Refused { local: true, .. }));
+    assert_eq!((h2.state(), h2.s.peer_minor), (State::Down, 0));
+}
+
+#[test]
+fn window_of_one_is_shared_and_window_of_two_keeps_a_control_slot() {
+    let mk = |w: u16| {
+        let c = Config { window: w, ..cfg(ALL) };
+        let (mut h, mut d) = pair_with(c, c);
+        up(&mut h, &mut d, 1, 2);
+        (h, d)
+    };
+    let (mut b, mut r) = ([0u8; 2048], [0u8; 8]);
+    // window 1: no room for a reserve, bulk and control take turns
+    let (mut h, mut d) = mk(1);
+    let n = h.send(Channel::Lora, b"x", &mut b).unwrap();
+    d.on_frame(&b[..n], &mut r).unwrap();
+    assert_eq!(h.send_control(&Control::IdentReq, &mut b), Err(SendError::WouldBlock(Block::Window)));
+    carry(&mut d, &mut h, Channel::Lora);
+    assert!(h.send_control(&Control::IdentReq, &mut b).is_ok());
+    // window 2: one bulk frame, then bulk is blocked while control still goes
+    let (mut h, mut d) = mk(2);
+    let n = h.send(Channel::Lora, b"x", &mut b).unwrap();
+    d.on_frame(&b[..n], &mut r).unwrap();
+    assert_eq!(h.send(Channel::Wifi, b"x", &mut b), Err(SendError::WouldBlock(Block::Window)));
+    let mut s = Scheduler::new();
+    assert_eq!(s.pick(&h, Channel::Wifi.cap() | Channel::Control.cap()), Some(Channel::Control));
+    let n = h.send_control(&Control::IdentReq, &mut b).unwrap();
+    assert!(d.on_frame(&b[..n], &mut r).is_ok());
+}
+
+#[test]
+fn a_minor_one_receiver_takes_a_full_window_from_a_real_minor_zero_sender() {
+    let mut d = Link::new(Role::Device, cfg(ALL));
+    let (mut b, mut r) = ([0u8; 2048], [0u8; 2048]);
+    d.set_nonce(9);
+    let n = hello_frame(base_hello(1), 1, &mut b); // a minor-0 host
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Up(e) if e.peer_minor == 0));
+    let session = d.session();
+    for seq in 0..4u32 {
+        let hdr = Header { major: 1, minor: 0, channel: Channel::Lora, session, seq, ack: 0, credit: 0 };
+        let n = encode(&hdr, b"x", &mut b).unwrap();
+        assert!(d.on_frame(&b[..n], &mut r).is_ok(), "frame {seq}: no reserve against a minor-0 sender");
+    }
+    let hdr = Header { major: 1, minor: 0, channel: Channel::Hci, session, seq: 4, ack: 0, credit: 0 };
+    let n = encode(&hdr, b"x", &mut b).unwrap();
+    assert_eq!(d.on_frame(&b[..n], &mut r).unwrap_err(), Refusal::WindowOverflow, "the full window is still the limit");
+}
+
+#[test]
+fn aging_survives_a_round_where_control_is_picked_and_bulk_is_window_blocked() {
+    let (mut h, _d) = pair_with(big_cfg(), big_cfg());
+    let mut d = _d;
+    up(&mut h, &mut d, 1, 2);
+    let mut s = Scheduler::new();
+    let bulk = Channel::Wifi.cap() | Channel::Diag.cap();
+    for _ in 0..10 {
+        assert_eq!(s.pick(&h, bulk), Some(Channel::Wifi)); // diag is passed over and ages
+    }
+    let mut b = [0u8; 2048];
+    for _ in 0..15 {
+        h.send(Channel::Lora, b"x", &mut b).unwrap(); // the bulk window is full (16 less the reserve)
+    }
+    assert_eq!(s.pick(&h, Channel::Diag.cap() | Channel::Control.cap()), Some(Channel::Control));
+    h.s.tx_acked = h.s.tx_next; // everything acked
+    for i in 0..6 {
+        assert_eq!(s.pick(&h, bulk), Some(Channel::Wifi), "pick {i}");
+    }
+    assert_eq!(s.pick(&h, bulk), Some(Channel::Diag), "diag kept its age through the blocked round");
 }

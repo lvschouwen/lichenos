@@ -115,11 +115,13 @@ since the last ack this end sent reach window - 1; a sender does not build it (`
 heartbeats take no slot. Per-channel credits already separate the channels; this keeps bulk from filling the shared
 window.
 
-Heartbeat: an end that has sent nothing for `heartbeat_ms` sends an empty control-channel frame (no new message type,
-no credit, no window slot, valid for a minor-0 peer). An end that accepted no frame for `loss_ms` declares the peer
-lost, goes down and reports it; the host then starts a new handshake with a fresh nonce, and a device accepts any
-HELLO whatever its state, so a reset of either end recovers without re-initialising the other. `loss_ms` should be at
-least twice the peer's `heartbeat_ms`. Both are local configuration, not negotiated; 0 disables.
+Heartbeat: between minor-1 peers an end that has sent nothing for its heartbeat interval (default 1000 ms, a local
+setting that cannot be switched off) sends an empty control-channel frame: no new message type, no credit, no window
+slot. A minor-0 peer is never sent one and never timed out. An end that accepted no session frame for `loss_ms` (local,
+0 = never; a refused HELLO does not count) declares the peer lost, goes down and reports it; the host then starts a new
+handshake with a fresh nonce, and a device accepts any HELLO whatever its state, so a reset of either end recovers
+without re-initialising the other. `loss_ms` should be at least twice the peer's heartbeat interval. The timers start
+at the first tick after a handshake.
 
 ## Handshake
 

@@ -479,9 +479,9 @@ fn transcripts() -> Vec<String> {
         let h = r.hello(0x1122_3344);
         r.h2d(&h);
         let mut b = [0u8; 2048];
-        let n = r.host.tick(0, &mut b).map_or(0, |x| x.reply);
+        let n = r.host.tick(0, &mut b).unwrap().map_or(0, |x| x.reply);
         assert_eq!(n, 0, "nothing to send at once");
-        let rx = r.host.tick(100, &mut b).unwrap();
+        let rx = r.host.tick(100, &mut b).unwrap().unwrap();
         let f = b[..rx.reply].to_vec();
         r.h2d(&f); // an empty control frame: carries only ack and the credit total
         let n = r.host.send(Channel::Lora, &[1], &mut b).unwrap();

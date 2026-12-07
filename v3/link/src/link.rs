@@ -19,11 +19,13 @@
 //! - Window reserve (#636): when both ends speak minor 1 or later and the window has at least 2 slots, the last
 //!   [`CONTROL_RESERVE`] slot is for the control channel alone, so bulk can never fill the window and starve control.
 //!   Both the sender (`WouldBlock`) and the receiver (`WindowOverflow`) apply it; carriers and heartbeats take no slot.
-//! - Heartbeat (#636): with `heartbeat_ms` set, an idle end sends an empty control frame (no new wire message, no
-//!   credit, no window slot). With `loss_ms` set, an end that accepted no frame for that long declares the peer lost:
-//!   [`Link::tick`] reports [`Event::PeerLost`] and the link goes down; the host then starts a new handshake, and a
-//!   device accepts any HELLO whatever state it is in, so either end can reset without the other being re-initialised.
-//!   Time comes only from [`Link::tick`]; `on_frame` stamps liveness with the last tick.
+//! - Heartbeat (#636): between minor-1 peers an idle end sends an empty control frame every `heartbeat_ms` (default
+//!   [`HEARTBEAT_DEFAULT_MS`]; no new wire message, no credit, no window slot). With `loss_ms` set, an end that accepted
+//!   no frame for that long declares the peer lost (never against a minor-0 peer, which sends none): [`Link::tick`]
+//!   reports [`Event::PeerLost`] and the link goes down; the host then starts a new handshake, and a device accepts any
+//!   HELLO whatever state it is in, so either end can reset without the other being re-initialised. Time comes only
+//!   from [`Link::tick`]; `on_frame` stamps liveness with the last tick and the first tick after a handshake rebases
+//!   the timers, so call tick every pass.
 //! - A refused frame changes no link state and bumps exactly one counter.
 //! - HELLO refusal precedence on the device: Major, Nonce, Caps, Frame.
 
@@ -40,6 +42,9 @@ pub const MIN_FRAME: u16 = 128;
 pub const MAX_CREDIT: u16 = 0x7FFF;
 /// Window slots only the control channel may use (minor 1 and later, window of at least 2).
 pub const CONTROL_RESERVE: u32 = 1;
+/// Heartbeat interval used when `Config::heartbeat_ms` is 0: heartbeats are mandatory between minor-1 peers, because
+/// the peer's loss detection relies on them. A smaller `heartbeat_ms` overrides it.
+pub const HEARTBEAT_DEFAULT_MS: u32 = 1000;
 /// How many accepted HELLO nonces the device remembers; an older one is accepted again.
 pub const NONCE_RING: usize = 4;
 /// Smallest reply buffer `on_frame` needs: a header and the largest control message.
@@ -72,10 +77,12 @@ pub struct Config {
     pub window: u16,
     pub credits: [u16; CHANNELS],
     pub build_id: u32,
-    /// Send an empty control frame after this many ms without sending anything; 0 = never.
+    /// Send an empty control frame after this many ms without sending anything; 0 = [`HEARTBEAT_DEFAULT_MS`].
+    /// Heartbeats cannot be switched off towards a minor-1 peer; a minor-0 peer is never sent one.
     pub heartbeat_ms: u32,
-    /// Declare the peer lost after this many ms without an accepted frame; 0 = never. At least twice the peer's
-    /// `heartbeat_ms`, so one lost heartbeat does not drop the link.
+    /// Declare the peer lost after this many ms without an accepted frame; 0 = never. Only armed against a minor-1
+    /// peer (a minor-0 peer sends no heartbeats). At least twice the peer's heartbeat interval, so one lost heartbeat
+    /// does not drop the link.
     pub loss_ms: u32,
 }
 
@@ -143,6 +150,9 @@ struct Session {
     now: u32,
     last_rx: u32,
     last_tx: u32,
+    /// False from establish until the first [`Link::tick`], which rebases the two stamps above onto its own clock:
+    /// the clock only moves in `tick`, so a stamp taken in `on_frame` may be arbitrarily old.
+    armed: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<Chan>() <= 16);
@@ -306,6 +316,7 @@ impl Link {
                 now: 0,
                 last_rx: 0,
                 last_tx: 0,
+                armed: false,
             },
             chans: [Chan { tx_credit: 0, tx_max: 0, rx_sent: 0, rx_pending: 0, rx_max: 0, tx_seen: 0, rx_total: 0 };
                 CHANNELS],
@@ -432,6 +443,7 @@ impl Link {
                 self.s.state = State::HelloSent;
                 self.s.session = 0;
                 self.s.caps = 0;
+                self.s.peer_minor = 0;
                 Ok(n)
             }
             None => {
@@ -461,7 +473,6 @@ impl Link {
         let r = if f.header.session == 0 { self.on_handshake(&f, reply) } else { self.on_session(&f) };
         if r.is_ok() {
             Counters::bump(&mut self.counters.rx_ok);
-            self.s.last_rx = self.s.now;
         }
         r
     }
@@ -477,6 +488,7 @@ impl Link {
         match (self.s.role, self.s.state, raw.msg_type) {
             (Role::Host, State::HelloSent, Some(T_REFUSE | T_HELLO_ACK)) => {
                 self.s.state = State::Down;
+                self.s.peer_minor = 0;
                 let event = Event::Refused {
                     reason: RefuseReason::MajorMismatch,
                     local: false,
@@ -505,6 +517,7 @@ impl Link {
                     return Err(Refusal::StaleSession); // an answer to an earlier attempt
                 }
                 self.s.state = State::Down;
+                self.s.peer_minor = 0;
                 Ok(Rx {
                     event: Event::Refused { reason, local: false, peer_major: major, peer_minor: minor },
                     reply: 0,
@@ -610,6 +623,7 @@ impl Link {
         };
         if let Some(reason) = reason {
             self.s.state = State::Down;
+            self.s.peer_minor = 0;
             let event = Event::Refused { reason, local: true, peer_major: a.major, peer_minor: a.minor };
             return Ok(Rx { event, reply: 0 });
         }
@@ -647,8 +661,7 @@ impl Link {
         self.s.rx_next = 0;
         self.s.ack_out = 0;
         self.s.peer_minor = p.peer_minor;
-        self.s.last_rx = self.s.now;
-        self.s.last_tx = self.s.now;
+        self.s.armed = false;
         let rx = masked(&self.cfg.credits, p.caps);
         for ((ch, tx), rx) in self.chans.iter_mut().zip(p.tx_credits).zip(rx) {
             *ch = Chan { tx_credit: tx, tx_max: tx, rx_sent: rx, rx_pending: 0, rx_max: rx, tx_seen: 0, rx_total: 0 };
@@ -659,6 +672,7 @@ impl Link {
 
     fn on_session<'a>(&mut self, f: &Frame<'a>) -> Result<Rx<'a>, Refusal> {
         let chk = self.check(f)?;
+        self.s.last_rx = self.s.now; // only an accepted session frame is liveness (not a refused HELLO)
         let h = &f.header;
         self.s.tx_acked = h.ack;
         let c = self.chan_mut(h.channel);
@@ -823,28 +837,38 @@ impl Link {
         Ok(n)
     }
 
-    /// Advances the clock (ms, wrapping) and does the timed work: `Some` with `Event::PeerLost` when nothing was
-    /// accepted for `loss_ms` (the link is then down), or `Some` with `Event::Ack` and a heartbeat in `out` to
-    /// transmit when nothing was sent for `heartbeat_ms`. Call it at least every `heartbeat_ms` while up.
-    pub fn tick(&mut self, now_ms: u32, out: &mut [u8]) -> Option<Rx<'static>> {
+    /// Advances the clock (ms, wrapping) and does the timed work. Call it every pass of the link task, in any state,
+    /// at least every heartbeat interval: `Ok(Some)` with `Event::PeerLost` when nothing was accepted for `loss_ms`
+    /// (the link is then down), or with `Event::Ack` and a heartbeat in `out` to transmit when nothing was sent for
+    /// the heartbeat interval. The first tick after a handshake only starts the timers (the clock does not move
+    /// between ticks). Between minor-1 peers heartbeats are mandatory and loss detection is armed; a minor-0 peer sends
+    /// none, so it gets neither. `Err(BufferTooSmall)` when `out` cannot hold a header; nothing changes then.
+    pub fn tick(&mut self, now_ms: u32, out: &mut [u8]) -> Result<Option<Rx<'static>>, SendError> {
         self.s.now = now_ms;
-        if self.s.state != State::Up {
-            return None;
+        if self.s.state != State::Up || self.s.peer_minor < MINOR_DELTAS {
+            return Ok(None);
+        }
+        if !self.s.armed {
+            self.s.armed = true;
+            self.s.last_rx = now_ms;
+            self.s.last_tx = now_ms;
+            return Ok(None);
         }
         if self.cfg.loss_ms != 0 && now_ms.wrapping_sub(self.s.last_rx) >= self.cfg.loss_ms {
             self.link_lost();
-            return Some(Rx { event: Event::PeerLost, reply: 0 });
+            return Ok(Some(Rx { event: Event::PeerLost, reply: 0 }));
         }
-        if self.cfg.heartbeat_ms == 0 || now_ms.wrapping_sub(self.s.last_tx) < self.cfg.heartbeat_ms {
-            return None;
+        let every = if self.cfg.heartbeat_ms == 0 { HEARTBEAT_DEFAULT_MS } else { self.cfg.heartbeat_ms };
+        if now_ms.wrapping_sub(self.s.last_tx) < every {
+            return Ok(None);
         }
         let ch = Channel::Control;
         let total = self.chan(ch).rx_total.wrapping_add(self.chan(ch).rx_pending);
         let hdr = self.hdr0(self.s.session, ch, self.s.tx_next, self.s.rx_next, total);
-        let n = encode(&hdr, &[], out).ok()?;
+        let n = encode(&hdr, &[], out).map_err(|_| SendError::BufferTooSmall)?;
         self.announced(ch);
         self.s.last_tx = now_ms;
-        Some(Rx { event: Event::Ack, reply: n })
+        Ok(Some(Rx { event: Event::Ack, reply: n }))
     }
 
     /// Bookkeeping after a frame left: the ack is out and the channel's grants are announced.
