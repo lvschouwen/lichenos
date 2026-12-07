@@ -259,9 +259,39 @@ impl Remote {
     }
 }
 
-/// The remote limit of a capture: its own run, the prod settle after `kernel ready`, and the download-mode part.
+/// The remote limit of a capture: its own run, the prod settle after `kernel ready`, the download-mode part, and each
+/// send word's wait (a c6 word's own deadline, #732: the helper outlives `secs` while a `c6 write` runs, and this limit
+/// must never cut it off, since the helper's end is an EN reset).
 pub fn capture_secs(c: &Capture) -> u32 {
-    c.secs + c.ready_secs + 90 + c.send.len() as u32 * c.reply_secs
+    c.secs + c.ready_secs + 90 + c.send.iter().map(|w| c6_wait(w, c.reply_secs)).sum::<u32>()
+}
+
+/// `c6 write c6img` at its slowest (#732; the same sum as capture.py's `c6_write_secs`, both pinned to 921 by tests):
+/// each of the kernel's 3 tries writes the whole c6img partition (2 MB) at the ROM's 115200 (1 KB FLASH_DATA blocks,
+/// about 1100 bytes on the wire each), with the ROM's erase (40 s/MB) and MD5 (8 s/MB) allowances, plus 15 s for the
+/// bundle check, the ROM entry and the C6's boot log.
+pub const fn c6_write_secs() -> u32 {
+    const BUNDLE: u64 = 0x20_0000;
+    const MB: u64 = BUNDLE >> 20;
+    let wire = (BUNDLE * 1100 / 1024 * 10).div_ceil(115_200);
+    (3 * (wire + 40 * MB + 8 * MB + 15)) as u32
+}
+
+/// How long a send word waits for its reply: `reply_secs`, or a c6 word's own deadline when that is longer (as
+/// capture.py's `c6_wait`: `c6 info` the ROM entry, its probe reads and the 3 s boot log; `c6 sdio` its 700 ms wait
+/// and the card init's bound).
+pub fn c6_wait(word: &str, reply_secs: u32) -> u32 {
+    let own = match word {
+        "c6 write c6img" => c6_write_secs(),
+        "c6 info" => 30,
+        "c6 sdio" => 15,
+        _ => 0,
+    };
+    if word.split(' ').next() == Some("c6") {
+        reply_secs.max(own)
+    } else {
+        reply_secs
+    }
 }
 
 /// The remote shell text for `cmd`, or why it is refused. The job token `$J` is set by the transport.
@@ -674,6 +704,12 @@ mod tests {
         let s = render(&Remote::Capture(send.clone())).unwrap();
         assert!(s.ends_with("load-ram.bin send 3 ver 'run heartbeat'"), "{s}");
         assert_eq!(capture_secs(&send), capture_secs(&c) + 6);
+        // #732: a c6 word adds its own deadline, so the remote limit never cuts a C6 write off (capture.py pins 921 too)
+        assert_eq!(c6_write_secs(), 921);
+        let c6 = Capture { send: vec!["c6 write c6img".into(), "c6 status".into()], reply_secs: 3, ..c.clone() };
+        assert_eq!(capture_secs(&c6), capture_secs(&c) + 921 + 3);
+        assert_eq!((c6_wait("c6 info", 3), c6_wait("c6 sdio", 3), c6_wait("ver", 3)), (30, 15, 3));
+        assert!(render(&Remote::Capture(c6.clone())).unwrap().ends_with("send 3 'c6 write c6img' 'c6 status'"));
         for words in [
             vec!["ver;reboot".to_string()],
             vec!["Ver".into()],

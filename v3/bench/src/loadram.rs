@@ -131,7 +131,43 @@ pub struct SendReply {
 /// Whether a silent word may be written once more (review-674 L4): never `run` or `kill`, which change state and
 /// may have run although no reply came. The helper's `retry_ok` is the same rule; a resend of one fails the run.
 pub fn retry_ok(word: &str) -> bool {
-    !matches!(word.split(' ').next(), Some("run" | "kill"))
+    !matches!(word.split(' ').next(), Some("run" | "kill" | "c6"))
+}
+
+/// A #720 C6 dev command (#732: `c6 status`, `c6 info`, `c6 write c6img`, `c6 sdio`): written once, waited for by its
+/// own deadline (`remote::c6_wait`), its reply the C6 records below.
+pub fn is_c6(word: &str) -> bool {
+    word.split(' ').next() == Some("c6")
+}
+
+/// The records that make up a c6 reply; `c6prog`, `c6retry` and `c6log` lines are progress, never part of it.
+pub const C6_END: [&str; 6] = ["c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio"];
+
+/// A c6 reply out of `lines` (#732, as capture.py's `feed_c6`): C6_END records (`tag key=value ...`) in any order,
+/// then `ok` after at least one of them, or `err reason=<x>` (also after records: c6fail, c6sdio).
+fn pick_c6_reply(lines: &[&str]) -> Option<Reply> {
+    let mut mine: Vec<&str> = Vec::new();
+    for &l in lines {
+        let mut w = l.split(' ');
+        let tag = w.next().unwrap_or("");
+        let kv = |s: &str| {
+            s.split_once('=')
+                .is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        };
+        let rest: Vec<&str> = w.collect();
+        if C6_END.contains(&tag) && !rest.is_empty() && rest.iter().all(|s| kv(s)) {
+            mine.push(l);
+        } else if (l == "ok" && !mine.is_empty()) || err_line(l) {
+            mine.push(l);
+            return diag::parse_reply(&mine.join("\n")).ok();
+        }
+    }
+    None
+}
+
+fn err_line(l: &str) -> bool {
+    l.strip_prefix("err reason=")
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
 impl SendReply {
@@ -185,6 +221,9 @@ fn record_of(line: &str, schema: &'static [(&'static str, &'static [&'static str
 /// The reply to `word` out of `lines` by the strict grammar: the head record first and once, the command's other
 /// records, then `ok`; or `err reason=<x>` (a `\w+` reason) with no record before it. Other lines are ignored.
 pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
+    if is_c6(word) {
+        return pick_c6_reply(lines);
+    }
     let schema = reply_schema(word);
     let head = schema.first().map(|(t, _)| *t)?;
     let mut mine: Vec<&str> = Vec::new();
@@ -244,6 +283,7 @@ pub fn send_problems(replies: &[SendReply]) -> Vec<String> {
         .map(|r| match (&r.status[..], &r.reply) {
             ("ok", None) | ("err", None) => format!("send {}: the reply does not parse", r.word),
             (_, Some(Reply { err: Some(e), .. })) => format!("send {}: err {e}", r.word),
+            ("no_reply", _) if is_c6(&r.word) => format!("send {}: c6 reply missing", r.word),
             (s, _) => format!("send {}: {s}", r.word),
         })
         .collect();
@@ -476,5 +516,63 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
         b.capture_output = b"CHECK x PASS\n".to_vec();
         assert!(!load_ram(&mut b, P, &img, &opts()).unwrap().0.pass());
         assert!(load_ram(&mut b, P, &img, &LoadRamOpts { follow: true, ..opts() }).unwrap().0.pass());
+    }
+
+    // ---- #732: the #720 C6 dev commands ----
+
+    /// What the helper prints for a c6 session: the kernel's progress and log lines, then the accepted reply.
+    const C6_SESSION: &str = "kernel ready\n--- send c6 info\nc6prog op=info phase=enter\nc6log ESP-ROM:esp32c6\n\
+c6info chip=13 flags=0x0 crypt=0 secure_boot=0 flash_crypt=0 secure_download=0 api=0 magic=0x2ce0806f dark_ms=4123\n\
+c6read head=e9030220 rom_md5_4k=aa p4_md5_4k=aa match=1\nok\n\
+--- got c6info chip=13 flags=0x0 crypt=0 secure_boot=0 flash_crypt=0 secure_download=0 api=0 magic=0x2ce0806f dark_ms=4123\n\
+--- got c6read head=e9030220 rom_md5_4k=aa p4_md5_4k=aa match=1\n--- got ok\n--- reply c6 info ok\n\
+--- send c6 write c6img\nc6prog op=write phase=check\nc6fail op=write phase=write dark_ms=90000 held=rom\nerr reason=md5\n\
+--- got c6fail op=write phase=write dark_ms=90000 held=rom\n--- got err reason=md5\n--- reply c6 write c6img err\n";
+
+    #[test]
+    fn c6_replies_parse_and_a_c6_err_fails_the_run() {
+        let words = words(&["c6 info", "c6 write c6img"]);
+        let r = send_replies(C6_SESSION, &words);
+        assert!(r[0].ok(), "{:?}", r[0]);
+        let info = r[0].reply.as_ref().unwrap();
+        assert_eq!(info.records.iter().map(|x| x.tag.as_str()).collect::<Vec<_>>(), ["c6info", "c6read"]);
+        assert_eq!(info.records[0].get("secure_boot"), Some("0"));
+        let write = r[1].reply.as_ref().unwrap();
+        assert_eq!((write.records[0].tag.as_str(), write.err.as_deref()), ("c6fail", Some("md5")));
+        assert_eq!(send_problems(&r), ["send c6 write c6img: err md5"]);
+    }
+
+    #[test]
+    fn c6_progress_and_log_lines_are_never_part_of_a_reply() {
+        let lines = [
+            "c6prog op=write phase=write done=1 total=4",
+            "c6retry op=write try=2 reason=md5 phase=write",
+            "c6log I (31) boot: ESP-IDF",
+            "ok",
+        ];
+        assert_eq!(pick_reply("c6 write c6img", &lines), None, "an ok with no C6 record before it ends nothing");
+        let lines = ["c6log c6write parts=4", "c6write parts=4 baud=921600 label=abc dark_ms=50000", "ok"];
+        let r = pick_reply("c6 write c6img", &lines).unwrap();
+        assert_eq!((r.records.len(), r.err.is_none()), (1, true));
+        assert!(pick_reply("c6 status", &["err reason=busy"]).is_some_and(|r| r.err.as_deref() == Some("busy")));
+    }
+
+    #[test]
+    fn c6_words_are_never_resent_and_a_missing_reply_is_named() {
+        for w in ["c6 status", "c6 info", "c6 write c6img", "c6 sdio"] {
+            assert!(!retry_ok(w), "{w}");
+        }
+        assert!(retry_ok("ver") && retry_ok("mem"), "#660 words keep their one retry");
+        let log = "--- send c6 write c6img\n--- c6 reply missing c6 write c6img\n--- reply c6 write c6img no_reply\n";
+        let r = send_replies(log, &words(&["c6 write c6img", "c6 status"]));
+        assert_eq!(send_problems(&r), ["send c6 write c6img: c6 reply missing", "send c6 status: not_sent"]);
+    }
+
+    #[test]
+    fn the_660_replies_are_judged_as_before() {
+        // a c6-shaped record is not a reply to a #660 word, and a #660 record is not a reply to a c6 word
+        assert_eq!(pick_reply("ver", &["c6status busy=0", "ok"]), None);
+        assert_eq!(pick_reply("c6 status", &["ver kernel=a stage=b build=c", "ok"]), None);
+        assert!(pick_reply("ver", &["ver kernel=a stage=b build=c", "ok"]).is_some());
     }
 }

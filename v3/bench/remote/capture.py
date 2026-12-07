@@ -16,6 +16,15 @@ Each exchange is framed in the output as '--- send <word>' [... '--- resend <wor
 as '--- got <line>' lines and '--- reply <word> ok|err|no_reply'; the run ends
 (exit 0) after the last reply.
 
+c6 words (#732, the #720 C6 dev commands of kernel-c6-dev: 'c6 status', 'c6 info', 'c6 write c6img', 'c6 sdio'): a
+reply is any of the records C6_END (c6status c6info c6read c6write c6fail c6sdio, each 'tag key=value ...'), then
+'ok', or 'err reason=...' (also after a record: c6fail, c6sdio); c6prog, c6retry and c6log lines are progress, never
+part of the reply. A c6 word is written exactly once (a resent 'c6 write c6img' would write the C6 twice) and waits
+for its own deadline (c6_wait: a write's from the bundle's bytes at the ROM's slowest rate, every try); without a reply
+by then it is no_reply, marked '--- c6 reply missing <word>', and nothing after it is written. While a 'c6 write' waits
+for its reply the run outlives secs and an EN-less caller (stdin EOF) until that deadline: the hard reset at the end
+of a load-ram run never lands in the middle of a C6 write.
+
 Both connect through esptool's ROM download mode first (detect_chip, default-reset) and refuse anything that is not an
 ESP32-P4. load-ram then loads the image into SRAM and runs it (nothing is written to flash) and hard-resets at the
 end into the flashed slot. reset hard-resets (EN through RTS: a system reset, not a power cycle) into the flashed image
@@ -89,8 +98,40 @@ SCHEMA = {
     "kill": {"kill": ["pid", "state"]},
 }
 KV = re.compile(r"(\w+)=(\S*)")
-# commands that change state (review-674 L4): a silent one may still have run, so it is never written twice
-NO_RETRY = {"run", "kill"}
+# commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
+# dev commands (#732) are never written twice either
+NO_RETRY = {"run", "kill", "c6"}
+
+# The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.
+C6_END = {"c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio"}
+C6_PROGRESS = {"c6prog", "c6retry", "c6log"}
+# 'c6 write c6img' at its slowest (the same sum as lichen-bench's remote::c6_write_secs; a test pins both): every one
+# of WRITE_TRIES tries writes the whole c6img partition at the ROM's 115200 (1 KB FLASH_DATA blocks, about 1100 bytes
+# on the wire each), with the ROM's FLASH_BEGIN (40 s/MB) and MD5 (8 s/MB) allowances, plus 15 s for the bundle check, the
+# ROM entry and the C6's boot log.
+C6_BUNDLE_MAX = 0x200000
+C6_ROM_BAUD = 115200
+C6_WRITE_TRIES = 3
+
+
+def c6_write_secs():
+    mb = C6_BUNDLE_MAX // (1 << 20)
+    wire = -(-(C6_BUNDLE_MAX * 1100 // 1024 * 10) // C6_ROM_BAUD)
+    return C6_WRITE_TRIES * (wire + 40 * mb + 8 * mb + 15)
+
+
+# The other c6 words: the ROM entry, its probe reads at 115200 and the 3 s boot log (info); the 700 ms wait and the
+# card init's bound of about 2.2 s (sdio).
+C6_SECS = {"c6 write c6img": c6_write_secs(), "c6 info": 30, "c6 sdio": 15}
+
+
+def is_c6(word):
+    return word.split(" ", 1)[0] == "c6"
+
+
+def c6_wait(word, reply_secs):
+    """How long a word waits for its reply: reply_secs, or a c6 word's own deadline when that is longer."""
+    return max(reply_secs, C6_SECS.get(word, 0)) if is_c6(word) else reply_secs
 
 
 def retry_ok(word):
@@ -115,10 +156,13 @@ class Reply:
     def __init__(self, word):
         self.schema = SCHEMA.get(word.split(" ", 1)[0], {})
         self.head = next(iter(self.schema), None)
+        self.c6 = is_c6(word)
         self.lines = []
 
     def feed(self, line):
         """The terminator status ('ok' or 'err') when `line` ends the reply, else None."""
+        if self.c6:
+            return self.feed_c6(line)
         if is_record(line, self.schema):
             is_head = line.split(" ", 1)[0] == self.head
             if is_head != bool(self.lines):  # the head first, and only once
@@ -127,6 +171,20 @@ class Reply:
             self.lines.append(line)
             return "ok"
         elif not self.lines and ERR.fullmatch(line):
+            self.lines.append(line)
+            return "err"
+        return None
+
+    def feed_c6(self, line):
+        """A c6 reply (#732): C6_END records in any order, then 'ok' (after at least one) or 'err reason=<x>' (also
+        after records: c6fail, c6sdio). Progress (C6_PROGRESS) and any other line is not part of it."""
+        words = line.split(" ")
+        if words[0] in C6_END and len(words) > 1 and all(KV.fullmatch(w) for w in words[1:]):
+            self.lines.append(line)
+        elif line == "ok" and self.lines:
+            self.lines.append(line)
+            return "ok"
+        elif ERR.fullmatch(line):
             self.lines.append(line)
             return "err"
         return None
@@ -158,7 +216,11 @@ class Sender:
             raise ValueError("not a send word")
         self.note(f"{how} {word}")
         self.ser.write(word.encode("ascii") + b"\r\n")
-        self.deadline, self.reply, self.line = self.clock() + self.reply_secs, Reply(word), b""
+        self.deadline, self.reply, self.line = self.clock() + c6_wait(word, self.reply_secs), Reply(word), b""
+
+    def hold(self):
+        """While a 'c6 write' waits for its reply: its deadline (the run must not end or reset before it), else None."""
+        return self.deadline if self.cur is not None and self.cur.startswith("c6 write") else None
 
     def send_next(self):
         self.cur, self.tries = self.words.pop(0), 1
@@ -206,6 +268,8 @@ class Sender:
                 self.tries = 2
                 self.write(self.cur, "resend")
             else:
+                if is_c6(self.cur):
+                    self.note(f"c6 reply missing {self.cur}")
                 self.finish("no_reply")
 
 
@@ -304,9 +368,21 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
     buf = bytearray()
     start = time.monotonic()
     end = start + secs
-    while time.monotonic() < end:
-        if caller is not None and caller.gone():
-            print("\ncapture: lichen-bench went away (stdin closed), ending the run", file=sys.stderr)
+    gone = False
+
+    def writing():
+        # a 'c6 write' waiting for its reply (#732): no end, no reset before its own deadline
+        hold = sender.hold() if sender is not None else None
+        return hold is not None and time.monotonic() < hold
+
+    while time.monotonic() < end or writing():
+        if not gone and caller is not None and caller.gone():
+            if not writing():
+                print("\ncapture: lichen-bench went away (stdin closed), ending the run", file=sys.stderr)
+                return 6
+            gone = True
+            print("\ncapture: lichen-bench went away during a c6 write: waiting for it first", file=sys.stderr)
+        if gone and not writing():
             return 6
         chunk = ser.read(max(1, ser.in_waiting))
         if chunk:

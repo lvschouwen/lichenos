@@ -307,6 +307,96 @@ class SendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             capture.Sender(PortRecorder({}), ["ver;reboot"], 2, lambda b: None).send_next()
 
+    # ---- #732: the #720 C6 dev commands ----
+
+    def test_c6_replies_parse_with_progress_and_log_lines_left_out(self):
+        port, out = self.run_sends(["c6 info", "c6 status"], {
+            "c6 info": b"c6prog op=info phase=enter\nc6log ESP-ROM:esp32c6-20220919\nc6log rst:0x1 (POWERON)\n"
+                       b"c6info chip=13 flags=0x0 crypt=0 secure_boot=0 flash_crypt=0 secure_download=0 api=0 "
+                       b"magic=0x2ce0806f dark_ms=4123\nc6read head=e9030220 rom_md5_4k=aa p4_md5_4k=aa match=1\nok\n",
+            "c6 status": b"c6status busy=0 job=- phase=- c6=running dark_ms=4123 log_dropped=0\nok\n"})
+        self.assertEqual(port.written, b"c6 info\r\nc6 status\r\n")
+        got = [l[len("--- got "):] for l in out.split("\n") if l.startswith("--- got ")]
+        self.assertEqual([g.split(" ")[0] for g in got], ["c6info", "c6read", "ok", "c6status", "ok"])
+        self.assertIn("--- reply c6 info ok", out)
+        self.assertIn("--- reply c6 status ok", out)
+
+    def test_c6_failures_end_with_their_err_after_a_record(self):
+        port, out = self.run_sends(["c6 write c6img", "c6 sdio"], {
+            "c6 write c6img": b"c6prog op=write phase=enter\nc6retry op=write try=2 reason=md5 phase=write\n"
+                              b"c6fail op=write phase=write dark_ms=90000 held=rom\nerr reason=md5\n",
+            "c6 sdio": b"c6sdio init=CmdTimeout manfid=- card=- width=- hs=0 hz=0 rca=0 cccr=0 pll_cal_end=0\n"
+                       b"err reason=sdio\n"})
+        self.assertIn("--- got c6fail op=write phase=write dark_ms=90000 held=rom\n\n--- got err reason=md5\n\n"
+                      "--- reply c6 write c6img err", out)
+        self.assertIn("--- reply c6 sdio err", out)
+        self.assertNotIn("--- got c6retry", out, "a retry line is progress, not the reply")
+
+    def test_a_silent_c6_word_is_written_exactly_once(self):
+        for word in ("c6 status", "c6 info", "c6 write c6img", "c6 sdio"):
+            port, out = self.run_until_done([word, "ver"], {word: None, "ver": b"ver kernel=a stage=b build=c\nok\n"})
+            self.assertEqual(port.written, word.encode() + b"\r\n", f"{word}: never resent, nothing after it")
+            self.assertIn(f"--- c6 reply missing {word}", out)
+            self.assertIn(f"--- reply {word} no_reply", out)
+            self.assertNotIn("resend", out)
+
+    def test_a_c6_write_waits_for_its_own_deadline(self):
+        self.assertEqual(capture.c6_write_secs(), 921)
+        clock = Clock()
+        port = PortRecorder({"c6 write c6img": None})
+        s = capture.Sender(port, ["c6 write c6img"], 2, lambda b: None, clock)
+        s.step(b"kernel ready\n")
+        self.assertEqual(s.hold(), 921)
+        while not s.done:
+            clock.t += 1.0
+            s.step(b"")
+        self.assertGreaterEqual(clock.t, 921, "no_reply only after the write's own deadline, not reply_secs")
+        self.assertIsNone(s.hold())
+        self.assertEqual(capture.c6_wait("c6 status", 2), 2)
+        self.assertEqual(capture.c6_wait("ver", 2), 2)
+        self.assertEqual(capture.c6_wait("c6 info", 2), 30)
+
+    def run_until_done(self, words, replies):
+        clock = Clock()
+        port = PortRecorder(replies)
+        out = bytearray()
+        s = capture.Sender(port, words, 2, out.extend, clock)
+        s.step(b"kernel ready\n")
+        while not s.done:
+            clock.t += 1.0
+            s.step(port.pending.pop(0) if port.pending else b"")
+        return port, out.decode()
+
+    def test_the_run_never_ends_or_resets_inside_a_c6_write(self):
+        """secs (5) and a caller that went away (stdin EOF) both wait for a c6 write's own deadline (#732)."""
+        clock = Clock()
+        orig = capture.time.monotonic
+        capture.time.monotonic = clock
+        out = io.BytesIO()
+        old = sys.stdout
+        sys.stdout = io.TextIOWrapper(out)
+
+        port = PortRecorder({"c6 write c6img": None})
+
+        class Gone:
+            """The caller goes away once the write is out."""
+
+            def gone(self):
+                return bool(port.written)
+
+        try:
+            sender = capture.Sender(port, ["c6 write c6img"], 2, lambda b: None, clock)
+            chunks = [b"lichen-v3 x platform p\n", b"kernel ready\n"]
+            rc = capture.read_until(FakeSerial(chunks, clock), 5, 2, True, 0, None, capture.Times(clock), Gone(), sender)
+        finally:
+            sys.stdout.flush()
+            sys.stdout = old
+            capture.time.monotonic = orig
+        # the run ends (no_reply at the deadline ends the sends) only once the write's own deadline has passed
+        self.assertIn(rc, (0, 6))
+        self.assertGreaterEqual(clock.t, 921)
+        self.assertEqual(port.written, b"c6 write c6img\r\n")
+
     def test_send_arguments_are_validated(self):
         fixed = ["reset", P, "30", "10", "460800", "115200", "1", "0"]
         self.assertEqual(capture.split_send(fixed), (fixed, (0, [])))

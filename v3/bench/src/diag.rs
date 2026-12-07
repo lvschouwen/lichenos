@@ -82,7 +82,11 @@ impl Reply {
 /// One record line, or None for any other console output (an app's or the kernel's own log line in between).
 fn record(line: &str) -> Option<Record> {
     let mut w = line.split(' ');
-    let tag = w.next().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_lowercase()))?;
+    // a lowercase letter, then lowercase letters or digits (the #720 C6 records: c6info, c6write, ..., #732)
+    let tag = w.next().filter(|t| {
+        t.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })?;
     let fields = w
         .map(|kv| kv.split_once('=').filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| (k.into(), v.into())))
         .collect::<Option<Vec<_>>>()?;
