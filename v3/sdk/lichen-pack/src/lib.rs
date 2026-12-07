@@ -190,7 +190,8 @@ mod tests {
     fn packs_a_consistent_build_and_reports_the_sd_cut() {
         let elf = elf(SECTION, &blob(ABI_VERSION));
         let p = pack(&elf, &bin(ABI_VERSION, 0x8040_0000, 100)).unwrap();
-        assert!(p.summary.contains("t 1: abi 1, image 100 bytes at 0x80400000"), "{}", p.summary);
+        let want = format!("t 1: abi {ABI_VERSION}, image 100 bytes at 0x80400000");
+        assert!(p.summary.contains(&want), "{}", p.summary);
         // POWER is asked for but an SD app never gets it
         assert!(p.summary.contains(&format!("an SD app gets {:#x}", cap::SPAWN)), "{}", p.summary);
     }
