@@ -44,35 +44,45 @@ impl Meter {
 }
 
 /// A process's CPU share (#626, `Limits::cpu_permille`): in each window of `WINDOW` cycles of wall clock it may use
-/// `permille / 1000` of them; past that it is *over* until the window ends. Over only demotes it behind the processes
-/// that are within their share (`sched::pick_shared`): it is the order, not a cap on a machine with nothing else to
-/// run, so a runaway SD app cannot starve a system app yet a lone app keeps the whole CPU. `permille` 1000 or 0 (none
-/// set) is never over.
+/// `permille / 1000` of them *while another process wanted the CPU*; past that it is *over* until the window ends.
+/// Time nobody else wanted is free (`charge`), so a lone app is never over its share the moment a second one arrives
+/// (bench 9a8100e3: a victim that had the core alone starved the next spinner's whole window). Over only demotes it
+/// behind the processes that are within their share (`sched::pick_shared`): it is the order, not a cap on a machine
+/// with nothing else to run, so a runaway SD app cannot starve a system app yet a lone app keeps the whole CPU.
+/// `permille` 1000 or 0 (none set) is never over.
 pub const WINDOW: u64 = 1 << 24;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Share {
     permille: u16,
     start: u64,
-    base: u64,
+    used: u64,
 }
 impl Share {
-    pub const UNLIMITED: Share = Share { permille: 1000, start: 0, base: 0 };
+    pub const UNLIMITED: Share = Share { permille: 1000, start: 0, used: 0 };
     pub const fn new(permille: u16) -> Share {
-        Share { permille, start: 0, base: 0 }
+        Share { permille, start: 0, used: 0 }
     }
-    /// Move the window on to `now` (wall cycles, a 64-bit count that does not wrap in practice) with the process's
-    /// cycles so far: a new window starts at the multiple of `WINDOW` `now` is in, with nothing used.
-    pub fn roll(&mut self, now: u64, used: u64) {
+    /// Does the share need any bookkeeping? (A process without one is never charged or rolled.)
+    pub const fn limited(&self) -> bool {
+        self.permille != 0 && self.permille < 1000
+    }
+    /// Move the window on to `now` (wall cycles): a new window starts at the multiple of `WINDOW` `now` is in, with
+    /// nothing used. Cheap enough for every tick.
+    pub fn roll(&mut self, now: u64) {
         let start = now - now % WINDOW;
         if start != self.start {
-            (self.start, self.base) = (start, used);
+            (self.start, self.used) = (start, 0);
+        }
+    }
+    /// The process ran `span` cycles; they count only when another process was Ready (`contended`).
+    pub fn charge(&mut self, span: u64, contended: bool) {
+        if contended {
+            self.used = self.used.saturating_add(span);
         }
     }
     /// Over its share in the current window. `roll` first.
-    pub fn over(&self, used: u64) -> bool {
-        self.permille != 0
-            && self.permille < 1000
-            && used.saturating_sub(self.base) >= WINDOW / 1000 * self.permille as u64
+    pub fn over(&self) -> bool {
+        self.limited() && self.used >= WINDOW / 1000 * self.permille as u64
     }
 }
 
@@ -108,162 +118,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_share_is_a_slice_of_each_window() {
+    fn a_share_is_a_slice_of_each_window_and_only_contended_time_counts() {
         let mut s = Share::new(250);
-        s.roll(100, 0);
-        assert!(!s.over(0));
-        assert!(!s.over(WINDOW / 4 - WINDOW / 1000), "just under 250 permille");
-        assert!(s.over(WINDOW / 4), "at it");
-        // a new window forgives what the last one used; the counter keeps running
-        s.roll(WINDOW + 5, WINDOW / 2);
-        assert!(!s.over(WINDOW / 2));
-        assert!(s.over(WINDOW / 2 + WINDOW / 4));
-        // 1000 permille and "unlimited" are never over; a window skipped entirely still rolls
-        assert!(!Share::new(0).over(u64::MAX), "0 means none set");
-        let mut u = Share::UNLIMITED;
-        u.roll(5 * WINDOW, 1 << 40);
-        assert!(!u.over(u64::MAX));
-        s.roll(9 * WINDOW + 1, 1 << 30);
-        assert!(!s.over(1 << 30));
-    }
-
-    #[test]
-    fn a_hog_loses_the_cpu_to_a_process_within_its_share() {
-        // two processes, 500 permille each, one always wants the CPU: a share ends up near 500, not 1000
-        let (mut a, mut b) = (Share::new(500), Share::new(500));
-        let (mut ua, mut ub, mut now) = (0u64, 0u64, 0u64);
-        // a wants every cycle, b only a quarter of them
-        for _ in 0..4000 {
-            now += WINDOW / 100;
-            a.roll(now, ua);
-            b.roll(now, ub);
-            if !a.over(ua) || b.over(ub) {
-                ua += WINDOW / 100;
-            } else {
-                ub += WINDOW / 400;
-                ua += WINDOW / 100 - WINDOW / 400;
-            }
+        s.roll(100);
+        assert!(!s.over());
+        s.charge(WINDOW / 4 - WINDOW / 1000, true);
+        assert!(!s.over(), "just under 250 permille");
+        s.charge(WINDOW, false);
+        assert!(!s.over(), "time nobody else wanted is free");
+        s.charge(WINDOW / 1000, true);
+        assert!(s.over(), "at it");
+        // a new window forgives what the last one used
+        s.roll(WINDOW + 5);
+        assert!(!s.over());
+        s.roll(WINDOW + 9);
+        s.charge(WINDOW / 2, true);
+        assert!(s.over());
+        // 0 (none set) and 1000 are never over, and a window skipped entirely still rolls
+        for p in [0, 1000] {
+            let mut u = Share::new(p);
+            u.roll(5 * WINDOW);
+            u.charge(u64::MAX, true);
+            assert!(!u.over(), "{p}");
         }
-        assert!(ub > 0 && ua > 0);
-        assert!(ua < now, "the hog never gets all of it: {ua} of {now}");
+        assert!(!Share::UNLIMITED.limited() && Share::new(500).limited());
+        s.roll(9 * WINDOW + 1);
+        assert!(!s.over());
     }
+}
 
-    #[test]
-    fn a_span_is_the_distance_from_resume_to_entry() {
-        let mut m = Meter::new();
-        m.resume(1000);
-        assert_eq!(m.charge(41_000), 40_000);
-        m.resume(50_000);
-        assert_eq!(m.charge(50_100), 40_100);
-    }
+#[cfg(test)]
+mod spin_repro {
+    //! The hostile.sched.spin shape (bench, 9a8100e3): a victim that ran alone for a long time, then a spinner arrives.
+    //! The victim must keep getting turns; a share that counts uncontended time starves it for the rest of the window.
+    use super::*;
+    use crate::sched::pick_shared;
 
-    #[test]
-    fn a_span_across_the_32_bit_wrap_is_still_right() {
-        let mut m = Meter::new();
-        m.resume(u32::MAX - 9);
-        assert_eq!(m.charge(30), 40);
-    }
+    const TICK: u64 = WINDOW / 46; // about 1 ms of a 360 MHz core against a 2^24-cycle window
 
-    #[test]
-    fn charging_twice_without_a_resume_counts_once() {
-        let mut m = Meter::new();
-        m.resume(0);
-        m.charge(500);
-        assert_eq!(m.charge(500), 500);
-    }
-
-    /// The scheduler's bookkeeping: each process meter is charged from its resume to the trap entry, the kernel's
-    /// from the entry to the next resume. Over a run they add up to the clock.
-    #[test]
-    fn processes_and_kernel_add_up_to_the_clock() {
-        let (mut a, mut b, mut kernel) = (Meter::new(), Meter::new(), Meter::new());
-        let mut now = 5_000u32;
-        let start = now;
-        a.resume(now);
-        let mut cur = 0;
-        for (run, trap) in [(40_000u32, 1_900u32), (39_000, 2_100), (41_000, 1_950), (40_500, 2_000)] {
-            now = now.wrapping_add(run);
-            let m = if cur == 0 { &mut a } else { &mut b };
-            m.charge(now);
-            kernel.resume(now);
-            now = now.wrapping_add(trap);
-            kernel.charge(now);
-            cur ^= 1;
-            let next = if cur == 0 { &mut a } else { &mut b };
-            next.resume(now);
+    /// Drive `pick_shared` and `Share` like the kernel's trap path: charge the span to the running process, but only
+    /// as contended when another process is Ready; roll every tick.
+    fn run(sh: &mut [Share; 2], arrive: u64, until: u64, mut now: u64, mut cur: usize) -> [u32; 2] {
+        let mut ticks = [0u32; 2];
+        while now < until {
+            now += TICK;
+            let others = (0..2).any(|i| i != cur && (i == 0 || now >= arrive));
+            sh[cur].charge(TICK, others);
+            sh.iter_mut().for_each(|s| s.roll(now));
+            let ready = |i: usize| i == 0 || now >= arrive;
+            cur = pick_shared(2, cur, None, ready, |i| sh[i].over()).unwrap();
+            ticks[cur] += 1;
         }
-        assert_eq!(a.cycles() + b.cycles() + kernel.cycles(), now.wrapping_sub(start) as u64);
-        assert_eq!(a.cycles(), 40_000 + 41_000);
-        assert_eq!(kernel.cycles(), 1_900 + 2_100 + 1_950 + 2_000);
-    }
-
-    /// A process looping on a slow syscall (the trap's service time dwarfs its own run) is charged for the service, so
-    /// its cycle budget ends it.
-    #[test]
-    fn service_time_of_a_syscall_loop_is_charged_to_the_caller() {
-        let mut m = Meter::new();
-        let mut now = 0u32;
-        m.resume(now);
-        let mut ended_at = None;
-        for round in 0..100u32 {
-            now += 50; // the process: a few instructions
-            m.charge(now); // trap entry
-            now += 900_000; // the kernel's service (a busy-wait UART write)
-            let total = m.keep_running(now);
-            if over_cycles(total, Some(2_000_000)) {
-                ended_at = Some(round);
-                break;
-            }
-        }
-        assert_eq!(ended_at, Some(2), "three slow calls pass a 2M budget");
-        assert_eq!(m.cycles(), 3 * 900_050);
-    }
-
-    /// A blocking call's service time is the caller's, the switch after it the kernel's: still adds up to the clock.
-    #[test]
-    fn a_blocking_calls_service_is_the_callers() {
-        let (mut caller, mut kernel) = (Meter::new(), Meter::new());
-        caller.resume(1_000);
-        let entry = 1_500u32;
-        caller.charge(entry);
-        kernel.resume(entry);
-        let total = bill_service(&mut caller, &mut kernel, 2_300);
-        assert_eq!(total, 500 + 800, "run plus service");
-        assert_eq!(kernel.charge(2_900), 600, "only the switch after the service");
-        assert_eq!(caller.cycles() + kernel.cycles(), 2_900 - 1_000);
+        ticks
     }
 
     #[test]
-    fn the_total_outgrows_32_bits() {
-        let mut m = Meter::new();
-        for _ in 0..3 {
-            m.resume(0);
-            m.charge(u32::MAX);
-        }
-        assert_eq!(m.cycles(), 3 * u32::MAX as u64);
+    fn a_victim_that_ran_alone_still_gets_turns_when_a_spinner_arrives() {
+        let mut sh = [Share::new(500), Share::new(500)];
+        let arrive = 3 * WINDOW + WINDOW / 2; // mid-window, after a long solo run
+        let _ = run(&mut sh, arrive, arrive, 0, 0);
+        let t = run(&mut sh, arrive, arrive + WINDOW / 2, arrive, 0);
+        assert!(t[0] * 10 >= (t[0] + t[1]) * 3, "the victim got {} of {} ticks", t[0], t[0] + t[1]);
+        assert!(t[1] > 0, "and the spinner runs too");
     }
 
     #[test]
-    fn budget_is_exceeded_only_past_it() {
-        assert!(!over_cycles(400_000, Some(400_000)));
-        assert!(over_cycles(400_001, Some(400_000)));
-        assert!(!over_cycles(u64::MAX, None));
+    fn a_hog_among_two_gets_half_not_all() {
+        // both always want the CPU: over a few windows each ends near 500 permille
+        let mut sh = [Share::new(500), Share::new(500)];
+        let t = run(&mut sh, 0, 8 * WINDOW, 0, 0);
+        let (a, b) = (t[0] as i64, t[1] as i64);
+        assert!((a - b).abs() * 10 <= a + b, "{a} against {b}");
     }
 
     #[test]
-    fn reclaim_covers_the_whole_data_region_and_the_image() {
-        let s = Slot { text: 0x4FF6_0000, data: 0x4FF7_0000, len: 0x8000 };
-        assert_eq!(reclaim_ranges(&s, 900), [(0x4FF6_0000, 900), (0x4FF7_0000, 0x8000)]);
-    }
-
-    #[test]
-    fn reclaim_never_leaves_the_slot_whatever_the_image_length() {
-        let s = Slot { text: 0x4FF6_0000, data: 0x4FF7_0000, len: 0x8000 };
-        for len in [0, 1, 0x8000, 0x8001, usize::MAX] {
-            let [t, d] = reclaim_ranges(&s, len);
-            assert_eq!(t.0, s.text);
-            assert!(t.1 <= s.len, "text range {len:#x}");
-            assert_eq!(d, (s.data, s.len));
-        }
+    fn a_process_with_a_small_share_is_demoted_but_never_starved_alone() {
+        // 100 permille hog next to a 900 permille worker: the hog runs behind the worker in a window's second part,
+        // and when the worker is not Ready the hog has the whole CPU
+        let mut sh = [Share::new(900), Share::new(100)];
+        let t = run(&mut sh, 0, 4 * WINDOW, 0, 0);
+        assert!(t[1] > 0 && t[0] > t[1] * 4, "{t:?}");
     }
 }

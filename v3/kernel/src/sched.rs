@@ -566,7 +566,13 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     }
     // Charge the span that just ended (resume stamp to this trap's entry stamp) to the process that ran it.
     let entry = k.procs[cur].ctx.entry_cycle as u32;
+    let before = k.procs[cur].meter.cycles();
     let spent = k.procs[cur].meter.charge(entry);
+    if k.procs[cur].share.limited() {
+        // only time another process wanted counts against the share (`account::Share`, #626)
+        let contended = (0..MAX_PROCS).any(|i| i != cur && Some(i) != k.idle && k.procs[i].state == State::Ready);
+        k.procs[cur].share.charge(spent - before, contended);
+    }
     k.kernel_time.resume(entry);
     // CLIC layout on the P4 (code = bits 11:0); a plain mcause decodes the same for every standard code.
     let cause = lichen_kcore::trap::decode(mcause as u32);
@@ -579,6 +585,9 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
         if platform::is_timer_irq(code) {
             platform::timer_rearm();
             k.ticks += 1;
+            // shares roll per tick (a window is far longer): one clock read, then each limited share
+            let now = csr::mcycle64();
+            k.procs.iter_mut().filter(|p| p.share.limited()).for_each(|p| p.share.roll(now));
             crate::objects::expire(k);
             let p = &mut k.procs[cur];
             p.ticks += 1;
@@ -695,12 +704,8 @@ fn load_view(k: &mut Kernel, i: usize) {
 pub fn schedule(k: &mut Kernel) -> *mut Context {
     let i = loop {
         let idle = k.idle.filter(|&i| k.procs[i].state == State::Ready);
-        let now = csr::mcycle64();
-        for p in k.procs.iter_mut() {
-            p.share.roll(now, p.meter.cycles());
-        }
         let ready = |i: usize| k.procs[i].state == State::Ready;
-        let over = |i: usize| Some(i) != k.idle && k.procs[i].share.over(k.procs[i].meter.cycles());
+        let over = |i: usize| Some(i) != k.idle && k.procs[i].share.over();
         if let Some(i) = pick_shared(MAX_PROCS, k.current, idle, ready, over) {
             break i;
         }

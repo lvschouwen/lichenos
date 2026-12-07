@@ -396,3 +396,16 @@ proptest! {
         prop_assert_eq!(w.mem.pool.free_bytes(), POOL_PAGES * PAGE);
     }
 }
+
+#[test]
+fn a_process_without_windows_ends_without_a_view_rebuild() {
+    // fault_containment bench (9a8100e3): every process end rebuilt the view through the PMP planner, +10 us
+    let mut w = W::new();
+    w.o.release_proc(3, &mut w.h);
+    assert_eq!(w.o.shm.take_dirty(), 0);
+    let v = w.create(2, 4096, 1 << 20);
+    w.map(2, v, prot::READ);
+    let _ = w.o.shm.take_dirty();
+    w.o.release_proc(2, &mut w.h);
+    assert_eq!(w.o.shm.take_dirty(), 1 << 2, "one with a window still does");
+}
