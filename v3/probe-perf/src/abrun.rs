@@ -208,6 +208,7 @@ struct Ctx {
 
 fn arm_run(c: &mut Ctx, b: bool) -> Option<[u32; KERNS.len()]> {
     let o = &PSRAM_OFFSETS;
+    // (rev-648p L2) the temperature is not sampled per arm-run: the integrity passes that follow log it every few seconds
     let mut v = [0u32; KERNS.len()];
     v[0] = seq_read()?;
     v[1] = seq_write()?;
@@ -229,8 +230,7 @@ fn switch(b: bool, plan: &Plan) -> bool {
     if b {
         autoload::apply(plan)
     } else {
-        autoload::off_raw();
-        autoload::all_off()
+        autoload::off_raw() && autoload::all_off()
     }
 }
 

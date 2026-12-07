@@ -78,11 +78,15 @@ pub fn dump() -> bool {
 
 /// Every engine and preload off and idle, as the registers say.
 pub fn all_off() -> bool {
-    UNITS.iter().all(|u| engine_off(rd(u.ctrl))) && PRELOADS.iter().all(|p| preload_idle(rd(p.ctrl)))
+    // DONE too: an engine with ENA clear that still reports busy is not off (rev-648p M2)
+    UNITS.iter().all(|u| {
+        let c = rd(u.ctrl);
+        engine_off(c) && c & CTRL_DONE != 0
+    }) && PRELOADS.iter().all(|p| preload_idle(rd(p.ctrl)))
 }
 
 /// Turn everything off: plain writes, bounded, nothing printed. Safe on any path and any number of times.
-pub fn off_raw() {
+pub fn off_raw() -> bool {
     RETAINED.store(false, Relaxed);
     for u in UNITS {
         wr(u.ctrl, 0);
@@ -92,9 +96,8 @@ pub fn off_raw() {
             wr(p.ctrl, 0);
         }
     }
-    for u in UNITS {
-        wait_done(u.ctrl);
-    }
+    // a timeout is not printed here (this runs on trap paths); `all_off` then reads not-off and the callers fail on it
+    UNITS.iter().all(|u| wait_done(u.ctrl))
 }
 
 /// The raw off for the common exit: not while the retention suite holds its armed state on purpose (a trap or panic calls `off_raw`
@@ -132,7 +135,9 @@ pub fn finish() {
 /// Write the sections of `plan` and enable the engines, then read the control words back. False (everything off again) when a
 /// read-back differs.
 pub fn apply(plan: &Plan) -> bool {
-    off_raw();
+    if !off_raw() {
+        return false;
+    }
     let mut ok = true;
     let mut arm = |u: Unit, w: Option<Words>| {
         let Some(w) = w else { return };

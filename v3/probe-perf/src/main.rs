@@ -132,8 +132,15 @@ fn finish() -> ! {
     let _ = write_end(&mut con::Con, con::end_reason());
     uart::drain();
     if autoload::retained() && SUITE == "retain" {
-        // the retention probe's forced reset: the ROM software system reset the kernel itself uses (the LP domain survives it)
-        lichen_platform_esp32p4::rwdt::system_reset();
+        if con::failed() {
+            // a failed run (85 C stop, rail restore mismatch) must not boot the flash image with a prefetch armed
+            autoload::off_raw();
+        } else {
+            // the retention probe's forced reset: the ROM software system reset the kernel itself uses (the LP domain survives it).
+            // What clears an armed prefetch afterwards is NOT this reset (whether it does is the question) but the lichen-bench EN hard
+            // reset, a full chip reset, that load-ram ends with and that the next run starts with.
+            lichen_platform_esp32p4::rwdt::system_reset();
+        }
     }
     loop {
         core::hint::spin_loop();
