@@ -965,25 +965,28 @@ fn a_service_handle_the_caller_cannot_take_is_rejected() {
 #[derive(Default)]
 struct Holder {
     rejected: std::vec::Vec<Moved>,
-    replies: std::vec::Vec<usize>,
+    /// (service, place) of each reply the next poll emits, each with `OWN`.
+    replies: std::vec::Vec<(u16, usize)>,
+    /// What `cancel` hands back as the caller's own handle.
+    cancel_gives: Moved,
 }
 impl Services for Holder {
     fn exists(&self, s: u16) -> bool {
-        s == id::ECHO
+        s == id::ECHO || s == id::FS
     }
     fn call(&mut self, _: u16, _: &ConnInfo, _: &mut [u8; MSG_MAX], _: usize, _: Moved, _: bool) -> SvcOut {
         SvcOut::Hold
     }
     fn cancel(&mut self, _: u16, _: usize) -> Moved {
-        Moved::NONE
+        self.cancel_gives
     }
     fn closed(&mut self, _: u16, _: &ConnInfo) {}
     fn rejected(&mut self, _: u16, give: Moved) {
         self.rejected.push(give);
     }
     fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
-        for p in self.replies.drain(..) {
-            each(id::ECHO, SvcEvent::Reply { p, len: 0, give: OWN });
+        for (s, p) in self.replies.drain(..) {
+            each(s, SvcEvent::Reply { p, len: 0, give: OWN });
         }
     }
 }
@@ -1003,13 +1006,61 @@ fn a_reply_to_a_cancelled_call_returns_the_service_handle() {
     r.request(1, who, Req::Send { id: conn, len: 1, moved: Moved::NONE, call }, &mut svc, &mut w);
     let tag = r.waits[1].tag;
     r.cancel(1, tag, err::ETIMEDOUT, &mut svc, &mut w);
-    svc.replies.push(1);
+    svc.replies.push((id::ECHO, 1));
     r.poll(&mut svc, &mut w);
     assert_eq!(svc.rejected, [OWN], "the cancelled call's reply handle went back to the service");
     // a reply to a place that never held a call is the same
-    svc.replies.push(P - 1);
+    svc.replies.push((id::ECHO, P - 1));
     r.poll(&mut svc, &mut w);
     assert_eq!(svc.rejected, [OWN; 2]);
+}
+
+/// #753 L2: only the service that holds a call may answer it. Another service's answer to place `p` is refused
+/// (its handle goes back to it) and the call stays held. #753 L1: after a cancel, a late reply naming the handle
+/// that cancel returned to the caller is not routed back to the service as its own.
+#[test]
+fn only_the_holding_service_answers_a_call() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = Holder::default();
+    let mut w = Wire::new();
+    let who = Caller { pid: 0x101, services: 1 << id::ECHO | 1 << id::FS, ..Caller::default() };
+    let connect = |service, r: &mut Router<P>, svc: &mut Holder, w: &mut Wire| {
+        r.request(1, who, Req::Connect { service, badge: 1 }, svc, w);
+        let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
+        a.a0 as u32
+    };
+    let echo = connect(id::ECHO, &mut r, &mut svc, &mut w);
+    let _fs = connect(id::FS, &mut r, &mut svc, &mut w);
+    let call = Some(Rx { cap: 64, take: true, poll: false });
+    r.request(1, who, Req::Send { id: echo, len: 1, moved: Moved::NONE, call }, &mut svc, &mut w);
+    svc.replies.push((id::FS, 1));
+    r.poll(&mut svc, &mut w);
+    assert_eq!(svc.rejected, [OWN], "the other service's handle went back to it");
+    assert!(r.parked(1) && w.back.is_empty(), "the call is still held, unanswered");
+    svc.replies.push((id::ECHO, 1));
+    r.poll(&mut svc, &mut w);
+    assert!(!r.parked(1), "the holder's answer lands");
+    // L1: the caller's own handle came back with the cancel; the late reply that names it is dropped quietly
+    svc.rejected.clear();
+    svc.cancel_gives = OWN; // the late reply names the same handle (a service that echoes it)
+    r.request(1, who, Req::Send { id: echo, len: 1, moved: OWN, call }, &mut svc, &mut w);
+    let tag = r.waits[1].tag;
+    r.cancel(1, tag, err::ETIMEDOUT, &mut svc, &mut w);
+    svc.replies.push((id::ECHO, 1));
+    r.poll(&mut svc, &mut w);
+    assert!(svc.rejected.is_empty(), "the caller's own handle is not the service's");
+}
+
+/// #753 L3: more refused handles than places is a router bug; debug builds stop on it.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "more rejected service handles")]
+fn too_many_rejected_handles_stop_a_debug_build() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = Holder::default();
+    let mut w = Wire::new();
+    svc.replies = (0..=P).map(|_| (id::ECHO, 0)).collect();
+    r.poll(&mut svc, &mut w);
 }
 
 /// rev-625b M1: the queue to the client hart refuses the receiver's answer of a delivery that moves a handle; the
