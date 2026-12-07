@@ -25,7 +25,9 @@ When #625's notification objects land, the owner's bits become a notification si
   peripheral is set up.
 - Clear the cause at the peripheral before the ack. An ack with the cause still up delivers the line again on the
   next wake. More than 16 deliveries in one 1 ms window hold the line masked until the next window, so a stuck
-  source costs its own device, never core 0.
+  source costs its own device, never core 0. The held line comes back at the first wake after the window ends (at
+  most one 1 ms tick later): a source that legitimately fires faster than 16 per ms sees up to ~1 ms gaps (the
+  first check-a bench, d152e397, showed exactly that, ~984 us, with 60 pad flips per ms).
 - A GPIO interrupt is one source for every pin (GPIO_INTR0). One service owns it and demultiplexes the pins.
 - Display-path work keeps a timeout of its own (v2 #475): a DMA engine's error must never read as "done".
 

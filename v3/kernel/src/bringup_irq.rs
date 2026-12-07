@@ -32,6 +32,9 @@ const ALARM_TICKS: u64 = 200 * 16;
 /// Alarms and pad flips per row: enough for a p99 that is not the maximum.
 const ALARMS: usize = 128;
 const FLIPS: usize = 128;
+/// At least this long between pad flips: 125 us, at most 8 a millisecond, under `STORM_LIMIT` (16), so the latency
+/// rows measure delivery and never the storm throttle.
+const FLIP_GAP_TICKS: u64 = 125 * 16;
 /// The production clock the check image switches to before these rows (`bringup::clock`).
 const CPU_MHZ: u32 = 360;
 /// The line the spurious row routes behind the table's back: external 31, which the table hands out last.
@@ -143,6 +146,7 @@ fn timer(t: &mut Tally) {
         Err(e) => return record(t, "irq.timer", Some(false), format_args!("claim refused: {e:?}")),
     };
     WORST_PASS.store(0, Ordering::Relaxed);
+    let storms0 = irq::stats().storms;
     let (mut got, mut held, mut lat) = (0u32, true, Latency::<ALARMS>::new());
     for _ in 0..ALARMS {
         let Some(now) = alarm::now() else { break };
@@ -157,14 +161,15 @@ fn timer(t: &mut Tally) {
         got += 1;
     }
     alarm::disarm();
+    let storms = irq::stats().storms - storms0;
     let freed = irq::release(id, BENCH).is_ok() && intmtx::map(Core::C0, src::SYSTIMER_TARGET2 as usize) == 0;
     record(
         t,
         "irq.timer",
-        Some(got == ALARMS as u32 && held && freed),
+        Some(got == ALARMS as u32 && held && storms == 0 && freed),
         format_args!(
-            "source {} on id {id}: {got} of {ALARMS} alarms delivered, {}; held masked until acked: {held}; \
-             released: {freed}",
+            "source {} on id {id}: {got} of {ALARMS} alarms delivered, {}; held masked until acked: {held}; storm \
+             windows {storms}; released: {freed}",
             src::SYSTIMER_TARGET2,
             Lat(lat.summary())
         ),
@@ -193,9 +198,14 @@ fn gpio_row(t: &mut Tally) {
     };
     let _ = irq::ack(id, BENCH);
     WORST_PASS.store(0, Ordering::Relaxed);
+    let storms0 = irq::stats().storms;
     let (mut got, mut levels, mut lat) = ([0u32; 2], [0u32; 2], Latency::<FLIPS>::new());
     for i in 0..FLIPS {
         let up = i % 2 == 0;
+        // Paced under the storm limit (bench d152e397: back-to-back flips ran ~60 per ms, the line was throttled and
+        // those samples measured the window, ~984 us, not the delivery path).
+        let since = alarm::now().unwrap_or(0);
+        while alarm::now().is_some_and(|n| n.saturating_sub(since) < FLIP_GAP_TICKS) {}
         let raised = alarm::now().unwrap_or(0);
         pad(if up { gpio::Pull::Up } else { gpio::Pull::Down });
         let at = wait_for(id);
@@ -214,14 +224,16 @@ fn gpio_row(t: &mut Tally) {
     let freed = irq::release(id, BENCH).is_ok();
     let _ = gpio::set_pad_raw(PIN, mux0);
     let half = FLIPS as u32 / 2;
-    let ok = got == [half, half] && levels == [half, half] && freed;
+    let storms = irq::stats().storms - storms0;
+    let ok = got == [half, half] && levels == [half, half] && storms == 0 && freed;
     record(
         t,
         "irq.gpio",
         Some(ok),
         format_args!(
             "GPIO{PIN} pull flips, source {} on id {id}: level at pull-down {}; delivered {} of {half} rising, {} of \
-             {half} falling, pad level as pulled {} / {}; {} (raise = the pull write); released: {freed}",
+             {half} falling, pad level as pulled {} / {}; {} (raise = the pull write); storm windows {storms}; \
+             released: {freed}",
             src::GPIO_INTR0,
             level0 as u8,
             got[1],
