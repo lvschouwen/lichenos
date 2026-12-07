@@ -75,16 +75,14 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   - wt-4 `feat/636-link-deltas`: impl-636 (Sonnet, then an Opus review). v3/link plus vectors only; merges first as the agreed interface.
   - wt-5 `feat/740-load-window`: impl-740 (Opus, Opus review). Owner 12-07: window to 0x4FF01000 (236,496 B), BootInfo migration safe; low-SRAM load-ram probe first; merges before #625 group (b), then the kernel-c6-dev limit is lifted.
 - Badge order (owner 12-07, C6 critical path first): #720 C6 write → #740 probe → #628 check-a irq rows. Main hands the claim over.
-- **State at the ~12:00 stop (context full; owner decided #741 O2-O5):**
-  - Badge: `bench` (#746) holds claim 746, running #740: probe-low-verify twice (no arm), run --reset-only --prod, check-a/b from wt-5 ee5b86bc (--timeout 180, rows by hand: #747), then release. #740 step a PASS (low range intact under load-ram); arm/verify after reset = all words random (reset scrambles SRAM, uninformative).
-  - #740 wt-5 ee5b86bc: rev-740 ok-after M1,M2 (L1-L3 fixed in ee5b86bc, rev-740 must verify them). M1 = bench result + migration a-d after merge (needs lichen-bench built from the branch). M2 = main commit 06d034de (local only, on top of origin/main e1194d18; rev-740-main ok). Push it with the #740 merge; review.py can't verify a cross-branch SHA (M2 still open in rev-740).
-  - #628 wt-2 d152e397: check-a PASS on the badge (all 6 irq rows), but irq.gpio max 984 us (one tick): impl-628 analysing a possible lost wake. Merge only after that.
-  - #711/#720 wt-1 (03ee81a8 + 77bbc131): rev-720d ok-to-merge; impl-720 fixing rev-720d L1 (strip_host_paths anchoring). Then rebase, gate, merge, close #720 (+#711 already closed).
-  - #743 wt-7 3c0858f8: rev-743 ok-after M1; impl-743 fixing M1/L1/L2 and switching to kcold 256 KiB @0x48240000 (O2). Then rev-743 delta.
-  - #742 wt-6 impl-742 (Sonnet) implementing; Opus review next. Then #748 (relocation, Opus) on wt-4 or wt-6.
-  - #625 wt-3 impl-625 group (a) gate running.
-  - #741 decided O1-O5 (comments on #741): issues #748 relocation, #749 groups, #750 heap block, #751 DOOM. #744 docs follow the final map.
-  - wt-4 free (#636 merged b70c32ec). Main has a local branch m2-hold (safety copy of the M2 commit; owner may delete).
+- **State at ~12:10 (after /clear; records reconciled):**
+  - Badge: free (no lock). `bench` holds the #628 rerun until impl-628 sends the 4f255dd2 image.
+  - #740 wt-5 ee5b86bc: bench done (probe load PASS, check-a 179/0, check-b 177/0, prod boots; verify across EN reset uninformative, POWERON). rev-740 delta of L1-L3 asked. impl-740 builds lichen-bench + migration list (scratchpad bench-740-migration.md). Then main installs that binary (after rev-740 ok), bench runs migration a-d + cold boot + wdt reset BEFORE the merge; merge pushes M2 fd07c381 (main checkout is detached: origin/main + M2 + docs; push them with the #740 merge; m2-hold = older copy).
+  - #628 wt-2 4f255dd2: 984 us = storm limit, not a lost wake; paced flips + p99<=200 us rows. Bench rerun, then rev-628 delta, then merge.
+  - #711/#720 wt-1 260e608c: impl-720 running (benchlog.rs dirty); then rev-720 delta, merge, close #720.
+  - #743 wt-7 ce710c60: rev-743 delta asked. #742 wt-6 e8ff983b: rev-742 running. Then #748 (relocation, Opus).
+  - #625 wt-3: impl-625 asked to resume group (a) from 5a489da5 + 18 dirty files.
+  - #741 decided O1-O5 (issues #748-#751). #744 docs follow the final map. wt-4 free.
   - Filed: #745 bench papercuts, #746 bench runner, #747 dotted --require.
 - Queued: #734 after #625 merges; a #700 fix lane (from the bench breakdown); #626 after #625; #630 kernel integration (with #727) after #628.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on origin/v3.
