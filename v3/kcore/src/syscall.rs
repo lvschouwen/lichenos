@@ -13,9 +13,10 @@ use lichen_abi::calls::{Call, TABLE};
 use lichen_abi::version::{feat, query};
 use lichen_abi::{err, msg, svc, sys, Errno, ABI_VERSION};
 
-/// The feature groups this kernel wires: every call of each group has a handler (#625 group a: TIME, HANDLE, NOTIFY
-/// and TIMER, `objects`). IPC and SVC answer ENOSYS until #625 group b (through core 0), SHM until #626.
-pub const FEATURES: u32 = feat::BASE | feat::INFO | feat::TIME | feat::HANDLE | feat::NOTIFY | feat::TIMER;
+/// The feature groups this kernel wires: every call of each group has a handler (#625: TIME, HANDLE, NOTIFY and TIMER
+/// in `objects`, IPC and SVC through the router on core 0, `ipc`). SHM answers ENOSYS until #626.
+pub const FEATURES: u32 =
+    feat::BASE | feat::INFO | feat::TIME | feat::HANDLE | feat::NOTIFY | feat::TIMER | feat::IPC | feat::SVC;
 
 /// Whether call `nr` has a handler in this kernel.
 pub const fn wired(nr: usize) -> bool {
@@ -105,8 +106,11 @@ mod tests {
         for nr in [sys::ABI_QUERY, sys::PROC_INFO, sys::MEMINFO, sys::TIME_MONO, sys::HANDLE_DUP, sys::TIMER_SET] {
             assert!(wired(nr), "an advertised group is wired whole");
         }
-        for nr in [sys::SHM_CREATE, sys::SHM_REVOKE, sys::SVC_CONNECT, sys::EP_CREATE, sys::IPC_REPLY] {
-            assert!(!wired(nr), "#626, and IPC with SVC through core 0 (#625 group b)");
+        for nr in [sys::EP_CREATE, sys::IPC_RECV, sys::IPC_REPLY, sys::SVC_CONNECT] {
+            assert!(wired(nr), "#625 group b: the whole IPC group and SVC");
+        }
+        for nr in [sys::SHM_CREATE, sys::SHM_REVOKE] {
+            assert!(!wired(nr), "#626");
         }
         assert!(!wired(sys::COUNT) && !wired(usize::MAX));
         assert_eq!(features_from(abi_query(query::FEATURES, 0)), FEATURES);
@@ -123,7 +127,7 @@ mod tests {
     #[test]
     fn unknown_and_unwired_numbers_are_enosys() {
         let h = table();
-        for nr in [sys::COUNT, sys::COUNT + 1, 1 << 20, usize::MAX, sys::SHM_MAP, sys::SVC_CONNECT, sys::IPC_CALL] {
+        for nr in [sys::COUNT, sys::COUNT + 1, 1 << 20, usize::MAX, sys::SHM_MAP, sys::SHM_CREATE] {
             assert_eq!(gate(nr, [0; 6], &h, 0).err(), Some(err::ENOSYS), "{nr}");
         }
     }
@@ -156,7 +160,7 @@ mod tests {
             stubs += 1;
         }
         assert_eq!(err::ENOSYS, -38);
-        assert_eq!(stubs, 10, "IPC (5), SHM (4) and SVC (1) are the stubs");
+        assert_eq!(stubs, 4, "SHM (4) is the only stub group");
     }
 
     /// The checks of the groups not wired yet, through the same gate with every feature on.
@@ -176,7 +180,7 @@ mod tests {
         assert_eq!(all(sys::IPC_SEND, [signal, 0, 0, 0, 0, 0]), Err(err::EBADF));
         // this kernel wires them: the same answers through `gate`
         assert_eq!(gate(sys::NOTIFY_SIGNAL, [wait_only, 1, 0, 0, 0, 0], &h, 0).err(), Some(err::EPERM));
-        assert_eq!(gate(sys::SVC_CONNECT, [1, signal, 3, 0, 0, 0], &h, 0).err(), Some(err::ENOSYS));
+        assert_eq!(gate(sys::SVC_CONNECT, [1, wait_only, 3, 0, 0, 0], &h, 0).err(), Some(err::EPERM));
     }
 
     #[test]
