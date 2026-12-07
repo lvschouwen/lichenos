@@ -3,6 +3,8 @@
 //! its raw events and the compositor's focus owner into the service (`ipc::serve::input_pump`), which queues for the
 //! focused client and has the router signal it. Hold-Esc asks the compositor to take focus back to the shell.
 use crate::input;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use lichen_kcore::input::backing_off;
 
 /// Who owns focus now, as a pid. Until the compositor (#632) is in prod there is no owner and no app gets a key.
 /// With it: `compositor::api::focus()` (kernel/src/prod/compositor.rs, impl-632), which names the owner by the same pid
@@ -17,22 +19,46 @@ fn reclaim_focus() {
     crate::kprintln!("input: hold-Esc: the shell takes focus back (no compositor yet)");
 }
 
-pub(super) fn poll() {
-    let clients = crate::ipc::serve::input_clients();
+/// A failed start is retried after this long, and logged once per run of failures.
+const RETRY_MS: u32 = 1000;
+static RETRY_AT: AtomicU32 = AtomicU32::new(0);
+static BACKOFF: AtomicBool = AtomicBool::new(false);
+static LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn start_or_stop(clients: usize, now_ms: u32) {
     if clients > 0 && !input::running() {
+        if backing_off(BACKOFF.load(Ordering::Relaxed), RETRY_AT.load(Ordering::Relaxed), now_ms) {
+            return;
+        }
         // A stock badge has no ~INT wire, so the driver polls the chip (kcore::tca8418).
-        if let Err(e) = input::start(None) {
-            crate::kprintln!("input: keyboard not started: {e:?}");
+        match input::start(None) {
+            Ok(()) => {
+                LOGGED.store(false, Ordering::Relaxed);
+                BACKOFF.store(false, Ordering::Relaxed);
+            }
+            Err(e) => {
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    crate::kprintln!("input: keyboard not started, retrying every {RETRY_MS} ms: {e:?}");
+                }
+                RETRY_AT.store(now_ms.wrapping_add(RETRY_MS), Ordering::Relaxed);
+                BACKOFF.store(true, Ordering::Relaxed);
+            }
         }
     } else if clients == 0 && input::running() {
         input::stop();
     }
-    if !input::running() {
-        return;
-    }
-    input::poll();
+}
+
+pub(super) fn poll() {
     let now_ms = (crate::timebase::now_us() / 1000) as u32;
-    if crate::ipc::serve::input_pump(now_ms, focus_owner(), input::pop) {
+    start_or_stop(crate::ipc::serve::input_clients(), now_ms);
+    if input::running() {
+        input::poll();
+    }
+    // Every pass, running or not: the service's clock and focus owner are never older than one pass when a request
+    // arrives, also right after the keyboard (re)started.
+    let drain = || if input::running() { input::pop() } else { None };
+    if crate::ipc::serve::input_pump(now_ms, focus_owner(), drain) {
         reclaim_focus();
     }
 }

@@ -28,6 +28,13 @@ pub struct KeyEvent {
     pub t_ms: u32,
 }
 
+/// Whether a retry is still being held off: `backoff` is set on a failure (with `retry_at` = failure time + the delay) and
+/// cleared on success. Explicit, so a clock past 2^31 ms with no failure never reads as backing off; the time check is a
+/// signed difference, wrap-safe for delays under 2^31 ms.
+pub const fn backing_off(backoff: bool, retry_at: u32, now_ms: u32) -> bool {
+    backoff && (retry_at.wrapping_sub(now_ms) as i32) > 0
+}
+
 /// A touch edge. RESERVED (#629): the carrier has no touch controller; the variant exists so #633's consumers match on
 /// it from the start and a later part adds a producer, not a new queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +121,20 @@ mod tests {
             Some(Raw::Key(k)) => k.code,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_backoff_never_reads_as_active_without_a_failure_and_survives_the_clock_wrap() {
+        for now in [0, 1000, u32::MAX / 2, u32::MAX / 2 + 1, u32::MAX - 5, u32::MAX] {
+            assert!(!backing_off(false, 0, now), "no failure at {now}");
+        }
+        let fail = u32::MAX - 100;
+        let retry = fail.wrapping_add(1000);
+        assert!(backing_off(true, retry, fail));
+        assert!(backing_off(true, retry, u32::MAX));
+        assert!(backing_off(true, retry, 5));
+        assert!(!backing_off(true, retry, retry));
+        assert!(!backing_off(true, retry, retry.wrapping_add(10)));
     }
 
     #[test]
