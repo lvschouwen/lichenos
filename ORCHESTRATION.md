@@ -75,15 +75,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   - wt-4 `feat/636-link-deltas`: impl-636 (Sonnet, then an Opus review). v3/link plus vectors only; merges first as the agreed interface.
   - wt-5 `feat/740-load-window`: impl-740 (Opus, Opus review). Owner 12-07: window to 0x4FF01000 (236,496 B), BootInfo migration safe; low-SRAM load-ram probe first; merges before #625 group (b), then the kernel-c6-dev limit is lifted.
 - Badge order (owner 12-07, C6 critical path first): #720 C6 write → #740 probe → #628 check-a irq rows. Main hands the claim over.
-- **State at ~12:10 (after /clear; records reconciled):**
-  - Badge: free (no lock). `bench` holds the #628 rerun until impl-628 sends the 4f255dd2 image.
-  - #740 wt-5 ee5b86bc: bench done (probe load PASS, check-a 179/0, check-b 177/0, prod boots; verify across EN reset uninformative, POWERON). rev-740 delta of L1-L3 asked. impl-740 builds lichen-bench + migration list (scratchpad bench-740-migration.md). Then main installs that binary (after rev-740 ok), bench runs migration a-d + cold boot + wdt reset BEFORE the merge; merge pushes M2 fd07c381 (main checkout is detached: origin/main + M2 + docs; push them with the #740 merge; m2-hold = older copy).
-  - #628 wt-2 4f255dd2: 984 us = storm limit, not a lost wake; paced flips + p99<=200 us rows. Bench rerun, then rev-628 delta, then merge.
-  - #711/#720 wt-1 260e608c: impl-720 running (benchlog.rs dirty); then rev-720 delta, merge, close #720.
-  - #743 wt-7 ce710c60: rev-743 delta asked. #742 wt-6 e8ff983b: rev-742 running. Then #748 (relocation, Opus).
-  - #625 wt-3: impl-625 asked to resume group (a) from 5a489da5 + 18 dirty files.
-  - #741 decided O1-O5 (issues #748-#751). #744 docs follow the final map. wt-4 free.
-  - Filed: #745 bench papercuts, #746 bench runner, #747 dotted --require.
+- **State at the ~12:35 stop:** the latest comment on #724 (merge order #711/#720 rebase+push, #740 after bench migration, #628, #625 group a; owner `!` steps). #743, #742 merged. Main checkout detached: origin/main + M2 fd07c381 + docs, pushed with the #740 merge. Installed lichen-bench = ee5b86bc build until #740 merges.
 - Queued: #734 after #625 merges; a #700 fix lane (from the bench breakdown); #626 after #625; #630 kernel integration (with #727) after #628.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on origin/v3.
 - A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase.
