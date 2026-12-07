@@ -24,5 +24,12 @@ pub use service::{Capability, DirEntry, FileHandle, FileKind, FsService, OpenMod
 
 pub use hadris_fat::embedded::MountToken;
 
+/// Makes a fresh FAT volume over the whole of `dev` (no partition table), the engine choosing FAT12/16/32 by size.
+/// Destroys what was there: the kernel never calls it on its own (tests, and a later explicit format request).
+pub fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
+    let opts = hadris_fat::FatOptions::new();
+    hadris_fat::sync::format(&mut dev::Adapter(dev), &opts).map(|_| ()).map_err(|e| FsError::from(e.kind()))
+}
+
 #[cfg(test)]
 mod tests;

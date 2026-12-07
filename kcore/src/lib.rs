@@ -11,6 +11,7 @@ pub mod console;
 pub mod crash;
 pub mod elf;
 pub mod forward;
+pub mod fssvc;
 pub mod gate;
 pub mod grant;
 pub mod hammer;
