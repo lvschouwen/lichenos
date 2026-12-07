@@ -203,6 +203,7 @@ if [ "$building" = 1 ]; then
         python3 -I "$repo/tools/ui_overflow_sweep.py" --selftest # the sweep's guard logic, no badge needed (#133)
 
         IDF_TARGET=esp32c6 idf.py -C "$repo/c6" build
+        "$repo/c6/ref_slave/check.sh" # temporary C reference slave for the C6 link (#723), deleted after C3
         "$here/tools/stage_storage.sh"
     fi
 fi
