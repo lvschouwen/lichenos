@@ -185,7 +185,8 @@ pub fn syscall(_n: usize, _a0: usize, _a1: usize, _a2: usize) -> isize {
 }
 
 /// The full calling convention (#624): up to six arguments in a0..a5; returns (a0, a1). a1 is meaningful only for a
-/// `calls::Ret::Pair` syscall (TIME_MONO); the kernel writes no other register.
+/// `calls::Ret::Pair` syscall (TIME_MONO) or a successful `Ret::AddrLen` one (SHM_MAP); the kernel writes no other
+/// register.
 #[cfg(target_arch = "riscv32")]
 #[inline(always)]
 pub fn syscall6(n: usize, a: [usize; 6]) -> (isize, usize) {

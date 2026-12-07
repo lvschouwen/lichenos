@@ -37,6 +37,7 @@ pub mod procdiag;
 pub mod procman;
 pub mod ring;
 pub mod sched;
+pub mod shm;
 pub mod slots;
 pub mod syscall;
 pub mod tca8418;

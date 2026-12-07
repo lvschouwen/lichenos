@@ -361,6 +361,42 @@ fn recv_too_small_keeps_the_head() {
     assert_eq!((s.a0(0), &s.rx[0][..]), (Some(0), &b"small"[..]));
 }
 
+/// #626: a shared-memory handle lent to a message takes its window with it, and the receiver gets the reduced rights
+/// (never REVOKE: the creator's handle is refused a move).
+#[test]
+fn a_moved_shm_handle_loses_its_window_at_the_call() {
+    use crate::shm::{Backing, Pool};
+    use lichen_abi::calls::prot;
+    use lichen_abi::rights::{MAP, READ, REVOKE};
+    struct Mem(Pool);
+    impl Backing for Mem {
+        fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
+            self.0.alloc(len).map(|a| (a, a))
+        }
+        fn free(&mut self, t: u32, len: u32) -> bool {
+            self.0.free(t, len);
+            true
+        }
+    }
+    let mut s = Sim::new();
+    let (_server, client) = s.pair(0, 1);
+    let mut mem = Mem(Pool::new(0x4FF4_0000, 4).unwrap());
+    let v = s.o.shm.create(1, 4096, 1 << 20, &mut mem, &mut s.h);
+    assert!(v > 0);
+    let creator = s.obj(1, v);
+    // the creator's REVOKE handle never moves
+    assert_eq!(s.send_on(1, client, b"x", (v as u32, READ | MAP)), Err(err::EPERM));
+    let d = s.o.dup(1, creator, READ | MAP | TRANSFER, &mut s.h);
+    let a = s.o.shm.map(1, s.obj(1, d), d as u32, prot::READ);
+    assert!(a > 0 && s.o.shm.windows_of(1)[0].is_some());
+    s.send_on(1, client, b"x", (d as u32, READ | MAP)).unwrap();
+    assert!(s.h.get(1, d as usize).is_none(), "lent to the message");
+    assert_eq!(s.o.shm.windows_of(1), [None; 4], "its window went with it");
+    assert_ne!(s.o.shm.take_dirty() & 0b10, 0, "the kernel reloads place 1's view");
+    s.refs_add_up().unwrap();
+    assert_eq!(creator.rights & REVOKE, REVOKE);
+}
+
 /// A receiver with no slot for the handle a message carries: EMFILE for it, the message and its handle stay.
 #[test]
 fn no_slot_keeps_message_and_handle() {

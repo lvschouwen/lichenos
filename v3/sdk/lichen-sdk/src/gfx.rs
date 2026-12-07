@@ -85,8 +85,8 @@ impl<O: Os> Gfx<O> {
             return Err(Error::PROTO);
         }
         // SAFETY: `bytes` is computed here, not taken from the peer, and the service's reply agreed with it. The ABI
-        // cannot confirm the object is that large (SHM_MAP returns an address only, HANDLE_INFO no size): an ABI gap
-        // (#626), so a service that grants a smaller object than it declared is still trusted not to.
+        // cannot confirm the object is that large here, but `Shm::map` compares it with the length the kernel mapped
+        // (SHM_MAP's a1) and refuses a larger one.
         let pixels = unsafe { Shm::from_handle(handle, bytes as usize) };
         Ok(Surface { info, width, height, format, pixels })
     }

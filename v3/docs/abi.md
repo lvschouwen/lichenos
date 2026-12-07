@@ -5,7 +5,7 @@ The contract between apps and the kernel. `v3/abi` (crate `lichen-abi`) is the o
 ## State of the kernel (#624 wave 2: the dispatch skeleton)
 
 - **Dispatch:** `kernel/src/syscall.rs::dispatch` reads a7 and a0..a5 and passes them through `kcore::syscall::gate`, driven by `calls::TABLE`: a number at or above `sys::COUNT`, or in a feature group the kernel does not wire (`kcore::syscall::FEATURES`), answers ENOSYS; then the handle argument the table names is checked (below); only then does the handler run. The gate is host-fuzzed over any number and six arguments.
-- **Wired today:** BASE (numbers 0..7, unchanged), INFO (ABI_QUERY, PROC_INFO, MEMINFO), and since #625 TIME, HANDLE, NOTIFY, TIMER, IPC and SVC (below, "Kernel objects" and "IPC and services"). SHM follows in #626; until then it answers ENOSYS and ABI_QUERY(FEATURES) does not report it. TIME_MONO is the one wired pair: the kernel writes a1 for it and a0 only for every other call.
+- **Wired today:** BASE (numbers 0..7, unchanged), INFO (ABI_QUERY, PROC_INFO, MEMINFO), and since #625 TIME, HANDLE, NOTIFY, TIMER, IPC and SVC (below, "Kernel objects" and "IPC and services") and, since #626, SHM. TIME_MONO (`Ret::Pair`) and a successful SHM_MAP (`Ret::AddrLen`: address in a0, length in a1) are the only calls that write a1; every other call writes a0 only.
 - **Copy direction:** `kcore::forward::user_range(slot, ptr, len, Dir)`: copy-in (WRITE) from the caller's text or data, copy-out (PROC_INFO, MEMINFO) only into its data region, never text (decision 3, host-tested).
 - **Handles:** `kcore/src/handles.rs`, one table of 32 entries per process (kind, rights, object, generation; value generation << 8 | index). A process's quota is its grant's `handles` (16 for an image without a manifest).
 - **Process identity:** each place has a generation that moves on at every load and is kept across check stages (`kcore::grant::Pids`); the PCB holds the pid (`kobj::pid`), the header's ABI word and a `Grant` (origin, effective caps, limits) made only by `effective_caps`/`effective_limits` and their spawn twins. Every image today is built into the kernel image without a manifest: the flash origin, no capability, the SD quotas (`Grant::builtin`, fail closed until #634 gives images a manifest). The console's `procdiag::pid_of` (place + 1) is a diagnostic number, not this pid.
@@ -25,7 +25,7 @@ TIME, HANDLE, NOTIFY and TIMER, and the client-side records of IPC endpoints and
 - **TIMER:** TIMER_CREATE(notify, bits) needs SIGNAL; bits non-zero within the mask, else EINVAL. TIMER_SET's deadline is **absolute TIME_MONO µs**; a deadline already past fires at once. `period_us` 0 is one-shot; a periodic timer re-arms at deadline + n x period, the first such instant after now, so missed periods **coalesce** into one signal. TIMER_CANCEL disarms (idempotent). A timer holds a reference on its notification: closing every handle to the notification leaves the timer harmless (it signals a word nobody can read) until the timer itself is closed.
 - **TIME:** TIME_MONO is µs from the boot epoch (the #655 epoch is written before core 1 starts, so both harts read the same clock); SLEEP(us) blocks until now + us (0 returns at once).
 - **Empty buffers (rev-627-abi H1):** a buffer of length 0 (send, receive, copy-out) is never touched, so its pointer is ignored and never checked (`forward::user_buf`); the SDK passes pointer 0 for an empty slice.
-- **Features:** this kernel reports BASE, INFO, TIME, HANDLE, NOTIFY, TIMER, IPC and SVC. SHM is #626.
+- **Features:** this kernel reports BASE, INFO, TIME, HANDLE, NOTIFY, TIMER, IPC, SVC and SHM.
 
 ## IPC and services (#625 group b)
 
@@ -88,7 +88,7 @@ All IPC goes through the router on core 0 (#624 decision 7): `kcore/src/ipc.rs` 
 | 19 | timer_set(h, deadline_lo, deadline_hi, period_us) | 0 | TIMER | Timer: CONTROL |
 | 20 | timer_cancel(h) | 0 | TIMER | Timer: CONTROL |
 | 21 | shm_create(len) | handle | SHM | |
-| 22 | shm_map(h, prot) | address | SHM | Shm: MAP + READ, + WRITE for prot WRITE |
+| 22 | shm_map(h, prot) | address (a0), length (a1, success only) | SHM | Shm: MAP + READ, + WRITE for prot WRITE |
 | 23 | shm_unmap(h) | 0 | SHM | Shm: MAP |
 | 24 | shm_revoke(h) | 0 | SHM | Shm: REVOKE |
 | 25 | ep_create() | handle | IPC | |
@@ -103,11 +103,13 @@ All IPC goes through the router on core 0 (#624 decision 7): `kcore/src/ipc.rs` 
 The rules each row implies, which wave 2 implements and tests:
 
 - **TIMER_CREATE** needs SIGNAL on the notification: a WAIT-only holder must not gain a way to signal.
-- **SHM_MAP** always needs READ; prot WRITE without READ is refused with EINVAL (`calls::shm_map_needs`), because a write-only PMP region is a reserved encoding on RISC-V.
+- **SHM_MAP** returns the address in a0 and the mapped length in a1 on success (`Ret::AddrLen`; an error leaves a1 alone). It always needs READ; prot WRITE without READ is refused with EINVAL (`calls::shm_map_needs`), because a write-only PMP region is a reserved encoding on RISC-V.
 - **IPC_REPLY's token** is bound to the process that received the call, and it is single-use. The kernel checks both, so a token guessed or copied into another process answers nothing (EBADF).
 - **A handle move is atomic.** On any failure (E2BIG because the message stays queued, the receiver's table is full, a missing right), the handle stays with the sender and nothing moves. A RECV that answers E2BIG leaves the queued message and its handle exactly as they were (#752).
 - **SVC_CONNECT:** notify 0 means "no events": the app only calls, and then `bit` must be 0. Otherwise `bit` must be below 24 (EINVAL), and no other connection of the caller may already use that bit of that notification (EBUSY), so one bit always names one connection (`calls::svc_connect_args` checks the arguments; the kernel checks the rest).
-- **SHM_REVOKE unmaps everywhere before it returns.** The kernel removes every copy's mapping, reprograms the other hart's PMP by IPI, and waits for that hart's acknowledgement. A holder's next access faults, and its handle answers EREVOKED until closed.
+- **SHM_REVOKE unmaps everywhere before it returns** (`kcore::shm`, #626). Handles and objects are per hart, so every holder runs on the hart that makes the call: the kernel removes every window of the object in one step, marks each holder's PMP view changed, and reloads the current process's view before it returns to U. A holder that is not running loads its view without the window at its next switch, so its next access faults. No IPI is needed. Its handle stays and answers EREVOKED on SHM_MAP until closed. Closing or ending the REVOKE handle revokes too.
+- **SHM windows (#626).** A process holds at most four, in PMP entries 4-7 (`pmp::WINDOW_FIRST`; 0-3 are text, data, stack and heap). An object is one naturally aligned power-of-two block of at least 4 KB (one NAPOT entry), so SHM_CREATE rounds the length up. Errors: EINVAL (empty or absurd length, bad prot), ENOMEM (past `shm_max`, which charges the rounded size to the creator until the memory is given back, or no memory), ENOSPC (object table full, or no free window), EMFILE (handle quota), EBUSY (already mapped by this process), EPERM (WRITE without the right), EREVOKED. A window belongs to the handle it was mapped through: closing or transferring that handle unmaps it. The memory is zeroed and given back only when the last handle is gone and no hart's loaded PMP still reaches it. Today's memory is a small per-hart pool (qemu-virt: kernel bss; ESP32-P4 prod: the free L2MEM slot region; ESP32-P4 check images have none and answer ENOMEM); palloc takes over once SHM calls reach core 0 (#625 group b).
+- **CPU share (#626).** `cpu_permille` is a share of each 2^24-cycle window of wall clock. A process over its share runs only when no process within its share is runnable (`sched::pick_shared`), so a runaway SD app cannot starve a system app, and a lone app keeps the whole CPU. It is an order, not a hard cap.
 
 ## Handles and rights (`rights`)
 

@@ -12,12 +12,13 @@ use crate::handles::Handles;
 use crate::trap::Context;
 use crate::{csr, kprintln, platform, pmp, syscall};
 use core::mem::MaybeUninit;
+use lichen_kcore::account::Share;
 use lichen_kcore::account::{over_cycles, reclaim_ranges, Meter};
 use lichen_kcore::forward::Calls;
 use lichen_kcore::grant::{Grant, Pids};
 use lichen_kcore::ipc::client::Client;
 use lichen_kcore::objects::Objects;
-use lichen_kcore::sched::{over_budget, pick_next};
+use lichen_kcore::sched::{over_budget, pick_shared};
 use lichen_kcore::view::View;
 
 /// Process slots per hart (#659 W2 A): at least 8 resident apps and room to start more (a check stage uses three: two
@@ -65,6 +66,8 @@ pub struct Pcb {
     pub end: Option<End>,
     /// CPU time in cycles (#618): charged at every trap entry from the point the process was resumed.
     pub meter: Meter,
+    /// CPU share (#626, `Limits::cpu_permille`): over it, the process runs only when nobody within theirs can.
+    pub share: Share,
     /// End the process once its meter is past this many cycles; None = unlimited. Unlike the tick budget, yielding
     /// before the tick does not dodge it.
     pub cycle_budget: Option<u64>,
@@ -108,6 +111,7 @@ impl Pcb {
         heap_start: 0,
         brk: 0,
         budget: None,
+        share: Share::UNLIMITED,
         ticks: 0,
         syscalls: 0,
         end: None,
@@ -693,7 +697,13 @@ fn load_view(k: &mut Kernel, i: usize) {
 pub fn schedule(k: &mut Kernel) -> *mut Context {
     let i = loop {
         let idle = k.idle.filter(|&i| k.procs[i].state == State::Ready);
-        if let Some(i) = pick_next(MAX_PROCS, k.current, idle, |i| k.procs[i].state == State::Ready) {
+        let now = csr::mcycle64();
+        for p in k.procs.iter_mut() {
+            p.share.roll(now, p.meter.cycles());
+        }
+        let ready = |i: usize| k.procs[i].state == State::Ready;
+        let over = |i: usize| Some(i) != k.idle && k.procs[i].share.over(k.procs[i].meter.cycles());
+        if let Some(i) = pick_shared(MAX_PROCS, k.current, idle, ready, over) {
             break i;
         }
         Sup::nothing_runnable(k);
