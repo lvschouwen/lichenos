@@ -60,11 +60,16 @@ check 0 "plain words pass" 726 diag PORT mem
 check 0 "key=value untouched" 726 run PORT k.bin --config build=fw.x
 has "--config build=fw.x"
 # M3: a hard link into tmp (or a slot) to the binary or a hook passes realpath, so it is refused by link count
+# (M4: also cargo's hard-linked release outputs as inputs): the binary gets a private copy, never the linked inode
 ln "$fake" "$tmp/hard.bin"
-check 3 "a hard link to the binary" 726 read-region PORT 0x0 0x1000 "$tmp/hard.bin"; has "single link"
-rm -f "$tmp/hard.bin"
+cp "$fake" "$tmp/fake.before"
+check 0 "a hard link is passed as a copy" 726 read-region PORT 0x0 0x1000 "$tmp/hard.bin"
+[[ $out == *"/tmp/agent-bench."*"/linked."*"/hard.bin"* ]] || { echo "FAIL: hard link not replaced by a copy: $out" >&2; fail=1; }
+[[ $out == *" $tmp/hard.bin"* ]] && { echo "FAIL: the linked path reached the binary: $out" >&2; fail=1; }
+cmp -s "$fake" "$tmp/fake.before" || { echo "FAIL: the binary changed" >&2; fail=1; }
+rm -f "$tmp/hard.bin" "$tmp/fake.before"
 mkfifo "$tmp/fifo.bin"
-check 3 "a fifo as output" 726 read-region PORT 0x0 0x1000 "$tmp/fifo.bin"; has "single link"
+check 3 "a fifo as output" 726 read-region PORT 0x0 0x1000 "$tmp/fifo.bin"; has "not a regular file"
 printf 'x' >"$tmp/plain.bin"
 check 0 "an existing plain file passes" 726 write-region PORT 0x10000 "$tmp/plain.bin"
 # TMPDIR is not an allowed root

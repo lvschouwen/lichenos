@@ -24,7 +24,8 @@
 # refused. Every path argument (one holding / or .) must resolve, symlinks followed, inside a slot
 # (<main>/.claude/worktrees/) or /tmp: images come from there and outputs (read-region's file, --log, --json,
 # --md) go there, never over the bench lock, the installed binary, a hook or config. An existing path must be a regular
-# file with one link (a hard link into a slot would otherwise reach the binary or a hook), and the binary must match
+# file; one with several links (a hard link into a slot could reach the binary or a hook; cargo links its release
+# outputs) reaches the binary as a private copy in the run dir. The binary must match
 # the sha256 its installer recorded (it is installed 0555). Exit: lichen-bench's own codes; 2 usage, 3 refused.
 set -euo pipefail
 PATH=/usr/local/bin:/usr/bin:/bin
@@ -133,7 +134,9 @@ run_verb() {
     [ "$who" = "$issue" ] || refuse "the badge is held by $who (not #$issue)"
     [ "$exp" -gt "$(now)" ] || refuse "your claim expired: claim again"
     [ -x "$bin" ] || refuse "main has not installed the agents' lichen-bench (tools/agent-bench-install.sh)"
-    local a args=() port='' val real ok root want
+    local a args=() port='' val real ok root want run rc
+    # the run dir: bare names land here, never next to the caller's files; hard-linked inputs are copied here
+    run=$(mktemp -d /tmp/agent-bench.XXXXXX) && [ -n "$run" ] || refuse "no temp dir"
     local roots=("$main_root/.claude/worktrees/" /tmp/)
     # never, even inside an allowed root: the lock dir, the installed binary, hooks and config
     local banned=("$logs/" "$HOME/.local/state/lichen-orch/" "$HOME/.claude/" "$HOME/.config/" "$HOME/.ssh/"
@@ -160,25 +163,29 @@ run_verb() {
             for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
             for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
             [ -n "$ok" ] || refuse "path '$val' is outside your slot and the temp dirs (outputs never go over bench, hook or config files)"
-            # M3: realpath leaves a hard link alone, so an existing target must be a plain file with one link
+            # M3/M4: realpath leaves a hard link alone, so the binary never opens a multi-link file itself: it gets
+            # a private copy (cargo hard-links release outputs, so inputs are often linked; a write to the copy
+            # reaches nothing). Anything existing but not a regular file is refused.
             if [ -e "$real" ] || [ -L "$real" ]; then
-                [ -f "$real" ] && [ "$(stat -c %h -- "$real")" = 1 ] ||
-                    refuse "path '$val' is not a regular file with a single link"
+                [ -f "$real" ] || refuse "path '$val' is not a regular file"
+                if [ "$(stat -c %h -- "$real")" != 1 ]; then
+                    mkdir -p "$run/linked.${#args[@]}"
+                    cp -- "$real" "$run/linked.${#args[@]}/" || refuse "cannot copy '$val'"
+                    real=$run/linked.${#args[@]}/${real##*/}
+                fi
             fi
             # the checked canonical path is what the binary gets
             if [ "$val" = "$a" ]; then a=$real; else a=${a%%=*}=$real; fi
         fi
         args+=("$a")
     done
-    # a bare name (no / or .) can only land in a fresh empty dir, never next to the caller's files
     want=$(cut -d' ' -f1 "$bin.source" 2>/dev/null || true)
     [ -n "$want" ] && [ "$(sha256sum <"$bin" | cut -d' ' -f1)" = "$want" ] ||
         refuse "the installed lichen-bench does not match its .source sha256: main reinstalls it (tools/agent-bench-install.sh)"
-    local run rc
-    run=$(mktemp -d /tmp/agent-bench.XXXXXX) && [ -n "$run" ] && cd "$run" || refuse "no temp dir"
+    cd "$run" || refuse "no temp dir"
     rc=0
     "$bin" "$verb" --i-hold-bench "${args[@]}" || rc=$?
-    cd / && rmdir "$run" 2>/dev/null || true # kept when the binary left files there
+    cd / && rm -rf -- "$run/linked."* && rmdir -- "$run" 2>/dev/null || true # kept when the binary left files there
     return "$rc"
 }
 
