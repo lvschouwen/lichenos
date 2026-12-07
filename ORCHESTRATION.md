@@ -65,9 +65,11 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~07:00)
-- Full open state: the latest comment on #724.
-- #726 is merged on main (19cabb64); the agent badge route is live. impl-648p holds or claims the badge for #648 Phase B; impl-720 claims it afterwards.
-- Merging to v3, one at a time: #723 (wt-4, rebased, v2 gate running), then #630 (wt-5, stacked on #723, v3 gate green), #627 (wt-6, stacked on #630), #624 (wt-2, ok at 0093db2d). Push from the slot with `git -C <slot> push origin HEAD:v3`, then `agent-wt done`.
-- Bench: badge on 898529e2, S2-S5 left. Agents' lichen-bench installed at 898529e2 (0555, sha in .source). lichen-bench (main) = wt-1/v3/bench/target/release/lichen-bench.
+## Live (2026-12-07 ~08:15)
+- Full open state: the latest comment on #724. On v3 since: #723, #630, #627, #720 (7709de1f).
+- impl-720 benches #720 (c6-dev image) through `tools/agent-bench.sh` from wt-3 (detached at 7709de1f, claimed 720), then puts the badge back on v3 prod. Release wt-3 after its report.
+- #624 (wt-2, 0093db2d, 8 behind v3): delta review by rev-624d, then rebase, gate, push from the slot with `git -C <slot> push origin HEAD:v3`.
+- `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`).
+- #648 experiment parked: local branch exp/648-prefetch kept, not for merge.
+- Bench: lichen-bench (main) = wt-1/v3/bench/target/release/lichen-bench, so keep wt-1. Agents' lichen-bench installed at 898529e2.
 - Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. v3 merges need a review record; a long gate drops SSH, verify origin/v3 and retry.
