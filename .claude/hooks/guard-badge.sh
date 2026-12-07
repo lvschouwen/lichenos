@@ -49,11 +49,16 @@ if [ -n "$agent_id" ]; then
   case $common in /*/.git) trusted=${common%/.git}/tools/v3-load-ram.sh trusted2=${common%/.git}/tools/agent-bench.sh ;; esac
   wrapper_re='^(/[A-Za-z0-9_./-]+)( +[A-Za-z0-9_./+:=@%,-]+)* *$'
   # #732: agent-bench.sh alone may carry quoted c6 bench words, each exactly one of the four and only as the value
-  # of --send; each is swapped for a plain placeholder, so the plain-argument check below still judges the rest
+  # of --send; each is swapped for a plain placeholder, so the plain-argument check below still judges the rest.
+  # Every swap matches the exact literal with a space on both sides (a trailing space is appended once), so the
+  # occurrence found is the one replaced and nothing can be glued onto a word (rev-732-guard L1)
   wcmd=$cmd
   if [ -n "$trusted2" ] && [[ $cmd == "$trusted2 "* ]]; then
-    c6_re='( --send "c6 (status|info|write c6img|sdio)")( |$)'
-    while [[ $wcmd =~ $c6_re ]]; do wcmd=${wcmd/"${BASH_REMATCH[1]}"/ --send c6word}; done
+    wcmd="$cmd "
+    for w in 'c6 status' 'c6 info' 'c6 write c6img' 'c6 sdio'; do
+      lit=" --send \"$w\" "
+      while [[ $wcmd == *"$lit"* ]]; do wcmd=${wcmd/"$lit"/" --send c6word "}; done
+    done
   fi
   if [ -n "$trusted" ] && [[ $wcmd =~ $wrapper_re ]] &&
     { [ "${BASH_REMATCH[1]}" = "$trusted" ] || [ "${BASH_REMATCH[1]}" = "$trusted2" ]; }; then
