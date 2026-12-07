@@ -460,16 +460,16 @@ mod tests {
         assert!(programmable_with(&t, &five));
     }
 
-    /// #743: provisional region (layout review on #741: physical 0x220000, 128 KiB; the alternative is 256 KiB at 0x240000); the planned entry is R+X without W, the alias rule and
+    /// #743: owner-decided region (#741 O2: physical 0x240000, 256 KiB); the planned entry is R+X without W, the alias rule and
     /// L2 neutrality hold with it, and the prod table is pinned.
-    const COLD_BASE: u32 = PSRAM_BASE + 0x22_0000;
-    const COLD_LEN: u64 = 128 << 10;
+    const COLD_BASE: u32 = PSRAM_BASE + 0x24_0000;
+    const COLD_LEN: u64 = 256 << 10;
 
     #[test]
     fn kcold_is_read_execute_no_write_for_m() {
         let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN).unwrap());
         let at = |a: u32| lookup(&t, a).map(|d| (d.perm, d.cacheable, d.locked));
-        for a in [COLD_BASE, COLD_BASE + 0x1_0000, COLD_BASE + (COLD_LEN as u32) - 4] {
+        for a in [COLD_BASE, COLD_BASE + 0x2_0000, COLD_BASE + (COLD_LEN as u32) - 4] {
             assert_eq!(at(a), Some((R | X, true, false)), "{a:#x}");
         }
         // just past the region the cached PSRAM stays RWX
@@ -492,12 +492,12 @@ mod tests {
     fn kcold_refuses_regions_napot_cannot_encode() {
         assert!(kcold_entry(COLD_BASE, COLD_LEN).is_some());
         // 256 KiB at a 128 KiB boundary would decode to 0x48200000..0x48280000
-        assert_eq!(kcold_entry(COLD_BASE, 256 << 10), None);
-        assert!(kcold_entry(PSRAM_BASE + 0x24_0000, 256 << 10).is_some());
+        assert_eq!(kcold_entry(PSRAM_BASE + 0x22_0000, 256 << 10), None);
+        assert!(kcold_entry(PSRAM_BASE + 0x22_0000, 128 << 10).is_some());
         assert_eq!(kcold_entry(COLD_BASE, 3 << 16), None);
         assert_eq!(kcold_entry(COLD_BASE, 0), None);
         assert_eq!(kcold_entry(COLD_BASE, 4), None);
-        assert_eq!(kernel_entries_with_kcold(COLD_BASE, 256 << 10), None);
+        assert_eq!(kernel_entries_with_kcold(PSRAM_BASE + 0x22_0000, 256 << 10), None);
         assert_eq!(kcold_entry(0x8000_0000, 1 << 32), None);
     }
 
