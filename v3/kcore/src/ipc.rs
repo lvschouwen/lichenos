@@ -350,7 +350,8 @@ impl<const P: usize> Router<P> {
 
     pub const fn new() -> Self {
         Self {
-            waits: [Waiter { w: W::Idle, seq: 0, token_gen: 1, tag: 0 }; P],
+            // token_gen 0 reads as 1 (`token`): an all-zero router sits in .bss, not in the loaded image
+            waits: [Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }; P],
             conns: [CONN0; CONN_MAX],
             closed: [0; EP_MAX],
             seq: 0,
@@ -472,9 +473,9 @@ impl<const P: usize> Router<P> {
 
     fn token(&mut self, c: usize) -> u32 {
         let w = &mut self.waits[c];
-        let t = w.token_gen << 8 | c as u32;
-        w.token_gen = if w.token_gen >= (1 << 24) - 1 { 1 } else { w.token_gen + 1 };
-        t
+        let gen = w.token_gen.max(1);
+        w.token_gen = if gen >= (1 << 24) - 1 { 1 } else { gen + 1 };
+        gen << 8 | c as u32
     }
 
     /// IPC_REPLY by `p`: EBADF unless `token` names a caller waiting for `p`'s reply with exactly it. A reply the
