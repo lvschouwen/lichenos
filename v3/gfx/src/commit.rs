@@ -145,4 +145,7 @@ impl<W: WriteBack> crate::compose::Canvas for FrameMut<'_, W> {
     fn blit(&mut self, r: crate::compose::Rect, src: &[u16], stride: usize, sx: u32, sy: u32) {
         self.frame.blit(r, src, stride, sx, sy);
     }
+    fn blit_native(&mut self, r: crate::compose::Rect, src: &[u16], sw: u32, sh: u32, sx: u32, sy: u32) {
+        self.frame.blit_native(r, src, sw, sh, sx, sy);
+    }
 }

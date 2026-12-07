@@ -155,6 +155,9 @@ pub trait Canvas {
     /// Copy `r` (inside the screen) from `src`, a picture of rows of `stride` pixels whose pixel `(sx, sy)` lands
     /// at `(r.x, r.y)`. The caller has checked that the picture holds every pixel read.
     fn blit(&mut self, r: Rect, src: &[u16], stride: usize, sx: u32, sy: u32);
+    /// Copy `r` from a `sw x sh` picture stored in the panel's orientation (`Frame::blit_native_rect`): the measurement
+    /// of what a panel-native surface layout would cost (#632). Default: nothing (a canvas that cannot).
+    fn blit_native(&mut self, _r: Rect, _src: &[u16], _sw: u32, _sh: u32, _sx: u32, _sy: u32) {}
 }
 
 /// Rectangles are clipped to the screen here too, so a caller's slip writes nothing outside the panel.
@@ -170,6 +173,13 @@ impl Canvas for Frame<'_> {
         if !c.is_empty() {
             let (dx, dy) = ((c.x - r.x) as u32, (c.y - r.y) as u32);
             self.blit_rect(c.x as u32, c.y as u32, c.w, c.h, src, stride, sx + dx, sy + dy);
+        }
+    }
+    fn blit_native(&mut self, r: Rect, src: &[u16], sw: u32, sh: u32, sx: u32, sy: u32) {
+        let c = r.intersect(&Rect::SCREEN);
+        if !c.is_empty() {
+            let (dx, dy) = ((c.x - r.x) as u32, (c.y - r.y) as u32);
+            self.blit_native_rect(c.x as u32, c.y as u32, c.w, c.h, src, sw, sh, sx + dx, sy + dy);
         }
     }
 }
@@ -877,6 +887,26 @@ mod tests {
         assert!(calls.0.iter().all(|(fill, _)| !fill), "{:?}", calls.0);
         assert!(calls.0.len() <= 6, "{} copies: {:?}", calls.0.len(), calls.0);
         assert!(calls.0.iter().all(|(_, r)| r.w >= 140 && r.h >= 140), "a narrow copy: {:?}", calls.0);
+    }
+
+    /// A panel-native picture copied with `blit_native` shows the same as the upright picture through `blit`.
+    #[test]
+    fn a_native_picture_blits_to_the_same_pixels() {
+        let (w, h) = (90u32, 70u32);
+        let up = picture(w, h, 0x0C0C);
+        // Native: logical column c is the run at (w - 1 - c) * h, top to bottom.
+        let mut native = vec![0u16; (w * h) as usize];
+        for c in 0..w {
+            for r in 0..h {
+                native[((w - 1 - c) * h + r) as usize] = up[(r * w + c) as usize];
+            }
+        }
+        let (mut a, mut b) = (vec![SENTINEL; (WIDTH * HEIGHT) as usize], vec![SENTINEL; (WIDTH * HEIGHT) as usize]);
+        let r = Rect::new(-10, 650, w, h);
+        frame(&mut a).blit(r, &up, w as usize, 0, 0);
+        frame(&mut b).blit_native(r, &native, w, h, 0, 0);
+        assert!(a == b, "native and upright copies differ");
+        assert_eq!(at(&b, 0, 650), up[10]);
     }
 
     #[test]

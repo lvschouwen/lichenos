@@ -230,9 +230,39 @@ fn start() -> bool {
         CLIENTS[0].1.w * CLIENTS[0].1.h,
         CLIENTS[1].1.w * CLIENTS[1].1.h
     );
+    blit_probe(&s);
     // SAFETY: core 0's thread context, the first and only write before `poll` reads it.
     unsafe { *STATE.get() = Some(s) };
     true
+}
+
+/// One-shot measurement at start (team-lead, bench 1fc9bbf9: is the rotated blit's ~66 ns/px the destination buffer
+/// or the rotation?): client A's 400x400 picture copied rotated into FB0 and FB1, and panel-native into FB1, each
+/// timed without its write-back. Both buffers are fully damaged at start, so the first composes repaint them.
+fn blit_probe(s: &State) {
+    let Some(pic) = pixels_of(&s.mem, s.clients[0].id) else { return };
+    let r = Rect::new(0, 0, 400, 400);
+    let time = |fb: &mut ScanoutBuf, native: bool| {
+        let mut f = crate::dma::frame_mut(fb)?;
+        let t = crate::timebase::now_us();
+        if native {
+            f.blit_native(r, pic, 400, 400, 0, 0);
+        } else {
+            f.blit(r, pic, 400, 0, 0);
+        }
+        let us = crate::timebase::now_us() - t;
+        f.commit().then_some(us)
+    };
+    let got = display::with_both(|fb0, fb1| [time(fb0, false), time(fb1, false), time(fb1, true), time(fb1, false)]);
+    kcheck!(
+        "comp.probe",
+        lichen_kcore::check::Verdict::Info,
+        "160000 px copies: rotated into FB0 {:?} us, FB1 {:?} us, panel-native into FB1 {:?} us, rotated into FB1 again {:?} us",
+        got.map(|g| g[0]),
+        got.map(|g| g[1]),
+        got.map(|g| g[2]),
+        got.map(|g| g[3])
+    );
 }
 
 /// A start that failed half-way gives back the blocks it got. Always false.
