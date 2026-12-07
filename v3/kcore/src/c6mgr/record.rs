@@ -1,0 +1,95 @@
+//! The install record: two redundant records, one per 4 KB sector of its place in P4 sysdata, as boot-core's
+//! bootstate. The kernel erases and writes the older sector (the one `current` did not pick), the CRC last, and reads
+//! it back before it answers `Event::Record(true)`; a torn write leaves the other record standing. Because a record is
+//! written before the first erase of a session, a torn first write means nothing was erased yet.
+//!
+//! Layout (little-endian), `LEN` bytes from the sector start:
+//!
+//! | off | size | field |
+//! |---|---|---|
+//! | 0 | 4 | magic `LC6R` |
+//! | 4 | 4 | seq (the higher valid seq wins; sector 0 on a tie) |
+//! | 8 | 1 | version (1) |
+//! | 9 | 1 | install: 0 clean, 1 installing |
+//! | 10 | 1 | sessions used for fw_id (installing only; 0 when clean) |
+//! | 11 | 1 | reserved, 0 |
+//! | 12 | 4 | fw_id being installed (clean: the fw_id that last verified) |
+//! | 16 | 4 | reserved, 0 |
+//! | 20 | 4 | crc32 (`c6rom::crc32(0, ..)`, zlib) over bytes 0..20 |
+use crate::c6rom::crc32;
+
+pub const MAGIC: u32 = 0x5236_434C; // "LC6R" little-endian
+pub const VERSION: u8 = 1;
+pub const LEN: usize = 24;
+const CRC_AT: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Install {
+    /// No install in progress: the C6's flash is whatever image it holds, whole.
+    Clean,
+    /// A session began: the C6's flash may be partly erased or written and is never released without verifying.
+    Installing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Record {
+    pub seq: u32,
+    pub install: Install,
+    pub fw_id: u32,
+    pub sessions: u8,
+}
+
+impl Record {
+    pub fn encode(&self) -> [u8; LEN] {
+        let mut b = [0u8; LEN];
+        b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        b[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        b[8] = VERSION;
+        b[9] = match self.install {
+            Install::Clean => 0,
+            Install::Installing => 1,
+        };
+        b[10] = self.sessions;
+        b[12..16].copy_from_slice(&self.fw_id.to_le_bytes());
+        let crc = crc32(0, &b[..CRC_AT]);
+        b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    /// A record from a sector's first bytes, or None for an erased, torn or foreign one.
+    pub fn parse(b: &[u8]) -> Option<Record> {
+        let b = b.get(..LEN)?;
+        let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        if w(0) != MAGIC || b[8] != VERSION || b[11] != 0 || w(16) != 0 || w(CRC_AT) != crc32(0, &b[..CRC_AT]) {
+            return None;
+        }
+        let install = match b[9] {
+            0 => Install::Clean,
+            1 => Install::Installing,
+            _ => return None,
+        };
+        Some(Record { seq: w(4), install, fw_id: w(12), sessions: b[10] })
+    }
+
+    pub fn installing(&self) -> bool {
+        self.install == Install::Installing
+    }
+}
+
+/// The record in force and its sector: the higher valid seq, sector 0 on a tie.
+pub fn current(s0: Option<Record>, s1: Option<Record>) -> Option<(u8, Record)> {
+    match (s0, s1) {
+        (Some(a), Some(b)) if b.seq > a.seq => Some((1, b)),
+        (Some(a), _) => Some((0, a)),
+        (None, Some(b)) => Some((1, b)),
+        (None, None) => None,
+    }
+}
+
+/// The sector the next write goes to: the one not holding the record in force.
+pub fn next_sector(cur: Option<(u8, Record)>) -> u8 {
+    match cur {
+        Some((s, _)) => 1 - s,
+        None => 0,
+    }
+}

@@ -4,6 +4,7 @@
 
 pub mod account;
 pub mod c6bench;
+pub mod c6mgr;
 pub mod c6rom;
 pub mod check;
 pub mod console;
