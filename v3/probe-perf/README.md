@@ -34,6 +34,28 @@ clippy, every switch value, the refusals).
 load-ram's default timeout is 20 s: pass `--timeout 40` for a smoke run (it takes about 26 s) and `--timeout 120` for `all`. Plan a run at 120 s or less (`--secs` shortens it). It stops at the first flip, DMA fault, trap, panic or temperature at 85 C, records it as a failed point
 (`END fail`) and puts the PSRAM rail back.
 
+## Autoload (P3b, #648)
+
+`--autoload <spec>` turns on the P4 cache prefetch. The spec is `off` or canonical tokens joined by a plus sign, in this order:
+`l1d-miss|l1d-both`, `l2-miss|l2-both`, `ic-miss|ic-both`, `pre-l1d|pre-l2` (manual preload, used by the A/B stream kernel). One section over the
+probe's own PSRAM window (`perflab::window::AUTOLOAD_*`: the ring, the three 4 MB streams and the code copy; mapped, outside the #620 hole,
+64 KB guard each side, all host-tested); the other sections stay off. With a plain suite the knob is on for the whole run. Suites:
+
+| suite | what |
+|---|---|
+| `autoload` | `--ab N` (3..11, default 5) repeats, alternating A (autoload verified off) and B (the knob), A B, B A, A B ...: 13 kernels per arm-run (seq read/write/copy, random read, 8 MB chase, a 4 MB blockwise stream with manual preload in B when `pre-*`, 512 KB code from PSRAM, CRC of 256 KB, both cores, IRQ latency/jitter under PSRAM load). Prints `lab.ab.<kernel>` with median, min, max of each arm, `delta_pct` and a verdict (0 noise, 1 win, 2 loss: ranges do not overlap), then `lab.ab.summary`. Then the whole-chip integrity passes with the knob on. About 30 s for N = 5 plus `--secs` (default 10) |
+| `retain` | arms L2 miss autoload on one 64 KB section, prints END, then forces the ROM software system reset (the flash image boots with whatever is retained; recover with another load-ram run, no flash write) |
+| `retainhold` | the same without the self reset: waits for the host's reset |
+
+Every kernel checks its data against a reference that does not read memory (`ab::fill_*`) or against the first A arm; a mismatch is `END fail`
+(a failed point). `648.display` says frame render and DMA underruns are not measured: the probe has no DSI path.
+
+Safety: the first action of every image prints the LIVE autoload, section, preload and reset registers (`autoload live ...`, `648.autoload.live`)
+and the ROM reset reason, then writes everything off. `off_raw` (plain bounded writes, nothing printed) runs on every exit, trap (both cores)
+and panic and around every cache maintenance call; `648.autoload.off` reads it back before END. The retention suite is the one place that
+skips it (`648.autoload.retain`, Info). load-ram's own reset is an EN pulse, a full chip reset, so registers cannot survive it: the forced
+software system reset is the meaningful retention test, and its evidence is the flash image booting (or not) and the next image's live dump.
+
 ## Output
 
 `PERF <metric> key=value ...` (the #643 grammar, `v3/perf/README.md`): decimal values, the unit in the key name, the variant in the metric

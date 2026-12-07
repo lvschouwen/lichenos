@@ -209,3 +209,23 @@ pub fn run(cpu_mhz: u32) -> bool {
     perf("lab.dual.chase_loaded", &[("ns", Val::F2(loaded_ns as i64)), ("solo_ns", Val::F2(solo_ns as i64))]);
     true
 }
+
+/// For the A/B suite: start core 1 once (false if it does not answer).
+pub(crate) fn ab_start() -> bool {
+    start_core1()
+}
+
+/// Core 0 reads the 4 MB region three times while core 1 reads another: (core 0 MB/s, core 1 MB/s) in hundredths and the XOR of core
+/// 0's last pass (the data check), `None` if core 1 did not answer.
+pub(crate) fn ab_pair(mhz: u64) -> Option<(u32, u32, u32)> {
+    let read = cached(PSRAM_OFFSETS.read);
+    let (mut c0, mut x) = (0, 0);
+    let (c1, _) = with_core1(READ, mhz, || {
+        let t0 = ticks();
+        for _ in 0..C0_PASSES {
+            x = core::hint::black_box(read_words(read, REGION / 4));
+        }
+        c0 = mb_s_x100((C0_PASSES * REGION) as u64, ticks() - t0, TICK_HZ);
+    })?;
+    Some((c0 as u32, c1 as u32, x))
+}

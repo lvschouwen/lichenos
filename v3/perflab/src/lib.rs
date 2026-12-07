@@ -4,6 +4,8 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod ab;
+pub mod autoload;
 pub mod cfg;
 pub mod chase;
 pub mod dma;
@@ -18,3 +20,4 @@ pub mod rate;
 pub mod rng;
 pub mod stats;
 pub mod temp;
+pub mod window;

@@ -13,6 +13,8 @@ fn main() {
         ("LICHEN_PERF_LDO", "cal"),
         ("LICHEN_PERF_SUITE", "smoke"),
         ("LICHEN_PERF_SECS", "0"),
+        ("LICHEN_PERF_AUTOLOAD", "off"),
+        ("LICHEN_PERF_AB", "5"),
         ("LICHEN_PERF_ID", "dev"),
     ] {
         println!("cargo:rerun-if-env-changed={var}");

@@ -10,6 +10,7 @@
 
 use core::arch::global_asm;
 use lichen_kcore::check::{write_end, Verdict};
+use lichen_perflab::autoload::Knob;
 use lichen_perflab::cfg::{parse_ldo, parse_u32, Cfg};
 use lichen_perflab::dma::Burst;
 use lichen_perflab::l2::L2Cfg;
@@ -22,6 +23,8 @@ use lichen_platform_esp32p4::{clock, uart};
 
 #[macro_use]
 mod con;
+mod abrun;
+mod autoload;
 mod cores;
 mod cpu;
 mod dmabench;
@@ -51,6 +54,10 @@ const CFG: Cfg = Cfg {
         Some(s) => s,
         None => panic!("LICHEN_PERF_LDO must be cal or 1900"),
     },
+    autoload: match Knob::parse(env!("LICHEN_PERF_AUTOLOAD")) {
+        Some(k) => k,
+        None => panic!("LICHEN_PERF_AUTOLOAD must be off or canonical tokens (l1d-miss+l2-both+ic-miss+pre-l2 order)"),
+    },
 };
 const _: () = match CFG.check() {
     Ok(()) => {}
@@ -63,10 +70,17 @@ const SUITE: &str = env!("LICHEN_PERF_SUITE");
 static MPLL_READ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static START_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const SECS: u32 = num(parse_u32(env!("LICHEN_PERF_SECS")));
+/// A/B repeats of the autoload suite.
+const AB_RUNS: u32 = num(parse_u32(env!("LICHEN_PERF_AB")));
+const _: () = assert!(
+    AB_RUNS as usize >= lichen_perflab::ab::MIN_RUNS && AB_RUNS as usize <= lichen_perflab::ab::MAX_RUNS,
+    "LICHEN_PERF_AB out of range (see perflab/src/ab.rs)"
+);
 
 #[panic_handler]
 fn panic(i: &core::panic::PanicInfo) -> ! {
     hw::ldo_restore_raw();
+    autoload::off_raw();
     pl!("probe-perf: PANIC {i}");
     con::check("648.panic", Verdict::Fail, format_args!("panic"));
     finish()
@@ -82,6 +96,7 @@ extern "C" fn ptrap(mcause: usize) {
         return;
     }
     hw::ldo_restore_raw();
+    autoload::off_raw(); // before anything else on both cores: a prefetch must not outlive the trap
     let (e, t, hart): (usize, usize, usize);
     // SAFETY: reads of M-mode trap CSRs.
     unsafe {
@@ -102,8 +117,10 @@ extern "C" fn ptrap(mcause: usize) {
 /// The one way out. The rail first (a raw write, nothing printed before it), then its read-back, the last temperature, END.
 fn finish() -> ! {
     hw::ldo_restore_raw();
+    autoload::exit_raw();
     cores::report_core1_trap();
     hw::ldo_restore_verify();
+    autoload::finish();
     if hw::temp_available() {
         temp_checkpoint("lab.temp.end");
     }
@@ -114,6 +131,10 @@ fn finish() -> ! {
     uart::drain();
     let _ = write_end(&mut con::Con, con::end_reason());
     uart::drain();
+    if autoload::retained() && SUITE == "retain" {
+        // the retention probe's forced reset: the ROM software system reset the kernel itself uses (the LP domain survives it)
+        lichen_platform_esp32p4::rwdt::system_reset();
+    }
     loop {
         core::hint::spin_loop();
     }
@@ -276,6 +297,7 @@ fn config_report() -> bool {
             ("dma_burst_b", Val::U(burst as u64)),
             ("ldo_dref", Val::U(ldo.dref as u64)),
             ("ldo_mul", Val::U(ldo.mul as u64)),
+            ("autoload_off", Val::U(autoload::all_off() as u64)),
         ],
     );
     let ok = ps == CFG.psram_mhz
@@ -284,7 +306,8 @@ fn config_report() -> bool {
         && l2kb == CFG.l2.kb as usize * 1024
         && l2line == CFG.l2.line as usize
         && burst == CFG.burst.bytes()
-        && ldo.is(CFG.ldo);
+        && ldo.is(CFG.ldo)
+        && autoload::all_off(); // the knob is applied after this check, never before
     con::pass_if(
         ok,
         "648.config",
@@ -321,14 +344,45 @@ fn bring_up() -> bool {
     if CFG.ldo != Step::Calibrated && !hw::ldo_step(CFG.ldo) {
         return false;
     }
-    config_report()
+    config_report() && autoload_global()
+}
+
+/// Is this suite one that switches autoload itself (the A/B suite) or leaves it to the retention probe?
+const fn own_autoload() -> bool {
+    matches!(SUITE.as_bytes(), b"autoload" | b"retain" | b"retainhold")
+}
+
+/// The knob for the whole run of a plain suite (smoke, mem, ...): sections over the probe's window only, read back.
+fn autoload_global() -> bool {
+    if own_autoload() || !CFG.autoload.has_engine() {
+        return true;
+    }
+    let Some(plan) = ab_plan() else { return false };
+    let ok = autoload::apply(&plan);
+    con::pass_if(
+        ok,
+        "648.autoload.on",
+        format_args!("{} on for the whole run, window {:#x} + {:#x}", CFG.autoload, plan.window.0, plan.window.1),
+    );
+    ok
+}
+
+fn ab_plan() -> Option<lichen_perflab::autoload::Plan> {
+    use lichen_perflab::window::{AUTOLOAD_END, AUTOLOAD_START};
+    match lichen_perflab::autoload::plan(CFG.autoload, AUTOLOAD_START, AUTOLOAD_END - AUTOLOAD_START) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            con::check("648.autoload.plan", Verdict::Fail, format_args!("the window is refused: {e:?}"));
+            None
+        }
+    }
 }
 
 /// Seconds of integrity passes: the build option, else a default per suite.
 const fn integrity_secs() -> u32 {
     if SECS != 0 {
         SECS
-    } else if matches!(SUITE.as_bytes(), b"smoke") {
+    } else if matches!(SUITE.as_bytes(), b"smoke" | b"autoload") {
         10
     } else {
         60
@@ -339,10 +393,29 @@ fn suites() -> bool {
     let all = matches!(SUITE.as_bytes(), b"smoke" | b"all");
     let want = |s: &str| all || SUITE == s;
     if !(all
-        || matches!(SUITE.as_bytes(), b"config" | b"mem" | b"cpu" | b"irq" | b"dual" | b"dma" | b"integrity" | b"park"))
+        || matches!(
+            SUITE.as_bytes(),
+            b"config"
+                | b"mem"
+                | b"cpu"
+                | b"irq"
+                | b"dual"
+                | b"dma"
+                | b"integrity"
+                | b"park"
+                | b"autoload"
+                | b"retain"
+                | b"retainhold"
+        ))
     {
         con::check("648.suite", Verdict::Fail, format_args!("unknown suite {SUITE}"));
         return false;
+    }
+    if SUITE.starts_with("retain") {
+        return autoload::retain_arm();
+    }
+    if SUITE == "autoload" {
+        return autoload_suite();
     }
     if want("mem") && !membench::run() {
         return false;
@@ -366,6 +439,31 @@ fn suites() -> bool {
     !want("dual") || cores::run(CFG.cpu_mhz)
 }
 
+/// The A/B repeats, then the whole-chip integrity passes with the knob on (the sections cover the probe window; the rest of the chip,
+/// the hole included, must not notice), then off and verified.
+fn autoload_suite() -> bool {
+    con::check(
+        "648.display",
+        Verdict::Info,
+        format_args!("frame render and DMA underruns NOT MEASURED: probe-perf has no DSI path (no panel bring-up in a RAM-only probe)"),
+    );
+    let Some(plan) = ab_plan() else { return false };
+    let mhz = clock::measure_mhz().unwrap_or(CFG.cpu_mhz) as u64;
+    if !abrun::run(CFG.autoload, &plan, AB_RUNS as usize, mhz, CFG.l2.line) {
+        return false;
+    }
+    if !CFG.autoload.has_engine() {
+        return true;
+    }
+    if !autoload::apply(&plan) {
+        con::check("648.autoload.on", Verdict::Fail, format_args!("{} did not read back", CFG.autoload));
+        return false;
+    }
+    let ok = integrity::run(integrity_secs(), &mut || temp_checkpoint("lab.temp.integrity"));
+    autoload::off_raw();
+    ok
+}
+
 fn banner() {
     pl!("lichen-v3 {} platform esp32p4 perflab {CFG} (#648, RAM only)", env!("LICHEN_PERF_ID"));
 }
@@ -377,6 +475,9 @@ extern "C" fn pmain() -> ! {
     banner();
     banner();
     con::check("648.cfg", Verdict::Info, format_args!("{CFG} suite {SUITE}"));
+    // the first action on the hardware: what the cache controller holds right now, then everything off before the cache is touched
+    autoload::dump();
+    autoload::off_raw();
     if bring_up() {
         let ok = suites();
         let fails = mem::CACHE_FAILS.load(core::sync::atomic::Ordering::Relaxed);

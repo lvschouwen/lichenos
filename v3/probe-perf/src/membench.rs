@@ -36,7 +36,7 @@ pub(crate) fn write_words(base: usize, words: usize, v: u32) {
     }
 }
 #[inline(never)]
-fn copy_words(dst: usize, src: usize, words: usize) {
+pub(crate) fn copy_words(dst: usize, src: usize, words: usize) {
     let mut i = 0;
     while i < words {
         let (d, s) = (dst + i * 4, src + i * 4);
@@ -47,7 +47,7 @@ fn copy_words(dst: usize, src: usize, words: usize) {
     }
 }
 #[inline(never)]
-fn random_reads(base: usize, words: u32, n: u32, rng: &mut Rng) -> u32 {
+pub(crate) fn random_reads(base: usize, words: u32, n: u32, rng: &mut Rng) -> u32 {
     let mut s = 0u32;
     for _ in 0..n {
         s ^= rd(base + rng.below(words) as usize * 4);
@@ -56,7 +56,7 @@ fn random_reads(base: usize, words: u32, n: u32, rng: &mut Rng) -> u32 {
 }
 /// `hops` dependent loads along a ring that holds each next address.
 #[inline(never)]
-fn chase(start: usize, hops: u32) -> usize {
+pub(crate) fn chase(start: usize, hops: u32) -> usize {
     let mut p = start;
     let mut i = 0;
     while i < hops {
@@ -145,7 +145,7 @@ fn psram_random() {
 }
 
 /// Link `slots` slots of `stride` bytes at `base` into one random ring (next address stored in each slot), `perm` as scratch.
-fn build_ring(base: usize, stride: usize, perm: &mut [u32], rng: &mut Rng) {
+pub(crate) fn build_ring(base: usize, stride: usize, perm: &mut [u32], rng: &mut Rng) {
     sattolo(perm, rng);
     for (i, &next) in perm.iter().enumerate() {
         wr(base + i * stride, (base + next as usize * stride) as u32);
@@ -154,7 +154,7 @@ fn build_ring(base: usize, stride: usize, perm: &mut [u32], rng: &mut Rng) {
 
 /// Every slot must hold the address `perm` gives it. A mismatch after the cache was written back is a cached-path corruption (a failed
 /// point); the memory itself is read through the uncached alias to tell a lost write from a bad read.
-fn verify_ring(metric: &str, base: usize, stride: usize, perm: &[u32]) -> bool {
+pub(crate) fn verify_ring(metric: &str, base: usize, stride: usize, perm: &[u32]) -> bool {
     let (mut bad, mut first) = (0u32, [(0usize, 0u32, 0u32); 3]);
     for (i, &next) in perm.iter().enumerate() {
         let (exp, got) = ((base + next as usize * stride) as u32, rd(base + i * stride));

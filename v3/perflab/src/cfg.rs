@@ -1,5 +1,6 @@
 //! The matrix of #648 as one validated configuration. The probe parses it from build-time options (`LICHEN_PERF_*`) in a const
 //! context, so an impossible combination does not build.
+use crate::autoload::Knob;
 use crate::dma::Burst;
 use crate::l2::{self, L2Cfg};
 use crate::ldo::Step;
@@ -12,6 +13,7 @@ pub struct Cfg {
     pub l2: L2Cfg,
     pub burst: Burst,
     pub ldo: Step,
+    pub autoload: Knob,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refuse {
@@ -21,8 +23,14 @@ pub enum Refuse {
 }
 
 impl Cfg {
-    pub const DEFAULT: Cfg =
-        Cfg { cpu_mhz: 360, psram_mhz: 120, l2: L2Cfg { kb: 256, line: 64 }, burst: Burst::B32, ldo: Step::Calibrated };
+    pub const DEFAULT: Cfg = Cfg {
+        cpu_mhz: 360,
+        psram_mhz: 120,
+        l2: L2Cfg { kb: 256, line: 64 },
+        burst: Burst::B32,
+        ldo: Step::Calibrated,
+        autoload: Knob::OFF,
+    };
     /// CPU 360 or 400, PSRAM 120, 160 or 200, L2 as `L2Cfg::check`.
     pub const fn check(&self) -> Result<(), Refuse> {
         if !(self.cpu_mhz == 360 || self.cpu_mhz == 400) {
@@ -46,6 +54,7 @@ impl Cfg {
             && self.l2.line == 64
             && matches!(self.burst, Burst::B32)
             && matches!(self.ldo, Step::Calibrated)
+            && self.autoload.is_off()
     }
 }
 /// The tag that goes into image file names and banners, so a stale variant cannot be loaded for another: `cpu360-ps120-l2k256l64-dma32-ldocal`.
@@ -53,13 +62,14 @@ impl fmt::Display for Cfg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "cpu{}-ps{}-l2k{}l{}-dma{}-ldo{}",
+            "cpu{}-ps{}-l2k{}l{}-dma{}-ldo{}-al-{}",
             self.cpu_mhz,
             self.psram_mhz,
             self.l2.kb,
             self.l2.line,
             self.burst.bytes(),
-            self.ldo.name()
+            self.ldo.name(),
+            self.autoload
         )
     }
 }
@@ -99,7 +109,7 @@ mod tests {
     fn the_default_is_production_and_valid() {
         assert_eq!(Cfg::DEFAULT.check(), Ok(()));
         assert!(Cfg::DEFAULT.is_default());
-        assert_eq!(Cfg::DEFAULT.to_string(), "cpu360-ps120-l2k256l64-dma32-ldocal");
+        assert_eq!(Cfg::DEFAULT.to_string(), "cpu360-ps120-l2k256l64-dma32-ldocal-al-off");
     }
 
     #[test]
@@ -114,6 +124,9 @@ mod tests {
         assert_eq!(Cfg { l2: L2Cfg { kb: 512, line: 128 }, ..d }.check(), Ok(()));
         assert!(!Cfg { burst: Burst::B64, ..d }.is_default());
         assert!(!Cfg { ldo: Step::Mv1900, ..d }.is_default());
+        let al = Cfg { autoload: Knob::RETAIN, ..d };
+        assert!(!al.is_default());
+        assert_eq!(al.to_string(), "cpu360-ps120-l2k256l64-dma32-ldocal-al-l2-miss");
     }
 
     #[test]

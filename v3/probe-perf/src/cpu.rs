@@ -48,7 +48,7 @@ const ROM_CACHE_INVALIDATE_ADDR: usize = 0x4FC0_03E4;
 const MAP_ICACHE: u32 = 0b11; // CACHE_MAP_L1_ICACHE_0 | _1
 
 /// Make code just written at `addr` runnable: data cache written back, instruction cache dropped for the range, pipeline refetch.
-fn make_code_visible(addr: usize, len: usize) {
+pub(crate) fn make_code_visible(addr: usize, len: usize) {
     wb_inv(addr, len);
     // SAFETY: the ROM's Cache_Invalidate_Addr(map, addr, size), then fence.i; the range holds code the caller just wrote.
     unsafe {
@@ -100,6 +100,31 @@ fn alu() {
         black_box(f(N));
     });
     report_code("lab.cpu.alu.code_psram", N as u64 * ALU_INSTR, m);
+}
+
+/// The A/B suite's code kernel: `adds` dependent adds and a `ret` written at `addr` (PSRAM, cached alias), made visible. False if it
+/// does not fit the `words` the caller owns.
+pub(crate) fn code_write(addr: usize, adds: usize, words: usize) -> bool {
+    // SAFETY: `addr` is a mapped window with room for `words` words (the caller's window table).
+    let code = unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, words) };
+    if straight_line(code, adds).is_none() {
+        return false;
+    }
+    make_code_visible(addr, (adds + 1) * 4);
+    true
+}
+/// Run that code `calls` times from cold caches (written back and dropped first, instruction cache too): cycles per instruction
+/// in hundredths.
+pub(crate) fn code_cold_rate(addr: usize, adds: usize, calls: u32) -> u64 {
+    make_code_visible(addr, (adds + 1) * 4);
+    // SAFETY: the words are `add t0, t0, t1` and a `ret`, written by `code_write`: a leaf function that clobbers t0 only.
+    let f: extern "C" fn() = unsafe { core::mem::transmute(addr) };
+    let (cycles, _) = timed(|| {
+        for _ in 0..calls {
+            f();
+        }
+    });
+    ratio_x100(cycles as u64, adds as u64 * calls as u64)
 }
 
 /// Straight-line code of `adds` dependent adds, called `calls` times: with more code than the L1 instruction cache (16 KB) every call

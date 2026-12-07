@@ -41,10 +41,25 @@ variants=(
   "--dma 64"
   "--dma 128"
   "--ldo 1900"
+  "--autoload l1d-miss"
+  "--l2line 128 --autoload l2-both"
+  "--l2line 128 --autoload l1d-both+l2-both+ic-both+pre-l1d"
 )
 for v in "${variants[@]}"; do
   # shellcheck disable=SC2086
   out=$(./probe-perf/build.sh $v --suite all)
+  echo "$out"
+  elf=${out#*: }
+  elf=${elf%.bin *}.elf
+  python3 -I tools/check_image.py --ram-text "$elf"
+done
+
+step "images: the autoload A/B and retention suites"
+for v in "--l2line 128 --suite autoload --autoload l1d-both+l2-miss --ab 5" \
+  "--l2line 128 --suite autoload --autoload pre-l2 --ab 3" "--suite autoload --autoload off --ab 11" \
+  "--suite retain" "--suite retainhold"; do
+  # shellcheck disable=SC2086
+  out=$(./probe-perf/build.sh $v)
   echo "$out"
   elf=${out#*: }
   elf=${elf%.bin *}.elf
@@ -60,6 +75,11 @@ refused=(
   "--l2kb 64:impossible"
   "--ldo 1950:must be cal or 1900"
   "--dma 16:must be 32, 64 or 128"
+  "--autoload l2-both+l1d-miss:canonical tokens"
+  "--autoload l2-hit:canonical tokens"
+  "--autoload on:canonical tokens"
+  "--ab 2:LICHEN_PERF_AB out of range"
+  "--ab 12:LICHEN_PERF_AB out of range"
 )
 for r in "${refused[@]}"; do
   args=${r%%:*}

@@ -80,7 +80,8 @@ enum Load {
     PsramRandom,
 }
 
-fn run_load(metric: &str, load: Load) -> bool {
+/// One run of the 1 kHz interrupt with `load` on core 0: the statistics, `None` if the interrupts stalled (already reported).
+fn sample(metric: &str, load: Load) -> Option<lichen_perflab::irq::IrqStats> {
     N.store(0, Relaxed);
     let start = clint::mtime() + 4 * period() as u64; // a few ms to get going before the first interrupt
     TARGET_LO.store(start as u32, Relaxed);
@@ -114,16 +115,33 @@ fn run_load(metric: &str, load: Load) -> bool {
             Verdict::Fail,
             format_args!("{metric}: only {} of {SAMPLES} interrupts in 3 s", N.load(Relaxed)),
         );
-        return false;
+        return None;
     }
-    report(metric)
-}
-
-fn report(metric: &str) -> bool {
     // SAFETY: interrupts are off, so the handler no longer writes LAT and GAP; sorting LAT in place is fine.
     let (lat, gap) = unsafe { (&mut *core::ptr::addr_of_mut!(LAT), &*core::ptr::addr_of!(GAP)) };
     // the first gap runs from the arming, not from an interrupt: it is left out
-    let Some(s) = irq_stats(lat, &gap[1..], period() as u64) else { return false };
+    irq_stats(lat, &gap[1..], period() as u64)
+}
+
+fn run_load(metric: &str, load: Load) -> bool {
+    match sample(metric, load) {
+        Some(s) => {
+            report(metric, &s);
+            true
+        }
+        None => false,
+    }
+}
+
+/// For the A/B suite: (latency median, latency max, jitter max) in ns under random PSRAM reads on core 0. `ab_setup` first.
+pub(crate) fn ab_sample() -> Option<(u32, u32, u32)> {
+    let s = sample("lab.ab.irq", Load::PsramRandom)?;
+    let hz = HZ.load(Relaxed) as u64;
+    let ns = |t: u64| ticks_to_ns(t, hz) as u32;
+    Some((ns(s.latency.median as u64), ns(s.latency.max as u64), ns(s.jitter)))
+}
+
+fn report(metric: &str, s: &lichen_perflab::irq::IrqStats) {
     let hz = HZ.load(Relaxed) as u64;
     let ns = |t: u64| Val::U(ticks_to_ns(t, hz));
     perf(
@@ -139,12 +157,15 @@ fn report(metric: &str) -> bool {
             ("samples", Val::U(SAMPLES as u64)),
         ],
     );
-    true
 }
 
-pub fn run() -> bool {
-    crate::con::begin("irq");
+/// The timer accuracy and the CLIC line, once, for the A/B suite.
+pub(crate) fn ab_setup() {
     accuracy();
+    setup_line();
+}
+
+fn setup_line() {
     clic::configure(LINE, clic::ATTR_M_LEVEL, clic::CTL_MAX);
     let thresh = clic::set_threshold(0);
     clic::set_enabled(LINE, true);
@@ -154,6 +175,12 @@ pub fn run() -> bool {
         Verdict::Info,
         format_args!("clic line {LINE}: ip/ie/attr/ctl {line:02x?}, threshold {thresh}"),
     );
+}
+
+pub fn run() -> bool {
+    crate::con::begin("irq");
+    accuracy();
+    setup_line();
     wb_inv(cached(PSRAM_OFFSETS.chase), 8 << 20);
     let ok = run_load("lab.irq.idle", Load::Idle) && run_load("lab.irq.psram_load", Load::PsramRandom);
     clic::set_enabled(LINE, false);
