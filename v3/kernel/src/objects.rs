@@ -36,6 +36,10 @@ pub fn now_us() -> u64 {
 
 /// The time moved on (a tick, or core 1's idle wait): due timers fire, expired waits end.
 pub fn expire(k: &mut Kernel) {
+    // dead shared-memory blocks the last reap could not give back (a window was still loaded, #626)
+    if k.objects.shm.pending() {
+        crate::shm::sync(k);
+    }
     // the tick path: nothing armed and nobody waiting with a deadline costs no clock read
     if !k.objects.pending() {
         return;
@@ -61,10 +65,14 @@ pub fn ended(k: &mut Kernel, i: usize) {
 /// objects or the handle table. No Ended notice: the last process's end sent one already.
 pub fn release(k: &mut Kernel, i: usize) {
     k.objects.release_proc(i, &mut k.handles);
+    crate::shm::sync(k);
 }
 
 /// The handlers of the object calls `gate` passed (`obj` is the checked handle argument): None for any other call.
 pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Obj>) -> Option<Step> {
+    if let Some(v) = crate::shm::call(k, cur, nr, a, obj) {
+        return Some(Step::Done(v));
+    }
     // the calls below that take a handle always have one (`gate` checked it); the rest never read `o`
     let o = obj.unwrap_or(Obj { kind: lichen_abi::rights::Kind::Legacy, rights: 0, object: 0, badge: 0 });
     let (ob, h) = (&mut k.objects, &mut k.handles);
@@ -72,7 +80,12 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Ob
     let done = Step::Done;
     Some(match nr {
         sys::SLEEP => ob.sleep(cur, a[0] as u32, now_us()),
-        sys::HANDLE_CLOSE => done(ob.close(cur, a[0], h)),
+        sys::HANDLE_CLOSE => {
+            let r = ob.close(cur, a[0], h);
+            // closing the handle a window was mapped through, or the REVOKE handle, changes views (#626)
+            crate::shm::sync(k);
+            done(r)
+        }
         sys::HANDLE_DUP => done(ob.dup(cur, o, a[1] as u32, h)),
         sys::HANDLE_INFO => done(lichen_abi::rights::info(o.kind, o.rights)),
         sys::NOTIFY_CREATE => done(ob.notify_create(cur, h)),

@@ -7,6 +7,21 @@ pub fn pick_next(n: usize, current: usize, idle: Option<usize>, runnable: impl F
     (1..=n).map(|step| (current + step) % n).find(|&i| Some(i) != idle && runnable(i)).or(idle)
 }
 
+/// `pick_next` with CPU shares (#626): a process over its share (`over(i)`) runs only when no process within its share
+/// is runnable, so a hog cannot starve the others, yet a lone app still gets the whole CPU (work conserving) and the
+/// idle process still runs only when nothing else can.
+pub fn pick_shared(
+    n: usize,
+    current: usize,
+    idle: Option<usize>,
+    runnable: impl Fn(usize) -> bool,
+    over: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    // idle is always Ready, so it is kept out of the within-share round robin: it runs only when nothing else can
+    pick_next(n, current, None, |i| Some(i) != idle && runnable(i) && !over(i))
+        .or_else(|| pick_next(n, current, idle, &runnable))
+}
+
 /// One tick charged to a process with `ticks` so far (after this tick) and `budget`: true when it is over budget and
 /// must end. No budget means it may run for ever (the idle process, the harness's app B).
 pub fn over_budget(ticks: u32, budget: Option<u32>) -> bool {
@@ -85,6 +100,27 @@ impl core::fmt::Display for EndLine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_over_its_share_waits_for_the_others_but_not_for_idle() {
+        let ready = |i: usize| i < 3;
+        // 0 is over: 1 and 2 run, round robin
+        assert_eq!(pick_shared(4, 2, Some(3), ready, |i| i == 0), Some(1));
+        assert_eq!(pick_shared(4, 1, Some(3), ready, |i| i == 0), Some(2));
+        assert_eq!(pick_shared(4, 2, Some(3), ready, |i| i == 0), Some(1), "never 0 while 1 can run");
+        // everyone over: the hogs still run before idle (a lone app keeps the whole CPU)
+        assert_eq!(pick_shared(4, 0, Some(3), ready, |_| true), Some(1));
+        assert_eq!(pick_shared(4, 0, Some(3), |_| false, |_| true), Some(3), "nothing ready: idle");
+        assert_eq!(pick_shared(4, 0, None, |_| false, |_| false), None);
+        // rev-626 M1: idle is Ready too, and must not take turns with apps that are within their share
+        let all = |_: usize| true;
+        let mut at = 0;
+        for _ in 0..6 {
+            at = pick_shared(4, at, Some(3), all, |_| false).unwrap();
+            assert_ne!(at, 3, "idle only when nothing else can run");
+        }
+        assert_eq!(pick_shared(4, 0, Some(3), all, |i| i < 3), Some(1), "all over: they still run before idle");
+    }
 
     #[test]
     fn an_end_survives_the_mailbox() {

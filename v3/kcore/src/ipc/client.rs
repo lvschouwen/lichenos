@@ -220,6 +220,8 @@ impl<const P: usize> Client<P> {
         let moved = match rights {
             Some(r) => {
                 let (orig, slot) = h.lend(p, c.handle as usize).ok_or(err::EBADF)?;
+                // a window mapped through the handle goes now: while lent the value is no handle (#626)
+                o.shm.handle_gone(p, c.handle);
                 x.lent = Some((orig, slot));
                 Moved { kind: orig.kind as u8, object: orig.object, rights: r }
             }

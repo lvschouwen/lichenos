@@ -16,11 +16,9 @@ read_csr!(mtval, "mtval");
 read_csr!(mepc, "mepc");
 // mcycle, low word on RV32 (callers time short spans with wrapping_sub). The stamp in trap.S is the same counter.
 read_csr!(mcycle, "mcycle");
-#[cfg(all(feature = "esp32p4", feature = "check"))]
 read_csr!(mcycleh, "mcycleh");
 
 /// The whole 64-bit mcycle: high, low, high again until the high word did not move between the reads.
-#[cfg(all(feature = "esp32p4", feature = "check"))]
 pub fn mcycle64() -> u64 {
     loop {
         let hi = mcycleh();

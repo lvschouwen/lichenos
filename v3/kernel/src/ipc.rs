@@ -147,6 +147,8 @@ fn start(k: &mut Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<
         return Err(err::EAGAIN); // its bounce buffer is still lent (cannot happen: a caller with a call in flight is blocked)
     }
     let req = k.ipc.begin(cur, kind, &call, &mut k.handles, &mut k.objects)?;
+    // a handle lent to this call takes its window with it (#626)
+    crate::shm::sync(k);
     let p = &k.procs[cur];
     let who = k.ipc.caller(cur, p.pid, p.grant.caps, p.grant.services, call.ep);
     // SAFETY: `cur` has no call in flight (checked above, `begin` refuses a second), so this hart owns its buffer.

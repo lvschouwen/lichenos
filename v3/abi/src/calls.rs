@@ -16,6 +16,10 @@ pub enum Ret {
     /// `PAIR_ERR_HI` with a0 in the error range (`pair_result`). A u64 of microseconds never reaches that high word,
     /// and a kernel without the call leaves a1 alone, so ENOSYS reads as an error too. Call it through `syscall6`.
     Pair,
+    /// SHM_MAP (#626): a0 = the address, or an error code in [-4095, -1]; on success a1 = the mapped length in bytes,
+    /// on an error a1 is left as the caller passed it. An address is not a u64 half, so it is not `Pair`. Call it
+    /// through `syscall6`.
+    AddrLen,
     /// Never returns (EXIT).
     NoReturn,
 }
@@ -85,7 +89,7 @@ pub const TABLE: [Call; sys::COUNT] = [
     h(c(sys::TIMER_CANCEL, "timer_cancel(h)", 1, Value, feat::TIMER), 0, Some(Timer), CONTROL),
     c(sys::SHM_CREATE, "shm_create(len)", 1, Handle, feat::SHM),
     // the minimum; prot WRITE needs WRITE too (`shm_map_needs`)
-    h(c(sys::SHM_MAP, "shm_map(h, prot) -> addr", 2, Value, feat::SHM), 0, Some(Shm), MAP | READ),
+    h(c(sys::SHM_MAP, "shm_map(h, prot) -> addr, len in a1", 2, AddrLen, feat::SHM), 0, Some(Shm), MAP | READ),
     h(c(sys::SHM_UNMAP, "shm_unmap(h)", 1, Value, feat::SHM), 0, Some(Shm), MAP),
     h(c(sys::SHM_REVOKE, "shm_revoke(h)", 1, Value, feat::SHM), 0, Some(Shm), REVOKE),
     c(sys::EP_CREATE, "ep_create()", 0, Handle, feat::IPC),

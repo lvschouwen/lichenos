@@ -1,0 +1,355 @@
+//! Shared-memory objects and their windows (#626). Pure logic: the kernel (`kernel/src/shm.rs`) supplies the memory
+//! (`Backing`), applies each process's windows to its PMP view (`take_dirty`, `windows_of`), and reaps dead objects.
+//!
+//! - **An object** is one naturally aligned block (a power of two of at least `PAGE`: one NAPOT entry) behind `Kind::Shm`
+//!   handles. Every handle is one reference. The creator's handle holds REVOKE and never moves (`rights::derive`).
+//! - **A window** is one of a process's four free PMP entries (`pmp::WINDOW_FIRST..`), taken by SHM_MAP and given back by
+//!   SHM_UNMAP, by closing or transferring the handle it was mapped through, by revocation, and by the process's end.
+//!   A process maps an object once (EBUSY), and a fifth window is ENOSPC.
+//! - **Revocation** (SHM_REVOKE, or the end or close of the REVOKE handle) removes every window of the object at once.
+//!   Handles and tables are per hart, so every holder is on the hart that runs the call: the kernel reloads the current
+//!   process's PMP view before it returns to U (`take_dirty`), and a holder that is not running loads its view without
+//!   the window at its next switch. Its handle then answers EREVOKED on SHM_MAP until closed.
+//! - **Memory** goes back only when the last handle is gone (`Dead`) and the backing says nothing can reach it
+//!   (`Backing::free`); until then the creator stays charged, and `reap` retries.
+//! - **Quota:** the bytes of the objects a process created (rounded up to the block), against `Limits::shm_max`.
+use crate::handles::{Handles, Obj};
+use crate::pmp::{Region, R, W, WINDOWS};
+use lichen_abi::calls::{prot, shm_map_needs};
+use lichen_abi::err;
+use lichen_abi::rights::{self, Kind};
+
+/// Smallest block (the PMP granule at 128 B is finer; a page keeps the zeroing and the pool simple).
+pub const PAGE: u32 = 4096;
+/// Objects per hart. A full table answers ENOSPC.
+pub const OBJECTS: usize = 8;
+/// Objects one process may create until palloc backs SHM (rev-626 M3): half the table, so one app cannot take the
+/// hart's whole pool from every other process. ENOSPC past it.
+pub const PER_PROC_OBJECTS: usize = OBJECTS / 2;
+const NOBODY: u8 = u8::MAX;
+const NO_OBJ: u8 = u8::MAX;
+
+/// Where the memory comes from: the kernel's pool today, palloc once SHM calls reach core 0 (#625 group b path).
+pub trait Backing {
+    /// A zeroed block of exactly `len` bytes (a power of two, at least `PAGE`), aligned to `len`: (token, address).
+    fn alloc(&mut self, len: u32) -> Option<(u32, u32)>;
+    /// Give the block (as `alloc` returned it, `len` bytes) back, zeroed. False: something may still reach it; nothing was freed, `reap` asks again.
+    fn free(&mut self, token: u32, len: u32) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Free,
+    Live,
+    /// Revoked: no window, no new map; handles stay until closed.
+    Revoked,
+    /// No handle left; the block waits for `Backing::free`.
+    Dead,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Object {
+    state: State,
+    refs: u16,
+    creator: u8,
+    len: u32,
+    base: u32,
+    token: u32,
+}
+const FREE: Object = Object { state: State::Free, refs: 0, creator: NOBODY, len: 0, base: 0, token: 0 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Win {
+    obj: u8,
+    /// The handle value the window was mapped through: closing or moving that handle ends it.
+    handle: u32,
+    write: bool,
+}
+const NO_WIN: Win = Win { obj: NO_OBJ, handle: 0, write: false };
+
+/// What a process holds, for MEMINFO and the tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Objects it created that still hold memory, and their bytes (charged against `shm_max`).
+    pub objects: u8,
+    pub bytes: u32,
+    /// Windows it has mapped and their bytes.
+    pub windows: u8,
+    pub mapped: u32,
+}
+
+/// One hart's shared-memory objects and the windows of its `P` processes.
+pub struct Shm<const P: usize> {
+    obj: [Object; OBJECTS],
+    win: [[Win; WINDOWS]; P],
+    /// Bytes charged to each creator.
+    charged: [u32; P],
+    /// Processes whose windows changed since `take_dirty` (bit p).
+    dirty: u32,
+}
+
+impl<const P: usize> Default for Shm<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const P: usize> Shm<P> {
+    const _FITS: () = assert!(P <= 32 && P < NOBODY as usize, "the dirty mask is 32 bits, NOBODY is 255");
+
+    pub const fn new() -> Self {
+        Self { obj: [FREE; OBJECTS], win: [[NO_WIN; WINDOWS]; P], charged: [0; P], dirty: 0 }
+    }
+
+    /// `new()` written into `p` field by field (no table on a stack, as `Objects::init_at`).
+    ///
+    /// # Safety
+    /// `p` is valid for writes and aligned, and nothing holds a reference into it.
+    pub unsafe fn init_at(p: *mut Self) {
+        use core::ptr::addr_of_mut as at;
+        // SAFETY: every write goes to one field or one element of an array field of `*p` (caller's contract).
+        unsafe {
+            let o = at!((*p).obj).cast::<Object>();
+            (0..OBJECTS).for_each(|i| o.add(i).write(FREE));
+            let w = at!((*p).win).cast::<[Win; WINDOWS]>();
+            (0..P).for_each(|i| w.add(i).write([NO_WIN; WINDOWS]));
+            let c = at!((*p).charged).cast::<u32>();
+            (0..P).for_each(|i| c.add(i).write(0));
+            at!((*p).dirty).write(0);
+        }
+    }
+
+    /// SHM_CREATE(len) for `owner`, whose quota is `max` bytes: a handle with every SHM right (REVOKE included).
+    /// EINVAL for an empty or absurd length, ENOMEM past the quota or when the backing is out of memory, ENOSPC when
+    /// the object table is full, EMFILE when the handle table is (nothing is left allocated then).
+    pub fn create(&mut self, owner: usize, len: u32, max: u32, b: &mut impl Backing, h: &mut Handles<P>) -> isize {
+        if owner >= P || len == 0 || len > 1 << 30 {
+            return err::EINVAL;
+        }
+        let len = len.next_power_of_two().max(PAGE);
+        if self.charged[owner].saturating_add(len) > max {
+            return err::ENOMEM;
+        }
+        if self.obj.iter().filter(|o| o.state != State::Free && o.creator as usize == owner).count() >= PER_PROC_OBJECTS
+        {
+            return err::ENOSPC;
+        }
+        let Some(i) = self.obj.iter().position(|o| o.state == State::Free) else { return err::ENOSPC };
+        let v = h.create(owner, Kind::Shm, Kind::Shm.create(), i as u16);
+        if v < 0 {
+            return v;
+        }
+        let Some((token, base)) = b.alloc(len) else {
+            h.remove(owner, v as usize);
+            return err::ENOMEM;
+        };
+        self.obj[i] = Object { state: State::Live, refs: 1, creator: owner as u8, len, base, token };
+        self.charged[owner] += len;
+        v
+    }
+
+    /// One more handle names object `i` (a dup, or a transfer's new handle).
+    pub fn acquire(&mut self, i: u16) {
+        if let Some(o) = self.obj.get_mut(i as usize) {
+            o.refs += 1;
+        }
+    }
+
+    /// A handle naming `o` is gone (its window was taken by `handle_gone`). The REVOKE handle going revokes the object
+    /// for everyone; the last handle makes the block ready to be given back.
+    pub fn release(&mut self, o: Obj) {
+        let i = o.object as usize;
+        if i >= OBJECTS {
+            return;
+        }
+        if o.rights & rights::REVOKE != 0 {
+            self.revoke_idx(i);
+        }
+        let s = &mut self.obj[i];
+        s.refs = s.refs.saturating_sub(1);
+        if s.refs == 0 && s.state != State::Free {
+            s.state = State::Dead;
+        }
+    }
+
+    /// `owner`'s handle `hv` is closed or moved: a window mapped through it goes.
+    pub fn handle_gone(&mut self, owner: usize, hv: u32) {
+        if let Some(w) = self.win.get_mut(owner).and_then(|w| w.iter_mut().find(|w| w.obj != NO_OBJ && w.handle == hv))
+        {
+            *w = NO_WIN;
+            self.dirty |= 1 << owner;
+        }
+    }
+
+    /// SHM_MAP(h, prot): the address of the window. `o` is the checked handle (MAP and READ), `hv` its value.
+    /// EINVAL for a bad prot, EPERM when WRITE is asked without the right, EREVOKED for a revoked object, EBUSY when
+    /// `owner` already maps the object, ENOSPC when all four windows are taken.
+    pub fn map(&mut self, owner: usize, o: Obj, hv: u32, p: u32) -> isize {
+        let need = match shm_map_needs(p) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if !rights::allows(o.rights, need) {
+            return err::EPERM;
+        }
+        let Some(s) = self.obj.get(o.object as usize) else { return err::EBADF };
+        match s.state {
+            State::Live => {}
+            State::Revoked => return err::EREVOKED,
+            _ => return err::EBADF,
+        }
+        let Some(wins) = self.win.get_mut(owner) else { return err::EINVAL };
+        if wins.iter().any(|w| w.obj as u16 == o.object) {
+            return err::EBUSY;
+        }
+        let Some(slot) = wins.iter_mut().find(|w| w.obj == NO_OBJ) else { return err::ENOSPC };
+        *slot = Win { obj: o.object as u8, handle: hv, write: p & prot::WRITE != 0 };
+        self.dirty |= 1 << owner;
+        s.base as isize
+    }
+
+    /// The mapped length of the object `o` names (SHM_MAP's a1), 0 for a stale one.
+    pub fn len_of(&self, o: Obj) -> u32 {
+        self.obj.get(o.object as usize).map_or(0, |s| s.len)
+    }
+
+    /// SHM_UNMAP: EINVAL when `owner` has no window on the object.
+    pub fn unmap(&mut self, owner: usize, o: Obj) -> isize {
+        let Some(w) = self.win.get_mut(owner).and_then(|w| w.iter_mut().find(|w| w.obj as u16 == o.object)) else {
+            return err::EINVAL;
+        };
+        *w = NO_WIN;
+        self.dirty |= 1 << owner;
+        0
+    }
+
+    /// SHM_REVOKE: every window of the object goes now, in every process; later maps answer EREVOKED. Idempotent.
+    pub fn revoke(&mut self, o: Obj) -> isize {
+        self.revoke_idx(o.object as usize);
+        0
+    }
+
+    fn revoke_idx(&mut self, i: usize) {
+        let Some(s) = self.obj.get_mut(i) else { return };
+        if s.state == State::Live {
+            s.state = State::Revoked;
+        }
+        for (p, wins) in self.win.iter_mut().enumerate() {
+            for w in wins.iter_mut().filter(|w| w.obj as usize == i) {
+                *w = NO_WIN;
+                self.dirty |= 1 << p;
+            }
+        }
+    }
+
+    /// Process `p` ended (after its handles were released): no window, no charge. What it created stays until the
+    /// last handle goes, charged to nobody, because the place's next process must start from zero.
+    pub fn release_proc(&mut self, p: usize) {
+        let Some(wins) = self.win.get_mut(p) else { return };
+        *wins = [NO_WIN; WINDOWS];
+        self.dirty |= 1 << p;
+        self.charged[p] = 0;
+        self.obj.iter_mut().filter(|o| o.creator as usize == p).for_each(|o| o.creator = NOBODY);
+    }
+
+    /// The processes whose windows changed since the last call (bit p): the kernel rebuilds their views.
+    pub fn take_dirty(&mut self) -> u32 {
+        core::mem::take(&mut self.dirty)
+    }
+
+    /// Process `p`'s windows as PMP regions (entries 4-7, by window slot).
+    pub fn windows_of(&self, p: usize) -> [Option<Region>; WINDOWS] {
+        let mut out = [None; WINDOWS];
+        let Some(wins) = self.win.get(p) else { return out };
+        for (r, w) in out.iter_mut().zip(wins) {
+            if let Some(o) = self.obj.get(w.obj as usize).filter(|o| w.obj != NO_OBJ && o.state == State::Live) {
+                *r = Some(Region {
+                    base: o.base,
+                    end: o.base as u64 + o.len as u64,
+                    perm: if w.write { R | W } else { R },
+                });
+            }
+        }
+        out
+    }
+
+    /// Dead objects are waiting for their memory to be given back.
+    pub fn pending(&self) -> bool {
+        self.obj.iter().any(|o| o.state == State::Dead)
+    }
+
+    /// Give back every dead object the backing can free now; the creator's charge ends with the memory. Returns how
+    /// many were freed.
+    pub fn reap(&mut self, b: &mut impl Backing) -> usize {
+        let mut n = 0;
+        for o in self.obj.iter_mut().filter(|o| o.state == State::Dead) {
+            if b.free(o.token, o.len) {
+                if let Some(c) = self.charged.get_mut(o.creator as usize) {
+                    *c = c.saturating_sub(o.len);
+                }
+                *o = FREE;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn usage(&self, p: usize) -> Usage {
+        let mut u = Usage::default();
+        for o in self.obj.iter().filter(|o| o.state != State::Free && o.creator as usize == p) {
+            (u.objects, u.bytes) = (u.objects + 1, u.bytes + o.len);
+        }
+        for w in self.win.get(p).into_iter().flatten().filter(|w| w.obj != NO_OBJ) {
+            (u.windows, u.mapped) = (u.windows + 1, u.mapped + self.obj[w.obj as usize].len);
+        }
+        u
+    }
+
+    /// Objects not free, for the leak checks.
+    pub fn live(&self) -> usize {
+        self.obj.iter().filter(|o| o.state != State::Free).count()
+    }
+}
+
+/// A naturally aligned power-of-two block allocator over `pages` pages at `base` (a multiple of the pool's size),
+/// pure bookkeeping: the kernel's `Backing` zeroes. First fit by size class, `pages` at most 32.
+#[derive(Clone, Copy, Debug)]
+pub struct Pool {
+    base: u32,
+    pages: u32,
+    used: u32,
+}
+
+impl Pool {
+    /// `pages` pages from `base`. None unless `pages` is a power of two up to 32 and `base` is aligned to the pool.
+    pub const fn new(base: u32, pages: u32) -> Option<Pool> {
+        if pages == 0 || pages > 32 || !pages.is_power_of_two() || !base.is_multiple_of(pages * PAGE) {
+            return None;
+        }
+        Some(Pool { base, pages, used: 0 })
+    }
+    /// A block of `len` bytes: its address, or None (not a power of two of at least a page, too big, or no room).
+    pub fn alloc(&mut self, len: u32) -> Option<u32> {
+        if !len.is_power_of_two() || len < PAGE || len / PAGE > self.pages {
+            return None;
+        }
+        let n = len / PAGE;
+        let mask = if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+        let at = (0..self.pages).step_by(n as usize).find(|&p| self.used & (mask << p) == 0)?;
+        self.used |= mask << at;
+        Some(self.base + at * PAGE)
+    }
+    /// Return the block at `addr` of `len` bytes (as `alloc` gave it).
+    pub fn free(&mut self, addr: u32, len: u32) {
+        let (n, at) = (len / PAGE, addr.wrapping_sub(self.base) / PAGE);
+        if len.is_power_of_two() && len >= PAGE && at + n <= self.pages {
+            self.used &= !(if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << at });
+        }
+    }
+    pub fn free_bytes(&self) -> u32 {
+        (self.pages - self.used.count_ones()) * PAGE
+    }
+}
+
+#[cfg(test)]
+mod tests;

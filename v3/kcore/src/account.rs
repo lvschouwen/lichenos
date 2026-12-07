@@ -43,6 +43,39 @@ impl Meter {
     }
 }
 
+/// A process's CPU share (#626, `Limits::cpu_permille`): in each window of `WINDOW` cycles of wall clock it may use
+/// `permille / 1000` of them; past that it is *over* until the window ends. Over only demotes it behind the processes
+/// that are within their share (`sched::pick_shared`): it is the order, not a cap on a machine with nothing else to
+/// run, so a runaway SD app cannot starve a system app yet a lone app keeps the whole CPU. `permille` 1000 or 0 (none
+/// set) is never over.
+pub const WINDOW: u64 = 1 << 24;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Share {
+    permille: u16,
+    start: u64,
+    base: u64,
+}
+impl Share {
+    pub const UNLIMITED: Share = Share { permille: 1000, start: 0, base: 0 };
+    pub const fn new(permille: u16) -> Share {
+        Share { permille, start: 0, base: 0 }
+    }
+    /// Move the window on to `now` (wall cycles, a 64-bit count that does not wrap in practice) with the process's
+    /// cycles so far: a new window starts at the multiple of `WINDOW` `now` is in, with nothing used.
+    pub fn roll(&mut self, now: u64, used: u64) {
+        let start = now - now % WINDOW;
+        if start != self.start {
+            (self.start, self.base) = (start, used);
+        }
+    }
+    /// Over its share in the current window. `roll` first.
+    pub fn over(&self, used: u64) -> bool {
+        self.permille != 0
+            && self.permille < 1000
+            && used.saturating_sub(self.base) >= WINDOW / 1000 * self.permille as u64
+    }
+}
+
 /// A trap that blocks its caller (a forwarded syscall, #619): the kernel's work for it up to `now` (trap entry,
 /// validation, the copy, the mailbox push) is the caller's, like a syscall that returns at once, and the kernel's own
 /// time starts at `now`. Without it a flood of blocking calls would run unmetered in the kernel's time.
@@ -73,6 +106,47 @@ pub fn reclaim_ranges(slot: &Slot, image_len: usize) -> [(usize, usize); 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_is_a_slice_of_each_window() {
+        let mut s = Share::new(250);
+        s.roll(100, 0);
+        assert!(!s.over(0));
+        assert!(!s.over(WINDOW / 4 - WINDOW / 1000), "just under 250 permille");
+        assert!(s.over(WINDOW / 4), "at it");
+        // a new window forgives what the last one used; the counter keeps running
+        s.roll(WINDOW + 5, WINDOW / 2);
+        assert!(!s.over(WINDOW / 2));
+        assert!(s.over(WINDOW / 2 + WINDOW / 4));
+        // 1000 permille and "unlimited" are never over; a window skipped entirely still rolls
+        assert!(!Share::new(0).over(u64::MAX), "0 means none set");
+        let mut u = Share::UNLIMITED;
+        u.roll(5 * WINDOW, 1 << 40);
+        assert!(!u.over(u64::MAX));
+        s.roll(9 * WINDOW + 1, 1 << 30);
+        assert!(!s.over(1 << 30));
+    }
+
+    #[test]
+    fn a_hog_loses_the_cpu_to_a_process_within_its_share() {
+        // two processes, 500 permille each, one always wants the CPU: a share ends up near 500, not 1000
+        let (mut a, mut b) = (Share::new(500), Share::new(500));
+        let (mut ua, mut ub, mut now) = (0u64, 0u64, 0u64);
+        // a wants every cycle, b only a quarter of them
+        for _ in 0..4000 {
+            now += WINDOW / 100;
+            a.roll(now, ua);
+            b.roll(now, ub);
+            if !a.over(ua) || b.over(ub) {
+                ua += WINDOW / 100;
+            } else {
+                ub += WINDOW / 400;
+                ua += WINDOW / 100 - WINDOW / 400;
+            }
+        }
+        assert!(ub > 0 && ua > 0);
+        assert!(ua < now, "the hog never gets all of it: {ua} of {now}");
+    }
 
     #[test]
     fn a_span_is_the_distance_from_resume_to_entry() {

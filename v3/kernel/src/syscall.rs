@@ -7,6 +7,7 @@
 use crate::kprint;
 use crate::loader::STACK_RESERVE;
 use crate::sched::{end_proc, End, Kernel, Pcb, State};
+use lichen_abi::calls::Ret;
 use lichen_abi::kobj::{copy_out_len, MemInfo, ProcInfo};
 use lichen_abi::{err, sys, WRITE_MAX};
 use lichen_kcore::forward::{user_buf, Dir};
@@ -28,7 +29,7 @@ fn forward_write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> Option<b
 /// What a handler did: a result for a0, or the caller gave up the CPU (it set a0 itself, or never returns).
 enum Out {
     Ret(isize),
-    /// A u64 in a0 (low) and a1 (high): `calls::Ret::Pair`.
+    /// A u64 in a0 (low) and a1 (high): `calls::Ret::Pair`, and `Ret::AddrLen`'s address and length.
     Pair(u64),
     /// The caller waits on an object (#625): it does not run until kcore wakes it.
     Block,
@@ -46,7 +47,8 @@ pub fn dispatch(k: &mut Kernel, cur: usize) -> bool {
     };
     match out {
         Out::Ret(v) => {
-            // a0 only: TIME_MONO, the one wired pair (kcore `only_time_mono_is_a_pair`), returns as `Pair`
+            // a0 only, except TIME_MONO (`Ret::Pair`) and SHM_MAP's success (`Ret::AddrLen`), which return as `Pair`
+            // (kcore `only_time_mono_and_shm_map_write_a1`)
             k.procs[cur].ctx.regs[10] = v as usize;
             false
         }
@@ -78,6 +80,10 @@ fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
     }
     if let Some(step) = crate::objects::call(k, cur, c.call.nr, c.a, c.obj) {
         return match step {
+            // SHM_MAP's success is the address in a0 and the object's length in a1 (#626, sdk.md gap 8)
+            Step::Done(v) if c.call.ret == Ret::AddrLen && !err::is_code(v) => {
+                Out::Pair((c.obj.map_or(0, |o| k.objects.shm.len_of(o)) as u64) << 32 | v as u32 as u64)
+            }
             Step::Done(v) => Out::Ret(v),
             Step::Block => Out::Block,
         };
@@ -99,7 +105,7 @@ fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
         sys::TIME_MONO => return Out::Pair(crate::objects::now_us()),
         sys::ABI_QUERY => abi_query(a0, a1),
         sys::PROC_INFO => proc_info(k, cur, a0, a1),
-        sys::MEMINFO => meminfo(&k.procs[cur], a0, a1),
+        sys::MEMINFO => meminfo(k, cur, a0, a1),
         // `gate` passes only wired calls; a wired call without a handler here would be a kernel bug
         _ => err::ENOSYS,
     })
@@ -183,14 +189,15 @@ fn proc_info(k: &Kernel, cur: usize, ptr: usize, len: usize) -> isize {
     copy_out(p, ptr, len, &b)
 }
 
-fn meminfo(p: &Pcb, ptr: usize, len: usize) -> isize {
+fn meminfo(k: &Kernel, cur: usize, ptr: usize, len: usize) -> isize {
+    let p = &k.procs[cur];
     let info = MemInfo {
         heap_start: p.heap_start as u32,
         brk: p.brk as u32,
         heap_limit: (p.slot.data + p.slot.len - STACK_RESERVE) as u32,
         stack_reserve: STACK_RESERVE as u32,
-        // no shared memory before #626: none mapped, the quota is what this process may create
-        shm_mapped: 0,
+        // bytes of shared memory it has mapped now, and what it may create (#626)
+        shm_mapped: crate::shm::mapped(k, cur),
         shm_quota: p.grant.limits.shm_max,
         psram_free: 0,
     };
