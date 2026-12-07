@@ -52,6 +52,9 @@ check 3 "--log into the home dir" 726 run PORT k.bin --log=/home/x/.bashrc; has 
 check 3 "a raw device path" 726 diag /dev/ttyACM0 mem; has outside
 ln -s "$fake" "$tmp/innocent.bin"
 check 3 "a symlink in tmp to the binary" 726 read-region PORT 0x0 0x1000 "$tmp/innocent.bin"; has outside
+mkdir -p "$tmp/slot/.claude/hooks" && : >"$tmp/slot/.claude/settings.json"
+check 3 "a slot's own hooks dir" 726 read-region PORT 0x0 0x1000 "$tmp/slot/.claude/hooks/x.sh"; has outside
+check 3 "a slot's own settings" 726 read-region PORT 0x0 0x1000 "$tmp/slot/.claude/settings.json"; has outside
 check 3 "output into the lock dir" 726 run PORT k.bin --log "$tmp/badge-logs/x.log"; has outside
 check 0 "outputs in tmp pass" 726 read-region PORT 0x0 0x1000 "$tmp/out.bin" --log "$tmp/r.log"
 has "ARGS read-region --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 0x0 0x1000 $tmp/out.bin --log $tmp/r.log"
@@ -63,7 +66,7 @@ has "--config build=fw.x"
 check 0 "--require row id" 726 load-ram PORT --require irq.sweep --require low.load
 has "--require irq.sweep --require low.load"
 check 0 "--require=row id" 726 load-ram PORT --require=irq.sweep; has "--require=irq.sweep"
-check 0 "--require wildcard id" 726 load-ram PORT --require irq.sw-eep.*; has "irq.sw-eep.*"
+check 0 "--require star is no row id" 726 load-ram PORT --require "irq.*"; has "--require $tmp/irq.*"
 check 3 "--require ../../etc/x" 726 load-ram PORT --require ../../etc/x; has outside
 check 3 "--require=../../etc/x" 726 load-ram PORT --require=../../etc/x; has outside
 check 3 "--require with a slash" 726 load-ram PORT --require /etc/a.b; has outside

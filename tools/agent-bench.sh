@@ -40,7 +40,7 @@ case $common in /*/.git) main_root=${common%/.git} ;; *) main_root=$(cd "$here/.
 verbs=' write-region read-region run load-ram deploy recover loop diag '
 # flags whose value is a CHECK row id (lichen-bench cli.rs: only --require), not a path (#747)
 rowflags=' --require '
-rowid_re='^[a-z0-9_]+(\.[a-z0-9_*-]+)+$'
+rowid_re='^[a-z0-9_]+(\.[a-z0-9_-]+)+$'
 
 usage() { sed -n '6,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 refuse() { echo "agent-bench: refused: $*" >&2; exit 3; }
@@ -174,6 +174,8 @@ run_verb() {
             real=$(realpath -m -- "$val") ok=''
             for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
             for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
+            # hooks and settings of any checkout (a slot's own copy too), wherever it lives
+            [[ $real/ == */.claude/hooks/* || $real == */.claude/settings* ]] && ok=''
             [ -n "$ok" ] || refuse "path '$val' is outside your slot and the temp dirs (outputs never go over bench, hook or config files)"
             # M3/M4: realpath leaves a hard link alone, so the binary never opens a multi-link file itself: it gets
             # a private copy (cargo hard-links release outputs, so inputs are often linked; a write to the copy
