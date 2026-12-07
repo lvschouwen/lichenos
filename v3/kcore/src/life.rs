@@ -14,7 +14,7 @@
 //!   reap went through, so an owner id never carries two lives (review-664 F4).
 //! - **Accounting:** what ended how, what was reaped, how often a reap had to wait for core 1's acknowledgement, and
 //!   the memory counters (`Mem`) a run/kill loop must leave unchanged.
-use crate::image::Slot;
+use crate::image::{header_place_len, LoadError, Slot};
 use crate::palloc::{CACHED_BASE, DATA_LINK, EXEC_LINK, LINK_PLACES, LINK_REGION, LINK_STRIDE};
 use crate::sched::End;
 
@@ -40,6 +40,11 @@ pub const GROUP_FIRST: usize = 8;
 /// The largest group, log2 of its places: 8 places, a 512 KiB block each for text and data (#741 O3).
 pub const GROUP_MAX_LOG2: u32 = 3;
 const _: () = assert!(GROUP_FIRST.is_multiple_of(1 << GROUP_MAX_LOG2) && GROUP_FIRST + (1 << GROUP_MAX_LOG2) <= PLACES);
+// lichen-abi's place-len bounds (what lichen-pack checks) are the groups this module takes.
+const _: () = assert!(
+    lichen_abi::PLACE_LEN_MIN as usize == LINK_REGION
+        && lichen_abi::PLACE_LEN_MAX as usize == LINK_REGION << GROUP_MAX_LOG2
+);
 
 /// The U addresses an image linked for place `i` uses (v3/build.sh `papp` links with the same numbers; the test
 /// `the_link_places_are_the_ones_build_sh_links` pins them).
@@ -52,6 +57,24 @@ pub fn link_slot(i: usize) -> Option<Slot> {
 pub fn group_log2(len: usize) -> Option<u32> {
     let k = (len / LINK_REGION).checked_ilog2()?;
     (k <= GROUP_MAX_LOG2 && len == LINK_REGION << k).then_some(k)
+}
+
+/// Why `group_for` refused an image.
+#[derive(PartialEq, Eq, Debug)]
+pub enum GroupRefusal {
+    /// The blob is shorter than its header.
+    Image(LoadError),
+    /// The place len is no group, or no group this place takes.
+    Life(LifeError),
+}
+
+/// The group an image asks for at place `i` (#749): its header's place len (an image older than the word: one place)
+/// picks the group, returned as its slot and its size (log2 of its places). The header is only read here; the caller
+/// validates all of it against this slot before anything is placed (`image::validate`).
+pub fn group_for(i: usize, img: &[u8]) -> Result<(Slot, u32), GroupRefusal> {
+    let len = header_place_len(img, LINK_REGION).ok_or(GroupRefusal::Image(LoadError::TooSmall))?;
+    let k = group_log2(len).ok_or(GroupRefusal::Life(LifeError::GroupSize))?;
+    Ok((link_group(i, k).map_err(GroupRefusal::Life)?, k))
 }
 
 /// The slot of the group of `2^k` places starting at place `i` (#749): the first place's addresses, `LINK_REGION << k`
@@ -427,7 +450,7 @@ pub const CTL_NOT_ALIVE: u32 = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{header_place_len, psram_place, validate, LoadError};
+    use crate::image::{psram_place, validate};
     use crate::palloc::{DATA_ARENA, EXEC_ARENA, GUARD, LINK_REGION, PAGE};
     use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 
@@ -497,6 +520,34 @@ mod tests {
         }
         assert_eq!(quota(g8.len), 1 << 20, "a group-8 process: two 512 KiB blocks");
         assert_eq!(QUOTA, quota(LINK_REGION));
+    }
+
+    /// rev-749 L3: the header picks the group: a v1 image is one place, a group-8 header at place 8 is that group, and
+    /// each refusal comes from the right check.
+    #[test]
+    fn the_header_picks_the_group() {
+        let hdr = |abi: u32, i: usize, len: u32| {
+            let s = link_slot(i).unwrap();
+            let mut w = std::vec![IMAGE_MAGIC, abi, s.text as u32 + 24, s.data as u32, s.text as u32 + 64, len];
+            if abi < lichen_abi::PLACE_LEN_ABI {
+                w = std::vec![IMAGE_MAGIC, abi, s.text as u32 + 20, s.data as u32, s.text as u32 + 64];
+            }
+            let mut v: std::vec::Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+            v.resize(64, 0);
+            v
+        };
+        let v1 = lichen_abi::PLACE_LEN_ABI - 1;
+        assert_eq!(group_for(3, &hdr(v1, 3, 0)), Ok((link_slot(3).unwrap(), 0)), "an older image: one place");
+        assert_eq!(group_for(8, &hdr(ABI_VERSION, 8, 0x8_0000)), Ok((link_group(8, 3).unwrap(), 3)));
+        assert_eq!(group_for(12, &hdr(ABI_VERSION, 12, 0x4_0000)), Ok((link_group(12, 2).unwrap(), 2)));
+        assert_eq!(group_for(4, &hdr(ABI_VERSION, 4, 0x2_0000)), Err(GroupRefusal::Life(LifeError::GroupPlace)));
+        assert_eq!(group_for(9, &hdr(ABI_VERSION, 9, 0x2_0000)), Err(GroupRefusal::Life(LifeError::GroupAlign)));
+        assert_eq!(group_for(8, &hdr(ABI_VERSION, 8, 0x1_8000)), Err(GroupRefusal::Life(LifeError::GroupSize)));
+        assert_eq!(group_for(8, &hdr(ABI_VERSION, 8, 0x10_0000)), Err(GroupRefusal::Life(LifeError::GroupSize)));
+        assert_eq!(group_for(16, &hdr(ABI_VERSION, 8, 0x1_0000)), Err(GroupRefusal::Life(LifeError::BadPlace)));
+        let short = &hdr(ABI_VERSION, 8, 0x8_0000)[..22];
+        assert_eq!(group_for(8, short), Err(GroupRefusal::Image(LoadError::TooSmall)), "a header cut in its place len");
+        assert_eq!(group_for(8, &[0; 19]), Err(GroupRefusal::Image(LoadError::TooSmall)));
     }
 
     /// #749: a live group holds every place of it, though its blocks cover only half of them; the places come back on

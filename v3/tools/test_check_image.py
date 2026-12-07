@@ -75,9 +75,11 @@ def elf_with_symbols(syms: dict) -> bytes:
     return bytes(d)
 
 
-def app_image(base=0x48300000, body=64, version=1, place=0x10000):
+def app_image(base=0x48300000, body=64, version=None, place=0x10000):
     """A synthetic app image linked at `base`: LAPP, version, entry, heap start, image end, place len (#749; None: the
-    five-word header of an older ABI), then filler."""
+    five-word header of an older ABI, version 1 by default; else the current layout's version), then filler."""
+    if version is None:
+        version = 1 if place is None else ci.PLACE_LEN_ABI
     if place is None:
         return struct.pack("<5I", 0x5050414C, version, base + 20, base + 0x9000, base + 20 + body) + bytes([0xA5]) * body
     head = struct.pack("<6I", 0x5050414C, version, base + 24, base + 0x9000, base + 24 + body, place)
@@ -94,8 +96,27 @@ class CoreAppsTests(unittest.TestCase):
         self.assertIn("offset 0x25", errs[0])
         self.assertIn("88 bytes", errs[0])
 
+    def test_the_layout_follows_the_abi_word_not_word_5(self):
+        """rev-749 L1: a v1 image whose first instruction looks like a place len is still 20-byte; a current image with
+        a bad place len is still 24-byte."""
+        v1 = bytearray(app_image(version=1, place=None, body=64))
+        struct.pack_into("<I", v1, 20, 0x10000)  # a power of two the image fits in, at offset 20
+        cur = bytearray(app_image(version=ci.PLACE_LEN_ABI, body=64))
+        struct.pack_into("<I", cur, 20, 3)
+        for img in (bytes(v1), bytes(cur)):
+            found = ci.embedded_apps(img + bytes(8))
+            self.assertEqual([(off, n) for off, n, _ in found], [(0, len(img))], img[:24].hex())
+
+    def test_place_len_abi_is_read_from_lichen_abi(self):
+        self.assertGreaterEqual(ci.PLACE_LEN_ABI, 1)
+        self.assertEqual(ci.place_len_abi("pub const ABI_VERSION: u32 = 7;\npub const PLACE_LEN_ABI: u32 = 2;\n"), 2)
+        self.assertEqual(ci.place_len_abi("pub const ABI_VERSION: u32 = 7;\npub const PLACE_LEN_ABI: u32 = ABI_VERSION;\n"), 7)
+        with self.assertRaises(ValueError):
+            ci.place_len_abi("pub const ABI_VERSION: u32 = 7;\n")
+
     def test_both_header_layouts_are_found_with_their_length(self):
-        for img in [app_image(), app_image(place=None), app_image(place=0x80000, body=1000)]:
+        for img in [app_image(version=ci.PLACE_LEN_ABI), app_image(version=1, place=None),
+                    app_image(version=ci.PLACE_LEN_ABI, place=0x80000, body=1000)]:
             found = ci.embedded_apps(bytes(5) + img + bytes(64))
             self.assertEqual([(off, n) for off, n, _ in found], [(5, len(img))], img[:24].hex())
 

@@ -4,7 +4,7 @@
 //! image (the linker script keeps `.lichen.manifest` non-alloc) and this tool is the check that an app's manifest is one
 //! the kernel's decoder accepts, names the ABI the image header names, and that the image's header length is right.
 use lichen_abi::manifest::{effective_caps, effective_limits, Manifest, Origin};
-use lichen_abi::{image_header_len, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
+use lichen_abi::{image_header_len, place_len_ok, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
 
 pub const SECTION: &str = ".lichen.manifest";
 /// The image header: magic, abi, entry, heap_start, image_end, and from `PLACE_LEN_ABI` on the place len (u32 each,
@@ -73,8 +73,9 @@ pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
     let origin = entry.checked_sub(header).ok_or("the entry lies inside the header")?;
     if header > 20 {
         let place = word(5)?;
-        if !place.is_power_of_two() || (place as usize) < bin.len() {
-            return Err(format!("the header's place len {place:#x} is not a power of two the image fits in"));
+        // The kernel takes 64 KiB << k, k = 0..3 (rev-749 L2: anything else is refused at start, so refuse it here).
+        if !place_len_ok(place) || (place as usize) < bin.len() {
+            return Err(format!("the header's place len {place:#x} is not 64 KiB << 0..3, or the image does not fit"));
         }
     }
     if origin.checked_add(bin.len() as u32) != Some(end) {
@@ -209,7 +210,7 @@ mod tests {
         magic[0] ^= 1;
         assert!(pack(&good, &magic).unwrap_err().contains("magic"));
         // #749: the place len word
-        for place in [0u32, 0x1_8000, 64] {
+        for place in [0u32, 0x1_8000, 64, 0x8000, 0x10_0000] {
             let mut b = bin(ABI_VERSION, 0x8040_0000, 100);
             b[20..24].copy_from_slice(&place.to_le_bytes());
             assert!(pack(&good, &b).unwrap_err().contains("place len"), "{place:#x}");

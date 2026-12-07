@@ -38,6 +38,14 @@ pub const IMAGE_MAGIC: u32 = 0x5050_414C;
 /// end, place len (u32 little endian each). An older image has the first five only and is a single place (its slot's
 /// length).
 pub const PLACE_LEN_ABI: u32 = 2;
+/// The place lens the kernel takes (#749, #741 O3): 64 KiB << k for k = 0..3, one place to a group of 8
+/// (kcore `life::group_log2`, which asserts the same bounds).
+pub const PLACE_LEN_MIN: u32 = 0x1_0000;
+pub const PLACE_LEN_MAX: u32 = 0x8_0000;
+/// Whether `len` is a place len the kernel takes.
+pub const fn place_len_ok(len: u32) -> bool {
+    len.is_power_of_two() && len >= PLACE_LEN_MIN && len <= PLACE_LEN_MAX
+}
 /// The image header length of an image whose header says ABI version `abi`, for a kernel where the place-len word
 /// starts at version `place_len_abi` (`PLACE_LEN_ABI`; a parameter so the older layout stays testable).
 pub const fn image_header_len(abi: u32, place_len_abi: u32) -> usize {

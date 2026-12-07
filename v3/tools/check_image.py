@@ -13,7 +13,8 @@ keep the slots for their fixed-slot rows and are not given the flag: without it 
 _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
 
 --core-apps-only (#711): the flash holds the OS and the core apps only. Each given prod kernel ELF is scanned for embedded
-app images (the "LAPP" header word of any ABI version, an entry 20 or 24 bytes past the text base, an end past the entry); one whose sha256 is not in CORE_APPS is a finding. CORE_APPS is empty until home, settings, status and the
+app images (the "LAPP" header word of any ABI version, an entry 24 bytes past the text base, 20 for an ABI older than
+lichen-abi's PLACE_LEN_ABI, an end past the entry); one whose sha256 is not in CORE_APPS is a finding. CORE_APPS is empty until home, settings, status and the
 updater exist; the bench images (check, health-bench, gfx-bench) keep their test apps and are not given the flag.
 
 ELF: every PT_LOAD with file content lies in the load window [LOAD_BASE, LOAD_LIMIT); every PT_LOAD without file
@@ -27,6 +28,8 @@ The numbers mirror platform/esp32p4/src/mem.rs and kernel/link-esp32p4.ld.
 Exit 0 = clean, 1 = findings (printed), 2 = unreadable input.
 """
 import hashlib
+import pathlib
+import re
 import struct
 import sys
 
@@ -85,29 +88,36 @@ APP_MAGIC = struct.pack("<I", 0x5050414C)  # abi IMAGE_MAGIC, "LAPP"
 # image has the first five words only.
 APP_HEADER = 24
 APP_HEADER_V1 = 20
-APP_MAX = 1 << 20  # no app image is larger than this (a link place is 64 KB); bounds a stray magic word
+# No app image is larger than this (a group of 8 link places is 512 KB, #749); bounds a stray magic word.
+APP_MAX = 1 << 20
+
+
+def place_len_abi(src: str) -> int:
+    """lichen-abi's PLACE_LEN_ABI from abi/src/lib.rs (a literal, or ABI_VERSION before the bump), as build.sh reads
+    ABI_VERSION: the layout of an image header follows its ABI word, as in the kernel's image_header_len."""
+    m = re.search(r"^pub const PLACE_LEN_ABI: u32 = (\w+);$", src, re.M)
+    if m and m.group(1) == "ABI_VERSION":
+        m = re.search(r"^pub const ABI_VERSION: u32 = (\w+);$", src, re.M)
+    if not m or not m.group(1).isdigit():
+        raise ValueError("PLACE_LEN_ABI not found in abi/src/lib.rs")
+    return int(m.group(1))
+
+
+PLACE_LEN_ABI = place_len_abi((pathlib.Path(__file__).resolve().parent.parent / "abi" / "src" / "lib.rs").read_text())
 
 
 def embedded_apps(d: bytes) -> list[tuple[int, int, str]]:
     """(file offset, length, sha256) of every app image embedded in the bytes. Any ABI version and any link address:
-    the header is the magic word, then entry = text base + 24 (or + 20 for an image older than the place-len word) and
-    an image end past the entry, so a new ABI version or a new link place cannot slip through. The six-word layout is
-    taken when its place len is a power of two the image fits in. Image length = end - text base."""
+    the header is the magic word, then entry = text base + the header length its ABI word gives (24, or 20 below
+    PLACE_LEN_ABI) and an image end past the entry, so a new ABI version or a new link place cannot slip through. Image
+    length = end - text base."""
     out, i = [], d.find(APP_MAGIC)
     while i >= 0:
         if i + APP_HEADER_V1 <= len(d):
-            entry, _heap, end = struct.unpack_from("<III", d, i + 8)
-            n = None
-            for hl in (APP_HEADER, APP_HEADER_V1):
-                m = end - (entry - hl)
-                if hl == APP_HEADER:
-                    place = struct.unpack_from("<I", d, i + 20)[0] if i + APP_HEADER <= len(d) else 0
-                    if place & (place - 1) or place < m:
-                        continue
-                if entry >= hl and end > entry and m <= min(APP_MAX, len(d) - i):
-                    n = m
-                    break
-            if n is not None:
+            abi, entry, _heap, end = struct.unpack_from("<IIII", d, i + 4)
+            hl = APP_HEADER if abi >= PLACE_LEN_ABI else APP_HEADER_V1
+            n = end - (entry - hl)
+            if i + hl <= len(d) and entry >= hl and end > entry and n <= min(APP_MAX, len(d) - i):
                 out.append((i, n, hashlib.sha256(d[i:i + n]).hexdigest()))
         i = d.find(APP_MAGIC, i + 1)
     return out
