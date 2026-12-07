@@ -99,5 +99,5 @@ The diag line appears only on DIO. `boot_ms` is the time from chip reset to the 
 
 esp-radio's `SchedulerImplementation` on top of the threads (runtime task creation with stacks from a pool, the heap,
 the wait-queue implementation; blocked on the licence decision: esp-sync pulls `riscv` 0.15 and `riscv-pac`, ISC),
-the diag line on the link (N3), the memory-map doc (cache options for rev v0.2, IRAM per path), the §4
-power note, XIP for the radio blobs, and the esp-radio passive scan spike.
+the diag line on the link (N3), XIP for the radio blobs, and the esp-radio passive scan spike. The memory map and the
+§4 power note: `v3/docs/c6-memory.md`.

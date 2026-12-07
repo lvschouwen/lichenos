@@ -64,6 +64,16 @@ pub fn rwdt_feed() {
     }
 }
 
+/// ROM `Cache_Get_ICache_Line_Size` (esp32c6.rom.ld 0x40000628): the flash cache's line size as configured, for the
+/// memory-map record (v3/docs/c6-memory.md); a register read in the ROM, no side effect.
+pub fn cache_line_size() -> u32 {
+    // SAFETY: a ROM function that returns a cache configuration value.
+    unsafe {
+        let f: extern "C" fn() -> u32 = core::mem::transmute(0x4000_0628usize);
+        f()
+    }
+}
+
 /// The crash-loop record as the stage left it this boot (its watchdog-reset count, for the diag line).
 pub fn boot_record_read() -> Option<boot_core::c6::BootRecord> {
     let mut b = [0u8; boot_core::c6::BOOT_RECORD_LEN];

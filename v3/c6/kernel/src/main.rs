@@ -83,6 +83,12 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
         }
         None => con.line("c6 boot: no BootInfo from the stage"),
     }
+    // the memory-map record's two measured inputs (v3/docs/c6-memory.md)
+    con.puts("c6 mem: sram_static ");
+    con.dec((&raw const _stack_top as usize - SRAM_BASE) as u32);
+    con.puts(" of 524288, cache_line ");
+    con.dec(hw::cache_line_size());
+    con.put(b'\n');
     sched_start(&mut con)
 }
 
