@@ -38,6 +38,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
 case $common in /*/.git) main_root=${common%/.git} ;; *) main_root=$(cd "$here/.." && pwd) ;; esac
 verbs=' write-region read-region run load-ram deploy recover loop diag '
+# flags whose value is a CHECK row id (lichen-bench cli.rs: only --require), not a path (#747)
+rowflags=' --require '
+rowid_re='^[a-z0-9_]+(\.[a-z0-9_*-]+)+$'
 
 usage() { sed -n '6,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 refuse() { echo "agent-bench: refused: $*" >&2; exit 3; }
@@ -134,7 +137,7 @@ run_verb() {
     [ "$who" = "$issue" ] || refuse "the badge is held by $who (not #$issue)"
     [ "$exp" -gt "$(now)" ] || refuse "your claim expired: claim again"
     [ -x "$bin" ] || refuse "main has not installed the agents' lichen-bench (tools/agent-bench-install.sh)"
-    local a args=() port='' val real ok root want run rc
+    local a args=() port='' val real ok root want run rc prev='' rowid
     # the run dir: bare names land here, never next to the caller's files; hard-linked inputs are copied here
     run=$(mktemp -d /tmp/agent-bench.XXXXXX) && [ -n "$run" ] || refuse "no temp dir"
     local roots=("$main_root/.claude/worktrees/" /tmp/)
@@ -158,7 +161,16 @@ run_verb() {
         # only a dot is a path unless it holds = (a key=value such as --config build=fw.x passes untouched: with no
         # slash it can only name a file in the fresh run dir below)
         val=${a#--*=}
-        if [ "$a" != "$port" ] && [[ $val == */* || ( $val == *.* && $val != *=* ) ]]; then
+        # a row id (dotted, no slash, no leading dot) after a row-id flag, split or --flag=id, is no path; any other
+        # value, however it looks, keeps the path rule below
+        rowid=''
+        if [[ $prev == --* && $rowflags == *" $prev "* && $a != -* ]]; then
+            [[ $a =~ $rowid_re && $a != .* ]] && rowid=1
+        elif [[ $a == --*=* && $rowflags == *" ${a%%=*} "* ]]; then
+            [[ $val =~ $rowid_re && $val != .* ]] && rowid=1
+        fi
+        prev=$a
+        if [ -z "$rowid" ] && [ "$a" != "$port" ] && [[ $val == */* || ( $val == *.* && $val != *=* ) ]]; then
             real=$(realpath -m -- "$val") ok=''
             for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
             for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
