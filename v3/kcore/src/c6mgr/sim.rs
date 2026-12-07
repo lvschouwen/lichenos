@@ -85,6 +85,8 @@ pub struct Sim {
     pub record_fail: bool,
     pub rom_fail_left: u32,
     pub write_fail_left: u32,
+    /// A failed write also tears this part (outside the write set): try 2 must not trust try 1's check.
+    pub fail_tears: Option<usize>,
     // this boot (the oracles' view)
     pub erased: bool,
     pub verified: [bool; N],
@@ -112,6 +114,7 @@ impl Sim {
             record_fail: false,
             rom_fail_left: 0,
             write_fail_left: 0,
+            fail_tears: None,
             erased: false,
             verified: [false; N],
             boot_erases: 0,
@@ -298,6 +301,10 @@ impl Edges for Sim {
             self.write_fail_left -= 1;
             self.verified[i] = false;
             self.flash[i] = Cell::Torn;
+            if let Some(j) = self.fail_tears.take() {
+                self.flash[j] = Cell::Torn;
+                self.verified[j] = false;
+            }
             return Err("md5");
         }
         self.flash[i] = Cell::Gen(self.want.gens[i]);

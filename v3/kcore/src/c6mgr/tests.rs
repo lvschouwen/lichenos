@@ -124,6 +124,41 @@ fn a_try_that_fails_once_is_retried_from_a_fresh_rom_entry_at_the_rom_rate() {
 }
 
 #[test]
+fn a_second_try_checks_the_flash_again_and_writes_only_what_differs() {
+    // try 1 fails and also damages the partition table, which matched before: try 2 re-MD5s from its fresh ROM
+    // entry, rewrites the table, and does not rewrite what try 1 already verified
+    let mut sim = Sim::new(A, B);
+    sim.write_fail_left = 1;
+    sim.fail_tears = Some(2);
+    let (m, _) = boot(&mut sim);
+    running(&m, &sim, B, Via::Installed);
+    assert_eq!(m.diag().tries, 2);
+    // try 1: ota_data (fails); try 2: ota_data, table, app, commit
+    assert_eq!(sim.boot_writes, 1 + 4);
+}
+
+#[test]
+fn a_second_try_that_finds_everything_matching_only_clears() {
+    // try 1's last write (the commit part) reports a failure although the flash took it
+    let mut sim = Sim::new(A, B);
+    sim.new_boot();
+    let mut m = Manager::new(sim.record());
+    let mut a = m.start(sim.bundle());
+    let mut commit_fails = true;
+    while !matches!(a, Action::Idle | Action::Hold) {
+        let plan = m.plan().copied();
+        let mut ev = sim.exec(plan.as_ref(), a).unwrap();
+        if matches!(a, Action::WritePart(p) if p.offset == 0) && commit_fails {
+            commit_fails = false;
+            ev = Event::Done(Err("md5"));
+        }
+        a = m.next(ev);
+    }
+    running(&m, &sim, B, Via::Installed);
+    assert_eq!((m.diag().tries, sim.boot_writes, sim.boot_erases), (2, 3, 1));
+}
+
+#[test]
 fn a_rollback_to_a_slot_with_another_fw_id_reinstalls_its_pair() {
     // B runs; the P4 rolls back to the slot paired with A
     let mut sim = Sim::new(B, A);
@@ -213,17 +248,18 @@ fn a_runtime_reset_rehandshakes_rate_limited_and_never_installs() {
     let (mut m, _) = boot(&mut sim);
     // the C6 now reports another image: reported, no ROM entry
     sim.want = A;
-    assert_eq!(m.c6_reset(10_000), Action::Hello);
+    assert_eq!(m.c6_reset(10_000), Some(Action::Hello));
     assert_eq!(m.next(Event::Hello(Some((A.fw, MAJOR)))), Action::Idle);
-    assert_eq!(m.c6_reset(11_000), Action::Idle, "inside the gap");
-    assert_eq!(m.tick(12_000), Action::Idle);
-    assert_eq!(m.tick(10_000 + REHANDSHAKE_GAP_MS), Action::Hello, "after the gap");
+    assert_eq!(m.c6_reset(11_000), None, "inside the gap");
+    assert_eq!(m.tick(12_000), None);
+    assert_eq!(m.tick(10_000 + REHANDSHAKE_GAP_MS), Some(Action::Hello), "after the gap");
+    assert_eq!(m.tick(10_000 + REHANDSHAKE_GAP_MS), None, "the held-back re-handshake is issued once");
     assert_eq!(m.next(Event::Hello(None)), Action::Idle);
     let d = m.diag();
     assert_eq!((d.resets, d.rehandshakes, d.suppressed, d.link_up), (2, 2, 1, false));
     assert_eq!((d.state, d.rom_entries, sim.boot_resets), (State::Running, 0, 0));
     // a HELLO with the right id and major brings the link back
-    assert_eq!(m.c6_reset(30_000), Action::Hello);
+    assert_eq!(m.c6_reset(30_000), Some(Action::Hello));
     m.next(Event::Hello(Some((m.diag().fw_id, MAJOR))));
     assert!(m.diag().link_up);
 }
@@ -235,8 +271,8 @@ fn a_held_manager_ignores_runtime_resets() {
     sim.sectors[0] = Record { seq: 1, install: Install::Installing, fw_id: B.fw, sessions: 1 }.encode();
     let (mut m, a) = boot(&mut sim);
     assert_eq!(a, Action::Hold);
-    assert_eq!(m.c6_reset(0), Action::Hold);
-    assert_eq!(m.tick(1_000_000), Action::Hold);
+    assert_eq!(m.c6_reset(0), None);
+    assert_eq!(m.tick(1_000_000), None);
     assert_eq!(m.diag().rehandshakes, 0);
 }
 

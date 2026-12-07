@@ -162,6 +162,10 @@ enum Phase {
     Write(usize),
     Clear,
     Release(Via),
+    /// Released after every part matched with no ID before: ask again before calling it hung.
+    ConfirmRelease,
+    ConfirmHello,
+    ConfirmUart,
     Running,
     Rehandshake,
     Held,
@@ -286,6 +290,9 @@ impl Manager {
             (Phase::Write(pos), Event::Done(r)) => self.on_write(pos, r),
             (Phase::Clear, Event::Record(ok)) => self.on_clear(ok),
             (Phase::Release(via), Event::Released) => self.running(via),
+            (Phase::ConfirmRelease, Event::Released) => self.go(Phase::ConfirmHello, Action::Hello),
+            (Phase::ConfirmHello, Event::Hello(h)) => self.on_confirm_hello(h),
+            (Phase::ConfirmUart, Event::UartId(u)) => self.on_confirm_uart(u),
             (Phase::Rehandshake, Event::Hello(h)) => self.on_rehandshake(h),
             _ => {
                 debug_assert!(false, "c6mgr: {ev:?} does not answer {:?}", self.pending);
@@ -298,27 +305,25 @@ impl Manager {
 
     /// The C6 reset at runtime (the link saw it go away): a re-handshake, never a ROM entry or reflash, at most once
     /// per `REHANDSHAKE_GAP_MS`; one inside the gap is counted and runs once the gap has passed (`tick`).
-    pub fn c6_reset(&mut self, now_ms: u64) -> Action {
+    /// Some(Hello) to carry out; None: nothing new (busy, held, or inside the gap).
+    pub fn c6_reset(&mut self, now_ms: u64) -> Option<Action> {
         self.diag.resets = self.diag.resets.saturating_add(1);
         self.diag.link_up = false;
         if self.phase != Phase::Running {
-            return self.pending;
+            return None;
         }
         if self.last_rehs.is_some_and(|l| now_ms < l.saturating_add(REHANDSHAKE_GAP_MS)) {
             self.diag.suppressed = self.diag.suppressed.saturating_add(1);
             self.rehs_due = true;
-            return Action::Idle;
+            return None;
         }
-        self.rehandshake(now_ms)
+        Some(self.rehandshake(now_ms))
     }
 
     /// Time passes: a re-handshake held back by the gap runs now if the gap has passed.
-    pub fn tick(&mut self, now_ms: u64) -> Action {
+    pub fn tick(&mut self, now_ms: u64) -> Option<Action> {
         let gap_over = self.last_rehs.is_none_or(|l| now_ms >= l.saturating_add(REHANDSHAKE_GAP_MS));
-        if self.phase == Phase::Running && self.rehs_due && gap_over {
-            return self.rehandshake(now_ms);
-        }
-        self.pending
+        (self.phase == Phase::Running && self.rehs_due && gap_over).then(|| self.rehandshake(now_ms))
     }
 
     fn go(&mut self, phase: Phase, a: Action) -> Action {
@@ -414,12 +419,14 @@ impl Manager {
     /// session for the mismatched parts plus the commit part.
     fn md5_done(&mut self, plan: &Plan) -> Action {
         self.diag.mismatched = self.mismatch.count_ones() as u8;
+        if self.tries > 0 {
+            return self.recheck_done(plan);
+        }
         if self.mismatch == 0 {
             if self.marker() {
                 return self.clear();
             }
-            self.diag.hung = !self.force;
-            return self.release(Via::Md5);
+            return self.confirm();
         }
         let used = match self.rec {
             Some((_, r)) if r.installing() && r.fw_id == plan.fw_id && !self.force => r.sessions,
@@ -430,6 +437,12 @@ impl Manager {
             return self.hold("exhausted");
         }
         self.session = used + 1;
+        self.set_order(plan);
+        self.go(Phase::Parts, Action::CheckParts { mask: self.mismatch | (1 << plan.commit()) })
+    }
+
+    /// The parts a try writes: the mismatched ones in plan order, then the commit part.
+    fn set_order(&mut self, plan: &Plan) {
         self.order_n = 0;
         let commit = plan.commit();
         for i in (0..plan.len()).filter(|&i| i != commit && self.mismatch & (1 << i) != 0) {
@@ -438,7 +451,46 @@ impl Manager {
         }
         self.order[self.order_n] = commit as u8;
         self.order_n += 1;
-        self.go(Phase::Parts, Action::CheckParts { mask: self.mismatch | (1 << commit) })
+    }
+
+    /// A later try's MD5 pass (from its fresh ROM entry) is in: everything matching needs only the clear; otherwise
+    /// the try writes what differs now, so a part the first try wrote and verified is not written again. Its
+    /// CheckParts covered the first write set; a part outside it that differs now was damaged on the C6's side and
+    /// is checked as it is sent (`Job::Write` CRCs the bytes again).
+    fn recheck_done(&mut self, plan: &Plan) -> Action {
+        if self.mismatch == 0 {
+            return self.clear();
+        }
+        self.set_order(plan);
+        self.erase_commit(plan)
+    }
+
+    /// Release a C6 whose every part matched although it gave no ID, then ask once more: only a freshly booted image
+    /// that still gives none is hung (a C6 a P4 reset left in its ROM loader gives none before the release).
+    fn confirm(&mut self) -> Action {
+        match self.release(Via::Md5) {
+            Action::Release => self.go(Phase::ConfirmRelease, Action::Release),
+            a => a,
+        }
+    }
+
+    fn on_confirm_hello(&mut self, h: Option<(u32, u8)>) -> Action {
+        match h {
+            Some((id, major)) => {
+                self.diag.seen = Some(id);
+                self.diag.link_up = self.fw_matches(id, Some(major));
+                self.running(if self.diag.link_up { Via::Hello } else { Via::Md5 })
+            }
+            None => self.go(Phase::ConfirmUart, Action::UartId),
+        }
+    }
+
+    fn on_confirm_uart(&mut self, u: Option<u32>) -> Action {
+        if let Some(id) = u {
+            self.diag.seen = Some(id);
+        }
+        self.diag.hung = u.is_none();
+        self.running(if u.is_some() { Via::Uart } else { Via::Md5 })
     }
 
     fn on_parts(&mut self, r: Result<(), &'static str>) -> Action {
@@ -477,6 +529,13 @@ impl Manager {
             return self.try_failed(t);
         }
         let Some(plan) = self.plan else { return self.try_failed("no_plan") };
+        if self.tries > 1 {
+            return self.go(Phase::Md5(0), Action::Md5(plan.part(0)));
+        }
+        self.erase_commit(&plan)
+    }
+
+    fn erase_commit(&mut self, plan: &Plan) -> Action {
         self.erased = true;
         self.verified &= !(1 << plan.commit());
         self.go(Phase::Erase, Action::EraseCommit)
@@ -514,6 +573,9 @@ impl Manager {
     fn try_failed(&mut self, t: &'static str) -> Action {
         self.diag.reason = Some(t);
         if self.tries < TRIES_PER_BOOT {
+            // the next try trusts nothing this one saw: it MD5s every part again from its fresh ROM entry
+            self.verified = 0;
+            self.mismatch = 0;
             return self.start_try();
         }
         self.diag.installs_failed = self.diag.installs_failed.saturating_add(1);

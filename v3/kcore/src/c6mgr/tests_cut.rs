@@ -48,6 +48,7 @@ fn settled(sim: &mut Sim, want: Img, ctx: &dyn core::fmt::Debug) {
     let (m, a) = boot(sim);
     let d = m.diag();
     assert_eq!((a, d.state), (Action::Idle, State::Running), "{ctx:?}: {d}");
+    assert!(!d.hung, "{ctx:?}: a whole image that boots is not hung: {d}");
     assert_eq!((sim.mode, sim.image()), (Mode::Running, Some(want)), "{ctx:?}: {d}");
     assert!(!sim.record().is_some_and(|(_, r)| r.installing()), "{ctx:?}: record left set");
 }
