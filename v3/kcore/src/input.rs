@@ -100,6 +100,13 @@ impl<const N: usize> Queue<N> {
     pub fn flag_overflow(&mut self) {
         self.overflowed = true;
     }
+    /// Empty the queue: events from before a stop must not be fed after a restart. The loss count stays.
+    pub fn clear(&mut self) {
+        self.buf = [None; N];
+        self.head = 0;
+        self.len = 0;
+        self.overflowed = false;
+    }
     /// True once after events were dropped: the consumer's key state is suspect.
     pub fn take_overflow(&mut self) -> bool {
         core::mem::take(&mut self.overflowed)
@@ -135,6 +142,16 @@ mod tests {
         assert!(backing_off(true, retry, 5));
         assert!(!backing_off(true, retry, retry));
         assert!(!backing_off(true, retry, retry.wrapping_add(10)));
+    }
+
+    #[test]
+    fn clear_empties_the_queue_and_the_overflow_flag_but_keeps_the_count() {
+        let mut q = Queue::<2>::new();
+        (1..=3).for_each(|c| q.push(ev(c)));
+        q.clear();
+        assert_eq!((q.pop(), q.take_overflow(), q.dropped()), (None, false, 1));
+        q.push(ev(9));
+        assert_eq!(code(q.pop()), 9);
     }
 
     #[test]

@@ -518,6 +518,10 @@ pub mod serve {
         while let Some(e) = next() {
             hub.svc.feed(e);
         }
+        // The driver's queue was full at some point: a release may have been lost with the events it dropped.
+        if crate::input::take_overflow() {
+            hub.svc.keys_lost();
+        }
         reclaim
     }
 

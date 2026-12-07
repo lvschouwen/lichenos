@@ -44,6 +44,11 @@ impl<K: Keymap, const C: usize> InputIpc<K, C> {
         self.svc.poll(now_ms, owner)
     }
 
+    /// The driver's queue lost events: a release may be among them, so no key is believed down any more.
+    pub fn keys_lost(&mut self) {
+        self.svc.reset_keys();
+    }
+
     /// One raw event from the keyboard driver.
     pub fn feed(&mut self, e: Raw) {
         self.svc.feed(e, self.now_ms, self.owner);
@@ -241,6 +246,25 @@ mod tests {
         s.feed(key(0x16, true, 9200));
         let Ok(Reply::Next(Some(Event::Key(k)))) = call(&mut s, &a, Request::NextEvent) else { panic!() };
         assert_eq!((k.text, k.mods), ('q' as u32, 0), "no stuck Shift");
+    }
+
+    #[test]
+    fn lost_keyboard_events_leave_no_key_held_for_the_app_or_the_modifiers() {
+        let mut s = InputIpc::<Badge, 4>::new(Badge);
+        let a = conn(10, 1);
+        s.update(100, Some(10));
+        call(&mut s, &a, Request::Focus).unwrap();
+        s.feed(key(0x29, true, 1000)); // left shift down, its release is lost with the queue
+        s.feed(key(0x16, true, 1010)); // q down
+        s.keys_lost();
+        s.feed(key(0x16, true, 2000));
+        let mut v = Vec::new();
+        while let Ok(Reply::Next(Some(Event::Key(k)))) = call(&mut s, &a, Request::NextEvent) {
+            v.push((k.action, k.text, k.mods));
+        }
+        let ups = v.iter().filter(|e| e.0 == KeyAction::Up).count();
+        assert_eq!(ups, 2, "shift and q are released for the app: {v:?}");
+        assert_eq!(v.last(), Some(&(KeyAction::Down, 'q' as u32, 0)), "no stuck Shift afterwards");
     }
 
     #[test]

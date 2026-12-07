@@ -226,8 +226,12 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         self.clients.iter().flatten().find(|c| c.id == id).map(|c| c.tag)
     }
 
-    /// Forget the keyboard's state (keys down, a running Esc hold): the keyboard stopped, so releases will never come.
+    /// Forget the keyboard's state (keys down, a running Esc hold) after releases were lost (the keyboard stopped, or its
+    /// event queue overflowed): every client is told its keys are up, so nothing stays held.
     pub fn reset_keys(&mut self) {
+        for c in self.clients.iter_mut().flatten() {
+            release_all(c, &self.keymap);
+        }
         self.held = 0;
         self.esc_since = None;
         self.esc_fired = false;
