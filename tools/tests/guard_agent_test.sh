@@ -141,6 +141,24 @@ expect pass "./target/release/lichen-bench report run.log"
 expect pass "./target/release/lichen-bench check-image k.elf k.bin"
 expect pass "cargo test -p lichen-bench"
 expect pass "grep -n claim tools/agent-bench.sh"
+# Agents (#732): agent-bench.sh may carry the four quoted c6 bench words, each only as the value of --send
+expect pass "$B 720 load-ram PORT $slot/k.bin --timeout 120 --send \"c6 status\" --send \"c6 info\" --send \"c6 write c6img\" --send \"c6 sdio\" --reply-timeout 10 --log $slot/l.txt"
+expect pass "$B 720 load-ram PORT $slot/k.bin --send \"c6 status\""
+expect pass "$B 720 load-ram PORT $slot/k.bin --send ver --send \"c6 info\" --send mem"
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"c6 reflash\""
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"c6 write other\""
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"c6 status; ls\""
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"c6 status\"; ls"
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"c6 status\"x"
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"c6  status\""
+expect deny "$B 720 load-ram PORT $slot/k.bin --send 'c6 status'"
+expect deny "$B 720 load-ram PORT $slot/k.bin \"c6 status\""
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"c6 status
+\""
+expect deny "$B 720 load-ram PORT $slot/k.bin --send \"\$(c6 status)\""
+expect deny "$W $slot/k.bin --send \"c6 status\""
+expect deny "$slot/tools/agent-bench.sh 720 load-ram PORT k.bin --send \"c6 status\""
+expect deny "bash $B 720 load-ram PORT $slot/k.bin --send \"c6 status\""
 # Main: no agent_id, unchanged
 expect pass "tools/badge.sh load-ram /dev/ttyACM0 k.bin" "" /
 expect pass "tools/badge.sh flash-fw /dev/ttyACM0" "" /
