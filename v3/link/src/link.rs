@@ -43,7 +43,7 @@ pub const MAX_CREDIT: u16 = 0x7FFF;
 /// Window slots only the control channel may use (minor 1 and later, window of at least 2).
 pub const CONTROL_RESERVE: u32 = 1;
 /// Heartbeat interval used when `Config::heartbeat_ms` is 0: heartbeats are mandatory between minor-1 peers, because
-/// the peer's loss detection relies on them. A smaller `heartbeat_ms` overrides it.
+/// the peer's loss detection relies on them. A smaller `heartbeat_ms` overrides it; a larger one is capped to it.
 pub const HEARTBEAT_DEFAULT_MS: u32 = 1000;
 /// How many accepted HELLO nonces the device remembers; an older one is accepted again.
 pub const NONCE_RING: usize = 4;
@@ -77,12 +77,13 @@ pub struct Config {
     pub window: u16,
     pub credits: [u16; CHANNELS],
     pub build_id: u32,
-    /// Send an empty control frame after this many ms without sending anything; 0 = [`HEARTBEAT_DEFAULT_MS`].
+    /// Send an empty control frame after this many ms without sending anything; 0 or above [`HEARTBEAT_DEFAULT_MS`]
+    /// = [`HEARTBEAT_DEFAULT_MS`].
     /// Heartbeats cannot be switched off towards a minor-1 peer; a minor-0 peer is never sent one.
     pub heartbeat_ms: u32,
     /// Declare the peer lost after this many ms without an accepted frame; 0 = never. Only armed against a minor-1
-    /// peer (a minor-0 peer sends no heartbeats). At least twice the peer's heartbeat interval, so one lost heartbeat
-    /// does not drop the link.
+    /// peer (a minor-0 peer sends no heartbeats). Either 0 or at least twice [`HEARTBEAT_DEFAULT_MS`] (the peer's interval
+    /// is at most that), so one lost heartbeat does not drop the link; [`Config::usable`] refuses anything else.
     pub loss_ms: u32,
 }
 
@@ -105,6 +106,7 @@ impl Config {
             && self.credits[0] >= 1
             && credits_ok(&self.credits)
             && self.caps & Channel::Control.cap() != 0
+            && (self.loss_ms == 0 || self.loss_ms >= 2 * HEARTBEAT_DEFAULT_MS)
     }
 }
 
@@ -858,7 +860,11 @@ impl Link {
             self.link_lost();
             return Ok(Some(Rx { event: Event::PeerLost, reply: 0 }));
         }
-        let every = if self.cfg.heartbeat_ms == 0 { HEARTBEAT_DEFAULT_MS } else { self.cfg.heartbeat_ms };
+        // never slower than the default, so the peer's interval is at most HEARTBEAT_DEFAULT_MS by construction
+        let every = match self.cfg.heartbeat_ms {
+            0 => HEARTBEAT_DEFAULT_MS,
+            ms => ms.min(HEARTBEAT_DEFAULT_MS),
+        };
         if now_ms.wrapping_sub(self.s.last_tx) < every {
             return Ok(None);
         }

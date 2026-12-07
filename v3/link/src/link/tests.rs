@@ -1004,7 +1004,7 @@ fn image_channel_is_never_granted() {
 }
 
 fn hb_cfg() -> Config {
-    Config { heartbeat_ms: 100, loss_ms: 350, ..cfg(ALL) }
+    Config { heartbeat_ms: 100, loss_ms: 2000, ..cfg(ALL) }
 }
 
 #[test]
@@ -1041,9 +1041,9 @@ fn silence_declares_the_peer_lost_on_either_end() {
         let mut buf = [0u8; 64];
         let l = if host_listens { &mut h } else { &mut d };
         assert!(l.tick(0, &mut buf).unwrap().is_none(), "the first tick only starts the timers");
-        assert!(l.tick(349, &mut buf).unwrap().is_none() || l.state() == State::Up);
+        assert!(l.tick(1999, &mut buf).unwrap().is_none() || l.state() == State::Up);
         let mut lost = None;
-        for t in [350u32, 351] {
+        for t in [2000u32, 2001] {
             if let Some(rx) = l.tick(t, &mut buf).unwrap() {
                 if rx.event == Event::PeerLost {
                     lost = Some(t);
@@ -1051,7 +1051,7 @@ fn silence_declares_the_peer_lost_on_either_end() {
                 }
             }
         }
-        assert_eq!(lost, Some(350));
+        assert_eq!(lost, Some(2000));
         assert_eq!(l.state(), State::Down);
         assert_eq!(l.counters().down, 1);
         assert!(l.tick(10_000, &mut buf).unwrap().is_none(), "no second loss, no heartbeat while down");
@@ -1082,14 +1082,14 @@ fn device_reset_recovers_by_heartbeat_loss_and_a_new_handshake() {
     let mut t = 0;
     let lost = loop {
         t += 25;
-        assert!(t < 1000, "never lost");
+        assert!(t < 4000, "never lost");
         if let Some(rx) = h.tick(t, &mut buf).unwrap() {
             if rx.event == Event::PeerLost {
                 break t;
             }
         }
     };
-    assert!(lost >= 350);
+    assert!(lost >= 2000);
     // the host handshakes again; the device is not re-initialised by hand
     up(&mut h, &mut d, 3, 4);
     assert_eq!(xfer(&mut h, &mut d, Channel::Wifi, b"again").unwrap(), b"again");
@@ -1125,8 +1125,8 @@ fn a_stale_clock_at_handshake_does_not_fake_a_loss() {
     up(&mut h, &mut d, 1, 2); // handshake "at" 5000 ms, but the clock still reads 0
     assert!(d.tick(5000, &mut b).unwrap().is_none(), "first tick after the handshake only starts the timers");
     assert_eq!(d.state(), State::Up);
-    assert_eq!(tick_all(&mut d, 5001, 5349, 1), None);
-    assert_eq!(tick_all(&mut d, 5350, 5360, 1), Some(5350), "loss is measured from the first tick");
+    assert_eq!(tick_all(&mut d, 5001, 6999, 1), None);
+    assert_eq!(tick_all(&mut d, 7000, 7010, 1), Some(7000), "loss is measured from the first tick");
 }
 
 #[test]
@@ -1135,10 +1135,11 @@ fn a_new_session_after_a_long_down_period_starts_fresh() {
     up(&mut h, &mut d, 1, 2);
     let mut b = [0u8; 64];
     d.tick(0, &mut b).unwrap();
-    assert_eq!(tick_all(&mut d, 1, 400, 1), Some(350));
-    d.tick(900, &mut b).unwrap();
-    up(&mut h, &mut d, 3, 4); // the device still thinks it is 900
-    assert!(d.tick(901, &mut b).unwrap().is_none());
+    assert_eq!(tick_all(&mut d, 1, 2100, 1), Some(2000));
+    d.tick(3000, &mut b).unwrap();
+    up(&mut h, &mut d, 3, 4); // the device's clock still reads 3000
+                              // the first tick comes later than loss_ms after that stamp: it must arm, not report a loss
+    assert!(d.tick(3000 + 2000 + 1, &mut b).unwrap().is_none());
     assert_eq!(d.state(), State::Up, "no flapping");
 }
 
@@ -1186,12 +1187,12 @@ fn a_refused_hello_is_not_liveness_and_a_restart_forgets_the_peer_minor() {
     up(&mut h, &mut d, 1, 2);
     let (mut b, mut r) = ([0u8; 2048], [0u8; 2048]);
     d.tick(0, &mut b).unwrap();
-    d.tick(300, &mut b).unwrap();
+    d.tick(1900, &mut b).unwrap();
     let n = h.start(1, &mut b).unwrap(); // nonce 1 was accepted: the device refuses the replay
     assert_eq!(h.s.peer_minor, 0, "start clears what the old session knew");
     let rx = d.on_frame(&b[..n], &mut r).unwrap();
     assert!(matches!(rx.event, Event::Refused { local: true, .. }));
-    assert_eq!(d.tick(350, &mut b).unwrap().map(|rx| rx.event), Some(Event::PeerLost));
+    assert_eq!(d.tick(2000, &mut b).unwrap().map(|rx| rx.event), Some(Event::PeerLost));
     // a refusal of the ACK on the host clears it too
     let (mut h2, _) = pair_with(Config { required: Channel::Hci.cap(), ..hb_cfg() }, hb_cfg());
     h2.start(5, &mut b).unwrap();
@@ -1274,4 +1275,22 @@ fn aging_survives_a_round_where_control_is_picked_and_bulk_is_window_blocked() {
         assert_eq!(s.pick(&h, bulk), Some(Channel::Wifi), "pick {i}");
     }
     assert_eq!(s.pick(&h, bulk), Some(Channel::Diag), "diag kept its age through the blocked round");
+}
+
+#[test]
+fn heartbeat_interval_is_capped_and_loss_must_outlast_two_of_them() {
+    let ok = |loss_ms| Config { loss_ms, ..cfg(ALL) }.usable();
+    let two = 2 * crate::link::HEARTBEAT_DEFAULT_MS;
+    assert!(ok(0) && ok(two) && ok(two + 1));
+    assert!(!ok(1) && !ok(two - 1), "a loss timeout under two default heartbeats could fire between two beats");
+    let mut h = Link::new(Role::Host, Config { loss_ms: 500, ..cfg(ALL) });
+    assert_eq!(h.start(1, &mut [0u8; 64]), Err(SendError::NotAllowed));
+    // heartbeat_ms above the default is capped: the peer can rely on one every 1000 ms
+    let slow = Config { heartbeat_ms: 60_000, ..cfg(ALL) };
+    let (mut h, mut d) = pair_with(slow, slow);
+    up(&mut h, &mut d, 1, 2);
+    let mut b = [0u8; 64];
+    assert!(h.tick(0, &mut b).unwrap().is_none());
+    assert!(h.tick(crate::link::HEARTBEAT_DEFAULT_MS - 1, &mut b).unwrap().is_none());
+    assert!(h.tick(crate::link::HEARTBEAT_DEFAULT_MS, &mut b).unwrap().is_some());
 }

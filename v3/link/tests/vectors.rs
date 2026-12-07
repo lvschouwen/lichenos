@@ -278,7 +278,7 @@ fn cfgs(name: &str) -> (Config, Config) {
             d.credits[3] = 8;
             (host_cfg(), d)
         }
-        "heartbeat" => (Config { heartbeat_ms: 100, loss_ms: 350, ..host_cfg() }, dev_cfg(0x7F)),
+        "heartbeat" => (Config { heartbeat_ms: 100, loss_ms: 2000, ..host_cfg() }, dev_cfg(0x7F)),
         _ => (host_cfg(), dev_cfg(0x7F)),
     }
 }

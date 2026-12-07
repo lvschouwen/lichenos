@@ -120,7 +120,7 @@ setting that cannot be switched off) sends an empty control-channel frame: no ne
 slot. A minor-0 peer is never sent one and never timed out. An end that accepted no session frame for `loss_ms` (local,
 0 = never; a refused HELLO does not count) declares the peer lost, goes down and reports it; the host then starts a new
 handshake with a fresh nonce, and a device accepts any HELLO whatever its state, so a reset of either end recovers
-without re-initialising the other. `loss_ms` should be at least twice the peer's heartbeat interval. The timers start
+without re-initialising the other. The heartbeat interval is at most 1000 ms (a larger setting is capped) and a non-zero `loss_ms` must be at least 2000 ms. The timers start
 at the first tick after a handshake.
 
 ## Handshake
