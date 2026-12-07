@@ -8,6 +8,10 @@
 //! - a queued range was freed behind the reap fence (#664), so no view reaches its pages.
 //!
 //! The queue holds `DEFERRED` ranges; a block freed while it is full is zeroed at once, as before.
+//!
+//! Starts are bounded the same way (`alloc_scrubbed`): a heap block whose range holds more than `SCRUB_CHUNK` of dirty
+//! pages (boot leaves the chip dirty, a reap leaves a large block dirty) is not zeroed in the start. Its range is
+//! queued and the start refused with `Dirty`; the caller retries once the passes have zeroed it.
 use super::{Kind, Palloc, PAGE};
 
 /// Largest block zeroed when it is freed, and the default budget of one `scrub_some` pass (about 2 ms on the badge).
@@ -27,6 +31,38 @@ impl Pending {
 }
 
 impl Palloc {
+    /// `alloc_with`, but zeroing at most `SCRUB_CHUNK` in this call, so a start stays as short as a reap (#750 L3).
+    /// Where the first-fit range holds more dirty pages, the range is queued for `scrub_some` and `Dirty` comes back
+    /// with nothing taken; a retry after enough passes finds it clean. With the queue full and the range not in it,
+    /// the block is zeroed here as `alloc_with` would (correct, just not bounded).
+    pub fn alloc_scrubbed(
+        &mut self,
+        owner: usize,
+        kind: Kind,
+        req: usize,
+        purpose: super::Purpose,
+        life: super::Life,
+        s: &mut dyn super::Scrub,
+    ) -> Result<(super::Handle, super::Block), super::Error> {
+        self.app_owner(owner)?;
+        let w = self.rounded(owner, kind, req, purpose, life)?;
+        let i = self.admit(owner, kind, w.len)?;
+        let a = &self.arenas[kind as usize];
+        let n = w.len / PAGE;
+        let p = a.find(n).ok_or(super::Error::NoSpace)?;
+        let dirty = (p..p + n).filter(|&q| !a.clean.get(q)).count() * PAGE;
+        let off = a.base + p * PAGE;
+        if dirty > SCRUB_CHUNK && (self.queued(off, w.len) || self.defer(off, w.len, kind)) {
+            return Err(super::Error::Dirty);
+        }
+        self.take(i, p, w, s)
+    }
+
+    /// Is all of `[off, off + len)` inside one queued range?
+    fn queued(&self, off: usize, len: usize) -> bool {
+        self.pending.iter().any(|q| q.len > 0 && q.off <= off && off + len <= q.off + q.len)
+    }
+
     /// Queue the zeroing of a freed range; false when the queue is full (the caller zeroes it now).
     pub(super) fn defer(&mut self, off: usize, len: usize, kind: Kind) -> bool {
         match self.pending.iter_mut().find(|p| p.len == 0) {
@@ -149,6 +185,33 @@ mod tests {
         }
         assert_eq!(z.0.iter().map(|&(_, l)| l).sum::<usize>(), 4 * MB);
         assert!(z.0.iter().all(|&(o, _)| o >= off + 4 * MB), "{:x?}", z.0);
+    }
+
+    /// A start never zeroes more than one chunk (#750 L3): a dirty range is queued and refused (`Dirty`), nothing
+    /// taken; once the passes have zeroed it, the same request takes it without zeroing anything.
+    #[test]
+    fn a_start_on_dirty_pages_waits_for_the_scrub() {
+        let (mut a, mut z) = (palloc(), Rec(Vec::new()));
+        a.set_quota(1, 16 * MB).unwrap();
+        let ask =
+            |a: &mut Palloc, z: &mut Rec| a.alloc_scrubbed(1, Kind::Data, 4 * MB, Purpose::AppHeap, Life::Process, z);
+        // every page starts dirty (boot): refused, queued, nothing zeroed or held
+        assert_eq!(ask(&mut a, &mut z).map(|r| r.1.off), Err(super::super::Error::Dirty));
+        assert!(z.0.is_empty());
+        assert_eq!((a.usage(1), a.scrub_pending()), (0, 4 * MB));
+        // asking again does not queue it twice
+        assert_eq!(ask(&mut a, &mut z).map(|r| r.1.off), Err(super::super::Error::Dirty));
+        assert_eq!(a.scrub_pending(), 4 * MB);
+        while a.scrub_pending() > 0 {
+            assert!(a.scrub_some(SCRUB_CHUNK, &mut z) <= SCRUB_CHUNK);
+        }
+        z.0.clear();
+        let b = ask(&mut a, &mut z).unwrap().1;
+        assert!(z.0.is_empty(), "zeroed again at grant: {:x?}", z.0);
+        assert_eq!((b.len, a.usage(1)), (4 * MB, 4 * MB));
+        // a small block is never refused: one chunk of zeroing is within the bound
+        a.set_quota(2, MB).unwrap();
+        assert!(a.alloc_scrubbed(2, Kind::Data, SCRUB_CHUNK, Purpose::AppHeap, Life::Process, &mut z).is_ok());
     }
 
     /// A small block is zeroed at once, as before; with the queue full a large one is too.
