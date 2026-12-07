@@ -69,7 +69,8 @@ About 2 KB of SRAM for the kernel's part today. No float anywhere in these paths
 - The MMU maps flash pages into one linear window shared by I and D (`SOC_MMU_DI_VADDR_SHARED`), 256 entries
   (`SOC_MMU_PAGES_PER_REGION`); the page size is configurable (`SOC_MMU_PAGE_SIZE_CONFIGURABLE`, IDF default 64 KB, so
   16 MB of window).
-- The kernel prints the ROM's `Cache_Get_ICache_Line_Size` at boot (`c6 mem: ... cache_line N`). The cache size and
+- The kernel prints the ROM's `Cache_Get_ICache_Line_Size` at boot (`c6 mem: ... cache_line N`): 32 bytes on the
+  badge (bench 2026-12-07, commit 0c41ceff, where `sram_static` read 36,176). The cache size and
   way count are taken from that bench run and the TRM, not assumed here.
 - Choices to make when XIP lands, each measured: page size (64 KB keeps the MMU table small; the kernel slot is 64 KB
   aligned already), and which paths stay in SRAM (the table above).
