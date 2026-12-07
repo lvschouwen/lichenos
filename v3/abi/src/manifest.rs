@@ -9,7 +9,7 @@
 //! | abi          | u32  | the ABI version; must equal the image header's word (`check_abi`)            |
 //! | caps         | u32  | `cap::*` the app asks for                                                    |
 //! | services     | u32  | bit n set: the app may SVC_CONNECT service id n (`svc::id`); deny by default |
-//! | heap_max     | u32  | most bytes SBRK may give it                                                  |
+//! | heap_max     | u32  | its heap grant, at most `HEAP_GRANT_MAX` (`heap_block`)                      |
 //! | shm_max      | u32  | most shared memory it may create, bytes                                      |
 //! | handles      | u16  | most handles it may hold, 1..=`HANDLES_MAX`                                  |
 //! | cpu_permille | u16  | its CPU budget, 1..=1000 (#708)                                              |
@@ -163,21 +163,36 @@ impl Limits {
 /// `HEAP_GRANT_MAX` from either origin, and gets a heap block of its own (a grant shown at install like any other).
 pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20, shm_max: 256 << 10, handles: 16, cpu_permille: 500 };
 
-/// The largest heap a manifest may be granted, from either origin (#750, O5's kernel cap): 16 MiB.
+/// The largest heap a manifest may ask for, from either origin (#750, O5's kernel cap): 16 MiB. A manifest asking
+/// for more is refused (`WireError::TooLong`), never cut down.
 pub const HEAP_GRANT_MAX: u32 = 16 << 20;
+/// The smallest heap block (#750): below it the kernel could not keep blocks out of the link windows' range.
+pub const HEAP_BLOCK_MIN: u32 = 1 << 20;
+
+/// The heap block a heap grant gets (#750), the size shown at install: None for a grant up to the default
+/// (`SD_LIMITS.heap_max`), whose heap stays in the data place; otherwise the grant rounded up to a power of two, at
+/// least `HEAP_BLOCK_MIN`, all of which the app may use (SBRK runs to the block's end). Only for a grant up to
+/// `HEAP_GRANT_MAX` (a valid manifest's).
+pub const fn heap_block(heap_max: u32) -> Option<u32> {
+    if heap_max <= SD_LIMITS.heap_max || heap_max > HEAP_GRANT_MAX {
+        return None;
+    }
+    let len = heap_max.next_power_of_two();
+    Some(if len < HEAP_BLOCK_MIN { HEAP_BLOCK_MIN } else { len })
+}
 
 /// The quotas an app gets: what it asks for, cut to its origin's ceiling (System has none beyond the manifest's
-/// own validation), and heap_max to `HEAP_GRANT_MAX` for both. For heap_max and shm_max, 0 means none. Quotas MUST
-/// come only from here and `spawn_limits`, never from the raw manifest fields.
+/// own validation); heap_max is the manifest's own for both (#750, O5: a grant, at most `HEAP_GRANT_MAX` by
+/// validation). For heap_max and shm_max, 0 means none. Quotas MUST come only from here and `spawn_limits`, never
+/// from the raw manifest fields.
 pub const fn effective_limits(m: &Manifest, origin: Origin) -> Limits {
     let asked = m.limits();
     let cut = match origin {
         Origin::System => asked,
         Origin::Sd => asked.min(SD_LIMITS),
     };
-    // the heap is a grant up to HEAP_GRANT_MAX for both origins (O5), not cut to the SD default
-    let heap_max = if asked.heap_max < HEAP_GRANT_MAX { asked.heap_max } else { HEAP_GRANT_MAX };
-    Limits { heap_max, ..cut }
+    // the heap is a grant for both origins (O5), not cut to the SD default; validation keeps it within the cap
+    Limits { heap_max: asked.heap_max, ..cut }
 }
 
 /// The quotas a spawned child gets: its own effective limits, cut to its parent's, so a tree started by an SD app
@@ -234,13 +249,23 @@ impl<'a> Manifest<'a> {
             cpu_permille: self.cpu_permille,
         }
     }
+    /// The quota rules, apart from the heap cap (`check`).
     fn valid(&self) -> bool {
         !self.name.is_empty() && (1..=HANDLES_MAX).contains(&self.handles) && (1..=1000).contains(&self.cpu_permille)
     }
-    pub fn encode(&self, buf: &mut [u8]) -> WireResult<usize> {
+    /// A manifest's values are ones the kernel takes: BadValue for a quota out of range, TooLong for a heap grant
+    /// over `HEAP_GRANT_MAX` (#750, O5: refused at install, never clamped).
+    fn check(&self) -> WireResult<()> {
         if !self.valid() {
             return Err(WireError::BadValue);
         }
+        if self.heap_max > HEAP_GRANT_MAX {
+            return Err(WireError::TooLong);
+        }
+        Ok(())
+    }
+    pub fn encode(&self, buf: &mut [u8]) -> WireResult<usize> {
+        self.check()?;
         let mut w = Writer::new(buf);
         w.u32(MAGIC)?;
         w.u16(FORMAT)?;
@@ -274,9 +299,7 @@ impl<'a> Manifest<'a> {
             version: r.str(VERSION_MAX)?,
         };
         r.finish()?;
-        if !m.valid() {
-            return Err(WireError::BadValue);
-        }
+        m.check()?;
         Ok(m)
     }
 }
@@ -330,6 +353,29 @@ mod tests {
         let mut m = b;
         m[0] ^= 1;
         assert_eq!(Manifest::decode(&m[..n]), Err(WireError::Header));
+    }
+
+    /// #750 L1 (owner): a heap grant over the cap is refused by validation, both ways, never clamped; the cap itself
+    /// is accepted, and the block it gets is shown at install (`heap_block`).
+    #[test]
+    fn a_heap_grant_over_the_cap_is_refused() {
+        let mut b = [0u8; MAX_LEN];
+        let over = Manifest { heap_max: HEAP_GRANT_MAX + 1, ..M };
+        assert_eq!(over.encode(&mut b), Err(WireError::TooLong));
+        assert_eq!(Manifest { heap_max: u32::MAX, ..M }.encode(&mut b), Err(WireError::TooLong));
+        let cap = Manifest { heap_max: HEAP_GRANT_MAX, ..M };
+        let n = cap.encode(&mut b).unwrap();
+        assert_eq!(Manifest::decode(&b[..n]), Ok(cap));
+        // the same bytes with the grant one over: the decoder refuses them too
+        let at = 4 + 2 + 4 + 4 + 4;
+        b[at..at + 4].copy_from_slice(&(HEAP_GRANT_MAX + 1).to_le_bytes());
+        assert_eq!(Manifest::decode(&b[..n]), Err(WireError::TooLong));
+        // what install shows
+        assert_eq!(heap_block(SD_LIMITS.heap_max), None, "the default stays in place");
+        assert_eq!(heap_block((1 << 20) + 1), Some(2 << 20));
+        assert_eq!(heap_block(3 << 20), Some(4 << 20));
+        assert_eq!(heap_block(HEAP_GRANT_MAX), Some(HEAP_GRANT_MAX));
+        assert_eq!(heap_block(HEAP_GRANT_MAX + 1), None);
     }
 
     #[test]
@@ -401,8 +447,9 @@ mod tests {
     #[test]
     fn limits_ceiling_and_clamp() {
         let big = Manifest { heap_max: u32::MAX, shm_max: u32::MAX, handles: 32, cpu_permille: 1000, ..M };
+        let big = Manifest { heap_max: HEAP_GRANT_MAX, ..big };
         assert_eq!(effective_limits(&big, Origin::Sd), Limits { heap_max: HEAP_GRANT_MAX, ..SD_LIMITS });
-        assert_eq!(effective_limits(&big, Origin::System), Limits { heap_max: HEAP_GRANT_MAX, ..big.limits() });
+        assert_eq!(effective_limits(&big, Origin::System), big.limits());
         // a heap grant above the SD default, under the cap, is the manifest's own (O5)
         let doom = Manifest { heap_max: 8 << 20, ..M };
         assert_eq!(effective_limits(&doom, Origin::Sd).heap_max, 8 << 20);
@@ -460,8 +507,8 @@ mod tests {
         /// `HEAP_GRANT_MAX`).
         #[test]
         fn sd_trees_never_exceed_the_root_limits(
-            root in (any::<u32>(), any::<u32>(), 1..=HANDLES_MAX, 1..=1000u16),
-            chain in prop::collection::vec((any::<u32>(), any::<u32>(), 1..=HANDLES_MAX, 1..=1000u16, any::<bool>()), 1..6)) {
+            root in (0..=HEAP_GRANT_MAX, any::<u32>(), 1..=HANDLES_MAX, 1..=1000u16),
+            chain in prop::collection::vec((0..=HEAP_GRANT_MAX, any::<u32>(), 1..=HANDLES_MAX, 1..=1000u16, any::<bool>()), 1..6)) {
             let mk = |t: (u32, u32, u16, u16)| Manifest { heap_max: t.0, shm_max: t.1, handles: t.2, cpu_permille: t.3, ..M };
             let root = effective_limits(&mk(root), Origin::Sd);
             let mut held = root;

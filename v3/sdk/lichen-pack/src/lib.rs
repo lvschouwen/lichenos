@@ -3,7 +3,7 @@
 //! The container for the manifest inside a shipped image is #634's decision; until then the blob stays out of the loaded
 //! image (the linker script keeps `.lichen.manifest` non-alloc) and this tool is the check that an app's manifest is one
 //! the kernel's decoder accepts, names the ABI the image header names, and that the image's header length is right.
-use lichen_abi::manifest::{effective_caps, effective_limits, Manifest, Origin};
+use lichen_abi::manifest::{effective_caps, effective_limits, heap_block, Manifest, Origin};
 use lichen_abi::{image_header_len, place_len_ok, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
 
 pub const SECTION: &str = ".lichen.manifest";
@@ -85,8 +85,13 @@ pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
         ));
     }
     let sd = effective_limits(&m, Origin::Sd);
+    // the heap block the grant takes (#750), the size the user is shown: all of it is the app's
+    let heap = match heap_block(sd.heap_max) {
+        Some(b) => format!("{} (block {b})", sd.heap_max),
+        None => format!("{} (in place)", sd.heap_max),
+    };
     let summary = format!(
-        "{} {}: abi {}, image {} bytes at {origin:#x}, manifest {} bytes\n  caps asked {:#x}, an SD app gets {:#x}\n  services {:#x}\n  limits as SD: heap {} shm {} handles {} cpu {}\u{2030}",
+        "{} {}: abi {}, image {} bytes at {origin:#x}, manifest {} bytes\n  caps asked {:#x}, an SD app gets {:#x}\n  services {:#x}\n  limits as SD: heap {heap} shm {} handles {} cpu {}\u{2030}",
         m.name,
         m.version,
         m.abi,
@@ -95,7 +100,6 @@ pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
         m.caps,
         effective_caps(m.caps, Origin::Sd),
         m.services,
-        sd.heap_max,
         sd.shm_max,
         sd.handles,
         sd.cpu_permille,
@@ -195,6 +199,7 @@ mod tests {
         assert!(p.summary.contains(&want), "{}", p.summary);
         // POWER is asked for but an SD app never gets it
         assert!(p.summary.contains(&format!("an SD app gets {:#x}", cap::SPAWN)), "{}", p.summary);
+        assert!(p.summary.contains("heap 1048576 (in place)"), "{}", p.summary);
     }
 
     #[test]

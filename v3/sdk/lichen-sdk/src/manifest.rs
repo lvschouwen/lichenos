@@ -12,7 +12,7 @@
 //! script keeps out of the loaded image; `lichen-pack` reads it from the ELF and checks it against the image. Where the
 //! blob travels with the image is #634's decision. A host test pins this encoder to `abi::manifest::Manifest::encode`
 //! and `decode`, so the two cannot drift apart.
-use crate::abi::manifest::{cap, FORMAT, HANDLES_MAX, MAGIC, VERSION_MAX};
+use crate::abi::manifest::{cap, FORMAT, HANDLES_MAX, HEAP_GRANT_MAX, MAGIC, VERSION_MAX};
 use crate::abi::svc::{id, proc::NAME_MAX};
 
 /// What the app declares. Quotas are requests: an app from SD gets them cut to the ceiling (`abi::manifest`).
@@ -24,6 +24,7 @@ pub struct Spec {
     pub caps: u32,
     /// Bit n: may SVC_CONNECT service n; use `services`.
     pub services: u32,
+    /// The heap grant, at most `HEAP_GRANT_MAX`; above 1 MiB it is a heap block of its own (#750).
     pub heap_max: u32,
     pub shm_max: u32,
     pub handles: u16,
@@ -68,6 +69,7 @@ impl Spec {
         assert!(self.version.len() <= VERSION_MAX, "version: at most 24 bytes");
         assert!(self.handles >= 1 && self.handles <= HANDLES_MAX, "handles: 1..=32");
         assert!(self.cpu_permille >= 1 && self.cpu_permille <= 1000, "cpu_permille: 1..=1000");
+        assert!(self.heap_max <= HEAP_GRANT_MAX, "heap_max: at most HEAP_GRANT_MAX (16 MiB)");
         assert!(self.caps & !cap::ALL == 0, "an undefined capability bit");
         assert!(self.services & !SERVICES_ALL == 0, "an undefined service bit");
         let mut b = [0u8; N];
@@ -137,7 +139,7 @@ mod tests {
             version: "",
             caps: cap::ALL,
             services: SERVICES_ALL,
-            heap_max: u32::MAX,
+            heap_max: HEAP_GRANT_MAX,
             shm_max: u32::MAX,
             handles: HANDLES_MAX,
             cpu_permille: 1000,
