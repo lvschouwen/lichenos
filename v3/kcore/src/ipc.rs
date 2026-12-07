@@ -51,13 +51,18 @@ pub struct Caller {
     pub caps: u32,
     /// The badge of the endpoint or connection handle the call came through.
     pub badge: u32,
+    /// The client's number for this call of its place: a cancel names it, so it never hits a later call.
+    pub tag: u32,
 }
 
-/// A receive's room: its buffer's capacity and whether it reserved a handle slot.
+/// A receive's room: its buffer's capacity and whether it reserved a handle slot; `poll`: a timeout of 0, so a call
+/// that finds no peer at once is answered ETIMEDOUT instead of waiting (a CALL that was taken then waits for its
+/// reply without a deadline).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rx {
     pub cap: u32,
     pub take: bool,
+    pub poll: bool,
 }
 
 /// One request. `len` bytes of message are in the caller's bounce buffer.
@@ -84,6 +89,58 @@ pub enum Req {
         service: u16,
         badge: u32,
     },
+}
+
+impl Moved {
+    fn pack(&self) -> [u32; 2] {
+        [self.kind as u32 | (self.object as u32) << 8, self.rights]
+    }
+    fn unpack(w: [u32; 2]) -> Moved {
+        Moved { kind: w[0] as u8, object: (w[0] >> 8) as u16, rights: w[1] }
+    }
+}
+
+/// A request as plain words, for the bounce buffer that carries it to core 0 (so the static stays zero bytes).
+pub const REQ_WORDS: usize = 7;
+impl Req {
+    pub fn to_words(&self) -> [u32; REQ_WORDS] {
+        let rx = |r: &Rx| r.cap;
+        let fl = |r: &Rx| r.take as u32 | (r.poll as u32) << 1;
+        match *self {
+            Req::Send { id, len, moved, call } => {
+                let [m0, m1] = moved.pack();
+                let (tag, cap, f) = call.map_or((1, 0, 0), |r| (2, rx(&r), fl(&r)));
+                [tag, id, len, m0, m1, cap, f]
+            }
+            Req::Recv { id, rx: r } => [3, id, 0, 0, 0, rx(&r), fl(&r)],
+            Req::Reply { token, len, moved } => {
+                let [m0, m1] = moved.pack();
+                [4, token, len, m0, m1, 0, 0]
+            }
+            Req::Connect { service, badge } => [5, service as u32, badge, 0, 0, 0, 0],
+        }
+    }
+    /// None for words no client wrote (tag 0, a stale or garbled slot).
+    pub fn from_words(w: [u32; REQ_WORDS]) -> Option<Req> {
+        let moved = Moved::unpack([w[3], w[4]]);
+        let rx = Rx { cap: w[5], take: w[6] & 1 != 0, poll: w[6] & 2 != 0 };
+        Some(match w[0] {
+            1 => Req::Send { id: w[1], len: w[2], moved, call: None },
+            2 => Req::Send { id: w[1], len: w[2], moved, call: Some(rx) },
+            3 => Req::Recv { id: w[1], rx },
+            4 => Req::Reply { token: w[1], len: w[2], moved },
+            5 => Req::Connect { service: u16::try_from(w[1]).ok()?, badge: w[2] },
+            _ => return None,
+        })
+    }
+}
+impl Caller {
+    pub fn to_words(&self) -> [u32; 4] {
+        [self.pid, self.caps, self.badge, self.tag]
+    }
+    pub fn from_words(w: [u32; 4]) -> Caller {
+        Caller { pid: w[0], caps: w[1], badge: w[2], tag: w[3] }
+    }
 }
 
 /// The out-words of an answer, except out_handle, which the client fills when it commits the handle.
@@ -125,7 +182,25 @@ pub struct Answer {
     /// `out.len` bytes of the caller's bounce buffer go to its receive buffer.
     pub copy: bool,
 }
+/// An answer as plain words, written by core 0 into the caller's bounce buffer before the reply message.
+pub const ANS_WORDS: usize = 11;
 impl Answer {
+    pub fn to_words(&self) -> [u32; ANS_WORDS] {
+        let o = self.out.unwrap_or_default();
+        let [g0, g1] = self.give.pack();
+        let flags = self.out.is_some() as u32 | (self.returned as u32) << 1 | (self.copy as u32) << 2;
+        [self.a0 as i32 as u32, flags, o.len, o.badge, o.pid, o.reply, o.flags, o.caps, g0, g1, 0]
+    }
+    pub fn from_words(w: [u32; ANS_WORDS]) -> Answer {
+        let out = Out { len: w[2], badge: w[3], pid: w[4], reply: w[5], flags: w[6], caps: w[7] };
+        Answer {
+            a0: w[0] as i32 as isize,
+            out: (w[1] & 1 != 0).then_some(out),
+            give: Moved::unpack([w[8], w[9]]),
+            returned: w[1] & 2 != 0,
+            copy: w[1] & 4 != 0,
+        }
+    }
     pub fn err(a0: isize) -> Self {
         Answer { a0, ..Default::default() }
     }
@@ -230,6 +305,8 @@ struct Waiter {
     w: W,
     seq: u32,
     token_gen: u32,
+    /// The parked call's tag (`Caller::tag`).
+    tag: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -273,7 +350,7 @@ impl<const P: usize> Router<P> {
 
     pub const fn new() -> Self {
         Self {
-            waits: [Waiter { w: W::Idle, seq: 0, token_gen: 1 }; P],
+            waits: [Waiter { w: W::Idle, seq: 0, token_gen: 1, tag: 0 }; P],
             conns: [CONN0; CONN_MAX],
             closed: [0; EP_MAX],
             seq: 0,
@@ -311,6 +388,7 @@ impl<const P: usize> Router<P> {
             }
             return;
         }
+        self.waits[p].tag = who.tag;
         match req {
             Req::Send { id, len, moved, call } if id & CONN_BIT != 0 => {
                 self.svc_call(p, who, id, len, moved, call, svc, port)
@@ -331,11 +409,17 @@ impl<const P: usize> Router<P> {
         }
         self.park(p, W::Send { id, len, moved, call, who });
         self.match_ep(id, port);
+        if call.is_some_and(|r| r.poll) && matches!(self.waits[p].w, W::Send { .. }) {
+            self.done(p, Answer::back(err::ETIMEDOUT, moved), port);
+        }
     }
 
     fn recv(&mut self, p: usize, id: u32, rx: Rx, port: &mut impl Port) {
         self.park(p, W::Recv { id, rx });
         self.match_ep(id, port);
+        if rx.poll && matches!(self.waits[p].w, W::Recv { .. }) {
+            self.done(p, Answer::err(err::ETIMEDOUT), port);
+        }
     }
 
     /// Pair the oldest sender of endpoint `id` with its oldest receiver, as long as both exist and the message fits.
@@ -533,10 +617,10 @@ impl<const P: usize> Router<P> {
 
     // ---- notices from the client hart ----
 
-    /// Place `p`'s call is withdrawn (`why`: ETIMEDOUT for a timeout, EPIPE when its process ended): answered now with
-    /// `why` and the handle it carried, unless it was answered already. A service holding it drops it first.
-    pub fn cancel(&mut self, p: usize, why: isize, svc: &mut impl Services, port: &mut impl Port) {
-        let Some(w) = self.waits.get(p).map(|w| w.w) else { return };
+    /// Place `p`'s call `tag` is withdrawn (`why`: ETIMEDOUT for a timeout, EPIPE when its process ended): answered now
+    /// with `why` and the handle it carried, unless it was answered already (or `tag` is an earlier call's). A service holding it drops it first.
+    pub fn cancel(&mut self, p: usize, tag: u32, why: isize, svc: &mut impl Services, port: &mut impl Port) {
+        let Some(w) = self.waits.get(p).filter(|w| w.tag == tag).map(|w| w.w) else { return };
         let moved = match w {
             W::Idle => return,
             W::Send { moved, .. } => moved,
@@ -575,7 +659,7 @@ impl<const P: usize> Router<P> {
     /// token generations go on.
     pub fn reset(&mut self, svc: &mut impl Services, port: &mut impl Port) {
         for p in 0..P {
-            self.cancel(p, err::EPIPE, svc, port);
+            self.cancel(p, self.waits[p].tag, err::EPIPE, svc, port);
         }
         for i in 0..CONN_MAX {
             if self.conns[i].used {

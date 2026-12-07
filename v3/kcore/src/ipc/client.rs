@@ -74,6 +74,8 @@ pub struct Call {
     /// SVC_CONNECT: the service, and the checked notification with its bit.
     pub service: u16,
     pub notify: Option<(Obj, u8)>,
+    /// A timeout of 0 (RECV, CALL): no waiting for a peer.
+    pub poll: bool,
 }
 
 /// What the kernel does with an answer for a live process.
@@ -90,6 +92,9 @@ pub struct Applied {
 /// The client state of `P` places.
 pub struct Client<const P: usize> {
     pend: [Pending; P],
+    /// Each place's call number (`Caller::tag`), and a cancel it asked for and has not sent yet.
+    tag: [u32; P],
+    want: [Option<isize>; P],
 }
 
 impl<const P: usize> Default for Client<P> {
@@ -100,7 +105,7 @@ impl<const P: usize> Default for Client<P> {
 
 impl<const P: usize> Client<P> {
     pub const fn new() -> Self {
-        Self { pend: [IDLE; P] }
+        Self { pend: [IDLE; P], tag: [0; P], want: [None; P] }
     }
 
     /// Place `p` has a call in flight (also an orphan's): nothing may be loaded there.
@@ -113,15 +118,34 @@ impl<const P: usize> Client<P> {
         self.pend.get(p).and_then(|x| x.lent).map(|l| l.0)
     }
 
-    /// Place `p`'s process ended. True if a call was in flight: the kernel asks the router to withdraw it (EPIPE).
-    pub fn orphan(&mut self, p: usize) -> bool {
-        match self.pend.get_mut(p) {
-            Some(x) if x.kind.is_some() => {
-                x.orphan = true;
-                true
-            }
-            _ => false,
+    /// Place `p`'s process ended: a call in flight is withdrawn (EPIPE) and its answer, when it comes, is let go.
+    pub fn orphan(&mut self, p: usize) {
+        if let Some(x) = self.pend.get_mut(p).filter(|x| x.kind.is_some()) {
+            x.orphan = true;
+            self.want[p] = Some(err::EPIPE);
         }
+    }
+
+    /// Place `p`'s call is past its deadline: ask the router to withdraw it (ETIMEDOUT). A process end's EPIPE wins.
+    pub fn want_cancel(&mut self, p: usize) {
+        if self.busy(p) && self.want[p].is_none() {
+            self.want[p] = Some(err::ETIMEDOUT);
+        }
+    }
+
+    /// The next cancel to send: (place, the call's tag, why). `sent` takes it off once it left.
+    pub fn next_cancel(&self) -> Option<(usize, u32, isize)> {
+        (0..P).find_map(|p| self.want[p].map(|why| (p, self.tag[p], why)))
+    }
+    pub fn sent(&mut self, p: usize) {
+        if let Some(w) = self.want.get_mut(p) {
+            *w = None;
+        }
+    }
+
+    /// The tag of place `p`'s current call.
+    pub fn tag(&self, p: usize) -> u32 {
+        self.tag.get(p).copied().unwrap_or(0)
     }
 
     /// Start `kind` for place `p`: every check first, then the move and the reservations. The request for the router,
@@ -137,6 +161,7 @@ impl<const P: usize> Client<P> {
         if p >= P || self.busy(p) {
             return Err(err::EBUSY);
         }
+        self.want[p] = None;
         // the route
         let id = match (kind, c.ep) {
             (CallKind::Send | CallKind::Call | CallKind::Recv, Some(ep)) => {
@@ -171,9 +196,10 @@ impl<const P: usize> Client<P> {
         if matches!(kind, CallKind::Call | CallKind::Recv) {
             x.take = h.reserve(p);
         }
-        let rx = Rx { cap: c.recv_cap, take: x.take.is_some() };
+        let rx = Rx { cap: c.recv_cap, take: x.take.is_some(), poll: c.poll };
         (x.kind, x.recv_ptr, x.desc) = (Some(kind), c.recv_ptr, c.desc);
         self.pend[p] = x;
+        self.tag[p] = self.tag[p].wrapping_add(1);
         Ok(match kind {
             CallKind::Send => Req::Send { id, len: c.send_len, moved, call: None },
             CallKind::Call => Req::Send { id, len: c.send_len, moved, call: Some(rx) },
@@ -209,6 +235,7 @@ impl<const P: usize> Client<P> {
         let badge = o.new_badge();
         self.pend[p] =
             Pending { kind: Some(CallKind::Connect), take: Some(take), held: Some(held), notify, badge, ..IDLE };
+        self.tag[p] = self.tag[p].wrapping_add(1);
         Ok(Req::Connect { service: c.service, badge })
     }
 
@@ -216,6 +243,7 @@ impl<const P: usize> Client<P> {
     /// it carried is let go, and None.
     pub fn apply(&mut self, p: usize, a: Answer, h: &mut Handles<P>, o: &mut Objects<P>) -> Option<Applied> {
         let x = core::mem::replace(self.pend.get_mut(p)?, IDLE);
+        self.want[p] = None;
         let kind = x.kind?;
         if x.orphan {
             self.let_go(p, kind, &x, &a, h, o);
@@ -283,8 +311,8 @@ impl<const P: usize> Client<P> {
         }
     }
 
-    /// The identity the router attests for place `p`'s call through handle `ep` (its badge).
-    pub fn caller(pid: u32, caps: u32, ep: Option<Obj>) -> Caller {
-        Caller { pid, caps, badge: ep.map_or(0, |e| e.badge) }
+    /// The identity the router attests for place `p`'s current call through handle `ep` (its badge).
+    pub fn caller(&self, p: usize, pid: u32, caps: u32, ep: Option<Obj>) -> Caller {
+        Caller { pid, caps, badge: ep.map_or(0, |e| e.badge), tag: self.tag(p) }
     }
 }
