@@ -184,3 +184,24 @@ fn timing_old_against_new() {
     }
     println!("full screen new {new:?}; old path text only {:?}", t.elapsed() / 20);
 }
+
+/// The word-wide fill (#700) writes what one pixel at a time writes: odd strides and start columns, a full-width
+/// span, a short buffer, and the rows it books.
+#[test]
+fn the_wide_fill_matches_the_pixel_fill() {
+    use embedded_graphics::primitives::Rectangle;
+    let c = Rgb565::new(31, 1, 17);
+    for (stride, len) in [(720usize, 720 * 720), (721, 721 * 720), (723, 723 * 720), (720, 720 * 400 + 5)] {
+        for (x, y, w, h) in
+            [(0, 0, 720, 720), (3, 5, 77, 101), (1, 1, 1, 1), (100, 0, 50, 720), (0, 7, 720, 3), (9, 719, 5, 1)]
+        {
+            let r = Rectangle::new(Point::new(x, y), Size::new(w, h));
+            let (mut a, mut b) = (vec![0u16; len], vec![0u16; len]);
+            let mut fa = Frame::new(&mut a, stride).unwrap();
+            let mut fb = Frame::new(&mut b, stride).unwrap();
+            fa.fill_solid(&r, c).unwrap();
+            fb.draw_iter(r.points().map(|p| Pixel(p, c))).unwrap();
+            assert!(a == b, "stride {stride} len {len} rect {r:?}");
+        }
+    }
+}

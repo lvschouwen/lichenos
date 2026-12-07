@@ -168,9 +168,16 @@ impl DrawTarget for Columns {
         colors: I,
     ) -> Result<(), Self::Error> {
         self.cols = [0; COLS_MAX];
-        for (k, c) in colors.into_iter().enumerate() {
+        // Counters, not `k % cw` and `k / cw`: a divide per font pixel was most of a glyph's cost (#700).
+        let (mut gx, mut gy) = (0, 0);
+        for c in colors {
             if c == BinaryColor::On {
-                self.cols[k % self.cw] |= 1 << (k / self.cw);
+                self.cols[gx] |= 1 << gy;
+            }
+            gx += 1;
+            if gx == self.cw {
+                gx = 0;
+                gy += 1;
             }
         }
         Ok(())
@@ -219,15 +226,24 @@ fn blit(f: &mut Frame, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb
     let pix = f.raw_pixels();
     let mut run = [0u16; RUN_MAX];
     let mut glyph = Columns { cols: [0; COLS_MAX], cw };
+    let mut last = None;
     for (i, c) in s.chars().enumerate() {
-        let g = font.glyph_mapping.index(c);
-        let (gx0, gy0) = (g % per_row * cw, g / per_row * ch);
-        let cell = Rectangle::new(Point::new(gx0 as i32, gy0 as i32), font.character_size);
-        let _ = font.image.sub_image(&cell).draw(&mut glyph);
+        // Padded text repeats characters (runs of spaces): decode a glyph only when it changes.
+        if last != Some(c) {
+            let g = font.glyph_mapping.index(c);
+            let (gx0, gy0) = (g % per_row * cw, g / per_row * ch);
+            let cell = Rectangle::new(Point::new(gx0 as i32, gy0 as i32), font.character_size);
+            let _ = font.image.sub_image(&cell).draw(&mut glyph);
+            last = Some(c);
+        }
         for gx in 0..cw {
             for gy in 0..ch {
                 let v = if glyph.cols[gx] >> gy & 1 != 0 { fg } else { bg };
-                run[gy * sc..(gy + 1) * sc].fill(v);
+                if sc == 1 {
+                    run[gy] = v;
+                } else {
+                    run[gy * sc..(gy + 1) * sc].fill(v);
+                }
             }
             let x = x0 + (i * cw + gx) * sc;
             for sx in 0..sc {

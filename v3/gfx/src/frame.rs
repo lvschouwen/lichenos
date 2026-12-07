@@ -68,16 +68,43 @@ impl<'a> Frame<'a> {
     /// `[WIDTH - x1, WIDTH - x0)`, physical columns `[y0, y1)`.
     fn fill_logical(&mut self, x0: u32, x1: u32, y0: u32, y1: u32, raw: u16) {
         let (c0, c1) = (y0 as usize, y1 as usize);
-        for row in WIDTH - x1..WIDTH - x0 {
-            let base = (row as usize).saturating_mul(self.stride);
-            // A short buffer clips here instead of panicking.
-            let (start, end) = (base.saturating_add(c0), base.saturating_add(c1).min(self.pix.len()));
+        let (r0, r1) = ((WIDTH - x1) as usize, (WIDTH - x0) as usize);
+        let len = self.pix.len();
+        // Whole rows (the full-frame fill): one span, no per-row start and end maths.
+        if c0 == 0 && c1 == self.stride {
+            let (start, end) = (r0.saturating_mul(self.stride), r1.saturating_mul(self.stride).min(len));
             if start < end {
-                self.pix[start..end].fill(raw);
-                self.dirty = Some(self.dirty.map_or((row, row + 1), |(a, b)| (a.min(row), b.max(row + 1))));
+                fill_u16(&mut self.pix[start..end], raw);
+                self.dirty =
+                    Some(self.dirty.map_or((r0 as u32, r1 as u32), |(a, b)| (a.min(r0 as u32), b.max(r1 as u32))));
+            }
+            return;
+        }
+        let mut booked: Option<(u32, u32)> = None;
+        for row in r0..r1 {
+            let base = row.saturating_mul(self.stride);
+            // A short buffer clips here instead of panicking.
+            let (start, end) = (base.saturating_add(c0), base.saturating_add(c1).min(len));
+            if start < end {
+                fill_u16(&mut self.pix[start..end], raw);
+                let row = row as u32;
+                booked = Some(booked.map_or((row, row + 1), |(a, b)| (a.min(row), b.max(row + 1))));
             }
         }
+        if let Some((a, b)) = booked {
+            self.mark_rows(a, b);
+        }
     }
+}
+
+/// `s` filled with `raw`, two pixels per store: the u16 fill is one halfword store per pixel, and the framebuffer is
+/// PSRAM, where the store count is the cost (#700, a full-frame fill was 12 ms at ~86 MB/s of a 106 MB/s bus).
+fn fill_u16(s: &mut [u16], raw: u16) {
+    // SAFETY: u32 has no invalid bit patterns and align_to_mut returns a correctly aligned middle.
+    let (head, mid, tail) = unsafe { s.align_to_mut::<u32>() };
+    head.fill(raw);
+    mid.fill(u32::from(raw) | u32::from(raw) << 16);
+    tail.fill(raw);
 }
 
 impl OriginDimensions for Frame<'_> {
