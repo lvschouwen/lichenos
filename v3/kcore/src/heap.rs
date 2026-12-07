@@ -276,11 +276,19 @@ mod tests {
         assert_eq!(a.release_owner(owner, &Upto(seq - 1), &mut z), Err(Error::InView));
         assert_eq!(a.usage(owner), QUOTA + len);
         assert!(z.0.is_empty());
-        // acknowledged: all three blocks go, each zeroed
+        // acknowledged: all three blocks go; the place's two are zeroed at once, the heap block (larger than
+        // SCRUB_CHUNK) in budgeted passes after it (#750 L3), every byte of it
         assert_eq!(a.release_owner(owner, &Upto(seq), &mut z), Ok(true));
         assert_eq!(a.usage(owner), 0);
         assert!(a.blocks().all(|b| b.owner != owner));
-        assert!(z.0.iter().any(|&(o, l)| o <= BAND && BAND + len <= o + l), "the heap block was not zeroed: {:?}", z.0);
+        assert!(z.0.iter().all(|&(o, _)| o < BAND), "the heap block was zeroed inside the reap: {:?}", z.0);
+        assert_eq!(a.scrub_pending(), len);
+        z.0.clear();
+        while a.scrub_pending() > 0 {
+            assert!(a.scrub_some(crate::palloc::SCRUB_CHUNK, &mut z) <= crate::palloc::SCRUB_CHUNK);
+        }
+        assert_eq!(z.0.iter().map(|&(_, l)| l).sum::<usize>(), len);
+        assert!(z.0.iter().all(|&(o, l)| o >= BAND && o + l <= BAND + len));
     }
 
     /// #626 takes PMP entries 4-7 for shared-memory windows: an app view with a heap block stays within 4 entries

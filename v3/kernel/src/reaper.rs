@@ -257,15 +257,25 @@ pub fn ended(i: usize, end: End) {
     }
 }
 
-/// mtime ticks the last successful `release_owner` in `poll` took (check builds: the heap rows read it).
+/// mtime ticks the last successful `release_owner` in `poll` took, and the longest scrub pass since `scrub_max_us`
+/// was last read (check builds: the heap rows read them).
 #[cfg(feature = "check")]
 static LAST_REAP: Global<u64> = Global::new(0);
+#[cfg(feature = "check")]
+static SCRUB_MAX: Global<u64> = Global::new(0);
 
 /// The time the last reap that went through took, in µs (check builds, core 0's thread context).
 #[cfg(feature = "check")]
 pub fn last_reap_us() -> u64 {
     // SAFETY: core 0's thread context (the reaper's rule); read once, no reference kept.
     crate::timebase::ticks_to_us(unsafe { *LAST_REAP.get() })
+}
+
+/// The longest scrub pass since the last call, in µs; resets it (check builds, core 0's thread context).
+#[cfg(feature = "check")]
+pub fn scrub_max_us() -> u64 {
+    // SAFETY: as `last_reap_us`.
+    crate::timebase::ticks_to_us(core::mem::take(unsafe { SCRUB_MAX.get() }))
 }
 
 /// Try the reap of every place waiting for it. Returns the mask of places freed by this call.
@@ -300,6 +310,18 @@ pub fn poll() -> u32 {
         if book().reaped(i, r) == Ok(true) {
             freed |= 1 << i;
         }
+    }
+    // One budgeted pass of the deferred zeroing (#750 L3): a large freed block is zeroed here, a chunk per serve pass,
+    // never in one reap.
+    #[cfg(feature = "check")]
+    let t0 = crate::platform::hw::clint::mtime();
+    psram::scrub_some();
+    #[cfg(feature = "check")]
+    {
+        let dt = crate::platform::hw::clint::mtime() - t0;
+        // SAFETY: core 0's thread context, like `book()`; no reference to the cell is kept.
+        let m = unsafe { SCRUB_MAX.get() };
+        *m = (*m).max(dt);
     }
     freed
 }
