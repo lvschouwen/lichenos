@@ -72,6 +72,9 @@ struct Client {
     /// The app asked for focus (and has not given it up).
     wants: bool,
     focused: bool,
+    /// The focus state the client has been told (a FOCUS_GAINED / FOCUS_LOST queued for it, or a granted reply). Differs
+    /// from `focused` while an event is owed because the queue was full: `next_event` pays it once the queue drains.
+    announced: bool,
     gained_ms: u32,
     q: [Option<Event>; QUEUE],
     head: usize,
@@ -94,6 +97,7 @@ impl Client {
             id,
             wants: false,
             focused: false,
+            announced: false,
             gained_ms: 0,
             q: [None; QUEUE],
             head: 0,
@@ -115,6 +119,18 @@ impl Client {
         self.len += 1;
         self.signal = true;
         true
+    }
+    /// Tell the client its focus changed, if it has not been told; a full queue leaves it owed (sticky, not droppable).
+    fn tell_focus(&mut self) {
+        if self.announced == self.focused {
+            return;
+        }
+        let e = if self.focused { Event::FocusGained } else { Event::FocusLost };
+        if self.push(e) {
+            self.announced = self.focused;
+        } else {
+            self.signal = true;
+        }
     }
     fn pop(&mut self) -> Option<Event> {
         if self.len == 0 {
@@ -203,6 +219,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
                 if owner == Some(id) && !c.focused {
                     // Granted now: the reply says so, no FOCUS_GAINED follows.
                     c.focused = true;
+                    c.announced = true;
                     c.gained_ms = now_ms;
                 }
                 Reply::Focus { granted: c.focused }
@@ -210,6 +227,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             Request::Unfocus => {
                 c.wants = false;
                 c.focused = false;
+                c.announced = false;
                 release_all(c, keymap);
                 Reply::Unfocused
             }
@@ -247,15 +265,15 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         for c in self.clients.iter_mut().flatten() {
             if c.focused && (!c.wants || owner != Some(c.id)) {
                 release_all(c, &self.keymap);
-                c.push(Event::FocusLost);
                 c.focused = false;
+                c.tell_focus();
             }
         }
         for c in self.clients.iter_mut().flatten() {
             if !c.focused && c.wants && owner == Some(c.id) {
                 c.focused = true;
                 c.gained_ms = now_ms;
-                c.push(Event::FocusGained);
+                c.tell_focus();
             }
         }
     }
@@ -278,12 +296,13 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             self.esc_fired &= k.pressed;
         }
         let mods = self.mods();
-        let Some(c) = self.clients.iter_mut().flatten().find(|c| c.focused) else {
+        let Some(c) = self.clients.iter_mut().flatten().find(|c| c.focused && c.announced) else {
             self.unfocused = self.unfocused.saturating_add(1);
             return;
         };
         // The press that opened the app is not the app's.
-        if m.code == HID_ESC && k.pressed && k.t_ms.wrapping_sub(c.gained_ms) < ESC_QUIET_MS {
+        // (A press stamped before the gain was fed late: it is the opening one too.)
+        if m.code == HID_ESC && k.pressed && (k.t_ms.wrapping_sub(c.gained_ms) as i32) < ESC_QUIET_MS as i32 {
             return;
         }
         let action = match (k.pressed, c.down & bit != 0) {
@@ -323,12 +342,16 @@ fn next_event<K: Keymap>(c: &mut Client, keymap: &K) -> Option<Event> {
     if let Some(e) = c.pop() {
         return Some(e);
     }
-    if !c.resync {
-        return None;
-    }
-    if c.down == 0 {
+    if c.resync && c.down == 0 {
         c.resync = false;
-        return None;
+    }
+    if !c.resync {
+        // Releases first, then the focus change the full queue could not take.
+        if c.announced == c.focused {
+            return None;
+        }
+        c.announced = c.focused;
+        return Some(if c.focused { Event::FocusGained } else { Event::FocusLost });
     }
     let n = c.down.trailing_zeros() as u8;
     c.down &= c.down - 1;
@@ -548,6 +571,81 @@ mod tests {
         assert_eq!(keys(&pull(&mut s, A, Some(A))), [(0x04, KeyAction::Down)]);
     }
 
+    /// Alternating press and release of key 5 fills a client's queue.
+    fn fill(s: &mut InputSvc<Map, 4>, n: usize, owner: Option<ClientId>) {
+        for i in 0..n as u32 {
+            s.feed(k(5, i % 2 == 0, 1000 + i), 1000 + i, owner);
+        }
+    }
+
+    #[test]
+    fn a_focus_loss_the_full_queue_could_not_take_is_paid_after_the_drain() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        fill(&mut s, QUEUE, Some(A));
+        s.poll(2000, Some(B));
+        let v = pull(&mut s, A, Some(B));
+        assert_eq!(v.len(), QUEUE + 1);
+        assert_eq!(v.last(), Some(&Event::FocusLost), "FOCUS_LOST arrives after the queued keys: {v:?}");
+    }
+
+    #[test]
+    fn a_focus_gain_the_full_queue_could_not_take_is_paid_after_the_drain_and_keys_wait_for_it() {
+        let mut s = svc();
+        focus(&mut s, B, Some(B));
+        focus(&mut s, A, Some(B));
+        fill(&mut s, QUEUE - 4, Some(B));
+        // Down, Repeat, Up: three more events and nothing left held, so B holds 15 and no release is owed at the loss
+        s.feed(k(6, true, 1990), 1990, Some(B));
+        s.feed(k(6, true, 1991), 1991, Some(B));
+        s.feed(k(6, false, 1992), 1992, Some(B));
+        s.poll(2000, Some(A)); // B's FOCUS_LOST takes the 16th place; A gains and is told
+        s.poll(2001, Some(B)); // B gains again: its queue is full
+        s.feed(k(5, true, 2002), 2002, Some(B));
+        let v = pull(&mut s, B, Some(B));
+        assert_eq!(v.last(), Some(&Event::FocusGained), "{v:?}");
+        assert_eq!(v.iter().filter(|e| **e == Event::FocusLost).count(), 1);
+        assert_eq!(keys(&v[QUEUE..]), [], "a key before the client was told it has focus is dropped");
+        s.feed(k(5, false, 2003), 2003, Some(B));
+        assert_eq!(pull(&mut s, B, Some(B)), [], "and its release is not owed");
+    }
+
+    #[test]
+    fn a_loss_and_regain_while_the_queue_is_full_tells_the_client_nothing() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        fill(&mut s, QUEUE, Some(A));
+        s.poll(2000, Some(B));
+        s.poll(2001, Some(A));
+        assert_eq!(
+            pull(&mut s, A, Some(A)).iter().filter(|e| matches!(e, Event::FocusLost | Event::FocusGained)).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn an_opening_esc_fed_late_is_still_inside_the_quiet_window() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.poll(10_000, None);
+        s.poll(10_100, Some(A)); // A gains at 10_100
+        s.feed(k(1, true, 10_050), 10_200, Some(A)); // stamped before the gain, fed after it
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), []);
+    }
+
+    #[test]
+    fn the_app_holding_esc_is_released_on_reclaim_and_the_next_owner_sees_nothing_of_it() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        focus(&mut s, B, Some(A));
+        s.feed(k(1, true, 5000), 5000, Some(A));
+        assert!(s.poll(7000, Some(A)).reclaim);
+        s.poll(7001, Some(B));
+        assert_eq!(keys(&pull(&mut s, A, Some(B))), [(HID_ESC, KeyAction::Down), (HID_ESC, KeyAction::Up)]);
+        s.feed(k(1, false, 7100), 7100, Some(B));
+        assert_eq!(pull(&mut s, B, Some(B)), [Event::FocusGained], "B never saw Esc go down");
+    }
+
     #[test]
     fn with_the_badge_layout_hold_esc_reclaims_and_shift_types_capitals() {
         let mut s: InputSvc<crate::keymap::Badge, 2> = InputSvc::new(crate::keymap::Badge);
@@ -568,10 +666,14 @@ mod tests {
     mod props {
         use super::*;
         use proptest::prelude::*;
+        use std::collections::BTreeMap;
 
         #[derive(Clone, Debug)]
         enum Op {
             Key(u8, bool),
+            /// 20 edges with no pull in between: past one queue.
+            Burst(u8),
+            Wait(u32),
             Owner(Option<bool>),
             Pull(bool),
             Unfocus(bool),
@@ -579,58 +681,93 @@ mod tests {
 
         fn op() -> impl Strategy<Value = Op> {
             prop_oneof![
-                (4u8..9, any::<bool>()).prop_map(|(c, p)| Op::Key(c, p)),
+                (prop_oneof![Just(1u8), 4u8..9], any::<bool>()).prop_map(|(c, p)| Op::Key(c, p)),
+                (4u8..9).prop_map(Op::Burst),
+                (0u32..3000).prop_map(Op::Wait),
                 proptest::option::of(any::<bool>()).prop_map(Op::Owner),
                 any::<bool>().prop_map(Op::Pull),
                 any::<bool>().prop_map(Op::Unfocus),
             ]
         }
 
-        proptest! {
-            /// Whatever the focus does, each client's stream per key is Down (Repeat)* Up: never an Up with no Down,
-            /// never a Down before the previous Up, and once drained nothing is left held.
-            #[test]
-            fn every_clients_key_stream_is_balanced(ops in proptest::collection::vec(op(), 0..200)) {
-                let mut s = svc();
-                let mut owner = None;
-                let mut t = 0u32;
-                let mut state = [[false; 16]; 2];
-                let mut check = |s: &mut InputSvc<Map, 4>, who: usize, owner: Option<ClientId>| -> Result<(), TestCaseError> {
-                    for e in pull(s, [A, B][who], owner) {
-                        if let Event::Key(k) = e {
-                            let i = (k.code - 0xF000) as usize;
-                            match k.action {
-                                KeyAction::Down => { prop_assert!(!state[who][i]); state[who][i] = true; }
-                                KeyAction::Repeat => prop_assert!(state[who][i]),
-                                KeyAction::Up => { prop_assert!(state[who][i]); state[who][i] = false; }
+        type Down = [BTreeMap<u16, bool>; 2];
+
+        /// Pull everything waiting for client `who` and fold it into the harness's model of what that client knows.
+        fn check(
+            s: &mut InputSvc<Map, 4>,
+            who: usize,
+            owner: Option<ClientId>,
+            down: &mut Down,
+            view: &mut [bool; 2],
+        ) -> Result<(), TestCaseError> {
+            for e in pull(s, [A, B][who], owner) {
+                match e {
+                    Event::FocusGained => view[who] = true,
+                    Event::FocusLost => view[who] = false,
+                    Event::Key(k) => {
+                        let d = down[who].entry(k.code).or_insert(false);
+                        match k.action {
+                            KeyAction::Down => {
+                                prop_assert!(!*d);
+                                *d = true;
+                            }
+                            KeyAction::Repeat => prop_assert!(*d),
+                            KeyAction::Up => {
+                                prop_assert!(*d);
+                                *d = false;
                             }
                         }
                     }
-                    Ok(())
-                };
+                }
+            }
+            Ok(())
+        }
+
+        proptest! {
+            /// Whatever the focus does (changes, hold-Esc reclaims, a burst past one queue), each client's stream per key
+            /// is Down (Repeat)* Up: never an Up with no Down, never a Down before the previous Up. Once drained nothing is
+            /// left held, and the client's view of its focus (from FOCUS_GAINED / FOCUS_LOST) is the real one.
+            #[test]
+            fn every_clients_streams_are_balanced_and_its_focus_view_is_right(ops in proptest::collection::vec(op(), 0..200)) {
+                let mut s = svc();
+                let mut owner = None;
+                let mut t = 0u32;
+                let mut down: Down = Default::default();
+                let mut view = [false; 2];
                 focus(&mut s, A, owner);
                 focus(&mut s, B, owner);
                 for o in ops {
                     t += 10;
                     match o {
                         Op::Key(c, p) => s.feed(k(c, p, t), t, owner),
+                        Op::Burst(c) => (0..20).for_each(|i| s.feed(k(c, i % 2 == 0, t), t, owner)),
+                        Op::Wait(ms) => {
+                            t += ms;
+                            // the compositor hands focus back to the shell on a reclaim
+                            if s.poll(t, owner).reclaim { owner = None; s.poll(t, owner); }
+                        }
                         Op::Owner(w) => { owner = w.map(|b| if b { A } else { B }); s.poll(t, owner); }
-                        Op::Pull(b) => check(&mut s, b as usize, owner)?,
-                        Op::Unfocus(b) => { let _ = s.request(if b { A } else { B }, Request::Unfocus, t, owner); focus_again(&mut s, b, owner); }
+                        Op::Pull(b) => check(&mut s, b as usize, owner, &mut down, &mut view)?,
+                        Op::Unfocus(b) => {
+                            let who = b as usize;
+                            let _ = s.request([B, A][who], Request::Unfocus, t, owner);
+                            check(&mut s, 1 - who, owner, &mut down, &mut view)?;
+                            view[1 - who] = false;
+                            if let Ok(Reply::Focus { granted }) = s.request([B, A][who], Request::Focus, t, owner) {
+                                view[1 - who] = granted;
+                            }
+                        }
                     }
                 }
                 // end: nobody owns focus, everything is drained
                 s.poll(t + 10, None);
-                check(&mut s, 0, None)?;
-                check(&mut s, 1, None)?;
-                for (w, held) in state.iter().enumerate() {
-                    prop_assert!(held.iter().all(|d| !d), "client {w} left a key held");
+                check(&mut s, 0, None, &mut down, &mut view)?;
+                check(&mut s, 1, None, &mut down, &mut view)?;
+                for w in 0..2 {
+                    prop_assert!(down[w].values().all(|d| !d), "client {w} left a key held");
+                    prop_assert!(!view[w], "client {w} still thinks it has focus");
                 }
             }
-        }
-
-        fn focus_again(s: &mut InputSvc<Map, 4>, b: bool, owner: Option<ClientId>) {
-            let _ = s.request(if b { A } else { B }, Request::Focus, 0, owner);
         }
     }
 }
