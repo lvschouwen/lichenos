@@ -7,6 +7,7 @@ use super::echo::Echo;
 use super::*;
 use crate::handles::{Handles, Obj, PER_APP};
 use crate::objects::{Machine, Notice, Objects};
+use lichen_abi::err;
 use lichen_abi::rights::{self, Kind, DUP, RECV, SEND, SIGNAL, TRANSFER, WAIT};
 use lichen_abi::svc::{echo::op, id};
 use proptest::prelude::*;
@@ -18,7 +19,7 @@ const P: usize = 4;
 
 enum ToRouter {
     Req(usize, Caller, Req),
-    Cancel(usize, isize),
+    Cancel(usize, u32, isize),
     Notice(Notice),
 }
 enum ToClient {
@@ -135,7 +136,7 @@ impl Sim {
         let req = self.c.begin(p, kind, &call, &mut self.h, &mut self.o)?;
         self.wire.bounce[p][..payload.len()].copy_from_slice(payload);
         self.requests[p] += 1;
-        let who = Client::<P>::caller(0x100 + p as u32, 0x10 + p as u32, call.ep);
+        let who = self.c.caller(p, 0x100 + p as u32, 0x10 + p as u32, call.ep);
         self.to_router.push_back(ToRouter::Req(p, who, req));
         Ok(())
     }
@@ -179,18 +180,19 @@ impl Sim {
     }
     fn kill(&mut self, p: usize) {
         self.alive[p] = false;
-        if self.c.orphan(p) {
-            self.to_router.push_back(ToRouter::Cancel(p, err::EPIPE));
-        }
+        self.c.orphan(p);
         self.o.release_proc(p, &mut self.h);
         self.notices();
     }
     fn timeout(&mut self, p: usize) {
-        if self.c.busy(p) {
-            self.to_router.push_back(ToRouter::Cancel(p, err::ETIMEDOUT));
-        }
+        self.c.want_cancel(p);
+        self.notices();
     }
     fn notices(&mut self) {
+        while let Some((p, tag, why)) = self.c.next_cancel() {
+            self.to_router.push_back(ToRouter::Cancel(p, tag, why));
+            self.c.sent(p);
+        }
         while let Some(n) = self.o.peek_notice() {
             self.to_router.push_back(ToRouter::Notice(n));
             self.o.ack_notice(n);
@@ -201,7 +203,7 @@ impl Sim {
         let Some(m) = self.to_router.pop_front() else { return false };
         match m {
             ToRouter::Req(p, who, req) => self.r.request(p, who, req, &mut self.svc, &mut self.wire),
-            ToRouter::Cancel(p, why) => self.r.cancel(p, why, &mut self.svc, &mut self.wire),
+            ToRouter::Cancel(p, tag, why) => self.r.cancel(p, tag, why, &mut self.svc, &mut self.wire),
             ToRouter::Notice(Notice::EpClosed(id)) => self.r.ep_closed(id, &mut self.wire),
             ToRouter::Notice(Notice::Disconnect(id)) => self.r.disconnect(id, &mut self.svc),
         }
@@ -636,6 +638,61 @@ fn the_property_reaches_every_exit() {
     }
     let t = total;
     assert!(t.delivered > 0 && t.returned > 0 && t.orphaned > 0 && t.timed_out > 0 && t.too_big > 0, "{t:?}");
+}
+
+/// The bounce buffer's word forms of a request, a caller and an answer read back as they were written.
+#[test]
+fn words_round_trip() {
+    let mv = Moved { kind: 2, object: 0x1234, rights: rights::WAIT | rights::TRANSFER };
+    let rx = Rx { cap: 200, take: true, poll: true };
+    for r in [
+        Req::Send { id: 0x0305, len: 9, moved: mv, call: None },
+        Req::Send { id: CONN_BIT | 0x105, len: 256, moved: Moved::NONE, call: Some(rx) },
+        Req::Recv { id: 0x0102, rx: Rx { poll: false, ..rx } },
+        Req::Reply { token: 0x0702, len: 0, moved: mv },
+        Req::Connect { service: id::ECHO, badge: 77 },
+    ] {
+        assert_eq!(Req::from_words(r.to_words()), Some(r));
+    }
+    assert_eq!(Req::from_words([0; REQ_WORDS]), None, "a slot nobody wrote");
+    assert_eq!(Req::from_words([5, 1 << 16, 0, 0, 0, 0, 0]), None);
+    let who = Caller { pid: 0x301, caps: 3, badge: 5, tag: 9 };
+    assert_eq!(Caller::from_words(who.to_words()), who);
+    let out = Out { len: 4, badge: 1, pid: 2, reply: 3, flags: 4, caps: 5 };
+    for a in [
+        Answer { a0: err::E2BIG, out: Some(out), give: mv, returned: true, copy: false },
+        Answer { a0: 0, out: None, give: Moved::NONE, returned: false, copy: true },
+        Answer::err(0x4000_0105),
+    ] {
+        assert_eq!(Answer::from_words(a.to_words()), a);
+    }
+}
+
+/// A timeout of 0 never waits for a peer, and a cancel for an earlier call never hits a later one.
+#[test]
+fn polls_and_stale_cancels() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let c = Call { ep: Some(s.obj(0, server)), recv_cap: 8, desc: 0x300, poll: true, ..Call::default() };
+    s.syscall(0, CallKind::Recv, c, &[]).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::ETIMEDOUT));
+    // a cancel for receive 1, delivered only after receive 1 was answered and receive 2 was made, leaves 2 alone
+    s.recv_on(0, server, 8).unwrap();
+    s.c.want_cancel(0);
+    let (p, tag, why) = s.c.next_cancel().unwrap();
+    s.c.sent(p);
+    s.send_on(1, client, b"x", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(0));
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    s.r.cancel(p, tag, why, &mut s.svc, &mut s.wire);
+    s.settle();
+    assert!(s.c.busy(0), "the second receive still waits");
+    s.timeout(0);
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::ETIMEDOUT));
 }
 
 #[test]
