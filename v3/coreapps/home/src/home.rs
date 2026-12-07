@@ -116,6 +116,7 @@ pub struct Home<P: Platform> {
     unfocus: bool,
     /// The child ended: ask for the focus back (kept until a request got through).
     regain: bool,
+    poll_noted: bool,
 }
 
 impl<P: Platform> Home<P> {
@@ -131,6 +132,7 @@ impl<P: Platform> Home<P> {
             visible: true,
             unfocus: false,
             regain: false,
+            poll_noted: false,
         };
         h.refresh();
         h
@@ -172,7 +174,17 @@ impl<P: Platform> Home<P> {
     pub fn poll_child(&mut self) {
         let Some((pid, name)) = self.child else { return };
         let ended = match self.platform.poll(pid) {
-            Child::Running => return,
+            Child::Running | Child::Unknown => return,
+            Child::Broken => {
+                // once per child: a manager that answers nonsense must not fill the notice line every tick
+                if !self.poll_noted {
+                    self.poll_noted = true;
+                    self.notice = Line::new();
+                    let _ = write!(self.notice, "Cannot tell whether {} is still running.", name.as_str());
+                    self.ui.invalidate();
+                }
+                return;
+            }
             Child::Exited => " ended.",
             Child::Failed => " stopped with an error.",
         };
@@ -311,6 +323,7 @@ impl<P: Platform> Home<P> {
         match self.platform.launch(name.as_str()) {
             Ok(pid) => {
                 self.child = Some((pid, name));
+                self.poll_noted = false;
                 self.notice = Line::new();
                 self.visible = false;
                 self.unfocus = true;

@@ -371,3 +371,22 @@ fn a_failing_unfocus_is_not_fatal_and_a_failing_focus_is_retried() {
     h.sync_focus(&mut f);
     assert_eq!(f.focused, 3);
 }
+
+#[test]
+fn an_unknown_child_state_keeps_the_child_and_a_broken_one_says_so_once() {
+    let mut h = Home::new(Fake::new(2));
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.platform().child = Child::Unknown;
+    h.poll_child();
+    assert_eq!((h.child(), h.notice(), h.visible()), (Some("app0"), "", false));
+    h.platform().child = Child::Broken;
+    h.poll_child();
+    assert_eq!(h.notice(), "Cannot tell whether app0 is still running.");
+    assert_eq!((h.child(), h.visible()), (Some("app0"), false));
+    // once: a later notice is not overwritten by another round of Broken
+    h.on_focus(true);
+    assert_eq!(h.notice(), "app0 is still running.");
+    h.poll_child();
+    assert_eq!(h.notice(), "app0 is still running.");
+}
