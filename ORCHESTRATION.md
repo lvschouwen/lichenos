@@ -35,7 +35,7 @@ when the run ends. The old wave logs are in git history (before #483).
   gated console command next to a line that reaches the badge is refused, even inside an issue body or a commit
   message: write such text with Write and pass `--body-file`.
 - A mesh send line to any channel but `#badgetest` in a Bash command is refused, also as issue text.
-- **One badge holder (owner 12-07, #746):** the teammate `bench` (Opus) is the only claimant (claim 746). Lanes never claim: they send `bench` a request (issue, image paths, steps with expected PASS lines, stop conditions, dependencies). It batches load-ram first, then flash/deploy together; unmerged-branch deploys need main's go. Put this in every brief that has bench steps.
+- **One badge holder (owner 12-07, #746):** the persistent teammate `firmware-bench` (Opus; replaced `bench` at 20:20) is the only claimant (claim 746). Role, request format and rules: `orchestration/bench/firmware-bench.md`; badge state + queue: `~/.local/state/lichen-orch/bench-state.md` (it owns the file). Lanes never claim: they SendMessage firmware-bench a request with an exact SHA. Main sets the queue priority. Put this in every brief that has bench steps. After a /clear, if `firmware-bench` is gone from ListAgents, spawn it again from that file (do not recreate other teammates).
 - Agents' badge route (#726): `tools/agent-bench.sh claim|<issue> <verb>|release` on the main install `~/.local/state/lichen-orch/bin/lichen-bench` (refresh with `tools/agent-bench-install.sh <origin/v3 build>` after a bench-tool merge). Main checks `tools/agent-bench.sh status` before touching bench.lock.
 - With the badge's allow list ON, Wi-Fi updates, C6 pushes and `fw slot other` are refused (#420).
 
@@ -66,13 +66,14 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~19:10; full lane state in the latest #724 comment)
-- **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief. Exception (owner 12-07): #633 copies the keyboard positions from v2's tca8418_keymap.h.
-- Lane rules + collision map for briefs: the session scratchpad `lane-rules.md` (also summarised on #724). Merge order: #749 -> #750 -> #626 (#625 merged); the rest are independent.
-- Slots: wt-1 #749, wt-2 #633, wt-3 #626, wt-4 free, wt-5 #735, wt-6 bench (746), wt-7 #632, wt-8 #750, wt-9 free, wt-10 #734, wt-11 #634.
-- Agents cannot write GitHub issues (hook): `bench` drafts results in the scratchpad, main posts them.
-- Decisions today: #748 rows load-ram only; ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present now, no core-0 IRQ model change; #735 C6 write after rev-735 delta, DIO discovery first, recovery = refslave bundle.
-- `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on a v3 commit.
-- A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase. Rebase-only merges: a review-trunk record with the range-diff (all `=`).
+## Live (2026-12-07 ~20:25; lane state in the latest #724 comment)
+- **Mode (owner 12-07 ~20:20):** continuous autonomous orchestration toward the Core Release (#724); don't stop for routine reports or plans; owner only for physical action, scope/architecture change, exhausted recovery, irreversible ops outside authorization.
+- **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief. Exception: #633 copies the keyboard positions from v2's tca8418_keymap.h.
+- Merge order: #749 -> #750 -> #626; the rest independent. Lane branches are pushed to origin as backups (`feat/<issue>-*`).
+- Slots: wt-1 #749, wt-2 #633, wt-3 #626, wt-4 free, wt-5 #735, wt-6 firmware-bench, wt-7 #632, wt-8 #750, wt-9 free, wt-10 free, wt-11 #634.
+- Agents cannot write GitHub issues (hook): they draft in the scratchpad, main posts.
+- Decisions today: #748 rows load-ram only; ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present now, no core-0 IRQ model change; #735 DIO discovery first, QIO needs main's go after the DIO numbers, recovery = refslave bundle; #735 keeps its L5 crash-loop record.
+- `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`).
+- A rebase changes SHAs: the review gate wants a `review-trunk` record over origin/v3..tip (`review.py add <issue> review-trunk --range`, `resolve <issue> L1 verified <sha>`, `verdict`); a finding of an older record can't be resolved with a post-rebase SHA, note it in the trunk record.
 - #648 experiment parked on origin/exp/648-prefetch, not for merge.
 - Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. A long gate or push drops SSH: verify the origin ref and retry.
