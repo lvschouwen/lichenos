@@ -314,6 +314,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-ui"
+version = "0.1.0"
+dependencies = [
+ "embedded-graphics",
+ "lichen-gfx",
+]
+
+[[package]]
 name = "micromath"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
