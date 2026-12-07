@@ -1,7 +1,7 @@
 //! The Home screen (#635): a poster-wall grid of the installed apps, a status strip and one pinned hint line
 //! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
 use crate::apps::{AppList, AppName, NAME_MAX};
-use crate::platform::{LaunchError, Platform, Sd, Status};
+use crate::platform::{Child, LaunchError, Platform, Sd, Status};
 use core::fmt::Write;
 use lichen_ui::{Grid, Hue, Key, Mask, Output, Rect, Sprite, State, Surface, TextSize, Ui, NONE};
 
@@ -95,6 +95,13 @@ pub fn hint(pages: usize, child: Option<&str>) -> Line {
     l
 }
 
+/// The keyboard focus as Home sees it (the input service). A seam so the hand-over is host-tested.
+pub trait Focus {
+    /// Asks for the focus; true when granted now (else FocusGained follows).
+    fn focus(&mut self) -> Result<bool, lichen_sdk::Error>;
+    fn unfocus(&mut self) -> Result<(), lichen_sdk::Error>;
+}
+
 pub struct Home<P: Platform> {
     platform: P,
     ui: State,
@@ -107,6 +114,8 @@ pub struct Home<P: Platform> {
     /// Home owns the keys and the screen. False while the child runs: Home neither draws nor presents.
     visible: bool,
     unfocus: bool,
+    /// The child ended: ask for the focus back (kept until a request got through).
+    regain: bool,
 }
 
 impl<P: Platform> Home<P> {
@@ -121,6 +130,7 @@ impl<P: Platform> Home<P> {
             child: None,
             visible: true,
             unfocus: false,
+            regain: false,
         };
         h.refresh();
         h
@@ -142,21 +152,48 @@ impl<P: Platform> Home<P> {
     pub fn child(&self) -> Option<&str> {
         self.child.as_ref().map(|(_, n)| n.as_str())
     }
-    /// True once after a launch: the caller gives the keyboard focus up so the child can take it.
-    pub fn take_unfocus(&mut self) -> bool {
-        core::mem::take(&mut self.unfocus)
-    }
     /// The input service's focus events: Home draws only while it has the focus. Regaining it repaints everything
-    /// (the child drew over the screen) and says what is still running.
+    /// (the child drew over the screen) and says what still runs; a child that ended meanwhile is not "running".
     pub fn on_focus(&mut self, gained: bool) {
         self.visible = gained;
         if !gained {
             return;
         }
         self.ui.invalidate();
+        self.poll_child();
         if let Some((_, n)) = self.child {
             self.notice = Line::new();
             let _ = write!(self.notice, "{} is still running.", n.as_str());
+        }
+    }
+
+    /// Looks, without blocking, whether the started app has ended (exit, kill or fault). If so Home forgets it,
+    /// says so, shows itself again and will ask for the focus back (`sync_focus`).
+    pub fn poll_child(&mut self) {
+        let Some((pid, name)) = self.child else { return };
+        let ended = match self.platform.poll(pid) {
+            Child::Running => return,
+            Child::Exited => " ended.",
+            Child::Failed => " stopped with an error.",
+        };
+        self.child = None;
+        self.notice = Line::new();
+        let _ = write!(self.notice, "{}{ended}", name.as_str());
+        self.visible = true;
+        self.regain = true;
+        self.ui.invalidate();
+    }
+
+    /// Carries out the hand-over requests against the input service: give the focus up after a launch, take it back
+    /// after the child ended. An `unfocus` that fails is not fatal (the child asks for the focus itself); a `focus`
+    /// that fails is tried again on the next call.
+    pub fn sync_focus(&mut self, f: &mut impl Focus) {
+        if core::mem::take(&mut self.unfocus) {
+            let _ = f.unfocus();
+        }
+        if self.regain {
+            // Ok(false) is "not granted yet": FocusGained follows
+            self.regain = f.focus().is_err();
         }
     }
     pub fn platform(&mut self) -> &mut P {

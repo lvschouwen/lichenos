@@ -3,6 +3,7 @@
 #![no_std]
 #![no_main]
 
+use lichen_home::home::Focus;
 use lichen_home::keys::ui_key;
 use lichen_home::{Home, SdkPlatform};
 use lichen_sdk::abi::svc::id;
@@ -64,13 +65,22 @@ fn main(_: Args) -> Result<()> {
         if fired(bits, tick) {
             home.refresh();
         }
+        home.poll_child();
         for key in keys[..n].iter().copied() {
             draw(&mut home, &mut gfx, &mut surface, key)?;
         }
-        // A launch hands the keyboard to the child; it asks for the focus itself.
-        if home.take_unfocus() {
-            input.unfocus()?;
-        }
+        // A launch hands the keyboard to the child; an ended child hands it back.
+        home.sync_focus(&mut InputFocus(&mut input));
+    }
+}
+
+struct InputFocus<'a>(&'a mut Input<Sys>);
+impl Focus for InputFocus<'_> {
+    fn focus(&mut self) -> Result<bool> {
+        self.0.focus()
+    }
+    fn unfocus(&mut self) -> Result<()> {
+        self.0.unfocus()
     }
 }
 
