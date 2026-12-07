@@ -26,8 +26,6 @@ mod boot;
 #[cfg(feature = "compositor-bench")]
 mod compositor;
 mod display;
-#[cfg(feature = "compositor-bench")]
-mod flipprobe;
 #[cfg(feature = "gfx-bench")]
 mod gfxbench;
 #[cfg(feature = "gfx-bench")]

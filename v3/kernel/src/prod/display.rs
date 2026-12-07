@@ -15,7 +15,7 @@ use hw::dsi::{video, watch, Event, Hw};
 use lichen_kcore::check::Verdict::{Fail, Info, Pass};
 
 /// The board behind `hw::dsi::Hw`: MMIO, the GPIO pads and the kernel's timebase (mtime, measured against SYSTIMER).
-pub(super) struct Board;
+struct Board;
 impl Hw for Board {
     fn read(&mut self, addr: usize) -> u32 {
         // SAFETY: `hw::dsi` reads only the registers of its `regs` module (PMU, eFuse read data, HP_SYS_CLKRST, the DSI
@@ -40,8 +40,9 @@ impl Hw for Board {
 
 /// The scan-out source, claimed once at boot; the renderer (stage 5) draws into it. Core 0 only.
 static FB: Global<Option<ScanoutBuf>> = Global::new(None);
-/// The second framebuffer (#632), claimed with FB0 and never scanned out by prod: only the compositor flips to it.
-#[cfg_attr(not(feature = "compositor-bench"), allow(dead_code))]
+/// The second framebuffer (#632), claimed with FB0 and held for double buffering; nothing scans it out yet: a running
+/// channel's source cannot be rewritten (platform `dsi::video`, M-4), so the flip needs a mechanism of its own first.
+#[allow(dead_code)]
 static FB1: Global<Option<ScanoutBuf>> = Global::new(None);
 
 /// Frames completed since `up` (#632), counted from the BLOCK_TFR_DONE latch by `frames` alone, the latch's one
@@ -92,26 +93,6 @@ pub(super) fn frames() -> u32 {
         *n = n.wrapping_add(1);
     }
     *n
-}
-
-/// Run `f` on both framebuffers while scan-out runs (#632: the flip probe and the compositor, which own the pair; the
-/// status screen is not in their image). The same rules as `with_live`: None before `up`, after a teardown, nested.
-#[cfg(feature = "compositor-bench")]
-pub(super) fn with_pair<R>(f: impl FnOnce(&mut [ScanoutBuf; 2]) -> R) -> Option<R> {
-    // SAFETY: as `with_live`; the pair is moved out of FB and FB1 for `f` and put back, so `f` holds the only `&mut`.
-    unsafe {
-        if *IN_LIVE.get() || WATCH.get().is_none() {
-            return None;
-        }
-        let pair = [FB.get().take()?, FB1.get().take()?];
-        let mut pair = pair;
-        *IN_LIVE.get() = true;
-        let r = f(&mut pair);
-        *IN_LIVE.get() = false;
-        let [a, b] = pair;
-        (*FB.get(), *FB1.get()) = (Some(a), Some(b));
-        Some(r)
-    }
 }
 
 /// The watch's underrun count (sample periods with an underrun latched), None with the display off. The graphics

@@ -296,27 +296,10 @@ pub fn take_frame(hw: &mut impl Hw) -> bool {
     done
 }
 
-/// Point the running scan-out at `src` (#632 flip, mechanism (a) of psram-architecture §9: SAR rewritten while RELOAD
-/// mode runs). Where the write lands (the reload value only, or the live pointer too) is what the flip probe measures;
-/// either way the transfer length stays one frame, so the engine never reads past the new buffer's frame. Returns SAR
-/// read back right after the write.
-pub fn retarget(hw: &mut impl Hw, src: Source) -> crate::dma::FbAddr {
-    hw.write(CH0_SAR0, src.addr);
-    crate::dma::FbAddr::new(hw.read(CH0_SAR0))
-}
-
-/// SAR now, opaque: where the engine reads (it tracks the transfer while the channel runs, bench 2026-12-03).
-pub fn sar(hw: &mut impl Hw) -> crate::dma::FbAddr {
-    crate::dma::FbAddr::new(hw.read(CH0_SAR0))
-}
-
-impl Source {
-    /// `a`'s byte offset inside this source's frame (SAR read while the engine runs on it); None outside it.
-    pub fn offset_of(&self, a: crate::dma::FbAddr) -> Option<u32> {
-        let off = a.get().wrapping_sub(self.addr);
-        (off < self.items * 8).then_some(off)
-    }
-}
+// No retarget of a running channel (#632, psram-architecture §11 M-4, bench 2026-12-07): a write of CH0_SAR0 while
+// the channel is enabled is refused by the DW-GDMA's slave interface (`slvif_wronchen_err`) and comes back to core 0
+// as a store access fault (mcause 7, mtval 0x50081100). A flip between two framebuffers needs list mode with a
+// per-frame restart (IDF's way) or a re-armed shadow/LLI chain; until one exists the display scans one buffer.
 
 /// The tier-2 reading over one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

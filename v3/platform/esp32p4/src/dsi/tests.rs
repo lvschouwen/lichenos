@@ -1026,18 +1026,38 @@ fn take_frame_counts_a_latch_once_and_sample_with_leaves_it_alone() {
 }
 
 #[test]
-fn retarget_writes_sar_and_offsets_place_it_in_a_frame() {
+fn a_watch_fed_by_the_frame_counter_still_sees_a_dead_engine() {
+    // #632: in prod the frame counter takes the latch every serve round and the watch samples with its answer
+    // (`sample_with`); a healthy reload-mode engine stays Ok, a dead one is Dead(Stalled) within STALLS_TO_DEAD + 1.
     let mut f = Fake::new();
-    run(&mut f).0.unwrap();
-    let fb1 = video::Source::for_test(0x4812_0000);
-    let back = video::retarget(&mut f, fb1);
-    assert_eq!(f.wrote(video::CH0_SAR0).last(), Some(&0x4812_0000));
-    assert_eq!(fb1.offset_of(back), Some(0x200), "the fake's running SAR is 0x200 into the source");
-    assert_eq!(SRC.offset_of(back), None, "FB1's address is not in FB0's frame");
-    assert_eq!(fb1.offset_of(video::sar(&mut f)), Some(0x200));
-    // A frame's last item is inside, the byte after it is not (the region's slack is never scanned).
-    let end = |o: u32| crate::dma::FbAddr::new(0x4812_0000 + o);
-    assert_eq!(fb1.offset_of(end(video::FRAME_ITEMS * 8 - 8)), Some(video::FRAME_ITEMS * 8 - 8));
-    assert_eq!(fb1.offset_of(end(video::FRAME_ITEMS * 8)), None);
-    assert_eq!(fb1.offset_of(crate::dma::FbAddr::new(0x4811_FFFE)), None, "below the frame wraps, never matches");
+    f.status_frozen = true;
+    let up = run(&mut f).0.unwrap();
+    let mut w = watch::Watch::new(up.saved_ldo);
+    let mut frames = 0u32;
+    let poll = |f: &mut Fake, w: &mut watch::Watch, frames: &mut u32| {
+        let seen = *frames;
+        for _ in 0..400 {
+            for _ in 0..10 {
+                f.now_us();
+            }
+            *frames += video::take_frame(f) as u32; // the serve loop's rounds
+        }
+        let s = watch::sample_with(f, *frames != seen);
+        w.judge(s, || watch::still(f, &s))
+    };
+    for _ in 0..20 {
+        assert_eq!(poll(&mut f, &mut w, &mut frames), watch::Verdict::Ok);
+    }
+    assert!(frames >= 19, "{frames} frames counted");
+    f.dma_dead = true;
+    let mut polls = 0;
+    let verdict = loop {
+        polls += 1;
+        let v = poll(&mut f, &mut w, &mut frames);
+        if v != watch::Verdict::Ok || polls > 10 {
+            break v;
+        }
+    };
+    assert_eq!(verdict, watch::Verdict::Dead(watch::Dead::Stalled));
+    assert!(polls <= watch::STALLS_TO_DEAD + 1, "dead after {polls} polls");
 }

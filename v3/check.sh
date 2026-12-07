@@ -58,7 +58,7 @@ step "release build: esp32p4 gfx-bench (the #689 graphics bench images: prod's 1
 ./build.sh esp32p4 gfx-bench
 step "release build: esp32p4 c6-dev (the #720 C6 dev image: c6 info, write c6img, status, sdio)"
 ./build.sh esp32p4 c6-dev
-step "release build: esp32p4 compositor-bench (the #632 flip probe and compositor bench image)"
+step "release build: esp32p4 compositor-bench (the #632 compositor bench image)"
 ./build.sh esp32p4 compositor-bench
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
@@ -266,13 +266,13 @@ done
 echo "c6-dev: only in kernel-c6-dev"
 
 step "compositor-bench stays out of every other image (#632)"
-# The flip probe and the compositor's round (#[inline(never)]) and their row texts in the loaded image.
-cb_syms='flipprobe::run|compositor::poll'
-cb_text='mid-frame write: before='
+# The compositor's round (#[inline(never)]) and its row text in the loaded image.
+cb_syms='compositor::poll'
+cb_text='two surfaces composited:'
 cb_nm=$("$NM" -C target/lichen/esp32p4/kernel-compositor-bench.elf)
-if ! grep -q 'flipprobe::run' <<<"$cb_nm" || ! grep -q 'compositor::poll' <<<"$cb_nm" ||
+if ! grep -q 'compositor::poll' <<<"$cb_nm" ||
   ! grep -aq "$cb_text" target/lichen/esp32p4/kernel-compositor-bench.bin; then
-  echo "guard self-test failed: kernel-compositor-bench shows no flipprobe::run or compositor::poll symbol, or no text" >&2
+  echo "guard self-test failed: kernel-compositor-bench shows no compositor::poll symbol, or no text" >&2
   exit 1
 fi
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \

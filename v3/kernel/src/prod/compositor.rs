@@ -1,13 +1,16 @@
 //! The compositor service (#632; feature `compositor-bench` until apps can reach it, never release): surfaces of
-//! their owners composited into the back framebuffer and flipped to the glass at a frame boundary. The logic is
-//! lichen-gfx's `Compositor` and `Flip` (host-tested); this file owns the two framebuffers, the surfaces' memory and
-//! the scan-out retarget.
+//! their owners composited into the framebuffer. The logic is lichen-gfx's `Compositor` (host-tested); this file owns
+//! the surfaces' memory and the pacing.
+//!
+//! Single-buffered for now: the running DW-GDMA channel's source cannot be rewritten (platform `dsi::video`, M-4), so
+//! the compositor draws into the scanned-out FB0, like the status screen, and a compose may tear for one frame.
+//! lichen-gfx's `Flip` and the double-buffered `Compositor::new` are ready for a flip mechanism (list mode with a
+//! per-frame restart, or a re-armed descriptor chain), which swaps `compose` here for compose, flip and `Flip::poll`.
 //!
 //! One serve round (`poll`, core 0, from the serve loop in place of the status screen):
-//! 1. the frame count moved since a flip was queued: the flip is done, the old front is the back buffer again;
-//! 2. the test clients draw and present (`clients`);
-//! 3. with a free back buffer that has damage: compose into it through `FrameMut` (rows written back), point the
-//!    scan-out at it, read the frame count and queue the flip. Never a wait for a frame boundary.
+//! 1. the test clients draw and present (`clients`);
+//! 2. with damage, and the frame count moved since the last compose (at most one compose per panel frame): compose
+//!    through `FrameMut` (rows written back). Never a wait for a frame boundary.
 //!
 //! The app-facing path is `create`, `release`, `damage`, `present`, `focus`, `owner_ended`: the gfx protocol's
 //! operations (lichen-abi `svc::gfx`) with the caller's owner id. A surface's pixels are a `SurfaceMem`, which today
@@ -15,10 +18,8 @@
 //! to a base and length, pinned while the surface lives, revoked from the client on release or its end.
 use super::display;
 use crate::global::Global;
-use crate::platform::hw;
 use crate::{kcheck, kprintln};
-use hw::dsi::video;
-use lichen_gfx::{Compositor, Error, Flip, Rect, SURFACES};
+use lichen_gfx::{Compositor, Error, Rect, SURFACES};
 use lichen_kcore::check::Verdict::{Fail, Pass};
 use lichen_kcore::palloc::{Handle, Kind, Life, Purpose, CACHED_BASE};
 
@@ -50,7 +51,9 @@ impl SurfaceMem {
 
 struct State {
     comp: Compositor,
-    flip: Flip,
+    /// The frame count at the last compose (`display::frames`), and composes so far.
+    last_frame: u32,
+    composes: u32,
     mem: [Option<(u32, SurfaceMem)>; SURFACES],
     clients: [Client; 2],
     stats: Stats,
@@ -145,7 +148,7 @@ struct Client {
     next_us: u64,
     step: u32,
     presents: u32,
-    /// A fast client's flip count at its last draw: it draws once per flip, one picture per shown frame.
+    /// A fast client's compose count at its last draw: it draws once per compose, one picture per shown frame.
     seen: u32,
 }
 
@@ -156,8 +159,9 @@ const CLIENTS: [(u32, Rect, u64); 2] =
 /// Bring the compositor up with its two clients. False (and the compositor off) on any failure.
 fn start() -> bool {
     let mut s = State {
-        comp: Compositor::new(),
-        flip: Flip::new(),
+        comp: Compositor::single(),
+        last_frame: u32::MAX,
+        composes: 0,
         mem: [None; SURFACES],
         clients: [Client {
             owner: 0,
@@ -214,12 +218,12 @@ fn draw(c: &mut Client, m: &mut SurfaceMem) {
 fn clients(s: &mut State, now: u64) {
     for i in 0..s.clients.len() {
         let c = &mut s.clients[i];
-        // A fast client draws once per flip (its last picture reached the glass); a slow one on its period.
-        let due = if c.period_us == 0 { c.seen != s.flip.flips } else { now >= c.next_us };
+        // A fast client draws once per compose (its last picture reached the glass); a slow one on its period.
+        let due = if c.period_us == 0 { c.seen != s.composes } else { now >= c.next_us };
         if !due {
             continue;
         }
-        c.seen = s.flip.flips;
+        c.seen = s.composes;
         let Some((_, m)) = s.mem.iter_mut().flatten().find(|(id, _)| *id == c.id) else { continue };
         draw(c, m);
         c.next_us = now + c.period_us;
@@ -233,22 +237,20 @@ fn clients(s: &mut State, now: u64) {
     }
 }
 
-/// Compose the back buffer, point the scan-out at it and queue the flip. False when the frame could not be written
-/// back (the compositor stops: that buffer is stale).
-fn compose(s: &mut State, back: usize) -> Option<bool> {
-    let State { comp, mem, flip, stats, .. } = s;
-    display::with_pair(|fb| {
+/// Compose buffer 0 (the scanned-out one) through `FrameMut`. None with the display not up; false when the frame
+/// could not be written back (the compositor stops: the glass shows a stale frame).
+fn compose(s: &mut State, frame: u32) -> Option<bool> {
+    let State { comp, mem, stats, .. } = s;
+    let ok = display::with_live(|fb| {
         let t0 = crate::timebase::now_us();
-        let Some(mut f) = crate::dma::frame_mut(&mut fb[back]) else { return false };
-        let px = comp.compose(back, &mut f, |id| pixels_of(mem, id));
-        if !f.commit() {
-            return false;
-        }
-        let _ = video::retarget(&mut display::Board, video::Source::from(&fb[back]));
+        let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
+        let px = comp.compose(0, &mut f, |id| pixels_of(mem, id));
+        let ok = f.commit();
         stats.composed(crate::timebase::now_us() - t0, px);
-        true
-    })
-    .map(|ok| ok && flip.queue(display::frames()))
+        ok
+    })?;
+    (s.last_frame, s.composes) = (frame, s.composes.wrapping_add(1));
+    Some(ok)
 }
 
 /// From the serve loop: one compositor round (see the module doc).
@@ -262,16 +264,13 @@ pub(super) fn poll() {
         return;
     }
     let now = crate::timebase::now_us();
-    if s.flip.poll(display::frames()) {
-        s.stats.flipped(now);
-    }
     clients(s, now);
-    let Some(back) = s.flip.back() else { return };
-    if !s.comp.dirty(back) {
+    let frame = display::frames();
+    if !s.comp.dirty(0) || frame == s.last_frame {
         return;
     }
-    match compose(s, back) {
-        Some(true) => {}
+    match compose(s, frame) {
+        Some(true) => s.stats.shown(now),
         Some(false) => {
             kcheck!("comp.run", Fail, "write-back failed: compositor stopped");
             s.off = true;
@@ -284,26 +283,27 @@ pub(super) fn poll() {
     report(s, now);
 }
 
-/// Compose times and the flip rate over a window.
+/// Compose times and the composed frame rate over a window.
 struct Stats {
     t: [u32; 64],
     n: usize,
     px: u64,
-    flips0: Option<(u64, u32)>,
+    frames0: Option<(u64, u32)>,
     reported: u32,
 }
 
 impl Stats {
     const fn new() -> Stats {
-        Stats { t: [0; 64], n: 0, px: 0, flips0: None, reported: 0 }
+        Stats { t: [0; 64], n: 0, px: 0, frames0: None, reported: 0 }
     }
     fn composed(&mut self, us: u64, px: u64) {
         self.t[self.n % self.t.len()] = us as u32;
         self.n += 1;
         self.px += px;
     }
-    fn flipped(&mut self, now: u64) {
-        self.flips0.get_or_insert((now, 0)).1 += 1;
+    /// A composed frame reached the framebuffer.
+    fn shown(&mut self, now: u64) {
+        self.frames0.get_or_insert((now, 0)).1 += 1;
     }
 }
 
@@ -314,17 +314,17 @@ const REPORTS: u32 = 3;
 
 fn report(s: &mut State, now: u64) {
     let st = &mut s.stats;
-    let Some((t0, flips)) = st.flips0 else { return };
+    let Some((t0, frames)) = st.frames0 else { return };
     if now - t0 < WINDOW_US || st.reported >= REPORTS {
         return;
     }
     let us = now - t0;
-    let fps = (flips as u64 * 100_000_000) / us;
+    let fps = (frames as u64 * 100_000_000) / us;
     let n = st.n.min(st.t.len());
     let (p50, p95) = lichen_kcore::perf::median_p95(&mut st.t[..n]).unwrap_or((0, 0));
     let rate = |c: &Client| (c.presents as u64 * 100_000_000) / us;
     let (a, b) = (rate(&s.clients[0]), rate(&s.clients[1]));
-    kprintln!("PERF gfx.compose_fps fps={}.{:02} flips={flips} window_us={us}", fps / 100, fps % 100);
+    kprintln!("PERF gfx.compose_fps fps={}.{:02} frames={frames} window_us={us}", fps / 100, fps % 100);
     kprintln!("PERF gfx.compose_time p50_us={p50} p95_us={p95} n={n} px_per_frame={}", st.px / st.n.max(1) as u64);
     kprintln!("PERF gfx.client_fps a={}.{:02} b={}.{:02}", a / 100, a % 100, b / 100, b % 100);
     let underruns = display::underruns().unwrap_or(u32::MAX);
@@ -343,6 +343,6 @@ fn report(s: &mut State, now: u64) {
         CLIENTS[1].0
     );
     st.reported += 1;
-    (st.flips0, st.n, st.px) = (Some((now, 0)), 0, 0);
+    (st.frames0, st.n, st.px) = (Some((now, 0)), 0, 0);
     s.clients.iter_mut().for_each(|c| c.presents = 0);
 }

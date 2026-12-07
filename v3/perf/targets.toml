@@ -170,8 +170,8 @@ ratchet = false
 
 ["gfx.compose_fps"]
 # v3 (#632, compositor-bench): frames composited and flipped to the glass per second, two in-kernel test clients (400x400
-# redrawn every flip, 380x300 at 20 Hz, overlapping), double-buffered with the flip at a frame boundary. Pending: the
-# first bench run sets the target.
+# redrawn every compose, 380x300 at 20 Hz, overlapping), single-buffered (no flip mechanism yet, M-4), at most one
+# compose per panel frame. Pending: the first bench run sets the target.
 key = "fps"
 direction = "higher"
 v2 = "todo"

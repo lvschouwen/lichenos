@@ -22,6 +22,8 @@
 #                                hammer can outlast the stage's 10 s handover RWDT (review-701 L5)
 #   ./build.sh esp32p4 c6-dev    prod plus the #720 C6 dev commands (a dev kernel for a slot, never the prod image):
 #                                target/lichen/esp32p4/kernel-c6-dev.bin (+ .elf)
+#   ./build.sh esp32p4 compositor-bench prod plus the #632 compositor bench (two in-kernel clients, bench only, never
+#                                release): target/lichen/esp32p4/kernel-compositor-bench.bin (+ .elf). Load-ram only
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"

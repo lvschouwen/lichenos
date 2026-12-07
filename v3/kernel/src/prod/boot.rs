@@ -48,9 +48,6 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     super::gfxbench::bw(Some("psram.bw_idle"));
     // #684: core 0 owns the display; a failure leaves the console only.
     super::display::up();
-    // #632: the flip probe (M-4) on the running scan-out, before core 1 starts.
-    #[cfg(feature = "compositor-bench")]
-    super::flipprobe::run();
     #[cfg(feature = "gfx-bench")]
     super::gfxbench::bw_scan();
     // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
