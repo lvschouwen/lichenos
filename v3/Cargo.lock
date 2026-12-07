@@ -286,6 +286,7 @@ name = "lichen-platform-esp32p4"
 version = "0.1.0"
 dependencies = [
  "boot-core",
+ "lichen-kcore",
 ]
 
 [[package]]

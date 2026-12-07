@@ -20,6 +20,8 @@ const EXT_IDS: core::ops::Range<usize> = crate::clic::EXT_BASE..crate::clic::LIN
 
 /// Source numbers (IDF 6.1 soc/esp32p4/include/soc/interrupts.h, `ETS_*_INTR_SOURCE`).
 pub mod src {
+    /// ETS_I2C0_INTR_SOURCE (the enum counts 44 once the TSENS alias line is not counted).
+    pub const I2C0: u8 = 44;
     pub const SYSTIMER_TARGET2: u8 = 55;
     pub const GPIO_INTR0: u8 = 74;
     /// FROM_CPU_INTR0..3: the crosscore doorbells (hart n rings source 79 + n, core1.rs).

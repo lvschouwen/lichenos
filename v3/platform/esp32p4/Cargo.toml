@@ -14,3 +14,4 @@ probe-622 = []
 [dependencies]
 # The flash layout and the bootstate writer's FlashWrite trait (#665); no hash crates (no loader feature).
 boot-core = { path = "../../boot/boot-core", default-features = false, features = ["writer"] }
+lichen-kcore = { path = "../../kcore" }

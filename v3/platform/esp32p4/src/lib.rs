@@ -18,6 +18,7 @@ pub mod dsi;
 // The kernel's flash writer (#665): bootstate A/B only.
 pub mod flash;
 pub mod gpio;
+pub mod i2c;
 pub mod icm;
 // #628: peripheral sources to core 0's CLIC lines.
 pub mod intmtx;
