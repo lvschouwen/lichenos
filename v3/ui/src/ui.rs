@@ -5,6 +5,7 @@
 //! damage. After a layout or screen change call `State::invalidate` so the whole surface is repainted.
 use crate::focus::{navigate, Key, NONE};
 use crate::geom::Rect;
+use crate::sprite::Sprite;
 use crate::surface::Surface;
 use crate::theme::{Hue, TextSize, BG, DIM, INK, PAPER, SHADOW};
 use embedded_graphics::pixelcolor::Rgb565;
@@ -189,6 +190,13 @@ impl<'a, 'b> Ui<'a, 'b> {
             s.set_clip(r);
             s.text(r.x, r.y, text, size, if dim { DIM } else { INK });
         });
+    }
+
+    /// An icon with its top-left at `(x, y)`. Not focusable. `tag` says which picture it is: change it when the sprite
+    /// changes, or the unchanged-widget skip keeps the old pixels.
+    pub fn icon(&mut self, x: i32, y: i32, sp: &Sprite, tag: u32) {
+        let sig = sig(7, NONE, &[tag], "");
+        self.widget(NONE, Rect::new(x, y, sp.width(), sp.height()), sig, |s, r, _| s.blit(r.x, r.y, sp));
     }
 
     /// A heading in the two-line form of ui-standard 1: a small dim kind line, the subject large below it.

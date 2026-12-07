@@ -1,5 +1,6 @@
 //! The caller's pixels: upright, row-major RGB565, with a clip window that widgets set around their own text.
 use crate::geom::Rect;
+use crate::sprite::{blend, Sprite};
 use embedded_graphics::{
     geometry::{OriginDimensions, Size},
     pixelcolor::{raw::RawU16, Rgb565},
@@ -62,6 +63,27 @@ impl<'a> Surface<'a> {
         for y in r.y..r.bottom() {
             let o = y as usize * self.stride + r.x as usize;
             self.pix[o..o + r.w as usize].fill(v);
+        }
+    }
+
+    /// `sp` with its top-left at `(x, y)`, clipped; masked pixels leave what is there, alpha blends over it.
+    pub fn blit(&mut self, x: i32, y: i32, sp: &Sprite) {
+        let r = Rect::new(x, y, sp.width(), sp.height()).intersect(self.clip);
+        for dy in r.y..r.bottom() {
+            let sy = (dy - y) as usize;
+            let dst = &mut self.pix[dy as usize * self.stride + r.x as usize..][..r.w as usize];
+            let src = &sp.row(sy)[(r.x - x) as usize..][..r.w as usize];
+            if sp.is_opaque() {
+                dst.copy_from_slice(src);
+                continue;
+            }
+            for (i, (d, s)) in dst.iter_mut().zip(src).enumerate() {
+                match sp.alpha((r.x - x) as usize + i, sy) {
+                    0 => {}
+                    255 => *d = *s,
+                    a => *d = blend(*s, *d, a),
+                }
+            }
         }
     }
 
