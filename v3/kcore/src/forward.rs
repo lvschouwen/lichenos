@@ -108,6 +108,18 @@ impl<const N: usize> Calls<N> {
         }
     }
 
+    /// A reply for `proc` with `seq` arrived (#625): `Some(true)` if it answers that process's call in flight,
+    /// `Some(false)` if it answers the call of a process that ended (the slot was lent: it is free again now, and
+    /// whatever the reply carries must be let go), None for anything else (stale, counted).
+    pub fn finish(&mut self, proc: usize, seq: u32) -> Option<bool> {
+        let lent = matches!(self.slots.get(proc), Some(Slot::Lent(s)) if *s == seq);
+        if self.complete(proc, seq) {
+            Some(true)
+        } else {
+            lent.then_some(false)
+        }
+    }
+
     /// `proc` ended: its call answers nobody now, but core 0 may still be reading its bounce buffer, so the slot is
     /// lent (not free) until that call's reply or the stage end.
     pub fn cancel(&mut self, proc: usize) {
@@ -448,6 +460,21 @@ mod tests {
     }
 
     /// #624 decision 3: no copy-out syscall may write an app's text.
+    /// #625: a reply tells a live call from an ended process's (whose answer must be let go) from a stale one.
+    #[test]
+    fn finish_tells_live_from_lent_from_stale() {
+        let mut c: Calls<3> = Calls::new();
+        let a = c.begin(0).unwrap();
+        assert_eq!(c.finish(0, a), Some(true));
+        let b = c.begin(1).unwrap();
+        c.cancel(1);
+        assert_eq!(c.finish(1, b + 7), None);
+        assert_eq!(c.finish(1, b), Some(false), "the ended process's answer");
+        assert!(!c.busy(1), "and its slot is free again");
+        assert_eq!(c.finish(1, b), None, "once");
+        assert_eq!(c.finish(9, 1), None);
+    }
+
     #[test]
     fn a_copy_out_into_text_is_refused() {
         let s = slot();

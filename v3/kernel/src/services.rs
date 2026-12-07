@@ -96,6 +96,13 @@ fn count(f: impl FnOnce(&mut Totals)) {
 pub fn request(l: &mut Link, m: Msg) {
     #[cfg(not(feature = "check"))]
     count(|t| t.recv = t.recv.wrapping_add(1));
+    // #625: the IPC router's requests (the request itself is in the caller's bounce buffer) and notices
+    if m.op == crate::smp::OP_IPCN {
+        return crate::ipc::serve::notice(l, m);
+    }
+    if m.op == OP_SYS && m.a[1] as usize == sys::IPC_CALL {
+        return crate::ipc::serve::request(l, m);
+    }
     // SAFETY: core 0 inside Link::call; the only reference for this call.
     let s = unsafe { svc() };
     let (i, nr, len) = (m.a[0] as usize, m.a[1] as usize, m.a[2] as usize);
@@ -132,6 +139,7 @@ pub fn request(l: &mut Link, m: Msg) {
 /// Between mailbox polls: serve the held WRITEs, oldest first, as far as the UART made room. With nothing held it
 /// touches no hardware, so core 0's wait loop stays what the timing rows measured.
 pub fn poll(l: &mut Link) {
+    crate::ipc::serve::poll(l);
     // SAFETY: core 0 inside Link::call; the only reference for this call.
     let s = unsafe { svc() };
     if s.held.is_empty() {
@@ -149,7 +157,8 @@ pub fn poll(l: &mut Link) {
 /// The call is over: a held WRITE has nobody waiting any more (core 1's stage ended), and an open app line is ended,
 /// so the next kernel row starts a line of its own. Anything printed goes out before core 0 prints rows again.
 #[cfg(feature = "check")]
-pub fn settle() {
+pub fn settle(l: &mut Link) {
+    crate::ipc::serve::settle(l);
     // SAFETY: core 0 at the end of Link::call; the only reference for this call.
     let s = unsafe { svc() };
     while s.held.pop().is_some() {

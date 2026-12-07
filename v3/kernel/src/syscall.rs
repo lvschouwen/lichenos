@@ -68,6 +68,14 @@ pub fn dispatch(k: &mut Kernel, cur: usize) -> bool {
 /// The handler of a call `gate` passed.
 fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
     let [a0, a1, ..] = c.a;
+    if let Some(done) = crate::ipc::syscall(k, cur, c.call.nr, c.a, c.obj) {
+        return match done {
+            crate::ipc::Done::Now(v) => Out::Ret(v),
+            // the answer may have come already (the direct way): then a0 is set and the caller runs on
+            crate::ipc::Done::Parked if k.procs[cur].state == State::Blocked => Out::GaveUp,
+            crate::ipc::Done::Parked => Out::Stays,
+        };
+    }
     if let Some(step) = crate::objects::call(k, cur, c.call.nr, c.a, c.obj) {
         return match step {
             Step::Done(v) => Out::Ret(v),

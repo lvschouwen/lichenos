@@ -63,6 +63,8 @@ pub struct Call {
     /// The checked endpoint or connection handle (SEND, CALL, RECV).
     pub ep: Option<Obj>,
     pub send_len: u32,
+    /// Where the kernel copies the message from (checked at the call; the router never sees it).
+    pub send_ptr: u32,
     /// The handle to move (0: none) and the rights the receiver gets.
     pub handle: u32,
     pub rights: u32,

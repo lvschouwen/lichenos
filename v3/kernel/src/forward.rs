@@ -21,14 +21,16 @@
 //!   is billed to the caller whether the reply came or not.
 //! - A process that ends with a call in flight leaves its slot lent (`Calls::cancel`): core 0 may still read its
 //!   bounce buffer, so no call begins there and nothing loads there until that call's reply or the stage end.
+#[cfg(feature = "perf")]
 use crate::global::Global;
 use crate::platform::hw;
 #[cfg(feature = "perf")]
 use crate::sched::Samples;
 use crate::sched::{Kernel, State, MAX_PROCS};
+use crate::smp::{OP_IPCN, OP_SIGNAL};
 use crate::smp::{self, Msg, OP_SYS, REPLY};
 use crate::{csr, timebase};
-use lichen_abi::{err, sys, WRITE_MAX};
+use lichen_abi::{err, sys};
 use lichen_kcore::account::bill_service;
 
 /// How long core 1 waits in the trap for a reply when nothing else can run (check builds only, see `write`): a few round trips (the #619 bench measured
@@ -36,29 +38,8 @@ use lichen_kcore::account::bill_service;
 /// (and core 1's tick) waiting; that call is answered at a later trap instead. The spin is billed to the caller.
 const FAST_WAIT_US: u64 = 50;
 
-/// One process's bounce buffer: core 1 fills it before the OP_SYS push (Release), core 0 reads it after its pop
-/// (Acquire) and is done with it before it pushes the reply; core 1 touches it again only after that reply (the caller
-/// is blocked until then, one call in flight per process).
-pub struct Bounce {
-    /// The caller's name for core 0's line prefix. An Option so the table is all zero bytes and stays in .bss (an
-    /// empty `&str` is a non-null pointer and would put 804 B into the loaded image's .data).
-    pub name: Option<&'static str>,
-    pub len: usize,
-    pub buf: [u8; WRITE_MAX],
-}
-
-/// The bounce buffers, by core 1 process index. Ownership moves with the mailbox messages (see `Bounce`), which is the
-/// only reason a `Global` shared by two harts is sound here.
-static BOUNCE: [Global<Bounce>; MAX_PROCS] =
-    [const { Global::new(Bounce { name: None, len: 0, buf: [0; WRITE_MAX] }) }; MAX_PROCS];
-
-/// Process `i`'s bounce buffer.
-///
-/// # Safety
-/// The caller owns it now: core 1 while process `i` has no call in flight, core 0 between the OP_SYS pop and its reply.
-pub unsafe fn bounce(i: usize) -> &'static mut Bounce {
-    BOUNCE[i].get()
-}
+/// The bounce buffers moved to `ipc` (#625): WRITE and IPC share one per place, with the same ownership rule.
+pub use crate::ipc::bounce;
 
 /// Round-trip latency samples on core 1: trap entry stamp of the call to the caller's resume with its result.
 #[cfg(feature = "perf")]
@@ -109,6 +90,12 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
     p.call_entry = p.ctx.entry_cycle as u32;
     p.call_woken = false;
     bill_service(&mut p.meter, &mut k.kernel_time, csr::mcycle() as u32);
+    wait_fast(k, cur)
+}
+
+/// The call of `cur` left for core 0: in a check build with nothing else to run, wait for its reply in the trap a
+/// little (`FAST_WAIT_US`). Returns whether the caller gives up the CPU (no reply yet).
+fn wait_fast(k: &mut Kernel, cur: usize) -> bool {
     // prod (#659, review M2): no spin. The push above rang core 0's doorbell, which ends its `wfi` in `serve` at once;
     // its reply rings core 1's, which ends the `wfi` in `nothing_runnable` (`sched::wait_ready`). So the caller
     // blocks and core 1 sleeps for the round trip instead of spinning through it (phase 2e).
@@ -156,10 +143,25 @@ pub fn drain(k: &mut Kernel) {
         // SAFETY: core 1's trap path during a stage; the borrow ends with this statement.
         let Some(r) = (unsafe { smp::c1() }).rx.pop() else { return };
         let i = r.a[0] as usize;
-        if r.op != OP_SYS | REPLY || !k.calls.complete(i, r.seq) {
-            if r.op != OP_SYS | REPLY {
-                k.calls.stale = k.calls.stale.saturating_add(1);
+        if r.op == OP_SIGNAL {
+            crate::ipc::signalled(k, r.a[1]);
+            continue;
+        }
+        if r.op != OP_SYS | REPLY {
+            k.calls.stale = k.calls.stale.saturating_add(1);
+            continue;
+        }
+        // an IPC answer (#625): live or an ended process's, it is applied (or let go) from the bounce buffer
+        if k.ipc.busy(i) {
+            if let Some(_live) = k.calls.finish(i, r.seq) {
+                // SAFETY: the reply handed place i's buffer back to core 1.
+                let a = lichen_kcore::ipc::Answer::from_words(unsafe { bounce(i) }.ans);
+                crate::ipc::answered(k, i, a);
+                k.procs[i].call_woken = k.procs[i].state == State::Ready;
             }
+            continue;
+        }
+        if !k.calls.complete(i, r.seq) {
             continue;
         }
         let p = &mut k.procs[i];
@@ -167,6 +169,55 @@ pub fn drain(k: &mut Kernel) {
             p.ctx.regs[10] = r.a[1] as i32 as isize as usize;
             p.state = State::Ready;
             p.call_woken = true;
+        }
+    }
+}
+
+/// An IPC call of process `cur` to the router on core 0 (#625): its request is in its bounce buffer; begin a call in
+/// flight and push OP_SYS. A full queue answers EAGAIN on the spot (through `ipc::answered`, so a lent handle comes
+/// back), as for WRITE.
+pub fn ipc(k: &mut Kernel, cur: usize) {
+    let Some(seq) = k.calls.begin(cur) else {
+        let a = lichen_kcore::ipc::Answer { a0: err::EAGAIN, returned: true, ..Default::default() };
+        return crate::ipc::answered(k, cur, a);
+    };
+    let m = Msg { op: OP_SYS, seq, a: [cur as u32, sys::IPC_CALL as u32, 0, 0, 0, 0] };
+    // SAFETY: core 1's trap path during a stage; the mailbox loop holds no borrow meanwhile.
+    if unsafe { smp::c1() }.send(m).is_err() {
+        k.calls.withdraw(cur);
+        k.fwd.refused += 1;
+        let a = lichen_kcore::ipc::Answer { a0: err::EAGAIN, returned: true, ..Default::default() };
+        return crate::ipc::answered(k, cur, a);
+    }
+    k.fwd.sent += 1;
+    let p = &mut k.procs[cur];
+    p.call_entry = p.ctx.entry_cycle as u32;
+    p.call_woken = false;
+    bill_service(&mut p.meter, &mut k.kernel_time, csr::mcycle() as u32);
+    wait_fast(k, cur);
+}
+
+/// The cancels and notices core 0's router is owed, as OP_IPCN, while TO_C0 has room (the rest at the next trap).
+pub fn ipc_notices(k: &mut Kernel) {
+    loop {
+        let m = if let Some((p, tag, why)) = k.ipc.next_cancel() {
+            (Msg { op: OP_IPCN, seq: 0, a: [1, p as u32, tag, why as i32 as u32, 0, 0] }, Ok(p))
+        } else if let Some(n) = k.objects.peek_notice() {
+            let a = match n {
+                lichen_kcore::objects::Notice::EpClosed(id) => [2, id, 0, 0, 0, 0],
+                lichen_kcore::objects::Notice::Disconnect(id) => [3, id, 0, 0, 0, 0],
+            };
+            (Msg { op: OP_IPCN, seq: 0, a }, Err(n))
+        } else {
+            return;
+        };
+        // SAFETY: core 1's trap path; the mailbox loop holds no borrow meanwhile.
+        if unsafe { smp::c1() }.send(m.0).is_err() {
+            return;
+        }
+        match m.1 {
+            Ok(p) => k.ipc.sent(p),
+            Err(n) => k.objects.ack_notice(n),
         }
     }
 }

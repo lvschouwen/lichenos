@@ -152,9 +152,18 @@ fn objects() -> isize {
     if call(sys::HANDLE_CLOSE, [n, 0, 0, 0]) != 0 || call(sys::HANDLE_CLOSE, [t as usize, 0, 0, 0]) != 0 {
         return 16;
     }
-    // IPC and SVC are not wired yet (#625 group b): ENOSYS
-    if call(sys::EP_CREATE, [0; 4]) != err::ENOSYS {
+    // #625 group b: an endpoint of its own; a receive that polls finds nobody (ETIMEDOUT through the router); a
+    // service outside its grant's services mask is refused (EPERM: builtin images get none)
+    let e = call(sys::EP_CREATE, [0; 4]);
+    if e <= 0 || abi::features() & abi::version::feat::IPC == 0 {
         return 17;
+    }
+    let mut d = [0u8; abi::kobj::IpcDesc::SIZE];
+    if call(sys::IPC_RECV, [e as usize, d.as_mut_ptr() as usize, 0, 0]) != err::ETIMEDOUT
+        || call(sys::SVC_CONNECT, [abi::svc::id::ECHO as usize, 0, 0, 0]) != err::EPERM
+        || call(sys::HANDLE_CLOSE, [e as usize, 0, 0, 0]) != 0
+    {
+        return 19;
     }
     // rev-625 L1: an empty buffer's pointer is never checked, so a dangling one answers the size, not EFAULT
     // (pointer 0 too: the kernel must not hand a null pointer to a zero-length copy, which is UB)
