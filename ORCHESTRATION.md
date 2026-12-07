@@ -68,7 +68,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 ## Live (2026-12-07 ~10:00, continuous orchestration resumed)
 - **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief.
 - Plan and open state: the latest comments on #724 and #642. Owner C6 directive 2026-12-07 (on #642): single C6 slot, P4-owned install (#734), Rust stage and kernel (#735), Rust SDIO slave (#736), #723 cancelled. Lane records are in `~/.local/state/lichen-orch/lanes`.
-  - wt-1 `test/720-combined-bench`: impl-720, combined bench. Phase 1 done (#711 #703 #623/#624 #695/#696 pass, #700 FAIL at 25.8 fps). Phase 2: the ref-slave c6img write (in flight since 10:13 CET). No further C6 write without main's go; fallback bundle to be recorded on #720. Then wt-1 → #735 (Opus).
+  - wt-1 `test/720-combined-bench`: impl-720, combined bench. Phase 1 done (#711 #703 #623/#624 #695/#696 pass, #700 FAIL at 25.8 fps). Phase 2: the 10:13 write never ran (bad --timeout); retry with --timeout 900 approved 10:40, fallback bundle on #720. No further C6 write without main's go. probe-psram stale path: #737. Then wt-1 → #735 (Opus).
   - wt-2 `feat/628-irq-routing`: impl-628 (Opus). Wake-and-poll delivery on core 0, check-a rows, #731 folded in.
   - wt-3 `feat/625-handles-ipc-timers`: impl-625 (Opus). Group (a) time/handles/notify/timer, plus the rev-627-abi fixes; group (b) IPC + SVC through core 0 (decision 7 kept).
   - wt-4 `feat/636-link-deltas`: impl-636 (Sonnet, then an Opus review). v3/link plus vectors only; merges first as the agreed interface.
