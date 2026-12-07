@@ -105,6 +105,11 @@ pub const OP_PMA: u32 = 17;
 /// got, 0].
 #[cfg(all(feature = "gfx-bench", not(feature = "check")))]
 pub const OP_HAMMER: u32 = 18;
+/// Core 1 -> core 0 (#625): an IPC notice, no reply. a = [1 cancel: place, call tag, why | 2 endpoint closed: id |
+/// 3 disconnect: id, ...] (`ipc::serve::notice`).
+pub const OP_IPCN: u32 = 19;
+/// Core 0 -> core 1 (#625, decision 9): a service signals connection a[1] of place a[0]; no reply.
+pub const OP_SIGNAL: u32 = 20;
 /// Set on every reply.
 pub const REPLY: u32 = 0x8000_0000;
 
@@ -543,7 +548,7 @@ impl Link {
                 break None;
             }
         };
-        crate::services::settle();
+        crate::services::settle(self);
         r
     }
     /// A reply to a core 1 request (`services`), bounded like `send`. False if core 1 never made room in ANSWER_US.

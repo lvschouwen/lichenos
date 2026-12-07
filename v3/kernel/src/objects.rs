@@ -1,22 +1,21 @@
-//! The kernel side of handles, notifications and timers (#625 group a): `lichen_kcore::objects` decides, this file
-//! does what it asks on this hart's process table (`Mach`) and turns the syscalls' registers into its calls. IPC and
-//! SVC (group b) go through core 0 and are not wired here yet. The contract is v3/docs/abi.md, "Kernel objects".
+//! The kernel side of handles, notifications and timers (#625): `lichen_kcore::objects` decides, this file does what
+//! it asks on this hart's process table (`Mach`) and turns the syscalls' registers into its calls. IPC and SVC go
+//! through the router (`ipc`). The contract is v3/docs/abi.md, "Kernel objects".
 use crate::sched::{Kernel, Pcb, State, MAX_PROCS};
-use lichen_abi::kobj::IpcDesc;
 use lichen_abi::sys;
 use lichen_kcore::handles::Obj;
 use lichen_kcore::objects::{Machine, Step};
 
-/// The process table as kcore's `Machine`.
+/// The process table as kcore's `Machine`; the cancels it is asked for are collected for `ipc` (`cancels`).
 pub struct Mach<'a> {
     pub procs: &'a mut [Pcb; MAX_PROCS],
+    pub cancels: u32,
 }
 
 impl Machine for Mach<'_> {
-    // Only IPC copies or writes out-words, and no IPC call reaches kcore on this hart before group b: a call here
-    // would be a kernel bug, so it does nothing rather than touch memory nobody checked.
-    fn copy(&mut self, _from: usize, _src: u32, _to: usize, _dst: u32, _len: usize) {}
-    fn write_out(&mut self, _p: usize, _desc: u32, _out: &[u8; IpcDesc::OUT_SIZE]) {}
+    fn cancel(&mut self, p: usize) {
+        self.cancels |= 1 << p;
+    }
     fn wake(&mut self, p: usize, a0: isize) {
         let q = &mut self.procs[p];
         // only a process blocked on an object; a forwarded call's wait (#619) is woken by its reply alone
@@ -24,12 +23,6 @@ impl Machine for Mach<'_> {
             q.ctx.regs[10] = a0 as usize;
             q.state = State::Ready;
         }
-    }
-    fn pid(&self, p: usize) -> u32 {
-        self.procs[p].pid
-    }
-    fn caps(&self, p: usize) -> u32 {
-        self.procs[p].grant.caps
     }
 }
 
@@ -48,12 +41,20 @@ pub fn expire(k: &mut Kernel) {
         return;
     }
     let now = now_us();
-    k.objects.expire(now, &mut Mach { procs: &mut k.procs });
+    let mut m = Mach { procs: &mut k.procs, cancels: 0 };
+    k.objects.expire(now, &mut m);
+    let cancels = m.cancels;
+    // calls to the router past their deadline: withdrawn there (`ipc::flush` sends them)
+    for p in (0..MAX_PROCS).filter(|p| cancels & 1 << p != 0) {
+        k.ipc.want_cancel(p);
+    }
 }
 
 /// Process `i` ended or its place is reused: nothing of it stays in the objects or the handle table.
 pub fn release(k: &mut Kernel, i: usize) {
-    k.objects.release_proc(i, &mut k.handles, &mut Mach { procs: &mut k.procs });
+    // a call to the router in flight is withdrawn and its answer, when it comes, let go (`ipc::client::orphan`)
+    k.ipc.orphan(i);
+    k.objects.release_proc(i, &mut k.handles);
 }
 
 /// The handlers of the object calls `gate` passed (`obj` is the checked handle argument): None for any other call.
@@ -61,11 +62,11 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Ob
     // the calls below that take a handle always have one (`gate` checked it); the rest never read `o`
     let o = obj.unwrap_or(Obj { kind: lichen_abi::rights::Kind::Legacy, rights: 0, object: 0, badge: 0 });
     let (ob, h) = (&mut k.objects, &mut k.handles);
-    let mut m = Mach { procs: &mut k.procs };
+    let mut m = Mach { procs: &mut k.procs, cancels: 0 };
     let done = Step::Done;
     Some(match nr {
         sys::SLEEP => ob.sleep(cur, a[0] as u32, now_us()),
-        sys::HANDLE_CLOSE => done(ob.close(cur, a[0], h, &mut m)),
+        sys::HANDLE_CLOSE => done(ob.close(cur, a[0], h)),
         sys::HANDLE_DUP => done(ob.dup(cur, o, a[1] as u32, h)),
         sys::HANDLE_INFO => done(lichen_abi::rights::info(o.kind, o.rights)),
         sys::NOTIFY_CREATE => done(ob.notify_create(cur, h)),
