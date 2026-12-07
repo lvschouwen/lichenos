@@ -327,7 +327,7 @@ done
 python3 -I tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" target/kernel-qemu-virt/$TARGET/release/lichen-kernel \
   kmain+trap_handler=16384
 
-step "QEMU harness (26 cases: #623 added the scheduler-disable CSRs, #625 the object calls and the two-party IPC case)"
+step "QEMU harness (27 cases: #623 added the scheduler-disable CSRs, #625 the object calls and two two-party IPC cases)"
 QLOG=target/qemu-run.log
 set +e
 timeout 60 qemu-system-riscv32 -machine virt -bios none -nographic -m 128M \
@@ -335,7 +335,7 @@ timeout 60 qemu-system-riscv32 -machine virt -bios none -nographic -m 128M \
 QRC=$?
 set -e
 grep -E '^(TEST|SUMMARY)' $QLOG # the whole table, one line per case (#623)
-if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 26 pass, 0 fail' $QLOG; then
+if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 27 pass, 0 fail' $QLOG; then
   echo "QEMU harness failed (exit $QRC); full log in v3/$QLOG" >&2
   exit 1
 fi

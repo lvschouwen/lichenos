@@ -813,7 +813,63 @@ fn a_reused_place_gets_nothing_of_the_old_one() {
     assert!(!s.c.in_flight(1), "no answer was routed to the new process");
 }
 
+/// Invariant: exactly one answer per request, whatever the interleaving (the property's closing check, here over a
+/// fixed set of 100 sequences so it is a named test of its own).
+#[test]
+fn invariant_exactly_one_answer_per_request() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strat = prop::collection::vec(op(), 50..150);
+    for _ in 0..100 {
+        run(strat.new_tree(&mut runner).unwrap().current()).unwrap();
+    }
+}
+
+/// Invariant: a receive reserves its handle slot at the call, so committing a received handle never fails; without a
+/// free slot it still takes messages without a handle.
+#[test]
+fn invariant_receive_slot_reserved_at_the_call() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let before = s.h.count(0);
+    s.recv_on(0, server, 8).unwrap();
+    assert_eq!(s.h.count(0), before + 1, "the slot is held from the call on");
+    let n = s.o.notify_create(1, &mut s.h);
+    s.send_on(1, client, b"h", (n as u32, WAIT)).unwrap();
+    s.settle();
+    assert_eq!(s.h.count(0), before + 1, "and the handle went into it");
+    // full table: a message without a handle still comes, the slot is not needed
+    s.h.set_limit(0, s.h.count(0));
+    s.recv_on(0, server, 8).unwrap();
+    s.send_on(1, client, b"x", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!((s.a0(0), &s.rx[0][..]), (Some(0), &b"x"[..]));
+}
+
+/// Invariant: handles stay in their hart's tables. A moved handle is in no table while it travels (only in its call's
+/// lent record), then in exactly one: the receiver's when delivered, the sender's when refused.
+#[test]
+fn invariant_a_moved_handle_is_in_one_table() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let n = s.o.notify_create(1, &mut s.h);
+    let object = s.obj(1, n).object;
+    let holders = |s: &Sim| {
+        (0..P).map(|p| s.h.entries(p).filter(|o| o.kind == Kind::Notify && o.object == object).count()).sum::<usize>()
+    };
+    s.send_on(1, client, b"h", (n as u32, WAIT)).unwrap();
+    s.settle();
+    assert_eq!((holders(&s), s.c.lent(1).map(|o| o.object)), (0, Some(object)), "travelling: in no table");
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(holders(&s), 1);
+    assert_eq!(s.h.entries(0).filter(|o| o.kind == Kind::Notify).count(), 1, "the receiver's");
+    s.refs_add_up().unwrap();
+}
+
 #[test]
 fn unused_imports_stay_honest() {
     let _ = (RECV, SIGNAL, Moved::NONE, Rx::default());
 }
+
+mod peers;

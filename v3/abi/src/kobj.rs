@@ -55,6 +55,10 @@ pub mod recv {
     /// connection is closed and its badge is never used again; out_len and out_handle are 0. Servers drop the
     /// client's state on it (files, surfaces, focus).
     pub const PEER_CLOSED: u32 = 1 << 0;
+    /// #625 (owner decision (A)): some PEER_CLOSED notices of this endpoint were lost (more peers than it tracks,
+    /// `PEER_RING` = 8): resync the client state (HANDLE_INFO, a fresh round of requests). Sticky until read; it rides
+    /// on the next notice, or comes alone (out_badge and out_pid 0) when none is pending.
+    pub const PEER_LOST: u32 = 1 << 1;
 }
 
 /// The IPC descriptor every IPC_* call takes (a pointer to it in a1, IPC_REPLY's a0). 56 bytes.

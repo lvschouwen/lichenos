@@ -80,6 +80,9 @@ pub extern "C" fn app_main(test: usize, a1: usize, a2: usize, a3: usize) -> isiz
             // #625 / #752 (qemu-virt only): the two-party case, this app in slot 1 serving, its peer in slot 2 calling
             31 => return serve_752(a1),
             32 => return call_752(a1),
+            // #625 PEER_CLOSED (qemu-virt only): this app serves, its peer sends once and exits
+            33 => return serve_peer_closed(a1),
+            34 => return send_and_exit(a1),
             _ => return -1,
         }
     }
@@ -365,6 +368,39 @@ fn call_752(ep: usize) -> isize {
         || &back[..d.out_len as usize] != b"pong"
     {
         return 23;
+    }
+    0
+}
+
+/// Case 33, the server: the peer's message (its badge and pid), then the notice of its end naming the same badge and
+/// pid with nothing in it, then nothing more.
+fn serve_peer_closed(ep: usize) -> isize {
+    let mut buf = [0u8; 16];
+    let (r, m) = recv_into(ep, &mut buf);
+    if r != 0 || &buf[..m.out_len as usize] != b"bye" || m.out_badge == 0 || m.out_pid == 0 {
+        return 1;
+    }
+    let (r, n) = recv_into(ep, &mut buf);
+    if r != 0 || n.out_flags != abi::kobj::recv::PEER_CLOSED || n.out_len != 0 {
+        return 2;
+    }
+    if n.out_badge != m.out_badge || n.out_pid != m.out_pid {
+        return 3;
+    }
+    let mut d =
+        abi::kobj::IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..Default::default() };
+    if ipc(abi::sys::IPC_RECV, ep, &mut d, 0) != err::ETIMEDOUT {
+        return 4;
+    }
+    0
+}
+
+/// Case 33, the peer: one message, then the end.
+fn send_and_exit(ep: usize) -> isize {
+    let bye = *b"bye";
+    let mut d = abi::kobj::IpcDesc { send_ptr: bye.as_ptr() as u32, send_len: 3, ..Default::default() };
+    if ipc(abi::sys::IPC_SEND, ep, &mut d, 0) != 0 {
+        return 31;
     }
     0
 }

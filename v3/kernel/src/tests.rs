@@ -109,8 +109,11 @@ static CASES: &[Case] = &[
     // too small for the queued message, then the fitting one, FIFO, a CALL and its single-use token.
     #[cfg(feature = "qemu-virt")]
     c(31, "IPC two parties, too-small receive (#752)", Target::Peer, Expect::Exit0),
+    // #625 PEER_CLOSED: the peer sends and exits; the server's next receive is the notice naming it
+    #[cfg(feature = "qemu-virt")]
+    c(33, "IPC peer closed notice", Target::Peer, Expect::Exit0),
     // ESP32-P4 only (#613): core-local extension state that _start leaves OFF, and the ICache after a reload. Not on
-    // qemu-virt, whose gate pins its 26 cases.
+    // qemu-virt, whose gate pins its 27 cases.
     #[cfg(feature = "esp32p4")]
     c(16, "FPU instruction (FS off)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     #[cfg(feature = "esp32p4")]
@@ -296,7 +299,7 @@ fn start_next(k: &mut Kernel) {
             Ok(()) => {
                 k.harness.running = Some(k.harness.next - 1);
                 #[cfg(feature = "qemu-virt")]
-                if matches!(case.target, Target::Peer) && !load_peer(k) {
+                if matches!(case.target, Target::Peer) && !load_peer(k, case.id + 1) {
                     crate::sched::end_proc(k, A, End::Killed);
                 }
                 return;
@@ -307,10 +310,10 @@ fn start_next(k: &mut Kernel) {
     k.harness.running = None;
 }
 
-/// #625: the peer in slot 2 (the attacker as the client, mode 32) and an endpoint between A and it.
+/// #625: the peer in slot 2 (the attacker as the client, in `mode`) and an endpoint between A and it.
 #[cfg(feature = "qemu-virt")]
-fn load_peer(k: &mut Kernel) -> bool {
-    if loader::load(k, C, "C", ATTACKER2, platform::slot(C), [32, 0, 0, 0], Some(BUDGET)).is_err() {
+fn load_peer(k: &mut Kernel, mode: usize) -> bool {
+    if loader::load(k, C, "C", ATTACKER2, platform::slot(C), [mode, 0, 0, 0], Some(BUDGET)).is_err() {
         return false;
     }
     let Some((srv, cli)) = crate::ipc::pair(k, A, C) else { return false };

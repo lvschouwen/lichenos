@@ -17,9 +17,11 @@
 //! - Reply tokens are generation << 8 | caller place, bound to the receiving place, single use.
 use crate::grant::Received;
 use lichen_abi::err;
+use lichen_abi::kobj::recv;
 
 pub mod client;
 pub mod echo;
+pub mod peers;
 
 /// The largest message: the bounce buffer of a place (`msg::MSG_MAX`).
 pub const MSG_MAX: usize = lichen_abi::msg::MSG_MAX;
@@ -352,6 +354,8 @@ pub struct Router<const P: usize> {
     conns: [Conn; CONN_MAX],
     /// Endpoint ids whose last receiver is gone: SEND and CALL answer EPIPE.
     closed: [u32; EP_MAX],
+    /// Each endpoint's peers, for PEER_CLOSED (`peers`).
+    peers: [peers::Peers; EP_MAX],
     seq: u32,
 }
 
@@ -375,6 +379,7 @@ impl<const P: usize> Router<P> {
             waits: [Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }; P],
             conns: [CONN0; CONN_MAX],
             closed: [0; EP_MAX],
+            peers: [peers::Peers::EMPTY; EP_MAX],
             seq: 0,
         }
     }
@@ -393,6 +398,8 @@ impl<const P: usize> Router<P> {
             let c = at!((*p).conns).cast::<Conn>();
             (0..CONN_MAX).for_each(|i| c.add(i).write(CONN0));
             at!((*p).closed).write([0; EP_MAX]);
+            let pe = at!((*p).peers).cast::<peers::Peers>();
+            (0..EP_MAX).for_each(|i| pe.add(i).write(peers::Peers::EMPTY));
             at!((*p).seq).write(0);
         }
     }
@@ -465,6 +472,16 @@ impl<const P: usize> Router<P> {
     /// Pair the oldest sender of endpoint `id` with its oldest receiver, as long as both exist and the message fits.
     fn match_ep(&mut self, id: u32, port: &mut impl Port) {
         loop {
+            // PEER_CLOSED notices go before any message
+            if self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id)) {
+                let Some(r) = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)) else { return };
+                if let Some((badge, pid, closed, lost)) = self.peers[ep_index(id)].take(id) {
+                    let flags = (closed as u32 * recv::PEER_CLOSED) | (lost as u32 * recv::PEER_LOST);
+                    let out = Out { badge, pid, flags, ..Out::default() };
+                    self.done(r, Answer { a0: 0, out: Some(out), ..Answer::default() }, port);
+                }
+                continue;
+            }
             let Some(s) = self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)) else { return };
             let Some(r) = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)) else { return };
             let (W::Send { len, moved, call, who, .. }, W::Recv { rx, .. }) = (self.waits[s].w, self.waits[r].w) else {
@@ -479,6 +496,9 @@ impl<const P: usize> Router<P> {
             if moved.is_some() && !rx.take {
                 self.done(r, Answer::err(err::EMFILE), port);
                 continue;
+            }
+            if let Some(t) = self.peers.get_mut(ep_index(id)) {
+                t.delivered(id, s, who.pid, who.badge);
             }
             self.deliver(s, r, len, moved, call, who, port);
         }
@@ -690,6 +710,15 @@ impl<const P: usize> Router<P> {
                 self.done(c, Answer::err(err::EPIPE), port);
             }
         }
+        // PEER_CLOSED for every endpoint it sent on; a receiver already waiting gets its notice now
+        self.peers.iter_mut().for_each(|t| t.ended(p));
+        for r in 0..P {
+            if let W::Recv { id, .. } = self.waits[r].w {
+                if self.peers[ep_index(id)].pending(id) {
+                    self.match_ep(id, port);
+                }
+            }
+        }
     }
 
     /// Whether some place waits for place `p`'s reply (tests: none after `ended(p)`).
@@ -702,6 +731,9 @@ impl<const P: usize> Router<P> {
     pub fn ep_closed(&mut self, id: u32, port: &mut impl Port) {
         if let Some(c) = self.closed.get_mut(ep_index(id)) {
             *c = id;
+        }
+        if let Some(t) = self.peers.get_mut(ep_index(id)) {
+            t.clear(id);
         }
         for p in 0..P {
             if let W::Send { id: i, moved, .. } = self.waits[p].w {
