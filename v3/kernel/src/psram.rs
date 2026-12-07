@@ -196,6 +196,11 @@ pub fn alloc(owner: usize, kind: Kind, len: usize) -> Result<(Handle, Block), Er
 pub fn scrub_some() -> usize {
     with(|a| a.scrub_some(palloc::SCRUB_CHUNK, &mut CachedZero))
 }
+/// Bytes still queued for the deferred zeroing (`Palloc::scrub_pending`).
+#[allow(dead_code)] // only check-b's fault diagnostics (perf) read it
+pub fn scrub_pending() -> usize {
+    with(|a| a.scrub_pending())
+}
 /// A zeroed block for `owner` holding `req` bytes, zeroing at most one chunk now (`Palloc::alloc_scrubbed`, #750 L3):
 /// `Dirty` while the block's range waits for the scrub passes; retry.
 pub fn alloc_scrubbed(
