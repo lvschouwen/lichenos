@@ -62,16 +62,26 @@ fn foreign(core: Core, doorbell: u8) -> u32 {
 }
 
 fn sweep(t: &mut Tally) {
-    let s = irq::init();
+    let Ok(s) = irq::init() else {
+        return record(t, "irq.sweep", Some(false), format_args!("init refused: a line was claimed before it"));
+    };
     let (c0, c1) = (foreign(Core::C0, src::FROM_CPU0), foreign(Core::C1, src::FROM_CPU1));
     let bell1 = intmtx::map(Core::C1, src::FROM_CPU1 as usize);
+    // rev-628 L3: a second sweep with a line claimed is refused and leaves the route alone.
+    let refused = match irq::claim(src::SYSTIMER_TARGET2, BENCH, Trigger::Level, PRIO) {
+        Ok(id) => {
+            let r = irq::init().is_err() && intmtx::map(Core::C0, src::SYSTIMER_TARGET2 as usize) == id as u32;
+            r & irq::release(id, BENCH).is_ok()
+        }
+        Err(_) => false,
+    };
     record(
         t,
         "irq.sweep",
-        Some(c0 == 0 && c1 == 0 && bell1 == hw::core1::DOORBELL_LINE as u32),
+        Some(c0 == 0 && c1 == 0 && bell1 == hw::core1::DOORBELL_LINE as u32 && refused),
         format_args!(
             "stale routes before: core 0 {}, core 1 {}; after: {c0} / {c1} besides the doorbells; core 1's doorbell on \
-             id {bell1}: core 1 has no peripheral line",
+             id {bell1}: core 1 has no peripheral line; a sweep with a line claimed refused: {refused}",
             s.stale[0], s.stale[1]
         ),
     );

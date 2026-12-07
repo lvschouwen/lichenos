@@ -13,8 +13,10 @@ pub(super) fn serve(l: &mut Link) -> ! {
     smp::uninhibit_mcycle();
     platform::timer_init();
     // #628: no source routed but the doorbells, every peripheral line masked, before a service claims one.
-    let swept = crate::irq::init();
-    kprintln!("kernel: irq matrix swept: {} stale routes on core 0, {} on core 1", swept.stale[0], swept.stale[1]);
+    match crate::irq::init() {
+        Ok(s) => kprintln!("kernel: irq matrix swept: {} stale routes on core 0, {} on core 1", s.stale[0], s.stale[1]),
+        Err(e) => kprintln!("kernel: irq matrix not swept ({e:?}: a line was claimed before serve)"),
+    }
     loop {
         while let Some(m) = l.try_recv() {
             if m.op == smp::OP_END {

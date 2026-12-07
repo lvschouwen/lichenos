@@ -368,7 +368,8 @@ extern "C" fn m_trap(frame: *mut Frame) -> usize {
                 }
             }
         } else {
-            hw::clic::set_enabled(c.code as usize, false);
+            // Masked, and on core 0 a claimed peripheral line is posted to its owner as `irq::poll` would (#628).
+            crate::irq::stray(c.code as usize);
             s.stray += 1;
         }
         return 0;

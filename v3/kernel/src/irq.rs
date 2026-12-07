@@ -53,14 +53,19 @@ pub struct Swept {
 }
 
 /// Unroute every source but the two doorbells and mask every external line of core 0's CLIC but the doorbell. Run
-/// once on core 0 before any `claim`, after core 1 routed its doorbell (`smp::start`).
-pub fn init() -> Swept {
+/// once on core 0 before any `claim`, after core 1 routed its doorbell (`smp::start`). Refused (`Error::Taken`, nothing
+/// touched) once any line is claimed.
+pub fn init() -> Result<Swept, Error> {
+    // The sweep unroutes behind the table's back: with a line claimed it would strand that owner (rev-628 L3).
+    if irq().table.allocated() != 0 {
+        return Err(Error::Taken);
+    }
     let stale = [
         intmtx::sweep(Core::C0, intmtx::src::FROM_CPU0 as usize),
         intmtx::sweep(Core::C1, intmtx::src::FROM_CPU1 as usize),
     ];
     hw::clic::mask_external(hw::core1::DOORBELL_LINE);
-    Swept { stale }
+    Ok(Swept { stale })
 }
 
 /// Route `source` to a free line of core 0 for `owner`, masked: the owner unmasks it with `ack` once its peripheral is

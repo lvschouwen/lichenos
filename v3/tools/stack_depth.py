@@ -25,6 +25,8 @@ import sys
 FUNC = re.compile(r"^([0-9a-f]+) <(.+)>:$")
 INSN = re.compile(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$")
 TARGET = re.compile(r"<([^>+]+)(\+0x[0-9a-f]+)?>\s*$")
+# Instructions whose first operand is read, not written: stores and branches (and the CSR writes without rd).
+READS_ONLY = re.compile(r"^(c\.)?(s[bhw]|sw?sp|fs[wd]|b[a-z]*|csrw|csrs|csrc|csrwi|csrsi|csrci)$")
 # Bytes added to a root whose reachable code makes indirect calls (#731): about a core::fmt write_fmt path.
 INDIRECT_ALLOWANCE = 1024
 
@@ -67,11 +69,16 @@ def parse(lines):
             else:
                 untracked.append(args[2])
         elif op in ("jal", "jalr", "j", "jr", "tail", "call"):
+            # A callee may clobber every caller-saved register (rev-628 L1).
+            regs = {r: v for r, v in regs.items() if r.startswith("s")}
             t = TARGET.search(m.group(2))
             if t and t.group(1) != name and not t.group(2):
                 calls.add(t.group(1))
             elif not t and op in ("jalr", "jr") and m.group(2).strip() not in ("ra", "0(ra)", "zero, 0(ra)"):
                 indirect += op == "jalr"
+        elif args and not READS_ONLY.match(op):
+            # Any other write to a tracked register leaves it unknown (rev-628 L1: `li a2, 16; mv a2, a0`).
+            regs.pop(args[0], None)
     close()
     return funcs
 

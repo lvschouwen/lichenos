@@ -67,8 +67,9 @@ pub fn timer_stop() {
 pub fn is_timer_irq(code: usize) -> bool {
     code == lichen_kcore::trap::IRQ_MTIMER as usize
 }
-/// A stray CLIC line is masked (`m_trap` does the same), or its level would be taken again on every return. On core
-/// 0 a peripheral line it owns is posted to its service as well (#628, `irq::stray`).
+/// A CLIC line taken as a trap in a process is masked, or its level would be taken again on every return; on core 0 a
+/// claimed peripheral line is posted to its owner as well (#628, `irq::stray`). The check build's `m_trap` goes
+/// through the same `irq::stray`.
 pub fn mask_irq(code: usize) {
     if code < hw::clic::LINES {
         crate::irq::stray(code);

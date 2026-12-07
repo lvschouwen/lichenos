@@ -113,6 +113,19 @@ class Gate(unittest.TestCase):
         rc, out = self.run_main(f"kmain={d - 1}")
         self.assertEqual(rc, 1, out)
 
+    def test_a_tracked_register_overwritten_is_untracked_again(self) -> None:
+        # rev-628 L1: `li a2, 16` then `mv a2, a0` leaves a2 unknown; the sub must not count 16.
+        dis = """
+80000000 <f>:
+80000000:      	addi	sp, sp, -0x10
+80000004:      	li	a2, 0x10
+80000008:      	mv	a2, a0
+8000000c:      	sub	sp, sp, a2
+"""
+        self.assertEqual(sd.parse(dis.splitlines())["f"][3], ["a2"])
+        dis2 = dis.replace("mv\ta2, a0", "sw\ta2, 0x0(sp)")
+        self.assertEqual(sd.parse(dis2.splitlines())["f"][0], 0x20, "a store reads a2, it does not write it")
+
     def test_a_missing_root_wins_over_an_overrun(self) -> None:
         self.assertEqual(self.run_main("kmain=0x10", "nothere=0x10")[0], 2)
 
