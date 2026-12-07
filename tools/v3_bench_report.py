@@ -14,9 +14,10 @@ noise, CRLF and ANSI escapes are ignored. Exit codes (stable, for wrappers):
 Default required ids: boot.hart image.layout c6.strap c6.en l2.cache l2.fit. A banner naming a check half adds that
 half's own ids (HALF_REQUIRED): check-a timer.ticks psram.init, check-b proc.run iso.summary hostile.summary (#623).
 
---prod judges a run of the prod kernel (#711: the flash holds the OS and core apps only, none exist yet): no CHECK rows
-and no END, it runs until the host resets it. Clean (exit 0) when the banner says `prod`, `kernel ready` names
-PROD_APPS (0) apps and no stop, fault, panic or refusal line appears. Idle core 1 is the verdict, not a gap.
+--prod judges a run of the prod kernel (#711: the flash holds the OS and core apps only, none exist yet): no END, it
+runs until the host resets it; its bring-up prints CHECK rows (l2, c6, disp) and none of them may FAIL. Clean (exit 0)
+when the banner says `prod`, `kernel ready` names PROD_APPS (0) apps, no CHECK row fails and no stop, fault, panic or
+refusal line appears. Idle core 1 is the verdict, not a gap.
 
 --prod-apps judges a run of a prod kernel that carries the test apps (health-bench, gfx-bench; #659, `--follow`): no
 CHECK rows and no END, it runs until the host
@@ -118,6 +119,7 @@ class ProdReport:
     fatal: list = field(default_factory=list)
     degraded: list = field(default_factory=list)  # `apps: none (<reason>)` lines: the degraded-boot gate fired (#682)
     healthy: list = field(default_factory=list)  # `kernel: healthy for N s ...` lines
+    failed: list = field(default_factory=list)  # `CHECK <id> FAIL ...` rows of the bring-up
 
 
 def parse_prod(text: str) -> ProdReport:
@@ -144,12 +146,14 @@ def parse_prod(text: str) -> ProdReport:
             r.healthy.append(line)
         if FATAL.search(line):
             r.fatal.append(line)
+        if (m := CHECK.match(line)) and m.group(2) == "FAIL":
+            r.failed.append(line)
     return r
 
 
 def verdict_prod_idle(r: ProdReport) -> list:
-    """Problems of a prod run (#711), empty when it is clean: the banner, `kernel ready` with PROD_APPS apps, no stop
-    line, and no app output or app end (nothing is embedded that could print one)."""
+    """Problems of a prod run (#711), empty when it is clean: the banner, `kernel ready` with PROD_APPS apps, no
+    failed CHECK row, no stop line, and no app output or app end (nothing is embedded that could print one)."""
     problems = []
     if not r.build_id:
         problems.append("no prod banner")
@@ -157,6 +161,7 @@ def verdict_prod_idle(r: ProdReport) -> list:
         problems.append("no 'kernel ready'")
     elif r.ready != PROD_APPS:
         problems.append(f"kernel ready with {r.ready} apps (want {PROD_APPS})")
+    problems.extend(f"check failed: {f}" for f in r.failed)
     problems.extend(f"stop line: {f}" for f in r.fatal)
     # A degraded boot also prints zero apps: only a boot that reached its health window undegraded is a prod boot.
     problems.extend(f"degraded boot: {d}" for d in r.degraded)

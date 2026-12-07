@@ -190,7 +190,7 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
     let code = logged(&mut b.ssh, Via::Port, "run", &run_summary(&o, &what), |t| {
         let r = ops::run(t, &port, &o)?;
         if let Some(p) = m.get_one::<PathBuf>("log") {
-            write_file(p, r.log.as_bytes())?;
+            write_file(p, benchlog::strip_host_paths(&r.log).as_bytes())?;
         }
         println!("\n{}", logparse::render(&r.report, &r.problems));
         print_perf(&r.log);
@@ -244,7 +244,7 @@ pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
     logged(&mut b.ssh, Via::Port, "load-ram", &summary, |t| {
         let (r, replies) = loadram::load_ram(t, &port, &bin, &o)?;
         if let Some(p) = m.get_one::<PathBuf>("log") {
-            write_file(p, r.log.as_bytes())?;
+            write_file(p, benchlog::strip_host_paths(&r.log).as_bytes())?;
         }
         println!("\n{}", logparse::render(&r.report, &r.problems));
         print_perf(&r.log);

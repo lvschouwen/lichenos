@@ -253,6 +253,14 @@ class ProdIdleTests(unittest.TestCase):
         self.assertTrue(any(p.startswith("stop line") for p in self.problems(t)))
         self.assertIn("no 'kernel ready'", self.problems(self.text().replace("kernel ready", "kernel not ready")))
 
+    def test_a_failed_check_row_fails(self):
+        self.assertIn("CHECK c6.en PASS gpio12 level=1", self.text())
+        t = self.text().replace("CHECK c6.en PASS gpio12 level=1", "CHECK c6.en FAIL gpio12 level=0")
+        self.assertIn("check failed: CHECK c6.en FAIL gpio12 level=0", self.problems(t))
+
+    def test_the_fixture_names_no_host_path(self):
+        self.assertNotIn("/home/", self.text())
+
     def test_cli(self):
         ok = subprocess.run([sys.executable, "-I", TOOL, "--prod", PROD0], capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stdout)

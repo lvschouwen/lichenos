@@ -1,12 +1,12 @@
 # real capture: load-ram of prod de735c3a on the badge, 2026-12-07, the combined P4+C6 session (#711, #642)
 Connecting....
 Detecting chip type... ESP32-P4
-Loading '/home/lucas/badge/v3/load-ram.bin' to RAM...
+Loading 'load-ram.bin' to RAM...
 Downloading 111272 bytes at 0x4ff10000                                  0.0% 0/2 [0s] 
 Downloading 111272 bytes at 0x4ff10000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s] 
 Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s] 
 Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 2/2 [3s] 
-Loaded 2 segments from '/home/lucas/badge/v3/load-ram.bin' to RAM, executing at 0x4ff10000.
+Loaded 2 segments from 'load-ram.bin' to RAM, executing at 0x4ff10000.
 
 lichen-v3 de735c3a platform esp32p4 abi 1 prod
 kernel: boot info a1=0x14; bootstate: nothing (no BootInfo: load-ram)

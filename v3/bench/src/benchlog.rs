@@ -32,6 +32,27 @@ pub fn file_name(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "-".into())
 }
 
+/// Home-directory roots whose paths name the bench host's user; a saved log keeps only the file's base name.
+const HOST_ROOTS: [&str; 3] = ["/home/", "/Users/", "/root/"];
+
+/// `log` as a `--log` file may hold it (#711 L1): every path under a home root (esptool's `Loading '/home/...'`)
+/// cut down to its base name, so a capture committed as a fixture carries no host user or layout.
+pub fn strip_host_paths(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some((at, root)) = HOST_ROOTS.iter().filter_map(|r| rest.find(r).map(|i| (i, r.len()))).min() {
+        out.push_str(&rest[..at]);
+        let tail = at + root;
+        let end =
+            rest[tail..].find(|c: char| c.is_whitespace() || "'\"`),;".contains(c)).map_or(rest.len(), |e| tail + e);
+        // the root itself names nobody; a bare root (`/home/`) becomes `-`
+        out.push_str(rest[tail..end].rsplit('/').find(|s| !s.is_empty()).unwrap_or("-"));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,6 +64,14 @@ mod tests {
         assert_eq!(line("peer 00:11:22:33:44:55"), "--- lichen-bench peer xx:xx:xx:xx:xx:xx");
         assert_eq!(line(&"a".repeat(500)).len(), 240);
         assert!(crate::remote::log_text_ok(&line("\u{0}\u{7f}")));
+    }
+
+    #[test]
+    fn saved_logs_keep_no_host_path() {
+        let log = "Loading '/home/someone/badge/v3/image.bin' to RAM...\nfrom /Users/x/b/k.bin, /root/a/b\n";
+        assert_eq!(strip_host_paths(log), "Loading 'image.bin' to RAM...\nfrom k.bin, b\n");
+        assert_eq!(strip_host_paths("CHECK disp.fb PASS addr=0x48410000"), "CHECK disp.fb PASS addr=0x48410000");
+        assert_eq!(strip_host_paths("at /home/"), "at -");
     }
 
     #[test]
