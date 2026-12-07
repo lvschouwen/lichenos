@@ -48,6 +48,10 @@ pub const RETRY_MS: u32 = 100;
 pub const POLL_MS: u32 = 10;
 /// Highest matrix key number.
 pub const KEYS: u8 = 80;
+/// Consecutive failed transactions before held keys are released.
+const FAIL_RELEASE: u8 = 3;
+/// INT_STAT bit 3: OVR_FLOW_INT.
+const INT_OVERFLOW: u8 = 0x08;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -64,6 +68,8 @@ enum Phase {
     Clear,
     /// Read KP_GPIO1 back.
     Check,
+    /// Read INT_STAT (after a drain): the overflow flag says the chip dropped events.
+    Status,
 }
 
 pub struct Kbd {
@@ -79,6 +85,14 @@ pub struct Kbd {
     resets: u32,
     failures: u32,
     other: u32,
+    /// The chip has been configured at least once: after a failure the readback decides whether it was reset.
+    configured: bool,
+    /// Failed transactions in a row, and chip resets in a row with no key traffic or good readback between.
+    fail_run: u8,
+    resets_run: u8,
+    readbacks: u32,
+    /// After a Clear in INT mode: read the count again, an event may have landed between the count and the clear.
+    recheck: bool,
 }
 
 /// What the transaction that just finished returned: its first read byte (0 for a write), or why it failed.
@@ -87,7 +101,8 @@ pub type Done = Result<u8, Error>;
 impl Kbd {
     pub const fn new(int_wired: bool) -> Kbd {
         Kbd {
-            phase: Phase::Down(0),
+            // Not Down(0): a Down compare against 0 stalls a service started after 2^31 ms of uptime.
+            phase: Phase::Init(0),
             flying: false,
             kick: false,
             int_wired,
@@ -98,6 +113,11 @@ impl Kbd {
             resets: 0,
             failures: 0,
             other: 0,
+            configured: false,
+            fail_run: 0,
+            resets_run: 0,
+            readbacks: 0,
+            recheck: false,
         }
     }
     /// The chip is configured and answering.
@@ -111,6 +131,19 @@ impl Kbd {
     /// Transactions that failed (NACK, timeout).
     pub const fn failures(&self) -> u32 {
         self.failures
+    }
+    /// Good once-a-second readbacks (proof the self-heal ran).
+    pub const fn readbacks(&self) -> u32 {
+        self.readbacks
+    }
+    /// Two chip resets in a row with no key traffic and no good readback between: the readback may be reading a stuck
+    /// SDA as data. True once; the owner clears the bus (`i2c::clear_bus`).
+    pub fn take_bus_suspect(&mut self) -> bool {
+        let s = self.resets_run >= 2;
+        if s {
+            self.resets_run = 0;
+        }
+        s
     }
     /// FIFO entries that were not matrix keys (GPI events: none are wired).
     pub const fn other_events(&self) -> u32 {
@@ -138,7 +171,8 @@ impl Kbd {
         }
         let (bytes, read): (&[u8], usize) = match self.phase {
             Phase::Down(until) if now_ms.wrapping_sub(until) < u32::MAX / 2 => {
-                self.phase = Phase::Init(0);
+                // A chip that was configured: read it back first, it may only have been a glitch.
+                self.phase = if self.configured { Phase::Check } else { Phase::Init(0) };
                 return self.next(now_ms, None, q);
             }
             Phase::Down(_) => return None,
@@ -150,18 +184,21 @@ impl Kbd {
                 if !self.int_wired && now_ms.wrapping_sub(self.last_poll) >= POLL_MS {
                     self.kick = true;
                 }
-                if self.kick {
+                // The readback first when it is due: a serve pass longer than the poll period would otherwise
+                // always find the poll due and never run it.
+                if now_ms.wrapping_sub(self.last_check) >= CHECK_MS {
+                    self.phase = Phase::Check;
+                    (&[reg::KP_GPIO1], 1)
+                } else if self.kick {
                     self.kick = false;
                     self.last_poll = now_ms;
                     self.phase = Phase::Count;
                     (&[reg::KEY_LCK_EC], 1)
-                } else if now_ms.wrapping_sub(self.last_check) >= CHECK_MS {
-                    self.phase = Phase::Check;
-                    (&[reg::KP_GPIO1], 1)
                 } else {
                     return None;
                 }
             }
+            Phase::Status => (&[reg::INT_STAT], 1),
             Phase::Count => (&[reg::KEY_LCK_EC], 1),
             Phase::Drain(_) => (&[reg::KEY_EVENT_A], 1),
             Phase::Clear => return self.issue(&[reg::INT_STAT, INT_CLEAR], 0),
@@ -178,42 +215,71 @@ impl Kbd {
     fn complete<const N: usize>(&mut self, d: Done, now: u32, q: &mut Queue<N>) {
         let Ok(b) = d else {
             self.failures = self.failures.saturating_add(1);
-            // The chip may have been reset under a held key: nothing will ever release it.
-            self.release_all(now, q);
+            self.fail_run = self.fail_run.saturating_add(1);
+            // One failure proves nothing (the chip keeps a held key); a run of them means nobody will see its release.
+            if self.fail_run >= FAIL_RELEASE {
+                self.release_all(now, q);
+            }
             self.online = false;
             self.kick = false;
+            self.recheck = false;
             self.phase = Phase::Down(now.wrapping_add(RETRY_MS));
             return;
         };
+        self.fail_run = 0;
         self.phase = match self.phase {
             Phase::Init(i) if (i as usize) + 1 < INIT.len() => Phase::Init(i + 1),
             Phase::Init(_) => {
                 self.online = true;
+                self.configured = true;
                 self.last_check = now;
                 // Anything pressed before the configuration is in the FIFO by now.
                 self.kick = true;
                 Phase::Idle
             }
             Phase::Count if b & 0x0F > 0 => Phase::Drain(b & 0x0F),
-            // Nothing in the FIFO: only a wired ~INT has a flag to clear. A poll that finds nothing is one transaction.
-            Phase::Count if self.int_wired => Phase::Clear,
-            Phase::Count => Phase::Idle,
+            // Nothing in the FIFO: only a wired ~INT has a flag to look at, and not twice. A poll that finds nothing is
+            // one transaction.
+            Phase::Count if self.int_wired && !self.recheck => Phase::Status,
+            Phase::Count => {
+                self.recheck = false;
+                Phase::Idle
+            }
             Phase::Drain(left) => {
                 let more = self.take(b, now, q) && left > 1;
                 if more {
                     Phase::Drain(left - 1)
                 } else {
-                    Phase::Clear
+                    Phase::Status
                 }
+            }
+            Phase::Status => {
+                // OVR_FLOW_INT: the chip's 10-entry FIFO was full and dropped events, releases included.
+                if b & INT_OVERFLOW != 0 {
+                    self.release_all(now, q);
+                    q.flag_overflow();
+                }
+                Phase::Clear
+            }
+            // Cleared before the next look, so an event landing after the last count raises ~INT again; in INT mode
+            // the count is read once more to catch one that landed in between.
+            Phase::Clear if self.int_wired => {
+                self.recheck = true;
+                Phase::Count
             }
             Phase::Clear => Phase::Idle,
             Phase::Check if b == ROWS_MASK => {
                 self.last_check = now;
+                self.online = true;
+                self.resets_run = 0;
+                self.readbacks = self.readbacks.saturating_add(1);
                 Phase::Idle
             }
             Phase::Check => {
                 // Reads 0, not the row mask: the chip was reset (C6 EN) and forgot its configuration.
                 self.resets = self.resets.saturating_add(1);
+                self.resets_run = self.resets_run.saturating_add(1);
+                self.online = false;
                 self.release_all(now, q);
                 Phase::Init(0)
             }
@@ -227,10 +293,12 @@ impl Kbd {
         if b == 0 {
             return false;
         }
-        if code > KEYS {
+        // Code 0 is not a key (0x80: a press bit with no number, a misread): never index with it.
+        if code == 0 || code > KEYS {
             self.other = self.other.saturating_add(1);
             return true;
         }
+        self.resets_run = 0;
         let bit = 1u128 << (code - 1);
         self.held = if pressed { self.held | bit } else { self.held & !bit };
         q.push(KeyEvent { code, pressed, origin: Origin::Hand, t_ms: now });
@@ -262,15 +330,40 @@ mod tests {
         fifo: VecDeque<u8>,
         in_reset: bool,
         txns: u32,
+        /// The count register reports this many more entries than the FIFO holds (a stale count).
+        extra: u8,
+        /// Reads fail this many times, then work again.
+        fail_next: u8,
+        /// Every read returns 0 and every write succeeds: SDA stuck low reads as ACK and zeros.
+        stuck: bool,
+        /// An event that lands when INT_STAT is cleared (between the driver's count and its clear).
+        late: Option<u8>,
     }
     impl Chip {
         fn new() -> Chip {
-            Chip { regs: [0; 0x40], fifo: VecDeque::new(), in_reset: false, txns: 0 }
+            Chip {
+                regs: [0; 0x40],
+                fifo: VecDeque::new(),
+                in_reset: false,
+                txns: 0,
+                extra: 0,
+                fail_next: 0,
+                stuck: false,
+                late: None,
+            }
         }
         /// C6 EN pulsed: the configuration and the FIFO are gone.
         fn reset(&mut self) {
             self.regs = [0; 0x40];
             self.fifo.clear();
+        }
+        /// A key edge; the chip's FIFO holds 10 entries and flags OVR_FLOW_INT when it drops one.
+        fn press(&mut self, b: u8) {
+            if self.fifo.len() >= 10 {
+                self.regs[reg::INT_STAT as usize] |= 0x08;
+            } else {
+                self.fifo.push_back(b);
+            }
         }
         fn run(&mut self, t: &Txn) -> Done {
             self.txns += 1;
@@ -278,17 +371,27 @@ mod tests {
             if self.in_reset {
                 return Err(Error::Nack);
             }
+            if self.fail_next > 0 {
+                self.fail_next -= 1;
+                return Err(Error::Timeout);
+            }
+            if self.stuck {
+                return Ok(0);
+            }
             let w = t.write();
             match (w, t.read_len()) {
                 ([r, v], 0) => {
                     self.regs[*r as usize] = *v;
                     if *r == reg::INT_STAT {
                         self.regs[reg::INT_STAT as usize] = 0;
+                        if let Some(b) = self.late.take() {
+                            self.fifo.push_back(b);
+                        }
                     }
                     Ok(0)
                 }
                 ([r], 1) => Ok(match *r {
-                    reg::KEY_LCK_EC => self.fifo.len() as u8 & 0x0F,
+                    reg::KEY_LCK_EC => (self.fifo.len() as u8 + self.extra) & 0x0F,
                     reg::KEY_EVENT_A => self.fifo.pop_front().unwrap_or(0),
                     r => self.regs[r as usize],
                 }),
@@ -299,8 +402,13 @@ mod tests {
 
     /// Run the driver against the chip from `from` to `to` ms, one transaction per millisecond at most.
     fn drive(k: &mut Kbd, c: &mut Chip, q: &mut Queue<16>, from: u32, to: u32) {
+        drive_step(k, c, q, from, to, 1);
+    }
+
+    /// As `drive`, but the driver is only called every `step` ms: a serve pass that long.
+    fn drive_step(k: &mut Kbd, c: &mut Chip, q: &mut Queue<16>, from: u32, to: u32, step: usize) {
         let mut done = None;
-        for ms in from..to {
+        for ms in (from..to).step_by(step) {
             if let Some(t) = k.next(ms, done.take(), q) {
                 done = Some(c.run(&t));
             }
@@ -381,15 +489,87 @@ mod tests {
     }
 
     #[test]
-    fn a_bus_failure_while_a_key_is_down_releases_it() {
+    fn one_failed_transaction_keeps_the_held_key_a_run_of_them_releases_it() {
         let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
         drive(&mut k, &mut c, &mut q, 0, 20);
         c.fifo.push_back(0x80 | 40);
         drive(&mut k, &mut c, &mut q, 20, 40);
         assert_eq!(drain(&mut q), [(40, true)]);
+        c.fail_next = 1;
+        drive(&mut k, &mut c, &mut q, 40, 400);
+        assert_eq!(drain(&mut q), [], "a glitch is not a release");
+        assert!(k.online());
         c.in_reset = true;
-        drive(&mut k, &mut c, &mut q, 40, 80);
+        drive(&mut k, &mut c, &mut q, 400, 1200);
         assert_eq!(drain(&mut q), [(40, false)]);
+    }
+
+    #[test]
+    fn a_chip_dropping_events_resyncs_the_consumer() {
+        let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
+        drive(&mut k, &mut c, &mut q, 0, 20);
+        c.press(0x80 | 7);
+        drive(&mut k, &mut c, &mut q, 20, 40);
+        assert_eq!(drain(&mut q), [(7, true)]);
+        // a serve stall: twelve edges arrive, the chip keeps ten and flags the overflow
+        (1..=12).for_each(|i| c.press(0x80 | (20 + i)));
+        drive(&mut k, &mut c, &mut q, 40, 100);
+        let got = drain(&mut q);
+        assert!(got.contains(&(7, false)), "the key held before the loss is released: {got:?}");
+        assert!(q.take_overflow(), "the consumer is told to resync");
+    }
+
+    #[test]
+    fn the_readback_runs_even_when_a_serve_pass_is_longer_than_the_poll_period() {
+        let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
+        drive_step(&mut k, &mut c, &mut q, 0, 60, 6);
+        c.reset();
+        drive_step(&mut k, &mut c, &mut q, 60, 60 + CHECK_MS + 100, 6);
+        assert_eq!(k.resets(), 1, "the starved readback never found the reset");
+        assert_eq!(c.regs[0x1D], 0xFF);
+    }
+
+    #[test]
+    fn a_stuck_bus_reading_zeros_is_flagged_as_suspect() {
+        let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
+        drive(&mut k, &mut c, &mut q, 0, 20);
+        assert!(!k.take_bus_suspect());
+        c.stuck = true;
+        drive(&mut k, &mut c, &mut q, 20, 20 + 3 * CHECK_MS);
+        assert!(k.resets() >= 2);
+        assert!(k.take_bus_suspect());
+        assert!(!k.take_bus_suspect(), "once per suspicion");
+    }
+
+    #[test]
+    fn a_good_readback_is_counted() {
+        let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
+        drive(&mut k, &mut c, &mut q, 0, CHECK_MS + 50);
+        assert_eq!((k.readbacks(), k.resets()), (1, 0));
+    }
+
+    #[test]
+    fn an_event_landing_before_the_clear_is_still_read_in_int_mode() {
+        let (mut k, mut c, mut q) = (Kbd::new(true), Chip::new(), Queue::<16>::new());
+        drive(&mut k, &mut c, &mut q, 0, 20);
+        c.fifo.push_back(0x80 | 5);
+        c.late = Some(5); // the release lands as INT_STAT is cleared
+        k.kick();
+        drive(&mut k, &mut c, &mut q, 20, 80);
+        assert_eq!(drain(&mut q), [(5, true), (5, false)], "no second kick was needed");
+    }
+
+    #[test]
+    fn a_service_started_after_two_to_the_31_ms_still_configures_at_once() {
+        let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
+        let t0 = u32::MAX / 2 + 5;
+        let mut done = None;
+        for i in 0..40u32 {
+            if let Some(t) = k.next(t0 + i, done.take(), &mut q) {
+                done = Some(c.run(&t));
+            }
+        }
+        assert!(k.online());
     }
 
     #[test]
@@ -416,9 +596,24 @@ mod tests {
         let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
         drive(&mut k, &mut c, &mut q, 0, 20);
         c.fifo.push_back(0x80 | 9);
+        c.extra = 3; // the count says four, the FIFO holds one
         drive(&mut k, &mut c, &mut q, 20, 60);
         assert_eq!(drain(&mut q), [(9, true)]);
         assert!(k.online());
+    }
+
+    #[test]
+    fn a_press_bit_with_no_key_number_is_not_a_key() {
+        let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
+        drive(&mut k, &mut c, &mut q, 0, 20);
+        c.fifo.extend([0x80, 0x80 | 4]);
+        drive(&mut k, &mut c, &mut q, 20, 60);
+        assert_eq!(drain(&mut q), [(4, true)]);
+        assert_eq!(k.other_events(), 1);
+        // and nothing is held under a phantom bit: a reset releases exactly the real key
+        c.reset();
+        drive(&mut k, &mut c, &mut q, 60, 60 + CHECK_MS + 100);
+        assert_eq!(drain(&mut q), [(4, false)]);
     }
 
     #[test]

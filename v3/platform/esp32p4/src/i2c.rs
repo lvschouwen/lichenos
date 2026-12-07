@@ -32,6 +32,7 @@ const STOP_HOLD: usize = BASE + 0x48;
 const STOP_SETUP: usize = BASE + 0x4C;
 const FILTER: usize = BASE + 0x50;
 const COMD0: usize = BASE + 0x58;
+const SCL_SP_CONF: usize = BASE + 0x80;
 
 // CTR: MS_MODE bit 4, TRANS_START bit 5, CLK_EN bit 8, FSM_RST bit 10, CONF_UPGATE bit 11. SDA/SCL_FORCE_OUT (bits 0, 1)
 // stay 0: open drain, the controller only pulls low.
@@ -230,6 +231,26 @@ pub fn abort() {
         modify32(FIFO_CONF, FIFO_RST, 0);
         write32(INT_CLR, INT_ALL);
     }
+    latch();
+}
+
+/// Free a slave that holds SDA low after a cut transfer: the controller's own 9-pulse bus clear (`i2c_ll_master_clr_bus`:
+/// SCL_SP_CONF SCL_RST_SLV_NUM / SCL_RST_SLV_EN, which self-clears when the pulses are done). Run after `abort` on a
+/// timeout or lost arbitration, and when the chip readback keeps finding zeros.
+pub fn clear_bus() {
+    // SAFETY: I2C0 SCL_SP_CONF and CTR (latch); the wait is bounded and the enable is dropped if it does not finish.
+    unsafe {
+        write32(SCL_SP_CONF, (CLEAR_PULSES << 1) | 1);
+    }
+    latch();
+    for _ in 0..UPDATE_POLLS {
+        // SAFETY: a read of the same register.
+        if unsafe { read32(SCL_SP_CONF) } & 1 == 0 {
+            return;
+        }
+    }
+    // SAFETY: as above: give up on a clear that did not finish.
+    unsafe { write32(SCL_SP_CONF, 0) };
     latch();
 }
 

@@ -81,6 +81,10 @@ impl<const N: usize> Queue<N> {
         self.len -= 1;
         e
     }
+    /// The producer knows events were lost outside the queue (the chip's own FIFO overflowed).
+    pub fn flag_overflow(&mut self) {
+        self.overflowed = true;
+    }
     /// True once after events were dropped: the consumer's key state is suspect.
     pub fn take_overflow(&mut self) -> bool {
         core::mem::take(&mut self.overflowed)
