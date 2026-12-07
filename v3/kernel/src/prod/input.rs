@@ -4,6 +4,7 @@
 //! focused client and has the router signal it. Hold-Esc asks the compositor to take focus back to the shell.
 use crate::input;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use lichen_kcore::input::backing_off;
 
 /// Who owns focus now, as a pid. Until the compositor (#632) is in prod there is no owner and no app gets a key.
 /// With it: `compositor::api::focus()` (kernel/src/prod/compositor.rs, impl-632), which names the owner by the same pid
@@ -21,21 +22,26 @@ fn reclaim_focus() {
 /// A failed start is retried after this long, and logged once per run of failures.
 const RETRY_MS: u32 = 1000;
 static RETRY_AT: AtomicU32 = AtomicU32::new(0);
+static BACKOFF: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn start_or_stop(clients: usize, now_ms: u32) {
     if clients > 0 && !input::running() {
-        if now_ms.wrapping_sub(RETRY_AT.load(Ordering::Relaxed)) >= u32::MAX / 2 {
-            return; // backing off
+        if backing_off(BACKOFF.load(Ordering::Relaxed), RETRY_AT.load(Ordering::Relaxed), now_ms) {
+            return;
         }
         // A stock badge has no ~INT wire, so the driver polls the chip (kcore::tca8418).
         match input::start(None) {
-            Ok(()) => LOGGED.store(false, Ordering::Relaxed),
+            Ok(()) => {
+                LOGGED.store(false, Ordering::Relaxed);
+                BACKOFF.store(false, Ordering::Relaxed);
+            }
             Err(e) => {
                 if !LOGGED.swap(true, Ordering::Relaxed) {
                     crate::kprintln!("input: keyboard not started, retrying every {RETRY_MS} ms: {e:?}");
                 }
                 RETRY_AT.store(now_ms.wrapping_add(RETRY_MS), Ordering::Relaxed);
+                BACKOFF.store(true, Ordering::Relaxed);
             }
         }
     } else if clients == 0 && input::running() {
