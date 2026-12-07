@@ -12,6 +12,7 @@ mod frame;
 mod patterns;
 mod status;
 mod text;
+mod upright;
 
 pub use bench::{bench_fill, bench_status, fill_rect, frame_crc, Crc32, Fill, BAND_PX, BENCH_CRC};
 pub use commit::{span, FrameMut, WriteBack, LINE};
@@ -22,3 +23,4 @@ pub use status::{
     ROWS,
 };
 pub use text::{draw_text, text_width, Target};
+pub use upright::{blit_text_upright, Clip};

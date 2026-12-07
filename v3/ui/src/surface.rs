@@ -7,7 +7,7 @@ use embedded_graphics::{
     primitives::Rectangle,
     Pixel,
 };
-use lichen_gfx::Target;
+use lichen_gfx::{blit_text_upright, Clip, Target};
 
 /// Largest side accepted: keeps every index product far from overflow.
 const SIDE_MAX: u32 = 4096;
@@ -73,10 +73,18 @@ impl<'a> Surface<'a> {
         self.fill_rect(Rect::new(r.right() - t, r.y + t, t, r.h - 2 * t), c);
     }
 
-    /// Text with its top-left at `(x, y)` over whatever is there. gfx truncates the position to a multiple of the
-    /// scale; the text is clipped to the clip window.
+    /// Text with its top-left at `(x, y)` over whatever is there, clipped to the clip window. The run-based blitter
+    /// draws it at the exact pixel; what it declines (line breaks) goes the generic way, position snapped to the scale.
     pub fn text(&mut self, x: i32, y: i32, s: &str, size: crate::TextSize, c: Rgb565) {
-        lichen_gfx::draw_text(self, Point::new(x, y), s, size.font(), size.scale(), c, None);
+        let (font, scale) = (size.font(), size.scale());
+        let k = self.clip;
+        let clip = Clip { x0: k.x, y0: k.y, x1: k.right(), y1: k.bottom() };
+        if k.is_empty()
+            || blit_text_upright(self.pix, self.stride, clip, Point::new(x, y), s, font, scale, c, None).is_some()
+        {
+            return;
+        }
+        lichen_gfx::draw_text(self, Point::new(x, y), s, font, scale, c, None);
     }
 
     pub fn text_width(s: &str, size: crate::TextSize) -> i32 {
