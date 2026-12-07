@@ -56,11 +56,13 @@ pub struct Share {
     permille: u16,
     start: u64,
     used: u64,
+    /// The meter total already accounted (`account`).
+    seen: u64,
 }
 impl Share {
-    pub const UNLIMITED: Share = Share { permille: 1000, start: 0, used: 0 };
+    pub const UNLIMITED: Share = Share { permille: 1000, start: 0, used: 0, seen: 0 };
     pub const fn new(permille: u16) -> Share {
-        Share { permille, start: 0, used: 0 }
+        Share { permille, start: 0, used: 0, seen: 0 }
     }
     /// Does the share need any bookkeeping? (A process without one is never charged or rolled.)
     pub const fn limited(&self) -> bool {
@@ -79,6 +81,14 @@ impl Share {
         if contended {
             self.used = self.used.saturating_add(span);
         }
+    }
+    /// Account everything the process's `Meter` billed since the last call, whatever billed it (the span to a trap,
+    /// service time kept in `keep_running`, a forwarded call's `bill_service`): `total` is `Meter::cycles()`. Every
+    /// billed cycle counts, so work done through service calls cannot slip under the share.
+    pub fn account(&mut self, total: u64, contended: bool) {
+        let d = total.saturating_sub(self.seen);
+        self.seen = self.seen.max(total);
+        self.charge(d, contended);
     }
     /// Over its share in the current window. `roll` first.
     pub fn over(&self) -> bool {
@@ -180,6 +190,33 @@ mod spin_repro {
         let t = run(&mut sh, arrive, arrive + WINDOW / 2, arrive, 0);
         assert!(t[0] * 10 >= (t[0] + t[1]) * 3, "the victim got {} of {} ticks", t[0], t[0] + t[1]);
         assert!(t[1] > 0, "and the spinner runs too");
+    }
+
+    #[test]
+    fn service_billed_time_counts_against_the_share() {
+        // a process whose cycles are mostly billed outside the trap entry span (keep_running, bill_service): the
+        // meter total is what counts, however it grew
+        let mut s = Share::new(250);
+        s.roll(0);
+        let mut meter = Meter::new();
+        meter.resume(0);
+        meter.charge((WINDOW / 100) as u32); // a short trap span
+        s.account(meter.cycles(), true);
+        assert!(!s.over());
+        meter.keep_running((WINDOW / 100 + WINDOW / 5) as u32); // the syscall's service time
+        let mut k = Meter::new();
+        let total = bill_service(&mut meter, &mut k, (WINDOW / 2) as u32); // and a forwarded call's work
+        assert!(total > WINDOW / 4);
+        s.account(meter.cycles(), true);
+        assert!(s.over(), "service time is the process's: {} of {}", meter.cycles(), WINDOW / 4);
+        // accounting twice adds nothing, and uncontended time is still free
+        let again = s;
+        s.account(meter.cycles(), true);
+        assert_eq!(s, again);
+        let mut free = Share::new(250);
+        free.roll(0);
+        free.account(meter.cycles(), false);
+        assert!(!free.over());
     }
 
     #[test]

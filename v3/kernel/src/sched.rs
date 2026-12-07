@@ -566,13 +566,7 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     }
     // Charge the span that just ended (resume stamp to this trap's entry stamp) to the process that ran it.
     let entry = k.procs[cur].ctx.entry_cycle as u32;
-    let before = k.procs[cur].meter.cycles();
     let spent = k.procs[cur].meter.charge(entry);
-    if k.procs[cur].share.limited() {
-        // only time another process wanted counts against the share (`account::Share`, #626)
-        let contended = (0..MAX_PROCS).any(|i| i != cur && Some(i) != k.idle && k.procs[i].state == State::Ready);
-        k.procs[cur].share.charge(spent - before, contended);
-    }
     k.kernel_time.resume(entry);
     // CLIC layout on the P4 (code = bits 11:0); a plain mcause decodes the same for every standard code.
     let cause = lichen_kcore::trap::decode(mcause as u32);
@@ -620,6 +614,7 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     if k.procs[cur].state.alive() && Some(cur) != k.idle && over_cycles(spent, k.procs[cur].cycle_budget) {
         end_proc(k, cur, End::Budget);
     }
+    account_share(k, cur);
     Sup::poll(k);
     // cancels and notices the IPC router is owed (#625); on the direct way they may wake processes now
     crate::ipc::flush(k);
@@ -653,10 +648,22 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     next
 }
 
+/// Everything billed to `cur`'s meter so far counts against its CPU share (#626), whoever billed it: the trap span, a
+/// syscall's service time, a forwarded call. Only time another process wanted the CPU counts (`account::Share`).
+fn account_share(k: &mut Kernel, cur: usize) {
+    if !k.procs[cur].share.limited() {
+        return;
+    }
+    let contended = (0..MAX_PROCS).any(|i| i != cur && Some(i) != k.idle && k.procs[i].state == State::Ready);
+    let total = k.procs[cur].meter.cycles();
+    k.procs[cur].share.account(total, contended);
+}
+
 /// The trap returns to the same process: its service time is the process's (see `Meter::keep_running`), so the budget is
 /// checked again; false when that ended it (the caller schedules another process).
 fn keep_running(k: &mut Kernel, cur: usize) -> bool {
     let total = k.procs[cur].meter.keep_running(csr::mcycle() as u32);
+    account_share(k, cur);
     if Some(cur) != k.idle && over_cycles(total, k.procs[cur].cycle_budget) {
         end_proc(k, cur, End::Budget);
         return false;
