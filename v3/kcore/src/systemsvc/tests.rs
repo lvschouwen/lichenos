@@ -1,0 +1,188 @@
+extern crate std;
+use super::*;
+use crate::nor::Nor;
+use lichen_abi::manifest::{cap, effective_caps, Origin};
+use lichen_abi::msg::encode;
+use lichen_abi::svc::system::LinkState;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+struct TestHost<'a> {
+    nor: Nor<'a>,
+    logs: Vec<(u32, Level, String)>,
+    power: Option<PowerOp>,
+}
+
+impl<'a> Host for TestHost<'a> {
+    type Flash = Nor<'a>;
+    fn flash(&mut self) -> &mut Nor<'a> {
+        &mut self.nor
+    }
+    fn sysinfo(&self) -> SysInfo<'static> {
+        SysInfo { build: "fw-test", abi: 2, uptime_us: 5, cpu_mhz: 360, psram_bytes: 32 << 20, flash_bytes: 16 << 20 }
+    }
+    fn health(&self) -> Health {
+        Health { internal_free: 1, psram_free: 2, procs: 3, faults: 4, temp_mc: 5, battery_mv: 0 }
+    }
+    fn c6(&self) -> C6<'static> {
+        C6 { state: LinkState::Off, fw: "", resets: 0 }
+    }
+    fn log(&mut self, pid: u32, level: Level, text: &str) {
+        self.logs.push((pid, level, text.into()));
+    }
+    fn power(&mut self, op: PowerOp) -> Result<(), isize> {
+        match (op, self.power) {
+            (PowerOp::Reboot, None) => {
+                self.power = Some(op);
+                Ok(())
+            }
+            (PowerOp::Reboot, Some(_)) => Err(err::EBUSY),
+            _ => Err(err::ENOTSUP),
+        }
+    }
+}
+
+fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
+    SystemSvc::new(TestHost { nor: Nor::new(0, ram).unwrap(), logs: Vec::new(), power: None })
+}
+
+/// What a core app from flash asks for and gets (the settings app: write, secrets, power).
+const CORE: u32 = effective_caps(cap::SETTINGS_WRITE | cap::SETTINGS_READ_SECRET | cap::POWER, Origin::System);
+/// The same manifest loaded from SD.
+const SD: u32 = effective_caps(cap::ALL, Origin::Sd);
+
+fn conn(caps: u32) -> ConnInfo {
+    ConnInfo { conn: 1, client: 0, pid: 42, badge: 0, caps }
+}
+
+/// One call; the reply is handed to `check` while its borrow of the buffer lives.
+fn call<H: Host>(s: &mut SystemSvc<H>, caps: u32, r: Request, check: impl FnOnce(Reply)) -> Result<(), isize> {
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&r, 9, &mut buf).unwrap();
+    match s.call(id::SYSTEM, &conn(caps), &mut buf, n, Moved::NONE, false) {
+        SvcOut::Reply { len, give } => {
+            assert_eq!(give, Moved::NONE);
+            let (h, p) = decode::<Reply>(&buf[..len as usize]).unwrap();
+            assert_eq!(h.txn, 9);
+            check(p.unwrap());
+            Ok(())
+        }
+        SvcOut::Fail(e) => Err(e),
+        SvcOut::Hold => panic!("held"),
+    }
+}
+
+fn get<H: Host>(s: &mut SystemSvc<H>, caps: u32, key: &str) -> Result<Vec<u8>, isize> {
+    let mut v = Vec::new();
+    call(s, caps, Request::SettingGet { key }, |r| match r {
+        Reply::Setting { value } => v = value.to_vec(),
+        other => panic!("{other:?}"),
+    })?;
+    Ok(v)
+}
+
+fn set<H: Host>(s: &mut SystemSvc<H>, caps: u32, key: &str, value: &[u8]) -> Result<(), isize> {
+    call(s, caps, Request::SettingSet { key, value }, |r| assert_eq!(r, Reply::SettingSet))
+}
+
+#[test]
+fn a_set_round_trips_through_the_service_and_survives_a_new_service_on_the_same_flash() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    {
+        let mut s = svc(&mut ram);
+        assert_eq!(get(&mut s, CORE, "display.brightness"), Err(err::ENOENT));
+        set(&mut s, CORE, "display.brightness", b"70").unwrap();
+        set(&mut s, CORE, "net.wifi.psk", b"hunter22").unwrap();
+        assert_eq!(get(&mut s, CORE, "display.brightness"), Ok(b"70".to_vec()));
+        assert_eq!(get(&mut s, 0, "display.brightness"), Ok(b"70".to_vec()), "a public key needs no cap");
+    }
+    // the reboot: a fresh service opens the store from the same flash
+    let mut s = svc(&mut ram);
+    assert_eq!(get(&mut s, CORE, "display.brightness"), Ok(b"70".to_vec()));
+    assert_eq!(get(&mut s, CORE, "net.wifi.psk"), Ok(b"hunter22".to_vec()));
+}
+
+#[test]
+fn key_classes_are_refused_by_origin() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    set(&mut s, CORE, "net.wifi.psk", b"secret").unwrap();
+    // an SD app, whatever its manifest asked for: no write, no secret read; public reads only
+    assert_eq!(SD & (cap::SETTINGS_WRITE | cap::SETTINGS_READ_SECRET | cap::POWER), 0);
+    assert_eq!(set(&mut s, SD, "display.brightness", b"1"), Err(err::EPERM));
+    assert_eq!(get(&mut s, SD, "net.wifi.psk"), Err(err::EPERM));
+    assert_eq!(get(&mut s, SD, "made.up.key"), Err(err::EPERM), "an unknown key is secret");
+    assert_eq!(get(&mut s, SD, "ui.theme"), Err(err::ENOENT), "public, just not set");
+    // a core app without SETTINGS_WRITE in its manifest is refused just the same
+    let read_only_core = effective_caps(cap::SETTINGS_READ_SECRET, Origin::System);
+    assert_eq!(set(&mut s, read_only_core, "ui.theme", b"dark"), Err(err::EPERM));
+    assert_eq!(get(&mut s, read_only_core, "net.wifi.psk"), Ok(b"secret".to_vec()));
+    // radio keys: read-only for everyone, a core app with SETTINGS_WRITE included
+    assert_eq!(set(&mut s, CORE, "radio.airplane", b"1"), Err(err::EROFS));
+    assert_eq!(set(&mut s, CORE, "radio.lora.key", b"k"), Err(err::EROFS));
+    // the refused writes wrote nothing
+    assert_eq!(get(&mut s, CORE, "display.brightness"), Err(err::ENOENT));
+}
+
+#[test]
+fn store_errors_map_to_errnos() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    assert_eq!(set(&mut s, CORE, "Bad Key", b"1"), Err(err::EINVAL));
+    for i in 0..crate::settings::KEYS {
+        set(&mut s, CORE, &std::format!("k.{i}"), b"v").unwrap();
+    }
+    assert_eq!(set(&mut s, CORE, "k.more", b"v"), Err(err::ENOSPC));
+    // a flash that fails: EIO, and the store opens once the flash answers
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = SystemSvc::new(TestHost { nor: Nor::new(0x10_0000, &mut ram).unwrap(), logs: Vec::new(), power: None });
+    assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
+}
+
+#[test]
+fn power_needs_the_cap_and_only_books_the_op() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let reboot = Request::Power { op: PowerOp::Reboot };
+    assert_eq!(call(&mut s, SD, reboot, |_| {}), Err(err::EPERM));
+    assert_eq!(s.host().power, None, "refused before the host saw it");
+    call(&mut s, CORE, reboot, |r| assert_eq!(r, Reply::PowerAccepted)).unwrap();
+    assert_eq!(s.host().power, Some(PowerOp::Reboot));
+    assert_eq!(call(&mut s, CORE, reboot, |_| {}), Err(err::EBUSY), "the host's answer passes through");
+    for op in [PowerOp::PowerOff, PowerOp::Sleep] {
+        assert_eq!(call(&mut s, CORE, Request::Power { op }, |_| {}), Err(err::ENOTSUP), "{op:?}");
+    }
+}
+
+#[test]
+fn reads_log_and_unserved_ops() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    call(&mut s, SD, Request::SysInfo, |r| assert!(matches!(r, Reply::SysInfo(i) if i.build == "fw-test"))).unwrap();
+    call(&mut s, SD, Request::Health, |r| assert!(matches!(r, Reply::Health(h) if h.procs == 3))).unwrap();
+    call(&mut s, SD, Request::C6Status, |r| assert!(matches!(r, Reply::C6(_)))).unwrap();
+    call(&mut s, SD, Request::Log { level: Level::Warn, text: "hi" }, |r| assert_eq!(r, Reply::Logged)).unwrap();
+    assert_eq!(s.host().logs, [(42, Level::Warn, String::from("hi"))]);
+    assert_eq!(call(&mut s, SD, Request::NetStatus, |_| {}), Err(err::ENOTSUP));
+    // UPDATE is gated before it is found unserved
+    let upd = Request::Update { op: lichen_abi::svc::system::UpdateOp::Check };
+    assert_eq!(call(&mut s, SD, upd, |_| {}), Err(err::EPERM));
+    assert_eq!(call(&mut s, cap::UPDATE, upd, |_| {}), Err(err::ENOTSUP));
+}
+
+#[test]
+fn transport_refusals() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&Request::SysInfo, 1, &mut buf).unwrap();
+    assert_eq!(s.call(id::SYSTEM, &conn(0), &mut buf, n, Moved::NONE, true), SvcOut::Fail(err::ENOTSUP));
+    let moved = Moved { kind: 1, object: 3, rights: 1 };
+    assert_eq!(s.call(id::SYSTEM, &conn(0), &mut buf, n, moved, false), SvcOut::Fail(err::EINVAL));
+    buf[2] = 9; // header version byte
+    assert_eq!(s.call(id::SYSTEM, &conn(0), &mut buf, n, Moved::NONE, false), SvcOut::Fail(err::ENOTSUP));
+    let mut junk = [0u8; MSG_MAX];
+    assert_eq!(s.call(id::SYSTEM, &conn(0), &mut junk, 8, Moved::NONE, false), SvcOut::Fail(err::EINVAL));
+    assert!(s.exists(id::SYSTEM) && !s.exists(id::INPUT));
+}

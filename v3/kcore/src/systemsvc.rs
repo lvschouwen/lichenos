@@ -1,0 +1,174 @@
+//! The system service on the IPC router (#757, `svc::id::SYSTEM`, protocol `svc::system`): settings, system
+//! information, health, the C6's state, the log and power. Hardware-free: the kernel's `Host` supplies the numbers, the
+//! flash window over sysdata's `SETTINGS` place and the actions; the tests a RAM model.
+//!
+//! Every request passes `manifest::permits` against the caller's kernel-attested caps (`ConnInfo.caps`, from the
+//! origin's grant) before anything else, so a core app and an SD app reach this through the same ABI and differ only
+//! in what their origin allows: SETTING_SET needs SETTINGS_WRITE and a secret key's GET SETTINGS_READ_SECRET, both
+//! outside the SD ceiling; POWER needs POWER. Radio keys (`radio.*`) are read-only for every caller (the registry's
+//! rule, `svc::system`): their state changes through the radio's own ops, never as a stored value.
+//!
+//! POWER answers before the badge acts (`Reply::PowerAccepted`): `Host::power` only books the op, and the kernel acts
+//! on it in a later serve pass, once the reply is out. Ops without a server yet (update, net, radio status, sleep)
+//! are ENOTSUP. The settings store opens at its first use; a failed open is retried at the next.
+use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
+use crate::settings::{self, Settings};
+use lichen_abi::manifest;
+use lichen_abi::msg::{decode, encode_at};
+use lichen_abi::svc::id;
+use lichen_abi::svc::system::{Health, Level, PowerOp, Reply, Request, SysInfo, C6, VALUE_MAX};
+use lichen_abi::wire::WireError;
+use lichen_abi::{err, Errno};
+
+/// What the kernel gives the service.
+pub trait Host {
+    type Flash: settings::Flash;
+    /// The `SETTINGS` place of sysdata, offsets relative to it.
+    fn flash(&mut self) -> &mut Self::Flash;
+    fn sysinfo(&self) -> SysInfo<'static>;
+    fn health(&self) -> Health;
+    fn c6(&self) -> C6<'static>;
+    /// One line of process `pid`'s log.
+    fn log(&mut self, pid: u32, level: Level, text: &str);
+    /// Book `op` to be carried out after this reply has gone: ENOTSUP for an op the badge cannot do, EBUSY while one
+    /// is booked already.
+    fn power(&mut self, op: PowerOp) -> Result<(), Errno>;
+}
+
+/// The keys no caller may write.
+pub fn read_only(key: &str) -> bool {
+    key.starts_with("radio.")
+}
+
+fn store_errno(e: settings::Error) -> Errno {
+    match e {
+        settings::Error::BadKey => err::EINVAL,
+        settings::Error::TooLong => err::E2BIG,
+        settings::Error::NoSpace => err::ENOSPC,
+        settings::Error::Flash | settings::Error::Verify => err::EIO,
+    }
+}
+
+pub struct SystemSvc<H: Host> {
+    host: H,
+    store: Option<Settings>,
+}
+
+impl<H: Host> SystemSvc<H> {
+    pub const fn new(host: H) -> Self {
+        Self { host, store: None }
+    }
+
+    pub fn host(&mut self) -> &mut H {
+        &mut self.host
+    }
+
+    fn store(&mut self) -> Result<&mut Settings, Errno> {
+        if self.store.is_none() {
+            self.store = Some(Settings::open(self.host.flash()).map_err(store_errno)?);
+        }
+        self.store.as_mut().ok_or(err::EIO)
+    }
+
+    fn setting_get(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Result<usize, Errno> {
+        self.store()?;
+        let (Some(s), h) = (self.store.as_ref(), &mut self.host) else { return Err(err::EIO) };
+        s.get(h.flash(), key, out).map_err(store_errno)?.ok_or(err::ENOENT)
+    }
+
+    fn setting_set(&mut self, key: &str, value: &[u8]) -> Result<(), Errno> {
+        if read_only(key) {
+            return Err(err::EROFS);
+        }
+        self.store()?;
+        let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
+        s.set(h.flash(), key, value).map_err(store_errno)
+    }
+
+    /// One decoded request, already permitted, into its reply (`val` holds a setting's value).
+    fn serve<'v>(&mut self, pid: u32, req: Request<'_>, val: &'v mut [u8; VALUE_MAX]) -> Result<Reply<'v>, Errno> {
+        Ok(match req {
+            Request::Log { level, text } => {
+                self.host.log(pid, level, text);
+                Reply::Logged
+            }
+            Request::SysInfo => Reply::SysInfo(self.host.sysinfo()),
+            Request::Health => Reply::Health(self.host.health()),
+            Request::C6Status => Reply::C6(self.host.c6()),
+            Request::SettingGet { key } => {
+                let n = self.setting_get(key, val)?;
+                Reply::Setting { value: &val[..n] }
+            }
+            Request::SettingSet { key, value } => {
+                self.setting_set(key, value)?;
+                Reply::SettingSet
+            }
+            Request::Power { op } => {
+                self.host.power(op)?;
+                Reply::PowerAccepted
+            }
+            Request::UpdateStatus | Request::Update { .. } => return Err(err::ENOTSUP),
+            Request::NetStatus | Request::RadioStatus => return Err(err::ENOTSUP),
+        })
+    }
+}
+
+impl<H: Host> Services for SystemSvc<H> {
+    fn exists(&self, service: u16) -> bool {
+        service == id::SYSTEM
+    }
+
+    fn call(
+        &mut self,
+        _svc: u16,
+        c: &ConnInfo,
+        buf: &mut [u8; MSG_MAX],
+        len: usize,
+        moved: Moved,
+        oneway: bool,
+    ) -> SvcOut {
+        // Every request has a reply and the service never takes a handle: a failure hands it back to the caller.
+        if oneway {
+            return SvcOut::Fail(err::ENOTSUP);
+        }
+        if moved.is_some() {
+            return SvcOut::Fail(err::EINVAL);
+        }
+        let mut val = [0u8; VALUE_MAX];
+        let (h, reply) = {
+            let (h, req) = match decode::<Request>(&buf[..len]) {
+                Ok((h, Ok(r))) => (h, r),
+                Err(WireError::Version) => return SvcOut::Fail(err::ENOTSUP),
+                _ => return SvcOut::Fail(err::EINVAL),
+            };
+            let key = match req {
+                Request::SettingGet { key } => Some(key),
+                _ => None,
+            };
+            if let Err(e) = manifest::permits(c.caps, id::SYSTEM, h.op, key) {
+                return SvcOut::Fail(e);
+            }
+            match self.serve(c.pid, req, &mut val) {
+                Ok(r) => (h, r),
+                Err(e) => return SvcOut::Fail(e),
+            }
+        };
+        match encode_at(&reply, h.version, h.txn, buf) {
+            Ok(n) => SvcOut::Reply { len: n as u32, give: Moved::NONE },
+            Err(_) => SvcOut::Fail(err::EINVAL),
+        }
+    }
+
+    fn cancel(&mut self, _svc: u16, _p: usize) -> Moved {
+        Moved::NONE
+    }
+
+    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {}
+
+    fn rejected(&mut self, _svc: u16, _give: Moved) {}
+
+    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
+}
+
+#[cfg(test)]
+mod tests;

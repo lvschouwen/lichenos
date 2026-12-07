@@ -103,7 +103,7 @@ fn refusals_leave_the_store_as_it_was() {
     }
     assert_eq!(s.set(&mut f, "k.extra", b"v"), Err(Error::NoSpace));
     s.set(&mut f, "k.0", b"changed").unwrap();
-    assert!(s.is_empty() == false && s.len() == KEYS);
+    assert!(!s.is_empty() && s.len() == KEYS);
 }
 
 #[test]
@@ -215,11 +215,9 @@ fn script() -> Vec<(String, Vec<u8>)> {
 }
 
 /// Run `script` from `start` with the power failing after `budget` steps: the committed map and the SET in flight.
-fn run_cut(
-    ram: &mut [u8],
-    budget: usize,
-    tail_first: bool,
-) -> (BTreeMap<String, Vec<u8>>, Option<(String, Vec<u8>)>, bool) {
+type CutRun = (BTreeMap<String, Vec<u8>>, Option<(String, Vec<u8>)>, bool);
+
+fn run_cut(ram: &mut [u8], budget: usize, tail_first: bool) -> CutRun {
     let mut f = Cut { nor: Nor::new(0, ram).unwrap(), budget, steps: 0, tail_first };
     let mut committed = BTreeMap::new();
     let Ok(mut s) = Settings::open(&mut f) else { return (committed, None, false) };

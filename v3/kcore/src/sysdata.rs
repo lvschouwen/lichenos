@@ -27,16 +27,19 @@ pub struct Place {
 
 impl Place {
     /// The place's byte offset in the partition.
+    #[inline(always)]
     pub const fn offset(&self) -> u32 {
         self.first * SECTOR
     }
-    pub const fn len(&self) -> u32 {
+    #[inline(always)]
+    pub const fn bytes(&self) -> u32 {
         self.count * SECTOR
     }
     /// Whether `[offset, offset + len)` (partition-relative) lies inside this place.
+    #[inline(always)]
     pub const fn holds(&self, offset: u32, len: u32) -> bool {
         match offset.checked_add(len) {
-            Some(end) => len > 0 && offset >= self.offset() && end <= self.offset() + self.len(),
+            Some(end) => len > 0 && offset >= self.offset() && end <= self.offset() + self.bytes(),
             None => false,
         }
     }
@@ -50,7 +53,9 @@ pub const CRASH_LOG: Place = Place { first: 4, count: 2, writable: false };
 pub const MAP: [Place; 3] = [C6_INSTALL, SETTINGS, CRASH_LOG];
 
 /// Whether the kernel may erase or program `[offset, offset + len)` of sysdata (partition-relative): it must lie
-/// inside one writable place. A range across two places is refused even when both are writable.
+/// inside one writable place. A range across two places is refused even when both are writable. Inlined: the flash
+/// driver's guard runs it from its RAM text during an operation (`platform::flash`).
+#[inline(always)]
 pub const fn write_allowed(offset: u32, len: u32) -> bool {
     let mut i = 0;
     while i < MAP.len() {
@@ -103,7 +108,7 @@ mod tests {
 
     #[test]
     fn places_hold_their_own_sectors() {
-        assert_eq!((SETTINGS.offset(), SETTINGS.len()), (0x2000, 0x2000));
+        assert_eq!((SETTINGS.offset(), SETTINGS.bytes()), (0x2000, 0x2000));
         assert!(SETTINGS.holds(0x2000, 0x2000) && !SETTINGS.holds(0x1FFF, 2) && !SETTINGS.holds(0x3FFF, 2));
         assert_eq!(C6_INSTALL.offset(), 0, "the install record keeps sectors 0 and 1");
     }
