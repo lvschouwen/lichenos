@@ -153,6 +153,9 @@ fn start(k: &mut Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<
     let req = k.ipc.begin(cur, kind, &call, &mut k.handles, &mut k.objects)?;
     // a handle lent to this call takes its window with it (#626)
     crate::shm::sync(k);
+    // `sync` may have ended `cur` (a view that could not take its windows back, rev-626r L2): the request still goes, so
+    // the router answers it and the orphan's answer is let go, but an Ended process is never set Blocked
+    let ended = !k.procs[cur].state.alive();
     let p = &k.procs[cur];
     let who = k.ipc.caller(cur, p.pid, p.grant.caps, p.grant.services, call.ep);
     // SAFETY: `cur` has no call in flight (checked above, `begin` refuses a second), so this hart owns its buffer.
@@ -170,8 +173,10 @@ fn start(k: &mut Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<
     (b.req, b.who, b.name) = (req.to_words(), who.to_words(), Some(k.procs[cur].name));
     // a poll never waits for a deadline: the router answers it at once
     let timeout = if call.poll { TIMEOUT_FOREVER } else { timeout };
-    k.objects.wait_remote(cur, timeout, crate::objects::now_us());
-    k.procs[cur].state = State::Blocked;
+    if !ended {
+        k.objects.wait_remote(cur, timeout, crate::objects::now_us());
+        k.procs[cur].state = State::Blocked;
+    }
     submit(k, cur, req, who);
     Ok(())
 }

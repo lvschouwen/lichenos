@@ -220,7 +220,8 @@ impl<const P: usize> Objects<P> {
             Kind::Notify => self.notify.get(i).map_or(0, |n| n.refs),
             Kind::Timer => self.timer.get(i).map_or(0, |t| t.refs),
             Kind::Endpoint => self.ep.get(i).map_or(0, |e| e.refs),
-            Kind::Legacy | Kind::Shm => 0,
+            Kind::Shm => self.shm.refs(object),
+            Kind::Legacy => 0,
         }
     }
 
