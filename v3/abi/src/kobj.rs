@@ -64,11 +64,11 @@ pub mod recv {
 /// | 0   | send_ptr      | in  | message to send (SEND, CALL, REPLY)                                           |
 /// | 4   | send_len      | in  | its length, at most MSG_MAX                                                   |
 /// | 8   | recv_ptr      | in  | buffer for the received message (RECV, CALL)                                  |
-/// | 12  | recv_cap      | in  | its size; a longer message fails with E2BIG and stays queued                  |
+/// | 12  | recv_cap      | in  | its size; a longer message: E2BIG, out_len = the size needed, message queued  |
 /// | 16  | send_handle   | in  | handle moved to the receiver, 0 for none; needs TRANSFER                      |
 /// | 20  | send_rights   | in  | rights the receiver gets: a subset of the sender's (`rights::derive`)         |
 /// | 24  | reply         | in  | IPC_REPLY: the token from IPC_RECV; else 0                                    |
-/// | 28  | out_len       | out | length of the received message                                                |
+/// | 28  | out_len       | out | length of the received message; on E2BIG the length the buffer must have      |
 /// | 32  | out_handle    | out | handle received with it, 0 for none                                           |
 /// | 36  | out_badge     | out | the sending connection's id: kernel-assigned, never reused during a boot      |
 /// | 40  | out_pid       | out | the sender's pid, generation-qualified (`pid`)                                |
