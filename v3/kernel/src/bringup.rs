@@ -253,6 +253,9 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
         crate::bringup_gate::run(&mut t, handoff, [pma.ok(), crate::smp::core1_pma() == crate::smp::PMA_OK], psram);
         // #628: peripheral sources through the matrix to core 0's dispatcher, core 1 with no peripheral line.
         crate::bringup_irq::run(&mut t);
+        // #629: the I2C bus and the keyboard chip through that dispatcher.
+        #[cfg(not(feature = "probe-622"))]
+        crate::bringup_input::run(&mut t);
     }
     // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).
     crate::bringup_core1::park(&mut t, core1);

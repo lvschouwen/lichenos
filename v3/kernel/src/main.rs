@@ -53,6 +53,12 @@ mod forward;
 #[cfg(feature = "esp32p4")]
 #[cfg_attr(not(feature = "check"), allow(dead_code))]
 mod irq;
+// #629: the keyboard service on core 0 (I2C0 + TCA8418 + the raw key queue). No prod serve loop starts it yet (#633 does,
+// with the input service); the check rows run it.
+// Dead in prod and in the probe-622 image (no check rows there) until #633 starts it.
+#[cfg(feature = "esp32p4")]
+#[allow(dead_code)]
+mod input;
 // prod brings PSRAM up but loads no app there yet: the allocator's API (alloc, grant, load_code, release_owner) is
 // what phase 2 of #659 puts the apps on (#621), and only the check rows call it until then.
 #[cfg(feature = "esp32p4")]
@@ -106,6 +112,9 @@ mod bringup_ipi;
 // #623: the hostile-app suite, check-b only (it runs in a lifecycle stage, which check-a has no room for).
 #[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
 mod bringup_hostile;
+// Not in the probe-622 image: it is check-a plus the APM probe rows and has no window left for these.
+#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "probe-622")))]
+mod bringup_input;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_irq;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

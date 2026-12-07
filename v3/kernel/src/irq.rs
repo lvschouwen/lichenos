@@ -18,6 +18,8 @@ pub use k::Error;
 
 /// The services that own peripheral lines. The bench rows of check-a (#628) own the GPIO and SYSTIMER lines there.
 pub const BENCH: Owner = Owner(0);
+/// The keyboard service (#629): the chip's ~INT pin (GPIO_INTR0, when wired) and the I2C0 controller's end-of-transfer line.
+pub const INPUT: Owner = Owner(1);
 
 /// Lines the kernel keeps: the doorbell (core1.rs).
 const RESERVED_LINES: u32 = 1 << (hw::core1::DOORBELL_LINE - k::EXT_BASE);

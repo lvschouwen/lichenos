@@ -284,6 +284,16 @@ pub fn set_irq(pin: u32, t: IntType) -> Result<(), RouteError> {
     unsafe { write32(a, pin_int_word(read32(a), t)) };
     Ok(())
 }
+/// GPIO_PINn PAD_DRIVER (bit 2): the pad pulls low only and lets go for a high, as an I2C line needs.
+const PAD_DRIVER: u32 = 1 << 2;
+/// Open drain on or off for `pin` (IDF `GPIO_MODE_INPUT_OUTPUT_OD`); its interrupt fields stay.
+pub fn open_drain(pin: u32, on: bool) -> Result<(), RouteError> {
+    routable(pin)?;
+    let a = PIN_REG + 4 * pin as usize;
+    // SAFETY: GPIO_PINn of a valid, non-reserved pad; read-modify-write of the PAD_DRIVER bit only.
+    unsafe { modify32(a, PAD_DRIVER, if on { PAD_DRIVER } else { 0 }) };
+    Ok(())
+}
 /// `pin` has an interrupt pending on GPIO_INTR0.
 pub fn irq_pending(pin: u32) -> bool {
     let (bank, bit) = bank_bit(pin);
@@ -314,6 +324,9 @@ pub mod sig {
     /// UART1_TXD_PAD_OUT_IDX / UART1_RXD_PAD_IN_IDX.
     pub const U1TXD_OUT: u32 = 13;
     pub const U1RXD_IN: u32 = 13;
+    /// I2C0_SCL_PAD_OUT_IDX / _IN_IDX and I2C0_SDA_* (gpio_sig_map.h): the controller's open-drain lines.
+    pub const I2C0_SCL: u32 = 68;
+    pub const I2C0_SDA: u32 = 69;
     /// SDMMC slot 1 goes through the matrix; the header names its signals SD_CARD_C*_2 (slot 0 is IO_MUX only, pads 39..48).
     /// Out and in numbers are equal: SD_CARD_CCLK_2_PAD_OUT_IDX, SD_CARD_CCMD_2_PAD_{IN,OUT}_IDX, SD_CARD_CDATA<n>_2_PAD_{IN,OUT}_IDX.
     pub const SD1_CCLK_OUT: u32 = 0;
@@ -459,6 +472,7 @@ mod tests {
     #[test]
     fn matrix_signal_numbers_are_the_idf_ones() {
         assert_eq!((sig::U1TXD_OUT, sig::U1RXD_IN), (13, 13));
+        assert_eq!((sig::I2C0_SCL, sig::I2C0_SDA), (68, 69));
         assert_eq!((sig::SD1_CCLK_OUT, sig::SD1_CCMD), (0, 1));
         for n in 0..8 {
             assert_eq!(sig::sd1_data(n), 2 + n);
