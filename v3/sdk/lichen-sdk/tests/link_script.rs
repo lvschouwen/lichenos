@@ -37,6 +37,7 @@ fn the_sdk_script_lays_out_an_image_like_the_in_tree_apps_script() {
 fn the_generated_script_has_the_abi_and_the_default_slot() {
     let ld = fs::read_to_string(format!("{}/lichen-app.ld", env!("OUT_DIR"))).unwrap();
     assert!(ld.contains(&format!("LONG({})", lichen_abi::ABI_VERSION)), "the header's ABI word");
+    assert!(ld.contains("LONG(_image_end) LONG(0x"), "the header's place len word (#749)");
     assert!(!ld.contains('@'), "every placeholder is filled");
     // the environment may move the slot; the default is the QEMU harness's first one
     if std::env::var("LICHEN_APP_TEXT").is_err() {

@@ -65,6 +65,30 @@ class LinkPlaces(unittest.TestCase):
         self.assertEqual(mismatches(build, k), [])
 
 
+LIFE = V3 / "kcore" / "src" / "life.rs"
+
+
+def group_values(build_src: str, life_src: str) -> list:
+    """#749: build.sh's group rules (GFIRST, GMAX) against kcore life's GROUP_FIRST, GROUP_MAX_LOG2."""
+    out = []
+    for sh, rs, ty in [("GFIRST", "GROUP_FIRST", "usize"), ("GMAX", "GROUP_MAX_LOG2", "u32")]:
+        b = re.findall(r"(?:^|[\s;])" + sh + r"=([0-9]+)(?=[\s;]|$)", build_src, re.M)
+        k = re.findall(r"pub const " + rs + r": " + ty + r" = ([0-9]+);", life_src)
+        if len(b) != 1 or len(k) != 1:
+            raise ValueError(f"{sh} / {rs} not a single literal")
+        out.append((sh, int(b[0]), int(k[0])))
+    return [f"{n}: build.sh {b}, life {k}" for n, b, k in out if b != k]
+
+
+class Groups(unittest.TestCase):
+    def test_build_sh_takes_the_groups_life_takes(self):
+        self.assertEqual(group_values(BUILD_SH.read_text(), LIFE.read_text()), [])
+
+    def test_a_drifted_group_rule_is_found(self):
+        bad = re.sub(r"GMAX=[0-9]+", "GMAX=4", BUILD_SH.read_text())
+        self.assertEqual(group_values(bad, LIFE.read_text()), ["GMAX: build.sh 4, life 3"])
+
+
 class SelfTest(unittest.TestCase):
     def test_a_drifted_window_end_is_found(self):
         k = palloc_values(PALLOC.read_text())

@@ -9,7 +9,7 @@ MEMORY {
   DATA (rw) : ORIGIN = @DATA@, LENGTH = @LEN@
 }
 SECTIONS {
-  .header : { LONG(0x5050414C) LONG(@ABI@) LONG(_start) LONG(_heap_start) LONG(_image_end) } > TEXT
+  .header : { LONG(0x5050414C) LONG(@ABI@) LONG(_start) LONG(_heap_start) LONG(_image_end) LONG(@LEN@) } > TEXT
   .text : { KEEP(*(.text.start)) *(.text .text.*) . = ALIGN(4); } > TEXT
   .rodata : ALIGN(4) { *(.rodata .rodata.*) *(.srodata .srodata.*) . = ALIGN(4); } > TEXT
   .data : ALIGN(4) { _sdata = .; KEEP(*(.data.first)) *(.data .data.*) *(.sdata .sdata.*) . = ALIGN(4); _edata = .; } > DATA AT> TEXT

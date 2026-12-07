@@ -72,13 +72,26 @@ app() { # name slot [output name: a second link of one crate for another slot, #
   link "$1" "${3:-$1}" $((TEXT0 + $2 * LEN)) $((DATA0 + $2 * LEN)) $LEN \
     $TEXT0 $((TEXT0 + SLOTS * LEN)) $DATA0 $((DATA0 + SLOTS * LEN))
 }
+# The PSRAM groups (#749, #741 O3 O4, kcore life::link_group): 2^k places from a place divisible by 2^k, k <= GMAX,
+# PLEN << k each for text and data; groups of more than one place start at GFIRST or above.
+GFIRST=8; GMAX=3
 declare -A PLACED=()
-papp() { # name place: the crate linked for PSRAM place n, output placeN (#659 W2 A)
+papp() { # name place [k [output name]]: the crate linked for the group of 2^k PSRAM places at place n, output placeN
+  local k=${3:-0} out=${4:-place$2} j
   [ "$2" -lt $PLACES ] || { echo "papp $1: no place $2 (there are $PLACES)" >&2; exit 1; }
-  # One link per place: two images at one place would overlap (no relocation, one live instance per image).
-  [ -z "${PLACED[$2]:-}" ] || { echo "papp $1: place $2 is ${PLACED[$2]}'s already" >&2; exit 1; }
-  PLACED[$2]=$1
-  link "$1" "place$2" $((PTEXT0 + $2 * PSTRIDE)) $((PDATA0 + $2 * PSTRIDE)) $PLEN \
+  [ "$k" -le $GMAX ] || { echo "papp $1: group of 2^$k places is over the largest, 2^$GMAX" >&2; exit 1; }
+  [ $(($2 % (1 << k))) -eq 0 ] || { echo "papp $1: a group of 2^$k places cannot start at place $2" >&2; exit 1; }
+  [ "$k" -eq 0 ] || [ "$2" -ge $GFIRST ] || { echo "papp $1: groups start at place $GFIRST or above" >&2; exit 1; }
+  # One link per place: two images at one place would overlap (no relocation, one live instance per image). The one
+  # exception is a named second link (output name given): a test image that shares places with others on purpose, which
+  # the kernel's book never lets run at the same time (life::Book::begin_group).
+  if [ -z "${4:-}" ]; then
+    for ((j = $2; j < $2 + (1 << k); j++)); do
+      [ -z "${PLACED[$j]:-}" ] || { echo "papp $1: place $j is ${PLACED[$j]}'s already" >&2; exit 1; }
+      PLACED[$j]=$1
+    done
+  fi
+  link "$1" "$out" $((PTEXT0 + $2 * PSTRIDE)) $((PDATA0 + $2 * PSTRIDE)) $((PLEN << k)) \
     $PTEXT0 $PTEND $PDATA0 $PDEND
 }
 if [ "$PLAT" = qemu-virt ]; then
@@ -108,7 +121,10 @@ else
   papp rogue 8
   # The #623 hostile app: the attacker linked like the residents, for PSRAM place 9 (check-b embeds it, prod never).
   papp attacker 9
-  papps=()
+  # The #749 group row's app (check-b): the rogue linked for the group of 8 places at place 8, a named second link over
+  # the rogue's and the attacker's places.
+  papp rogue 8 3 group8
+  papps=("LICHEN_PAPP_G8=$PWD/$OUT/group8.bin")
   for n in 0 1 2 3 4 5 6 7 8 9; do papps+=("LICHEN_PAPP_$n=$PWD/$OUT/place$n.bin"); done
   kernel() { # profile features output-name
     LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \

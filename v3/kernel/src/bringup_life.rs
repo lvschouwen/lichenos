@@ -3,7 +3,8 @@
 //! 1 runs them in the lifecycle stage (`stage`, supervisor `Life`: prod's control, end reports and `wfi` wait), and
 //! core 0 drives exit, fault and kill of the rogue, then 100 kill/reap/start cycles of the workers, while core 1 runs.
 //! The memory counters (`reaper::mem`) must come back to where they were after each step, and to the boot value after
-//! the stop: nothing leaks.
+//! the stop: nothing leaks. `life.group` (#749) runs a group of 8 places at place 8 next to the workers and refuses a
+//! single-place image at place 9 while it lives.
 //!
 //! Core 1 prints nothing here (its console is raw); core 0 judges from the end reports, the control replies and the
 //! snapshots.
@@ -56,7 +57,7 @@ mod stage {
     use crate::{csr, trap};
     use lichen_abi::rogue;
     use lichen_kcore::check::Tally;
-    use lichen_kcore::life::{Mem, Snap, QUOTA};
+    use lichen_kcore::life::{quota, LifeError, Mem, Snap, QUOTA};
     use lichen_kcore::sched::{end_decode, End};
 
     /// The stage's deadline: far above what the rows need (the 100 cycles take well under a second).
@@ -133,8 +134,12 @@ mod stage {
         }
         /// Start image `i` as process `i` and wait for core 1's reply.
         fn start(&mut self, i: usize, name: &'static str, args: [usize; 4]) -> bool {
+            self.start_img(i, name, IMAGES[i], args)
+        }
+        /// Start `img` as process `i` and wait for core 1's reply.
+        fn start_img(&mut self, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> bool {
             self.started[i] = None;
-            reaper::start(self.l, i, name, IMAGES[i], args).is_ok()
+            reaper::start(self.l, i, name, img, args).is_ok()
                 && self.wait(STEP_MS, |d| d.started[i].is_some())
                 && self.started[i] == Some(true)
         }
@@ -215,6 +220,7 @@ mod stage {
         let alive = d.residents_alive();
         record(t, "life.resident", Some(alive), format_args!("{WORKERS} PSRAM processes alive on core 1 after 50 ms"));
         rogue_rows(t, &mut d, m1);
+        group_row(t, &mut d, m1);
         #[cfg(feature = "perf")]
         fault_samples(t, &mut d, m1);
         begin("life.loop");
@@ -346,6 +352,46 @@ mod stage {
                 ),
             );
         }
+    }
+
+    /// The #749 group image: the rogue linked for the group of 8 places at place 8 (build.sh `papp rogue 8 3 group8`).
+    static GROUP8: &[u8] = include_bytes!(env!("LICHEN_PAPP_G8"));
+    /// The group's place len: 8 places, a 512 KiB block each for text and data.
+    const GROUP8_LEN: usize = 0x8_0000;
+
+    /// `life.group` (#749): the group-8 rogue spins at place 8 next to the eight workers, holding two 512 KiB blocks;
+    /// a single-place image at place 9 (the hostile suite's attacker) is refused while it lives (`Busy(8)`, nothing
+    /// allocated); after its kill and reap the memory counters are the workers' alone. Place 9 runs again in the hostile
+    /// suite after this stage.
+    fn group_row(t: &mut Tally, d: &mut Driver, m1: Mem) {
+        begin("life.group");
+        d.freed &= !(1 << ROGUE);
+        let started = d.start_img(ROGUE, "group8", GROUP8, [rogue::SPIN, 0, 0, 0]);
+        d.wait(5, |_| false);
+        let alive = started && d.residents_alive();
+        let held = reaper::mem();
+        let want = Mem { bytes: m1.bytes + quota(GROUP8_LEN), blocks: m1.blocks + 2 };
+        let nine = reaper::start(d.l, 9, "single9", crate::bringup_hostile::ATTACKER, [0; 4]);
+        let refused = nine == Err(reaper::StartError::Life(LifeError::Busy(ROGUE)));
+        let after_refusal = reaper::mem();
+        let killed = started && d.kill(ROGUE);
+        let end = if killed { d.end_and_reap(ROGUE) } else { None };
+        let m = reaper::mem();
+        record(
+            t,
+            "life.group",
+            Some(alive && held == want && refused && after_refusal == held && end == Some(End::Killed) && m == m1),
+            format_args!(
+                "group of 8 at place 8: started {started}, workers alive {alive}, mem {} KB in {} blocks (want {} KB in \
+                 {}); place 9 while it lives: {nine:?}; end {end:?}, reaped; mem {} KB in {} blocks",
+                held.bytes / 1024,
+                held.blocks,
+                want.bytes / 1024,
+                want.blocks,
+                m.bytes / 1024,
+                m.blocks
+            ),
+        );
     }
 
     /// Kill every worker, wait for their reaps, end the stage: the memory counters are back at the boot value and the book

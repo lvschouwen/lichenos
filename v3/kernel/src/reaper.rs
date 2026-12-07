@@ -12,6 +12,8 @@
 //!   `ended` books it, and `poll` retries `psram::release_owner` until hart 1 has published the drop with a verified
 //!   PMP reload (#664). Only then is the place free again, so an owner id never carries two lives (review-664 F4).
 //! - **Identity:** place = core 1 process index = palloc owner: one live instance per image (no relocation).
+//! - **Groups (#749):** the image header's place len picks the group (`life::link_group`); the book holds the group's
+//!   other places for the process's whole life, its quota is its two blocks (`life::quota`).
 #![cfg_attr(feature = "check-a", allow(dead_code))]
 use crate::global::Global;
 use crate::loader::{self, Prepared};
@@ -19,9 +21,9 @@ use crate::platform;
 use crate::psram;
 use crate::sched::{Kernel, MAX_PROCS};
 use crate::smp::{self, Link, Msg};
-use lichen_kcore::image::{psram_place, validate, LoadError, PlaceError};
+use lichen_kcore::image::{header_place_len, psram_place, validate, LoadError, PlaceError, Slot};
 use lichen_kcore::life::{self, Book, Counters, LifeError, Phase, Reap, Snap, CTL_OK};
-use lichen_kcore::palloc::{Error, Kind};
+use lichen_kcore::palloc::{Error, Kind, LINK_REGION};
 use lichen_kcore::sched::End;
 
 /// How long core 0 waits for room in the control queue; core 1 takes a request at every trap (1 ms tick).
@@ -60,12 +62,19 @@ fn book() -> &'static mut Book<MAX_PROCS> {
     unsafe { BOOK.get() }
 }
 
-/// Place, load and view `img` for place `i` (see the module doc). On an error nothing of it is left.
-pub fn prepare(i: usize, name: &'static str, img: &[u8]) -> Result<Prepared, StartError> {
-    let slot = life::link_slot(i).ok_or(StartError::Life(LifeError::BadPlace))?;
+/// The group `img` asks for at place `i` (its header's place len, #749): the group's slot and its size (log2 of its
+/// places). The header is only read here; `prepare` validates all of it against this slot.
+fn group(i: usize, img: &[u8]) -> Result<(Slot, u32), StartError> {
+    let len = header_place_len(img, LINK_REGION).ok_or(StartError::Image(LoadError::TooSmall))?;
+    let k = life::group_log2(len).ok_or(StartError::Life(LifeError::GroupSize))?;
+    Ok((life::link_group(i, k)?, k))
+}
+
+/// Place, load and view `img` for place `i`, group `slot` (see the module doc). On an error nothing of it is left.
+fn prepare(i: usize, slot: Slot, name: &'static str, img: &[u8]) -> Result<Prepared, StartError> {
     let (entry, heap) = validate(img, &slot).map_err(StartError::Image)?;
     let place = psram_place(&slot, psram::EXEC_ARENA, psram::DATA_ARENA, &[]).map_err(StartError::Place)?;
-    psram::set_quota(i, life::QUOTA)?;
+    psram::set_quota(i, life::quota(slot.len))?;
     let viewed = (|| {
         let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.len)?;
         let (hd, _) = psram::alloc_at(i, Kind::Data, place.data, place.len)?;
@@ -102,8 +111,9 @@ pub fn start_boot(
     img: &[u8],
     args: [usize; 4],
 ) -> Result<(), StartError> {
-    book().begin_start(i)?;
-    let p = prepare(i, name, img).inspect_err(|_| {
+    let (slot, places_log2) = group(i, img)?;
+    book().begin_group(i, places_log2)?;
+    let p = prepare(i, slot, name, img).inspect_err(|_| {
         let _ = book().start_failed(i);
     })?;
     if loader::install(k, i, p, args).is_err() {
@@ -120,8 +130,9 @@ pub fn start_boot(
 /// Start `img` as process `i` on the running core 1: prepared here, installed there at its next trap (OP_START). The
 /// outcome comes back as a control reply (`on_reply`).
 pub fn start(l: &mut Link, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> Result<(), StartError> {
-    book().begin_start(i)?;
-    let p = prepare(i, name, img).inspect_err(|_| {
+    let (slot, places_log2) = group(i, img)?;
+    book().begin_group(i, places_log2)?;
+    let p = prepare(i, slot, name, img).inspect_err(|_| {
         let _ = book().start_failed(i);
     })?;
     // From here the view must reach core 1: it was built for hart 1, and only hart 1 can drop it.

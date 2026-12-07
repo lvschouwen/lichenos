@@ -75,9 +75,13 @@ def elf_with_symbols(syms: dict) -> bytes:
     return bytes(d)
 
 
-def app_image(base=0x48300000, body=64, version=1):
-    """A synthetic app image linked at `base`: LAPP, version, entry, heap start, image end, then filler."""
-    return struct.pack("<5I", 0x5050414C, version, base + 20, base + 0x9000, base + 20 + body) + bytes([0xA5]) * body
+def app_image(base=0x48300000, body=64, version=1, place=0x10000):
+    """A synthetic app image linked at `base`: LAPP, version, entry, heap start, image end, place len (#749; None: the
+    five-word header of an older ABI), then filler."""
+    if place is None:
+        return struct.pack("<5I", 0x5050414C, version, base + 20, base + 0x9000, base + 20 + body) + bytes([0xA5]) * body
+    head = struct.pack("<6I", 0x5050414C, version, base + 24, base + 0x9000, base + 24 + body, place)
+    return head + bytes([0xA5]) * body
 
 
 class CoreAppsTests(unittest.TestCase):
@@ -88,7 +92,12 @@ class CoreAppsTests(unittest.TestCase):
         errs = ci.check_core_apps_bytes(bytes(37) + app_image() + bytes(40))
         self.assertEqual(len(errs), 1)
         self.assertIn("offset 0x25", errs[0])
-        self.assertIn("84 bytes", errs[0])
+        self.assertIn("88 bytes", errs[0])
+
+    def test_both_header_layouts_are_found_with_their_length(self):
+        for img in [app_image(), app_image(place=None), app_image(place=0x80000, body=1000)]:
+            found = ci.embedded_apps(bytes(5) + img + bytes(64))
+            self.assertEqual([(off, n) for off, n, _ in found], [(5, len(img))], img[:24].hex())
 
     def test_every_embedded_app_is_named(self):
         d = app_image() + bytes(8) + app_image(base=0x48320000) + app_image(base=0x4FF60000)

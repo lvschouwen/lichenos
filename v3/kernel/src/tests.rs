@@ -213,12 +213,13 @@ fn record(k: &mut Kernel, case: &Case, ok: bool, detail: core::fmt::Arguments) {
 }
 
 fn bad_image(kind: LoadError2, s: &crate::sched::Slot, buf: &mut [u8; 64]) -> usize {
-    let words: [usize; 5] = [
+    let words: [usize; 6] = [
         if kind == LoadError2::Magic { 0x4B4F_4F42 } else { lichen_abi::IMAGE_MAGIC as usize },
         if kind == LoadError2::Abi { 99 } else { lichen_abi::ABI_VERSION as usize },
-        if kind == LoadError2::Entry { s.text + 0x10_0000 } else { s.text + 20 },
+        if kind == LoadError2::Entry { s.text + 0x10_0000 } else { s.text + 24 },
         if kind == LoadError2::Heap { s.data + s.len } else { s.data },
         s.text + buf.len(),
+        s.len,
     ];
     for (i, w) in words.iter().enumerate() {
         buf[4 * i..4 * i + 4].copy_from_slice(&(*w as u32).to_le_bytes());
@@ -226,10 +227,10 @@ fn bad_image(kind: LoadError2, s: &crate::sched::Slot, buf: &mut [u8; 64]) -> us
     buf.len()
 }
 
-const RELOAD_LEN: usize = 32;
+const RELOAD_LEN: usize = 36;
 
-/// A 32-byte image for A's slot that is not the attacker: header, then `li a0, 0x613; li a7, EXIT; ecall`. Its entry
-/// is the attacker's entry address (text + 20) with different bytes, so the run shows the ICache dropped the
+/// A 36-byte image for A's slot that is not the attacker: header, then `li a0, 0x613; li a7, EXIT; ecall`. Its entry
+/// is the attacker's entry address (text + 24, past the six-word header of #749) with different bytes, so the run shows the ICache dropped the
 /// attacker's code: stale lines would run the attacker's _start instead, which exits with another code.
 fn reload_image<'a>(s: &crate::sched::Slot, buf: &'a mut [u8; RELOAD_LEN]) -> &'a [u8] {
     const LI_A0: u32 = ((RELOAD_EXIT as u32) << 20) | (10 << 7) | 0x13; // addi a0, zero, 0x613
@@ -238,9 +239,10 @@ fn reload_image<'a>(s: &crate::sched::Slot, buf: &'a mut [u8; RELOAD_LEN]) -> &'
     let words = [
         lichen_abi::IMAGE_MAGIC,
         lichen_abi::ABI_VERSION,
-        (s.text + 20) as u32,
+        (s.text + 24) as u32,
         s.data as u32,
         (s.text + RELOAD_LEN) as u32,
+        s.len as u32,
         LI_A0,
         LI_A7,
         ECALL,

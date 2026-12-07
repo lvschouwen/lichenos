@@ -28,7 +28,7 @@ use lichen_kcore::palloc::{CACHED_BASE, KERNEL_SPARE, LINK_REGION, UNCACHED_BASE
 use lichen_kcore::sched::{end_decode, End};
 
 /// apps/attacker linked for PSRAM place 9 (build.sh `papp attacker 9`); check images only (kernel/build.rs).
-static ATTACKER: &[u8] = include_bytes!(env!("LICHEN_PAPP_9"));
+pub(crate) static ATTACKER: &[u8] = include_bytes!(env!("LICHEN_PAPP_9"));
 const VICTIM: usize = 0;
 const HOSTILE: usize = 9;
 const _: () = assert!(HOSTILE < MAX_PROCS && HOSTILE < life::PLACES && HOSTILE >= reaper::PLACED);
