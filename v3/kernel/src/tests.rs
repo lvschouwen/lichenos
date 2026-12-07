@@ -68,7 +68,6 @@ enum Target {
     #[cfg_attr(feature = "esp32p4", allow(dead_code))]
     Peer,
     /// The first block of this hart's shared-memory pool (#626): where A's window lands.
-    #[cfg(not(feature = "esp32p4"))]
     ShmWindow,
 }
 struct Case {
@@ -116,7 +115,6 @@ static CASES: &[Case] = &[
     #[cfg(feature = "qemu-virt")]
     c(33, "IPC peer closed notice", Target::Peer, Expect::Exit0),
     // #626: a shared-memory window works, is refused what it must be, and faults the holder once revoked.
-    #[cfg(not(feature = "esp32p4"))]
     c(
         35,
         "shared memory: map, refusals, revoke faults the holder",
@@ -303,7 +301,6 @@ fn start_next(k: &mut Kernel) {
             Target::OwnData => heap,
             Target::OwnText => entry,
             Target::Peer => 0,
-            #[cfg(not(feature = "esp32p4"))]
             Target::ShmWindow => crate::shm::pool_base(),
         };
         k.harness.target = a1;
@@ -409,11 +406,13 @@ pub fn poll(k: &mut Kernel) {
     };
     let canary_ok = kcanary() == crate::KCANARY_VALUE;
     let peer_ok = !core::mem::take(&mut k.harness.peer_failed);
+    // #626: once A ended, its object is gone and the pool is whole again (the references balance)
+    let shm_ok = !matches!(case.target, Target::ShmWindow) || crate::shm::settled(k);
     record(
         k,
         case,
-        as_expected && canary_ok && peer_ok,
-        format_args!("{end:x?}, B ran on, kernel canary {canary_ok}, peer {peer_ok}"),
+        as_expected && canary_ok && peer_ok && shm_ok,
+        format_args!("{end:x?}, B ran on, kernel canary {canary_ok}, peer {peer_ok}, shm settled {shm_ok}"),
     );
     start_next(k);
     if k.harness.running.is_none() {

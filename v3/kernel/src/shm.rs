@@ -20,23 +20,31 @@ use lichen_kcore::handles::Obj;
 use lichen_kcore::shm::{Backing, Pool, PAGE};
 
 const HARTS: usize = 2;
-const POOL_PAGES: u32 = 4;
+/// 16 KB per hart; the P4 check images carry 8 KB (their kernel bss has about 39 KB of room, and the one case that
+/// uses a pool needs a single page).
+const POOL_PAGES: u32 = if cfg!(all(feature = "esp32p4", feature = "check")) { 2 } else { 4 };
 const POOL_BYTES: usize = POOL_PAGES as usize * PAGE as usize;
 
-/// Where the pool's memory is. qemu-virt: kernel bss. ESP32-P4 prod: the L2MEM app-slot region, which prod links nothing
-/// into (#662b: 0x4FF60000..0x4FF80000 stay free), one pool per hart; the kernel's bss has 1.8 KB of room left, so a pool
-/// cannot live there. The P4 check images use that region for their slots: no pool, SHM_CREATE answers ENOMEM there.
-#[cfg(not(feature = "esp32p4"))]
+/// Where the pool's memory is. qemu-virt and the P4 check images: kernel bss (the check images' slot region holds their
+/// apps, and #626's hardware row runs in check-b). ESP32-P4 prod: the L2MEM app-slot region, which prod links nothing
+/// into (#662b: 0x4FF60000..0x4FF80000 stay free), one pool per hart; prod's bss has 1.8 KB of room left, so a pool
+/// cannot live there.
+#[cfg(any(not(feature = "esp32p4"), feature = "check"))]
 mod mem {
     use super::{Global, HARTS, POOL_BYTES};
+    #[cfg(not(feature = "esp32p4"))]
     #[repr(C, align(16384))]
     pub struct Mem([u8; POOL_BYTES]);
+    #[cfg(feature = "esp32p4")]
+    #[repr(C, align(8192))]
+    pub struct Mem([u8; POOL_BYTES]);
+    const _: () = assert!(core::mem::align_of::<Mem>() == POOL_BYTES || POOL_BYTES == 16384);
     static MEM: [Global<Mem>; HARTS] = [const { Global::new(Mem([0; POOL_BYTES])) }; HARTS];
     pub fn base(hart: usize) -> usize {
         MEM[hart].as_ptr() as usize
     }
 }
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod mem {
     use super::{HARTS, POOL_BYTES};
     use lichen_kcore::slots::{NOLOAD_LIMIT, SLOT_DATA, SLOT_TEXT};
@@ -47,11 +55,7 @@ mod mem {
     const _: () = assert!(POOL_BASE + HARTS * POOL_BYTES <= SLOT_DATA, "below the U data page, inside the free region");
     const _: () = assert!(SLOT_DATA + POOL_BYTES <= NOLOAD_LIMIT);
     pub fn base(hart: usize) -> usize {
-        if cfg!(feature = "check") {
-            0
-        } else {
-            POOL_BASE + hart * POOL_BYTES
-        }
+        POOL_BASE + hart * POOL_BYTES
     }
 }
 const _: () = assert!(POOL_BYTES.is_power_of_two());
@@ -84,9 +88,6 @@ impl Pooled<'_> {
 impl Backing for Pooled<'_> {
     fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
         // SAFETY: this hart's pool, used only by this hart's trap handler (MIE clear); no other reference exists.
-        if self.base() == 0 {
-            return None; // no memory for a pool in this image
-        }
         let off = unsafe { POOLS[self.hart].get() }.alloc(len)? as usize;
         let addr = self.base() + off;
         // SAFETY: [addr, addr + len) is inside this hart's pool, which no process maps (it was free).
@@ -188,7 +189,16 @@ pub fn mapped(k: &Kernel, p: usize) -> u32 {
 
 /// Where the first block of this hart's pool is: the address a fresh process's first SHM_MAP gets (the harness's
 /// target for the revoke case).
-#[cfg(not(feature = "esp32p4"))]
+#[cfg(feature = "check")]
 pub fn pool_base() -> usize {
     mem::base(hart())
+}
+
+/// The row's second half (#626): after the process ended every object is gone and the pool is whole again.
+#[cfg(feature = "check")]
+pub fn settled(k: &mut Kernel) -> bool {
+    sync(k);
+    // SAFETY: this hart's pool, trap context with MIE clear, no other reference.
+    let free = unsafe { POOLS[hart()].get() }.free_bytes() as usize;
+    k.objects.shm.live() == 0 && free == POOL_BYTES
 }
