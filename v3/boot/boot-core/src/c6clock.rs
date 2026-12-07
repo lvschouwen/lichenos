@@ -161,6 +161,13 @@ pub const fn syscon_power_st(reg: u32) -> u32 {
     (reg & !(0xF << 28)) | ((1 << ICG_MODEM_CODE_ACTIVE) << 28)
 }
 
+/// regi2c block id of the digital regulator (soc/esp32c6/include/soc/regi2c_dig_reg.h I2C_DIG_REG).
+pub const REGI2C_DIG_REG: u8 = 0x6D;
+
+/// IDF rtc_clk_init: `REGI2C_WRITE_MASK(I2C_DIG_REG, I2C_DIG_REG_ENIF_RTC_DREG, 1)` (reg 5 bit 7) and
+/// `..._ENIF_DIG_DREG, 1` (reg 7 bit 7), before the regulator bias (esp-hal 1.2.3 does the same).
+pub const DIG_REG_ENIF: [RegI2cWrite; 2] = [w(5, 7, 7, 1), w(7, 7, 7, 1)];
+
 /// Does a regi2c register read back with `w`'s field as written? (The stage checks every BBPLL write: a write the
 /// analog master never performed fails here, named, instead of as a calibration timeout.)
 pub const fn regi2c_field_ok(w: RegI2cWrite, read: u8) -> bool {
@@ -282,6 +289,14 @@ mod tests {
         assert_eq!(l >> 28, 0b0100, "LP_APB map: code 2 only");
         assert_eq!(l & 0x00FF_FFFF, 0x00AB_CDEF);
         assert_eq!(syscon_power_st(0xFFFF_FFFF), 0x4FFF_FFFF);
+    }
+
+    #[test]
+    fn the_dig_reg_enable_bits_are_bit_7_of_regs_5_and_7() {
+        assert_eq!(regi2c_merge(0x00, DIG_REG_ENIF[0]), 0x80);
+        assert_eq!(regi2c_merge(0x1F, DIG_REG_ENIF[1]), 0x9F, "EXT_DIG_DREG_SLEEP [4:0] kept");
+        assert_eq!((DIG_REG_ENIF[0].reg, DIG_REG_ENIF[1].reg), (5, 7));
+        assert_eq!(regi2c_ctrl(REGI2C_DIG_REG, 5, None), 0x056D);
     }
 
     #[test]

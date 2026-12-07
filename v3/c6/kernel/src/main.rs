@@ -175,13 +175,15 @@ fn sched_start(con: &mut Uart) -> ! {
     con.dec(tick::LINE);
     con.puts(" mie ");
     con.hex32(t.mie);
+    con.puts("->");
+    con.hex32(t.mie_after);
     con.puts(" plic_en ");
     con.hex32(t.plic_enable);
     con.puts(" thresh ");
     con.dec(t.plic_thresh);
     con.puts(if t.raw_seen { " raw" } else { " no-raw" });
     con.line(if t.pending_seen { " pending ok" } else { " NOT pending" });
-    if !ok || !t.pending_seen {
+    if !ok || !t.pending_seen || t.mie_after & (1 << tick::LINE) == 0 {
         tick::stop();
         con.line("c6 sched: FAIL, staying single-threaded (no preemption, no MWDT0)");
         poll_loop(con)

@@ -3,6 +3,9 @@
 //! esprv_int_set_threshold(1) leaves it); MWDT0 (TIMG0) resets the system when the idle thread starves.
 //! Registers: IDF v6.1 soc/esp32c6/register/soc/{systimer,interrupt_matrix,plic,timer_group,pcr}_reg.h; sequences
 //! from esp_hal_systimer/esp32c6 systimer_ll.h + systimer_hal.c and esp_hal_wdt/esp32c6 mwdt_ll.h.
+//! On the C6's PLIC a CPU line reaches the core only when both the PLIC enable and its `mie` bit are set (esp-hal 1.2.3
+//! `_setup_interrupts` writes `mie = !0` on PLIC chips; bench 2026-12-07: with `mie` 0 the line went pending, the tick
+//! never trapped and the threads never ran).
 use lichen_c6_sched::wdt::{mwdt0_hold, MWDT0_PRESCALER, MWDT0_TIMEOUT_MS};
 
 #[inline(always)]
@@ -44,6 +47,8 @@ const PLIC_THRESH: usize = PLIC_MX + 0x90;
 /// What the tick setup found, for the kernel's line (and a bench with no tick to look at).
 pub struct TickReport {
     pub mie: u32,
+    /// `mie` after the line's bit was set: the bit must read back, or the core never takes the tick.
+    pub mie_after: u32,
     pub plic_enable: u32,
     pub plic_thresh: u32,
     /// The line went pending within 5 ms with interrupts still off: the route works.
@@ -70,6 +75,10 @@ pub fn init() -> TickReport {
         wr(PLIC_PRI0 + 4 * LINE as usize, 2);
         wr(PLIC_THRESH, 1);
         wr(PLIC_ENABLE, rd(PLIC_ENABLE) | 1 << LINE);
+        // the core's own enable for the line; mstatus.MIE stays off until the first thread's mret
+        core::arch::asm!("csrs mie, {0}", in(reg) 1u32 << LINE, options(nomem, nostack));
+        let mie_after: u32;
+        core::arch::asm!("csrr {0}, mie", out(reg) mie_after, options(nomem, nostack));
         let t0 = crate::hw::systimer();
         let (mut pending, mut raw) = (false, false);
         let mut spins = 0u32;
@@ -78,7 +87,7 @@ pub fn init() -> TickReport {
             pending = rd(PLIC_EMIP_STATUS) & (1 << LINE) != 0;
             spins += 1;
         }
-        TickReport { mie, plic_enable: found.0, plic_thresh: found.1, pending_seen: pending, raw_seen: raw }
+        TickReport { mie, mie_after, plic_enable: found.0, plic_thresh: found.1, pending_seen: pending, raw_seen: raw }
     }
 }
 
@@ -87,6 +96,7 @@ pub fn stop() {
     // SAFETY: the registers `init` set.
     unsafe {
         wr(PLIC_ENABLE, rd(PLIC_ENABLE) & !(1 << LINE));
+        core::arch::asm!("csrc mie, {0}", in(reg) 1u32 << LINE, options(nomem, nostack));
         wr(ST_INT_ENA, rd(ST_INT_ENA) & !1);
         wr(ST_CONF, rd(ST_CONF) & !TARGET0_WORK_EN);
     }
@@ -94,8 +104,11 @@ pub fn stop() {
 
 /// Mask a CPU line at the PLIC (a stray interrupt nobody handles).
 pub fn mask(line: u32) {
-    // SAFETY: the PLIC enable register, one bit cleared.
-    unsafe { wr(PLIC_ENABLE, rd(PLIC_ENABLE) & !(1 << (line & 31))) }
+    // SAFETY: the PLIC enable register and the mie CSR, one bit cleared in each.
+    unsafe {
+        wr(PLIC_ENABLE, rd(PLIC_ENABLE) & !(1 << (line & 31)));
+        core::arch::asm!("csrc mie, {0}", in(reg) 1u32 << (line & 31), options(nomem, nostack));
+    }
 }
 
 /// Clear the level interrupt (it re-fires otherwise).
