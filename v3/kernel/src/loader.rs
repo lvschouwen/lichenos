@@ -73,6 +73,8 @@ fn start(k: &mut Kernel, i: usize, grant: Grant) {
     // Nothing of the place's last process survives into this one, whatever path ended it (rev-624d L2).
     crate::objects::release(k, i);
     k.handles.set_limit(i, grant.limits.handles as usize);
+    // its CPU share (#626): over it, it runs behind the processes still within theirs
+    k.procs[i].share = lichen_kcore::account::Share::new(grant.limits.cpu_permille);
 }
 
 /// A PSRAM process core 0 prepared (`reaper::prepare`): its place, entry, heap start, image length and its view, built

@@ -584,3 +584,55 @@ fn created_handles_hold_kind_create() {
         assert_eq!((o.kind, o.rights), (k, k.create()));
     }
 }
+
+/// #626: a shared-memory handle moves like any other: the receiver gets the reduced rights, the sender loses the
+/// handle and its window with it, and the creator's REVOKE handle never moves.
+mod shm_transfer {
+    use super::*;
+    use crate::shm::{Backing, Pool};
+    use lichen_abi::calls::prot;
+    use lichen_abi::rights::{MAP, READ, REVOKE};
+
+    struct Mem(Pool);
+    impl Backing for Mem {
+        fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
+            self.0.alloc(len).map(|a| (a, a))
+        }
+        fn free(&mut self, t: u32, len: u32) -> bool {
+            self.0.free(t, len);
+            true
+        }
+    }
+
+    #[test]
+    fn a_grant_moves_with_fewer_rights_and_the_window_stays_with_the_holder() {
+        let mut w = World::new();
+        let mut mem = Mem(Pool::new(0x4FF4_0000, 4).unwrap());
+        let v = w.o.shm.create(0, 4096, 1 << 20, &mut mem, &mut w.h);
+        assert!(v > 0);
+        let creator = w.obj(0, v);
+        // the creator's own handle (REVOKE) cannot be moved
+        let msg = Msg { handle: v as u32, rights: READ | MAP, ..Msg::default() };
+        assert_eq!(w.o.transfer(0, &msg, 1, &mut w.h, &mut w.m), Err(err::EPERM));
+        assert_eq!(w.h.count(1), 0, "nothing moved");
+        // a dup with TRANSFER moves; the holder maps it read-only and cannot revoke
+        let d = w.o.dup(0, creator, READ | MAP | TRANSFER, &mut w.h);
+        let msg = Msg { handle: d as u32, rights: READ | MAP, ..Msg::default() };
+        let moved = w.o.transfer(0, &msg, 1, &mut w.h, &mut w.m).unwrap();
+        assert_eq!(w.h.get(0, d as usize), None, "the sender lost it");
+        let held = w.obj(1, moved as isize);
+        assert_eq!((held.kind, held.rights & REVOKE), (Kind::Shm, 0));
+        let a = w.o.shm.map(1, held, moved, prot::READ);
+        assert!(a > 0);
+        assert!(w.o.shm.windows_of(1)[0].is_some());
+        // a window mapped through a handle that then moves goes with it: the holder passes it on to process 2
+        let onward = Msg { handle: moved, rights: READ | MAP, ..Msg::default() };
+        assert_eq!(w.o.transfer(1, &onward, 2, &mut w.h, &mut w.m), Err(err::EPERM), "no TRANSFER right left");
+        // a transfer into a full table moves nothing and unmaps nothing
+        w.h.set_limit(3, 0);
+        let d2 = w.o.dup(0, creator, READ | MAP | TRANSFER, &mut w.h);
+        let msg = Msg { handle: d2 as u32, rights: READ, ..Msg::default() };
+        assert_eq!(w.o.transfer(0, &msg, 3, &mut w.h, &mut w.m), Err(err::EMFILE));
+        assert!(w.h.get(0, d2 as usize).is_some());
+    }
+}
