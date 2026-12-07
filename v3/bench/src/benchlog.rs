@@ -35,9 +35,17 @@ pub fn file_name(p: &std::path::Path) -> String {
 /// Home-directory roots whose paths name the bench host's user; a saved log keeps only the file's base name.
 const HOST_ROOTS: [&str; 3] = ["/home/", "/Users/", "/root/"];
 
-/// The characters a path ends at, and (with the start of the log) the ones a home root may follow: a root inside a
-/// longer path (`/mnt/home/x`, `dir=/srv/root/x`) is not the host's home.
-const PATH_END: &str = "'\"`(),;=";
+/// The characters a path ends at.
+const PATH_END: &str = "'\"`()[]{}<>|,;=";
+
+/// Whether a home root at byte `i` starts a path: not preceded by a path character, so a root inside a longer path
+/// (`/mnt/home/x`, `dir=/srv/root/x`) is not the host's home, while any other neighbour (`:`, `[`, `@`, ...) is a
+/// boundary. A URL's `file://` counts as a boundary too, so `file:///home/u/x` loses its user.
+fn root_at_boundary(log: &str, i: usize) -> bool {
+    let before = &log[..i];
+    let path_char = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+    before.ends_with("://") || before.chars().next_back().is_none_or(|c| !path_char(c))
+}
 
 /// A cargo registry's source dir: the path after it (crate, version, file) names no host and helps a panic report.
 const REGISTRY: &str = "/.cargo/registry/src/";
@@ -50,8 +58,7 @@ pub fn strip_host_paths(log: &str) -> String {
     let mut i = 0;
     while i < log.len() {
         let rest = &log[i..];
-        let anchored = log[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || PATH_END.contains(c));
-        match HOST_ROOTS.iter().find(|r| anchored && rest.starts_with(*r)) {
+        match HOST_ROOTS.iter().find(|r| rest.starts_with(*r) && root_at_boundary(log, i)) {
             Some(root) => {
                 let end = rest.find(|c: char| c.is_whitespace() || PATH_END.contains(c)).unwrap_or(rest.len());
                 out.push_str(&home_path_remainder(&rest[root.len()..end]));
@@ -112,6 +119,15 @@ mod tests {
         assert_eq!(strip_host_paths("dir=/srv/root/x"), "dir=/srv/root/x");
         assert_eq!(strip_host_paths("dir=/root/x"), "dir=x");
         assert_eq!(strip_host_paths("a/home/b ü"), "a/home/b ü");
+        assert_eq!(strip_host_paths("x.home/b _/root/c"), "x.home/b _/root/c");
+    }
+
+    #[test]
+    fn any_other_neighbour_is_a_boundary() {
+        assert_eq!(strip_host_paths("PATH=a:/home/u/b"), "PATH=a:b");
+        assert_eq!(strip_host_paths("file:///home/u/x"), "file://x");
+        assert_eq!(strip_host_paths("[/home/u/x]"), "[x]");
+        assert_eq!(strip_host_paths("{/Users/u/x} <@/root/u/y>|z"), "{x} <@y>|z");
     }
 
     #[test]
