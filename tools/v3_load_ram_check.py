@@ -7,14 +7,14 @@ Accepts an ELF32 (program headers) or an esptool image (what `elf2image` writes)
 1 with one reason per line on stderr otherwise.
 
   L2MEM      0x4FF00000-0x4FFC0000   every segment, bss included
-  loaded     0x4FF10000-0x4FF3AFC0   every byte the image writes (image start up to the ROM stack)
+  loaded     0x4FF00000-0x4FF3AFC0   every byte the image writes (up to the ROM stack; kernels start at 0x4FF01000, #740)
   flash      0x40000000-0x4BFFFFFF and 0x80000000 up  named in the message; both are outside L2MEM anyway
 """
 import struct
 import sys
 
 L2_LO, L2_HI = 0x4FF00000, 0x4FFC0000
-LOAD_LO, LOAD_HI = 0x4FF10000, 0x4FF3AFC0
+LOAD_LO, LOAD_HI = 0x4FF00000, 0x4FF3AFC0  # = v3/bench LR_LOAD_LO/HI (#740)
 MAX_SEGMENTS = 16
 
 
