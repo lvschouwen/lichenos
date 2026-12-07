@@ -214,6 +214,48 @@ mod tests {
         assert!(a.alloc_scrubbed(2, Kind::Data, SCRUB_CHUNK, Purpose::AppHeap, Life::Process, &mut z).is_ok());
     }
 
+    /// The bench order of check-b around `life.fault_perf` (#750 L3 regression hunt): a 16 MB heap freed into the
+    /// queue, then 31 rogue lives at place 8 (text and data at the link place, reaped behind the fence) with a scrub
+    /// pass after every step, as `reaper::poll` runs one per serve pass. No scrub pass ever zeroes a page of a live
+    /// block, every rogue block is handed out clean, and the queue drains.
+    #[test]
+    fn scrub_passes_between_rogue_lives_never_touch_a_live_block() {
+        struct Watch {
+            live: Vec<(usize, usize)>,
+            hits: usize,
+        }
+        impl Scrub for Watch {
+            fn zero(&mut self, off: usize, len: usize, _: Kind) -> bool {
+                self.hits += self.live.iter().filter(|&&(o, l)| off < o + l && o < off + len).count();
+                true
+            }
+        }
+        let mut a = palloc();
+        let mut w = Watch { live: Vec::new(), hits: 0 };
+        a.set_quota(1, 16 * MB).unwrap();
+        let (_, big) = a.alloc_with(1, Kind::Data, 16 * MB, Purpose::AppHeap, Life::Process, &mut w).unwrap();
+        assert_eq!(a.release_owner(1, &Dropped, &mut w), Ok(true));
+        assert_eq!(a.scrub_pending(), big.len);
+        let s = crate::life::link_slot(8).unwrap();
+        a.set_quota(8, 2 * s.len).unwrap();
+        for _ in 0..31 {
+            let (_, t) = a.alloc_at(8, Kind::Exec, s.text - super::super::CACHED_BASE, s.len, &mut w).unwrap();
+            let (_, d) = a.alloc_at(8, Kind::Data, s.data - super::super::CACHED_BASE, s.len, &mut w).unwrap();
+            w.live = std::vec![(t.off, t.len), (d.off, d.len)];
+            a.scrub_some(SCRUB_CHUNK, &mut w);
+            a.revoke(8);
+            w.live.clear();
+            assert_eq!(a.release_owner(8, &Dropped, &mut w), Ok(true));
+            a.scrub_some(SCRUB_CHUNK, &mut w);
+        }
+        assert_eq!(w.hits, 0, "a scrub pass zeroed a live block");
+        // 62 passes of 256 KB: 512 KB of the 16 MB are left, two more passes
+        assert_eq!(a.scrub_pending(), 2 * SCRUB_CHUNK);
+        a.scrub_some(SCRUB_CHUNK, &mut w);
+        a.scrub_some(SCRUB_CHUNK, &mut w);
+        assert_eq!((a.scrub_pending(), w.hits), (0, 0));
+    }
+
     /// A small block is zeroed at once, as before; with the queue full a large one is too.
     #[test]
     fn small_blocks_and_a_full_queue_zero_at_once() {

@@ -92,6 +92,8 @@ mod stage {
         stray: u32,
         /// The longest single attempt of the last `start_with` on core 0 (prepare and post, not core 1's install), µs.
         start_us: u64,
+        /// The step the last `end_and_reap` gave up at ("" when it did not): the odd-run diagnostics read it.
+        miss: &'static str,
     }
 
     impl Driver<'_> {
@@ -160,11 +162,17 @@ mod stage {
         }
         /// Wait for process `i`'s end, then for its reap. Returns the end.
         fn end_and_reap(&mut self, i: usize) -> Option<End> {
+            self.miss = "";
             if !self.wait(STEP_MS, |d| d.ends[i].is_some()) {
+                self.miss = "no end";
                 return None;
             }
             let end = self.ends[i].take();
-            self.wait(STEP_MS, |d| d.freed & 1 << i != 0).then_some(end?)
+            if !self.wait(STEP_MS, |d| d.freed & 1 << i != 0) {
+                self.miss = "no reap";
+                return None;
+            }
+            end
         }
         fn kill(&mut self, i: usize) -> bool {
             reaper::kill(self.l, i) == Ok(true)
@@ -230,6 +238,7 @@ mod stage {
             done: None,
             stray: 0,
             start_us: 0,
+            miss: "",
         };
         d.wait(50, |_| false);
         begin("life.resident");
@@ -239,6 +248,13 @@ mod stage {
         heap_rows(t, &mut d, m1);
         #[cfg(feature = "perf")]
         fault_samples(t, &mut d, m1);
+        // The containment PERF line covers life.fault and life.fault_perf only, not the scrub A/B lives below. A plain
+        // read: core 1 only appends samples, so the first n stay as they are.
+        #[cfg(feature = "perf")]
+        // SAFETY: a word read of core 1's sample count while it runs; nothing is written through the reference.
+        let fault_n = unsafe { sched::perf_of(1) }.fault.n;
+        #[cfg(feature = "perf")]
+        fault_scrub_ab(t, &mut d, m1);
         begin("life.loop");
         let c0 = reaper::counters();
         let t0 = hw::clint::mtime();
@@ -267,7 +283,9 @@ mod stage {
         #[cfg(feature = "perf")]
         {
             // SAFETY: as `k` above, core 1 is done with its samples.
-            fault_line(unsafe { sched::perf_of(1) });
+            let p = unsafe { sched::perf_of(1) };
+            p.fault.n = p.fault.n.min(fault_n);
+            fault_line(p);
         }
     }
 
@@ -280,13 +298,7 @@ mod stage {
     #[cfg(feature = "perf")]
     fn fault_samples(t: &mut Tally, d: &mut Driver, m1: Mem) {
         begin("life.fault_perf");
-        let w0 = lichen_kcore::life::link_slot(0).map_or(0, |s| s.data) + CRASH_OFFSET;
-        let mut good = 0;
-        for _ in 1..FAULTS {
-            d.freed &= !(1 << ROGUE);
-            let end = d.start(ROGUE, "rogue", [rogue::CRASH, w0, 0, 0]).then(|| d.end_and_reap(ROGUE)).flatten();
-            good += matches!(end, Some(End::Fault { cause: 7, tval, .. }) if tval == w0) as usize;
-        }
+        let good = fault_runs(d, "life.fault_perf", FAULTS - 1);
         let m = reaper::mem();
         record(
             t,
@@ -297,6 +309,65 @@ mod stage {
                 FAULTS - 1,
                 m.bytes / 1024,
                 m.blocks
+            ),
+        );
+    }
+
+    /// `n` rogue CRASH lives; how many ended as `life.fault` did (a store fault at worker 0's data). Every other one is
+    /// printed with what the driver saw (#750 L3 regression hunt: the log had nothing on the odd one): whether core 1
+    /// installed it, its end, the step it stopped at, the scrub queue before and after, and the time it took.
+    #[cfg(feature = "perf")]
+    fn fault_runs(d: &mut Driver, id: &str, n: usize) -> usize {
+        let w0 = lichen_kcore::life::link_slot(0).map_or(0, |s| s.data) + CRASH_OFFSET;
+        let mut good = 0;
+        for run in 0..n {
+            d.freed &= !(1 << ROGUE);
+            d.miss = "";
+            let queued = crate::psram::scrub_pending() / 1024;
+            let t0 = hw::clint::mtime();
+            let started = d.start(ROGUE, "rogue", [rogue::CRASH, w0, 0, 0]);
+            let end = if started { d.end_and_reap(ROGUE) } else { None };
+            let us = crate::timebase::ticks_to_us(hw::clint::mtime() - t0);
+            if matches!(end, Some(End::Fault { cause: 7, tval, .. }) if tval == w0) {
+                good += 1;
+                continue;
+            }
+            crate::kprintln!(
+                "{id}: run {run} differs: started {started} (core 1 reply {:?}), end {end:?} (want cause 7 tval \
+                 {w0:#x}), stopped at {:?}, scrub queue {queued} KB before, {} KB after, {us} us",
+                d.started[ROGUE],
+                d.miss,
+                crate::psram::scrub_pending() / 1024
+            );
+        }
+        good
+    }
+
+    /// The rogue CRASH lives with and without a scrub in flight (#750 L3 regression hunt, diagnostics): (A) with the
+    /// queue drained first, (B) right after a 16 MB heap's reap filled it. Odd lives only in (B) point at the passes.
+    #[cfg(feature = "perf")]
+    fn fault_scrub_ab(t: &mut Tally, d: &mut Driver, m1: Mem) {
+        begin("life.fault_scrub");
+        let drained = d.wait(4000, |_| crate::psram::scrub_pending() == 0);
+        let a = fault_runs(d, "life.fault_scrub A", FAULTS - 1);
+        let b = Grant::builtin();
+        let big = Grant { limits: lichen_abi::manifest::Limits { heap_max: 16 << 20, ..b.limits }, ..b };
+        d.freed &= !(1 << ROGUE);
+        let filled = d.start_with(ROGUE, "rogue", [rogue::HEAP, 16 << 20, rogue::HEAP_EXIT, 0], big)
+            && d.end_and_reap(ROGUE) == Some(End::Exit(0));
+        let queued = crate::psram::scrub_pending() / 1024;
+        let bb = fault_runs(d, "life.fault_scrub B", FAULTS - 1);
+        let m = reaper::mem();
+        record(
+            t,
+            "life.fault_scrub",
+            Some(drained && filled && a == FAULTS - 1 && bb == FAULTS - 1 && m == m1),
+            format_args!(
+                "(A) queue drained {drained}: {a} of {n} as life.fault; (B) after a 16 MB reap (ok {filled}, {queued} KB \
+                 queued): {bb} of {n}; mem {} KB in {}",
+                m.bytes / 1024,
+                m.blocks,
+                n = FAULTS - 1
             ),
         );
     }
