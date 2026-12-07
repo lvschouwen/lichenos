@@ -1,13 +1,11 @@
 //! What Home needs from the system, as one seam: the app list, the status strip and the launch request. `SdkPlatform`
 //! is the real thing over the public SDK clients (fs, system, proc); host tests use a scripted one, or `MockOs`.
 use crate::apps::AppList;
-use lichen_sdk::abi::calls::TIMEOUT_POLL;
-use lichen_sdk::abi::msg::{self, MSG_MAX};
+use lichen_sdk::abi::msg::MSG_MAX;
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::{id, proc};
 use lichen_sdk::client::Client;
 use lichen_sdk::fs::Fs;
-use lichen_sdk::handle::Handle;
 use lichen_sdk::system::System;
 use lichen_sdk::{Error, Os};
 
@@ -61,6 +59,10 @@ pub enum Child {
     Exited,
     /// It ended with a non-zero code, a fault, a budget stop or a kill.
     Failed,
+    /// The manager cannot say (no STATE op yet, a transient error): keep the child, never block.
+    Unknown,
+    /// The manager's answer made no sense (a protocol error): as `Unknown`, but worth telling the user once.
+    Broken,
 }
 
 pub trait Platform {
@@ -69,7 +71,8 @@ pub trait Platform {
     fn status(&mut self) -> Status;
     /// Asks the process manager to start `name`; the new process's id.
     fn launch(&mut self, name: &str) -> Result<u32, LaunchError>;
-    /// Asks, without blocking, whether `pid` has ended. A pid the manager no longer knows has ended.
+    /// Asks the proc STATE op whether `pid` has ended (it answers at once, never a pending wait). A pid the manager
+    /// no longer knows has ended.
     fn poll(&mut self, pid: u32) -> Child;
     /// Ends process `pid`, one this platform started. `NotFound` when it is already gone.
     fn stop(&mut self, pid: u32) -> Result<(), LaunchError>;
@@ -92,11 +95,7 @@ pub struct SdkPlatform<O: Os> {
     fs: Option<Fs<O>>,
     system: Option<System<O>>,
     proc: Option<Client<O>>,
-    /// Transaction numbers of the polls: a high range, apart from the client's own count.
-    poll_txn: u32,
 }
-
-const POLL_TXN: u32 = 0x8000_0000;
 
 impl<O: Os> SdkPlatform<O> {
     pub fn connect(os: O) -> Self {
@@ -104,7 +103,6 @@ impl<O: Os> SdkPlatform<O> {
             fs: Fs::connect(os).ok(),
             system: System::connect(os).ok(),
             proc: Client::connect(os, id::PROC, None).ok(),
-            poll_txn: POLL_TXN,
         }
     }
 
@@ -116,10 +114,10 @@ impl<O: Os> SdkPlatform<O> {
         }
     }
 
-    fn proc_call(&mut self, req: &proc::Request<'_>) -> Result<proc::Reply, LaunchError> {
-        let c = self.proc.as_mut().ok_or(LaunchError::Denied)?;
+    fn proc_call(&mut self, req: &proc::Request<'_>) -> Result<proc::Reply, Error> {
+        let c = self.proc.as_mut().ok_or(Error::PERM)?;
         let mut buf = [0; MSG_MAX];
-        Ok(c.call_plain::<_, proc::Reply>(req, &mut buf)?)
+        c.call_plain::<_, proc::Reply>(req, &mut buf)
     }
 
     fn list_sd(fs: &mut Fs<O>, out: &mut AppList) {
@@ -161,26 +159,15 @@ impl<O: Os> Platform for SdkPlatform<O> {
     }
 
     fn poll(&mut self, pid: u32) -> Child {
-        let Some(c) = self.proc.as_ref() else { return Child::Exited };
-        let mut out = [0u8; MSG_MAX];
-        self.poll_txn = (self.poll_txn.wrapping_add(1) | POLL_TXN).max(POLL_TXN);
-        let txn = self.poll_txn;
-        let Ok(n) = msg::encode_at(&proc::Request::Wait { pid }, c.version(), txn, &mut out) else {
-            return Child::Running;
-        };
-        let mut buf = [0u8; MSG_MAX];
-        // WAIT with a zero timeout: the reply is there when the process has ended, ETIMEDOUT while it runs.
-        let Ok(r) = c.endpoint().call(&out[..n], &mut buf, TIMEOUT_POLL) else {
-            return Child::Running; // timed out (running) or a transient error: look again next time
-        };
-        if r.handle != 0 {
-            drop(Handle::adopt(c.endpoint().handle().os(), r.handle, 0));
-        }
-        match msg::decode::<proc::Reply>(&buf[..r.len.min(MSG_MAX)]) {
-            Ok((h, Ok(proc::Reply::Exited { code: 0 }))) if h.txn == txn => Child::Exited,
-            Ok((h, Ok(proc::Reply::Exited { .. } | proc::Reply::Killed { .. }))) if h.txn == txn => Child::Failed,
-            Ok((h, Err(code))) if h.txn == txn && code as isize == lichen_sdk::abi::err::ENOENT => Child::Exited,
-            _ => Child::Running,
+        match self.proc_call(&proc::Request::State { pid }) {
+            Ok(proc::Reply::State(proc::State::Running)) => Child::Running,
+            Ok(proc::Reply::State(proc::State::Exited { code: 0 })) => Child::Exited,
+            Ok(proc::Reply::State(_)) => Child::Failed,
+            Ok(_) => Child::Broken,
+            Err(Error::NOENT) => Child::Exited,  // the manager no longer knows it
+            Err(Error::NOSYS) => Child::Unknown, // no STATE op yet (#634 inc 2): rely on FocusGained and Back
+            Err(Error::PROTO) => Child::Broken,
+            Err(_) => Child::Unknown,
         }
     }
 

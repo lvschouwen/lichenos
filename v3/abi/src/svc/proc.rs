@@ -1,7 +1,7 @@
 //! The proc service, protocol version 1 (#624): starting and ending processes. Spawn is a service, not a syscall:
 //! the process manager checks the caller's manifest, loads the image (refusing an ABI version it does not accept,
 //! `version::accepts`) and answers with the new pid. WAIT blocks until the process ends; a caller may wait for and
-//! kill only processes it spawned.
+//! kill only processes it spawned. STATE (#635) answers at once with where a process is, so a UI loop never has to WAIT.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
@@ -16,6 +16,9 @@ pub mod op {
     pub const SPAWN: u16 = 1;
     pub const WAIT: u16 = 2;
     pub const KILL: u16 = 3;
+    /// Non-blocking: where a started process is now (#634 inc 2, asked for by #635 Home). Never leaves a pending
+    /// wait, so a UI loop can ask every tick.
+    pub const STATE: u16 = 4;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +34,9 @@ pub enum Request<'a> {
     Kill {
         pid: u32,
     },
+    State {
+        pid: u32,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -39,6 +45,7 @@ impl<'a> Request<'a> {
             Request::Spawn { .. } => op::SPAWN,
             Request::Wait { .. } => op::WAIT,
             Request::Kill { .. } => op::KILL,
+            Request::State { .. } => op::STATE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -47,7 +54,7 @@ impl<'a> Request<'a> {
                 w.str(name, NAME_MAX)?;
                 w.u32(arg)
             }
-            Request::Wait { pid } | Request::Kill { pid } => w.u32(pid),
+            Request::Wait { pid } | Request::Kill { pid } | Request::State { pid } => w.u32(pid),
         }
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
@@ -55,6 +62,7 @@ impl<'a> Request<'a> {
             op::SPAWN => Request::Spawn { name: r.str(NAME_MAX)?, arg: r.u32()? },
             op::WAIT => Request::Wait { pid: r.u32()? },
             op::KILL => Request::Kill { pid: r.u32()? },
+            op::STATE => Request::State { pid: r.u32()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -91,6 +99,22 @@ pub enum Reply {
     },
     /// KILL was accepted; WAIT reports the end.
     KillSent,
+    /// STATE's answer. An unknown pid is the error reply ENOENT, not a state.
+    State(State),
+}
+
+/// Where a process is (STATE). Wire: tag u8 (0 running, 1 exited then the code i32, 2 killed then the reason u8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Running,
+    /// It called EXIT with `code`, whatever its sign.
+    Exited {
+        code: i32,
+    },
+    /// The kernel ended it (a fault, its budget, a kill, a violation).
+    Killed {
+        reason: EndReason,
+    },
 }
 
 impl Reply {
@@ -99,6 +123,7 @@ impl Reply {
             Reply::Spawned { .. } => op::SPAWN,
             Reply::Exited { .. } | Reply::Killed { .. } => op::WAIT,
             Reply::KillSent => op::KILL,
+            Reply::State(_) => op::STATE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -113,6 +138,15 @@ impl Reply {
                 reason.put(w)
             }
             Reply::KillSent => Ok(()),
+            Reply::State(State::Running) => w.u8(0),
+            Reply::State(State::Exited { code }) => {
+                w.u8(1)?;
+                w.i32(code)
+            }
+            Reply::State(State::Killed { reason }) => {
+                w.u8(2)?;
+                reason.put(w)
+            }
         }
     }
     fn get_body(op: u16, r: &mut Reader) -> WireResult<Self> {
@@ -124,6 +158,12 @@ impl Reply {
                 _ => return Err(WireError::BadValue),
             },
             op::KILL => Reply::KillSent,
+            op::STATE => Reply::State(match r.u8()? {
+                0 => State::Running,
+                1 => State::Exited { code: r.i32()? },
+                2 => State::Killed { reason: EndReason::get(r)? },
+                _ => return Err(WireError::BadValue),
+            }),
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -144,9 +184,10 @@ mod tests {
                 Request::Spawn { name: "a-name-of-exactly-thirty-two-byt", arg: u32::MAX },
                 Request::Wait { pid: 4 },
                 Request::Kill { pid: 4 },
+                Request::State { pid: 4 },
             ]
         );
-        assert!((op::SPAWN..=op::KILL).all(|o| ops[o as usize]));
+        assert!((op::SPAWN..=op::STATE).all(|o| ops[o as usize]));
         let ops = check_payload!(
             Reply,
             &[
@@ -156,9 +197,12 @@ mod tests {
                 Reply::Killed { reason: EndReason::Fault },
                 Reply::Killed { reason: EndReason::Budget },
                 Reply::KillSent,
+                Reply::State(State::Running),
+                Reply::State(State::Exited { code: -3 }),
+                Reply::State(State::Killed { reason: EndReason::Budget }),
             ]
         );
-        assert!((op::SPAWN..=op::KILL).all(|o| ops[o as usize]));
+        assert!((op::SPAWN..=op::STATE).all(|o| ops[o as usize]));
     }
 
     #[test]

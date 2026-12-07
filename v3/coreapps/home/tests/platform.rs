@@ -134,31 +134,58 @@ fn battery_percent_clamps() {
     assert_eq!(battery_percent(4500), Some(100));
 }
 
-#[test]
-fn poll_reads_the_end_without_blocking() {
-    let os = MockOs::new();
-    let mut codes = vec![
-        proc::Reply::Exited { code: 0 },
-        proc::Reply::Exited { code: 3 },
-        proc::Reply::Killed { reason: proc::EndReason::Fault },
-    ];
-    codes.reverse();
+fn serve_state(os: &MockOs, answers: Vec<Result<proc::State, isize>>) {
+    let mut answers = answers;
+    answers.reverse();
     os.serve(id::PROC, move |_, bytes| {
-        let (h, _) = msg::decode::<proc::Request>(bytes).unwrap();
-        reply(&h, &codes.pop().unwrap())
+        let (h, req) = msg::decode::<proc::Request>(bytes).unwrap();
+        // the UI loop must never send WAIT: it would block for the child's life
+        let proc::Request::State { pid } = req.unwrap() else { panic!("only STATE may be polled") };
+        assert_eq!(pid, 5);
+        match answers.pop().unwrap() {
+            Ok(st) => reply(&h, &proc::Reply::State(st)),
+            Err(code) => error(&h, code),
+        }
     });
-    let mut p = SdkPlatform::connect(&os);
-    assert_eq!(p.poll(5), Child::Exited);
-    assert_eq!(p.poll(5), Child::Failed);
-    assert_eq!(p.poll(5), Child::Failed);
-    // still running: the zero-timeout call times out
-    os.fail_next_ipc(lichen_sdk::Error::TIMEDOUT);
-    assert_eq!(p.poll(5), Child::Running);
 }
 
 #[test]
-fn poll_of_an_unknown_pid_means_ended() {
+fn poll_asks_state_and_reads_every_shape() {
     let os = MockOs::new();
-    serve_proc(&os, Err(lichen_sdk::abi::err::ENOENT));
-    assert_eq!(SdkPlatform::connect(&os).poll(9), Child::Exited);
+    let killed = proc::State::Killed { reason: proc::EndReason::Fault };
+    serve_state(
+        &os,
+        vec![
+            Ok(proc::State::Running),
+            Ok(proc::State::Exited { code: 0 }),
+            Ok(proc::State::Exited { code: 3 }),
+            Ok(killed),
+            Err(lichen_sdk::abi::err::ENOENT),
+        ],
+    );
+    let mut p = SdkPlatform::connect(&os);
+    let got: Vec<_> = (0..5).map(|_| p.poll(5)).collect();
+    assert_eq!(got, [Child::Running, Child::Exited, Child::Failed, Child::Failed, Child::Exited]);
+}
+
+#[test]
+fn poll_without_a_state_op_is_unknown_not_an_end() {
+    let os = MockOs::new();
+    serve_state(&os, vec![Err(lichen_sdk::abi::err::ENOSYS), Err(lichen_sdk::abi::err::EAGAIN)]);
+    let mut p = SdkPlatform::connect(&os);
+    assert_eq!(p.poll(5), Child::Unknown);
+    assert_eq!(p.poll(5), Child::Unknown);
+}
+
+#[test]
+fn poll_with_a_nonsense_answer_is_broken() {
+    let os = MockOs::new();
+    // a reply of another op: the client refuses it as a protocol error
+    os.serve(id::PROC, |_, bytes| {
+        let (h, _) = msg::decode::<proc::Request>(bytes).unwrap();
+        reply(&h, &proc::Reply::KillSent)
+    });
+    assert_eq!(SdkPlatform::connect(&os).poll(5), Child::Broken);
+    // no process manager at all: unknown, never an end
+    assert_eq!(SdkPlatform::connect(&MockOs::base_only()).poll(5), Child::Unknown);
 }
