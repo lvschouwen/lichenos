@@ -234,6 +234,59 @@ mod tests {
         assert_eq!(start(&mut a, 9, HEAP_GRANT_MAX), Err(Error::NoSpace));
     }
 
+    /// Records what was zeroed.
+    struct Rec(std::vec::Vec<(usize, usize)>);
+    impl Scrub for Rec {
+        fn zero(&mut self, off: usize, len: usize, _: Kind) -> bool {
+            self.0.push((off, len));
+            true
+        }
+    }
+    /// Hart 1 acknowledged dropping views up to this sequence number.
+    struct Upto(u32);
+    impl fence::Acks for Upto {
+        fn dropped(&self, hart: usize, _: usize) -> u32 {
+            if hart == 1 {
+                self.0
+            } else {
+                0
+            }
+        }
+    }
+
+    /// The reaper's whole sequence with the fence (#664): all three blocks granted to hart 1 and in one view. The heap
+    /// block is held until hart 1 acknowledges dropping that view, then freed and zeroed with the place's blocks.
+    #[test]
+    fn the_heap_block_is_freed_at_process_end_behind_the_fence() {
+        let (owner, heap_max) = (8, 3 << 20);
+        let s = link_slot(owner).unwrap();
+        let len = block_len(heap_max).unwrap().unwrap();
+        let mut a = palloc();
+        let mut z = Rec(std::vec::Vec::new());
+        a.set_quota(owner, QUOTA + len).unwrap();
+        let (hx, _) = a.alloc_at(owner, Kind::Exec, s.text - CACHED_BASE, s.len, &mut z).unwrap();
+        let (hd, _) = a.alloc_at(owner, Kind::Data, s.data - CACHED_BASE, s.len, &mut z).unwrap();
+        let (hh, b) =
+            a.alloc_with(owner, Kind::Data, heap_max as usize, Purpose::AppHeap, Life::Process, &mut z).unwrap();
+        assert_eq!((b.off, b.len), (BAND, len));
+        let g = [hx, hd, hh].map(|h| a.grant(owner, h, 1).unwrap());
+        let regions = g.map(|g| g.region());
+        let plan = crate::pmp::plan(&regions, crate::pmp::GRAN_P4).unwrap();
+        let v = a.view(plan, crate::pmp::GRAN_P4, &g, &mut None, &Upto(0)).unwrap();
+        let seq = v.tag().unwrap().seq();
+        z.0.clear();
+        // the process ended, hart 1 has not acknowledged the drop: nothing is freed, the heap block included
+        a.revoke(owner);
+        assert_eq!(a.release_owner(owner, &Upto(seq - 1), &mut z), Err(Error::InView));
+        assert_eq!(a.usage(owner), QUOTA + len);
+        assert!(z.0.is_empty());
+        // acknowledged: all three blocks go, each zeroed
+        assert_eq!(a.release_owner(owner, &Upto(seq), &mut z), Ok(true));
+        assert_eq!(a.usage(owner), 0);
+        assert!(a.blocks().all(|b| b.owner != owner));
+        assert!(z.0.iter().any(|&(o, l)| o <= BAND && BAND + len <= o + l), "the heap block was not zeroed: {:?}", z.0);
+    }
+
     /// #626 takes PMP entries 4-7 for shared-memory windows: an app view with a heap block stays within 4 entries
     /// (text, data, the heap block, one left for a stack block), wherever its place and whatever its grant.
     #[test]
