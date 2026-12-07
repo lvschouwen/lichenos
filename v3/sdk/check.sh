@@ -42,13 +42,17 @@ step "example apps, in tree"
 (cd examples && cargo build --locked -q --release)
 pack "$PWD/examples/target"
 
-step "example app at another load address (a P4 PSRAM place, via the environment)"
-(cd examples && LICHEN_APP_TEXT=0x48320000 LICHEN_APP_DATA=0x48620000 LICHEN_APP_LEN=0x10000 \
+step "example app at another load address (P4 PSRAM place 4, an SD place: kcore procman::SYSTEM_PLACES)"
+(cd examples && LICHEN_APP_TEXT=0x48380000 LICHEN_APP_DATA=0x48680000 LICHEN_APP_LEN=0x10000 \
   cargo build --locked -q --release --target-dir "$PWD/../target/slot")
 "$SYSROOT_BIN/llvm-objcopy" -O binary "target/slot/$TARGET/release/hello" target/slot/hello.bin
 slot=$(cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- target/slot/$TARGET/release/hello target/slot/hello.bin)
 echo "$slot"
-grep -q 'at 0x48320000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
+grep -q 'at 0x48380000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
+
+step "the kernel's ELF loader takes that app (#634): place from its text, flat image = objcopy's, manifest as SD"
+(cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
+  "sdk/target/slot/$TARGET/release/hello" sdk/target/slot/hello.bin)
 
 step "example apps, out of tree (a copy in a temp directory, the SDK by absolute path, offline)"
 tmp=$(mktemp -d)

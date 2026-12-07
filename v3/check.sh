@@ -29,6 +29,13 @@ else
   echo "skipped: no nightly miri (rustup component add --toolchain nightly miri rust-src)"
 fi
 
+# rev-634 M1: a committed binary (an ELF fixture, an image) must not carry a host path: this repository is public, and
+# a build path names the user and the machine's layout. kcore/src/elf/regen.sh remaps them.
+step "no host path in a committed binary under v3"
+bad=$(git ls-files -z -- . | xargs -0 grep -IL -e '' -- | while IFS= read -r f; do
+  grep -qa -e /home/ -e /Users/ "$f" && echo "$f"; done || true)
+[ -z "$bad" ] || { printf 'a committed binary holds a host path:\n%s\n' "$bad" >&2; exit 1; }
+
 step "python tests (bench report, image check, licence check, notices)"
 python3 -I -m unittest discover -s tools -p 'test_*.py'
 
