@@ -418,10 +418,11 @@ mod stage {
             // core 0 is busy for each: the start's prepare (alloc and zeroing of dirty pages, load, view) and the reap
             // (release_owner: the zeroing of every block), both inside its serve loop
             crate::kprintln!(
-                "PERF mem.heap_block row={id} grant_kb={} block_kb={} start_us={start_us} reap_us={}",
+                "PERF mem.heap_block row={id} grant_kb={} block_kb={} start_us={start_us} reap_us={} scrub_max_us={}",
                 heap_max / 1024,
                 len / 1024,
-                reaper::last_reap_us()
+                reaper::last_reap_us(),
+                reaper::scrub_max_us()
             );
         }
     }

@@ -202,6 +202,11 @@ pub fn alloc_with(
 ) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc_with(owner, kind, req, purpose, life, &mut CachedZero))
 }
+/// One budgeted pass of the deferred zeroing (`Palloc::scrub_some`, #750 L3): at most `SCRUB_CHUNK` bytes of freed
+/// large blocks. Returns the bytes zeroed.
+pub fn scrub_some() -> usize {
+    with(|a| a.scrub_some(palloc::SCRUB_CHUNK, &mut CachedZero))
+}
 /// The block of `len` bytes at physical `off` for `owner`: an image's link place (#659, `Palloc::alloc_at`).
 pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc_at(owner, kind, off, len, &mut CachedZero))
