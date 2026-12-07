@@ -62,15 +62,21 @@ All rows also rely on two more checks:
 
 | offset | use | enforced by |
 |---|---|---|
-| 0x000000-0x400000 | exec arena (`palloc::EXEC_ARENA`) | host (palloc) |
-| 0x000000-0x200000 | in the exec arena: `palloc::EXEC_LINK`, the 16 text link places of the PSRAM apps (128 KB stride, 64 KB each, #659); only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PTEXT0`, `PSTRIDE`, `PLEN`), host (`life::link_slot` against the build.sh values, `image::psram_place`) |
-| 0x400000-0x540000 | kernel PSRAM (`palloc::KERNEL_PSRAM`): no arena may overlap it (`Palloc::configure`) and no U region may touch it in either alias (`u_region_ok`, #684) | host (palloc: `configure_refuses_bad_arenas`, `kernel_psram_and_the_framebuffer_are_never_a_u_region`, the `u_regions_never_reach_the_uncached_alias` proptest, the P4 sequence proptest's invariants) |
-| 0x400000-0x410000 | guard page: kernel PSRAM, unused, between the exec arena's top and the framebuffer | mem.rs (`palloc::DISPLAY_FB` asserts) |
-| 0x410000-0x510000 | **display framebuffer** (`palloc::DISPLAY_FB`, platform `mem::PSRAM_DISPLAY_FB`, #684): 16 whole 64 KB pages, 720x720 RGB565 = 1,036,800 B used; scan-out DMA source | mem.rs (fits, page-aligned, in kernel PSRAM, outside both arenas, below the hole, kcore = platform, `bringup_map.rs`), host (platform `dma`), rows `dma.policy`, `u.deny.fb-*` |
-| 0x510000-0x540000 | kernel PSRAM, free; the `map.nc-store` row's scratch word is at 0x530000 (moved from 0x500000 by #684) | mem.rs (`bringup_map.rs`: outside both arenas and the framebuffer, below the hole) |
+| 0x000000-0x280000 | kernel PSRAM (`palloc::KERNEL_PSRAM`, the static-first map of #748 / #741 "Revised map (A)"): no arena may overlap it (`Palloc::configure`) and no U region may touch it in either alias (`u_region_ok`, #684) | palloc const asserts, host (palloc: `the_static_first_map_is_the_741_map`, `configure_refuses_bad_arenas`, `kernel_psram_and_the_framebuffer_are_never_a_u_region`, the `u_regions_never_reach_the_uncached_alias` proptest, the P4 sequence proptest's invariants) |
+| 0x000000-0x010000 | K0 guard page: kernel PSRAM, unused, below FB0 | palloc (`DISPLAY_FB` asserts) |
+| 0x010000-0x110000 | **display framebuffer FB0** (`palloc::DISPLAY_FB`, platform `mem::PSRAM_DISPLAY_FB`, #684): 16 whole 64 KB pages, 720x720 RGB565 = 1,036,800 B used; scan-out DMA source (cached 0x48010000) | mem.rs (fits, page-aligned, in kernel PSRAM, outside both arenas, below the hole, kcore = platform, `bringup_map.rs`), host (platform `dma`, `tools/test_fb_access.py`), rows `dma.policy`, `u.deny.fb-*` |
+| 0x110000-0x120000 | guard page between the framebuffers | palloc (`DISPLAY_FB1` asserts) |
+| 0x120000-0x220000 | **framebuffer FB1** (`palloc::DISPLAY_FB1`, #632): reserved, nothing maps or scans it out yet (cached 0x48120000) | palloc const asserts, `bringup_map.rs` (outside both arenas, apart from FB0), `tools/test_fb_access.py` |
+| 0x220000-0x240000 | kernel spare (`palloc::KERNEL_SPARE`): the hostile `kpsram` rows' target at 0x220000, the `map.nc-store` scratch word at 0x230000 | palloc and `bringup_map.rs` const asserts (in kernel PSRAM, above FB1, below kcold) |
+| 0x240000-0x280000 | kcold, 256 KB NAPOT R+X (#743) | `pma::kcold_entry` (#743) |
+| 0x280000-0x540000 | exec arena (`palloc::EXEC_ARENA`, 2.75 MB) | host (palloc) |
+| 0x300000-0x500000 | in the exec arena: `palloc::EXEC_LINK`, the 16 text link places of the PSRAM apps (128 KB stride, 64 KB each, #659), 1 MB-aligned; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PTEXT0`, `PTEND`, `PSTRIDE`, `PLEN`), host (`life::link_slot` against the build.sh values, `image::psram_place`, `an_image_linked_for_the_pre_748_places_is_refused`) |
 | 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | mem.rs (`kernel/src/psram.rs`: palloc's hole = `map::EXCLUDED_*`), host (`psram::map`, palloc) |
 | 0x5C0000-0x2000000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
-| 0x5C0000-0x7C0000 | in the data arena: `palloc::DATA_LINK`, the 16 data link places (same stride and size); only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PDATA0`), host (`life::link_slot`, `image::psram_place`) |
+| 0x600000-0x7F0000 | in the data arena: `palloc::DATA_LINK`, the 16 data link places (same stride and size), 1 MB-aligned, ending with its last place so its guard stays clear of 0x800000; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PDATA0`, `PDEND`), host (`life::link_slot`, `image::psram_place`) |
+| 0x800000-0x2000000 | in the data arena: first-fit heaps and stacks (8 MB NAPOT slots at 0x800000, 0x1000000, 0x1800000) | host (palloc: `the_p4_arenas_configure_and_first_fit_keeps_off_the_link_windows`) |
+
+`mem`'s pool total is the two arenas: 0x2C0000 + 0x1A40000 = 30,408,704 B (was 31,719,424 B before #748).
 
 The whole chip is mapped once at boot (`psram::map::map_identity`, 64 KB MMU pages), except the hole. App memory is
 handed out by `lichen_kcore::palloc` in power-of-two NAPOT blocks of 4 KB pages with 4 KB guards (#621).

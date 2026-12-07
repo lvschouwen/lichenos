@@ -220,7 +220,7 @@ mod tests {
             }
         }
         let mut a = Palloc::EMPTY;
-        a.configure((0, 0x10_0000), (0x20_0000, 0x10_0000)).unwrap();
+        a.configure((0x28_0000, 0x4_0000), (0x100_0000, 0x10_0000)).unwrap();
         a.set_quota(0, 1 << 20).unwrap();
         a.set_quota(1, 1 << 20).unwrap();
         let (h0, _) = a.alloc(0, Kind::Data, 0x1000, &mut Z).unwrap();

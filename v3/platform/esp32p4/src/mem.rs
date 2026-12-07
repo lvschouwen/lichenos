@@ -42,9 +42,9 @@ pub const PSRAM_UNCACHED: usize = 0x8800_0000;
 pub const L2MEM_UNCACHED: usize = 0x8FF0_0000;
 
 /// The display framebuffer (#684), physical PSRAM `(offset, bytes)`: 16 whole MMU pages in kernel PSRAM
-/// (0x40_0000..0x54_0000, kcore `palloc::KERNEL_PSRAM`), one page above its base. kcore `palloc::DISPLAY_FB` is the same
-/// (asserted in kernel/src/bringup_map.rs). 720x720 RGB565 fills `FB_BYTES` of it.
-pub const PSRAM_DISPLAY_FB: (usize, usize) = (0x41_0000, 0x10_0000);
+/// (0..0x28_0000, kcore `palloc::KERNEL_PSRAM`, #748), one page above the chip's base (the K0 guard page). kcore
+/// `palloc::DISPLAY_FB` is the same (asserted in kernel/src/bringup_map.rs). 720x720 RGB565 fills `FB_BYTES` of it.
+pub const PSRAM_DISPLAY_FB: (usize, usize) = (0x1_0000, 0x10_0000);
 pub const FB_BYTES: usize = 720 * 720 * 2;
 /// Its cached-alias address: what the CPU draws through and what the scan-out DMA reads (the DMA bypasses the cache).
 pub const DISPLAY_FB_CACHED: usize = PSRAM_CACHED + PSRAM_DISPLAY_FB.0;

@@ -43,12 +43,12 @@ step "example apps, in tree"
 pack "$PWD/examples/target"
 
 step "example app at another load address (a P4 PSRAM place, via the environment)"
-(cd examples && LICHEN_APP_TEXT=0x48020000 LICHEN_APP_DATA=0x485e0000 LICHEN_APP_LEN=0x10000 \
+(cd examples && LICHEN_APP_TEXT=0x48320000 LICHEN_APP_DATA=0x48620000 LICHEN_APP_LEN=0x10000 \
   cargo build --locked -q --release --target-dir "$PWD/../target/slot")
 "$SYSROOT_BIN/llvm-objcopy" -O binary "target/slot/$TARGET/release/hello" target/slot/hello.bin
 slot=$(cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- target/slot/$TARGET/release/hello target/slot/hello.bin)
 echo "$slot"
-grep -q 'at 0x48020000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
+grep -q 'at 0x48320000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
 
 step "example apps, out of tree (a copy in a temp directory, the SDK by absolute path, offline)"
 tmp=$(mktemp -d)

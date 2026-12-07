@@ -24,7 +24,7 @@ use lichen_abi::{err, sys, WRITE_MAX};
 use lichen_kcore::check::Tally;
 use lichen_kcore::image::{validate, Slot};
 use lichen_kcore::life::{self, Mem, Snap};
-use lichen_kcore::palloc::{CACHED_BASE, EXEC_ARENA, LINK_REGION, UNCACHED_BASE};
+use lichen_kcore::palloc::{CACHED_BASE, KERNEL_SPARE, LINK_REGION, UNCACHED_BASE};
 use lichen_kcore::sched::{end_decode, End};
 
 /// apps/attacker linked for PSRAM place 9 (build.sh `papp attacker 9`); check images only (kernel/build.rs).
@@ -289,7 +289,8 @@ impl Ctx {
             T::Core1Stack => c1 - 64,
             T::Core1TrapStack => c1trap - 64,
             T::KernelText => crate::platform::init as *const () as usize,
-            T::KernelPsram => CACHED_BASE + EXEC_ARENA.0 + EXEC_ARENA.1,
+            // #748: the kernel spare (0x22_0000), mapped and no app's; the exec arena's top is the #620 hole now.
+            T::KernelPsram => CACHED_BASE + KERNEL_SPARE.0,
             T::VictimData => self.victim.data + VICTIM_OFF,
             T::VictimDataNc => self.victim.data + VICTIM_OFF - CACHED_BASE + UNCACHED_BASE,
             T::VictimEntry => self.victim_entry,

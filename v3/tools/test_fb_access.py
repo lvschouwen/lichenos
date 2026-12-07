@@ -23,13 +23,18 @@ VIEW_CALLS = {
     "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1},  # paint, before scan-out
 }
 
-# The framebuffer's address constants, and its address as a literal.
-# Also what rebuilds it (review-684-s6b L4): kcore's KERNEL_PSRAM base plus FB_PAGE, and its offset 0x41_0000.
-CONST = re.compile(r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB|KERNEL_PSRAM|FB_PAGE)\b|0x4841_?0000|0x41_?0000\b", re.S)
+# The framebuffers' address constants, and their cached addresses as literals (FB0 0x4801_0000, FB1 0x4812_0000, #748).
+# Also what rebuilds them (review-684-s6b L4): kcore's KERNEL_PSRAM base plus FB_PAGE. Their physical offsets (0x1_0000,
+# 0x12_0000) are not searched since #748: 0x1_0000 is every 64 KB length and page in the tree.
+CONST = re.compile(
+    r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB1?|KERNEL_PSRAM|FB_PAGE)\b"
+    r"|\b0x48(01|12)_?0000(?![0-9A-Fa-f_])",
+    re.S,
+)
 CONST_FILES = {
-    "kcore/src/palloc.rs",  # defines DISPLAY_FB, KERNEL_PSRAM and FB_PAGE
+    "kcore/src/palloc.rs",  # defines DISPLAY_FB, DISPLAY_FB1, KERNEL_PSRAM and FB_PAGE
+    "kcore/src/pmp.rs",  # PMP planner host tests: 0x4801_0000 is a range end there, not the framebuffer
     "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM
-    "platform/esp32p4/src/flash.rs",  # 0x41_0000 there is a flash offset (sysdata), not the framebuffer
     "kcore/src/palloc/tests.rs",  # allocator tests keep off it
     "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB and DISPLAY_FB_CACHED
     "platform/esp32p4/src/dma.rs",  # the map's host tests
@@ -99,8 +104,10 @@ class SelfTest(unittest.TestCase):
             "let p = hw::mem::DISPLAY_FB_CACHED as *mut u16;",  # (d) cast directly
             "let p = (CACHED_BASE + palloc::DISPLAY_FB.0)\n    as usize as *mut u16;",  # (b) (c) (d)
             "let a = hw::mem::DISPLAY_FB_CACHED;\nlet p = a as *mut u16;",  # (a) via a binding
-            "let p = 0x4841_0000 as *mut u16;",
-            "let p = 0x48410000usize as *mut u16;",
+            "let p = 0x4801_0000 as *mut u16;",
+            "let p = 0x48010000usize as *mut u16;",
+            "let p = 0x4812_0000 as *mut u16;",  # FB1 (#748)
+            "let fb1 = palloc::DISPLAY_FB1;",
         ]:
             self.assertEqual(const_files([("kernel/src/prod/status.rs", src)]), {"kernel/src/prod/status.rs"}, src)
 
@@ -109,15 +116,14 @@ class SelfTest(unittest.TestCase):
             "let p = (CACHED_BASE + palloc::KERNEL_PSRAM.0 + palloc::FB_PAGE) as *mut u16;",
             "let a = CACHED_BASE + lichen_kcore::palloc::KERNEL_PSRAM.0;",
             "let off = palloc::FB_PAGE;",
-            "let p = (CACHED_BASE + 0x41_0000) as *mut u16;",
-            "let p = (CACHED_BASE + 0x410000) as *mut u16;",
         ]:
             self.assertEqual(const_files([("kernel/src/prod/status.rs", src)]), {"kernel/src/prod/status.rs"}, src)
-        # A longer literal that only starts the same is not the offset.
-        self.assertEqual(const_files([("kernel/src/x.rs", "let a = 0x41_0000_0000u64;")]), set())
+        # A longer literal that only starts the same is not the address, and the pre-#748 one is free again.
+        for src in ["let a = 0x4801_0000_0000u64;", "let a = 0x4841_0000;", "let len = 0x1_0000;"]:
+            self.assertEqual(const_files([("kernel/src/x.rs", src)]), set(), src)
 
     def test_comments_do_not_count(self):
-        files = [("kernel/src/prod/status.rs", "// DISPLAY_FB_CACHED and fb.draw_parts()\n/* 0x4841_0000 */")]
+        files = [("kernel/src/prod/status.rs", "// DISPLAY_FB_CACHED and fb.draw_parts()\n/* 0x4801_0000 */")]
         self.assertEqual(const_files(files), set())
         self.assertEqual(view_calls(files), {})
 

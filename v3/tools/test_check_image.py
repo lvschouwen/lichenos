@@ -75,7 +75,7 @@ def elf_with_symbols(syms: dict) -> bytes:
     return bytes(d)
 
 
-def app_image(base=0x48000000, body=64, version=1):
+def app_image(base=0x48300000, body=64, version=1):
     """A synthetic app image linked at `base`: LAPP, version, entry, heap start, image end, then filler."""
     return struct.pack("<5I", 0x5050414C, version, base + 20, base + 0x9000, base + 20 + body) + bytes([0xA5]) * body
 
@@ -91,7 +91,7 @@ class CoreAppsTests(unittest.TestCase):
         self.assertIn("84 bytes", errs[0])
 
     def test_every_embedded_app_is_named(self):
-        d = app_image() + bytes(8) + app_image(base=0x48020000) + app_image(base=0x4FF60000)
+        d = app_image() + bytes(8) + app_image(base=0x48320000) + app_image(base=0x4FF60000)
         self.assertEqual(len(ci.check_core_apps_bytes(d)), 3)
 
     def test_a_core_app_on_the_list_passes(self):
@@ -109,15 +109,15 @@ class CoreAppsTests(unittest.TestCase):
         self.assertEqual(len(ci.check_core_apps_bytes(app_image(version=2))), 1)
         self.assertEqual(len(ci.check_core_apps_bytes(app_image(version=0xFFFF))), 1)
         self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x4FF01000))), 1)
-        self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x48400000))), 1)
+        self.assertEqual(len(ci.check_core_apps_bytes(app_image(base=0x484E0000))), 1)
 
     def test_a_stray_magic_word_is_not_an_app(self):
         # a truncated header, an end before the entry, an image larger than any link place
         self.assertEqual(ci.check_core_apps_bytes(app_image()[:12]), [])
         bad = bytearray(app_image())
-        struct.pack_into("<I", bad, 16, 0x48000000)
+        struct.pack_into("<I", bad, 16, 0x48300000)
         self.assertEqual(ci.check_core_apps_bytes(bytes(bad)), [])
-        struct.pack_into("<I", bad, 16, 0x48000000 + 20 + (2 << 20))
+        struct.pack_into("<I", bad, 16, 0x48300000 + 20 + (2 << 20))
         self.assertEqual(ci.check_core_apps_bytes(bytes(bad) + bytes(3 << 20)), [])
 
     def test_the_allow_list_is_empty_for_now(self):

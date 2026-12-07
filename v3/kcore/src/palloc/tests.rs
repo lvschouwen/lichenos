@@ -58,8 +58,8 @@ fn view_of(a: &mut Palloc, g: Grant) -> crate::view::View {
     a.view(p, crate::pmp::GRAN_P4, &[g], &mut None, &NONE).unwrap()
 }
 
-// Clear of the link windows (EXEC_LINK, DATA_LINK), which first-fit alloc never uses.
-const EXEC: (usize, usize) = (0x30_0000, 64 * PAGE);
+// Clear of the link windows (EXEC_LINK, DATA_LINK), which first-fit alloc never uses, and of kernel PSRAM.
+const EXEC: (usize, usize) = (0x28_0000, 64 * PAGE);
 const DATA: (usize, usize) = (0x100_0000, 256 * PAGE);
 
 fn fresh(quota: usize) -> Palloc {
@@ -359,7 +359,8 @@ fn configure_refuses_bad_arenas() {
         (EXEC, (PSRAM_BYTES - PAGE, 2 * PAGE)),                 // past the chip
         (EXEC, (0x30_0000, 0)),                                 // empty
         ((usize::MAX & !(PAGE - 1), PAGE), DATA),               // wraps
-        ((0, KERNEL_PSRAM.0 + PAGE), DATA),                     // exec runs into kernel PSRAM (#684)
+        ((KERNEL_PSRAM.1 - PAGE, 2 * PAGE), DATA),              // exec reaches down into kernel PSRAM (#748)
+        ((KERNEL_PSRAM.0, PAGE), DATA),                         // exec on the K0 guard page (#748)
         (EXEC, (DISPLAY_FB.0, PAGE)),                           // data on the framebuffer
         (EXEC, (KERNEL_PSRAM.0 + KERNEL_PSRAM.1 - PAGE, PAGE)), // data in kernel PSRAM's top page
     ] {
@@ -441,19 +442,62 @@ fn the_constants_match_the_p4_map() {
     assert!(!u_region_ok(&Region { base: CACHED_BASE as u32, end: (CACHED_BASE + PAGE) as u64, perm: R | W | X }));
 }
 
+/// #748: the static-first map of #741 "Revised map (A)", value by value, and its order: K0 guard, FB0, guard, FB1,
+/// the kernel spare, (kcold), the exec arena with EXEC_LINK, the hole, the data arena with DATA_LINK, the 8 MB band.
 #[test]
-fn the_p4_arenas_configure_and_first_fit_starts_past_the_link_windows() {
+fn the_static_first_map_is_the_741_map() {
+    assert_eq!(KERNEL_PSRAM, (0, 0x28_0000));
+    assert_eq!(DISPLAY_FB, (0x1_0000, 0x10_0000));
+    assert_eq!(DISPLAY_FB1, (0x12_0000, 0x10_0000));
+    assert_eq!(KERNEL_SPARE, (0x22_0000, 0x2_0000));
+    assert_eq!(EXEC_ARENA, (0x28_0000, 0x2C_0000));
+    assert_eq!(EXEC_LINK, (0x30_0000, 0x20_0000));
+    assert_eq!((HOLE_START, HOLE_END), (0x54_0000, 0x5C_0000));
+    assert_eq!(DATA_ARENA, (0x5C_0000, 0x1A4_0000));
+    assert_eq!(DATA_LINK, (0x60_0000, 0x1F_0000));
+    // `mem`'s pool total (kernel diag: the two arenas) drops by the 2.5 MB static region minus the old 1.25 MB.
+    assert_eq!(EXEC_ARENA.1 + DATA_ARENA.1, 30_408_704);
+    let end = |r: (usize, usize)| r.0 + r.1;
+    // In address order: the framebuffers each a whole MMU page clear of what is below them (K0 guard, FB0); the spare
+    // may abut FB1 (both kernel-only, the map's 0x22_0000); the arenas abut kernel PSRAM and the hole by design
+    // (`configure` refuses both, the guards are inside the arenas).
+    assert!(DISPLAY_FB.0 >= FB_PAGE, "the K0 guard page below FB0");
+    assert!(end(DISPLAY_FB) + FB_PAGE <= DISPLAY_FB1.0, "a guard page between FB0 and FB1");
+    assert!(end(DISPLAY_FB1) <= KERNEL_SPARE.0 && end(KERNEL_SPARE) <= 0x24_0000, "the spare is below kcold (#743)");
+    assert!(end(KERNEL_SPARE) <= end(KERNEL_PSRAM) && end(KERNEL_PSRAM) == EXEC_ARENA.0);
+    assert!(EXEC_ARENA.0 + GUARD <= EXEC_LINK.0 && end(EXEC_LINK) + GUARD <= end(EXEC_ARENA));
+    assert!(end(EXEC_ARENA) == HOLE_START && HOLE_END == DATA_ARENA.0);
+    assert!(DATA_ARENA.0 + GUARD <= DATA_LINK.0 && end(DATA_LINK) + GUARD <= 0x80_0000);
+    assert_eq!(end(DATA_ARENA), PSRAM_BYTES);
+    for w in [EXEC_LINK, DATA_LINK] {
+        assert_eq!(w.0 % 0x10_0000, 0, "{w:x?}: a window starts 1 MB-aligned");
+        assert!((LINK_PLACES - 1) * LINK_STRIDE + LINK_REGION <= w.1, "{w:x?} holds its places");
+    }
+    // Nothing the kernel keeps is in an arena.
+    for k in [KERNEL_PSRAM, DISPLAY_FB, DISPLAY_FB1, KERNEL_SPARE] {
+        for a in [EXEC_ARENA, DATA_ARENA] {
+            assert!(!overlaps(k.0, k.1, a.0, a.1), "{k:x?} in {a:x?}");
+        }
+    }
+}
+
+#[test]
+fn the_p4_arenas_configure_and_first_fit_keeps_off_the_link_windows() {
     let mut a = Palloc::EMPTY;
     assert_eq!(a.configure(EXEC_ARENA, DATA_ARENA), Ok(()));
     a.set_quota(0, 1 << 20).unwrap();
     let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    // #748: both windows start above their arena's base, so a small block lands below them...
     let (_, e) = a.alloc(0, Kind::Exec, PAGE, &mut mem).unwrap();
-    assert_eq!(e.off, EXEC_LINK.0 + EXEC_LINK.1 + GUARD, "the first exec page past the window and its guard");
+    assert_eq!(e.off, EXEC_ARENA.0, "the exec arena's first page, below its window");
     let (_, d) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
-    assert_eq!(d.off, DATA_LINK.0 + DATA_LINK.1 + GUARD);
+    assert_eq!(d.off, DATA_ARENA.0, "the data arena's first page, below its window");
     assert!(u_region_ok(&u_region(&e)) && u_region_ok(&u_region(&d)));
-    let (_, z) = a.alloc_at(0, Kind::Exec, 0, PAGE, &mut mem).unwrap();
-    assert_eq!(z.off, 0, "page 0 is a valid exec page, for alloc_at");
+    // ...and one that does not fit below DATA_LINK skips it and its guard: the first 8 MB slot's base.
+    let (_, big) = a.alloc(0, Kind::Data, 0x4_0000, &mut mem).unwrap();
+    assert_eq!(big.off, 0x80_0000, "past DATA_LINK and its guard");
+    let (_, z) = a.alloc_at(0, Kind::Exec, EXEC_LINK.0, PAGE, &mut mem).unwrap();
+    assert_eq!(z.off, EXEC_LINK.0, "a window page is a valid exec page, for alloc_at");
 }
 
 proptest! {
@@ -745,19 +789,16 @@ fn kernel_psram_and_the_framebuffer_are_never_a_u_region() {
             assert!(!u_region_ok(&u), "{u:x?}");
         }
     }
-    // A NAPOT region straddling the exec arena's top into kernel PSRAM.
-    let s = Region {
-        base: (CACHED_BASE + KERNEL_PSRAM.0 - PAGE) as u32,
-        end: (CACHED_BASE + KERNEL_PSRAM.0 + PAGE) as u64,
-        perm: R,
-    };
+    // A NAPOT region straddling kernel PSRAM's top into the exec arena's base (#748: the kernel sits below it).
+    let top = KERNEL_PSRAM.0 + KERNEL_PSRAM.1;
+    let s = Region { base: (CACHED_BASE + top - PAGE) as u32, end: (CACHED_BASE + top + PAGE) as u64, perm: R };
     assert!(!u_region_ok(&s));
-    let below = Region {
-        base: (CACHED_BASE + KERNEL_PSRAM.0 - PAGE) as u32,
-        end: (CACHED_BASE + KERNEL_PSRAM.0) as u64,
-        perm: R | X,
-    };
-    assert!(u_region_ok(&below), "the exec arena's top page stays grantable");
+    let above = Region { base: (CACHED_BASE + top) as u32, end: (CACHED_BASE + top + PAGE) as u64, perm: R | X };
+    assert!(u_region_ok(&above), "the exec arena's bottom page stays grantable");
+    for (off, len) in [DISPLAY_FB1, KERNEL_SPARE, (0, PAGE)] {
+        let c = Region { base: (CACHED_BASE + off) as u32, end: (CACHED_BASE + off + len) as u64, perm: R };
+        assert!(!u_region_ok(&c), "FB1, the spare and the K0 guard are kernel PSRAM: {c:x?}");
+    }
     let mut a = Palloc::EMPTY;
     assert_eq!(a.configure(EXEC_ARENA, DATA_ARENA), Ok(()));
 }

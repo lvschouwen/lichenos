@@ -96,7 +96,7 @@ fn dma_policy(t: &mut Tally) {
         ("slot 1 data", platform::slot(1).data, Err(DmaError::ProcessMemory)),
         ("slot 1 text", platform::slot(1).text, Err(DmaError::ProcessMemory)),
         ("uncached kernel", k + 0x4000_0000, Err(DmaError::NotKernel)),
-        ("PSRAM arena", 0x4800_0000, Err(DmaError::ProcessMemory)),
+        ("PSRAM arena", 0x4828_0000, Err(DmaError::ProcessMemory)), // the exec arena's base (#748)
         // #684: the generic path refuses the display framebuffer; only `dma::scanout` (the capability) returns it.
         ("display fb", hw::mem::DISPLAY_FB_CACHED, Err(DmaError::ProcessMemory)),
         ("display fb end", hw::mem::DISPLAY_FB_CACHED + hw::mem::FB_BYTES - 64, Err(DmaError::ProcessMemory)),

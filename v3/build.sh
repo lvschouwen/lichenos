@@ -40,10 +40,13 @@ case $PLAT in
 esac
 # The L2MEM / qemu-virt app slots: two of them, text and data windows of 2 * LEN each.
 SLOTS=2
-# The PSRAM link places (#659 W2 A): place i's text at PTEXT0 + i * PSTRIDE and data at PDATA0 + i * PSTRIDE, PLEN each,
-# inside the windows of PLACES places. The same numbers as kcore palloc EXEC_LINK / DATA_LINK / LINK_STRIDE /
-# LINK_REGION over CACHED_BASE (kcore life::link_slot; its test the_link_places_are_the_ones_build_sh_links pins them).
-PTEXT0=$((0x48000000)); PDATA0=$((0x485C0000)); PSTRIDE=$((0x20000)); PLEN=$((0x10000)); PLACES=16
+# The PSRAM link places (#659 W2 A, moved by #748): place i's text at PTEXT0 + i * PSTRIDE and data at
+# PDATA0 + i * PSTRIDE, PLEN each, inside the windows PTEXT0..PTEND and PDATA0..PDEND. The same numbers as kcore palloc
+# EXEC_LINK / DATA_LINK / LINK_STRIDE / LINK_REGION / LINK_PLACES over CACHED_BASE (kcore life::link_slot; its test
+# the_link_places_are_the_ones_build_sh_links pins them). DATA_LINK ends with its last place, so PDEND is not
+# PDATA0 + PLACES * PSTRIDE.
+PTEXT0=$((0x48300000)); PDATA0=$((0x48600000)); PSTRIDE=$((0x20000)); PLEN=$((0x10000)); PLACES=16
+PTEND=$((0x48500000)); PDEND=$((0x487F0000))
 # The ABI version every image header carries (#624 decision 1): taken from lichen-abi, never written by hand.
 ABI=$(sed -n 's/^pub const ABI_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' abi/src/lib.rs)
 [ -n "$ABI" ] || { echo "ABI_VERSION not found in abi/src/lib.rs" >&2; exit 2; }
@@ -74,7 +77,7 @@ papp() { # name place: the crate linked for PSRAM place n, output placeN (#659 W
   [ -z "${PLACED[$2]:-}" ] || { echo "papp $1: place $2 is ${PLACED[$2]}'s already" >&2; exit 1; }
   PLACED[$2]=$1
   link "$1" "place$2" $((PTEXT0 + $2 * PSTRIDE)) $((PDATA0 + $2 * PSTRIDE)) $PLEN \
-    $PTEXT0 $((PTEXT0 + PLACES * PSTRIDE)) $PDATA0 $((PDATA0 + PLACES * PSTRIDE))
+    $PTEXT0 $PTEND $PDATA0 $PDEND
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0

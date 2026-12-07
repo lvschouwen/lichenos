@@ -58,52 +58,74 @@ pub const KERNEL_BLOCKS: usize = 16;
 /// Live blocks per owner at most: each is one NAPOT entry of the owner's PMP view, whose dynamic window holds 8 and
 /// already carries the app's text and data. Past it a view could not be planned and the kernel would halt (review M5).
 pub const OWNER_BLOCKS: usize = 4;
-/// The ESP32-P4 arenas (physical): code below the excluded range, stacks and heaps above it. 0x40_0000..0x54_0000
-/// stays out of both: it is `KERNEL_PSRAM` (the display framebuffer, #684), far wider than a guard.
-pub const EXEC_ARENA: (usize, usize) = (0, 0x40_0000);
+/// The kernel's own PSRAM (physical `(offset, bytes)`), the static-first map (#748, #741 "Revised map (A)"): the chip's
+/// bottom 2.5 MB, holding the K0 guard page, the display framebuffers, the kernel spare and kcold (#743). No arena may
+/// overlap it (`configure`), no U region touch it (`u_region_ok`), and no link place is in or within `GUARD` of it
+/// (`image::psram_place` refuses that whatever arenas it is given). The exec arena abuts its top: a first-fit block
+/// may start at 0x28_0000, right above kcold, with no guard page between (U never reaches kcold either way).
+pub const KERNEL_PSRAM: (usize, usize) = (0, 0x28_0000);
+/// The ESP32-P4 arenas (physical): code between kernel PSRAM and the excluded range, stacks and heaps above it.
+pub const EXEC_ARENA: (usize, usize) = (0x28_0000, 0x2C_0000);
 pub const DATA_ARENA: (usize, usize) = (HOLE_END, PSRAM_BYTES - HOLE_END);
-/// The kernel's own PSRAM (physical `(offset, bytes)`): between the exec arena and the excluded range. No app block
-/// is ever placed in or next to it (`image::psram_place` refuses it whatever arenas it is given).
-pub const KERNEL_PSRAM: (usize, usize) = (EXEC_ARENA.0 + EXEC_ARENA.1, HOLE_START - (EXEC_ARENA.0 + EXEC_ARENA.1));
-const _: () = assert!(KERNEL_PSRAM.0 == 0x40_0000 && KERNEL_PSRAM.0 + KERNEL_PSRAM.1 == 0x54_0000);
-/// The display framebuffer (#684): 720x720 RGB565, scanned out by the display DMA. Physical `(offset, bytes)`, 16 whole
-/// 64 KB MMU pages inside `KERNEL_PSRAM`, one page above its base so a kernel write that ran off the buffer's start
-/// lands in kernel PSRAM, never in the exec arena's top block. No arena, grant, view or link place ever covers it
-/// (`configure` and `u_region_ok` refuse `KERNEL_PSRAM`); only the kernel's display service names it, through the
-/// platform's `DisplayFb` capability (`docs/v3-memory-map.md`).
+const _: () = assert!(KERNEL_PSRAM.0 + KERNEL_PSRAM.1 == EXEC_ARENA.0, "kernel PSRAM, then the exec arena");
+const _: () = assert!(EXEC_ARENA.0 + EXEC_ARENA.1 == HOLE_START, "the exec arena ends at the #620 hole");
+/// The display framebuffers (#684, #632): 720x720 RGB565, scanned out by the display DMA. Physical `(offset, bytes)`,
+/// 16 whole 64 KB MMU pages each inside `KERNEL_PSRAM`. FB0 sits one page above the chip's base (the K0 guard: a
+/// kernel write that ran off its start lands in no buffer), FB1 one page above FB0. No arena, grant, view or link place
+/// ever covers them (`configure` and `u_region_ok` refuse `KERNEL_PSRAM`); only the kernel's display service names
+/// them, through the platform's `DisplayFb` capability (`docs/v3-memory-map.md`).
 pub const FB_WIDTH: usize = 720;
 pub const FB_HEIGHT: usize = 720;
 pub const FB_BYTES_PER_PIXEL: usize = 2;
 pub const FB_BYTES: usize = FB_WIDTH * FB_HEIGHT * FB_BYTES_PER_PIXEL;
-/// The MMU page (platform `map::PAGE_BYTES`): the region's alignment and its guard below.
+/// The MMU page (platform `map::PAGE_BYTES`): the regions' alignment and the guard page below each.
 pub const FB_PAGE: usize = 0x1_0000;
 pub const DISPLAY_FB: (usize, usize) = (KERNEL_PSRAM.0 + FB_PAGE, 0x10_0000);
-const _: () = assert!(DISPLAY_FB.1 >= FB_BYTES, "the framebuffer does not fit its region");
-const _: () =
-    assert!(DISPLAY_FB.0.is_multiple_of(FB_PAGE) && DISPLAY_FB.1.is_multiple_of(FB_PAGE), "not whole MMU pages");
-const _: () = assert!(DISPLAY_FB.0 >= KERNEL_PSRAM.0 + FB_PAGE, "no guard page above the exec arena");
-const _: () = assert!(DISPLAY_FB.0 + DISPLAY_FB.1 <= KERNEL_PSRAM.0 + KERNEL_PSRAM.1, "outside kernel PSRAM");
-const _: () = assert!(DISPLAY_FB.0 + DISPLAY_FB.1 <= HOLE_START, "runs into the #620 hole");
+/// The second framebuffer (#632 double buffering); reserved here, nothing maps or scans it out yet.
+pub const DISPLAY_FB1: (usize, usize) = (DISPLAY_FB.0 + DISPLAY_FB.1 + FB_PAGE, 0x10_0000);
+/// Kernel PSRAM no service owns, below kcold (#743, 0x24_0000): the bring-up's targets live here (the `map.nc-store`
+/// scratch word, the hostile `kpsram` rows), so they never hit a framebuffer, an arena or kcold.
+pub const KERNEL_SPARE: (usize, usize) = (0x22_0000, 0x2_0000);
+const fn fb_ok(fb: (usize, usize)) -> bool {
+    fb.1 >= FB_BYTES && fb.0.is_multiple_of(FB_PAGE) && fb.1.is_multiple_of(FB_PAGE)
+}
+const _: () = assert!(fb_ok(DISPLAY_FB) && fb_ok(DISPLAY_FB1), "a framebuffer does not fit its whole MMU pages");
+const _: () = assert!(DISPLAY_FB.0 >= KERNEL_PSRAM.0 + FB_PAGE, "no K0 guard page below FB0");
+const _: () = assert!(DISPLAY_FB1.0 >= DISPLAY_FB.0 + DISPLAY_FB.1 + FB_PAGE, "no guard page between FB0 and FB1");
+const _: () = assert!(KERNEL_SPARE.0 >= DISPLAY_FB1.0 + DISPLAY_FB1.1, "the spare overlaps FB1");
+const _: () = assert!(KERNEL_SPARE.0 + KERNEL_SPARE.1 <= 0x24_0000, "the spare runs into kcold (#743)");
+const _: () = assert!(KERNEL_SPARE.0 + KERNEL_SPARE.1 <= KERNEL_PSRAM.0 + KERNEL_PSRAM.1, "outside kernel PSRAM");
 /// The link windows (#659, review-659-2b M2), physical `(offset, bytes)`: where app images are linked (`alloc_at`,
 /// `image::psram_place`). First-fit `alloc` never places a block in a window or within `GUARD` of one, so a heap or
 /// stack can never sit on an image's link address and the start order never decides whether an image can start.
-/// 2 MB each: 16 images of up to 64 KB text and 64 KB data at a 128 KB stride (the gap keeps the guards).
-pub const EXEC_LINK: (usize, usize) = (EXEC_ARENA.0, 0x20_0000);
-pub const DATA_LINK: (usize, usize) = (DATA_ARENA.0, 0x20_0000);
-/// The stride and largest region of the 16 link places in each window.
+/// 16 places of up to 64 KB text and 64 KB data at a 128 KB stride (the gap keeps the guards). Both windows start
+/// 1 MB-aligned (#741 (A): a later group of 8 places is one NAPOT block). DATA_LINK ends with its last place, so its
+/// guard stays clear of 0x80_0000, the first 8 MB NAPOT slot of the first-fit data band.
+pub const EXEC_LINK: (usize, usize) = (0x30_0000, 0x20_0000);
+pub const DATA_LINK: (usize, usize) = (0x60_0000, 0x1F_0000);
+/// The stride and largest region of the link places in each window.
 pub const LINK_STRIDE: usize = 0x2_0000;
 pub const LINK_REGION: usize = 0x1_0000;
+/// Link places in each window (kcore `life::PLACES`, v3/build.sh `PLACES`).
+pub const LINK_PLACES: usize = 16;
 const LINKS: [(usize, usize); 2] = [EXEC_LINK, DATA_LINK];
 const _: () = assert!(
-    EXEC_LINK.0 + EXEC_LINK.1 <= EXEC_ARENA.0 + EXEC_ARENA.1
+    EXEC_LINK.0 >= EXEC_ARENA.0
+        && EXEC_LINK.0 + EXEC_LINK.1 <= EXEC_ARENA.0 + EXEC_ARENA.1
+        && DATA_LINK.0 >= DATA_ARENA.0
         && DATA_LINK.0 + DATA_LINK.1 <= DATA_ARENA.0 + DATA_ARENA.1
 );
-const _: () = assert!(EXEC_LINK.1 / LINK_STRIDE >= 16 && DATA_LINK.1 / LINK_STRIDE >= 16);
+const _: () = assert!(
+    (LINK_PLACES - 1) * LINK_STRIDE + LINK_REGION <= EXEC_LINK.1
+        && (LINK_PLACES - 1) * LINK_STRIDE + LINK_REGION <= DATA_LINK.1,
+    "a window does not hold its places"
+);
 const _: () = assert!(
     LINK_STRIDE >= LINK_REGION + GUARD
-        && EXEC_LINK.0.is_multiple_of(LINK_STRIDE)
-        && DATA_LINK.0.is_multiple_of(LINK_STRIDE)
+        && EXEC_LINK.0.is_multiple_of(0x10_0000)
+        && DATA_LINK.0.is_multiple_of(0x10_0000)
 );
+const _: () = assert!(DATA_LINK.0 + DATA_LINK.1 + GUARD <= 0x80_0000, "DATA_LINK's guard reaches the 8 MB slot");
 /// A slot whose generation reaches this is retired, never reused: an old handle can never match again (review L1).
 const GEN_MAX: u32 = 0xFF_FFFF;
 /// App blocks at most: every owner can hold its `OWNER_BLOCKS` (review-659-2b L1). They take slots `0..APP_BLOCKS`.

@@ -175,7 +175,8 @@ impl Hw for Fake {
                     0
                 }
             }
-            // once running, SAR tracks the transfer (bench 2026-12-03: 0x48410200 a moment after the enable)
+            // once running, SAR tracks the transfer (bench 2026-12-03: 0x48410200 a moment after the enable, FB0 then at
+            // 0x4841_0000; #748 moved it to 0x4801_0000)
             video::CH0_SAR0 if self.scan_at.is_some() => self.regs.get(&addr).unwrap_or(&0) + 0x200,
             video::CH0_STATUS0 => match self.scan_at {
                 // 62.45 Hz: one block of FRAME_ITEMS every 16 013 us
@@ -265,7 +266,7 @@ impl Hw for Fake {
 }
 
 /// The framebuffer as the kernel hands it over: the cached alias of the reserved region, one frame of items.
-const SRC: video::Source = video::Source::for_test(0x4841_0000);
+const SRC: video::Source = video::Source::for_test(0x4801_0000);
 
 fn run(f: &mut Fake) -> (Result<Up, Fail>, Vec<Event>) {
     let mut evs = Vec::new();
@@ -683,7 +684,7 @@ fn scan_out_programs_reload_mode_from_the_framebuffer() {
     let (r, evs) = run(&mut f);
     r.unwrap();
     let Some(Event::Video(v)) = evs.iter().find(|e| matches!(e, Event::Video(_))) else { panic!() };
-    assert_eq!((v.sar.get(), v.dar, v.block_ts), (0x4841_0000, 0x5010_5000, 129_599));
+    assert_eq!((v.sar.get(), v.dar, v.block_ts), (0x4801_0000, 0x5010_5000, 129_599));
     assert_eq!(v.ctl, (0x001E_1B41, 0x0410_8840)); // ioc_blktfr: the frame counter
     assert_eq!((v.cfg.0 & 0xF, v.cfg.1), (0x5, 0x0A02_0001));
     assert_eq!((v.chen, v.mode_cfg, v.dpi_misc), (0x1, 0, 0x2FC1)); // the enable bits, as the bench read

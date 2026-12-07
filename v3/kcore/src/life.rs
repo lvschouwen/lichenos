@@ -11,12 +11,20 @@
 //! - **Accounting:** what ended how, what was reaped, how often a reap had to wait for core 1's acknowledgement, and
 //!   the memory counters (`Mem`) a run/kill loop must leave unchanged.
 use crate::image::Slot;
-use crate::palloc::{CACHED_BASE, DATA_LINK, EXEC_LINK, LINK_REGION, LINK_STRIDE};
+use crate::palloc::{CACHED_BASE, DATA_LINK, EXEC_LINK, LINK_PLACES, LINK_REGION, LINK_STRIDE};
 use crate::sched::End;
 
 /// Link places in each window.
-pub const PLACES: usize = EXEC_LINK.1 / LINK_STRIDE;
-const _: () = assert!(PLACES == DATA_LINK.1 / LINK_STRIDE && PLACES == 16);
+pub const PLACES: usize = LINK_PLACES;
+// Both windows hold exactly PLACES places: the last one ends inside the window and one more would not fit (#748:
+// DATA_LINK ends with its last place, so a window length divided by the stride no longer counts them).
+const _: () = assert!(
+    PLACES == 16
+        && (PLACES - 1) * LINK_STRIDE + LINK_REGION <= EXEC_LINK.1
+        && (PLACES - 1) * LINK_STRIDE + LINK_REGION <= DATA_LINK.1
+        && PLACES * LINK_STRIDE + LINK_REGION > EXEC_LINK.1
+        && PLACES * LINK_STRIDE + LINK_REGION > DATA_LINK.1
+);
 /// The quota of one process: its text and its data block.
 pub const QUOTA: usize = 2 * LINK_REGION;
 
@@ -327,9 +335,9 @@ mod tests {
 
     #[test]
     fn the_link_places_are_the_ones_build_sh_links() {
-        // v3/build.sh: PTEXT0=0x48000000 PDATA0=0x485C0000 PSTRIDE=0x20000 PLEN=0x10000 PLACES=16.
-        assert_eq!(link_slot(0), Some(Slot { text: 0x4800_0000, data: 0x485C_0000, len: 0x1_0000 }));
-        assert_eq!(link_slot(15), Some(Slot { text: 0x481E_0000, data: 0x487A_0000, len: 0x1_0000 }));
+        // v3/build.sh: PTEXT0=0x48300000 PDATA0=0x48600000 PSTRIDE=0x20000 PLEN=0x10000 PLACES=16 (#748).
+        assert_eq!(link_slot(0), Some(Slot { text: 0x4830_0000, data: 0x4860_0000, len: 0x1_0000 }));
+        assert_eq!(link_slot(15), Some(Slot { text: 0x484E_0000, data: 0x487E_0000, len: 0x1_0000 }));
         assert_eq!(link_slot(16), None);
     }
 

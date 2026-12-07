@@ -620,7 +620,7 @@ mod tests {
     }
 
     const SPINS: u32 = 100;
-    const FB: Option<(u32, u32)> = Some((0x4841_0000, 1440));
+    const FB: Option<(u32, u32)> = Some((0x4801_0000, 1440));
 
     fn flags(broken: bool, display_failed: bool) -> SyncFlags {
         let f = SyncFlags::new();

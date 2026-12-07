@@ -384,10 +384,10 @@ mod tests {
         assert_eq!(KernelBuf::new(0x4FF7_0000, 64, 8, &k, &PROCESS), Err(DmaError::ProcessMemory));
     }
 
-    // The P4 layout (#684): exec arena 0..0x40_0000, framebuffer 0x41_0000 + 1 MB, data arena from 0x5C_0000.
-    const EXEC: Span = Span::new(0x4800_0000, 0x4840_0000);
+    // The P4 layout (#748): framebuffer 0x1_0000 + 1 MB, exec arena 0x28_0000..0x54_0000, data arena from 0x5C_0000.
+    const EXEC: Span = Span::new(0x4828_0000, 0x4854_0000);
     const DATA: Span = Span::new(0x485C_0000, 0x4A00_0000);
-    const FB: Span = Span::new(0x4841_0000, 0x4851_0000);
+    const FB: Span = Span::new(0x4801_0000, 0x4811_0000);
 
     fn p4_map() -> DmaMap {
         DmaMap::new(
@@ -442,11 +442,11 @@ mod tests {
         assert_eq!(m.buf(FB.lo, 64, 8), Err(DmaError::ProcessMemory));
         assert_eq!(m.buf(FB.lo, FB.hi - FB.lo, FB_ALIGN), Err(DmaError::ProcessMemory));
         assert_eq!(m.buf(FB.hi - 64, 64, 8), Err(DmaError::ProcessMemory));
-        assert_eq!(m.buf(0x483F_F000, 64, 8), Err(DmaError::ProcessMemory)); // the exec arena's top page
+        assert_eq!(m.buf(0x4828_0000, 64, 8), Err(DmaError::ProcessMemory)); // the exec arena's bottom page
         let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
         let fb = m.display(cap).unwrap();
-        assert_eq!((fb.addr().get(), fb.region_len()), (0x4841_0000, 0x10_0000));
-        assert_eq!(fb.phys().get(), 0x41_0000);
+        assert_eq!((fb.addr().get(), fb.region_len()), (0x4801_0000, 0x10_0000));
+        assert_eq!(fb.phys().get(), 0x1_0000);
         assert!(!EXEC.touches(fb.addr().get() as u64, (fb.addr().get() + fb.region_len()) as u64));
         assert!(!DATA.touches(fb.addr().get() as u64, (fb.addr().get() + fb.region_len()) as u64));
     }
@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn a_region_smaller_than_a_frame_is_refused() {
         let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
-        let m = map_with_fb(Span::new(0x4841_0000, 0x4841_0000 + 0xF_0000));
+        let m = map_with_fb(Span::new(0x4801_0000, 0x4801_0000 + 0xF_0000));
         assert_eq!(m.display(cap), Err(DmaError::TooLong));
     }
 
@@ -481,9 +481,9 @@ mod tests {
 
     #[test]
     fn scanout_ranges_stay_inside_the_buffer() {
-        let b = ScanoutBuf { addr: 0x4841_0000, len: 0x10_0000 };
-        assert_eq!(b.range(0, 1440), Some((0x4841_0000, 1440)));
-        assert_eq!(b.range(0x10_0000 - 4, 4), Some((0x4850_FFFC, 4)));
+        let b = ScanoutBuf { addr: 0x4801_0000, len: 0x10_0000 };
+        assert_eq!(b.range(0, 1440), Some((0x4801_0000, 1440)));
+        assert_eq!(b.range(0x10_0000 - 4, 4), Some((0x4810_FFFC, 4)));
         assert_eq!(b.range(0x10_0000 - 4, 8), None);
         assert_eq!(b.range(0, 0), None);
         assert_eq!(b.range(u32::MAX, 2), None);
@@ -504,13 +504,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "the framebuffer touches process memory")]
     fn a_framebuffer_in_the_exec_arena_is_refused() {
-        let _ = map_with_fb(Span::new(core::hint::black_box(0x483F_0000), 0x4850_0000));
+        let _ = map_with_fb(Span::new(core::hint::black_box(0x4827_0000), 0x4837_0000));
     }
 
     #[test]
     #[should_panic(expected = "the framebuffer touches process memory")]
     fn a_framebuffer_in_the_data_arena_is_refused() {
-        let _ = map_with_fb(Span::new(core::hint::black_box(0x4850_0000), 0x485D_0000));
+        let _ = map_with_fb(Span::new(core::hint::black_box(0x485B_0000), 0x486B_0000));
     }
 
     #[test]
