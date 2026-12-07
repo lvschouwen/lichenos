@@ -14,8 +14,9 @@
 //! - `Flip`: which buffer is shown and which may be drawn. A queued flip counts as shown until the frame counter has
 //!   moved after it was queued; until then neither buffer may be drawn into.
 //!
-//! The service API mirrors `lichen-abi` `svc::gfx` (create, release, damage, present), with the caller's owner id on
-//! every call; ids are the compositor's, unique across owners, and every call checks the owner.
+//! The service API mirrors `lichen-abi` `svc::gfx` (create, release, damage, present), with the caller's owner (the
+//! kernel passes the process id) on every call; ids are the compositor's, unique across owners, and every call checks
+//! the owner.
 use crate::frame::{Frame, HEIGHT, WIDTH};
 
 /// Surfaces the compositor holds at once.

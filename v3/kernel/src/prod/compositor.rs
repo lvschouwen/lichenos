@@ -13,7 +13,10 @@
 //!    through `FrameMut` (rows written back). Never a wait for a frame boundary.
 //!
 //! The app-facing path is `create`, `release`, `damage`, `present`, `focus`, `owner_ended`: the gfx protocol's
-//! operations (lichen-abi `svc::gfx`) with the caller's owner id. A surface's pixels are a `SurfaceMem`, which today
+//! operations (lichen-abi `svc::gfx`) with the caller's owner. The owner is the client's process id (`ConnInfo.pid`
+//! of #625's in-kernel service calls; team-lead 2026-12-07, shared with the input service #633): one process with two
+//! connections is one owner, `focus` answers a pid, and `owner_ended` takes the pid of a process that ended. The test
+//! clients use pids 101 and 102, which no process has. A surface's pixels are a `SurfaceMem`, which today
 //! only the kernel's test clients make (a kernel PSRAM block each); #626's shared-memory grant becomes one: resolved
 //! to a base and length, pinned while the surface lives, revoked from the client on release or its end.
 use super::display;
