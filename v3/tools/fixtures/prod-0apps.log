@@ -1,14 +1,114 @@
-# SYNTHETIC: the prod-9apps capture with the apps removed, not a real zero-app run (replace at the combined flash, #642)
+# real capture: load-ram of prod de735c3a on the badge, 2026-12-07, the combined P4+C6 session (#711, #642)
 Connecting....
 Detecting chip type... ESP32-P4
+Loading '/home/lucas/badge/v3/load-ram.bin' to RAM...
+Downloading 111272 bytes at 0x4ff10000                                  0.0% 0/2 [0s] 
+Downloading 111272 bytes at 0x4ff10000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s] 
+Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━                 50.0% 1/2 [2s] 
+Downloading 25360 bytes at 0x4ff2c000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 2/2 [3s] 
+Loaded 2 segments from '/home/lucas/badge/v3/load-ram.bin' to RAM, executing at 0x4ff10000.
 
-lichen-v3 db36835f platform esp32p4 abi 1 prod
+lichen-v3 de735c3a platform esp32p4 abi 1 prod
 kernel: boot info a1=0x14; bootstate: nothing (no BootInfo: load-ram)
 pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
 pmp: discovery: 16 of 16 entries free, locked mask 0x0000
-kernel: mtime 39992257 Hz at boot (80057 ticks over 32029 SYSTIMER ticks)
+kernel: mtime 39990518 Hz at boot (80131 ticks over 32060 SYSTIMER ticks)
+clk: state src=0x0 root0=0x00000000 root1=0x00000000 root2=0x00010000 hp_reg0=0xc6677180 lp_reg0=0xc6600000 dcm_ctrl=0x00010000 dcdc_sw=0x1 dcm_vset_reg=0x00500000 uart0_clkdiv=0x800055
+clk: before: measured Some(39) MHz
+clk: regi2c BIAS DREG_1P1 [7:4] = 10, DREG_1P1_PVT [3:0] = 10 (bootloader_hardware_init)
+clk: regi2c DIG_REG force RTC/DIG dreg = 1, xpd RTC/DIG reg = 0; BIAS or_force_xpd_* = 0
+clk: efuse blk_version=3 active_hp_dbias=8 active_lp_dbias=5 -> hp dbias 24, lp dbias 25 (defaults 24/29)
+clk: hp active regulator xpd on: 0x50115028 mask 0x00040000 val 0x00040000 (IDF writes the same; was 0xc6677180)
+clk: hp active dbias: 0x50115028 mask 0xf8000000 val 0xc0000000 (IDF writes the same; was 0xc6677180)
+clk: lp active dbias: 0x5011509c mask 0xf8000000 val 0xc8000000 (IDF writes the same; was 0xc6600000)
+clk: hp_dbias_vol read back 24 -> dcm_vset 27
+clk: dcdc enable (done_force 0, on_req 1): 0x50115204 mask 0x00000081 val 0x00000001 (IDF writes the same; was 0x00010000)
+clk: dcdc switch not forced (force_pu 0, force_pd 0): 0x5011510c mask 0x00000003 val 0x00000000 (IDF writes the same; was 0x00000001)
+clk: hp dcm_vset: 0x50115018 mask 0x007c0000 val 0x006c0000 (IDF writes the same; was 0x00500000)
+clk: hand dbias control to the PMU (dbias_sel): 0x50115028 mask 0x00004000 val 0x00004000 (IDF writes the same; was 0xc6677180)
+clk: hp active regulator xpd off: 0x50115028 mask 0x00040000 val 0x00000000 (IDF writes the same; was 0xc6677180)
+clk: state src=0x0 root0=0x00000000 root1=0x00000000 root2=0x00010000 hp_reg0=0xc6637180 lp_reg0=0xce600000 dcm_ctrl=0x00100000 dcdc_sw=0x0 dcm_vset_reg=0x006c0000 uart0_clkdiv=0x800055
+clk: pmu_init HP active: 0x50115004 mask 0xffffffff val 0xffffffff (IDF writes the same; was 0xffffffff)
+clk: pmu_init HP active: 0x50115008 mask 0xffffffff val 0xffffffff (IDF writes the same; was 0xffffffff)
+clk: pmu_init HP active: 0x50115014 mask 0xffffffff val 0x7f800000 (IDF writes the same; was 0x00000000)
+clk: pmu_init HP active: 0x50115018 mask 0xfffc0000 val 0x02ec0000 (IDF writes the same; was 0x006c0000)
+clk: pmu_init HP active: 0x5011501c mask 0xffffffff val 0x010000a0 (IDF writes the same; was 0x00000000)
+clk: pmu_init HP active: 0x50115020 mask 0xffffffff val 0xffffffff (IDF writes the same; was 0x00000000)
+clk: pmu_init HP active: 0x50115024 mask 0xfc000000 val 0x08000000 (IDF writes the same; was 0x00000000)
+clk: pmu_init HP active: 0x50115030 mask 0x80000000 val 0x80000000 (IDF writes the same; was 0x80000000)
+clk: pmu_init HP active: 0x5011512c mask 0x00030000 val 0x00020000 (IDF writes the same; was 0x00000000)
+clk: pmu_init HP active: 0x50115000 mask 0xffffffff val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: pmu_init HP active: 0x50115010 mask 0x3f000000 val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: pmu_init HP active: 0x50115028 mask 0x07830000 val 0x00000000 (IDF writes the same; was 0xc6637180)
+clk: pmu_init HP active: 0x5011502c mask 0xfc000000 val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: pmu_init LP active: 0x501150ac mask 0xffffffff val 0x70000000 (IDF writes the same; was 0x40000000)
+clk: pmu_init LP active: 0x5011509c mask 0x07a00000 val 0x00000000 (IDF writes the same; was 0xce600000)
+clk: pmu_init LP active: 0x501150a0 mask 0xfc000000 val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: pmu_init LP active: 0x501150a8 mask 0xffffffff val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: pmu_init LP active: 0x501150bc mask 0x80000000 val 0x00000000 (IDF writes the same; was 0x80000000)
+clk: eFuse lp_dcdc_dbias_vol_gap field 7 -> PVT offset byte 0x11
+clk: pvt set: 0x500e60c0 mask 0x00000020 val 0x00000020 (IDF writes the same; was 0x00000100)
+clk: pvt clear: 0x500e60c0 mask 0x00000020 val 0x00000000 (IDF writes the same; was 0x00000120)
+clk: pvt set: 0x500e602c mask 0x00000001 val 0x00000001 (IDF writes the same; was 0x00000115)
+clk: pvt set: 0x500e6018 mask 0x02000000 val 0x02000000 (IDF writes the same; was 0x7c7f001f)
+clk: pvt clear: 0x5009e064 mask 0x80000000 val 0x00000000 (IDF writes the same; was 0x7fff8000)
+clk: delay 1 us
+clk: pvt: 0x5009e034 mask 0xfe000000 val 0x62000000 (IDF writes the same; was 0x81020400)
+clk: pvt: 0x5009e034 mask 0x01fc0000 val 0x00d40000 (IDF writes the same; was 0x63020400)
+clk: pvt: 0x5009e03c mask 0x0001ffff val 0x00011fff (IDF writes the same; was 0x00000000)
+clk: pvt: 0x5009e040 mask 0x0001ffff val 0x00017fff (IDF writes the same; was 0x00000000)
+clk: pvt: 0x5009e044 mask 0x0001ffff val 0x00010000 (IDF writes the same; was 0x00000000)
+clk: pvt: 0x5009e050 mask 0x000007ff val 0x00000024 (IDF writes the same; was 0x00000000)
+clk: pvt: 0x5009e054 mask 0x000007ff val 0x00000005 (IDF writes the same; was 0x00000000)
+clk: pvt: 0x5009e058 mask 0x000007ff val 0x00000427 (IDF writes the same; was 0x00000000)
+clk: pvt: 0x5009e064 mask 0x7fff8000 val 0x7fff8000 (IDF writes the same; was 0x7fff8000)
+clk: pvt: 0x500e60a4 mask 0x00ff0000 val 0x00010000 (IDF writes the same; was 0x00000404)
+clk: pvt: 0x500e60a8 mask 0x000000ff val 0x00000001 (IDF writes the same; was 0x007fc000)
+clk: pvt set: 0x500e60a4 mask 0x01000000 val 0x01000000 (IDF writes the same; was 0x00010404)
+clk: pvt set: 0x500e60a8 mask 0x00000100 val 0x00000100 (IDF writes the same; was 0x007fc001)
+clk: pvt set: 0x500e60a8 mask 0x00000200 val 0x00000200 (IDF writes the same; was 0x007fc101)
+clk: pvt set: 0x500e60a8 mask 0x00000400 val 0x00000400 (IDF writes the same; was 0x007fc301)
+clk: pvt set: 0x500e60a8 mask 0x00000800 val 0x00000800 (IDF writes the same; was 0x007fc701)
+clk: pvt: 0x5009e1c8 mask 0x00000003 val 0x00000001 (IDF writes the same; was 0x00000000)
+clk: pvt: 0x5009e108 mask 0x000003fc val 0x00000290 (IDF writes the same; was 0x7f800050)
+clk: pvt: 0x5009e10c mask 0x000003fc val 0x00000274 (IDF writes the same; was 0x00000050)
+clk: pvt: 0x5009e050 mask 0x00010000 val 0x00010000 (IDF writes the same; was 0x00000024)
+clk: pvt: 0x5009e050 mask 0x0000f800 val 0x00000800 (IDF writes the same; was 0x00010024)
+clk: pvt: 0x5009e054 mask 0x00010000 val 0x00010000 (IDF writes the same; was 0x00000005)
+clk: pvt: 0x5009e054 mask 0x0000f800 val 0x00000800 (IDF writes the same; was 0x00010005)
+clk: pvt: 0x5009e058 mask 0x00010000 val 0x00010000 (IDF writes the same; was 0x00000427)
+clk: pvt: 0x5009e058 mask 0x0000f800 val 0x00000800 (IDF writes the same; was 0x00010427)
+clk: pvt set: 0x500e60a4 mask 0x01000000 val 0x01000000 (IDF writes the same; was 0x01010404)
+clk: pvt set: 0x50115028 mask 0x00008000 val 0x00008000 (IDF writes the same; was 0xc0607180)
+clk: pvt set: 0x5009e030 mask 0x00000100 val 0x00000100 (IDF writes the same; was 0x00000000)
+clk: pvt set: 0x5009e108 mask 0x00000001 val 0x00000001 (IDF writes the same; was 0x7f800290)
+clk: delay 10 us
+clk: pvt clear: 0x50115028 mask 0x00004000 val 0x00000000 (IDF writes the same; was 0xc06077b0)
+clk: pvt clear: 0x50115028 mask 0x00008000 val 0x00000000 (IDF writes the same; was 0xc06037b0)
+clk: pvt set: 0x5009e064 mask 0x80000000 val 0x80000000 (IDF writes the same; was 0x7fff8000)
+clk: delay 50 us
+clk: delay 1000 us
+clk: state src=0x0 root0=0x00000000 root1=0x00000000 root2=0x00010000 hp_reg0=0xc06037c0 lp_reg0=0xc8400000 dcm_ctrl=0x00100000 dcdc_sw=0x0 dcm_vset_reg=0x02ec0000 uart0_clkdiv=0x800055
+clk: cpll power (xpd cpll + i2c): 0x501150cc mask 0x08800000 val 0x08800000 (IDF writes the same; was 0x00000000)
+clk: cpll clock gate open: 0x501150cc mask 0x00020000 val 0x00020000 (IDF writes the same; was 0x00000000)
+clk: cpu source XTAL: 0x50111040 mask 0x00000003 val 0x00000000 (IDF writes the same; was 0x1ffffffc)
+clk: cpu div 1: 0x500e6004 mask 0x1fffffe0 val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: mem div 1: 0x500e6008 mask 0x000000ff val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: sys div 1: 0x500e6008 mask 0xff000000 val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: apb div 1: 0x500e600c mask 0x00ff0000 val 0x00000000 (IDF writes the same; was 0x00010000)
+clk: cpll calibration start: 0x500e60bc mask 0x00000008 val 0x00000000 (IDF writes the same; was 0x00000044)
+clk: regi2c CPLL ref_div reg2 = 0x50, div reg3 = 0x9 (360 MHz), dcur reg6 = 0x73 (IDF clk_ll_cpll_set_config, rev >= 1)
+clk: cpll calibration stop: 0x500e60bc mask 0x00000008 val 0x00000008 (IDF writes the same; was 0x00000044)
+clk: apb div 2: 0x500e600c mask 0x00ff0000 val 0x00010000 (IDF writes the same; was 0x00000000)
+clk: sys div 1: 0x500e6008 mask 0xff000000 val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: mem div 2: 0x500e6008 mask 0x000000ff val 0x00000001 (IDF writes the same; was 0x00000000)
+clk: cpu div 1: 0x500e6004 mask 0x1fffffe0 val 0x00000000 (IDF writes the same; was 0x00000000)
+clk: cpu source CPLL: 0x50111040 mask 0x00000003 val 0x00000001 (IDF writes the same; was 0x1ffffffc)
+clk: state src=0x1 root0=0x00000000 root1=0x00000001 root2=0x00010000 hp_reg0=0xc06037c0 lp_reg0=0xc8400000 dcm_ctrl=0x00100000 dcdc_sw=0x0 dcm_vset_reg=0x02ec0000 uart0_clkdiv=0x800055
 clk: after: measured Some(359) MHz
-kernel: CPU 359 MHz, mtime 360013250 Hz (clock generation 1 -> 2, switch 239644 us by SYSTIMER)
+clk: ROM delay scale 360 MHz (ets_update_cpu_frequency), measured Some(359) MHz against SYSTIMER: agree
+kernel: CPU 359 MHz, mtime 359992000 Hz (clock generation 1 -> 2, switch 241098 us by SYSTIMER)
+CHECK l2.line PASS size_reg=0x400 block_reg=0x10 (ROM's 0x8), want 256 KB / 128 B lines
 psram: ldo: efuse blk_version=3 vo2_dref=12 vo2_mul=2; programming dref=12 mul=2 for 1800 mV on channel 2
 psram: ldo: now xpd=1 sw_owner=1 tieh=0 dref=12 mul=2
 psram: mpll: configured 480 MHz, analog registers read back 480 MHz
@@ -16,18 +116,46 @@ psram: ctrl: module clock on, reset, MPLL source, bus clock 480 / 4 = 120 MHz (w
 psram: chip: modes before: mr0=0x28 mr1=0x8d mr2=0xdf mr3=0xa0 mr4=0x40 mr8=0x4b
 psram: chip: vendor=0xd density=7 (32 MB) good_die=6 mr0=0x28 mr4=0x40 (refresh=0) mr8=0x4b
 psram: ctrl: AXI dummies rd 18 wr 8 bits, SPIMEM2+0x40 = 0x01f7c479 read back
-psram: tune: phase eye [true, true, true, true]; phase id 0 (run 4), delay line id 13 data 0 dqs 2 (run 27); good reads of 100 per delay line: [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 66, 0, 0, 0]
-kernel: PSRAM up at 120 MHz, mapped
+psram: tune: phase eye [true, true, true, true]; phase id 0 (run 4), delay line id 13 data 0 dqs 2 (run 27); good reads of 100 per delay line: [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 9, 0, 0, 0]
+kernel: PSRAM up at 120 MHz, mapped, 32 MB
 kernel: APM sealed for U on both cores, no pad on CORE_GPIO
-core1: up, mhartid=1 mtvec=0x4ff10903; its own PMA and PMP follow
+CHECK c6.strap PASS gpio13 level=1
+CHECK c6.en PASS gpio12 level=1
+CHECK disp.fb PASS addr=0x48410000 phys=0x410000 frame=1036800 region=1048576 orientation + bars, uncached mark=0x4c494348 probes=[f800f800, ffe0ffe0, ffffffff, f800f800, 00000000, 0000ffff] (want f800f800 ffe0ffe0 ffffffff f800f800 00000000 0000ffff)
+CHECK disp.ldo PASS vo3 2500 mV blk=3 k=0x9d vos=0x22 c=0x22 dref=11 mul=5 ldo=0x40200000->0x40200180 ana=0xa0000000->0xb6800000
+CHECK disp.spll INFO imm_hp_ck_power <- 0x11000000, 0x00040000 (write-trigger; lock is the proof)
+CHECK disp.clk PASS ref1=0x58170503 ref2=0x00000115 peri02=0x00000000 peri03=0x000004a3 (240m on, 20m on div 23, dphy src f20m, dpi f240m/5 on)
+CHECK disp.dsi.id PASS version=0x3134312a brg_dma_req_cfg=0x00000080
+CHECK disp.phy PASS pll m=50 n=1 hsfreq=0x2a 1000 Mbps x2 phy_rstz=0xf lock 30 us stop 34 us status=0x000015bd
+CHECK disp.rst PASS gpio17 pulse 5/10/120 ms, reads 0 after, 135008 us
+CHECK disp.host PASS mode=0x1 lpclk=0x3 tmr=0x00320068 tmr_lpclk=0x002e0080 pckhdl=0x19 clkmgr=0x0d07 to_cnt=0x7fff rd_time=6000 if=0x3f01 cmd_mode=0x010f7f02
+CHECK disp.id.rddid INFO 0x04 -> [38, 21, 1f] in 39 us st0=0x0 st1=0x0 stale=0 extra=0
+CHECK disp.id.rdid1 INFO 0xda -> [38] in 36 us st0=0x0 st1=0x0 stale=0 extra=0
+CHECK disp.id.rdid2 INFO 0xdb -> [21] in 36 us st0=0x0 st1=0x0 stale=0 extra=0
+CHECK disp.id.rdid3 INFO 0xdc -> [1f] in 36 us st0=0x0 st1=0x0 stale=0 extra=0
+CHECK disp.pm INFO 0x0a -> [08] in 36 us st0=0x0 st1=0x0 stale=0 extra=0
+CHECK disp.wr.colmod PASS 0x3a 1 params in 7 us st0=0x0 st1=0x0
+CHECK disp.wr.madctl PASS 0x36 1 params in 6 us st0=0x0 st1=0x0
+CHECK disp.wr.caset PASS 0x2a 4 params in 12 us st0=0x0 st1=0x0
+CHECK disp.rb.colmod PASS 0x0c -> [50] in 36 us st0=0x0 st1=0x0 stale=0 extra=0
+CHECK disp.rb.madctl PASS 0x0b -> [00] in 36 us st0=0x0 st1=0x0 stale=0 extra=0
+CHECK disp.init PASS madctl 00, colmod 55, bono table to sleep out (display on waits for video): 25 cmds in 250628 us (slowest 92 us) st0=0x0 st1=0x0
+CHECK disp.pm.init PASS rddpm [98] (want 98) in 33 us stale=0
+CHECK disp.dma PASS reload sar=0x48410000 dar=0x50105000 block_ts=129599 ctl=0x001e1b41/0x040f87c0 cfg=0x5/0x0a020001 chen=0x1 mode=0 dpi_misc=0x2fc1
+CHECK disp.on PASS 0x29 in video mode in 50012 us st0=0x0 st1=0x0
+CHECK disp.scan PASS fps=62.99 blocks=63 wraps=0 in 1000001 us changes=0 last=129599 fifo_changes=472402 max_gap=2 us underrun=0 (start 0) dsi_st1=0x0 (start 0x0) dma_st=0x0 common=0x0 fifo=921
+CHECK disp.state PASS scan-out running, display on, orientation + bars (healthy), stage 5, bring-up 1512375 us
+kernel: core 1 at boot: clk_ctrl0=0xe6df97af rst_en0=0x00000100 pmu_sw_stall=0x00000000 corestalled_st=0x00000000 boot_addr=0x00000000 reset_cause=0x021060c1 (core 1 0x1): held in reset (power-on state); clock src 0x0 (0 XTAL, 1 CPLL) root0=0x00000000 root1=0x00000000 root2=0x00010000
+core1: up, mhartid=1 mtvec=0x4ff10a03; its own PMA and PMP follow
 pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
 pmp: discovery: 16 of 16 entries free, locked mask 0x0000
+kernel: core 1 start: stall code found 0x00, unstall true clock_on true release true, 0 stall-bit polls, still stalled 0x00000000
 kernel: 0 apps in PSRAM, 0 KB in 0 blocks
 kernel ready: 0 apps on core 1, core 0 serves
 kernel: no crash record
 kernel: load-ram: RWDT not armed, a crash parks (no reset, nothing stored)
+kernel: status screen up, drawn and written back in 38616 us
 kernel: healthy for 10 s: no confirm (load-ram: the stage's backstop is left alone)
 
-load-ram: followed for 60 s
+--- capture banner_ms=200 ready_ms=2052
 Hard resetting via RTS pin...
-load-ram: hard reset sent, the badge boots its active slot
