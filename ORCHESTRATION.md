@@ -66,12 +66,12 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
 ## Live (2026-12-07 ~10:00, continuous orchestration resumed)
-- Plan and open state: the latest comment on #724. Lanes (records in `~/.local/state/lichen-orch/lanes`):
-  - wt-1 `test/720-combined-bench` (de735c3a): impl-720 runs the combined bench, phase 1 (P4 rows #695 #696 #700 #703 #711 #623/#624, c6 status/info/sdio, c6img bundle check). No `c6 write c6img` until #733 is merged and lichen-bench is reinstalled; main sends the go.
-  - wt-2 `fix/733-capture-reset-window`: impl-733 (Sonnet). Then merge, `tools/agent-bench-install.sh`, check the installed source line, and send impl-720 the go for the write.
-  - wt-3 `feat/625-handles-ipc-timers`: impl-625 (Opus); Opus review before merge.
-  - rev-sdk (read-only): SDK vs ABI and #627 done-when; findings go to impl-625.
-- Next ready: #628 (with #731) when wt-2 frees; then #626 after #625; #630 kernel integration (with #727) after #628.
+- Plan and open state: the latest comments on #724 and #642. Owner C6 directive 2026-12-07 (on #642): single C6 slot, P4-owned install (#734), Rust stage and kernel (#735), Rust SDIO slave (#736), #723 cancelled. Lane records are in `~/.local/state/lichen-orch/lanes`.
+  - wt-1 `test/720-combined-bench`: impl-720, combined bench. Phase 1 done (#711 #703 #623/#624 #695/#696 pass, #700 FAIL at 25.8 fps). Phase 2: the ref-slave c6img write (in flight since 10:13 CET). No further C6 write without main's go; fallback bundle to be recorded on #720. Then wt-1 → #735 (Opus).
+  - wt-2 `feat/628-irq-routing`: impl-628 (Opus). Wake-and-poll delivery on core 0, check-a rows, #731 folded in.
+  - wt-3 `feat/625-handles-ipc-timers`: impl-625 (Opus). Group (a) time/handles/notify/timer, plus the rev-627-abi fixes; group (b) IPC + SVC through core 0 (decision 7 kept).
+  - wt-4 `feat/636-link-deltas`: impl-636 (Sonnet, then an Opus review). v3/link plus vectors only; merges first as the agreed interface.
+- Queued: #734 after #625 merges; a #700 fix lane (from the bench breakdown); #626 after #625; #630 kernel integration (with #727) after #628. Closures pending the bench report: #718 #719 #722 #720, plus #711 #703 #623 #624 #695 #696.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on origin/v3.
 - A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase.
 - #648 experiment parked on origin/exp/648-prefetch, not for merge.
