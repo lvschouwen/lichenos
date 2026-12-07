@@ -171,6 +171,13 @@ impl<const N: usize> Handles<N> {
         t.iter().position(|e| e.kind != 0 && e.kind != RESERVED).map(|i| (t[i].gen as usize) << 8 | i)
     }
 
+    /// What every live handle of `owner` names (leak checks: each is one reference).
+    pub fn entries(&self, owner: usize) -> impl Iterator<Item = Obj> + '_ {
+        self.t.get(owner).into_iter().flatten().filter_map(|e| {
+            Some(Obj { kind: Kind::from_u8(e.kind)?, rights: e.rights as u32, object: e.object, badge: e.badge })
+        })
+    }
+
     // ---- reservations (#625 group b): an IPC commit can never fail for want of a slot ----
 
     /// Take a free entry of `owner` for a handle that may arrive later (a receive's, or a connection's): counted
@@ -331,7 +338,7 @@ mod tests {
         assert_eq!(h.reserve(0), None, "at the quota: the reservation counts");
         assert_eq!(h.open(0), err::EMFILE);
         assert_eq!(h.first_of(0), Some(a), "a reservation is not a handle");
-        let v = (h.gen_of(0, r) << 8 | r as usize) as usize;
+        let v = h.gen_of(0, r) << 8 | r as usize;
         assert_eq!(h.get(0, v), None);
         assert_eq!(h.close(0, v), err::EBADF);
         let f = h.fill(0, r, Kind::Notify, SIGNAL, 3, 0);

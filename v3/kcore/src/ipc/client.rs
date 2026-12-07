@@ -108,6 +108,11 @@ impl<const P: usize> Client<P> {
         self.pend.get(p).is_some_and(|x| x.kind.is_some())
     }
 
+    /// The handle place `p` has lent to its call in flight (leak checks: one reference until the answer).
+    pub fn lent(&self, p: usize) -> Option<Obj> {
+        self.pend.get(p).and_then(|x| x.lent).map(|l| l.0)
+    }
+
     /// Place `p`'s process ended. True if a call was in flight: the kernel asks the router to withdraw it (EPIPE).
     pub fn orphan(&mut self, p: usize) -> bool {
         match self.pend.get_mut(p) {
