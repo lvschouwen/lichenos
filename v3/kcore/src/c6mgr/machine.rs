@@ -1,7 +1,7 @@
 //! The manager's step machine: boot check, install session, release rule, bounds, runtime re-handshake, diag.
 use super::plan::{Plan, MAX_PARTS};
 use super::record::{next_sector, Install, Record};
-use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, TRIES_PER_BOOT};
+use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
 use crate::c6rom::Part;
 
 /// What the kernel does next. Every action but `Idle` and `Hold` is answered by exactly one `Event`.
@@ -162,10 +162,11 @@ enum Phase {
     Write(usize),
     Clear,
     Release(Via),
-    /// Released after every part matched with no ID before: ask again before calling it hung.
-    ConfirmRelease,
-    ConfirmHello,
-    ConfirmUart,
+    /// Released onto an image verified in the ROM (installed, or every part matched): ask the booted image for its
+    /// ID, so link, seen and hung describe it.
+    ConfirmRelease(Via),
+    ConfirmHello(Via),
+    ConfirmUart(Via),
     Running,
     Rehandshake,
     Held,
@@ -189,6 +190,8 @@ pub struct Manager {
     order_n: usize,
     /// Sessions the record will hold once the session's record is written.
     session: u8,
+    /// Sessions the record will hold across fw_ids (`SESSIONS_TOTAL`).
+    total: u8,
     tries: u8,
     last_rehs: Option<u64>,
     rehs_due: bool,
@@ -229,6 +232,7 @@ impl Manager {
             order: [0; MAX_PARTS],
             order_n: 0,
             session: 0,
+            total: 0,
             tries: 0,
             last_rehs: None,
             rehs_due: false,
@@ -265,7 +269,13 @@ impl Manager {
             return None;
         }
         self.force = true;
+        // A flash this boot erased and then verified whole, with the record clear, is as good as one never touched:
+        // a refused `c6 install` may release it again (rev-734 L3).
+        if !self.marker() && self.all_verified() {
+            self.erased = false;
+        }
         self.verified = 0;
+        self.diag.written = 0;
         self.mismatch = 0;
         self.tries = 0;
         self.diag.state = State::Checking;
@@ -290,9 +300,9 @@ impl Manager {
             (Phase::Write(pos), Event::Done(r)) => self.on_write(pos, r),
             (Phase::Clear, Event::Record(ok)) => self.on_clear(ok),
             (Phase::Release(via), Event::Released) => self.running(via),
-            (Phase::ConfirmRelease, Event::Released) => self.go(Phase::ConfirmHello, Action::Hello),
-            (Phase::ConfirmHello, Event::Hello(h)) => self.on_confirm_hello(h),
-            (Phase::ConfirmUart, Event::UartId(u)) => self.on_confirm_uart(u),
+            (Phase::ConfirmRelease(via), Event::Released) => self.go(Phase::ConfirmHello(via), Action::Hello),
+            (Phase::ConfirmHello(via), Event::Hello(h)) => self.on_confirm_hello(via, h),
+            (Phase::ConfirmUart(via), Event::UartId(u)) => self.on_confirm_uart(via, u),
             (Phase::Rehandshake, Event::Hello(h)) => self.on_rehandshake(h),
             _ => {
                 debug_assert!(false, "c6mgr: {ev:?} does not answer {:?}", self.pending);
@@ -309,6 +319,11 @@ impl Manager {
     pub fn c6_reset(&mut self, now_ms: u64) -> Option<Action> {
         self.diag.resets = self.diag.resets.saturating_add(1);
         self.diag.link_up = false;
+        if self.phase == Phase::Rehandshake {
+            // the C6 reset again while its HELLO is awaited: that answer may be lost, so run another after the gap
+            self.rehs_due = true;
+            return None;
+        }
         if self.phase != Phase::Running {
             return None;
         }
@@ -338,6 +353,12 @@ impl Manager {
 
     fn all_parts(&self) -> u8 {
         self.plan.map_or(0, |p| ((1u16 << p.len()) - 1) as u8)
+    }
+
+    /// Every part's ROM MD5 matched, or verified after its write, this boot.
+    fn all_verified(&self) -> bool {
+        let all = self.all_parts();
+        all != 0 && self.verified & all == all
     }
 
     fn fw_matches(&self, id: u32, major: Option<u8>) -> bool {
@@ -426,17 +447,23 @@ impl Manager {
             if self.marker() {
                 return self.clear();
             }
-            return self.confirm();
+            return self.confirm(Via::Md5);
         }
-        let used = match self.rec {
-            Some((_, r)) if r.installing() && r.fw_id == plan.fw_id && !self.force => r.sessions,
-            _ => 0,
+        let (used, total) = match self.rec {
+            _ if self.force => (0, 0),
+            Some((_, r)) if r.installing() => (if r.fw_id == plan.fw_id { r.sessions } else { 0 }, r.total),
+            _ => (0, 0),
         };
         self.diag.sessions = used;
         if used >= SESSIONS_PER_FW {
             return self.hold("exhausted");
         }
+        // a P4 flipping between slots with different pairs resets the per-fw_id count; this one it does not
+        if total >= SESSIONS_TOTAL {
+            return self.hold("exhausted_total");
+        }
         self.session = used + 1;
+        self.total = total + 1;
         self.set_order(plan);
         self.go(Phase::Parts, Action::CheckParts { mask: self.mismatch | (1 << plan.commit()) })
     }
@@ -454,49 +481,53 @@ impl Manager {
     }
 
     /// A later try's MD5 pass (from its fresh ROM entry) is in: everything matching needs only the clear; otherwise
-    /// the try writes what differs now, so a part the first try wrote and verified is not written again. Its
-    /// CheckParts covered the first write set; a part outside it that differs now was damaged on the C6's side and
-    /// is checked as it is sent (`Job::Write` CRCs the bytes again).
+    /// the try writes what differs now, so a part the first try wrote and verified is not written again. What
+    /// differs now is checked against the P4's copy first, as the first try's set was (rev-734 L4).
     fn recheck_done(&mut self, plan: &Plan) -> Action {
         if self.mismatch == 0 {
             return self.clear();
         }
         self.set_order(plan);
-        self.erase_commit(plan)
+        self.go(Phase::Parts, Action::CheckParts { mask: self.mismatch | (1 << plan.commit()) })
     }
 
-    /// Release a C6 whose every part matched although it gave no ID, then ask once more: only a freshly booted image
-    /// that still gives none is hung (a C6 a P4 reset left in its ROM loader gives none before the release).
-    fn confirm(&mut self) -> Action {
-        match self.release(Via::Md5) {
-            Action::Release => self.go(Phase::ConfirmRelease, Action::Release),
+    /// Release onto an image verified in the ROM, then ask the freshly booted image for its ID: link, seen and hung
+    /// describe what runs now (a C6 a P4 reset left in its ROM loader gave none before the release).
+    fn confirm(&mut self, via: Via) -> Action {
+        match self.release(via) {
+            Action::Release => self.go(Phase::ConfirmRelease(via), Action::Release),
             a => a,
         }
     }
 
-    fn on_confirm_hello(&mut self, h: Option<(u32, u8)>) -> Action {
+    fn on_confirm_hello(&mut self, via: Via, h: Option<(u32, u8)>) -> Action {
         match h {
             Some((id, major)) => {
                 self.diag.seen = Some(id);
                 self.diag.link_up = self.fw_matches(id, Some(major));
-                self.running(if self.diag.link_up { Via::Hello } else { Via::Md5 })
+                self.running(via)
             }
-            None => self.go(Phase::ConfirmUart, Action::UartId),
+            None => self.go(Phase::ConfirmUart(via), Action::UartId),
         }
     }
 
-    fn on_confirm_uart(&mut self, u: Option<u32>) -> Action {
+    /// No HELLO from the image just verified: without a UART ID either, it is hung. Reported, never reflashed.
+    fn on_confirm_uart(&mut self, via: Via, u: Option<u32>) -> Action {
         if let Some(id) = u {
             self.diag.seen = Some(id);
         }
         self.diag.hung = u.is_none();
-        self.running(if u.is_some() { Via::Uart } else { Via::Md5 })
+        self.running(via)
     }
 
     fn on_parts(&mut self, r: Result<(), &'static str>) -> Action {
         let (Ok(()), Some(plan)) = (r, self.plan) else { return self.refused(r.err().unwrap_or("no_plan")) };
+        if self.tries > 0 {
+            return self.erase_commit(&plan);
+        }
         let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
-        let record = Record { seq, install: Install::Installing, fw_id: plan.fw_id, sessions: self.session };
+        let record =
+            Record { seq, install: Install::Installing, fw_id: plan.fw_id, sessions: self.session, total: self.total };
         self.diag.state = State::Installing;
         self.go(Phase::Begin, Action::WriteRecord { sector: next_sector(self.rec), record })
     }
@@ -585,7 +616,7 @@ impl Manager {
     fn clear(&mut self) -> Action {
         let Some(plan) = self.plan else { return self.refused("no_plan") };
         let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
-        let record = Record { seq, install: Install::Clean, fw_id: plan.fw_id, sessions: 0 };
+        let record = Record { seq, install: Install::Clean, fw_id: plan.fw_id, sessions: 0, total: 0 };
         self.go(Phase::Clear, Action::WriteRecord { sector: next_sector(self.rec), record })
     }
 
@@ -597,14 +628,14 @@ impl Manager {
             _ => self.diag.reason = Some("record_clear"),
         }
         let via = if self.diag.written > 0 { Via::Installed } else { Via::Md5 };
-        self.release(via)
+        self.confirm(via)
     }
 
     /// The check or session ended without a verified image: release the C6 onto its old, whole flash where the
     /// release rule allows it (nothing erased this boot, no record set), else hold it.
     fn refused(&mut self, t: &'static str) -> Action {
         self.diag.reason = Some(t);
-        if self.marker() || self.erased {
+        if (self.marker() || self.erased) && !self.all_verified() {
             return self.hold(t);
         }
         self.release(Via::Unchecked)
@@ -612,8 +643,7 @@ impl Manager {
 
     /// Every release goes through the rule; a path that reached here without it holds instead.
     fn release(&mut self, via: Via) -> Action {
-        let all = self.all_parts();
-        let rule = (!self.erased && !self.marker()) || (all != 0 && self.verified & all == all);
+        let rule = (!self.erased && !self.marker()) || self.all_verified();
         if !rule {
             return self.hold("unverified");
         }

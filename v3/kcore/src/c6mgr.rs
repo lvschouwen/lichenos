@@ -32,7 +32,7 @@
 //!
 //! # Bounds (plan decision e)
 //! Per P4 boot one install session of at most `TRIES_PER_BOOT` tries (`FAST_BAUD`, then `ROM_BAUD` from a fresh ROM
-//! entry); at most `SESSIONS_PER_FW` sessions per fw_id across boots. Then the C6 is held in its ROM loader (dark, no
+//! entry); at most `SESSIONS_PER_FW` sessions per fw_id across boots, `SESSIONS_TOTAL` across fw_ids. Then the C6 is held in its ROM loader (dark, no
 //! TX) and reported until `Manager::install` (the `c6 install` command) or a different fw_id. A runtime C6 reset gets
 //! a re-handshake (a HELLO), never a ROM entry or reflash, at most once per `REHANDSHAKE_GAP_MS`.
 mod machine;
@@ -47,6 +47,9 @@ pub use record::{Install, Record};
 pub const TRIES_PER_BOOT: u8 = 2;
 /// Install sessions per fw_id across boots before the C6 is held (plan decision e).
 pub const SESSIONS_PER_FW: u8 = 3;
+/// Install sessions across fw_ids since the C6 last verified (rev-734 L2): a P4 flipping between two slots whose
+/// pairs keep failing would reset the per-fw_id count on every flip. Two fw_ids' worth.
+pub const SESSIONS_TOTAL: u8 = 2 * SESSIONS_PER_FW;
 /// The first try's rate: the ROM's own CHANGE_BAUDRATE at 921600, proven by the #720 write drill.
 pub const FAST_BAUD: u32 = 921_600;
 /// The ROM loader's rate after reset; the second try stays at it.

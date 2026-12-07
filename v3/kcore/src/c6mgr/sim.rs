@@ -94,6 +94,8 @@ pub struct Sim {
     pub boot_resets: u32,
     pub boot_writes: u32,
     pub boot_releases: u32,
+    /// The masks `check_parts` was asked for this boot.
+    pub boot_checks: Vec<u8>,
     // all boots
     pub total_erases: u32,
 }
@@ -121,6 +123,7 @@ impl Sim {
             boot_resets: 0,
             boot_writes: 0,
             boot_releases: 0,
+            boot_checks: Vec::new(),
             total_erases: 0,
         };
         s.power_on();
@@ -156,6 +159,7 @@ impl Sim {
         self.boot_resets = 0;
         self.boot_writes = 0;
         self.boot_releases = 0;
+        self.boot_checks.clear();
     }
 
     fn ident(&self) -> Option<u32> {
@@ -265,7 +269,8 @@ impl Edges for Sim {
         Ok(m)
     }
 
-    fn check_parts(&mut self, _plan: &Plan, _mask: u8) -> Result<(), &'static str> {
+    fn check_parts(&mut self, _plan: &Plan, mask: u8) -> Result<(), &'static str> {
+        self.boot_checks.push(mask);
         if self.parts_bad {
             return Err("part_crc");
         }

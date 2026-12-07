@@ -52,7 +52,7 @@ fn the_install_order_is_record_erase_parts_commit_clear_release() {
         a = m.next(sim.exec(plan.as_ref(), a).unwrap());
     }
     let p = plan_of(B);
-    let rec = |seq, install, sessions| Record { seq, install, fw_id: B.fw, sessions };
+    let rec = |seq, install, sessions| Record { seq, install, fw_id: B.fw, sessions, total: sessions };
     let want = [
         Action::Release,
         Action::Hello,
@@ -71,6 +71,7 @@ fn the_install_order_is_record_erase_parts_commit_clear_release() {
         Action::WritePart(p.part(0)),
         Action::WriteRecord { sector: 1, record: rec(2, Install::Clean, 0) },
         Action::Release,
+        Action::Hello,
     ];
     assert_eq!(seen, want);
 }
@@ -135,6 +136,61 @@ fn a_second_try_checks_the_flash_again_and_writes_only_what_differs() {
     assert_eq!(m.diag().tries, 2);
     // try 1: ota_data (fails); try 2: ota_data, table, app, commit
     assert_eq!(sim.boot_writes, 1 + 4);
+    // try 2's set (now with the table) is checked against the P4's copy before its erase (rev-734 L4)
+    assert_eq!(sim.boot_checks, [0b11001, 0b11101]);
+}
+
+#[test]
+fn a_freshly_installed_image_that_hangs_is_reported_hung_and_not_written_again() {
+    // rev-734 M1: the installed image gives no ID after its release
+    let mut sim = Sim::new(A, B);
+    sim.hung = true;
+    let (m, a) = boot(&mut sim);
+    let d = m.diag();
+    assert_eq!((a, d.state, d.via, d.hung, d.link_up), (Action::Idle, State::Running, Via::Installed, true, false));
+    assert_eq!((sim.boot_writes, sim.boot_erases, sim.image()), (3, 1, Some(B)));
+    // a set record that verifies is confirmed the same way
+    let mut sim = Sim::new(B, B);
+    sim.hung = true;
+    sim.sectors[0] = Record { seq: 1, install: Install::Installing, fw_id: B.fw, sessions: 1, total: 1 }.encode();
+    let (m, _) = boot(&mut sim);
+    assert_eq!((m.diag().via, m.diag().hung, sim.boot_writes), (Via::Md5, true, 0));
+}
+
+#[test]
+fn c6_install_after_an_install_this_boot_verifies_without_writing_and_releases_on_a_refusal() {
+    let mut sim = Sim::new(A, B);
+    let (mut m, _) = boot(&mut sim);
+    // everything matches: no write, and the diag does not claim an install (rev-734 L4)
+    let a = m.install(sim.bundle()).unwrap();
+    assert_eq!(drive(&mut m, &mut sim, a, 200), Action::Idle);
+    assert_eq!((m.diag().via, m.diag().written, sim.boot_writes), (Via::Md5, 0, 3));
+    // the ROM refuses the next one: the whole, verified image runs on instead of going dark (rev-734 L3)
+    sim.rom_fail_left = 1;
+    let a = m.install(sim.bundle()).unwrap();
+    assert_eq!(drive(&mut m, &mut sim, a, 200), Action::Idle);
+    assert_eq!((m.diag().state, m.diag().reason, sim.mode), (State::Running, Some("sync"), Mode::Running));
+}
+
+#[test]
+fn slots_flipping_between_failing_pairs_are_held_after_the_total_bound() {
+    // rev-734 L2: each flip resets the per-fw_id count, the total does not
+    let mut sim = Sim::new(A, B);
+    sim.write_fail_left = u32::MAX;
+    for n in 1..=SESSIONS_TOTAL {
+        sim.want = if n % 2 == 1 { B } else { C };
+        let (m, _) = boot(&mut sim);
+        assert_eq!((m.diag().reason, sim.record().unwrap().1.total), (Some("md5"), n));
+    }
+    let erases = sim.total_erases;
+    let (m, a) = boot(&mut sim);
+    assert_eq!((a, m.diag().reason, sim.total_erases), (Action::Hold, Some("exhausted_total"), erases));
+    // a verified install clears it
+    sim.write_fail_left = 0;
+    let mut m = m;
+    let a = m.install(sim.bundle()).unwrap();
+    assert_eq!(drive(&mut m, &mut sim, a, 200), Action::Idle);
+    assert_eq!(sim.record().unwrap().1.total, 0);
 }
 
 #[test]
@@ -222,7 +278,7 @@ fn a_record_that_does_not_write_stops_the_session_before_any_erase() {
 fn a_set_record_skips_the_cheap_checks_and_verifies_in_the_rom() {
     // the cut came after the commit part verified and before the clear: the C6 answers, but is checked in the ROM
     let mut sim = Sim::new(B, B);
-    sim.sectors[0] = Record { seq: 4, install: Install::Installing, fw_id: B.fw, sessions: 1 }.encode();
+    sim.sectors[0] = Record { seq: 4, install: Install::Installing, fw_id: B.fw, sessions: 1, total: 1 }.encode();
     let (m, _) = boot(&mut sim);
     running(&m, &sim, B, Via::Md5);
     assert!(!m.diag().hung, "a verify after a cut install is not a hang");
@@ -236,7 +292,7 @@ fn a_bad_bundle_with_a_set_record_holds() {
     let mut sim = Sim::new(B, B);
     sim.flash[0] = Cell::Erased;
     sim.power_on();
-    sim.sectors[1] = Record { seq: 2, install: Install::Installing, fw_id: B.fw, sessions: 1 }.encode();
+    sim.sectors[1] = Record { seq: 2, install: Install::Installing, fw_id: B.fw, sessions: 1, total: 1 }.encode();
     sim.bundle_bad = true;
     let (_, a) = boot(&mut sim);
     assert_eq!((a, sim.boot_releases), (Action::Hold, 0));
@@ -265,10 +321,24 @@ fn a_runtime_reset_rehandshakes_rate_limited_and_never_installs() {
 }
 
 #[test]
+fn a_reset_during_the_rehandshake_runs_another_after_the_gap() {
+    // rev-734 L1: the second reset lands while the HELLO is awaited; that HELLO times out on the rebooting C6
+    let mut sim = Sim::new(B, B);
+    let (mut m, _) = boot(&mut sim);
+    assert_eq!(m.c6_reset(10_000), Some(Action::Hello));
+    assert_eq!(m.c6_reset(10_300), None);
+    assert_eq!(m.next(Event::Hello(None)), Action::Idle);
+    assert_eq!(m.tick(10_000 + REHANDSHAKE_GAP_MS - 1), None);
+    assert_eq!(m.tick(10_000 + REHANDSHAKE_GAP_MS), Some(Action::Hello));
+    m.next(Event::Hello(Some((B.fw, MAJOR))));
+    assert!(m.diag().link_up);
+}
+
+#[test]
 fn a_held_manager_ignores_runtime_resets() {
     let mut sim = Sim::new(A, B);
     sim.secured = true;
-    sim.sectors[0] = Record { seq: 1, install: Install::Installing, fw_id: B.fw, sessions: 1 }.encode();
+    sim.sectors[0] = Record { seq: 1, install: Install::Installing, fw_id: B.fw, sessions: 1, total: 1 }.encode();
     let (mut m, a) = boot(&mut sim);
     assert_eq!(a, Action::Hold);
     assert_eq!(m.c6_reset(0), None);
@@ -278,7 +348,7 @@ fn a_held_manager_ignores_runtime_resets() {
 
 #[test]
 fn the_record_round_trips_and_refuses_damage() {
-    let r = Record { seq: 0x1234_5678, install: Install::Installing, fw_id: 0xDEAD_BEEF, sessions: 2 };
+    let r = Record { seq: 0x1234_5678, install: Install::Installing, fw_id: 0xDEAD_BEEF, sessions: 2, total: 5 };
     let b = r.encode();
     assert_eq!(Record::parse(&b), Some(r));
     for i in 0..record::LEN {
@@ -292,7 +362,7 @@ fn the_record_round_trips_and_refuses_damage() {
 
 #[test]
 fn the_newer_record_wins_and_a_torn_one_leaves_the_other() {
-    let r = |seq| Some(Record { seq, install: Install::Clean, fw_id: 1, sessions: 0 });
+    let r = |seq| Some(Record { seq, install: Install::Clean, fw_id: 1, sessions: 0, total: 0 });
     assert_eq!(record::current(r(1), r(2)).map(|c| c.0), Some(1));
     assert_eq!(record::current(r(3), r(2)).map(|c| c.0), Some(0));
     assert_eq!(record::current(r(2), r(2)).map(|c| c.0), Some(0));
@@ -331,7 +401,7 @@ fn diag_prints_one_record() {
     let line = std::format!("{}", m.diag());
     assert_eq!(
         line,
-        "c6mgr state=running via=installed fw=0x0000b0b0 seen=0x0000a0a0 link=0 hung=0 sessions=1 tries=1 rom=1 \
+        "c6mgr state=running via=installed fw=0x0000b0b0 seen=0x0000b0b0 link=1 hung=0 sessions=1 tries=1 rom=1 \
          mismatch=2 written=3 ok=1 fail=0 resets=0 rehs=0 supp=0 reason=-"
     );
 }

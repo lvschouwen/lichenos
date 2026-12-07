@@ -12,7 +12,7 @@
 //! | 8 | 1 | version (1) |
 //! | 9 | 1 | install: 0 clean, 1 installing |
 //! | 10 | 1 | sessions used for fw_id (installing only; 0 when clean) |
-//! | 11 | 1 | reserved, 0 |
+//! | 11 | 1 | sessions used across fw_ids since the last clean record (installing only; 0 when clean) |
 //! | 12 | 4 | fw_id being installed (clean: the fw_id that last verified) |
 //! | 16 | 4 | reserved, 0 |
 //! | 20 | 4 | crc32 (`c6rom::crc32(0, ..)`, zlib) over bytes 0..20 |
@@ -37,6 +37,7 @@ pub struct Record {
     pub install: Install,
     pub fw_id: u32,
     pub sessions: u8,
+    pub total: u8,
 }
 
 impl Record {
@@ -50,6 +51,7 @@ impl Record {
             Install::Installing => 1,
         };
         b[10] = self.sessions;
+        b[11] = self.total;
         b[12..16].copy_from_slice(&self.fw_id.to_le_bytes());
         let crc = crc32(0, &b[..CRC_AT]);
         b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
@@ -60,7 +62,7 @@ impl Record {
     pub fn parse(b: &[u8]) -> Option<Record> {
         let b = b.get(..LEN)?;
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        if w(0) != MAGIC || b[8] != VERSION || b[11] != 0 || w(16) != 0 || w(CRC_AT) != crc32(0, &b[..CRC_AT]) {
+        if w(0) != MAGIC || b[8] != VERSION || w(16) != 0 || w(CRC_AT) != crc32(0, &b[..CRC_AT]) {
             return None;
         }
         let install = match b[9] {
@@ -68,7 +70,7 @@ impl Record {
             1 => Install::Installing,
             _ => return None,
         };
-        Some(Record { seq: w(4), install, fw_id: w(12), sessions: b[10] })
+        Some(Record { seq: w(4), install, fw_id: w(12), sessions: b[10], total: b[11] })
     }
 
     pub fn installing(&self) -> bool {
