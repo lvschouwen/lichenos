@@ -308,13 +308,14 @@ python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/li
 # rev-624d H1: every image's kernel paths within their stacks (ELF frames; link-esp32p4.ld: 16 KB core 0, 8 KB core 1;
 # link-qemu-virt.ld: 16 KB). A trap handler runs below the frames that entered U mode, so it is added to its hart's
 # entry. A whole Kernel built on core 0's stack once overran it. A check build's other vector (trap_entry, m_trap) runs
-# on a 4 KB trap stack of its own per hart (link-esp32p4.ld _trap_stack_top / _trap_stack1_top): its own spec, optional
-# because prod has no trap_entry (#731, rev-628 M1).
+# on a 4 KB trap stack of its own per hart (link-esp32p4.ld _trap_stack_top / _trap_stack1_top): its own spec, required
+# in the check images (a renamed vector must fail, rev-628d L1); the prod-like images have no trap_entry (#731).
 step "stack depth per image"
 for img in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test \
   kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev; do
+  case $img in kernel-check-a | kernel-check-b | kernel-probe-622) te=trap_entry=4096 ;; *) te= ;; esac
   python3 -I tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" target/lichen/esp32p4/$img.elf \
-    kmain+trap_handler=16384 kmain1+trap_handler=8192 '?trap_entry=4096'
+    kmain+trap_handler=16384 kmain1+trap_handler=8192 $te
 done
 python3 -I tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" target/kernel-qemu-virt/$TARGET/release/lichen-kernel \
   kmain+trap_handler=16384
