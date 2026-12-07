@@ -16,12 +16,25 @@ pub struct Grant {
     /// Effective `cap::*`: what IPC_RECV attests as `out_caps`.
     pub caps: u32,
     pub limits: Limits,
+    /// The services it may SVC_CONNECT (bit n = `svc::id` n, deny by default, #625): its manifest's, cut to its
+    /// parent's for a spawned child.
+    pub services: u32,
 }
 
 impl Grant {
     /// A process loaded from `origin` with manifest `m`.
     pub const fn of(m: &Manifest, origin: Origin) -> Grant {
-        Grant { origin, caps: manifest::effective_caps(m.caps, origin), limits: manifest::effective_limits(m, origin) }
+        Grant {
+            origin,
+            caps: manifest::effective_caps(m.caps, origin),
+            limits: manifest::effective_limits(m, origin),
+            services: m.services,
+        }
+    }
+
+    /// This grant with exactly `services` (a kernel stage that starts a test app with a service, #625).
+    pub const fn with_services(self, services: u32) -> Grant {
+        Grant { services, ..self }
     }
 
     /// An image built into the kernel image, without a manifest: the flash origin, no capability, the SD quotas.
@@ -53,6 +66,7 @@ impl Grant {
             origin: child_origin,
             caps: manifest::spawn_caps(self.caps, child.caps, child_origin),
             limits: manifest::spawn_limits(self.limits, child, child_origin),
+            services: child.services & self.services,
         })
     }
 }
