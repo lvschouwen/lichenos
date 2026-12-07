@@ -27,8 +27,8 @@ use crate::platform::hw;
 #[cfg(feature = "perf")]
 use crate::sched::Samples;
 use crate::sched::{Kernel, State, MAX_PROCS};
-use crate::smp::{OP_IPCN, OP_SIGNAL};
 use crate::smp::{self, Msg, OP_SYS, REPLY};
+use crate::smp::{OP_IPCN, OP_SIGNAL};
 use crate::{csr, timebase};
 use lichen_abi::{err, sys};
 use lichen_kcore::account::bill_service;

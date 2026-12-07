@@ -101,7 +101,9 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
         return Err(p);
     }
     // An SD app never takes the places kept for system apps (`grant::admit`); this place is one of the free ones.
-    let free = (0..crate::sched::MAX_PROCS).filter(|&j| !k.procs[j].state.alive() && !k.calls.busy(j) && !k.ipc.busy(j)).count();
+    let free = (0..crate::sched::MAX_PROCS)
+        .filter(|&j| !k.procs[j].state.alive() && !k.calls.busy(j) && !k.ipc.busy(j))
+        .count();
     if lichen_kcore::grant::admit(p.grant.origin, free).is_err() {
         return Err(p);
     }

@@ -43,7 +43,15 @@ pub struct Bounce {
 }
 
 static BOUNCE: [Global<Bounce>; MAX_PROCS] = [const {
-    Global::new(Bounce { name: None, len: 0, buf: [0; MSG_MAX], req: [0; REQ_WORDS], who: [0; 4], ans: [0; ANS_WORDS], seq: 0 })
+    Global::new(Bounce {
+        name: None,
+        len: 0,
+        buf: [0; MSG_MAX],
+        req: [0; REQ_WORDS],
+        who: [0; 4],
+        ans: [0; ANS_WORDS],
+        seq: 0,
+    })
 }; MAX_PROCS];
 
 /// Place `i`'s bounce buffer.
@@ -62,13 +70,25 @@ struct Hub {
     router: Router<MAX_PROCS>,
     echo: Echo,
 }
-static HUB: Global<Hub> = Global::new(Hub { router: Router::new(), echo: Echo::new() });
+/// Uninitialised in .bss (the router's const form is not all zero bytes, it would take 1.2 KB of the loaded image):
+/// written at its first use.
+static HUB: Global<core::mem::MaybeUninit<Hub>> = Global::new(core::mem::MaybeUninit::uninit());
+static HUB_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// # Safety
 /// Core 0 only, and no other reference from `hub` live (each entry takes it once).
 unsafe fn hub() -> &'static mut Hub {
-    HUB.get()
+    let h = HUB.get();
+    if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
+        h.write(Hub { router: Router::new(), echo: Echo::new() });
+        HUB_READY.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    // SAFETY: written above, or at an earlier first use.
+    unsafe { h.assume_init_mut() }
 }
+
+/// prod: only core 1 runs processes, so the mailbox way is the only one and the direct way is not built in.
+const MAILBOX_ONLY: bool = cfg!(all(feature = "esp32p4", not(feature = "check")));
 
 // ---- the client side (the hart that runs the processes) ----
 
@@ -109,7 +129,13 @@ fn start(k: &mut Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<
     let b = unsafe { bounce(cur) };
     if call.send_len != 0 {
         // SAFETY: the send range was checked against the caller's own regions in `decode` (In), len <= MSG_MAX.
-        unsafe { core::ptr::copy_nonoverlapping(call.send_ptr as usize as *const u8, b.buf.as_mut_ptr(), call.send_len as usize) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                call.send_ptr as usize as *const u8,
+                b.buf.as_mut_ptr(),
+                call.send_len as usize,
+            )
+        };
     }
     (b.req, b.who, b.name) = (req.to_words(), who.to_words(), Some(k.procs[cur].name));
     // a poll never waits for a deadline: the router answers it at once
@@ -183,7 +209,7 @@ fn desc_in(k: &Kernel, cur: usize, at: usize) -> Result<IpcDesc, isize> {
 /// Send place `cur`'s request the way this hart reaches the router.
 fn submit(k: &mut Kernel, cur: usize, req: Req, who: Caller) {
     #[cfg(feature = "esp32p4")]
-    if <crate::sched::Sup as crate::sched::Supervise>::forwards(k) {
+    if MAILBOX_ONLY || <crate::sched::Sup as crate::sched::Supervise>::forwards(k) {
         return crate::forward::ipc(k, cur);
     }
     direct(k, |hub, port| hub.router.request(cur, who, req, &mut hub.echo, port));
@@ -204,7 +230,9 @@ pub fn answered(k: &mut Kernel, p: usize, a: Answer) {
     }
     if let Some(out) = x.out {
         // SAFETY: the descriptor [desc, desc + SIZE) was checked against the caller's data (Out) at its call.
-        unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), (x.desc as usize + IpcDesc::IN_SIZE) as *mut u8, out.len()) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(out.as_ptr(), (x.desc as usize + IpcDesc::IN_SIZE) as *mut u8, out.len())
+        };
     }
     k.objects.remote_done(p);
     let q = &mut k.procs[p];
@@ -218,7 +246,7 @@ pub fn answered(k: &mut Kernel, p: usize, a: Answer) {
 /// far as the way to the router has room. On the direct way they are handled at once.
 pub fn flush(k: &mut Kernel) {
     #[cfg(feature = "esp32p4")]
-    if <crate::sched::Sup as crate::sched::Supervise>::forwards(k) {
+    if MAILBOX_ONLY || <crate::sched::Sup as crate::sched::Supervise>::forwards(k) {
         return crate::forward::ipc_notices(k);
     }
     loop {
