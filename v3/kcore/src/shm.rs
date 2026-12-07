@@ -208,6 +208,11 @@ impl<const P: usize> Shm<P> {
         s.base as isize
     }
 
+    /// References on object `i` (one per handle or message in flight), for the leak checks.
+    pub fn refs(&self, i: u16) -> u16 {
+        self.obj.get(i as usize).map_or(0, |o| o.refs)
+    }
+
     /// The mapped length of the object `o` names (SHM_MAP's a1), 0 for a stale one.
     pub fn len_of(&self, o: Obj) -> u32 {
         self.obj.get(o.object as usize).map_or(0, |s| s.len)

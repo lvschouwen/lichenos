@@ -291,16 +291,16 @@ impl Sim {
         let mut want: std::collections::HashMap<(u8, u16), u16> = Default::default();
         for p in 0..P {
             for o in self.h.entries(p).chain(self.c.lent(p)) {
-                if matches!(o.kind, Kind::Notify | Kind::Timer | Kind::Endpoint) {
+                if matches!(o.kind, Kind::Notify | Kind::Timer | Kind::Endpoint | Kind::Shm) {
                     *want.entry((o.kind as u8, o.object)).or_default() += 1;
                 }
             }
         }
-        for k in [Kind::Notify, Kind::Endpoint] {
+        for k in [Kind::Notify, Kind::Endpoint, Kind::Shm] {
             for i in 0..32u16 {
                 let (have, need) = (self.o.refs(k, i), want.get(&(k as u8, i)).copied().unwrap_or(0));
                 // a timer holds one reference on its notification, a connection one on its bound notification
-                if k == Kind::Endpoint && have != need || k == Kind::Notify && have < need {
+                if k != Kind::Notify && have != need || k == Kind::Notify && have < need {
                     return Err(std::format!("{k:?} {i}: {have} references, {need} holders"));
                 }
             }
@@ -361,13 +361,15 @@ fn recv_too_small_keeps_the_head() {
     assert_eq!((s.a0(0), &s.rx[0][..]), (Some(0), &b"small"[..]));
 }
 
-/// #626: a shared-memory handle lent to a message takes its window with it, and the receiver gets the reduced rights
-/// (never REVOKE: the creator's handle is refused a move).
-#[test]
-fn a_moved_shm_handle_loses_its_window_at_the_call() {
+/// #626: shared memory moving through IPC. A handle lent to a message takes its window with it (and the creator's
+/// REVOKE handle is refused a move); the receiver gets the reduced rights when it is delivered; a refused move returns
+/// the handle to the sender without its window; and a sender that ends before delivery leaves no reference behind.
+mod shm_moves {
+    use super::*;
     use crate::shm::{Backing, Pool};
     use lichen_abi::calls::prot;
     use lichen_abi::rights::{MAP, READ, REVOKE};
+
     struct Mem(Pool);
     impl Backing for Mem {
         fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
@@ -378,23 +380,70 @@ fn a_moved_shm_handle_loses_its_window_at_the_call() {
             true
         }
     }
-    let mut s = Sim::new();
-    let (_server, client) = s.pair(0, 1);
-    let mut mem = Mem(Pool::new(0x4FF4_0000, 4).unwrap());
-    let v = s.o.shm.create(1, 4096, 1 << 20, &mut mem, &mut s.h);
-    assert!(v > 0);
-    let creator = s.obj(1, v);
-    // the creator's REVOKE handle never moves
-    assert_eq!(s.send_on(1, client, b"x", (v as u32, READ | MAP)), Err(err::EPERM));
-    let d = s.o.dup(1, creator, READ | MAP | TRANSFER, &mut s.h);
-    let a = s.o.shm.map(1, s.obj(1, d), d as u32, prot::READ);
-    assert!(a > 0 && s.o.shm.windows_of(1)[0].is_some());
-    s.send_on(1, client, b"x", (d as u32, READ | MAP)).unwrap();
-    assert!(s.h.get(1, d as usize).is_none(), "lent to the message");
-    assert_eq!(s.o.shm.windows_of(1), [None; 4], "its window went with it");
-    assert_ne!(s.o.shm.take_dirty() & 0b10, 0, "the kernel reloads place 1's view");
-    s.refs_add_up().unwrap();
-    assert_eq!(creator.rights & REVOKE, REVOKE);
+    /// Process 1 (the client) holds a mapped, movable dup `d` of an object it created; process 0 serves.
+    fn world() -> (Sim, isize, isize, isize, isize) {
+        let mut s = Sim::new();
+        let (server, client) = s.pair(0, 1);
+        let mut mem = Mem(Pool::new(0x4FF4_0000, 4).unwrap());
+        let v = s.o.shm.create(1, 4096, 1 << 20, &mut mem, &mut s.h);
+        assert!(v > 0);
+        let d = s.o.dup(1, s.obj(1, v), READ | MAP | TRANSFER, &mut s.h);
+        assert!(s.o.shm.map(1, s.obj(1, d), d as u32, prot::READ) > 0);
+        assert!(s.o.shm.windows_of(1)[0].is_some());
+        let _ = s.o.shm.take_dirty();
+        (s, server, client, v, d)
+    }
+
+    #[test]
+    fn delivered_with_fewer_rights_and_no_window_at_the_sender() {
+        let (mut s, server, client, v, d) = world();
+        // the creator's REVOKE handle never moves
+        assert_eq!(s.send_on(1, client, b"x", (v as u32, READ | MAP)), Err(err::EPERM));
+        s.send_on(1, client, b"x", (d as u32, READ)).unwrap();
+        assert!(s.h.get(1, d as usize).is_none(), "lent to the message");
+        assert_eq!(s.o.shm.windows_of(1), [None; 4], "its window went with it");
+        assert_ne!(s.o.shm.take_dirty() & 0b10, 0, "the kernel reloads place 1's view");
+        s.refs_add_up().unwrap();
+        s.recv_on(0, server, 8).unwrap();
+        s.settle();
+        let hv = s.out(0)[1];
+        let r = s.h.get(0, hv as usize).expect("a handle arrived");
+        assert_eq!((r.kind, r.rights), (Kind::Shm, READ), "reduced, and never REVOKE");
+        assert_eq!(r.rights & REVOKE, 0);
+        s.refs_add_up().unwrap();
+        assert_eq!(s.o.shm.refs(r.object), 2, "the creator's and the receiver's");
+    }
+
+    #[test]
+    fn refused_returns_the_handle_without_its_window() {
+        let (mut s, server, client, _v, d) = world();
+        s.send_on(1, client, b"x", (d as u32, READ)).unwrap();
+        s.settle();
+        s.h.set_limit(0, s.h.count(0)); // the receiver has no slot
+        s.recv_on(0, server, 8).unwrap();
+        s.settle();
+        assert_eq!(s.a0(0), Some(err::EMFILE));
+        assert!(s.c.lent(1).is_some(), "still the sender's, in its message");
+        s.refs_add_up().unwrap();
+        s.h.set_limit(0, PER_APP);
+        s.kill(1); // the sender gives up: nothing is delivered
+        s.settle();
+        s.refs_add_up().unwrap();
+    }
+
+    #[test]
+    fn a_sender_that_ended_before_delivery_leaves_no_reference() {
+        let (mut s, _server, client, v, d) = world();
+        let obj = s.obj(1, v).object;
+        s.send_on(1, client, b"x", (d as u32, READ)).unwrap();
+        s.kill(1);
+        s.settle();
+        s.refs_add_up().unwrap();
+        s.o.release_proc(1, &mut s.h);
+        s.settle();
+        assert_eq!(s.o.shm.refs(obj), 0, "the creator ended too: the object is dead, not leaked");
+        s.refs_add_up().unwrap();
+    }
 }
 
 /// A receiver with no slot for the handle a message carries: EMFILE for it, the message and its handle stay.
