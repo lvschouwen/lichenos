@@ -80,6 +80,8 @@ struct Bench {
     last_prog: u64,
     /// The finished job's record, printed after the c6log window.
     rec: Option<RomJob>,
+    /// Which try of the current `c6 write c6img` runs (`c6bench::retry_write`).
+    write_tries: u8,
 }
 
 /// Uninitialised until the first pass, so the state lives in .bss, not in the loaded image (the load window).
@@ -100,6 +102,7 @@ impl Bench {
             dark_ms: 0,
             last_prog: 0,
             rec: None,
+            write_tries: 0,
         }
     }
 }
@@ -228,6 +231,17 @@ impl Bench {
     fn end_rom(&mut self, job: RomJob, r: Result<(), &'static str>) {
         self.dark_ms = ((now_us() - job.dark_start) / 1000) as u32;
         self.st.c6 = cb::after_rom(self.st.c6, job.kind == Kind::Write, r.is_ok(), job.dirty);
+        if let Err(e) = r {
+            if job.kind == Kind::Write && cb::retry_write(self.st.c6, self.write_tries) {
+                // the C6 holds a half-written flash: write the (checked) bundle again in this same command
+                self.write_tries += 1;
+                kprintln!("c6retry op=write try={} reason={e} phase={}", self.write_tries, job.phase_name());
+                if let Err(e2) = self.start_rom(Kind::Write) {
+                    self.fin = Some(Final::Rom(Kind::Write, Err(e2)));
+                }
+                return;
+            }
+        }
         // a dirty C6 is never released onto its half-written flash: it stays in its ROM loader
         if self.st.c6 != C6State::Dirty {
             // UART1 at the boot log's rate before EN rises, so the ROM's first line is not lost to the old rate
@@ -259,6 +273,7 @@ impl Bench {
                 // the bundle passed every check: take it and write it
                 let Work::Check(c) = core::mem::replace(&mut self.work, Work::Idle) else { return };
                 self.bundle = c.bundle;
+                self.write_tries = 1;
                 if let Err(e) = self.start_rom(Kind::Write) {
                     self.fin = Some(Final::Rom(Kind::Write, Err(e)));
                 }

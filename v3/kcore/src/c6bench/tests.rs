@@ -73,3 +73,14 @@ fn a_dirty_c6_is_released_only_by_a_write_that_verified() {
         assert_eq!(after_rom(prev, writes, ok, dirty), want, "{prev:?} writes={writes} ok={ok} dirty={dirty}");
     }
 }
+
+#[test]
+fn a_dirty_write_is_retried_at_most_three_times() {
+    use C6State::*;
+    assert!(retry_write(Dirty, 1));
+    assert!(retry_write(Dirty, 2));
+    assert!(!retry_write(Dirty, 3), "the third failure holds the C6 and fails");
+    assert!(!retry_write(Running, 1), "a write refused before its first erase is not retried");
+    assert!(!retry_write(Rom, 1));
+    assert_eq!(WRITE_TRIES, 3);
+}

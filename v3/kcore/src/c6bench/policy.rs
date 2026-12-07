@@ -54,6 +54,16 @@ pub fn check(cmd: &C6Cmd, s: &State) -> Result<(), &'static str> {
     }
 }
 
+/// How many times one `c6 write c6img` writes the bundle while the C6 stays dirty (owner decision 2026-12-07).
+pub const WRITE_TRIES: u8 = 3;
+
+/// After write try `tries` (counting from 1) failed and left the C6 `after`: write again? Only a dirty C6 is written
+/// again (one whose flash is whole, a write refused before its first erase, needs no retry), and at most `WRITE_TRIES`
+/// times; after the last one the C6 stays held in its ROM loader and the command fails.
+pub fn retry_write(after: C6State, tries: u8) -> bool {
+    after == C6State::Dirty && tries < WRITE_TRIES
+}
+
 /// The C6 after a ROM job: `Running` means release it (reset into its own flash), `Dirty` hold it in the ROM loader.
 /// Its flash is whole again only after a write job (`writes`) that succeeded; a job that wrote (`job_dirty`: a
 /// FLASH_BEGIN went out and did not verify) leaves it dirty; any other job, including a write that failed before its

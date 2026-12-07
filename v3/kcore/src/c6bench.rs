@@ -16,6 +16,8 @@
 //!                         api=<n> magic=0x.. dark_ms=<n>
 //!                  c6read head=<hex> rom_md5_4k=<hex> p4_md5_4k=<hex> match=<0|1>
 //! c6 write c6img   c6write parts=<n> baud=<n> label=<s> dark_ms=<n>   (or c6fail op=write ... held=rom)
+//!                  a try that leaves the C6 dirty prints c6retry op=write try=<n> reason=<s> phase=<s> and writes
+//!                  again, at most WRITE_TRIES times in all
 //! c6 status        c6status busy=<0|1> job=<s> phase=<s> c6=<running|rom|dirty> dark_ms=<n> log_dropped=<n>
 //! c6 sdio          c6sdio init=<ok|token> manfid=<0x....|-> card=<0x....|-> width=<1|4|-> hs=<0|1> hz=<n>
 //!                         rca=<n> cccr=<n> pll_cal_end=<0|1>
@@ -24,7 +26,7 @@ mod cmd;
 mod policy;
 
 pub use cmd::{is_c6, parse, C6Cmd, ParseError};
-pub use policy::{after_rom, check, C6State, State};
+pub use policy::{after_rom, check, retry_write, C6State, State, WRITE_TRIES};
 
 #[cfg(test)]
 mod tests;
