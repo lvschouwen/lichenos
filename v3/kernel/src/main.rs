@@ -32,6 +32,7 @@ mod platform;
 // One kernel in every profile (#659): scheduler, loader, syscalls, PMP views and the trap vector.
 mod csr;
 mod loader;
+mod objects;
 mod pmp;
 mod sched;
 mod syscall;

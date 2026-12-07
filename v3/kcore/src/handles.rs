@@ -1,4 +1,4 @@
-//! The handle table (#624 decision 4): one table of `PER_APP` entries per process, each holding the kind, the rights
+//! The handle table (#624 decision 4; #625 badges and `remove` for the object references): one table of `PER_APP` entries per process, each holding the kind, the rights
 //! and the kernel object a handle names. A handle's value is gen << 8 | index, meaningful only in the process that
 //! holds it: its kind and rights live here, never in the number, so an app cannot forge rights by changing bits.
 //! Closing a handle, or its owner's end, moves the entry's generation on, so stale copies fail.
@@ -21,9 +21,11 @@ pub struct Obj {
     pub rights: u32,
     /// The kernel object's index in its kind's pool (0 for a Legacy handle).
     pub object: u16,
+    /// An endpoint handle's connection id (#625): kernel-assigned, never reused during a boot; 0 for other kinds.
+    pub badge: u32,
 }
 
-/// 8 bytes: two harts carry MAX_PROCS * PER_APP of these.
+/// 12 bytes: two harts carry MAX_PROCS * PER_APP of these.
 #[derive(Clone, Copy)]
 struct Entry {
     gen: u16,
@@ -31,8 +33,9 @@ struct Entry {
     kind: u8,
     rights: u16,
     object: u16,
+    badge: u32,
 }
-const FREE: Entry = Entry { gen: 1, kind: 0, rights: 0, object: 0 };
+const FREE: Entry = Entry { gen: 1, kind: 0, rights: 0, object: 0, badge: 0 };
 
 /// The handle tables of `N` processes (one hart's).
 pub struct Handles<const N: usize> {
@@ -76,6 +79,11 @@ impl<const N: usize> Handles<N> {
     /// A new handle for `owner` naming `object` of `kind` with `rights` (cut to what `kind` can hold), or EMFILE when
     /// the owner is at its quota.
     pub fn create(&mut self, owner: usize, kind: Kind, rights: u32, object: u16) -> isize {
+        self.create_badged(owner, kind, rights, object, 0)
+    }
+
+    /// `create` with an endpoint handle's connection id (`Obj::badge`).
+    pub fn create_badged(&mut self, owner: usize, kind: Kind, rights: u32, object: u16, badge: u32) -> isize {
         if owner >= N || self.count(owner) >= self.limit[owner] as usize {
             return err::EMFILE;
         }
@@ -83,7 +91,7 @@ impl<const N: usize> Handles<N> {
         match t.iter().position(|e| e.kind == 0) {
             Some(i) => {
                 let e = &mut t[i];
-                (e.kind, e.rights, e.object) = (kind as u8, (rights & kind.valid()) as u16, object);
+                (e.kind, e.rights, e.object, e.badge) = (kind as u8, (rights & kind.valid()) as u16, object, badge);
                 ((e.gen as usize) << 8 | i) as isize
             }
             None => err::EMFILE,
@@ -104,7 +112,7 @@ impl<const N: usize> Handles<N> {
     /// What `owner`'s handle `h` names; None for a value that is not one of its live handles.
     pub fn get(&self, owner: usize, h: usize) -> Option<Obj> {
         let e = self.t.get(owner)?[self.index(owner, h)?];
-        Some(Obj { kind: Kind::from_u8(e.kind)?, rights: e.rights as u32, object: e.object })
+        Some(Obj { kind: Kind::from_u8(e.kind)?, rights: e.rights as u32, object: e.object, badge: e.badge })
     }
 
     /// The check every handle argument gets (`calls::HandleArg`): EBADF unless `h` is a live handle of `owner` of
@@ -121,19 +129,35 @@ impl<const N: usize> Handles<N> {
     }
 
     pub fn close(&mut self, owner: usize, h: usize) -> isize {
-        match self.index(owner, h) {
-            Some(i) => {
-                retire(&mut self.t[owner][i]);
-                0
-            }
+        match self.remove(owner, h) {
+            Some(_) => 0,
             None => err::EBADF,
         }
     }
 
+    /// Retire `owner`'s handle `h` and return what it named (the caller drops its reference, `objects`); None for a
+    /// value that is not one of its live handles.
+    pub fn remove(&mut self, owner: usize, h: usize) -> Option<Obj> {
+        let o = self.get(owner, h)?;
+        let i = self.index(owner, h)?;
+        retire(&mut self.t[owner][i]);
+        Some(o)
+    }
+
     /// The owner ended: every handle it held goes, and its quota with it.
     pub fn release_owner(&mut self, owner: usize) {
+        self.release_owner_with(owner, |_| {});
+    }
+
+    /// `release_owner`, handing `each` what every live handle named before it is retired (its object reference).
+    pub fn release_owner_with(&mut self, owner: usize, mut each: impl FnMut(Obj)) {
         let Some(t) = self.t.get_mut(owner) else { return };
-        t.iter_mut().filter(|e| e.kind != 0).for_each(retire);
+        for e in t.iter_mut().filter(|e| e.kind != 0) {
+            if let Some(kind) = Kind::from_u8(e.kind) {
+                each(Obj { kind, rights: e.rights as u32, object: e.object, badge: e.badge });
+            }
+            retire(e);
+        }
         self.limit[owner] = 0;
     }
 
@@ -183,7 +207,11 @@ mod tests {
         let mut h = table();
         let n = h.create(2, Kind::Notify, SIGNAL | WAIT | SEND, 7) as usize;
         // SEND is not a Notify right: never stored
-        assert_eq!(h.get(2, n), Some(Obj { kind: Kind::Notify, rights: SIGNAL | WAIT, object: 7 }));
+        assert_eq!(h.get(2, n), Some(Obj { kind: Kind::Notify, rights: SIGNAL | WAIT, object: 7, badge: 0 }));
+        let e = h.create_badged(2, Kind::Endpoint, SEND, 3, 99) as usize;
+        assert_eq!(h.get(2, e).map(|o| o.badge), Some(99));
+        assert_eq!(h.remove(2, e).map(|o| (o.kind, o.object)), Some((Kind::Endpoint, 3)));
+        assert_eq!(h.remove(2, e), None, "removed once");
         assert!(h.check(2, n, Some(Kind::Notify), SIGNAL).is_ok());
         assert_eq!(h.check(2, n, Some(Kind::Endpoint), 0), Err(err::EBADF), "wrong kind");
         assert_eq!(h.check(2, n, None, DUP), Err(err::EPERM), "missing right");
@@ -242,7 +270,10 @@ mod tests {
     fn release_owner_invalidates_copies() {
         let mut h = table();
         let a = h.open(3) as usize;
-        h.release_owner(3);
+        h.create(3, Kind::Notify, SIGNAL, 4);
+        let mut seen = std::vec::Vec::new();
+        h.release_owner_with(3, |o| seen.push((o.kind, o.object)));
+        assert_eq!(seen, [(Kind::Legacy, 0), (Kind::Notify, 4)], "every live handle, once");
         assert_eq!(h.check(3, a, None, 0), Err(err::EBADF));
         assert_eq!(h.first_of(3), None);
     }

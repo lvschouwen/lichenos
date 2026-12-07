@@ -40,6 +40,12 @@ pub fn user_range(s: &crate::image::Slot, ptr: usize, len: usize, dir: Dir) -> b
     }
 }
 
+/// `user_range` for a syscall buffer that may be empty (#625, rev-627-abi H1): a length of 0 means the pointer is
+/// ignored and never checked (an empty Rust slice's pointer is dangling, e.g. 1), since nothing is ever copied.
+pub fn user_buf(s: &crate::image::Slot, ptr: usize, len: usize, dir: Dir) -> bool {
+    len == 0 || user_range(s, ptr, len, dir)
+}
+
 /// One process's slot in `Calls`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
@@ -454,6 +460,20 @@ mod tests {
         assert!(!user_range(&s, 0x2000, 0, Dir::Out), "empty, between the regions");
         assert!(!user_range(&s, usize::MAX, 2, Dir::In), "wraps");
         assert!(!user_range(&s, 0x3800, usize::MAX, Dir::Out), "wraps");
+    }
+
+    /// rev-627-abi H1: an empty buffer's pointer is ignored (the SDK's empty slice is dangling pointer 1); a non-empty
+    /// one is checked exactly as `user_range`.
+    #[test]
+    fn an_empty_buffer_is_never_checked() {
+        let s = slot();
+        assert!(!user_range(&s, 1, 0, Dir::Out), "user_range alone refuses it");
+        for (ptr, dir) in [(1, Dir::Out), (0, Dir::In), (usize::MAX, Dir::Out), (0x1000, Dir::Out)] {
+            assert!(user_buf(&s, ptr, 0, dir));
+        }
+        assert!(!user_buf(&s, 1, 1, Dir::In));
+        assert!(!user_buf(&s, 0x1000, 4, Dir::Out), "text is still never a copy-out target");
+        assert!(user_buf(&s, 0x3000, 4, Dir::Out));
     }
 
     proptest! {
