@@ -20,10 +20,13 @@ c6 words (#732, the #720 C6 dev commands of kernel-c6-dev: 'c6 status', 'c6 info
 reply is any of the records C6_END (c6status c6info c6read c6write c6fail c6sdio, each 'tag key=value ...'), then
 'ok', or 'err reason=...' (also after a record: c6fail, c6sdio); c6prog, c6retry and c6log lines are progress, never
 part of the reply. A c6 word is written exactly once (a resent 'c6 write c6img' would write the C6 twice) and waits
-for its own deadline (c6_wait: a write's from the bundle's bytes at the ROM's slowest rate, every try); without a reply
-by then it is no_reply, marked '--- c6 reply missing <word>', and nothing after it is written. While a 'c6 write' waits
-for its reply the run outlives secs and an EN-less caller (stdin EOF) until that deadline: the hard reset at the end
-of a load-ram run never lands in the middle of a C6 write.
+for its own deadline (c6_wait: a write's from the bundle's bytes at the ROM's slowest rate, every try; while the
+kernel keeps printing its progress the write's moves on, C6_QUIET past the last progress line, up to C6_WRITE_CAP);
+without a reply by then it is no_reply, marked '--- c6 reply missing <word>', and nothing after it is written. While a
+'c6 write' waits for its reply nothing ends the run before that deadline: not secs, an END line or the banner check, not
+a caller that went away (stdin EOF; its ssh channel is gone too, so fds 1 and 2 go to /dev/null and every write here
+swallows EPIPE), and not an exception or SIGTERM (main's finally keeps reading until the deadline): the hard reset at
+the end of a load-ram run never lands in the middle of a C6 write.
 
 Both connect through esptool's ROM download mode first (detect_chip, default-reset) and refuse anything that is not an
 ESP32-P4. load-ram then loads the image into SRAM and runs it (nothing is written to flash) and hard-resets at the
@@ -120,6 +123,14 @@ def c6_write_secs():
     return C6_WRITE_TRIES * (wire + 40 * mb + 8 * mb + 15)
 
 
+# c6_write_secs is the floor a write waits from its send, not a bound (rev-732 M1: a C6 slow to answer each block
+# can take longer): while the kernel keeps printing progress (c6prog every second, c6retry per try) the wait moves to
+# C6_QUIET past the last such line, up to C6_WRITE_CAP from the send. The cap is lichen-bench's too (remote.rs
+# C6_WRITE_CAP, its capture_secs covers it; both pinned to 1100 by tests) and stays under the flash host's 1230 s
+# orphan wait (job_hold: PORT_CMD_MAX_SECS + 30).
+C6_QUIET = 30
+C6_WRITE_CAP = 1100
+
 # The other c6 words: the ROM entry, its probe reads at 115200 and the 3 s boot log (info); the 700 ms wait and the
 # card init's bound of about 2.2 s (sdio).
 C6_SECS = {"c6 write c6img": c6_write_secs(), "c6 info": 30, "c6 sdio": 15}
@@ -202,7 +213,7 @@ class Sender:
     def __init__(self, ser, words, reply_secs, out, clock=time.monotonic):
         self.ser, self.words, self.reply_secs, self.out, self.clock = ser, list(words), reply_secs, out, clock
         self.seen, self.banner_at, self.cur, self.deadline, self.line = bytearray(), None, None, 0.0, b""
-        self.tries, self.reply, self.drain_until = 0, None, None
+        self.tries, self.reply, self.drain_until, self.sent_at = 0, None, None, 0.0
 
     @property
     def done(self):
@@ -216,7 +227,8 @@ class Sender:
             raise ValueError("not a send word")
         self.note(f"{how} {word}")
         self.ser.write(word.encode("ascii") + b"\r\n")
-        self.deadline, self.reply, self.line = self.clock() + c6_wait(word, self.reply_secs), Reply(word), b""
+        self.sent_at = self.clock()
+        self.deadline, self.reply, self.line = self.sent_at + c6_wait(word, self.reply_secs), Reply(word), b""
 
     def hold(self):
         """While a 'c6 write' waits for its reply: its deadline (the run must not end or reset before it), else None."""
@@ -259,7 +271,11 @@ class Sender:
             return
         *lines, self.line = (self.line + chunk).split(b"\n")
         for raw in lines:
-            status = self.reply.feed(raw.rstrip(b"\r").decode("ascii", "replace").strip())
+            text = raw.rstrip(b"\r").decode("ascii", "replace").strip()
+            if self.hold() is not None and text.split(" ", 1)[0] in ("c6prog", "c6retry"):
+                # a live write: wait C6_QUIET past its latest progress, never past the cap (rev-732 M1)
+                self.deadline = min(self.sent_at + C6_WRITE_CAP, max(self.deadline, now + C6_QUIET))
+            status = self.reply.feed(text)
             if status:
                 self.finish(status)
                 return  # the rest of this chunk is before the next word was written: not its reply
@@ -363,8 +379,60 @@ class CallerWatch:
             return True
 
 
+def detach_output():
+    """Point fds 1 and 2 at /dev/null (#732 H1): lichen-bench's ssh channel is gone (sshd closed our stdout and stderr
+    with our stdin), and Python ignores SIGPIPE, so any later write would raise BrokenPipeError, and an exception ends
+    the run with the hard reset, mid C6 write. The owner's log mirror keeps everything."""
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        os.close(null)
+    except OSError:
+        pass
+
+
+def emit(b):
+    """Our output for lichen-bench; a broken channel detaches it instead of raising."""
+    try:
+        sys.stdout.buffer.write(b)
+        sys.stdout.buffer.flush()
+    except (OSError, ValueError):
+        detach_output()
+
+
+def say(text):
+    """A note on stderr; a broken channel detaches it instead of raising."""
+    try:
+        print(text, file=sys.stderr)
+    except (OSError, ValueError):
+        detach_output()
+
+
+def wait_out_c6_write(ser, sender, mirror):
+    """main's way out, whatever ended the run (an exception, SIGTERM, a lost caller; #732 H1): while a 'c6 write'
+    waits for its reply, keep reading the UART (so its reply or progress is seen) and only return after its deadline,
+    so the hard reset that follows never lands mid write. SIGHUP and SIGTERM are ignored meanwhile; the remote limit
+    (capture_secs) leaves room for the cap, and `timeout -k` ends a stuck run anyway."""
+    if sender is None or sender.hold() is None:
+        return
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+    while (hold := sender.hold()) is not None and time.monotonic() < hold:
+        try:
+            chunk = ser.read(max(1, ser.in_waiting))
+        except Exception:  # noqa: BLE001 -- the port is gone: nothing to read, still never reset before the deadline
+            chunk = b""
+            time.sleep(0.2)
+        if chunk:
+            if mirror:
+                mirror.feed(chunk)
+            emit(chunk)
+        sender.step(chunk)
+
+
 def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=None, sender=None):
-    """Read the UART; returns the exit code."""
+    """Read the UART; returns the exit code. No exit but the sender's own while a c6 write waits (#732)."""
     buf = bytearray()
     start = time.monotonic()
     end = start + secs
@@ -378,10 +446,12 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
     while time.monotonic() < end or writing():
         if not gone and caller is not None and caller.gone():
             if not writing():
-                print("\ncapture: lichen-bench went away (stdin closed), ending the run", file=sys.stderr)
+                say("\ncapture: lichen-bench went away (stdin closed), ending the run")
                 return 6
             gone = True
-            print("\ncapture: lichen-bench went away during a c6 write: waiting for it first", file=sys.stderr)
+            detach_output()  # its channel went with it: nothing written from here may raise
+            if mirror:
+                mirror.marker("c6: lichen-bench went away during a c6 write: waiting for it first")
         if gone and not writing():
             return 6
         chunk = ser.read(max(1, ser.in_waiting))
@@ -391,29 +461,28 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
             times.see(bytes(buf))
             if mirror:
                 mirror.feed(chunk)
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
+            emit(chunk)
             if ready_secs and not seen_ready and times.ready is not None:
                 # prod: the whole settle runs, even past the timeout (a late ready must not pass on a short settle)
                 end = time.monotonic() + ready_secs
-            if not follow and not ready_secs and re.search(rb"(^|\n)END( [^\r\n]*)?\r?\n", buf):
+            if not follow and not ready_secs and re.search(rb"(^|\n)END( [^\r\n]*)?\r?\n", buf) and not writing():
                 return 0
         if sender is not None:
             sender.step(chunk)
             if sender.done:
                 return 0
-        if b"lichen-v3 " not in buf and time.monotonic() - start > boot_secs:
-            print(f"\ncapture: no 'lichen-v3 ' banner within {boot_secs} s", file=sys.stderr)
+        if b"lichen-v3 " not in buf and time.monotonic() - start > boot_secs and not writing():
+            say(f"\ncapture: no 'lichen-v3 ' banner within {boot_secs} s")
             return 5
     if ready_secs:
         if times.ready is not None:
             return 0
-        print(f"\ncapture: no 'kernel ready' within {secs} s", file=sys.stderr)
+        say(f"\ncapture: no 'kernel ready' within {secs} s")
         return 3
     if follow:
-        print(f"\ncapture: followed for {secs} s", file=sys.stderr)
+        say(f"\ncapture: followed for {secs} s")
         return 0
-    print(f"\ncapture: no END line within {secs} s (watchdog reset or hang?)", file=sys.stderr)
+    say(f"\ncapture: no END line within {secs} s (watchdog reset or hang?)")
     return 3
 
 
@@ -438,39 +507,41 @@ def main() -> int:
     if mirror:
         mirror.marker(f"{mode}: start ({secs} s, boot {boot_secs} s{', follow' if follow else ''})")
     ser = esp._port
+    sender = None
     try:
         if mode == "load-ram":
             load_ram(esp, image)
         else:
             ser.baudrate = console_baud  # before the reset: the ROM banner comes right after it
             esp.hard_reset()
-            print("capture: hard-reset (EN) sent, reading the boot", file=sys.stderr)
+            say("capture: hard-reset (EN) sent, reading the boot")
         times = Times()
         ser.timeout = 0.2
         caller = CallerWatch(sys.stdin.fileno() if sys.stdin else None)
         reply_secs, words = split[1]
 
         def out(b):
-            sys.stdout.buffer.write(b)
-            sys.stdout.buffer.flush()
+            emit(b)
             if mirror:
                 mirror.feed(b)
 
         sender = Sender(ser, words, reply_secs, out) if words else None
         rc = read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller, sender)
-        print("\n" + times.line())
+        emit(("\n" + times.line() + "\n").encode())
         if mirror:
             mirror.feed(("\n" + times.line() + "\n").encode())
     except KeyboardInterrupt:
         rc = 0 if follow else 3
-        print("\ncapture: interrupted", file=sys.stderr)
+        say("\ncapture: interrupted")
     finally:
+        # whatever ended the run: never the reset below while a c6 write still waits for its reply (#732 H1)
+        wait_out_c6_write(ser, sender, mirror)
         if mirror:
             mirror.close(f"{mode}: end (rc {rc})")
         if mode == "load-ram":
             time.sleep(0.2)
             esp.hard_reset()
-            print("capture: hard-reset (EN) sent, the badge boots its flashed slot", file=sys.stderr)
+            say("capture: hard-reset (EN) sent, the badge boots its flashed slot")
         ser.close()
     return rc
 

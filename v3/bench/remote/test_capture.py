@@ -384,6 +384,8 @@ class SendTests(unittest.TestCase):
             def gone(self):
                 return bool(port.written)
 
+        detached = []
+        orig_detach, capture.detach_output = capture.detach_output, lambda: detached.append(clock.t)
         try:
             sender = capture.Sender(port, ["c6 write c6img"], 2, lambda b: None, clock)
             chunks = [b"lichen-v3 x platform p\n", b"kernel ready\n"]
@@ -392,10 +394,62 @@ class SendTests(unittest.TestCase):
             sys.stdout.flush()
             sys.stdout = old
             capture.time.monotonic = orig
+            capture.detach_output = orig_detach
         # the run ends (no_reply at the deadline ends the sends) only once the write's own deadline has passed
         self.assertIn(rc, (0, 6))
         self.assertGreaterEqual(clock.t, 921)
         self.assertEqual(port.written, b"c6 write c6img\r\n")
+        self.assertEqual(len(detached), 1, "rev-732 H1: the caller's channel went with it, so fds 1 and 2 are detached")
+
+    def hold_read(self, chunks, follow, boot=2):
+        """read_until with a silent 'c6 write' sent after 'kernel ready'; returns (rc, end time, written)."""
+        clock = Clock()
+        orig = capture.time.monotonic
+        capture.time.monotonic = clock
+        out = io.BytesIO()
+        old = sys.stdout
+        sys.stdout = io.TextIOWrapper(out)
+        port = PortRecorder({"c6 write c6img": None})
+        try:
+            sender = capture.Sender(port, ["c6 write c6img"], 2, lambda b: None, clock)
+            rc = capture.read_until(FakeSerial(chunks, clock), 5, boot, follow, 0, None, capture.Times(clock), None,
+                                    sender)
+        finally:
+            sys.stdout.flush()
+            sys.stdout = old
+            capture.time.monotonic = orig
+        return rc, clock.t, port.written
+
+    def test_an_end_line_or_a_missing_banner_never_ends_a_c6_write(self):
+        # rev-732 L1: follow=0, an 'END' line while the write runs
+        rc, t, written = self.hold_read([b"lichen-v3 x platform p\n", b"kernel ready\n", b"END of something\n"], False)
+        self.assertGreaterEqual(t, 921)
+        self.assertEqual(written, b"c6 write c6img\r\n")
+        # 'kernel ready' without the banner: the boot check (boot_secs) waits for the write too
+        rc, t, written = self.hold_read([b"kernel ready\n"], True, boot=5)
+        self.assertGreaterEqual(t, 921)
+        self.assertEqual(written, b"c6 write c6img\r\n")
+
+    def test_progress_moves_a_write_deadline_on_up_to_its_cap(self):
+        """rev-732 M1: 921 s is the floor; a write that keeps printing c6prog is waited for, but never past 1100 s."""
+        self.assertEqual((capture.C6_WRITE_CAP, capture.C6_QUIET), (1100, 30))
+        clock = Clock()
+        port = PortRecorder({"c6 write c6img": None})
+        s = capture.Sender(port, ["c6 write c6img"], 2, lambda b: None, clock)
+        s.step(b"kernel ready\n")
+        while not s.done:
+            clock.t += 1.0
+            s.step(b"c6prog op=write phase=write done=1 total=2\n" if clock.t < 1050 else b"")
+        self.assertGreaterEqual(clock.t, 1079, "the last progress line at 1049 s: waited 30 s past it")
+        self.assertLessEqual(clock.t, 1080)
+        clock = Clock()
+        s = capture.Sender(PortRecorder({"c6 write c6img": None}), ["c6 write c6img"], 2, lambda b: None, clock)
+        s.step(b"kernel ready\n")
+        while not s.done:
+            clock.t += 1.0
+            s.step(b"c6retry op=write try=2 reason=md5 phase=write\n")
+        self.assertLessEqual(clock.t, 1101, "never past the cap, whatever the kernel prints")
+        self.assertGreaterEqual(clock.t, 1100)
 
     def test_send_arguments_are_validated(self):
         fixed = ["reset", P, "30", "10", "460800", "115200", "1", "0"]
@@ -483,6 +537,100 @@ class MainTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(calls[1], ("load_ram", capture.IMAGE))
         self.assertEqual(esp.resets, 1, "the reset back into the flashed slot")
+
+    def test_a_broken_channel_or_an_exception_never_resets_mid_c6_write(self):
+        """rev-732 H1: lichen-bench's channel breaks (stdout raises BrokenPipeError) and then the port read raises;
+        main's finally keeps waiting for the c6 write's deadline before its hard reset."""
+        clock = Clock()
+
+        class Serial:
+            def __init__(self):
+                self.chunks = [b"lichen-v3 abc platform esp32p4\n", b"kernel ready\n"]
+                self.in_waiting, self.closed, self.baudrate, self.timeout, self.written = 0, False, 0, None, b""
+                self.fail_once = True
+
+            def read(self, n):
+                clock.t += 0.5
+                if self.chunks:
+                    return self.chunks.pop(0)
+                if self.written and self.fail_once:
+                    self.fail_once = False
+                    raise RuntimeError("the USB serial went away")
+                return b""
+
+            def write(self, b):
+                self.written += b
+
+            def close(self):
+                self.closed = True
+
+        class Esp:
+            CHIP_NAME = "ESP32-P4"
+
+            def __init__(self):
+                self._port, self.resets = Serial(), []
+
+            def hard_reset(self):
+                self.resets.append(clock.t)
+
+        class Broken:
+            """lichen-bench's channel: every write raises, as on a closed ssh pipe."""
+
+            class Buf:
+                def write(self, b):
+                    raise BrokenPipeError(32, "Broken pipe")
+
+                def flush(self):
+                    raise BrokenPipeError(32, "Broken pipe")
+
+            buffer = Buf()
+
+            def write(self, s):
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self):
+                pass
+
+        esp = Esp()
+        cmds = types.ModuleType("esptool.cmds")
+        cmds.detect_chip = lambda port, baud, before: esp
+        cmds.load_ram = lambda e, image: None
+        saved = {k: sys.modules.get(k) for k in ("esptool", "esptool.cmds")}
+        sys.modules["esptool"], sys.modules["esptool.cmds"] = types.ModuleType("esptool"), cmds
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
+        old = (sys.argv, sys.stdout, sys.stderr, capture.CallerWatch, os.environ.get("HOME"), capture.detach_output,
+               capture.time.monotonic, capture.time.sleep)
+        detached = []
+        home = tempfile.mkdtemp()
+        try:
+            os.environ["HOME"] = home
+            sys.argv = ["capture.py", "load-ram", P, "20", "20", "460800", "115200", "1", "0", capture.IMAGE,
+                        "send", "2", "c6 write c6img"]
+            sys.stdout, sys.stderr = Broken(), Broken()
+            capture.CallerWatch = StillThere
+            capture.detach_output = lambda: detached.append(clock.t)
+            capture.time.monotonic = clock
+            capture.time.sleep = lambda s: setattr(clock, "t", clock.t + s)
+            with self.assertRaises(RuntimeError):
+                capture.main()
+        finally:
+            (sys.argv, sys.stdout, sys.stderr, capture.CallerWatch, _, capture.detach_output, capture.time.monotonic,
+             capture.time.sleep) = old
+            if old[4] is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old[4]
+            for s, h in handlers.items():
+                signal.signal(s, h)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        self.assertEqual(esp._port.written, b"c6 write c6img\r\n")
+        self.assertEqual(len(esp.resets), 1)
+        self.assertGreaterEqual(esp.resets[0], 921, "the reset comes only after the write's own deadline")
+        self.assertTrue(detached, "the broken channel was detached, not raised")
 
     def test_a_hang_is_3_and_bad_arguments_are_2(self):
         rc, *_ = self.run_main(["reset", P, "1", "1", "460800", "115200", "0", "0"],

@@ -569,6 +569,18 @@ c6read head=e9030220 rom_md5_4k=aa p4_md5_4k=aa match=1\nok\n\
     }
 
     #[test]
+    fn a_verified_write_with_an_empty_label_passes() {
+        // rev-732 L2: a bundle may have an empty label; capture.py frames `label=` as a record, so must this side
+        let log = "--- send c6 write c6img\n--- got c6write parts=2 baud=921600 label= dark_ms=5000\n--- got ok\n\
+--- reply c6 write c6img ok\n";
+        let r = send_replies(log, &words(&["c6 write c6img"]));
+        assert!(r[0].ok(), "{:?}", r[0]);
+        let rec = &r[0].reply.as_ref().unwrap().records;
+        assert_eq!((rec.len(), rec[0].get("label"), rec[0].get("parts")), (1, Some(""), Some("2")));
+        assert!(send_problems(&r).is_empty());
+    }
+
+    #[test]
     fn the_660_replies_are_judged_as_before() {
         // a c6-shaped record is not a reply to a #660 word, and a #660 record is not a reply to a c6 word
         assert_eq!(pick_reply("ver", &["c6status busy=0", "ok"]), None);

@@ -277,12 +277,19 @@ pub const fn c6_write_secs() -> u32 {
     (3 * (wire + 40 * MB + 8 * MB + 15)) as u32
 }
 
+/// The longest a `c6 write c6img` holds the helper's run from its send (rev-732 M1; capture.py's C6_WRITE_CAP, both
+/// pinned to 1100): `c6_write_secs` is only its floor, progress lines extend it up to this. Under the flash host's
+/// orphan wait (`job_hold`: PORT_CMD_MAX_SECS + 30 = 1230 s).
+pub const C6_WRITE_CAP: u32 = 1100;
+const _: () = assert!(C6_WRITE_CAP >= c6_write_secs() && C6_WRITE_CAP < PORT_CMD_MAX_SECS + 30);
+
 /// How long a send word waits for its reply: `reply_secs`, or a c6 word's own deadline when that is longer (as
 /// capture.py's `c6_wait`: `c6 info` the ROM entry, its probe reads and the 3 s boot log; `c6 sdio` its 700 ms wait
 /// and the card init's bound).
 pub fn c6_wait(word: &str, reply_secs: u32) -> u32 {
     let own = match word {
-        "c6 write c6img" => c6_write_secs(),
+        // the helper waits c6_write_secs from the send, longer while the kernel reports progress, never past the cap
+        "c6 write c6img" => C6_WRITE_CAP,
         "c6 info" => 30,
         "c6 sdio" => 15,
         _ => 0,
@@ -705,9 +712,9 @@ mod tests {
         assert!(s.ends_with("load-ram.bin send 3 ver 'run heartbeat'"), "{s}");
         assert_eq!(capture_secs(&send), capture_secs(&c) + 6);
         // #732: a c6 word adds its own deadline, so the remote limit never cuts a C6 write off (capture.py pins 921 too)
-        assert_eq!(c6_write_secs(), 921);
+        assert_eq!((c6_write_secs(), C6_WRITE_CAP), (921, 1100));
         let c6 = Capture { send: vec!["c6 write c6img".into(), "c6 status".into()], reply_secs: 3, ..c.clone() };
-        assert_eq!(capture_secs(&c6), capture_secs(&c) + 921 + 3);
+        assert_eq!(capture_secs(&c6), capture_secs(&c) + 1100 + 3, "the remote limit covers the write's cap");
         assert_eq!((c6_wait("c6 info", 3), c6_wait("c6 sdio", 3), c6_wait("ver", 3)), (30, 15, 3));
         assert!(render(&Remote::Capture(c6.clone())).unwrap().ends_with("send 3 'c6 write c6img' 'c6 status'"));
         for words in [

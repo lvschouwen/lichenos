@@ -88,7 +88,9 @@ fn record(line: &str) -> Option<Record> {
             && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     })?;
     let fields = w
-        .map(|kv| kv.split_once('=').filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| (k.into(), v.into())))
+        // an empty value is a value (#732 L2: a c6img bundle may have an empty label, `label=`; capture.py's KV and
+        // loadram's c6 reply take it too, so a verified write never fails to parse); the #660 console never prints one
+        .map(|kv| kv.split_once('=').filter(|(k, _)| !k.is_empty()).map(|(k, v)| (k.into(), v.into())))
         .collect::<Option<Vec<_>>>()?;
     Some(Record { tag: tag.into(), fields })
 }
