@@ -36,6 +36,7 @@ pub(super) fn serve(l: &mut Link) -> ! {
         super::procmgr::poll(l);
         crate::health::poll();
         super::display::poll();
+        super::fs::poll();
         // The #689 bench draws first; the status screen takes over once it is done.
         #[cfg(feature = "gfx-bench")]
         let bench = super::gfxbench::poll();

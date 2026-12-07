@@ -23,7 +23,9 @@ use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::fs::{self, open, Card, DirEntry, FileKind, Reply, Request, Stat, Whence, IO_MAX, PATH_MAX};
 use lichen_abi::svc::id;
-use lichen_fs::{BlockDevice, Capability, FileHandle, FsError, FsService, MountToken, OpenMode, Rights, SeekFrom};
+use lichen_fs::{Capability, FileHandle, FsError, FsService, OpenMode, SeekFrom};
+/// What a `Medium` implements and hands over, so the kernel needs no lichen-fs dependency of its own.
+pub use lichen_fs::{BlockDevice, BlockError, MountToken, Rights};
 
 /// Where apps see the card.
 pub const MOUNT: &str = "/sd";

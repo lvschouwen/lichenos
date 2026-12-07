@@ -17,6 +17,8 @@
 #                                target/lichen/esp32p4/kernel-crash-test.bin (+ .elf)
 #   ./build.sh esp32p4 crash-test-late crash-test, but from a stored count of 2 it panics after STABLE_MS (#681):
 #                                target/lichen/esp32p4/kernel-crash-test-late.bin (+ .elf)
+#   ./build.sh esp32p4 fs-bench  prod plus the #630 fs bench rows (bench only, never release):
+#                                target/lichen/esp32p4/kernel-fs-bench.bin (+ .elf)
 #   ./build.sh esp32p4 gfx-bench prod plus the #689 graphics bench (bench only, never release), two images:
 #                                kernel-gfx-bench.bin (prod's L2, 128 B lines, #701) and kernel-gfx-bench-l2-64.bin
 #                                (the ROM's 64 B lines, for comparison). Load-ram only, never flashed: its boot-time
@@ -177,7 +179,8 @@ else
     c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
+    fs-bench) kernel fs-bench esp32p4,fs-bench kernel-fs-bench ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench or sys-dev)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, sys-dev or fs-bench)" >&2; exit 2 ;;
   esac
 fi

@@ -26,6 +26,7 @@ mod boot;
 #[cfg(feature = "compositor-bench")]
 mod compositor;
 mod display;
+mod fs;
 #[cfg(feature = "gfx-bench")]
 mod gfxbench;
 #[cfg(feature = "gfx-bench")]

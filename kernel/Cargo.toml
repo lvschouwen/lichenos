@@ -63,6 +63,10 @@ display-bench = ["esp32p4"]
 # (`gfx-bench-l2-64`) keeps the ROM's 64 B lines for comparison (`psram::l2_line`); otherwise the image is the same.
 # Load-ram only: the boot-time passes can outlast the stage's 10 s handover RWDT on a flashed boot (review-701 L5).
 gfx-bench = ["esp32p4", "test-apps"]
+# The #630 fs bench (prod + this, `./build.sh esp32p4 fs-bench`, never release): once the SD card is up, a script of fs
+# requests through the service as three synthetic connections (whole card, read only, none), one `fsbench` row each,
+# and a card-missing row before the card is powered. `LICHEN_FS_BENCH_RO=1` at build time leaves out the write rows.
+fs-bench = ["esp32p4"]
 gfx-bench-l2-64 = ["gfx-bench"]
 # The #720 C6 dev image (prod + this, `./build.sh esp32p4 c6-dev`, a dev kernel for a slot, never the prod image):
 # the `c6 ...` console commands (info, write c6img, status, sdio) through the C6's ROM loader and SDIO slot 1, the
