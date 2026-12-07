@@ -19,6 +19,13 @@ How a peripheral interrupt reaches a service on core 0, and what latency a servi
 
 When #625's notification objects land, the owner's bits become a notification signal instead of a polled word.
 
+## Owners and sources in use
+
+- `BENCH` (owner 0): check-a's `irq.*` rows (SYSTIMER target 2, GPIO_INTR0).
+- `INPUT` (owner 1, #629): the keyboard service, `kernel/src/input.rs`. It claims the I2C0 source (44, end of transfer; the
+  `kbd.probe` row counts its deliveries) and, only when a board wires the chip's ~INT to a pad, GPIO_INTR0. A stock badge has
+  no such wire (net ~INT_KEYBOARD reaches header J7 pin 9 only), so the service polls the chip every 10 ms instead.
+
 ## Rules for a driver service
 
 - Claim the source with `irq::claim(source, owner, Trigger::Level, prio)`. The line starts masked; ack it once the
