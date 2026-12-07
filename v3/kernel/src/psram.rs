@@ -191,21 +191,21 @@ pub fn set_quota(owner: usize, bytes: usize) -> Result<(), Error> {
 pub fn alloc(owner: usize, kind: Kind, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc(owner, kind, len, &mut CachedZero))
 }
-/// A zeroed block for `owner` holding `req` bytes, with a purpose and a life (`Palloc::alloc_with`): the heap block
-/// (#750).
-pub fn alloc_with(
+/// One budgeted pass of the deferred zeroing (`Palloc::scrub_some`, #750 L3): at most `SCRUB_CHUNK` bytes of freed
+/// large blocks and queued start ranges. Returns the bytes zeroed.
+pub fn scrub_some() -> usize {
+    with(|a| a.scrub_some(palloc::SCRUB_CHUNK, &mut CachedZero))
+}
+/// A zeroed block for `owner` holding `req` bytes, zeroing at most one chunk now (`Palloc::alloc_scrubbed`, #750 L3):
+/// `Dirty` while the block's range waits for the scrub passes; retry.
+pub fn alloc_scrubbed(
     owner: usize,
     kind: Kind,
     req: usize,
     purpose: Purpose,
     life: Life,
 ) -> Result<(Handle, Block), Error> {
-    with(|a| a.alloc_with(owner, kind, req, purpose, life, &mut CachedZero))
-}
-/// One budgeted pass of the deferred zeroing (`Palloc::scrub_some`, #750 L3): at most `SCRUB_CHUNK` bytes of freed
-/// large blocks. Returns the bytes zeroed.
-pub fn scrub_some() -> usize {
-    with(|a| a.scrub_some(palloc::SCRUB_CHUNK, &mut CachedZero))
+    with(|a| a.alloc_scrubbed(owner, kind, req, purpose, life, &mut CachedZero))
 }
 /// The block of `len` bytes at physical `off` for `owner`: an image's link place (#659, `Palloc::alloc_at`).
 pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Handle, Block), Error> {

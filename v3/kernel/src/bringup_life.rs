@@ -60,6 +60,7 @@ mod stage {
     use lichen_kcore::grant::Grant;
     use lichen_kcore::heap;
     use lichen_kcore::life::{quota, LifeError, Mem, Snap, QUOTA};
+    use lichen_kcore::palloc::Error::Dirty;
     use lichen_kcore::sched::{end_decode, End};
 
     /// The stage's deadline: far above what the rows need (the 100 cycles take well under a second).
@@ -90,7 +91,7 @@ mod stage {
         done: Option<[u32; 6]>,
         /// Ends nobody asked for (a worker that ended by itself: its canary or handle check failed).
         stray: u32,
-        /// How long the last `start_with` took on core 0 (prepare and post, not core 1's install), µs.
+        /// The longest single attempt of the last `start_with` on core 0 (prepare and post, not core 1's install), µs.
         start_us: u64,
     }
 
@@ -143,9 +144,19 @@ mod stage {
         /// Start `img` as process `i` under `grant` (a heap grant, #750) and wait for core 1's reply.
         fn start_img(&mut self, i: usize, name: &'static str, img: &[u8], args: [usize; 4], grant: Grant) -> bool {
             self.started[i] = None;
-            let t0 = hw::clint::mtime();
-            let posted = reaper::start_with(self.l, i, name, img, args, grant).is_ok();
-            self.start_us = crate::timebase::ticks_to_us(hw::clint::mtime() - t0);
+            // A heap block whose range is not zeroed yet refuses the start (`Dirty`, #750 L3): pump (the scrub passes
+            // run in `poll`) and retry. start_us is the longest single attempt: what one start holds core 0 for.
+            let deadline = after_ms(STEP_MS * 4);
+            self.start_us = 0;
+            let posted = loop {
+                let t0 = hw::clint::mtime();
+                let r = reaper::start_with(self.l, i, name, img, args, grant);
+                self.start_us = self.start_us.max(crate::timebase::ticks_to_us(hw::clint::mtime() - t0));
+                match r {
+                    Err(reaper::StartError::Alloc(Dirty)) if hw::clint::mtime() < deadline => self.pump(),
+                    r => break r.is_ok(),
+                }
+            };
             posted && self.wait(STEP_MS, |d| d.started[i].is_some()) && self.started[i] == Some(true)
         }
         /// Wait for process `i`'s end, then for its reap. Returns the end.

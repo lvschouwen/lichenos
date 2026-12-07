@@ -288,6 +288,9 @@ pub enum Error {
     /// `alloc_at` blocks, i.e. images, can be in the way. A place only an ended instance's revoked blocks are near gets
     /// `InView` instead: retry once they are reaped.
     Busy,
+    /// `alloc_scrubbed` (#750 L3): the block's range holds more dirty pages than one call may zero. It is queued for
+    /// `scrub_some`; nothing was taken. Retry after a few passes.
+    Dirty,
 }
 
 /// Zeroes physical PSRAM. `zero` returns false when the bytes may not have reached the memory (a cache sync failed).
