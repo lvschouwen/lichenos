@@ -38,7 +38,7 @@ pub mod fence;
 mod scrub;
 pub mod stats;
 mod views;
-pub use scrub::{DEFERRED, SCRUB_CHUNK};
+pub use scrub::{DEFERRED, SCRUB_CHUNK, SCRUB_PASS};
 
 pub const PAGE: usize = 4096;
 pub const GUARD: usize = PAGE;
@@ -415,6 +415,9 @@ pub struct Palloc {
     live: [[u32; HARTS]; OWNERS],
     /// Freed ranges whose zeroing waits for `scrub_some` (#750 L3).
     pending: [scrub::Pending; DEFERRED],
+    /// `scrub_counts`: large ranges the full queue could not take, and zeroing passes that failed (rev-750 L4, L6).
+    scrub_fallbacks: u32,
+    scrub_failures: u32,
 }
 
 const fn overlaps(a: usize, alen: usize, b: usize, blen: usize) -> bool {
@@ -451,6 +454,8 @@ impl Palloc {
         seq: 0,
         live: [[0; HARTS]; OWNERS],
         pending: [scrub::Pending::NONE; DEFERRED],
+        scrub_fallbacks: 0,
+        scrub_failures: 0,
     };
 
     /// Set the two arenas (physical `(offset, bytes)`) and drop every block. Every page starts dirty.
@@ -768,8 +773,12 @@ impl Palloc {
         self.slots[i].gen += 1;
         self.slots[i].retired = self.slots[i].gen >= GEN_MAX;
         self.usage[b.owner] -= b.len;
-        // a large block's zeroing waits for `scrub_some` (#750 L3): its pages stay dirty, `take` zeroes them otherwise
-        let later = b.len > SCRUB_CHUNK && self.defer(b.off, b.len, b.kind);
+        // A large block is never zeroed here (#750 L3, rev-750 L4: up to 134 ms of core 0): it waits for `scrub_some`,
+        // or with the queue full stays dirty (a fallback, counted) until a start queues it or `take` zeroes it.
+        let later = b.len > SCRUB_CHUNK;
+        if later && !self.defer(b.off, b.len, b.kind) {
+            self.scrub_fallbacks = self.scrub_fallbacks.saturating_add(1);
+        }
         let a = &mut self.arenas[b.kind as usize];
         let (p, n) = ((b.off - a.base) / PAGE, b.len / PAGE);
         a.used.set(p, n, false);

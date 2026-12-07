@@ -316,7 +316,26 @@ pub fn poll() -> u32 {
         let m = unsafe { SCRUB_MAX.get() };
         *m = (*m).max(dt);
     }
+    scrub_report();
     freed
+}
+
+/// Whether the first scrub fallback and the first failed zeroing pass were logged (rev-750 L4, L6): once each per boot.
+static SCRUB_LOGGED: Global<(bool, bool)> = Global::new((false, false));
+
+/// Log the first fallback (a large range the full queue could not take) and the first failed zeroing pass.
+fn scrub_report() {
+    let (fallbacks, failures) = psram::scrub_counts();
+    // SAFETY: core 0's thread context, like `book()`; no reference to the cell is kept.
+    let logged = unsafe { SCRUB_LOGGED.get() };
+    if fallbacks > 0 && !logged.0 {
+        logged.0 = true;
+        crate::kprintln!("reaper: scrub queue full, a large range stays dirty until it is taken (counted)");
+    }
+    if failures > 0 && !logged.1 {
+        logged.1 = true;
+        crate::kprintln!("reaper: a scrub pass failed to zero; its range stays dirty and is zeroed before any grant");
+    }
 }
 
 // prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.

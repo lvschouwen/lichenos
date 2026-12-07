@@ -191,10 +191,14 @@ pub fn set_quota(owner: usize, bytes: usize) -> Result<(), Error> {
 pub fn alloc(owner: usize, kind: Kind, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc(owner, kind, len, &mut CachedZero))
 }
-/// One budgeted pass of the deferred zeroing (`Palloc::scrub_some`, #750 L3): at most `SCRUB_CHUNK` bytes of freed
+/// One budgeted pass of the deferred zeroing (`Palloc::scrub_some`, #750 L3): at most `SCRUB_PASS` bytes of freed
 /// large blocks and queued start ranges. Returns the bytes zeroed.
 pub fn scrub_some() -> usize {
-    with(|a| a.scrub_some(palloc::SCRUB_CHUNK, &mut CachedZero))
+    with(|a| a.scrub_some(palloc::SCRUB_PASS, &mut CachedZero))
+}
+/// (fallbacks, failed passes) of the deferred zeroing since boot (`Palloc::scrub_counts`).
+pub fn scrub_counts() -> (u32, u32) {
+    with(|a| a.scrub_counts())
 }
 /// Bytes still queued for the deferred zeroing (`Palloc::scrub_pending`).
 #[allow(dead_code)] // only check-b's fault diagnostics (perf) read it

@@ -14,10 +14,16 @@
 //! queued and the start refused with `Dirty`; the caller retries once the passes have zeroed it.
 use super::{Kind, Palloc, PAGE};
 
-/// Largest block zeroed when it is freed, and the default budget of one `scrub_some` pass (about 2 ms on the badge).
+/// Largest block zeroed when it is freed, and the most a start zeroes inline (`alloc_scrubbed`): about 2 ms.
 pub const SCRUB_CHUNK: usize = 256 << 10;
-/// Ranges waiting for their zeroing at most.
-pub const DEFERRED: usize = 4;
+/// The budget of one background `scrub_some` pass. An eighth of the 256 KB L2: a pass zeroes through the cached alias
+/// (the uncached one is read-only for M, PMA 6), so a 256 KB pass evicted core 1's whole L2 working set and doubled
+/// the fault-containment p95 (13 -> 26 µs, aad3a755); a 32 KB one leaves most of it.
+pub const SCRUB_PASS: usize = 32 << 10;
+const _: () = assert!(SCRUB_PASS <= SCRUB_CHUNK && SCRUB_PASS.is_multiple_of(PAGE));
+/// Ranges waiting for their zeroing at most. A range touching or overlapping a queued one of its kind joins it
+/// (`defer`), so neighbouring frees take one entry.
+pub const DEFERRED: usize = 8;
 
 /// A freed range whose zeroing waits (`len` 0: an empty entry).
 #[derive(Clone, Copy)]
@@ -34,7 +40,8 @@ impl Palloc {
     /// `alloc_with`, but zeroing at most `SCRUB_CHUNK` in this call, so a start stays as short as a reap (#750 L3).
     /// Where the first-fit range holds more dirty pages, the range is queued for `scrub_some` and `Dirty` comes back
     /// with nothing taken; a retry after enough passes finds it clean. With the queue full and the range not in it,
-    /// the block is zeroed here as `alloc_with` would (correct, just not bounded).
+    /// the start is refused `Dirty` all the same and the fallback counted (rev-750 L4: never a whole large block
+    /// zeroed inline, up to 134 ms of core 0); the queue drains in passes, and a retry then queues the range.
     pub fn alloc_scrubbed(
         &mut self,
         owner: usize,
@@ -52,10 +59,20 @@ impl Palloc {
         let p = a.find(n).ok_or(super::Error::NoSpace)?;
         let dirty = (p..p + n).filter(|&q| !a.clean.get(q)).count() * PAGE;
         let off = a.base + p * PAGE;
-        if dirty > SCRUB_CHUNK && (self.queued(off, w.len) || self.defer(off, w.len, kind)) {
+        if dirty > SCRUB_CHUNK {
+            if !self.queued(off, w.len) && !self.defer(off, w.len, kind) {
+                self.scrub_fallbacks = self.scrub_fallbacks.saturating_add(1);
+            }
             return Err(super::Error::Dirty);
         }
         self.take(i, p, w, s)
+    }
+
+    /// (fallbacks, failures) since boot: a large range the full queue could not take (`alloc_scrubbed`, `drop_slot`:
+    /// its pages stay dirty until a start queues them or `take` zeroes them) and a zeroing pass that failed (its range
+    /// was dropped from the queue, its pages stay dirty and are zeroed before any grant, or the grant fails).
+    pub fn scrub_counts(&self) -> (u32, u32) {
+        (self.scrub_fallbacks, self.scrub_failures)
     }
 
     /// Is all of `[off, off + len)` inside one queued range?
@@ -63,8 +80,17 @@ impl Palloc {
         self.pending.iter().any(|q| q.len > 0 && q.off <= off && off + len <= q.off + q.len)
     }
 
-    /// Queue the zeroing of a freed range; false when the queue is full (the caller zeroes it now).
+    /// Queue the zeroing of a range; false when the queue is full (the caller counts a fallback). A range touching or
+    /// overlapping a queued one of its kind widens that entry: their union is one run of pages, and the passes skip
+    /// what is used or clean in it anyway.
     pub(super) fn defer(&mut self, off: usize, len: usize, kind: Kind) -> bool {
+        if let Some(p) =
+            self.pending.iter_mut().find(|p| p.len > 0 && p.kind == kind && off <= p.off + p.len && p.off <= off + len)
+        {
+            let (lo, hi) = (p.off.min(off), (p.off + p.len).max(off + len));
+            *p = Pending { off: lo, len: hi - lo, kind };
+            return true;
+        }
         match self.pending.iter_mut().find(|p| p.len == 0) {
             Some(p) => {
                 *p = Pending { off, len, kind };
@@ -80,7 +106,9 @@ impl Palloc {
     }
 
     /// Zero up to `budget` bytes of the queued ranges' free, dirty pages, front first. Returns the bytes it zeroed.
-    /// A failed zeroing stops the pass; those pages stay dirty and queued, and `take` zeroes them before any grant.
+    /// A failed zeroing stops the pass and drops that range from the queue (rev-750 L6: counted, never retried every
+    /// pass; a failure is the controller's sticky error, so the next try would fail too). Its pages stay dirty, and
+    /// `take` zeroes them before any grant or refuses it (`Scrub`).
     pub fn scrub_some(&mut self, budget: usize, s: &mut dyn super::Scrub) -> usize {
         let mut done = 0;
         for k in 0..DEFERRED {
@@ -95,6 +123,8 @@ impl Palloc {
                 let run = (p..p + want).take_while(|&q| dirty(q) == first).count();
                 if first {
                     if !s.zero(off, run * PAGE, kind) {
+                        self.pending[k] = Pending::NONE;
+                        self.scrub_failures = self.scrub_failures.saturating_add(1);
                         return done;
                     }
                     a.clean.set(p, run, true);
@@ -256,23 +286,97 @@ mod tests {
         assert_eq!((a.scrub_pending(), w.hits), (0, 0));
     }
 
-    /// A small block is zeroed at once, as before; with the queue full a large one is too.
+    /// A small block is zeroed at once, as before. rev-750 L4: with the queue full a large block is never zeroed
+    /// inline, at free or at a start: the fallback is counted, its pages stay dirty and are never granted dirty.
     #[test]
-    fn small_blocks_and_a_full_queue_zero_at_once() {
+    fn a_full_queue_never_zeroes_a_large_block_inline() {
         let (mut a, mut z) = (palloc(), Rec(Vec::new()));
         heap(&mut a, 1, SCRUB_CHUNK, &mut z);
         z.0.clear();
         assert_eq!(a.release_owner(1, &Dropped, &mut z), Ok(true));
         assert_eq!(z.0.iter().map(|&(_, l)| l).sum::<usize>(), SCRUB_CHUNK);
         assert_eq!(a.scrub_pending(), 0);
-        for o in 1..=DEFERRED + 1 {
-            heap(&mut a, o, MB, &mut z);
-        }
+        // 1 MB blocks first-fit 2 MB apart (the guard): never touching, one queue entry each
+        let offs: Vec<usize> = (1..=DEFERRED + 1).map(|o| heap(&mut a, o, MB, &mut z)).collect();
         z.0.clear();
         for o in 1..=DEFERRED + 1 {
             assert_eq!(a.release_owner(o, &Dropped, &mut z), Ok(true));
         }
+        assert!(z.0.is_empty(), "zeroed inline: {:x?}", z.0);
         assert_eq!(a.scrub_pending(), DEFERRED * MB);
-        assert_eq!(z.0.iter().map(|&(_, l)| l).sum::<usize>(), MB, "the one past the queue is zeroed at once");
+        assert_eq!(a.scrub_counts(), (1, 0));
+        // the block the queue could not take is still dirty: the next block there is zeroed before its grant
+        z.0.clear();
+        while a.scrub_pending() > 0 {
+            a.scrub_some(SCRUB_PASS, &mut z);
+        }
+        assert!(z.0.iter().all(|&(o, l)| o + l <= offs[DEFERRED] || o >= offs[DEFERRED] + MB), "{:x?}", z.0);
+    }
+
+    /// rev-750 L4 at a start: with the queue full of ranges its own does not touch, a start on dirty pages is refused
+    /// `Dirty` and counted, nothing zeroed or held; once the queue drains, the retry queues its range, and after the
+    /// passes it takes it clean.
+    #[test]
+    fn a_start_with_the_queue_full_waits_instead_of_zeroing_inline() {
+        let (mut a, mut z) = (palloc(), Rec(Vec::new()));
+        // fill the queue with exec ranges, which never join a data range
+        for k in 0..DEFERRED {
+            assert!(a.defer(EXEC_ARENA.0 + 2 * k * PAGE, PAGE, Kind::Exec));
+        }
+        a.set_quota(1, 16 * MB).unwrap();
+        let ask = |a: &mut Palloc, z: &mut Rec| {
+            a.alloc_scrubbed(1, Kind::Data, 4 * MB, Purpose::AppHeap, Life::Process, z).map(|r| r.1)
+        };
+        assert_eq!(ask(&mut a, &mut z), Err(super::super::Error::Dirty));
+        assert_eq!((a.scrub_counts(), a.usage(1), z.0.len()), ((1, 0), 0, 0));
+        while a.scrub_pending() > 0 {
+            a.scrub_some(SCRUB_PASS, &mut z);
+        }
+        assert_eq!(ask(&mut a, &mut z), Err(super::super::Error::Dirty), "now queued");
+        assert_eq!((a.scrub_counts(), a.scrub_pending()), ((1, 0), 4 * MB));
+        while a.scrub_pending() > 0 {
+            a.scrub_some(SCRUB_PASS, &mut z);
+        }
+        z.0.clear();
+        assert_eq!(ask(&mut a, &mut z).map(|b| b.len), Ok(4 * MB));
+        assert!(z.0.is_empty(), "zeroed at grant: {:x?}", z.0);
+    }
+
+    /// Ranges that touch join one entry, so adjacent frees never fill the queue.
+    #[test]
+    fn touching_ranges_share_one_entry() {
+        let mut a = palloc();
+        for k in 0..2 * DEFERRED {
+            assert!(a.defer(0x80_0000 + k * MB, MB, Kind::Data));
+        }
+        assert_eq!(a.pending.iter().filter(|p| p.len > 0).count(), 1);
+        assert_eq!(a.scrub_pending(), 2 * DEFERRED * MB);
+        assert!(a.defer(0x80_0000 + MB / 2, MB, Kind::Data), "an overlap joins too");
+        assert_eq!(a.scrub_pending(), 2 * DEFERRED * MB);
+    }
+
+    /// rev-750 L6: a zeroing pass that fails is counted and its range dropped, never retried every pass; its pages
+    /// stay dirty, so `take` zeroes them before any grant.
+    #[test]
+    fn a_failed_pass_is_counted_and_not_retried() {
+        struct Fails(usize);
+        impl Scrub for Fails {
+            fn zero(&mut self, _: usize, _: usize, _: Kind) -> bool {
+                self.0 += 1;
+                false
+            }
+        }
+        let (mut a, mut z) = (palloc(), Rec(Vec::new()));
+        heap(&mut a, 1, 4 * MB, &mut z);
+        assert_eq!(a.release_owner(1, &Dropped, &mut z), Ok(true));
+        let mut f = Fails(0);
+        assert_eq!(a.scrub_some(SCRUB_PASS, &mut f), 0);
+        assert_eq!((f.0, a.scrub_counts(), a.scrub_pending()), (1, (0, 1), 0));
+        assert_eq!(a.scrub_some(SCRUB_PASS, &mut f), 0);
+        assert_eq!(f.0, 1, "retried");
+        // still dirty: the next owner's take zeroes the whole block before the grant
+        z.0.clear();
+        heap(&mut a, 2, 4 * MB, &mut z);
+        assert_eq!(z.0.iter().map(|&(_, l)| l).sum::<usize>(), 4 * MB);
     }
 }
