@@ -289,6 +289,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-probe-low"
+version = "0.1.0"
+
+[[package]]
 name = "lichen-probe-p4"
 version = "0.1.0"
 
