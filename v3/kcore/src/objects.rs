@@ -1,27 +1,29 @@
-//! Kernel objects behind handles (#625): notifications, timers and IPC endpoints, one set of pools per hart, plus the
-//! wait record of every process of that hart. Pure logic: the kernel (`kernel/src/objects.rs`) passes the caller's
-//! place, its checked handle (`syscall::gate`), the decoded descriptor and the time, and does what `Machine` asks
-//! (copy bytes between processes, write out-words, wake a process). The contract is v3/docs/abi.md, "Kernel objects".
+//! Kernel objects behind handles (#625): notifications, timers and the client side of IPC endpoints and service
+//! connections, one set of pools per hart, plus the wait record of every process of that hart. Pure logic: the
+//! kernel (`kernel/src/objects.rs`, `kernel/src/ipc.rs`) passes the caller's place, its checked handle
+//! (`syscall::gate`) and the time, and does what `Machine` asks. The contract is v3/docs/abi.md, "Kernel objects".
 //!
 //! - Every live handle is one reference on its object; the last one frees it (a timer then drops its reference on
-//!   its notification). An endpoint also counts the handles holding RECV: when none is left, queued senders and every
-//!   later SEND or CALL answer EPIPE.
-//! - A blocked process has exactly one `Wait`, with an optional deadline in TIME_MONO microseconds (`expire`).
-//! - IPC is a rendezvous: the bytes go from the sender's memory straight to the receiver's (`Machine::copy`), so no
-//!   message is held here. A handle moves atomically (`transfer`): the receiver's entry first, the sender's goes only
-//!   once that worked.
-//! - A process that ends (`release_proc`) leaves nothing: its wait, its handles, and its callers (EPIPE).
-use crate::grant::Received;
+//!   its notification). An endpoint also counts the handles holding RECV.
+//! - IPC itself runs in the router on core 0 (`ipc`, #624 decision 7). An endpoint here is the hart's record of it:
+//!   its references, its generation (the router's id is generation << 8 | index), and, for a service connection,
+//!   the router's connection id and the notification bit the service signals. What the router must hear of (the
+//!   last receiver gone, a connection's last handle gone) is owed as a `Notice` until the kernel delivered it; an
+//!   endpoint entry is reused only after that.
+//! - A blocked process has exactly one `Wait`, with an optional deadline in TIME_MONO microseconds (`expire`). A
+//!   process waiting for the router (`Wait::Remote`) is woken by the router's answer; its deadline only asks for a
+//!   cancel (`Machine::cancel`), the answer still comes from the router.
+//! - A process that ends (`release_proc`) leaves nothing: its wait and its handles.
 use crate::handles::{Handles, Obj};
 use lichen_abi::calls::{NOTIFY_BITS, TIMEOUT_FOREVER, TIMEOUT_POLL};
 use lichen_abi::err;
-use lichen_abi::kobj::IpcDesc;
 use lichen_abi::rights::{self, Kind};
 
 /// Pool sizes per hart. A pool that is full answers ENOSPC.
 pub const NOTIFY_MAX: usize = 32;
 pub const TIMER_MAX: usize = 16;
-pub const EP_MAX: usize = 16;
+/// Endpoints and service connections together.
+pub const EP_MAX: usize = 32;
 /// "No creator": the object's creator ended, so nobody is charged for it any more.
 const NOBODY: u8 = u8::MAX;
 /// SEND and CALL on an endpoint nobody can receive on any more (Linux EPIPE).
@@ -29,16 +31,11 @@ pub const EPIPE: isize = err::EPIPE;
 
 /// What the kernel does for the objects: the only side effects of this module.
 pub trait Machine {
-    /// Copy `len` bytes from process `from` at `src` to process `to` at `dst`. Both ranges were checked against their
-    /// process's regions at that side's syscall entry (`forward::user_range`, In for the source, Out for the target).
-    fn copy(&mut self, from: usize, src: u32, to: usize, dst: u32, len: usize);
-    /// Write the out-words at `desc + IpcDesc::IN_SIZE` of process `p` (its descriptor, checked at its entry).
-    fn write_out(&mut self, p: usize, desc: u32, out: &[u8; IpcDesc::OUT_SIZE]);
     /// Blocked process `p` runs again with `a0` as its syscall's result.
     fn wake(&mut self, p: usize, a0: isize);
-    /// Process `p`'s pid (`kobj::pid`) and effective caps, for the receiver's out-words.
-    fn pid(&self, p: usize) -> u32;
-    fn caps(&self, p: usize) -> u32;
+    /// Process `p`'s call to the router is past its deadline: ask the router to withdraw it (it answers ETIMEDOUT,
+    /// or whatever it answered already).
+    fn cancel(&mut self, p: usize);
 }
 
 /// What a syscall did for its caller: a result now, or it blocks (its `Wait` is recorded; a later `wake` answers).
@@ -48,34 +45,13 @@ pub enum Step {
     Block,
 }
 
-/// The message half of an IPC descriptor (SEND, CALL, REPLY): bytes in the sender's memory and a handle to move.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Msg {
-    pub ptr: u32,
-    pub len: u32,
-    /// The sender's handle to move, 0 for none, and the rights the receiver gets.
-    pub handle: u32,
-    pub rights: u32,
-}
-
-/// A receive buffer in the receiver's memory, and its descriptor (where the out-words go).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Buf {
-    pub ptr: u32,
-    pub cap: u32,
-    pub desc: u32,
-}
-
-impl Msg {
-    /// The in-words of a decoded descriptor.
-    pub fn of(d: &IpcDesc) -> Self {
-        Msg { ptr: d.send_ptr, len: d.send_len, handle: d.send_handle, rights: d.send_rights }
-    }
-}
-impl Buf {
-    pub fn of(d: &IpcDesc, desc: u32) -> Self {
-        Buf { ptr: d.recv_ptr, cap: d.recv_cap, desc }
-    }
+/// What the router must hear of, owed until delivered (`peek_notice`, `ack_notice`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// App endpoint `id` has no RECV holder any more (`ipc::Router::ep_closed`).
+    EpClosed(u32),
+    /// Connection `id` has no handle any more (`ipc::Router::disconnect`).
+    Disconnect(u32),
 }
 
 /// What a blocked process waits for.
@@ -89,26 +65,8 @@ pub enum Wait {
     },
     /// SLEEP: only the deadline ends it (with 0).
     Sleep,
-    /// SEND or CALL queued on endpoint `ep` (no receiver yet); `badge` is the sending handle's.
-    Send {
-        ep: u16,
-        seq: u32,
-        msg: Msg,
-        badge: u32,
-        call: Option<Buf>,
-    },
-    /// IPC_RECV on endpoint `ep`.
-    Recv {
-        ep: u16,
-        seq: u32,
-        buf: Buf,
-    },
-    /// A CALL that `server` received: the reply goes into `buf`; only `token` answers it.
-    Reply {
-        server: u8,
-        token: u32,
-        buf: Buf,
-    },
+    /// An IPC call the router has not answered yet; its deadline asks for a cancel.
+    Remote,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,10 +74,8 @@ struct Waiter {
     wait: Wait,
     /// TIME_MONO microseconds; None waits for ever.
     deadline: Option<u64>,
-    /// The generation of this place's next reply token (1..2^24, never 0).
-    token_gen: u32,
 }
-const IDLE: Waiter = Waiter { wait: Wait::None, deadline: None, token_gen: 1 };
+const IDLE: Waiter = Waiter { wait: Wait::None, deadline: None };
 
 #[derive(Clone, Copy, Debug)]
 struct Notify {
@@ -143,10 +99,23 @@ struct Ep {
     creator: u8,
     /// Handles holding RECV: with none, nobody can ever take a message.
     recv_refs: u16,
+    /// Moves on at every free, never 0: the router's id is gen << 8 | index.
+    gen: u16,
+    /// The router's connection id for a service connection; 0 for an app endpoint.
+    conn: u32,
+    /// The notification the service signals (index + 1; 0 for none) and its bit.
+    notify: u16,
+    bit: u8,
+    /// `OWE_*`: what the router must still hear of (the entry is not reused until it has), or held for a connect.
+    owe: u8,
 }
+const OWE_CLOSED: u8 = 1;
+const OWE_DISC: u8 = 2;
+/// Held for an SVC_CONNECT in flight.
+const HELD: u8 = 4;
 const NOTIFY0: Notify = Notify { refs: 0, creator: NOBODY, bits: 0 };
 const TIMER0: Timer = Timer { refs: 0, creator: NOBODY, notify: 0, bits: 0, armed: false, deadline: 0, period: 0 };
-const EP0: Ep = Ep { refs: 0, creator: NOBODY, recv_refs: 0 };
+const EP0: Ep = Ep { refs: 0, creator: NOBODY, recv_refs: 0, gen: 1, conn: 0, notify: 0, bit: 0, owe: 0 };
 
 /// Objects a process created and that still exist: the counter hook #626's quotas read. No quota here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -236,6 +205,17 @@ impl<const P: usize> Objects<P> {
     pub fn usage(&self, p: usize) -> Usage {
         self.usage.get(p).copied().unwrap_or_default()
     }
+    /// The references on object `object` of `kind` (tests: every one is a handle or a message in flight).
+    pub fn refs(&self, kind: Kind, object: u16) -> u16 {
+        let i = object as usize;
+        match kind {
+            Kind::Notify => self.notify.get(i).map_or(0, |n| n.refs),
+            Kind::Timer => self.timer.get(i).map_or(0, |t| t.refs),
+            Kind::Endpoint => self.ep.get(i).map_or(0, |e| e.refs),
+            Kind::Legacy | Kind::Shm => 0,
+        }
+    }
+
     /// Objects alive per kind (notify, timer, endpoint), for the tests and the leak rows.
     pub fn live(&self) -> (usize, usize, usize) {
         (
@@ -282,7 +262,7 @@ impl<const P: usize> Objects<P> {
     }
 
     /// A handle naming `o` is gone: the last one frees the object.
-    fn release(&mut self, o: Obj, m: &mut impl Machine) {
+    fn release(&mut self, o: Obj) {
         let i = o.object as usize;
         match o.kind {
             Kind::Notify => self.unref_notify(i),
@@ -296,23 +276,43 @@ impl<const P: usize> Objects<P> {
                     self.unref_notify(n);
                 }
             }
-            Kind::Endpoint => {
-                let e = &mut self.ep[i];
-                e.refs -= 1;
-                if o.rights & rights::RECV != 0 {
-                    e.recv_refs -= 1;
-                    if e.recv_refs == 0 {
-                        self.fail_senders(o.object, m);
-                    }
-                }
-                if self.ep[i].refs == 0 {
-                    let c = self.ep[i].creator;
-                    self.ep[i] = EP0;
-                    self.uncharge(c, |u| &mut u.endpoint);
-                }
-            }
+            Kind::Endpoint => self.unref_ep(i, o.rights),
             Kind::Legacy | Kind::Shm => {}
         }
+    }
+
+    /// An endpoint or connection handle with `rights` is gone. The router hears when the last receiver of an app
+    /// endpoint goes (EpClosed) and when a connection's last handle goes (Disconnect); the entry is reused only then.
+    fn unref_ep(&mut self, i: usize, rights: u32) {
+        let e = &mut self.ep[i];
+        e.refs -= 1;
+        if rights & rights::RECV != 0 {
+            e.recv_refs -= 1;
+            if e.recv_refs == 0 && e.conn == 0 {
+                e.owe |= OWE_CLOSED;
+            }
+        }
+        if e.refs != 0 {
+            return;
+        }
+        let (c, n) = (e.creator, e.notify);
+        if e.conn != 0 {
+            e.owe |= OWE_DISC;
+        }
+        e.creator = NOBODY;
+        e.notify = 0;
+        self.uncharge(c, |u| &mut u.endpoint);
+        if n != 0 {
+            self.unref_notify(n as usize - 1);
+        }
+        if self.ep[i].owe == 0 {
+            self.free_ep(i);
+        }
+    }
+
+    fn free_ep(&mut self, i: usize) {
+        let gen = self.ep[i].gen.wrapping_add(1).max(1);
+        self.ep[i] = Ep { gen, ..EP0 };
     }
 
     fn unref_notify(&mut self, i: usize) {
@@ -332,23 +332,13 @@ impl<const P: usize> Objects<P> {
         }
     }
 
-    /// Endpoint `ep` lost its last receiver: every queued sender wakes with EPIPE.
-    fn fail_senders(&mut self, ep: u16, m: &mut impl Machine) {
-        for p in 0..P {
-            if matches!(self.waits[p].wait, Wait::Send { ep: e, .. } if e == ep) {
-                self.unblock(p);
-                m.wake(p, EPIPE);
-            }
-        }
-    }
-
     /// A new object of `kind` at pool index `i` for `owner`, with the creator's handle; ENOSPC when the pool is full,
     /// EMFILE (and nothing made) when the owner is at its handle quota.
     fn make(&mut self, owner: usize, kind: Kind, h: &mut Handles<P>) -> isize {
         let i = match kind {
             Kind::Notify => self.notify.iter().position(|n| n.refs == 0),
             Kind::Timer => self.timer.iter().position(|t| t.refs == 0),
-            Kind::Endpoint => self.ep.iter().position(|e| e.refs == 0),
+            Kind::Endpoint => self.ep.iter().position(|e| e.refs == 0 && e.owe == 0),
             Kind::Legacy | Kind::Shm => None,
         };
         let Some(i) = i else { return err::ENOSPC };
@@ -362,7 +352,7 @@ impl<const P: usize> Objects<P> {
         match kind {
             Kind::Notify => (self.notify[i], u.notify) = (Notify { refs: 1, creator: c, bits: 0 }, u.notify + 1),
             Kind::Timer => (self.timer[i], u.timer) = (Timer { refs: 1, creator: c, ..TIMER0 }, u.timer + 1),
-            _ => (self.ep[i], u.endpoint) = (Ep { refs: 1, creator: c, recv_refs: 1 }, u.endpoint + 1),
+            _ => (self.ep[i], u.endpoint) = (Ep { refs: 1, creator: c, recv_refs: 1, ..self.ep[i] }, u.endpoint + 1),
         }
         v
     }
@@ -384,50 +374,14 @@ impl<const P: usize> Objects<P> {
     }
 
     /// HANDLE_CLOSE.
-    pub fn close(&mut self, owner: usize, hv: usize, h: &mut Handles<P>, m: &mut impl Machine) -> isize {
+    pub fn close(&mut self, owner: usize, hv: usize, h: &mut Handles<P>) -> isize {
         match h.remove(owner, hv) {
             Some(o) => {
-                self.release(o, m);
+                self.release(o);
                 0
             }
             None => err::EBADF,
         }
-    }
-
-    /// Move `owner`'s handle `msg.handle` to `to` with `msg.rights` (TRANSFER, `rights::derive`): the new handle's
-    /// value in `to`, or 0 for no handle. Atomic: on any error nothing moved.
-    fn transfer(
-        &mut self,
-        owner: usize,
-        msg: &Msg,
-        to: usize,
-        h: &mut Handles<P>,
-        m: &mut impl Machine,
-    ) -> Result<u32, isize> {
-        if msg.handle == 0 {
-            return Ok(0);
-        }
-        let o = h.get(owner, msg.handle as usize).ok_or(err::EBADF)?;
-        let r = rights::derive(o.rights, msg.rights, rights::TRANSFER)?;
-        let badge = if o.kind == Kind::Endpoint { self.next_badge() } else { 0 };
-        let v = h.create_badged(to, o.kind, r, o.object, badge);
-        if v < 0 {
-            return Err(v);
-        }
-        self.acquire(Obj { rights: r, badge, ..o });
-        if let Some(old) = h.remove(owner, msg.handle as usize) {
-            self.release(old, m);
-        }
-        Ok(v as u32)
-    }
-
-    /// The checks a move gets at the sender's syscall entry, so a refusal is the sender's error at once.
-    fn check_move(owner: usize, msg: &Msg, h: &Handles<P>) -> Result<(), isize> {
-        if msg.handle != 0 {
-            let o = h.check(owner, msg.handle as usize, None, rights::TRANSFER)?;
-            rights::derive(o.rights, msg.rights, rights::TRANSFER)?;
-        }
-        Ok(())
     }
 
     // ---- notifications and timers ----
@@ -531,169 +485,126 @@ impl<const P: usize> Objects<P> {
         }
         for p in 0..P {
             if self.waits[p].deadline.is_some_and(|d| d <= now) {
+                if self.waits[p].wait == Wait::Remote {
+                    // the router answers; the deadline only asks it to withdraw the call, once
+                    self.waits[p].deadline = None;
+                    m.cancel(p);
+                    continue;
+                }
                 let r = if self.unblock(p) == Wait::Sleep { 0 } else { err::ETIMEDOUT };
                 m.wake(p, r);
             }
         }
     }
 
-    // ---- IPC ----
+    /// Process `p` now waits for the router's answer to its IPC call, up to `timeout_us`.
+    pub fn wait_remote(&mut self, p: usize, timeout_us: u32, now: u64) {
+        self.block(p, Wait::Remote, deadline(now, timeout_us));
+    }
+    /// The router answered process `p`'s call.
+    pub fn remote_done(&mut self, p: usize) {
+        if self.waits.get(p).is_some_and(|w| w.wait == Wait::Remote) {
+            self.unblock(p);
+        }
+    }
+
+    // ---- endpoints and connections (the client side of `ipc`) ----
 
     pub fn ep_create(&mut self, owner: usize, h: &mut Handles<P>) -> isize {
         self.make(owner, Kind::Endpoint, h)
     }
 
-    /// IPC_SEND (`call` None) or IPC_CALL (`call` the reply buffer) by `p` on its endpoint handle `ep`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send(
-        &mut self,
-        p: usize,
-        ep: Obj,
-        msg: Msg,
-        call: Option<Buf>,
-        timeout_us: u32,
-        now: u64,
-        h: &mut Handles<P>,
-        m: &mut impl Machine,
-    ) -> Step {
-        if let Err(e) = Self::check_move(p, &msg, h) {
-            return Step::Done(e);
+    /// The router's id of endpoint entry `i`: generation << 8 | index.
+    pub fn ep_id(&self, i: u16) -> u32 {
+        (self.ep[i as usize].gen as u32) << 8 | i as u32
+    }
+    /// Endpoint entry `i`'s connection id (0: an app endpoint) and whether anyone can still receive on it.
+    pub fn ep_route(&self, i: u16) -> (u32, bool) {
+        let e = &self.ep[i as usize];
+        (e.conn, e.recv_refs != 0)
+    }
+
+    /// Hold an endpoint entry for an SVC_CONNECT of `owner` in flight; ENOSPC when none is free.
+    pub fn conn_hold(&mut self, owner: usize) -> Result<u16, isize> {
+        let i = self.ep.iter().position(|e| e.refs == 0 && e.owe == 0).ok_or(err::ENOSPC)?;
+        self.ep[i].owe = HELD;
+        self.ep[i].creator = owner as u8;
+        Ok(i as u16)
+    }
+    /// The connect failed or its process is gone: give the held entry back.
+    pub fn conn_unhold(&mut self, i: u16) {
+        if self.ep[i as usize].owe == HELD {
+            self.free_ep(i as usize);
         }
-        if self.ep[ep.object as usize].recv_refs == 0 {
-            return Step::Done(EPIPE);
+    }
+    /// SVC_CONNECT's EBUSY check: bit `bit` of notification `notify` names no live connection already.
+    pub fn bit_free(&self, notify: u16, bit: u8) -> bool {
+        !self.ep.iter().any(|e| e.notify == notify + 1 && e.bit == bit && e.refs != 0)
+    }
+    /// The router accepted the connect: held entry `i` becomes connection `conn` with one reference (the caller's
+    /// handle, `rights::CONNECT`), bound to bit `bit` of `notify` (which it holds a reference on) if there is one.
+    pub fn conn_bind(&mut self, i: u16, owner: usize, conn: u32, notify: Option<(u16, u8)>) {
+        let e = &mut self.ep[i as usize];
+        (e.refs, e.recv_refs, e.conn, e.owe, e.creator) = (1, 0, conn, 0, owner as u8);
+        if let Some((n, bit)) = notify {
+            (e.notify, e.bit) = (n + 1, bit);
+            self.notify[n as usize].refs += 1;
         }
-        // the oldest receiver whose buffer takes the message; a too-small one is answered E2BIG on the way
-        while let Some(r) = self.oldest(|w| matches!(w, Wait::Recv { ep: e, .. } if *e == ep.object)) {
-            let Wait::Recv { buf, .. } = self.waits[r].wait else { break };
-            if msg.len > buf.cap {
-                self.unblock(r);
-                m.wake(r, err::E2BIG);
-                continue;
+        if let Some(u) = self.usage.get_mut(owner) {
+            u.endpoint += 1;
+        }
+    }
+    /// The router signals connection `conn`: its bound bit, if it has one.
+    pub fn conn_signal(&mut self, conn: u32, m: &mut impl Machine) {
+        if let Some(e) = self.ep.iter().find(|e| e.conn == conn && e.refs != 0 && e.notify != 0) {
+            let (n, bit) = (e.notify - 1, e.bit);
+            self.raise(n, 1 << bit, m);
+        }
+    }
+
+    /// The oldest notice the router has not heard yet.
+    pub fn peek_notice(&self) -> Option<Notice> {
+        self.ep.iter().enumerate().find_map(|(i, e)| {
+            if e.owe & OWE_CLOSED != 0 {
+                Some(Notice::EpClosed((e.gen as u32) << 8 | i as u32))
+            } else if e.owe & OWE_DISC != 0 {
+                Some(Notice::Disconnect(e.conn))
+            } else {
+                None
             }
-            let moved = match self.transfer(p, &msg, r, h, m) {
-                Ok(v) => v,
-                Err(e) => return Step::Done(e), // nothing moved; the receiver keeps waiting
-            };
-            self.unblock(r);
-            let token = call.map_or(0, |_| self.token(p));
-            self.deliver(p, &msg, ep.badge, moved, token, r, buf, m);
-            m.wake(r, 0);
-            return match call {
-                Some(reply) => {
-                    self.block(p, Wait::Reply { server: r as u8, token, buf: reply }, deadline(now, timeout_us))
-                }
-                None => Step::Done(0),
-            };
-        }
-        if call.is_some() && timeout_us == TIMEOUT_POLL {
-            return Step::Done(err::ETIMEDOUT);
-        }
-        let seq = self.next_seq();
-        let wait = Wait::Send { ep: ep.object, seq, msg, badge: ep.badge, call };
-        self.block(p, wait, if call.is_some() { deadline(now, timeout_us) } else { None })
+        })
     }
-
-    #[allow(clippy::too_many_arguments)]
-    /// IPC_RECV by `p` on its endpoint handle `ep` into `buf`.
-    pub fn recv(
-        &mut self,
-        p: usize,
-        ep: Obj,
-        buf: Buf,
-        timeout_us: u32,
-        now: u64,
-        h: &mut Handles<P>,
-        m: &mut impl Machine,
-    ) -> Step {
-        while let Some(s) = self.oldest(|w| matches!(w, Wait::Send { ep: e, .. } if *e == ep.object)) {
-            let Wait::Send { msg, badge, call, .. } = self.waits[s].wait else { break };
-            if msg.len > buf.cap {
-                return Step::Done(err::E2BIG); // the message stays queued
+    /// `n` reached the router: the entry it came from is reusable once it owes nothing more and has no handle.
+    pub fn ack_notice(&mut self, n: Notice) {
+        for i in 0..EP_MAX {
+            let e = &mut self.ep[i];
+            match n {
+                Notice::EpClosed(id) if e.owe & OWE_CLOSED != 0 && (e.gen as u32) << 8 | i as u32 == id => {
+                    e.owe &= !OWE_CLOSED
+                }
+                Notice::Disconnect(c) if e.owe & OWE_DISC != 0 && e.conn == c => e.owe &= !OWE_DISC,
+                _ => continue,
             }
-            let dl = self.waits[s].deadline;
-            self.unblock(s);
-            let moved = match self.transfer(s, &msg, p, h, m) {
-                Ok(v) => v,
-                Err(e) => {
-                    m.wake(s, e); // the sender's move failed: its error, and the next sender is tried
-                    continue;
-                }
-            };
-            let token = call.map_or(0, |_| self.token(s));
-            self.deliver(s, &msg, badge, moved, token, p, buf, m);
-            match call {
-                Some(reply) => {
-                    self.block(s, Wait::Reply { server: p as u8, token, buf: reply }, dl);
-                }
-                None => m.wake(s, 0),
+            if self.ep[i].owe == 0 && self.ep[i].refs == 0 {
+                self.free_ep(i);
             }
-            return Step::Done(0);
+            return;
         }
-        if timeout_us == TIMEOUT_POLL {
-            return Step::Done(err::ETIMEDOUT);
-        }
-        let seq = self.next_seq();
-        self.block(p, Wait::Recv { ep: ep.object, seq, buf }, deadline(now, timeout_us))
     }
 
-    /// IPC_REPLY by `p` with `token` (from its IPC_RECV): EBADF unless the token names a caller that waits for `p`'s
-    /// reply with exactly this token. A reply longer than the caller's buffer is the caller's error (E2BIG); the
-    /// replier gets 0 and the token is spent.
-    pub fn reply(&mut self, p: usize, token: u32, msg: Msg, h: &mut Handles<P>, m: &mut impl Machine) -> isize {
-        let c = (token & 0xFF) as usize;
-        let buf = match self.waits.get(c).map(|w| w.wait) {
-            Some(Wait::Reply { server, token: t, buf }) if server as usize == p && t == token && token != 0 => buf,
-            _ => return err::EBADF,
-        };
-        if let Err(e) = Self::check_move(p, &msg, h) {
-            return e;
-        }
-        if msg.len > buf.cap {
-            // the error is the caller's alone (rev-627-abi M2): it wakes with E2BIG, the token is spent, nothing moves
-            self.unblock(c);
-            m.wake(c, err::E2BIG);
-            return 0;
-        }
-        let moved = match self.transfer(p, &msg, c, h, m) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        if msg.len != 0 {
-            m.copy(p, msg.ptr, c, buf.ptr, msg.len as usize);
-        }
-        m.write_out(c, buf.desc, &Received::Reply { len: msg.len, handle: moved, pid: m.pid(p) }.out());
-        self.unblock(c);
-        m.wake(c, 0);
-        0
-    }
+    // ---- moves (`ipc::client`) ----
 
-    /// A fresh reply token for caller `c`: generation << 8 | place, never 0.
-    fn token(&mut self, c: usize) -> u32 {
-        let w = &mut self.waits[c];
-        let t = w.token_gen << 8 | c as u32;
-        w.token_gen = if w.token_gen >= (1 << 24) - 1 { 1 } else { w.token_gen + 1 };
-        t
+    /// A handle taken out of a table into a message keeps its reference; one that arrives takes a new one here
+    /// (`take_ref`) before the sender's goes (`drop_ref`), so the object never sees 0 in between.
+    pub fn take_ref(&mut self, o: Obj) {
+        self.acquire(o);
     }
-
-    /// The bytes and the out-words of one message from `s` to `r`.
-    #[allow(clippy::too_many_arguments)]
-    fn deliver(
-        &self,
-        s: usize,
-        msg: &Msg,
-        badge: u32,
-        moved: u32,
-        token: u32,
-        r: usize,
-        buf: Buf,
-        m: &mut impl Machine,
-    ) {
-        if msg.len != 0 {
-            m.copy(s, msg.ptr, r, buf.ptr, msg.len as usize);
-        }
-        let out =
-            Received::Message { len: msg.len, handle: moved, badge, pid: m.pid(s), reply: token, caps: m.caps(s) };
-        m.write_out(r, buf.desc, &out.out());
+    pub fn drop_ref(&mut self, o: Obj) {
+        self.release(o);
+    }
+    /// A fresh badge (a new endpoint handle: create, dup, arrival).
+    pub fn new_badge(&mut self) -> u32 {
+        self.next_badge()
     }
 
     /// The oldest process whose wait matches.
@@ -703,27 +614,22 @@ impl<const P: usize> Objects<P> {
             .filter(|&p| f(&self.waits[p].wait))
             // the age since the wait began, wrap-safe: the largest is the oldest
             .max_by_key(|&p| match self.waits[p].wait {
-                Wait::Send { seq, .. } | Wait::Recv { seq, .. } | Wait::Notify { seq, .. } => base.wrapping_sub(seq),
+                Wait::Notify { seq, .. } => base.wrapping_sub(seq),
                 _ => 0,
             })
     }
 
     // ---- process end ----
 
-    /// Process `p` ended: its wait goes, its callers wake with EPIPE, every handle it held is released (the handle
-    /// table's quota with it) and it is charged for nothing any more. Bounded: P waits, PER_APP handles, the pools.
-    pub fn release_proc(&mut self, p: usize, h: &mut Handles<P>, m: &mut impl Machine) {
+    /// Process `p` ended: its wait goes, every handle it held is released (the handle table's quota with it) and it
+    /// is charged for nothing any more. Its IPC call, if one is in flight, is the kernel's to withdraw (`ipc::client`).
+    /// Bounded: P waits, PER_APP handles, the pools.
+    pub fn release_proc(&mut self, p: usize, h: &mut Handles<P>) {
         if p >= P {
             return;
         }
         self.unblock(p);
-        for c in 0..P {
-            if matches!(self.waits[c].wait, Wait::Reply { server, .. } if server as usize == p) {
-                self.unblock(c);
-                m.wake(c, EPIPE);
-            }
-        }
-        h.release_owner_with(p, |o| self.release(o, m));
+        h.release_owner_with(p, |o| self.release(o));
         self.usage[p] = USAGE0;
         let me = p as u8;
         self.notify.iter_mut().filter(|n| n.creator == me).for_each(|n| n.creator = NOBODY);
