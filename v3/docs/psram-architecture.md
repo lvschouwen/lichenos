@@ -137,7 +137,7 @@ O2 and O3 set the design. Nothing here is built yet. The order is in §10.
 
 **Ceiling.** 512 KiB per code block and per data block (O3). Revisit only with a measured need.
 
-**Heaps.** Heap blocks come from first-fit data slots (0x800000 upward, 8 MiB NAPOT slots). A manifest grant asks for a bigger heap. The SD default is 1 MiB. A manifest can ask for more, up to a kernel cap, which the user sees at install (O5). **Open:** the value of the cap.
+**Heaps.** Heap blocks come from first-fit data slots (0x800000 upward, 8 MiB NAPOT slots). A manifest grant asks for a bigger heap. The SD default is 1 MiB. A manifest can ask for more, up to a kernel cap, which the user sees at install (O5). #750: the cap is `manifest::HEAP_GRANT_MAX` (16 MiB); a grant above the 1 MiB default gets a heap block (the grant rounded up to a power of two, at least 1 MiB, `OWNER_BLOCKS` slot 3, one PMP entry ordered by address in the view); without one the heap stays in the data place.
 
 **DOOM** is the first large app (#741 plan, from the v2 ELF): exec image 293,862 B, data 305,400 B, heap about 6.8 MB. It needs a 512 KiB text block, a 512 KiB data block and an 8 MiB heap block.
 
