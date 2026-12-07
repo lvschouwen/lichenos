@@ -961,6 +961,57 @@ fn a_service_handle_the_caller_cannot_take_is_rejected() {
     assert_eq!(svc.rejected.len(), 3);
 }
 
+/// A service that holds every call and answers it later with a handle of its own (`OWN`).
+#[derive(Default)]
+struct Holder {
+    rejected: std::vec::Vec<Moved>,
+    replies: std::vec::Vec<usize>,
+}
+impl Services for Holder {
+    fn exists(&self, s: u16) -> bool {
+        s == id::ECHO
+    }
+    fn call(&mut self, _: u16, _: &ConnInfo, _: &mut [u8; MSG_MAX], _: usize, _: Moved, _: bool) -> SvcOut {
+        SvcOut::Hold
+    }
+    fn cancel(&mut self, _: u16, _: usize) -> Moved {
+        Moved::NONE
+    }
+    fn closed(&mut self, _: u16, _: &ConnInfo) {}
+    fn rejected(&mut self, _: u16, give: Moved) {
+        self.rejected.push(give);
+    }
+    fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
+        for p in self.replies.drain(..) {
+            each(id::ECHO, SvcEvent::Reply { p, len: 0, give: OWN });
+        }
+    }
+}
+
+/// #753 L6: a held call is cancelled, then the service answers it with a handle of its own: the router no longer
+/// holds the call, so the handle goes back to the service instead of being dropped. Every place may have one.
+#[test]
+fn a_reply_to_a_cancelled_call_returns_the_service_handle() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = Holder::default();
+    let mut w = Wire::new();
+    let who = Caller { pid: 0x101, services: 1 << id::ECHO, ..Caller::default() };
+    r.request(1, who, Req::Connect { service: id::ECHO, badge: 1 }, &mut svc, &mut w);
+    let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
+    let conn = a.a0 as u32;
+    let call = Some(Rx { cap: 64, take: true, poll: false });
+    r.request(1, who, Req::Send { id: conn, len: 1, moved: Moved::NONE, call }, &mut svc, &mut w);
+    let tag = r.waits[1].tag;
+    r.cancel(1, tag, err::ETIMEDOUT, &mut svc, &mut w);
+    svc.replies.push(1);
+    r.poll(&mut svc, &mut w);
+    assert_eq!(svc.rejected, [OWN], "the cancelled call's reply handle went back to the service");
+    // a reply to a place that never held a call is the same
+    svc.replies.push(P - 1);
+    r.poll(&mut svc, &mut w);
+    assert_eq!(svc.rejected, [OWN; 2]);
+}
+
 /// rev-625b M1: the queue to the client hart refuses the receiver's answer of a delivery that moves a handle; the
 /// sender's answer must not overtake it, or the client would drop the handle's last reference (the sender's
 /// original) before the receiver took its own, freeing the object in between. In order, the references never reach 0.

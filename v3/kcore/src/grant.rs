@@ -28,7 +28,7 @@ impl Grant {
             origin,
             caps: manifest::effective_caps(m.caps, origin),
             limits: manifest::effective_limits(m, origin),
-            services: m.services,
+            services: manifest::effective_services(m.services, origin),
         }
     }
 
@@ -66,7 +66,7 @@ impl Grant {
             origin: child_origin,
             caps: manifest::spawn_caps(self.caps, child.caps, child_origin),
             limits: manifest::spawn_limits(self.limits, child, child_origin),
-            services: child.services & self.services,
+            services: manifest::effective_services(child.services, child_origin) & self.services,
         })
     }
 }
@@ -170,6 +170,7 @@ mod tests {
     use super::*;
     use lichen_abi::kobj::pid;
     use lichen_abi::manifest::HANDLES_MAX;
+    use lichen_abi::svc::id;
 
     fn m(caps: u32, handles: u16) -> Manifest<'static> {
         Manifest {
@@ -206,6 +207,18 @@ mod tests {
         assert_eq!(sd.spawn(&m(0, 1), Origin::System), Err(err::EPERM));
         assert_eq!(Grant::builtin().spawn(&m(0, 1), Origin::Sd), Err(err::EPERM));
         assert_eq!(sys.spawn(&m(cap::POWER, 8), Origin::System).unwrap().caps, cap::POWER);
+    }
+
+    /// #753 L3: the services mask gets the origin's cut like the capabilities (an SD image never reaches ECHO).
+    #[test]
+    fn the_services_mask_is_cut_per_origin() {
+        let echo = 1 << id::FS | 1 << id::ECHO;
+        let all = Manifest { services: echo, ..m(0, 8) };
+        assert_eq!(Grant::of(&all, Origin::System).services, echo);
+        assert_eq!(Grant::of(&all, Origin::Sd).services, 1 << id::FS);
+        let parent = Grant { caps: cap::SPAWN, ..Grant::of(&all, Origin::System) };
+        assert_eq!(parent.spawn(&all, Origin::Sd).unwrap().services, 1 << id::FS);
+        assert_eq!(parent.spawn(&all, Origin::System).unwrap().services, echo);
     }
 
     #[test]

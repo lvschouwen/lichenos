@@ -285,6 +285,8 @@ pub fn flush(k: &mut Kernel) {
             k.objects.ack_notice(n);
             direct(k, |hub, port| notice(hub, n, port));
         } else {
+            // the direct way has no service loop: a deferred reply or signal is collected here, not at the next call (#753 L5)
+            direct(k, |hub, port| hub.router.poll(&mut hub.echo, port));
             return;
         }
     }
