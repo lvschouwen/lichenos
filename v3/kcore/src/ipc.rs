@@ -337,6 +337,9 @@ struct Waiter {
     token_gen: u32,
     /// The parked call's tag (`Caller::tag`).
     tag: u32,
+    /// The caller's own handle that `cancel` gave back with a held call's answer: a late service reply naming it is
+    /// not the service's to take back (#753 L1).
+    gone: Moved,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -364,6 +367,8 @@ pub struct Router<const P: usize> {
     /// Each endpoint's peers, for PEER_CLOSED (`peers`).
     peers: [peers::Peers; EP_MAX],
     seq: u32,
+    /// Service handles `poll` had no slot to hand back to `Services::rejected` (never expected: one slot per place).
+    lost: u32,
 }
 
 impl<const P: usize> Default for Router<P> {
@@ -386,11 +391,12 @@ impl<const P: usize> Router<P> {
         let () = Self::PLACES_FIT;
         Self {
             // token_gen 0 reads as 1 (`token`): an all-zero router sits in .bss, not in the loaded image
-            waits: [Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }; P],
+            waits: [Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0, gone: Moved::NONE }; P],
             conns: [CONN0; CONN_MAX],
             closed: [0; EP_MAX],
             peers: [peers::Peers::EMPTY; EP_MAX],
             seq: 0,
+            lost: 0,
         }
     }
 
@@ -405,19 +411,24 @@ impl<const P: usize> Router<P> {
         // SAFETY: every write goes to one field or one array element of `*p`, in bounds (caller's contract).
         unsafe {
             let w = at!((*p).waits).cast::<Waiter>();
-            (0..P).for_each(|i| w.add(i).write(Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }));
+            (0..P).for_each(|i| w.add(i).write(Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0, gone: Moved::NONE }));
             let c = at!((*p).conns).cast::<Conn>();
             (0..CONN_MAX).for_each(|i| c.add(i).write(CONN0));
             at!((*p).closed).write([0; EP_MAX]);
             let pe = at!((*p).peers).cast::<peers::Peers>();
             (0..EP_MAX).for_each(|i| pe.add(i).write(peers::Peers::EMPTY));
             at!((*p).seq).write(0);
+            at!((*p).lost).write(0);
         }
     }
 
     /// Whether place `p` has a request the router has not answered yet.
     pub fn parked(&self, p: usize) -> bool {
         self.waits.get(p).is_some_and(|w| w.w != W::Idle)
+    }
+    /// Service handles that could not be returned (#753 L3); 0 unless the router is broken.
+    pub const fn lost_rejects(&self) -> u32 {
+        self.lost
     }
     pub fn connections(&self) -> usize {
         self.conns.iter().filter(|c| c.used).count()
@@ -427,6 +438,7 @@ impl<const P: usize> Router<P> {
         self.seq = self.seq.wrapping_add(1);
         self.waits[p].w = w;
         self.waits[p].seq = self.seq;
+        self.waits[p].gone = Moved::NONE;
     }
     fn done(&mut self, p: usize, a: Answer, port: &mut impl Port) {
         self.waits[p].w = W::Idle;
@@ -691,14 +703,26 @@ impl<const P: usize> Router<P> {
         let mut n = 0;
         svc.poll(&mut |s, e| match e {
             SvcEvent::Reply { p, len, give } => {
-                // a call cancelled meanwhile is no longer Held: the handle the service gave is still the service's
-                let g = match self.waits.get(p).map(|w| w.w) {
-                    Some(W::Held { rx, own, .. }) => self.svc_reply(p, rx, len, give, own, port),
-                    _ => give.is_some().then_some(give),
+                // only the service that holds the call answers it; a call cancelled meanwhile is no longer Held, and
+                // the handle the service gave is still the service's (not the caller's own, which cancel returned)
+                let g = match self.waits.get(p).map(|w| (w.w, w.gone)) {
+                    Some((W::Held { conn, rx, own }, _)) if self.conns[conn as usize].service == s => {
+                        self.svc_reply(p, rx, len, give, own, port)
+                    }
+                    Some((_, gone)) => (give.is_some() && give != gone).then_some(give),
+                    None => give.is_some().then_some(give),
                 };
-                if let (Some(g), Some(slot)) = (g, rejected.get_mut(n)) {
-                    *slot = Some((s, g));
-                    n += 1;
+                if let Some(g) = g {
+                    match rejected.get_mut(n) {
+                        Some(slot) => {
+                            *slot = Some((s, g));
+                            n += 1;
+                        }
+                        None => {
+                            debug_assert!(false, "more rejected service handles than places");
+                            self.lost += 1;
+                        }
+                    }
                 }
             }
             SvcEvent::Signal { conn } => {
@@ -732,7 +756,12 @@ impl<const P: usize> Router<P> {
         let moved = match w {
             W::Idle => return,
             W::Send { moved, .. } => moved,
-            W::Held { conn, .. } => svc.cancel(self.conns[conn as usize].service, p),
+            W::Held { conn, .. } => {
+                // the service drops the call and returns the caller's handle; it answers nothing for `p` after this
+                let moved = svc.cancel(self.conns[conn as usize].service, p);
+                self.waits[p].gone = moved;
+                moved
+            }
             W::Recv { .. } | W::Reply { .. } => Moved::NONE,
         };
         self.done(p, Answer::back(why, moved), port);
