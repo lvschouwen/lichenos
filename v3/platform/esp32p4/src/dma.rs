@@ -173,6 +173,20 @@ impl DmaMap {
 /// never scanned out, 128-byte aligned like the frame.
 pub const LLI_OFF: u32 = FRAME_BYTES;
 const _: () = assert!(LLI_OFF.is_multiple_of(64));
+/// Items in the double-buffer scan-out ring (#632), all in FB0's slack from `LLI_OFF`: item k goes on to item k + 1,
+/// the last back to the first. Eight frames (128 ms) pass before an item is fetched again, so a ring the engine
+/// invalidates as it goes survives a serve round that re-arms it late.
+pub const RING: u32 = 8;
+/// The ring's bytes from `LLI_OFF`.
+pub const RING_BYTES: u32 = RING * crate::dsi::video::LLI_BYTES;
+const _: () = assert!(LLI_OFF + RING_BYTES <= 0x10_0000, "the ring does not fit the slack");
+
+/// Item `k` of the ring at `base` (its first item's address): a frame from `src`, then item k + 1 (the last item
+/// back to the first).
+pub const fn ring_item(base: u32, k: u32, src: u32) -> [u32; 16] {
+    let next = base + ((k + 1) % RING) * crate::dsi::video::LLI_BYTES;
+    crate::dsi::video::lli_words(src, next, FRAME_BYTES / 8)
+}
 
 /// The framebuffer's DMA alignment: one 16-beat burst of 64-bit items (the DW-GDMA source, #684), also the largest
 /// cache line.
@@ -312,6 +326,23 @@ impl ScanoutBuf {
         let p = (self.addr + LLI_OFF) as *mut u32;
         for (i, v) in w.iter().enumerate() {
             core::ptr::write_volatile(p.add(i), *v);
+        }
+    }
+    /// Write the double-buffer ring (#632) into this buffer's slack: `RING` items, each a frame from the buffer at `src`
+    /// (`addr()` of a `ScanoutBuf`), valid, chained in a circle. Through the cached alias: the caller writes
+    /// `[LLI_OFF, LLI_OFF + RING_BYTES)` back. Rewriting it is the flip (and the re-arm): the engine fetches each item
+    /// from memory at a frame's end, so the next frame after the write-back comes from `src`.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped; the slack holds only the ring.
+    pub unsafe fn write_ring(&mut self, src: FbAddr) {
+        let item = crate::dsi::video::LLI_BYTES;
+        for k in 0..RING {
+            let w = ring_item(self.addr + LLI_OFF, k, src.0);
+            let p = (self.addr + LLI_OFF + k * item) as *mut u32;
+            for (i, v) in w.iter().enumerate() {
+                core::ptr::write_volatile(p.add(i), *v);
+            }
         }
     }
     /// One frame, `FRAME_BYTES` (720x720x2): the scan-out transfer length. Never the region (review-684 L2).
@@ -523,6 +554,22 @@ mod tests {
         assert!(claim_from(&f, 0).is_some());
         assert!(claim_from(&f, 0).is_none(), "a second claim");
         assert!(claim_from(&f, 1).is_none());
+    }
+
+    /// #632: the ring is a circle of `RING` items in FB0's slack, each a whole frame from the given buffer.
+    #[test]
+    fn the_ring_is_a_circle_of_frames_from_one_buffer() {
+        let base = 0x4801_0000 + LLI_OFF;
+        for k in 0..RING {
+            let w = ring_item(base, k, 0x4812_0000);
+            assert_eq!(w[0], 0x4812_0000);
+            assert_eq!(w[4], FRAME_BYTES / 8 - 1);
+            let next = w[6] & !0x3F;
+            assert_eq!(next, base + (k + 1) % RING * 64);
+            assert!(next >= base && next < base + RING_BYTES);
+            assert_ne!(w[crate::dsi::video::LLI_CTL_HI_WORD] & crate::dsi::video::LLI_VALID, 0);
+        }
+        assert_eq!(ring_item(base, RING - 1, 0)[6] & !0x3F, base, "the last item closes the circle");
     }
 
     #[test]

@@ -1,16 +1,22 @@
 //! The compositor service (#632; feature `compositor-bench` until apps can reach it, never release): surfaces of
-//! their owners composited into the framebuffer. The logic is lichen-gfx's `Compositor` (host-tested); this file owns
-//! the surfaces' memory and the pacing.
+//! their owners composited into the back framebuffer and flipped to the glass. The logic is lichen-gfx's `Compositor`
+//! and `Flip` (host-tested); this file owns the surfaces' memory, the two framebuffers and the flip.
 //!
-//! Single-buffered for now: the running DW-GDMA channel's source cannot be rewritten (platform `dsi::video`, M-4), so
-//! the compositor draws into the scanned-out FB0, like the status screen, and a compose may tear for one frame.
-//! lichen-gfx's `Flip` and the double-buffered `Compositor::new` are ready for a flip mechanism (list mode with a
-//! per-frame restart, or a re-armed descriptor chain), which swaps `compose` here for compose, flip and `Flip::poll`.
+//! Double-buffered over a scan-out ring: the DW-GDMA runs in list mode over `RING` items in FB0's slack (set up by
+//! `display::ring`). A running channel's registers cannot be written (M-4), but the items are memory the engine
+//! fetches at each frame's end, so a flip is "rewrite every item's source and write them back": the frame after the
+//! next item fetch comes from the new buffer. The flip has landed when the engine's live source address (SAR, read
+//! only) lies in the new buffer; only then is the old front drawn into. Every round also rewrites the ring (the
+//! re-arm, in case the engine clears an item's `valid` as it consumes it).
 //!
 //! One serve round (`poll`, core 0, from the serve loop in place of the status screen):
-//! 1. the test clients draw and present (`clients`);
-//! 2. with damage, and the frame count moved since the last compose (at most one compose per panel frame): compose
-//!    through `FrameMut` (rows written back). Never a wait for a frame boundary.
+//! 1. a pending flip lands when SAR is in its buffer; the ring is re-armed on the current target;
+//! 2. the test clients draw and present (`clients`);
+//! 3. with no flip pending and damage on the back buffer: compose it through `FrameMut` (rows written back), point the
+//!    ring at it and queue the flip. Never a wait for a frame boundary.
+//!
+//! Tearing is checked without eyes (`comp.tear`): SAR is read before and after every compose; inside the buffer being
+//! drawn it is a tear (the glass showed a half-drawn frame).
 //!
 //! The app-facing path is `create`, `release`, `damage`, `present`, `focus`, `owner_ended`: the gfx protocol's
 //! operations (lichen-abi `svc::gfx`) with the caller's owner. The owner is the client's process id (`ConnInfo.pid`
@@ -21,8 +27,11 @@
 //! to a base and length, pinned while the surface lives, revoked from the client on release or its end.
 use super::display;
 use crate::global::Global;
+use crate::platform::hw;
 use crate::{kcheck, kprintln};
-use lichen_gfx::{Compositor, Error, Rect, SURFACES};
+use hw::dma::ScanoutBuf;
+use hw::dsi::video;
+use lichen_gfx::{Compositor, Error, Flip, Rect, SURFACES};
 use lichen_kcore::check::Verdict::{Fail, Pass};
 use lichen_kcore::palloc::{Handle, Kind, Life, Purpose, CACHED_BASE};
 
@@ -55,9 +64,10 @@ impl SurfaceMem {
 
 struct State {
     comp: Compositor,
-    /// The frame count at the last compose (`display::frames`), and composes so far.
-    last_frame: u32,
+    flip: Flip,
+    /// Composes so far, and those that found the engine reading the buffer being drawn (tears).
     composes: u32,
+    tears: u32,
     mem: [Option<(u32, SurfaceMem)>; SURFACES],
     clients: [Client; 2],
     stats: Stats,
@@ -165,9 +175,10 @@ const CLIENTS: [(u32, Rect, u64); 2] =
 /// Bring the compositor up with its two clients. False (and the compositor off) on any failure.
 fn start() -> bool {
     let mut s = State {
-        comp: Compositor::single(),
-        last_frame: u32::MAX,
+        comp: Compositor::new(),
+        flip: Flip::new(),
         composes: 0,
+        tears: 0,
         mem: [None; SURFACES],
         clients: [Client {
             owner: 0,
@@ -255,20 +266,51 @@ fn clients(s: &mut State, now: u64) {
     }
 }
 
-/// Compose buffer 0 (the scanned-out one) through `FrameMut`. None with the display not up; false when the frame
-/// could not be written back (the compositor stops: the glass shows a stale frame).
-fn compose(s: &mut State, frame: u32) -> Option<bool> {
-    let State { comp, mem, stats, .. } = s;
-    let ok = display::with_live(|fb| {
+/// Is the engine reading buffer `b` now (its live source address inside `b`'s frame)?
+fn scanning(fb: [&ScanoutBuf; 2], b: usize) -> bool {
+    video::Source::from(fb[b]).offset_of(video::sar(&mut display::Board)).is_some()
+}
+
+/// Point the ring at buffer `b` and write it back; false when the write-back failed.
+fn point(fb0: &mut ScanoutBuf, target: hw::dma::FbAddr) -> bool {
+    // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
+    unsafe { fb0.write_ring(target) };
+    crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok()
+}
+
+/// Step 1: land a pending flip, re-arm the ring on the buffer it should show. None with the display not up.
+fn land(s: &mut State, now: u64) -> Option<bool> {
+    let State { flip, stats, .. } = s;
+    display::with_both(|fb0, fb1| {
+        if let Some(t) = flip.pending() {
+            if scanning([fb0, fb1], t) && flip.land() {
+                stats.shown(now);
+            }
+        }
+        let target = [fb0.addr(), fb1.addr()][flip.pending().unwrap_or(flip.front())];
+        point(fb0, target)
+    })
+}
+
+/// Step 3: compose the back buffer, point the ring at it, queue the flip. None with the display not up; false when a
+/// write-back failed (the compositor stops).
+fn compose(s: &mut State, back: usize) -> Option<bool> {
+    let State { comp, mem, stats, flip, tears, composes, .. } = s;
+    display::with_both(|fb0, fb1| {
         let t0 = crate::timebase::now_us();
+        let torn = scanning([fb0, fb1], back);
+        let fb = if back == 0 { &mut *fb0 } else { &mut *fb1 };
         let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
-        let px = comp.compose(0, &mut f, |id| pixels_of(mem, id));
-        let ok = f.commit();
+        let px = comp.compose(back, &mut f, |id| pixels_of(mem, id));
+        if !f.commit() {
+            return false;
+        }
+        *tears += (torn || scanning([fb0, fb1], back)) as u32;
+        *composes = composes.wrapping_add(1);
         stats.composed(crate::timebase::now_us() - t0, px);
-        ok
-    })?;
-    (s.last_frame, s.composes) = (frame, s.composes.wrapping_add(1));
-    Some(ok)
+        let target = [fb0.addr(), fb1.addr()][back];
+        point(fb0, target) && flip.queue(0)
+    })
 }
 
 /// From the serve loop: one compositor round (see the module doc).
@@ -288,13 +330,18 @@ pub(super) fn poll() {
         return;
     }
     let now = crate::timebase::now_us();
-    clients(s, now);
-    let frame = display::frames();
-    if !s.comp.dirty(0) || frame == s.last_frame {
-        return;
-    }
-    match compose(s, frame) {
-        Some(true) => s.stats.shown(now),
+    let r = match land(s, now) {
+        Some(true) => {
+            clients(s, now);
+            match s.flip.back() {
+                Some(back) if s.comp.dirty(back) => compose(s, back),
+                _ => Some(true),
+            }
+        }
+        other => other,
+    };
+    match r {
+        Some(true) => {}
         Some(false) => {
             kcheck!("comp.run", Fail, "write-back failed: compositor stopped");
             s.off = true;
@@ -365,6 +412,15 @@ fn report(s: &mut State, now: u64) {
         b / 100,
         b % 100,
         CLIENTS[1].0
+    );
+    // The tearing check (owner, 2026-12-07: the single-buffered image tore visibly): no compose since the start found
+    // the engine reading the buffer it drew.
+    let (t, c) = (s.tears, s.composes);
+    kcheck!(
+        "comp.tear",
+        if t == 0 && c > 0 { Pass } else { Fail },
+        "{t} composes of {c} since start ran while the engine read the buffer being drawn; {} flips landed",
+        s.flip.flips
     );
     st.reported += 1;
     (st.frames0, st.n, st.px) = (Some((now, 0)), 0, 0);

@@ -97,7 +97,7 @@ pub(super) fn frames() -> u32 {
 
 /// Run `f` on both framebuffers while scan-out runs (#632 ring probe, which owns both at boot). The same rules as
 /// `with_live`.
-#[cfg(feature = "ring-probe")]
+#[cfg(any(feature = "ring-probe", feature = "compositor-bench"))]
 pub(super) fn with_both<R>(f: impl FnOnce(&mut ScanoutBuf, &mut ScanoutBuf) -> R) -> Option<R> {
     // SAFETY: as `with_live`; FB and FB1 are two statics, so the two `&mut` are distinct.
     unsafe {
@@ -207,8 +207,10 @@ fn framebuffer() -> Option<video::Source> {
     if !ok {
         return None;
     }
-    #[cfg(not(feature = "ring-probe"))]
+    #[cfg(not(any(feature = "ring-probe", feature = "compositor-bench")))]
     let src = video::Source::from(&fb);
+    #[cfg(feature = "compositor-bench")]
+    let src = ring(&mut fb)?;
     #[cfg(feature = "ring-probe")]
     let src = super::ringprobe::ring(&mut fb, &mut fb1)?;
     // SAFETY: core 0 at boot, the only access to FB and FB1 so far.
@@ -217,6 +219,20 @@ fn framebuffer() -> Option<video::Source> {
         *FB1.get() = Some(fb1);
     }
     Some(src)
+}
+
+/// The double-buffer ring (#632, compositor image): FB0's slack holds the ring, every item on FB0; scan-out starts in
+/// list mode from it. The compositor flips by rewriting the ring (`ScanoutBuf::write_ring`).
+#[cfg(feature = "compositor-bench")]
+fn ring(fb: &mut ScanoutBuf) -> Option<video::Source> {
+    let a = fb.addr();
+    // SAFETY: PSRAM is up (`claim`), the slack holds nothing but the ring, and no DMA reads the region yet.
+    unsafe { fb.write_ring(a) };
+    if crate::dma::fb_writeback(fb, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_err() {
+        kcheck!("disp.fb", Fail, "the scan-out ring was not written back");
+        return None;
+    }
+    Some(video::Source::ring(fb))
 }
 
 /// Bring the display path up as far as this stage goes. Never stops the kernel.

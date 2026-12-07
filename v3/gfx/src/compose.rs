@@ -435,6 +435,22 @@ impl Flip {
             None => false,
         }
     }
+    /// The pending flip's target: the buffer the scan-out was pointed at (None with none pending).
+    pub fn pending(&self) -> Option<usize> {
+        self.pending.map(|(b, _)| b)
+    }
+    /// The engine is seen reading the pending flip's target (the kernel reads its live source address): the flip is
+    /// done and the old front free. True when a pending flip completed now.
+    pub fn land(&mut self) -> bool {
+        match self.pending {
+            Some((b, _)) => {
+                (self.front, self.pending) = (b, None);
+                self.flips = self.flips.wrapping_add(1);
+                true
+            }
+            None => false,
+        }
+    }
     /// With the current frame count: true when a pending flip completed now (the old front is free).
     pub fn poll(&mut self, frames: u32) -> bool {
         match self.pending {
@@ -718,5 +734,16 @@ mod tests {
         assert!(f.queue(u32::MAX));
         assert!(f.poll(0), "the count wraps");
         assert_eq!(f.front(), 0);
+    }
+
+    #[test]
+    fn a_flip_lands_only_when_told_and_names_its_target() {
+        let mut f = Flip::new();
+        assert!(!f.land(), "nothing pending");
+        assert_eq!(f.pending(), None);
+        assert!(f.queue(0));
+        assert_eq!((f.pending(), f.back()), (Some(1), None));
+        assert!(f.land());
+        assert_eq!((f.front(), f.back(), f.pending(), f.flips), (1, Some(0), None, 1));
     }
 }
