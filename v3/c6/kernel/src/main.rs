@@ -50,6 +50,18 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
         link_minor: lichen_link::VERSION_MINOR,
         cpu_mhz: hw::measure_cpu_mhz(),
     };
+    // SAFETY: written once here, before any thread runs; read only afterwards.
+    unsafe {
+        core::ptr::write(
+            &raw mut BOOT,
+            Boot {
+                cpu_mhz: id.cpu_mhz,
+                reset_reason: info.map(|b| b.reset_reason),
+                flash: info.map(|b| (b.qio, b.flash_mhz)),
+                wd_resets: hw::boot_record_read().map_or(0, |r| r.watchdog_resets),
+            },
+        );
+    }
     con.put(b'\n');
     c6::write_id_line(&mut con, &id, info.as_ref());
     match info {
@@ -73,6 +85,23 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     }
     sched_start(&mut con)
 }
+
+/// What the diag line needs from the boot (kmain fills it before the threads start).
+#[derive(Clone, Copy)]
+struct Boot {
+    cpu_mhz: u32,
+    reset_reason: Option<u32>,
+    flash: Option<(bool, u8)>,
+    wd_resets: u32,
+}
+static mut BOOT: Boot = Boot { cpu_mhz: 0, reset_reason: None, flash: None, wd_resets: 0 };
+
+unsafe extern "C" {
+    /// link.ld: the end of the image, bss and the kernel stack (everything static in SRAM).
+    static _stack_top: u8;
+}
+/// KERNEL_WINDOW's start (link.ld ORIGIN).
+const SRAM_BASE: usize = 0x4080_0000;
 
 const IDLE_WORDS: usize = 256;
 const HB_WORDS: usize = 768;
@@ -203,8 +232,8 @@ fn load() -> ! {
     }
 }
 
-/// Once at start (`c6 sched: running`), then every 10 s: `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=..
-/// stray=.. ipc=done/sent ipc_miss=.. stack_free=idle,load,hb,ping,pong`.
+/// Once at start (`c6 sched: running`), then every 10 s the diag line (lichen_c6_diag, directive §7) and the
+/// wait-queue self-test's `c6 ipc done=.. sent=.. miss=..`.
 fn heartbeat() -> ! {
     // within milliseconds of start: the vector, the first switch, a sleep and its wake all worked
     threads::sleep_ms(5);
@@ -222,35 +251,40 @@ fn heartbeat() -> ! {
             hw::boot_record_clear(); // 10 s healthy: the stage's watchdog-reset count starts over
         }
         let (st, watch, ticks, stray, unused) = threads::snapshot();
+        // SAFETY: BOOT was written before the threads started and is only read since.
+        let boot = unsafe { core::ptr::read(&raw const BOOT) };
+        let mut stack_free = [0u32; lichen_c6_sched::MAX_THREADS];
+        let mut n = 0;
+        for u in unused.iter().flatten() {
+            stack_free[n] = *u as u32;
+            n += 1;
+        }
+        let snap = lichen_c6_diag::Snapshot {
+            uptime_s: (ticks / tick::HZ as u64) as u32,
+            fw_id: FW_ID,
+            reset_reason: boot.reset_reason,
+            cpu_mhz: boot.cpu_mhz,
+            load_permille: st.load_permille(),
+            flash: boot.flash,
+            // the address of a linker symbol, never dereferenced
+            sram_static: (&raw const _stack_top as usize - SRAM_BASE) as u32,
+            switches: st.switches,
+            preemptions: st.preemptions,
+            wdt_miss: watch.missed,
+            wd_resets: boot.wd_resets,
+            stray,
+            heap: None,
+            stack_free: &stack_free[..n],
+        };
         threads::irq_off(|| {
             let mut con = Uart;
-            con.puts("c6 up s=");
-            con.dec((ticks / tick::HZ as u64) as u32);
-            con.puts(" ticks=");
-            con.dec(ticks as u32);
-            con.puts(" sw=");
-            con.dec(st.switches);
-            con.puts(" pre=");
-            con.dec(st.preemptions);
-            con.puts(" load=");
-            con.dec(st.load_permille() / 10);
-            con.puts("% wdt_miss=");
-            con.dec(watch.missed);
-            con.puts(" stray=");
-            con.dec(stray);
-            con.puts(" ipc=");
+            lichen_c6_diag::write_line(&mut con, &snap);
+            con.puts("c6 ipc done=");
             con.dec(IPC_DONE.load(Relaxed));
-            con.put(b'/');
+            con.puts(" sent=");
             con.dec(IPC_SENT.load(Relaxed));
-            con.puts(" ipc_miss=");
+            con.puts(" miss=");
             con.dec(IPC_MISSED.load(Relaxed));
-            con.puts(" stack_free=");
-            for (i, u) in unused.iter().take(5).enumerate() {
-                if i > 0 {
-                    con.put(b',');
-                }
-                con.dec(u.unwrap_or(0) as u32);
-            }
             con.put(b'\n');
         });
     }

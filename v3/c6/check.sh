@@ -16,13 +16,15 @@ export LICHEN_C6_BUILD=${LICHEN_C6_BUILD:-$(git rev-parse --short=8 HEAD 2>/dev/
 step "rustfmt"
 cargo fmt --all -- --check
 
-step "host tests (lichen-c6-sched: priorities, round robin, preemption, sleep, the MWDT0 feed policy)"
-cargo test --locked -q -p lichen-c6-sched --target $HOST
+step "host tests (lichen-c6-sched: priorities, round robin, preemption, sleep, wait queues, the MWDT0 feed policy; lichen-c6-diag: the diag line)"
+cargo test --locked -q -p lichen-c6-sched -p lichen-c6-diag --target $HOST
 
 step "clippy -D warnings (kernel and sched for riscv32imac, sched on the host)"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-sched --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p lichen-c6-sched --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-diag --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-c6-diag --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features starve --target $TARGET -- -D warnings
 
