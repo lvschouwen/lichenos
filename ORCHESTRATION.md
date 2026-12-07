@@ -66,18 +66,19 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~14:00, continuous orchestration; plan on #724)
+## Live (2026-12-07 ~16:00, continuous orchestration; lane table on #724)
 - **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief.
-- Owner directive 12-07 (14:00 prompt): finish wave (#740 -> #628 -> #625a -> #720 drill), then #625b full IPC contract (#752 option A), #748-#750/#744, C6 Rust #734-#736, #700 then #632/#629/#633/#635. Core apps = separate binaries in internal flash, loaded into PSRAM, no SD needed.
+- Lane rules + collision map for briefs: the session scratchpad `lane-rules.md` (copy on #724). Merge order: #748 -> #625b -> #749 -> #750 -> #626; #629, #735 disjoint.
 - Lanes (slot, branch, owner):
-  - wt-6 claimed 746: `bench` (Opus) the only badge holder; builds bench-only images there. Batch now: #628 check-a (4f255dd2), #740 c2+d1-d6, RWDT row (health-bench hang at ee5b86bc). Logs in the session scratchpad, evidence posted on the issue.
-  - wt-5 `feat/740-load-window` ee5b86bc FROZEN until d6 (bench reads its images). Then impl-740: L1-L3 of rev-740-r2, rebase, gate, rev-740 delta, merge with main's M2 fd07c381 + docs commits, reinstall lichen-bench from origin/v3.
-  - wt-2 `feat/628-irq-routing` 4f255dd2: after check-a, rev-628 delta d152e397..4f255dd2, rebase, merge.
-  - wt-3 `feat/625-handles-ipc-timers` 7298eb82 (group a): after #740: rebase, check-b, bench iso.30, merge.
-  - wt-4 `feat/625-ipc-svc-groupb` stacked on 7298eb82: impl-625 (Opus), group (b) + #752 option A; rebase --onto after group a merges.
-  - wt-7 `fix/700-glyph-blit`: impl-700 (Sonnet), CPU drawing to 30 fps.
-  - wt-1 `fix/747-require-row-ids` (main base): impl-747 (Sonnet), then a reviewer (guard change).
-- Held: #735 until the #720 write row passes (drill = first bench job after the #740 merge, kernel-c6-dev rebuilt post-#740); #748 until #740 merges; #744 docs lane when a slot frees.
+  - wt-6 claim 746: `bench` (Opus), the only badge holder. Queue: #720 write drill (S3+), #748 load-ram rows, #625 iso.30 (on the post-#748 rebase), #629 check-a.
+  - wt-7 `feat/748-psram-relocation` 33858bdc: review ok; main gates + pushes to v3, then the slot goes to #632.
+  - wt-4 `scratch/625b-on-v3-2`: impl-625 (Opus), group (a)+(b) stack; rebase onto #748, iso.30, squash, Opus review; also settles rev-627-abi H1/M1/M2 in abi.md. SDK side -> impl-627 after.
+  - wt-2 `feat/629-i2c-input-drivers`: impl-629 (Sonnet): rev-629-r3 delta, check-a, merge; then #633.
+  - wt-1 `feat/749-app-groups` (base 33858bdc): impl-748 (Opus).
+  - wt-8 `feat/750-heap-block` (base 33858bdc): impl-750 (Opus).
+  - wt-3 `feat/626-shm-grants` (base e05d86cc = #625a): impl-626 (Sonnet).
+  - wt-5 `feat/735-c6-boot-stage`: impl-735 (Opus); no C6 write before the #720 drill passes.
+- Queued: #632 (wt-7 after #748), #734 after #625 merges, #744 docs (Haiku), UI library, #634/#630 integration after #625b.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on a v3 commit.
 - A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase.
 - #648 experiment parked on origin/exp/648-prefetch, not for merge.
