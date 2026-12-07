@@ -75,16 +75,64 @@ pub const fn mspi_fast_mhz(reg: u32) -> u32 {
     PLL_MHZ / (((reg >> MSPI_HS_DIV_SHIFT) & 0xFF) + 1)
 }
 
-/// The flash clock the registers give, in MHz, with the ROM's SPI divider at 1 (`config_clk(1, n)`): MSPI_FAST from
-/// the PLL (480 / (HS_DIV_NUM + 1)) when the root is the PLL, else from the root with the LS divider. The ID line
-/// reports this, not the 80 the stage asked for: a CPU left on XTAL leaves the flash slower too.
-pub const fn flash_mhz(sysclk: u32, mspi: u32) -> u32 {
-    match soc_clk_sel(sysclk) {
+/// The SPI clock divider in an SPI_MEM_CLOCK_REG word (spi_mem_reg.h: CLK_EQU_SYSCLK bit 31 = 1, else CLKCNT_N
+/// [23:16] + 1), as the ROM's `config_clk` leaves it.
+pub const fn spi_div(clock_reg: u32) -> u32 {
+    if clock_reg & (1 << 31) != 0 {
+        1
+    } else {
+        ((clock_reg >> 16) & 0xFF) + 1
+    }
+}
+
+/// The flash clock the registers give, in MHz: MSPI_FAST (480 / (HS_DIV_NUM + 1) from the PLL, else the root with the
+/// LS divider) over the SPI divider in SPI1's CLOCK register. The ID line reports this, not the 80 the stage asked for.
+pub const fn flash_mhz(sysclk: u32, mspi: u32, spi_clock: u32) -> u32 {
+    let core = match soc_clk_sel(sysclk) {
         SYSCLK_SEL_PLL => mspi_fast_mhz(mspi),
         SYSCLK_SEL_XTAL => XTAL_MHZ / ((mspi & 0xFF) + 1),
         2 => 20 / ((mspi & 0xFF) + 1),
         _ => 0,
+    };
+    core / spi_div(spi_clock)
+}
+
+// ---- the HP regulator before 160 MHz (rev-735 M2; IDF esp32c6 rtc_clk_init.c and pmu_param.c) ----
+/// pmu_param.h HP_CALI_DBIAS_DEFAULT / LP_CALI_DBIAS_DEFAULT: the bias when the eFuse carries none.
+pub const HP_DBIAS_DEFAULT: u32 = 25;
+pub const LP_DBIAS_DEFAULT: u32 = 26;
+
+/// IDF `efuse_hal_blk_version`: EFUSE_RD_MAC_SPI_SYS_3 (0x600B0850) BLK_VERSION_MAJOR [31:30] * 100 + MINOR [29:27].
+pub const fn blk_version(sys3: u32) -> u32 {
+    ((sys3 >> 30) & 3) * 100 + ((sys3 >> 27) & 7)
+}
+
+/// IDF `get_act_hp_dbias` / `get_act_lp_dbias` from EFUSE_RD_MAC_SPI_SYS_2 (0x600B084C: ACTIVE_HP_DBIAS [4:0],
+/// ACTIVE_LP_DBIAS [9:5]) and SYS_3: with block version 3 or later and a nonzero value, the eFuse value + 2 ("to
+/// meet the CPU frequency switching"), at most 31; otherwise the default. Returns (hp, lp).
+pub const fn regulator_dbias(sys2: u32, sys3: u32) -> (u32, u32) {
+    const fn pick(v: u32, default: u32) -> u32 {
+        if v == 0 {
+            default
+        } else if v + 2 > 31 {
+            31
+        } else {
+            v + 2
+        }
     }
+    if blk_version(sys3) < 3 {
+        return (HP_DBIAS_DEFAULT, LP_DBIAS_DEFAULT);
+    }
+    (pick(sys2 & 0x1F, HP_DBIAS_DEFAULT), pick((sys2 >> 5) & 0x1F, LP_DBIAS_DEFAULT))
+}
+
+/// PMU_DIG_REGULATOR0_DBIAS_SEL (bit 14 of PMU_HP_ACTIVE_HP_REGULATOR0_REG): the PMU takes over the bias.
+pub const DBIAS_SEL: u32 = 1 << 14;
+
+/// A PMU regulator word with its DBIAS field [31:27] set to `dbias` (PMU_HP_ACTIVE_HP_REGULATOR_DBIAS,
+/// PMU_HP_MODEM_HP_REGULATOR_DBIAS, PMU_HP_SLEEP_LP_REGULATOR_DBIAS all sit there).
+pub const fn with_dbias(reg: u32, dbias: u32) -> u32 {
+    (reg & !(0x1F << 27)) | ((dbias & 0x1F) << 27)
 }
 
 // ---- BBPLL (only when the ROM left the CPU on XTAL; IDF rtc_clk.c rtc_clk_bbpll_configure) ----
@@ -169,11 +217,28 @@ mod tests {
     }
 
     #[test]
-    fn the_flash_clock_follows_the_root() {
+    fn the_flash_clock_follows_the_root_and_the_spi_divider() {
         let mspi = mspi_conf_80(0);
-        assert_eq!(flash_mhz(sysclk_pll(0), mspi), 80);
-        assert_eq!(flash_mhz(0, mspi), 40, "the CPU stayed on XTAL: not 80");
-        assert_eq!(flash_mhz(0, mspi | 1), 20);
+        let div1 = 1 << 31;
+        assert_eq!(flash_mhz(sysclk_pll(0), mspi, div1), 80);
+        assert_eq!(flash_mhz(sysclk_pll(0), mspi, 1 << 16), 40, "the ROM's divider 2 left in place");
+        assert_eq!(flash_mhz(0, mspi, div1), 40, "the CPU stayed on XTAL: not 80");
+        assert_eq!(flash_mhz(0, mspi | 1, div1), 20);
+        assert_eq!(spi_div(3 << 16), 4);
+    }
+
+    #[test]
+    fn regulator_bias_as_idf() {
+        let v3 = 3 << 27; // block version 0.3
+        assert_eq!(blk_version(v3), 3);
+        assert_eq!(blk_version((1 << 30) | (2 << 27)), 102);
+        assert_eq!(regulator_dbias(0, 0), (25, 26), "old eFuse block: defaults");
+        assert_eq!(regulator_dbias(0x1F, 2 << 27), (25, 26), "version 2: the values are not used");
+        assert_eq!(regulator_dbias(20 | (22 << 5), v3), (22, 24), "+2");
+        assert_eq!(regulator_dbias(30 | (31 << 5), v3), (31, 31), "capped at 31");
+        assert_eq!(regulator_dbias(0, v3), (25, 26), "not burnt: defaults");
+        assert_eq!(with_dbias(0xFFFF_FFFF, 25), 0xCFFF_FFFF);
+        assert_eq!(with_dbias(0, 31) >> 27, 31);
     }
 
     #[test]

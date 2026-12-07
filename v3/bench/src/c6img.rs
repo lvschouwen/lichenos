@@ -179,10 +179,17 @@ pub fn pack_build(dir: &Path, label: Option<&str>) -> Result<Vec<u8>> {
 
 /// `c6img pack-lichen <stage.bin> <kernel.bin> -o <file> --label L` (#735): the Lichen C6 layout, exactly the stage at
 /// `boot_core::c6::STAGE_AT` and the kernel at `KERNEL_AT`, single slot, no partition table. Both must be ESP32-C6
-/// images that fit their slots; the rest of the format is the same bundle the kernel writes through the C6 ROM.
+/// images that fit their slots, verify with their SHA-256 appended, and load where their reader puts them: every stage
+/// segment inside `c6::STAGE_RAM` (where the ROM loads it), the kernel loadable by the stage (`c6::KERNEL_MAP`). So a
+/// swapped pair, or a kernel the stage would refuse, is never packed (rev-735 L4).
 pub fn pack_lichen(stage: &[u8], kernel: &[u8], label: &str) -> Result<Vec<u8>> {
-    use boot_core::c6::{KERNEL_AT, KERNEL_SLOT, STAGE_AT, STAGE_SLOT};
-    for (what, data, slot) in [("stage", stage, STAGE_SLOT), ("kernel", kernel, KERNEL_SLOT)] {
+    use boot_core::c6::{KERNEL_AT, KERNEL_MAP, KERNEL_SLOT, STAGE_AT, STAGE_RAM, STAGE_SLOT};
+    use boot_core::mem::MemoryMap;
+    let stage_ram = [STAGE_RAM];
+    let stage_map = MemoryMap { ram: &stage_ram, forbidden: &[], mapped: &[] };
+    for (what, data, slot, map) in
+        [("stage", stage, STAGE_SLOT, stage_map), ("kernel", kernel, KERNEL_SLOT, KERNEL_MAP)]
+    {
         check_chip(what, what, data)?;
         if data.len() % 4 != 0 {
             return refused(format!("{what} is {} B, not a multiple of 4", data.len()));
@@ -190,17 +197,68 @@ pub fn pack_lichen(stage: &[u8], kernel: &[u8], label: &str) -> Result<Vec<u8>> 
         if data.len() as u64 > u64::from(slot) {
             return refused(format!("{what} is {} B, its C6 slot holds {slot} B", data.len()));
         }
+        let v = verify_image(data).map_err(|e| BenchError::Refused(format!("{what}: {e:?}")))?;
+        if let Err(e) = boot_core::image::check_loadable(&v, &map) {
+            return refused(format!("{what} does not load where it must (swapped stage and kernel?): {e:?}"));
+        }
     }
     pack(&[(STAGE_AT, stage.to_vec()), (KERNEL_AT, kernel.to_vec())], label)
+}
+
+/// boot-core's image check with the SHA-256 required, as the ROM and the stage read it.
+fn verify_image(data: &[u8]) -> std::result::Result<boot_core::image::Verified, boot_core::image::ImageError> {
+    struct Bytes<'a>(&'a [u8]);
+    impl boot_core::flash::FlashRead for Bytes<'_> {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> std::result::Result<(), boot_core::flash::FlashError> {
+            let o = offset as usize;
+            buf.copy_from_slice(self.0.get(o..o + buf.len()).ok_or(boot_core::flash::FlashError)?);
+            Ok(())
+        }
+    }
+    let opts = boot_core::image::VerifyOpts { chip_id: boot_core::c6::CHIP_ID, require_hash: true };
+    boot_core::image::verify(&mut Bytes(data), 0, data.len() as u32, opts, &mut || {})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A real ESP image (as boot-core's test builder): header, segments, checksum, SHA-256 when `hash`.
+    fn esp_image(entry: u32, segs: &[(u32, Vec<u8>)], hash: bool) -> Vec<u8> {
+        let mut b = vec![0u8; 24];
+        b[0] = 0xE9;
+        b[1] = segs.len() as u8;
+        b[4..8].copy_from_slice(&entry.to_le_bytes());
+        b[12..14].copy_from_slice(&CHIP_ID_C6.to_le_bytes());
+        b[23] = hash as u8;
+        let mut xor = 0xEFu8;
+        for (addr, data) in segs {
+            b.extend(addr.to_le_bytes());
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend(data);
+            xor = data.iter().fold(xor, |x, d| x ^ d);
+        }
+        while b.len() % 16 != 15 {
+            b.push(0);
+        }
+        b.push(xor);
+        if hash {
+            let d = sha256(&b);
+            b.extend(d);
+        }
+        b
+    }
+
+    fn stage_img() -> Vec<u8> {
+        esp_image(0x4086_E700, &[(0x4086_E610, vec![0x11; 10_000])], true)
+    }
+    fn kernel_img() -> Vec<u8> {
+        esp_image(0x4080_0000, &[(0x4080_0000, vec![0x22; 4_800])], true)
+    }
+
     #[test]
     fn the_lichen_layout_is_stage_and_kernel_only() {
-        let (s, k) = (image(10_624, 0x11, CHIP_ID_C6), image(4_896, 0x22, CHIP_ID_C6));
+        let (s, k) = (stage_img(), kernel_img());
         let out = pack_lichen(&s, &k, "bb5a5465").unwrap();
         let b = c6img::parse(&out, c6img::BUNDLE_MAX).unwrap();
         let offs: Vec<u32> = b.parts().iter().map(|p| p.flash_offset).collect();
@@ -212,6 +270,22 @@ mod tests {
         assert!(pack_lichen(&image(0x8004, 1, CHIP_ID_C6), &k, "x").is_err());
         assert!(pack_lichen(&s, &image(4_898, 1, CHIP_ID_C6), "x").is_err());
         assert!(pack_lichen(&s, &[0u8; 16], "x").is_err());
+    }
+
+    #[test]
+    fn pack_lichen_refuses_swapped_unhashed_or_misplaced_images() {
+        let (s, k) = (stage_img(), kernel_img());
+        assert!(pack_lichen(&k, &s, "x").is_err(), "swapped: the kernel fits the stage slot, but not its RAM");
+        let unhashed = esp_image(0x4080_0000, &[(0x4080_0000, vec![0x22; 4_800])], false);
+        assert!(pack_lichen(&s, &unhashed, "x").is_err(), "no SHA-256");
+        let mut bad = kernel_img();
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert!(pack_lichen(&s, &bad, "x").is_err(), "SHA-256 mismatch");
+        let xip = esp_image(0x4200_0000, &[(0x4200_0000, vec![0x22; 64])], true);
+        assert!(pack_lichen(&s, &xip, "x").is_err(), "a flash-mapped kernel the stage refuses");
+        let over_stage = esp_image(0x4086_E700, &[(0x4086_0000, vec![0x22; 64])], true);
+        assert!(pack_lichen(&s, &over_stage, "x").is_err(), "outside the kernel window");
     }
 
     fn entry(ptype: u8, subtype: u8, offset: u32, size: u32, name: &str) -> [u8; 32] {
