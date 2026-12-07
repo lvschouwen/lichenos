@@ -10,6 +10,7 @@
 mod focus;
 mod geom;
 mod layout;
+mod list;
 mod sprite;
 mod surface;
 mod theme;
@@ -18,6 +19,7 @@ mod ui;
 pub use focus::{navigate, Key, NONE};
 pub use geom::Rect;
 pub use layout::{Grid, VStack};
+pub use list::{scroll_into_view, visible_rows, Scroll};
 pub use sprite::{Mask, Sprite};
 pub use surface::Surface;
 pub use theme::{Hue, TextSize, BG, DIM, INK, PAPER, SHADOW};

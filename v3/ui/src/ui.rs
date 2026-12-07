@@ -28,13 +28,15 @@ const NO_SLOT: Slot = Slot { id: NONE, rect: Rect::EMPTY, sig: 0 };
 pub struct State {
     slots: [Slot; MAX_WIDGETS],
     n: usize,
-    focus: u16,
+    pub(crate) focus: u16,
     fresh: bool,
+    /// The scrolling list of the last frame, `(first id, count)`: its Up and Down are the list's, not spatial.
+    pub(crate) list: (u16, u16),
 }
 
 impl State {
     pub const fn new() -> Self {
-        State { slots: [NO_SLOT; MAX_WIDGETS], n: 0, focus: NONE, fresh: true }
+        State { slots: [NO_SLOT; MAX_WIDGETS], n: 0, focus: NONE, fresh: true, list: (0, 0) }
     }
 
     /// The focused widget's id, NONE before the first frame.
@@ -72,12 +74,13 @@ pub struct Output {
 
 /// One frame in progress.
 pub struct Ui<'a, 'b> {
+    pub(crate) st: &'a mut State,
     s: &'a mut Surface<'b>,
-    st: &'a mut State,
     idx: usize,
     damage: Rect,
     activated: Option<u16>,
     back: bool,
+    pub(crate) key: Option<Key>,
     focus_seen: bool,
 }
 
@@ -90,6 +93,7 @@ impl<'a, 'b> Ui<'a, 'b> {
             match k {
                 Key::Enter => activated = (st.focus != NONE).then_some(st.focus),
                 Key::Back => back = true,
+                Key::Up | Key::Down if in_list(st.focus, st.list) => {}
                 _ => {
                     let mut items = [(NONE, Rect::EMPTY); MAX_WIDGETS];
                     let mut m = 0;
@@ -101,6 +105,8 @@ impl<'a, 'b> Ui<'a, 'b> {
                 }
             }
         }
+        // Set again by `list` each frame it is on screen.
+        st.list = (0, 0);
         let mut damage = Rect::EMPTY;
         if st.fresh {
             let b = s.bounds();
@@ -110,7 +116,7 @@ impl<'a, 'b> Ui<'a, 'b> {
             st.n = 0;
             st.fresh = false;
         }
-        Ui { s, st, idx: 0, damage, activated, back, focus_seen: false }
+        Ui { s, st, idx: 0, damage, activated, back, key, focus_seen: false }
     }
 
     /// Finish: clear what last frame had beyond this one's widgets, drop a focus that no longer exists.
@@ -214,7 +220,7 @@ impl<'a, 'b> Ui<'a, 'b> {
     }
 
     /// The shared frame logic: diff against last frame, claim focus, then clear and draw when changed.
-    fn widget(&mut self, id: u16, r: Rect, sig: u32, draw: impl FnOnce(&mut Surface<'b>, Rect, bool)) {
+    pub(crate) fn widget(&mut self, id: u16, r: Rect, sig: u32, draw: impl FnOnce(&mut Surface<'b>, Rect, bool)) {
         let i = self.idx;
         self.idx += 1;
         let tracked = i < MAX_WIDGETS;
@@ -245,6 +251,11 @@ impl<'a, 'b> Ui<'a, 'b> {
     }
 }
 
+/// Whether widget id `f` is one of the list's `(first id, count)` rows.
+pub(crate) fn in_list(f: u16, (base, count): (u16, u16)) -> bool {
+    f != NONE && f >= base && (f - base) < count
+}
+
 /// The pixels a widget can touch: its box, plus the shadow when it can take focus.
 fn reach(id: u16, r: Rect) -> Rect {
     if id == NONE {
@@ -270,7 +281,7 @@ fn rect_sig(r: Rect) -> u32 {
 }
 
 /// FNV-1a over the kind, id, extras and text.
-fn sig(kind: u32, id: u16, extra: &[u32], text: &str) -> u32 {
+pub(crate) fn sig(kind: u32, id: u16, extra: &[u32], text: &str) -> u32 {
     let mut h = 0x811C_9DC5u32;
     let mut put = |b: u8| h = (h ^ b as u32).wrapping_mul(0x0100_0193);
     for w in [kind, id as u32].iter().chain(extra) {
