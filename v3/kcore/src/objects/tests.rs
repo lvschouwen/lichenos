@@ -382,7 +382,11 @@ fn badges_are_never_reused_across_a_reset() {
     let mut w = World::new();
     let a = w.o.ep_create(0, &mut w.h);
     let b1 = w.obj(0, a).badge;
-    w.o.reset();
+    let last = w.o.badges();
+    // the kernel's reset: init_at in place, then the counter carried (sched::Kernel::reset)
+    // SAFETY: `w.o` is a valid, exclusive Objects.
+    unsafe { Objects::init_at(&mut w.o) };
+    w.o.carry_badges(last);
     let mut h = Handles::<N>::new();
     h.set_limit(0, 4);
     let b = w.o.ep_create(0, &mut h);

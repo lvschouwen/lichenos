@@ -90,7 +90,8 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
     };
     // SAFETY: `cur` has no call in flight (begin above), so core 1 owns its bounce buffer.
     let b = unsafe { bounce(cur) };
-    // SAFETY: [ptr, ptr + len) lies inside the caller's own slot (checked by dispatch), mapped L2MEM, len <= WRITE_MAX.
+    // SAFETY: 0 < len <= WRITE_MAX (dispatch answers an empty WRITE itself and never forwards it), and [ptr, ptr + len)
+    // lies inside the caller's own slot (checked by dispatch), mapped L2MEM: a valid, non-null source.
     unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, b.buf.as_mut_ptr(), len) };
     b.name = Some(k.procs[cur].name);
     b.len = len;

@@ -84,7 +84,7 @@ pub extern "C" fn app_main(test: usize, a1: usize, a2: usize, a3: usize) -> isiz
 }
 
 /// Case 30 (#625): a handle without the right is refused, a stale one is EBADF, a timer wakes a blocked EVENT_WAIT,
-/// SLEEP blocks for its time. The exit code names the first step that went wrong.
+/// SLEEP blocks for its time, empty buffers are not checked. The exit code names the first step that went wrong.
 fn objects() -> isize {
     use abi::{calls, rights, sys};
     let call = |nr: usize, a: [usize; 4]| abi::syscall6(nr, [a[0], a[1], a[2], a[3], 0, 0]).0;
@@ -155,6 +155,16 @@ fn objects() -> isize {
     // IPC and SVC are not wired yet (#625 group b): ENOSYS
     if call(sys::EP_CREATE, [0; 4]) != err::ENOSYS {
         return 17;
+    }
+    // rev-625 L1: an empty buffer's pointer is never checked, so a dangling one answers the size, not EFAULT
+    // (pointer 0 too: the kernel must not hand a null pointer to a zero-length copy, which is UB)
+    for ptr in [0, 1] {
+        if call(sys::PROC_INFO, [ptr, 0, 0, 0]) != abi::kobj::ProcInfo::SIZE as isize
+            || call(sys::MEMINFO, [ptr, 0, 0, 0]) != abi::kobj::MemInfo::SIZE as isize
+            || raw_write(ptr, 0) != 0
+        {
+            return 18;
+        }
     }
     0
 }
