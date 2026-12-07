@@ -93,7 +93,8 @@ impl Counters {
 pub struct Book<const N: usize> {
     phase: [Phase; N],
     kill_sent: [bool; N],
-    /// The OP_START request of the place's current start (`sent`); None once its reply or its end was booked.
+    /// The OP_START request of the place's current start (`sent`); None once its reply was booked. An end that
+    /// overtook the reply books the start and keeps it, so that reply is acknowledged when it comes (`started`).
     start_seq: [Option<u32>; N],
     /// This life's reap had to wait once already / reported a failure once already (review-659-2c L4: count and log
     /// once per life, not once per poll).
@@ -139,7 +140,10 @@ impl<const N: usize> Book<N> {
 
     /// Core 0 is about to place, load and view an image at place `i`.
     pub fn begin_start(&mut self, i: usize) -> Result<(), LifeError> {
-        self.step(i, Phase::Free, Phase::Starting)
+        self.step(i, Phase::Free, Phase::Starting)?;
+        // a reply of the last life that never came is stale from here (`started`: another sequence number)
+        self.start_seq[i] = None;
+        Ok(())
     }
 
     /// The start failed on core 0 before anything was viewed: its blocks (if any) are already back.
@@ -160,10 +164,16 @@ impl<const N: usize> Book<N> {
     }
 
     /// Core 1 replied to OP_START `seq`: installed (`ok`) or refused (its blocks were viewed: they must be reaped). A
-    /// reply to any other request is `Stale` and changes nothing.
+    /// reply to any other request is `Stale` and changes nothing. The reply of a start its end overtook (`ended`
+    /// booked it already) is acknowledged once, Ok and changing nothing (#750 L3: the caller learns the start went
+    /// through; an error made `reaper::on_reply` drop it).
     pub fn started(&mut self, i: usize, ok: bool, seq: u32) -> Result<(), LifeError> {
         match self.phase(i) {
             None => return Err(LifeError::BadPlace),
+            Some(Phase::Reaping | Phase::Free) if self.start_seq[i] == Some(seq) => {
+                self.start_seq[i] = None;
+                return Ok(());
+            }
             Some(Phase::Starting) if self.start_seq[i] == Some(seq) => {}
             Some(Phase::Starting) => return Err(LifeError::Stale),
             Some(p) => return Err(LifeError::Phase(p)),
@@ -206,7 +216,7 @@ impl<const N: usize> Book<N> {
     /// overtook the OP_START reply, which travels on another queue. That reply is then stale (`started`).
     pub fn ended(&mut self, i: usize, end: End) -> Result<(), LifeError> {
         if self.phase(i) == Some(Phase::Starting) && self.start_seq[i].is_some() {
-            self.start_seq[i] = None;
+            // the start's seq stays: its reply, when it comes, is acknowledged (`started`)
             self.begin_life(i, true)?;
         }
         self.step(i, Phase::Running, Phase::Reaping)?;
@@ -442,6 +452,36 @@ mod tests {
             b.reaped(i, Reap::Done { zeroed: true }).unwrap();
         }
         assert!(b.settled());
+    }
+
+    /// #750 L3 regression (check-b life.fault_perf 30 of 31 on every scrub image): a rogue that faults at once sends
+    /// OP_END on the data queue right after its OP_START reply on the control queue. Core 0 drains the data queue
+    /// first, so when a 2.3 ms scrub pass held it, it books the end first (which books the start) and the reply after
+    /// it then came back as an error: `reaper::on_reply` turned it into `Event::Unknown` and the caller never learned
+    /// the start succeeded (the driver timed out and counted that life as odd). The late reply of the start an end
+    /// already booked is acknowledged, changing nothing, while the place is reaped and after; a reply with another
+    /// sequence number is still an error.
+    #[test]
+    fn the_start_reply_an_end_overtook_is_acknowledged() {
+        let mut b = Book::<1>::new();
+        b.begin_start(0).unwrap();
+        b.sent(0, 7).unwrap();
+        b.ended(0, End::Fault { cause: 7, tval: 0x40, pc: 0 }).unwrap();
+        assert_eq!(b.phase(0), Some(Phase::Reaping));
+        assert_eq!(b.started(0, true, 6), Err(LifeError::Phase(Phase::Reaping)), "not this start's reply");
+        assert_eq!(b.started(0, true, 7), Ok(()), "the overtaken start's own reply");
+        assert_eq!(b.phase(0), Some(Phase::Reaping), "acknowledged, nothing booked twice");
+        assert_eq!(b.started(0, true, 7), Err(LifeError::Phase(Phase::Reaping)), "once");
+        assert_eq!((b.counters.started, b.counters.faults), (1, 1));
+        b.reaped(0, Reap::Done { zeroed: true }).unwrap();
+        // a reply that comes after the reap is acknowledged too
+        b.begin_start(0).unwrap();
+        b.sent(0, 8).unwrap();
+        b.ended(0, End::Exit(0)).unwrap();
+        b.reaped(0, Reap::Done { zeroed: true }).unwrap();
+        assert_eq!(b.started(0, true, 8), Ok(()));
+        assert_eq!(b.phase(0), Some(Phase::Free));
+        assert_eq!(b.counters.started, 2);
     }
 
     /// review-659-2c M1: life A's OP_START reply, held back on core 1 while A ran and ended, must not book life B.
