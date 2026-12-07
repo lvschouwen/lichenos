@@ -112,12 +112,14 @@ mod tests {
         assert_eq!(features_from(abi_query(query::FEATURES, 0)), FEATURES);
     }
 
-    /// TIME_MONO is the only wired call that returns a pair: the kernel writes a1 for it and for nothing else.
+    /// The kernel writes a1 for TIME_MONO (`Ret::Pair`) and SHM_MAP (`Ret::AddrLen`) and for nothing else.
     #[test]
-    fn only_time_mono_is_a_pair() {
-        let pairs: std::vec::Vec<usize> =
-            TABLE.iter().filter(|c| wired(c.nr) && c.ret == Ret::Pair).map(|c| c.nr).collect();
-        assert_eq!(pairs, [sys::TIME_MONO]);
+    fn only_time_mono_and_shm_map_write_a1() {
+        let of = |r: Ret| -> std::vec::Vec<usize> {
+            TABLE.iter().filter(|c| wired(c.nr) && c.ret == r).map(|c| c.nr).collect()
+        };
+        assert_eq!(of(Ret::Pair), [sys::TIME_MONO]);
+        assert_eq!(of(Ret::AddrLen), [sys::SHM_MAP]);
     }
 
     #[test]
