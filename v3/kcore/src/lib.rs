@@ -14,6 +14,7 @@ pub mod grant;
 pub mod hammer;
 pub mod handles;
 pub mod image;
+pub mod ipc;
 pub mod ipi;
 pub mod irq;
 pub mod l2;

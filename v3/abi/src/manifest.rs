@@ -182,7 +182,7 @@ pub const fn spawn_limits(parent: Limits, child_asked: &Manifest, child_origin: 
 }
 
 /// Every defined service id as a `services` bit.
-const SERVICES_ALL: u32 = 1 << id::SYSTEM | 1 << id::PROC | 1 << id::FS | 1 << id::GFX | 1 << id::INPUT;
+const SERVICES_ALL: u32 = 1 << id::SYSTEM | 1 << id::PROC | 1 << id::FS | 1 << id::GFX | 1 << id::INPUT | 1 << id::ECHO;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Manifest<'a> {
@@ -306,7 +306,7 @@ mod tests {
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
             Manifest { caps: 1 << 8, ..M },
-            Manifest { services: 1 << 6, ..M },
+            Manifest { services: 1 << 7, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
             assert!(bad.encode(&mut b).is_err(), "{bad:?}");
