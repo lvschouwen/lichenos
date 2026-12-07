@@ -74,6 +74,13 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   - wt-4 `feat/636-link-deltas`: impl-636 (Sonnet, then an Opus review). v3/link plus vectors only; merges first as the agreed interface.
   - wt-5 `feat/740-load-window`: impl-740 (Opus, Opus review). Owner 12-07: window to 0x4FF01000 (236,496 B), BootInfo migration safe; low-SRAM load-ram probe first; merges before #625 group (b), then the kernel-c6-dev limit is lifted.
 - Badge order (owner 12-07, C6 critical path first): #720 C6 write → #740 probe → #628 check-a irq rows. Main hands the claim over.
+- **State at the 11:10 stop (context full, owner paused the #741 O1 question):**
+  - #740 bench-gate commit 2139415d (cherry-pick of e6a0ffbd) in the temp worktree scratchpad/v3merge: gate green and stamped, but the push lost SSH and origin/v3 is still b15d3a82. Retry `git -C <tmp> push origin HEAD:v3`, then install lichen-bench from it (`tools/agent-bench-install.sh`) and give impl-740 the badge after #720 (arm, verify, load; run --reset-only --prod; release). impl-740 is coding step 2 (design approved).
+  - #628 d152e397 (wt-2): reviews ok (rev-628d, L1 fixed), ready-to-merge after its check-a irq bench, which comes after #740's probe. Main follow-up: HALF_REQUIRED on main (see #628).
+  - #636 58a4afa7 (wt-4): rev-636 delta ok-to-merge. L4 needs a follow-up issue number (records forbid deferring to the epic); send L5 (cap heartbeat_ms at 1000, refuse 0<loss_ms<2000) and L6 (test) to impl-636 or the same issue. Then merge (first, as the interface).
+  - #720: impl-720 is running the single C6 write (--timeout 900, approved); await its report and its claim release.
+  - #625: impl-625's group (a) gate is running; after its commit, review and merge alone. Group (b) waits for #740 and a rebase after #628.
+  - #741: the plan is on #741, sub-issues #742 #743 #744 (wave 1) filed but NOT dispatched. O1 (does #741 replace the 11-28 static map?) is open with the owner; he stopped the question. Don't dispatch W1 until he answers.
 - Queued: #734 after #625 merges; a #700 fix lane (from the bench breakdown); #626 after #625; #630 kernel integration (with #727) after #628. Closures pending the bench report: #718 #719 #722 #720, plus #711 #703 #623 #624 #695 #696.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on origin/v3.
 - A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase.
