@@ -78,6 +78,29 @@ pub const fn core1_entries() -> [(usize, Entry); 7] {
     kernel_entries()
 }
 
+/// PLANNED, not installed (#741 W1-b): the entry for a future executable PSRAM region holding the kernel's cold
+/// code, R+X and cacheable with no W for M. The final base and length are not settled (hybrid map, #741 O1), so both
+/// are parameters; `base` must be aligned to `len`, a power of two of at least 8 bytes (NAPOT).
+pub const fn kcold_entry(base: u32, len: u64) -> Entry {
+    napot(base, len, R | X)
+}
+
+/// The table with the cold entry in front of `kernel_entries()` (the lowest matching entry wins, so it has to sit
+/// below the RWX PSRAM entry it carves out of); the kernel entries move up one index. Nothing programs this yet.
+pub const fn kernel_entries_with_kcold(base: u32, len: u64) -> [(usize, Entry); 8] {
+    let k = kernel_entries();
+    [
+        (0, kcold_entry(base, len)),
+        (1, k[0].1),
+        (2, k[1].1),
+        (3, k[2].1),
+        (4, k[3].1),
+        (5, k[4].1),
+        (6, k[5].1),
+        (7, k[6].1),
+    ]
+}
+
 /// The windows the L2 cache serves (flash and PSRAM, cached aliases); L2MEM itself is behind L1 only.
 pub const L2_WINDOWS: [(u32, u64); 2] = [(FLASH_BASE, FLASH_LEN), (PSRAM_BASE, PSRAM_LEN)];
 /// The resolution the table checks below probe at: the PSRAM MMU page, smaller than any entry the kernel writes.
@@ -435,5 +458,51 @@ mod tests {
         assert!(!programmable_with(&t, &core1_entries()));
         let five: [(usize, Entry); 6] = core::array::from_fn(|i| kernel_entries()[i]);
         assert!(programmable_with(&t, &five));
+    }
+
+    /// #743: provisional region (layout review on #741: physical 0x220000, 128 KiB; the alternative is 256 KiB at 0x240000); the planned entry is R+X without W, the alias rule and
+    /// L2 neutrality hold with it, and the prod table is pinned.
+    const COLD_BASE: u32 = PSRAM_BASE + 0x22_0000;
+    const COLD_LEN: u64 = 128 << 10;
+
+    #[test]
+    fn kcold_is_read_execute_no_write_for_m() {
+        let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN));
+        let at = |a: u32| lookup(&t, a).map(|d| (d.perm, d.cacheable, d.locked));
+        for a in [COLD_BASE, COLD_BASE + 0x1_0000, COLD_BASE + (COLD_LEN as u32) - 4] {
+            assert_eq!(at(a), Some((R | X, true, false)), "{a:#x}");
+        }
+        // just past the region the cached PSRAM stays RWX
+        assert_eq!(at(COLD_BASE + COLD_LEN as u32), Some((RWX, true, false)));
+        assert_eq!(at(0x4FF0_0000), Some((RWX, true, false)), "L2MEM unchanged");
+        assert_eq!(at(0x4400_0000), Some((0, true, false)), "fence unchanged");
+        assert_eq!(kcold_entry(COLD_BASE, COLD_LEN).cfg & (W | LOCK | NONCACHEABLE), 0);
+    }
+
+    #[test]
+    fn kcold_keeps_the_alias_rule_and_needs_no_l2_sync() {
+        let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN));
+        assert!(alias_rule_ok(&t));
+        assert!(!l2_sync_needed(&rom_table(), &t));
+        assert!(!l2_sync_needed(&programmed(&kernel_entries()), &t));
+        assert!(programmable_with(&rom_table(), &kernel_entries_with_kcold(COLD_BASE, COLD_LEN)));
+    }
+
+    /// The prod table must not change until the entry is installed on purpose: this pins every literal word.
+    #[test]
+    fn prod_kernel_entries_are_pinned_without_kcold() {
+        let want: [(usize, u32, u32); 7] = [
+            (0, 0xC000_001D, 0x13FD_FFFF),
+            (1, 0xC000_001D, 0x107F_FFFF),
+            (2, 0xC000_001D, 0x127F_FFFF),
+            (3, 0xC000_0001, 0x117F_FFFF),
+            (4, 0x0000_0001, 0x1300_0000),
+            (5, 0x4000_0001, 0x13F0_0000),
+            (6, 0xC800_0011, 0x227F_FFFF),
+        ];
+        for ((i, e), (wi, cfg, addr)) in kernel_entries().into_iter().zip(want) {
+            assert_eq!((i, e.cfg, e.addr), (wi, cfg, addr), "entry {i}");
+        }
+        assert_eq!(core1_entries(), kernel_entries());
     }
 }
