@@ -80,25 +80,25 @@ pub const fn core1_entries() -> [(usize, Entry); 7] {
 
 /// PLANNED, not installed (#741 W1-b): the entry for a future executable PSRAM region holding the kernel's cold
 /// code, R+X and cacheable with no W for M. The final base and length are not settled (hybrid map, #741 O1), so both
-/// are parameters; `base` must be aligned to `len`, a power of two of at least 8 bytes (NAPOT).
-pub const fn kcold_entry(base: u32, len: u64) -> Entry {
-    napot(base, len, R | X)
+/// are parameters. NAPOT can only encode a power-of-two `len` of at least 8 bytes at a `base` aligned to it; anything
+/// else would silently decode to a different region, so it is refused (None).
+///
+/// Once installed, M has no write path to the region (the uncached alias is read-only too, the cached one is R+X):
+/// the code is loaded before the entry is installed, or by DMA, followed by an L2 writeback/invalidate and `fence.i`.
+pub const fn kcold_entry(base: u32, len: u64) -> Option<Entry> {
+    if len < 8 || !len.is_power_of_two() || !(base as u64).is_multiple_of(len) || base as u64 + len > 1 << 32 {
+        return None;
+    }
+    Some(napot(base, len, R | X))
 }
 
 /// The table with the cold entry in front of `kernel_entries()` (the lowest matching entry wins, so it has to sit
 /// below the RWX PSRAM entry it carves out of); the kernel entries move up one index. Nothing programs this yet.
-pub const fn kernel_entries_with_kcold(base: u32, len: u64) -> [(usize, Entry); 8] {
+/// None when `kcold_entry` refuses the region.
+pub const fn kernel_entries_with_kcold(base: u32, len: u64) -> Option<[(usize, Entry); 8]> {
+    let Some(cold) = kcold_entry(base, len) else { return None };
     let k = kernel_entries();
-    [
-        (0, kcold_entry(base, len)),
-        (1, k[0].1),
-        (2, k[1].1),
-        (3, k[2].1),
-        (4, k[3].1),
-        (5, k[4].1),
-        (6, k[5].1),
-        (7, k[6].1),
-    ]
+    Some([(0, cold), (1, k[0].1), (2, k[1].1), (3, k[2].1), (4, k[3].1), (5, k[4].1), (6, k[5].1), (7, k[6].1)])
 }
 
 /// The windows the L2 cache serves (flash and PSRAM, cached aliases); L2MEM itself is behind L1 only.
@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn kcold_is_read_execute_no_write_for_m() {
-        let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN));
+        let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN).unwrap());
         let at = |a: u32| lookup(&t, a).map(|d| (d.perm, d.cacheable, d.locked));
         for a in [COLD_BASE, COLD_BASE + 0x1_0000, COLD_BASE + (COLD_LEN as u32) - 4] {
             assert_eq!(at(a), Some((R | X, true, false)), "{a:#x}");
@@ -476,16 +476,40 @@ mod tests {
         assert_eq!(at(COLD_BASE + COLD_LEN as u32), Some((RWX, true, false)));
         assert_eq!(at(0x4FF0_0000), Some((RWX, true, false)), "L2MEM unchanged");
         assert_eq!(at(0x4400_0000), Some((0, true, false)), "fence unchanged");
-        assert_eq!(kcold_entry(COLD_BASE, COLD_LEN).cfg & (W | LOCK | NONCACHEABLE), 0);
+        assert_eq!(kcold_entry(COLD_BASE, COLD_LEN).unwrap().cfg & (W | LOCK | NONCACHEABLE), 0);
     }
 
     #[test]
     fn kcold_keeps_the_alias_rule_and_needs_no_l2_sync() {
-        let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN));
+        let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN).unwrap());
         assert!(alias_rule_ok(&t));
         assert!(!l2_sync_needed(&rom_table(), &t));
         assert!(!l2_sync_needed(&programmed(&kernel_entries()), &t));
-        assert!(programmable_with(&rom_table(), &kernel_entries_with_kcold(COLD_BASE, COLD_LEN)));
+        assert!(programmable_with(&rom_table(), &kernel_entries_with_kcold(COLD_BASE, COLD_LEN).unwrap()));
+    }
+
+    #[test]
+    fn kcold_refuses_regions_napot_cannot_encode() {
+        assert!(kcold_entry(COLD_BASE, COLD_LEN).is_some());
+        // 256 KiB at a 128 KiB boundary would decode to 0x48200000..0x48280000
+        assert_eq!(kcold_entry(COLD_BASE, 256 << 10), None);
+        assert!(kcold_entry(PSRAM_BASE + 0x24_0000, 256 << 10).is_some());
+        assert_eq!(kcold_entry(COLD_BASE, 3 << 16), None);
+        assert_eq!(kcold_entry(COLD_BASE, 0), None);
+        assert_eq!(kcold_entry(COLD_BASE, 4), None);
+        assert_eq!(kernel_entries_with_kcold(COLD_BASE, 256 << 10), None);
+        assert_eq!(kcold_entry(0x8000_0000, 1 << 32), None);
+    }
+
+    #[test]
+    fn kcold_decodes_to_exactly_its_region_and_leaves_the_alias_alone() {
+        let d = decode(kcold_entry(COLD_BASE, COLD_LEN).unwrap(), 0).unwrap();
+        assert_eq!((d.lo, d.hi), (COLD_BASE as u64, COLD_BASE as u64 + COLD_LEN));
+        let t = programmed(&kernel_entries_with_kcold(COLD_BASE, COLD_LEN).unwrap());
+        for a in [COLD_BASE, COLD_BASE + COLD_LEN as u32 - 4] {
+            let d = lookup(&t, a + UNCACHED_OFFSET).unwrap();
+            assert_eq!((d.perm, d.cacheable), (R, false), "{a:#x}");
+        }
     }
 
     /// The prod table must not change until the entry is installed on purpose: this pins every literal word.
