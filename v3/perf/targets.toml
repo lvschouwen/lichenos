@@ -319,6 +319,29 @@ target = 50
 stretch = 20
 ratchet = false
 
+["kernel.ipc.svc_rtt"]
+# #625: an app on core 1 calls the echo service on core 0 through the IPC router (SVC_CONNECT, IPC_CALL), nothing
+# else running, so core 1 waits for each reply in the trap: kernel.syscall.xcore plus the router and the descriptor's
+# copy-in and copy-out. check-b ipc.svc. Not measured yet: the target is the xcore target until a bench run sets it.
+key = "p95_us"
+direction = "lower"
+v2 = "todo"
+v2_source = "n/a, v2 has no IPC"
+target = 50
+stretch = 20
+ratchet = false
+
+["kernel.ipc.app_rtt"]
+# #625: the app-to-app ping-pong through the router on core 0 (two apps on core 1, RECV/REPLY against CALL): the
+# caller's round trip, the server's receive and reply forwarded too. check-b ipc.app. Not measured yet.
+key = "p95_us"
+direction = "lower"
+v2 = "todo"
+v2_source = "n/a, v2 has no IPC"
+target = 200
+stretch = 80
+ratchet = false
+
 ["kernel.mailbox_rtt"]
 # Core 0 -> core 1 -> core 0 message round trip over the SPSC mailbox (#612 checkpoint 3), polled, no syscall work:
 # the transport under kernel.syscall.xcore (#619). Measured at the production clock (CPU 360 MHz, PSRAM 120 MHz, load-ram

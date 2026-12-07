@@ -269,6 +269,22 @@ fn notice(hub: &mut Hub, n: Notice, port: &mut impl Port) {
     }
 }
 
+/// A stage's bootstrap (#625): an endpoint of process `server` (its handle holds every endpoint right) and a SEND
+/// handle to it in process `client`, the way a spawner hands a child its first handle. Both handle values, or None.
+#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
+pub fn pair(k: &mut Kernel, server: usize, client: usize) -> Option<(usize, usize)> {
+    use lichen_abi::rights::{Kind, SEND};
+    let e = k.objects.ep_create(server, &mut k.handles);
+    let eo = k.handles.get(server, usize::try_from(e).ok()?)?;
+    let d = k.objects.dup(server, eo, SEND, &mut k.handles);
+    // the dup moves into the client's table: its reference goes with it
+    let (o, slot) = k.handles.lend(server, usize::try_from(d).ok()?)?;
+    k.handles.unreserve(server, slot);
+    let r = k.handles.reserve(client)?;
+    let c = k.handles.fill(client, r, Kind::Endpoint, o.rights, o.object, o.badge);
+    Some((e as usize, usize::try_from(c).ok()?))
+}
+
 /// A connection's bit is signalled (decision 9).
 pub fn signalled(k: &mut Kernel, conn: u32) {
     let mut m = crate::objects::Mach { procs: &mut k.procs, cancels: 0 };
