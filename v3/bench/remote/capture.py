@@ -201,6 +201,11 @@ class Reply:
         return None
 
 
+def ignore_term():
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+
+
 class Sender:
     """Writes the send words one at a time and frames each reply (see the module text).
 
@@ -226,9 +231,12 @@ class Sender:
         if not WORD.fullmatch(word):  # checked at parse time too: nothing else ever reaches the UART
             raise ValueError("not a send word")
         self.note(f"{how} {word}")
-        self.ser.write(word.encode("ascii") + b"\r\n")
+        # the deadline first, then the write: a SIGTERM landing between them must find hold() already set (#733)
         self.sent_at = self.clock()
         self.deadline, self.reply, self.line = self.sent_at + c6_wait(word, self.reply_secs), Reply(word), b""
+        if word.startswith("c6 write"):
+            ignore_term()  # from the first byte on: only wait_out_c6_write / the reply end this wait
+        self.ser.write(word.encode("ascii") + b"\r\n")
 
     def hold(self):
         """While a 'c6 write' waits for its reply: its deadline (the run must not end or reset before it), else None."""
@@ -243,6 +251,9 @@ class Sender:
         for line in self.reply.lines if how != "no_reply" else []:
             self.note(f"got {line}")
         self.note(f"reply {self.cur} {how}")
+        if self.cur.startswith("c6 write"):
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                signal.signal(sig, signal.default_int_handler)
         retried, self.cur = self.tries > 1, None
         if how == "no_reply":
             self.words = []  # stop: nothing after a silent word is ever written
@@ -297,23 +308,41 @@ class LogMirror:
     """Appends whole UART lines to the logger's file; a partial last line is written by close()."""
 
     def __init__(self, f, clock=stamp):
-        self.f, self.clock, self.part = f, clock, b""
+        self.f, self.clock, self.part, self.failed = f, clock, b"", False
+
+    def guarded(self, fn, *args) -> None:
+        """The mirror is a convenience: a full disk (ENOSPC) must never end the run, least of all mid c6 write (#733)."""
+        try:
+            fn(*args)
+        except (OSError, ValueError) as e:  # ValueError: a closed file
+            if not self.failed:
+                self.failed = True
+                say(f"capture: log mirror failed, carrying on without it: {e}")
 
     def marker(self, text: str) -> None:
+        self.guarded(self._marker, text)
+
+    def feed(self, chunk: bytes) -> None:
+        self.guarded(self._feed, chunk)
+
+    def close(self, text: str) -> None:
+        self.guarded(self._close, text)
+
+    def _marker(self, text):
         self.f.write(f"{self.clock()}--- v3 {text}\n")
         self.f.flush()
 
-    def feed(self, chunk: bytes) -> None:
+    def _feed(self, chunk):
         *lines, self.part = (self.part + chunk).split(b"\n")
         for line in lines:
             self.f.write(self.clock() + line.rstrip(b"\r").decode("utf-8", "replace") + "\n")
         if lines:
             self.f.flush()
 
-    def close(self, text: str) -> None:
+    def _close(self, text):
         if self.part:
-            self.feed(b"\n")
-        self.marker(text)
+            self._feed(b"\n")
+        self._marker(text)
         self.f.close()
 
 

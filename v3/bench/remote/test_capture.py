@@ -632,6 +632,103 @@ class MainTests(unittest.TestCase):
         self.assertGreaterEqual(esp.resets[0], 921, "the reset comes only after the write's own deadline")
         self.assertTrue(detached, "the broken channel was detached, not raised")
 
+    def run_c6_write(self, on_write, mirror_f=None):
+        """main() with one c6 write word that gets no reply; on_write(clock, serial) runs when the word is written.
+        Returns (esp, rc_or_exception): the reset times show whether the run waited out the deadline (#733)."""
+        clock = Clock()
+
+        class Serial:
+            def __init__(self):
+                self.chunks = [b"lichen-v3 abc platform esp32p4\n", b"kernel ready\n"]
+                self.in_waiting, self.baudrate, self.timeout, self.written = 0, 0, None, b""
+
+            def read(self, n):
+                clock.t += 0.5
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def write(self, b):
+                self.written += b
+                on_write(clock, self)
+
+            def close(self):
+                pass
+
+        class Esp:
+            CHIP_NAME = "ESP32-P4"
+
+            def __init__(self):
+                self._port, self.resets = Serial(), []
+
+            def hard_reset(self):
+                self.resets.append(clock.t)
+
+        esp = Esp()
+        cmds = types.ModuleType("esptool.cmds")
+        cmds.detect_chip = lambda port, baud, before: esp
+        cmds.load_ram = lambda e, image: None
+        saved = {k: sys.modules.get(k) for k in ("esptool", "esptool.cmds")}
+        sys.modules["esptool"], sys.modules["esptool.cmds"] = types.ModuleType("esptool"), cmds
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
+        old = (sys.argv, sys.stderr, capture.CallerWatch, capture.open_mirror, capture.time.monotonic,
+               capture.time.sleep)
+        try:
+            sys.argv = ["capture.py", "load-ram", P, "20", "20", "460800", "115200", "1", "0", capture.IMAGE,
+                        "send", "2", "c6 write c6img"]
+            sys.stderr = io.StringIO()
+            capture.CallerWatch = StillThere
+            capture.open_mirror = lambda: capture.LogMirror(mirror_f) if mirror_f else None
+            capture.time.monotonic = clock
+            capture.time.sleep = lambda s: setattr(clock, "t", clock.t + s)
+            try:
+                result = capture.main()
+            except BaseException as e:  # noqa: BLE001
+                result = e
+        finally:
+            (sys.argv, sys.stderr, capture.CallerWatch, capture.open_mirror, capture.time.monotonic,
+             capture.time.sleep) = old
+            for s, h in handlers.items():
+                signal.signal(s, h)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        return esp, result
+
+    def test_a_full_disk_under_the_log_mirror_never_resets_mid_c6_write(self):
+        """#733 window 1: the mirror's file raises ENOSPC once the write is out; the run still waits it out."""
+        class FullDisk(io.StringIO):
+            full = False
+
+            def write(self, s):
+                if self.full:
+                    raise OSError(28, "No space left on device")
+                return super().write(s)
+
+            def flush(self):
+                if self.full:
+                    raise OSError(28, "No space left on device")
+
+        f = FullDisk()
+        f.close = lambda: None
+
+        def on_write(clock, ser):
+            f.full = True
+
+        esp, result = self.run_c6_write(on_write, f)
+        self.assertNotIsInstance(result, BaseException, result)
+        self.assertEqual(len(esp.resets), 1)
+        self.assertGreaterEqual(esp.resets[0], 921, "the reset comes only after the write's own deadline")
+
+    def test_sigterm_between_the_write_and_the_deadline_never_resets_early(self):
+        """#733 window 2: SIGTERM lands right after the bytes are written, before the old code set its deadline."""
+        def on_write(clock, ser):
+            signal.raise_signal(signal.SIGTERM)
+
+        esp, result = self.run_c6_write(on_write)
+        self.assertEqual(len(esp.resets), 1)
+        self.assertGreaterEqual(esp.resets[0], 921, "the reset comes only after the write's own deadline")
+
     def test_a_hang_is_3_and_bad_arguments_are_2(self):
         rc, *_ = self.run_main(["reset", P, "1", "1", "460800", "115200", "0", "0"],
                                chunks=[b"lichen-v3 abc platform p\n"])
