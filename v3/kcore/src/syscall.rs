@@ -137,6 +137,23 @@ mod tests {
         assert_eq!(ok(sys::WRITE, 0), Ok(None), "no handle argument");
     }
 
+    /// Every unwired row answers the ABI's ENOSYS, whatever its arguments, even with valid handles of the kinds it
+    /// takes: a stub never reaches a handler and never reads as a value.
+    #[test]
+    fn every_unwired_call_is_enosys() {
+        let mut h = table();
+        let any = [h.create(0, Kind::Notify, rights::ALL, 1), h.create(0, Kind::Endpoint, rights::ALL, 2)];
+        let mut stubs = 0;
+        for c in TABLE.iter().filter(|c| !wired(c.nr)) {
+            for a in [[0; 6], [any[0] as usize; 6], [any[1] as usize; 6], [usize::MAX; 6]] {
+                assert_eq!(gate(c.nr, a, &h, 0).err(), Some(err::ENOSYS), "{}", c.name);
+            }
+            stubs += 1;
+        }
+        assert_eq!(err::ENOSYS, -38);
+        assert_eq!(stubs, sys::COUNT - 11, "BASE (8) and INFO (3) are wired; the other rows are stubs");
+    }
+
     /// The checks of the groups not wired yet, through the same gate with every feature on.
     #[test]
     fn rights_kinds_and_optional_handles() {
