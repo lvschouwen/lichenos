@@ -95,6 +95,8 @@ pub fn start(int_pin: Option<u32>) -> Result<(), StartError> {
     }
     s.xfer = Xfer::new();
     s.kbd = Kbd::new(int_pin.is_some());
+    // Events from before a stop (a stale Esc press) are not the new run's.
+    s.q.clear();
     s.int_masked = false;
     s.i2c_wakes = 0;
     s.int_kicks = 0;
@@ -214,8 +216,7 @@ pub fn pop() -> Option<Raw> {
     st().q.pop()
 }
 
-/// True once after the queue dropped events: the consumer releases every key it believes held (#633's).
-#[allow(dead_code)]
+/// True once after the queue dropped events: the consumer releases every key it believes held.
 pub fn take_overflow() -> bool {
     st().q.take_overflow()
 }
