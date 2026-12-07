@@ -97,13 +97,17 @@ impl<O: Os> Notify<O> {
 
 /// A timer that signals `bits` of a notification at its deadline.
 #[derive(Debug)]
-pub struct Timer<O: Os = Sys>(Handle<O>);
+pub struct Timer<O: Os = Sys>(Handle<O>, u32);
 
 impl<O: Os> Timer<O> {
     /// Needs SIGNAL on `notify` (the table says why: the timer signals for its creator).
     pub fn new(notify: &Notify<O>, bits: u32) -> Result<Self> {
         let os = notify.0.os;
-        create(os, sys::TIMER_CREATE, [notify.0.h as usize, bits as usize, 0, 0], Kind::Timer).map(Timer)
+        create(os, sys::TIMER_CREATE, [notify.0.h as usize, bits as usize, 0, 0], Kind::Timer).map(|h| Timer(h, bits))
+    }
+    /// The notification bits it signals.
+    pub fn bits(&self) -> u32 {
+        self.1
     }
     /// Arms the timer for `deadline_us`, absolute TIME_MONO microseconds (a deadline already past fires at once), then
     /// every `period_us` (0: once; missed periods coalesce into one signal). The timer keeps its notification alive.

@@ -19,7 +19,8 @@ const UNMEASURED_HZ: u32 = 40_000_000;
 static HZ: AtomicU32 = AtomicU32::new(UNMEASURED_HZ);
 /// The clock generation `HZ` belongs to: 1 after the boot measurement, one more per clock change (0 before any).
 static GEN: AtomicU32 = AtomicU32::new(0);
-/// The current epoch; written by core 0 only, before core 1 starts (`switch` enforces it), read by core 0 only.
+/// The current epoch; written by core 0 only, before core 1 starts (`switch` enforces it); read by both harts (`now_us`),
+/// core 1 only after it started, so it only ever sees the final value.
 static EPOCH: Global<Epoch> = Global::new(Epoch { hz: UNMEASURED_HZ as u64, gen: 0, mtime0: 0, us0: 0 });
 
 /// The current mtime rate in Hz.
@@ -40,19 +41,11 @@ pub fn hz_in(g: u32) -> u64 {
     Rate { hz: hz(), gen: gen() }.at(g)
 }
 
-/// The kernel's monotonic time in microseconds since the boot measurement (core 0).
+/// The kernel's monotonic time in microseconds since the boot measurement, on either hart (#625: TIME_MONO, timers and
+/// timeouts run on core 1).
 pub fn now_us() -> u64 {
-    // SAFETY: core 0 only (module doc); the copy ends the borrow at once.
-    let e = unsafe { *EPOCH.get() };
-    e.us_at(hw::clint::mtime())
-}
-
-/// `now_us` on either hart (#625: TIME_MONO, timers and IPC timeouts run on core 1). The epoch is written by core 0
-/// only before core 1 starts (`switch` halts otherwise), and core 1's start orders after those writes, so on core 1 it
-/// is read-only data.
-pub fn mono_us() -> u64 {
-    // SAFETY: as above: no write to EPOCH can happen once core 1 runs, and before that only core 0 runs; the copy
-    // ends the borrow at once.
+    // SAFETY: EPOCH is written by core 0 only before core 1 starts (`switch` halts otherwise), and core 1's start orders
+    // after those writes, so no write can race this read on either hart; the copy ends the borrow at once.
     let e = unsafe { *EPOCH.get() };
     e.us_at(hw::clint::mtime())
 }

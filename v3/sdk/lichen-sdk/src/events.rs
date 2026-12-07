@@ -36,11 +36,13 @@ impl BitSet {
 pub struct Hub<O: Os = Sys> {
     notify: Notify<O>,
     bits: BitSet,
+    /// Bits of other sources that `drop_timer` drained from the notification: the next `wait` returns them.
+    carry: core::cell::Cell<u32>,
 }
 
 impl<O: Os> Hub<O> {
     pub fn new(os: O) -> Result<Self> {
-        Ok(Hub { notify: Notify::new(os)?, bits: BitSet::new() })
+        Ok(Hub { notify: Notify::new(os)?, bits: BitSet::new(), carry: core::cell::Cell::new(0) })
     }
     pub fn notify(&self) -> &Notify<O> {
         &self.notify
@@ -52,7 +54,7 @@ impl<O: Os> Hub<O> {
     pub fn free_bit(&mut self, bit: u32) {
         self.bits.free(bit);
     }
-    /// A timer that signals its own bit; returns it with the bit. Give both back with `drop_timer`, or the bit stays
+    /// A timer that signals its own bit; returns it with the bit. Give it back with `drop_timer`, or the bit stays
     /// taken (24 per hub).
     pub fn timer(&mut self) -> Result<(Timer<O>, u32)> {
         let bit = self.alloc_bit()?;
@@ -64,13 +66,28 @@ impl<O: Os> Hub<O> {
             }
         }
     }
-    /// Closes a timer from `timer` and frees its bit (rev-627-abi L1).
-    pub fn drop_timer(&mut self, t: Timer<O>, bit: u32) {
-        drop(t);
+    /// Closes a timer from `timer` and frees its bit (rev-627-abi L1). The bit comes from the timer itself, and only a
+    /// single bit this hub handed out is freed. A signal of the timer still pending in the notification is dropped
+    /// (rev-625 L2): the notification is drained, the other sources' bits are kept for the next `wait`, so the bit's
+    /// next owner never sees the old timer's signal.
+    pub fn drop_timer(&mut self, t: Timer<O>) {
+        let bits = t.bits();
+        drop(t); // closed: the kernel's timer is gone, it signals no more
+        let bit = bits.trailing_zeros();
+        if bits.count_ones() != 1 || !self.bits.is_taken(bit) {
+            return;
+        }
+        let drained = self.notify.poll().unwrap_or(0);
+        self.carry.set(self.carry.get() | drained & !bits);
         self.free_bit(bit);
     }
     /// Blocks until some bit is signalled (or the timeout runs out: 0); takes and returns the bits.
     pub fn wait(&self, timeout_us: u32) -> Result<u32> {
+        let carried = self.carry.take();
+        if carried != 0 {
+            // something is already here: no blocking, only what else came meanwhile
+            return Ok(carried | self.notify.poll().unwrap_or(0));
+        }
         self.notify.wait(timeout_us)
     }
     pub fn wait_forever(&self) -> Result<u32> {
@@ -105,10 +122,31 @@ mod tests {
         let os = MockOs::new();
         let mut hub = Hub::new(&os).unwrap();
         for _ in 0..100 {
-            let (t, bit) = hub.timer().unwrap();
-            hub.drop_timer(t, bit);
+            let (t, _) = hub.timer().unwrap();
+            hub.drop_timer(t);
         }
         assert!(hub.timer().is_ok(), "100 timers made and dropped never ran the hub out");
+    }
+
+    /// rev-625 L2: a timer dropped with its signal pending does not make the bit's next owner look fired, and another
+    /// source's pending bit survives the drain.
+    #[test]
+    fn a_reused_bit_does_not_look_fired() {
+        let os = MockOs::new();
+        let mut hub = Hub::new(&os).unwrap();
+        let (t0, b0) = hub.timer().unwrap();
+        let (t1, b1) = hub.timer().unwrap();
+        t0.set(10, 0).unwrap();
+        t1.set(10, 0).unwrap();
+        os.advance(10); // both fired, nobody waited yet
+        hub.drop_timer(t0);
+        let (t2, b2) = hub.timer().unwrap();
+        assert_eq!(b2, b0, "the freed bit is handed out again");
+        let bits = hub.wait(0).unwrap();
+        assert!(!fired(bits, b2), "the old timer's signal is gone");
+        assert!(fired(bits, b1), "the other timer's signal was kept");
+        assert_eq!(hub.wait(0), Ok(0));
+        drop(t2);
     }
 
     #[test]

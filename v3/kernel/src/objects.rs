@@ -36,7 +36,7 @@ impl Machine for Mach<'_> {
 /// TIME_MONO microseconds on this hart.
 pub fn now_us() -> u64 {
     #[cfg(feature = "esp32p4")]
-    return crate::timebase::mono_us();
+    return crate::timebase::now_us();
     #[cfg(not(feature = "esp32p4"))]
     crate::platform::now_us()
 }
