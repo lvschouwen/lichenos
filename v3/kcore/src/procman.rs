@@ -3,9 +3,8 @@
 //! place of its bare `Book` (#634 increment 2), so there is still one book and one start path.
 //!
 //! - **Start** (`begin`): an SD app never takes a system place (`SYSTEM_PLACES`: images are linked for fixed places,
-//!   so a count would let an SD app lock a system image out of its own, rev-634 M2; with the places kept by name, the
-//!   `RESERVED_SYSTEM_PLACES` count of `grant::admit` would only cost SD places, rev-634b L1, so it is not applied
-//!   here). Its name is `[a-z0-9._-]` and never a built-in app's, and no name runs twice; then the book's own checks
+//!   so a count would let an SD app lock a system image out of its own, rev-634 M2; the earlier count of reserved
+//!   places is gone, rev-634b L1 L3: with the places kept by number it only cost SD places). Its name is `[a-z0-9._-]` and never a built-in app's, and no name runs twice; then the book's own checks
 //!   (`Book::begin_start`, the one call site). A refused start leaves nothing behind.
 //! - **Check stages** link their test images (workers, rogue, attacker) at places 4-9, which are SD places: a check
 //!   build must keep SD loading off while they are placed (rev-634b L2; the wiring that enforces it is #634
@@ -39,6 +38,15 @@ const _: () = {
 /// May an SD app run at place `i`: inside the process table, outside `SYSTEM_PLACES`.
 pub const fn sd_place(i: usize) -> bool {
     i < PROC_SLOTS && SYSTEM_PLACES & (1 << i) == 0
+}
+
+/// May a process loaded from `origin` be installed at place `i` (the kernel's last check, `loader::install`): a
+/// system app anywhere in the table, an SD app only at an SD place.
+pub const fn may_install(origin: Origin, i: usize) -> bool {
+    match origin {
+        Origin::System => i < PROC_SLOTS,
+        Origin::Sd => sd_place(i),
+    }
 }
 
 /// An SD app's name: 1..=`NAME_MAX` of `[a-z0-9._-]`, so the shadow check's exact match cannot be dodged by case,

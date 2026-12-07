@@ -160,10 +160,6 @@ impl Limits {
 /// The most an app loaded from SD may hold, whatever its manifest asks for. Conservative defaults, owner-adjustable.
 pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20, shm_max: 256 << 10, handles: 16, cpu_permille: 500 };
 
-/// Process places the kernel keeps for system apps: an SD tree can never fill the table, however many it spawns
-/// (wave 2 enforces it, together with a per-tree budget; `Limits` are per process only).
-pub const RESERVED_SYSTEM_PLACES: usize = 2;
-
 /// The quotas an app gets: what it asks for, cut to its origin's ceiling (System has none beyond the manifest's
 /// own validation). For heap_max and shm_max, 0 means none. Quotas MUST come only from here and `spawn_limits`,
 /// never from the raw manifest fields.

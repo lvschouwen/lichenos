@@ -100,11 +100,8 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
     if i >= crate::sched::MAX_PROCS || k.procs[i].state.alive() || k.calls.busy(i) || k.ipc.busy(i) {
         return Err(p);
     }
-    // An SD app never takes the places kept for system apps (`grant::admit`); this place is one of the free ones.
-    let free = (0..crate::sched::MAX_PROCS)
-        .filter(|&j| !k.procs[j].state.alive() && !k.calls.busy(j) && !k.ipc.busy(j))
-        .count();
-    if lichen_kcore::grant::admit(p.grant.origin, free).is_err() {
+    // An SD app never takes a system place (#634: places 0-3 are the core apps', `procman::SYSTEM_PLACES`).
+    if !lichen_kcore::procman::may_install(p.grant.origin, i) {
         return Err(p);
     }
     crate::sched::drop_view(k, i);
