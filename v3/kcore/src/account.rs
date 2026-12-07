@@ -128,6 +128,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_span_is_the_distance_from_resume_to_entry() {
+        let mut m = Meter::new();
+        m.resume(1000);
+        assert_eq!(m.charge(41_000), 40_000);
+        m.resume(50_000);
+        assert_eq!(m.charge(50_100), 40_100);
+    }
+
+    #[test]
+    fn a_span_across_the_32_bit_wrap_is_still_right() {
+        let mut m = Meter::new();
+        m.resume(u32::MAX - 9);
+        assert_eq!(m.charge(30), 40);
+    }
+
+    #[test]
+    fn charging_twice_without_a_resume_counts_once() {
+        let mut m = Meter::new();
+        m.resume(0);
+        m.charge(500);
+        assert_eq!(m.charge(500), 500);
+    }
+
+    /// The scheduler's bookkeeping: each process meter is charged from its resume to the trap entry, the kernel's
+    /// from the entry to the next resume. Over a run they add up to the clock.
+    #[test]
+    fn processes_and_kernel_add_up_to_the_clock() {
+        let (mut a, mut b, mut kernel) = (Meter::new(), Meter::new(), Meter::new());
+        let mut now = 5_000u32;
+        let start = now;
+        a.resume(now);
+        let mut cur = 0;
+        for (run, trap) in [(40_000u32, 1_900u32), (39_000, 2_100), (41_000, 1_950), (40_500, 2_000)] {
+            now = now.wrapping_add(run);
+            let m = if cur == 0 { &mut a } else { &mut b };
+            m.charge(now);
+            kernel.resume(now);
+            now = now.wrapping_add(trap);
+            kernel.charge(now);
+            cur ^= 1;
+            let next = if cur == 0 { &mut a } else { &mut b };
+            next.resume(now);
+        }
+        assert_eq!(a.cycles() + b.cycles() + kernel.cycles(), now.wrapping_sub(start) as u64);
+        assert_eq!(a.cycles(), 40_000 + 41_000);
+        assert_eq!(kernel.cycles(), 1_900 + 2_100 + 1_950 + 2_000);
+    }
+
+    /// A process looping on a slow syscall (the trap's service time dwarfs its own run) is charged for the service, so
+    /// its cycle budget ends it.
+    #[test]
+    fn service_time_of_a_syscall_loop_is_charged_to_the_caller() {
+        let mut m = Meter::new();
+        let mut now = 0u32;
+        m.resume(now);
+        let mut ended_at = None;
+        for round in 0..100u32 {
+            now += 50; // the process: a few instructions
+            m.charge(now); // trap entry
+            now += 900_000; // the kernel's service (a busy-wait UART write)
+            let total = m.keep_running(now);
+            if over_cycles(total, Some(2_000_000)) {
+                ended_at = Some(round);
+                break;
+            }
+        }
+        assert_eq!(ended_at, Some(2), "three slow calls pass a 2M budget");
+        assert_eq!(m.cycles(), 3 * 900_050);
+    }
+
+    /// A blocking call's service time is the caller's, the switch after it the kernel's: still adds up to the clock.
+    #[test]
+    fn a_blocking_calls_service_is_the_callers() {
+        let (mut caller, mut kernel) = (Meter::new(), Meter::new());
+        caller.resume(1_000);
+        let entry = 1_500u32;
+        caller.charge(entry);
+        kernel.resume(entry);
+        let total = bill_service(&mut caller, &mut kernel, 2_300);
+        assert_eq!(total, 500 + 800, "run plus service");
+        assert_eq!(kernel.charge(2_900), 600, "only the switch after the service");
+        assert_eq!(caller.cycles() + kernel.cycles(), 2_900 - 1_000);
+    }
+
+    #[test]
+    fn the_total_outgrows_32_bits() {
+        let mut m = Meter::new();
+        for _ in 0..3 {
+            m.resume(0);
+            m.charge(u32::MAX);
+        }
+        assert_eq!(m.cycles(), 3 * u32::MAX as u64);
+    }
+
+    #[test]
+    fn budget_is_exceeded_only_past_it() {
+        assert!(!over_cycles(400_000, Some(400_000)));
+        assert!(over_cycles(400_001, Some(400_000)));
+        assert!(!over_cycles(u64::MAX, None));
+    }
+
+    #[test]
+    fn reclaim_covers_the_whole_data_region_and_the_image() {
+        let s = Slot { text: 0x4FF6_0000, data: 0x4FF7_0000, len: 0x8000 };
+        assert_eq!(reclaim_ranges(&s, 900), [(0x4FF6_0000, 900), (0x4FF7_0000, 0x8000)]);
+    }
+
+    #[test]
+    fn reclaim_never_leaves_the_slot_whatever_the_image_length() {
+        let s = Slot { text: 0x4FF6_0000, data: 0x4FF7_0000, len: 0x8000 };
+        for len in [0, 1, 0x8000, 0x8001, usize::MAX] {
+            let [t, d] = reclaim_ranges(&s, len);
+            assert_eq!(t.0, s.text);
+            assert!(t.1 <= s.len, "text range {len:#x}");
+            assert_eq!(d, (s.data, s.len));
+        }
+    }
+
+    #[test]
     fn a_share_is_a_slice_of_each_window_and_only_contended_time_counts() {
         let mut s = Share::new(250);
         s.roll(100);
