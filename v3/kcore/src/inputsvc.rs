@@ -35,6 +35,8 @@ pub struct Mapped {
     pub code: u16,
     /// The Unicode scalar the key types, 0 for none.
     pub text: u32,
+    /// What it types under Shift, 0 for the same as `text`.
+    pub shifted: u32,
     /// The `mods` bit this key holds while down, 0 for a plain key.
     pub modifier: u16,
 }
@@ -48,7 +50,7 @@ pub trait Keymap {
 pub struct PassThrough;
 impl Keymap for PassThrough {
     fn map(&self, code: u8) -> Mapped {
-        Mapped { code: 0xF000 + code as u16, text: 0, modifier: 0 }
+        Mapped { code: 0xF000 + code as u16, text: 0, shifted: 0, modifier: 0 }
     }
 }
 
@@ -291,7 +293,8 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             (false, false) => return,
             (false, true) => KeyAction::Up,
         };
-        let text = if k.pressed && !was_down { m.text } else { 0 };
+        let typed = if mods & mods::SHIFT != 0 && m.shifted != 0 { m.shifted } else { m.text };
+        let text = if k.pressed && !was_down { typed } else { 0 };
         let queued = c.push(Event::Key(Key { code: m.code, mods, action, text, time_us: k.t_ms as u64 * 1000 }));
         // A press the queue lost was never seen (its release is dropped too); a release it lost stays owed, and the
         // resync at the next drain pays it.
@@ -348,10 +351,10 @@ mod tests {
     impl Keymap for Map {
         fn map(&self, code: u8) -> Mapped {
             match code {
-                1 => Mapped { code: HID_ESC, text: 0, modifier: 0 },
-                2 => Mapped { code: 0xE1, text: 0, modifier: mods::SHIFT },
-                3 => Mapped { code: 0x04, text: 'a' as u32, modifier: 0 },
-                n => Mapped { code: 0xF000 + n as u16, text: 0, modifier: 0 },
+                1 => Mapped { code: HID_ESC, text: 0, shifted: 0, modifier: 0 },
+                2 => Mapped { code: 0xE1, text: 0, shifted: 0, modifier: mods::SHIFT },
+                3 => Mapped { code: 0x04, text: 'a' as u32, shifted: 'A' as u32, modifier: 0 },
+                n => Mapped { code: 0xF000 + n as u16, text: 0, shifted: 0, modifier: 0 },
             }
         }
     }
@@ -445,7 +448,7 @@ mod tests {
         s.feed(k(3, true, 1010), 1010, Some(A));
         let v = pull(&mut s, A, Some(A));
         let Event::Key(last) = v[1] else { panic!("{v:?}") };
-        assert_eq!((last.mods, last.text), (mods::SHIFT, 'a' as u32));
+        assert_eq!((last.mods, last.text), (mods::SHIFT, 'A' as u32));
         assert_eq!(last.time_us, 1_010_000);
     }
 
@@ -543,6 +546,23 @@ mod tests {
         let e = KeyEvent { code: 3, pressed: true, origin: Origin::Injected, t_ms: 1000 };
         s.feed(Raw::Key(e), 1000, Some(A));
         assert_eq!(keys(&pull(&mut s, A, Some(A))), [(0x04, KeyAction::Down)]);
+    }
+
+    #[test]
+    fn with_the_badge_layout_hold_esc_reclaims_and_shift_types_capitals() {
+        let mut s: InputSvc<crate::keymap::Badge, 2> = InputSvc::new(crate::keymap::Badge);
+        s.connect(A).unwrap();
+        s.request(A, Request::Focus, 0, Some(A)).unwrap();
+        s.feed(k(0x01, true, 5000), 5000, Some(A));
+        assert!(s.poll(7000, Some(A)).reclaim);
+        s.feed(k(0x01, false, 7100), 7100, Some(A));
+        s.feed(k(0x29, true, 8000), 8000, Some(A)); // left shift
+        s.feed(k(0x16, true, 8010), 8010, Some(A)); // q
+        let mut last = None;
+        while let Ok(Reply::Next(Some(Event::Key(k)))) = s.request(A, Request::NextEvent, 0, Some(A)) {
+            last = Some(k);
+        }
+        assert_eq!(last.map(|k| (k.text, k.mods)), Some(('Q' as u32, mods::SHIFT)));
     }
 
     mod props {
