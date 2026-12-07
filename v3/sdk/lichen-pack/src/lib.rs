@@ -4,12 +4,13 @@
 //! image (the linker script keeps `.lichen.manifest` non-alloc) and this tool is the check that an app's manifest is one
 //! the kernel's decoder accepts, names the ABI the image header names, and that the image's header length is right.
 use lichen_abi::manifest::{effective_caps, effective_limits, Manifest, Origin};
-use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
+use lichen_abi::{image_header_len, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
 
 pub const SECTION: &str = ".lichen.manifest";
-/// The image header: magic, abi, entry, heap_start, image_end (u32 each). `_start` is the first thing in `.text`,
-/// which follows the header, so the text region starts `HEADER_LEN` below the entry.
-pub const HEADER_LEN: u32 = 20;
+/// The image header: magic, abi, entry, heap_start, image_end, and from `PLACE_LEN_ABI` on the place len (u32 each,
+/// #749). `_start` is the first thing in `.text`, which follows the header, so the text region starts the header's
+/// length below the entry.
+pub const HEADER_LEN: u32 = image_header_len(ABI_VERSION, PLACE_LEN_ABI) as u32;
 
 fn u16le(b: &[u8], at: usize) -> Option<usize> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
@@ -68,7 +69,14 @@ pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
     m.check_abi(abi).map_err(|_| {
         format!("manifest abi {} does not match the image header's {abi} (kernel ABI {ABI_VERSION})", m.abi)
     })?;
-    let origin = entry.checked_sub(HEADER_LEN).ok_or("the entry lies inside the header")?;
+    let header = image_header_len(abi, PLACE_LEN_ABI) as u32;
+    let origin = entry.checked_sub(header).ok_or("the entry lies inside the header")?;
+    if header > 20 {
+        let place = word(5)?;
+        if !place.is_power_of_two() || (place as usize) < bin.len() {
+            return Err(format!("the header's place len {place:#x} is not a power of two the image fits in"));
+        }
+    }
     if origin.checked_add(bin.len() as u32) != Some(end) {
         return Err(format!(
             "the header's image end {end:#x} is not the text start {origin:#x} plus the image length {}",
@@ -155,7 +163,7 @@ mod tests {
 
     fn bin(abi: u32, origin: u32, len: usize) -> Vec<u8> {
         let mut b = vec![0u8; len];
-        for (i, w) in [IMAGE_MAGIC, abi, origin + HEADER_LEN, 0, origin + len as u32].iter().enumerate() {
+        for (i, w) in [IMAGE_MAGIC, abi, origin + HEADER_LEN, 0, origin + len as u32, 0x1_0000].iter().enumerate() {
             b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
         b
@@ -199,5 +207,11 @@ mod tests {
         let mut magic = bin(ABI_VERSION, 0x8040_0000, 100);
         magic[0] ^= 1;
         assert!(pack(&good, &magic).unwrap_err().contains("magic"));
+        // #749: the place len word
+        for place in [0u32, 0x1_8000, 64] {
+            let mut b = bin(ABI_VERSION, 0x8040_0000, 100);
+            b[20..24].copy_from_slice(&place.to_le_bytes());
+            assert!(pack(&good, &b).unwrap_err().contains("place len"), "{place:#x}");
+        }
     }
 }

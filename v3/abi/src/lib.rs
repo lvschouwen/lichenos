@@ -34,6 +34,20 @@ pub type Errno = isize;
 /// "LAPP", little endian: the first word of every app image.
 pub const IMAGE_MAGIC: u32 = 0x5050_414C;
 
+/// The first ABI version whose image header carries the place-len word (#749): magic, abi, entry, heap start, image
+/// end, place len (u32 little endian each). An older image has the first five only and is a single place (its slot's
+/// length). Until the version bump of #749 this is the current version, so every image the tree builds carries it.
+pub const PLACE_LEN_ABI: u32 = ABI_VERSION;
+/// The image header length of an image whose header says ABI version `abi`, for a kernel where the place-len word
+/// starts at version `place_len_abi` (`PLACE_LEN_ABI`; a parameter so the older layout stays testable).
+pub const fn image_header_len(abi: u32, place_len_abi: u32) -> usize {
+    if abi >= place_len_abi {
+        24
+    } else {
+        20
+    }
+}
+
 pub mod sys {
     pub const EXIT: usize = 0;
     pub const WRITE: usize = 1;

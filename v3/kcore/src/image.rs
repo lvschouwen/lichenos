@@ -1,17 +1,20 @@
 //! App image validation. An image is linked for one slot (fixed addresses, see apps/app.ld.in) and starts with a
-//! header: magic, ABI version, entry, heap start, image end. Everything in the header is checked against the slot
+//! header: magic, ABI version, entry, heap start, image end, and from `PLACE_LEN_ABI` on the place len (#749: the
+//! length of its text and data regions, one place or a group of them). Everything in the header is checked against the slot
 //! before a single byte is copied; a bad image is refused and nothing runs. A PSRAM image (#659) is linked at a fixed
 //! place in the arenas: `psram_place` turns its link addresses into the two blocks `Palloc::alloc_at` must give.
 use crate::palloc::{u_region_ok, Kind, CACHED_BASE, DATA_LINK, EXEC_LINK, GUARD, KERNEL_PSRAM, PAGE};
 use crate::pmp::{Region, R, W, X};
 use core::ops::RangeInclusive;
 use lichen_abi::version::ABI_VERSION_MIN;
-use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
+use lichen_abi::{image_header_len, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
 
 /// Room kept free for the app's stack at the top of its data region; sbrk may not grow into it.
 pub const STACK_RESERVE: usize = 4096;
-/// Header size in bytes: five little-endian words.
-pub const HEADER_LEN: usize = 20;
+/// Header size in bytes of an image of this kernel's ABI: six little-endian words (#749).
+pub const HEADER_LEN: usize = image_header_len(ABI_VERSION, PLACE_LEN_ABI);
+/// The header of an image older than `PLACE_LEN_ABI`: five words, no place len.
+pub const HEADER_LEN_V1: usize = 20;
 
 /// The two fixed regions an app is linked for: text (R+X) and data (R+W), `len` bytes each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +33,8 @@ pub enum LoadError {
     Entry,
     Heap,
     ImageEnd,
+    /// The header's place len is not the slot's length (#749): the image was linked for another group size.
+    PlaceLen,
     /// The slot's last process ended with a forwarded call in flight: core 0 may still read its bounce buffer (#619).
     Busy,
 }
@@ -46,12 +51,37 @@ pub fn validate(blob: &[u8], s: &Slot) -> Result<(usize, usize), LoadError> {
 
 /// The image header's ABI version word (what PROC_INFO reports); None for a blob shorter than the header.
 pub fn header_abi(blob: &[u8]) -> Option<u32> {
-    (blob.len() >= HEADER_LEN).then(|| word(blob, 1) as u32)
+    (blob.len() >= HEADER_LEN_V1).then(|| word(blob, 1) as u32)
+}
+
+/// The place len an image asks for, read before anything is checked (the kernel picks the group with it, then
+/// `validate` checks the whole header against that group's slot): its header word, or `single` for an image older than
+/// `PLACE_LEN_ABI`. None for a blob shorter than its header.
+pub fn header_place_len(blob: &[u8], single: usize) -> Option<usize> {
+    let abi = header_abi(blob)?;
+    match image_header_len(abi, PLACE_LEN_ABI) {
+        HEADER_LEN_V1 => Some(single),
+        n => (blob.len() >= n).then(|| word(blob, 5)),
+    }
 }
 
 /// `validate` for a kernel that runs ABI versions `abi`.
 pub fn validate_range(blob: &[u8], s: &Slot, abi: RangeInclusive<u32>) -> Result<(usize, usize), LoadError> {
-    if blob.len() < HEADER_LEN {
+    validate_with(blob, s, abi, PLACE_LEN_ABI)
+}
+
+/// `validate_range` where the place-len word starts at ABI version `place_len_abi` (`PLACE_LEN_ABI`).
+pub fn validate_with(
+    blob: &[u8],
+    s: &Slot,
+    abi: RangeInclusive<u32>,
+    place_len_abi: u32,
+) -> Result<(usize, usize), LoadError> {
+    if blob.len() < HEADER_LEN_V1 {
+        return Err(LoadError::TooSmall);
+    }
+    let header = image_header_len(word(blob, 1) as u32, place_len_abi);
+    if blob.len() < header {
         return Err(LoadError::TooSmall);
     }
     if blob.len() > s.len {
@@ -65,7 +95,7 @@ pub fn validate_range(blob: &[u8], s: &Slot, abi: RangeInclusive<u32>) -> Result
     }
     let (entry, heap, end) = (word(blob, 2), word(blob, 3), word(blob, 4));
     let text_end = s.text.saturating_add(blob.len());
-    if entry < s.text.saturating_add(HEADER_LEN) || entry >= text_end || entry % 2 != 0 {
+    if entry < s.text.saturating_add(header) || entry >= text_end || entry % 2 != 0 {
         return Err(LoadError::Entry);
     }
     let heap_max = s.data.saturating_add(s.len.saturating_sub(STACK_RESERVE));
@@ -74,6 +104,9 @@ pub fn validate_range(blob: &[u8], s: &Slot, abi: RangeInclusive<u32>) -> Result
     }
     if end != text_end {
         return Err(LoadError::ImageEnd);
+    }
+    if header > HEADER_LEN_V1 && word(blob, 5) != s.len {
+        return Err(LoadError::PlaceLen);
     }
     Ok((entry, heap))
 }
@@ -170,18 +203,18 @@ mod tests {
 
     const S: Slot = Slot { text: 0x8040_0000, data: 0x8080_0000, len: 0x1_0000 };
 
-    fn image(words: [u32; 5], total: usize) -> Vec<u8> {
+    fn image<const W: usize>(words: [u32; W], total: usize) -> Vec<u8> {
         let mut v: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         v.resize(total, 0);
         v
     }
-    fn good() -> [u32; 5] {
-        [IMAGE_MAGIC, ABI_VERSION, S.text as u32 + 20, S.data as u32, S.text as u32 + 64]
+    fn good() -> [u32; 6] {
+        [IMAGE_MAGIC, ABI_VERSION, S.text as u32 + 24, S.data as u32, S.text as u32 + 64, S.len as u32]
     }
 
     #[test]
     fn accepts_a_good_image() {
-        assert_eq!(validate(&image(good(), 64), &S), Ok((S.text + 20, S.data)));
+        assert_eq!(validate(&image(good(), 64), &S), Ok((S.text + 24, S.data)));
     }
     #[test]
     fn rejects_each_header_fault() {
@@ -195,8 +228,11 @@ mod tests {
         w[2] = S.text as u32 + 0x10_0000;
         assert_eq!(validate(&image(w, 64), &S), Err(LoadError::Entry));
         let mut w = good();
+        w[2] = S.text as u32 + 24;
+        assert_eq!(validate(&image(w, 24), &S), Err(LoadError::Entry), "entry at the image end (#656)");
+        let mut w = good();
         w[2] = S.text as u32 + 20;
-        assert_eq!(validate(&image(w, 20), &S), Err(LoadError::Entry), "entry at the image end (#656)");
+        assert_eq!(validate(&image(w, 64), &S), Err(LoadError::Entry), "entry inside the 24-byte header");
         let mut w = good();
         w[2] = S.text as u32 + 21;
         assert_eq!(validate(&image(w, 64), &S), Err(LoadError::Entry), "odd entry");
@@ -206,6 +242,13 @@ mod tests {
         let mut w = good();
         w[4] = S.text as u32 + 60;
         assert_eq!(validate(&image(w, 64), &S), Err(LoadError::ImageEnd));
+        let mut w = good();
+        w[5] = 2 * S.len as u32;
+        assert_eq!(validate(&image(w, 64), &S), Err(LoadError::PlaceLen), "linked for a group of two");
+        let mut w = good();
+        w[5] = 0;
+        assert_eq!(validate(&image(w, 64), &S), Err(LoadError::PlaceLen));
+        assert_eq!(validate(&image(good(), 64)[..22], &S), Err(LoadError::TooSmall), "a header cut in the place len");
         assert_eq!(validate(&[0; 19], &S), Err(LoadError::TooSmall));
         assert_eq!(validate(&std::vec![0u8; S.len + 1], &S), Err(LoadError::TooBig));
     }
@@ -230,13 +273,34 @@ mod tests {
         assert_eq!(header_abi(&with(7)), Some(7));
         assert_eq!(header_abi(&[0; 19]), None);
     }
+    /// #749: an image older than the place-len word (here: the word starts at v2) has the five-word header and is a
+    /// single place; from that version on the sixth word is required and must be the slot's length.
+    #[test]
+    fn the_place_len_word_starts_at_its_version() {
+        let v1 = [IMAGE_MAGIC, 1, S.text as u32 + 20, S.data as u32, S.text as u32 + 64];
+        assert_eq!(validate_with(&image(v1, 64), &S, 1..=2, 2), Ok((S.text + 20, S.data)));
+        let mut v2 = good();
+        v2[1] = 2;
+        assert_eq!(validate_with(&image(v2, 64), &S, 1..=2, 2), Ok((S.text + 24, S.data)));
+        v2[5] = 0x2_0000;
+        assert_eq!(validate_with(&image(v2, 64), &S, 1..=2, 2), Err(LoadError::PlaceLen));
+        // a v2 header without the word: its entry is inside the header
+        let v2_short = [IMAGE_MAGIC, 2, S.text as u32 + 20, S.data as u32, S.text as u32 + 64];
+        assert_eq!(validate_with(&image(v2_short, 64), &S, 1..=2, 2), Err(LoadError::Entry));
+        assert_eq!(header_place_len(&image(good(), 64), 0x1_0000), Some(S.len));
+        let mut g = good();
+        g[5] = 0x8_0000;
+        assert_eq!(header_place_len(&image(g, 64), 0x1_0000), Some(0x8_0000));
+        assert_eq!(header_place_len(&image(good(), 64)[..22], 0x1_0000), None);
+        assert_eq!(header_place_len(&[0; 19], 0x1_0000), None);
+    }
     /// A slot smaller than STACK_RESERVE used to underflow `len - STACK_RESERVE`.
     #[test]
     fn tiny_slot_does_not_underflow() {
         let tiny = Slot { text: 0x1000, data: 0x2000, len: 64 };
-        let w = [IMAGE_MAGIC, ABI_VERSION, 0x1000 + 20, 0x2000, 0x1000 + 32];
-        assert_eq!(validate(&image(w, 32), &tiny), Ok((0x1000 + 20, 0x2000)));
-        let w = [IMAGE_MAGIC, ABI_VERSION, 0x1000 + 20, 0x2001, 0x1000 + 32];
+        let w = [IMAGE_MAGIC, ABI_VERSION, 0x1000 + 24, 0x2000, 0x1000 + 32, 64];
+        assert_eq!(validate(&image(w, 32), &tiny), Ok((0x1000 + 24, 0x2000)));
+        let w = [IMAGE_MAGIC, ABI_VERSION, 0x1000 + 24, 0x2001, 0x1000 + 32, 64];
         assert_eq!(validate(&image(w, 32), &tiny), Err(LoadError::Heap));
     }
 
@@ -388,7 +452,8 @@ mod tests {
                 assert_eq!(place(&old), Err(PlaceError::Text), "old place {i}");
                 let new = crate::life::link_slot(i).unwrap();
                 assert!(place(&new).is_ok(), "new place {i}");
-                let w = [IMAGE_MAGIC, ABI_VERSION, old.text as u32 + 20, old.data as u32, old.text as u32 + 64];
+                let w =
+                    [IMAGE_MAGIC, ABI_VERSION, old.text as u32 + 24, old.data as u32, old.text as u32 + 64, 0x1_0000];
                 assert_eq!(validate(&image(w, 64), &new), Err(LoadError::Entry), "old header at new place {i}");
             }
             let new0 = crate::life::link_slot(0).unwrap();
@@ -399,9 +464,9 @@ mod tests {
         /// An image linked for place A is refused at place B: its header points into A (#659: no relocation).
         #[test]
         fn an_image_linked_for_one_place_is_refused_at_another() {
-            let w = [IMAGE_MAGIC, ABI_VERSION, A.text as u32 + 20, A.data as u32, A.text as u32 + 64];
+            let w = [IMAGE_MAGIC, ABI_VERSION, A.text as u32 + 24, A.data as u32, A.text as u32 + 64, A.len as u32];
             let img = image(w, 64);
-            assert_eq!(validate(&img, &A), Ok((A.text + 20, A.data)));
+            assert_eq!(validate(&img, &A), Ok((A.text + 24, A.data)));
             assert_eq!(validate(&img, &B), Err(LoadError::Entry));
             assert_ne!(place(&A), place(&B));
         }
@@ -463,11 +528,14 @@ mod tests {
             }
         }
         #[test]
-        // The entry sits at text + 20 (just past the header), so the image must hold at least one 2-byte instruction
-        // after it: total 20 puts the entry at the image end, which `validate` rightly refuses (#656).
-        fn a_header_built_from_the_slot_is_accepted(total in 22usize..0x1_0000, heap_off in 0usize..(0x1_0000 - 4096)) {
-            let w = [IMAGE_MAGIC, ABI_VERSION, S.text as u32 + 20, (S.data + heap_off) as u32, (S.text + total) as u32];
-            prop_assert_eq!(validate(&image(w, total), &S), Ok((S.text + 20, S.data + heap_off)));
+        // The entry sits at text + 24 (just past the header), so the image must hold at least one 2-byte instruction
+        // after it: total 24 puts the entry at the image end, which `validate` rightly refuses (#656).
+        fn a_header_built_from_the_slot_is_accepted(total in 26usize..0x1_0000, heap_off in 0usize..(0x1_0000 - 4096)) {
+            let w = [
+                IMAGE_MAGIC, ABI_VERSION, S.text as u32 + 24, (S.data + heap_off) as u32, (S.text + total) as u32,
+                S.len as u32,
+            ];
+            prop_assert_eq!(validate(&image(w, total), &S), Ok((S.text + 24, S.data + heap_off)));
         }
     }
 }

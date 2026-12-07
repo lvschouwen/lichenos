@@ -116,7 +116,8 @@ fn sym(s: &u8) -> usize {
     s as *const u8 as usize
 }
 
-/// A spinner image for slot `s`: the loader's header (magic, ABI, entry, heap start, image end), then the code.
+/// A spinner image for slot `s`: the loader's header (magic, ABI, entry, heap start, image end, place len), then the
+/// code.
 fn spin_image<'a>(s: &Slot, buf: &'a mut [u8; IMG_MAX]) -> &'a [u8] {
     // SAFETY: linker symbols around the spinner's bytes in rodata (above); only their addresses are taken.
     let (start, end) = unsafe { (sym(&proc_spin_start), sym(&proc_spin_end)) };
@@ -131,7 +132,9 @@ fn spin_image<'a>(s: &Slot, buf: &'a mut [u8; IMG_MAX]) -> &'a [u8] {
         (s.text + HEADER_LEN) as u32,
         s.data as u32,
         (s.text + n) as u32,
+        s.len as u32,
     ];
+    const _: () = assert!(HEADER_LEN == 24, "the header written here is six words");
     for (i, w) in words.iter().enumerate() {
         buf[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
     }

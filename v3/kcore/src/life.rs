@@ -4,6 +4,10 @@
 //! - **Places:** an app image is linked for one place of the link windows (`link_slot`): text at
 //!   `CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE`, data at `CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE`, `LINK_REGION`
 //!   each. No relocation, so one live instance per image: place = process index = palloc owner.
+//! - **Groups (#749, #741 O2-O4):** a large app takes 2^k places from an index divisible by 2^k (`link_group`), one
+//!   `LINK_REGION << k` block each for text and data at the first place, which owns them. Places 0-7 take single
+//!   places only. The block covers only half the group's span (the global guard), so the book holds the rest: no
+//!   other start at a place of a live group (`LifeError::Busy`).
 //! - **Phases, per place:** `Free` -> `Starting` (core 0 placed, loaded and viewed it, core 1 has not installed it yet)
 //!   -> `Running` -> `Reaping` (it ended; core 0 gives its blocks back once no view on core 1 reaches them) -> `Free`.
 //!   A start core 1 refused goes to `Reaping` too: its blocks were granted and viewed. A place is reused only after its
@@ -25,16 +29,50 @@ const _: () = assert!(
         && PLACES * LINK_STRIDE + LINK_REGION > EXEC_LINK.1
         && PLACES * LINK_STRIDE + LINK_REGION > DATA_LINK.1
 );
-/// The quota of one process: its text and its data block.
-pub const QUOTA: usize = 2 * LINK_REGION;
+/// The quota of one process: its text and its data block, `len` bytes each.
+pub const fn quota(len: usize) -> usize {
+    2 * len
+}
+/// The quota of a single-place process.
+pub const QUOTA: usize = quota(LINK_REGION);
+/// The first place a group of more than one place may start at (#741 O4: 0-7 hold core and small apps).
+pub const GROUP_FIRST: usize = 8;
+/// The largest group, log2 of its places: 8 places, a 512 KiB block each for text and data (#741 O3).
+pub const GROUP_MAX_LOG2: u32 = 3;
+const _: () = assert!(GROUP_FIRST.is_multiple_of(1 << GROUP_MAX_LOG2) && GROUP_FIRST + (1 << GROUP_MAX_LOG2) <= PLACES);
 
 /// The U addresses an image linked for place `i` uses (v3/build.sh `papp` links with the same numbers; the test
 /// `the_link_places_are_the_ones_build_sh_links` pins them).
 pub fn link_slot(i: usize) -> Option<Slot> {
-    (i < PLACES).then(|| Slot {
+    link_group(i, 0).ok()
+}
+
+/// The group size (log2 of its places) of an image header's place len (#749): `LINK_REGION << k`, k up to
+/// `GROUP_MAX_LOG2`.
+pub fn group_log2(len: usize) -> Option<u32> {
+    let k = (len / LINK_REGION).checked_ilog2()?;
+    (k <= GROUP_MAX_LOG2 && len == LINK_REGION << k).then_some(k)
+}
+
+/// The slot of the group of `2^k` places starting at place `i` (#749): the first place's addresses, `LINK_REGION << k`
+/// bytes each, which covers the first half of the group's span. v3/build.sh `papp name place k` links the same.
+pub fn link_group(i: usize, k: u32) -> Result<Slot, LifeError> {
+    if i >= PLACES {
+        return Err(LifeError::BadPlace);
+    }
+    if k > GROUP_MAX_LOG2 {
+        return Err(LifeError::GroupSize);
+    }
+    if !i.is_multiple_of(1 << k) {
+        return Err(LifeError::GroupAlign);
+    }
+    if k > 0 && i < GROUP_FIRST {
+        return Err(LifeError::GroupPlace);
+    }
+    Ok(Slot {
         text: CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE,
         data: CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
-        len: LINK_REGION,
+        len: LINK_REGION << k,
     })
 }
 
@@ -55,6 +93,14 @@ pub enum LifeError {
     /// An OP_START reply whose sequence number is not the one of this life's request (review-659-2c M1): a late reply
     /// of an earlier life, held back on core 1 while that life ran and ended.
     Stale,
+    /// The place is in the group of the process at this place, which is not free (#749).
+    Busy(usize),
+    /// A place len that is no group: not `LINK_REGION << k` for k up to `GROUP_MAX_LOG2` (#749, #741 O3).
+    GroupSize,
+    /// A group that does not start at a multiple of its size.
+    GroupAlign,
+    /// A group of more than one place below `GROUP_FIRST` (#741 O4).
+    GroupPlace,
 }
 
 /// What a reap attempt did.
@@ -99,17 +145,28 @@ pub struct Book<const N: usize> {
     /// once per life, not once per poll).
     waited: [bool; N],
     failed: [bool; N],
+    /// The other places of a group that is not free (#749): its first place. Places past `N` have no process slot, so
+    /// nothing can start there and they need no entry.
+    holder: [Option<u8>; N],
+    /// Places of the group starting here (1: a single place).
+    span: [u8; N],
     pub counters: Counters,
 }
 
 impl<const N: usize> Book<N> {
+    /// A group's first place fits `holder`'s u8.
+    const PLACES_FIT: () = assert!(N <= 256);
+
     pub const fn new() -> Self {
+        let () = Self::PLACES_FIT;
         Self {
             phase: [Phase::Free; N],
             kill_sent: [false; N],
             start_seq: [None; N],
             waited: [false; N],
             failed: [false; N],
+            holder: [None; N],
+            span: [1; N],
             counters: Counters {
                 started: 0,
                 refused: 0,
@@ -139,12 +196,51 @@ impl<const N: usize> Book<N> {
 
     /// Core 0 is about to place, load and view an image at place `i`.
     pub fn begin_start(&mut self, i: usize) -> Result<(), LifeError> {
-        self.step(i, Phase::Free, Phase::Starting)
+        self.begin_group(i, 0)
+    }
+
+    /// `begin_start` for a group of `2^k` places at place `i` (`link_group` checked the group): every place of it must
+    /// be free and in no other group; the others are held until the group's place is free again.
+    pub fn begin_group(&mut self, i: usize, k: u32) -> Result<(), LifeError> {
+        if k > GROUP_MAX_LOG2 {
+            return Err(LifeError::GroupSize);
+        }
+        match self.phase(i) {
+            None => return Err(LifeError::BadPlace),
+            Some(Phase::Free) => {}
+            Some(p) => return Err(LifeError::Phase(p)),
+        }
+        let members = i + 1..(i + (1 << k)).min(N);
+        for j in core::iter::once(i).chain(members.clone()) {
+            if let Some(o) = self.holder[j] {
+                return Err(LifeError::Busy(o as usize));
+            }
+            if j != i && self.phase[j] != Phase::Free {
+                return Err(LifeError::Busy(j));
+            }
+        }
+        self.step(i, Phase::Free, Phase::Starting)?;
+        for j in members {
+            self.holder[j] = Some(i as u8);
+        }
+        self.span[i] = 1 << k;
+        Ok(())
+    }
+
+    /// Place `i` is free again: so are the other places of its group.
+    fn release_group(&mut self, i: usize) {
+        let end = (i + self.span[i] as usize).min(N);
+        for h in &mut self.holder[i + 1..end] {
+            *h = None;
+        }
+        self.span[i] = 1;
     }
 
     /// The start failed on core 0 before anything was viewed: its blocks (if any) are already back.
     pub fn start_failed(&mut self, i: usize) -> Result<(), LifeError> {
-        self.step(i, Phase::Starting, Phase::Free)
+        self.step(i, Phase::Starting, Phase::Free)?;
+        self.release_group(i);
+        Ok(())
     }
 
     /// The OP_START for the place's start went out with sequence number `seq`: only its reply is booked (`started`).
@@ -234,6 +330,7 @@ impl<const N: usize> Book<N> {
             }
             Reap::Done { zeroed } => {
                 self.step(i, Phase::Reaping, Phase::Free)?;
+                self.release_group(i);
                 self.counters.reaped += 1;
                 self.counters.dirty_reaps += !zeroed as u32;
                 Ok(true)
@@ -330,8 +427,9 @@ pub const CTL_NOT_ALIVE: u32 = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::psram_place;
-    use crate::palloc::{DATA_ARENA, EXEC_ARENA, GUARD, PAGE};
+    use crate::image::{header_place_len, psram_place, validate, LoadError};
+    use crate::palloc::{DATA_ARENA, EXEC_ARENA, GUARD, LINK_REGION, PAGE};
+    use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 
     #[test]
     fn the_link_places_are_the_ones_build_sh_links() {
@@ -358,6 +456,127 @@ mod tests {
             }
         }
         assert!(QUOTA.is_multiple_of(PAGE));
+    }
+
+    /// #749: the group sizes and places `link_group` takes, and each it refuses (#741 O3, O4).
+    #[test]
+    fn groups_are_aligned_at_most_8_places_and_only_from_place_8() {
+        let g8 = link_group(8, 3).unwrap();
+        assert_eq!(g8, Slot { text: 0x4840_0000, data: 0x4870_0000, len: 0x8_0000 }, "the DOOM group (#741)");
+        let p = psram_place(&g8, EXEC_ARENA, DATA_ARENA, &[]).expect("a group-8 block at place 8");
+        assert_eq!((p.text, p.data, p.len), (0x40_0000, 0x70_0000, 0x8_0000));
+        // A group-8 image is accepted there, and its header picks that group; a single-place header is not.
+        let img = |len: u32| {
+            let w = [IMAGE_MAGIC, ABI_VERSION, g8.text as u32 + 24, g8.data as u32, g8.text as u32 + 64, len];
+            let mut v: std::vec::Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+            v.resize(64, 0);
+            v
+        };
+        assert_eq!(header_place_len(&img(0x8_0000), LINK_REGION).and_then(group_log2), Some(3));
+        assert_eq!(validate(&img(0x8_0000), &g8), Ok((g8.text + 24, g8.data)));
+        assert_eq!(validate(&img(0x1_0000), &g8), Err(LoadError::PlaceLen));
+        assert_eq!(validate(&img(0x8_0000), &link_slot(8).unwrap()), Err(LoadError::PlaceLen));
+        for (i, k) in [(8, 2), (12, 2), (8, 1), (10, 1), (14, 1), (15, 0), (0, 0), (7, 0)] {
+            let s = link_group(i, k).unwrap();
+            assert!(psram_place(&s, EXEC_ARENA, DATA_ARENA, &[]).is_ok(), "group {k} at {i}");
+        }
+        assert_eq!(link_group(9, 1), Err(LifeError::GroupAlign), "NAPOT-aligned, but not at a multiple of 2");
+        assert_eq!(link_group(10, 2), Err(LifeError::GroupAlign));
+        assert_eq!(link_group(12, 3), Err(LifeError::GroupAlign));
+        assert_eq!(link_group(8, 4), Err(LifeError::GroupSize), "1 MiB: over the 512 KiB ceiling");
+        assert_eq!(link_group(0, 3), Err(LifeError::GroupPlace), "places 0-7 take single places only");
+        assert_eq!(link_group(4, 2), Err(LifeError::GroupPlace));
+        assert_eq!(link_group(6, 1), Err(LifeError::GroupPlace));
+        assert_eq!(link_group(16, 0), Err(LifeError::BadPlace));
+        assert_eq!(link_slot(9), link_group(9, 0).ok());
+        // place lens
+        assert_eq!(group_log2(0x1_0000), Some(0));
+        assert_eq!(group_log2(0x8_0000), Some(3));
+        for bad in [0, 0x8000, 0x1_8000, 0x10_0000, 0x1_0001, usize::MAX] {
+            assert_eq!(group_log2(bad), None, "{bad:#x}");
+        }
+        assert_eq!(quota(g8.len), 1 << 20, "a group-8 process: two 512 KiB blocks");
+        assert_eq!(QUOTA, quota(LINK_REGION));
+    }
+
+    /// #749: a live group holds every place of it, though its blocks cover only half of them; the places come back on
+    /// every way to Free (a failed start, a reap), and stay held while it is reaped.
+    #[test]
+    fn a_live_group_holds_its_places_until_its_reap() {
+        let mut b = Book::<PLACES>::new();
+        assert_eq!(b.begin_group(8, 3), Ok(()));
+        for j in 9..16 {
+            assert_eq!(b.begin_start(j), Err(LifeError::Busy(8)), "single place {j}");
+        }
+        assert_eq!(b.begin_group(12, 2), Err(LifeError::Busy(8)));
+        assert_eq!(b.begin_group(8, 3), Err(LifeError::Phase(Phase::Starting)));
+        assert_eq!(b.begin_start(7), Ok(()), "place 7 is not in it");
+        b.started_at_boot(8).unwrap();
+        assert_eq!((b.count(Phase::Running), b.count(Phase::Starting)), (1, 1), "the group is one process");
+        b.ended(8, End::Killed).unwrap();
+        assert_eq!(b.begin_start(9), Err(LifeError::Busy(8)), "held while reaping");
+        assert_eq!(b.reaped(8, Reap::Done { zeroed: true }), Ok(true));
+        assert_eq!(b.begin_start(9), Ok(()), "free after the reap");
+        b.start_failed(9).unwrap();
+        // A failed start gives the places back too.
+        assert_eq!(b.begin_group(8, 2), Ok(()));
+        assert_eq!(b.begin_start(11), Err(LifeError::Busy(8)));
+        assert_eq!(b.begin_start(12), Ok(()), "a group of 4 leaves 12-15");
+        b.start_failed(8).unwrap();
+        assert_eq!(b.begin_start(11), Ok(()));
+        // A group never starts over a place that is not free, nor over another group.
+        assert_eq!(b.begin_group(8, 3), Err(LifeError::Busy(11)));
+        b.start_failed(11).unwrap();
+        assert_eq!(b.begin_group(8, 3), Err(LifeError::Busy(12)));
+        b.start_failed(12).unwrap();
+        b.start_failed(7).unwrap();
+        assert_eq!(b.begin_group(8, 4), Err(LifeError::GroupSize));
+        assert_eq!(b.begin_group(8, 3), Ok(()));
+        b.start_failed(8).unwrap();
+        assert!(b.settled());
+    }
+
+    /// The kernel's book has fewer process slots than places (`MAX_PROCS`): a group past them holds only those it has.
+    #[test]
+    fn a_group_past_the_book_holds_the_places_it_has() {
+        let mut b = Book::<10>::new();
+        assert_eq!(b.begin_group(8, 3), Ok(()));
+        assert_eq!(b.begin_start(9), Err(LifeError::Busy(8)));
+        assert_eq!(b.begin_start(10), Err(LifeError::BadPlace));
+        b.start_failed(8).unwrap();
+        assert_eq!(b.begin_start(9), Ok(()));
+    }
+
+    /// #749: the quota of a group is its two blocks, and palloc gives exactly those at the group's place; a single
+    /// place inside the block is refused by palloc too (Busy), one past its guard is not (the book's job, above).
+    #[test]
+    fn a_group_quota_takes_its_two_blocks_and_no_more() {
+        use crate::palloc::{Error, Kind, Palloc, Scrub};
+        struct Z;
+        impl Scrub for Z {
+            fn zero(&mut self, _: usize, _: usize, _: Kind) -> bool {
+                true
+            }
+        }
+        let mut a = Palloc::EMPTY;
+        a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+        let g = link_group(8, 3).unwrap();
+        let p = psram_place(&g, EXEC_ARENA, DATA_ARENA, &[]).unwrap();
+        a.set_quota(8, quota(g.len)).unwrap();
+        for (kind, off, len) in p.blocks() {
+            a.alloc_at(8, kind, off, len, &mut Z).unwrap();
+        }
+        assert_eq!(a.usage(8), quota(g.len));
+        assert_eq!(a.alloc(8, Kind::Data, PAGE, &mut Z).map(|_| ()), Err(Error::Quota), "the quota is the two blocks");
+        let one = |i: usize| psram_place(&link_slot(i).unwrap(), EXEC_ARENA, DATA_ARENA, &[]).unwrap();
+        for i in [9, 10, 11, 12] {
+            a.set_quota(i, QUOTA).unwrap();
+            let (_, off, len) = one(i).blocks()[0];
+            assert_eq!(a.alloc_at(i, Kind::Exec, off, len, &mut Z).map(|_| ()), Err(Error::Busy), "place {i}");
+        }
+        a.set_quota(13, QUOTA).unwrap();
+        let (_, off, len) = one(13).blocks()[0];
+        assert!(a.alloc_at(13, Kind::Exec, off, len, &mut Z).is_ok(), "place 13 is past the block: the book holds it");
     }
 
     #[test]

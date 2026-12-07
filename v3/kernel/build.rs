@@ -27,6 +27,8 @@ fn main() {
         apps.extend([("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue"), ("LICHEN_APP_ROGUE0", "rogue0")]);
         // The #623 hostile suite's attacker, linked for PSRAM place 9 (build.sh `papp attacker 9`): check images only.
         apps.push(("LICHEN_PAPP_9", "place9"));
+        // The #749 group row's app: the rogue linked for the group of 8 places at place 8 (build.sh `papp rogue 8 3`).
+        apps.push(("LICHEN_PAPP_G8", "group8"));
     } else if plat == "esp32p4" {
         // prod (#711) embeds no app at all; health-bench and gfx-bench carry the PSRAM test apps (below).
         apps = vec![];
