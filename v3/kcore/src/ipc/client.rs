@@ -97,6 +97,8 @@ pub struct Client<const P: usize> {
     /// Each place's call number (`Caller::tag`), and a cancel it asked for and has not sent yet.
     tag: [u32; P],
     want: [Option<isize>; P],
+    /// The place's process ended and the router has not heard yet (`Router::ended`): it is busy until it has.
+    gone: [bool; P],
 }
 
 impl<const P: usize> Default for Client<P> {
@@ -107,12 +109,12 @@ impl<const P: usize> Default for Client<P> {
 
 impl<const P: usize> Client<P> {
     pub const fn new() -> Self {
-        Self { pend: [IDLE; P], tag: [0; P], want: [None; P] }
+        Self { pend: [IDLE; P], tag: [0; P], want: [None; P], gone: [false; P] }
     }
 
     /// Place `p` has a call in flight (also an orphan's): nothing may be loaded there.
     pub fn busy(&self, p: usize) -> bool {
-        self.pend.get(p).is_some_and(|x| x.kind.is_some())
+        self.pend.get(p).is_some_and(|x| x.kind.is_some()) || self.gone.get(p).is_some_and(|&g| g)
     }
 
     /// The handle place `p` has lent to its call in flight (leak checks: one reference until the answer).
@@ -120,11 +122,27 @@ impl<const P: usize> Client<P> {
         self.pend.get(p).and_then(|x| x.lent).map(|l| l.0)
     }
 
-    /// Place `p`'s process ended: a call in flight is withdrawn (EPIPE) and its answer, when it comes, is let go.
+    /// Place `p`'s process ended. The router must hear it (`next_gone`), whether or not a call is in flight: it
+    /// withdraws that call (EPIPE) and answers EPIPE to every caller whose call this process had received. The answer of
+    /// a call in flight, when it comes, is let go. The place is busy until both happened.
     pub fn orphan(&mut self, p: usize) {
+        if p >= P {
+            return;
+        }
+        self.gone[p] = true;
+        self.want[p] = None;
         if let Some(x) = self.pend.get_mut(p).filter(|x| x.kind.is_some()) {
             x.orphan = true;
-            self.want[p] = Some(err::EPIPE);
+        }
+    }
+
+    /// The next ended place the router has not heard of; `gone_sent` once it left.
+    pub fn next_gone(&self) -> Option<usize> {
+        (0..P).find(|&p| self.gone[p])
+    }
+    pub fn gone_sent(&mut self, p: usize) {
+        if let Some(g) = self.gone.get_mut(p) {
+            *g = false;
         }
     }
 
@@ -148,6 +166,11 @@ impl<const P: usize> Client<P> {
     /// The tag of place `p`'s current call.
     pub fn tag(&self, p: usize) -> u32 {
         self.tag.get(p).copied().unwrap_or(0)
+    }
+
+    /// The tag the router knows place `p`'s call by.
+    pub fn current_tag(&self, p: usize) -> u32 {
+        self.tag(p)
     }
 
     /// Start `kind` for place `p`: every check first, then the move and the reservations. The request for the router,
