@@ -28,7 +28,8 @@ impl<'a> Surface<'a> {
         if w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX || stride < w as usize {
             return None;
         }
-        if pix.len() < stride * (h as usize - 1) + w as usize {
+        let need = stride.checked_mul(h as usize - 1).and_then(|n| n.checked_add(w as usize));
+        if need.is_none_or(|n| pix.len() < n) {
             return None;
         }
         let (w, h) = (w as i32, h as i32);

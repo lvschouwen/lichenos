@@ -87,9 +87,10 @@ fn icon_widget_draws_once_and_follows_its_tag() {
     let mut st = State::new();
     let mut frame = |sp: &Sprite, tag| {
         let mut s = surf(&mut buf);
-        let mut ui = Ui::begin(&mut s, &mut st, None);
-        ui.icon(3, 2, sp, tag);
-        ui.end().damage
+        Ui::frame(&mut s, &mut st, None, |ui| {
+            ui.icon(3, 2, sp, tag);
+        })
+        .damage
     };
     assert!(frame(&sp, 1).is_some());
     assert_eq!(frame(&sp, 1), None);

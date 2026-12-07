@@ -37,9 +37,9 @@ fn focused_card_has_shadow_and_outline() {
     let mut buf = vec![0u16; (W * H) as usize];
     let mut s = Surface::new(&mut buf, W, H, W as usize).unwrap();
     let mut st = State::new();
-    let mut ui = Ui::begin(&mut s, &mut st, None);
-    ui.card(1, C1, "", Hue::Coral);
-    ui.end();
+    Ui::frame(&mut s, &mut st, None, |ui| {
+        ui.card(1, C1, "", Hue::Coral);
+    });
     let want = rows(&[
         (2, "........................"),
         (2, "..IIIIIIIIIIII.........."),
@@ -57,10 +57,10 @@ fn unfocused_card_is_flat() {
     let mut s = Surface::new(&mut buf, W, H, W as usize).unwrap();
     let mut st = State::new();
     st.set_focus(2);
-    let mut ui = Ui::begin(&mut s, &mut st, None);
-    ui.card(1, C1, "", Hue::Coral);
-    ui.card(2, Rect::new(16, 14, 6, 4), "", Hue::Sky);
-    ui.end();
+    Ui::frame(&mut s, &mut st, None, |ui| {
+        ui.card(1, C1, "", Hue::Coral);
+        ui.card(2, Rect::new(16, 14, 6, 4), "", Hue::Sky);
+    });
     let h = raw(Hue::Coral.colour());
     for y in 0..H as i32 {
         for x in 0..W as i32 {
@@ -75,10 +75,10 @@ fn unfocused_card_is_flat() {
 
 fn run(buf: &mut [u16], st: &mut State, key: Option<Key>, wide: bool) -> Output {
     let mut s = Surface::new(buf, 200, 100, 200).unwrap();
-    let mut ui = Ui::begin(&mut s, st, key);
-    ui.card(1, Rect::new(10, 10, 80, 60), "A", Hue::Coral);
-    ui.card(2, Rect::new(106, 10, if wide { 90 } else { 80 }, 60), "B", Hue::Sun);
-    ui.end()
+    Ui::frame(&mut s, st, key, |ui| {
+        ui.card(1, Rect::new(10, 10, 80, 60), "A", Hue::Coral);
+        ui.card(2, Rect::new(106, 10, if wide { 90 } else { 80 }, 60), "B", Hue::Sun);
+    })
 }
 
 #[test]
@@ -133,13 +133,17 @@ fn removed_trailing_widget_is_cleared_and_focus_recovers() {
     run(&mut buf, &mut st, None, false);
     run(&mut buf, &mut st, Some(Key::Right), false);
     let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
-    let mut ui = Ui::begin(&mut s, &mut st, None);
-    ui.card(1, Rect::new(10, 10, 80, 60), "A", Hue::Coral);
-    let o = ui.end();
-    assert_eq!(o.damage, Some(Rect::new(106, 10, 86, 66)));
+    let o = Ui::frame(&mut s, &mut st, None, |ui| {
+        ui.card(1, Rect::new(10, 10, 80, 60), "A", Hue::Coral);
+    });
+    // The focused card is gone: focus moves to the nearest one left in this same frame, which repaints.
+    assert_eq!(o.damage, Some(Rect::new(10, 10, 182, 66)));
     assert_eq!(s.pixel(120, 30), Some(raw(BG)));
+    assert_eq!(st.focus(), 1);
+    // With nothing focusable left, focus is NONE and comes back to the first widget later.
+    let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+    Ui::frame(&mut s, &mut st, None, |ui| ui.label(Rect::new(0, 0, 50, 20), "x", TextSize::Body, false));
     assert_eq!(st.focus(), NONE);
-    // The next frame lands focus on the first widget again.
     run(&mut buf, &mut st, None, false);
     assert_eq!(st.focus(), 1);
 }
@@ -149,9 +153,9 @@ fn text_is_clipped_to_its_widget() {
     let mut buf = vec![0u16; 200 * 100];
     let mut st = State::new();
     let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
-    let mut ui = Ui::begin(&mut s, &mut st, None);
-    ui.row(1, Rect::new(10, 10, 100, 30), "a label far too long to fit in the row", "ok");
-    ui.end();
+    Ui::frame(&mut s, &mut st, None, |ui| {
+        ui.row(1, Rect::new(10, 10, 100, 30), "a label far too long to fit in the row", "ok");
+    });
     // Nothing right of the row and its shadow was touched.
     for y in 0..100 {
         for x in 117..200 {
@@ -166,9 +170,9 @@ fn toggle_state_changes_pixels_and_damage() {
     let mut st = State::new();
     let frame = |buf: &mut [u16], st: &mut State, on| {
         let mut s = Surface::new(buf, 200, 100, 200).unwrap();
-        let mut ui = Ui::begin(&mut s, st, None);
-        ui.toggle(1, Rect::new(10, 10, 160, 40), "Wi-Fi", on);
-        ui.end()
+        Ui::frame(&mut s, st, None, |ui| {
+            ui.toggle(1, Rect::new(10, 10, 160, 40), "Wi-Fi", on);
+        })
     };
     frame(&mut buf, &mut st, false);
     let o = frame(&mut buf, &mut st, true);
@@ -181,12 +185,12 @@ fn widgets_past_the_table_still_draw() {
     let mut buf = vec![0u16; 200 * 100];
     let mut st = State::new();
     let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
-    let mut ui = Ui::begin(&mut s, &mut st, None);
-    for _ in 0..MAX_WIDGETS + 3 {
-        ui.label(Rect::new(0, 0, 100, 20), "x", TextSize::Body, false);
-    }
-    ui.card(9, Rect::new(10, 40, 40, 40), "", Hue::Sun);
-    ui.end();
+    Ui::frame(&mut s, &mut st, None, |ui| {
+        for _ in 0..MAX_WIDGETS + 3 {
+            ui.label(Rect::new(0, 0, 100, 20), "x", TextSize::Body, false);
+        }
+        ui.card(9, Rect::new(10, 40, 40, 40), "", Hue::Sun);
+    });
     assert_eq!(s.pixel(30, 60), Some(raw(Hue::Sun.colour())));
 }
 
@@ -198,4 +202,151 @@ fn surface_rejects_bad_geometry() {
     assert!(Surface::new(&mut b, 10, 11, 10).is_none());
     assert!(Surface::new(&mut b, 0, 10, 10).is_none());
     assert!(Surface::new(&mut b, 10, 10, 12).is_none());
+}
+
+fn px(buf: &[u16], x: usize, y: usize) -> u16 {
+    buf[y * 200 + x]
+}
+
+/// Reference: the same description painted on a fresh surface (what the screen must look like).
+fn fresh(f: impl FnMut(&mut Ui<'_, '_>)) -> Vec<u16> {
+    let mut buf = vec![0u16; 200 * 100];
+    let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+    let mut st = State::new();
+    let mut f = f;
+    Ui::frame(&mut s, &mut st, None, |ui| f(ui));
+    buf
+}
+
+const PIC: [u16; 16] = [0x07E0; 16];
+
+/// M1: an icon on a card survives the card's focus change (the card repaints, so the icon above it must too).
+#[test]
+fn overlapping_widget_is_repainted_over_a_changed_one() {
+    let sp = Sprite::new(4, 4, &PIC, Mask::None).unwrap();
+    let draw = |ui: &mut Ui<'_, '_>| {
+        ui.card(1, Rect::new(10, 10, 80, 60), "A", Hue::Coral);
+        ui.icon(20, 20, &sp, 1);
+        ui.card(2, Rect::new(106, 10, 80, 60), "B", Hue::Sun);
+    };
+    let mut buf = vec![0u16; 200 * 100];
+    let mut st = State::new();
+    for key in [None, Some(Key::Right), Some(Key::Left)] {
+        let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+        Ui::frame(&mut s, &mut st, key, draw);
+        assert_eq!(px(&buf, 21, 21), 0x07E0, "icon lost after {key:?}");
+    }
+    // And the whole screen equals a fresh paint of the same state.
+    assert!(buf == fresh(draw));
+}
+
+/// M1: boxes closer than SHADOW (a 2 px gap) and an unchanged neighbour beneath a changed one.
+#[test]
+fn tight_neighbours_and_sub_row_scroll_match_a_fresh_paint() {
+    let mut buf = vec![0u16; 200 * 100];
+    let mut st = State::new();
+    // Rows 30 px apart at 24 px tall (6 px gap = SHADOW) shifted by 3 px each frame: neither on a row boundary.
+    for (frame, key) in [(0, None), (1, Some(Key::Down)), (2, Some(Key::Down)), (3, Some(Key::Up))] {
+        let dy = 3 * frame;
+        let draw = |ui: &mut Ui<'_, '_>| {
+            for i in 0..3 {
+                ui.row(i, Rect::new(10, 5 + dy + i as i32 * 22, 120, 24), "row", "v");
+            }
+        };
+        let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+        Ui::frame(&mut s, &mut st, key, draw);
+        // The reference has the same focus: walk a fresh state to it.
+        let mut rbuf = vec![0u16; 200 * 100];
+        let mut rs = Surface::new(&mut rbuf, 200, 100, 200).unwrap();
+        let mut rst = State::new();
+        rst.set_focus(st.focus());
+        Ui::frame(&mut rs, &mut rst, None, draw);
+        assert!(buf == rbuf, "frame {frame} differs from a fresh paint");
+    }
+}
+
+/// M2: more widgets than the table holds are reported, repainted next frame, and a shrink leaves no stale pixels.
+#[test]
+fn overflow_is_reported_and_a_shrink_leaves_nothing_behind() {
+    let draw = |n: usize| {
+        move |ui: &mut Ui<'_, '_>| {
+            for i in 0..n {
+                ui.label(Rect::new((i % 10) as i32 * 19, (i / 10) as i32 * 20, 18, 18), "x", TextSize::Body, false);
+                ui.icon(
+                    (i % 10) as i32 * 19,
+                    60 + (i / 10) as i32 * 4,
+                    &Sprite::new(4, 4, &PIC, Mask::None).unwrap(),
+                    0,
+                );
+            }
+        }
+    };
+    let mut buf = vec![0u16; 200 * 100];
+    let mut st = State::new();
+    // 30 labels + 30 icons = 60 widgets, then 25 + 25 = 50, then 20 + 20 = 40 (fits the table).
+    let mut outs = vec![];
+    for n in [30, 25, 20, 20] {
+        let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+        outs.push(Ui::frame(&mut s, &mut st, None, draw(n)));
+    }
+    assert!(outs[0].overflow && outs[1].overflow);
+    assert!(!outs[2].overflow && !outs[3].overflow);
+    assert!(buf == fresh(draw(20)), "stale pixels after the shrink");
+    assert_eq!(outs[3].damage, None);
+}
+
+/// M3: a toggle in a rect too narrow for its switch draws nothing outside the rect.
+#[test]
+fn narrow_toggle_stays_inside_its_rect() {
+    let mut buf = vec![BASE16; 200 * 100];
+    let mut st = State::new();
+    let r = Rect::new(50, 20, 30, 30);
+    let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+    // Not focused, so there is no shadow: everything outside the rect keeps the sheet colour.
+    Ui::frame(&mut s, &mut st, None, |ui| {
+        ui.card(0, Rect::new(150, 70, 20, 20), "", Hue::Sun);
+        ui.toggle(1, r, "Wi-Fi", true);
+    });
+    for y in 0..100 {
+        for x in 0..200 {
+            let inside_toggle = (r.x..r.x + 36).contains(&x) && (r.y..r.y + 36).contains(&y);
+            let card = (150..176).contains(&x) && (70..96).contains(&y);
+            if !inside_toggle && !card {
+                assert_eq!(px(&buf, x as usize, y as usize), raw(BG), "({x},{y})");
+            }
+        }
+    }
+}
+const BASE16: u16 = 0;
+
+#[test]
+fn duplicate_ids_are_refused() {
+    let r = std::panic::catch_unwind(|| {
+        let mut buf = vec![0u16; 200 * 100];
+        let mut st = State::new();
+        let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+        Ui::frame(&mut s, &mut st, None, |ui| {
+            ui.card(1, Rect::new(10, 10, 40, 40), "", Hue::Sun);
+            ui.card(1, Rect::new(60, 10, 40, 40), "", Hue::Sky);
+        });
+        st.focus()
+    });
+    // Debug builds assert; release builds keep the first and make the second unfocusable.
+    if cfg!(debug_assertions) {
+        assert!(r.is_err());
+    } else {
+        assert_eq!(r.unwrap(), 1);
+    }
+}
+
+#[test]
+fn huge_geometry_does_not_overflow() {
+    let big = Rect::new(i32::MAX - 5, i32::MAX - 5, 100, 100);
+    assert_eq!(big.union(Rect::new(i32::MIN, i32::MIN, 10, 10)).w, i32::MAX);
+    assert!(big.intersect(Rect::new(0, 0, 10, 10)).is_empty());
+    let _ = big.inset(i32::MAX);
+    let _ = big.grow_br(i32::MAX);
+    let _ = big.centre();
+    let mut b = vec![0u16; 4];
+    assert!(Surface::new(&mut b, 2, 2, usize::MAX).is_none());
 }

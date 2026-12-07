@@ -20,12 +20,12 @@ fn home_grid_renders_six_cards() {
     // Right, Down, Enter: focus lands on card 3 and activates it.
     let mut out = None;
     for key in [None, Some(Key::Right), Some(Key::Down), Some(Key::Enter)] {
-        let mut ui = Ui::begin(&mut s, &mut st, key);
-        ui.heading(Rect::new(36, 36, 648, 60), "Lichen OS", "Home");
-        for (i, (name, hue)) in apps.iter().enumerate() {
-            ui.card(i as u16, grid.cell(i), name, *hue);
-        }
-        out = Some(ui.end());
+        out = Some(Ui::frame(&mut s, &mut st, key, |ui| {
+            ui.heading(Rect::new(36, 36, 648, 60), "Lichen OS", "Home");
+            for (i, (name, hue)) in apps.iter().enumerate() {
+                ui.card(i as u16, grid.cell(i), name, *hue);
+            }
+        }));
     }
     let out = out.unwrap();
     assert_eq!(out.activated, Some(3));

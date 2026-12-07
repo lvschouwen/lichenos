@@ -20,12 +20,12 @@ const AREA: Rect = Rect::new(10, 10, 180, 140);
 
 fn frame(buf: &mut [u16], st: &mut State, sc: &mut Scroll, key: Option<Key>, count: usize) -> Output {
     let mut s = Surface::new(buf, 200, 160, 200).unwrap();
-    let mut ui = Ui::begin(&mut s, st, key);
-    ui.list(AREA, sc, 100, count, 40, |ui, i, r| {
-        let label = format!("row {i}");
-        ui.row(100 + i as u16, r, &label, "v");
-    });
-    ui.end()
+    Ui::frame(&mut s, st, key, |ui| {
+        ui.list(AREA, &mut *sc, 100, count, 40, |ui, i, r| {
+            let label = format!("row {i}");
+            ui.row(100 + i as u16, r, &label, "v");
+        });
+    })
 }
 
 #[test]

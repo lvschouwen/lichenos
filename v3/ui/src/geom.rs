@@ -39,7 +39,7 @@ impl Rect {
             return self;
         }
         let (x, y) = (self.x.min(o.x), self.y.min(o.y));
-        Rect::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+        Rect::new(x, y, self.right().max(o.right()).saturating_sub(x), self.bottom().max(o.bottom()).saturating_sub(y))
     }
 
     /// The overlap, EMPTY when there is none.
@@ -49,21 +49,27 @@ impl Rect {
         if r <= x || b <= y || self.is_empty() || o.is_empty() {
             Rect::EMPTY
         } else {
-            Rect::new(x, y, r - x, b - y)
+            Rect::new(x, y, r.saturating_sub(x), b.saturating_sub(y))
         }
     }
 
     /// Shrunk by `d` on every side (grown when negative).
     pub fn inset(self, d: i32) -> Rect {
-        Rect::new(self.x + d, self.y + d, self.w - 2 * d, self.h - 2 * d)
+        let d2 = d.saturating_mul(2);
+        Rect::new(
+            self.x.saturating_add(d),
+            self.y.saturating_add(d),
+            self.w.saturating_sub(d2),
+            self.h.saturating_sub(d2),
+        )
     }
 
     /// Grown to the right and down by `d` (a shadow's reach).
     pub fn grow_br(self, d: i32) -> Rect {
-        Rect::new(self.x, self.y, self.w + d, self.h + d)
+        Rect::new(self.x, self.y, self.w.saturating_add(d), self.h.saturating_add(d))
     }
 
     pub const fn centre(&self) -> (i32, i32) {
-        (self.x + self.w / 2, self.y + self.h / 2)
+        (self.x.saturating_add(self.w / 2), self.y.saturating_add(self.h / 2))
     }
 }

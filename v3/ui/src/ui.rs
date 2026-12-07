@@ -70,23 +70,61 @@ pub struct Output {
     pub back: bool,
     /// The union of everything repainted, None when nothing changed.
     pub damage: Option<Rect>,
+    /// More than `MAX_WIDGETS` widgets were described: the extra ones are drawn but not tracked or focusable, and the
+    /// next frame repaints everything. A screen that sets this is a bug in the app.
+    pub overflow: bool,
 }
 
-/// One frame in progress.
+/// One frame in progress. Describe the widgets inside `Ui::frame`; the closure runs more than once (see `frame`).
 pub struct Ui<'a, 'b> {
     pub(crate) st: &'a mut State,
     s: &'a mut Surface<'b>,
     idx: usize,
-    damage: Rect,
     activated: Option<u16>,
     back: bool,
     pub(crate) key: Option<Key>,
     focus_seen: bool,
+    /// Last frame's widgets (the table in `st` is overwritten while this frame is described) and where the focus was.
+    old: [Slot; MAX_WIDGETS],
+    old_n: usize,
+    focus_rect: Rect,
+    /// Widgets to repaint (bit per slot) and the boxes to clear first.
+    marked: u64,
+    dirty: [Rect; 2 * MAX_WIDGETS],
+    nd: usize,
+    all: bool,
+    paint: bool,
 }
 
 impl<'a, 'b> Ui<'a, 'b> {
-    /// Start a frame. `key` is applied first, against the widgets of the previous frame.
-    pub fn begin(s: &'a mut Surface<'b>, st: &'a mut State, key: Option<Key>) -> Self {
+    /// One frame: `key` is applied against the previous frame's widgets, then `f` describes the widgets in order.
+    ///
+    /// `f` is called two or three times with the same description (a plan pass finds what changed, a paint pass draws),
+    /// so it must not have side effects beyond describing widgets: act on `Output::activated` and `back` afterwards.
+    /// Planning first lets the library clear every changed box and then repaint each widget that touches one, in call
+    /// order, so overlapping widgets (an icon on a card), boxes closer than `SHADOW` and sub-row scrolling stay right.
+    pub fn frame(
+        s: &'a mut Surface<'b>,
+        st: &'a mut State,
+        key: Option<Key>,
+        mut f: impl FnMut(&mut Ui<'a, 'b>),
+    ) -> Output {
+        let mut ui = Ui::begin(s, st, key);
+        ui.plan(&mut f);
+        // The keys were applied by `begin` and the lists in the first pass only.
+        ui.key = None;
+        if ui.refocus() {
+            ui.plan(&mut f);
+        }
+        ui.close_marks();
+        ui.clear_dirty();
+        ui.paint = true;
+        ui.idx = 0;
+        f(&mut ui);
+        ui.finish()
+    }
+
+    fn begin(s: &'a mut Surface<'b>, st: &'a mut State, key: Option<Key>) -> Self {
         let mut activated = None;
         let mut back = false;
         if let Some(k) = key {
@@ -107,29 +145,118 @@ impl<'a, 'b> Ui<'a, 'b> {
         }
         // Set again by `list` each frame it is on screen.
         st.list = (0, 0);
-        let mut damage = Rect::EMPTY;
-        if st.fresh {
-            let b = s.bounds();
-            s.clear_clip();
-            s.fill_rect(b, BG);
-            damage = b;
+        let all = st.fresh;
+        if all {
             st.n = 0;
             st.fresh = false;
         }
-        Ui { s, st, idx: 0, damage, activated, back, key, focus_seen: false }
+        let (old, old_n) = (st.slots, st.n);
+        let focus_rect = old[..old_n].iter().find(|o| o.id != NONE && o.id == st.focus).map_or(Rect::EMPTY, |o| o.rect);
+        Ui {
+            s,
+            st,
+            idx: 0,
+            activated,
+            back,
+            key,
+            focus_seen: false,
+            old,
+            old_n,
+            focus_rect,
+            marked: 0,
+            dirty: [Rect::EMPTY; 2 * MAX_WIDGETS],
+            nd: 0,
+            all,
+            paint: false,
+        }
     }
 
-    /// Finish: clear what last frame had beyond this one's widgets, drop a focus that no longer exists.
-    pub fn end(mut self) -> Output {
-        for i in self.idx..self.st.n {
-            let r = reach(self.st.slots[i].id, self.st.slots[i].rect);
-            self.clear(r);
+    /// Pass 1: run the description and note what changed, without drawing.
+    fn plan(&mut self, f: &mut impl FnMut(&mut Ui<'a, 'b>)) {
+        (self.idx, self.nd, self.marked, self.focus_seen, self.paint) = (0, 0, 0, false, false);
+        f(self);
+        // What last frame had beyond this one's widgets goes too.
+        for i in self.idx.min(MAX_WIDGETS)..self.old_n {
+            self.mark_dirty(reach(self.old[i].id, self.old[i].rect));
         }
+    }
+
+    /// The focused widget is gone: move focus to the nearest one that is left, in this same frame. True when it moved.
+    fn refocus(&mut self) -> bool {
+        if self.focus_seen || self.st.focus == NONE {
+            return false;
+        }
+        let (fx, fy) = self.focus_rect.centre();
+        let near = self.st.slots[..self.idx.min(MAX_WIDGETS)]
+            .iter()
+            .filter(|sl| sl.id != NONE)
+            .min_by_key(|sl| {
+                let (x, y) = sl.rect.centre();
+                (x as i64 - fx as i64).pow(2) + (y as i64 - fy as i64).pow(2)
+            })
+            .map(|sl| sl.id);
+        self.st.focus = near.unwrap_or(NONE);
+        near.is_some()
+    }
+
+    /// Repaint every widget that touches a box being cleared, and clear what those cover too, until nothing new
+    /// touches: a repainted widget must not end up over a neighbour that was above it.
+    fn close_marks(&mut self) {
+        let n = self.idx.min(MAX_WIDGETS);
+        loop {
+            let mut grew = false;
+            for i in 0..n {
+                let r = reach(self.st.slots[i].id, self.st.slots[i].rect);
+                if self.marked >> i & 1 == 0
+                    && (self.all || self.dirty[..self.nd].iter().any(|d| !d.intersect(r).is_empty()))
+                {
+                    self.marked |= 1 << i;
+                    self.mark_dirty(r);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    fn mark_dirty(&mut self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        match self.dirty.get_mut(self.nd) {
+            Some(d) => {
+                *d = r;
+                self.nd += 1;
+            }
+            None => self.all = true,
+        }
+    }
+
+    fn clear_dirty(&mut self) {
+        self.s.clear_clip();
+        if self.all {
+            self.s.fill_rect(self.s.bounds(), BG);
+            self.nd = 0;
+            return;
+        }
+        for d in &self.dirty[..self.nd] {
+            self.s.fill_rect(*d, BG);
+        }
+    }
+
+    fn finish(self) -> Output {
+        let overflow = self.idx > MAX_WIDGETS;
         self.st.n = self.idx.min(MAX_WIDGETS);
-        if !self.focus_seen {
-            self.st.focus = NONE;
-        }
-        Output { activated: self.activated, back: self.back, damage: (!self.damage.is_empty()).then_some(self.damage) }
+        // Untracked widgets leave nothing to clear them with: repaint the lot next frame.
+        self.st.fresh |= overflow;
+        let damage = if self.all {
+            Some(self.s.bounds())
+        } else {
+            self.dirty[..self.nd].iter().fold(None, |u: Option<Rect>, d| Some(u.map_or(*d, |u| u.union(*d))))
+        };
+        Output { activated: self.activated, back: self.back, damage, overflow }
     }
 
     /// A big coloured app card, title bottom-left. Focusable.
@@ -181,7 +308,7 @@ impl<'a, 'b> Ui<'a, 'b> {
             let track = Rect::new(r.right() - PAD - tw, r.y + (r.h - th) / 2, tw, th);
             s.set_clip(Rect::new(r.x + PAD, r.y, (track.x - r.x - 2 * PAD).max(0), r.h));
             s.text(r.x + PAD, r.y + (r.h - t.height()) / 2, label, t, INK);
-            s.clear_clip();
+            s.set_clip(r.inset(BORDER));
             s.fill_rect(track, if on { Hue::Sky.colour() } else { BG });
             s.stroke_rect(track, BORDER, INK);
             let knob = Rect::new(if on { track.right() - th + 4 } else { track.x + 4 }, track.y + 4, th - 8, th - 8);
@@ -213,19 +340,24 @@ impl<'a, 'b> Ui<'a, 'b> {
         self.label(s, subject, TextSize::Heading, false);
     }
 
-    fn clear(&mut self, r: Rect) {
-        self.s.clear_clip();
-        self.s.fill_rect(r, BG);
-        self.damage = self.damage.union(r);
-    }
-
-    /// The shared frame logic: diff against last frame, claim focus, then clear and draw when changed.
+    /// The shared frame logic. In the plan pass: diff against last frame, claim focus, note the changed boxes. In the
+    /// paint pass: draw what is marked.
     pub(crate) fn widget(&mut self, id: u16, r: Rect, sig: u32, draw: impl FnOnce(&mut Surface<'b>, Rect, bool)) {
         let i = self.idx;
         self.idx += 1;
         let tracked = i < MAX_WIDGETS;
-        // Past the table nothing is diffed and nothing is focusable.
-        let id = if tracked { id } else { NONE };
+        // Past the table nothing is diffed and nothing is focusable. A repeated id would make two widgets answer to
+        // one focus: the second is not focusable (and a bug in debug builds).
+        let dup = id != NONE && self.st.slots[..i.min(MAX_WIDGETS)].iter().any(|o| o.id == id);
+        debug_assert!(!dup, "duplicate widget id {id}");
+        let id = if tracked && !dup { id } else { NONE };
+        if self.paint {
+            if !tracked || self.marked >> i & 1 != 0 {
+                draw(self.s, r, id != NONE && self.st.focus == id);
+                self.s.clear_clip();
+            }
+            return;
+        }
         if id != NONE {
             if self.st.focus == NONE {
                 self.st.focus = id;
@@ -234,20 +366,20 @@ impl<'a, 'b> Ui<'a, 'b> {
         }
         let focus = id != NONE && self.st.focus == id;
         let sig = sig ^ (focus as u32).wrapping_mul(0x9E37_79B9) ^ rect_sig(r);
-        let old = (tracked && i < self.st.n).then(|| self.st.slots[i]);
-        if tracked {
-            self.st.slots[i] = Slot { id, rect: r, sig };
-        }
-        if old.is_some_and(|o| o.sig == sig && o.id == id) {
+        if !tracked {
+            self.mark_dirty(reach(id, r));
             return;
         }
-        if let Some(o) = old {
+        let old = (i < self.old_n).then(|| self.old[i]);
+        self.st.slots[i] = Slot { id, rect: r, sig };
+        if old.is_none_or(|o| o.sig != sig || o.id != id) {
+            self.marked |= 1 << i;
             // It moved, shrank or lost focus: what it covered before is repainted too.
-            self.clear(reach(o.id, o.rect));
+            if let Some(o) = old {
+                self.mark_dirty(reach(o.id, o.rect));
+            }
+            self.mark_dirty(reach(id, r));
         }
-        self.clear(reach(id, r));
-        draw(self.s, r, focus);
-        self.s.clear_clip();
     }
 }
 
