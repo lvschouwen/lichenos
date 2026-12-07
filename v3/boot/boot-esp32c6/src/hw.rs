@@ -207,6 +207,23 @@ pub fn rom_set_cpu_mhz(mhz: u32) {
     }
 }
 
+// ---- the crash-loop record in LP SRAM (boot_core::c6::BOOT_RECORD_AT) ----
+pub fn boot_record_read() -> Option<boot_core::c6::BootRecord> {
+    let mut b = [0u8; boot_core::c6::BOOT_RECORD_LEN];
+    for (i, w) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // SAFETY: LP SRAM words at the record's fixed address (word-aligned), reads; nothing else uses them.
+        w.copy_from_slice(&unsafe { rd(boot_core::c6::BOOT_RECORD_AT as usize + 4 * i) }.to_le_bytes());
+    }
+    boot_core::c6::BootRecord::from_bytes(&b)
+}
+
+pub fn boot_record_write(r: &boot_core::c6::BootRecord) {
+    for (i, w) in r.to_bytes().as_chunks::<4>().0.iter().enumerate() {
+        // SAFETY: as boot_record_read, writes.
+        unsafe { wr(boot_core::c6::BOOT_RECORD_AT as usize + 4 * i, u32::from_le_bytes(*w)) }
+    }
+}
+
 unsafe extern "C" {
     fn c6_jump(magic: u32, info: u32, entry: u32) -> !;
 }

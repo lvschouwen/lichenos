@@ -206,6 +206,64 @@ pub const fn dio_retry(qio: bool) -> Option<FlashReason> {
     }
 }
 
+// ---- the crash-loop record (rev-735 L5): LP SRAM, kept across system and watchdog resets ----
+/// LP SRAM (TRM "System and Memory": 16 KB at 0x5000_0000, soc.h SOC_RTC_DRAM_LOW) survives every reset but power-on;
+/// its top 16 bytes hold this record. Neither the ROM's boot path nor this firmware uses LP SRAM for anything else yet;
+/// the LP core will get the rest. A power-on leaves junk, which the magic and CRC turn into "no record".
+pub const BOOT_RECORD_AT: u32 = 0x5000_3FF0;
+pub const BOOT_RECORD_LEN: usize = 16;
+const RECORD_MAGIC: u32 = 0x5243_364C; // "L6CR"
+/// Watchdog resets in a row after which the stage parks instead of starting the kernel again: a kernel that crashes
+/// after its ID line must not look alive to the P4's boot check by printing that line every few seconds.
+pub const CRASH_LIMIT: u32 = 3;
+
+/// The reset reasons that are a watchdog (soc/esp32c6/include/soc/reset_reasons.h): MWDT0/1 and the RWDT on the core
+/// or the CPU, the RWDT on the whole system, the super watchdog.
+pub const fn is_watchdog_reset(reason: u32) -> bool {
+    matches!(reason, 0x07 | 0x08 | 0x09 | 0x0B | 0x0D | 0x10 | 0x11 | 0x12)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BootRecord {
+    /// Watchdog resets since the kernel last ran healthy.
+    pub watchdog_resets: u32,
+    pub last_reason: u32,
+}
+
+impl BootRecord {
+    pub fn to_bytes(&self) -> [u8; BOOT_RECORD_LEN] {
+        let mut b = [0u8; BOOT_RECORD_LEN];
+        b[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+        b[4..8].copy_from_slice(&self.watchdog_resets.to_le_bytes());
+        b[8..12].copy_from_slice(&self.last_reason.to_le_bytes());
+        let crc = crc32_le(0, &b[..12]);
+        b[12..16].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+    /// `None` for junk (a power-on) or a torn write.
+    pub fn from_bytes(b: &[u8; BOOT_RECORD_LEN]) -> Option<Self> {
+        let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        (w(0) == RECORD_MAGIC && w(12) == crc32_le(0, &b[..12]))
+            .then(|| BootRecord { watchdog_resets: w(4), last_reason: w(8) })
+    }
+}
+
+/// What the stage does with this boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootDecision {
+    Boot,
+    /// `CRASH_LIMIT` watchdog resets in a row: park, no ID line, the P4 recovers the C6.
+    CrashLoop,
+}
+
+/// The stage's step at entry: a watchdog reset counts, any other reset starts from zero (the kernel clears the count
+/// itself once it has run healthy, `BootRecord::default()`).
+pub fn next_boot(prev: Option<BootRecord>, reason: u32) -> (BootRecord, BootDecision) {
+    let n = if is_watchdog_reset(reason) { prev.map_or(0, |r| r.watchdog_resets).saturating_add(1) } else { 0 };
+    let rec = BootRecord { watchdog_resets: n, last_reason: reason };
+    (rec, if n >= CRASH_LIMIT { BootDecision::CrashLoop } else { BootDecision::Boot })
+}
+
 // ---- the UART ID line (the P4's boot check, plan decision d step 2) ----
 /// What the kernel reports about itself; the rest comes from the stage's BootInfo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +474,42 @@ mod tests {
     fn a_failed_qio_load_is_always_retried_on_dio() {
         assert_eq!(dio_retry(true), Some(FlashReason::QioReadBad));
         assert_eq!(dio_retry(false), None);
+    }
+
+    #[test]
+    fn watchdog_resets_in_a_row_park_the_stage() {
+        let (r, d) = next_boot(None, 1);
+        assert_eq!((r.watchdog_resets, d), (0, BootDecision::Boot), "power-on, no record");
+        let mut rec = None;
+        let mut seen = std::vec::Vec::new();
+        for _ in 0..4 {
+            let (r, d) = next_boot(rec, 9);
+            seen.push(d);
+            rec = BootRecord::from_bytes(&r.to_bytes());
+        }
+        assert_eq!(seen, [BootDecision::Boot, BootDecision::Boot, BootDecision::CrashLoop, BootDecision::CrashLoop]);
+        // a non-watchdog reset (power-on, software, the P4's EN) starts over; so does the kernel's healthy clear
+        assert_eq!(next_boot(rec, 3).0.watchdog_resets, 0);
+        assert_eq!(next_boot(Some(BootRecord::default()), 7).1, BootDecision::Boot);
+        for r in [0x07, 0x08, 0x09, 0x0B, 0x0D, 0x10, 0x11, 0x12] {
+            assert!(is_watchdog_reset(r), "{r:#x}");
+        }
+        for r in [0x01, 0x03, 0x05, 0x06, 0x0C, 0x0F, 0x14, 0x15, 0x16, 0x18] {
+            assert!(!is_watchdog_reset(r), "{r:#x}");
+        }
+    }
+
+    #[test]
+    fn a_junk_record_is_no_record() {
+        let b = BootRecord { watchdog_resets: 2, last_reason: 9 }.to_bytes();
+        assert_eq!(BootRecord::from_bytes(&b), Some(BootRecord { watchdog_resets: 2, last_reason: 9 }));
+        for i in 0..BOOT_RECORD_LEN {
+            let mut d = b;
+            d[i] ^= 4;
+            assert_eq!(BootRecord::from_bytes(&d), None, "byte {i}");
+        }
+        assert_eq!(BootRecord::from_bytes(&[0xFF; BOOT_RECORD_LEN]), None);
+        assert!(!SRAM.contains(BOOT_RECORD_AT, 16) && !KERNEL_MAP.ram.iter().any(|r| r.overlaps(BOOT_RECORD_AT, 16)));
     }
 
     #[test]

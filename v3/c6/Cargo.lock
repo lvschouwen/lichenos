@@ -11,8 +11,13 @@ name = "lichen-c6-kernel"
 version = "0.1.0"
 dependencies = [
  "boot-core",
+ "lichen-c6-sched",
  "lichen-link",
 ]
+
+[[package]]
+name = "lichen-c6-sched"
+version = "0.1.0"
 
 [[package]]
 name = "lichen-link"

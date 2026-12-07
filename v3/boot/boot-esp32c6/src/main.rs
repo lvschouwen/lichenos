@@ -56,6 +56,19 @@ extern "C" fn stage_main() -> ! {
     con.hex32(wdt_before[3]);
     con.put(b'\n');
     con.line("backlight: gpio15 high");
+    // rev-735 L5: a kernel that keeps dying to a watchdog after its ID line must not look alive to the P4
+    let (rec, decision) = c6::next_boot(hw::boot_record_read(), rst);
+    hw::boot_record_write(&rec);
+    con.puts("boot record: watchdog resets in a row ");
+    con.dec(rec.watchdog_resets);
+    con.put(b'\n');
+    if decision == c6::BootDecision::CrashLoop {
+        con.line("END c6 stage: crash loop (watchdog resets in a row), not starting the kernel");
+        con.line("LC6: parked, RWDT off (the P4 recovers the C6 through its ROM)");
+        Uart::drain();
+        hw::rwdt_off();
+        park()
+    }
     let (cpu_mhz, clock_ok) = clocks(&mut con);
     // SAFETY: PCR clock registers and SPI1's CLOCK register, reads.
     let flash_mhz = unsafe {

@@ -29,7 +29,10 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
 ## Boot flow
 
 1. ROM loads the stage (header DIO, 8 MB, as the esp_hosted bootloader: bytes 2-3 `02 30`).
-2. Stage: MWDT0/1 off, super watchdog auto-feed, RWDT 4 s (fed per flash chunk); backlight GPIO15 high.
+2. Stage: MWDT0/1 off, super watchdog auto-feed, RWDT 4 s (fed per flash chunk); backlight GPIO15 high. The
+   crash-loop record (16 B at the top of LP SRAM, 0x50003FF0, magic + CRC): a watchdog reset counts, any other reset
+   starts over, and at 3 in a row the stage prints `END c6 stage: crash loop` and parks without starting the kernel,
+   so a kernel that dies after its ID line does not look alive to the P4. The kernel clears the count after 10 s up.
 3. MSPI_FAST divider 6 (480/6 = 80 MHz once on the PLL); the HP regulator bias as IDF's `rtc_clk_init` (eFuse
    ACTIVE_HP/LP_DBIAS + 2, defaults 25/26; two eFuse read registers, never a write); CPU to the PLL, 160 MHz (BBPLL
    configured and calibrated only if the ROM left the CPU on XTAL). Only after that works: the ROM's SPI divider 1 and
@@ -43,8 +46,29 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
 6. The kernel is verified (SHA-256 required) while it is copied. Any failure over QIO is retried over DIO and
    reported as `qio-verify-failed`.
 7. RWDT 10 s, jump: a0 = `ENTRY_MAGIC`, a1 = the BootInfo (48 B, CRC-32).
-8. Kernel: measures the CPU clock (cycle counter against SYSTIMER), prints the ID line, then feeds the RWDT and prints
-   `c6 up s=N` every 10 s.
+8. Kernel: measures the CPU clock (cycle counter against SYSTIMER) and prints the ID line with interrupts off, then
+   starts the threads (below). Without a working tick it says `c6 sched: FAIL` and stays single-threaded.
+
+## Threads and watchdogs (increment 2)
+
+- `v3/c6/sched` (host-tested, no unsafe): a fixed table of 8 threads, priorities 0..15 (0 = idle), the highest ready
+  priority runs, least recently run first among equals, a 10 ms slice, sleep by absolute tick, block/wake (a wake that
+  outranks the current thread switches at once).
+- Tick: SYSTIMER alarm 0, 1 kHz, routed to CPU interrupt 9 on the PLIC (level, priority 2, threshold 1). mtvec is
+  vectored: 32 four-byte jumps to one trap path that saves a 144-byte frame on the thread's stack, runs the scheduler
+  on the kernel stack and resumes whichever frame it picks. Threads call yield, sleep and exit by `ecall`.
+- RWDT: re-armed to 1 s at the first tick and fed by every tick (interrupts alive). MWDT0 (TIMG0, 5 s, RESET_SYSTEM,
+  XTAL / 20000), armed at the first tick: fed by the tick only while the idle thread ran within the last 2 s, so a
+  thread that starves idle resets the chip about 7 s after idle last ran (reason 7). A dead tick resets through the
+  RWDT instead. A stray interrupt line is masked and counted (`stray=`).
+- Threads today: idle (0), load (1, 30 ms busy / 70 ms asleep), heartbeat (3): every 10 s
+  `c6 up s=.. ticks=.. sw=.. pre=.. load=..% wdt_miss=.. stray=.. stack_free=<idle>,<load>,<hb>` (bytes never
+  touched).
+- At start the heartbeat sleeps 5 ms and prints `c6 sched: running, first wake at tick N`: the vector, the first
+  switch, a sleep and its wake work.
+- Bench build `--features starve` (`target/kernel-c6-starve.bin`): load never sleeps, idle never runs after start;
+  expect an MWDT0 reset about 7 s after start, `rst=7` in the next ID line, twice more, and then the stage's
+  `boot record: watchdog resets in a row 3` and `END c6 stage: crash loop` (parked, no ID line, no `c6 up` ever).
 
 A stage that cannot boot prints `END c6 stage: no kernel: <why>`, switches the RWDT off and parks with the backlight on.
 
@@ -59,6 +83,6 @@ The diag line appears only on DIO. `boot_ms` is the time from chip reset to the 
 
 ## Still to come under #735
 
-Threads with priorities and timer preemption (esp-radio's `SchedulerImplementation`), MWDT0 under the scheduler, the
-crash record in LP SRAM, the diag channel, the memory-map doc (cache options for rev v0.2, IRAM per path), the §4
+esp-radio's `SchedulerImplementation` on top of the threads (runtime task creation with stacks from a pool, semaphores,
+queues, timers), the crash record in LP SRAM, the diag channel, the memory-map doc (cache options for rev v0.2, IRAM per path), the §4
 power note, XIP for the radio blobs, and the esp-radio passive scan spike.

@@ -1,0 +1,197 @@
+extern crate std;
+
+use super::*;
+use std::vec::Vec;
+
+/// Run `ticks` ticks from `start`, switching when due; returns who was current at each tick.
+fn run(s: &mut Sched, start: u64, ticks: u64) -> Vec<Tid> {
+    let mut out = Vec::new();
+    for now in start..start + ticks {
+        if s.tick(now) {
+            s.schedule(true);
+        }
+        out.push(s.current());
+    }
+    out
+}
+
+#[test]
+fn idle_runs_when_nothing_else_does() {
+    let mut s = Sched::new();
+    assert_eq!(s.current(), IDLE);
+    assert_eq!(run(&mut s, 0, 5), [IDLE; 5]);
+    assert_eq!(s.stats.idle_ticks, 5);
+    assert_eq!(s.stats.load_permille(), 0);
+}
+
+#[test]
+fn a_higher_priority_thread_preempts_at_once() {
+    let mut s = Sched::new();
+    let lo = s.spawn(1).unwrap();
+    assert_eq!(s.schedule(false), Some((IDLE, lo)));
+    let hi = s.spawn(5).unwrap();
+    assert_eq!(s.schedule(true), Some((lo, hi)), "spawn of a higher priority is due at once");
+    assert_eq!(s.stats.preemptions, 1);
+    // hi sleeps: lo runs again; at the wake tick hi takes over again
+    s.sleep_until(100, 105);
+    assert_eq!(s.schedule(false), Some((hi, lo)));
+    let seen = run(&mut s, 101, 6);
+    assert_eq!(&seen[..4], &[lo, lo, lo, lo]);
+    assert_eq!(seen[4], hi, "tick 105 wakes hi and switches");
+}
+
+#[test]
+fn equal_priorities_share_by_slice() {
+    let mut s = Sched::new();
+    let a = s.spawn(3).unwrap();
+    let b = s.spawn(3).unwrap();
+    s.schedule(false);
+    let first = s.current();
+    assert!(first == a || first == b);
+    let seen = run(&mut s, 0, 4 * SLICE_TICKS as u64);
+    let a_ticks = seen.iter().filter(|&&t| t == a).count();
+    let b_ticks = seen.iter().filter(|&&t| t == b).count();
+    assert_eq!(a_ticks + b_ticks, seen.len(), "idle never runs while two are ready");
+    assert!(a_ticks.abs_diff(b_ticks) <= SLICE_TICKS as usize, "{a_ticks} vs {b_ticks}");
+    // each run lasts one slice
+    let changes = seen.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(changes >= 3, "{changes} switches in 4 slices");
+}
+
+#[test]
+fn a_lower_priority_thread_waits_for_the_higher_one() {
+    let mut s = Sched::new();
+    let lo = s.spawn(1).unwrap();
+    let hi = s.spawn(2).unwrap();
+    s.schedule(false);
+    assert_eq!(s.current(), hi);
+    assert!(run(&mut s, 0, 50).iter().all(|&t| t == hi), "no slice for a lower priority");
+    s.block();
+    assert_eq!(s.schedule(false), Some((hi, lo)));
+    assert_eq!(s.wake(hi), Ok(true), "the wake of a higher one asks for a switch");
+    assert_eq!(s.schedule(true), Some((lo, hi)));
+    assert_eq!(s.wake(lo), Ok(false), "a ready lower one: no switch");
+}
+
+#[test]
+fn yield_goes_round_robin_and_alone_keeps_running() {
+    let mut s = Sched::new();
+    let a = s.spawn(2).unwrap();
+    s.schedule(false);
+    s.yield_now();
+    assert_eq!(s.schedule(false), None, "nobody else at its priority");
+    let b = s.spawn(2).unwrap();
+    assert_eq!(s.schedule(false), None, "equal priority does not preempt on spawn");
+    s.yield_now();
+    assert_eq!(s.schedule(false), Some((a, b)));
+    s.yield_now();
+    assert_eq!(s.schedule(false), Some((b, a)));
+}
+
+#[test]
+fn exit_frees_the_slot_and_idle_cannot_be_touched() {
+    let mut s = Sched::new();
+    let mut tids = Vec::new();
+    for p in 1..MAX_THREADS as u8 {
+        tids.push(s.spawn(p).unwrap());
+    }
+    assert_eq!(s.spawn(1), Err(SchedError::Full));
+    assert_eq!(s.spawn(0), Err(SchedError::Priority));
+    assert_eq!(s.spawn(MAX_PRIO + 1), Err(SchedError::Priority));
+    s.schedule(false);
+    let top = s.current();
+    assert_eq!(s.priority(top), Some(MAX_THREADS as u8 - 1));
+    s.exit(top).unwrap();
+    assert_eq!(s.state(top), State::Free);
+    let next = s.schedule(false).unwrap().1;
+    assert_eq!(s.priority(next), Some(MAX_THREADS as u8 - 2));
+    assert_eq!(s.exit(IDLE), Err(SchedError::BadThread));
+    assert_eq!(s.exit(top), Err(SchedError::BadThread), "already free");
+    assert_eq!(s.wake(Tid(99)), Err(SchedError::BadThread));
+    assert!(s.spawn(1).is_ok(), "the slot is reusable");
+}
+
+#[test]
+fn idle_never_sleeps_or_blocks() {
+    let mut s = Sched::new();
+    s.sleep_until(0, 100);
+    s.block();
+    assert_eq!(s.state(IDLE), State::Ready);
+    assert_eq!(s.schedule(false), None);
+}
+
+#[test]
+fn next_wake_is_the_earliest_sleeper() {
+    let mut s = Sched::new();
+    let a = s.spawn(1).unwrap();
+    let b = s.spawn(1).unwrap();
+    assert_eq!(s.next_wake(), None);
+    s.schedule(false);
+    let first = s.current();
+    s.sleep_until(0, 50);
+    s.schedule(false);
+    s.sleep_until(0, 30);
+    s.schedule(false);
+    assert_eq!(s.current(), IDLE);
+    assert_eq!(s.next_wake(), Some(30));
+    assert!(first == a || first == b);
+}
+
+#[test]
+fn load_is_sampled_from_idle_ticks() {
+    let st = Stats { ticks: 1000, idle_ticks: 250, switches: 0, preemptions: 0 };
+    assert_eq!(st.load_permille(), 750);
+    assert_eq!(Stats { ticks: 10, idle_ticks: 99, ..Default::default() }.load_permille(), 0);
+}
+
+#[test]
+fn stack_high_water() {
+    let mut st = [STACK_FILL; 64];
+    assert_eq!(stack_unused(&st, STACK_FILL), 256);
+    for w in st[40..].iter_mut() {
+        *w = 0;
+    }
+    assert_eq!(stack_unused(&st, STACK_FILL), 160);
+}
+
+/// Random operations (a small LCG, no dependency): the invariants hold after every step.
+#[test]
+fn random_operations_keep_the_invariants() {
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut rnd = |n: u64| {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (x >> 33) % n
+    };
+    let mut s = Sched::new();
+    let mut now = 0u64;
+    for _ in 0..20_000 {
+        match rnd(7) {
+            0 => {
+                let _ = s.spawn(1 + rnd(MAX_PRIO as u64) as u8);
+            }
+            1 => s.sleep_until(now, now + rnd(20)),
+            2 => s.block(),
+            3 => {
+                let _ = s.wake(Tid(rnd(MAX_THREADS as u64) as u8));
+            }
+            4 => {
+                let _ = s.exit(Tid(1 + rnd(MAX_THREADS as u64 - 1) as u8));
+            }
+            5 => s.yield_now(),
+            _ => {
+                now += 1;
+                s.tick(now);
+            }
+        }
+        s.schedule(true);
+        let cur = s.current();
+        // the current thread is ready, and nothing ready outranks it
+        assert_eq!(s.state(cur), State::Ready, "current {cur:?}");
+        let top = (0..MAX_THREADS)
+            .filter(|&i| s.state(Tid(i as u8)) == State::Ready)
+            .map(|i| s.priority(Tid(i as u8)).unwrap())
+            .max();
+        assert_eq!(top, s.priority(cur));
+        assert_eq!(s.state(IDLE), State::Ready);
+    }
+}

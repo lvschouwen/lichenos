@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The v3 ESP32-C6 firmware gate (#735): fmt, clippy -D warnings, the kernel's release build for riscv32imac, the packed
-# image parsed by boot-core and checked loadable by the C6 stage, its RAM window against boot_core::c6, a size line
-# and the licence check. v3/check.sh runs it. The pure contract (BootInfo, the ID line, the QE allowlist, the clock
+# The v3 ESP32-C6 firmware gate (#735): fmt, the scheduler's host tests, clippy -D warnings, the kernel's release
+# builds for riscv32imac (and the `starve` bench build), the packed image parsed by boot-core and checked loadable by
+# the C6 stage, the trap vector table, its RAM window against boot_core::c6, a size line and the licence check. v3/check.sh runs it. The pure contract (BootInfo, the ID line, the QE allowlist, the clock
 # maths) is host-tested in v3/boot (boot-core), which boot/check.sh runs.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -16,14 +16,32 @@ export LICHEN_C6_BUILD=${LICHEN_C6_BUILD:-$(git rev-parse --short=8 HEAD 2>/dev/
 step "rustfmt"
 cargo fmt --all -- --check
 
-step "clippy -D warnings (kernel, riscv32imac)"
-cargo clippy --locked -q -p lichen-c6-kernel --target $TARGET --target-dir target/clippy -- -D warnings
+step "host tests (lichen-c6-sched: priorities, round robin, preemption, sleep, the MWDT0 feed policy)"
+cargo test --locked -q -p lichen-c6-sched --target $HOST
+
+step "clippy -D warnings (kernel and sched for riscv32imac, sched on the host)"
+CL=(cargo clippy --locked -q --target-dir target/clippy)
+"${CL[@]}" -p lichen-c6-sched --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-c6-sched --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-kernel --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-kernel --features starve --target $TARGET -- -D warnings
 
 step "kernel build (release) and image"
 cargo build --locked -q --release -p lichen-c6-kernel --target $TARGET
 ELF=target/$TARGET/release/lichen-c6-kernel
 OUT=target/kernel-c6.bin
 ../boot/pack-c6.sh "$ELF" "$OUT"
+# the MWDT0 bench build (#735: the idle thread starves, MWDT0 must reset the chip)
+cargo build --locked -q --release -p lichen-c6-kernel --features starve --target $TARGET --target-dir target/starve
+../boot/pack-c6.sh target/starve/$TARGET/release/lichen-c6-kernel target/kernel-c6-starve.bin
+# mtvec is vectored: CPU interrupt n enters at trap_vectors + 4n, so the table is 32 four-byte jumps (norvc)
+dis=$("$SYSROOT_BIN/llvm-objdump" -d "$ELF") # whole, in a variable: an early-exiting reader would SIGPIPE it (pipefail)
+vec=$(awk '/<trap_vectors>:/{on=1;next} on&&/^$/{exit} on' <<<"$dis")
+[ "$(grep -c 'j[[:space:]].*<trap_common>' <<<"$vec")" -eq 32 ] && [ "$(awk '{print $2}' <<<"$vec" | awk 'length($0)!=8' | wc -l)" -eq 0 ] ||
+  { echo "trap_vectors is not 32 four-byte jumps to trap_common" >&2; exit 1; }
+"$SYSROOT_BIN/llvm-nm" "$ELF" | grep -q ' T trap_vectors$' || { echo "no trap_vectors" >&2; exit 1; }
+[ $((0x$("$SYSROOT_BIN/llvm-nm" "$ELF" | awk '$3=="trap_vectors"{print $1}') % 256)) -eq 0 ] || { echo "trap_vectors is not 256-aligned" >&2; exit 1; }
+echo "trap vectors: 32 x 4 B, 256-aligned"
 (cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$OUT" c6-kernel)
 HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 0230 ] || { echo "C6 kernel header bytes 2-3 are $HDR, want 0230" >&2; exit 1; }
