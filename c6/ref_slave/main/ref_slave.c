@@ -19,6 +19,7 @@
 #include "esp_partition.h"
 #include "esp_rom_md5.h"
 #include "esp_log.h"
+#include "bootloader_random.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -35,7 +36,12 @@
 #define TX_QUEUE       2
 #define RX_POLL_MS     250
 #define TX_WAIT_MS     2000       // a host that does not read a frame for this long is gone
-#define HOST_LOSS_MS   15000      // no valid frame for this long: the session is void
+// No valid frame for this long: the session is void and a fresh HELLO is required. An idle host therefore needs a
+// keepalive: a payload frame (IDENT_REQ or a diag echo; the host's carrier is empty when it has nothing to ack, so it
+// cannot serve) at least every 15 s. #636 must send one, or the link drops by itself while idle.
+#define HOST_LOSS_MS   15000
+// Host interrupt bit raised after slave_recover: the device's PKT_LEN and TOKEN1 counters restarted at 0
+#define HOSTINT_COUNTERS_RESET 7
 #define TASK_STACK     6144
 #define TASK_PRIORITY  5
 #define LINK_CHIP_C6   REF_CHIP_ESP32C6
@@ -79,7 +85,11 @@ static bool op_bl_get(void *ctx, uint8_t *display, uint8_t *keyboard)
 static uint32_t op_random(void *ctx)
 {
 	(void)ctx;
-	return esp_random();
+	// without the Wi-Fi/BT entropy source esp_random is only pseudo-random; the bootloader RNG feeds it while we draw
+	bootloader_random_enable();
+	uint32_t const r = esp_random();
+	bootloader_random_disable();
+	return r;
 }
 
 // MD5 over the running image as the C6 ROM would report it for the app part: image_len bytes from the partition start.
@@ -117,7 +127,9 @@ static void op_log(void *ctx, char const *msg)
 }
 
 // Puts the SDIO slave back at a clean state after the host stopped reading: queued frames and received data are
-// flushed, every receive buffer is loaded again
+// flushed, every receive buffer is loaded again. sdio_slave_reset zeroes PKT_LEN and TOKEN1 on this side only, so the
+// host's counters no longer match: it must reset its own (essl_reset_cnt on an ESP host) when it sees host interrupt
+// HOSTINT_COUNTERS_RESET, which is raised once the slave is running again, and then send a fresh HELLO.
 static void slave_recover(void)
 {
 	sdio_slave_stop();
@@ -130,6 +142,7 @@ static void slave_recover(void)
 		sdio_slave_recv_load_buf(h);
 	}
 	sdio_slave_start();
+	sdio_slave_send_host_int(HOSTINT_COUNTERS_RESET);
 }
 
 static bool op_tx(void *ctx, uint8_t const *frame, size_t len)
@@ -158,7 +171,7 @@ static bool recv_frame(uint8_t *frame, size_t *len)
 		sdio_slave_buf_handle_t h;
 		esp_err_t const r = sdio_slave_recv_packet(&h, pdMS_TO_TICKS(total ? TX_WAIT_MS : RX_POLL_MS));
 		if (r != ESP_OK && r != ESP_ERR_NOT_FINISHED) {
-			return false; // nothing yet (or a mid-packet stall: the next packet starts clean after the reset)
+			return false; // nothing yet, or a mid-packet stall: the partial packet is dropped and the next call starts afresh
 		}
 		size_t n = 0;
 		uint8_t const *src = sdio_slave_recv_get_buf(h, &n);
@@ -200,7 +213,7 @@ static void link_task(void *arg)
 
 static void radios_off(void)
 {
-	// The SX1262 stays in reset: GPIO1 low, level set before the pin becomes an output so it never glitches high
+	// The SX1262 stays in reset: GPIO1 low, level set before the pin becomes an output; gpio_reset_pin enables the pull-up first, so a short high pulse at start-up is possible (the SX1262 only needs low for the image life)
 	gpio_reset_pin(SX1262_RESET);
 	gpio_set_level(SX1262_RESET, 0);
 	gpio_set_direction(SX1262_RESET, GPIO_MODE_OUTPUT);

@@ -28,24 +28,22 @@ archives=$(awk '/^Archive member included/,/^Discarded input sections/' "$map" |
 for want in libesp_driver_sdio.a libesp_driver_ledc.a libmain.a; do
     grep -qx "$want" <<<"$archives" || { echo "ref_slave: $want is not linked; the map check is not reading the map" >&2; exit 1; }
 done
-bad=$(grep -E '^lib(esp_wifi|net80211|pp|phy|esp_phy|coexist|wpa_supplicant|bt|nimble|esp_coex|esp_hosted|esp_ieee802154|ieee802154|openthread|mesh|espnow|esp_netif|lwip|ble|btdm)\.a$|hosted|wifi|bluetooth|802154' <<<"$archives" || true)
+bad=$(grep -E '^lib(esp_wifi|net80211|pp|phy|esp_phy|coexist|wpa_supplicant|bt|nimble|esp_coex|esp_hosted|esp_ieee802154|ieee802154|openthread|mesh|espnow|esp_netif|lwip|ble|btdm|btbb|ble_app|btdm_app)\.a$|hosted|wifi|bluetooth|802154' <<<"$archives" || true)
 if [ -n "$bad" ]; then
     echo "ref_slave: radio code is linked:" >&2
     echo "$bad" >&2
     exit 1
 fi
 elf="$here/build/ref_slave.elf"
-if command -v riscv32-esp-elf-nm >/dev/null; then
-    syms=$(riscv32-esp-elf-nm "$elf" | grep -E ' [TtDdBb] (esp_wifi_init|esp_bt_controller_init|esp_phy_enable|esp_hosted_|esp_ieee802154_enable)' || true)
-    [ -z "$syms" ] || { echo "ref_slave: radio symbols are linked:" >&2; echo "$syms" >&2; exit 1; }
-fi
+# mandatory (the archive list alone misses renamed blobs): the toolchain comes with the IDF environment
+command -v riscv32-esp-elf-nm >/dev/null || { echo "ref_slave: riscv32-esp-elf-nm not found, cannot check symbols" >&2; exit 1; }
+syms=$(riscv32-esp-elf-nm "$elf" | grep -E ' [TtDdBb] (esp_wifi_|esp_bt_|esp_phy_|esp_hosted_|esp_ieee802154_|ble_|r_ble|btdm|bt_bb|coex_)' || true)
+[ -z "$syms" ] || { echo "ref_slave: radio symbols are linked:" >&2; echo "$syms" >&2; exit 1; }
 echo "ref_slave: ok, $(wc -l <<<"$archives") archives linked, none a radio"
 
 echo "== ref_slave: c6img bundle size (limit 2 MB)"
-if command -v cargo >/dev/null; then
-    bundle=$(mktemp "${TMPDIR:-/tmp}/ref_slave.XXXXXX.c6img")
-    trap 'rm -f "$bundle"' EXIT
-    (cd "$repo/v3/bench" && cargo run -q --locked -- c6img pack "$here/build" -o "$bundle")
-else
-    echo "note: cargo not installed, c6img pack skipped; app image: $(stat -c %s "$here/build/ref_slave.bin") B" >&2
-fi
+# cargo is part of the v3 toolchain every gate host has; the v2 gate now needs it for this step too
+command -v cargo >/dev/null || { echo "ref_slave: cargo not found, c6img pack cannot report the bundle size" >&2; exit 1; }
+bundle=$(mktemp "${TMPDIR:-/tmp}/ref_slave.XXXXXX.c6img")
+trap 'rm -f "$bundle"' EXIT
+(cd "$repo/v3/bench" && cargo run -q --locked -- c6img pack "$here/build" -o "$bundle")

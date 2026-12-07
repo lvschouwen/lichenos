@@ -24,6 +24,11 @@
 //     reply op|0x80, <status>, <display% applied>, <keyboard% applied>; status 0 = ok, 1 = refused, 2 = read-back
 //     unavailable (the percentages are 0xFF).
 //   control (0): IDENT_REQ is answered with IDENT.
+// A DUP_SEQ or SKIP_SEQ hook is armed before its own status reply is built, so that reply is the frame duplicated or
+// skipped.
+// After a transmit timeout (the host stopped reading for 2 s) the slave resets its SDIO counters (PKT_LEN, TOKEN1):
+// the host must reset its own (essl_reset_cnt) on host interrupt 7 and send a fresh HELLO.
+// An idle host must send a payload frame at least every 15 s (host-loss), a carrier will not do.
 // The hooks exist only while a session is up (the diag channel needs one) and are cleared with every new session.
 #pragma once
 
