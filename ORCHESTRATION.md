@@ -58,9 +58,8 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-06 ~20:05, before /clear)
-- Full open state: the latest comment on #724 (merged lanes, #722 in review, wave 2 dispatch list, owner tasks). Objective: the Core Release (#724, milestone "Core Release").
-- v3 = 36bbb04a (#722 and the #624 security follow-up merged since). Hold: no flash/deploy/OTA until C1 works (load-ram allowed for C0/C1 dev); then ONE combined P4/C6 session (order and owner answers on #642).
-- In flight: none. Wave 2 is ready to dispatch (list on #724).
-- Graph: v3 graph default (`--graph graphify-v3/src/graphify-out/graph.json`); refresh after each v3 merge (.claude/docs/graphify.md).
-- v3 merges: push the reviewed slot's HEAD to v3 (pre-push gate runs there); a long gate drops SSH, so verify origin/v3 and retry. Then detach and `agent-wt release`; the owner deletes merged branches.
+## Live (2026-12-07, wave 2 running)
+- Full open state: #724 (wave table in the 2026-12-07 comment). v3 = 36bbb04a. Hold: no flash/OTA until C1 works.
+- Running (lichen-implementer, base 36bbb04a): impl-624d wt-2 feat/624-kernel-dispatch (Opus), impl-720 wt-3 feat/720-c6-recovery (Opus), impl-723 wt-4 feat/723-c-ref-slave, impl-630 wt-5 feat/630-fat-service, impl-627 wt-6 feat/627-rust-sdk, impl-725 wt-7 fix/725-bench-cli-prod.
+- Merge order: #725, #630, #627, #723, then #624d and #720 (lichen-reviewer pass each). Registry files: v3/Cargo.toml, Cargo.lock, THIRD_PARTY_NOTICES.txt, kernel main.rs mod list, v3/check.sh.
+- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. v3 merges: push the reviewed slot's HEAD to v3; a long gate drops SSH, verify origin/v3 and retry.
