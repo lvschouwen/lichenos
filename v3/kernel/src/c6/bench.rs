@@ -12,7 +12,8 @@
 //!   115200); after the last it is never released (it stays in its ROM loader; `c6 status` says `c6=dirty`) until a
 //!   write verifies or the P4 resets (`c6` module doc).
 //! - `c6 log <s>` copies the C6's UART for `s` seconds (at most `c6bench::LOG_MAX_S`) without touching the C6, then
-//!   ends with `c6log end` and `ok`: a boot that takes longer than `LOG_MS` (a crash loop, #735) stays visible.
+//!   ends with `c6log end`, the `c6status` record and `ok` (a bench c6 reply needs a record): a boot that takes longer
+//!   than `LOG_MS` (a crash loop, #735) stays visible.
 use super::jobs::{Kind, RomJob, Step};
 use super::link::{Link, BASE_BAUD};
 use super::sdio;
@@ -349,9 +350,10 @@ impl Bench {
     fn report(&mut self, f: Final) {
         let (kind, r) = match f {
             Final::Sdio(r) => return r.map_or_else(reply_err, |_| kprintln!("ok")),
+            // the bench tool's c6 reply needs a record before `ok` (lichen-bench C6_END): the status record ends it
             Final::Log => {
                 kprintln!("c6log end dropped={}", self.log.dropped);
-                return kprintln!("ok");
+                return self.status();
             }
             Final::Rom(k, r) => (k, r),
         };
