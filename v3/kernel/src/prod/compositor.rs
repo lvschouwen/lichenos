@@ -313,6 +313,9 @@ fn matches_scene(fb: &ScanoutBuf, comp: &Compositor, mem: &[Option<(u32, Surface
     })
 }
 
+/// `comp.correct` checks one compose in this many.
+const CORRECT_EVERY: u32 = 16;
+
 /// A `Canvas` that times its fills and blits (the PERF split of a compose).
 struct Timed<'c, C: Canvas> {
     inner: &'c mut C,
@@ -376,8 +379,11 @@ fn compose(s: &mut State, back: usize) -> Option<bool> {
         let t2 = crate::timebase::now_us();
         *tears += (torn || scanning([fb0, fb1], back)) as u32;
         // What is about to be shown must be the scene, not a stale or partial one (buffer age, team-lead 2026-12-07).
-        correct.0 += 1;
-        correct.1 += !matches_scene([&*fb0, &*fb1][back], comp, mem) as u32;
+        // Every CORRECT_EVERY-th compose only (team-lead, bench dfd049e1: an every-compose check cost 7.6 ms).
+        if composes.is_multiple_of(CORRECT_EVERY) {
+            correct.0 += 1;
+            correct.1 += !matches_scene([&*fb0, &*fb1][back], comp, mem) as u32;
+        }
         // The buffer on the glass must be as it was when its flip landed: nothing drew into it.
         if let Some((b, crc)) = *front {
             front_checks.0 += 1;
