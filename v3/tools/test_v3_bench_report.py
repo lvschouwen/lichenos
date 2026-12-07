@@ -217,8 +217,8 @@ PROD0 = os.path.join(HERE, "fixtures", "prod-0apps.log")
 
 
 class ProdIdleTests(unittest.TestCase):
-    """The fixture prod-0apps.log is SYNTHETIC (the 9-app capture with the apps removed); the combined flash replaces
-    it with a real capture."""
+    """The fixture prod-0apps.log is a real capture: a load-ram of prod de735c3a on the badge (#711, the combined
+    P4+C6 session of 2026-12-07)."""
 
     def text(self):
         with open(PROD0, encoding="utf-8") as f:
@@ -249,7 +249,7 @@ class ProdIdleTests(unittest.TestCase):
         self.assertIn("kernel ready with 0 apps (want 9)", rep.verdict_prod(rep.parse_prod(self.text())))
 
     def test_a_stop_line_or_a_missing_ready_fails(self):
-        t = self.text().replace("load-ram: followed", "KERNEL STOP x\nload-ram: followed")
+        t = self.text().replace("kernel: healthy for", "KERNEL STOP x\nkernel: healthy for")
         self.assertTrue(any(p.startswith("stop line") for p in self.problems(t)))
         self.assertIn("no 'kernel ready'", self.problems(self.text().replace("kernel ready", "kernel not ready")))
 
