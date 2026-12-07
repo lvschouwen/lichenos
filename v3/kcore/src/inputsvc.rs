@@ -221,6 +221,18 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         }
     }
 
+    /// The tag `connect_tagged` gave `id`, if it is connected.
+    pub fn tag(&self, id: ClientId) -> Option<u8> {
+        self.clients.iter().flatten().find(|c| c.id == id).map(|c| c.tag)
+    }
+
+    /// Forget the keyboard's state (keys down, a running Esc hold): the keyboard stopped, so releases will never come.
+    pub fn reset_keys(&mut self) {
+        self.held = 0;
+        self.esc_since = None;
+        self.esc_fired = false;
+    }
+
     pub fn stats(&self) -> Stats {
         let dropped = self.clients.iter().flatten().map(|c| c.dropped).fold(0u32, |a, b| a.saturating_add(b));
         Stats { unfocused: self.unfocused, touch: self.touch, dropped }
