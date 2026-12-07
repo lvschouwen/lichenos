@@ -165,7 +165,17 @@ fn random_operations_keep_the_invariants() {
     let mut s = Sched::new();
     let mut now = 0u64;
     for _ in 0..20_000 {
-        match rnd(7) {
+        match rnd(10) {
+            7 => {
+                let d = rnd(3);
+                s.wait(now, rnd(3) as u16, (d > 0).then(|| now + d * 5));
+            }
+            8 => {
+                let _ = s.notify(rnd(3) as u16);
+            }
+            9 => {
+                let _ = s.set_priority(Tid(1 + rnd(MAX_THREADS as u64 - 1) as u8), 1 + rnd(MAX_PRIO as u64) as u8);
+            }
             0 => {
                 let _ = s.spawn(1 + rnd(MAX_PRIO as u64) as u8);
             }
@@ -194,4 +204,93 @@ fn random_operations_keep_the_invariants() {
         assert_eq!(top, s.priority(cur));
         assert_eq!(s.state(IDLE), State::Ready);
     }
+}
+
+#[test]
+fn notify_wakes_the_highest_priority_waiter_then_the_longest_waiting() {
+    let mut s = Sched::new();
+    let lo = s.spawn(2).unwrap();
+    let hi = s.spawn(4).unwrap();
+    let lo2 = s.spawn(2).unwrap();
+    // each waits on queue 7 in turn
+    for _ in 0..3 {
+        s.schedule(false);
+        s.wait(0, 7, None);
+    }
+    s.schedule(false);
+    assert_eq!(s.current(), IDLE);
+    assert_eq!(s.waiters(7), 3);
+    assert_eq!(s.notify(7), Some(true), "hi outranks idle");
+    assert_eq!(s.state(hi), State::Ready);
+    s.schedule(true);
+    assert_eq!(s.current(), hi);
+    assert_eq!(s.notify(7), Some(false), "a priority-2 waiter does not outrank hi");
+    let first = [lo, lo2].into_iter().find(|&t| s.state(t) == State::Ready).unwrap();
+    assert_eq!(s.notify(7), Some(false));
+    assert_eq!(s.notify(7), None, "nobody left: a no-op");
+    assert_eq!(s.waiters(7), 0);
+    // the one that started waiting first was woken first
+    assert_eq!(first, lo);
+}
+
+#[test]
+fn a_wait_deadline_wakes_at_its_tick_and_other_queues_stay() {
+    let mut s = Sched::new();
+    let a = s.spawn(3).unwrap();
+    let b = s.spawn(2).unwrap();
+    s.schedule(false);
+    assert_eq!(s.current(), a);
+    s.wait(10, 1, Some(15));
+    s.schedule(false);
+    assert_eq!(s.current(), b);
+    s.wait(10, 2, None);
+    s.schedule(false);
+    assert_eq!(s.next_wake(), Some(15));
+    assert_eq!(s.notify(9), None, "another queue");
+    let seen = run(&mut s, 11, 5);
+    assert_eq!(&seen[..3], &[IDLE, IDLE, IDLE]);
+    assert_eq!(seen[4], a, "tick 15 times out a's wait");
+    assert!(matches!(s.state(b), State::Waiting { queue: 2, until: None }));
+    // a deadline in the past is a yield
+    s.wait(20, 3, Some(20));
+    assert_eq!(s.state(a), State::Ready);
+    // wake() also ends a wait
+    assert_eq!(s.wake(b), Ok(false));
+    assert_eq!(s.state(b), State::Ready);
+}
+
+#[test]
+fn set_priority_reevaluates_preemption() {
+    let mut s = Sched::new();
+    let a = s.spawn(3).unwrap();
+    let b = s.spawn(2).unwrap();
+    s.schedule(false);
+    assert_eq!(s.current(), a);
+    assert_eq!(s.set_priority(b, 5), Ok(true), "b now outranks the running a");
+    assert_eq!(s.schedule(true), Some((a, b)));
+    assert_eq!(s.set_priority(b, 1), Ok(true), "the running b fell below a");
+    assert_eq!(s.schedule(true), Some((b, a)));
+    assert_eq!(s.set_priority(a, 4), Ok(false));
+    assert_eq!(s.priority(a), Some(4));
+    assert_eq!(s.set_priority(a, 0), Err(SchedError::Priority));
+    assert_eq!(s.set_priority(IDLE, 3), Err(SchedError::BadThread));
+}
+
+#[test]
+fn us_deadlines_never_wake_early() {
+    // 1 kHz: the current tick may be nearly over, so a wait of u us needs ceil(u / 1000) + 1 ticks
+    assert_eq!(deadline_after_us(100, 0, 1000), 101);
+    assert_eq!(deadline_after_us(100, 1, 1000), 102);
+    assert_eq!(deadline_after_us(100, 1000, 1000), 102);
+    assert_eq!(deadline_after_us(100, 1001, 1000), 103);
+    for us in [1u64, 999, 1000, 1001, 123_456] {
+        for into in [0u64, 1, 500, 999] {
+            // the tick `now` started `into` us ago; the wake happens at the start of the deadline tick
+            let d = deadline_after_us(100, us, 1000);
+            let wake_at = (d - 100) * 1000 - into;
+            assert!(wake_at >= us, "us {us} into {into}: woke after {wake_at}");
+        }
+    }
+    assert_eq!(deadline_at_us(50, 50_000, 49_000, 1000), 50, "in the past: now");
+    assert_eq!(deadline_at_us(50, 50_000, 52_500, 1000), 54);
 }

@@ -32,6 +32,11 @@ pub enum State {
     Sleeping(u64),
     /// Until `wake`.
     Blocked,
+    /// On wait queue `queue` until a `notify` picks it, or until tick `until` (esp-radio's wait queues).
+    Waiting {
+        queue: u16,
+        until: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,9 +55,11 @@ struct Slot {
     prio: u8,
     /// `Sched::seq` when it last got the CPU: the least recent wins among equals.
     last_run: u32,
+    /// `Sched::seq` when it started waiting: among equal priorities `notify` wakes the longest waiter.
+    since: u32,
 }
 
-const FREE: Slot = Slot { state: State::Free, prio: 0, last_run: 0 };
+const FREE: Slot = Slot { state: State::Free, prio: 0, last_run: 0, since: 0 };
 
 /// Counters for the diag line (directive §7: CPU load, scheduler activity).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -97,7 +104,7 @@ impl Sched {
     /// The idle thread is slot 0 and current.
     pub const fn new() -> Self {
         let mut slots = [FREE; MAX_THREADS];
-        slots[0] = Slot { state: State::Ready, prio: PRIO_IDLE, last_run: 0 };
+        slots[0] = Slot { state: State::Ready, prio: PRIO_IDLE, last_run: 0, since: 0 };
         Sched {
             slots,
             current: IDLE,
@@ -127,7 +134,7 @@ impl Sched {
             return Err(SchedError::Priority);
         }
         let i = (1..MAX_THREADS).find(|&i| self.slots[i].state == State::Free).ok_or(SchedError::Full)?;
-        self.slots[i] = Slot { state: State::Ready, prio, last_run: self.seq };
+        self.slots[i] = Slot { state: State::Ready, prio, last_run: self.seq, since: 0 };
         if prio > self.slots[self.current.0 as usize].prio {
             self.pending = true;
         }
@@ -189,7 +196,7 @@ impl Sched {
     /// caller should switch at the end of the ISR (esp-radio's yield_task_from_isr).
     pub fn wake(&mut self, t: Tid) -> Result<bool, SchedError> {
         let i = self.live(t)?;
-        if matches!(self.slots[i].state, State::Blocked | State::Sleeping(_)) {
+        if matches!(self.slots[i].state, State::Blocked | State::Sleeping(_) | State::Waiting { .. }) {
             self.slots[i].state = State::Ready;
         }
         let preempt = self.slots[i].state == State::Ready && self.slots[i].prio > self.cur_prio();
@@ -211,7 +218,9 @@ impl Sched {
             self.stats.idle_ticks += 1;
         }
         for s in self.slots.iter_mut() {
-            if matches!(s.state, State::Sleeping(t) if t <= now) {
+            if matches!(s.state, State::Sleeping(t) if t <= now)
+                || matches!(s.state, State::Waiting { until: Some(t), .. } if t <= now)
+            {
                 s.state = State::Ready;
             }
         }
@@ -272,9 +281,86 @@ impl Sched {
         Some((from, next))
     }
 
-    /// The earliest sleeper's wake tick (tickless idle, later).
+    /// The earliest sleeper's or waiter's wake tick (tickless idle, later).
     pub fn next_wake(&self) -> Option<u64> {
-        self.slots.iter().filter_map(|s| if let State::Sleeping(t) = s.state { Some(t) } else { None }).min()
+        self.slots
+            .iter()
+            .filter_map(|s| match s.state {
+                State::Sleeping(t) | State::Waiting { until: Some(t), .. } => Some(t),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// The current thread waits on `queue` until a `notify` or tick `until` (`None`: no deadline). A deadline not in
+    /// the future is a yield: the caller re-checks its condition, as after any wake (esp-radio's Compat types loop).
+    pub fn wait(&mut self, now: u64, queue: u16, until: Option<u64>) {
+        if self.current == IDLE {
+            return;
+        }
+        if until.is_some_and(|t| t <= now) {
+            self.yield_now();
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let i = self.current.0 as usize;
+        self.slots[i].state = State::Waiting { queue, until };
+        self.slots[i].since = self.seq;
+        self.pending = true;
+    }
+
+    /// Wake the highest-priority waiter on `queue` (the longest waiting among equals). `Some(true)` when it outranks
+    /// the current thread (switch at the end of the ISR: esp-radio's higher_prio_task_waken), `None` when nobody waits
+    /// (a no-op: callers check their condition under their own lock before waiting, so no wake is lost).
+    pub fn notify(&mut self, queue: u16) -> Option<bool> {
+        let mut best: Option<usize> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            if !matches!(s.state, State::Waiting { queue: q, .. } if q == queue) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    let b = &self.slots[b];
+                    s.prio > b.prio || (s.prio == b.prio && (b.since.wrapping_sub(s.since) as i32) > 0)
+                }
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+        let i = best?;
+        self.slots[i].state = State::Ready;
+        let preempt = self.slots[i].prio > self.cur_prio();
+        if preempt {
+            self.pending = true;
+        }
+        Some(preempt)
+    }
+
+    /// Threads waiting on `queue` (a queue may only be deleted when this is 0).
+    pub fn waiters(&self, queue: u16) -> usize {
+        self.slots.iter().filter(|s| matches!(s.state, State::Waiting { queue: q, .. } if q == queue)).count()
+    }
+
+    /// Change a thread's priority (esp-radio's set_task_priority). True when a switch is due: the current thread fell
+    /// below a ready one, or a ready one rose above it.
+    pub fn set_priority(&mut self, t: Tid, prio: u8) -> Result<bool, SchedError> {
+        if prio == PRIO_IDLE || prio > MAX_PRIO {
+            return Err(SchedError::Priority);
+        }
+        let i = self.live(t)?;
+        self.slots[i].prio = prio;
+        let cur = self.cur_prio();
+        let due = self
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(j, s)| s.state == State::Ready && j != self.current.0 as usize && s.prio > cur);
+        if due {
+            self.pending = true;
+        }
+        Ok(due)
     }
 }
 
@@ -284,6 +370,23 @@ pub fn stack_unused(words: &[u32], fill: u32) -> usize {
 }
 
 pub const STACK_FILL: u32 = 0xC6C6_5A5A;
+
+/// The tick deadline for a wait of `us` microseconds from tick `now` at `hz`, never early: ticks are counted from the
+/// interrupt, and the current tick may be nearly over, so one tick is added to the rounded-up count.
+pub const fn deadline_after_us(now: u64, us: u64, hz: u32) -> u64 {
+    let per_tick = 1_000_000 / hz as u64;
+    now + us.div_ceil(per_tick) + 1
+}
+
+/// The tick deadline for an absolute time `target_us` when tick `now` began at `now_us` (both on SYSTIMER, the clock
+/// esp-radio's `now()` must share with its wake-ups); a target in the past is `now` (a yield).
+pub const fn deadline_at_us(now: u64, now_us: u64, target_us: u64, hz: u32) -> u64 {
+    if target_us <= now_us {
+        now
+    } else {
+        deadline_after_us(now, target_us - now_us, hz)
+    }
+}
 
 #[cfg(test)]
 mod tests;
