@@ -686,15 +686,19 @@ impl<const P: usize> Router<P> {
 
     /// The services' deferred replies and signals, and signals that found no room before.
     pub fn poll(&mut self, svc: &mut impl Services, port: &mut impl Port) {
-        let mut rejected = [None; CONN_MAX];
+        // one slot per place: a service can answer each held call once per poll
+        let mut rejected = [None; P];
         let mut n = 0;
         svc.poll(&mut |s, e| match e {
             SvcEvent::Reply { p, len, give } => {
-                if let Some(W::Held { rx, own, .. }) = self.waits.get(p).map(|w| w.w) {
-                    if let (Some(g), Some(slot)) = (self.svc_reply(p, rx, len, give, own, port), rejected.get_mut(n)) {
-                        *slot = Some((s, g));
-                        n += 1;
-                    }
+                // a call cancelled meanwhile is no longer Held: the handle the service gave is still the service's
+                let g = match self.waits.get(p).map(|w| w.w) {
+                    Some(W::Held { rx, own, .. }) => self.svc_reply(p, rx, len, give, own, port),
+                    _ => give.is_some().then_some(give),
+                };
+                if let (Some(g), Some(slot)) = (g, rejected.get_mut(n)) {
+                    *slot = Some((s, g));
+                    n += 1;
                 }
             }
             SvcEvent::Signal { conn } => {

@@ -180,6 +180,17 @@ pub const fn spawn_limits(parent: Limits, child_asked: &Manifest, child_origin: 
 /// Every defined service id as a `services` bit.
 const SERVICES_ALL: u32 = 1 << id::SYSTEM | 1 << id::PROC | 1 << id::FS | 1 << id::GFX | 1 << id::INPUT | 1 << id::ECHO;
 
+/// The services an app loaded from SD may ask for: every real one; never the kernel's echo test service (#753 L3).
+pub const SD_SERVICES: u32 = SERVICES_ALL & !(1 << id::ECHO);
+
+/// The services an app gets: what it asks for, cut to its origin's ceiling like `effective_caps` (#753 L3).
+pub const fn effective_services(asked: u32, origin: Origin) -> u32 {
+    match origin {
+        Origin::System => asked & SERVICES_ALL,
+        Origin::Sd => asked & SD_SERVICES,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Manifest<'a> {
     pub abi: u32,
@@ -310,6 +321,15 @@ mod tests {
         let mut m = b;
         m[0] ^= 1;
         assert_eq!(Manifest::decode(&m[..n]), Err(WireError::Header));
+    }
+
+    #[test]
+    fn sd_apps_never_get_the_echo_service() {
+        let asked = SERVICES_ALL | 1 << 20;
+        assert_eq!(effective_services(asked, Origin::System), SERVICES_ALL);
+        let sd = effective_services(asked, Origin::Sd);
+        assert_eq!(sd & 1 << id::ECHO, 0);
+        assert_eq!(sd, SERVICES_ALL & !(1 << id::ECHO));
     }
 
     #[test]
