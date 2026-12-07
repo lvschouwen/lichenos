@@ -59,10 +59,15 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
-## Live (2026-12-07 ~06:35, before /clear)
-- Full open state: the 2026-12-07 ~06:35 comment on #724 (lane table, review states, next steps).
-- #726 (agent-bench) is committed on main (71d78627, 08e9be8e), NOT pushed: rev-726 delta review, then the full check on 08e9be8e, push, close, tell impl-648p/impl-720 it is live.
-- Running: impl-630 wt-5, impl-723 wt-4, impl-624d wt-2, impl-648p wt-8 (review fixes, new commits, then delta reviews), impl-627 wt-6, impl-720 wt-3. Reviewers rev-630, rev-723, rev-726. Check ListAgents first.
-- Merge order: #630, #627, #723, then #624d and #720. Registry files: v3/Cargo.toml, Cargo.lock, THIRD_PARTY_NOTICES.txt, kernel main.rs mod list, v3/check.sh.
-- Bench: badge on 898529e2, S2-S5 left. Agents' lichen-bench installed at 898529e2. lichen-bench (main) = wt-1/v3/bench/target/release/lichen-bench.
+## Worktree pool (owner, 2026-12-07, #729)
+- Main owns the slots (`agent-wt`). At most 2 idle warm slots; add a slot only for a parallel lane. One owner per slot; `agent-wt done` right after the merge, then reuse the slot with `agent-wt reset`.
+- Keep the build caches: no routine `cargo clean`, no shared CARGO_TARGET_DIR and no sccache server across slots (contention, one slot's output served to another). ccache stays shared.
+- Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
+- Never discard dirty or unmerged work in a slot without assessing it first.
+
+## Live (2026-12-07 ~07:00)
+- Full open state: the latest comment on #724.
+- #726 is merged on main (19cabb64); the agent badge route is live. impl-648p holds or claims the badge for #648 Phase B; impl-720 claims it afterwards.
+- Merging to v3, one at a time: #723 (wt-4, rebased, v2 gate running), then #630 (wt-5, stacked on #723, v3 gate green), #627 (wt-6, stacked on #630), #624 (wt-2, ok at 0093db2d). Push from the slot with `git -C <slot> push origin HEAD:v3`, then `agent-wt done`.
+- Bench: badge on 898529e2, S2-S5 left. Agents' lichen-bench installed at 898529e2 (0555, sha in .source). lichen-bench (main) = wt-1/v3/bench/target/release/lichen-bench.
 - Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. v3 merges need a review record; a long gate drops SSH, verify origin/v3 and retry.
