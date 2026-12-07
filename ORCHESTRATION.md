@@ -65,11 +65,13 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~08:15)
-- Full open state: the latest comment on #724. On v3 since: #723, #630, #627, #720 (7709de1f).
-- impl-720 benches #720 (c6-dev image) through `tools/agent-bench.sh` from wt-3 (detached at 7709de1f, claimed 720), then puts the badge back on v3 prod. Release wt-3 after its report.
-- #624 (wt-2, 0093db2d, 8 behind v3): delta review by rev-624d, then rebase, gate, push from the slot with `git -C <slot> push origin HEAD:v3`.
+## Live (2026-12-07 ~08:45)
+- Full open state: the latest comment on #724. On v3 since: #723, #630, #627, #720 (7709de1f), #624 (eb920873).
+- impl-720 builds #732 (c6 console words through agent-bench: reply schema, no retry) in wt-3. After the merge, main changes guard-badge.sh and reinstalls the agents' lichen-bench; then the #720 bench (check that c6img holds an IDF bundle first).
+- Bench debt for the next session: #624 and #623 check-b hostile rows on a v3 image with eb920873; the badge still runs 898529e2.
+- A rebase changes SHAs, so the push needs a fresh rebase review record (`review.py add`, like rev-624-trunk); `extend` refuses it.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`).
 - #648 experiment parked: local branch exp/648-prefetch kept, not for merge.
 - Bench: lichen-bench (main) = wt-1/v3/bench/target/release/lichen-bench, so keep wt-1. Agents' lichen-bench installed at 898529e2.
+- Pool: wt-1 (main bench tool), wt-2 (idle, warm v3 at eb920873), wt-3 (#732).
 - Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. v3 merges need a review record; a long gate drops SSH, verify origin/v3 and retry.
