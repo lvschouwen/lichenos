@@ -216,6 +216,12 @@ impl Kbd {
         let Ok(b) = d else {
             self.failures = self.failures.saturating_add(1);
             self.fail_run = self.fail_run.saturating_add(1);
+            // A failed FIFO read may have popped the entry before the bus gave out: that event is gone, possibly a
+            // release. Resync the consumer now rather than leave a key held.
+            if matches!(self.phase, Phase::Drain(_)) {
+                self.release_all(now, q);
+                q.flag_overflow();
+            }
             // One failure proves nothing (the chip keeps a held key); a run of them means nobody will see its release.
             if self.fail_run >= FAIL_RELEASE {
                 self.release_all(now, q);
@@ -336,6 +342,8 @@ mod tests {
         fail_next: u8,
         /// Every read returns 0 and every write succeeds: SDA stuck low reads as ACK and zeros.
         stuck: bool,
+        /// The next FIFO read pops its entry and then fails on the wire.
+        lose_event: bool,
         /// An event that lands when INT_STAT is cleared (between the driver's count and its clear).
         late: Option<u8>,
     }
@@ -349,6 +357,7 @@ mod tests {
                 extra: 0,
                 fail_next: 0,
                 stuck: false,
+                lose_event: false,
                 late: None,
             }
         }
@@ -392,6 +401,11 @@ mod tests {
                 }
                 ([r], 1) => Ok(match *r {
                     reg::KEY_LCK_EC => (self.fifo.len() as u8 + self.extra) & 0x0F,
+                    reg::KEY_EVENT_A if self.lose_event => {
+                        self.lose_event = false;
+                        self.fifo.pop_front();
+                        return Err(Error::Timeout);
+                    }
                     reg::KEY_EVENT_A => self.fifo.pop_front().unwrap_or(0),
                     r => self.regs[r as usize],
                 }),
@@ -505,6 +519,20 @@ mod tests {
     }
 
     #[test]
+    fn a_fifo_read_that_fails_after_the_pop_resyncs_at_once() {
+        let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
+        drive(&mut k, &mut c, &mut q, 0, 20);
+        c.press(0x80 | 7);
+        drive(&mut k, &mut c, &mut q, 20, 40);
+        assert_eq!(drain(&mut q), [(7, true)]);
+        c.fifo.push_back(7); // the release, which the failing read will swallow
+        c.lose_event = true;
+        drive(&mut k, &mut c, &mut q, 40, 60);
+        assert_eq!(drain(&mut q), [(7, false)], "released by the resync, not left held");
+        assert!(q.take_overflow());
+    }
+
+    #[test]
     fn a_chip_dropping_events_resyncs_the_consumer() {
         let (mut k, mut c, mut q) = (Kbd::new(false), Chip::new(), Queue::<16>::new());
         drive(&mut k, &mut c, &mut q, 0, 20);
@@ -599,6 +627,7 @@ mod tests {
         c.extra = 3; // the count says four, the FIFO holds one
         drive(&mut k, &mut c, &mut q, 20, 60);
         assert_eq!(drain(&mut q), [(9, true)]);
+        assert_eq!(k.other_events(), 0, "the empty bytes ended the drain, they were not counted as entries");
         assert!(k.online());
     }
 
