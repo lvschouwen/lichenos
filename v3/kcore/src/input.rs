@@ -3,10 +3,18 @@
 //! resynchronises (releases every key it believes held), because a dropped release would leave a key down for good.
 
 /// Where an event came from. Only `Hand` (the TCA8418 matrix) counts for hand-only consumers (factory-reset combo,
-/// developer-mode taps, DANGER confirms): remote or injected keys get their own origins in #633 and never satisfy them.
+/// developer-mode taps, DANGER confirms): `Injected` keys never satisfy them (`is_hand`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     Hand,
+    /// Remote or injected (a console command, a test): reaches the focused app like a key, never a hand-only consumer.
+    Injected,
+}
+
+impl Origin {
+    pub const fn is_hand(self) -> bool {
+        matches!(self, Origin::Hand)
+    }
 }
 
 /// One key edge as the chip reported it: the matrix code 1..=80 (the chip's numbering, row * 10 + column + 1), not a

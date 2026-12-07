@@ -1,0 +1,616 @@
+//! The input event service core (#633): raw key edges from the keyboard driver (#629) routed to the focused app only,
+//! with focus owned by the compositor. Pure: no hardware and no IPC, so it is tested on the host. The kernel glue binds
+//! it to the service protocol (`lichen_abi::svc::input`, #624) once #625's IPC lands: one `request` per IPC_CALL, a
+//! signal of the client's notification bit for every id `take_ready` yields (signal then pull).
+//!
+//! The seam to the compositor (#632) is one query, `focus_owner`, passed into `feed` and `poll`: the client that owns
+//! the screen's focus, in the same id space as the connection (`ConnInfo`). An app asks for focus (`Request::Focus`)
+//! and gets it only while the compositor names it; it learns of gains and losses as events. The service never changes
+//! the owner: hold-Esc is reported in `Outcome::reclaim` for the glue to hand to the compositor.
+//!
+//! Rules carried over from v2 (#563, #525, #516, #391):
+//! - an unfocused app gets no key, and a key pressed before an app gained focus never reaches it (nor its release);
+//! - raw-key consumers get press AND release: every key an app saw go down is released before it loses focus, on
+//!   every kind of reclaim, and after an overflow of its own queue;
+//! - Esc held `HOLD_ESC_MS` is the OS's, so a hung app cannot trap the user; a short Esc reaches the app, and an Esc
+//!   within `ESC_QUIET_MS` of the app gaining focus is dropped;
+//! - the key's origin stays below this layer: the wire `Key` has none, so no app can tell (or forge) a hand.
+//!
+//! The key layout (matrix code to HID usage and text) is data the badge hardware defines; `Keymap` is its seam and
+//! `PassThrough` the placeholder that names keys `0xF000 + code` until that table exists.
+use crate::input::{KeyEvent, Raw};
+use lichen_abi::svc::input::{mods, Event, Key, KeyAction, Reply, Request};
+
+/// Esc held this long is reclaimed by the OS.
+pub const HOLD_ESC_MS: u32 = 2000;
+/// An Esc this soon after an app gained focus is dropped (the press that opened the app).
+pub const ESC_QUIET_MS: u32 = 700;
+/// HID usage of Escape (page 7).
+pub const HID_ESC: u16 = 0x29;
+
+/// What a matrix key means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapped {
+    /// HID usage id, or 0xF000 and up for a badge key without one.
+    pub code: u16,
+    /// The Unicode scalar the key types, 0 for none.
+    pub text: u32,
+    /// The `mods` bit this key holds while down, 0 for a plain key.
+    pub modifier: u16,
+}
+
+pub trait Keymap {
+    /// `code` is the chip's key number 1..=80.
+    fn map(&self, code: u8) -> Mapped;
+}
+
+/// The placeholder layout: key `n` is usage `0xF000 + n`, typing nothing.
+pub struct PassThrough;
+impl Keymap for PassThrough {
+    fn map(&self, code: u8) -> Mapped {
+        Mapped { code: 0xF000 + code as u16, text: 0, modifier: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The client table is full.
+    Full,
+    /// That id is connected already.
+    Exists,
+    /// No such connection.
+    NoClient,
+}
+
+/// A client id: the connection's, as the compositor names it.
+pub type ClientId = u32;
+
+struct Client {
+    id: ClientId,
+    /// The app asked for focus (and has not given it up).
+    wants: bool,
+    focused: bool,
+    gained_ms: u32,
+    q: [Option<Event>; QUEUE],
+    head: usize,
+    len: usize,
+    /// Chip codes whose press this client has been queued and whose release it has not.
+    down: u128,
+    /// The queue lost an event: when it drains, every key still down is released.
+    resync: bool,
+    /// Events waited since the last signal.
+    signal: bool,
+    dropped: u32,
+}
+
+/// Events held per client. Focus events and keys share it.
+pub const QUEUE: usize = 16;
+
+impl Client {
+    fn new(id: ClientId) -> Client {
+        Client {
+            id,
+            wants: false,
+            focused: false,
+            gained_ms: 0,
+            q: [None; QUEUE],
+            head: 0,
+            len: 0,
+            down: 0,
+            resync: false,
+            signal: false,
+            dropped: 0,
+        }
+    }
+    /// False when the queue was full: the event is lost and the client resynchronises when it drains.
+    fn push(&mut self, e: Event) -> bool {
+        if self.len == QUEUE {
+            self.dropped = self.dropped.saturating_add(1);
+            self.resync = true;
+            return false;
+        }
+        self.q[(self.head + self.len) % QUEUE] = Some(e);
+        self.len += 1;
+        self.signal = true;
+        true
+    }
+    fn pop(&mut self) -> Option<Event> {
+        if self.len == 0 {
+            return None;
+        }
+        let e = self.q[self.head].take();
+        self.head = (self.head + 1) % QUEUE;
+        self.len -= 1;
+        e
+    }
+}
+
+/// What a `poll` asks of the glue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Esc has been held `HOLD_ESC_MS`: the compositor takes focus back to the shell. Once per hold.
+    pub reclaim: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Keys with no focused client to take them.
+    pub unfocused: u32,
+    /// Touch events (the protocol has none yet).
+    pub touch: u32,
+    pub dropped: u32,
+}
+
+pub struct InputSvc<K: Keymap, const C: usize> {
+    keymap: K,
+    clients: [Option<Client>; C],
+    /// Chip codes down now, as the keyboard reported them, for modifier state.
+    held: u128,
+    esc_since: Option<u32>,
+    esc_fired: bool,
+    unfocused: u32,
+    touch: u32,
+}
+
+impl<K: Keymap, const C: usize> InputSvc<K, C> {
+    pub fn new(keymap: K) -> Self {
+        Self {
+            keymap,
+            clients: [const { None }; C],
+            held: 0,
+            esc_since: None,
+            esc_fired: false,
+            unfocused: 0,
+            touch: 0,
+        }
+    }
+
+    pub fn connect(&mut self, id: ClientId) -> Result<(), Error> {
+        if self.slot(id).is_some() {
+            return Err(Error::Exists);
+        }
+        let free = self.clients.iter_mut().find(|c| c.is_none()).ok_or(Error::Full)?;
+        *free = Some(Client::new(id));
+        Ok(())
+    }
+
+    /// The connection ended (`Services::closed`): its queue and focus go with it.
+    pub fn closed(&mut self, id: ClientId) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.as_ref().is_some_and(|c| c.id == id)) {
+            *c = None;
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        let dropped = self.clients.iter().flatten().map(|c| c.dropped).fold(0u32, |a, b| a.saturating_add(b));
+        Stats { unfocused: self.unfocused, touch: self.touch, dropped }
+    }
+
+    fn slot(&mut self, id: ClientId) -> Option<&mut Client> {
+        self.clients.iter_mut().flatten().find(|c| c.id == id)
+    }
+
+    /// One IPC request from `id`.
+    pub fn request(&mut self, id: ClientId, r: Request, now_ms: u32, owner: Option<ClientId>) -> Result<Reply, Error> {
+        self.sync(now_ms, owner);
+        let keymap = &self.keymap;
+        let c = self.clients.iter_mut().flatten().find(|c| c.id == id).ok_or(Error::NoClient)?;
+        Ok(match r {
+            Request::Focus => {
+                c.wants = true;
+                if owner == Some(id) && !c.focused {
+                    // Granted now: the reply says so, no FOCUS_GAINED follows.
+                    c.focused = true;
+                    c.gained_ms = now_ms;
+                }
+                Reply::Focus { granted: c.focused }
+            }
+            Request::Unfocus => {
+                c.wants = false;
+                c.focused = false;
+                release_all(c, keymap);
+                Reply::Unfocused
+            }
+            Request::NextEvent => Reply::Next(next_event(c, keymap)),
+        })
+    }
+
+    /// The next client whose queue went from empty to waiting: the glue signals its notification bit.
+    pub fn take_ready(&mut self) -> Option<ClientId> {
+        self.clients.iter_mut().flatten().find(|c| c.signal).map(|c| {
+            c.signal = false;
+            c.id
+        })
+    }
+
+    /// Focus changes and the hold-Esc timer, from the serve pass.
+    pub fn poll(&mut self, now_ms: u32, owner: Option<ClientId>) -> Outcome {
+        self.sync(now_ms, owner);
+        let held_long = self.esc_since.is_some_and(|t| now_ms.wrapping_sub(t) >= HOLD_ESC_MS);
+        let reclaim = held_long && !self.esc_fired;
+        self.esc_fired |= reclaim;
+        Outcome { reclaim }
+    }
+
+    /// One raw event from the keyboard driver.
+    pub fn feed(&mut self, e: Raw, now_ms: u32, owner: Option<ClientId>) {
+        match e {
+            Raw::Key(k) => self.key(k, now_ms, owner),
+            Raw::Touch(_) => self.touch = self.touch.saturating_add(1),
+        }
+    }
+
+    /// Losers first (they get their releases and FOCUS_LOST), then the gainer (FOCUS_GAINED).
+    fn sync(&mut self, now_ms: u32, owner: Option<ClientId>) {
+        for c in self.clients.iter_mut().flatten() {
+            if c.focused && (!c.wants || owner != Some(c.id)) {
+                release_all(c, &self.keymap);
+                c.push(Event::FocusLost);
+                c.focused = false;
+            }
+        }
+        for c in self.clients.iter_mut().flatten() {
+            if !c.focused && c.wants && owner == Some(c.id) {
+                c.focused = true;
+                c.gained_ms = now_ms;
+                c.push(Event::FocusGained);
+            }
+        }
+    }
+
+    fn mods(&self) -> u16 {
+        (1..=80u8).filter(|c| self.held >> (c - 1) & 1 != 0).fold(0, |m, c| m | self.keymap.map(c).modifier) & mods::ALL
+    }
+
+    fn key(&mut self, k: KeyEvent, now_ms: u32, owner: Option<ClientId>) {
+        self.sync(now_ms, owner);
+        if k.code == 0 || k.code > 80 {
+            return;
+        }
+        let bit = 1u128 << (k.code - 1);
+        let was_down = self.held & bit != 0;
+        self.held = if k.pressed { self.held | bit } else { self.held & !bit };
+        let m = self.keymap.map(k.code);
+        if m.code == HID_ESC {
+            self.esc_since = if k.pressed { self.esc_since.or(Some(k.t_ms)) } else { None };
+            self.esc_fired &= k.pressed;
+        }
+        let mods = self.mods();
+        let Some(c) = self.clients.iter_mut().flatten().find(|c| c.focused) else {
+            self.unfocused = self.unfocused.saturating_add(1);
+            return;
+        };
+        // The press that opened the app is not the app's.
+        if m.code == HID_ESC && k.pressed && k.t_ms.wrapping_sub(c.gained_ms) < ESC_QUIET_MS {
+            return;
+        }
+        let action = match (k.pressed, c.down & bit != 0) {
+            (true, true) => KeyAction::Repeat,
+            (true, false) => KeyAction::Down,
+            // A release for a key this app never saw go down (pressed before it gained focus, or dropped above).
+            (false, false) => return,
+            (false, true) => KeyAction::Up,
+        };
+        let text = if k.pressed && !was_down { m.text } else { 0 };
+        let queued = c.push(Event::Key(Key { code: m.code, mods, action, text, time_us: k.t_ms as u64 * 1000 }));
+        // A press the queue lost was never seen (its release is dropped too); a release it lost stays owed, and the
+        // resync at the next drain pays it.
+        if queued {
+            c.down = if k.pressed { c.down | bit } else { c.down & !bit };
+        }
+    }
+}
+
+/// Every key the client saw go down is released, so no consumer keeps one held across a focus change.
+fn release_all<K: Keymap>(c: &mut Client, keymap: &K) {
+    let mut d = c.down;
+    while d != 0 {
+        let n = d.trailing_zeros() as u8;
+        d &= d - 1;
+        let m = keymap.map(n + 1);
+        // A release the full queue drops stays owed: the bit stays set and the resync pays it.
+        if c.push(Event::Key(Key { code: m.code, mods: 0, action: KeyAction::Up, text: 0, time_us: 0 })) {
+            c.down &= !(1u128 << n);
+        }
+    }
+}
+
+/// The queue's next event; once it is empty after an overflow, a release for each key still down.
+fn next_event<K: Keymap>(c: &mut Client, keymap: &K) -> Option<Event> {
+    if let Some(e) = c.pop() {
+        return Some(e);
+    }
+    if !c.resync {
+        return None;
+    }
+    if c.down == 0 {
+        c.resync = false;
+        return None;
+    }
+    let n = c.down.trailing_zeros() as u8;
+    c.down &= c.down - 1;
+    let m = keymap.map(n + 1);
+    Some(Event::Key(Key { code: m.code, mods: 0, action: KeyAction::Up, text: 0, time_us: 0 }))
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::input::Origin;
+    use std::vec::Vec;
+
+    const A: ClientId = 1;
+    const B: ClientId = 2;
+
+    /// Key 1 is Esc, key 2 is Shift, key 3 types 'a'.
+    struct Map;
+    impl Keymap for Map {
+        fn map(&self, code: u8) -> Mapped {
+            match code {
+                1 => Mapped { code: HID_ESC, text: 0, modifier: 0 },
+                2 => Mapped { code: 0xE1, text: 0, modifier: mods::SHIFT },
+                3 => Mapped { code: 0x04, text: 'a' as u32, modifier: 0 },
+                n => Mapped { code: 0xF000 + n as u16, text: 0, modifier: 0 },
+            }
+        }
+    }
+
+    fn k(code: u8, pressed: bool, t_ms: u32) -> Raw {
+        Raw::Key(KeyEvent { code, pressed, origin: Origin::Hand, t_ms })
+    }
+
+    fn svc() -> InputSvc<Map, 4> {
+        let mut s = InputSvc::new(Map);
+        s.connect(A).unwrap();
+        s.connect(B).unwrap();
+        s
+    }
+
+    /// Everything waiting for `id`.
+    fn pull(s: &mut InputSvc<Map, 4>, id: ClientId, owner: Option<ClientId>) -> Vec<Event> {
+        let mut v = Vec::new();
+        while let Ok(Reply::Next(Some(e))) = s.request(id, Request::NextEvent, 0, owner) {
+            v.push(e);
+        }
+        v
+    }
+
+    fn keys(v: &[Event]) -> Vec<(u16, KeyAction)> {
+        v.iter().filter_map(|e| if let Event::Key(k) = e { Some((k.code, k.action)) } else { None }).collect()
+    }
+
+    fn focus(s: &mut InputSvc<Map, 4>, id: ClientId, owner: Option<ClientId>) {
+        s.request(id, Request::Focus, 0, owner).unwrap();
+    }
+
+    #[test]
+    fn an_unfocused_app_receives_no_events() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        focus(&mut s, B, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        s.feed(k(3, false, 1010), 1010, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(0x04, KeyAction::Down), (0x04, KeyAction::Up)]);
+        assert_eq!(pull(&mut s, B, Some(A)), []);
+    }
+
+    #[test]
+    fn an_app_that_never_asked_for_focus_gets_nothing_even_as_owner() {
+        let mut s = svc();
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        assert_eq!(pull(&mut s, A, Some(A)), []);
+        assert_eq!(s.stats().unfocused, 1);
+    }
+
+    #[test]
+    fn no_owner_means_no_delivery() {
+        let mut s = svc();
+        focus(&mut s, A, None);
+        s.feed(k(3, true, 1000), 1000, None);
+        assert_eq!(pull(&mut s, A, None), []);
+    }
+
+    #[test]
+    fn focus_is_granted_only_to_the_compositors_owner_and_gained_later_otherwise() {
+        let mut s = svc();
+        assert_eq!(s.request(A, Request::Focus, 0, Some(B)), Ok(Reply::Focus { granted: false }));
+        assert_eq!(s.request(B, Request::Focus, 0, Some(B)), Ok(Reply::Focus { granted: true }));
+        assert_eq!(pull(&mut s, B, Some(B)), [], "an immediate grant queues no FOCUS_GAINED");
+        s.poll(50, Some(A));
+        assert_eq!(pull(&mut s, A, Some(A)), [Event::FocusGained]);
+        assert_eq!(pull(&mut s, B, Some(A)), [Event::FocusLost]);
+    }
+
+    #[test]
+    fn a_focus_change_releases_what_the_loser_held_and_the_gainer_never_sees_it() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        focus(&mut s, B, Some(A));
+        s.feed(k(3, true, 100), 100, Some(A));
+        s.poll(200, Some(B));
+        let a = pull(&mut s, A, Some(B));
+        assert_eq!(keys(&a), [(0x04, KeyAction::Down), (0x04, KeyAction::Up)]);
+        assert_eq!(a.last(), Some(&Event::FocusLost));
+        // the key goes up later: B never saw it go down
+        s.feed(k(3, false, 300), 300, Some(B));
+        assert_eq!(pull(&mut s, B, Some(B)), [Event::FocusGained]);
+    }
+
+    #[test]
+    fn modifiers_and_text_travel_with_the_key() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(2, true, 1000), 1000, Some(A));
+        s.feed(k(3, true, 1010), 1010, Some(A));
+        let v = pull(&mut s, A, Some(A));
+        let Event::Key(last) = v[1] else { panic!("{v:?}") };
+        assert_eq!((last.mods, last.text), (mods::SHIFT, 'a' as u32));
+        assert_eq!(last.time_us, 1_010_000);
+    }
+
+    #[test]
+    fn unfocus_releases_the_held_keys_and_stops_delivery() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        assert_eq!(s.request(A, Request::Unfocus, 1001, Some(A)), Ok(Reply::Unfocused));
+        s.feed(k(3, false, 1002), 1002, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(0x04, KeyAction::Down), (0x04, KeyAction::Up)]);
+    }
+
+    #[test]
+    fn overflow_ends_with_a_release_for_every_key_still_down() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(5, true, 0), 0, Some(A));
+        for i in 0..QUEUE as u32 + 4 {
+            s.feed(k(6, i % 2 == 0, i), i, Some(A));
+        }
+        assert!(s.stats().dropped > 0);
+        let v = keys(&pull(&mut s, A, Some(A)));
+        let downs = v.iter().filter(|e| e.1 == KeyAction::Down).count();
+        let ups = v.iter().filter(|e| e.1 == KeyAction::Up).count();
+        assert_eq!(downs, ups, "balanced: {v:?}");
+    }
+
+    #[test]
+    fn a_short_esc_reaches_the_app_and_a_long_one_is_reclaimed_once() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(1, true, 5000), 5000, Some(A));
+        assert!(!s.poll(5100, Some(A)).reclaim);
+        s.feed(k(1, false, 5200), 5200, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(HID_ESC, KeyAction::Down), (HID_ESC, KeyAction::Up)]);
+        s.feed(k(1, true, 9000), 9000, Some(A));
+        assert!(!s.poll(10_999, Some(A)).reclaim);
+        assert!(s.poll(11_000, Some(A)).reclaim);
+        assert!(!s.poll(11_500, Some(A)).reclaim, "once per hold");
+        s.feed(k(1, false, 12_000), 12_000, Some(A));
+        s.feed(k(1, true, 13_000), 13_000, Some(A));
+        assert!(s.poll(15_000, Some(A)).reclaim, "a new hold");
+    }
+
+    #[test]
+    fn an_esc_right_after_the_app_opened_is_dropped_with_its_release() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(1, true, 300), 300, Some(A));
+        s.feed(k(1, false, 400), 400, Some(A));
+        assert_eq!(pull(&mut s, A, Some(A)), []);
+        s.feed(k(1, true, 800), 800, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(HID_ESC, KeyAction::Down)]);
+    }
+
+    #[test]
+    fn a_closed_connection_is_gone_and_its_slot_reusable() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.closed(A);
+        assert_eq!(s.request(A, Request::NextEvent, 0, Some(A)), Err(Error::NoClient));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        assert_eq!(s.stats().unfocused, 1);
+        for id in 10..13 {
+            s.connect(id).unwrap();
+        }
+        assert_eq!(s.connect(99), Err(Error::Full));
+        assert_eq!(s.connect(10), Err(Error::Exists));
+    }
+
+    #[test]
+    fn a_waiting_queue_is_signalled_once() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        s.feed(k(3, false, 1010), 1010, Some(A));
+        assert_eq!(s.take_ready(), Some(A));
+        assert_eq!(s.take_ready(), None);
+    }
+
+    #[test]
+    fn touch_is_counted_and_not_delivered() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(Raw::Touch(crate::input::TouchEvent { x: 1, y: 2, pressed: true, t_ms: 0 }), 0, Some(A));
+        assert_eq!((s.stats().touch, pull(&mut s, A, Some(A))), (1, Vec::new()));
+    }
+
+    #[test]
+    fn an_injected_key_reaches_the_app_but_is_not_a_hand() {
+        assert!(Origin::Hand.is_hand() && !Origin::Injected.is_hand());
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        let e = KeyEvent { code: 3, pressed: true, origin: Origin::Injected, t_ms: 1000 };
+        s.feed(Raw::Key(e), 1000, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(0x04, KeyAction::Down)]);
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Key(u8, bool),
+            Owner(Option<bool>),
+            Pull(bool),
+            Unfocus(bool),
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                (4u8..9, any::<bool>()).prop_map(|(c, p)| Op::Key(c, p)),
+                proptest::option::of(any::<bool>()).prop_map(Op::Owner),
+                any::<bool>().prop_map(Op::Pull),
+                any::<bool>().prop_map(Op::Unfocus),
+            ]
+        }
+
+        proptest! {
+            /// Whatever the focus does, each client's stream per key is Down (Repeat)* Up: never an Up with no Down,
+            /// never a Down before the previous Up, and once drained nothing is left held.
+            #[test]
+            fn every_clients_key_stream_is_balanced(ops in proptest::collection::vec(op(), 0..200)) {
+                let mut s = svc();
+                let mut owner = None;
+                let mut t = 0u32;
+                let mut state = [[false; 16]; 2];
+                let mut check = |s: &mut InputSvc<Map, 4>, who: usize, owner: Option<ClientId>| -> Result<(), TestCaseError> {
+                    for e in pull(s, [A, B][who], owner) {
+                        if let Event::Key(k) = e {
+                            let i = (k.code - 0xF000) as usize;
+                            match k.action {
+                                KeyAction::Down => { prop_assert!(!state[who][i]); state[who][i] = true; }
+                                KeyAction::Repeat => prop_assert!(state[who][i]),
+                                KeyAction::Up => { prop_assert!(state[who][i]); state[who][i] = false; }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                focus(&mut s, A, owner);
+                focus(&mut s, B, owner);
+                for o in ops {
+                    t += 10;
+                    match o {
+                        Op::Key(c, p) => s.feed(k(c, p, t), t, owner),
+                        Op::Owner(w) => { owner = w.map(|b| if b { A } else { B }); s.poll(t, owner); }
+                        Op::Pull(b) => check(&mut s, b as usize, owner)?,
+                        Op::Unfocus(b) => { let _ = s.request(if b { A } else { B }, Request::Unfocus, t, owner); focus_again(&mut s, b, owner); }
+                    }
+                }
+                // end: nobody owns focus, everything is drained
+                s.poll(t + 10, None);
+                check(&mut s, 0, None)?;
+                check(&mut s, 1, None)?;
+                for (w, held) in state.iter().enumerate() {
+                    prop_assert!(held.iter().all(|d| !d), "client {w} left a key held");
+                }
+            }
+        }
+
+        fn focus_again(s: &mut InputSvc<Map, 4>, b: bool, owner: Option<ClientId>) {
+            let _ = s.request(if b { A } else { B }, Request::Focus, 0, owner);
+        }
+    }
+}
