@@ -215,7 +215,7 @@ fn run_sequence(ar: &Arenas, quotas: &[usize; OWNERS], ops: Vec<Op>) -> Result<(
                             Error::Quota
                         } else if before.iter().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
                             Error::BlockLimit
-                        } else if before.len() == BLOCKS {
+                        } else if before.len() == APP_BLOCKS {
                             Error::NoSlot
                         } else if !fits(ar, &before, kind, len) {
                             Error::NoSpace
@@ -269,7 +269,19 @@ fn run_sequence(ar: &Arenas, quotas: &[usize; OWNERS], ops: Vec<Op>) -> Result<(
                 let fail = mem.fail;
                 match a.alloc_at(owner, kind, off, len, &mut mem) {
                     Ok((h, b)) => {
-                        prop_assert_eq!(b, Block { off, len, kind, owner }, "placed exactly where asked");
+                        prop_assert_eq!(
+                            b,
+                            Block {
+                                off,
+                                len,
+                                kind,
+                                owner,
+                                req: len,
+                                purpose: Purpose::of_kind(kind),
+                                life: Life::Process
+                            },
+                            "placed exactly where asked"
+                        );
                         prop_assert!(mem.all(&b, 0), "{b:x?} granted with old contents");
                         for p in (b.off..b.off + b.len).step_by(PAGE) {
                             ever[kind as usize].insert(p / PAGE);
@@ -291,7 +303,7 @@ fn run_sequence(ar: &Arenas, quotas: &[usize; OWNERS], ops: Vec<Op>) -> Result<(
                             Error::Quota
                         } else if before.iter().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
                             Error::BlockLimit
-                        } else if before.len() == BLOCKS {
+                        } else if before.len() == APP_BLOCKS {
                             Error::NoSlot
                         } else if !off.is_multiple_of(len) {
                             Error::Misaligned
@@ -560,7 +572,18 @@ fn alloc_at_places_the_block_exactly_and_zeroes_it() {
     let mut mem = Mem::new();
     let off = EXEC.0 + 4 * PAGE;
     let (h, b) = a.alloc_at(3, Kind::Exec, off, 4 * PAGE, &mut mem).unwrap();
-    assert_eq!(b, Block { off, len: 4 * PAGE, kind: Kind::Exec, owner: 3 });
+    assert_eq!(
+        b,
+        Block {
+            off,
+            len: 4 * PAGE,
+            kind: Kind::Exec,
+            owner: 3,
+            req: 4 * PAGE,
+            purpose: Purpose::AppText,
+            life: Life::Process
+        }
+    );
     assert!(mem.all(&b, 0));
     assert_eq!(a.block(3, h), Some(b));
     assert_eq!(
@@ -708,6 +731,7 @@ fn the_last_owner_is_placed_viewed_acknowledged_and_reaped() {
 }
 
 mod fence_model;
+mod kernel;
 
 /// #684: no U region can name kernel PSRAM, so none can name the framebuffer, in either alias; the P4 arenas still
 /// configure (the exec arena ends exactly where kernel PSRAM starts).

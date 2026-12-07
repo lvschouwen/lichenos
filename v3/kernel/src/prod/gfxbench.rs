@@ -29,11 +29,9 @@ use core::ptr::{read_volatile, write_volatile};
 use hw::psram::map;
 use lichen_gfx::{Fill, FIELDS};
 use lichen_kcore::check::Verdict::{Fail, Pass};
-use lichen_kcore::palloc::{Kind, CACHED_BASE, OWNERS};
+use lichen_kcore::palloc::{Handle, Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::perf::{fps_x100, mb_s_x100, median_p95, pct_x100, Us100};
 
-/// The palloc owner of the scratch block: past every app (procmgr's owners count up from 0).
-const OWNER: usize = OWNERS - 1;
 /// #648's sequential size: 16 times the 256 KB L2, so the cache cannot hold it.
 pub(super) const SEQ: usize = 4 << 20;
 /// Frames per render test.
@@ -100,40 +98,48 @@ fn idle_total() -> u64 {
     unsafe { *IDLE.get() }
 }
 
-/// The scratch blocks' cached addresses, allocated once (palloc zeroes them): `bw`'s 8 MB and the hammer's 4 MB
-/// (`gfxhammer`, #701 A), one owner, so one release gives both back.
+/// The scratch blocks (#742: kernel blocks, not an app owner, so no quota and no clash with a process id): their cached
+/// addresses and handles, allocated once (palloc zeroes them): `bw`'s 8 MB and the hammer's 4 MB (`gfxhammer`, #701 A).
 /// Its own static, not `State`: `poll` holds `&mut State` while it calls `bw`.
+struct Scratch {
+    bw: (usize, Handle),
+    hammer: (usize, Handle),
+}
 pub(super) fn scratch() -> Option<(usize, usize)> {
     // SAFETY: as `state`; the only reference to SCRATCH, dropped on return.
     let s = unsafe { SCRATCH.get() };
     if s.is_none() && crate::psram::is_up() {
-        let alloc = |len| crate::psram::alloc(OWNER, Kind::Data, len).map(|(_, b)| CACHED_BASE + b.off);
-        let got = crate::psram::set_quota(OWNER, 3 * SEQ).and_then(|_| Ok((alloc(2 * SEQ)?, alloc(SEQ)?)));
-        match got {
-            Ok(b) => *s = Some(b),
+        let alloc = |len| {
+            crate::psram::alloc_kernel(Kind::Data, len, Purpose::Bench, Life::Service)
+                .map(|(h, b)| (CACHED_BASE + b.off, h))
+        };
+        let bw = alloc(2 * SEQ);
+        match bw.and_then(|bw| match alloc(SEQ) {
+            Ok(hammer) => Ok(Scratch { bw, hammer }),
             Err(e) => {
-                // The 8 MB may have been granted before the 4 MB failed: SCRATCH stays None, so `release_scratch`
-                // would never give it back (review-701 L6).
-                let _ = crate::psram::release_owner(OWNER);
-                kprintln!("gfx-bench: no scratch block ({e:?})");
+                // The 8 MB was granted before the 4 MB failed: SCRATCH stays None, so `release_scratch` would never
+                // give it back (review-701 L6).
+                let _ = crate::psram::free_kernel(bw.1);
+                Err(e)
             }
+        }) {
+            Ok(b) => *s = Some(b),
+            Err(e) => kprintln!("gfx-bench: no scratch block ({e:?})"),
         }
     }
-    *s
+    s.as_ref().map(|s| (s.bw.0, s.hammer.0))
 }
-static SCRATCH: Global<Option<(usize, usize)>> = Global::new(None);
+static SCRATCH: Global<Option<Scratch>> = Global::new(None);
 
 /// Give the scratch block back once the bench is done (review-689 L4): the status screen's app-memory line and the
-/// console's `mem` then count the apps only. While the bench runs, `mem` includes it (owner 15).
+/// console's `mem` count the apps only (the bench's blocks are the kernel's now, #742).
 fn release_scratch() {
     // SAFETY: as `state`.
     let s = unsafe { SCRATCH.get() };
-    if s.take().is_none() {
-        return;
-    }
-    match crate::psram::release_owner(OWNER) {
-        Ok(true) => kprintln!("gfx-bench: scratch blocks (12 MB, owner {OWNER}) released"),
-        r => kprintln!("gfx-bench: scratch block (owner {OWNER}) not released ({r:?}): app memory counts it"),
+    let Some(Scratch { bw, hammer }) = s.take() else { return };
+    match (crate::psram::free_kernel(bw.1), crate::psram::free_kernel(hammer.1)) {
+        (Ok(true), Ok(true)) => kprintln!("gfx-bench: scratch blocks (12 MB) released"),
+        r => kprintln!("gfx-bench: scratch blocks not released cleanly ({r:?})"),
     }
 }
 

@@ -23,11 +23,18 @@
 //! - **Aliases:** the only U address of a block is its cached-alias one (`u_region`). The uncached alias of the same
 //!   bytes (0x8800_0000 and up) is never in a U region (`u_region_ok`), and the excluded range (#620) never in an arena.
 //!
+//! - **Kernel blocks (#742):** the kernel is owner `KERNEL` (never a process): no quota, `KERNEL_BLOCKS` slots of its own
+//!   (apps never starve them), and a page bitmap of every page they hold. `grant` and `view` refuse any region touching
+//!   one, a second line behind the guards. Kernel blocks are never in a PMP view, so they are freed without a fence.
+//! - **Books (#742):** each block keeps what was asked (`req`) next to what it got (`len`), why (`Purpose`) and how long
+//!   (`Life`); `stats()` adds them up (`stats.rs`).
+//!
 //! Single context: the kernel owns one `Palloc` and calls it from core 0 only.
 use crate::pmp::{Region, R, W, X};
 pub use fence::{Acks, Drops, Tag, HARTS};
 
 pub mod fence;
+pub mod stats;
 mod views;
 
 pub const PAGE: usize = 4096;
@@ -44,6 +51,10 @@ pub const HOLE_START: usize = 0x54_0000;
 pub const HOLE_END: usize = 0x5C_0000;
 /// Owners (process ids) with a quota (#659: at least 8 resident processes, and room to spare).
 pub const OWNERS: usize = 16;
+/// The kernel's owner id (#742): one past the last process, so it is never a process and never has a quota.
+pub const KERNEL: usize = OWNERS;
+/// Live kernel blocks at most. They are never in a view, so this is a table bound only, not a PMP one.
+pub const KERNEL_BLOCKS: usize = 16;
 /// Live blocks per owner at most: each is one NAPOT entry of the owner's PMP view, whose dynamic window holds 8 and
 /// already carries the app's text and data. Past it a view could not be planned and the kernel would halt (review M5).
 pub const OWNER_BLOCKS: usize = 4;
@@ -95,8 +106,10 @@ const _: () = assert!(
 );
 /// A slot whose generation reaches this is retired, never reused: an old handle can never match again (review L1).
 const GEN_MAX: u32 = 0xFF_FFFF;
-/// Live blocks at most: every owner can hold its `OWNER_BLOCKS` (review-659-2b L1).
-pub const BLOCKS: usize = OWNERS * OWNER_BLOCKS;
+/// App blocks at most: every owner can hold its `OWNER_BLOCKS` (review-659-2b L1). They take slots `0..APP_BLOCKS`.
+pub const APP_BLOCKS: usize = OWNERS * OWNER_BLOCKS;
+/// Every slot: the apps' first, then the kernel's.
+pub const BLOCKS: usize = APP_BLOCKS + KERNEL_BLOCKS;
 // A handle keeps the slot index in its low 8 bits.
 const _: () = assert!(BLOCKS <= 256);
 
@@ -110,13 +123,84 @@ pub enum Kind {
     Data = 1,
 }
 
+/// What a block is for (#742). Decides its domain in `stats()`; the kernel's purposes are never an app's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    AppText,
+    AppData,
+    AppStack,
+    AppHeap,
+    Shm,
+    Framebuffer,
+    DmaBuf,
+    KernelData,
+    KernelText,
+    Bench,
+}
+impl Purpose {
+    /// The purpose an allocation without one gets.
+    pub const fn of_kind(k: Kind) -> Purpose {
+        match k {
+            Kind::Exec => Purpose::AppText,
+            Kind::Data => Purpose::AppData,
+        }
+    }
+    /// May a process own a block of this purpose?
+    pub const fn for_apps(self) -> bool {
+        matches!(self, Purpose::AppText | Purpose::AppData | Purpose::AppStack | Purpose::AppHeap | Purpose::Shm)
+    }
+    /// Code goes in the exec arena, everything else in the data arena.
+    pub const fn fits(self, k: Kind) -> bool {
+        matches!(
+            (self, k),
+            (Purpose::AppText | Purpose::KernelText, Kind::Exec)
+                | (
+                    Purpose::AppData
+                        | Purpose::AppStack
+                        | Purpose::AppHeap
+                        | Purpose::Shm
+                        | Purpose::Framebuffer
+                        | Purpose::DmaBuf
+                        | Purpose::KernelData
+                        | Purpose::Bench,
+                    Kind::Data
+                )
+        )
+    }
+}
+
+/// How long a block is meant to live (#742): with its process, with a service, or to the next boot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Life {
+    Process,
+    Service,
+    Boot,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
     /// Physical PSRAM offset.
     pub off: usize,
+    /// The block's size: `req` rounded up to a power of two of at least one page.
     pub len: usize,
     pub kind: Kind,
+    /// A process id, or `KERNEL`.
     pub owner: usize,
+    /// The bytes asked for; `len - req` is alignment waste.
+    pub req: usize,
+    pub purpose: Purpose,
+    pub life: Life,
+}
+
+/// What an allocation asks for, once the caller's size is rounded (`owner`, `req` and `len` are checked by `admit`).
+#[derive(Clone, Copy)]
+struct Want {
+    owner: usize,
+    kind: Kind,
+    req: usize,
+    len: usize,
+    purpose: Purpose,
+    life: Life,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -162,6 +246,10 @@ pub enum Error {
     Misaligned,
     /// `alloc_at`: the range is not inside the arena of its kind.
     OutOfArena,
+    /// The purpose does not go with the owner (a process asked for a kernel purpose) or the arena (code outside exec).
+    BadPurpose,
+    /// `grant` or `view`: the block touches a kernel page (#742). Never happens by construction; this is the bitmap.
+    KernelPage,
     /// `alloc_at`: another instance of the image linked there is live (a live, unrevoked block within `GUARD` of
     /// the range). First-fit `alloc` never places a block in or next to a link window, so inside a window only
     /// `alloc_at` blocks, i.e. images, can be in the way. A place only an ended instance's revoked blocks are near gets
@@ -274,7 +362,14 @@ pub struct Palloc {
     arenas: [Arena; 2],
     slots: [Slot; BLOCKS],
     quota: [usize; OWNERS],
-    usage: [usize; OWNERS],
+    /// Bytes held per owner; the last entry is `KERNEL`'s.
+    usage: [usize; OWNERS + 1],
+    /// Pages (chip-wide index) of live kernel blocks (#742).
+    kernel: Bits,
+    /// Highest bytes held at once, all blocks, the kernel's, and per process (#742). Reset by `configure` only.
+    peak_total: usize,
+    peak_kernel: usize,
+    peak_owner: [usize; OWNERS],
     ready: bool,
     /// The last grant sequence number issued. Never reset (not even by `configure`): an acknowledgement from an
     /// earlier life must never cover a later grant.
@@ -293,7 +388,15 @@ impl Palloc {
     pub const EMPTY: Palloc = Palloc {
         arenas: [Arena::EMPTY; 2],
         slots: [Slot {
-            block: Block { off: 0, len: 0, kind: Kind::Exec, owner: 0 },
+            block: Block {
+                off: 0,
+                len: 0,
+                kind: Kind::Exec,
+                owner: 0,
+                req: 0,
+                purpose: Purpose::AppText,
+                life: Life::Process,
+            },
             live: false,
             retired: false,
             revoked: false,
@@ -301,7 +404,11 @@ impl Palloc {
             exposed: [0; HARTS],
         }; BLOCKS],
         quota: [0; OWNERS],
-        usage: [0; OWNERS],
+        usage: [0; OWNERS + 1],
+        kernel: Bits::ZERO,
+        peak_total: 0,
+        peak_kernel: 0,
+        peak_owner: [0; OWNERS],
         ready: false,
         seq: 0,
         live: [[0; HARTS]; OWNERS],
@@ -332,7 +439,9 @@ impl Palloc {
         for s in self.slots.iter_mut() {
             (s.live, s.retired, s.gen) = (false, false, 0);
         }
-        (self.quota, self.usage) = ([0; OWNERS], [0; OWNERS]);
+        (self.quota, self.usage) = ([0; OWNERS], [0; OWNERS + 1]);
+        (self.peak_total, self.peak_kernel, self.peak_owner) = (0, 0, [0; OWNERS]);
+        self.kernel = Bits::ZERO;
         self.ready = true;
         Ok(())
     }
@@ -349,9 +458,94 @@ impl Palloc {
     /// A zeroed block of `len` bytes for `owner`, wherever it fits first. Dirty pages in it are zeroed first; on a
     /// zeroing failure nothing is granted.
     pub fn alloc(&mut self, owner: usize, kind: Kind, len: usize, s: &mut dyn Scrub) -> Result<(Handle, Block), Error> {
-        let i = self.admit(owner, kind, len)?;
-        let p = self.arenas[kind as usize].find(len / PAGE).ok_or(Error::NoSpace)?;
-        self.take(i, owner, kind, p, len, s)
+        self.app_owner(owner)?;
+        let w = Want { owner, kind, req: len, len, purpose: Purpose::of_kind(kind), life: Life::Process };
+        self.alloc_want(w, s)
+    }
+
+    /// `alloc` for a process, asking for `req` bytes (rounded up to a block) with a purpose and a life (#742).
+    pub fn alloc_with(
+        &mut self,
+        owner: usize,
+        kind: Kind,
+        req: usize,
+        purpose: Purpose,
+        life: Life,
+        s: &mut dyn Scrub,
+    ) -> Result<(Handle, Block), Error> {
+        let w = self.rounded(owner, kind, req, purpose, life)?;
+        self.alloc_want(w, s)
+    }
+
+    /// A zeroed kernel block (#742): no quota, and a slot of the kernel's own. Never in a view (`grant` refuses it).
+    pub fn alloc_kernel(
+        &mut self,
+        kind: Kind,
+        req: usize,
+        purpose: Purpose,
+        life: Life,
+        s: &mut dyn Scrub,
+    ) -> Result<(Handle, Block), Error> {
+        let w = self.rounded(KERNEL, kind, req, purpose, life)?;
+        self.alloc_want(w, s)
+    }
+
+    /// `alloc_kernel` at a fixed place (#742, the kernel's `alloc_at`): `off` NAPOT-aligned, inside `kind`'s arena,
+    /// `GUARD` clear of every live block.
+    pub fn reserve(
+        &mut self,
+        kind: Kind,
+        off: usize,
+        req: usize,
+        purpose: Purpose,
+        life: Life,
+        s: &mut dyn Scrub,
+    ) -> Result<(Handle, Block), Error> {
+        let w = self.rounded(KERNEL, kind, req, purpose, life)?;
+        self.place_at(w, off, s)
+    }
+
+    /// Give a kernel block back, zeroed. No fence: no view ever held it. Returns whether the zeroing succeeded.
+    pub fn free_kernel(&mut self, h: Handle, s: &mut dyn Scrub) -> Result<bool, Error> {
+        let i = self.kernel_slot(h).ok_or(Error::BadHandle)?;
+        Ok(self.drop_slot(i, s))
+    }
+
+    /// The live kernel block `h`.
+    pub fn kernel_block(&self, h: Handle) -> Option<Block> {
+        self.kernel_slot(h).and_then(|i| self.slots[i].get())
+    }
+
+    fn kernel_slot(&self, h: Handle) -> Option<usize> {
+        let i = (h.0 & 0xFF) as usize;
+        let s = self.slots.get(i)?;
+        (i >= APP_BLOCKS && s.gen == h.0 >> 8 && s.get().is_some()).then_some(i)
+    }
+
+    /// `owner` must be a process: the kernel's blocks come from `alloc_kernel` and `reserve` only.
+    fn app_owner(&self, owner: usize) -> Result<(), Error> {
+        match (self.ready, owner < OWNERS) {
+            (false, _) => Err(Error::NotReady),
+            (_, false) => Err(Error::BadOwner),
+            _ => Ok(()),
+        }
+    }
+
+    /// Round `req` up to a block and check the purpose against owner and arena.
+    fn rounded(&self, owner: usize, kind: Kind, req: usize, purpose: Purpose, life: Life) -> Result<Want, Error> {
+        if req == 0 || req > PSRAM_BYTES {
+            return Err(Error::BadSize);
+        }
+        if !purpose.fits(kind) || (owner < OWNERS && !purpose.for_apps()) || (owner == KERNEL && purpose.for_apps()) {
+            return Err(Error::BadPurpose);
+        }
+        Ok(Want { owner, kind, req, len: req.next_power_of_two().max(PAGE), purpose, life })
+    }
+
+    fn alloc_want(&mut self, w: Want, s: &mut dyn Scrub) -> Result<(Handle, Block), Error> {
+        let i = self.admit(w.owner, w.kind, w.len)?;
+        let p = self.arenas[w.kind as usize].find(w.len / PAGE).ok_or(Error::NoSpace)?;
+        self.take(i, p, w, s)
     }
 
     /// The zeroed block of `len` bytes at physical offset `off` for `owner` (#659: an app image linked at a fixed
@@ -368,6 +562,13 @@ impl Palloc {
         len: usize,
         s: &mut dyn Scrub,
     ) -> Result<(Handle, Block), Error> {
+        self.app_owner(owner)?;
+        let w = Want { owner, kind, req: len, len, purpose: Purpose::of_kind(kind), life: Life::Process };
+        self.place_at(w, off, s)
+    }
+
+    fn place_at(&mut self, w: Want, off: usize, s: &mut dyn Scrub) -> Result<(Handle, Block), Error> {
+        let Want { owner, kind, len, .. } = w;
         let i = self.admit(owner, kind, len)?;
         if !off.is_multiple_of(len) {
             return Err(Error::Misaligned);
@@ -380,7 +581,7 @@ impl Palloc {
             let busy = self.slots.iter().any(|x| !x.revoked && x.get().is_some_and(|b| near(&b)));
             return Err(if busy { Error::Busy } else { Error::InView });
         }
-        self.take(i, owner, kind, p, len, s)
+        self.take(i, p, w, s)
     }
 
     /// The checks every allocation passes before its place is looked at; returns the free slot.
@@ -388,14 +589,14 @@ impl Palloc {
         if !self.ready {
             return Err(Error::NotReady);
         }
-        if owner >= OWNERS {
+        if owner > KERNEL {
             return Err(Error::BadOwner);
         }
         let a = &self.arenas[kind as usize];
         if !len.is_power_of_two() || len < PAGE || len > a.pages * PAGE {
             return Err(Error::BadSize);
         }
-        if self.usage[owner] + len > self.quota[owner] {
+        if owner < OWNERS && self.usage[owner] + len > self.quota[owner] {
             return Err(Error::Quota);
         }
         // The owner's earlier life is still being reaped (review-664 F4): a new block now would be revoked with the old
@@ -403,22 +604,17 @@ impl Palloc {
         if self.slots.iter().any(|s| s.revoked && s.get().is_some_and(|b| b.owner == owner)) {
             return Err(Error::Revoked);
         }
-        if self.blocks().filter(|b| b.owner == owner).count() >= OWNER_BLOCKS {
+        let limit = if owner == KERNEL { KERNEL_BLOCKS } else { OWNER_BLOCKS };
+        if self.blocks().filter(|b| b.owner == owner).count() >= limit {
             return Err(Error::BlockLimit);
         }
-        self.slots.iter().position(|s| !s.live && !s.retired).ok_or(Error::NoSlot)
+        let range = if owner == KERNEL { APP_BLOCKS..BLOCKS } else { 0..APP_BLOCKS };
+        range.into_iter().find(|&i| !self.slots[i].live && !self.slots[i].retired).ok_or(Error::NoSlot)
     }
 
     /// Zero the dirty pages of `p .. p + len / PAGE` in `kind`'s arena and give them to `owner` in slot `i`.
-    fn take(
-        &mut self,
-        i: usize,
-        owner: usize,
-        kind: Kind,
-        p: usize,
-        len: usize,
-        s: &mut dyn Scrub,
-    ) -> Result<(Handle, Block), Error> {
+    fn take(&mut self, i: usize, p: usize, w: Want, s: &mut dyn Scrub) -> Result<(Handle, Block), Error> {
+        let Want { owner, kind, req, len, purpose, life } = w;
         let n = len / PAGE;
         let a = &mut self.arenas[kind as usize];
         let mut q = p;
@@ -436,17 +632,37 @@ impl Palloc {
         }
         // `clean` of a used page is never read: `drop_slot` sets it from the zeroing's result when the block is freed.
         a.used.set(p, n, true);
-        let b = Block { off: a.base + p * PAGE, len, kind, owner };
+        let b = Block { off: a.base + p * PAGE, len, kind, owner, req, purpose, life };
+        if owner == KERNEL {
+            self.kernel.set(b.off / PAGE, n, true);
+        }
         self.usage[owner] += len;
+        self.note_peaks(owner);
         let slot = &mut self.slots[i];
         (slot.block, slot.live, slot.revoked, slot.exposed) = (b, true, false, [0; HARTS]);
         Ok((Handle(self.slots[i].gen << 8 | i as u32), b))
     }
 
+    /// Raise the peaks after `owner` took memory.
+    fn note_peaks(&mut self, owner: usize) {
+        self.peak_total = self.peak_total.max(self.usage.iter().sum());
+        if owner == KERNEL {
+            self.peak_kernel = self.peak_kernel.max(self.usage[KERNEL]);
+        } else {
+            self.peak_owner[owner] = self.peak_owner[owner].max(self.usage[owner]);
+        }
+    }
+
+    /// Does `b` touch a kernel page?
+    fn touches_kernel(&self, b: &Block) -> bool {
+        self.kernel.any(b.off / PAGE, b.len / PAGE)
+    }
+
+    /// An app's block only: the kernel's go through `kernel_slot`, so no app call can reach them.
     fn lookup(&self, owner: usize, h: Handle) -> Option<usize> {
         let i = (h.0 & 0xFF) as usize;
         let s = self.slots.get(i)?;
-        (s.gen == h.0 >> 8 && s.get().is_some_and(|b| b.owner == owner)).then_some(i)
+        (owner < OWNERS && s.gen == h.0 >> 8 && s.get().is_some_and(|b| b.owner == owner)).then_some(i)
     }
 
     /// `owner`'s live, unrevoked block `h`, or None for a stale, never issued, revoked or another owner's handle. The
@@ -465,6 +681,9 @@ impl Palloc {
             return Err(Error::Revoked);
         }
         let block = self.slots[i].block;
+        if self.touches_kernel(&block) {
+            return Err(Error::KernelPage);
+        }
         let region = u_region(&block);
         if !u_region_ok(&region) {
             return Err(Error::BadHandle);
@@ -511,6 +730,9 @@ impl Palloc {
         let a = &mut self.arenas[b.kind as usize];
         let (p, n) = ((b.off - a.base) / PAGE, b.len / PAGE);
         a.used.set(p, n, false);
+        if b.owner == KERNEL {
+            self.kernel.set(b.off / PAGE, n, false);
+        }
         let zeroed = s.zero(b.off, b.len, b.kind);
         a.clean.set(p, n, zeroed);
         zeroed
@@ -518,6 +740,10 @@ impl Palloc {
 
     /// Revoke every block of `owner` (its process ended): no new grant reaches them. Idempotent.
     pub fn revoke(&mut self, owner: usize) {
+        // The kernel's blocks are never revoked: nothing reaps them but `free_kernel`.
+        if owner >= OWNERS {
+            return;
+        }
         for s in self.slots.iter_mut().filter(|s| s.get().is_some_and(|b| b.owner == owner)) {
             s.revoked = true;
         }
@@ -526,6 +752,9 @@ impl Palloc {
     /// Revoke and free every block of `owner`, all or nothing: `InView` (nothing freed, all revoked) while any view
     /// may still reach one of them. Returns whether all zeroing succeeded.
     pub fn release_owner(&mut self, owner: usize, acks: &dyn Acks, s: &mut dyn Scrub) -> Result<bool, Error> {
+        if owner >= OWNERS {
+            return Err(Error::BadOwner);
+        }
         self.revoke(owner);
         let mine = |p: &Palloc, i: usize| p.slots[i].get().is_some_and(|b| b.owner == owner);
         if (0..BLOCKS).any(|i| mine(self, i) && !self.unreachable(i, acks)) {

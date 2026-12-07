@@ -25,7 +25,10 @@ impl Palloc {
     ) -> Result<View, Error> {
         let t = grants.first().ok_or(Error::BadView)?.tag();
         let (o, h) = (t.owner(), t.hart());
-        if !grants.iter().all(|g| self.block(g.block.owner, g.handle) == Some(g.block)) {
+        if !grants
+            .iter()
+            .all(|g| self.block(g.block.owner, g.handle) == Some(g.block) && !self.touches_kernel(&g.block))
+        {
             return Err(Error::BadView);
         }
         let cur = self.live[o][h];

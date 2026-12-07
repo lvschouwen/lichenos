@@ -31,7 +31,8 @@ use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
 use hw::psram::{self, map};
-use lichen_kcore::palloc::{self, Block, Error, Grant, Handle, Kind, Palloc, Scrub, UNCACHED_BASE};
+use lichen_kcore::palloc::stats::Stats;
+use lichen_kcore::palloc::{self, Block, Error, Grant, Handle, Kind, Life, Palloc, Purpose, Scrub, UNCACHED_BASE};
 use lichen_kcore::pmp::Region;
 use lichen_kcore::view::View;
 
@@ -194,9 +195,31 @@ pub fn alloc(owner: usize, kind: Kind, len: usize) -> Result<(Handle, Block), Er
 pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc_at(owner, kind, off, len, &mut CachedZero))
 }
-/// The app memory counters (#659 W2 A): bytes held and live blocks, over every owner.
+/// A zeroed block of the kernel's own (#742): no quota, never in an app's view. Free it with `free_kernel`.
+#[cfg_attr(feature = "check", allow(dead_code))] // the gfx bench is prod-only
+pub fn alloc_kernel(kind: Kind, req: usize, purpose: Purpose, life: Life) -> Result<(Handle, Block), Error> {
+    with(|a| a.alloc_kernel(kind, req, purpose, life, &mut CachedZero))
+}
+/// Give a kernel block back, zeroed. Ok(false): freed, but the zeroing failed (the pages are zeroed before reuse).
+#[cfg_attr(feature = "check", allow(dead_code))]
+pub fn free_kernel(h: Handle) -> Result<bool, Error> {
+    with(|a| a.free_kernel(h, &mut CachedZero))
+}
+/// The allocator's books (#742).
+#[allow(dead_code)] // the console's `mem` line reads it (#741 W1-b)
+pub fn stats() -> Stats {
+    with(|a| a.stats())
+}
+/// The app memory counters (#659 W2 A): bytes held and live blocks, over the processes' (the kernel's own blocks, the
+/// gfx bench's scratch among them, are in `stats()`).
 pub fn mem() -> lichen_kcore::life::Mem {
-    with(|a| lichen_kcore::life::Mem { bytes: a.blocks().map(|b| b.len).sum(), blocks: a.blocks().count() })
+    with(|a| {
+        let apps = |b: &Block| b.owner < palloc::OWNERS;
+        lichen_kcore::life::Mem {
+            bytes: a.blocks().filter(apps).map(|b| b.len).sum(),
+            blocks: a.blocks().filter(apps).count(),
+        }
+    })
 }
 pub fn usage(owner: usize) -> usize {
     with(|a| a.usage(owner))
