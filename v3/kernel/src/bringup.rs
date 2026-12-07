@@ -16,8 +16,9 @@ use lichen_kcore::perf::Us;
 
 pub const BUILD_ID: &str = env!("LICHEN_BUILD_ID");
 
-/// The check image's two halves (#659 phase 2): one image with every row no longer fits the 175056 B load window, so
-/// `check-a` runs the platform rows and `check-b` the process stages and the isolation harness. Both run the same
+/// The check image's two halves (#659 phase 2): one image with every row no longer fit the 175056 B load window of the
+/// time (236496 B since #740), so `check-a` runs the platform rows and `check-b` the process stages and the isolation
+/// harness. Both run the same
 /// preamble first (banner, boot.*, image.layout, c6.*, l2.*, the clock, the APM seal, core 1 up and parked), so
 /// either log passes the bench report's required ids on its own. A plain `check` build (clippy, the guards) runs
 /// both. Plain `if`s, not `cfg`s: the skipped half still type-checks and lints, and LTO drops it from the image.

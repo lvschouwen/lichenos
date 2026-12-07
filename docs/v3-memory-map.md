@@ -28,6 +28,14 @@ fixed-slot rows. The link script keys on `__lichen_check`, which `kernel/build.r
 | 0x4FF40000-0x4FF79BD0 (boot only) | the stage's staging copy of the kernel (`STAGING` in boot-esp32p4 `hw.rs`), over NOLOAD and the slots (the check images' U data page at 0x4FF70000 included, #740); the kernel zeroes or overwrites it | ld, mem.rs and hw.rs (staging below the cache carve), stage `Layout::validate` (against the live carve), host (`test_check_image`: the stage's `HANDOFF`, `LEGACY_HANDOFF`, `WINDOW`, `ROM_RESERVED`, `STAGING` literals) |
 | 0x4FF80000-0x4FFC0000 | L2 cache (256 KB at reset) | ld (`NOLOAD` ends here), check_image, row `l2.fit` (live cache size) |
 
+**Migration across #740 (the stage first).** A stage from #740 on boots kernels linked on either side of the move
+(the legacy page row above); a stage from before it refuses a kernel linked at 0x4FF01000 at its first segment
+(`Reason::Segment`) and boots the other slot. So deploy the stage first, then the kernels: (a) the new stage with the
+old kernels, (b) a new kernel in the inactive slot as a trial, then GOOD, (c) a rollback to the old slot still boots,
+(d) the other slot new. Done the other way round, the kernel the old stage falls back to marks the new kernel's slot
+BAD (Segment; boot-core `bootstate_write::skipped_bad`), and that slot stays refused until it is deployed again after
+the stage update. No deploy guard checks the order.
+
 **DMA (today):** the kernel hands an engine only buffers inside its image through `_noload_end`, minus the U stub
 page. It refuses the slots, the stub page and the PSRAM cached window: these are what a process can be granted
 (`kernel/src/dma.rs`, platform `dma.rs`). This is enforced by host tests (platform `dma`) and row `dma.policy`. No kernel

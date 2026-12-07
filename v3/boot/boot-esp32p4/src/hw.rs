@@ -416,6 +416,8 @@ const _: () =
     assert!(LEGACY_HANDOFF.start + boot_core::handoff::BOOTINFO_OFF == boot_core::bootinfo::ADDR_ESP32P4_LEGACY);
 // Staging ends below the 256 KB L2 cache's carve (the reset size; the stage checks the real one at run time).
 const _: () = assert!(STAGING.end <= 0x4FF8_0000 && HANDOFF.end == WINDOW.start);
+// `jump` syncs HANDOFF's length for whichever page the plan names (review-740 L2).
+const _: () = assert!(LEGACY_HANDOFF.end - LEGACY_HANDOFF.start == HANDOFF.end - HANDOFF.start);
 
 /// The stage build id for BootInfo: `LICHEN_STAGE_BUILD` (hex, check.sh passes the commit's short sha), else 0.
 pub const STAGE_BUILD: u32 = match option_env!("LICHEN_STAGE_BUILD") {

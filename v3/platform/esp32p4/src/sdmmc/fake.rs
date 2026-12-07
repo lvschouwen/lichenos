@@ -259,7 +259,7 @@ impl<C: Card> Bus for FakeBus<C> {
 /// Kernel RAM for the tests: the table at 0x4FF4_0000, buffers above it; process memory and PSRAM refuse.
 pub const TABLE: u32 = 0x4FF4_0000;
 pub const BUF: u32 = 0x4FF4_1000;
-const KERNEL: [crate::dma::Span; 1] = [crate::dma::Span::new(0x4FF1_0000, 0x4FF6_0000)];
+const KERNEL: [crate::dma::Span; 1] = [crate::dma::Span::new(0x4FF0_1000, 0x4FF6_0000)]; // the image from 0x4FF01000 (#740)
 const PROCESS: [crate::dma::Span; 2] =
     [crate::dma::Span::new(0x4FF6_0000, 0x4FF8_0000), crate::dma::Span::new(0x4800_0000, 0x4A00_0000)];
 

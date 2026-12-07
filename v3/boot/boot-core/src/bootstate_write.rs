@@ -245,6 +245,10 @@ pub fn update<F: FlashWrite>(f: &mut F, change: Change) -> Result<Option<Record>
 /// The BAD the kernel writes for the slot BootInfo says the stage skipped, or `None` when there is nothing to mark:
 /// no skip, a skip that is not the other slot, or a reason that does not mark BAD (`Reason::marks_bad`: never for a
 /// flash read error, an unconfirmed slot or no reason). On a trial boot the count carries this boot's attempt.
+///
+/// #740 migration order (docs/v3-memory-map.md): the stage first. A kernel linked for the #740 window that lands in a
+/// slot under a pre-#740 stage is refused there (`Reason::Segment`), and the kernel the stage falls back to marks that
+/// slot BAD here; it stays refused until it is redeployed, after the stage update.
 pub fn skipped_bad(info: &BootInfo) -> Option<Change> {
     if info.skipped_slot > 1 || info.skipped_slot == info.slot {
         return None;
