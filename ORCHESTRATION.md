@@ -65,11 +65,14 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~09:15, paused at the owner's stop point)
-- Full open state: the latest comment on #724. On v3 since: #723, #630, #627, #720 (7709de1f), #624 (eb920873), #732 (de735c3a).
-- No agent is working. All slots are free and clean: wt-1 (main's bench tool, 898529e2), wt-2 and wt-3 (de735c3a, warm). The badge lock is free; the badge runs 898529e2.
-- Next: the #720 c6 bench through agent-bench.sh (agents' lichen-bench installed at de735c3a, guard on main 8c1f3ada); first check that c6img holds an IDF bundle. Then #733 (rev-732 L4). Bench debt: #624 and #623 check-b hostile rows on a v3 image.
-- `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`).
+## Live (2026-12-07 ~10:00, continuous orchestration resumed)
+- Plan and open state: the latest comment on #724. Lanes (records in `~/.local/state/lichen-orch/lanes`):
+  - wt-1 `test/720-combined-bench` (de735c3a): impl-720 runs the combined bench, phase 1 (P4 rows #695 #696 #700 #703 #711 #623/#624, c6 status/info/sdio, c6img bundle check). No `c6 write c6img` until #733 is merged and lichen-bench is reinstalled; main sends the go.
+  - wt-2 `fix/733-capture-reset-window`: impl-733 (Sonnet). Then merge, `tools/agent-bench-install.sh`, check the installed source line, and send impl-720 the go for the write.
+  - wt-3 `feat/625-handles-ipc-timers`: impl-625 (Opus); Opus review before merge.
+  - rev-sdk (read-only): SDK vs ABI and #627 done-when; findings go to impl-625.
+- Next ready: #628 (with #731) when wt-2 frees; then #626 after #625; #630 kernel integration (with #727) after #628.
+- `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on origin/v3.
 - A rebase changes SHAs: a commit that is new or changed needs a fresh record (`review.py add`); a commit naming two issues needs `review.py also` on its record. `extend` refuses a rebase.
 - #648 experiment parked on origin/exp/648-prefetch, not for merge.
-- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. A long gate drops SSH: verify the origin ref and retry.
+- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refreshed at de735c3a; refresh after each v3 merge. A long gate drops SSH: verify the origin ref and retry.
