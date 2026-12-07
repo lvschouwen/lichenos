@@ -13,5 +13,5 @@ bench = false
 boot-core = { path = "../boot-core" }
 
 [features]
-# Bench comparison build (pack-c6.sh --dio): never write the status register, stay on DIO 80 with reason=forced.
+# Bench comparison and discovery build (check.sh builds it as target/c6stage/stage-c6-dio.bin): never write the status register, stay on DIO 80 with reason=forced.
 dio = []

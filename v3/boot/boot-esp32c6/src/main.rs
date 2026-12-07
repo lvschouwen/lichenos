@@ -3,7 +3,8 @@
 //! 160 MHz and the flash to 80 MHz, reads the flash's JEDEC ID and status registers, switches to QIO only for a part
 //! on boot_core::c6flash's allowlist, then verifies the kernel image at boot_core::c6::KERNEL_AT (SHA-256 required)
 //! while copying it into the kernel window, and jumps to it with a BootInfo. No bootstate, no A/B, no writes to flash
-//! other than the one quad-enable status write, nothing on the eFuse controller. A kernel that fails is reported and
+//! other than the one quad-enable status write (cold boots only); of the eFuse controller only two read registers (the
+//! regulator bias before 160 MHz), never a write. A kernel that fails is reported and
 //! the stage parks with the RWDT off: the P4 sees no ID line and recovers the C6 through its ROM (directive §2).
 #![no_std]
 #![no_main]
@@ -20,7 +21,7 @@ use hw::Uart;
 
 core::arch::global_asm!(include_str!("boot.S"));
 
-/// The commit the stage is built from (pack-c6.sh exports LICHEN_STAGE_BUILD).
+/// The commit the stage is built from (v3/boot/check.sh exports LICHEN_STAGE_BUILD).
 const STAGE_BUILD: u32 = c6::parse_build_id(match option_env!("LICHEN_STAGE_BUILD") {
     Some(s) => s,
     None => "0",
@@ -55,14 +56,25 @@ extern "C" fn stage_main() -> ! {
     con.hex32(wdt_before[3]);
     con.put(b'\n');
     con.line("backlight: gpio15 high");
-    let cpu_mhz = clocks(&mut con);
+    let (cpu_mhz, clock_ok) = clocks(&mut con);
+    // SAFETY: PCR clock registers and SPI1's CLOCK register, reads.
+    let flash_mhz = unsafe {
+        boot_core::c6clock::flash_mhz(
+            hw::rd(clock::PCR_SYSCLK_CONF),
+            hw::rd(clock::PCR_MSPI_CLK_CONF),
+            hw::rd(flash::SPI1_CLOCK),
+        )
+    };
     let (jedec, status, mut reason) = flash_id(&mut con);
-    if reason == FlashReason::Qio {
-        reason = go_qio(&mut con, jedec, status);
+    if reason == FlashReason::Qio && !(clock_ok && flash_mhz == boot_core::c6clock::FLASH_MHZ) {
+        // rev-735 M1: no status write at a read timing the stage did not set up (a stable bit shift would pass every
+        // agreement check)
+        reason = FlashReason::ClockFailed;
     }
-    // SAFETY: PCR clock registers, reads.
-    let flash_mhz =
-        unsafe { boot_core::c6clock::flash_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_MSPI_CLK_CONF)) };
+    if reason == FlashReason::Qio {
+        // rev-735 L3: the non-volatile write only on a cold boot (power-on or the P4's EN reset: reason 1)
+        reason = go_qio(&mut con, jedec, status, rst == 1);
+    }
     let mut info = BootInfo {
         stage_build: STAGE_BUILD,
         reset_reason: rst,
@@ -86,8 +98,10 @@ extern "C" fn stage_main() -> ! {
     park()
 }
 
-/// MSPI 80, then the CPU to 160 (IDF's order). Returns the CPU MHz the registers now select.
-fn clocks(con: &mut Uart) -> u32 {
+/// MSPI_FAST's divider, the regulator bias, the CPU to 160, and only then the ROM's SPI divider 1 and the 80 MHz dummy
+/// fix (rev-735 M1: a failed switch leaves the flash path as the ROM set it). Returns the CPU MHz the registers now
+/// select and whether the whole switch worked.
+fn clocks(con: &mut Uart) -> (u32, bool) {
     con.puts("step: clocks; uart0 sclk ");
     // SAFETY: PCR_UART0_SCLK_CONF, a read (its source must not be the CPU clock).
     con.hex32(unsafe { hw::rd(hw::PCR_UART0_SCLK_CONF) });
@@ -100,9 +114,19 @@ fn clocks(con: &mut Uart) -> u32 {
     con.put(b'\n');
     Uart::drain();
     clock::mspi_80();
-    flash::clock_80();
+    let bias = clock::regulator_for_160();
+    con.puts("clock: hp regulator dbias ");
+    con.dec(bias.0);
+    con.puts(" lp ");
+    con.dec(bias.1);
+    con.puts(" (efuse sys2 ");
+    con.hex32(bias.2);
+    con.puts(" sys3 ");
+    con.hex32(bias.3);
+    con.line(", read only)");
     match clock::cpu_160() {
         Ok(r) => {
+            flash::clock_80();
             con.puts("clock: sysclk was ");
             con.hex32(r.sysclk_before);
             con.puts(" cpu_conf ");
@@ -114,7 +138,7 @@ fn clocks(con: &mut Uart) -> u32 {
             // SAFETY: a PCR clock register, a read.
             con.dec(boot_core::c6clock::mspi_fast_mhz(unsafe { hw::rd(clock::PCR_MSPI_CLK_CONF) }));
             con.line(" MHz");
-            r.mhz
+            (r.mhz, true)
         }
         Err(e) => {
             con.puts("clock: FAIL ");
@@ -123,7 +147,10 @@ fn clocks(con: &mut Uart) -> u32 {
                 clock::ClockError::PllCal => "bbpll calibration timeout, cpu stays on the ROM clock",
             });
             // SAFETY: PCR clock registers, reads.
-            unsafe { boot_core::c6clock::cpu_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_CPU_FREQ_CONF)) }
+            let mhz = unsafe {
+                boot_core::c6clock::cpu_mhz(hw::rd(clock::PCR_SYSCLK_CONF), hw::rd(clock::PCR_CPU_FREQ_CONF))
+            };
+            (mhz, false)
         }
     }
 }
@@ -161,13 +188,26 @@ fn flash_id(con: &mut Uart) -> (Option<u32>, Option<u32>, FlashReason) {
 }
 
 /// Quad-enable and the ROM's QIO mode. Returns `Qio`, or why the flash stays on DIO.
-fn go_qio(con: &mut Uart, jedec: Option<u32>, status: Option<u32>) -> FlashReason {
+fn go_qio(con: &mut Uart, jedec: Option<u32>, status: Option<u32>, cold: bool) -> FlashReason {
+    use boot_core::c6flash::QeOutcome;
     let Ok(part) = boot_core::c6flash::qe_part(jedec) else { return FlashReason::UnknownPart };
     let Some(before) = status else { return FlashReason::IdUnstable };
-    con.line("step: quad enable");
-    if !flash::quad_enable(part.method, before) {
-        con.line("flash: status unstable, or QE did not read back set");
-        return FlashReason::QeWriteFailed;
+    con.line(if cold { "step: quad enable (cold boot: a write is allowed)" } else { "step: quad enable (read only)" });
+    let outcome = flash::quad_enable(part.method, before, cold);
+    con.puts("flash: qe ");
+    con.line(match outcome {
+        QeOutcome::AlreadySet => "already set",
+        QeOutcome::Set => "set (status written once)",
+        QeOutcome::Unstable => "status reads disagree: no write",
+        QeOutcome::Mismatch => "status differs from the id step: no write",
+        QeOutcome::WriteNotAllowed => "clear, not a cold boot: no write",
+        QeOutcome::Failed => "write failed (WIP waited, WRDI sent)",
+    });
+    match outcome {
+        QeOutcome::AlreadySet | QeOutcome::Set => {}
+        QeOutcome::Unstable | QeOutcome::Mismatch => return FlashReason::IdUnstable,
+        QeOutcome::WriteNotAllowed => return FlashReason::QeNotCold,
+        QeOutcome::Failed => return FlashReason::QeWriteFailed,
     }
     con.line("step: qio mode");
     let rc = flash::set_mode(flash::MODE_QIO);

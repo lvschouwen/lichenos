@@ -1,10 +1,10 @@
 //! The C6's SPI flash from the stage: single-line commands on SPI1 (RDID, RDSR, the one quad-enable write), the ROM's
-//! read, and the ROM's QIO switch. The quad-enable decision is boot_core::c6flash (host-tested); this file only moves
-//! bytes. IDF references: bootloader_flash.c `bootloader_flash_execute_command_common`, flash_qio_mode.c
+//! read, and the ROM's QIO switch. The quad-enable decision and the status-write sequence are boot_core::c6flash
+//! (host-tested, rev-735 M3); this file only moves bytes. IDF references: bootloader_flash.c `bootloader_flash_execute_command_common`, flash_qio_mode.c
 //! `enable_qio_mode`, bootloader_flash_config_esp32c6.c. Registers: soc/esp32c6/register/soc/spi_mem_reg.h
 //! (SPI1 = DR_REG_SPI1_BASE 0x6000_3000; the C6 TRM chapter "SPI Memory Controller").
 use crate::hw::{rd, wr};
-use boot_core::c6flash::{QeMethod, OP_RDSR, OP_RDSR2, OP_RDSR3, OP_WREN, OP_WRSR, SR_WIP};
+use boot_core::c6flash::{QeMethod, QeOutcome, OP_RDSR, OP_RDSR2, OP_RDSR3};
 use boot_core::flash::{FlashError, FlashRead};
 
 const SPI1: usize = 0x6000_3000;
@@ -23,6 +23,11 @@ const USER_MISO: u32 = 1 << 28;
 const USER_DUMMY: u32 = 1 << 29;
 const USER_ADDR: u32 = 1 << 30;
 const USER_COMMAND: u32 = 1 << 31;
+/// USER FWRITE_DUAL/QUAD/DIO/QIO (bits 12..15): a data phase on 2 or 4 lines. Cleared for every command, so a WRSR
+/// goes out single-line whatever the ROM left (rev-735 L1).
+const USER_FWRITE: u32 = 0xF << 12;
+/// SPI_MEM_CLOCK_REG of SPI1 (the ROM read path): the flash clock's divider (boot_core::c6clock::spi_div).
+pub const SPI1_CLOCK: usize = SPI1 + 0x14;
 
 // ---- ROM (esp32c6.rom.ld) ----
 const ROM_SPIFLASH_WAIT_IDLE: usize = 0x4000_0110;
@@ -57,7 +62,8 @@ fn dummy_plus() -> u32 {
 /// command changed is restored once it finished (the ROM's own reads use SPI1 afterwards).
 pub fn command(op: u8, mosi_bits: u32, mosi: u32, miso_bits: u32) -> Option<u32> {
     // SAFETY: SPI1 registers only, while nothing else uses SPI1 (the stage is the only code running and no ROM read is
-    // in progress); after a timeout nothing is touched (the transaction may still run) and the caller gets None.
+    // in progress). After a timeout the stage waits once more, then restores the registers either way (rev-735 L1):
+    // a bus that never finishes is lost anyhow, and the ROM's reads need their own setup back.
     unsafe {
         if rd(CMD) != 0 {
             return None;
@@ -66,7 +72,7 @@ pub fn command(op: u8, mosi_bits: u32, mosi: u32, miso_bits: u32) -> Option<u32>
         let saved = regs.map(|r| rd(r));
         let dummy = if miso_bits > 0 { dummy_plus() } else { 0 };
         wr(CTRL, CTRL_WP); // single line, no fast-read mode bits (IDF: ctrl = 0, then WP)
-        let mut user = saved[1] & !(USER_ADDR | USER_DUMMY | USER_MOSI | USER_MISO) | USER_COMMAND;
+        let mut user = saved[1] & !(USER_ADDR | USER_DUMMY | USER_MOSI | USER_MISO | USER_FWRITE) | USER_COMMAND;
         if mosi_bits > 0 {
             user |= USER_MOSI;
         }
@@ -85,15 +91,23 @@ pub fn command(op: u8, mosi_bits: u32, mosi: u32, miso_bits: u32) -> Option<u32>
         core::arch::asm!("fence iorw, iorw", options(nostack));
         wr(CMD, CMD_USR);
         let mut spins = 0u32;
-        while rd(CMD) != 0 {
+        while rd(CMD) != 0 && spins < 400_000 {
             spins += 1;
-            if spins >= 400_000 {
-                return None;
+        }
+        let done = rd(CMD) == 0;
+        if !done {
+            for _ in 0..4_000_000u32 {
+                if rd(CMD) == 0 {
+                    break;
+                }
             }
         }
         let w = rd(W0);
         for (r, v) in regs.iter().zip(saved) {
             wr(*r, v);
+        }
+        if !done {
+            return None;
         }
         Some(if miso_bits >= 32 { w } else { w & ((1 << miso_bits) - 1) })
     }
@@ -110,41 +124,9 @@ pub fn status() -> Option<u32> {
     Some(command(OP_RDSR, 0, 0, 8)? | command(OP_RDSR2, 0, 0, 8)? << 8 | command(OP_RDSR3, 0, 0, 8)? << 16)
 }
 
-/// SR1 | SR2 << 8: the word `QeMethod` works on (SR2 only when the method needs it), read three times; None unless
-/// all three agree. A status word is written back non-volatile, so a misread (a bit-shifted read at the wrong dummy
-/// count is stable, which is why `before` is compared too) must never reach WRSR.
-fn qe_status(m: QeMethod) -> Option<u32> {
-    let once = || -> Option<u32> {
-        let sr1 = command(OP_RDSR, 0, 0, 8)?;
-        Some(if m.reads_sr2() { sr1 | command(OP_RDSR2, 0, 0, 8)? << 8 } else { sr1 })
-    };
-    let first = once()?;
-    (once()? == first && once()? == first).then_some(first)
-}
-
-/// Set QE when it is clear: WREN, WRSR with every other bit as read, wait for WIP to clear (bounded: a status write
-/// takes at most tens of ms), read back. `before` is `status()` from the ID step; the status this writes from must
-/// equal it in the bits the method writes. True when QE reads set afterwards.
-pub fn quad_enable(m: QeMethod, before: u32) -> bool {
-    let Some(s) = qe_status(m) else { return false };
-    let width = if m.reads_sr2() { 0xFFFF } else { 0xFF };
-    if s != before & width {
-        return false;
-    }
-    let Some((bits, data)) = m.write_for(s) else { return true };
-    if command(OP_WREN, 0, 0, 0).is_none() || command(OP_WRSR, bits as u32, data, 0).is_none() {
-        return false;
-    }
-    // bounded by polls, not by SYSTIMER (it may not run): each RDSR is several us, 100_000 of them well over 200 ms
-    let mut polls = 0u32;
-    loop {
-        match command(OP_RDSR, 0, 0, 8) {
-            Some(sr) if sr & SR_WIP == 0 => break,
-            Some(_) if polls < 100_000 => polls += 1,
-            _ => return false,
-        }
-    }
-    qe_status(m).is_some_and(|s| m.is_set(s))
+/// The quad-enable sequence (boot_core::c6flash::quad_enable) over this file's commands.
+pub fn quad_enable(m: QeMethod, before: u32, allow_write: bool) -> QeOutcome {
+    boot_core::c6flash::quad_enable(m, before, allow_write, &mut command)
 }
 
 /// IDF bootloader_hardware_init for 80 MHz flash: the ROM's SPI clock divider 1 on SPI0 and SPI1, and the dummy-cycle

@@ -70,6 +70,12 @@ pub enum FlashReason {
     Forced = 5,
     /// The ROM's QIO read-mode call returned an error (QE is set; the mode was put back to DIO).
     QioModeFailed = 6,
+    /// The CPU/MSPI clock switch failed, so the flash is not at a known 80 MHz with the 80 MHz dummy fix: no status
+    /// write at an unproven read timing (rev-735 M1).
+    ClockFailed = 7,
+    /// QE is clear and this is not a cold boot: the status write is tried on a power-on/EN reset only, so a crash loop
+    /// cannot wear the status register out (rev-735 L3).
+    QeNotCold = 8,
 }
 
 impl FlashReason {
@@ -82,6 +88,8 @@ impl FlashReason {
             4 => Self::QioReadBad,
             5 => Self::Forced,
             6 => Self::QioModeFailed,
+            7 => Self::ClockFailed,
+            8 => Self::QeNotCold,
             _ => return None,
         })
     }
@@ -95,6 +103,8 @@ impl FlashReason {
             Self::QioReadBad => "qio-verify-failed",
             Self::Forced => "forced",
             Self::QioModeFailed => "qio-mode-failed",
+            Self::ClockFailed => "clock-failed",
+            Self::QeNotCold => "qe-not-cold-boot",
         }
     }
 }
@@ -370,7 +380,7 @@ mod tests {
                 assert!(!r.word().is_empty());
             }
         }
-        assert_eq!(FlashReason::from_u8(7), None);
+        assert_eq!(FlashReason::from_u8(9), None);
     }
 
     #[test]

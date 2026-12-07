@@ -57,6 +57,35 @@ pub fn mspi_80() {
     unsafe { wr(PCR_MSPI_CLK_CONF, cc::mspi_conf_80(rd(PCR_MSPI_CLK_CONF))) }
 }
 
+// ---- the HP regulator (rev-735 M2): IDF esp32c6 rtc_clk_init.c, before any CPU frequency change ----
+/// EFUSE_RD_MAC_SPI_SYS_2_REG / _3_REG (DR_REG_EFUSE_BASE 0x600B0800 + 0x4C / 0x50): read registers only. Nothing in
+/// the stage writes or programs an eFuse.
+const EFUSE_RD_MAC_SPI_SYS_2: usize = 0x600B_084C;
+const EFUSE_RD_MAC_SPI_SYS_3: usize = 0x600B_0850;
+/// PMU (DR_REG_PMU_BASE 0x600B0000): HP_ACTIVE_HP_REGULATOR0 (+0x28, with DIG_REGULATOR0_DBIAS_SEL), HP_MODEM_HP_
+/// REGULATOR0 (+0x5C), HP_SLEEP_LP_REGULATOR0 (+0x9C); each DBIAS field is [31:27] (pmu_reg.h).
+const PMU_HP_ACTIVE_HP_REGULATOR0: usize = 0x600B_0028;
+const PMU_HP_MODEM_HP_REGULATOR0: usize = 0x600B_005C;
+const PMU_HP_SLEEP_LP_REGULATOR0: usize = 0x600B_009C;
+
+/// rtc_clk_init's regulator step: the PMU takes the digital regulator's bias (DBIAS_SEL), HP active and modem get
+/// the eFuse HP bias + 2 (default 25), HP sleep's LP regulator the LP bias + 2 (default 26) (pmu_param.c
+/// get_act_hp_dbias / get_act_lp_dbias: "efuse dbias need to add 2 to meet the CPU frequency switching"). Returns
+/// (hp, lp, eFuse SYS2, SYS3) for the stage's line.
+pub fn regulator_for_160() -> (u32, u32, u32, u32) {
+    // SAFETY: two eFuse read registers (reads), then three PMU regulator registers in IDF's order; nothing else uses
+    // the PMU while the stage runs.
+    unsafe {
+        let (sys2, sys3) = (rd(EFUSE_RD_MAC_SPI_SYS_2), rd(EFUSE_RD_MAC_SPI_SYS_3));
+        let (hp, lp) = cc::regulator_dbias(sys2, sys3);
+        wr(PMU_HP_ACTIVE_HP_REGULATOR0, rd(PMU_HP_ACTIVE_HP_REGULATOR0) | cc::DBIAS_SEL);
+        wr(PMU_HP_ACTIVE_HP_REGULATOR0, cc::with_dbias(rd(PMU_HP_ACTIVE_HP_REGULATOR0), hp));
+        wr(PMU_HP_MODEM_HP_REGULATOR0, cc::with_dbias(rd(PMU_HP_MODEM_HP_REGULATOR0), hp));
+        wr(PMU_HP_SLEEP_LP_REGULATOR0, cc::with_dbias(rd(PMU_HP_SLEEP_LP_REGULATOR0), lp));
+        (hp, lp, sys2, sys3)
+    }
+}
+
 /// CPU to 160 MHz from the PLL. When the ROM left the root on the PLL only the divider changes; on XTAL the BBPLL is
 /// powered, set to 480 MHz and calibrated first (IDF rtc_clk_bbpll_configure). On an error the CPU stays where it was.
 pub fn cpu_160() -> Result<ClockReport, ClockError> {
