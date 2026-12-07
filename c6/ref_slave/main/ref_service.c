@@ -109,6 +109,15 @@ static void diag(ref_service_t *s, uint8_t const *p, size_t len)
 		return;
 	}
 	uint8_t status = 0;
+	bool const no_arg = op == REF_DIAG_HOOK_MAJOR || op == REF_DIAG_HOOK_MAJOR_HDR || op == REF_DIAG_HOOK_DUP_SEQ ||
+			    op == REF_DIAG_HOOK_SKIP_SEQ || op == REF_DIAG_HOOK_CLEAR;
+	if (no_arg && len != 1) {
+		// a hook with stray bytes is a malformed request: no effect, status 1
+		reply[0] = op | REF_REPLY_BIT;
+		reply[1] = 1;
+		send_payload(s, LR_CH_DIAG, reply, 2);
+		return;
+	}
 	switch (op) {
 	case REF_DIAG_HOOK_MAJOR:
 	case REF_DIAG_HOOK_MAJOR_HDR:

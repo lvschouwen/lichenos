@@ -263,6 +263,31 @@ static void test_unknown_ops_and_bad_args(void)
 	CHECK(f.len == 2 && f.payload[0] == REF_UNKNOWN_OP);
 }
 
+static void test_hook_ops_need_exactly_the_op_byte(void)
+{
+	sim_t h;
+	sim_init(&h);
+	connect(&h, NOW);
+	static uint8_t const ops[] = { REF_DIAG_HOOK_MAJOR, REF_DIAG_HOOK_DUP_SEQ, REF_DIAG_HOOK_SKIP_SEQ,
+				       REF_DIAG_HOOK_CLEAR, REF_DIAG_HOOK_MAJOR_HDR };
+	for (unsigned i = 0; i < sizeof ops; i++) {
+		uint8_t const p[2] = { ops[i], 0x55 };
+		CHECK(host_send(&h, LR_CH_DIAG, p, 2, NOW));
+		lr_frame_t const f = last_tx(&h);
+		CHECK(f.len == 2 && f.payload[0] == (ops[i] | 0x80) && f.payload[1] == 1);
+		h.grant[LR_CH_DIAG]++;
+		sync_ack(&h);
+	}
+	// none of them armed anything: the next echo is a single frame with seq continuing, the HELLO_ACK is plain
+	int const before = h.fake.tx_n;
+	uint8_t const e[1] = { REF_DIAG_ECHO };
+	CHECK(host_send(&h, LR_CH_DIAG, e, 1, NOW));
+	CHECK_INT(h.fake.tx_n, before + 1);
+	CHECK_INT(last_tx(&h).h.seq, 5);
+	CHECK_INT(connect(&h, NOW), 1);
+	CHECK_INT(h.fake.tx[h.fake.tx_n - 1].bytes[0], 1);
+}
+
 static void test_backlight_clamp_and_readback(void)
 {
 	sim_t h;
@@ -483,6 +508,7 @@ int main(void)
 	test_major_hdr_hook();
 	test_echo_and_credit_cycle();
 	test_unknown_ops_and_bad_args();
+	test_hook_ops_need_exactly_the_op_byte();
 	test_backlight_clamp_and_readback();
 	test_withhold_hook();
 	test_dup_and_skip_hooks();
