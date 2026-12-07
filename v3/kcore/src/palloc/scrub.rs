@@ -7,18 +7,19 @@
 //!   is used or clean, so the scrub skips it and never touches live memory;
 //! - a queued range was freed behind the reap fence (#664), so no view reaches its pages.
 //!
-//! The queue holds `DEFERRED` ranges; a block freed while it is full is zeroed at once, as before.
+//! The queue holds `DEFERRED` ranges; a large block freed while it is full stays dirty (a counted fallback) until a
+//! start queues it or `take` zeroes it (rev-750 L4).
 //!
-//! Starts are bounded the same way (`alloc_scrubbed`): a heap block whose range holds more than `SCRUB_CHUNK` of dirty
+//! Starts are bounded the same way (`alloc_scrubbed`): a heap block whose range holds more than `SCRUB_PASS` of dirty
 //! pages (boot leaves the chip dirty, a reap leaves a large block dirty) is not zeroed in the start. Its range is
 //! queued and the start refused with `Dirty`; the caller retries once the passes have zeroed it.
 use super::{Kind, Palloc, PAGE};
 
-/// Largest block zeroed when it is freed, and the most a start zeroes inline (`alloc_scrubbed`): about 2 ms.
+/// Largest block zeroed when it is freed (about 2 ms: the place blocks of every app and the bring-up's blocks).
 pub const SCRUB_CHUNK: usize = 256 << 10;
-/// The budget of one background `scrub_some` pass. An eighth of the 256 KB L2: a pass zeroes through the cached alias
-/// (the uncached one is read-only for M, PMA 6), so a 256 KB pass evicted core 1's whole L2 working set and doubled
-/// the fault-containment p95 (13 -> 26 µs, aad3a755); a 32 KB one leaves most of it.
+/// The budget of one background `scrub_some` pass, and the most a start zeroes inline (`alloc_scrubbed`): about
+/// 0.3 ms. A pass zeroes through the cached alias (the uncached one is read-only for M, PMA 6); a start whose last
+/// 256 KB were zeroed inline took 2.8 ms (0adfc8b1 start_us), so the start's bound is the pass's.
 pub const SCRUB_PASS: usize = 32 << 10;
 const _: () = assert!(SCRUB_PASS <= SCRUB_CHUNK && SCRUB_PASS.is_multiple_of(PAGE));
 /// Ranges waiting for their zeroing at most. A range touching or overlapping a queued one of its kind joins it
@@ -37,7 +38,7 @@ impl Pending {
 }
 
 impl Palloc {
-    /// `alloc_with`, but zeroing at most `SCRUB_CHUNK` in this call, so a start stays as short as a reap (#750 L3).
+    /// `alloc_with`, but zeroing at most `SCRUB_PASS` in this call, so a start stays as short as a pass (#750 L3).
     /// Where the first-fit range holds more dirty pages, the range is queued for `scrub_some` and `Dirty` comes back
     /// with nothing taken; a retry after enough passes finds it clean. With the queue full and the range not in it,
     /// the start is refused `Dirty` all the same and the fallback counted (rev-750 L4: never a whole large block
@@ -59,7 +60,7 @@ impl Palloc {
         let p = a.find(n).ok_or(super::Error::NoSpace)?;
         let dirty = (p..p + n).filter(|&q| !a.clean.get(q)).count() * PAGE;
         let off = a.base + p * PAGE;
-        if dirty > SCRUB_CHUNK {
+        if dirty > SCRUB_PASS {
             if !self.queued(off, w.len) && !self.defer(off, w.len, kind) {
                 self.scrub_fallbacks = self.scrub_fallbacks.saturating_add(1);
             }
@@ -239,9 +240,12 @@ mod tests {
         let b = ask(&mut a, &mut z).unwrap().1;
         assert!(z.0.is_empty(), "zeroed again at grant: {:x?}", z.0);
         assert_eq!((b.len, a.usage(1)), (4 * MB, 4 * MB));
-        // a small block is never refused: one chunk of zeroing is within the bound
+        // a block of one pass is never refused; a 256 KB dirty one is (0adfc8b1: its inline zeroing took 2.8 ms)
         a.set_quota(2, MB).unwrap();
-        assert!(a.alloc_scrubbed(2, Kind::Data, SCRUB_CHUNK, Purpose::AppHeap, Life::Process, &mut z).is_ok());
+        assert!(a.alloc_scrubbed(2, Kind::Data, SCRUB_PASS, Purpose::AppHeap, Life::Process, &mut z).is_ok());
+        a.set_quota(3, MB).unwrap();
+        let big = a.alloc_scrubbed(3, Kind::Data, SCRUB_CHUNK, Purpose::AppHeap, Life::Process, &mut z);
+        assert_eq!(big.map(|r| r.1.len), Err(super::super::Error::Dirty), "256 KB dirty: more than one pass");
     }
 
     /// The bench order of check-b around `life.fault_perf` (#750 L3 regression hunt): a 16 MB heap freed into the

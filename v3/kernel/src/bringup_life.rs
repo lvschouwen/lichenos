@@ -320,10 +320,13 @@ mod stage {
     fn fault_runs(d: &mut Driver, id: &str, n: usize) -> usize {
         let w0 = lichen_kcore::life::link_slot(0).map_or(0, |s| s.data) + CRASH_OFFSET;
         let mut good = 0;
+        // the scrub queue at each start, in run order: matched against the fault samples (#750 p95 tail hunt)
+        crate::kprint!("{id}: scrub queue KB at each start:");
         for run in 0..n {
             d.freed &= !(1 << ROGUE);
             d.miss = "";
             let queued = crate::psram::scrub_pending() / 1024;
+            crate::kprint!(" {queued}");
             let t0 = hw::clint::mtime();
             let started = d.start(ROGUE, "rogue", [rogue::CRASH, w0, 0, 0]);
             let end = if started { d.end_and_reap(ROGUE) } else { None };
@@ -340,6 +343,7 @@ mod stage {
                 crate::psram::scrub_pending() / 1024
             );
         }
+        crate::kprintln!("");
         good
     }
 
@@ -380,6 +384,13 @@ mod stage {
         // mtime). The clock cannot change during the run: `timebase::switch` halts once core 1 has started, and the
         // stage runs after it.
         let hz = crate::bringup_core1::cpu_hz().0;
+        // The samples in fault order before `fault_stats` sorts them (#750 p95 tail hunt): life.fault, life.heap_fault,
+        // then life.fault_perf's runs, so a slow one can be matched to its run and that run's scrub queue.
+        crate::kprint!("life: fault samples (cycles, in order):");
+        for c in &p.fault.buf[..p.fault.n] {
+            crate::kprint!(" {c}");
+        }
+        crate::kprintln!("");
         let Some(f) = perf::fault_stats(&mut p.fault.buf[..p.fault.n], hz) else {
             crate::kprintln!("perf: kernel.fault_containment: no fault sample, no PERF line");
             return;
