@@ -53,6 +53,9 @@ pub fn run(t: &mut Tally, l: &mut crate::smp::Link, cpu_hz: u64) {
 
     // #619: forwarded syscalls, the round trip and a flood next to the worker.
     crate::bringup_fwd::run(t, l, cpu_hz);
+    // #625: IPC through the router on core 0: the refusal, the service and the app-to-app ping-pong.
+    #[cfg(not(feature = "check-a"))]
+    crate::bringup_ipc::run(t, l, cpu_hz);
 
     if !load(t, "apps.replace.load", apps::prepare_replace) {
         return;

@@ -19,6 +19,10 @@ fn main() {
     let mut apps = vec![("LICHEN_APP_HEARTBEAT", "heartbeat"), ("LICHEN_APP_ATTACKER", "attacker")];
     // prod (no `check`) embeds no harness app, and since #711 no test app either.
     let check = std::env::var("CARGO_FEATURE_CHECK").is_ok();
+    if plat == "qemu-virt" {
+        // #625: the two-party IPC case's peer, the attacker linked for qemu-virt's third slot
+        apps.push(("LICHEN_APP_ATTACKER2", "attacker2"));
+    }
     if plat == "esp32p4" && check {
         apps.extend([("LICHEN_APP_WORKER", "worker"), ("LICHEN_APP_ROGUE", "rogue"), ("LICHEN_APP_ROGUE0", "rogue0")]);
         // The #623 hostile suite's attacker, linked for PSRAM place 9 (build.sh `papp attacker 9`): check images only.

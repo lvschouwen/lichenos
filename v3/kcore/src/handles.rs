@@ -72,6 +72,11 @@ impl<const N: usize> Handles<N> {
         }
     }
 
+    #[cfg(test)]
+    fn gen_of(&self, owner: usize, i: u8) -> usize {
+        self.t[owner][i as usize].gen as usize
+    }
+
     pub fn count(&self, owner: usize) -> usize {
         self.t.get(owner).map_or(0, |t| t.iter().filter(|e| e.kind != 0).count())
     }
@@ -163,9 +168,66 @@ impl<const N: usize> Handles<N> {
 
     pub fn first_of(&self, owner: usize) -> Option<usize> {
         let t = self.t.get(owner)?;
-        t.iter().position(|e| e.kind != 0).map(|i| (t[i].gen as usize) << 8 | i)
+        t.iter().position(|e| e.kind != 0 && e.kind != RESERVED).map(|i| (t[i].gen as usize) << 8 | i)
+    }
+
+    /// What every live handle of `owner` names (leak checks: each is one reference).
+    pub fn entries(&self, owner: usize) -> impl Iterator<Item = Obj> + '_ {
+        self.t.get(owner).into_iter().flatten().filter_map(|e| {
+            Some(Obj { kind: Kind::from_u8(e.kind)?, rights: e.rights as u32, object: e.object, badge: e.badge })
+        })
+    }
+
+    // ---- reservations (#625 group b): an IPC commit can never fail for want of a slot ----
+
+    /// Take a free entry of `owner` for a handle that may arrive later (a receive's, or a connection's): counted
+    /// against the quota, never a handle (`get` answers None for it). None when the owner is at its quota.
+    pub fn reserve(&mut self, owner: usize) -> Option<u8> {
+        if owner >= N || self.count(owner) >= self.limit[owner] as usize {
+            return None;
+        }
+        let i = self.t[owner].iter().position(|e| e.kind == 0)?;
+        self.t[owner][i].kind = RESERVED;
+        Some(i as u8)
+    }
+
+    /// Lend `owner`'s handle `h` to an IPC move: what it names comes back, and its entry turns into a reservation that
+    /// keeps its generation. While lent the value is no handle (`get` answers None for a reservation); if the move is
+    /// refused the handle comes back into the same slot with the same value (`fill`), the one the app still holds; if
+    /// it is consumed the reservation goes (`unreserve`) and the generation moves on.
+    pub fn lend(&mut self, owner: usize, h: usize) -> Option<(Obj, u8)> {
+        let o = self.get(owner, h)?;
+        let i = self.index(owner, h)?;
+        self.t[owner][i].kind = RESERVED;
+        Some((o, i as u8))
+    }
+
+    /// Turn `owner`'s reservation `i` into a handle: its value, or EBADF if `i` is not a reservation of `owner`.
+    pub fn fill(&mut self, owner: usize, i: u8, kind: Kind, rights: u32, object: u16, badge: u32) -> isize {
+        let Some(e) = self.t.get_mut(owner).and_then(|t| t.get_mut(i as usize)) else { return err::EBADF };
+        if e.kind != RESERVED {
+            return err::EBADF;
+        }
+        (e.kind, e.rights, e.object, e.badge) = (kind as u8, (rights & kind.valid()) as u16, object, badge);
+        ((e.gen as usize) << 8 | i as usize) as isize
+    }
+
+    /// Give `owner`'s reservation `i` back (nothing came for it).
+    pub fn unreserve(&mut self, owner: usize, i: u8) {
+        if let Some(e) = self.t.get_mut(owner).and_then(|t| t.get_mut(i as usize)) {
+            if e.kind == RESERVED {
+                retire(e);
+            }
+        }
+    }
+
+    pub fn is_reserved(&self, owner: usize, i: u8) -> bool {
+        self.t.get(owner).and_then(|t| t.get(i as usize)).is_some_and(|e| e.kind == RESERVED)
     }
 }
+
+/// An entry held for a handle that may arrive (`reserve`, `lend`): not free, not a handle.
+const RESERVED: u8 = u8::MAX;
 
 /// Free the entry and move its generation on (never 0), so every copy of the old value fails.
 fn retire(e: &mut Entry) {
@@ -264,6 +326,49 @@ mod tests {
         fresh.set_limit(2, 1);
         assert_eq!(fresh.open(2), 1 << 8, "generation 1, index 0, as `new`");
         assert_eq!(fresh.count(0), 0);
+    }
+
+    /// #625 group b: a reservation is counted, is never a handle, and turns into one only through `fill`.
+    #[test]
+    fn reservations_hold_a_slot() {
+        let mut h: Handles<2> = Handles::new();
+        h.set_limit(0, 2);
+        let a = h.open(0) as usize;
+        let r = h.reserve(0).unwrap();
+        assert_eq!(h.reserve(0), None, "at the quota: the reservation counts");
+        assert_eq!(h.open(0), err::EMFILE);
+        assert_eq!(h.first_of(0), Some(a), "a reservation is not a handle");
+        let v = h.gen_of(0, r) << 8 | r as usize;
+        assert_eq!(h.get(0, v), None);
+        assert_eq!(h.close(0, v), err::EBADF);
+        let f = h.fill(0, r, Kind::Notify, SIGNAL, 3, 0);
+        assert!(f > 0 && h.check(0, f as usize, Some(Kind::Notify), SIGNAL).is_ok());
+        assert_eq!(h.fill(0, r, Kind::Notify, SIGNAL, 3, 0), err::EBADF, "filled once");
+        // lend: no handle while lent, the slot stays held, and a refused move gives back the very same value
+        let (o, i) = h.lend(0, a).unwrap();
+        assert_eq!(o.kind, Kind::Legacy);
+        assert_eq!(h.get(0, a), None);
+        assert_eq!(h.close(0, a), err::EBADF, "not closable while lent");
+        assert_eq!(h.open(0), err::EMFILE, "the lent slot still counts");
+        let back = h.fill(0, i, o.kind, o.rights, o.object, o.badge);
+        assert_eq!(back as usize, a, "the value the app still holds");
+        // consumed: the reservation goes and the old value is stale for good
+        let (_, i) = h.lend(0, a).unwrap();
+        h.unreserve(0, i);
+        assert_eq!(h.get(0, a), None);
+        let again = h.open(0);
+        assert!(again > 0 && again as usize != a, "a new value for the slot");
+        h.close(0, again as usize);
+        let back = h.open(0);
+        let r2 = {
+            h.close(0, back as usize);
+            h.reserve(0).unwrap()
+        };
+        h.unreserve(0, r2);
+        assert!(!h.is_reserved(0, r2));
+        assert!(h.open(0) > 0);
+        h.release_owner(0);
+        assert_eq!(h.count(0), 0);
     }
 
     #[test]

@@ -38,8 +38,10 @@ case $PLAT in
   esp32p4) TEXT0=$((0x4FF60000)); DATA0=$((0x4FF70000)); LEN=$((0x8000)) ;;
   *) echo "unknown platform $PLAT" >&2; exit 2 ;;
 esac
-# The L2MEM / qemu-virt app slots: two of them, text and data windows of 2 * LEN each.
+# The L2MEM / qemu-virt app slots: text and data windows of SLOTS * LEN each. Two on the P4; qemu-virt has a third for
+# the #625 two-party IPC case (a second attacker as the peer).
 SLOTS=2
+[ "$PLAT" = qemu-virt ] && SLOTS=3
 # The PSRAM link places (#659 W2 A, moved by #748): place i's text at PTEXT0 + i * PSTRIDE and data at
 # PDATA0 + i * PSTRIDE, PLEN each, inside the windows PTEXT0..PTEND and PDATA0..PDEND. The same numbers as kcore palloc
 # EXEC_LINK / DATA_LINK / LINK_STRIDE / LINK_REGION / LINK_PLACES over CACHED_BASE (kcore life::link_slot; its test
@@ -82,7 +84,9 @@ papp() { # name place: the crate linked for PSRAM place n, output placeN (#659 W
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
   app attacker 1
+  app attacker 2 attacker2
   LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
+  LICHEN_APP_ATTACKER2=$PWD/$OUT/attacker2.bin \
     cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt \
       --target-dir target/kernel-qemu-virt
   KELF=target/kernel-qemu-virt/$TARGET/release/lichen-kernel

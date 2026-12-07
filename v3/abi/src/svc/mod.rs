@@ -5,6 +5,7 @@
 //!
 //! Ops are numbered from 1 per service; a reply carries its request's op. Numbers are never reused: a removed op
 //! leaves a hole, a changed layout is a new op or a new protocol version.
+pub mod echo;
 pub mod fs;
 pub mod gfx;
 pub mod input;
@@ -18,6 +19,8 @@ pub mod id {
     pub const FS: u16 = 3;
     pub const GFX: u16 = 4;
     pub const INPUT: u16 = 5;
+    /// The kernel's echo test service (#625): reachable only with its `services` bit, which no builtin grant has.
+    pub const ECHO: u16 = 6;
 }
 
 /// The protocol versions (min, cur) this ABI defines for service `service`, or None for an unknown id. A server speaks
@@ -29,6 +32,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::FS => Some((fs::VERSION_MIN, fs::VERSION)),
         id::GFX => Some((gfx::VERSION_MIN, gfx::VERSION)),
         id::INPUT => Some((input::VERSION_MIN, input::VERSION)),
+        id::ECHO => Some((echo::VERSION, echo::VERSION)),
         _ => None,
     }
 }
@@ -71,12 +75,12 @@ mod tests {
 
     #[test]
     fn ids_distinct_and_versioned() {
-        let ids = [id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT];
+        let ids = [id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::ECHO];
         for (i, a) in ids.iter().enumerate() {
             assert!(*a != 0 && versions(*a).is_some_and(|(min, cur)| min > 0 && min <= cur));
             assert!(ids[i + 1..].iter().all(|b| b != a));
         }
         assert_eq!(versions(0), None);
-        assert_eq!(versions(6), None);
+        assert_eq!(versions(7), None);
     }
 }

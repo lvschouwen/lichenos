@@ -1,0 +1,773 @@
+//! The IPC router (#625 group b, #624 decision 7): app endpoints and service connections, hosted by core 0's kernel
+//! for the processes of the client hart (core 1 in prod; the router's own hart for qemu-virt and the P4 isolation
+//! harness, through a direct port). Pure logic: requests come in with the caller's place and its kernel-attested
+//! identity, the message bytes already in that place's bounce buffer; every request gets exactly one answer through
+//! `Port::answer`, sooner (now) or later (when a peer arrives, a service replies, or the client cancels). The client
+//! side (`objects`, `kernel/src/ipc.rs`) commits what an answer carries.
+//!
+//! The rules (v3/docs/abi.md "Kernel objects"):
+//! - Rendezvous, FIFO per endpoint: a RECV takes the oldest queued sender; a SEND or CALL wakes the oldest receiver.
+//! - #752 option A: a message longer than the receiver's buffer, or carrying a handle the receiver has no slot for,
+//!   is not taken: the receiver gets E2BIG (out_len = the length needed) or EMFILE, the message stays at the head with
+//!   its handle, and nothing behind it overtakes it.
+//! - A handle rides in exactly one place at a time: the sender's request, then either the receiver's answer
+//!   (delivered) or the sender's answer (`returned`). Never both, never neither.
+//! - A delivery answers the receiver before the sender, so the client hart takes the receiver's reference before it
+//!   drops the sender's.
+//! - Reply tokens are generation << 8 | caller place, bound to the receiving place, single use.
+use crate::grant::Received;
+use lichen_abi::err;
+use lichen_abi::kobj::recv;
+
+pub mod client;
+pub mod echo;
+pub mod peers;
+
+/// The largest message: the bounce buffer of a place (`msg::MSG_MAX`).
+pub const MSG_MAX: usize = lichen_abi::msg::MSG_MAX;
+/// Connections the router holds at once.
+pub const CONN_MAX: usize = 16;
+/// App endpoints the router tracks (core 1's endpoint pool, `objects::EP_MAX`).
+pub const EP_MAX: usize = crate::objects::EP_MAX;
+/// Connection ids have this bit set, endpoint ids never: one id space, never confused.
+pub const CONN_BIT: u32 = 1 << 30;
+
+/// A handle riding in a message: taken out of its owner's table, its reference with it. `kind` 0 = none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    pub kind: u8,
+    pub object: u16,
+    pub rights: u32,
+}
+impl Moved {
+    pub const NONE: Moved = Moved { kind: 0, object: 0, rights: 0 };
+    pub fn is_some(&self) -> bool {
+        self.kind != 0
+    }
+}
+
+/// Who calls, attested by the client hart's kernel, never taken from the app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caller {
+    pub pid: u32,
+    pub caps: u32,
+    /// The badge of the endpoint or connection handle the call came through.
+    pub badge: u32,
+    /// The client's number for this call of its place: a cancel names it, so it never hits a later call.
+    pub tag: u32,
+    /// The services the caller's grant may connect to (bit n = `svc::id` n). The router checks it, authoritative.
+    pub services: u32,
+}
+
+/// A receive's room: its buffer's capacity and whether it reserved a handle slot; `poll`: a timeout of 0, so a call
+/// that finds no peer at once is answered ETIMEDOUT instead of waiting (a CALL that was taken then waits for its
+/// reply without a deadline).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rx {
+    pub cap: u32,
+    pub take: bool,
+    pub poll: bool,
+}
+
+/// One request. `len` bytes of message are in the caller's bounce buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Req {
+    /// IPC_SEND (`call` None) or IPC_CALL on endpoint or connection `id`.
+    Send {
+        id: u32,
+        len: u32,
+        moved: Moved,
+        call: Option<Rx>,
+    },
+    Recv {
+        id: u32,
+        rx: Rx,
+    },
+    Reply {
+        token: u32,
+        len: u32,
+        moved: Moved,
+    },
+    /// SVC_CONNECT; `badge` is the connection handle's, given by the client hart.
+    Connect {
+        service: u16,
+        badge: u32,
+    },
+}
+
+impl Moved {
+    fn pack(&self) -> [u32; 2] {
+        [self.kind as u32 | (self.object as u32) << 8, self.rights]
+    }
+    fn unpack(w: [u32; 2]) -> Moved {
+        Moved { kind: w[0] as u8, object: (w[0] >> 8) as u16, rights: w[1] }
+    }
+}
+
+pub const CALLER_WORDS: usize = 5;
+
+/// A request as plain words, for the bounce buffer that carries it to core 0 (so the static stays zero bytes).
+pub const REQ_WORDS: usize = 7;
+impl Req {
+    pub fn to_words(&self) -> [u32; REQ_WORDS] {
+        let rx = |r: &Rx| r.cap;
+        let fl = |r: &Rx| r.take as u32 | (r.poll as u32) << 1;
+        match *self {
+            Req::Send { id, len, moved, call } => {
+                let [m0, m1] = moved.pack();
+                let (tag, cap, f) = call.map_or((1, 0, 0), |r| (2, rx(&r), fl(&r)));
+                [tag, id, len, m0, m1, cap, f]
+            }
+            Req::Recv { id, rx: r } => [3, id, 0, 0, 0, rx(&r), fl(&r)],
+            Req::Reply { token, len, moved } => {
+                let [m0, m1] = moved.pack();
+                [4, token, len, m0, m1, 0, 0]
+            }
+            Req::Connect { service, badge } => [5, service as u32, badge, 0, 0, 0, 0],
+        }
+    }
+    /// None for words no client wrote (tag 0, a stale or garbled slot).
+    pub fn from_words(w: [u32; REQ_WORDS]) -> Option<Req> {
+        let moved = Moved::unpack([w[3], w[4]]);
+        let rx = Rx { cap: w[5], take: w[6] & 1 != 0, poll: w[6] & 2 != 0 };
+        Some(match w[0] {
+            1 => Req::Send { id: w[1], len: w[2], moved, call: None },
+            2 => Req::Send { id: w[1], len: w[2], moved, call: Some(rx) },
+            3 => Req::Recv { id: w[1], rx },
+            4 => Req::Reply { token: w[1], len: w[2], moved },
+            5 => Req::Connect { service: u16::try_from(w[1]).ok()?, badge: w[2] },
+            _ => return None,
+        })
+    }
+}
+impl Caller {
+    pub fn to_words(&self) -> [u32; CALLER_WORDS] {
+        [self.pid, self.caps, self.badge, self.tag, self.services]
+    }
+    pub fn from_words(w: [u32; CALLER_WORDS]) -> Caller {
+        Caller { pid: w[0], caps: w[1], badge: w[2], tag: w[3], services: w[4] }
+    }
+}
+
+/// The out-words of an answer, except out_handle, which the client fills when it commits the handle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Out {
+    pub len: u32,
+    pub badge: u32,
+    pub pid: u32,
+    pub reply: u32,
+    pub flags: u32,
+    pub caps: u32,
+}
+impl Out {
+    /// The seven out-words with `handle` in place, as they are copied out at `IpcDesc::IN_SIZE`.
+    pub fn words(&self, handle: u32) -> [u8; lichen_abi::kobj::IpcDesc::OUT_SIZE] {
+        let m = |o: &Out| Received::Message {
+            len: o.len,
+            handle,
+            badge: o.badge,
+            pid: o.pid,
+            reply: o.reply,
+            caps: o.caps,
+        };
+        let mut b = m(self).out();
+        b[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        b
+    }
+}
+
+/// The one answer of a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub a0: isize,
+    /// The out-words to write (a receive, a CALL's reply, an E2BIG's needed length); None writes none.
+    pub out: Option<Out>,
+    /// A handle for the caller: received (commit into its reserved slot) or, with `returned`, its own lent handle.
+    pub give: Moved,
+    pub returned: bool,
+    /// `out.len` bytes of the caller's bounce buffer go to its receive buffer.
+    pub copy: bool,
+}
+/// An answer as plain words, written by core 0 into the caller's bounce buffer before the reply message.
+pub const ANS_WORDS: usize = 11;
+impl Answer {
+    pub fn to_words(&self) -> [u32; ANS_WORDS] {
+        let o = self.out.unwrap_or_default();
+        let [g0, g1] = self.give.pack();
+        let flags = self.out.is_some() as u32 | (self.returned as u32) << 1 | (self.copy as u32) << 2;
+        [self.a0 as i32 as u32, flags, o.len, o.badge, o.pid, o.reply, o.flags, o.caps, g0, g1, 0]
+    }
+    pub fn from_words(w: [u32; ANS_WORDS]) -> Answer {
+        let out = Out { len: w[2], badge: w[3], pid: w[4], reply: w[5], flags: w[6], caps: w[7] };
+        Answer {
+            a0: w[0] as i32 as isize,
+            out: (w[1] & 1 != 0).then_some(out),
+            give: Moved::unpack([w[8], w[9]]),
+            returned: w[1] & 2 != 0,
+            copy: w[1] & 4 != 0,
+        }
+    }
+    pub fn err(a0: isize) -> Self {
+        Answer { a0, ..Default::default() }
+    }
+    fn back(a0: isize, moved: Moved) -> Self {
+        Answer { a0, give: moved, returned: moved.is_some(), ..Default::default() }
+    }
+}
+
+/// The router's side effects.
+pub trait Port {
+    /// `len` bytes from place `from`'s bounce buffer to place `to`'s.
+    fn copy(&mut self, from: usize, to: usize, len: usize);
+    /// Place `p`'s bounce buffer (a service reads the request and writes its reply there).
+    fn buf(&mut self, p: usize) -> &mut [u8; MSG_MAX];
+    /// The one answer to place `p`'s request.
+    fn answer(&mut self, p: usize, a: Answer);
+    /// Signal connection `conn` of client place `p` (its bound notification bit, decision 9); false: no room now.
+    fn signal(&mut self, p: usize, conn: u32) -> bool;
+}
+
+/// A connection as a service sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnInfo {
+    pub conn: u8,
+    pub client: u8,
+    pub pid: u32,
+    pub badge: u32,
+    pub caps: u32,
+}
+
+/// What a service does with a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvcOut {
+    /// `len` reply bytes are in the caller's bounce buffer; `give` a handle for the caller (its own moved one, or a
+    /// service object).
+    Reply { len: u32, give: Moved },
+    /// The service holds the call and answers it later (`Services::poll`); it keeps any moved handle meanwhile.
+    Hold,
+    /// An error; a moved handle goes back to the caller.
+    Fail(isize),
+}
+
+/// What a service reports from `poll`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvcEvent {
+    /// A held call of place `p` is answered, as `SvcOut::Reply`.
+    Reply { p: usize, len: u32, give: Moved },
+    /// Something waits for connection `conn`'s client: signal it.
+    Signal { conn: u8 },
+}
+
+/// The in-kernel services on core 0.
+pub trait Services {
+    fn exists(&self, service: u16) -> bool;
+    /// A call on a connection (`oneway`: IPC_SEND, no reply expected beyond 0). The request is `buf[..len]`.
+    fn call(
+        &mut self,
+        svc: u16,
+        c: &ConnInfo,
+        buf: &mut [u8; MSG_MAX],
+        len: usize,
+        moved: Moved,
+        oneway: bool,
+    ) -> SvcOut;
+    /// Place `p`'s held call is withdrawn (timeout, process end): the handle it carried, if any.
+    fn cancel(&mut self, svc: u16, p: usize) -> Moved;
+    /// The connection's last handle is gone (PEER_CLOSED for an in-kernel service).
+    fn closed(&mut self, svc: u16, c: &ConnInfo);
+    fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent));
+}
+
+/// No in-kernel service (prod until #630's first one): every service id is absent (ENOENT after the mask check).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoServices;
+impl Services for NoServices {
+    fn exists(&self, _: u16) -> bool {
+        false
+    }
+    fn call(&mut self, _: u16, _: &ConnInfo, _: &mut [u8; MSG_MAX], _: usize, _: Moved, _: bool) -> SvcOut {
+        SvcOut::Fail(err::ENOENT)
+    }
+    fn cancel(&mut self, _: u16, _: usize) -> Moved {
+        Moved::NONE
+    }
+    fn closed(&mut self, _: u16, _: &ConnInfo) {}
+    fn poll(&mut self, _: &mut dyn FnMut(u16, SvcEvent)) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum W {
+    Idle,
+    /// Queued on endpoint `id` (no receiver yet).
+    Send {
+        id: u32,
+        len: u32,
+        moved: Moved,
+        call: Option<Rx>,
+        who: Caller,
+    },
+    Recv {
+        id: u32,
+        rx: Rx,
+    },
+    /// Its CALL was received by `server`; only `token` answers it.
+    Reply {
+        server: u8,
+        token: u32,
+        rx: Rx,
+    },
+    /// Held by the service of connection `conn`.
+    Held {
+        conn: u8,
+        rx: Option<Rx>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Waiter {
+    w: W,
+    seq: u32,
+    token_gen: u32,
+    /// The parked call's tag (`Caller::tag`).
+    tag: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Conn {
+    used: bool,
+    gen: u16,
+    service: u16,
+    client: u8,
+    pid: u32,
+    badge: u32,
+    caps: u32,
+    /// A signal is wanted (`want`) or was sent and not yet pulled (`sent`): one OP_SIGNAL per pull at most.
+    want: bool,
+    sent: bool,
+}
+const CONN0: Conn =
+    Conn { used: false, gen: 0, service: 0, client: 0, pid: 0, badge: 0, caps: 0, want: false, sent: false };
+
+/// The router for `P` client places.
+pub struct Router<const P: usize> {
+    waits: [Waiter; P],
+    conns: [Conn; CONN_MAX],
+    /// Endpoint ids whose last receiver is gone: SEND and CALL answer EPIPE.
+    closed: [u32; EP_MAX],
+    /// Each endpoint's peers, for PEER_CLOSED (`peers`).
+    peers: [peers::Peers; EP_MAX],
+    seq: u32,
+}
+
+impl<const P: usize> Default for Router<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// An endpoint id: core 1's pool index in the low 8 bits, its generation above (never 0 for a live endpoint).
+pub const fn ep_index(id: u32) -> usize {
+    (id & 0xFF) as usize
+}
+
+impl<const P: usize> Router<P> {
+    const _PLACES: () = assert!(P < 256, "a token's and a connection's client place is 8 bits");
+
+    pub const fn new() -> Self {
+        Self {
+            // token_gen 0 reads as 1 (`token`): an all-zero router sits in .bss, not in the loaded image
+            waits: [Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }; P],
+            conns: [CONN0; CONN_MAX],
+            closed: [0; EP_MAX],
+            peers: [peers::Peers::EMPTY; EP_MAX],
+            seq: 0,
+        }
+    }
+
+    /// `new()` written straight into `p`, field by field: the kernel's router is never built on a stack (its trap
+    /// path reaches it; rev-624d H1).
+    ///
+    /// # Safety
+    /// `p` is valid for writes and aligned, and nothing holds a reference into it.
+    pub unsafe fn init_at(p: *mut Self) {
+        use core::ptr::addr_of_mut as at;
+        // SAFETY: every write goes to one field or one array element of `*p`, in bounds (caller's contract).
+        unsafe {
+            let w = at!((*p).waits).cast::<Waiter>();
+            (0..P).for_each(|i| w.add(i).write(Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0 }));
+            let c = at!((*p).conns).cast::<Conn>();
+            (0..CONN_MAX).for_each(|i| c.add(i).write(CONN0));
+            at!((*p).closed).write([0; EP_MAX]);
+            let pe = at!((*p).peers).cast::<peers::Peers>();
+            (0..EP_MAX).for_each(|i| pe.add(i).write(peers::Peers::EMPTY));
+            at!((*p).seq).write(0);
+        }
+    }
+
+    /// Whether place `p` has a request the router has not answered yet.
+    pub fn parked(&self, p: usize) -> bool {
+        self.waits.get(p).is_some_and(|w| w.w != W::Idle)
+    }
+    pub fn connections(&self) -> usize {
+        self.conns.iter().filter(|c| c.used).count()
+    }
+
+    fn park(&mut self, p: usize, w: W) {
+        self.seq = self.seq.wrapping_add(1);
+        self.waits[p].w = w;
+        self.waits[p].seq = self.seq;
+    }
+    fn done(&mut self, p: usize, a: Answer, port: &mut impl Port) {
+        self.waits[p].w = W::Idle;
+        port.answer(p, a);
+    }
+
+    /// Place `p`'s request. Exactly one `Port::answer` for it follows, now or later.
+    pub fn request(&mut self, p: usize, who: Caller, req: Req, svc: &mut impl Services, port: &mut impl Port) {
+        if p >= P || self.parked(p) {
+            // one call in flight per place: the client never sends a second; answer it, carrying its handle back
+            let moved = match req {
+                Req::Send { moved, .. } | Req::Reply { moved, .. } => moved,
+                _ => Moved::NONE,
+            };
+            if p < P {
+                port.answer(p, Answer::back(err::EBUSY, moved));
+            }
+            return;
+        }
+        self.waits[p].tag = who.tag;
+        match req {
+            Req::Send { id, len, moved, call } if id & CONN_BIT != 0 => {
+                self.svc_call(p, who, id, len, moved, call, svc, port)
+            }
+            Req::Send { id, len, moved, call } => self.send(p, who, id, len, moved, call, port),
+            Req::Recv { id, rx } => self.recv(p, id, rx, port),
+            Req::Reply { token, len, moved } => self.reply(p, who, token, len, moved, port),
+            Req::Connect { service, badge } => self.connect(p, Caller { badge, ..who }, service, svc, port),
+        }
+    }
+
+    // ---- app endpoints ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn send(&mut self, p: usize, who: Caller, id: u32, len: u32, moved: Moved, call: Option<Rx>, port: &mut impl Port) {
+        if self.closed.get(ep_index(id)).is_some_and(|&c| c == id) {
+            return port.answer(p, Answer::back(err::EPIPE, moved));
+        }
+        self.park(p, W::Send { id, len, moved, call, who });
+        self.match_ep(id, port);
+        if call.is_some_and(|r| r.poll) && matches!(self.waits[p].w, W::Send { .. }) {
+            self.done(p, Answer::back(err::ETIMEDOUT, moved), port);
+        }
+    }
+
+    fn recv(&mut self, p: usize, id: u32, rx: Rx, port: &mut impl Port) {
+        self.park(p, W::Recv { id, rx });
+        self.match_ep(id, port);
+        if rx.poll && matches!(self.waits[p].w, W::Recv { .. }) {
+            self.done(p, Answer::err(err::ETIMEDOUT), port);
+        }
+    }
+
+    /// Pair the oldest sender of endpoint `id` with its oldest receiver, as long as both exist and the message fits.
+    fn match_ep(&mut self, id: u32, port: &mut impl Port) {
+        loop {
+            // PEER_CLOSED notices go before any message
+            if self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id)) {
+                let Some(r) = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)) else { return };
+                if let Some((badge, pid, closed, lost)) = self.peers[ep_index(id)].take(id) {
+                    let flags = (closed as u32 * recv::PEER_CLOSED) | (lost as u32 * recv::PEER_LOST);
+                    let out = Out { badge, pid, flags, ..Out::default() };
+                    self.done(r, Answer { a0: 0, out: Some(out), ..Answer::default() }, port);
+                }
+                continue;
+            }
+            let Some(s) = self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)) else { return };
+            let Some(r) = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)) else { return };
+            let (W::Send { len, moved, call, who, .. }, W::Recv { rx, .. }) = (self.waits[s].w, self.waits[r].w) else {
+                return;
+            };
+            // #752 A: the receiver's error, the message stays queued (and keeps its handle)
+            if len > rx.cap {
+                let out = Out { len, ..Out::default() };
+                self.done(r, Answer { a0: err::E2BIG, out: Some(out), ..Answer::default() }, port);
+                continue;
+            }
+            if moved.is_some() && !rx.take {
+                self.done(r, Answer::err(err::EMFILE), port);
+                continue;
+            }
+            if let Some(t) = self.peers.get_mut(ep_index(id)) {
+                t.delivered(id, s, who.pid, who.badge);
+            }
+            self.deliver(s, r, len, moved, call, who, port);
+        }
+    }
+
+    /// Sender `s`'s message to receiver `r`: the receiver's answer first (it takes the handle), then the sender's.
+    #[allow(clippy::too_many_arguments)]
+    fn deliver(
+        &mut self,
+        s: usize,
+        r: usize,
+        len: u32,
+        moved: Moved,
+        call: Option<Rx>,
+        who: Caller,
+        port: &mut impl Port,
+    ) {
+        if len != 0 {
+            port.copy(s, r, len as usize);
+        }
+        let token = call.map_or(0, |_| self.token(s));
+        let out = Out { len, badge: who.badge, pid: who.pid, reply: token, flags: 0, caps: who.caps };
+        self.done(r, Answer { a0: 0, out: Some(out), give: moved, returned: false, copy: true }, port);
+        match call {
+            Some(rx) => {
+                self.waits[s].w = W::Reply { server: r as u8, token, rx };
+            }
+            None => self.done(s, Answer::err(0), port),
+        }
+    }
+
+    fn token(&mut self, c: usize) -> u32 {
+        let w = &mut self.waits[c];
+        let gen = w.token_gen.max(1);
+        w.token_gen = if gen >= (1 << 24) - 1 { 1 } else { gen + 1 };
+        gen << 8 | c as u32
+    }
+
+    /// IPC_REPLY by `p`: EBADF unless `token` names a caller waiting for `p`'s reply with exactly it. A reply the
+    /// caller has no room for is the caller's error (E2BIG with the length, or EMFILE); the token is spent either way
+    /// and a handle in the reply goes back to `p`.
+    fn reply(&mut self, p: usize, who: Caller, token: u32, len: u32, moved: Moved, port: &mut impl Port) {
+        let c = (token & 0xFF) as usize;
+        let rx = match self.waits.get(c).map(|w| w.w) {
+            Some(W::Reply { server, token: t, rx }) if server as usize == p && t == token && token != 0 => rx,
+            _ => return port.answer(p, Answer::back(err::EBADF, moved)),
+        };
+        let back = if len > rx.cap {
+            let out = Out { len, ..Out::default() };
+            self.done(c, Answer { a0: err::E2BIG, out: Some(out), ..Answer::default() }, port);
+            moved
+        } else if moved.is_some() && !rx.take {
+            self.done(c, Answer::err(err::EMFILE), port);
+            moved
+        } else {
+            if len != 0 {
+                port.copy(p, c, len as usize);
+            }
+            let out = Out { len, pid: who.pid, ..Out::default() };
+            self.done(c, Answer { a0: 0, out: Some(out), give: moved, returned: false, copy: true }, port);
+            Moved::NONE
+        };
+        port.answer(p, Answer::back(0, back));
+    }
+
+    /// The oldest place whose wait matches.
+    fn oldest(&self, f: impl Fn(&W) -> bool) -> Option<usize> {
+        let base = self.seq;
+        (0..P).filter(|&p| f(&self.waits[p].w)).max_by_key(|&p| base.wrapping_sub(self.waits[p].seq))
+    }
+
+    // ---- services ----
+
+    /// SVC_CONNECT. The grant's services mask first (EPERM), so a process does not even learn which services exist
+    /// beyond the ones it may use; then the service (ENOENT), then a free connection (ENOSPC).
+    fn connect(&mut self, p: usize, who: Caller, service: u16, svc: &mut impl Services, port: &mut impl Port) {
+        if service >= 32 || who.services & 1 << service == 0 {
+            return port.answer(p, Answer::err(err::EPERM));
+        }
+        if !svc.exists(service) {
+            return port.answer(p, Answer::err(err::ENOENT));
+        }
+        let Some(i) = self.conns.iter().position(|c| !c.used) else {
+            return port.answer(p, Answer::err(err::ENOSPC));
+        };
+        let gen = self.conns[i].gen.wrapping_add(1).max(1);
+        self.conns[i] = Conn {
+            used: true,
+            gen,
+            service,
+            client: p as u8,
+            pid: who.pid,
+            badge: who.badge,
+            caps: who.caps,
+            want: false,
+            sent: false,
+        };
+        port.answer(p, Answer::err((CONN_BIT | (gen as u32) << 8 | i as u32) as isize));
+    }
+
+    /// The connection a live id names.
+    fn conn_of(&self, id: u32) -> Option<usize> {
+        let i = (id & 0xFF) as usize;
+        let c = self.conns.get(i)?;
+        (id & CONN_BIT != 0 && c.used && (id >> 8) & 0xFFFF == c.gen as u32).then_some(i)
+    }
+
+    fn info(&self, i: usize, who: Caller) -> ConnInfo {
+        let c = &self.conns[i];
+        ConnInfo { conn: i as u8, client: c.client, pid: c.pid, badge: c.badge, caps: who.caps }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn svc_call(
+        &mut self,
+        p: usize,
+        who: Caller,
+        id: u32,
+        len: u32,
+        moved: Moved,
+        call: Option<Rx>,
+        svc: &mut impl Services,
+        port: &mut impl Port,
+    ) {
+        let Some(i) = self.conn_of(id).filter(|&i| self.conns[i].client as usize == p) else {
+            return port.answer(p, Answer::back(err::EBADF, moved));
+        };
+        // a call is the pull: the next signal may go out
+        self.conns[i].sent = false;
+        let info = self.info(i, who);
+        let out = svc.call(self.conns[i].service, &info, port.buf(p), len as usize, moved, call.is_none());
+        match out {
+            SvcOut::Hold => self.park(p, W::Held { conn: i as u8, rx: call }),
+            SvcOut::Fail(e) => port.answer(p, Answer::back(e, moved)),
+            SvcOut::Reply { len, give } => self.svc_reply(p, call, len, give, port),
+        }
+        self.poll(svc, port);
+    }
+
+    /// A service's reply to place `p` (now, or a held call later).
+    fn svc_reply(&mut self, p: usize, call: Option<Rx>, len: u32, give: Moved, port: &mut impl Port) {
+        let a = match call {
+            // IPC_SEND: no reply bytes; a handle the service gives back is the caller's own
+            None => Answer::back(0, give),
+            Some(rx) if len > rx.cap => {
+                // a service object would be lost here: only the caller's own moved handle is ever given (echo)
+                Answer { a0: err::E2BIG, out: Some(Out { len, ..Out::default() }), ..Answer::back(0, give) }
+            }
+            Some(rx) if give.is_some() && !rx.take => Answer { a0: err::EMFILE, ..Answer::back(0, give) },
+            Some(_) => Answer { a0: 0, out: Some(Out { len, ..Out::default() }), give, returned: false, copy: true },
+        };
+        self.done(p, a, port);
+    }
+
+    /// The services' deferred replies and signals, and signals that found no room before.
+    pub fn poll(&mut self, svc: &mut impl Services, port: &mut impl Port) {
+        svc.poll(&mut |_, e| match e {
+            SvcEvent::Reply { p, len, give } => {
+                if let Some(W::Held { rx, .. }) = self.waits.get(p).map(|w| w.w) {
+                    self.svc_reply(p, rx, len, give, port);
+                }
+            }
+            SvcEvent::Signal { conn } => {
+                if let Some(c) = self.conns.get_mut(conn as usize).filter(|c| c.used) {
+                    c.want = true;
+                }
+            }
+        });
+        self.flush_signals(port);
+    }
+
+    fn flush_signals(&mut self, port: &mut impl Port) {
+        for i in 0..CONN_MAX {
+            let c = self.conns[i];
+            if c.used && c.want && !c.sent && port.signal(c.client as usize, CONN_BIT | (c.gen as u32) << 8 | i as u32)
+            {
+                (self.conns[i].want, self.conns[i].sent) = (false, true);
+            }
+        }
+    }
+
+    // ---- notices from the client hart ----
+
+    /// Place `p`'s call `tag` is withdrawn (`why`: ETIMEDOUT for a timeout, EPIPE when its process ended): answered now
+    /// with `why` and the handle it carried, unless it was answered already (or `tag` is an earlier call's). A service holding it drops it first.
+    pub fn cancel(&mut self, p: usize, tag: u32, why: isize, svc: &mut impl Services, port: &mut impl Port) {
+        let Some(w) = self.waits.get(p).filter(|w| w.tag == tag).map(|w| w.w) else { return };
+        let moved = match w {
+            W::Idle => return,
+            W::Send { moved, .. } => moved,
+            W::Held { conn, .. } => svc.cancel(self.conns[conn as usize].service, p),
+            W::Recv { .. } | W::Reply { .. } => Moved::NONE,
+        };
+        self.done(p, Answer::back(why, moved), port);
+    }
+
+    /// Place `p`'s process ended: its own call is withdrawn (EPIPE, whatever its tag), and every caller whose call it
+    /// had received and not answered wakes with EPIPE (its token dies with it), so no new process in the place can
+    /// answer an old call.
+    pub fn ended(&mut self, p: usize, svc: &mut impl Services, port: &mut impl Port) {
+        if p >= P {
+            return;
+        }
+        if self.parked(p) {
+            self.cancel(p, self.waits[p].tag, err::EPIPE, svc, port);
+        }
+        for c in 0..P {
+            if matches!(self.waits[c].w, W::Reply { server, .. } if server as usize == p) {
+                self.done(c, Answer::err(err::EPIPE), port);
+            }
+        }
+        // PEER_CLOSED for every endpoint it sent on; a receiver already waiting gets its notice now
+        self.peers.iter_mut().for_each(|t| t.ended(p));
+        for r in 0..P {
+            if let W::Recv { id, .. } = self.waits[r].w {
+                if self.peers[ep_index(id)].pending(id) {
+                    self.match_ep(id, port);
+                }
+            }
+        }
+    }
+
+    /// Whether some place waits for place `p`'s reply (tests: none after `ended(p)`).
+    pub fn waits_on(&self, p: usize) -> bool {
+        self.waits.iter().any(|w| matches!(w.w, W::Reply { server, .. } if server as usize == p))
+    }
+
+    /// Endpoint `id` lost its last receiver: its queued senders get EPIPE (their handles back), and so does every
+    /// later SEND or CALL on it.
+    pub fn ep_closed(&mut self, id: u32, port: &mut impl Port) {
+        if let Some(c) = self.closed.get_mut(ep_index(id)) {
+            *c = id;
+        }
+        if let Some(t) = self.peers.get_mut(ep_index(id)) {
+            t.clear(id);
+        }
+        for p in 0..P {
+            if let W::Send { id: i, moved, .. } = self.waits[p].w {
+                if i == id {
+                    self.done(p, Answer::back(err::EPIPE, moved), port);
+                }
+            }
+        }
+    }
+
+    /// Connection `id`'s last handle is gone: the service hears of it (`Services::closed`) and the id dies.
+    pub fn disconnect(&mut self, id: u32, svc: &mut impl Services) {
+        if let Some(i) = self.conn_of(id) {
+            let c = self.conns[i];
+            let info = ConnInfo { conn: i as u8, client: c.client, pid: c.pid, badge: c.badge, caps: c.caps };
+            svc.closed(c.service, &info);
+            self.conns[i] = Conn { gen: c.gen, ..CONN0 };
+        }
+    }
+
+    /// A new stage (check builds): every parked call is answered EPIPE first (handles back), then all state goes; the
+    /// token generations go on.
+    pub fn reset(&mut self, svc: &mut impl Services, port: &mut impl Port) {
+        for p in 0..P {
+            self.cancel(p, self.waits[p].tag, err::EPIPE, svc, port);
+        }
+        for i in 0..CONN_MAX {
+            if self.conns[i].used {
+                self.disconnect(CONN_BIT | (self.conns[i].gen as u32) << 8 | i as u32, svc);
+            }
+        }
+        self.closed = [0; EP_MAX];
+    }
+}
+
+#[cfg(test)]
+mod tests;

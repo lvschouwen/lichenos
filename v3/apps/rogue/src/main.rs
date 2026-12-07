@@ -11,21 +11,84 @@ use lichen_abi as abi;
 // the instruction fetch sees the new bytes); WRITE_LOOP floods full-size WRITEs for ever (#619: each is forwarded to
 // core 0's console and blocks this process until core 0 answers; exit 5: WRITE was refused, EPERM, not forwarded;
 // exit 6: a WRITE came back with less than it wrote); PING makes PINGS one-byte WRITEs, each checked (exit 6 if
-// short), a newline, then exits 0 (the round-trip latency run).
-use abi::rogue::{CRASH, EXIT, EXIT_CODE, PING, PINGS, SPIN, WRITE_LOOP};
+// short), a newline, then exits 0 (the round-trip latency run). The IPC modes (#625): IPC_ECHO calls the echo service
+// on core 0, IPC_SERVE and IPC_CLIENT ping-pong between two apps through the router; WRITES counts the rounds.
+use abi::kobj::IpcDesc;
+use abi::rogue::{
+    CRASH, EXIT, EXIT_CODE, IPC_CLIENT, IPC_ECHO, IPC_REFUSED, IPC_ROUNDS, IPC_SERVE, PING, PINGS, SPIN, WRITE_LOOP,
+};
 
 /// WRITEs that came back complete, the first word of the data region (`.data.first`, apps/app.ld.in): core 0 reads it
 /// after the stage.
 #[link_section = ".data.first"]
 static mut WRITES: u32 = 0;
 
+fn count() {
+    let w = core::ptr::addr_of_mut!(WRITES);
+    // SAFETY: WRITES is this app's own word, written only here and in `write_all` (single-threaded app).
+    unsafe { w.write_volatile(w.read_volatile().wrapping_add(1)) };
+}
+
+/// One IPC crossing (#625): the descriptor goes in, its out-words come back; the syscall's result.
+fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
+    let mut raw = [0u8; IpcDesc::SIZE];
+    if d.encode(&mut raw).is_err() {
+        return abi::err::EINVAL;
+    }
+    let p = raw.as_mut_ptr() as usize;
+    let r = if nr == abi::sys::IPC_REPLY { abi::syscall(nr, p, 0, 0) } else { abi::syscall(nr, a0, p, timeout) };
+    d.decode_out(&raw);
+    r
+}
+
+/// `IPC_ROUNDS` calls on `ep`, each reply checked against its request: the ping-pong of IPC_ECHO and IPC_CLIENT.
+fn calls(ep: usize) -> isize {
+    let mut msg = [0u8; 16];
+    let mut back = [0u8; 16];
+    for i in 0..IPC_ROUNDS {
+        // byte 0 is the echo service's op (ECHO = 0); the rest tells the rounds apart
+        msg[1..5].copy_from_slice(&i.to_le_bytes());
+        let mut d = IpcDesc {
+            send_ptr: msg.as_ptr() as u32,
+            send_len: msg.len() as u32,
+            recv_ptr: back.as_mut_ptr() as u32,
+            recv_cap: back.len() as u32,
+            ..IpcDesc::default()
+        };
+        if ipc(abi::sys::IPC_CALL, ep, &mut d, abi::calls::TIMEOUT_FOREVER as usize) != 0 {
+            return 9;
+        }
+        if d.out_len as usize != msg.len() || back != msg {
+            return 10;
+        }
+        count();
+    }
+    0
+}
+
+/// IPC_SERVE: receive `IPC_ROUNDS` calls on `ep` and reply to each with its own bytes.
+fn serve(ep: usize) -> isize {
+    let mut buf = [0u8; 64];
+    for _ in 0..IPC_ROUNDS {
+        let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
+        if ipc(abi::sys::IPC_RECV, ep, &mut d, abi::calls::TIMEOUT_FOREVER as usize) != 0 || d.out_reply == 0 {
+            return 11;
+        }
+        let mut r =
+            IpcDesc { send_ptr: buf.as_ptr() as u32, send_len: d.out_len, reply: d.out_reply, ..IpcDesc::default() };
+        if ipc(abi::sys::IPC_REPLY, 0, &mut r, 0) != 0 {
+            return 12;
+        }
+        count();
+    }
+    0
+}
+
 /// One WRITE that must come back complete.
 fn write_all(s: &str) -> Result<(), isize> {
     match abi::write(s) {
         r if r == s.len() as isize => {
-            let w = core::ptr::addr_of_mut!(WRITES);
-            // SAFETY: WRITES is this app's own word, written only here (single-threaded app).
-            unsafe { w.write_volatile(w.read_volatile().wrapping_add(1)) };
+            count();
             Ok(())
         }
         abi::err::EPERM => Err(5),
@@ -64,6 +127,18 @@ pub extern "C" fn app_main(mode: usize, other: usize, _a2: usize, _a3: usize) ->
             }
             return write_all("\n").err().unwrap_or(0);
         }
+        IPC_ECHO => {
+            let c = abi::syscall(abi::sys::SVC_CONNECT, abi::svc::id::ECHO as usize, 0, 0);
+            if c == abi::err::EPERM {
+                return IPC_REFUSED;
+            }
+            if abi::is_err(c) {
+                return 9;
+            }
+            return calls(c as usize);
+        }
+        IPC_SERVE => return serve(other),
+        IPC_CLIENT => return calls(other),
         _ => return -1,
     }
     // The store did not fault: isolation failed.

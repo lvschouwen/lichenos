@@ -15,6 +15,7 @@ use core::mem::MaybeUninit;
 use lichen_kcore::account::{over_cycles, reclaim_ranges, Meter};
 use lichen_kcore::forward::Calls;
 use lichen_kcore::grant::{Grant, Pids};
+use lichen_kcore::ipc::client::Client;
 use lichen_kcore::objects::Objects;
 use lichen_kcore::sched::{over_budget, pick_next};
 use lichen_kcore::view::View;
@@ -267,6 +268,8 @@ pub struct Kernel {
     pub handles: Handles<MAX_PROCS>,
     /// Notifications, timers, endpoints and the processes' waits on them (#625, `objects`).
     pub objects: Objects<MAX_PROCS>,
+    /// The processes' calls to the IPC router in flight (#625 group b, `ipc`).
+    pub ipc: Client<MAX_PROCS>,
     /// Each place's generation: never reset with a stage, so a pid is never reused within a boot (`reset`).
     pub pids: Pids<MAX_PROCS>,
     #[cfg(feature = "check")]
@@ -356,6 +359,7 @@ impl Kernel {
             at!((*p).ticks).write(0);
             Handles::init_at(at!((*p).handles));
             Objects::init_at(at!((*p).objects));
+            at!((*p).ipc).write(Client::new());
             // MAX_PROCS * HARTS places fit a pid (asserted at MAX_PROCS)
             at!((*p).pids).write(Pids::of_hart(hart).expect("MAX_PROCS * HARTS places fit a pid"));
             #[cfg(feature = "check")]
@@ -410,6 +414,7 @@ fn fields_written(k: &Kernel) {
         ticks: _,
         handles: _,
         objects: _,
+        ipc: _,
         pids: _,
         #[cfg(feature = "check")]
             sup: _,
@@ -521,7 +526,7 @@ pub fn end_proc(k: &mut Kernel, i: usize, why: End) {
     // A call in flight is forgotten: its late reply is stale and cannot wake the next process in this slot.
     k.calls.cancel(i);
     // its waits, its handles (their generation moves on, so copies fail) and the objects they held; its callers wake
-    crate::objects::release(k, i);
+    crate::objects::ended(k, i);
     if k.procs[i].psram {
         // A PSRAM process always gives its view back: core 0's reaper frees and zeroes its blocks once this hart
         // published the drop (#664). Zeroing 128 KB here, in the trap with the tick masked, is not this hart's job.
@@ -603,6 +608,8 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
         end_proc(k, cur, End::Budget);
     }
     Sup::poll(k);
+    // cancels and notices the IPC router is owed (#625); on the direct way they may wake processes now
+    crate::ipc::flush(k);
     mark!(marks[2]);
     // A drop to publish or a new process in this slot (`reload`): through `schedule`, which reloads the PMP.
     if !switch && k.procs[cur].state == State::Ready && !k.reload && keep_running(k, cur) {
@@ -751,6 +758,7 @@ pub fn wait_ready(k: &mut Kernel, mut each: impl FnMut(&mut Kernel)) {
         // The doorbell is cleared before `each` reads the queues (`lichen_kcore::ipi::take`).
         crate::smp::idle_woke(k, tick);
         each(k);
+        crate::ipc::flush(k);
         pmp::ack_drops();
     }
     // ack_drops loaded a view that grants nothing: the process that is Ready now gets its own (`schedule`).

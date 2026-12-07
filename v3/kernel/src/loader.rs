@@ -23,7 +23,7 @@ pub fn load(
     budget: Option<u32>,
 ) -> Result<(), LoadError> {
     // A live process is never overwritten (rev-624d L2), nor a place lent to a forwarded call of its last one.
-    if k.procs[i].state.alive() || k.calls.busy(i) {
+    if k.procs[i].state.alive() || k.calls.busy(i) || k.ipc.busy(i) {
         return Err(LoadError::Busy);
     }
     let (entry, heap) = validate(blob, &slot)?;
@@ -97,11 +97,13 @@ pub struct Prepared {
 // The Prepared goes back to the caller on a refusal: its view must still reach `pmp::view_dropped` on its hart.
 #[allow(clippy::result_large_err)]
 pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Result<(), Prepared> {
-    if i >= crate::sched::MAX_PROCS || k.procs[i].state.alive() || k.calls.busy(i) {
+    if i >= crate::sched::MAX_PROCS || k.procs[i].state.alive() || k.calls.busy(i) || k.ipc.busy(i) {
         return Err(p);
     }
     // An SD app never takes the places kept for system apps (`grant::admit`); this place is one of the free ones.
-    let free = (0..crate::sched::MAX_PROCS).filter(|&j| !k.procs[j].state.alive() && !k.calls.busy(j)).count();
+    let free = (0..crate::sched::MAX_PROCS)
+        .filter(|&j| !k.procs[j].state.alive() && !k.calls.busy(j) && !k.ipc.busy(j))
+        .count();
     if lichen_kcore::grant::admit(p.grant.origin, free).is_err() {
         return Err(p);
     }

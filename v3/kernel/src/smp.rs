@@ -105,11 +105,19 @@ pub const OP_PMA: u32 = 17;
 /// got, 0].
 #[cfg(all(feature = "gfx-bench", not(feature = "check")))]
 pub const OP_HAMMER: u32 = 18;
+/// Core 1 -> core 0 (#625): an IPC notice, no reply. a = [1 cancel: place, call tag, why | 2 endpoint closed: id |
+/// 3 disconnect: id | 4 a place's process ended: place, ...] (`ipc::serve::notice`).
+pub const OP_IPCN: u32 = 19;
+/// Core 0 -> core 1 (#625, decision 9): a service signals connection a[1] of place a[0]; no reply.
+pub const OP_SIGNAL: u32 = 20;
 /// Set on every reply.
 pub const REPLY: u32 = 0x8000_0000;
 
 /// 32 (#659 W2 A): up to MAX_PROCS forwarded calls and MAX_PROCS end reports can be on their way at once.
 const QLEN: usize = 32;
+/// What `C1Ends::notice_room` keeps free in TO_C0: one forwarded call and one OP_END per place.
+const NOTICE_RESERVE: usize = 2 * crate::sched::MAX_PROCS;
+const _: () = assert!(QLEN > NOTICE_RESERVE, "IPC notices need room above the calls and end reports");
 /// Core 0 produces, core 1 consumes.
 static TO_C1: Spsc<Msg, QLEN> = Spsc::new();
 /// Core 1 produces, core 0 consumes.
@@ -240,6 +248,11 @@ impl C1Ends {
         self.tx.push(m)?;
         ring(0);
         Ok(())
+    }
+    /// Room in the queue to core 0 for IPC notices (#625): what is left above `NOTICE_RESERVE`, which keeps a forwarded
+    /// call and an end report of every place able to go, so a notice never makes a call fail with EAGAIN.
+    pub fn notice_room(&self) -> usize {
+        self.tx.free().saturating_sub(NOTICE_RESERVE)
     }
     /// Push a control reply for core 0 and ring its doorbell.
     pub fn ctl_reply(&mut self, m: Msg) -> Result<(), Msg> {
@@ -543,7 +556,7 @@ impl Link {
                 break None;
             }
         };
-        crate::services::settle();
+        crate::services::settle(self);
         r
     }
     /// A reply to a core 1 request (`services`), bounded like `send`. False if core 1 never made room in ANSWER_US.
@@ -738,8 +751,9 @@ extern "C" fn kmain1() -> ! {
             core::hint::spin_loop();
             continue;
         };
-        if m.op & REPLY != 0 {
-            // An answer to a forwarded call whose stage already ended (#619): nobody waits for it.
+        if m.op & REPLY != 0 || m.op == OP_SIGNAL {
+            // An answer to a forwarded call whose stage already ended (#619), or a service signal for one of its
+            // connections (#625): nobody waits for it.
             continue;
         }
         let a = match m.op {

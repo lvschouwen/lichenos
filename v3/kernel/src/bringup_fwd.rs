@@ -92,7 +92,7 @@ fn ping(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
     alive(t, l, "fwd.alive4");
 }
 
-fn load(t: &mut Tally, id: &str, f: impl FnOnce() -> Result<(), crate::loader::LoadError>) -> bool {
+pub(crate) fn load(t: &mut Tally, id: &str, f: impl FnOnce() -> Result<(), crate::loader::LoadError>) -> bool {
     begin(id);
     let r = f();
     record(t, id, Some(r.is_ok()), format_args!("into core 1's table: {r:?}"));
@@ -251,7 +251,7 @@ fn fair_row(t: &mut Tally, k: &Kernel, outcome: u32) {
 
 /// One PERF line for a set of round-trip samples (core 1 mcycle, trap entry stamp to the caller's resume).
 #[cfg(feature = "perf")]
-fn perf_line(metric: &str, s: &mut Samples, hz: u64) {
+pub(crate) fn perf_line(metric: &str, s: &mut Samples, hz: u64) {
     let n = s.n;
     let v = &mut s.buf[..n];
     let (lo, hi) = (v.iter().copied().min().unwrap_or(0), v.iter().copied().max().unwrap_or(0));

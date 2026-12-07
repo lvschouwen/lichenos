@@ -1,0 +1,875 @@
+//! Host tests of the IPC router and its client side (#625 group b): both halves driven through two simulated FIFOs
+//! (the mailbox: requests and notices to the router, answers and signals back), so every interleaving of delivery,
+//! cancel and process end the kernel can see is a test input.
+extern crate std;
+use super::client::{Call, CallKind, Client};
+use super::echo::Echo;
+use super::*;
+use crate::handles::{Handles, Obj, PER_APP};
+use crate::objects::{Machine, Notice, Objects};
+use lichen_abi::err;
+use lichen_abi::rights::{self, Kind, DUP, RECV, SEND, SIGNAL, TRANSFER, WAIT};
+use lichen_abi::svc::{echo::op, id};
+use proptest::prelude::*;
+use std::collections::VecDeque;
+use std::vec;
+use std::vec::Vec;
+
+const P: usize = 4;
+
+enum ToRouter {
+    Req(usize, Caller, Req),
+    Cancel(usize, u32, isize),
+    Ended(usize),
+    Notice(Notice),
+}
+enum ToClient {
+    Answer(usize, Answer),
+    Signal(u32),
+}
+
+/// The router's port: bounce buffers and the queue back to the client hart.
+struct Wire {
+    bounce: [[u8; MSG_MAX]; P],
+    back: VecDeque<ToClient>,
+    /// Answers per place, to check "exactly one answer per request".
+    answers: [u32; P],
+}
+impl Port for Wire {
+    fn copy(&mut self, from: usize, to: usize, len: usize) {
+        let b = self.bounce[from];
+        self.bounce[to][..len].copy_from_slice(&b[..len]);
+    }
+    fn buf(&mut self, p: usize) -> &mut [u8; MSG_MAX] {
+        &mut self.bounce[p]
+    }
+    fn answer(&mut self, p: usize, a: Answer) {
+        self.answers[p] += 1;
+        self.back.push_back(ToClient::Answer(p, a));
+    }
+    fn signal(&mut self, _p: usize, conn: u32) -> bool {
+        self.back.push_back(ToClient::Signal(conn));
+        true
+    }
+}
+
+/// The client hart's machine: wakes and cancel requests from the objects.
+#[derive(Default)]
+struct Mach {
+    woke: Vec<(usize, isize)>,
+    cancels: Vec<usize>,
+}
+impl Machine for Mach {
+    fn wake(&mut self, p: usize, a0: isize) {
+        self.woke.push((p, a0));
+    }
+    fn cancel(&mut self, p: usize) {
+        self.cancels.push(p);
+    }
+}
+
+struct Sim {
+    h: Handles<P>,
+    o: Objects<P>,
+    c: Client<P>,
+    m: Mach,
+    r: Router<P>,
+    svc: Echo,
+    wire: Wire,
+    to_router: VecDeque<ToRouter>,
+    /// What the last answer gave each live place.
+    got: [Option<client::Applied>; P],
+    requests: [u32; P],
+    /// What each place's receive buffer got (the copy the kernel would do).
+    rx: [Vec<u8>; P],
+    alive: [bool; P],
+    /// Each place's grant services mask (every place may reach ECHO unless a test says otherwise).
+    services: [u32; P],
+    /// What happened, so a test can show its interleavings reached every exit.
+    stats: Stats,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Stats {
+    delivered: u32,
+    returned: u32,
+    orphaned: u32,
+    timed_out: u32,
+    too_big: u32,
+}
+
+impl Sim {
+    fn new() -> Self {
+        let mut h = Handles::new();
+        (0..P).for_each(|p| h.set_limit(p, PER_APP));
+        Sim {
+            h,
+            o: Objects::new(),
+            c: Client::new(),
+            m: Mach::default(),
+            r: Router::new(),
+            svc: Echo::new(),
+            wire: Wire { bounce: [[0; MSG_MAX]; P], back: VecDeque::new(), answers: [0; P] },
+            to_router: VecDeque::new(),
+            got: [None; P],
+            requests: [0; P],
+            rx: Default::default(),
+            alive: [true; P],
+            services: [1 << id::ECHO; P],
+            stats: Stats::default(),
+        }
+    }
+    fn obj(&self, p: usize, v: isize) -> Obj {
+        assert!(v > 0, "not a handle: {v}");
+        self.h.get(p, v as usize).unwrap()
+    }
+    /// The kernel's bootstrap: `from`'s handle `v` moves into `to`'s table (a stage's start arguments).
+    fn give(&mut self, from: usize, v: isize, to: usize) -> isize {
+        let (o, slot) = self.h.lend(from, v as usize).unwrap();
+        self.h.unreserve(from, slot);
+        let r = self.h.reserve(to).unwrap();
+        self.h.fill(to, r, o.kind, o.rights, o.object, o.badge)
+    }
+    /// An endpoint of `server` and a SEND (+TRANSFER) handle to it in `client`.
+    fn pair(&mut self, server: usize, client: usize) -> (isize, isize) {
+        let e = self.o.ep_create(server, &mut self.h);
+        let d = self.o.dup(server, self.obj(server, e), SEND | DUP | TRANSFER, &mut self.h);
+        (e, self.give(server, d, client))
+    }
+    fn syscall(&mut self, p: usize, kind: CallKind, call: Call, payload: &[u8]) -> Result<(), isize> {
+        let req = self.c.begin(p, kind, &call, &mut self.h, &mut self.o)?;
+        self.wire.bounce[p][..payload.len()].copy_from_slice(payload);
+        self.requests[p] += 1;
+        let who = self.c.caller(p, 0x100 + p as u32, 0x10 + p as u32, self.services[p], call.ep);
+        self.to_router.push_back(ToRouter::Req(p, who, req));
+        Ok(())
+    }
+    fn call_on(&mut self, p: usize, ep: isize, payload: &[u8], cap: u32, moved: (u32, u32)) -> Result<(), isize> {
+        let ep = Some(self.obj(p, ep));
+        let c = Call {
+            ep,
+            send_len: payload.len() as u32,
+            handle: moved.0,
+            rights: moved.1,
+            recv_cap: cap,
+            recv_ptr: 0x200,
+            desc: 0x300,
+            ..Call::default()
+        };
+        self.syscall(p, CallKind::Call, c, payload)
+    }
+    fn send_on(&mut self, p: usize, ep: isize, payload: &[u8], moved: (u32, u32)) -> Result<(), isize> {
+        let ep = Some(self.obj(p, ep));
+        let c = Call {
+            ep,
+            send_len: payload.len() as u32,
+            handle: moved.0,
+            rights: moved.1,
+            desc: 0x300,
+            ..Call::default()
+        };
+        self.syscall(p, CallKind::Send, c, payload)
+    }
+    fn recv_on(&mut self, p: usize, ep: isize, cap: u32) -> Result<(), isize> {
+        let c = Call { ep: Some(self.obj(p, ep)), recv_cap: cap, recv_ptr: 0x100, desc: 0x300, ..Call::default() };
+        self.syscall(p, CallKind::Recv, c, &[])
+    }
+    fn reply(&mut self, p: usize, token: u32, payload: &[u8], moved: (u32, u32)) -> Result<(), isize> {
+        let c = Call { send_len: payload.len() as u32, token, handle: moved.0, rights: moved.1, ..Call::default() };
+        self.syscall(p, CallKind::Reply, c, payload)
+    }
+    fn connect(&mut self, p: usize, service: u16, notify: Option<(isize, u8)>) -> Result<(), isize> {
+        let notify = notify.map(|(n, bit)| (self.obj(p, n), bit));
+        self.syscall(p, CallKind::Connect, Call { service, notify, ..Call::default() }, &[])
+    }
+    fn kill(&mut self, p: usize) {
+        self.alive[p] = false;
+        self.c.orphan(p);
+        self.o.release_proc(p, &mut self.h);
+        self.notices();
+    }
+    fn timeout(&mut self, p: usize) {
+        self.c.want_cancel(p);
+        self.notices();
+    }
+    fn notices(&mut self) {
+        while let Some((p, tag, why)) = self.c.next_cancel() {
+            self.to_router.push_back(ToRouter::Cancel(p, tag, why));
+            self.c.sent(p);
+        }
+        while let Some(p) = self.c.next_gone() {
+            self.to_router.push_back(ToRouter::Ended(p));
+            self.c.gone_sent(p);
+        }
+        while let Some(n) = self.o.peek_notice() {
+            self.to_router.push_back(ToRouter::Notice(n));
+            self.o.ack_notice(n);
+        }
+    }
+    /// One message to the router.
+    fn router_step(&mut self) -> bool {
+        let Some(m) = self.to_router.pop_front() else { return false };
+        match m {
+            ToRouter::Req(p, who, req) => self.r.request(p, who, req, &mut self.svc, &mut self.wire),
+            ToRouter::Cancel(p, tag, why) => self.r.cancel(p, tag, why, &mut self.svc, &mut self.wire),
+            ToRouter::Ended(p) => self.r.ended(p, &mut self.svc, &mut self.wire),
+            ToRouter::Notice(Notice::EpClosed(id)) => self.r.ep_closed(id, &mut self.wire),
+            ToRouter::Notice(Notice::Disconnect(id)) => self.r.disconnect(id, &mut self.svc),
+        }
+        true
+    }
+    /// One message to the client hart.
+    fn client_step(&mut self) -> bool {
+        let Some(m) = self.wire.back.pop_front() else { return false };
+        match m {
+            ToClient::Answer(p, a) => {
+                let st = &mut self.stats;
+                st.delivered += (a.give.is_some() && !a.returned) as u32;
+                st.returned += a.returned as u32;
+                st.timed_out += (a.a0 == err::ETIMEDOUT) as u32;
+                st.too_big += (a.a0 == err::E2BIG) as u32;
+                let applied = self.c.apply(p, a, &mut self.h, &mut self.o);
+                self.stats.orphaned += applied.is_none() as u32;
+                if let Some(x) = applied {
+                    if let Some((_, len)) = x.copy {
+                        self.rx[p] = self.wire.bounce[p][..len as usize].to_vec();
+                    }
+                }
+                self.got[p] = applied;
+                self.notices();
+            }
+            ToClient::Signal(conn) => self.o.conn_signal(conn, &mut self.m),
+        }
+        true
+    }
+    /// Everything delivered both ways.
+    fn settle(&mut self) {
+        while self.router_step() || self.client_step() {}
+    }
+    fn a0(&mut self, p: usize) -> Option<isize> {
+        self.got[p].map(|x| x.a0)
+    }
+    fn out(&self, p: usize) -> [u32; 7] {
+        let b = self.got[p].unwrap().out.unwrap();
+        core::array::from_fn(|i| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
+    }
+    /// Every object's references are exactly its handles in every table plus the handles lent to calls in flight.
+    fn refs_add_up(&self) -> Result<(), std::string::String> {
+        let mut want: std::collections::HashMap<(u8, u16), u16> = Default::default();
+        for p in 0..P {
+            for o in self.h.entries(p).chain(self.c.lent(p)) {
+                if matches!(o.kind, Kind::Notify | Kind::Timer | Kind::Endpoint) {
+                    *want.entry((o.kind as u8, o.object)).or_default() += 1;
+                }
+            }
+        }
+        for k in [Kind::Notify, Kind::Endpoint] {
+            for i in 0..32u16 {
+                let (have, need) = (self.o.refs(k, i), want.get(&(k as u8, i)).copied().unwrap_or(0));
+                // a timer holds one reference on its notification, a connection one on its bound notification
+                if k == Kind::Endpoint && have != need || k == Kind::Notify && have < need {
+                    return Err(std::format!("{k:?} {i}: {have} references, {need} holders"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn app_call_and_reply() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    s.recv_on(0, server, 64).unwrap();
+    s.call_on(1, client, b"ping", 32, (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(0));
+    assert_eq!(&s.rx[0], b"ping");
+    let [len, handle, badge, pid, token, flags, caps] = s.out(0);
+    assert_eq!((len, handle, badge, pid, flags, caps), (4, 0, s.obj(1, client).badge, 0x101, 0, 0x11));
+    assert_ne!(token, 0);
+    assert!(s.c.busy(1), "the caller waits for the reply");
+    // only the server, only with the token
+    s.reply(2, token, b"x", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(2), Some(err::EBADF));
+    s.reply(0, token, b"pong!", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!((s.a0(0), s.a0(1)), (Some(0), Some(0)));
+    assert_eq!(&s.rx[1], b"pong!");
+    s.reply(0, token, b"again", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::EBADF), "single use");
+    assert_eq!(s.requests, s.wire.answers);
+}
+
+/// #752 option A: a too-small RECV gets E2BIG and the length; the message stays at the head, FIFO kept.
+#[test]
+fn recv_too_small_keeps_the_head() {
+    let mut s = Sim::new();
+    let (server, c1) = s.pair(0, 1);
+    let d = s.o.dup(1, s.obj(1, c1), SEND, &mut s.h);
+    let c2 = s.give(1, d, 2);
+    s.send_on(1, c1, &[7; 40], (0, 0)).unwrap();
+    s.settle();
+    s.send_on(2, c2, b"small", (0, 0)).unwrap();
+    s.settle();
+    s.recv_on(0, server, 16).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::E2BIG));
+    assert_eq!(s.out(0)[0], 40, "out_len names the length needed");
+    assert!(s.c.busy(1) && s.c.busy(2), "both senders still queued");
+    s.recv_on(0, server, 40).unwrap();
+    s.settle();
+    assert_eq!((s.a0(0), s.rx[0].len()), (Some(0), 40), "the same head message, not the small one behind it");
+    assert_eq!(s.a0(1), Some(0));
+    s.recv_on(0, server, 16).unwrap();
+    s.settle();
+    assert_eq!((s.a0(0), &s.rx[0][..]), (Some(0), &b"small"[..]));
+}
+
+/// A receiver with no slot for the handle a message carries: EMFILE for it, the message and its handle stay.
+#[test]
+fn no_slot_keeps_message_and_handle() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let n = s.o.notify_create(1, &mut s.h);
+    s.send_on(1, client, b"h", (n as u32, WAIT)).unwrap();
+    s.settle();
+    assert!(s.h.get(1, n as usize).is_none(), "lent to the message");
+    s.h.set_limit(0, s.h.count(0));
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::EMFILE));
+    assert!(s.c.lent(1).is_some(), "still the sender's, in its message");
+    s.refs_add_up().unwrap();
+    s.h.set_limit(0, PER_APP);
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(0));
+    let got = s.out(0)[1];
+    assert_eq!(s.h.get(0, got as usize).map(|o| (o.kind, o.rights)), Some((Kind::Notify, WAIT)));
+    assert_eq!(s.a0(1), Some(0));
+    assert_eq!(s.c.lent(1), None);
+    s.refs_add_up().unwrap();
+    assert_eq!(s.o.live().0, 1, "one notification, its reference moved");
+}
+
+/// A reply too long for the caller is the caller's E2BIG with the length; the replier gets 0 and its handle back.
+#[test]
+fn a_long_reply_is_the_callers_error() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    s.call_on(1, client, b"q", 4, (0, 0)).unwrap();
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    let token = s.out(0)[4];
+    s.a0(0);
+    let n = s.o.notify_create(0, &mut s.h);
+    s.reply(0, token, &[1; 9], (n as u32, SIGNAL)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(1), Some(err::E2BIG));
+    assert_eq!(s.out(1)[0], 9);
+    assert_eq!(s.a0(0), Some(0));
+    assert_eq!(s.h.get(0, n as usize).map(|o| o.kind), Some(Kind::Notify), "the same value, back in its slot");
+    assert_eq!(s.h.count(0), 2);
+    s.refs_add_up().unwrap();
+    s.reply(0, token, b"ok", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::EBADF), "the token is spent");
+}
+
+#[test]
+fn the_last_receiver_gone_is_epipe() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let n = s.o.notify_create(1, &mut s.h);
+    s.send_on(1, client, b"a", (n as u32, WAIT)).unwrap();
+    s.settle();
+    s.o.close(0, server as usize, &mut s.h);
+    s.notices();
+    s.settle();
+    assert_eq!(s.a0(1), Some(err::EPIPE));
+    assert_eq!(s.h.count(1), 2, "the handle came back");
+    assert!(s.h.get(1, n as usize).is_some(), "as the very value the app holds");
+    assert_eq!(s.send_on(1, client, b"b", (0, 0)), Err(err::EPIPE), "refused before it leaves");
+    s.refs_add_up().unwrap();
+}
+
+/// The five exits of a handle moved to a service, each ending with it in exactly one table or released.
+#[test]
+fn moves_to_a_service_every_exit() {
+    let mut s = Sim::new();
+    s.connect(1, id::ECHO, None).unwrap();
+    s.settle();
+    let conn = s.a0(1).unwrap();
+    assert!(conn > 0);
+    assert_eq!(s.obj(1, conn).rights, rights::CONNECT);
+    let n = s.o.notify_create(1, &mut s.h);
+    // consumed: ECHO gives it back as a received handle
+    s.call_on(1, conn, &[op::ECHO, 1, 2], 16, (n as u32, WAIT | TRANSFER)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(1), Some(0));
+    let back = s.out(1)[1] as isize;
+    assert_eq!(s.obj(1, back).rights, WAIT | TRANSFER);
+    s.refs_add_up().unwrap();
+    // refused: REFUSE returns it into its own slot
+    s.call_on(1, conn, &[op::REFUSE], 16, (back as u32, WAIT)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(1), Some(err::EINVAL));
+    assert_eq!(s.h.entries(1).filter(|o| o.kind == Kind::Notify).count(), 1, "the one notify handle, back in its slot");
+    s.refs_add_up().unwrap();
+    // timeout with the reply late: held, cancelled, the handle comes back
+    let h2 = s.h.entries(1).find(|o| o.kind == Kind::Notify && o.rights & TRANSFER != 0).map(|_| ()).is_some();
+    assert!(h2);
+    let v = first(&s, 1, Kind::Notify, TRANSFER);
+    s.call_on(1, conn, &[op::HOLD], 16, (v as u32, WAIT)).unwrap();
+    s.settle();
+    assert!(s.c.busy(1));
+    s.timeout(1);
+    s.settle();
+    assert_eq!(s.a0(1), Some(err::ETIMEDOUT));
+    s.refs_add_up().unwrap();
+    // caller killed while parked: the lent original is released, the place busy until the answer
+    let v = first(&s, 1, Kind::Notify, TRANSFER);
+    s.call_on(1, conn, &[op::HOLD], 16, (v as u32, WAIT)).unwrap();
+    s.settle();
+    s.kill(1);
+    assert!(s.c.busy(1), "not reusable before the router answered");
+    s.settle();
+    assert!(!s.c.busy(1));
+    assert_eq!(s.o.live(), (0, 0, 0), "nothing left of the dead caller");
+    assert_eq!((s.svc.cancelled, s.svc.closed), (2, 1), "cancelled before the disconnect");
+    assert_eq!(s.r.connections(), 0);
+    assert_eq!(s.requests, s.wire.answers);
+}
+
+fn first(s: &Sim, p: usize, k: Kind, need: u32) -> isize {
+    for i in 0..PER_APP {
+        for g in 1..8 {
+            let v = g << 8 | i;
+            if s.h.get(p, v).is_some_and(|o| o.kind == k && o.rights & need == need) {
+                return v as isize;
+            }
+        }
+    }
+    panic!("no such handle");
+}
+
+/// A server that ends: a caller whose call it had received wakes EPIPE; the server's own receive is withdrawn; its
+/// place stays busy until the router heard.
+#[test]
+fn a_server_that_ends_wakes_its_callers() {
+    let mut s = Sim::new();
+    let (server, c1) = s.pair(0, 1);
+    let d = s.o.dup(1, s.obj(1, c1), SEND, &mut s.h);
+    let c2 = s.give(1, d, 2);
+    s.call_on(1, c1, b"a", 8, (0, 0)).unwrap();
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(0));
+    s.call_on(2, c2, b"b", 8, (0, 0)).unwrap();
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert!(s.r.waits_on(0), "both calls received, neither answered");
+    s.c.orphan(0);
+    assert!(s.c.busy(0), "busy until the router heard");
+    s.kill(0);
+    s.settle();
+    assert_eq!((s.a0(1), s.a0(2)), (Some(err::EPIPE), Some(err::EPIPE)));
+    assert!(!s.r.waits_on(0) && !s.c.busy(0));
+    // killed while parked in RECV: only its own receive goes, answered and let go
+    let (server, client) = s.pair(3, 1);
+    s.recv_on(3, server, 8).unwrap();
+    s.settle();
+    s.kill(3);
+    s.settle();
+    assert!(!s.c.busy(3) && !s.r.parked(3));
+    assert_eq!(s.send_on(1, client, b"x", (0, 0)), Err(err::EPIPE), "nobody receives on it any more");
+    assert_eq!(s.requests, s.wire.answers);
+}
+
+/// Decision 9: a service signals the bound bit once until the client pulls; SVC_CONNECT refuses a taken bit.
+#[test]
+fn signal_then_pull() {
+    let mut s = Sim::new();
+    let n = s.o.notify_create(1, &mut s.h);
+    s.connect(1, id::ECHO, Some((n, 5))).unwrap();
+    s.settle();
+    let conn = s.a0(1).unwrap();
+    assert_eq!(s.connect(1, id::ECHO, Some((n, 5))), Err(err::EBUSY));
+    s.call_on(1, conn, &[op::SIGNAL], 8, (0, 0)).unwrap();
+    s.settle();
+    s.r.poll(&mut s.svc, &mut s.wire);
+    s.settle();
+    assert_eq!(s.o.event_wait(1, s.obj(1, n), 0, 0), crate::objects::Step::Done(1 << 5));
+    assert_eq!(s.connect(1, 99, None).map(|_| ()), Ok(()));
+    s.settle();
+    assert_eq!(s.a0(1), Some(err::EPERM), "no bit for 99 (none can exist): refused before the lookup");
+}
+
+/// A held call, then RELEASE from another connection answers it as ECHO (a deferred reply).
+#[test]
+fn a_held_call_is_answered_later() {
+    let mut s = Sim::new();
+    s.connect(1, id::ECHO, None).unwrap();
+    s.connect(2, id::ECHO, None).unwrap();
+    s.settle();
+    let (c1, c2) = (s.a0(1).unwrap(), s.a0(2).unwrap());
+    s.call_on(1, c1, &[op::HOLD, 9], 8, (0, 0)).unwrap();
+    s.settle();
+    assert!(s.c.busy(1));
+    s.call_on(2, c2, &[op::RELEASE], 8, (0, 0)).unwrap();
+    s.settle();
+    assert_eq!((s.a0(1), &s.rx[1][..]), (Some(0), &[op::HOLD, 9][..]));
+    assert_eq!(s.a0(2), Some(0));
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Call(usize, u8, bool),
+    Recv(usize),
+    Reply(usize),
+    Svc(usize, u8, bool),
+    Timeout(usize),
+    Kill(usize),
+    Router,
+    Client,
+    Close(usize),
+    /// A new process takes an ended place, once it is not busy any more.
+    Reload(usize),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let p = 0..P;
+    prop_oneof![
+        (p.clone(), 0u8..48, any::<bool>()).prop_map(|(a, b, c)| Op::Call(a, b, c)),
+        p.clone().prop_map(Op::Recv),
+        p.clone().prop_map(Op::Reply),
+        (p.clone(), 0u8..6, any::<bool>()).prop_map(|(a, b, c)| Op::Svc(a, b, c)),
+        p.clone().prop_map(Op::Timeout),
+        p.clone().prop_map(Op::Kill),
+        Just(Op::Router),
+        Just(Op::Router),
+        Just(Op::Client),
+        Just(Op::Client),
+        p.clone().prop_map(Op::Close),
+        p.prop_map(Op::Reload),
+    ]
+}
+
+/// Place 0 serves endpoint E; places 1..P hold SEND handles to it and echo connections, and notifications to move.
+fn world() -> (Sim, isize, [isize; P], [isize; P]) {
+    let mut s = Sim::new();
+    let (e, _) = {
+        let e = s.o.ep_create(0, &mut s.h);
+        (e, 0)
+    };
+    let mut sends = [0; P];
+    let mut conns = [0; P];
+    for (p, send) in sends.iter_mut().enumerate().skip(1) {
+        let d = s.o.dup(0, s.obj(0, e), SEND | TRANSFER, &mut s.h);
+        *send = s.give(0, d, p);
+        s.o.notify_create(p, &mut s.h);
+        s.connect(p, id::ECHO, None).unwrap();
+    }
+    s.settle();
+    for (p, c) in conns.iter_mut().enumerate().skip(1) {
+        *c = s.a0(p).unwrap();
+    }
+    (s, e, sends, conns)
+}
+
+fn a_notify(s: &Sim, p: usize) -> u32 {
+    for i in 0..PER_APP {
+        for g in 1..64 {
+            let v = g << 8 | i;
+            if s.h.get(p, v).is_some_and(|o| o.kind == Kind::Notify && o.rights & TRANSFER != 0) {
+                return v as u32;
+            }
+        }
+    }
+    0
+}
+
+/// Any interleaving of calls, receives, replies, service calls, timeouts, kills and mailbox deliveries: every request
+/// gets exactly one answer, a handle is never in two tables or lost (references add up at every step), and once
+/// everything ended and drained, nothing is left anywhere.
+fn run(ops: Vec<Op>) -> Result<Stats, TestCaseError> {
+    let (mut s, e, sends, conns) = world();
+    let mut token = 0u32;
+    for o in ops {
+        match o {
+            Op::Call(p, len, mv) if p != 0 && s.alive[p] && !s.c.busy(p) && s.h.get(p, sends[p] as usize).is_some() => {
+                let h = if mv { (a_notify(&s, p), WAIT) } else { (0, 0) };
+                let h = if h.0 == 0 { (0, 0) } else { h };
+                let _ = s.call_on(p, sends[p], &std::vec![len; len as usize], 24, h);
+            }
+            Op::Recv(0) if s.alive[0] && !s.c.busy(0) && s.h.get(0, e as usize).is_some() => {
+                let _ = s.recv_on(0, e, 32);
+            }
+            Op::Reply(0) if s.alive[0] && !s.c.busy(0) && token != 0 => {
+                let _ = s.reply(0, token, b"re", (0, 0));
+                token = 0;
+            }
+            Op::Svc(p, op, mv) if p != 0 && s.alive[p] && !s.c.busy(p) && s.h.get(p, conns[p] as usize).is_some() => {
+                let h = if mv { (a_notify(&s, p), WAIT | TRANSFER) } else { (0, 0) };
+                let h = if h.0 == 0 { (0, 0) } else { h };
+                let _ = s.call_on(p, conns[p], &[op], 16, h);
+            }
+            Op::Timeout(p) if s.alive[p] => s.timeout(p),
+            Op::Kill(p) if s.alive[p] => s.kill(p),
+            Op::Router => {
+                s.router_step();
+            }
+            Op::Client => {
+                s.client_step();
+                if let Some(x) = s.got[0] {
+                    if let Some(out) = x.out {
+                        let t = u32::from_le_bytes(out[16..20].try_into().unwrap());
+                        if x.a0 == 0 && t != 0 {
+                            token = t;
+                        }
+                    }
+                }
+            }
+            Op::Reload(p) if !s.alive[p] && !s.c.busy(p) => {
+                // its old handles are gone; a late answer or notice for the old process must never count for it
+                s.alive[p] = true;
+                s.h.set_limit(p, PER_APP);
+            }
+            Op::Close(p) if p != 0 && s.alive[p] && !s.c.busy(p) => {
+                s.o.close(p, conns[p] as usize, &mut s.h);
+                s.notices();
+            }
+            _ => {}
+        }
+        prop_assert!(s.refs_add_up().is_ok(), "{:?}", s.refs_add_up());
+        for p in 0..P {
+            prop_assert!(s.wire.answers[p] <= s.requests[p], "place {} answered more than asked", p);
+        }
+    }
+    // the server ends first: no caller may still wait for its reply
+    if s.alive[0] {
+        s.kill(0);
+    }
+    s.settle();
+    prop_assert!(!s.r.waits_on(0), "a caller still waits for a dead server");
+    for p in 0..P {
+        if s.alive[p] {
+            s.kill(p);
+        }
+    }
+    s.settle();
+    prop_assert_eq!(s.requests, s.wire.answers, "every request answered exactly once");
+    prop_assert_eq!(s.o.live(), (0, 0, 0), "nothing left");
+    prop_assert_eq!(s.o.peek_notice(), None);
+    prop_assert_eq!(s.r.connections(), 0);
+    for p in 0..P {
+        prop_assert!(!s.c.busy(p) && !s.r.parked(p));
+        prop_assert_eq!(s.h.count(p), 0);
+    }
+    Ok(s.stats)
+}
+
+proptest! {
+    #[test]
+    fn two_fifos_never_lose_or_duplicate(ops in prop::collection::vec(op(), 1..150)) {
+        run(ops)?;
+    }
+}
+
+/// The interleavings the property explores reach every exit of a move, and the #752 and timeout paths.
+#[test]
+fn the_property_reaches_every_exit() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strat = prop::collection::vec(op(), 100..150);
+    let mut total = Stats::default();
+    for _ in 0..300 {
+        let st = run(strat.new_tree(&mut runner).unwrap().current()).unwrap();
+        total.delivered += st.delivered;
+        total.returned += st.returned;
+        total.orphaned += st.orphaned;
+        total.timed_out += st.timed_out;
+        total.too_big += st.too_big;
+    }
+    let t = total;
+    assert!(t.delivered > 0 && t.returned > 0 && t.orphaned > 0 && t.timed_out > 0 && t.too_big > 0, "{t:?}");
+}
+
+#[test]
+fn init_at_is_new() {
+    let mut s = Sim::new();
+    let (server, _) = s.pair(0, 1);
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert!(s.r.parked(0));
+    // SAFETY: `s.r` is a valid, exclusive Router.
+    unsafe { Router::init_at(&mut s.r) };
+    assert!(!s.r.parked(0) && s.r.connections() == 0);
+}
+
+/// The bounce buffer's word forms of a request, a caller and an answer read back as they were written.
+#[test]
+fn words_round_trip() {
+    let mv = Moved { kind: 2, object: 0x1234, rights: rights::WAIT | rights::TRANSFER };
+    let rx = Rx { cap: 200, take: true, poll: true };
+    for r in [
+        Req::Send { id: 0x0305, len: 9, moved: mv, call: None },
+        Req::Send { id: CONN_BIT | 0x105, len: 256, moved: Moved::NONE, call: Some(rx) },
+        Req::Recv { id: 0x0102, rx: Rx { poll: false, ..rx } },
+        Req::Reply { token: 0x0702, len: 0, moved: mv },
+        Req::Connect { service: id::ECHO, badge: 77 },
+    ] {
+        assert_eq!(Req::from_words(r.to_words()), Some(r));
+    }
+    assert_eq!(Req::from_words([0; REQ_WORDS]), None, "a slot nobody wrote");
+    assert_eq!(Req::from_words([5, 1 << 16, 0, 0, 0, 0, 0]), None);
+    let who = Caller { pid: 0x301, caps: 3, badge: 5, tag: 9, services: 1 << 6 };
+    assert_eq!(Caller::from_words(who.to_words()), who);
+    let out = Out { len: 4, badge: 1, pid: 2, reply: 3, flags: 4, caps: 5 };
+    for a in [
+        Answer { a0: err::E2BIG, out: Some(out), give: mv, returned: true, copy: false },
+        Answer { a0: 0, out: None, give: Moved::NONE, returned: false, copy: true },
+        Answer::err(0x4000_0105),
+    ] {
+        assert_eq!(Answer::from_words(a.to_words()), a);
+    }
+}
+
+/// A timeout of 0 never waits for a peer, and a cancel for an earlier call never hits a later one.
+#[test]
+fn polls_and_stale_cancels() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let c = Call { ep: Some(s.obj(0, server)), recv_cap: 8, desc: 0x300, poll: true, ..Call::default() };
+    s.syscall(0, CallKind::Recv, c, &[]).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::ETIMEDOUT));
+    // a cancel for receive 1, delivered only after receive 1 was answered and receive 2 was made, leaves 2 alone
+    s.recv_on(0, server, 8).unwrap();
+    s.c.want_cancel(0);
+    let (p, tag, why) = s.c.next_cancel().unwrap();
+    s.c.sent(p);
+    s.send_on(1, client, b"x", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(0));
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    s.r.cancel(p, tag, why, &mut s.svc, &mut s.wire);
+    s.settle();
+    assert!(s.c.busy(0), "the second receive still waits");
+    s.timeout(0);
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::ETIMEDOUT));
+}
+
+/// The router checks the grant's services mask itself (not only the client hart): no bit is EPERM, whatever exists;
+/// a bit for an absent service is ENOENT; a builtin grant's empty mask cannot reach ECHO; a stage's grant can.
+#[test]
+fn connect_checks_the_services_mask() {
+    let mut s = Sim::new();
+    s.services = [0, 1 << id::ECHO, 1 << 7 | 1 << id::FS, 0];
+    s.connect(0, id::ECHO, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::EPERM), "builtin: empty mask");
+    s.connect(3, 31, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(3), Some(err::EPERM), "no bit: EPERM, so nothing leaks about what exists");
+    s.connect(2, 7, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(2), Some(err::ENOENT), "a bit for a service that does not exist");
+    s.connect(2, id::FS, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(2), Some(err::ENOENT), "fs is not served here yet");
+    s.connect(1, id::ECHO, None).unwrap();
+    s.settle();
+    assert!(s.a0(1).is_some_and(|c| c > 0), "a stage's grant with the bit reaches it");
+    assert_eq!(s.o.live().2, 1, "the refused connects left nothing behind");
+}
+
+/// A place whose process ended and that takes a new one: the late answer of the old call and the old Ended notice
+/// never reach the new process (`in_flight` routes answers; the place is busy until both were handled).
+#[test]
+fn a_reused_place_gets_nothing_of_the_old_one() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    s.call_on(1, client, b"old", 8, (0, 0)).unwrap();
+    s.router_step();
+    s.c.orphan(1);
+    s.o.release_proc(1, &mut s.h);
+    assert!(s.c.busy(1) && s.c.in_flight(1), "not reusable: a call in flight");
+    s.notices();
+    s.settle();
+    assert!(!s.c.busy(1) && !s.c.in_flight(1));
+    // reuse: a new process in place 1, idle; the server's receive gets nothing from the old one
+    s.alive[1] = true;
+    s.h.set_limit(1, PER_APP);
+    let c = Call { ep: Some(s.obj(0, server)), recv_cap: 8, desc: 0x300, poll: true, ..Call::default() };
+    s.syscall(0, CallKind::Recv, c, &[]).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::ETIMEDOUT), "the dead client's call was withdrawn, not delivered later");
+    assert!(!s.c.in_flight(1), "no answer was routed to the new process");
+}
+
+/// Invariant: exactly one answer per request, whatever the interleaving (the property's closing check, here over a
+/// fixed set of 100 sequences so it is a named test of its own).
+#[test]
+fn invariant_exactly_one_answer_per_request() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strat = prop::collection::vec(op(), 50..150);
+    for _ in 0..100 {
+        run(strat.new_tree(&mut runner).unwrap().current()).unwrap();
+    }
+}
+
+/// Invariant: a receive reserves its handle slot at the call, so committing a received handle never fails; without a
+/// free slot it still takes messages without a handle.
+#[test]
+fn invariant_receive_slot_reserved_at_the_call() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let before = s.h.count(0);
+    s.recv_on(0, server, 8).unwrap();
+    assert_eq!(s.h.count(0), before + 1, "the slot is held from the call on");
+    let n = s.o.notify_create(1, &mut s.h);
+    s.send_on(1, client, b"h", (n as u32, WAIT)).unwrap();
+    s.settle();
+    assert_eq!(s.h.count(0), before + 1, "and the handle went into it");
+    // full table: a message without a handle still comes, the slot is not needed
+    s.h.set_limit(0, s.h.count(0));
+    s.recv_on(0, server, 8).unwrap();
+    s.send_on(1, client, b"x", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!((s.a0(0), &s.rx[0][..]), (Some(0), &b"x"[..]));
+}
+
+/// Invariant: handles stay in their hart's tables. A moved handle is in no table while it travels (only in its call's
+/// lent record), then in exactly one: the receiver's when delivered, the sender's when refused.
+#[test]
+fn invariant_a_moved_handle_is_in_one_table() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    let n = s.o.notify_create(1, &mut s.h);
+    let object = s.obj(1, n).object;
+    let holders = |s: &Sim| {
+        (0..P).map(|p| s.h.entries(p).filter(|o| o.kind == Kind::Notify && o.object == object).count()).sum::<usize>()
+    };
+    s.send_on(1, client, b"h", (n as u32, WAIT)).unwrap();
+    s.settle();
+    assert_eq!((holders(&s), s.c.lent(1).map(|o| o.object)), (0, Some(object)), "travelling: in no table");
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(holders(&s), 1);
+    assert_eq!(s.h.entries(0).filter(|o| o.kind == Kind::Notify).count(), 1, "the receiver's");
+    s.refs_add_up().unwrap();
+}
+
+#[test]
+fn unused_imports_stay_honest() {
+    let _ = (RECV, SIGNAL, Moved::NONE, Rx::default());
+}
+
+mod peers;

@@ -31,6 +31,7 @@ mod platform;
 
 // One kernel in every profile (#659): scheduler, loader, syscalls, PMP views and the trap vector.
 mod csr;
+mod ipc;
 mod loader;
 mod objects;
 mod pmp;
@@ -108,6 +109,8 @@ mod bringup_flash;
 mod bringup_fwd;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_gate;
+#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
+mod bringup_ipc;
 #[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
 mod bringup_ipi;
 // #623: the hostile-app suite, check-b only (it runs in a lifecycle stage, which check-a has no room for).

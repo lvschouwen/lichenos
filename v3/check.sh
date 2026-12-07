@@ -91,6 +91,7 @@ for app in worker rogue; do
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
+  LICHEN_APP_ATTACKER2=$PWD/target/lichen/qemu-virt/attacker2.bin \
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf \
@@ -326,7 +327,7 @@ done
 python3 -I tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" target/kernel-qemu-virt/$TARGET/release/lichen-kernel \
   kmain+trap_handler=16384
 
-step "QEMU harness (25 cases: #623 added the scheduler-disable CSRs, #625 the object calls)"
+step "QEMU harness (27 cases: #623 added the scheduler-disable CSRs, #625 the object calls and two two-party IPC cases)"
 QLOG=target/qemu-run.log
 set +e
 timeout 60 qemu-system-riscv32 -machine virt -bios none -nographic -m 128M \
@@ -334,7 +335,7 @@ timeout 60 qemu-system-riscv32 -machine virt -bios none -nographic -m 128M \
 QRC=$?
 set -e
 grep -E '^(TEST|SUMMARY)' $QLOG # the whole table, one line per case (#623)
-if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 25 pass, 0 fail' $QLOG; then
+if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 27 pass, 0 fail' $QLOG; then
   echo "QEMU harness failed (exit $QRC); full log in v3/$QLOG" >&2
   exit 1
 fi
