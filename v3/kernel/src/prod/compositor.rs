@@ -33,10 +33,11 @@ pub(super) struct SurfaceMem {
 }
 
 impl SurfaceMem {
-    /// A kernel PSRAM block of at least `px` pixels (zeroed by palloc).
-    fn alloc(px: usize) -> Option<SurfaceMem> {
-        let (handle, b) = crate::psram::alloc_kernel(Kind::Data, px * 2, Purpose::Shm, Life::Service).ok()?;
-        Some(SurfaceMem { addr: CACHED_BASE + b.off, len: px, handle })
+    /// A kernel PSRAM block of at least `px` pixels (zeroed by palloc): the bench clients' stand-in for a #626 grant.
+    /// `Bench`, not `Shm`: palloc books `Shm` to apps only (BadPurpose for the kernel, bench fb55d3a3).
+    fn alloc(px: usize) -> Result<SurfaceMem, lichen_kcore::palloc::Error> {
+        let (handle, b) = crate::psram::alloc_kernel(Kind::Data, px * 2, Purpose::Bench, Life::Service)?;
+        Ok(SurfaceMem { addr: CACHED_BASE + b.off, len: px, handle })
     }
     fn pixels(&self) -> &[u16] {
         // SAFETY: a live kernel PSRAM block of `len` pixels (`alloc`), mapped while PSRAM is up; core 0 alone reads
@@ -62,6 +63,8 @@ struct State {
 }
 
 static STATE: Global<Option<State>> = Global::new(None);
+/// `start` failed: it is not tried again (one FAIL row, not one per serve round).
+static FAILED: Global<bool> = Global::new(false);
 
 fn state() -> Option<&'static mut State> {
     // SAFETY: core 0's thread context only (the serve loop), never from a trap; no caller keeps the reference across a
@@ -177,15 +180,19 @@ fn start() -> bool {
         off: false,
     };
     for (i, (owner, at, period_us)) in CLIENTS.into_iter().enumerate() {
-        let Some(mem) = SurfaceMem::alloc(at.w as usize * at.h as usize) else {
-            kcheck!("comp.start", Fail, "client {owner}: no PSRAM block for its surface");
-            return false;
+        let mem = match SurfaceMem::alloc(at.w as usize * at.h as usize) {
+            Ok(m) => m,
+            Err(e) => {
+                kcheck!("comp.start", Fail, "client {owner}: no PSRAM block for its surface ({e:?})");
+                return abandon(s);
+            }
         };
         let id = match s.create(owner, at.w, at.h, mem) {
             Ok(id) => id,
             Err(e) => {
                 kcheck!("comp.start", Fail, "client {owner}: create refused ({e:?})");
-                return false;
+                let _ = crate::psram::free_kernel(mem.handle);
+                return abandon(s);
             }
         };
         let _ = s.comp.place(id, owner, at.x, at.y);
@@ -199,6 +206,14 @@ fn start() -> bool {
     // SAFETY: core 0's thread context, the first and only write before `poll` reads it.
     unsafe { *STATE.get() = Some(s) };
     true
+}
+
+/// A start that failed half-way gives back the blocks it got. Always false.
+fn abandon(s: State) -> bool {
+    for (_, m) in s.mem.into_iter().flatten() {
+        let _ = crate::psram::free_kernel(m.handle);
+    }
+    false
 }
 
 /// Client `c` draws its next picture: background in its own colour, a band 40 px wide moving 8 px per step.
@@ -256,7 +271,13 @@ fn compose(s: &mut State, frame: u32) -> Option<bool> {
 /// From the serve loop: one compositor round (see the module doc).
 #[inline(never)] // its symbol is check.sh's marker that the compositor bench stays out of other images
 pub(super) fn poll() {
+    // SAFETY: core 0's thread context only, as `state`.
+    let failed = unsafe { FAILED.get() };
+    if *failed {
+        return;
+    }
     if state().is_none() && !start() {
+        *failed = true;
         return;
     }
     let Some(s) = state() else { return };
