@@ -1,0 +1,361 @@
+//! SD app images as ELF files (#634): a strict reader for what the SDK's linker script emits, turned into the flat image
+//! the kernel already loads (`image::validate`, the reaper's place, load and view). Pure logic.
+//!
+//! - **What is accepted:** ELF32, little endian, RISC-V, `ET_EXEC`, linked at fixed addresses (`sdk/lichen-sdk/link/
+//!   app.ld.in`: no PIE, no dynamic section, no relocations, so there is nothing to relocate and none is supported).
+//!   Program headers are `PT_LOAD`, `PT_GNU_STACK` and `PT_NULL` only; anything else (dynamic, interp, TLS, unknown)
+//!   refuses the file.
+//! - **Placement by load address:** a segment's file bytes go to its `p_paddr`, which lies in the text window: the
+//!   header, code, rodata and the `.data` initialisers (`AT> TEXT`). Its `p_vaddr .. + p_memsz` lies in the text window
+//!   (code, R and X, never W) or the data window (`.data`, `.bss`: R and W, never X). The app's `_start` copies `.data`
+//!   from its load address and zeroes `.bss` (lichen-abi rt), and the data block is zeroed when it is allocated, so a
+//!   segment's zero fill needs no write here. The result is byte for byte what `objcopy -O binary` makes of the file
+//!   (the gate checks it on the SDK's example), so it goes through `image::validate` like any built-in image.
+//! - **The manifest** is the non-alloc section `.lichen.manifest` (sdk link script); a file without one is refused.
+//! - **Arithmetic** is u64 or checked: on the badge `usize` is 32 bits, where an unchecked `offset + size` wraps.
+use crate::image::{header_abi, validate, LoadError, Slot};
+use crate::palloc::{CACHED_BASE, EXEC_LINK, LINK_STRIDE};
+use crate::procman::{sd_place, PROC_SLOTS};
+use lichen_abi::manifest::{Manifest, Origin};
+use lichen_abi::wire::WireError;
+
+/// `PT_LOAD` segments at most: the SDK's script makes 3 to 5 (header, text, rodata, data, bss).
+pub const MAX_LOADS: usize = 8;
+/// Program headers at most (loads plus `PT_GNU_STACK` and padding).
+pub const MAX_PHDRS: usize = 16;
+/// The manifest section's name (sdk link script, lichen-pack `SECTION`).
+pub const MANIFEST_SECTION: &[u8] = b".lichen.manifest";
+
+const EHDR: u64 = 52;
+const PHDR: u64 = 32;
+const SHDR: u64 = 40;
+const ET_EXEC: u16 = 2;
+const EM_RISCV: u16 = 243;
+/// `e_flags`: only the compressed-instruction bit (soft float, no RVE, no TSO), what riscv32imac emits.
+const EF_RISCV_RVC: u32 = 1;
+const PT_NULL: u32 = 0;
+const PT_LOAD: u32 = 1;
+const PT_GNU_STACK: u32 = 0x6474_E551;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+const SHT_NOBITS: u32 = 8;
+const SHF_ALLOC: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElfError {
+    /// The file is shorter than a header or table it names.
+    Short,
+    /// Not ELF32, little endian, version 1, System V or GNU.
+    Ident,
+    /// Not an executable (`ET_DYN` and the rest: nothing is relocated).
+    Type,
+    Machine,
+    /// `e_flags` other than RVC (float ABI, RVE, TSO).
+    Flags,
+    /// Header sizes or counts this reader does not take.
+    Header,
+    /// A program header type other than load, GNU stack or null (dynamic, interp, TLS, ...).
+    SegmentType,
+    /// No loadable byte, or more `PT_LOAD`s than `MAX_LOADS`.
+    Segments,
+    /// A segment's file bytes are not inside the file, or its file size is over its memory size.
+    File,
+    /// A segment outside its window: load bytes outside text, or memory outside text and data.
+    Window,
+    /// W and X together, X in the data window, W in the text window, or neither R.
+    Perm,
+    /// Two segments' load bytes or memory overlap.
+    Overlap,
+    /// The image does not start at the text window's base (its header must be the first bytes).
+    Base,
+    /// The section table or its names are malformed.
+    Section,
+    /// No `.lichen.manifest` section, or it is allocated (it must stay out of the loaded image).
+    Manifest,
+    /// The destination is shorter than the image.
+    Dest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Segment {
+    pub offset: u32,
+    pub filesz: u32,
+    pub paddr: u32,
+    pub vaddr: u32,
+    pub memsz: u32,
+    pub flags: u32,
+}
+
+/// A checked ELF app: its segments, the flat image they make and the manifest bytes. The fields are `parse`'s and
+/// private: `write_image` indexes by them, so no caller may change them (rev-634 L4).
+#[derive(Clone, Debug)]
+pub struct Elf<'a> {
+    file: &'a [u8],
+    segs: [Segment; MAX_LOADS],
+    n: usize,
+    entry: usize,
+    /// The lowest load address: the text window's base the image was linked for.
+    text: usize,
+    /// Bytes from `text` to the end of the last load byte: the flat image's length.
+    image_len: usize,
+    manifest: &'a [u8],
+}
+
+fn u16_at(b: &[u8], at: u64) -> Option<u16> {
+    let at = usize::try_from(at).ok()?;
+    Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
+}
+fn u32_at(b: &[u8], at: u64) -> Option<u32> {
+    let at = usize::try_from(at).ok()?;
+    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+fn r16(b: &[u8], at: u64) -> Result<u16, ElfError> {
+    u16_at(b, at).ok_or(ElfError::Short)
+}
+fn r32(b: &[u8], at: u64) -> Result<u32, ElfError> {
+    u32_at(b, at).ok_or(ElfError::Short)
+}
+/// `a .. a + al` and `b .. b + bl` share a byte (u64: no wrap).
+fn overlap(a: u64, al: u64, b: u64, bl: u64) -> bool {
+    al > 0 && bl > 0 && a < b + bl && b < a + al
+}
+/// `a .. a + l` inside `w .. w + wl`.
+fn inside(a: u64, l: u64, w: u64, wl: u64) -> bool {
+    a >= w && a + l <= w + wl
+}
+
+/// The ELF header: identity, type, machine, flags; returns (entry, phoff, phnum).
+fn ehdr(f: &[u8]) -> Result<(u32, u32, u16), ElfError> {
+    if (f.len() as u64) < EHDR {
+        return Err(ElfError::Short);
+    }
+    // magic, ELFCLASS32, ELFDATA2LSB, EV_CURRENT, ELFOSABI_SYSV or GNU (what lld writes)
+    if f[..4] != *b"\x7fELF" || f[4] != 1 || f[5] != 1 || f[6] != 1 || (f[7] != 0 && f[7] != 3) {
+        return Err(ElfError::Ident);
+    }
+    if r16(f, 16)? != ET_EXEC {
+        return Err(ElfError::Type);
+    }
+    if r16(f, 18)? != EM_RISCV {
+        return Err(ElfError::Machine);
+    }
+    if r32(f, 20)? != 1 || r16(f, 40)? as u64 != EHDR || r16(f, 42)? as u64 != PHDR {
+        return Err(ElfError::Header);
+    }
+    if r32(f, 36)? & !EF_RISCV_RVC != 0 {
+        return Err(ElfError::Flags);
+    }
+    let phnum = r16(f, 44)?;
+    if phnum == 0 || phnum as usize > MAX_PHDRS {
+        return Err(ElfError::Header);
+    }
+    Ok((r32(f, 24)?, r32(f, 28)?, phnum))
+}
+
+/// The `PT_LOAD` segments, file bounds checked, nothing about windows yet.
+fn loads(f: &[u8]) -> Result<([Segment; MAX_LOADS], usize, u32), ElfError> {
+    let (entry, phoff, phnum) = ehdr(f)?;
+    let mut segs = [Segment::default(); MAX_LOADS];
+    let mut n = 0;
+    for i in 0..phnum as u64 {
+        let at = phoff as u64 + i * PHDR;
+        let ty = r32(f, at)?;
+        let s = Segment {
+            offset: r32(f, at + 4)?,
+            vaddr: r32(f, at + 8)?,
+            paddr: r32(f, at + 12)?,
+            filesz: r32(f, at + 16)?,
+            memsz: r32(f, at + 20)?,
+            flags: r32(f, at + 24)?,
+        };
+        match ty {
+            PT_NULL | PT_GNU_STACK => continue,
+            PT_LOAD => {}
+            _ => return Err(ElfError::SegmentType),
+        }
+        if s.filesz > s.memsz || s.offset as u64 + s.filesz as u64 > f.len() as u64 {
+            return Err(ElfError::File);
+        }
+        if s.memsz == 0 {
+            continue;
+        }
+        *segs.get_mut(n).ok_or(ElfError::Segments)? = s;
+        n += 1;
+    }
+    Ok((segs, n, entry))
+}
+
+/// The text window base an ELF app was linked for: its lowest load address with file bytes. The caller picks the place
+/// (and, with #749, the group) from it, then `parse`s against that place's slot.
+pub fn text_base(f: &[u8]) -> Result<usize, ElfError> {
+    let (segs, n, _) = loads(f)?;
+    segs[..n].iter().filter(|s| s.filesz > 0).map(|s| s.paddr as usize).min().ok_or(ElfError::Segments)
+}
+
+/// The PSRAM link place whose text starts at `text` (`life::link_slot(i).text == text`), if a process can run there:
+/// places past the kernel's process table (`procman::PROC_SLOTS`) are refused here, before anything is loaded
+/// (rev-634 L1).
+pub fn place_of(text: usize) -> Option<usize> {
+    let off = text.checked_sub(CACHED_BASE + EXEC_LINK.0)?;
+    let i = off / LINK_STRIDE;
+    (off.is_multiple_of(LINK_STRIDE) && i < crate::life::PLACES && i < PROC_SLOTS).then_some(i)
+}
+
+/// `place_of` for an app from SD: only a place no system image is linked for (`procman::sd_place`, rev-634 M2).
+pub fn sd_place_of(text: usize) -> Option<usize> {
+    place_of(text).filter(|&i| sd_place(i))
+}
+
+/// Check every segment of `f` against slot `s` (text and data windows, `s.len` each) and find its manifest.
+pub fn parse<'a>(f: &'a [u8], s: &Slot) -> Result<Elf<'a>, ElfError> {
+    let (segs, n, entry) = loads(f)?;
+    let (tw, dw, len) = (s.text as u64, s.data as u64, s.len as u64);
+    let mut base = u64::MAX;
+    let mut end = 0u64;
+    for (i, g) in segs[..n].iter().enumerate() {
+        let (fl, ml, pa, va) = (g.filesz as u64, g.memsz as u64, g.paddr as u64, g.vaddr as u64);
+        if fl > 0 && !inside(pa, fl, tw, len) {
+            return Err(ElfError::Window);
+        }
+        let in_text = inside(va, ml, tw, len);
+        if !in_text && !inside(va, ml, dw, len) {
+            return Err(ElfError::Window);
+        }
+        let f = g.flags;
+        let bad = f & PF_R == 0 || f & (PF_W | PF_X) == PF_W | PF_X || (in_text && f & PF_W != 0)
+            || (!in_text && f & PF_X != 0)
+            // code's memory is its load bytes: a text segment is never zero filled or moved
+            || (in_text && (ml != fl || va != pa));
+        if bad {
+            return Err(ElfError::Perm);
+        }
+        for h in &segs[..i] {
+            let lo = overlap(pa, fl, h.paddr as u64, h.filesz as u64);
+            if lo || overlap(va, ml, h.vaddr as u64, h.memsz as u64) {
+                return Err(ElfError::Overlap);
+            }
+        }
+        if fl > 0 {
+            base = base.min(pa);
+            end = end.max(pa + fl);
+        }
+    }
+    if base == u64::MAX {
+        return Err(ElfError::Segments);
+    }
+    if base != tw {
+        return Err(ElfError::Base);
+    }
+    let manifest = manifest_section(f)?;
+    Ok(Elf { file: f, segs, n, entry: entry as usize, text: base as usize, image_len: (end - base) as usize, manifest })
+}
+
+/// The bytes of the non-alloc section `.lichen.manifest`.
+fn manifest_section(f: &[u8]) -> Result<&[u8], ElfError> {
+    let shoff = r32(f, 32)? as u64;
+    let (shentsize, shnum, shstrndx) = (r16(f, 46)? as u64, r16(f, 48)? as u64, r16(f, 50)? as u64);
+    if shnum == 0 || shentsize != SHDR || shstrndx >= shnum || shoff + shnum * SHDR > f.len() as u64 {
+        return Err(ElfError::Section);
+    }
+    let sh = |i: u64| -> Result<(u32, u32, u32, u64, u64), ElfError> {
+        let at = shoff + i * SHDR;
+        let (name, ty, flags) = (r32(f, at)?, r32(f, at + 4)?, r32(f, at + 8)?);
+        Ok((name, ty, flags, r32(f, at + 16)? as u64, r32(f, at + 20)? as u64))
+    };
+    let bytes = |off: u64, size: u64| -> Result<&[u8], ElfError> {
+        let end = usize::try_from(off + size).map_err(|_| ElfError::Section)?;
+        f.get(off as usize..end).ok_or(ElfError::Section)
+    };
+    let (_, _, _, stroff, strsize) = sh(shstrndx)?;
+    let strtab = bytes(stroff, strsize)?;
+    for i in 0..shnum {
+        let (name, ty, flags, off, size) = sh(i)?;
+        let tail = strtab.get(name as usize..).ok_or(ElfError::Section)?;
+        let nul = tail.iter().position(|&c| c == 0).ok_or(ElfError::Section)?;
+        if &tail[..nul] == MANIFEST_SECTION {
+            if flags & SHF_ALLOC != 0 || ty == SHT_NOBITS {
+                return Err(ElfError::Manifest);
+            }
+            return bytes(off, size);
+        }
+    }
+    Err(ElfError::Manifest)
+}
+
+impl<'a> Elf<'a> {
+    pub fn segments(&self) -> &[Segment] {
+        &self.segs[..self.n]
+    }
+    /// The ELF entry (`e_entry`).
+    pub fn entry(&self) -> usize {
+        self.entry
+    }
+    /// The text window base the image starts at.
+    pub fn text(&self) -> usize {
+        self.text
+    }
+    /// The flat image's length.
+    pub fn image_len(&self) -> usize {
+        self.image_len
+    }
+    /// The `.lichen.manifest` bytes.
+    pub fn manifest(&self) -> &'a [u8] {
+        self.manifest
+    }
+
+    /// Write the flat image into `out[..image_len]` (gaps zeroed, nothing past it touched); returns `image_len`.
+    pub fn write_image(&self, out: &mut [u8]) -> Result<usize, ElfError> {
+        let img = out.get_mut(..self.image_len).ok_or(ElfError::Dest)?;
+        img.fill(0);
+        for g in self.segments().iter().filter(|g| g.filesz > 0) {
+            // parse checked: paddr - text + filesz <= image_len, offset + filesz <= file length
+            let (at, src, n) = (g.paddr as usize - self.text, g.offset as usize, g.filesz as usize);
+            img[at..at + n].copy_from_slice(&self.file[src..src + n]);
+        }
+        Ok(self.image_len)
+    }
+}
+
+/// Why an app file was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AppError {
+    Elf(ElfError),
+    /// The flat image's header (`image::validate`).
+    Image(LoadError),
+    /// The ELF's entry is not the image header's.
+    Entry,
+    /// The manifest does not decode.
+    Manifest(WireError),
+    /// The manifest's ABI is not the header's, or not one this kernel runs (`Manifest::check_abi`).
+    Abi,
+}
+
+/// An app ready to start: where its code begins, its heap start and image length, what it may do.
+#[derive(Clone, Copy, Debug)]
+pub struct App<'a> {
+    pub entry: usize,
+    pub heap: usize,
+    pub image_len: usize,
+    pub manifest: Manifest<'a>,
+    pub grant: crate::grant::Grant,
+}
+
+/// Check `f` against slot `s`, write its flat image into `out` (the text block, or a buffer of `s.len`) and judge it
+/// like any image (`image::validate`), then its manifest. `origin` is where the kernel found the file, never what the
+/// file says (`Grant::of`: an SD app gets at most the SD ceiling).
+pub fn load<'a>(f: &'a [u8], s: &Slot, origin: Origin, out: &mut [u8]) -> Result<App<'a>, AppError> {
+    let e = parse(f, s).map_err(AppError::Elf)?;
+    let n = e.write_image(out).map_err(AppError::Elf)?;
+    let img = &out[..n];
+    let (entry, heap) = validate(img, s).map_err(AppError::Image)?;
+    if entry != e.entry() {
+        return Err(AppError::Entry);
+    }
+    let m = Manifest::decode(e.manifest()).map_err(AppError::Manifest)?;
+    m.check_abi(header_abi(img).unwrap_or(0)).map_err(|_| AppError::Abi)?;
+    Ok(App { entry, heap, image_len: n, manifest: m, grant: crate::grant::Grant::of(&m, origin) })
+}
+
+#[cfg(test)]
+mod tests;

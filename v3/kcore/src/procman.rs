@@ -1,0 +1,198 @@
+//! The process manager's core (#634): list, start and kill over the lifecycle book (`life::Book`), plus what the book
+//! does not know: each place's app name and grant. Pure logic; the kernel's reaper (core 0) will own one `Procs` in
+//! place of its bare `Book` (#634 increment 2), so there is still one book and one start path.
+//!
+//! - **Start** (`begin`): an SD app never takes a system place (`SYSTEM_PLACES`: images are linked for fixed places,
+//!   so a count alone would let an SD app lock a system image out of its own, rev-634 M2) nor the last
+//!   `RESERVED_SYSTEM_PLACES` (`grant::admit`), its name is `[a-z0-9._-]` and never a built-in app's, and no name runs
+//!   twice; then the book's own checks (`Book::begin_start`, the one call site). A refused start leaves nothing behind.
+//! - **End:** the place's entry stays until the book has the place free again (reaped, or a start that failed), so
+//!   `list` shows a process from its start to its reap.
+//! - **Kill:** the book's (`Book::kill`): Ok(true) once, to send OP_KILL.
+use crate::grant::{admit, Grant};
+use crate::life::{Book, LifeError, Phase, Reap};
+use crate::sched::End;
+use lichen_abi::manifest::Origin;
+use lichen_abi::svc::proc::NAME_MAX;
+use lichen_abi::Errno;
+
+/// The kernel's process slots (kernel `sched::MAX_PROCS`, asserted there): places past them never run.
+pub const PROC_SLOTS: usize = 10;
+/// The places system images are linked for, bit n = place n: #711's four core apps (home, settings, status, updater)
+/// at places 0-3. An SD app is never started there and never linked there (`elf::sd_place_of`, the SDK's place).
+pub const SYSTEM_PLACES: u32 = 0b1111;
+const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
+
+/// May an SD app run at place `i`: inside the process table, outside `SYSTEM_PLACES`.
+pub const fn sd_place(i: usize) -> bool {
+    i < PROC_SLOTS && SYSTEM_PLACES & (1 << i) == 0
+}
+
+/// An SD app's name: 1..=`NAME_MAX` of `[a-z0-9._-]`, so the shadow check's exact match cannot be dodged by case,
+/// spaces or invisible characters and a console prints it as it is (rev-634 L2).
+pub fn sd_name_ok(name: &str) -> bool {
+    (1..=NAME_MAX).contains(&name.len())
+        && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcError {
+    Life(LifeError),
+    /// `grant::admit`'s refusal (EAGAIN: an SD app may not take a reserved system place).
+    Admit(Errno),
+    /// An SD app named like a built-in app (#516: SD app ids may not shadow built-in ids).
+    Shadow,
+    /// An app of this name holds that place already (one live instance per app).
+    Running(usize),
+    /// An empty or over-long name, or an SD app's name outside `[a-z0-9._-]`.
+    Name,
+    /// An SD app at a system place (`SYSTEM_PLACES`) or past the process table.
+    SystemPlace,
+}
+impl From<LifeError> for ProcError {
+    fn from(e: LifeError) -> Self {
+        ProcError::Life(e)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    name: [u8; NAME_MAX],
+    len: u8,
+    grant: Grant,
+}
+impl Entry {
+    fn name(&self) -> &str {
+        // only ever set from a &str, cut at a length that fits (`begin` refuses longer)
+        core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("?")
+    }
+}
+
+/// One row of `list`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row<'a> {
+    pub place: usize,
+    pub name: &'a str,
+    pub phase: Phase,
+    pub origin: Origin,
+    pub caps: u32,
+}
+
+pub struct Procs<const N: usize> {
+    book: Book<N>,
+    entries: [Option<Entry>; N],
+}
+
+impl<const N: usize> Procs<N> {
+    pub const fn new() -> Self {
+        Self { book: Book::new(), entries: [None; N] }
+    }
+
+    /// The book, read only (counters, settled).
+    pub fn book(&self) -> &Book<N> {
+        &self.book
+    }
+
+    /// Places with nothing in them.
+    pub fn free(&self) -> usize {
+        self.book.count(Phase::Free)
+    }
+
+    /// The place a live app called `name` holds.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.is_some_and(|e| e.name() == name))
+    }
+
+    /// Begin a start of app `name` with `grant` at place `i` (see the module doc). `builtin`: the names of the
+    /// built-in apps an SD app may not take.
+    pub fn begin(&mut self, i: usize, name: &str, grant: Grant, builtin: &[&str]) -> Result<(), ProcError> {
+        let sd = grant.origin == Origin::Sd;
+        if name.is_empty() || name.len() > NAME_MAX || (sd && !sd_name_ok(name)) {
+            return Err(ProcError::Name);
+        }
+        if sd && builtin.contains(&name) {
+            return Err(ProcError::Shadow);
+        }
+        if sd && !sd_place(i) {
+            return Err(ProcError::SystemPlace);
+        }
+        if let Some(p) = self.find(name) {
+            return Err(ProcError::Running(p));
+        }
+        admit(grant.origin, self.free()).map_err(ProcError::Admit)?;
+        self.book.begin_start(i)?;
+        let mut e = Entry { name: [0; NAME_MAX], len: name.len() as u8, grant };
+        e.name[..name.len()].copy_from_slice(name.as_bytes());
+        self.entries[i] = Some(e);
+        Ok(())
+    }
+
+    /// The place is free again: its entry goes.
+    fn freed(&mut self, i: usize) {
+        if self.book.phase(i) == Some(Phase::Free) {
+            if let Some(e) = self.entries.get_mut(i) {
+                *e = None;
+            }
+        }
+    }
+
+    pub fn start_failed(&mut self, i: usize) -> Result<(), LifeError> {
+        self.book.start_failed(i)?;
+        self.freed(i);
+        Ok(())
+    }
+
+    pub fn sent(&mut self, i: usize, seq: u32) -> Result<(), LifeError> {
+        self.book.sent(i, seq)
+    }
+
+    pub fn started(&mut self, i: usize, ok: bool, seq: u32) -> Result<(), LifeError> {
+        self.book.started(i, ok, seq)
+    }
+
+    pub fn started_at_boot(&mut self, i: usize) -> Result<(), LifeError> {
+        self.book.started_at_boot(i)
+    }
+
+    pub fn kill(&mut self, i: usize) -> Result<bool, LifeError> {
+        self.book.kill(i)
+    }
+
+    pub fn ended(&mut self, i: usize, end: End) -> Result<(), LifeError> {
+        self.book.ended(i, end)
+    }
+
+    pub fn reaped(&mut self, i: usize, r: Reap) -> Result<bool, LifeError> {
+        let free = self.book.reaped(i, r)?;
+        self.freed(i);
+        Ok(free)
+    }
+
+    /// The grant of the app at place `i` (None: nothing there).
+    pub fn grant(&self, i: usize) -> Option<Grant> {
+        self.entries.get(i).copied().flatten().map(|e| e.grant)
+    }
+
+    /// Every place that holds an app, from its start to its reap.
+    pub fn list(&self) -> impl Iterator<Item = Row<'_>> + '_ {
+        self.entries.iter().enumerate().filter_map(move |(place, e)| {
+            let e = e.as_ref()?;
+            Some(Row {
+                place,
+                name: e.name(),
+                phase: self.book.phase(place)?,
+                origin: e.grant.origin,
+                caps: e.grant.caps,
+            })
+        })
+    }
+}
+
+impl<const N: usize> Default for Procs<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests;

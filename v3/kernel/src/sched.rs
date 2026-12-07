@@ -23,6 +23,8 @@ use lichen_kcore::view::View;
 pub const MAX_PROCS: usize = 10;
 // A pid's place is the hart's base plus the index here (`grant::Pids::of_hart`): 8 bits for both harts.
 const _: () = assert!(MAX_PROCS * HARTS <= 256);
+// The process manager's places (#634: SD apps are linked and started only below it).
+const _: () = assert!(MAX_PROCS == lichen_kcore::procman::PROC_SLOTS);
 const HARTS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

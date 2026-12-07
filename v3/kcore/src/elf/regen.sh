@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Rebuild the ELF fixtures of kcore/src/elf/tests.rs (#634, rev-634 M1 L5): the SDK's `hello` and `fixture_data.rs`,
+# linked for place 4 (an SD place, procman::SYSTEM_PLACES), stripped of debug info, plus their `objcopy -O binary`
+# images. Every host path is remapped, so the committed bytes name no user, home or worktree (the gate refuses a
+# committed binary under v3 that holds "/home/"). Run it after a change to the SDK, its link script or the image header.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+v3=$(cd "$here/../../.." && pwd)
+host=x86_64-unknown-linux-gnu
+target=riscv32imac-unknown-none-elf
+sysroot=$(rustc --print sysroot)
+bin=$sysroot/lib/rustlib/$host/bin
+work=$v3/target/elf-fixtures # gitignored
+mkdir -p "$work/app"
+(cd "$v3/sdk/examples" && tar --exclude=target -cf - .) | (cd "$work/app" && tar -xf -)
+sed -i "s|path = \"../lichen-sdk\"|path = \"$v3/sdk/lichen-sdk\"|" "$work/app/Cargo.toml"
+cp "$here/fixture_data.rs" "$work/app/src/bin/data.rs"
+# RUSTFLAGS replaces the examples' target rustflags, so the link script argument is repeated here.
+export RUSTFLAGS="-C link-arg=-Tlichen-app.ld --remap-path-prefix=$v3=v3 --remap-path-prefix=$work=app \
+--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=$sysroot=rust"
+(cd "$work/app" && LICHEN_APP_TEXT=0x48380000 LICHEN_APP_DATA=0x48680000 LICHEN_APP_LEN=0x10000 \
+  cargo build --offline -q --release --bin hello --bin data --target-dir "$work/target")
+for app in hello data; do
+  "$bin/llvm-objcopy" --strip-debug --strip-unneeded "$work/target/$target/release/$app" "$here/$app-place4.elf"
+  "$bin/llvm-objcopy" -O binary "$here/$app-place4.elf" "$here/$app-place4.bin"
+  chmod -x "$here/$app-place4.elf" "$here/$app-place4.bin"
+  if grep -aq /home/ "$here/$app-place4.elf" "$here/$app-place4.bin"; then
+    echo "regen: $app still holds a host path" >&2
+    exit 1
+  fi
+  echo "regen: $app-place4.elf $(stat -c %s "$here/$app-place4.elf") B, .bin $(stat -c %s "$here/$app-place4.bin") B"
+done
