@@ -219,6 +219,19 @@ pub struct Compositor {
     presents: u32,
     /// Buffers damage is booked to: 2 when double-buffered, 1 when one buffer is both drawn and scanned out.
     buffers: usize,
+    /// How surface pictures are stored (`Layout`).
+    layout: Layout,
+}
+
+/// The pixel order of a surface's picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Rows of the surface's width, top to bottom (as drawn upright).
+    Upright,
+    /// The panel's own order (the panel is mounted on its side, `to_phys`): logical column c of a `w x h` surface
+    /// is the run of `h` pixels at `(w - 1 - c) * h`, top to bottom. A compose is then one contiguous copy per
+    /// logical column instead of a rotation (#632, bench 8f687849).
+    Panel,
 }
 
 impl Default for Compositor {
@@ -247,7 +260,22 @@ impl Compositor {
             damage[1] = Damage::EMPTY;
         }
         let slots = [None; SURFACES];
-        Compositor { slots, order: [0; SURFACES], n: 0, next_id: 1, damage, presents: 0, buffers }
+        Compositor {
+            slots,
+            order: [0; SURFACES],
+            n: 0,
+            next_id: 1,
+            damage,
+            presents: 0,
+            buffers,
+            layout: Layout::Upright,
+        }
+    }
+
+    /// The same compositor with surface pictures stored in `layout`.
+    pub const fn with_layout(mut self, layout: Layout) -> Compositor {
+        self.layout = layout;
+        self
     }
 
     fn find(&self, id: u32, owner: u32) -> Option<usize> {
@@ -407,7 +435,11 @@ impl Compositor {
             return BACKGROUND;
         };
         let (w, h) = (s.at.w as usize, s.at.h as usize);
-        let i = (y - s.at.y) as usize * w + (x - s.at.x) as usize;
+        let (cx, cy) = ((x - s.at.x) as usize, (y - s.at.y) as usize);
+        let i = match self.layout {
+            Layout::Upright => cy * w + cx,
+            Layout::Panel => (w - 1 - cx) * h + cy,
+        };
         pixels(s.id).filter(|p| p.len() >= w * h).map_or(BACKGROUND, |p| p[i])
     }
 
@@ -473,6 +505,7 @@ impl Compositor {
                 let p =
                     *pic.get_or_insert_with(|| pixels(s.id).filter(|p| p.len() >= s.at.w as usize * s.at.h as usize));
                 match p {
+                    Some(p) if self.layout == Layout::Panel => dst.blit_native(part, p, s.at.w, s.at.h, px, py),
                     Some(p) => dst.blit(part, p, s.at.w as usize, px, py),
                     None => dst.fill(part, BACKGROUND),
                 }
@@ -907,6 +940,50 @@ mod tests {
         frame(&mut b).blit_native(r, &native, w, h, 0, 0);
         assert!(a == b, "native and upright copies differ");
         assert_eq!(at(&b, 0, 650), up[10]);
+    }
+
+    /// An upright picture in the panel's order (`Layout::Panel`).
+    fn to_panel(up: &[u16], w: u32, h: u32) -> Vec<u16> {
+        let mut native = vec![0u16; (w * h) as usize];
+        for c in 0..w {
+            for r in 0..h {
+                native[((w - 1 - c) * h + r) as usize] = up[(r * w + c) as usize];
+            }
+        }
+        native
+    }
+
+    /// The same scene with panel-order pictures composes to the same framebuffer, and `pixel_at` agrees.
+    #[test]
+    fn a_panel_layout_compositor_shows_the_same_scene() {
+        let (ra, rb) = (Rect::new(-20, 80, 400, 400), Rect::new(300, 320, 380, 300));
+        let (pa, pb) = (picture(ra.w, ra.h, 0x0D0D), picture(rb.w, rb.h, 0x0E0E));
+        let (na, nb) = (to_panel(&pa, ra.w, ra.h), to_panel(&pb, rb.w, rb.h));
+        let mut out = Vec::new();
+        for layout in [Layout::Upright, Layout::Panel] {
+            let mut c = Compositor::new().with_layout(layout);
+            let a = c.create(1, ra.w, ra.h).unwrap();
+            let b = c.create(2, rb.w, rb.h).unwrap();
+            c.place(a, 1, ra.x, ra.y).unwrap();
+            c.place(b, 2, rb.x, rb.y).unwrap();
+            c.present(a, 1).unwrap();
+            c.present(b, 2).unwrap();
+            let pics = |id: u32| match (layout, id == a) {
+                (Layout::Upright, true) => Some(&pa[..]),
+                (Layout::Upright, false) => Some(&pb[..]),
+                (Layout::Panel, true) => Some(&na[..]),
+                (Layout::Panel, false) => Some(&nb[..]),
+            };
+            let mut px = vec![SENTINEL; (WIDTH * HEIGHT) as usize];
+            c.compose(0, &mut frame(&mut px), pics);
+            for y in (0..HEIGHT).step_by(7) {
+                for x in (0..WIDTH).step_by(5) {
+                    assert_eq!(at(&px, x, y), c.pixel_at(x as i32, y as i32, pics), "{layout:?} ({x}, {y})");
+                }
+            }
+            out.push(px);
+        }
+        assert!(out[0] == out[1], "upright and panel layouts differ on the glass");
     }
 
     #[test]
