@@ -575,6 +575,9 @@ mod tests {
         .unwrap();
         assert!(ok.pass(), "{:?}", ok.problems);
         assert_eq!((ok.banner_ms, ok.ready_ms, ok.boot_note().as_str()), (Some(120), Some(412), " boot 412 ms"));
+        // #725: the rule keys on the line start only; prod's zero-app boot must pass.
+        let zero = judge(out("lichen-v3 abc platform esp32p4\nkernel ready: 0 apps on core 1\n"), &prod, None).unwrap();
+        assert!(zero.pass(), "{:?}", zero.problems);
         let none = judge(out("lichen-v3 abc platform esp32p4\n"), &prod, None).unwrap();
         assert_eq!(none.problems, ["no kernel ready"]);
         let crashed = judge(out("lichen-v3 abc platform esp32p4\nkernel ready\npanicked at x\n"), &prod, None).unwrap();

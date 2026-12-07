@@ -445,6 +445,16 @@ mod tests {
     }
 
     #[test]
+    fn a_lifecycle_loop_refuses_a_prod_target_before_touching_the_badge() {
+        let d = crate::lock::tests::tmpdir("cli-prod-lifecycle");
+        let env = Env { port: Some(P.into()), host: Some("flash-host".into()), lock_dir: d.join("logs") };
+        let a: Vec<String> = ["loop", P, "--cycles", "1", "--lifecycle", "worker0", "--prod"].map(String::from).into();
+        let m = refusal(&a, &env);
+        assert!(m.contains("prod image has none") && m.contains("bench image"), "{m}");
+        assert!(!d.join("logs").join(crate::lock::BENCH_LOCK).exists());
+    }
+
+    #[test]
     fn every_badge_command_refuses_without_the_configured_port() {
         let d = crate::lock::tests::tmpdir("cli-port");
         let env = Env { port: None, host: Some("flash-host".into()), lock_dir: d.join("logs") };

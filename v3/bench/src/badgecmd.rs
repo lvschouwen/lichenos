@@ -317,6 +317,12 @@ pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
     let cycles = *m.get_one::<u32>("cycles").expect("required");
     let stop = m.get_flag("stop-on-fail");
     let lifecycle = m.get_one::<String>("lifecycle").is_some();
+    if lifecycle && m.get_flag("prod") {
+        // The prod image boots `kernel ready: 0 apps` (#711): `run <app>` has nothing to start, so every cycle would fail.
+        return crate::error::refused(
+            "--lifecycle needs an image with test apps (health-bench or check) or SD apps; the prod image has none (#711). Drop --prod and load a bench image",
+        );
+    }
     let (summary, job): (String, LoopJob) = match m.get_one::<String>("lifecycle") {
         Some(app) => {
             let app = app.clone();
