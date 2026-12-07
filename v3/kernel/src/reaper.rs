@@ -121,7 +121,7 @@ fn heap_block(i: usize, len: usize, heap_max: usize) -> Result<(BlockGrant, Heap
     }
     let g = psram::grant(i, hh, 1).ok_or(StartError::Alloc(Error::BadHandle))?;
     let r = g.region();
-    Ok((g, Heap::in_block(r.base as usize, (r.end - r.base as u64) as usize, heap_max)))
+    Ok((g, Heap::in_block(r.base as usize, (r.end - r.base as u64) as usize)))
 }
 
 /// Before OP_PROCS: start `img` as process `i` straight in core 1's table `k` (core 1 does not use it yet).

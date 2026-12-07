@@ -7,40 +7,42 @@
 //! - **Heap block:** an app whose effective `heap_max` is above the default gets a separate data block of its own, one
 //!   NAPOT PMP entry (the owner's third block of `palloc::OWNER_BLOCKS`), first-fit in the data arena. Its heap is the
 //!   block only: start and break at the block's base, so the break never jumps from the data place into the block
-//!   (the SDK's heap grows only contiguously, `sdk/lichen-sdk/src/heap.rs`). SBRK gives at most the grant; the block
-//!   is the grant rounded up to a power of two, so U may touch up to the block's end (the PMP's bound) and faults past.
+//!   (the SDK's heap grows only contiguously, `sdk/lichen-sdk/src/heap.rs`). The block is the grant rounded up to a
+//!   power of two (`manifest::heap_block`, the size shown at install) and the app uses all of it (#750 L2, owner):
+//!   SBRK runs to the block's end, the PMP's bound, and U faults one byte past.
 //! - **Band:** a block is at least `BLOCK_MIN`, and a 1 MB-aligned block in the data arena can only start at or above
 //!   0x80_0000 (DATA_LINK and its guard fill 0x60_0000..0x80_0000), so heap blocks live in the 8 MB slots of the
 //!   first-fit band, never below it (`#741` revised map).
 //! - **Freed with the process:** the block belongs to the process's palloc owner, so the reap's `release_owner` frees
 //!   and zeroes it on every end (exit, fault, kill, a refused start) with the text and data blocks.
 use crate::palloc::{CACHED_BASE, DATA_LINK, GUARD, PAGE, PSRAM_BYTES};
-use lichen_abi::manifest::{HEAP_GRANT_MAX, SD_LIMITS};
+use lichen_abi::manifest::{heap_block, HEAP_BLOCK_MIN, HEAP_GRANT_MAX, SD_LIMITS};
 use lichen_abi::{err, Errno};
 
 /// The heap a process gets without a grant above it: in place.
 pub const DEFAULT: usize = SD_LIMITS.heap_max as usize;
-/// The most a heap grant may be (O5's kernel cap). A larger effective `heap_max` is refused at start.
+/// The most a heap grant may be (O5's kernel cap, #750 L1): manifest validation refuses a larger one at install
+/// (`Manifest::decode`), and the reaper refuses one again at start (EINVAL), since a `Grant` can be built without a
+/// manifest. Never clamped.
 pub const CAP: usize = HEAP_GRANT_MAX as usize;
 /// The smallest heap block: below 1 MB first-fit could place one under DATA_LINK (0x5C_0000..0x60_0000).
-pub const BLOCK_MIN: usize = 1 << 20;
+pub const BLOCK_MIN: usize = HEAP_BLOCK_MIN as usize;
 /// Where the first-fit band starts (physical): every heap block lies at or above it.
 pub const BAND: usize = 0x80_0000;
 const _: () = assert!(DEFAULT < CAP && CAP <= PSRAM_BYTES - BAND && BLOCK_MIN.is_power_of_two());
 const _: () = assert!(DATA_LINK.0 + DATA_LINK.1 + GUARD <= BAND && BAND.is_multiple_of(BLOCK_MIN));
 
 /// The heap block a start needs: None to stay in place (`heap_max` at most the default), the block's length for a
-/// grant above it (a power of two, at least `BLOCK_MIN`, holding `heap_max`), EINVAL for a grant over `CAP`.
+/// grant above it (`manifest::heap_block`: a power of two, at least `BLOCK_MIN`, holding `heap_max`), EINVAL for a
+/// grant over `CAP`.
 pub const fn block_len(heap_max: u32) -> Result<Option<usize>, Errno> {
-    let want = heap_max as usize;
-    if want <= DEFAULT {
-        return Ok(None);
-    }
-    if want > CAP {
+    if heap_max > HEAP_GRANT_MAX {
         return Err(err::EINVAL);
     }
-    let len = want.next_power_of_two();
-    Ok(Some(if len < BLOCK_MIN { BLOCK_MIN } else { len }))
+    match heap_block(heap_max) {
+        Some(len) => Ok(Some(len as usize)),
+        None => Ok(None),
+    }
 }
 
 /// Is a heap block at physical `off` of `len` bytes where heap blocks belong? The reaper refuses one that is not.
@@ -72,10 +74,9 @@ impl Heap {
         Heap { start, brk: start, end: data + len - stack_reserve, block_len: 0 }
     }
 
-    /// The heap of a block at U address `base`, `len` bytes, of which the grant `heap_max` may be given out.
-    pub const fn in_block(base: usize, len: usize, heap_max: usize) -> Heap {
-        let grant = if heap_max < len { heap_max } else { len };
-        Heap { start: base, brk: base, end: base + grant, block_len: len }
+    /// The heap of a block at U address `base`, `len` bytes: all of it (L2: the app is charged for the whole block).
+    pub const fn in_block(base: usize, len: usize) -> Heap {
+        Heap { start: base, brk: base, end: base + len, block_len: len }
     }
 
     /// The heap block's U range `(base, len)`; None for an in-place heap.
@@ -102,13 +103,6 @@ impl Heap {
     }
 }
 
-/// Bytes of a heap block past its grant: SBRK never gives them, but U may touch them (the block is one NAPOT entry).
-pub const fn tail(h: &Heap) -> usize {
-    match h.block() {
-        Some((base, len)) => base + len - h.end,
-        None => 0,
-    }
-}
 const _: () = assert!(PAGE <= BLOCK_MIN);
 
 #[cfg(test)]
@@ -151,7 +145,10 @@ mod tests {
     fn sbrk_past_the_data_place_lands_in_the_heap_block() {
         let s: Slot = link_slot(8).unwrap();
         let base = u_base(BAND);
-        let mut h = Heap::in_block(base, 8 << 20, 6 << 20);
+        // a 6 MB grant gets an 8 MB block, and the app may use all of it (L2)
+        let len = block_len(6 << 20).unwrap().unwrap();
+        assert_eq!(len, 8 << 20);
+        let mut h = Heap::in_block(base, len);
         // the first break is the block's base, far past the data place
         let old = h.sbrk(s.len as isize * 2);
         assert_eq!(old, base as isize);
@@ -161,16 +158,15 @@ mod tests {
         assert!(user_range(&s, h.block(), base, 2 * s.len, Dir::Out));
         assert!(user_range(&s, h.block(), s.data, s.len, Dir::Out));
         assert!(!user_range(&s, None, base, 4, Dir::In), "no block, no heap there");
-        // up to the grant exactly, then ENOMEM; the break never moves on a refusal
-        assert_eq!(h.sbrk((6 << 20) - 2 * s.len as isize), (base + 2 * s.len) as isize);
-        assert_eq!(h.brk, base + (6 << 20));
-        assert_eq!(h.sbrk(1), err::ENOMEM, "a request over the grant is refused");
-        assert_eq!(h.sbrk(-(7 << 20)), err::EINVAL, "below the heap's start");
-        assert_eq!(h.brk, base + (6 << 20));
-        // the PMP bound is the block's end: the kernel accepts the block, never a byte past it
+        // past the grant, up to the block's end exactly, then ENOMEM; the break never moves on a refusal
+        assert_eq!(h.sbrk((8 << 20) - 2 * s.len as isize), (base + 2 * s.len) as isize);
+        assert_eq!(h.brk, base + (8 << 20));
+        assert_eq!(h.sbrk(1), err::ENOMEM, "a request past the block is refused");
+        assert_eq!(h.sbrk(-(9 << 20)), err::EINVAL, "below the heap's start");
+        assert_eq!(h.brk, base + (8 << 20));
+        // the PMP bound is the block's end too: the kernel accepts the block, never a byte past it
         assert!(user_range(&s, h.block(), base + (8 << 20) - 4, 4, Dir::Out));
         assert!(!user_range(&s, h.block(), base + (8 << 20) - 4, 5, Dir::In));
-        assert_eq!(tail(&h), 2 << 20);
     }
 
     #[test]
@@ -303,16 +299,16 @@ mod tests {
     }
 
     proptest! {
-        /// Any grant: the block holds it, is one NAPOT entry in the band once placed, and SBRK never gives past it.
+        /// Any grant: the block holds it, and SBRK never gives below its base or past its end (the PMP's bound).
         #[test]
         fn the_block_holds_the_grant(heap_max in (DEFAULT as u32 + 1)..=HEAP_GRANT_MAX, steps in prop::collection::vec(-(1isize << 22)..(1isize << 22), 1..20)) {
             let len = block_len(heap_max).unwrap().unwrap();
             prop_assert!(len.is_power_of_two() && len >= heap_max as usize && len < 2 * heap_max as usize + BLOCK_MIN);
             let base = u_base(BAND.next_multiple_of(len));
-            let mut h = Heap::in_block(base, len, heap_max as usize);
+            let mut h = Heap::in_block(base, len);
             for incr in steps {
                 let _ = h.sbrk(incr);
-                prop_assert!(h.brk >= base && h.brk <= base + heap_max as usize);
+                prop_assert!(h.brk >= base && h.brk <= base + len);
             }
         }
     }
