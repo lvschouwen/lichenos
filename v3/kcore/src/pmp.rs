@@ -122,6 +122,11 @@ pub const WINDOWS: usize = 4;
 const _: () = assert!(WINDOW_FIRST + WINDOWS <= DYN_BUDGET);
 
 impl Plan {
+    /// The plan with entries `WINDOW_FIRST..` OFF.
+    pub fn cleared_windows(mut self) -> Plan {
+        (WINDOW_FIRST..WINDOW_FIRST + WINDOWS).for_each(|i| self.entries[i] = Entry::OFF);
+        self
+    }
     /// Put `windows` in entries `WINDOW_FIRST..`: each is one NAPOT entry (R or R+W, never X) or OFF. Atomic: on an
     /// error the plan is unchanged. Refused when the base plan reaches into those entries (`used() > WINDOW_FIRST`),
     /// when a window is not NAPOT-shaped at `gran`, or overlaps a base entry or another window (so "a byte is granted

@@ -70,7 +70,9 @@ impl Share {
     }
     /// Over its share in the current window. `roll` first.
     pub fn over(&self, used: u64) -> bool {
-        self.permille < 1000 && used.saturating_sub(self.base) >= WINDOW / 1000 * self.permille as u64
+        self.permille != 0
+            && self.permille < 1000
+            && used.saturating_sub(self.base) >= WINDOW / 1000 * self.permille as u64
     }
 }
 
@@ -117,6 +119,7 @@ mod tests {
         assert!(!s.over(WINDOW / 2));
         assert!(s.over(WINDOW / 2 + WINDOW / 4));
         // 1000 permille and "unlimited" are never over; a window skipped entirely still rolls
+        assert!(!Share::new(0).over(u64::MAX), "0 means none set");
         let mut u = Share::UNLIMITED;
         u.roll(5 * WINDOW, 1 << 40);
         assert!(!u.over(u64::MAX));

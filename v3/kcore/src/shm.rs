@@ -23,6 +23,9 @@ use lichen_abi::rights::{self, Kind};
 pub const PAGE: u32 = 4096;
 /// Objects per hart. A full table answers ENOSPC.
 pub const OBJECTS: usize = 8;
+/// Objects one process may create until palloc backs SHM (rev-626 M3): half the table, so one app cannot take the
+/// hart's whole pool from every other process. ENOSPC past it.
+pub const PER_PROC_OBJECTS: usize = OBJECTS / 2;
 const NOBODY: u8 = u8::MAX;
 const NO_OBJ: u8 = u8::MAX;
 
@@ -126,6 +129,10 @@ impl<const P: usize> Shm<P> {
         let len = len.next_power_of_two().max(PAGE);
         if self.charged[owner].saturating_add(len) > max {
             return err::ENOMEM;
+        }
+        if self.obj.iter().filter(|o| o.state != State::Free && o.creator as usize == owner).count() >= PER_PROC_OBJECTS
+        {
+            return err::ENOSPC;
         }
         let Some(i) = self.obj.iter().position(|o| o.state == State::Free) else { return err::ENOSPC };
         let v = h.create(owner, Kind::Shm, Kind::Shm.create(), i as u16);

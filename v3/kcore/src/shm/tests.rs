@@ -212,7 +212,11 @@ fn closing_a_mapped_handle_unmaps_it() {
 #[test]
 fn unmap_frees_the_entry_for_reuse_and_a_fifth_window_is_enospc() {
     let mut w = W::new();
-    let vs: std::vec::Vec<isize> = (0..5).map(|_| w.create(0, 4096, 1 << 20)).collect();
+    let mut vs: std::vec::Vec<isize> = (0..4).map(|_| w.create(0, 4096, 1 << 20)).collect();
+    // a fifth object, made by process 1 and handed to process 0 (one process creates at most half the table)
+    let other = w.create(1, 4096, 1 << 20);
+    vs.push(w.h.create(0, Kind::Shm, READ | MAP, w.obj(1, other).object));
+    w.o.shm.acquire(w.obj(1, other).object);
     let addrs: std::vec::Vec<isize> = vs[..4].iter().map(|&v| w.map(0, v, prot::READ)).collect();
     assert!(addrs.iter().all(|&a| a > 0));
     assert_eq!(w.map(0, vs[4], prot::READ), err::ENOSPC);
@@ -222,9 +226,9 @@ fn unmap_frees_the_entry_for_reuse_and_a_fifth_window_is_enospc() {
     assert_eq!(w.o.shm.unmap(0, w.obj(0, vs[1])), 0);
     assert_eq!(w.o.shm.unmap(0, w.obj(0, vs[1])), err::EINVAL, "not mapped any more");
     assert_eq!(perms(&w.view(0), addrs[1] as u32), 0);
-    let a5 = w.map(0, vs[4], prot::ALL) as u32;
+    let a5 = w.map(0, vs[4], prot::READ) as u32;
     let view = w.view(0);
-    assert_eq!(perms(&view, a5), R | W);
+    assert_eq!(perms(&view, a5), R);
     assert!((0..4).all(|k| view.entries()[pmp::WINDOW_FIRST + k].cfg != 0));
     assert_eq!(w.o.shm.usage(0).windows, 4);
 }
@@ -243,14 +247,36 @@ fn the_quota_and_the_object_table_refuse_and_leave_nothing_behind() {
     assert_eq!(w.create(1, 32768, 1 << 20), err::ENOMEM);
     assert_eq!(w.o.shm.usage(1), Usage::default());
     assert_eq!(w.h.count(1), 0, "a refused create leaves no handle");
-    // the object table
+    // the object table: four processes fill it, a ninth object is ENOSPC
     let mut w = W::new();
-    for _ in 0..OBJECTS {
-        assert!(w.create(0, 4096, 1 << 20) > 0 || w.mem.pool.free_bytes() == 0);
-        if w.mem.pool.free_bytes() == 0 {
-            w.mem.pool = Pool::new(BASE, POOL_PAGES).unwrap();
-        }
+    w.mem.pool = Pool::new(BASE, 32).unwrap();
+    for i in 0..OBJECTS {
+        assert!(w.create(i % N, 4096, 1 << 20) > 0, "{i}");
     }
+    assert_eq!(w.create(0, 4096, 1 << 20), err::ENOSPC);
+}
+
+#[test]
+fn one_process_cannot_take_the_whole_table() {
+    let mut w = W::new();
+    for _ in 0..PER_PROC_OBJECTS {
+        assert!(w.create(0, 4096, 1 << 20) > 0);
+    }
+    assert_eq!(w.create(0, 4096, 1 << 20), err::ENOSPC, "half the table is one process's most");
+    assert!(w.create(1, 4096, 1 << 20) > 0, "the others still have room");
+}
+
+#[test]
+fn a_failed_removal_leaves_no_window_and_nothing_reaches_the_block() {
+    let mut w = W::new();
+    let v = w.create(0, 4096, 1 << 20);
+    let a = w.map(0, v, prot::ALL) as u64;
+    let mut view = w.view(0);
+    assert!(view.grants_any(a, a + 4096));
+    view.clear_windows();
+    assert!(!view.grants_any(a, a + 4096));
+    assert_eq!(perms(&view, a as u32), 0);
+    assert!(pmp::view_ok(view.entries(), GRAN_P4));
 }
 
 #[test]

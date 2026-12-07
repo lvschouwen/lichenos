@@ -17,7 +17,9 @@ pub fn pick_shared(
     runnable: impl Fn(usize) -> bool,
     over: impl Fn(usize) -> bool,
 ) -> Option<usize> {
-    pick_next(n, current, None, |i| runnable(i) && !over(i)).or_else(|| pick_next(n, current, idle, &runnable))
+    // idle is always Ready, so it is kept out of the within-share round robin: it runs only when nothing else can
+    pick_next(n, current, None, |i| Some(i) != idle && runnable(i) && !over(i))
+        .or_else(|| pick_next(n, current, idle, &runnable))
 }
 
 /// One tick charged to a process with `ticks` so far (after this tick) and `budget`: true when it is over budget and
@@ -110,6 +112,14 @@ mod tests {
         assert_eq!(pick_shared(4, 0, Some(3), ready, |_| true), Some(1));
         assert_eq!(pick_shared(4, 0, Some(3), |_| false, |_| true), Some(3), "nothing ready: idle");
         assert_eq!(pick_shared(4, 0, None, |_| false, |_| false), None);
+        // rev-626 M1: idle is Ready too, and must not take turns with apps that are within their share
+        let all = |_: usize| true;
+        let mut at = 0;
+        for _ in 0..6 {
+            at = pick_shared(4, at, Some(3), all, |_| false).unwrap();
+            assert_ne!(at, 3, "idle only when nothing else can run");
+        }
+        assert_eq!(pick_shared(4, 0, Some(3), all, |i| i < 3), Some(1), "all over: they still run before idle");
     }
 
     #[test]

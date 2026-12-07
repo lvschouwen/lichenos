@@ -67,6 +67,15 @@ impl View {
         self.plan = self.with_windows(windows)?;
         Ok(())
     }
+    /// Fail-closed removal (rev-626 M2): entries 4-7 OFF whatever the base plan is, for a view that cannot take its
+    /// windows back through `set_windows`. The caller ends the process when the base plan owns those entries.
+    pub fn clear_windows(&mut self) {
+        self.plan = self.plan.cleared_windows();
+    }
+    /// Does any entry of this view grant U something in `[lo, hi)`?
+    pub fn grants_any(&self, lo: u64, hi: u64) -> bool {
+        crate::pmp::grants_any(self.plan.entries(), lo, hi)
+    }
     /// Would `set_windows(windows)` succeed? Nothing changes.
     pub fn windows_fit(&self, windows: &[Option<Region>; WINDOWS]) -> bool {
         self.with_windows(windows).is_ok()
