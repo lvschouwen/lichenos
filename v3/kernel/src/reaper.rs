@@ -21,9 +21,9 @@ use crate::platform;
 use crate::psram;
 use crate::sched::{Kernel, MAX_PROCS};
 use crate::smp::{self, Link, Msg};
-use lichen_kcore::image::{header_place_len, psram_place, validate, LoadError, PlaceError, Slot};
+use lichen_kcore::image::{psram_place, validate, LoadError, PlaceError, Slot};
 use lichen_kcore::life::{self, Book, Counters, LifeError, Phase, Reap, Snap, CTL_OK};
-use lichen_kcore::palloc::{Error, Kind, LINK_REGION};
+use lichen_kcore::palloc::{Error, Kind};
 use lichen_kcore::sched::End;
 
 /// How long core 0 waits for room in the control queue; core 1 takes a request at every trap (1 ms tick).
@@ -62,12 +62,12 @@ fn book() -> &'static mut Book<MAX_PROCS> {
     unsafe { BOOK.get() }
 }
 
-/// The group `img` asks for at place `i` (its header's place len, #749): the group's slot and its size (log2 of its
-/// places). The header is only read here; `prepare` validates all of it against this slot.
+/// The group `img` asks for at place `i` (`life::group_for`, #749); `prepare` validates the whole header against it.
 fn group(i: usize, img: &[u8]) -> Result<(Slot, u32), StartError> {
-    let len = header_place_len(img, LINK_REGION).ok_or(StartError::Image(LoadError::TooSmall))?;
-    let k = life::group_log2(len).ok_or(StartError::Life(LifeError::GroupSize))?;
-    Ok((life::link_group(i, k)?, k))
+    life::group_for(i, img).map_err(|e| match e {
+        life::GroupRefusal::Image(e) => StartError::Image(e),
+        life::GroupRefusal::Life(e) => StartError::Life(e),
+    })
 }
 
 /// Place, load and view `img` for place `i`, group `slot` (see the module doc). On an error nothing of it is left.

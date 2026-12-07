@@ -76,23 +76,37 @@ app() { # name slot [output name: a second link of one crate for another slot, #
 # PLEN << k each for text and data; groups of more than one place start at GFIRST or above.
 GFIRST=8; GMAX=3
 declare -A PLACED=()
-papp() { # name place [k [output name]]: the crate linked for the group of 2^k PSRAM places at place n, output placeN
-  local k=${3:-0} out=${4:-place$2} j
+# The images that exist only for check rows: a test overlay (papp_overlay) may share their places, no other image's.
+TEST_PAPPS=" rogue attacker "
+pgroup() { # name place k: the group rules of kcore life::link_group
   [ "$2" -lt $PLACES ] || { echo "papp $1: no place $2 (there are $PLACES)" >&2; exit 1; }
-  [ "$k" -le $GMAX ] || { echo "papp $1: group of 2^$k places is over the largest, 2^$GMAX" >&2; exit 1; }
-  [ $(($2 % (1 << k))) -eq 0 ] || { echo "papp $1: a group of 2^$k places cannot start at place $2" >&2; exit 1; }
-  [ "$k" -eq 0 ] || [ "$2" -ge $GFIRST ] || { echo "papp $1: groups start at place $GFIRST or above" >&2; exit 1; }
-  # One link per place: two images at one place would overlap (no relocation, one live instance per image). The one
-  # exception is a named second link (output name given): a test image that shares places with others on purpose, which
-  # the kernel's book never lets run at the same time (life::Book::begin_group).
-  if [ -z "${4:-}" ]; then
-    for ((j = $2; j < $2 + (1 << k); j++)); do
-      [ -z "${PLACED[$j]:-}" ] || { echo "papp $1: place $j is ${PLACED[$j]}'s already" >&2; exit 1; }
-      PLACED[$j]=$1
-    done
-  fi
-  link "$1" "$out" $((PTEXT0 + $2 * PSTRIDE)) $((PDATA0 + $2 * PSTRIDE)) $((PLEN << k)) \
-    $PTEXT0 $PTEND $PDATA0 $PDEND
+  [ "$3" -le $GMAX ] || { echo "papp $1: group of 2^$3 places is over the largest, 2^$GMAX" >&2; exit 1; }
+  [ $(($2 % (1 << $3))) -eq 0 ] || { echo "papp $1: a group of 2^$3 places cannot start at place $2" >&2; exit 1; }
+  [ "$3" -eq 0 ] || [ "$2" -ge $GFIRST ] || { echo "papp $1: groups start at place $GFIRST or above" >&2; exit 1; }
+}
+plink() { # name output place k
+  link "$1" "$2" $((PTEXT0 + $3 * PSTRIDE)) $((PDATA0 + $3 * PSTRIDE)) $((PLEN << $4)) $PTEXT0 $PTEND $PDATA0 $PDEND
+}
+papp() { # name place [k]: the crate linked for the group of 2^k PSRAM places at place n, output placeN
+  local k=${3:-0} j
+  pgroup "$1" "$2" "$k"
+  # One link per place: two images at one place would overlap (no relocation, one live instance per image).
+  for ((j = $2; j < $2 + (1 << k); j++)); do
+    [ -z "${PLACED[$j]:-}" ] || { echo "papp $1: place $j is ${PLACED[$j]}'s already" >&2; exit 1; }
+    PLACED[$j]=$1
+  done
+  plink "$1" "place$2" "$2" "$k"
+}
+papp_overlay() { # name place k output: a check-row image over places only test images (TEST_PAPPS) hold
+  local j
+  pgroup "$1" "$2" "$3"
+  # The kernel's book never runs it with an image of a place it shares (life::Book::begin_group); a real app is never
+  # overlaid, so the build refuses a place held by anything but a test image (rev-749 L4).
+  for ((j = $2; j < $2 + (1 << $3); j++)); do
+    [ -z "${PLACED[$j]:-}" ] || [[ "$TEST_PAPPS" == *" ${PLACED[$j]} "* ]] ||
+      { echo "papp_overlay $1: place $j is ${PLACED[$j]}'s, not a test image's" >&2; exit 1; }
+  done
+  plink "$1" "$4" "$2" "$3"
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
@@ -123,7 +137,7 @@ else
   papp attacker 9
   # The #749 group row's app (check-b): the rogue linked for the group of 8 places at place 8, a named second link over
   # the rogue's and the attacker's places.
-  papp rogue 8 3 group8
+  papp_overlay rogue 8 3 group8
   papps=("LICHEN_PAPP_G8=$PWD/$OUT/group8.bin")
   for n in 0 1 2 3 4 5 6 7 8 9; do papps+=("LICHEN_PAPP_$n=$PWD/$OUT/place$n.bin"); done
   kernel() { # profile features output-name
