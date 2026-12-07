@@ -83,6 +83,8 @@ struct Sim {
     /// What each place's receive buffer got (the copy the kernel would do).
     rx: [Vec<u8>; P],
     alive: [bool; P],
+    /// Each place's grant services mask (every place may reach ECHO unless a test says otherwise).
+    services: [u32; P],
     /// What happened, so a test can show its interleavings reached every exit.
     stats: Stats,
 }
@@ -113,6 +115,7 @@ impl Sim {
             requests: [0; P],
             rx: Default::default(),
             alive: [true; P],
+            services: [1 << id::ECHO; P],
             stats: Stats::default(),
         }
     }
@@ -137,7 +140,7 @@ impl Sim {
         let req = self.c.begin(p, kind, &call, &mut self.h, &mut self.o)?;
         self.wire.bounce[p][..payload.len()].copy_from_slice(payload);
         self.requests[p] += 1;
-        let who = self.c.caller(p, 0x100 + p as u32, 0x10 + p as u32, call.ep);
+        let who = self.c.caller(p, 0x100 + p as u32, 0x10 + p as u32, self.services[p], call.ep);
         self.to_router.push_back(ToRouter::Req(p, who, req));
         Ok(())
     }
@@ -502,7 +505,7 @@ fn signal_then_pull() {
     assert_eq!(s.o.event_wait(1, s.obj(1, n), 0, 0), crate::objects::Step::Done(1 << 5));
     assert_eq!(s.connect(1, 99, None).map(|_| ()), Ok(()));
     s.settle();
-    assert_eq!(s.a0(1), Some(err::ENOENT));
+    assert_eq!(s.a0(1), Some(err::EPERM), "no bit for 99 (none can exist): refused before the lookup");
 }
 
 /// A held call, then RELEASE from another connection answers it as ECHO (a deferred reply).
@@ -533,6 +536,8 @@ enum Op {
     Router,
     Client,
     Close(usize),
+    /// A new process takes an ended place, once it is not busy any more.
+    Reload(usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -548,7 +553,8 @@ fn op() -> impl Strategy<Value = Op> {
         Just(Op::Router),
         Just(Op::Client),
         Just(Op::Client),
-        p.prop_map(Op::Close),
+        p.clone().prop_map(Op::Close),
+        p.prop_map(Op::Reload),
     ]
 }
 
@@ -599,7 +605,7 @@ fn run(ops: Vec<Op>) -> Result<Stats, TestCaseError> {
                 let h = if h.0 == 0 { (0, 0) } else { h };
                 let _ = s.call_on(p, sends[p], &std::vec![len; len as usize], 24, h);
             }
-            Op::Recv(0) if s.alive[0] && !s.c.busy(0) => {
+            Op::Recv(0) if s.alive[0] && !s.c.busy(0) && s.h.get(0, e as usize).is_some() => {
                 let _ = s.recv_on(0, e, 32);
             }
             Op::Reply(0) if s.alive[0] && !s.c.busy(0) && token != 0 => {
@@ -626,6 +632,11 @@ fn run(ops: Vec<Op>) -> Result<Stats, TestCaseError> {
                         }
                     }
                 }
+            }
+            Op::Reload(p) if !s.alive[p] && !s.c.busy(p) => {
+                // its old handles are gone; a late answer or notice for the old process must never count for it
+                s.alive[p] = true;
+                s.h.set_limit(p, PER_APP);
             }
             Op::Close(p) if p != 0 && s.alive[p] && !s.c.busy(p) => {
                 s.o.close(p, conns[p] as usize, &mut s.h);
@@ -715,7 +726,7 @@ fn words_round_trip() {
     }
     assert_eq!(Req::from_words([0; REQ_WORDS]), None, "a slot nobody wrote");
     assert_eq!(Req::from_words([5, 1 << 16, 0, 0, 0, 0, 0]), None);
-    let who = Caller { pid: 0x301, caps: 3, badge: 5, tag: 9 };
+    let who = Caller { pid: 0x301, caps: 3, badge: 5, tag: 9, services: 1 << 6 };
     assert_eq!(Caller::from_words(who.to_words()), who);
     let out = Out { len: 4, badge: 1, pid: 2, reply: 3, flags: 4, caps: 5 };
     for a in [
@@ -752,6 +763,54 @@ fn polls_and_stale_cancels() {
     s.timeout(0);
     s.settle();
     assert_eq!(s.a0(0), Some(err::ETIMEDOUT));
+}
+
+/// The router checks the grant's services mask itself (not only the client hart): no bit is EPERM, whatever exists;
+/// a bit for an absent service is ENOENT; a builtin grant's empty mask cannot reach ECHO; a stage's grant can.
+#[test]
+fn connect_checks_the_services_mask() {
+    let mut s = Sim::new();
+    s.services = [0, 1 << id::ECHO, 1 << 7 | 1 << id::FS, 0];
+    s.connect(0, id::ECHO, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::EPERM), "builtin: empty mask");
+    s.connect(3, 31, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(3), Some(err::EPERM), "no bit: EPERM, so nothing leaks about what exists");
+    s.connect(2, 7, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(2), Some(err::ENOENT), "a bit for a service that does not exist");
+    s.connect(2, id::FS, None).unwrap();
+    s.settle();
+    assert_eq!(s.a0(2), Some(err::ENOENT), "fs is not served here yet");
+    s.connect(1, id::ECHO, None).unwrap();
+    s.settle();
+    assert!(s.a0(1).is_some_and(|c| c > 0), "a stage's grant with the bit reaches it");
+    assert_eq!(s.o.live().2, 1, "the refused connects left nothing behind");
+}
+
+/// A place whose process ended and that takes a new one: the late answer of the old call and the old Ended notice
+/// never reach the new process (`in_flight` routes answers; the place is busy until both were handled).
+#[test]
+fn a_reused_place_gets_nothing_of_the_old_one() {
+    let mut s = Sim::new();
+    let (server, client) = s.pair(0, 1);
+    s.call_on(1, client, b"old", 8, (0, 0)).unwrap();
+    s.router_step();
+    s.c.orphan(1);
+    s.o.release_proc(1, &mut s.h);
+    assert!(s.c.busy(1) && s.c.in_flight(1), "not reusable: a call in flight");
+    s.notices();
+    s.settle();
+    assert!(!s.c.busy(1) && !s.c.in_flight(1));
+    // reuse: a new process in place 1, idle; the server's receive gets nothing from the old one
+    s.alive[1] = true;
+    s.h.set_limit(1, PER_APP);
+    let c = Call { ep: Some(s.obj(0, server)), recv_cap: 8, desc: 0x300, poll: true, ..Call::default() };
+    s.syscall(0, CallKind::Recv, c, &[]).unwrap();
+    s.settle();
+    assert_eq!(s.a0(0), Some(err::ETIMEDOUT), "the dead client's call was withdrawn, not delivered later");
+    assert!(!s.c.in_flight(1), "no answer was routed to the new process");
 }
 
 #[test]

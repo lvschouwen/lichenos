@@ -53,6 +53,8 @@ pub struct Caller {
     pub badge: u32,
     /// The client's number for this call of its place: a cancel names it, so it never hits a later call.
     pub tag: u32,
+    /// The services the caller's grant may connect to (bit n = `svc::id` n). The router checks it, authoritative.
+    pub services: u32,
 }
 
 /// A receive's room: its buffer's capacity and whether it reserved a handle slot; `poll`: a timeout of 0, so a call
@@ -100,6 +102,8 @@ impl Moved {
     }
 }
 
+pub const CALLER_WORDS: usize = 5;
+
 /// A request as plain words, for the bounce buffer that carries it to core 0 (so the static stays zero bytes).
 pub const REQ_WORDS: usize = 7;
 impl Req {
@@ -135,11 +139,11 @@ impl Req {
     }
 }
 impl Caller {
-    pub fn to_words(&self) -> [u32; 4] {
-        [self.pid, self.caps, self.badge, self.tag]
+    pub fn to_words(&self) -> [u32; CALLER_WORDS] {
+        [self.pid, self.caps, self.badge, self.tag, self.services]
     }
-    pub fn from_words(w: [u32; 4]) -> Caller {
-        Caller { pid: w[0], caps: w[1], badge: w[2], tag: w[3] }
+    pub fn from_words(w: [u32; CALLER_WORDS]) -> Caller {
+        Caller { pid: w[0], caps: w[1], badge: w[2], tag: w[3], services: w[4] }
     }
 }
 
@@ -270,6 +274,23 @@ pub trait Services {
     /// The connection's last handle is gone (PEER_CLOSED for an in-kernel service).
     fn closed(&mut self, svc: u16, c: &ConnInfo);
     fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent));
+}
+
+/// No in-kernel service (prod until #630's first one): every service id is absent (ENOENT after the mask check).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoServices;
+impl Services for NoServices {
+    fn exists(&self, _: u16) -> bool {
+        false
+    }
+    fn call(&mut self, _: u16, _: &ConnInfo, _: &mut [u8; MSG_MAX], _: usize, _: Moved, _: bool) -> SvcOut {
+        SvcOut::Fail(err::ENOENT)
+    }
+    fn cancel(&mut self, _: u16, _: usize) -> Moved {
+        Moved::NONE
+    }
+    fn closed(&mut self, _: u16, _: &ConnInfo) {}
+    fn poll(&mut self, _: &mut dyn FnMut(u16, SvcEvent)) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,7 +552,12 @@ impl<const P: usize> Router<P> {
 
     // ---- services ----
 
+    /// SVC_CONNECT. The grant's services mask first (EPERM), so a process does not even learn which services exist
+    /// beyond the ones it may use; then the service (ENOENT), then a free connection (ENOSPC).
     fn connect(&mut self, p: usize, who: Caller, service: u16, svc: &mut impl Services, port: &mut impl Port) {
+        if service >= 32 || who.services & 1 << service == 0 {
+            return port.answer(p, Answer::err(err::EPERM));
+        }
         if !svc.exists(service) {
             return port.answer(p, Answer::err(err::ENOENT));
         }

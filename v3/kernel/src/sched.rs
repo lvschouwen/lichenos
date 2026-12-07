@@ -526,7 +526,7 @@ pub fn end_proc(k: &mut Kernel, i: usize, why: End) {
     // A call in flight is forgotten: its late reply is stale and cannot wake the next process in this slot.
     k.calls.cancel(i);
     // its waits, its handles (their generation moves on, so copies fail) and the objects they held; its callers wake
-    crate::objects::release(k, i);
+    crate::objects::ended(k, i);
     if k.procs[i].psram {
         // A PSRAM process always gives its view back: core 0's reaper frees and zeroes its blocks once this hart
         // published the drop (#664). Zeroing 128 KB here, in the trap with the tick masked, is not this hart's job.

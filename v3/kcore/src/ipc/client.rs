@@ -113,8 +113,15 @@ impl<const P: usize> Client<P> {
     }
 
     /// Place `p` has a call in flight (also an orphan's): nothing may be loaded there.
+    /// Place `p` has a call in flight (an ended process's too): the answer that comes for the place is this call's.
+    /// Routes answers; never true for a place that only owes its Ended notice.
+    pub fn in_flight(&self, p: usize) -> bool {
+        self.pend.get(p).is_some_and(|x| x.kind.is_some())
+    }
+
+    /// Place `p` may not take a new process or a new call: a call in flight, or its Ended notice not delivered yet.
     pub fn busy(&self, p: usize) -> bool {
-        self.pend.get(p).is_some_and(|x| x.kind.is_some()) || self.gone.get(p).is_some_and(|&g| g)
+        self.in_flight(p) || self.gone.get(p).is_some_and(|&g| g)
     }
 
     /// The handle place `p` has lent to its call in flight (leak checks: one reference until the answer).
@@ -337,7 +344,7 @@ impl<const P: usize> Client<P> {
     }
 
     /// The identity the router attests for place `p`'s current call through handle `ep` (its badge).
-    pub fn caller(&self, p: usize, pid: u32, caps: u32, ep: Option<Obj>) -> Caller {
-        Caller { pid, caps, badge: ep.map_or(0, |e| e.badge), tag: self.tag(p) }
+    pub fn caller(&self, p: usize, pid: u32, caps: u32, services: u32, ep: Option<Obj>) -> Caller {
+        Caller { pid, caps, badge: ep.map_or(0, |e| e.badge), tag: self.tag(p), services }
     }
 }

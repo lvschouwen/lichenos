@@ -168,7 +168,7 @@ pub fn drain(k: &mut Kernel) {
             continue;
         }
         // an IPC answer (#625): live or an ended process's, it is applied (or let go) from the bounce buffer
-        if k.ipc.busy(i) {
+        if k.ipc.in_flight(i) {
             if let Some(_live) = k.calls.finish(i, r.seq) {
                 // SAFETY: the reply handed place i's buffer back to core 1.
                 let a = lichen_kcore::ipc::Answer::from_words(unsafe { bounce(i) }.ans);

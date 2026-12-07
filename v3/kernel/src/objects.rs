@@ -50,10 +50,16 @@ pub fn expire(k: &mut Kernel) {
     }
 }
 
-/// Process `i` ended or its place is reused: nothing of it stays in the objects or the handle table.
-pub fn release(k: &mut Kernel, i: usize) {
-    // a call to the router in flight is withdrawn and its answer, when it comes, let go (`ipc::client::orphan`)
+/// Process `i` ended: a call to the router in flight is withdrawn and its answer, when it comes, let go; the router
+/// hears of the end (`ipc::client::orphan`); its waits and handles go.
+pub fn ended(k: &mut Kernel, i: usize) {
     k.ipc.orphan(i);
+    release(k, i);
+}
+
+/// Place `i` takes a new process (the loader; the place is not busy, `loader`): nothing of the last one stays in the
+/// objects or the handle table. No Ended notice: the last process's end sent one already.
+pub fn release(k: &mut Kernel, i: usize) {
     k.objects.release_proc(i, &mut k.handles);
 }
 

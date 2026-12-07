@@ -19,8 +19,9 @@ use lichen_abi::{err, sys};
 use lichen_kcore::forward::{user_buf, user_range, Dir};
 use lichen_kcore::handles::Obj;
 use lichen_kcore::ipc::client::{Call, CallKind};
+#[cfg(any(not(feature = "esp32p4"), feature = "check"))]
 use lichen_kcore::ipc::echo::Echo;
-use lichen_kcore::ipc::{Answer, Caller, Port, Req, Router, ANS_WORDS, MSG_MAX, REQ_WORDS};
+use lichen_kcore::ipc::{Answer, Caller, Port, Req, Router, ANS_WORDS, CALLER_WORDS, MSG_MAX, REQ_WORDS};
 use lichen_kcore::objects::Notice;
 
 const _: () = assert!(MSG_MAX == lichen_abi::WRITE_MAX, "one bounce buffer serves WRITE and IPC");
@@ -35,7 +36,7 @@ pub struct Bounce {
     pub buf: [u8; MSG_MAX],
     /// The request (`Req::to_words`) and who made it (`Caller::to_words`), written before it leaves.
     pub req: [u32; REQ_WORDS],
-    pub who: [u32; 4],
+    pub who: [u32; CALLER_WORDS],
     /// The answer (`Answer::to_words`), written by the router's side before the reply.
     pub ans: [u32; ANS_WORDS],
     /// core 0: the sequence number of the place's request, for a deferred answer.
@@ -48,7 +49,7 @@ static BOUNCE: [Global<Bounce>; MAX_PROCS] = [const {
         len: 0,
         buf: [0; MSG_MAX],
         req: [0; REQ_WORDS],
-        who: [0; 4],
+        who: [0; CALLER_WORDS],
         ans: [0; ANS_WORDS],
         seq: 0,
     })
@@ -68,7 +69,22 @@ pub unsafe fn bounce(i: usize) -> &'static mut Bounce {
 /// runs (the isolation harness, qemu-virt).
 struct Hub {
     router: Router<MAX_PROCS>,
-    echo: Echo,
+    echo: Svc,
+}
+
+/// The in-kernel services: the echo test service in check builds and on qemu-virt; prod has none until #630, so it
+/// carries no test service (its router answers SVC_CONNECT(ECHO) as for any absent service).
+#[cfg(any(not(feature = "esp32p4"), feature = "check"))]
+type Svc = Echo;
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+type Svc = lichen_kcore::ipc::NoServices;
+#[cfg(any(not(feature = "esp32p4"), feature = "check"))]
+const fn new_svc() -> Svc {
+    Echo::new()
+}
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+const fn new_svc() -> Svc {
+    lichen_kcore::ipc::NoServices
 }
 /// Uninitialised in .bss (the router's const form is not all zero bytes, it would take 1.2 KB of the loaded image):
 /// written at its first use.
@@ -85,7 +101,7 @@ unsafe fn hub() -> &'static mut Hub {
         // 1.2 KB router is never built on a stack (core 1's trap path can reach this, by the call graph at least).
         unsafe {
             Router::init_at(core::ptr::addr_of_mut!((*p).router));
-            core::ptr::addr_of_mut!((*p).echo).write(Echo::new());
+            core::ptr::addr_of_mut!((*p).echo).write(new_svc());
         }
         HUB_READY.store(true, core::sync::atomic::Ordering::Relaxed);
     }
@@ -132,7 +148,7 @@ fn start(k: &mut Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<
     }
     let req = k.ipc.begin(cur, kind, &call, &mut k.handles, &mut k.objects)?;
     let p = &k.procs[cur];
-    let who = k.ipc.caller(cur, p.pid, p.grant.caps, call.ep);
+    let who = k.ipc.caller(cur, p.pid, p.grant.caps, p.grant.services, call.ep);
     // SAFETY: `cur` has no call in flight (checked above, `begin` refuses a second), so this hart owns its buffer.
     let b = unsafe { bounce(cur) };
     if call.send_len != 0 {
@@ -479,7 +495,7 @@ pub mod serve {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
         hub.router.reset(&mut hub.echo, &mut Mail { l });
-        hub.echo = Echo::new();
+        hub.echo = new_svc();
         // SAFETY: as `poll`.
         unsafe { *RETRY.get() = [None; MAX_PROCS] };
     }
