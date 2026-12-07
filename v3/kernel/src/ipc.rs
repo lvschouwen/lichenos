@@ -88,7 +88,8 @@ unsafe fn hub() -> &'static mut Hub {
 }
 
 /// prod: only core 1 runs processes, so the mailbox way is the only one and the direct way is not built in.
-const MAILBOX_ONLY: bool = cfg!(all(feature = "esp32p4", not(feature = "check")));
+#[cfg(feature = "esp32p4")]
+const MAILBOX_ONLY: bool = cfg!(not(feature = "check"));
 
 // ---- the client side (the hart that runs the processes) ----
 
@@ -271,7 +272,7 @@ fn notice(hub: &mut Hub, n: Notice, port: &mut impl Port) {
 
 /// A stage's bootstrap (#625): an endpoint of process `server` (its handle holds every endpoint right) and a SEND
 /// handle to it in process `client`, the way a spawner hands a child its first handle. Both handle values, or None.
-#[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
+#[cfg(any(not(feature = "esp32p4"), all(feature = "check", not(feature = "check-a"))))]
 pub fn pair(k: &mut Kernel, server: usize, client: usize) -> Option<(usize, usize)> {
     use lichen_abi::rights::{Kind, SEND};
     let e = k.objects.ep_create(server, &mut k.handles);

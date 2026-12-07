@@ -10,6 +10,14 @@ use crate::{csr, kprintln, platform, trap};
 
 static HEARTBEAT: &[u8] = include_bytes!(env!("LICHEN_APP_HEARTBEAT"));
 static ATTACKER: &[u8] = include_bytes!(env!("LICHEN_APP_ATTACKER"));
+/// #625: the two-party case's peer, the attacker linked for qemu-virt's third slot.
+#[cfg(feature = "qemu-virt")]
+static ATTACKER2: &[u8] = include_bytes!(env!("LICHEN_APP_ATTACKER2"));
+#[cfg(feature = "qemu-virt")]
+const C: usize = 2;
+/// The peer must have ended this many ticks after A did, or it is ended and the case fails.
+#[cfg(feature = "qemu-virt")]
+const PEER_TICKS: u64 = 100;
 
 const B: usize = 0;
 const A: usize = 1;
@@ -56,6 +64,9 @@ enum Target {
     OwnData,
     /// A's own entry (text, never writable).
     OwnText,
+    /// #625 (qemu-virt): a peer process in slot 2 and an endpoint between them; a1 is each one's handle.
+    #[cfg_attr(feature = "esp32p4", allow(dead_code))]
+    Peer,
 }
 struct Case {
     id: usize,
@@ -94,8 +105,12 @@ static CASES: &[Case] = &[
     c(22, "write mcountinhibit (stop mcycle)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     // #625: rights refused, a timer waking a blocked wait, SLEEP; on the badge the done-when's refusal row.
     c(30, "handle rights, notify, timer, sleep", Target::None, Expect::Exit0),
+    // #625 / #752, qemu-virt only (the P4's two L2MEM slots are A's and B's): two apps through the router, a receive
+    // too small for the queued message, then the fitting one, FIFO, a CALL and its single-use token.
+    #[cfg(feature = "qemu-virt")]
+    c(31, "IPC two parties, too-small receive (#752)", Target::Peer, Expect::Exit0),
     // ESP32-P4 only (#613): core-local extension state that _start leaves OFF, and the ICache after a reload. Not on
-    // qemu-virt, whose gate pins its 25 cases.
+    // qemu-virt, whose gate pins its 26 cases.
     #[cfg(feature = "esp32p4")]
     c(16, "FPU instruction (FS off)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     #[cfg(feature = "esp32p4")]
@@ -120,10 +135,14 @@ pub struct Harness {
     target: usize,
     pass: u32,
     fail: u32,
+    /// #625: a peer runs in slot 2 for the current case, and whether it failed.
+    #[cfg_attr(feature = "esp32p4", allow(dead_code))]
+    peer: bool,
+    peer_failed: bool,
 }
 impl Harness {
     pub const fn new() -> Self {
-        Self { next: 0, running: None, judging: None, target: 0, pass: 0, fail: 0 }
+        Self { next: 0, running: None, judging: None, target: 0, pass: 0, fail: 0, peer: false, peer_failed: false }
     }
 }
 
@@ -267,6 +286,7 @@ fn start_next(k: &mut Kernel) {
             Target::StolenHandle => k.handles.first_of(B).unwrap_or(0),
             Target::OwnData => heap,
             Target::OwnText => entry,
+            Target::Peer => 0,
         };
         k.harness.target = a1;
         let args = [case.id, a1, bdata + 64, core::ptr::addr_of!(crate::KCANARY) as usize];
@@ -275,12 +295,50 @@ fn start_next(k: &mut Kernel) {
         match loader::load(k, A, "A", image, slot, args, Some(BUDGET)) {
             Ok(()) => {
                 k.harness.running = Some(k.harness.next - 1);
+                #[cfg(feature = "qemu-virt")]
+                if matches!(case.target, Target::Peer) && !load_peer(k) {
+                    crate::sched::end_proc(k, A, End::Killed);
+                }
                 return;
             }
             Err(e) => record(k, case, false, format_args!("attacker image refused: {e:?}")),
         }
     }
     k.harness.running = None;
+}
+
+/// #625: the peer in slot 2 (the attacker as the client, mode 32) and an endpoint between A and it.
+#[cfg(feature = "qemu-virt")]
+fn load_peer(k: &mut Kernel) -> bool {
+    if loader::load(k, C, "C", ATTACKER2, platform::slot(C), [32, 0, 0, 0], Some(BUDGET)).is_err() {
+        return false;
+    }
+    let Some((srv, cli)) = crate::ipc::pair(k, A, C) else { return false };
+    k.procs[A].ctx.regs[11] = srv;
+    k.procs[C].ctx.regs[11] = cli;
+    k.harness.peer = true;
+    true
+}
+
+/// #625: a two-party case's peer must have ended Exit(0) by now; one still alive PEER_TICKS after A ended is ended
+/// (and fails the case). None while it still has time.
+#[cfg(feature = "qemu-virt")]
+fn peer_done(k: &mut Kernel) -> Option<bool> {
+    if !k.harness.peer {
+        return Some(true);
+    }
+    if k.procs[C].state.alive() {
+        if k.ticks < k.procs[A].ended_tick + PEER_TICKS {
+            return None;
+        }
+        crate::sched::end_proc(k, C, End::Killed);
+    }
+    let ok = k.procs[C].end == Some(End::Exit(0));
+    if !k.ipc.busy(C) {
+        k.procs[C].state = State::Free;
+        k.harness.peer = false;
+    }
+    Some(ok)
 }
 
 /// Called after every trap: judge a finished attacker and start the next case.
@@ -295,6 +353,12 @@ pub fn poll(k: &mut Kernel) {
     }
     if let Some(ci) = k.harness.running {
         if k.procs[A].state == State::Ended {
+            #[cfg(feature = "qemu-virt")]
+            match peer_done(k) {
+                None => return,
+                Some(true) => {}
+                Some(false) => k.harness.peer_failed = true,
+            }
             k.harness.judging = Some((ci, k.procs[A].end.unwrap(), k.procs[B].syscalls));
             k.harness.running = None;
             k.procs[A].state = State::Free;
@@ -326,7 +390,13 @@ pub fn poll(k: &mut Kernel) {
         _ => false,
     };
     let canary_ok = kcanary() == crate::KCANARY_VALUE;
-    record(k, case, as_expected && canary_ok, format_args!("{end:x?}, B ran on, kernel canary {canary_ok}"));
+    let peer_ok = !core::mem::take(&mut k.harness.peer_failed);
+    record(
+        k,
+        case,
+        as_expected && canary_ok && peer_ok,
+        format_args!("{end:x?}, B ran on, kernel canary {canary_ok}, peer {peer_ok}"),
+    );
     start_next(k);
     if k.harness.running.is_none() {
         finish(k);

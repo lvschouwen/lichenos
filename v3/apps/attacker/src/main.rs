@@ -77,6 +77,9 @@ pub extern "C" fn app_main(test: usize, a1: usize, a2: usize, a3: usize) -> isiz
             },
             // #625: notifications, timers and handle rights through real traps; 0 when every step answered right.
             30 => return objects(),
+            // #625 / #752 (qemu-virt only): the two-party case, this app in slot 1 serving, its peer in slot 2 calling
+            31 => return serve_752(a1),
+            32 => return call_752(a1),
             _ => return -1,
         }
     }
@@ -282,6 +285,86 @@ fn memory() -> isize {
     }
     if abi::sbrk(-0x1000_0000) != err::EINVAL {
         return 3;
+    }
+    0
+}
+
+/// One IPC crossing of the two-party case: the descriptor in, its out-words back, the syscall's result.
+fn ipc(nr: usize, a0: usize, d: &mut abi::kobj::IpcDesc, timeout: usize) -> isize {
+    let mut raw = [0u8; abi::kobj::IpcDesc::SIZE];
+    if d.encode(&mut raw).is_err() {
+        return err::EINVAL;
+    }
+    let p = raw.as_mut_ptr() as usize;
+    let r = if nr == abi::sys::IPC_REPLY { abi::syscall(nr, p, 0, 0) } else { abi::syscall(nr, a0, p, timeout) };
+    d.decode_out(&raw);
+    r
+}
+
+fn recv_into(ep: usize, buf: &mut [u8]) -> (isize, abi::kobj::IpcDesc) {
+    let mut d =
+        abi::kobj::IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..Default::default() };
+    (ipc(abi::sys::IPC_RECV, ep, &mut d, abi::calls::TIMEOUT_FOREVER as usize), d)
+}
+
+/// Case 31, the server (#752 option A): a receive too small for the queued 40-byte message answers E2BIG with the
+/// length and leaves it at the head; the next receive gets that same message, then the 5-byte one behind it (FIFO);
+/// then a CALL is answered.
+fn serve_752(ep: usize) -> isize {
+    let mut small = [0u8; 4];
+    let (r, d) = recv_into(ep, &mut small);
+    if r != err::E2BIG || d.out_len != 40 {
+        return 1;
+    }
+    let mut buf = [0u8; 64];
+    let (r, d) = recv_into(ep, &mut buf);
+    if r != 0 || d.out_len != 40 || buf[..40].iter().any(|&b| b != 0x40) || d.out_reply != 0 {
+        return 2;
+    }
+    let (r, d) = recv_into(ep, &mut buf);
+    if r != 0 || d.out_len != 5 || &buf[..5] != b"small" {
+        return 3;
+    }
+    let (r, d) = recv_into(ep, &mut buf);
+    if r != 0 || &buf[..d.out_len as usize] != b"ping" || d.out_reply == 0 {
+        return 4;
+    }
+    let pong = *b"pong";
+    let mut rep =
+        abi::kobj::IpcDesc { send_ptr: pong.as_ptr() as u32, send_len: 4, reply: d.out_reply, ..Default::default() };
+    if ipc(abi::sys::IPC_REPLY, 0, &mut rep, 0) != 0 {
+        return 5;
+    }
+    // the token is single use
+    if ipc(abi::sys::IPC_REPLY, 0, &mut rep, 0) != err::EBADF {
+        return 6;
+    }
+    0
+}
+
+/// Case 31, the client: 40 bytes, then 5, then a CALL that must come back as "pong".
+fn call_752(ep: usize) -> isize {
+    let big = [0x40u8; 40];
+    let small = *b"small";
+    for (m, code) in [(&big[..], 21), (&small[..], 22)] {
+        let mut d = abi::kobj::IpcDesc { send_ptr: m.as_ptr() as u32, send_len: m.len() as u32, ..Default::default() };
+        if ipc(abi::sys::IPC_SEND, ep, &mut d, 0) != 0 {
+            return code;
+        }
+    }
+    let ping = *b"ping";
+    let mut back = [0u8; 8];
+    let mut d = abi::kobj::IpcDesc {
+        send_ptr: ping.as_ptr() as u32,
+        send_len: 4,
+        recv_ptr: back.as_mut_ptr() as u32,
+        recv_cap: back.len() as u32,
+        ..Default::default()
+    };
+    if ipc(abi::sys::IPC_CALL, ep, &mut d, abi::calls::TIMEOUT_FOREVER as usize) != 0
+        || &back[..d.out_len as usize] != b"pong"
+    {
+        return 23;
     }
     0
 }
