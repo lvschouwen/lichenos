@@ -45,6 +45,37 @@ pub fn prepare_pair_ping(ping_every: usize, mode: usize, cycle_budget: Option<u6
     Ok(())
 }
 
+/// Core 0 (#625): the rogue alone in slot 0 calling the echo service, with the service in its grant or (`granted`
+/// false) without it, to be refused.
+#[cfg(not(feature = "check-a"))]
+pub fn prepare_ipc_echo(granted: bool) -> Result<(), LoadError> {
+    prepare_solo(lichen_abi::rogue::IPC_ECHO)?;
+    if granted {
+        // SAFETY: as in `fresh`: core 1 waits for OP_PROCS, this is the only reference to its table.
+        let k = unsafe { sched::of(1) };
+        let g = &mut k.procs[WORKER_SLOT].grant;
+        *g = g.with_services(1 << lichen_abi::svc::id::ECHO);
+    }
+    Ok(())
+}
+
+/// Core 0 (#625): the app-to-app ping-pong. The rogue serves in slot 0 (IPC_SERVE) and calls from slot 1
+/// (IPC_CLIENT), each with its end of one endpoint as a1.
+#[cfg(not(feature = "check-a"))]
+pub fn prepare_ipc_pair() -> Result<(), LoadError> {
+    use lichen_abi::rogue::{IPC_CLIENT, IPC_SERVE};
+    let k = fresh();
+    let s = platform::slot(WORKER_SLOT);
+    loader::load(k, WORKER_SLOT, "server", ROGUE_SLOT0, s, [IPC_SERVE, 0, 0, 0], None)?;
+    let s = platform::slot(ROGUE_SLOT);
+    loader::load(k, ROGUE_SLOT, "client", ROGUE, s, [IPC_CLIENT, 0, 0, 0], None)?;
+    let (srv, cli) = crate::ipc::pair(k, WORKER_SLOT, ROGUE_SLOT).ok_or(LoadError::TooBig)?;
+    k.procs[WORKER_SLOT].ctx.regs[11] = srv;
+    k.procs[ROGUE_SLOT].ctx.regs[11] = cli;
+    procs::install_idle(k);
+    Ok(())
+}
+
 /// Core 0: the rogue in EXIT mode alone in the worker's slot, over the code core 1 ran from there before.
 pub fn prepare_replace() -> Result<(), LoadError> {
     prepare_solo(EXIT)

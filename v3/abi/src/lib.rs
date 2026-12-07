@@ -126,6 +126,15 @@ pub mod rogue {
     /// `PINGS` one-byte WRITEs, a newline, then exit 0.
     pub const PING: usize = 4;
     pub const PINGS: u32 = 100;
+    /// #625: connect to the echo service and make `IPC_ROUNDS` checked calls (the service ping-pong); exit
+    /// `IPC_REFUSED` if the connect is refused (an app without the service in its grant).
+    pub const IPC_ECHO: usize = 5;
+    /// #625: answer `IPC_ROUNDS` calls on the endpoint handle in a1 with the bytes they carried, then exit 0.
+    pub const IPC_SERVE: usize = 6;
+    /// #625: make `IPC_ROUNDS` checked calls on the endpoint handle in a1 (the app-to-app ping-pong).
+    pub const IPC_CLIENT: usize = 7;
+    pub const IPC_ROUNDS: u32 = 100;
+    pub const IPC_REFUSED: isize = 8;
 }
 
 /// Longest WRITE the kernel accepts in one call.

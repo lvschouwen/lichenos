@@ -57,6 +57,8 @@ struct State {
     heap_limit: usize,
     moved: Vec<(u32, u32)>,
     fail_ipc: Option<Error>,
+    /// The reply length of the last E2BIG.
+    needed: usize,
     calls: Vec<usize>,
 }
 
@@ -392,7 +394,21 @@ impl Os for &MockOs {
         }
         err::ENOSYS
     }
-    fn ipc(self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received> {
+    fn ipc_raw(self, nr: usize, ep: u32, io: Io<'_>) -> (isize, Received) {
+        let cap = io.recv.len();
+        match self.ipc_mock(nr, ep, io) {
+            Ok(r) => (0, r),
+            // the kernel's E2BIG names the length needed in out_len (#752)
+            Err(e) if e == Error::TOO_BIG => {
+                (e.0, Received { len: self.st.borrow().needed.max(cap + 1), ..Received::default() })
+            }
+            Err(e) => (e.0, Received::default()),
+        }
+    }
+}
+
+impl MockOs {
+    fn ipc_mock(&self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received> {
         let Io { send, recv, moved, .. } = io;
         if let Some(e) = self.st.borrow_mut().fail_ipc.take() {
             return Err(e);
@@ -419,6 +435,7 @@ impl Os for &MockOs {
         let mut r = Received::default();
         if let Some(ans) = answer {
             if ans.bytes.len() > recv.len() {
+                self.st.borrow_mut().needed = ans.bytes.len();
                 return Err(Error::TOO_BIG);
             }
             recv[..ans.bytes.len()].copy_from_slice(&ans.bytes);

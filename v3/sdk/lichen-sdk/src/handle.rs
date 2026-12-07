@@ -221,6 +221,15 @@ impl<O: Os> Endpoint<O> {
     pub fn recv(&self, buf: &mut [u8], timeout_us: u32) -> Result<Received> {
         self.ipc(sys::IPC_RECV, &[], buf, None, timeout_us)
     }
+    /// `recv`, telling a buffer that is too small apart (#752): `Ok(Err(n))` when the oldest message needs `n` bytes.
+    /// That message stays queued, at the head, with any handle it carries: receive again with `n` bytes.
+    pub fn recv_or_size(&self, buf: &mut [u8], timeout_us: u32) -> Result<core::result::Result<Received, usize>> {
+        let io = Io { send: &[], recv: buf, moved: None, token: 0, timeout: timeout_us };
+        match self.0.os.ipc_raw(sys::IPC_RECV, self.0.h, io) {
+            (crate::abi::err::E2BIG, r) => Ok(Err(r.len)),
+            (r, out) => ret(r).map(|_| Ok(out)),
+        }
+    }
     /// Answers a call received with token `token` (`Received::reply`); the token is single use.
     pub fn reply(&self, token: u32, msg: &[u8]) -> Result<()> {
         self.0.os.ipc(sys::IPC_REPLY, self.0.h, Io { send: msg, token, ..Io::default() }).map(drop)
@@ -293,6 +302,21 @@ mod tests {
         assert!(!os.is_open(raw), "the kernel moved it away");
         assert!(!os.closed().contains(&raw), "and the app did not close it");
         assert_eq!(os.moved(), [(raw, rights::SIGNAL)]);
+    }
+
+    /// #752: an E2BIG names the length needed in the out-words, and `ipc_raw` reads them back on the error too.
+    #[test]
+    fn too_small_names_the_length() {
+        let os = MockOs::new();
+        let ep = os.endpoint_to(7);
+        os.serve(7, |_, _| std::vec![1u8; 10].into());
+        let mut small = [0u8; 4];
+        assert_eq!(ep.call(b"q", &mut small, 0).unwrap_err(), Error::TOO_BIG);
+        let io = Io { send: b"q", recv: &mut small, ..Io::default() };
+        let (r, out) = (&os).ipc_raw(sys::IPC_CALL, ep.handle().raw(), io);
+        assert_eq!((r, out.len), (crate::abi::err::E2BIG, 10));
+        let mut big = [0u8; 10];
+        assert_eq!(ep.call(b"q", &mut big, 0).map(|r| r.len), Ok(10));
     }
 
     #[test]

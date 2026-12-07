@@ -112,7 +112,9 @@ fn wait_fast(k: &mut Kernel, cur: usize) -> bool {
             note(&mut k.procs[cur], c);
             // SAFETY: core 1's trap path, the only reference.
             #[cfg(feature = "perf")]
-            unsafe { perf() }.fast.push(c);
+            if sampled(cur) {
+                unsafe { perf() }.fast.push(c);
+            }
             return false;
         }
         if others_ready(k, cur) {
@@ -123,6 +125,20 @@ fn wait_fast(k: &mut Kernel, cur: usize) -> bool {
     let p = &mut k.procs[cur];
     bill_service(&mut p.meter, &mut k.kernel_time, csr::mcycle() as u32);
     true
+}
+
+/// Only this place's round trips are sampled (#625 `ipc.app`: the client's, not the server's); usize::MAX: all. Set
+/// by core 0 before OP_PROCS, read by core 1 during the stage.
+#[cfg(feature = "perf")]
+static SAMPLE_ONLY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(feature = "perf")]
+pub fn sample_only(p: Option<usize>) {
+    SAMPLE_ONLY.store(p.unwrap_or(usize::MAX), core::sync::atomic::Ordering::Release);
+}
+#[cfg(feature = "perf")]
+fn sampled(i: usize) -> bool {
+    let s = SAMPLE_ONLY.load(core::sync::atomic::Ordering::Acquire);
+    s == usize::MAX || s == i
 }
 
 /// One finished call of `p`: its round trip in cycles.
@@ -233,6 +249,8 @@ pub fn resumed(k: &mut Kernel, i: usize, now: u32) {
         note(p, c);
         // SAFETY: core 1's trap path (resume runs inside on_trap), the only reference.
         #[cfg(feature = "perf")]
-        unsafe { perf() }.slow.push(c);
+        if sampled(i) {
+            unsafe { perf() }.slow.push(c);
+        }
     }
 }
