@@ -844,6 +844,41 @@ mod tests {
         }
     }
 
+    /// Bench b98c57e4: the bench scene must stay a handful of maximal copies, not many narrow ones: two overlapping
+    /// surfaces redrawn whole are 6 blits (A's two bands, B's visible part in three bands, A's left part beside B) and
+    /// no fill.
+    #[test]
+    fn the_bench_scene_is_six_maximal_blits() {
+        struct Calls(Vec<(bool, Rect)>);
+        impl Canvas for Calls {
+            fn fill(&mut self, r: Rect, _: u16) {
+                self.0.push((true, r));
+            }
+            fn blit(&mut self, r: Rect, _: &[u16], _: usize, _: u32, _: u32) {
+                self.0.push((false, r));
+            }
+        }
+        let mut c = Compositor::new();
+        let (ra, rb) = (Rect::new(40, 80, 400, 400), Rect::new(300, 320, 380, 300));
+        let a = c.create(101, ra.w, ra.h).unwrap();
+        let b = c.create(102, rb.w, rb.h).unwrap();
+        c.place(a, 101, ra.x, ra.y).unwrap();
+        c.place(b, 102, rb.x, rb.y).unwrap();
+        c.present(a, 101).unwrap();
+        c.present(b, 102).unwrap();
+        let (pa, pb) = (picture(ra.w, ra.h, 1), picture(rb.w, rb.h, 2));
+        c.compose(0, &mut Calls(Vec::new()), |id| Some(if id == a { &pa[..] } else { &pb[..] }));
+        for s in [(a, 101, ra), (b, 102, rb)] {
+            c.damage(s.0, s.1, Rect::new(0, 0, s.2.w, s.2.h)).unwrap();
+            c.present(s.0, s.1).unwrap();
+        }
+        let mut calls = Calls(Vec::new());
+        c.compose(0, &mut calls, |id| Some(if id == a { &pa[..] } else { &pb[..] }));
+        assert!(calls.0.iter().all(|(fill, _)| !fill), "{:?}", calls.0);
+        assert!(calls.0.len() <= 6, "{} copies: {:?}", calls.0.len(), calls.0);
+        assert!(calls.0.iter().all(|(_, r)| r.w >= 140 && r.h >= 140), "a narrow copy: {:?}", calls.0);
+    }
+
     #[test]
     fn a_single_buffered_compositor_books_buffer_0_only() {
         let mut c = Compositor::single();

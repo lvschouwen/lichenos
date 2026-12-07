@@ -315,6 +315,22 @@ impl ScanoutBuf {
         }
         Some(crate::psram::map::uncached_read32(a as usize - crate::psram::map::CACHED_BASE))
     }
+    /// The frame's pixels from `off` (a pixel index), `out.len()` of them, read through the cached alias (#632's
+    /// correctness rows). After a write-back the cache and PSRAM agree on every clean line, and a CPU write into the
+    /// buffer shows here as it would after its write-back: cheap where `uncached_word` costs a PSRAM round trip per
+    /// word (bench b98c57e4: 2 880 uncached reads were ~8 ms). Reads past the frame stop short; the count read.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped.
+    pub unsafe fn read_pixels(&self, off: u32, out: &mut [u16]) -> usize {
+        let frame = FRAME_BYTES / 2;
+        let n = (frame.saturating_sub(off) as usize).min(out.len());
+        let p = (self.addr as usize + off as usize * 2) as *const u16;
+        for (i, o) in out[..n].iter_mut().enumerate() {
+            *o = core::ptr::read_volatile(p.add(i));
+        }
+        n
+    }
     /// Write this buffer's scan-out ring item (#632 probe) at `LLI_OFF`: a frame from the buffer at `src`, then the item
     /// of the buffer at `next` (both `addr()` of a `ScanoutBuf`). Through the cached alias: the caller writes
     /// `[LLI_OFF, LLI_OFF + LLI_BYTES)` back before the engine may fetch it.

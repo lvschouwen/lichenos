@@ -100,9 +100,11 @@ impl<'a> Frame<'a> {
                 if d0 >= d1 {
                     continue;
                 }
-                let col = (sx + lx - x) as usize;
-                for (i, d) in self.pix[d0..d1].iter_mut().enumerate() {
-                    *d = src[(sy + band - y + i as u32) as usize * sstride + col];
+                // The source column, one pixel per source row: a stepped iterator, no per-pixel index maths or bounds
+                // check (the row count was clipped to the source above).
+                let s0 = (sy + band - y) as usize * sstride + (sx + lx - x) as usize;
+                for (d, v) in self.pix[d0..d1].iter_mut().zip(src[s0..].iter().step_by(sstride)) {
+                    *d = *v;
                 }
             }
             band = end;

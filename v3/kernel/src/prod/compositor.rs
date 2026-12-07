@@ -31,7 +31,7 @@ use crate::platform::hw;
 use crate::{kcheck, kprintln};
 use hw::dma::ScanoutBuf;
 use hw::dsi::video;
-use lichen_gfx::{Compositor, Error, Flip, Rect, SURFACES};
+use lichen_gfx::{Canvas, Compositor, Error, Flip, Rect, SURFACES};
 use lichen_kcore::check::Verdict::{Fail, Pass};
 use lichen_kcore::palloc::{Handle, Kind, Life, Purpose, CACHED_BASE};
 
@@ -74,7 +74,7 @@ struct State {
     /// flip: (checks, mismatches). A mismatch is a write into the buffer on the glass.
     front: Option<(usize, u32)>,
     front_checks: (u32, u32),
-    /// Each composed buffer's sampled rows against the scene computed from the surfaces (`expected_crc`):
+    /// Each composed buffer's sampled rows against the scene computed from the surfaces (`matches_scene`):
     /// (checks, mismatches). A mismatch is stale or wrong content about to be shown.
     correct: (u32, u32),
     mem: [Option<(u32, SurfaceMem)>; SURFACES],
@@ -287,30 +287,50 @@ fn scanning(fb: [&ScanoutBuf; 2], b: usize) -> bool {
 /// Physical rows sampled by `front_crc`: through both test surfaces and the background.
 const CRC_ROWS: [u32; 8] = [40, 130, 220, 310, 400, 490, 580, 670];
 
-/// CRC-32 of `CRC_ROWS` of `fb` as the engine sees it (uncached reads).
+/// CRC-32 of `CRC_ROWS` of `fb`, read through the cache after its write-back (`ScanoutBuf::read_pixels`): a write
+/// into the buffer shows in it. Uncached reads cost ~8 ms a check (bench b98c57e4), more than the frame budget.
 fn front_crc(fb: &ScanoutBuf) -> u32 {
     let mut c = lichen_gfx::Crc32::new();
+    let mut row_px = [0u16; lichen_gfx::WIDTH as usize];
     for row in CRC_ROWS {
-        let base = row * lichen_gfx::WIDTH * 2;
-        for w in 0..lichen_gfx::WIDTH / 2 {
-            // SAFETY: PSRAM is up (the display is); `uncached_word` bounds the read to the region.
-            c.word_le(unsafe { fb.uncached_word(base + w * 4) }.unwrap_or(0));
-        }
+        // SAFETY: PSRAM is up (the display is); the read stays inside the frame.
+        let n = unsafe { fb.read_pixels(row * lichen_gfx::WIDTH, &mut row_px) };
+        row_px[..n].iter().for_each(|p| c.bytes(&p.to_le_bytes()));
     }
     c.finish()
 }
 
-/// `front_crc` of what a full compose shows now, computed from the surfaces (lichen-gfx `pixel_at`), no framebuffer:
-/// physical row r, column c is logical (WIDTH - 1 - r, c).
-fn expected_crc(comp: &Compositor, mem: &[Option<(u32, SurfaceMem)>; SURFACES]) -> u32 {
-    let mut c = lichen_gfx::Crc32::new();
-    for row in CRC_ROWS {
+/// Do `CRC_ROWS` of `fb` hold the scene a full compose shows now (lichen-gfx `pixel_at`, computed from the surfaces,
+/// no third framebuffer)? Physical row r, column c is logical (WIDTH - 1 - r, c).
+fn matches_scene(fb: &ScanoutBuf, comp: &Compositor, mem: &[Option<(u32, SurfaceMem)>; SURFACES]) -> bool {
+    let mut row_px = [0u16; lichen_gfx::WIDTH as usize];
+    CRC_ROWS.iter().all(|&row| {
+        // SAFETY: as `front_crc`.
+        let n = unsafe { fb.read_pixels(row * lichen_gfx::WIDTH, &mut row_px) };
         let x = (lichen_gfx::WIDTH - 1 - row) as i32;
-        for y in 0..lichen_gfx::HEIGHT as i32 {
-            c.bytes(&comp.pixel_at(x, y, |id| pixels_of(mem, id)).to_le_bytes());
-        }
+        n == row_px.len()
+            && row_px.iter().enumerate().all(|(y, &p)| p == comp.pixel_at(x, y as i32, |id| pixels_of(mem, id)))
+    })
+}
+
+/// A `Canvas` that times its fills and blits (the PERF split of a compose).
+struct Timed<'c, C: Canvas> {
+    inner: &'c mut C,
+    fill_us: u64,
+    blit_us: u64,
+    calls: u32,
+}
+impl<C: Canvas> Canvas for Timed<'_, C> {
+    fn fill(&mut self, r: Rect, raw: u16) {
+        let t = crate::timebase::now_us();
+        self.inner.fill(r, raw);
+        (self.fill_us, self.calls) = (self.fill_us + crate::timebase::now_us() - t, self.calls + 1);
     }
-    c.finish()
+    fn blit(&mut self, r: Rect, src: &[u16], stride: usize, sx: u32, sy: u32) {
+        let t = crate::timebase::now_us();
+        self.inner.blit(r, src, stride, sx, sy);
+        (self.blit_us, self.calls) = (self.blit_us + crate::timebase::now_us() - t, self.calls + 1);
+    }
 }
 
 /// Point the ring at buffer `b` and write it back; false when the write-back failed.
@@ -346,21 +366,26 @@ fn compose(s: &mut State, back: usize) -> Option<bool> {
         let torn = scanning([fb0, fb1], back);
         let fb = if back == 0 { &mut *fb0 } else { &mut *fb1 };
         let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
-        let px = comp.compose(back, &mut f, |id| pixels_of(mem, id));
+        let mut tc = Timed { inner: &mut f, fill_us: 0, blit_us: 0, calls: 0 };
+        let px = comp.compose(back, &mut tc, |id| pixels_of(mem, id));
+        let (fill_us, blit_us, calls) = (tc.fill_us, tc.blit_us, tc.calls);
+        let t1 = crate::timebase::now_us();
         if !f.commit() {
             return false;
         }
+        let t2 = crate::timebase::now_us();
         *tears += (torn || scanning([fb0, fb1], back)) as u32;
         // What is about to be shown must be the scene, not a stale or partial one (buffer age, team-lead 2026-12-07).
         correct.0 += 1;
-        correct.1 += (front_crc([&*fb0, &*fb1][back]) != expected_crc(comp, mem)) as u32;
+        correct.1 += !matches_scene([&*fb0, &*fb1][back], comp, mem) as u32;
         // The buffer on the glass must be as it was when its flip landed: nothing drew into it.
         if let Some((b, crc)) = *front {
             front_checks.0 += 1;
             front_checks.1 += (front_crc([&*fb0, &*fb1][b]) != crc) as u32;
         }
+        let t3 = crate::timebase::now_us();
         *composes = composes.wrapping_add(1);
-        stats.composed(crate::timebase::now_us() - t0, px);
+        stats.composed(t2 - t0, px, Split { fill_us, blit_us, calls, writeback_us: t2 - t1, check_us: t3 - t2 });
         let target = [fb0.addr(), fb1.addr()][back];
         point(fb0, target) && flip.queue(0)
     })
@@ -408,22 +433,44 @@ pub(super) fn poll() {
 }
 
 /// Compose times and the composed frame rate over a window.
+/// Where one compose's time went: fills and blits (inside lichen-gfx's compose), the write-back, and the
+/// correctness checks after it (bench only, outside the compose time).
+#[derive(Clone, Copy, Default)]
+struct Split {
+    fill_us: u64,
+    blit_us: u64,
+    calls: u32,
+    writeback_us: u64,
+    check_us: u64,
+}
+
 struct Stats {
     t: [u32; 64],
     n: usize,
     px: u64,
+    split: Split,
     frames0: Option<(u64, u32)>,
     reported: u32,
 }
 
 impl Stats {
     const fn new() -> Stats {
-        Stats { t: [0; 64], n: 0, px: 0, frames0: None, reported: 0 }
+        Stats {
+            t: [0; 64],
+            n: 0,
+            px: 0,
+            split: Split { fill_us: 0, blit_us: 0, calls: 0, writeback_us: 0, check_us: 0 },
+            frames0: None,
+            reported: 0,
+        }
     }
-    fn composed(&mut self, us: u64, px: u64) {
+    fn composed(&mut self, us: u64, px: u64, sp: Split) {
         self.t[self.n % self.t.len()] = us as u32;
         self.n += 1;
         self.px += px;
+        let a = &mut self.split;
+        (a.fill_us, a.blit_us, a.calls) = (a.fill_us + sp.fill_us, a.blit_us + sp.blit_us, a.calls + sp.calls);
+        (a.writeback_us, a.check_us) = (a.writeback_us + sp.writeback_us, a.check_us + sp.check_us);
     }
     /// A composed frame reached the framebuffer.
     fn shown(&mut self, now: u64) {
@@ -451,6 +498,15 @@ fn report(s: &mut State, now: u64) {
     kprintln!("PERF gfx.compose_fps fps={}.{:02} frames={frames} window_us={us}", fps / 100, fps % 100);
     kprintln!("PERF gfx.compose_time p50_us={p50} p95_us={p95} n={n} px_per_frame={}", st.px / st.n.max(1) as u64);
     kprintln!("PERF gfx.client_fps a={}.{:02} b={}.{:02}", a / 100, a % 100, b / 100, b % 100);
+    let (sp, k) = (st.split, st.n.max(1) as u64);
+    kprintln!(
+        "PERF gfx.compose_split fill_us={} blit_us={} writeback_us={} check_us={} calls={} per=compose",
+        sp.fill_us / k,
+        sp.blit_us / k,
+        sp.writeback_us / k,
+        sp.check_us / k,
+        sp.calls as u64 / k
+    );
     let underruns = display::underruns().unwrap_or(u32::MAX);
     let focus = s.comp.focus();
     let ok = fps >= 2_500 && underruns == 0 && focus == Some(CLIENTS[1].0);
@@ -490,6 +546,6 @@ fn report(s: &mut State, now: u64) {
         CRC_ROWS.len()
     );
     st.reported += 1;
-    (st.frames0, st.n, st.px) = (Some((now, 0)), 0, 0);
+    (st.frames0, st.n, st.px, st.split) = (Some((now, 0)), 0, 0, Split::default());
     s.clients.iter_mut().for_each(|c| c.presents = 0);
 }

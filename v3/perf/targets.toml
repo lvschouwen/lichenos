@@ -188,6 +188,16 @@ v2_source = "none recorded (v2 had no compositor)"
 pending = true
 ratchet = false
 
+["gfx.compose_split"]
+# Where a compose's time goes (#632): fills and blits inside lichen-gfx's compose, the write-back, and the bench's
+# correctness checks after it, means per compose. Diagnostic: pending, no target.
+key = "blit_us"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded (v2 had no compositor)"
+pending = true
+ratchet = false
+
 ["gfx.client_fps"]
 # Presents per second of compositor-bench's fast test client (#632); `b` is the 20 Hz one.
 key = "a"
