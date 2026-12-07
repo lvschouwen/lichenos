@@ -254,6 +254,7 @@ mod stage {
         if HEAVY_ROWS {
             group_row(t, &mut d, m1);
             heap_rows(t, &mut d, m1);
+            heap_sd_row(t, &mut d, m1);
             #[cfg(feature = "perf")]
             {
                 fault_samples(t, &mut d, m1);
@@ -361,17 +362,18 @@ mod stage {
     }
 
     /// The rogue CRASH lives with and without a scrub in flight (#750 L3 regression hunt, diagnostics): (A) with the
-    /// queue drained first, (B) right after a 16 MB heap's reap filled it. Odd lives only in (B) point at the passes.
+    /// queue drained first, (B) right after the largest heap's reap (HEAP_GRANT_MAX) filled it. Odd lives only in (B)
+    /// point at the passes.
     #[cfg(feature = "perf")]
     /// Returns where (B)'s fault samples start and end in core 1's buffer, for their own PERF line (`scrub_line`).
     fn fault_scrub_ab(t: &mut Tally, d: &mut Driver, m1: Mem) -> (usize, usize) {
         begin("life.fault_scrub");
         let drained = d.wait(4000, |_| crate::psram::scrub_pending() == 0);
         let a = fault_runs(d, "life.fault_scrub A", FAULTS - 1);
-        let b = Grant::builtin();
-        let big = Grant { limits: lichen_abi::manifest::Limits { heap_max: 16 << 20, ..b.limits }, ..b };
+        let max = lichen_abi::manifest::HEAP_GRANT_MAX;
         d.freed &= !(1 << ROGUE);
-        let filled = d.start_with(ROGUE, "rogue", [rogue::HEAP, 16 << 20, rogue::HEAP_EXIT, 0], big)
+        let args = [rogue::HEAP, max as usize, rogue::HEAP_EXIT, 0];
+        let filled = d.start_with(ROGUE, "rogue", args, heap_grant(max, lichen_abi::manifest::Origin::System))
             && d.end_and_reap(ROGUE) == Some(End::Exit(0));
         let queued = crate::psram::scrub_pending() / 1024;
         // SAFETY: word reads of core 1's sample count while it runs (it only appends); nothing written through them.
@@ -385,8 +387,8 @@ mod stage {
             "life.fault_scrub",
             Some(drained && filled && a == FAULTS - 1 && bb == FAULTS - 1 && m == m1),
             format_args!(
-                "(A) queue drained {drained}: {a} of {n} as life.fault; (B) after a 16 MB reap (ok {filled}, {queued} KB \
-                 queued): {bb} of {n}; mem {} KB in {}",
+                "(A) queue drained {drained}: {a} of {n} as life.fault; (B) after the largest heap's reap (ok {filled}, \
+                 {queued} KB queued): {bb} of {n}; mem {} KB in {}",
                 m.bytes / 1024,
                 m.blocks,
                 n = FAULTS - 1
@@ -395,8 +397,8 @@ mod stage {
         (b0, b1)
     }
 
-    /// The containment cost under the scrub (#750, option 3): `life.fault_scrub` (B)'s samples, faults while a 16 MB
-    /// queue drains in paced 32 KB passes, as their own PERF line next to `kernel.fault_containment`.
+    /// The containment cost under the scrub (#750, option 3): `life.fault_scrub` (B)'s samples, faults while the
+    /// largest heap's queue drains in paced 32 KB passes, as their own PERF line next to `kernel.fault_containment`.
     #[cfg(feature = "perf")]
     fn scrub_line(p: &mut sched::SwitchPerf, b: (usize, usize)) {
         use lichen_kcore::perf::{self, Us100};
@@ -532,8 +534,8 @@ mod stage {
     }
 
     /// The rogue's heap grants (#750): above the default, so it gets a heap block. 3 MB is not a power of two, so its
-    /// block (4 MB, first-fit at the band's start: the workers hold none) is larger than what SBRK gives; 16 MB is the
-    /// cap, the largest block and the longest zeroing (rev-750 L3: its start and reap are timed).
+    /// block (4 MB, first-fit at the band's start: the workers hold none) is larger than what SBRK gives; 8 MB is the
+    /// cap (8 MB since #755), the largest block and the longest zeroing (rev-750 L3: its start and reap are timed).
     const HEAP_GRANT: u32 = 3 << 20;
     const HEAP_CASES: [(&str, u32, usize); 4] = [
         ("life.heap", HEAP_GRANT, rogue::HEAP_EXIT),
@@ -600,6 +602,53 @@ mod stage {
                 crate::psram::scrub_counts().1
             );
         }
+    }
+
+    /// A heap grant `heap_max` from `origin`.
+    fn heap_grant(heap_max: u32, origin: lichen_abi::manifest::Origin) -> Grant {
+        let b = Grant::builtin();
+        Grant { origin, limits: lichen_abi::manifest::Limits { heap_max, ..b.limits }, ..b }
+    }
+
+    /// #755: an SD app holding the SD half of the heap band (the rogue, SD_HEAP_MAX, spinning) leaves the next SD heap
+    /// grant (worker 0's image started as an SD app) no room: refused `HeapBudget` at start, nothing held. A system
+    /// grant of the largest size then starts in the system half. Workers 0 and 1 stop first (an SD app never takes the
+    /// last `RESERVED_SYSTEM_PLACES` places, and the eight workers leave only two), and run on as before afterwards.
+    fn heap_sd_row(t: &mut Tally, d: &mut Driver, m1: Mem) {
+        use lichen_abi::manifest::{Origin, SD_HEAP_MAX};
+        begin("life.heap_sd");
+        let stop = |d: &mut Driver, i: usize| {
+            d.freed &= !(1 << i);
+            d.kill(i) && d.end_and_reap(i) == Some(End::Killed)
+        };
+        let made_room = stop(d, 0) && stop(d, 1);
+        let rogue_args = [rogue::HEAP, SD_HEAP_MAX as usize, rogue::HEAP_SPIN, 0];
+        let sd = d.start_with(ROGUE, "rogue", rogue_args, heap_grant(SD_HEAP_MAX, Origin::Sd));
+        let refused = reaper::start_with(d.l, 0, NAMES[0], IMAGES[0], [0; 4], heap_grant(2 << 20, Origin::Sd));
+        let budget = refused == Err(reaper::StartError::HeapBudget);
+        let sys = d.start_with(0, NAMES[0], [0; 4], heap_grant(SD_HEAP_MAX, Origin::System));
+        // while both ran: the workers less two places, plus two places with an 8 MB heap block each
+        let during = reaper::mem();
+        let held = Mem { bytes: m1.bytes + 2 * SD_HEAP_MAX as usize, blocks: m1.blocks + 2 };
+        let ended = stop(d, 0) && stop(d, ROGUE);
+        let back = d.start(0, NAMES[0], [0; 4]) && d.start(1, NAMES[1], [0; 4]);
+        let m = reaper::mem();
+        let ok = made_room && sd && budget && sys && during == held && ended && back && m == m1;
+        record(
+            t,
+            "life.heap_sd",
+            Some(ok && d.residents_alive()),
+            format_args!(
+                "SD rogue {} KB started {sd}; a second SD grant: {refused:?}; system {} KB grant started {sys}; mem \
+                 while both ran {} KB in {} blocks; ended {ended}; workers back {back}; after {} KB in {}",
+                SD_HEAP_MAX / 1024,
+                SD_HEAP_MAX / 1024,
+                during.bytes / 1024,
+                during.blocks,
+                m.bytes / 1024,
+                m.blocks
+            ),
+        );
     }
 
     /// Kill every worker, wait for their reaps, end the stage: the memory counters are back at the boot value and the book

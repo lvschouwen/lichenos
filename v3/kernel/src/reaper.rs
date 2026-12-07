@@ -42,8 +42,11 @@ pub enum StartError {
     Alloc(Error),
     /// The copy or the cache sync failed: the code must not run.
     Code,
-    /// A heap grant over `heap::CAP` (#750), or a heap block outside the band.
+    /// A heap grant over `heap::CAP` (#750), or a heap block outside its half of the band.
     Heap,
+    /// #755: an SD app's heap grant over `SD_HEAP_MAX`, or no room for its block in the SD half of the band. The
+    /// system half is never used for it, so system apps keep their heap room whatever SD apps hold.
+    HeapBudget,
 }
 impl From<LifeError> for StartError {
     fn from(e: LifeError) -> Self {
@@ -88,12 +91,15 @@ pub fn prepare_with(i: usize, slot: Slot, name: &'static str, img: &[u8], grant:
     let (entry, start) = validate(img, &slot).map_err(StartError::Image)?;
     let place = psram_place(&slot, psram::EXEC_ARENA, psram::DATA_ARENA, &[]).map_err(StartError::Place)?;
     let block = heap::block_len(grant.limits.heap_max).map_err(|_| StartError::Heap)?;
+    if !heap::sd_fits(grant.limits.heap_max, grant.origin) {
+        return Err(StartError::HeapBudget);
+    }
     // the quota is the group's blocks plus the heap block, exactly: a second heap block is over it
     psram::set_quota(i, life::quota(slot.len) + block.unwrap_or(0))?;
     let viewed = (|| {
         // the heap block first: a start it refuses (`Dirty`, its range waits for the scrub) takes nothing else
         let heaped = match block {
-            Some(len) => Some(heap_block(i, len, grant.limits.heap_max as usize)?),
+            Some(len) => Some(heap_block(i, len, &grant)?),
             None => None,
         };
         let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.len)?;
@@ -126,11 +132,16 @@ pub fn prepare_with(i: usize, slot: Slot, name: &'static str, img: &[u8], grant:
     }
 }
 
-/// Process `i`'s heap block of `len` bytes for a grant of `heap_max` (#750): first-fit in the data band, zeroing at
-/// most one chunk now (`Dirty` otherwise, #750 L3: retry the start). On an error the caller's reap frees it.
-fn heap_block(i: usize, len: usize, heap_max: usize) -> Result<(lichen_kcore::palloc::Handle, Heap), StartError> {
-    let (hh, b) = psram::alloc_scrubbed(i, Kind::Data, heap_max, Purpose::AppHeap, Life::Process)?;
-    if b.len != len || !heap::in_band(b.off, b.len) {
+/// Process `i`'s heap block of `len` bytes for `grant` (#750): first-fit in its origin's half of the band (#755: an SD
+/// app that finds no room there is refused `HeapBudget`), zeroing at most one chunk now (`Dirty` otherwise, #750 L3:
+/// retry the start). On an error the caller's reap frees it.
+fn heap_block(i: usize, len: usize, grant: &Grant) -> Result<(lichen_kcore::palloc::Handle, Heap), StartError> {
+    let (req, within) = (grant.limits.heap_max as usize, heap::band(grant.origin));
+    let (hh, b) = match psram::alloc_scrubbed(i, Kind::Data, req, Purpose::AppHeap, Life::Process, within) {
+        Err(Error::NoSpace) if grant.origin == lichen_abi::manifest::Origin::Sd => return Err(StartError::HeapBudget),
+        r => r?,
+    };
+    if b.len != len || !heap::in_band(b.off, b.len, grant.origin) {
         return Err(StartError::Heap);
     }
     // the U range is the block's cached alias, the region its grant (and so the view) carries (`palloc::u_region`)

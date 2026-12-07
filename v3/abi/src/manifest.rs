@@ -165,9 +165,14 @@ impl Limits {
 /// `HEAP_GRANT_MAX` from either origin, and gets a heap block of its own (a grant shown at install like any other).
 pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20, shm_max: 256 << 10, handles: 16, cpu_permille: 500 };
 
-/// The largest heap a manifest may ask for, from either origin (#750, O5's kernel cap): 16 MiB. A manifest asking
-/// for more is refused (`WireError::TooLong`), never cut down.
-pub const HEAP_GRANT_MAX: u32 = 16 << 20;
+/// The largest heap a manifest may ask for, from either origin (#750, O5's kernel cap; #755: 8 MiB, the largest block
+/// either half of the heap band can place). A manifest asking for more is refused (`WireError::TooLong`), never cut
+/// down.
+pub const HEAP_GRANT_MAX: u32 = 8 << 20;
+/// The largest heap an app loaded from SD may hold (#755): its block must fit the SD half of the heap band. A start
+/// over it is refused (the kernel's `HeapBudget`), never clamped.
+pub const SD_HEAP_MAX: u32 = 8 << 20;
+const _: () = assert!(SD_HEAP_MAX <= HEAP_GRANT_MAX);
 /// The smallest heap block (#750): below it the kernel could not keep blocks out of the link windows' range.
 pub const HEAP_BLOCK_MIN: u32 = 1 << 20;
 

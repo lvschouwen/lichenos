@@ -362,10 +362,20 @@ impl Arena {
     /// The first size-aligned run of `n` pages with no used page within `GUARD` on either side, and none in or within
     /// `GUARD` of a link window (those are `alloc_at`'s alone).
     fn find(&self, n: usize) -> Option<usize> {
+        self.find_in(n, (0, PSRAM_BYTES))
+    }
+
+    /// `find`, only among runs that lie wholly inside the physical range `[within.0, within.1)` (#755: a heap block's
+    /// half of the band). The guard rule still looks past the range's edges.
+    fn find_in(&self, n: usize, within: (usize, usize)) -> Option<usize> {
         let first = (self.base / PAGE).next_multiple_of(n) - self.base / PAGE;
         let off = |p: usize| self.base + p * PAGE;
         let linked = |p: usize| LINKS.iter().any(|&(w, wl)| off(p) < w + wl + GUARD && w < off(p) + n * PAGE + GUARD);
-        (first..self.pages).step_by(n).take_while(|p| p + n <= self.pages).find(|&p| !linked(p) && self.room(p, n))
+        let inside = |p: usize| off(p) >= within.0 && off(p) + n * PAGE <= within.1;
+        (first..self.pages)
+            .step_by(n)
+            .take_while(|p| p + n <= self.pages)
+            .find(|&p| inside(p) && !linked(p) && self.room(p, n))
     }
 
     /// Pages `p .. p + n` (inside the arena) and `GUARD` on either side hold no used page.
