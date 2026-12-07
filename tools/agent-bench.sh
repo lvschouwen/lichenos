@@ -151,9 +151,11 @@ run_verb() {
                     refuse "no valid port in ~/.config/why2025-badge/port"
                 a=$port ;;
         esac
-        # a path (also as --opt=path) must stay in a slot or a temp dir
+        # a path (also as --opt=path) must stay in a slot or a temp dir. A value with / is always a path; one with
+        # only a dot is a path unless it holds = (a key=value such as --config build=fw.x passes untouched: with no
+        # slash it can only name a file in the fresh run dir below)
         val=${a#--*=}
-        if [ "$a" != "$port" ] && [[ $val == */* || $val == *.* ]]; then
+        if [ "$a" != "$port" ] && [[ $val == */* || ( $val == *.* && $val != *=* ) ]]; then
             real=$(realpath -m -- "$val") ok=''
             for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
             for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
@@ -172,8 +174,12 @@ run_verb() {
     want=$(cut -d' ' -f1 "$bin.source" 2>/dev/null || true)
     [ -n "$want" ] && [ "$(sha256sum <"$bin" | cut -d' ' -f1)" = "$want" ] ||
         refuse "the installed lichen-bench does not match its .source sha256: main reinstalls it (tools/agent-bench-install.sh)"
-    cd "$(mktemp -d /tmp/agent-bench.XXXXXX)" || refuse "no temp dir"
-    exec "$bin" "$verb" --i-hold-bench "${args[@]}"
+    local run rc
+    run=$(mktemp -d /tmp/agent-bench.XXXXXX) && [ -n "$run" ] && cd "$run" || refuse "no temp dir"
+    rc=0
+    "$bin" "$verb" --i-hold-bench "${args[@]}" || rc=$?
+    cd / && rmdir "$run" 2>/dev/null || true # kept when the binary left files there
+    return "$rc"
 }
 
 [ $# -ge 1 ] || usage

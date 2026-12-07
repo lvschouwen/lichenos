@@ -56,6 +56,9 @@ check 3 "output into the lock dir" 726 run PORT k.bin --log "$tmp/badge-logs/x.l
 check 0 "outputs in tmp pass" 726 read-region PORT 0x0 0x1000 "$tmp/out.bin" --log "$tmp/r.log"
 has "ARGS read-region --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 0x0 0x1000 $tmp/out.bin --log $tmp/r.log"
 check 0 "plain words pass" 726 diag PORT mem
+# L8: a key=value with a dot is not a path; the run dir is removed after the run
+check 0 "key=value untouched" 726 run PORT k.bin --config build=fw.x
+has "--config build=fw.x"
 # M3: a hard link into tmp (or a slot) to the binary or a hook passes realpath, so it is refused by link count
 ln "$fake" "$tmp/hard.bin"
 check 3 "a hard link to the binary" 726 read-region PORT 0x0 0x1000 "$tmp/hard.bin"; has "single link"
@@ -73,6 +76,9 @@ seal
 mkdir -p "$tmp/slot/sub" && cd "$tmp/slot/sub" || exit 1
 check 0 "bare name" 726 read-region PORT 0x0 0x1000 out
 [[ $out == *"CWD $tmp/slot/sub"* ]] && { echo "FAIL: ran in the caller's cwd: $out" >&2; fail=1; }
+rundir=$(sed -n 's/^CWD //p' <<<"$out")
+[[ $rundir == /tmp/agent-bench.* ]] || { echo "FAIL: run dir: $rundir" >&2; fail=1; }
+[ -e "$rundir" ] && { echo "FAIL: run dir left behind: $rundir" >&2; fail=1; }
 check 0 "relative path made canonical" 726 run PORT ../k.bin --log=./r.log
 has "ARGS run --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 $tmp/slot/k.bin --log=$tmp/slot/sub/r.log"
 cd "$tmp" || exit 1
