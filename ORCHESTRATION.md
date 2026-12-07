@@ -66,10 +66,10 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~18:45; full lane state in the latest #724 comment)
+## Live (2026-12-07 ~19:10; full lane state in the latest #724 comment)
 - **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief. Exception (owner 12-07): #633 copies the keyboard positions from v2's tca8418_keymap.h.
-- Lane rules + collision map for briefs: the session scratchpad `lane-rules.md` (also summarised on #724). Merge order: #625 -> #749 -> #750 -> #626; the rest are independent.
-- Slots: wt-1 #749, wt-2 #633, wt-3 #626, wt-4 #625, wt-5 #735, wt-6 bench (746), wt-7 #632, wt-8 #750, wt-9 #652 UI library, wt-10 #734, wt-11 #634.
+- Lane rules + collision map for briefs: the session scratchpad `lane-rules.md` (also summarised on #724). Merge order: #749 -> #750 -> #626 (#625 merged); the rest are independent.
+- Slots: wt-1 #749, wt-2 #633, wt-3 #626, wt-4 free, wt-5 #735, wt-6 bench (746), wt-7 #632, wt-8 #750, wt-9 free, wt-10 #734, wt-11 #634.
 - Agents cannot write GitHub issues (hook): `bench` drafts results in the scratchpad, main posts them.
 - Decisions today: #748 rows load-ram only; ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present now, no core-0 IRQ model change; #735 C6 write after rev-735 delta, DIO discovery first, recovery = refslave bundle.
 - `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`); `reset --force` is safe on a clean slot sitting on a v3 commit.
