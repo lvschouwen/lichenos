@@ -103,6 +103,33 @@ awk '/^ *la sp, _stack_top/&&!s{s=NR} /^ *call stage_core1_hold/{h=NR} /^ *la t0
   END{exit !(s && h && b && s<h && h<b)}' boot-esp32p4/src/boot.S ||
   { echo "the stage no longer holds core 1 on its stack before the bss clear (#695)" >&2; exit 1; }
 
+step "the C6 stage (#735): clippy, build, pack, parse, header, size, and its RAM agrees with boot_core::c6"
+for f in "" "--features dio"; do
+  # shellcheck disable=SC2086 # $f is empty or one flag pair
+  "${CL[@]}" -p boot-esp32c6 $f --target $TARGET -- -D warnings
+done
+cargo build --locked -q --release -p boot-esp32c6 --target $TARGET --target-dir target/c6stage
+cargo build --locked -q --release -p boot-esp32c6 --features dio --target $TARGET --target-dir target/c6stage-dio
+C6ELF=target/c6stage/$TARGET/release/boot-esp32c6
+C6OUT=target/c6stage/stage-c6.bin
+./pack-c6.sh "$C6ELF" "$C6OUT"
+./pack-c6.sh target/c6stage-dio/$TARGET/release/boot-esp32c6 target/c6stage/stage-c6-dio.bin
+cargo run --locked -q -p boot-core --example verify --target $HOST -- "$C6OUT" c6
+# the stage is not a kernel: the C6 kernel check must refuse it (guards the check itself)
+if cargo run --locked -q -p boot-core --example verify --target $HOST -- "$C6OUT" c6-kernel >/dev/null; then
+  echo "guard self-test failed: the C6 stage passes as a kernel" >&2; exit 1
+fi
+C6HDR=$(od -An -tx1 -j2 -N2 "$C6OUT" | tr -d ' ')
+[ "$C6HDR" = 0230 ] || { echo "C6 stage header bytes 2-3 are $C6HDR, want 0230 (as the esp_hosted bootloader)" >&2; exit 1; }
+C6SIZE=$(stat -c %s "$C6OUT")
+echo "C6 stage image: $C6SIZE bytes (limit 32768, boot_core::c6::STAGE_SLOT); header bytes 2-3: $C6HDR"
+[ "$C6SIZE" -le 32768 ] || { echo "C6 stage image too large for 0x0..0x8000" >&2; exit 1; }
+grep -q 'pub const STAGE_SLOT: u32 = 0x8000;' boot-core/src/c6.rs || { echo "drift: STAGE_SLOT is no longer 32 KB" >&2; exit 1; }
+grep -q 'STAGE (rwx) : ORIGIN = 0x4086E610, LENGTH = 0xE000' boot-esp32c6/link.ld &&
+  grep -q 'pub const STAGE_RAM: Range = Range::new(0x4086_E610, 0x4087_C610);' boot-core/src/c6.rs ||
+  { echo "drift: the C6 stage's link region and boot_core::c6::STAGE_RAM differ" >&2; exit 1; }
+"$SYSROOT_BIN/llvm-size" "$C6ELF"
+
 step "size gate (<= $STAGE_LIMIT bytes, the 0x2000..0x7FFF slot)"
 SIZE=$(stat -c %s "$OUT")
 echo "stage image: $SIZE bytes (limit $STAGE_LIMIT)"

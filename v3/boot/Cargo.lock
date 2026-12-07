@@ -34,6 +34,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boot-esp32c6"
+version = "0.1.0"
+dependencies = [
+ "boot-core",
+]
+
+[[package]]
 name = "boot-esp32p4"
 version = "0.1.0"
 dependencies = [

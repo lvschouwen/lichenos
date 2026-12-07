@@ -1,0 +1,140 @@
+//! HP CPU to 160 MHz and MSPI_FAST to 80 MHz (#735, directive §4). The field maths is boot_core::c6clock
+//! (host-tested); the order is IDF's: MSPI divider and the ROM's SPI clock first (bootloader_hardware_init), then the
+//! CPU root (rtc_clk_cpu_freq_set_config). Registers: soc/esp32c6/register/soc/pcr_reg.h, pmu_reg.h,
+//! include/modem/i2c_ana_mst_reg.h and modem_lpcon_reg.h (TRM chapter "Reset and Clock").
+use crate::hw::{rd, wr};
+use boot_core::c6clock::{self as cc, RegI2cWrite, REGI2C_BBPLL};
+
+const PCR: usize = 0x6009_6000;
+pub const PCR_MSPI_CLK_CONF: usize = PCR + 0x1C;
+pub const PCR_SYSCLK_CONF: usize = PCR + 0x110;
+pub const PCR_CPU_FREQ_CONF: usize = PCR + 0x118;
+pub const PCR_AHB_FREQ_CONF: usize = PCR + 0x11C;
+
+/// PMU_IMM_HP_CK_POWER_REG: write-1 "tie high" pulses that power the BBPLL (IDF clk_ll_bbpll_enable).
+const PMU_IMM_HP_CK_POWER: usize = 0x600B_0000 + 0xCC;
+const TIE_HIGH_XPD_BB_I2C: u32 = 1 << 28;
+const TIE_HIGH_XPD_BBPLL_I2C: u32 = 1 << 29;
+const TIE_HIGH_XPD_BBPLL: u32 = 1 << 30;
+const TIE_HIGH_GLOBAL_BBPLL_ICG: u32 = 1 << 25;
+/// MODEM_LPCON_CLK_CONF_REG bit 2 CLK_I2C_MST_EN: the analog I2C master's clock (regi2c_ctrl_ll).
+const MODEM_LPCON_CLK_CONF: usize = 0x600A_F000 + 0x18;
+const CLK_I2C_MST_EN: u32 = 1 << 2;
+const I2C_ANA_MST: usize = 0x600A_F800;
+const I2C0_CTRL: usize = I2C_ANA_MST;
+const ANA_CONF0: usize = I2C_ANA_MST + 0x18;
+const ANA_CONF1: usize = I2C_ANA_MST + 0x1C;
+const ANA_CONF2: usize = I2C_ANA_MST + 0x20;
+const BBPLL_STOP_FORCE_HIGH: u32 = 1 << 2;
+const BBPLL_STOP_FORCE_LOW: u32 = 1 << 3;
+const BBPLL_CAL_DONE: u32 = 1 << 24;
+const REGI2C_BUSY: u32 = 1 << 25;
+/// ANA_CONF2 bit 9 REGI2C_BBPLL_MST_SEL: set routes the BBPLL to I2C master 0 (regi2c_impl.c regi2c_enable_block).
+const BBPLL_MST_SEL: u32 = 1 << 9;
+/// ANA_CONF1 for the BBPLL: every slave's read mask set but bit 7 (REGI2C_BBPLL_RD_MASK over I2C_ANA_MST_ANA_CONF1_M
+/// = 0xFFFFFF).
+const BBPLL_RD_MASK: u32 = 0x00FF_FFFF & !(1 << 7);
+
+/// What the clock switch found and did, for the stage's lines.
+pub struct ClockReport {
+    pub sysclk_before: u32,
+    pub cpu_conf_before: u32,
+    pub pll_configured: bool,
+    pub mhz: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ClockError {
+    /// The analog I2C master stayed busy.
+    RegI2c,
+    /// The BBPLL calibration did not finish in 10 ms.
+    PllCal,
+}
+
+/// MSPI_FAST to 480 / 6 (takes effect once the root is the PLL; at XTAL the LS divider still applies).
+pub fn mspi_80() {
+    // SAFETY: PCR_MSPI_CLK_CONF read-modify-write of the HS divider field only.
+    unsafe { wr(PCR_MSPI_CLK_CONF, cc::mspi_conf_80(rd(PCR_MSPI_CLK_CONF))) }
+}
+
+/// CPU to 160 MHz from the PLL. When the ROM left the root on the PLL only the divider changes; on XTAL the BBPLL is
+/// powered, set to 480 MHz and calibrated first (IDF rtc_clk_bbpll_configure). On an error the CPU stays where it was.
+pub fn cpu_160() -> Result<ClockReport, ClockError> {
+    // SAFETY: PCR clock registers, the PMU power pulses and the analog I2C master, in IDF's order; the stage runs from
+    // SRAM, so the root switch does not race a flash fetch.
+    unsafe {
+        let sysclk = rd(PCR_SYSCLK_CONF);
+        let cpu_conf = rd(PCR_CPU_FREQ_CONF);
+        let on_pll = cc::soc_clk_sel(sysclk) == cc::SYSCLK_SEL_PLL;
+        if !on_pll {
+            bbpll_480()?;
+        }
+        // divider first, then the root (rtc_clk_cpu_freq_to_pll_mhz)
+        let conf = cc::cpu_freq_conf(cpu_conf, cc::CPU_MHZ).unwrap_or(cpu_conf);
+        wr(PCR_CPU_FREQ_CONF, conf);
+        wr(PCR_SYSCLK_CONF, cc::sysclk_pll(rd(PCR_SYSCLK_CONF)));
+        crate::hw::rom_set_cpu_mhz(cc::CPU_MHZ);
+        Ok(ClockReport {
+            sysclk_before: sysclk,
+            cpu_conf_before: cpu_conf,
+            pll_configured: !on_pll,
+            mhz: cc::cpu_mhz(rd(PCR_SYSCLK_CONF), rd(PCR_CPU_FREQ_CONF)),
+        })
+    }
+}
+
+/// # Safety
+/// The CPU root is not the PLL (so reprogramming it cannot stall the CPU).
+unsafe fn bbpll_480() -> Result<(), ClockError> {
+    // SAFETY: as the caller promises; the registers as listed above.
+    unsafe {
+        wr(PMU_IMM_HP_CK_POWER, TIE_HIGH_XPD_BB_I2C | TIE_HIGH_XPD_BBPLL | TIE_HIGH_XPD_BBPLL_I2C);
+        wr(PMU_IMM_HP_CK_POWER, TIE_HIGH_GLOBAL_BBPLL_ICG);
+        wr(MODEM_LPCON_CLK_CONF, rd(MODEM_LPCON_CLK_CONF) | CLK_I2C_MST_EN);
+        // calibration start (clk_ll_bbpll_calibration_start), the analog values, wait, stop
+        wr(ANA_CONF0, (rd(ANA_CONF0) & !BBPLL_STOP_FORCE_HIGH) | BBPLL_STOP_FORCE_LOW);
+        for w in cc::BBPLL_480M_XTAL40 {
+            regi2c_write(w)?;
+        }
+        // bounded by spins, not SYSTIMER (it may not run): 1_000_000 register reads is well over 10 ms at 40 MHz
+        let mut spins = 0u32;
+        while rd(ANA_CONF0) & BBPLL_CAL_DONE == 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                return Err(ClockError::PllCal);
+            }
+        }
+        // IDF waits 10 us before the stop; 1000 spins at 40 MHz is at least that
+        for i in 0..1000u32 {
+            core::hint::black_box(i);
+        }
+        wr(ANA_CONF0, (rd(ANA_CONF0) & !BBPLL_STOP_FORCE_LOW) | BBPLL_STOP_FORCE_HIGH);
+        Ok(())
+    }
+}
+
+/// One masked regi2c write to the BBPLL block (IDF regi2c_impl.c `_regi2c_impl_write_mask`): select the block, read
+/// the register, merge the field, write it back.
+unsafe fn regi2c_write(w: RegI2cWrite) -> Result<(), ClockError> {
+    // SAFETY: the analog I2C master registers; the caller enabled its clock.
+    unsafe {
+        let ctrl = I2C0_CTRL + if rd(ANA_CONF2) & BBPLL_MST_SEL != 0 { 0 } else { 4 };
+        wr(ANA_CONF1, BBPLL_RD_MASK);
+        idle(ctrl)?;
+        wr(ctrl, cc::regi2c_ctrl(REGI2C_BBPLL, w.reg, None));
+        idle(ctrl)?;
+        let old = ((rd(ctrl) >> 16) & 0xFF) as u8;
+        wr(ctrl, cc::regi2c_ctrl(REGI2C_BBPLL, w.reg, Some(cc::regi2c_merge(old, w))));
+        idle(ctrl)
+    }
+}
+
+unsafe fn idle(ctrl: usize) -> Result<(), ClockError> {
+    for _ in 0..100_000 {
+        // SAFETY: an analog I2C master control register, a read.
+        if unsafe { rd(ctrl) } & REGI2C_BUSY == 0 {
+            return Ok(());
+        }
+    }
+    Err(ClockError::RegI2c)
+}

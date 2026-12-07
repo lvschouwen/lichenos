@@ -1,0 +1,17 @@
+[package]
+name = "lichen-c6-kernel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen v3 ESP32-C6 kernel (#735): the skeleton the C6 stage loads; prints the UART ID line."
+
+[[bin]]
+name = "lichen-c6-kernel"
+test = false
+bench = false
+
+[dependencies]
+# The stage <-> kernel contract (BootInfo, the ID line, the RAM map); no hash crate (default-features = false).
+boot-core = { path = "../../boot/boot-core", default-features = false }
+# The link version the ID line reports; the C6's end of the shared protocol (#721) comes with the SDIO slave (N3).
+lichen-link = { path = "../../link" }

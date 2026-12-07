@@ -1,0 +1,19 @@
+# The Lichen v3 ESP32-C6 firmware (#735, C2 of the 2026-12-07 C6 directive on #642): its own workspace and Cargo.lock,
+# excluded from v3/Cargo.toml, built for riscv32imac only (check.sh). The C6 stage lives in v3/boot (boot-esp32c6).
+[workspace]
+resolver = "2"
+members = ["kernel"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = "s"
+debug = true
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

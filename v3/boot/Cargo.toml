@@ -1,8 +1,8 @@
 # The Lichen v3 boot stage (#615): its own workspace, excluded from v3/Cargo.toml. Never `--workspace` for the target
-# build: boot-core is host-tested, boot-esp32p4 is the chip crate (see check.sh).
+# build: boot-core is host-tested, boot-esp32p4 and boot-esp32c6 (#735) are the chip crates (see check.sh).
 [workspace]
 resolver = "2"
-members = ["boot-core", "boot-esp32p4"]
+members = ["boot-core", "boot-esp32p4", "boot-esp32c6"]
 
 [workspace.package]
 edition = "2021"
