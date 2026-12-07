@@ -19,6 +19,8 @@ pub mod dsi;
 pub mod flash;
 pub mod gpio;
 pub mod icm;
+// #628: peripheral sources to core 0's CLIC lines.
+pub mod intmtx;
 pub mod mem;
 pub mod mmio;
 // Owned by #620.
@@ -28,6 +30,8 @@ pub mod rwdt;
 // #722: the SDMMC host core (both slots) and SDIO to the C6 on slot 1.
 pub mod sdio;
 pub mod sdmmc;
+// #628: SYSTIMER comparator 2, the timer peripheral routed through the interrupt matrix.
+pub mod systimer_alarm;
 pub mod uart;
 
 // Stubs for #612.

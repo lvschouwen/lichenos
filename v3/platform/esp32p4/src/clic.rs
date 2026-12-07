@@ -8,8 +8,12 @@ const THRESH: usize = BASE + 0x8;
 const CTRL: usize = BASE + 0x1000;
 /// attr: mode M (bits 7:6 = 3), level-triggered (2:1 = 0), not vectored (bit 0 = 0, so it lands at the mtvec base).
 pub const ATTR_M_LEVEL: u8 = 0xC0;
+/// attr: mode M, positive edge (trig bit 1, IDF `interrupt_clic_ll_get_type`), not vectored.
+pub const ATTR_M_EDGE: u8 = 0xC2;
 /// The highest level.
 pub const CTL_MAX: u8 = 0xFF;
+/// CLIC id of external line 0 (IDF `RV_EXTERNAL_INT_OFFSET`): ids EXT_BASE..LINES are the lines the matrix feeds.
+pub const EXT_BASE: usize = 16;
 
 /// CLIC interrupt ids the P4 has: 16 internal (0..15, the timer is 7) plus 32 external, which sit at id n + 16 (IDF
 /// csr_clic.h `RV_EXTERNAL_INT_OFFSET`, interrupt_clic.c), so ids run 0..47 (review M-a: 32 was the external count
@@ -40,6 +44,23 @@ pub fn set_enabled(id: usize, on: bool) {
     }
     // SAFETY: this core's CLIC ie byte for the line.
     unsafe { write8(byte(id, 1), on as u8) };
+}
+
+/// Clear a line's pending bit (an edge line's; a level line's ip follows its source).
+pub fn clear_pending(id: usize) {
+    if id >= LINES {
+        return;
+    }
+    // SAFETY: this core's CLIC ip byte for the line.
+    unsafe { write8(byte(id, 0), 0) };
+}
+
+/// Mask every external line of this core but `keep` (the doorbell, or `LINES` for none). For the parks and the
+/// fault path: they rely on the tick and the doorbell being the only lines that can wake the hart (review-659 H2).
+pub fn mask_external(keep: usize) {
+    for id in (EXT_BASE..LINES).filter(|&id| id != keep) {
+        set_enabled(id, false);
+    }
 }
 
 /// ip, ie, attr, ctl of a line.

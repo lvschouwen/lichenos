@@ -275,6 +275,14 @@ const FROM_CPU: [usize; 2] = [0x500E_5010, 0x500E_5014];
 /// INTERRUPT_CORE{0,1}_CPU_INT_FROM_CPU_{0,1}_MAP_REG (hw_ver1 interrupt_core0_reg.h + 0x13c / + 0x140; core 1's
 /// matrix is DR_REG_INTERRUPT_CORE1_BASE = core 0's + 0x800): hart n's map of source FROM_CPU_INTRn.
 const MAP: [usize; 2] = [0x500D_6000 + 0x13C, 0x500D_6800 + 0x140];
+/// Hart `hart`'s doorbell map register (intmtx.rs checks it against its own table).
+pub const fn doorbell_map(hart: usize) -> Option<usize> {
+    if hart < MAP.len() {
+        Some(MAP[hart])
+    } else {
+        None
+    }
+}
 /// The map field (bits 5:0) holds the CLIC id itself, the external line + 16 (IDF `intr_matrix_route` adds
 /// RV_EXTERNAL_INT_OFFSET before `interrupt_clic_ll_route` writes it).
 const MAP_MASK: u32 = 0x3F;

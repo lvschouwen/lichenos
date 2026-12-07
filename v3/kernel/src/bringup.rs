@@ -3,7 +3,7 @@
 //! the step.
 //!
 //! Two images (#659 phase 2, `PLATFORM_ROWS` / `PROCESS_ROWS` below): check-a has the platform rows (flash, timer,
-//! traps, U and PMP, core 1's rows, PSRAM, APM); check-b has the process stages, their PERF lines (kernel.ctx_switch,
+//! traps, U and PMP, core 1's rows, PSRAM, APM, peripheral IRQs); check-b has the process stages, their PERF lines (kernel.ctx_switch,
 //! kernel.syscall.xcore) and the isolation harness. New lifecycle, health and console rows go to check-b, behind
 //! `PROCESS_ROWS`. A check-b row that needs PSRAM must bring it up itself, because the PSRAM rows are check-a's.
 use crate::mtrap;
@@ -250,6 +250,8 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
         crate::bringup_apm::core0(&mut t);
         // #682: the degraded-boot gate over what this boot measured, then each reason injected
         crate::bringup_gate::run(&mut t, handoff, [pma.ok(), crate::smp::core1_pma() == crate::smp::PMA_OK], psram);
+        // #628: peripheral sources through the matrix to core 0's dispatcher, core 1 with no peripheral line.
+        crate::bringup_irq::run(&mut t);
     }
     // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).
     crate::bringup_core1::park(&mut t, core1);

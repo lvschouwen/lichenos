@@ -67,10 +67,11 @@ pub fn timer_stop() {
 pub fn is_timer_irq(code: usize) -> bool {
     code == lichen_kcore::trap::IRQ_MTIMER as usize
 }
-/// A stray CLIC line is masked (`m_trap` does the same), or its level would be taken again on every return.
+/// A stray CLIC line is masked (`m_trap` does the same), or its level would be taken again on every return. On core
+/// 0 a peripheral line it owns is posted to its service as well (#628, `irq::stray`).
 pub fn mask_irq(code: usize) {
     if code < hw::clic::LINES {
-        hw::clic::set_enabled(code, false);
+        crate::irq::stray(code);
     }
 }
 
@@ -199,11 +200,18 @@ pub fn exit(code: u32) -> ! {
     park()
 }
 
+/// Every wake source of this hart off for good: the tick, the doorbell and every peripheral line (#628) behind the
+/// irq table's back, so only for a hart that never runs its services again (`park`, `kernel_fault`).
+pub fn stop_wakes() {
+    timer_stop();
+    hw::clic::mask_external(hw::clic::LINES);
+}
+
 pub fn park() -> ! {
     flush();
-    // The tick and the doorbell are the only CLIC lines the kernel enables (a stray one is masked when it arrives):
-    // with both off, nothing can wake this hart, and `wfi` parks it instead of returning at once on a pending level.
-    timer_stop();
+    // The tick, the doorbell and every peripheral line off: nothing can wake this hart, and `wfi` parks it instead of
+    // returning at once on a pending level.
+    stop_wakes();
     loop {
         // SAFETY: wait for interrupt; with the tick off nothing enabled is pending, so this parks the hart.
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };

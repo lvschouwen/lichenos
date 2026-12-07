@@ -244,6 +244,71 @@ pub fn tie_input(signal: u32, level: bool) -> Result<(), RouteError> {
     Ok(())
 }
 
+// The pad interrupt (#628, gpio_reg.h hw_ver1): GPIO_PINn_REG at +0x74 + 4 * n holds INT_TYPE [9:7] and INT_ENA
+// [17:13]; bit 13 feeds interrupt source GPIO_INTR0 (IDF `GPIO_LL_INTR0_ENA`). GPIO_STATUS (+0x44 / STATUS1 +0x50)
+// latches the pins' interrupt status, W1TC (+0x4C / +0x58) clears it, GPIO_INTR_0 (+0x5C / INTR1_0 +0x60) is the
+// status as GPIO_INTR0 sees it (masked by INT_ENA bit 13). All pins share the one source: its owner demultiplexes.
+const PIN_REG: usize = GPIO + 0x74;
+const STATUS_W1TC: [usize; 2] = [GPIO + 0x4C, GPIO + 0x58];
+const INTR0: [usize; 2] = [GPIO + 0x5C, GPIO + 0x60];
+const INT_TYPE_SHIFT: u32 = 7;
+const INT_TYPE_MASK: u32 = 0x7 << INT_TYPE_SHIFT;
+const INT_ENA_MASK: u32 = 0x1F << 13;
+const INT_ENA_INTR0: u32 = 1 << 13;
+
+/// What makes a pad raise its interrupt (INT_TYPE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntType {
+    Off = 0,
+    Rising = 1,
+    Falling = 2,
+    AnyEdge = 3,
+    Low = 4,
+    High = 5,
+}
+/// GPIO_PINn word for `t` from the pin's `old` word: GPIO_INTR0 only (or nothing for `Off`), the other fields kept.
+pub const fn pin_int_word(old: u32, t: IntType) -> u32 {
+    let w = old & !(INT_TYPE_MASK | INT_ENA_MASK);
+    match t {
+        IntType::Off => w,
+        _ => w | ((t as u32) << INT_TYPE_SHIFT) | INT_ENA_INTR0,
+    }
+}
+/// Make `pin` raise GPIO_INTR0 on `t` (`Off`: never). Its stale status is cleared first, so only an event from now on
+/// counts. The pad's input path must be on (`configure_pad` with `input`).
+pub fn set_irq(pin: u32, t: IntType) -> Result<(), RouteError> {
+    routable(pin)?;
+    irq_clear(pin);
+    let a = PIN_REG + 4 * pin as usize;
+    // SAFETY: GPIO_PINn of a valid, non-reserved pin; read-modify-write of its interrupt fields only.
+    unsafe { write32(a, pin_int_word(read32(a), t)) };
+    Ok(())
+}
+/// `pin` has an interrupt pending on GPIO_INTR0.
+pub fn irq_pending(pin: u32) -> bool {
+    let (bank, bit) = bank_bit(pin);
+    // SAFETY: GPIO_INTR_0 / GPIO_INTR1_0, a read without side effects.
+    unsafe { read32(INTR0[bank]) & bit != 0 }
+}
+/// Clear `pin`'s interrupt status (the GPIO_INTR0 level drops once no enabled pin has one).
+pub fn irq_clear(pin: u32) {
+    let (bank, bit) = bank_bit(pin);
+    // SAFETY: GPIO_STATUS_W1TC / STATUS1_W1TC, write-1-to-clear of one pin's status bit.
+    unsafe { write32(STATUS_W1TC[bank], bit) };
+}
+/// A pad's raw IO_MUX word, to put it back after a bench row (`set_pad_raw`).
+pub fn pad_raw(pin: u32) -> Result<u32, RouteError> {
+    routable(pin)?;
+    // SAFETY: the IO_MUX word of a valid pad, a read without side effects.
+    Ok(unsafe { read32(IO_MUX + 4 + 4 * pin as usize) })
+}
+pub fn set_pad_raw(pin: u32, w: u32) -> Result<(), RouteError> {
+    routable(pin)?;
+    // SAFETY: the IO_MUX word of a valid, non-reserved pad, written back with a value read from it.
+    unsafe { write32(IO_MUX + 4 + 4 * pin as usize, w) };
+    Ok(())
+}
+
 /// Matrix signal numbers (soc/gpio_sig_map.h, ESP32-P4), pinned by the tests below.
 pub mod sig {
     /// UART1_TXD_PAD_OUT_IDX / UART1_RXD_PAD_IN_IDX.
@@ -322,6 +387,25 @@ pub fn scan_core_gpio() -> CoreGpioRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_interrupt_registers_are_the_idf_ones() {
+        // gpio_reg.h hw_ver1: GPIO_PIN0_REG +0x74, GPIO_STATUS_W1TC_REG +0x4c, GPIO_STATUS1_W1TC_REG +0x58,
+        // GPIO_INTR_0_REG +0x5c, GPIO_INTR1_0_REG +0x60.
+        assert_eq!(PIN_REG + 4 * 5, 0x500E_0088);
+        assert_eq!(STATUS_W1TC, [0x500E_004C, 0x500E_0058]);
+        assert_eq!(INTR0, [0x500E_005C, 0x500E_0060]);
+    }
+
+    #[test]
+    fn pin_int_word_sets_type_and_intr0_and_keeps_the_rest() {
+        // INT_TYPE [9:7] = 3 (any edge), INT_ENA bit 13 (GPIO_INTR0), the sync and driver bits kept.
+        assert_eq!(pin_int_word(0x1F, IntType::AnyEdge), 0x1F | 3 << 7 | 1 << 13);
+        assert_eq!(pin_int_word(0, IntType::High), 5 << 7 | 1 << 13);
+        // Off clears both fields, also an NMI enable (bit 14) someone else left.
+        assert_eq!(pin_int_word(0x1F | 3 << 7 | 0x1F << 13, IntType::Off), 0x1F);
+        assert_eq!(pin_int_word(1 << 14, IntType::Rising), 1 << 7 | 1 << 13);
+    }
 
     #[test]
     fn addresses_match_the_v1_headers() {

@@ -15,6 +15,7 @@ pub mod hammer;
 pub mod handles;
 pub mod image;
 pub mod ipi;
+pub mod irq;
 pub mod l2;
 pub mod life;
 pub mod mailbox;

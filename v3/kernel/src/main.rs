@@ -48,6 +48,11 @@ mod bootstate;
 mod dma;
 #[cfg(feature = "esp32p4")]
 mod forward;
+// #628: peripheral interrupts routed to core 0's services (wake and poll, no trap). prod runs the sweep and the
+// dispatcher; no prod service claims a line yet (the first driver does), only check-a's bench rows.
+#[cfg(feature = "esp32p4")]
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+mod irq;
 // prod brings PSRAM up but loads no app there yet: the allocator's API (alloc, grant, load_code, release_owner) is
 // what phase 2 of #659 puts the apps on (#621), and only the check rows call it until then.
 #[cfg(feature = "esp32p4")]
@@ -101,6 +106,8 @@ mod bringup_ipi;
 // #623: the hostile-app suite, check-b only (it runs in a lifecycle stage, which check-a has no room for).
 #[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
 mod bringup_hostile;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_irq;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_iso;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

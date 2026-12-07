@@ -6,11 +6,17 @@ For every function, its frame is the sum of the stack pointer decrements in its 
 directly (`jal`/`jalr` to a symbol, tail calls included). A root's depth must fit the stack it runs on, else the check
 fails: a kernel whose boot path outgrows its 16 KB stack overwrites whatever lies below it, silently.
 
-Bounds, on purpose: the sum of decrements over-counts a shrink-wrapped function (an upper bound); indirect calls
-(function pointers, `dyn`) and recursion are not followed and are reported as counts, so a path through them is not
-covered. Usage: stack_depth.py OBJDUMP ELF ROOT[+ROOT...]=LIMIT ...: the depths of `+`-joined roots add up (a trap
-handler runs on the kernel stack below the frames of whatever entered U mode, so `kmain+trap_handler` bounds core 0's
-stack); a spec is skipped when its first root is missing from the ELF, and a later root that is missing counts 0.
+Bounds, on purpose: the sum of decrements over-counts a shrink-wrapped function (an upper bound); recursion is not
+followed and is reported as a count. Indirect calls (function pointers, `dyn`, core::fmt's vtables) are not followed
+either: a root whose reachable code makes any gets a fixed INDIRECT_ALLOWANCE on top (#731), so a modest callee
+behind one is covered; a deep one still is not. A `sub sp, sp, rX` whose rX the tool did not see loaded (lui/addi or
+li) fails the root that reaches it (#731): its frame would otherwise count as 0.
+
+Usage: stack_depth.py OBJDUMP ELF [?]ROOT[+ROOT...]=LIMIT ...: the depths of `+`-joined roots add up (a trap handler
+runs on the kernel stack below the frames of whatever entered U mode, so `kmain+trap_handler` bounds core 0's stack);
+a later root that is missing from the ELF counts 0 (a trap path one profile does not link). A missing first root is
+an error (exit 2, #731: a renamed `kmain` must not turn the gate green), unless the spec starts with `?`, which skips
+it. Exit 0 all fit, 1 a root over its limit or with an untracked frame, 2 a missing root or bad usage (2 wins).
 """
 import re
 import subprocess
@@ -19,6 +25,8 @@ import sys
 FUNC = re.compile(r"^([0-9a-f]+) <(.+)>:$")
 INSN = re.compile(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$")
 TARGET = re.compile(r"<([^>+]+)(\+0x[0-9a-f]+)?>\s*$")
+# Bytes added to a root whose reachable code makes indirect calls (#731): about a core::fmt write_fmt path.
+INDIRECT_ALLOWANCE = 1024
 
 
 def imm(s):
@@ -26,19 +34,19 @@ def imm(s):
 
 
 def parse(lines):
-    """{function: (frame bytes, set of direct callees, indirect call count)}"""
+    """{function: (frame bytes, set of direct callees, indirect call count, registers of untracked `sub sp`)}"""
     funcs = {}
-    name, frame, calls, indirect, regs = None, 0, set(), 0, {}
+    name, frame, calls, indirect, regs, untracked = None, 0, set(), 0, {}, []
 
     def close():
         if name is not None:
-            funcs[name] = (frame, calls, indirect)
+            funcs[name] = (frame, calls, indirect, untracked)
 
     for line in lines:
         m = FUNC.match(line)
         if m:
             close()
-            name, frame, calls, indirect, regs = m.group(2), 0, set(), 0, {}
+            name, frame, calls, indirect, regs, untracked = m.group(2), 0, set(), 0, {}, []
             continue
         m = INSN.match(line)
         if not m or name is None:
@@ -49,10 +57,15 @@ def parse(lines):
             frame += -v if v < 0 else 0
         elif op == "lui" and len(args) == 2:
             regs[args[0]] = imm(args[1]) << 12
+        elif op in ("li", "c.li") and len(args) == 2:
+            regs[args[0]] = imm(args[1])
         elif op == "addi" and len(args) == 3 and args[0] == args[1] and args[0] in regs:
             regs[args[0]] += imm(args[2])
         elif op == "sub" and args[:2] == ["sp", "sp"] and len(args) == 3:
-            frame += regs.get(args[2], 0)
+            if args[2] in regs:
+                frame += regs[args[2]]
+            else:
+                untracked.append(args[2])
         elif op in ("jal", "jalr", "j", "jr", "tail", "call"):
             t = TARGET.search(m.group(2))
             if t and t.group(1) != name and not t.group(2):
@@ -64,7 +77,8 @@ def parse(lines):
 
 
 def depth(funcs, root):
-    """(worst depth, the path to it, recursion edges skipped, indirect calls on the reachable set)"""
+    """(worst depth, the path to it, recursion edges skipped, indirect calls on the reachable set, reachable functions
+    with an untracked `sub sp`)"""
     memo, on, rec = {}, set(), [0]
 
     def go(f):
@@ -73,7 +87,7 @@ def depth(funcs, root):
         if f not in funcs:
             return 0, [f]
         on.add(f)
-        frame, calls, _ = funcs[f]
+        frame, calls = funcs[f][0], funcs[f][1]
         best, path = 0, []
         for c in sorted(calls):
             if c in on:
@@ -88,7 +102,38 @@ def depth(funcs, root):
 
     d, p = go(root)
     indirect = sum(funcs[f][2] for f in memo if f in funcs)
-    return d, p, rec[0], indirect
+    untracked = sorted(f for f in memo if f in funcs and funcs[f][3])
+    return d, p, rec[0], indirect, untracked
+
+
+def check(funcs, elf, roots):
+    """Judge each spec; returns the exit code (see the module doc) and prints one line per spec."""
+    missing, bad = False, False
+    for r in roots:
+        spec, limit = r.split("=")
+        optional = spec.startswith("?")
+        names = spec.lstrip("?").split("+")
+        if names[0] not in funcs:
+            print(f"stack_depth: {elf} {spec}: {names[0]} not in the ELF"
+                  f"{' (optional: skipped)' if optional else ': ERROR, the gate cannot check this stack'}")
+            missing |= not optional
+            continue
+        parts = [depth(funcs, n) for n in names if n in funcs]
+        allowance = sum(INDIRECT_ALLOWANCE for p in parts if p[3])
+        d = sum(p[0] for p in parts) + allowance
+        rec, ind = sum(p[2] for p in parts), sum(p[3] for p in parts)
+        untracked = [f for p in parts for f in p[4]]
+        ok = d <= int(limit, 0) and not untracked
+        bad |= not ok
+        print(f"stack_depth: {elf} {spec}: {d} of {int(limit, 0)} bytes ({'ok' if ok else 'FAIL'}; {allowance} of "
+              f"it for {ind} indirect calls not followed, {rec} recursive edges not followed)")
+        for f in untracked:
+            print(f"  untracked frame: {f} subtracts {', '.join(funcs[f][3])} from sp, a value the tool did not see")
+        if d > int(limit, 0):
+            for p in parts:
+                for f in p[1]:
+                    print(f"  {funcs.get(f, (0,))[0]:6} {f}")
+    return 2 if missing else 1 if bad else 0
 
 
 def main(argv):
@@ -97,25 +142,7 @@ def main(argv):
         return 2
     objdump, elf, roots = argv[1], argv[2], argv[3:]
     out = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf], check=True, capture_output=True, text=True)
-    funcs = parse(out.stdout.splitlines())
-    bad = 0
-    for r in roots:
-        spec, limit = r.split("=")
-        names = spec.split("+")
-        if names[0] not in funcs:
-            continue
-        parts = [depth(funcs, n) for n in names if n in funcs]
-        d = sum(p[0] for p in parts)
-        rec, ind = sum(p[2] for p in parts), sum(p[3] for p in parts)
-        ok = d <= int(limit, 0)
-        bad += not ok
-        print(f"stack_depth: {elf.split('/')[-1]} {spec}: {d} of {int(limit, 0)} bytes "
-              f"({'ok' if ok else 'OVER'}; {ind} indirect calls and {rec} recursive edges not followed)")
-        if not ok:
-            for p in parts:
-                for f in p[1]:
-                    print(f"  {funcs.get(f, (0,))[0]:6} {f}")
-    return 1 if bad else 0
+    return check(parse(out.stdout.splitlines()), elf.split("/")[-1], roots)
 
 
 if __name__ == "__main__":
