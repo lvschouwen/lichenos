@@ -1,8 +1,9 @@
 //! The WHY2025 badge keyboard layout (#633): the physical TCA8418 matrix, key number 1..=80 as the chip reports it, to the
-//! key it is. Hardware facts about the printed keyboard (which legend sits on which matrix position), written down here
-//! as v3's own table: the positions were read off the badge's keys, the codes are USB HID usage ids (usage page 7)
-//! and the typed characters the US layout's. Badge keys with no HID usage (the square, triangle, cross, circle,
-//! cloud and diamond keys, and Fn) are `0xF000 + n`. Positions 0x47..=0x4F are not wired to a key.
+//! key it is. The positions (which legend sits on which matrix position) are hardware facts, transcribed from the
+//! layout v2 recorded (`firmware/components/board/tca8418_keymap.h`) by owner decision; the table's format, the
+//! HID usage ids (usage page 7) and the typed characters (the US layout's) are v3's own, and no names or code of that
+//! file are used. Badge keys with no HID usage (the square, triangle, cross, circle, cloud and diamond keys, and Fn)
+//! are `0xF000 + n`. Positions 0x47..=0x4F are not wired to a key.
 //!
 //! A key's `text` is what it types; `shifted` what it types under Shift (0: the same). Keys that type nothing
 //! (modifiers, Esc, arrows, the badge keys) have 0 for both. Esc is key 0x01: with this table hold-Esc works.
