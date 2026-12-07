@@ -17,8 +17,9 @@ pub fn find_fat_partition(sector0: &[u8; SECTOR], total: u64) -> Option<Partitio
     if sector0[510] != 0x55 || sector0[511] != 0xAA {
         return None;
     }
-    // A FAT boot sector begins with a jump; an MBR begins with boot code that is never EB xx 90 / E9.
-    if sector0[0] == 0xEB || sector0[0] == 0xE9 {
+    // A FAT boot sector begins with a jump and carries a sane BPB. A GRUB MBR also starts EB 63 90, so the jump alone
+    // is not enough (#630 review L1): the BPB fields must be plausible too.
+    if (sector0[0] == 0xEB || sector0[0] == 0xE9) && plausible_bpb(sector0) {
         return Some(Partition { start: 0, count: total });
     }
     (0..4).find_map(|i| {
@@ -28,4 +29,16 @@ pub fn find_fat_partition(sector0: &[u8; SECTOR], total: u64) -> Option<Partitio
         let fits = count > 0 && start.checked_add(count).is_some_and(|end| end <= total);
         (FAT_TYPES.contains(&e[4]) && fits).then_some(Partition { start, count })
     })
+}
+
+/// Bytes per sector a power of two in 512..=4096, sectors per cluster a power of two, reserved sectors >= 1, one or
+/// two FATs. Cheap sanity only; the engine validates the rest at mount.
+fn plausible_bpb(s: &[u8; SECTOR]) -> bool {
+    let bytes = u16::from_le_bytes([s[11], s[12]]);
+    let reserved = u16::from_le_bytes([s[14], s[15]]);
+    (512..=4096).contains(&bytes)
+        && bytes.is_power_of_two()
+        && s[13].is_power_of_two()
+        && reserved >= 1
+        && (1..=2).contains(&s[16])
 }

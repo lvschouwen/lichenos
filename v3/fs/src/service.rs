@@ -127,12 +127,18 @@ struct Slot<'m> {
 pub struct FsService<'m, D: BlockDevice, const FILES: usize = 4> {
     fat: Volume<'m, D, FILES>,
     slots: [Slot<'m>; FILES],
+    /// A close failed: the engine keeps that file's slot until a later sync succeeds (#630 review M1).
+    needs_sync: bool,
 }
 
 impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
+    /// Handle indices are `u8`.
+    const FILES_FIT: () = assert!(FILES <= 256, "FsService supports at most 256 open files");
+
     /// Finds the FAT partition (MBR or bare volume) and mounts it. A damaged boot sector is `Corrupt`, never a
     /// panic: the engine validates the BPB and the partition is bounds-checked here first.
     pub fn mount(mut dev: D, token: &'m mut MountToken) -> Result<Self, FsError> {
+        let () = Self::FILES_FIT;
         let mut s0 = [0u8; SECTOR];
         dev.read_sectors(0, &mut s0).map_err(|_| FsError::Io)?;
         let part = find_fat_partition(&s0, dev.sector_count()).ok_or(FsError::Corrupt)?;
@@ -140,7 +146,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
         let fat = Fat::mount_with(Adapter(window), token, Options::new()).map_err(|e| FsError::from(e.kind()))?;
         let slots =
             core::array::from_fn(|_| Slot { file: None, generation: 0, owner: 0, readable: false, writable: false });
-        Ok(Self { fat, slots })
+        Ok(Self { fat, slots, needs_sync: false })
     }
 
     /// Issues a capability with a fresh id (a global monotonic counter, never reused, unique across mounts).
@@ -161,8 +167,8 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
         for i in 0..FILES {
             if self.slots[i].owner == cap.id {
                 if let Some(file) = self.slots[i].file.take() {
-                    if let Err(e) = self.fat.close(file) {
-                        result = Err(FsError::from(e.kind()));
+                    if let Err(e) = self.close_file(file) {
+                        result = Err(e);
                     }
                 }
             }
@@ -170,9 +176,29 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
         result
     }
 
+    /// Closes an engine file. When that fails the engine holds the file's slot until a sync succeeds, so remember
+    /// it and try at once; later requests retry through `reclaim` (a flaky card must not leak slots for good).
+    fn close_file(&mut self, file: File<'m>) -> Result<(), FsError> {
+        let result = self.fat.close(file).map_err(|e| FsError::from(e.kind()));
+        if result.is_err() {
+            self.needs_sync = true;
+            self.reclaim();
+        }
+        result
+    }
+
+    /// Best-effort sync after a failed close; a read-only mount or a still-failing card simply leaves it pending.
+    fn reclaim(&mut self) {
+        if self.needs_sync && self.fat.sync().is_ok() {
+            self.needs_sync = false;
+        }
+    }
+
     /// Flushes file sizes and FAT state; call before the card can be removed or power cut.
     pub fn sync(&mut self) -> Result<(), FsError> {
-        self.fat.sync().map_err(|e| e.kind().into())
+        let r = self.fat.sync().map_err(|e| FsError::from(e.kind()));
+        self.needs_sync = r.is_err() && self.needs_sync;
+        r
     }
 
     /// Gives the device back after writing everything.
@@ -253,6 +279,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
     /// Removes a file or an empty directory.
     pub fn remove(&mut self, cap: &Capability, path: &str) -> Result<(), FsError> {
         check(cap, path, true, true)?;
+        self.reclaim();
         let (dir, leaf) = self.parent(path)?;
         let m = self.fat.metadata(dir, leaf).map_err(|e| FsError::from(e.kind()))?;
         if m.file_type() == FileType::Dir {
@@ -266,6 +293,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
     pub fn rename(&mut self, cap: &Capability, from: &str, to: &str) -> Result<(), FsError> {
         check(cap, from, true, true)?;
         check(cap, to, true, true)?;
+        self.reclaim();
         let (fd, fname) = self.parent(from)?;
         let (td, tname) = self.parent(to)?;
         self.fat.rename(fd, fname, td, tname).map_err(|e| e.kind().into())
@@ -278,6 +306,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
             return Err(FsError::Denied);
         }
         check(cap, path, writes, true)?;
+        self.reclaim();
         let index = self.slots.iter().position(|s| s.file.is_none()).ok_or(FsError::TooManyOpen)?;
         let (dir, leaf) = self.parent(path)?;
         let o = OpenOptions::new();
@@ -334,7 +363,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
     pub fn close(&mut self, cap: &Capability, h: FileHandle) -> Result<(), FsError> {
         let i = self.slot(cap, h)?;
         let file = self.slots[i].file.take().ok_or(FsError::BadHandle)?;
-        self.fat.close(file).map_err(|e| e.kind().into())
+        self.close_file(file)
     }
 }
 

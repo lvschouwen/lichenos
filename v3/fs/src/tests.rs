@@ -482,3 +482,82 @@ fn capabilities_do_not_match_handles_of_another_mount() {
     assert_eq!(b.close(&ca, ha), Err(FsError::BadHandle));
     b.close(&cb, hb).unwrap();
 }
+
+/// A device whose writes can be switched off and on while a service holds it.
+struct Flaky {
+    ram: Ram,
+    fail: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl BlockDevice for Flaky {
+    fn sector_count(&self) -> u64 {
+        self.ram.sector_count()
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        self.ram.read_sectors(lba, buf)
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        if self.fail.get() {
+            return Err(BlockError::Io);
+        }
+        self.ram.write_sectors(lba, buf)
+    }
+}
+
+#[test]
+fn failed_close_does_not_leak_engine_slots() {
+    let fail = std::rc::Rc::new(std::cell::Cell::new(false));
+    let dev = Flaky { ram: formatted(32768, None), fail: fail.clone() };
+    let mut token = MountToken::new();
+    let mut fs = FsService::<Flaky, 2>::mount(dev, &mut token).unwrap();
+    let cap = fs.grant("/", Rights::READ_WRITE).unwrap();
+    for round in 0..4 {
+        let a = fs.open(&cap, "/a", OpenMode::Create).unwrap();
+        let b = fs.open(&cap, "/b", OpenMode::Create).unwrap();
+        fs.write(&cap, a, &pattern(3000)).unwrap();
+        fs.write(&cap, b, &pattern(3000)).unwrap();
+        fail.set(true);
+        assert!(fs.close(&cap, a).is_err(), "round {round}");
+        assert!(fs.close(&cap, b).is_err());
+        fail.set(false);
+    }
+    // The card works again: every request that needs an engine slot recovers it, nothing says TooManyOpen or Busy.
+    let c = fs.open(&cap, "/c", OpenMode::Create).unwrap();
+    fs.close(&cap, c).unwrap();
+    fs.remove(&cap, "/c").unwrap();
+    fs.rename(&cap, "/a", "/a2").unwrap();
+    // Revoke takes the same path.
+    let d = fs.grant("/", Rights::READ_WRITE).unwrap();
+    let h = fs.open(&d, "/d", OpenMode::Create).unwrap();
+    fs.write(&d, h, &pattern(100)).unwrap();
+    fail.set(true);
+    assert!(fs.revoke(d).is_err());
+    fail.set(false);
+    let e = fs.open(&cap, "/e", OpenMode::Create).unwrap();
+    fs.close(&cap, e).unwrap();
+}
+
+#[test]
+fn grub_style_mbr_is_not_taken_for_a_bare_volume() {
+    let (start, count) = (2048u64, 30_000u64);
+    let mut mbr = [0u8; SECTOR];
+    mbr[..3].copy_from_slice(&[0xEB, 0x63, 0x90]); // GRUB's jump
+    mbr[446 + 4] = 0x0C;
+    mbr[446 + 8..446 + 12].copy_from_slice(&(start as u32).to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&(count as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    assert_eq!(find_fat_partition(&mbr, 32768), Some(Partition { start, count }));
+    // A real boot sector (jump plus sane BPB) is still the bare volume.
+    let mut bpb = [0u8; SECTOR];
+    bpb[..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+    bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+    bpb[13] = 4;
+    bpb[14] = 1;
+    bpb[16] = 2;
+    bpb[510] = 0x55;
+    bpb[511] = 0xAA;
+    assert_eq!(find_fat_partition(&bpb, 32768), Some(Partition { start: 0, count: 32768 }));
+    bpb[13] = 3; // sectors per cluster not a power of two: not a volume, and no table either
+    assert_eq!(find_fat_partition(&bpb, 32768), None);
+}
