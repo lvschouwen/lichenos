@@ -55,7 +55,7 @@ All IPC goes through the router on core 0 (#624 decision 7): `kcore/src/ipc.rs` 
 
 ## Version and features
 
-- `ABI_VERSION` = 1. The kernel runs an image whose header version is in `ABI_VERSION_MIN..=ABI_VERSION` (`version::accepts`) and refuses anything else before a byte is copied.
+- `ABI_VERSION` = 2 (#749: the image header's place-len word; v1 images still run, as one place). The kernel runs an image whose header version is in `ABI_VERSION_MIN..=ABI_VERSION` (`version::accepts`) and refuses anything else before a byte is copied.
 - **Image header (#749):** little-endian u32 words: magic "LAPP", ABI version, entry, heap start, image end, and from `PLACE_LEN_ABI` on the place len, the length of the image's text and data regions (`image_header_len`). The entry follows the header (text + 24; text + 20 for an older image, which has no place len and is one place). In PSRAM the place len picks the group (`life::link_group`): 64 KiB << k for k = 0..3 (at most 512 KiB, #741 O3), at a place divisible by 2^k, and k > 0 only at places 8-15 (O4). `validate` refuses a place len that is not the slot's (`LoadError::PlaceLen`); the reaper refuses a start at any place of a live group (`LifeError::Busy`).
 - Within a version the ABI only grows. An app asks `ABI_QUERY(FEATURES)` for the groups of syscalls the running kernel has (`version::feat`). A kernel without ABI_QUERY answers ENOSYS, and `version::features_from` turns that into `BASE`. Only an incompatible change bumps `ABI_VERSION`.
 - Other ABI_QUERY selectors: VERSION, MSG_MAX, SERVICE_VERSION(service) = min << 8 | cur (`msg::service_versions`).
