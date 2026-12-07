@@ -174,7 +174,7 @@ fn framebuffer() -> Option<video::Source> {
 
 /// Bring the display path up as far as this stage goes. Never stops the kernel.
 pub fn up() {
-    c6();
+    crate::c6::boot_release();
     let Some(src) = framebuffer() else {
         kcheck!("disp.state", Fail, "off (fb), DSI untouched");
         kprintln!("kernel: display off (fb), console only");
@@ -250,16 +250,6 @@ pub fn poll() {
             *w = None;
         }
     }
-}
-
-/// The C6 boots its own flash image, which lights the backlight (GPIO15, 30 %) as its first action, before any P4
-/// traffic (display-spec 1c; owner decision (a), 2026-12-03). Its radio services idle until the P4 configures them,
-/// which this kernel never does. The same release and rows as the check images.
-fn c6() {
-    hw::c6::release();
-    let (strap, en) = (hw::c6::strap_level(), hw::c6::en_level());
-    kcheck!("c6.strap", if strap { Pass } else { Fail }, "gpio13 level={}", strap as u8);
-    kcheck!("c6.en", if en { Pass } else { Fail }, "gpio12 level={}", en as u8);
 }
 
 /// Row ids for the panel commands stage 2 sends.

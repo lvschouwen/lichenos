@@ -1,0 +1,75 @@
+use super::*;
+
+#[test]
+fn the_c6_verbs_parse() {
+    assert_eq!(parse("c6 info"), Ok(C6Cmd::Info));
+    assert_eq!(parse("c6 write c6img"), Ok(C6Cmd::WriteC6img));
+    assert_eq!(parse("c6 status"), Ok(C6Cmd::Status));
+    assert_eq!(parse("c6 sdio"), Ok(C6Cmd::Sdio));
+}
+
+#[test]
+fn malformed_c6_lines_are_refused_with_a_reason() {
+    use ParseError::*;
+    let cases: [(&str, ParseError); 9] = [
+        ("c6", MissingArg),
+        ("c6 flash", UnknownCommand),
+        ("c6 backup", UnknownCommand),
+        ("c6 info now", ExtraArgs),
+        ("c6 write", MissingArg),
+        ("c6 write staged", BadSource),
+        ("c6 write c6img now", ExtraArgs),
+        ("c6  info", UnknownCommand),
+        ("ver", UnknownCommand),
+    ];
+    for (l, e) in cases {
+        assert_eq!(parse(l), Err(e), "{l}");
+    }
+    assert!(!is_c6("c6x info") && !is_c6("ver") && is_c6("c6") && is_c6("c6 info"));
+}
+
+#[test]
+fn the_c6_grammar_does_not_touch_the_660_console() {
+    // prod's console knows no c6 verb: its grammar and help text are unchanged by this module
+    assert_eq!(crate::console::parse("c6 info", 9), Err(crate::console::ParseError::UnknownCommand));
+}
+
+#[test]
+fn refusals_follow_the_rules() {
+    let idle = State::new();
+    let busy = State { busy: true, ..idle };
+    let dirty = State { c6: C6State::Dirty, ..idle };
+    let cases: [(C6Cmd, &State, Result<(), &str>); 8] = [
+        (C6Cmd::Info, &idle, Ok(())),
+        (C6Cmd::Info, &busy, Err("busy")),
+        (C6Cmd::WriteC6img, &busy, Err("busy")),
+        (C6Cmd::Sdio, &busy, Err("busy")),
+        (C6Cmd::Status, &busy, Ok(())),
+        (C6Cmd::Sdio, &dirty, Err("c6_dirty")),
+        (C6Cmd::WriteC6img, &dirty, Ok(())),
+        (C6Cmd::Info, &dirty, Ok(())),
+    ];
+    for (c, s, want) in cases {
+        assert_eq!(check(&c, s), want, "{c:?} in {s:?}");
+    }
+}
+
+#[test]
+fn a_dirty_c6_is_released_only_by_a_write_that_verified() {
+    use C6State::*;
+    // (prev, writes, ok, job_dirty) -> after
+    let cases = [
+        (Running, false, true, false, Running),
+        (Running, false, false, false, Running), // a failed read leaves the flash as it was
+        (Dirty, false, true, false, Dirty),      // c6 info on a dirty C6: held
+        (Dirty, false, false, false, Dirty),
+        (Dirty, true, false, false, Dirty), // a write that failed before its first FLASH_BEGIN
+        (Running, true, false, false, Running),
+        (Running, true, false, true, Dirty), // a write that failed after an erase
+        (Dirty, true, true, false, Running), // a write that verified
+        (Rom, true, true, false, Running),
+    ];
+    for (prev, writes, ok, dirty, want) in cases {
+        assert_eq!(after_rom(prev, writes, ok, dirty), want, "{prev:?} writes={writes} ok={ok} dirty={dirty}");
+    }
+}

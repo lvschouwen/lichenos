@@ -1,0 +1,32 @@
+//! The C6 coprocessor's side of the kernel (#720): its strap (GPIO13) and EN (GPIO12) lines, UART1 and SDIO slot 1,
+//! all owned by core 0. Kernel-internal: no syscall, capability or app path reaches any of it.
+//!
+//! - **prod:** `boot_release` lets the C6 boot its own flash at power-on (moved here from the display service).
+//! - **`c6-dev`** (a dev kernel image, `kernel-c6-dev.bin`, never the prod image; check.sh keeps its symbols and texts
+//!   out of every other image): the C0 commands on the local console (`c6 info|write c6img|status|sdio`, grammar in
+//!   `lichen_kcore::c6bench`), driven from core 0's serve loop with a time budget per pass (`bench`). Prod gets no
+//!   C6-write command (owner Q1, 2026-12-06).
+use crate::kcheck;
+use crate::platform::hw;
+use lichen_kcore::check::Verdict::{Fail, Pass};
+
+#[cfg(feature = "c6-dev")]
+mod bench;
+#[cfg(feature = "c6-dev")]
+mod jobs;
+#[cfg(feature = "c6-dev")]
+mod link;
+#[cfg(feature = "c6-dev")]
+mod sdio;
+#[cfg(feature = "c6-dev")]
+pub use bench::{console_poll, poll};
+
+/// The C6 boots its own flash image, which lights the backlight (GPIO15, 30 %) as its first action, before any P4
+/// traffic (display-spec 1c; owner decision (a), 2026-12-03). Its radio services idle until the P4 configures them,
+/// which this kernel never does. The same release and rows as the check images.
+pub fn boot_release() {
+    hw::c6::release();
+    let (strap, en) = (hw::c6::strap_level(), hw::c6::en_level());
+    kcheck!("c6.strap", if strap { Pass } else { Fail }, "gpio13 level={}", strap as u8);
+    kcheck!("c6.en", if en { Pass } else { Fail }, "gpio12 level={}", en as u8);
+}

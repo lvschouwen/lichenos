@@ -37,6 +37,9 @@ pub(super) fn serve(l: &mut Link) -> ! {
         }
         platform::console_pump();
         crate::diag::poll();
+        // The c6 bench (#720, bench image only): a ROM job's pass, its bounded work and the C6 boot-log copy.
+        #[cfg(feature = "c6-dev")]
+        crate::c6::poll();
         #[cfg(feature = "gfx-bench")]
         let w0 = crate::timebase::now_us();
         let before = crate::csr::mcycle() as u32;

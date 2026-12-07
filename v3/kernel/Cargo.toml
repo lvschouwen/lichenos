@@ -59,6 +59,11 @@ display-bench = ["esp32p4"]
 # Load-ram only: the boot-time passes can outlast the stage's 10 s handover RWDT on a flashed boot (review-701 L5).
 gfx-bench = ["esp32p4", "test-apps"]
 gfx-bench-l2-64 = ["gfx-bench"]
+# The #720 C6 dev image (prod + this, `./build.sh esp32p4 c6-dev`, a dev kernel for a slot, never the prod image):
+# the `c6 ...` console commands (info, write c6img, status, sdio) through the C6's ROM loader and SDIO slot 1, the
+# c6img partition read. Held to the load window (175,056 B); check.sh keeps its symbols and texts out of every other
+# image. Prod gets no C6-write command (owner Q1).
+c6-dev = ["esp32p4", "boot-core/c6img"]
 
 [dependencies]
 # The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates), and

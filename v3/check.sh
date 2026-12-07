@@ -56,6 +56,8 @@ step "release build: esp32p4 display-bench (the #684 display stop bench image)"
 ./build.sh esp32p4 display-bench
 step "release build: esp32p4 gfx-bench (the #689 graphics bench images: prod's 128 B L2 lines, and 64 B, #701)"
 ./build.sh esp32p4 gfx-bench
+step "release build: esp32p4 c6-dev (the #720 C6 dev image: c6 info, write c6img, status, sdio)"
+./build.sh esp32p4 c6-dev
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -86,7 +88,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -166,7 +168,7 @@ if ! grep -q "$ct_syms" <<<"$ct_nm" || ! grep -aq 'crash test' target/lichen/esp
   echo "guard self-test failed: the crash-test image shows no crash-test symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-health-bench kernel-display-bench kernel-gfx-bench; do
+for k in kernel kernel-check-a kernel-check-b kernel-health-bench kernel-display-bench kernel-gfx-bench kernel-c6-dev; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -q "$ct_syms" <<<"$k_nm" || grep -aq 'crash test' target/lichen/esp32p4/$k.bin; then
@@ -199,7 +201,8 @@ if ! grep -q "$db_syms" <<<"$db_nm" || ! grep -aq "$db_text" target/lichen/esp32
   echo "guard self-test failed: the display-bench image shows no stop_bench symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-gfx-bench; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-gfx-bench \
+  kernel-c6-dev; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -q "$db_syms" <<<"$k_nm" || grep -aq "$db_text" target/lichen/esp32p4/$k.bin; then
@@ -222,7 +225,8 @@ for g in kernel-gfx-bench kernel-gfx-bench-l2-64; do
     exit 1
   fi
 done
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench; do
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench \
+  kernel-c6-dev; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -Eq "$gb_syms" <<<"$k_nm" || grep -aq "$gb_text" target/lichen/esp32p4/$k.bin; then
@@ -232,6 +236,27 @@ for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-ben
 done
 echo "gfx-bench: only in kernel-gfx-bench and kernel-gfx-bench-l2-64"
 
+step "c6-dev stays out of every other image (#720)"
+# The C6 dev commands: their module's symbols (the ROM pump, the jobs, the SDIO bring-up, the ROM session of #719 that
+# only they drive) and their write record text in the loaded image. Prod keeps only boot_release and its c6.* rows.
+c6_syms='c6::(bench|jobs|link|sdio)::|c6rom::Session'
+c6_text='c6write parts='
+c6_nm=$("$NM" -C target/lichen/esp32p4/kernel-c6-dev.elf)
+if ! grep -Eq "$c6_syms" <<<"$c6_nm" || ! grep -aq "$c6_text" target/lichen/esp32p4/kernel-c6-dev.bin; then
+  echo "guard self-test failed: the c6-dev image shows no c6 dev symbol or text" >&2
+  exit 1
+fi
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64; do
+  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
+  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if grep -Eq "$c6_syms" <<<"$k_nm" || grep -aq "$c6_text" target/lichen/esp32p4/$k.bin; then
+    echo "c6-dev code in $k" >&2
+    exit 1
+  fi
+done
+echo "c6-dev: only in kernel-c6-dev"
+
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.
 hs_text='hostile.summary'
@@ -240,7 +265,7 @@ if ! grep -aq "$hs_text" target/lichen/esp32p4/kernel-check-b.bin; then
   exit 1
 fi
 for k in kernel kernel-check-a kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-  kernel-gfx-bench kernel-gfx-bench-l2-64; do
+  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev; do
   if grep -aq "$hs_text" target/lichen/esp32p4/$k.bin; then
     echo "hostile suite in $k" >&2
     exit 1
@@ -253,7 +278,7 @@ step "each image wants its own L2 line (#701, 689-review-trunk L1, review-701 L7
 # 128 B; only kernel-gfx-bench-l2-64 wants 64 B. Differing bytes alone could be feature-hash noise.
 want128='want 256 KB / 128 B lines'
 want64='want 256 KB / 64 B lines'
-for k in kernel kernel-check-a kernel-check-b kernel-gfx-bench kernel-gfx-bench-l2-64; do
+for k in kernel kernel-check-a kernel-check-b kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev; do
   b=target/lichen/esp32p4/$k.bin
   if [ $k = kernel-gfx-bench-l2-64 ]; then have=$want64; lack=$want128; else have=$want128; lack=$want64; fi
   if ! grep -aqF "$have" "$b" || grep -aqF "$lack" "$b"; then
@@ -261,21 +286,21 @@ for k in kernel kernel-check-a kernel-check-b kernel-gfx-bench kernel-gfx-bench-
     exit 1
   fi
 done
-echo "L2 line: 128 B in prod, check-a/b and kernel-gfx-bench; 64 B only in kernel-gfx-bench-l2-64"
+echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench and kernel-c6-dev; 64 B only in kernel-gfx-bench-l2-64"
 
 step "image check (RAM-only, inside the limits), both profiles"
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-  kernel-gfx-bench kernel-gfx-bench-l2-64; do
+  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
-    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ]; then limit=(--prod); fi
+    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ]; then limit=(--prod); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
 done
-python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/{kernel,kernel-crash-test,kernel-crash-test-late,kernel-display-bench}.elf # #711: no test app in the flash images
+python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/{kernel,kernel-crash-test,kernel-crash-test-late,kernel-display-bench,kernel-c6-dev}.elf # #711: no test app in the flash images
 rc=0; python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/kernel-health-bench.elf >/dev/null || rc=$?
 [ $rc -eq 1 ] || { echo "core-apps rule self-test failed: kernel-health-bench.elf carries test apps and must exit 1 (got $rc)" >&2; exit 1; }
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram
@@ -300,7 +325,8 @@ for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check-a
   echo "$img"
   "$SYSROOT_BIN/llvm-size" "$img"
 done
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622; do
+# kernel-c6-dev (#720): the load window is its limit, like every image's
+for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-c6-dev; do
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x2ABD0 = 175056, #658)"
 done
 

@@ -249,6 +249,12 @@ impl Session {
         self.baud
     }
 
+    /// The op whose reply is awaited, if a request is in flight (#720: the kernel's UART pump runs a little past its
+    /// budget for a READ_FLASH_SLOW reply, whose 64 data bytes could otherwise overflow the RX FIFO between passes).
+    pub fn waiting(&self) -> Option<Op> {
+        self.waiting
+    }
+
     /// Has an `Info` job passed (flash jobs allowed)?
     pub fn verified(&self) -> bool {
         self.verified

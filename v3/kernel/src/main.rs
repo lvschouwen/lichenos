@@ -73,6 +73,10 @@ mod reaper;
 // procmgr (the apps and core 1's supervisor).
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod prod;
+// The C6's control lines, UART1 and SDIO (#720): prod releases the C6 at boot; the `c6-dev` image adds the console
+// commands info, write c6img, status and sdio. Never in a check image.
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+mod c6;
 
 // check: the isolation harness (#607, #613) on both platforms, and the ESP32-P4 bring-up rows with their own trap
 // path (mtrap), process stages and bench operations. Never in prod.

@@ -20,6 +20,8 @@
 #                                kernel-gfx-bench.bin (prod's L2, 128 B lines, #701) and kernel-gfx-bench-l2-64.bin
 #                                (the ROM's 64 B lines, for comparison). Load-ram only, never flashed: its boot-time
 #                                hammer can outlast the stage's 10 s handover RWDT (review-701 L5)
+#   ./build.sh esp32p4 c6-dev    prod plus the #720 C6 dev commands (a dev kernel for a slot, never the prod image):
+#                                target/lichen/esp32p4/kernel-c6-dev.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -122,7 +124,8 @@ else
     display-bench) kernel display-bench esp32p4,display-bench kernel-display-bench ;;
     gfx-bench) kernel gfx-bench esp32p4,gfx-bench kernel-gfx-bench
       kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64 kernel-gfx-bench-l2-64 ;;
+    c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench or gfx-bench)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench or c6-dev)" >&2; exit 2 ;;
   esac
 fi

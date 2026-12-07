@@ -576,6 +576,16 @@ pub mod sdmmc {
         (rf_pwc | SDIO_PLL_XPD, hp_clk_ctrl | SDIO_PLL_CLK_EN)
     }
 
+    /// HP_SYS_CLKRST ANA_PLL_CTRL0 bit 4, REG_SDIO_PLL_CAL_END (rev-722 L4, carried by #720): read it after `configure`
+    /// powered the SDIO PLL and log it at the S7a bench. If it rises on rev 1, `configure` gets a bounded poll on it.
+    pub const SDIO_PLL_CAL_END: u32 = 1 << 4;
+
+    /// Whether the SDIO PLL reports its calibration ended (`SDIO_PLL_CAL_END`). Read only.
+    pub fn sdio_pll_cal_end() -> bool {
+        // SAFETY: a read of an HP_SYS_CLKRST status register, no side effects.
+        unsafe { read32(super::ANA_PLL_CTRL0) & SDIO_PLL_CAL_END != 0 }
+    }
+
     /// Power the 200 MHz SDIO PLL and open its clocks (sdmmc_ll_enable_sdio_pll). Other domains: PMU_RF_PWC and
     /// HP_CLK_CTRL are read-modify-written in the SDIO bits only; PMU_IMM_HP_CK_POWER gets the SDIO triggers with its
     /// two R/W bits kept (`imm_word`). Never switched off again: the PLL feeds nothing else.
@@ -632,6 +642,8 @@ pub mod sdmmc {
             assert_eq!(CTRL01, 0x500E_6034); // HP_SYS_CLKRST_PERI_CLK_CTRL01_REG
             assert_eq!(CTRL02, 0x500E_6038);
             assert_eq!(LP_RST_CTRL, 0x5011_1000 + 0x4C); // LP_CLKRST_HP_SDMMC_EMAC_RST_CTRL_REG
+                                                         // rev-722 L4: HP_SYS_CLKRST_ANA_PLL_CTRL0_REG, REG_SDIO_PLL_CAL_END bit 4
+            assert_eq!((crate::clock::ANA_PLL_CTRL0, SDIO_PLL_CAL_END), (0x500E_60BC, 1 << 4));
         }
         #[test]
         fn pll_and_phase_registers_match_the_v1_headers() {

@@ -26,13 +26,14 @@ use crate::smp::Link;
 use crate::{kprintln, psram};
 use lichen_kcore::console::{
     self as con, Action, BootInfo as BootView, ClockInfo, Command, FaultRecord, IpcInfo, PoolInfo, ProcInfo, ProcState,
-    Rx, Snapshot, VersionInfo, WdtInfo,
+    Snapshot, VersionInfo, WdtInfo,
 };
 use lichen_kcore::life::{LifeError, Snap};
 use lichen_kcore::procdiag::{self as pd, FaultLog, Step};
 use lichen_kcore::sched::End;
 
 /// RX bytes taken per `poll`: bounds the time spent here when the host streams.
+#[cfg(not(feature = "c6-dev"))]
 const RX_BURST: usize = 64;
 /// Production clocks (prod::boot: CPU 360 MHz, PSRAM 120 MHz).
 const CPU_HZ: u32 = 360_000_000;
@@ -61,7 +62,8 @@ struct Desk {
     peak: usize,
 }
 
-static RX: Global<Rx> = Global::new(Rx::new());
+#[cfg(not(feature = "c6-dev"))]
+static RX: Global<con::Rx> = Global::new(con::Rx::new());
 static DESK: Global<Desk> = Global::new(Desk {
     req: pd::Desk::new(UNTAKEN_ROUNDS, GATHER_ROUNDS),
     faults: FaultLog::new(),
@@ -79,9 +81,27 @@ fn desk() -> &'static mut Desk {
 /// Poll the console: assemble received bytes into lines and answer each complete one. Core 0, outside a trap.
 pub fn poll() {
     age_posted();
-    // SAFETY: core 0's service loop is the only caller; the reference ends with this call and no reply path re-enters.
-    let rx = unsafe { RX.get() };
-    rx.poll(RX_BURST, MAX_PROCS as u8, hw::uart::get_byte, act);
+    // The c6 dev image (#720) reads UART0 itself (this console's parser knows no c6 verb, and prod's must not) and
+    // hands every line that is not a c6 command to `line`.
+    #[cfg(feature = "c6-dev")]
+    crate::c6::console_poll();
+    #[cfg(not(feature = "c6-dev"))]
+    {
+        // SAFETY: core 0's service loop is the only caller; the reference ends with this call and no reply path
+        // re-enters.
+        let rx = unsafe { RX.get() };
+        rx.poll(RX_BURST, MAX_PROCS as u8, hw::uart::get_byte, act);
+    }
+}
+
+/// A line (or a dropped line's reason) from the c6 dev console (#720), answered as `Rx::poll` would.
+#[cfg(feature = "c6-dev")]
+pub fn line(l: Result<&str, &'static str>) {
+    act(match l.map(|l| con::parse(l, MAX_PROCS as u8)) {
+        Ok(Ok(c)) => Action::Do(c),
+        Ok(Err(e)) => Action::Reject(e.reason()),
+        Err(r) => Action::Reject(r),
+    });
 }
 
 fn age_posted() {
