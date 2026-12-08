@@ -307,7 +307,7 @@ pub fn flush(k: &mut Kernel) {
             // the direct way has no service loop: a deferred reply or signal is collected here, not at the next call (#753 L5)
             // (only with a connection: as `serve::poll`, a trap on a badge with no service stays as cheap as before)
             direct(k, |hub, port| {
-                if hub.router.connections() != 0 {
+                if hub.router.connections() != 0 || hub.router.signals_pending() {
                     hub.router.poll(&mut hub.svc, port);
                 }
             });
@@ -508,7 +508,7 @@ pub mod serve {
         }
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
-        if hub.router.connections() != 0 {
+        if hub.router.connections() != 0 || hub.router.signals_pending() {
             hub.router.poll(&mut hub.svc, &mut Mail { l });
         }
     }

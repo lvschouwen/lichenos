@@ -354,9 +354,30 @@ struct Conn {
     /// A signal is wanted (`want`) or was sent and not yet pulled (`sent`): one OP_SIGNAL per pull at most.
     want: bool,
     sent: bool,
+    /// The service ended (`service_ended`): every call answers EPIPE until the client closes the connection.
+    dead: bool,
 }
-const CONN0: Conn =
-    Conn { used: false, gen: 0, service: 0, client: 0, pid: 0, badge: 0, caps: 0, want: false, sent: false };
+const CONN0: Conn = Conn {
+    used: false,
+    gen: 0,
+    service: 0,
+    client: 0,
+    pid: 0,
+    badge: 0,
+    caps: 0,
+    want: false,
+    sent: false,
+    dead: false,
+};
+
+/// An app endpoint's readiness signal (EP_BIND): `want` a message or notice waits with no receiver, `sent` it was
+/// signalled and no IPC_RECV has come since (one signal per receive, like a connection's per pull).
+#[derive(Clone, Copy, Debug, Default)]
+struct EpSig {
+    id: u32,
+    want: bool,
+    sent: bool,
+}
 
 /// The router for `P` client places.
 pub struct Router<const P: usize> {
@@ -367,6 +388,7 @@ pub struct Router<const P: usize> {
     /// Each endpoint's peers, for PEER_CLOSED (`peers`).
     peers: [peers::Peers; EP_MAX],
     seq: u32,
+    sig: [EpSig; EP_MAX],
     /// Service handles `poll` had no slot to hand back to `Services::rejected` (never expected: one slot per place).
     lost: u32,
 }
@@ -396,6 +418,7 @@ impl<const P: usize> Router<P> {
             closed: [0; EP_MAX],
             peers: [peers::Peers::EMPTY; EP_MAX],
             seq: 0,
+            sig: [EpSig { id: 0, want: false, sent: false }; EP_MAX],
             lost: 0,
         }
     }
@@ -418,6 +441,8 @@ impl<const P: usize> Router<P> {
             let pe = at!((*p).peers).cast::<peers::Peers>();
             (0..EP_MAX).for_each(|i| pe.add(i).write(peers::Peers::EMPTY));
             at!((*p).seq).write(0);
+            let sg = at!((*p).sig).cast::<EpSig>();
+            (0..EP_MAX).for_each(|i| sg.add(i).write(EpSig { id: 0, want: false, sent: false }));
             at!((*p).lost).write(0);
         }
     }
@@ -485,6 +510,10 @@ impl<const P: usize> Router<P> {
     }
 
     fn recv(&mut self, p: usize, id: u32, rx: Rx, port: &mut impl Port) {
+        // the receive is the pull of an EP_BIND signal: the next message may signal again
+        if let Some(g) = self.sig.get_mut(ep_index(id)).filter(|g| g.id == id) {
+            g.sent = false;
+        }
         self.park(p, W::Recv { id, rx });
         self.match_ep(id, port);
         if rx.poll && matches!(self.waits[p].w, W::Recv { .. }) {
@@ -492,8 +521,23 @@ impl<const P: usize> Router<P> {
         }
     }
 
-    /// Pair the oldest sender of endpoint `id` with its oldest receiver, as long as both exist and the message fits.
+    /// Pair what waits on endpoint `id`, then signal its bound notification bit if something is left with no receiver.
     fn match_ep(&mut self, id: u32, port: &mut impl Port) {
+        self.pair(id, port);
+        let left = self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id))
+            || self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)).is_some();
+        let waiting = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)).is_some();
+        if let (true, false, Some(g)) = (left, waiting, self.sig.get_mut(ep_index(id))) {
+            if g.id != id {
+                *g = EpSig { id, ..EpSig::default() };
+            }
+            g.want = true;
+            self.flush_signals(port);
+        }
+    }
+
+    /// Pair the oldest sender of endpoint `id` with its oldest receiver, as long as both exist and the message fits.
+    fn pair(&mut self, id: u32, port: &mut impl Port) {
         loop {
             // PEER_CLOSED notices go before any message
             if self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id)) {
@@ -618,6 +662,7 @@ impl<const P: usize> Router<P> {
             caps: who.caps,
             want: false,
             sent: false,
+            dead: false,
         };
         port.answer(p, Answer::err((CONN_BIT | (gen as u32) << 8 | i as u32) as isize));
     }
@@ -649,6 +694,9 @@ impl<const P: usize> Router<P> {
         let Some(i) = self.conn_of(id).filter(|&i| self.conns[i].client as usize == p) else {
             return port.answer(p, Answer::back(err::EBADF, moved));
         };
+        if self.conns[i].dead {
+            return port.answer(p, Answer::back(err::EPIPE, moved));
+        }
         // a call is the pull: the next signal may go out
         self.conns[i].sent = false;
         let info = self.info(i, who);
@@ -737,7 +785,18 @@ impl<const P: usize> Router<P> {
         self.flush_signals(port);
     }
 
+    /// Whether a signal still waits for room (`flush_signals`): the caller keeps polling the router while so.
+    pub fn signals_pending(&self) -> bool {
+        self.conns.iter().any(|c| c.used && c.want && !c.sent) || self.sig.iter().any(|g| g.want && !g.sent)
+    }
+
     fn flush_signals(&mut self, port: &mut impl Port) {
+        // an endpoint's readiness (EP_BIND): its id is signalled like a connection's (the client hart finds the bind)
+        for g in self.sig.iter_mut().filter(|g| g.want && !g.sent) {
+            if port.signal(0, g.id) {
+                (g.want, g.sent) = (false, true);
+            }
+        }
         for i in 0..CONN_MAX {
             let c = self.conns[i];
             if c.used && c.want && !c.sent && port.signal(c.client as usize, CONN_BIT | (c.gen as u32) << 8 | i as u32)
@@ -784,11 +843,11 @@ impl<const P: usize> Router<P> {
         }
         // PEER_CLOSED for every endpoint it sent on; a receiver already waiting gets its notice now
         self.peers.iter_mut().for_each(|t| t.ended(p));
-        for r in 0..P {
-            if let W::Recv { id, .. } = self.waits[r].w {
-                if self.peers[ep_index(id)].pending(id) {
-                    self.match_ep(id, port);
-                }
+        // (an endpoint nobody waits on signals its bound bit, EP_BIND)
+        for i in 0..EP_MAX {
+            let id = self.peers[i].id();
+            if id != 0 && self.peers[i].pending(id) {
+                self.match_ep(id, port);
             }
         }
     }
@@ -807,6 +866,9 @@ impl<const P: usize> Router<P> {
         if let Some(t) = self.peers.get_mut(ep_index(id)) {
             t.clear(id);
         }
+        if let Some(g) = self.sig.get_mut(ep_index(id)) {
+            *g = EpSig::default();
+        }
         for p in 0..P {
             if let W::Send { id: i, moved, .. } = self.waits[p].w {
                 if i == id {
@@ -816,12 +878,32 @@ impl<const P: usize> Router<P> {
         }
     }
 
+    /// Service `service` ended (a user-mode service's process died or restarts): its held calls answer EPIPE with the
+    /// callers' handles back, every connection to it is dead (each client's next call answers EPIPE; the client
+    /// closes it and connects again), and each connection's bound bit is signalled so a client that waits learns of
+    /// it without a call.
+    pub fn service_ended(&mut self, service: u16, svc: &mut impl Services, port: &mut impl Port) {
+        for p in 0..P {
+            if let W::Held { conn, .. } = self.waits[p].w {
+                if self.conns[conn as usize].service == service {
+                    self.cancel(p, self.waits[p].tag, err::EPIPE, svc, port);
+                }
+            }
+        }
+        for c in self.conns.iter_mut().filter(|c| c.used && c.service == service) {
+            (c.dead, c.want, c.sent) = (true, true, false);
+        }
+        self.flush_signals(port);
+    }
+
     /// Connection `id`'s last handle is gone: the service hears of it (`Services::closed`) and the id dies.
     pub fn disconnect(&mut self, id: u32, svc: &mut impl Services) {
         if let Some(i) = self.conn_of(id) {
             let c = self.conns[i];
             let info = ConnInfo { conn: i as u8, client: c.client, pid: c.pid, badge: c.badge, caps: c.caps };
-            svc.closed(c.service, &info);
+            if !c.dead {
+                svc.closed(c.service, &info);
+            }
             self.conns[i] = Conn { gen: c.gen, ..CONN0 };
         }
     }
@@ -838,6 +920,7 @@ impl<const P: usize> Router<P> {
             }
         }
         self.closed = [0; EP_MAX];
+        self.sig = [EpSig::default(); EP_MAX];
     }
 }
 

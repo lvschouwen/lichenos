@@ -218,6 +218,16 @@ impl<O: Os> Endpoint<O> {
     fn ipc(&self, nr: usize, send: &[u8], recv: &mut [u8], moved: Move, timeout: u32) -> Result<Received> {
         self.0.os.ipc(nr, self.0.h, Io { send, recv, moved, token: 0, timeout })
     }
+    /// Signal bit `bit` of `notify` when a message waits and nobody receives, at most once until the next `recv`
+    /// (EP_BIND, #766). The bit is also raised now, since a message may be queued already: wait on `notify`, then
+    /// `recv` with timeout 0 until it says TIMEDOUT. A bit names one source; binding again replaces.
+    pub fn bind(&self, notify: &Notify<O>, bit: u32) -> Result<()> {
+        self.0.os.int(sys::EP_BIND, [self.0.h as usize, notify.0.h as usize, bit as usize, 0]).map(drop)
+    }
+    /// Drops the binding.
+    pub fn unbind(&self) -> Result<()> {
+        self.0.os.int(sys::EP_BIND, [self.0.h as usize, 0, 0, 0]).map(drop)
+    }
     pub fn send(&self, msg: &[u8]) -> Result<()> {
         self.ipc(sys::IPC_SEND, msg, &mut [], None, 0).map(drop)
     }
@@ -263,6 +273,44 @@ mod tests {
     use super::*;
     use crate::mock::MockOs;
     use std::vec::Vec;
+
+    /// #766: a server waits on its own endpoint, a timer and a service connection with one `Notify::wait`, then
+    /// pulls each source until it is dry. No polling loop, no task per source.
+    #[test]
+    fn one_wait_serves_an_endpoint_a_timer_and_a_connection() {
+        use crate::abi::svc::id;
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, _| Vec::new().into());
+        let n = Notify::new(&os).unwrap();
+        let ep = Endpoint::new(&os).unwrap();
+        let t = Timer::new(&n, 1 << 1).unwrap();
+        let client = crate::client::Client::connect(&os, id::INPUT, Some((&n, 2))).unwrap();
+        let _ = client;
+        ep.bind(&n, 0).unwrap();
+        let mut buf = [0u8; 16];
+        // the bind raised its bit once: pull dry, nothing else is ready
+        assert_eq!(n.wait(calls::TIMEOUT_FOREVER), Ok(1 << 0));
+        assert_eq!(ep.recv(&mut buf, 0).unwrap_err(), Error::TIMEDOUT);
+        // all three sources fire while the server is busy; one wait reports them together
+        t.set(os.syscalls().len() as u64 + 10, 0).unwrap();
+        os.advance(100);
+        os.inject(ep.0.raw(), b"hi");
+        os.inject(ep.0.raw(), b"again");
+        os.signal_service(id::INPUT);
+        assert_eq!(n.wait(calls::TIMEOUT_FOREVER), Ok(1 << 0 | 1 << 1 | 1 << 2));
+        assert_eq!(ep.recv(&mut buf, 0).unwrap().len, 2);
+        assert_eq!(ep.recv(&mut buf, 0).unwrap().len, 5);
+        assert_eq!(ep.recv(&mut buf, 0).unwrap_err(), Error::TIMEDOUT, "dry");
+        // a bit names one source; unbinding frees it
+        let other = Endpoint::new(&os).unwrap();
+        assert_eq!(other.bind(&n, 0).unwrap_err(), Error(crate::abi::err::EBUSY));
+        assert_eq!(other.bind(&n, 2).unwrap_err(), Error(crate::abi::err::EBUSY), "the connection's bit");
+        ep.unbind().unwrap();
+        other.bind(&n, 0).unwrap();
+        // a WAIT-only notification cannot be a source
+        let w = Notify(n.0.dup(rights::WAIT).unwrap());
+        assert_eq!(other.bind(&w, 5).unwrap_err(), Error::PERM);
+    }
 
     #[test]
     fn drop_closes_and_into_raw_does_not() {

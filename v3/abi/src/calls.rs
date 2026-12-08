@@ -101,6 +101,9 @@ pub const TABLE: [Call; sys::COUNT] = [
     // the service signals bit `bit` of `notify` when it has something to pull (signal then pull, abi.md); notify 0:
     // no events (`svc_connect_args`)
     h_opt(c(sys::SVC_CONNECT, "svc_connect(service, notify, bit) -> endpoint", 3, Handle, feat::SVC), 1, Some(Notify), SIGNAL),
+    // the endpoint is the gated handle (RECV); its notification (`nfy`, SIGNAL, 0 unbinds) is checked by the handler,
+    // so the table keeps one handle per call. Same arguments rules as SVC_CONNECT (`svc_connect_args`).
+    h(c(sys::EP_BIND, "ep_bind(ep, nfy, bit)", 3, Value, feat::IPC), 0, Some(Endpoint), RECV),
 ];
 
 /// The right `IpcDesc::send_handle` must hold (on top of the call's own); see `rights::derive`.
@@ -114,7 +117,7 @@ pub const NOTIFY_BITS: u32 = 0x00FF_FFFF;
 /// SVC_CONNECT's `bit` is an index below this.
 pub const NOTIFY_BIT_COUNT: u32 = NOTIFY_BITS.count_ones();
 
-/// SVC_CONNECT's argument check (review L8). `notify` 0 means "no events" (the app only calls; it never learns of
+/// SVC_CONNECT's and EP_BIND's argument check (review L8). `notify` 0 means "no events" (the app only calls; it never learns of
 /// service events) and then `bit` must be 0. Otherwise `bit` is below NOTIFY_BIT_COUNT, else EINVAL. The kernel then
 /// checks state this cannot see: `notify` holds SIGNAL (`TABLE`), and no other connection of the caller already uses
 /// that bit of that notification (EBUSY), so one bit always names one connection.

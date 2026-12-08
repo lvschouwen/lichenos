@@ -81,6 +81,11 @@ impl Peers {
         }
     }
 
+    /// The endpoint id this table belongs to (0: never used).
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+
     /// Whether the endpoint `id` has a notice for its next receive.
     pub fn pending(&self, id: u32) -> bool {
         self.id == id && (self.lost || self.peers.iter().any(|p| p.state == State::Closed))

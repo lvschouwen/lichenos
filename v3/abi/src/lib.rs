@@ -89,8 +89,10 @@ pub mod sys {
     pub const IPC_CALL: usize = 28;
     pub const IPC_REPLY: usize = 29;
     pub const SVC_CONNECT: usize = 30;
+    /// #766: bind an endpoint's readiness to a notification bit.
+    pub const EP_BIND: usize = 31;
     /// One past the highest number; everything at or above is ENOSYS.
-    pub const COUNT: usize = 31;
+    pub const COUNT: usize = 32;
 }
 
 pub mod err {

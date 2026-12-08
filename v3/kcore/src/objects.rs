@@ -566,10 +566,47 @@ impl<const P: usize> Objects<P> {
             u.endpoint += 1;
         }
     }
-    /// The router signals connection `conn`: its bound bit, if it has one.
+    /// EP_BIND (#766): app endpoint `ep` (RECV, checked by the gate) signals bit `bit` of `notify` when a message or
+    /// notice waits and nobody is receiving, at most once until its next IPC_RECV. `notify` None unbinds. A rebind
+    /// replaces the old one (its notification reference goes). The bind holds a reference on the notification like a
+    /// connection does, and goes with the endpoint's last handle. The bit is raised once at the bind: a message may
+    /// have queued before it, and the app finds out with an IPC_RECV poll (a spurious wake costs one poll).
+    /// EBUSY: another endpoint or connection of that notification already uses the bit.
+    pub fn ep_bind(&mut self, ep: Obj, notify: Option<(Obj, u8)>, m: &mut impl Machine) -> isize {
+        let i = ep.object as usize;
+        if self.ep[i].conn != 0 {
+            return err::EINVAL;
+        }
+        if let Some((n, bit)) = notify {
+            let same = self.ep[i].notify == n.object + 1 && self.ep[i].bit == bit;
+            if !same && !self.bit_free(n.object, bit) {
+                return err::EBUSY;
+            }
+            self.notify[n.object as usize].refs += 1;
+        }
+        let old = core::mem::take(&mut self.ep[i].notify);
+        if let Some((n, bit)) = notify {
+            (self.ep[i].notify, self.ep[i].bit) = (n.object + 1, bit);
+        }
+        if old != 0 {
+            self.unref_notify(old as usize - 1);
+        }
+        if let Some((n, bit)) = notify {
+            self.raise(n.object, 1 << bit, m);
+        }
+        0
+    }
+
+    /// The router signals connection `conn`, or (no CONN bit) endpoint id `conn` (gen << 8 | index): its bound bit,
+    /// if it has one.
     pub fn conn_signal(&mut self, conn: u32, m: &mut impl Machine) {
-        if let Some(e) = self.ep.iter().find(|e| e.conn == conn && e.refs != 0 && e.notify != 0) {
-            let (n, bit) = (e.notify - 1, e.bit);
+        let ep_id = conn & crate::ipc::CONN_BIT == 0;
+        let found = self.ep.iter().enumerate().find(|(i, e)| {
+            e.refs != 0
+                && e.notify != 0
+                && if ep_id { e.conn == 0 && (e.gen as u32) << 8 | *i as u32 == conn } else { e.conn == conn }
+        });
+        if let Some((n, bit)) = found.map(|(_, e)| (e.notify - 1, e.bit)) {
             self.raise(n, 1 << bit, m);
         }
     }

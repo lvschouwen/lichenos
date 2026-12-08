@@ -69,6 +69,23 @@ pub fn gate_for<const N: usize>(
     Ok(Checked { call, a, obj })
 }
 
+/// EP_BIND's notification argument (the gate checked the endpoint): 0 unbinds, else a Notify handle holding SIGNAL
+/// and a bit below `NOTIFY_BIT_COUNT` (#766).
+pub fn ep_bind_args<const N: usize>(
+    h: &Handles<N>,
+    owner: usize,
+    nfy: usize,
+    bit: usize,
+) -> Result<Option<(Obj, u8)>, Errno> {
+    let (nfy32, bit32) = (u32::try_from(nfy).map_err(|_| err::EBADF)?, u32::try_from(bit).map_err(|_| err::EINVAL)?);
+    lichen_abi::calls::svc_connect_args(nfy32, bit32)?;
+    if nfy == 0 {
+        return Ok(None);
+    }
+    let n = h.check(owner, nfy, Some(lichen_abi::rights::Kind::Notify), lichen_abi::rights::SIGNAL)?;
+    Ok(Some((n, bit32 as u8)))
+}
+
 /// ABI_QUERY(sel, arg). Every answer is non-negative or an error code.
 pub fn abi_query(sel: usize, arg: usize) -> isize {
     match sel {
@@ -187,6 +204,27 @@ mod tests {
         // this kernel wires them: the same answers through `gate`
         assert_eq!(gate(sys::NOTIFY_SIGNAL, [wait_only, 1, 0, 0, 0, 0], &h, 0).err(), Some(err::EPERM));
         assert_eq!(gate(sys::SVC_CONNECT, [1, wait_only, 3, 0, 0, 0], &h, 0).err(), Some(err::EPERM));
+    }
+
+    /// #766: EP_BIND needs RECV on the endpoint (the gate) and SIGNAL on a Notify (`ep_bind_args`), 0 unbinds.
+    #[test]
+    fn ep_bind_rights() {
+        let mut h = table();
+        let ep = h.create(0, Kind::Endpoint, rights::SEND | rights::RECV, 1) as usize;
+        let send_only = h.create(0, Kind::Endpoint, rights::SEND, 2) as usize;
+        let signal = h.create(0, Kind::Notify, rights::SIGNAL, 3) as usize;
+        let wait_only = h.create(0, Kind::Notify, rights::WAIT, 4) as usize;
+        assert!(wired(sys::EP_BIND));
+        assert_eq!(gate(sys::EP_BIND, [ep, signal, 3, 0, 0, 0], &h, 0).map(|c| c.obj.map(|o| o.object)), Ok(Some(1)));
+        assert_eq!(gate(sys::EP_BIND, [send_only, signal, 3, 0, 0, 0], &h, 0).err(), Some(err::EPERM));
+        assert_eq!(gate(sys::EP_BIND, [signal, signal, 3, 0, 0, 0], &h, 0).err(), Some(err::EBADF));
+        assert_eq!(ep_bind_args(&h, 0, signal, 3).map(|r| r.map(|(o, b)| (o.object, b))), Ok(Some((3, 3))));
+        assert_eq!(ep_bind_args(&h, 0, 0, 0), Ok(None), "unbind");
+        assert_eq!(ep_bind_args(&h, 0, 0, 3), Err(err::EINVAL));
+        assert_eq!(ep_bind_args(&h, 0, signal, 24), Err(err::EINVAL));
+        assert_eq!(ep_bind_args(&h, 0, wait_only, 3), Err(err::EPERM), "a WAIT-only holder cannot name a source");
+        assert_eq!(ep_bind_args(&h, 0, ep, 3), Err(err::EBADF), "an endpoint is not a notification");
+        assert_eq!(ep_bind_args(&h, 0, 99, 3), Err(err::EBADF));
     }
 
     #[test]

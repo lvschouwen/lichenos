@@ -3,8 +3,9 @@
 //! through the router (`ipc`). The contract is v3/docs/abi.md, "Kernel objects".
 use crate::sched::{Kernel, Pcb, State, MAX_PROCS};
 use lichen_abi::sys;
+use lichen_kcore::handles::Handles;
 use lichen_kcore::handles::Obj;
-use lichen_kcore::objects::{Machine, Step};
+use lichen_kcore::objects::{Machine, Objects, Step};
 
 /// The process table as kcore's `Machine`; the cancels it is asked for are collected for `ipc` (`cancels`).
 pub struct Mach<'a> {
@@ -68,6 +69,21 @@ pub fn release(k: &mut Kernel, i: usize) {
     crate::shm::sync(k);
 }
 
+/// EP_BIND (#766): the gate checked the endpoint (RECV); the notification is `ep_bind_args`'.
+fn ep_bind(
+    ob: &mut Objects<MAX_PROCS>,
+    h: &Handles<MAX_PROCS>,
+    m: &mut Mach,
+    cur: usize,
+    ep: Obj,
+    a: [usize; 6],
+) -> isize {
+    match lichen_kcore::syscall::ep_bind_args(h, cur, a[1], a[2]) {
+        Ok(n) => ob.ep_bind(ep, n, m),
+        Err(e) => e,
+    }
+}
+
 /// The handlers of the object calls `gate` passed (`obj` is the checked handle argument): None for any other call.
 pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Obj>) -> Option<Step> {
     if let Some(v) = crate::shm::call(k, cur, nr, a, obj) {
@@ -97,6 +113,7 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Ob
             done(ob.timer_set(o, deadline, a[3] as u32, now_us(), &mut m))
         }
         sys::TIMER_CANCEL => done(ob.timer_cancel(o)),
+        sys::EP_BIND => done(ep_bind(ob, h, &mut m, cur, o, a)),
         _ => return None,
     })
 }

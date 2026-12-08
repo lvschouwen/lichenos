@@ -60,6 +60,11 @@ struct State {
     /// The reply length of the last E2BIG.
     needed: usize,
     calls: Vec<usize>,
+    /// Messages queued on an app's own endpoints (`inject`), by endpoint handle.
+    queued: BTreeMap<u32, std::collections::VecDeque<Vec<u8>>>,
+    /// EP_BIND: endpoint handle -> (notify handle, bit); `ep_sent`: signalled since the last receive.
+    ep_bound: BTreeMap<u32, (u32, u32)>,
+    ep_sent: std::collections::BTreeSet<u32>,
 }
 
 pub struct MockOs {
@@ -180,6 +185,19 @@ impl MockOs {
         let (n, bit) = self.st.borrow().bound[&service];
         if let Some(Obj { data: Data::Notify { bits }, .. }) = self.st.borrow().objs.get(&n) {
             bits.set(bits.get() | 1 << bit);
+        }
+    }
+    /// A message arrives on the app's own endpoint `ep` (what a peer's send does): it queues, and a bound endpoint
+    /// raises its bit, once until the next receive (the kernel's EP_BIND rule).
+    pub fn inject(&self, ep: u32, msg: &[u8]) {
+        let mut s = self.st.borrow_mut();
+        s.queued.entry(ep).or_default().push_back(msg.to_vec());
+        if let Some(&(n, bit)) = s.ep_bound.get(&ep) {
+            if s.ep_sent.insert(ep) {
+                if let Some(Obj { data: Data::Notify { bits }, .. }) = s.objs.get(&n) {
+                    bits.set(bits.get() | 1 << bit);
+                }
+            }
         }
     }
     /// An endpoint to `service` without going through SVC_CONNECT, for handle-move tests.
@@ -325,8 +343,30 @@ impl MockOs {
                 ok(self.add(Kind::Endpoint, Kind::Endpoint.create(), Data::Endpoint { service: 0 }) as usize)
             }
             sys::SVC_CONNECT => self.connect(a[0] as u16, a[1] as u32, a[2] as u32),
+            sys::EP_BIND => self.ep_bind(h, a[1] as u32, a[2] as u32),
             _ => Err(Error::NOSYS),
         }
+    }
+    fn ep_bind(&self, ep: u32, notify: u32, bit: u32) -> Result<(usize, usize)> {
+        calls::svc_connect_args(notify, bit).map_err(Error)?;
+        self.with(ep, Some(Kind::Endpoint), rights::RECV, |_| Ok(()))?;
+        if notify == 0 {
+            self.st.borrow_mut().ep_bound.remove(&ep);
+            return Ok((0, 0));
+        }
+        self.with(notify, Some(Kind::Notify), rights::SIGNAL, |_| Ok(()))?;
+        let mut s = self.st.borrow_mut();
+        let taken = s.bound.values().chain(s.ep_bound.iter().filter(|(e, _)| **e != ep).map(|(_, b)| b));
+        if taken.into_iter().any(|&b| b == (notify, bit)) {
+            return Err(Error(err::EBUSY));
+        }
+        s.ep_bound.insert(ep, (notify, bit));
+        // raised at the bind: a message may be queued already
+        s.ep_sent.insert(ep);
+        if let Some(Obj { data: Data::Notify { bits }, .. }) = s.objs.get(&notify) {
+            bits.set(bits.get() | 1 << bit);
+        }
+        Ok((0, 0))
     }
     fn connect(&self, service: u16, notify: u32, bit: u32) -> Result<(usize, usize)> {
         calls::svc_connect_args(notify, bit).map_err(Error)?;
@@ -424,6 +464,19 @@ impl MockOs {
         if let Some((h, want)) = moved {
             let have = self.with(h, None, 0, |o| Ok(o.rights))?;
             rights::derive(have, want, rights::TRANSFER).map_err(Error)?;
+        }
+        if nr == sys::IPC_RECV && service == 0 {
+            // the app's own endpoint: the oldest injected message (the receive is the pull of its signal)
+            let mut s = self.st.borrow_mut();
+            s.ep_sent.remove(&ep);
+            let Some(m) = s.queued.entry(ep).or_default().pop_front() else { return Err(Error::TIMEDOUT) };
+            if m.len() > recv.len() {
+                s.needed = m.len();
+                s.queued.entry(ep).or_default().push_front(m);
+                return Err(Error::TOO_BIG);
+            }
+            recv[..m.len()].copy_from_slice(&m);
+            return Ok(Received { len: m.len(), ..Received::default() });
         }
         if nr == sys::IPC_RECV || nr == sys::IPC_REPLY {
             return Err(Error::AGAIN);

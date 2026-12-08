@@ -1054,6 +1054,8 @@ struct Holder {
     replies: std::vec::Vec<(u16, usize)>,
     /// What `cancel` hands back as the caller's own handle.
     cancel_gives: Moved,
+    /// Connections the router told this service were closed.
+    closed: std::vec::Vec<u8>,
 }
 impl Services for Holder {
     fn exists(&self, s: u16) -> bool {
@@ -1065,7 +1067,9 @@ impl Services for Holder {
     fn cancel(&mut self, _: u16, _: usize) -> Moved {
         self.cancel_gives
     }
-    fn closed(&mut self, _: u16, _: &ConnInfo) {}
+    fn closed(&mut self, _: u16, c: &ConnInfo) {
+        self.closed.push(c.conn);
+    }
     fn rejected(&mut self, _: u16, give: Moved) {
         self.rejected.push(give);
     }
@@ -1182,3 +1186,103 @@ fn unused_imports_stay_honest() {
 }
 
 mod peers;
+
+/// #766 EP_BIND: a bound endpoint raises its notification bit when a message waits and nobody receives, once until
+/// the next receive (the same coalescing as a connection), and raises it at the bind (a message may be queued).
+#[test]
+fn a_bound_endpoint_signals_once_per_receive() {
+    let mut s = Sim::new();
+    let (server, c1) = s.pair(0, 1);
+    let d = s.o.dup(1, s.obj(1, c1), SEND, &mut s.h);
+    let c2 = s.give(1, d, 2);
+    let n = s.o.notify_create(0, &mut s.h);
+    let (no, eo) = (s.obj(0, n), s.obj(0, server));
+    let bits = |s: &mut Sim| s.o.event_wait(0, no, lichen_abi::calls::TIMEOUT_POLL, 0);
+    assert_eq!(s.o.ep_bind(eo, Some((no, 3)), &mut s.m), 0);
+    assert_eq!(bits(&mut s), crate::objects::Step::Done(1 << 3), "raised at the bind");
+    s.send_on(1, c1, b"one", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(bits(&mut s), crate::objects::Step::Done(1 << 3), "a message waits with no receiver");
+    s.send_on(2, c2, b"two", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(bits(&mut s), crate::objects::Step::Done(err::ETIMEDOUT), "no second signal before the next receive");
+    // the receive takes the oldest; the other still waits, so the bit comes again
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(&s.rx[0], b"one");
+    assert_eq!(bits(&mut s), crate::objects::Step::Done(1 << 3));
+    s.recv_on(0, server, 8).unwrap();
+    s.settle();
+    assert_eq!(&s.rx[0], b"two");
+    assert_eq!(bits(&mut s), crate::objects::Step::Done(err::ETIMEDOUT), "nothing left, nothing signalled");
+    // a receiver already waiting takes the message without a signal
+    s.recv_on(0, server, 8).unwrap();
+    s.send_on(1, c1, b"three", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(bits(&mut s), crate::objects::Step::Done(err::ETIMEDOUT));
+}
+
+/// #766 EP_BIND: an unbound endpoint's signal goes nowhere, a bind replaces the old one, closing the endpoint ends it.
+#[test]
+fn ep_bind_rebinds_unbinds_and_dies_with_the_endpoint() {
+    let mut s = Sim::new();
+    let (server, c1) = s.pair(0, 1);
+    let n = s.o.notify_create(0, &mut s.h);
+    let (no, eo) = (s.obj(0, n), s.obj(0, server));
+    s.send_on(1, c1, b"x", (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(
+        s.o.event_wait(0, no, lichen_abi::calls::TIMEOUT_POLL, 0),
+        crate::objects::Step::Done(err::ETIMEDOUT),
+        "unbound"
+    );
+    assert_eq!(s.o.ep_bind(eo, Some((no, 2)), &mut s.m), 0);
+    assert_eq!(s.o.ep_bind(eo, Some((no, 5)), &mut s.m), 0, "a rebind replaces");
+    assert_eq!(s.o.refs(Kind::Notify, no.object), 2, "handle and one bind, not two");
+    assert_eq!(s.o.ep_bind(eo, None, &mut s.m), 0);
+    assert_eq!(s.o.refs(Kind::Notify, no.object), 1);
+    assert_eq!(s.o.ep_bind(eo, Some((no, 5)), &mut s.m), 0);
+    let other = s.o.ep_create(0, &mut s.h);
+    assert_eq!(s.o.ep_bind(s.obj(0, other), Some((no, 5)), &mut s.m), err::EBUSY, "one bit, one source");
+    s.o.close(0, server as usize, &mut s.h);
+    assert_eq!(s.o.refs(Kind::Notify, no.object), 2, "a sender's handle keeps the endpoint, and its bind");
+    s.o.close(1, c1 as usize, &mut s.h);
+    assert_eq!(s.o.refs(Kind::Notify, no.object), 1, "the endpoint's last handle unbinds");
+}
+
+/// #766 gap 2: when a service ends, its connections are dead: held calls answer EPIPE with the handle back, the
+/// client's bound bit is signalled, and its next call answers EPIPE; closing the dead connection does not tell the
+/// service (it is gone).
+#[test]
+fn a_service_that_ends_signals_its_clients_and_answers_epipe() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = Holder::default();
+    let mut w = Wire::new();
+    let who = Caller { pid: 0x101, services: 1 << id::ECHO | 1 << id::FS, ..Caller::default() };
+    let conn = |service, r: &mut Router<P>, svc: &mut Holder, w: &mut Wire| {
+        r.request(1, who, Req::Connect { service, badge: 1 }, svc, w);
+        let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
+        a.a0 as u32
+    };
+    let (echo, fs) = (conn(id::ECHO, &mut r, &mut svc, &mut w), conn(id::FS, &mut r, &mut svc, &mut w));
+    let call = Some(Rx { cap: 64, take: true, poll: false });
+    let mine = Moved { kind: Kind::Notify as u8, object: 3, rights: WAIT };
+    r.request(1, who, Req::Send { id: echo, len: 1, moved: mine, call }, &mut svc, &mut w);
+    assert!(r.parked(1));
+    svc.cancel_gives = mine;
+    r.service_ended(id::ECHO, &mut svc, &mut w);
+    let Some(ToClient::Answer(1, a)) = w.back.pop_front() else { panic!("the held call is answered") };
+    assert_eq!((a.a0, a.give, a.returned), (err::EPIPE, mine, true));
+    let sigs: Vec<u32> =
+        w.back.iter().filter_map(|m| if let ToClient::Signal(c) = m { Some(*c) } else { None }).collect();
+    assert_eq!(sigs, [echo], "only the ended service's connection, its client's bit");
+    w.back.clear();
+    r.request(1, who, Req::Send { id: echo, len: 1, moved: mine, call }, &mut svc, &mut w);
+    let Some(ToClient::Answer(1, a)) = w.back.pop_front() else { panic!("no answer") };
+    assert_eq!((a.a0, a.give, a.returned), (err::EPIPE, mine, true), "the next call, handle back");
+    // the other service is untouched, and a dead connection closes without a word to the service
+    r.request(1, who, Req::Send { id: fs, len: 1, moved: Moved::NONE, call }, &mut svc, &mut w);
+    assert!(r.parked(1), "held by the live service");
+    r.disconnect(echo, &mut svc);
+    assert!(svc.closed.is_empty());
+}
