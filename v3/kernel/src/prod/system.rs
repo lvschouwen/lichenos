@@ -107,6 +107,9 @@ impl Host for Badge {
         // The C6 manager (#734) is not wired into prod yet: the link is reported off.
         C6 { state: LinkState::Off, fw: "", resets: 0 }
     }
+    fn now_ms(&self) -> u32 {
+        now_ms()
+    }
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         kprintln!("app {pid} {level:?}: {text}");
     }

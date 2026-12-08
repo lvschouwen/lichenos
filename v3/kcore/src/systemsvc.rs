@@ -12,6 +12,7 @@
 //! on it in a later serve pass, once the reply is out. Ops without a server yet (update, net, radio status, sleep)
 //! are ENOTSUP. The settings store opens at its first use; a failed open is retried at the next.
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
+use crate::logsafe::{self, Limiter, Verdict};
 use crate::settings::{self, Settings};
 use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
@@ -28,7 +29,9 @@ pub trait Host {
     fn sysinfo(&self) -> SysInfo<'static>;
     fn health(&self) -> Health;
     fn c6(&self) -> C6<'static>;
-    /// One line of process `pid`'s log.
+    /// The uptime in ms (wrapping), the rate limit's clock.
+    fn now_ms(&self) -> u32;
+    /// One line of process `pid`'s log; the service has escaped it (printable ASCII only) and rate-limited the pid.
     fn log(&mut self, pid: u32, level: Level, text: &str);
     /// Book `op` to be carried out after this reply has gone: ENOTSUP for an op the badge cannot do, EBUSY while one
     /// is booked already.
@@ -52,11 +55,12 @@ fn store_errno(e: settings::Error) -> Errno {
 pub struct SystemSvc<H: Host> {
     host: H,
     store: Option<Settings>,
+    limit: Limiter,
 }
 
 impl<H: Host> SystemSvc<H> {
     pub const fn new(host: H) -> Self {
-        Self { host, store: None }
+        Self { host, store: None, limit: Limiter::new() }
     }
 
     pub fn host(&mut self) -> &mut H {
@@ -85,11 +89,27 @@ impl<H: Host> SystemSvc<H> {
         s.set(h.flash(), key, value).map_err(store_errno)
     }
 
+    /// An app's line to the console: escaped, within the pid's budget (`logsafe`). A dropped line still gets
+    /// `Logged`: the app has no use for the refusal and the notice reports the count.
+    fn log(&mut self, pid: u32, level: Level, text: &str) {
+        let drops = match self.limit.check(pid, self.host.now_ms()) {
+            Verdict::Drop => return,
+            Verdict::Pass => 0,
+            Verdict::PassAfterDrops(n) => n,
+        };
+        if drops > 0 {
+            let mut note = logsafe::Line::<32>::new();
+            let _ = core::fmt::Write::write_fmt(&mut note, format_args!("{drops} lines dropped"));
+            self.host.log(pid, Level::Warn, note.as_str());
+        }
+        self.host.log(pid, level, logsafe::escape(text).as_str());
+    }
+
     /// One decoded request, already permitted, into its reply (`val` holds a setting's value).
     fn serve<'v>(&mut self, pid: u32, req: Request<'_>, val: &'v mut [u8; VALUE_MAX]) -> Result<Reply<'v>, Errno> {
         Ok(match req {
             Request::Log { level, text } => {
-                self.host.log(pid, level, text);
+                self.log(pid, level, text);
                 Reply::Logged
             }
             Request::SysInfo => Reply::SysInfo(self.host.sysinfo()),

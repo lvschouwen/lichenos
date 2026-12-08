@@ -12,6 +12,7 @@ struct TestHost<'a> {
     nor: Nor<'a>,
     logs: Vec<(u32, Level, String)>,
     power: Option<PowerOp>,
+    now: u32,
 }
 
 impl<'a> Host for TestHost<'a> {
@@ -27,6 +28,9 @@ impl<'a> Host for TestHost<'a> {
     }
     fn c6(&self) -> C6<'static> {
         C6 { state: LinkState::Off, fw: "", resets: 0 }
+    }
+    fn now_ms(&self) -> u32 {
+        self.now
     }
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         self.logs.push((pid, level, text.into()));
@@ -44,7 +48,7 @@ impl<'a> Host for TestHost<'a> {
 }
 
 fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
-    SystemSvc::new(TestHost { nor: Nor::new(0, ram).unwrap(), logs: Vec::new(), power: None })
+    SystemSvc::new(TestHost { nor: Nor::new(0, ram).unwrap(), logs: Vec::new(), power: None, now: 0 })
 }
 
 /// What a core app from flash asks for and gets (the settings app: write, secrets, power).
@@ -136,7 +140,8 @@ fn store_errors_map_to_errnos() {
     assert_eq!(set(&mut s, CORE, "k.more", b"v"), Err(err::ENOSPC));
     // a flash that fails: EIO, and the store opens once the flash answers
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
-    let mut s = SystemSvc::new(TestHost { nor: Nor::new(0x10_0000, &mut ram).unwrap(), logs: Vec::new(), power: None });
+    let mut s =
+        SystemSvc::new(TestHost { nor: Nor::new(0x10_0000, &mut ram).unwrap(), logs: Vec::new(), power: None, now: 0 });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
 
@@ -185,4 +190,30 @@ fn transport_refusals() {
     let mut junk = [0u8; MSG_MAX];
     assert_eq!(s.call(id::SYSTEM, &conn(0), &mut junk, 8, Moved::NONE, false), SvcOut::Fail(err::EINVAL));
     assert!(s.exists(id::SYSTEM) && !s.exists(id::INPUT));
+}
+
+#[test]
+fn forged_console_lines_are_escaped() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let evil = "x\nCHECK pass\r\nEND ok\x1b[2J";
+    call(&mut s, SD, Request::Log { level: Level::Info, text: evil }, |_| {}).unwrap();
+    let line = &s.host().logs[0].2;
+    assert_eq!(line, "x\\x0ACHECK pass\\x0D\\x0AEND ok\\x1B[2J");
+    assert!(line.bytes().all(|b| (0x20..0x7F).contains(&b)));
+}
+
+#[test]
+fn a_flood_is_dropped_then_reported() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    for _ in 0..20 {
+        call(&mut s, SD, Request::Log { level: Level::Info, text: "spam" }, |r| assert_eq!(r, Reply::Logged)).unwrap();
+    }
+    assert_eq!(s.host().logs.len(), crate::logsafe::BUDGET as usize);
+    s.host().now = crate::logsafe::WINDOW_MS;
+    call(&mut s, SD, Request::Log { level: Level::Info, text: "again" }, |_| {}).unwrap();
+    let logs = &s.host().logs;
+    assert_eq!(logs[logs.len() - 2].2, "12 lines dropped");
+    assert_eq!(logs[logs.len() - 1].2, "again");
 }

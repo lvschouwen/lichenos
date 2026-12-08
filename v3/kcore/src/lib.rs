@@ -26,6 +26,7 @@ pub mod irq;
 pub mod keymap;
 pub mod l2;
 pub mod life;
+pub mod logsafe;
 pub mod mailbox;
 pub mod nor;
 pub mod objects;
