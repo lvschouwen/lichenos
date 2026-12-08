@@ -48,6 +48,8 @@ pub struct Kernel {
     n_guards: usize,
     /// Why no guard went in, for the diag line (rev-754 L2).
     guard_error: Option<guard::PlanError>,
+    /// The locked no-access entry over SPI1 (rev-735x M1), for the fault report.
+    spi1: Option<Entry>,
     mwdt0_armed: bool,
 }
 
@@ -67,6 +69,7 @@ static K: KCell = KCell(core::cell::UnsafeCell::new(Kernel {
     guards: [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1],
     n_guards: 0,
     guard_error: None,
+    spi1: None,
     mwdt0_armed: false,
 }));
 
@@ -161,12 +164,16 @@ pub struct GuardReport {
     pub cfg_found: [u32; 4],
     pub installed: usize,
     pub first: usize,
+    /// The PMP entry that locks SPI1 (`guard::SPI1`).
+    pub spi1: usize,
     pub error: Option<guard::PlanError>,
 }
 
 /// One locked no-access PMP entry over the lowest `GUARD` bytes of every thread stack and of the kernel stack (#754,
 /// lichen_c6_sched::guard). After every `spawn` (which fills the stacks, guards included) and before `start`; the
-/// entries hold until the next reset. Entries the ROM left in use are skipped.
+/// entries hold until the next reset. Entries the ROM left in use are skipped. One more locked no-access entry covers
+/// the SPI1 register block (`guard::SPI1`, rev-735x M1): the kernel runs from flash (XIP) and must never drive the
+/// flash itself, so any SPI1 access faults. All of it or none: a refused plan installs nothing.
 ///
 /// # Safety
 /// Before `start`, interrupts off; nothing reads or writes the guard words afterwards (the high-water scan starts
@@ -192,18 +199,24 @@ pub unsafe fn install_guards() -> GuardReport {
     n += 1;
     let addr: [u32; guard::PMP_ENTRIES] = core::array::from_fn(pmpaddr_read);
     let mut plan = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1];
-    if let Err(e) = guard::plan(&stacks[..n], &cfg, &addr, &mut plan) {
-        k.guard_error = Some(e);
-        return GuardReport { cfg_found, installed: 0, first: 0, error: Some(e) };
-    }
-    for e in &plan[..n] {
+    let planned = guard::plan(&stacks[..n], &cfg, &addr, &mut plan)
+        .and_then(|_| guard::plan_region(guard::SPI1, &cfg, &addr, plan[n - 1].index + 1));
+    let spi1 = match planned {
+        Ok(e) => e,
+        Err(e) => {
+            k.guard_error = Some(e);
+            return GuardReport { cfg_found, installed: 0, first: 0, spi1: 0, error: Some(e) };
+        }
+    };
+    for e in plan[..n].iter().chain(core::iter::once(&spi1)) {
         pmpaddr_write(e.index, e.pmpaddr);
         let w = e.index / 4;
         pmpcfg_write(w, guard::cfg_word_with(pmpcfg_read(w), e.index, guard::CFG_GUARD));
     }
     k.guards = plan;
     k.n_guards = n;
-    GuardReport { cfg_found, installed: n, first: plan[0].index, error: None }
+    k.spi1 = Some(spi1);
+    GuardReport { cfg_found, installed: n, first: plan[0].index, spi1: spi1.index, error: None }
 }
 
 /// What the guards came to, for the diag line: how many are in, or why none is (rev-754 L2).
@@ -214,7 +227,7 @@ pub fn guards() -> lichen_c6_diag::Guards {
         let k = unsafe { k() };
         match k.guard_error {
             None => Guards::Installed(k.n_guards as u32),
-            Some(guard::PlanError::Layout(_)) => Guards::Layout,
+            Some(guard::PlanError::Layout(_) | guard::PlanError::Region) => Guards::Layout,
             Some(guard::PlanError::Overlap(_)) => Guards::Overlap,
             Some(guard::PlanError::Entries) => Guards::Entries,
             Some(guard::PlanError::Shadowed(_)) => Guards::Shadowed,
@@ -301,18 +314,22 @@ extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
     // the kernel stack into its guard), and a second reference to it would alias that one.
     let kp = K.0.get();
     // SAFETY: plain reads of Copy fields through a raw pointer; one core, interrupts off, nothing writes them now.
-    let (guards, n_guards, stacks, names) = unsafe {
+    let (guards, n_guards, stacks, names, spi1) = unsafe {
         (
             (&raw const (*kp).guards).read(),
             (&raw const (*kp).n_guards).read(),
             (&raw const (*kp).stacks).read(),
             (&raw const (*kp).names).read(),
+            (&raw const (*kp).spi1).read(),
         )
     };
     // SAFETY: as above; reads only the scheduler's `current` field (a Tid at Sched::CURRENT_OFFSET), no copy of the rest.
     let current: Tid = unsafe { (&raw const (*kp).sched).cast::<u8>().add(Sched::CURRENT_OFFSET).cast::<Tid>().read() };
     let mut con = hw::Uart;
     con.puts("\nc6 FAULT ");
+    if spi1.is_some_and(|e| guard::guard_of(&[e], mtval).is_some()) {
+        con.puts("spi1 access (XIP: the C6 never drives its own flash) ");
+    }
     match guard::guard_of(&guards[..n_guards.min(guards.len())], mtval) {
         Some(g) => {
             con.puts("stack overflow thread=");

@@ -342,7 +342,7 @@ fn load(con: &mut Uart, qio: bool) -> Result<(image::Verified, u32, Crcs), Image
     con.line(if qio { "qio" } else { "dio" });
     let t0 = hw::now_us();
     let opts = VerifyOpts { chip_id: c6::CHIP_ID, require_hash: true };
-    let mut loader = WindowLoader { seg: Seg::None, crcs: [0; image::MAX_SEGMENTS], xip: 0 };
+    let mut loader = WindowLoader(c6xip::Stream::default());
     let r =
         image::verify_into(&mut flash::RomFlash, c6::KERNEL_AT, c6::KERNEL_SLOT, opts, &mut hw::rwdt_feed, &mut loader);
     let us = hw::now_us().wrapping_sub(t0);
@@ -350,7 +350,7 @@ fn load(con: &mut Uart, qio: bool) -> Result<(image::Verified, u32, Crcs), Image
         con.puts("kernel: FAIL ");
         con.line(image_err(e));
     }
-    r.map(|v| (v, us, loader.crcs))
+    r.map(|v| (v, us, loader.0.crcs))
 }
 
 /// Map the kernel's XIP segments and check every byte through the cache against the CRC the verified read gave. A
@@ -427,58 +427,17 @@ fn image_err(e: ImageError) -> &'static str {
     }
 }
 
-/// Copies verified bytes straight into the kernel window: every segment is classified against the C6 map before any
-/// of its data, and every write is bounded by the segment it belongs to. Flash-window (XIP) segments are not copied:
-/// their bytes are CRC'd as they stream past, so the mapping can be checked against exactly what was verified.
-struct WindowLoader {
-    seg: Seg,
-    crcs: Crcs,
-    xip: usize,
-}
-
-enum Seg {
-    None,
-    Ram(u32, u32),
-    /// The XIP segment with this index among the XIP segments.
-    Xip(usize),
-}
+/// Copies verified bytes straight into the kernel window. Which segment is RAM, XIP or skipped, and the CRC of each
+/// XIP segment, is `boot_core::c6xip::Stream` (host-tested, the same rule as `check_kernel`, rev-735x L2); this only
+/// copies the RAM ranges it is handed, every write bounded by its segment.
+struct WindowLoader(c6xip::Stream);
 
 impl Loader for WindowLoader {
     fn segment(&mut self, _: usize, addr: u32, len: u32) -> Result<(), SegClass> {
-        match c6::KERNEL_MAP.classify(addr, len) {
-            SegClass::Ram => {
-                self.seg = Seg::Ram(addr, addr + len);
-                Ok(())
-            }
-            // the same rules as c6xip::check_kernel: elf2image's padding is hashed, never stored; empty segments
-            // are not XIP segments
-            _ if addr == c6xip::PADDING => {
-                self.seg = Seg::None;
-                Ok(())
-            }
-            SegClass::Mapped if len == 0 => {
-                self.seg = Seg::None;
-                Ok(())
-            }
-            SegClass::Mapped => {
-                self.seg = Seg::Xip(self.xip);
-                self.xip += 1;
-                Ok(())
-            }
-            c => Err(c),
-        }
+        self.0.segment(addr, len)
     }
     fn data(&mut self, addr: u32, data: &[u8]) {
-        let (s, e) = match self.seg {
-            Seg::Ram(s, e) => (s, e),
-            Seg::Xip(i) => {
-                if let Some(c) = self.crcs.get_mut(i) {
-                    *c = boot_core::crc::crc32_le(*c, data);
-                }
-                return;
-            }
-            Seg::None => return,
-        };
+        let Some((s, e)) = self.0.data(data) else { return };
         let Some(end) = addr.checked_add(data.len() as u32) else { return };
         if addr < s || end > e {
             return;

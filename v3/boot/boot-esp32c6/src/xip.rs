@@ -2,7 +2,8 @@
 //! order (bootloader_utility.c `set_cache_and_start_app`, `bootloader_flash_cs_timing_config`; hal/esp32c6
 //! `mmu_ll.h`, `cache_ll.h`). The plan itself is `boot_core::c6xip` (host-tested); this file only writes registers
 //! and calls the ROM. The C6 never writes its own flash while the kernel runs (the P4 installs it through the ROM
-//! loader with the C6 held in download mode), so the cache stays on from here to the next reset.
+//! loader with the C6 held in download mode), so the cache stays on from here to the next reset. The kernel enforces
+//! that with a locked no-access PMP entry over SPI1 (`lichen_c6_sched::guard::SPI1`, rev-735x M1).
 use crate::hw::{rd, rwdt_feed, wr};
 use boot_core::c6xip::{self, XipSeg, ENTRIES, VALID};
 

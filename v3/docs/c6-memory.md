@@ -46,8 +46,11 @@ SRAM `.text` 2,786 B.
 
 **The invariant:** all of this is correct only because the C6 never turns its cache off at runtime. It never writes
 its own flash (the P4 installs it through the ROM loader with the C6 in download mode), so nothing suspends the cache
-from the stage's mapping to the next reset. Whatever later adds a runtime flash write or cache suspend on the C6 must
-first move every path that can run meanwhile (interrupts included) into SRAM.
+from the stage's mapping to the next reset. The kernel enforces it (rev-735x M1): a locked no-access PMP entry over
+the SPI1 register block (`lichen_c6_sched::guard::SPI1`, 0x6000_3000, 4 KB), the flash's command port, so any
+program, erase or status write faults (`c6 FAULT spi1 access ...`; bench build `--features spi1`). Whatever later
+needs a runtime flash write or cache suspend on the C6 must remove that lock on purpose and first move every path
+that can run meanwhile (interrupts included) into SRAM.
 
 What stays in SRAM is therefore a latency choice, not a correctness one:
 

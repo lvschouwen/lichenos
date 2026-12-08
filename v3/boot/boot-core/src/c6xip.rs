@@ -111,17 +111,109 @@ pub enum KernelError {
     Xip(XipError),
 }
 
+/// What the C6 stage does with one kernel segment. The one rule `check_kernel`, `xip_segments` and the stage's
+/// streaming loader (`Stream`) share, so the CRC the loader keeps for XIP segment i is the one the check compares with
+/// segment i (rev-735x L2).
+#[cfg(feature = "loader")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Copied into the SRAM window.
+    Ram,
+    /// Mapped from flash; its data is CRC'd while it streams.
+    Xip,
+    /// Hashed with the image, never stored: elf2image's padding, or an empty flash-window segment.
+    Skip,
+    /// The image is refused.
+    Refuse(SegClass),
+}
+
+#[cfg(feature = "loader")]
+impl Kind {
+    pub fn refused(self) -> Option<SegClass> {
+        match self {
+            Kind::Refuse(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "loader")]
+pub fn kind(addr: u32, len: u32) -> Kind {
+    match c6::KERNEL_MAP.classify(addr, len) {
+        SegClass::Ram => Kind::Ram,
+        SegClass::Mapped if len == 0 => Kind::Skip,
+        SegClass::Mapped => Kind::Xip,
+        _ if addr == PADDING => Kind::Skip,
+        class => Kind::Refuse(class),
+    }
+}
+
 /// The XIP segments of a verified kernel image, in image order, into `out`; returns how many.
 #[cfg(feature = "loader")]
 pub fn xip_segments(v: &Verified, out: &mut [XipSeg; crate::image::MAX_SEGMENTS]) -> usize {
     let mut n = 0;
     for s in v.segments() {
-        if s.len != 0 && c6::KERNEL_MAP.classify(s.load_addr, s.len) == SegClass::Mapped {
+        if kind(s.load_addr, s.len) == Kind::Xip {
             out[n] = XipSeg::of(s);
             n += 1;
         }
     }
     n
+}
+
+/// The C6 stage's bookkeeping while `image::verify_into` streams the kernel: which segment the data belongs to, and a
+/// CRC-32 (`crc::crc32_le`) per XIP segment, in `xip_segments` order. The stage's loader copies the RAM ranges it is
+/// handed and nothing else.
+#[cfg(feature = "loader")]
+pub struct Stream {
+    cur: Cur,
+    pub crcs: [u32; crate::image::MAX_SEGMENTS],
+    xip: usize,
+}
+
+#[cfg(feature = "loader")]
+enum Cur {
+    None,
+    Ram(u32, u32),
+    Xip(usize),
+}
+
+#[cfg(feature = "loader")]
+impl Default for Stream {
+    fn default() -> Self {
+        Stream { cur: Cur::None, crcs: [0; crate::image::MAX_SEGMENTS], xip: 0 }
+    }
+}
+
+#[cfg(feature = "loader")]
+impl Stream {
+    /// A segment header (`Loader::segment`): `Err` refuses the image, as `check_kernel` would.
+    pub fn segment(&mut self, addr: u32, len: u32) -> Result<(), SegClass> {
+        self.cur = match kind(addr, len) {
+            Kind::Ram => Cur::Ram(addr, addr + len),
+            Kind::Xip => {
+                self.xip += 1;
+                Cur::Xip(self.xip - 1)
+            }
+            Kind::Skip => Cur::None,
+            Kind::Refuse(c) => return Err(c),
+        };
+        Ok(())
+    }
+    /// A chunk of the current segment's data (`Loader::data`). Returns the RAM segment's [start, end) when the caller
+    /// is to copy it (it bounds every write by that range itself); an XIP chunk goes into its CRC.
+    pub fn data(&mut self, data: &[u8]) -> Option<(u32, u32)> {
+        match self.cur {
+            Cur::Ram(s, e) => Some((s, e)),
+            Cur::Xip(i) => {
+                if let Some(c) = self.crcs.get_mut(i) {
+                    *c = crate::crc::crc32_le(*c, data);
+                }
+                None
+            }
+            Cur::None => None,
+        }
+    }
 }
 
 /// Can the C6 stage load and map this kernel? Every segment is SRAM-window RAM, flash-window XIP or elf2image's
@@ -132,17 +224,12 @@ pub fn xip_segments(v: &Verified, out: &mut [XipSeg; crate::image::MAX_SEGMENTS]
 #[cfg(feature = "loader")]
 pub fn check_kernel(v: &Verified, table: &mut [u32; ENTRIES]) -> Result<usize, KernelError> {
     for (index, s) in v.segments().iter().enumerate() {
-        match c6::KERNEL_MAP.classify(s.load_addr, s.len) {
-            SegClass::Ram | SegClass::Mapped => {}
-            _ if s.load_addr == PADDING => {}
-            class => return Err(KernelError::Segment { index, class }),
+        if let Kind::Refuse(class) = kind(s.load_addr, s.len) {
+            return Err(KernelError::Segment { index, class });
         }
     }
     let in_ram = |s: &&Segment| {
-        s.len != 0
-            && c6::KERNEL_MAP.classify(s.load_addr, s.len) == SegClass::Ram
-            && s.load_addr <= v.entry
-            && v.entry - s.load_addr < s.len
+        s.len != 0 && kind(s.load_addr, s.len) == Kind::Ram && s.load_addr <= v.entry && v.entry - s.load_addr < s.len
     };
     if !v.segments().iter().any(|s| in_ram(&s)) {
         return Err(KernelError::Entry);
@@ -218,6 +305,47 @@ mod tests {
         let opts = VerifyOpts { chip_id: crate::image::CHIP_ID_ESP32P4, require_hash: true };
         let v = image::verify(&mut f, 0, len, opts, &mut || {}).expect("verifies");
         check_kernel(&v, &mut [0; ENTRIES])
+    }
+
+    /// What the stage's loader does, minus the copy: `Stream` behind `image::verify_into`.
+    struct Probe(Stream);
+    impl image::Loader for Probe {
+        fn segment(&mut self, _: usize, addr: u32, len: u32) -> Result<(), SegClass> {
+            self.0.segment(addr, len)
+        }
+        fn data(&mut self, _: u32, data: &[u8]) {
+            self.0.data(data);
+        }
+    }
+
+    #[test]
+    fn the_streamed_crcs_pair_with_xip_segments_in_order() {
+        // padding and an empty flash segment between the XIP ones must not shift the indices (rev-735x L2)
+        let xa: Vec<u8> = (0..0x40u8).collect();
+        let xb: Vec<u8> = (0..0x80u8).map(|b| b ^ 0x5A).collect();
+        let segs = [
+            (0x4080_0000, vec![1u8; 0x20]),
+            (PADDING, vec![0u8; 0x10]),
+            (0x4200_1000, xa.clone()),
+            (0x4280_0000, Vec::new()),
+            (0x4280_2000, xb.clone()),
+        ];
+        let img = build_image(0x4080_0000, &segs, true);
+        let len = img.len() as u32;
+        let mut f = VecFlash::at(0, img);
+        let opts = VerifyOpts { chip_id: crate::image::CHIP_ID_ESP32P4, require_hash: true };
+        let mut probe = Probe(Stream::default());
+        let v = image::verify_into(&mut f, 0, len, opts, &mut || {}, &mut probe).expect("verifies");
+        let mut xs = [XipSeg::default(); crate::image::MAX_SEGMENTS];
+        assert_eq!(xip_segments(&v, &mut xs), 2);
+        assert_eq!((xs[0].vaddr, xs[1].vaddr), (0x4200_1000, 0x4280_2000));
+        assert_eq!(probe.0.crcs[0], crate::crc::crc32_le(0, &xa));
+        assert_eq!(probe.0.crcs[1], crate::crc::crc32_le(0, &xb));
+        assert_eq!(probe.0.crcs[2], 0);
+        // a refused segment refuses in the stream exactly as in the check
+        let mut s = Stream::default();
+        assert_eq!(s.segment(c6::STAGE_RAM.start, 4), Err(kind(c6::STAGE_RAM.start, 4).refused().unwrap()));
+        assert_eq!(s.segment(0x4080_0000, 8).map(|_| s.data(&[0; 8])), Ok(Some((0x4080_0000, 0x4080_0008))));
     }
 
     #[test]

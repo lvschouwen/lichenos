@@ -25,3 +25,5 @@ lichen-c6-diag = { path = "../diag" }
 starve = []
 # Bench build (#754): a thread recurses into its stack guard; the PMP must fault and name it.
 overflow = []
+# Bench build (rev-735x M1): a thread reads an SPI1 register; the locked PMP entry must fault it.
+spi1 = []

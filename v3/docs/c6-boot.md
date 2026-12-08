@@ -32,7 +32,7 @@ and rodata (#735 dry run) never has to fit the SRAM window. `v3/c6/kernel/link.l
 vectors (start.S), and `k_trap` and `k_access_fault` (`.rwtext`, a latency choice: their non-inlined callees are in
 flash). The C6 never writes its own flash while it runs (the P4 installs it through the ROM loader), so the cache
 stays on from the stage's mapping to the next reset; a path that had to run with the cache off would need SRAM, and
-there is none.
+there is none. The kernel enforces this with a locked no-access PMP entry over SPI1 (below, stack guards).
 
 `elf2image` puts each flash segment's data on its address's offset within a 64 KB page, inserting a padding segment
 at load address 0 where it must. The plan and the checks are `boot_core::c6xip` (host-tested), shared by the stage,
@@ -92,7 +92,11 @@ page; the entry is in SRAM.
   thread that starves idle resets the chip about 7 s after idle last ran (reason 7). A dead tick resets through the
   RWDT instead. A stray interrupt line is masked and counted (`stray=`).
 - Stack guards (#754): before the first thread runs, each thread stack's and the kernel stack's lowest 256 B get a
-  locked no-access PMP entry (`c6 guards: ... N stacks guarded from pmp entry E`). Entries the ROM left active or
+  locked no-access PMP entry (`c6 guards: ... N stacks guarded from pmp entry E, 256 B each, locked; spi1 locked at
+  pmp entry S`). The next free entry locks the SPI1 register block (0x6000_3000, 4 KB) with no access, so the XIP
+  kernel can never drive its own flash: an SPI1 access prints `c6 FAULT spi1 access (XIP: the C6 never drives its
+  own flash) ...` (rev-735x M1; bench build `--features spi1`). Stack guards and the SPI1 lock go in together or not
+  at all. Entries the ROM left active or
   locked are skipped, as is an OFF entry below an active TOR one (its pmpaddr is that range's bottom), and the plan
   is refused (`c6 guards: ... FAIL`, then `guards=fail-<why>` in every diag line) when an active entry at a lower
   index covers a guard, since the lowest matching entry decides an access. Load and store access faults take

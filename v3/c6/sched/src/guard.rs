@@ -44,6 +44,35 @@ pub enum PlanError {
     Entries,
     /// An active entry at a lower index than stack `i`'s guard covers part of it: that entry would decide the access.
     Shadowed(usize),
+    /// A locked region (`plan_region`) is not a NAPOT region: size a power of two of at least 8, base aligned to it.
+    Region,
+}
+
+/// The SPI1 register block (DR_REG_SPI1_BASE, 4 KB): the flash's command port, the ROM's write and erase path. The
+/// kernel runs from flash through SPI0 and the cache (XIP) and never writes its own flash (the P4 installs it), so a
+/// locked no-access entry here turns any program, erase or status write into an access fault instead of a cache
+/// fetch racing a flash operation (rev-735x M1).
+pub const SPI1: (u32, u32) = (0x6000_3000, 0x1000);
+
+/// One locked NAPOT no-access entry over `[base, base + size)` on the lowest free PMP entry at index `from` or above
+/// (callers pass the index after the stack guards), refused like a stack guard when an active lower entry covers it.
+pub fn plan_region(
+    (base, size): (u32, u32),
+    cfg: &[u8; PMP_ENTRIES],
+    addr: &[u32; PMP_ENTRIES],
+    from: usize,
+) -> Result<Entry, PlanError> {
+    if size < 8 || !size.is_power_of_two() || !base.is_multiple_of(size) {
+        return Err(PlanError::Region);
+    }
+    let Some(index) = (from..PMP_ENTRIES).find(|&i| entry_free(cfg, i)) else {
+        return Err(PlanError::Entries);
+    };
+    let (lo, hi) = (base as u64, base as u64 + size as u64);
+    if (0..index).filter_map(|j| region(cfg, addr, j)).any(|(a, b)| a < hi && lo < b) {
+        return Err(PlanError::Shadowed(usize::MAX));
+    }
+    Ok(Entry { index, pmpaddr: napot(base, size), base, size })
 }
 
 /// pmpaddr for a NAPOT region of `size` bytes at `base` (both a power of two and aligned): base >> 2 with the low
@@ -235,6 +264,25 @@ mod tests {
         addr[15] = u32::MAX; // all memory, but checked after the guards
         assert_eq!(plan(&stacks, &cfg, &addr, &mut p), Ok(2));
         assert_eq!((p[0].index, p[1].index), (1, 2));
+    }
+
+    #[test]
+    fn the_spi1_lock_takes_the_next_free_entry_and_refuses_what_it_cannot_guard() {
+        let e = plan_region(SPI1, &FREE, &NOADDR, 6).unwrap();
+        assert_eq!((e.index, e.base, e.size), (6, 0x6000_3000, 0x1000));
+        assert_eq!(napot_region(e.pmpaddr), (0x6000_3000, 0x1000), "covers exactly the register block");
+        let mut cfg = FREE;
+        cfg[6] = CFG_L;
+        assert_eq!(plan_region(SPI1, &cfg, &NOADDR, 6).unwrap().index, 7, "a taken entry is skipped");
+        assert_eq!(plan_region(SPI1, &[CFG_L; PMP_ENTRIES], &NOADDR, 0), Err(PlanError::Entries));
+        assert_eq!(plan_region((0x6000_3000, 0x1800), &FREE, &NOADDR, 0), Err(PlanError::Region), "not a power of two");
+        assert_eq!(plan_region((0x6000_3800, 0x1000), &FREE, &NOADDR, 0), Err(PlanError::Region), "unaligned");
+        // an unlocked RWX entry over all peripherals at a lower index would let M-mode through
+        let mut cfg = FREE;
+        let mut addr = NOADDR;
+        cfg[0] = 0x1F;
+        addr[0] = napot(0x6000_0000, 0x10_0000);
+        assert_eq!(plan_region(SPI1, &cfg, &addr, 6), Err(PlanError::Shadowed(usize::MAX)));
     }
 
     #[test]

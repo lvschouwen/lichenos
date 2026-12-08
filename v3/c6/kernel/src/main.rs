@@ -149,8 +149,22 @@ static mut HB_STACK: Stack<HB_WORDS> = Stack([0; HB_WORDS]);
 static mut LOAD_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 static mut PING_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
-#[cfg(feature = "overflow")]
+#[cfg(any(feature = "overflow", feature = "spi1"))]
 static mut SMASH_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+
+/// Bench build `spi1` (rev-735x M1): 200 ms after start this thread reads one SPI1 register, as a flash write or
+/// erase would have to. Pass: `c6 FAULT spi1 access ... addr 0x60003014`, then a watchdog reset.
+#[cfg(all(feature = "spi1", not(feature = "overflow")))]
+fn smash() -> ! {
+    threads::sleep_ms(200);
+    // SPI_MEM_CLOCK_REG of SPI1: any SPI1 address would do; the PMP entry must fault the load
+    // SAFETY: a read of a peripheral register, which the PMP turns into an access fault; it never returns data.
+    let v = unsafe { core::ptr::read_volatile((lichen_c6_sched::guard::SPI1.0 + 0x14) as *const u32) };
+    core::hint::black_box(v);
+    loop {
+        threads::sleep_ms(1000);
+    }
+}
 
 /// Bench build `overflow` (#754): 200 ms after start this thread recurses with 64 B per frame until it runs into its
 /// stack's guard. Pass: `c6 FAULT stack overflow thread=smash`, then a watchdog reset; never silent corruption.
@@ -225,7 +239,7 @@ fn sched_start(con: &mut Uart) -> ! {
             && threads::spawn(stack(&raw mut PING_STACK), "ping", ping, Some(2)).is_some()
             && threads::spawn(stack(&raw mut PONG_STACK), "pong", pong, Some(2)).is_some()
     };
-    #[cfg(feature = "overflow")]
+    #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
     let ok = ok && unsafe { threads::spawn(stack(&raw mut SMASH_STACK), "smash", smash, Some(2)).is_some() };
     // after every spawn (they fill the stacks, guards included), before the first thread runs
@@ -243,7 +257,9 @@ fn sched_start(con: &mut Uart) -> ! {
             con.dec(g.first as u32);
             con.puts(", ");
             con.dec(lichen_c6_sched::guard::GUARD);
-            con.line(" B each, locked");
+            con.puts(" B each, locked; spi1 locked at pmp entry ");
+            con.dec(g.spi1 as u32);
+            con.put(b'\n');
         }
         Some(e) => {
             con.puts("FAIL ");
@@ -252,6 +268,7 @@ fn sched_start(con: &mut Uart) -> ! {
                 lichen_c6_sched::guard::PlanError::Overlap(_) => "stacks overlap",
                 lichen_c6_sched::guard::PlanError::Entries => "no free pmp entries",
                 lichen_c6_sched::guard::PlanError::Shadowed(_) => "an active pmp entry below covers a guard",
+                lichen_c6_sched::guard::PlanError::Region => "the spi1 lock is not a napot region",
             });
         }
     }
@@ -282,6 +299,9 @@ fn sched_start(con: &mut Uart) -> ! {
     con.puts(" ms and rwdt 1000 ms from the first tick");
     if cfg!(feature = "overflow") {
         con.puts(", OVERFLOW build: expect c6 FAULT stack overflow thread=smash at about 200 ms");
+    }
+    if cfg!(feature = "spi1") {
+        con.puts(", SPI1 build: expect c6 FAULT spi1 access ... addr 0x60003014 at about 200 ms");
     }
     con.line(if cfg!(feature = "starve") {
         ", STARVE build: expect an MWDT0 reset about 7 s from now, rst=7"
