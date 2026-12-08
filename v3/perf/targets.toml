@@ -168,6 +168,45 @@ v2_source = "none recorded"
 target = 52.2
 ratchet = false
 
+["gfx.compose_fps"]
+# v3 (#632, compositor-bench): frames composited and flipped to the glass per second, two in-kernel test clients (400x400
+# redrawn every compose, 380x300 at 20 Hz, overlapping), single-buffered (no flip mechanism yet, M-4), at most one
+# compose per panel frame. Pending: the first bench run sets the target.
+key = "fps"
+direction = "higher"
+v2 = "todo"
+v2_source = "none recorded (v2 had no compositor)"
+pending = true
+ratchet = false
+
+["gfx.compose_time"]
+# The compose of one frame (#632): repaint of the back buffer's damage plus its write-back, p95.
+key = "p95_us"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded (v2 had no compositor)"
+pending = true
+ratchet = false
+
+["gfx.compose_split"]
+# Where a compose's time goes (#632): fills and blits inside lichen-gfx's compose, the write-back, and the bench's
+# correctness checks after it, means per compose. Diagnostic: pending, no target.
+key = "blit_us"
+direction = "lower"
+v2 = "todo"
+v2_source = "none recorded (v2 had no compositor)"
+pending = true
+ratchet = false
+
+["gfx.client_fps"]
+# Presents per second of compositor-bench's fast test client (#632); `b` is the 20 Hz one.
+key = "a"
+direction = "higher"
+v2 = "todo"
+v2_source = "none recorded"
+pending = true
+ratchet = false
+
 ["gfx.video_fps"]
 key = "fps"
 direction = "higher"

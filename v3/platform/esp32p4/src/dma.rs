@@ -101,9 +101,9 @@ impl KernelBuf {
 /// The one table every kernel DMA buffer is checked against (review-622 A4): DMA may use the kernel image and its
 /// NOLOAD memory except the U stub page; it may never touch the U stub page, any app slot or the PSRAM arena.
 ///
-/// One exception (#684): the display framebuffer, a fixed region of kernel PSRAM inside the arena span. `buf` still
-/// refuses it like any PSRAM; only `display`, given the once-per-boot `DisplayFb` capability, returns it, as a
-/// `ScanoutBuf` that `chain` and `link` do not take. It is checked against the exact process-grantable ranges (stub
+/// One exception (#684, #632): the two display framebuffers, fixed regions of kernel PSRAM inside the arena span. `buf`
+/// still refuses them like any PSRAM; only `display`, given the once-per-boot `DisplayFb` capability, returns them, as
+/// `ScanoutBuf`s that `chain` and `link` do not take. It is checked against the exact process-grantable ranges (stub
 /// page, slots, both PSRAM arenas). No hardware fence backs it: DMA_PMS is not a fence on rev v1.0 (module doc, 3)
 /// and stays as the ROM left it, so the fence is that only core-0 kernel code programs the scan-out engine and its
 /// source address comes from here.
@@ -111,23 +111,37 @@ impl KernelBuf {
 pub struct DmaMap {
     kernel: [Span; 2],
     process: [Span; 3],
-    fb: Span,
+    fb: [Span; 2],
     grantable: [Span; 4],
 }
 
 impl DmaMap {
     /// `image` = the kernel's loaded image through its NOLOAD end, `utext` = the U stub page inside it, `slots` =
     /// every app slot (text and data), `arena` = the PSRAM memory processes are granted (the whole cached window: the
-    /// deny `buf` uses). `exec` and `data` = the two PSRAM arenas exactly, `fb` = the display framebuffer (#684):
-    /// inside `arena`, touching none of `utext`, `slots`, `exec`, `data` (a const panic otherwise).
-    pub const fn new(image: Span, utext: Span, slots: Span, arena: Span, exec: Span, data: Span, fb: Span) -> DmaMap {
+    /// deny `buf` uses). `exec` and `data` = the two PSRAM arenas exactly, `fb` = the two display framebuffers (#684,
+    /// #632): inside `arena`, apart, touching none of `utext`, `slots`, `exec`, `data` (a const panic otherwise).
+    pub const fn new(
+        image: Span,
+        utext: Span,
+        slots: Span,
+        arena: Span,
+        exec: Span,
+        data: Span,
+        fb: [Span; 2],
+    ) -> DmaMap {
         assert!(image.lo <= utext.lo && utext.hi <= image.hi, "the U stub page lies outside the kernel image");
-        assert!(fb.lo < fb.hi && arena.holds(fb.lo as u64, fb.hi as u64), "the framebuffer is not in the PSRAM window");
+        assert!(!fb[0].touches(fb[1].lo as u64, fb[1].hi as u64), "the framebuffers overlap");
         let grantable = [utext, slots, exec, data];
-        let mut i = 0;
-        while i < grantable.len() {
-            assert!(!grantable[i].touches(fb.lo as u64, fb.hi as u64), "the framebuffer touches process memory");
-            i += 1;
+        let mut f = 0;
+        while f < fb.len() {
+            let b = fb[f];
+            assert!(b.lo < b.hi && arena.holds(b.lo as u64, b.hi as u64), "the framebuffer is not in the PSRAM window");
+            let mut i = 0;
+            while i < grantable.len() {
+                assert!(!grantable[i].touches(b.lo as u64, b.hi as u64), "the framebuffer touches process memory");
+                i += 1;
+            }
+            f += 1;
         }
         DmaMap {
             kernel: [Span::new(image.lo, utext.lo), Span::new(utext.hi, image.hi)],
@@ -139,17 +153,39 @@ impl DmaMap {
     pub fn buf(&self, addr: u32, len: u32, align: u32) -> Result<KernelBuf, DmaError> {
         KernelBuf::new(addr, len, align, &self.kernel, &self.process)
     }
-    /// The whole display framebuffer, nothing else (no address or length to pass): the scan-out engine's source. Takes
-    /// the capability by value (review-684 L1): one claim yields exactly one `ScanoutBuf`. A region smaller than one
-    /// frame is `TooLong`.
-    pub fn display(&self, cap: DisplayFb) -> Result<ScanoutBuf, DmaError> {
+    /// The two whole display framebuffers, nothing else (no address or length to pass): the scan-out engine's sources
+    /// (#632: FB0 is the boot frame, FB1 the second buffer of the flip). Takes the capability by value (review-684 L1):
+    /// one claim yields exactly these two `ScanoutBuf`s. A region smaller than one frame is `TooLong`.
+    pub fn display(&self, cap: DisplayFb) -> Result<[ScanoutBuf; 2], DmaError> {
         let DisplayFb { _p: () } = cap;
-        let b = KernelBuf::new(self.fb.lo, self.fb.hi - self.fb.lo, FB_ALIGN, &[self.fb], &self.grantable)?;
-        if b.len < FRAME_BYTES {
-            return Err(DmaError::TooLong);
-        }
-        Ok(ScanoutBuf { addr: b.addr, len: b.len })
+        let one = |fb: Span| {
+            let b = KernelBuf::new(fb.lo, fb.hi - fb.lo, FB_ALIGN, &[fb], &self.grantable)?;
+            if b.len < FRAME_BYTES {
+                return Err(DmaError::TooLong);
+            }
+            Ok(ScanoutBuf { addr: b.addr, len: b.len })
+        };
+        Ok([one(self.fb[0])?, one(self.fb[1])?])
     }
+}
+
+/// Where a framebuffer's scan-out ring item lies (#632 probe): the first bytes of the region's slack after the frame,
+/// never scanned out, 128-byte aligned like the frame.
+pub const LLI_OFF: u32 = FRAME_BYTES;
+const _: () = assert!(LLI_OFF.is_multiple_of(64));
+/// Items in the double-buffer scan-out ring (#632), all in FB0's slack from `LLI_OFF`: item k goes on to item k + 1,
+/// the last back to the first. Eight frames (128 ms) pass before an item is fetched again, so a ring the engine
+/// invalidates as it goes survives a serve round that re-arms it late.
+pub const RING: u32 = 8;
+/// The ring's bytes from `LLI_OFF`.
+pub const RING_BYTES: u32 = RING * crate::dsi::video::LLI_BYTES;
+const _: () = assert!(LLI_OFF + RING_BYTES <= 0x10_0000, "the ring does not fit the slack");
+
+/// Item `k` of the ring at `base` (its first item's address): a frame from `src`, then item k + 1 (the last item
+/// back to the first).
+pub const fn ring_item(base: u32, k: u32, src: u32) -> [u32; 16] {
+    let next = base + ((k + 1) % RING) * crate::dsi::video::LLI_BYTES;
+    crate::dsi::video::lli_words(src, next, FRAME_BYTES / 8)
 }
 
 /// The framebuffer's DMA alignment: one 16-beat burst of 64-bit items (the DW-GDMA source, #684), also the largest
@@ -279,6 +315,39 @@ impl ScanoutBuf {
         }
         Some(crate::psram::map::uncached_read32(a as usize - crate::psram::map::CACHED_BASE))
     }
+    /// The frame's pixels from `off` (a pixel index), `out.len()` of them, read through the cached alias (#632's
+    /// correctness rows). After a write-back the cache and PSRAM agree on every clean line, and a CPU write into the
+    /// buffer shows here as it would after its write-back: cheap where `uncached_word` costs a PSRAM round trip per
+    /// word (bench b98c57e4: 2 880 uncached reads were ~8 ms). Reads past the frame stop short; the count read.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped.
+    pub unsafe fn read_pixels(&self, off: u32, out: &mut [u16]) -> usize {
+        let frame = FRAME_BYTES / 2;
+        let n = (frame.saturating_sub(off) as usize).min(out.len());
+        let p = (self.addr as usize + off as usize * 2) as *const u16;
+        for (i, o) in out[..n].iter_mut().enumerate() {
+            *o = core::ptr::read_volatile(p.add(i));
+        }
+        n
+    }
+    /// Write the double-buffer ring (#632) into this buffer's slack: `RING` items, each a frame from the buffer at `src`
+    /// (`addr()` of a `ScanoutBuf`), valid, chained in a circle. Through the cached alias: the caller writes
+    /// `[LLI_OFF, LLI_OFF + RING_BYTES)` back. Rewriting it is the flip (and the re-arm): the engine fetches each item
+    /// from memory at a frame's end, so the next frame after the write-back comes from `src`.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped; the slack holds only the ring.
+    pub unsafe fn write_ring(&mut self, src: FbAddr) {
+        let item = crate::dsi::video::LLI_BYTES;
+        for k in 0..RING {
+            let w = ring_item(self.addr + LLI_OFF, k, src.0);
+            let p = (self.addr + LLI_OFF + k * item) as *mut u32;
+            for (i, v) in w.iter().enumerate() {
+                core::ptr::write_volatile(p.add(i), *v);
+            }
+        }
+    }
     /// One frame, `FRAME_BYTES` (720x720x2): the scan-out transfer length. Never the region (review-684 L2).
     pub const fn len(&self) -> u32 {
         FRAME_BYTES
@@ -388,6 +457,7 @@ mod tests {
     const EXEC: Span = Span::new(0x4828_0000, 0x4854_0000);
     const DATA: Span = Span::new(0x485C_0000, 0x4A00_0000);
     const FB: Span = Span::new(0x4801_0000, 0x4811_0000);
+    const FB1: Span = Span::new(0x4812_0000, 0x4822_0000);
 
     fn p4_map() -> DmaMap {
         DmaMap::new(
@@ -397,7 +467,7 @@ mod tests {
             Span::new(0x4800_0000, 0x4A00_0000),
             EXEC,
             DATA,
-            FB,
+            [FB, FB1],
         )
     }
 
@@ -431,7 +501,7 @@ mod tests {
             Span::new(0x4800_0000, 0x4A00_0000),
             EXEC,
             DATA,
-            FB,
+            [FB, FB1],
         );
     }
 
@@ -444,18 +514,28 @@ mod tests {
         assert_eq!(m.buf(FB.hi - 64, 64, 8), Err(DmaError::ProcessMemory));
         assert_eq!(m.buf(0x4828_0000, 64, 8), Err(DmaError::ProcessMemory)); // the exec arena's bottom page
         let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
-        let fb = m.display(cap).unwrap();
+        let [fb, fb1] = m.display(cap).unwrap();
         assert_eq!((fb.addr().get(), fb.region_len()), (0x4801_0000, 0x10_0000));
         assert_eq!(fb.phys().get(), 0x1_0000);
-        assert!(!EXEC.touches(fb.addr().get() as u64, (fb.addr().get() + fb.region_len()) as u64));
-        assert!(!DATA.touches(fb.addr().get() as u64, (fb.addr().get() + fb.region_len()) as u64));
+        assert_eq!((fb1.addr().get(), fb1.region_len()), (0x4812_0000, 0x10_0000));
+        assert_eq!(m.buf(FB1.lo, 64, 8), Err(DmaError::ProcessMemory));
+        for b in [&fb, &fb1] {
+            assert!(!EXEC.touches(b.addr().get() as u64, (b.addr().get() + b.region_len()) as u64));
+            assert!(!DATA.touches(b.addr().get() as u64, (b.addr().get() + b.region_len()) as u64));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the framebuffers overlap")]
+    fn overlapping_framebuffers_are_refused() {
+        let _ = map_with_fb(Span::new(core::hint::black_box(0x4818_0000), 0x4828_0000));
     }
 
     /// review-684 L2: the scan-out length is one frame, not the 1 MiB region (11 776 bytes, about 8 lines, more).
     #[test]
     fn the_scanout_length_is_one_frame() {
         let cap = claim_from(&core::sync::atomic::AtomicBool::new(false), 0).unwrap();
-        let fb = p4_map().display(cap).unwrap();
+        let [fb, _] = p4_map().display(cap).unwrap();
         assert_eq!(fb.len(), 1_036_800);
         assert_eq!(fb.len(), 720 * 720 * 2);
         assert_eq!(fb.len() % FB_ALIGN, 0);
@@ -479,6 +559,22 @@ mod tests {
         assert!(claim_from(&f, 1).is_none());
     }
 
+    /// #632: the ring is a circle of `RING` items in FB0's slack, each a whole frame from the given buffer.
+    #[test]
+    fn the_ring_is_a_circle_of_frames_from_one_buffer() {
+        let base = 0x4801_0000 + LLI_OFF;
+        for k in 0..RING {
+            let w = ring_item(base, k, 0x4812_0000);
+            assert_eq!(w[0], 0x4812_0000);
+            assert_eq!(w[4], FRAME_BYTES / 8 - 1);
+            let next = w[6] & !0x3F;
+            assert_eq!(next, base + (k + 1) % RING * 64);
+            assert!(next >= base && next < base + RING_BYTES);
+            assert_ne!(w[crate::dsi::video::LLI_CTL_HI_WORD] & crate::dsi::video::LLI_VALID, 0);
+        }
+        assert_eq!(ring_item(base, RING - 1, 0)[6] & !0x3F, base, "the last item closes the circle");
+    }
+
     #[test]
     fn scanout_ranges_stay_inside_the_buffer() {
         let b = ScanoutBuf { addr: 0x4801_0000, len: 0x10_0000 };
@@ -497,7 +593,7 @@ mod tests {
             Span::new(0x4800_0000, 0x4A00_0000),
             EXEC,
             DATA,
-            fb,
+            [fb, FB1],
         )
     }
 

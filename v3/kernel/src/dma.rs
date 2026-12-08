@@ -31,6 +31,13 @@ pub fn utext() -> usize {
     unsafe { &_utext as *const u8 as usize }
 }
 
+// #632: the platform's two framebuffers are kcore's (the check images assert it again in bringup_map).
+const _: () = assert!(
+    hw::mem::PSRAM_DISPLAY_FB.0 == palloc::DISPLAY_FB.0
+        && hw::mem::PSRAM_DISPLAY_FB1.0 == palloc::DISPLAY_FB1.0
+        && hw::mem::PSRAM_DISPLAY_FB1.1 == palloc::DISPLAY_FB1.1
+);
+
 pub fn map() -> DmaMap {
     let (lo, hi) = image();
     // SAFETY: a linker symbol; only its address is used.
@@ -48,15 +55,15 @@ pub fn map() -> DmaMap {
         Span::new(arena as u32, (arena + hw::psram::map::MAPPED_BYTES) as u32),
         cached(palloc::EXEC_ARENA),
         cached(palloc::DATA_ARENA),
-        cached(palloc::DISPLAY_FB),
+        [cached(palloc::DISPLAY_FB), cached(palloc::DISPLAY_FB1)],
     )
 }
 
-/// The display framebuffer as a scan-out source (#684): claims the `DisplayFb` capability (core 0, once per boot; the
-/// platform reads the hart itself) and checks it through the map. None on any other core or on a second call.
-/// `ScanoutBuf::len` is one frame, the transfer length; `region_len` the whole region.
-#[allow(dead_code)] // the display driver lane (#684) is its caller
-pub fn scanout() -> Option<Result<ScanoutBuf, DmaError>> {
+/// The two display framebuffers as scan-out sources (#684, #632): claims the `DisplayFb` capability (core 0, once per
+/// boot; the platform reads the hart itself) and checks both through the map. None on any other core or on a second
+/// call. `ScanoutBuf::len` is one frame, the transfer length; `region_len` the whole region.
+#[allow(dead_code)] // prod's display service is its caller; the check images have none
+pub fn scanout() -> Option<Result<[ScanoutBuf; 2], DmaError>> {
     let cap = DisplayFb::claim()?;
     Some(map().display(cap))
 }

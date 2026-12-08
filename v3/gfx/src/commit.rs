@@ -136,3 +136,16 @@ impl<W: WriteBack> Drop for FrameMut<'_, W> {
         }
     }
 }
+
+/// The compositor draws through the guard too (#632): its fills and blits are written back like any drawing.
+impl<W: WriteBack> crate::compose::Canvas for FrameMut<'_, W> {
+    fn fill(&mut self, r: crate::compose::Rect, raw: u16) {
+        self.frame.fill(r, raw);
+    }
+    fn blit(&mut self, r: crate::compose::Rect, src: &[u16], stride: usize, sx: u32, sy: u32) {
+        self.frame.blit(r, src, stride, sx, sy);
+    }
+    fn blit_native(&mut self, r: crate::compose::Rect, src: &[u16], sw: u32, sh: u32, sx: u32, sy: u32) {
+        self.frame.blit_native(r, src, sw, sh, sx, sy);
+    }
+}

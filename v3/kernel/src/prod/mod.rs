@@ -23,6 +23,8 @@ use crate::kprintln;
 use crate::platform::{self, hw};
 
 mod boot;
+#[cfg(feature = "compositor-bench")]
+mod compositor;
 mod display;
 #[cfg(feature = "gfx-bench")]
 mod gfxbench;

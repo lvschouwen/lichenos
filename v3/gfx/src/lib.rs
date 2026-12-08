@@ -8,6 +8,7 @@
 
 mod bench;
 mod commit;
+mod compose;
 mod frame;
 mod patterns;
 mod status;
@@ -15,6 +16,7 @@ mod text;
 
 pub use bench::{bench_fill, bench_status, fill_rect, frame_crc, Crc32, Fill, BAND_PX, BENCH_CRC};
 pub use commit::{span, FrameMut, WriteBack, LINE};
+pub use compose::{Canvas, Compositor, Damage, Error, Flip, Layout, Rect, BACKGROUND, DAMAGE_RECTS, SURFACES};
 pub use frame::{to_phys, Frame, HEIGHT, WIDTH};
 pub use patterns::{render_bars, render_first_light, render_orientation, BAND, FIRST_LIGHT_PROBES};
 pub use status::{

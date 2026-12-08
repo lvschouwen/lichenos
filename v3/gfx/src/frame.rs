@@ -64,6 +64,105 @@ impl<'a> Frame<'a> {
         self.pix.len() * 2
     }
 
+    /// Fill the logical rectangle at `(x, y)`, `w x h`, clipped to the panel (#632 compositor).
+    pub(crate) fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, raw: u16) {
+        let (x1, y1) = (x.saturating_add(w).min(WIDTH), y.saturating_add(h).min(HEIGHT));
+        if x < x1 && y < y1 {
+            self.fill_logical(x, x1, y, y1, raw);
+        }
+    }
+
+    /// Copy the logical rectangle at `(x, y)`, `w x h` (clipped to the panel), from `src`, rows of `sstride` pixels,
+    /// whose pixel `(sx, sy)` lands at `(x, y)` (#632 compositor). Source rows past `src` are not copied. A logical
+    /// column is one run of a physical row, so the copy walks the source in bands of `BAND` rows: per logical column,
+    /// a short strided read of the band (cache lines the next column reuses) and one contiguous write.
+    #[allow(clippy::too_many_arguments)] // a rectangle, a picture and an origin: grouping them hides nothing
+    pub(crate) fn blit_rect(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u16], sstride: usize, sx: u32, sy: u32) {
+        // 64 pixels: one 128-byte line of a physical row (the framebuffer is 128-aligned, a row 1440 bytes, so band
+        // edges at multiples of 64 logical rows are line edges only every 4th row; aligned bands still halve the
+        // partial-line writes of 32-pixel ones). The source's working set is BAND lines per surface row band.
+        const BAND: u32 = 64;
+        let (x1, y1) = (x.saturating_add(w).min(WIDTH), y.saturating_add(h).min(HEIGHT));
+        // Rows the source holds whole from (sx, sy): the rest is clipped.
+        let row_len = (x1.saturating_sub(x)) as usize;
+        let src_rows = match src.len().checked_sub(sx as usize + row_len) {
+            Some(room) if sstride > 0 => (room / sstride) as u32 + 1,
+            _ => 0,
+        };
+        let y1 = y1.min(y.saturating_add(src_rows.saturating_sub(sy)));
+        if x >= x1 || y >= y1 {
+            return;
+        }
+        let len = self.pix.len();
+        let mut band = y;
+        while band < y1 {
+            // Band edges at multiples of BAND (absolute), so interior bands start on a line boundary.
+            let end = ((band / BAND + 1) * BAND).min(y1);
+            for lx in x..x1 {
+                let base = ((WIDTH - 1 - lx) as usize).saturating_mul(self.stride);
+                let (d0, d1) = (base + band as usize, (base + end as usize).min(len));
+                if d0 >= d1 {
+                    continue;
+                }
+                // The source column, one pixel per source row: a stepped iterator, no per-pixel index maths or bounds
+                // check (the row count was clipped to the source above).
+                let s0 = (sy + band - y) as usize * sstride + (sx + lx - x) as usize;
+                for (d, v) in self.pix[d0..d1].iter_mut().zip(src[s0..].iter().step_by(sstride)) {
+                    *d = *v;
+                }
+            }
+            band = end;
+        }
+        let (r0, r1) = (WIDTH - x1, WIDTH - x);
+        let r1 = r1.min(len.div_ceil(self.stride) as u32);
+        if r0 < r1 {
+            self.mark_rows(r0, r1);
+        }
+    }
+
+    /// Copy the logical rectangle at `(x, y)`, `w x h` (clipped to the panel), from a picture stored in the panel's own
+    /// orientation (#632 `Layout::Panel`, the compositor's surface order): logical column c of the `sw x sh` picture is the run `src[(sw - 1 - c) * sh..]`
+    /// of `sh` pixels, top to bottom, so each logical column is one contiguous copy into one physical row. `(sx, sy)`
+    /// lands at `(x, y)`. Columns past `src` are not copied.
+    #[allow(clippy::too_many_arguments)] // as blit_rect
+    pub(crate) fn blit_native_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        src: &[u16],
+        sw: u32,
+        sh: u32,
+        sx: u32,
+        sy: u32,
+    ) {
+        let (x1, y1) = (x.saturating_add(w).min(WIDTH), y.saturating_add(h).min(HEIGHT));
+        let run = y1.saturating_sub(y) as usize;
+        if x >= x1 || run == 0 || sy as usize + run > sh as usize {
+            return;
+        }
+        let len = self.pix.len();
+        let mut rows: Option<(u32, u32)> = None;
+        for lx in x..x1 {
+            let c = sx + lx - x;
+            if c >= sw {
+                break;
+            }
+            let s0 = (sw - 1 - c) as usize * sh as usize + sy as usize;
+            let pr = WIDTH - 1 - lx;
+            let d0 = (pr as usize).saturating_mul(self.stride) + y as usize;
+            if s0 + run > src.len() || d0 + run > len {
+                continue;
+            }
+            self.pix[d0..d0 + run].copy_from_slice(&src[s0..s0 + run]);
+            rows = Some(rows.map_or((pr, pr + 1), |(a, b)| (a.min(pr), b.max(pr + 1))));
+        }
+        if let Some((a, b)) = rows {
+            self.mark_rows(a, b);
+        }
+    }
+
     /// Fill logical columns `[x0, x1)` of logical rows `[y0, y1)` (already inside the panel): physical rows
     /// `[WIDTH - x1, WIDTH - x0)`, physical columns `[y0, y1)`.
     fn fill_logical(&mut self, x0: u32, x1: u32, y0: u32, y1: u32, raw: u16) {
