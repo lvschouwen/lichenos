@@ -11,7 +11,7 @@ Wire protocol: `abi/src/svc/input.rs` (#624: Focus, Unfocus, NextEvent; signal t
 - **IPC (#625):** one `request(id, Request, ..)` per IPC_CALL; `closed(id)` from `Services::closed`; every id from
   `take_ready` gets its notification bit signalled (the client then pulls with NextEvent until `Next(None)`).
 - **Keymap:** `Keymap::map(chip code) -> Mapped{code (HID usage), text, modifier}`. `PassThrough` names key `n`
-  `0xF000 + n` until the badge layout table exists (data from the hardware, not from BadgeVMS).
+  `0xF000 + n` until the badge layout table exists (the matrix positions are hardware facts of the board, first published in BadgeVMS, see NOTICE; the table format is Lichen's own).
 
 ## Rules enforced here
 

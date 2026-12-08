@@ -6,8 +6,8 @@
 //!
 //! Wire format (SLIP frames; a request is direction 0, op, payload length u16, checksum u32, payload; a reply is
 //! direction 1, op, length u16, value u32, data with the status after the expected data). The numbers are taken from
-//! the facts in esptool 5.7.0 (IDF 6.1's env: loader.py, targets/esp32c6.py), read for facts only, no code copied
-//! (GPL). None of it has run against a real C6 yet: every protocol number here is UNPROVEN until the C0 bench (#720).
+//! the facts in esptool 5.7.0 (IDF 6.1's env: loader.py, targets/esp32c6.py), read for protocol facts only; esptool
+//! (GPL-2.0+) is not a source of code: none was copied. None of it has run against a real C6 yet: every protocol number here is UNPROVEN until the C0 bench (#720).
 //!
 //! Allowlist (the security boundary): `Cmd` is the only way to build a request and has exactly SYNC, READ_REG (only
 //! the `Reg` addresses), GET_SECURITY_INFO, CHANGE_BAUDRATE, SPI_ATTACH, SPI_SET_PARAMS (8 MB), FLASH_BEGIN,

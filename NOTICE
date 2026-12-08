@@ -1,0 +1,18 @@
+Lichen OS
+Copyright 2025-2026 The Lichen OS authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Portions of platform/esp32p4 (SDMMC and SDIO host, PSRAM bring-up, MIPI-DSI PLL and DCS) and of the ESP32-C6
+boot stage are derived from ESP-IDF, Copyright Espressif Systems (Shanghai) CO LTD, and from
+espressif/esp_serial_slave_link (essl_sdio.c), both under the Apache License 2.0.
+
+Register layouts and protocol constants follow the ESP32-P4 and ESP32-C6 Technical Reference Manuals and the
+TI TCA8418 datasheet. The WHY2025 badge keyboard matrix positions are hardware facts first published in
+BadgeVMS (GPL-3.0), carried as data; the table format is Lichen's own.
+
+The BONO ST7703 panel init table combines the esp_lcd_st7703 1.0.4 default values (Apache-2.0, Copyright 2024
+Espressif Systems (Shanghai) CO LTD) with BONO glass register settings first published in BadgeVMS (HP van
+Braam), carried as hardware register data; see docs/bono-provenance.md.
+
+Third-party crates: see THIRD_PARTY_NOTICES.txt.

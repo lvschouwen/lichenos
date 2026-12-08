@@ -1,10 +1,12 @@
-//! The BONO ST7703 720x720 panel's vendor init: register data only.
+//! BONO 720x720 panel (Sitronix ST7703): init register data. The values are hardware data, unchanged.
 //!
-//! Provenance: values from the BONO panel init as used by BadgeVMS (GPL-3.0); hardware register data. They reached
-//! Lichen v2 as `firmware/components/board/st7703_bono.h` (`CUSTOM_INIT_CMDS`, "copied from
-//! badgevms/drivers/st7703.h (CONFIG_SCREEN_TYPE_BONO)"). Carried here as data under the owner decision of
-//! 2026-12-03 (#684): the vendor register values for this glass (power, VCOM, gamma, GIP timing), no code. Nothing
-//! else is taken from BadgeVMS or the v2 driver.
+//! Provenance: entries B9, B1, B3, B4, B5, BA, BC, BF, C0, C6, C8, CC, E3, EF and the sleep-out (250 ms) and
+//! display-on (50 ms) steps equal the default init table of espressif/esp_lcd_st7703 1.0.4 (Apache-2.0,
+//! Copyright 2024 Espressif Systems (Shanghai) CO LTD). B2, B6, B8, C1, C7, E0, E9 and EA are the settings of the
+//! BONO glass (resolution, VCOM, power, gamma and gate-in-panel timing as documented in the Sitronix ST7703
+//! datasheet v01) as they were first published in BadgeVMS (GPL-3.0, HP van Braam); they are carried as register
+//! data, the values are not changed, and the BONO vendor's own init file has not been located. See
+//! docs/bono-provenance.md.
 
 /// (command, parameters, delay after it in ms), in the order the panel needs them.
 pub const INIT: [(u8, &[u8], u16); 24] = [
