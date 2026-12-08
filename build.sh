@@ -126,12 +126,15 @@ papp_overlay() { # name place k output: a check-row image over places only test 
 # palloc.rs (SYS_EXEC, SYS_DATA, SYS_PLACES; text LINK_REGION at LINK_STRIDE, data SYS_DATA_REGION at SYS_DATA_STRIDE). The output is the ELF, debug info
 # stripped; .lichen.manifest (non-alloc) stays in it. Places are LINK_STRIDE apart, so a guard gap
 # separates neighbours (as for the app places), and each process's PMP view holds its own place only.
+# The loader's stack reserve at the top of a data region (kcore image.rs STACK_RESERVE), taken from the source.
+STACK=$(sed -n 's/^pub const STACK_RESERVE: usize = \([0-9][0-9]*\);$/\1/p' kcore/src/image.rs)
+[ -n "$STACK" ] || { echo "STACK_RESERVE not found in kcore/src/image.rs" >&2; exit 2; }
 STEXT0=$((0x48280000)); STEND=$((0x48300000)); SDATA0=$((0x485C0000)); SDEND=$((0x48600000))
 SSTRIDE=$((0x20000)); SLEN=$((0x10000)); SDSTRIDE=$((0x10000)); SDLEN=$((0x8000)); SIMAGES=4
 slink() { # crate index: the system image of crate at system place index, output sys-<crate>.elf
   [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
   local ld=$PWD/$OUT/sys-$1.ld text=$((STEXT0 + $2 * SSTRIDE)) data=$((SDATA0 + $2 * SDSTRIDE))
-  sed -e "s/@TEXT@/$(printf 0x%x $text)/" -e "s/@DATA@/$(printf 0x%x $data)/" -e "s/@LEN@/$(printf 0x%x $SLEN)/" -e "s/@DLEN@/$(printf 0x%x $SDLEN)/" \
+  sed -e "s/@TEXT@/$(printf 0x%x $text)/" -e "s/@DATA@/$(printf 0x%x $data)/" -e "s/@LEN@/$(printf 0x%x $SLEN)/" -e "s/@DLEN@/$(printf 0x%x $SDLEN)/" -e "s/@STACK@/$STACK/" \
       -e "s/@TWIN0@/$(printf 0x%x $STEXT0)/" -e "s/@TWIN1@/$(printf 0x%x $STEND)/" \
       -e "s/@DWIN0@/$(printf 0x%x $SDATA0)/" -e "s/@DWIN1@/$(printf 0x%x $SDEND)/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld"
   LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"

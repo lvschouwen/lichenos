@@ -237,6 +237,15 @@ class Windows(unittest.TestCase):
         self.assertIsNotNone(m, pat)
         return [int(g.replace("_", ""), 0) for g in m.groups()]
 
+    def test_the_link_script_keeps_the_loaders_stack_reserve(self):
+        """L6: without the ASSERT an image with .data+.bss near 32 KiB links and is refused only at boot."""
+        ld = (self.root / "apps/sys.ld.in").read_text()
+        self.assertIn("ASSERT(_heap_start <= ORIGIN(DATA) + LENGTH(DATA) - @STACK@", ld)
+        build = (self.root / "build.sh").read_text()
+        self.assertIn('-e "s/@STACK@/$STACK/"', build)
+        self.assertEqual(self.rust("kcore/src/image.rs", r"pub const STACK_RESERVE: usize = ([0-9]+);")[0], 4096)
+        self.assertIn("kcore/src/image.rs", build)
+
     def test_the_windows_agree(self):
         base = sb.CACHED_BASE
         sys_exec = self.rust("kcore/src/palloc.rs", r"pub const SYS_EXEC: \(usize, usize\) = \((0x[0-9A-Fa-f_]+), (0x[0-9A-Fa-f_]+)\);")

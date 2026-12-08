@@ -24,3 +24,6 @@ SECTIONS {
 ASSERT(ORIGIN(TEXT) >= @TWIN0@ && ORIGIN(TEXT) + LENGTH(TEXT) <= @TWIN1@, "system image text outside the system window")
 ASSERT(ORIGIN(DATA) >= @DWIN0@ && ORIGIN(DATA) + LENGTH(DATA) <= @DWIN1@, "system image data outside the system window")
 ASSERT(_image_end <= ORIGIN(TEXT) + LENGTH(TEXT), "system image larger than its text region")
+/* The loader refuses a heap start within STACK_RESERVE (kcore image.rs, @STACK@ here) of the top of the data region, so
+   such an image would link and fail only at boot: fail the link instead (rev-782b L6). */
+ASSERT(_heap_start <= ORIGIN(DATA) + LENGTH(DATA) - @STACK@, "system image data leaves less than the stack reserve")
