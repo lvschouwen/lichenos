@@ -70,6 +70,9 @@ pub fn now_us() -> u64 {
 /// hart 1 stamps 0 until the measurement exists (only a failed measurement leaves it that way, and that run ends).
 pub fn log_us() -> u64 {
     // SAFETY: both statics are written by core 0 only before core 1 starts; the copies end the borrows at once.
+    // The copies are unlocked. Core 0 is the only writer (`boot`, `switch`), core 1 only runs after the last write, so
+    // the only race is a trap on core 0 printing in the middle of its own store: that stamp may be wrong (a fault
+    // report during a clock switch), and nothing else reads it. A seqlock would cost every record for that.
     let (e, base) = unsafe { (*EPOCH.get(), *LOG_BASE.get()) };
     if e.gen == 0 && crate::smp::hartid() != 0 {
         return 0;

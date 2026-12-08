@@ -89,7 +89,7 @@ fn systimer_us() -> u32 {
         for _ in 0..100_000u32 {
             if rd(SYSTIMER_UNIT0_OP) & (1 << 29) != 0 {
                 let ticks = (u64::from(rd(SYSTIMER_UNIT0_HI)) & 0xF_FFFF) << 32 | u64::from(rd(SYSTIMER_UNIT0_LO));
-                return (ticks / 16) as u32; // wraps after 71 minutes; the stage lives seconds
+                return (ticks / 16) as u32; // u32 microseconds wrap after 71 minutes; the stage lives seconds, never minutes
             }
         }
     }

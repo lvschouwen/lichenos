@@ -878,6 +878,34 @@ fn minor_one_messages_are_never_sent_to_a_minor_zero_peer() {
 }
 
 #[test]
+fn time_messages_need_a_minor_two_peer_both_ways() {
+    let mut buf = [0u8; 128];
+    let req = Control::TimeReq { t1: 5 };
+    let ans = Control::Time { t1: 5, t2: 9, gen: 1 };
+    for old in [0u8, 1] {
+        // sending: never to a peer below minor 2
+        let (mut h, mut d) = up_pair(ALL);
+        h.s.peer_minor = old;
+        d.s.peer_minor = old;
+        assert_eq!(h.send_control(&req, &mut buf), Err(SendError::NotAllowed), "minor {old}");
+        assert_eq!(d.send_control(&ans, &mut buf), Err(SendError::NotAllowed), "minor {old}");
+        // receiving: a frame from such a peer is refused and advances nothing
+        let (mut h, mut d) = up_pair(ALL);
+        let n = h.send_control(&req, &mut buf).unwrap();
+        let mut r = [0u8; 8];
+        d.s.peer_minor = old;
+        assert_eq!(d.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::NotAllowed, "minor {old}");
+        let (mut h, mut d) = up_pair(ALL);
+        let n = d.send_control(&ans, &mut buf).unwrap();
+        h.s.peer_minor = old;
+        assert_eq!(h.on_frame(&buf[..n], &mut r).unwrap_err(), Refusal::NotAllowed, "minor {old}");
+    }
+    let (mut h, mut d) = up_pair(ALL);
+    let n = h.send_control(&req, &mut buf).unwrap();
+    assert_eq!(deliver(&mut h, &mut d, n, &buf), Event::Control(req));
+}
+
+#[test]
 fn bulk_cannot_take_the_control_window_slot() {
     let (mut h, mut d) = up_pair(ALL);
     let mut buf = [0u8; 2048];

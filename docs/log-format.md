@@ -17,6 +17,8 @@ that wrote it, taken when the record starts (not when the UART drains):
   byte, so a record costs a few words of stack. `logstamp::strip` is its inverse, strict: anchored at the line start
   and applied once.
 
+The prefix is 21 bytes, so it adds about 1.8 ms to a line at 115200 baud.
+
 ## Which lines get a prefix
 
 - **Log records** (`kprintln!`, `kcheck!`, `CHECK`, `BEGIN`, `PERF`, `END`, app lines through the system service,
