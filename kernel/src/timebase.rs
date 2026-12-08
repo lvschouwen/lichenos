@@ -16,7 +16,7 @@
 //! monotonic and the offset is that boot's own, which the row shows.
 use crate::global::Global;
 use crate::platform::{self, hw};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(feature = "check")]
 use lichen_kcore::timebase::Rate;
 use lichen_kcore::timebase::{self, Epoch};
@@ -35,6 +35,8 @@ static EPOCH: Global<Epoch> = Global::new(Epoch { hz: UNMEASURED_HZ as u64, gen:
 /// SYSTIMER's microseconds since the chip reset at the boot measurement (#779): the log timeline's offset, so a record
 /// stamped after `boot()` continues where the SYSTIMER-stamped ones before it stopped. Written with `EPOCH` (core 0
 /// before core 1 starts), read by both harts.
+/// True from just before a clock change until its new epoch is stored: the epoch is then stale (#779, bench).
+static SWITCHING: AtomicBool = AtomicBool::new(false);
 static LOG_BASE: Global<u64> = Global::new(0);
 
 /// The current mtime rate in Hz.
@@ -77,7 +79,7 @@ pub fn log_us() -> u64 {
     if e.gen == 0 && crate::smp::hartid() != 0 {
         return 0;
     }
-    timebase::log_us(&e, base, hw::clint::mtime(), hw::psram::systimer::now_ticks)
+    timebase::log_us(&e, base, hw::clint::mtime(), SWITCHING.load(Ordering::Relaxed), hw::psram::systimer::now_ticks)
 }
 
 pub fn us_to_ticks(us: u64) -> u64 {
@@ -149,8 +151,10 @@ pub fn switch<R>(change: impl FnOnce() -> R) -> Switched<R> {
         platform::exit(4);
     }
     let (s0, pre) = (hw::psram::systimer::now_ticks(), hw::clint::mtime());
+    SWITCHING.store(true, Ordering::Relaxed);
     let out = change();
     let (m, old, new, sys_ticks) = clock_changed(pre, s0);
+    SWITCHING.store(false, Ordering::Relaxed);
     Switched { out, m, old, new, sys_ticks }
 }
 
