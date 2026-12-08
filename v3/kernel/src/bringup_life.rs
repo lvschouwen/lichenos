@@ -256,7 +256,7 @@ mod stage {
         // SAFETY: a word read of core 1's sample count while it runs; nothing is written through the reference.
         let fault_n = unsafe { sched::perf_of(1) }.fault.n;
         #[cfg(feature = "perf")]
-        fault_scrub_ab(t, &mut d, m1);
+        let under_scrub = fault_scrub_ab(t, &mut d, m1);
         begin("life.loop");
         let c0 = reaper::counters();
         let t0 = hw::clint::mtime();
@@ -286,6 +286,8 @@ mod stage {
         {
             // SAFETY: as `k` above, core 1 is done with its samples.
             let p = unsafe { sched::perf_of(1) };
+            // (B)'s samples lie past fault_n: their own line first, then the containment line over the first fault_n
+            scrub_line(p, under_scrub);
             p.fault.n = p.fault.n.min(fault_n);
             fault_line(p);
         }
@@ -300,7 +302,11 @@ mod stage {
     #[cfg(feature = "perf")]
     fn fault_samples(t: &mut Tally, d: &mut Driver, m1: Mem) {
         begin("life.fault_perf");
+        // The containment p95 measures containment alone: a fault overlapping a scrub pass costs about 12 µs more
+        // (c25a1f54), so the queue drains first; life.fault_scrub B measures the cost under the scrub on its own.
+        let drained = d.wait(4000, |_| crate::psram::scrub_pending() == 0);
         let good = fault_runs(d, "life.fault_perf", FAULTS - 1);
+        let good = if drained { good } else { 0 };
         let m = reaper::mem();
         record(
             t,
@@ -322,10 +328,13 @@ mod stage {
     fn fault_runs(d: &mut Driver, id: &str, n: usize) -> usize {
         let w0 = lichen_kcore::life::link_slot(0).map_or(0, |s| s.data) + CRASH_OFFSET;
         let mut good = 0;
+        // the scrub queue at each start, in run order: matched against the fault samples (#750 p95 tail hunt)
+        crate::kprint!("{id}: scrub queue KB at each start:");
         for run in 0..n {
             d.freed &= !(1 << ROGUE);
             d.miss = "";
             let queued = crate::psram::scrub_pending() / 1024;
+            crate::kprint!(" {queued}");
             let t0 = hw::clint::mtime();
             let started = d.start(ROGUE, "rogue", [rogue::CRASH, w0, 0, 0]);
             let end = if started { d.end_and_reap(ROGUE) } else { None };
@@ -342,13 +351,15 @@ mod stage {
                 crate::psram::scrub_pending() / 1024
             );
         }
+        crate::kprintln!("");
         good
     }
 
     /// The rogue CRASH lives with and without a scrub in flight (#750 L3 regression hunt, diagnostics): (A) with the
     /// queue drained first, (B) right after a 16 MB heap's reap filled it. Odd lives only in (B) point at the passes.
     #[cfg(feature = "perf")]
-    fn fault_scrub_ab(t: &mut Tally, d: &mut Driver, m1: Mem) {
+    /// Returns where (B)'s fault samples start and end in core 1's buffer, for their own PERF line (`scrub_line`).
+    fn fault_scrub_ab(t: &mut Tally, d: &mut Driver, m1: Mem) -> (usize, usize) {
         begin("life.fault_scrub");
         let drained = d.wait(4000, |_| crate::psram::scrub_pending() == 0);
         let a = fault_runs(d, "life.fault_scrub A", FAULTS - 1);
@@ -358,7 +369,11 @@ mod stage {
         let filled = d.start_with(ROGUE, "rogue", [rogue::HEAP, 16 << 20, rogue::HEAP_EXIT, 0], big)
             && d.end_and_reap(ROGUE) == Some(End::Exit(0));
         let queued = crate::psram::scrub_pending() / 1024;
+        // SAFETY: word reads of core 1's sample count while it runs (it only appends); nothing written through them.
+        let b0 = unsafe { sched::perf_of(1) }.fault.n;
         let bb = fault_runs(d, "life.fault_scrub B", FAULTS - 1);
+        // SAFETY: as above.
+        let b1 = unsafe { sched::perf_of(1) }.fault.n;
         let m = reaper::mem();
         record(
             t,
@@ -372,6 +387,27 @@ mod stage {
                 n = FAULTS - 1
             ),
         );
+        (b0, b1)
+    }
+
+    /// The containment cost under the scrub (#750, option 3): `life.fault_scrub` (B)'s samples, faults while a 16 MB
+    /// queue drains in paced 32 KB passes, as their own PERF line next to `kernel.fault_containment`.
+    #[cfg(feature = "perf")]
+    fn scrub_line(p: &mut sched::SwitchPerf, b: (usize, usize)) {
+        use lichen_kcore::perf::{self, Us100};
+        let hz = crate::bringup_core1::cpu_hz().0;
+        let Some(f) = p.fault.buf.get_mut(b.0..b.1.min(p.fault.n)).and_then(|s| perf::fault_stats(s, hz)) else {
+            crate::kprintln!("perf: mem.fault_under_scrub: no sample, no PERF line");
+            return;
+        };
+        crate::kprintln!(
+            "PERF mem.fault_under_scrub median_us={} p95_us={} min_us={} max_us={} n={}",
+            Us100(f.median_us100),
+            Us100(f.p95_us100),
+            Us100(f.min_us100),
+            Us100(f.max_us100),
+            f.n
+        );
     }
 
     /// The PERF line of the fault samples: trap entry of a U fault to the next process scheduled, on core 1.
@@ -382,6 +418,13 @@ mod stage {
         // mtime). The clock cannot change during the run: `timebase::switch` halts once core 1 has started, and the
         // stage runs after it.
         let hz = crate::bringup_core1::cpu_hz().0;
+        // The samples in fault order before `fault_stats` sorts them (#750 p95 tail hunt): life.fault, life.heap_fault,
+        // then life.fault_perf's runs, so a slow one can be matched to its run and that run's scrub queue.
+        crate::kprint!("life: fault samples (cycles, in order):");
+        for c in &p.fault.buf[..p.fault.n] {
+            crate::kprint!(" {c}");
+        }
+        crate::kprintln!("");
         let Some(f) = perf::fault_stats(&mut p.fault.buf[..p.fault.n], hz) else {
             crate::kprintln!("perf: kernel.fault_containment: no fault sample, no PERF line");
             return;
@@ -542,11 +585,14 @@ mod stage {
             // core 0 is busy for each: the start's prepare (alloc and zeroing of dirty pages, load, view) and the reap
             // (release_owner: the zeroing of every block), both inside its serve loop
             crate::kprintln!(
-                "PERF mem.heap_block row={id} grant_kb={} block_kb={} start_us={start_us} reap_us={} scrub_max_us={}",
+                "PERF mem.heap_block row={id} grant_kb={} block_kb={} start_us={start_us} reap_us={} scrub_max_us={} \
+                 scrub_fallbacks={} scrub_failures={}",
                 heap_max / 1024,
                 len / 1024,
                 reaper::last_reap_us(),
-                reaper::scrub_max_us()
+                reaper::scrub_max_us(),
+                crate::psram::scrub_counts().0,
+                crate::psram::scrub_counts().1
             );
         }
     }
