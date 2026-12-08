@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Pack the system image bundle and generate the kernel's SYSTEM_IMAGES table (#782, ADR-001 section 3).
+
+    sysbundle.py table  <spec.json> <elf-dir> <table.bin>
+    sysbundle.py pack   <spec.json> <elf-dir> <kernel.bin> <slot.bin>
+    sysbundle.py empty  <table.bin>
+    sysbundle.py table --prod <spec.json> <elf-dir> <table.bin>   (refused if any entry is a Service)
+    sysbundle.py check-prod <table.bin>                           (the gate: a prod table holds no Service entry)
+    sysbundle.py check-prod-image <kernel.bin>...                 (the same on the table EMBEDDED in each kernel image:
+                                                                   exactly one LSIT table per image, none a Service)
+
+The spec lists the images (an empty list is the prod bundle: no images, no bundle in the slot image):
+
+    {"images": [{"name": "echo-svc", "elf": "sys-echo-svc.elf", "role": "service", "service": 6,
+                 "window": "system", "place": 0, "restart": "backoff"}]}
+
+`role` is "service" or "coreapp", `window` "system" or "app", `restart` "backoff" or "never". Caps, services and limits are
+never in the spec: they are copied from the image's own `.lichen.manifest`, so the table entry equals the manifest by
+construction (the kernel refuses an image whose manifest differs, kcore sysimg `check_manifest`).
+
+Table: the binary format of kcore/src/sysimg.rs (magic "LSIT", version 1, 84-byte entries, image offsets from the start of
+the bundle). Slot image: the kernel's ESP image, 0xFF to the bundle offset 0x40000, then the bundle: a 4 KiB header block
+("LSYB", u16 version 1, u16 image count, u32 total length, the rest 0xFF; bench/src/bundle.rs reads it) and the images,
+each padded with 0xFF to 4 KiB. Everything is deterministic: the same inputs give the same bytes.
+"""
+import hashlib
+import json
+import pathlib
+import struct
+import sys
+
+BUNDLE_OFFSET = 0x40000
+SLOT_SIZE = 0x200000
+BLOCK = 0x1000
+BUNDLE_MAGIC = b"LSYB"
+BUNDLE_VERSION = 1
+TABLE_MAGIC = b"LSIT"
+TABLE_VERSION = 1
+ENTRY_LEN = 84
+MAX_ENTRIES = 16
+NAME_LEN = 16
+CACHED_BASE = 0x48000000
+# kcore palloc SYS_EXEC / SYS_DATA / SYS_PLACES, LINK_STRIDE and LINK_REGION: the system window's places.
+SYS_EXEC = 0x280000
+SYS_DATA = 0x5C0000
+SYS_PLACES = 4
+LINK_STRIDE = 0x20000
+LINK_REGION = 0x10000
+SYS_DATA_REGION = 0x8000
+SYS_DATA_STRIDE = 0x10000
+MANIFEST_MAGIC = 0x4E414D4C
+MANIFEST_FORMAT = 1
+ET_EXEC = 2
+EM_RISCV = 243
+PT_LOAD = 1
+SHF_ALLOC = 2
+
+
+class PackError(Exception):
+    pass
+
+
+def section(elf: bytes, name: bytes):
+    """(flags, bytes) of the named ELF32 section, or None."""
+    if len(elf) < 52 or elf[:4] != b"\x7fELF" or elf[4] != 1 or elf[5] != 1:
+        raise PackError("not a little-endian ELF32")
+    shoff, = struct.unpack_from("<I", elf, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x2E)
+    if shentsize < 40 or shoff + shentsize * shnum > len(elf):
+        raise PackError("ELF section table is malformed")
+
+    def hdr(i):
+        return struct.unpack_from("<10I", elf, shoff + i * shentsize)
+
+    stroff = hdr(shstrndx)[4]
+    for i in range(shnum):
+        n, _t, flags, _a, off, size = hdr(i)[:6]
+        end = elf.index(b"\0", stroff + n)
+        if elf[stroff + n:end] == name:
+            if off + size > len(elf):
+                raise PackError("section runs past the file")
+            return flags, elf[off:off + size]
+    return None
+
+
+def decode_manifest(blob: bytes) -> dict:
+    """lichen_abi::manifest::Manifest::decode (strict, same layout)."""
+    if len(blob) < 32:
+        raise PackError("manifest is too short")
+    magic, fmt, abi, caps, services, heap, shm, handles, cpu = struct.unpack_from("<IHIIIIIHH", blob, 0)
+    if magic != MANIFEST_MAGIC or fmt != MANIFEST_FORMAT:
+        raise PackError("manifest has a wrong magic or format")
+    at = 30
+    strs = []
+    for _ in range(2):
+        (n,) = struct.unpack_from("<H", blob, at)
+        s = blob[at + 2:at + 2 + n]
+        if len(s) != n or b"\0" in s:
+            raise PackError("manifest string is malformed")
+        strs.append(s.decode("utf-8"))
+        at += 2 + n
+    if at != len(blob):
+        raise PackError("manifest has trailing bytes")
+    return dict(abi=abi, caps=caps, services=services, heap_max=heap, shm_max=shm, handles=handles, cpu=cpu,
+                name=strs[0], version=strs[1])
+
+
+def check_elf_window(elf: bytes, window: str, place: int) -> None:
+    """The image's segments lie in its place of the window, as the kernel's reader will require."""
+    if window != "system":
+        return  # core apps (app window) arrive with #711; the kernel's reader checks them
+    if not 0 <= place < SYS_PLACES:
+        raise PackError(f"system place {place} (there are {SYS_PLACES})")
+    etype, machine = struct.unpack_from("<HH", elf, 0x10)
+    if etype != ET_EXEC or machine != EM_RISCV:
+        raise PackError("not an executable RISC-V ELF")
+    text = CACHED_BASE + SYS_EXEC + place * LINK_STRIDE
+    data = CACHED_BASE + SYS_DATA + place * SYS_DATA_STRIDE
+    phoff, = struct.unpack_from("<I", elf, 0x1C)
+    phentsize, phnum = struct.unpack_from("<HH", elf, 0x2A)
+    loads = 0
+    for i in range(phnum):
+        ptype, _off, vaddr, paddr, filesz, memsz = struct.unpack_from("<6I", elf, phoff + i * phentsize)
+        if ptype != PT_LOAD:
+            continue
+        loads += 1
+        in_text = text <= vaddr and vaddr + memsz <= text + LINK_REGION
+        in_data = data <= vaddr and vaddr + memsz <= data + SYS_DATA_REGION
+        if filesz > memsz:
+            raise PackError(f"segment {vaddr:#x} has file size {filesz:#x} past its memory size {memsz:#x}")
+        if not (in_text or in_data) or (filesz and not text <= paddr and paddr + filesz <= text + LINK_REGION):
+            raise PackError(f"segment {vaddr:#x} is outside system place {place}")
+    if loads == 0:
+        raise PackError("no loadable segment")
+
+
+def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
+    spec = json.loads(spec_path.read_text())
+    out = []
+    for e in spec["images"]:
+        elf = (elf_dir / e["elf"]).read_bytes()
+        try:
+            out.append(load_one(e, elf))
+        except (struct.error, IndexError, ValueError) as err:
+            raise PackError(f"{e['elf']}: truncated or malformed ELF ({err})")
+    if len(out) > MAX_ENTRIES:
+        raise PackError(f"{len(out)} images, at most {MAX_ENTRIES}")
+    return out
+
+
+def load_one(e: dict, elf: bytes) -> dict:
+    sec = section(elf, b".lichen.manifest")
+    if sec is None or sec[0] & SHF_ALLOC:
+        raise PackError(f"{e['elf']}: no non-alloc .lichen.manifest section")
+    m = decode_manifest(sec[1])
+    if len(m["name"].encode()) > NAME_LEN or not m["name"]:
+        raise PackError(f"{e['elf']}: manifest name '{m['name']}' does not fit the table's {NAME_LEN} bytes")
+    role = {"service": 1, "coreapp": 0}[e["role"]]
+    service = e.get("service", 0)
+    if (role == 1) != (service != 0) or not 0 <= service < 32:
+        raise PackError(f"{m['name']}: a service role needs an id below 32, a core app none")
+    window = {"app": 0, "system": 1}[e["window"]]
+    check_elf_window(elf, e["window"], e["place"])
+    return dict(elf=elf, m=m, role=role, service=service, window=window, place=e["place"],
+                restart={"never": 0, "backoff": 1}[e["restart"]])
+
+
+def layout(images: list) -> int:
+    """Set each image's bundle offset (from the bundle start, after the header block); returns the bundle length."""
+    at = BLOCK
+    for im in images:
+        im["offset"] = at
+        at += -(-len(im["elf"]) // BLOCK) * BLOCK
+    return at
+
+
+def table_bytes(images: list) -> bytes:
+    t = TABLE_MAGIC + struct.pack("<HHHH", TABLE_VERSION, len(images), ENTRY_LEN, 0)
+    for im in images:
+        m = im["m"]
+        e = m["name"].encode().ljust(NAME_LEN, b"\0")
+        e += struct.pack("<II", im["offset"], len(im["elf"])) + hashlib.sha256(im["elf"]).digest()
+        e += struct.pack("<BBH", im["role"], im["place"], im["service"])
+        e += struct.pack("<IIIIHH", m["caps"], m["services"], m["heap_max"], m["shm_max"], m["handles"], m["cpu"])
+        e += struct.pack("<BBH", im["restart"], im["window"], 0)
+        assert len(e) == ENTRY_LEN, len(e)
+        t += e
+    return t
+
+
+def bundle_bytes(images: list) -> bytes:
+    total = layout(images)
+    if BUNDLE_OFFSET + total > SLOT_SIZE:
+        raise PackError(f"the bundle ends at {BUNDLE_OFFSET + total:#x}, past the {SLOT_SIZE:#x}-byte slot")
+    head = BUNDLE_MAGIC + struct.pack("<HHI", BUNDLE_VERSION, len(images), total)
+    b = head.ljust(BLOCK, b"\xff")
+    for im in images:
+        b += im["elf"].ljust(-(-len(im["elf"]) // BLOCK) * BLOCK, b"\xff")
+    assert len(b) == total
+    return b
+
+
+def slot_image(kernel: bytes, images: list) -> bytes:
+    """The kernel's ESP image alone for an empty bundle (the prod slot image carries none)."""
+    if len(kernel) > BUNDLE_OFFSET:
+        raise PackError(f"the kernel image is {len(kernel):#x} bytes, past the bundle offset {BUNDLE_OFFSET:#x}")
+    if not images:
+        return kernel
+    return kernel.ljust(BUNDLE_OFFSET, b"\xff") + bundle_bytes(images)
+
+
+def release_lock(role_bytes: list) -> None:
+    """THE release lock (#783): a prod table holds no Service-role entry. #783 removes this function and its two calls."""
+    if any(r == 1 for r in role_bytes):
+        raise PackError("a prod table may not hold a Service entry until #783 lifts the release lock")
+
+
+def table_roles(t: bytes) -> list:
+    if len(t) < 12 or t[:4] != TABLE_MAGIC:
+        raise PackError("not a system image table")
+    count, entry_len = struct.unpack_from("<HH", t, 6)
+    if entry_len != ENTRY_LEN or len(t) != 12 + count * ENTRY_LEN:
+        raise PackError("the system image table has the wrong size")
+    return [t[12 + i * ENTRY_LEN + 56] for i in range(count)]
+
+
+def embedded_table(image: bytes) -> bytes:
+    """The one system image table inside a kernel image (header magic, version 1; exactly one, not zero, not two)."""
+    key = TABLE_MAGIC + struct.pack("<H", TABLE_VERSION)
+    at = [i for i in range(len(image)) if image.startswith(key, i)]
+    if len(at) != 1:
+        raise PackError(f"{len(at)} system image tables in the kernel image (want exactly 1)")
+    count, entry_len = struct.unpack_from("<HH", image, at[0] + 6)
+    return image[at[0]:at[0] + 12 + count * entry_len]
+
+
+def main(argv: list) -> int:
+    try:
+        if argv[1:2] == ["check-prod-image"] and len(argv) >= 3:
+            for f in argv[2:]:
+                try:
+                    release_lock(table_roles(embedded_table(pathlib.Path(f).read_bytes())))
+                except PackError as e:
+                    raise PackError(f"{f}: {e}")
+            return 0
+        if argv[1:3] == ["table", "--prod"] and len(argv) == 6:
+            imgs = load_images(pathlib.Path(argv[3]), pathlib.Path(argv[4]))
+            layout(imgs)
+            t = table_bytes(imgs)
+            release_lock(table_roles(t))
+            pathlib.Path(argv[5]).write_bytes(t)
+            return 0
+        if argv[1:2] == ["check-prod"] and len(argv) == 3:
+            release_lock(table_roles(pathlib.Path(argv[2]).read_bytes()))
+            return 0
+        if argv[1:2] == ["empty"] and len(argv) == 3:
+            pathlib.Path(argv[2]).write_bytes(table_bytes([]))
+        elif argv[1:2] == ["table"] and len(argv) == 5:
+            imgs = load_images(pathlib.Path(argv[2]), pathlib.Path(argv[3]))
+            layout(imgs)
+            pathlib.Path(argv[4]).write_bytes(table_bytes(imgs))
+        elif argv[1:2] == ["pack"] and len(argv) == 6:
+            imgs = load_images(pathlib.Path(argv[2]), pathlib.Path(argv[3]))
+            kernel = pathlib.Path(argv[4]).read_bytes()
+            layout(imgs)
+            pathlib.Path(argv[5]).write_bytes(slot_image(kernel, imgs))
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (PackError, KeyError, OSError, ValueError, IndexError, struct.error) as e:
+        print(f"sysbundle: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

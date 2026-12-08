@@ -1,0 +1,260 @@
+"""Host tests for sysbundle.py (#782): synthetic system images, the table and the bundle layout."""
+import hashlib
+import json
+import pathlib
+import struct
+import tempfile
+import unittest
+
+import check_image as ci
+import sysbundle as sb
+
+
+def manifest(name="echo-svc", caps=0, services=0, heap=0, shm=0, handles=8, cpu=100, abi=2, version="0.1.0"):
+    b = struct.pack("<IHIIIIIHH", sb.MANIFEST_MAGIC, 1, abi, caps, services, heap, shm, handles, cpu)
+    for s in (name, version):
+        b += struct.pack("<H", len(s)) + s.encode()
+    return b
+
+
+def elf(place=0, man=None, man_flags=0, text_off=0, data_len=0x10):
+    """A minimal ELF32 RISC-V executable: one text and one data PT_LOAD of system place `place`, a manifest section."""
+    text = sb.CACHED_BASE + sb.SYS_EXEC + place * sb.LINK_STRIDE + text_off
+    data = sb.CACHED_BASE + sb.SYS_DATA + place * sb.SYS_DATA_STRIDE
+    man = manifest() if man is None else man
+    ph = struct.pack("<8I", 1, 0x1000, text, text, 0x40, 0x40, 5, 4) + struct.pack("<8I", 1, 0x1040, data, text + 0x40, 0, data_len, 6, 4)
+    names = b"\0.lichen.manifest\0.shstrtab\0"
+    body_off = 52 + len(ph)
+    shoff = body_off + len(man) + len(names)
+    shdr = bytes(40)
+    shdr += struct.pack("<10I", 1, 1, man_flags, 0, body_off, len(man), 0, 0, 1, 0)
+    shdr += struct.pack("<10I", 17, 3, 0, 0, body_off + len(man), len(names), 0, 0, 1, 0)
+    h = bytearray(52)
+    h[:4] = b"\x7fELF"
+    h[4], h[5] = 1, 1
+    struct.pack_into("<HHI", h, 0x10, 2, 243, 1)
+    struct.pack_into("<I", h, 0x1C, 52)
+    struct.pack_into("<I", h, 0x20, shoff)
+    struct.pack_into("<HHHHHH", h, 0x28, 52, 32, 2, 40, 3, 2)
+    return bytes(h) + ph + man + names + shdr
+
+
+def spec_dir(images):
+    d = pathlib.Path(tempfile.mkdtemp())
+    entries = []
+    for i, (name, blob, extra) in enumerate(images):
+        (d / f"{name}.elf").write_bytes(blob)
+        e = dict(elf=f"{name}.elf", role="service", service=6 + i, window="system", place=i, restart="backoff")
+        e.update(extra)
+        entries.append(e)
+    (d / "spec.json").write_text(json.dumps(dict(images=entries)))
+    return d
+
+
+class Tables(unittest.TestCase):
+    def two(self):
+        return spec_dir([("a", elf(0, manifest("echo-svc", caps=3, services=0x28, heap=0x1000, shm=0x2000, handles=9, cpu=250)), {}),
+                         ("b", elf(1, manifest("rogue-svc")), {})])
+
+    def test_the_prod_table_is_a_header_with_no_entries(self):
+        self.assertEqual(sb.table_bytes([]), b"LSIT" + struct.pack("<HHHH", 1, 0, 84, 0))
+
+    def test_entries_have_the_fields_of_kcore_sysimg(self):
+        d = self.two()
+        imgs = sb.load_images(d / "spec.json", d)
+        sb.layout(imgs)
+        t = sb.table_bytes(imgs)
+        self.assertEqual(len(t), 12 + 2 * 84)
+        self.assertEqual(t[:12], b"LSIT\x01\x00\x02\x00\x54\x00\x00\x00")
+        e = t[12:12 + 84]
+        self.assertEqual(e[:16], b"echo-svc" + bytes(8))
+        off, ln = struct.unpack_from("<II", e, 16)
+        self.assertEqual((off, ln), (0x1000, len(imgs[0]["elf"])))
+        self.assertEqual(e[24:56], hashlib.sha256(imgs[0]["elf"]).digest())
+        self.assertEqual(struct.unpack_from("<BBH", e, 56), (1, 0, 6))  # service, place 0, id 6
+        self.assertEqual(struct.unpack_from("<IIIIHH", e, 60), (3, 0x28, 0x1000, 0x2000, 9, 250))  # the manifest's own
+        self.assertEqual(struct.unpack_from("<BBH", e, 80), (1, 1, 0))  # backoff, system window
+        self.assertEqual(struct.unpack_from("<I", t, 12 + 84 + 16)[0], 0x1000 + 0x1000)  # the next image after the first's block
+
+    def test_it_is_deterministic(self):
+        d = self.two()
+        a = sb.slot_image(b"\xe9" * 100, sb.load_images(d / "spec.json", d))
+        b = sb.slot_image(b"\xe9" * 100, sb.load_images(d / "spec.json", d))
+        self.assertEqual(a, b)
+
+    def test_a_service_needs_an_id_and_a_core_app_none(self):
+        d = spec_dir([("a", elf(0), {})])
+        s = json.loads((d / "spec.json").read_text())
+        s["images"][0]["role"] = "coreapp"
+        (d / "spec.json").write_text(json.dumps(s))
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
+
+
+class ReleaseLock(unittest.TestCase):
+    """#783: a prod table with a Service entry is refused; the empty prod table passes."""
+
+    def test_a_prod_table_with_a_service_entry_fails_and_the_empty_one_passes(self):
+        d = spec_dir([("a", elf(0), {})])
+        out = d / "t.bin"
+        self.assertEqual(sb.main(["x", "table", "--prod", str(d / "spec.json"), str(d), str(out)]), 1)
+        self.assertFalse(out.exists())
+        imgs = sb.load_images(d / "spec.json", d)
+        sb.layout(imgs)
+        (d / "bench.bin").write_bytes(sb.table_bytes(imgs))
+        self.assertEqual(sb.main(["x", "check-prod", str(d / "bench.bin")]), 1)
+        self.assertEqual(sb.main(["x", "table", str(d / "spec.json"), str(d), str(d / "free.bin")]), 0)  # bench: free
+        (d / "prod.bin").write_bytes(sb.table_bytes([]))
+        self.assertEqual(sb.main(["x", "check-prod", str(d / "prod.bin")]), 0)
+
+    def test_a_core_app_only_prod_table_passes(self):
+        d = spec_dir([("a", elf(0), {})])
+        s = json.loads((d / "spec.json").read_text())
+        s["images"][0].update(role="coreapp", service=0)
+        (d / "spec.json").write_text(json.dumps(s))
+        self.assertEqual(sb.main(["x", "table", "--prod", str(d / "spec.json"), str(d), str(d / "t.bin")]), 0)
+
+
+class Embedded(unittest.TestCase):
+    """M1: the lock reads the table inside the kernel image, whatever side file or names say."""
+
+    def kernel(self, table, extra=b""):
+        return b"\xe9" + bytes(50) + table + bytes(20) + extra
+
+    def test_a_service_table_inside_an_image_fails_and_the_empty_one_passes(self):
+        d = spec_dir([("a", elf(0), {})])
+        imgs = sb.load_images(d / "spec.json", d)
+        sb.layout(imgs)
+        bad, good = sb.table_bytes(imgs), sb.table_bytes([])
+        (d / "bad.bin").write_bytes(self.kernel(bad))
+        (d / "good.bin").write_bytes(self.kernel(good))
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "bad.bin")]), 1)
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "good.bin")]), 0)
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "good.bin"), str(d / "bad.bin")]), 1)
+
+    def test_none_or_two_tables_in_an_image_fail(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        t = sb.table_bytes([])
+        (d / "none.bin").write_bytes(b"\xe9" * 100)
+        (d / "two.bin").write_bytes(self.kernel(t, t))
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "none.bin")]), 1)
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "two.bin")]), 1)
+
+
+class Malformed(unittest.TestCase):
+    """L4: a cut or odd ELF is a clear error, not a traceback."""
+
+    def test_truncated_and_inverted_segments_are_refused(self):
+        whole = elf(0)
+        for cut in (60, 100, len(whole) - 30):
+            d = spec_dir([("a", whole[:cut], {})])
+            self.assertEqual(sb.main(["x", "table", str(d / "spec.json"), str(d), str(d / "t.bin")]), 1, cut)
+        bad = bytearray(whole)
+        struct.pack_into("<I", bad, 52 + 16, 0x80)  # first segment: filesz 0x80 > memsz 0x40
+        d = spec_dir([("a", bytes(bad), {})])
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
+
+
+class Slot(unittest.TestCase):
+    def test_layout_and_header(self):
+        d = spec_dir([("a", elf(0), {}), ("b", elf(1, manifest("rogue-svc")), {})])
+        imgs = sb.load_images(d / "spec.json", d)
+        k = b"\xe9" + bytes(99)
+        s = sb.slot_image(k, imgs)
+        self.assertEqual(s[:100], k)
+        self.assertTrue(set(s[100:sb.BUNDLE_OFFSET]) == {0xFF})
+        total = 0x1000 + 0x1000 * 2 * (-(-len(imgs[0]["elf"]) // 0x1000))
+        self.assertEqual(s[sb.BUNDLE_OFFSET:sb.BUNDLE_OFFSET + 12], b"LSYB" + struct.pack("<HHI", 1, 2, total))
+        self.assertEqual(len(s), sb.BUNDLE_OFFSET + total)
+        self.assertTrue(set(s[sb.BUNDLE_OFFSET + 12:sb.BUNDLE_OFFSET + 0x1000]) == {0xFF})
+        for im in imgs:  # each image sits at its table offset, intact
+            at = sb.BUNDLE_OFFSET + im["offset"]
+            self.assertEqual(s[at:at + len(im["elf"])], im["elf"])
+
+    def test_the_prod_slot_image_is_the_kernel_alone(self):
+        self.assertEqual(sb.slot_image(b"\xe9" * 10, []), b"\xe9" * 10)
+
+    def test_a_kernel_past_the_bundle_offset_is_refused(self):
+        with self.assertRaises(sb.PackError):
+            sb.slot_image(bytes(sb.BUNDLE_OFFSET + 1), [])
+        sb.slot_image(bytes(sb.BUNDLE_OFFSET), [])
+
+    def test_a_bundle_past_the_slot_is_refused(self):
+        big = elf(0) + bytes(sb.SLOT_SIZE)
+        d = spec_dir([("a", big, {})])
+        with self.assertRaises(sb.PackError):
+            sb.slot_image(b"\xe9", sb.load_images(d / "spec.json", d))
+
+    def test_the_kernel_part_of_a_slot_image_is_still_checked_against_its_window(self):
+        d = spec_dir([("a", elf(0), {})])
+        k = bytes([0xE9, 1, 0, 0]) + struct.pack("<I", 0x4FF10000) + bytes(16) + struct.pack("<II", 0x4FF10000, 0x40) + bytes(0x40)
+        s = sb.slot_image(k, sb.load_images(d / "spec.json", d))
+        self.assertEqual(ci.check_bin_bytes(s), [])
+        bad = bytes([0xE9, 1, 0, 0]) + struct.pack("<I", 0x4FF10000) + bytes(16) + struct.pack("<II", 0x4FF00000, 0x40) + bytes(0x40)
+        self.assertTrue(ci.check_bin_bytes(sb.slot_image(bad, sb.load_images(d / "spec.json", d))))
+
+
+class Images(unittest.TestCase):
+    def refused(self, blob, **kw):
+        d = spec_dir([("a", blob, kw)])
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
+
+    def test_an_image_outside_its_place_is_refused(self):
+        self.refused(elf(2), place=0)  # linked for place 2, table says 0
+        self.refused(elf(0, text_off=0x10000))  # runs past its place
+        self.refused(elf(0, data_len=0x8001))  # data past the 32 KiB data region (#782 M3)
+
+    def test_no_manifest_or_an_alloc_one_is_refused(self):
+        self.refused(elf(0, man_flags=sb.SHF_ALLOC))
+        self.refused(elf(0, man=b"junk"))
+        self.refused(elf(0, man=manifest() + b"x"))
+
+    def test_a_name_over_16_bytes_is_refused(self):
+        self.refused(elf(0, man=manifest("a" * 17)))
+
+    def test_the_header_the_bench_reads(self):
+        # bench/src/bundle.rs holds the same bytes: magic, version 1, count 2, total 0x3000
+        self.assertEqual(b"LSYB" + struct.pack("<HHI", 1, 2, 0x3000), bytes.fromhex("4c535942" "0100" "0200" "00300000"))
+
+
+class Windows(unittest.TestCase):
+    """build.sh, sysbundle.py and kcore elf.rs/palloc.rs name one system window (a drift links, then fails on the badge)."""
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+
+    def build_sh(self, name):
+        import re
+        src = (self.root / "build.sh").read_text()
+        m = re.findall(r"(?:^|[\s;])" + name + r"=\$\(\((0x[0-9A-Fa-f]+)\)\)|(?:^|[\s;])" + name + r"=([0-9]+)(?=[\s;]|$)", src, re.M)
+        self.assertEqual(len(m), 1, name)
+        return int(m[0][0] or m[0][1], 0)
+
+    def rust(self, rel, pat):
+        import re
+        m = re.search(pat, (self.root / rel).read_text())
+        self.assertIsNotNone(m, pat)
+        return [int(g.replace("_", ""), 0) for g in m.groups()]
+
+    def test_the_windows_agree(self):
+        base = sb.CACHED_BASE
+        sys_exec = self.rust("kcore/src/palloc.rs", r"pub const SYS_EXEC: \(usize, usize\) = \((0x[0-9A-Fa-f_]+), (0x[0-9A-Fa-f_]+)\);")
+        sys_data = self.rust("kcore/src/palloc.rs", r"pub const SYS_DATA: \(usize, usize\) = \((0x[0-9A-Fa-f_]+), (0x[0-9A-Fa-f_]+)\);")
+        places = self.rust("kcore/src/palloc.rs", r"pub const SYS_PLACES: usize = ([0-9]+);")[0]
+        region = self.rust("kcore/src/palloc.rs", r"pub const LINK_REGION: usize = (0x[0-9A-Fa-f_]+);")[0]
+        stride = self.rust("kcore/src/palloc.rs", r"pub const LINK_STRIDE: usize = (0x[0-9A-Fa-f_]+);")[0]
+        dregion = self.rust("kcore/src/palloc.rs", r"pub const SYS_DATA_REGION: usize = (0x[0-9A-Fa-f_]+);")[0]
+        dstride = self.rust("kcore/src/palloc.rs", r"pub const SYS_DATA_STRIDE: usize = (0x[0-9A-Fa-f_]+);")[0]
+        self.assertEqual((sb.SYS_DATA_REGION, sb.SYS_DATA_STRIDE), (dregion, dstride))
+        self.assertEqual((self.build_sh("SDLEN"), self.build_sh("SDSTRIDE")), (dregion, dstride))
+        self.assertEqual((sb.SYS_EXEC, sb.SYS_DATA, sb.SYS_PLACES, sb.LINK_REGION, sb.LINK_STRIDE), (sys_exec[0], sys_data[0], places, region, stride))
+        self.assertEqual(self.build_sh("STEXT0"), base + sys_exec[0])
+        self.assertEqual(self.build_sh("STEND"), base + sys_exec[0] + sys_exec[1])
+        self.assertEqual(self.build_sh("SDATA0"), base + sys_data[0])
+        self.assertEqual(self.build_sh("SDEND"), base + sys_data[0] + sys_data[1])
+        self.assertEqual((self.build_sh("SSTRIDE"), self.build_sh("SLEN"), self.build_sh("SIMAGES")), (stride, region, places))
+
+
+if __name__ == "__main__":
+    unittest.main()

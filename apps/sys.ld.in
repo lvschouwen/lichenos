@@ -1,0 +1,26 @@
+/* Lichen v3 system image (#782, ADR-001 Q2): a bundle image linked in the system window, above the app places. Same
+   layout as the SDK's app.ld.in (an SDK-style ELF the #634 reader parses): header + text + rodata + .data initialisers
+   in TEXT (RX); .data/.bss/heap/stack in DATA (RW). The manifest blob is a non-alloc section: it stays in the ELF for
+   the kernel's table check and out of the loaded image. build.sh fills @TEXT@ @DATA@, @LEN@ (the text region and the header's place length), @DLEN@ (the data region, smaller: a
+   system place's .data and .bss only, heap and stack come from grants) and @ABI@ and the window:
+   exec 0x280000-0x300000 and data 0x5C0000-0x600000 over the cached PSRAM base. */
+ENTRY(_start)
+MEMORY {
+  TEXT (rx) : ORIGIN = @TEXT@, LENGTH = @LEN@
+  DATA (rw) : ORIGIN = @DATA@, LENGTH = @DLEN@
+}
+SECTIONS {
+  .header : { LONG(0x5050414C) LONG(@ABI@) LONG(_start) LONG(_heap_start) LONG(_image_end) LONG(@LEN@) } > TEXT
+  .text : { KEEP(*(.text.start)) *(.text .text.*) . = ALIGN(4); } > TEXT
+  .rodata : ALIGN(4) { *(.rodata .rodata.*) *(.srodata .srodata.*) . = ALIGN(4); } > TEXT
+  .data : ALIGN(4) { _sdata = .; KEEP(*(.data.first)) *(.data .data.*) *(.sdata .sdata.*) . = ALIGN(4); _edata = .; } > DATA AT> TEXT
+  _sidata = LOADADDR(.data);
+  _image_end = LOADADDR(.data) + SIZEOF(.data);
+  .bss (NOLOAD) : ALIGN(4) { _sbss = .; *(.bss .bss.*) *(.sbss .sbss.*) *(COMMON) . = ALIGN(4); _ebss = .; } > DATA
+  _heap_start = ALIGN(_ebss, 16);
+  .lichen.manifest 0 (INFO) : { KEEP(*(.lichen.manifest)) }
+  /DISCARD/ : { *(.eh_frame*) *(.comment) *(.riscv.attributes) }
+}
+ASSERT(ORIGIN(TEXT) >= @TWIN0@ && ORIGIN(TEXT) + LENGTH(TEXT) <= @TWIN1@, "system image text outside the system window")
+ASSERT(ORIGIN(DATA) >= @DWIN0@ && ORIGIN(DATA) + LENGTH(DATA) <= @DWIN1@, "system image data outside the system window")
+ASSERT(_image_end <= ORIGIN(TEXT) + LENGTH(TEXT), "system image larger than its text region")

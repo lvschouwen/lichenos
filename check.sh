@@ -76,6 +76,8 @@ step "release build: esp32p4 compositor-bench (the #632 compositor bench image)"
 ./build.sh esp32p4 compositor-bench
 step "release build: esp32p4 sys-dev (the #757 settings dev image: setting get, set)"
 ./build.sh esp32p4 sys-dev
+step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the echo-svc and rogue-svc stand-ins in the bundle)"
+./build.sh esp32p4 sys-bench
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -108,6 +110,9 @@ for app in heartbeat attacker; do
 done
 for app in worker rogue; do
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
+done
+for app in echo-svc rogue-svc; do # the #782 stand-ins, linked in the system window
+  LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
   LICHEN_APP_ATTACKER2=$PWD/target/lichen/qemu-virt/attacker2.bin \
@@ -325,6 +330,40 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   fi
 done
 echo "sys-dev: only in kernel-sys-dev"
+step "the system stand-ins stay out of prod and every other image (#782)"
+# The prod table is EMPTY until #630: the stand-ins (echo-svc, rogue-svc) exist only as entries of the sys-bench table
+# and as images in its slot bundle, never in a kernel. The table's names are the marker: kernel-sys-bench has them, no
+# other image has any, and the one prod table (sysimg-prod.bin) is a header with no entries (12 bytes, count 0).
+si_text='echo-svc|rogue-svc'
+if ! grep -aEq "$si_text" target/lichen/esp32p4/kernel-sys-bench.bin; then
+  echo "guard self-test failed: kernel-sys-bench.bin does not carry its stand-in table" >&2
+  exit 1
+fi
+for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev; do
+  if grep -aEq "$si_text" target/lichen/esp32p4/$k.bin; then
+    echo "system stand-in in $k" >&2
+    exit 1
+  fi
+done
+if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\0\0'); then
+  echo "the prod system image table is not empty" >&2
+  exit 1
+fi
+# The release lock (#783) reads the table EMBEDDED in each kernel image (exactly one per image), not a side file or
+# names: no image but kernel-sys-bench may hold a Service entry. The self-test is that kernel-sys-bench is refused (exit 1).
+python3 -I tools/sysbundle.py check-prod target/lichen/esp32p4/sysimg-prod.bin
+python3 -I tools/sysbundle.py check-prod-image $(for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 \
+  kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 \
+  kernel-c6-dev kernel-compositor-bench kernel-sys-dev; do echo target/lichen/esp32p4/$k.bin; done)
+rc=0; python3 -I tools/sysbundle.py check-prod-image target/lichen/esp32p4/kernel-sys-bench.bin 2>/dev/null || rc=$?
+[ $rc -eq 1 ] || { echo "guard self-test failed: the release lock must refuse kernel-sys-bench's embedded table (exit 1, got $rc)" >&2; exit 1; }
+# the flashable slot image: its kernel part is checked like the RAM image (the bundle follows at 0x40000), and the
+# bench's own check of a slot image (bundle header, bounds) accepts it
+python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
+cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-sys-bench.slot.bin
+echo "system stand-ins: only in kernel-sys-bench (prod table empty)"
+
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.
 hs_text='hostile.summary'
@@ -346,7 +385,7 @@ step "each image wants its own L2 line (#701, 689-review-trunk L1, review-701 L7
 # 128 B; only kernel-gfx-bench-l2-64 wants 64 B. Differing bytes alone could be feature-hash noise.
 want128='want 256 KB / 128 B lines'
 want64='want 256 KB / 64 B lines'
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev; do
+for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-bench; do
   b=target/lichen/esp32p4/$k.bin
   if [ $k = kernel-gfx-bench-l2-64 ]; then have=$want64; lack=$want128; else have=$want128; lack=$want64; fi
   if ! grep -aqF "$have" "$b" || grep -aqF "$lack" "$b"; then
@@ -358,18 +397,18 @@ echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench, kernel-c6-dev and ker
 
 step "image check (RAM-only, inside the limits), both profiles"
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev; do
+  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-bench; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
     [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] ||
-    [ $k = kernel-sys-dev ]; then limit=(--prod); fi
+    [ $k = kernel-sys-dev ] || [ $k = kernel-sys-bench ]; then limit=(--prod); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
 done
-python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/{kernel,kernel-crash-test,kernel-crash-test-late,kernel-display-bench,kernel-c6-dev,kernel-sys-dev}.elf # #711: no test app in the flash images
+python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/{kernel,kernel-crash-test,kernel-crash-test-late,kernel-display-bench,kernel-c6-dev,kernel-sys-dev,kernel-sys-bench}.elf # #711: no test app in the flash images
 rc=0; python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/kernel-health-bench.elf >/dev/null || rc=$?
 [ $rc -eq 1 ] || { echo "core-apps rule self-test failed: kernel-health-bench.elf carries test apps and must exit 1 (got $rc)" >&2; exit 1; }
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram
@@ -381,7 +420,7 @@ python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/li
 # in the check images (a renamed vector must fail, rev-628d L1); the prod-like images have no trap_entry (#731).
 step "stack depth per image"
 for img in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test \
-  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev; do
+  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-bench; do
   case $img in kernel-check-a | kernel-check-b | kernel-check-c | kernel-probe-622) te=trap_entry=4096 ;; *) te= ;; esac
   python3 -I tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" target/lichen/esp32p4/$img.elf \
     kmain+trap_handler=16384 kmain1+trap_handler=8192 $te

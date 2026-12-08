@@ -35,6 +35,8 @@ compile_error!("compositor-bench is its own bench image: not with check, gfx-ben
 mod console;
 mod global;
 mod platform;
+#[allow(dead_code)] // the boot path that reads it is #782 lane C; until then #[used] only keeps it in the image
+mod sysimg_table;
 
 // One kernel in every profile (#659): scheduler, loader, syscalls, PMP views and the trap vector.
 mod csr;

@@ -254,15 +254,42 @@ same() {
   echo "$3: $1"
 }
 K=../kernel/src/bringup.rs MEM=../platform/esp32p4/src/mem.rs HW=boot-esp32p4/src/hw.rs
-# BootInfo, bootstate and the layout have one definition, boot-core, which the kernel depends on (no hash crates)
+# BootInfo, bootstate and the layout have one definition, boot-core, which the kernel depends on without its `loader`
+# feature (the stage's flash reader and SHA-256). The kernel carries sha2 since #782, only through kcore's system image
+# check (default features off). Rules: (a) the stage's tree shows boot-core's loader feature (self-test), (b) the
+# kernel's does not, (c) an allowlist in the kernel's normal tree: the only dependent of `digest` is `sha2` and the only
+# dependent of `sha2` is lichen-kcore (so keccak, hmac, ring or xxhash through digest fail), and no named hash crate
+# appears. Every cargo output is captured first: a cargo error fails the guard instead of passing an `if`.
 grep -q 'boot_core::bootinfo' $K || { echo "drift: the kernel no longer reads BootInfo through boot_core" >&2; exit 1; }
-# (the kernel hashes system images itself, #782: sha2 comes in through lichen-kcore, so the guard is the loader feature,
-# which is what pulls the hash crates into boot-core)
-ktree=$(cargo tree --locked --manifest-path ../Cargo.toml -p lichen-kernel --no-default-features --features esp32p4 -e features)
-grep -q 'boot-core' <<<"$ktree" || { echo "guard self-test failed: no boot-core in the kernel tree" >&2; exit 1; }
-if grep -E 'boot-core feature "(loader)"|md-5 feature' <<<"$ktree"; then
-  echo "the kernel pulls the loader feature of boot-core (use default-features = false)" >&2; exit 1
-fi
+KP="--manifest-path ../Cargo.toml"
+KF="-p lichen-kernel --no-default-features --features esp32p4"
+ST_F=$(cargo tree --locked -p boot-esp32p4 -e features)
+KF_T=$(cargo tree --locked $KP $KF -e features)
+KT=$(cargo tree --locked $KP $KF -e normal)
+KI_SHA=$(cargo tree --locked $KP $KF -e normal -i sha2 --depth 1)
+KI_DIG=$(cargo tree --locked $KP $KF -e normal -i digest --depth 1)
+loader_rule() { grep -q 'boot-core feature "loader"' <<<"$1" && echo "boot-core's loader feature is enabled"; true; }
+dependents() { sed '1d' <<<"$1" | sed 's/^[^a-zA-Z]*//; s/ .*//' | tr '\n' ' '; }
+hash_rule() { # tree-text sha2-inverse-text digest-inverse-text: prints a finding, nothing when clean
+  if grep -Eiq '(^|[^a-z])(md-?5|sha-?1|sha3|blake[0-9a-z]*|ripemd|whirlpool|streebog|groestl|tiger|shabal|sm3) v[0-9]' <<<"$1"; then
+    echo "a named hash crate in the kernel's tree"
+  fi
+  [ "$(dependents "$2")" = "lichen-kcore " ] || echo "sha2's direct dependents are '$(dependents "$2")', not only lichen-kcore"
+  [ "$(dependents "$3")" = "sha2 " ] || echo "digest's direct dependents are '$(dependents "$3")', not only sha2"
+}
+good_s=$'sha2 v0.11.3\n└── lichen-kcore v0.1.0 (/x)'
+good_d=$'digest v0.11.3\n└── sha2 v0.11.3'
+# self-tests, both ways
+[ -n "$(loader_rule "$ST_F")" ] || { echo "guard self-test failed: the stage's tree does not show the loader feature" >&2; exit 1; }
+[ -z "$(loader_rule $'lichen-kernel\n└── boot-core feature "writer"')" ] || { echo "guard self-test failed: a clean kernel feature tree is refused" >&2; exit 1; }
+[ -n "$(loader_rule $'lichen-kernel\n├── boot-core feature "loader"')" ] || { echo "guard self-test failed: the loader feature passes" >&2; exit 1; }
+[ -z "$(hash_rule "$KT" "$good_s" "$good_d")" ] || { echo "guard self-test failed: a clean tree is refused" >&2; exit 1; }
+[ -n "$(hash_rule "$KT" "$good_s"$'\n'"└── lichen-kernel v0.1.0" "$good_d")" ] || { echo "guard self-test failed: a second sha2 dependent passes" >&2; exit 1; }
+[ -n "$(hash_rule "$KT" "$good_s" "$good_d"$'\n'"└── sha3 v0.11.0")" ] || { echo "guard self-test failed: a second digest dependent passes" >&2; exit 1; }
+[ -n "$(hash_rule "$KT"$'\n'"├── md-5 v0.11.0" "$good_s" "$good_d")" ] || { echo "guard self-test failed: md-5 passes" >&2; exit 1; }
+[ -n "$(hash_rule "$KT" "sha2 v0.11.3" "$good_d")" ] || { echo "guard self-test failed: no sha2 dependent passes" >&2; exit 1; }
+found="$(loader_rule "$KF_T")$(hash_rule "$KT" "$KI_SHA" "$KI_DIG")"
+[ -z "$found" ] || { echo "$found" >&2; exit 1; }
 echo "kernel: boot-core without the loader feature"
 WIN=$(sed -n 's/^pub const WINDOW: Range = Range::new(\(0x[0-9A-F_]*\), \(0x[0-9A-F_]*\));/\1 \2/p' $HW)
 same "${WIN% *}" "$(num $MEM 'pub const LOAD_BASE: usize')" "window start = kernel LOAD_BASE"

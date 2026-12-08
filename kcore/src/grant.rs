@@ -197,6 +197,23 @@ mod tests {
         assert_eq!(sys.spawn(&m(cap::POWER, 8), Origin::System).unwrap().caps, cap::POWER);
     }
 
+    /// #782 L5: the bench-only service id (`id::TEST`, rogue-svc) is in no grant: not builtin, not from any manifest,
+    /// system or SD, not through spawn or `with_services`; only the kernel's table binds it.
+    #[test]
+    fn no_grant_carries_the_bench_service_bit() {
+        let bit = 1u32 << id::TEST;
+        let all = Manifest { services: u32::MAX, ..m(0, 8) };
+        assert_eq!(Grant::builtin().services & bit, 0);
+        assert_eq!(Grant::builtin().with_services(u32::MAX).services & bit, 0);
+        for origin in [Origin::System, Origin::Sd] {
+            let g = Grant::of(&all, origin);
+            assert_eq!(g.services & bit, 0);
+            assert_eq!(g.with_services(u32::MAX).services & bit, 0);
+            let parent = Grant::of(&Manifest { caps: cap::ALL, ..all }, Origin::System);
+            assert_eq!(parent.spawn(&all, origin).unwrap().services & bit, 0);
+        }
+    }
+
     /// #753 L3: the services mask gets the origin's cut like the capabilities (an SD image never reaches ECHO).
     #[test]
     fn the_services_mask_is_cut_per_origin() {

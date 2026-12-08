@@ -21,6 +21,10 @@ pub mod id {
     pub const INPUT: u16 = 5;
     /// The kernel's echo test service (#625): reachable only with its `services` bit, which no builtin grant has.
     pub const ECHO: u16 = 6;
+    /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
+    /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
+    /// client can connect to it; the table, not a manifest, is what binds it. Never use it in a prod table.
+    pub const TEST: u16 = 31;
 }
 
 /// The protocol versions (min, cur) this ABI defines for service `service`, or None for an unknown id. A server speaks
@@ -82,5 +86,7 @@ mod tests {
         }
         assert_eq!(versions(0), None);
         assert_eq!(versions(7), None);
+        // the bench id is no real role: no protocol, and below the 32 bits of a services mask
+        assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());
     }
 }

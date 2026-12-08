@@ -13,6 +13,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LICHEN_BUILD_ID");
     let id = std::env::var("LICHEN_BUILD_ID").unwrap_or_else(|_| "unknown".into());
     println!("cargo:rustc-env=LICHEN_BUILD_ID={id}");
+    // The system image table (#782, kcore sysimg): the file tools/sysbundle.py wrote (build.sh sets the variable), or the
+    // empty table (a header, no entries) for a plain cargo call: no images, no services.
+    println!("cargo:rerun-if-env-changed=LICHEN_SYSIMG_TABLE");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("sysimg-table.bin");
+    let table = match std::env::var("LICHEN_SYSIMG_TABLE") {
+        Ok(p) => {
+            println!("cargo:rerun-if-changed={p}");
+            std::fs::read(&p).unwrap_or_else(|e| panic!("LICHEN_SYSIMG_TABLE {p}: {e}"))
+        }
+        Err(_) => b"LSIT\x01\x00\x00\x00\x54\x00\x00\x00".to_vec(),
+    };
+    std::fs::write(out, table).unwrap();
     // Check builds embed the two harness apps, each linked for its platform's slots (v3/build.sh builds them first).
     // Without the variables (a plain cargo call, e.g. the gate's esp32p4 clippy) the images build.sh wrote are used.
     // The #618 process-stage apps run on the P4 only, so only that build needs them.
