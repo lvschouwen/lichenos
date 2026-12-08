@@ -143,6 +143,10 @@ mod stage {
         fn start(&mut self, i: usize, name: &'static str, args: [usize; 4]) -> bool {
             self.start_img(i, name, IMAGES[i], args, Grant::builtin())
         }
+        /// `start` under `grant` (a heap grant, #750).
+        fn start_with(&mut self, i: usize, name: &'static str, args: [usize; 4], grant: Grant) -> bool {
+            self.start_img(i, name, IMAGES[i], args, grant)
+        }
         /// Start `img` as process `i` under `grant` (a heap grant, #750) and wait for core 1's reply.
         fn start_img(&mut self, i: usize, name: &'static str, img: &[u8], args: [usize; 4], grant: Grant) -> bool {
             self.started[i] = None;
