@@ -8,6 +8,13 @@ abstraction layer beyond what the badge needs. MeshCore is an app on top.
 The earlier C/ESP-IDF/LVGL firmware (v1 BadgeVMS, v2 Lichen) is preserved on the `legacy/v1` and `legacy/v2`
 branches and tags and is no longer developed. Licence: Apache-2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`).
 
+## Why Lichen?
+A lichen is a symbiotic partnership between distinct organisms that function together as one. The name was inspired
+by the dual-chip architecture of the WHY2025 badge: the ESP32-P4 and ESP32-C6, working together as a single system.
+
+This principle of cooperation between specialised, independent components remains at the heart of Lichen OS, beyond
+its original hardware platform.
+
 ## Layout
 - `kernel/`: the M-mode kernel: boot, traps, scheduler with CPU budgets, per-app PMP (text R+X, data R+W, the rest
   denied), the syscall dispatch with range-checked copy-in, capability handles, IPC, shared-memory grants, the ELF
