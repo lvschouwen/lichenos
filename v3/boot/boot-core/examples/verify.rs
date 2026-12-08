@@ -1,7 +1,8 @@
 //! Verify an ESP image file with the core parser: `verify <image.bin> [p4|c6|c6-kernel]` (default p4). check.sh runs it
 //! on real `esptool elf2image` outputs (the P4 stage; the C6 stage and kernel, #735), so the parser is pinned against
-//! the real packer and not only against the test builder. `c6-kernel` also checks that the C6 stage can load it (every
-//! segment inside boot_core::c6::KERNEL_MAP, the entry inside a segment).
+//! the real packer and not only against the test builder. `c6-kernel` also checks that the C6 stage can load it, as the
+//! stage does (`boot_core::c6xip::check_kernel`: SRAM-window and XIP segments, the XIP ones on their 64 KB page offsets,
+//! the entry in SRAM), and prints the pages it maps.
 //! Exit 0 and one `OK ...` line, or exit 1.
 use boot_core::flash::{FlashError, FlashRead};
 use std::process::ExitCode;
@@ -40,9 +41,20 @@ fn main() -> ExitCode {
     ) {
         Ok(v) => {
             if kind == "c6-kernel" {
-                if let Err(e) = boot_core::image::check_loadable(&v, &boot_core::c6::KERNEL_MAP) {
-                    println!("FAIL the C6 stage cannot load it: {e:?}");
-                    return ExitCode::FAILURE;
+                let mut table = [0u32; boot_core::c6xip::ENTRIES];
+                match boot_core::c6xip::check_kernel(&v, &mut table) {
+                    Ok(pages) => {
+                        let mut segs = [boot_core::c6xip::XipSeg::default(); boot_core::image::MAX_SEGMENTS];
+                        let n = boot_core::c6xip::xip_segments(&v, &mut segs);
+                        for s in &segs[..n] {
+                            println!("xip 0x{:08x} len {} at flash 0x{:06x}", s.vaddr, s.len, s.flash);
+                        }
+                        println!("xip pages {pages}");
+                    }
+                    Err(e) => {
+                        println!("FAIL the C6 stage cannot load it: {e:?}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
             let hex: String = v.sha256.iter().map(|b| format!("{b:02x}")).collect();

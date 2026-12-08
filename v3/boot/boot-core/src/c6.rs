@@ -37,8 +37,8 @@ pub const STAGE_RAM: Range = Range::new(0x4086_E610, 0x4087_C610);
 /// no trampoline: the two never overlap).
 pub const KERNEL_WINDOW: Range = Range::new(0x4080_0000, 0x4086_E610);
 const _: () = assert!(KERNEL_WINDOW.end <= STAGE_RAM.start && STAGE_RAM.end <= ROM_RESERVED.start);
-/// The flash-mapped windows (TRM "System and Memory", external memory through the cache: 0x4200_0000.., 16 MB). A kernel segment
-/// there needs the MMU and cache set up (XIP); the RAM-only stage refuses it until esp-radio's blobs need it.
+/// The flash-mapped windows (TRM "System and Memory", external memory through the cache: 0x4200_0000.., 16 MB). A kernel
+/// segment there runs from flash: the stage maps it through the MMU instead of copying it (XIP, `c6xip`).
 pub const MAPPED: [Range; 1] = [Range::new(0x4200_0000, 0x4300_0000)];
 
 const WINDOW: [Range; 1] = [KERNEL_WINDOW];
@@ -78,6 +78,9 @@ pub enum FlashReason {
     QeNotCold = 8,
     /// QE reads clear on a part whose QE the stage may only read (`c6flash::QeMethod::Sr2Bit1ReadOnly`).
     QeClearReadOnly = 9,
+    /// The kernel verified over QIO, but its flash-mapped segments read wrong through the cache over QIO and right
+    /// over DIO (`c6xip`): the stage put the flash back to DIO before the jump.
+    XipQioBad = 10,
 }
 
 impl FlashReason {
@@ -93,6 +96,7 @@ impl FlashReason {
             7 => Self::ClockFailed,
             8 => Self::QeNotCold,
             9 => Self::QeClearReadOnly,
+            10 => Self::XipQioBad,
             _ => return None,
         })
     }
@@ -109,6 +113,7 @@ impl FlashReason {
             Self::ClockFailed => "clock-failed",
             Self::QeNotCold => "qe-not-cold-boot",
             Self::QeClearReadOnly => "qe-clear-read-only",
+            Self::XipQioBad => "xip-qio-failed",
         }
     }
 }
@@ -442,7 +447,9 @@ mod tests {
                 assert!(!r.word().is_empty());
             }
         }
-        assert_eq!(FlashReason::from_u8(10), None);
+        assert_eq!(FlashReason::from_u8(10), Some(FlashReason::XipQioBad));
+        assert_eq!(FlashReason::XipQioBad.word(), "xip-qio-failed");
+        assert_eq!(FlashReason::from_u8(11), None);
     }
 
     #[test]
@@ -541,7 +548,7 @@ mod tests {
         assert_eq!(m.classify(KERNEL_WINDOW.end - 4, 4), SegClass::Ram);
         assert_eq!(m.classify(KERNEL_WINDOW.end - 4, 8), SegClass::Forbidden, "into the stage");
         assert_eq!(m.classify(0x4087_D000, 4), SegClass::Forbidden, "the ROM's data");
-        assert_eq!(m.classify(0x4200_0020, 0x1000), SegClass::Mapped, "XIP: not yet");
+        assert_eq!(m.classify(0x4200_0020, 0x1000), SegClass::Mapped, "XIP (c6xip)");
         assert_eq!(m.classify(0x4000_0000, 4), SegClass::Outside, "ROM");
         assert!(SRAM.contains(KERNEL_WINDOW.start, ROM_RESERVED.end - KERNEL_WINDOW.start));
     }

@@ -26,6 +26,7 @@ pub mod c6img;
 pub mod c6;
 pub mod c6clock;
 pub mod c6flash;
+pub mod c6xip;
 pub mod console;
 pub mod crashloop;
 pub mod crc;

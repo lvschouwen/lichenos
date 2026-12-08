@@ -12,8 +12,10 @@
 mod clock;
 mod flash;
 mod hw;
+mod xip;
 
 use boot_core::c6::{self, BootInfo, FlashReason};
+use boot_core::c6xip::{self, XipSeg};
 use boot_core::console::Console;
 use boot_core::image::{self, ImageError, Loader, VerifyOpts};
 use boot_core::mem::SegClass;
@@ -284,17 +286,27 @@ fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
         info.reason = why;
         loaded = load(con, false);
     }
-    let (v, load_us) = match loaded {
+    let (v, load_us, crcs) = match loaded {
         Ok(x) => x,
         Err(e) => return image_err(e),
     };
-    if let Err(e) = image::check_loadable(&v, &c6::KERNEL_MAP) {
-        con.puts("kernel: not loadable ");
-        con.line(match e {
-            image::LoadError::Segment { .. } => "segment",
-            image::LoadError::EntryOutsideSegments => "entry",
-        });
-        return "kernel not loadable";
+    let mut table = [0u32; c6xip::ENTRIES];
+    let pages = match c6xip::check_kernel(&v, &mut table) {
+        Ok(p) => p,
+        Err(e) => {
+            con.puts("kernel: not loadable ");
+            con.line(match e {
+                c6xip::KernelError::Segment { .. } => "segment",
+                c6xip::KernelError::Entry => "entry not in SRAM",
+                c6xip::KernelError::Xip(_) => "xip segment off its page offset or outside the slot",
+            });
+            return "kernel not loadable";
+        }
+    };
+    if pages > 0 {
+        if let Err(why) = xip_on(con, &v, &table, pages, &crcs, info) {
+            return why;
+        }
     }
     info.kernel_len = v.image_len;
     info.load_us = load_us;
@@ -317,30 +329,86 @@ fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
         *p = info.to_bytes();
         &*p
     };
-    // SAFETY: check_loadable passed: every segment is in the kernel window and was copied by the verified read;
-    // interrupts are off (boot.S).
+    // SAFETY: check_kernel passed: every RAM segment is in the kernel window and was copied by the verified read, every
+    // XIP segment is mapped and read back with the verified CRC, the entry is in RAM; interrupts are off (boot.S).
     unsafe { hw::jump(v.entry, bytes) }
 }
 
-fn load(con: &mut Uart, qio: bool) -> Result<(image::Verified, u32), ImageError> {
+/// CRC-32 per XIP segment, in image order, as the verified read streamed it.
+type Crcs = [u32; image::MAX_SEGMENTS];
+
+fn load(con: &mut Uart, qio: bool) -> Result<(image::Verified, u32, Crcs), ImageError> {
     con.puts("step: kernel verify+load over ");
     con.line(if qio { "qio" } else { "dio" });
     let t0 = hw::now_us();
     let opts = VerifyOpts { chip_id: c6::CHIP_ID, require_hash: true };
-    let r = image::verify_into(
-        &mut flash::RomFlash,
-        c6::KERNEL_AT,
-        c6::KERNEL_SLOT,
-        opts,
-        &mut hw::rwdt_feed,
-        &mut WindowLoader { seg: None },
-    );
+    let mut loader = WindowLoader { seg: Seg::None, crcs: [0; image::MAX_SEGMENTS], xip: 0 };
+    let r =
+        image::verify_into(&mut flash::RomFlash, c6::KERNEL_AT, c6::KERNEL_SLOT, opts, &mut hw::rwdt_feed, &mut loader);
     let us = hw::now_us().wrapping_sub(t0);
     if let Err(e) = r {
         con.puts("kernel: FAIL ");
         con.line(image_err(e));
     }
-    r.map(|v| (v, us))
+    r.map(|v| (v, us, loader.crcs))
+}
+
+/// Map the kernel's XIP segments and check every byte through the cache against the CRC the verified read gave. A
+/// mismatch over QIO maps again over DIO (`FlashReason::XipQioBad`); a mismatch over DIO unmaps and refuses the kernel.
+fn xip_on(
+    con: &mut Uart,
+    v: &image::Verified,
+    table: &[u32; c6xip::ENTRIES],
+    pages: usize,
+    crcs: &Crcs,
+    info: &mut BootInfo,
+) -> Result<(), &'static str> {
+    let mut segs = [XipSeg::default(); image::MAX_SEGMENTS];
+    let n = c6xip::xip_segments(v, &mut segs);
+    con.line("step: xip map");
+    let mut bad = map_and_check(con, table, &segs[..n], &crcs[..n])?;
+    if bad.is_some() && info.qio {
+        con.line("xip: cached reads differ over QIO, mapping again over DIO");
+        // nothing mapped while SPI0's read mode changes, so no cache fill can run half in one mode
+        xip::unmap();
+        flash::set_mode(flash::MODE_DIO);
+        info.qio = false;
+        info.reason = FlashReason::XipQioBad;
+        bad = map_and_check(con, table, &segs[..n], &crcs[..n])?;
+    }
+    if let Some(i) = bad {
+        xip::unmap();
+        con.puts("xip: FAIL segment ");
+        con.dec(i as u32);
+        con.puts(" at ");
+        con.hex32(segs[i].vaddr);
+        con.line(" reads wrong through the cache");
+        return Err("xip check failed");
+    }
+    con.puts("xip: ");
+    con.dec(n as u32);
+    con.puts(" segments, ");
+    con.dec(pages as u32);
+    con.puts(" pages of 64 KB mapped, crc ok over ");
+    con.line(if info.qio { "qio" } else { "dio" });
+    Ok(())
+}
+
+fn map_and_check(
+    con: &mut Uart,
+    table: &[u32; c6xip::ENTRIES],
+    segs: &[XipSeg],
+    crcs: &[u32],
+) -> Result<Option<usize>, &'static str> {
+    if let Err(xip::MapError::Readback { entry, read }) = xip::map(table) {
+        con.puts("xip: FAIL mmu entry ");
+        con.dec(entry as u32);
+        con.puts(" read back ");
+        con.hex32(read);
+        con.put(b'\n');
+        return Err("xip map failed");
+    }
+    Ok(xip::first_mismatch(segs, crcs))
 }
 
 fn image_err(e: ImageError) -> &'static str {
@@ -355,28 +423,62 @@ fn image_err(e: ImageError) -> &'static str {
         ImageError::BadChecksum => "checksum",
         ImageError::BadHashFlag(_) | ImageError::NoHash => "no SHA-256 appended",
         ImageError::BadHash => "SHA-256 mismatch",
-        ImageError::NotLoadable { .. } => "a segment outside the kernel window",
+        ImageError::NotLoadable { .. } => "a segment outside the kernel and flash windows",
     }
 }
 
 /// Copies verified bytes straight into the kernel window: every segment is classified against the C6 map before any
-/// of its data, and every write is bounded by the segment it belongs to.
+/// of its data, and every write is bounded by the segment it belongs to. Flash-window (XIP) segments are not copied:
+/// their bytes are CRC'd as they stream past, so the mapping can be checked against exactly what was verified.
 struct WindowLoader {
-    seg: Option<(u32, u32)>,
+    seg: Seg,
+    crcs: Crcs,
+    xip: usize,
+}
+
+enum Seg {
+    None,
+    Ram(u32, u32),
+    /// The XIP segment with this index among the XIP segments.
+    Xip(usize),
 }
 
 impl Loader for WindowLoader {
     fn segment(&mut self, _: usize, addr: u32, len: u32) -> Result<(), SegClass> {
         match c6::KERNEL_MAP.classify(addr, len) {
             SegClass::Ram => {
-                self.seg = Some((addr, addr + len));
+                self.seg = Seg::Ram(addr, addr + len);
+                Ok(())
+            }
+            // the same rules as c6xip::check_kernel: elf2image's padding is hashed, never stored; empty segments
+            // are not XIP segments
+            _ if addr == c6xip::PADDING => {
+                self.seg = Seg::None;
+                Ok(())
+            }
+            SegClass::Mapped if len == 0 => {
+                self.seg = Seg::None;
+                Ok(())
+            }
+            SegClass::Mapped => {
+                self.seg = Seg::Xip(self.xip);
+                self.xip += 1;
                 Ok(())
             }
             c => Err(c),
         }
     }
     fn data(&mut self, addr: u32, data: &[u8]) {
-        let Some((s, e)) = self.seg else { return };
+        let (s, e) = match self.seg {
+            Seg::Ram(s, e) => (s, e),
+            Seg::Xip(i) => {
+                if let Some(c) = self.crcs.get_mut(i) {
+                    *c = boot_core::crc::crc32_le(*c, data);
+                }
+                return;
+            }
+            Seg::None => return,
+        };
         let Some(end) = addr.checked_add(data.len() as u32) else { return };
         if addr < s || end > e {
             return;

@@ -15,7 +15,7 @@ Technical Reference Manual (chapters "System and Memory", "Reset and Clock", "Lo
 | stage | 0x4086_E610..0x4087_C610 | 57,344 B | the C6 stage while it runs, then the BootInfo (48 B) |
 | ROM data | 0x4087_C610..0x4088_0000 | 14,832 B | the ROM's data and stack; its flash routines use it |
 | LP SRAM | 0x5000_0000..0x5000_4000 | 16 KB | top 16 B: the crash-loop record (`boot_core::c6::BOOT_RECORD_AT`) |
-| flash cache window | 0x4200_0000.. | up to 16 MB | not used yet (XIP) |
+| flash cache window | 0x4200_0000..0x4300_0000 | 16 MB | the kernel's code (IROM, lower 8 MB) and rodata (DROM, upper 8 MB), XIP |
 
 There is no IRAM/DRAM split on the C6: HP SRAM is one address space for instructions and data, single-cycle for
 both. "IRAM" below means "kept in SRAM when the rest moves to flash (XIP)".
@@ -38,20 +38,33 @@ thread stack and the kernel stack carries a 256 B PMP guard at its low end (a lo
 overflow faults at its first store into the guard and prints `c6 FAULT stack overflow thread=<name>`; a frame larger
 than 256 B could step over it, so esp-radio's threads get their guard size from their measured frames.
 
-## Hot paths and their SRAM cost when XIP comes
+## XIP: what runs from flash and what stays in SRAM (owner decision 2A, 2026-12-08)
 
-Once esp-radio's blobs make the kernel too big for SRAM, code moves to the flash cache window, except what must not
-wait for a cache miss or run while the cache is off (flash writes, the ROM's install path):
+Since the XIP increment the kernel's `.text` and `.rodata` run from the flash cache window (`v3/docs/c6-boot.md`,
+"XIP"). Release build of that branch: `.flash.text` 12,372 B and `.flash.rodata` 1,528 B in flash (two 64 KB pages),
+SRAM `.text` 2,786 B.
 
-| path | symbols | bytes today |
-|---|---|---|
-| trap entry, vectors, restore | `trap_vectors`, `trap_common`, `k_resume` | 352 |
-| trap handler (tick, ecall, scheduler inlined) | `k_trap` | 1,344 |
-| scheduler, out of line | `Sched::schedule`, `seq_bump_current` | 302 |
-| SDIO slave ISR (N3) | | to measure |
-| radio ISRs the blobs install | | to measure |
+**The invariant:** all of this is correct only because the C6 never turns its cache off at runtime. It never writes
+its own flash (the P4 installs it through the ROM loader with the C6 in download mode), so nothing suspends the cache
+from the stage's mapping to the next reset. Whatever later adds a runtime flash write or cache suspend on the C6 must
+first move every path that can run meanwhile (interrupts included) into SRAM.
 
-About 2 KB of SRAM for the kernel's part today. No float anywhere in these paths (review item, directive §4).
+What stays in SRAM is therefore a latency choice, not a correctness one:
+
+| path | symbols | bytes (XIP build) | where |
+|---|---|---|---|
+| entry, vectors, trap entry and restore | `_start`, `trap_vectors`, `trap_common`, `k_resume` (start.S) | 614 (`_start` up to `k_access_fault`) | SRAM |
+| trap handler (tick, ecall, scheduler inlined) | `k_trap` (`.rwtext`) | 1,440 | SRAM |
+| access-fault report | `k_access_fault` (`.rwtext`) | 732 | SRAM |
+| scheduler, out of line | `Sched::schedule`, `seq_bump_current` | 300 | flash |
+| UART output, `memcpy` and the other callees | | | flash |
+| SDIO slave ISR (N3) | | to measure | |
+| radio ISRs the blobs install | | to measure | |
+
+So the trap path itself is not flash-free: its non-inlined callees miss into flash on a cold cache. The esp-radio
+increment measures the tick and radio interrupt latency with the blobs' code in the window and moves what it must
+(`#[link_section = ".rwtext..."]`), checking the callees, not only the entry symbol. No float anywhere in these paths
+(review item, directive §4).
 
 ## What later parts need (to measure, not budgets)
 
@@ -75,8 +88,8 @@ About 2 KB of SRAM for the kernel's part today. No float anywhere in these paths
 - The kernel prints the ROM's `Cache_Get_ICache_Line_Size` at boot (`c6 mem: ... cache_line N`): 32 bytes on the
   badge (bench 2026-12-07, commit 0c41ceff, where `sram_static` read 36,176). The cache size and
   way count are taken from that bench run and the TRM, not assumed here.
-- Choices to make when XIP lands, each measured: page size (64 KB keeps the MMU table small; the kernel slot is 64 KB
-  aligned already), and which paths stay in SRAM (the table above).
+- XIP uses 64 KB pages (IDF's default; the kernel slot starts on one), 2 of the 256 entries today. Which paths stay
+  in SRAM is the table above, re-measured with esp-radio.
 
 ## Power (§4: a note, nothing implemented)
 
