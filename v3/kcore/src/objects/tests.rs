@@ -409,3 +409,55 @@ fn created_handles_hold_kind_create() {
         assert_eq!((o.kind, o.rights), (k, k.create()));
     }
 }
+
+/// #766 audit: one EVENT_WAIT already waits on several independent sources (a timer, a service connection's bit, a
+/// peer's NOTIFY_SIGNAL such as a shutdown request). The word is level-triggered, so a source that fires between
+/// the app's check and its wait is not lost, and bounded: any number of signals is one word, no queue to overflow.
+#[test]
+fn one_wait_takes_a_timer_a_connection_and_a_signal_together() {
+    let mut w = World::new();
+    let n = w.o.notify_create(0, &mut w.h);
+    let no = w.obj(0, n);
+    let t = w.o.timer_create(0, no, 1 << 1, &mut w.h);
+    let to = w.obj(0, t);
+    let held = w.o.conn_hold(0).unwrap();
+    w.o.conn_bind(held, 0, 0x4000_0105, Some((no.object, 3)));
+    let c = w.h.create_badged(0, Kind::Endpoint, rights::CONNECT, held, 9);
+    assert!(c > 0);
+    // every source fires while the app is not waiting (register, then check, then wait): nothing is lost
+    w.o.timer_set(to, 10, 0, 0, &mut w.m);
+    w.o.expire(10, &mut w.m);
+    w.o.conn_signal(0x4000_0105, &mut w.m);
+    (0..1000).for_each(|_| {
+        w.o.signal(no, 1 << 5, &mut w.m);
+    });
+    assert_eq!(w.o.event_wait(0, no, TIMEOUT_FOREVER, 20), Step::Done(1 << 1 | 1 << 3 | 1 << 5));
+    assert_eq!(w.o.event_wait(0, no, TIMEOUT_POLL, 20), Step::Done(err::ETIMEDOUT), "taken: the word is empty again");
+    // a waiter blocked first is woken by whichever source comes first, with only that source's bit
+    assert_eq!(w.o.event_wait(0, no, TIMEOUT_FOREVER, 20), Step::Block);
+    w.o.conn_signal(0x4000_0105, &mut w.m);
+    assert_eq!(w.m.woke(), [(0, 1 << 3)]);
+    // an overall deadline is the wait's own timeout
+    assert_eq!(w.o.event_wait(0, no, 50, 100), Step::Block);
+    w.o.expire(150, &mut w.m);
+    assert_eq!(w.m.woke(), [(0, err::ETIMEDOUT)]);
+}
+
+/// #766 audit: a process that ends while blocked in EVENT_WAIT leaves no wait, no handle and no object behind, and a
+/// later signal wakes nobody (no ghost wakeup of a reused place).
+#[test]
+fn a_waiter_that_ends_leaks_nothing_and_is_never_woken() {
+    let mut w = World::new();
+    let n = w.o.notify_create(1, &mut w.h);
+    let no = w.obj(1, n);
+    let d = w.o.dup(1, no, SIGNAL, &mut w.h);
+    assert!(d > 0);
+    assert_eq!(w.o.event_wait(1, no, TIMEOUT_FOREVER, 0), Step::Block);
+    w.o.release_proc(1, &mut w.h);
+    assert_eq!(w.o.wait_of(1), Wait::None);
+    assert_eq!(w.o.live(), (0, 0, 0));
+    assert_eq!(w.o.usage(1), Usage::default());
+    assert!(!w.o.pending(), "no deadline left armed");
+    w.o.expire(u64::MAX, &mut w.m);
+    assert!(w.m.woke().is_empty());
+}
