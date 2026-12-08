@@ -59,6 +59,10 @@ pub enum NoBoot {
     Capacity,
 }
 
+/// The diagnostic prints beyond the production lines (#784): the `verbose` feature, compiled out otherwise (its strings
+/// and code are dead and removed).
+const VERBOSE: bool = cfg!(feature = "verbose");
+
 pub fn select<F: FlashRead, C: Console>(
     flash: &mut F,
     con: &mut C,
@@ -68,13 +72,17 @@ pub fn select<F: FlashRead, C: Console>(
     staging: &mut [u8],
     tick: &mut dyn FnMut(),
 ) -> Result<Chosen, NoBoot> {
-    con.line("step: partition table");
+    if VERBOSE {
+        con.line("step: partition table");
+    }
     let table = read_table(flash, cfg.table_offset).map_err(|e| {
         con.puts("FAIL partition table: ");
         con.line(part_err(e));
         NoBoot::Table(e)
     })?;
-    print_table(con, &table);
+    if VERBOSE {
+        print_table(con, &table);
+    }
     check_capacity(con, &table, cfg.jedec)?;
     let layout_id = if layout::matches(&table) { layout::LAYOUT_ID } else { 0 };
     con.puts("layout id ");
@@ -85,7 +93,9 @@ pub fn select<F: FlashRead, C: Console>(
     if slots.iter().all(Option::is_none) {
         return Err(NoBoot::NoSlots);
     }
-    con.line("step: bootstate");
+    if VERBOSE {
+        con.line("step: bootstate");
+    }
     let rec = read_bootstate(flash, &table, con);
     let mut claims = [Err(ClaimError::Invalid); 2];
     let mut eff = [Eff::Unknown; 2];
@@ -128,9 +138,11 @@ pub fn select<F: FlashRead, C: Console>(
         tick();
         // never: `Seen::normal` drops a slot without a partition and `crashloop` never tries one (review-681 L2)
         let Some(p) = slots[s as usize] else { return Err(Reason::None) };
-        con.puts("step: load ");
-        con.name(&p.name);
-        con.put(b'\n');
+        if VERBOSE {
+            con.puts("step: load ");
+            con.name(&p.name);
+            con.put(b'\n');
+        }
         let r = load(flash, map, layout, opts, p, staging, tick).and_then(|(plan, v)| match claims[s as usize] {
             Ok(c) if sha8(c) == sha8(v.sha256) => Ok((plan, v)),
             // the state was chosen without the claim: a read error, not a corrupt image (review-615b M2)
@@ -262,7 +274,8 @@ fn check_capacity<C: Console>(con: &mut C, table: &Table, jedec: Option<u32>) ->
         con.line(": FAIL the table ends past the chip");
         return Err(NoBoot::Capacity);
     }
-    con.line(" ok");
+    // the line ends here in production; " ok" is a diagnostic
+    con.line(if VERBOSE { " ok" } else { "" });
     Ok(())
 }
 
@@ -385,8 +398,10 @@ fn print_ok<C: Console>(con: &mut C, v: &image::Verified) {
     con.dec(v.segment_count as u32);
     con.puts(" entry ");
     con.hex32(v.entry);
-    con.puts(" sha256 ");
-    con.hex_bytes(&v.sha256);
+    if VERBOSE {
+        con.puts(" sha256 ");
+        con.hex_bytes(&v.sha256);
+    }
     con.put(b'\n');
 }
 
@@ -584,6 +599,38 @@ mod tests {
         assert!(t.contains("LBOOT: crash loop, booting SAFE"), "{t}");
     }
 
+    /// #784: the production boot log keeps slot selection, the load result, the crash and layout-id lines and the claim
+    /// digest, and drops the progress lines, the partition table dump and the full image digest; the verbose build has
+    /// both (it is the only place the dropped lines exist).
+    #[test]
+    fn production_and_verbose_logs() {
+        let a = kernel(1);
+        let b = kernel(2);
+        let (r, t) = run(&mut v3(&a, &b, None), 0);
+        assert!(r.is_ok(), "{t}");
+        for kept in [
+            "slot 0 ",
+            " claim ",
+            "layout id ",
+            "backstop: trial ",
+            "crash: store ",
+            "load kernel_a: OK len ",
+            " entry ",
+        ] {
+            assert!(t.contains(kept), "production keeps {kept:?}: {t}");
+        }
+        for dropped in [
+            "step: partition table",
+            "step: bootstate",
+            "step: load ",
+            "part kernel_a type",
+            "table md5 ok",
+            " sha256 ",
+        ] {
+            assert_eq!(t.contains(dropped), VERBOSE, "{dropped:?} is a verbose line: {t}");
+        }
+    }
+
     #[test]
     fn a_trials_first_jump_clears_the_crash_store() {
         let a = kernel(1);
@@ -605,7 +652,8 @@ mod tests {
         assert!(t.contains("flash: jedec 0x00ef4017 capacity 0x00800000 table end 0x01000000: FAIL"), "{t}");
         // exactly at the end is fine, and an id that names nothing is not checked
         let (r, t) = run_cfg(&mut v3(&a, &b, None), CFG);
-        assert!(r.is_ok() && t.contains("capacity 0x01000000 table end 0x01000000 ok"), "{t}");
+        assert!(r.is_ok() && t.contains("capacity 0x01000000 table end 0x01000000"), "{t}");
+        assert_eq!(t.contains("table end 0x01000000 ok"), VERBOSE, "the ok suffix is a verbose line: {t}");
         for id in [None, Some(0), Some(0xFF_FFFF), Some(0xEF_40FF), Some(0xEF_400F)] {
             let (r, t) = run_cfg(&mut v3(&a, &b, None), BootConfig { jedec: id, ..CFG });
             assert!(r.is_ok() && t.contains("flash: jedec unknown"), "{id:x?} {t}");
@@ -888,7 +936,8 @@ mod tests {
             let c = c.unwrap();
             assert_eq!((c.info.slot, c.info.skipped_slot), (0, bootinfo::SKIPPED_NONE), "{n} {t}");
             assert_eq!(c.info.flags & bootinfo::FLAG_SAFE, bootinfo::FLAG_SAFE, "{n}");
-            assert_eq!(t.matches("step: load ").count(), 1, "{n}: loaded once {t}");
+            let loads = t.lines().filter(|l| l.starts_with("load ")).count();
+            assert_eq!(loads, 1, "{n}: loaded once {t}");
         }
         let bad = build_image(0x4200_0020, &[(0x4200_0020, vec![1u8; 64])], true);
         let mut f = VecFlash::sparse(0x30_0000, &[(0x8000, &t), (0x1_0000, &bad)]);

@@ -26,3 +26,6 @@ dltest = []
 # No bootable slot: reset into ROM download mode instead of parking (the dltest bench proved the register,
 # review-615b C1).
 download-on-fail = []
+# The diagnostic build (#784, pack.sh --verbose, load-ram only, never the slice): the PMP/PMA dump, the watchdog and entry
+# register dumps, the partition table, layout, trampoline and BootInfo/jump prints and the step: progress lines.
+verbose = ["boot-core/verbose"]

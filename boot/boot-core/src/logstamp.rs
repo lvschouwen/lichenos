@@ -72,6 +72,27 @@ pub fn emit_u32<F: FnMut(u8)>(secs: u32, frac: u32, cpu: Cpu, mut put: F) {
     tail(&mut put, frac, cpu);
 }
 
+/// The 24 KB stage's prefix for `secs` and `frac` microseconds (hart 0): the same bytes as `emit_u32(.., Cpu::P4(0), ..)`,
+/// written through the console's own `dec` so the stage carries one decimal routine, not two (#784: 128 B). `con.put`
+/// must not stamp a byte of its own prefix (the stage's `Stamper` has marked the line started by then).
+pub fn emit_stage<C: crate::console::Console>(con: &mut C, secs: u32, frac: u32) {
+    // the columns `put_padded` fills: the seconds are at least 6 wide (spaces), the fraction exactly 6 (zeros)
+    fn pad<C: crate::console::Console>(con: &mut C, v: u32, fill: u8) {
+        let mut w = 100_000;
+        while w > 1 && v < w {
+            con.put(fill);
+            w /= 10;
+        }
+    }
+    con.put(b'[');
+    pad(con, secs, b' ');
+    con.dec(secs);
+    con.put(b'.');
+    pad(con, frac, b'0');
+    con.dec(frac);
+    con.puts("] p4.0 ");
+}
+
 /// The prefix for `us` microseconds of uptime, handed to `put` byte by byte.
 pub fn emit<F: FnMut(u8)>(us: u64, cpu: Cpu, mut put: F) {
     let secs = us / 1_000_000;
@@ -184,6 +205,34 @@ mod tests {
         let mut b = [0u8; PREFIX_MAX];
         let n = write_prefix(us, cpu, &mut b);
         String::from_utf8(b[..n].to_vec()).unwrap()
+    }
+
+    struct Buf(String);
+    impl crate::console::Console for Buf {
+        fn put(&mut self, b: u8) {
+            self.0.push(b as char);
+        }
+    }
+
+    #[test]
+    fn the_stage_prefix_is_the_kernel_prefix() {
+        // every digit-count boundary of both fields, and a sweep
+        let mut vals = std::vec![0u32, 1, 9, 10, 11, 99, 100, 101, 999, 1_000, 9_999, 10_000, 99_999, 100_000, 999_999];
+        vals.extend((0..2000u32).map(|i| i.wrapping_mul(2_654_435_761) % 1_000_000));
+        let secs_extra = [1_000_000u32, 4_294_967_295, 71 * 60];
+        for &f in &vals {
+            for &s in vals.iter().chain(secs_extra.iter()) {
+                let mut want = [0u8; PREFIX_MAX];
+                let mut n = 0;
+                emit_u32(s, f, Cpu::P4(0), |b| {
+                    want[n] = b;
+                    n += 1;
+                });
+                let mut got = Buf(String::new());
+                emit_stage(&mut got, s, f);
+                assert_eq!(got.0.as_bytes(), &want[..n], "secs {s} frac {f}");
+            }
+        }
     }
 
     #[test]

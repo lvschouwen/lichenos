@@ -17,12 +17,15 @@ cargo fmt --all -- --check
 
 step "host tests (boot-core; proptest; the kernel's writer and the c6img format included, #665, #719)"
 cargo test --locked -q -p boot-core --features writer,c6img --target $HOST
+# the diagnostic build's log too (#784): the production tests above assert the verbose lines are absent, these that they exist
+cargo test --locked -q -p boot-core --features writer,c6img,verbose --target $HOST
 
 step "clippy -D warnings"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p boot-core --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p boot-core --features writer --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p boot-core --features writer,c6img --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p boot-core --features writer,c6img,verbose --all-targets --target $HOST -- -D warnings
 # the kernel's view of boot-core (layout, bootstate, BootInfo, the writer; no hash crates), today and with the c6img
 # format the C6 restore path will add (#719)
 for f in writer writer,c6img; do
@@ -32,7 +35,7 @@ done
 "${CL[@]}" -p boot-esp32p4 --target $TARGET -- -D warnings
 # every feature of the chip crate, alone and on top of the defaults (review-615b L5)
 "${CL[@]}" -p boot-esp32p4 --no-default-features --target $TARGET -- -D warnings
-for f in handover download-on-fail wdttest dltest trace; do
+for f in handover download-on-fail wdttest dltest trace verbose; do
   "${CL[@]}" -p boot-esp32p4 --no-default-features --features $f --target $TARGET -- -D warnings
   "${CL[@]}" -p boot-esp32p4 --features $f --target $TARGET -- -D warnings
 done
@@ -55,7 +58,7 @@ step "the trampoline is position-independent (same bytes at two link addresses)"
 LOW=target/variant--low/$TARGET/release/boot-esp32p4
 LICHEN_BOOT_BASE=0x4FF10000 cargo build --locked -q --release -p boot-esp32p4 --target $TARGET --target-dir target/variant--low
 # every bench variant still builds
-for v in --no-handover --park-on-fail --wdttest --dltest; do ./pack.sh $v target/stage/stage$v.bin >/dev/null; done
+for v in --no-handover --park-on-fail --wdttest --dltest --verbose; do ./pack.sh $v target/stage/stage$v.bin >/dev/null; done
 SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$ELF" target/stage/tramp.bin
 "$SYSROOT_BIN/llvm-objcopy" -O binary --only-section=.tramp "$LOW" target/stage/tramp-low.bin
@@ -75,17 +78,53 @@ step "the slice image: the default build (handover, download-on-fail; #681), exa
 ./pack.sh --slice target/stage/stage-slice.bin
 [ "$(stat -c %s target/stage/stage-slice.bin)" -eq "$STAGE_LIMIT" ] || { echo "slice image is not $STAGE_LIMIT B" >&2; exit 1; }
 [ "$(od -An -tx1 -j2 -N2 target/stage/stage-slice.bin | tr -d ' ')" = 024f ] || { echo "slice header" >&2; exit 1; }
+
 # which build hands over the RWDT and which goes to download mode, from the console strings each one keeps
 has() { grep -qaF "$2" "$1"; }
 for b in "$OUT" target/stage/stage-slice.bin; do
-  has "$b" 'RWDT 10 s for the kernel' && ! has "$b" 'RWDT off for the kernel' ||
+  has "$b" 'kernel RWDT: 10 s' && ! has "$b" 'kernel RWDT: off' ||
     { echo "$b does not hand the kernel the RWDT (#681 default)" >&2; exit 1; }
   has "$b" 'forcing ROM download mode' || { echo "$b has no download-on-fail (#681 default)" >&2; exit 1; }
 done
-has target/stage/stage--no-handover.bin 'RWDT off for the kernel' && ! has target/stage/stage--no-handover.bin 'RWDT 10 s' ||
+has target/stage/stage--no-handover.bin 'kernel RWDT: off' && ! has target/stage/stage--no-handover.bin 'kernel RWDT: 10 s' ||
   { echo "--no-handover still hands over the RWDT" >&2; exit 1; }
 ! has target/stage/stage--park-on-fail.bin 'forcing ROM download mode' || { echo "--park-on-fail still resets to download" >&2; exit 1; }
 echo "default and slice: RWDT handed over, download-on-fail; --no-handover and --park-on-fail drop one each"
+
+# ---- #784: the P4 stage's size gates, the verbose build's containment and the stage stack bounds ----
+step "#784 P4 stage size: fail above 22528 B (2 KiB free), warn above 21504 B, hard limit $STAGE_LIMIT B"
+P4_FAIL=22528 P4_WARN=21504
+P4SIZE=$(stat -c %s "$OUT")
+echo "P4 stage image: $P4SIZE bytes (fail > $P4_FAIL, warn > $P4_WARN, hard $STAGE_LIMIT)"
+[ "$P4SIZE" -le "$P4_FAIL" ] || { echo "the P4 stage is $P4SIZE B, over the $P4_FAIL B acceptance limit (#784)" >&2; exit 1; }
+[ "$P4SIZE" -le "$P4_WARN" ] || echo "WARNING: the P4 stage is $P4SIZE B, over the $P4_WARN B (21 KiB) warning mark (#784)"
+
+step "#784 the verbose build never becomes the slice image or a release artefact"
+# pack.sh refuses the combination; the slice and the default image carry none of the verbose-only text; the verbose build
+# does (the self-test that proves the grep can see it)
+if ./pack.sh --slice --verbose target/stage/stage-slice-verbose.bin 2>/dev/null; then
+  echo "pack.sh --slice --verbose produced an image" >&2; exit 1
+fi
+[ ! -e target/stage/stage-slice-verbose.bin ] || { echo "a verbose slice image exists" >&2; exit 1; }
+VERBOSE_ONLY=('step: layout' 'pmpcfg ' 'wdt before: ' 'table md5 ok' 'LBOOT boot v2')
+for t in "${VERBOSE_ONLY[@]}"; do
+  has target/stage/stage--verbose.bin "$t" || { echo "guard self-test failed: the verbose build has no \"$t\"" >&2; exit 1; }
+  for b in "$OUT" target/stage/stage-slice.bin; do
+    ! has "$b" "$t" || { echo "$b carries the verbose-only text \"$t\" (#784)" >&2; exit 1; }
+  done
+done
+echo "the slice and default images carry none of ${#VERBOSE_ONLY[@]} verbose-only strings; the verbose build has them all"
+
+step "#784 P4 stage stack: a static call-graph bound (tools/stack_depth.py) below the 24 KiB reservation, 4 KiB kept free"
+# stage_main runs on _stack_top; a trap resets sp to _stack_top (boot.S), so each root is bounded on its own
+P4_STACK=24576 P4_STACK_MARGIN=4096
+for root in stage_main trap_entry; do
+  python3 -I ../tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" "$ELF" "$root=$((P4_STACK - P4_STACK_MARGIN))" ||
+    { echo "the P4 stage's $root stack bound leaves under $P4_STACK_MARGIN B of the $P4_STACK B stack (#784)" >&2; exit 1; }
+done
+# the gate itself: an impossible limit must fail it (a gate that fails open would pass this)
+! python3 -I ../tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" "$ELF" "stage_main=64" >/dev/null ||
+  { echo "guard self-test failed: the stack gate passes a 64 B limit" >&2; exit 1; }
 # #669: download mode is reached only with the RWDT off (download_reset takes rwdt_off's proof, which only rwdt_off
 # makes), and the no-boot path switches it off before either exit
 grep -q '^pub fn download_reset(_off: RwdtOff) -> ! {' boot-esp32p4/src/hw.rs || { echo "download_reset lost its RwdtOff proof (#669)" >&2; exit 1; }
@@ -124,6 +163,15 @@ C6HDR=$(od -An -tx1 -j2 -N2 "$C6OUT" | tr -d ' ')
 C6SIZE=$(stat -c %s "$C6OUT")
 echo "C6 stage image: $C6SIZE bytes (limit 32768, boot_core::c6::STAGE_SLOT); header bytes 2-3: $C6HDR"
 [ "$C6SIZE" -le 32768 ] || { echo "C6 stage image too large for 0x0..0x8000" >&2; exit 1; }
+# #784: the C6 stage's own budget (measured 15264 B at the time): fail above 24576 B (8 KiB free), warn above 20480 B
+C6_FAIL=24576 C6_WARN=20480
+[ "$C6SIZE" -le "$C6_FAIL" ] || { echo "the C6 stage is $C6SIZE B, over the $C6_FAIL B acceptance limit (#784)" >&2; exit 1; }
+[ "$C6SIZE" -le "$C6_WARN" ] || echo "WARNING: the C6 stage is $C6SIZE B, over the $C6_WARN B (20 KiB) warning mark (#784)"
+# and its stack: bounded below the 8 KiB reservation with 2 KiB kept free (trap_entry also resets sp to _stack_top)
+for root in stage_main trap_entry; do
+  python3 -I ../tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" "$C6ELF" "$root=$((8192 - 2048))" ||
+    { echo "the C6 stage's $root stack bound leaves under 2048 B of its 8192 B stack (#784)" >&2; exit 1; }
+done
 grep -q 'pub const STAGE_SLOT: u32 = 0x8000;' boot-core/src/c6.rs || { echo "drift: STAGE_SLOT is no longer 32 KB" >&2; exit 1; }
 grep -q 'STAGE (rwx) : ORIGIN = 0x4086E610, LENGTH = 0xE000' boot-esp32c6/link.ld &&
   grep -q 'pub const STAGE_RAM: Range = Range::new(0x4086_E610, 0x4087_C610);' boot-core/src/c6.rs ||

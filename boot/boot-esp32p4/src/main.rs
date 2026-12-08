@@ -15,6 +15,9 @@ use boot_core::mem::Range;
 use boot_core::select;
 use hw::{Uart, MEMORY_MAP};
 
+/// The diagnostic prints beyond the production lines (#784): the `verbose` feature, compiled out otherwise.
+const VERBOSE: bool = cfg!(feature = "verbose");
+
 core::arch::global_asm!(include_str!("boot.S"));
 
 /// Entry contract: a0 = hart id, a1 = junk under load-ram (the ROM leaves 0x14) and not used by this stage. The kernel
@@ -22,39 +25,49 @@ core::arch::global_asm!(include_str!("boot.S"));
 #[no_mangle]
 extern "C" fn stage_main(hart: u32, a1: u32, c1_rst_en0: u32, c1_boot: u32) -> ! {
     // The ROM's watchdogs before the first print (review M2): a flash boot arms them, and printing takes time.
-    let before = hw::wdt_state();
+    let before = if VERBOSE { hw::wdt_state() } else { [0; 4] };
     hw::wdt_init();
-    let after = hw::wdt_state();
+    let after = if VERBOSE { hw::wdt_state() } else { [0; 4] };
     let mut con = Uart;
+    let _ = (a1, c1_rst_en0, c1_boot); // printed only by the verbose build
     con.line("");
     con.line("LBOOT stage up");
-    con.puts("a0 ");
-    con.hex32(hart);
-    con.puts(" a1 ");
-    con.hex32(a1);
-    con.put(b'\n');
-    // What the reset left of core 1 (#695): bit 8 clear means it was out of reset and is now held.
-    con.puts("core1 rst_en0 ");
-    con.hex32(c1_rst_en0);
-    con.puts(" boot ");
-    con.hex32(c1_boot);
-    con.line(if boot_core::esp32p4::core1_hold(c1_rst_en0).is_some() { " reset+held" } else { " held" });
-    for (tag, w) in [("wdt before: ", before), ("wdt after:  ", after)] {
-        con.puts(tag);
-        con.puts("timg0 ");
-        con.hex32(w[0]);
-        con.puts(" timg1 ");
-        con.hex32(w[1]);
-        con.puts(" rwdt ");
-        con.hex32(w[2]);
-        con.puts(" swd ");
-        con.hex32(w[3]);
+    if VERBOSE {
+        con.puts("a0 ");
+        con.hex32(hart);
+        con.puts(" a1 ");
+        con.hex32(a1);
+        con.put(b'\n');
+        // What the reset left of core 1 (#695): bit 8 clear means it was out of reset and is now held.
+        con.puts("core1 rst_en0 ");
+        con.hex32(c1_rst_en0);
+        con.puts(" boot ");
+        con.hex32(c1_boot);
+        con.line(if boot_core::esp32p4::core1_hold(c1_rst_en0).is_some() { " reset+held" } else { " held" });
+        for (tag, w) in [("wdt before: ", before), ("wdt after:  ", after)] {
+            con.puts(tag);
+            con.puts("timg0 ");
+            con.hex32(w[0]);
+            con.puts(" timg1 ");
+            con.hex32(w[1]);
+            con.puts(" rwdt ");
+            con.hex32(w[2]);
+            con.puts(" swd ");
+            con.hex32(w[3]);
+            con.put(b'\n');
+        }
+    }
+    let rc = hw::flash_set_size();
+    if VERBOSE {
+        con.line("step: flash size");
+        con.puts("config_param rc ");
+        con.hex32(rc as u32);
+        con.put(b'\n');
+    } else if rc != 0 {
+        con.puts("config_param FAIL rc ");
+        con.hex32(rc as u32);
         con.put(b'\n');
     }
-    con.line("step: flash size");
-    con.puts("config_param rc ");
-    con.hex32(hw::flash_set_size() as u32);
-    con.put(b'\n');
     let mut flash = hw::RomFlash;
     let cfg = boot_core::boot::BootConfig {
         chip_id: boot_core::image::CHIP_ID_ESP32P4,
@@ -67,9 +80,11 @@ extern "C" fn stage_main(hart: u32, a1: u32, c1_rst_en0: u32, c1_boot: u32) -> !
         // Three agreeing RDID reads or none (review-681 M1): a misread must not refuse the table.
         jedec: boot_core::boot::jedec_agreed(&mut hw::jedec_id),
     };
-    con.puts("backstop reg ");
-    con.hex32(cfg.backstop);
-    con.put(b'\n');
+    if VERBOSE {
+        con.puts("backstop reg ");
+        con.hex32(cfg.backstop);
+        con.put(b'\n');
+    }
     if cfg.backstop == select::BACKSTOP_WDTTEST_MARKER {
         con.line("backstop: wdttest marker found, LP_STORE13 survived the reset");
     }
@@ -149,18 +164,26 @@ fn wdt_test(con: &mut Uart) {
 fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConfig, hart: u32) -> &'static str {
     use boot_core::esp32p4::{l2_carve_start, L2MEM_END};
     use boot_core::handoff::Layout;
-    con.line("LBOOT boot v2: bootstate, verify, stage, jump");
-    con.line("step: layout");
+    if VERBOSE {
+        con.line("LBOOT boot v2: bootstate, verify, stage, jump");
+        con.line("step: layout");
+    }
     let reg = hw::l2_cachesize_reg();
-    con.puts("l2 cache size reg ");
-    con.hex32(reg);
+    if VERBOSE {
+        con.puts("l2 cache size reg ");
+        con.hex32(reg);
+    }
     let Some(carve) = l2_carve_start(reg) else {
-        con.put(b'\n');
+        if VERBOSE {
+            con.put(b'\n');
+        }
         return "unknown L2 cache size, staging not safe";
     };
-    con.puts(" carve ");
-    con.hex32(carve);
-    con.put(b'\n');
+    if VERBOSE {
+        con.puts(" carve ");
+        con.hex32(carve);
+        con.put(b'\n');
+    }
     let reserved = [hw::ROM_RESERVED, Range::new(carve, L2MEM_END)];
     let layout = Layout {
         window: hw::WINDOW,
@@ -170,79 +193,87 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
         reserved: &reserved,
         legacy: Some(hw::LEGACY_HANDOFF),
     };
-    for (name, r) in [
-        ("window", layout.window),
-        ("staging", layout.staging),
-        ("handoff", layout.handoff),
-        ("legacy", hw::LEGACY_HANDOFF),
-        ("stage", layout.stage),
-    ] {
-        con.puts(name);
-        con.put(b' ');
-        con.hex32(r.start);
-        con.puts("..");
-        con.hex32(r.end);
-        con.put(b'\n');
+    if VERBOSE {
+        for (name, r) in [
+            ("window", layout.window),
+            ("staging", layout.staging),
+            ("handoff", layout.handoff),
+            ("legacy", hw::LEGACY_HANDOFF),
+            ("stage", layout.stage),
+        ] {
+            con.puts(name);
+            con.put(b' ');
+            con.hex32(r.start);
+            con.puts("..");
+            con.hex32(r.end);
+            con.put(b'\n');
+        }
+        con.puts("trampoline ");
+        con.dec(hw::tramp_len());
+        con.line(" bytes");
     }
-    con.puts("trampoline ");
-    con.dec(hw::tramp_len());
-    con.line(" bytes");
     if let Err(e) = layout.validate(hw::tramp_len()) {
         con.puts("layout FAIL ");
         con.line(layout_err(e));
         return "layout refused";
     }
-    con.line("layout ok");
+    if VERBOSE {
+        con.line("layout ok");
+    }
     // SAFETY: validate passed, so STAGING is RAM nothing else uses; this is the only reference to it.
     let staging = unsafe { hw::staging() };
     let mut chosen = match boot_core::boot::select(flash, con, &MEMORY_MAP, &layout, cfg, staging, &mut hw::rwdt_feed) {
         Ok(c) => c,
         Err(e) => return boot_core::boot::reason(e),
     };
-    con.puts("jump: entry ");
-    con.hex32(chosen.plan.entry);
-    con.puts(" a0 ");
-    con.hex32(hart);
-    con.puts(" a1 ");
-    con.hex32(chosen.plan.boot_info);
-    con.puts(" page ");
-    con.hex32(chosen.plan.handoff);
-    con.puts(" copy ");
-    con.hex32(chosen.plan.src);
-    con.puts(" -> ");
-    con.hex32(chosen.plan.dst);
-    con.puts(" len ");
-    con.hex32(chosen.plan.len);
-    con.put(b'\n');
+    if VERBOSE {
+        con.puts("jump: entry ");
+        con.hex32(chosen.plan.entry);
+        con.puts(" a0 ");
+        con.hex32(hart);
+        con.puts(" a1 ");
+        con.hex32(chosen.plan.boot_info);
+        con.puts(" page ");
+        con.hex32(chosen.plan.handoff);
+        con.puts(" copy ");
+        con.hex32(chosen.plan.src);
+        con.puts(" -> ");
+        con.hex32(chosen.plan.dst);
+        con.puts(" len ");
+        con.hex32(chosen.plan.len);
+        con.put(b'\n');
+    }
     let i = &mut chosen.info;
     i.stage_build = hw::STAGE_BUILD;
     i.reset_reason = hw::reset_reasons();
     i.l2_cache_reg = reg;
-    con.puts("bootinfo: slot ");
-    con.dec(i.slot as u32);
-    con.puts(" flags ");
-    con.hex_bytes(&[i.flags]);
-    con.puts(" attempts ");
-    con.dec(i.attempts as u32);
-    con.puts(" skipped ");
-    con.hex_bytes(&[i.skipped_slot, i.skip_reason]);
-    con.puts(" seq ");
-    con.dec(i.bootstate_seq);
-    con.puts(" layout ");
-    con.dec(i.layout_id);
-    con.puts(" rst ");
-    con.hex32(i.reset_reason[0]);
-    con.put(b' ');
-    con.hex32(i.reset_reason[1]);
-    con.put(b'\n');
-    con.puts("backstop -> ");
-    con.hex32(chosen.backstop);
-    con.line(if cfg!(feature = "handover") {
-        ", RWDT 10 s for the kernel (handover)"
-    } else {
-        ", RWDT off for the kernel"
-    });
-    hw::print_pmp_pma(con);
+    if VERBOSE {
+        con.puts("bootinfo: slot ");
+        con.dec(i.slot as u32);
+        con.puts(" flags ");
+        con.hex_bytes(&[i.flags]);
+        con.puts(" attempts ");
+        con.dec(i.attempts as u32);
+        con.puts(" skipped ");
+        con.hex_bytes(&[i.skipped_slot, i.skip_reason]);
+        con.puts(" seq ");
+        con.dec(i.bootstate_seq);
+        con.puts(" layout ");
+        con.dec(i.layout_id);
+        con.puts(" rst ");
+        con.hex32(i.reset_reason[0]);
+        con.put(b' ');
+        con.hex32(i.reset_reason[1]);
+        con.put(b'\n');
+        con.puts("backstop -> ");
+        con.hex32(chosen.backstop);
+        con.put(b'\n');
+    }
+    // The production marker of the RWDT contract (check.sh greps it in the default and slice images).
+    con.line(if cfg!(feature = "handover") { "kernel RWDT: 10 s" } else { "kernel RWDT: off" });
+    if VERBOSE {
+        hw::print_pmp_pma(con);
+    }
     Uart::drain();
     hw::backstop_write(chosen.backstop);
     if chosen.clear_crash {

@@ -4,7 +4,7 @@
 //! the only HP_SYS_CLKRST write is core 1's reset hold (#695).
 use boot_core::console::Console;
 use boot_core::flash::{FlashError, FlashRead};
-use boot_core::logstamp::{emit_u32, Cpu, Stamper};
+use boot_core::logstamp::{emit_stage, Stamper};
 use boot_core::mem::{MemoryMap, Range};
 
 #[inline(always)]
@@ -108,7 +108,7 @@ fn raw_put(b: u8) {
 #[inline(never)]
 fn stamp() {
     let us = systimer_us();
-    emit_u32(us / 1_000_000, us % 1_000_000, Cpu::P4(0), raw_put);
+    emit_stage(&mut Uart, us / 1_000_000, us % 1_000_000);
 }
 
 impl Console for Uart {

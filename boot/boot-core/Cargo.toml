@@ -14,6 +14,9 @@ writer = []
 # The c6img bundle format (#719): the kernel (the C6 restore path) and the bench (the packer). No dependency: the
 # caller passes its SHA-256.
 c6img = []
+# Human-readable boot diagnostics beyond the production lines (#784): the stage's `verbose` feature turns it on. Off in
+# the slice image and in every release artefact (pack.sh refuses --slice --verbose; check.sh greps the slice for it).
+verbose = []
 
 [dependencies]
 sha2 = { version = "0.11", default-features = false, optional = true }

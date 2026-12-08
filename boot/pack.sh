@@ -12,6 +12,8 @@
 #   --low          linked at 0x4FF10000 instead of 0x4FF28ED0 (the kernel then lands on the stage's own text)
 #   --wdttest      write the LP_STORE13 marker, feed the RWDT for 8 s, then stop: the chip must reset about 4 s later
 #                  and the flashed stage must print the marker line (review-615b B1)
+#   --verbose      the diagnostic build (#784): the PMP/PMA, watchdog, entry, layout, BootInfo and partition prints and
+#                  the step: lines; load-ram only, check.sh keeps it out of the slice
 #   --dltest       force download boot and reset at once: the ROM must stay in download mode; then a second plain
 #                  reset must boot normally again (main's bench step, review-615 L1)
 set -euo pipefail
@@ -26,7 +28,7 @@ while [ $# -gt 0 ]; do
     --slice) tag+=$1; pad=1; shift ;;
     --no-handover) handover=''; tag+=$1; shift ;;
     --park-on-fail) dlfail=''; tag+=$1; shift ;;
-    --trace|--wdttest|--dltest) feat+=(--features "${1#--}"); tag+=$1; shift ;;
+    --trace|--wdttest|--dltest|--verbose) feat+=(--features "${1#--}"); tag+=$1; shift ;;
     --low) export LICHEN_BOOT_BASE=0x4FF10000; tag+=$1; shift ;;
     *) break ;;
   esac
