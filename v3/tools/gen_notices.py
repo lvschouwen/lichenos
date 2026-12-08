@@ -30,6 +30,9 @@ IMAGES = [
     ("app worker", ".", ["-p", "worker"]),
     ("app rogue", ".", ["-p", "rogue"]),
     ("SDK example apps (lichen-examples)", "sdk/examples", ["-p", "lichen-examples"]),
+    # the C6 images (#735): esp-radio's crates, ISC ones among them (#761), will ship in the kernel
+    ("C6 boot stage (boot-esp32c6)", "boot", ["-p", "boot-esp32c6"]),
+    ("C6 kernel (lichen-c6-kernel)", "c6", ["-p", "lichen-c6-kernel"]),
 ]
 
 LICENCE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)([-_.].*)?$", re.I)
@@ -50,6 +53,20 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+"""
+# The ISC licence as SPDX gives it (#761): riscv and riscv-pac declare ISC and ship no licence file.
+ISC_TEMPLATE = """ISC License
+
+Copyright (c) {holder}
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted,
+provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 """
 
 
@@ -117,14 +134,16 @@ def apache_text(crates: list):
 
 
 def fallback(c: dict, apache) -> list:
-    """SPDX fallback for a crate that ships no licence file: MIT from the template, Apache-2.0 from the canonical text
-    another crate in the set ships (it is the same text everywhere). Anything else is an error: the gate's licence
-    check admits MIT and Apache-2.0 only."""
+    """SPDX fallback for a crate that ships no licence file: MIT and ISC from their templates, Apache-2.0 from the
+    canonical text another crate in the set ships (it is the same text everywhere). Anything else is an error: the
+    gate's licence check admits no other licence a crate could need a text for."""
     lic = c["license"]
     out = []
+    holder = ", ".join(re.sub(r"\s*<.*>", "", a) for a in c["authors"]) or f"the {c['name']} authors"
     if "MIT" in lic:
-        holder = ", ".join(re.sub(r"\s*<.*>", "", a) for a in c["authors"]) or f"the {c['name']} authors"
         out.append(("SPDX-MIT (generated)", MIT_TEMPLATE.format(holder=holder).strip("\n")))
+    elif re.search(r"\bISC\b", lic):
+        out.append(("SPDX-ISC (generated)", ISC_TEMPLATE.format(holder=holder).strip("\n")))
     elif "Apache-2.0" in lic:
         if apache is None:
             raise ValueError(f"{c['name']}: Apache-2.0 without a licence file and no canonical text to copy")

@@ -169,7 +169,7 @@ same "${WIN% *}" "$(num $MEM 'pub const LOAD_BASE: usize')" "window start = kern
 same "${WIN#* }" "$(num $MEM 'pub const LOAD_LIMIT: usize')" "window end = kernel LOAD_LIMIT"
 same "$(sed -n 's/^pub const STAGING: Range = Range::new(\(0x[0-9A-F_]*\),.*/\1/p' $HW)" "$(num $MEM 'pub const NOLOAD_BASE: usize')" "staging = kernel NOLOAD_BASE"
 
-step "licences (MIT or Apache-2.0 only)"
+step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
 cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin
 
 printf '\nv3/boot/check.sh: OK\n'

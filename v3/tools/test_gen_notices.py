@@ -79,6 +79,13 @@ class RenderTests(unittest.TestCase):
         cs = [crate("a", "1", files=[("LICENSE-APACHE", APACHE)]), crate("b", "1", "Apache-2.0", files=[])]
         self.assertIn("SPDX-Apache-2.0 (generated)", gn.render(cs))
 
+    def test_isc_fallback_without_a_file(self):
+        out = gn.render([crate("riscv", "0.15.0", "ISC", files=[])])
+        self.assertIn("SPDX-ISC (generated)", out)
+        self.assertIn("ISC License", out)
+        self.assertIn("Copyright (c) A B", out)
+        self.assertIn("Permission to use, copy, modify, and/or distribute this software", out)
+
     def test_no_fallback_for_other_licences(self):
         with self.assertRaises(ValueError):
             gn.render([crate("a", "1", "GPL-3.0-only", files=[])])
