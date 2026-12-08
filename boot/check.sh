@@ -159,9 +159,12 @@ same() {
 K=../kernel/src/bringup.rs MEM=../platform/esp32p4/src/mem.rs HW=boot-esp32p4/src/hw.rs
 # BootInfo, bootstate and the layout have one definition, boot-core, which the kernel depends on (no hash crates)
 grep -q 'boot_core::bootinfo' $K || { echo "drift: the kernel no longer reads BootInfo through boot_core" >&2; exit 1; }
-if cargo tree --locked --manifest-path ../Cargo.toml -p lichen-kernel --no-default-features --features esp32p4 -e normal \
-    | grep -E ' (sha2|md-5) v'; then
-  echo "the kernel pulls a hash crate through boot-core (use default-features = false)" >&2; exit 1
+# (the kernel hashes system images itself, #782: sha2 comes in through lichen-kcore, so the guard is the loader feature,
+# which is what pulls the hash crates into boot-core)
+ktree=$(cargo tree --locked --manifest-path ../Cargo.toml -p lichen-kernel --no-default-features --features esp32p4 -e features)
+grep -q 'boot-core' <<<"$ktree" || { echo "guard self-test failed: no boot-core in the kernel tree" >&2; exit 1; }
+if grep -E 'boot-core feature "(loader)"|md-5 feature' <<<"$ktree"; then
+  echo "the kernel pulls the loader feature of boot-core (use default-features = false)" >&2; exit 1
 fi
 echo "kernel: boot-core without the loader feature"
 WIN=$(sed -n 's/^pub const WINDOW: Range = Range::new(\(0x[0-9A-F_]*\), \(0x[0-9A-F_]*\));/\1 \2/p' $HW)
