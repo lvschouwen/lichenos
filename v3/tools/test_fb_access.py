@@ -6,7 +6,8 @@ pointer outside the platform crate (compile_fail doc tests in platform `dma.rs`)
 through `ScanoutBuf`'s unsafe views. What a type cannot say is pinned here, by whole-file search (no per-line regex):
 
 - the views `region_words` and `draw_parts` are called only by the boot paint (before the DMA starts) and by
-  `frame_mut`, the exact number of times;
+  `frame_mut`, the exact number of times; the scan-out ring writer `write_ring` (slack only, #632) and the cached
+  reader `read_pixels` only by the display's boot ring and the compositor's flip and checks;
 - the framebuffer's fixed address cannot be rebuilt from its constants: they appear only in the files that define,
   assert or deny-test it."""
 import pathlib
@@ -17,10 +18,13 @@ V3 = pathlib.Path(__file__).resolve().parent.parent
 TREES = [V3 / "kernel" / "src", V3 / "platform" / "esp32p4" / "src", V3 / "kcore" / "src"]
 
 # Calls of the unsafe views (whitespace and newlines allowed between the name and the parenthesis).
-VIEW = re.compile(r"\.\s*(region_words|draw_parts)\s*\(", re.S)
+VIEW = re.compile(r"\.\s*(region_words|draw_parts|write_ring|read_pixels)\s*\(", re.S)
 VIEW_CALLS = {
     "kernel/src/dma.rs": {"draw_parts": 1},  # frame_mut
-    "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1},  # paint, before scan-out
+    # paint, before scan-out; the ring (#632) written once at boot, before scan-out
+    "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1, "write_ring": 1},
+    # #632: the flip (`point`, the ring in FB0's slack, never a frame pixel) and the two read-only correctness checks
+    "kernel/src/prod/compositor.rs": {"write_ring": 1, "read_pixels": 2},
 }
 
 # The framebuffers' address constants, and their cached addresses as literals (FB0 0x4801_0000, FB1 0x4812_0000, #748).
@@ -29,7 +33,7 @@ VIEW_CALLS = {
 # length and page in the tree (rev-748 L3).
 _END = r"(?![0-9A-Fa-f_])"
 CONST = re.compile(
-    r"\b(DISPLAY_FB_CACHED|PSRAM_DISPLAY_FB|DISPLAY_FB1?|KERNEL_PSRAM|FB_PAGE)\b"
+    r"\b(DISPLAY_FB1?_CACHED|PSRAM_DISPLAY_FB1?|DISPLAY_FB1?|KERNEL_PSRAM|FB_PAGE)\b"
     r"|\b0x48(01|12)_?0000" + _END + r"|\b(CACHED_BASE|PSRAM_CACHED)\s*\+\s*0x(1_?0000|12_?0000)" + _END,
     re.S,
 )
@@ -37,7 +41,7 @@ CONST_FILES = {
     "kcore/src/palloc.rs",  # defines DISPLAY_FB, DISPLAY_FB1, KERNEL_PSRAM and FB_PAGE
     "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM
     "kcore/src/palloc/tests.rs",  # allocator tests keep off it
-    "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB and DISPLAY_FB_CACHED
+    "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB(1) and DISPLAY_FB(1)_CACHED
     "platform/esp32p4/src/dma.rs",  # the map's host tests
     "platform/esp32p4/src/psram/map.rs",  # write-back host tests (a range value)
     "platform/esp32p4/src/dsi/tests.rs",  # scan-out host tests (a Source value)

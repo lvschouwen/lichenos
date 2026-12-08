@@ -23,7 +23,7 @@ Offsets are PSRAM offsets. The cached alias is `0x4800_0000 + offset`. The uncac
 | 0x000000-0x010000 | K0 guard page. GAP1 already faults below it. | `KERNEL_PSRAM` |
 | 0x010000-0x110000 | FB0, 1 MiB. The 720 x 720 RGB565 frame is 1,036,800 B (A). | `DISPLAY_FB` |
 | 0x110000-0x120000 | guard | |
-| 0x120000-0x220000 | FB1, reserved for #632 | `DISPLAY_FB1` |
+| 0x120000-0x220000 | FB1, the compositor's second buffer (#632) | `DISPLAY_FB1` |
 | 0x220000-0x240000 | kernel spare: the hostile kpsram target at 0x220000, bring-up scratch at 0x230000 | `KERNEL_SPARE` |
 | 0x240000-0x280000 | KCOLD, 256 KiB, one NAPOT region. Prepared, nothing moved (#743). | `KCOLD` |
 | 0x280000-0x540000 | EXEC_ARENA, 2.75 MiB | `EXEC_ARENA` |
@@ -198,6 +198,8 @@ These gate the deferred items. Each runs as a RAM-only `load-ram` at 360/120 MHz
 | M-7 | Shared L1 DCache. Core 1 leaves a dirty 4 KB cached buffer. Core 0 writes back and reads through the uncached alias. | Core-0-only cache maintenance (the reaper). **Open:** the reap fence and `mailbox.coherence` are cited as met, but M-7 is not yet recorded. |
 
 Display measurements (scan-out headroom, flip mode, copy rates) belong to #689 and #632. They are not repeated here.
+
+The flip mode is settled (#632). M-4 ruled out rewriting SAR while RELOAD mode runs: the DW-GDMA refuses a channel-register write while the channel is enabled (`slvif_wronchen_err`), and it comes back to core 0 as a store access fault. The shipped mechanism is list mode over a ring of items in FB0's slack. The engine fetches each item from memory at a frame's end and leaves it valid (bench ac783b6a), so a flip rewrites the items' source in memory and lands when the live SAR is in the new buffer. No channel-register write and no per-frame interrupt are needed.
 
 ## 12. Baselines
 

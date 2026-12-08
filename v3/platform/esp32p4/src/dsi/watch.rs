@@ -40,20 +40,27 @@ pub struct Sample {
 }
 
 pub fn sample(hw: &mut impl Hw) -> Sample {
-    let dma_st = hw.read(CH0_INT_ST0);
+    let done = hw.read(CH0_INT_ST0) & BLOCK_DONE != 0;
+    if done {
+        hw.write(CH0_INT_CLR0, BLOCK_DONE);
+    }
+    sample_with(hw, done)
+}
+
+/// A sample whose `done` comes from the caller (#632): the kernel's frame counter owns the BLOCK_TFR_DONE latch
+/// (`video::take_frame`) once the flip runs, and passes "a frame completed since the last sample" here. This one never
+/// touches the latch.
+pub fn sample_with(hw: &mut impl Hw, done: bool) -> Sample {
     let s = Sample {
         chen: hw.read(GDMA_CHEN0),
-        dma_st,
-        done: dma_st & BLOCK_DONE != 0,
+        dma_st: hw.read(CH0_INT_ST0),
+        done,
         underrun: hw.read(BRG_INT_RAW) & BRG_UNDERRUN != 0,
         status: hw.read(CH0_STATUS0) & 0x3F_FFFF,
         depth: hw.read(BRG_FIFO_FLOW_STATUS) & 0x3FFF,
     };
     if s.underrun {
         hw.write(BRG_INT_CLR, BRG_UNDERRUN); // count each sample period at most once
-    }
-    if s.done {
-        hw.write(CH0_INT_CLR0, BLOCK_DONE);
     }
     s
 }

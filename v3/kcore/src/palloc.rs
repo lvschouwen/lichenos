@@ -81,7 +81,7 @@ pub const FB_BYTES: usize = FB_WIDTH * FB_HEIGHT * FB_BYTES_PER_PIXEL;
 /// The MMU page (platform `map::PAGE_BYTES`): the regions' alignment and the guard page below each.
 pub const FB_PAGE: usize = 0x1_0000;
 pub const DISPLAY_FB: (usize, usize) = (KERNEL_PSRAM.0 + FB_PAGE, 0x10_0000);
-/// The second framebuffer (#632 double buffering); reserved here, nothing maps or scans it out yet.
+/// The second framebuffer (#632 double buffering): the compositor image flips scan-out between it and FB0.
 pub const DISPLAY_FB1: (usize, usize) = (DISPLAY_FB.0 + DISPLAY_FB.1 + FB_PAGE, 0x10_0000);
 /// Kernel PSRAM no service owns, below `KCOLD`: the bring-up's targets live here (the `map.nc-store`
 /// scratch word, the hostile `kpsram` rows), so they never hit a framebuffer, an arena or kcold.

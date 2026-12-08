@@ -836,3 +836,26 @@ fn an_owners_peak_restarts_when_its_blocks_are_released() {
     assert_eq!(a.stats().peak_owner[2], 0);
     assert_eq!(a.stats().peak_total, 4 * PAGE, "the overall peak stays");
 }
+
+/// #632 (bench fb55d3a3): the compositor bench's two client surfaces on the real P4 map. As `Shm` the kernel is
+/// refused (an app purpose: `BadPurpose`, which the bench showed as "no PSRAM block"); as `Bench` both fit in the
+/// data arena, clear of kernel PSRAM and both framebuffers.
+#[test]
+fn the_compositor_bench_surfaces_fit_the_p4_map_as_kernel_bench_blocks() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    let (a_px, b_px) = (400 * 400 * 2, 380 * 300 * 2);
+    assert_eq!(
+        a.alloc_kernel(Kind::Data, a_px, Purpose::Shm, Life::Service, &mut mem).map(|(_, b)| b.off),
+        Err(Error::BadPurpose)
+    );
+    for len in [a_px, b_px] {
+        let (_, b) = a.alloc_kernel(Kind::Data, len, Purpose::Bench, Life::Service, &mut mem).unwrap();
+        assert!(b.len >= len);
+        assert!(b.off >= DATA_ARENA.0 && b.off + b.len <= DATA_ARENA.0 + DATA_ARENA.1, "{b:x?}");
+        for k in [KERNEL_PSRAM, DISPLAY_FB, DISPLAY_FB1] {
+            assert!(!overlaps(b.off, b.len, k.0, k.1), "{b:x?} on {k:x?}");
+        }
+    }
+}

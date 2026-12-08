@@ -1000,3 +1000,90 @@ fn a_suspend_that_is_never_acknowledged_is_recorded_as_such() {
     assert_eq!((s.via, s.chen, s.suspend_acked, s.abort_us), (video::StopVia::Suspended, 0, false, None));
     assert!(s.suspend_us.unwrap() > video::SUSPEND_US); // the full suspend wait ran out
 }
+
+// ---- #632: the frame latch's one owner, and the scan-out retarget ----------------------------------------------------
+
+#[test]
+fn take_frame_counts_a_latch_once_and_sample_with_leaves_it_alone() {
+    let mut f = Fake::new();
+    run(&mut f).0.unwrap();
+    let _ = video::take_frame(&mut f); // whatever bring-up left latched
+    assert!(!video::take_frame(&mut f), "no frame end since the take");
+    for _ in 0..4_000 {
+        f.now_us(); // more than a frame
+    }
+    // The watch's sample with the count's answer does not touch the latch: the counter still sees the frame.
+    let s = watch::sample_with(&mut f, false);
+    assert!(!s.done);
+    assert!(video::take_frame(&mut f), "the latch was left for its owner");
+    assert!(!video::take_frame(&mut f), "and cleared by it");
+    // Before #632 `sample` cleared the latch itself; it still does, for the boot-time users.
+    for _ in 0..4_000 {
+        f.now_us();
+    }
+    assert!(watch::sample(&mut f).done);
+    assert!(!video::take_frame(&mut f));
+}
+
+#[test]
+fn a_watch_fed_by_the_frame_counter_still_sees_a_dead_engine() {
+    // #632: in prod the frame counter takes the latch every serve round and the watch samples with its answer
+    // (`sample_with`); a healthy reload-mode engine stays Ok, a dead one is Dead(Stalled) within STALLS_TO_DEAD + 1.
+    let mut f = Fake::new();
+    f.status_frozen = true;
+    let up = run(&mut f).0.unwrap();
+    let mut w = watch::Watch::new(up.saved_ldo);
+    let mut frames = 0u32;
+    let poll = |f: &mut Fake, w: &mut watch::Watch, frames: &mut u32| {
+        let seen = *frames;
+        for _ in 0..400 {
+            for _ in 0..10 {
+                f.now_us();
+            }
+            *frames += video::take_frame(f) as u32; // the serve loop's rounds
+        }
+        let s = watch::sample_with(f, *frames != seen);
+        w.judge(s, || watch::still(f, &s))
+    };
+    for _ in 0..20 {
+        assert_eq!(poll(&mut f, &mut w, &mut frames), watch::Verdict::Ok);
+    }
+    assert!(frames >= 19, "{frames} frames counted");
+    f.dma_dead = true;
+    let mut polls = 0;
+    let verdict = loop {
+        polls += 1;
+        let v = poll(&mut f, &mut w, &mut frames);
+        if v != watch::Verdict::Ok || polls > 10 {
+            break v;
+        }
+    };
+    assert_eq!(verdict, watch::Verdict::Dead(watch::Dead::Stalled));
+    assert!(polls <= watch::STALLS_TO_DEAD + 1, "dead after {polls} polls");
+}
+
+// ---- #632: list mode over a ring of items -------------------------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_ring_item_is_a_valid_not_last_frame_into_the_bridge() {
+    let w = video::lli_words(0x4812_0000, 0x4801_FD00, video::FRAME_ITEMS);
+    assert_eq!((w[0], w[1], w[2], w[3]), (0x4812_0000, 0, video::BRIDGE_FIFO, 0));
+    assert_eq!(w[4], video::FRAME_ITEMS - 1);
+    assert_eq!(w[6], 0x4801_FD00 | 1, "next item through master 1 (memory)");
+    assert_eq!((w[8], w[video::LLI_CTL_HI_WORD]), (video::CTL_LO, video::CTL_HI | video::LLI_VALID));
+    assert_eq!(w[video::LLI_CTL_HI_WORD] & video::LLI_LAST, 0, "a ring never ends");
+    assert!(w[10..].iter().all(|v| *v == 0));
+    assert_eq!(video::lli_words(0, 0x4801_FD3F, 1)[6], 0x4801_FD00 | 1, "the low six bits are not an address");
+}
+
+#[test]
+fn a_ring_source_programs_list_mode_and_its_first_item_only() {
+    let mut f = Fake::new();
+    let src = video::Source::ring_for_test(0x4801_0000, 0x4801_0000 + crate::dma::LLI_OFF);
+    let r = up(&mut f, src, &mut |_| {});
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(f.regs[&video::CH0_CFG0] & 0xF, video::CFG0_LIST);
+    assert_eq!(f.regs[&video::CH0_LLP0], (0x4801_0000 + crate::dma::LLI_OFF) | 1);
+    assert!(f.wrote(video::CH0_SAR0).is_empty(), "SAR comes from the item, never written");
+    assert!(f.wrote(video::CH0_BLOCK_TS0).is_empty());
+}

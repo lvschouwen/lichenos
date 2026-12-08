@@ -48,6 +48,16 @@ pub const PSRAM_DISPLAY_FB: (usize, usize) = (0x1_0000, 0x10_0000);
 pub const FB_BYTES: usize = 720 * 720 * 2;
 /// Its cached-alias address: what the CPU draws through and what the scan-out DMA reads (the DMA bypasses the cache).
 pub const DISPLAY_FB_CACHED: usize = PSRAM_CACHED + PSRAM_DISPLAY_FB.0;
+/// The second framebuffer (#632 double buffering): one guard page above FB0, the same size. kcore
+/// `palloc::DISPLAY_FB1` is the same (asserted in kernel/src/bringup_map.rs).
+pub const PSRAM_DISPLAY_FB1: (usize, usize) = (PSRAM_DISPLAY_FB.0 + PSRAM_DISPLAY_FB.1 + 0x1_0000, 0x10_0000);
+pub const DISPLAY_FB1_CACHED: usize = PSRAM_CACHED + PSRAM_DISPLAY_FB1.0;
+const _: () = assert!(
+    PSRAM_DISPLAY_FB1.1 >= FB_BYTES
+        && PSRAM_DISPLAY_FB1.0.is_multiple_of(crate::psram::map::PAGE_BYTES)
+        && PSRAM_DISPLAY_FB1.1.is_multiple_of(crate::psram::map::PAGE_BYTES)
+        && PSRAM_DISPLAY_FB1.0 + PSRAM_DISPLAY_FB1.1 <= crate::psram::map::EXCLUDED_START
+);
 const _: () =
     assert!(PSRAM_DISPLAY_FB.1 >= FB_BYTES && PSRAM_DISPLAY_FB.0.is_multiple_of(crate::psram::map::PAGE_BYTES));
 const _: () = assert!(PSRAM_DISPLAY_FB.1.is_multiple_of(crate::psram::map::PAGE_BYTES));

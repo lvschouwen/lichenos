@@ -39,7 +39,10 @@ pub(super) fn serve(l: &mut Link) -> ! {
         let bench = super::gfxbench::poll();
         #[cfg(not(feature = "gfx-bench"))]
         let bench = false;
-        if !bench {
+        // #632: the compositor owns both framebuffers in its bench image; the status screen draws into FB0 directly.
+        #[cfg(feature = "compositor-bench")]
+        super::compositor::poll();
+        if !bench && !cfg!(feature = "compositor-bench") {
             super::status::poll();
         }
         platform::console_pump();
