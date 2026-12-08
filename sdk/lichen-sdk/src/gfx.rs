@@ -188,7 +188,9 @@ impl<'a> PanelPixels<'a> {
     /// (damage after drawing upright elsewhere). A picture too short for the rectangle copies nothing.
     pub fn blit_upright(&mut self, src: &[u16], src_stride: usize, rect: Rect) {
         let Some((x0, x1, y0, y1)) = self.clip(rect) else { return };
-        if src_stride < x1 || src.len() < (y1 - 1) * src_stride + x1 {
+        // checked: a huge stride from a caller must refuse, never wrap or panic
+        let need = (y1 - 1).checked_mul(src_stride).and_then(|n| n.checked_add(x1));
+        if src_stride < x1 || need.is_none_or(|n| src.len() < n) {
             return;
         }
         for x in x0..x1 {
@@ -376,6 +378,8 @@ mod tests {
         }
         v.blit_upright(&upright[..5], w, Rect { x: 0, y: 0, w: 6, h: 4 }); // too short: nothing
         v.blit_upright(&upright, 3, Rect { x: 0, y: 0, w: 6, h: 4 }); // a stride below the width: nothing
+        v.blit_upright(&upright, usize::MAX, Rect { x: 0, y: 0, w: 6, h: 4 }); // a stride that overflows: nothing
+        v.blit_upright(&upright, usize::MAX / 2 + 1, Rect { x: 0, y: 1, w: 6, h: 2 });
         assert_eq!(v.get(0, 0), Some(0xFFFF));
         assert!(PanelPixels::new(&mut [0u16; 5], 2, 3).is_none() && PanelPixels::new(&mut [0u16; 6], 0, 3).is_none());
     }

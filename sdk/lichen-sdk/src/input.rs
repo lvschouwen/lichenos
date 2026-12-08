@@ -175,10 +175,38 @@ mod tests {
             assert!(usage::is_badge_key(code));
         }
         assert!(!usage::is_badge_key(usage::ESCAPE) && !usage::is_badge_key(0xF007));
-        // the HID codes Home maps (coreapps/home keys.rs) and the keymap's Escape and Backspace
-        assert!(src.contains("code: 0x0029,") && src.contains("code: 0x002a,"));
-        assert_eq!((usage::ESCAPE, usage::BACKSPACE, usage::RETURN), (0x29, 0x2A, 0x28));
-        assert_eq!((usage::RIGHT, usage::LEFT, usage::DOWN, usage::UP), (0x4F, 0x50, 0x51, 0x52));
+        // every named key's row(s) in the keymap, parsed (`code: 0x... ... // nn NAME`): a renumbered row fails
+        let code_of = |name: &str| -> std::vec::Vec<u16> {
+            src.lines()
+                .filter(|l| {
+                    l.contains("Some(Mapped {")
+                        && l.rsplit("// ").next().is_some_and(|c| c.split_whitespace().nth(1) == Some(name))
+                })
+                .map(|l| {
+                    let hex = l.split("code: 0x").nth(1).unwrap().split(',').next().unwrap();
+                    u16::from_str_radix(hex, 16).unwrap()
+                })
+                .collect()
+        };
+        for (name, code) in [
+            ("RETURN", usage::RETURN),
+            ("ESC", usage::ESCAPE),
+            ("BACKSPACE", usage::BACKSPACE),
+            ("TAB", usage::TAB),
+            ("SPACE", usage::SPACE),
+            ("RIGHT", usage::RIGHT),
+            ("LEFT", usage::LEFT),
+            ("DOWN", usage::DOWN),
+            ("UP", usage::UP),
+        ] {
+            let rows = code_of(name);
+            assert!(
+                !rows.is_empty() && rows.iter().all(|&c| c == code),
+                "{name}: keymap rows {rows:x?}, usage {code:#x}"
+            );
+        }
+        // KEYPAD_ENTER is HID 0x58, which the badge has no key for (Home maps it anyway)
+        assert_eq!(usage::KEYPAD_ENTER, 0x58);
     }
 
     #[test]

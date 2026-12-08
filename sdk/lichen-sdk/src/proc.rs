@@ -55,7 +55,8 @@ impl<O: Os> Proc<O> {
         let mut b = [0; MSG_MAX];
         self.c.call_plain::<_, Reply>(req, &mut b)
     }
-    /// Starts the app `name` (at most `NAME_MAX` bytes) with the argument word `arg`; the new process's id. The
+    /// Starts the app `name` (at most `NAME_MAX` bytes) with the argument word `arg`; the new process's id. `arg` has no
+    /// ABI meaning yet: the entry words a0..a3 are undefined (sdk.md gap 3), so an app cannot rely on receiving it. The
     /// manager's refusal (ENOENT, ENOMEM, EPERM) comes back as the error.
     pub fn spawn(&mut self, name: &str, arg: u32) -> Result<u32> {
         match self.call(&Request::Spawn { name, arg })? {
