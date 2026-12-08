@@ -39,6 +39,7 @@ pub mod ring;
 pub mod sched;
 pub mod shm;
 pub mod slots;
+pub mod svcpair;
 pub mod syscall;
 pub mod tca8418;
 pub mod timebase;
