@@ -279,6 +279,30 @@ class ScanTest(unittest.TestCase):
             vals = [v for _, _, v in gs.scan(t, r.git("rev-parse", "HEAD~1"), r.git("rev-parse", "HEAD"))]
             self.assertEqual(vals, ["10.1.1.1"])
 
+    def test_r100_rename_with_a_different_blob_is_scanned(self):
+        # rev-776 L5: git may score a rename R100 while the blob differs (mocked here, git did not produce it); the skip
+        # must compare the blob oids, not the score
+        raw = b":100644 100644 " + b"a" * 40 + b" " + b"b" * 40 + b" R100\0docs/a.md\0docs/b.md\0"
+        diff = b"@@ -1 +1 @@\n+gateway 10.5.5.5\n"
+
+        def fake_git(repo, *args):
+            if "--raw" in args:
+                out = raw
+            elif "--name-status" in args:  # what the pre-oid scan asked for: the score alone
+                out = b"R100\0docs/a.md\0docs/b.md\0"
+            else:
+                out = diff
+            return subprocess.CompletedProcess(args, 0, stdout=out, stderr=b"")
+
+        real = gs._git
+        gs._git = fake_git
+        try:
+            self.assertEqual([v for _, _, v in gs._commit_scan("x", "c", "p")], ["10.5.5.5"])
+            raw = raw.replace(b"b" * 40, b"a" * 40)  # the same blob: a pure move, nothing to scan
+            self.assertEqual(gs._commit_scan("x", "c", "p"), [])
+        finally:
+            gs._git = real
+
     def test_invalid_base_fails(self):
         with tempfile.TemporaryDirectory() as t:
             r = Repo(t)
