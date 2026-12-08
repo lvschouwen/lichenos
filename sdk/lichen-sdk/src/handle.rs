@@ -198,6 +198,40 @@ impl<O: Os> Mapping<'_, O> {
     }
 }
 
+/// `bytes` as 16-bit words, whole: EINVAL when the address is odd or the length is, so no byte is left over. The one
+/// `unsafe` cast of the pixel views (RGB565 is little-endian u16, the RISC-V byte order).
+pub fn words(bytes: &[u8]) -> Result<&[u16]> {
+    // SAFETY: every bit pattern is a valid u16; align_to splits at the alignment, and a non-empty head or tail is refused.
+    let (head, mid, tail) = unsafe { bytes.align_to::<u16>() };
+    if head.is_empty() && tail.is_empty() {
+        Ok(mid)
+    } else {
+        Err(Error::INVAL)
+    }
+}
+
+/// `words` for a writable slice.
+pub fn words_mut(bytes: &mut [u8]) -> Result<&mut [u16]> {
+    // SAFETY: as `words`, and `bytes` is exclusively borrowed for the result's lifetime.
+    let (head, mid, tail) = unsafe { bytes.align_to_mut::<u16>() };
+    if head.is_empty() && tail.is_empty() {
+        Ok(mid)
+    } else {
+        Err(Error::INVAL)
+    }
+}
+
+impl<O: Os> Mapping<'_, O> {
+    /// The mapped pixels as u16 words (RGB565 surfaces); a mapping is page aligned, so this fails only for an odd length.
+    pub fn as_u16(&self) -> Result<&[u16]> {
+        words(self.as_slice())
+    }
+    /// `as_u16`, writable. Panics on a read-only map, like `as_mut_slice`.
+    pub fn as_u16_mut(&mut self) -> Result<&mut [u16]> {
+        words_mut(self.as_mut_slice())
+    }
+}
+
 impl<O: Os> Drop for Mapping<'_, O> {
     fn drop(&mut self) {
         let _ = self.shm.h.os.int(sys::SHM_UNMAP, [self.shm.h.h as usize, 0, 0, 0]);
