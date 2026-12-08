@@ -1,8 +1,0 @@
-# Layer baseline (#218), rules and layers in tools/layers.conf. Format: rule<TAB>key<TAB>count.
-#   A  key "from -> to": a REQUIRES / PRIV_REQUIRES edge the layers do not allow (count 1)
-#   B  key "from -> to": #include lines of another component's header the layers do not allow
-#   C  key "component:symbol": object files whose undefined symbol breaks an edge, an owner-only or a forbid rule
-# The entries are existing violations held at their current value and may only SHRINK (the gate checks NEW, WORSE,
-# STALE, and GREW against the merge-base copy of this file). Fixed one? `tools/check_layers.sh --shrink` drops or lowers
-# entries (never adds). `tools/check_layers.sh --report` lists every violation with its place.
-# First version created by --init (2026-11-07).
