@@ -35,7 +35,7 @@
 //! the boot area first, then each partition of the backup's own table.
 use crate::error::{bench, refused, usage, BenchError, Result};
 use crate::esptool::{After, EraseAllConfirmed, Invocation, Op};
-use crate::image;
+use crate::{bundle, image};
 use crate::ops::{self, released, require_p4, write_region_inner, Written};
 use crate::region::{self, Allow, BOOT_END, BOOT_WRITABLE, TABLE_OFFSET};
 use crate::remote::{Remote, PORT_REFUSED};
@@ -186,8 +186,10 @@ fn slot_step(t: std::result::Result<&Table, &str>, name: &str, data: &[u8], what
         return refused(format!("{what}: '{name}' is not an app partition"));
     }
     check_known_good(data, p.size, &what)?;
+    // a kernel-only image also erases the bundle header, so no older bundle stays behind it (#782)
+    let data = bundle::prepare(data, p.size)?;
     region::check(Ok(t), p.offset, data.len() as u64, false)?;
-    Ok(Step { offset: p.offset, data: data.to_vec(), boot_region: false, force_data: false, gap: false, what })
+    Ok(Step { offset: p.offset, data, boot_region: false, force_data: false, gap: false, what })
 }
 
 /// A data partition erased to 0xFF (written as 0xFF bytes and verified like any other write).
@@ -210,7 +212,12 @@ fn blank_step(t: std::result::Result<&Table, &str>, name: &str, what: String, fo
 /// What a slot image (and a known-good image for recovery) must be: an ESP image the v3 stage accepts within
 /// `max_len`, every segment inside the v3 RAM window (`check-image`). A v2 app image is not one.
 pub fn check_known_good(data: &[u8], max_len: u32, what: &str) -> Result<()> {
-    verify_esp_image(data, max_len, what)?;
+    // with a bundle (#782) the ESP image must end before the bundle offset
+    let esp_max = match bundle::shape(data, max_len)? {
+        bundle::Shape::KernelOnly => max_len,
+        bundle::Shape::Bundled { .. } => bundle::OFFSET as u32,
+    };
+    verify_esp_image(data, esp_max, what)?;
     let errs = image::check_bin(data).map_err(|e| BenchError::Refused(format!("{what}: {e}")))?;
     if !errs.is_empty() {
         return refused(format!("{what}: outside the v3 RAM window: {}", errs.join("; ")));
@@ -846,6 +853,44 @@ mod tests {
         recover_image(&mut b, P, &k, "ota_0").unwrap();
         assert_eq!(&b.flash[0x20000..0x20000 + k.len()], &k[..]);
         assert!(recover_image(&mut FakeBadge::new(&badge_table()), P, &[0xE9; 64], "ota_0").is_err());
+    }
+
+    #[test]
+    fn recover_writes_a_slot_image_with_its_bundle() {
+        let mut b = FakeBadge::new(&badge_table());
+        let k = esp_image(0x4FF10000, 0x80);
+        let img = crate::bundle::tests::with_bundle(&k, 2);
+        recover_image(&mut b, P, &img, "ota_0").unwrap();
+        assert_eq!(&b.flash[0x20000..0x20000 + img.len()], &img[..]);
+        assert_eq!(&b.flash[0x20000 + 0x4_0000..][..4], b"LSYB");
+    }
+
+    #[test]
+    fn a_kernel_only_write_leaves_no_older_bundle_header() {
+        let mut b = FakeBadge::new(&badge_table());
+        let k = esp_image(0x4FF10000, 0x80);
+        let bundled = crate::bundle::tests::with_bundle(&k, 2);
+        recover_image(&mut b, P, &bundled, "ota_0").unwrap();
+        // the same slot again, kernel only: the header block is erased, so no bundle verifies
+        recover_image(&mut b, P, &k, "ota_0").unwrap();
+        let hdr = &b.flash[0x20000 + 0x4_0000..][..0x1000];
+        assert!(hdr.iter().all(|&x| x == 0xFF), "the old bundle header must be gone");
+        assert_eq!(&b.flash[0x20000..0x20000 + k.len()], &k[..]);
+    }
+
+    #[test]
+    fn a_bundle_that_does_not_fit_the_slot_or_hides_in_the_kernel_is_refused() {
+        let k = esp_image(0x4FF10000, 0x80);
+        // the slot is 4 MB in the test table: two images of 0x1E0000 end past it
+        let big = crate::bundle::tests::sized(&k, 2, 0x1E_0000);
+        assert!(big.len() > 0x40_0000, "the case needs an image past the slot");
+        let mut b = FakeBadge::new(&badge_table());
+        assert!(recover_image(&mut b, P, &big, "ota_0").is_err());
+        assert!(!b.wrote());
+        // a kernel image that runs past the bundle offset (no header there) is no slot image
+        let mut long = esp_image(0x4FF10000, 0x4_1000);
+        long.resize(0x4_2000, 0xFF);
+        assert!(recover_image(&mut FakeBadge::new(&badge_table()), P, &long, "ota_0").is_err());
     }
 
     #[test]

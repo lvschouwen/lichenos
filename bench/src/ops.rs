@@ -274,7 +274,9 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
                 return refused(format!("partition '{slot}' is not an app slot"));
             }
             let offset = e.offset;
-            Some(write_region_inner(t, port, offset, data, Allow::NONE, After::NoReset)?)
+            // bounds-checked against the slot, and a kernel-only image erases an older bundle's header (#782)
+            let data = crate::bundle::prepare(data, e.size)?;
+            Some(write_region_inner(t, port, offset, &data, Allow::NONE, After::NoReset)?)
         }
         None => None,
     };
@@ -615,6 +617,21 @@ mod tests {
         assert_eq!(b.flash[0x42_0000], 0xE9);
         assert_eq!(b.files.get(&RemoteFile::Capture).map(|v| v.as_slice()), Some(CAPTURE_PY.as_bytes()));
         assert!(b.log.last().unwrap().contains("capture.py reset"));
+    }
+
+    #[test]
+    fn run_erases_an_older_bundle_for_a_kernel_only_image_and_refuses_one_past_the_slot() {
+        let mut b = badge();
+        b.capture_output = RUN_OK.as_bytes().to_vec();
+        let with = crate::bundle::tests::bundled(100, 1);
+        run(&mut b, P, &opts(Some((with, "ota_1".into())))).unwrap();
+        assert_eq!(&b.flash[0x42_0000 + 0x4_0000..][..4], b"LSYB");
+        run(&mut b, P, &opts(Some((vec![0xE9; 100], "ota_1".into())))).unwrap();
+        assert!(b.flash[0x42_0000 + 0x4_0000..][..0x1000].iter().all(|&x| x == 0xFF));
+        let mut c = badge();
+        let big = crate::bundle::tests::sized(&[0xE9; 100], 2, 0x1E_0000);
+        assert!(run(&mut c, P, &opts(Some((big, "ota_1".into())))).is_err());
+        assert!(!c.wrote());
     }
 
     #[test]

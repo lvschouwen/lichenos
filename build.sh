@@ -25,6 +25,10 @@
 #                                target/lichen/esp32p4/kernel-c6-dev.bin (+ .elf)
 #   ./build.sh esp32p4 compositor-bench prod plus the #632 compositor bench (two in-kernel clients, bench only, never
 #                                release): target/lichen/esp32p4/kernel-compositor-bench.bin (+ .elf). Load-ram only
+#   ./build.sh esp32p4 sys-bench prod plus the #782 stand-in system images (echo-svc, rogue-svc) in the slot bundle (bench
+#                                only, never release; the prod table is empty): the kernel as kernel-sys-bench.bin (+ .elf)
+#                                and the flashable slot image kernel-sys-bench.slot.bin (ESP image, padded to the bundle
+#                                offset 0x40000, then the bundle; tools/sysbundle.py)
 #   ./build.sh esp32p4 sys-dev   prod plus the #757 settings dev commands (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-sys-dev.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
@@ -116,6 +120,24 @@ papp_overlay() { # name place k output: a check-row image over places only test 
   TEST_PAPPS+="$4 "
   for ((j = $2; j < $2 + (1 << $3); j++)); do PLACED[$j]=$4; done
   plink "$1" "$4" "$2" "$3"
+}
+# The system window (#782, ADR-001 Q2, over CACHED_BASE): exec 0x280000-0x300000, data 0x5C0000-0x600000. Image i is
+# linked at text STEXT0 + i * SSTRIDE and data SDATA0 + i * SSTRIDE, SLEN each: the data window holds two (the stride keeps
+# the guard gap between neighbours that LINK_STRIDE gives the app places). The output is the ELF, debug info stripped;
+# .lichen.manifest (non-alloc) stays in it.
+STEXT0=$((0x48280000)); STEND=$((0x48300000)); SDATA0=$((0x485C0000)); SDEND=$((0x48600000))
+SSTRIDE=$((0x20000)); SLEN=$((0x10000)); SIMAGES=2
+SYSIMGS=()
+slink() { # crate index: the system image of crate at system place index, output sys-<crate>.elf
+  [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
+  local ld=$PWD/$OUT/sys-$1.ld text=$((STEXT0 + $2 * SSTRIDE)) data=$((SDATA0 + $2 * SSTRIDE))
+  sed -e "s/@TEXT@/$(printf 0x%x $text)/" -e "s/@DATA@/$(printf 0x%x $data)/" -e "s/@LEN@/$(printf 0x%x $SLEN)/" \
+      -e "s/@TWIN0@/$(printf 0x%x $STEXT0)/" -e "s/@TWIN1@/$(printf 0x%x $STEND)/" \
+      -e "s/@DWIN0@/$(printf 0x%x $SDATA0)/" -e "s/@DWIN1@/$(printf 0x%x $SDEND)/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld"
+  LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
+  "$OBJCOPY" --strip-debug "target/app-sys-$1-$PLAT/$TARGET/release/$1" "$OUT/sys-$1.elf"
+  SYSIMGS+=("$1:$text:$data")
+  echo "system image $1: $(stat -c %s "$OUT/sys-$1.elf") bytes"
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
