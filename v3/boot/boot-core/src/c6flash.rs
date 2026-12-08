@@ -14,6 +14,13 @@
 //! | ISSI IS25LP/WP | 0x9D | 0x4000/0xCF00 | RDSR 05h | WRSR 01h, 8 bit | SR bit 6 | IS25LP064A status register, QE bit 6 |
 //! | Winbond W25Q..JV | 0xEF | 0x4000/0xFF00 | 05h + 35h | WRSR 01h, 16 bit | SR2 bit 1 (S9) | W25Q64JV status register 2, QE (S9); WRSR 01h takes two bytes |
 //! | GigaDevice GD25LQ | 0xC8 | 0x6000/0xFF00 | 05h + 35h | WRSR 01h, 16 bit | SR2 bit 1 (S9) | GD25LQ64C status register, QE (S9) |
+//! | XMC XM25QH64C (the badge's C6 module, JEDEC 20 40 17) | 0x20 | 0x4017/0xFFFF | 05h + 35h | none: read only | SR2 bit 1 (S9) | XM25QH64C status register, QE (S9) |
+//!
+//! The XMC row is read only (#735 step 2, bench 2026-12-07: RDID 0x204017, SR2 0x02, so QE already reads set): the
+//! stage switches to QIO only when QE reads set and never writes this part's status register, since no write mechanism
+//! is cited for it (IDF reaches it only through its default row). If QE ever reads clear the flash stays on DIO with
+//! `reason=qe-clear-read-only`; if the bit were the wrong one, the kernel's SHA-256 over QIO fails and the stage
+//! retries on DIO (`qio-verify-failed`).
 //!
 //! The write itself (`quad_enable`) is a fixed sequence over a command closure, host-tested: the guard against a
 //! misread status is the allowlisted RDID plus the stage only trying at a working 80 MHz clock (rev-735 M1); the
@@ -26,6 +33,8 @@ pub enum QeMethod {
     Sr1Bit6,
     /// QE is SR2 bit 1 (status bit 9); WRSR (01h) takes SR1 then SR2.
     Sr2Bit1Wrsr16,
+    /// QE is SR2 bit 1 (status bit 9), read only: QIO when it reads set, never a status write.
+    Sr2Bit1ReadOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,11 +46,12 @@ pub struct QePart {
     pub method: QeMethod,
 }
 
-pub const QE_PARTS: [QePart; 4] = [
+pub const QE_PARTS: [QePart; 5] = [
     QePart { name: "MXIC", mfg: 0xC2, id: 0x2000, mask: 0xFF00, method: QeMethod::Sr1Bit6 },
     QePart { name: "ISSI", mfg: 0x9D, id: 0x4000, mask: 0xCF00, method: QeMethod::Sr1Bit6 },
     QePart { name: "WinBond", mfg: 0xEF, id: 0x4000, mask: 0xFF00, method: QeMethod::Sr2Bit1Wrsr16 },
     QePart { name: "GD", mfg: 0xC8, id: 0x6000, mask: 0xFF00, method: QeMethod::Sr2Bit1Wrsr16 },
+    QePart { name: "XMC", mfg: 0x20, id: 0x4017, mask: 0xFFFF, method: QeMethod::Sr2Bit1ReadOnly },
 ];
 
 pub const OP_RDID: u8 = 0x9F;
@@ -71,12 +81,16 @@ impl QeMethod {
     pub const fn bit(self) -> u32 {
         match self {
             QeMethod::Sr1Bit6 => 1 << 6,
-            QeMethod::Sr2Bit1Wrsr16 => 1 << 9,
+            QeMethod::Sr2Bit1Wrsr16 | QeMethod::Sr2Bit1ReadOnly => 1 << 9,
         }
+    }
+    /// Does the stage know how to write this part's QE bit?
+    pub const fn writable(self) -> bool {
+        !matches!(self, QeMethod::Sr2Bit1ReadOnly)
     }
     /// Does this method need SR2 (35h) read?
     pub const fn reads_sr2(self) -> bool {
-        matches!(self, QeMethod::Sr2Bit1Wrsr16)
+        matches!(self, QeMethod::Sr2Bit1Wrsr16 | QeMethod::Sr2Bit1ReadOnly)
     }
     pub fn is_set(self, status: u32) -> bool {
         status & self.bit() != 0
@@ -91,6 +105,7 @@ impl QeMethod {
         Some(match self {
             QeMethod::Sr1Bit6 => (8, (status & 0xFF) | self.bit()),
             QeMethod::Sr2Bit1Wrsr16 => (16, (status & 0xFFFF) | self.bit()),
+            QeMethod::Sr2Bit1ReadOnly => return None,
         })
     }
 }
@@ -114,6 +129,8 @@ pub enum QeOutcome {
     WriteNotAllowed,
     /// WREN/WRSR failed, WIP never cleared, or QE did not read back set (WIP waited for, WRDI sent).
     Failed,
+    /// QE reads clear on a read-only part: nothing written.
+    ClearReadOnly,
 }
 
 /// WIP polls after a status write: each RDSR is several microseconds, so this is well over the parts' 15..40 ms.
@@ -152,6 +169,12 @@ pub fn quad_enable(m: QeMethod, before: u32, allow_write: bool, cmd: Command) ->
     if s != before & width {
         return QeOutcome::Mismatch;
     }
+    if m.is_set(s) {
+        return QeOutcome::AlreadySet;
+    }
+    if !m.writable() {
+        return QeOutcome::ClearReadOnly;
+    }
     let Some((bits, data)) = m.write_for(s) else { return QeOutcome::AlreadySet };
     if !allow_write {
         return QeOutcome::WriteNotAllowed;
@@ -180,7 +203,7 @@ mod tests {
         assert_eq!(qe_part(Some(0x9D_7017)).unwrap().name, "ISSI", "ISSI 0x70xx through the CF00 mask");
         assert_eq!(qe_part(Some(0xC8_6017)).unwrap().name, "GD");
         // IDF's default row would take these; this allowlist does not (#735: unknown part stays DIO)
-        for unknown in [0xC8_4017, 0x20_4017, 0x68_4017, 0xA1_4016, 0x5E_4017, 0xEF_6017, 0xCD_6017, 0xC2_2537] {
+        for unknown in [0xC8_4017, 0x20_4018, 0x68_4017, 0xA1_4016, 0x5E_4017, 0xEF_6017, 0xCD_6017, 0xC2_2537] {
             assert_eq!(qe_part(Some(unknown)), Err(FlashReason::UnknownPart), "{unknown:#x}");
         }
         assert_eq!(qe_part(None), Err(FlashReason::IdUnstable));
@@ -335,6 +358,22 @@ mod tests {
             QeOutcome::Failed
         );
         assert_eq!(q.ops.last(), Some(&OP_WRDI));
+    }
+
+    #[test]
+    fn the_badges_xmc_part_switches_to_qio_only_when_qe_reads_set_and_is_never_written() {
+        let part = qe_part(Some(0x20_4017)).unwrap();
+        assert_eq!((part.name, part.method), ("XMC", QeMethod::Sr2Bit1ReadOnly));
+        assert_eq!(qe_part(Some(0x20_4018)), Err(FlashReason::UnknownPart), "only this exact ID");
+        // the bench read: SR1 0x00, SR2 0x02 (QE set), SR3 0x20
+        let mut p = Part::new(0x00, 0x02);
+        assert_eq!(p.run(QeMethod::Sr2Bit1ReadOnly, 0x0020_0200, true), QeOutcome::AlreadySet);
+        assert!(!p.ops.iter().any(|&o| o == OP_WREN || o == OP_WRSR));
+        // QE clear: never written, even on a cold boot
+        let mut p = Part::new(0x00, 0x00);
+        assert_eq!(p.run(QeMethod::Sr2Bit1ReadOnly, 0, true), QeOutcome::ClearReadOnly);
+        assert!(!p.ops.iter().any(|&o| o == OP_WREN || o == OP_WRSR));
+        assert_eq!(QeMethod::Sr2Bit1ReadOnly.write_for(0), None);
     }
 
     #[test]

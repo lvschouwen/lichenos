@@ -76,6 +76,8 @@ pub enum FlashReason {
     /// QE is clear and this is not a cold boot: the status write is tried on a power-on/EN reset only, so a crash loop
     /// cannot wear the status register out (rev-735 L3).
     QeNotCold = 8,
+    /// QE reads clear on a part whose QE the stage may only read (`c6flash::QeMethod::Sr2Bit1ReadOnly`).
+    QeClearReadOnly = 9,
 }
 
 impl FlashReason {
@@ -90,6 +92,7 @@ impl FlashReason {
             6 => Self::QioModeFailed,
             7 => Self::ClockFailed,
             8 => Self::QeNotCold,
+            9 => Self::QeClearReadOnly,
             _ => return None,
         })
     }
@@ -105,6 +108,7 @@ impl FlashReason {
             Self::QioModeFailed => "qio-mode-failed",
             Self::ClockFailed => "clock-failed",
             Self::QeNotCold => "qe-not-cold-boot",
+            Self::QeClearReadOnly => "qe-clear-read-only",
         }
     }
 }
@@ -424,7 +428,7 @@ mod tests {
         let mut r = info();
         r.reason = FlashReason::Forced;
         let mut rb = r.to_bytes();
-        rb[26] = 9;
+        rb[26] = 0xEE;
         let crc = crc32_le(0, &rb[..BOOTINFO_LEN - 4]);
         rb[BOOTINFO_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(BootInfo::from_bytes(&rb), Err(BootInfoError::Reason));
@@ -438,7 +442,7 @@ mod tests {
                 assert!(!r.word().is_empty());
             }
         }
-        assert_eq!(FlashReason::from_u8(9), None);
+        assert_eq!(FlashReason::from_u8(10), None);
     }
 
     #[test]

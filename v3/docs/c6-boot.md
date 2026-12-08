@@ -46,7 +46,9 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
    `boot_core::c6flash::QE_PARTS` (else `unknown-part`; there is no default entry). The status write
    (`c6flash::quad_enable`, host-tested) runs only when QE is clear, three status reads agree with the ID step's, and
    the boot is a cold one (power-on or the P4's EN reset; else `qe-not-cold-boot`, so a crash loop never rewrites
-   the status register). Every other status bit is kept; a failed write waits for WIP and sends WRDI.
+   the status register). Every other status bit is kept; a failed write waits for WIP and sends WRDI. The badge's
+   own part (XMC XM25QH64C, JEDEC 20 40 17) is a read-only row: QIO when QE (SR2 bit 1) already reads set, as the
+   bench read it, and never a status write (else `qe-clear-read-only`).
 6. The kernel is verified (SHA-256 required) while it is copied. Any failure over QIO is retried over DIO and
    reported as `qio-verify-failed`.
 7. RWDT 10 s, jump: a0 = `ENTRY_MAGIC`, a1 = the BootInfo (48 B, CRC-32).
@@ -97,7 +99,7 @@ A stage that cannot boot prints `END c6 stage: no kernel: <why>`, switches the R
 
 ```
 lichen-c6 fw=<8 hex> link=<maj>.<min> rst=<n> flash=<qio|dio><MHz from the registers> cpu=<MHz measured> jedec=<6 hex> boot_ms=<n>
-diag flash_mode=dio reason=<id-unstable|unknown-part|qe-write-failed|qio-mode-failed|qio-verify-failed|forced|clock-failed|qe-not-cold-boot> jedec=.. sr=..
+diag flash_mode=dio reason=<id-unstable|unknown-part|qe-write-failed|qio-mode-failed|qio-verify-failed|forced|clock-failed|qe-not-cold-boot|qe-clear-read-only> jedec=.. sr=..
 ```
 
 The diag line appears only on DIO. `boot_ms` is the time from chip reset to the jump (SYSTIMER).

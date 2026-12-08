@@ -252,12 +252,14 @@ fn go_qio(con: &mut Uart, jedec: Option<u32>, status: Option<u32>, cold: bool) -
         QeOutcome::Mismatch => "status differs from the id step: no write",
         QeOutcome::WriteNotAllowed => "clear, not a cold boot: no write",
         QeOutcome::Failed => "write failed (WIP waited, WRDI sent)",
+        QeOutcome::ClearReadOnly => "clear on a read-only part: no write",
     });
     match outcome {
         QeOutcome::AlreadySet | QeOutcome::Set => {}
         QeOutcome::Unstable | QeOutcome::Mismatch => return FlashReason::IdUnstable,
         QeOutcome::WriteNotAllowed => return FlashReason::QeNotCold,
         QeOutcome::Failed => return FlashReason::QeWriteFailed,
+        QeOutcome::ClearReadOnly => return FlashReason::QeClearReadOnly,
     }
     con.line("step: qio mode");
     let rc = flash::set_mode(flash::MODE_QIO);
