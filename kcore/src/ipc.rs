@@ -944,6 +944,16 @@ impl<const P: usize> Router<P> {
         if let Some(c) = self.closed.get_mut(ep_index(id)) {
             *c = id;
         }
+        // rev-634i2 L1: a service bound to this endpoint is gone with it, whether or not its process lives: the closed
+        // mark is one id per index and a reused index would overwrite it, so the binding itself must go
+        for service in 0..SERVICES as u16 {
+            if self.bound[service as usize].ep == id {
+                self.bound[service as usize] = Bind::default();
+                for c in self.conns.iter_mut().filter(|c| c.used && c.service == service && c.ep == id) {
+                    (c.dead, c.want, c.sent) = (true, true, false);
+                }
+            }
+        }
         if let Some(t) = self.peers.get_mut(ep_index(id)) {
             t.clear(id);
         }
@@ -974,7 +984,7 @@ impl<const P: usize> Router<P> {
         for c in self.conns.iter_mut().filter(|c| c.used && c.service == service) {
             (c.dead, c.want, c.sent) = (true, true, false);
         }
-        // a kernel-bound service is unbound with its process: its queued senders get EPIPE, a new start binds anew
+        // a kernel-bound service is unbound with its process (its connections were marked dead above): its queued senders get EPIPE, a new start binds anew
         if let Some(b) = self.bound.get_mut(service as usize).filter(|b| b.ep != 0) {
             let ep = core::mem::take(b).ep;
             self.ep_closed(ep, port);
@@ -987,6 +997,8 @@ impl<const P: usize> Router<P> {
         if let Some(i) = self.conn_of(id) {
             let c = self.conns[i];
             let info = ConnInfo { conn: i as u8, client: c.client, pid: c.pid, badge: c.badge, caps: c.caps };
+            // TODO(#634 inc 2b, rev-634i2 L5): a bound server gets no notice when a live client closes its connection
+            // (PEER_CLOSED comes only from the client's process end); add one for fs's per-connection state.
             if !c.dead && c.ep == 0 {
                 svc.closed(c.service, &info);
             }

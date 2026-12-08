@@ -236,6 +236,8 @@ fn take(l: &mut Link, cmd: Command) {
                     late_reply(&cmd);
                 }
                 Err(StartError::Life(LifeError::Phase(_))) => late_error("running"),
+                // the heap block waits for the scrub: try again in a moment (never a busy-wait on core 0)
+                Err(StartError::Alloc(lichen_kcore::palloc::Error::Dirty)) => late_error("busy_retry"),
                 Err(e) => {
                     late_error("start_failed");
                     // After the terminator, so the reply window holds key=value lines only (review-660c L4).

@@ -400,7 +400,7 @@ impl Driver<'_> {
         self.ends[i] = None;
         self.fwds[i] = 0;
         self.freed &= !(1 << i);
-        reaper::start(self.l, i, name, img, args).is_ok()
+        reaper::start_waiting(self.l, i, name, img, args).is_ok()
             && self.wait(STEP_MS, |d| d.started[i].is_some())
             && self.started[i] == Some(true)
     }

@@ -1511,3 +1511,20 @@ fn a_bound_service_ends_with_its_process_and_rebinds() {
     r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: None }, &mut NoServices, &mut w);
     assert!(answers(&mut w).iter().any(|(p, a)| *p == 0 && a.out.is_some()), "the new generation is served");
 }
+
+/// rev-634i2 L1: the bound endpoint closes while its process lives (its last receive handle goes) and its index is
+/// reused: the binding is gone, so a connect is ENOENT and an old connection EPIPE, never a call parked for good.
+#[test]
+fn a_bound_endpoint_that_closes_unbinds_its_service() {
+    let (mut r, mut w) = bound_world();
+    let conn = connect_fs(&mut r, &mut w, client(true));
+    r.ep_closed(EP, &mut w);
+    assert_eq!(r.bound_to(id::FS), None);
+    // the index is reused by another endpoint (generation 2) that closes too: it overwrites the closed mark
+    r.ep_closed(0x0202, &mut w);
+    r.request(1, client(true), Req::Connect { service: id::FS, badge: 8 }, &mut NoServices, &mut w);
+    assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::ENOENT);
+    r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: CALL }, &mut NoServices, &mut w);
+    assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::EPIPE);
+    assert!(!r.parked(1));
+}

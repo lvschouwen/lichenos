@@ -259,3 +259,19 @@ fn a_dirty_start_is_retried_after_a_scrub_pass() {
     );
     assert_eq!((r, tries, passes), (Err(Error::Dirty), 3, 3));
 }
+
+/// rev-634i2 L4: a launcher that must not wait (the console's run) pumps nothing: one attempt, `Dirty` comes back.
+#[test]
+fn a_launcher_that_cannot_wait_makes_one_attempt() {
+    use crate::palloc::Error;
+    let mut tries = 0;
+    let r: Result<(), Error> = retry_dirty(
+        || {
+            tries += 1;
+            Err(Error::Dirty)
+        },
+        |e| *e == Error::Dirty,
+        || false,
+    );
+    assert_eq!((r, tries), (Err(Error::Dirty), 1));
+}

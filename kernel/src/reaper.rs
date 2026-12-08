@@ -182,11 +182,26 @@ pub fn start_boot(
 #[cfg_attr(not(feature = "check"), allow(dead_code))]
 /// Start `img` as process `i` on the running core 1: prepared here, installed there at its next trap (OP_START). The
 /// outcome comes back as a control reply (`on_reply`).
+///
+/// One attempt: a heap block still waiting for the scrub comes back `Dirty` (rev-634i2 L4: the console path never
+/// busy-waits core 0; the caller reports a retryable error). `start_waiting` retries.
 pub fn start(l: &mut Link, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> Result<(), StartError> {
-    retrying(|| start_with(l, i, name, img, args, Grant::builtin()))
+    start_with(l, i, name, img, args, Grant::builtin())
 }
 
-/// How long a launcher waits for the scrub passes of a heap block that is still dirty.
+/// `start`, retried after scrub passes while `Dirty` (`retrying`): for check builds, whose drivers may wait.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+pub fn start_waiting(
+    l: &mut Link,
+    i: usize,
+    name: &'static str,
+    img: &[u8],
+    args: [usize; 4],
+) -> Result<(), StartError> {
+    retrying(|| start(l, i, name, img, args))
+}
+
+/// How long a check or boot launcher waits for the scrub passes of a heap block that is still dirty.
 const DIRTY_WAIT_MS: u64 = 250;
 
 /// `attempt` again after a scrub pass while it fails `Dirty` (rev-750 L5, `procman::retry_dirty`): after boot every heap
@@ -223,6 +238,7 @@ pub fn start_with(
 ) -> Result<(), StartError> {
     let (slot, places_log2) = group(i, img)?;
     book().begin_group(i, places_log2)?;
+    // TODO(#634 inc 2b, rev-634i2 L2): a start that fails after a role's service was bound must unbind it here.
     let p = prepare_with(i, slot, name, img, grant).inspect_err(|_| {
         let _ = book().start_failed(i);
     })?;
