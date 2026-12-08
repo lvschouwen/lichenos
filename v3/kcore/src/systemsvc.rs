@@ -21,6 +21,12 @@ use lichen_abi::svc::system::{Health, Level, PowerOp, Reply, Request, SysInfo, C
 use lichen_abi::wire::WireError;
 use lichen_abi::{err, Errno};
 
+/// SETTING_SETs one pid may make per `SET_WINDOW_MS` (rev-757 M1): every changed value is a flash write and sooner or
+/// later a sector erase that stalls core 0, so a looping app must run into EAGAIN. 8 per 10 s covers a settings form
+/// saving its keys; sustained that is under one erase per second per pid.
+pub const SET_BUDGET: u16 = 8;
+pub const SET_WINDOW_MS: u32 = 10_000;
+
 /// What the kernel gives the service.
 pub trait Host {
     type Flash: settings::Flash;
@@ -56,11 +62,17 @@ pub struct SystemSvc<H: Host> {
     host: H,
     store: Option<Settings>,
     limit: Limiter,
+    sets: Limiter,
 }
 
 impl<H: Host> SystemSvc<H> {
     pub const fn new(host: H) -> Self {
-        Self { host, store: None, limit: Limiter::new() }
+        Self {
+            host,
+            store: None,
+            limit: Limiter::new(logsafe::BUDGET, logsafe::WINDOW_MS),
+            sets: Limiter::new(SET_BUDGET, SET_WINDOW_MS),
+        }
     }
 
     pub fn host(&mut self) -> &mut H {
@@ -80,13 +92,22 @@ impl<H: Host> SystemSvc<H> {
         s.get(h.flash(), key, out).map_err(store_errno)?.ok_or(err::ENOENT)
     }
 
-    fn setting_set(&mut self, key: &str, value: &[u8]) -> Result<(), Errno> {
+    fn setting_set(&mut self, pid: u32, key: &str, value: &[u8]) -> Result<(), Errno> {
         if read_only(key) {
             return Err(err::EROFS);
         }
+        if self.sets.check(pid, self.host.now_ms()) == Verdict::Drop {
+            return Err(err::EAGAIN);
+        }
         self.store()?;
         let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
-        s.set(h.flash(), key, value).map_err(store_errno)
+        let r = s.set(h.flash(), key, value);
+        // A flash error can leave the in-RAM index behind what the flash holds (a compaction whose header landed but
+        // did not read back): reopen from the flash at the next request (rev-757 L1).
+        if matches!(r, Err(settings::Error::Flash | settings::Error::Verify)) {
+            self.store = None;
+        }
+        r.map_err(store_errno)
     }
 
     /// An app's line to the console: escaped, within the pid's budget (`logsafe`). A dropped line still gets
@@ -120,7 +141,7 @@ impl<H: Host> SystemSvc<H> {
                 Reply::Setting { value: &val[..n] }
             }
             Request::SettingSet { key, value } => {
-                self.setting_set(key, value)?;
+                self.setting_set(pid, key, value)?;
                 Reply::SettingSet
             }
             Request::Power { op } => {
@@ -162,7 +183,7 @@ impl<H: Host> Services for SystemSvc<H> {
                 _ => return SvcOut::Fail(err::EINVAL),
             };
             let key = match req {
-                Request::SettingGet { key } => Some(key),
+                Request::SettingGet { key } | Request::SettingSet { key, .. } => Some(key),
                 _ => None,
             };
             if let Err(e) = manifest::permits(c.caps, id::SYSTEM, h.op, key) {

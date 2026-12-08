@@ -111,10 +111,12 @@ pub const fn setting_get_needs(key: &str) -> u32 {
 }
 
 /// Everything a service request needs from its sender (#624 decision 5): `op_needs`, plus for a system SETTING_GET
-/// `setting_get_needs` of its key (a SETTING_GET whose key the server could not decode is treated as secret: fail
-/// closed). A server checks it against `IpcDesc::out_caps`, which the kernel fills, never against the message.
+/// `setting_get_needs` of its key (a SETTING_GET or SETTING_SET whose key the server could not decode is treated as
+/// secret: fail closed). A server checks it against `IpcDesc::out_caps`, which the kernel fills, never against the message.
 pub const fn request_needs(service: u16, op: u16, setting_key: Option<&str>) -> u32 {
-    let key = if service == id::SYSTEM && op == svc::system::op::SETTING_GET {
+    // A SET of a secret key needs the same cap as its GET (rev-757 L3): a writer that cannot read a secret must not
+    // overwrite or delete it, and SET-if-equal would be an equality oracle.
+    let key = if service == id::SYSTEM && (op == svc::system::op::SETTING_GET || op == svc::system::op::SETTING_SET) {
         match setting_key {
             Some(k) => setting_get_needs(k),
             None => cap::SETTINGS_READ_SECRET,

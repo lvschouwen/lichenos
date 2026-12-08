@@ -8,16 +8,46 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-struct TestHost<'a> {
+/// A flash whose `fail_in`th program from now lands and then reports an error (a write that read back wrong, or a
+/// timeout after the cells were written).
+struct Flaky<'a> {
     nor: Nor<'a>,
+    fail_in: Option<usize>,
+}
+
+impl settings::Flash for Flaky<'_> {
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), settings::Error> {
+        settings::Flash::read(&mut self.nor, offset, buf)
+    }
+    fn erase(&mut self, offset: u32) -> Result<(), settings::Error> {
+        settings::Flash::erase(&mut self.nor, offset)
+    }
+    fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), settings::Error> {
+        settings::Flash::program(&mut self.nor, offset, data)?;
+        match self.fail_in {
+            Some(1) => {
+                self.fail_in = None;
+                Err(settings::Error::Flash)
+            }
+            Some(n) => {
+                self.fail_in = Some(n - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+struct TestHost<'a> {
+    nor: Flaky<'a>,
     logs: Vec<(u32, Level, String)>,
     power: Option<PowerOp>,
     now: u32,
 }
 
 impl<'a> Host for TestHost<'a> {
-    type Flash = Nor<'a>;
-    fn flash(&mut self) -> &mut Nor<'a> {
+    type Flash = Flaky<'a>;
+    fn flash(&mut self) -> &mut Flaky<'a> {
         &mut self.nor
     }
     fn sysinfo(&self) -> SysInfo<'static> {
@@ -48,7 +78,12 @@ impl<'a> Host for TestHost<'a> {
 }
 
 fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
-    SystemSvc::new(TestHost { nor: Nor::new(0, ram).unwrap(), logs: Vec::new(), power: None, now: 0 })
+    SystemSvc::new(TestHost {
+        nor: Flaky { nor: Nor::new(0, ram).unwrap(), fail_in: None },
+        logs: Vec::new(),
+        power: None,
+        now: 0,
+    })
 }
 
 /// What a core app from flash asks for and gets (the settings app: write, secrets, power).
@@ -135,13 +170,19 @@ fn store_errors_map_to_errnos() {
     let mut s = svc(&mut ram);
     assert_eq!(set(&mut s, CORE, "Bad Key", b"1"), Err(err::EINVAL));
     for i in 0..crate::settings::KEYS {
+        s.host().now += SET_WINDOW_MS; // one SET per window: the budget is not what this test is about
         set(&mut s, CORE, &std::format!("k.{i}"), b"v").unwrap();
     }
+    s.host().now += SET_WINDOW_MS;
     assert_eq!(set(&mut s, CORE, "k.more", b"v"), Err(err::ENOSPC));
     // a flash that fails: EIO, and the store opens once the flash answers
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
-    let mut s =
-        SystemSvc::new(TestHost { nor: Nor::new(0x10_0000, &mut ram).unwrap(), logs: Vec::new(), power: None, now: 0 });
+    let mut s = SystemSvc::new(TestHost {
+        nor: Flaky { nor: Nor::new(0x10_0000, &mut ram).unwrap(), fail_in: None },
+        logs: Vec::new(),
+        power: None,
+        now: 0,
+    });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
 
@@ -216,4 +257,56 @@ fn a_flood_is_dropped_then_reported() {
     let logs = &s.host().logs;
     assert_eq!(logs[logs.len() - 2].2, "12 lines dropped");
     assert_eq!(logs[logs.len() - 1].2, "again");
+}
+
+#[test]
+fn a_set_flood_gets_eagain_and_the_erase_count_stays_bounded() {
+    // rev-757 M1
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let big = [b'x'; 150];
+    let mut done = 0;
+    for i in 0..100u32 {
+        let v = [&big[..], &i.to_le_bytes()[..]].concat();
+        match set(&mut s, CORE, "ui.theme", &v) {
+            Ok(()) => done += 1,
+            Err(e) => assert_eq!(e, err::EAGAIN),
+        }
+    }
+    assert_eq!(done, SET_BUDGET, "the rest of the burst was refused");
+    // the window reopens
+    s.host().now = SET_WINDOW_MS;
+    assert_eq!(set(&mut s, CORE, "ui.theme", b"dark"), Ok(()));
+    // another pid has its own budget
+    let other = ConnInfo { pid: 43, ..conn(CORE) };
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&Request::SettingSet { key: "ui.theme", value: b"light" }, 9, &mut buf).unwrap();
+    assert!(matches!(s.call(id::SYSTEM, &other, &mut buf, n, Moved::NONE, false), SvcOut::Reply { .. }));
+}
+
+#[test]
+fn a_flash_error_after_a_landed_write_reopens_the_store() {
+    // rev-757 L1: the record is on the flash although the program reported an error; the next request must see it
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    set(&mut s, CORE, "a.b", b"1").unwrap();
+    s.host().now += SET_WINDOW_MS;
+    s.host().nor.fail_in = Some(1);
+    assert_eq!(set(&mut s, CORE, "c.d", b"2"), Err(err::EIO));
+    assert_eq!(get(&mut s, CORE, "c.d"), Ok(b"2".to_vec()), "reopened from the flash, not the stale index");
+    assert_eq!(get(&mut s, CORE, "a.b"), Ok(b"1".to_vec()));
+}
+
+#[test]
+fn a_secret_key_is_set_or_deleted_only_with_the_secret_cap() {
+    // rev-757 L3
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    set(&mut s, CORE, "net.wifi.psk", b"secret").unwrap();
+    let writer = effective_caps(cap::SETTINGS_WRITE, Origin::System);
+    assert_eq!(set(&mut s, writer, "net.wifi.psk", b"secret"), Err(err::EPERM), "no equality oracle");
+    assert_eq!(set(&mut s, writer, "net.wifi.psk", b"guess"), Err(err::EPERM));
+    assert_eq!(set(&mut s, writer, "net.wifi.psk", b""), Err(err::EPERM), "no delete");
+    assert_eq!(set(&mut s, writer, "ui.theme", b"dark"), Ok(()), "a public key needs only the write cap");
+    assert_eq!(get(&mut s, CORE, "net.wifi.psk"), Ok(b"secret".to_vec()));
 }

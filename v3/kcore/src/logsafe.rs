@@ -10,8 +10,9 @@ pub const ESCAPED_MAX: usize = 256;
 pub const BUDGET: u16 = 8;
 /// The window, in ms: a pid logs at most `BUDGET` lines per `WINDOW_MS`.
 pub const WINDOW_MS: u32 = 1000;
-/// Pids tracked at once; a ninth takes the slot with the oldest window (it loses at most its own drop count).
-const SLOTS: usize = 8;
+/// Pids tracked at once: one per process slot of the kernel's book, so no live pid is ever evicted (an evicted pid
+/// would come back with a full budget, rev-757 L2). `PROC_SLOTS` follows the kernel's `MAX_PROCS` (asserted there).
+const SLOTS: usize = crate::procman::PROC_SLOTS;
 
 /// A fixed-size line buffer that implements `fmt::Write` and stops at its end.
 pub struct Line<const N: usize> {
@@ -91,19 +92,16 @@ pub enum Verdict {
     Drop,
 }
 
+/// A per-pid budget of `budget` events per `window_ms`.
 pub struct Limiter {
     slots: [Slot; SLOTS],
-}
-
-impl Default for Limiter {
-    fn default() -> Self {
-        Self::new()
-    }
+    budget: u16,
+    window_ms: u32,
 }
 
 impl Limiter {
-    pub const fn new() -> Self {
-        Self { slots: [Slot { pid: 0, start: 0, sent: 0, dropped: 0, used: false }; SLOTS] }
+    pub const fn new(budget: u16, window_ms: u32) -> Self {
+        Self { slots: [Slot { pid: 0, start: 0, sent: 0, dropped: 0, used: false }; SLOTS], budget, window_ms }
     }
 
     /// Account one line of `pid` at `now` (ms, wrapping).
@@ -111,11 +109,11 @@ impl Limiter {
         let i = self.slot(pid, now);
         let s = &mut self.slots[i];
         let mut notice = 0;
-        if now.wrapping_sub(s.start) >= WINDOW_MS {
+        if now.wrapping_sub(s.start) >= self.window_ms {
             notice = s.dropped;
             *s = Slot { pid, start: now, sent: 0, dropped: 0, used: true };
         }
-        if s.sent >= BUDGET {
+        if s.sent >= self.budget {
             s.dropped = s.dropped.saturating_add(1);
             return Verdict::Drop;
         }
@@ -167,7 +165,7 @@ mod tests {
 
     #[test]
     fn the_limiter_drops_then_reports() {
-        let mut l = Limiter::new();
+        let mut l = Limiter::new(BUDGET, WINDOW_MS);
         for _ in 0..BUDGET {
             assert_eq!(l.check(7, 100), Verdict::Pass);
         }
@@ -180,7 +178,7 @@ mod tests {
 
     #[test]
     fn the_window_survives_a_clock_wrap() {
-        let mut l = Limiter::new();
+        let mut l = Limiter::new(BUDGET, WINDOW_MS);
         let t = u32::MAX - 10;
         for _ in 0..BUDGET {
             assert_eq!(l.check(1, t), Verdict::Pass);
@@ -190,8 +188,23 @@ mod tests {
     }
 
     #[test]
+    fn every_process_slot_keeps_its_own_budget() {
+        // rev-757 L2: one pid per process slot, round-robin: none is evicted, each one runs into its budget
+        let mut l = Limiter::new(BUDGET, WINDOW_MS);
+        let mut passed = 0;
+        for round in 0..BUDGET as u32 + 2 {
+            for pid in 0..SLOTS as u32 {
+                if l.check(pid, round) == Verdict::Pass {
+                    passed += 1;
+                }
+            }
+        }
+        assert_eq!(passed, BUDGET as usize * SLOTS);
+    }
+
+    #[test]
     fn many_pids_do_not_break_it() {
-        let mut l = Limiter::new();
+        let mut l = Limiter::new(BUDGET, WINDOW_MS);
         for pid in 0..20 {
             assert_eq!(l.check(pid, 5), Verdict::Pass);
         }
