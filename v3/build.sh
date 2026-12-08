@@ -24,6 +24,8 @@
 #                                target/lichen/esp32p4/kernel-c6-dev.bin (+ .elf)
 #   ./build.sh esp32p4 compositor-bench prod plus the #632 compositor bench (two in-kernel clients, bench only, never
 #                                release): target/lichen/esp32p4/kernel-compositor-bench.bin (+ .elf). Load-ram only
+#   ./build.sh esp32p4 sys-dev   prod plus the #757 settings dev commands (a dev kernel for a slot, never the prod
+#                                image): target/lichen/esp32p4/kernel-sys-dev.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -172,7 +174,8 @@ else
       kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64 kernel-gfx-bench-l2-64 ;;
     c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
+    sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev or compositor-bench)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench or sys-dev)" >&2; exit 2 ;;
   esac
 fi
