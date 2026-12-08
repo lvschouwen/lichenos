@@ -1,5 +1,9 @@
 # Lichen OS
 
+> **Retired line (2026-12-08, #776).** This branch is the archived C/ESP-IDF/LVGL Lichen OS v2 (tag `v2-final`).
+> Active development moved to the Rust Lichen OS on `main` of
+> [lvschouwen/lichenos](https://github.com/lvschouwen/lichenos). This branch takes no new work.
+
 Lichen OS is a new operating system for the WHY2025 camp badge, replacing the badge's original BadgeVMS. It turns
 the badge into a standalone
 [MeshCore](https://github.com/meshcore-dev/MeshCore) messenger, with Wi-Fi, a home screen and settings around it.
