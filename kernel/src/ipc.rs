@@ -319,7 +319,7 @@ pub fn flush(k: &mut Kernel) {
 fn notice(hub: &mut Hub, n: Notice, port: &mut impl Port) {
     match n {
         Notice::EpClosed(id) => hub.router.ep_closed(id, port),
-        Notice::Disconnect(id) => hub.router.disconnect(id, &mut hub.svc),
+        Notice::Disconnect(id) => hub.router.disconnect(id, &mut hub.svc, port),
         Notice::EpBind(id, bound) => hub.router.ep_bound(id, bound, port),
     }
 }
@@ -497,6 +497,15 @@ pub mod serve {
             4 => hub.router.ended(m.a[1] as usize, &mut hub.svc, &mut port),
             _ => {}
         }
+    }
+
+    /// A start of service `service`'s process failed after the kernel bound it (rev-634i2 L2, `reaper::start_bound`):
+    /// the binding goes, its clients' calls end with EPIPE. Core 0.
+    pub fn unbind(l: &mut Link, service: u16) {
+        // SAFETY: as `request`.
+        let hub = unsafe { hub() };
+        let mut port = Mail { l };
+        hub.router.unbind_service(service, &mut hub.svc, &mut port);
     }
 
     /// Between mailbox polls: refused answers again, then the services' deferred replies and signals.

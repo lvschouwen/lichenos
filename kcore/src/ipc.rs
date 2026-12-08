@@ -731,6 +731,17 @@ impl<const P: usize> Router<P> {
         }
     }
 
+    /// Take `service`'s binding away because the start behind it failed before the process ever ran (rev-634i2 L2):
+    /// the same end as `service_ended`, so queued senders get EPIPE, connections die, and a later start can bind anew.
+    /// False: it was not bound.
+    pub fn unbind_service(&mut self, service: u16, svc: &mut impl Services, port: &mut impl Port) -> bool {
+        if self.bound_to(service).is_none() {
+            return false;
+        }
+        self.service_ended(service, svc, port);
+        true
+    }
+
     /// The (place, pid) of the process `service` is bound to.
     pub fn bound_to(&self, service: u16) -> Option<(usize, u32)> {
         let b = self.bound.get(service as usize).filter(|b| b.ep != 0)?;
@@ -992,17 +1003,26 @@ impl<const P: usize> Router<P> {
         self.flush_signals(port);
     }
 
-    /// Connection `id`'s last handle is gone: the service hears of it (`Services::closed`) and the id dies.
-    pub fn disconnect(&mut self, id: u32, svc: &mut impl Services) {
+    /// Connection `id`'s last handle is gone: the service hears of it (`Services::closed`) and the id dies. A kernel-
+    /// bound server hears it as PEER_CLOSED for the client's badge (rev-634i2 L5), unless the same client still holds
+    /// another connection under that badge.
+    pub fn disconnect(&mut self, id: u32, svc: &mut impl Services, port: &mut impl Port) {
         if let Some(i) = self.conn_of(id) {
             let c = self.conns[i];
             let info = ConnInfo { conn: i as u8, client: c.client, pid: c.pid, badge: c.badge, caps: c.caps };
-            // TODO(#634 inc 2b, rev-634i2 L5): a bound server gets no notice when a live client closes its connection
-            // (PEER_CLOSED comes only from the client's process end); add one for fs's per-connection state.
             if !c.dead && c.ep == 0 {
                 svc.closed(c.service, &info);
             }
             self.conns[i] = Conn { gen: c.gen, ..CONN0 };
+            if !c.dead && c.ep != 0 {
+                let again = |o: &Conn| o.used && !o.dead && o.ep == c.ep && o.client == c.client && o.badge == c.badge;
+                if !self.conns.iter().any(again) {
+                    if let Some(t) = self.peers.get_mut(ep_index(c.ep)) {
+                        t.closed_by(c.ep, c.client as usize, c.badge);
+                    }
+                    self.match_ep(c.ep, port);
+                }
+            }
         }
     }
 
@@ -1014,7 +1034,7 @@ impl<const P: usize> Router<P> {
         }
         for i in 0..CONN_MAX {
             if self.conns[i].used {
-                self.disconnect(CONN_BIT | (self.conns[i].gen as u32) << 8 | i as u32, svc);
+                self.disconnect(CONN_BIT | (self.conns[i].gen as u32) << 8 | i as u32, svc, port);
             }
         }
         self.closed = [0; EP_MAX];

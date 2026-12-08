@@ -81,6 +81,19 @@ impl Peers {
         }
     }
 
+    /// A live peer closed its connection to endpoint `id` without ending: the entry for (`place`, `badge`) becomes a
+    /// pending notice; a sender the full ring never tracked means a lost one. Nothing for a peer never heard from.
+    pub fn closed_by(&mut self, id: u32, place: usize, badge: u32) {
+        if self.id != id {
+            return;
+        }
+        let mine = |p: &Peer| p.state == State::Active && p.place as usize == place && p.badge == badge;
+        match self.peers.iter_mut().find(|p| mine(p)) {
+            Some(p) => p.state = State::Closed,
+            None => self.lost |= self.untracked & 1 << place != 0,
+        }
+    }
+
     /// The endpoint id this table belongs to (0: never used).
     pub const fn id(&self) -> u32 {
         self.id

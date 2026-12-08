@@ -242,9 +242,39 @@ pub fn start_with(
     args: [usize; 4],
     grant: Grant,
 ) -> Result<(), StartError> {
+    start_bound(l, i, name, img, args, grant, None)
+}
+
+/// `start_with` for a role's process whose service id the kernel already bound to its endpoint (`service`): when the
+/// start fails, the binding goes with it (rev-634i2 L2), so no client queues on an endpoint nothing will serve. A
+/// start core 1 refuses later ends like any process end (`Router::ended` unbinds by place).
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+pub fn start_bound(
+    l: &mut Link,
+    i: usize,
+    name: &'static str,
+    img: &[u8],
+    args: [usize; 4],
+    grant: Grant,
+    service: Option<u16>,
+) -> Result<(), StartError> {
+    let r = start_placed(l, i, name, img, args, grant);
+    if let (Err(_), Some(s)) = (&r, service) {
+        crate::ipc::serve::unbind(l, s);
+    }
+    r
+}
+
+fn start_placed(
+    l: &mut Link,
+    i: usize,
+    name: &'static str,
+    img: &[u8],
+    args: [usize; 4],
+    grant: Grant,
+) -> Result<(), StartError> {
     let (slot, places_log2) = group(i, img)?;
     book().begin_group(i, places_log2)?;
-    // TODO(#634 inc 2b, rev-634i2 L2): a start that fails after a role's service was bound must unbind it here.
     let p = prepare_with(i, slot, name, img, grant).inspect_err(|_| {
         let _ = book().start_failed(i);
     })?;
