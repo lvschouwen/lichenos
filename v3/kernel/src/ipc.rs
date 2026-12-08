@@ -72,19 +72,20 @@ struct Hub {
     echo: Svc,
 }
 
-/// The in-kernel services: the echo test service in check builds and on qemu-virt; prod has none until #630, so it
-/// carries no test service (its router answers SVC_CONNECT(ECHO) as for any absent service).
+/// The in-kernel services: the echo test service in check builds and on qemu-virt; prod carries no test service (its
+/// router answers SVC_CONNECT(ECHO) as for any absent service) but the system service (#757, `prod::system`). More
+/// services nest beside it in `lichen_kcore::svcpair::Pair`.
 #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
 type Svc = Echo;
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
-type Svc = lichen_kcore::ipc::NoServices;
+type Svc = crate::prod::system::SystemHub;
 #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
 const fn new_svc() -> Svc {
     Echo::new()
 }
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 const fn new_svc() -> Svc {
-    lichen_kcore::ipc::NoServices
+    crate::prod::system::SystemHub
 }
 /// Uninitialised in .bss (the router's const form is not all zero bytes, it would take 1.2 KB of the loaded image):
 /// written at its first use.

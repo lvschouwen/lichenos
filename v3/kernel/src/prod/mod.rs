@@ -31,6 +31,7 @@ mod gfxhammer;
 mod procmgr;
 mod serve;
 mod status;
+pub(crate) mod system;
 
 pub use boot::run;
 #[cfg(feature = "gfx-bench")]
