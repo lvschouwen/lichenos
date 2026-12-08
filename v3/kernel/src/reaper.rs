@@ -304,19 +304,55 @@ pub fn poll() -> u32 {
             freed |= 1 << i;
         }
     }
-    // One budgeted pass of the deferred zeroing (#750 L3): a large freed block is zeroed here, a chunk per serve pass,
-    // never in one reap.
-    #[cfg(feature = "check")]
-    let t0 = crate::platform::hw::clint::mtime();
+    scrub_pass();
+    freed
+}
+
+/// The mtime of the last scrub pass that ran (`scrub_pass`).
+static SCRUB_LAST: Global<u64> = Global::new(0);
+
+/// One budgeted pass of the deferred zeroing (#750 L3), at most one per `SCRUB_GAP_US`: a large freed block is zeroed
+/// in 32 KB passes, never in one reap. A fault on core 1 that overlaps a pass costs it about 12 µs (c25a1f54: only
+/// faults while the queue was non-empty, in pairs), so the passes are paced to one per 1 ms tick: core 0's PSRAM write
+/// duty while draining drops from nearly all of the time to about 30%, and a 16 MB queue drains in about 0.5 s.
+fn scrub_pass() {
+    let now = crate::platform::hw::clint::mtime();
+    // SAFETY: core 0's thread context, like `book()`; no reference to the cell is kept.
+    let last = unsafe { SCRUB_LAST.get() };
+    if now.wrapping_sub(*last) < crate::timebase::us_to_ticks(SCRUB_GAP_US) {
+        return;
+    }
+    *last = now;
     psram::scrub_some();
     #[cfg(feature = "check")]
     {
-        let dt = crate::platform::hw::clint::mtime() - t0;
-        // SAFETY: core 0's thread context, like `book()`; no reference to the cell is kept.
+        let dt = crate::platform::hw::clint::mtime() - now;
+        // SAFETY: as above.
         let m = unsafe { SCRUB_MAX.get() };
         *m = (*m).max(dt);
     }
-    freed
+    scrub_report();
+}
+
+/// The least time between two scrub passes (the 1 ms tick).
+const SCRUB_GAP_US: u64 = 1000;
+
+/// Whether the first scrub fallback and the first failed zeroing pass were logged (rev-750 L4, L6): once each per boot.
+static SCRUB_LOGGED: Global<(bool, bool)> = Global::new((false, false));
+
+/// Log the first fallback (a large range the full queue could not take) and the first failed zeroing pass.
+fn scrub_report() {
+    let (fallbacks, failures) = psram::scrub_counts();
+    // SAFETY: core 0's thread context, like `book()`; no reference to the cell is kept.
+    let logged = unsafe { SCRUB_LOGGED.get() };
+    if fallbacks > 0 && !logged.0 {
+        logged.0 = true;
+        crate::kprintln!("reaper: scrub queue full, a large range stays dirty until it is taken (counted)");
+    }
+    if failures > 0 && !logged.1 {
+        logged.1 = true;
+        crate::kprintln!("reaper: a scrub pass failed to zero; its range stays dirty and is zeroed before any grant");
+    }
 }
 
 // prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
