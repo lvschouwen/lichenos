@@ -30,7 +30,9 @@ pub enum Shape {
 fn parse(data: &[u8], slot_size: u32) -> Result<Shape> {
     let h = &data[OFFSET..];
     if h.len() < HEADER_LEN || h[..4] != MAGIC {
-        return refused("the slot image runs past 0x40000 but holds no bundle header there (a kernel over the bundle offset?)");
+        return refused(
+            "the slot image runs past 0x40000 but holds no bundle header there (a kernel over the bundle offset?)",
+        );
     }
     let version = u16::from_le_bytes([h[4], h[5]]);
     let images = u16::from_le_bytes([h[6], h[7]]);
@@ -113,6 +115,15 @@ pub mod tests {
         assert!(p[100..].iter().all(|&b| b == 0xFF), "everything after the kernel is erased bytes");
         // exactly at the offset: still kernel-only
         assert_eq!(shape(&vec![0; OFFSET], SLOT).unwrap(), Shape::KernelOnly);
+    }
+
+    #[test]
+    fn the_header_is_the_one_tools_sysbundle_py_writes() {
+        // tools/test_sysbundle.py holds the same bytes: LSYB, version 1, 2 images, total 0x3000
+        let d = bundled(300, 2);
+        let total = (HEADER_LEN + 0x2000) as u32;
+        assert_eq!(total, 0x3000);
+        assert_eq!(&d[OFFSET..OFFSET + 12], &[0x4c, 0x53, 0x59, 0x42, 1, 0, 2, 0, 0x00, 0x30, 0, 0]);
     }
 
     #[test]

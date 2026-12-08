@@ -19,8 +19,8 @@
 //! - an EN reset is reported as `reset=hard-reset method=en`, never as a power cycle or a cold boot
 //!   ([`report::RESET_EN`]).
 pub mod badgecmd;
-pub mod bundle;
 pub mod benchlog;
+pub mod bundle;
 pub mod c6img;
 pub mod cli;
 pub mod cycles;

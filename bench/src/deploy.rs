@@ -35,11 +35,11 @@
 //! the boot area first, then each partition of the backup's own table.
 use crate::error::{bench, refused, usage, BenchError, Result};
 use crate::esptool::{After, EraseAllConfirmed, Invocation, Op};
-use crate::{bundle, image};
 use crate::ops::{self, released, require_p4, write_region_inner, Written};
 use crate::region::{self, Allow, BOOT_END, BOOT_WRITABLE, TABLE_OFFSET};
 use crate::remote::{Remote, PORT_REFUSED};
 use crate::transport::Transport;
+use crate::{bundle, image};
 use boot_core::flash::{FlashError, FlashRead};
 use boot_core::image::{verify, VerifyOpts, CHIP_ID_ESP32P4};
 use boot_core::partition::{Table, TYPE_APP};
