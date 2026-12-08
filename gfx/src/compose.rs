@@ -325,7 +325,11 @@ impl Compositor {
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let at = Rect::new(0, 0, w, h);
         self.slots[slot] = Some(Surface { id, owner, at, shown: false, pending: Damage::EMPTY });
-        self.order[self.n] = slot as u8;
+        // Directly below the focused surface, so a new (background) surface never covers the one the user is in; on
+        // top when nothing is focused.
+        let at_pos = self.focused.and_then(|f| self.stack_pos(f)).unwrap_or(self.n);
+        self.order.copy_within(at_pos..self.n, at_pos + 1);
+        self.order[at_pos] = slot as u8;
         self.n += 1;
         Ok(id)
     }
@@ -426,10 +430,13 @@ impl Compositor {
         Ok(())
     }
 
-    /// Put the owner's own surface on top of the others. Focus stays where it is: only `focus_to` and `user_focus`
-    /// move it.
-    pub fn raise(&mut self, id: u32, owner: u32) -> Result<(), Error> {
-        let slot = self.find(id, owner).ok_or(Error::NoSurface)?;
+    /// Position in the stacking order of the live surface `id`.
+    fn stack_pos(&self, id: u32) -> Option<usize> {
+        self.order[..self.n].iter().position(|&o| self.slots[o as usize].is_some_and(|s| s.id == id))
+    }
+
+    /// Move `slot` to the top and repaint what it covers.
+    fn lift(&mut self, slot: usize) -> Result<(), Error> {
         let p = self.order[..self.n].iter().position(|&o| o as usize == slot).ok_or(Error::NoSurface)?;
         self.order.copy_within(p + 1..self.n, p);
         self.order[self.n - 1] = slot as u8;
@@ -437,6 +444,17 @@ impl Compositor {
             self.book(s.at);
         }
         Ok(())
+    }
+
+    /// Put the owner's own surface on top of the others. An app may do it only while the surface holds focus (it
+    /// would otherwise cover the focused app); a caller with `Caps::SHELL` may always. Focus stays where it is: only
+    /// `focus_to` and `user_focus` move it.
+    pub fn raise(&mut self, id: u32, owner: u32, caps: Caps) -> Result<(), Error> {
+        let slot = self.find(id, owner).ok_or(Error::NoSurface)?;
+        if self.focused != Some(id) && !caps.has(Caps::SHELL) {
+            return Err(Error::NotPermitted);
+        }
+        self.lift(slot)
     }
 
     /// The owner of the focused surface: who gets input (#633).
@@ -461,8 +479,7 @@ impl Compositor {
         if !self.slots[slot].as_ref().is_some_and(Self::focusable) {
             return Err(Error::NotFocusable);
         }
-        let owner = self.slots[slot].map_or(0, |s| s.owner);
-        self.raise(id, owner)?;
+        self.lift(slot)?;
         self.focused = Some(id);
         Ok(())
     }
