@@ -253,7 +253,7 @@ impl Sim {
             ToRouter::Cancel(p, tag, why) => self.r.cancel(p, tag, why, &mut self.svc, &mut self.wire),
             ToRouter::Ended(p) => self.r.ended(p, &mut self.svc, &mut self.wire),
             ToRouter::Notice(Notice::EpClosed(id)) => self.r.ep_closed(id, &mut self.wire),
-            ToRouter::Notice(Notice::Disconnect(id)) => self.r.disconnect(id, &mut self.svc),
+            ToRouter::Notice(Notice::Disconnect(id)) => self.r.disconnect(id, &mut self.svc, &mut self.wire),
             ToRouter::Notice(Notice::EpBind(id, bound)) => self.r.ep_bound(id, bound, &mut self.wire),
         }
         true
@@ -1297,7 +1297,7 @@ fn a_service_that_ends_signals_its_clients_and_answers_epipe() {
     // the other service is untouched, and a dead connection closes without a word to the service
     r.request(1, who, Req::Send { id: fs, len: 1, moved: Moved::NONE, call }, &mut svc, &mut w);
     assert!(r.parked(1), "held by the live service");
-    r.disconnect(echo, &mut svc);
+    r.disconnect(echo, &mut svc, &mut w);
     assert!(svc.closed.is_empty());
 }
 
@@ -1446,7 +1446,7 @@ fn the_system_flag_follows_the_grant() {
         r.request(1, who, Req::Send { id: conn, len: 0, moved: Moved::NONE, call: None }, &mut NoServices, &mut w);
         let o = answers(&mut w).into_iter().find_map(|(p, a)| (p == 0).then_some(a.out?)).expect("delivered");
         assert_eq!(o.flags & recv::SYSTEM != 0, system);
-        r.disconnect(conn, &mut NoServices);
+        r.disconnect(conn, &mut NoServices, &mut w);
     }
 }
 
@@ -1505,7 +1505,7 @@ fn a_bound_service_ends_with_its_process_and_rebinds() {
     assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::ENOENT);
     // the kernel starts the next process with a fresh endpoint (generation 2)
     assert!(r.bind_service(id::FS, 0x0202, 0, 0x200));
-    r.disconnect(conn, &mut NoServices);
+    r.disconnect(conn, &mut NoServices, &mut w);
     let conn = connect_fs(&mut r, &mut w, client(true));
     r.request(0, Caller::default(), Req::Recv { id: 0x0202, rx: RX }, &mut NoServices, &mut w);
     r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: None }, &mut NoServices, &mut w);
@@ -1527,4 +1527,52 @@ fn a_bound_endpoint_that_closes_unbinds_its_service() {
     r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: CALL }, &mut NoServices, &mut w);
     assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::EPIPE);
     assert!(!r.parked(1));
+}
+
+/// rev-634i2 L5: a live client closing its connection to a bound server is a PEER_CLOSED for that server (fs frees the
+/// connection's state), once, and only for a client the server heard from; another live connection of the same client
+/// and badge keeps the peer open.
+#[test]
+fn a_client_closing_a_bound_connection_gives_the_server_peer_closed() {
+    let (mut r, mut w) = bound_world();
+    let (a, b) = (connect_fs(&mut r, &mut w, client(false)), connect_fs(&mut r, &mut w, client(false)));
+    r.request(1, client(false), Req::Send { id: a, len: 0, moved: Moved::NONE, call: None }, &mut NoServices, &mut w);
+    r.request(0, Caller::default(), Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+    assert!(answers(&mut w).iter().any(|(p, x)| *p == 0 && x.out.is_some_and(|o| o.pid == 0x201)));
+    // the same client and badge still holds `b`: closing `a` tells the server nothing
+    r.disconnect(a, &mut NoServices, &mut w);
+    r.request(0, Caller::default(), Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+    assert!(answers(&mut w).is_empty() && r.parked(0), "no notice while another connection lives");
+    // the last one closes: the waiting receive gets the notice
+    r.disconnect(b, &mut NoServices, &mut w);
+    let o = answers(&mut w).into_iter().find_map(|(p, x)| (p == 0).then_some(x.out?)).expect("PEER_CLOSED");
+    assert_eq!((o.flags & recv::PEER_CLOSED, o.badge, o.pid), (recv::PEER_CLOSED, 7, 0x201));
+    // a client the server never heard from closes silently
+    let c = connect_fs(&mut r, &mut w, client(false));
+    r.request(0, Caller::default(), Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+    r.disconnect(c, &mut NoServices, &mut w);
+    assert!(answers(&mut w).is_empty() && r.parked(0));
+}
+
+/// rev-634i2 L2: a start that fails after its service was bound unbinds it: a client's queued call gets EPIPE, a connect
+/// is ENOENT again, and the next start binds anew. An unbound id is a no-op.
+#[test]
+fn a_failed_start_unbinds_its_service() {
+    let (mut r, mut w) = bound_world();
+    let conn = connect_fs(&mut r, &mut w, client(false));
+    r.request(
+        1,
+        client(false),
+        Req::Send { id: conn, len: 0, moved: Moved::NONE, call: CALL },
+        &mut NoServices,
+        &mut w,
+    );
+    assert!(r.parked(1), "queued at the endpoint of the process that never ran");
+    assert!(r.unbind_service(id::FS, &mut NoServices, &mut w));
+    assert_eq!(answers(&mut w).into_iter().find(|(p, _)| *p == 1).map(|(_, a)| a.a0), Some(err::EPIPE));
+    assert_eq!(r.bound_to(id::FS), None);
+    r.request(1, client(false), Req::Connect { service: id::FS, badge: 7 }, &mut NoServices, &mut w);
+    assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::ENOENT);
+    assert!(!r.unbind_service(id::FS, &mut NoServices, &mut w), "nothing bound");
+    assert!(r.bind_service(id::FS, 0x0202, 0, 0x200), "a later start binds anew");
 }
