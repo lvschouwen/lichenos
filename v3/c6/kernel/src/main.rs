@@ -109,14 +109,45 @@ unsafe extern "C" {
 /// KERNEL_WINDOW's start (link.ld ORIGIN).
 const SRAM_BASE: usize = 0x4080_0000;
 
-const IDLE_WORDS: usize = 256;
-const HB_WORDS: usize = 768;
-const LOAD_WORDS: usize = 256;
-static mut IDLE_STACK: [u32; IDLE_WORDS] = [0; IDLE_WORDS];
-static mut HB_STACK: [u32; HB_WORDS] = [0; HB_WORDS];
-static mut LOAD_STACK: [u32; LOAD_WORDS] = [0; LOAD_WORDS];
-static mut PING_STACK: [u32; LOAD_WORDS] = [0; LOAD_WORDS];
-static mut PONG_STACK: [u32; LOAD_WORDS] = [0; LOAD_WORDS];
+/// A thread stack whose lowest `guard::GUARD` bytes are its PMP guard (#754): aligned to the guard so one NAPOT entry
+/// covers them, and that much longer than the usable size so the threads keep the room they had.
+#[repr(C, align(256))]
+struct Stack<const W: usize>([u32; W]);
+const _: () = assert!(core::mem::align_of::<Stack<1>>() == lichen_c6_sched::guard::GUARD as usize);
+const GUARD_WORDS: usize = lichen_c6_sched::guard::GUARD as usize / 4;
+const IDLE_WORDS: usize = 256 + GUARD_WORDS;
+const HB_WORDS: usize = 768 + GUARD_WORDS;
+const LOAD_WORDS: usize = 256 + GUARD_WORDS;
+static mut IDLE_STACK: Stack<IDLE_WORDS> = Stack([0; IDLE_WORDS]);
+static mut HB_STACK: Stack<HB_WORDS> = Stack([0; HB_WORDS]);
+static mut LOAD_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+static mut PING_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+#[cfg(feature = "overflow")]
+static mut SMASH_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+
+/// Bench build `overflow` (#754): 200 ms after start this thread recurses with 64 B per frame until it runs into its
+/// stack's guard. Pass: `c6 FAULT stack overflow thread=smash`, then a watchdog reset; never silent corruption.
+#[cfg(feature = "overflow")]
+fn smash() -> ! {
+    #[inline(never)]
+    fn deeper(n: u32) -> u32 {
+        // a bound the compiler cannot see through: the recursion ends only at the guard
+        if core::hint::black_box(n) == u32::MAX {
+            return 0;
+        }
+        let mut buf = [0u32; 16];
+        buf[(n % 16) as usize] = n;
+        core::hint::black_box(&mut buf);
+        buf[0].wrapping_add(deeper(n.wrapping_add(1))).wrapping_add(buf[15])
+    }
+    threads::sleep_ms(200);
+    let n = deeper(0);
+    core::hint::black_box(n);
+    loop {
+        threads::sleep_ms(1000);
+    }
+}
 
 /// The wait-queue self-test (the primitive esp-radio's semaphores, queues and timers sit on): ping notifies pong's
 /// queue every 100 ms and waits on its own with a 50 ms deadline; pong waits without one and answers. `IPC_SENT`,
@@ -153,21 +184,50 @@ fn pong() -> ! {
 
 /// # Safety
 /// `p` is a static stack handed out once.
-unsafe fn stack<const N: usize>(p: *mut [u32; N]) -> &'static mut [u32] {
+unsafe fn stack<const N: usize>(p: *mut Stack<N>) -> &'static mut [u32] {
     // SAFETY: as the caller promises: the only reference to that static, ever.
-    unsafe { &mut *p }
+    unsafe { &mut (*p).0 }
 }
 
 /// Spawn the threads, arm the tick and MWDT0, and run them; without a working tick, the single-threaded loop.
 fn sched_start(con: &mut Uart) -> ! {
     // SAFETY: before any thread runs, interrupts off; each static stack is handed out exactly once, here.
     let ok = unsafe {
-        threads::spawn(stack(&raw mut IDLE_STACK), idle, None).is_some()
-            && threads::spawn(stack(&raw mut LOAD_STACK), load, Some(1)).is_some()
-            && threads::spawn(stack(&raw mut HB_STACK), heartbeat, Some(3)).is_some()
-            && threads::spawn(stack(&raw mut PING_STACK), ping, Some(2)).is_some()
-            && threads::spawn(stack(&raw mut PONG_STACK), pong, Some(2)).is_some()
+        threads::spawn(stack(&raw mut IDLE_STACK), "idle", idle, None).is_some()
+            && threads::spawn(stack(&raw mut LOAD_STACK), "load", load, Some(1)).is_some()
+            && threads::spawn(stack(&raw mut HB_STACK), "hb", heartbeat, Some(3)).is_some()
+            && threads::spawn(stack(&raw mut PING_STACK), "ping", ping, Some(2)).is_some()
+            && threads::spawn(stack(&raw mut PONG_STACK), "pong", pong, Some(2)).is_some()
     };
+    #[cfg(feature = "overflow")]
+    // SAFETY: as above.
+    let ok = ok && unsafe { threads::spawn(stack(&raw mut SMASH_STACK), "smash", smash, Some(2)).is_some() };
+    // after every spawn (they fill the stacks, guards included), before the first thread runs
+    // SAFETY: interrupts off, no thread started.
+    let g = unsafe { threads::install_guards() };
+    con.puts("c6 guards: pmpcfg as found ");
+    for w in g.cfg_found {
+        con.hex32(w);
+        con.put(b' ');
+    }
+    match g.error {
+        None => {
+            con.dec(g.installed as u32);
+            con.puts(" stacks guarded from pmp entry ");
+            con.dec(g.first as u32);
+            con.puts(", ");
+            con.dec(lichen_c6_sched::guard::GUARD);
+            con.line(" B each, locked");
+        }
+        Some(e) => {
+            con.puts("FAIL ");
+            con.line(match e {
+                lichen_c6_sched::guard::PlanError::Layout(_) => "a stack is not guard-aligned",
+                lichen_c6_sched::guard::PlanError::Overlap(_) => "stacks overlap",
+                lichen_c6_sched::guard::PlanError::Entries => "no free pmp entries",
+            });
+        }
+    }
     let t = tick::init();
     con.puts("c6 sched: tick ");
     con.dec(tick::HZ);
@@ -193,6 +253,9 @@ fn sched_start(con: &mut Uart) -> ! {
     con.puts(" ms, mwdt0 ");
     con.dec(lichen_c6_sched::wdt::MWDT0_TIMEOUT_MS);
     con.puts(" ms and rwdt 1000 ms from the first tick");
+    if cfg!(feature = "overflow") {
+        con.puts(", OVERFLOW build: expect c6 FAULT stack overflow thread=smash at about 200 ms");
+    }
     con.line(if cfg!(feature = "starve") {
         ", STARVE build: expect an MWDT0 reset about 7 s from now, rst=7"
     } else {

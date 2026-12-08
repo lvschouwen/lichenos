@@ -66,6 +66,12 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
   XTAL / 20000), armed at the first tick: fed by the tick only while the idle thread ran within the last 2 s, so a
   thread that starves idle resets the chip about 7 s after idle last ran (reason 7). A dead tick resets through the
   RWDT instead. A stray interrupt line is masked and counted (`stray=`).
+- Stack guards (#754): before the first thread runs, each thread stack's and the kernel stack's lowest 256 B get a
+  locked no-access PMP entry (`c6 guards: ... N stacks guarded from pmp entry E`). Load and store access faults take
+  a fast path in the trap entry that never pushes a frame (the faulting `sp` may sit in a guard): `c6 FAULT stack
+  overflow thread=<name> addr .. mepc .. sp ..`, then interrupts stay off and the 1 s RWDT resets the chip (counted in
+  the crash-loop record). Bench build `--features overflow` (`target/kernel-c6-overflow.bin`): a `smash` thread
+  recurses into its guard 200 ms after start.
 - Wait queues (what esp-radio's semaphores, queues and timers sit on): `wait(queue, timeout_ms)` and `notify(queue)`
   by `ecall`; notify wakes the highest-priority waiter (the longest waiting among equals) and preempts if it outranks
   the running thread; deadlines never wake early. `set_priority` re-evaluates preemption.

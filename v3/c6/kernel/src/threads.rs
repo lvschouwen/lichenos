@@ -3,6 +3,7 @@
 //! scheduler state is touched in trap context (interrupts off) or before the first thread starts, so `K` needs no
 //! lock; threads read it only inside `irq_off`.
 use crate::{hw, tick};
+use lichen_c6_sched::guard::{self, Entry, GUARD};
 use lichen_c6_sched::{wdt::IdleWatch, Sched, Tid, MAX_THREADS, STACK_FILL};
 
 /// The trap frame (start.S): word 0 mepc, word i register xi, `MSTATUS` mstatus; 16-byte aligned.
@@ -40,6 +41,11 @@ pub struct Kernel {
     pub idle_flag: bool,
     /// Interrupts on a line nobody enabled (the line is masked at the first one).
     pub stray: u32,
+    /// Each thread's name, for the stack-overflow line.
+    names: [&'static str; MAX_THREADS],
+    /// The installed guards (#754): one per thread stack in slot order, then the kernel stack's; `n_guards` used.
+    guards: [Entry; MAX_THREADS + 1],
+    n_guards: usize,
     mwdt0_armed: bool,
 }
 
@@ -55,6 +61,9 @@ static K: KCell = KCell(core::cell::UnsafeCell::new(Kernel {
     watch: IdleWatch::new(),
     idle_flag: false,
     stray: 0,
+    names: [""; MAX_THREADS],
+    guards: [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1],
+    n_guards: 0,
     mwdt0_armed: false,
 }));
 
@@ -102,7 +111,7 @@ pub fn snapshot() -> (lichen_c6_sched::Stats, IdleWatch, u64, u32, [Option<usize
 ///
 /// # Safety
 /// Before `start` (no thread runs, interrupts off); `stack` is used by nothing else, ever.
-pub unsafe fn spawn(stack: &'static mut [u32], entry: fn() -> !, prio: Option<u8>) -> Option<Tid> {
+pub unsafe fn spawn(stack: &'static mut [u32], name: &'static str, entry: fn() -> !, prio: Option<u8>) -> Option<Tid> {
     // SAFETY: as the caller promises.
     let k = unsafe { k() };
     let t = match prio {
@@ -128,12 +137,162 @@ pub unsafe fn spawn(stack: &'static mut [u32], entry: fn() -> !, prio: Option<u8
         f.add(MSTATUS / 4).write(MSTATUS_THREAD);
     }
     k.sp[t.0 as usize] = frame;
-    k.stacks[t.0 as usize] = (lo, stack.len());
+    // the high-water scan starts above the guard: a read of the guard faults once it is installed (#754)
+    let g = GUARD as usize;
+    k.stacks[t.0 as usize] = (lo + g, stack.len() - g / 4);
+    k.names[t.0 as usize] = name;
     Some(t)
 }
 
 unsafe extern "C" {
     fn k_resume(frame: usize) -> !;
+    /// link.ld: the kernel stack's low end (256-aligned, 16 KB).
+    static _stack_bottom: u8;
+}
+
+/// The kernel stack's size (link.ld `. += 16K`).
+const KSTACK: u32 = 16 * 1024;
+
+/// What `install_guards` found and did, for the kernel's line.
+pub struct GuardReport {
+    pub cfg_found: [u32; 4],
+    pub installed: usize,
+    pub first: usize,
+    pub error: Option<guard::PlanError>,
+}
+
+/// One locked no-access PMP entry over the lowest `GUARD` bytes of every thread stack and of the kernel stack (#754,
+/// lichen_c6_sched::guard). After every `spawn` (which fills the stacks, guards included) and before `start`; the
+/// entries hold until the next reset. Entries the ROM left in use are skipped.
+///
+/// # Safety
+/// Before `start`, interrupts off; nothing reads or writes the guard words afterwards (the high-water scan starts
+/// above them).
+pub unsafe fn install_guards() -> GuardReport {
+    // SAFETY: as the caller promises.
+    let k = unsafe { k() };
+    let cfg_found = [pmpcfg_read(0), pmpcfg_read(1), pmpcfg_read(2), pmpcfg_read(3)];
+    let mut cfg = [0u8; guard::PMP_ENTRIES];
+    for (i, b) in cfg.iter_mut().enumerate() {
+        *b = (cfg_found[i / 4] >> ((i % 4) * 8)) as u8;
+    }
+    let mut stacks = [(0u32, 0u32); MAX_THREADS + 1];
+    let mut n = 0;
+    for i in 0..MAX_THREADS {
+        let (above, words) = k.stacks[i];
+        if words > 0 {
+            stacks[n] = ((above - GUARD as usize) as u32, (words * 4) as u32 + GUARD);
+            n += 1;
+        }
+    }
+    stacks[n] = (&raw const _stack_bottom as u32, KSTACK);
+    n += 1;
+    let mut plan = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1];
+    if let Err(e) = guard::plan(&stacks[..n], &cfg, &mut plan) {
+        return GuardReport { cfg_found, installed: 0, first: 0, error: Some(e) };
+    }
+    for e in &plan[..n] {
+        pmpaddr_write(e.index, e.pmpaddr);
+        let w = e.index / 4;
+        pmpcfg_write(w, guard::cfg_word_with(pmpcfg_read(w), e.index, guard::CFG_GUARD));
+    }
+    k.guards = plan;
+    k.n_guards = n;
+    GuardReport { cfg_found, installed: n, first: plan[0].index, error: None }
+}
+
+fn pmpcfg_read(w: usize) -> u32 {
+    let v: u32;
+    // SAFETY: reads a pmpcfg CSR (0x3A0..0x3A3).
+    unsafe {
+        match w {
+            0 => core::arch::asm!("csrr {0}, 0x3a0", out(reg) v, options(nomem, nostack)),
+            1 => core::arch::asm!("csrr {0}, 0x3a1", out(reg) v, options(nomem, nostack)),
+            2 => core::arch::asm!("csrr {0}, 0x3a2", out(reg) v, options(nomem, nostack)),
+            _ => core::arch::asm!("csrr {0}, 0x3a3", out(reg) v, options(nomem, nostack)),
+        }
+    }
+    v
+}
+
+fn pmpcfg_write(w: usize, v: u32) {
+    // SAFETY: writes a pmpcfg CSR; only the guard entries' bytes change (cfg_word_with keeps the others).
+    unsafe {
+        match w {
+            0 => core::arch::asm!("csrw 0x3a0, {0}", in(reg) v, options(nostack)),
+            1 => core::arch::asm!("csrw 0x3a1, {0}", in(reg) v, options(nostack)),
+            2 => core::arch::asm!("csrw 0x3a2, {0}", in(reg) v, options(nostack)),
+            _ => core::arch::asm!("csrw 0x3a3, {0}", in(reg) v, options(nostack)),
+        }
+    }
+}
+
+/// pmpaddr0..15 are CSRs 0x3B0..0x3BF; the CSR number is an immediate, hence one arm per entry.
+fn pmpaddr_write(i: usize, v: u32) {
+    macro_rules! w {
+        ($($n:literal => $csr:literal),*) => {
+            match i {
+                $($n => core::arch::asm!(concat!("csrw ", $csr, ", {0}"), in(reg) v, options(nostack)),)*
+                _ => {}
+            }
+        };
+    }
+    // SAFETY: writes the address of one PMP entry before its cfg byte enables (and locks) it.
+    unsafe {
+        w!(0 => "0x3b0", 1 => "0x3b1", 2 => "0x3b2", 3 => "0x3b3", 4 => "0x3b4", 5 => "0x3b5", 6 => "0x3b6",
+           7 => "0x3b7", 8 => "0x3b8", 9 => "0x3b9", 10 => "0x3ba", 11 => "0x3bb", 12 => "0x3bc", 13 => "0x3bd",
+           14 => "0x3be", 15 => "0x3bf")
+    }
+}
+
+/// A load or store access fault (start.S's fast path: it never pushes a frame, since the faulting thread's `sp` may
+/// sit in its guard): name the stack whose guard was hit, or report the access. Then stop with interrupts off: the
+/// tick stops feeding the 1 s RWDT and the chip resets, the stage counting it as a watchdog reset (crash-loop record).
+#[no_mangle]
+extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
+    use boot_core::console::Console;
+    let (mepc, mtval): (u32, u32);
+    // SAFETY: reads mepc and mtval of this trap (nothing nests).
+    unsafe {
+        core::arch::asm!("csrr {0}, mepc", "csrr {1}, mtval", out(reg) mepc, out(reg) mtval, options(nomem, nostack))
+    };
+    // SAFETY: trap context, interrupts off, and no other reference to the kernel state is live (k_trap did not run).
+    let k = unsafe { k() };
+    let mut con = hw::Uart;
+    con.puts("\nc6 FAULT ");
+    match guard::guard_of(&k.guards[..k.n_guards], mtval) {
+        Some(g) => {
+            con.puts("stack overflow thread=");
+            // the guards are in slot order of the live threads, then the kernel stack
+            let live: [usize; MAX_THREADS] = core::array::from_fn(|i| i);
+            let mut seen = 0;
+            let mut name = "kernel";
+            for i in live {
+                if k.stacks[i].1 > 0 {
+                    if seen == g {
+                        name = k.names[i];
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+            con.puts(name);
+        }
+        None => con.puts(if cause == 7 { "store access" } else { "load access" }),
+    }
+    con.puts(" addr ");
+    con.hex32(mtval);
+    con.puts(" mepc ");
+    con.hex32(mepc);
+    con.puts(" sp ");
+    con.hex32(sp);
+    con.puts(" thread ");
+    con.dec(k.sched.current().0 as u32);
+    con.put(b'\n');
+    loop {
+        // SAFETY: wfi has no memory effect.
+        unsafe { core::arch::asm!("wfi") };
+    }
 }
 
 /// Run the threads: the scheduler picks the first one and its frame is resumed (MIE comes on with its mstatus).
