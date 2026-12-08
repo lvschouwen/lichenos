@@ -34,6 +34,19 @@ mod input;
 mod procmgr;
 mod serve;
 mod status;
+#[cfg(not(feature = "test-apps"))]
+mod svc;
+/// The test-apps images (health-bench, gfx-bench) start no services: they sit at the loaded-image window's edge, and the
+/// ELF reader and SHA-256 behind `svc` would not fit (#782). Their stand-in is this no-op.
+#[cfg(feature = "test-apps")]
+mod svc {
+    use crate::sched::Kernel;
+    use crate::smp::Link;
+    pub(super) fn boot(_: &mut Kernel) {}
+    pub(super) fn poll(_: &mut Link) {}
+    pub(super) fn on_service(_: &mut Link, _: usize, _: u32, _: u32) {}
+    pub(super) fn on_end(_: usize) {}
+}
 pub(crate) mod system;
 
 pub use boot::run;

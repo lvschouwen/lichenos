@@ -54,7 +54,7 @@ Boot-time cost (estimate): 1 to 2 MB/s effective over SPI1, so about 0.1 s for f
 
 ### 5.1 Service binding
 
-Today `SVC_CONNECT(id)` reaches only in-kernel services (`kernel/src/ipc.rs` `Svc`, #757's `Pair`). **Delta:** a router binding `id -> (place, generation)`, set only by the kernel when it starts the role's process. The kernel creates the endpoint and puts its receive handle at a fixed slot. A client's `SVC_CONNECT` becomes a connection to it, with the existing queueing and `PEER_CLOSED` notices. No syscall claims a service id.
+Today `SVC_CONNECT(id)` reaches only in-kernel services (`kernel/src/ipc.rs` `Svc`, #757's `Pair`). **Delta:** a router binding `id -> (place, generation)`, set only by the kernel when it starts the role's process. The kernel creates the endpoint and passes its receive handle in the first argument (a0: a handle value carries a generation, so it is not a constant slot). A client's `SVC_CONNECT` becomes a connection to it, with the existing queueing and `PEER_CLOSED` notices. No syscall claims a service id.
 
 **Caller identity:** `IpcDesc` attests `out_pid` and `out_caps`, not origin. **Delta:** a `recv` flag for `Origin::System` from the caller's grant, replacing fs's `origin(pid)` place guess. The per-app scope `/lichen/apps/<id>` is #634 inc2's.
 

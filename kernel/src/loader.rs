@@ -92,6 +92,8 @@ pub struct Prepared {
     pub heap: Heap,
     pub image_len: usize,
     pub view: lichen_kcore::view::View,
+    /// A system service (`reaper::prepare_system`): `install` gives it a receive endpoint, its handle in a0.
+    pub svc: bool,
 }
 
 /// Make `p` process `i`, Ready with `args` in a0..a3. Refused (and `p` handed back) while slot `i` holds a live process
@@ -100,6 +102,7 @@ pub struct Prepared {
 // The Prepared goes back to the caller on a refusal: its view must still reach `pmp::view_dropped` on its hart.
 #[allow(clippy::result_large_err)]
 pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Result<(), Prepared> {
+    let svc = p.svc;
     if i >= crate::sched::MAX_PROCS || k.procs[i].state.alive() || k.calls.busy(i) || k.ipc.busy(i) {
         return Err(p);
     }
@@ -125,9 +128,33 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
         ..Pcb::EMPTY
     };
     start(k, i, p.grant);
+    if svc && !give_receive_end(k, i) {
+        // no endpoint left: the service ends at once and the supervisor counts it as a failed start
+        crate::sched::end_proc(k, i, crate::sched::End::Killed);
+    }
     // The slot may be the current one (its process just ended): its view must be loaded before U runs again.
     k.reload = true;
     Ok(())
+}
+
+/// A service's receive end (ADR-001 5.1): a fresh endpoint in process `i`'s table, its handle value in a0. The value
+/// carries a generation, so it is not a constant: the process reads it from its first argument.
+#[cfg(feature = "esp32p4")]
+fn give_receive_end(k: &mut Kernel, i: usize) -> bool {
+    let h = k.objects.ep_create(i, &mut k.handles);
+    if h < 0 {
+        return false;
+    }
+    k.procs[i].ctx.regs[10] = h as usize;
+    true
+}
+
+/// The router id of the endpoint `install` gave service process `i`, and the process's pid: what core 0 binds the
+/// service id to (`Router::bind_service`). None when the process has no such handle (it ended at once).
+#[cfg(feature = "esp32p4")]
+pub fn receive_end(k: &Kernel, i: usize) -> Option<(u32, u32)> {
+    let o = k.handles.get(i, k.procs[i].ctx.regs[10])?;
+    (o.kind == lichen_abi::rights::Kind::Endpoint).then(|| (k.objects.ep_id(o.object), k.procs[i].pid))
 }
 
 /// The hand-off cells, by core 1 process index (#659 W2 A): a `View` is neither Copy nor small, so it does not travel
@@ -210,18 +237,23 @@ fn request(k: &mut Kernel, m: crate::smp::Msg) -> [u32; 6] {
         let code = if m.op == smp::OP_SNAP { lichen_kcore::life::SNAP_BAD } else { CTL_BAD };
         return [m.a[0], code, 0, 0, 0, 0];
     }
+    let mut bound = (0u32, 0u32);
     let code = match m.op {
         smp::OP_START => match take(i) {
             None => CTL_EMPTY,
-            Some(p) => match install(k, i, p, core::array::from_fn(|n| m.a[1 + n] as usize)) {
-                Ok(()) => {
+            Some(p) => match (p.svc, install(k, i, p, core::array::from_fn(|n| m.a[1 + n] as usize))) {
+                (svc, Ok(())) => {
+                    // a service's endpoint and pid go to core 0 in the reply, which binds its service id
+                    if let (true, Some((ep, pid))) = (svc, receive_end(k, i)) {
+                        bound = (ep, pid);
+                    }
                     // Code core 0 loaded since this hart last ran must be fetched fresh: core 0 synced both ICaches
                     // (`psram::load_image`), fence.i is the fetching hart's own.
                     // SAFETY: fence.i only orders this hart's instruction fetch after earlier stores.
                     unsafe { core::arch::asm!(".option push", ".option arch, +zifencei", "fence.i", ".option pop") };
                     CTL_OK
                 }
-                Err(p) => {
+                (_, Err(p)) => {
                     // Refused: its view still goes through this hart's drop hook, or the owner stays ViewLive and
                     // its blocks are never reaped.
                     k.reload = true;
@@ -243,7 +275,7 @@ fn request(k: &mut Kernel, m: crate::smp::Msg) -> [u32; 6] {
         }
         _ => CTL_BAD,
     };
-    [m.a[0], code, 0, 0, 0, 0]
+    [m.a[0], code, bound.0, bound.1, 0, 0]
 }
 
 #[cfg(feature = "esp32p4")]

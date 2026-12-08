@@ -508,6 +508,14 @@ pub mod serve {
         hub.router.unbind_service(service, ep, &mut hub.svc, &mut port);
     }
 
+    /// The kernel binds service id `service` to endpoint `ep` of the process `pid` it started at place `place`
+    /// (ADR-001 5.1). False: the id is bound already, or no such endpoint or place.
+    #[cfg_attr(feature = "test-apps", allow(dead_code))]
+    pub fn bind(service: u16, ep: u32, place: usize, pid: u32) -> bool {
+        // SAFETY: as `request`: core 0's thread context, the reference ends with this call.
+        unsafe { hub() }.router.bind_service(service, ep, place, pid)
+    }
+
     /// Between mailbox polls: refused answers again, then the services' deferred replies and signals.
     pub fn poll(l: &mut Link) {
         // SAFETY: core 0's service loop; the reference ends with this call.
