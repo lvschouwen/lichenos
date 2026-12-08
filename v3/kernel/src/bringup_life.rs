@@ -611,8 +611,8 @@ mod stage {
 
     /// #755: an SD app holding the SD half of the heap band (the rogue, SD_HEAP_MAX, spinning) leaves the next SD heap
     /// grant (worker 0's image started as an SD app) no room: refused `HeapBudget` at start, nothing held. A system
-    /// grant of the largest size then starts in the system half. Workers 0 and 1 stop first (an SD app never takes the
-    /// last `RESERVED_SYSTEM_PLACES` places, and the eight workers leave only two), and run on as before afterwards.
+    /// grant of the largest size then starts in the system half. Worker 0 stops first (its place is the one the refused
+    /// and the system starts use) and runs on as before afterwards.
     fn heap_sd_row(t: &mut Tally, d: &mut Driver, m1: Mem) {
         use lichen_abi::manifest::{Origin, SD_HEAP_MAX};
         begin("life.heap_sd");
@@ -620,17 +620,17 @@ mod stage {
             d.freed &= !(1 << i);
             d.kill(i) && d.end_and_reap(i) == Some(End::Killed)
         };
-        let made_room = stop(d, 0) && stop(d, 1);
+        let made_room = stop(d, 0);
         let rogue_args = [rogue::HEAP, SD_HEAP_MAX as usize, rogue::HEAP_SPIN, 0];
         let sd = d.start_with(ROGUE, "rogue", rogue_args, heap_grant(SD_HEAP_MAX, Origin::Sd));
         let refused = reaper::start_with(d.l, 0, NAMES[0], IMAGES[0], [0; 4], heap_grant(2 << 20, Origin::Sd));
         let budget = refused == Err(reaper::StartError::HeapBudget);
         let sys = d.start_with(0, NAMES[0], [0; 4], heap_grant(SD_HEAP_MAX, Origin::System));
-        // while both ran: the workers less two places, plus two places with an 8 MB heap block each
+        // while both ran: the workers (place 0 restarted), plus the rogue's two blocks and two 8 MB heap blocks
         let during = reaper::mem();
-        let held = Mem { bytes: m1.bytes + 2 * SD_HEAP_MAX as usize, blocks: m1.blocks + 2 };
+        let held = Mem { bytes: m1.bytes + QUOTA + 2 * SD_HEAP_MAX as usize, blocks: m1.blocks + 4 };
         let ended = stop(d, 0) && stop(d, ROGUE);
-        let back = d.start(0, NAMES[0], [0; 4]) && d.start(1, NAMES[1], [0; 4]);
+        let back = d.start(0, NAMES[0], [0; 4]);
         let m = reaper::mem();
         let ok = made_room && sd && budget && sys && during == held && ended && back && m == m1;
         record(
