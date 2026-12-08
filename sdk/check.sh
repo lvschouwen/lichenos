@@ -42,19 +42,19 @@ step "example apps, in tree"
 (cd examples && cargo build --locked -q --release)
 pack "$PWD/examples/target"
 
-step "the default link place is an SD place the kernel's ELF loader takes (#634): place 4, flat image = objcopy's"
+step "the default link place is an SD place the kernel's ELF loader takes (#634): place 8, flat image = objcopy's"
 (cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
   "sdk/examples/target/$TARGET/release/hello" "sdk/examples/target/$TARGET/release/hello.bin")
 
-step "example app at another load address (P4 PSRAM place 5, via the environment)"
-(cd examples && LICHEN_APP_TEXT=0x483A0000 LICHEN_APP_DATA=0x486A0000 LICHEN_APP_LEN=0x10000 \
+step "example app at another load address (P4 PSRAM place 9, via the environment)"
+(cd examples && LICHEN_APP_TEXT=0x48420000 LICHEN_APP_DATA=0x48720000 LICHEN_APP_LEN=0x10000 \
   cargo build --locked -q --release --target-dir "$PWD/../target/slot")
 "$SYSROOT_BIN/llvm-objcopy" -O binary "target/slot/$TARGET/release/hello" target/slot/hello.bin
 slot=$(cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- target/slot/$TARGET/release/hello target/slot/hello.bin)
 echo "$slot"
-grep -q 'at 0x483a0000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
+grep -q 'at 0x48420000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
 
-step "the kernel's ELF loader takes that app at place 5 too (#634)"
+step "the kernel's ELF loader takes that app at place 9 too (#634)"
 (cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
   "sdk/target/slot/$TARGET/release/hello" sdk/target/slot/hello.bin)
 

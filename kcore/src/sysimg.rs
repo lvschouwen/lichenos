@@ -19,7 +19,7 @@
 //!   20 length     u32      image length in bytes, not 0
 //!   24 sha256     [u8; 32] of exactly those `length` bytes
 //!   56 role       u8       0 CoreApp, 1 Service
-//!   57 place      u8       link place: window 0 one of procman::SYSTEM_PLACES (0-3), window 1 below palloc::SYS_PLACES (4)
+//!   57 place      u8       link place: window 0 one of procman::CORE_APP_PLACES (0-3), window 1 below palloc::SYS_PLACES (4)
 //!   58 service    u16      the service id for role 1; 0 for role 0
 //!   60 caps       u32      the capabilities the process gets (no manifest cut: the entry is the grant)
 //!   64 services   u32      the service mask it may connect to
@@ -103,8 +103,10 @@ pub enum TableError {
     /// An empty or non-UTF-8 name, or a zero length.
     Name,
     /// The role does not fit the window (a service in the app window, a core app in the system window), or the place
-    /// is outside its window's places (`procman::SYSTEM_PLACES`, `palloc::SYS_PLACES`).
+    /// is outside its window's places (`procman::CORE_APP_PLACES`, `palloc::SYS_PLACES`).
     Place,
+    /// More `Service` entries than the process table has service indices (`procman::SERVICE_SLOTS`).
+    Services,
     /// `offset + length` wraps a u32.
     Range,
     /// Two entries share a name, a place in one window, or a service id.
@@ -160,8 +162,13 @@ impl<'a> SysTable<'a> {
             return Err(TableError::Size);
         }
         let t = SysTable { bytes, count };
+        let mut services = 0;
         for i in 0..count {
             let e = t.decode(i)?;
+            services += matches!(e.role, Role::Service(_)) as usize;
+            if services > crate::procman::SERVICE_SLOTS {
+                return Err(TableError::Services);
+            }
             for j in 0..i {
                 let o = t.decode(j)?;
                 let same_service = matches!((e.role, o.role), (Role::Service(a), Role::Service(b)) if a == b);
@@ -232,7 +239,7 @@ impl<'a> SysTable<'a> {
         // a service runs in the system window, a core app at one of the system places of the app window (rev-782a M1)
         let place_ok = match (role, window) {
             (Role::CoreApp, Window::App) => {
-                crate::procman::SYSTEM_PLACES & 1u32.checked_shl(e[57] as u32).unwrap_or(0) != 0
+                crate::procman::CORE_APP_PLACES & 1u32.checked_shl(e[57] as u32).unwrap_or(0) != 0
             }
             (Role::Service(_), Window::System) => (e[57] as usize) < crate::palloc::SYS_PLACES,
             _ => false,
@@ -262,7 +269,48 @@ impl<'a> SysTable<'a> {
     }
 }
 
+/// The bundle's first 12 bytes (build tooling `tools/sysbundle.py`, read by bench/src/bundle.rs): "LSYB", u16 version 1,
+/// u16 image count, u32 total length (header block included). The rest of the 4 KiB header block is 0xFF.
+pub const BUNDLE_MAGIC: [u8; 4] = *b"LSYB";
+pub const BUNDLE_VERSION: u16 = 1;
+/// Where the bundle starts inside a kernel slot (ADR-001 Q1) and how big its header block is.
+pub const BUNDLE_OFFSET: u32 = 0x4_0000;
+pub const BUNDLE_HEADER: usize = 0x1000;
+
+/// Whether `head` (the first bytes at `BUNDLE_OFFSET`) is a bundle header: `Some(total length)`. Erased flash (0xFF),
+/// zeros, a stale or other version, a length below the header block or past `room`, and a table that names more
+/// images than the header says are all "no bundle": no services, never a fault.
+pub fn bundle_len(head: &[u8], room: u32) -> Option<u32> {
+    let h = head.get(..12)?;
+    if h[..4] != BUNDLE_MAGIC || u16::from_le_bytes([h[4], h[5]]) != BUNDLE_VERSION {
+        return None;
+    }
+    let total = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+    (total >= BUNDLE_HEADER as u32 && total <= room).then_some(total)
+}
+
 impl SysImage<'_> {
+    /// `verify` for image bytes already read (the kernel reads one image from flash at a time): length and SHA-256.
+    pub fn verify_bytes(&self, img: &[u8]) -> Result<(), VerifyError> {
+        if img.len() != self.length as usize {
+            return Err(VerifyError::Range);
+        }
+        if Sha256::digest(img).as_slice() != self.sha256 {
+            return Err(VerifyError::Hash);
+        }
+        Ok(())
+    }
+
+    /// What the process runs with: the entry only, never its manifest (invariant 2, ADR section 6).
+    pub fn grant(&self) -> crate::grant::Grant {
+        crate::grant::Grant {
+            origin: lichen_abi::manifest::Origin::System,
+            caps: self.caps,
+            limits: self.limits,
+            services: self.services,
+        }
+    }
+
     /// This image's bytes inside `bundle`, bounds checked (a stale or short bundle gives `Range`, never a fault).
     pub fn bytes<'b>(&self, bundle: &'b [u8]) -> Result<&'b [u8], VerifyError> {
         let end = (self.offset as usize).checked_add(self.length as usize).ok_or(VerifyError::Range)?;

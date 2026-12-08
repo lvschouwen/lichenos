@@ -2,9 +2,9 @@
 //! whatever the bytes, `parse` and `load` never panic, and an accepted file writes only inside its image.
 //!
 //! Fixtures, made by `regen.sh` (host paths remapped, debug info stripped, then `-O binary` for the .bin), both linked
-//! for place 4, an SD place (`LICHEN_APP_TEXT=0x48380000 LICHEN_APP_DATA=0x48680000 LICHEN_APP_LEN=0x10000`):
-//! - `hello-place4`: `sdk/examples` `hello`, three PT_LOADs (header, text, rodata), no data.
-//! - `data-place4`: `fixture_data.rs`, initialised and zeroed statics: a `.data` PT_LOAD whose load address is in text
+//! for place 8, the first SD place (`LICHEN_APP_TEXT=0x48400000 LICHEN_APP_DATA=0x48700000 LICHEN_APP_LEN=0x10000`):
+//! - `hello-place8`: `sdk/examples` `hello`, three PT_LOADs (header, text, rodata), no data.
+//! - `data-place8`: `fixture_data.rs`, initialised and zeroed statics: a `.data` PT_LOAD whose load address is in text
 //!   and its address in data, and a `.bss` PT_LOAD with no file bytes.
 //!
 //! The gate also checks the live `hello` against `objcopy` (`kcore/examples/elfcheck.rs` in sdk/check.sh).
@@ -18,13 +18,13 @@ use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 use proptest::prelude::*;
 use std::vec::Vec;
 
-const HELLO: &[u8] = include_bytes!("hello-place4.elf");
-const HELLO_BIN: &[u8] = include_bytes!("hello-place4.bin");
-const DATA: &[u8] = include_bytes!("data-place4.elf");
-const DATA_BIN: &[u8] = include_bytes!("data-place4.bin");
+const HELLO: &[u8] = include_bytes!("hello-place8.elf");
+const HELLO_BIN: &[u8] = include_bytes!("hello-place8.bin");
+const DATA: &[u8] = include_bytes!("data-place8.elf");
+const DATA_BIN: &[u8] = include_bytes!("data-place8.bin");
 
-fn slot4() -> Slot {
-    link_slot(4).unwrap()
+fn slot8() -> Slot {
+    link_slot(8).unwrap()
 }
 
 fn flat(f: &[u8], s: &Slot) -> Result<Vec<u8>, ElfError> {
@@ -37,21 +37,21 @@ fn flat(f: &[u8], s: &Slot) -> Result<Vec<u8>, ElfError> {
 
 #[test]
 fn the_sdk_fixtures_flatten_to_what_objcopy_makes() {
-    assert_eq!(flat(HELLO, &slot4()).unwrap(), HELLO_BIN);
-    assert_eq!(flat(DATA, &slot4()).unwrap(), DATA_BIN);
-    assert_eq!(text_base(DATA), Ok(0x4838_0000));
-    assert_eq!(sd_place_of(text_base(HELLO).unwrap()), Some(4));
-    let e = parse(DATA, &slot4()).unwrap();
+    assert_eq!(flat(HELLO, &slot8()).unwrap(), HELLO_BIN);
+    assert_eq!(flat(DATA, &slot8()).unwrap(), DATA_BIN);
+    assert_eq!(text_base(DATA), Ok(0x4840_0000));
+    assert_eq!(sd_place_of(text_base(HELLO).unwrap()), Some(8));
+    let e = parse(DATA, &slot8()).unwrap();
     assert_eq!(e.segments().len(), 5, "header, text, rodata, data, bss");
     let data = e.segments()[3];
-    assert_eq!((data.vaddr, data.paddr, data.filesz), (0x4868_0000, 0x4838_107C, 36), ".data: in data, loaded in text");
+    assert_eq!((data.vaddr, data.paddr, data.filesz), (0x4870_0000, 0x4840_107C, 36), ".data: in data, loaded in text");
     let bss = e.segments()[4];
-    assert_eq!((bss.vaddr, bss.filesz, bss.memsz), (0x4868_0024, 0, 256), ".bss: no file bytes");
+    assert_eq!((bss.vaddr, bss.filesz, bss.memsz), (0x4870_0024, 0, 256), ".bss: no file bytes");
 }
 
 #[test]
 fn an_sdk_app_loads_with_its_manifest_cut_to_the_sd_ceiling() {
-    let s = slot4();
+    let s = slot8();
     let mut out = std::vec![0u8; s.len];
     let a = load(HELLO, &s, Origin::Sd, &mut out).unwrap();
     assert_eq!(a.image_len, HELLO_BIN.len());
@@ -61,8 +61,8 @@ fn an_sdk_app_loads_with_its_manifest_cut_to_the_sd_ceiling() {
     assert_eq!(a.grant.origin, Origin::Sd);
     assert_eq!(a.grant.limits.heap_max, 16 * 1024);
     assert!(load(DATA, &s, Origin::Sd, &mut out).is_ok());
-    // Linked for place 4: refused at every other place.
-    for i in [0, 3, 5, 8, 15] {
+    // Linked for place 8: refused at every other place.
+    for i in [0, 3, 5, 9, 15] {
         let o = link_slot(i).unwrap();
         assert_eq!(load(HELLO, &o, Origin::Sd, &mut out).map(|_| ()), Err(AppError::Elf(ElfError::Window)), "{i}");
     }
@@ -224,7 +224,7 @@ fn reference(file: &File, s: &Slot) -> Vec<u8> {
 
 #[test]
 fn a_synthetic_sdk_file_loads_and_matches_the_reference() {
-    let s = slot4();
+    let s = slot8();
     let f = good(&s);
     let b = f.bytes();
     assert_eq!(flat(&b, &s).unwrap(), reference(&f, &s));
@@ -239,7 +239,7 @@ fn a_synthetic_sdk_file_loads_and_matches_the_reference() {
 /// Each refusal, from the field that causes it.
 #[test]
 fn each_bad_file_is_refused_for_its_reason() {
-    let s = slot4();
+    let s = slot8();
     let (t, d) = (s.text as u32, s.data as u32);
     let elf = |f: &File| parse(&f.bytes(), &s).map(|_| ());
     let with = |g: fn(&mut File)| {
@@ -376,7 +376,7 @@ proptest! {
         flips in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..8),
         cut in proptest::option::of(any::<prop::sample::Index>()),
     ) {
-        let s = slot4();
+        let s = slot8();
         let mut b = match which { 0 => good(&s).bytes(), 1 => HELLO.to_vec(), _ => DATA.to_vec() };
         for (i, v) in flips {
             let at = i.index(b.len());
@@ -393,7 +393,7 @@ proptest! {
     fn arbitrary_segment_fields_are_refused_or_load_in_bounds(
         ph in 0usize..6, field in 0usize..8, v in any::<u32>(), near in any::<bool>(),
     ) {
-        let s = slot4();
+        let s = slot8();
         let mut b = good(&s).bytes();
         let at = EHDR as usize + ph * PHDR as usize + 4 * field;
         // half the values near the windows, where acceptance is possible at all
@@ -405,7 +405,7 @@ proptest! {
     /// Random bytes behind a valid ELF identity and header prefix.
     #[test]
     fn random_tables_never_panic(tail in proptest::collection::vec(any::<u8>(), 0..512), phnum in 0u16..20) {
-        let s = slot4();
+        let s = slot8();
         let mut b = good(&s).bytes()[..EHDR as usize].to_vec();
         b[44..46].copy_from_slice(&phnum.to_le_bytes());
         b.extend_from_slice(&tail);
@@ -417,7 +417,7 @@ proptest! {
 /// The field fuzz above reaches acceptance, not only refusals: a share of single-field changes still loads.
 #[test]
 fn the_field_fuzz_reaches_accepted_files() {
-    let s = slot4();
+    let s = slot8();
     let base = good(&s).bytes();
     let mut ok = 0;
     for ph in 0..6 {
@@ -471,7 +471,7 @@ fn an_sd_file_in_any_system_place_is_refused() {
     assert_eq!(system_place_of(t + 0x1000), None);
     assert_eq!(system_place_of(t - 1), None);
     // an app place is no system place
-    assert_eq!(system_place_of(link_slot(4).unwrap().text), None);
+    assert_eq!(system_place_of(link_slot(8).unwrap().text), None);
 }
 
 /// #789: every system place enforces its own text and data size class. Data (`.data`, `.bss`) reaching exactly the end

@@ -39,8 +39,8 @@ fn the_generated_script_has_the_abi_and_the_default_slot() {
     assert!(ld.contains(&format!("LONG({})", lichen_abi::ABI_VERSION)), "the header's ABI word");
     assert!(ld.contains("LONG(_image_end) LONG(0x"), "the header's place len word (#749)");
     assert!(!ld.contains('@'), "every placeholder is filled");
-    // the environment may move the slot; the default is PSRAM place 4, an SD place (#634)
+    // the environment may move the slot; the default is PSRAM place 8, an SD place (#634)
     if std::env::var("LICHEN_APP_TEXT").is_err() {
-        assert!(ld.contains("ORIGIN = 0x48380000") && ld.contains("ORIGIN = 0x48680000"));
+        assert!(ld.contains("ORIGIN = 0x48400000") && ld.contains("ORIGIN = 0x48700000"));
     }
 }

@@ -88,6 +88,25 @@ impl Restarter {
         }
     }
 
+    /// The first start of an `Idle` role is under way: true once, then `started` or `ended` follows.
+    pub fn begin(&mut self) -> bool {
+        match self.state {
+            State::Idle => {
+                self.state = State::Starting;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A start `poll` or `begin` asked for cannot be tried yet (the place is not reaped, the flash or the allocator is
+    /// busy): try again at `at`, and it costs no restart. Only from `Starting`.
+    pub fn defer(&mut self, at: u64) {
+        if self.state == State::Starting {
+            self.state = State::Waiting { at };
+        }
+    }
+
     /// When the next restart is due, for a timer.
     pub const fn due(&self) -> Option<u64> {
         match self.state {

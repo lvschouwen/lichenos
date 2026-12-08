@@ -64,3 +64,23 @@ fn the_deadline_saturates() {
     r.ended(u64::MAX - 1);
     assert_eq!(r.due(), Some(u64::MAX));
 }
+
+#[test]
+fn a_deferred_start_costs_no_restart() {
+    let mut r = Restarter::new(Restart::Backoff);
+    assert!(r.begin());
+    assert!(!r.begin(), "once");
+    r.defer(50);
+    assert_eq!(r.restarts(), 0);
+    assert!(!r.poll(49) && r.poll(50));
+    r.started();
+    r.ended(60);
+    assert_eq!(r.due(), Some(1_060), "the first backoff is still 1 s");
+    assert!(r.poll(1_060));
+    r.defer(1_070); // the place is not reaped yet
+    assert!(r.poll(1_070));
+    r.started();
+    assert_eq!(r.restarts(), 1);
+    r.defer(5); // only a start in flight can be deferred
+    assert_eq!(r.state(), State::Running);
+}

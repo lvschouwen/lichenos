@@ -10,12 +10,12 @@ use std::vec::Vec;
 const N: usize = 10;
 const BUILTIN: &[&str] = &["home", "settings", "status", "updater"];
 
-/// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 4-9.
+/// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-9 (0-3 core apps, 4-7 services).
 #[test]
 fn may_install_keeps_sd_apps_off_system_places() {
     for i in 0..N + 2 {
         assert_eq!(may_install(Origin::System, i), i < N, "system at {i}");
-        assert_eq!(may_install(Origin::Sd, i), (4..N).contains(&i), "SD at {i}");
+        assert_eq!(may_install(Origin::Sd, i), (8..N).contains(&i), "SD at {i}");
     }
 }
 
@@ -52,26 +52,26 @@ fn sd() -> Grant {
 fn start_list_kill_and_reap() {
     let mut p = Procs::<N>::new();
     assert_eq!(p.begin(0, "home", grant(Origin::System, cap::ALL), BUILTIN), Ok(()));
-    assert_eq!(p.begin(4, "doom", sd(), BUILTIN), Ok(()));
+    assert_eq!(p.begin(8, "doom", sd(), BUILTIN), Ok(()));
     let rows: Vec<_> = p.list().collect();
     assert_eq!(rows.len(), 2);
-    assert_eq!((rows[1].place, rows[1].name, rows[1].phase), (4, "doom", Phase::Starting));
+    assert_eq!((rows[1].place, rows[1].name, rows[1].phase), (8, "doom", Phase::Starting));
     assert_eq!(rows[1].caps, cap::SPAWN, "the grant is the cut one");
     assert_eq!(rows[0].origin, Origin::System);
-    p.sent(4, 7).unwrap();
-    p.started(4, true, 7).unwrap();
-    assert_eq!(p.find("doom"), Some(4));
-    assert_eq!(p.kill(4), Ok(true));
-    assert_eq!(p.kill(4), Ok(false), "OP_KILL once");
-    p.ended(4, End::Killed).unwrap();
-    assert_eq!(p.list().find(|r| r.place == 4).map(|r| r.phase), Some(Phase::Reaping), "listed until its reap");
-    assert_eq!(p.reaped(4, Reap::Wait), Ok(false));
-    assert!(p.grant(4).is_some());
-    assert_eq!(p.reaped(4, Reap::Done { zeroed: true }), Ok(true));
+    p.sent(8, 7).unwrap();
+    p.started(8, true, 7).unwrap();
+    assert_eq!(p.find("doom"), Some(8));
+    assert_eq!(p.kill(8), Ok(true));
+    assert_eq!(p.kill(8), Ok(false), "OP_KILL once");
+    p.ended(8, End::Killed).unwrap();
+    assert_eq!(p.list().find(|r| r.place == 8).map(|r| r.phase), Some(Phase::Reaping), "listed until its reap");
+    assert_eq!(p.reaped(8, Reap::Wait), Ok(false));
+    assert!(p.grant(8).is_some());
+    assert_eq!(p.reaped(8, Reap::Done { zeroed: true }), Ok(true));
     assert_eq!(p.find("doom"), None);
-    assert_eq!(p.grant(4), None);
-    assert_eq!(p.begin(4, "doom", sd(), BUILTIN), Ok(()), "the place and the name are free again");
-    p.start_failed(4).unwrap();
+    assert_eq!(p.grant(8), None);
+    assert_eq!(p.begin(8, "doom", sd(), BUILTIN), Ok(()), "the place and the name are free again");
+    p.start_failed(8).unwrap();
     assert_eq!(p.find("doom"), None, "a failed start leaves nothing");
     p.start_failed(0).unwrap();
     assert!(p.book().settled());
@@ -80,7 +80,7 @@ fn start_list_kill_and_reap() {
 #[test]
 fn each_refused_start_leaves_nothing() {
     let mut p = Procs::<N>::new();
-    assert_eq!(p.begin(4, "home", sd(), BUILTIN), Err(ProcError::Shadow), "an SD app named like a built-in");
+    assert_eq!(p.begin(8, "home", sd(), BUILTIN), Err(ProcError::Shadow), "an SD app named like a built-in");
     assert_eq!(p.begin(0, "home", grant(Origin::System, 0), BUILTIN), Ok(()), "the built-in itself");
     assert_eq!(p.begin(1, "home", grant(Origin::System, 0), BUILTIN), Err(ProcError::Running(0)));
     assert_eq!(p.begin(5, "", sd(), BUILTIN), Err(ProcError::Name));
@@ -128,8 +128,8 @@ fn sd_apps_may_fill_every_sd_place() {
     for &i in &sd_places {
         assert_eq!(p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN), Ok(()), "SD app at place {i}");
     }
-    assert_eq!(sd_places.len(), 6);
-    assert_eq!(p.free(), 0);
+    assert_eq!(sd_places.len(), 2);
+    assert_eq!(p.free(), SERVICE_SLOTS, "only the services' indices are left");
 }
 
 /// rev-634 L2: an SD app's name is `[a-z0-9._-]`: case, spaces, invisible characters and escapes cannot dodge the
@@ -138,11 +138,11 @@ fn sd_apps_may_fill_every_sd_place() {
 fn sd_names_are_plain_lowercase() {
     let mut p = Procs::<N>::new();
     for bad in ["Home", "home ", "home\u{200b}", "h\x1b[2Jx", "caf\u{e9}", "a/b", ""] {
-        assert_eq!(p.begin(4, bad, sd(), BUILTIN), Err(ProcError::Name), "{bad:?}");
+        assert_eq!(p.begin(8, bad, sd(), BUILTIN), Err(ProcError::Name), "{bad:?}");
     }
     for good in ["doom", "my-app_2.0", "0"] {
-        assert_eq!(p.begin(4, good, sd(), BUILTIN), Ok(()), "{good}");
-        p.start_failed(4).unwrap();
+        assert_eq!(p.begin(8, good, sd(), BUILTIN), Ok(()), "{good}");
+        p.start_failed(8).unwrap();
     }
     assert_eq!(p.begin(0, "Home Screen", grant(Origin::System, 0), BUILTIN), Ok(()));
 }
