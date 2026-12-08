@@ -327,7 +327,7 @@ class PublishReview(Base):
         self.review("add", "12", "rev-12", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "main...main")
         path = o.review_path(12, "rev-12", self.orch)
         out = run(["bash", os.path.join(HERE, "publish-review.sh"), path], env=self.env)
-        self.assertEqual(out, "gh issue comment 12 -R lvschouwen/lichenos-why2025-badge --body-file %s" % path)
+        self.assertEqual(out, "gh issue comment 12 -R lvschouwen/lichenos --body-file %s" % path)
 
 
 if __name__ == "__main__":
