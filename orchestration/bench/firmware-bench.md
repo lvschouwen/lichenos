@@ -1,10 +1,11 @@
 # firmware-bench: the one badge holder (owner 2026-12-07, supersedes the `bench` teammate of #746)
 
-One persistent teammate, `firmware-bench`, owns the physical badge, its USB link to the Pi and the hardware queue.
+One persistent **Sonnet** teammate (owner 12-08), `firmware-bench`, owns the physical badge, its USB link to the Pi and the hardware queue.
 Main (the orchestrator) owns scheduling priority; firmware-bench owns execution. No other agent claims, resets, flashes
 or loads the badge: lanes compile, run host tests, QEMU and static checks, then send firmware-bench a request.
 
 ## Route
+- C6 reads allowed on `--send` (#732, #760): `c6 status|info|sdio|write c6img`, and `c6 log <1..120>`.
 - Claim: `tools/agent-bench.sh claim 746 120` (extend the same way before it lapses); `tools/agent-bench.sh 746 <verb>`
   for every badge verb, `tools/v3-load-ram.sh` for RAM runs. Binary: `~/.local/state/lichen-orch/bin/lichen-bench`.
 - Slot: wt-6 (detached on a v3 commit; reset it to the requested SHA for builds). Never build in a lane's slot.
@@ -25,9 +26,10 @@ compatibility and recovery notes (C6 bundle order, ABI, partition layout).
 - One failure does not stop the queue: report it to the requester and main, run the next independent job.
 - No blind retries of an unchanged image.
 
-## Report (to the requester and main)
-tested SHA + image sha256, PASS/FAIL per row with the quoted lines, metrics, failure evidence (log path), and the
-badge state after the run.
+## Report (to the requester and main; under ~150 words, structured)
+tested SHA + image sha256, PASS/FAIL per row with only the deciding line quoted, metrics, the log path (full logs stay
+on disk, never pasted), and the badge state after the run. No status pings between jobs; report when a job ends.
+Read only the tail or a grep of a log, never a whole build log.
 
 ## State record (survives /clear)
 `~/.local/state/lichen-orch/bench-state.md`: installed P4 slots (kernel_a/b SHA and boot state), stage version,
