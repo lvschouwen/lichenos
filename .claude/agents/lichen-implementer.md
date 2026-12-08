@@ -58,9 +58,15 @@ Commit locally with a conventional message referencing the issue (`feat(ui): ...
 ## v3 branches and records
 
 - On a v3 branch (based on origin/v3) the gate is `tools/gate/check.sh v3` or `./v3/check.sh`, not `firmware/build.sh`. v2 is paused.
-- Badge access (owner 12-07, #726), only when the brief says so, always as one plain command with the MAIN checkout's absolute path:
+- Badge access: by default you never touch the badge. The one badge holder is the bench teammate named in your brief (owner 12-07/12-08,
+  `orchestration/bench/firmware-bench.md`). Send it one request: issue, exact SHA, build profile or artefact + sha256, commands,
+  expected lines, pass/fail criteria, flash yes/no, recovery notes. Then carry on with hardware-free work while it runs.
+- Only when the brief explicitly makes you the badge holder (the bench teammate itself), as one plain command with the MAIN checkout's absolute path:
   - `tools/agent-bench.sh claim <issue> [min]`, then `tools/agent-bench.sh <issue> <verb> PORT ...` (write-region, read-region, run, load-ram, deploy, recover --image, loop, diag), then `release <issue>`. One agent holds the badge at a time; a refusal means wait or report, never route around it. Flashing, wiping and repartitioning are allowed; no backups, no restoring an older image, leave your latest image on. The binary is main's install from origin/v3: a lane that changes lichen-bench itself has main bench its new verbs.
   - `tools/v3-load-ram.sh` (#614) for RAM-only runs when you hold no claim.
   - Never eFuses: no espefuse, and no image of yours writes the eFuse controller (a review blocker).
+- Economy (owner 12-08): messages to main or a teammate stay under ~150 words and go to one recipient. Never paste a
+  whole build or bench log (tail or grep it; the log stays on disk). No status pings; report at a checkpoint, a
+  blocker or the end. Don't re-derive decisions the brief or issue already records, and don't scan the whole repo.
 - Keep your lane record current: `orchestration/tools/lane.py set <issue> owner=.. slot=.. branch=.. base=.. status=.. next=..`. Format: `orchestration/records.md`.
 - Commit a `wip(<scope>): ... (#n)` checkpoint whenever you have working progress, then `lane.py set <issue> checkpoint=<sha> status=wip-checkpoint next="<next step>"`. A wip commit is never merge-ready: squash or reword it and set `status=ready-for-review` at hand-back. A resumed agent starts from `recover.sh` and the lane's `checkpoint` and `next`.
