@@ -161,3 +161,49 @@ fn a_role_in_the_wrong_window_or_a_place_out_of_range_is_refused() {
     assert_eq!(place(entry("a", 0, IMG, 1, 3, 1, 255)), Err(TableError::Place));
     assert_eq!(place(entry("a", 0, IMG, 1, 3, 1, n - 1)), Ok(()));
 }
+
+#[test]
+fn a_bundle_header_must_be_a_real_one() {
+    let mut h = [0xFFu8; BUNDLE_HEADER];
+    assert_eq!(bundle_len(&h, 0x1_0000), None, "erased flash");
+    assert_eq!(bundle_len(&[0u8; 12], 0x1_0000), None, "zeros");
+    h[..12].copy_from_slice(&[b'L', b'S', b'Y', b'B', 1, 0, 2, 0, 0x00, 0x30, 0, 0]);
+    assert_eq!(bundle_len(&h, 0x1_0000), Some(0x3000));
+    assert_eq!(bundle_len(&h, 0x2FFF), None, "longer than the room");
+    assert_eq!(bundle_len(&h[..11], 0x1_0000), None, "short read");
+    h[4] = 2;
+    assert_eq!(bundle_len(&h, 0x1_0000), None, "another version");
+    h[4] = 1;
+    h[8..12].copy_from_slice(&0x800u32.to_le_bytes());
+    assert_eq!(bundle_len(&h, 0x1_0000), None, "no room for its own header block");
+}
+
+#[test]
+fn verify_bytes_and_the_entry_grant() {
+    let b = one();
+    let e = SysTable::parse(&b).unwrap().get(0).unwrap();
+    assert_eq!(e.verify_bytes(IMG), Ok(()));
+    assert_eq!(e.verify_bytes(b"image bytez"), Err(VerifyError::Hash));
+    assert_eq!(e.verify_bytes(&IMG[1..]), Err(VerifyError::Range));
+    let g = e.grant();
+    assert_eq!((g.caps, g.services, g.limits.heap_max), (0x30, 8, 0x4000));
+    assert_eq!(g.origin, lichen_abi::manifest::Origin::System);
+}
+
+#[test]
+fn more_services_than_service_indices_are_refused() {
+    use crate::procman::SERVICE_SLOTS;
+    let svcs = |n: usize| -> Vec<[u8; ENTRY_LEN]> {
+        (0..n).map(|i| entry(&std::format!("s{i}"), 0, IMG, 1, 10 + i as u16, 1, i as u8)).collect()
+    };
+    // (the system window has more places than there are service indices)
+    assert!(crate::palloc::SYS_PLACES >= SERVICE_SLOTS);
+    assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS))).unwrap().len(), SERVICE_SLOTS);
+    if crate::palloc::SYS_PLACES > SERVICE_SLOTS {
+        assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS + 1))).map(|_| ()), Err(TableError::Services));
+    }
+    // core apps do not count
+    let mut mixed = svcs(SERVICE_SLOTS);
+    mixed.push(entry("app", 0, IMG, 0, 0, 0, 0));
+    assert!(SysTable::parse(&table(&mixed)).is_ok());
+}

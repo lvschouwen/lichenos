@@ -23,9 +23,20 @@ use lichen_abi::svc::proc::NAME_MAX;
 
 /// The kernel's process slots (kernel `sched::MAX_PROCS`, asserted there): places past them never run.
 pub const PROC_SLOTS: usize = 10;
-/// The places system images are linked for, bit n = place n: #711's four core apps (home, settings, status, updater)
-/// at places 0-3. An SD app is never started there and never linked there (`elf::sd_place_of`, the SDK's place).
-pub const SYSTEM_PLACES: u32 = 0b1111;
+/// The places and process indices system images own, bit n = place n: #711's four core apps (home, settings, status,
+/// updater) at 0-3 and the services' indices (`SERVICE_BASE`). An SD app is never started there and never linked there
+/// (`elf::sd_place_of`; the SDK's default place is 8).
+/// The core apps' places (home, settings, status, updater) and, with the services' indices, everything an SD app never takes.
+pub const CORE_APP_PLACES: u32 = 0b1111;
+pub const SYSTEM_PLACES: u32 = CORE_APP_PLACES | SERVICE_INDICES;
+/// The process indices of the system services (#782, ADR-001): `SERVICE_SLOTS` of them from `SERVICE_BASE`, between the
+/// core apps (0-3) and the SD apps and groups (8-15, a whole 8-place group stays free). A service's index is its ordinal
+/// among the table's `Service` entries; its system place is the table's own. To move services (to 16-23 with a larger
+/// process table) change these two constants.
+pub const SERVICE_BASE: usize = 4;
+pub const SERVICE_SLOTS: usize = 4;
+pub const SERVICE_INDICES: u32 = ((1 << SERVICE_SLOTS) - 1) << SERVICE_BASE;
+const _: () = assert!(SERVICE_BASE + SERVICE_SLOTS <= 8, "services run into the group block at 8-15");
 const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
 /// The built-in core apps (#711) and the places their images are linked for: every one is a system place, so no SD
 /// app can ever hold a core app's place (rev-634b L2).

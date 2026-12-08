@@ -1,0 +1,139 @@
+//! The service supervisor (#782, ADR-001 section 6): which table entries run as services, in table order, and when
+//! each is (re)started. Pure bookkeeping: the kernel executes the actions (`Start`) on core 0 and reports back what
+//! happened, with the time; nothing here waits (invariant 12).
+//!
+//! A service's process index is `SERVICE_BASE` plus its ordinal among the `Service` entries of the table: the slots
+//! between the core apps and the SD apps and groups at 8-15 (`procman::SERVICE_INDICES`). Its system place is whatever
+//! the table says and has nothing to do with the index. The restart policy is `restart::Restarter`.
+use crate::restart::{Restarter, State};
+use crate::sysimg::{Role, SysTable};
+
+pub use crate::procman::{SERVICE_BASE, SERVICE_SLOTS};
+const MAX: usize = SERVICE_SLOTS;
+
+/// The process index of the service with ordinal `n` (table order among the `Service` entries).
+pub const fn index_of(n: usize) -> usize {
+    SERVICE_BASE + n
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    /// The table entry (position in the table), the service id, the system place.
+    entry: u8,
+    service: u16,
+    place: u8,
+    /// The ordinal among the services: its process index is `index_of(ordinal)`.
+    ordinal: u8,
+    r: Restarter,
+}
+
+/// What a service's end means for its clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The process was not one of the supervisor's.
+    Unknown,
+    /// A restart is scheduled (or the first start was still in flight).
+    Restarting(u16),
+    /// Out of restarts: clients get EPIPE for the rest of the boot.
+    Failed(u16),
+}
+
+/// A start the kernel should try now: table entry `entry`, system place `place`, service id `service`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// The process index the service runs as.
+    pub index: usize,
+    pub entry: usize,
+    pub place: usize,
+    pub service: u16,
+}
+
+#[derive(Debug)]
+pub struct Supervisor {
+    ents: [Option<Entry>; MAX],
+}
+
+impl Supervisor {
+    pub const EMPTY: Supervisor = Supervisor { ents: [None; MAX] };
+
+    /// The `Service` entries of `table`, ordinals in table order (a parsed table has at most `SERVICE_SLOTS`).
+    pub fn new(table: &SysTable) -> Self {
+        let mut s = Supervisor::EMPTY;
+        let services = table.iter().enumerate().filter(|(_, e)| matches!(e.role, Role::Service(_)));
+        for (n, (slot, (i, e))) in s.ents.iter_mut().zip(services).enumerate() {
+            let Role::Service(service) = e.role else { continue };
+            *slot =
+                Some(Entry { entry: i as u8, service, place: e.place, ordinal: n as u8, r: Restarter::new(e.restart) });
+        }
+        s
+    }
+
+    /// The next start due at `now`: first starts in table order, then restarts whose backoff has run out.
+    pub fn next(&mut self, now: u64) -> Option<Start> {
+        self.ents.iter_mut().flatten().find_map(|e| {
+            (e.r.begin() || e.r.poll(now)).then_some(Start {
+                index: index_of(e.ordinal as usize),
+                entry: e.entry as usize,
+                place: e.place as usize,
+                service: e.service,
+            })
+        })
+    }
+
+    fn by_service(&mut self, service: u16) -> Option<&mut Entry> {
+        self.ents.iter_mut().flatten().find(|e| e.service == service)
+    }
+
+    /// The start of `service` went through: it runs.
+    pub fn started(&mut self, service: u16) {
+        if let Some(e) = self.by_service(service) {
+            e.r.started();
+        }
+    }
+
+    /// The start of `service` cannot be tried yet: again at `at`, no restart spent.
+    pub fn defer(&mut self, service: u16, at: u64) {
+        if let Some(e) = self.by_service(service) {
+            e.r.defer(at);
+        }
+    }
+
+    /// The start of `service` failed for good this time: it counts as an end.
+    pub fn start_failed(&mut self, service: u16, now: u64) -> Ended {
+        self.end_of(service, now)
+    }
+
+    /// Process `index` ended at `now`.
+    pub fn ended(&mut self, index: usize, now: u64) -> Ended {
+        let found = self.ents.iter().flatten().find(|e| index_of(e.ordinal as usize) == index).map(|e| e.service);
+        found.map_or(Ended::Unknown, |s| self.end_of(s, now))
+    }
+
+    fn end_of(&mut self, service: u16, now: u64) -> Ended {
+        let Some(e) = self.by_service(service) else { return Ended::Unknown };
+        e.r.ended(now);
+        if e.r.is_failed() {
+            Ended::Failed(service)
+        } else {
+            Ended::Restarting(service)
+        }
+    }
+
+    /// Whether `service` is down for good.
+    pub fn failed(&self, service: u16) -> bool {
+        self.ents.iter().flatten().any(|e| e.service == service && e.r.is_failed())
+    }
+
+    /// The earliest restart time, for a timer.
+    pub fn due(&self) -> Option<u64> {
+        self.ents.iter().flatten().filter_map(|e| e.r.due()).min()
+    }
+
+    /// Whether `service` runs now.
+    pub fn running(&self, service: u16) -> bool {
+        self.ents.iter().flatten().any(|e| e.service == service && e.r.state() == State::Running)
+    }
+}
+
+#[cfg(test)]
+mod tests;
