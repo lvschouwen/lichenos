@@ -4,8 +4,8 @@
 #![no_std]
 #![no_main]
 
-use lichen_abi as abi;
 use abi::kobj::IpcDesc;
+use lichen_abi as abi;
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]

@@ -122,12 +122,11 @@ papp_overlay() { # name place k output: a check-row image over places only test 
   plink "$1" "$4" "$2" "$3"
 }
 # The system window (#782, ADR-001 Q2, over CACHED_BASE): exec 0x280000-0x300000, data 0x5C0000-0x600000. Image i is
-# linked at text STEXT0 + i * SSTRIDE and data SDATA0 + i * SSTRIDE, SLEN each: the data window holds two (the stride keeps
-# the guard gap between neighbours that LINK_STRIDE gives the app places). The output is the ELF, debug info stripped;
-# .lichen.manifest (non-alloc) stays in it.
+# linked at text STEXT0 + i * SSTRIDE and data SDATA0 + i * SSTRIDE, SLEN each, for the SIMAGES system places of kcore
+# elf.rs (SYS_EXEC, SYS_DATA, SYS_PLACES; LINK_REGION is the stride and the length). The output is the ELF, debug info
+# stripped; .lichen.manifest (non-alloc) stays in it.
 STEXT0=$((0x48280000)); STEND=$((0x48300000)); SDATA0=$((0x485C0000)); SDEND=$((0x48600000))
-SSTRIDE=$((0x20000)); SLEN=$((0x10000)); SIMAGES=2
-SYSIMGS=()
+SSTRIDE=$((0x10000)); SLEN=$((0x10000)); SIMAGES=4
 slink() { # crate index: the system image of crate at system place index, output sys-<crate>.elf
   [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
   local ld=$PWD/$OUT/sys-$1.ld text=$((STEXT0 + $2 * SSTRIDE)) data=$((SDATA0 + $2 * SSTRIDE))
@@ -136,7 +135,6 @@ slink() { # crate index: the system image of crate at system place index, output
       -e "s/@DWIN0@/$(printf 0x%x $SDATA0)/" -e "s/@DWIN1@/$(printf 0x%x $SDEND)/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld"
   LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
   "$OBJCOPY" --strip-debug "target/app-sys-$1-$PLAT/$TARGET/release/$1" "$OUT/sys-$1.elf"
-  SYSIMGS+=("$1:$text:$data")
   echo "system image $1: $(stat -c %s "$OUT/sys-$1.elf") bytes"
 }
 if [ "$PLAT" = qemu-virt ]; then
@@ -171,8 +169,13 @@ else
   papp_overlay rogue 8 3 group8
   papps=("LICHEN_PAPP_G8=$PWD/$OUT/group8.bin")
   for n in 0 1 2 3 4 5 6 7 8 9; do papps+=("LICHEN_PAPP_$n=$PWD/$OUT/place$n.bin"); done
+  # The kernel embeds the system image table (#782, kcore sysimg): the prod table is EMPTY (no images, no bundle) until
+  # #630 brings the real services; only the sys-bench profile names the stand-ins. Images are built before the kernel.
+  SYSTABLE=$PWD/$OUT/sysimg-prod.bin
+  python3 -I tools/sysbundle.py empty "$SYSTABLE"
+  python3 -I tools/sysbundle.py check-prod "$SYSTABLE" # the release lock (#783): a prod table holds no Service entry
   kernel() { # profile features output-name
-    LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
+    LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
     cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
@@ -198,8 +201,16 @@ else
       kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64 kernel-gfx-bench-l2-64 ;;
     c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
+    sys-bench)
+      slink echo-svc 0
+      slink rogue-svc 1
+      SYSTABLE=$PWD/$OUT/sysimg-bench.bin
+      python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT" "$SYSTABLE"
+      kernel sys-bench esp32p4 kernel-sys-bench
+      python3 -I tools/sysbundle.py pack apps/sys-bench.json "$OUT" "$OUT/kernel-sys-bench.bin" "$OUT/kernel-sys-bench.slot.bin"
+      echo "slot image: $OUT/kernel-sys-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench.slot.bin") bytes)" ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench or sys-dev)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, sys-dev or sys-bench)" >&2; exit 2 ;;
   esac
 fi
