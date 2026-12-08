@@ -63,10 +63,12 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
         );
     }
     con.put(b'\n');
-    c6::write_id_line(&mut con, &id, info.as_ref());
+    // the P4 matches these two lines by their first word: no prefix (#779)
+    let mut raw = hw::RawUart;
+    c6::write_id_line(&mut raw, &id, info.as_ref());
     match info {
         Some(b) => {
-            c6::write_flash_diag(&mut con, &b);
+            c6::write_flash_diag(&mut raw, &b);
             con.puts("c6 boot: stage ");
             con.hex32(b.stage_build);
             con.puts(" entry_us ");

@@ -172,6 +172,27 @@ impl Rate {
     }
 }
 
+/// SYSTIMER ticks as microseconds since the chip reset (#779); 0 when the counter did not answer, so a stuck SYSTIMER
+/// stamps a constant and never goes backwards. Fixed rate: no measured value is divided by.
+pub const fn systimer_us(ticks: Option<u64>) -> u64 {
+    match ticks {
+        Some(t) => t / (SYSTIMER_HZ / US_PER_S),
+        None => 0,
+    }
+}
+
+/// The log timestamp (#779): microseconds since the chip reset. Until the boot measurement (`epoch.gen == 0`) it is
+/// SYSTIMER's, whatever the unmeasured rate says; after it, `base_us` (SYSTIMER's microseconds read together with the
+/// epoch's start mtime) plus the epoch's monotonic time, which `Epoch::next` keeps continuous across a clock switch.
+/// `systimer` is only read on the early path.
+pub fn log_us(epoch: &Epoch, base_us: u64, mtime: u64, systimer: impl FnOnce() -> Option<u64>) -> u64 {
+    if epoch.gen == 0 {
+        systimer_us(systimer())
+    } else {
+        base_us.saturating_add(epoch.us_at(mtime))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,5 +420,61 @@ mod tests {
             let want = e.us_at(d).max(n.us0);
             prop_assert!(n.us_at(cmp) <= want && want - n.us_at(cmp) <= 1);
         }
+    }
+
+    #[test]
+    fn log_time_before_the_boot_measurement_is_systimer_and_ignores_mtime() {
+        // generation 0: the rate is the unmeasured guess, so the epoch must not be consulted at all
+        let unmeasured = Epoch { hz: 40_000_000, gen: 0, mtime0: 0, us0: 0 };
+        assert_eq!(log_us(&unmeasured, 0, 999_999_999_999, || Some(16_000_000 * 3 + 160)), 3_000_010);
+        assert_eq!(log_us(&unmeasured, 0, 5, || None), 0, "a stuck SYSTIMER stamps 0, never garbage");
+        // a hart that never measured the rate keeps reading SYSTIMER however far mtime has run
+        assert_eq!(systimer_us(Some(16)), 1);
+        assert_eq!(systimer_us(Some(15)), 0);
+    }
+
+    #[test]
+    fn log_time_never_reads_systimer_after_the_measurement() {
+        let e = Epoch::boot(40_000_000, 1_000);
+        let t = log_us(&e, 2_000_000, 1_000 + 40_000, || panic!("SYSTIMER read on the measured path"));
+        assert_eq!(t, 2_001_000);
+    }
+
+    #[test]
+    fn log_time_is_continuous_across_the_boot_hand_over() {
+        // SYSTIMER at the last early stamp, then boot() reads SYSTIMER and mtime together
+        let before = log_us(&Epoch { hz: 40_000_000, gen: 0, mtime0: 0, us0: 0 }, 0, 0, || Some(16 * 1_500_000));
+        let sys_at_boot = Some(16 * 1_500_040);
+        let base = systimer_us(sys_at_boot);
+        let e = Epoch::boot(40_000_000, 77_000);
+        let after = log_us(&e, base, 77_000, || None);
+        assert!(after >= before, "{before} -> {after}");
+        assert_eq!(after, 1_500_040);
+    }
+
+    #[test]
+    fn log_time_never_steps_back_across_a_clock_switch() {
+        // up and down: 40 MHz -> 360 MHz, then back, with a slow switch (SYSTIMER says 120 us passed)
+        let e1 = Epoch::boot(40_000_000, 0);
+        let pre = 40_000 * 10; // 10 ms in
+        let e2 = e1.next(pre, 16 * 120, 5_000_000, 360_000_000);
+        let e3 = e2.next(5_000_000 + 360_000 * 7, 16 * 30, 9_000_000, 40_000_000);
+        let base = 123_456;
+        let mut last = 0;
+        let mut at = |e: &Epoch, mtime: u64| {
+            let t = log_us(e, base, mtime, || None);
+            assert!(t >= last, "{last} -> {t}");
+            last = t;
+        };
+        for m in [0, 100, pre - 1, pre] {
+            at(&e1, m);
+        }
+        for m in [5_000_000, 5_000_001, 5_000_000 + 360_000 * 7] {
+            at(&e2, m);
+        }
+        for m in [9_000_000, 9_000_040, 9_400_000] {
+            at(&e3, m);
+        }
+        assert!(last > base + 10_000);
     }
 }

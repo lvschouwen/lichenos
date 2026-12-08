@@ -103,7 +103,7 @@ def main() -> int:
                 mirror.feed(chunk)
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
-            if not follow and re.search(rb"(^|\n)END [^\r\n]*\r?\n", buf):
+            if not follow and re.search(rb"(^|\n)(?:\[ *\d+\.\d{6}\] (?:p4\.[01]|c6) +)?END [^\r\n]*\r?\n", buf):
                 rc = 0
                 break
         if rc and follow:

@@ -92,6 +92,13 @@ class ReadTests(unittest.TestCase):
         rc, _ = self.run_read([b"lichen-v3 x platform p\n"] + [b"tick\n"] * 100, secs=3, ready=1)
         self.assertEqual(rc, 3)
 
+    def test_a_stamped_end_line_ends_the_run(self):
+        """#779: the record prefix may open the END line; a prefix inside the line does not make one."""
+        rc, _ = self.run_read([b"lichen-v3 x platform p\n", b"[     3.000001] p4.0 END ok\n"])
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_read([b"lichen-v3 x platform p\n", b"say [     3.000001] p4.0 END ok\n"], secs=1)
+        self.assertEqual(rc, 3)
+
     def test_a_late_ready_still_gets_its_whole_settle(self):
         chunks = [b"lichen-v3 x platform p\n"] + [b"tick\n"] * 25 + [b"kernel ready\n"] + [b"tick\n"] * 200
         clock_end = []

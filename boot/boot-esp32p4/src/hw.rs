@@ -4,6 +4,7 @@
 //! the only HP_SYS_CLKRST write is core 1's reset hold (#695).
 use boot_core::console::Console;
 use boot_core::flash::{FlashError, FlashRead};
+use boot_core::logstamp::{emit_u32, Cpu, Stamper};
 use boot_core::mem::{MemoryMap, Range};
 
 #[inline(always)]
@@ -69,13 +70,53 @@ impl Uart {
     }
 }
 
+/// Line-start state for the record prefix (#779): the stage prints from hart 0 only.
+static STAMP: Stamper = Stamper::new();
+
+// SYSTIMER unit 0 (16 MHz from XTAL, counts from the chip reset: the same timeline the kernel's log continues).
+const SYSTIMER: usize = 0x500E_2000;
+const SYSTIMER_UNIT0_OP: usize = SYSTIMER + 0x04;
+const SYSTIMER_UNIT0_HI: usize = SYSTIMER + 0x40;
+const SYSTIMER_UNIT0_LO: usize = SYSTIMER + 0x44;
+
+/// Microseconds since the chip reset (u32: no 64-bit division in the stage, see `write_prefix_u32`); 0 when the counter does not latch (bounded wait), so a dead SYSTIMER stamps a
+/// constant and never a backwards step. Opens the SYSTIMER clock gate, as the kernel's read does.
+fn systimer_us() -> u32 {
+    // SAFETY: SYSTIMER clk_en, the update strobe and the latched value registers; the stage is single-threaded here.
+    unsafe {
+        wr(SYSTIMER, rd(SYSTIMER) | 1 << 31);
+        wr(SYSTIMER_UNIT0_OP, 1 << 30);
+        for _ in 0..100_000u32 {
+            if rd(SYSTIMER_UNIT0_OP) & (1 << 29) != 0 {
+                let ticks = (u64::from(rd(SYSTIMER_UNIT0_HI)) & 0xF_FFFF) << 32 | u64::from(rd(SYSTIMER_UNIT0_LO));
+                return (ticks / 16) as u32; // wraps after 71 minutes; the stage lives seconds
+            }
+        }
+    }
+    0
+}
+
+fn raw_put(b: u8) {
+    // SAFETY: UART0 status read, then a TX FIFO write; the ROM configured the UART.
+    unsafe {
+        while (rd(UART_STATUS) >> 16) & 0xFF >= 120 {}
+        wr(UART0, b as u32);
+    }
+}
+
+/// The record prefix, out of line: `put` is inlined at every print site, and the stage has no bytes to spare.
+#[inline(never)]
+fn stamp() {
+    let us = systimer_us();
+    emit_u32(us / 1_000_000, us % 1_000_000, Cpu::P4(0), raw_put);
+}
+
 impl Console for Uart {
     fn put(&mut self, b: u8) {
-        // SAFETY: UART0 status read, then a TX FIFO write; the ROM configured the UART.
-        unsafe {
-            while (rd(UART_STATUS) >> 16) & 0xFF >= 120 {}
-            wr(UART0, b as u32);
+        if STAMP.begin(b) {
+            stamp();
         }
+        raw_put(b);
     }
 }
 

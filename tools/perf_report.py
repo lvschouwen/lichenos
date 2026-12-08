@@ -13,7 +13,7 @@ import tomllib
 from pathlib import Path
 
 PERF_DIR = Path(__file__).resolve().parent.parent / "perf"
-LINE = re.compile(r"^\s*(?:\[[^\]]*\]\s*)?PERF\s+([A-Za-z0-9_.]+)((?:\s+[A-Za-z0-9_]+=\S+)*)\s*$")
+LINE = re.compile(r"^\s*(?:\[ *\d+\.\d{6}\] (?:p4\.[01]|c6) +)?(?:\[[^\]]*\]\s*)?PERF\s+([A-Za-z0-9_.]+)((?:\s+[A-Za-z0-9_]+=\S+)*)\s*$")
 NUM = re.compile(r"^-?\d+(?:\.\d+)?$")
 DEFAULT_TOL = 5.0
 

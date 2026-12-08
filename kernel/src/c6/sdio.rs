@@ -12,7 +12,7 @@
 //! driver (#636); the init's tries are #722's constants, not a `Config` field, so this command does not shorten them.
 use crate::global::Global;
 use crate::platform::hw::{self, sdio, sdmmc};
-use crate::{kprint, kprintln};
+use crate::{kreply, kreplyln};
 use core::fmt::{self, Write};
 
 /// The C6's firmware needs this long after EN rises before its slave answers CMD5 (#722).
@@ -58,7 +58,7 @@ pub fn finish() -> Result<(), &'static str> {
     match &r {
         Ok(c) => {
             let (manf, card) = c.manfid.map_or((None, None), |(m, k)| (Some(m), Some(k)));
-            kprintln!(
+            kreplyln!(
                 "c6sdio init=ok manfid={} card={} width={} hs={} hz={} rca={} cccr={} pll_cal_end={pll}",
                 Hex16(manf),
                 Hex16(card),
@@ -70,9 +70,9 @@ pub fn finish() -> Result<(), &'static str> {
             )
         }
         Err(e) => {
-            kprint!("c6sdio init=");
-            let _ = write!(Token(&mut crate::console::Console), "{e:?}");
-            kprintln!(" manfid=- card=- width=- hs=0 hz=0 rca=0 cccr=0 pll_cal_end={pll}");
+            kreply!("c6sdio init=");
+            let _ = write!(Token(&mut crate::console::Raw), "{e:?}");
+            kreplyln!(" manfid=- card=- width=- hs=0 hz=0 rca=0 cccr=0 pll_cal_end={pll}");
         }
     }
     r.map(|_| ()).map_err(|_| "sdio")

@@ -222,8 +222,12 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
         None => record(&mut t, "l2.cache", Some(false), format_args!("unreadable size reg={reg:#x}")),
     }
 
+    let log_pre_boot = crate::console::log_us();
     mtime_rate(&mut t);
-    if !clock(&mut t) {
+    let log_after_boot = crate::console::log_us();
+    let clock_ok = clock(&mut t);
+    crate::bringup_log::row(&mut t, crate::bringup_log::Marks(log_pre_boot, log_after_boot, crate::console::log_us()));
+    if !clock_ok {
         // Every rate the kernel holds is unknown: no row after this could be judged.
         finish(t)
     }

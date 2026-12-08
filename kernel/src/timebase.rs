@@ -5,6 +5,15 @@
 //!
 //! A CPU clock change (#655) goes through `switch`: it remeasures the rate, starts a new epoch and clock generation
 //! (`lichen_kcore::timebase::Epoch`), and re-arms this hart's tick and U-run deadline in ticks of the new rate.
+//!
+//! The log timeline (#779): `log_us` stamps every log record with microseconds since the chip reset, on both harts.
+//! It does not touch `now_us`'s meaning (time since `boot()`): before `boot()` it reads SYSTIMER (fixed 16 MHz), and
+//! from `boot()` on it is `LOG_BASE` (SYSTIMER's microseconds read next to the first epoch's mtime) plus `now_us`, so
+//! the two sources meet without a step and `Epoch::next` keeps it continuous across `switch`. The epoch is therefore
+//! the chip reset *where SYSTIMER restarts at 0*; which reset kinds clear it (power-on, software, RWDT, panic) is a
+//! bench question the `log.stamp` row answers: its `pre_boot_us` next to the reset reason of `boot.info` (a small
+//! number, about the stage plus kernel boot time, means the reset cleared it). If one does not, the timeline is still
+//! monotonic and the offset is that boot's own, which the row shows.
 use crate::global::Global;
 use crate::platform::{self, hw};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -22,6 +31,11 @@ static GEN: AtomicU32 = AtomicU32::new(0);
 /// The current epoch; written by core 0 only, before core 1 starts (`switch` enforces it); read by both harts (`now_us`),
 /// core 1 only after it started, so it only ever sees the final value.
 static EPOCH: Global<Epoch> = Global::new(Epoch { hz: UNMEASURED_HZ as u64, gen: 0, mtime0: 0, us0: 0 });
+
+/// SYSTIMER's microseconds since the chip reset at the boot measurement (#779): the log timeline's offset, so a record
+/// stamped after `boot()` continues where the SYSTIMER-stamped ones before it stopped. Written with `EPOCH` (core 0
+/// before core 1 starts), read by both harts.
+static LOG_BASE: Global<u64> = Global::new(0);
 
 /// The current mtime rate in Hz.
 pub fn hz() -> u64 {
@@ -48,6 +62,19 @@ pub fn now_us() -> u64 {
     // after those writes, so no write can race this read on either hart; the copy ends the borrow at once.
     let e = unsafe { *EPOCH.get() };
     e.us_at(hw::clint::mtime())
+}
+
+/// The log timestamp, microseconds since the chip reset (#779), on either hart and at any point of boot. No lock and
+/// no allocation, so the fault and panic paths use it as it is. Before the boot measurement it reads SYSTIMER (a
+/// fixed 16 MHz, never the unmeasured mtime rate); SYSTIMER's latch-then-read is not safe from two harts at once, so
+/// hart 1 stamps 0 until the measurement exists (only a failed measurement leaves it that way, and that run ends).
+pub fn log_us() -> u64 {
+    // SAFETY: both statics are written by core 0 only before core 1 starts; the copies end the borrows at once.
+    let (e, base) = unsafe { (*EPOCH.get(), *LOG_BASE.get()) };
+    if e.gen == 0 && crate::smp::hartid() != 0 {
+        return 0;
+    }
+    timebase::log_us(&e, base, hw::clint::mtime(), hw::psram::systimer::now_ticks)
 }
 
 pub fn us_to_ticks(us: u64) -> u64 {
@@ -86,7 +113,12 @@ fn store(e: Epoch) {
 pub fn boot() -> Measured {
     let m = measure();
     if let Some(hz) = m.hz {
-        store(Epoch::boot(hz, hw::clint::mtime()));
+        // SYSTIMER first, then mtime, back to back: the offset and the epoch's start are the same instant to ~1 us.
+        let base = timebase::systimer_us(hw::psram::systimer::now_ticks());
+        let mtime = hw::clint::mtime();
+        // SAFETY: core 0 before core 1 starts; no other borrow of LOG_BASE is live.
+        unsafe { *LOG_BASE.get() = base };
+        store(Epoch::boot(hz, mtime));
     }
     m
 }

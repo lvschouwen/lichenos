@@ -58,7 +58,9 @@ LOG = "~/badge-logs/badge-serial.log"
 PORT = re.compile(r"^/dev/serial/by-id/[A-Za-z0-9_.:-]+$")
 IMAGE = os.path.expanduser("~/badge/v3/load-ram.bin")
 # a line that starts with 'kernel ready', the rule lichen-bench's parser uses too (#659's prod end of boot)
-READY = re.compile(rb"(^|[\r\n])kernel ready")
+# the record prefix of #779 (`[<s>.<us>] <cpu> `) may open any device log line: END and 'kernel ready' accept it
+STAMP = rb"(?:\[ *\d+\.\d{6}\] (?:p4\.[01]|c6) +)?"
+READY = re.compile(rb"(^|[\r\n])" + STAMP + rb"kernel ready")
 # a diag console word (#674): the console's own grammar is narrower; this is the byte set that may reach the UART
 # words of [a-z0-9] joined by single spaces, 1..32 bytes (review-674 L2: no blank, leading or trailing space)
 WORD = re.compile(r"(?=.{1,32}$)[a-z0-9]+( [a-z0-9]+)*")
@@ -502,7 +504,7 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
             if ready_secs and not seen_ready and times.ready is not None:
                 # prod: the whole settle runs, even past the timeout (a late ready must not pass on a short settle)
                 end = time.monotonic() + ready_secs
-            if not follow and not ready_secs and re.search(rb"(^|\n)END( [^\r\n]*)?\r?\n", buf) and not writing():
+            if not follow and not ready_secs and re.search(rb"(^|\n)" + STAMP + rb"END( [^\r\n]*)?\r?\n", buf) and not writing():
                 return 0
         if sender is not None:
             sender.step(chunk)

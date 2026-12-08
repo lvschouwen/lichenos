@@ -93,6 +93,30 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(problems, ["no banner", "END fatal"])
 
 
+class StampedTwinTests(unittest.TestCase):
+    """#779: every device line of a `*-stamped.log` twin opens with `[<s>.<us>] <cpu> `; the results must not change."""
+
+    def twin(self, name):
+        with open(os.path.join(HERE, "fixtures", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_check_log_twin_parses_identically(self):
+        twin = self.twin("run-ok-stamped.log")
+        self.assertIn("] p4.0 CHECK boot.hart PASS", twin)
+        self.assertEqual(rep.parse(twin), rep.parse(load()))
+        self.assertEqual(rep.verdict(rep.parse(twin), []), rep.verdict(rep.parse(load()), []))
+
+    def test_the_prod_twins_parse_identically(self):
+        for name, plain in (("prod-9apps-stamped.log", PROD), ("prod-0apps-stamped.log", PROD0)):
+            with open(plain, encoding="utf-8") as f:
+                self.assertEqual(rep.parse_prod(self.twin(name)), rep.parse_prod(f.read()), name)
+
+    def test_only_a_prefix_at_the_line_start_counts(self):
+        text = "lichen-v3 abc platform esp32p4\nnote [     0.000001] p4.0 END ok\n[ 1.5] p4.0 END ok\n"
+        self.assertIsNone(rep.parse(text).end)
+        self.assertEqual(rep.parse(text + "[     0.000009] p4.0 END ok\n").end, "ok")
+
+
 class HalfTests(unittest.TestCase):
     """review-659-2a L1: a check half named in the banner must show its own rows, not only the shared preamble."""
 

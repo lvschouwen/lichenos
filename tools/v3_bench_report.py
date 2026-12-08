@@ -39,6 +39,8 @@ HALF = re.compile(r"lichen-v3 \S+ platform \S+ abi \S+ (check-a|check-b|check-c)
 HALF_REQUIRED = {"check-a": ["timer.ticks", "psram.init"], "check-b": ["proc.run", "iso.summary", "hostile.summary"],
                  "check-c": ["life.boot", "life.group", "life.heap", "life.heap_kill", "life.heap_fault", "life.heap_cap",
                              "life.heap_sd", "life.stop"]}
+# the record prefix of #779, `[<s>.<us>] <cpu> `, anchored at the line start and stripped once (boot_core::logstamp)
+STAMP = re.compile(r"^\[ *\d+\.\d{6}\] (?:p4\.[01]|c6) +")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 BANNER = re.compile(r"lichen-v3 (\S+) platform (\S+)")
 CHECK = re.compile(r"^CHECK (\S+) (PASS|FAIL|INFO)(?: (.*))?$")
@@ -74,7 +76,7 @@ class Report:
 def parse(text: str) -> Report:
     r = Report()
     for raw in text.replace("\r", "\n").split("\n"):
-        line = ANSI.sub("", raw).strip()
+        line = STAMP.sub("", ANSI.sub("", raw).strip(), count=1)
         if m := BANNER.search(line):
             r.build_id, r.platform = m.group(1), m.group(2)
             h = HALF.search(line)
@@ -129,7 +131,7 @@ class ProdReport:
 def parse_prod(text: str) -> ProdReport:
     r = ProdReport()
     for n, raw in enumerate(text.replace("\r", "\n").split("\n")):
-        line = ANSI.sub("", raw).strip()
+        line = STAMP.sub("", ANSI.sub("", raw).strip(), count=1)
         if m := PROD_BANNER.search(line):
             r.build_id = m.group(1)
         elif m := READY.match(line):

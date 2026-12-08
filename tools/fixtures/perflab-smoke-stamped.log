@@ -1,0 +1,59 @@
+Loaded 1 segments from 'load-ram.bin' to RAM, executing at 0x4ff10000.
++-cpu360-ps120-l2k256l64-dma32-ldocal platform esp32p4 perflab cpu360-ps120-l2k256l64-dma32-ldocal (#648, RAM only)
+[     0.004512] p4.0 lichen-v3 4687f918+-cpu360-ps120-l2k256l64-dma32-ldocal platform esp32p4 perflab cpu360-ps120-l2k256l64-dma32-ldocal (#648, RAM only)
+[     0.007722] p4.0 CHECK 648.cfg INFO cpu360-ps120-l2k256l64-dma32-ldocal suite smoke
+[     0.010932] p4.0 clk: after: measured Some(360) MHz
+[     0.014142] p4.0 CHECK 648.cpu PASS measured 360 MHz, 360 expected
+[     0.017352] p4.0 CHECK 648.temp INFO die temperature sensor reads (control word 0x00419687)
+[     1.251919] p4.0 PERF lab.temp.start celsius=38.69
+[     1.255129] p4.0 l2: ROM state 256 KB, 64 B lines
+[     1.258339] p4.0 CHECK 648.l2 PASS 256 KB, 64 B lines read back; carve starts at 0x4ff80000
+[     1.261549] p4.0 psram: ldo: now xpd=1 sw_owner=1 tieh=0 dref=12 mul=2
+[     1.264759] p4.0 CHECK 648.psram PASS 120 MHz requested, calibrated: true (None)
+[     1.267969] p4.0 CHECK 648.map PASS 32 MB mapped with the hole, 0 cache sync failures
+[     1.271179] p4.0 PERF lab.config cpu_mhz=359 psram_mhz=120 psram_bus_div=4 l2_kb=256 l2_line_b=64 dma_burst_b=32 ldo_dref=12 ldo_mul=2
+[     2.505746] p4.0 CHECK 648.config PASS cpu360-ps120-l2k256l64-dma32-ldocal requested; cpu 360 MHz measured, read back from the registers
+[     2.508956] p4.0 BEGIN mem
+[     2.512166] p4.0 PERF lab.mem.sram.seq_read mb_s=638.38
+[     2.515376] p4.0 PERF lab.mem.sram.seq_write mb_s=239.76
+[     2.518586] p4.0 PERF lab.mem.sram.copy mb_s=234.90
+[     2.521796] p4.0 PERF lab.mem.psram.seq_read mb_s=111.30
+[     2.525006] p4.0 PERF lab.mem.psram.seq_write mb_s=76.47 store_mb_s=77.67
+[     3.759573] p4.0 PERF lab.mem.psram.copy mb_s=46.74
+[     3.762783] p4.0 PERF lab.mem.psram.rand_read mops=1.93 ns=516.98
+[     3.765993] p4.0 PERF lab.mem.chase.psram.ws8k ns=6.25 stride_b=128
+[     3.769203] p4.0 PERF lab.mem.chase.psram.ws128k ns=33.14 stride_b=128
+[     3.772413] p4.0 PERF lab.mem.chase.psram.ws8m ns=519.40 stride_b=128
+[     3.775623] p4.0 PERF lab.mem.chase.psram.ws8m_s64 ns=487.77 stride_b=64
+[     3.778833] p4.0 BEGIN cpu
+[     5.013400] p4.0 PERF lab.cpu.alu.code_sram cycles_per_instr=1.11 minstr_s=323.99
+[     5.016610] p4.0 PERF lab.cpu.alu.code_psram cycles_per_instr=1.11 minstr_s=323.99
+[     5.019820] p4.0 PERF lab.cpu.fetch.psram512k cycles_per_instr=12.37 minstr_s=29.08
+[     5.023030] p4.0 PERF lab.cpu.crc.data_psram mb_s=5.70
+[     5.026240] p4.0 CHECK 648.cpu.crc PASS same data, internal RAM 0xe45a7134, PSRAM 0xe45a7134
+[     5.029450] p4.0 BEGIN irq
+[     5.032660] p4.0 PERF lab.timer.accuracy mtime_khz=360000 mtime_vs_40mhz_ppm=8000001 cpu_mhz=360.00 window_ms=100
+[     6.267227] p4.0 CHECK 648.irq.setup INFO clic line 7: ip/ie/attr/ctl [00, 01, c0, ff], threshold 0
+[     6.270437] p4.0 PERF lab.irq.idle latency_median_ns=238 latency_p95_ns=305 latency_max_ns=416 jitter_max_ns=133 gap_min_ns=999866 gap_max_ns=1000099 period_ns=999999 samples=1000
+[     6.273647] p4.0 PERF lab.irq.psram_load latency_median_ns=452 latency_p95_ns=686 latency_max_ns=780 jitter_max_ns=566 gap_min_ns=999433 gap_max_ns=1000544 period_ns=999999 samples=1000
+[     6.276857] p4.0 BEGIN dma
+[     6.280067] p4.0 PERF lab.dma.sram_to_sram mb_s=173.27 cpu_free_pct=98.63 setup_cycles=992 burst_b=32
+[     6.283277] p4.0 PERF lab.dma.psram_to_psram mb_s=77.59 cpu_free_pct=99.83 setup_cycles=992 burst_b=32
+[     6.286487] p4.0 BEGIN integrity
+[     7.521054] p4.0 integrity: whole chip 32 MB, hole 0x540000-0x5C0000 included, watch class 0x400 mod 0x800 in 0x540000-0x640000
+[     7.524264] p4.0 PERF lab.integrity.cached.addr mb_s=13.52 words=8388608 bad=0 watch=0
+[     7.527474] p4.0 PERF lab.integrity.dma_write.addr_inv mb_s=14.41 words=8388608 bad=0 watch=0
+[     7.530684] p4.0 PERF lab.integrity.dma_read.addr_inv mb_s=14.84 words=8388608 bad=0 watch=0
+[     7.533894] p4.0 PERF lab.temp.integrity celsius=40.00
+[     7.537104] p4.0 CHECK 648.integrity PASS 2 pattern passes, each cached and DMA, whole chip, 0 bad words (0 cache sync failures)
+[     7.540314] p4.0 BEGIN park
+[     8.774881] p4.0 CHECK 648.park PASS 5 s untouched, 2 x 1024 KB (cpu-written and dma-written), 0 + 0 bad words
+[     8.778091] p4.0 BEGIN dual
+[     8.781301] p4.0 CHECK 648.core1 INFO core 1 start: Some(0) polls, running true
+[     8.784511] p4.0 PERF lab.dual.read_read c0_mb_s=56.47 c1_mb_s=57.04 solo_mb_s=111.30 sum_over_solo_pct=101.98 c1_chunks=49
+[     8.787721] p4.0 PERF lab.dual.sram_vs_psram c0_sram_mb_s=105.90 solo_sram_mb_s=633.64
+[     8.790931] p4.0 PERF lab.dual.chase_loaded ns=723.02 solo_ns=519.40
+[     8.794141] p4.0 CHECK 648.run PASS suites done, 0 cache sync failures
+[    10.028708] p4.0 PERF lab.temp.end celsius=40.44
+[    10.031918] p4.0 PERF lab.run elapsed_ms=26113
+[    10.035128] p4.0 END ok

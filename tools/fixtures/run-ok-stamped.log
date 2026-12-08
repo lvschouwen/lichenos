@@ -1,0 +1,22 @@
+ESP-ROM:esp32p4-eco2-20240710
+Build:Jul 10 2024
+rst:0x1 (POWERON),boot:0x4 (USB_BOOT)
+Core0 Saved PC:0x4fc00000
+SPI mode:DIO, clock div:1
+entry 0x4ff10000
+
+[     0.004512] p4.0 lichen-v3 151b0540 platform esp32p4 abi 1 (#611 bring-up, RAM only)
+[     0.007722] p4.0 CHECK boot.hart PASS mhartid=0 a0=0
+[     0.010932] p4.0 CHECK boot.info INFO a1=0x0 (load-ram)
+[     0.014142] p4.0 CHECK image.layout PASS loaded 0x4ff10000..0x4ff1190c (6412 B), noload 0x4ff40000..0x4ff44800 (18432 B)
+[     0.017352] p4.0 BEGIN c6
+[     0.020562] p4.0 CHECK c6.strap PASS gpio13 level=1
+[     0.023772] p4.0 CHECK c6.en PASS gpio12 level=1
+[     1.258339] p4.0 BEGIN l2
+[     1.261549] p4.0 CHECK l2.cache INFO size=256 KB reg=0x400 carve=0x4ff80000
+[     1.264759] p4.0 CHECK l2.fit PASS noload end 0x4ff44800 vs carve 0x4ff80000
+[     1.267969] p4.0 CHECK log.ring PASS dropped=0
+[     1.271179] p4.0 END ok
+[     1.274389] p4.0 ESP-ROM:esp32p4-eco2-20240710
+[     1.277599] p4.0 rst:0x3 (SW_RESET),boot:0x10 (SPI_FAST_FLASH_BOOT)
+[     2.512166] p4.0 END from v2 console noise

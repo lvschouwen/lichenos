@@ -47,6 +47,21 @@ class PerfLines(unittest.TestCase):
         self.assertEqual(regress, [])
 
 
+class StampedTwin(unittest.TestCase):
+    """#779: the same log with a `[<s>.<us>] <cpu> ` prefix on every device line gives the same results."""
+
+    def twin(self) -> str:
+        with open(os.path.join(HERE, "fixtures", "perflab-smoke-stamped.log"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_perf_lines_parse_identically(self):
+        self.assertIn("] p4.0 PERF ", self.twin())
+        self.assertEqual(pr.parse_log(self.twin()), pr.parse_log(text()))
+
+    def test_the_bench_report_parses_identically(self):
+        self.assertEqual(rep.parse(self.twin()), rep.parse(text()))
+
+
 class CheckLines(unittest.TestCase):
     def test_the_bench_report_reads_banner_checks_and_end(self):
         r = rep.parse(text())

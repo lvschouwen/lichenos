@@ -316,7 +316,7 @@ fn late_error(reason: &str) {
 }
 
 fn reply_error(reason: &str) {
-    let _ = con::render_error(&mut crate::console::Console, reason);
+    let _ = con::render_error(&mut crate::console::Raw, reason);
 }
 
 fn reply(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[FaultRecord]) {
@@ -356,5 +356,5 @@ fn reply(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[FaultR
             since_feed_ms: wd.since_feed_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
         },
     };
-    let _ = con::render_or_truncated(cmd, &snap, &mut crate::console::Console);
+    let _ = con::render_or_truncated(cmd, &snap, &mut crate::console::Raw);
 }

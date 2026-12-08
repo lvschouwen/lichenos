@@ -10,7 +10,7 @@
 #![cfg(feature = "sys-dev")]
 
 use crate::global::Global;
-use crate::kprintln;
+use crate::kreplyln;
 use crate::platform::hw;
 use lichen_abi::msg::{decode, encode, MSG_MAX};
 use lichen_abi::svc::id;
@@ -58,7 +58,7 @@ fn command(line: &str) {
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,
         Err(reason) => {
-            kprintln!("err reason={reason}");
+            kreplyln!("err reason={reason}");
             return;
         }
     };
@@ -68,7 +68,7 @@ fn command(line: &str) {
     };
     let mut buf = [0u8; MSG_MAX];
     let Ok(n) = encode(&req, 1, &mut buf) else {
-        kprintln!("err reason=encode");
+        kreplyln!("err reason=encode");
         return;
     };
     let c = ConnInfo { conn: 0, client: 0, pid: 0, badge: 0, caps };
@@ -77,12 +77,12 @@ fn command(line: &str) {
         SvcOut::Reply { len, .. } => match decode::<Reply>(&buf[..len as usize]) {
             Ok((_, Ok(Reply::Setting { value }))) => {
                 let v = core::str::from_utf8(value).unwrap_or("<binary>");
-                kprintln!("setting {verb} key={key} caps={caps:#x} value={v}");
+                kreplyln!("setting {verb} key={key} caps={caps:#x} value={v}");
             }
-            Ok((_, Ok(Reply::SettingSet))) => kprintln!("setting {verb} key={key} caps={caps:#x} ok"),
-            _ => kprintln!("setting {verb} key={key} caps={caps:#x} err=reply"),
+            Ok((_, Ok(Reply::SettingSet))) => kreplyln!("setting {verb} key={key} caps={caps:#x} ok"),
+            _ => kreplyln!("setting {verb} key={key} caps={caps:#x} err=reply"),
         },
-        SvcOut::Fail(e) => kprintln!("setting {verb} key={key} caps={caps:#x} err={e}"),
-        SvcOut::Hold => kprintln!("setting {verb} key={key} caps={caps:#x} err=held"),
+        SvcOut::Fail(e) => kreplyln!("setting {verb} key={key} caps={caps:#x} err={e}"),
+        SvcOut::Hold => kreplyln!("setting {verb} key={key} caps={caps:#x} err=held"),
     }
 }

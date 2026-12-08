@@ -2,6 +2,7 @@
 //! (v3/boot/boot-esp32c6/src/hw.rs, from IDF v6.1 soc/esp32c6/register/soc/*.h); a platform-esp32c6 crate takes them
 //! over when the kernel grows drivers.
 use boot_core::console::Console;
+use boot_core::logstamp::{emit, Cpu, Stamper};
 
 #[inline(always)]
 unsafe fn rd(addr: usize) -> u32 {
@@ -17,15 +18,37 @@ unsafe fn wr(addr: usize, v: u32) {
 const UART0: usize = 0x6000_0000;
 const UART_STATUS: usize = UART0 + 0x1C;
 
+/// The console for log records: every record opens with `[<s>.<us>] c6 ` (#779), the C6's own uptime since its chip
+/// reset (SYSTIMER; which reset kinds clear it is a bench row). Record start is
+/// tracked in one static, so the many `Uart` values of this kernel share it.
 pub struct Uart;
+
+/// The two lines the P4 matches by their first word (the ID line and the flash diag line) go out as they are.
+pub struct RawUart;
+
+static STAMP: Stamper = Stamper::new();
+
+fn raw_put(b: u8) {
+    // SAFETY: UART0 status read, then a TX FIFO write; the ROM configured the UART (XTAL clock, 115200).
+    unsafe {
+        while (rd(UART_STATUS) >> 16) & 0xFF >= 120 {}
+        wr(UART0, b as u32);
+    }
+}
+
+impl Console for RawUart {
+    fn put(&mut self, b: u8) {
+        raw_put(b);
+    }
+}
 
 impl Console for Uart {
     fn put(&mut self, b: u8) {
-        // SAFETY: UART0 status read, then a TX FIFO write; the ROM configured the UART (XTAL clock, 115200).
-        unsafe {
-            while (rd(UART_STATUS) >> 16) & 0xFF >= 120 {}
-            wr(UART0, b as u32);
+        if STAMP.begin(b) {
+            // 0 when SYSTIMER does not latch: a constant, never a backwards step
+            emit(systimer() / 16, Cpu::C6, raw_put);
         }
+        raw_put(b);
     }
 }
 

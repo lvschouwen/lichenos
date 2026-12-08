@@ -29,7 +29,7 @@ fn word_ok(w: &str, extra: u8) -> bool {
 
 /// One PERF line: (metric, [(key, value)]); None when the line is not well formed.
 fn perf_line(line: &str) -> Option<(String, Vec<(String, String)>)> {
-    let mut s = line.trim();
+    let mut s = boot_core::logstamp::strip(line.trim());
     if let Some(r) = s.strip_prefix('[') {
         s = r.split_once(']')?.1.trim_start(); // a `[stamp]` prefix
     }
@@ -389,6 +389,16 @@ mod tests {
         let (got, warn) = parse_log("PERFORMANCE fine\nsomething PERF x a=1\n");
         assert!(got.is_empty());
         assert_eq!(warn.len(), 1);
+    }
+
+    #[test]
+    fn the_prefixed_perflab_twin_parses_identically() {
+        let plain = parse_log(include_str!("../../tools/fixtures/perflab-smoke.log"));
+        let twin = parse_log(include_str!("../../tools/fixtures/perflab-smoke-stamped.log"));
+        assert!(twin.1.is_empty(), "{:?}", twin.1);
+        assert_eq!(twin, plain);
+        let (got, _) = parse_log("[    12.345678] p4.1 PERF syscall.local median_us=3.1\n");
+        assert_eq!(got["syscall.local"]["median_us"], 3.1);
     }
 
     #[test]

@@ -396,8 +396,10 @@ timeout 60 qemu-system-riscv32 -machine virt -bios none -nographic -m 128M \
   -kernel target/kernel-qemu-virt/$TARGET/release/lichen-kernel > $QLOG 2>&1
 QRC=$?
 set -e
-grep -E '^(TEST|SUMMARY)' $QLOG # the whole table, one line per case (#623)
-if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 28 pass, 0 fail' $QLOG; then
+# every record opens with `[<s>.<us>] p4.0 ` (#779); the harness's own words follow it
+STAMP='^(\[ *[0-9]+\.[0-9]{6}\] p4\.[01] )?'
+grep -E "${STAMP}(TEST|SUMMARY)" $QLOG # the whole table, one line per case (#623)
+if [ $QRC -ne 0 ] || ! grep -Eq "${STAMP}SUMMARY: 28 pass, 0 fail" $QLOG; then
   echo "QEMU harness failed (exit $QRC); full log in $QLOG" >&2
   exit 1
 fi

@@ -18,7 +18,7 @@ use super::jobs::{Kind, RomJob, Step};
 use super::link::{Link, BASE_BAUD};
 use super::sdio;
 use crate::global::Global;
-use crate::kprintln;
+use crate::kreplyln;
 use crate::platform::{self, hw};
 use crate::timebase::now_us;
 use boot_core::c6img::{self, Bundle};
@@ -170,7 +170,7 @@ pub fn poll() {
 }
 
 fn reply_err(reason: &str) {
-    kprintln!("err reason={reason}");
+    kreplyln!("err reason={reason}");
 }
 
 impl Bench {
@@ -207,7 +207,7 @@ impl Bench {
                 if Link::uart(BASE_BAUD) {
                     self.log.start_ms(u64::from(s) * 1000);
                     self.fin = Some(Final::Log);
-                    kprintln!("c6log window_s={s}");
+                    kreplyln!("c6log window_s={s}");
                     Ok(())
                 } else {
                     Err("uart")
@@ -228,7 +228,7 @@ impl Bench {
     /// Start a ROM job; its reply comes when it ends, also when the start itself fails (`c6fail ... held=rom`).
     /// `dark_start` is a retry's first try's.
     fn start_rom(&mut self, kind: Kind, dark_start: Option<u64>) {
-        kprintln!("c6prog op={} phase=enter", kind.name());
+        kreplyln!("c6prog op={} phase=enter", kind.name());
         platform::flush();
         // The start resets the C6 into its ROM loader first thing, so from here it is held, also when the start fails
         // after that (rev-720 L2): `c6 status` and the failure's record say so.
@@ -268,7 +268,7 @@ impl Bench {
                 // the C6 holds a half-written flash: write the (checked) bundle again in this same command
                 self.write_tries += 1;
                 let why = r.err().unwrap_or("-");
-                kprintln!("c6retry op=write try={} reason={why} phase={}", self.write_tries, job.phase_name());
+                kreplyln!("c6retry op=write try={} reason={why} phase={}", self.write_tries, job.phase_name());
                 self.start_rom(Kind::Write, Some(job.dark_start));
                 return;
             }
@@ -318,7 +318,7 @@ impl Bench {
 
     fn status(&self) {
         let job = self.job.as_ref();
-        kprintln!(
+        kreplyln!(
             "c6status busy={} job={} phase={} c6={} dark_ms={} log_dropped={}",
             self.busy() as u8,
             job.map_or("-", |j| j.kind.name()),
@@ -327,7 +327,7 @@ impl Bench {
             self.dark_ms,
             self.log.dropped
         );
-        kprintln!("ok");
+        kreplyln!("ok");
     }
 
     fn progress(&mut self) {
@@ -337,7 +337,7 @@ impl Bench {
             return;
         }
         self.last_prog = now;
-        kprintln!(
+        kreplyln!(
             "c6prog op={} phase={} done={} total={} dark_ms={}",
             j.kind.name(),
             j.phase_name(),
@@ -349,10 +349,10 @@ impl Bench {
 
     fn report(&mut self, f: Final) {
         let (kind, r) = match f {
-            Final::Sdio(r) => return r.map_or_else(reply_err, |_| kprintln!("ok")),
+            Final::Sdio(r) => return r.map_or_else(reply_err, |_| kreplyln!("ok")),
             // the bench tool's c6 reply needs a record before `ok` (lichen-bench C6_END): the status record ends it
             Final::Log => {
-                kprintln!("c6log end dropped={}", self.log.dropped);
+                kreplyln!("c6log end dropped={}", self.log.dropped);
                 return self.status();
             }
             Final::Rom(k, r) => (k, r),
@@ -362,19 +362,19 @@ impl Bench {
         let rec = self.rec.take();
         match (rec, r) {
             (Some(j), Err(e)) => {
-                kprintln!("c6fail op={} phase={} dark_ms={}{held}", kind.name(), j.phase_name(), self.dark_ms);
+                kreplyln!("c6fail op={} phase={} dark_ms={}{held}", kind.name(), j.phase_name(), self.dark_ms);
                 return reply_err(e);
             }
             // the start failed (the C6 is held) or the bundle check refused it (the C6 untouched)
             (None, Err(e)) if !held.is_empty() => {
-                kprintln!("c6fail op={} phase=enter dark_ms=0{held}", kind.name());
+                kreplyln!("c6fail op={} phase=enter dark_ms=0{held}", kind.name());
                 return reply_err(e);
             }
             (None, Err(e)) => return reply_err(e),
             (Some(j), Ok(())) if kind == Kind::Info => self.report_info(&j),
             (Some(j), Ok(())) => {
                 let label = self.bundle.as_ref().map_or(&b"-"[..], |b| b.label());
-                kprintln!(
+                kreplyln!(
                     "c6write parts={} baud={} label={} dark_ms={}",
                     j.written,
                     j.baud,
@@ -384,12 +384,12 @@ impl Bench {
             }
             (None, Ok(())) => {}
         }
-        kprintln!("ok");
+        kreplyln!("ok");
     }
 
     fn report_info(&self, j: &RomJob) {
         let c = &j.chip;
-        kprintln!(
+        kreplyln!(
             "c6info chip={} flags={:#x} crypt={} secure_boot={} flash_crypt={} secure_download={} api={} magic={:#x} dark_ms={}",
             c.chip_id,
             c.flags,
@@ -401,7 +401,7 @@ impl Bench {
             c.magic,
             self.dark_ms
         );
-        kprintln!(
+        kreplyln!(
             "c6read head={} rom_md5_4k={} p4_md5_4k={} match={}",
             Hex(&j.magic),
             Hex(&j.rom_md5),
@@ -494,7 +494,7 @@ impl LogCopy {
         if platform::console_free() < self.n + 16 {
             self.dropped += 1;
         } else {
-            kprintln!("c6log {}", core::str::from_utf8(&self.line[..self.n]).unwrap_or(""));
+            kreplyln!("c6log {}", core::str::from_utf8(&self.line[..self.n]).unwrap_or(""));
         }
         self.n = 0;
     }

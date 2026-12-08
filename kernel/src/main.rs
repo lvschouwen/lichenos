@@ -124,6 +124,8 @@ mod bringup_gate;
 mod bringup_ipc;
 #[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
 mod bringup_ipi;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_log;
 // #623: the hostile-app suite, check-b only (it runs in a lifecycle stage, which check-a has no room for).
 #[cfg(all(feature = "esp32p4", feature = "check", not(feature = "check-a")))]
 mod bringup_hostile;

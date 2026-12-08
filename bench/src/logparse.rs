@@ -50,9 +50,10 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// The clean lines of a raw UART log.
+/// The clean lines of a raw UART log, each without its `[<s>.<us>] <cpu> ` record prefix (#779: stripped here, once, at
+/// the line start, so every matcher below sees the unprefixed text).
 pub fn lines(text: &str) -> Vec<String> {
-    text.replace('\r', "\n").split('\n').map(|l| strip_ansi(l).trim().to_string()).collect()
+    text.replace('\r', "\n").split('\n').map(|l| boot_core::logstamp::strip(strip_ansi(l).trim()).to_string()).collect()
 }
 
 fn banner(line: &str) -> Option<(String, String)> {
@@ -188,6 +189,24 @@ mod tests {
         assert_eq!((r.build_id.as_str(), r.platform.as_str(), r.end.as_deref()), ("151b0540", "esp32p4", Some("ok")));
         assert_eq!(r.checks.len(), 8);
         assert_eq!(verdict(&r, &default_required()), Vec::<String>::new());
+    }
+
+    /// #779: every device line of the twin carries `[<s>.<us>] <cpu> `; the verdict must not notice.
+    #[test]
+    fn the_prefixed_twin_parses_identically() {
+        let twin = include_str!("../../tools/fixtures/run-ok-stamped.log");
+        assert!(twin.contains("] p4.0 CHECK boot.hart PASS"), "the twin is prefixed");
+        assert_eq!(parse(twin), parse(FIXTURE));
+        assert_eq!(verdict(&parse(twin), &default_required()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_prefix_is_stripped_once_at_the_line_start_only() {
+        let fake = "[     0.000001] p4.0 note: [     0.000002] p4.0 CHECK x PASS y\n[     0.000003] p4.0 END ok\n";
+        let r = parse(fake);
+        assert!(r.checks.is_empty(), "a CHECK in the middle of a line is text, not a record: {r:?}");
+        assert_eq!(r.end.as_deref(), Some("ok"));
+        assert!(lines("[ 1.5] p4.0 CHECK a PASS b")[0].starts_with("[ 1.5]"), "a malformed prefix stays");
     }
 
     #[test]

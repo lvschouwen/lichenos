@@ -38,6 +38,7 @@ pub mod handoff;
 #[cfg(feature = "loader")]
 pub mod image;
 pub mod layout;
+pub mod logstamp;
 // MD5 is boot-core's own (no dependency): the stage's table check, and the kernel's check of the c6img parts (#720).
 #[cfg(any(feature = "loader", feature = "c6img"))]
 pub mod md5;

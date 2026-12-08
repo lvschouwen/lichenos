@@ -1,0 +1,59 @@
+Connecting....
+Detecting chip type... ESP32-P4
+
+[     0.004512] p4.0 lichen-v3 db36835f platform esp32p4 abi 1 prod
+[     0.007722] p4.0 kernel: boot info a1=0x14; bootstate: nothing (no BootInfo: load-ram)
+[     0.010932] p4.0 pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
+[     0.014142] p4.0 pmp: discovery: 16 of 16 entries free, locked mask 0x0000
+[     1.248709] p4.0 kernel: mtime 39992257 Hz at boot (80057 ticks over 32029 SYSTIMER ticks)
+[     1.251919] p4.0 clk: after: measured Some(359) MHz
+[     1.255129] p4.0 kernel: CPU 359 MHz, mtime 360013250 Hz (clock generation 1 -> 2, switch 239644 us by SYSTIMER)
+[     1.258339] p4.0 psram: ldo: efuse blk_version=3 vo2_dref=12 vo2_mul=2; programming dref=12 mul=2 for 1800 mV on channel 2
+[     1.261549] p4.0 psram: ldo: now xpd=1 sw_owner=1 tieh=0 dref=12 mul=2
+[     1.264759] p4.0 psram: mpll: configured 480 MHz, analog registers read back 480 MHz
+[     1.267969] p4.0 psram: ctrl: module clock on, reset, MPLL source, bus clock 480 / 4 = 120 MHz (words 0x00030103 / 0x00030103 read back), DLL on
+[     2.502536] p4.0 psram: chip: modes before: mr0=0x28 mr1=0x8d mr2=0xdf mr3=0xa0 mr4=0x40 mr8=0x4b
+[     2.505746] p4.0 psram: chip: vendor=0xd density=7 (32 MB) good_die=6 mr0=0x28 mr4=0x40 (refresh=0) mr8=0x4b
+[     2.508956] p4.0 psram: ctrl: AXI dummies rd 18 wr 8 bits, SPIMEM2+0x40 = 0x01f7c479 read back
+[     2.512166] p4.0 psram: tune: phase eye [true, true, true, true]; phase id 0 (run 4), delay line id 13 data 0 dqs 2 (run 27); good reads of 100 per delay line: [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 66, 0, 0, 0]
+[     2.515376] p4.0 kernel: PSRAM up at 120 MHz, mapped
+[     2.518586] p4.0 kernel: APM sealed for U on both cores, no pad on CORE_GPIO
+[     2.521796] p4.0 core1: up, mhartid=1 mtvec=0x4ff10903; its own PMA and PMP follow
+[     3.756363] p4.0 pmp: pmpaddr0 readback 0x3fffffe0 -> granularity 128 bytes
+[     3.759573] p4.0 pmp: discovery: 16 of 16 entries free, locked mask 0x0000
+[     3.762783] p4.0 kernel: 9 apps in PSRAM, 1152 KB in 18 blocks
+[     3.765993] p4.0 kernel ready: 9 apps on core 1, core 0 serves
+[     3.769203] p4.0 kernel: no crash record
+[     3.772413] p4.0 kernel: load-ram: RWDT not armed, a crash parks (no reset, nothing stored)
+[     3.775623] p4.1 [c1 rogue] ....................................................................................................
+[     5.010190] p4.0 kernel: app rogue ended: exit 0 at tick 816
+[     5.013400] p4.0 kernel: app rogue reaped, PSRAM in use 1024 KB in 16 blocks
+[     5.016610] p4.0 kernel: healthy for 10 s: no confirm (load-ram: the stage's backstop is left alone)
+[     5.019820] p4.1 [c1 worker1] w
+[     5.023030] p4.1 [c1 worker2] w
+[     5.026240] p4.1 [c1 worker4] w
+[     5.029450] p4.1 [c1 worker5] w
+[     6.264017] p4.1 [c1 worker6] w
+[     6.267227] p4.1 [c1 worker0] w
+[     6.270437] p4.1 [c1 worker3] w
+[     6.273647] p4.1 [c1 worker7] w
+[     6.276857] p4.1 [c1 worker2] w
+[     6.280067] p4.1 [c1 worker4] w
+[     6.283277] p4.1 [c1 worker6] w
+[     7.517844] p4.1 [c1 worker0] w
+[     7.521054] p4.1 [c1 worker5] w
+[     7.524264] p4.1 [c1 worker1] w
+[     7.527474] p4.1 [c1 worker3] w
+[     7.530684] p4.1 [c1 worker7] w
+[     7.533894] p4.1 [c1 worker2] w
+[     7.537104] p4.1 [c1 worker4] w
+[     8.771671] p4.1 [c1 worker0] w
+[     8.774881] p4.1 [c1 worker6] w
+[     8.778091] p4.1 [c1 worker5] w
+[     8.781301] p4.1 [c1 worker7] w
+[     8.784511] p4.1 [c1 worker1] w
+[     8.787721] p4.1 [c1 worker3] w
+
+[     8.790931] p4.0 load-ram: followed for 60 s
+[     8.794141] p4.0 Hard resetting via RTS pin...
+[     8.797351] p4.0 load-ram: hard reset sent, the badge boots its active slot
