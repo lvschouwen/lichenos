@@ -12,6 +12,7 @@ extern crate std;
 use super::*;
 use crate::image::{HEADER_LEN, HEADER_LEN_V1};
 use crate::life::link_slot;
+use crate::palloc::LINK_REGION;
 use lichen_abi::manifest::{cap, Manifest, SD_LIMITS};
 use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 use proptest::prelude::*;
@@ -447,4 +448,27 @@ fn a_group_linked_file_is_refused_as_a_single_place() {
     let mut one = std::vec![0u8; single.len];
     assert_eq!(load(&f, &single, Origin::Sd, &mut one).map(|_| ()), Err(AppError::Image(LoadError::PlaceLen)));
     assert_eq!(sd_place_of(text_base(&f).unwrap()), Some(8), "the packager names the group by its first place");
+}
+
+/// ADR-001 Q2: the system window holds table images only. An SD-origin file linked there has no SD place and `load`
+/// refuses it for a system slot; the same file loads as a table image.
+#[test]
+fn an_sd_file_in_the_system_window_is_refused() {
+    for i in 0..SYS_PLACES {
+        let s = system_slot(i).unwrap();
+        assert_eq!(sd_place_of(s.text), None, "{i}");
+        assert_eq!(place_of(s.text), None, "{i}");
+        assert_eq!(system_place_of(s.text), Some(i));
+        let f = good(&s).bytes();
+        let mut out = std::vec![0u8; s.len];
+        assert_eq!(load(&f, &s, Origin::Sd, &mut out).map(|_| ()), Err(AppError::SystemWindow), "{i}");
+        assert!(load(&f, &s, Origin::System, &mut out).is_ok(), "{i}");
+    }
+    assert!(system_slot(SYS_PLACES).is_none());
+    let t = system_slot(0).unwrap().text;
+    assert_eq!(system_place_of(t + 0x1000), None);
+    assert_eq!(system_place_of(t - 1), None);
+    assert_eq!(system_place_of(t + SYS_PLACES * LINK_REGION), None);
+    // an app place is no system place
+    assert_eq!(system_place_of(link_slot(4).unwrap().text), None);
 }
