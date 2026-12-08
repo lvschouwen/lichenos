@@ -124,10 +124,13 @@ pub const LINK_PLACES: usize = 16;
 /// it or within `GUARD` of it, so a heap or stack can never sit on a service's link address (rev-782a H1).
 pub const SYS_EXEC: (usize, usize) = (0x28_0000, 0x8_0000);
 pub const SYS_DATA: (usize, usize) = (0x5C_0000, 0x4_0000);
-/// System places: `LINK_REGION` bytes of text and of data each at a `LINK_STRIDE`, so every region is NAPOT-aligned (a
-/// view's PMP entry) and has its `GUARD` gap like an app place (rev-782a M2). The data window (256 KiB) is what limits
-/// the count: 2 places at 64 KiB. More services need a larger data window or smaller regions (owner decision, Q2).
-pub const SYS_PLACES: usize = 2;
+/// System places (4, the owner's window of Q2): text `LINK_REGION` (64 KiB) at `LINK_STRIDE` (so every region is NAPOT-
+/// aligned and has its `GUARD` gap, like an app place), data only `SYS_DATA_REGION` (32 KiB) at `SYS_DATA_STRIDE` so the
+/// 256 KiB data window holds four. A service's data block carries `.data` and `.bss` only: its heap and stack come from
+/// grants (`heap_max`), so 32 KiB is the static data limit, enforced by the ELF reader (`elf::load`).
+pub const SYS_PLACES: usize = 4;
+pub const SYS_DATA_REGION: usize = 0x8000;
+pub const SYS_DATA_STRIDE: usize = 0x1_0000;
 const LINKS: [(usize, usize); 4] = [EXEC_LINK, DATA_LINK, SYS_EXEC, SYS_DATA];
 const _: () = assert!(
     SYS_EXEC.0 >= EXEC_ARENA.0
@@ -135,9 +138,13 @@ const _: () = assert!(
         && SYS_DATA.0 >= DATA_ARENA.0
         && SYS_DATA.0 + SYS_DATA.1 <= DATA_LINK.0
         && (SYS_PLACES - 1) * LINK_STRIDE + LINK_REGION <= SYS_EXEC.1
-        && (SYS_PLACES - 1) * LINK_STRIDE + LINK_REGION <= SYS_DATA.1
+        && (SYS_PLACES - 1) * SYS_DATA_STRIDE + SYS_DATA_REGION <= SYS_DATA.1
         && SYS_EXEC.0.is_multiple_of(LINK_REGION)
-        && SYS_DATA.0.is_multiple_of(LINK_REGION),
+        && SYS_DATA_REGION.is_power_of_two()
+        && SYS_DATA_STRIDE >= SYS_DATA_REGION + GUARD
+        && SYS_DATA_STRIDE.is_multiple_of(SYS_DATA_REGION)
+        && SYS_DATA.0.is_multiple_of(SYS_DATA_STRIDE)
+        && LINK_STRIDE >= LINK_REGION + GUARD,
     "the system window does not hold its places"
 );
 const _: () = assert!(

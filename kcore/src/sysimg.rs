@@ -19,7 +19,7 @@
 //!   20 length     u32      image length in bytes, not 0
 //!   24 sha256     [u8; 32] of exactly those `length` bytes
 //!   56 role       u8       0 CoreApp, 1 Service
-//!   57 place      u8       link place: window 0 one of procman::SYSTEM_PLACES (0-3), window 1 below palloc::SYS_PLACES (2)
+//!   57 place      u8       link place: window 0 one of procman::SYSTEM_PLACES (0-3), window 1 below palloc::SYS_PLACES (4)
 //!   58 service    u16      the service id for role 1; 0 for role 0
 //!   60 caps       u32      the capabilities the process gets (no manifest cut: the entry is the grant)
 //!   64 services   u32      the service mask it may connect to

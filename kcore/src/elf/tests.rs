@@ -472,3 +472,33 @@ fn an_sd_file_in_the_system_window_is_refused() {
     // an app place is no system place
     assert_eq!(system_place_of(link_slot(4).unwrap().text), None);
 }
+
+/// ADR-001 Q2 (owner window, 4 places): a system place has 32 KiB of data window under a 64 KiB text window, so a data
+/// segment past 32 KiB, or a heap start past it, is refused (fail closed), and every place's blocks fit their windows.
+#[test]
+fn a_system_image_with_more_than_32_kib_of_data_is_refused() {
+    use crate::palloc::{SYS_DATA, SYS_DATA_REGION, SYS_EXEC};
+    for i in 0..SYS_PLACES {
+        let s = system_slot(i).unwrap();
+        let mut f = good(&s);
+        let mut out = std::vec![0u8; s.len];
+        assert!(load(&f.bytes(), &s, Origin::System, &mut out).is_ok(), "{i}");
+        // .bss reaching exactly the end of the 32 KiB window is fine, one byte more is not
+        let d = s.data as u32;
+        f.phs[4].memsz = SYS_DATA_REGION as u32 - 16;
+        assert!(load(&f.bytes(), &s, Origin::System, &mut out).is_ok(), "{i}: to the end");
+        f.phs[4].memsz = SYS_DATA_REGION as u32 - 16 + 1;
+        assert_eq!(
+            load(&f.bytes(), &s, Origin::System, &mut out).map(|_| ()),
+            Err(AppError::Elf(ElfError::Window)),
+            "{i}: .bss one byte past"
+        );
+        let mut g = good(&s);
+        g.phs[0].bytes = header_words(&s, 0x100, (d + 0x7F00) as usize);
+        assert!(load(&g.bytes(), &s, Origin::System, &mut out).is_err(), "{i}: heap start past the data window");
+        let [(_, t, tl), (_, dd, dl)] = system_blocks(i).unwrap();
+        assert!(t >= SYS_EXEC.0 && t + tl <= SYS_EXEC.0 + SYS_EXEC.1, "{i}");
+        assert!(dd >= SYS_DATA.0 && dd + dl <= SYS_DATA.0 + SYS_DATA.1 && dl == SYS_DATA_REGION, "{i}");
+    }
+    assert!(system_blocks(SYS_PLACES).is_none());
+}
