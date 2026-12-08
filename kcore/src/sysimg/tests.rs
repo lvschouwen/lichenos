@@ -1,0 +1,149 @@
+extern crate std;
+use super::*;
+use lichen_abi::manifest::Manifest;
+use sha2::{Digest, Sha256};
+use std::vec::Vec;
+
+fn entry(name: &str, off: u32, img: &[u8], role: u8, svc: u16, window: u8, place: u8) -> [u8; ENTRY_LEN] {
+    let mut e = [0u8; ENTRY_LEN];
+    e[..name.len()].copy_from_slice(name.as_bytes());
+    e[16..20].copy_from_slice(&off.to_le_bytes());
+    e[20..24].copy_from_slice(&(img.len() as u32).to_le_bytes());
+    e[24..56].copy_from_slice(&Sha256::digest(img));
+    e[56] = role;
+    e[57] = place;
+    e[58..60].copy_from_slice(&svc.to_le_bytes());
+    e[60..64].copy_from_slice(&0x30u32.to_le_bytes());
+    e[64..68].copy_from_slice(&0x8u32.to_le_bytes());
+    e[68..72].copy_from_slice(&0x4000u32.to_le_bytes());
+    e[72..76].copy_from_slice(&0x1000u32.to_le_bytes());
+    e[76..78].copy_from_slice(&8u16.to_le_bytes());
+    e[78..80].copy_from_slice(&100u16.to_le_bytes());
+    e[80] = 1;
+    e[81] = window;
+    e
+}
+
+fn table(entries: &[[u8; ENTRY_LEN]]) -> Vec<u8> {
+    let mut t = Vec::new();
+    t.extend_from_slice(&MAGIC);
+    t.extend_from_slice(&VERSION.to_le_bytes());
+    t.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    t.extend_from_slice(&(ENTRY_LEN as u16).to_le_bytes());
+    t.extend_from_slice(&[0, 0]);
+    entries.iter().for_each(|e| t.extend_from_slice(e));
+    t
+}
+
+const IMG: &[u8] = b"image bytes";
+
+fn one() -> Vec<u8> {
+    table(&[entry("echo", 4, IMG, 1, 6, 1, 0)])
+}
+
+#[test]
+fn a_table_parses_into_its_entries() {
+    let b = one();
+    let t = SysTable::parse(&b).unwrap();
+    let e = t.get(0).unwrap();
+    assert_eq!((e.name, e.offset, e.length), ("echo", 4, IMG.len() as u32));
+    assert_eq!((e.role, e.window, e.place, e.restart), (Role::Service(6), Window::System, 0, Restart::Backoff));
+    assert_eq!((e.caps, e.services, e.limits.heap_max, e.limits.handles), (0x30, 8, 0x4000, 8));
+    assert!(t.get(1).is_none());
+    assert_eq!(SysTable::parse(&table(&[])).unwrap().len(), 0);
+    assert!(SysTable::EMPTY.is_empty());
+}
+
+#[test]
+fn a_malformed_table_is_refused() {
+    let good = one();
+    let bad = |at: usize, v: u8| {
+        let mut b = good.clone();
+        b[at] = v;
+        SysTable::parse(&b).map(|_| ())
+    };
+    assert_eq!(bad(0, b'X'), Err(TableError::Magic));
+    assert_eq!(bad(4, 2), Err(TableError::Version));
+    assert_eq!(bad(8, 80), Err(TableError::Shape));
+    assert_eq!(bad(10, 1), Err(TableError::Reserved));
+    assert_eq!(bad(HEADER_LEN + 56, 2), Err(TableError::Field));
+    assert_eq!(bad(HEADER_LEN + 80, 2), Err(TableError::Field));
+    assert_eq!(bad(HEADER_LEN + 81, 2), Err(TableError::Field));
+    assert_eq!(bad(HEADER_LEN + 83, 1), Err(TableError::Reserved));
+    assert_eq!(bad(HEADER_LEN, 0), Err(TableError::Name));
+    assert_eq!(bad(HEADER_LEN + 20, 0), Err(TableError::Name), "length 0");
+    let mut long = good.clone();
+    long.push(0);
+    assert_eq!(SysTable::parse(&long).map(|_| ()), Err(TableError::Size));
+    assert_eq!(SysTable::parse(&good[..good.len() - 1]).map(|_| ()), Err(TableError::Size));
+    assert_eq!(SysTable::parse(&good[..4]).map(|_| ()), Err(TableError::Size));
+}
+
+#[test]
+fn role_and_service_id_must_agree() {
+    assert_eq!(SysTable::parse(&table(&[entry("a", 0, IMG, 1, 0, 1, 0)])).map(|_| ()), Err(TableError::Field));
+    assert_eq!(SysTable::parse(&table(&[entry("a", 0, IMG, 0, 3, 0, 0)])).map(|_| ()), Err(TableError::Field));
+    assert!(SysTable::parse(&table(&[entry("a", 0, IMG, 0, 0, 0, 0)])).is_ok());
+}
+
+#[test]
+fn duplicates_are_refused() {
+    let same_name = table(&[entry("a", 0, IMG, 1, 3, 1, 0), entry("a", 0, IMG, 1, 4, 1, 1)]);
+    let same_place = table(&[entry("a", 0, IMG, 1, 3, 1, 0), entry("b", 0, IMG, 1, 4, 1, 0)]);
+    let same_svc = table(&[entry("a", 0, IMG, 1, 3, 1, 0), entry("b", 0, IMG, 1, 3, 1, 1)]);
+    for t in [same_name, same_place, same_svc] {
+        assert_eq!(SysTable::parse(&t).map(|_| ()), Err(TableError::Duplicate));
+    }
+    // the same place number in the two windows is two places
+    let two = table(&[entry("a", 0, IMG, 0, 0, 0, 0), entry("b", 0, IMG, 1, 3, 1, 0)]);
+    assert_eq!(SysTable::parse(&two).unwrap().len(), 2);
+}
+
+#[test]
+fn verify_needs_the_exact_bytes_inside_the_bundle() {
+    let b = one();
+    let t = SysTable::parse(&b).unwrap();
+    let e = t.get(0).unwrap();
+    let mut bundle = std::vec![0u8; 4];
+    bundle.extend_from_slice(IMG);
+    assert_eq!(e.verify(&bundle), Ok(IMG));
+    let mut flipped = bundle.clone();
+    flipped[6] ^= 1;
+    assert_eq!(e.verify(&flipped), Err(VerifyError::Hash));
+    assert_eq!(e.verify(&bundle[..bundle.len() - 1]), Err(VerifyError::Range), "short or erased bundle");
+    assert_eq!(e.verify(&[]), Err(VerifyError::Range));
+    assert_eq!(e.verify(&std::vec![0xFF; 64]), Err(VerifyError::Hash), "erased flash never matches");
+}
+
+#[test]
+fn an_offset_that_wraps_is_refused_at_parse() {
+    let mut e = entry("a", 0, IMG, 0, 0, 0, 0);
+    e[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(SysTable::parse(&table(&[e])).map(|_| ()), Err(TableError::Range));
+}
+
+fn manifest<'a>(name: &'a str, caps: u32) -> Manifest<'a> {
+    Manifest {
+        abi: 1,
+        caps,
+        services: 8,
+        heap_max: 0x4000,
+        shm_max: 0x1000,
+        handles: 8,
+        cpu_permille: 100,
+        name,
+        version: "1",
+    }
+}
+
+#[test]
+fn a_manifest_that_differs_from_its_entry_is_refused() {
+    let b = one();
+    let e = SysTable::parse(&b).unwrap().get(0).unwrap();
+    assert_eq!(e.check_manifest(&manifest("echo", 0x30)), Ok(()));
+    assert_eq!(e.check_manifest(&manifest("echo", 0x31)), Err(VerifyError::Manifest), "an extra cap");
+    assert_eq!(e.check_manifest(&manifest("fs", 0x30)), Err(VerifyError::Manifest), "another name");
+    let mut m = manifest("echo", 0x30);
+    m.heap_max += 1;
+    assert_eq!(e.check_manifest(&m), Err(VerifyError::Manifest));
+}
