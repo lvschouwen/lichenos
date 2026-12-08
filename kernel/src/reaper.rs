@@ -162,7 +162,7 @@ pub fn start_boot(
     img: &[u8],
     args: [usize; 4],
 ) -> Result<(), StartError> {
-    let p = retrying(|| {
+    let p = retrying(BOOT_WAIT_MS, || {
         let (slot, places_log2) = group(i, img)?;
         book().begin_group(i, places_log2)?;
         prepare(i, slot, name, img).inspect_err(|_| {
@@ -198,19 +198,25 @@ pub fn start_waiting(
     img: &[u8],
     args: [usize; 4],
 ) -> Result<(), StartError> {
-    retrying(|| start(l, i, name, img, args))
+    retrying(CHECK_WAIT_MS, || start(l, i, name, img, args))
 }
 
-/// How long a check or boot launcher waits for the scrub passes of a heap block that is still dirty.
-const DIRTY_WAIT_MS: u64 = 250;
+/// How long a launcher waits for the scrub passes of a heap block that is still dirty, from the scrub's own work: one
+/// 32 KB pass per 1 ms tick (`SCRUB_PASS`, `SCRUB_GAP_US`) is 32 MB/s, so the largest heap grant (`HEAP_GRANT_MAX`,
+/// 8 MiB) is 256 passes, about 260 ms, and a full queue of ranges ahead of it (the comment at `scrub_pass`: 16 MB in
+/// about 0.5 s) adds about 520 ms. A check build's launcher waits `CHECK_WAIT_MS` (1 s, covers that sum); the boot
+/// start, before core 1 runs and long before the RWDT handover, waits `BOOT_WAIT_MS` (2 s, twice it). The console path
+/// never waits (`start`).
+const CHECK_WAIT_MS: u64 = 1000;
+const BOOT_WAIT_MS: u64 = 2000;
 
 /// `attempt` again after a scrub pass while it fails `Dirty` (rev-750 L5, `procman::retry_dirty`): after boot every heap
 /// page is dirty, so the first start of an app with a heap block is only too early, not refused. The pass is the one
 /// `poll` runs, here run by the launcher itself (a start is retried only after a pass really ran, so the 1 ms pacing
-/// holds) because core 0's serve loop is not turning while it waits: core 1's calls queue for at most `DIRTY_WAIT_MS`
-/// (the kernel's RWDT feed is far longer). It gives up after that, with the `Dirty` error.
-fn retrying<T>(mut attempt: impl FnMut() -> Result<T, StartError>) -> Result<T, StartError> {
-    let deadline = after(DIRTY_WAIT_MS);
+/// holds) because core 0's serve loop is not turning while it waits: core 1's calls queue for at most `wait_ms`. It
+/// gives up after that, with the `Dirty` error.
+fn retrying<T>(wait_ms: u64, mut attempt: impl FnMut() -> Result<T, StartError>) -> Result<T, StartError> {
+    let deadline = after(wait_ms);
     lichen_kcore::procman::retry_dirty(
         &mut attempt,
         |e| *e == StartError::Alloc(Error::Dirty),

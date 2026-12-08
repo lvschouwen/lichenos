@@ -440,7 +440,7 @@ fn serve_peer_closed(ep: usize) -> isize {
         return 1;
     }
     let (r, n) = recv_into(ep, &mut buf);
-    if r != 0 || n.out_flags != abi::kobj::recv::PEER_CLOSED || n.out_len != 0 {
+    if r != 0 || n.out_flags & abi::kobj::recv::PEER_CLOSED == 0 || n.out_len != 0 {
         return 2;
     }
     if n.out_badge != m.out_badge || n.out_pid != m.out_pid {
