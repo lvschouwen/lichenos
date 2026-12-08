@@ -34,7 +34,9 @@ pub(super) struct Pending {
     pub(super) kind: Kind,
 }
 impl Pending {
-    pub(super) const NONE: Pending = Pending { off: 0, len: 0, kind: Kind::Data };
+    /// `Kind::Exec` is 0: a non-zero entry would move the whole `Palloc` static from bss into .data (8 KB of the
+    /// load region); an empty entry's kind is never read.
+    pub(super) const NONE: Pending = Pending { off: 0, len: 0, kind: Kind::Exec };
 }
 
 impl Palloc {
@@ -152,6 +154,13 @@ mod tests {
     use super::super::{fence, Life, Palloc, Purpose, Scrub, DATA_ARENA, EXEC_ARENA};
     use super::*;
     use std::vec::Vec;
+
+    /// An all-zero `Palloc::EMPTY` keeps the static in bss; a non-zero empty entry moved 8 KB into the load region.
+    #[test]
+    fn an_empty_entry_is_all_zero() {
+        assert_eq!(Pending::NONE.kind as u8, 0);
+        assert_eq!((Pending::NONE.off, Pending::NONE.len), (0, 0));
+    }
 
     struct Rec(Vec<(usize, usize)>);
     impl Scrub for Rec {
