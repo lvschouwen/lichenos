@@ -7,11 +7,19 @@
 //! service the caller reports as alive also when fs answers "no card" counts as alive: the caller decides what
 //! alive means, this module only sees the ticks. A load-ram boot has no services and so builds `Health::new(0)`.
 
+//!
+//! Cadence contract (the kernel's poll, wired in the #783 W2 lane): `alive(i, now)` on every poll for each service
+//! that is up, with a poll period under `POLL_PERIOD_MAX_MS`; fs answering "no card" still ticks. A kernel that
+//! ticks only on events, or polls slower than `MAX_TICK_GAP_MS`, never confirms (fails closed). An index outside
+//! the table (a lost `failed`, `bound` or `alive`) poisons the window for the rest of the boot.
+
+/// The longest poll period the kernel may have; `MAX_TICK_GAP_MS` leaves room for two missed polls.
+pub const POLL_PERIOD_MAX_MS: u64 = 1_000;
 /// How long every service must have been alive without a gap, in ms.
 pub const WINDOW_MS: u64 = 10_000;
 /// The longest silence between two alive ticks that is not a gap, in ms. Without ticks within this a service is
 /// treated as down, so a hung process cannot ride out the window on its `bound` alone.
-pub const MAX_TICK_GAP_MS: u64 = 3_000;
+pub const MAX_TICK_GAP_MS: u64 = 3 * POLL_PERIOD_MAX_MS;
 /// Services tracked at most (the system window holds four places, ADR-001 section 3).
 pub const MAX_SERVICES: usize = 8;
 
@@ -28,6 +36,8 @@ enum Svc {
 #[derive(Clone, Copy, Debug)]
 pub struct Health {
     n: usize,
+    /// An out-of-range index was reported: some service's state was lost, so never GOOD.
+    poisoned: bool,
     svc: [Svc; MAX_SERVICES],
 }
 
@@ -39,7 +49,7 @@ impl Health {
         if n > MAX_SERVICES {
             svc[0] = Svc::Failed;
         }
-        Health { n: if n > MAX_SERVICES { MAX_SERVICES } else { n }, svc }
+        Health { poisoned: false, n: if n > MAX_SERVICES { MAX_SERVICES } else { n }, svc }
     }
 
     /// Service `i` is bound and running at `now` (also after a restart): its window starts here.
@@ -80,18 +90,21 @@ impl Health {
 
     /// Whether `confirm_good` may write GOOD at `now`.
     pub fn may_confirm_good(&self, now: u64) -> bool {
-        self.svc[..self.n].iter().all(|s| match *s {
-            Svc::Up { since, last } => {
-                now.saturating_sub(last) <= MAX_TICK_GAP_MS && now.saturating_sub(since) >= WINDOW_MS
-            }
-            _ => false,
-        }) && !self.svc.contains(&Svc::Failed)
+        !self.poisoned
+            && self.svc[..self.n].iter().all(|s| match *s {
+                Svc::Up { since, last } => {
+                    now.saturating_sub(last) <= MAX_TICK_GAP_MS && now.saturating_sub(since) >= WINDOW_MS
+                }
+                _ => false,
+            })
+            && !self.svc.contains(&Svc::Failed)
     }
 
     fn slot(&mut self, i: usize) -> Option<&mut Svc> {
         if i < self.n {
             self.svc.get_mut(i)
         } else {
+            self.poisoned = true;
             None
         }
     }
