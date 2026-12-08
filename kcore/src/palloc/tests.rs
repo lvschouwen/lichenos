@@ -873,16 +873,16 @@ fn the_system_window_is_reserved_from_first_fit() {
     let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
     for i in 0..400 {
         let kind = if i % 3 == 0 { Kind::Exec } else { Kind::Data };
-        if let Ok((_, b)) = a.alloc(i % (OWNERS - 2), kind, PAGE << (i % 5), &mut mem) {
+        if let Ok((_, b)) = a.alloc(i % (OWNERS - SYS_PLACES), kind, PAGE << (i % 5), &mut mem) {
             for (w, wl) in [SYS_EXEC, SYS_DATA] {
                 assert!(b.off + b.len + GUARD <= w || w + wl + GUARD <= b.off, "{b:x?} near the system window");
             }
         }
     }
-    let owner = OWNERS - 1;
     for i in 0..SYS_PLACES {
-        let (t, d) = (SYS_EXEC.0 + i * LINK_STRIDE, SYS_DATA.0 + i * LINK_STRIDE);
-        assert!(a.alloc_at(owner, Kind::Exec, t, LINK_REGION, &mut mem).is_ok(), "system text {i}");
-        assert!(a.alloc_at(owner, Kind::Data, d, LINK_REGION, &mut mem).is_ok(), "system data {i}");
+        let owner = OWNERS - 1 - i; // an owner holds a few blocks at most: one per place
+        let [(_, t, tl), (_, d, dl)] = crate::elf::system_blocks(i).unwrap();
+        assert!(a.alloc_at(owner, Kind::Exec, t, tl, &mut mem).is_ok(), "system text {i}");
+        assert!(a.alloc_at(owner, Kind::Data, d, dl, &mut mem).is_ok(), "system data {i}");
     }
 }
