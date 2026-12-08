@@ -293,7 +293,7 @@ pub fn flush(k: &mut Kernel) {
             // (only with a connection: as `serve::poll`, a trap on a badge with no service stays as cheap as before)
             direct(k, |hub, port| {
                 if hub.router.connections() != 0 {
-                    hub.router.poll(&mut hub.echo, port);
+                    hub.router.poll(&mut hub.svc, port);
                 }
             });
             return;
