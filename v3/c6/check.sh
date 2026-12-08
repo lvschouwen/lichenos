@@ -52,6 +52,10 @@ vec=$(awk '/<trap_vectors>:/{on=1;next} on&&/^$/{exit} on' <<<"$dis")
 "$SYSROOT_BIN/llvm-nm" "$ELF" | grep -q ' T trap_vectors$' || { echo "no trap_vectors" >&2; exit 1; }
 [ $((0x$("$SYSROOT_BIN/llvm-nm" "$ELF" | awk '$3=="trap_vectors"{print $1}') % 256)) -eq 0 ] || { echo "trap_vectors is not 256-aligned" >&2; exit 1; }
 echo "trap vectors: 32 x 4 B, 256-aligned"
+# #754: k_trap returns by falling through into k_resume, so the instruction after trap_common's call to k_trap must be
+# k_resume's first one (a block placed there ran on the first tick and faked an access fault on the bench)
+after=$(awk '/<trap_common>:/{on=1} on&&/jalr.*<k_trap>/{getline; while($0==""||$0~/^#/)getline; print; exit}' <<<"$dis")
+[[ "$after" == *"<k_resume>:"* ]] || { echo "trap_common: k_trap's return does not fall into k_resume, got: $after" >&2; exit 1; }
 (cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$OUT" c6-kernel)
 HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 0230 ] || { echo "C6 kernel header bytes 2-3 are $HDR, want 0230" >&2; exit 1; }
