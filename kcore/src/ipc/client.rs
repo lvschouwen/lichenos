@@ -13,9 +13,11 @@
 //!   referenced here, the lent original is dropped. The place is not reused before that answer (`busy`), so a late
 //!   handle never reaches another process.
 use super::{Answer, Caller, Moved, Req, Rx};
+use crate::grant::Grant;
 use crate::handles::{Handles, Obj};
 use crate::objects::Objects;
 use lichen_abi::err;
+use lichen_abi::manifest::Origin;
 use lichen_abi::rights::{self, Kind};
 use lichen_abi::wire::WireEnum;
 
@@ -346,7 +348,14 @@ impl<const P: usize> Client<P> {
     }
 
     /// The identity the router attests for place `p`'s current call through handle `ep` (its badge).
-    pub fn caller(&self, p: usize, pid: u32, caps: u32, services: u32, ep: Option<Obj>) -> Caller {
-        Caller { pid, caps, badge: ep.map_or(0, |e| e.badge), tag: self.tag(p), services }
+    pub fn caller(&self, p: usize, pid: u32, grant: &Grant, ep: Option<Obj>) -> Caller {
+        Caller {
+            pid,
+            caps: grant.caps,
+            badge: ep.map_or(0, |e| e.badge),
+            tag: self.tag(p),
+            services: grant.services,
+            system: grant.origin == Origin::System,
+        }
     }
 }

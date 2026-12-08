@@ -59,6 +59,10 @@ pub mod recv {
     /// `PEER_RING` = 8): resync the client state (HANDLE_INFO, a fresh round of requests). Sticky until read; it rides
     /// on the next notice, or comes alone (out_badge and out_pid 0) when none is pending.
     pub const PEER_LOST: u32 = 1 << 1;
+    /// #634 (ADR-001 5.1): the sender's grant has `Origin::System`, kernel-attested like `out_caps` and never taken from
+    /// the sender. A server (fs) gives whole-card access only to such a connection; an SD app never has it, whatever
+    /// name or manifest it copies. Only on a message (SEND or CALL), never on a notice.
+    pub const SYSTEM: u32 = 1 << 2;
 }
 
 /// The IPC descriptor every IPC_* call takes (a pointer to it in a1, IPC_REPLY's a0). 56 bytes.

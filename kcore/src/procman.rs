@@ -2,6 +2,9 @@
 //! does not know: each place's app name and grant. Pure logic; the kernel's reaper (core 0) will own one `Procs` in
 //! place of its bare `Book` (#634 increment 2), so there is still one book and one start path.
 //!
+//! - **Places:** one place per app (`begin` takes no group): #749's groups are the reaper's `life::link_group` and
+//!   `Book::begin_group`, and an image linked for a group is refused by the single-place loader (`image::validate`
+//!   `PlaceLen`; rev-634c L2).
 //! - **Start** (`begin`): an SD app never takes a system place (`SYSTEM_PLACES`: images are linked for fixed places,
 //!   so a count would let an SD app lock a system image out of its own, rev-634 M2; the earlier count of reserved
 //!   places is gone, rev-634b L1 L3: with the places kept by number it only cost SD places). Its name is `[a-z0-9._-]` and never a built-in app's, and no name runs twice; then the book's own checks
@@ -46,6 +49,24 @@ pub const fn may_install(origin: Origin, i: usize) -> bool {
     match origin {
         Origin::System => i < PROC_SLOTS,
         Origin::Sd => sd_place(i),
+    }
+}
+
+/// Run `attempt` again while it fails with a `dirty` error and `pump` says there is time left (rev-750 L5): after
+/// boot every heap page is dirty, so a start whose heap block waits for the deferred zeroing (`palloc::Error::Dirty`)
+/// is not a refusal, only too early. `pump` runs one scrub pass (and checks the deadline: false gives up); any other
+/// error, or the last dirty one, comes back as it is. Every launcher (the proc service, the console's run, the boot
+/// start) goes through this one loop.
+pub fn retry_dirty<T, E>(
+    mut attempt: impl FnMut() -> Result<T, E>,
+    dirty: impl Fn(&E) -> bool,
+    mut pump: impl FnMut() -> bool,
+) -> Result<T, E> {
+    loop {
+        match attempt() {
+            Err(e) if dirty(&e) && pump() => {}
+            r => return r,
+        }
     }
 }
 

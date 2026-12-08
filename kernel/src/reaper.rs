@@ -162,10 +162,12 @@ pub fn start_boot(
     img: &[u8],
     args: [usize; 4],
 ) -> Result<(), StartError> {
-    let (slot, places_log2) = group(i, img)?;
-    book().begin_group(i, places_log2)?;
-    let p = prepare(i, slot, name, img).inspect_err(|_| {
-        let _ = book().start_failed(i);
+    let p = retrying(|| {
+        let (slot, places_log2) = group(i, img)?;
+        book().begin_group(i, places_log2)?;
+        prepare(i, slot, name, img).inspect_err(|_| {
+            let _ = book().start_failed(i);
+        })
     })?;
     if loader::install(k, i, p, args).is_err() {
         // A free slot before core 1 ran: cannot happen. The view (hart 1's) cannot be dropped here on core 0.
@@ -181,7 +183,31 @@ pub fn start_boot(
 /// Start `img` as process `i` on the running core 1: prepared here, installed there at its next trap (OP_START). The
 /// outcome comes back as a control reply (`on_reply`).
 pub fn start(l: &mut Link, i: usize, name: &'static str, img: &[u8], args: [usize; 4]) -> Result<(), StartError> {
-    start_with(l, i, name, img, args, Grant::builtin())
+    retrying(|| start_with(l, i, name, img, args, Grant::builtin()))
+}
+
+/// How long a launcher waits for the scrub passes of a heap block that is still dirty.
+const DIRTY_WAIT_MS: u64 = 250;
+
+/// `attempt` again after a scrub pass while it fails `Dirty` (rev-750 L5, `procman::retry_dirty`): after boot every heap
+/// page is dirty, so the first start of an app with a heap block is only too early, not refused. The pass is the one
+/// `poll` runs, here run by the launcher itself (a start is retried only after a pass really ran, so the 1 ms pacing
+/// holds) because core 0's serve loop is not turning while it waits: core 1's calls queue for at most `DIRTY_WAIT_MS`
+/// (the kernel's RWDT feed is far longer). It gives up after that, with the `Dirty` error.
+fn retrying<T>(mut attempt: impl FnMut() -> Result<T, StartError>) -> Result<T, StartError> {
+    let deadline = after(DIRTY_WAIT_MS);
+    lichen_kcore::procman::retry_dirty(
+        &mut attempt,
+        |e| *e == StartError::Alloc(Error::Dirty),
+        || {
+            while !scrub_pass() {
+                if crate::platform::hw::clint::mtime() >= deadline {
+                    return false;
+                }
+            }
+            true
+        },
+    )
 }
 
 // The check-b heap rows (#750) start the rogue with a heap grant; prod has no manifests yet (#634).
@@ -332,7 +358,7 @@ pub fn poll() -> u32 {
             freed |= 1 << i;
         }
     }
-    scrub_pass();
+    let _ = scrub_pass();
     freed
 }
 
@@ -343,12 +369,12 @@ static SCRUB_LAST: Global<u64> = Global::new(0);
 /// in 32 KB passes, never in one reap. A fault on core 1 that overlaps a pass costs it about 12 µs (c25a1f54: only
 /// faults while the queue was non-empty, in pairs), so the passes are paced to one per 1 ms tick: core 0's PSRAM write
 /// duty while draining drops from nearly all of the time to about 30%, and a 16 MB queue drains in about 0.5 s.
-fn scrub_pass() {
+fn scrub_pass() -> bool {
     let now = crate::platform::hw::clint::mtime();
     // SAFETY: core 0's thread context, like `book()`; no reference to the cell is kept.
     let last = unsafe { SCRUB_LAST.get() };
     if now.wrapping_sub(*last) < crate::timebase::us_to_ticks(SCRUB_GAP_US) {
-        return;
+        return false;
     }
     *last = now;
     psram::scrub_some();
@@ -360,6 +386,7 @@ fn scrub_pass() {
         *m = (*m).max(dt);
     }
     scrub_report();
+    true
 }
 
 /// The least time between two scrub passes (the 1 ms tick).

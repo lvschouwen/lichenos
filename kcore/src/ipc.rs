@@ -58,6 +58,9 @@ pub struct Caller {
     pub tag: u32,
     /// The services the caller's grant may connect to (bit n = `svc::id` n). The router checks it, authoritative.
     pub services: u32,
+    /// The caller's grant has `Origin::System` (`recv::SYSTEM`): from the grant the kernel keeps for its process, never
+    /// from where it runs or what it calls itself (#634, ADR-001 5.1).
+    pub system: bool,
 }
 
 /// A receive's room: its buffer's capacity and whether it reserved a handle slot; `poll`: a timeout of 0, so a call
@@ -105,7 +108,7 @@ impl Moved {
     }
 }
 
-pub const CALLER_WORDS: usize = 5;
+pub const CALLER_WORDS: usize = 6;
 
 /// A request as plain words, for the bounce buffer that carries it to core 0 (so the static stays zero bytes).
 pub const REQ_WORDS: usize = 7;
@@ -143,10 +146,10 @@ impl Req {
 }
 impl Caller {
     pub fn to_words(&self) -> [u32; CALLER_WORDS] {
-        [self.pid, self.caps, self.badge, self.tag, self.services]
+        [self.pid, self.caps, self.badge, self.tag, self.services, self.system as u32]
     }
     pub fn from_words(w: [u32; CALLER_WORDS]) -> Caller {
-        Caller { pid: w[0], caps: w[1], badge: w[2], tag: w[3], services: w[4] }
+        Caller { pid: w[0], caps: w[1], badge: w[2], tag: w[3], services: w[4], system: w[5] != 0 }
     }
 }
 
@@ -356,6 +359,8 @@ struct Conn {
     sent: bool,
     /// The service ended (`service_ended`): every call answers EPIPE until the client closes the connection.
     dead: bool,
+    /// The kernel-bound endpoint this connection reaches (`bind_service`), 0 for an in-kernel service.
+    ep: u32,
 }
 const CONN0: Conn = Conn {
     used: false,
@@ -368,7 +373,20 @@ const CONN0: Conn = Conn {
     want: false,
     sent: false,
     dead: false,
+    ep: 0,
 };
+
+/// A service id bound to the endpoint the kernel made for the role's process (ADR-001 5.1). `ep` 0: not bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Bind {
+    ep: u32,
+    /// The place and generation-qualified pid of the process behind it: when it ends the service ends with it.
+    place: u8,
+    pid: u32,
+}
+
+/// Service ids a grant's mask can name (`Caller::services` is a u32).
+const SERVICES: usize = 32;
 
 /// An app endpoint's readiness signal (EP_BIND): `want` a message or notice waits with no receiver, `sent` it was
 /// signalled and no IPC_RECV has come since (one signal per receive, like a connection's per pull).
@@ -393,6 +411,9 @@ pub struct Router<const P: usize> {
     sig: [EpSig; EP_MAX],
     /// Service handles `poll` had no slot to hand back to `Services::rejected` (never expected: one slot per place).
     lost: u32,
+    /// Service id -> the process the kernel started for it (`bind_service`). Only the kernel's own calls write it:
+    /// there is no request, notice or syscall that does (#634, ADR-001 invariant 6).
+    bound: [Bind; SERVICES],
 }
 
 impl<const P: usize> Default for Router<P> {
@@ -422,6 +443,7 @@ impl<const P: usize> Router<P> {
             seq: 0,
             sig: [EpSig { id: 0, bound: false, want: false, sent: false }; EP_MAX],
             lost: 0,
+            bound: [Bind { ep: 0, place: 0, pid: 0 }; SERVICES],
         }
     }
 
@@ -446,6 +468,7 @@ impl<const P: usize> Router<P> {
             let sg = at!((*p).sig).cast::<EpSig>();
             (0..EP_MAX).for_each(|i| sg.add(i).write(EpSig { id: 0, bound: false, want: false, sent: false }));
             at!((*p).lost).write(0);
+            at!((*p).bound).write([Bind::default(); SERVICES]);
         }
     }
 
@@ -501,7 +524,7 @@ impl<const P: usize> Router<P> {
 
     #[allow(clippy::too_many_arguments)]
     fn send(&mut self, p: usize, who: Caller, id: u32, len: u32, moved: Moved, call: Option<Rx>, port: &mut impl Port) {
-        if self.closed.get(ep_index(id)).is_some_and(|&c| c == id) {
+        if self.is_closed(id) {
             return port.answer(p, Answer::back(err::EPIPE, moved));
         }
         self.park(p, W::Send { id, len, moved, call, who });
@@ -603,7 +626,8 @@ impl<const P: usize> Router<P> {
             port.copy(s, r, len as usize);
         }
         let token = call.map_or(0, |_| self.token(s));
-        let out = Out { len, badge: who.badge, pid: who.pid, reply: token, flags: 0, caps: who.caps };
+        let flags = if who.system { recv::SYSTEM } else { 0 };
+        let out = Out { len, badge: who.badge, pid: who.pid, reply: token, flags, caps: who.caps };
         self.done(r, Answer { a0: 0, out: Some(out), give: moved, returned: false, copy: true }, port);
         match call {
             Some(rx) => {
@@ -656,12 +680,17 @@ impl<const P: usize> Router<P> {
     // ---- services ----
 
     /// SVC_CONNECT. The grant's services mask first (EPERM), so a process does not even learn which services exist
-    /// beyond the ones it may use; then the service (ENOENT), then a free connection (ENOSPC).
+    /// beyond the ones it may use; then the service (ENOENT: the kernel-bound endpoint if the kernel bound one and
+    /// it still lives, else an in-kernel service), then a free connection (ENOSPC).
     fn connect(&mut self, p: usize, who: Caller, service: u16, svc: &mut impl Services, port: &mut impl Port) {
         if service >= 32 || who.services & 1 << service == 0 {
             return port.answer(p, Answer::err(err::EPERM));
         }
-        if !svc.exists(service) {
+        // A bound id is answered by its endpoint or by nothing: it never falls back to an in-kernel service of the
+        // same id, and no app endpoint is ever consulted (invariant 6).
+        let ep = self.bound[service as usize].ep;
+        let live = if ep != 0 { !self.is_closed(ep) } else { svc.exists(service) };
+        if !live {
             return port.answer(p, Answer::err(err::ENOENT));
         }
         let Some(i) = self.conns.iter().position(|c| !c.used) else {
@@ -679,8 +708,33 @@ impl<const P: usize> Router<P> {
             want: false,
             sent: false,
             dead: false,
+            ep,
         };
         port.answer(p, Answer::err((CONN_BIT | (gen as u32) << 8 | i as u32) as isize));
+    }
+
+    fn is_closed(&self, ep: u32) -> bool {
+        self.closed.get(ep_index(ep)).is_some_and(|&c| c == ep)
+    }
+
+    /// Bind service id `service` to endpoint `ep`, whose receiver is the process `pid` the kernel just started at
+    /// place `place` for that role (ADR-001 5.1). Kernel code only: no request, notice or syscall reaches this, so no
+    /// process can claim a service id. False (nothing bound) for an id past the mask, an id already bound (it must
+    /// end first, `service_ended`), no endpoint, or a place outside the router.
+    pub fn bind_service(&mut self, service: u16, ep: u32, place: usize, pid: u32) -> bool {
+        match self.bound.get_mut(service as usize) {
+            Some(b) if b.ep == 0 && ep != 0 && place < P => {
+                *b = Bind { ep, place: place as u8, pid };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The (place, pid) of the process `service` is bound to.
+    pub fn bound_to(&self, service: u16) -> Option<(usize, u32)> {
+        let b = self.bound.get(service as usize).filter(|b| b.ep != 0)?;
+        Some((b.place as usize, b.pid))
     }
 
     /// The connection a live id names.
@@ -715,6 +769,11 @@ impl<const P: usize> Router<P> {
         }
         // a call is the pull: the next signal may go out
         self.conns[i].sent = false;
+        if self.conns[i].ep != 0 {
+            // the kernel-bound endpoint: queued and delivered like any app endpoint's message (badge, PEER_CLOSED)
+            let who = Caller { badge: self.conns[i].badge, ..who };
+            return self.send(p, who, self.conns[i].ep, len, moved, call, port);
+        }
         let info = self.info(i, who);
         let out = svc.call(self.conns[i].service, &info, port.buf(p), len as usize, moved, call.is_none());
         match out {
@@ -857,6 +916,12 @@ impl<const P: usize> Router<P> {
                 self.done(c, Answer::err(err::EPIPE), port);
             }
         }
+        // a service bound to this place's process ends with it
+        for service in 0..SERVICES as u16 {
+            if self.bound[service as usize].ep != 0 && self.bound[service as usize].place as usize == p {
+                self.service_ended(service, svc, port);
+            }
+        }
         // PEER_CLOSED for every endpoint it sent on; a receiver already waiting gets its notice now
         self.peers.iter_mut().for_each(|t| t.ended(p));
         // (an endpoint nobody waits on signals its bound bit, EP_BIND)
@@ -909,6 +974,11 @@ impl<const P: usize> Router<P> {
         for c in self.conns.iter_mut().filter(|c| c.used && c.service == service) {
             (c.dead, c.want, c.sent) = (true, true, false);
         }
+        // a kernel-bound service is unbound with its process: its queued senders get EPIPE, a new start binds anew
+        if let Some(b) = self.bound.get_mut(service as usize).filter(|b| b.ep != 0) {
+            let ep = core::mem::take(b).ep;
+            self.ep_closed(ep, port);
+        }
         self.flush_signals(port);
     }
 
@@ -917,7 +987,7 @@ impl<const P: usize> Router<P> {
         if let Some(i) = self.conn_of(id) {
             let c = self.conns[i];
             let info = ConnInfo { conn: i as u8, client: c.client, pid: c.pid, badge: c.badge, caps: c.caps };
-            if !c.dead {
+            if !c.dead && c.ep == 0 {
                 svc.closed(c.service, &info);
             }
             self.conns[i] = Conn { gen: c.gen, ..CONN0 };
@@ -937,6 +1007,7 @@ impl<const P: usize> Router<P> {
         }
         self.closed = [0; EP_MAX];
         self.sig = [EpSig::default(); EP_MAX];
+        self.bound = [Bind::default(); SERVICES];
     }
 }
 

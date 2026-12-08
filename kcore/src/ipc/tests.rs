@@ -168,7 +168,13 @@ impl Sim {
         let req = self.c.begin(p, kind, &call, &mut self.h, &mut self.o)?;
         self.wire.bounce[p][..payload.len()].copy_from_slice(payload);
         self.requests[p] += 1;
-        let who = self.c.caller(p, 0x100 + p as u32, 0x10 + p as u32, self.services[p], call.ep);
+        let grant = crate::grant::Grant {
+            origin: lichen_abi::manifest::Origin::Sd,
+            caps: 0x10 + p as u32,
+            services: self.services[p],
+            ..crate::grant::Grant::builtin()
+        };
+        let who = self.c.caller(p, 0x100 + p as u32, &grant, call.ep);
         self.to_router.push_back(ToRouter::Req(p, who, req));
         Ok(())
     }
@@ -850,7 +856,7 @@ fn words_round_trip() {
     }
     assert_eq!(Req::from_words([0; REQ_WORDS]), None, "a slot nobody wrote");
     assert_eq!(Req::from_words([5, 1 << 16, 0, 0, 0, 0, 0]), None);
-    let who = Caller { pid: 0x301, caps: 3, badge: 5, tag: 9, services: 1 << 6 };
+    let who = Caller { pid: 0x301, caps: 3, badge: 5, tag: 9, services: 1 << 6, system: true };
     assert_eq!(Caller::from_words(who.to_words()), who);
     let out = Out { len: 4, badge: 1, pid: 2, reply: 3, flags: 4, caps: 5 };
     for a in [
@@ -1339,4 +1345,169 @@ fn a_peer_that_ends_signals_a_bound_endpoint() {
     r.request(0, Caller::default(), Req::Recv { id, rx: Rx { poll: true, ..rx } }, &mut svc, &mut w);
     let Some(ToClient::Answer(0, a)) = w.back.pop_front() else { panic!("no answer") };
     assert_eq!(a.out.map(|o| o.flags), Some(recv::PEER_CLOSED));
+}
+
+// ---- #634 increment 2a: kernel-bound services and the origin flag ----
+
+fn answers(w: &mut Wire) -> Vec<(usize, Answer)> {
+    w.back
+        .drain(..)
+        .filter_map(|m| match m {
+            ToClient::Answer(p, a) => Some((p, a)),
+            ToClient::Signal(_) => None,
+        })
+        .collect()
+}
+
+/// A router with `FS` bound to endpoint `EP` of the process (pid 0x100) at place 0, as the kernel does when it starts
+/// the role's process; place 1 holds a client whose grant names FS.
+const EP: u32 = 0x0102;
+fn bound_world() -> (Router<P>, Wire) {
+    let mut r: Router<P> = Router::new();
+    assert!(r.bind_service(id::FS, EP, 0, 0x100));
+    (r, Wire::new())
+}
+fn client(system: bool) -> Caller {
+    Caller { pid: 0x201, caps: 0, badge: 7, services: 1 << id::FS, system, ..Caller::default() }
+}
+fn connect_fs(r: &mut Router<P>, w: &mut Wire, who: Caller) -> u32 {
+    r.request(1, who, Req::Connect { service: id::FS, badge: 7 }, &mut NoServices, w);
+    let a = answers(w).pop().expect("answered").1;
+    assert!(a.a0 as u32 & CONN_BIT != 0, "connected: {}", a.a0);
+    a.a0 as u32
+}
+const CALL: Option<Rx> = Some(Rx { cap: 64, take: false, poll: false });
+const RX: Rx = Rx { cap: 64, take: false, poll: false };
+
+/// ADR-001 5.1: SVC_CONNECT on a bound id reaches the kernel-made endpoint, with the existing queueing.
+#[test]
+fn a_connect_to_a_bound_id_reaches_the_endpoint_queued_and_delivered() {
+    let (mut r, mut w) = bound_world();
+    let conn = connect_fs(&mut r, &mut w, client(false));
+    // the call comes before the server receives: it waits in the endpoint's queue
+    w.bounce[1][..3].copy_from_slice(b"hey");
+    r.request(
+        1,
+        client(false),
+        Req::Send { id: conn, len: 3, moved: Moved::NONE, call: CALL },
+        &mut NoServices,
+        &mut w,
+    );
+    assert!(answers(&mut w).is_empty() && r.parked(1));
+    r.request(0, Caller { pid: 0x100, ..Caller::default() }, Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+    let (p, a) = answers(&mut w).pop().expect("the receive is answered");
+    let o = a.out.expect("a message");
+    assert_eq!((p, a.a0, o.len, o.badge, o.pid), (0, 0, 3, 7, 0x201));
+    assert_eq!(&w.bounce[0][..3], b"hey");
+    assert_ne!(o.reply, 0, "a CALL carries its reply token");
+    assert_eq!(o.flags & recv::SYSTEM, 0, "not a system caller");
+    // the server's reply answers the client
+    w.bounce[0][..2].copy_from_slice(b"ok");
+    r.request(0, Caller::default(), Req::Reply { token: o.reply, len: 2, moved: Moved::NONE }, &mut NoServices, &mut w);
+    let got = answers(&mut w);
+    assert!(got.iter().any(|(p, a)| *p == 1 && a.a0 == 0 && a.out.is_some_and(|o| o.len == 2)));
+    assert_eq!(&w.bounce[1][..2], b"ok");
+}
+
+/// ADR-001 5.1 and invariant 6: no request, notice or syscall binds a service id, so an app endpoint, however it is
+/// served, never answers SVC_CONNECT(FS): the id is absent (ENOENT) until the kernel binds it.
+#[test]
+fn an_app_endpoint_never_answers_a_service_connect() {
+    let mut r: Router<P> = Router::new();
+    let mut w = Wire::new();
+    // an app serves endpoint EP at place 2 and waits
+    r.request(2, Caller { pid: 0x300, ..Caller::default() }, Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+    r.request(1, client(false), Req::Connect { service: id::FS, badge: 7 }, &mut NoServices, &mut w);
+    let (p, a) = answers(&mut w).pop().unwrap();
+    assert_eq!((p, a.a0), (1, err::ENOENT), "the id is unbound: no endpoint is consulted");
+    assert!(r.parked(2), "the app's receive saw nothing");
+    // a caller without the grant bit is refused before anything is looked up
+    let nobody = Caller { services: 0, ..client(false) };
+    r.request(1, nobody, Req::Connect { service: id::FS, badge: 7 }, &mut NoServices, &mut w);
+    assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::EPERM);
+    // only the kernel's own call binds, once per id, with an endpoint and a place of the router
+    assert!(!r.bind_service(id::FS, 0, 0, 0x100), "no endpoint");
+    assert!(!r.bind_service(32, EP, 0, 0x100), "no such service id");
+    assert!(!r.bind_service(id::FS, EP, P, 0x100), "no such place");
+    assert!(r.bind_service(id::FS, EP, 0, 0x100));
+    assert!(!r.bind_service(id::FS, 0x0103, 2, 0x300), "an id already bound is never taken over");
+    assert_eq!(r.bound_to(id::FS), Some((0, 0x100)));
+}
+
+/// The origin flag (ADR-001 5.1, invariant 2): `recv::SYSTEM` rides on a message exactly when the caller's grant says
+/// `Origin::System`, whatever place the process runs at or name it carries.
+#[test]
+fn the_system_flag_follows_the_grant() {
+    let (mut r, mut w) = bound_world();
+    for system in [true, false] {
+        let who = client(system);
+        let conn = connect_fs(&mut r, &mut w, who);
+        r.request(0, Caller::default(), Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+        r.request(1, who, Req::Send { id: conn, len: 0, moved: Moved::NONE, call: None }, &mut NoServices, &mut w);
+        let o = answers(&mut w).into_iter().find_map(|(p, a)| (p == 0).then_some(a.out?)).expect("delivered");
+        assert_eq!(o.flags & recv::SYSTEM != 0, system);
+        r.disconnect(conn, &mut NoServices);
+    }
+}
+
+/// The flag comes from the kernel's grant for the process: an SD app that copies a system app's name and manifest
+/// still has `Origin::Sd`, the SD ceiling, and no flag (ADR-001 invariant 2).
+#[test]
+fn a_copied_manifest_from_sd_never_attests_system() {
+    use crate::grant::Grant;
+    use lichen_abi::manifest::{cap, Manifest, Origin};
+    let m = Manifest {
+        abi: lichen_abi::ABI_VERSION,
+        caps: cap::ALL,
+        services: 1 << id::FS,
+        heap_max: 1 << 16,
+        shm_max: 0,
+        handles: 4,
+        cpu_permille: 100,
+        name: "fs",
+        version: "1",
+    };
+    let s = Sim::new();
+    let sd = s.c.caller(1, 0x201, &Grant::of(&m, Origin::Sd), None);
+    let sys = s.c.caller(1, 0x201, &Grant::of(&m, Origin::System), None);
+    assert!(!sd.system && sys.system);
+    assert_eq!(sd.caps & !cap::SD_CEILING, 0, "the SD ceiling holds with the copied manifest");
+}
+
+/// PEER_CLOSED reaches a kernel-bound server like any app endpoint's: the client's end shows up in its next receive.
+#[test]
+fn a_bound_server_hears_of_a_client_that_ended() {
+    let (mut r, mut w) = bound_world();
+    let conn = connect_fs(&mut r, &mut w, client(true));
+    r.request(0, Caller::default(), Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+    r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: None }, &mut NoServices, &mut w);
+    answers(&mut w);
+    r.ended(1, &mut NoServices, &mut w);
+    r.request(0, Caller::default(), Req::Recv { id: EP, rx: RX }, &mut NoServices, &mut w);
+    let o = answers(&mut w).into_iter().find_map(|(p, a)| (p == 0).then_some(a.out?)).expect("a notice");
+    assert_eq!((o.flags & recv::PEER_CLOSED, o.badge, o.pid), (recv::PEER_CLOSED, 7, 0x201));
+}
+
+/// The bound process ends: its queued callers get EPIPE, its connections are dead, the id is absent until the kernel
+/// binds the next process (a new generation), and the old connection never reaches it.
+#[test]
+fn a_bound_service_ends_with_its_process_and_rebinds() {
+    let (mut r, mut w) = bound_world();
+    let conn = connect_fs(&mut r, &mut w, client(true));
+    r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: CALL }, &mut NoServices, &mut w);
+    assert!(r.parked(1));
+    r.ended(0, &mut NoServices, &mut w);
+    assert_eq!(answers(&mut w).into_iter().find(|(p, _)| *p == 1).map(|(_, a)| a.a0), Some(err::EPIPE));
+    assert_eq!(r.bound_to(id::FS), None);
+    r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: CALL }, &mut NoServices, &mut w);
+    assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::EPIPE, "the old connection is dead");
+    r.request(1, client(true), Req::Connect { service: id::FS, badge: 8 }, &mut NoServices, &mut w);
+    assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::ENOENT);
+    // the kernel starts the next process with a fresh endpoint (generation 2)
+    assert!(r.bind_service(id::FS, 0x0202, 0, 0x200));
+    r.disconnect(conn, &mut NoServices);
+    let conn = connect_fs(&mut r, &mut w, client(true));
+    r.request(0, Caller::default(), Req::Recv { id: 0x0202, rx: RX }, &mut NoServices, &mut w);
+    r.request(1, client(true), Req::Send { id: conn, len: 0, moved: Moved::NONE, call: None }, &mut NoServices, &mut w);
+    assert!(answers(&mut w).iter().any(|(p, a)| *p == 0 && a.out.is_some()), "the new generation is served");
 }

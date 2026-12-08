@@ -10,9 +10,7 @@
 //! The gate also checks the live `hello` against `objcopy` (`kcore/examples/elfcheck.rs` in sdk/check.sh).
 extern crate std;
 use super::*;
-use crate::image::HEADER_LEN;
-/// The shortest image header (an image of any ABI version): an entry is never below it.
-const HEADER_LEN_V1: usize = 20;
+use crate::image::{HEADER_LEN, HEADER_LEN_V1};
 use crate::life::link_slot;
 use lichen_abi::manifest::{cap, Manifest, SD_LIMITS};
 use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
@@ -45,7 +43,7 @@ fn the_sdk_fixtures_flatten_to_what_objcopy_makes() {
     let e = parse(DATA, &slot4()).unwrap();
     assert_eq!(e.segments().len(), 5, "header, text, rodata, data, bss");
     let data = e.segments()[3];
-    assert_eq!((data.vaddr, data.paddr, data.filesz), (0x4868_0000, 0x4838_1078, 36), ".data: in data, loaded in text");
+    assert_eq!((data.vaddr, data.paddr, data.filesz), (0x4868_0000, 0x4838_107C, 36), ".data: in data, loaded in text");
     let bss = e.segments()[4];
     assert_eq!((bss.vaddr, bss.filesz, bss.memsz), (0x4868_0024, 0, 256), ".bss: no file bytes");
 }
@@ -57,7 +55,7 @@ fn an_sdk_app_loads_with_its_manifest_cut_to_the_sd_ceiling() {
     let a = load(HELLO, &s, Origin::Sd, &mut out).unwrap();
     assert_eq!(a.image_len, HELLO_BIN.len());
     assert_eq!(&out[..a.image_len], HELLO_BIN);
-    assert_eq!(a.entry, s.text + 20);
+    assert_eq!(a.entry, s.text + HEADER_LEN, "the ABI 2 header");
     assert_eq!((a.manifest.name, a.manifest.version), ("hello", "0.1.0"));
     assert_eq!(a.grant.origin, Origin::Sd);
     assert_eq!(a.grant.limits.heap_max, 16 * 1024);
@@ -433,4 +431,20 @@ fn the_field_fuzz_reaches_accepted_files() {
         }
     }
     assert!(ok > 20, "{ok} accepted");
+}
+
+/// rev-634c L2: `Procs` and the SD loader know single places only (`Procs::begin` takes no group; #749's groups are
+/// the reaper's `life::link_group` and `Book::begin_group`). A file linked for a group of two at place 8 is refused
+/// when it is loaded as a single place (the header's place len is not a single place's), never half-loaded.
+#[test]
+fn a_group_linked_file_is_refused_as_a_single_place() {
+    let group = crate::life::link_group(8, 1).unwrap();
+    let f = good(&group).bytes();
+    let mut out = std::vec![0u8; group.len];
+    assert!(load(&f, &group, Origin::Sd, &mut out).is_ok(), "the group slot itself takes it");
+    let single = link_slot(8).unwrap();
+    assert_ne!(single.len, group.len);
+    let mut one = std::vec![0u8; single.len];
+    assert_eq!(load(&f, &single, Origin::Sd, &mut one).map(|_| ()), Err(AppError::Image(LoadError::PlaceLen)));
+    assert_eq!(sd_place_of(text_base(&f).unwrap()), Some(8), "the packager names the group by its first place");
 }

@@ -205,3 +205,57 @@ proptest! {
         }
     }
 }
+
+/// rev-750 L5: a start refused `Dirty` is retried after a scrub pass, until it succeeds, fails otherwise, or the pump
+/// gives up; the first success is returned and no attempt follows it.
+#[test]
+fn a_dirty_start_is_retried_after_a_scrub_pass() {
+    use crate::palloc::Error;
+    let dirty = |e: &Error| *e == Error::Dirty;
+    // dirty twice (two passes), then through
+    let (mut tries, mut passes) = (0, 0);
+    let r = retry_dirty(
+        || {
+            tries += 1;
+            if tries <= 2 {
+                Err(Error::Dirty)
+            } else {
+                Ok(tries)
+            }
+        },
+        dirty,
+        || {
+            passes += 1;
+            true
+        },
+    );
+    assert_eq!((r, tries, passes), (Ok(3), 3, 2));
+    // another error is final at once, with no pass
+    let (mut tries, mut passes) = (0, 0);
+    let r: Result<(), Error> = retry_dirty(
+        || {
+            tries += 1;
+            Err(Error::NoSpace)
+        },
+        dirty,
+        || {
+            passes += 1;
+            true
+        },
+    );
+    assert_eq!((r, tries, passes), (Err(Error::NoSpace), 1, 0));
+    // out of time: the last Dirty comes back
+    let (mut tries, mut passes) = (0, 0);
+    let r: Result<(), Error> = retry_dirty(
+        || {
+            tries += 1;
+            Err(Error::Dirty)
+        },
+        dirty,
+        || {
+            passes += 1;
+            passes < 3
+        },
+    );
+    assert_eq!((r, tries, passes), (Err(Error::Dirty), 3, 3));
+}

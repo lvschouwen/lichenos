@@ -165,7 +165,7 @@ fn start(k: &mut Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<
     // the router answers it and the orphan's answer is let go, but an Ended process is never set Blocked
     let ended = !k.procs[cur].state.alive();
     let p = &k.procs[cur];
-    let who = k.ipc.caller(cur, p.pid, p.grant.caps, p.grant.services, call.ep);
+    let who = k.ipc.caller(cur, p.pid, &p.grant, call.ep);
     // SAFETY: `cur` has no call in flight (checked above, `begin` refuses a second), so this hart owns its buffer.
     let b = unsafe { bounce(cur) };
     if call.send_len != 0 {
