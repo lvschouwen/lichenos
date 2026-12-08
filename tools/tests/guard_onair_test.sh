@@ -343,5 +343,19 @@ for var in ONAIR_ALLOW_FILE onair_allow_override; do
     bash "$tmp/repo/tools/badge.sh" fw 192.0.2.1 mesh dm EVIL-NODE hi 2>&1)
   grep -q '^refusing: ' <<<"$out" || { echo "FAIL: $var swapped the allow list: $out" >&2; fail=1; }
 done
+# #776: a tree without tools/onair_guard.sh must not fail open: a command that reaches the badge is refused, anything
+# else still runs (the git that restores the file)
+mkdir -p "$tmp/noguard/.claude/hooks" "$tmp/noguard/tools"
+cp "$hook" "$tmp/noguard/.claude/hooks/"
+nodecision() { # $1 = command; prints deny, ask or pass for the hook in the tree without the rule library
+  local out
+  out=$(jq -cn --arg c "$1" '{tool_input:{command:$c},cwd:"/"}' | ONAIR_ALLOW_FILE="$tmp/allow" bash "$tmp/noguard/.claude/hooks/guard-badge.sh")
+  [ -n "$out" ] || { echo pass; return; }
+  jq -r '.hookSpecificOutput.permissionDecision' <<<"$out"
+}
+for c in "$b mesh send '#badgetest' hello" "ssh pi true" "cat /dev/ttyUSB0"; do
+  got=$(nodecision "$c"); [ "$got" = deny ] || { echo "FAIL: without onair_guard.sh '$c' gave $got, expected deny" >&2; fail=1; }
+done
+got=$(nodecision "git status"); [ "$got" = pass ] || { echo "FAIL: without onair_guard.sh 'git status' gave $got, expected pass" >&2; fail=1; }
 [ "$fail" = 0 ] && echo "guard_onair_test: ok"
 exit "$fail"

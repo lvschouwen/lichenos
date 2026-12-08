@@ -98,4 +98,4 @@ echo "C6 kernel image: $SIZE bytes (slot 0x1F0000 = 2031616, boot_core::c6::KERN
 step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
 cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin
 
-printf '\nv3/c6/check.sh: OK\n'
+printf '\nc6/check.sh: OK\n'

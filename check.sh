@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The v3 gate (#611): fmt, clippy -D warnings, host tests (proptest), release builds for qemu-virt and esp32p4, the
-# image check, the QEMU harness, a size report and the licence check. Run by `agent-check` (CHECK=./v3/check.sh).
+# The rust gate (#611, lifted to the repository root by #776): fmt, clippy -D warnings, host tests (proptest), release builds for qemu-virt and esp32p4, the
+# image check, the QEMU harness, a size report and the licence check. Run by `agent-check` (CHECK=./check.sh).
 # Never `--workspace`: feature unification would switch on lichen-abi/rt for the kernel (see build.sh).
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these and the gate tests below run git in temp repos (#671)
@@ -11,7 +11,7 @@ SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
 step() { printf '\n== %s\n' "$*"; }
 export CARGO_TERM_COLOR=never
 
-# --all covers every workspace member; v3/boot is its own workspace and runs fmt in boot/check.sh.
+# --all covers every workspace member; boot/ is its own workspace and runs fmt in boot/check.sh.
 step "rustfmt"
 cargo fmt --all -- --check
 
@@ -31,7 +31,7 @@ fi
 
 # rev-634 M1: a committed binary (an ELF fixture, an image) must not carry a host path: this repository is public, and
 # a build path names the user and the machine's layout. kcore/src/elf/regen.sh remaps them.
-step "no host path in a committed binary under v3"
+step "no host path in a committed binary (whole repository since #776)"
 bad=$(git ls-files -z -- . | xargs -0 grep -IL -e '' -- | while IFS= read -r f; do
   grep -qa -e /home/ -e /Users/ "$f" && echo "$f"; done || true)
 [ -z "$bad" ] || { printf 'a committed binary holds a host path:\n%s\n' "$bad" >&2; exit 1; }
@@ -39,13 +39,20 @@ bad=$(git ls-files -z -- . | xargs -0 grep -IL -e '' -- | while IFS= read -r f; 
 step "python tests (bench report, image check, licence check, notices)"
 python3 -I -m unittest discover -s tools -p 'test_*.py'
 
-# The pre-push gate selector and its tests live in the repo-level tools/ (#666); cheap, and a wrong selector would
-# let a push through unchecked.
+# The pre-push gate selector and its tests (#666); cheap, and a wrong selector would let a push through unchecked.
 step "pre-push gate tests (#666)"
-python3 -I ../tools/gate/test_select.py
-for t in gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test gate_dirty_test gate_review_test; do bash "../tools/tests/$t.sh"; done
+python3 -I tools/gate/test_select.py
+for t in gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test gate_dirty_test gate_review_test; do bash "tools/tests/$t.sh"; done
 # the review records and the gate that reads them (#679, #686)
-python3 -I ../orchestration/tools/test_records.py
+python3 -I orchestration/tools/test_records.py
+
+# The badge and agent guards and the bench tooling (#726, #614, #776): until #776 the legacy ctest ran these (host_tests/
+# CMakeLists.txt, as add_test in the v2 gate). Each kept tool's test runs here: nothing guards the guard otherwise.
+step "guard and bench tool tests (agent guard, on-air guard, agent-bench, load-ram, badge console, serial log)"
+for t in guard_agent_test guard_onair_test agent_bench_test elf_archive_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
+  bash "tools/tests/$t.sh"
+done
+for t in v3_load_ram_test load_ram_run_test serial_log_test; do python3 -I "tools/tests/$t.py"; done
 
 step "release build: qemu-virt (apps first, then the kernel)"
 ./build.sh qemu-virt
@@ -391,7 +398,7 @@ QRC=$?
 set -e
 grep -E '^(TEST|SUMMARY)' $QLOG # the whole table, one line per case (#623)
 if [ $QRC -ne 0 ] || ! grep -q '^SUMMARY: 28 pass, 0 fail' $QLOG; then
-  echo "QEMU harness failed (exit $QRC); full log in v3/$QLOG" >&2
+  echo "QEMU harness failed (exit $QRC); full log in $QLOG" >&2
   exit 1
 fi
 
@@ -429,4 +436,4 @@ step "core apps (#635): Home on the SDK and lichen-ui, own workspace and gate"
 step "bench tool (#661): lichen-bench, its own workspace and gate"
 ./bench/check.sh
 
-printf '\nv3/check.sh: OK\n'
+printf '\ncheck.sh: OK\n'

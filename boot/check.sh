@@ -172,4 +172,4 @@ same "$(sed -n 's/^pub const STAGING: Range = Range::new(\(0x[0-9A-F_]*\),.*/\1/
 step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
 cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin
 
-printf '\nv3/boot/check.sh: OK\n'
+printf '\nboot/check.sh: OK\n'

@@ -118,15 +118,15 @@ expect deny "bash $B claim 726"
 expect deny "$B claim 726; tools/badge.sh flash-fw /dev/ttyACM0"
 expect deny "$B 726 run PORT \$(cat x)"
 expect deny "$evil/tools/agent-bench.sh claim 726" agent-1 "$evil"
-expect deny "$slot/v3/bench/target/release/lichen-bench deploy /dev/ttyACM0 l.txt"
+expect deny "$slot/bench/target/release/lichen-bench deploy /dev/ttyACM0 l.txt"
 expect deny "./target/release/lichen-bench write-region /dev/ttyACM0 0x10000 a.bin"
-expect deny "cd v3/bench && cargo run --release -q -- x; lichen-bench diag /dev/ttyACM0 mem"
+expect deny "cd bench && cargo run --release -q -- x; lichen-bench diag /dev/ttyACM0 mem"
 expect deny "$main/tools/agent-bench-install.sh target/release/lichen-bench"
 expect deny "cp target/release/lichen-bench ~/.local/state/lichen-orch/bin/lichen-bench"
-expect deny "cd v3/bench && cargo run --release -- deploy /dev/ttyACM0 l.txt"
+expect deny "cd bench && cargo run --release -- deploy /dev/ttyACM0 l.txt"
 expect deny "cargo r -q -- write-region /dev/ttyACM0 0x10000 a.bin"
 expect deny "cargo +nightly run -- diag /dev/ttyACM0 mem"
-expect deny "cd v3/bench && cargo run --release deploy /dev/ttyACM0 l.txt"
+expect deny "cd bench && cargo run --release deploy /dev/ttyACM0 l.txt"
 expect deny "cargo r -q write-region /dev/ttyACM0 0x10000 a.bin"
 expect deny "\"./target/release/lichen-bench\" deploy /dev/ttyACM0 l.txt"
 expect deny "./target/release/lichen-bench 'run' /dev/ttyACM0 k.bin"
@@ -187,8 +187,8 @@ expect pass "tools/badge.sh load-ram /dev/ttyACM0 k.bin" "" /
 expect pass "tools/badge.sh flash-fw /dev/ttyACM0" "" /
 expect pass "ssh host ls" "" /
 expect pass "tools/v3-load-ram.sh k.bin" "" /
-expect pass "tools/agent-bench-install.sh v3/bench/target/release/lichen-bench" "" /
-expect pass "v3/bench/target/release/lichen-bench deploy /dev/ttyACM0 l.txt" "" /
+expect pass "tools/agent-bench-install.sh bench/target/release/lichen-bench" "" /
+expect pass "bench/target/release/lichen-bench deploy /dev/ttyACM0 l.txt" "" /
 expect pass "bash tools/v3-load-ram.sh k.bin; ls" "" /
 expect ask "tools/badge.sh flash-fw /dev/ttyACM0 --wipe-storage" "" /
 expect ask "tools/badge.sh restore /dev/ttyACM0 f.bin --yes" "" /

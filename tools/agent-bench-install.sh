@@ -3,7 +3,7 @@
 #
 #   tools/agent-bench-install.sh <path/to/lichen-bench>
 #
-# Build it from a reviewed origin/v3 checkout (`cargo build --release` in v3/bench), never from an agent's
+# Build it from a reviewed origin/v3 checkout (`cargo build --release` in bench/), never from an agent's
 # unreviewed slot: the bench lock and the region checks agents rely on live in that binary. The guard hook refuses
 # this script to agents. Writes $HOME/.local/state/lichen-orch/bin/lichen-bench (0555) and a .source line (sha256, commit) that
 # agent-bench.sh checks before every run.

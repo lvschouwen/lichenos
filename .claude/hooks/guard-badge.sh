@@ -109,7 +109,15 @@ fi
 #    ONAIR_ALLOW_FILE is for the host test: the hook's environment is Claude Code's, not the command's.
 onair_allow_override=${ONAIR_ALLOW_FILE:-}
 # shellcheck source=tools/onair_guard.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/onair_guard.sh"
+#    #776: without the rule library the verdicts below would all come back empty and every line would pass, so a
+#    missing tools/onair_guard.sh refuses whatever reaches the badge (other commands, such as the git that restores
+#    the file, still run).
+onair_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/onair_guard.sh"
+onair_lib_loaded=
+if [ -r "$onair_lib" ]; then
+  . "$onair_lib"
+  onair_lib_loaded=1
+fi
 #    #450: also wget, python's urlopen and serial.Serial, the by-id serial names and the logger's console device and socket.
 reach='(^|[^[:alnum:]_-])badge\.sh[[:space:]]+(fw|console)[[:space:]]|(^|[^[:alnum:]_-])ssh[[:space:]]|/dev/tty|/dev/serial/|/dev/badge-console|badge-console\.sock|curl[^|;&]*/console|(^|[^[:alnum:]_-])wget[[:space:]]|urlopen|serial\.Serial'
 # #450: a body read from a file toward the badge's port never shows its console line to this hook (badge.sh's own
@@ -147,6 +155,7 @@ onair_hits() {
   done < <(printf '%s\n' "$text" | sed -E 's/(mesh|onair|channel|contacts|factory-reset|nvs-down|nvs-enc|c6)[[:space:]]/\n&/g')
 }
 if printf '%s\n%s' "$cmd_joined" "$cmd" | grep -qE "$reach"; then
+  [ -n "$onair_lib_loaded" ] || deny "tools/onair_guard.sh is missing, so the on-air rules cannot be applied; refusing every command that reaches the badge (#776). Restore the file."
   while IFS= read -r hit; do
     [ -n "$hit" ] || continue
     verdict=$(onair_verdict "$hit")

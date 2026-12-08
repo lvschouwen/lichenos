@@ -27,7 +27,7 @@
 #                                release): target/lichen/esp32p4/kernel-compositor-bench.bin (+ .elf). Load-ram only
 #   ./build.sh esp32p4 sys-dev   prod plus the #757 settings dev commands (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-sys-dev.bin (+ .elf)
-# The banner's build id is the git sha, "-dirty" when v3/ has uncommitted changes: rebuild after every commit or rebase.
+# The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
 PLAT=${1:-qemu-virt}

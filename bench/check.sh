@@ -23,4 +23,4 @@ cargo clippy --locked -q --all-targets --target $HOST --target-dir target/clippy
 step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
 cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin
 
-printf '\nv3/bench/check.sh: OK\n'
+printf '\nbench/check.sh: OK\n'

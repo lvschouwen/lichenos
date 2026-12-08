@@ -13,7 +13,7 @@ import threading
 import time
 
 _SPEC = importlib.util.spec_from_file_location(
-    "serial_log", pathlib.Path(__file__).resolve().parent.parent / "tools" / "serial_log.py"
+    "serial_log", pathlib.Path(__file__).resolve().parent.parent / "serial_log.py"
 )
 assert _SPEC is not None and _SPEC.loader is not None
 serial_log = importlib.util.module_from_spec(_SPEC)

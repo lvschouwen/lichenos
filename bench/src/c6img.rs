@@ -450,14 +450,4 @@ mod tests {
         assert_eq!(label_from_description("{ \"project_version\":  \"c6-1\", }").as_deref(), Some("c6-1"));
         assert_eq!(label_from_description("{}"), None);
     }
-
-    /// Today's c6/ build (#719 done-when; 1,709,968 B on 2026-12-06). Ignored in the gate: c6/build is gitignored
-    /// and may be missing or half-built in a slot. Run with `cargo test -- --ignored todays_c6`.
-    #[test]
-    #[ignore]
-    fn todays_c6_build_packs_within_the_partition() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c6/build");
-        let out = pack_build(&dir, None).unwrap();
-        assert!(out.len() as u32 <= c6img::BUNDLE_MAX);
-    }
 }

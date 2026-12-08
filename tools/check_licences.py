@@ -4,7 +4,7 @@ under an allowed licence (ALLOWED below) by its SPDX `license` field. `A OR B` p
 `X WITH Y` is judged by X. A package without a license field fails. A miss is an owner decision, never an exception
 added here.
 
-    check_licences.py            reads `cargo metadata --locked` of v3/
+    check_licences.py            reads `cargo metadata --locked` of the workspace root
     check_licences.py --stdin    reads that JSON from stdin (tests)
 Exit 0 = clean, 1 = findings, 2 = metadata unreadable.
 """

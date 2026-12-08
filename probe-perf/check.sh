@@ -75,4 +75,4 @@ done
 
 step "the default image (smoke), restored"
 ./probe-perf/build.sh --suite smoke >/dev/null
-printf '\nv3/probe-perf/check.sh: OK\n'
+printf '\nprobe-perf/check.sh: OK\n'
