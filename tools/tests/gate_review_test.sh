@@ -301,7 +301,7 @@ git -C "$r" add -A; git_t -C "$r" commit -qm "build (#5)"; review 5 rv ok-to-mer
 base=$(git -C "$r" rev-parse HEAD); echo ran.log >> "$r/.git/info/exclude"
 printf '\n_c = classify\ndef classify(p):\n    return (["docs"], "docs")\n' >> "$r/tools/gate/select.py"
 commit "fix: widen docs (#8)" firmware/b.c
-push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_V2='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); }
+push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_RUST='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); }
 out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "a push that widens select.classify is judged by the base's copy and refused" || bad "selfjudge: rc=$rc $out"
 newrepo hidden; commit "fix(firmware): a (#5)" firmware/a.c; : > "$r/firmware/build.sh"; git -C "$r" add -A; git_t -C "$r" commit -qm "b (#5)"
 review 5 rv ok-to-merge; base=$(git -C "$r" rev-parse "$base"); echo ran.log >> "$r/.git/info/exclude"
@@ -316,7 +316,7 @@ git -C "$r" add -A; git_t -C "$r" commit -qm "build (#5)"; review 5 rv ok-to-mer
 base=$(git -C "$r" rev-parse HEAD); echo ran.log >> "$r/.git/info/exclude"
 sed -i '/review_check.py" "\$base"/d' "$r/tools/gate/prepush.sh"; echo "# edit" >> "$r/tools/gate/prepush.sh"
 git -C "$r" add -A; git_t -C "$r" commit -qm "fix: drop the review step (#8)"
-push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_V2='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "${PB:-$base}" 2>&1); }
+push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_RUST='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "${PB:-$base}" 2>&1); }
 grep -q 'review_check.py" ' "$r/tools/gate/prepush.sh" && bad "test setup: the review line is still in prepush.sh"
 out=$(push); rc=$?; [ "$rc" != 0 ] && grep -q "#8" <<<"$out" && ok "a commit removing the review_check line from prepush.sh is still refused" || bad "selfhook: rc=$rc $out"
 
@@ -381,7 +381,7 @@ rm -f "$orch"; mkdir -p "$orch/reviews"
 
 # through prepush.sh: an unreviewed code commit is refused before any gate runs; reviewed passes and runs the gate
 newrepo viapush; commit "fix(firmware): thing (#5)" firmware/a.c; : > "$r/firmware/build.sh"; git -C "$r" add -A; git_t -C "$r" commit -qm "build (#5)"
-push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_V2='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); }
+push() { (cd "$r" && : > ran.log; env LICHEN_ORCH_DIR="$orch" GATE_CMD_RUST='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); }
 echo ran.log >> "$r/.git/info/exclude"
 out=$(push); rc=$?; [ "$rc" != 0 ] && [ ! -s "$r/ran.log" ] && ok "prepush refuses an unreviewed code push before any gate" || bad "prepush unreviewed: rc=$rc ran=$(cat "$r/ran.log") $out"
 review 5 rv ok-to-merge

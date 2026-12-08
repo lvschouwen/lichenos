@@ -14,21 +14,26 @@ import re
 import subprocess
 import sys
 
-ORDER = ("docs", "v3", "v2")
+ORDER = ("docs", "rust")
 ALL = list(ORDER)
 
-# First match wins. Infra before everything so a gate script or hook change always runs every gate; v3/v2 trees
-# before the *.md rule so a README under firmware/ still builds (fail closed).
+# First match wins. Infra before everything so a gate script or hook change always runs every gate; the code trees
+# before the *.md rule so a README under a crate still builds (fail closed). A path that matches nothing runs every
+# gate. #776: the v3/ prefix and the deleted legacy trees (firmware/, host_tests/, ...) still route to the rust gate,
+# so a push from a base that predates the lift is judged by the full gate; nothing is dropped because a directory is
+# absent.
 INFRA = ("tools/*", ".claude/hooks/*", ".claude/settings*.json", ".claude/agent-wt.conf",
-         "orchestration/tools/*", ".gitignore", ".gitmodules")
-V3 = ("v3/*",)
-V2 = ("firmware/*", "c6/*", "host_tests/*", "sdapps/*", "shared/*", "third_party/*", "meshcore/*", "esp_hosted/*",
-      "meshcore", "esp_hosted")
+         "orchestration/tools/*", ".gitignore", ".gitmodules", "check.sh", "build.sh")
+RUST = ("v3/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "LICENSE", "THIRD_PARTY_NOTICES.txt",
+        "abi/*", "apps/*", "bench/*", "boot/*", "c6/*", "fs/*", "gfx/*", "kcore/*", "kernel/*", "link/*", "perf/*",
+        "perflab/*", "platform/*", "probe-*", "sdk/*", "ui/*")
+LEGACY = ("firmware/*", "host_tests/*", "sdapps/*", "shared/*", "third_party/*", "meshcore/*", "esp_hosted/*",
+          "meshcore", "esp_hosted", "sdkconfig.defaults", "dependencies.lock", ".clang-format")
 # Agent definitions and skills are executable policy (tools:, hooks:, allowed-tools in the frontmatter): the docs
 # gate scans them, but the review gate treats them as code (#679).
 POLICY = (".claude/agents/*", ".claude/skills/*")
 DOCS = ("docs/*", ".claude/rules/*", ".claude/docs/*",
-        "orchestration/*.md", "orchestration/*/*.md", "*.md", "AUTHORS", "THANKS", "COPYING")
+        "orchestration/*.md", "orchestration/*/*.md", "*.md")
 
 
 CLAUDE_DOC_DIRS = (".claude/agents/", ".claude/rules/", ".claude/docs/", ".claude/skills/")
@@ -40,14 +45,13 @@ def _match(path, pats):
 
 
 def classify(path):
-    """Return (gates, reason) for one repo-relative path. infra and unknown list every gate; select() drops the
-    ones whose tree is absent from the pushed sha."""
+    """Return (gates, reason) for one repo-relative path. infra and unknown list every gate."""
     if path == ".gitattributes" or path.endswith("/.gitattributes"):
         return ALL, "infra"  # can mark files binary or give them a diff driver, which would hide lines from the scan
     if path.startswith(CLAUDE_DOC_DIRS) and not path.endswith(".md"):
         return ALL, "infra"  # scripts and assets there run code or steer agents; only the markdown is docs
-    for name, pats, gates in (("infra", INFRA, ALL), ("v3", V3, ["v3"]), ("v2", V2, ["v2"]), ("policy", POLICY, ["docs"]),
-                              ("docs", DOCS, ["docs"])):
+    for name, pats, gates in (("infra", INFRA, ALL), ("rust", RUST, ["rust"]), ("legacy", LEGACY, ["rust"]),
+                              ("policy", POLICY, ["docs"]), ("docs", DOCS, ["docs"])):
         if _match(path, pats):
             return gates, name
     return ALL, "unknown"
@@ -83,28 +87,13 @@ def touched_paths(repo, base, sha):
     return sorted(paths)
 
 
-def available_gates(repo, sha):
-    """Gates that can run for the pushed sha: docs always; v3 and v2 only when their entry point is in the tree
-    (main has no v3/, so an infra push there must not demand ./v3/check.sh)."""
-    gates = ["docs"]
-    for gate, entry in (("v3", "v3/check.sh"), ("v2", "firmware/build.sh")):
-        # ls-tree: exit 0 with no output is a missing path; a git error says nothing, so the gate stays selected
-        r = _git(repo, "ls-tree", "--name-only", sha, "--", entry)
-        if r.returncode != 0 or r.stdout.strip():
-            gates.append(gate)
-    return gates
-
-
 def select(repo, base, sha):
-    avail = available_gates(repo, sha)
     if not valid_base(repo, base, sha):
-        return {"gates": avail, "paths": {}, "base": None, "reason": "no valid base, every available gate"}
+        return {"gates": ALL, "paths": {}, "base": None, "reason": "no valid base, every gate"}
     gates, reasons = set(), {}
     for p in touched_paths(repo, base, sha):
         g, why = classify(p)
-        if why in ("infra", "unknown"):
-            g = [x for x in g if x in avail]
-        elif why != "docs" and (p.endswith(".md") or _match(p, DOCS)):
+        if why != "docs" and (p.endswith(".md") or _match(p, DOCS)):
             g = g + ["docs"]  # a doc inside a code tree still gets the private-data scan
         gates.update(g)
         reasons[p] = why
@@ -136,20 +125,28 @@ def _docs_class(path):
 def _commit_scan(repo, commit, parent):
     """Added lines of docs-class files in one commit against one parent.
 
-    The file list comes from --name-only -z and each file is diffed on its own, so an added line that looks like a
-    diff header ("++ x" shows as "+++ x") cannot switch the path; every line after the first hunk header counts."""
+    The file list comes from --name-status -z and each file is diffed on its own, so an added line that looks like a
+    diff header ("++ x" shows as "+++ x") cannot switch the path; every line after the first hunk header counts.
+    A 100 % rename between docs-class paths adds no line and is skipped (#776: the lift moves every doc; the lines were
+    scanned in the commit that added them, and each commit is scanned on its own; a rename from a non-docs path
+    into a docs path is still scanned). A changed rename is diffed with both paths, so only its
+    really added lines count."""
     g = ["-c", "core.quotePath=false"]
-    names = _git(repo, *g, "diff", "--no-renames", "--name-only", "-z", parent, commit).stdout.split(b"\0")
+    names = _git(repo, *g, "diff", "-M", "--name-status", "-z", parent, commit).stdout.split(b"\0")
     found = []
-    for raw in names:
-        if not raw:
+    i = 0
+    while i < len(names) and names[i]:
+        status = names[i].decode()
+        n = 2 if status[0] in "RC" else 1
+        paths = [p.decode("utf-8", "surrogateescape") for p in names[i + 1:i + 1 + n]]
+        i += 1 + n
+        path = paths[-1]
+        if not _docs_class(path) or (status == "R100" and _docs_class(paths[0])):
             continue
-        path = raw.decode("utf-8", "surrogateescape")
-        if not _docs_class(path):
-            continue
-        diff = _git(repo, *g, "diff", "-U0", "--no-color", "--no-renames", "--text", "--no-textconv",
-                    "--no-ext-diff", parent, commit, "--",
-                    ":(literal)" + path).stdout.decode("utf-8", "replace")
+        if not _docs_class(paths[0]):
+            paths = [path]  # the source is outside the docs class: without it in the pathspec the file reads as added
+        diff = _git(repo, *g, "diff", "-U0", "--no-color", "-M", "--text", "--no-textconv", "--no-ext-diff",
+                    parent, commit, "--", *[":(literal)" + p for p in paths]).stdout.decode("utf-8", "replace")
         in_hunk = False
         for line in diff.splitlines():
             if line.startswith("@@"):

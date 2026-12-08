@@ -4,8 +4,8 @@
 #
 # 1. wip guard: no commit in the range may have a subject starting with "wip", any case, with or without a bracket or separator, (recoverable checkpoints, #667).
 # 2. review_check.py: every code commit in the range needs an issue with an ok review record (#679).
-# 3. select.py classifies every path the range touches into the gates docs, v3, v2 (infra and unknown = all).
-# 4. Each selected gate runs through tools/gate/check.sh in the order docs, v3, v2; a stamped gate is free.
+# 3. select.py classifies every path the range touches into the gates docs and rust (infra and unknown = all; v3 and v2 are aliases of rust, #776).
+# 4. Each selected gate runs through tools/gate/check.sh in the order docs, rust; a stamped gate is free.
 # With no usable base the range is "every commit not on a remote", and select.py picks all gates.
 set -uo pipefail
 set -f
@@ -127,7 +127,7 @@ if d.get("reason"):
 # porcelain status (every untracked file, submodules included, config ignored) are compared before and after (#680).
 tree_state() {
   git rev-parse HEAD || return 1
-  git status --porcelain --untracked-files=all --ignore-submodules=none -- . ':!dependencies.lock'
+  git status --porcelain --untracked-files=all --ignore-submodules=none -- .
 }
 state0=$(tree_state) || { echo "gate: cannot read the tree state; failing closed" >&2; exit 1; }
 for g in $gates; do

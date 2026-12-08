@@ -25,8 +25,8 @@ newrepo() {
   git_t -C "$r" commit -qm sub
   gate "true" >/dev/null || fail "setup: a clean passing gate failed"
 }
-# gate <cmd> [env...]: runs check.sh v2 with GATE_CMD_V2=<cmd>
-gate() { local c=$1; shift; (cd "$r" && env "$@" GATE_TEST_ROOT="$tmp" GATE_CMD_V2="$c" tools/gate/check.sh v2 2>&1); }
+# gate <cmd> [env...]: runs check.sh v2 with GATE_CMD_RUST=<cmd>
+gate() { local c=$1; shift; (cd "$r" && env "$@" GATE_TEST_ROOT="$tmp" GATE_CMD_RUST="$c" tools/gate/check.sh v2 2>&1); }
 # expect_runs <label> [env...]: the recording gate must run and must report that nothing was stamped
 expect_runs() {
   local label=$1; shift; local out; rm -f "$tmp/ran"

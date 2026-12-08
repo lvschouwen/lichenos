@@ -49,13 +49,13 @@ class Repo:
         return gs.select(self.d, base, self.git("rev-parse", sha))
 
 
+ALL = ["docs", "rust"]
+
+
 class SelectTest(unittest.TestCase):
     def setUp(self):
         self._t = tempfile.TemporaryDirectory()
         self.r = Repo(self._t.name)
-        self.r.write("v3/check.sh")  # both gate entry points exist, as on a full checkout
-        self.r.write("firmware/build.sh")
-        self.r.commit("entry points")
         self.base = self.r.git("rev-parse", "HEAD")
 
     def tearDown(self):
@@ -68,68 +68,48 @@ class SelectTest(unittest.TestCase):
         return self.r.sel(self.base)["gates"]
 
     def test_docs_only(self):
-        self.assertEqual(self.gates("docs/a.txt", "NOTES.md", ".claude/rules/x.md", "AUTHORS"), ["docs"])
+        self.assertEqual(self.gates("docs/a.txt", "NOTES.md", ".claude/rules/x.md"), ["docs"])
 
-    def test_v3_only(self):
-        self.assertEqual(self.gates("v3/kernel/src/a.rs"), ["v3"])
+    def test_rust_trees(self):
+        for p in ("kernel/src/a.rs", "boot/main.rs", "Cargo.toml", "sdk/lichen-sdk/src/a.rs", "probe-p4/src/a.rs"):
+            with self.subTest(p):
+                self.assertEqual(gs.classify(p), (["rust"], "rust"))
 
-    def test_v3_boot(self):
-        self.assertEqual(self.gates("v3/boot/main.rs"), ["v3"])
-
-    def test_v2_only(self):
-        self.assertEqual(self.gates("firmware/main/a.c", "c6/b.c", "host_tests/t.c", "sdapps/x/y.c"), ["v2"])
+    def test_v3_prefix_and_legacy_paths_route_to_rust(self):
+        # a base that predates the lift still has v3/; deleted legacy trees must not select nothing (#776)
+        for p in ("v3/kernel/src/a.rs", "firmware/main/a.c", "c6/b.c", "host_tests/t.c", "sdapps/x/y.c", "shared/lora/a.c",
+                  "meshcore", "third_party/x/y.c", "dependencies.lock", "sdkconfig.defaults"):
+            with self.subTest(p):
+                self.assertEqual(gs.classify(p)[0], ["rust"], p)
+        self.assertEqual(self.gates("firmware/a.c", "v3/b.rs"), ["rust"])
 
     def test_mixed_in_fixed_order(self):
-        self.assertEqual(self.gates("firmware/a.c", "v3/b.rs", "docs/c.md"), ["docs", "v3", "v2"])
-
-    def test_shared_is_v2(self):
-        self.assertEqual(self.gates("shared/lora/a.c"), ["v2"])
+        self.assertEqual(self.gates("firmware/a.c", "kernel/b.rs", "docs/c.md"), ALL)
 
     def test_infra_is_all(self):
         for p in ("tools/x.sh", "tools/gate/select.py", ".claude/hooks/g.sh", ".claude/settings.json",
-                  ".claude/agent-wt.conf", ".gitignore", ".gitmodules", "orchestration/tools/m.sh"):
+                  ".claude/agent-wt.conf", ".gitignore", ".gitmodules", "orchestration/tools/m.sh", "check.sh", "build.sh"):
             with self.subTest(p):
-                self.assertEqual(gs.classify(p), (["docs", "v3", "v2"], "infra"))
+                self.assertEqual(gs.classify(p), (ALL, "infra"))
 
     def test_unknown_is_all(self):
-        self.assertEqual(self.gates("Makefile.weird"), ["docs", "v3", "v2"])
+        self.assertEqual(self.gates("Makefile.weird"), ALL)
+
+    def test_no_gate_dropped_for_a_missing_entry_point(self):
+        # the old selector dropped gates whose entry point was absent; that was fail-open (#776)
+        self.assertFalse(hasattr(gs, "available_gates"))
+        self.assertEqual(self.gates("tools/x.sh"), ALL)  # this repo has no check.sh, the gate itself fails closed
 
     def test_md_inside_code_tree_builds(self):
-        self.assertEqual(self.gates("firmware/README.md"), ["docs", "v2"])
-
-    def test_md_inside_v3_scans_docs(self):
-        self.assertEqual(self.gates("v3/NOTES.md"), ["docs", "v3"])
+        self.assertEqual(self.gates("kernel/README.md"), ALL)
 
     def test_skill_scripts_are_infra_markdown_is_docs(self):
-        self.assertEqual(gs.classify(".claude/skills/x/run.sh"), (["docs", "v3", "v2"], "infra"))
+        self.assertEqual(gs.classify(".claude/skills/x/run.sh"), (ALL, "infra"))
         self.assertEqual(gs.classify(".claude/skills/x/SKILL.md"), (["docs"], "policy"))
         for p in (".claude/agents/x.json", ".claude/rules/x.sh", ".claude/docs/x.py"):
-            self.assertEqual(gs.classify(p), (["docs", "v3", "v2"], "infra"), p)
+            self.assertEqual(gs.classify(p), (ALL, "infra"), p)
         self.assertEqual(gs.classify(".claude/agents/x.md"), (["docs"], "policy"))  # frontmatter is policy, reviewed
         self.assertEqual(gs.classify(".claude/rules/x.md"), (["docs"], "docs"))
-
-    def test_git_error_keeps_every_gate(self):
-        with tempfile.TemporaryDirectory() as t:
-            self.assertEqual(gs.available_gates(t, "deadbeef" * 5), ["docs", "v3", "v2"])  # not a repo: errors
-
-    def test_infra_without_v3_or_v2_tree_selects_what_exists(self):
-        with tempfile.TemporaryDirectory() as t:  # a main-like repo: no v3/, only the v2 entry point
-            r = Repo(t)
-            r.write("firmware/build.sh")
-            base = r.commit("base")
-            r.write("tools/x.sh")
-            r.commit("infra")
-            self.assertEqual(r.sel(base)["gates"], ["docs", "v2"])
-            r.write("v3/a.rs")  # touching v3/** still selects v3, which then fails closed in check.sh
-            r.commit("v3")
-            self.assertEqual(r.sel(base)["gates"], ["docs", "v3", "v2"])
-        with tempfile.TemporaryDirectory() as t:
-            r = Repo(t)
-            base = r.git("rev-parse", "HEAD")
-            r.write("tools/x.sh")
-            r.commit("infra")
-            self.assertEqual(r.sel(base)["gates"], ["docs"])
-            self.assertEqual(r.sel("0" * 40)["gates"], ["docs"])
 
     def test_submodule_bump_counts_despite_ignore_config(self):
         with tempfile.TemporaryDirectory() as t:
@@ -144,24 +124,24 @@ class SelectTest(unittest.TestCase):
             self.r.git("config", "diff.ignoreSubmodules", "all")
             self.r.commit("bump")
             self.assertIn("meshcore", self.r.sel(mid)["paths"])
-            self.assertIn("v2", self.r.sel(mid)["gates"])
+            self.assertIn("rust", self.r.sel(mid)["gates"])
 
     def test_delete_counts(self):
         self.r.write("firmware/a.c")
         mid = self.r.commit("add")
         self.r.git("rm", "-q", "firmware/a.c")
         self.r.commit("rm")
-        self.assertEqual(self.r.sel(mid)["gates"], ["v2"])
+        self.assertEqual(self.r.sel(mid)["gates"], ["rust"])
 
     def test_rename_counts_both_sides(self):
         self.r.write("v3/a.rs", "same content\n" * 20)
         mid = self.r.commit("add")
-        os.makedirs(os.path.join(self.r.d, "firmware"), exist_ok=True)
-        self.r.git("mv", "v3/a.rs", "firmware/a.rs")
+        os.makedirs(os.path.join(self.r.d, "kernel"), exist_ok=True)
+        self.r.git("mv", "v3/a.rs", "kernel/a.rs")
         self.r.commit("mv")
         res = self.r.sel(mid)
-        self.assertEqual(res["gates"], ["v3", "v2"])
-        self.assertEqual(set(res["paths"]), {"v3/a.rs", "firmware/a.rs"})
+        self.assertEqual(res["gates"], ["rust"])
+        self.assertEqual(set(res["paths"]), {"v3/a.rs", "kernel/a.rs"})
 
     def test_later_commit_reverts_path(self):
         self.r.write("firmware/a.c")
@@ -172,17 +152,17 @@ class SelectTest(unittest.TestCase):
         self.r.commit("docs")
         # net diff is docs only; the range still touched firmware/
         self.assertEqual(self.r.git("diff", "--name-only", self.base, "HEAD"), "docs/x.md")
-        self.assertEqual(self.r.sel(self.base)["gates"], ["docs", "v2"])
+        self.assertEqual(self.r.sel(self.base)["gates"], ALL)
 
     def test_merge_commit_files(self):
         self.r.git("checkout", "-q", "-b", "side")
-        self.r.write("v3/a.rs")
+        self.r.write("kernel/a.rs")
         self.r.commit("side")
         self.r.git("checkout", "-q", "main")
         self.r.write("docs/m.md")
         self.r.commit("main")
         self.r.git("merge", "-q", "--no-ff", "-m", "merge", "side")
-        self.assertEqual(self.r.sel(self.base)["gates"], ["docs", "v3"])
+        self.assertEqual(self.r.sel(self.base)["gates"], ALL)
 
     def test_invalid_bases_select_all(self):
         self.r.write("docs/a.md")
@@ -190,7 +170,7 @@ class SelectTest(unittest.TestCase):
         for b in ("", "0" * 40, "deadbeef" * 5, "not-a-sha", None):
             with self.subTest(b):
                 res = self.r.sel(b)
-                self.assertEqual(res["gates"], ["docs", "v3", "v2"])
+                self.assertEqual(res["gates"], ALL)
                 self.assertIsNone(res["base"])
 
     def test_empty_range_selects_nothing(self):
@@ -267,8 +247,28 @@ class ScanTest(unittest.TestCase):
             r.commit("c")
             vals = sorted(v for _, _, v in gs.scan(t, base, r.git("rev-parse", "HEAD")))
             self.assertEqual(vals, ["10.7.7.7", "10.8.8.8"])
-        self.assertEqual(gs.classify(".gitattributes"), (["docs", "v3", "v2"], "infra"))
-        self.assertEqual(gs.classify("docs/.gitattributes"), (["docs", "v3", "v2"], "infra"))
+        self.assertEqual(gs.classify(".gitattributes"), (ALL, "infra"))
+        self.assertEqual(gs.classify("docs/.gitattributes"), (ALL, "infra"))
+
+    def test_pure_doc_rename_adds_no_line_but_an_edit_or_a_non_doc_source_does(self):
+        # #776: the lift moves every doc; a 100 % rename between docs paths adds no line to scan
+        with tempfile.TemporaryDirectory() as t:
+            r = Repo(t)
+            r.write("docs/a.md", "metric syscall.local rows\n" * 5)
+            r.write("notes.txt", "host 10.1.1.1\n" * 5)
+            base = r.commit("seed")
+            r.git("mv", "docs/a.md", "docs/b.md")
+            r.commit("mv")
+            self.assertEqual(gs.scan(t, base, r.git("rev-parse", "HEAD")), [])
+            r.git("mv", "docs/b.md", "docs/c.md")
+            r.write("docs/c.md", "metric syscall.local rows\n" * 5 + "gateway 10.2.2.2\n")
+            r.commit("mv and edit")
+            vals = [v for _, _, v in gs.scan(t, r.git("rev-parse", "HEAD~1"), r.git("rev-parse", "HEAD"))]
+            self.assertEqual(vals, ["10.2.2.2"])
+            r.git("mv", "notes.txt", "docs/notes.md")  # a non-doc source moved into a docs path is scanned
+            r.commit("mv into docs")
+            vals = [v for _, _, v in gs.scan(t, r.git("rev-parse", "HEAD~1"), r.git("rev-parse", "HEAD"))]
+            self.assertEqual(vals, ["10.1.1.1"])
 
     def test_invalid_base_fails(self):
         with tempfile.TemporaryDirectory() as t:

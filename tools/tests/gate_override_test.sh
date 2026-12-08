@@ -18,7 +18,7 @@ git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t
 run() { local root=$1; shift; rm -f "$tmp/ran"
   # a new tree each time: an earlier green run would otherwise skip the gate and hide the result
   echo "$RANDOM$RANDOM" > "$r/n" && git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm n
-  (cd "$r" && env "$@" GATE_TEST_ROOT="$root" GATE_CMD_V2="touch $tmp/ran" tools/gate/check.sh v2 >/dev/null 2>&1); [ -e "$tmp/ran" ]; }
+  (cd "$r" && env "$@" GATE_TEST_ROOT="$root" GATE_CMD_RUST="touch $tmp/ran" tools/gate/check.sh v2 >/dev/null 2>&1); [ -e "$tmp/ran" ]; }
 
 run "$tmp/parent" && fail "an override ran without the marker file"
 run "$tmp/parent" TMPDIR="$tmp" && fail "TMPDIR enabled the override without the marker"

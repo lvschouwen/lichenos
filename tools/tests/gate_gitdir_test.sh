@@ -40,8 +40,8 @@ for suite in "python3 -I $src/tools/gate/test_select.py" \
   "bash $src/tools/tests/gate_hook_e2e_test.sh" \
   "bash $src/tools/tests/gate_override_test.sh" \
   "bash $src/tools/tests/guard_agent_test.sh" \
-  "python3 -I $src/tools/tests/check_layers_test.py" \
-  "python3 -I $src/tools/tests/check_standard_test.py" \
+  "bash $src/tools/tests/gate_dirty_test.sh" \
+  "python3 -I $src/tools/tests/load_ram_run_test.py" \
   "python3 -I $src/tools/tests/v3_load_ram_test.py" \
   "python3 -I $src/orchestration/tools/test_records.py"; do
   for mode in hookenv slotenv; do
@@ -51,29 +51,29 @@ for suite in "python3 -I $src/tools/gate/test_select.py" \
   done
 done
 
-# the gate scripts clear the variables before running a gate command: a fake v3 gate records what it sees
+# the gate scripts clear the variables before running a gate command: a fake rust gate records what it sees
 r="$tmp/repo"
 git init -q -b main "$r"
-mkdir -p "$r/tools/gate" "$r/v3"
+mkdir -p "$r/tools/gate" "$r/kernel"
 cp "$src"/tools/gate/{select.py,check.sh,prepush.sh,review_check.py} "$r/tools/gate/"
-printf '#!/bin/sh\nexit 0\n' > "$r/v3/check.sh"; chmod +x "$r/v3/check.sh"
+printf '#!/bin/sh\nexit 0\n' > "$r/check.sh"; chmod +x "$r/check.sh"
 git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm base
 base=$(git -C "$r" rev-parse HEAD)
-echo x > "$r/v3/a.rs"; git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm v3
+echo x > "$r/kernel/a.rs"; git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm v3
 seen="$tmp/seen.log"; ran="$tmp/ran.log"; : > "$seen"; : > "$ran"
 (cd "$r" && env GIT_EXEC_PATH="$(git --exec-path)" GIT_DIR="$r/.git" GIT_WORK_TREE="$r" GIT_INDEX_FILE="$r/.git/index" GIT_PREFIX= GIT_COMMON_DIR="$r/.git" \
   GIT_CONFIG_PARAMETERS="'status.showuntrackedfiles=no'" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.bare GIT_CONFIG_VALUE_0=true \
-  GATE_TEST_ROOT="$tmp" GATE_CMD_V3="echo ran >> $ran; env | grep -E '$LOC_RE' >> $seen; true" \
+  GATE_TEST_ROOT="$tmp" GATE_CMD_RUST="echo ran >> $ran; env | grep -E '$LOC_RE' >> $seen; true" \
   AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" >/dev/null 2>&1) || fail "prepush.sh failed"
 [ -s "$ran" ] || fail "the fake gate never ran through prepush.sh (a stamp skipped it?), so the check above proves nothing"
 [ ! -s "$seen" ] || fail "a gate command saw git variables: $(tr '\n' ' ' < "$seen")"
 # check.sh on its own (not only through prepush.sh) clears them as well; the run above stamped this tree, so commit
 # something new first or the gate would be skipped and the test would prove nothing
-echo y > "$r/v3/b.rs"; git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm v3b
+echo y > "$r/kernel/b.rs"; git -C "$r" add -A && git -C "$r" -c user.email=t@example.invalid -c user.name=t commit -qm v3b
 : > "$seen"; : > "$ran"
 (cd "$r" && env GIT_EXEC_PATH="$(git --exec-path)" GIT_DIR="$r/.git" GIT_WORK_TREE="$r" GIT_CONFIG_PARAMETERS="'status.showuntrackedfiles=no'" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.bare GIT_CONFIG_VALUE_0=true \
-  GATE_TEST_ROOT="$tmp" GATE_CMD_V3="echo ran >> $ran; env | grep -E '$LOC_RE' >> $seen; true" \
-  bash tools/gate/check.sh v3 >/dev/null 2>&1) || fail "check.sh failed"
+  GATE_TEST_ROOT="$tmp" GATE_CMD_RUST="echo ran >> $ran; env | grep -E '$LOC_RE' >> $seen; true" \
+  bash tools/gate/check.sh rust >/dev/null 2>&1) || fail "check.sh failed"
 [ -s "$ran" ] || fail "the fake gate never ran through check.sh (a stamp skipped it?)"
 [ ! -s "$seen" ] || fail "check.sh handed git variables to a gate command: $(tr '\n' ' ' < "$seen")"
 echo "gate_gitdir_test: ok"

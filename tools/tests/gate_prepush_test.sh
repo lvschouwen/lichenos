@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/gate/prepush.sh in temp repos with fake gate commands (#666): which gates run for a range, the stamp skip,
+# tools/gate/prepush.sh in temp repos with fake gate commands (#666, #776: gates docs and rust): which gates run for a range, the stamp skip,
 # the wip guard, a failing gate, a missing or zero base. Standalone: bash tools/tests/gate_prepush_test.sh
 set -uo pipefail
 # shellcheck disable=SC2046
@@ -26,8 +26,8 @@ new_repo() {
   echo ran.log >> .git/info/exclude
   cp "$src"/tools/gate/{select.py,check.sh,prepush.sh,review_check.py} tools/gate/
   echo x > README.md
-  # both gate entry points exist unless the repo is made "bare" (the second argument), as on main without v3/
-  if [ "${2:-}" != bare ]; then mkdir -p v3 firmware; : > v3/check.sh; : > firmware/build.sh; fi
+  # the rust gate's entry point exists unless the repo is made "bare" (the second argument)
+  if [ "${2:-}" != bare ]; then printf '#!/bin/sh\nexit 77\n' > check.sh; chmod +x check.sh; fi # a real gate run must fail
   git add -A && git commit -q -m base || exit 1
   base=$(git rev-parse HEAD)
 }
@@ -40,7 +40,7 @@ commit() { # commit <msg> <path>...
 run() {
   local base=$1; shift
   : > ran.log
-  out=$(env GATE_CMD_V2='echo v2 >> ran.log' GATE_CMD_V3='echo v3 >> ran.log' "$@" \
+  out=$(env GATE_CMD_RUST='echo rust >> ran.log' "$@" \
     AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1)
   rc=$?
 }
@@ -51,7 +51,7 @@ expect() { # expect <label> <rc> <ran>
 
 new_repo docs
 commit docs "docs/a.md"
-run "$base"; expect "docs only runs no v2/v3 gate" 0 ""
+run "$base"; expect "docs only runs no rust gate" 0 ""
 grep -q "selects: docs$" <<<"$out" && ok "docs only selects docs" || bad "docs only selects docs: $out"
 run "$base"; grep -q "docs: green stamp" <<<"$out" && ok "docs stamp skips the rerun" || bad "docs stamp: $out"
 commit leak "docs/b.md"; echo "gateway 10.1.2.3" >> docs/b.md; git commit -qam leak
@@ -67,54 +67,55 @@ run "$base"; expect "a pushed .gitattributes cannot switch off the whitespace ch
 # #680: a tree that changes while the gates run is refused even though every gate passed
 new_repo race1
 commit r "firmware/a.c"
-run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z >> README.md'; expect "a tracked file edited during the gates refuses" 1 "v2 "
+run "$base" GATE_CMD_RUST='echo rust >> ran.log; echo z >> README.md'; expect "a tracked file edited during the gates refuses" 1 "rust "
 grep -q "changed while the gates ran" <<<"$out" && ok "the change is named" || bad "change message: $out"
 new_repo race2
 commit r "firmware/a.c"
-run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z > new-untracked.txt'; expect "an untracked file created during the gates refuses" 1 "v2 "
+run "$base" GATE_CMD_RUST='echo rust >> ran.log; echo z > new-untracked.txt'; expect "an untracked file created during the gates refuses" 1 "rust "
 new_repo race3
 commit r "firmware/a.c"
-run "$base" GATE_CMD_V2='echo v2 >> ran.log; git commit -q --allow-empty -m moved'; expect "HEAD moving during the gates refuses" 1 "v2 "
+run "$base" GATE_CMD_RUST='echo rust >> ran.log; git commit -q --allow-empty -m moved'; expect "HEAD moving during the gates refuses" 1 "rust "
 new_repo race4
 commit r "firmware/a.c"
-run "$base" GATE_CMD_V2='echo v2 >> ran.log; echo z >> dependencies.lock'; expect "dependencies.lock rewritten by the build is tolerated" 0 "v2 "
+run "$base" GATE_CMD_RUST='echo rust >> ran.log; echo z >> dependencies.lock'; expect "a file written by the build is no longer tolerated (#776: no dependencies.lock exemption)" 1 "rust "
 
 new_repo v3only
-commit v3 "v3/boot/a.rs"
-run "$base"; expect "v3 only runs v3" 0 "v3 "
-run "$base"; expect "v3 stamp skips the second run" 0 ""
-grep -q "v3: green stamp" <<<"$out" && ok "skip says why" || bad "skip says why: $out"
+commit v3 "boot/a.rs"
+run "$base"; expect "a Rust path runs the rust gate" 0 "rust "
+run "$base"; expect "rust stamp skips the second run" 0 ""
+grep -q "rust: green stamp" <<<"$out" && ok "skip says why" || bad "skip says why: $out"
 
 new_repo v2only
 commit v2 "firmware/a.c"
-run "$base"; expect "v2 only runs v2" 0 "v2 "
-run "$base"; expect "v2 stamp skips" 0 ""
+run "$base"; expect "a legacy path runs the rust gate" 0 "rust "
+run "$base"; expect "rust stamp skips" 0 ""
 
 new_repo mixed
-commit m "firmware/a.c" "v3/a.rs" "docs/a.md"
-run "$base"; expect "mixed runs v3 then v2" 0 "v3 v2 "
+commit m "firmware/a.c" "v3/a.rs" "kernel/a.rs" "docs/a.md"
+run "$base"; expect "mixed runs the rust gate once" 0 "rust "
 
 new_repo infra
 commit i "tools/x.sh"
-run "$base"; expect "infra runs every gate" 0 "v3 v2 "
-new_repo infra_nov3 bare
-mkdir -p firmware && : > firmware/build.sh && git add -A && git commit -qm entry && base=$(git rev-parse HEAD)
+run "$base"; expect "infra runs every gate" 0 "rust "
+new_repo infra_nocheck bare
 commit i "tools/x.sh"
-run "$base"; expect "infra push without v3/ runs v2 and docs, not v3" 0 "v2 "
+# no GATE_TEST_ROOT: with it the fake-gate path would skip the missing-script check
+out=$(env -u GATE_TEST_ROOT AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
+[ "$rc" != 0 ] && grep -q "check.sh is missing" <<<"$out" && ok "an infra push without ./check.sh fails closed (no gate passes by absence)" || bad "infra without check.sh: rc=$rc $out"
 
 new_repo unknown
 commit u "weird.dat"
-run "$base"; expect "unknown top-level file runs every gate" 0 "v3 v2 "
+run "$base"; expect "unknown top-level file runs every gate" 0 "rust "
 
 new_repo revert
 commit add "firmware/a.c"; git rm -q firmware/a.c; git commit -qm rm
 commit d "docs/a.md"
-run "$base"; expect "a reverted v2 path still runs v2" 0 "v2 "
+run "$base"; expect "a reverted legacy path still runs the rust gate" 0 "rust "
 
 new_repo fail
 commit f "firmware/a.c"
-run "$base" GATE_CMD_V2='echo v2 >> ran.log; exit 3'; expect "a failing gate refuses" 1 "v2 "
-run "$base"; expect "a failed gate left no stamp, the rerun runs it" 0 "v2 "
+run "$base" GATE_CMD_RUST='echo rust >> ran.log; exit 3'; expect "a failing gate refuses" 1 "rust "
+run "$base"; expect "a failed gate left no stamp, the rerun runs it" 0 "rust "
 
 new_repo wip
 commit "wip(tools): checkpoint (#1)" "docs/a.md"
@@ -140,20 +141,20 @@ run ""; expect "no base and no origin/main or origin/v3 fails closed before any 
 grep -q "failing closed" <<<"$out" && ok "the no-base refusal says why" || bad "no base text: $out"
 git update-ref refs/remotes/origin/main "$base"
 run ""; expect "no base selects all gates and the docs gate fails closed" 1 ""
-grep -q "selects: docs v3 v2" <<<"$out" && ok "no base selects all" || bad "no base selects all: $out"
+grep -q "selects: docs rust" <<<"$out" && ok "no base selects all" || bad "no base selects all: $out"
 run "0000000000000000000000000000000000000000"; expect "zero base fails closed" 1 ""
 run "ffffffffffffffffffffffffffffffffffffffff"; expect "an unknown base fails closed" 1 ""
 
-new_repo v3missing bare
-commit v "v3/a.rs"
+new_repo rustmissing bare
+commit v "kernel/a.rs"
 # no GATE_TEST_ROOT here: with it the fake-gate path would skip the missing-script check
 out=$(env -u GATE_TEST_ROOT AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
-[ "$rc" != 0 ] && grep -q "v3/check.sh is missing" <<<"$out" && ok "v3 without v3/check.sh fails closed" || bad "v3 missing: rc=$rc $out"
+[ "$rc" != 0 ] && grep -q "check.sh is missing" <<<"$out" && ok "rust without ./check.sh fails closed" || bad "rust missing: rc=$rc $out"
 
 new_repo override
 commit o "firmware/a.c"
 : > ran.log
-out=$(GATE_TEST_ROOT=/nonexistent GATE_CMD_V2='echo v2 >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
+out=$(GATE_TEST_ROOT=/nonexistent GATE_CMD_RUST='echo rust >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
 [ "$rc" != 0 ] && [ ! -s ran.log ] && ok "override ignored outside GATE_TEST_ROOT" || bad "override honoured outside root: rc=$rc $out"
 
 [ "$fails" = 0 ] && echo "gate_prepush_test: all passed" || { echo "gate_prepush_test: $fails failed" >&2; exit 1; }

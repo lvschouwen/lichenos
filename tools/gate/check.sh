@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Run one gate on the checked-out tree and stamp it green (#666).
 #
-#   tools/gate/check.sh <docs|v3|v2> [BASE]
+#   tools/gate/check.sh <docs|rust|v3|v2> [BASE]
 #
 #   docs  `git --attr-source=BASE diff --check BASE HEAD` (a pushed .gitattributes cannot switch the check off) + the private-data scan of added doc lines (select.py scan); needs BASE
-#   v3    ./v3/check.sh (boot, kernel integration, bench, host, QEMU); fails closed when v3/ is missing here
-#   v2    the full firmware/build.sh build
+#   rust  ./check.sh (boot, kernel integration, bench, host, QEMU); fails closed when ./check.sh is missing here
+#   v3, v2  aliases of rust (#776): an older base's select.py still names them, and each runs the full rust gate;
+#         the stamp is the rust one, so a push that selects both runs it once. Neither passes because a directory
+#         is absent.
 #
 # A gate is skipped when its stamp exists. Stamps live in <git common dir>/agent-green: `.green-<gate>-<tree>`, and
-# for docs `.green-docs-<commit>-<base12>` (that gate depends on the history of the range). The older whole-tree stamps written by
-# agent-check count too: v2 = STAMP_DIR firmware/build/.green-<tree> on main, v3 = v3/target/.green-<tree> on v3.
+# for docs `.green-docs-<commit>-<base12>` (that gate depends on the history of the range). The whole-tree stamp
+# written by agent-check counts too: STAMP_DIR=target. The old v2 (firmware/build) and v3 (v3/target) stamp
+# locations are gone with their trees (#776).
 # A gate stamps only when it passed on a clean tree that did not change while it ran.
 #
 # Tests only: GATE_CMD_<GATE> replaces a gate command, honoured only when GATE_TEST_ROOT is set and this repo lies
@@ -26,7 +29,12 @@ cd "$top" || exit 2
 # shellcheck disable=SC2046
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them, and a -c on the push must not steer the status check (#671, #678)
 
-case $gate in docs|v3|v2) ;; *) echo "gate: unknown gate '$gate' (docs|v3|v2)" >&2; exit 2 ;; esac
+requested=$gate
+case $gate in
+  docs|rust) ;;
+  v3|v2) gate=rust ;;
+  *) echo "gate: unknown gate '$gate' (docs|rust|v3|v2)" >&2; exit 2 ;;
+esac
 
 override=
 case ${GATE_TEST_ROOT:-} in
@@ -41,12 +49,12 @@ case ${GATE_TEST_ROOT:-} in
     ;;
 esac
 cmd_for() {
-  local var="GATE_CMD_${1^^}"
+  # the override is looked up under the canonical name and under the name the caller asked for (an alias)
+  local var="GATE_CMD_${1^^}" avar="GATE_CMD_${requested^^}"
   if [ -n "$override" ] && [ -n "${!var:-}" ]; then printf '%s' "${!var}"; return; fi
-  # shellcheck disable=SC2016  # the v2 line is expanded by the bash -c that runs it
+  if [ -n "$override" ] && [ -n "${!avar:-}" ]; then printf '%s' "${!avar}"; return; fi
   case $1 in
-    v3) printf '%s' './v3/check.sh' ;;
-    v2) printf '%s' 'BADGE_IDF_PATH=$HOME/esp/esp-idf-v6.1-head ./firmware/build.sh build' ;;
+    rust) printf '%s' './check.sh' ;;
   esac
 }
 
@@ -57,7 +65,7 @@ clean() {
   # assume-unchanged (lowercase tag) and skip-worktree (S) entries are invisible to status
   flagged=$(git ls-files -v) || return 1
   grep -qE '^([a-z]|S) ' <<<"$flagged" && return 1
-  st=$(git status --porcelain --untracked-files=all --ignore-submodules=none -- . ':!dependencies.lock') || return 1
+  st=$(git status --porcelain --untracked-files=all --ignore-submodules=none -- .) || return 1
   [ -z "$st" ]
 }
 tree=$(git rev-parse 'HEAD^{tree}')
@@ -75,8 +83,7 @@ if [ "$gate" = docs ]; then
 fi
 # A stamp covers HEAD's tree only: uncommitted work always runs the gate (#677).
 if clean && { [ -f "$dir/.green-$key" ] \
-  || { [ "$gate" = v2 ] && [ -f "firmware/build/.green-$tree" ]; } \
-  || { [ "$gate" = v3 ] && [ -f "v3/target/.green-$tree" ]; }; }; then
+  || { [ "$gate" = rust ] && [ -f "target/.green-$tree" ]; }; }; then
   echo "gate $gate: green stamp for tree ${tree:0:12}, skipped"
   exit 0
 fi
@@ -87,15 +94,12 @@ case $gate in
   docs)
     git --attr-source="$base" diff --check "$base" HEAD && python3 -I "$here/select.py" scan "$base" HEAD
     ;;
-  v3)
-    if [ -z "$override" ] && [ ! -x v3/check.sh ]; then
-      echo "gate v3: v3/check.sh is missing in this checkout, but the range touches v3; failing closed" >&2
+  rust)
+    if [ -z "$override" ] && [ ! -x ./check.sh ]; then
+      echo "gate $requested: ./check.sh is missing in this checkout; failing closed" >&2
       exit 1
     fi
-    bash -c "$(cmd_for v3)"
-    ;;
-  v2)
-    bash -c "$(cmd_for v2)"
+    bash -c "$(cmd_for rust)"
     ;;
 esac
 rc=$?
