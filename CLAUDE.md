@@ -18,7 +18,7 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 - Write or burn any eFuse (espefuse burn-*, Secure Boot or flash-encryption options, eFuse-controller writes) without Lucas's explicit permission for that write. Reading a summary is fine.
 
 ## Where to look
-- `docs/v3-engineering-policy.md` (priorities, build vs reuse, dependency checks, v2 lessons), `docs/v3-memory-map.md`, `docs/psram-architecture.md`, `docs/abi.md`, `docs/sdk.md`, `docs/ui-standard.md` (12 UI rules; cite numbers in reviews), `docs/bono-provenance.md`, `perf/targets.toml` (beat v2, measured).
+- `docs/v3-engineering-policy.md` (priorities, build vs reuse, dependency checks, v2 lessons), `docs/v3-memory-map.md`, `docs/psram-architecture.md`, `docs/abi.md`, `docs/sdk.md`, `docs/bono-provenance.md`, `perf/targets.toml` (beat v2, measured).
 - Code questions: the graph first, `graphify query "<q>" --graph graphify-v3/src/graphify-out/graph.json` (also in agent briefs; agents cannot run graphify). Refresh it after every merge. Recipe: `.claude/docs/graphify.md`.
 - The issue is the spec: `gh issue view N --json body,comments --jq '.body, .comments[].body'`; the latest decision wins. Labels, scoring, bench checks: `.claude/docs/issues.md`.
 

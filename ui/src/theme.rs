@@ -9,12 +9,12 @@ pub const INK: Rgb565 = Rgb565::new(2, 4, 3);
 pub const PAPER: Rgb565 = Rgb565::new(31, 63, 31);
 /// Secondary text.
 pub const DIM: Rgb565 = Rgb565::new(11, 22, 13);
-/// The focus shadow's offset in pixels (ui-standard: 6 px, hard, no blur). Widgets that can take focus need that much
+/// The focus shadow's offset in pixels (legacy/v2 ui-standard: 6 px, hard, no blur). Widgets that can take focus need that much
 /// free space right and below them (a grid gap of at least this), because a focus change redraws the widget's box
 /// plus the shadow reach over the sheet colour.
 pub const SHADOW: i32 = 6;
 
-/// The three family hues. One meaning each (ui-standard 8) is for the apps to assign; the library only paints.
+/// The three family hues. One meaning each (legacy/v2 ui-standard 8) is for the apps to assign; the library only paints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hue {
     Coral,

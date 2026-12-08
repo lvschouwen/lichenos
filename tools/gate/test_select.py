@@ -71,7 +71,7 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(self.gates("docs/a.txt", "NOTES.md", ".claude/rules/x.md"), ["docs"])
 
     def test_rust_trees(self):
-        for p in ("kernel/src/a.rs", "boot/main.rs", "Cargo.toml", "sdk/lichen-sdk/src/a.rs", "probe-p4/src/a.rs"):
+        for p in ("kernel/src/a.rs", "boot/main.rs", "Cargo.toml", "NOTICE", "LICENSE", "coreapps/home/src/main.rs", "sdk/lichen-sdk/src/a.rs", "probe-p4/src/a.rs"):
             with self.subTest(p):
                 self.assertEqual(gs.classify(p), (["rust"], "rust"))
 
@@ -265,6 +265,15 @@ class ScanTest(unittest.TestCase):
             r.commit("mv and edit")
             vals = [v for _, _, v in gs.scan(t, r.git("rev-parse", "HEAD~1"), r.git("rev-parse", "HEAD"))]
             self.assertEqual(vals, ["10.2.2.2"])
+            # a rename with a changed line is still scanned (the skip needs equal blob oids, not just a high score)
+            r.write("docs/big.md", "metric line\n" * 40000)
+            r.commit("big")
+            r.git("mv", "docs/big.md", "docs/big2.md")
+            r.write("docs/big2.md", "metric line\n" * 39999 + "gateway 10.3.3.3\n")
+            r.commit("rename with a changed line")
+            self.assertEqual(r.git("diff", "-M", "--raw", "HEAD~1", "HEAD").split()[4][0], "R")  # git scores it R099 here; the skip rule tests the blob oids, not the score
+            vals = [v for _, _, v in gs.scan(t, r.git("rev-parse", "HEAD~1"), r.git("rev-parse", "HEAD"))]
+            self.assertEqual(vals, ["10.3.3.3"])
             r.git("mv", "notes.txt", "docs/notes.md")  # a non-doc source moved into a docs path is scanned
             r.commit("mv into docs")
             vals = [v for _, _, v in gs.scan(t, r.git("rev-parse", "HEAD~1"), r.git("rev-parse", "HEAD"))]

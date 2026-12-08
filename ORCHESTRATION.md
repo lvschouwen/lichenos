@@ -39,8 +39,7 @@ when the run ends. The old wave logs are in git history (before #483).
 - DMA gate: free >= 89981, min >= 80650 (current images read about 145 KB free, 139 KB min).
 - Status-history polling is off on the badge, so it does not transmit by itself after a MeshCore start.
 - `fw storage` listings during a soak skew the timing figures: note them when you run one.
-- Soak tooling: `tools/soak_driver.py`, `tools/soak_report.py` (trend, expected, census, air); config in
-  `~/.config/why2025-badge/soak-driver.conf` (never print it). The census needs the serial log cut to the soak's boot.
+- Soak tooling (`soak_driver.py`, `soak_report.py`) was v2-only and lives on `legacy/v2`; the Rust line has no soak driver yet.
 
 ## Economy (owner 2026-12-08)
 Goal: finished Core Release work per token, not parallelism. Measure with `orchestration/tools/usage.py [--since D] [--by model]`

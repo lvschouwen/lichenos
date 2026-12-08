@@ -243,6 +243,9 @@ storage_image_ok() {
     want=$(( $(storage_partition_size) ))
     size=$(stat -c %s "$image")
     [ "$size" = "$want" ] || { echo "flash-fw: $image is $size bytes, the storage partition is $want" >&2; return 1; }
+    # tools/pack_storage.sh left with the C tree (#776): the LittleFS check lives on legacy/v2 only
+    [ -x "$REPO/tools/pack_storage.sh" ] ||
+        { echo "flash-fw: --storage-image is legacy/v2 only (the LittleFS packer is not in this tree, #776)" >&2; return 1; }
     "$REPO/tools/pack_storage.sh" list "$image" >/dev/null ||
         { echo "flash-fw: $image is not a LittleFS image with the badge's config (tools/pack_storage.sh)" >&2; return 1; }
 }
@@ -1074,7 +1077,7 @@ cmd_sdapp_push() {
     local host=$1 id=$2 dir
     [[ $id =~ ^[a-z][a-z0-9_]{0,12}$ ]] || { echo "sdapp-push: bad id '$id' (1-13 of a-z, 0-9, _, a letter first)" >&2; exit 1; }
     dir=${BADGE_SDAPPS_DIR:-$REPO/firmware/build/sdapps}/$id
-    [ -f "$dir/app.elf" ] && [ -f "$dir/manifest" ] || { echo "sdapp-push: no $dir/app.elf and manifest, build first (./firmware/build.sh build)" >&2; exit 1; }
+    [ -f "$dir/app.elf" ] && [ -f "$dir/manifest" ] || { echo "sdapp-push: no $dir/app.elf and manifest, legacy/v2 only: the C SD apps are built there (#776)" >&2; exit 1; }
     cmd_ota_file "$host" "$dir/app.elf" "SD0:[lichen.apps.$id]app.elf" || exit 1
     cmd_ota_file "$host" "$dir/manifest" "SD0:[lichen.apps.$id]manifest"
 }
@@ -1139,9 +1142,8 @@ case "${1:-}" in
     crashes)      [ $# -eq 2 ] || usage; cmd_crashes "$2" ;;
     fw)           [ $# -ge 3 ] || usage; ip=$2; shift 2; cmd_fw "$ip" "$@" ;;
     sdapp-push)   [ $# -eq 3 ] || usage; cmd_sdapp_push "$2" "$3" ;;
-    new-app)      # host only: never reaches the badge (#385); --sd scaffolds an SD-card app (#522)
-        if [ "${2:-}" = --sd ]; then [ $# -eq 4 ] || usage; exec python3 -I "$REPO/tools/new_app.py" --sd "$3" "$4"; fi
-        [ $# -eq 3 ] || usage; exec python3 -I "$REPO/tools/new_app.py" "$2" "$3" ;;
+    new-app)      # the C app scaffolder left with the C tree (#776): legacy/v2 only
+        echo "new-app: legacy/v2 only (the C app scaffolder is not in this tree, #776)" >&2; exit 2 ;;
     screenshot)   [ $# -ge 2 ] && [ $# -le 3 ] || usage; cmd_screenshot "$2" "${3:-}" ;;
     sd-prep)      [ $# -ge 2 ] && [ $# -le 3 ] || usage; cmd_sd_prep "$2" "${3:-}" ;;
     *)        usage ;;

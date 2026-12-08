@@ -24,9 +24,9 @@ ALL = list(ORDER)
 # absent.
 INFRA = ("tools/*", ".claude/hooks/*", ".claude/settings*.json", ".claude/agent-wt.conf",
          "orchestration/tools/*", ".gitignore", ".gitmodules", "check.sh", "build.sh")
-RUST = ("v3/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "LICENSE", "THIRD_PARTY_NOTICES.txt",
+RUST = ("v3/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt",
         "abi/*", "apps/*", "bench/*", "boot/*", "c6/*", "fs/*", "gfx/*", "kcore/*", "kernel/*", "link/*", "perf/*",
-        "perflab/*", "platform/*", "probe-*", "sdk/*", "ui/*")
+        "perflab/*", "platform/*", "probe-*", "sdk/*", "ui/*", "coreapps/*")
 LEGACY = ("firmware/*", "host_tests/*", "sdapps/*", "shared/*", "third_party/*", "meshcore/*", "esp_hosted/*",
           "meshcore", "esp_hosted", "sdkconfig.defaults", "dependencies.lock", ".clang-format")
 # Agent definitions and skills are executable policy (tools:, hooks:, allowed-tools in the frontmatter): the docs
@@ -127,21 +127,23 @@ def _commit_scan(repo, commit, parent):
 
     The file list comes from --name-status -z and each file is diffed on its own, so an added line that looks like a
     diff header ("++ x" shows as "+++ x") cannot switch the path; every line after the first hunk header counts.
-    A 100 % rename between docs-class paths adds no line and is skipped (#776: the lift moves every doc; the lines were
-    scanned in the commit that added them, and each commit is scanned on its own; a rename from a non-docs path
-    into a docs path is still scanned). A changed rename is diffed with both paths, so only its
+    A rename between docs-class paths whose blob is the same object (identical oids, not just a "100 %" score, which
+    git also gives a file with a changed byte) adds no line and is skipped (#776: the lift moves every doc; the lines
+    were scanned in the commit that added them, and each commit is scanned on its own; a rename from a non-docs
+    path into a docs path is still scanned). A changed rename is diffed with both paths, so only its
     really added lines count."""
     g = ["-c", "core.quotePath=false"]
-    names = _git(repo, *g, "diff", "-M", "--name-status", "-z", parent, commit).stdout.split(b"\0")
+    names = _git(repo, *g, "diff", "-M", "--raw", "--no-abbrev", "-z", parent, commit).stdout.split(b"\0")
     found = []
     i = 0
     while i < len(names) and names[i]:
-        status = names[i].decode()
+        meta = names[i].decode().lstrip(":").split()  # old mode, new mode, old oid, new oid, status
+        status = meta[4]
         n = 2 if status[0] in "RC" else 1
         paths = [p.decode("utf-8", "surrogateescape") for p in names[i + 1:i + 1 + n]]
         i += 1 + n
         path = paths[-1]
-        if not _docs_class(path) or (status == "R100" and _docs_class(paths[0])):
+        if not _docs_class(path) or (status[0] == "R" and meta[2] == meta[3] and _docs_class(paths[0])):
             continue
         if not _docs_class(paths[0]):
             paths = [path]  # the source is outside the docs class: without it in the pathspec the file reads as added
