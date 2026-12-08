@@ -1,3 +1,5 @@
+# #776 transition: legacy build output (ESP-IDF, host tests, the C c6) is still on disk in warm slots;
+# keep it ignored below so those trees stay clean.
 sdkconfig
 sdkconfig.old
 build/
@@ -28,4 +30,8 @@ graphify-out/
 .claude/first-run
 .claude/assistant-daemon-state.json
 .claude/onair-allow.local
+
+# Rust workspace (from v3/.gitignore): cargo output at any depth
+target/
+# stale pre-lift output in warm slots
 v3/target/
