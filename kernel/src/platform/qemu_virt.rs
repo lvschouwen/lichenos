@@ -24,7 +24,7 @@ pub fn enter_fatal() {}
 pub fn mask_irq(_code: usize) {}
 
 pub fn slot(i: usize) -> Slot {
-    Slot { text: SLOT_TEXT + i * SLOT_LEN, data: SLOT_DATA + i * SLOT_LEN, len: SLOT_LEN }
+    Slot::new(SLOT_TEXT + i * SLOT_LEN, SLOT_DATA + i * SLOT_LEN, SLOT_LEN)
 }
 
 pub fn putc(b: u8) {

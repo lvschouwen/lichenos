@@ -450,10 +450,12 @@ fn a_group_linked_file_is_refused_as_a_single_place() {
     assert_eq!(sd_place_of(text_base(&f).unwrap()), Some(8), "the packager names the group by its first place");
 }
 
-/// ADR-001 Q2: the system window holds table images only. An SD-origin file linked there has no SD place and `load`
-/// refuses it for a system slot; the same file loads as a table image.
+/// ADR-001 Q2 and #789: the system places hold table images only. An SD-origin file linked in any of the eight (S7,
+/// outside the Q2 window, included) has no SD place and `load` refuses it for a system slot; the same file loads as a
+/// table image.
 #[test]
-fn an_sd_file_in_the_system_window_is_refused() {
+fn an_sd_file_in_any_system_place_is_refused() {
+    assert_eq!(SYS_PLACES, 8);
     for i in 0..SYS_PLACES {
         let s = system_slot(i).unwrap();
         assert_eq!(sd_place_of(s.text), None, "{i}");
@@ -468,37 +470,70 @@ fn an_sd_file_in_the_system_window_is_refused() {
     let t = system_slot(0).unwrap().text;
     assert_eq!(system_place_of(t + 0x1000), None);
     assert_eq!(system_place_of(t - 1), None);
-    assert_eq!(system_place_of(t + SYS_PLACES * LINK_STRIDE), None);
     // an app place is no system place
     assert_eq!(system_place_of(link_slot(4).unwrap().text), None);
 }
 
-/// ADR-001 Q2 (owner window, 4 places): a system place has 32 KiB of data window under a 64 KiB text window, so a data
-/// segment past 32 KiB, or a heap start past it, is refused (fail closed), and every place's blocks fit their windows.
+/// #789: every system place enforces its own text and data size class. Data (`.data`, `.bss`) reaching exactly the end
+/// of the place's data region is fine and one byte more is refused; so is code past the text region and a heap start
+/// within the stack reserve of the data region's top. The blocks `system_blocks` asks for are the table's.
 #[test]
-fn a_system_image_with_more_than_32_kib_of_data_is_refused() {
-    use crate::palloc::{SYS_DATA, SYS_DATA_REGION, SYS_EXEC};
-    for i in 0..SYS_PLACES {
+fn every_system_place_enforces_its_own_text_and_data_lengths() {
+    use crate::image::STACK_RESERVE;
+    for (i, row) in SYS_TABLE.iter().enumerate() {
         let s = system_slot(i).unwrap();
+        let (tl, dl) = (s.len, s.data_len);
+        assert_eq!((tl, dl), (row.text.1, row.data.1), "{i}");
         let mut f = good(&s);
-        let mut out = std::vec![0u8; s.len];
+        let mut out = std::vec![0u8; tl];
         assert!(load(&f.bytes(), &s, Origin::System, &mut out).is_ok(), "{i}");
-        // .bss reaching exactly the end of the 32 KiB window is fine, one byte more is not
-        let d = s.data as u32;
-        f.phs[4].memsz = SYS_DATA_REGION as u32 - 16;
-        assert!(load(&f.bytes(), &s, Origin::System, &mut out).is_ok(), "{i}: to the end");
-        f.phs[4].memsz = SYS_DATA_REGION as u32 - 16 + 1;
+        // .bss reaching exactly the end of the data region is fine, one byte more is not
+        f.phs[4].memsz = dl as u32 - 16;
+        assert!(load(&f.bytes(), &s, Origin::System, &mut out).is_ok(), "{i}: to the end of the data region");
+        f.phs[4].memsz = dl as u32 - 16 + 1;
         assert_eq!(
             load(&f.bytes(), &s, Origin::System, &mut out).map(|_| ()),
             Err(AppError::Elf(ElfError::Window)),
             "{i}: .bss one byte past"
         );
+        // code reaching the end of the text region is fine, one byte more is not
         let mut g = good(&s);
-        g.phs[0].bytes = header_words(&s, 0x100, (d + 0x7F00) as usize);
-        assert!(load(&g.bytes(), &s, Origin::System, &mut out).is_err(), "{i}: heap start past the data window");
-        let [(_, t, tl), (_, dd, dl)] = system_blocks(i).unwrap();
-        assert!(t >= SYS_EXEC.0 && t + tl <= SYS_EXEC.0 + SYS_EXEC.1, "{i}");
-        assert!(dd >= SYS_DATA.0 && dd + dl <= SYS_DATA.0 + SYS_DATA.1 && dl == SYS_DATA_REGION, "{i}");
+        let room = tl - (HEADER_LEN + 64 + 32 + 16);
+        g.phs[2].bytes = std::vec![0x52u8; 32];
+        g.phs[2].bytes.resize(32 + room, 0x52);
+        g.phs[2].memsz = (32 + room) as u32;
+        g.phs[3].paddr = g.phs[2].paddr + 32 + room as u32;
+        let mut big = std::vec![0u8; tl + 16];
+        let gb = g.bytes();
+        let inside_text = !matches!(load(&gb, &s, Origin::System, &mut big), Err(AppError::Elf(ElfError::Window)));
+        assert!(inside_text, "{i}: text to the end is inside the window");
+        g.phs[2].bytes.push(0x52);
+        g.phs[2].memsz += 1;
+        g.phs[3].paddr += 1;
+        assert_eq!(
+            load(&g.bytes(), &s, Origin::System, &mut big).map(|_| ()),
+            Err(AppError::Elf(ElfError::Window)),
+            "{i}: text one byte past"
+        );
+        // a heap start within STACK_RESERVE of the data region's top is refused by `validate`, the last good one is not
+        let d = s.data;
+        let mut h = good(&s);
+        h.phs[0].bytes = header_words(&s, HEADER_LEN + 112, d + dl - STACK_RESERVE);
+        assert!(load(&h.bytes(), &s, Origin::System, &mut out).is_ok(), "{i}: heap start at the reserve");
+        h.phs[0].bytes = header_words(&s, HEADER_LEN + 112, d + dl - STACK_RESERVE + 1);
+        assert!(load(&h.bytes(), &s, Origin::System, &mut out).is_err(), "{i}: heap start inside the reserve");
+        let [(_, t, tl2), (_, dd, dl2)] = system_blocks(i).unwrap();
+        assert_eq!((t, tl2, dd, dl2), (row.text.0, tl, row.data.0, dl), "{i}");
     }
     assert!(system_blocks(SYS_PLACES).is_none());
+}
+
+/// rev-782a L3: a data length shorter than the stack reserve cannot underflow the heap bound (saturating).
+#[test]
+fn a_data_window_smaller_than_the_stack_reserve_refuses_instead_of_wrapping() {
+    let mut s = system_slot(4).unwrap();
+    s.data_len = 16;
+    let f = good(&s).bytes();
+    let mut out = std::vec![0u8; s.len];
+    assert!(load(&f, &s, Origin::System, &mut out).is_err());
 }

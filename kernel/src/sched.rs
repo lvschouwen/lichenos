@@ -107,7 +107,7 @@ impl Pcb {
         state: State::Free,
         ctx: Context::ZERO,
         name: "",
-        slot: Slot { text: 0, data: 0, len: 0 },
+        slot: Slot::new(0, 0, 0),
         view: None,
         heap: Heap::EMPTY,
         budget: None,

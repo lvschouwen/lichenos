@@ -177,7 +177,7 @@ pub fn install_idle(k: &mut Kernel) {
     ctx.pc = idle_pc;
     let view = pmp::checked(&[Region { base: utext as u32, end: (utext + UPAGE) as u64, perm: R | X }]);
     // The idle process has no data: its slot names the stub page twice, so a stray syscall pointer can only name it.
-    let slot = Slot { text: utext, data: utext, len: UPAGE };
+    let slot = Slot::new(utext, utext, UPAGE);
     k.procs[IDLE] = Pcb { state: State::Ready, ctx, name: "idle", slot, view: Some(view), ..Pcb::EMPTY };
     k.idle = Some(IDLE);
     k.current = 0;

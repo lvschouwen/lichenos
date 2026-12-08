@@ -1,4 +1,4 @@
 {"images": [
-  {"elf": "sys-echo-svc.elf", "role": "service", "service": 6, "window": "system", "place": 0, "restart": "backoff"},
-  {"elf": "sys-rogue-svc.elf", "role": "service", "service": 31, "window": "system", "place": 1, "restart": "backoff"}
+  {"elf": "sys-echo-svc.elf", "role": "service", "service": 6, "window": "system", "place": 4, "restart": "backoff"},
+  {"elf": "sys-rogue-svc.elf", "role": "service", "service": 31, "window": "system", "place": 5, "restart": "backoff"}
 ]}

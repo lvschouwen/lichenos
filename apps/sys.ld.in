@@ -1,9 +1,10 @@
-/* Lichen v3 system image (#782, ADR-001 Q2): a bundle image linked in the system window, above the app places. Same
-   layout as the SDK's app.ld.in (an SDK-style ELF the #634 reader parses): header + text + rodata + .data initialisers
-   in TEXT (RX); .data/.bss/heap/stack in DATA (RW). The manifest blob is a non-alloc section: it stays in the ELF for
-   the kernel's table check and out of the loaded image. build.sh fills @TEXT@ @DATA@, @LEN@ (the text region and the header's place length), @DLEN@ (the data region, smaller: a
-   system place's .data and .bss only, heap and stack come from grants) and @ABI@ and the window:
-   exec 0x280000-0x300000 and data 0x5C0000-0x600000 over the cached PSRAM base. */
+/* Lichen v3 system image (#782, #789, ADR-001 Q2 amended): a bundle image linked at one of the eight system places, each
+   a text and a data size class of its own. Same layout as the SDK's app.ld.in (an SDK-style ELF the #634 reader parses):
+   header + text + rodata + .data initialisers in TEXT (RX); .data/.bss in DATA (RW); heap and stack come from grants.
+   The manifest blob is a non-alloc section: it stays in the ELF for the kernel's table check and out of the loaded image.
+   build.sh fills this per place from `tools/sysbundle.py place N`: @TEXT@ and @DATA@ (cached-alias addresses), @LEN@ (the
+   text region's length, which is also the header's place-len word), @DLEN@ (the data region's length), the window
+   asserts @TWIN0@..@TWIN1@ and @DWIN0@..@DWIN1@ (the place's own regions), @STACK@ and @ABI@. */
 ENTRY(_start)
 MEMORY {
   TEXT (rx) : ORIGIN = @TEXT@, LENGTH = @LEN@

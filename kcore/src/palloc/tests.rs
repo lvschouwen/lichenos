@@ -523,7 +523,7 @@ proptest! {
             }
             let kind = if exec { Kind::Exec } else { Kind::Data };
             if let Ok((h, b)) = a.alloc(owner, kind, PAGE << log2, &mut mem) {
-                for (w, wl) in [EXEC_LINK, DATA_LINK, SYS_EXEC, SYS_DATA] {
+                for (w, wl) in LINKS {
                     prop_assert!(b.off + b.len + GUARD <= w || w + wl + GUARD <= b.off, "{b:x?} near window {w:#x}+{wl:#x}");
                 }
                 held.push((owner, h));
@@ -874,7 +874,7 @@ fn the_system_window_is_reserved_from_first_fit() {
     for i in 0..400 {
         let kind = if i % 3 == 0 { Kind::Exec } else { Kind::Data };
         if let Ok((_, b)) = a.alloc(i % (OWNERS - SYS_PLACES), kind, PAGE << (i % 5), &mut mem) {
-            for (w, wl) in [SYS_EXEC, SYS_DATA] {
+            for (w, wl) in [SYS_EXEC, SYS_DATA, SYS_TAIL] {
                 assert!(b.off + b.len + GUARD <= w || w + wl + GUARD <= b.off, "{b:x?} near the system window");
             }
         }
@@ -884,5 +884,98 @@ fn the_system_window_is_reserved_from_first_fit() {
         let [(_, t, tl), (_, d, dl)] = crate::elf::system_blocks(i).unwrap();
         assert!(a.alloc_at(owner, Kind::Exec, t, tl, &mut mem).is_ok(), "system text {i}");
         assert!(a.alloc_at(owner, Kind::Data, d, dl, &mut mem).is_ok(), "system data {i}");
+    }
+}
+
+/// #789: the eight system places hold every rule the const assert checks, here again with plain loops, and a broken table
+/// is refused by the same function: a region closer than GUARD to another, a non-NAPOT size, a misaligned start, a text
+/// region outside the system ranges, a data region as small as the stack reserve, S7 touching the app windows' last block.
+#[test]
+fn the_system_place_table_holds_its_rules_and_a_broken_one_does_not() {
+    assert_eq!(SYS_PLACES, 8);
+    assert!(table_ok(&SYS_TABLE));
+    let all: Vec<(usize, usize)> = SYS_TABLE.iter().flat_map(|p| [p.text, p.data]).collect();
+    for (i, &(o, l)) in all.iter().enumerate() {
+        assert!(l.is_power_of_two() && o % l == 0, "{i}: {o:#x}+{l:#x}");
+        for &(o2, l2) in &all[i + 1..] {
+            assert!(o + l + GUARD <= o2 || o2 + l2 + GUARD <= o, "{o:#x}+{l:#x} near {o2:#x}+{l2:#x}");
+        }
+    }
+    // every text region but S0's keeps GUARD from kernel PSRAM; S0's abuts it (the named exception)
+    for (i, p) in SYS_TABLE.iter().enumerate() {
+        let abuts = p.text.0 == KERNEL_PSRAM.0 + KERNEL_PSRAM.1;
+        assert_eq!(abuts, i == 0, "{i}");
+    }
+    let mut t = SYS_TABLE;
+    t[1].text.0 = SYS_TABLE[0].text.0 + SYS_TABLE[0].text.1; // touching S0
+    assert!(!table_ok(&t));
+    let mut t = SYS_TABLE;
+    t[2].data.1 = 0x6000; // not a power of two
+    assert!(!table_ok(&t));
+    let mut t = SYS_TABLE;
+    t[3].text.0 += 0x1000; // misaligned
+    assert!(!table_ok(&t));
+    let mut t = SYS_TABLE;
+    t[4].text = (0x40_0000, 0x4000); // an app window
+    assert!(!table_ok(&t));
+    let mut t = SYS_TABLE;
+    t[5].data.1 = 0x1000; // not bigger than the stack reserve
+    assert!(!table_ok(&t));
+    let mut t = SYS_TABLE;
+    t[7].text = (0x50_0000, 0x2_0000); // S7 with no guard below it (the 1 MB group block ends here)
+    assert!(!table_ok(&t));
+    let mut t = SYS_TABLE;
+    t[1].text = (0x28_0000, 0x1_0000); // a second region at the kernel's edge
+    assert!(!table_ok(&t));
+}
+
+/// #789: what first-fit exec has left. The exec arena is kernel PSRAM's top to the #620 hole; the app and system
+/// windows are kept clear, so the tail between the last app group block (0x50_0000) and S7 (0x52_0000) is all there is:
+/// 0x50_1000 .. 0x51_F000 (GUARD clear of both), 120 KiB. Every first-fit exec block lands there; the largest is 32 KiB
+/// (a 64 KiB block cannot sit between the guards), and one-page blocks number 15 (one every two pages).
+#[test]
+fn the_first_fit_exec_tail_after_the_system_places() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    a.set_quota(0, 64 << 20).unwrap();
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    assert_eq!(a.alloc(0, Kind::Exec, 64 << 10, &mut mem).map(|_| ()), Err(Error::NoSpace), "no 64 KiB block fits");
+    let (h, b) = a.alloc(0, Kind::Exec, 32 << 10, &mut mem).unwrap();
+    assert!(b.off >= 0x50_1000 && b.off + b.len <= 0x51_F000, "{b:x?}");
+    a.free(0, h, &NONE, &mut mem).unwrap();
+    let mut n = 0;
+    let mut held = Vec::new();
+    for o in 0..OWNERS {
+        a.set_quota(o, 64 << 20).unwrap();
+        while held.len() < 64 {
+            match a.alloc(o, Kind::Exec, PAGE, &mut mem) {
+                Ok((h, b)) => {
+                    assert!(b.off >= 0x50_1000 && b.off + b.len <= 0x51_F000, "{b:x?}");
+                    held.push((o, h));
+                    n += 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    assert_eq!(n, 15, "one-page exec blocks in the tail");
+}
+
+/// #789: a system process's view is one NAPOT entry per region: the two blocks of every place, at their own size
+/// classes, plan to exactly two dynamic entries (no TOR pair, no widening of a small region to a neighbour).
+#[test]
+fn every_system_place_is_one_napot_entry_per_region() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    for i in 0..SYS_PLACES {
+        a.set_quota(i, 1 << 20).unwrap();
+        let [(_, t, tl), (_, d, dl)] = crate::elf::system_blocks(i).unwrap();
+        let (ht, bt) = a.alloc_at(i, Kind::Exec, t, tl, &mut mem).unwrap();
+        let (hd, bd) = a.alloc_at(i, Kind::Data, d, dl, &mut mem).unwrap();
+        assert_eq!((bt.off, bt.len, bd.off, bd.len), (t, tl, d, dl), "{i}");
+        let (gt, gd) = (a.grant(i, ht, 0).unwrap(), a.grant(i, hd, 0).unwrap());
+        let plan = crate::pmp::plan(&[gt.region(), gd.region()], crate::pmp::GRAN_P4).unwrap();
+        assert_eq!(plan.used(), 2, "place {i}: text {tl:#x}, data {dl:#x}");
     }
 }

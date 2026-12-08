@@ -14,7 +14,7 @@
 //! - **The manifest** is the non-alloc section `.lichen.manifest` (sdk link script); a file without one is refused.
 //! - **Arithmetic** is u64 or checked: on the badge `usize` is 32 bits, where an unchecked `offset + size` wraps.
 use crate::image::{header_abi, validate, LoadError, Slot};
-use crate::palloc::{Kind, CACHED_BASE, EXEC_LINK, LINK_REGION, LINK_STRIDE};
+use crate::palloc::{Kind, CACHED_BASE, EXEC_LINK, LINK_STRIDE};
 use crate::procman::{sd_place, PROC_SLOTS};
 use lichen_abi::manifest::{Manifest, Origin};
 use lichen_abi::wire::WireError;
@@ -207,46 +207,35 @@ pub fn sd_place_of(text: usize) -> Option<usize> {
     place_of(text).filter(|&i| sd_place(i))
 }
 
-pub use crate::palloc::{SYS_DATA, SYS_DATA_REGION, SYS_DATA_STRIDE, SYS_EXEC, SYS_PLACES};
+pub use crate::palloc::{SysPlace, SYS_DATA, SYS_EXEC, SYS_PLACES, SYS_TABLE, SYS_TAIL};
 
-/// The slot of system place `i` (`sysimg::Window::System`), or None past `SYS_PLACES`. `len` is the text window's
-/// (64 KiB); the data window is only `SYS_DATA_REGION` (32 KiB: `.data` and `.bss`, the heap and stack come from
-/// grants), which `load` enforces for these slots.
+/// The slot of system place `i` (`sysimg::Window::System`), or None past `SYS_PLACES`: `len` is the place's text size
+/// class, `data_len` its data size class (`.data` and `.bss` only: the heap and stack come from grants), which the
+/// reader enforces for each (#789).
 pub fn system_slot(i: usize) -> Option<Slot> {
-    (i < SYS_PLACES).then(|| Slot {
-        text: CACHED_BASE + SYS_EXEC.0 + i * LINK_STRIDE,
-        data: CACHED_BASE + SYS_DATA.0 + i * SYS_DATA_STRIDE,
-        len: LINK_REGION,
-    })
+    let p = SYS_TABLE.get(i)?;
+    Some(Slot { text: CACHED_BASE + p.text.0, data: CACHED_BASE + p.data.0, len: p.text.1, data_len: p.data.1 })
 }
 
 /// The `Palloc::alloc_at` requests for system place `i`: (kind, physical offset, length), text then data. Not
 /// `image::psram_place`: that takes one length for both blocks and only the app windows.
 pub fn system_blocks(i: usize) -> Option<[(Kind, usize, usize); 2]> {
-    (i < SYS_PLACES).then(|| {
-        [
-            (Kind::Exec, SYS_EXEC.0 + i * LINK_STRIDE, LINK_REGION),
-            (Kind::Data, SYS_DATA.0 + i * SYS_DATA_STRIDE, SYS_DATA_REGION),
-        ]
-    })
+    let p = SYS_TABLE.get(i)?;
+    Some([(Kind::Exec, p.text.0, p.text.1), (Kind::Data, p.data.0, p.data.1)])
 }
 
 /// The system place whose text starts at `text`, if any. Only the table path asks: `sd_place_of` never answers for
 /// these addresses, so an SD file linked here has no place (and `load` refuses `Origin::Sd` for a system slot anyway).
 pub fn system_place_of(text: usize) -> Option<usize> {
-    let off = text.checked_sub(CACHED_BASE + SYS_EXEC.0)?;
-    (off.is_multiple_of(LINK_STRIDE) && off / LINK_STRIDE < SYS_PLACES).then_some(off / LINK_STRIDE)
+    let off = text.checked_sub(CACHED_BASE)?;
+    SYS_TABLE.iter().position(|p| p.text.0 == off)
 }
 
-/// Check every segment of `f` against slot `s` (text and data windows, `s.len` each) and find its manifest.
+/// Check every segment of `f` against slot `s` (the text window `s.len` bytes, the data window `s.data_len`) and find its
+/// manifest.
 pub fn parse<'a>(f: &'a [u8], s: &Slot) -> Result<Elf<'a>, ElfError> {
-    parse_in(f, s, s.len)
-}
-
-/// `parse` where the data window is `data_len` bytes (a system place's is smaller than its text window).
-fn parse_in<'a>(f: &'a [u8], s: &Slot, data_len: usize) -> Result<Elf<'a>, ElfError> {
     let (segs, n, entry) = loads(f)?;
-    let (tw, dw, len, dlen) = (s.text as u64, s.data as u64, s.len as u64, data_len as u64);
+    let (tw, dw, len, dlen) = (s.text as u64, s.data as u64, s.len as u64, s.data_len as u64);
     let mut base = u64::MAX;
     let mut end = 0u64;
     for (i, g) in segs[..n].iter().enumerate() {
@@ -386,15 +375,11 @@ pub fn load<'a>(f: &'a [u8], s: &Slot, origin: Origin, out: &mut [u8]) -> Result
     if origin == Origin::Sd && system_place_of(s.text).is_some() {
         return Err(AppError::SystemWindow);
     }
-    let dlen = if system_place_of(s.text).is_some() { SYS_DATA_REGION } else { s.len };
-    let e = parse_in(f, s, dlen).map_err(AppError::Elf)?;
+    let e = parse(f, s).map_err(AppError::Elf)?;
     let n = e.write_image(out).map_err(AppError::Elf)?;
     let img = &out[..n];
+    // validate bounds the heap start by the data window (`s.data_len`, saturating, rev-782a L3)
     let (entry, heap) = validate(img, s).map_err(AppError::Image)?;
-    // validate bounds the heap start by the text window's len; a system place's data window is shorter
-    if heap > s.data + dlen - crate::image::STACK_RESERVE {
-        return Err(AppError::Image(LoadError::Heap));
-    }
     if entry != e.entry() {
         return Err(AppError::Entry);
     }

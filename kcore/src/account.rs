@@ -120,7 +120,7 @@ pub fn over_cycles(cycles: u64, budget: Option<u64>) -> bool {
 /// (data, bss, heap, stack). Both ranges are `(address, length)`, always inside the slot, so a bad image length can
 /// never make the kernel zero a neighbour.
 pub fn reclaim_ranges(slot: &Slot, image_len: usize) -> [(usize, usize); 2] {
-    [(slot.text, image_len.min(slot.len)), (slot.data, slot.len)]
+    [(slot.text, image_len.min(slot.len)), (slot.data, slot.data_len)]
 }
 
 #[cfg(test)]
@@ -231,13 +231,13 @@ mod tests {
 
     #[test]
     fn reclaim_covers_the_whole_data_region_and_the_image() {
-        let s = Slot { text: 0x4FF6_0000, data: 0x4FF7_0000, len: 0x8000 };
+        let s = Slot::new(0x4FF6_0000, 0x4FF7_0000, 0x8000);
         assert_eq!(reclaim_ranges(&s, 900), [(0x4FF6_0000, 900), (0x4FF7_0000, 0x8000)]);
     }
 
     #[test]
     fn reclaim_never_leaves_the_slot_whatever_the_image_length() {
-        let s = Slot { text: 0x4FF6_0000, data: 0x4FF7_0000, len: 0x8000 };
+        let s = Slot::new(0x4FF6_0000, 0x4FF7_0000, 0x8000);
         for len in [0, 1, 0x8000, 0x8001, usize::MAX] {
             let [t, d] = reclaim_ranges(&s, len);
             assert_eq!(t.0, s.text);

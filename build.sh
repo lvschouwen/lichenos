@@ -121,25 +121,26 @@ papp_overlay() { # name place k output: a check-row image over places only test 
   for ((j = $2; j < $2 + (1 << $3); j++)); do PLACED[$j]=$4; done
   plink "$1" "$4" "$2" "$3"
 }
-# The system window (#782, ADR-001 Q2, over CACHED_BASE): exec 0x280000-0x300000, data 0x5C0000-0x600000. Image i is
-# linked at text STEXT0 + i * SSTRIDE and data SDATA0 + i * SSTRIDE, SLEN each, for the SIMAGES system places of kcore
-# palloc.rs (SYS_EXEC, SYS_DATA, SYS_PLACES; text LINK_REGION at LINK_STRIDE, data SYS_DATA_REGION at SYS_DATA_STRIDE). The output is the ELF, debug info
-# stripped; .lichen.manifest (non-alloc) stays in it. Places are LINK_STRIDE apart, so a guard gap
-# separates neighbours (as for the app places), and each process's PMP view holds its own place only.
+# The system places (#782, #789, ADR-001 Q2 amended): eight places of a text and a data size class each, over CACHED_BASE;
+# tools/sysbundle.py holds the numbers (pinned to kcore palloc.rs SYS_TABLE by tools/test_sysbundle.py) and `place N`
+# prints text, data, text length and data length. The linker script is generated per place: the window asserts are the
+# place's own regions, the header's place-len word is its text length. The output is the ELF, debug info stripped;
+# .lichen.manifest (non-alloc) stays in it. Every region is GUARD clear of every other, and each process's PMP view holds
+# its own place only.
 # The loader's stack reserve at the top of a data region (kcore image.rs STACK_RESERVE), taken from the source.
 STACK=$(sed -n 's/^pub const STACK_RESERVE: usize = \([0-9][0-9]*\);$/\1/p' kcore/src/image.rs)
 [ -n "$STACK" ] || { echo "STACK_RESERVE not found in kcore/src/image.rs" >&2; exit 2; }
-STEXT0=$((0x48280000)); STEND=$((0x48300000)); SDATA0=$((0x485C0000)); SDEND=$((0x48600000))
-SSTRIDE=$((0x20000)); SLEN=$((0x10000)); SDSTRIDE=$((0x10000)); SDLEN=$((0x8000)); SIMAGES=4
+SIMAGES=$(python3 -I tools/sysbundle.py places)
 slink() { # crate index: the system image of crate at system place index, output sys-<crate>.elf
   [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
-  local ld=$PWD/$OUT/sys-$1.ld text=$((STEXT0 + $2 * SSTRIDE)) data=$((SDATA0 + $2 * SDSTRIDE))
-  sed -e "s/@TEXT@/$(printf 0x%x $text)/" -e "s/@DATA@/$(printf 0x%x $data)/" -e "s/@LEN@/$(printf 0x%x $SLEN)/" -e "s/@DLEN@/$(printf 0x%x $SDLEN)/" -e "s/@STACK@/$STACK/" \
-      -e "s/@TWIN0@/$(printf 0x%x $STEXT0)/" -e "s/@TWIN1@/$(printf 0x%x $STEND)/" \
-      -e "s/@DWIN0@/$(printf 0x%x $SDATA0)/" -e "s/@DWIN1@/$(printf 0x%x $SDEND)/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld"
+  local ld=$PWD/$OUT/sys-$1.ld text data tlen dlen
+  read -r text data tlen dlen < <(python3 -I tools/sysbundle.py place "$2")
+  sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
+      -e "s/@TWIN0@/$text/" -e "s/@TWIN1@/$(printf 0x%x $((text + tlen)))/" \
+      -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld"
   LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
   "$OBJCOPY" --strip-debug "target/app-sys-$1-$PLAT/$TARGET/release/$1" "$OUT/sys-$1.elf"
-  echo "system image $1: $(stat -c %s "$OUT/sys-$1.elf") bytes"
+  echo "system image $1 (place $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$1.elf") bytes"
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
@@ -206,8 +207,8 @@ else
     c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
     sys-bench)
-      slink echo-svc 0
-      slink rogue-svc 1
+      slink echo-svc 4 # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
+      slink rogue-svc 5
       SYSTABLE=$PWD/$OUT/sysimg-bench.bin
       python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT" "$SYSTABLE"
       kernel sys-bench esp32p4 kernel-sys-bench

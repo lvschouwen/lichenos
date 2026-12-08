@@ -16,12 +16,21 @@ pub const HEADER_LEN: usize = image_header_len(ABI_VERSION, PLACE_LEN_ABI);
 /// The header of an image older than `PLACE_LEN_ABI`: five words, no place len.
 pub const HEADER_LEN_V1: usize = 20;
 
-/// The two fixed regions an app is linked for: text (R+X) and data (R+W), `len` bytes each.
+/// The two fixed regions an app is linked for: text (R+X, `len` bytes) and data (R+W, `data_len` bytes). An app place has
+/// both the same (`Slot::new`); a system place (#789) has its own size class for each, and `len` stays the text length
+/// the image header's place-len word names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub text: usize,
     pub data: usize,
     pub len: usize,
+    pub data_len: usize,
+}
+impl Slot {
+    /// A slot whose text and data regions are `len` bytes each (every app place).
+    pub const fn new(text: usize, data: usize, len: usize) -> Slot {
+        Slot { text, data, len, data_len: len }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,7 +107,7 @@ pub fn validate_with(
     if entry < s.text.saturating_add(header) || entry >= text_end || entry % 2 != 0 {
         return Err(LoadError::Entry);
     }
-    let heap_max = s.data.saturating_add(s.len.saturating_sub(STACK_RESERVE));
+    let heap_max = s.data.saturating_add(s.data_len.saturating_sub(STACK_RESERVE));
     if heap < s.data || heap > heap_max {
         return Err(LoadError::Heap);
     }
@@ -117,12 +126,14 @@ pub fn validate_with(
 pub struct Place {
     pub text: usize,
     pub data: usize,
-    pub len: usize,
+    /// The text block's length and the data block's (equal for an app place, a size class each for a system place).
+    pub text_len: usize,
+    pub data_len: usize,
 }
 impl Place {
     /// The `alloc_at` requests: (kind, offset, length).
     pub fn blocks(&self) -> [(Kind, usize, usize); 2] {
-        [(Kind::Exec, self.text, self.len), (Kind::Data, self.data, self.len)]
+        [(Kind::Exec, self.text, self.text_len), (Kind::Data, self.data, self.data_len)]
     }
 }
 
@@ -156,7 +167,8 @@ pub fn psram_place(
     kernel: &[(usize, usize)],
 ) -> Result<Place, PlaceError> {
     let len = s.len;
-    if !len.is_power_of_two() || len < PAGE {
+    // an app place has one length for both blocks; a system place (`elf::system_blocks`) never comes through here
+    if !len.is_power_of_two() || len < PAGE || s.data_len != len {
         return Err(PlaceError::Size);
     }
     if !s.text.is_multiple_of(len) || !s.data.is_multiple_of(len) {
@@ -174,7 +186,7 @@ pub fn psram_place(
     if !inside(text, EXEC_LINK) || !inside(data, DATA_LINK) {
         return Err(PlaceError::Window);
     }
-    Ok(Place { text, data, len })
+    Ok(Place { text, data, text_len: len, data_len: len })
 }
 
 /// The physical offset of the U range `addr .. addr + len`, if U may hold it with `perm` (`u_region_ok`: the cached
@@ -201,7 +213,7 @@ mod tests {
     use proptest::prelude::*;
     use std::vec::Vec;
 
-    const S: Slot = Slot { text: 0x8040_0000, data: 0x8080_0000, len: 0x1_0000 };
+    const S: Slot = Slot::new(0x8040_0000, 0x8080_0000, 0x1_0000);
 
     fn image<const W: usize>(words: [u32; W], total: usize) -> Vec<u8> {
         let mut v: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -297,7 +309,7 @@ mod tests {
     /// A slot smaller than STACK_RESERVE used to underflow `len - STACK_RESERVE`.
     #[test]
     fn tiny_slot_does_not_underflow() {
-        let tiny = Slot { text: 0x1000, data: 0x2000, len: 64 };
+        let tiny = Slot::new(0x1000, 0x2000, 64);
         let w = [IMAGE_MAGIC, ABI_VERSION, 0x1000 + 24, 0x2000, 0x1000 + 32, 64];
         assert_eq!(validate(&image(w, 32), &tiny), Ok((0x1000 + 24, 0x2000)));
         let w = [IMAGE_MAGIC, ABI_VERSION, 0x1000 + 24, 0x2001, 0x1000 + 32, 64];
@@ -316,8 +328,8 @@ mod tests {
         const T0: usize = EXEC_LINK.0;
         const D0: usize = DATA_LINK.0;
         /// Text 64 KB into the exec link window, data at the start of the data link window.
-        const A: Slot = Slot { text: CACHED_BASE + T0 + 0x1_0000, data: CACHED_BASE + D0, len: LEN };
-        const B: Slot = Slot { text: CACHED_BASE + T0 + 0x2_0000, data: CACHED_BASE + D0 + LEN, len: LEN };
+        const A: Slot = Slot::new(CACHED_BASE + T0 + 0x1_0000, CACHED_BASE + D0, LEN);
+        const B: Slot = Slot::new(CACHED_BASE + T0 + 0x2_0000, CACHED_BASE + D0 + LEN, LEN);
 
         fn place(s: &Slot) -> Result<Place, PlaceError> {
             psram_place(s, EXEC_ARENA, DATA_ARENA, &[])
@@ -332,14 +344,14 @@ mod tests {
 
         #[test]
         fn a_psram_link_inside_both_arenas_is_placed_at_its_link_address() {
-            assert_eq!(place(&A), Ok(Place { text: T0 + 0x1_0000, data: D0, len: LEN }));
+            assert_eq!(place(&A), Ok(Place { text: T0 + 0x1_0000, data: D0, text_len: LEN, data_len: LEN }));
             let p = place(&A).unwrap();
             assert_eq!(p.blocks(), [(Kind::Exec, T0 + 0x1_0000, LEN), (Kind::Data, D0, LEN)]);
         }
 
         #[test]
         fn each_bad_psram_link_is_refused() {
-            let at = |text: usize, data: usize, len: usize| place(&Slot { text, data, len });
+            let at = |text: usize, data: usize, len: usize| place(&Slot::new(text, data, len));
             let (t, d) = (A.text, A.data);
             assert_eq!(at(t, d, 3 * PAGE), Err(PlaceError::Size));
             assert_eq!(at(t, d, PAGE / 2), Err(PlaceError::Size));
@@ -368,7 +380,7 @@ mod tests {
             let last = DATA_LINK.0 + DATA_LINK.1 - LEN;
             assert_eq!(
                 at(t, CACHED_BASE + last, LEN),
-                Ok(Place { text: T0 + 0x1_0000, data: last, len: LEN }),
+                Ok(Place { text: T0 + 0x1_0000, data: last, text_len: LEN, data_len: LEN }),
                 "the last place"
             );
             assert_eq!(at(0x1_0000, d, LEN), Err(PlaceError::Text), "not PSRAM at all (an L2MEM-style address)");
@@ -379,7 +391,7 @@ mod tests {
         fn text_and_data_keep_a_guard_and_kernel_ranges_are_avoided() {
             // Arenas that share a range (a caller bug) still never give text and data overlapping or touching blocks.
             let all = (EXEC_ARENA.0, HOLE_START - EXEC_ARENA.0);
-            let s = |text: usize, data: usize| Slot { text: CACHED_BASE + text, data: CACHED_BASE + data, len: LEN };
+            let s = |text: usize, data: usize| Slot::new(CACHED_BASE + text, CACHED_BASE + data, LEN);
             assert_eq!(psram_place(&s(T0, T0), all, all, &[]), Err(PlaceError::Overlap));
             assert_eq!(psram_place(&s(T0, T0 + LEN), all, all, &[]), Err(PlaceError::Overlap), "touching: no guard");
             let apart = psram_place(&s(T0, T0 + 2 * LEN), all, all, &[]);
@@ -397,13 +409,13 @@ mod tests {
             // #748: kernel PSRAM is the chip's bottom, so "touching" is a block starting at its top.
             let (kb, ke) = (KERNEL_PSRAM.0, KERNEL_PSRAM.0 + KERNEL_PSRAM.1);
             let wide = (0, HOLE_START);
-            let s = |text: usize| Slot { text: CACHED_BASE + text, data: A.data, len: LEN };
+            let s = |text: usize| Slot::new(CACHED_BASE + text, A.data, LEN);
             // Inside it, `u_region_ok` already refuses the U range (#684), so the text is not even a U address.
             assert_eq!(psram_place(&s(kb), wide, DATA_ARENA, &[]), Err(PlaceError::Text));
             assert_eq!(psram_place(&s(ke), wide, DATA_ARENA, &[]), Err(PlaceError::Kernel), "touching");
             assert_eq!(psram_place(&s(ke - LEN), wide, DATA_ARENA, &[]), Err(PlaceError::Text), "its top");
             // Data too: a data arena that covers the kernel's range still never places data in it or touching it.
-            let d = |data: usize| Slot { text: A.text, data: CACHED_BASE + data, len: LEN };
+            let d = |data: usize| Slot::new(A.text, CACHED_BASE + data, LEN);
             assert_eq!(psram_place(&d(kb), EXEC_ARENA, wide, &[]), Err(PlaceError::Data), "data in it");
             assert_eq!(psram_place(&d(ke), EXEC_ARENA, wide, &[]), Err(PlaceError::Kernel), "data touching it");
             let top = psram_place(&d(ke - LEN), EXEC_ARENA, wide, &[]);
@@ -423,14 +435,18 @@ mod tests {
                 a.set_quota(o, 8 << 20).unwrap();
                 // Two first-fit blocks per owner, of both kinds and growing sizes, before any image starts.
                 a.alloc(o, Kind::Data, PAGE << (o % 6), &mut Zero).unwrap();
-                a.alloc(o, Kind::Exec, PAGE << (o % 2), &mut Zero).unwrap(); // the exec arena has 252 KiB outside the windows
+                // the first-fit exec tail outside the link windows is 120 KiB since #789 (S7 took the rest, `palloc` test
+                // `the_first_fit_exec_tail_after_the_system_places`): six pages of it, the other owners Data only
+                if o < 6 {
+                    a.alloc(o, Kind::Exec, PAGE, &mut Zero).unwrap();
+                }
             }
             for i in 0..16 {
-                let s = Slot {
-                    text: CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE,
-                    data: CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
-                    len: LINK_REGION,
-                };
+                let s = Slot::new(
+                    CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE,
+                    CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
+                    LINK_REGION,
+                );
                 let p = psram_place(&s, EXEC_ARENA, DATA_ARENA, &[]).unwrap();
                 for (kind, off, l) in p.blocks() {
                     let r = a.alloc_at(i, kind, off, l, &mut Zero);
@@ -447,8 +463,7 @@ mod tests {
             const OLD_TEXT0: usize = 0x4800_0000;
             const OLD_DATA0: usize = 0x485C_0000;
             for i in 0..crate::life::PLACES {
-                let old =
-                    Slot { text: OLD_TEXT0 + i * LINK_STRIDE, data: OLD_DATA0 + i * LINK_STRIDE, len: LINK_REGION };
+                let old = Slot::new(OLD_TEXT0 + i * LINK_STRIDE, OLD_DATA0 + i * LINK_STRIDE, LINK_REGION);
                 assert_eq!(place(&old), Err(PlaceError::Text), "old place {i}");
                 let new = crate::life::link_slot(i).unwrap();
                 assert!(place(&new).is_ok(), "new place {i}");
@@ -457,7 +472,7 @@ mod tests {
                 assert_eq!(validate(&image(w, 64), &new), Err(LoadError::Entry), "old header at new place {i}");
             }
             let new0 = crate::life::link_slot(0).unwrap();
-            let mixed = Slot { text: new0.text, data: OLD_DATA0, len: LINK_REGION };
+            let mixed = Slot::new(new0.text, OLD_DATA0, LINK_REGION);
             assert_eq!(place(&mixed), Err(PlaceError::Window), "old data place 0 is below DATA_LINK");
         }
 
@@ -480,10 +495,10 @@ mod tests {
                 k in proptest::option::of((0usize..PSRAM_BYTES, 1usize..0x4_0000)),
             ) {
                 let len = 1usize << len_log2;
-                let s = Slot { text: CACHED_BASE + (text & !(len - 1)), data: CACHED_BASE + (data & !(len - 1)), len };
+                let s = Slot::new(CACHED_BASE + (text & !(len - 1)), CACHED_BASE + (data & !(len - 1)), len);
                 let kernel: std::vec::Vec<(usize, usize)> = k.into_iter().collect();
                 if let Ok(p) = psram_place(&s, EXEC_ARENA, DATA_ARENA, &kernel) {
-                    prop_assert!(p.len == len && len >= PAGE && p.text % len == 0 && p.data % len == 0);
+                    prop_assert!(p.text_len == len && p.data_len == len && len >= PAGE && p.text % len == 0 && p.data % len == 0);
                     prop_assert!(p.text >= EXEC_ARENA.0 && p.text + len <= EXEC_ARENA.0 + EXEC_ARENA.1);
                     prop_assert!(p.data >= DATA_ARENA.0 && p.data + len <= DATA_ARENA.0 + DATA_ARENA.1);
                     prop_assert!(p.text >= EXEC_LINK.0 && p.text + len <= EXEC_LINK.0 + EXEC_LINK.1);
@@ -512,7 +527,7 @@ mod tests {
             text in 0usize..0x8000_0000, data in 0usize..0x8000_0000, len in 0usize..0x2_0000,
             hdr in proptest::option::of((any::<u32>(), any::<u32>(), any::<u32>())),
         ) {
-            let s = Slot { text, data, len };
+            let s = Slot::new(text, data, len);
             let mut blob = blob;
             if let (Some((e, h, end)), true) = (hdr, blob.len() >= HEADER_LEN) {
                 blob[0..4].copy_from_slice(&IMAGE_MAGIC.to_le_bytes());

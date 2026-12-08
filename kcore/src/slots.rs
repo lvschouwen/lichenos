@@ -15,7 +15,7 @@ pub const fn slot(i: usize) -> Option<Slot> {
     if i >= SLOTS {
         return None;
     }
-    Some(Slot { text: SLOT_TEXT + i * SLOT_LEN, data: SLOT_DATA + i * SLOT_LEN, len: SLOT_LEN })
+    Some(Slot::new(SLOT_TEXT + i * SLOT_LEN, SLOT_DATA + i * SLOT_LEN, SLOT_LEN))
 }
 
 #[cfg(test)]

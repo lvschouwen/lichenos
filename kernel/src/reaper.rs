@@ -101,15 +101,16 @@ pub fn prepare_with(
         return Err(StartError::HeapBudget);
     }
     // the quota is the group's blocks plus the heap block, exactly: a second heap block is over it
-    psram::set_quota(i, life::quota(slot.len) + block.unwrap_or(0))?;
+    // text and data blocks, each its own size class for a system place (#789)
+    psram::set_quota(i, slot.len + slot.data_len + block.unwrap_or(0))?;
     let viewed = (|| {
         // the heap block first: a start it refuses (`Dirty`, its range waits for the scrub) takes nothing else
         let heaped = match block {
             Some(len) => Some(heap_block(i, len, &grant)?),
             None => None,
         };
-        let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.len)?;
-        let (hd, _) = psram::alloc_at(i, Kind::Data, place.data, place.len)?;
+        let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.text_len)?;
+        let (hd, _) = psram::alloc_at(i, Kind::Data, place.data, place.data_len)?;
         if !psram::load_image(i, hx, img) {
             return Err(StartError::Code);
         }
@@ -117,7 +118,7 @@ pub fn prepare_with(
             return Err(StartError::Alloc(Error::BadHandle));
         };
         let Some((hh, h)) = heaped else {
-            let h = Heap::in_place(start, slot.data, slot.len, STACK_RESERVE);
+            let h = Heap::in_place(start, slot.data, slot.data_len, STACK_RESERVE);
             return Ok((psram::view(&[gx.region(), gd.region()], &[gx, gd], &mut None)?, h));
         };
         let gh = psram::grant(i, hh, 1).ok_or(StartError::Alloc(Error::BadHandle))?;

@@ -248,9 +248,10 @@ fn kernel_blocks_never_starve_app_slots_nor_the_reverse() {
         a.alloc_kernel(Kind::Data, PAGE, Purpose::KernelData, Life::Boot, &mut mem).unwrap();
     }
     assert_eq!(a.alloc_kernel(Kind::Data, PAGE, Purpose::KernelData, Life::Boot, &mut mem), Err(Error::BlockLimit));
+    // Data: the first-fit exec tail holds 15 page blocks since #789 (S7), fewer than 4 owners x OWNER_BLOCKS
     for o in 0..4 {
         for _ in 0..OWNER_BLOCKS {
-            a.alloc(o, Kind::Exec, PAGE, &mut mem).unwrap();
+            a.alloc(o, Kind::Data, PAGE, &mut mem).unwrap();
         }
     }
 }

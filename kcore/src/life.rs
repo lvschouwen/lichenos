@@ -92,11 +92,11 @@ pub fn link_group(i: usize, k: u32) -> Result<Slot, LifeError> {
     if k > 0 && i < GROUP_FIRST {
         return Err(LifeError::GroupPlace);
     }
-    Ok(Slot {
-        text: CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE,
-        data: CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
-        len: LINK_REGION << k,
-    })
+    Ok(Slot::new(
+        CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE,
+        CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
+        LINK_REGION << k,
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -466,8 +466,8 @@ mod tests {
     #[test]
     fn the_link_places_are_the_ones_build_sh_links() {
         // v3/build.sh: PTEXT0=0x48300000 PDATA0=0x48600000 PSTRIDE=0x20000 PLEN=0x10000 PLACES=16 (#748).
-        assert_eq!(link_slot(0), Some(Slot { text: 0x4830_0000, data: 0x4860_0000, len: 0x1_0000 }));
-        assert_eq!(link_slot(15), Some(Slot { text: 0x484E_0000, data: 0x487E_0000, len: 0x1_0000 }));
+        assert_eq!(link_slot(0), Some(Slot::new(0x4830_0000, 0x4860_0000, 0x1_0000)));
+        assert_eq!(link_slot(15), Some(Slot::new(0x484E_0000, 0x487E_0000, 0x1_0000)));
         assert_eq!(link_slot(16), None);
     }
 
@@ -477,13 +477,13 @@ mod tests {
         for i in 0..PLACES {
             let s = link_slot(i).unwrap();
             let p = psram_place(&s, EXEC_ARENA, DATA_ARENA, &[]).expect("a link place psram_place refuses");
-            assert_eq!((p.text, p.data, p.len), (s.text - CACHED_BASE, s.data - CACHED_BASE, s.len));
+            assert_eq!((p.text, p.data, p.text_len), (s.text - CACHED_BASE, s.data - CACHED_BASE, s.len));
             places.push(p);
         }
         for (i, a) in places.iter().enumerate() {
             for b in &places[i + 1..] {
                 for (x, y) in [(a.text, b.text), (a.data, b.data)] {
-                    assert!(x + a.len + GUARD <= y || y + b.len + GUARD <= x, "places closer than GUARD");
+                    assert!(x + a.text_len + GUARD <= y || y + b.text_len + GUARD <= x, "places closer than GUARD");
                 }
             }
         }
@@ -494,9 +494,9 @@ mod tests {
     #[test]
     fn groups_are_aligned_at_most_8_places_and_only_from_place_8() {
         let g8 = link_group(8, 3).unwrap();
-        assert_eq!(g8, Slot { text: 0x4840_0000, data: 0x4870_0000, len: 0x8_0000 }, "the DOOM group (#741)");
+        assert_eq!(g8, Slot::new(0x4840_0000, 0x4870_0000, 0x8_0000), "the DOOM group (#741)");
         let p = psram_place(&g8, EXEC_ARENA, DATA_ARENA, &[]).expect("a group-8 block at place 8");
-        assert_eq!((p.text, p.data, p.len), (0x40_0000, 0x70_0000, 0x8_0000));
+        assert_eq!((p.text, p.data, p.text_len), (0x40_0000, 0x70_0000, 0x8_0000));
         // A group-8 image is accepted there, and its header picks that group; a single-place header is not.
         let img = |len: u32| {
             let w = [IMAGE_MAGIC, ABI_VERSION, g8.text as u32 + 24, g8.data as u32, g8.text as u32 + 64, len];

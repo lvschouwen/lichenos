@@ -65,7 +65,9 @@ pub const OWNER_BLOCKS: usize = 4;
 /// bottom 2.5 MB, holding the K0 guard page, the display framebuffers, the kernel spare and kcold (#743). No arena may
 /// overlap it (`configure`), no U region touch it (`u_region_ok`), and no link place is in or within `GUARD` of it
 /// (`image::psram_place` refuses that whatever arenas it is given). The exec arena abuts its top: a first-fit block
-/// may start at 0x28_0000, right above kcold, with no guard page between (U never reaches kcold either way).
+/// may start at 0x28_0000, right above kcold, with no guard page between (U never reaches kcold either way). The one
+/// link place with the same abutment is system place S0 (`SYS_TABLE`, #789, a const-assert exception); app places keep
+/// the strict rule.
 pub const KERNEL_PSRAM: (usize, usize) = (0, 0x28_0000);
 /// The ESP32-P4 arenas (physical): code between kernel PSRAM and the excluded range, stacks and heaps above it.
 pub const EXEC_ARENA: (usize, usize) = (0x28_0000, 0x2C_0000);
@@ -119,33 +121,98 @@ pub const LINK_STRIDE: usize = 0x2_0000;
 pub const LINK_REGION: usize = 0x1_0000;
 /// Link places in each window (kcore `life::PLACES`, v3/build.sh `PLACES`).
 pub const LINK_PLACES: usize = 16;
-/// The system link window (ADR-001 Q2, #782): where table images (services) are linked, at the two arena bases below the
-/// app windows. Physical `(offset, bytes)`. Reserved like the app windows (`LINKS`): first-fit never places a block in
-/// it or within `GUARD` of it, so a heap or stack can never sit on a service's link address (rev-782a H1).
+/// The system link ranges (ADR-001 Q2, #782, amended by #789), physical `(offset, bytes)`: where table images (services)
+/// are linked. Reserved like the app windows (`LINKS`): first-fit never places a block in one or within `GUARD` of it,
+/// so a heap or stack can never sit on a service's link address (rev-782a H1). `SYS_EXEC` and `SYS_DATA` are the owner's
+/// Q2 window at the two arena bases below the app windows; `SYS_TAIL` is the one place outside it (#789, owner decision
+/// 2026-12-08): net's 128 KiB text in the exec tail, `GUARD` clear of the app windows' last 1 MB group block (which ends
+/// at `EXEC_LINK`'s end, 0x50_0000) and abutting the #620 hole. The rest of the tail stays unassigned, so net can grow.
 pub const SYS_EXEC: (usize, usize) = (0x28_0000, 0x8_0000);
 pub const SYS_DATA: (usize, usize) = (0x5C_0000, 0x4_0000);
-/// System places (4, the owner's window of Q2): text `LINK_REGION` (64 KiB) at `LINK_STRIDE` (so every region is NAPOT-
-/// aligned and has its `GUARD` gap, like an app place), data only `SYS_DATA_REGION` (32 KiB) at `SYS_DATA_STRIDE` so the
-/// 256 KiB data window holds four. A service's data block carries `.data` and `.bss` only: its heap and stack come from
-/// grants (`heap_max`), so 32 KiB is the static data limit, enforced by the ELF reader (`elf::load`).
-pub const SYS_PLACES: usize = 4;
-pub const SYS_DATA_REGION: usize = 0x8000;
-pub const SYS_DATA_STRIDE: usize = 0x1_0000;
-const LINKS: [(usize, usize); 4] = [EXEC_LINK, DATA_LINK, SYS_EXEC, SYS_DATA];
+pub const SYS_TAIL: (usize, usize) = (0x52_0000, 0x2_0000);
+/// One system place: a text region (R+X) and a data region (R+W), each a size class of its own, physical `(offset,
+/// bytes)`. A service's data region carries `.data` and `.bss` only: its heap and stack come from grants (`heap_max`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysPlace {
+    pub text: (usize, usize),
+    pub data: (usize, usize),
+}
+/// The eight system places (#789), by size class: S0 fs (128 KiB text), S1 gfx and S2 (64 KiB), S3 (32 KiB), S4 to S6
+/// (16 KiB), S7 net (128 KiB, in the exec tail). Data is 32 KiB for S0, S1, S2 and S7 and 8 KiB for the rest, at the
+/// addresses #782 already used. Every region is a power of two aligned to its size (one NAPOT entry) and at least `GUARD`
+/// from every other region (`sys_table_ok`, a const assert).
+pub const SYS_TABLE: [SysPlace; 8] = [
+    SysPlace { text: (0x28_0000, 0x2_0000), data: (0x5C_0000, 0x8000) },
+    SysPlace { text: (0x2B_0000, 0x1_0000), data: (0x5D_0000, 0x8000) },
+    SysPlace { text: (0x2D_0000, 0x1_0000), data: (0x5E_0000, 0x8000) },
+    SysPlace { text: (0x2E_8000, 0x8000), data: (0x5C_A000, 0x2000) },
+    SysPlace { text: (0x2A_4000, 0x4000), data: (0x5D_A000, 0x2000) },
+    SysPlace { text: (0x2C_4000, 0x4000), data: (0x5E_A000, 0x2000) },
+    SysPlace { text: (0x2F_4000, 0x4000), data: (0x5F_A000, 0x2000) },
+    SysPlace { text: (0x52_0000, 0x2_0000), data: (0x5F_0000, 0x8000) },
+];
+pub const SYS_PLACES: usize = SYS_TABLE.len();
+/// Every range first-fit keeps clear of: the app windows and the system ranges.
+const LINKS: [(usize, usize); 5] = [EXEC_LINK, DATA_LINK, SYS_EXEC, SYS_DATA, SYS_TAIL];
+
+const fn napot(r: (usize, usize)) -> bool {
+    r.1.is_power_of_two() && r.0.is_multiple_of(r.1)
+}
+const fn inside(r: (usize, usize), w: (usize, usize)) -> bool {
+    r.0 >= w.0 && r.0 + r.1 <= w.0 + w.1
+}
+/// Are `a` and `b` closer than `GUARD` (overlapping included)?
+const fn near(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.0 + b.1 + GUARD && b.0 < a.0 + a.1 + GUARD
+}
+/// The table's rules, as one const fn so the assert below fails to compile on any breach: every region is NAPOT, inside
+/// its range (text in `SYS_EXEC` or `SYS_TAIL`, data in `SYS_DATA`) and the exec arena or data arena, a data region is
+/// bigger than the stack reserve, and no two regions (any pair, text or data) nor a region and an app window are within
+/// `GUARD`. The one exception: S0's text starts exactly at the top of `KERNEL_PSRAM` (it abuts kcold), the same abutment
+/// first-fit exec blocks have (the exec arena's base): U never reaches kcold, which no view maps, so the missing guard
+/// page below S0 cannot be crossed by a U access; every other region is `GUARD` from kernel PSRAM.
+const fn sys_table_ok() -> bool {
+    table_ok(&SYS_TABLE)
+}
+/// `sys_table_ok` for any table (the host tests feed it broken ones).
+pub const fn table_ok(table: &[SysPlace]) -> bool {
+    let n = table.len();
+    let mut i = 0;
+    while i < n {
+        let (t, d) = (table[i].text, table[i].data);
+        if !napot(t) || !napot(d) || d.1 <= crate::image::STACK_RESERVE {
+            return false;
+        }
+        if !(inside(t, SYS_EXEC) || inside(t, SYS_TAIL)) || !inside(t, EXEC_ARENA) || !inside(d, SYS_DATA) {
+            return false;
+        }
+        if near(t, EXEC_LINK) || near(d, DATA_LINK) || near(d, KERNEL_PSRAM) {
+            return false;
+        }
+        if near(t, KERNEL_PSRAM) && !(i == 0 && t.0 == KERNEL_PSRAM.0 + KERNEL_PSRAM.1) {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < n {
+            let (u, e) = (table[j].text, table[j].data);
+            if near(t, u) || near(d, e) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+const _: () = assert!(sys_table_ok(), "the system place table breaks its rules (NAPOT, windows, GUARD)");
 const _: () = assert!(
     SYS_EXEC.0 >= EXEC_ARENA.0
         && SYS_EXEC.0 + SYS_EXEC.1 <= EXEC_LINK.0
+        && inside(SYS_TAIL, EXEC_ARENA)
+        && SYS_TAIL.0 >= EXEC_LINK.0 + EXEC_LINK.1 + GUARD
         && SYS_DATA.0 >= DATA_ARENA.0
-        && SYS_DATA.0 + SYS_DATA.1 <= DATA_LINK.0
-        && (SYS_PLACES - 1) * LINK_STRIDE + LINK_REGION <= SYS_EXEC.1
-        && (SYS_PLACES - 1) * SYS_DATA_STRIDE + SYS_DATA_REGION <= SYS_DATA.1
-        && SYS_EXEC.0.is_multiple_of(LINK_REGION)
-        && SYS_DATA_REGION.is_power_of_two()
-        && SYS_DATA_STRIDE >= SYS_DATA_REGION + GUARD
-        && SYS_DATA_STRIDE.is_multiple_of(SYS_DATA_REGION)
-        && SYS_DATA.0.is_multiple_of(SYS_DATA_STRIDE)
-        && LINK_STRIDE >= LINK_REGION + GUARD,
-    "the system window does not hold its places"
+        && SYS_DATA.0 + SYS_DATA.1 <= DATA_LINK.0,
+    "a system range is outside its arena or touches an app window"
 );
 const _: () = assert!(
     EXEC_LINK.0 >= EXEC_ARENA.0

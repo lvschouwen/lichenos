@@ -133,6 +133,16 @@ Scheduler, process table, reaper and loader; PMP, PMA, APM and palloc; the IPC r
 | Q5 | gfx framebuffer access | **One PMP window for the gfx process, onto the back buffer only.** The kernel flips and re-points the window once scan-out has taken the new front. `u.deny.fb-*` stays true for every other process, and app surfaces reach gfx as shm (#626). **No DMA from app memory**: #622 rule 2 stands, and the kernel never points PPA or 2D-DMA at app or service memory. |
 | Q6 | Services on a load-ram boot | **None.** A load-ram boot has no slot and starts no system images. Bench images that need a service link it in for the bench build only. |
 
+### Q2 amendment: eight size-class places (#789, owner 2026-12-08)
+
+The uniform four-place layout of #782 held the bench stand-ins but not the planned services (measured on #787: the fs engine alone is about 68 KB of text, smoltcp 58 KB). Q2 is amended:
+- **Eight places from a const table** (`palloc::SYS_TABLE`), each a text and a data size class of its own, every region a power of two aligned to its size, at least `GUARD` from every other region and from the app windows (a const-fn assert over all pairs).
+- **Text:** seven places in the Q2 window (S0 128 KiB for fs, S1 and S2 64 KiB, S3 32 KiB, S4 to S6 16 KiB) and **one outside it**: S7, 128 KiB for net, at 0x520000-0x540000 in the exec tail. The app windows' last 1 MB group block ends at 0x500000, so S7 cannot start there; 0x520000 is the only 128 KiB-aligned start with a guard clear of it, and it abuts the #620 hole. The rest of the tail stays unassigned. A bigger net place would need a 256 KiB region at 0x500000, which has no guard below it, so net outgrowing 128 KiB would need another map decision.
+- **Data:** unchanged addresses in 0x5C0000-0x600000, 32 KiB for S0, S1, S2 and S7, 8 KiB for S3 to S6. `.data` and `.bss` only: a service's heap and stack come from grants, so net's socket buffers must be heap, never statics (#770).
+- **S0 and kcold:** S0 starts at 0x280000, exactly at the top of kernel PSRAM. That is the single const-assert exception to "no link place within `GUARD` of kernel PSRAM", and it is the same abutment first-fit exec blocks already have at the exec arena's base: no U view maps kcold, so a U access that ran below S0's start faults in the PMP. App places stay strict (`image::psram_place`). Moving S0 would cost a size class (no other 128 KiB-aligned start leaves two 64 KiB places their guards).
+- **First-fit exec** keeps 120 KiB (0x501000-0x51F000, largest block 32 KiB); no production caller allocates exec by first-fit (every process text is `alloc_at`); the bring-up rows and tests ask for single pages.
+- **Reader and loader:** `Slot` carries `len` (text, also the header's place-len word) and `data_len`; the ELF reader, `validate` (heap start at least `STACK_RESERVE` below the data region's top), the reaper (blocks, quota, in-place heap) and the loader (initial sp) use each place's own sizes.
+
 ### Consequences of these decisions
 - `confirm_good` (§3) is meaningful only for a flash boot, because load-ram has no services to wait for.
 - #634 inc2 widens the ELF reader for the system window (Q2), raises `MAX_PROCS` to 16 (Q3), and adds the bundle reader for the booted slot (Q1).

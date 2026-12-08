@@ -17,12 +17,13 @@ def manifest(name="echo-svc", caps=0, services=0, heap=0, shm=0, handles=8, cpu=
     return b
 
 
-def elf(place=0, man=None, man_flags=0, text_off=0, data_len=0x10):
-    """A minimal ELF32 RISC-V executable: one text and one data PT_LOAD of system place `place`, a manifest section."""
-    text = sb.CACHED_BASE + sb.SYS_EXEC + place * sb.LINK_STRIDE + text_off
-    data = sb.CACHED_BASE + sb.SYS_DATA + place * sb.SYS_DATA_STRIDE
+def elf(place=0, man=None, man_flags=0, text_off=0, data_len=0x10, data_file=0, load_off=0):
+    """A minimal ELF32 RISC-V executable: one text and one data PT_LOAD of system place `place`, a manifest section.
+    `data_file` bytes of the data segment are loaded (from `text + 0x40 + load_off`), `data_len` is its memory size."""
+    text = sb.CACHED_BASE + sb.SYS_TABLE[place][0] + text_off
+    data = sb.CACHED_BASE + sb.SYS_TABLE[place][2]
     man = manifest() if man is None else man
-    ph = struct.pack("<8I", 1, 0x1000, text, text, 0x40, 0x40, 5, 4) + struct.pack("<8I", 1, 0x1040, data, text + 0x40, 0, data_len, 6, 4)
+    ph = struct.pack("<8I", 1, 0x1000, text, text, 0x40, 0x40, 5, 4) + struct.pack("<8I", 1, 0x1040, data, text + 0x40 + load_off, data_file, data_len, 6, 4)
     names = b"\0.lichen.manifest\0.shstrtab\0"
     body_off = 52 + len(ph)
     shoff = body_off + len(man) + len(names)
@@ -203,7 +204,7 @@ class Images(unittest.TestCase):
 
     def test_an_image_outside_its_place_is_refused(self):
         self.refused(elf(2), place=0)  # linked for place 2, table says 0
-        self.refused(elf(0, text_off=0x10000))  # runs past its place
+        self.refused(elf(0, text_off=sb.SYS_TABLE[0][1]))  # starts at the end of its place
         self.refused(elf(0, data_len=0x8001))  # data past the 32 KiB data region (#782 M3)
 
     def test_no_manifest_or_an_alloc_one_is_refused(self):
@@ -219,17 +220,51 @@ class Images(unittest.TestCase):
         self.assertEqual(b"LSYB" + struct.pack("<HHI", 1, 2, 0x3000), bytes.fromhex("4c535942" "0100" "0200" "00300000"))
 
 
+class Places(unittest.TestCase):
+    """#789: every system place enforces its own text and data size class, at the boundary."""
+
+    def refused(self, blob, place):
+        d = spec_dir([("a", blob, dict(place=place))])
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
+
+    def accepted(self, blob, place):
+        d = spec_dir([("a", blob, dict(place=place))])
+        sb.load_images(d / "spec.json", d)
+
+    def test_each_place_takes_its_own_sizes_and_refuses_one_byte_more(self):
+        for i, (t_off, t_len, d_off, d_len) in enumerate(sb.SYS_TABLE):
+            self.accepted(elf(i, data_len=d_len), i)  # .bss to the end of the data region
+            self.refused(elf(i, data_len=d_len + 1), i)
+            self.accepted(elf(i, text_off=t_len - 0x40), i)  # code to the end of the text region
+            self.refused(elf(i, text_off=t_len - 0x40 + 1), i)
+            self.refused(elf(i, text_off=t_len), i)
+            # an image linked for the next place is refused here (another place's addresses)
+            self.refused(elf((i + 1) % sb.SYS_PLACES), i)
+
+    def test_a_load_address_past_the_text_region_is_refused(self):
+        """rev-782b: `filesz and not A and B` once parsed as `A and (not B) and C`, so this passed."""
+        for i, (t_off, t_len, d_off, d_len) in enumerate(sb.SYS_TABLE):
+            self.accepted(elf(i, data_file=0x10), i)
+            self.refused(elf(i, data_file=0x10, load_off=t_len), i)  # the initialisers are loaded past the text region
+            self.refused(elf(i, data_file=0x10, load_off=t_len - 0x40 - 8), i)  # and a run that crosses its end
+
+    def test_the_place_command_prints_the_tables_numbers(self):
+        import contextlib
+        import io
+        for i, (t_off, t_len, d_off, d_len) in enumerate(sb.SYS_TABLE):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(sb.main(["x", "place", str(i)]), 0)
+            self.assertEqual(out.getvalue().split(),
+                             [f"{sb.CACHED_BASE + t_off:#x}", f"{sb.CACHED_BASE + d_off:#x}", f"{t_len:#x}", f"{d_len:#x}"])
+        self.assertEqual(sb.main(["x", "place", str(sb.SYS_PLACES)]), 1)
+
+
 class Windows(unittest.TestCase):
-    """build.sh, sysbundle.py and kcore elf.rs/palloc.rs name one system window (a drift links, then fails on the badge)."""
+    """build.sh, sysbundle.py and kcore palloc.rs name one set of system places (a drift links, then fails on the badge)."""
 
     root = pathlib.Path(__file__).resolve().parent.parent
-
-    def build_sh(self, name):
-        import re
-        src = (self.root / "build.sh").read_text()
-        m = re.findall(r"(?:^|[\s;])" + name + r"=\$\(\((0x[0-9A-Fa-f]+)\)\)|(?:^|[\s;])" + name + r"=([0-9]+)(?=[\s;]|$)", src, re.M)
-        self.assertEqual(len(m), 1, name)
-        return int(m[0][0] or m[0][1], 0)
 
     def rust(self, rel, pat):
         import re
@@ -238,7 +273,7 @@ class Windows(unittest.TestCase):
         return [int(g.replace("_", ""), 0) for g in m.groups()]
 
     def test_the_link_script_keeps_the_loaders_stack_reserve(self):
-        """L6: without the ASSERT an image with .data+.bss near 32 KiB links and is refused only at boot."""
+        """L6: without the ASSERT an image with .data+.bss near the region's end links and is refused only at boot."""
         ld = (self.root / "apps/sys.ld.in").read_text()
         self.assertIn("ASSERT(_heap_start <= ORIGIN(DATA) + LENGTH(DATA) - @STACK@", ld)
         build = (self.root / "build.sh").read_text()
@@ -246,23 +281,26 @@ class Windows(unittest.TestCase):
         self.assertEqual(self.rust("kcore/src/image.rs", r"pub const STACK_RESERVE: usize = ([0-9]+);")[0], 4096)
         self.assertIn("kcore/src/image.rs", build)
 
-    def test_the_windows_agree(self):
-        base = sb.CACHED_BASE
-        sys_exec = self.rust("kcore/src/palloc.rs", r"pub const SYS_EXEC: \(usize, usize\) = \((0x[0-9A-Fa-f_]+), (0x[0-9A-Fa-f_]+)\);")
-        sys_data = self.rust("kcore/src/palloc.rs", r"pub const SYS_DATA: \(usize, usize\) = \((0x[0-9A-Fa-f_]+), (0x[0-9A-Fa-f_]+)\);")
-        places = self.rust("kcore/src/palloc.rs", r"pub const SYS_PLACES: usize = ([0-9]+);")[0]
-        region = self.rust("kcore/src/palloc.rs", r"pub const LINK_REGION: usize = (0x[0-9A-Fa-f_]+);")[0]
-        stride = self.rust("kcore/src/palloc.rs", r"pub const LINK_STRIDE: usize = (0x[0-9A-Fa-f_]+);")[0]
-        dregion = self.rust("kcore/src/palloc.rs", r"pub const SYS_DATA_REGION: usize = (0x[0-9A-Fa-f_]+);")[0]
-        dstride = self.rust("kcore/src/palloc.rs", r"pub const SYS_DATA_STRIDE: usize = (0x[0-9A-Fa-f_]+);")[0]
-        self.assertEqual((sb.SYS_DATA_REGION, sb.SYS_DATA_STRIDE), (dregion, dstride))
-        self.assertEqual((self.build_sh("SDLEN"), self.build_sh("SDSTRIDE")), (dregion, dstride))
-        self.assertEqual((sb.SYS_EXEC, sb.SYS_DATA, sb.SYS_PLACES, sb.LINK_REGION, sb.LINK_STRIDE), (sys_exec[0], sys_data[0], places, region, stride))
-        self.assertEqual(self.build_sh("STEXT0"), base + sys_exec[0])
-        self.assertEqual(self.build_sh("STEND"), base + sys_exec[0] + sys_exec[1])
-        self.assertEqual(self.build_sh("SDATA0"), base + sys_data[0])
-        self.assertEqual(self.build_sh("SDEND"), base + sys_data[0] + sys_data[1])
-        self.assertEqual((self.build_sh("SSTRIDE"), self.build_sh("SLEN"), self.build_sh("SIMAGES")), (stride, region, places))
+    def test_the_python_table_is_the_rust_table(self):
+        import re
+        src = (self.root / "kcore/src/palloc.rs").read_text()
+        hexn = r"(0x[0-9A-Fa-f_]+)"
+        rows = re.findall(r"SysPlace \{ text: \(" + hexn + ", " + hexn + r"\), data: \(" + hexn + ", " + hexn + r"\) \},", src)
+        parsed = [tuple(int(x.replace("_", ""), 0) for x in r) for r in rows]
+        self.assertEqual(parsed, sb.SYS_TABLE)
+        self.assertEqual(self.rust("kcore/src/palloc.rs", r"pub const SYS_TABLE: \[SysPlace; ([0-9]+)\]")[0], sb.SYS_PLACES)
+        # the ranges the rows lie in (SYS_EXEC, SYS_DATA, SYS_TAIL)
+        rng = lambda n: self.rust("kcore/src/palloc.rs", r"pub const " + n + r": \(usize, usize\) = \(" + hexn + ", " + hexn + r"\);")
+        for t_off, t_len, d_off, d_len in sb.SYS_TABLE:
+            self.assertTrue(any(w <= t_off and t_off + t_len <= w + wl for w, wl in (rng("SYS_EXEC"), rng("SYS_TAIL"))))
+            self.assertTrue(rng("SYS_DATA")[0] <= d_off and d_off + d_len <= sum(rng("SYS_DATA")))
+
+    def test_build_sh_takes_every_number_from_the_place_command(self):
+        build = (self.root / "build.sh").read_text()
+        self.assertIn('python3 -I tools/sysbundle.py place "$2"', build)
+        self.assertIn("python3 -I tools/sysbundle.py places", build)
+        for old in ("STEXT0", "SDATA0", "SSTRIDE", "SDSTRIDE"):
+            self.assertNotIn(old + "=", build)  # no second copy of the numbers in the shell
 
 
 if __name__ == "__main__":

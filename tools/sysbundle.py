@@ -4,6 +4,8 @@
     sysbundle.py table  <spec.json> <elf-dir> <table.bin>
     sysbundle.py pack   <spec.json> <elf-dir> <kernel.bin> <slot.bin>
     sysbundle.py empty  <table.bin>
+    sysbundle.py place  <n>                  (prints "text data text_len data_len" of system place n, absolute addresses)
+    sysbundle.py places                      (prints the number of system places)
     sysbundle.py table --prod <spec.json> <elf-dir> <table.bin>   (refused if any entry is a Service)
     sysbundle.py check-prod <table.bin>                           (the gate: a prod table holds no Service entry)
     sysbundle.py check-prod-image <kernel.bin>...                 (the same on the table EMBEDDED in each kernel image:
@@ -40,14 +42,20 @@ ENTRY_LEN = 84
 MAX_ENTRIES = 16
 NAME_LEN = 16
 CACHED_BASE = 0x48000000
-# kcore palloc SYS_EXEC / SYS_DATA / SYS_PLACES, LINK_STRIDE and LINK_REGION: the system window's places.
-SYS_EXEC = 0x280000
-SYS_DATA = 0x5C0000
-SYS_PLACES = 4
-LINK_STRIDE = 0x20000
-LINK_REGION = 0x10000
-SYS_DATA_REGION = 0x8000
-SYS_DATA_STRIDE = 0x10000
+# kcore palloc SYS_TABLE (#789): the eight system places, each a text and a data size class, physical (offset, length)
+# pairs (text_off, text_len, data_off, data_len). tools/test_sysbundle.py pins this list to the Rust table; build.sh asks
+# `sysbundle.py place N` for a place's numbers, so the numbers live here and in palloc.rs only.
+SYS_TABLE = [
+    (0x280000, 0x20000, 0x5C0000, 0x8000),
+    (0x2B0000, 0x10000, 0x5D0000, 0x8000),
+    (0x2D0000, 0x10000, 0x5E0000, 0x8000),
+    (0x2E8000, 0x8000, 0x5CA000, 0x2000),
+    (0x2A4000, 0x4000, 0x5DA000, 0x2000),
+    (0x2C4000, 0x4000, 0x5EA000, 0x2000),
+    (0x2F4000, 0x4000, 0x5FA000, 0x2000),
+    (0x520000, 0x20000, 0x5F0000, 0x8000),
+]
+SYS_PLACES = len(SYS_TABLE)
 MANIFEST_MAGIC = 0x4E414D4C
 MANIFEST_FORMAT = 1
 ET_EXEC = 2
@@ -106,7 +114,8 @@ def decode_manifest(blob: bytes) -> dict:
 
 
 def check_elf_window(elf: bytes, window: str, place: int) -> None:
-    """The image's segments lie in its place of the window, as the kernel's reader will require."""
+    """The image's segments lie in its place of the window, as the kernel's reader will require: loaded bytes inside the
+    text region (their load address too), every segment inside the text region (code, rodata) or the data region."""
     if window != "system":
         return  # core apps (app window) arrive with #711; the kernel's reader checks them
     if not 0 <= place < SYS_PLACES:
@@ -114,8 +123,8 @@ def check_elf_window(elf: bytes, window: str, place: int) -> None:
     etype, machine = struct.unpack_from("<HH", elf, 0x10)
     if etype != ET_EXEC or machine != EM_RISCV:
         raise PackError("not an executable RISC-V ELF")
-    text = CACHED_BASE + SYS_EXEC + place * LINK_STRIDE
-    data = CACHED_BASE + SYS_DATA + place * SYS_DATA_STRIDE
+    t_off, t_len, d_off, d_len = SYS_TABLE[place]
+    text, data = CACHED_BASE + t_off, CACHED_BASE + d_off
     phoff, = struct.unpack_from("<I", elf, 0x1C)
     phentsize, phnum = struct.unpack_from("<HH", elf, 0x2A)
     loads = 0
@@ -124,12 +133,15 @@ def check_elf_window(elf: bytes, window: str, place: int) -> None:
         if ptype != PT_LOAD:
             continue
         loads += 1
-        in_text = text <= vaddr and vaddr + memsz <= text + LINK_REGION
-        in_data = data <= vaddr and vaddr + memsz <= data + SYS_DATA_REGION
         if filesz > memsz:
             raise PackError(f"segment {vaddr:#x} has file size {filesz:#x} past its memory size {memsz:#x}")
-        if not (in_text or in_data) or (filesz and not text <= paddr and paddr + filesz <= text + LINK_REGION):
-            raise PackError(f"segment {vaddr:#x} is outside system place {place}")
+        in_text = text <= vaddr and vaddr + memsz <= text + t_len
+        in_data = data <= vaddr and vaddr + memsz <= data + d_len
+        # parenthesised: the load address of the bytes lies wholly inside the text region (rev-782b precedence fix)
+        loaded_ok = filesz == 0 or (text <= paddr and paddr + filesz <= text + t_len)
+        if not (in_text or in_data) or not loaded_ok:
+            raise PackError(f"segment {vaddr:#x} is outside system place {place} "
+                            f"(text {t_len:#x} bytes, data {d_len:#x} bytes)")
     if loads == 0:
         raise PackError("no loadable segment")
 
@@ -236,6 +248,13 @@ def embedded_table(image: bytes) -> bytes:
 
 def main(argv: list) -> int:
     try:
+        if argv[1:2] == ["places"] and len(argv) == 2:
+            print(SYS_PLACES)
+            return 0
+        if argv[1:2] == ["place"] and len(argv) == 3:
+            t_off, t_len, d_off, d_len = SYS_TABLE[int(argv[2])]
+            print(f"{CACHED_BASE + t_off:#x} {CACHED_BASE + d_off:#x} {t_len:#x} {d_len:#x}")
+            return 0
         if argv[1:2] == ["check-prod-image"] and len(argv) >= 3:
             for f in argv[2:]:
                 try:

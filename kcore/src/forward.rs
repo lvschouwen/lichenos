@@ -34,7 +34,7 @@ pub enum Dir {
 /// copy-out checks this first, with the exact length it then copies. `heap` is the process's heap block (#750,
 /// `heap::Heap::block`), R+W like its data place; None for an in-place heap.
 pub fn user_range(s: &crate::image::Slot, heap: Option<(usize, usize)>, ptr: usize, len: usize, dir: Dir) -> bool {
-    let data = in_region(ptr, len, s.data, s.len) || heap.is_some_and(|(b, n)| in_region(ptr, len, b, n));
+    let data = in_region(ptr, len, s.data, s.data_len) || heap.is_some_and(|(b, n)| in_region(ptr, len, b, n));
     match dir {
         Dir::In => data || in_region(ptr, len, s.text, s.len),
         Dir::Out => data,
@@ -457,7 +457,7 @@ mod tests {
     }
 
     fn slot() -> crate::image::Slot {
-        crate::image::Slot { text: 0x1000, data: 0x3000, len: 0x1000 }
+        crate::image::Slot::new(0x1000, 0x3000, 0x1000)
     }
 
     /// #624 decision 3: no copy-out syscall may write an app's text.

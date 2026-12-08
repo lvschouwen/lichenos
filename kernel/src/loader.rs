@@ -37,12 +37,12 @@ pub fn load(
     unsafe {
         core::ptr::copy_nonoverlapping(blob.as_ptr(), slot.text as *mut u8, blob.len());
         core::ptr::write_bytes((slot.text + blob.len()) as *mut u8, 0, tail);
-        core::ptr::write_bytes(slot.data as *mut u8, 0, slot.len);
+        core::ptr::write_bytes(slot.data as *mut u8, 0, slot.data_len);
     }
     crate::platform::sync_icache(slot.text, slot.len);
     let mut ctx = Context::ZERO;
     ctx.pc = entry;
-    ctx.regs[2] = slot.data + slot.len; // sp
+    ctx.regs[2] = slot.data + slot.data_len; // sp
     ctx.regs[10..14].copy_from_slice(&args);
     // The view is planned and checked here, once: a switch to this process only loads it (#617).
     let view = Some(crate::pmp::app_view(slot.text, slot.data, slot.len));
@@ -55,7 +55,7 @@ pub fn load(
         name,
         slot,
         view,
-        heap: Heap::in_place(heap, slot.data, slot.len, STACK_RESERVE),
+        heap: Heap::in_place(heap, slot.data, slot.data_len, STACK_RESERVE),
         budget,
         image_len: blob.len(),
         abi,
@@ -110,7 +110,7 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
     crate::sched::drop_view(k, i);
     let mut ctx = Context::ZERO;
     ctx.pc = p.entry;
-    ctx.regs[2] = p.slot.data + p.slot.len; // sp
+    ctx.regs[2] = p.slot.data + p.slot.data_len; // sp: the top of the data block (a system place's is its own size class, #789)
     ctx.regs[10..14].copy_from_slice(&args);
     k.procs[i] = Pcb {
         state: State::Ready,
