@@ -1,0 +1,139 @@
+# ADR-001: System services as U-mode processes (option D)
+
+Status: accepted. Direction decided by the owner on 2026-12-08 (#630); the open questions were answered the same day (§9).
+
+## 1. Context
+
+The #740 window is 236,496 B. impl-630k measured the release build with LTO: prod with the SD driver only is 168,480 B, and with the fs service it is 259,456 B. The fs part is about 91 KB (hadris_fat 27, hadris_fat_raw 15, lichen_fs 12, fssvc 6). gfx and net would hit the same wall.
+
+## 2. Decision
+
+- The kernel stays a small microkernel in internal SRAM.
+- fs, gfx and net run as protected U-mode **system processes** on core 1, with their memory in PSRAM. They load from trusted system images in flash.
+- fs reaches the card only through a narrow kernel block-device interface.
+- System origin is not privilege. Every right a system process holds comes from a kernel table, is held explicitly, and is bounded. It never follows from `Origin::System` alone.
+- This reuses IPC, handles, shm (#626), the #634 ELF reader and process manager, and palloc.
+
+"Trusted" means integrity-checked against a SHA-256 compiled into the kernel, not authenticated. eFuses and Secure Boot stay out of scope.
+
+## 3. Where system images live
+
+**Decided (Q1): a bundle inside each kernel slot, after the kernel image.**
+- `kernel_a` and `kernel_b` are 2 MB each. The kernel is at most 236,496 B. The bundle starts at slot offset 0x40000, which is 64 KiB aligned.
+- The bundle holds the fs, gfx and net images and the four core apps (#711). Each is an SDK-style ELF that the #634 reader parses. One change: today the reader accepts SD places only (`elf::sd_place_of`), so it must also accept the system link window (Q2), for table images only.
+- The kernel image carries `SYSTEM_IMAGES`, one entry per image: name, offset, length, SHA-256, role (`Service(id)` or `CoreApp`), link place, caps, limits and restart policy.
+- An image's `.lichen.manifest` must equal its table entry, or the image is refused. Rights come from the table, never from the manifest.
+- The stage's SHA covers only the ESP image, so the kernel verifies each bundle image itself.
+
+**What this means for A/B (#640):**
+- The kernel and its services update as one unit, with no version skew. The updater writes both into the inactive slot.
+- A bad bundle leaves the services down, so GOOD is never written and the trial rolls back to the other slot and its own bundle.
+- GOOD (`bootstate::confirm_good`) requires every `Service` role to be registered and alive for 10 s. An fs process that reports "no card" counts as alive.
+- SD apps still update without a kernel change (#640). `LAYOUT_ID` stays 1.
+
+## 4. Boot order
+
+1. The stage verifies the slot's ESP image and hands over BootInfo, which says which slot booted (`bootinfo.slot`).
+2. On core 0, as today: PMA, clock, PSRAM, the APM seal, the display scan-out, core 1 up, and the degraded gate (#682). A degraded boot starts nothing that follows.
+3. **Services.** For each `Service` entry in table order (gfx, fs, net), the kernel:
+   - reads the image from the booted slot over SPI1 (`flash.rs`: at most 20 MHz, 1-1-1, 64 B per transaction);
+   - verifies its SHA-256;
+   - places, loads and views it through the reaper (`reaper::prepare`);
+   - binds the service id to the process (§5.1);
+   - starts it on core 1.
+
+   A failed image is logged and skipped. The boot goes on.
+4. **Core apps** start the same way.
+5. **SD apps** start only through the process manager, after fs answers.
+
+No service waits for fs or the card. gfx needs its framebuffer and shm, net the C6 link and the system service, and fs starts with the card absent (CARD: ENODEV).
+
+Boot-time cost (estimate): 1 to 2 MB/s effective over SPI1, so about 0.1 s for fs and 0.2 to 0.4 s for all images. SHA-256 in software is about 10 ms per 100 KB.
+
+## 5. The kernel's interfaces to system processes
+
+### 5.1 Service binding
+
+Today `SVC_CONNECT(id)` reaches only in-kernel services (`kernel/src/ipc.rs` `Svc`, #757's `Pair`). **Delta:** a router binding `id -> (place, generation)`, set only by the kernel when it starts the role's process. The kernel creates the endpoint and puts its receive handle at a fixed slot. A client's `SVC_CONNECT` becomes a connection to it, with the existing queueing and `PEER_CLOSED` notices. No syscall claims a service id.
+
+**Caller identity:** `IpcDesc` attests `out_pid` and `out_caps`, not origin. **Delta:** a `recv` flag for `Origin::System` from the caller's grant, replacing fs's `origin(pid)` place guess. The per-app scope `/lichen/apps/<id>` is #634 inc2's.
+
+### 5.2 Block device (fs only)
+
+**Object:** a handle of a new kind, `Blk`, which the kernel puts only in the table of the process in role `Service(FS)`. It is bound to the role, never to a manifest bit. It is not `RAW_DEVICE` and not `SVC_CONNECT`-able, it has no DUP or TRANSFER right, and `SPAWN` never passes it on. fs uses it through the existing `HANDLE_USE`, so no new syscall.
+
+| Op | Arguments | Result |
+|---|---|---|
+| INFO | none | state (absent, probing, ready, failed), card generation, sector count, writable, block size 512 |
+| READ | gen, lba (u64), count, U buffer | bytes read |
+| WRITE | gen, lba, count, U buffer | bytes written |
+| FLUSH | gen | ok |
+| RESET | gen | the card is probed again from CMD0 (replaces `Medium::failed`, rev-630 L5) |
+
+**Bounds** (u64 or checked arithmetic, like `elf.rs`):
+- `count` is 1..=`BLK_MAX`, which is 1 while the driver is single-block (CMD17/24);
+- `lba + count <= sector_count`;
+- `len == count * 512`;
+- the buffer lies inside the caller's own regions (`forward::in_region`, overflow-safe);
+- a stale `gen` returns ESTALE;
+- WRITE on a read-only card returns EROFS.
+
+**DMA ownership:**
+- SDMMC DMA targets only the kernel's internal-RAM `BOUNCE` (512 B) and `TABLE` (64 B), checked by the DMA map, never PSRAM (#121, psram §6).
+- Core 1 copies between the fs buffer and `BOUNCE`, with the place-bounce hand-off (client hart until the request, core 0 until the answer). Core 0 never sees a U address.
+- Multi-block I/O later grows `BOUNCE` to `BLK_MAX * 512` B of SRAM.
+
+**Arbitration:** the SDMMC host is claimed once per boot. Slot 1 is the C6 SDIO link (#722). The kernel serializes slot 0 and slot 1 transactions, and fs never sees slot 1.
+
+### 5.3 net and gfx
+
+**net** gets a `Netif` handle shaped like `Blk` (TX, RX, link state, MAC). Frames up to 1514 B ride an shm ring because `MSG_MAX` is 256. The C6 transport stays in the kernel under the same DMA rule.
+
+**gfx:** see Q5.
+
+## 6. System process versus ordinary app
+
+| | System process | Ordinary app (core app or SD app) |
+|---|---|---|
+| Start | Kernel only, from `SYSTEM_IMAGES`, at boot | Process manager (`proc SPAWN`) |
+| Kill | No process may kill it (proc KILL returns EPERM) | Its parent or the process manager |
+| Rights | Exactly its table entry. The device handles (`Blk`, `Netif`) are role-bound. | `effective_caps` and `effective_limits`, cut to `SD_CEILING` for SD |
+| Recovery | The kernel re-verifies the image and restarts it with backoff (1, 4, 16 s), at most 3 times per boot, then marks it failed (clients get EPIPE). A new generation invalidates old connections and handles. | Ended and reaped. No restart. |
+| Resources | Fixed limits from the table (heap, shm, handles, CPU share). Not charged to any app. | Manifest, cut to its origin's ceiling |
+| PMP | The app view (text R+X, data R+W, shm windows 4-7). No MMIO, kernel PSRAM or FB (except Q5). APM stays sealed. | The same |
+| Place | Its own link addresses (Q2) | Places 0-3 (core apps), SD places |
+
+## 7. What stays in the kernel
+
+Scheduler, process table, reaper and loader; PMP, PMA, APM and palloc; the IPC router, handles, shm and notifications; irq, timers and the watchdog; every driver that programs a DMA engine (SDMMC, DSI and panel scan-out, PPA and 2D-DMA, the C6 link and `c6mgr`); the SPI1 flash driver and bootstate; input, console and diag; a minimal text screen for a degraded boot or a panic; and, for now, the system service (Q4). fssvc with lichen-fs and hadris, the compositor and the network stack leave.
+
+## 8. Security invariants, each with its test
+
+1. A bundle image whose SHA-256 differs from `SYSTEM_IMAGES` never runs. *Badge row: a flipped byte in the fs image means fs is not started, and gfx and the core apps still start.*
+2. Role and rights come only from the kernel table. An SD ELF that copies a service's name or manifest gets `Origin::Sd` and the SD ceiling. *Host test in `grant.rs` and `procman`.*
+3. Only the process in role `Service(FS)` holds a `Blk` handle. DUP, move and SPAWN of it are refused. *Host test, plus a hostile row where the attacker tries `HANDLE_USE` on a guessed `Blk` slot.*
+4. Block bounds: lba or count overflow, an out-of-range lba, count 0 or above `BLK_MAX`, a buffer outside the caller, and a stale generation are each refused, and nothing reaches the card. *proptest or fuzz in `kcore` blksvc.*
+5. No DMA descriptor points outside kernel internal-RAM buffers. *`dma.policy` row, extended with SDMMC and Netif cases.*
+6. No process can bind a service id. `SVC_CONNECT(FS)` reaches only the kernel-bound endpoint. *Host test in the router: an app endpoint never answers a service connect.*
+7. A system process's view has no MMIO, no kernel PSRAM and no FB, except gfx's buffer under Q5. *Existing `u.deny.*` and `psram.deny.*` rows, run with a service as the probing process.*
+8. Each service holds exactly its table's caps. fs has no `POWER`, `UPDATE`, `RADIO_TX` or `SETTINGS_READ_SECRET`. *Host test over `SYSTEM_IMAGES`.*
+9. The boot needs neither a card nor fs. *Badge row: boot with no card and with a corrupt fs image, then confirm `kernel ready`, gfx up and the core apps up.*
+10. A crashing service ends only itself: it restarts at most 3 times, then its clients get EPIPE and the kernel stays up. *Check-b row with a rogue service image.*
+11. fs gives whole-card access only to connections attested `Origin::System`. SD connections get nothing until the #634 scope exists. A failure of one handle never tears down the mount. *These are the rev-630 security MEDIUMs, fixed in wip `adfc343b`: carry them over. fssvc host tests.*
+12. The kernel never waits on a U service. Every kernel-to-service path is asynchronous or has a timeout. *Code review, plus a check-b row with a hung service.*
+
+## 9. Owner decisions (2026-12-08)
+
+| # | Question | Decision |
+|---|---|---|
+| Q1 | Where system images live | **A bundle inside each kernel slot** (§3). It updates atomically with the kernel and A/B rolls it back, so a broken fs never strands SD updates (#640). |
+| Q2 | Service link addresses | **A system link window** in the arena gaps outside the app link windows: exec 0x280000-0x300000 (512 KiB), data 0x5C0000-0x600000 (256 KiB). Services are built with the kernel, so this is not app ABI, and app places 8-15 stay free for DOOM-class groups. |
+| Q3 | Process slots | **Raise `MAX_PROCS` to 16** (= `LINK_PLACES`), after measuring the SRAM per slot (bounce, `Pcb`, handle and IPC tables). |
+| Q4 | The system service (#757) | **Stays in the kernel for now.** It owns the sysdata flash writes and power. Measure its SRAM, and move it out when the window needs the room. |
+| Q5 | gfx framebuffer access | **One PMP window for the gfx process, onto the back buffer only.** The kernel flips and re-points the window once scan-out has taken the new front. `u.deny.fb-*` stays true for every other process, and app surfaces reach gfx as shm (#626). **No DMA from app memory**: #622 rule 2 stands, and the kernel never points PPA or 2D-DMA at app or service memory. |
+| Q6 | Services on a load-ram boot | **None.** A load-ram boot has no slot and starts no system images. Bench images that need a service link it in for the bench build only. |
+
+### Consequences of these decisions
+- `confirm_good` (§3) is meaningful only for a flash boot, because load-ram has no services to wait for.
+- #634 inc2 widens the ELF reader for the system window (Q2), raises `MAX_PROCS` to 16 (Q3), and adds the bundle reader for the booted slot (Q1).
+- gfx surface mapping is limited to the shm windows left after the FB window (three at a time). #632 inc2 measures how often it has to remap.
