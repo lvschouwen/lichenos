@@ -87,7 +87,13 @@ pub fn prepare(i: usize, slot: Slot, name: &'static str, img: &[u8]) -> Result<P
 }
 
 /// `prepare` with the grant the process runs under: a heap grant above the default gets a heap block (#750).
-pub fn prepare_with(i: usize, slot: Slot, name: &'static str, img: &[u8], grant: Grant) -> Result<Prepared, StartError> {
+pub fn prepare_with(
+    i: usize,
+    slot: Slot,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+) -> Result<Prepared, StartError> {
     let (entry, start) = validate(img, &slot).map_err(StartError::Image)?;
     let place = psram_place(&slot, psram::EXEC_ARENA, psram::DATA_ARENA, &[]).map_err(StartError::Place)?;
     let block = heap::block_len(grant.limits.heap_max).map_err(|_| StartError::Heap)?;
