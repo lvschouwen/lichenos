@@ -172,6 +172,13 @@ class BinTests(unittest.TestCase):
     def test_clean(self):
         self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x190C)])), [])
 
+    def test_load_ram_end(self):
+        # #777: the ROM download mode faulted at an image end of 0x4FF3A9C0; the gate refuses it, and takes the limit
+        self.assertTrue(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF3A9C0 - 0x4FF01000)])))
+        self.assertTrue(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF3A001 - 0x4FF01000)])))
+        self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF3A000 - 0x4FF01000)])), [])
+        self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF39BB0 - 0x4FF01000)])), [])
+
     def test_flash_mapped_segment(self):
         errs = ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 16), (0x40000000, 16)]))
         self.assertEqual(len(errs), 1)

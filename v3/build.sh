@@ -10,6 +10,7 @@
 #                                      kernel-check-a.bin (+ .elf): the platform rows
 #                                      kernel-check-b.bin (+ .elf): the process stages and the isolation harness, apps
 #                                      linked for the P4 slots (#613)
+#                                      kernel-check-c.bin (+ .elf): check-b's twin with the heavy lifecycle rows (#777)
 #   ./build.sh esp32p4 probe-622 check-a plus the #622 APM probe rows (bench only, never release):
 #                                target/lichen/esp32p4/kernel-probe-622.bin (+ .elf)
 #   ./build.sh esp32p4 crash-test prod that panics 5 s after every confirm (#681 checklist step 3, bench only):
@@ -159,6 +160,7 @@ else
   checks() {
     kernel check-a esp32p4,check-a,perf kernel-check-a
     kernel check-b esp32p4,check-b,perf kernel-check-b
+    kernel check-c esp32p4,check-c,perf kernel-check-c
   }
   case ${2:-both} in
     prod) kernel prod esp32p4 kernel ;;

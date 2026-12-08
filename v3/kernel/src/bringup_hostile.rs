@@ -15,7 +15,7 @@
 //! After the rows the whole suite is printed again as one table (`hostile:` lines, one per row, with the build id),
 //! then `hostile.summary`. Core 1 prints nothing; core 0 judges from the end reports, the control replies and the
 //! snapshots, as the lifecycle rows do.
-use crate::bringup::{self, begin, record, BUILD_ID, PROCESS_ROWS};
+use crate::bringup::{self, begin, record, BUILD_ID, ISO_ROWS};
 use crate::platform::{self, hw};
 use crate::reaper::{self, Event};
 use crate::sched::{self, Supervisor, MAX_PROCS};
@@ -446,7 +446,7 @@ impl Driver<'_> {
 
 /// The check-b hostile rows (module doc). Core 1 must wait in its mailbox loop (the lifecycle stage is over).
 pub fn run(t: &mut Tally, l: &mut Option<Link>) {
-    if !PROCESS_ROWS {
+    if !ISO_ROWS {
         return;
     }
     begin("hostile.boot");
