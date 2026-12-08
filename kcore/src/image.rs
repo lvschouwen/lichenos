@@ -423,7 +423,7 @@ mod tests {
                 a.set_quota(o, 8 << 20).unwrap();
                 // Two first-fit blocks per owner, of both kinds and growing sizes, before any image starts.
                 a.alloc(o, Kind::Data, PAGE << (o % 6), &mut Zero).unwrap();
-                a.alloc(o, Kind::Exec, PAGE << (o % 4), &mut Zero).unwrap();
+                a.alloc(o, Kind::Exec, PAGE << (o % 2), &mut Zero).unwrap(); // the exec arena has 252 KiB outside the windows
             }
             for i in 0..16 {
                 let s = Slot {

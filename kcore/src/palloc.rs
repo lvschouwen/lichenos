@@ -119,7 +119,27 @@ pub const LINK_STRIDE: usize = 0x2_0000;
 pub const LINK_REGION: usize = 0x1_0000;
 /// Link places in each window (kcore `life::PLACES`, v3/build.sh `PLACES`).
 pub const LINK_PLACES: usize = 16;
-const LINKS: [(usize, usize); 2] = [EXEC_LINK, DATA_LINK];
+/// The system link window (ADR-001 Q2, #782): where table images (services) are linked, at the two arena bases below the
+/// app windows. Physical `(offset, bytes)`. Reserved like the app windows (`LINKS`): first-fit never places a block in
+/// it or within `GUARD` of it, so a heap or stack can never sit on a service's link address (rev-782a H1).
+pub const SYS_EXEC: (usize, usize) = (0x28_0000, 0x8_0000);
+pub const SYS_DATA: (usize, usize) = (0x5C_0000, 0x4_0000);
+/// System places: `LINK_REGION` bytes of text and of data each at a `LINK_STRIDE`, so every region is NAPOT-aligned (a
+/// view's PMP entry) and has its `GUARD` gap like an app place (rev-782a M2). The data window (256 KiB) is what limits
+/// the count: 2 places at 64 KiB. More services need a larger data window or smaller regions (owner decision, Q2).
+pub const SYS_PLACES: usize = 2;
+const LINKS: [(usize, usize); 4] = [EXEC_LINK, DATA_LINK, SYS_EXEC, SYS_DATA];
+const _: () = assert!(
+    SYS_EXEC.0 >= EXEC_ARENA.0
+        && SYS_EXEC.0 + SYS_EXEC.1 <= EXEC_LINK.0
+        && SYS_DATA.0 >= DATA_ARENA.0
+        && SYS_DATA.0 + SYS_DATA.1 <= DATA_LINK.0
+        && (SYS_PLACES - 1) * LINK_STRIDE + LINK_REGION <= SYS_EXEC.1
+        && (SYS_PLACES - 1) * LINK_STRIDE + LINK_REGION <= SYS_DATA.1
+        && SYS_EXEC.0.is_multiple_of(LINK_REGION)
+        && SYS_DATA.0.is_multiple_of(LINK_REGION),
+    "the system window does not hold its places"
+);
 const _: () = assert!(
     EXEC_LINK.0 >= EXEC_ARENA.0
         && EXEC_LINK.0 + EXEC_LINK.1 <= EXEC_ARENA.0 + EXEC_ARENA.1

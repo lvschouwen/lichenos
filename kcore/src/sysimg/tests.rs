@@ -147,3 +147,17 @@ fn a_manifest_that_differs_from_its_entry_is_refused() {
     m.heap_max += 1;
     assert_eq!(e.check_manifest(&m), Err(VerifyError::Manifest));
 }
+
+#[test]
+fn a_role_in_the_wrong_window_or_a_place_out_of_range_is_refused() {
+    let place = |e: [u8; ENTRY_LEN]| SysTable::parse(&table(&[e])).map(|_| ());
+    assert_eq!(place(entry("a", 0, IMG, 1, 3, 0, 0)), Err(TableError::Place), "a service in the app window");
+    assert_eq!(place(entry("a", 0, IMG, 0, 0, 1, 0)), Err(TableError::Place), "a core app in the system window");
+    assert_eq!(place(entry("a", 0, IMG, 0, 0, 0, 4)), Err(TableError::Place), "an SD place of the app window");
+    assert_eq!(place(entry("a", 0, IMG, 0, 0, 0, 255)), Err(TableError::Place));
+    assert_eq!(place(entry("a", 0, IMG, 0, 0, 0, 3)), Ok(()));
+    let n = crate::palloc::SYS_PLACES as u8;
+    assert_eq!(place(entry("a", 0, IMG, 1, 3, 1, n)), Err(TableError::Place));
+    assert_eq!(place(entry("a", 0, IMG, 1, 3, 1, 255)), Err(TableError::Place));
+    assert_eq!(place(entry("a", 0, IMG, 1, 3, 1, n - 1)), Ok(()));
+}

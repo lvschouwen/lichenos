@@ -733,9 +733,10 @@ impl<const P: usize> Router<P> {
 
     /// Take `service`'s binding away because the start behind it failed before the process ever ran (rev-634i2 L2):
     /// the same end as `service_ended`, so queued senders get EPIPE, connections die, and a later start can bind anew.
-    /// False: it was not bound.
-    pub fn unbind_service(&mut self, service: u16, svc: &mut impl Services, port: &mut impl Port) -> bool {
-        if self.bound_to(service).is_none() {
+    /// Only the binding to endpoint `ep` (the id carries its generation): a stale failure never unbinds a newer start.
+    /// False: it was not bound to `ep`.
+    pub fn unbind_service(&mut self, service: u16, ep: u32, svc: &mut impl Services, port: &mut impl Port) -> bool {
+        if self.bound.get(service as usize).is_none_or(|b| b.ep == 0 || b.ep != ep) {
             return false;
         }
         self.service_ended(service, svc, port);

@@ -19,7 +19,7 @@
 //!   20 length     u32      image length in bytes, not 0
 //!   24 sha256     [u8; 32] of exactly those `length` bytes
 //!   56 role       u8       0 CoreApp, 1 Service
-//!   57 place      u8       link place, an index into `window`'s places
+//!   57 place      u8       link place: window 0 one of procman::SYSTEM_PLACES (0-3), window 1 below palloc::SYS_PLACES (2)
 //!   58 service    u16      the service id for role 1; 0 for role 0
 //!   60 caps       u32      the capabilities the process gets (no manifest cut: the entry is the grant)
 //!   64 services   u32      the service mask it may connect to
@@ -28,7 +28,7 @@
 //!   76 handles    u16
 //!   78 cpu_permille u16
 //!   80 restart    u8       0 Never, 1 Backoff (restart.rs)
-//!   81 window     u8       0 the app link window (core apps, places 0-3), 1 the system window (services, ADR Q2)
+//!   81 window     u8       0 the app link window (role 0 only), 1 the system window (role 1 only, ADR Q2)
 //!   82 reserved   [u8; 2]  0
 //! ```
 //!
@@ -102,6 +102,9 @@ pub enum TableError {
     Field,
     /// An empty or non-UTF-8 name, or a zero length.
     Name,
+    /// The role does not fit the window (a service in the app window, a core app in the system window), or the place
+    /// is outside its window's places (`procman::SYSTEM_PLACES`, `palloc::SYS_PLACES`).
+    Place,
     /// `offset + length` wraps a u32.
     Range,
     /// Two entries share a name, a place in one window, or a service id.
@@ -225,6 +228,17 @@ impl<'a> SysTable<'a> {
         };
         if e[82] != 0 || e[83] != 0 {
             return Err(TableError::Reserved);
+        }
+        // a service runs in the system window, a core app at one of the system places of the app window (rev-782a M1)
+        let place_ok = match (role, window) {
+            (Role::CoreApp, Window::App) => {
+                crate::procman::SYSTEM_PLACES & 1u32.checked_shl(e[57] as u32).unwrap_or(0) != 0
+            }
+            (Role::Service(_), Window::System) => (e[57] as usize) < crate::palloc::SYS_PLACES,
+            _ => false,
+        };
+        if !place_ok {
+            return Err(TableError::Place);
         }
         let limits = Limits {
             heap_max: u32_at(e, 68),
