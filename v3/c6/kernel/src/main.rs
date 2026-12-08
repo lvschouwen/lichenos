@@ -89,6 +89,7 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     con.puts(" of 524288, cache_line ");
     con.dec(hw::cache_line_size());
     con.put(b'\n');
+    xip_line(&mut con);
     sched_start(&mut con)
 }
 
@@ -105,6 +106,31 @@ static mut BOOT: Boot = Boot { cpu_mhz: 0, reset_reason: None, flash: None, wd_r
 unsafe extern "C" {
     /// link.ld: the end of the image, bss and the kernel stack (everything static in SRAM).
     static _stack_top: u8;
+    /// link.ld: the flash-mapped (XIP) text and rodata.
+    static _flash_text_start: u8;
+    static _flash_text_end: u8;
+    static _flash_rodata_start: u8;
+    static _flash_rodata_end: u8;
+}
+
+/// `c6 xip: text <addr>+<B> rodata <addr>+<B>, ran from flash`. Printing it at all runs this code and reads these
+/// strings through the cache (both are in the flash window), so the line is the bench's proof that XIP works.
+fn xip_line(con: &mut Uart) {
+    let span = |a: *const u8, b: *const u8| (a as u32, (b as usize - a as usize) as u32);
+    let text = span(&raw const _flash_text_start, &raw const _flash_text_end);
+    let rodata = span(&raw const _flash_rodata_start, &raw const _flash_rodata_end);
+    con.puts("c6 xip: text ");
+    con.hex32(text.0);
+    con.put(b'+');
+    con.dec(text.1);
+    con.puts(" rodata ");
+    con.hex32(rodata.0);
+    con.put(b'+');
+    con.dec(rodata.1);
+    // the address of this very function: in the IROM half of the window when XIP is on
+    con.puts(", this line runs at ");
+    con.hex32(xip_line as fn(&mut Uart) as usize as u32);
+    con.put(b'\n');
 }
 /// KERNEL_WINDOW's start (link.ld ORIGIN).
 const SRAM_BASE: usize = 0x4080_0000;

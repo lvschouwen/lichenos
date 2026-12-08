@@ -20,11 +20,26 @@ always DIO): `boot/target/c6stage/stage-c6-dio.bin`.
 
 | range | use |
 |---|---|
-| 0x40800000..0x4086E610 | kernel window: the stage copies verified segments straight in (no staging) |
+| 0x40800000..0x4086E610 | kernel window: the stage copies verified RAM segments straight in (no staging) |
 | 0x4086E610..0x4087C610 | the stage (IDF's bootloader loader + data range): image, bss, 8 KB stack, the BootInfo |
 | 0x4087C610..0x40880000 | the ROM's data and stack; never loaded over (the stage calls ROM flash routines) |
 
-Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will need the MMU and cache set up.
+## XIP (owner decision 2A, 2026-12-08)
+
+The kernel's code and read-only data run from flash through the MMU and the L1 cache, so esp-radio's ~470 KB of code
+and rodata (#735 dry run) never has to fit the SRAM window. `v3/c6/kernel/link.ld`: `.flash.text` in IROM
+(0x42000020.., the window's lower 8 MB), `.flash.rodata` in DROM (0x42800020..). In SRAM stay the entry and the trap
+vectors (start.S), and `k_trap` and `k_access_fault` (`.rwtext`, a latency choice: their non-inlined callees are in
+flash). The C6 never writes its own flash while it runs (the P4 installs it through the ROM loader), so the cache
+stays on from the stage's mapping to the next reset; a path that had to run with the cache off would need SRAM, and
+there is none.
+
+`elf2image` puts each flash segment's data on its address's offset within a 64 KB page, inserting a padding segment
+at load address 0 where it must. The plan and the checks are `boot_core::c6xip` (host-tested), shared by the stage,
+the gate (`verify c6-kernel` for the normal, starve and overflow kernels, each with at least one IROM and one DROM
+segment) and `c6img pack-lichen`: every segment is SRAM-window RAM, flash-window XIP or that padding; an XIP
+segment's flash data lies in the kernel slot on its page offset; two segments share a page only at the same flash
+page; the entry is in SRAM.
 
 ## Boot flow
 
@@ -49,11 +64,19 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
    the status register). Every other status bit is kept; a failed write waits for WIP and sends WRDI. The badge's
    own part (XMC XM25QH64C, JEDEC 20 40 17) is a read-only row: QIO when QE (SR2 bit 1) already reads set, as the
    bench read it, and never a status write (else `qe-clear-read-only`).
-6. The kernel is verified (SHA-256 required) while it is copied. Any failure over QIO is retried over DIO and
-   reported as `qio-verify-failed`.
-7. RWDT 10 s, jump: a0 = `ENTRY_MAGIC`, a1 = the BootInfo (48 B, CRC-32).
-8. Kernel: measures the CPU clock (cycle counter against SYSTIMER) and prints the ID line with interrupts off, then
-   starts the threads (below). Without a working tick it says `c6 sched: FAIL` and stays single-threaded.
+6. The kernel is verified (SHA-256 required) while it is copied; XIP segments are not copied, their bytes get a
+   CRC-32 as they stream past. Any failure over QIO is retried over DIO and reported as `qio-verify-failed`.
+7. XIP (when the kernel has flash segments): SPI0's CS setup and hold as IDF's bootloader sets them, cache off
+   (`Cache_Disable_ICache`), 64 KB pages (the page-size field only; MMU_MEM_FORCE_PU stays set), all 256 MMU entries
+   written and read back (unused ones invalid), the I and D buses opened, every line invalidated, cache on with the
+   autoload state it had. Then every XIP byte is read back through the window and its CRC compared with the verified
+   read's: `xip: N segments, P pages of 64 KB mapped, crc ok over qio|dio`. A mismatch over QIO unmaps, switches to
+   DIO and maps again (`xip-qio-failed`); a mismatch over DIO, or an MMU entry that reads back wrong, unmaps and parks
+   (`xip: FAIL ...`), since nothing could report a fault once the kernel's code is the bad mapping.
+8. RWDT 10 s, jump: a0 = `ENTRY_MAGIC`, a1 = the BootInfo (48 B, CRC-32).
+9. Kernel: measures the CPU clock (cycle counter against SYSTIMER) and prints the ID line with interrupts off, then
+   `c6 xip: text <addr>+<B> rodata <addr>+<B>, this line runs at <addr>` (code and strings read through the cache),
+   then starts the threads (below). Without a working tick it says `c6 sched: FAIL` and stays single-threaded.
 
 ## Threads and watchdogs (increment 2)
 
@@ -111,7 +134,7 @@ A stage that cannot boot prints `END c6 stage: no kernel: <why>`, switches the R
 
 ```
 lichen-c6 fw=<8 hex> link=<maj>.<min> rst=<n> flash=<qio|dio><MHz from the registers> cpu=<MHz measured> jedec=<6 hex> boot_ms=<n>
-diag flash_mode=dio reason=<id-unstable|unknown-part|qe-write-failed|qio-mode-failed|qio-verify-failed|forced|clock-failed|qe-not-cold-boot|qe-clear-read-only> jedec=.. sr=..
+diag flash_mode=dio reason=<id-unstable|unknown-part|qe-write-failed|qio-mode-failed|qio-verify-failed|forced|clock-failed|qe-not-cold-boot|qe-clear-read-only|xip-qio-failed> jedec=.. sr=..
 ```
 
 The diag line appears only on DIO. `boot_ms` is the time from chip reset to the jump (SYSTIMER).

@@ -289,6 +289,7 @@ fn pmpaddr_write(i: usize, v: u32) {
 /// sit in its guard): name the stack whose guard was hit, or report the access. Then stop with interrupts off: the
 /// tick stops feeding the 1 s RWDT and the chip resets, the stage counting it as a watchdog reset (crash-loop record).
 #[no_mangle]
+#[link_section = ".rwtext.k_access_fault"]
 extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
     use boot_core::console::Console;
     let (mepc, mtval): (u32, u32);
@@ -363,6 +364,7 @@ pub unsafe fn start() -> ! {
 
 /// The trap handler (start.S): `frame` is the interrupted context's saved frame; returns the frame to resume.
 #[no_mangle]
+#[link_section = ".rwtext.k_trap"]
 extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
     // SAFETY: trap context, interrupts off.
     let k = unsafe { k() };

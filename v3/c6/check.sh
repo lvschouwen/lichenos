@@ -60,7 +60,25 @@ kt_next=$(printf '%08x' $((0x${kt_call:-0} + 4)))
 [ -n "$kt_call" ] && [ -n "$kr" ] && [ "$kt_next" = "$kr" ] ||
   { echo "the instruction after call k_trap ($kt_next) is not k_resume ($kr)" >&2; exit 1; }
 echo "trap return: call k_trap falls through into k_resume at 0x$kr"
-(cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$OUT" c6-kernel)
+# every packed kernel judged as the stage judges it (boot_core::c6xip::check_kernel): RAM, XIP on its page offsets,
+# elf2image's padding; the bench bundles carry the overflow and starve builds too
+for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin; do
+  v=$(cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$img" c6-kernel)
+  echo "$v"
+  grep -q '^OK ' <<<"$v" || { echo "$img: the stage would refuse it" >&2; exit 1; }
+  # XIP (#735, owner 2A): code and rodata run from the flash window, so at least one IROM and one DROM page
+  grep -q '^xip 0x420' <<<"$v" && grep -q '^xip 0x428' <<<"$v" ||
+    { echo "$img: no IROM or no DROM segment in the flash window (XIP)" >&2; exit 1; }
+done
+# what must run before the cache is mapped or on every trap stays in SRAM: the entry, the vectors and the trap path
+# (a latency choice for k_trap and k_access_fault, see link.ld; their non-inlined callees are in flash)
+nm=$("$SYSROOT_BIN/llvm-nm" "$ELF")
+for sym in _start trap_vectors trap_common k_resume k_trap k_access_fault; do
+  a=$(awk -v s="$sym" '$3==s{print $1}' <<<"$nm")
+  [ -n "$a" ] && [ $((0x$a)) -ge $((0x40800000)) ] && [ $((0x$a)) -lt $((0x4086E610)) ] ||
+    { echo "$sym is not in the SRAM window (0x${a:-none})" >&2; exit 1; }
+done
+echo "sram: _start, trap_vectors, trap_common, k_resume, k_trap, k_access_fault"
 HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 0230 ] || { echo "C6 kernel header bytes 2-3 are $HDR, want 0230" >&2; exit 1; }
 grep -q 'RAM (rwx) : ORIGIN = 0x40800000, LENGTH = 0x6E610' kernel/link.ld &&
