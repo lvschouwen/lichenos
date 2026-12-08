@@ -1,8 +1,14 @@
-# Lichen v3 feasibility PoC (#607, epic #603)
+# Lichen OS
 
-An experiment, not the OS. It answers one question: can native apps run in RISC-V U-mode, behind per-app PMP,
-under a small Rust kernel that survives every misbehaving app? It is kept off the v2 firmware build.
+A native Rust operating system for the WHY2025 badge (ESP32-P4 application processor, ESP32-C6 radio coprocessor).
+The P4 runs the Lichen kernel: RISC-V M-mode, apps in U-mode behind per-app PMP, services as separate processes in
+PSRAM. The C6 runs Lichen's own Rust firmware. WHY2025 is the first supported platform; there is no hardware
+abstraction layer beyond what the badge needs. MeshCore is an app on top.
 
+The earlier C/ESP-IDF/LVGL firmware (v1 BadgeVMS, v2 Lichen) is preserved on the `legacy/v1` and `legacy/v2`
+branches and tags and is no longer developed. Licence: Apache-2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`).
+
+## Layout
 - `kcore/`: no_std pure logic (handles, image validation, bench CHECK protocol, log ring, L2 size decode), host-tested with proptest.
 - `platform/esp32p4/`: hand-written v1.0 registers (UART0, GPIO, C6 release, cache); empty stubs for #612.
 - `abi/`: the app ABI v1, numbers and registers only (callable from C), plus the app runtime (`rt` feature).
@@ -39,7 +45,7 @@ kernel never writes flash.
   - `target/lichen/esp32p4/kernel-check-b.bin` (features `check-b,perf`): the process stages on core 1 (#617, #618,
     #619) and the isolation harness.
 
-The whole gate is `./check.sh` (CHECK of the v3 branch); it builds, lints and size-checks both profiles and fails if
+The whole gate is `./check.sh`; it builds, lints and size-checks both profiles and fails if
 the prod image holds check-only code.
 
 ## Third-party notices (#687)
