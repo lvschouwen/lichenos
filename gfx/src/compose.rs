@@ -4,8 +4,12 @@
 //! - A surface is an owner's RGB565 picture of `w x h` logical pixels, placed at `(x, y)` on the 720x720 logical
 //!   screen. It is hidden until its first `present`. Surfaces are opaque; where none covers the screen the
 //!   background shows.
-//! - The stacking order is bottom to top; a new surface goes on top, `raise` moves one there. The focus owner is the
-//!   owner of the topmost shown surface (input routing, #633, asks `focus`; nothing here routes input).
+//! - The stacking order is bottom to top; a new surface goes on top, `raise` moves an owner's own surface there.
+//! - Focus (#633, rev-632 L7) is its own state, not "whoever is on top": creating, presenting or raising a surface
+//!   never takes it from the focused one. It moves only when nothing valid holds it (the first shown surface takes
+//!   it, and the topmost shown one inherits it when the holder goes), on `focus_to` by a caller with `Caps::SHELL`
+//!   (a capability of the caller's origin, never a pid), or on `user_focus` (the kernel acting on the user's key).
+//!   Input routing asks `focus`; nothing here routes input.
 //! - Damage: an owner marks what changed (`damage`, surface coordinates) and `present`s; presented damage, and every
 //!   change of what covers the screen (show, move, raise, release), becomes screen damage. There are two buffers
 //!   (double buffering): screen damage is booked to both, and `compose` repaints, into the buffer it is given, all
@@ -211,6 +215,24 @@ pub enum Error {
     NoSurface,
     /// A size of 0 or past the screen.
     BadSize,
+    /// The call needs `Caps::SHELL`.
+    NotPermitted,
+    /// The surface is hidden or wholly off the screen, so it cannot take focus.
+    NotFocusable,
+}
+
+/// What a caller may do beyond its own surfaces. Derived by the kernel from the caller's origin (Home and system
+/// images), carried per call; an app never holds `SHELL`, whatever its pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Caps(u8);
+
+impl Caps {
+    pub const NONE: Caps = Caps(0);
+    /// May move focus to any surface (`focus_to`).
+    pub const SHELL: Caps = Caps(1);
+    pub const fn has(self, c: Caps) -> bool {
+        self.0 & c.0 == c.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +260,8 @@ pub struct Compositor {
     presents: u32,
     /// How surface pictures are stored (`Layout`).
     layout: Layout,
+    /// The surface that holds input focus; `settle_focus` keeps it valid.
+    focused: Option<u32>,
 }
 
 /// The pixel order of a surface's picture.
@@ -263,7 +287,16 @@ impl Compositor {
         let mut whole = Damage::EMPTY;
         (whole.rects[0], whole.n) = (Rect::SCREEN, 1);
         let (slots, damage) = ([None; SURFACES], [whole; 2]);
-        Compositor { slots, order: [0; SURFACES], n: 0, next_id: 1, damage, presents: 0, layout: Layout::Upright }
+        Compositor {
+            slots,
+            order: [0; SURFACES],
+            n: 0,
+            next_id: 1,
+            damage,
+            presents: 0,
+            layout: Layout::Upright,
+            focused: None,
+        }
     }
 
     /// The same compositor with surface pictures stored in `layout`.
@@ -306,6 +339,7 @@ impl Compositor {
     pub fn release(&mut self, id: u32, owner: u32) -> Result<(), Error> {
         let slot = self.find(id, owner).ok_or(Error::NoSurface)?;
         self.remove(slot);
+        self.settle_focus();
         Ok(())
     }
 
@@ -322,6 +356,20 @@ impl Compositor {
         }
     }
 
+    fn focusable(s: &Surface) -> bool {
+        s.shown && !s.at.intersect(&Rect::SCREEN).is_empty()
+    }
+
+    /// Keep `focused` valid without ever taking it from a valid holder: when the holder is gone, hidden or off the
+    /// screen (or nothing held it), the topmost shown surface takes it.
+    fn settle_focus(&mut self) {
+        let valid = self.focused.is_some_and(|id| self.stack().any(|s| s.id == id && Self::focusable(s)));
+        if !valid {
+            let next = self.stack().rev().find(|s| Self::focusable(s)).map(|s| s.id);
+            self.focused = next;
+        }
+    }
+
     /// Remove every surface of `owner` (its process ended); how many there were.
     pub fn release_owner(&mut self, owner: u32) -> usize {
         let mut gone = 0;
@@ -331,6 +379,7 @@ impl Compositor {
                 gone += 1;
             }
         }
+        self.settle_focus();
         gone
     }
 
@@ -359,6 +408,7 @@ impl Compositor {
             }
         }
         self.presents = self.presents.wrapping_add(1);
+        self.settle_focus();
         Ok(self.presents)
     }
 
@@ -372,10 +422,12 @@ impl Compositor {
             self.book(old);
             self.book(Rect::new(x, y, old.w, old.h));
         }
+        self.settle_focus();
         Ok(())
     }
 
-    /// Put a surface on top of the others.
+    /// Put the owner's own surface on top of the others. Focus stays where it is: only `focus_to` and `user_focus`
+    /// move it.
     pub fn raise(&mut self, id: u32, owner: u32) -> Result<(), Error> {
         let slot = self.find(id, owner).ok_or(Error::NoSurface)?;
         let p = self.order[..self.n].iter().position(|&o| o as usize == slot).ok_or(Error::NoSurface)?;
@@ -387,9 +439,32 @@ impl Compositor {
         Ok(())
     }
 
-    /// The owner of the topmost shown surface that covers some of the screen: who gets input (#633).
+    /// The owner of the focused surface: who gets input (#633).
     pub fn focus(&self) -> Option<u32> {
-        self.stack().rev().find(|s| s.shown && !s.at.intersect(&Rect::SCREEN).is_empty()).map(|s| s.owner)
+        let id = self.focused?;
+        self.stack().find(|s| s.id == id).map(|s| s.owner)
+    }
+
+    /// Give focus to surface `id` (any owner's) and put it on top: the shell's call. Without `Caps::SHELL` it is
+    /// refused, so a background app cannot take input from the focused one by asking.
+    pub fn focus_to(&mut self, id: u32, caps: Caps) -> Result<(), Error> {
+        if !caps.has(Caps::SHELL) {
+            return Err(Error::NotPermitted);
+        }
+        self.user_focus(id)
+    }
+
+    /// Give focus to surface `id` and put it on top: the kernel acting on the user's own key or touch, which no
+    /// client can call.
+    pub fn user_focus(&mut self, id: u32) -> Result<(), Error> {
+        let slot = self.slots.iter().position(|s| s.is_some_and(|s| s.id == id)).ok_or(Error::NoSurface)?;
+        if !self.slots[slot].as_ref().is_some_and(Self::focusable) {
+            return Err(Error::NotFocusable);
+        }
+        let owner = self.slots[slot].map_or(0, |s| s.owner);
+        self.raise(id, owner)?;
+        self.focused = Some(id);
+        Ok(())
     }
 
     /// The live surfaces, bottom to top.

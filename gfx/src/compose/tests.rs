@@ -129,22 +129,57 @@ fn the_table_is_bounded_and_ids_are_not_reused() {
 }
 
 #[test]
-fn focus_is_the_topmost_shown_surface_owner() {
+fn focus_goes_to_the_first_shown_surface_and_is_inherited_when_it_goes() {
     let mut c = Compositor::new();
     assert_eq!(c.focus(), None);
     let a = c.create(1, 100, 100).unwrap();
     let b = c.create(2, 100, 100).unwrap();
     assert_eq!(c.focus(), None, "nothing presented yet");
     c.present(a, 1).unwrap();
-    assert_eq!(c.focus(), Some(1), "b is on top but hidden");
-    c.present(b, 2).unwrap();
-    assert_eq!(c.focus(), Some(2));
-    c.raise(a, 1).unwrap();
     assert_eq!(c.focus(), Some(1));
+    c.present(b, 2).unwrap();
+    assert_eq!(c.focus(), Some(1), "b is on top but did not take focus");
     c.place(a, 1, -200, 0).unwrap();
     assert_eq!(c.focus(), Some(2), "a surface wholly off the screen takes no input");
     assert_eq!(c.release_owner(2), 1);
     assert_eq!(c.focus(), None);
+    c.place(a, 1, 0, 0).unwrap();
+    assert_eq!(c.focus(), Some(1));
+}
+
+#[test]
+fn a_background_app_cannot_steal_focus() {
+    let mut c = Compositor::new();
+    let home = c.create(1, 100, 100).unwrap();
+    c.present(home, 1).unwrap();
+    let bg = c.create(2, 100, 100).unwrap();
+    c.present(bg, 2).unwrap();
+    // every call an app has: create, present, damage, raise of its own surface
+    c.damage(bg, 2, Rect::new(0, 0, 10, 10)).unwrap();
+    c.raise(bg, 2).unwrap();
+    c.present(bg, 2).unwrap();
+    assert_eq!(c.focus(), Some(1));
+    // asking for focus without the shell capability is refused, as is naming another owner's surface
+    assert_eq!(c.focus_to(bg, Caps::NONE), Err(Error::NotPermitted));
+    assert_eq!(c.focus(), Some(1));
+}
+
+#[test]
+fn the_shell_and_the_user_move_focus() {
+    let mut c = Compositor::new();
+    let a = c.create(1, 100, 100).unwrap();
+    let b = c.create(2, 100, 100).unwrap();
+    let hidden = c.create(3, 100, 100).unwrap();
+    c.present(a, 1).unwrap();
+    c.present(b, 2).unwrap();
+    assert_eq!(c.focus_to(hidden, Caps::SHELL), Err(Error::NotFocusable));
+    assert_eq!(c.focus_to(999, Caps::SHELL), Err(Error::NoSurface));
+    c.focus_to(b, Caps::SHELL).unwrap();
+    assert_eq!(c.focus(), Some(2));
+    c.user_focus(a).unwrap();
+    assert_eq!(c.focus(), Some(1));
+    // the focused surface is now on top
+    assert_eq!(c.pixel_at(1, 1, |_| None), BACKGROUND);
 }
 
 #[test]
