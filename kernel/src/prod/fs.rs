@@ -19,7 +19,7 @@ use crate::kprintln;
 use crate::platform::hw::{dma::KernelBuf, sdcard, sdmmc};
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(feature = "fs-bench"))]
-use lichen_kcore::fssvc::WholeCard;
+use lichen_kcore::fssvc::ByOrigin;
 use lichen_kcore::fssvc::{BlockDevice, BlockError, CardState, FsIpc, Medium, MountToken};
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 
@@ -34,14 +34,26 @@ const RETRY_MS: u64 = 2_000;
 #[cfg(feature = "fs-bench")]
 mod bench;
 
-/// Who may do what on the card: every connected process the whole card (the services mask is the gate); the bench
-/// image's three synthetic connections instead (`bench::Bench`).
+/// Who may do what on the card (`fssvc::ByOrigin`, deny by default): a process loaded from the kernel image gets the
+/// whole card, anything else nothing; the bench image's three synthetic connections instead (`bench::Bench`).
 #[cfg(not(feature = "fs-bench"))]
-type Pol = WholeCard;
+type Pol = ByOrigin<fn(u32) -> Option<lichen_abi::manifest::Origin>>;
 #[cfg(feature = "fs-bench")]
 type Pol = bench::Bench;
 #[cfg(not(feature = "fs-bench"))]
-const POLICY: Pol = WholeCard;
+const POLICY: Pol = ByOrigin(origin);
+
+/// Where the kernel loaded process `pid` from, by its own books. Prod starts processes only through the process
+/// manager, from images inside the kernel image (`reaper::IMAGES`, `Grant::builtin`: `Origin::System`), into core 1's
+/// places `MAX_PROCS..MAX_PROCS + PLACED` (`grant::Pids::of_hart(1)`). Any other pid is unknown: refused. #634's
+/// loader (SD apps) must replace this with the process's grant (`Grant::origin`) before an SD app can connect.
+#[cfg(not(feature = "fs-bench"))]
+fn origin(pid: u32) -> Option<lichen_abi::manifest::Origin> {
+    use crate::sched::MAX_PROCS;
+    let place = lichen_abi::kobj::pid_place(pid) as usize;
+    let boot_app = (MAX_PROCS..MAX_PROCS + crate::reaper::PLACED).contains(&place);
+    (pid != lichen_abi::kobj::PID_NONE && boot_app).then_some(lichen_abi::manifest::Origin::System)
+}
 #[cfg(feature = "fs-bench")]
 const POLICY: Pol = bench::Bench;
 
@@ -79,7 +91,7 @@ struct Driver {
     state: CardState,
     /// The last failure logged, so a card that stays out is logged once, not every retry.
     logged: Option<sdcard::Error>,
-    /// Block transfers that failed since the card came up.
+    /// Block transfers that failed in the device since boot (`Medium::faults`; out-of-range requests not counted).
     errors: u32,
 }
 
@@ -190,7 +202,6 @@ fn step(d: &mut Driver, now: u64) {
         sdcard::Step::Ready(c) => {
             d.phase = Phase::Up(c);
             d.logged = None;
-            d.errors = 0;
             let generation = d.state.generation.wrapping_add(1);
             d.state = CardState { present: true, sectors: c.sectors, write_protected: c.write_protected, generation };
             kprintln!(
@@ -241,9 +252,12 @@ impl Medium<'static> for Sd {
         // other reference to TOKEN, and every file of it were dropped before (the `Medium::attach` contract).
         Some((SdDev, unsafe { TOKEN.get() }))
     }
+    fn faults(&self) -> u32 {
+        drv().errors
+    }
     fn failed(&mut self) {
         let d = drv();
-        kprintln!("fs: volume dropped after {} block errors, probing the card again", d.errors);
+        kprintln!("fs: volume dropped after repeated device faults ({} since boot), probing the card again", d.errors);
         d.state.present = false;
         if matches!(d.phase, Phase::Up(_)) {
             d.phase = Phase::Idle;
@@ -266,12 +280,13 @@ impl SdDev {
             return Err(BlockError::OutOfRange);
         }
         for i in 0..buf_len / sdcard::BLOCK as usize {
-            if let Err(e) = f(d, i) {
-                d.errors = d.errors.saturating_add(1);
-                return Err(match e {
-                    sdcard::Error::Range => BlockError::OutOfRange,
-                    _ => BlockError::Io,
-                });
+            match f(d, i) {
+                Ok(()) => {}
+                Err(sdcard::Error::Range) => return Err(BlockError::OutOfRange),
+                Err(_) => {
+                    d.errors = d.errors.wrapping_add(1);
+                    return Err(BlockError::Io);
+                }
             }
         }
         Ok(())
@@ -321,12 +336,11 @@ static SVC_READY: AtomicBool = AtomicBool::new(false);
 /// The service. Core 0's serve loop only, outside any trap, one borrow at a time (the router's calls and the bench).
 #[cfg_attr(not(feature = "fs-bench"), allow(dead_code))]
 fn svc() -> &'static mut Svc {
-    // SAFETY: see above; written once at the first use, field by field from a value built on the stack (FsIpc holds
-    // no large array: its open-file table lives in lichen-fs's service, about a KB).
+    // SAFETY: see above; built in place once, at the first use (`FsIpc::init_at`: about 6 KB, never on the stack).
     unsafe {
         let s = SVC.get();
         if !SVC_READY.load(Ordering::Relaxed) {
-            s.write(FsIpc::new(Sd, POLICY));
+            FsIpc::init_at(s.as_mut_ptr(), Sd, POLICY);
             SVC_READY.store(true, Ordering::Relaxed);
         }
         s.assume_init_mut()

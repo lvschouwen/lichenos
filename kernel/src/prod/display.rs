@@ -234,6 +234,10 @@ fn ring(fb: &mut ScanoutBuf) -> Option<video::Source> {
 
 /// Bring the display path up as far as this stage goes. Never stops the kernel.
 pub fn up() {
+    // The fs bench image (#630) runs without the display: the service does not fit the load window beside it.
+    if cfg!(feature = "fs-bench") {
+        return;
+    }
     crate::c6::boot_release();
     let Some(src) = framebuffer() else {
         kcheck!("disp.state", Fail, "off (fb), DSI untouched");
@@ -277,6 +281,10 @@ pub fn up() {
 /// scan-out. A dead one is torn down (display off,
 /// then the full unwind with the panel held in reset) and the display stays off; an underrun is reported once.
 pub fn poll() {
+    // The fs bench image (#630) runs without the display: the service does not fit the load window beside it.
+    if cfg!(feature = "fs-bench") {
+        return;
+    }
     // The frame count first: `frames` reads WATCH itself, so it runs before the `&mut` below exists.
     let n = frames();
     // SAFETY: core 0 only (the serve loop, or the gfx-bench hammer after `up`), never from a trap; `up` set it before

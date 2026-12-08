@@ -76,6 +76,8 @@ step "release build: esp32p4 compositor-bench (the #632 compositor bench image)"
 ./build.sh esp32p4 compositor-bench
 step "release build: esp32p4 sys-dev (the #757 settings dev image: setting get, set)"
 ./build.sh esp32p4 sys-dev
+step "release build: esp32p4 fs-bench (the #630 SD card and fs service bench image, no display)"
+./build.sh esp32p4 fs-bench
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -114,7 +116,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf esp32p4,check-c,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,fs-bench; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -261,6 +263,27 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   fi
 done
 echo "gfx-bench: only in kernel-gfx-bench and kernel-gfx-bench-l2-64"
+
+step "fs-bench stays out of every other image (#630)"
+# The bench script's rows: its module's symbols and its done row in the loaded image.
+fb_syms='prod::fs::bench::'
+fb_text='fsbench done'
+fb_nm=$("$NM" -C target/lichen/esp32p4/kernel-fs-bench.elf)
+if ! grep -q "$fb_syms" <<<"$fb_nm" || ! grep -aq "$fb_text" target/lichen/esp32p4/kernel-fs-bench.bin; then
+  echo "guard self-test failed: the fs-bench image shows no fs bench symbol or text" >&2
+  exit 1
+fi
+for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test \
+  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench \
+  kernel-sys-dev; do
+  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
+  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if grep -q "$fb_syms" <<<"$k_nm" || grep -aq "$fb_text" target/lichen/esp32p4/$k.bin; then
+    echo "fs-bench code in $k" >&2
+    exit 1
+  fi
+done
+echo "fs-bench: only in kernel-fs-bench"
 
 step "c6-dev stays out of every other image (#720)"
 # The C6 dev commands: their module's symbols (the ROM pump, the jobs, the SDIO bring-up, the ROM session of #719 that
@@ -411,7 +434,7 @@ for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check-a
 done
 # The load window is every image's limit (#720, #740: 0x4FF01000..0x4FF3ABD0; the ld ASSERTs and check_image enforce it)
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test \
-  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev; do
+  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-fs-bench; do
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x39BD0 = 236496, #740)"
 done
 

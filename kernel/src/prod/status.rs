@@ -104,6 +104,10 @@ pub(super) fn boot_stamp() -> Option<(u64, u64, u64)> {
 
 /// Boot, at `kernel ready`: what was measured on the way. The crash store is read now, before a stable run clears it.
 pub(super) fn init(cpu_mhz: Option<u32>, psram_bytes: Option<usize>, started: usize) {
+    // The fs bench image (#630) runs without the display: the service does not fit the load window beside it.
+    if cfg!(feature = "fs-bench") {
+        return;
+    }
     let s = state();
     s.cpu_mhz = cpu_mhz;
     s.psram_bytes = psram_bytes.map(|b| b as u32);
@@ -138,6 +142,10 @@ fn status(s: &State) -> Status<'static> {
 
 /// From `serve`, every round.
 pub(super) fn poll() {
+    // The fs bench image (#630) runs without the display: the service does not fit the load window beside it.
+    if cfg!(feature = "fs-bench") {
+        return;
+    }
     let s = state();
     if s.phase == Phase::Off {
         return;

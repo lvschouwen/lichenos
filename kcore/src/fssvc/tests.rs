@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use lichen_abi::manifest::Origin;
 use lichen_abi::msg::{encode, HEADER_LEN};
 use lichen_fs::{BlockError, SECTOR};
 use std::boxed::Box;
@@ -15,6 +16,8 @@ struct Disk {
     data: Vec<u8>,
     /// Every write fails with this from now on.
     fail_writes: Option<BlockError>,
+    /// Writes that failed with `Io` (the device's fault count).
+    faults: u32,
 }
 
 #[derive(Clone)]
@@ -32,6 +35,9 @@ impl BlockDevice for Dev {
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
         let mut d = self.0.borrow_mut();
         if let Some(e) = d.fail_writes {
+            if e == BlockError::Io {
+                d.faults += 1;
+            }
             return Err(e);
         }
         let at = lba as usize * SECTOR;
@@ -62,12 +68,15 @@ impl Medium<'static> for Ram {
     fn failed(&mut self) {
         self.failures += 1;
     }
+    fn faults(&self) -> u32 {
+        self.disk.borrow().faults
+    }
 }
 
 const SECTORS: usize = 8192; // 4 MiB: FAT16
 
 fn card(formatted: bool) -> Ram {
-    let disk = Rc::new(RefCell::new(Disk { data: vec![0; SECTORS * SECTOR], fail_writes: None }));
+    let disk = Rc::new(RefCell::new(Disk { data: vec![0; SECTORS * SECTOR], fail_writes: None, faults: 0 }));
     if formatted {
         lichen_fs::format(Dev(disk.clone())).unwrap();
     }
@@ -85,8 +94,12 @@ impl Policy for Table {
 
 type Svc<P> = FsIpc<'static, Ram, P, 4>;
 
-fn svc() -> Svc<WholeCard> {
-    FsIpc::new(card(true), WholeCard)
+/// The kernel's policy with every pid a system process.
+type Sys = ByOrigin<fn(u32) -> Option<Origin>>;
+const SYSTEM: Sys = ByOrigin(|_| Some(Origin::System));
+
+fn svc() -> Svc<Sys> {
+    FsIpc::new(card(true), SYSTEM)
 }
 
 fn conn(pid: u32, n: u8) -> ConnInfo {
@@ -240,7 +253,7 @@ fn a_closed_connection_gives_its_files_and_directories_back() {
 fn no_card_is_enodev_and_reported_and_a_card_that_comes_later_mounts() {
     let mut ram = card(true);
     ram.state = CardState::default();
-    let mut s: Svc<WholeCard> = FsIpc::new(ram, WholeCard);
+    let mut s: Svc<Sys> = FsIpc::new(ram, SYSTEM);
     let a = conn(1, 0);
     assert_eq!(call(&mut s, &a, Request::Stat { path: "/sd" }), Err(err::ENODEV));
     let absent = Card { present: false, mounted: false, read_only: false, capacity: 0 };
@@ -253,7 +266,7 @@ fn no_card_is_enodev_and_reported_and_a_card_that_comes_later_mounts() {
 
 #[test]
 fn an_unformatted_card_is_eio_once_per_card_generation() {
-    let mut s: Svc<WholeCard> = FsIpc::new(card(false), WholeCard);
+    let mut s: Svc<Sys> = FsIpc::new(card(false), SYSTEM);
     let a = conn(1, 0);
     assert_eq!(call(&mut s, &a, Request::Stat { path: "/sd" }), Err(err::EIO));
     assert_eq!(call(&mut s, &a, Request::Stat { path: "/sd" }), Err(err::EIO));
@@ -265,21 +278,59 @@ fn an_unformatted_card_is_eio_once_per_card_generation() {
 }
 
 #[test]
-fn an_io_error_drops_the_mount_and_the_next_request_remounts() {
+fn one_device_fault_fails_its_caller_and_leaves_the_mount() {
+    let mut s = svc();
+    let (a, b) = (conn(1, 0), conn(2, 1));
+    write_file(&mut s, &a, "/sd/f", b"before");
+    let f = opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ | open::WRITE }));
+    let g = opened(call(&mut s, &b, Request::Open { path: "/sd/f", flags: open::READ }));
+    s.medium().disk.borrow_mut().fail_writes = Some(BlockError::Io);
+    assert_eq!(call(&mut s, &a, Request::Write { file: f, data: &[b'z'; 200] }), Err(err::EIO));
+    s.medium().disk.borrow_mut().fail_writes = None;
+    assert!(s.mounted() && s.medium().failures == 0, "one fault is the caller's, not a remount");
+    assert_eq!(call(&mut s, &b, Request::Read { file: g, len: 6 }), Ok(Out::Data(b"before".to_vec())));
+}
+
+#[test]
+fn repeated_device_faults_remount_once_per_card_and_never_loop() {
     let mut s = svc();
     let a = conn(1, 0);
     write_file(&mut s, &a, "/sd/f", b"before");
     let f = opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ | open::WRITE }));
     s.medium().disk.borrow_mut().fail_writes = Some(BlockError::Io);
-    // A write that reaches the device and fails: the engine cannot be trusted with its slots any more.
-    assert_eq!(call(&mut s, &a, Request::Write { file: f, data: &[b'z'; 200] }), Err(err::EIO));
+    for _ in 0..IO_STREAK {
+        assert_eq!(call(&mut s, &a, Request::Write { file: f, data: &[b'z'; 200] }), Err(err::EIO));
+    }
     assert!(s.medium().failures == 1 && !s.mounted(), "the volume was dropped and the driver told");
-    s.medium().disk.borrow_mut().fail_writes = None;
     assert_eq!(call(&mut s, &a, Request::Read { file: f, len: 1 }), Err(err::EBADF), "old ids die with the mount");
-    assert_eq!(call(&mut s, &a, Request::Close { file: f }), Err(err::EBADF));
-    let g = opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ }));
-    assert!(matches!(call(&mut s, &a, Request::Read { file: g, len: 6 }), Ok(Out::Data(_))));
-    assert_eq!(s.medium().attaches, 2, "mounted again");
+    let g = opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ | open::WRITE }));
+    for _ in 0..4 * IO_STREAK {
+        assert_eq!(call(&mut s, &a, Request::Write { file: g, data: &[b'z'; 200] }), Err(err::EIO));
+    }
+    assert_eq!((s.medium().failures, s.medium().attaches), (1, 2), "the same card is not remounted again");
+    s.medium().state.generation = 2; // the driver probed the card again
+    for _ in 0..IO_STREAK {
+        let _ = call(&mut s, &a, Request::Write { file: g, data: &[b'z'; 200] });
+    }
+    assert_eq!(s.medium().failures, 2, "a new card generation may be remounted once");
+    s.medium().disk.borrow_mut().fail_writes = None;
+    let h = opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ }));
+    assert!(matches!(call(&mut s, &a, Request::Read { file: h, len: 6 }), Ok(Out::Data(_))));
+}
+
+#[test]
+fn an_engine_read_only_refusal_never_tears_down_another_clients_handle() {
+    let mut s = svc();
+    let (a, b) = (conn(1, 0), conn(2, 1));
+    write_file(&mut s, &a, "/sd/f", b"kept");
+    let g = opened(call(&mut s, &b, Request::Open { path: "/sd/f", flags: open::READ }));
+    // The device refuses writes as read-only (a write-protect that tripped), the card state still says writable.
+    s.medium().disk.borrow_mut().fail_writes = Some(BlockError::ReadOnly);
+    for _ in 0..2 * IO_STREAK {
+        assert!(call(&mut s, &a, Request::MkDir { path: "/sd/d" }).is_err());
+    }
+    assert!(s.mounted() && s.medium().failures == 0);
+    assert_eq!(call(&mut s, &b, Request::Read { file: g, len: 4 }), Ok(Out::Data(b"kept".to_vec())));
 }
 
 #[test]
@@ -287,7 +338,7 @@ fn a_write_protected_card_refuses_writes_but_stays_mounted() {
     let mut ram = card(true);
     ram.state.write_protected = true;
     ram.disk.borrow_mut().fail_writes = Some(BlockError::ReadOnly);
-    let mut s: Svc<WholeCard> = FsIpc::new(ram, WholeCard);
+    let mut s: Svc<Sys> = FsIpc::new(ram, SYSTEM);
     let a = conn(1, 0);
     assert!(call(&mut s, &a, Request::MkDir { path: "/sd/d" }).is_err());
     assert_eq!(s.medium().failures, 0, "read-only on a protected card is not a failure");
@@ -339,4 +390,39 @@ fn malformed_oneway_or_handle_carrying_calls_are_refused() {
     assert!(matches!(s.call(id::FS, &a, &mut junk, MSG_MAX + 1, Moved::NONE, false), SvcOut::Fail(_)));
     assert!(s.exists(id::FS) && !s.exists(id::INPUT));
     assert_eq!(s.medium().attaches, 0, "nothing reached the card");
+}
+
+#[test]
+fn a_service_built_in_place_works_as_one_built_by_value() {
+    let mut slot: Box<core::mem::MaybeUninit<Svc<Sys>>> = Box::new(core::mem::MaybeUninit::uninit());
+    // SAFETY: the box is valid for writes, aligned, and nothing refers into it.
+    let s = unsafe {
+        Svc::init_at(slot.as_mut_ptr(), card(true), SYSTEM);
+        slot.assume_init_mut()
+    };
+    let a = conn(1, 0);
+    assert!(!s.mounted() && s.clients() == 0);
+    write_file(s, &a, "/sd/x", b"in place");
+    assert_eq!(call(s, &a, Request::Stat { path: "/sd/x" }), Ok(Out::Stat(FileKind::File, 8)));
+    assert!(core::mem::size_of::<Svc<Sys>>() > 4096, "big enough that core 0's stack must not hold it");
+}
+
+#[test]
+fn only_system_processes_get_the_card_and_sd_or_unknown_ones_are_refused() {
+    fn origin(pid: u32) -> Option<Origin> {
+        match pid {
+            1 => Some(Origin::System),
+            2 => Some(Origin::Sd),
+            _ => None,
+        }
+    }
+    let mut s: Svc<Sys> = FsIpc::new(card(true), ByOrigin(origin));
+    let (sys, sd, unknown) = (conn(1, 0), conn(2, 1), conn(3, 2));
+    write_file(&mut s, &sys, "/sd/x", b"1");
+    assert_eq!(call(&mut s, &sd, Request::Stat { path: "/sd/x" }), Err(err::EACCES), "an SD app gets nothing yet");
+    assert_eq!(call(&mut s, &sd, Request::Open { path: "/sd/x", flags: open::READ }), Err(err::EACCES));
+    assert_eq!(call(&mut s, &unknown, Request::Stat { path: "/sd" }), Err(err::EACCES), "deny by default");
+    // the caps word the app's grant carries changes nothing: the origin comes from the kernel's books
+    let sd_caps = ConnInfo { caps: u32::MAX, ..sd };
+    assert_eq!(call(&mut s, &sd_caps, Request::Stat { path: "/sd/x" }), Err(err::EACCES));
 }

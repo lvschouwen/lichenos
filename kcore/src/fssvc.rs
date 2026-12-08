@@ -9,9 +9,15 @@
 //!   device when one is ready. The volume is mounted at the first request that needs it, never in a serve pass of its
 //!   own. No card is ENODEV, never a fault. A card whose mount failed is not tried again until the medium reports a
 //!   new card (`CardState::generation`).
-//! - **Remount (rev-630 L5).** An `Io` error, or `ReadOnly` from a card that is not write protected, means the engine
-//!   cannot go on (its slots may be held for good). The service then drops the volume and every capability, file and
-//!   directory with it, tells the medium (`Medium::failed`, which re-probes), and mounts anew at the next request.
+//! - **Who gets which scope.** `ByOrigin`: a process the kernel loaded from its own image (`Origin::System`, from the
+//!   kernel's books, never from the app) gets the whole card; any other process nothing (an SD app's
+//!   `/lichen/apps/<id>` comes with #634's manifests). Deny by default: a pid the kernel cannot place is refused too.
+//! - **Remount (rev-630 L5).** Only a failing device clears the engine's held slots: when `IO_STREAK` requests in a
+//!   row fail with `Io` *and* the medium counted block-layer faults during each (`Medium::faults`), the service drops
+//!   the volume and every capability, file and directory with it, tells the medium (`Medium::failed`, which
+//!   re-probes), and mounts anew at the next request. A single fault fails only its caller; engine-level refusals
+//!   (`ReadOnly`, `Corrupt`, ...) never tear down. At most one remount per card generation and `REMOUNT_MAX` per boot,
+//!   so a dead card cannot drive a remount loop.
 //! - **Replies** go out at the request's version; a malformed request is answered with the wire error's errno (EPROTO,
 //!   ENOTSUP for another version). A call that carries a handle, or a oneway SEND, is refused (as `inputipc`).
 //!
@@ -20,12 +26,13 @@
 //! ids carry `DIR_BIT`. Both are checked against the connection on every use.
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, CONN_MAX, MSG_MAX};
 use lichen_abi::err;
+use lichen_abi::manifest::Origin;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::fs::{self, open, Card, DirEntry, FileKind, Reply, Request, Stat, Whence, IO_MAX, PATH_MAX};
 use lichen_abi::svc::id;
-use lichen_fs::{Capability, FileHandle, FsError, FsService, OpenMode, SeekFrom};
 /// What a `Medium` implements and hands over, so the kernel needs no lichen-fs dependency of its own.
 pub use lichen_fs::{BlockDevice, BlockError, MountToken, Rights};
+use lichen_fs::{Capability, FileHandle, FsError, FsService, OpenMode, SeekFrom};
 
 /// Where apps see the card.
 pub const MOUNT: &str = "/sd";
@@ -53,8 +60,11 @@ pub trait Medium<'m> {
     /// A device for the card that is up now, and a token for its mount. Called only while nothing is mounted (the
     /// previous mount's service and files are gone, so a token may be reused).
     fn attach(&mut self) -> Option<(Self::Dev, &'m mut MountToken)>;
-    /// The mounted volume failed for good (`Io`, or an engine gone read-only): the driver may re-probe the card.
+    /// The mounted volume failed for good (repeated device faults): the driver may re-probe the card.
     fn failed(&mut self);
+    /// Block transfers that failed in the device (not refusals such as a write-protected card or an out-of-range
+    /// block), counted since boot; only its change matters.
+    fn faults(&self) -> u32;
 }
 
 /// What a connection may do on the card: a prefix of the volume (`/` = all of it) and rights, or None.
@@ -62,15 +72,24 @@ pub trait Policy {
     fn scope(&self, c: &ConnInfo) -> Option<(&'static str, Rights)>;
 }
 
-/// Every connected process gets the whole card, read and write (the services mask is the gate). Per-app prefixes
-/// (`/lichen/apps/<id>`) come with the manifests of #634.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WholeCard;
-impl Policy for WholeCard {
-    fn scope(&self, _: &ConnInfo) -> Option<(&'static str, Rights)> {
-        Some(("/", Rights::READ_WRITE))
+/// The kernel's policy: `origin(pid)` is where the kernel loaded that process from (its own books; None for a pid it
+/// cannot place). System processes get the whole card, read and write; SD processes and unknown pids nothing, until
+/// #634 gives an SD app its own prefix.
+#[derive(Clone, Copy, Debug)]
+pub struct ByOrigin<F>(pub F);
+impl<F: Fn(u32) -> Option<Origin>> Policy for ByOrigin<F> {
+    fn scope(&self, c: &ConnInfo) -> Option<(&'static str, Rights)> {
+        match (self.0)(c.pid)? {
+            Origin::System => Some(("/", Rights::READ_WRITE)),
+            Origin::Sd => None,
+        }
     }
 }
+
+/// Requests in a row that must fail with a device fault before the volume is dropped and mounted again.
+pub const IO_STREAK: u32 = 3;
+/// Remounts per boot at most (and one per card generation).
+pub const REMOUNT_MAX: u32 = 4;
 
 /// One connection's state: its process and its capability on the current mount (None: not granted yet).
 struct Conn {
@@ -112,6 +131,11 @@ pub struct FsIpc<'m, M: Medium<'m>, P: Policy, const FILES: usize> {
     mounts: u32,
     /// The card generation whose mount failed (no retry until the driver reports another).
     refused: Option<(u32, FsError)>,
+    /// Requests in a row that failed with a device fault.
+    io_streak: u32,
+    /// The card generation of the last remount, and remounts so far.
+    remounted: Option<u32>,
+    remounts: u32,
     conns: [Conn; CONN_MAX],
     dirs: [Option<DirSlot>; DIRS],
     dir_gen: u8,
@@ -125,9 +149,41 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> FsIpc<'m, M, P, FILES> {
             vol: None,
             mounts: 0,
             refused: None,
+            io_streak: 0,
+            remounted: None,
+            remounts: 0,
             conns: [CONN0; CONN_MAX],
             dirs: [None; DIRS],
             dir_gen: 0,
+        }
+    }
+
+    /// `new`, built in place at `p` field by field: the service is about 6 KB (16 connections' capabilities, the
+    /// mounted engine), more than core 0's 16 KB stack should carry for a moment, so the kernel never builds it by value.
+    ///
+    /// # Safety
+    /// `p` is valid for writes of `Self` and aligned, and nothing refers into it (as `Router::init_at`).
+    pub unsafe fn init_at(p: *mut Self, medium: M, policy: P) {
+        use core::ptr::addr_of_mut;
+        // SAFETY: the caller's contract; each field is written once, before anything reads it.
+        unsafe {
+            addr_of_mut!((*p).medium).write(medium);
+            addr_of_mut!((*p).policy).write(policy);
+            addr_of_mut!((*p).vol).write(None);
+            addr_of_mut!((*p).mounts).write(0);
+            addr_of_mut!((*p).refused).write(None);
+            addr_of_mut!((*p).io_streak).write(0);
+            addr_of_mut!((*p).remounted).write(None);
+            addr_of_mut!((*p).remounts).write(0);
+            let conns = addr_of_mut!((*p).conns) as *mut Conn;
+            for i in 0..CONN_MAX {
+                conns.add(i).write(CONN0);
+            }
+            let dirs = addr_of_mut!((*p).dirs) as *mut Option<DirSlot>;
+            for i in 0..DIRS {
+                dirs.add(i).write(None);
+            }
+            addr_of_mut!((*p).dir_gen).write(0);
         }
     }
 
@@ -216,24 +272,30 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> FsIpc<'m, M, P, FILES> {
         }
         lichen_abi::manifest::permits(c.caps, id::FS, op_of(&req), None)?;
         let i = self.cap(c)?;
+        let faults = self.medium.faults();
         let r = self.op(i, req, scratch);
-        if let Err(e) = &r {
-            if self.broken(*e) {
-                self.teardown();
-            }
-        }
+        self.note(r.as_ref().err().copied(), faults);
         r.map_err(|e| match e {
             Fail::Fs(e) => errno(e),
             Fail::Errno(n) => n,
         })
     }
 
-    /// An error only a remount clears.
-    fn broken(&self, e: Fail) -> bool {
-        match e {
-            Fail::Fs(FsError::Io) => true,
-            Fail::Fs(FsError::ReadOnly) => !self.medium.card().write_protected,
-            _ => false,
+    /// Book a request's outcome (`faults`: the medium's count before it): `IO_STREAK` device faults in a row drop the
+    /// volume, within the remount limits; anything else ends the streak.
+    fn note(&mut self, e: Option<Fail>, faults: u32) {
+        let device = e == Some(Fail::Fs(FsError::Io)) && self.medium.faults() != faults;
+        if !device {
+            self.io_streak = 0;
+            return;
+        }
+        self.io_streak += 1;
+        let generation = self.medium.card().generation;
+        if self.io_streak >= IO_STREAK && self.remounted != Some(generation) && self.remounts < REMOUNT_MAX {
+            self.io_streak = 0;
+            self.remounted = Some(generation);
+            self.remounts += 1;
+            self.teardown();
         }
     }
 
@@ -460,11 +522,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Services for FsIpc<'m, M,
             }
         }
         if let (Some(cap), Some(v)) = (cap, self.vol.as_mut()) {
-            if let Err(e) = v.revoke(cap) {
-                if self.broken(Fail::Fs(e)) {
-                    self.teardown();
-                }
-            }
+            // A failed close leaves its slot to the engine's next sync (lichen-fs `reclaim`); a failing device shows
+            // in the callers' requests, which `note` books.
+            let _ = v.revoke(cap);
         }
     }
 
