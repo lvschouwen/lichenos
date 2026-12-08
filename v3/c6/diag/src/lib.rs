@@ -111,6 +111,37 @@ pub const fn max_len(threads: usize) -> usize {
     fixed + flash + counters + heap + stacks + 1
 }
 
+/// A line formatted in memory first (rev-735-r2 L1): the kernel writes it to the UART afterwards with interrupts on,
+/// so the ~17 ms a full line takes at 115200 no longer masks the tick. Bytes past `N` are dropped and counted.
+pub struct Line<const N: usize> {
+    buf: [u8; N],
+    n: usize,
+    pub dropped: usize,
+}
+
+impl<const N: usize> Default for Line<N> {
+    fn default() -> Self {
+        Line { buf: [0; N], n: 0, dropped: 0 }
+    }
+}
+
+impl<const N: usize> Line<N> {
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
+impl<const N: usize> Console for Line<N> {
+    fn put(&mut self, b: u8) {
+        if self.n < N {
+            self.buf[self.n] = b;
+            self.n += 1;
+        } else {
+            self.dropped += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -164,6 +195,18 @@ mod tests {
         let h =
             Snapshot { heap: Some(Heap { free: 1, min_free: 2, largest: 3 }), stack_free: &[], ..Default::default() };
         assert!(line(&h).contains(" heap_free=1 heap_min=2 heap_big=3 stack_free=\n"));
+    }
+
+    #[test]
+    fn a_line_buffer_holds_the_widest_line_and_counts_overflow() {
+        let mut l = Line::<{ max_len(8) }>::default();
+        let stacks = [u32::MAX; 8];
+        write_line(&mut l, &Snapshot { uptime_s: u32::MAX, stack_free: &stacks, ..Default::default() });
+        assert_eq!(l.dropped, 0);
+        assert_eq!(l.bytes().last(), Some(&b'\n'));
+        let mut small = Line::<4>::default();
+        small.puts("c6 up");
+        assert_eq!((small.bytes(), small.dropped), (&b"c6 u"[..], 1));
     }
 
     #[test]

@@ -284,17 +284,23 @@ fn heartbeat() -> ! {
             heap: None,
             stack_free: &stack_free[..n],
         };
-        threads::irq_off(|| {
-            let mut con = Uart;
-            lichen_c6_diag::write_line(&mut con, &snap);
-            con.puts("c6 ipc done=");
-            con.dec(IPC_DONE.load(Relaxed));
-            con.puts(" sent=");
-            con.dec(IPC_SENT.load(Relaxed));
-            con.puts(" miss=");
-            con.dec(IPC_MISSED.load(Relaxed));
-            con.put(b'\n');
-        });
+        // formatted first, written with interrupts on (rev-735-r2 L1): a full line is ~17 ms at 115200, and masking
+        // the tick that long lost ~17 ticks every 10 s. The heartbeat is the only thread that prints, so the bytes
+        // cannot interleave with another line.
+        let mut line =
+            lichen_c6_diag::Line::<{ lichen_c6_diag::max_len(lichen_c6_sched::MAX_THREADS) + 64 }>::default();
+        lichen_c6_diag::write_line(&mut line, &snap);
+        line.puts("c6 ipc done=");
+        line.dec(IPC_DONE.load(Relaxed));
+        line.puts(" sent=");
+        line.dec(IPC_SENT.load(Relaxed));
+        line.puts(" miss=");
+        line.dec(IPC_MISSED.load(Relaxed));
+        line.put(b'\n');
+        let mut con = Uart;
+        for &c in line.bytes() {
+            con.put(c);
+        }
     }
 }
 

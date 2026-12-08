@@ -91,8 +91,15 @@ pub struct Sched {
     seq: u32,
     /// Set by tick/wake when a switch is due; `schedule` acts on it.
     pending: bool,
+    /// One bit per wait queue (`MAX_QUEUES`): a `notify` that found no waiter, kept for the next `wait` on that queue
+    /// (rev-735-r2 M1: the caller's condition check and its wait `ecall` are not atomic, so a notify in between, from
+    /// an ISR or a preempting thread, must not be lost).
+    notified: u64,
     pub stats: Stats,
 }
+
+/// Wait queue ids are 0..MAX_QUEUES (the kernel hands them out; esp-radio's wait queues are created at run time).
+pub const MAX_QUEUES: u16 = 64;
 
 impl Default for Sched {
     fn default() -> Self {
@@ -111,6 +118,7 @@ impl Sched {
             ran: 0,
             seq: 0,
             pending: false,
+            notified: 0,
             stats: Stats { ticks: 0, idle_ticks: 0, switches: 0, preemptions: 0 },
         }
     }
@@ -292,13 +300,18 @@ impl Sched {
             .min()
     }
 
-    /// The current thread waits on `queue` until a `notify` or tick `until` (`None`: no deadline). A deadline not in
-    /// the future is a yield: the caller re-checks its condition, as after any wake (esp-radio's Compat types loop).
+    /// The current thread waits on `queue` until a `notify` or tick `until` (`None`: no deadline). A notify that came
+    /// while nobody waited is consumed here and makes this a yield; so is a deadline not in the future. Either way the
+    /// caller re-checks its condition, as after any wake (esp-radio's Compat types loop). A queue id out of range is a
+    /// yield too (a caller bug must not block forever).
     pub fn wait(&mut self, now: u64, queue: u16, until: Option<u64>) {
         if self.current == IDLE {
             return;
         }
-        if until.is_some_and(|t| t <= now) {
+        if queue >= MAX_QUEUES || self.notified & (1 << queue) != 0 || until.is_some_and(|t| t <= now) {
+            if queue < MAX_QUEUES {
+                self.notified &= !(1 << queue);
+            }
             self.yield_now();
             return;
         }
@@ -310,8 +323,8 @@ impl Sched {
     }
 
     /// Wake the highest-priority waiter on `queue` (the longest waiting among equals). `Some(true)` when it outranks
-    /// the current thread (switch at the end of the ISR: esp-radio's higher_prio_task_waken), `None` when nobody waits
-    /// (a no-op: callers check their condition under their own lock before waiting, so no wake is lost).
+    /// the current thread (switch at the end of the ISR: esp-radio's higher_prio_task_waken), `None` when nobody waits:
+    /// then the notify is kept for the queue's next `wait` (a spurious wake at worst, never a lost one).
     pub fn notify(&mut self, queue: u16) -> Option<bool> {
         let mut best: Option<usize> = None;
         for (i, s) in self.slots.iter().enumerate() {
@@ -329,7 +342,12 @@ impl Sched {
                 best = Some(i);
             }
         }
-        let i = best?;
+        let Some(i) = best else {
+            if queue < MAX_QUEUES {
+                self.notified |= 1 << queue;
+            }
+            return None;
+        };
         self.slots[i].state = State::Ready;
         let preempt = self.slots[i].prio > self.cur_prio();
         if preempt {

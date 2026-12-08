@@ -68,7 +68,9 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
   RWDT instead. A stray interrupt line is masked and counted (`stray=`).
 - Wait queues (what esp-radio's semaphores, queues and timers sit on): `wait(queue, timeout_ms)` and `notify(queue)`
   by `ecall`; notify wakes the highest-priority waiter (the longest waiting among equals) and preempts if it outranks
-  the running thread; deadlines never wake early. `set_priority` re-evaluates preemption.
+  the running thread; deadlines never wake early. A notify with nobody waiting is kept (one bit per queue, 64
+  queues) and turns that queue's next wait into a yield, so a notify between a caller's condition check and its wait
+  is never lost (a spurious wake at worst; callers re-check). `set_priority` re-evaluates preemption.
 - Threads today: idle (0), load (1, 30 ms busy / 70 ms asleep), ping and pong (2, a wait-queue round trip every
   100 ms), heartbeat (3): every 10 s the diag line and `c6 ipc done=.. sent=.. miss=..` (pass: done = sent, miss = 0).
 

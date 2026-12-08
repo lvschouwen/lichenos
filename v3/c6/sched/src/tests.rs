@@ -294,3 +294,36 @@ fn us_deadlines_never_wake_early() {
     assert_eq!(deadline_at_us(50, 50_000, 49_000, 1000), 50, "in the past: now");
     assert_eq!(deadline_at_us(50, 50_000, 52_500, 1000), 54);
 }
+
+/// rev-735-r2 M1: "check the condition, then wait" is not atomic; a notify in between (an ISR's give()) must not be
+/// lost. Before the fix this thread slept forever.
+#[test]
+fn a_notify_before_the_wait_is_not_lost() {
+    let mut s = Sched::new();
+    let a = s.spawn(2).unwrap();
+    s.schedule(false);
+    assert_eq!(s.current(), a);
+    // a checked its condition (false); an ISR gives and notifies before a's wait ecall
+    assert_eq!(s.notify(5), None, "nobody waits yet");
+    s.wait(0, 5, None);
+    s.schedule(false);
+    assert_eq!(s.state(a), State::Ready, "the kept notify turns the wait into a yield");
+    assert_eq!(s.current(), a);
+    // consumed: the next wait blocks
+    s.wait(0, 5, None);
+    s.schedule(false);
+    assert!(matches!(s.state(a), State::Waiting { queue: 5, until: None }));
+    assert_eq!(s.current(), IDLE);
+    // the kept notify is per queue
+    assert_eq!(s.notify(6), None);
+    assert_eq!(s.notify(5), Some(true));
+    s.schedule(true);
+    s.wait(0, 5, None);
+    s.schedule(false);
+    assert!(matches!(s.state(a), State::Waiting { .. }), "queue 6's notify does not wake a wait on 5");
+    // an out-of-range queue never blocks
+    assert_eq!(s.wake(a), Ok(true));
+    s.schedule(true);
+    s.wait(0, MAX_QUEUES, None);
+    assert_eq!(s.state(a), State::Ready);
+}
