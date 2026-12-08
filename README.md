@@ -40,7 +40,7 @@ Development is working towards the Core Release (#724); that checklist is the so
 | Where | Result |
 |---|---|
 | QEMU virt (rv32) | the isolation harness, run by `./check.sh` on every commit |
-| WHY2025 badge, ESP32-P4 rev v1.0 | prod boots from flash (A/B kernel slots, `kernel ready`); check-a, check-b and check-c end `ok` on the badge, including the isolation rows (12-08, #755, #776) |
+| WHY2025 badge, ESP32-P4 rev v1.0 | prod boots from flash into kernel slot B (`kernel ready`, 12-08, #776); check-a `END ok` at 33858bdc (load-ram, 12-07, #748); check-b (isolation 30/30) and check-c `END ok` at 7476d6ad (12-08, #755) |
 | WHY2025 badge, ESP32-C6 | the Rust C6 image builds in the gate; its install, link, radio and acceptance items are open on #724 |
 
 Not covered yet: the items still open on #724, among them the hostile-app suite and soak (#623, #663) and the combined

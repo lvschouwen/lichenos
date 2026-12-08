@@ -88,12 +88,17 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   new approval). ISC is allowed in v3 (#761). Option D for services (#630): small SRAM kernel, fs/gfx/net as U-mode system
   processes in PSRAM. Updates from SD + USB, through a transport-independent pipeline (#640).
 - **History (owner 12-07):** v3 lanes never edited the v2/v1 trees; since #776 those trees are gone from the active line and live on `legacy/v2` and `legacy/v1`.
-- Merge order: #633 -> #634 -> #626 -> #753 -> #635, then #750 (+#755), #735 r2, #632, #757, #630; #749 #734 #735(stage) merged (v3 e4ee7cd2). Rewritten branches are backed up as backup/<issue>-<sha> (no force push). Lane branches are pushed to origin as backups (`feat/<issue>-*`).
-- Slots: wt-1 free (next: #727 for impl-748), wt-2 #633, wt-3 #626, wt-4 #753, wt-5 #735, wt-6 firmware-bench, wt-7 #632, wt-8 #750(+#755), wt-9 #630, wt-10 #757, wt-11 #634, wt-12 #635.
-- Main merges a lane whose slot has a running agent from a copy in a free slot (`checkout -B merge/<n> <tip>`, rebase, gate, push HEAD:v3).
+- The Rust line is `main` (#776, 12-08; repo `lvschouwen/lichenos`). Branch `v3` is deleted: never push to it. Lane branches
+  are pushed to origin as backups (`feat/<issue>-*`); rewritten branches are backed up as `backup/<issue>-<sha>` (no force push).
+- Slots: wt-9 #630 (paused, PRESERVE), wt-12 #779 (impl-779), wt-6 firmware-bench build slot (claim 746); the rest are detached
+  and free. Run `recover.sh` for the live map.
+- Main merges a lane whose slot has a running agent from a copy in a free slot (`checkout -B merge/<n> <tip>`, rebase onto
+  origin/main, gate, push `HEAD:main`). Release a slot with `agent-wt done wt-N` once its branch is in main.
 - Agents cannot write GitHub issues (hook): they draft in the scratchpad, main posts.
-- Decisions today: #748 rows load-ram only; ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present now, no core-0 IRQ model change; #735 DIO discovery first, QIO needs main's go after the DIO numbers, recovery = refslave bundle; #735 keeps its L5 crash-loop record.
-- `agent-wt done` only knows main (.claude#59): release a v3 slot by hand (detach at origin/v3, `git branch -d`, `agent-wt release`).
-- A rebase changes SHAs: the review gate wants a `review-trunk` record over origin/v3..tip (`review.py add <issue> review-trunk --range`, `resolve <issue> L1 verified <sha>`, `verdict`); a finding of an older record can't be resolved with a post-rebase SHA, note it in the trunk record.
-- #648 experiment parked on origin/exp/648-prefetch, not for merge.
-- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each v3 merge. A long gate or push drops SSH: verify the origin ref and retry.
+- Standing decisions: ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present, no core-0 IRQ
+  model change; option D for services (ADR-001, docs/adr-001-system-services.md, owner Q1-Q6 on #630).
+- A rebase changes SHAs: the review gate wants a `review-trunk` record over origin/main..tip (`review.py add <issue> review-trunk
+  --range`, `resolve <issue> L1 verified <sha>`, `verdict`); a finding of an older record can't be resolved with a post-rebase
+  SHA, note it in the trunk record. The docs gate needs a base: `tools/gate/check.sh docs origin/main`.
+- #648 experiment parked on origin/exp/648-prefetch, not for merge. Reproducible-build gaps: #780 (deferred).
+- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each merge to main. A long gate or push drops SSH: verify the origin ref and retry.
