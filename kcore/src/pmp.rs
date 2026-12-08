@@ -169,6 +169,8 @@ pub enum BackError {
     NotNapot,
     /// The two buffers share a byte, so the window would reach the one on the glass.
     Overlap,
+    /// A buffer's end does not fit the address type (offset plus length wraps): refused, never wrapped.
+    BadRange,
 }
 
 /// The one physical range the gfx system process may write: the back buffer of `bufs` (physical `(offset, bytes)`)
@@ -184,7 +186,10 @@ pub const fn back_range(bufs: [(usize, usize); 2], front: usize, gran: u32) -> R
     if len == 0 || !len.is_power_of_two() || len < gran as usize || off % len != 0 {
         return Err(BackError::NotNapot);
     }
-    if off < shown.0 + shown.1 && shown.0 < off + len {
+    let (Some(shown_end), Some(end)) = (shown.0.checked_add(shown.1), off.checked_add(len)) else {
+        return Err(BackError::BadRange);
+    };
+    if off < shown_end && shown.0 < end {
         return Err(BackError::Overlap);
     }
     Ok(back)
@@ -891,5 +896,10 @@ mod tests {
         // buffers that share bytes
         assert_eq!(back_range([(MIB, 2 * MIB), (2 * MIB, MIB)], 0, G), Err(BackError::Overlap));
         assert_eq!(back_range([(2 * MIB, MIB), (2 * MIB, MIB)], 1, G), Err(BackError::Overlap));
+        // an end that wraps the address type fails closed, for either buffer
+        let top = usize::MAX - MIB + 1; // MiB-aligned, ends exactly at the wrap
+        assert_eq!(back_range([(top, MIB), (2 * MIB, MIB)], 0, G), Err(BackError::BadRange));
+        assert_eq!(back_range([(MIB, MIB), (top, MIB)], 0, G), Err(BackError::BadRange));
+        assert_eq!(back_range([(MIB, usize::MAX), (2 * MIB, MIB)], 0, G), Err(BackError::BadRange));
     }
 }
