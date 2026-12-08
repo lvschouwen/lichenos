@@ -8,14 +8,17 @@
 //! Power-off and sleep have no hardware path on v3 yet: ENOTSUP.
 use super::procmgr::APPS;
 use super::BUILD_ID;
+use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
 use boot_core::bootstate_write::FlashWrite;
 use boot_core::flash::FlashRead;
 use boot_core::layout;
 use core::sync::atomic::{AtomicU32, Ordering};
+use lichen_abi::svc::id;
 use lichen_abi::svc::system::{Health, Level, LinkState, PowerOp, SysInfo, C6};
 use lichen_abi::{err, Errno, ABI_VERSION};
+use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_kcore::sched::End;
 use lichen_kcore::settings::{self, Flash};
 use lichen_kcore::sysdata::SETTINGS;
@@ -116,10 +119,48 @@ impl Host for Badge {
     }
 }
 
-pub type Svc = SystemSvc<Badge>;
+/// The one system service: the router reaches it through `SystemHub`, the sys-dev console through `with`, so both see
+/// the same open store (two instances would each keep an index the other's writes make stale).
+static SVC: Global<SystemSvc<Badge>> = Global::new(SystemSvc::new(Badge { flash: SettingsFlash }));
 
-pub const fn new_svc() -> Svc {
-    SystemSvc::new(Badge { flash: SettingsFlash })
+/// Run `f` on the service. Core 0 only (the router's hart and the console's), never re-entered: no service entry calls
+/// back into the router or the console.
+pub(crate) fn with<T>(f: impl FnOnce(&mut SystemSvc<Badge>) -> T) -> T {
+    // SAFETY: core 0's serve loop is the only caller (the router's entries and the dev console's commands both run
+    // there, outside any trap), and each borrow ends with `f`, before the next entry.
+    f(unsafe { SVC.get() })
+}
+
+/// The router's handle on the service (the prod hub's `Svc`, nested in `svcpair::Pair` beside the others).
+pub struct SystemHub;
+
+impl Services for SystemHub {
+    fn exists(&self, service: u16) -> bool {
+        service == id::SYSTEM
+    }
+    fn call(
+        &mut self,
+        svc: u16,
+        c: &ConnInfo,
+        buf: &mut [u8; MSG_MAX],
+        len: usize,
+        moved: Moved,
+        oneway: bool,
+    ) -> SvcOut {
+        with(|s| s.call(svc, c, buf, len, moved, oneway))
+    }
+    fn cancel(&mut self, svc: u16, p: usize) -> Moved {
+        with(|s| s.cancel(svc, p))
+    }
+    fn closed(&mut self, svc: u16, c: &ConnInfo) {
+        with(|s| s.closed(svc, c))
+    }
+    fn rejected(&mut self, svc: u16, give: Moved) {
+        with(|s| s.rejected(svc, give))
+    }
+    fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
+        with(|s| s.poll(each))
+    }
 }
 
 /// Process manager: a process ended (for health's fault count).

@@ -1,0 +1,88 @@
+//! The settings dev commands (#757, feature `sys-dev`: a dev kernel image, `kernel-sys-dev.bin`, never the prod image;
+//! check.sh keeps its symbols and texts out of every other image). UART0 lines `setting get|set ...`
+//! (`lichen_kcore::setcmd`) go to the system service as requests from a synthetic connection holding the caps the
+//! line names (0 by default), through the same `SystemSvc::call` and capability gate the router uses; every other
+//! line goes to the #660 console (`diag::line`). The synthetic caps are why this is dev only: prod proves the gate
+//! with a real app's manifest (#634).
+//!
+//! Replies, one line each: `setting get key=<k> caps=<hex> value=<v>`, `setting set key=<k> caps=<hex> ok`, or
+//! `setting <verb> key=<k> caps=<hex> err=<errno>` (EPERM -1, ENOENT -2, EROFS -30, ...).
+#![cfg(feature = "sys-dev")]
+
+use crate::global::Global;
+use crate::kprintln;
+use crate::platform::hw;
+use lichen_abi::msg::{decode, encode, MSG_MAX};
+use lichen_abi::svc::id;
+use lichen_abi::svc::system::{Reply, Request};
+use lichen_kcore::console::{Feed, LineAssembler, LINE_MAX};
+use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
+use lichen_kcore::setcmd::{self, SetCmd};
+
+#[cfg(feature = "c6-dev")]
+compile_error!("sys-dev and c6-dev both read UART0: build them as separate images");
+
+const RX_BURST: usize = 64;
+
+static RX: Global<LineAssembler> = Global::new(LineAssembler::new());
+
+/// UART0 for this pass: setting lines here, the rest to the #660 console. Core 0's serve loop only.
+pub fn console_poll() {
+    // SAFETY: core 0's serve loop is the only caller and the reference ends with this call.
+    let rx = unsafe { RX.get() };
+    for _ in 0..RX_BURST {
+        let Some(c) = hw::uart::get_byte() else { return };
+        let mut line = [0u8; LINE_MAX];
+        let n = match rx.feed(c) {
+            Feed::Pending => continue,
+            Feed::Error(e) => {
+                crate::diag::line(Err(e.reason()));
+                continue;
+            }
+            Feed::Line(l) if setcmd::is_setting(l) => {
+                line[..l.len()].copy_from_slice(l.as_bytes());
+                l.len()
+            }
+            Feed::Line(l) => {
+                crate::diag::line(Ok(l));
+                continue;
+            }
+        };
+        command(core::str::from_utf8(&line[..n]).unwrap_or(""));
+    }
+}
+
+/// One setting line, answered.
+#[inline(never)]
+fn command(line: &str) {
+    let cmd = match setcmd::parse(line) {
+        Ok(c) => c,
+        Err(reason) => {
+            kprintln!("err reason={reason}");
+            return;
+        }
+    };
+    let (verb, key, caps, req) = match cmd {
+        SetCmd::Get { key, caps } => ("get", key, caps, Request::SettingGet { key }),
+        SetCmd::Set { key, value, caps } => ("set", key, caps, Request::SettingSet { key, value: value.as_bytes() }),
+    };
+    let mut buf = [0u8; MSG_MAX];
+    let Ok(n) = encode(&req, 1, &mut buf) else {
+        kprintln!("err reason=encode");
+        return;
+    };
+    let c = ConnInfo { conn: 0, client: 0, pid: 0, badge: 0, caps };
+    let out = crate::prod::system::with(|s| s.call(id::SYSTEM, &c, &mut buf, n, Moved::NONE, false));
+    match out {
+        SvcOut::Reply { len, .. } => match decode::<Reply>(&buf[..len as usize]) {
+            Ok((_, Ok(Reply::Setting { value }))) => {
+                let v = core::str::from_utf8(value).unwrap_or("<binary>");
+                kprintln!("setting {verb} key={key} caps={caps:#x} value={v}");
+            }
+            Ok((_, Ok(Reply::SettingSet))) => kprintln!("setting {verb} key={key} caps={caps:#x} ok"),
+            _ => kprintln!("setting {verb} key={key} caps={caps:#x} err=reply"),
+        },
+        SvcOut::Fail(e) => kprintln!("setting {verb} key={key} caps={caps:#x} err={e}"),
+        SvcOut::Hold => kprintln!("setting {verb} key={key} caps={caps:#x} err=held"),
+    }
+}

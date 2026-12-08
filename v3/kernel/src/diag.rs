@@ -33,7 +33,7 @@ use lichen_kcore::procdiag::{self as pd, FaultLog, Step};
 use lichen_kcore::sched::End;
 
 /// RX bytes taken per `poll`: bounds the time spent here when the host streams.
-#[cfg(not(feature = "c6-dev"))]
+#[cfg(not(any(feature = "c6-dev", feature = "sys-dev")))]
 const RX_BURST: usize = 64;
 /// Production clocks (prod::boot: CPU 360 MHz, PSRAM 120 MHz).
 const CPU_HZ: u32 = 360_000_000;
@@ -62,7 +62,7 @@ struct Desk {
     peak: usize,
 }
 
-#[cfg(not(feature = "c6-dev"))]
+#[cfg(not(any(feature = "c6-dev", feature = "sys-dev")))]
 static RX: Global<con::Rx> = Global::new(con::Rx::new());
 static DESK: Global<Desk> = Global::new(Desk {
     req: pd::Desk::new(UNTAKEN_ROUNDS, GATHER_ROUNDS),
@@ -85,7 +85,10 @@ pub fn poll() {
     // hands every line that is not a c6 command to `line`.
     #[cfg(feature = "c6-dev")]
     crate::c6::console_poll();
-    #[cfg(not(feature = "c6-dev"))]
+    // The settings dev image (#757) does the same for its `setting` lines.
+    #[cfg(feature = "sys-dev")]
+    crate::sysdev::console_poll();
+    #[cfg(not(any(feature = "c6-dev", feature = "sys-dev")))]
     {
         // SAFETY: core 0's service loop is the only caller; the reference ends with this call and no reply path
         // re-enters.
@@ -94,8 +97,8 @@ pub fn poll() {
     }
 }
 
-/// A line (or a dropped line's reason) from the c6 dev console (#720), answered as `Rx::poll` would.
-#[cfg(feature = "c6-dev")]
+/// A line (or a dropped line's reason) from the c6 (#720) or settings (#757) dev console, answered as `Rx::poll` would.
+#[cfg(any(feature = "c6-dev", feature = "sys-dev"))]
 pub fn line(l: Result<&str, &'static str>) {
     act(match l.map(|l| con::parse(l, MAX_PROCS as u8)) {
         Ok(Ok(c)) => Action::Do(c),
