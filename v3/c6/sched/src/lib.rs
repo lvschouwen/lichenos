@@ -12,6 +12,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod guard;
 pub mod wdt;
 
 pub const MAX_THREADS: usize = 8;

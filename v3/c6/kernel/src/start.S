@@ -42,6 +42,16 @@ trap_vectors:
 .option pop
 
 trap_common:
+    # Load (5) and store (7) access faults take a fast path that never touches the faulting thread's stack: after a
+    # stack overflow its sp sits in the PMP guard (#754), and pushing the frame there would fault again forever.
+    csrw mscratch, t0
+    csrr t0, mcause
+    bltz t0, 1f
+    addi t0, t0, -5
+    beqz t0, access_fault
+    addi t0, t0, -2
+    beqz t0, access_fault
+1:  csrr t0, mscratch
     addi sp, sp, -{FRAME}
     sw x1, 4(sp)
     sw x3, 12(sp)
@@ -82,6 +92,13 @@ trap_common:
     la sp, _stack_top
     call k_trap
     # fall through: a0 = the frame to resume
+
+access_fault:
+    csrr a0, mcause
+    mv a1, sp
+    la sp, _stack_top
+    call k_access_fault
+    j park
 
 # k_resume(frame): restore a frame and mret into it (also the first entry into the threads, from kmain).
 .global k_resume

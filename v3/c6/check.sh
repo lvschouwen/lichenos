@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The v3 ESP32-C6 firmware gate (#735): fmt, the scheduler's host tests, clippy -D warnings, the kernel's release
 # builds for riscv32imac (and the `starve` bench build), the packed image parsed by boot-core and checked loadable by
-# the C6 stage, the trap vector table, its RAM window against boot_core::c6, a size line and the licence check. v3/check.sh runs it. The pure contract (BootInfo, the ID line, the QE allowlist, the clock
+# the C6 stage, the trap vector table, the stack-guard fast path, its RAM window against boot_core::c6, a size line and the licence check. v3/check.sh runs it. The pure contract (BootInfo, the ID line, the QE allowlist, the clock
 # maths) is host-tested in v3/boot (boot-core), which boot/check.sh runs.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -27,6 +27,7 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-diag --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features starve --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-kernel --features overflow --target $TARGET -- -D warnings
 
 step "kernel build (release) and image"
 cargo build --locked -q --release -p lichen-c6-kernel --target $TARGET
@@ -36,6 +37,13 @@ OUT=target/kernel-c6.bin
 # the MWDT0 bench build (#735: the idle thread starves, MWDT0 must reset the chip)
 cargo build --locked -q --release -p lichen-c6-kernel --features starve --target $TARGET --target-dir target/starve
 ../boot/pack-c6.sh target/starve/$TARGET/release/lichen-c6-kernel target/kernel-c6-starve.bin
+# the stack-guard bench build (#754: a thread recurses into its guard, the PMP must fault and name it)
+cargo build --locked -q --release -p lichen-c6-kernel --features overflow --target $TARGET --target-dir target/overflow
+../boot/pack-c6.sh target/overflow/$TARGET/release/lichen-c6-kernel target/kernel-c6-overflow.bin
+# #754: access faults never push a frame (the faulting sp may sit in a guard): trap_common's first instructions
+# test mcause for 5 and 7 and branch to access_fault before the frame push
+grep -q '    beqz t0, access_fault' kernel/src/start.S && grep -q 'call k_access_fault' kernel/src/start.S ||
+  { echo "trap_common lost its access-fault fast path (#754)" >&2; exit 1; }
 # mtvec is vectored: CPU interrupt n enters at trap_vectors + 4n, so the table is 32 four-byte jumps (norvc)
 dis=$("$SYSROOT_BIN/llvm-objdump" -d "$ELF") # whole, in a variable: an early-exiting reader would SIGPIPE it (pipefail)
 vec=$(awk '/<trap_vectors>:/{on=1;next} on&&/^$/{exit} on' <<<"$dis")

@@ -23,3 +23,5 @@ lichen-c6-diag = { path = "../diag" }
 [features]
 # Bench build: the load thread never sleeps, the idle thread starves, MWDT0 must reset the chip (reason 7).
 starve = []
+# Bench build (#754): a thread recurses into its stack guard; the PMP must fault and name it.
+overflow = []
