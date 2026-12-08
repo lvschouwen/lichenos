@@ -499,13 +499,13 @@ pub mod serve {
         }
     }
 
-    /// A start of service `service`'s process failed after the kernel bound it (rev-634i2 L2, `reaper::start_bound`):
-    /// the binding goes, its clients' calls end with EPIPE. Core 0.
-    pub fn unbind(l: &mut Link, service: u16) {
+    /// A start of service `service`'s process failed after the kernel bound it to endpoint `ep` (rev-634i2 L2,
+    /// `reaper::start_bound`): the binding goes (only if still `ep`'s), its clients' calls end with EPIPE. Core 0.
+    pub fn unbind(l: &mut Link, service: u16, ep: u32) {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
         let mut port = Mail { l };
-        hub.router.unbind_service(service, &mut hub.svc, &mut port);
+        hub.router.unbind_service(service, ep, &mut hub.svc, &mut port);
     }
 
     /// Between mailbox polls: refused answers again, then the services' deferred replies and signals.

@@ -1568,11 +1568,39 @@ fn a_failed_start_unbinds_its_service() {
         &mut w,
     );
     assert!(r.parked(1), "queued at the endpoint of the process that never ran");
-    assert!(r.unbind_service(id::FS, &mut NoServices, &mut w));
+    assert!(r.unbind_service(id::FS, EP, &mut NoServices, &mut w));
     assert_eq!(answers(&mut w).into_iter().find(|(p, _)| *p == 1).map(|(_, a)| a.a0), Some(err::EPIPE));
     assert_eq!(r.bound_to(id::FS), None);
     r.request(1, client(false), Req::Connect { service: id::FS, badge: 7 }, &mut NoServices, &mut w);
     assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::ENOENT);
-    assert!(!r.unbind_service(id::FS, &mut NoServices, &mut w), "nothing bound");
+    assert!(!r.unbind_service(id::FS, EP, &mut NoServices, &mut w), "nothing bound");
     assert!(r.bind_service(id::FS, 0x0202, 0, 0x200), "a later start binds anew");
+    // a stale failure (the old endpoint) leaves the newer binding alone
+    assert!(!r.unbind_service(id::FS, EP, &mut NoServices, &mut w));
+    assert!(!r.unbind_service(id::FS, 0, &mut NoServices, &mut w));
+    assert_eq!(r.bound_to(id::FS), Some((0, 0x200)));
+    assert!(r.unbind_service(id::FS, 0x0202, &mut NoServices, &mut w));
+}
+
+/// rev-634i2 L5, the lost branch: a client the full peer ring never tracked closes: the server's next notice is
+/// PEER_LOST alone, and a client it never heard from stays silent.
+#[test]
+fn closing_an_untracked_peer_reports_lost_notices() {
+    use super::peers::{Peers, PEER_RING};
+    let mut t = Peers::EMPTY;
+    let id = 0x0102;
+    for place in 0..PEER_RING {
+        t.delivered(id, place, 0x100 + place as u32, 1);
+    }
+    t.delivered(id, 20, 0x300, 9); // the ring is full: untracked
+    t.closed_by(id, 21, 9); // never sent: nothing
+    assert!(!t.pending(id));
+    t.closed_by(id, 20, 9);
+    assert!(t.pending(id), "PEER_LOST");
+    assert_eq!(t.take(id), Some((0, 0, false, true)));
+    assert!(!t.pending(id), "read once");
+    t.closed_by(id + 0x100, 3, 1); // another generation of the endpoint: ignored
+    assert!(!t.pending(id));
+    t.closed_by(id, 3, 1);
+    assert_eq!(t.take(id), Some((1, 0x103, true, false)), "a tracked peer: its own notice");
 }

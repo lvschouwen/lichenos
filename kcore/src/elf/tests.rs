@@ -12,7 +12,7 @@ extern crate std;
 use super::*;
 use crate::image::{HEADER_LEN, HEADER_LEN_V1};
 use crate::life::link_slot;
-use crate::palloc::LINK_REGION;
+use crate::palloc::LINK_STRIDE;
 use lichen_abi::manifest::{cap, Manifest, SD_LIMITS};
 use lichen_abi::{ABI_VERSION, IMAGE_MAGIC};
 use proptest::prelude::*;
@@ -468,7 +468,7 @@ fn an_sd_file_in_the_system_window_is_refused() {
     let t = system_slot(0).unwrap().text;
     assert_eq!(system_place_of(t + 0x1000), None);
     assert_eq!(system_place_of(t - 1), None);
-    assert_eq!(system_place_of(t + SYS_PLACES * LINK_REGION), None);
+    assert_eq!(system_place_of(t + SYS_PLACES * LINK_STRIDE), None);
     // an app place is no system place
     assert_eq!(system_place_of(link_slot(4).unwrap().text), None);
 }

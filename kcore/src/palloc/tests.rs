@@ -58,8 +58,8 @@ fn view_of(a: &mut Palloc, g: Grant) -> crate::view::View {
     a.view(p, crate::pmp::GRAN_P4, &[g], &mut None, &NONE).unwrap()
 }
 
-// Clear of the link windows (EXEC_LINK, DATA_LINK), which first-fit alloc never uses, and of kernel PSRAM.
-const EXEC: (usize, usize) = (0x28_0000, 64 * PAGE);
+// Clear of the link windows (EXEC_LINK, DATA_LINK, the system window), which first-fit alloc never uses, and of kernel PSRAM.
+const EXEC: (usize, usize) = (0x50_0000, 32 * PAGE);
 const DATA: (usize, usize) = (0x100_0000, 256 * PAGE);
 
 fn fresh(quota: usize) -> Palloc {
@@ -489,11 +489,12 @@ fn the_p4_arenas_configure_and_first_fit_keeps_off_the_link_windows() {
     assert_eq!(a.configure(EXEC_ARENA, DATA_ARENA), Ok(()));
     a.set_quota(0, 1 << 20).unwrap();
     let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
-    // #748: both windows start above their arena's base, so a small block lands below them...
+    // #782 (rev-782a H1): the system windows sit at both arena bases and the app windows follow, so a small block lands
+    // above the app window and its guard...
     let (_, e) = a.alloc(0, Kind::Exec, PAGE, &mut mem).unwrap();
-    assert_eq!(e.off, EXEC_ARENA.0, "the exec arena's first page, below its window");
+    assert_eq!(e.off, EXEC_LINK.0 + EXEC_LINK.1 + GUARD, "the exec arena's first page past both windows");
     let (_, d) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
-    assert_eq!(d.off, DATA_ARENA.0, "the data arena's first page, below its window");
+    assert_eq!(d.off, DATA_LINK.0 + DATA_LINK.1 + GUARD, "the data arena's first page past both windows");
     assert!(u_region_ok(&u_region(&e)) && u_region_ok(&u_region(&d)));
     // ...and one that does not fit below DATA_LINK skips it and its guard: the first 8 MB slot's base.
     let (_, big) = a.alloc(0, Kind::Data, 0x4_0000, &mut mem).unwrap();
@@ -522,7 +523,7 @@ proptest! {
             }
             let kind = if exec { Kind::Exec } else { Kind::Data };
             if let Ok((h, b)) = a.alloc(owner, kind, PAGE << log2, &mut mem) {
-                for (w, wl) in [EXEC_LINK, DATA_LINK] {
+                for (w, wl) in [EXEC_LINK, DATA_LINK, SYS_EXEC, SYS_DATA] {
                     prop_assert!(b.off + b.len + GUARD <= w || w + wl + GUARD <= b.off, "{b:x?} near window {w:#x}+{wl:#x}");
                 }
                 held.push((owner, h));
@@ -857,5 +858,31 @@ fn the_compositor_bench_surfaces_fit_the_p4_map_as_kernel_bench_blocks() {
         for k in [KERNEL_PSRAM, DISPLAY_FB, DISPLAY_FB1] {
             assert!(!overlaps(b.off, b.len, k.0, k.1), "{b:x?} on {k:x?}");
         }
+    }
+}
+
+/// rev-782a H1: the system window is reserved like the app windows: after many first-fit blocks of every size and kind,
+/// each system place can still be placed at its link address, and no first-fit block is in or near the window.
+#[test]
+fn the_system_window_is_reserved_from_first_fit() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    for o in 0..OWNERS {
+        a.set_quota(o, 64 << 20).unwrap();
+    }
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    for i in 0..400 {
+        let kind = if i % 3 == 0 { Kind::Exec } else { Kind::Data };
+        if let Ok((_, b)) = a.alloc(i % (OWNERS - 2), kind, PAGE << (i % 5), &mut mem) {
+            for (w, wl) in [SYS_EXEC, SYS_DATA] {
+                assert!(b.off + b.len + GUARD <= w || w + wl + GUARD <= b.off, "{b:x?} near the system window");
+            }
+        }
+    }
+    let owner = OWNERS - 1;
+    for i in 0..SYS_PLACES {
+        let (t, d) = (SYS_EXEC.0 + i * LINK_STRIDE, SYS_DATA.0 + i * LINK_STRIDE);
+        assert!(a.alloc_at(owner, Kind::Exec, t, LINK_REGION, &mut mem).is_ok(), "system text {i}");
+        assert!(a.alloc_at(owner, Kind::Data, d, LINK_REGION, &mut mem).is_ok(), "system data {i}");
     }
 }

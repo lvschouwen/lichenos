@@ -207,24 +207,13 @@ pub fn sd_place_of(text: usize) -> Option<usize> {
     place_of(text).filter(|&i| sd_place(i))
 }
 
-/// The system link window (ADR-001 Q2, in the arena gaps outside the app windows): exec 0x280000-0x300000, data
-/// 0x5C0000-0x600000, physical `(offset, bytes)`. Only table images (`sysimg`) are linked here.
-pub const SYS_EXEC: (usize, usize) = (0x28_0000, 0x8_0000);
-pub const SYS_DATA: (usize, usize) = (0x5C_0000, 0x4_0000);
-/// System places: `LINK_REGION` bytes of text and of data each, back to back (the data window holds four).
-pub const SYS_PLACES: usize = 4;
-const _: () = assert!(
-    SYS_EXEC.0 + SYS_EXEC.1 == EXEC_LINK.0
-        && SYS_DATA.0 + SYS_DATA.1 == DATA_LINK.0
-        && SYS_PLACES * LINK_REGION <= SYS_DATA.1
-        && SYS_PLACES * LINK_REGION <= SYS_EXEC.1
-);
+pub use crate::palloc::{SYS_DATA, SYS_EXEC, SYS_PLACES};
 
 /// The slot of system place `i` (`sysimg::Window::System`), or None past `SYS_PLACES`.
 pub fn system_slot(i: usize) -> Option<Slot> {
     (i < SYS_PLACES).then(|| Slot {
-        text: CACHED_BASE + SYS_EXEC.0 + i * LINK_REGION,
-        data: CACHED_BASE + SYS_DATA.0 + i * LINK_REGION,
+        text: CACHED_BASE + SYS_EXEC.0 + i * LINK_STRIDE,
+        data: CACHED_BASE + SYS_DATA.0 + i * LINK_STRIDE,
         len: LINK_REGION,
     })
 }
@@ -233,7 +222,7 @@ pub fn system_slot(i: usize) -> Option<Slot> {
 /// these addresses, so an SD file linked here has no place (and `load` refuses `Origin::Sd` for a system slot anyway).
 pub fn system_place_of(text: usize) -> Option<usize> {
     let off = text.checked_sub(CACHED_BASE + SYS_EXEC.0)?;
-    (off.is_multiple_of(LINK_REGION) && off / LINK_REGION < SYS_PLACES).then_some(off / LINK_REGION)
+    (off.is_multiple_of(LINK_STRIDE) && off / LINK_STRIDE < SYS_PLACES).then_some(off / LINK_STRIDE)
 }
 
 /// Check every segment of `f` against slot `s` (text and data windows, `s.len` each) and find its manifest.
