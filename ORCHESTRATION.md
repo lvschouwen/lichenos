@@ -66,10 +66,11 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
-## Live (2026-12-07 ~20:45; lane state in the latest #724 comment)
+## Live (2026-12-07 ~21:00 PAUSE; lane state in the latest #724 comment)
+- **Paused by the owner.** Resume: recover.sh, then merge the READY lanes in #724's order (#633 -> #634 -> #626 -> #753 -> #635), then resume the paused lanes from their records. Respawn `firmware-bench` if it is gone (it released claim 746).
 - **Mode (owner 12-07 ~20:20):** continuous autonomous orchestration toward the Core Release (#724); don't stop for routine reports or plans; owner only for physical action, scope/architecture change, exhausted recovery, irreversible ops outside authorization.
 - **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief. Exception: #633 copies the keyboard positions from v2's tca8418_keymap.h.
-- Merge order: #633 -> #634 -> #626 -> #750 -> #753 -> #757/#630; #749 #734 #735 merged (v3 e4ee7cd2). Lane branches are pushed to origin as backups (`feat/<issue>-*`).
+- Merge order: #633 -> #634 -> #626 -> #753 -> #635, then #750 (+#755), #735 r2, #632, #757, #630; #749 #734 #735(stage) merged (v3 e4ee7cd2). Rewritten branches are backed up as backup/<issue>-<sha> (no force push). Lane branches are pushed to origin as backups (`feat/<issue>-*`).
 - Slots: wt-1 free (next: #727 for impl-748), wt-2 #633, wt-3 #626, wt-4 #753, wt-5 #735, wt-6 firmware-bench, wt-7 #632, wt-8 #750(+#755), wt-9 #630, wt-10 #757, wt-11 #634, wt-12 #635.
 - Main merges a lane whose slot has a running agent from a copy in a free slot (`checkout -B merge/<n> <tip>`, rebase, gate, push HEAD:v3).
 - Agents cannot write GitHub issues (hook): they draft in the scratchpad, main posts.
