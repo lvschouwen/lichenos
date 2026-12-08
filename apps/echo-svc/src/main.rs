@@ -13,9 +13,6 @@ use lichen_abi as abi;
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
-/// The handle slot the kernel puts a service's receive end at (ADR-001 section 5.1, "a fixed slot").
-const RECV_HANDLE: usize = 0;
-
 fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
     let mut raw = [0u8; IpcDesc::SIZE];
     if d.encode(&mut raw).is_err() {
@@ -28,12 +25,12 @@ fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
 }
 
 #[no_mangle]
-pub extern "C" fn app_main(_a0: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
+pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("echo-svc: up\n");
     let mut buf = [0u8; 64];
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-        if ipc(abi::sys::IPC_RECV, RECV_HANDLE, &mut d, abi::calls::TIMEOUT_FOREVER as usize) != 0 || d.out_reply == 0 {
+        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, abi::calls::TIMEOUT_FOREVER as usize) != 0 || d.out_reply == 0 {
             // a notice (a client closed) carries no reply to give
             abi::yield_now();
             continue;

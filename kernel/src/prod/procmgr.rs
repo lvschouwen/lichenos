@@ -64,6 +64,7 @@ pub(super) fn load_apps() -> usize {
             stop("an app image was refused", 2);
         }
     }
+    super::svc::boot(k);
     k.current = 0;
     crate::diag::set_apps(&APPS);
     let m = reaper::mem();
@@ -76,6 +77,7 @@ pub(super) fn ended(i: usize, end: End) {
     crate::diag::on_end(i, end);
     super::system::note_end(&end);
     reaper::ended(i, end);
+    super::svc::on_end(i);
 }
 
 /// Core 0, every round of `serve`: the control replies, then the reaps that can go through now, then the console's
@@ -83,7 +85,11 @@ pub(super) fn ended(i: usize, end: End) {
 pub(super) fn poll(l: &mut Link) {
     while let Some(m) = l.ctl_recv() {
         match reaper::on_reply(m) {
-            Event::Started(i, false) => kprintln!("kernel: app {} refused by core 1 (slot busy)", name(i)),
+            Event::Started(i, false) => {
+                kprintln!("kernel: app {} refused by core 1 (slot busy)", name(i));
+                super::svc::on_end(i);
+            }
+            Event::Service(i, ep, pid) => super::svc::on_service(l, i, ep, pid),
             Event::Unknown(m) => kprintln!("kernel: control reply {:#x} matches no request", m.op),
             Event::Snap(s) => crate::diag::on_snap(s, m.seq),
             // OP_KILL's answer: a process that was not alive any more has its end report on its way.
@@ -98,6 +104,7 @@ pub(super) fn poll(l: &mut Link) {
         }
     }
     crate::diag::drive(l);
+    super::svc::poll(l);
 }
 
 fn name(i: usize) -> &'static str {

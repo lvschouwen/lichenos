@@ -1,0 +1,283 @@
+//! System services (#782, ADR-001 sections 3, 5.1 and 6): the kernel starts each `Service` entry of its table from the
+//! bundle in the booted slot, binds its service id to the endpoint it gave the process, and restarts it with backoff.
+//!
+//! - **Image path** (`load`): the 4 KiB bundle header ("LSYB") is checked first (erased or stale flash: no bundle, no
+//!   services, never a fault), the image is read from the slot into a PSRAM staging block, its SHA-256 must equal the
+//!   entry's (invariant 1), the ELF loads into a flat image at its system place as `Origin::System`, its manifest must
+//!   equal the entry, and the process runs under the entry's grant only. Every restart reads and checks it again.
+//! - **First start** (`boot`): before core 1 runs processes (`load_apps`), straight into its table; the endpoint is
+//!   bound at once. A refusal there is not a boot failure (invariant 9): the supervisor schedules the retry like any end.
+//! - **Restarts** (`poll`, once per serve round): `kcore::svcsup` says what is due; one OP_START per call, never a wait
+//!   (invariant 12). "Not yet" (the place is not reaped, the heap block waits for the scrub, the flash is busy) defers
+//!   the start without spending a restart.
+//! - **A load-ram boot has no slot** (no BootInfo): no services (ADR Q6). The prod table is empty until #630.
+use crate::global::Global;
+use crate::kprintln;
+use crate::reaper::{self, StartError};
+use crate::sched::Kernel;
+use boot_core::flash::FlashRead;
+use lichen_abi::manifest::{Manifest, Origin};
+use lichen_kcore::elf;
+use lichen_kcore::life::LifeError;
+use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
+use lichen_kcore::svcsup::{index_of, Ended, Start, Supervisor};
+use lichen_kcore::sysimg::{self, SysImage, SysTable};
+
+/// The staging block: the ELF file (`FILE_MAX`) then the flat image (one text window).
+const FILE_MAX: usize = 192 * 1024;
+const FLAT_MAX: usize = 64 * 1024;
+const STAGE_LEN: usize = (FILE_MAX + FLAT_MAX).next_power_of_two();
+/// Retry a start that was "not yet" after this many ms.
+const DEFER_MS: u64 = 50;
+
+struct Svc {
+    sup: Supervisor,
+    table: SysTable<'static>,
+    /// The flash offset of the booted slot's bundle.
+    bundle: u32,
+    /// The staging block's U-less kernel address (cached alias), once allocated.
+    stage: Option<usize>,
+}
+
+static SVC: Global<Option<Svc>> = Global::new(None);
+
+/// Why an image did not become a running service this time.
+enum Fail {
+    /// Not yet: try again soon, no restart spent.
+    Later,
+    /// This image is refused (the reason is logged).
+    Refused,
+}
+
+fn now_ms() -> u64 {
+    crate::timebase::now_us() / 1000
+}
+
+fn svc() -> Option<&'static mut Svc> {
+    // SAFETY: core 0's thread context only (boot and the serve loop), no reference kept across a call here.
+    unsafe { SVC.get() }.as_mut()
+}
+
+/// Core 0, before OP_PROCS: read the table, and start every service into core 1's table `k`.
+pub(super) fn boot(k: &mut Kernel) {
+    let Some(slot) = crate::bootstate::booted_slot() else {
+        kprintln!("svc: none (no boot slot: load-ram)");
+        return;
+    };
+    let table = match SysTable::parse(crate::sysimg_table::SYSTEM_IMAGES) {
+        Ok(t) => t,
+        Err(e) => {
+            kprintln!("svc: the image table is refused ({e:?}): no services");
+            return;
+        }
+    };
+    if table.is_empty() {
+        kprintln!("svc: none (empty table)");
+        return;
+    }
+    let bundle = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize].offset + sysimg::BUNDLE_OFFSET;
+    // SAFETY: core 0 at boot, before any other use of SVC.
+    unsafe { *SVC.get() = Some(Svc { sup: Supervisor::new(&table), table, bundle, stage: None }) };
+    while let Some(s) = svc().and_then(|v| v.sup.next(now_ms())) {
+        start_at_boot(k, s);
+    }
+}
+
+fn entry(s: &Start) -> Option<SysImage<'static>> {
+    svc()?.table.get(s.entry)
+}
+
+fn start_at_boot(k: &mut Kernel, s: Start) {
+    let Some(e) = entry(&s) else { return };
+    let r = load(&e).and_then(|n| {
+        let flat = &flat_buf(n)?[..n];
+        reaper::start_boot_service(k, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
+    });
+    match r {
+        Ok((ep, pid)) => {
+            // a first start finds the id free; a bound one is logged and the process runs unbound until it ends
+            bound(s.index, s.service, ep, pid, e.name);
+        }
+        Err(f) => failed(&s, e.name, f),
+    }
+}
+
+/// Core 0, every serve round: one due start, if any.
+pub(super) fn poll(l: &mut crate::smp::Link) {
+    let Some(v) = svc() else { return };
+    let Some(s) = v.sup.next(now_ms()) else { return };
+    let Some(e) = entry(&s) else { return };
+    let r = load(&e).and_then(|n| {
+        let flat = &flat_buf(n)?[..n];
+        reaper::start_service(l, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
+    });
+    // Ok: core 1's reply (`on_service`) says whether it runs
+    if let Err(f) = r {
+        failed(&s, e.name, f);
+    }
+}
+
+/// "Not yet" or refused, for a start the reaper refused.
+fn fail_of(e: &SysImage, er: &StartError) -> Fail {
+    let later = matches!(
+        er,
+        StartError::Life(LifeError::Phase(_) | LifeError::Busy(_))
+            | StartError::Alloc(Error::Dirty | Error::Busy | Error::InView)
+    );
+    if !later {
+        kprintln!("svc: {} refused by the start path: {er:?}", e.name);
+    }
+    if later {
+        Fail::Later
+    } else {
+        Fail::Refused
+    }
+}
+
+fn failed(s: &Start, name: &str, f: Fail) {
+    let Some(v) = svc() else { return };
+    match f {
+        Fail::Later => v.sup.defer(s.service, now_ms() + DEFER_MS),
+        Fail::Refused => end(v.sup.start_failed(s.service, now_ms()), name),
+    }
+}
+
+fn end(e: Ended, name: &str) {
+    let Some(v) = svc() else { return };
+    match e {
+        Ended::Restarting(s) => {
+            kprintln!(
+                "svc: {name} (service {s}) is down, restart due in {} ms",
+                v.sup.due().map_or(0, |d| d.saturating_sub(now_ms()))
+            )
+        }
+        Ended::Failed(s) => kprintln!("svc: {name} (service {s}) failed for good: clients get EPIPE"),
+        Ended::Unknown => {}
+    }
+}
+
+/// Bind `service` to the endpoint the kernel gave process `index`. False: the id is still bound to an earlier life.
+fn bound(index: usize, service: u16, ep: u32, pid: u32, name: &str) -> bool {
+    let ok = crate::ipc::serve::bind(service, ep, index, pid);
+    if ok {
+        if let Some(v) = svc() {
+            v.sup.started(service);
+        }
+        kprintln!("svc: {name} up (service {service}, process {index})");
+    } else {
+        kprintln!("svc: {name}: service {service} is still bound to an earlier life");
+    }
+    ok
+}
+
+/// Core 0, from the control reply of a service's OP_START: bind its id.
+pub(super) fn on_service(l: &mut crate::smp::Link, i: usize, ep: u32, pid: u32) {
+    let Some(v) = svc() else { return };
+    let found = (0..v.table.len()).filter_map(|n| v.table.get(n)).find_map(|e| match e.role {
+        sysimg::Role::Service(id) if id_index(v, id) == Some(i) => Some((id, e.name)),
+        _ => None,
+    });
+    if let Some((service, name)) = found {
+        // an id that is still bound belongs to a life whose end has not reached the router: end this one, its end
+        // schedules the restart
+        if !bound(i, service, ep, pid, name) {
+            let _ = reaper::kill(l, i);
+        }
+    }
+}
+
+/// The process index `service` runs as.
+fn id_index(v: &Svc, service: u16) -> Option<usize> {
+    let mut n = 0;
+    for e in v.table.iter() {
+        if let sysimg::Role::Service(id) = e.role {
+            if id == service {
+                return Some(index_of(n));
+            }
+            n += 1;
+        }
+    }
+    None
+}
+
+/// Core 0: process `i` ended (any end), or core 1 refused its start.
+pub(super) fn on_end(i: usize) {
+    let Some(v) = svc() else { return };
+    let e = v.sup.ended(i, now_ms());
+    let name = name_of(v, i);
+    end(e, name);
+}
+
+fn name_of(v: &Svc, i: usize) -> &'static str {
+    v.table
+        .iter()
+        .filter(|e| matches!(e.role, sysimg::Role::Service(_)))
+        .nth(i.wrapping_sub(index_of(0)))
+        .map_or("?", |e| e.name)
+}
+
+// ---- the image path ----
+
+/// The flat-image part of the staging block, `n` bytes of it.
+fn flat_buf(n: usize) -> Result<&'static mut [u8], Fail> {
+    let addr = svc().and_then(|v| v.stage).ok_or(Fail::Refused)?;
+    if n > FLAT_MAX {
+        return Err(Fail::Refused);
+    }
+    // SAFETY: the staging block is a live kernel PSRAM block of STAGE_LEN bytes (`stage_block`), mapped while PSRAM is
+    // up; core 0 alone uses it, one start at a time, and no other reference to this part is live.
+    Ok(unsafe { core::slice::from_raw_parts_mut((addr + FILE_MAX) as *mut u8, FLAT_MAX) })
+}
+
+fn stage_block(v: &mut Svc) -> Result<usize, Fail> {
+    if let Some(a) = v.stage {
+        return Ok(a);
+    }
+    match crate::psram::alloc_kernel(Kind::Data, STAGE_LEN, Purpose::KernelData, Life::Service) {
+        Ok((_, b)) => {
+            v.stage = Some(CACHED_BASE + b.off);
+            Ok(CACHED_BASE + b.off)
+        }
+        Err(Error::Dirty) => Err(Fail::Later),
+        Err(e) => {
+            kprintln!("svc: no staging block ({e:?})");
+            Err(Fail::Refused)
+        }
+    }
+}
+
+/// Read, verify and flatten the image of `e` into the staging block; the flat length. Nothing here waits on a service.
+fn load(e: &SysImage<'static>) -> Result<usize, Fail> {
+    let (stage, bundle) = {
+        let v = svc().ok_or(Fail::Refused)?;
+        (stage_block(v)?, v.bundle)
+    };
+    let refuse = |why: &str| {
+        kprintln!("svc: {}: {why}: not started", e.name);
+        Fail::Refused
+    };
+    let mut f = crate::platform::hw::flash::SpiFlash::take().ok_or(Fail::Later)?;
+    let mut head = [0u8; 12];
+    f.read(bundle, &mut head).map_err(|_| refuse("bundle header unreadable"))?;
+    let room = boot_core::layout::KERNEL_SLOTS[0].size.saturating_sub(sysimg::BUNDLE_OFFSET);
+    let total = sysimg::bundle_len(&head, room).ok_or_else(|| refuse("no bundle in the slot"))?;
+    let end = e.offset.checked_add(e.length).filter(|&x| x <= total);
+    if end.is_none() || e.length as usize > FILE_MAX {
+        return Err(refuse("the image is outside the bundle"));
+    }
+    // SAFETY: the staging block's file part, live and used by core 0 alone, one start at a time.
+    let file = unsafe { core::slice::from_raw_parts_mut(stage as *mut u8, e.length as usize) };
+    f.read(bundle + e.offset, file).map_err(|_| refuse("flash read failed"))?;
+    drop(f);
+    e.verify_bytes(file).map_err(|_| refuse("SHA-256 differs from the table"))?;
+    let slot = elf::system_slot(e.place as usize).ok_or_else(|| refuse("no such system place"))?;
+    let out = flat_buf(0).map_err(|_| refuse("no staging"))?;
+    let out = &mut out[..slot.len.min(FLAT_MAX)];
+    let app = elf::load(file, &slot, Origin::System, out).map_err(|er| {
+        kprintln!("svc: {}: ELF refused ({er:?}): not started", e.name);
+        Fail::Refused
+    })?;
+    let m: &Manifest = &app.manifest;
+    e.check_manifest(m).map_err(|_| refuse("manifest differs from the table entry"))?;
+    Ok(app.image_len)
+}

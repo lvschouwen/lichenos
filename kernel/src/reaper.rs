@@ -94,14 +94,42 @@ pub fn prepare_with(
     img: &[u8],
     grant: Grant,
 ) -> Result<Prepared, StartError> {
-    let (entry, start) = validate(img, &slot).map_err(StartError::Image)?;
     let place = psram_place(&slot, psram::EXEC_ARENA, psram::DATA_ARENA, &[]).map_err(StartError::Place)?;
+    prepare_placed(i, slot, name, img, grant, place.blocks(), false)
+}
+
+/// Process `i`, a system service (ADR-001 section 6): placed in system place `place` of the system window
+/// (`elf::system_blocks`), under the grant its table entry gives. `img` is the flat image `elf::load` made.
+#[cfg_attr(feature = "test-apps", allow(dead_code))]
+pub fn prepare_system(
+    i: usize,
+    place: usize,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+) -> Result<Prepared, StartError> {
+    let slot = lichen_kcore::elf::system_slot(place).ok_or(StartError::Place(PlaceError::Window))?;
+    let blocks = lichen_kcore::elf::system_blocks(place).ok_or(StartError::Place(PlaceError::Window))?;
+    prepare_placed(i, slot, name, img, grant, blocks, true)
+}
+
+/// `prepare_with` for the blocks `blocks` (the `alloc_at` requests: text, then data) the image is linked at.
+fn prepare_placed(
+    i: usize,
+    slot: Slot,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+    blocks: [(Kind, usize, usize); 2],
+    svc: bool,
+) -> Result<Prepared, StartError> {
+    let (entry, start) = validate(img, &slot).map_err(StartError::Image)?;
     let block = heap::block_len(grant.limits.heap_max).map_err(|_| StartError::Heap)?;
     if !heap::sd_fits(grant.limits.heap_max, grant.origin) {
         return Err(StartError::HeapBudget);
     }
-    // the quota is the group's blocks plus the heap block, exactly: a second heap block is over it
-    // text and data blocks, each its own size class for a system place (#789)
+    // the quota is the blocks plus the heap block, exactly: a second heap block is over it; text and data are each
+    // their own size class for a system place (#789)
     psram::set_quota(i, slot.len + slot.data_len + block.unwrap_or(0))?;
     let viewed = (|| {
         // the heap block first: a start it refuses (`Dirty`, its range waits for the scrub) takes nothing else
@@ -109,8 +137,8 @@ pub fn prepare_with(
             Some(len) => Some(heap_block(i, len, &grant)?),
             None => None,
         };
-        let (hx, _) = psram::alloc_at(i, Kind::Exec, place.text, place.text_len)?;
-        let (hd, _) = psram::alloc_at(i, Kind::Data, place.data, place.data_len)?;
+        let (hx, _) = psram::alloc_at(i, blocks[0].0, blocks[0].1, blocks[0].2)?;
+        let (hd, _) = psram::alloc_at(i, blocks[1].0, blocks[1].1, blocks[1].2)?;
         if !psram::load_image(i, hx, img) {
             return Err(StartError::Code);
         }
@@ -127,7 +155,7 @@ pub fn prepare_with(
     match viewed {
         Ok((view, heap)) => {
             let abi = lichen_kcore::image::header_abi(img).unwrap_or(0);
-            Ok(Prepared { name, abi, grant, slot, entry, heap, image_len: img.len(), view })
+            Ok(Prepared { name, abi, grant, slot, entry, heap, image_len: img.len(), view, svc })
         }
         Err(e) => {
             // Never in a view: release_owner frees at once (no hart to wait for).
@@ -177,6 +205,50 @@ pub fn start_boot(
     }
     book().started_at_boot(i)?;
     Ok(())
+}
+
+/// Before OP_PROCS: start the verified, flat service image `img` as process `i` at system place `place`, straight in
+/// core 1's table `k`. Returns the endpoint id and pid core 0 binds the service id to (`ipc::serve::bind`).
+#[cfg_attr(feature = "test-apps", allow(dead_code))]
+pub fn start_boot_service(
+    k: &mut Kernel,
+    i: usize,
+    place: usize,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+) -> Result<(u32, u32), StartError> {
+    let p = retrying(BOOT_WAIT_MS, || {
+        book().begin_group(i, 0)?;
+        prepare_system(i, place, name, img, grant).inspect_err(|_| {
+            let _ = book().start_failed(i);
+        })
+    })?;
+    if loader::install(k, i, p, [0; 4]).is_err() {
+        crate::kprintln!("KERNEL: core 1's slot {i} refused a boot start: halting");
+        platform::exit(4);
+    }
+    book().started_at_boot(i)?;
+    loader::receive_end(k, i).ok_or(StartError::Alloc(Error::BadHandle))
+}
+
+/// On the running core 1: start service process `i` from a verified, flat image (prepared here, installed there at its
+/// next trap, OP_START). The reply carries its endpoint and pid (`Event::Service`). One attempt, never a wait
+/// (invariant 12): `LifeError::Busy` (the place is not reaped yet) and `Alloc(Dirty)` are "not yet" for the caller.
+#[cfg_attr(feature = "test-apps", allow(dead_code))]
+pub fn start_service(
+    l: &mut Link,
+    i: usize,
+    place: usize,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+) -> Result<(), StartError> {
+    book().begin_group(i, 0)?;
+    let p = prepare_system(i, place, name, img, grant).inspect_err(|_| {
+        let _ = book().start_failed(i);
+    })?;
+    send_start(l, i, p, [0; 4])
 }
 
 // prod calls this once its console has run/kill commands (#660-c, W3 D); the check-b lifecycle rows do now.
@@ -279,6 +351,11 @@ fn start_placed(
     let p = prepare_with(i, slot, name, img, grant).inspect_err(|_| {
         let _ = book().start_failed(i);
     })?;
+    send_start(l, i, p, args)
+}
+
+/// Hand `p` to core 1 and ask it to install it (OP_START); the reply books the start.
+fn send_start(l: &mut Link, i: usize, p: Prepared, args: [usize; 4]) -> Result<(), StartError> {
     // From here the view must reach core 1: it was built for hart 1, and only hart 1 can drop it.
     if loader::post(i, p).is_err() {
         crate::kprintln!("KERNEL: hand-off cell {i} taken while its place was free: halting");
@@ -331,6 +408,8 @@ fn after(ms: u64) -> u64 {
 pub enum Event {
     /// OP_START: installed (true) or refused (false: the place goes to its reap).
     Started(usize, bool),
+    /// OP_START of a service: installed, with its endpoint id and pid for the router.
+    Service(usize, u32, u32),
     /// OP_KILL: core 1's answer (`life::CTL_*`).
     Kill(usize, u32),
     Snap(Snap),
@@ -342,7 +421,10 @@ pub enum Event {
 pub fn on_reply(m: Msg) -> Event {
     let (i, code) = (m.a[0] as usize, m.a[1]);
     match m.op & !smp::REPLY {
-        smp::OP_START if book().started(i, code == CTL_OK, m.seq).is_ok() => Event::Started(i, code == CTL_OK),
+        smp::OP_START if book().started(i, code == CTL_OK, m.seq).is_ok() => match (code == CTL_OK, m.a[2]) {
+            (true, ep) if ep != 0 => Event::Service(i, ep, m.a[3]),
+            (ok, _) => Event::Started(i, ok),
+        },
         smp::OP_KILL => Event::Kill(i, code),
         smp::OP_SNAP => Snap::decode(m.a).map_or(Event::Unknown(m), Event::Snap),
         _ => Event::Unknown(m),
