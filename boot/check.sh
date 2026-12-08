@@ -108,7 +108,19 @@ ratchet() { # ratchet NAME SIZE BASELINE: 1 when SIZE grew, a reminder when it s
   [ "$2" -eq "$3" ] || echo "REMINDER: the $1 stage shrank to $2 B (baseline $3 B): lower $1 in boot/stage-size.txt to $2 (ratchet, #784)"
   return 0
 }
+# stage-size.txt is exactly one `p4 <digits>` and one `c6 <digits>` line (comments and blanks aside): anything else fails
+valid_sizes() { # valid_sizes FILE
+  awk '/^[[:space:]]*(#|$)/ {next} $1=="p4" && $2 ~ /^[0-9]+$/ && NF==2 {p++; next} $1=="c6" && $2 ~ /^[0-9]+$/ && NF==2 {c++; next} {bad++}
+       END {exit !(p==1 && c==1 && !bad)}' "$1"
+}
 baseline() { awk -v k="$1" '$1==k {print $2}' stage-size.txt; }
+SZT=$(mktemp)
+printf 'p4 1\nc6 2\n' >"$SZT"; valid_sizes "$SZT" || { echo "guard self-test failed: a good stage-size.txt is refused" >&2; exit 1; }
+for bad in 'p4 1\n' 'p4 1\nc6 2\nc6 3\n' 'p4 1\np4 2\nc6 3\n' 'p4 1\nc6 two\n' 'p4 1\nc6 2 3\n' 'p4 1\nc6 2\nx86 1\n' 'p4 1\nc6 -2\n'; do
+  printf "$bad" >"$SZT"; ! valid_sizes "$SZT" || { echo "guard self-test failed: stage-size.txt accepts $bad" >&2; exit 1; }
+done
+rm -f "$SZT"
+valid_sizes stage-size.txt || { echo "boot/stage-size.txt must hold exactly one 'p4 <bytes>' and one 'c6 <bytes>' line (#784)" >&2; exit 1; }
 # self-test, both directions: growth fails and names the file, a shrink only reminds, equal is silent and passes
 ! ratchet t 101 100 2>/dev/null || { echo "guard self-test failed: the ratchet passes growth" >&2; exit 1; }
 grep -q 'owner-approved commit' <<<"$(ratchet t 101 100 2>&1 || true)" || { echo "guard self-test failed: the growth message" >&2; exit 1; }
@@ -142,12 +154,13 @@ python3 test_stack_check.py >/dev/null || { echo "stack_check.py host tests fail
 # interrupt frame ever nests. The P4 stage keeps 4 KiB of its 24 KiB free, the C6 stage 2 KiB of its 8 KiB.
 P4_STACK=24576 P4_STACK_MARGIN=4096
 SC=(python3 -I stack_check.py "$SYSROOT_BIN/llvm-objdump")
-"${SC[@]}" "$ELF" boot-esp32p4/stack-annotations.txt $((P4_STACK - P4_STACK_MARGIN)) stage_main trap_entry ||
+P4_ROM=0x4fc00000-0x4fc20000 C6_ROM=0x40000000-0x40050000 # the chip ROMs (esp32p4.rom.ld, esp32c6.rom.ld)
+"${SC[@]}" "$ELF" boot-esp32p4/stack-annotations.txt $((P4_STACK - P4_STACK_MARGIN)) $P4_ROM stage_main trap_entry ||
   { echo "the P4 stage's static stack bound leaves under $P4_STACK_MARGIN B of its $P4_STACK B stack, or has an unannotated edge (#784)" >&2; exit 1; }
 # the gate itself: no annotations must fail (the ROM and dyn calls are unlisted), and an impossible limit must fail
-! "${SC[@]}" "$ELF" /dev/null 4096 stage_main trap_entry >/dev/null ||
+! "${SC[@]}" "$ELF" /dev/null 4096 $P4_ROM stage_main trap_entry >/dev/null ||
   { echo "guard self-test failed: the stack gate passes without its annotations" >&2; exit 1; }
-! "${SC[@]}" "$ELF" boot-esp32p4/stack-annotations.txt 64 stage_main trap_entry >/dev/null ||
+! "${SC[@]}" "$ELF" boot-esp32p4/stack-annotations.txt 64 $P4_ROM stage_main trap_entry >/dev/null ||
   { echo "guard self-test failed: the stack gate passes a 64 B limit" >&2; exit 1; }
 # #669: download mode is reached only with the RWDT off (download_reset takes rwdt_off's proof, which only rwdt_off
 # makes), and the no-boot path switches it off before either exit
@@ -179,6 +192,10 @@ cargo build --locked -q --release -p boot-esp32c6 --features verbose --target $T
 C6VERBOSE=target/c6stage-verbose/$TARGET/release/boot-esp32c6
 has "$C6VERBOSE" 'stack: used ' || { echo "guard self-test failed: the C6 verbose build has no stack report" >&2; exit 1; }
 ! has "$C6ELF" 'stack: used ' || { echo "the C6 production stage carries the verbose stack report (#784)" >&2; exit 1; }
+# pack-c6.sh refuses the verbose stage (no flash or release image of it) unless --bench says load-ram, and still packs production
+! ./pack-c6.sh "$C6VERBOSE" target/c6stage/stage-c6-verbose.bin 2>/dev/null || { echo "pack-c6.sh packed a verbose C6 stage without --bench" >&2; exit 1; }
+[ ! -e target/c6stage/stage-c6-verbose.bin ] || { echo "a verbose C6 image exists without --bench" >&2; exit 1; }
+./pack-c6.sh --bench "$C6VERBOSE" target/c6stage/stage-c6-verbose-bench.bin >/dev/null || { echo "pack-c6.sh --bench failed on the verbose stage" >&2; exit 1; }
 C6OUT=target/c6stage/stage-c6.bin
 ./pack-c6.sh "$C6ELF" "$C6OUT"
 ./pack-c6.sh target/c6stage-dio/$TARGET/release/boot-esp32c6 target/c6stage/stage-c6-dio.bin
@@ -200,9 +217,9 @@ C6_BASE=$(baseline c6)
 [ -n "$C6_BASE" ] || { echo "no c6 baseline in boot/stage-size.txt" >&2; exit 1; }
 ratchet c6 "$C6SIZE" "$C6_BASE" || exit 1
 # and its stack, the same strict gate (2 KiB of its 8 KiB kept free)
-"${SC[@]}" "$C6ELF" boot-esp32c6/stack-annotations.txt $((8192 - 2048)) stage_main trap_entry ||
+"${SC[@]}" "$C6ELF" boot-esp32c6/stack-annotations.txt $((8192 - 2048)) $C6_ROM stage_main trap_entry ||
   { echo "the C6 stage's static stack bound leaves under 2048 B of its 8192 B stack, or has an unannotated edge (#784)" >&2; exit 1; }
-! "${SC[@]}" "$C6ELF" /dev/null 6144 stage_main trap_entry >/dev/null ||
+! "${SC[@]}" "$C6ELF" /dev/null 6144 $C6_ROM stage_main trap_entry >/dev/null ||
   { echo "guard self-test failed: the C6 stack gate passes without its annotations" >&2; exit 1; }
 grep -q 'pub const STAGE_SLOT: u32 = 0x8000;' boot-core/src/c6.rs || { echo "drift: STAGE_SLOT is no longer 32 KB" >&2; exit 1; }
 grep -q 'STAGE (rwx) : ORIGIN = 0x4086E610, LENGTH = 0xE000' boot-esp32c6/link.ld &&

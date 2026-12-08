@@ -1,5 +1,5 @@
 # The production stage sizes, packed and unpadded, in bytes (#784). boot/check.sh fails a stage that grows past its
 # line here and reminds you to lower the line when it shrinks. Raising a number needs an owner-approved commit that
 # changes this file and says why. p4: ./pack.sh of the default build; c6: pack-c6.sh of the default build.
-p4 21184
+p4 21232
 c6 15264

@@ -215,6 +215,33 @@ mod tests {
     }
 
     /// The stage's stamp as the stage printed it before #784 (golden lines: width, padding, separators, the `p4.0` tag).
+    /// #784 L5: the contract `emit_stage` relies on, against the real `Stamper`: the console stamps from `put`, the stamp
+    /// is written through that same `put`, and a record gets its prefix exactly once (the re-entered `put` finds the
+    /// line already started).
+    #[test]
+    fn a_stamping_console_prefixes_each_record_once() {
+        struct Stamped {
+            out: String,
+            stamper: Stamper,
+            stamps: usize,
+        }
+        impl crate::console::Console for Stamped {
+            fn put(&mut self, b: u8) {
+                if self.stamper.begin(b) {
+                    self.stamps += 1;
+                    emit_stage(self, 12, 345_678);
+                }
+                self.out.push(b as char);
+            }
+        }
+        let mut c = Stamped { out: String::new(), stamper: Stamper::new(), stamps: 0 };
+        crate::console::Console::puts(&mut c, "hello 123\n\nworld\n");
+        crate::console::Console::dec(&mut c, 7);
+        crate::console::Console::line(&mut c, " x");
+        assert_eq!(c.stamps, 3, "{}", c.out); // hello, world, the dec line; the blank line stays blank
+        assert_eq!(c.out, "[    12.345678] p4.0 hello 123\n\n[    12.345678] p4.0 world\n[    12.345678] p4.0 7 x\n");
+    }
+
     #[test]
     fn the_stage_prefix_golden_lines() {
         for (secs, frac, want) in [

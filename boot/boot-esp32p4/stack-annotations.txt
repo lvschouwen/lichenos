@@ -1,20 +1,31 @@
 # The edges stack_check.py cannot follow in the P4 stage (#784), one per line: kind | function regex | argument, then the
-# reason after '#'. A function with an unlisted indirect call, an unlisted call-graph cycle or a stale line here fails
-# boot/check.sh. The ROM rows are ASSUMPTIONS (the ROM's stack use is not in the ELF): the verbose build reports the
-# measured high water of the stack (bench row) and must stay below the limit with these allowances included.
+# reason after '#'. A function with an unlisted indirect call, an unlisted call-graph cycle, a ROM annotation whose
+# call target is not a constant in the ROM range, or a stale line here fails boot/check.sh. The ROM rows are
+# ASSUMPTIONS (the ROM's stack use is not in the ELF): the verbose build reports the measured high water of the stack
+# (bench row) and must stay below the limit with these allowances included. Patterns are exact where they can be.
 
 # `tick: &mut dyn FnMut()` is hw::rwdt_feed; its vtable is the only one in .rodata (stack_check.py's address-taken scan),
 # so the verify closure's vtable `jalr`s can reach only the two rwdt_feed entries.
 indirect-dyn | 4boot6select | rwdt_feed
 
-# Calls of the chip ROM at fixed addresses (esp32p4.rom.ld): rtc_get_reset_reason, Cache_* writeback/invalidate,
-# esp_rom_spiflash_config_param/read, software_reset; and hw::jump's call of the trampoline copy in the handoff page,
-# which runs on its own stack there (0 bytes of this one). 1 KiB per ROM call, to be confirmed by the bench row.
-indirect-rom | esp32p44boot$ | 1024
-indirect-rom | esp32p47no_boot$ | 1024
-indirect-rom | 5flash9FlashRead4read | 1024
+# Calls of the chip ROM at fixed addresses (esp32p4.rom.ld: rtc_get_reset_reason 0x4fc00018, Cache_* 0x4fc003e4,
+# esp_rom_spiflash_config_param/read, software_reset 0x4fc00094): each call's target register must be a lui/addi
+# constant in 0x4fc00000..0x4fc20000 in the function. 1 KiB of ROM stack per call, to be confirmed by the bench row.
+indirect-rom | 12boot_esp32p44boot$ | 1024
+indirect-rom | 12boot_esp32p47no_boot$ | 1024
+indirect-rom | 8RomFlashNtNtCs7nuViJ2RMVi_9boot_core5flash9FlashRead4read$ | 1024
 indirect-rom | ^stage_main$ | 1024
-indirect-rom | ^OUTLINED_FUNCTION_ | 1024
+# hw::jump calls the trampoline copy in the handoff page through a pointer that is a runtime address, not a constant:
+# one such call in boot(); that code runs on its own stack there and never returns (0 bytes of this one).
+indirect-handoff | 12boot_esp32p44boot$ | 1
+
+# Compiler-outlined fragments: the ROM function pointer is a register the callers load (a ROM constant there).
+# 1 KiB of ROM stack assumed per fragment. A rebuild that renumbers the fragments fails here and is re-read, on purpose.
+indirect-caller | ^OUTLINED_FUNCTION_0$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_2$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_3$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_4$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_5$ | 1024
 
 # stamp() prints the prefix through Uart::put, but Stamper::begin has marked the line started before stamp() runs, so
 # the re-entered put does not stamp again: a cycle of at most one put + raw_put (two 16 B frames) above the chain.

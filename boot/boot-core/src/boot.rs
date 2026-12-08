@@ -82,6 +82,9 @@ pub fn select<F: FlashRead, C: Console>(
     })?;
     if VERBOSE {
         print_table(con, &table);
+    } else if !table.md5_checked {
+        // a rejection-class diagnostic (the table's integrity entry is missing), so production keeps it
+        con.line("table has no md5 entry");
     }
     check_capacity(con, &table, cfg.jedec)?;
     let layout_id = if layout::matches(&table) { layout::LAYOUT_ID } else { 0 };
@@ -629,6 +632,24 @@ mod tests {
         ] {
             assert_eq!(t.contains(dropped), VERBOSE, "{dropped:?} is a verbose line: {t}");
         }
+    }
+
+    /// #784 L4: a table without its MD5 entry still boots (old tables) and says so in production too.
+    #[test]
+    fn a_table_without_an_md5_entry_is_reported_in_every_build() {
+        let a = kernel(1);
+        let b = kernel(2);
+        let mut t = layout::table_bytes();
+        let at = t.windows(2).position(|w| w == [0xEB, 0xEB]).unwrap();
+        t[at..at + 32].fill(0xFF);
+        let f = VecFlash::sparse(0x43_0000, &[(0x8000, &t), (0x9000, &[0xFF; 72]), (0x1_0000, &a), (0x21_0000, &b)]);
+        let (r, log) = run(&mut { f }, 0);
+        assert!(r.is_ok(), "{log}");
+        assert!(log.contains("table has no md5 entry"), "{log}");
+        assert!(!log.contains("table md5 ok"), "{log}");
+        // with its entry the production log carries neither line
+        let (_r, log) = run(&mut v3(&a, &b, None), 0);
+        assert!(!log.contains("table has no md5 entry"), "{log}");
     }
 
     #[test]

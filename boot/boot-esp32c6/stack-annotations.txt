@@ -1,13 +1,16 @@
 # The edges stack_check.py cannot follow in the C6 stage (#784); see boot-esp32p4/stack-annotations.txt for the format.
-# Every one is a call into the C6 ROM at a fixed address (esp32c6.rom.ld: rtc_get_reset_reason, ets_update_cpu_frequency,
-# esp_rom_spiflash_* and the cache/MMU helpers) or the final jump to the kernel. The ROM rows are ASSUMPTIONS of 1 KiB
-# per call chain, to be confirmed by the verbose build's stack high-water report on the bench.
-indirect-rom | esp32c613map_and_check$ | 1024
-indirect-rom | esp32c64boot$ | 1024
-indirect-rom | 3xip10unmap_with$ | 1024
-indirect-rom | 3xip5unmap$ | 1024
-indirect-rom | 5flash9FlashRead4read | 1024
+# Every ROM call target must be a lui/addi constant in 0x40000000..0x40050000 (esp32c6.rom.ld: rtc_get_reset_reason
+# 0x40000018, ets_update_cpu_frequency 0x40000048, esp_rom_spiflash_* 0x40000110.., cache/MMU helpers 0x4000064c/0x40000690).
+# 1 KiB of ROM stack per call is an ASSUMPTION, to be confirmed by the verbose build's stack high-water report.
+indirect-rom | 12boot_esp32c613map_and_check$ | 1024
+indirect-rom | 12boot_esp32c64boot$ | 1024
+indirect-rom | 12boot_esp32c63xip10unmap_with$ | 1024
+indirect-rom | 12boot_esp32c63xip5unmap$ | 1024
+indirect-rom | 5flash9FlashRead4read$ | 1024
 indirect-rom | ^stage_main$ | 1024
-indirect-rom | ^OUTLINED_FUNCTION_ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_0$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_1$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_2$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_4$ | 1024
 # c6_jump: `jr a2` into the kernel, the end of the stage (no return, nothing is called from this stack afterwards)
-indirect-rom | ^c6_jump$ | 0
+indirect-handoff | ^c6_jump$ | 1
