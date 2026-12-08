@@ -308,8 +308,8 @@ extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
             (&raw const (*kp).names).read(),
         )
     };
-    // SAFETY: as above; a bitwise copy of the scheduler state (no Drop) only to ask it which thread ran.
-    let current = unsafe { core::mem::ManuallyDrop::new((&raw const (*kp).sched).read()) }.current();
+    // SAFETY: as above; reads only the scheduler's `current` field (a Tid at Sched::CURRENT_OFFSET), no copy of the rest.
+    let current: Tid = unsafe { (&raw const (*kp).sched).cast::<u8>().add(Sched::CURRENT_OFFSET).cast::<Tid>().read() };
     let mut con = hw::Uart;
     con.puts("\nc6 FAULT ");
     match guard::guard_of(&guards[..n_guards.min(guards.len())], mtval) {
