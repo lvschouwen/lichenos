@@ -31,11 +31,6 @@ compile_error!("display-bench is its own bench image: not with check, health-ben
     any(feature = "check", feature = "gfx-bench", feature = "display-bench", feature = "health-bench")
 ))]
 compile_error!("compositor-bench is its own bench image: not with check, gfx-bench, display-bench or health-bench");
-#[cfg(all(
-    feature = "ring-probe",
-    any(feature = "check", feature = "compositor-bench", feature = "gfx-bench", feature = "display-bench")
-))]
-compile_error!("ring-probe is its own bench image: not with check, compositor-bench, gfx-bench or display-bench");
 
 mod console;
 mod global;

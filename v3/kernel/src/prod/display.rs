@@ -97,7 +97,7 @@ pub(super) fn frames() -> u32 {
 
 /// Run `f` on both framebuffers while scan-out runs (#632 ring probe, which owns both at boot). The same rules as
 /// `with_live`.
-#[cfg(any(feature = "ring-probe", feature = "compositor-bench"))]
+#[cfg(feature = "compositor-bench")]
 pub(super) fn with_both<R>(f: impl FnOnce(&mut ScanoutBuf, &mut ScanoutBuf) -> R) -> Option<R> {
     // SAFETY: as `with_live`; FB and FB1 are two statics, so the two `&mut` are distinct.
     unsafe {
@@ -186,8 +186,7 @@ fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
 
 /// Claim, draw and check the framebuffer; the scan-out source if all of it held.
 fn framebuffer() -> Option<video::Source> {
-    #[allow(unused_mut)] // FB1 is written only by the ring probe
-    let [mut fb, mut fb1] = claim()?;
+    let [mut fb, fb1] = claim()?;
     if let Err(why) = paint(&mut fb) {
         kcheck!("disp.fb", Fail, "{why}");
         return None;
@@ -207,12 +206,10 @@ fn framebuffer() -> Option<video::Source> {
     if !ok {
         return None;
     }
-    #[cfg(not(any(feature = "ring-probe", feature = "compositor-bench")))]
+    #[cfg(not(feature = "compositor-bench"))]
     let src = video::Source::from(&fb);
     #[cfg(feature = "compositor-bench")]
     let src = ring(&mut fb)?;
-    #[cfg(feature = "ring-probe")]
-    let src = super::ringprobe::ring(&mut fb, &mut fb1)?;
     // SAFETY: core 0 at boot, the only access to FB and FB1 so far.
     unsafe {
         *FB.get() = Some(fb);

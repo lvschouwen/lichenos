@@ -31,8 +31,6 @@ mod gfxbench;
 #[cfg(feature = "gfx-bench")]
 mod gfxhammer;
 mod procmgr;
-#[cfg(feature = "ring-probe")]
-mod ringprobe;
 mod serve;
 mod status;
 

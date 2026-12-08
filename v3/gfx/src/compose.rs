@@ -217,8 +217,6 @@ pub struct Compositor {
     damage: [Damage; 2],
     /// Presents so far: the frame number a present answers.
     presents: u32,
-    /// Buffers damage is booked to: 2 when double-buffered, 1 when one buffer is both drawn and scanned out.
-    buffers: usize,
     /// How surface pictures are stored (`Layout`).
     layout: Layout,
 }
@@ -243,33 +241,10 @@ impl Default for Compositor {
 impl Compositor {
     /// Double-buffered: both buffers start damaged whole (what is in them is not the compositor's).
     pub const fn new() -> Compositor {
-        Compositor::with_buffers(2)
-    }
-
-    /// Single-buffered (#632: no flip yet): only buffer 0 is booked and composed; the scanned-out buffer is drawn into,
-    /// so a compose may tear for one frame.
-    pub const fn single() -> Compositor {
-        Compositor::with_buffers(1)
-    }
-
-    const fn with_buffers(buffers: usize) -> Compositor {
         let mut whole = Damage::EMPTY;
         (whole.rects[0], whole.n) = (Rect::SCREEN, 1);
-        let mut damage = [whole; 2];
-        if buffers == 1 {
-            damage[1] = Damage::EMPTY;
-        }
-        let slots = [None; SURFACES];
-        Compositor {
-            slots,
-            order: [0; SURFACES],
-            n: 0,
-            next_id: 1,
-            damage,
-            presents: 0,
-            buffers,
-            layout: Layout::Upright,
-        }
+        let (slots, damage) = ([None; SURFACES], [whole; 2]);
+        Compositor { slots, order: [0; SURFACES], n: 0, next_id: 1, damage, presents: 0, layout: Layout::Upright }
     }
 
     /// The same compositor with surface pictures stored in `layout`.
@@ -284,7 +259,7 @@ impl Compositor {
 
     fn book(&mut self, r: Rect) {
         let r = r.intersect(&Rect::SCREEN);
-        self.damage[..self.buffers].iter_mut().for_each(|d| d.add(r));
+        self.damage.iter_mut().for_each(|d| d.add(r));
     }
 
     /// A new surface of `w x h` for `owner` at the screen's top-left, on top of the others, hidden until presented.
@@ -990,21 +965,6 @@ mod tests {
             out.push(px);
         }
         assert!(out[0] == out[1], "upright and panel layouts differ on the glass");
-    }
-
-    #[test]
-    fn a_single_buffered_compositor_books_buffer_0_only() {
-        let mut c = Compositor::single();
-        assert!(c.dirty(0) && !c.dirty(1));
-        let a = c.create(1, 10, 10).unwrap();
-        c.present(a, 1).unwrap();
-        let pic = picture(10, 10, 0x1234);
-        let mut px = vec![SENTINEL; (WIDTH * HEIGHT) as usize];
-        c.compose(0, &mut frame(&mut px), |_| Some(&pic[..]));
-        assert_eq!(at(&px, 3, 4), pic[43]);
-        c.damage(a, 1, Rect::new(0, 0, 1, 1)).unwrap();
-        c.present(a, 1).unwrap();
-        assert!(c.dirty(0) && !c.dirty(1), "buffer 1 never collects damage it would never repaint");
     }
 
     #[test]

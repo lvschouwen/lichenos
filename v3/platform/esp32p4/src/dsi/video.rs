@@ -214,7 +214,7 @@ impl Source {
     pub const fn items(&self) -> u32 {
         self.items
     }
-    /// List mode from `fb`'s ring item (#632 probe; `ScanoutBuf::write_lli` wrote it and the kernel wrote it back).
+    /// List mode from `fb`'s ring (#632; `ScanoutBuf::write_ring` wrote it and the kernel wrote it back).
     pub fn ring(fb: &crate::dma::ScanoutBuf) -> Source {
         Source { lli: fb.addr().get() + crate::dma::LLI_OFF, ..Source::from(fb) }
     }

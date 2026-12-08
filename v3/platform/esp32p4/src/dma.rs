@@ -331,19 +331,6 @@ impl ScanoutBuf {
         }
         n
     }
-    /// Write this buffer's scan-out ring item (#632 probe) at `LLI_OFF`: a frame from the buffer at `src`, then the item
-    /// of the buffer at `next` (both `addr()` of a `ScanoutBuf`). Through the cached alias: the caller writes
-    /// `[LLI_OFF, LLI_OFF + LLI_BYTES)` back before the engine may fetch it.
-    ///
-    /// # Safety
-    /// PSRAM is up and the region mapped; the slack holds nothing else.
-    pub unsafe fn write_lli(&mut self, src: FbAddr, next: FbAddr) {
-        let w = crate::dsi::video::lli_words(src.0, next.0 + LLI_OFF, FRAME_BYTES / 8);
-        let p = (self.addr + LLI_OFF) as *mut u32;
-        for (i, v) in w.iter().enumerate() {
-            core::ptr::write_volatile(p.add(i), *v);
-        }
-    }
     /// Write the double-buffer ring (#632) into this buffer's slack: `RING` items, each a frame from the buffer at `src`
     /// (`addr()` of a `ScanoutBuf`), valid, chained in a circle. Through the cached alias: the caller writes
     /// `[LLI_OFF, LLI_OFF + RING_BYTES)` back. Rewriting it is the flip (and the re-arm): the engine fetches each item

@@ -60,8 +60,6 @@ step "release build: esp32p4 c6-dev (the #720 C6 dev image: c6 info, write c6img
 ./build.sh esp32p4 c6-dev
 step "release build: esp32p4 compositor-bench (the #632 compositor bench image)"
 ./build.sh esp32p4 compositor-bench
-step "release build: esp32p4 ring-probe (the #632 list-mode flip probe image)"
-./build.sh esp32p4 ring-probe
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -98,7 +96,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,ring-probe; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -278,7 +276,7 @@ if ! grep -q 'compositor::poll' <<<"$cb_nm" ||
   exit 1
 fi
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
-  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-ring-probe; do
+  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -Eq "$cb_syms" <<<"$k_nm" || grep -aq "$cb_text" target/lichen/esp32p4/$k.bin; then
@@ -287,25 +285,6 @@ for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-ben
   fi
 done
 echo "compositor-bench: only in kernel-compositor-bench"
-
-step "ring-probe stays out of every other image (#632)"
-rp_syms='ringprobe::run'
-rp_text='items valid after:'
-rp_nm=$("$NM" -C target/lichen/esp32p4/kernel-ring-probe.elf)
-if ! grep -q "$rp_syms" <<<"$rp_nm" || ! grep -aq "$rp_text" target/lichen/esp32p4/kernel-ring-probe.bin; then
-  echo "guard self-test failed: kernel-ring-probe shows no ringprobe::run symbol or text" >&2
-  exit 1
-fi
-for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
-  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench; do
-  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
-  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
-  if grep -q "$rp_syms" <<<"$k_nm" || grep -aq "$rp_text" target/lichen/esp32p4/$k.bin; then
-    echo "ring-probe code in $k" >&2
-    exit 1
-  fi
-done
-echo "ring-probe: only in kernel-ring-probe"
 
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.
@@ -340,12 +319,12 @@ echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench and kernel-c6-dev; 64 
 
 step "image check (RAM-only, inside the limits), both profiles"
 for k in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-ring-probe; do
+  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
-    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] || [ $k = kernel-ring-probe ]; then limit=(--prod); fi
+    [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ]; then limit=(--prod); fi
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
@@ -362,7 +341,7 @@ python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/li
 # in the check images (a renamed vector must fail, rev-628d L1); the prod-like images have no trap_entry (#731).
 step "stack depth per image"
 for img in kernel kernel-check-a kernel-check-b kernel-probe-622 kernel-health-bench kernel-crash-test \
-  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-ring-probe; do
+  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench; do
   case $img in kernel-check-a | kernel-check-b | kernel-probe-622) te=trap_entry=4096 ;; *) te= ;; esac
   python3 -I tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" target/lichen/esp32p4/$img.elf \
     kmain+trap_handler=16384 kmain1+trap_handler=8192 $te

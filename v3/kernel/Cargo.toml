@@ -67,9 +67,6 @@ c6-dev = ["esp32p4", "boot-core/c6img"]
 # The #632 compositor bench (prod + this, `./build.sh esp32p4 compositor-bench`, never release): the compositor with two
 # in-kernel test clients on the framebuffer in place of the status screen, as PERF lines and CHECK rows. Load-ram only.
 compositor-bench = ["esp32p4"]
-# The #632 flip probe (c) (prod + this, `./build.sh esp32p4 ring-probe`, never release): scan-out in DW-GDMA list mode
-# over a ring of two items (one in each framebuffer's slack), then flips by rewriting the items in memory. Load-ram only.
-ring-probe = ["esp32p4"]
 
 [dependencies]
 # The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates), and
