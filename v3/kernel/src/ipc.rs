@@ -74,11 +74,16 @@ struct Hub {
 
 /// The in-kernel services: the echo test service in check builds and on qemu-virt; prod carries no test service (its
 /// router answers SVC_CONNECT(ECHO) as for any absent service) but the input service (#633), whose first client starts
-/// the keyboard (`prod::input`). The check images do not hold it: check-a has no room, and kcore's tests drive it.
+/// the keyboard (`prod::input`), and the system service (#757, `prod::system`), nested in
+/// `lichen_kcore::svcpair::Pair` (more nest beside them). The check images do not hold them: check-a has no room, and
+/// kcore's tests drive them.
 #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
 type Svc = Echo;
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
-type Svc = lichen_kcore::inputipc::InputIpc<lichen_kcore::keymap::Badge, INPUT_CLIENTS>;
+type Svc = lichen_kcore::svcpair::Pair<
+    lichen_kcore::inputipc::InputIpc<lichen_kcore::keymap::Badge, INPUT_CLIENTS>,
+    crate::prod::system::SystemHub,
+>;
 /// Processes that may use the input service at once.
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 pub const INPUT_CLIENTS: usize = 8;
@@ -88,7 +93,10 @@ fn new_svc() -> Svc {
 }
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 fn new_svc() -> Svc {
-    lichen_kcore::inputipc::InputIpc::new(lichen_kcore::keymap::Badge)
+    lichen_kcore::svcpair::Pair::new(
+        lichen_kcore::inputipc::InputIpc::new(lichen_kcore::keymap::Badge),
+        crate::prod::system::SystemHub,
+    )
 }
 /// Uninitialised in .bss (the router's const form is not all zero bytes, it would take 1.2 KB of the loaded image):
 /// written at its first use.
@@ -512,7 +520,7 @@ pub mod serve {
             return 0;
         }
         // SAFETY: as `request`.
-        unsafe { hub() }.svc.clients()
+        unsafe { hub() }.svc.a.clients()
     }
 
     /// The serve pass: the clock and the compositor's focus owner (a pid) in, hold-Esc out (true: the shell takes focus
@@ -528,13 +536,13 @@ pub mod serve {
         }
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
-        let reclaim = hub.svc.update(now_ms, owner).reclaim;
+        let reclaim = hub.svc.a.update(now_ms, owner).reclaim;
         while let Some(e) = next() {
-            hub.svc.feed(e);
+            hub.svc.a.feed(e);
         }
         // The driver's queue was full at some point: a release may have been lost with the events it dropped.
         if crate::input::take_overflow() {
-            hub.svc.keys_lost();
+            hub.svc.a.keys_lost();
         }
         reclaim
     }

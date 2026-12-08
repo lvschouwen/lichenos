@@ -74,6 +74,7 @@ pub(super) fn load_apps() -> usize {
 /// Core 0, from `serve`: core 1 reported process `i`'s end (already printed). Its place goes to the reaper.
 pub(super) fn ended(i: usize, end: End) {
     crate::diag::on_end(i, end);
+    super::system::note_end(&end);
     reaper::ended(i, end);
 }
 

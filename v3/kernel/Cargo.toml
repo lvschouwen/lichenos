@@ -67,6 +67,11 @@ c6-dev = ["esp32p4", "boot-core/c6img"]
 # The #632 compositor bench (prod + this, `./build.sh esp32p4 compositor-bench`, never release): the compositor with two
 # in-kernel test clients on the framebuffer in place of the status screen, as PERF lines and CHECK rows. Load-ram only.
 compositor-bench = ["esp32p4"]
+# The #757 settings dev image (prod + this, `./build.sh esp32p4 sys-dev`, a dev kernel for a slot, never the prod
+# image): the `setting get|set <key> [<value>] [caps=<hex>]` console commands, sent to the system service from a
+# synthetic connection with the caps named. check.sh keeps its symbols and texts out of every other image. Not with
+# c6-dev (both read UART0).
+sys-dev = ["esp32p4"]
 
 [dependencies]
 # The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates), and

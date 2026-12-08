@@ -98,6 +98,9 @@ mod prod;
 // commands info, write c6img, status and sdio. Never in a check image.
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod c6;
+// The settings dev commands (#757, `sys-dev` image only; the file gates itself).
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+mod sysdev;
 
 // check: the isolation harness (#607, #613) on both platforms, and the ESP32-P4 bring-up rows with their own trap
 // path (mtrap), process stages and bench operations. Never in prod.

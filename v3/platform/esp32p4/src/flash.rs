@@ -12,8 +12,9 @@
 //! clock (at most `MAX_SPI_MHZ`, computed from the flash core clock it reads, so neither the ROM's DIO setup nor the
 //! kernel's clock switch matters), and restores them afterwards.
 //!
-//! Writes outside bootstate A/B (0x9000..0xB000) stop at an assert (release builds too) in the innermost functions that
-//! issue 0x20 and 0x02; sysdata and crash are allowed only once `ALLOW_SYSDATA_CRASH` is switched on.
+//! Writes outside bootstate A/B (0x9000..0xB000) and the writable places of the sysdata sector map
+//! (`lichen_kcore::sysdata`, #757) stop at an assert (release builds too) in the innermost functions that issue 0x20
+//! and 0x02. The rest of sysdata and the whole crash partition stay refused.
 //!
 //! Everything that runs during an operation lives in `.text.ram.flash` (L2MEM, never flash or PSRAM): the
 //! transaction, the waits and the guards are `#[inline(never)]` there, and the register accessors are inlined.
@@ -23,6 +24,7 @@ use boot_core::bootstate_write::FlashWrite;
 use boot_core::flash::{FlashError, FlashRead};
 use boot_core::layout::{self, Part};
 use core::sync::atomic::{AtomicBool, Ordering};
+use lichen_kcore::sysdata;
 
 /// DR_REG_FLASH_SPI1_BASE: DR_REG_HPPERIPH0_BASE 0x5000_0000 + 0x8D000.
 const SPI1: usize = 0x5008_D000;
@@ -84,8 +86,6 @@ const SR_BP: u8 = 0x1C;
 
 /// The SPI1 clock ceiling: slow enough for a plain 0x03 read on any part, no input timing to tune.
 pub const MAX_SPI_MHZ: u32 = 20;
-/// sysdata and crash become writable with this (not yet: #665 only allows the range).
-pub const ALLOW_SYSDATA_CRASH: bool = false;
 pub const SECTOR: u32 = 0x1000;
 pub const PAGE: u32 = 256;
 /// W0..W15.
@@ -100,6 +100,8 @@ const ERASE_US: u64 = 2_000_000;
 // The guard's ranges are the #616 layout's; a layout change must not widen what this driver may write.
 const _: () = assert!(layout::BOOTSTATE.offset == 0x9000 && layout::BOOTSTATE.size == 0x2000);
 const _: () = assert!(layout::SYSDATA.offset == 0x41_0000 && layout::CRASH.offset == 0x42_0000);
+// The sector map covers the whole partition, no more.
+const _: () = assert!(layout::SYSDATA.size == sysdata::SECTORS * sysdata::SECTOR);
 
 /// Why the last operation failed (`SpiFlash::last`); the boot-core trait only carries `FlashError`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,14 +124,14 @@ fn inside(p: Part, offset: u32, end: u32) -> bool {
     offset >= p.offset && end <= p.offset + p.size
 }
 
-/// May `[offset, offset + len)` be erased or programmed? Bootstate A/B only (sysdata and crash behind the constant).
+/// May `[offset, offset + len)` be erased or programmed? Bootstate A/B, or one writable place of the sysdata map.
 #[inline(never)]
 #[link_section = ".text.ram.flash"]
 pub fn write_allowed(offset: u32, len: u32) -> bool {
     let Some(end) = offset.checked_add(len) else { return false };
     len > 0
         && (inside(layout::BOOTSTATE, offset, end)
-            || (ALLOW_SYSDATA_CRASH && (inside(layout::SYSDATA, offset, end) || inside(layout::CRASH, offset, end))))
+            || (inside(layout::SYSDATA, offset, end) && sysdata::write_allowed(offset - layout::SYSDATA.offset, len)))
 }
 
 /// A sector erase at `offset`: aligned and writable.
@@ -460,10 +462,13 @@ mod tests {
     }
 
     #[test]
-    fn only_bootstate_is_writable() {
+    fn only_bootstate_and_the_writable_sysdata_places_are_writable() {
         assert!(write_allowed(0x9000, 0x2000));
         assert!(write_allowed(0xA000, 0x1000));
         assert!(write_allowed(0xAFFF, 1));
+        // #757: the install record (sectors 0-1) and the settings log (2-3) of sysdata
+        assert!(write_allowed(0x41_0000, 0x2000) && write_allowed(0x41_2000, 0x2000) && write_allowed(0x41_3FFF, 1));
+        assert!(erase_allowed(0x41_2000) && program_allowed(0x41_3F00, 64));
         for (o, l) in [
             (0x8FFF, 1),         // the partition table's last byte
             (0x8000, 0x1000),    // the partition table
@@ -474,8 +479,13 @@ mod tests {
             (0x2000, 0x6000),    // the stage
             (0x1_0000, 0x100),   // kernel_a
             (0x1_1000, 0x1000),  // v2 phy_init
-            (0x41_0000, 0x1000), // sysdata: not yet
-            (0x42_0000, 0x1000), // crash: not yet
+            (0x41_4000, 0x1000), // sysdata's crash log place: closed
+            (0x41_6000, 0x1000), // sysdata's free sectors
+            (0x41_F000, 0x1000), // sysdata's last sector
+            (0x41_1000, 0x2000), // across the install record and the settings
+            (0x40_F000, 0x2000), // from kernel_b into sysdata
+            (0x42_0000, 0x1000), // crash: closed
+            (0x42_0000, 1),      // crash
             (u32::MAX, 2),       // wraps
             (0xA000, u32::MAX),  // wraps
         ] {

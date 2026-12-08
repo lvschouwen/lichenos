@@ -1,0 +1,59 @@
+# sysdata and the system service (#757)
+
+## The sysdata sector map
+
+`sysdata` is the 64 KB partition at 0x410000 (boot-core `layout::SYSDATA`), sixteen 4 KB sectors. One map owns it
+(`kcore/src/sysdata.rs`): each owner gets a place, every place is a redundant sector pair, and the flash driver's write
+guard (`platform/esp32p4/src/flash.rs`, `write_allowed`) opens exactly the writable places and nothing else of the
+partition. A range across two places is refused even when both are writable.
+
+| sectors | offset in sysdata | place        | writable | owner                                                        |
+|---------|-------------------|--------------|----------|--------------------------------------------------------------|
+| 0, 1    | 0x0000..0x2000    | `C6_INSTALL` | yes      | the C6 install record (#734, `kcore/src/c6mgr/record.rs`)    |
+| 2, 3    | 0x2000..0x4000    | `SETTINGS`   | yes      | the settings log (#757, `kcore/src/settings.rs`)             |
+| 4, 5    | 0x4000..0x6000    | `CRASH_LOG`  | no       | reserved for the crash record should it ever move to flash   |
+| 6..15   | 0x6000..0x10000   | free         | no       | closed until an issue gives them an owner                    |
+
+The crash record itself is unchanged: two LP_STORE words (`kcore/src/crash.rs`). The separate `crash` partition
+(0x420000) stays write-disabled. A kernel user's base is `layout::SYSDATA.offset + <place>.offset()`.
+
+## The settings log
+
+`SETTINGS` holds a CRC'd A/B log. The active sector is the one whose header (magic `LSET`, seq, version, CRC) is
+valid with the higher seq. A SET appends a record (klen, vlen, key, value, CRC32) to it. When the record doesn't fit
+or the tail isn't clean, the SET compacts instead: it erases the other sector, copies the live records and the new
+one (each read back), and writes the new header last. A power cut therefore leaves either the old sector in force or
+the new one complete. A torn append fails its CRC, which ends the scan, and the next SET compacts past it. The host
+tests cut the power at every erase and every 16-byte program step, in both byte orders, and check that every key
+reads its last committed value or the one in flight, and that later SETs survive a reopen.
+
+Keys are 1..=32 bytes of `[a-z0-9._-]`, values 0..=160 bytes. An empty value deletes the key. The store holds at most
+32 live keys (`settings::KEYS`), and a live set larger than one sector is ENOSPC. RAM: a 256-byte index.
+
+## The system service (service 1)
+
+`kcore/src/systemsvc.rs` serves the `svc::system` protocol on the router, glued in `kernel/src/prod/system.rs`
+(`SystemHub`, one static instance). Every request passes `manifest::permits` against the caller's kernel-attested
+caps first. Core apps and SD apps use the same ABI and SDK (`lichen-sdk` `system::System`) and differ only in what
+their origin grants:
+
+- **SETTING_GET:** public keys (`svc::system::PUBLIC_KEYS`) are readable by anyone. Every other key is secret and
+  needs SETTINGS_READ_SECRET. ENOENT for a key that is not set.
+- **SETTING_SET:** needs SETTINGS_WRITE, which is outside the SD ceiling. `radio.*` keys are read-only for every
+  caller (EROFS).
+- **SYSINFO, HEALTH, C6_STATUS, LOG:** need no cap. Health reports 0 where v3 has no reader yet (internal free,
+  temperature, battery), and the C6 reports Off until the manager (#734) is wired into prod.
+- **POWER:** needs POWER. Reboot is booked and carried out 300 ms after the reply. Power-off and sleep are ENOTSUP
+  until #631 adds the hardware path.
+- **UPDATE_STATUS, UPDATE, NET_STATUS, RADIO_STATUS:** ENOTSUP (after the cap check: UPDATE without the cap is EPERM).
+
+## Bench: the `sys-dev` image
+
+`./build.sh esp32p4 sys-dev` builds `kernel-sys-dev.bin`, which is prod plus two console commands. It's a dev image
+and never the prod image; check.sh keeps its symbols and texts out of every other image:
+
+    setting get <key> [caps=<hex>]          -> setting get key=<k> caps=<hex> value=<v>   | ... err=<errno>
+    setting set <key> <value> [caps=<hex>]  -> setting set key=<k> caps=<hex> ok          | ... err=<errno>
+
+Each command goes to the same service entry the router uses, from a synthetic connection holding `caps` (0 by default;
+SETTINGS_WRITE is 0x4, SETTINGS_READ_SECRET 0x80). Prod proves the gate with a real app manifest (#634).
