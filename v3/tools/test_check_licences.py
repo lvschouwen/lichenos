@@ -21,6 +21,22 @@ class SpdxTests(unittest.TestCase):
         self.assertTrue(cl.allowed("(MIT OR Apache-2.0) AND (MIT OR BSD-3-Clause)"))
         self.assertTrue(cl.allowed("(MIT OR Apache-2.0) AND Unicode-3.0"))
 
+    def test_isc_passes_and_other_licences_still_fail(self):
+        # owner decision 2026-12-08 (#735 option A, #761): riscv and riscv-pac, via esp-radio's esp-sync
+        self.assertTrue(cl.allowed("ISC"))
+        self.assertTrue(cl.allowed("ISC AND MIT"))
+        self.assertTrue(cl.allowed("ISC OR GPL-3.0-only"))
+        for other in ("GPL-2.0-only", "GPL-3.0-or-later", "LGPL-2.1-only", "MPL-2.0", "AGPL-3.0-only",
+                      "BSD-3-Clause", "0BSD", "Unlicense", "LicenseRef-Proprietary", "isc", "ISC-like"):
+            self.assertFalse(cl.allowed(other), other)
+        self.assertFalse(cl.allowed("ISC AND MPL-2.0"))
+        meta = {"packages": [
+            {"name": "riscv", "version": "0.15.0", "license": "ISC"},
+            {"name": "m", "version": "1", "license": "MPL-2.0"},
+            {"name": "u", "version": "1", "license": "LicenseRef-Unknown"},
+        ]}
+        self.assertEqual(cl.findings(meta), ["m 1: MPL-2.0", "u 1: LicenseRef-Unknown"])
+
     def test_legacy_slash_and_with(self):
         self.assertTrue(cl.allowed("MIT/Apache-2.0"))
         self.assertTrue(cl.allowed("Apache-2.0 WITH LLVM-exception"))

@@ -67,7 +67,7 @@ sed -i "s|path = \"../lichen-sdk\"|path = \"$PWD/lichen-sdk\"|" "$tmp/app/Cargo.
 (cd "$tmp/app" && CARGO_TARGET_DIR="$OLDPWD/target/oot" cargo build --locked --offline -q --release)
 pack "$PWD/target/oot"
 
-step "licences (MIT or Apache-2.0 only)"
+step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
 python3 -I ../tools/check_licences.py
 (cd examples && python3 -I ../../tools/check_licences.py)
 
