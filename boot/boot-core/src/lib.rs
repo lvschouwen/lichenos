@@ -46,6 +46,7 @@ pub mod mem;
 #[cfg(feature = "loader")]
 pub mod partition;
 pub mod select;
+pub mod stackmark;
 
 #[cfg(test)]
 extern crate std;

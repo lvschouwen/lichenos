@@ -21,6 +21,9 @@ use boot_core::image::{self, ImageError, Loader, VerifyOpts};
 use boot_core::mem::SegClass;
 use hw::Uart;
 
+/// The diagnostic build (#784): the stack high-water report. Off in the production image.
+const VERBOSE: bool = cfg!(feature = "verbose");
+
 core::arch::global_asm!(include_str!("boot.S"));
 
 /// The commit the stage is built from (v3/boot/check.sh exports LICHEN_STAGE_BUILD).
@@ -34,6 +37,9 @@ static mut BOOTINFO: [u8; c6::BOOTINFO_LEN] = [0; c6::BOOTINFO_LEN];
 
 #[no_mangle]
 extern "C" fn stage_main() -> ! {
+    if VERBOSE {
+        hw::stack_paint(); // first, so the high water covers everything the stage runs
+    }
     let t_entry = hw::now_us();
     let wdt_before = hw::wdt_state();
     hw::wdt_init();
@@ -320,6 +326,9 @@ fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
     con.puts(" us, entry ");
     con.hex32(v.entry);
     con.line(", RWDT 10 s for the kernel");
+    if VERBOSE {
+        hw::stack_report(con); // the bench row: the deepest the stage stack got, ROM calls included
+    }
     Uart::drain();
     hw::rwdt_arm(hw::RWDT_HANDOVER_MS);
     info.t_jump_us = hw::now_us();
@@ -465,6 +474,9 @@ extern "C" fn stage_trap(mcause: u32, mepc: u32, mtval: u32) -> ! {
     con.puts(" mtval ");
     con.hex32(mtval);
     con.put(b'\n');
+    if VERBOSE {
+        hw::stack_report(&mut con);
+    }
     Uart::drain();
     hw::rwdt_off();
     park()

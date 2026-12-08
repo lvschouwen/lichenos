@@ -214,6 +214,23 @@ mod tests {
         }
     }
 
+    /// The stage's stamp as the stage printed it before #784 (golden lines: width, padding, separators, the `p4.0` tag).
+    #[test]
+    fn the_stage_prefix_golden_lines() {
+        for (secs, frac, want) in [
+            (0, 0, "[     0.000000] p4.0 "),
+            (0, 4_512, "[     0.004512] p4.0 "),
+            (12, 345_678, "[    12.345678] p4.0 "),
+            (99_999, 999_999, "[ 99999.999999] p4.0 "),
+            (100_000, 1, "[100000.000001] p4.0 "),
+            (1_234_567, 10, "[1234567.000010] p4.0 "),
+        ] {
+            let mut b = Buf(String::new());
+            emit_stage(&mut b, secs, frac);
+            assert_eq!(b.0, want);
+        }
+    }
+
     #[test]
     fn the_stage_prefix_is_the_kernel_prefix() {
         // every digit-count boundary of both fields, and a sweep

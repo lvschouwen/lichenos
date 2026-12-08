@@ -15,3 +15,5 @@ boot-core = { path = "../boot-core" }
 [features]
 # Bench comparison and discovery build (check.sh builds it as target/c6stage/stage-c6-dio.bin): never write the status register, stay on DIO 80 with reason=forced.
 dio = []
+# The diagnostic build (#784, load-ram only): the stack high-water report before the hand-off and on the trap path.
+verbose = []

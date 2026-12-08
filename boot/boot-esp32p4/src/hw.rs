@@ -496,6 +496,7 @@ const MAP_L1_ICACHE: u32 = 0b11;
 extern "C" {
     static _stage_start: u8;
     static _stack_top: u8;
+    static _stack_bottom: u8;
     static lboot_tramp_start: u8;
     static lboot_tramp_end: u8;
     fn lboot_dcache_writeback(addr: u32, size: u32) -> u32;
@@ -603,4 +604,27 @@ pub fn print_pmp_pma<C: Console>(con: &mut C) {
         "0xbdc", "0xbdd", "0xbde", "0xbdf"
     );
     print_row(con, "pmaaddr ", &v);
+}
+
+// ---- stack high water (verbose build only, #784) ----
+/// Paint the unused stack with `stackmark::PATTERN`, from its bottom up to `GAP` below the current sp.
+pub fn stack_paint() {
+    let sp: usize;
+    // SAFETY: reads sp, no memory effect.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let end = sp.saturating_sub(boot_core::stackmark::GAP) & !3;
+    let mut a = &raw const _stack_bottom as usize;
+    while a < end {
+        // SAFETY: the stack's own bytes below every live frame (link.ld .stack), word aligned.
+        unsafe { core::ptr::write_volatile(a as *mut u32, boot_core::stackmark::PATTERN) };
+        a += 4;
+    }
+}
+
+/// Print the stack high water: how much of the paint is still whole.
+pub fn stack_report<C: Console>(con: &mut C) {
+    let (bottom, top) = (&raw const _stack_bottom as usize, &raw const _stack_top as usize);
+    // SAFETY: word reads of the stack's own bytes (link.ld .stack); the frames above are live but only read.
+    let words = (bottom..top).step_by(4).map(|a| unsafe { core::ptr::read_volatile(a as *const u32) });
+    boot_core::stackmark::report(con, top - bottom, boot_core::stackmark::untouched(words));
 }

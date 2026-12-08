@@ -12,7 +12,7 @@ SECTIONS {
   .rodata : ALIGN(4) { *(.rodata .rodata.*) *(.srodata .srodata.*) } > STAGE
   .data : ALIGN(4) { *(.data .data.*) *(.sdata .sdata.*) . = ALIGN(4); } > STAGE
   .bss (NOLOAD) : ALIGN(16) { _sbss = .; *(.bss .bss.*) *(.sbss .sbss.*) *(COMMON) . = ALIGN(16); _ebss = .; } > STAGE
-  .stack (NOLOAD) : ALIGN(16) { . += 8K; _stack_top = .; } > STAGE
+  .stack (NOLOAD) : ALIGN(16) { _stack_bottom = .; . += 8K; _stack_top = .; } > STAGE
   /DISCARD/ : { *(.eh_frame*) *(.comment) *(.riscv.attributes) }
   ASSERT(_stack_top <= 0x4087C610, "the stage's image, bss and stack overflow STAGE_RAM into the ROM's data")
 }

@@ -236,3 +236,31 @@ pub unsafe fn jump(entry: u32, info: &'static [u8; boot_core::c6::BOOTINFO_LEN])
     // SAFETY: as the caller promises; c6_jump fences and never returns.
     unsafe { c6_jump(boot_core::c6::ENTRY_MAGIC, info.as_ptr() as u32, entry) }
 }
+
+// ---- stack high water (verbose build only, #784) ----
+unsafe extern "C" {
+    static _stack_bottom: u8;
+    static _stack_top: u8;
+}
+
+/// Paint the unused stack with `stackmark::PATTERN`, from its bottom up to `GAP` below the current sp.
+pub fn stack_paint() {
+    let sp: usize;
+    // SAFETY: reads sp, no memory effect.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let end = sp.saturating_sub(boot_core::stackmark::GAP) & !3;
+    let mut a = &raw const _stack_bottom as usize;
+    while a < end {
+        // SAFETY: the stack's own bytes below every live frame (link.ld .stack), word aligned.
+        unsafe { core::ptr::write_volatile(a as *mut u32, boot_core::stackmark::PATTERN) };
+        a += 4;
+    }
+}
+
+/// Print the stack high water: how much of the paint is still whole.
+pub fn stack_report<C: boot_core::console::Console>(con: &mut C) {
+    let (bottom, top) = (&raw const _stack_bottom as usize, &raw const _stack_top as usize);
+    // SAFETY: word reads of the stack's own bytes (link.ld .stack); the frames above are live but only read.
+    let words = (bottom..top).step_by(4).map(|a| unsafe { core::ptr::read_volatile(a as *const u32) });
+    boot_core::stackmark::report(con, top - bottom, boot_core::stackmark::untouched(words));
+}

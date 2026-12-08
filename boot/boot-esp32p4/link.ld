@@ -17,7 +17,7 @@ SECTIONS {
   .rodata : ALIGN(4) { *(.rodata .rodata.*) *(.srodata .srodata.*) } > STAGE
   .data : ALIGN(4) { *(.data .data.*) *(.sdata .sdata.*) . = ALIGN(4); } > STAGE
   .bss (NOLOAD) : ALIGN(16) { _sbss = .; *(.bss .bss.*) *(.sbss .sbss.*) *(COMMON) . = ALIGN(16); _ebss = .; } > STAGE
-  .stack (NOLOAD) : ALIGN(16) { . += 24K; _stack_top = .; } > STAGE
+  .stack (NOLOAD) : ALIGN(16) { _stack_bottom = .; . += 24K; _stack_top = .; } > STAGE
   /DISCARD/ : { *(.eh_frame*) *(.comment) *(.riscv.attributes) }
   ASSERT(_stack_top <= STAGE_BASE + STAGE_LEN, "stage image, bss and stack overflow the stage window")
 }

@@ -24,6 +24,9 @@ core::arch::global_asm!(include_str!("boot.S"));
 /// gets the same a0 and the BootInfo in a1. a2/a3 = RST_EN0 and core 1's boot word as `stage_core1_hold` found them.
 #[no_mangle]
 extern "C" fn stage_main(hart: u32, a1: u32, c1_rst_en0: u32, c1_boot: u32) -> ! {
+    if VERBOSE {
+        hw::stack_paint(); // first, so the high water covers everything the stage runs
+    }
     // The ROM's watchdogs before the first print (review M2): a flash boot arms them, and printing takes time.
     let before = if VERBOSE { hw::wdt_state() } else { [0; 4] };
     hw::wdt_init();
@@ -273,6 +276,7 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     con.line(if cfg!(feature = "handover") { "kernel RWDT: 10 s" } else { "kernel RWDT: off" });
     if VERBOSE {
         hw::print_pmp_pma(con);
+        hw::stack_report(con); // the bench row: the deepest the stage stack got, ROM calls included
     }
     Uart::drain();
     hw::backstop_write(chosen.backstop);
@@ -328,6 +332,9 @@ extern "C" fn stage_trap(mcause: u32, mepc: u32, mtval: u32) -> ! {
     con.puts(" mtval ");
     con.hex32(mtval);
     con.put(b'\n');
+    if VERBOSE {
+        hw::stack_report(&mut con);
+    }
     Uart::drain();
     hw::rwdt_off(); // park visibly instead of a reset loop that hides the trap line (review-615 M2)
     park()
