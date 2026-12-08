@@ -272,7 +272,7 @@ impl<'a, 'b> Ui<'a, 'b> {
         });
     }
 
-    /// A list row: label left, current value right and dim (legacy/v2 ui-standard 3). Focusable.
+    /// A list row: label left, current value right and dim (ui-standard 3). Focusable.
     pub fn row(&mut self, id: u16, r: Rect, label: &str, value: &str) {
         let sig = sig(2, id, &[], label) ^ sig(3, id, &[], value);
         self.widget(id, r, sig, |s, r, focus| {
@@ -280,7 +280,7 @@ impl<'a, 'b> Ui<'a, 'b> {
             let t = TextSize::Body;
             let y = r.y.saturating_add(r.h.saturating_sub(t.height()) / 2);
             let vw = Surface::text_width(value, t);
-            // The value keeps its place; the label is clipped before it (legacy/v2 ui-standard 3: value always visible).
+            // The value keeps its place; the label is clipped before it (ui-standard 3: value always visible).
             s.set_clip(Rect::new(r.x.saturating_add(PAD), r.y, r.w.saturating_sub(3 * PAD + vw).max(0), r.h));
             s.text(r.x.saturating_add(PAD), y, label, t, INK);
             s.set_clip(r.inset(BORDER));
@@ -347,7 +347,7 @@ impl<'a, 'b> Ui<'a, 'b> {
         self.widget(NONE, Rect::new(x, y, sp.width(), sp.height()), sig, |s, r, _| s.blit(r.x, r.y, sp));
     }
 
-    /// A heading in the two-line form of legacy/v2 ui-standard 1: a small dim kind line, the subject large below it.
+    /// A heading in the two-line form of ui-standard 1: a small dim kind line, the subject large below it.
     pub fn heading(&mut self, r: Rect, kind: &str, subject: &str) {
         let k = Rect::new(r.x, r.y, r.w, TextSize::Body.height());
         let s = Rect::new(r.x, k.bottom(), r.w, TextSize::Heading.height());
@@ -412,7 +412,7 @@ fn reach(id: u16, r: Rect) -> Rect {
     }
 }
 
-/// Fill, and when focused the hard shadow behind it and an ink outline (legacy/v2 ui-standard 6: focus always visible).
+/// Fill, and when focused the hard shadow behind it and an ink outline (ui-standard 6: focus always visible).
 fn frame(s: &mut Surface, r: Rect, fill: Rgb565, focus: bool) {
     if focus {
         s.fill_rect(Rect::new(r.x.saturating_add(SHADOW), r.y.saturating_add(SHADOW), r.w, r.h), INK);

@@ -1,5 +1,5 @@
 //! The Home screen (#635): a poster-wall grid of the installed apps, a status strip and one pinned hint line
-//! (docs/legacy/v2 ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
+//! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
 use crate::apps::{AppList, AppName, NAME_MAX};
 use crate::platform::{Child, LaunchError, Platform, Sd, Status};
 use core::fmt::Write;
@@ -11,7 +11,7 @@ pub const PER_PAGE: usize = COLS * ROWS;
 const MARGIN: i32 = 36;
 const GAP: i32 = 12;
 const LINE: usize = 96;
-/// Between the parts of the strip and the hint (legacy/v2 ui-standard R6). The 10x20 font is ASCII only, so the drawer
+/// Between the parts of the strip and the hint (ui-standard R6). The 10x20 font is ASCII only, so the drawer
 /// splits on it and paints a small dot between the parts instead.
 pub const SEP: char = '\u{2022}';
 const DOT: u32 = 8;
@@ -369,7 +369,7 @@ fn parts(ui: &mut Ui, row: Rect, text: &str, tag0: u32) {
     }
 }
 
-/// The three hues in turn: one meaning each is for the apps to assign (legacy/v2 ui-standard 8), Home only varies them.
+/// The three hues in turn: one meaning each is for the apps to assign (ui-standard 8), Home only varies them.
 fn hue(i: usize) -> Hue {
     [Hue::Sky, Hue::Sun, Hue::Coral][i % 3]
 }
