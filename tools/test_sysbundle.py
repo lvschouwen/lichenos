@@ -115,6 +115,47 @@ class ReleaseLock(unittest.TestCase):
         self.assertEqual(sb.main(["x", "table", "--prod", str(d / "spec.json"), str(d), str(d / "t.bin")]), 0)
 
 
+class Embedded(unittest.TestCase):
+    """M1: the lock reads the table inside the kernel image, whatever side file or names say."""
+
+    def kernel(self, table, extra=b""):
+        return b"\xe9" + bytes(50) + table + bytes(20) + extra
+
+    def test_a_service_table_inside_an_image_fails_and_the_empty_one_passes(self):
+        d = spec_dir([("a", elf(0), {})])
+        imgs = sb.load_images(d / "spec.json", d)
+        sb.layout(imgs)
+        bad, good = sb.table_bytes(imgs), sb.table_bytes([])
+        (d / "bad.bin").write_bytes(self.kernel(bad))
+        (d / "good.bin").write_bytes(self.kernel(good))
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "bad.bin")]), 1)
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "good.bin")]), 0)
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "good.bin"), str(d / "bad.bin")]), 1)
+
+    def test_none_or_two_tables_in_an_image_fail(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        t = sb.table_bytes([])
+        (d / "none.bin").write_bytes(b"\xe9" * 100)
+        (d / "two.bin").write_bytes(self.kernel(t, t))
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "none.bin")]), 1)
+        self.assertEqual(sb.main(["x", "check-prod-image", str(d / "two.bin")]), 1)
+
+
+class Malformed(unittest.TestCase):
+    """L4: a cut or odd ELF is a clear error, not a traceback."""
+
+    def test_truncated_and_inverted_segments_are_refused(self):
+        whole = elf(0)
+        for cut in (60, 100, len(whole) - 30):
+            d = spec_dir([("a", whole[:cut], {})])
+            self.assertEqual(sb.main(["x", "table", str(d / "spec.json"), str(d), str(d / "t.bin")]), 1, cut)
+        bad = bytearray(whole)
+        struct.pack_into("<I", bad, 52 + 16, 0x80)  # first segment: filesz 0x80 > memsz 0x40
+        d = spec_dir([("a", bytes(bad), {})])
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
+
+
 class Slot(unittest.TestCase):
     def test_layout_and_header(self):
         d = spec_dir([("a", elf(0), {}), ("b", elf(1, manifest("rogue-svc")), {})])

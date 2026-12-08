@@ -350,10 +350,18 @@ if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 12 ] || ! cmp -s 
   echo "the prod system image table is not empty" >&2
   exit 1
 fi
-python3 -I tools/sysbundle.py check-prod target/lichen/esp32p4/sysimg-prod.bin # the #783 release lock
+# The release lock (#783) reads the table EMBEDDED in each kernel image (exactly one per image), not a side file or
+# names: no image but kernel-sys-bench may hold a Service entry. The self-test is that kernel-sys-bench is refused (exit 1).
+python3 -I tools/sysbundle.py check-prod target/lichen/esp32p4/sysimg-prod.bin
+python3 -I tools/sysbundle.py check-prod-image $(for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 \
+  kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 \
+  kernel-c6-dev kernel-compositor-bench kernel-sys-dev; do echo target/lichen/esp32p4/$k.bin; done)
+rc=0; python3 -I tools/sysbundle.py check-prod-image target/lichen/esp32p4/kernel-sys-bench.bin 2>/dev/null || rc=$?
+[ $rc -eq 1 ] || { echo "guard self-test failed: the release lock must refuse kernel-sys-bench's embedded table (exit 1, got $rc)" >&2; exit 1; }
 # the flashable slot image: its kernel part is checked like the RAM image (the bundle follows at 0x40000), and the
 # bench's own check of a slot image (bundle header, bounds) accepts it
 python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
+cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-sys-bench.slot.bin
 echo "system stand-ins: only in kernel-sys-bench (prod table empty)"
 
 step "the hostile suite is check-b's only (#623)"

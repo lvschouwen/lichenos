@@ -6,6 +6,8 @@
     sysbundle.py empty  <table.bin>
     sysbundle.py table --prod <spec.json> <elf-dir> <table.bin>   (refused if any entry is a Service)
     sysbundle.py check-prod <table.bin>                           (the gate: a prod table holds no Service entry)
+    sysbundle.py check-prod-image <kernel.bin>...                 (the same on the table EMBEDDED in each kernel image:
+                                                                   exactly one LSIT table per image, none a Service)
 
 The spec lists the images (an empty list is the prod bundle: no images, no bundle in the slot image):
 
@@ -121,6 +123,8 @@ def check_elf_window(elf: bytes, window: str, place: int) -> None:
         loads += 1
         in_text = text <= vaddr and vaddr + memsz <= text + LINK_REGION
         in_data = data <= vaddr and vaddr + memsz <= data + LINK_REGION
+        if filesz > memsz:
+            raise PackError(f"segment {vaddr:#x} has file size {filesz:#x} past its memory size {memsz:#x}")
         if not (in_text or in_data) or (filesz and not text <= paddr and paddr + filesz <= text + LINK_REGION):
             raise PackError(f"segment {vaddr:#x} is outside system place {place}")
     if loads == 0:
@@ -132,23 +136,30 @@ def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
     out = []
     for e in spec["images"]:
         elf = (elf_dir / e["elf"]).read_bytes()
-        sec = section(elf, b".lichen.manifest")
-        if sec is None or sec[0] & SHF_ALLOC:
-            raise PackError(f"{e['elf']}: no non-alloc .lichen.manifest section")
-        m = decode_manifest(sec[1])
-        if len(m["name"].encode()) > NAME_LEN or not m["name"]:
-            raise PackError(f"{e['elf']}: manifest name '{m['name']}' does not fit the table's {NAME_LEN} bytes")
-        role = {"service": 1, "coreapp": 0}[e["role"]]
-        service = e.get("service", 0)
-        if (role == 1) != (service != 0) or not 0 <= service < 32:
-            raise PackError(f"{m['name']}: a service role needs an id below 32, a core app none")
-        window = {"app": 0, "system": 1}[e["window"]]
-        check_elf_window(elf, e["window"], e["place"])
-        out.append(dict(elf=elf, m=m, role=role, service=service, window=window, place=e["place"],
-                        restart={"never": 0, "backoff": 1}[e["restart"]]))
+        try:
+            out.append(load_one(e, elf))
+        except (struct.error, IndexError, ValueError) as err:
+            raise PackError(f"{e['elf']}: truncated or malformed ELF ({err})")
     if len(out) > MAX_ENTRIES:
         raise PackError(f"{len(out)} images, at most {MAX_ENTRIES}")
     return out
+
+
+def load_one(e: dict, elf: bytes) -> dict:
+    sec = section(elf, b".lichen.manifest")
+    if sec is None or sec[0] & SHF_ALLOC:
+        raise PackError(f"{e['elf']}: no non-alloc .lichen.manifest section")
+    m = decode_manifest(sec[1])
+    if len(m["name"].encode()) > NAME_LEN or not m["name"]:
+        raise PackError(f"{e['elf']}: manifest name '{m['name']}' does not fit the table's {NAME_LEN} bytes")
+    role = {"service": 1, "coreapp": 0}[e["role"]]
+    service = e.get("service", 0)
+    if (role == 1) != (service != 0) or not 0 <= service < 32:
+        raise PackError(f"{m['name']}: a service role needs an id below 32, a core app none")
+    window = {"app": 0, "system": 1}[e["window"]]
+    check_elf_window(elf, e["window"], e["place"])
+    return dict(elf=elf, m=m, role=role, service=service, window=window, place=e["place"],
+                restart={"never": 0, "backoff": 1}[e["restart"]])
 
 
 def layout(images: list) -> int:
@@ -210,8 +221,25 @@ def table_roles(t: bytes) -> list:
     return [t[12 + i * ENTRY_LEN + 56] for i in range(count)]
 
 
+def embedded_table(image: bytes) -> bytes:
+    """The one system image table inside a kernel image (header magic, version 1; exactly one, not zero, not two)."""
+    key = TABLE_MAGIC + struct.pack("<H", TABLE_VERSION)
+    at = [i for i in range(len(image)) if image.startswith(key, i)]
+    if len(at) != 1:
+        raise PackError(f"{len(at)} system image tables in the kernel image (want exactly 1)")
+    count, entry_len = struct.unpack_from("<HH", image, at[0] + 6)
+    return image[at[0]:at[0] + 12 + count * entry_len]
+
+
 def main(argv: list) -> int:
     try:
+        if argv[1:2] == ["check-prod-image"] and len(argv) >= 3:
+            for f in argv[2:]:
+                try:
+                    release_lock(table_roles(embedded_table(pathlib.Path(f).read_bytes())))
+                except PackError as e:
+                    raise PackError(f"{f}: {e}")
+            return 0
         if argv[1:3] == ["table", "--prod"] and len(argv) == 6:
             imgs = load_images(pathlib.Path(argv[3]), pathlib.Path(argv[4]))
             layout(imgs)
@@ -236,7 +264,7 @@ def main(argv: list) -> int:
         else:
             print(__doc__, file=sys.stderr)
             return 2
-    except (PackError, KeyError, OSError, ValueError) as e:
+    except (PackError, KeyError, OSError, ValueError, IndexError, struct.error) as e:
         print(f"sysbundle: {e}", file=sys.stderr)
         return 1
     return 0

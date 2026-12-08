@@ -224,9 +224,10 @@ fn def_diag() -> Command {
 
 fn def_check_image() -> Command {
     Command::new("check-image")
-        .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>")
+        .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>, or --slot <slot image> (what run, recover and deploy accept: the ESP image, its bundle header and bounds against a 2 MB slot)")
         .arg(Arg::new("files").required(true).num_args(1..=2).value_parser(value_parser!(PathBuf)))
         .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue))
+        .arg(Arg::new("slot").long("slot").action(ArgAction::SetTrue).conflicts_with("ram-text"))
 }
 
 fn def_c6img() -> Command {
@@ -332,6 +333,13 @@ fn cmd_perf(m: &ArgMatches) -> Result<i32> {
 
 fn cmd_check_image(m: &ArgMatches) -> Result<i32> {
     let files: Vec<&PathBuf> = m.get_many::<PathBuf>("files").into_iter().flatten().collect();
+    if m.get_flag("slot") {
+        let [img] = files.as_slice() else { return usage("check-image --slot <slot image>") };
+        // the kernel slots are 2 MB (the layout's kernel_a, kernel_b)
+        crate::deploy::check_known_good(&read_file(img)?, 0x20_0000, "the slot image")?;
+        println!("check-image: slot image clean");
+        return Ok(0);
+    }
     let errs = match (m.get_flag("ram-text"), files.as_slice()) {
         (true, [elf]) => image::check_ram_text(&read_file(elf)?),
         (false, [elf, bin]) => {
@@ -341,7 +349,7 @@ fn cmd_check_image(m: &ArgMatches) -> Result<i32> {
                 Ok(e)
             })
         }
-        _ => return usage("check-image <kernel.elf> <kernel.bin> | --ram-text <elf>"),
+        _ => return usage("check-image <kernel.elf> <kernel.bin> | --ram-text <elf> | --slot <slot image>"),
     }
     .map_err(BenchError::Usage)?;
     for e in &errs {
@@ -518,6 +526,26 @@ mod tests {
         let r = dispatch(&args(&["run", P, "--reset-only", "--recover", &b, "--slot", "ota_0"]), &env);
         assert!(matches!(r, Err(BenchError::Refused(_))), "{r:?}");
         assert!(!d.join("logs").exists(), "refused before the lock");
+    }
+
+    #[test]
+    fn check_image_slot_takes_a_bundled_image_and_refuses_one_past_the_slot() {
+        let d = crate::lock::tests::tmpdir("cli-slot-check");
+        let env = Env { port: None, host: None, lock_dir: d.join("logs") };
+        let k = crate::deploy::tests_support::esp_image(0x4FF10000, 0x40);
+        let put = |name: &str, data: Vec<u8>| {
+            let p = d.join(name);
+            std::fs::write(&p, data).unwrap();
+            p.display().to_string()
+        };
+        let ok = put("ok.bin", crate::bundle::tests::with_bundle(&k, 2));
+        let kernel_only = put("k.bin", k.clone());
+        let big = put("big.bin", crate::bundle::tests::sized(&k, 2, 0x10_0000));
+        let junk = put("junk.bin", vec![0xE9; 100]);
+        assert_eq!(dispatch(&args(&["check-image", "--slot", &ok]), &env).unwrap(), 0);
+        assert_eq!(dispatch(&args(&["check-image", "--slot", &kernel_only]), &env).unwrap(), 0);
+        assert!(dispatch(&args(&["check-image", "--slot", &big]), &env).is_err(), "ends past the 2 MB slot");
+        assert!(dispatch(&args(&["check-image", "--slot", &junk]), &env).is_err(), "not an ESP image");
     }
 
     #[test]

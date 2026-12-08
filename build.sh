@@ -124,7 +124,9 @@ papp_overlay() { # name place k output: a check-row image over places only test 
 # The system window (#782, ADR-001 Q2, over CACHED_BASE): exec 0x280000-0x300000, data 0x5C0000-0x600000. Image i is
 # linked at text STEXT0 + i * SSTRIDE and data SDATA0 + i * SSTRIDE, SLEN each, for the SIMAGES system places of kcore
 # elf.rs (SYS_EXEC, SYS_DATA, SYS_PLACES; LINK_REGION is the stride and the length). The output is the ELF, debug info
-# stripped; .lichen.manifest (non-alloc) stays in it.
+# stripped; .lichen.manifest (non-alloc) stays in it. System places sit back to back, with no guard gap between them (the
+# app places have one, LINK_STRIDE > LINK_REGION): each process's PMP view holds its own place only, so a stray access
+# faults rather than reaching the neighbour.
 STEXT0=$((0x48280000)); STEND=$((0x48300000)); SDATA0=$((0x485C0000)); SDEND=$((0x48600000))
 SSTRIDE=$((0x10000)); SLEN=$((0x10000)); SIMAGES=4
 slink() { # crate index: the system image of crate at system place index, output sys-<crate>.elf
