@@ -17,17 +17,10 @@ when the run ends. The old wave logs are in git history (before #483).
 - Security checklist for briefs and reviews: `orchestration/plans/epic-395.md` section 6.
 
 ## Merging
-- `orchestration/tools/merge-one.sh <slot> <branch> <tag>` merges one reviewed branch: records the branch's
-  non-size baseline removals, rebases (main's size lines win; source and test lists union-merged by `union.py`),
-  re-applies the removals, fast-forwards, runs the full check, commits the size lines. It stops on any other
-  conflict: resolve it in the slot, `git rebase --continue`, run it again. `SOAK_SCRATCH` = a dir for its logs.
-- `tools/standard-baseline.txt` conflicts: keep the branch's non-size changes, take main's file, let the check
-  rewrite the size lines. `host_tests/CMakeLists.txt` and component source lists: union-merge.
-- `tools/gate_manifest.txt` is generated: on a conflict take the branch's side and run
-  `tools/check_layers.sh --gen-manifest`. A new gate or console function needs a `cap-func` line in `tools/layers.conf`.
-- A branch whose own commits add then remove a source-list entry gets it back from the union merge (commit-by-commit rebase): the check fails with "Cannot find source file"; drop the line on main and re-run (#558).
-- After a submodule pointer moves on main, a rebased slot shows `meshcore` dirty:
-  `git -C <slot> submodule update meshcore`, then `agent-wt done`.
+- `orchestration/tools/merge-one.sh <slot> <branch> <tag>` merges one reviewed branch: rebases it onto main (a conflict in
+  the workspace `Cargo.toml` member list is union-merged by `union.py`), fast-forwards, runs the full check (`./check.sh`).
+  It stops on any other conflict: resolve it in the slot, `git rebase --continue`, run it again. `SOAK_SCRATCH` = a dir for its logs.
+- Conflict files: `Cargo.toml` (workspace members), `Cargo.lock`, `check.sh` (the per-profile build and guard lists), `THIRD_PARTY_NOTICES.txt` (regenerate with `tools/gen_notices.py`), `tools/gate/*`.
 - After `cd` into a slot, prefix main's commands with `cd /home/lucas/coding/why2025-badge &&`.
 
 ## Guards
@@ -85,7 +78,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 ## Worktree pool (owner, 2026-12-07, #729)
 - Main owns the slots (`agent-wt`). At most 2 idle warm slots; add a slot only for a parallel lane. One owner per slot; `agent-wt done` right after the merge, then reuse the slot with `agent-wt reset`.
 - Keep the build caches: no routine `cargo clean`, no shared CARGO_TARGET_DIR and no sccache server across slots (contention, one slot's output served to another). ccache stays shared.
-- Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB) come back in slots whose lane ran the v2 gate (`c6/`, `firmware/` paths): the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
+- Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; legacy v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB; ignored on purpose, #776) stay in slots that ran the v2 gate: the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
 ## Live (2026-12-08 resumed; lane state in the latest #724 comment)
@@ -95,7 +88,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - **Owner decisions 12-08:** the read-only `c6 log <1..120>` is allowed (#760; equivalent bounded, read-only diagnostics need no
   new approval). ISC is allowed in v3 (#761). Option D for services (#630): small SRAM kernel, fs/gfx/net as U-mode system
   processes in PSRAM. Updates from SD + USB, through a transport-independent pipeline (#640).
-- **v3 never edits v2/v1 paths** (owner 12-07): firmware/, c6/, shared/, host_tests/, sdapps/, third_party/, meshcore/, esp_hosted/; put it in every brief. Exception: #633 copies the keyboard positions from v2's tca8418_keymap.h.
+- **History (owner 12-07):** v3 lanes never edited the v2/v1 trees; since #776 those trees are gone from the active line and live on `legacy/v2` and `legacy/v1`.
 - Merge order: #633 -> #634 -> #626 -> #753 -> #635, then #750 (+#755), #735 r2, #632, #757, #630; #749 #734 #735(stage) merged (v3 e4ee7cd2). Rewritten branches are backed up as backup/<issue>-<sha> (no force push). Lane branches are pushed to origin as backups (`feat/<issue>-*`).
 - Slots: wt-1 free (next: #727 for impl-748), wt-2 #633, wt-3 #626, wt-4 #753, wt-5 #735, wt-6 firmware-bench, wt-7 #632, wt-8 #750(+#755), wt-9 #630, wt-10 #757, wt-11 #634, wt-12 #635.
 - Main merges a lane whose slot has a running agent from a copy in a free slot (`checkout -B merge/<n> <tip>`, rebase, gate, push HEAD:v3).
