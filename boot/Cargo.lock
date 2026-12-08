@@ -134,6 +134,7 @@ name = "lichen-kcore"
 version = "0.1.0"
 dependencies = [
  "lichen-abi",
+ "sha2",
 ]
 
 [[package]]

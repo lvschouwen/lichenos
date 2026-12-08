@@ -46,6 +46,7 @@ pub mod slots;
 pub mod svcpair;
 pub mod syscall;
 pub mod sysdata;
+pub mod sysimg;
 pub mod systemsvc;
 pub mod tca8418;
 pub mod timebase;

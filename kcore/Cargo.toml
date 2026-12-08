@@ -11,6 +11,8 @@ probe-646 = []
 
 [dependencies]
 lichen-abi = { path = "../abi" }
+# SHA-256 of the system images (#782), the version boot-core uses; no std, no asm feature.
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
