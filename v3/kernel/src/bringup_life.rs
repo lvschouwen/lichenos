@@ -49,7 +49,7 @@ pub use stage::{nothing_runnable, poll, run, stage};
 /// check-b's lifecycle stage and its rows (see the module doc).
 #[cfg(not(feature = "check-a"))]
 mod stage {
-    use crate::bringup::{begin, record, PLATFORM_ROWS, PROCESS_ROWS};
+    use crate::bringup::{begin, record, HEAVY_ROWS, PLATFORM_ROWS, PROCESS_ROWS};
     use crate::platform::{self, hw};
     use crate::reaper::{self, Event, IMAGES, ROGUE, WORKERS};
     use crate::sched::{self, Kernel, State, Supervisor, MAX_PROCS};
@@ -220,9 +220,12 @@ mod stage {
         let alive = d.residents_alive();
         record(t, "life.resident", Some(alive), format_args!("{WORKERS} PSRAM processes alive on core 1 after 50 ms"));
         rogue_rows(t, &mut d, m1);
-        group_row(t, &mut d, m1);
-        #[cfg(feature = "perf")]
-        fault_samples(t, &mut d, m1);
+        // check-c's rows (#777): check-b keeps the rest of the stage
+        if HEAVY_ROWS {
+            group_row(t, &mut d, m1);
+            #[cfg(feature = "perf")]
+            fault_samples(t, &mut d, m1);
+        }
         begin("life.loop");
         let c0 = reaper::counters();
         let t0 = hw::clint::mtime();
@@ -249,7 +252,7 @@ mod stage {
         stop(t, &mut d, m0);
         // Core 1 is back in its mailbox loop (the stop reply): its samples are core 0's to read.
         #[cfg(feature = "perf")]
-        {
+        if HEAVY_ROWS {
             // SAFETY: as `k` above, core 1 is done with its samples.
             fault_line(unsafe { sched::perf_of(1) });
         }

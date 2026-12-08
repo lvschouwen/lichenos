@@ -24,10 +24,19 @@ pub const BUILD_ID: &str = env!("LICHEN_BUILD_ID");
 /// both. Plain `if`s, not `cfg`s: the skipped half still type-checks and lints, and LTO drops it from the image.
 pub const PLATFORM_ROWS: bool = !cfg!(feature = "check-b");
 pub const PROCESS_ROWS: bool = !cfg!(feature = "check-a");
+/// check-c (#777) is check-b's twin: it runs the lifecycle stage with the heavy rows (`group_row`, the fault samples)
+/// and none of the isolation harness, the hostile suite or the #617 process stages, which stay in check-b. A load-ram
+/// image must end below `LOAD_RAM_END` (tools/check_image.py), well under the link window, so the process rows are
+/// split over two images.
+pub const HEAVY_ROWS: bool = cfg!(feature = "check-c");
+/// The #613/#617/#623 process stages and the isolation harness: check-b's, and a plain `check` build's.
+pub const ISO_ROWS: bool = PROCESS_ROWS && !HEAVY_ROWS;
 /// The half in the banner (review-659-2a L1): the bench report then requires the half's own rows, so a half that
 /// skipped all of them cannot end `END ok` on its preamble alone.
 const HALF: &str = if cfg!(feature = "check-a") {
     "check-a"
+} else if cfg!(feature = "check-c") {
+    "check-c"
 } else if cfg!(feature = "check-b") {
     "check-b"
 } else {
@@ -259,7 +268,7 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     }
     // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).
     crate::bringup_core1::park(&mut t, core1);
-    if !PROCESS_ROWS {
+    if !ISO_ROWS {
         finish(t)
     }
     // The isolation harness (#613) takes the hart over for good (its own trap vector) and ends the run in `finish`.

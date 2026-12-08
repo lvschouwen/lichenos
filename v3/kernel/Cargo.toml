@@ -26,6 +26,11 @@ test-apps = []
 # preamble. `check` alone compiles and runs both (clippy, the guards), but its image is not loaded.
 check-a = ["check"]
 check-b = ["check"]
+# check-c (#777) is check-b's twin with the heavy lifecycle rows (`bringup::HEAVY_ROWS`) instead of the isolation
+# harness, the hostile suite and the #617 process stages: the load-ram window ends well below the link window (the
+# ROM download mode faults near its top), so no one image holds every process row. It enables check-b: every cfg
+# treats it as check-b, only the row constants differ.
+check-c = ["check-b"]
 # Orthogonal to the profile: the scheduler's cycle marks and switch / forwarding samples (`mark!()`, SwitchPerf).
 perf = []
 # Probe builds only (never default, never release): the #646 hang reproducer, and the full-window soak stage.

@@ -35,6 +35,10 @@ import sys
 
 LOAD_BASE = 0x4FF01000  # #740
 LOAD_LIMIT = 0x4FF3ABD0
+# #777: a load-ram image must end below this, under the link window. The ROM download mode faulted writing a segment
+# that ended at 0x4FF3A9C0 (0x210 under LOAD_LIMIT); images ending at 0x4FF39BB0 and lower load. Conservative until the
+# real bound is measured (bisect with a padded image, or the ROM's own RAM use at the top of L2MEM).
+LOAD_RAM_END = 0x4FF3A000
 NOLOAD_BASE = 0x4FF40000
 NOLOAD_LIMIT = 0x4FF80000
 PT_LOAD = 1
@@ -270,6 +274,8 @@ def check_bin_bytes(d: bytes) -> list[str]:
         spans.append((addr, addr + size))
         if not (LOAD_BASE <= addr and addr + size <= LOAD_LIMIT):
             errs.append(f"bin segment {i} {addr:#x}..{addr + size:#x} outside {LOAD_BASE:#x}..{LOAD_LIMIT:#x}")
+        elif addr + size > LOAD_RAM_END:
+            errs.append(f"bin segment {i} {addr:#x}..{addr + size:#x} ends past the load-ram limit {LOAD_RAM_END:#x} (#777)")
         off += 8 + size
     if nseg == 0:
         errs.append("bin has no segments")

@@ -1,7 +1,7 @@
 //! Image checks: the v3 RAM image limits (port of `v3/tools/check_image.py`, #611/#658) and the load-ram gate (port of
 //! `tools/v3_load_ram_check.py`, #614). The two keep their own load limits on purpose, as their Python originals do:
 //! the kernel image's window is 0x4FF01000..0x4FF3ABD0 (#740, #658; platform/esp32p4/src/mem.rs), the load-ram gate
-//! lets any probe write from the base of L2MEM up to the ROM stack at 0x4FF3AFC0. A kernel from before #740 (linked
+//! lets any probe write from the base of L2MEM up to 0x4FF3A000 (#777; the ROM stack is at 0x4FF3AFC0). A kernel from before #740 (linked
 //! at 0x4FF10000) is inside the window too: deploy still takes it, for a rollback across the move.
 
 pub const LOAD_BASE: u32 = 0x4FF0_1000;
@@ -13,7 +13,9 @@ pub const L2MEM_LIMIT: u32 = 0x4FFC_0000;
 /// v3_load_ram_check.py: every loaded byte inside this window, from the base of L2MEM (#740: the kernel loads from
 /// 0x4FF01000, the probe-low image checks the handoff page too; nothing else runs under load-ram) up to the ROM stack.
 pub const LR_LOAD_LO: u32 = 0x4FF0_0000;
-pub const LR_LOAD_HI: u32 = 0x4FF3_AFC0;
+pub const LR_LOAD_HI: u32 = 0x4FF3_A000;
+/// #777: the old top was the ROM stack (0x4FF3AFC0), but the ROM download mode faulted writing a segment that ended at
+/// 0x4FF3A9C0, so the gate stops at 0x4FF3A000 (images ending at 0x4FF39BB0 load) until the real bound is measured.
 const MAX_SEGMENTS: u8 = 16;
 const PT_LOAD: u32 = 1;
 
@@ -372,7 +374,7 @@ pub mod tests {
     #[test]
     fn load_ram_gate() {
         assert!(load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, 0x190C)])).is_empty());
-        // up to the ROM stack is allowed here (not by check_elf/check_bin: their window is #658's)
+        // up to LR_LOAD_HI is allowed here (not by check_elf/check_bin: their window is #658's)
         assert!(load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, LR_LOAD_HI - 0x4FF1_0000)])).is_empty());
         assert!(!load_ram_problems(&binimg(0x4FF10000, &[(0x4FF10000, LR_LOAD_HI - 0x4FF1_0000 + 1)])).is_empty());
         let flash = load_ram_problems(&binimg(0x4FF10000, &[(0x42000000, 16)]));
@@ -383,7 +385,10 @@ pub mod tests {
         assert!(!load_ram_problems(b"garbage").is_empty());
         // #740: the whole low 64 KB (probe-low, and the kernel from 0x4FF01000), but nothing below L2MEM
         assert!(load_ram_problems(&binimg(0x4FF10000, &[(0x4FF00000, 0x10000), (0x4FF10000, 16)])).is_empty());
-        assert!(load_ram_problems(&binimg(0x4FF01000, &[(0x4FF01000, 0x39BD0)])).is_empty());
+        // #777: the link window's top (0x4FF3ABD0), where the ROM download mode faulted, is refused; 0x4FF39BB0 loaded
+        assert!(!load_ram_problems(&binimg(0x4FF01000, &[(0x4FF01000, 0x39BD0)])).is_empty());
+        assert!(!load_ram_problems(&binimg(0x4FF01000, &[(0x4FF01000, 0x4FF3_A9C0 - 0x4FF0_1000)])).is_empty());
+        assert!(load_ram_problems(&binimg(0x4FF01000, &[(0x4FF01000, 0x4FF3_9BB0 - 0x4FF0_1000)])).is_empty());
         assert!(!load_ram_problems(&binimg(0x4FF10000, &[(0x4FEFFFF0, 0x20)])).is_empty());
         assert!(!load_ram_problems(&binimg(0x4FEFFFFC, &[(0x4FF00000, 0x20)])).is_empty(), "entry below L2MEM");
         assert!(load_ram_problems(&elf(&[(0x4FF10000, 0x100, 0x100), (0x4FF40000, 0, 0x4000)])).is_empty());
