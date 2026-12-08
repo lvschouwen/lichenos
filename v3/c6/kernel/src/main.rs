@@ -225,6 +225,7 @@ fn sched_start(con: &mut Uart) -> ! {
                 lichen_c6_sched::guard::PlanError::Layout(_) => "a stack is not guard-aligned",
                 lichen_c6_sched::guard::PlanError::Overlap(_) => "stacks overlap",
                 lichen_c6_sched::guard::PlanError::Entries => "no free pmp entries",
+                lichen_c6_sched::guard::PlanError::Shadowed(_) => "an active pmp entry below covers a guard",
             });
         }
     }
@@ -346,6 +347,7 @@ fn heartbeat() -> ! {
             stray,
             heap: None,
             stack_free: &stack_free[..n],
+            guards: Some(threads::guards()),
         };
         // formatted first, written with interrupts on (rev-735-r2 L1): a full line is ~17 ms at 115200, and masking
         // the tick that long lost ~17 ticks every 10 s. The heartbeat is the only thread that prints, so the bytes

@@ -69,9 +69,13 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
   thread that starves idle resets the chip about 7 s after idle last ran (reason 7). A dead tick resets through the
   RWDT instead. A stray interrupt line is masked and counted (`stray=`).
 - Stack guards (#754): before the first thread runs, each thread stack's and the kernel stack's lowest 256 B get a
-  locked no-access PMP entry (`c6 guards: ... N stacks guarded from pmp entry E`). Load and store access faults take
+  locked no-access PMP entry (`c6 guards: ... N stacks guarded from pmp entry E`). Entries the ROM left active or
+  locked are skipped, as is an OFF entry below an active TOR one (its pmpaddr is that range's bottom), and the plan
+  is refused (`c6 guards: ... FAIL`, then `guards=fail-<why>` in every diag line) when an active entry at a lower
+  index covers a guard, since the lowest matching entry decides an access. Load and store access faults take
   a fast path in the trap entry that never pushes a frame (the faulting `sp` may sit in a guard): `c6 FAULT stack
-  overflow thread=<name> addr .. mepc .. sp ..`, then interrupts stay off and the 1 s RWDT resets the chip (counted in
+  overflow thread=<name> addr .. mepc .. sp ..` (read from the kernel state without a reference: the fault may hit
+  inside the trap handler), then interrupts stay off and the 1 s RWDT resets the chip (counted in
   the crash-loop record). Bench build `--features overflow` (`target/kernel-c6-overflow.bin`): a `smash` thread
   recurses into its guard 200 ms after start.
 - Wait queues (what esp-radio's semaphores, queues and timers sit on): `wait(queue, timeout_ms)` and `notify(queue)`
@@ -87,10 +91,12 @@ Flash-mapped (XIP) kernel segments are refused for now; esp-radio's blobs will n
 ```
 c6 up s=<uptime> fw=<8 hex> rst=<n> cpu=<MHz measured> load=<%> flash=<qio|dio><MHz> sram_static=<B> sw=<n> pre=<n>
   wdt_miss=<n> wd_resets=<n> stray=<n> [heap_free=<B> heap_min=<B> heap_big=<B>] stack_free=<B>,<B>,...
+  guards=<n|fail-layout|fail-overlap|fail-entries|fail-shadowed>
 ```
 
 One line, fixed key order, fields only appended; a value the C6 cannot measure yet is left out (the heap fields
-appear with the heap). `stack_free` is per thread slot (idle, load, hb, ping, pong today). The UART carries it now; with
+appear with the heap). `guards` is how many stacks the PMP guards (6 today), or why the plan was refused, in which
+case no stack is guarded. `stack_free` is per thread slot (idle, load, hb, ping, pong today). The UART carries it now; with
 the SDIO slave (N3) the same line is the payload of lichen-link's Diag channel (1), for the P4's line-based diag
 console: a proposal for the P4 side (#636 / N1).
 - At start the heartbeat sleeps 5 ms and prints `c6 sched: running, first wake at tick N`: the vector, the first
