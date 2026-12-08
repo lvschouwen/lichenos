@@ -112,7 +112,14 @@ fn manifest(abi: u32, caps: u32) -> Vec<u8> {
 }
 
 fn header_words(s: &Slot, image_len: usize, heap: usize) -> Vec<u8> {
-    let w = [IMAGE_MAGIC, ABI_VERSION, (s.text + HEADER_LEN) as u32, heap as u32, (s.text + image_len) as u32];
+    let w = [
+        IMAGE_MAGIC,
+        ABI_VERSION,
+        (s.text + HEADER_LEN) as u32,
+        heap as u32,
+        (s.text + image_len) as u32,
+        s.len as u32,
+    ];
     let mut v: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
     v.resize(HEADER_LEN, 0);
     v
