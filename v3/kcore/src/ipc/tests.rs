@@ -220,6 +220,11 @@ impl Sim {
         self.c.want_cancel(p);
         self.notices();
     }
+    /// Everything the client hart owes the router reaches it (and what it answers is delivered).
+    fn settle_notices(&mut self) {
+        self.notices();
+        self.settle();
+    }
     fn notices(&mut self) {
         while let Some((p, tag, why)) = self.c.next_cancel() {
             self.to_router.push_back(ToRouter::Cancel(p, tag, why));
@@ -243,6 +248,7 @@ impl Sim {
             ToRouter::Ended(p) => self.r.ended(p, &mut self.svc, &mut self.wire),
             ToRouter::Notice(Notice::EpClosed(id)) => self.r.ep_closed(id, &mut self.wire),
             ToRouter::Notice(Notice::Disconnect(id)) => self.r.disconnect(id, &mut self.svc),
+            ToRouter::Notice(Notice::EpBind(id, bound)) => self.r.ep_bound(id, bound, &mut self.wire),
         }
         true
     }
@@ -1199,6 +1205,7 @@ fn a_bound_endpoint_signals_once_per_receive() {
     let (no, eo) = (s.obj(0, n), s.obj(0, server));
     let bits = |s: &mut Sim| s.o.event_wait(0, no, lichen_abi::calls::TIMEOUT_POLL, 0);
     assert_eq!(s.o.ep_bind(eo, Some((no, 3)), &mut s.m), 0);
+    s.settle_notices();
     assert_eq!(bits(&mut s), crate::objects::Step::Done(1 << 3), "raised at the bind");
     s.send_on(1, c1, b"one", (0, 0)).unwrap();
     s.settle();
@@ -1245,9 +1252,10 @@ fn ep_bind_rebinds_unbinds_and_dies_with_the_endpoint() {
     let other = s.o.ep_create(0, &mut s.h);
     assert_eq!(s.o.ep_bind(s.obj(0, other), Some((no, 5)), &mut s.m), err::EBUSY, "one bit, one source");
     s.o.close(0, server as usize, &mut s.h);
-    assert_eq!(s.o.refs(Kind::Notify, no.object), 2, "a sender's handle keeps the endpoint, and its bind");
-    s.o.close(1, c1 as usize, &mut s.h);
-    assert_eq!(s.o.refs(Kind::Notify, no.object), 1, "the endpoint's last handle unbinds");
+    // rev-766 M1: the last RECV handle ends the bind, though a sender's handle keeps the entry
+    assert_eq!(s.o.refs(Kind::Notify, no.object), 1, "the bind goes with the last receiver, not the last sender");
+    let again = s.o.ep_create(0, &mut s.h);
+    assert_eq!(s.o.ep_bind(s.obj(0, again), Some((no, 5)), &mut s.m), 0, "the bit is free again");
 }
 
 /// #766 gap 2: when a service ends, its connections are dead: held calls answer EPIPE with the handle back, the
@@ -1285,4 +1293,50 @@ fn a_service_that_ends_signals_its_clients_and_answers_epipe() {
     assert!(r.parked(1), "held by the live service");
     r.disconnect(echo, &mut svc);
     assert!(svc.closed.is_empty());
+}
+
+/// rev-766 L2: an endpoint the client hart has not said is bound never signals; hearing of the bind signals what
+/// already waits (the message came before the notice), and an unbind stops it.
+#[test]
+fn only_a_bound_endpoint_signals() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = NoServices;
+    let mut w = Wire::new();
+    let who = Caller { pid: 0x101, ..Caller::default() };
+    let id = 0x105;
+    let signals = |w: &Wire| w.back.iter().filter(|m| matches!(m, ToClient::Signal(_))).count();
+    r.request(1, who, Req::Send { id, len: 1, moved: Moved::NONE, call: None }, &mut svc, &mut w);
+    assert_eq!(signals(&w), 0, "unbound: no signal, no mail");
+    r.ep_bound(id, true, &mut w);
+    assert_eq!(signals(&w), 1, "the bind finds the waiting message");
+    r.ep_bound(id, false, &mut w);
+    r.ep_bound(id, true, &mut w);
+    assert_eq!(signals(&w), 2, "a fresh bind signals what still waits");
+    r.ep_bound(id, false, &mut w);
+    r.request(2, who, Req::Send { id, len: 1, moved: Moved::NONE, call: None }, &mut svc, &mut w);
+    assert_eq!(signals(&w), 2, "unbound again");
+}
+
+/// rev-766 L5: a peer that ends with nobody receiving leaves a notice; a bound endpoint signals it, and the
+/// receive that follows gets PEER_CLOSED.
+#[test]
+fn a_peer_that_ends_signals_a_bound_endpoint() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = NoServices;
+    let mut w = Wire::new();
+    let who = Caller { pid: 0x101, badge: 7, ..Caller::default() };
+    let id = 0x105;
+    let rx = Rx { cap: 64, take: true, poll: false };
+    r.ep_bound(id, true, &mut w);
+    r.request(0, Caller::default(), Req::Recv { id, rx }, &mut svc, &mut w);
+    r.request(1, who, Req::Send { id, len: 0, moved: Moved::NONE, call: None }, &mut svc, &mut w);
+    w.back.clear();
+    r.ended(1, &mut svc, &mut w);
+    let sigs: Vec<u32> =
+        w.back.iter().filter_map(|m| if let ToClient::Signal(c) = m { Some(*c) } else { None }).collect();
+    assert_eq!(sigs, [id], "no receiver waits: the bound bit tells the server");
+    w.back.clear();
+    r.request(0, Caller::default(), Req::Recv { id, rx: Rx { poll: true, ..rx } }, &mut svc, &mut w);
+    let Some(ToClient::Answer(0, a)) = w.back.pop_front() else { panic!("no answer") };
+    assert_eq!(a.out.map(|o| o.flags), Some(recv::PEER_CLOSED));
 }

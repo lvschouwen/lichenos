@@ -196,7 +196,7 @@ fn connections_bind_signal_and_disconnect() {
     let mut w = World::new();
     let n = w.o.notify_create(0, &mut w.h);
     let no = w.obj(0, n);
-    let held = w.o.conn_hold(0).unwrap();
+    let held = w.o.conn_hold(0, None).unwrap();
     assert!(w.o.bit_free(no.object, 3));
     w.o.conn_bind(held, 0, 0x4000_0105, Some((no.object, 3)));
     let c = w.h.create_badged(0, Kind::Endpoint, rights::CONNECT, held, 9);
@@ -215,9 +215,9 @@ fn connections_bind_signal_and_disconnect() {
     assert_eq!(w.o.peek_notice(), None);
     assert_eq!(w.o.usage(0), Usage::default());
     // a held entry that never connected goes back
-    let held = w.o.conn_hold(1).unwrap();
+    let held = w.o.conn_hold(1, None).unwrap();
     w.o.conn_unhold(held);
-    assert_eq!(w.o.conn_hold(1), Ok(held));
+    assert_eq!(w.o.conn_hold(1, None), Ok(held));
 }
 
 /// A router call's deadline asks for a cancel once and leaves the process waiting for the answer.
@@ -420,7 +420,7 @@ fn one_wait_takes_a_timer_a_connection_and_a_signal_together() {
     let no = w.obj(0, n);
     let t = w.o.timer_create(0, no, 1 << 1, &mut w.h);
     let to = w.obj(0, t);
-    let held = w.o.conn_hold(0).unwrap();
+    let held = w.o.conn_hold(0, None).unwrap();
     w.o.conn_bind(held, 0, 0x4000_0105, Some((no.object, 3)));
     let c = w.h.create_badged(0, Kind::Endpoint, rights::CONNECT, held, 9);
     assert!(c > 0);
@@ -460,4 +460,40 @@ fn a_waiter_that_ends_leaks_nothing_and_is_never_woken() {
     assert!(!w.o.pending(), "no deadline left armed");
     w.o.expire(u64::MAX, &mut w.m);
     assert!(w.m.woke().is_empty());
+}
+
+/// rev-766 L1: a connect in flight owns its (notification, bit) from the hold, so an EP_BIND cannot take it.
+#[test]
+fn a_connect_in_flight_reserves_its_bit() {
+    let mut w = World::new();
+    let n = w.o.notify_create(0, &mut w.h);
+    let no = w.obj(0, n);
+    let ep = w.o.ep_create(0, &mut w.h);
+    let held = w.o.conn_hold(1, Some((no.object, 3))).unwrap();
+    assert!(!w.o.bit_free(no.object, 3));
+    assert_eq!(w.o.ep_bind(w.obj(0, ep), Some((no, 3)), &mut w.m), err::EBUSY);
+    w.o.conn_unhold(held);
+    assert!(w.o.bit_free(no.object, 3), "a failed connect gives it back");
+    assert_eq!(w.o.ep_bind(w.obj(0, ep), Some((no, 3)), &mut w.m), 0);
+}
+
+/// A connect's reservation holds no reference: held, then bound without a notification (the let-go path of a
+/// connect whose process ended) and closed, or unheld, the notification's count is what it was.
+#[test]
+fn a_reservation_holds_no_reference() {
+    let mut w = World::new();
+    let n = w.o.notify_create(0, &mut w.h);
+    let no = w.obj(0, n);
+    assert_eq!(w.o.refs(Kind::Notify, no.object), 1);
+    let held = w.o.conn_hold(1, Some((no.object, 3))).unwrap();
+    assert_eq!(w.o.refs(Kind::Notify, no.object), 1, "holding takes none");
+    w.o.conn_unhold(held);
+    assert_eq!(w.o.refs(Kind::Notify, no.object), 1);
+    // bound with no notification, then its last reference dropped: nothing of the notification is released
+    let held = w.o.conn_hold(1, Some((no.object, 3))).unwrap();
+    w.o.conn_bind(held, 1, 0x4000_0105, None);
+    let c = Obj { kind: Kind::Endpoint, rights: rights::CONNECT, object: held, badge: 0 };
+    w.o.drop_ref(c);
+    assert_eq!(w.o.refs(Kind::Notify, no.object), 1, "the reservation was never a reference");
+    assert!(w.o.bit_free(no.object, 3), "and it is gone with the entry");
 }

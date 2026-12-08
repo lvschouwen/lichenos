@@ -231,6 +231,7 @@ pub fn ipc_notices(k: &mut Kernel) {
             let a = match n {
                 lichen_kcore::objects::Notice::EpClosed(id) => [2, id, 0, 0, 0, 0],
                 lichen_kcore::objects::Notice::Disconnect(id) => [3, id, 0, 0, 0, 0],
+                lichen_kcore::objects::Notice::EpBind(id, bound) => [5, id, bound as u32, 0, 0, 0],
             };
             (Msg { op: OP_IPCN, seq: 0, a }, Err(n))
         } else {

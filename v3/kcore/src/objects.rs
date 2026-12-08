@@ -53,6 +53,9 @@ pub enum Notice {
     EpClosed(u32),
     /// Connection `id` has no handle any more (`ipc::Router::disconnect`).
     Disconnect(u32),
+    /// App endpoint `id` is bound to a notification (true) or not any more (false): the router signals only the
+    /// bound ones (#766 L2). The state is read when the notice is sent, so a bind and an unbind in between coalesce.
+    EpBind(u32, bool),
 }
 
 /// What a blocked process waits for.
@@ -107,16 +110,21 @@ struct Ep {
     /// The notification the service signals (index + 1; 0 for none) and its bit.
     notify: u16,
     bit: u8,
+    /// A connect in flight (HELD) reserves its (notification + 1, bit) here: read by `bit_free` only, no reference
+    /// is held, so nothing ever releases it (`conn_bind` takes the real one and clears this).
+    rsv: (u16, u8),
     /// `OWE_*`: what the router must still hear of (the entry is not reused until it has), or held for a connect.
     owe: u8,
 }
 const OWE_CLOSED: u8 = 1;
 const OWE_DISC: u8 = 2;
+/// The router has not heard the endpoint's bound state yet (`Notice::EpBind`).
+const OWE_BIND: u8 = 8;
 /// Held for an SVC_CONNECT in flight.
 const HELD: u8 = 4;
 const NOTIFY0: Notify = Notify { refs: 0, creator: NOBODY, bits: 0 };
 const TIMER0: Timer = Timer { refs: 0, creator: NOBODY, notify: 0, bits: 0, armed: false, deadline: 0, period: 0 };
-const EP0: Ep = Ep { refs: 0, creator: NOBODY, recv_refs: 0, gen: 1, conn: 0, notify: 0, bit: 0, owe: 0 };
+const EP0: Ep = Ep { refs: 0, creator: NOBODY, recv_refs: 0, gen: 1, conn: 0, notify: 0, bit: 0, rsv: (0, 0), owe: 0 };
 
 /// Objects a process created and that still exist: the counter hook #626's quotas read. No quota here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -301,8 +309,15 @@ impl<const P: usize> Objects<P> {
             e.recv_refs -= 1;
             if e.recv_refs == 0 && e.conn == 0 {
                 e.owe |= OWE_CLOSED;
+                // nobody can receive any more (EpClosed ends the router's signals), so the bind, its reference on
+                // the notification and its bit go now, not with the last SEND handle (rev-766 M1)
+                let n = core::mem::take(&mut e.notify);
+                if n != 0 {
+                    self.unref_notify(n as usize - 1);
+                }
             }
         }
+        let e = &mut self.ep[i];
         if e.refs != 0 {
             return;
         }
@@ -537,10 +552,14 @@ impl<const P: usize> Objects<P> {
     }
 
     /// Hold an endpoint entry for an SVC_CONNECT of `owner` in flight; ENOSPC when none is free.
-    pub fn conn_hold(&mut self, owner: usize) -> Result<u16, isize> {
+    /// `notify`: the (notification, bit) the connection will use, reserved from now (`bit_free`), no reference yet.
+    pub fn conn_hold(&mut self, owner: usize, notify: Option<(u16, u8)>) -> Result<u16, isize> {
         let i = self.ep.iter().position(|e| e.refs == 0 && e.owe == 0).ok_or(err::ENOSPC)?;
         self.ep[i].owe = HELD;
         self.ep[i].creator = owner as u8;
+        if let Some((n, bit)) = notify {
+            self.ep[i].rsv = (n + 1, bit);
+        }
         Ok(i as u16)
     }
     /// The connect failed or its process is gone: give the held entry back.
@@ -551,13 +570,16 @@ impl<const P: usize> Objects<P> {
     }
     /// SVC_CONNECT's EBUSY check: bit `bit` of notification `notify` names no live connection already.
     pub fn bit_free(&self, notify: u16, bit: u8) -> bool {
-        !self.ep.iter().any(|e| e.notify == notify + 1 && e.bit == bit && e.refs != 0)
+        // a connect in flight (HELD) already owns its bit (rev-766 L1)
+        !self.ep.iter().any(|e| {
+            (e.notify == notify + 1 && e.bit == bit && e.refs != 0) || (e.owe == HELD && e.rsv == (notify + 1, bit))
+        })
     }
     /// The router accepted the connect: held entry `i` becomes connection `conn` with one reference (the caller's
     /// handle, `rights::CONNECT`), bound to bit `bit` of `notify` (which it holds a reference on) if there is one.
     pub fn conn_bind(&mut self, i: u16, owner: usize, conn: u32, notify: Option<(u16, u8)>) {
         let e = &mut self.ep[i as usize];
-        (e.refs, e.recv_refs, e.conn, e.owe, e.creator) = (1, 0, conn, 0, owner as u8);
+        (e.refs, e.recv_refs, e.conn, e.owe, e.creator, e.rsv) = (1, 0, conn, 0, owner as u8, (0, 0));
         if let Some((n, bit)) = notify {
             (e.notify, e.bit) = (n + 1, bit);
             self.notify[n as usize].refs += 1;
@@ -591,6 +613,8 @@ impl<const P: usize> Objects<P> {
         if old != 0 {
             self.unref_notify(old as usize - 1);
         }
+        // the router hears of the bound state (it signals only bound endpoints) and re-checks what waits then
+        self.ep[i].owe |= OWE_BIND;
         if let Some((n, bit)) = notify {
             self.raise(n.object, 1 << bit, m);
         }
@@ -600,12 +624,15 @@ impl<const P: usize> Objects<P> {
     /// The router signals connection `conn`, or (no CONN bit) endpoint id `conn` (gen << 8 | index): its bound bit,
     /// if it has one.
     pub fn conn_signal(&mut self, conn: u32, m: &mut impl Machine) {
-        let ep_id = conn & crate::ipc::CONN_BIT == 0;
-        let found = self.ep.iter().enumerate().find(|(i, e)| {
-            e.refs != 0
-                && e.notify != 0
-                && if ep_id { e.conn == 0 && (e.gen as u32) << 8 | *i as u32 == conn } else { e.conn == conn }
-        });
+        let found = if conn & crate::ipc::CONN_BIT == 0 {
+            let i = (conn & 0xFF) as usize;
+            self.ep
+                .get(i)
+                .filter(|e| e.refs != 0 && e.notify != 0 && e.conn == 0 && (e.gen as u32) << 8 | i as u32 == conn)
+        } else {
+            self.ep.iter().find(|e| e.refs != 0 && e.notify != 0 && e.conn == conn)
+        };
+        let found = found.map(|e| (0, e));
         if let Some((n, bit)) = found.map(|(_, e)| (e.notify - 1, e.bit)) {
             self.raise(n, 1 << bit, m);
         }
@@ -618,6 +645,8 @@ impl<const P: usize> Objects<P> {
                 Some(Notice::EpClosed((e.gen as u32) << 8 | i as u32))
             } else if e.owe & OWE_DISC != 0 {
                 Some(Notice::Disconnect(e.conn))
+            } else if e.owe & OWE_BIND != 0 {
+                Some(Notice::EpBind((e.gen as u32) << 8 | i as u32, e.notify != 0))
             } else {
                 None
             }
@@ -632,6 +661,9 @@ impl<const P: usize> Objects<P> {
                     e.owe &= !OWE_CLOSED
                 }
                 Notice::Disconnect(c) if e.owe & OWE_DISC != 0 && e.conn == c => e.owe &= !OWE_DISC,
+                Notice::EpBind(id, _) if e.owe & OWE_BIND != 0 && (e.gen as u32) << 8 | i as u32 == id => {
+                    e.owe &= !OWE_BIND
+                }
                 _ => continue,
             }
             if self.ep[i].owe == 0 && self.ep[i].refs == 0 {

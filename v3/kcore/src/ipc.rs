@@ -375,6 +375,8 @@ const CONN0: Conn = Conn {
 #[derive(Clone, Copy, Debug, Default)]
 struct EpSig {
     id: u32,
+    /// The client hart's EP_BIND state (`ep_bound`): an unbound endpoint never signals (rev-766 L2).
+    bound: bool,
     want: bool,
     sent: bool,
 }
@@ -418,7 +420,7 @@ impl<const P: usize> Router<P> {
             closed: [0; EP_MAX],
             peers: [peers::Peers::EMPTY; EP_MAX],
             seq: 0,
-            sig: [EpSig { id: 0, want: false, sent: false }; EP_MAX],
+            sig: [EpSig { id: 0, bound: false, want: false, sent: false }; EP_MAX],
             lost: 0,
         }
     }
@@ -442,7 +444,7 @@ impl<const P: usize> Router<P> {
             (0..EP_MAX).for_each(|i| pe.add(i).write(peers::Peers::EMPTY));
             at!((*p).seq).write(0);
             let sg = at!((*p).sig).cast::<EpSig>();
-            (0..EP_MAX).for_each(|i| sg.add(i).write(EpSig { id: 0, want: false, sent: false }));
+            (0..EP_MAX).for_each(|i| sg.add(i).write(EpSig { id: 0, bound: false, want: false, sent: false }));
             at!((*p).lost).write(0);
         }
     }
@@ -528,11 +530,25 @@ impl<const P: usize> Router<P> {
             || self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)).is_some();
         let waiting = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)).is_some();
         if let (true, false, Some(g)) = (left, waiting, self.sig.get_mut(ep_index(id))) {
-            if g.id != id {
-                *g = EpSig { id, ..EpSig::default() };
+            if g.id == id && g.bound {
+                g.want = true;
+                self.flush_signals(port);
             }
-            g.want = true;
-            self.flush_signals(port);
+        }
+    }
+
+    /// The client hart's notice: endpoint `id` is bound (`bound`) or not (EP_BIND). A bound endpoint with something
+    /// already waiting signals now: the message came before the router heard of the bind.
+    pub fn ep_bound(&mut self, id: u32, bound: bool, port: &mut impl Port) {
+        let Some(g) = self.sig.get_mut(ep_index(id)) else { return };
+        if g.id != id {
+            *g = EpSig { id, ..EpSig::default() };
+        }
+        (g.bound, g.sent) = (bound, false);
+        if bound {
+            self.match_ep(id, port);
+        } else {
+            g.want = false;
         }
     }
 

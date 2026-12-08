@@ -320,6 +320,7 @@ fn notice(hub: &mut Hub, n: Notice, port: &mut impl Port) {
     match n {
         Notice::EpClosed(id) => hub.router.ep_closed(id, port),
         Notice::Disconnect(id) => hub.router.disconnect(id, &mut hub.svc),
+        Notice::EpBind(id, bound) => hub.router.ep_bound(id, bound, port),
     }
 }
 
@@ -492,6 +493,7 @@ pub mod serve {
             1 => hub.router.cancel(m.a[1] as usize, m.a[2], m.a[3] as i32 as isize, &mut hub.svc, &mut port),
             2 => super::notice(hub, Notice::EpClosed(m.a[1]), &mut port),
             3 => super::notice(hub, Notice::Disconnect(m.a[1]), &mut port),
+            5 => super::notice(hub, Notice::EpBind(m.a[1], m.a[2] != 0), &mut port),
             4 => hub.router.ended(m.a[1] as usize, &mut hub.svc, &mut port),
             _ => {}
         }

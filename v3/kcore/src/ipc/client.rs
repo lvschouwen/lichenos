@@ -259,7 +259,7 @@ impl<const P: usize> Client<P> {
             }
         }
         let take = h.reserve(p).ok_or(err::EMFILE)?;
-        let held = match o.conn_hold(p) {
+        let held = match o.conn_hold(p, notify) {
             Ok(i) => i,
             Err(e) => {
                 h.unreserve(p, take);
