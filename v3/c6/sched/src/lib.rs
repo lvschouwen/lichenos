@@ -124,6 +124,10 @@ impl Sched {
         }
     }
 
+    /// Where `current` lies in a `Sched`, for a reader that must not form a reference to it (the kernel's access-fault
+    /// path may run while the trap handler holds `&mut`): it reads the one `Tid` through a raw pointer (rev-754f L1).
+    pub const CURRENT_OFFSET: usize = core::mem::offset_of!(Sched, current);
+
     pub fn current(&self) -> Tid {
         self.current
     }

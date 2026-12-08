@@ -327,3 +327,10 @@ fn a_notify_before_the_wait_is_not_lost() {
     s.wait(0, MAX_QUEUES, None);
     assert_eq!(s.state(a), State::Ready);
 }
+
+#[test]
+fn the_current_field_offset_lies_inside_the_scheduler() {
+    // the kernel's fault path reads one Tid at this offset through a raw pointer (rev-754f L1)
+    assert!(Sched::CURRENT_OFFSET + core::mem::size_of::<Tid>() <= core::mem::size_of::<Sched>());
+    assert_eq!(core::mem::size_of::<Tid>(), 1);
+}
