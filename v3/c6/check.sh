@@ -52,6 +52,14 @@ vec=$(awk '/<trap_vectors>:/{on=1;next} on&&/^$/{exit} on' <<<"$dis")
 "$SYSROOT_BIN/llvm-nm" "$ELF" | grep -q ' T trap_vectors$' || { echo "no trap_vectors" >&2; exit 1; }
 [ $((0x$("$SYSROOT_BIN/llvm-nm" "$ELF" | awk '$3=="trap_vectors"{print $1}') % 256)) -eq 0 ] || { echo "trap_vectors is not 256-aligned" >&2; exit 1; }
 echo "trap vectors: 32 x 4 B, 256-aligned"
+# k_trap returns into k_resume by falling through: the instruction after `call k_trap` must be k_resume's first
+# (bench 2026-12-08: a block placed between them turned every trap's return into a fault report)
+kt_call=$(awk '/<trap_common>:/{on=1} on&&/jalr.*<k_trap>/{sub(":", "", $1); print $1; exit}' <<<"$dis")
+kr=$("$SYSROOT_BIN/llvm-nm" "$ELF" | awk '$3=="k_resume"{print $1}')
+kt_next=$(printf '%08x' $((0x${kt_call:-0} + 4)))
+[ -n "$kt_call" ] && [ -n "$kr" ] && [ "$kt_next" = "$kr" ] ||
+  { echo "the instruction after call k_trap ($kt_next) is not k_resume ($kr)" >&2; exit 1; }
+echo "trap return: call k_trap falls through into k_resume at 0x$kr"
 (cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$OUT" c6-kernel)
 HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 0230 ] || { echo "C6 kernel header bytes 2-3 are $HDR, want 0230" >&2; exit 1; }

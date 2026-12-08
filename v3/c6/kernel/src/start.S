@@ -91,14 +91,7 @@ trap_common:
     mv a1, sp
     la sp, _stack_top
     call k_trap
-    # fall through: a0 = the frame to resume
-
-access_fault:
-    csrr a0, mcause
-    mv a1, sp
-    la sp, _stack_top
-    call k_access_fault
-    j park
+    # fall through: a0 = the frame to resume (nothing may sit between this call and k_resume; check.sh pins it)
 
 # k_resume(frame): restore a frame and mret into it (also the first entry into the threads, from kmain).
 .global k_resume
@@ -140,3 +133,11 @@ k_resume:
     lw x31, 124(sp)
     addi sp, sp, {FRAME}
     mret
+
+# The access-fault fast path's landing (#754), after k_resume's mret so no fall-through can reach it.
+access_fault:
+    csrr a0, mcause
+    mv a1, sp
+    la sp, _stack_top
+    call k_access_fault
+    j park
