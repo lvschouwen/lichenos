@@ -208,7 +208,7 @@ const CORE_LOCAL: [Case; 9] = [
 const FB: usize = hw::mem::DISPLAY_FB_CACHED;
 /// The second framebuffer (#632), fenced like the first.
 const FB1: usize = hw::mem::DISPLAY_FB1_CACHED;
-pub(crate) const DISPLAY: [Case; 13] = [
+pub(crate) const DISPLAY: [Case; 15] = [
     ("u.deny.fb-load", u_load, FB, 5),
     ("u.deny.fb-store", u_store, FB, 7),
     ("u.deny.jump-fb", bu_jump, FB, 1),
@@ -216,6 +216,9 @@ pub(crate) const DISPLAY: [Case; 13] = [
     ("u.deny.fb-end-load", u_load, FB + hw::mem::FB_BYTES - 4, 5),
     ("u.deny.fb1-load", u_load, FB1, 5),
     ("u.deny.fb1-store", u_store, FB1 + hw::mem::FB_BYTES - 4, 7),
+    // rev-632 L4: FB1's uncached alias and a jump into it, like FB0's.
+    ("u.deny.fb1-nc-load", u_load, FB1 + 0x4000_0000, 5),
+    ("u.deny.jump-fb1", bu_jump, FB1, 1),
     ("u.deny.gdma-load", u_load, 0x5008_1000, 5),
     ("u.deny.dsi-load", u_load, 0x500A_0000, 5),
     ("u.deny.dsibrg-reg-load", u_load, 0x500A_0800, 5),

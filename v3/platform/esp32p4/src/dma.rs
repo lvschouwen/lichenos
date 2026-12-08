@@ -174,8 +174,8 @@ impl DmaMap {
 pub const LLI_OFF: u32 = FRAME_BYTES;
 const _: () = assert!(LLI_OFF.is_multiple_of(64));
 /// Items in the double-buffer scan-out ring (#632), all in FB0's slack from `LLI_OFF`: item k goes on to item k + 1,
-/// the last back to the first. Eight frames (128 ms) pass before an item is fetched again, so a ring the engine
-/// invalidates as it goes survives a serve round that re-arms it late.
+/// the last back to the first, so eight frames pass between two fetches of the same item. Nothing re-arms the ring:
+/// the engine leaves its items valid (bench ac783b6a); it is written only to flip.
 pub const RING: u32 = 8;
 /// The ring's bytes from `LLI_OFF`.
 pub const RING_BYTES: u32 = RING * crate::dsi::video::LLI_BYTES;

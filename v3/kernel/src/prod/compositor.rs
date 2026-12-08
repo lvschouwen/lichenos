@@ -168,14 +168,20 @@ impl State {
 pub(super) mod api {
     use super::*;
 
+    /// The calls that draw (create, damage, present) need a running compositor.
     fn with<R>(f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
         state().filter(|s| !s.off).map_or(Err(Error::NoSurface), f)
+    }
+    /// The bookkeeping calls (release, owner_ended) run whenever the compositor was started, stopped or not
+    /// (rev-632 L2): a stopped compositor still gives back surfaces and their memory (a #626 pin, later).
+    fn books<R>(f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
+        state().map_or(Err(Error::NoSurface), f)
     }
     pub(in crate::prod) fn create(owner: u32, w: u32, h: u32, mem: SurfaceMem) -> Result<u32, Error> {
         with(|s| s.create(owner, w, h, mem))
     }
     pub(in crate::prod) fn release(owner: u32, id: u32) -> Result<(), Error> {
-        with(|s| {
+        books(|s| {
             s.comp.release(id, owner)?;
             s.reclaim();
             Ok(())
@@ -187,13 +193,14 @@ pub(super) mod api {
     pub(in crate::prod) fn present(owner: u32, id: u32) -> Result<u32, Error> {
         with(|s| s.comp.present(id, owner))
     }
-    /// The owner of the topmost shown surface: input focus (#633 routes it).
+    /// The owner of the topmost shown surface: input focus (#633 routes it). None once the compositor stopped:
+    /// nothing is on the glass to type into (rev-632 L2).
     pub(in crate::prod) fn focus() -> Option<u32> {
-        state().and_then(|s| s.comp.focus())
+        state().filter(|s| !s.off).and_then(|s| s.comp.focus())
     }
     /// A process ended: its surfaces go, their memory comes back.
     pub(in crate::prod) fn owner_ended(owner: u32) -> usize {
-        with(|s| {
+        books(|s| {
             let n = s.comp.release_owner(owner);
             s.reclaim();
             Ok(n)
@@ -526,11 +533,22 @@ fn report(s: &mut State, now: u64) {
         return;
     }
     let us = now - t0;
+    let rate = |c: &Client| (c.presents as u64 * 100_000_000) / us;
+    let clients = (rate(&s.clients[0]), rate(&s.clients[1]));
+    let (fps, p95) = perf_rows(st, frames, us, clients);
+    run_row(s, fps, p95, clients);
+    check_rows(s);
+    let st = &mut s.stats;
+    st.reported += 1;
+    (st.frames0, st.n, st.px, st.split) = (Some((now, 0)), 0, 0, Split::default());
+    s.clients.iter_mut().for_each(|c| c.presents = 0);
+}
+
+/// The window's PERF lines; (fps x 100, compose p95 in us).
+fn perf_rows(st: &mut Stats, frames: u32, us: u64, (a, b): (u64, u64)) -> (u64, u32) {
     let fps = (frames as u64 * 100_000_000) / us;
     let n = st.n.min(st.t.len());
     let (p50, p95) = lichen_kcore::perf::median_p95(&mut st.t[..n]).unwrap_or((0, 0));
-    let rate = |c: &Client| (c.presents as u64 * 100_000_000) / us;
-    let (a, b) = (rate(&s.clients[0]), rate(&s.clients[1]));
     kprintln!("PERF gfx.compose_fps fps={}.{:02} frames={frames} window_us={us}", fps / 100, fps % 100);
     kprintln!("PERF gfx.compose_time p50_us={p50} p95_us={p95} n={n} px_per_frame={}", st.px / st.n.max(1) as u64);
     kprintln!("PERF gfx.client_fps a={}.{:02} b={}.{:02}", a / 100, a % 100, b / 100, b % 100);
@@ -543,6 +561,11 @@ fn report(s: &mut State, now: u64) {
         sp.check_us / k,
         sp.calls as u64 / k
     );
+    (fps, p95)
+}
+
+/// `comp.run`: the rate floor, no underrun, and focus on the top client.
+fn run_row(s: &State, fps: u64, p95: u32, (a, b): (u64, u64)) {
     let underruns = display::underruns().unwrap_or(u32::MAX);
     let focus = s.comp.focus();
     let ok = fps >= 2_500 && underruns == 0 && focus == Some(CLIENTS[1].0);
@@ -558,6 +581,10 @@ fn report(s: &mut State, now: u64) {
         b % 100,
         CLIENTS[1].0
     );
+}
+
+/// The correctness rows, counted since start: tearing, the composed buffer against the scene, the shown buffer.
+fn check_rows(s: &State) {
     // The tearing check (owner, 2026-12-07: the single-buffered image tore visibly): no compose since the start found
     // the engine reading the buffer it drew.
     let (t, c, seen) = (s.tears, s.composes, s.saw_front);
@@ -571,7 +598,7 @@ fn report(s: &mut State, now: u64) {
     kcheck!(
         "comp.correct",
         if bad == 0 && n > 0 { Pass } else { Fail },
-        "{bad} of {n} composed buffers differed from the scene computed from the surfaces ({} sampled rows, CRC-32)",
+        "{bad} of {n} composed buffers differed from the scene computed from the surfaces ({} sampled rows, pixel by pixel)",
         CRC_ROWS.len()
     );
     let (n, bad) = s.front_checks;
@@ -581,7 +608,4 @@ fn report(s: &mut State, now: u64) {
         "{bad} of {n} checks found the shown buffer changed between its flip and the next ({} sampled rows, CRC-32)",
         CRC_ROWS.len()
     );
-    st.reported += 1;
-    (st.frames0, st.n, st.px, st.split) = (Some((now, 0)), 0, 0, Split::default());
-    s.clients.iter_mut().for_each(|c| c.presents = 0);
 }
