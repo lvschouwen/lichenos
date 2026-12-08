@@ -32,9 +32,10 @@ impl Grant {
         }
     }
 
-    /// This grant with exactly `services` (a kernel stage that starts a test app with a service, #625).
+    /// This grant with exactly `services` (a kernel stage that starts a test app with a service, #625), cut to the origin's ceiling like every other
+    /// route to a mask (#753, rev-753b L1).
     pub const fn with_services(self, services: u32) -> Grant {
-        Grant { services, ..self }
+        Grant { services: manifest::effective_services(services, self.origin), ..self }
     }
 
     /// An image built into the kernel image, without a manifest: the flash origin, no capability, the SD quotas.
@@ -205,6 +206,8 @@ mod tests {
         let parent = Grant { caps: cap::SPAWN, ..Grant::of(&all, Origin::System) };
         assert_eq!(parent.spawn(&all, Origin::Sd).unwrap().services, 1 << id::FS);
         assert_eq!(parent.spawn(&all, Origin::System).unwrap().services, echo);
+        assert_eq!(Grant::of(&all, Origin::Sd).with_services(echo).services, 1 << id::FS);
+        assert_eq!(Grant::builtin().with_services(echo).services, echo);
     }
 
     #[test]
