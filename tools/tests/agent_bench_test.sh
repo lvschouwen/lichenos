@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Host test (#726): tools/agent-bench.sh, the agents' lock-gated lichen-bench wrapper. A fake HOME holds badge-logs, the
+# port file and a fake lichen-bench that prints its arguments, so nothing reaches a badge.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+W=$here/../agent-bench.sh
+tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT
+export HOME=$tmp XDG_CONFIG_HOME=$tmp/.config
+mkdir -p "$tmp/.local/state/lichen-orch/bin" "$tmp/.config/why2025-badge"
+fake=$tmp/.local/state/lichen-orch/bin/lichen-bench
+lock=$tmp/badge-logs/bench.lock
+cd "$tmp" || exit 1
+fail=0
+check() { # $1 = expected exit, $2 = label, rest = wrapper args; output in $out
+  local want=$1 label=$2
+  shift 2
+  out=$(bash "$W" "$@" 2>&1)
+  local got=$?
+  [ "$got" = "$want" ] || { echo "FAIL: $label: exit $got, expected $want: $out" >&2; fail=1; }
+}
+has() { [[ $out == *"$1"* ]] || { echo "FAIL: output lacks '$1': $out" >&2; fail=1; }; }
+
+# no binary installed yet, no claim
+check 3 "verb without a claim" 726 diag PORT mem; has "no claim"
+check 0 "status free" status; has free
+check 0 "claim" claim 726
+check 3 "binary missing" 726 diag PORT mem; has "not installed"
+printf '#!/bin/sh\necho "ARGS $*"\n' >"$fake" && chmod +x "$fake"
+printf '/dev/serial/by-id/usb-Test_Badge-if00\n' >"$tmp/.config/why2025-badge/port"
+seal() { sha256sum <"$fake" | cut -d' ' -f1 >"$fake.source"; }
+check 3 "binary without a .source" 726 diag PORT mem; has "does not match"
+seal
+# a verb under the claim: --i-hold-bench added, PORT substituted, a duplicate hold flag dropped
+check 0 "deploy under the claim" 726 deploy PORT layout.txt --i-hold-bench
+has "ARGS deploy --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 $tmp/layout.txt"
+# the claim is bench.lock, in the form lichen-bench treats as not its own (so main's runs refuse while it stands)
+grep -qE '^agent 726 [0-9]+$' "$lock" || { echo "FAIL: claim file: $(cat "$lock")" >&2; fail=1; }
+grep -q '^lichen-bench ' "$lock" && { echo "FAIL: claim looks like lichen-bench's own lock" >&2; fail=1; }
+# another issue: refused while the claim stands, for claims and verbs alike
+check 3 "second claimer" claim 627; has "#726 holds"
+check 3 "verb under another claim" 627 run PORT k.bin; has "held by 726"
+check 0 "extend own claim" claim 726 90
+# refusals that never reach the binary
+check 3 "verb outside the allowlist" 726 c6img pack x
+check 3 "efuse argument" 726 write-region PORT 0x0 burn-EFUSE.bin; has eFuses
+check 3 "whole-flash restore" 726 recover PORT --backup full.bin
+check 3 "backup= form" 726 recover PORT --backup=full.bin
+# H1: paths stay in a slot or a temp dir; outputs never go over the binary, a hook, config or the lock
+check 3 "output over the binary" 726 read-region PORT 0x0 0x1000 "$fake"; has outside
+check 3 "output into a hook" 726 read-region PORT 0x0 0x1000 "$here/../../.claude/hooks/guard-badge.sh"; has outside
+check 3 "--log into the home dir" 726 run PORT k.bin --log=/home/x/.bashrc; has outside
+check 3 "a raw device path" 726 diag /dev/ttyACM0 mem; has outside
+ln -s "$fake" "$tmp/innocent.bin"
+check 3 "a symlink in tmp to the binary" 726 read-region PORT 0x0 0x1000 "$tmp/innocent.bin"; has outside
+mkdir -p "$tmp/slot/.claude/hooks" && : >"$tmp/slot/.claude/settings.json"
+check 3 "a slot's own hooks dir" 726 read-region PORT 0x0 0x1000 "$tmp/slot/.claude/hooks/x.sh"; has outside
+check 3 "a slot's own settings" 726 read-region PORT 0x0 0x1000 "$tmp/slot/.claude/settings.json"; has outside
+check 3 "output into the lock dir" 726 run PORT k.bin --log "$tmp/badge-logs/x.log"; has outside
+check 0 "outputs in tmp pass" 726 read-region PORT 0x0 0x1000 "$tmp/out.bin" --log "$tmp/r.log"
+has "ARGS read-region --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 0x0 0x1000 $tmp/out.bin --log $tmp/r.log"
+check 0 "plain words pass" 726 diag PORT mem
+# L8: a key=value with a dot is not a path; the run dir is removed after the run
+check 0 "key=value untouched" 726 run PORT k.bin --config build=fw.x
+has "--config build=fw.x"
+# #747: a value after --require is a row id; anything else keeps the path rule
+check 0 "--require row id" 726 load-ram PORT --require irq.sweep --require low.load
+has "--require irq.sweep --require low.load"
+check 0 "--require=row id" 726 load-ram PORT --require=irq.sweep; has "--require=irq.sweep"
+check 0 "--require star is no row id" 726 load-ram PORT --require "irq.*"; has "--require $tmp/irq.*"
+check 3 "--require ../../etc/x" 726 load-ram PORT --require ../../etc/x; has outside
+check 3 "--require=../../etc/x" 726 load-ram PORT --require=../../etc/x; has outside
+check 3 "--require with a slash" 726 load-ram PORT --require /etc/a.b; has outside
+check 3 "--require=/etc/x.y" 726 load-ram PORT --require=/etc/x.y; has outside
+check 3 "--require leading dot" 726 load-ram PORT --require ../../etc/.x.y; has outside
+# not row-id shaped after --require: the path rule resolves it as before (here into the run's cwd)
+check 0 "--require uppercase is a path" 726 load-ram PORT --require Irq.sweep; has "--require $tmp/Irq.sweep"
+check 0 "--require .hid.x is a path" 726 load-ram PORT --require .hid.x; has "--require $tmp/.hid.x"
+# a row-id-shaped value elsewhere is still a path
+check 0 "row id shape outside --require" 726 load-ram PORT irq.sweep; has "$tmp/irq.sweep"
+check 0 "row id shape after --log" 726 run PORT k.bin --log irq.sweep; has "--log $tmp/irq.sweep"
+check 3 "row id shape outside, escaping" 726 load-ram PORT ../../etc/x.y; has outside
+check 0 "second value after a row id is a path" 726 load-ram PORT --require irq.sweep low.load; has "irq.sweep $tmp/low.load"
+check 0 "flag between --require and id" 726 load-ram PORT --require --log irq.sweep; has "--log $tmp/irq.sweep"
+# M3: a hard link into tmp (or a slot) to the binary or a hook passes realpath, so it is refused by link count
+# (M4: also cargo's hard-linked release outputs as inputs): the binary gets a private copy, never the linked inode
+ln "$fake" "$tmp/hard.bin"
+cp "$fake" "$tmp/fake.before"
+check 0 "a hard link is passed as a copy" 726 read-region PORT 0x0 0x1000 "$tmp/hard.bin"
+[[ $out == *"/tmp/agent-bench."*"/linked."*"/hard.bin"* ]] || { echo "FAIL: hard link not replaced by a copy: $out" >&2; fail=1; }
+[[ $out == *" $tmp/hard.bin"* ]] && { echo "FAIL: the linked path reached the binary: $out" >&2; fail=1; }
+cmp -s "$fake" "$tmp/fake.before" || { echo "FAIL: the binary changed" >&2; fail=1; }
+rm -f "$tmp/hard.bin" "$tmp/fake.before"
+mkfifo "$tmp/fifo.bin"
+check 3 "a fifo as output" 726 read-region PORT 0x0 0x1000 "$tmp/fifo.bin"; has "not a regular file"
+printf 'x' >"$tmp/plain.bin"
+check 0 "an existing plain file passes" 726 write-region PORT 0x10000 "$tmp/plain.bin"
+# TMPDIR is not an allowed root
+TMPDIR=$tmp/.config check 3 "TMPDIR is no root" 726 run PORT k.bin --log "$tmp/.config/x.log"; has outside
+# a bare name runs from a fresh temp dir, not the caller's cwd; relative paths reach the binary canonical
+printf '#!/bin/sh\necho "ARGS $*"; echo "CWD $PWD"\n' >"$fake"
+check 3 "binary changed after install" 726 diag PORT mem; has "does not match"
+seal
+mkdir -p "$tmp/slot/sub" && cd "$tmp/slot/sub" || exit 1
+check 0 "bare name" 726 read-region PORT 0x0 0x1000 out
+[[ $out == *"CWD $tmp/slot/sub"* ]] && { echo "FAIL: ran in the caller's cwd: $out" >&2; fail=1; }
+rundir=$(sed -n 's/^CWD //p' <<<"$out")
+[[ $rundir == /tmp/agent-bench.* ]] || { echo "FAIL: run dir: $rundir" >&2; fail=1; }
+[ -e "$rundir" ] && { echo "FAIL: run dir left behind: $rundir" >&2; fail=1; }
+check 0 "relative path made canonical" 726 run PORT ../k.bin --log=./r.log
+has "ARGS run --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 $tmp/slot/k.bin --log=$tmp/slot/sub/r.log"
+cd "$tmp" || exit 1
+# a bad port file is refused before anything runs
+cp "$tmp/.config/why2025-badge/port" "$tmp/port.good"
+printf '/etc/passwd\n' >"$tmp/.config/why2025-badge/port"
+check 3 "bad port file" 726 diag PORT mem; has "no valid port"
+cp "$tmp/port.good" "$tmp/.config/why2025-badge/port"
+check 3 "bad issue" claim abc
+check 3 "minutes over the max" claim 726 500
+# a run in progress (flock held) blocks release and takeover
+(flock 9; sleep 3) 9<"$lock" &
+sleep 0.3
+check 3 "release during a run" release 726; has "still holds"
+wait
+check 0 "release" release 726
+# an own expired claim: verbs refuse, a fresh claim takes it back
+printf 'agent 726 1\n' >"$lock"
+check 3 "own expired claim" 726 diag PORT mem; has expired
+check 0 "reclaim own expired" claim 726
+check 0 "release again" release 726
+[ -e "$lock" ] && { echo "FAIL: release left the lock" >&2; fail=1; }
+# an expired claim is taken over; a live one of main is never touched
+printf 'agent 627 1\n' >"$lock"
+check 0 "take over expired" claim 726; has "expired claim of #627"
+check 3 "release of a claim that is not yours" release 627
+# L2: a stale lichen-bench lock (its run died, flock free) is taken over; a live one is not
+printf 'lichen-bench 4242\n' >"$lock"
+check 3 "verb under a lichen-bench lock" 726 diag PORT mem; has "held by run"
+(flock 9; sleep 3) 9<"$lock" &
+sleep 0.3
+check 3 "live lichen-bench run" claim 726
+wait
+check 0 "stale lichen-bench lock taken over" claim 726; has "stale lichen-bench"
+grep -qE '^agent 726 [0-9]+$' "$lock" || { echo "FAIL: takeover content: $(cat "$lock")" >&2; fail=1; }
+rm -f "$lock"
+: >"$lock"
+check 3 "main's empty bench.lock" claim 726; has "main holds"
+check 3 "verb under main's lock" 726 diag PORT mem; has "held by main"
+check 3 "release main's lock" release 726
+[ -e "$lock" ] || { echo "FAIL: main's lock was removed" >&2; fail=1; }
+check 0 "status main" status; has "main holds"
+[ "$fail" = 0 ] && echo "agent_bench_test: ok"
+exit "$fail"

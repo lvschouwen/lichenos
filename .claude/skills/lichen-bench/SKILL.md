@@ -1,11 +1,11 @@
 ---
 name: lichen-bench
-description: "Main-session-only bench procedure for the WHY2025 badge: flash, console, OTA. Never for subagents."
+description: "Main-session bench procedure for the WHY2025 badge: flash, console, OTA. Agents use tools/agent-bench.sh (#726) instead."
 ---
 
 # Lichen bench (main session only)
 
-Subagents never run any of this; they stop at a green build and a local commit. Before a bench pass: the last merge is followed by `./firmware/build.sh reconfigure build` so the image is labelled `fw-<sha>` of HEAD.
+Subagents never run any of this; their badge route is `tools/agent-bench.sh` under a claim (#726). Before main benches: `tools/agent-bench.sh status` must say free (an agent's claim lives in `~/badge-logs/bench.lock` as `agent <issue> <expiry>`; never `touch` over it). Before a bench pass: the last merge is followed by `./firmware/build.sh reconfigure build` so the image is labelled `fw-<sha>` of HEAD.
 
 ## Flash
 

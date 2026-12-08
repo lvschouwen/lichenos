@@ -39,8 +39,10 @@ for suite in "python3 -I $src/tools/gate/test_select.py" \
   "bash $src/tools/tests/gate_legacy_stamp_test.sh" \
   "bash $src/tools/tests/gate_hook_e2e_test.sh" \
   "bash $src/tools/tests/gate_override_test.sh" \
+  "bash $src/tools/tests/guard_agent_test.sh" \
   "python3 -I $src/tools/tests/check_layers_test.py" \
   "python3 -I $src/tools/tests/check_standard_test.py" \
+  "python3 -I $src/tools/tests/v3_load_ram_test.py" \
   "python3 -I $src/orchestration/tools/test_records.py"; do
   for mode in hookenv slotenv; do
     # shellcheck disable=SC2086

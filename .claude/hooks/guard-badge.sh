@@ -28,6 +28,70 @@ deny() {
 # The on-air allow list (rule 3) is editable from the main session (#487: one dev badge, the bench adds its test
 # nodes); only what it lets on air is judged below.
 [ -n "$cmd" ] || finish
+# 0. Subagents and teammates (the hook input carries an agent_id) reach the badge only through the MAIN checkout's
+#    tools/v3-load-ram.sh (#614: RAM-bounded, locked, no flash) or tools/agent-bench.sh (#726: lichen-bench badge
+#    verbs under the agent's own claim on bench.lock, flash and wipe allowed, never eFuse), and only as one plain invocation: its absolute path,
+#    then arguments of [A-Za-z0-9_./+:=@%,-] separated by spaces. No separator, expansion, redirect, newline, wrapper
+#    or variable prefix gets through, and a slot's own (editable) copy is refused. The main checkout is the git common
+#    dir's parent (of this hook's checkout, not the
+#    agent's cwd), never the agent's slot. Everything else naming badge.sh, ssh, scp or esptool in command position
+#    (after a separator, a quote or a wrapper word) is refused, so a grep or a commit message naming them passes.
+#    Main has no agent_id and is judged by the rules below only.
+agent_id=$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null || true)
+if [ -n "$agent_id" ]; then
+  # Trust is anchored on this hook's own checkout (settings run it from $CLAUDE_PROJECT_DIR, the main checkout),
+  # never on the cwd in the hook input: an agent that cd's into a repo of its own must not get that repo's copy trusted
+  hook_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  common=$(git -C "$hook_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  # #726: tools/agent-bench.sh is the second trusted wrapper (lock-gated flash, wipe and run under an agent's claim;
+  # never eFuse), judged exactly like v3-load-ram.sh
+  trusted='' trusted2=''
+  case $common in /*/.git) trusted=${common%/.git}/tools/v3-load-ram.sh trusted2=${common%/.git}/tools/agent-bench.sh ;; esac
+  wrapper_re='^(/[A-Za-z0-9_./-]+)( +[A-Za-z0-9_./+:=@%,-]+)* *$'
+  # #732: agent-bench.sh alone may carry quoted c6 bench words, each exactly one of the four (plus `c6 log <1..120>`, #735) and only as the value
+  # of --send; each is swapped for a plain placeholder, so the plain-argument check below still judges the rest.
+  # Every swap matches the exact literal with a space on both sides (a trailing space is appended once), so the
+  # occurrence found is the one replaced and nothing can be glued onto a word (rev-732-guard L1)
+  wcmd=$cmd
+  if [ -n "$trusted2" ] && [[ $cmd == "$trusted2 "* ]]; then
+    wcmd="$cmd "
+    for w in 'c6 status' 'c6 info' 'c6 write c6img' 'c6 sdio'; do
+      lit=" --send \"$w\" "
+      while [[ $wcmd == *"$lit"* ]]; do wcmd=${wcmd/"$lit"/" --send c6word "}; done
+    done
+    # #735 (owner 12-08): the read-only `c6 log <n>` with n exactly 1..120 (no sign, no leading zero), swapped the
+    # same way: the match is the whole quoted value with a space on both sides, so nothing can be glued on
+    logre=' --send "c6 log (120|1[01][0-9]|[1-9][0-9]?)" '
+    while [[ $wcmd =~ $logre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+  fi
+  if [ -n "$trusted" ] && [[ $wcmd =~ $wrapper_re ]] &&
+    { [ "${BASH_REMATCH[1]}" = "$trusted" ] || [ "${BASH_REMATCH[1]}" = "$trusted2" ]; }; then
+    finish
+  fi
+  # the bench lock is main's: an agent that removed it could load-ram during main's flash or soak. The whole
+  # badge-logs dir is off limits (agents get their output on stdout), so a glob like bench.l* is caught too. A text
+  # match is a guard against mistakes, not against a hostile agent writing a script.
+  if printf '%s' "$cmd" | grep -qE 'badge-logs|bench\.lock|bench\.l[*?[]'; then
+    deny "the bench lock (badge-logs/bench.lock) is main's bench claim; agents never create, remove or touch it (#614)"
+  fi
+  cw="(^|[;&|(\`'\"{]|\\b(then|do|else|exec|command|env|sudo|time|xargs|nohup|bash|sh|source|timeout[[:space:]]+[0-9.]+[smh]?))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:];&|'\"]*/)?"
+  # the agents' lichen-bench is main's install (#726): agents never run the installer or write into its bin dir (a
+  # grep or a commit message naming them passes)
+  if printf '%s\n' "$cmd" | grep -qE "${cw}agent-bench-install\.sh|(^|[^[:alnum:]_-])(cp|mv|install|ln|rsync|tee|dd|truncate|chmod)[[:space:]][^;&|]*lichen-orch/bin|>[[:space:]]*[^[:space:];&|]*lichen-orch/bin"; then
+    deny "the agents' lichen-bench binary is installed by main only (tools/agent-bench-install.sh, #726)"
+  fi
+  # a slot's own lichen-bench build toward the badge (its badge verbs, also through cargo run with or without -- or with a quote after
+  # the name) goes through agent-bench.sh instead (#726); its host-only verbs (report, perf, check-image, c6img) pass.
+  # A renamed copy is not caught: a guard against mistakes, as above
+  bv='write-region|read-region|run|load-ram|deploy|recover|loop|diag'
+  if printf '%s\n' "$cmd" | grep -qE "${cw}(lichen-bench|agent-bench\.sh)[\"']?[[:space:]]+[\"']?(${bv}|claim|release|status|[0-9]+)([\"'[:space:]]|\$)" ||
+    printf '%s\n' "$cmd" | grep -qE "${cw}cargo[[:space:]]+(\+[^[:space:]]+[[:space:]]+)?(run|r)([[:space:]][^;&|]*)?[[:space:]](--[[:space:]]+)?[\"']?(${bv})([\"'[:space:]]|\$)"; then
+    deny "agents reach the badge with lichen-bench only through the main checkout's tools/agent-bench.sh, as one plain command (claim <issue>, then <issue> <verb> ...; #726)"
+  fi
+  if printf '%s\n' "$cmd" | grep -qE "${cw}(badge\.sh|v3-load-ram\.sh|ssh|scp|esptool(\.py)?)([[:space:]]|\$)"; then
+    deny "agents may run only the main checkout's tools/v3-load-ram.sh or tools/agent-bench.sh (#726), as one plain command (no ; & | \$ \` ( ) { } < > or newline, no wrapper or variable prefix, not a slot copy) toward the badge; every other badge.sh verb, ssh and esptool is main's (#614)"
+  fi
+fi
 if printf '%s' "$cmd" | grep -qE 'badge\.sh[^|;&]*flash-fw[^|;&]*--wipe-storage'; then
   ask "flash-fw --wipe-storage erases the MeshCore identity, contacts and channels on the badge. First-install only; needs Lucas."
 fi
