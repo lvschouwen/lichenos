@@ -31,7 +31,7 @@
 
 use crate::frame::{
     decode, encode, peek_raw, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, KNOWN_CAPS,
-    MAX_FRAME, MINOR_DELTAS, VERSION_MAJOR, VERSION_MINOR,
+    MAX_FRAME, MINOR_DELTAS, MINOR_TIME, VERSION_MAJOR, VERSION_MINOR,
 };
 use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_HELLO, T_HELLO_ACK, T_REFUSE};
 
@@ -752,12 +752,16 @@ impl Link {
     /// need a minor-1 peer, because a minor-0 peer would refuse them and then see a gap on every later frame.
     fn control_allowed(&self, m: &Control, sending: bool) -> bool {
         let new = self.s.peer_minor >= MINOR_DELTAS;
+        let time = self.s.peer_minor >= MINOR_TIME;
         let (host, dev) = (self.s.role == Role::Host, self.s.role == Role::Device);
         match m {
             Control::IdentReq | Control::Ident(_) => true,
             Control::Quiesce { .. } => new && if sending { host } else { dev },
             Control::QuiesceAck { .. } => new && if sending { dev } else { host },
             Control::Error { .. } => new,
+            // minor 2 (#779): the host asks, the device answers
+            Control::TimeReq { .. } => time && if sending { host } else { dev },
+            Control::Time { .. } => time && if sending { dev } else { host },
             _ => false,
         }
     }
@@ -886,7 +890,8 @@ impl Link {
         c.rx_pending = 0;
     }
 
-    /// IDENT_REQ, IDENT and (to a minor-1 peer) the QUIESCE, QUIESCE_ACK and ERROR messages, on the control channel.
+    /// IDENT_REQ, IDENT, (to a minor-1 peer) QUIESCE, QUIESCE_ACK and ERROR, and (to a minor-2 peer) TIME_REQ and TIME,
+    /// on the control channel.
     pub fn send_control(&mut self, msg: &Control, out: &mut [u8]) -> Result<usize, SendError> {
         if !self.control_allowed(msg, true) {
             return Err(SendError::NotAllowed);

@@ -30,9 +30,14 @@ pub const VERSION_MAJOR: u8 = 1;
 /// Protocol minor spoken by this crate.
 /// Minor 1 (#636): QUIESCE, QUIESCE_ACK and ERROR control messages, the control window reserve, heartbeats, and
 /// channel 6 never granted. A minor-0 peer is still accepted, but is never sent a minor-1 message.
-pub const VERSION_MINOR: u8 = 1;
+///
+/// Minor 2 (#779): the TIME_REQ and TIME control messages (clock correlation, `timesync`). A minor-1 peer is never
+/// sent one: it would refuse the message and see a gap on every later frame.
+pub const VERSION_MINOR: u8 = 2;
 /// First minor that understands the minor-1 control messages and the window reserve.
 pub const MINOR_DELTAS: u8 = 1;
+/// First minor that understands TIME_REQ and TIME.
+pub const MINOR_TIME: u8 = 2;
 /// Number of channels. Numbers are stable and append-only.
 pub const CHANNELS: usize = 7;
 /// Bytes of the header the CRC covers before the payload (everything but the CRC itself).

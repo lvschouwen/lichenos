@@ -17,7 +17,7 @@ little endian. Maximum frame 1536 bytes (three 512-byte SDIO blocks), header 22 
 | off | size | field   | meaning |
 |-----|------|---------|---------|
 | 0   | 1    | major   | protocol major (1). |
-| 1   | 1    | minor   | protocol minor (1); informational, a different minor is accepted. |
+| 1   | 1    | minor   | protocol minor (2); informational, a different minor is accepted. |
 | 2   | 1    | channel | 0 control, 1 diag, 2 backlight, 3 lora, 4 wifi, 5 hci, 6 image (reserved: it decodes, but its capability bit is never granted). Append-only. |
 | 3   | 1    | flags   | reserved, must be 0. |
 | 4   | 2    | length  | payload bytes, at most 1514. |
@@ -82,6 +82,8 @@ first payload byte (message type; HELLO is 1). Everything else may change with a
 | 6    | QUIESCE   | reason u8 (1 install, 2 reset), token u32 (6 bytes). Minor 1, host to device only. |
 | 7    | QUIESCE_ACK | token u32, the QUIESCE's (5 bytes). Minor 1, device to host only: the radios are stopped. |
 | 8    | ERROR     | code u16, channel u8 (a channel number 0..6, or 0xFF for none), detail u32 (8 bytes). Minor 1, either direction. |
+| 9    | TIME_REQ  | t1 u64, the host's microsecond clock when it sent this (9 bytes). Minor 2, host to device only. |
+| 10   | TIME      | t1 u64 (the TIME_REQ's, echoed), t2 u64 (the device's microsecond clock when it answered), gen u32 (the device's boot generation, never 0: a 0 is `BadControl`) (21 bytes). Minor 2, device to host only. |
 
 Firmware identification: HELLO and HELLO_ACK carry the sender's link major, minor and `build_id`; IDENT repeats them.
 `build_id` is the C6 image's `fw_id` (the c6img header field), so the host can compare the running firmware with the
@@ -96,6 +98,15 @@ would refuse them as `NotAllowed`, and a refused in-sequence frame leaves it exp
 refuses them from one. A QUIESCE received by the host, or a QUIESCE_ACK by the device, is `NotAllowed`. The device
 stops its radios on QUIESCE and answers QUIESCE_ACK with the same token; the host then resets the C6 for the
 install. The link layer only carries the messages; what the C6 does is C6 policy.
+
+Clock correlation (#779, minor 2): the host sends TIME_REQ with its clock `t1`, the device answers TIME, and the host
+reads its clock `t3` on receipt. With the path assumed symmetric the device clock is ahead by
+`offset = t2 - (t1 + (t3 - t1) / 2)`, good to `uncertainty = (t3 - t1) / 2`; a `t3` before `t1` is refused. Both clocks
+count microseconds since their own chip's reset. `gen` changes on every device restart (the device clock starts again
+from 0), so the host drops every sample of an older generation (`lichen_link::timesync`). The exchange runs at link-up,
+after every device restart and then every 10 s. TIME_REQ and TIME take a control credit and a window slot like IDENT,
+and exist from minor 2: an end never sends them to a minor-1 or minor-0 peer, and refuses them from one. A TIME_REQ
+received by the host, or a TIME by the device, is `NotAllowed`.
 
 A message is consumed exactly: any trailing byte, unknown type or unknown REFUSE reason is `BadControl`.
 `caps` bit n enables channel n (bit 0, control, is always required). Every `credits[n]` must be at most 0x7FFF (a larger value is refused as `frame`, by the device on HELLO and by the host on HELLO_ACK), so the cumulative grant delta mod 2^16 stays unambiguous. `credits[n]` is the number of frames on

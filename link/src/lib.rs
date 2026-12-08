@@ -5,7 +5,7 @@
 //! lints below forbid indexing, unchecked arithmetic, `unwrap`, `expect` and `panic!` outside tests).
 //!
 //! Layers: [`frame`] (wire header, CRC-32), [`msg`] (control-channel messages), [`link`] (handshake, sequence,
-//! credits, window, heartbeat), [`sched`] (transmit priority). The wire format is documented in `v3/link/vectors/README.md`, next to the golden vectors
+//! credits, window, heartbeat), [`sched`] (transmit priority), [`timesync`] (P4 <-> C6 clock correlation, #779). The wire format is documented in `v3/link/vectors/README.md`, next to the golden vectors
 //! the tests compare byte for byte.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -27,10 +27,11 @@ pub mod frame;
 pub mod link;
 pub mod msg;
 pub mod sched;
+pub mod timesync;
 
 pub use frame::{
     decode, encode, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD,
-    VERSION_MAJOR, VERSION_MINOR,
+    MINOR_TIME, VERSION_MAJOR, VERSION_MINOR,
 };
 pub use link::{
     Block, Config, Counters, Established, Event, GrantError, Link, Role, Rx, SendError, State, CONTROL_RESERVE,
@@ -38,3 +39,4 @@ pub use link::{
 };
 pub use msg::{Control, Hello, Ident, QuiesceReason, RefuseReason};
 pub use sched::{Scheduler, PRIORITY};
+pub use timesync::{estimate, Reject, Sample, TimeSync};

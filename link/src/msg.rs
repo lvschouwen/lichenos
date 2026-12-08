@@ -11,6 +11,8 @@
 //! | 6    | QUIESCE   | reason u8 (1 install, 2 reset), token u32 (minor 1, host to device)                     |
 //! | 7    | QUIESCE_ACK | token u32 (minor 1, device to host: radios are stopped)                              |
 //! | 8    | ERROR     | code u16, channel u8 (0xFF = none), detail u32 (minor 1, either direction)              |
+//! | 9    | TIME_REQ  | t1 u64 (the host's microsecond clock; minor 2, host to device)                           |
+//! | 10   | TIME      | t1 u64 (echo), t2 u64 (the device's microsecond clock), gen u32 (the device's boot generation, never 0; minor 2, device to host) |
 //!
 //! HELLO, HELLO_ACK and REFUSE travel in session 0 (seq 0, ack 0, credit 0); IDENT_REQ and IDENT inside a session.
 
@@ -24,6 +26,8 @@ pub const T_IDENT: u8 = 5;
 pub const T_QUIESCE: u8 = 6;
 pub const T_QUIESCE_ACK: u8 = 7;
 pub const T_ERROR: u8 = 8;
+pub const T_TIME_REQ: u8 = 9;
+pub const T_TIME: u8 = 10;
 
 /// ERROR channel field meaning "no channel".
 pub const NO_CHANNEL: u8 = 0xFF;
@@ -142,6 +146,17 @@ pub enum Control {
         channel: u8,
         detail: u32,
     },
+    /// Host to device (#779): what time is it? `t1` is the host's microsecond clock when it sent this.
+    TimeReq {
+        t1: u64,
+    },
+    /// Device to host: the answer. `t1` is echoed, `t2` is the device's microsecond clock when it answered, `gen` its
+    /// boot generation (never 0; it changes on every device restart, so an offset from an older boot is never reused).
+    Time {
+        t1: u64,
+        t2: u64,
+        gen: u32,
+    },
 }
 
 struct W<'a> {
@@ -176,6 +191,9 @@ impl<'a> R<'a> {
     }
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
     fn done(&self) -> Option<()> {
         self.buf.is_empty().then_some(())
@@ -248,6 +266,16 @@ impl Control {
                 w.put(&[*channel])?;
                 w.put(&detail.to_le_bytes())?;
             }
+            Control::TimeReq { t1 } => {
+                w.put(&[T_TIME_REQ])?;
+                w.put(&t1.to_le_bytes())?;
+            }
+            Control::Time { t1, t2, gen } => {
+                w.put(&[T_TIME])?;
+                w.put(&t1.to_le_bytes())?;
+                w.put(&t2.to_le_bytes())?;
+                w.put(&gen.to_le_bytes())?;
+            }
         }
         Some(w.n)
     }
@@ -281,6 +309,14 @@ impl Control {
                     return None;
                 }
                 Control::Error { code, channel, detail: r.u32()? }
+            }
+            T_TIME_REQ => Control::TimeReq { t1: r.u64()? },
+            T_TIME => {
+                let (t1, t2, gen) = (r.u64()?, r.u64()?, r.u32()?);
+                if gen == 0 {
+                    return None;
+                }
+                Control::Time { t1, t2, gen }
             }
             _ => return None,
         };
@@ -319,6 +355,8 @@ mod tests {
         assert_eq!(Control::Quiesce { reason: QuiesceReason::Install, token: 1 }.encode(&mut b), Some(6));
         assert_eq!(Control::QuiesceAck { token: 1 }.encode(&mut b), Some(5));
         assert_eq!(Control::Error { code: 1, channel: NO_CHANNEL, detail: 2 }.encode(&mut b), Some(8));
+        assert_eq!(Control::TimeReq { t1: 1 }.encode(&mut b), Some(9));
+        assert_eq!(Control::Time { t1: 1, t2: 2, gen: 3 }.encode(&mut b), Some(21));
         assert_eq!(Control::Hello(hello()).encode(&mut b[..10]), None);
     }
 
@@ -344,7 +382,29 @@ mod tests {
         assert!(Control::decode(&[T_ERROR, 9, 9, 0xFF, 0, 0, 0, 0]).is_some(), "unknown code");
     }
 
+    #[test]
+    fn time_messages_refuse_bad_fields() {
+        let mut b = [0u8; MAX_CONTROL];
+        let n = Control::Time { t1: 1, t2: 2, gen: 3 }.encode(&mut b).unwrap();
+        assert!(Control::decode(&b[..n]).is_some());
+        assert!(Control::decode(&b[..n - 1]).is_none(), "truncated");
+        assert!(Control::decode(&[&b[..n], &[0]].concat()).is_none(), "trailing");
+        let mut zero_gen = b;
+        zero_gen[n - 4..n].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Control::decode(&zero_gen[..n]).is_none(), "generation 0 is never live");
+        assert!(Control::decode(&[T_TIME_REQ, 0, 0, 0, 0, 0, 0, 0]).is_none(), "short t1");
+    }
+
     proptest! {
+        #[test]
+        fn time_messages_round_trip(t1 in any::<u64>(), t2 in any::<u64>(), gen in 1u32..) {
+            for m in [Control::TimeReq { t1 }, Control::Time { t1, t2, gen }] {
+                let mut b = [0u8; MAX_CONTROL];
+                let n = m.encode(&mut b).unwrap();
+                prop_assert_eq!(Control::decode(&b[..n]), Some(m));
+            }
+        }
+
         #[test]
         fn new_messages_round_trip(token in any::<u32>(), code in any::<u16>(), detail in any::<u32>(), ch in 0u8..=7) {
             let channel = if ch == 7 { NO_CHANNEL } else { ch };

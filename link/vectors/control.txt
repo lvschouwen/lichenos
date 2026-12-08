@@ -17,6 +17,11 @@ quiesce-ack | 0704030201 | QUIESCE_ACK token=0x01020304
 error-lora | 0802000342000000 | ERROR code=2 channel=3 detail=0x00000042
 error-no-channel | 080400ff11000000 | ERROR code=4 channel=255 detail=0x00000011
 error-unknown-code | 08efbe0000000000 | ERROR code=48879 channel=0 detail=0x00000000
+time-req | 090706050403020100 | TIME_REQ t1=283686952306183
+time-req-max | 09ffffffffffffffff | TIME_REQ t1=18446744073709551615
+time | 0a070605040302010014fb3000000000000d0c0b0a | TIME t1=283686952306183 t2=3210004 gen=168496141
+time-gen-zero | 0a0100000000000000020000000000000000000000 | refuse BadControl
+time-req-short | 0901000000000000 | refuse BadControl
 bad-empty |  | refuse BadControl
 bad-quiesce-reason-0 | 060001000000 | refuse BadControl
 bad-quiesce-reason-3 | 060301000000 | refuse BadControl

@@ -169,6 +169,8 @@ fn describe_control(p: &[u8]) -> String {
         Some(Control::Error { code, channel, detail }) => {
             format!("ERROR code={code} channel={channel} detail={detail:#010x}")
         }
+        Some(Control::TimeReq { t1 }) => format!("TIME_REQ t1={t1}"),
+        Some(Control::Time { t1, t2, gen }) => format!("TIME t1={t1} t2={t2} gen={gen}"),
         Some(Control::Ident(i)) => format!(
             "IDENT chip={} major={} minor={} build_id={:#010x} md5={} free_heap={} min_heap={}",
             i.chip,
@@ -235,6 +237,20 @@ fn control_cases() -> Vec<(&'static str, Vec<u8>)> {
         ("error-lora", enc(Control::Error { code: 2, channel: 3, detail: 0x0000_0042 })),
         ("error-no-channel", enc(Control::Error { code: 4, channel: 0xFF, detail: 17 })),
         ("error-unknown-code", enc(Control::Error { code: 0xBEEF, channel: 0, detail: 0 })),
+        ("time-req", enc(Control::TimeReq { t1: 0x0001_0203_0405_0607 })),
+        ("time-req-max", enc(Control::TimeReq { t1: u64::MAX })),
+        ("time", enc(Control::Time { t1: 0x0001_0203_0405_0607, t2: 3_210_004, gen: 0x0A0B_0C0D })),
+        ("time-gen-zero", {
+            let mut b = enc(Control::Time { t1: 1, t2: 2, gen: 1 });
+            let n = b.len();
+            b[n - 4..].fill(0);
+            b
+        }),
+        ("time-req-short", {
+            let mut b = enc(Control::TimeReq { t1: 1 });
+            b.pop();
+            b
+        }),
         ("bad-empty", vec![]),
         ("bad-quiesce-reason-0", vec![6, 0, 1, 0, 0, 0]),
         ("bad-quiesce-reason-3", vec![6, 3, 1, 0, 0, 0]),
@@ -474,6 +490,22 @@ fn transcripts() -> Vec<String> {
         let e = Control::Error { code: 2, channel: Channel::Lora as u8, detail: 0x42 };
         let n = r.dev.send_control(&e, &mut d).unwrap();
         r.d2h(&d[..n]);
+    }));
+    out.extend(scenario("time-sync", &|r| {
+        let h = r.hello(0x1122_3344);
+        r.h2d(&h);
+        let mut b = [0u8; 2048];
+        let n = r.host.send_control(&Control::TimeReq { t1: 1_000_000 }, &mut b).unwrap();
+        r.h2d(&b[..n]);
+        let mut d = [0u8; 2048];
+        let t = Control::Time { t1: 1_000_000, t2: 3_210_004, gen: 5 };
+        let n = r.dev.send_control(&t, &mut d).unwrap();
+        r.d2h(&d[..n]);
+        // the device may not ask the host the time, nor the host answer: refused, advancing nothing
+        let s = r.dev.session();
+        let mut body = [0u8; 48];
+        let n = Control::TimeReq { t1: 7 }.encode(&mut body).unwrap();
+        r.d2h(&Raw { session: s, seq: 1, ack: 1, credit: 0, ..Raw::new(0, &body[..n]) }.bytes());
     }));
     out.extend(scenario("heartbeat", &|r| {
         let h = r.hello(0x1122_3344);
