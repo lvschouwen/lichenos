@@ -42,7 +42,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={v}");
         let p = std::env::var(v).unwrap_or_else(|_| format!("{dir}/../target/lichen/{plat}/{app}.bin"));
         if !std::path::Path::new(&p).is_file() {
-            panic!("{v}: no app image at {p}; run v3/build.sh {plat} first");
+            panic!("{v}: no app image at {p}; run ./build.sh {plat} first");
         }
         println!("cargo:rerun-if-changed={p}");
         println!("cargo:rustc-env={v}={p}");

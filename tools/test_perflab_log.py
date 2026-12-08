@@ -5,7 +5,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.normpath(os.path.join(HERE, "..", "..", "tools")))
+sys.path.insert(0, os.path.normpath(HERE))
 import perf_report as pr  # noqa: E402
 import v3_bench_report as rep  # noqa: E402
 

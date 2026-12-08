@@ -161,7 +161,7 @@ fn def_report() -> Command {
 
 fn def_perf() -> Command {
     Command::new("perf")
-                .about("PERF lines of a log against v3/perf/targets.toml and the best.toml ratchet; writes results/<build>.json; exit 1 on a regression")
+                .about("PERF lines of a log against perf/targets.toml and the best.toml ratchet; writes results/<build>.json; exit 1 on a regression")
                 .arg(Arg::new("log").long("log").required(true).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("build").long("build").required(true))
                 .arg(Arg::new("update-best").long("update-best").action(ArgAction::SetTrue))
@@ -239,8 +239,8 @@ fn def_c6img() -> Command {
     ).subcommand(
         Command::new("pack-lichen")
             .about("pack the Lichen C6 layout (#735): the v3 C6 stage@0x0 and kernel@0x10000, single slot, into a c6img bundle")
-            .arg(Arg::new("stage").required(true).value_parser(value_parser!(PathBuf)).help("v3/boot/target/c6stage/stage-c6.bin"))
-            .arg(Arg::new("kernel").required(true).value_parser(value_parser!(PathBuf)).help("v3/c6/target/kernel-c6.bin"))
+            .arg(Arg::new("stage").required(true).value_parser(value_parser!(PathBuf)).help("boot/target/c6stage/stage-c6.bin"))
+            .arg(Arg::new("kernel").required(true).value_parser(value_parser!(PathBuf)).help("c6/target/kernel-c6.bin"))
             .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("label").long("label").required(true).help("label: the kernel's fw_id (its commit, 8 hex)")),
     )

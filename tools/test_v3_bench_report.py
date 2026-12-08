@@ -5,7 +5,7 @@ import sys
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOOL = os.path.normpath(os.path.join(HERE, "..", "..", "tools", "v3_bench_report.py"))
+TOOL = os.path.normpath(os.path.join(HERE, "v3_bench_report.py"))
 sys.path.insert(0, os.path.dirname(TOOL))
 import v3_bench_report as rep  # noqa: E402
 
