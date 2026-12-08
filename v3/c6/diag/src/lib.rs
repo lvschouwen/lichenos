@@ -8,7 +8,8 @@
 //!
 //! `c6 up s=<uptime s> fw=<8 hex> rst=<reset reason> cpu=<MHz measured> load=<%> flash=<qio|dio><MHz>
 //!  sram_static=<B> sw=<switches> pre=<preemptions> wdt_miss=<ticks MWDT0 was not fed> wd_resets=<watchdog resets
-//!  before this boot> stray=<stray interrupts> [heap_free=<B> heap_min=<B> heap_big=<B>] stack_free=<B>,<B>,...`
+//!  before this boot> stray=<stray interrupts> [heap_free=<B> heap_min=<B> heap_big=<B>] stack_free=<B>,<B>,...
+//!  guards=<stacks guarded|fail-<why>>`
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -20,6 +21,33 @@ pub struct Heap {
     pub free: u32,
     pub min_free: u32,
     pub largest: u32,
+}
+
+/// What the PMP stack guards came to at start (#754): how many stacks are guarded, or why the plan was refused (then
+/// none is, and an overflow corrupts silently again; rev-754 L2 makes that visible after the boot lines scrolled away).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guards {
+    Installed(u32),
+    /// A stack not on a guard boundary.
+    Layout,
+    Overlap,
+    /// No free PMP entries.
+    Entries,
+    /// An active PMP entry the ROM left would decide the access first.
+    Shadowed,
+}
+
+impl Guards {
+    const FAIL_MAX: usize = "fail-shadowed".len();
+    fn write<C: Console>(self, c: &mut C) {
+        c.puts(match self {
+            Guards::Installed(n) => return c.dec(n),
+            Guards::Layout => "fail-layout",
+            Guards::Overlap => "fail-overlap",
+            Guards::Entries => "fail-entries",
+            Guards::Shadowed => "fail-shadowed",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,6 +69,8 @@ pub struct Snapshot<'a> {
     pub heap: Option<Heap>,
     /// Unused bytes per live thread (fill-pattern high-water marks), in thread-slot order.
     pub stack_free: &'a [u32],
+    /// `None` before the kernel installs guards.
+    pub guards: Option<Guards>,
 }
 
 pub const PREFIX: &str = "c6 up s=";
@@ -90,6 +120,10 @@ pub fn write_line<C: Console>(c: &mut C, s: &Snapshot) {
         }
         c.dec(*v);
     }
+    if let Some(g) = s.guards {
+        c.puts(" guards=");
+        g.write(c);
+    }
     c.put(b'\n');
 }
 
@@ -108,7 +142,8 @@ pub const fn max_len(threads: usize) -> usize {
         + 6 * 10;
     let heap = " heap_free=".len() + " heap_min=".len() + " heap_big=".len() + 3 * 10;
     let stacks = " stack_free=".len() + threads * 11;
-    fixed + flash + counters + heap + stacks + 1
+    let guards = " guards=".len() + if Guards::FAIL_MAX > 10 { Guards::FAIL_MAX } else { 10 };
+    fixed + flash + counters + heap + stacks + guards + 1
 }
 
 /// A line formatted in memory first (rev-735-r2 L1): the kernel writes it to the UART afterwards with interrupts on,
@@ -179,12 +214,27 @@ mod tests {
             stray: 0,
             heap: None,
             stack_free: &stacks,
+            guards: Some(Guards::Installed(6)),
         };
         assert_eq!(
             line(&s),
             "c6 up s=20 fw=ba45cc36 rst=1 cpu=160 load=30% flash=qio80 sram_static=31606 sw=4000 pre=12 wdt_miss=0 \
-             wd_resets=0 stray=0 stack_free=812,400,2100,600,640\n"
+             wd_resets=0 stray=0 stack_free=812,400,2100,600,640 guards=6\n"
         );
+    }
+
+    #[test]
+    fn a_refused_guard_plan_shows_in_every_line() {
+        for (g, t) in [
+            (Guards::Layout, " guards=fail-layout\n"),
+            (Guards::Overlap, " guards=fail-overlap\n"),
+            (Guards::Entries, " guards=fail-entries\n"),
+            (Guards::Shadowed, " guards=fail-shadowed\n"),
+        ] {
+            let l = line(&Snapshot { stack_free: &[1], guards: Some(g), ..Default::default() });
+            assert!(l.ends_with(&std::format!("stack_free=1{t}")), "{l}");
+        }
+        assert!(!line(&Snapshot { stack_free: &[], ..Default::default() }).contains("guards="));
     }
 
     #[test]
@@ -227,7 +277,10 @@ mod tests {
             stray: u32::MAX,
             heap: Some(Heap { free: u32::MAX, min_free: u32::MAX, largest: u32::MAX }),
             stack_free: &stacks,
+            guards: Some(Guards::Installed(u32::MAX)),
         };
+        assert!(line(&s).len() <= max_len(8), "{} > {}", line(&s).len(), max_len(8));
+        let s = Snapshot { guards: Some(Guards::Shadowed), ..s };
         assert!(line(&s).len() <= max_len(8), "{} > {}", line(&s).len(), max_len(8));
     }
 }

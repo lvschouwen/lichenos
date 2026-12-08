@@ -46,6 +46,8 @@ pub struct Kernel {
     /// The installed guards (#754): one per thread stack in slot order, then the kernel stack's; `n_guards` used.
     guards: [Entry; MAX_THREADS + 1],
     n_guards: usize,
+    /// Why no guard went in, for the diag line (rev-754 L2).
+    guard_error: Option<guard::PlanError>,
     mwdt0_armed: bool,
 }
 
@@ -64,6 +66,7 @@ static K: KCell = KCell(core::cell::UnsafeCell::new(Kernel {
     names: [""; MAX_THREADS],
     guards: [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1],
     n_guards: 0,
+    guard_error: None,
     mwdt0_armed: false,
 }));
 
@@ -187,8 +190,10 @@ pub unsafe fn install_guards() -> GuardReport {
     }
     stacks[n] = (&raw const _stack_bottom as u32, KSTACK);
     n += 1;
+    let addr: [u32; guard::PMP_ENTRIES] = core::array::from_fn(pmpaddr_read);
     let mut plan = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1];
-    if let Err(e) = guard::plan(&stacks[..n], &cfg, &mut plan) {
+    if let Err(e) = guard::plan(&stacks[..n], &cfg, &addr, &mut plan) {
+        k.guard_error = Some(e);
         return GuardReport { cfg_found, installed: 0, first: 0, error: Some(e) };
     }
     for e in &plan[..n] {
@@ -199,6 +204,22 @@ pub unsafe fn install_guards() -> GuardReport {
     k.guards = plan;
     k.n_guards = n;
     GuardReport { cfg_found, installed: n, first: plan[0].index, error: None }
+}
+
+/// What the guards came to, for the diag line: how many are in, or why none is (rev-754 L2).
+pub fn guards() -> lichen_c6_diag::Guards {
+    use lichen_c6_diag::Guards;
+    irq_off(|| {
+        // SAFETY: interrupts are off (irq_off).
+        let k = unsafe { k() };
+        match k.guard_error {
+            None => Guards::Installed(k.n_guards as u32),
+            Some(guard::PlanError::Layout(_)) => Guards::Layout,
+            Some(guard::PlanError::Overlap(_)) => Guards::Overlap,
+            Some(guard::PlanError::Entries) => Guards::Entries,
+            Some(guard::PlanError::Shadowed(_)) => Guards::Shadowed,
+        }
+    })
 }
 
 fn pmpcfg_read(w: usize) -> u32 {
@@ -228,6 +249,25 @@ fn pmpcfg_write(w: usize, v: u32) {
 }
 
 /// pmpaddr0..15 are CSRs 0x3B0..0x3BF; the CSR number is an immediate, hence one arm per entry.
+fn pmpaddr_read(i: usize) -> u32 {
+    let mut v = 0;
+    macro_rules! r {
+        ($($n:literal => $csr:literal),*) => {
+            match i {
+                $($n => core::arch::asm!(concat!("csrr {0}, ", $csr), out(reg) v, options(nomem, nostack)),)*
+                _ => {}
+            }
+        };
+    }
+    // SAFETY: reads the address of one PMP entry.
+    unsafe {
+        r!(0 => "0x3b0", 1 => "0x3b1", 2 => "0x3b2", 3 => "0x3b3", 4 => "0x3b4", 5 => "0x3b5", 6 => "0x3b6",
+           7 => "0x3b7", 8 => "0x3b8", 9 => "0x3b9", 10 => "0x3ba", 11 => "0x3bb", 12 => "0x3bc", 13 => "0x3bd",
+           14 => "0x3be", 15 => "0x3bf")
+    }
+    v
+}
+
 fn pmpaddr_write(i: usize, v: u32) {
     macro_rules! w {
         ($($n:literal => $csr:literal),*) => {
@@ -256,11 +296,23 @@ extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
     unsafe {
         core::arch::asm!("csrr {0}, mepc", "csrr {1}, mtval", out(reg) mepc, out(reg) mtval, options(nomem, nostack))
     };
-    // SAFETY: trap context, interrupts off, and no other reference to the kernel state is live (k_trap did not run).
-    let k = unsafe { k() };
+    // Raw copies, never a reference (rev-754 L3): the fault may hit while k_trap holds `&mut Kernel` (an overflow of
+    // the kernel stack into its guard), and a second reference to it would alias that one.
+    let kp = K.0.get();
+    // SAFETY: plain reads of Copy fields through a raw pointer; one core, interrupts off, nothing writes them now.
+    let (guards, n_guards, stacks, names) = unsafe {
+        (
+            (&raw const (*kp).guards).read(),
+            (&raw const (*kp).n_guards).read(),
+            (&raw const (*kp).stacks).read(),
+            (&raw const (*kp).names).read(),
+        )
+    };
+    // SAFETY: as above; a bitwise copy of the scheduler state (no Drop) only to ask it which thread ran.
+    let current = unsafe { core::mem::ManuallyDrop::new((&raw const (*kp).sched).read()) }.current();
     let mut con = hw::Uart;
     con.puts("\nc6 FAULT ");
-    match guard::guard_of(&k.guards[..k.n_guards], mtval) {
+    match guard::guard_of(&guards[..n_guards.min(guards.len())], mtval) {
         Some(g) => {
             con.puts("stack overflow thread=");
             // the guards are in slot order of the live threads, then the kernel stack
@@ -268,9 +320,9 @@ extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
             let mut seen = 0;
             let mut name = "kernel";
             for i in live {
-                if k.stacks[i].1 > 0 {
+                if stacks[i].1 > 0 {
                     if seen == g {
-                        name = k.names[i];
+                        name = names[i];
                         break;
                     }
                     seen += 1;
@@ -287,7 +339,7 @@ extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
     con.puts(" sp ");
     con.hex32(sp);
     con.puts(" thread ");
-    con.dec(k.sched.current().0 as u32);
+    con.dec(current.0 as u32);
     con.put(b'\n');
     loop {
         // SAFETY: wfi has no memory effect.
