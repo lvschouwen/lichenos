@@ -9,50 +9,48 @@ The earlier C/ESP-IDF/LVGL firmware (v1 BadgeVMS, v2 Lichen) is preserved on the
 branches and tags and is no longer developed. Licence: Apache-2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`).
 
 ## Layout
-- `kcore/`: no_std pure logic (handles, image validation, bench CHECK protocol, log ring, L2 size decode), host-tested with proptest.
-- `platform/esp32p4/`: hand-written v1.0 registers (UART0, GPIO, C6 release, cache); empty stubs for #612.
-- `abi/`: the app ABI v1, numbers and registers only (callable from C), plus the app runtime (`rt` feature).
-- `kernel/`: M-mode kernel: boot, trap entry/exit, round-robin scheduler with CPU budgets, PMP per app
-  (text R+X, data R+W, everything else denied), syscalls with range-checked copy-in, generation-checked handles,
-  image validation, and the isolation harness (`tests.rs`).
-- `apps/heartbeat` (B) and `apps/attacker` (A): compiled independently, each linked for its own slot
-  (`apps/app.ld.in`), and embedded as images that the kernel validates before loading.
+- `kernel/`: the M-mode kernel: boot, traps, scheduler with CPU budgets, per-app PMP (text R+X, data R+W, the rest
+  denied), the syscall dispatch with range-checked copy-in, capability handles, IPC, shared-memory grants, the ELF
+  loader and process manager, and the bring-up and isolation rows (`tests.rs`).
+- `kcore/`: no_std pure logic shared by the kernel and the tools, host-tested (proptest).
+- `abi/`: the app ABI, **version 2** (`ABI_VERSION`; the kernel loads images built for 1..=2), numbers and registers
+  only and callable from C, plus the app runtime (`rt` feature). Service protocols live in `abi/src/svc/`.
+- `fs/`, `gfx/`, `ui/`, `link/`: the filesystem, graphics and UI libraries, and `lichen-link` (the P4 <-> C6 protocol).
+- `platform/esp32p4/`: hand-written register access for the parts the badge uses.
+- `apps/`: the test and resident apps embedded in the images (worker, rogue, heartbeat, attacker), each linked for
+  its own place (`apps/app.ld.in`). `coreapps/` holds the core apps (home), `sdk/` the Rust SDK for external apps.
+- `boot/` (P4 and C6 boot stages), `c6/` (the Rust C6 firmware) and `bench/` (`lichen-bench`, the host bench tool)
+  are their own workspaces.
 
-```
-./build.sh qemu-virt run      # needs qemu-system-riscv32 (Ubuntu: qemu-system-riscv)
-```
+## Images
+`./build.sh esp32p4 [profile]` builds RAM-only images (`target/lichen/esp32p4/`); with no profile it builds prod and
+the check images. Only prod is a release image; the others never ship.
+- `prod` (`kernel.bin`): the persistent kernel. No bring-up row is compiled in; the gate fails if one is.
+- `check` (`kernel-check-a.bin`, `-check-b`, `-check-c`): bring-up runs that print `CHECK` rows and `END`, judged by
+  `tools/v3_bench_report.py`. a: platform rows; b: process stages and the isolation harness; c: b's twin with the
+  heavy lifecycle rows.
+- Bench and dev kernels: `probe-622`, `health-bench`, `crash-test`, `crash-test-late`, `display-bench`, `gfx-bench`,
+  `compositor-bench` (bench only), `c6-dev`, `sys-dev` (dev commands, for a dev slot). `build.sh` documents each.
+
+`./build.sh qemu-virt run` runs the kernel logic under QEMU (needs `qemu-system-riscv32`). The full gate is
+`./check.sh`.
 
 ## Status
-| Where | Result | What it proves |
-|---|---|---|
-| QEMU virt (rv32, 16 PMP, G=4 B) | 28/28 pass, B alive after every case | the kernel logic and the PMP model per the RISC-V spec |
-| ESP32-P4 rev v1.0 | not run | nothing yet: the silicon question is open (#604) |
+Development is working towards the Core Release (#724); that checklist is the source of truth for what is done.
+| Where | Result |
+|---|---|
+| QEMU virt (rv32) | the isolation harness, run by `./check.sh` on every commit |
+| WHY2025 badge, ESP32-P4 rev v1.0 | prod boots from flash (A/B kernel slots, `kernel ready`); check-a, check-b and check-c end `ok` on the badge, including the isolation rows (12-08, #755, #776) |
+| WHY2025 badge, ESP32-C6 | the Rust C6 image builds in the gate; its install, link, radio and acceptance items are open on #724 |
 
-Not covered: DMA masters, the second HP core, the LP core, cache/MMU aliases, interrupts other than the timer.
-An emulator result is never evidence of hardware isolation.
-
-## ESP32-P4 images: prod and check (#611, #659)
-`./build.sh esp32p4 [prod|check]` builds RAM-only images for the ROM download mode (both without an argument); the
-kernel never writes flash.
-- prod, `target/lichen/esp32p4/kernel.bin`: the persistent kernel. It boots, starts two apps on core 1 (worker, and rogue in PING mode, which exits after 100 WRITEs), serves them
-  from core 0 (in `wfi` between requests), prints `kernel ready` and runs for good. No bring-up row is compiled in.
-- check, two images (#659 phase 2: every row in one image no longer fits the load window), each a bring-up run:
-  banner with the build id, `CHECK` rows, `END`. Both start with the same preamble rows (boot, image layout, C6
-  straps, L2, the clock, the APM seal, core 1 up and parked), so `tools/v3_bench_report.py <log>` judges each log on
-  its own; the bench runs both.
-  - `target/lichen/esp32p4/kernel-check-a.bin` (features `check-a,perf`): the platform rows (flash, timer, traps, U
-    and PMP, core 1's rows, PSRAM, APM).
-  - `target/lichen/esp32p4/kernel-check-b.bin` (features `check-b,perf`): the process stages on core 1 (#617, #618,
-    #619) and the isolation harness.
-
-The whole gate is `./check.sh`; it builds, lints and size-checks both profiles and fails if
-the prod image holds check-only code.
+Not covered yet: the items still open on #724, among them the hostile-app suite and soak (#623, #663) and the combined
+P4+C6 bench session. An emulator result is never evidence of hardware isolation.
 
 ## Third-party notices (#687)
 `THIRD_PARTY_NOTICES.txt` lists the crates linked into the shipped images (stage, kernel, the worker and rogue apps)
 with their own licence texts. It is generated by `python3 -I tools/gen_notices.py` from the Cargo.lock files and the
 registry sources (offline); the gate (`tools/gen_notices.py --check`) fails when it is out of date. It is a release
-artefact: it ships next to every released image (there is no release packaging list in v3 yet; whoever adds one must
+artefact: it ships next to every released image (there is no release packaging list yet; whoever adds one must
 include this file).
 
 Byte-identity proof for a tooling-only commit: `build.sh` stamps the git sha into the kernel, so pin it on both sides (a dedicated variable, so an exported LICHEN_BUILD_ID cannot rename a build),
