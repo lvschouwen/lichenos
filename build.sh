@@ -254,7 +254,7 @@ else
     slink lichen-home-app 2 home # #787: Home, the core app that GOOD also waits for (system place 2: 64 KiB text, its image is about 50 KB)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    kernel prod esp32p4,kcold kernel kcold
+    kernel prod esp32p4,kcold,blk kernel kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel.bin" "$OUT/kernel.slot.bin" "$OUT/kernel.kcold.blob"
     echo "slot image: $OUT/kernel.slot.bin ($(stat -c %s "$OUT/kernel.slot.bin") bytes)"
     SYSTABLE=$empty

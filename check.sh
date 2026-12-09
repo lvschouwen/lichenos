@@ -142,7 +142,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf esp32p4,check-c,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -444,17 +444,18 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   fi
 done
 # The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
-# prod's is exactly two entries, the gfx service then Home (#787; 84-byte entries: 12 + 168 = 180 bytes, count 2, names gfx-svc and
-# Home, roles service and core app, no stand-in).
+# prod's is exactly three entries, the gfx service, the fs service (#630) then Home (#787; 84-byte entries: 12 + 252 = 264 bytes,
+# count 3, names gfx-svc, fs-svc and Home, roles service, service and core app, no stand-in).
 if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
   echo "the empty system image table is not empty" >&2
   exit 1
 fi
-if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 180 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\2\0') ||
+if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 264 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\3\0') ||
   ! cmp -s <(head -c 19 target/lichen/esp32p4/sysimg-prod.bin | tail -c 7) <(printf 'gfx-svc') ||
+  ! cmp -s <(head -c 102 target/lichen/esp32p4/sysimg-prod.bin | tail -c 6) <(printf 'fs-svc') ||
   ! cmp -s <(tail -c 84 target/lichen/esp32p4/sysimg-prod.bin | head -c 4) <(printf 'Home') ||
-  [ "$(od -An -tu1 -j68 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')$(od -An -tu1 -j152 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')" != 10 ]; then
-  echo "the prod system image table is not the gfx service then Home" >&2
+  [ "$(od -An -tu1 -j68 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')$(od -An -tu1 -j152 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')$(od -An -tu1 -j236 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')" != 110 ]; then
+  echo "the prod system image table is not the gfx service, the fs service, then Home" >&2
   exit 1
 fi
 # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
@@ -483,7 +484,7 @@ cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir be
 # bench's own check of a slot image (bundle header, bounds) accepts it
 python3 -I tools/check_image.py --prod --kcold target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel.slot.bin
-echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc and Home), health gate in prod and sys-bench"
+echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc, fs-svc and Home), health gate in prod and sys-bench"
 
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.
