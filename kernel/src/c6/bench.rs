@@ -217,6 +217,7 @@ impl Bench {
                 // Held in ROM with no job and no release, so a P4 reset finds the C6 where a bench step leaves it. `c6 status` is not
                 // told (bytes: the c6-dev image is at the load-ram bound, #818).
                 hw::c6::enter_rom();
+                self.st.c6 = C6State::Rom;
                 kreply!("c6rom r=1\nok\n");
                 Ok(())
             }

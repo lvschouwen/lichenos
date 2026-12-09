@@ -502,8 +502,22 @@ impl Default for Rx {
     }
 }
 
+/// Does this boot put UART0 back on the 115200 console divider (#823)? Only a stage boot (a1 is the BootInfo page): a
+/// system or watchdog reset keeps the divider the last run left, and the stage's console is 115200. A load-ram boot
+/// (a1 is junk) keeps what the download path set: the bench reads the banner at that rate, and rewriting it to 115200
+/// printed garbage from the first byte (#818 bench).
+pub const fn reinit_uart0(a1: usize, handoff_addr: usize) -> bool {
+    a1 == handoff_addr
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_stage_boot_resets_the_console_divider() {
+        assert!(super::reinit_uart0(0x4FF0_0C00, 0x4FF0_0C00));
+        assert!(!super::reinit_uart0(0x14, 0x4FF0_0C00)); // load-ram: the ROM leaves junk in a1
+        assert!(!super::reinit_uart0(0, 0x4FF0_0C00));
+    }
     extern crate std;
     use super::*;
     use proptest::prelude::*;
