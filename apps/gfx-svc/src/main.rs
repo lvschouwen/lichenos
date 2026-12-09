@@ -159,8 +159,8 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
     let mut pending: Option<(Caller, gfx::Reply, Option<u32>)> = None;
     let n = match msg::decode::<gfx::Request>(&buf[..len]) {
         Ok((h, Ok(req))) => {
-            // the shell capability is never granted yet: no wire op raises focus for a client (#633 inc 2)
-            let who = Caller { conn: d.out_badge, pid: d.out_pid, shell: false };
+            // the shell is whoever the kernel attests with cap::SHELL (out_caps), never a field of the message
+            let who = Caller::attested(d.out_badge, d.out_pid, d.out_caps);
             match svc.call(who, req) {
                 Ok((rep, hv)) => match msg::encode_at(&rep, h.version, h.txn, &mut out) {
                     Ok(n) => {

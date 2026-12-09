@@ -358,3 +358,91 @@ fn a_delivered_handle_is_not_closed_again() {
     s.call(A, Request::SurfaceRelease { surface: info.surface }).unwrap();
     assert!(s.mem.closed.is_empty(), "closed {:?} after delivery (handle {handle:?})", s.mem.closed);
 }
+
+const SHELL: Caller = Caller { conn: 9, pid: 90, shell: true };
+
+#[test]
+fn the_shell_is_derived_from_attested_capabilities_only() {
+    use lichen_abi::manifest::{cap, effective_caps, Origin};
+    // an SD app cannot hold cap::SHELL, whatever its manifest asks
+    let sd = effective_caps(cap::ALL, Origin::Sd);
+    assert!(!Caller::attested(1, 10, sd).shell);
+    assert!(!Caller::attested(1, 10, 0).shell);
+    assert!(Caller::attested(1, 10, effective_caps(cap::SHELL, Origin::System)).shell);
+}
+
+#[test]
+fn focus_is_refused_for_everyone_but_the_shell() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 100, 100);
+    paint(&mut s, A, a, 1);
+    let (b, _) = create(&mut s, B, 100, 100);
+    paint(&mut s, B, b, 2);
+    for who in [A, B, Caller { conn: 3, pid: 30, shell: false }] {
+        assert_eq!(s.call(who, Request::Focus { pid: B.pid }).unwrap_err(), err::EPERM);
+        assert_eq!(s.call(who, Request::Focus { pid: who.pid }).unwrap_err(), err::EPERM, "not even its own");
+    }
+    assert_eq!(s.focus_pid(), Some(A.pid));
+    assert_eq!(s.want_focus, None, "a refused request leaves nothing waiting");
+}
+
+#[test]
+fn the_shell_raises_and_focuses_a_launched_childs_surface() {
+    let mut s = service();
+    // Home (A) owns the screen; the child (B) creates and shows its surface below it
+    let (home, _) = create(&mut s, A, 720, 720);
+    paint(&mut s, A, home, 0x1111);
+    let (child, _) = create(&mut s, B, 200, 200);
+    paint(&mut s, B, child, 0x2222);
+    assert_eq!(s.focus_pid(), Some(A.pid));
+    assert!(matches!(s.step(), Step::Flipped { .. }));
+    assert_eq!(at(&s.out, 1, 50, 50), 0x1111, "the child is behind Home");
+    // the shell (Home itself holds cap::SHELL) names the child's pid
+    let shell_home = Caller { shell: true, ..A };
+    assert_eq!(s.call(shell_home, Request::Focus { pid: B.pid }).map(|r| r.0), Ok(Reply::Focused));
+    assert_eq!(s.focus_pid(), Some(B.pid));
+    s.out.land();
+    assert!(matches!(s.step(), Step::Flipped { .. }));
+    assert_eq!(at(&s.out, 0, 50, 50), 0x2222, "raised over Home");
+    // the child ends: focus falls back to Home's surface
+    s.peer_closed(B.conn);
+    assert_eq!(s.focus_pid(), Some(A.pid));
+}
+
+#[test]
+fn a_focus_request_waits_for_the_childs_first_present() {
+    let mut s = service();
+    let (home, _) = create(&mut s, A, 720, 720);
+    paint(&mut s, A, home, 0x1111);
+    let shell_home = Caller { shell: true, ..A };
+    // the child has no surface yet
+    s.call(shell_home, Request::Focus { pid: B.pid }).unwrap();
+    assert_eq!(s.focus_pid(), Some(A.pid));
+    let (child, _) = create(&mut s, B, 100, 100);
+    assert_eq!(s.focus_pid(), Some(A.pid), "created is not shown");
+    paint(&mut s, B, child, 0x2222);
+    assert_eq!(s.focus_pid(), Some(B.pid), "the first present takes the waiting focus");
+    assert_eq!(s.want_focus, None);
+    // a later surface of another process does not
+    let (c, _) = create(&mut s, SHELL, 50, 50);
+    paint(&mut s, SHELL, c, 3);
+    assert_eq!(s.focus_pid(), Some(B.pid));
+}
+
+#[test]
+fn pid_zero_cancels_and_a_vanished_process_clears_the_wait() {
+    let mut s = service();
+    let (home, _) = create(&mut s, A, 720, 720);
+    paint(&mut s, A, home, 1);
+    let shell_home = Caller { shell: true, ..A };
+    s.call(shell_home, Request::Focus { pid: B.pid }).unwrap();
+    assert_eq!(s.want_focus, Some(B.pid));
+    s.call(shell_home, Request::Focus { pid: 0 }).unwrap();
+    assert_eq!(s.want_focus, None);
+    // a wait whose process then ends is dropped, so it cannot grab focus for a later pid reuse
+    let (child, _) = create(&mut s, B, 50, 50);
+    s.call(shell_home, Request::Focus { pid: B.pid }).unwrap();
+    s.peer_closed(B.conn);
+    let _ = child;
+    assert_eq!(s.want_focus, None);
+}

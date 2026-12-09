@@ -100,6 +100,11 @@ pub trait Focus {
     /// Asks for the focus; true when granted now (else FocusGained follows).
     fn focus(&mut self) -> Result<bool, lichen_sdk::Error>;
     fn unfocus(&mut self) -> Result<(), lichen_sdk::Error>;
+    /// The shell raises process `pid`'s surface and gives it the screen's focus (gfx FOCUS). Needs the shell
+    /// capability; the default does nothing, for a seam without a compositor.
+    fn raise(&mut self, _pid: u32) -> Result<(), lichen_sdk::Error> {
+        Ok(())
+    }
 }
 
 pub struct Home<P: Platform> {
@@ -114,6 +119,8 @@ pub struct Home<P: Platform> {
     /// Home owns the keys and the screen. False while the child runs: Home neither draws nor presents.
     visible: bool,
     unfocus: bool,
+    /// The child just started: ask the compositor to give it the screen (kept until a request got through).
+    raise: Option<u32>,
     /// The child ended: ask for the focus back (kept until a request got through).
     regain: bool,
     poll_noted: bool,
@@ -131,6 +138,7 @@ impl<P: Platform> Home<P> {
             child: None,
             visible: true,
             unfocus: false,
+            raise: None,
             regain: false,
             poll_noted: false,
         };
@@ -189,6 +197,7 @@ impl<P: Platform> Home<P> {
             Child::Failed => " stopped with an error.",
         };
         self.child = None;
+        self.raise = None;
         self.notice = Line::new();
         let _ = write!(self.notice, "{}{ended}", name.as_str());
         self.visible = true;
@@ -202,6 +211,12 @@ impl<P: Platform> Home<P> {
     pub fn sync_focus(&mut self, f: &mut impl Focus) {
         if core::mem::take(&mut self.unfocus) {
             let _ = f.unfocus();
+        }
+        // a failed raise is tried again on the next call: the child's keys depend on it
+        if let Some(pid) = self.raise {
+            if f.raise(pid).is_ok() {
+                self.raise = None;
+            }
         }
         if self.regain {
             // Ok(false) is "not granted yet": FocusGained follows
@@ -327,6 +342,7 @@ impl<P: Platform> Home<P> {
                 self.notice = Line::new();
                 self.visible = false;
                 self.unfocus = true;
+                self.raise = Some(pid);
             }
             Err(e) => self.notice = launch_failure(name.as_str(), e),
         }
@@ -341,8 +357,9 @@ impl<P: Platform> Home<P> {
             Ok(()) => {
                 let _ = write!(self.notice, "Stopped {}.", name.as_str());
                 self.child = None;
+                self.raise = None;
             }
-            Err(LaunchError::NotFound) => self.child = None,
+            Err(LaunchError::NotFound) => (self.child, self.raise) = (None, None),
             Err(_) => {
                 let _ = write!(self.notice, "{} did not stop. Try again.", name.as_str());
             }

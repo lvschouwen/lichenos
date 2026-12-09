@@ -457,6 +457,11 @@ impl Compositor {
         self.lift(slot)
     }
 
+    /// The topmost shown, on-screen surface whose owner `want` accepts: the shell's target (`focus_to`).
+    pub fn shown_top(&self, mut want: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.stack().rev().find(|s| Self::focusable(s) && want(s.owner)).map(|s| s.id)
+    }
+
     /// The owner of the focused surface: who gets input (#633).
     pub fn focus(&self) -> Option<u32> {
         let id = self.focused?;

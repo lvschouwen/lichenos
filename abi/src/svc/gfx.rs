@@ -28,6 +28,7 @@ pub mod op {
     pub const DAMAGE: u16 = 4;
     pub const PRESENT: u16 = 5;
     pub const EVENT_POLL: u16 = 6;
+    pub const FOCUS: u16 = 7;
 }
 
 wire_enum! {
@@ -167,6 +168,12 @@ pub enum Request {
     },
     /// The next queued event, or none.
     EventPoll,
+    /// The shell (`cap::SHELL`, kernel-attested; EPERM for anyone else) raises the topmost surface of process `pid`
+    /// and gives it input focus. A process that has no shown surface yet gets it as soon as its first present lands;
+    /// pid 0 cancels a waiting request. A new surface never takes focus on its own (#633).
+    Focus {
+        pid: u32,
+    },
 }
 
 impl Request {
@@ -178,6 +185,7 @@ impl Request {
             Request::Damage { .. } => op::DAMAGE,
             Request::Present { .. } => op::PRESENT,
             Request::EventPoll => op::EVENT_POLL,
+            Request::Focus { .. } => op::FOCUS,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -192,6 +200,7 @@ impl Request {
                 format.put(w)
             }
             Request::SurfaceRelease { surface } | Request::Present { surface } => w.u32(surface),
+            Request::Focus { pid } => w.u32(pid),
             Request::Damage { surface, rect } => {
                 w.u32(surface)?;
                 rect.put(w)
@@ -212,6 +221,7 @@ impl Request {
             op::DAMAGE => Request::Damage { surface: r.u32()?, rect: Rect::get(r)? },
             op::PRESENT => Request::Present { surface: r.u32()? },
             op::EVENT_POLL => Request::EventPoll,
+            op::FOCUS => Request::Focus { pid: r.u32()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -231,6 +241,7 @@ pub enum Reply {
     },
     /// The next event, None when the queue is empty.
     Event(Option<Event>),
+    Focused,
 }
 
 impl Reply {
@@ -242,6 +253,7 @@ impl Reply {
             Reply::Damaged => op::DAMAGE,
             Reply::Presented { .. } => op::PRESENT,
             Reply::Event(_) => op::EVENT_POLL,
+            Reply::Focused => op::FOCUS,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -254,7 +266,7 @@ impl Reply {
                 w.u32(d.refresh_mhz)
             }
             Reply::Surface(s) => [s.surface, s.stride, s.bytes].iter().try_for_each(|&v| w.u32(v)),
-            Reply::Released | Reply::Damaged => Ok(()),
+            Reply::Released | Reply::Damaged | Reply::Focused => Ok(()),
             Reply::Presented { frame } => w.u32(frame),
             Reply::Event(None) => w.u8(0),
             Reply::Event(Some(Event::Configure { surface, width, height })) => {
@@ -285,6 +297,7 @@ impl Reply {
             op::SURFACE_RELEASE => Reply::Released,
             op::DAMAGE => Reply::Damaged,
             op::PRESENT => Reply::Presented { frame: r.u32()? },
+            op::FOCUS => Reply::Focused,
             op::EVENT_POLL => Reply::Event(match r.u8()? {
                 0 => None,
                 1 => {
@@ -320,9 +333,10 @@ mod tests {
                 Request::Damage { surface: 1, rect: Rect { x: 0, y: 10, w: 720, h: 1 } },
                 Request::Present { surface: 1 },
                 Request::EventPoll,
+                Request::Focus { pid: 77 },
             ]
         );
-        assert!((op::DISPLAY_INFO..=op::EVENT_POLL).all(|o| ops[o as usize]));
+        assert!((op::DISPLAY_INFO..=op::FOCUS).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -345,9 +359,10 @@ mod tests {
                 Reply::Event(None),
                 Reply::Event(Some(Event::Configure { surface: 3, width: 400, height: 300 })),
                 Reply::Event(Some(Event::Close { surface: 3 })),
+                Reply::Focused,
             ]
         );
-        assert!((op::DISPLAY_INFO..=op::EVENT_POLL).all(|o| ops[o as usize]));
+        assert!((op::DISPLAY_INFO..=op::FOCUS).all(|o| ops[o as usize]));
     }
 
     #[test]

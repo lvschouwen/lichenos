@@ -21,7 +21,8 @@ use lichen_ui::Key;
 const SPEC: Spec = Spec {
     name: "Home",
     version: "0.1.0",
-    caps: 0,
+    // the shell: raises a launched child's surface and gives it the focus (gfx FOCUS)
+    caps: lichen_sdk::abi::manifest::cap::SHELL,
     services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM, id::PROC]),
     // the upright staging picture of one screen (720 x 720 x 2) and room for the rest
     heap_max: 1280 * 1024,
@@ -75,17 +76,24 @@ fn main(_: Args) -> Result<()> {
             draw(&mut home, &mut gfx, &mut surface, &mut stage, key)?;
         }
         // A launch hands the keyboard to the child; an ended child hands it back.
-        home.sync_focus(&mut InputFocus(&mut input));
+        home.sync_focus(&mut ShellFocus { input: &mut input, gfx: &mut gfx });
     }
 }
 
-struct InputFocus<'a>(&'a mut Input<Sys>);
-impl Focus for InputFocus<'_> {
+/// The hand-over seams over the real services: keys through the input service, the screen through gfx.
+struct ShellFocus<'a> {
+    input: &'a mut Input<Sys>,
+    gfx: &'a mut Gfx,
+}
+impl Focus for ShellFocus<'_> {
     fn focus(&mut self) -> Result<bool> {
-        self.0.focus()
+        self.input.focus()
     }
     fn unfocus(&mut self) -> Result<()> {
-        self.0.unfocus()
+        self.input.unfocus()
+    }
+    fn raise(&mut self, pid: u32) -> Result<()> {
+        self.gfx.focus(pid)
     }
 }
 

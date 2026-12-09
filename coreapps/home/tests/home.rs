@@ -390,3 +390,49 @@ fn an_unknown_child_state_keeps_the_child_and_a_broken_one_says_so_once() {
     h.poll_child();
     assert_eq!(h.notice(), "app0 is still running.");
 }
+
+struct Shell {
+    raised: Vec<u32>,
+    fail_raise: usize,
+}
+
+impl Focus for Shell {
+    fn focus(&mut self) -> Result<bool, lichen_sdk::Error> {
+        Ok(true)
+    }
+    fn unfocus(&mut self) -> Result<(), lichen_sdk::Error> {
+        Ok(())
+    }
+    fn raise(&mut self, pid: u32) -> Result<(), lichen_sdk::Error> {
+        if self.fail_raise > 0 {
+            self.fail_raise -= 1;
+            return Err(lichen_sdk::Error::INVAL);
+        }
+        self.raised.push(pid);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_launch_asks_the_compositor_to_give_the_child_the_screen_until_it_got_through() {
+    let mut h = Home::new(Fake::new(2));
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    let mut f = Shell { raised: vec![], fail_raise: 1 };
+    h.sync_focus(&mut f);
+    assert!(f.raised.is_empty(), "the first request failed");
+    h.sync_focus(&mut f);
+    assert_eq!(f.raised, [41], "retried with the child's pid");
+    h.sync_focus(&mut f);
+    assert_eq!(f.raised, [41], "asked once it went through");
+}
+
+#[test]
+fn a_child_that_ends_before_the_raise_got_through_is_not_raised() {
+    let mut h = Home::new(Fake::new(2));
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    h.platform().child = Child::Exited;
+    h.poll_child();
+    let mut f = Shell { raised: vec![], fail_raise: 0 };
+    h.sync_focus(&mut f);
+    assert!(f.raised.is_empty());
+}

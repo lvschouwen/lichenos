@@ -115,6 +115,15 @@ impl<O: Os> Gfx<O> {
             _ => Err(Error::PROTO),
         }
     }
+    /// The shell's call (the app must hold `cap::SHELL`; anyone else gets EPERM): raise the topmost surface of process
+    /// `pid` and give it input focus, as soon as it has a shown one. 0 cancels a waiting request.
+    pub fn focus(&mut self, pid: u32) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::Focus { pid }, &mut b)? {
+            Reply::Focused => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// Gives the surface back; its memory is unmapped and its handle closed.
     pub fn release(&mut self, s: Surface<O>) -> Result<()> {
         let mut b = [0; MSG_MAX];
@@ -232,6 +241,7 @@ mod tests {
                 Request::Present { .. } => reply(&h, &Reply::Presented { frame: 41 }, None),
                 Request::SurfaceRelease { .. } => reply(&h, &Reply::Released, None),
                 Request::EventPoll => reply(&h, &Reply::Event(Some(Event::Close { surface: 7 })), None),
+                Request::Focus { .. } => reply(&h, &Reply::Focused, None),
                 Request::DisplayInfo => reply(
                     &h,
                     &Reply::Display(DisplayInfo {
@@ -245,6 +255,14 @@ mod tests {
                 ),
             }
         });
+    }
+
+    #[test]
+    fn focus_is_one_call() {
+        let os = MockOs::new();
+        server(&os);
+        let mut gfx = Gfx::connect(&os).unwrap();
+        gfx.focus(42).unwrap();
     }
 
     #[test]

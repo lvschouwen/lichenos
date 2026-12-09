@@ -64,6 +64,15 @@ pub struct Caller {
     pub shell: bool,
 }
 
+impl Caller {
+    /// A caller as the kernel attests it: the connection's badge, the sender's pid and its effective capabilities
+    /// (`IpcDesc::out_badge`, `out_pid`, `out_caps`). The shell is whoever holds `cap::SHELL`; no message field can
+    /// say it, and an SD app's ceiling excludes it.
+    pub fn attested(conn: u32, pid: u32, caps: u32) -> Caller {
+        Caller { conn, pid, shell: caps & lichen_abi::manifest::cap::SHELL != 0 }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     /// The id the client uses.
@@ -95,6 +104,8 @@ pub struct Service<M: SurfMem, S: Scanout> {
     comp: Compositor,
     slots: [Option<Slot>; SLOTS],
     next_id: u32,
+    /// The process the shell asked to focus that has no shown surface yet: it gets focus at its first present.
+    want_focus: Option<u32>,
     events: [Option<(u32, Event)>; EVENTS],
     pub mem: M,
     pub out: S,
@@ -106,6 +117,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             comp: Compositor::new().with_layout(Layout::Panel),
             slots: [None; SLOTS],
             next_id: 1,
+            want_focus: None,
             events: [None; EVENTS],
             mem,
             out,
@@ -147,9 +159,19 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             Request::Present { surface } => {
                 let s = self.find(who.conn, surface).and_then(|i| self.slots[i]).ok_or(err::ENOENT)?;
                 let frame = self.comp.present(s.comp, s.conn).map_err(|_| err::ENOENT)?;
+                self.apply_want();
                 Ok((Reply::Presented { frame }, None))
             }
             Request::EventPoll => Ok((Reply::Event(self.pop_event(who.conn)), None)),
+            Request::Focus { pid } => {
+                // `shell` is the kernel-attested `cap::SHELL` of this message, never a claim in it
+                if !who.shell {
+                    return Err(err::EPERM);
+                }
+                self.want_focus = (pid != 0).then_some(pid);
+                self.apply_want();
+                Ok((Reply::Focused, None))
+            }
         }
     }
 
@@ -224,6 +246,9 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
 
     /// The connection `conn` ended (PEER_CLOSED): its surfaces go, and their memory is revoked.
     pub fn peer_closed(&mut self, conn: u32) {
+        if self.slots.iter().flatten().any(|s| s.conn == conn && Some(s.pid) == self.want_focus) {
+            self.want_focus = None;
+        }
         for i in 0..SLOTS {
             if self.slots[i].is_some_and(|s| s.conn == conn) {
                 self.drop_slot(i);
@@ -257,6 +282,18 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
     fn pop_event(&mut self, conn: u32) -> Option<Event> {
         let e = self.events.iter_mut().find(|e| e.is_some_and(|(c, _)| c == conn))?;
         e.take().map(|(_, ev)| ev)
+    }
+
+    /// Give the waiting process (`want_focus`) focus once it has a shown surface: its topmost one.
+    fn apply_want(&mut self) {
+        use crate::compose::Caps;
+        let Some(pid) = self.want_focus else { return };
+        let target = self.comp.shown_top(|owner| self.slots.iter().flatten().any(|s| s.conn == owner && s.pid == pid));
+        if let Some(id) = target {
+            if self.comp.focus_to(id, Caps::SHELL).is_ok() {
+                self.want_focus = None;
+            }
+        }
     }
 
     /// The process that has input focus (#633): the owner of the focused surface.
