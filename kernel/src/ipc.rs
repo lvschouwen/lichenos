@@ -84,7 +84,7 @@ type Svc = lichen_kcore::svcpair::Pair<
     lichen_kcore::inputipc::InputIpc<lichen_kcore::keymap::Badge, INPUT_CLIENTS>,
     lichen_kcore::svcpair::Pair<
         crate::prod::system::SystemHub,
-        lichen_kcore::svcpair::Pair<crate::prod::dispsvc::Display, crate::prod::blk::Blk>,
+        lichen_kcore::svcpair::Pair<crate::prod::dispsvc::Display, crate::prod::blk::ColdBlk>,
     >,
 >;
 /// Processes that may use the input service at once.

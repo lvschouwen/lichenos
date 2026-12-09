@@ -19,8 +19,11 @@ use crate::global::Global;
 use crate::kprintln;
 use crate::platform::hw::{dma::KernelBuf, sdcard, sdmmc};
 use core::sync::atomic::{AtomicU32, Ordering::*};
+use lichen_abi::err;
 use lichen_abi::svc::blk::{Info, State, SECTOR};
+use lichen_abi::svc::id;
 use lichen_kcore::blksvc::{BlkSvc, Host, IoError};
+use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 
 /// A card that is absent or failed to come up is probed again this often.
 const RETRY_MS: u64 = 2_000;
@@ -76,27 +79,37 @@ struct Driver {
     logged: Option<sdcard::Error>,
 }
 
-static DRV: Global<Driver> = Global::new(Driver {
-    host: None,
-    bounce: None,
-    phase: Phase::Idle,
-    last: Last::None,
-    next: 0,
-    sectors: 0,
-    write_protected: false,
-    generation: 0,
-    logged: None,
-});
+/// In .bss until first use (`drv`): `Driver`'s const form is not all zero bytes, and a static of it would take 152 B of the
+/// loaded image (#777's window edge).
+static DRV: Global<core::mem::MaybeUninit<Driver>> = Global::new(core::mem::MaybeUninit::uninit());
+static DRV_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The driver's state. Core 0's serve loop only, outside any trap; every caller ends its borrow before the next (`poll`
 /// does not call into the service, and the service's calls into `Board` are sequential).
 fn drv() -> &'static mut Driver {
-    // SAFETY: see above.
-    unsafe { DRV.get() }
+    // SAFETY: see above; the cell is written once, at the first use, before it is read.
+    unsafe {
+        let d = DRV.get();
+        if !DRV_SET.load(Relaxed) {
+            d.write(Driver {
+                host: None,
+                bounce: None,
+                phase: Phase::Idle,
+                last: Last::None,
+                next: 0,
+                sectors: 0,
+                write_protected: false,
+                generation: 0,
+                logged: None,
+            });
+            DRV_SET.store(true, Relaxed);
+        }
+        d.assume_init_mut()
+    }
 }
 
-/// One serve pass: the next bring-up step when it is due.
-pub(super) fn poll() {
+/// One serve pass of the driver: the next bring-up step when it is due.
+fn poll_driver() {
     let d = drv();
     let now = crate::timebase::now_us();
     if now < d.next {
@@ -125,7 +138,7 @@ fn claim(d: &mut Driver) -> bool {
     let (Ok(table), Ok(bounce)) =
         (map.buf(t, sdmmc::TABLE_BYTES, sdmmc::DMA_ALIGN), map.buf(b, sdcard::BLOCK, sdmmc::DMA_ALIGN))
     else {
-        kprintln!("blk: card off: a DMA buffer is outside kernel RAM");
+        kprintln!("blk: off: dma buf");
         return false;
     };
     // SAFETY: core 0's serve loop, outside any trap handler; nothing else drives the SDMMC in this image (c6-dev,
@@ -133,17 +146,17 @@ fn claim(d: &mut Driver) -> bool {
     match unsafe { sdmmc::claim(table) } {
         Some(Ok(h)) => d.host = Some(h),
         Some(Err(e)) => {
-            kprintln!("blk: card off: SDMMC host init failed ({e:?})");
+            kprintln!("blk: off: init {e:?}");
             return false;
         }
         None => {
-            kprintln!("blk: card off: the SDMMC host is claimed");
+            kprintln!("blk: off: host claimed");
             return false;
         }
     }
     d.bounce = Some(bounce);
     if let Err(e) = sdcard::route_pins() {
-        kprintln!("blk: card off: slot 0 pads not routed ({e:?})");
+        kprintln!("blk: off: pads {e:?}");
         return false;
     }
     let mut wait = |us: u32| {
@@ -153,7 +166,7 @@ fn claim(d: &mut Driver) -> bool {
     // SAFETY: core 0, once per boot (the host claim above succeeds once), before slot 0 carries a command to a
     // powered card.
     let switched = unsafe { sdcard::vo4::on(&mut wait) };
-    kprintln!("blk: slot 0 up (vo4={})", if switched { "switched_on" } else { "was_on" });
+    let _ = switched;
     d.next = crate::timebase::now_us() + sdcard::POWER_UP_US as u64;
     true
 }
@@ -161,9 +174,7 @@ fn claim(d: &mut Driver) -> bool {
 /// One probe step, and what follows from it.
 fn step(d: &mut Driver, now: u64) {
     let (Phase::Probing(mut p), Some(h)) = (d.phase, d.host.as_mut()) else { return };
-    let t0 = crate::timebase::now_us();
     let s = p.step(h);
-    let took = crate::timebase::now_us() - t0;
     match s {
         sdcard::Step::Wait(us) => {
             d.phase = Phase::Probing(p);
@@ -175,28 +186,18 @@ fn step(d: &mut Driver, now: u64) {
             d.generation = d.generation.wrapping_add(1).max(1);
             d.sectors = c.sectors;
             d.write_protected = c.write_protected;
-            kprintln!(
-                "blk: card up sectors={} mib={} hc={} hz={} wp={} gen={} step_us={took}",
-                c.sectors,
-                c.sectors / 2048,
-                c.high_capacity as u8,
-                c.hz,
-                c.write_protected as u8,
-                d.generation
-            );
+            kprintln!("blk: card up sectors={} wp={} gen={}", c.sectors, c.write_protected as u8, d.generation);
         }
         sdcard::Step::Failed(e) => {
             if h.is_dead() {
-                kprintln!("blk: card off: the SDMMC host is dead ({e:?})");
+                kprintln!("blk: off: dead {e:?}");
                 d.phase = Phase::Off;
                 return;
             }
             if d.logged != Some(e) {
                 match e {
-                    sdcard::Error::Absent => {
-                        kprintln!("blk: no card (slot 0 does not answer), retrying every {RETRY_MS} ms")
-                    }
-                    _ => kprintln!("blk: card not usable ({e:?}), retrying every {RETRY_MS} ms"),
+                    sdcard::Error::Absent => kprintln!("blk: no card"),
+                    _ => kprintln!("blk: unusable {e:?}"),
                 }
                 d.logged = Some(e);
             }
@@ -258,13 +259,13 @@ impl Host for Board {
     fn fail(&mut self) {
         let d = drv();
         if matches!(d.phase, Phase::Up(_)) {
-            kprintln!("blk: card failed after repeated transfer faults, fs may ask for a reset");
+            kprintln!("blk: card failed");
             d.phase = Phase::Failed;
         }
     }
     fn reprobe(&mut self) {
         let d = drv();
-        kprintln!("blk: probing the card again (reset asked)");
+        kprintln!("blk: reprobe");
         if d.phase != Phase::Off {
             d.phase = Phase::Idle;
             d.last = Last::None;
@@ -276,11 +277,73 @@ impl Host for Board {
     }
 }
 
-/// The block service of this image.
-pub type Blk = BlkSvc<Board>;
+/// The block service's state: one instance, core 0's, in .bss (`BlkSvc::new` is all zero bytes or small data).
+static SVC: Global<BlkSvc<Board>> = Global::new(BlkSvc::new(Board));
 
-pub fn new() -> Blk {
-    BlkSvc::new(Board)
+fn svc() -> &'static mut BlkSvc<Board> {
+    // SAFETY: core 0's router and serve loop only, outside any trap; each entry takes the reference once and ends it.
+    unsafe { SVC.get() }
+}
+
+// The card driver and the service logic are cold code (#793): in a slot-boot image the linker puts every function whose
+// path names `sdmmc`, `sdcard`, `blksvc` or this module's `blk` into KCOLD (kernel/build.rs, `cold_globs`), and the
+// resident side reaches it only through these three entries. The kernel window (#740) has no room for the driver
+// otherwise: it is about 15 KB of text. Without the `kcold` feature (a plain cargo build) it is all resident and the
+// entries are direct calls.
+crate::kcold_fn!(2, __kcold_entry_2, call_cold(c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
+    // SAFETY: `ColdBlk::call` passes its own live arguments, valid for this call; core 0 alone.
+    unsafe { *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false) }
+});
+crate::kcold_fn!(3, __kcold_entry_3, closed_cold(c: *const ConnInfo) -> () {
+    // SAFETY: as above.
+    svc().closed(id::BLK, unsafe { &*c })
+});
+crate::kcold_fn!(4, __kcold_entry_4, poll_cold() -> () { poll_driver() });
+
+/// One serve pass: the card's next bring-up step when it is due (cold code; `NotReady` before the install: no card yet).
+pub(super) fn poll() {
+    let _ = poll_cold();
+}
+
+/// The block service for the router's table: a resident shell over the cold entries.
+pub struct ColdBlk;
+
+pub fn new() -> ColdBlk {
+    ColdBlk
+}
+
+impl Services for ColdBlk {
+    fn exists(&self, service: u16) -> bool {
+        service == id::BLK
+    }
+    fn call(
+        &mut self,
+        _s: u16,
+        c: &ConnInfo,
+        buf: &mut [u8; MSG_MAX],
+        len: usize,
+        moved: Moved,
+        oneway: bool,
+    ) -> SvcOut {
+        if oneway {
+            return SvcOut::Fail(err::ENOTSUP);
+        }
+        if moved.is_some() {
+            return SvcOut::Fail(err::EINVAL);
+        }
+        let mut out = SvcOut::Fail(err::ENODEV);
+        // not installed (a load-ram boot, a refused blob): no card to serve
+        let _ = call_cold(c, buf, len, &mut out);
+        out
+    }
+    fn cancel(&mut self, _s: u16, _p: usize) -> Moved {
+        Moved::NONE
+    }
+    fn closed(&mut self, _s: u16, c: &ConnInfo) {
+        let _ = closed_cold(c);
+    }
+    fn rejected(&mut self, _s: u16, _give: Moved) {}
+    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
 }
 
 /// The fs service's process (pid `pid`) is bound and running.

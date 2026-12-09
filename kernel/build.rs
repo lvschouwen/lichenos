@@ -1,7 +1,29 @@
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let plat = if std::env::var("CARGO_FEATURE_ESP32P4").is_ok() { "esp32p4" } else { "qemu-virt" };
-    println!("cargo:rustc-link-arg=-T{dir}/link-{plat}.ld");
+    // #630: a slot-boot image with the block service links the SD card driver and the service as cold code. The base link
+    // script is used as it is, except that these input-section globs are added to the cold section's rule: every function
+    // whose path names the SD host (`sdmmc`), the card (`sdcard`), the service (`blksvc`) or the kernel's glue module
+    // (`prod::blk`) goes to KCOLD, whoever instantiates it. Resident code reaches it only through the `kcold_fn!` entries
+    // in prod/blk.rs (tools/check_image.py refuses any other call into KCOLD).
+    println!("cargo:rustc-check-cfg=cfg(blk_cold)");
+    let cold_blk = plat == "esp32p4"
+        && std::env::var("CARGO_FEATURE_KCOLD").is_ok()
+        && ["TEST_APPS", "C6_DEV", "C6_LINK_BENCH", "COMPOSITOR_BENCH"]
+            .iter()
+            .all(|f| std::env::var(format!("CARGO_FEATURE_{f}")).is_err());
+    let script = if cold_blk {
+        let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
+        let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";
+        assert!(base.contains(anchor), "the link script's cold rule moved");
+        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod3blk* .text.*3svc3blk*)";
+        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("link-cold-blk.ld");
+        std::fs::write(&out, base.replace(anchor, &format!("{anchor} {globs}"))).unwrap();
+        out.display().to_string()
+    } else {
+        format!("{dir}/link-{plat}.ld")
+    };
+    println!("cargo:rustc-link-arg=-T{script}");
     // #792: SHM objects are palloc blocks asked of core 0 on the P4. The health-bench, gfx-bench and c6-dev images (test apps
     // without the check harness) sit at the loaded-image window's edge and run no SHM caller, so they carry none of it.
     println!("cargo:rustc-check-cfg=cfg(shm_palloc)");
