@@ -161,6 +161,12 @@ impl Supervisor {
         self.ents.iter().flatten().find(|e| e.service == service).and_then(|e| e.r.due())
     }
 
+    /// Milliseconds from `now` until `service`'s own next restart (0 when none is scheduled or it is due): what the
+    /// supervisor's log line prints for the service that just went down, never another service's earlier deadline.
+    pub fn restart_in(&self, service: u16, now: u64) -> u64 {
+        self.due_of(service).map_or(0, |d| d.saturating_sub(now))
+    }
+
     /// The earliest restart time, for a timer.
     pub fn due(&self) -> Option<u64> {
         self.ents.iter().flatten().filter_map(|e| e.r.due()).min()
@@ -169,6 +175,39 @@ impl Supervisor {
     /// Whether `service` runs now.
     pub fn running(&self, service: u16) -> bool {
         self.ents.iter().flatten().any(|e| e.service == service && e.r.state() == State::Running)
+    }
+}
+
+/// Why a service image did not load this time (the kernel's loader maps each of its checks to one of these).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoadFail {
+    /// The flash read of the bundle header or of the image failed, or no staging memory was free.
+    FlashRead,
+    /// The bundle header read back but is not a bundle (a bad read looks like this; the bytes just came from flash).
+    NoBundle,
+    /// The SHA-256 of the bytes just read into PSRAM differs from the table (a flash read error or a PSRAM bit flip is
+    /// a known fault class on this board, and it fails the hash once).
+    HashMismatch,
+    /// The image lies outside the bundle or is too large for the staging block.
+    OutsideBundle,
+    NoPlace,
+    Elf,
+    Manifest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Retry {
+    /// Transient: the next restart (1, 4, 16 s backoff) may work.
+    Backoff,
+    /// The same bytes fail again (a deterministic check): the service is failed for this boot.
+    ForBoot,
+}
+
+/// Which load failures are worth a retry. Only deterministic image checks (range, place, ELF, manifest) are for good.
+pub const fn retry_of(f: LoadFail) -> Retry {
+    match f {
+        LoadFail::FlashRead | LoadFail::NoBundle | LoadFail::HashMismatch => Retry::Backoff,
+        LoadFail::OutsideBundle | LoadFail::NoPlace | LoadFail::Elf | LoadFail::Manifest => Retry::ForBoot,
     }
 }
 

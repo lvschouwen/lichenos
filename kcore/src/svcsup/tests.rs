@@ -150,3 +150,28 @@ fn an_image_refused_for_good_fails_at_once_and_spends_nothing() {
     assert_eq!(s.next(u64::MAX), None, "the failed one never");
     assert_eq!(s.give_up(99), Ended::Unknown);
 }
+
+#[test]
+fn the_restart_time_logged_is_the_failing_services_own() {
+    let (mut s, _b) = sup();
+    s.next(0);
+    s.next(0);
+    assert_eq!(s.start_failed(ECHO, 0), Ended::Restarting(ECHO));
+    assert_eq!(s.ended(index_of(1), 50), Ended::Restarting(FS));
+    // at 60 ms: ECHO restarts at 1000, FS at 1050; the minimum (what `due()` gives) is ECHO's, wrong for FS
+    assert_eq!(s.restart_in(ECHO, 60), 940);
+    assert_eq!(s.restart_in(FS, 60), 990, "not 940, the other service's deadline");
+    assert_eq!(s.restart_in(ECHO, 5_000), 0, "already due");
+    assert_eq!(s.restart_in(99, 60), 0, "no such service");
+}
+
+#[test]
+fn only_deterministic_image_checks_fail_a_service_for_good() {
+    use crate::svcsup::{retry_of, LoadFail::*, Retry};
+    for f in [FlashRead, NoBundle, HashMismatch] {
+        assert_eq!(retry_of(f), Retry::Backoff, "{f:?} can be a bad read");
+    }
+    for f in [OutsideBundle, NoPlace, Elf, Manifest] {
+        assert_eq!(retry_of(f), Retry::ForBoot, "{f:?} fails again on the same bytes");
+    }
+}
