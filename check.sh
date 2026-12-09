@@ -435,14 +435,17 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   fi
 done
 # The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
-# prod's is exactly one entry, the gfx service (84-byte entries: 12 + 84 = 96 bytes, count 1, name gfx-svc, role service).
+# prod's is exactly two entries, the gfx service then Home (#787; 84-byte entries: 12 + 168 = 180 bytes, count 2, names gfx-svc and
+# Home, roles service and core app, no stand-in).
 if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
   echo "the empty system image table is not empty" >&2
   exit 1
 fi
-if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 96 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\1\0') ||
-  ! cmp -s <(head -c 19 target/lichen/esp32p4/sysimg-prod.bin | tail -c 7) <(printf 'gfx-svc'); then
-  echo "the prod system image table is not the gfx service alone" >&2
+if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 180 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\2\0') ||
+  ! cmp -s <(head -c 19 target/lichen/esp32p4/sysimg-prod.bin | tail -c 7) <(printf 'gfx-svc') ||
+  ! cmp -s <(tail -c 84 target/lichen/esp32p4/sysimg-prod.bin | head -c 4) <(printf 'Home') ||
+  [ "$(od -An -tu1 -j68 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')$(od -An -tu1 -j152 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')" != 10 ]; then
+  echo "the prod system image table is not the gfx service then Home" >&2
   exit 1
 fi
 # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
@@ -471,7 +474,7 @@ cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir be
 # bench's own check of a slot image (bundle header, bounds) accepts it
 python3 -I tools/check_image.py --prod --kcold target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel.slot.bin
-echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc alone), health gate in prod and sys-bench"
+echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc and Home), health gate in prod and sys-bench"
 
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.

@@ -1,3 +1,4 @@
 {"images": [
-  {"elf": "sys-gfx-svc.elf", "role": "service", "service": 4, "window": "system", "place": 1, "restart": "backoff"}
+  {"elf": "sys-gfx-svc.elf", "role": "service", "service": 4, "window": "system", "place": 1, "restart": "backoff"},
+  {"elf": "sys-lichen-home-app.elf", "role": "coreapp", "window": "system", "place": 0, "restart": "never"}
 ]}
