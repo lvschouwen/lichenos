@@ -442,6 +442,8 @@ done
 # bench's own check of a slot image (bundle header, bounds) accepts it
 python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-sys-bench.slot.bin
+# #802: the kcold slot image the packer really wrote passes the bench's slot rule (the blob mirror is tested on a packer fixture too)
+cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin
 echo "system stand-ins: only in kernel-sys-bench (prod table empty), health gate in prod and sys-bench"
 
 step "the hostile suite is check-b's only (#623)"

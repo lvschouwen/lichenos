@@ -427,4 +427,26 @@ pub mod tests {
         d[OFFSET] ^= 1;
         assert!(shape(&d, SLOT).is_err());
     }
+
+    /// A blob written by tools/kcold_pack.py (bench/tests/fixtures/README.md regenerates it).
+    const PACKER_BLOB: &[u8] = include_bytes!("../tests/fixtures/kcold-small.blob");
+
+    #[test]
+    fn the_real_packers_blob_passes_the_mirror() {
+        assert!(check_blob(PACKER_BLOB).is_ok());
+        let d = with_blob(&[0xE9; 300], PACKER_BLOB);
+        assert_eq!(shape(&d, SLOT).unwrap(), Shape::KernelKcold { blob: PACKER_BLOB.len() });
+        let b = bundled_with_blob(300, 2, PACKER_BLOB);
+        assert!(matches!(shape(&b, SLOT).unwrap(), Shape::BundledKcold { .. }));
+    }
+
+    #[test]
+    fn a_flipped_byte_of_the_real_packers_blob_is_refused() {
+        // every byte of the header and a spread of the body: the SHA, the header rules or the offsets catch each one
+        for at in (0..BLOB_HEADER).chain((BLOB_HEADER..PACKER_BLOB.len()).step_by(37)) {
+            let mut m = PACKER_BLOB.to_vec();
+            m[at] ^= 1;
+            assert!(check_blob(&m).is_err(), "byte {at} flipped");
+        }
+    }
 }
