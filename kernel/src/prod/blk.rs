@@ -147,7 +147,8 @@ fn claim(d: &mut Driver) -> bool {
     match unsafe { sdmmc::claim(table) } {
         Some(Ok(h)) => d.host = Some(h),
         Some(Err(e)) => {
-            kprintln!("blk: off: init {e:?}");
+            let _ = e;
+            kprintln!("blk: off: init");
             return false;
         }
         None => {
@@ -157,7 +158,8 @@ fn claim(d: &mut Driver) -> bool {
     }
     d.bounce = Some(bounce);
     if let Err(e) = sdcard::route_pins() {
-        kprintln!("blk: off: pads {e:?}");
+        let _ = e;
+        kprintln!("blk: off: pads");
         return false;
     }
     let mut wait = |us: u32| {
@@ -191,14 +193,14 @@ fn step(d: &mut Driver, now: u64) {
         }
         sdcard::Step::Failed(e) => {
             if h.is_dead() {
-                kprintln!("blk: off: dead {e:?}");
+                kprintln!("blk: off: dead {}", code(e));
                 d.phase = Phase::Off;
                 return;
             }
             if d.logged != Some(e) {
                 match e {
                     sdcard::Error::Absent => kprintln!("blk: no card"),
-                    _ => kprintln!("blk: unusable {e:?}"),
+                    _ => kprintln!("blk: unusable {}", code(e)),
                 }
                 d.logged = Some(e);
             }
@@ -206,6 +208,20 @@ fn step(d: &mut Driver, now: u64) {
             d.phase = Phase::Idle;
             d.next = now + RETRY_MS * 1000;
         }
+    }
+}
+
+/// A card error as a small number for the log (the error's own Debug text costs its variant names in the loaded image's
+/// read-only data, which the window cannot spare): 1 no card, 2 unusable, 3 not ready, 4 status bits, 5 CSD, 6 range, 7 host.
+fn code(e: sdcard::Error) -> u32 {
+    match e {
+        sdcard::Error::Absent => 1,
+        sdcard::Error::Unusable => 2,
+        sdcard::Error::NotReady => 3,
+        sdcard::Error::Status(_) => 4,
+        sdcard::Error::Csd => 5,
+        sdcard::Error::Range => 6,
+        sdcard::Error::Host(_) => 7,
     }
 }
 
