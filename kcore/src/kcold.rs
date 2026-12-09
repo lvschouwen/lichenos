@@ -240,6 +240,30 @@ pub fn check_against(desc: &Desc, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// What the boot does first, from what it can see before touching flash or PSRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// Read the slot blob against this descriptor.
+    Go(Desc),
+    /// The image has no cold code.
+    NoDescriptor,
+    /// A load-ram boot: no slot to read the blob from.
+    NoSlot,
+    Refused(&'static str),
+}
+
+/// The boot's first decision. PSRAM must be up before anything is copied into KCOLD: a failed PSRAM bring-up leaves the region
+/// unmapped, and a copy there would fault or go nowhere.
+pub fn start(psram_up: bool, desc: Result<Desc, Error>, has_slot: bool) -> Start {
+    match desc {
+        Ok(Desc::None) => Start::NoDescriptor,
+        Err(_) => Start::Refused("descriptor malformed"),
+        Ok(_) if !has_slot => Start::NoSlot,
+        Ok(_) if !psram_up => Start::Refused("PSRAM not up"),
+        Ok(d) => Start::Go(d),
+    }
+}
+
 /// The call table: where each entry is, once the blob is installed.
 #[derive(Clone, Copy, Debug)]
 pub struct Table {

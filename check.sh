@@ -445,6 +445,9 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-gfx-bench ke
 done
 echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench, kernel-c6-dev and kernel-sys-dev; 64 B only in kernel-gfx-bench-l2-64"
 
+step "the KCOLD slot image carries the blob its own descriptor names (#793)"
+python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin target/lichen/esp32p4/kernel-kcold-bench.elf
+
 step "image check (RAM-only, inside the limits), both profiles"
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
   kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-bench kernel-kcold-bench; do

@@ -91,5 +91,6 @@ SECTIONS {
   ASSERT(DEFINED(__lichen_check) || _eudata == _udata, "prod must link nothing into the L2MEM app slots (#662b)")
   ASSERT(ORIGIN(KCOLD) == __kcold_base && ORIGIN(KCOLD) + LENGTH(KCOLD) == __kcold_limit, "KCOLD must be palloc::KCOLD on the cached alias (#793)")
   ASSERT(_kcold_end - _kcold_start <= LENGTH(KCOLD), "cold code runs past KCOLD (#793)")
+  ASSERT(_eutext == _utext || (_utext % 4096 == 0 && _eutext - _utext == 4096), "a U stub page must start on a page boundary (the empty-section alignment is dropped outside check images, #793)")
   ASSERT(_eutext - _utext == 4096 || _eutext == _utext, "the U stub page must be one 4 KB NAPOT page, or absent (prod, #659)")
 }

@@ -14,7 +14,7 @@
 //! and never jumps anywhere. A load-ram boot has no slot: it installs nothing and every cold call answers `NotReady`.
 use crate::kprintln;
 use crate::platform::hw;
-use crate::smp::{self, Link, Msg};
+use crate::smp::{self, Link};
 use boot_core::flash::FlashRead;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use lichen_kcore::kcold::{self, Desc};
@@ -112,8 +112,8 @@ enum Outcome {
 
 /// Core 0, after core 1's UP and before any app or service: install, and say what happened.
 #[inline(never)]
-pub fn boot(l: &mut Link) {
-    match install(l) {
+pub fn boot(l: &mut Link, psram_up: bool) {
+    match install(l, psram_up) {
         Outcome::Installed { body, entries } => {
             let ok = ping(0x1234_5678) == Ok(0x1234_5678 ^ 0xC01D_C01D);
             kprintln!(
@@ -140,13 +140,15 @@ fn fail_closed() {
 }
 
 #[inline(never)]
-fn install(l: &mut Link) -> Outcome {
-    let desc = match desc() {
-        Ok(Desc::None) => return Outcome::NoDescriptor,
-        Ok(d) => d,
-        Err(_) => return Outcome::Refused("descriptor malformed"),
+fn install(l: &mut Link, psram_up: bool) -> Outcome {
+    let slot = crate::bootstate::booted_slot();
+    let desc = match kcold::start(psram_up, desc(), slot.is_some()) {
+        kcold::Start::Go(d) => d,
+        kcold::Start::NoDescriptor => return Outcome::NoDescriptor,
+        kcold::Start::NoSlot => return Outcome::NoSlot,
+        kcold::Start::Refused(why) => return Outcome::Refused(why),
     };
-    let Some(slot) = crate::bootstate::booted_slot() else { return Outcome::NoSlot };
+    let slot = slot.unwrap_or(0);
     let at = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize].offset + kcold::SLOT_OFFSET;
     let Some(mut f) = hw::flash::SpiFlash::take() else { return Outcome::Refused("flash busy") };
     let mut head = [0u8; kcold::HEADER_LEN];
@@ -198,16 +200,9 @@ fn install(l: &mut Link) -> Outcome {
     Outcome::Installed { body: n, entries }
 }
 
-fn after_ms(ms: u64) -> u64 {
-    hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000)
-}
-
 fn lock_core1(l: &mut Link, cfg: u32, addr: u32) -> bool {
-    let seq = l.next_seq();
-    if !l.send(Msg { op: smp::OP_KLOCK, seq, a: [cfg, addr, 0, 0, 0, 0] }, after_ms(100)) {
-        return false;
-    }
-    matches!(l.recv(after_ms(100)), Some(m) if m.op == (smp::OP_KLOCK | smp::REPLY) && m.a[0] == 1)
+    // `call` drops a stale reply of an earlier timed-out call instead of taking it for this answer
+    matches!(l.call(smp::OP_KLOCK, [cfg, addr, 0, 0, 0, 0], 100), Some(m) if m.a[0] == 1)
 }
 
 /// A refused install: the region holds bytes nothing verified, so zero them (it was never locked).

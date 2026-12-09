@@ -447,10 +447,6 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.run_main(tmp, drop=[b"__map_handoff"]), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class KcoldTests(unittest.TestCase):
     """#793: cold code only in a slot-boot image, and only inside KCOLD."""
 
@@ -491,3 +487,7 @@ class KcoldTests(unittest.TestCase):
         src = (pathlib.Path(__file__).resolve().parent.parent / "kcore" / "src" / "palloc.rs").read_text()
         self.assertIn("pub const KCOLD: (usize, usize) = (0x24_0000, 0x4_0000);", src)
         self.assertEqual(ci.KCOLD_BASE, 0x4800_0000 + 0x24_0000)
+
+
+if __name__ == "__main__":
+    unittest.main()
