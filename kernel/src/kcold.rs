@@ -114,13 +114,18 @@ pub fn boot(l: &mut Link) {
     match install(l) {
         Outcome::Installed { body, entries } => {
             let ok = ping(0x1234_5678) == Ok(0x1234_5678 ^ 0xC01D_C01D);
-            kprintln!("kcold: installed, {body} bytes, {entries} entries, locked R+X on both cores, call {}", if ok { "ok" } else { "FAILED" });
+            kprintln!(
+                "kcold: installed, {body} bytes, {entries} entries, locked R+X on both cores, call {}",
+                if ok { "ok" } else { "FAILED" }
+            );
             if !ok {
                 fail_closed();
             }
         }
         Outcome::NoSlot => kprintln!("kcold: not installed (no boot slot: load-ram), cold calls answer ENOTREADY"),
-        Outcome::NoDescriptor => kprintln!("kcold: not installed (the image has no descriptor), cold calls answer ENOTREADY"),
+        Outcome::NoDescriptor => {
+            kprintln!("kcold: not installed (the image has no descriptor), cold calls answer ENOTREADY")
+        }
         Outcome::Refused(why) => kprintln!("kcold: refused ({why}), cold calls answer ENOTREADY"),
     }
 }
