@@ -196,12 +196,10 @@ fn more_services_than_service_indices_are_refused() {
     let svcs = |n: usize| -> Vec<[u8; ENTRY_LEN]> {
         (0..n).map(|i| entry(&std::format!("s{i}"), 0, IMG, 1, 10 + i as u16, 1, i as u8)).collect()
     };
-    // (the system window has more places than there are service indices)
-    assert!(crate::palloc::SYS_PLACES >= SERVICE_SLOTS);
+    // the system window has more places than there are service indices, so the count check is what refuses the extra one
+    const _: () = assert!(crate::palloc::SYS_PLACES > SERVICE_SLOTS);
     assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS))).unwrap().len(), SERVICE_SLOTS);
-    if crate::palloc::SYS_PLACES > SERVICE_SLOTS {
-        assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS + 1))).map(|_| ()), Err(TableError::Services));
-    }
+    assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS + 1))).map(|_| ()), Err(TableError::Services));
     // core apps do not count
     let mut mixed = svcs(SERVICE_SLOTS);
     mixed.push(entry("app", 0, IMG, 0, 0, 0, 0));
