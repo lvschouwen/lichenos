@@ -1,14 +1,14 @@
 //! The generic service client: connect, speak the right protocol version, one request and one decoded reply per call.
 //! The typed clients (`fs`, `gfx`, `input`, `system`) are thin layers over `Client::call`.
 //!
-//! **A service that went away is found again, and a client can bound its calls** (#630): `set_timeout` gives every call a
-//! timeout, so a hung or restarting service ends in `ETIMEDOUT` instead of a blocked app (`fs::Fs` does; a service whose
+//! **A service that went away is found again, and a client can bound its calls** (#630): `set_timeout_us` changes the
+//! deadline every call has (`default_timeout_us`, #824), so a hung or restarting service ends in `ETIMEDOUT` instead of a blocked app (`fs::Fs` does; a service whose
 //! calls legitimately wait, such as the process manager's WAIT, keeps the default, no timeout). When a call ends with
 //! `EPIPE` (the service ended), `ETIMEDOUT`, `EBADF` or `EREVOKED`, the connection is dropped (its handle closed, so the service sees the client go) and the *next* call connects again, bounded like any
 //! call (SVC_CONNECT answers at once: `ENOENT` while the service is down or restarting). The failed call itself is not
 //! retried: a WRITE or RENAME that may have happened must not happen twice, so the caller decides. What the old
 //! connection held (open files, surfaces) is gone with it: the new one starts empty, and an old id answers EBADF.
-use crate::abi::calls::{self, TIMEOUT_FOREVER};
+use crate::abi::calls;
 use crate::abi::msg::{self, Payload, MSG_MAX};
 use crate::abi::{svc, sys, version};
 use crate::handle::{Endpoint, Handle, Notify};
@@ -36,6 +36,23 @@ const fn lost(e: Error) -> bool {
     )
 }
 
+/// How long a call to `service` may wait for its reply before it fails with `Error::TIMEDOUT` (#824): the longest an
+/// answer from a healthy server takes, with room. A dead or restarting server fails faster (EPIPE, kernel side); this
+/// bound is for one that took the call and never answers. `calls::TIMEOUT_FOREVER` is "no limit" (a child's WAIT).
+pub const fn default_timeout_us(service: u16) -> u32 {
+    use crate::abi::svc::id;
+    match service {
+        id::INPUT => 1_000_000,
+        id::SYSTEM | id::GFX => 2_000_000,
+        // a card transfer is bounded by the kernel at about 0.8 s and the service answers in order, but an SD card
+        // mounts and reads slowly
+        id::FS => 10_000_000,
+        // a spawn loads and starts an image
+        id::PROC => 5_000_000,
+        _ => 5_000_000,
+    }
+}
+
 /// The protocol version both sides speak: our newest the server also has, or ENOTSUP when the ranges do not meet.
 /// `server` is ABI_QUERY(SERVICE_VERSION)'s `min << 8 | cur`.
 pub fn negotiate(ours: (u8, u8), server: (u8, u8)) -> Result<u8> {
@@ -59,15 +76,26 @@ impl<O: Os> Client<O> {
             Err(_) => ours.1,
         };
         let ep = Self::dial(os, service, notify, bit)?;
-        Ok(Client { ep: Some(ep), os, service, version, txn: 0, timeout_us: TIMEOUT_FOREVER, events: (notify, bit) })
+        Ok(Client {
+            ep: Some(ep),
+            os,
+            service,
+            version,
+            txn: 0,
+            timeout_us: default_timeout_us(service),
+            events: (notify, bit),
+        })
     }
     fn dial(os: O, service: u16, notify: u32, bit: u32) -> Result<Endpoint<O>> {
         let h = os.int(sys::SVC_CONNECT, [service as usize, notify as usize, bit as usize, 0])?;
         Ok(Endpoint(Handle::adopt(os, h as u32, crate::abi::rights::CONNECT)))
     }
-    /// The longest one call waits for its reply (microseconds). The default is `TIMEOUT_FOREVER`: a call may be held by its
-    /// service on purpose (the process manager's WAIT).
-    pub fn set_timeout(&mut self, us: u32) {
+    /// The deadline `call` uses, from `default_timeout_us` at connect.
+    pub fn timeout_us(&self) -> u32 {
+        self.timeout_us
+    }
+    /// Changes the deadline of every later `call` on this connection (`calls::TIMEOUT_FOREVER`: none).
+    pub fn set_timeout_us(&mut self, us: u32) {
         self.timeout_us = us;
     }
     /// Whether there is a live connection (false after the service ended, until the next call connects again).
@@ -96,17 +124,29 @@ impl<O: Os> Client<O> {
         self.txn
     }
 
-    /// Sends `req`, waits for the reply and decodes it into `buf`'s borrow. An error reply is `Err`; a reply that is
-    /// not for this request (wrong transaction or op) or does not decode is EPROTO.
+    /// Sends `req`, waits for the reply (at most the connection's deadline) and decodes it into `buf`'s borrow. An
+    /// error reply is `Err`; a deadline that passes first is `Error::TIMEDOUT`; a reply that is not for this request
+    /// (wrong transaction or op) or does not decode is EPROTO.
     pub fn call<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
         &mut self,
         req: &Rq,
         buf: &'b mut [u8; MSG_MAX],
     ) -> Result<(Rp, Received)> {
+        self.call_timeout(req, buf, self.timeout_us)
+    }
+
+    /// `call` with its own deadline in microseconds. The kernel withdraws a timed-out call and answers it ETIMEDOUT,
+    /// dropping the server's later reply (its token dies), and the connection is dropped like after any lost call, so
+    /// the next call never reads a stale answer; the transaction check in `decode_reply` is the backstop.
+    pub fn call_timeout<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
+        &mut self,
+        req: &Rq,
+        buf: &'b mut [u8; MSG_MAX],
+        timeout: u32,
+    ) -> Result<(Rp, Received)> {
         let txn = self.next_txn();
         let mut out = [0u8; MSG_MAX];
         let n = msg::encode_at(req, self.version, txn, &mut out)?;
-        let timeout = self.timeout_us;
         let r = match self.live()?.call(&out[..n], &mut buf[..], timeout) {
             Ok(r) => r,
             Err(e) => {
@@ -150,7 +190,17 @@ impl<O: Os> Client<O> {
         req: &Rq,
         buf: &'b mut [u8; MSG_MAX],
     ) -> Result<Rp> {
-        let (p, r) = self.call(req, buf)?;
+        self.call_plain_timeout(req, buf, self.timeout_us)
+    }
+
+    /// `call_plain` with its own deadline.
+    pub fn call_plain_timeout<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
+        &mut self,
+        req: &Rq,
+        buf: &'b mut [u8; MSG_MAX],
+        timeout: u32,
+    ) -> Result<Rp> {
+        let (p, r) = self.call_timeout(req, buf, timeout)?;
         self.close_received(&r);
         Ok(p)
     }
@@ -261,18 +311,49 @@ mod tests {
     }
 
     #[test]
-    fn a_client_waits_as_long_as_its_service_holds_a_call_unless_told_to_bound_it() {
+    fn a_call_carries_the_services_deadline_and_a_timeout_surfaces() {
+        use crate::abi::calls::TIMEOUT_FOREVER;
         let os = MockOs::new();
         os.serve(id::INPUT, |_, bytes| {
             let (h, _) = msg::decode::<input::Request>(bytes).unwrap();
-            reply(&h, &input::Reply::Unfocused, None)
+            reply(&h, &input::Reply::Focus { granted: true }, None)
+        });
+        let mut c = Client::connect(&os, id::INPUT, None).unwrap();
+        assert_eq!(c.timeout_us(), default_timeout_us(id::INPUT));
+        assert_ne!(c.timeout_us(), TIMEOUT_FOREVER, "no service defaults to waiting forever");
+        let mut buf = [0u8; MSG_MAX];
+        c.call::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap();
+        c.call_timeout::<_, input::Reply>(&input::Request::Focus, &mut buf, 123).unwrap();
+        c.set_timeout_us(77);
+        c.call_plain::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap();
+        c.call_plain_timeout::<_, input::Reply>(&input::Request::Focus, &mut buf, TIMEOUT_FOREVER).unwrap();
+        assert_eq!(os.call_timeouts(), [default_timeout_us(id::INPUT), 123, 77, TIMEOUT_FOREVER]);
+        // the kernel answers a call whose deadline passed ETIMEDOUT
+        os.fail_next_ipc(Error::TIMEDOUT);
+        assert_eq!(c.call::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap_err(), Error::TIMEDOUT);
+    }
+
+    #[test]
+    fn a_late_reply_after_a_timeout_is_not_taken_for_the_next_calls() {
+        let os = MockOs::new();
+        os.serve(id::INPUT, move |_, bytes| {
+            let (h, _) = msg::decode::<input::Request>(bytes).unwrap();
+            if h.txn == 2 {
+                // call 1 timed out; its answer arrives now, in call 2's place: the old transaction (the kernel drops
+                // such answers, so this is the backstop)
+                let old = msg::Header { txn: 1, ..h };
+                return reply(&old, &input::Reply::Focus { granted: false }, None);
+            }
+            reply(&h, &input::Reply::Focus { granted: true }, None)
         });
         let mut c = Client::connect(&os, id::INPUT, None).unwrap();
         let mut buf = [0u8; MSG_MAX];
-        let _ = c.call::<_, input::Reply>(&input::Request::Focus, &mut buf);
-        assert_eq!(os.last_timeout(), Some(TIMEOUT_FOREVER), "the process manager's WAIT is held on purpose");
-        c.set_timeout(1_000_000);
-        let _ = c.call::<_, input::Reply>(&input::Request::Focus, &mut buf);
-        assert_eq!(os.last_timeout(), Some(1_000_000));
+        os.fail_next_ipc(Error::TIMEDOUT);
+        assert_eq!(c.call::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap_err(), Error::TIMEDOUT);
+        // call 2 gets the stale answer of call 1: refused, not returned as call 2's
+        assert_eq!(c.call::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap_err(), Error::PROTO);
+        // and call 3 is a clean round trip
+        let (rep, _) = c.call::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap();
+        assert_eq!(rep, input::Reply::Focus { granted: true });
     }
 }

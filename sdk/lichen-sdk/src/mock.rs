@@ -58,6 +58,8 @@ struct State {
     moved: Vec<(u32, u32)>,
     fail_ipc: Option<Error>,
     last_timeout: Option<u32>,
+    /// The deadline of each IPC_CALL, in order.
+    call_timeouts: Vec<u32>,
     /// The reply length of the last E2BIG.
     needed: usize,
     calls: Vec<usize>,
@@ -109,6 +111,10 @@ impl MockOs {
         self.st.borrow_mut().servers.insert(service, Box::new(f));
     }
     /// The server of `service` is gone (it ended): SVC_CONNECT to it answers ENOENT again, as the kernel's router does.
+    /// The deadline (microseconds) each IPC_CALL carried, in order.
+    pub fn call_timeouts(&self) -> Vec<u32> {
+        self.st.borrow().call_timeouts.clone()
+    }
     pub fn unserve(&self, service: u16) {
         self.st.borrow_mut().servers.remove(&service);
     }
@@ -460,6 +466,9 @@ impl MockOs {
     fn ipc_mock(&self, nr: usize, ep: u32, io: Io<'_>) -> Result<Received> {
         let Io { send, recv, moved, timeout, .. } = io;
         self.st.borrow_mut().last_timeout = Some(timeout);
+        if nr == sys::IPC_CALL {
+            self.st.borrow_mut().call_timeouts.push(timeout);
+        }
         if let Some(e) = self.st.borrow_mut().fail_ipc.take() {
             return Err(e);
         }

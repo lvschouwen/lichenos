@@ -52,8 +52,11 @@ impl<O: Os> Proc<O> {
         Ok(Proc { c: Client::connect(os, id::PROC, None)? })
     }
     fn call(&mut self, req: &Request<'_>) -> Result<Reply> {
+        self.call_for(req, self.c.timeout_us())
+    }
+    fn call_for(&mut self, req: &Request<'_>, timeout_us: u32) -> Result<Reply> {
         let mut b = [0; MSG_MAX];
-        self.c.call_plain::<_, Reply>(req, &mut b)
+        self.c.call_plain_timeout::<_, Reply>(req, &mut b, timeout_us)
     }
     /// Starts the app `name` (at most `NAME_MAX` bytes) with the argument word `arg`; the new process's id. `arg` has no
     /// ABI meaning yet: the entry words a0..a3 are undefined (sdk.md gap 3), so an app cannot rely on receiving it. The
@@ -74,7 +77,12 @@ impl<O: Os> Proc<O> {
     }
     /// Waits for child `pid` to end and reaps it. Only the caller's own children; blocks until the end.
     pub fn wait(&mut self, pid: u32) -> Result<Status> {
-        match self.call(&Request::Wait { pid })? {
+        self.wait_timeout(pid, crate::abi::calls::TIMEOUT_FOREVER)
+    }
+    /// `wait` that gives up with `Error::TIMEDOUT` after `timeout_us` (the child keeps running; wait again later). `wait`
+    /// itself has no limit: how long a child runs is the child's, not a service failure (a dead manager is EPIPE).
+    pub fn wait_timeout(&mut self, pid: u32, timeout_us: u32) -> Result<Status> {
+        match self.call_for(&Request::Wait { pid }, timeout_us)? {
             Reply::Exited { code } => Ok(Status::Exited(code)),
             Reply::Killed { reason } => Ok(Status::Killed(reason)),
             _ => Err(Error::PROTO),
@@ -156,5 +164,24 @@ mod tests {
     fn without_a_manager_connecting_fails() {
         let os = MockOs::new(); // no server: the kernel answers ENOENT (the manifest-gate EPERM is the kernel's too)
         assert_eq!(Proc::connect(&os).unwrap_err(), Error::NOENT);
+    }
+
+    #[test]
+    fn calls_have_the_deadline_of_the_service_and_only_wait_is_unbounded() {
+        use crate::abi::calls::TIMEOUT_FOREVER;
+        let os = MockOs::new();
+        os.serve(id::PROC, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::Wait { .. } => reply(&h, &Reply::Exited { code: 0 }, None),
+                _ => reply(&h, &Reply::State(State::Running), None),
+            }
+        });
+        let mut p = Proc::connect(&os).unwrap();
+        p.state(1).unwrap();
+        p.wait(1).unwrap();
+        p.wait_timeout(1, 500).unwrap();
+        let d = crate::client::default_timeout_us(id::PROC);
+        assert_eq!(os.call_timeouts(), [d, TIMEOUT_FOREVER, 500]);
     }
 }

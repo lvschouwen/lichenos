@@ -6,11 +6,6 @@ use crate::abi::svc::fs::{Reply, Request};
 use crate::abi::svc::id;
 use crate::client::Client;
 
-/// The longest one fs call waits: a card transfer is bounded by the kernel at about 0.8 s, a request may need a few, and
-/// the service answers in order (#630). Past it the call is `ETIMEDOUT`, the connection is dropped and the next call
-/// connects again; open files are gone with it (`Client`). Unlike a generic client, which waits as long as its service
-/// holds a call, fs never holds one.
-pub const CALL_TIMEOUT_US: u32 = 8_000_000;
 use crate::os::{Error, Os, Result, Sys};
 
 use crate::abi::svc::fs::{fit_name, DirEntry};
@@ -61,9 +56,7 @@ pub struct Fs<O: Os = Sys> {
 
 impl<O: Os> Fs<O> {
     pub fn connect(os: O) -> Result<Self> {
-        let mut c = Client::connect(os, id::FS, None)?;
-        c.set_timeout(CALL_TIMEOUT_US);
-        Ok(Fs { c })
+        Ok(Fs { c: Client::connect(os, id::FS, None)? })
     }
     fn call<'b>(&mut self, req: &Request<'_>, buf: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
         self.c.call_plain::<_, Reply>(req, buf)
@@ -336,7 +329,7 @@ mod tests {
         life(&os);
         let mut fs = Fs::connect(&os).unwrap();
         fs.open("/sd/a", open::READ).unwrap();
-        assert_eq!(os.last_timeout(), Some(CALL_TIMEOUT_US));
+        assert_eq!(os.last_timeout(), Some(crate::client::default_timeout_us(id::FS)));
         assert_ne!(os.last_timeout(), Some(crate::abi::calls::TIMEOUT_FOREVER));
     }
 
