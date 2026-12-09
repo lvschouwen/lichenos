@@ -79,18 +79,20 @@ check 0 "--require row id" 726 load-ram PORT --require irq.sweep --require low.l
 has "--require irq.sweep --require low.load"
 check 0 "--require=row id" 726 load-ram PORT --require=irq.sweep "$tmp/under.bin"; has "--require=irq.sweep"
 check 0 "--require star is no row id" 726 load-ram PORT --require "irq.*" "$tmp/under.bin"; has "--require $tmp/irq.*"
-check 3 "--require ../../etc/x" 726 load-ram PORT --require ../../etc/x; has outside
-check 3 "--require=../../etc/x" 726 load-ram PORT --require=../../etc/x; has outside
+# enough ../ to reach / from $tmp at any depth (check.sh puts it under a private TMPDIR, #819)
+esc=$(sed 's|/[^/]*|../|g' <<<"$tmp")etc
+check 3 "--require ../../etc/x" 726 load-ram PORT --require "$esc/x"; has outside
+check 3 "--require=../../etc/x" 726 load-ram PORT "--require=$esc/x"; has outside
 check 3 "--require with a slash" 726 load-ram PORT --require /etc/a.b; has outside
 check 3 "--require=/etc/x.y" 726 load-ram PORT --require=/etc/x.y; has outside
-check 3 "--require leading dot" 726 load-ram PORT --require ../../etc/.x.y; has outside
+check 3 "--require leading dot" 726 load-ram PORT --require "$esc/.x.y"; has outside
 # not row-id shaped after --require: the path rule resolves it as before (here into the run's cwd)
 check 0 "--require uppercase is a path" 726 load-ram PORT --require Irq.sweep "$tmp/under.bin"; has "--require $tmp/Irq.sweep"
 check 0 "--require .hid.x is a path" 726 load-ram PORT --require .hid.x "$tmp/under.bin"; has "--require $tmp/.hid.x"
 # a row-id-shaped value elsewhere is still a path
 check 0 "row id shape outside --require" 726 load-ram PORT irq.sweep "$tmp/under.bin"; has "$tmp/irq.sweep"
 check 0 "row id shape after --log" 726 run PORT k.bin --log irq.sweep; has "--log $tmp/irq.sweep"
-check 3 "row id shape outside, escaping" 726 load-ram PORT ../../etc/x.y; has outside
+check 3 "row id shape outside, escaping" 726 load-ram PORT "$esc/x.y"; has outside
 check 0 "second value after a row id is a path" 726 load-ram PORT --require irq.sweep low.load "$tmp/under.bin"; has "irq.sweep $tmp/low.load"
 check 0 "flag between --require and id" 726 load-ram PORT --require --log irq.sweep "$tmp/under.bin"; has "--log $tmp/irq.sweep"
 check 3 "load-ram image past the bound" 726 load-ram PORT "$tmp/over.bin"; has "outside the loaded window"
