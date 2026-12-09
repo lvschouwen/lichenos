@@ -34,6 +34,9 @@ pub trait Host {
     fn flip(&mut self, buffer: usize, span: (usize, usize)) -> Result<(), FlipError>;
     /// Is the engine reading `buffer` now (a queued flip has landed)?
     fn scanning(&mut self, buffer: usize) -> bool;
+    /// Point the ring wholly at `buffer` and write it back to PSRAM, so the engine reads `buffer` on every frame from the
+    /// next one. False if the write-back failed (the ring may still hold a mix of old and new items).
+    fn restore(&mut self, buffer: usize) -> bool;
     /// Frames the engine has completed (a counter that only moves forward, wrapping). It may undercount when polled
     /// slower than a frame, never overcount, which is the safe side for `UNSURE_FRAMES`.
     fn frames(&mut self) -> u32;
@@ -58,6 +61,16 @@ pub enum FlipError {
 /// (at least 3, about 50 ms at 60 Hz, since the count never overshoots) leave a frame of margin for the poll, while a flip
 /// that never lands frees BACK within a tenth of a second instead of never (#795).
 pub const UNSURE_FRAMES: u32 = 3;
+
+/// Where an uncertain flip stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unsure {
+    /// The frame count when it became uncertain.
+    Waiting(u32),
+    /// The ring was rewritten to point wholly at `target` (and written back) at frame count `since`: one more counted frame
+    /// and every frame the engine scans is `target`'s.
+    Settling { target: usize, since: u32 },
+}
 
 /// Who owns the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,8 +197,9 @@ pub struct DispSvc<H: Host> {
     pub host: H,
     front: usize,
     pending: Option<usize>,
-    /// The frame count when the pending flip became uncertain (`FlipError::Unsure`), if it is.
-    unsure_at: Option<u32>,
+    /// The pending flip is uncertain (`FlipError::Unsure`): the ring in PSRAM may hold a mix of old and new items, so the
+    /// engine shows either buffer from frame to frame until the ring is made whole (#795, rev-790 L8).
+    unsure: Option<Unsure>,
     /// The buffer gfx's window is open onto.
     window: Option<usize>,
     owner: Owner,
@@ -201,7 +215,7 @@ impl<H: Host> DispSvc<H> {
             host,
             front: 0,
             pending: None,
-            unsure_at: None,
+            unsure: None,
             window: None,
             owner: Owner::Kernel,
             diag_due: false,
@@ -249,24 +263,13 @@ impl<H: Host> DispSvc<H> {
     /// drawn into the back buffer once no flip is in flight (a refusal is tried again).
     pub fn step(&mut self) {
         if let Some(b) = self.pending {
-            if self.host.scanning(b) {
-                self.front = b;
-                self.pending = None;
-                self.unsure_at = None;
-                // the diagnostics frame is on the glass: the kernel's status screen goes on from it
-                if self.owner == Owner::Diag && !self.diag_due {
-                    self.owner = Owner::Kernel;
-                }
-            } else if let Some(at) = self.unsure_at {
-                // an uncertain flip the engine never took (the last ring write was the restore): it would stay pending
-                // for ever, BACK refused and the diagnostics frame never resumed (#795)
-                if self.host.frames().wrapping_sub(at) >= UNSURE_FRAMES {
-                    self.pending = None;
-                    self.unsure_at = None;
-                    if self.owner == Owner::Diag {
-                        self.diag_due = true;
+            match self.unsure {
+                None => {
+                    if self.host.scanning(b) {
+                        self.landed(b);
                     }
                 }
+                Some(u) => self.step_unsure(b, u),
             }
         }
         // the diagnostics frame goes into the back buffer once no flip is in flight; a refusal is tried again
@@ -280,9 +283,60 @@ impl<H: Host> DispSvc<H> {
                 Err(FlipError::Unsure(_)) => {
                     self.diag_due = false;
                     self.pending = Some(b);
-                    self.unsure_at = Some(self.host.frames());
+                    self.unsure = Some(Unsure::Waiting(self.host.frames()));
                 }
                 Err(FlipError::Refused(_)) => {}
+            }
+        }
+    }
+
+    /// The pending flip to `b` has landed: it is the front now.
+    fn landed(&mut self, b: usize) {
+        self.front = b;
+        self.pending = None;
+        self.unsure = None;
+        // the diagnostics frame is on the glass: the kernel's status screen goes on from it
+        if self.owner == Owner::Diag && !self.diag_due {
+            self.owner = Owner::Kernel;
+        }
+    }
+
+    /// An uncertain flip. The ring may mix old and new items, so the engine can show `b` one frame in several: neither a
+    /// sighting of `b` nor the passing of frames settles it. Either way the ring is rewritten wholly (at `b` if the engine
+    /// was seen on it, else back at the front) and written back, and only a counted frame after that write-back is trusted.
+    /// A failed write-back changes nothing and is tried again next round.
+    fn step_unsure(&mut self, b: usize, u: Unsure) {
+        let frames = self.host.frames();
+        let seen = self.host.scanning(b);
+        match u {
+            Unsure::Waiting(at) => {
+                let expired = frames.wrapping_sub(at) >= UNSURE_FRAMES;
+                if seen || expired {
+                    let target = if seen { b } else { self.front };
+                    if self.host.restore(target) {
+                        self.unsure = Some(Unsure::Settling { target, since: self.host.frames() });
+                    }
+                }
+            }
+            Unsure::Settling { target, since } => {
+                if seen && target != b {
+                    // the engine took the new buffer after all: make that whole instead
+                    if self.host.restore(b) {
+                        self.unsure = Some(Unsure::Settling { target: b, since: self.host.frames() });
+                    }
+                } else if frames.wrapping_sub(since) >= 1 {
+                    if target == b {
+                        self.landed(b);
+                    } else {
+                        // the engine stayed on the front buffer: the flip is over, BACK is free again; a diagnostics
+                        // flip that never showed is drawn again
+                        self.pending = None;
+                        self.unsure = None;
+                        if self.owner == Owner::Diag {
+                            self.diag_due = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -310,7 +364,7 @@ impl<H: Host> DispSvc<H> {
             Err(FlipError::Refused(e)) => return Err(e),
             Err(FlipError::Unsure(e)) => {
                 self.pending = Some(b);
-                self.unsure_at = Some(self.host.frames());
+                self.unsure = Some(Unsure::Waiting(self.host.frames()));
                 return Err(e);
             }
         }

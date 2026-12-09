@@ -10,7 +10,7 @@
 use crate::global::Global;
 use crate::platform::{self, hw};
 use crate::{kcheck, kprintln};
-use hw::dma::ScanoutBuf;
+use hw::dma::{FbAddr, ScanoutBuf};
 use hw::dsi::{video, watch, Event, Hw};
 use lichen_kcore::check::Verdict::{Fail, Info, Pass};
 use lichen_kcore::dispsvc::FlipError;
@@ -581,6 +581,14 @@ fn stop_bench(saved_ldo: (u32, u32)) {
     );
 }
 
+/// Rewrite the scan-out ring so every item points at `addr` (a framebuffer's address) and write it back to PSRAM. True when
+/// the write-back succeeded: the engine then reads `addr` on every frame from the next one.
+fn ring_to(fb0: &mut ScanoutBuf, addr: FbAddr) -> bool {
+    // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
+    unsafe { fb0.write_ring(addr) };
+    crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok()
+}
+
 /// Queue the flip to buffer `b` (#790): write back `span` (offset, bytes, whole cache lines inside the frame) of it, then
 /// point the scan-out ring at it. The engine takes the new source at its next item fetch; `scanning` says when. Core 0's
 /// serve loop only (the display service). Errno: ENODEV with the display not up, EIO when a write-back failed.
@@ -592,21 +600,29 @@ pub(super) fn flip(b: usize, span: (usize, usize)) -> Result<(), FlipError> {
         let fb = if b & 1 == 0 { &*fb0 } else { &*fb1 };
         // nothing has changed yet: a failure here is a plain refusal
         crate::dma::fb_writeback(fb, span.0 as u32, span.1 as u32).map_err(|_| FlipError::Refused(EIO))?;
-        // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
-        unsafe { fb0.write_ring(target) };
-        if crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok() {
+        if ring_to(fb0, target) {
             return Ok(());
         }
         // the new items may still reach PSRAM by eviction: put the ring back on the buffer on the glass and write that
         // back too; if even that fails the engine may take either, so the flip counts as pending (rev-790 L1)
-        // SAFETY: as above.
-        unsafe { fb0.write_ring(old) };
-        match crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES) {
-            Ok(()) => Err(FlipError::Refused(EIO)),
-            Err(_) => Err(FlipError::Unsure(EIO)),
+        if ring_to(fb0, old) {
+            Err(FlipError::Refused(EIO))
+        } else {
+            Err(FlipError::Unsure(EIO))
         }
     })
     .unwrap_or(Err(FlipError::Refused(ENODEV)))
+}
+
+/// Point the ring wholly at buffer `b` and write it back (#795, rev-790 L8): after an uncertain flip the ring in PSRAM may mix
+/// old and new items. False when the write-back failed or the display is down.
+#[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))] // the bench images have their own display owner
+pub(super) fn restore(b: usize) -> bool {
+    with_both(|fb0, fb1| {
+        let target = [fb0.addr(), fb1.addr()][b & 1];
+        ring_to(fb0, target)
+    })
+    .unwrap_or(false)
 }
 
 /// Run `f` on framebuffer `b` while scan-out runs: the status screen draws into the buffer on the glass (#790), which is
