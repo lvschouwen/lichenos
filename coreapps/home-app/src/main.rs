@@ -3,24 +3,29 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use lichen_home::home::Focus;
 use lichen_home::keys::ui_key;
+use lichen_home::present::render;
 use lichen_home::{Home, SdkPlatform};
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
-use lichen_sdk::gfx::{Gfx, PixelFormat};
+use lichen_sdk::gfx::{Gfx, PanelPixels, PixelFormat};
 use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Error, Result, Sys};
-use lichen_ui::{Key, Surface};
+use lichen_ui::Key;
 
 const SPEC: Spec = Spec {
     name: "Home",
     version: "0.1.0",
-    caps: 0,
+    // the shell: raises a launched child's surface and gives it the focus (gfx FOCUS)
+    caps: lichen_sdk::abi::manifest::cap::SHELL,
     services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM, id::PROC]),
-    heap_max: 16 * 1024,
+    // the upright staging picture of one screen (720 x 720 x 2) and room for the rest
+    heap_max: 1280 * 1024,
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 200,
@@ -37,15 +42,16 @@ fn main(_: Args) -> Result<()> {
     let mut input = Input::connect(Sys, &mut hub)?;
     let (timer, tick) = hub.timer()?;
     let info = gfx.display_info()?;
-    let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565)?;
+    let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565Panel)?;
     let granted = input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut home = Home::new(SdkPlatform::connect(Sys));
+    let mut stage = alloc::vec![0u16; info.width as usize * info.height as usize];
     home.on_focus(granted);
     // Keys of one wake, in order (the queue is drained whole, none dropped); a full batch drops the rest.
     let mut keys = [None; KEYS];
     loop {
-        draw(&mut home, &mut gfx, &mut surface, None)?;
+        draw(&mut home, &mut gfx, &mut surface, &mut stage, None)?;
         timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
         let bits = hub.wait_forever()?;
         let mut n = 0;
@@ -67,20 +73,27 @@ fn main(_: Args) -> Result<()> {
         }
         home.poll_child();
         for key in keys[..n].iter().copied() {
-            draw(&mut home, &mut gfx, &mut surface, key)?;
+            draw(&mut home, &mut gfx, &mut surface, &mut stage, key)?;
         }
         // A launch hands the keyboard to the child; an ended child hands it back.
-        home.sync_focus(&mut InputFocus(&mut input));
+        home.sync_focus(&mut ShellFocus { input: &mut input, gfx: &mut gfx });
     }
 }
 
-struct InputFocus<'a>(&'a mut Input<Sys>);
-impl Focus for InputFocus<'_> {
+/// The hand-over seams over the real services: keys through the input service, the screen through gfx.
+struct ShellFocus<'a> {
+    input: &'a mut Input<Sys>,
+    gfx: &'a mut Gfx,
+}
+impl Focus for ShellFocus<'_> {
     fn focus(&mut self) -> Result<bool> {
-        self.0.focus()
+        self.input.focus()
     }
     fn unfocus(&mut self) -> Result<()> {
-        self.0.unfocus()
+        self.input.unfocus()
+    }
+    fn raise(&mut self, pid: u32) -> Result<()> {
+        self.gfx.focus(pid)
     }
 }
 
@@ -88,23 +101,19 @@ fn draw(
     home: &mut Home<SdkPlatform<Sys>>,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
+    stage: &mut [u16],
     key: Option<Key>,
 ) -> Result<()> {
     if !home.visible() {
         return Ok(());
     }
-    let ((w, h), stride) = (surface.size(), surface.stride());
+    let (w, h) = surface.size();
     let mut map = surface.map()?;
-    // SAFETY: RGB565 pixels are little-endian u16 and the mapping is page aligned, so no byte is left over.
-    let (head, px, _) = unsafe { map.as_mut_slice().align_to_mut::<u16>() };
-    if !head.is_empty() {
-        return Err(Error::INVAL);
-    }
-    let mut ui = Surface::new(px, w as u32, h as u32, stride / 2).ok_or(Error::INVAL)?;
-    let out = home.frame(&mut ui, key);
+    let mut panel = PanelPixels::new(map.as_u16_mut()?, w, h).ok_or(Error::INVAL)?;
+    let damage = render(home, stage, &mut panel, key);
     drop(map);
-    if let Some(d) = out.damage {
-        gfx.damage(surface, lichen_sdk::gfx::Rect { x: d.x as u16, y: d.y as u16, w: d.w as u16, h: d.h as u16 })?;
+    if let Some(d) = damage {
+        gfx.damage(surface, d)?;
         gfx.present(surface)?;
     }
     Ok(())
