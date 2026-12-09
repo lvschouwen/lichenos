@@ -59,6 +59,25 @@ All rows also rely on two more checks:
 - ld and mem.rs: the regions tile L2MEM in order.
 - check_image: no two allocated sections overlap.
 
+### Process slots (`MAX_PROCS`, #782 measurement, 2026-12-09)
+
+The kernel's NOLOAD region (0x4FF40000..0x4FF60000, `_noload_end` at most `__map_slots`) holds the bss and stacks, and one
+process slot costs about **2.9 KB** of it (prod, measured at 10, 12 and 16 slots: `_stack_top` 0x4FF522F0, 0x4FF53990,
+0x4FF567C0). It is `sched::KERNELS` (a `Kernel` per hart: `Pcb`, 32 handles of 12 B, object and IPC tables, about 1.2 KB
+per slot and hart), the hand-off cell (`loader::HANDOFF`, a `Prepared` with its view, 232 B), the bounce buffer
+(`ipc::BOUNCE`, 370 B) and the router's per-place tables. The IPC queues must stay above `2 * MAX_PROCS` notices, so past 15
+slots `smp::QLEN` goes from 32 to 64 (a power of two: +2 KB).
+
+| MAX_PROCS | prod `_stack_top` | check images `_noload_end` (limit 0x4FF60000) |
+|---|---|---|
+| 10 | 0x4FF522F0 | 0x4FF5C730 (14.5 KB free) |
+| 16 (QLEN 64) | 0x4FF567C0 (39 KB free) | 0x4FF60CF0: 3.3 KB over |
+| 24 | prod 0x4FF5C710, `_noload_end` over the limit | over |
+
+With 10 slots and the services at indices 4-7 (`procman::SERVICE_BASE`), the SD apps have places 8-9. 16 slots would give them
+8-15 (a whole 8-place group); it needs about 3.5 KB less in the check images first, because the NOLOAD limit is the fixed
+L2MEM app-slot region. 24 slots also need `palloc::OWNERS` above 16 (an owner id is a process index).
+
 ## PSRAM (32 MB chip, physical offsets)
 
 | offset | use | enforced by |
