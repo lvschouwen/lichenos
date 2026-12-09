@@ -90,6 +90,21 @@ pub struct FileHandle {
     generation: u16,
 }
 
+impl FileHandle {
+    /// The handle as one word for a protocol (the fs service's `file` id): generation << 8 | index, below 2^24.
+    pub const fn to_raw(self) -> u32 {
+        (self.generation as u32) << 8 | self.index as u32
+    }
+    /// A word back into a handle: None above 2^24 (no handle encodes there). A forged word is harmless: every use
+    /// checks the slot's generation and owner (`BadHandle`).
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        if raw >> 24 != 0 {
+            return None;
+        }
+        Some(Self { index: raw as u8, generation: (raw >> 8) as u16 })
+    }
+}
+
 /// One directory entry. Names longer than [`NAME_MAX`] bytes in UTF-8 are skipped: they cannot be addressed.
 #[derive(Clone, Copy)]
 pub struct DirEntry {
