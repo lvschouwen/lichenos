@@ -296,19 +296,22 @@ fn faults(t: &mut dyn Transport, port: &str) -> Result<Faults> {
 pub struct CycleOutcome {
     pub cycle: u32,
     pub problems: Vec<String>,
+    /// What passed but is worth a line in the log: an app that ended by itself before the kill (#704).
+    pub notes: Vec<String>,
 }
 
 /// One app lifecycle: `run <app>` is accepted, the app shows up in `ps`, `kill <pid>` is accepted, it is gone from
 /// `ps`, and `faults` counted nothing new. `polls` bounds each wait for `ps` to show the change.
 pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32, polls: u32) -> Result<CycleOutcome> {
     let mut problems = Vec::new();
+    let mut notes = Vec::new();
     let before = faults(t, port)?;
     // instances that already run are not this cycle's: never kill one of those
     let old = live_pids(&request(t, port, &Cmd::Ps)?, app);
     let run = request(t, port, &Cmd::Run(app.into()))?;
     if let Some(e) = run.err {
         problems.push(format!("run {app}: err {e}"));
-        return Ok(CycleOutcome { cycle, problems });
+        return Ok(CycleOutcome { cycle, problems, notes: Vec::new() });
     }
     let mut pid = None;
     for _ in 0..polls {
@@ -319,10 +322,19 @@ pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32,
     }
     let Some(pid) = pid else {
         problems.push(format!("{app} never showed up in ps"));
-        return Ok(CycleOutcome { cycle, problems });
+        return Ok(CycleOutcome { cycle, problems, notes: Vec::new() });
     };
     if let Some(e) = request(t, port, &Cmd::Kill(pid))?.err {
-        problems.push(format!("kill {pid}: err {e}"));
+        // an app that exits by itself (rogue) can be gone between the ps that showed it and the kill (#704): that is a
+        // clean early exit only when ps no longer lists the pid; the loop's mem check then still has to see the
+        // baseline. Never silent: it is a note on the cycle line.
+        if e == "not_running" && !listed_pids(&request(t, port, &Cmd::Ps)?, app).contains(&pid) {
+            notes.push(format!(
+                "{app} (pid {pid}) ended by itself before the kill (kill: err not_running, gone from ps)"
+            ));
+        } else {
+            problems.push(format!("kill {pid}: err {e}"));
+        }
     } else {
         let mut gone = false;
         for _ in 0..polls {
@@ -342,7 +354,7 @@ pub fn lifecycle_cycle(t: &mut dyn Transport, port: &str, app: &str, cycle: u32,
         let n = if more > 0 { format!("{more} new fault(s)") } else { "a new fault".into() };
         problems.push(format!("{n} during the cycle, newest {}", after.newest.unwrap_or_default()));
     }
-    Ok(CycleOutcome { cycle, problems })
+    Ok(CycleOutcome { cycle, problems, notes })
 }
 
 #[cfg(test)]
@@ -398,6 +410,39 @@ mod tests {
         assert!(!b.log.iter().any(|s| s.contains(&crate::remote::base64(b"kill 2"))), "never the one that ran before");
         assert!(b.log.iter().any(|s| s.contains("--session")));
         assert!(!b.log.iter().any(|s| s.contains(".pause")), "the console never pauses the logger");
+    }
+
+    #[test]
+    fn an_app_gone_before_the_kill_is_a_noted_early_exit_not_a_failure() {
+        let mut b = console(&[
+            "faults count=0\nok",
+            "ps count=0\nok",
+            "run app=rogue state=requested\nok",
+            "ps count=1\nproc pid=9 name=rogue state=run cycles=1\nok",
+            "err reason=not_running",
+            "ps count=0\nok",
+            "faults count=0\nok",
+        ]);
+        let o = lifecycle_cycle(&mut b, P, "rogue", 107, 3).unwrap();
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
+        assert_eq!(o.notes.len(), 1, "never silent: {:?}", o.notes);
+        assert!(o.notes[0].contains("pid 9") && o.notes[0].contains("before the kill"), "{:?}", o.notes);
+    }
+
+    #[test]
+    fn not_running_while_ps_still_lists_the_pid_is_a_failure() {
+        let mut b = console(&[
+            "faults count=0\nok",
+            "ps count=0\nok",
+            "run app=rogue state=requested\nok",
+            "ps count=1\nproc pid=9 name=rogue state=run cycles=1\nok",
+            "err reason=not_running",
+            "ps count=1\nproc pid=9 name=rogue state=zombie cycles=1\nok",
+            "faults count=0\nok",
+        ]);
+        let o = lifecycle_cycle(&mut b, P, "rogue", 1, 3).unwrap();
+        assert_eq!(o.problems, ["kill 9: err not_running"]);
+        assert!(o.notes.is_empty());
     }
 
     #[test]

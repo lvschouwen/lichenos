@@ -116,6 +116,10 @@ fn lifecycle_cycles(
     let start = settled_baseline(t, port);
     for i in 1..=cycles {
         let mut r = diag::lifecycle_cycle(t, port, app, i, 10)?;
+        for n in &r.notes {
+            eprintln!("loop: cycle {i}/{cycles} note: {n}");
+            benchlog::log(t, &format!("cycle {i}/{cycles} note: {n}"));
+        }
         // the memory collection after each cycle: a pool that keeps growing over the cycles is a leak to look at
         // never fatal: a lost or garbled mem reply costs this cycle its metrics, not the cycle or the loop
         let perf = mem_now(t, port, &format!("cycle {i}"));
@@ -286,6 +290,37 @@ mod tests {
         assert!(r[0].pass(), "{:?}", r[0].problems);
         assert_eq!(r[1].problems, ["leak: mem.pool.psram used 4096 -> 8192 (grew by 4096)"]);
         assert_eq!(b.serial_log[1], "--- lichen-bench cycle 2/2 FAIL verdict=fail app heartbeat");
+    }
+
+    /// #704: rogue ends by itself, so the kill answers not_running; `after` is the mem reply after the cycle.
+    fn early_exit_cycle(after: &str) -> Vec<String> {
+        [
+            "faults count=0\nok",
+            "ps count=0\nok",
+            "run app=rogue state=requested\nok",
+            "ps count=1\nproc pid=9 name=rogue state=run cycles=1\nok",
+            "err reason=not_running",
+            "ps count=0\nok",
+            "faults count=0\nok",
+            after,
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn an_early_exit_passes_with_a_logged_note_only_while_mem_is_at_the_baseline() {
+        let mem = |used: u32| format!("mem pools=1 procs=1\npool name=psram total=100000 used={used} peak=90000\nok");
+        let mut b = FakeBadge::new(&badge_table());
+        let mut script = vec![mem(4096), mem(4096)];
+        script.extend(early_exit_cycle(&mem(4096)));
+        script.extend(early_exit_cycle(&mem(8192)));
+        b.console = script;
+        let r = lifecycle_loop(&mut b, P, "rogue", 2, false).runs;
+        assert!(r[0].pass(), "{:?}", r[0].problems);
+        assert_eq!(r[1].problems, ["leak: mem.pool.psram used 4096 -> 8192 (grew by 4096)"]);
+        let notes: Vec<_> = b.serial_log.iter().filter(|l| l.contains("note: rogue (pid 9) ended by itself")).collect();
+        assert_eq!(notes.len(), 2, "every early exit is logged, never silent: {:?}", b.serial_log);
     }
 
     #[test]

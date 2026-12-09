@@ -194,7 +194,7 @@ fn def_loop_base() -> Command {
                 .about("repeat hard-reset (EN) boots of the flashed image, or app lifecycles over the diag console (#660), with a verdict per cycle and a report")
                 .arg(port_arg())
                 .arg(Arg::new("cycles").long("cycles").required(true).value_parser(value_parser!(u32).range(1..=10000)))
-                .arg(Arg::new("lifecycle").long("lifecycle").help("app id: start/stop cycles over the diag console instead of reboots"))
+                .arg(Arg::new("lifecycle").long("lifecycle").help("app id: start/stop cycles over the diag console instead of reboots (use an app that runs until it is killed, like worker0: rogue exits by itself and the kill finds it gone, #704)"))
                 .arg(secs("timeout", "30", "seconds until a cycle is cut off"))
                 .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner (at most --timeout)"))
                 .arg(Arg::new("console-baud").long("console-baud").value_parser(value_parser!(u32)).default_value("115200"))
