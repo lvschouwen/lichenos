@@ -47,6 +47,7 @@ pub mod setcmd;
 pub mod settings;
 pub mod shm;
 pub mod slots;
+pub mod svckill;
 pub mod svcpair;
 pub mod svcsup;
 pub mod syscall;

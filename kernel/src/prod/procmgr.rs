@@ -105,6 +105,9 @@ pub(super) fn poll(l: &mut Link) {
     }
     crate::diag::drive(l);
     super::svc::poll(l);
+    // The service-kill dev command (#797, `svc-kill` images only): a posted kill goes out with this round's link.
+    #[cfg(feature = "svc-kill")]
+    crate::svckill::drive(l);
 }
 
 fn name(i: usize) -> &'static str {

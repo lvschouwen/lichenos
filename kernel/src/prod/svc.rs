@@ -287,6 +287,19 @@ pub(super) fn may_confirm_good() -> bool {
     ok
 }
 
+/// Core 0, from the `svckill` dev command (#797): end the process behind service id `service`. Its end comes back as
+/// OP_END and the supervisor schedules the restart like any other end.
+#[cfg(feature = "svc-kill")]
+pub(super) fn kill(l: &mut crate::smp::Link, service: u16) -> Result<(), &'static str> {
+    let v = svc().ok_or("no_services")?;
+    let i = id_index(v, service).ok_or("no_service")?;
+    match reaper::kill(l, i) {
+        Ok(_) => Ok(()),
+        Err(StartError::Life(LifeError::Phase(_))) => Err("not_running"),
+        Err(_) => Err("kill_failed"),
+    }
+}
+
 /// Core 0: process `i` ended (any end), or core 1 refused its start.
 pub(super) fn on_end(i: usize) {
     let Some(v) = svc() else { return };
