@@ -187,7 +187,7 @@ else
   papps=("LICHEN_PAPP_G8=$PWD/$OUT/group8.bin")
   for n in 0 1 2 3 4 5 6 7 8 9; do papps+=("LICHEN_PAPP_$n=$PWD/$OUT/place$n.bin"); done
   # The kernel embeds the system image table (#782, kcore sysimg). Prod's slot kernel has the gfx service alone (#803, apps/sys-prod.json,
-  # `prod_slot` below); every other profile's is EMPTY (no images, no bundle) except the sys-bench ones, which name the
+  # `prod_image` below); every other profile's is EMPTY (no images, no bundle) except the sys-bench ones, which name the
   # stand-ins. Images are built before the kernel.
   SYSTABLE=$PWD/$OUT/sysimg-empty.bin
   python3 -I tools/sysbundle.py empty "$SYSTABLE"
@@ -226,23 +226,23 @@ else
     kernel check-b esp32p4,check-b,perf kernel-check-b
     kernel check-c esp32p4,check-c,perf kernel-check-c
   }
-  # The prod slot image (#803): prod's kernel with the gfx service in its table (apps/sys-prod.json), and the bundle after the
-  # ESP image at 0x40000 in kernel-prod.slot.bin, which is what the stage boots. It is its own kernel (kernel-prod.bin) and
-  # not `kernel.bin`: a non-empty table keeps the whole service start path, which an empty table lets the optimizer drop
-  # (+2.9 KB), and that pushes the image past the load-ram bound (0x4FF38FC0, #800). `kernel.bin` stays the load-ram prod
-  # (empty table, `svc: none`) until KCOLD (#793) makes room for one image. The health gate guards both (check.sh, #791).
-  prod_slot() {
+  # The prod kernel and its slot image (#803): the table is the gfx service (apps/sys-prod.json) and the bundle follows the ESP
+  # image at 0x40000 in kernel.slot.bin, which is what the stage boots. A non-empty table keeps the whole service start path
+  # (+2.9 KB, the optimizer drops it for an empty table), so prod ends past the load-ram bound (0x4FF38FC0, #800): it is
+  # slot-booted only and the load-ram front door refuses it; services only run from a slot anyway. The other profiles keep
+  # the empty table. The health gate guards it (check.sh, #791). KCOLD (#793) may bring it back under the bound.
+  prod_image() {
     local empty=$SYSTABLE
     slink gfx-svc 1
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT" "$SYSTABLE"
-    kernel prod-slot esp32p4 kernel-prod
-    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-prod.bin" "$OUT/kernel-prod.slot.bin"
-    echo "slot image: $OUT/kernel-prod.slot.bin ($(stat -c %s "$OUT/kernel-prod.slot.bin") bytes)"
+    kernel prod esp32p4 kernel
+    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel.bin" "$OUT/kernel.slot.bin"
+    echo "slot image: $OUT/kernel.slot.bin ($(stat -c %s "$OUT/kernel.slot.bin") bytes)"
     SYSTABLE=$empty
   }
   case ${2:-both} in
-    prod) kernel prod esp32p4 kernel; prod_slot ;;
+    prod) prod_image ;;
     check) checks ;;
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
     health-bench) kernel health-bench esp32p4,health-bench kernel-health-bench ;;
@@ -278,7 +278,7 @@ else
     c6-link-bench) kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
-    both) kernel prod esp32p4 kernel; prod_slot; checks ;;
+    both) prod_image; checks ;;
     *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo or sys-home)" >&2; exit 2 ;;
   esac
 fi

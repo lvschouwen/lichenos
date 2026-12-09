@@ -129,6 +129,12 @@ class WrapperTest(unittest.TestCase):
         over = self.put(f"{self.tmp}/over.bin", image([(0x4FF01000, bound - 0x4FF01000 + 1)], entry=0x4FF01000))
         self.refused(over, "outside the loaded window")
 
+    def test_the_prod_slot_kernel_is_refused_as_a_ram_image(self):
+        # #803: prod's table names the gfx service, the service start path stays in, and the image ends at 0x4FF397C8, past
+        # the bound: prod is slot-booted only (services run from a slot anyway)
+        prod = self.put(f"{self.tmp}/prod.bin", image([(0x4FF01000, 0x4FF397C8 - 0x4FF01000)], entry=0x4FF01000))
+        self.refused(prod, "outside the loaded window")
+
     def test_window_end_still_refused(self):
         self.refused(self.put(f"{self.tmp}/a.bin", image([(0x4FF3AF00, 0x200)], entry=0x4FF3AF00)),
                      "outside the loaded window")
