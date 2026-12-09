@@ -510,7 +510,7 @@ pub mod serve {
 
     /// The kernel binds service id `service` to endpoint `ep` of the process `pid` it started at place `place`
     /// (ADR-001 5.1). False: the id is bound already, or no such endpoint or place.
-    #[cfg_attr(any(feature = "test-apps", feature = "c6-dev"), allow(dead_code))]
+    #[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
     pub fn bind(service: u16, ep: u32, place: usize, pid: u32) -> bool {
         // SAFETY: as `request`: core 0's thread context, the reference ends with this call.
         unsafe { hub() }.router.bind_service(service, ep, place, pid)

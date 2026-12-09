@@ -34,12 +34,12 @@ mod input;
 mod procmgr;
 mod serve;
 mod status;
-#[cfg(not(any(feature = "test-apps", feature = "c6-dev")))]
+#[cfg(not(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench")))]
 mod svc;
-/// The test-apps images (health-bench, gfx-bench) and c6-dev start no services: they sit at the loaded-image window's
+/// The test-apps images (health-bench, gfx-bench), c6-dev and compositor-bench start no services: they sit at the loaded-image window's
 /// edge, and the ELF reader and SHA-256 behind `svc` would not fit (#782); the table is empty in them anyway. Their
 /// stand-in is this no-op.
-#[cfg(any(feature = "test-apps", feature = "c6-dev"))]
+#[cfg(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"))]
 mod svc {
     use crate::sched::Kernel;
     use crate::smp::Link;
