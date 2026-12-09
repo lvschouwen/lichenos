@@ -209,6 +209,7 @@ else
     sys-bench)
       slink echo-svc 4 # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
       slink rogue-svc 5
+      slink gfx-svc 1 # #790: linked and size-checked here on every gate (64 KiB text, 32 KiB data); not in this table
       SYSTABLE=$PWD/$OUT/sysimg-bench.bin
       python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT" "$SYSTABLE"
       kernel sys-bench esp32p4 kernel-sys-bench
