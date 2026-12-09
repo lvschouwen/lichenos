@@ -13,6 +13,10 @@ pub enum C6Cmd {
     /// C6: its boot after a write is longer than the 3 s window a ROM job copies (#735 bench: a crash loop of
     /// watchdog resets takes about 20 s to show).
     Log(u16),
+    /// Hold the C6 in its ROM download mode and leave it there (#818 bench: the state a prod boot must recover from).
+    Rom,
+    /// Reset the P4 (ROM software system reset; reason 3, not power-on) without touching the C6 (#818 bench).
+    Reset,
 }
 
 /// The longest `c6 log` window.
@@ -54,6 +58,8 @@ pub fn parse(line: &str) -> Result<C6Cmd, ParseError> {
         "info" => C6Cmd::Info,
         "status" => C6Cmd::Status,
         "sdio" => C6Cmd::Sdio,
+        "rom" => C6Cmd::Rom,
+        "reset" => C6Cmd::Reset,
         "log" => {
             let s: u16 = w.next().ok_or(ParseError::MissingArg)?.parse().map_err(|_| ParseError::BadArg)?;
             if s == 0 || s > LOG_MAX_S {
