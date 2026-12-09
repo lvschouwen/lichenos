@@ -49,8 +49,11 @@ static SVC: Global<Option<Svc>> = Global::new(None);
 enum Fail {
     /// Not yet: try again soon, no restart spent.
     Later,
-    /// This image is refused (the reason is logged).
+    /// This start was refused (the reason is logged); the next restart may work.
     Refused,
+    /// The image itself is refused (no bundle, hash, ELF or manifest check): the same bytes fail again, so the service
+    /// is failed for this boot.
+    Never,
 }
 
 fn now_ms() -> u64 {
@@ -156,6 +159,10 @@ fn failed(s: &Start, name: &str, f: Fail) {
         Fail::Refused => {
             v.staged = None;
             end(v.sup.start_failed(s.service, now_ms()), name)
+        }
+        Fail::Never => {
+            v.staged = None;
+            end(v.sup.give_up(s.service), name)
         }
     }
 }
@@ -281,32 +288,37 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
         let v = svc().ok_or(Fail::Refused)?;
         (stage_block(v)?, v.bundle, v.room, v.table.len())
     };
+    // a transient failure (flash I/O, no staging) retries with the backoff; an image check failure is for good
     let refuse = |why: &str| {
         kprintln!("svc: {}: {why}: not started", e.name);
         Fail::Refused
     };
+    let never = |why: &str| {
+        kprintln!("svc: {}: {why}: not started, failed for this boot", e.name);
+        Fail::Never
+    };
     let mut f = crate::platform::hw::flash::SpiFlash::take().ok_or(Fail::Later)?;
     let mut head = [0u8; 12];
     f.read(bundle, &mut head).map_err(|_| refuse("bundle header unreadable"))?;
-    let total = sysimg::bundle_len(&head, room, images).ok_or_else(|| refuse("no bundle in the slot"))?;
+    let total = sysimg::bundle_len(&head, room, images).ok_or_else(|| never("no bundle in the slot"))?;
     let end = e.offset.checked_add(e.length).filter(|&x| x <= total);
     if end.is_none() || e.length as usize > FILE_MAX {
-        return Err(refuse("the image is outside the bundle"));
+        return Err(never("the image is outside the bundle"));
     }
     // SAFETY: the staging block's file part, live and used by core 0 alone, one start at a time.
     let file = unsafe { core::slice::from_raw_parts_mut(stage as *mut u8, e.length as usize) };
     f.read(bundle + e.offset, file).map_err(|_| refuse("flash read failed"))?;
     drop(f);
-    e.verify_bytes(file).map_err(|_| refuse("SHA-256 differs from the table"))?;
-    let slot = elf::system_slot(e.place as usize).ok_or_else(|| refuse("no such system place"))?;
+    e.verify_bytes(file).map_err(|_| never("SHA-256 differs from the table"))?;
+    let slot = elf::system_slot(e.place as usize).ok_or_else(|| never("no such system place"))?;
     let out = flat_buf(0).map_err(|_| refuse("no staging"))?;
     let out = &mut out[..slot.len.min(FLAT_MAX)];
     let app = elf::load(file, &slot, Origin::System, out).map_err(|er| {
-        kprintln!("svc: {}: ELF refused ({er:?}): not started", e.name);
-        Fail::Refused
+        kprintln!("svc: {}: ELF refused ({er:?}): not started, failed for this boot", e.name);
+        Fail::Never
     })?;
     let m: &Manifest = &app.manifest;
-    e.check_manifest(m).map_err(|_| refuse("manifest differs from the table entry"))?;
+    e.check_manifest(m).map_err(|_| never("manifest differs from the table entry"))?;
     if let Some(v) = svc() {
         v.staged = Some((s.entry as u8, app.image_len));
     }

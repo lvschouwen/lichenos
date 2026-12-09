@@ -118,3 +118,35 @@ fn a_start_that_is_always_put_off_gives_up() {
     assert_eq!(s.next(2_000), Some(first));
     assert!(s.defer(ECHO, 2_050), "the count starts over with the next start");
 }
+
+#[test]
+fn each_services_backoff_is_its_own() {
+    let (mut s, _b) = sup();
+    s.next(0);
+    s.next(0);
+    // the first service fails to start at 0 and again at its first retry; the other one crashes later
+    assert_eq!(s.start_failed(ECHO, 0), Ended::Restarting(ECHO));
+    assert_eq!(s.due_of(ECHO), Some(1_000));
+    assert_eq!(s.ended(index_of(1), 900), Ended::Restarting(FS));
+    assert_eq!(s.due_of(FS), Some(1_900), "not the other service's earlier deadline");
+    assert_eq!(s.due(), Some(1_000), "the timer's earliest is the minimum");
+    assert_eq!(s.next(1_000).map(|x| x.service), Some(ECHO));
+    assert_eq!(s.start_failed(ECHO, 1_000), Ended::Restarting(ECHO));
+    assert_eq!(s.due_of(ECHO), Some(5_000), "4 s after the second failure");
+    assert_eq!(s.next(1_900).map(|x| x.service), Some(FS));
+    s.started(FS);
+    assert_eq!(s.next(5_000).map(|x| x.service), Some(ECHO));
+    assert_eq!(s.start_failed(ECHO, 5_000), Ended::Restarting(ECHO));
+    assert_eq!(s.due_of(ECHO), Some(21_000), "16 s after the third");
+}
+
+#[test]
+fn an_image_refused_for_good_fails_at_once_and_spends_nothing() {
+    let (mut s, _b) = sup();
+    s.next(0);
+    assert_eq!(s.give_up(ECHO), Ended::Failed(ECHO));
+    assert!(s.failed(ECHO) && !s.failed(FS));
+    assert_eq!(s.next(u64::MAX).map(|x| x.service), Some(FS), "the other service still starts");
+    assert_eq!(s.next(u64::MAX), None, "the failed one never");
+    assert_eq!(s.give_up(99), Ended::Unknown);
+}

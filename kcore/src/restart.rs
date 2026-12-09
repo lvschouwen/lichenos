@@ -107,6 +107,13 @@ impl Restarter {
         }
     }
 
+    /// This role cannot start in this boot (its image is refused for good): `Failed` now, no restart spent on it.
+    pub fn give_up(&mut self) {
+        if self.state != State::Gone {
+            self.state = State::Failed;
+        }
+    }
+
     /// When the next restart is due, for a timer.
     pub const fn due(&self) -> Option<u64> {
         match self.state {

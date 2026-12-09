@@ -84,3 +84,17 @@ fn a_deferred_start_costs_no_restart() {
     r.defer(5); // only a start in flight can be deferred
     assert_eq!(r.state(), State::Running);
 }
+
+#[test]
+fn giving_up_is_failed_without_a_restart() {
+    let mut r = Restarter::new(Restart::Backoff);
+    assert!(r.begin());
+    r.give_up();
+    assert_eq!((r.state(), r.restarts(), r.due()), (State::Failed, 0, None));
+    assert!(!r.poll(u64::MAX));
+    let mut n = Restarter::new(Restart::Never);
+    n.started();
+    n.ended(1);
+    n.give_up();
+    assert_eq!(n.state(), State::Gone, "a Never role stays Gone");
+}
