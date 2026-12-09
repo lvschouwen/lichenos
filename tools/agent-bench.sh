@@ -8,7 +8,7 @@
 #   agent-bench.sh release <issue>             give it back
 #   agent-bench.sh <issue> <verb> [args...]    run one lichen-bench badge verb under your claim
 #
-# Verbs: write-region read-region run load-ram deploy recover loop diag (`recover --image` only). The literal argument
+# Verbs: write-region read-region run load-ram deploy recover loop diag set-trial (`recover --image` only). The literal argument
 # PORT stands for the badge's port (first line of ~/.config/why2025-badge/port). Host-only lichen-bench verbs
 # (report, perf, check-image, c6img) need no badge: run them from your own build.
 #
@@ -37,7 +37,7 @@ port_file=${XDG_CONFIG_HOME:-$HOME/.config}/why2025-badge/port
 here=$(cd "$(dirname "$0")" && pwd)
 common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
 case $common in /*/.git) main_root=${common%/.git} ;; *) main_root=$(cd "$here/.." && pwd) ;; esac
-verbs=' write-region read-region run load-ram deploy recover loop diag '
+verbs=' write-region read-region run load-ram deploy recover loop diag set-trial '
 # flags whose value is a CHECK row id (lichen-bench cli.rs: only --require), not a path (#747)
 rowflags=' --require '
 rowid_re='^[a-z0-9_]+(\.[a-z0-9_-]+)+$'

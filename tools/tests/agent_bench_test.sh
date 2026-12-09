@@ -95,6 +95,7 @@ check 0 "flag between --require and id" 726 load-ram PORT --require --log irq.sw
 check 3 "load-ram image past the bound" 726 load-ram PORT "$tmp/over.bin"; has "outside the loaded window"
 check 0 "load-ram image under the bound" 726 load-ram PORT "$tmp/under.bin" --timeout 5; has "ARGS load-ram"
 check 0 "other verbs skip the load-ram check" 726 run PORT "$tmp/over.bin"
+check 0 "set-trial is a verb under the claim (#797)" 726 set-trial PORT --slot kernel_b --sha 0123abcd --image "$tmp/under.bin"; has "ARGS set-trial"
 check 3 "--timeout value before an over-bound image" 726 load-ram PORT --timeout 30 "$tmp/over.bin"; has "outside the loaded window"
 check 3 "--require id before an over-bound image" 726 load-ram PORT --require x.y "$tmp/over.bin"; has "outside the loaded window"
 check 3 "an over-bound image first, then options" 726 load-ram PORT "$tmp/over.bin" --follow; has "outside the loaded window"
