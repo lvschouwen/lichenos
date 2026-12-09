@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Targeted check for the packages a change touches (#808): `./check.sh --affected [--base <ref>] [--dry-run]`.
+
+Development speed-up only. It is NOT the gate: `./check.sh` (or `--full`) stays the gate at integration and push, and
+this never leaves a stamp. The plan comes from `cargo metadata` of every workspace (root, boot, c6, sdk, coreapps,
+bench): changed files map to the local package that owns them, the reverse dependency closure is the affected set,
+and each affected workspace runs its own check.sh (the root workspace runs the targeted steps below). Files outside
+every package (tools, build.sh, check.sh, hooks) are classified by prefix; infra files say "run the full gate".
+
+    check_affected.py [--base REF] [--dry-run] [--json]   # base default: merge-base with origin/main, else HEAD~1
+"""
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORKSPACES = [".", "boot", "c6", "sdk", "coreapps", "bench"]
+HOST = "x86_64-unknown-linux-gnu"
+TARGET = "riscv32imac-unknown-none-elf"
+# The crates the full gate tests on the host (check.sh, "host tests") and lints with --all-targets on the host.
+HOST_TESTED = ["lichen-kcore", "lichen-abi", "lichen-gfx", "lichen-ui", "lichen-link", "lichen-fs", "lichen-platform-esp32p4"]
+# The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
+IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc"}
+INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
+
+
+def run(cmd, cwd=ROOT):
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def changed_files(base):
+    if base is None:
+        try:
+            base = run(["git", "merge-base", "HEAD", "origin/main"]).strip()
+        except subprocess.CalledProcessError:
+            base = "HEAD~1"
+    files = set(run(["git", "diff", "--name-only", base]).split("\n"))  # committed since base plus the working tree
+    files |= set(run(["git", "ls-files", "-o", "--exclude-standard"]).split("\n"))
+    return sorted(f for f in files if f)
+
+
+def load_workspaces():
+    """[{name, dir (repo-relative, '' for the root package), ws, deps: set(names)}] for every local package."""
+    pkgs = []
+    for ws in WORKSPACES:
+        out = run(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"], cwd=os.path.join(ROOT, ws))
+        for p in json.loads(out)["packages"]:
+            d = os.path.relpath(os.path.dirname(p["manifest_path"]), ROOT)
+            pkgs.append({"name": p["name"], "dir": "" if d == "." else d, "ws": ws,
+                         "deps": {x["name"] for x in p["dependencies"] if x.get("path")}})
+    return pkgs
+
+
+def owner(path, pkgs):
+    best = None
+    for p in pkgs:
+        d = p["dir"]
+        if d and (path == d or path.startswith(d + "/")) and (best is None or len(d) > len(best["dir"])):
+            best = p
+    return best
+
+
+def plan(files, pkgs):
+    """The ordered commands and the notes for changed `files`. Pure: tested without a repository."""
+    by_name = {p["name"]: p for p in pkgs}
+    seeds, notes = set(), []
+    py = sh = rs = infra = False
+    for f in files:
+        p = owner(f, pkgs)
+        if p:
+            seeds.add(p["name"])
+            rs |= f.endswith((".rs", ".toml", ".ld", ".in", ".json"))
+        elif f.startswith(INFRA):
+            infra = True
+        elif f.startswith("tools/tests/"):
+            sh = True
+        elif f.startswith("tools/") and f.endswith(".py"):
+            py = True
+        elif f.endswith(".rs"):
+            rs = True
+    # reverse closure: whoever depends on an affected package is affected
+    affected = set(seeds)
+    grew = True
+    while grew:
+        grew = False
+        for p in pkgs:
+            if p["name"] not in affected and p["deps"] & affected:
+                affected.add(p["name"])
+                grew = True
+    cmds = []
+    if rs:
+        cmds.append(["cargo", "fmt", "--all", "--", "--check"])
+    host = [c for c in HOST_TESTED if c in affected]
+    if host:
+        pa = [a for c in host for a in ("-p", c)]
+        cmds.append(["cargo", "test", "--locked", "-q", *pa, "--target", HOST])
+        cmds.append(["cargo", "clippy", "--locked", "-q", "--target-dir", "target/clippy", *pa, "--all-targets", "--target", HOST, "--", "-D", "warnings"])
+    if affected & IMAGE_CRATES:
+        cmds.append(["./build.sh", "qemu-virt"])
+        cmds.append(["./build.sh", "esp32p4"])
+        notes.append("images: prod and check profiles only; the bench/probe profiles, the stays-out guards, image/stack checks and the QEMU harness are the full gate's")
+    for ws in WORKSPACES[1:]:
+        if any(by_name[n]["ws"] == ws for n in affected):
+            cmds.append([f"./{ws}/check.sh"])
+    if py:
+        cmds.append(["python3", "-I", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"])
+    if sh:
+        notes.append("tools/tests/*.sh changed: run the named test with bash (the full gate runs them all)")
+    if infra:
+        notes.append("INFRA files changed (check.sh, build.sh, gate, hooks, root Cargo files): this plan is not enough, run ./check.sh --full")
+    if not cmds and not notes:
+        notes.append("no code package affected (docs or data only): nothing to run")
+    return {"affected": sorted(affected), "commands": cmds, "notes": notes}
+
+
+def main(argv):
+    base, dry, as_json = None, False, False
+    it = iter(argv)
+    for a in it:
+        if a == "--base":
+            base = next(it, None)
+            if not base:
+                print("--base needs a ref", file=sys.stderr)
+                return 2
+        elif a == "--dry-run":
+            dry = True
+        elif a == "--json":
+            as_json, dry = True, True
+        else:
+            print(f"unknown argument {a}", file=sys.stderr)
+            return 2
+    files = changed_files(base)
+    pl = plan(files, load_workspaces())
+    if as_json:
+        print(json.dumps({"files": files, **pl}))
+        return 0
+    print(f"check --affected: {len(files)} changed file(s); affected packages: {', '.join(pl['affected']) or 'none'}")
+    for n in pl["notes"]:
+        print(f"note: {n}")
+    for c in pl["commands"]:
+        print("== " + " ".join(c))
+        if not dry:
+            r = subprocess.run(c, cwd=ROOT)
+            if r.returncode:
+                print(f"check --affected: FAILED ({' '.join(c)})", file=sys.stderr)
+                return r.returncode
+    print("\ncheck --affected: OK (targeted run, not the gate: no stamp; ./check.sh is the gate)" if not dry else "\n(dry run)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -5,6 +5,12 @@
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH # a hook exports these and the gate tests below run git in temp repos (#671)
 cd "$(dirname "$0")"
+# Development speed-up (#808): `./check.sh --affected [--base REF] [--dry-run]` runs only what the changed packages need
+# (tools/check_affected.py) and never stamps; `./check.sh` or `--full` is the gate, the one that runs at integration and push.
+case "${1:-}" in
+  --affected) shift; exec python3 -I tools/check_affected.py "$@" ;;
+  --full) shift ;;
+esac
 HOST=x86_64-unknown-linux-gnu
 TARGET=riscv32imac-unknown-none-elf
 SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin

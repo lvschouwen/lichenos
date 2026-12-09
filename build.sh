@@ -67,12 +67,17 @@ PTEND=$((0x48500000)); PDEND=$((0x487F0000))
 # The ABI version every image header carries (#624 decision 1): taken from lichen-abi, never written by hand.
 ABI=$(sed -n 's/^pub const ABI_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' abi/src/lib.rs)
 [ -n "$ABI" ] || { echo "ABI_VERSION not found in abi/src/lib.rs" >&2; exit 2; }
+# A generated file that cargo watches (rerun-if-changed / LICHEN_* env paths) keeps its mtime when its content is the same,
+# so an unchanged rebuild recompiles nothing (#808). keep_same <dst> <tmp>: move tmp over dst only when it differs.
+keep_same() { if cmp -s "$2" "$1"; then rm -f "$2"; else mv -f "$2" "$1"; fi; }
+# stable <dst> <cmd...>: run cmd with a temporary output path as its last argument, then keep_same.
+stable() { local dst=$1; shift; "$@" "$dst.new" && keep_same "$dst" "$dst.new"; }
 link() { # crate output text data len text-window-start text-window-end data-window-start data-window-end
   local ld=$PWD/$OUT/$2.ld
   # app.ld.in asserts the regions lie inside their windows; the build fails at link time otherwise.
   sed -e "s/@TEXT@/$(printf 0x%x "$3")/" -e "s/@DATA@/$(printf 0x%x "$4")/" -e "s/@LEN@/$(printf 0x%x "$5")/" \
       -e "s/@TWIN0@/$(printf 0x%x "$6")/" -e "s/@TWIN1@/$(printf 0x%x "$7")/" \
-      -e "s/@DWIN0@/$(printf 0x%x "$8")/" -e "s/@DWIN1@/$(printf 0x%x "$9")/" -e "s/@ABI@/$ABI/" apps/app.ld.in > "$ld"
+      -e "s/@DWIN0@/$(printf 0x%x "$8")/" -e "s/@DWIN1@/$(printf 0x%x "$9")/" -e "s/@ABI@/$ABI/" apps/app.ld.in > "$ld.new"; keep_same "$ld" "$ld.new"
   LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-$2-$PLAT"
   "$OBJCOPY" -O binary "target/app-$2-$PLAT/$TARGET/release/$1" "$OUT/$2.bin"
   # The loader refuses an image whose header end differs from its length (an app with no rodata or data once ended on
@@ -143,7 +148,7 @@ slink() { # crate index [bin]: the system image of crate at system place index, 
   read -r text data tlen dlen < <(python3 -I tools/sysbundle.py place "$2")
   sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
       -e "s/@TWIN0@/$text/" -e "s/@TWIN1@/$(printf 0x%x $((text + tlen)))/" \
-      -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld"
+      -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld.new"; keep_same "$ld" "$ld.new"
   if [ -n "${3:-}" ]; then
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
     RUSTFLAGS="-C link-arg=-T$ld" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
@@ -190,7 +195,7 @@ else
   # `prod_image` below); every other profile's is EMPTY (no images, no bundle) except the sys-bench ones, which name the
   # stand-ins. Images are built before the kernel.
   SYSTABLE=$PWD/$OUT/sysimg-empty.bin
-  python3 -I tools/sysbundle.py empty "$SYSTABLE"
+  stable "$SYSTABLE" python3 -I tools/sysbundle.py empty
   # The kernel hashes system images (#782): the compact soft SHA-256, about a quarter of the default's code size (the
   # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
   kernel() { # profile features output-name [kcold: a slot-boot profile whose .text.kcold is dumped into the slot blob, #793]
@@ -235,7 +240,7 @@ else
     local empty=$SYSTABLE
     slink gfx-svc 1
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
-    python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT" "$SYSTABLE"
+    stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4 kernel
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel.bin" "$OUT/kernel.slot.bin"
     echo "slot image: $OUT/kernel.slot.bin ($(stat -c %s "$OUT/kernel.slot.bin") bytes)"
@@ -259,7 +264,7 @@ else
       slink rogue-svc 5
       slink gfx-svc 1 # #790: the real gfx service, in the bundle for the F2 bench (64 KiB text, 32 KiB data)
       SYSTABLE=$PWD/$OUT/sysimg-bench.bin
-      python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT" "$SYSTABLE"
+      stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT"
       kernel sys-bench esp32p4,svc-kill kernel-sys-bench
       python3 -I tools/sysbundle.py pack apps/sys-bench.json "$OUT" "$OUT/kernel-sys-bench.bin" "$OUT/kernel-sys-bench.slot.bin"
       echo "slot image: $OUT/kernel-sys-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench.slot.bin") bytes)" ;;
@@ -267,7 +272,7 @@ else
       # echo-svc alone (#791): the health window can confirm GOOD (sys-bench has the rogue, which never lets it)
       slink echo-svc 4
       SYSTABLE=$PWD/$OUT/sysimg-bench-echo.bin
-      python3 -I tools/sysbundle.py table apps/sys-bench-echo.json "$OUT" "$SYSTABLE"
+      stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-bench-echo.json "$OUT"
       kernel sys-bench-echo esp32p4,svc-kill kernel-sys-bench-echo
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
