@@ -14,6 +14,8 @@ struct Mem {
     revoked: Vec<u32>,
     /// client handles handed out and not closed
     open_handles: Vec<u32>,
+    /// every handle closed, in order
+    closed: Vec<u32>,
     /// refuse creates past this many bytes (a pool of a fixed size)
     limit: usize,
     max_mapped: usize,
@@ -35,6 +37,7 @@ impl SurfMem for Mem {
     }
     fn close_handle(&mut self, handle: u32) {
         self.open_handles.retain(|h| *h != handle);
+        self.closed.push(handle);
     }
     fn map(&mut self, key: u32) -> Result<(), isize> {
         if self.mapped.len() >= MAPPED {
@@ -328,4 +331,30 @@ fn an_undelivered_create_reply_closes_its_handle_and_frees_the_surface() {
     let (rep, handle) = s.call(A, req).unwrap();
     assert!(handle.is_some() && matches!(rep, Reply::Surface(_)));
     assert_eq!(s.mem.open_handles.len(), 1);
+}
+
+#[test]
+fn a_surface_ended_before_delivery_is_confirmed_closes_its_client_handle() {
+    // the backstop: the glue never learned the reply's fate, so release or peer close reclaims the handle
+    let mut s = service();
+    let (id, _) = create(&mut s, A, 10, 10);
+    let (id2, _) = create(&mut s, A, 10, 10);
+    assert_eq!(s.mem.open_handles.len(), 2);
+    s.call(A, Request::SurfaceRelease { surface: id }).unwrap();
+    assert_eq!(s.mem.open_handles.len(), 1, "release closed its handle");
+    s.peer_closed(A.conn);
+    assert!(s.mem.open_handles.is_empty(), "peer close closed the other ({id2})");
+}
+
+#[test]
+fn a_delivered_handle_is_not_closed_again() {
+    let mut s = service();
+    let req = Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel };
+    let (rep, handle) = s.call(A, req).unwrap();
+    s.delivered(A, &rep);
+    // the handle moved to the client: it is no longer in our table, so a later release must not close that value
+    s.mem.open_handles.clear();
+    let Reply::Surface(info) = rep else { panic!() };
+    s.call(A, Request::SurfaceRelease { surface: info.surface }).unwrap();
+    assert!(s.mem.closed.is_empty(), "closed {:?} after delivery (handle {handle:?})", s.mem.closed);
 }

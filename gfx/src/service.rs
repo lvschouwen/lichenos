@@ -71,6 +71,9 @@ struct Slot {
     conn: u32,
     pid: u32,
     key: u32,
+    /// The client's handle, from `create` until `delivered` says it reached the client: still ours until then, so
+    /// whatever ends the surface (release, peer close, an undelivered reply) closes it.
+    client: Option<u32>,
     /// The compositor's id for it.
     comp: u32,
     w: u16,
@@ -154,12 +157,25 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
     /// handle that was to travel with it is closed, and a surface the reply announced is released, so a client that
     /// disconnects mid-create cannot exhaust the handle table or the surface slots.
     pub fn undelivered(&mut self, who: Caller, reply: &Reply, handle: Option<u32>) {
-        if let Some(h) = handle {
-            self.mem.close_handle(h);
-        }
+        let mut closed = false;
         if let Reply::Surface(info) = reply {
             if let Some(i) = self.find(who.conn, info.surface) {
+                // `drop_slot` closes the slot's client handle
+                closed = self.slots[i].is_some_and(|s| s.client == handle);
                 self.drop_slot(i);
+            }
+        }
+        if let (Some(h), false) = (handle, closed) {
+            self.mem.close_handle(h);
+        }
+    }
+
+    /// The reply with a surface's client handle reached the client (the handle left this process): the handle is no
+    /// longer the service's to close. Until this is called, ending the surface closes it.
+    pub fn delivered(&mut self, who: Caller, reply: &Reply) {
+        if let Reply::Surface(info) = reply {
+            if let Some(s) = self.find(who.conn, info.surface).and_then(|i| self.slots[i].as_mut()) {
+                s.client = None;
             }
         }
     }
@@ -187,13 +203,16 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         };
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-        self.slots[slot] = Some(Slot { id, conn: who.conn, pid: who.pid, key, comp, w, h });
+        self.slots[slot] = Some(Slot { id, conn: who.conn, pid: who.pid, key, client: Some(handle), comp, w, h });
         Ok((Reply::Surface(SurfaceInfo { surface: id, stride, bytes }), Some(handle)))
     }
 
     fn drop_slot(&mut self, i: usize) {
         if let Some(s) = self.slots[i].take() {
             let _ = self.comp.release(s.comp, s.conn);
+            if let Some(h) = s.client {
+                self.mem.close_handle(h);
+            }
             self.mem.destroy(s.key);
             self.events.iter_mut().for_each(|e| {
                 if e.is_some_and(|(c, ev)| c == s.conn && event_surface(&ev) == s.id) {

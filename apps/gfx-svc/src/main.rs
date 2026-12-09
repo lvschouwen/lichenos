@@ -190,9 +190,15 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
             (r.send_handle, r.send_rights) = (hv, CLIENT_RIGHTS);
         }
     }
-    let sent = n.is_ok() && ipc(abi::sys::IPC_REPLY, 0, &mut r, 0) == 0;
-    if let (false, Some((who, rep, hv))) = (sent, pending) {
-        // the client went away or the reply was refused: its handle is still ours
+    let replied = n.is_ok() && ipc(abi::sys::IPC_REPLY, 0, &mut r, 0) == 0;
+    let Some((who, rep, hv)) = pending else { return };
+    // IPC_REPLY answers 0 also when the kernel handed the lent handle back (the caller was gone, or could not take
+    // it): the descriptor has no flag for that, so the handle itself says: a moved handle has left this table, a
+    // returned one still resolves (nothing allocates between the reply and this probe).
+    let came_back = hv.is_some_and(|h| abi::syscall(abi::sys::HANDLE_INFO, h as usize, 0, 0) >= 0);
+    if replied && !came_back {
+        svc.delivered(who, &rep);
+    } else {
         svc.undelivered(who, &rep, hv);
     }
 }
