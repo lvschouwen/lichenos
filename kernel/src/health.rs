@@ -217,14 +217,9 @@ pub fn poll() {
         f.1 = now;
     }
     if s.confirm {
-        confirm(now);
+        confirm();
         #[cfg(feature = "crash-test")]
         crash_test::arm(now);
-    }
-    #[cfg(not(feature = "health-bench"))]
-    if PENDING.load(Ordering::Relaxed) && crate::prod::may_confirm_good(now) {
-        PENDING.store(false, Ordering::Relaxed);
-        write_good();
     }
     #[cfg(feature = "crash-test")]
     {
@@ -234,8 +229,13 @@ pub fn poll() {
         crash_test::poll(now);
     }
     if s.stable && ARMED.load(Ordering::Relaxed) {
+        #[cfg(not(feature = "health-bench"))]
+        PENDING.fetch_or(WANT_STABLE, Ordering::Relaxed);
+        #[cfg(feature = "health-bench")]
         stable();
     }
+    #[cfg(not(feature = "health-bench"))]
+    drive();
     if let Some(core) = s.hang {
         kprintln!("kernel: core {core} heartbeat silent for {} ms", kc::HANG_MS);
         record(Kind::Hang, core, 0, 0, 0, 6);
@@ -313,15 +313,6 @@ mod crash_test {
 /// the confirm keeps the backstop after a failed write: the next reset then goes straight back to this slot (row 6)
 /// instead of crashing through the old preferred one first (review-685 L2; boot-core tests/crash_loop.rs).
 fn stable() {
-    // A crash-loop boot whose services are not healthy stays unconfirmed (#783): no GOOD, and the count is kept.
-    #[cfg(not(feature = "health-bench"))]
-    if !crate::prod::may_confirm_good(now_ms()) {
-        kprintln!(
-            "kernel: stable for {} s but a service is not healthy: no GOOD, crash count kept",
-            kc::STABLE_MS / 1000
-        );
-        return;
-    }
     #[cfg(not(feature = "health-bench"))]
     if let Some(g) = crate::bootstate::stable_good(degraded().is_some()) {
         kprintln!("kernel: stable for {} s after a crash loop: {}", kc::STABLE_MS / 1000, GoodLine(g));
@@ -349,12 +340,34 @@ fn bench(now: u64) -> bool {
     due && BENCH == "wdt"
 }
 
-/// The confirm is due but a service has not been alive for its window yet (#783): `poll` asks again every pass.
+/// The GOOD writes that are due (bits below). The confirm and the stable step only SET their bit; `drive` is the one
+/// place that asks the service health window and writes, so no path can write GOOD past the gate (#783, #791).
+/// A bit stays set until the window holds: a service that never gets there never lets the boot be GOOD.
 #[cfg(not(feature = "health-bench"))]
-static PENDING: AtomicBool = AtomicBool::new(false);
+static PENDING: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+#[cfg(not(feature = "health-bench"))]
+const WANT_CONFIRM: u8 = 1;
+#[cfg(not(feature = "health-bench"))]
+const WANT_STABLE: u8 = 2;
+
+/// Every pass: write the due GOOD(s) once the service health window allows (it uses its own clock, `svc`'s).
+#[cfg(not(feature = "health-bench"))]
+fn drive() {
+    let due = PENDING.load(Ordering::Relaxed);
+    if due == 0 || !crate::prod::may_confirm_good() {
+        return;
+    }
+    PENDING.fetch_and(!due, Ordering::Relaxed);
+    if due & WANT_CONFIRM != 0 {
+        write_good();
+    }
+    if due & WANT_STABLE != 0 {
+        stable();
+    }
+}
 
 #[cfg(not(feature = "health-bench"))]
-fn confirm(now: u64) {
+fn confirm() {
     if !(ARMED.load(Ordering::Acquire) && facts().confirms()) {
         // review-659-2d M3: without a BootInfo confirm writes nothing but would clear the stage's LP_STORE13 backstop.
         kprintln!(
@@ -363,11 +376,7 @@ fn confirm(now: u64) {
         );
         return;
     }
-    if !crate::prod::may_confirm_good(now) {
-        PENDING.store(true, Ordering::Relaxed);
-        return;
-    }
-    write_good();
+    PENDING.fetch_or(WANT_CONFIRM, Ordering::Relaxed);
 }
 
 /// The confirm itself: GOOD for the booted slot (unless degraded) and the backstop cleared.
@@ -387,7 +396,7 @@ fn write_good() {
 }
 
 #[cfg(feature = "health-bench")]
-fn confirm(_now: u64) {
+fn confirm() {
     let d = crate::bootstate::dry::confirm_good();
     let seq = |r: Option<boot_core::bootstate::Record>| r.map_or(0, |r| r.seq);
     match d.confirm {

@@ -353,14 +353,16 @@ if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 12 ] || ! cmp -s 
 fi
 # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
 # holds a Service entry must carry the gate (the supervisor's "svc.gate" line, which only the real `svc` has), and the
-# prod kernel and the sys-bench kernel must carry it whatever their tables say. Self-tests: the images with the stand-in
+# prod kernel must carry it whatever its table says. Self-tests: the images with the stand-in
 # `svc` (c6-dev, health-bench) must be refused by `gate-image` (exit 1), and the unit tests build a Service table
 # without the gate.
-python3 -I tools/sysbundle.py check-prod-image $(for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 \
-  kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 \
-  kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-bench kernel-sys-bench-echo; do echo target/lichen/esp32p4/$k.bin; done)
-python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/kernel.bin target/lichen/esp32p4/kernel-sys-bench.bin \
-  target/lichen/esp32p4/kernel-sys-bench-echo.bin
+# The list is every kernel image built, not a hand-kept one (a new profile with services is covered at once); the slot
+# images are the same kernels plus a bundle. check-prod-image reads each image's embedded table and requires the gate
+# where it holds a Service entry; the prod kernel must carry the gate whatever its table says.
+mapfile -t kernels < <(ls target/lichen/esp32p4/kernel*.bin | grep -v '\.slot\.bin$')
+[ ${#kernels[@]} -ge 14 ] || { echo "guard self-test failed: only ${#kernels[@]} kernel images found" >&2; exit 1; }
+python3 -I tools/sysbundle.py check-prod-image "${kernels[@]}"
+python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/kernel.bin
 for k in kernel-c6-dev kernel-health-bench; do
   rc=0; python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/$k.bin 2>/dev/null || rc=$?
   [ $rc -eq 1 ] || { echo "guard self-test failed: gate-image must refuse $k (stand-in svc, exit 1, got $rc)" >&2; exit 1; }

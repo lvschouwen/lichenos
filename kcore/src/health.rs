@@ -3,6 +3,9 @@
 //! A restart resets the window of that service, a service marked failed (restart.rs, after its 3 restarts) blocks
 //! GOOD for the rest of the boot, and a table without services confirms at once, as before.
 //!
+//! "Alive" means the supervisor says Running: there is no liveness probe (a hung but running service counts as
+//! alive; the heartbeat of its own is a later issue). This is a known limit of #783.
+//!
 //! Pure state machine fed by the kernel's poll with the time it passes in; nothing here waits (invariant 12). A
 //! service the caller reports as alive also when fs answers "no card" counts as alive: the caller decides what
 //! alive means, this module only sees the ticks. A load-ram boot has no services and so builds `Health::new(0)`.
@@ -137,6 +140,29 @@ impl Health {
             self.poisoned = true;
             None
         }
+    }
+}
+
+/// A `Health` window bound to ONE clock: `observe` and `may_confirm_good` both read it, so no caller can feed the window
+/// with one clock and ask it with another (a constant offset between two would break the gap and window checks, #655
+/// clock switch). The kernel passes `svc`'s timebase.
+#[derive(Clone, Copy, Debug)]
+pub struct Gate {
+    h: Health,
+    clock: fn() -> u64,
+}
+
+impl Gate {
+    pub const fn new(h: Health, clock: fn() -> u64) -> Self {
+        Gate { h, clock }
+    }
+
+    pub fn observe(&mut self, sup: &Supervisor) {
+        self.h.observe(sup, (self.clock)());
+    }
+
+    pub fn may_confirm_good(&self) -> bool {
+        self.h.may_confirm_good((self.clock)())
     }
 }
 
