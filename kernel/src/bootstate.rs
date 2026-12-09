@@ -99,7 +99,7 @@ fn mark_skipped(f: &mut SpiFlash, info: &BootInfo) -> Step {
 
 /// The slot the stage booted (0 = kernel_a, 1 = kernel_b), None without a validated BootInfo (load-ram).
 /// Core 0, after `on_boot`.
-#[cfg_attr(feature = "test-apps", allow(dead_code))]
+#[cfg_attr(any(feature = "test-apps", feature = "c6-dev"), allow(dead_code))]
 pub fn booted_slot() -> Option<u8> {
     // SAFETY: written once by `on_boot` on core 0 at boot; read on core 0 afterwards, no reference is live meanwhile.
     unsafe { BOOTED.get() }.as_ref().map(|i| i.slot)

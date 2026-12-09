@@ -179,10 +179,13 @@ else
   SYSTABLE=$PWD/$OUT/sysimg-prod.bin
   python3 -I tools/sysbundle.py empty "$SYSTABLE"
   python3 -I tools/sysbundle.py check-prod "$SYSTABLE" # the release lock (#783): a prod table holds no Service entry
+  # The kernel hashes system images (#782): the compact soft SHA-256, about a quarter of the default's code size (the
+  # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
   kernel() { # profile features output-name
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
+    RUSTFLAGS='--cfg=sha2_backend_soft="compact"' \
     cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
       --target-dir "target/kernel-esp32p4-$1"
     cp "target/kernel-esp32p4-$1/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
