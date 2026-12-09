@@ -189,7 +189,8 @@ fn step(d: &mut Driver, now: u64) {
             d.generation = d.generation.wrapping_add(1).max(1);
             d.sectors = c.sectors;
             d.write_protected = c.write_protected;
-            kprintln!("blk: card up sectors={} wp={} gen={}", c.sectors, c.write_protected as u8, d.generation);
+            // no log line: the read-only data of this line is not affordable in the loaded image, and fs-svc prints the card's
+            // sectors, generation and write protection as it sees them
         }
         sdcard::Step::Failed(e) => {
             if h.is_dead() {
