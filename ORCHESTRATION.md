@@ -90,7 +90,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - **History (owner 12-07):** v3 lanes never edited the v2/v1 trees; since #776 those trees are gone from the active line and live on `legacy/v2` and `legacy/v1`.
 - The Rust line is `main` (#776, 12-08; repo `lvschouwen/lichenos`). Branch `v3` is deleted: never push to it. Lane branches
   are pushed to origin as backups (`feat/<issue>-*`); rewritten branches are backed up as `backup/<issue>-<sha>` (no force push).
-- Slots: wt-1 #782 lane C (impl-782a), wt-12 #736 (impl-736), wt-9 #630 (paused, PRESERVE), wt-6 firmware-bench build slot (claim 746); the rest are detached
+- Slots: wt-1 #782 lane C (impl-782a; #792 next), wt-2 #791 (impl-783), wt-4 #790 (impl-632a), wt-12 #736 (impl-736), wt-9 #630 (paused, PRESERVE), wt-6 firmware-bench build slot (claim 746); the rest are detached
   and free. Run `recover.sh` for the live map.
 - Main merges a lane whose slot has a running agent from a copy in a free slot (`checkout -B merge/<n> <tip>`, rebase onto
   origin/main, gate, push `HEAD:main`). Release a slot with `agent-wt done wt-N` once its branch is in main.
