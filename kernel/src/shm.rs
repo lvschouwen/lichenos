@@ -17,7 +17,7 @@ use lichen_abi::err;
 use lichen_abi::rights::Kind;
 use lichen_abi::sys;
 use lichen_kcore::handles::Obj;
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 use lichen_kcore::shm::{Backing, SYSTEM_MAX};
 
 /// Where an object's memory comes from. ESP32-P4 processes run on hart 1, whose SHM_CREATE reaches palloc on core 0
@@ -86,6 +86,7 @@ mod pooled {
 #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
 use pooled::{Pooled, POOL_BYTES};
 
+#[cfg_attr(not(any(shm_palloc, not(feature = "esp32p4"))), allow(dead_code))]
 fn hart() -> usize {
     #[cfg(feature = "esp32p4")]
     return crate::smp::hartid() & 1;
@@ -94,18 +95,19 @@ fn hart() -> usize {
 }
 
 /// Whether this hart's SHM memory is palloc's (core 0's allocator, asked through the forwarding path).
+#[cfg(shm_palloc)]
 const fn palloc_backed() -> bool {
-    cfg!(feature = "esp32p4")
+    cfg!(shm_palloc)
 }
 
 /// The P4's `Backing` on hart 1: blocks are palloc's and come through `forward::shm_create`, so there is nothing to
 /// allocate here; a block goes back only when no hart's PMP (shadow, or a stored view) reaches it, and is then handed
 /// to core 0 as a free notice that `serve::shm_free` turns into `Palloc::free_kernel` (kind 6 of OP_IPCN).
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 struct Notify<'a> {
     stored: &'a dyn Fn(usize, usize) -> bool,
 }
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 impl Backing for Notify<'_> {
     fn alloc(&mut self, _len: u32) -> Option<(u32, u32)> {
         None
@@ -130,10 +132,10 @@ impl Backing for Notify<'_> {
 /// Blocks that came back for no create and whose free notice the queue to core 0 could not take yet (0: empty slot; a
 /// palloc handle is never 0). Retried by `sync`; a full table would be a bug, and the block is then logged, not lost
 /// silently.
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 static STRAYS: [core::sync::atomic::AtomicU32; 4] = [const { core::sync::atomic::AtomicU32::new(0) }; 4];
 
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 fn stray(token: u32) {
     use core::sync::atomic::Ordering::Relaxed;
     if crate::forward::shm_free(token) {
@@ -145,7 +147,7 @@ fn stray(token: u32) {
 }
 
 /// Retry the stray frees the queue refused.
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 fn retry_strays() {
     use core::sync::atomic::Ordering::Relaxed;
     for s in &STRAYS {
@@ -176,7 +178,7 @@ fn apply(k: &mut Kernel, p: usize) -> bool {
 /// Apply every window change since the last call, then give back what can go. Runs after every SHM call and after a
 /// process ended (`objects::release`).
 pub fn sync(k: &mut Kernel) {
-    #[cfg(feature = "esp32p4")]
+    #[cfg(shm_palloc)]
     retry_strays();
     let dirty = k.objects.shm.take_dirty();
     for p in (0..MAX_PROCS).filter(|p| dirty & (1 << p) != 0) {
@@ -194,9 +196,9 @@ pub fn sync(k: &mut Kernel) {
         let stored = |lo: usize, hi: usize| {
             procs.iter().any(|q| q.view.as_ref().is_some_and(|v| v.grants_any(lo as u64, hi as u64)))
         };
-        #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+        #[cfg(all(shm_palloc, not(feature = "check")))]
         k.objects.shm.reap(&mut Notify { stored: &stored });
-        #[cfg(all(feature = "esp32p4", feature = "check"))]
+        #[cfg(all(shm_palloc, feature = "check"))]
         if hart() == 1 {
             k.objects.shm.reap(&mut Notify { stored: &stored });
         } else {
@@ -204,6 +206,9 @@ pub fn sync(k: &mut Kernel) {
         }
         #[cfg(not(feature = "esp32p4"))]
         k.objects.shm.reap(&mut Pooled { stored: &stored });
+        // the bench images without SHM (`build.rs`) have no object to reap
+        #[cfg(all(feature = "esp32p4", not(shm_palloc)))]
+        let _ = &stored;
     }
 }
 
@@ -222,7 +227,7 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], o: Option<Obj>
 }
 
 /// What SHM_CREATE did for its caller.
-#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+#[cfg_attr(not(shm_palloc), allow(dead_code))]
 pub enum Created {
     /// Answered now: the handle, or an errno.
     Now(isize),
@@ -234,10 +239,11 @@ pub enum Created {
 
 /// SHM_CREATE(len) of process `cur`: quota and system total checked on the rounded size, then the block. On hart 1 of
 /// the P4 it is core 0's palloc, asked through the forwarding path; elsewhere the pool answers at once.
+#[allow(unused_variables)] // the bench images without SHM (`build.rs`) answer ENOSYS below
 pub fn create(k: &mut Kernel, cur: usize, len: usize) -> Created {
     let len = u32::try_from(len).unwrap_or(u32::MAX);
     let max = k.procs[cur].grant.limits.shm_max;
-    #[cfg(feature = "esp32p4")]
+    #[cfg(shm_palloc)]
     if palloc_backed() && hart() == 1 {
         let system = k.procs[cur].grant.origin == lichen_abi::manifest::Origin::System;
         let b = match k.objects.shm.create_begin(cur, len, max, SYSTEM_MAX, system, &mut k.handles) {
@@ -269,7 +275,7 @@ pub fn create(k: &mut Kernel, cur: usize, len: usize) -> Created {
 /// Core 0's answer to a forwarded SHM_CREATE reached core 1 (`forward::drain`): `res` 0 and the block's palloc token and
 /// U address, or an errno. A live creator wakes with its handle (or the errno); a creator that ended meanwhile leaves its
 /// block to the normal reap.
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 pub fn finished(k: &mut Kernel, i: usize, res: isize, token: u32, base: u32, live: bool) {
     use lichen_kcore::shm::Finish;
     let got = if res == 0 { Ok((token, base)) } else { Err(res) };
@@ -328,14 +334,14 @@ pub fn pool_base() -> usize {
 #[cfg(feature = "check")]
 pub fn settled(k: &mut Kernel) -> bool {
     sync(k);
-    let free = if palloc_backed() && hart() == 1 { POOL_BYTES } else { pooled::free_bytes() };
+    let free = if cfg!(shm_palloc) && hart() == 1 { POOL_BYTES } else { pooled::free_bytes() };
     k.objects.shm.live() == 0 && free == POOL_BYTES
 }
 
 /// Core 0: a forwarded SHM_CREATE (a = [place, SHM_CREATE, block size]): a zeroed kernel block of that size from palloc
 /// (`Purpose::ShmObject`: no process owns it, so no process end can free it under a recipient), answered with its token
 /// (the palloc handle) and its U address. Palloc zeroes the pages it takes, a 1 MiB block inline (a few ms, once).
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 pub fn serve_create(l: &mut crate::smp::Link, m: crate::smp::Msg) {
     use crate::smp::{Msg, OP_SYS, REPLY};
     use lichen_kcore::palloc::{Life, Purpose, CACHED_BASE};
@@ -357,7 +363,7 @@ pub fn serve_create(l: &mut crate::smp::Link, m: crate::smp::Msg) {
 /// Core 0: core 1 gave an SHM block back (OP_IPCN kind 6): the palloc block of `token` is freed, zeroed (palloc zeroes the pages at
 /// free and again before any grant that finds them dirty, so a new object never reads an old one's bytes). A stale or
 /// repeated token is `BadHandle` and changes nothing.
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 pub fn serve_free(token: u32) {
     if crate::psram::free_shm(lichen_kcore::palloc::Handle(token)).is_err() {
         // not a live SHM block of that generation: counted, never a free
@@ -367,5 +373,5 @@ pub fn serve_free(token: u32) {
 }
 
 /// Free notices core 0 refused (`BadHandle`): a repeat, a stale token or a wrong block. Zero in a correct run.
-#[cfg(feature = "esp32p4")]
+#[cfg(shm_palloc)]
 static BAD_FREES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

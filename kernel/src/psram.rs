@@ -232,7 +232,7 @@ pub fn free_kernel(h: Handle) -> Result<bool, Error> {
     with(|a| a.free_kernel(h, &mut CachedZero))
 }
 /// Give an SHM object's block back (#792): `Palloc::free_shm` (a live SHM kernel block of this generation, else `BadHandle`).
-#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+#[cfg_attr(not(shm_palloc), allow(dead_code))]
 pub fn free_shm(h: Handle) -> Result<bool, Error> {
     with(|a| a.free_shm(h, &mut CachedZero))
 }

@@ -2,6 +2,17 @@ fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let plat = if std::env::var("CARGO_FEATURE_ESP32P4").is_ok() { "esp32p4" } else { "qemu-virt" };
     println!("cargo:rustc-link-arg=-T{dir}/link-{plat}.ld");
+    // #792: SHM objects are palloc blocks asked of core 0 on the P4. The health-bench and gfx-bench images (test apps
+    // without the check harness) sit at the loaded-image window's edge and run no SHM caller, so they carry none of it.
+    println!("cargo:rustc-check-cfg=cfg(shm_palloc)");
+    let (p4, test_apps, check) = (
+        std::env::var("CARGO_FEATURE_ESP32P4").is_ok(),
+        std::env::var("CARGO_FEATURE_TEST_APPS").is_ok(),
+        std::env::var("CARGO_FEATURE_CHECK").is_ok(),
+    );
+    if p4 && (!test_apps || check) {
+        println!("cargo:rustc-cfg=shm_palloc");
+    }
     println!("cargo:rerun-if-changed=link-{plat}.ld");
     // The P4 link script keeps the L2MEM app slots (the U data page) for the check images only (#662b): prod's apps
     // run in PSRAM, so without `check` the slots stay empty and free.

@@ -104,7 +104,7 @@ pub fn request(l: &mut Link, m: Msg) {
         return crate::ipc::serve::request(l, m);
     }
     // #792: an SHM object's block is palloc's, core 0's
-    #[cfg(feature = "esp32p4")]
+    #[cfg(shm_palloc)]
     if m.op == OP_SYS && m.a[1] as usize == sys::SHM_CREATE {
         return crate::shm::serve_create(l, m);
     }

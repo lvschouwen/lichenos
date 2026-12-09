@@ -96,6 +96,7 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
 /// SHM_CREATE of process `cur` on core 1 (#792): the block of `size` bytes (the rounded, NAPOT size) is core 0's palloc to
 /// give. `Some(gave_up)`: it left (the caller blocks; `gave_up` false when the answer came in the trap already, check
 /// builds); None: the queue to core 0 is full, nothing was sent.
+#[cfg(shm_palloc)]
 pub fn shm_create(k: &mut Kernel, cur: usize, size: u32) -> Option<bool> {
     let seq = k.calls.begin(cur)?;
     let m = Msg { op: OP_SYS, seq, a: [cur as u32, sys::SHM_CREATE as u32, size, 0, 0, 0] };
@@ -116,6 +117,7 @@ pub fn shm_create(k: &mut Kernel, cur: usize, size: u32) -> Option<bool> {
 
 /// Hand an SHM block back to core 0 (OP_IPCN kind 6, the palloc token): true when it is queued, false when the queue has
 /// no room above the notice reserve (the caller asks again later). Core 1's trap path.
+#[cfg(shm_palloc)]
 pub fn shm_free(token: u32) -> bool {
     // SAFETY: core 1's trap path; the borrow ends with this statement.
     let c = unsafe { smp::c1() };
@@ -197,6 +199,7 @@ pub fn drain(k: &mut Kernel) {
             continue;
         }
         // an SHM_CREATE answer (#792): the block (or the error) finishes the create, for a live creator or an ended one
+        #[cfg(shm_palloc)]
         if k.objects.shm.creating(i).is_some() {
             // matched by process and sequence: a live creator's call, or an ended creator's lent slot; any other reply
             // is stale (counted) and finishes nothing
