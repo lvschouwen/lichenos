@@ -17,7 +17,7 @@ as '--- got <line>' lines and '--- reply <word> ok|err|no_reply'; the run ends
 (exit 0) after the last reply.
 
 c6 words (#732, the #720 C6 dev commands of kernel-c6-dev: 'c6 status', 'c6 info', 'c6 write c6img', 'c6 sdio'): a
-reply is any of the records C6_END (c6status c6info c6read c6write c6fail c6sdio, each 'tag key=value ...'), then
+reply is any of the records C6_END (c6status c6info c6read c6write c6fail c6sdio c6rom c6reset, each 'tag key=value ...'), then
 'ok', or 'err reason=...' (also after a record: c6fail, c6sdio); c6prog, c6retry and c6log lines are progress, never
 part of the reply. A c6 word is written exactly once (a resent 'c6 write c6img' would write the C6 twice) and waits
 for its own deadline (c6_wait: a write's from the bundle's bytes at the ROM's slowest rate, every try; while the
@@ -114,7 +114,7 @@ LINE_REPLY = {"c6link", "svckill"}
 LINE_ERR = re.compile(r" err[ =]")
 
 # The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.
-C6_END = {"c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio"}
+C6_END = {"c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio", "c6rom", "c6reset"}
 C6_PROGRESS = {"c6prog", "c6retry", "c6log"}
 # 'c6 write c6img' at its slowest (the same sum as lichen-bench's remote::c6_write_secs; a test pins both): every one
 # of WRITE_TRIES tries writes the whole c6img partition at the ROM's 115200 (1 KB FLASH_DATA blocks, about 1100 bytes

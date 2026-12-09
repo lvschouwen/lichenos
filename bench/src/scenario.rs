@@ -100,13 +100,13 @@ fn nums(t: &[&str], min: usize, max: usize, max_len: usize) -> bool {
 }
 
 /// The words a scenario may send: the same exact allowlist the agents' guard applies to quoted `--send` values
-/// (`c6link <verb> <numbers>`, `svckill <n>`, `c6 status|info`, `c6 log <1..120>`), plus the read-only console words.
+/// (`c6link <verb> <numbers>`, `svckill <n>`, `c6 status|info|rom|reset`, `c6 log <1..120>`), plus the read-only console words.
 /// A scenario file is therefore never a way past the guard: `c6 write c6img`, `c6 sdio`, `run` and `kill` stay out.
 pub fn send_allowed(w: &str) -> bool {
     let t: Vec<&str> = w.split(' ').collect();
     match t.as_slice() {
         ["ver" | "boot" | "up" | "clk" | "mem" | "ps" | "ipc" | "faults" | "wdt"] => true,
-        ["c6", "status" | "info"] => true,
+        ["c6", "status" | "info" | "rom" | "reset"] => true,
         ["c6", "log", n] => num(n, 3) && n.parse::<u32>().is_ok_and(|v| (1..=120).contains(&v)) && !n.starts_with('0'),
         ["svckill", n] => num(n, 5),
         ["c6link", "start" | "reset" | "status"] | ["c6link", "bl", "get"] => true,
@@ -300,6 +300,8 @@ mod tests {
             "c6link bl set 50 0",
             "svckill 3",
             "c6 status",
+            "c6 rom",
+            "c6 reset",
             "c6 log 120",
             "mem",
             "boot",
@@ -316,6 +318,9 @@ mod tests {
             "c6link bl set 50",
             "c6 write c6img",
             "c6 sdio",
+            "c6 rom now",
+            "c6 reset 1",
+            "c6  rom",
             "c6 log 0",
             "c6 log 121",
             "run home",
