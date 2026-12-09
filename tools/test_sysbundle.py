@@ -114,15 +114,31 @@ class Tables(unittest.TestCase):
         d = spec_dir([("a", elf(0, core=True), dict(window="app"))])  # a service in the app window
         with self.assertRaises(sb.PackError):
             sb.load_images(d / "spec.json", d)
-        for p in range(sb.CORE_PLACES):
-            d = spec_dir([("a", elf(p, core=True), dict(role="coreapp", restart="never", window="app", place=p))])
-            d_spec = json.loads((d / "spec.json").read_text())
-            d_spec["images"][0].pop("service")
-            (d / "spec.json").write_text(json.dumps(d_spec))
-            sb.load_images(d / "spec.json", d)
         d = spec_dir([("a", elf(0, core=True), dict(role="coreapp", restart="never", window="app", place=sb.CORE_PLACES))])
         with self.assertRaises(sb.PackError):
             sb.load_images(d / "spec.json", d)
+
+    def test_core_apps_take_their_ordinal_place_and_no_more_than_four(self):
+        # kcore SysTable::parse (#814): the n-th core app is linked for app place n
+        def core(place):
+            return ("c%d" % place, elf(place, core=True), dict(role="coreapp", restart="never", window="app", place=place))
+
+        def load(images):
+            d = spec_dir(images)
+            s = json.loads((d / "spec.json").read_text())
+            for e in s["images"]:
+                e.pop("service", None)
+            (d / "spec.json").write_text(json.dumps(s))
+            return sb.load_images(d / "spec.json", d)
+
+        load([core(0), core(1)])
+        with self.assertRaises(sb.PackError):
+            load([core(1)])  # the first core app is not at place 1
+        with self.assertRaises(sb.PackError):
+            load([core(1), core(0)])  # table order is the ordinal
+        spec = [core(p) for p in range(sb.CORE_PLACES)] + [core(0)]
+        with self.assertRaises(sb.PackError):
+            load(spec)
 
     def test_it_is_deterministic(self):
         d = self.two()

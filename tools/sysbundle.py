@@ -174,6 +174,13 @@ def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
             raise PackError(f"{e['elf']}: truncated or malformed ELF ({err})")
     if len(out) > MAX_ENTRIES:
         raise PackError(f"{len(out)} images, at most {MAX_ENTRIES}")
+    # kcore SysTable::parse: the n-th core app runs as process n, linked for app place n (at most CORE_PLACES of them)
+    cores = [im for im in out if im["role"] == 0]
+    if len(cores) > CORE_PLACES:
+        raise PackError(f"{len(cores)} core apps, at most {CORE_PLACES}")
+    for n, im in enumerate(cores):
+        if im["place"] != n:
+            raise PackError(f"{im['m']['name']}: core app {n} must be linked for app place {n}, not {im['place']}")
     return out
 
 
@@ -299,6 +306,9 @@ def main(argv: list) -> int:
         if argv[1:2] == ["place"] and len(argv) == 3:
             t_off, t_len, d_off, d_len = SYS_TABLE[int(argv[2])]
             print(f"{CACHED_BASE + t_off:#x} {CACHED_BASE + d_off:#x} {t_len:#x} {d_len:#x}")
+            return 0
+        if argv[1:2] == ["coreplaces"] and len(argv) == 2:
+            print(CORE_PLACES)
             return 0
         if argv[1:2] == ["coreplace"] and len(argv) == 3:
             if not 0 <= int(argv[2]) < CORE_PLACES:

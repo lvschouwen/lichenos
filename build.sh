@@ -150,9 +150,11 @@ papp_overlay() { # name place k output: a check-row image over places only test 
 STACK=$(sed -n 's/^pub const STACK_RESERVE: usize = \([0-9][0-9]*\);$/\1/p' kcore/src/image.rs)
 [ -n "$STACK" ] || { echo "STACK_RESERVE not found in kcore/src/image.rs" >&2; exit 2; }
 SIMAGES=$(python3 -I tools/sysbundle.py places)
+CORE_PLACES=$(python3 -I tools/sysbundle.py coreplaces)
 slink() { # crate index [bin]: the system image of crate at system place index, output sys-<crate>.elf (bin: a coreapps crate)
   # PLACECMD=coreplace links for the app window's core app place index instead (#814: core apps there, services in the system window)
-  [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
+  local bound=$SIMAGES; [ "${PLACECMD:-place}" = coreplace ] && bound=$CORE_PLACES
+  [ "$2" -lt $bound ] || { echo "system image $1: no ${PLACECMD:-place} $2 (there are $bound)" >&2; exit 1; }
   local ld=$PWD/$OUT/sys-$1.ld text data tlen dlen
   read -r text data tlen dlen < <(python3 -I tools/sysbundle.py "${PLACECMD:-place}" "$2")
   sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
