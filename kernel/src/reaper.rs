@@ -128,7 +128,8 @@ pub fn prepare_system(
         // a core app is linked for its app-window place 0-3 (#814: the system window is services only): the app path, at
         // system origin under its table grant
         let slot = lichen_kcore::life::link_slot(place).ok_or(StartError::Place(PlaceError::Window))?;
-        return prepare_with(i, slot, name, img, grant);
+        let blocks = lichen_kcore::life::link_blocks(place).ok_or(StartError::Place(PlaceError::Window))?;
+        return prepare_placed(i, slot, name, img, grant, blocks, false);
     }
     let slot = lichen_kcore::elf::system_slot(place).ok_or(StartError::Place(PlaceError::Window))?;
     let blocks = lichen_kcore::elf::system_blocks(place).ok_or(StartError::Place(PlaceError::Window))?;

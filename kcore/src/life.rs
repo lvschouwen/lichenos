@@ -15,7 +15,7 @@
 //! - **Accounting:** what ended how, what was reaped, how often a reap had to wait for core 1's acknowledgement, and
 //!   the memory counters (`Mem`) a run/kill loop must leave unchanged.
 use crate::image::{header_place_len, LoadError, Slot};
-use crate::palloc::{CACHED_BASE, DATA_LINK, EXEC_LINK, LINK_PLACES, LINK_REGION, LINK_STRIDE};
+use crate::palloc::{Kind, CACHED_BASE, DATA_LINK, EXEC_LINK, LINK_PLACES, LINK_REGION, LINK_STRIDE};
 use crate::sched::End;
 
 /// Link places in each window.
@@ -97,6 +97,17 @@ pub fn link_group(i: usize, k: u32) -> Result<Slot, LifeError> {
         CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE,
         LINK_REGION << k,
     ))
+}
+
+/// The `alloc_at` requests of single link place `i` (text, then data; what `image::psram_place` gives for `link_slot(i)`,
+/// without its checks): the core apps' places (#814), fixed by the validated image table. None past `PLACES`.
+pub fn link_blocks(i: usize) -> Option<[(Kind, usize, usize); 2]> {
+    (i < PLACES).then(|| {
+        [
+            (Kind::Exec, EXEC_LINK.0 + i * LINK_STRIDE, LINK_REGION),
+            (Kind::Data, DATA_LINK.0 + i * LINK_STRIDE, LINK_REGION),
+        ]
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -469,6 +480,17 @@ mod tests {
         assert_eq!(link_slot(0), Some(Slot::new(0x4830_0000, 0x4860_0000, 0x1_0000)));
         assert_eq!(link_slot(15), Some(Slot::new(0x484E_0000, 0x487E_0000, 0x1_0000)));
         assert_eq!(link_slot(16), None);
+    }
+
+    #[test]
+    fn link_blocks_are_what_psram_place_gives_for_the_link_slot() {
+        use crate::image::psram_place;
+        use crate::palloc::{DATA_ARENA, EXEC_ARENA};
+        for i in 0..PLACES {
+            let p = psram_place(&link_slot(i).unwrap(), EXEC_ARENA, DATA_ARENA, &[]).unwrap();
+            assert_eq!(link_blocks(i), Some(p.blocks()), "place {i}");
+        }
+        assert_eq!(link_blocks(PLACES), None);
     }
 
     #[test]
