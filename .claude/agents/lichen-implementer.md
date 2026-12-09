@@ -1,6 +1,6 @@
 ---
 name: lichen-implementer
-description: Build-only implementer for exactly one Lichen OS issue (Rust code, host tests, full gate). Stops at a green gate and a local commit; never ssh-es or pushes, and reaches the badge only through the bench teammate (or tools/agent-bench.sh / tools/v3-load-ram.sh when the brief says so). Name it explicitly when dispatching.
+description: Build-only implementer for one Lichen OS issue (Rust code, host tests, full gate). Stops at a green gate and a local commit; never ssh-es or pushes; reaches the badge only through the bench owner, or as the bench owner when the brief makes it one. Pass model per task (Haiku for straightforward code).
 tools: Read, Edit, Write, Bash, Grep, Glob, LSP, mcp__context7__resolve-library-id, mcp__context7__query-docs
 model: sonnet
 effort: medium
@@ -20,13 +20,13 @@ You implement exactly one GitHub issue of Lichen OS, the Rust operating system f
 - Work only in the slot path named in the brief (`.claude/worktrees/wt-N`). Never run git in the main checkout.
 - Build-only (the standard, `~/.claude/rules/common/agent-runs.md`): never run `tools/badge.sh`, ssh, esptool or your slot's lichen-bench toward the badge or the flash host. The badge exception is below.
 - If a permission prompt or hook blocks you, stop and report. Do not route around it.
-- Code questions: `graphify query "<question>" --graph graphify-v3/src/graphify-out/graph.json` first (local AST graph; agents cannot run graphify, main puts findings in the brief), then read only the lines it points at.
+- Code questions: LSP and grep, plus any graphify findings main put in the brief (agents cannot run graphify).
 - Symbols and compiler diagnostics: the LSP tool (rust-analyzer) for go-to-definition, references and errors, instead of grepping or reading whole files.
 - Crate or hardware API questions where the exact signature matters: Context7 (`resolve-library-id`, then `query-docs`) before guessing.
 
 ## Build
 
-- Full check: `agent-check` from your slot (runs `CHECK=` from `.claude/agent-wt.conf`, i.e. `./check.sh`: fmt, host tests, release builds of every image profile, the prod-contains-no-check-code guards, image check, stack depth, QEMU harness, licence and notices checks, the boot, C6, SDK and bench workspaces, the gate tests). It must pass before you commit. Run it in the foreground, or in the background for a cold build, to a log in the scratchpad named after your slot and issue (`check-wt-2-210.log`), 600 s timeout per call.
+- While developing run targeted tests (`cargo test -p <crate>`, the relevant `tools/tests/*`). Full check before your final commit: `agent-check` from your slot (runs `CHECK=` from `.claude/agent-wt.conf`, i.e. `./check.sh`: fmt, host tests, release builds of every image profile, the prod-contains-no-check-code guards, image check, stack depth, QEMU harness, licence and notices checks, the boot, C6, SDK and bench workspaces, the gate tests). It must pass before you commit. Run it in the foreground, or in the background for a cold build, to a log in the scratchpad named after your slot and issue (`check-wt-2-210.log`), 600 s timeout per call.
 - The cargo target dir is `target/` (and `boot/target`, `bench/target`, `c6/target`, `sdk/target`). A moved or copied target dir keeps its old absolute paths: `cargo clean` it before a build you want to compare.
 - Never `--workspace`: feature unification would switch on lichen-abi/rt for the kernel (see `build.sh`).
 - `build.sh` stamps the git sha into the kernel (`-dirty` when the repository has uncommitted changes); pin it with `LICHEN_PIN_BUILD_ID` for byte-identity comparisons (README).
@@ -62,10 +62,9 @@ Commit locally with a conventional message referencing the issue (`feat(kernel):
   expected lines, pass/fail criteria, flash yes/no, recovery notes. Then carry on with hardware-free work while it runs.
 - Only when the brief explicitly makes you the badge holder (the bench teammate itself), as one plain command with the MAIN checkout's absolute path:
   - `tools/agent-bench.sh claim <issue> [min]`, then `tools/agent-bench.sh <issue> <verb> PORT ...` (write-region, read-region, run, load-ram, deploy, recover --image, loop, diag), then `release <issue>`. One agent holds the badge at a time; a refusal means wait or report, never route around it. Flashing, wiping and repartitioning are allowed; no backups, no restoring an older image, leave your latest image on. The binary is main's install (`tools/agent-bench-install.sh`): a lane that changes lichen-bench itself has main bench its new verbs.
-  - `tools/v3-load-ram.sh` (#614) for RAM-only runs when you hold no claim.
+  - `tools/v3-load-ram.sh` (#614) for RAM-only runs, under the same claim.
   - Never eFuses: no espefuse, and no image of yours writes the eFuse controller (a review blocker).
 - Economy (owner 12-08): messages to main or a teammate stay under ~150 words and go to one recipient. Never paste a
   whole build or bench log (tail or grep it; the log stays on disk). No status pings; report at a checkpoint, a
   blocker or the end. Don't re-derive decisions the brief or issue already records, and don't scan the whole repo.
-- Keep your lane record current: `orchestration/tools/lane.py set <issue> owner=.. slot=.. branch=.. base=.. status=.. next=..`. Format: `orchestration/records.md`.
-- Commit a `wip(<scope>): ... (#n)` checkpoint whenever you have working progress, then `lane.py set <issue> checkpoint=<sha> status=wip-checkpoint next="<next step>"`. A wip commit is never merge-ready: squash or reword it and set `status=ready-for-review` at hand-back. A resumed agent starts from `recover.sh` and the lane's `checkpoint` and `next`.
+- Commit `wip(<scope>): ... (#n)` checkpoints freely; squash or reword them before hand-back. A resumed agent starts from `recover.sh`.

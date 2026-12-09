@@ -14,18 +14,18 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 ## Never
 - GPL or BadgeVMS code (Apache-2.0 root; new dependencies: `.claude/rules/licences.md`).
 - IPs, MACs, host names, SSIDs or tokens in code, commits or issues.
-- Console, OTA or on-air sends outside the main session (`lichen-bench` skill). Agents reach the badge only through the bench teammate, `tools/agent-bench.sh` under their own claim (#726, owner 12-07: no backups, no restore of an older image) or the #614 load-ram carve-out. Wait 75 s after a reboot.
+- Console, OTA or on-air sends outside the main session (`lichen-bench` skill). All physical badge access, RAM-only loads included, belongs to the single current bench owner: main, or the bench teammate holding the `tools/agent-bench.sh` claim (#726; no backups, no restore of an older image). Wait 75 s after a reboot.
 - Write or burn any eFuse (espefuse burn-*, Secure Boot or flash-encryption options, eFuse-controller writes) without Lucas's explicit permission for that write. Reading a summary is fine.
 
 ## Where to look
 - `docs/v3-engineering-policy.md` (priorities, build vs reuse, dependency checks, v2 lessons), `docs/v3-memory-map.md`, `docs/psram-architecture.md`, `docs/abi.md`, `docs/sdk.md`, `docs/ui-standard.md` (12 UI rules; cite numbers in reviews), `docs/bono-provenance.md`, `perf/targets.toml` (beat v2, measured).
-- Code questions: the graph first, `graphify query "<q>" --graph graphify-v3/src/graphify-out/graph.json` (also in agent briefs; agents cannot run graphify). Refresh it after every merge. Recipe: `.claude/docs/graphify.md`.
+- Code questions: LSP and grep first; for a genuinely complex cross-crate question, `graphify query "<q>"` on the local AST graph `graphify-out/` (main only; `graphify update .` after merges). Recipe: `.claude/docs/graphify.md`.
 - The issue is the spec: `gh issue view N --json body,comments --jq '.body, .comments[].body'`; the latest decision wins. Labels, scoring, bench checks: `.claude/docs/issues.md`.
 
 ## Agents (standard: `~/.claude/rules/common/agent-runs.md`)
 - Check `agent-check` (= `./check.sh`); warm pool `agent-wt`; guards `lichen-implementer.md`, `lichen-reviewer.md`, `.claude/hooks/guard-badge.sh` (fails closed without `tools/onair_guard.sh`).
-- Tiers (owner 12-08, this repo's list wins over agent-runs.md): Sonnet implementers, reviewers and bench holder; Haiku for mechanical work; Opus only as a short-lived plan or review for genuinely hard architecture, security or hardware questions. At most 6 agents active (aim for 4). Rules: ORCHESTRATION.md "Economy".
-- Risk areas (one independent reviewer pass, or keep the work in main): kernel traps, PMP and syscall checks, task and memory books, the P4 <-> C6 contract (#234), DMA and cache coherence, the pre-push gate and guards (a gate that fails open), anything that changes what the badge transmits.
+- Models: Sonnet by default for implementation, orchestration and the bench owner; Haiku for straightforward code and mechanical work; Opus or Fable only when complexity, a failed attempt or a concrete risk justifies it. At most 6 agents active.
+- Product invariants (hold on every task; an independent review only on a concrete risk to one): kernel traps, PMP and syscall checks, task and memory books, the P4 <-> C6 contract (#234), DMA and cache coherence, gates that must not fail open, anything that changes what the badge transmits, eFuses.
 - Pre-push gates are `docs` and `rust` (`tools/gate/check.sh <docs|rust>`; `v3` and `v2` are aliases of `rust` while old bases exist). Branch `main` is the Rust line; `v3` stays gated as a pointer until retired (#776).
-- Records (`orchestration/records.md`) live in `~/.local/state/lichen-orch`, written only through `orchestration/tools/` (`lane.py`, `review.py`). Agents commit `wip(<scope>):` checkpoints and update their lane record. After a /clear run `orchestration/tools/recover.sh` first, then the ORCHESTRATION.md recovery steps.
+- Records (`orchestration/records.md`) live in `~/.local/state/lichen-orch`, written through `orchestration/tools/` (`lane.py`, `review.py`). After a /clear run `orchestration/tools/recover.sh`.
 - Conflict files: `Cargo.toml` (members), `Cargo.lock`, `check.sh`, `THIRD_PARTY_NOTICES.txt`, `tools/gate/*`, `.claude/agent-wt.conf`.

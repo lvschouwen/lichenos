@@ -10,7 +10,7 @@ Subagents never run any of this; their badge route is the bench teammate (`orche
 ## Tools
 
 - `lichen-bench` (the `bench/` workspace, main's installed binary `~/.local/state/lichen-orch/bin/lichen-bench`, installed by `tools/agent-bench-install.sh`): `load-ram`, `run`, `deploy`, `recover`, `write-region`, `read-region`, `loop`, `diag`, and the host-only `report`, `perf`, `check-image`, `c6img`. Every badge verb holds `~/badge-logs/bench.lock`.
-- `tools/v3-load-ram.sh <image.elf|image.bin> [--timeout N] [--follow]` (#614): RAM-only run through the ROM download mode, nothing written to flash, ends in a hard reset back to the flash image. The one badge command an agent may run without a claim.
+- `tools/v3-load-ram.sh <image.elf|image.bin> [--timeout N] [--follow]` (#614): RAM-only run through the ROM download mode, nothing written to flash, ends in a hard reset back to the flash image. Bench owner only, like every badge command.
 - `tools/badge.sh` is the flash-host helper (serial port, serial logger socket, the legacy v2 OTA verbs). Its flash and OTA verbs belong to the legacy v2 firmware (`legacy/v2`); only the console, `load-ram` and log verbs matter for the Rust line.
 - The serial logger keeps the USB port: `~/badge-logs/badge-serial.log` has each session between `--- v3 <mode>` markers. Wait at least 75 s after any reboot before sending console commands.
 - Host name and port come from `~/.config/why2025-badge/host` and `.../port`; never put them in issues or commits.
@@ -33,7 +33,3 @@ Subagents never run any of this; their badge route is the bench teammate (`orche
 - Touch other serial adapters or the docker services on the flash host.
 - Put IPs, host names, SSIDs or tokens in issues or commits.
 - Route around a hook or permission block: stop and ask.
-
-## Legacy two-chip gate
-
-The v2 two-chip gate (#234: esp_hosted, `fw` console, Wi-Fi OTA) is retired with the C firmware; its text lives on the `legacy/v2` tag.

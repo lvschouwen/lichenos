@@ -101,4 +101,4 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
   --range`, `resolve <issue> L1 verified <sha>`, `verdict`); a finding of an older record can't be resolved with a post-rebase
   SHA, note it in the trunk record. The docs gate needs a base: `tools/gate/check.sh docs origin/main`.
 - #648 experiment parked on origin/exp/648-prefetch, not for merge. Reproducible-build gaps: #780 (deferred).
-- Graph: `--graph graphify-v3/src/graphify-out/graph.json`; refresh after each merge to main. A long gate or push drops SSH: verify the origin ref and retry.
+- Graph (optional): root `graphify-out/`, `graphify update .` after merges. A long gate or push drops SSH: verify the origin ref and retry.
