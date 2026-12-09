@@ -28,6 +28,10 @@ pub const HELLO_MS: u32 = 1000;
 pub const STUCK_MS: u32 = 2000;
 /// After a bus error: this long before step 1 again.
 pub const ERR_BACKOFF_MS: u32 = 10;
+/// A burst is at most this many frames, and at most this many are written in one `poll` (the serve loop serves every
+/// syscall: one pass of bus writes is bounded).
+pub const BURST_MAX: u16 = 1000;
+pub const BURST_PER_POLL: usize = 12;
 /// The longest diag body a request carries (the kind byte included).
 pub const DIAG_MAX: usize = 256;
 /// What the session keeps of the device's diag line.
@@ -262,7 +266,7 @@ pub struct Session {
     tx: [u8; MAX_FRAME],
     out_len: usize,
     out_since: u32,
-    /// Length of the last frame written, for the burst.
+    /// Length of the last SESSION frame written (never HELLO), for the burst; 0 until one was sent in this session.
     last_len: usize,
     rx: [u8; MAX_FRAME],
     diag: [u8; DIAG_MAX],
@@ -363,7 +367,7 @@ impl Session {
     /// refuses and counts, each costing a receive buffer, to drain the ring (#736 rev-M2 row). Only while up.
     pub fn request_burst(&mut self, n: u16) {
         if self.is_up() && self.last_len != 0 {
-            self.burst = n;
+            self.burst = n.min(BURST_MAX);
         }
     }
 
@@ -399,6 +403,7 @@ impl Session {
         self.link.link_lost();
         self.out_len = 0;
         self.burst = 0;
+        self.last_len = 0;
         self.phase = match backoff {
             Some(ms) => Phase::Backoff { until: now.wrapping_add(ms) },
             None => Phase::WaitReady,
@@ -498,6 +503,8 @@ impl Session {
         match self.link.start(self.nonce, &mut self.tx) {
             Ok(n) => {
                 self.write_out(w, n)?;
+                // HELLO is a handshake frame, never replayed by a burst
+                self.last_len = 0;
                 self.stats.hello_sent = self.stats.hello_sent.saturating_add(1);
                 self.phase = Phase::Hello { since: now };
             }
@@ -687,7 +694,12 @@ impl Session {
 
     /// Replay the last frame while slave buffers last; the rest of the burst waits for the ring to recover.
     fn burst_one<W: Wire>(&mut self, w: &mut W) -> Result<(), W::Err> {
-        while self.burst != 0 {
+        // At most BURST_PER_POLL writes a pass: a C6 that re-arms inline would otherwise keep core 0 here for seconds
+        // (past the health monitor's hang limit and the device's host-loss time).
+        for _ in 0..BURST_PER_POLL {
+            if self.burst == 0 {
+                break;
+            }
             if !self.buffer_free(w)? {
                 return Ok(());
             }
