@@ -46,6 +46,7 @@ pub mod ring;
 pub mod sched;
 pub mod setcmd;
 pub mod settings;
+pub mod sha;
 pub mod shm;
 pub mod slots;
 pub mod svckill;

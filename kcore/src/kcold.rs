@@ -14,7 +14,6 @@
 //!   `fail_closed`. The kernel's trampoline turns None into an error (ENOTREADY), never into a jump to address 0, so a
 //!   call before install fails safely. Nothing else holds a KCOLD address (`check_image` refuses a direct call from
 //!   resident code).
-use sha2::{Digest, Sha256};
 
 /// `LKCD` as a little-endian word.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"LKCD");
@@ -73,13 +72,13 @@ impl Blob<'_> {
     }
 }
 
-/// Parse and verify `bytes` (header + body).
-pub fn parse(bytes: &[u8]) -> Result<Blob<'_>, Error> {
-    if bytes.len() < HEADER_LEN {
+/// The header's own checks (shape, counts, offsets against the body length it names); the hash is checked with the body.
+fn parse_header(head: &[u8]) -> Result<([u32; MAX_ENTRIES], usize, usize), Error> {
+    if head.len() < HEADER_LEN {
         return Err(Error::Header);
     }
-    let w = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-    let h = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+    let w = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
+    let h = |o: usize| u16::from_le_bytes([head[o], head[o + 1]]);
     if w(0) != MAGIC || h(OFF_VERSION) != VERSION {
         return Err(Error::Header);
     }
@@ -89,13 +88,12 @@ pub fn parse(bytes: &[u8]) -> Result<Blob<'_>, Error> {
     }
     let len = w(OFF_BODY_LEN) as usize;
     // bytes past the table are reserved zeros: a header is exactly what it says
-    if bytes[OFF_TABLE + 4 * n..HEADER_LEN].iter().any(|&b| b != 0) || bytes[12..OFF_SHA].iter().any(|&b| b != 0) {
+    if head[OFF_TABLE + 4 * n..HEADER_LEN].iter().any(|&b| b != 0) || head[12..OFF_SHA].iter().any(|&b| b != 0) {
         return Err(Error::Header);
     }
-    if len == 0 || len > BODY_MAX || bytes.len() != HEADER_LEN + len {
+    if len == 0 || len > BODY_MAX {
         return Err(Error::Length);
     }
-    let body = &bytes[HEADER_LEN..];
     let mut entries = [0u32; MAX_ENTRIES];
     for (i, e) in entries[..n].iter_mut().enumerate() {
         *e = w(OFF_TABLE + 4 * i);
@@ -103,20 +101,69 @@ pub fn parse(bytes: &[u8]) -> Result<Blob<'_>, Error> {
             return Err(Error::Offset);
         }
     }
+    Ok((entries, n, len))
+}
+
+/// Parse and verify `bytes` (header + body).
+pub fn parse(bytes: &[u8]) -> Result<Blob<'_>, Error> {
+    let (entries, n, len) = parse_header(bytes)?;
+    if bytes.len() != HEADER_LEN + len {
+        return Err(Error::Length);
+    }
+    let body = &bytes[HEADER_LEN..];
     if digest(&bytes[..HEADER_LEN], body).as_slice() != &bytes[OFF_SHA..OFF_SHA + 32] {
         return Err(Error::Hash);
     }
     Ok(Blob { body, entries, n })
 }
 
+/// A header the image's descriptor vouches for, before its body is read: how the kernel installs without a staging
+/// copy. The header is read from the slot (256 bytes), `plan` checks it against the descriptor, the body is read straight
+/// into the writable region, and `verify_placed` hashes the bytes where they now sit (through the uncached alias, so a PSRAM
+/// write that did not stick is caught) before the region is locked.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    entries: [u32; MAX_ENTRIES],
+    n: usize,
+    body_len: usize,
+}
+
+impl Plan {
+    pub fn body_len(&self) -> usize {
+        self.body_len
+    }
+}
+
+/// Check `head` (the first `HEADER_LEN` bytes of the slot blob) against the descriptor: the blob length the image names must
+/// be exactly this header plus the body length the header names.
+pub fn plan(desc: &Desc, head: &[u8]) -> Result<Plan, Error> {
+    let Desc::Blob { len, .. } = desc else { return Err(Error::Header) };
+    let (entries, n, body_len) = parse_header(head)?;
+    if HEADER_LEN + body_len != *len as usize {
+        return Err(Error::Length);
+    }
+    Ok(Plan { entries, n, body_len })
+}
+
+/// Both hashes over the header and the body in their final place: the image's SHA-256 of the whole blob, then the blob's
+/// own. Any difference is refused; nothing is believed before this passes.
+pub fn verify_placed(desc: &Desc, head: &[u8], plan: &Plan, body: &[u8]) -> Result<(), Error> {
+    let Desc::Blob { sha256, .. } = desc else { return Err(Error::Header) };
+    if head.len() != HEADER_LEN || body.len() != plan.body_len {
+        return Err(Error::Length);
+    }
+    if crate::sha::sha256_parts(&[head, body]) != *sha256 {
+        return Err(Error::Hash);
+    }
+    if digest(head, body).as_slice() != &head[OFF_SHA..OFF_SHA + 32] {
+        return Err(Error::Hash);
+    }
+    Ok(())
+}
+
 /// The hash covers the header (its hash field zeroed) and the body, so a changed entry count or table is caught too.
 fn digest(header: &[u8], body: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(&header[..OFF_SHA]);
-    h.update([0u8; 32]);
-    h.update(&header[OFF_SHA + 32..HEADER_LEN]);
-    h.update(body);
-    h.finalize().into()
+    crate::sha::sha256_parts(&[&header[..OFF_SHA], &[0u8; 32], &header[OFF_SHA + 32..HEADER_LEN], body])
 }
 
 /// Build a blob (the tooling's and the tests' side): `entries` are offsets into `body`.
@@ -187,7 +234,7 @@ pub fn check_against(desc: &Desc, bytes: &[u8]) -> Result<(), Error> {
     if bytes.len() != *len as usize {
         return Err(Error::Length);
     }
-    if Sha256::digest(bytes).as_slice() != sha256 {
+    if crate::sha::sha256_parts(&[bytes]) != *sha256 {
         return Err(Error::Hash);
     }
     Ok(())
@@ -225,6 +272,19 @@ impl Table {
         self.base = base;
         self.entries = blob.entries;
         self.n = blob.n;
+        self.installed = true;
+        Ok(())
+    }
+
+    /// The body is in the region, in its final place, and `verify_placed` passed: the entries become callable (once the
+    /// kernel has locked the region on both harts).
+    pub fn adopt(&mut self, plan: &Plan, base: usize) -> Result<(), Error> {
+        if self.installed {
+            return Err(Error::Installed);
+        }
+        self.base = base;
+        self.entries = plan.entries;
+        self.n = plan.n;
         self.installed = true;
         Ok(())
     }

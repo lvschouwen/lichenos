@@ -21,6 +21,9 @@ check = ["test-apps"]
 # The test apps (worker x8 and rogue in PSRAM places 0-8): the check, health-bench and gfx-bench images embed them,
 # prod does not (#711: the flash holds the OS and core apps only).
 test-apps = []
+# #793: cold kernel code in PSRAM (KCOLD), installed from the booted slot's blob. Slot-boot images only: the profile's link
+# section and the descriptor are patched by build.sh (tools/kcold_pack.py); without the feature, cold functions stay resident.
+kcold = ["esp32p4"]
 # The check image's halves (#659 phase 2; bringup::PLATFORM_ROWS, PROCESS_ROWS): every row no longer fits one load
 # window. check-a: the platform rows; check-b: the process stages and the isolation harness; both after the same
 # preamble. `check` alone compiles and runs both (clippy, the guards), but its image is not loaded.

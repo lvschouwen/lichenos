@@ -53,6 +53,8 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
     platform::flush();
     let mut l = start_core1();
+    #[cfg(feature = "kcold")]
+    crate::kcold::boot(&mut l);
     // #701 A: the PSRAM hammer on core 1 under scan-out, before any app is loaded.
     #[cfg(feature = "gfx-bench")]
     super::gfxhammer::run(&mut l);
