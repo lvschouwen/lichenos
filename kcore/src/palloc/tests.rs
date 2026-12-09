@@ -979,3 +979,70 @@ fn every_system_place_is_one_napot_entry_per_region() {
         assert_eq!(plan.used(), 2, "place {i}: text {tl:#x}, data {dl:#x}");
     }
 }
+
+// ---- #792: SHM object blocks are kernel blocks ----
+
+/// An SHM object's block: aligned to its own size, zeroed, charged to nobody's quota, outside the windows, and an
+/// owner's end never frees it under a recipient.
+#[test]
+fn shm_object_blocks_are_aligned_zeroed_kernel_blocks_that_an_owners_end_leaves_alone() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    a.set_quota(3, 1 << 20).unwrap();
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    // a 720 x 720 RGB565 surface rounds to 1 MiB, aligned to 1 MiB, in the data arena, clear of every fixed range
+    let (h, b) = a.alloc_kernel(Kind::Data, 1_036_800, Purpose::ShmObject, Life::Service, &mut mem).unwrap();
+    assert_eq!((b.len, b.req, b.owner, b.purpose), (1 << 20, 1_036_800, KERNEL, Purpose::ShmObject));
+    assert_eq!(b.off % (1 << 20), 0, "one NAPOT window");
+    assert!(b.off >= DATA_ARENA.0 && b.off + b.len <= DATA_ARENA.0 + DATA_ARENA.1);
+    for k in [KERNEL_PSRAM, DISPLAY_FB, DISPLAY_FB1, SYS_DATA, DATA_LINK] {
+        assert!(!overlaps(b.off, b.len, k.0, k.1), "{b:x?} on {k:x?}");
+    }
+    assert!(mem.all(&b, 0), "zeroed");
+    assert_eq!(a.usage(3), 0, "no process's quota is charged");
+    // a process ended: its blocks go, the SHM block stays and is still freeable exactly once by its handle
+    let (_, own) = a.alloc(3, Kind::Data, PAGE, &mut mem).unwrap();
+    assert_eq!(a.release_owner(3, &NONE, &mut mem), Ok(true));
+    assert_eq!(a.kernel_block(h), Some(b), "an owner's end leaves it");
+    assert!(a.blocks().all(|x| x.off != own.off));
+    assert_eq!(a.free_kernel(h, &mut mem), Ok(true));
+    assert_eq!(a.free_kernel(h, &mut mem), Err(Error::BadHandle), "a second free is refused");
+    assert_eq!(a.kernel_block(h), None);
+    // an app owner may not hold one
+    assert_eq!(a.alloc(3, Kind::Data, PAGE, &mut mem).map(|_| ()), Ok(()));
+    assert_eq!(
+        a.alloc_scrubbed(3, Kind::Data, PAGE, Purpose::ShmObject, Life::Process, (0, usize::MAX), &mut mem).map(|_| ()),
+        Err(Error::BadPurpose)
+    );
+}
+
+/// The kernel's slots bound the objects and exhaustion is an error, not a panic or a partial state; a freed block is
+/// zero for the next object.
+#[test]
+fn shm_object_blocks_run_out_cleanly_and_come_back_zero() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    let mut held = Vec::new();
+    loop {
+        match a.alloc_kernel(Kind::Data, 1 << 20, Purpose::ShmObject, Life::Service, &mut mem) {
+            Ok((h, b)) => {
+                mem.write(b.off, b.len, 0xA5);
+                held.push((h, b));
+            }
+            Err(e) => {
+                assert!(matches!(e, Error::NoSpace | Error::BlockLimit | Error::NoSlot), "{e:?}");
+                break;
+            }
+        }
+    }
+    assert!(!held.is_empty());
+    let before = a.stats();
+    assert!(a.alloc_kernel(Kind::Data, 1 << 20, Purpose::ShmObject, Life::Service, &mut mem).is_err());
+    assert_eq!(a.stats().kernel + a.stats().shm, before.kernel + before.shm, "a refusal changes nothing");
+    let (h0, b0) = held[0];
+    assert_eq!(a.free_kernel(h0, &mut mem), Ok(true));
+    let (_, b1) = a.alloc_kernel(Kind::Data, 1 << 20, Purpose::ShmObject, Life::Service, &mut mem).unwrap();
+    assert_eq!(b1.off, b0.off, "the freed place is the first fit again");
+    assert!(mem.all(&b1, 0), "zero before the next object sees it");
+}

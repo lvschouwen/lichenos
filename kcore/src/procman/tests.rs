@@ -1,4 +1,4 @@
-//! #634: the process manager's start, list and kill, on a book of the kernel's size (`MAX_PROCS` = 10).
+//! #634: the process manager's start, list and kill, on a book of the kernel's size (`MAX_PROCS` = 16).
 extern crate std;
 use super::*;
 use lichen_abi::manifest::{cap, Manifest};
@@ -7,10 +7,10 @@ use proptest::prelude::*;
 use std::string::String;
 use std::vec::Vec;
 
-const N: usize = 10;
+const N: usize = 16;
 const BUILTIN: &[&str] = &["home", "settings", "status", "updater"];
 
-/// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-9 (0-3 core apps, 4-7 services).
+/// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-15 (0-3 core apps, 4-7 services).
 #[test]
 fn may_install_keeps_sd_apps_off_system_places() {
     for i in 0..N + 2 {
@@ -128,7 +128,7 @@ fn sd_apps_may_fill_every_sd_place() {
     for &i in &sd_places {
         assert_eq!(p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN), Ok(()), "SD app at place {i}");
     }
-    assert_eq!(sd_places.len(), 2);
+    assert_eq!(sd_places.len(), 8);
     assert_eq!(p.free(), SERVICE_SLOTS, "only the services' indices are left");
 }
 

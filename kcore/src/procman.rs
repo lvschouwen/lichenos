@@ -22,7 +22,7 @@ use lichen_abi::manifest::Origin;
 use lichen_abi::svc::proc::NAME_MAX;
 
 /// The kernel's process slots (kernel `sched::MAX_PROCS`, asserted there): places past them never run.
-pub const PROC_SLOTS: usize = 10;
+pub const PROC_SLOTS: usize = 16;
 /// The places and process indices system images own, bit n = place n: #711's four core apps (home, settings, status,
 /// updater) at 0-3 and the services' indices (`SERVICE_BASE`). An SD app is never started there and never linked there
 /// (`elf::sd_place_of`; the SDK's default place is 8).

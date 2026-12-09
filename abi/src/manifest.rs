@@ -163,7 +163,7 @@ impl Limits {
 /// heap_max is the exception (#750, #741 O5): it is the default heap, the one an image without a manifest gets
 /// (`kcore::grant::Grant::builtin`) and that stays in place in its data place; a manifest may ask for more, up to
 /// `HEAP_GRANT_MAX` from either origin, and gets a heap block of its own (a grant shown at install like any other).
-pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20, shm_max: 256 << 10, handles: 16, cpu_permille: 500 };
+pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20, shm_max: 1 << 20, handles: 16, cpu_permille: 500 };
 
 /// The largest heap a manifest may ask for, from either origin (#750, O5's kernel cap; #755: 8 MiB, the largest block
 /// either half of the heap band can place). A manifest asking for more is refused (`WireError::TooLong`), never cut

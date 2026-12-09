@@ -12,7 +12,12 @@
 //!   the window at its next switch. Its handle then answers EREVOKED on SHM_MAP until closed.
 //! - **Memory** goes back only when the last handle is gone (`Dead`) and the backing says nothing can reach it
 //!   (`Backing::free`); until then the creator stays charged, and `reap` retries.
-//! - **Quota:** the bytes of the objects a process created (rounded up to the block), against `Limits::shm_max`.
+//! - **Quota:** the bytes of the objects a process created (rounded up to the block: the NAPOT size, not the length it
+//!   asked for, which is kept as `logical`), against `Limits::shm_max`, and the same bytes in a system-wide total against
+//!   `SYSTEM_MAX` (#792). Both are charged when the create begins and given back when the memory is.
+//! - **A create is two steps** (#792): palloc is core 0's, so the memory comes back later than the call. `create_begin`
+//!   checks, charges and reserves the object slot and the handle; `create_finish` takes the block or undoes it all. A
+//!   creator that ends in between leaves an `Orphan`: its block is handed back at once when it arrives.
 use crate::handles::{Handles, Obj};
 use crate::pmp::{Region, R, W, WINDOWS};
 use lichen_abi::calls::{prot, shm_map_needs};
@@ -21,6 +26,11 @@ use lichen_abi::rights::{self, Kind};
 
 /// Smallest block (the PMP granule at 128 B is finer; a page keeps the zeroing and the pool simple).
 pub const PAGE: u32 = 4096;
+/// The largest object: 16 MiB (a power of two the PMP takes as one NAPOT entry).
+pub const OBJECT_MAX: u32 = 1 << 24;
+/// All SHM bytes at once on one hart's objects (rounded sizes): room for a 1 MiB full-screen surface per graphical app
+/// and gfx's own (#792), well inside the data arena.
+pub const SYSTEM_MAX: u32 = 8 << 20;
 /// Objects per hart. A full table answers ENOSPC.
 pub const OBJECTS: usize = 8;
 /// Objects one process may create until palloc backs SHM (rev-626 M3): half the table, so one app cannot take the
@@ -33,14 +43,19 @@ const NO_OBJ: u8 = u8::MAX;
 pub trait Backing {
     /// A zeroed block of exactly `len` bytes (a power of two, at least `PAGE`), aligned to `len`: (token, address).
     fn alloc(&mut self, len: u32) -> Option<(u32, u32)>;
-    /// Give the block (as `alloc` returned it, `len` bytes) back, zeroed. False: something may still reach it; nothing was freed, `reap` asks again.
-    fn free(&mut self, token: u32, len: u32) -> bool;
+    /// Give the block (as `alloc` returned it: its token and U address, `len` bytes) back, zeroed. False: something may
+    /// still reach it (or the request cannot be queued now); nothing was freed, `reap` asks again.
+    fn free(&mut self, token: u32, base: u32, len: u32) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Free,
     Live,
+    /// A create is in flight (core 0 has the block's allocation): charged, with its handle, but no block yet.
+    Pending,
+    /// The creator ended while its create was in flight: the block, when it arrives, goes straight back.
+    Orphan,
     /// Revoked: no window, no new map; handles stay until closed.
     Revoked,
     /// No handle left; the block waits for `Backing::free`.
@@ -52,11 +67,16 @@ struct Object {
     state: State,
     refs: u16,
     creator: u8,
+    /// The NAPOT block size (what is charged) and the length the creator asked for.
     len: u32,
+    logical: u32,
     base: u32,
     token: u32,
+    /// While `Pending` or `Orphan`: the creator's handle value for this object.
+    handle: u32,
 }
-const FREE: Object = Object { state: State::Free, refs: 0, creator: NOBODY, len: 0, base: 0, token: 0 };
+const FREE: Object =
+    Object { state: State::Free, refs: 0, creator: NOBODY, len: 0, logical: 0, base: 0, token: 0, handle: 0 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Win {
@@ -78,12 +98,35 @@ pub struct Usage {
     pub mapped: u32,
 }
 
+/// A create that passed its checks (`Shm::create_begin`): the block size to get (a power of two, aligned to itself),
+/// and the creator's handle, which `create_finish` returns when the block arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Begun {
+    pub size: u32,
+    pub handle: isize,
+}
+
+/// What `Shm::create_finish` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// The object lives; the handle value to return to the creator.
+    Created(isize),
+    /// No block: the errno for the creator (handle and charge undone).
+    Failed(isize),
+    /// The creator ended first: its block, if one came, is a dead object now and the normal reap gives it back.
+    Gone,
+    /// An answer for a create nobody waits for (cannot happen): the block must go back at once.
+    Stray(u32),
+}
+
 /// One hart's shared-memory objects and the windows of its `P` processes.
 pub struct Shm<const P: usize> {
     obj: [Object; OBJECTS],
     win: [[Win; WINDOWS]; P],
     /// Bytes charged to each creator.
     charged: [u32; P],
+    /// Bytes charged to every object that still holds (or awaits) memory.
+    total: u32,
     /// Processes whose windows changed since `take_dirty` (bit p).
     dirty: u32,
 }
@@ -98,7 +141,7 @@ impl<const P: usize> Shm<P> {
     const _FITS: () = assert!(P <= 32 && P < NOBODY as usize, "the dirty mask is 32 bits, NOBODY is 255");
 
     pub const fn new() -> Self {
-        Self { obj: [FREE; OBJECTS], win: [[NO_WIN; WINDOWS]; P], charged: [0; P], dirty: 0 }
+        Self { obj: [FREE; OBJECTS], win: [[NO_WIN; WINDOWS]; P], charged: [0; P], total: 0, dirty: 0 }
     }
 
     /// `new()` written into `p` field by field (no table on a stack, as `Objects::init_at`).
@@ -115,37 +158,124 @@ impl<const P: usize> Shm<P> {
             (0..P).for_each(|i| w.add(i).write([NO_WIN; WINDOWS]));
             let c = at!((*p).charged).cast::<u32>();
             (0..P).for_each(|i| c.add(i).write(0));
+            at!((*p).total).write(0);
             at!((*p).dirty).write(0);
         }
     }
 
-    /// SHM_CREATE(len) for `owner`, whose quota is `max` bytes: a handle with every SHM right (REVOKE included).
-    /// EINVAL for an empty or absurd length, ENOMEM past the quota or when the backing is out of memory, ENOSPC when
-    /// the object table is full, EMFILE when the handle table is (nothing is left allocated then).
+    /// SHM_CREATE(len) for `owner`, whose quota is `max` bytes, in one step: `create_begin`, the backing's block,
+    /// `create_finish`. For a backing that answers at once (the host tests, qemu-virt's static pool).
     pub fn create(&mut self, owner: usize, len: u32, max: u32, b: &mut impl Backing, h: &mut Handles<P>) -> isize {
-        if owner >= P || len == 0 || len > 1 << 30 {
-            return err::EINVAL;
+        let begun = match self.create_begin(owner, len, max, SYSTEM_MAX, h) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+        let got = b.alloc(begun.size).ok_or(err::ENOMEM);
+        match self.create_finish(owner, got, h) {
+            Finish::Created(v) => v,
+            Finish::Failed(e) => e,
+            // the creator cannot end between two lines of one call
+            Finish::Gone | Finish::Stray(_) => err::EINVAL,
         }
-        let len = len.next_power_of_two().max(PAGE);
-        if self.charged[owner].saturating_add(len) > max {
-            return err::ENOMEM;
+    }
+
+    /// The first half of SHM_CREATE: EINVAL for an empty or absurd length (past `OBJECT_MAX`), ENOMEM past the creator's
+    /// quota `max` or the system total `sys_max` (both on the rounded block size), ENOSPC when the object table or
+    /// the creator's share of it is full, EMFILE when the handle table is. On success the object is `Pending`, charged,
+    /// with its handle (a call in flight returns it only at `create_finish`); on any error nothing is left.
+    pub fn create_begin(
+        &mut self,
+        owner: usize,
+        len: u32,
+        max: u32,
+        sys_max: u32,
+        h: &mut Handles<P>,
+    ) -> Result<Begun, isize> {
+        if owner >= P || len == 0 || len > OBJECT_MAX {
+            return Err(err::EINVAL);
+        }
+        if self.creating(owner).is_some() {
+            // one create in flight per process: its call blocks the caller, so this cannot happen
+            return Err(err::EBUSY);
+        }
+        let size = len.next_power_of_two().max(PAGE);
+        if self.charged[owner].saturating_add(size) > max || self.total.saturating_add(size) > sys_max {
+            return Err(err::ENOMEM);
         }
         if self.obj.iter().filter(|o| o.state != State::Free && o.creator as usize == owner).count() >= PER_PROC_OBJECTS
         {
-            return err::ENOSPC;
+            return Err(err::ENOSPC);
         }
-        let Some(i) = self.obj.iter().position(|o| o.state == State::Free) else { return err::ENOSPC };
+        let Some(i) = self.obj.iter().position(|o| o.state == State::Free) else { return Err(err::ENOSPC) };
         let v = h.create(owner, Kind::Shm, Kind::Shm.create(), i as u16);
         if v < 0 {
-            return v;
+            return Err(v);
         }
-        let Some((token, base)) = b.alloc(len) else {
-            h.remove(owner, v as usize);
-            return err::ENOMEM;
+        self.obj[i] = Object {
+            state: State::Pending,
+            refs: 1,
+            creator: owner as u8,
+            len: size,
+            logical: len,
+            base: 0,
+            token: 0,
+            handle: v as u32,
         };
-        self.obj[i] = Object { state: State::Live, refs: 1, creator: owner as u8, len, base, token };
-        self.charged[owner] += len;
-        v
+        self.charged[owner] += size;
+        self.total += size;
+        Ok(Begun { size, handle: v })
+    }
+
+    /// The object `owner` has a create in flight for (`Pending` or `Orphan`).
+    pub fn creating(&self, owner: usize) -> Option<usize> {
+        self.obj.iter().position(|o| matches!(o.state, State::Pending | State::Orphan) && o.creator as usize == owner)
+    }
+
+    /// The second half: the backing's answer for `owner`'s create. `Ok((token, base))` is the block (`size` bytes,
+    /// aligned to it, zeroed), an `Err` is why there is none. A live creator gets its handle (`Created`) or the error
+    /// with everything undone (`Failed`); an ended creator's block must be given back by the caller (`Orphaned`).
+    pub fn create_finish(&mut self, owner: usize, got: Result<(u32, u32), isize>, h: &mut Handles<P>) -> Finish {
+        let Some(i) = self.creating(owner) else {
+            // no create is waiting for this answer: a block, if any, goes back
+            return match got {
+                Ok((token, _)) => Finish::Stray(token),
+                Err(e) => Finish::Failed(e),
+            };
+        };
+        let o = self.obj[i];
+        let undo = |s: &mut Self| {
+            s.charged[owner] = s.charged[owner].saturating_sub(o.len);
+            s.total = s.total.saturating_sub(o.len);
+            s.obj[i] = FREE;
+        };
+        match (o.state, got) {
+            (State::Pending, Ok((token, base))) => {
+                self.obj[i].state = State::Live;
+                self.obj[i].token = token;
+                self.obj[i].base = base;
+                self.obj[i].handle = 0;
+                Finish::Created(o.handle as isize)
+            }
+            (State::Pending, Err(e)) => {
+                // the handle was made by `create_begin`: it goes (its reference with it)
+                h.remove(owner, o.handle as usize);
+                undo(self);
+                Finish::Failed(e)
+            }
+            (_, Ok((token, base))) => {
+                // the creator's handle went with its process: nobody holds the object, so it is dead at once and keeps
+                // its charge until the memory is back (`reap`), like any object whose last handle closed
+                self.obj[i].state = State::Dead;
+                self.obj[i].token = token;
+                self.obj[i].base = base;
+                self.obj[i].handle = 0;
+                Finish::Gone
+            }
+            (_, Err(_)) => {
+                undo(self);
+                Finish::Gone
+            }
+        }
     }
 
     /// One more handle names object `i` (a dup, or a transfer's new handle).
@@ -167,7 +297,10 @@ impl<const P: usize> Shm<P> {
         }
         let s = &mut self.obj[i];
         s.refs = s.refs.saturating_sub(1);
-        if s.refs == 0 && s.state != State::Free {
+        if s.refs == 0 && s.state == State::Pending {
+            // the creator's end closed the handle of a create still in flight
+            s.state = State::Orphan;
+        } else if s.refs == 0 && !matches!(s.state, State::Free | State::Orphan) {
             s.state = State::Dead;
         }
     }
@@ -213,9 +346,19 @@ impl<const P: usize> Shm<P> {
         self.obj.get(i as usize).map_or(0, |o| o.refs)
     }
 
-    /// The mapped length of the object `o` names (SHM_MAP's a1), 0 for a stale one.
+    /// The mapped length of the object `o` names (SHM_MAP's a1: the whole block, which the window covers), 0 for a stale one.
     pub fn len_of(&self, o: Obj) -> u32 {
         self.obj.get(o.object as usize).map_or(0, |s| s.len)
+    }
+
+    /// The length the creator asked for (at most `len_of`), 0 for a stale object.
+    pub fn logical_of(&self, o: Obj) -> u32 {
+        self.obj.get(o.object as usize).map_or(0, |s| s.logical)
+    }
+
+    /// Bytes charged to every object that holds or awaits memory (the system total).
+    pub const fn total(&self) -> u32 {
+        self.total
     }
 
     /// SHM_UNMAP: EINVAL when `owner` has no window on the object.
@@ -257,7 +400,9 @@ impl<const P: usize> Shm<P> {
             self.dirty |= 1 << p;
         }
         self.charged[p] = 0;
-        self.obj.iter_mut().filter(|o| o.creator as usize == p).for_each(|o| o.creator = NOBODY);
+        // (a create in flight keeps its creator: its answer is matched to it, and the place is lent until then)
+        let ended = |o: &&mut Object| o.creator as usize == p && !matches!(o.state, State::Pending | State::Orphan);
+        self.obj.iter_mut().filter(ended).for_each(|o| o.creator = NOBODY);
     }
 
     /// The processes whose windows changed since the last call (bit p): the kernel rebuilds their views.
@@ -291,10 +436,11 @@ impl<const P: usize> Shm<P> {
     pub fn reap(&mut self, b: &mut impl Backing) -> usize {
         let mut n = 0;
         for o in self.obj.iter_mut().filter(|o| o.state == State::Dead) {
-            if b.free(o.token, o.len) {
+            if b.free(o.token, o.base, o.len) {
                 if let Some(c) = self.charged.get_mut(o.creator as usize) {
                     *c = c.saturating_sub(o.len);
                 }
+                self.total = self.total.saturating_sub(o.len);
                 *o = FREE;
                 n += 1;
             }

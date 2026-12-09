@@ -61,8 +61,9 @@ impl View {
         ok.then_some(View { plan, gran, tag: Some(tag) })
     }
     /// Set the shared-memory windows (entries 4-7, #626) in place, so a PSRAM view stays the one live view of its owner
-    /// (no copy, same tag). Atomic: on an error the view is unchanged. A window never reaches PSRAM (only
-    /// `Palloc::view` hands PSRAM out) and the result must pass `view_ok` again.
+    /// (no copy, same tag). Atomic: on an error the view is unchanged. A window in PSRAM must be an SHM object's block
+    /// (#792: `palloc::u_region_ok`: the cached alias, outside kernel PSRAM, the hole and the uncached alias, never X;
+    /// the windows come from the kernel's object table, not from a process), and the result must pass `view_ok` again.
     pub fn set_windows(&mut self, windows: &[Option<Region>; WINDOWS]) -> Result<(), PlanError> {
         self.plan = self.with_windows(windows)?;
         Ok(())
@@ -81,7 +82,13 @@ impl View {
         self.with_windows(windows).is_ok()
     }
     fn with_windows(&self, windows: &[Option<Region>; WINDOWS]) -> Result<Plan, PlanError> {
-        if windows.iter().flatten().any(|w| PSRAM_WINDOWS.iter().any(|&(lo, hi)| (w.base as u64) < hi && lo < w.end)) {
+        let in_psram = |w: &&Region| PSRAM_WINDOWS.iter().any(|&(lo, hi)| (w.base as u64) < hi && lo < w.end);
+        if windows
+            .iter()
+            .flatten()
+            .filter(in_psram)
+            .any(|w| !crate::palloc::u_region_ok(w) || w.perm & crate::pmp::X != 0)
+        {
             return Err(PlanError::BadRange);
         }
         let mut p = self.plan;
