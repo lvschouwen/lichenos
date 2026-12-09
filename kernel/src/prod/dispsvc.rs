@@ -7,6 +7,7 @@
 //! view that `sync_view` just updated: gfx never runs with a window the service has closed (kcore::dispsvc, tests).
 //! Everything else is one-hart state: the flip and the landing detection are core 0's.
 use super::display;
+use crate::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use lichen_kcore::dispsvc::{Control, FlipError, Host, WindowCell};
 use lichen_kcore::view::View;
@@ -69,6 +70,9 @@ impl Host for Board {
     }
     fn show_diag(&mut self, buffer: usize) -> Result<(), FlipError> {
         display::show_diag(buffer)
+    }
+    fn sync_dead(&mut self) {
+        kprintln!("kernel: display sync dead, gfx released the screen to the kernel");
     }
 }
 

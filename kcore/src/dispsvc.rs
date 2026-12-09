@@ -46,6 +46,8 @@ pub trait Host {
     fn take_reclaim(&mut self) -> bool;
     /// Draw the diagnostics frame into `buffer` and flip to it (the same path as `flip`).
     fn show_diag(&mut self, buffer: usize) -> Result<(), FlipError>;
+    /// The display sync is dead for good (`RESTORE_GIVE_UP` write-backs in a row failed): called once, so the host logs it.
+    fn sync_dead(&mut self);
 }
 
 /// Why the host did not queue a flip.
@@ -63,6 +65,10 @@ pub enum FlipError {
 /// (at least 3, about 50 ms at 60 Hz, since the count never overshoots) leave a frame of margin for the poll, while a flip
 /// that never lands frees BACK within a tenth of a second instead of never (#795).
 pub const UNSURE_FRAMES: u32 = 3;
+
+/// Failed ring write-backs in a row after which the display sync counts as dead (#798, #799). Each is one serve round,
+/// so a transient failure has many rounds to clear, while a dead one is given up within a fraction of a second.
+pub const RESTORE_GIVE_UP: u32 = 64;
 
 /// Where an uncertain flip stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +208,8 @@ pub struct DispSvc<H: Host> {
     /// The pending flip is uncertain (`FlipError::Unsure`): the ring in PSRAM may hold a mix of old and new items, so the
     /// engine shows either buffer from frame to frame until the ring is made whole (#795, rev-790 L8).
     unsure: Option<Unsure>,
+    /// Failed restores in a row for the current uncertain flip.
+    restore_fails: u32,
     /// The buffer gfx's window is open onto.
     window: Option<usize>,
     owner: Owner,
@@ -218,6 +226,7 @@ impl<H: Host> DispSvc<H> {
             front: 0,
             pending: None,
             unsure: None,
+            restore_fails: 0,
             window: None,
             owner: Owner::Kernel,
             diag_due: false,
@@ -303,6 +312,28 @@ impl<H: Host> DispSvc<H> {
         }
     }
 
+    /// One write-back attempt. After `RESTORE_GIVE_UP` failures in a row the sync is dead: the flip is dropped and the
+    /// screen goes back to the kernel's status screen in `front` (#798, #799), with one log line from the host.
+    fn restore(&mut self, target: usize) -> bool {
+        if self.host.restore(target) {
+            self.restore_fails = 0;
+            return true;
+        }
+        self.restore_fails += 1;
+        if self.restore_fails >= RESTORE_GIVE_UP {
+            self.restore_fails = 0;
+            self.pending = None;
+            self.unsure = None;
+            self.diag_due = false;
+            self.failed = true;
+            self.owner = Owner::Kernel;
+            self.window = None;
+            self.host.window(None);
+            self.host.sync_dead();
+        }
+        false
+    }
+
     /// An uncertain flip. The ring may mix old and new items, so the engine can show `b` one frame in several: neither a
     /// sighting of `b` nor the passing of frames settles it. Either way the ring is rewritten wholly (at `b` if the engine
     /// was seen on it, else back at the front) and written back, and only a counted frame after that write-back is trusted.
@@ -315,7 +346,7 @@ impl<H: Host> DispSvc<H> {
                 let expired = frames.wrapping_sub(at) >= UNSURE_FRAMES;
                 if seen || expired {
                     let target = if seen { b } else { self.front };
-                    if self.host.restore(target) {
+                    if self.restore(target) {
                         self.unsure = Some(Unsure::Settling { target, since: self.host.frames() });
                     }
                 }
@@ -323,7 +354,7 @@ impl<H: Host> DispSvc<H> {
             Unsure::Settling { target, since } => {
                 if seen && target != b {
                     // the engine took the new buffer after all: make that whole instead
-                    if self.host.restore(b) {
+                    if self.restore(b) {
                         self.unsure = Some(Unsure::Settling { target: b, since: self.host.frames() });
                     }
                 } else if frames.wrapping_sub(since) >= 1 {

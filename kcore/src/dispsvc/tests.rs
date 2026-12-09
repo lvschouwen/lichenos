@@ -33,6 +33,7 @@ struct Fake {
     /// `restore` writes back successfully
     restore_fails: bool,
     restores: Vec<usize>,
+    dead_logs: u32,
 }
 
 impl Host for Fake {
@@ -73,6 +74,9 @@ impl Host for Fake {
     }
     fn frames(&mut self) -> u32 {
         self.frames
+    }
+    fn sync_dead(&mut self) {
+        self.dead_logs += 1;
     }
     fn focus(&mut self, pid: Option<u32>) {
         self.log.push(Ev::Focus(pid));
@@ -499,4 +503,42 @@ mod window {
         assert!(cell.apply_for(42, 42, &seen, &mut gfx));
         assert!(open_on(&gfx, 1));
     }
+}
+
+#[test]
+fn a_dead_display_sync_is_given_up_logged_once_and_the_screen_goes_to_the_kernel() {
+    let mut s = svc();
+    s.host.frames = 1;
+    call(&mut s, GFX, Request::Back).unwrap();
+    s.host.unsure_flip = true;
+    call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }).unwrap_err();
+    s.host.restore_fails = true;
+    for f in 2..(2 + 4 * RESTORE_GIVE_UP) {
+        s.host.frames = f;
+        poll(&mut s);
+    }
+    assert_eq!(s.host.dead_logs, 1, "logged once, not every round");
+    assert_eq!(s.host.restores.len() as u32, RESTORE_GIVE_UP, "no retries after giving up");
+    assert_eq!(s.owner(), Owner::Kernel);
+    assert!(s.kernel_draws());
+    assert_eq!(s.host.log.last(), Some(&Ev::Window(None)), "gfx's window is closed");
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY));
+}
+
+#[test]
+fn a_write_back_that_succeeds_resets_the_failure_count() {
+    let mut s = svc();
+    s.host.frames = 1;
+    call(&mut s, GFX, Request::Back).unwrap();
+    s.host.unsure_flip = true;
+    call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }).unwrap_err();
+    s.host.restore_fails = true;
+    for f in 2..(RESTORE_GIVE_UP + 2) {
+        s.host.frames = f;
+        poll(&mut s);
+    }
+    s.host.restore_fails = false;
+    s.host.frames = 100;
+    poll(&mut s);
+    assert_eq!(s.host.dead_logs, 0);
 }
