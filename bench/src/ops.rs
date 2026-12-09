@@ -741,7 +741,7 @@ mod tests {
             let out = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(format!("python3 -I -c {} {args}", crate::port::shell_quote(&check)))
-                .env("HOME", &home)
+                .env("HOME", &*home)
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{mode:?}: the helper refuses {args}: {out:?}");

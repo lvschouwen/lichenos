@@ -285,8 +285,7 @@ mod tests {
         let log = format!("{BOOT}KERNEL PANIC: x at 0x4ff01234\n");
         let (o, _) = run_with(&sc("[step.01]\nkind = \"reset\"\nsecs = 10\n"), &[&log], &Inputs::default());
         assert!(o.crash && o.failures[0].contains("crash: KERNEL PANIC"), "{:?}", o.failures);
-        let dir = std::env::temp_dir().join(format!("scn-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::lock::tests::tmpdir("scn");
         let path = dir.join("scenario-t.log");
         let mut decoded = Vec::new();
         let (line, code) =
@@ -299,13 +298,13 @@ mod tests {
         let (o, _) =
             run_with(&sc("[step.01]\nkind = \"reset\"\nsecs = 10\nallow-crash = true\n"), &[&log], &Inputs::default());
         assert!(o.pass() && !o.crash);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_job_that_never_ran_prints_no_verdict_and_a_bench_error_still_does() {
         let s = sc(HOME);
-        let path = std::env::temp_dir().join(format!("scn-busy-{}.log", std::process::id()));
+        let tmp = crate::lock::tests::tmpdir("scn-busy");
+        let path = tmp.join("scenario.log");
         let mut lines = Vec::new();
         let mut busy = FakeBadge::new(&badge_table());
         busy.host_busy = true;

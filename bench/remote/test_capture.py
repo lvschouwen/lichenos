@@ -3,6 +3,7 @@ import io
 import os
 import signal
 import sys
+import shutil
 import tempfile
 import types
 import unittest
@@ -550,6 +551,7 @@ class MainTests(unittest.TestCase):
         handlers = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
         old = (sys.argv, sys.stdout, capture.CallerWatch, os.environ.get("HOME"))
         home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
         os.makedirs(os.path.join(home, "badge-logs"))
         out = io.BytesIO()
         try:
@@ -674,6 +676,7 @@ class MainTests(unittest.TestCase):
                capture.time.monotonic, capture.time.sleep)
         detached = []
         home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
         try:
             os.environ["HOME"] = home
             sys.argv = ["capture.py", "load-ram", P, "20", "20", "460800", "115200", "1", "0", capture.IMAGE,

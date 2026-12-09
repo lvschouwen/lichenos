@@ -548,7 +548,7 @@ mod tests {
             let mut cmd = std::process::Command::new(shell)
                 .arg("-c")
                 .arg(format!("J=aaaa1111; {}", render(&Remote::Esptool(inv)).unwrap()))
-                .env("HOME", &d)
+                .env("HOME", &*d)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -41,7 +42,7 @@ class TreeTests(unittest.TestCase):
 class LicenceFileTests(unittest.TestCase):
     def pkg(self, files):
         d = tempfile.mkdtemp()
-        self.addCleanup(lambda: [os.remove(os.path.join(d, f)) for f in os.listdir(d)] and None or os.rmdir(d))
+        self.addCleanup(shutil.rmtree, d, True)
         for name, text in files.items():
             with open(os.path.join(d, name), "w") as f:
                 f.write(text)

@@ -361,10 +361,8 @@ mod tests {
         std::fs::write(dir.join("network_adapter.bin"), app).unwrap();
     }
 
-    fn tmp(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("lichen-bench-c6img-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+    fn tmp(name: &str) -> crate::lock::tests::TmpDir {
+        crate::lock::tests::tmpdir(&format!("c6img-{name}"))
     }
 
     #[test]

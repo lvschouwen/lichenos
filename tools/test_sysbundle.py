@@ -2,6 +2,7 @@
 import hashlib
 import json
 import pathlib
+import shutil
 import struct
 import tempfile
 import unittest
@@ -40,8 +41,15 @@ def elf(place=0, man=None, man_flags=0, text_off=0, data_len=0x10, data_file=0, 
     return bytes(h) + ph + man + names + shdr
 
 
+def mkdtemp():
+    """A temp dir removed when the module's tests end (#820)."""
+    d = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, d, True)
+    return d
+
+
 def spec_dir(images):
-    d = pathlib.Path(tempfile.mkdtemp())
+    d = pathlib.Path(mkdtemp())
     entries = []
     for i, (name, blob, extra) in enumerate(images):
         (d / f"{name}.elf").write_bytes(blob)
@@ -129,7 +137,7 @@ class HealthGate(unittest.TestCase):
         return sb.table_bytes(imgs)
 
     def check(self, image, name="k.bin"):
-        p = pathlib.Path(tempfile.mkdtemp()) / name
+        p = pathlib.Path(mkdtemp()) / name
         p.write_bytes(image)
         return sb.main(["x", "check-prod-image", str(p)]), sb.main(["x", "gate-image", str(p)])
 
@@ -178,7 +186,7 @@ class ProdBundle(unittest.TestCase):
         self.assertFalse([n for n in names if "echo" in n or "rogue" in n], names)
 
     def table(self):
-        d = pathlib.Path(tempfile.mkdtemp())
+        d = pathlib.Path(mkdtemp())
         for e, name in zip(self.spec()["images"], ("gfx-svc", "Home")):
             (d / e["elf"]).write_bytes(elf(e["place"], manifest(name)))
         (d / "spec.json").write_text(json.dumps(self.spec()))
@@ -218,7 +226,7 @@ class Embedded(unittest.TestCase):
         self.assertEqual(sb.main(["x", "check-prod-image", str(d / "good.bin"), str(d / "bad.bin")]), 1)
 
     def test_none_or_two_tables_in_an_image_fail(self):
-        d = pathlib.Path(tempfile.mkdtemp())
+        d = pathlib.Path(mkdtemp())
         t = sb.table_bytes([])
         (d / "none.bin").write_bytes(b"\xe9" * 100)
         (d / "two.bin").write_bytes(self.kernel(t, t))

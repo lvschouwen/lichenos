@@ -152,7 +152,26 @@ impl BenchGuard {
 pub mod tests {
     use super::*;
 
-    pub fn tmpdir(tag: &str) -> PathBuf {
+    /// A test directory removed on drop, so a direct `cargo test` leaves nothing in the temp dir (#820).
+    pub struct TmpDir(PathBuf);
+    impl std::ops::Deref for TmpDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl AsRef<Path> for TmpDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn tmpdir(tag: &str) -> TmpDir {
         let d = std::env::temp_dir().join(format!(
             "lichen-bench-{tag}-{}-{:?}",
             std::process::id(),
@@ -160,7 +179,7 @@ pub mod tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        TmpDir(d)
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ LOG = ("lichen-v3 abc12345 platform esp32p4 abi 12 prod\n"
 class Decode(unittest.TestCase):
     def archive(self, ident, body=b"x"):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         os.makedirs(os.path.join(d, ident))
         with open(os.path.join(d, ident, "kernel.elf"), "wb") as f:
             f.write(b"junk" + body)
