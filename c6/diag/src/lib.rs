@@ -1,7 +1,7 @@
 //! The C6's diag line (#735, directive §7): one `key=value` ASCII line with everything the P4's diag path needs to
 //! judge the C6's health. The kernel prints it on the UART every 10 s now; when the SDIO slave (N3) brings the link up,
 //! the same line goes out on lichen-link's Diag channel (channel 1) as its payload, so the P4 shows it unchanged in its
-//! existing line-based diag console. The wire use of channel 1 is a proposal for the P4 side (#636 / N1).
+//! existing line-based diag console. The wire use of channel 1 is a proposal for the P4 side (#636 / N1); the payload is this line without its newline.
 //!
 //! Field order is fixed and new fields are only appended (the P4 parses by key, but a fixed order keeps lines
 //! comparable by eye). A value the C6 cannot measure yet is left out, never invented.
@@ -9,7 +9,9 @@
 //! `c6 up s=<uptime s> fw=<8 hex> rst=<reset reason> cpu=<MHz measured> load=<%> flash=<qio|dio><MHz>
 //!  sram_static=<B> sw=<switches> pre=<preemptions> wdt_miss=<ticks MWDT0 was not fed> wd_resets=<watchdog resets
 //!  before this boot> stray=<stray interrupts> [heap_free=<B> heap_min=<B> heap_big=<B>] stack_free=<B>,<B>,...
-//!  guards=<stacks guarded|fail-<why>>`
+//!  guards=<stacks guarded|fail-<why>> [<key>=<n> ...]`
+//!
+//! The optional tail is a subsystem's counters (`Snapshot::tail`; the SDIO slave's `sd_*`, #736), appended last.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -71,7 +73,13 @@ pub struct Snapshot<'a> {
     pub stack_free: &'a [u32],
     /// `None` before the kernel installs guards.
     pub guards: Option<Guards>,
+    /// Counters of a subsystem, appended after `guards` as ` key=value` (at most [`TAIL_MAX`]; the SDIO slave's, #736).
+    pub tail: &'a [(&'a str, u32)],
 }
+
+/// Most tail fields a line carries, each at most [`TAIL_KEY_MAX`] key characters and a u32.
+pub const TAIL_MAX: usize = 24;
+pub const TAIL_KEY_MAX: usize = 10;
 
 pub const PREFIX: &str = "c6 up s=";
 
@@ -124,6 +132,12 @@ pub fn write_line<C: Console>(c: &mut C, s: &Snapshot) {
         c.puts(" guards=");
         g.write(c);
     }
+    for (k, v) in s.tail.iter().take(TAIL_MAX) {
+        c.put(b' ');
+        c.puts(k);
+        c.put(b'=');
+        c.dec(*v);
+    }
     c.put(b'\n');
 }
 
@@ -143,7 +157,8 @@ pub const fn max_len(threads: usize) -> usize {
     let heap = " heap_free=".len() + " heap_min=".len() + " heap_big=".len() + 3 * 10;
     let stacks = " stack_free=".len() + threads * 11;
     let guards = " guards=".len() + if Guards::FAIL_MAX > 10 { Guards::FAIL_MAX } else { 10 };
-    fixed + flash + counters + heap + stacks + guards + 1
+    let tail = TAIL_MAX * (1 + TAIL_KEY_MAX + 1 + 10);
+    fixed + flash + counters + heap + stacks + guards + tail + 1
 }
 
 /// A line formatted in memory first (rev-735-r2 L1): the kernel writes it to the UART afterwards with interrupts on,
@@ -215,11 +230,12 @@ mod tests {
             heap: None,
             stack_free: &stacks,
             guards: Some(Guards::Installed(6)),
+            tail: &[("sd_rx", 3), ("sd_up", 1)],
         };
         assert_eq!(
             line(&s),
             "c6 up s=20 fw=ba45cc36 rst=1 cpu=160 load=30% flash=qio80 sram_static=31606 sw=4000 pre=12 wdt_miss=0 \
-             wd_resets=0 stray=0 stack_free=812,400,2100,600,640 guards=6\n"
+             wd_resets=0 stray=0 stack_free=812,400,2100,600,640 guards=6 sd_rx=3 sd_up=1\n"
         );
     }
 
@@ -251,7 +267,9 @@ mod tests {
     fn a_line_buffer_holds_the_widest_line_and_counts_overflow() {
         let mut l = Line::<{ max_len(8) }>::default();
         let stacks = [u32::MAX; 8];
-        write_line(&mut l, &Snapshot { uptime_s: u32::MAX, stack_free: &stacks, ..Default::default() });
+        let tail = [("abcdefghij", u32::MAX); TAIL_MAX];
+        let w = Snapshot { uptime_s: u32::MAX, stack_free: &stacks, tail: &tail, ..Default::default() };
+        write_line(&mut l, &w);
         assert_eq!(l.dropped, 0);
         assert_eq!(l.bytes().last(), Some(&b'\n'));
         let mut small = Line::<4>::default();
@@ -278,6 +296,7 @@ mod tests {
             heap: Some(Heap { free: u32::MAX, min_free: u32::MAX, largest: u32::MAX }),
             stack_free: &stacks,
             guards: Some(Guards::Installed(u32::MAX)),
+            tail: &[("abcdefghij", u32::MAX); TAIL_MAX],
         };
         assert!(line(&s).len() <= max_len(8), "{} > {}", line(&s).len(), max_len(8));
         let s = Snapshot { guards: Some(Guards::Shadowed), ..s };

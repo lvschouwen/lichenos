@@ -379,6 +379,28 @@ pub unsafe fn start() -> ! {
     unsafe { k_resume(sp) }
 }
 
+/// The 1 kHz tick: ack, count, arm and feed the watchdogs, then let the scheduler rotate.
+#[inline(always)]
+fn tick_irq(k: &mut Kernel) {
+    tick::ack();
+    k.ticks += 1;
+    if !k.mwdt0_armed {
+        // armed at the first tick, not before: a tick that goes pending but never traps must end in the RWDT
+        // (reason 9/16), not in an MWDT0 reset that looks like a starved idle thread (reason 7)
+        tick::mwdt0_on();
+        hw::rwdt_arm(RWDT_TICK_MS);
+        k.mwdt0_armed = true;
+    }
+    hw::rwdt_feed(); // interrupts still arrive
+    if core::mem::take(&mut k.idle_flag) || k.sched.current() == lichen_c6_sched::IDLE {
+        k.watch.idle_ran(k.ticks);
+    }
+    if k.watch.feed(k.ticks) {
+        tick::mwdt0_feed(); // and every thread, idle included, still gets the CPU
+    }
+    k.sched.tick(k.ticks);
+}
+
 /// The trap handler (start.S): `frame` is the interrupted context's saved frame; returns the frame to resume.
 #[no_mangle]
 #[link_section = ".rwtext.k_trap"]
@@ -388,29 +410,18 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
     k.sp[k.sched.current().0 as usize] = frame;
     let f = frame as *mut u32;
     let preempt = if cause & MCAUSE_IRQ != 0 {
-        if cause & 0x1F != tick::LINE {
+        if cause & 0x1F == crate::sdio::LINE {
+            // the SDIO slave: latch and clear its status, wake its thread (it preempts at once: priority 4)
+            crate::sdio::isr();
+            let _ = k.sched.notify(crate::sdio::Q_SDIO);
+        } else if cause & 0x1F != tick::LINE {
             // a line nobody enabled: mask it, or a level source re-traps forever and starves everything
             tick::mask(cause & 0x1F);
             k.stray = k.stray.saturating_add(1);
             return frame;
+        } else {
+            tick_irq(k);
         }
-        tick::ack();
-        k.ticks += 1;
-        if !k.mwdt0_armed {
-            // armed at the first tick, not before: a tick that goes pending but never traps must end in the RWDT
-            // (reason 9/16), not in an MWDT0 reset that looks like a starved idle thread (reason 7)
-            tick::mwdt0_on();
-            hw::rwdt_arm(RWDT_TICK_MS);
-            k.mwdt0_armed = true;
-        }
-        hw::rwdt_feed(); // interrupts still arrive
-        if core::mem::take(&mut k.idle_flag) || k.sched.current() == lichen_c6_sched::IDLE {
-            k.watch.idle_ran(k.ticks);
-        }
-        if k.watch.feed(k.ticks) {
-            tick::mwdt0_feed(); // and every thread, idle included, still gets the CPU
-        }
-        k.sched.tick(k.ticks);
         true
     } else if cause == ECALL_M {
         // SAFETY: the frame's words (start.S layout): mepc, a0 (x10), a1 (x11), a7 (x17).

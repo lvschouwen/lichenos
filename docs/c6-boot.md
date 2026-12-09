@@ -149,3 +149,30 @@ esp-radio's `SchedulerImplementation` on top of the threads (runtime task creati
 the wait-queue implementation; blocked on the licence decision: esp-sync pulls `riscv` 0.15 and `riscv-pac`, ISC),
 the diag line on the link (N3), XIP for the radio blobs, and the esp-radio passive scan spike. The memory map and the
 §4 power note: `v3/docs/c6-memory.md`.
+
+## SDIO slave and link device end (#736)
+
+`c6/sdio` (`lichen-c6-sdio`, host-tested) holds everything that needs no register: buffer pools with checked ownership
+(free / software / DMA), the receive and transmit queues with the slave's 12-bit token and 20-bit packet-length
+counters, and the device end of `lichen-link` (the same `Link` the P4 runs, `Role::Device`). `c6/kernel/src/sdio.rs`
+holds the registers, the DMA descriptors and the interrupt (CPU line 10, source SLC0), as a register-level port of IDF
+v6.1's `esp_hal_sd` sequences (reference only). The `sdio` thread (priority 4) owns the engine; the ISR only latches and
+clears status and notifies it.
+
+- **One descriptor, one frame.** The receive buffer is `FRAME_BUF` = 1536 B (`lichen_link::MAX_FRAME`), the value the
+  P4 passes to `essl::Link::new`: a packet costs one token. 10 receive and 6 transmit buffers (24,576 B of
+  `.bss`), credits 4 control, 2 diag, 2 backlight, window 4, heartbeat 1 s, host loss after 5 s.
+- **Transmit** is packet mode, one frame on the wire at a time; `PKT_LEN` is raised to include a frame only when its DMA
+  starts. The next frame is chosen as late as possible by `lichen_link::Scheduler` (control first).
+- **Backpressure.** A received frame is handled only when a transmit buffer is free for its reply; credits are granted
+  only after the receive buffer is free again (a diag echo holds its receive buffer, and its credit, until the echo is built).
+- **Channel payloads** (the bodies were open in #636; proposals for the P4 side): diag, host to device: echoed back
+  unchanged (a payload must not start with `c`: the device's own diag text does); device to host: the diag line itself (without its newline), every 10 s, with the SDIO counters
+  appended after `guards=` (`sd_link`, `sd_rx`, `sd_tx`, `sd_hwerr`, pool low-water and denied counts, ...; `lichen_c6_diag::Snapshot::tail`). Backlight: request `[1, display %, keyboard %]`
+  sets, `[2]` reads; reply `[op | 0x80, status, display %, keyboard %]`, levels clamped to 10..=80, status 0 applied,
+  1 this build cannot drive the backlight (no PWM driver yet, the stage leaves both pins at full), 2 bad request.
+- **Counter resync** (not in the wire format; the P4 host driver must match): slave interrupt 0 (CONF_W7 bit 0) makes the C6
+  stop both DMA paths, zero TOKEN and PKT_LEN, drop every buffer and the session, re-arm, and change shared register 0
+  (the resync generation, also set to a boot-dependent byte at start). The host sends it before its first HELLO after
+  its own restart, then zeroes its counters.
+- **Interrupt-driven**, plus a 2 ms wake for the link's heartbeat and loss timers.

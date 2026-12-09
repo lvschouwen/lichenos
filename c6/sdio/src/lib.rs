@@ -1,0 +1,34 @@
+//! The C6's SDIO slave logic (#736): everything about the P4 <-> C6 link that needs no register. `no_std`, no unsafe,
+//! host-tested; the kernel's `sdio.rs` owns the registers, the DMA descriptors and the interrupt, and moves buffers
+//! between the hardware and [`engine::Engine`].
+//!
+//! - [`pool`]: buffer ownership (free / software / DMA) with checked moves.
+//! - [`rx`], [`tx`]: the two directions' queues and the slave's token and packet-length counters.
+//! - [`engine`]: `lichen_link::Link` as the device end, the channels served (control, diag, backlight), credits as
+//!   backpressure, priority, host-loss handling.
+//! - [`stats`]: the counters directive §7 asks for.
+#![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic
+    )
+)]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod engine;
+pub mod fifo;
+pub mod pool;
+pub mod rx;
+pub mod stats;
+pub mod tx;
+
+#[cfg(test)]
+mod tests;

@@ -14,6 +14,7 @@
 #![no_main]
 
 mod hw;
+mod sdio;
 mod threads;
 mod tick;
 
@@ -92,6 +93,19 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     con.dec(hw::cache_line_size());
     con.put(b'\n');
     xip_line(&mut con);
+    // the SDIO slave: pins, registers, engine and the first buffers; IO ready last (#736)
+    let sd =
+        sdio::init(FW_ID, info.map_or(0, |b| b.t_entry_us ^ b.t_jump_us.rotate_left(11) ^ b.load_us.rotate_left(21)));
+    // read back from the registers, not asserted: the host reads the same counters
+    con.puts("c6 sdio: slave init, irq line ");
+    con.dec(sdio::LINE);
+    con.puts(" token ");
+    con.dec(sd.token);
+    con.puts(" of ");
+    con.dec(lichen_c6_sdio::engine::RX_BUFS as u32);
+    con.puts(" pkt_len ");
+    con.dec(sd.pkt_len);
+    con.put(b'\n');
     sched_start(&mut con)
 }
 
@@ -144,11 +158,13 @@ struct Stack<const W: usize>([u32; W]);
 const _: () = assert!(core::mem::align_of::<Stack<1>>() == lichen_c6_sched::guard::GUARD as usize);
 const GUARD_WORDS: usize = lichen_c6_sched::guard::GUARD as usize / 4;
 const IDLE_WORDS: usize = 256 + GUARD_WORDS;
-const HB_WORDS: usize = 768 + GUARD_WORDS;
+const HB_WORDS: usize = 1024 + GUARD_WORDS;
 const LOAD_WORDS: usize = 256 + GUARD_WORDS;
+const SDIO_WORDS: usize = 1024 + GUARD_WORDS;
 static mut IDLE_STACK: Stack<IDLE_WORDS> = Stack([0; IDLE_WORDS]);
 static mut HB_STACK: Stack<HB_WORDS> = Stack([0; HB_WORDS]);
 static mut LOAD_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+static mut SDIO_STACK: Stack<SDIO_WORDS> = Stack([0; SDIO_WORDS]);
 static mut PING_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 #[cfg(any(feature = "overflow", feature = "spi1"))]
@@ -240,6 +256,7 @@ fn sched_start(con: &mut Uart) -> ! {
             && threads::spawn(stack(&raw mut HB_STACK), "hb", heartbeat, Some(3)).is_some()
             && threads::spawn(stack(&raw mut PING_STACK), "ping", ping, Some(2)).is_some()
             && threads::spawn(stack(&raw mut PONG_STACK), "pong", pong, Some(2)).is_some()
+            && threads::spawn(stack(&raw mut SDIO_STACK), "sdio", sdio::thread, Some(4)).is_some()
     };
     #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
@@ -294,7 +311,7 @@ fn sched_start(con: &mut Uart) -> ! {
         con.line("c6 sched: FAIL, staying single-threaded (no preemption, no MWDT0)");
         poll_loop(con)
     }
-    con.puts("c6 sched: threads idle/0 load/1 ping/2 pong/2 hb/3, slice ");
+    con.puts("c6 sched: threads idle/0 load/1 ping/2 pong/2 hb/3 sdio/4, slice ");
     con.dec(lichen_c6_sched::SLICE_TICKS);
     con.puts(" ms, mwdt0 ");
     con.dec(lichen_c6_sched::wdt::MWDT0_TIMEOUT_MS);
@@ -379,6 +396,7 @@ fn heartbeat() -> ! {
             stack_free[n] = *u as u32;
             n += 1;
         }
+        let (tail, tail_n) = sdio::diag_tail();
         let snap = lichen_c6_diag::Snapshot {
             uptime_s: (ticks / tick::HZ as u64) as u32,
             fw_id: FW_ID,
@@ -396,13 +414,16 @@ fn heartbeat() -> ! {
             heap: None,
             stack_free: &stack_free[..n],
             guards: Some(threads::guards()),
+            tail: &tail[..tail_n],
         };
         // formatted first, written with interrupts on (rev-735-r2 L1): a full line is ~17 ms at 115200, and masking
         // the tick that long lost ~17 ticks every 10 s. The heartbeat is the only thread that prints, so the bytes
         // cannot interleave with another line.
         let mut line =
-            lichen_c6_diag::Line::<{ lichen_c6_diag::max_len(lichen_c6_sched::MAX_THREADS) + 64 }>::default();
+            lichen_c6_diag::Line::<{ lichen_c6_diag::max_len(lichen_c6_sched::MAX_THREADS) + 256 }>::default();
         lichen_c6_diag::write_line(&mut line, &snap);
+        // the link's diag channel carries exactly this line (without its newline), the SDIO counters at its tail
+        sdio::publish(line.bytes().strip_suffix(b"\n").unwrap_or(line.bytes()));
         line.puts("c6 ipc done=");
         line.dec(IPC_DONE.load(Relaxed));
         line.puts(" sent=");

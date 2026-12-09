@@ -1,0 +1,506 @@
+//! The device end against a real `Role::Host` link, in memory: a simulated DMA arms, fills and drains the buffers the way
+//! the SDIO hardware does, so the whole path (handshake, channels, credits, priority, loss, pools) runs as on the badge.
+use crate::engine::*;
+use crate::pool::Owner;
+use lichen_link::{Channel, Config, Control, Event, Link, Role, SendError, State, CHANNELS, HEADER_LEN};
+use std::boxed::Box;
+use std::collections::VecDeque;
+use std::vec::Vec;
+use std::{format, vec};
+
+#[derive(Default)]
+struct TestBl {
+    lvl: (u8, u8),
+    drives: bool,
+}
+impl Backlight for TestBl {
+    fn apply(&mut self, d: u8, k: u8) -> Option<(u8, u8)> {
+        if self.drives {
+            self.lvl = (d, k);
+            Some(self.lvl)
+        } else {
+            None
+        }
+    }
+    fn level(&self) -> (u8, u8) {
+        self.lvl
+    }
+}
+
+fn host_cfg() -> Config {
+    Config {
+        caps: 0x7f,
+        required: Channel::Control.cap(),
+        max_frame: 1536,
+        window: 4,
+        credits: [4, 4, 2, 0, 0, 0, 0],
+        build_id: 0x1234_5678,
+        heartbeat_ms: 1000,
+        loss_ms: 5000,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+enum Got {
+    Data(Channel, Vec<u8>),
+    Ctl(Control),
+}
+
+struct Sim {
+    eng: Engine<TestBl>,
+    bufs: Box<Bufs>,
+    host: Link,
+    armed: VecDeque<u8>,
+    now: u32,
+    nonce: u32,
+    /// What the host received from the device, in order, and the channels of every frame that crossed (with carriers).
+    got: Vec<Got>,
+    wire: Vec<Channel>,
+    ack: bool,
+    last_hello: Vec<u8>,
+    /// Frames the host refused (a REFUSE it did not ask for is `NotAllowed`).
+    host_refused: usize,
+}
+
+impl Sim {
+    fn new(drives: bool) -> Sim {
+        Sim {
+            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, TestBl { lvl: (30, 10), drives }),
+            bufs: Box::new(Bufs::new()),
+            host: Link::new(Role::Host, host_cfg()),
+            armed: VecDeque::new(),
+            now: 1,
+            nonce: 0x1111,
+            got: Vec::new(),
+            wire: Vec::new(),
+            ack: true,
+            last_hello: Vec::new(),
+            host_refused: 0,
+        }
+    }
+
+    fn arm(&mut self) {
+        while let Some(b) = self.eng.rx_arm() {
+            self.armed.push_back(b);
+        }
+    }
+
+    /// The host's frame as the DMA delivers it: into the head armed buffer, padded to a word.
+    fn deliver(&mut self, frame: &[u8]) {
+        self.arm();
+        let b = self.armed.pop_front().expect("the host sent with no armed buffer (no token)");
+        let len = frame.len().div_ceil(4) * 4;
+        let buf = &mut self.bufs.rx[usize::from(b)];
+        buf[..frame.len()].copy_from_slice(frame);
+        buf[frame.len()..len].fill(0xEE);
+        self.eng.rx_done(len as u16, true);
+    }
+
+    /// One pass of the kernel thread: the engine works, the DMA drains the frames, the host reads them.
+    fn pump(&mut self) {
+        for _ in 0..40 {
+            self.nonce = self.nonce.wrapping_mul(2654435761).wrapping_add(1);
+            self.arm();
+            let t = Time { ms: self.now, us: u64::from(self.now) * 1000 };
+            self.eng.poll(&mut self.bufs, t, self.nonce);
+            self.arm();
+            let mut moved = false;
+            while let Some(s) = self.eng.tx_next() {
+                moved = true;
+                let frame = self.bufs.tx[usize::from(s.buf)][..usize::from(s.len)].to_vec();
+                self.eng.tx_done();
+                self.host_rx(&frame);
+            }
+            if !moved && self.eng.rx.peek_ready().is_none() {
+                break;
+            }
+        }
+    }
+
+    fn host_rx(&mut self, frame: &[u8]) {
+        let mut reply = [0u8; 128];
+        self.wire.push(Channel::from_u8(frame[2]).unwrap());
+        let Ok(rx) = self.host.on_frame(frame, &mut reply) else {
+            self.host_refused += 1;
+            return;
+        };
+        match rx.event {
+            Event::Data { channel, payload } => {
+                self.got.push(Got::Data(channel, payload.to_vec()));
+                self.host.grant(channel, 1).unwrap();
+            }
+            Event::Control(c) => {
+                self.got.push(Got::Ctl(c));
+                self.host.grant(Channel::Control, 1).unwrap();
+            }
+            _ => {}
+        }
+        // the host acks and grants with a carrier when it has something to say
+        let mut out = [0u8; 64];
+        let chans: &[Channel] = if self.ack { &[Channel::Control, Channel::Diag, Channel::Backlight] } else { &[] };
+        for &ch in chans {
+            if let Ok(n) = self.host.carrier(ch, &mut out) {
+                let f = out[..n].to_vec();
+                self.deliver(&f);
+            }
+        }
+    }
+
+    fn hello(&mut self) {
+        self.nonce = self.nonce.wrapping_add(7919);
+        let mut out = [0u8; 128];
+        let n = self.host.start(self.nonce, &mut out).unwrap();
+        let f = out[..n].to_vec();
+        self.last_hello = f.clone();
+        self.deliver(&f);
+        self.pump();
+        assert_eq!(self.host.state(), State::Up, "handshake");
+    }
+
+    fn up() -> Sim {
+        let mut s = Sim::new(true);
+        s.hello();
+        s
+    }
+
+    fn send(&mut self, ch: Channel, payload: &[u8]) -> Result<(), SendError> {
+        let mut out = vec![0u8; 1536];
+        let n = self.host.send(ch, payload, &mut out)?;
+        self.deliver(&out[..n]);
+        Ok(())
+    }
+
+    fn send_ctl(&mut self, c: Control) {
+        let mut out = [0u8; 128];
+        let n = self.host.send_control(&c, &mut out).unwrap();
+        self.deliver(&out[..n]);
+    }
+
+    fn host_ack_off(&mut self) {
+        self.ack = false;
+    }
+
+    fn take(&mut self) -> Vec<Got> {
+        std::mem::take(&mut self.got)
+    }
+
+    /// Every buffer has one owner and, with nothing in flight, all of them are accounted for.
+    fn assert_books(&self) {
+        let (r, t) = (self.eng.rx.pool(), self.eng.tx.pool());
+        assert_eq!(r.count(Owner::Free) + r.count(Owner::App) + r.count(Owner::Hw), RX_BUFS);
+        assert_eq!(t.count(Owner::Free) + t.count(Owner::App) + t.count(Owner::Hw), TX_BUFS);
+        assert_eq!(r.count(Owner::Hw), self.armed.len(), "the DMA list and the books agree");
+    }
+}
+
+#[test]
+fn handshake_brings_the_link_up_with_the_channels_served() {
+    let s = Sim::up();
+    assert_eq!(s.eng.link().state(), State::Up);
+    assert_eq!(s.eng.link().caps(), Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap());
+    assert_eq!(s.eng.stats.up, 1);
+    s.assert_books();
+}
+
+#[test]
+fn ident_names_the_firmware() {
+    let mut s = Sim::up();
+    s.send_ctl(Control::IdentReq);
+    s.pump();
+    match s.take().as_slice() {
+        [Got::Ctl(Control::Ident(i))] => {
+            assert_eq!((i.chip, i.build_id, i.md5), (CHIP_ESP32C6, 0xAABB_CCDD, [7; 16]));
+            assert_eq!((i.major, i.minor), (lichen_link::VERSION_MAJOR, lichen_link::VERSION_MINOR));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn time_answers_with_the_device_clock_and_a_nonzero_generation() {
+    let mut s = Sim::up();
+    s.now = 5000;
+    s.send_ctl(Control::TimeReq { t1: 777 });
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Ctl(Control::Time { t1: 777, t2: 5_000_000, gen: 42 })]);
+    // a boot generation of 0 is never offered: the engine makes it 1
+    let mut s = Sim::new(true);
+    s.eng = Engine::new(1, [0; 16], 0, TestBl::default());
+    s.hello();
+    s.send_ctl(Control::TimeReq { t1: 1 });
+    s.pump();
+    assert!(matches!(s.take().as_slice(), [Got::Ctl(Control::Time { gen: 1, .. })]));
+}
+
+#[test]
+fn quiesce_is_acknowledged_with_its_token() {
+    let mut s = Sim::up();
+    s.send_ctl(Control::Quiesce { reason: lichen_link::QuiesceReason::Reset, token: 0xCAFE });
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Ctl(Control::QuiesceAck { token: 0xCAFE })]);
+    assert_eq!(s.eng.quiesced, Some(0xCAFE));
+}
+
+#[test]
+fn diag_echo_returns_the_payload_and_gives_the_credit_back() {
+    let mut s = Sim::up();
+    for i in 0..20u8 {
+        let p: Vec<u8> = (0..(i as usize * 13 + 1)).map(|x| x as u8 ^ i).collect();
+        s.send(Channel::Diag, &p).expect("credit comes back with every echo");
+        s.pump();
+        assert_eq!(s.take(), vec![Got::Data(Channel::Diag, p)]);
+    }
+    assert_eq!(s.eng.stats.echo, 20);
+    s.assert_books();
+    assert_eq!(s.eng.rx.pool().count(Owner::App), 0, "no receive buffer is still held");
+}
+
+#[test]
+fn a_full_size_frame_is_one_buffer() {
+    let mut s = Sim::up();
+    let p: Vec<u8> = (0..lichen_link::MAX_PAYLOAD).map(|x| (x * 7) as u8).collect();
+    s.send(Channel::Diag, &p).unwrap();
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, p)]);
+}
+
+#[test]
+fn the_diag_line_goes_out_once_and_a_newer_one_replaces_it() {
+    let mut s = Sim::up();
+    s.eng.set_line(b"c6 up s=1");
+    s.eng.set_line(b"c6 up s=2");
+    assert_eq!(s.eng.stats.line_overwritten, 1);
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"c6 up s=2".to_vec())]);
+    s.pump();
+    assert!(s.take().is_empty(), "sent once");
+}
+
+#[test]
+fn backlight_is_clamped_and_never_claims_what_it_did_not_apply() {
+    let mut s = Sim::up();
+    for (req, want) in [
+        (vec![BL_SET, 50, 50], [BL_SET | BL_REPLY, BL_OK, 50, 50]),
+        (vec![BL_SET, 5, 95], [BL_SET | BL_REPLY, BL_OK, BL_MIN, BL_MAX]),
+        (vec![BL_GET], [BL_GET | BL_REPLY, BL_OK, BL_MIN, BL_MAX]),
+        (vec![BL_SET, 1], [BL_SET | BL_REPLY, BL_BAD, BL_MIN, BL_MAX]),
+        (vec![9], [9 | BL_REPLY, BL_BAD, BL_MIN, BL_MAX]),
+    ] {
+        s.send(Channel::Backlight, &req).unwrap();
+        s.pump();
+        assert_eq!(s.take(), vec![Got::Data(Channel::Backlight, want.to_vec())], "request {req:?}");
+    }
+    let mut s = Sim::new(false);
+    s.hello();
+    s.send(Channel::Backlight, &[BL_SET, 50, 50]).unwrap();
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Backlight, vec![BL_SET | BL_REPLY, BL_UNSUPPORTED, 30, 10])]);
+    assert_eq!(s.eng.stats.backlight_unapplied, 1);
+}
+
+#[test]
+fn credits_block_the_sender_and_a_returned_credit_unblocks_it() {
+    let mut s = Sim::up();
+    // two diag credits: the host sends two echoes without the device running in between
+    s.send(Channel::Diag, b"a").unwrap();
+    s.send(Channel::Diag, b"b").unwrap();
+    assert_eq!(s.send(Channel::Diag, b"c"), Err(SendError::WouldBlock(lichen_link::Block::Credit)));
+    s.pump();
+    assert_eq!(s.take().len(), 2);
+    s.send(Channel::Diag, b"c").expect("the echoes returned the credits");
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"c".to_vec())]);
+    s.assert_books();
+}
+
+#[test]
+fn control_goes_before_bulk() {
+    let mut s = Sim::up();
+    // an echo, a diag line and an IDENT_REQ all arrive before the device runs once
+    s.send(Channel::Diag, b"bulk").unwrap();
+    s.send_ctl(Control::IdentReq);
+    s.eng.set_line(b"c6 up s=9");
+    s.wire.clear();
+    s.pump();
+    let ident = s.got.iter().position(|g| matches!(g, Got::Ctl(Control::Ident(_)))).expect("ident answered");
+    let first_diag_got = s.got.iter().position(|g| matches!(g, Got::Data(Channel::Diag, _))).unwrap();
+    assert!(ident < first_diag_got, "IDENT overtook the queued diag frames: {:?}", s.got);
+}
+
+#[test]
+fn control_is_never_blocked_by_a_full_bulk_window() {
+    let mut s = Sim::up();
+    // the host stops acking: the window (4, one slot reserved for control) fills with diag frames
+    s.host_ack_off();
+    for i in 0..6 {
+        s.eng.set_line(format!("line {i}").as_bytes());
+        s.pump();
+    }
+    let diag = s.got.iter().filter(|g| matches!(g, Got::Data(Channel::Diag, _))).count();
+    assert!(diag <= 3, "bulk may use window - 1 slots, used {diag}");
+    s.send_ctl(Control::IdentReq);
+    s.pump();
+    assert!(s.got.iter().any(|g| matches!(g, Got::Ctl(Control::Ident(_)))), "the reserved slot carried IDENT");
+}
+
+#[test]
+fn a_silent_host_is_declared_lost_and_a_new_hello_recovers() {
+    let mut s = Sim::up();
+    s.send(Channel::Diag, b"x").unwrap();
+    s.pump();
+    s.take();
+    // heartbeats keep flowing from the device while the host says nothing
+    for _ in 0..4 {
+        s.now += 1000;
+        s.pump();
+    }
+    assert_eq!(s.eng.link().state(), State::Up, "4 s of silence is within the 5 s limit");
+    s.now += 2000;
+    s.pump();
+    assert_eq!(s.eng.link().state(), State::Down, "6 s without a frame: lost");
+    assert_eq!(s.eng.stats.peer_lost, 1);
+    s.assert_books();
+    // the host handshakes again with a fresh nonce; a new session tag
+    let old = s.host.session();
+    s.hello();
+    assert_ne!(s.host.session(), old);
+    s.send(Channel::Diag, b"again").unwrap();
+    s.pump();
+    assert!(s.got.iter().any(|g| *g == Got::Data(Channel::Diag, b"again".to_vec())));
+}
+
+#[test]
+fn a_restarted_host_hello_replaces_a_live_session() {
+    let mut s = Sim::up();
+    s.eng.set_line(b"stale");
+    s.hello();
+    assert_eq!(s.eng.stats.up, 2);
+    s.assert_books();
+}
+
+#[test]
+fn bad_frames_are_counted_and_release_their_buffers() {
+    let mut s = Sim::up();
+    // too short for a header
+    s.deliver(&[1, 2, 3, 4]);
+    // a header with a bad CRC
+    let mut out = vec![0u8; 1536];
+    let n = s.host.send(Channel::Diag, b"zz", &mut out).unwrap();
+    out[HEADER_LEN] ^= 0xFF;
+    s.deliver(&out[..n]);
+    s.pump();
+    assert_eq!(s.eng.stats.rx_short, 1);
+    assert!(s.eng.link().counters().refused(lichen_link::Refusal::BadCrc) >= 1);
+    assert!(s.take().is_empty());
+    s.assert_books();
+    assert_eq!(s.eng.rx.pool().count(Owner::App), 0);
+}
+
+#[test]
+fn a_packet_longer_than_a_buffer_is_dropped_and_counted() {
+    let mut s = Sim::up();
+    s.arm();
+    s.armed.pop_front();
+    s.armed.pop_front();
+    s.eng.rx_done(1536, false);
+    s.eng.rx_done(20, true);
+    assert_eq!(s.eng.rx.oversize, 1);
+    s.pump();
+    s.assert_books();
+}
+
+#[test]
+fn resync_empties_everything_and_the_counters_restart() {
+    let mut s = Sim::up();
+    s.send(Channel::Diag, b"a").unwrap();
+    s.eng.resync();
+    s.armed.clear();
+    assert_eq!(s.eng.rx.tokens(), 0);
+    assert_eq!(s.eng.link().state(), State::Down);
+    s.assert_books();
+    s.host = Link::new(Role::Host, host_cfg());
+    s.hello();
+    s.send(Channel::Diag, b"b").unwrap();
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"b".to_vec())]);
+}
+
+#[test]
+fn sustained_traffic_keeps_the_pools_bounded() {
+    let mut s = Sim::up();
+    let mut seed = 12345u32;
+    for i in 0..3000u32 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        match seed >> 29 {
+            0..=2 => {
+                let len = 1 + (seed >> 8) as usize % 1400;
+                let _ = s.send(Channel::Diag, &vec![i as u8; len]);
+            }
+            3 => {
+                let _ = s.send(Channel::Backlight, &[BL_SET, (seed >> 4) as u8, 40]);
+            }
+            4 => {
+                if s.host.may_send(Channel::Control) {
+                    s.send_ctl(Control::IdentReq);
+                }
+            }
+            _ => s.eng.set_line(b"c6 up s=1"),
+        }
+        s.now += 3;
+        s.pump();
+        s.assert_books();
+    }
+    assert_eq!(s.eng.link().state(), State::Up);
+    assert_eq!(s.eng.stats.rx_spurious, 0);
+    assert!(s.eng.tx.pool().low_water() >= 1, "never ran out of transmit buffers");
+}
+
+#[test]
+fn channels_the_device_does_not_serve_are_not_granted() {
+    let s = Sim::up();
+    assert_eq!(s.eng.link().caps() & !0b111, 0, "only control, diag and backlight");
+    assert_eq!(s.host.tx_credit(Channel::Lora), 0);
+    assert_eq!(CHANNELS, 7);
+}
+
+#[test]
+fn a_replayed_hello_is_refused_and_leaves_the_live_session_alone() {
+    let mut s = Sim::up();
+    s.send(Channel::Diag, b"echo me").unwrap();
+    s.send_ctl(Control::IdentReq);
+    let (hello, up_before) = (s.last_hello.clone(), s.eng.stats.up);
+    s.deliver(&hello);
+    s.pump();
+    assert_eq!(s.eng.stats.up, up_before, "not a new session");
+    assert_eq!(s.eng.link().state(), State::Up);
+    assert!(s.host_refused >= 1, "the REFUSE reached the host (which did not ask for one)");
+    let got = s.take();
+    assert!(got.contains(&Got::Data(Channel::Diag, b"echo me".to_vec())), "{got:?}");
+    assert!(got.iter().any(|g| matches!(g, Got::Ctl(Control::Ident(_)))), "{got:?}");
+    s.assert_books();
+    // and the credits came back: the session still works
+    s.send(Channel::Diag, b"again").unwrap();
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"again".to_vec())]);
+}
+
+#[test]
+fn a_truncated_packet_is_counted_once_under_its_own_cause() {
+    let mut s = Sim::up();
+    let mut out = vec![0u8; 1536];
+    let n = s.host.send(Channel::Diag, &[9u8; 100], &mut out).unwrap();
+    s.deliver(&out[..n - 30]); // the header promises 100 payload bytes, 70 arrived
+    s.pump();
+    assert_eq!((s.eng.stats.rx_short, s.eng.stats.rx_bad), (1, 0));
+    s.assert_books();
+}
+
+#[test]
+fn the_diag_fields_fit_the_line_and_show_pool_use() {
+    let s = Sim::up();
+    let mut keys = Vec::new();
+    s.eng.diag_fields(|k, v| keys.push((k, v)));
+    assert!(keys.len() <= 24 && keys.iter().all(|(k, _)| k.len() <= 10), "{keys:?}");
+    assert!(keys.contains(&("sd_link", 1)));
+    assert!(keys.iter().any(|(k, v)| *k == "sd_rxlow" && *v as usize <= RX_BUFS));
+}
