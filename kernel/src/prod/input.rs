@@ -6,11 +6,10 @@ use crate::input;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use lichen_kcore::input::backing_off;
 
-/// Who owns focus now, as a pid. Until the compositor (#632) is in prod there is no owner and no app gets a key.
-/// With it: `compositor::api::focus()` (kernel/src/prod/compositor.rs, impl-632), which names the owner by the same pid
-/// the gfx service passes as `owner`.
+/// Who owns focus now, as a pid: the process gfx last named with the display service's FOCUS (#790), cleared when gfx
+/// goes. With no gfx there is no owner and no app gets a key.
 fn focus_owner() -> Option<u32> {
-    None
+    super::dispsvc::focus()
 }
 
 /// Taking focus back to the shell (hold-Esc): `Compositor::raise` of the shell's surface once there is a shell (#632

@@ -720,6 +720,16 @@ pub fn schedule(k: &mut Kernel) -> *mut Context {
         }
         Sup::nothing_runnable(k);
     };
+    // gfx's framebuffer window follows the display service's flip state (#790): applied here, when gfx is next run
+    #[cfg(all(
+        feature = "esp32p4",
+        not(feature = "check"),
+        not(feature = "compositor-bench"),
+        not(feature = "gfx-bench")
+    ))]
+    if let Some(v) = k.procs[i].view.as_mut() {
+        crate::prod::dispsvc::sync_view(i, v);
+    }
     if i != k.current || k.reload || !k.procs[i].view.as_ref().is_some_and(pmp::holds) {
         load_view(k, i);
     }

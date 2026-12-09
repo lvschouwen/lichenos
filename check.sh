@@ -112,7 +112,7 @@ done
 for app in worker rogue; do
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
-for app in echo-svc rogue-svc; do # the #782 stand-ins, linked in the system window
+for app in echo-svc rogue-svc gfx-svc; do # the #782 stand-ins and the #790 gfx service, linked in the system window
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
@@ -335,7 +335,7 @@ step "the system stand-ins stay out of prod and every other image (#782)"
 # The prod table is EMPTY until #630: the stand-ins (echo-svc, rogue-svc) exist only as entries of the sys-bench table
 # and as images in its slot bundle, never in a kernel. The table's names are the marker: kernel-sys-bench has them, no
 # other image has any, and the one prod table (sysimg-prod.bin) is a header with no entries (12 bytes, count 0).
-si_text='echo-svc|rogue-svc'
+si_text='echo-svc|rogue-svc|gfx-svc'
 if ! grep -aEq "$si_text" target/lichen/esp32p4/kernel-sys-bench.bin; then
   echo "guard self-test failed: kernel-sys-bench.bin does not carry its stand-in table" >&2
   exit 1

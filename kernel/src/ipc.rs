@@ -82,7 +82,7 @@ type Svc = Echo;
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 type Svc = lichen_kcore::svcpair::Pair<
     lichen_kcore::inputipc::InputIpc<lichen_kcore::keymap::Badge, INPUT_CLIENTS>,
-    crate::prod::system::SystemHub,
+    lichen_kcore::svcpair::Pair<crate::prod::system::SystemHub, crate::prod::dispsvc::Display>,
 >;
 /// Processes that may use the input service at once.
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
@@ -95,7 +95,7 @@ fn new_svc() -> Svc {
 fn new_svc() -> Svc {
     lichen_kcore::svcpair::Pair::new(
         lichen_kcore::inputipc::InputIpc::new(lichen_kcore::keymap::Badge),
-        crate::prod::system::SystemHub,
+        lichen_kcore::svcpair::Pair::new(crate::prod::system::SystemHub, crate::prod::dispsvc::new_display()),
     )
 }
 /// Uninitialised in .bss (the router's const form is not all zero bytes, it would take 1.2 KB of the loaded image):
@@ -577,6 +577,35 @@ pub mod serve {
             hub.svc.a.keys_lost();
         }
         reclaim
+    }
+
+    /// The display service (#790) for the glue: `f` runs on it with the router's hub, core 0's thread context only. The
+    /// hub is built on first use, so this builds it too.
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    #[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+    pub fn display<R>(f: impl FnOnce(&mut crate::prod::dispsvc::Display) -> R) -> R {
+        // SAFETY: as `request`; the reference ends with `f`.
+        f(&mut unsafe { hub() }.svc.b.b)
+    }
+
+    /// From the serve loop: the display service lands a flip and draws the diagnostics frame when due (#790). Nothing
+    /// before the hub exists: no gfx has connected, so there is nothing to land.
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    pub fn display_poll() {
+        if HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: as `request`.
+            lichen_kcore::dispsvc::Control::step(&mut unsafe { hub() }.svc.b.b);
+        }
+    }
+
+    /// May the kernel's status screen draw? False once gfx owns the display (#790). True before the hub exists.
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    pub fn kernel_draws() -> bool {
+        if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        // SAFETY: as `request`.
+        lichen_kcore::dispsvc::Control::kernel_draws(&unsafe { hub() }.svc.b.b)
     }
 
     /// A check stage is over (`services::settle`): every parked call is answered EPIPE (core 1 ignores the answers of

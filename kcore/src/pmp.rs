@@ -97,6 +97,8 @@ pub struct Plan {
     entries: [Entry; ENTRIES],
     /// Entries used in the dynamic window.
     used: usize,
+    /// Windows 2 and 3 (entries 6 and 7) are the framebuffer pair of `set_fb_window` (#790), not shm windows.
+    pair: bool,
 }
 impl Plan {
     /// Only `plan()` builds a Plan, so every Plan has passed the region checks and carries the fixed entries.
@@ -125,6 +127,7 @@ impl Plan {
     /// The plan with entries `WINDOW_FIRST..` OFF.
     pub fn cleared_windows(mut self) -> Plan {
         (WINDOW_FIRST..WINDOW_FIRST + WINDOWS).for_each(|i| self.entries[i] = Entry::OFF);
+        self.pair = false;
         self
     }
     /// Put `windows` in entries `WINDOW_FIRST..`: each is one NAPOT entry (R or R+W, never X) or OFF. Atomic: on an
@@ -139,6 +142,13 @@ impl Plan {
         let mut next = self.entries;
         let mut seen = [(0u64, 0u64); WINDOWS];
         for (k, w) in windows.iter().enumerate() {
+            if self.pair && k >= WINDOWS - FB_PAIR {
+                // the framebuffer pair holds these entries; an shm window cannot
+                if w.is_some() {
+                    return Err(PlanError::Budget);
+                }
+                continue;
+            }
             next[WINDOW_FIRST + k] = Entry::OFF;
             let Some(r) = w else { continue };
             check_region(r, gran)?;
@@ -149,7 +159,8 @@ impl Plan {
             let range = (r.base as u64, r.end);
             let base_hit =
                 (0..self.used).any(|i| entry_range(&self.entries, i).is_some_and(|(a, b)| a < range.1 && range.0 < b));
-            if base_hit || seen[..k].iter().any(|&(a, b)| a < range.1 && range.0 < b) {
+            let pair_hit = self.pair_range().is_some_and(|(a, b)| a < range.1 && range.0 < b);
+            if base_hit || pair_hit || seen[..k].iter().any(|&(a, b)| a < range.1 && range.0 < b) {
                 return Err(PlanError::Overlap);
             }
             seen[k] = range;
@@ -200,6 +211,57 @@ pub fn back_window(bufs: [(usize, usize); 2], front: usize, cached_base: u32, gr
     let (off, len) = back_range(bufs, front, gran)?;
     let base = cached_base as u64 + off as u64;
     Ok(Region { base: base as u32, end: base + len as u64, perm: R | W })
+}
+
+/// Windows the framebuffer pair takes: the last two, entries `FB_ENTRY` (the base address, OFF) and `FB_ENTRY + 1` (TOR).
+/// Last, so shm's first-free choice (windows 0 and 1) never meets it: a third map is refused by the planner.
+pub const FB_PAIR: usize = 2;
+pub const FB_ENTRY: usize = WINDOW_FIRST + WINDOWS - FB_PAIR;
+
+impl Plan {
+    fn pair_range(&self) -> Option<(u64, u64)> {
+        if self.pair {
+            entry_range(&self.entries, FB_ENTRY + 1)
+        } else {
+            None
+        }
+    }
+
+    /// The gfx system process's framebuffer window (#790, ADR-001 Q5): `r` as one TOR pair in windows 2-3 (a NAPOT
+    /// entry cannot name a framebuffer, which sits on a 64 KB page, not at a multiple of its size), R+W, never X.
+    /// `None` takes the pair away but keeps windows 2-3 reserved, so shm never lands in them and the kernel
+    /// re-points the window with one pair write. Refused when the base plan reaches into entry 4 on, when `r` overlaps
+    /// a base entry or an shm window, or is not granule aligned. Atomic. The shm windows left are 2 and 3.
+    pub fn set_fb_window(&mut self, r: Option<Region>, gran: u32) -> Result<(), PlanError> {
+        let taken = !self.pair && self.entries[FB_ENTRY..FB_ENTRY + FB_PAIR].iter().any(|e| *e != Entry::OFF);
+        if self.used > WINDOW_FIRST || taken {
+            return Err(PlanError::Budget);
+        }
+        let mut next = self.entries;
+        next[FB_ENTRY] = Entry::OFF;
+        next[FB_ENTRY + 1] = Entry::OFF;
+        if let Some(r) = r {
+            check_region(&r, gran)?;
+            if r.perm != R | W {
+                return Err(PlanError::BadPerm);
+            }
+            if r.end > 0xFFFF_FFFF - gran as u64 + 1 {
+                return Err(PlanError::TopOfSpace);
+            }
+            let range = (r.base as u64, r.end);
+            let hit =
+                |e: &[Entry; ENTRIES], i: usize| entry_range(e, i).is_some_and(|(a, b)| a < range.1 && range.0 < b);
+            if (0..self.used).any(|i| hit(&self.entries, i)) || (WINDOW_FIRST..FB_ENTRY).any(|i| hit(&self.entries, i))
+            {
+                return Err(PlanError::Overlap);
+            }
+            next[FB_ENTRY] = Entry { cfg: 0, addr: r.base >> 2 };
+            next[FB_ENTRY + 1] = Entry { cfg: TOR | r.perm, addr: (r.end >> 2) as u32 };
+        }
+        self.entries = next;
+        self.pair = true;
+        Ok(())
+    }
 }
 
 fn check_region(r: &Region, gran: u32) -> Result<(), PlanError> {
@@ -300,7 +362,7 @@ pub fn plan(regions: &[Region], gran: u32) -> Result<Plan, PlanError> {
         used += 1;
         tor_base = Some(r.end);
     }
-    Ok(Plan { entries, used })
+    Ok(Plan { entries, used, pair: false })
 }
 
 /// Is this a safe U view (#646)? It carries the fixed entries and no earlier entry touches the window. The kernel
@@ -901,5 +963,112 @@ mod tests {
         assert_eq!(back_range([(top, MIB), (2 * MIB, MIB)], 0, G), Err(BackError::BadRange));
         assert_eq!(back_range([(MIB, MIB), (top, MIB)], 0, G), Err(BackError::BadRange));
         assert_eq!(back_range([(MIB, usize::MAX), (2 * MIB, MIB)], 0, G), Err(BackError::BadRange));
+    }
+
+    // --- #790: the gfx process's framebuffer window as a TOR pair ---
+    const FB_LO: u32 = 0x4830_0000; // an arbitrary frame-sized span, not the real one
+    const FB_LEN: u64 = 1_036_800;
+
+    /// A service view as the loader plans it: text, data, a stack block and a heap block, each one NAPOT entry (the
+    /// worst case, 4 entries; a heapless service has 3).
+    fn service_plan() -> Plan {
+        let blocks = [
+            rg(0x4850_0000, 0x4850_0000 + 0x1_0000, R | X),
+            rg(0x4860_0000, 0x4860_0000 + 0x1_0000, R | W),
+            rg(0x4870_0000, 0x4870_0000 + 0x1_0000, R | W),
+            rg(0x4880_0000, 0x4880_0000 + 0x10_0000, R | W),
+        ];
+        plan(&blocks, G).unwrap().cleared_windows()
+    }
+
+    fn fb(len: u64) -> Region {
+        rg(FB_LO, FB_LO as u64 + len, R | W)
+    }
+
+    #[test]
+    fn the_gfx_view_budget_closes_with_two_client_windows() {
+        let mut p = service_plan();
+        assert_eq!(p.used(), 4, "text, data, stack, heap");
+        p.set_fb_window(Some(fb(FB_LEN)), G).unwrap();
+        // two shm windows are left (0 and 1, entries 4 and 5); windows 2 and 3 are the pair's
+        let (a, b) = (rg(0x4890_0000, 0x4890_1000, R | W), rg(0x4891_0000, 0x4891_1000, R));
+        p.set_windows(&[Some(a), Some(b), None, None], G).unwrap();
+        assert!(view_ok(p.entries(), G));
+        assert_eq!(
+            p.entries().iter().filter(|e| e.cfg & PERM_MASK != 0).count(),
+            4 + 1 + 2 + 1,
+            "+ window and deny-all are perm 0 or R"
+        );
+        assert_eq!(u_perms(p.entries(), FB_LO), R | W);
+        assert_eq!(u_perms(p.entries(), FB_LO + FB_LEN as u32 - 1), R | W);
+        assert_eq!(u_perms(p.entries(), FB_LO + FB_LEN as u32), 0, "one byte past the frame: the ring slack");
+        assert_eq!(u_perms(p.entries(), FB_LO - 1), 0);
+        assert_eq!(u_perms(p.entries(), 0x4890_0000), R | W);
+        // a third shm window does not fit: the pair holds windows 2 and 3
+        let c = rg(0x4892_0000, 0x4892_1000, R);
+        assert_eq!(p.set_windows(&[Some(a), Some(b), Some(c), None], G), Err(PlanError::Budget));
+        assert_eq!(p.set_windows(&[Some(a), Some(b), None, Some(c)], G), Err(PlanError::Budget));
+    }
+
+    #[test]
+    fn the_fb_window_is_repointed_and_taken_away_without_touching_shm() {
+        let mut p = service_plan();
+        let a = rg(0x4890_0000, 0x4890_1000, R | W);
+        p.set_fb_window(None, G).unwrap();
+        p.set_windows(&[Some(a), None, None, None], G).unwrap();
+        assert_eq!(u_perms(p.entries(), FB_LO), 0, "reserved but off: no framebuffer access");
+        p.set_fb_window(Some(fb(FB_LEN)), G).unwrap();
+        assert_eq!(u_perms(p.entries(), FB_LO), R | W);
+        assert_eq!(u_perms(p.entries(), 0x4890_0000), R | W, "the shm window survives the re-point");
+        let other = rg(0x4820_0000, 0x4820_0000 + FB_LEN, R | W);
+        p.set_fb_window(Some(other), G).unwrap();
+        assert_eq!(u_perms(p.entries(), FB_LO), 0, "the old buffer is gone");
+        assert_eq!(u_perms(p.entries(), 0x4820_0000), R | W);
+        p.set_fb_window(None, G).unwrap();
+        assert!(!grants_any(p.entries(), 0x4820_0000, 0x4830_0000));
+        assert!(view_ok(p.entries(), G));
+    }
+
+    #[test]
+    fn the_fb_window_refuses_what_could_open_more() {
+        let mut p = service_plan();
+        let before = p;
+        assert_eq!(p.set_fb_window(Some(rg(FB_LO, FB_LO as u64 + FB_LEN, R)), G), Err(PlanError::BadPerm));
+        assert_eq!(p.set_fb_window(Some(rg(FB_LO, FB_LO as u64 + FB_LEN, R | W | X)), G), Err(PlanError::WriteExec));
+        assert_eq!(p.set_fb_window(Some(rg(FB_LO + 4, FB_LO as u64 + FB_LEN, R | W)), G), Err(PlanError::Unaligned));
+        assert_eq!(p.set_fb_window(Some(rg(0x4880_0000, 0x4880_1000, R | W)), G), Err(PlanError::Overlap), "heap");
+        assert_eq!(p.set_fb_window(Some(rg(0x2000_0000, 0x2000_1000, R | W)), G), Err(PlanError::CoreLocal));
+        assert_eq!(p, before, "atomic");
+        // an shm window may not sit on the framebuffer, nor the pair on an shm window
+        p.set_fb_window(Some(fb(FB_LEN)), G).unwrap();
+        let on_fb = rg(FB_LO, FB_LO as u64 + 0x1000, R);
+        assert_eq!(p.set_windows(&[Some(on_fb), None, None, None], G), Err(PlanError::Overlap));
+        let mut q = service_plan();
+        q.set_windows(&[None, None, Some(rg(0x4890_0000, 0x4890_1000, R)), None], G).unwrap();
+        assert_eq!(q.set_fb_window(Some(fb(FB_LEN)), G), Err(PlanError::Budget), "shm already holds window 2");
+        let mut q = service_plan();
+        q.set_windows(&[Some(rg(FB_LO, FB_LO as u64 + 0x1000, R)), None, None, None], G).unwrap();
+        assert_eq!(q.set_fb_window(Some(fb(FB_LEN)), G), Err(PlanError::Overlap));
+        // a base plan that already reaches entry 4 leaves no room for the pair
+        let big: Vec<Region> = (0..5)
+            .map(|i| rg(0x4850_0000 + i * 0x2_0000, 0x4850_0000u64 + i as u64 * 0x2_0000 + 0x1_0000, R | W))
+            .collect();
+        let mut r = plan(&big, G).unwrap();
+        assert_eq!(r.set_fb_window(Some(fb(FB_LEN)), G), Err(PlanError::Budget));
+    }
+
+    #[test]
+    fn a_heapless_service_leaves_entry_3_free() {
+        // the number behind the ADR's "three windows": three base entries
+        let p = plan(
+            &[
+                rg(0x4850_0000, 0x4850_1000, R | X),
+                rg(0x4860_0000, 0x4860_1000, R | W),
+                rg(0x4870_0000, 0x4870_1000, R | W),
+            ],
+            G,
+        )
+        .unwrap();
+        assert_eq!(p.used(), 3);
     }
 }
