@@ -223,3 +223,25 @@ fn a_service_id_finds_its_process_index_and_an_unknown_id_finds_none() {
     assert_eq!(s.index_of_service(99), None);
     assert_eq!(Supervisor::EMPTY.index_of_service(ECHO), None, "no services at all");
 }
+
+#[test]
+fn the_cold_entrys_answers_map_to_the_load_failures_with_the_right_retry() {
+    use crate::svcsup::{
+        cold_result, retry_of, LoadFail::*, Retry, COLD_ELF, COLD_HASH, COLD_MANIFEST, COLD_OK, COLD_PLACE,
+    };
+    assert_eq!(cold_result(COLD_OK), Ok(()));
+    let table = [
+        (COLD_HASH, HashMismatch, Retry::Backoff), // a bit flip in staging fails it once
+        (COLD_PLACE, NoPlace, Retry::ForBoot),
+        (COLD_ELF, Elf, Retry::ForBoot),
+        (COLD_MANIFEST, Manifest, Retry::ForBoot),
+    ];
+    for (code, fail, retry) in table {
+        assert_eq!(cold_result(code), Err(fail), "code {code}");
+        assert_eq!(retry_of(fail), retry);
+    }
+    for unknown in [-1, 5, 99, i32::MAX, i32::MIN] {
+        let f = cold_result(unknown).unwrap_err();
+        assert_eq!(retry_of(f), Retry::ForBoot, "unknown code {unknown} is never a transient fault");
+    }
+}

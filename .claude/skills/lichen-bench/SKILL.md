@@ -18,7 +18,7 @@ Subagents never run any of this; their badge route is the bench teammate (`orche
 ## Procedure
 
 1. Host first: `./check.sh` (the full gate) green at the commit, image check passed.
-2. RAM-only before flash: `lichen-bench load-ram` / `tools/v3-load-ram.sh` with the check images (`kernel-check-a`, `kernel-check-b`); `tools/v3_bench_report.py <log>` judges each log. One persistent profile is the prod `kernel.bin`.
+2. RAM-only before flash: `lichen-bench load-ram` / `tools/v3-load-ram.sh` with the check images (`kernel-check-a`, `kernel-check-b`); `tools/v3_bench_report.py <log>` judges each log. One persistent profile is the prod kernel, flashed as its slot image `kernel.slot.bin` (the ESP image plus the KCOLD blob at 0x1bf000, #793): `deploy` and `recover` refuse the bare `kernel.bin` of a kcold profile (prod, sys-dev, sys-bench), whose descriptor names a blob it does not carry; load-ram takes `kernel.bin`.
 3. Flash only for persistence tests (`deploy`; layout in `docs/v3-memory-map.md`). The P4 keeps A/B slots; the C6 has one slot and the P4 owns its install and recovery (`c6img`, `docs/c6-boot.md`). No backups, no routine restores (owner 12-07).
 4. Report only the deciding lines; the full log stays on disk.
 

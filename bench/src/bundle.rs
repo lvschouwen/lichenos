@@ -12,8 +12,11 @@
 //! (0x1BF000, the top of the bundle's room: `sysbundle.BUNDLE_END_MAX`): header `LKCD` and body, hashed. The slot image is
 //! then the kernel, the bundle if any, 0xFF up to the blob, the blob (#802). The blob is checked here by the rules of
 //! `kcore::kcold::parse` (the bench cannot depend on the kernel crates), the bundle must end where the blob starts and the
-//! padding between them must be erased bytes. The bench does not pair the kernel's `.lichen.kcold` descriptor with the
-//! blob: that is the packer's job (`kcold_pack.py patch` and `slot`), and the kernel refuses a mismatch at boot.
+//! padding between them must be erased bytes. A kernel image whose `.lichen.kcold` descriptor is not all zero (prod and the
+//! sys images since #793: `kernel.bin` is only the ESP image, the cold code lives in the blob) is refused unless the blob at
+//! `KCOLD_OFFSET` is the one the descriptor names (`descriptor`, the same check as `kcold_pack.py verify-slot`): a prod
+//! `kernel.bin` written to a slot without its blob would fail every cold call, and with services in the table every start,
+//! at the next boot. Write `kernel.slot.bin`.
 
 use crate::error::{refused, Result};
 use sha2::{Digest, Sha256};
@@ -30,6 +33,8 @@ pub const MAX_IMAGES: u16 = 16;
 /// Where the KCOLD blob sits in a kernel slot (kcore `kcold::SLOT_OFFSET`); the bundle's room ends here.
 pub const KCOLD_OFFSET: usize = 0x1B_F000;
 const BLOB_MAGIC: [u8; 4] = *b"LKCD";
+/// The descriptor the kernel image carries (kcore `kcold::DESC_MAGIC`).
+const DESC_MAGIC: [u8; 4] = *b"LKCH";
 const BLOB_VERSION: u16 = 1;
 const BLOB_HEADER: usize = 256;
 const BLOB_MAX_ENTRIES: usize = 32;
@@ -171,8 +176,42 @@ fn parse(data: &[u8], slot_size: u32) -> Result<Shape> {
     Ok(Shape::Bundled { images, total })
 }
 
+/// The image's KCOLD descriptor (48 bytes: `LKCH`, the blob's length, two zero words, the blob's SHA-256) if it carries one:
+/// searched in the ESP image part, the bytes before the bundle offset. All-zero descriptors have no magic and are not found.
+fn descriptor(data: &[u8]) -> Option<(usize, [u8; 32])> {
+    let esp = &data[..data.len().min(OFFSET)];
+    esp.windows(48).find_map(|w| {
+        let word = |o: usize| u32::from_le_bytes([w[o], w[o + 1], w[o + 2], w[o + 3]]);
+        let len = word(4) as usize;
+        let ok = w[..4] == DESC_MAGIC
+            && word(8) == 0
+            && word(12) == 0
+            && (BLOB_HEADER + 1..=BLOB_HEADER + BLOB_BODY_MAX).contains(&len);
+        ok.then(|| (len, <[u8; 32]>::try_from(&w[16..48]).unwrap()))
+    })
+}
+
+/// A kernel image that names a KCOLD blob must carry exactly that blob at `KCOLD_OFFSET`.
+fn check_descriptor(data: &[u8]) -> Result<()> {
+    let Some((len, sha)) = descriptor(data) else { return Ok(()) };
+    let blob = data.get(KCOLD_OFFSET..).unwrap_or(&[]);
+    if blob.is_empty() {
+        return refused(
+            "the kernel image names a KCOLD blob (its .lichen.kcold descriptor is set) but the file has none: write the \
+             kernel's .slot.bin, not its .bin",
+        );
+    }
+    if blob.len() != len || Sha256::digest(blob).as_slice() != sha {
+        return refused(
+            "the KCOLD blob at 0x1BF000 is not the one the kernel image's descriptor names (a blob of another build?)",
+        );
+    }
+    Ok(())
+}
+
 /// What `data` is, checked against the slot's size. A kernel-only image (at most `OFFSET` bytes) is `KernelOnly`.
 pub fn shape(data: &[u8], slot_size: u32) -> Result<Shape> {
+    check_descriptor(data)?;
     if data.len() <= OFFSET {
         return Ok(Shape::KernelOnly);
     }
@@ -448,5 +487,44 @@ pub mod tests {
             m[at] ^= 1;
             assert!(check_blob(&m).is_err(), "byte {at} flipped");
         }
+    }
+
+    /// A kernel image with a patched descriptor for `blob` (what `kcold_pack.py patch` writes), after some code.
+    fn kernel_with_desc(blob: &[u8]) -> Vec<u8> {
+        let mut k = vec![0xE9; 100];
+        k.extend(b"LKCH");
+        k.extend((blob.len() as u32).to_le_bytes());
+        k.extend([0u8; 8]);
+        k.extend(Sha256::digest(blob));
+        k.extend(vec![0x13; 40]);
+        k
+    }
+
+    #[test]
+    fn a_kernel_image_that_names_a_kcold_blob_is_refused_without_it() {
+        let b = blob(64);
+        let k = kernel_with_desc(&b);
+        let e = prepare(&k, SLOT).unwrap_err().to_string();
+        assert!(e.contains("KCOLD blob") && e.contains(".slot.bin"), "{e}");
+        assert_eq!(shape(&with_blob(&k, &b), SLOT).unwrap(), Shape::KernelKcold { blob: b.len() });
+    }
+
+    #[test]
+    fn a_blob_of_another_build_is_refused() {
+        let k = kernel_with_desc(&blob(64));
+        assert!(shape(&with_blob(&k, &blob(64)), SLOT).is_ok());
+        assert!(shape(&with_blob(&k, &blob(68)), SLOT).is_err(), "another length");
+        let mut other = blob(64);
+        let last = other.len() - 1;
+        other[last] ^= 1;
+        assert!(shape(&with_blob(&k, &other), SLOT).is_err(), "the same length, another body");
+    }
+
+    #[test]
+    fn an_image_without_a_descriptor_is_unaffected() {
+        assert_eq!(shape(&[0xE9; 100], SLOT).unwrap(), Shape::KernelOnly);
+        let mut zero = vec![0xE9; 100];
+        zero.extend([0u8; 48]);
+        assert_eq!(shape(&zero, SLOT).unwrap(), Shape::KernelOnly, "an all-zero descriptor names nothing");
     }
 }
