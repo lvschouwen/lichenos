@@ -18,6 +18,7 @@ use crate::sched::Kernel;
 use boot_core::flash::FlashRead;
 use lichen_abi::manifest::{Manifest, Origin};
 use lichen_kcore::elf;
+use lichen_kcore::health::Health;
 use lichen_kcore::life::LifeError;
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::svcsup::{index_of, retry_of, Ended, LoadFail, Retry, Start, Supervisor};
@@ -32,6 +33,10 @@ const DEFER_MS: u64 = 50;
 
 struct Svc {
     sup: Supervisor,
+    /// The health window for the boot's GOOD (#783, #791): `observe` after every poll, start and end.
+    health: Health,
+    /// The "GOOD withheld" line was printed.
+    withheld: bool,
     table: SysTable<'static>,
     /// The flash offset of the booted slot's bundle, and the room the slot has for it.
     bundle: u32,
@@ -84,8 +89,10 @@ pub(super) fn boot(k: &mut Kernel) {
     }
     let part = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize];
     let (bundle, room) = (part.offset + sysimg::BUNDLE_OFFSET, part.size.saturating_sub(sysimg::BUNDLE_OFFSET));
+    let sup = Supervisor::new(&table);
+    let health = Health::for_supervisor(&sup);
     // SAFETY: core 0 at boot, before any other use of SVC.
-    unsafe { *SVC.get() = Some(Svc { sup: Supervisor::new(&table), table, bundle, room, stage: None, staged: None }) };
+    unsafe { *SVC.get() = Some(Svc { sup, health, withheld: false, table, bundle, room, stage: None, staged: None }) };
     while let Some(s) = svc().and_then(|v| v.sup.next(now_ms())) {
         start_at_boot(k, s);
     }
@@ -113,6 +120,7 @@ fn start_at_boot(k: &mut Kernel, s: Start) {
 /// Core 0, every serve round: one due start, if any.
 pub(super) fn poll(l: &mut crate::smp::Link) {
     let Some(v) = svc() else { return };
+    v.health.observe(&v.sup, now_ms()); // the cadence contract: every round, well inside POLL_PERIOD_MAX_MS
     let Some(s) = v.sup.next(now_ms()) else { return };
     let Some(e) = entry(&s) else { return };
     // not yet when the place's last life is not reaped: no flash read, no hash (M1)
@@ -171,6 +179,7 @@ fn failed(s: &Start, name: &str, f: Fail) {
 /// that never started has no binding, so connects to it get ENOENT.
 fn end(e: Ended, name: &str, was_bound: bool) {
     let Some(v) = svc() else { return };
+    v.health.observe(&v.sup, now_ms());
     match e {
         Ended::Restarting(s) => {
             kprintln!("svc: {name} (service {s}) is down, restart due in {} ms", v.sup.restart_in(s, now_ms()))
@@ -195,6 +204,7 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
         if let Some(v) = svc() {
             v.staged = None;
             v.sup.started(service);
+            v.health.observe(&v.sup, now_ms());
         }
         kprintln!("svc: {name} up (service {service}, process {index})");
     } else {
@@ -233,6 +243,19 @@ fn id_index(v: &Svc, service: u16) -> Option<usize> {
         }
     }
     None
+}
+
+/// Core 0, `health`: whether the boot's GOOD may be written now (#783). True without services (empty table, load-ram).
+/// The one line it prints is the marker `tools/sysbundle.py gate-image` looks for: a kernel image with a `Service`
+/// entry in its table must carry it (#791), and the stand-in `svc` of the images without services does not.
+pub(super) fn may_confirm_good(now: u64) -> bool {
+    let Some(v) = svc() else { return true };
+    let ok = v.health.may_confirm_good(now);
+    if !ok && !v.withheld {
+        v.withheld = true;
+        kprintln!("svc.gate: GOOD withheld until every service has been alive for 10 s");
+    }
+    ok
 }
 
 /// Core 0: process `i` ended (any end), or core 1 refused its start.

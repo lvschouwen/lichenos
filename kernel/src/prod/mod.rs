@@ -47,8 +47,18 @@ mod svc {
     pub(super) fn poll(_: &mut Link) {}
     pub(super) fn on_service(_: &mut Link, _: usize, _: u32, _: u32) {}
     pub(super) fn on_end(_: usize) {}
+    #[cfg_attr(feature = "health-bench", allow(dead_code))]
+    pub(super) fn may_confirm_good(_: u64) -> bool {
+        true
+    }
 }
 pub(crate) mod system;
+
+/// `health`: whether the boot's GOOD may be written now (the service health window, #783).
+#[cfg_attr(feature = "health-bench", allow(dead_code))] // its bench confirms against a RAM copy, no service gate
+pub fn may_confirm_good(now: u64) -> bool {
+    svc::may_confirm_good(now)
+}
 
 pub use boot::run;
 #[cfg(feature = "gfx-bench")]

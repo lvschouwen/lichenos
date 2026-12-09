@@ -78,6 +78,7 @@ step "release build: esp32p4 sys-dev (the #757 settings dev image: setting get, 
 ./build.sh esp32p4 sys-dev
 step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the echo-svc and rogue-svc stand-ins in the bundle)"
 ./build.sh esp32p4 sys-bench
+./build.sh esp32p4 sys-bench-echo # echo-svc alone: the #791 GOOD row
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -350,19 +351,25 @@ if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 12 ] || ! cmp -s 
   echo "the prod system image table is not empty" >&2
   exit 1
 fi
-# The release lock (#783) reads the table EMBEDDED in each kernel image (exactly one per image), not a side file or
-# names: no image but kernel-sys-bench may hold a Service entry. The self-test is that kernel-sys-bench is refused (exit 1).
-python3 -I tools/sysbundle.py check-prod target/lichen/esp32p4/sysimg-prod.bin
+# The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
+# holds a Service entry must carry the gate (the supervisor's "svc.gate" line, which only the real `svc` has), and the
+# prod kernel and the sys-bench kernel must carry it whatever their tables say. Self-tests: the images with the stand-in
+# `svc` (c6-dev, health-bench) must be refused by `gate-image` (exit 1), and the unit tests build a Service table
+# without the gate.
 python3 -I tools/sysbundle.py check-prod-image $(for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 \
   kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 \
-  kernel-c6-dev kernel-compositor-bench kernel-sys-dev; do echo target/lichen/esp32p4/$k.bin; done)
-rc=0; python3 -I tools/sysbundle.py check-prod-image target/lichen/esp32p4/kernel-sys-bench.bin 2>/dev/null || rc=$?
-[ $rc -eq 1 ] || { echo "guard self-test failed: the release lock must refuse kernel-sys-bench's embedded table (exit 1, got $rc)" >&2; exit 1; }
+  kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-bench kernel-sys-bench-echo; do echo target/lichen/esp32p4/$k.bin; done)
+python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/kernel.bin target/lichen/esp32p4/kernel-sys-bench.bin \
+  target/lichen/esp32p4/kernel-sys-bench-echo.bin
+for k in kernel-c6-dev kernel-health-bench; do
+  rc=0; python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/$k.bin 2>/dev/null || rc=$?
+  [ $rc -eq 1 ] || { echo "guard self-test failed: gate-image must refuse $k (stand-in svc, exit 1, got $rc)" >&2; exit 1; }
+done
 # the flashable slot image: its kernel part is checked like the RAM image (the bundle follows at 0x40000), and the
 # bench's own check of a slot image (bundle header, bounds) accepts it
 python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-sys-bench.slot.bin
-echo "system stand-ins: only in kernel-sys-bench (prod table empty)"
+echo "system stand-ins: only in kernel-sys-bench (prod table empty), health gate in prod and sys-bench"
 
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.

@@ -6,12 +6,13 @@
 //! Pure state machine fed by the kernel's poll with the time it passes in; nothing here waits (invariant 12). A
 //! service the caller reports as alive also when fs answers "no card" counts as alive: the caller decides what
 //! alive means, this module only sees the ticks. A load-ram boot has no services and so builds `Health::new(0)`.
-
 //!
-//! Cadence contract (the kernel's poll, wired in the #783 W2 lane): `alive(i, now)` on every poll for each service
+//! Cadence contract (the kernel's poll, wired in #791): `alive(i, now)` on every poll for each service
 //! that is up, with a poll period under `POLL_PERIOD_MAX_MS`; fs answering "no card" still ticks. A kernel that
 //! ticks only on events, or polls slower than `MAX_TICK_GAP_MS`, never confirms (fails closed). An index outside
 //! the table (a lost `failed`, `bound` or `alive`) poisons the window for the rest of the boot.
+
+use crate::svcsup::Supervisor;
 
 /// The longest poll period the kernel may have; `MAX_TICK_GAP_MS` leaves room for two missed polls.
 pub const POLL_PERIOD_MAX_MS: u64 = 1_000;
@@ -85,6 +86,29 @@ impl Health {
     pub fn failed(&mut self, i: usize) {
         if let Some(s) = self.slot(i) {
             *s = Svc::Failed;
+        }
+    }
+
+    /// A window over the supervisor's services.
+    pub fn for_supervisor(sup: &Supervisor) -> Self {
+        Health::new(sup.services().count())
+    }
+
+    /// One look at the supervisor at `now`: the kernel calls it on every poll and straight after every start or end
+    /// it learns of. A failed or gone service is `failed`, a running one is `bound` the first time and `alive` after
+    /// that, anything else (waiting for its restart, starting) is `restarting`. This is the whole cadence contract:
+    /// a kernel that skips polls shows up as a tick gap (`MAX_TICK_GAP_MS`), never as GOOD.
+    pub fn observe(&mut self, sup: &Supervisor, now: u64) {
+        for (i, service) in sup.services() {
+            if sup.failed(service) {
+                self.failed(i);
+            } else if !sup.running(service) {
+                self.restarting(i);
+            } else if self.svc.get(i) == Some(&Svc::Down) {
+                self.bound(i, now);
+            } else {
+                self.alive(i, now);
+            }
         }
     }
 
