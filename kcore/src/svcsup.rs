@@ -126,6 +126,14 @@ impl Supervisor {
         self.end_of(service, now)
     }
 
+    /// `service`'s image is refused for good this boot (a hash, bundle, ELF or manifest check: the same bytes fail again):
+    /// `Failed` at once. A transient failure is `start_failed`.
+    pub fn give_up(&mut self, service: u16) -> Ended {
+        let Some(e) = self.by_service(service) else { return Ended::Unknown };
+        e.r.give_up();
+        Ended::Failed(service)
+    }
+
     /// Process `index` ended at `now`.
     pub fn ended(&mut self, index: usize, now: u64) -> Ended {
         let found = self.ents.iter().flatten().find(|e| index_of(e.ordinal as usize) == index).map(|e| e.service);
@@ -146,6 +154,11 @@ impl Supervisor {
     /// Whether `service` is down for good.
     pub fn failed(&self, service: u16) -> bool {
         self.ents.iter().flatten().any(|e| e.service == service && e.r.is_failed())
+    }
+
+    /// When `service`'s own next restart is due.
+    pub fn due_of(&self, service: u16) -> Option<u64> {
+        self.ents.iter().flatten().find(|e| e.service == service).and_then(|e| e.r.due())
     }
 
     /// The earliest restart time, for a timer.
