@@ -513,22 +513,25 @@ in_list() { local k=$1; shift; local x; for x in "$@"; do [ "$x" = "$k" ] && ret
 # kernel-kcold-bench.flash.elf is an intermediate (the ELF without its cold section, #793), not an image
 mapfile -t built < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | sed 's|.*/||; s|\.elf$||')
 [ ${#built[@]} -ge 17 ] || { echo "guard self-test failed: only ${#built[@]} kernel images found" >&2; exit 1; }
+class_bad=0
 for k in "${built[@]}"; do
   n=0
   in_list "$k" "${ram_run[@]}" && n=$((n + 1))
   in_list "$k" "${flash_only[@]}" && n=$((n + 1))
-  [ $n -eq 1 ] || { echo "$k is in $n of the ram_run and flash_only lists (want exactly one)" >&2; exit 1; }
+  [ $n -eq 1 ] || { echo "$k is in $n of the ram_run and flash_only lists (want exactly one)" >&2; class_bad=1; }
 done
 for k in "${ram_run[@]}" "${flash_only[@]}"; do
-  in_list "$k" "${built[@]}" || { echo "$k is classified but not built" >&2; exit 1; }
+  in_list "$k" "${built[@]}" || { echo "$k is classified but not built" >&2; class_bad=1; }
 done
 for k in "${ram_run[@]}"; do
-  python3 -I tools/v3_load_ram_check.py target/lichen/esp32p4/$k.bin >/dev/null || { echo "ram_run image $k is refused by the load-ram front door" >&2; exit 1; }
+  python3 -I tools/v3_load_ram_check.py target/lichen/esp32p4/$k.bin >/dev/null 2>&1 || { echo "ram_run image $k is refused by the load-ram front door" >&2; class_bad=1; }
 done
 for k in "${flash_only[@]}"; do
   rc=0; python3 -I tools/v3_load_ram_check.py target/lichen/esp32p4/$k.bin >/dev/null 2>&1 || rc=$?
-  [ $rc -eq 1 ] || { echo "flash_only image $k must be refused by the load-ram front door (exit 1, got $rc)" >&2; exit 1; }
+  [ $rc -eq 1 ] || { echo "flash_only image $k must be refused by the load-ram front door (exit 1, got $rc)" >&2; class_bad=1; }
 done
+# every mismatch is reported before the gate stops, so one run shows the whole picture
+[ $class_bad -eq 0 ] || exit 1
 echo "image classes: ${#ram_run[@]} load-ram, ${#flash_only[@]} flash-only, each built image in exactly one; the front door agrees"
 
 step "image check (RAM-only, inside the limits), both profiles"
