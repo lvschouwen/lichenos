@@ -509,7 +509,7 @@ step "every kernel image is either load-ram or flash-only (#797, #803)"
 # copies it, so the whole LOAD window holds), carries --prod and no --ram-run. Every kernel image built is in exactly one
 # list: a new or moved profile cannot silently lose its classification, and a list entry that is no longer built is an
 # error too. That the front door REFUSES a flash-only image is not asserted here: it refuses by size, and a marker in the
-# image for it is a follow-up (prod is refused by test, v3_load_ram_test.py).
+# image for it is the follow-up #806 (prod is refused by test, v3_load_ram_test.py).
 ram_run=(kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-compositor-bench kernel-crash-test kernel-crash-test-late kernel-c6-dev kernel-c6-link-bench)
 flash_only=(kernel kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64)
 in_list() { local k=$1; shift; local x; for x in "$@"; do [ "$x" = "$k" ] && return 0; done; return 1; }
