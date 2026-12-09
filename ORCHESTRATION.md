@@ -67,7 +67,7 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 
 ## Worktree pool (owner, 2026-12-07, #729)
 - Main owns the slots (`agent-wt`). At most 2 idle warm slots; add a slot only for a parallel lane. One owner per slot; `agent-wt done` right after the merge, then reuse the slot with `agent-wt reset`.
-- Keep the build caches: no routine `cargo clean`, no shared CARGO_TARGET_DIR and no sccache server across slots (contention, one slot's output served to another). ccache stays shared.
+- Keep the build caches: no routine `cargo clean`, no shared CARGO_TARGET_DIR. One sccache is shared by all slots (owner 12-09, #808); ccache stays shared.
 - Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; legacy v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB; ignored on purpose, #776) stay in slots that ran the v2 gate: the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
