@@ -22,6 +22,20 @@
 use crate::kprintln;
 use crate::platform::{self, hw};
 
+#[cfg(not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench")))]
+pub(crate) mod blk;
+/// The images that start no services (and c6-dev, which gives the SDMMC host to the C6 link) carry no card driver and no
+/// block service: their router answers SVC_CONNECT(BLK) as for any absent service.
+#[cfg(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))]
+pub(crate) mod blk {
+    pub type Blk = lichen_kcore::ipc::NoServices;
+    pub fn new() -> Blk {
+        lichen_kcore::ipc::NoServices
+    }
+    pub(in crate::prod) fn poll() {}
+    pub(in crate::prod) fn fs_started(_: u32) {}
+    pub(in crate::prod) fn fs_ended() {}
+}
 mod boot;
 #[cfg(feature = "compositor-bench")]
 mod compositor;
