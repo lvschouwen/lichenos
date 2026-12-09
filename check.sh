@@ -507,8 +507,8 @@ step "every kernel image is either load-ram or flash-only, and the front door ag
 # flash_only: flashed or slot-booted (the stage copies it, so the whole LOAD window holds), carries --prod and no --ram-run,
 # and tools/v3_load_ram_check.py must refuse it. Every kernel image built is in exactly one list: a new or moved profile
 # cannot silently lose its classification, and a list entry that is no longer built is an error too.
-ram_run=(kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-compositor-bench kernel-crash-test kernel-crash-test-late kernel-c6-dev)
-flash_only=(kernel kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64)
+ram_run=(kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-compositor-bench kernel-crash-test kernel-crash-test-late kernel-c6-dev kernel-c6-link-bench)
+flash_only=(kernel kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64)
 in_list() { local k=$1; shift; local x; for x in "$@"; do [ "$x" = "$k" ] && return 0; done; return 1; }
 # kernel-kcold-bench.flash.elf is an intermediate (the ELF without its cold section, #793), not an image
 mapfile -t built < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | sed 's|.*/||; s|\.elf$||')
@@ -544,7 +544,7 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   [ $k = kernel-kcold-bench ] && limit+=(--kcold)
   # Every image the bench loads by RAM must end inside the bound the ROM's RAM download leaves intact (#792, #800). The rest
   # (display/gfx-bench, sys-dev/-bench) are flashed or slot-booted; v3_load_ram_check.py refuses them
-  # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. crash-test(-late) and c6-dev end 0x70-0x1d0 under the bound: the gate, not the front door, catches their growth. kernel (prod) is slot-booted since #803: its table names the gfx service, which keeps the service start path (+2.9 KB) and ends it 0x808 past the bound, 0x4FF397C8; services only run from a slot, the stage copies it, so it carries --prod only and the front door refuses it as a RAM image (v3_load_ram_test.py). KCOLD (#793) may bring it back under the bound; --ram-run is then a convenience. The prod-derived bench hooks (crash-test, c6-dev) keep the empty table and their --ram-run. kernel-c6-link-bench (#794) is slot-booted like sys-dev: the stage copies it, so the old LOAD end holds and it carries --prod only; v3_load_ram_check.py refuses it at the front door.
+  # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. crash-test(-late) and c6-dev end 0x70-0x1d0 under the bound: the gate, not the front door, catches their growth. kernel (prod) is slot-booted since #803: its table names the gfx service, which keeps the service start path (+2.9 KB) and ends it 0x808 past the bound, 0x4FF397C8; services only run from a slot, the stage copies it, so it carries --prod only and the front door refuses it as a RAM image (v3_load_ram_test.py). KCOLD (#793) may bring it back under the bound; --ram-run is then a convenience. The prod-derived bench hooks (crash-test, c6-dev) keep the empty table and their --ram-run. kernel-c6-link-bench (#794) starts no services and needs nothing from a slot, and ends 0x190 under the bound (0x4FF38E30): it is a load-ram image with --ram-run.
   in_list "$k" "${ram_run[@]}" && limit+=(--ram-run)
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
