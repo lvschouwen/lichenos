@@ -4,6 +4,7 @@
     kcold_pack.py blob  <kernel.elf> <blob.bin> [<desc.bin>]   dump .text.kcold into a blob (+ the 48-byte descriptor)
     kcold_pack.py patch <kernel.elf> <desc.bin> <out.elf>      write the descriptor into the ELF's .lichen.kcold section
     kcold_pack.py slot  <kernel.bin> <blob.bin> <out.bin>      the flashable slot image: the kernel image, 0xFF up to SLOT_OFFSET, the blob
+    kcold_pack.py verify-slot <slot.bin> <kernel.elf>          the blob in the slot image is the one the image's own descriptor names
     kcold_pack.py check <blob.bin>                             parse and verify a blob
 
 The blob is a 256-byte header (magic LKCD, version, entry count, body length, SHA-256 of the header with its hash field
@@ -142,6 +143,36 @@ def slot_image(kernel: bytes, blob: bytes) -> bytes:
     return kernel.ljust(SLOT_OFFSET, b"\xff") + blob
 
 
+def image_bytes_at(slot: bytes, addr: int, n: int) -> bytes:
+    """`n` bytes of the ESP image at the link address `addr` (walks its segment table)."""
+    if slot[0] != 0xE9:
+        raise PackError("not an esptool image")
+    off = 24
+    for _ in range(slot[1]):
+        seg_addr, size = struct.unpack_from("<II", slot, off)
+        if seg_addr <= addr and addr + n <= seg_addr + size:
+            return slot[off + 8 + addr - seg_addr:off + 8 + addr - seg_addr + n]
+        off += 8 + size
+    raise PackError(f"no image segment holds {addr:#x}")
+
+
+def verify_slot(slot: bytes, elf: bytes) -> int:
+    """The descriptor as the booted image carries it must name exactly the blob at SLOT_OFFSET of the slot image."""
+    secs, _ = elf_parts(elf)
+    sec = secs.get(DESC_SECTION)
+    if not sec:
+        raise PackError("the ELF has no descriptor section")
+    desc = image_bytes_at(slot, sec[2], DESC_LEN)
+    if desc[:4] != DESC_MAGIC:
+        raise PackError("the image's descriptor is not patched")
+    length = struct.unpack_from("<I", desc, 4)[0]
+    blob = slot[SLOT_OFFSET:SLOT_OFFSET + length]
+    if len(blob) != length or hashlib.sha256(blob).digest() != desc[16:48]:
+        raise PackError("the blob in the slot image is not the one the image's descriptor names")
+    parse_blob(blob)
+    return length
+
+
 def main(argv):
     try:
         if argv[1:2] == ["blob"] and len(argv) in (4, 5):
@@ -157,6 +188,9 @@ def main(argv):
             open(argv[4], "wb").write(patch_descriptor(open(argv[2], "rb").read(), open(argv[3], "rb").read()))
         elif argv[1:2] == ["slot"] and len(argv) == 5:
             open(argv[4], "wb").write(slot_image(open(argv[2], "rb").read(), open(argv[3], "rb").read()))
+        elif argv[1:2] == ["verify-slot"] and len(argv) == 4:
+            n = verify_slot(open(argv[2], "rb").read(), open(argv[3], "rb").read())
+            print(f"kcold_pack: slot image carries the {n}-byte blob its descriptor names")
         elif argv[1:2] == ["check"] and len(argv) == 3:
             print(f"kcold_pack: ok, {len(parse_blob(open(argv[2], 'rb').read()))} entries")
         else:

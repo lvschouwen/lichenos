@@ -540,7 +540,7 @@ impl Link {
     /// Send `op` and wait up to `ms` for its own reply: a reply to an earlier, timed-out call is dropped and counted,
     /// so one timeout does not shift every later answer by one (review L1). Requests from core 1 (OP_SYS, #619) that
     /// arrive meanwhile are served (`services`), and whatever the services still hold is settled before it returns.
-    #[cfg(feature = "check")]
+    #[cfg(any(feature = "check", feature = "kcold"))]
     pub fn call(&mut self, op: u32, a: [u32; 6], ms: u64) -> Option<Msg> {
         let deadline = hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000);
         let seq = self.next_seq();

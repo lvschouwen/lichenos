@@ -199,6 +199,7 @@ else
       # The cold code is not part of the ESP image: it goes into the blob at the slot's KCOLD offset (kcore kcold), bound to
       # the image by the descriptor patched into the ELF (the hash is of code linked against this very ELF). The .elf keeps
       # the cold section for symbols and checks; the image is made from a copy without it.
+      rm -f "$OUT/$3.kcold.blob" "$OUT/$3.kcold.desc" # a stale blob must not pass the -s test below
       python3 -I tools/kcold_pack.py blob "$OUT/$3.elf" "$OUT/$3.kcold.blob" "$OUT/$3.kcold.desc"
       [ -s "$OUT/$3.kcold.blob" ] || { echo "kernel $1: the kcold profile has no cold code" >&2; exit 1; }
       python3 -I tools/kcold_pack.py patch "$OUT/$3.elf" "$OUT/$3.kcold.desc" "$OUT/$3.elf.patched"

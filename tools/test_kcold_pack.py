@@ -125,6 +125,21 @@ class ElfTests(unittest.TestCase):
         with self.assertRaises(kp.PackError):
             kp.slot_image(b"", bytes(kp.SLOT_SIZE - kp.SLOT_OFFSET + 1))
 
+    def test_verify_slot_ties_the_slot_blob_to_the_descriptor_in_the_image(self):
+        blob = kp.build_blob(body(30), [0])
+        desc = kp.descriptor(blob)
+        elf = mini_elf({b".lichen.kcold": (0x4FF30000, desc)})
+        # an ESP image of one segment holding the descriptor
+        img = bytes([0xE9, 1]) + bytes(22) + struct.pack("<II", 0x4FF30000, 48) + desc
+        slot = kp.slot_image(img, blob)
+        self.assertEqual(kp.verify_slot(slot, elf), len(blob))
+        bad = bytearray(slot)
+        bad[kp.SLOT_OFFSET + 270] ^= 1
+        with self.assertRaises(kp.PackError):
+            kp.verify_slot(bytes(bad), elf)
+        with self.assertRaises(kp.PackError):
+            kp.verify_slot(kp.slot_image(bytes([0xE9, 1]) + bytes(22) + struct.pack("<II", 0x4FF30000, 48) + bytes(48), blob), elf)
+
 
 if __name__ == "__main__":
     unittest.main()

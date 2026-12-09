@@ -205,3 +205,15 @@ fn the_in_place_install_refuses_a_wrong_descriptor_header_or_placed_body() {
     let fp = super::plan(&fd, &forged[..HEADER_LEN]).unwrap();
     assert_eq!(verify_placed(&fd, &forged[..HEADER_LEN], &fp, &forged[HEADER_LEN..]), Err(Error::Hash));
 }
+
+#[test]
+fn the_boot_installs_nothing_while_psram_is_down_or_there_is_no_slot_or_no_descriptor() {
+    let bytes = blob(&body(400), &[0]);
+    let d = desc_of(&bytes);
+    assert_eq!(start(true, Ok(d), true), Start::Go(d));
+    assert_eq!(start(false, Ok(d), true), Start::Refused("PSRAM not up"), "no copy into an unmapped region");
+    assert_eq!(start(true, Ok(d), false), Start::NoSlot);
+    assert_eq!(start(false, Ok(d), false), Start::NoSlot);
+    assert_eq!(start(true, Ok(Desc::None), true), Start::NoDescriptor);
+    assert_eq!(start(true, Err(Error::Header), true), Start::Refused("descriptor malformed"));
+}
