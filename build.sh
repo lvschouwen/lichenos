@@ -178,7 +178,6 @@ else
   # #630 brings the real services; only the sys-bench profile names the stand-ins. Images are built before the kernel.
   SYSTABLE=$PWD/$OUT/sysimg-prod.bin
   python3 -I tools/sysbundle.py empty "$SYSTABLE"
-  python3 -I tools/sysbundle.py check-prod "$SYSTABLE" # the release lock (#783): a prod table holds no Service entry
   # The kernel hashes system images (#782): the compact soft SHA-256, about a quarter of the default's code size (the
   # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
   kernel() { # profile features output-name
@@ -217,8 +216,16 @@ else
       kernel sys-bench esp32p4 kernel-sys-bench
       python3 -I tools/sysbundle.py pack apps/sys-bench.json "$OUT" "$OUT/kernel-sys-bench.bin" "$OUT/kernel-sys-bench.slot.bin"
       echo "slot image: $OUT/kernel-sys-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench.slot.bin") bytes)" ;;
+    sys-bench-echo)
+      # echo-svc alone (#791): the health window can confirm GOOD (sys-bench has the rogue, which never lets it)
+      slink echo-svc 4
+      SYSTABLE=$PWD/$OUT/sysimg-bench-echo.bin
+      python3 -I tools/sysbundle.py table apps/sys-bench-echo.json "$OUT" "$SYSTABLE"
+      kernel sys-bench-echo esp32p4 kernel-sys-bench-echo
+      python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin"
+      echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, sys-dev or sys-bench)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, sys-dev, sys-bench or sys-bench-echo)" >&2; exit 2 ;;
   esac
 fi

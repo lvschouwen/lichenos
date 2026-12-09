@@ -92,28 +92,42 @@ class Tables(unittest.TestCase):
             sb.load_images(d / "spec.json", d)
 
 
-class ReleaseLock(unittest.TestCase):
-    """#783: a prod table with a Service entry is refused; the empty prod table passes."""
+class HealthGate(unittest.TestCase):
+    """#791: a table with a Service entry needs the health gate in its image; the empty table needs none."""
 
-    def test_a_prod_table_with_a_service_entry_fails_and_the_empty_one_passes(self):
-        d = spec_dir([("a", elf(0), {})])
-        out = d / "t.bin"
-        self.assertEqual(sb.main(["x", "table", "--prod", str(d / "spec.json"), str(d), str(out)]), 1)
-        self.assertFalse(out.exists())
-        imgs = sb.load_images(d / "spec.json", d)
-        sb.layout(imgs)
-        (d / "bench.bin").write_bytes(sb.table_bytes(imgs))
-        self.assertEqual(sb.main(["x", "check-prod", str(d / "bench.bin")]), 1)
-        self.assertEqual(sb.main(["x", "table", str(d / "spec.json"), str(d), str(d / "free.bin")]), 0)  # bench: free
-        (d / "prod.bin").write_bytes(sb.table_bytes([]))
-        self.assertEqual(sb.main(["x", "check-prod", str(d / "prod.bin")]), 0)
+    def kernel(self, table, extra=b""):
+        return b"\xe9" + bytes(50) + table + bytes(20) + extra
 
-    def test_a_core_app_only_prod_table_passes(self):
+    def table(self, role):
         d = spec_dir([("a", elf(0), {})])
         s = json.loads((d / "spec.json").read_text())
-        s["images"][0].update(role="coreapp", service=0)
+        if role == "coreapp":
+            s["images"][0].update(role="coreapp", service=0)
         (d / "spec.json").write_text(json.dumps(s))
-        self.assertEqual(sb.main(["x", "table", "--prod", str(d / "spec.json"), str(d), str(d / "t.bin")]), 0)
+        imgs = sb.load_images(d / "spec.json", d)
+        sb.layout(imgs)
+        return sb.table_bytes(imgs)
+
+    def check(self, image, name="k.bin"):
+        p = pathlib.Path(tempfile.mkdtemp()) / name
+        p.write_bytes(image)
+        return sb.main(["x", "check-prod-image", str(p)]), sb.main(["x", "gate-image", str(p)])
+
+    def test_a_service_table_without_the_gate_fails(self):
+        self.assertEqual(self.check(self.kernel(self.table("service")))[0], 1)
+
+    def test_a_service_table_with_the_gate_passes(self):
+        k = self.kernel(self.table("service"), sb.GATE_TEXT)
+        self.assertEqual(self.check(k), (0, 0))
+
+    def test_an_empty_or_core_app_table_needs_no_gate_but_the_prod_kernel_must_have_it(self):
+        for t in (sb.table_bytes([]), self.table("coreapp")):
+            self.assertEqual(self.check(self.kernel(t)), (0, 1))  # fine as a table, but gate-image refuses it
+            self.assertEqual(self.check(self.kernel(t, sb.GATE_TEXT)), (0, 0))
+
+    def test_the_prod_table_generator_no_longer_refuses_services(self):
+        d = spec_dir([("a", elf(0), {})])
+        self.assertEqual(sb.main(["x", "table", str(d / "spec.json"), str(d), str(d / "t.bin")]), 0)
 
 
 class Embedded(unittest.TestCase):

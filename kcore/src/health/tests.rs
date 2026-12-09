@@ -191,3 +191,109 @@ fn gone_and_failed_restarters_map_to_failed() {
     tick(&mut h, 0, 1_000, 30_000);
     assert!(!h.may_confirm_good(30_000));
 }
+
+mod cadence {
+    //! The kernel-level cadence test (#791): the kernel's poll and its end/start reports drive a real `Supervisor`
+    //! and `Health::observe`, the same calls `kernel/src/prod/svc.rs` makes.
+    extern crate std;
+    use super::super::*;
+    use crate::sysimg::{SysTable, ENTRY_LEN, MAGIC};
+    use sha2::{Digest, Sha256};
+    use std::vec::Vec;
+
+    fn table(restart: &[u8]) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(&MAGIC);
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&(restart.len() as u16).to_le_bytes());
+        t.extend_from_slice(&(ENTRY_LEN as u16).to_le_bytes());
+        t.extend_from_slice(&[0, 0]);
+        for (n, r) in restart.iter().enumerate() {
+            let mut e = [0u8; ENTRY_LEN];
+            e[0] = b'a' + n as u8;
+            e[20..24].copy_from_slice(&4u32.to_le_bytes());
+            e[24..56].copy_from_slice(&Sha256::digest(b"abcd"));
+            (e[56], e[57]) = (1, n as u8);
+            e[58..60].copy_from_slice(&(3 + n as u16).to_le_bytes());
+            (e[80], e[81]) = (*r, 1);
+            t.extend_from_slice(&e);
+        }
+        t
+    }
+
+    /// Both services started at 2 s and bound; the poll runs every `period` ms until `until`. Returns the first
+    /// time `may_confirm_good` held.
+    fn run(period: u64, until: u64, restart_at: Option<u64>) -> Option<u64> {
+        let b = table(&[1, 1]);
+        let t = SysTable::parse(&b).unwrap();
+        let mut sup = Supervisor::new(&t);
+        let mut h = Health::for_supervisor(&sup);
+        while sup.next(2_000).is_some() {}
+        sup.started(3);
+        sup.started(4);
+        h.observe(&sup, 2_000);
+        let mut now = 2_000;
+        let mut restarted = false;
+        while now <= until {
+            now += period;
+            if restart_at.is_some_and(|r| now >= r) && !restarted {
+                restarted = true;
+                sup.ended(crate::svcsup::index_of(1), now);
+                h.observe(&sup, now); // the end hook
+            }
+            if let Some(s) = sup.next(now) {
+                sup.started(s.service);
+                h.observe(&sup, now); // the start hook
+            }
+            h.observe(&sup, now);
+            if h.may_confirm_good(now) {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_poll_every_second_confirms_ten_seconds_after_the_starts() {
+        assert_eq!(run(1_000, 30_000, None), Some(12_000));
+        assert_eq!(run(250, 30_000, None), Some(12_000));
+    }
+
+    #[test]
+    fn a_poll_slower_than_the_gap_never_confirms() {
+        assert_eq!(run(MAX_TICK_GAP_MS + 1_000, 120_000, None), None);
+    }
+
+    #[test]
+    fn a_restart_resets_the_window_and_the_kernel_waits_for_a_whole_new_one() {
+        // service 1 ends at 9 s (poll grid 1 s), restarts after 1 s of backoff, the window runs from the restart
+        let at = run(1_000, 60_000, Some(9_000)).unwrap();
+        assert!(at >= 9_000 + 1_000 + WINDOW_MS, "{at}");
+    }
+
+    #[test]
+    fn a_service_that_never_restarts_never_confirms() {
+        let b = table(&[0, 1]); // service 0 is Restart::Never
+        let t = SysTable::parse(&b).unwrap();
+        let mut sup = Supervisor::new(&t);
+        let mut h = Health::for_supervisor(&sup);
+        while sup.next(0).is_some() {}
+        sup.started(3);
+        sup.started(4);
+        sup.ended(crate::svcsup::index_of(0), 500);
+        for now in (1..=60).map(|s| s * 1_000) {
+            h.observe(&sup, now);
+        }
+        assert!(!h.may_confirm_good(60_000));
+    }
+
+    #[test]
+    fn a_table_without_services_confirms_at_once() {
+        let b = table(&[]);
+        let t = SysTable::parse(&b).unwrap();
+        let sup = Supervisor::new(&t);
+        let mut h = Health::for_supervisor(&sup);
+        h.observe(&sup, 0);
+        assert!(h.may_confirm_good(0));
+    }
+}

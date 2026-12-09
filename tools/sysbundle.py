@@ -6,10 +6,10 @@
     sysbundle.py empty  <table.bin>
     sysbundle.py place  <n>                  (prints "text data text_len data_len" of system place n, absolute addresses)
     sysbundle.py places                      (prints the number of system places)
-    sysbundle.py table --prod <spec.json> <elf-dir> <table.bin>   (refused if any entry is a Service)
-    sysbundle.py check-prod <table.bin>                           (the gate: a prod table holds no Service entry)
-    sysbundle.py check-prod-image <kernel.bin>...                 (the same on the table EMBEDDED in each kernel image:
-                                                                   exactly one LSIT table per image, none a Service)
+    sysbundle.py check-prod-image <kernel.bin>...                 (the health gate, #783/#791: the table EMBEDDED in each
+                                                                   kernel image (exactly one LSIT table) may hold a
+                                                                   Service entry only if the image carries the gate)
+    sysbundle.py gate-image <kernel.bin>...                       (each image carries the gate, whatever its table says)
 
 The spec lists the images (an empty list is the prod bundle: no images, no bundle in the slot image):
 
@@ -221,10 +221,21 @@ def slot_image(kernel: bytes, images: list) -> bytes:
     return kernel.ljust(BUNDLE_OFFSET, b"\xff") + bundle_bytes(images)
 
 
-def release_lock(role_bytes: list) -> None:
-    """THE release lock (#783): a prod table holds no Service-role entry. #783 removes this function and its two calls."""
+# The line the real service supervisor (kernel/src/prod/svc.rs `may_confirm_good`) prints when it withholds GOOD. It
+# exists only in an image whose `confirm_good` asks the health window; the stand-in `svc` of the images without
+# services (test-apps, c6-dev) does not have it, so its presence is the gate's marker (#791).
+GATE_TEXT = b"svc.gate: GOOD withheld"
+
+
+def require_gate(image: bytes, what: str = "the kernel image") -> None:
+    if GATE_TEXT not in image:
+        raise PackError(f"{what} has no health gate (a flash boot would confirm GOOD without its services being up)")
+
+
+def release_gate(role_bytes: list, image: bytes) -> None:
+    """The release lock's replacement (#791): a table with a Service-role entry needs the health gate in its image."""
     if any(r == 1 for r in role_bytes):
-        raise PackError("a prod table may not hold a Service entry until #783 lifts the release lock")
+        require_gate(image, "an image whose table holds a Service entry")
 
 
 def table_roles(t: bytes) -> list:
@@ -258,19 +269,17 @@ def main(argv: list) -> int:
         if argv[1:2] == ["check-prod-image"] and len(argv) >= 3:
             for f in argv[2:]:
                 try:
-                    release_lock(table_roles(embedded_table(pathlib.Path(f).read_bytes())))
+                    image = pathlib.Path(f).read_bytes()
+                    release_gate(table_roles(embedded_table(image)), image)
                 except PackError as e:
                     raise PackError(f"{f}: {e}")
             return 0
-        if argv[1:3] == ["table", "--prod"] and len(argv) == 6:
-            imgs = load_images(pathlib.Path(argv[3]), pathlib.Path(argv[4]))
-            layout(imgs)
-            t = table_bytes(imgs)
-            release_lock(table_roles(t))
-            pathlib.Path(argv[5]).write_bytes(t)
-            return 0
-        if argv[1:2] == ["check-prod"] and len(argv) == 3:
-            release_lock(table_roles(pathlib.Path(argv[2]).read_bytes()))
+        if argv[1:2] == ["gate-image"] and len(argv) >= 3:
+            for f in argv[2:]:
+                try:
+                    require_gate(pathlib.Path(f).read_bytes())
+                except PackError as e:
+                    raise PackError(f"{f}: {e}")
             return 0
         if argv[1:2] == ["empty"] and len(argv) == 3:
             pathlib.Path(argv[2]).write_bytes(table_bytes([]))

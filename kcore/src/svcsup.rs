@@ -153,6 +153,11 @@ impl Supervisor {
         self.ents.iter().flatten().filter_map(|e| e.r.due()).min()
     }
 
+    /// The services in ordinal order: (ordinal, service id).
+    pub fn services(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
+        self.ents.iter().flatten().map(|e| (e.ordinal as usize, e.service))
+    }
+
     /// Whether `service` runs now.
     pub fn running(&self, service: u16) -> bool {
         self.ents.iter().flatten().any(|e| e.service == service && e.r.state() == State::Running)
