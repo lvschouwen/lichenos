@@ -666,6 +666,16 @@ impl Palloc {
         Ok(self.drop_slot(i, s))
     }
 
+    /// Give an SHM object's block back, zeroed (#792): only a live kernel block of this generation that was made for SHM
+    /// (`Purpose::ShmObject`). Any other handle (stale, an app's, a bench block, one made for something else) is
+    /// `BadHandle` and nothing changes, so a wrong or repeated notice from the holder hart can never free anything.
+    pub fn free_shm(&mut self, h: Handle, s: &mut dyn Scrub) -> Result<bool, Error> {
+        match self.kernel_block(h) {
+            Some(b) if b.purpose == Purpose::ShmObject => self.free_kernel(h, s),
+            _ => Err(Error::BadHandle),
+        }
+    }
+
     /// The live kernel block `h`.
     pub fn kernel_block(&self, h: Handle) -> Option<Block> {
         self.kernel_slot(h).and_then(|i| self.slots[i].get())

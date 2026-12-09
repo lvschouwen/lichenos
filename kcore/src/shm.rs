@@ -243,8 +243,13 @@ impl<const P: usize> Shm<P> {
             };
         };
         let o = self.obj[i];
-        let undo = |s: &mut Self| {
-            s.charged[owner] = s.charged[owner].saturating_sub(o.len);
+        // The creator's charge comes off only while the creator is the process that made the object (`Pending`): an
+        // `Orphan`'s creator ended, `release_proc` zeroed its charge, and the place may hold a new process by now, whose
+        // charge must not be touched. Only the system total follows an orphan's block.
+        let undo = |s: &mut Self, own: bool| {
+            if own {
+                s.charged[owner] = s.charged[owner].saturating_sub(o.len);
+            }
             s.total = s.total.saturating_sub(o.len);
             s.obj[i] = FREE;
         };
@@ -259,20 +264,19 @@ impl<const P: usize> Shm<P> {
             (State::Pending, Err(e)) => {
                 // the handle was made by `create_begin`: it goes (its reference with it)
                 h.remove(owner, o.handle as usize);
-                undo(self);
+                undo(self, true);
                 Finish::Failed(e)
             }
             (_, Ok((token, base))) => {
-                // the creator's handle went with its process: nobody holds the object, so it is dead at once and keeps
-                // its charge until the memory is back (`reap`), like any object whose last handle closed
-                self.obj[i].state = State::Dead;
-                self.obj[i].token = token;
-                self.obj[i].base = base;
-                self.obj[i].handle = 0;
+                // The creator's handle went with its process: nobody holds the object, so it is dead at once. It keeps
+                // its place in the system total until the memory is back (`reap`), like any object whose last handle
+                // closed, and it belongs to nobody: no process's charge follows it.
+                let d = &mut self.obj[i];
+                (d.state, d.creator, d.token, d.base, d.handle) = (State::Dead, NOBODY, token, base, 0);
                 Finish::Gone
             }
             (_, Err(_)) => {
-                undo(self);
+                undo(self, false);
                 Finish::Gone
             }
         }
