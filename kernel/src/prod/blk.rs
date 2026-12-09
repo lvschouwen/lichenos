@@ -139,7 +139,7 @@ fn claim(d: &mut Driver) -> bool {
     let (Ok(table), Ok(bounce)) =
         (map.buf(t, sdmmc::TABLE_BYTES, sdmmc::DMA_ALIGN), map.buf(b, sdcard::BLOCK, sdmmc::DMA_ALIGN))
     else {
-        kprintln!("blk: off: dma buf");
+        off(1);
         return false;
     };
     // SAFETY: core 0's serve loop, outside any trap handler; nothing else drives the SDMMC in this image (c6-dev,
@@ -148,18 +148,18 @@ fn claim(d: &mut Driver) -> bool {
         Some(Ok(h)) => d.host = Some(h),
         Some(Err(e)) => {
             let _ = e;
-            kprintln!("blk: off: init");
+            off(2);
             return false;
         }
         None => {
-            kprintln!("blk: off: host claimed");
+            off(3);
             return false;
         }
     }
     d.bounce = Some(bounce);
     if let Err(e) = sdcard::route_pins() {
         let _ = e;
-        kprintln!("blk: off: pads");
+        off(4);
         return false;
     }
     let mut wait = |us: u32| {
@@ -193,7 +193,7 @@ fn step(d: &mut Driver, now: u64) {
         }
         sdcard::Step::Failed(e) => {
             if h.is_dead() {
-                kprintln!("blk: off: dead {}", code(e));
+                off(10 + code(e));
                 d.phase = Phase::Off;
                 return;
             }
@@ -209,6 +209,12 @@ fn step(d: &mut Driver, now: u64) {
             d.next = now + RETRY_MS * 1000;
         }
     }
+}
+
+/// The card stays off this boot: one line, the reason a number (1 DMA buffer, 2 host init, 3 host claimed, 4 pads, 10 + `code` the
+/// host died).
+fn off(why: u32) {
+    kprintln!("blk: off {why}");
 }
 
 /// A card error as a small number for the log (the error's own Debug text costs its variant names in the loaded image's
@@ -282,7 +288,6 @@ impl Host for Board {
     }
     fn reprobe(&mut self) {
         let d = drv();
-        kprintln!("blk: reprobe");
         if d.phase != Phase::Off {
             d.phase = Phase::Idle;
             d.last = Last::None;
@@ -307,15 +312,17 @@ fn svc() -> &'static mut BlkSvc<Board> {
 // resident side reaches it only through these three entries. The kernel window (#740) has no room for the driver
 // otherwise: it is about 15 KB of text. The module exists only with the `blk` feature (`prod/mod.rs`): prod's. Every other image
 // has the stub and no card.
-crate::kcold_fn!(2, __kcold_entry_2, call_cold(c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
-    // SAFETY: `ColdBlk::call` passes its own live arguments, valid for this call; core 0 alone.
-    unsafe { *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false) }
+crate::kcold_fn!(2, __kcold_entry_2, call_cold(closed: bool, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
+    // SAFETY: `ColdBlk` passes its own live arguments, valid for this call; core 0 alone.
+    unsafe {
+        if closed {
+            svc().closed(id::BLK, &*c)
+        } else {
+            *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false)
+        }
+    }
 });
-crate::kcold_fn!(3, __kcold_entry_3, closed_cold(c: *const ConnInfo) -> () {
-    // SAFETY: as above.
-    svc().closed(id::BLK, unsafe { &*c })
-});
-crate::kcold_fn!(4, __kcold_entry_4, poll_cold() -> () { poll_driver() });
+crate::kcold_fn!(3, __kcold_entry_3, poll_cold() -> () { poll_driver() });
 
 /// One serve pass: the card's next bring-up step when it is due (cold code; `NotReady` before the install: no card yet).
 pub(super) fn poll() {
@@ -350,14 +357,15 @@ impl Services for ColdBlk {
         }
         let mut out = SvcOut::Fail(err::ENODEV);
         // not installed (a load-ram boot, a refused blob): no card to serve
-        let _ = call_cold(c, buf, len, &mut out);
+        let _ = call_cold(false, c, buf, len, &mut out);
         out
     }
     fn cancel(&mut self, _s: u16, _p: usize) -> Moved {
         Moved::NONE
     }
     fn closed(&mut self, _s: u16, c: &ConnInfo) {
-        let _ = closed_cold(c);
+        let mut none = SvcOut::Fail(err::ENODEV);
+        let _ = call_cold(true, c, core::ptr::null_mut(), 0, &mut none);
     }
     fn rejected(&mut self, _s: u16, _give: Moved) {}
     fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
