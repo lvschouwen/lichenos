@@ -312,21 +312,25 @@ fn svc() -> &'static mut BlkSvc<Board> {
 // resident side reaches it only through these three entries. The kernel window (#740) has no room for the driver
 // otherwise: it is about 15 KB of text. The module exists only with the `blk` feature (`prod/mod.rs`): prod's. Every other image
 // has the stub and no card.
-crate::kcold_fn!(2, __kcold_entry_2, call_cold(closed: bool, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
-    // SAFETY: `ColdBlk` passes its own live arguments, valid for this call; core 0 alone.
+/// What a cold entry call asks.
+const OP_CALL: u32 = 0;
+const OP_CLOSED: u32 = 1;
+const OP_POLL: u32 = 2;
+
+crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
+    // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
     unsafe {
-        if closed {
-            svc().closed(id::BLK, &*c)
-        } else {
-            *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false)
+        match op {
+            OP_CALL => *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false),
+            OP_CLOSED => svc().closed(id::BLK, &*c),
+            _ => poll_driver(),
         }
     }
 });
-crate::kcold_fn!(3, __kcold_entry_3, poll_cold() -> () { poll_driver() });
 
 /// One serve pass: the card's next bring-up step when it is due (cold code; `NotReady` before the install: no card yet).
 pub(super) fn poll() {
-    let _ = poll_cold();
+    let _ = cold(OP_POLL, core::ptr::null(), core::ptr::null_mut(), 0, core::ptr::null_mut());
 }
 
 /// The block service for the router's table: a resident shell over the cold entries.
@@ -357,15 +361,14 @@ impl Services for ColdBlk {
         }
         let mut out = SvcOut::Fail(err::ENODEV);
         // not installed (a load-ram boot, a refused blob): no card to serve
-        let _ = call_cold(false, c, buf, len, &mut out);
+        let _ = cold(OP_CALL, c, buf, len, &mut out);
         out
     }
     fn cancel(&mut self, _s: u16, _p: usize) -> Moved {
         Moved::NONE
     }
     fn closed(&mut self, _s: u16, c: &ConnInfo) {
-        let mut none = SvcOut::Fail(err::ENODEV);
-        let _ = call_cold(true, c, core::ptr::null_mut(), 0, &mut none);
+        let _ = cold(OP_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
     }
     fn rejected(&mut self, _s: u16, _give: Moved) {}
     fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
