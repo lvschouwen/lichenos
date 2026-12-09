@@ -49,7 +49,8 @@ if [ -n "$agent_id" ]; then
   trusted2=''
   case $common in /*/.git) trusted2=${common%/.git}/tools/agent-bench.sh ;; esac
   wrapper_re='^(/[A-Za-z0-9_./-]+)( +[A-Za-z0-9_./+:=@%,-]+)* *$'
-  # #732: agent-bench.sh alone may carry quoted c6 bench words, each exactly one of the four (plus `c6 log <1..120>`, #735) and only as the value
+  # #732: agent-bench.sh alone may carry quoted c6 bench words, each exactly one of the four (plus `c6 log <1..120>`, #735;
+  # `c6link <verb> <numbers>` and `svckill <n>`, #794) and only as the value
   # of --send; each is swapped for a plain placeholder, so the plain-argument check below still judges the rest.
   # Every swap matches the exact literal with a space on both sides (a trailing space is appended once), so the
   # occurrence found is the one replaced and nothing can be glued onto a word (rev-732-guard L1)
@@ -64,6 +65,12 @@ if [ -n "$agent_id" ]; then
     # same way: the match is the whole quoted value with a space on both sides, so nothing can be glued on
     logre=' --send "c6 log (120|1[01][0-9]|[1-9][0-9]?)" '
     while [[ $wcmd =~ $logre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #794 (owner 12-09): the c6-link-bench `c6link` verbs with numeric arguments only (they go over SDIO to the C6,
+    # never on air), and `svckill <n>` of the dev images (#797); swapped the same way, whole quoted value only
+    linkre=' --send "c6link (start|reset|status|burst [0-9]{1,5}|echo( [0-9]{1,5}){1,4}|diag [0-9]{1,3}( [0-9]{1,5}){0,4}|bl get|bl set [0-9]{1,3} [0-9]{1,3})" '
+    while [[ $wcmd =~ $linkre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    killre=' --send "svckill [0-9]{1,5}" '
+    while [[ $wcmd =~ $killre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
   fi
   if [ -n "$trusted2" ] && [[ $wcmd =~ $wrapper_re ]] && [ "${BASH_REMATCH[1]}" = "$trusted2" ]; then
     finish
