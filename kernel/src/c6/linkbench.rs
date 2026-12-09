@@ -28,6 +28,11 @@ compile_error!("c6-link-bench and c6-dev both read UART0: build them as separate
 const RX_BURST: usize = 64;
 /// The pause after a failed bus step or card init before the next try (the C6's firmware needs ~700 ms to come up).
 const RETRY_US: u64 = c6sdio::BOOT_WAIT_US;
+/// Consecutive failures double the pause up to `RETRY_US << BACKOFF_MAX` (11 s), so a dead C6 is not re-enumerated (up
+/// to 2.2 s blocking each time) every 700 ms.
+const BACKOFF_MAX: u8 = 4;
+/// The longest burst the console takes (the session caps it too).
+const BURST_CAP: u16 = 1000;
 /// A packet buffer: the longest frame, whole DMA lines.
 const PKT_LEN: usize = 1536;
 const SCRATCH_LEN: usize = 64;
@@ -39,7 +44,7 @@ struct Aligned<const N: usize>([u8; N]);
 static PKT: Global<Aligned<PKT_LEN>> = Global::new(Aligned([0; PKT_LEN]));
 static SCRATCH: Global<Aligned<SCRATCH_LEN>> = Global::new(Aligned([0; SCRATCH_LEN]));
 static SESSION: Global<Session> = Global::new(Session::new(0x6C6C_0794));
-static BUS: Global<BusState> = Global::new(BusState { running: false, card_ok: false, retry_at: 0 });
+static BUS: Global<BusState> = Global::new(BusState { running: false, card_ok: false, retry_at: 0, fails: 0 });
 /// The pass-through packet buffer and the register scratch line, validated by the DMA map at `start`.
 static BUFS: Global<Option<(KernelBuf, KernelBuf)>> = Global::new(None);
 static RX: Global<LineAssembler> = Global::new(LineAssembler::new());
@@ -50,6 +55,8 @@ struct BusState {
     card_ok: bool,
     /// No card init and no bus step before this time (us).
     retry_at: u64,
+    /// Consecutive failed bus steps or card inits (the exponent of the pause), 0 once the card answers again.
+    fails: u8,
 }
 
 /// The `Wire` over the SDMMC host. Borrowed for one pass.
@@ -64,7 +71,8 @@ impl Essl<'_> {
     /// A bus step failed: the card state is gone (a C6 reset, or a dead bus), enumerate it again after the pause.
     fn lost(&mut self) {
         self.st.card_ok = false;
-        self.st.retry_at = now_us().saturating_add(RETRY_US);
+        self.st.retry_at = now_us().saturating_add(RETRY_US << self.st.fails.min(BACKOFF_MAX));
+        self.st.fails = self.st.fails.saturating_add(1);
     }
 
     fn ok<T>(&mut self, r: Result<T, sdio::Error>) -> Result<T, ()> {
@@ -88,7 +96,11 @@ impl Wire for Essl<'_> {
             self.st.card_ok = true;
         }
         let r = sdio::read_byte(self.h, 0, sdio::CCCR_FN_READY);
-        self.ok(r).map(|v| v & 2 != 0)
+        let ready = self.ok(r).map(|v| v & 2 != 0)?;
+        if ready {
+            self.st.fails = 0;
+        }
+        Ok(ready)
     }
 
     fn read_conf(&mut self, pos: u32) -> Result<u8, ()> {
@@ -229,7 +241,7 @@ fn command(line: &str) {
         Some("diag") => diag(sess, line),
         Some("bl") => backlight(sess, it),
         Some("burst") => {
-            let n = it.next().and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+            let n = it.next().and_then(|v| v.parse::<u16>().ok()).unwrap_or(0).min(BURST_CAP);
             sess.request_burst(n);
             kreplyln!("c6link burst n={n} ok");
         }
@@ -302,6 +314,7 @@ fn start(st: &mut BusState) {
     st.running = true;
     st.card_ok = false;
     st.retry_at = now_us().saturating_add(RETRY_US);
+    st.fails = 0;
     kreplyln!("c6link start ok");
 }
 
