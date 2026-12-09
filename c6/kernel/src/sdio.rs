@@ -19,11 +19,12 @@
 //! and changes when it is done.
 // `*(&raw mut X)` is the form that never makes a reference to a `static mut` (static_mut_refs); clippy reads it as noise
 #![allow(clippy::deref_addrof)]
+use crate::backlight::Ledc;
 use crate::hw;
 use crate::threads;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
-use lichen_c6_sdio::engine::{Bufs, Engine, NoBacklight, Time, FRAME_BUF, RX_BUFS};
+use lichen_c6_sdio::engine::{Bufs, Engine, Time, FRAME_BUF, RX_BUFS};
 use lichen_c6_sdio::stats::Stats;
 use lichen_c6_sdio::tx::TxStart;
 
@@ -123,7 +124,7 @@ static mut RXD: [Desc; RX_BUFS] = [Desc { w0: 0, buf: 0, next: 0 }; RX_BUFS];
 static mut TXD: Desc = Desc { w0: 0, buf: 0, next: 0 };
 /// The engine, built by `init` before any thread runs; only the sdio thread uses it afterwards (and `publish` and
 /// `stats`, which run with interrupts off).
-static mut ENGINE: MaybeUninit<Engine<NoBacklight>> = MaybeUninit::uninit();
+static mut ENGINE: MaybeUninit<Engine<Ledc>> = MaybeUninit::uninit();
 /// Interrupt status bits the ISR cleared and the thread has not looked at yet.
 static LATCH: AtomicU32 = AtomicU32::new(0);
 /// The receive descriptor the hardware link ends with (the one a new buffer is appended behind).
@@ -131,7 +132,7 @@ static mut RX_TAIL: Option<u8> = None;
 /// The resync generation shown in shared register 0.
 static mut RESYNC_GEN: u8 = 0;
 
-fn engine() -> &'static mut Engine<NoBacklight> {
+fn engine() -> &'static mut Engine<Ledc> {
     // SAFETY: written once in `init`, before the thread exists. The sdio thread is the only user, except `publish` and
     // `stats`, which run inside `irq_off` (the thread cannot preempt them), and the thread's priority is above every
     // caller, so it never sits preempted inside an engine call.
@@ -273,7 +274,7 @@ fn hw_start_tx(s: TxStart) {
 }
 
 /// Take every finished receive buffer from the head of the DMA list: owner cleared by the hardware.
-fn reap_rx(e: &mut Engine<NoBacklight>) {
+fn reap_rx(e: &mut Engine<Ledc>) {
     while let Some(b) = e.rx_head() {
         // SAFETY: a descriptor the DMA may still be writing; only the owner bit decides, then the rest is stable.
         let w0 = unsafe { (&raw const (*rxd(b)).w0).read_volatile() };
@@ -285,7 +286,7 @@ fn reap_rx(e: &mut Engine<NoBacklight>) {
     }
 }
 
-fn arm_all(e: &mut Engine<NoBacklight>) {
+fn arm_all(e: &mut Engine<Ledc>) {
     loop {
         let first = e.rx.armed() == 0;
         let Some(i) = e.rx_arm() else { break };
@@ -306,7 +307,7 @@ fn entropy() -> u32 {
 
 /// The host asked for a counter resync: stop both DMA paths, zero both counters, drop every buffer and the session,
 /// re-arm, and show a new generation in shared register 0 so the host knows it is done.
-fn resync(e: &mut Engine<NoBacklight>) {
+fn resync(e: &mut Engine<Ledc>) {
     // SAFETY: both links stopped and reset before their memory is reused.
     unsafe {
         wr(SLC_RXLINK, LINK_STOP);
@@ -370,7 +371,7 @@ pub fn init(fw_id: u32, seed: u32) -> Readback {
     let boot_gen = entropy() ^ seed.rotate_left(13) ^ (hw::systimer() as u32);
     // SAFETY: before any thread runs, interrupts off: the only access to the engine's static.
     unsafe {
-        (*(&raw mut ENGINE)).write(Engine::new(fw_id, [0; 16], boot_gen, NoBacklight));
+        (*(&raw mut ENGINE)).write(Engine::new(fw_id, [0; 16], boot_gen, Ledc));
     }
     hw_init();
     arm_all(engine());

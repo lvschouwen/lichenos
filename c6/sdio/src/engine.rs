@@ -90,8 +90,9 @@ pub struct Time {
 
 /// The backlight hardware (display and keyboard PWM). The engine clamps and answers; this applies.
 pub trait Backlight {
-    /// Set both levels (percent, already clamped); the levels now in effect, or `None` when this build cannot drive
-    /// the pins (the reply then says so, it never claims a level that is not there).
+    /// Set both levels (percent 0..=100, as requested; `crate::backlight::held` is the rule the hardware applies).
+    /// The levels in effect afterwards, read back from the hardware, or `None` when this build cannot drive the pins
+    /// (the reply then says so, it never claims a level that is not there).
     fn apply(&mut self, display: u8, keyboard: u8) -> Option<(u8, u8)>;
     /// The levels in effect now.
     fn level(&self) -> (u8, u8);
@@ -112,16 +113,16 @@ impl Backlight for NoBacklight {
 
 /// Backlight channel payloads (this crate defines them; #636 left the bodies open). Request: `[1, display %, keyboard %]`
 /// sets, `[2]` reads. Reply: `[op | 0x80, status, display %, keyboard %]` with the levels in effect after the
-/// request. Levels are clamped to [`BL_MIN`]..=[`BL_MAX`] (the v2 range); status 0 applied, 1 this build cannot drive
-/// the backlight, 2 bad request.
+/// request, read back from the hardware. 0 is off, any other level is held to [`BL_MIN`]..=[`BL_MAX`] (the v2 rule,
+/// `crate::backlight`); a request above 100 is bad. Status 0 applied, 1 this build cannot drive the backlight, 2 bad.
 pub const BL_SET: u8 = 1;
 pub const BL_GET: u8 = 2;
 pub const BL_REPLY: u8 = 0x80;
 pub const BL_OK: u8 = 0;
 pub const BL_UNSUPPORTED: u8 = 1;
 pub const BL_BAD: u8 = 2;
-pub const BL_MIN: u8 = 10;
-pub const BL_MAX: u8 = 80;
+pub const BL_MIN: u8 = crate::backlight::MIN;
+pub const BL_MAX: u8 = crate::backlight::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pending {
@@ -451,9 +452,12 @@ impl<B: Backlight> Engine<B> {
     fn backlight_request(&mut self, b: [u8; 3], n: usize) -> [u8; 4] {
         Stats::bump(&mut self.stats.backlight_reqs);
         let [op, a, c] = b;
-        let clamp = |v: u8| v.clamp(BL_MIN, BL_MAX);
         let (status, (d, k)) = match (op, n) {
-            (BL_SET, 3) => match self.backlight.apply(clamp(a), clamp(c)) {
+            (BL_SET, 3) if a > 100 || c > 100 => {
+                Stats::bump(&mut self.stats.backlight_bad);
+                (BL_BAD, self.backlight.level())
+            }
+            (BL_SET, 3) => match self.backlight.apply(a, c) {
                 Some(applied) => (BL_OK, applied),
                 None => {
                     Stats::bump(&mut self.stats.backlight_unapplied);

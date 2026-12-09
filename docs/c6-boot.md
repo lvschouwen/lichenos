@@ -170,7 +170,11 @@ clears status and notifies it.
   unchanged (a payload must not start with `c`: the device's own diag text does); device to host: the diag line itself (without its newline), every 10 s, with the SDIO counters
   appended after `guards=` (`sd_link`, `sd_rx`, `sd_tx`, `sd_hwerr`, pool low-water and denied counts, ...; `lichen_c6_diag::Snapshot::tail`). Backlight: request `[1, display %, keyboard %]`
   sets, `[2]` reads; reply `[op | 0x80, status, display %, keyboard %]`, levels clamped to 10..=80, status 0 applied,
-  1 this build cannot drive the backlight (no PWM driver yet, the stage leaves both pins at full), 2 bad request.
+  1 this build cannot drive the backlight, 2 bad request (a level above 100). 0 is off; any other level is held to 10..=80 (v2's rule). The
+  levels in the reply are read back from the LEDC duty registers after two PWM periods, never echoed from the request.
+- **Backlight hardware** (`c6/kernel/src/backlight.rs`): LEDC low-speed timer 0, 25 kHz, 8 bits, crystal clock; channel 0 on GPIO15 (display),
+  channel 1 on GPIO10 (keyboard), active high, boot levels 30 % and 10 %, set first thing in `kmain`. Pins, polarity, frequency and levels are from v2's
+  `c6/main/backlight.c` (`legacy/v2` tag) and the hardware notes (display GPIO15, keyboard GPIO10 PWM come from the C6).
 - **Counter resync** (not in the wire format; the P4 host driver must match): slave interrupt 0 (CONF_W7 bit 0) makes the C6
   stop both DMA paths, zero TOKEN and PKT_LEN, drop every buffer and the session, re-arm, and change shared register 0
   (the resync generation, also set to a boot-dependent byte at start). The host sends it before its first HELLO after
