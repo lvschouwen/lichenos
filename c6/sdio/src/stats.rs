@@ -12,6 +12,8 @@ pub struct Stats {
     pub rx_bad: u32,
     /// Completions the books could not place (hardware and software disagree).
     pub rx_spurious: u32,
+    /// A transmit completion with no frame in flight.
+    pub tx_spurious: u32,
     /// Times a received frame waited for want of a free transmit buffer.
     pub tx_stall: u32,
     /// Control messages the peer's minor could not take, and heartbeats that found no buffer.
@@ -51,6 +53,7 @@ impl Stats {
         put("sd_short", self.rx_short);
         put("sd_bad", self.rx_bad);
         put("sd_spur", self.rx_spurious);
+        put("sd_txspur", self.tx_spurious);
         put("sd_stall", self.tx_stall);
         put("sd_drop", self.ctl_dropped.saturating_add(self.hb_dropped).saturating_add(self.line_overwritten));
         put("sd_lost", self.peer_lost);

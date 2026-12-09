@@ -175,8 +175,17 @@ clears status and notifies it.
 - **Backlight hardware** (`c6/kernel/src/backlight.rs`): LEDC low-speed timer 0, 25 kHz, 8 bits, crystal clock; channel 0 on GPIO15 (display),
   channel 1 on GPIO10 (keyboard), active high, boot levels 30 % and 10 %, set first thing in `kmain`. Pins, polarity, frequency and levels are from v2's
   `c6/main/backlight.c` (`legacy/v2` tag) and the hardware notes (display GPIO15, keyboard GPIO10 PWM come from the C6).
-- **Counter resync** (not in the wire format; the P4 host driver must match): slave interrupt 0 (CONF_W7 bit 0) makes the C6
-  stop both DMA paths, zero TOKEN and PKT_LEN, drop every buffer and the session, re-arm, and change shared register 0
-  (the resync generation, also set to a boot-dependent byte at start). The host sends it before its first HELLO after
-  its own restart, then zeroes its counters.
+- **Counter resync** (not in the wire format; the P4 host driver must follow it, and #234/#636 should quote it): before EVERY
+  HELLO (the P4's own restart, a lost peer, a C6 reset) the host reads shared register 0, sends slave interrupt 0 (CONF_W7
+  bit 0, `essl::send_slave_intr`), waits for register 0 to change, and only then zeroes its own TOKEN and PKT_LEN counters.
+  The C6 meanwhile stops both DMA paths, zeroes TOKEN and PKT_LEN, drops every buffer and the session and re-arms. Register 0
+  is the resync counter (0 at boot, +1 per resync). Shared registers 4..7 (a u32, never 0) are the boot generation, the
+  value TIME reports as `gen`: a change means the C6 rebooted. IO ready is raised by the sdio thread once the scheduler runs,
+  so a C6 stuck in its single-threaded fallback does not look ready.
+- **Receive list**: one descriptor more than buffers; the last chained descriptor stays as the DMA's parking place and a new
+  buffer is always chained behind it with a link restart, also after a burst that drained every buffer.
+- **Guards**: the SPI1 lock is planned before the stack guards, so too few free PMP entries drops stack guards (reported as
+  `stack guards FAIL ...`) and never the flash lock; the boot line and the diag tail (`spi1_lock=`) say which is in.
+  `sd_stack=` in the diag tail is the sdio thread's free stack; `sd_drop` counts a diag line replaced before it was sent only
+  while the link is up (with no host there is nothing to drop).
 - **Interrupt-driven**, plus a 2 ms wake for the link's heartbeat and loss timers.

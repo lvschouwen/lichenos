@@ -134,8 +134,8 @@ enum Pending {
 /// What a received frame asks for, copied out of the buffer so the buffer can be released.
 enum Act {
     Nothing,
-    /// A HELLO was accepted: the old session's queued frames and pending answers are void.
-    Up,
+    /// A HELLO was accepted (the agreed frame size): the old session's queued frames and pending answers are void.
+    Up(u16),
     Echo,
     Backlight([u8; 3], usize),
     Ctl(Control),
@@ -143,7 +143,7 @@ enum Act {
 
 fn classify(ev: Event<'_>) -> Act {
     match ev {
-        Event::Up(_) => Act::Up,
+        Event::Up(est) => Act::Up(est.max_frame),
         // a refused HELLO leaves an established session alone (link README): nothing is void
         Event::Data { channel: Channel::Diag, .. } => Act::Echo,
         Event::Data { channel: Channel::Backlight, payload } => {
@@ -175,6 +175,8 @@ pub struct Engine<B: Backlight> {
     line: [u8; LINE_MAX],
     line_len: usize,
     line_pending: bool,
+    /// The frame size the last handshake agreed (the smaller of the two ends'): a diag line is cut to fit it.
+    max_frame: usize,
     fw_id: u32,
     md5: [u8; 16],
     /// Boot generation (TIME's `gen`): never 0, different on every boot.
@@ -198,6 +200,7 @@ impl<B: Backlight> Engine<B> {
             line: [0; LINE_MAX],
             line_len: 0,
             line_pending: false,
+            max_frame: FRAME_BUF,
             fw_id,
             md5,
             boot_gen: boot_gen.max(1),
@@ -231,7 +234,8 @@ impl<B: Backlight> Engine<B> {
         if n < text.len() {
             Stats::bump(&mut self.stats.line_truncated);
         }
-        if self.line_pending {
+        // with no host (link down) nothing could have sent the old line: replacing it is not a drop
+        if self.line_pending && self.link.state() == lichen_link::State::Up {
             Stats::bump(&mut self.stats.line_overwritten);
         }
         if let (Some(d), Some(s)) = (self.line.get_mut(..n), text.get(..n)) {
@@ -261,7 +265,7 @@ impl<B: Backlight> Engine<B> {
     /// The host read the frame in flight.
     pub fn tx_done(&mut self) {
         if self.tx.finish().is_none() {
-            Stats::bump(&mut self.stats.rx_spurious);
+            Stats::bump(&mut self.stats.tx_spurious);
         }
     }
 
@@ -284,7 +288,7 @@ impl<B: Backlight> Engine<B> {
     /// `entropy` is a fresh 32-bit value for the session nonce.
     pub fn poll(&mut self, bufs: &mut Bufs, t: Time, entropy: u32) {
         self.link.set_nonce(entropy);
-        while self.handle_one(bufs, t) {}
+        while self.handle_one(bufs) {}
         self.timers(bufs, t);
         self.build_one(bufs, t);
     }
@@ -305,9 +309,10 @@ impl<B: Backlight> Engine<B> {
             if rx.event == Event::PeerLost {
                 Stats::bump(&mut self.stats.peer_lost);
                 self.drop_work();
-            } else {
+            } else if self.tx.queued() == 0 {
                 self.queue_scratch(bufs, &scratch, rx.reply);
             }
+            // else a frame is already queued behind the one on the wire and carries the ack itself (rev-736 L2)
         }
     }
 
@@ -341,7 +346,7 @@ impl<B: Backlight> Engine<B> {
     }
 
     /// One received frame, if there is a transmit buffer for its reply. False when none was handled.
-    fn handle_one(&mut self, bufs: &mut Bufs, t: Time) -> bool {
+    fn handle_one(&mut self, bufs: &mut Bufs) -> bool {
         let Some(r) = self.rx.peek_ready() else { return false };
         let Some(j) = self.tx.alloc() else {
             Stats::bump(&mut self.stats.tx_stall);
@@ -377,15 +382,12 @@ impl<B: Backlight> Engine<B> {
         };
         Stats::bump(&mut self.stats.rx_frames);
         Stats::add(&mut self.stats.rx_bytes, frame.len());
-        let (act, reply, ch) = match self.link.on_frame(frame, tb) {
-            Ok(rx) => {
-                let ch = frame.get(2).copied().and_then(Channel::from_u8);
-                (classify(rx.event), rx.reply, ch)
-            }
-            Err(_) => (Act::Nothing, 0, None),
+        let (act, reply) = match self.link.on_frame(frame, tb) {
+            Ok(rx) => (classify(rx.event), rx.reply),
+            Err(_) => (Act::Nothing, 0),
         };
         let payload_len = frame.len().saturating_sub(HEADER_LEN);
-        self.act(act, r.buf, payload_len, ch, t);
+        self.act(act, r.buf, payload_len);
         if reply > 0 {
             self.finish_tx(j, reply);
         } else {
@@ -395,14 +397,15 @@ impl<B: Backlight> Engine<B> {
     }
 
     /// Carry out what a frame asked for; the receive buffer `buf` is released here unless the echo keeps it.
-    fn act(&mut self, act: Act, buf: u8, payload_len: usize, ch: Option<Channel>, t: Time) {
+    fn act(&mut self, act: Act, buf: u8, payload_len: usize) {
         let mut keep = false;
         let mut grant = None;
         match act {
             Act::Nothing => {}
-            Act::Up => {
+            Act::Up(max_frame) => {
                 // the reply is queued after this: frames built for the old session must not go out first
                 self.drop_work();
+                self.max_frame = usize::from(max_frame);
                 Stats::bump(&mut self.stats.up);
             }
             Act::Echo => {
@@ -416,7 +419,7 @@ impl<B: Backlight> Engine<B> {
                     Stats::bump(&mut self.stats.backlight_bad);
                 }
             }
-            Act::Ctl(c) => grant = self.control(c, t),
+            Act::Ctl(c) => grant = self.control(c),
         }
         if !keep {
             let _ = self.rx.release(buf);
@@ -424,12 +427,11 @@ impl<B: Backlight> Engine<B> {
         if let Some(g) = grant {
             let _ = self.link.grant(g, 1);
         }
-        let _ = ch;
     }
 
     /// A control message from the host: queue the answer (its credit is returned when the answer is built), or
     /// return the credit at once for a message that needs none.
-    fn control(&mut self, c: Control, _t: Time) -> Option<Channel> {
+    fn control(&mut self, c: Control) -> Option<Channel> {
         let p = match c {
             Control::IdentReq => Pending::Ident,
             Control::Quiesce { token, .. } => {
@@ -489,15 +491,17 @@ impl<B: Backlight> Engine<B> {
             ready |= Channel::Diag.cap();
         }
         let pick = if ready == 0 { None } else { self.sched.pick(&self.link, ready) };
+        // nothing to say and no ack or grant owed: take no buffer (pool use stays a measure of real traffic)
+        if pick.is_none() && !self.link.needs_carrier() {
+            return;
+        }
         let Some(j) = self.tx.alloc() else { return };
         let Some(out) = bufs.tx.get_mut(usize::from(j)) else {
             let _ = self.tx.discard(j);
             return;
         };
-        let built = match pick {
-            Some(ch) => self.build_on(ch, &bufs.rx, out, t),
-            None => self.build_carrier(out),
-        };
+        // a picked channel whose frame cannot be built (rev-736 M1) must not starve the carrier that returns acks and grants
+        let built = pick.and_then(|ch| self.build_on(ch, &bufs.rx, out, t)).or_else(|| self.build_carrier(out));
         match built {
             Some(n) => self.finish_tx(j, n),
             None => {
@@ -577,8 +581,17 @@ impl<B: Backlight> Engine<B> {
             let _ = self.link.grant(Channel::Diag, 1);
             return Some(n);
         }
-        let n = self.link.send(Channel::Diag, self.line.get(..self.line_len)?, out).ok()?;
-        self.line_pending = false;
+        // cut to the agreed frame size: a line the peer cannot take whole is sent short, never kept for ever (rev-736 M1)
+        let room = self.max_frame.saturating_sub(HEADER_LEN);
+        if self.line_len > room {
+            Stats::bump(&mut self.stats.line_truncated);
+            self.line_len = room;
+        }
+        let sent = self.link.send(Channel::Diag, self.line.get(..self.line_len)?, out);
+        if !matches!(sent, Err(lichen_link::SendError::WouldBlock(_))) {
+            self.line_pending = false;
+        }
+        let n = sent.ok()?;
         Some(n)
     }
 }

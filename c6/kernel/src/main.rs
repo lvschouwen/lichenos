@@ -21,7 +21,7 @@ mod tick;
 
 use boot_core::c6::{self, BootInfo, Ident};
 use boot_core::console::Console;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use hw::Uart;
 
 /// The C6 firmware id: the commit this kernel is built from (check.sh exports LICHEN_C6_BUILD).
@@ -222,6 +222,8 @@ fn smash() -> ! {
 /// `IPC_DONE` and `IPC_MISSED` go into the heartbeat line: done == sent and missed == 0 is the pass.
 const Q_PING: u16 = 1;
 const Q_PONG: u16 = 2;
+/// The scheduler slot of the sdio thread, to label its stack high-water mark in the diag line.
+static SDIO_SLOT: AtomicUsize = AtomicUsize::new(0);
 static IPC_SENT: AtomicU32 = AtomicU32::new(0);
 static IPC_DONE: AtomicU32 = AtomicU32::new(0);
 static IPC_MISSED: AtomicU32 = AtomicU32::new(0);
@@ -266,7 +268,9 @@ fn sched_start(con: &mut Uart) -> ! {
             && threads::spawn(stack(&raw mut HB_STACK), "hb", heartbeat, Some(3)).is_some()
             && threads::spawn(stack(&raw mut PING_STACK), "ping", ping, Some(2)).is_some()
             && threads::spawn(stack(&raw mut PONG_STACK), "pong", pong, Some(2)).is_some()
-            && threads::spawn(stack(&raw mut SDIO_STACK), "sdio", sdio::thread, Some(4)).is_some()
+            && threads::spawn(stack(&raw mut SDIO_STACK), "sdio", sdio::thread, Some(4))
+                .map(|t| SDIO_SLOT.store(t.0 as usize, Relaxed))
+                .is_some()
     };
     #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
@@ -286,21 +290,24 @@ fn sched_start(con: &mut Uart) -> ! {
             con.dec(g.first as u32);
             con.puts(", ");
             con.dec(lichen_c6_sched::guard::GUARD);
-            con.puts(" B each, locked; spi1 locked at pmp entry ");
-            con.dec(g.spi1 as u32);
-            con.put(b'\n');
+            con.puts(" B each, locked");
         }
         Some(e) => {
-            con.puts("FAIL ");
-            con.line(match e {
-                lichen_c6_sched::guard::PlanError::Layout(_) => "a stack is not guard-aligned",
-                lichen_c6_sched::guard::PlanError::Overlap(_) => "stacks overlap",
-                lichen_c6_sched::guard::PlanError::Entries => "no free pmp entries",
-                lichen_c6_sched::guard::PlanError::Shadowed(_) => "an active pmp entry below covers a guard",
-                lichen_c6_sched::guard::PlanError::Region => "the spi1 lock is not a napot region",
-            });
+            con.puts("stack guards FAIL, none installed: ");
+            con.puts(plan_error(e));
         }
     }
+    match (g.spi1, g.spi1_error) {
+        (Some(i), _) => {
+            con.puts("; spi1 locked at pmp entry ");
+            con.dec(i as u32);
+        }
+        (None, e) => {
+            con.puts("; spi1 lock FAIL: ");
+            con.puts(e.map_or("not planned", plan_error));
+        }
+    }
+    con.put(b'\n');
     let t = tick::init();
     con.puts("c6 sched: tick ");
     con.dec(tick::HZ);
@@ -339,6 +346,17 @@ fn sched_start(con: &mut Uart) -> ! {
     });
     // SAFETY: all threads spawned, the tick armed; this stack becomes the kernel's trap stack.
     unsafe { threads::start() }
+}
+
+fn plan_error(e: lichen_c6_sched::guard::PlanError) -> &'static str {
+    use lichen_c6_sched::guard::PlanError;
+    match e {
+        PlanError::Layout(_) => "a stack is not guard-aligned",
+        PlanError::Overlap(_) => "stacks overlap",
+        PlanError::Entries => "no free pmp entries",
+        PlanError::Shadowed(_) => "an active pmp entry below covers it",
+        PlanError::Region => "the region is not napot",
+    }
 }
 
 /// The first increment's loop: feed the RWDT, a line every 10 s.
@@ -406,7 +424,18 @@ fn heartbeat() -> ! {
             stack_free[n] = *u as u32;
             n += 1;
         }
-        let (tail, tail_n) = sdio::diag_tail();
+        let (mut tail, mut tail_n) = sdio::diag_tail();
+        // the SDIO thread's own free stack (stack_free lists the slots in spawn order), and whether SPI1 is locked
+        let extra = [
+            ("sd_stack", unused.get(SDIO_SLOT.load(Relaxed)).copied().flatten().unwrap_or(0) as u32),
+            ("spi1_lock", u32::from(threads::spi1_locked())),
+        ];
+        for e in extra {
+            if let Some(slot) = tail.get_mut(tail_n) {
+                *slot = e;
+                tail_n += 1;
+            }
+        }
         let snap = lichen_c6_diag::Snapshot {
             uptime_s: (ticks / tick::HZ as u64) as u32,
             fw_id: FW_ID,
