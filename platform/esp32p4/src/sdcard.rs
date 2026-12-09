@@ -306,7 +306,7 @@ pub fn read_block<B: Bus>(
     let arg = block_arg(card, lba)?;
     let d = Data { buf: bounce, off: 0, len: BLOCK, block: BLOCK, write: false };
     r1(h.transact(SLOT, &Cmd::new(READ_SINGLE, arg, Resp::Short), Some(&d))?[0])?;
-    for (i, w) in out.chunks_exact_mut(4).enumerate() {
+    for (i, w) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         w.copy_from_slice(&h.bus().mem_read(bounce.addr() + 4 * i as u32).to_le_bytes());
     }
     Ok(())
@@ -325,8 +325,8 @@ pub fn write_block<B: Bus>(
     if bounce.len() < BLOCK {
         return Err(Error::Host(sdmmc::Error::Buffer(crate::dma::DmaError::TooLong)));
     }
-    for (i, w) in data.chunks_exact(4).enumerate() {
-        let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+    for (i, w) in data.as_chunks::<4>().0.iter().enumerate() {
+        let v = u32::from_le_bytes(*w);
         h.bus().mem_write(bounce.addr() + 4 * i as u32, v);
     }
     let d = Data { buf: bounce, off: 0, len: BLOCK, block: BLOCK, write: true };
