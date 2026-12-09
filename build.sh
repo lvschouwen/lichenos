@@ -29,6 +29,8 @@
 #                                only, never release; the prod table is empty): the kernel as kernel-sys-bench.bin (+ .elf)
 #                                and the flashable slot image kernel-sys-bench.slot.bin (ESP image, padded to the bundle
 #                                offset 0x40000, then the bundle; tools/sysbundle.py)
+#   ./build.sh esp32p4 c6-link-bench prod plus the #794 P4 link host end over SDIO (a dev kernel for a slot, never the prod
+#                                image): target/lichen/esp32p4/kernel-c6-link-bench.bin (+ .elf)
 #   ./build.sh esp32p4 sys-dev   prod plus the #757 settings dev commands (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-sys-dev.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
@@ -214,6 +216,7 @@ else
       kernel sys-bench esp32p4 kernel-sys-bench
       python3 -I tools/sysbundle.py pack apps/sys-bench.json "$OUT" "$OUT/kernel-sys-bench.bin" "$OUT/kernel-sys-bench.slot.bin"
       echo "slot image: $OUT/kernel-sys-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench.slot.bin") bytes)" ;;
+    c6-link-bench) kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
     both) kernel prod esp32p4 kernel; checks ;;
     *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, sys-dev or sys-bench)" >&2; exit 2 ;;

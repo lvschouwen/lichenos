@@ -50,7 +50,7 @@ pub(super) fn serve(l: &mut Link) -> ! {
         platform::console_pump();
         crate::diag::poll();
         // The c6 dev commands (#720, c6-dev image only): a ROM job's pass, its bounded work and the C6 boot-log copy.
-        #[cfg(feature = "c6-dev")]
+        #[cfg(any(feature = "c6-dev", feature = "c6-link-bench"))]
         crate::c6::poll();
         #[cfg(feature = "gfx-bench")]
         let w0 = crate::timebase::now_us();

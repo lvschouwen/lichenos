@@ -315,6 +315,8 @@ dependencies = [
  "lichen-abi",
  "lichen-gfx",
  "lichen-kcore",
+ "lichen-link",
+ "lichen-link-host",
  "lichen-platform-esp32p4",
 ]
 

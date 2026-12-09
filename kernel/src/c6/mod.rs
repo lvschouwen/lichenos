@@ -21,10 +21,15 @@ mod bench;
 mod jobs;
 #[cfg(feature = "c6-dev")]
 mod link;
-#[cfg(feature = "c6-dev")]
+#[cfg(any(feature = "c6-dev", feature = "c6-link-bench"))]
 mod sdio;
 #[cfg(feature = "c6-dev")]
 pub use bench::{console_poll, poll};
+// The P4 end of the C6 link over SDIO (#794): its own console and poll, the c6-link-bench image only.
+#[cfg(feature = "c6-link-bench")]
+mod linkbench;
+#[cfg(feature = "c6-link-bench")]
+pub use linkbench::{console_poll, poll};
 
 /// The C6 boots its own flash image, which lights the backlight (GPIO15, 30 %) as its first action, before any P4
 /// traffic (display-spec 1c; owner decision (a), 2026-12-03). Its radio services idle until the P4 configures them,
