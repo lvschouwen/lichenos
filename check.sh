@@ -484,8 +484,8 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
     [ $k = kernel-sys-dev ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ]; then limit=(--prod); fi
   # Every image the bench loads by RAM must end inside the bound the ROM's RAM download leaves intact (#792, #800). The rest
   # (display/gfx-bench, sys-dev/-bench) are flashed or slot-booted; v3_load_ram_check.py refuses them
-  # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. kernel, crash-test(-late) and c6-dev end 0x70-0x1d0 under the bound: the gate, not the front door, catches their growth. kernel-c6-link-bench (#794) is a load-ram image too and ends 0x400 under it.
-  case $k in kernel-check-?|kernel-probe-622|kernel-health-bench|kernel-compositor-bench|kernel|kernel-crash-test|kernel-crash-test-late|kernel-c6-dev|kernel-c6-link-bench) limit+=(--ram-run) ;; esac
+  # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. kernel, crash-test(-late) and c6-dev end 0x70-0x1d0 under the bound: the gate, not the front door, catches their growth. kernel-c6-link-bench (#794) is slot-booted like sys-dev: the stage copies it, so the old LOAD end holds and it carries --prod only; v3_load_ram_check.py refuses it at the front door.
+  case $k in kernel-check-?|kernel-probe-622|kernel-health-bench|kernel-compositor-bench|kernel|kernel-crash-test|kernel-crash-test-late|kernel-c6-dev) limit+=(--ram-run) ;; esac
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
