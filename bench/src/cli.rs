@@ -182,7 +182,7 @@ fn def_deploy() -> Command {
 
 fn def_recover() -> Command {
     Command::new("recover")
-                .about("write a known-good slot image (--image, checked like a deploy slot) or restore a whole-flash backup (--backup, .sha256 checked, from 0x2000 partition by partition)")
+                .about("write a known-good slot image (--image, checked like a deploy slot; a KCOLD blob at 0x1BF000 is checked but not paired with the kernel descriptor) or restore a whole-flash backup (--backup, .sha256 checked, from 0x2000 partition by partition)")
                 .arg(port_arg())
                 .arg(Arg::new("image").long("image").value_parser(value_parser!(PathBuf)).conflicts_with("backup"))
                 .arg(Arg::new("backup").long("backup").value_parser(value_parser!(PathBuf)))

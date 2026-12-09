@@ -12,7 +12,8 @@
 //! (0x1BF000, the top of the bundle's room: `sysbundle.BUNDLE_END_MAX`): header `LKCD` and body, hashed. The slot image is
 //! then the kernel, the bundle if any, 0xFF up to the blob, the blob (#802). The blob is checked here by the rules of
 //! `kcore::kcold::parse` (the bench cannot depend on the kernel crates), the bundle must end where the blob starts and the
-//! padding between them must be erased bytes.
+//! padding between them must be erased bytes. The bench does not pair the kernel's `.lichen.kcold` descriptor with the
+//! blob: that is the packer's job (`kcold_pack.py patch` and `slot`), and the kernel refuses a mismatch at boot.
 
 use crate::error::{refused, Result};
 use sha2::{Digest, Sha256};
@@ -175,7 +176,7 @@ pub fn shape(data: &[u8], slot_size: u32) -> Result<Shape> {
     if data.len() <= OFFSET {
         return Ok(Shape::KernelOnly);
     }
-    if data.len() > KCOLD_OFFSET && data[KCOLD_OFFSET..KCOLD_OFFSET + 4] == BLOB_MAGIC {
+    if data.get(KCOLD_OFFSET..KCOLD_OFFSET + 4) == Some(&BLOB_MAGIC[..]) {
         return parse_kcold(data, slot_size);
     }
     parse(data, slot_size)
@@ -400,6 +401,16 @@ pub mod tests {
         // a blob past the slot
         let d = with_blob(&[0xE9; 300], &good);
         assert!(shape(&d, (d.len() - 1) as u32).is_err());
+    }
+
+    #[test]
+    fn a_file_cut_inside_the_blob_magic_is_refused_not_a_panic() {
+        // 0x1BF001..0x1BF003 bytes: too short to show the magic, so the old (no blob) path judges it: no bundle header there
+        for extra in 1..=3 {
+            let mut d = with_blob(&[0xE9; 300], &blob(64));
+            d.truncate(KCOLD_OFFSET + extra);
+            assert!(shape(&d, SLOT).is_err(), "{extra} bytes past 0x1BF000");
+        }
     }
 
     #[test]
