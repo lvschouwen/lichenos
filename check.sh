@@ -23,6 +23,17 @@ esac
 HOST=x86_64-unknown-linux-gnu
 TARGET=riscv32imac-unknown-none-elf
 SYSROOT_BIN=$(rustc --print sysroot)/lib/rustlib/$HOST/bin
+# Every suite cleans up after itself (#820): the private TMPDIR (#819) must be empty after the tests ran, so a leaking
+# test fails here instead of filling a developer's /tmp when run directly.
+no_tmp_leaks() {
+  local left
+  left=$(ls -A -- "$LICHEN_CHECK_TMP" || true)
+  if [ -n "$left" ]; then
+    printf 'test temp files leaked into the private TMPDIR (#820):\n%s\n' "$left" >&2
+    exit 1
+  fi
+}
+
 step() { printf '\n== %s\n' "$*"; }
 export CARGO_TERM_COLOR=never
 
@@ -68,6 +79,9 @@ for t in guard_agent_test guard_onair_test agent_bench_test elf_archive_test bad
   bash "tools/tests/$t.sh"
 done
 for t in v3_load_ram_test load_ram_run_test serial_log_test; do python3 -I "tools/tests/$t.py"; done
+
+step "tests leave no temp files behind (#820)"
+no_tmp_leaks
 
 step "release build: qemu-virt (apps first, then the kernel)"
 ./build.sh qemu-virt
@@ -640,5 +654,8 @@ step "core apps (#635): Home on the SDK and lichen-ui, own workspace and gate"
 
 step "bench tool (#661): lichen-bench, its own workspace and gate"
 ./bench/check.sh
+
+step "bench tests leave no temp files behind (#820)"
+no_tmp_leaks
 
 printf '\ncheck.sh: OK\n'

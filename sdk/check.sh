@@ -65,6 +65,7 @@ mkdir -p "$tmp/app"
 sed -i "s|path = \"../lichen-sdk\"|path = \"$PWD/lichen-sdk\"|" "$tmp/app/Cargo.toml"
 # the sources are outside the repo; the build output goes to sdk/target (gitignored), not into /tmp
 (cd "$tmp/app" && CARGO_TARGET_DIR="$OLDPWD/target/oot" cargo build --locked --offline -q --release)
+trap 'rm -rf -- "$tmp"' EXIT # the sources were only a build input (#820)
 pack "$PWD/target/oot"
 
 step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
