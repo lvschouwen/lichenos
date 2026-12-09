@@ -181,12 +181,13 @@ clears status and notifies it.
   `c6/main/backlight.c` (`legacy/v2` tag) and the hardware notes (display GPIO15, keyboard GPIO10 PWM come from the C6).
 - **Counter resync** (not in the wire format; the P4 host driver must follow it, and #234/#636 should quote it). Before EVERY
   HELLO (the P4's own restart, a lost peer, a C6 reset) the host:
-  1. waits for IO ready (HINF, via the CCCR function-ready bit) with no CMD53 in flight;
+  1. waits for IO ready (CCCR I/O Ready, register 0x03, bit 1 = function 1; the C6 raises it from its sdio thread) with no CMD53 in flight;
   2. reads shared register 0 (the resync counter) and registers 4..7 (the boot generation, a u32, never 0, the value TIME
      reports as `gen`);
   3. sends slave interrupt 0 (CONF_W7 bit 0, `essl::send_slave_intr`);
-  4. waits a bounded time for register 0 OR the boot generation to change; either one counts as resynced (a C6 that reset
-     in between has a new boot generation and zeroed counters already);
+  4. waits for register 0 OR the boot generation to change, for a bounded time of at least 20 ms (the C6 services the
+     interrupt within its 2 ms thread wake, so 20 ms is ten wakes of margin). Register 0 changed and the boot generation
+     unchanged: resynced. The boot generation changed: the C6 rebooted, so start again at step 1 against the new boot;
   5. on timeout, retries from step 1: after a C6 reset the interrupt is lost, because the ROM and the stage are running
      and the slave is not up yet (IO ready is raised only once the kernel's scheduler runs), so the first interrupt never
      reaches the new kernel;

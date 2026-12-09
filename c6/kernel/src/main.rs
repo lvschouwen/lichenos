@@ -425,6 +425,8 @@ fn heartbeat() -> ! {
             n += 1;
         }
         let (mut tail, mut tail_n) = sdio::diag_tail();
+        const _: () =
+            assert!(lichen_c6_sdio::engine::DIAG_FIELDS + 2 <= lichen_c6_diag::TAIL_MAX, "the diag tail is full");
         // the SDIO thread's own free stack (stack_free lists the slots in spawn order), and whether SPI1 is locked
         let extra = [
             ("sd_stack", unused.get(SDIO_SLOT.load(Relaxed)).copied().flatten().unwrap_or(0) as u32),

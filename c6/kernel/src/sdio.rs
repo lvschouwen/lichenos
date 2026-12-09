@@ -15,10 +15,11 @@
 //! host fetches exactly that frame; the host finishing the read raises `rx_eof`.
 //!
 //! Host-visible contract added here (the P4 side must match; it is not in the wire format). Before EVERY HELLO (its own
-//! restart, a lost peer, a C6 reset) the host: waits for IO ready with no CMD53 in flight; reads shared register 0 (the
+//! restart, a lost peer, a C6 reset) the host: waits for IO ready (CCCR I/O Ready, register 0x03 bit 1) with no CMD53 in flight; reads shared register 0 (the
 //! resync counter) and registers 4..7 (the boot generation, a u32, never 0, the value TIME reports); sends slave
-//! interrupt 0 (CONF_W7 bit 0, `essl::send_slave_intr`); waits a bounded time for register 0 OR the boot generation to
-//! change (either counts as resynced); retries on timeout, because after a C6 reset the interrupt is lost in the ROM and the
+//! interrupt 0 (CONF_W7 bit 0, `essl::send_slave_intr`); waits at least 20 ms (ten of the C6's 2 ms wakes) for register 0 OR the
+//! boot generation to change (register 0 changed and the boot generation unchanged: resynced; the boot generation changed: the
+//! C6 rebooted, start again at the first step against the new boot); retries on timeout, because after a C6 reset the interrupt is lost in the ROM and the
 //! stage and the slave is not up until the scheduler runs; and only then zeroes its own counters. The C6 meanwhile stops
 //! both DMA paths, zeroes TOKEN and PKT_LEN, drops every buffer and the session, and re-arms. IO ready (HINF) is raised
 //! by the sdio thread, once the scheduler runs. Full text: docs/c6-boot.md.

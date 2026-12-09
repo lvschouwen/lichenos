@@ -516,6 +516,7 @@ fn the_diag_fields_fit_the_line_and_show_pool_use() {
     let s = Sim::up();
     let mut keys = Vec::new();
     s.eng.diag_fields(|k, v| keys.push((k, v)));
+    assert_eq!(keys.len(), DIAG_FIELDS);
     assert!(keys.len() <= 24 && keys.iter().all(|(k, _)| k.len() <= 10), "{keys:?}");
     assert!(keys.contains(&("sd_link", 1)));
     assert!(keys.iter().any(|(k, v)| *k == "sd_rxlow" && *v as usize <= RX_BUFS));

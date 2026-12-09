@@ -41,6 +41,9 @@ pub const CHIP_ESP32C6: u8 = 13;
 pub const DIAG_LINE: u8 = 1;
 pub const DIAG_ECHO: u8 = 2;
 pub const DIAG_ECHO_REPLY: u8 = 3;
+/// How many fields `Engine::diag_fields` puts (pinned by a host test; the kernel asserts at compile time that these
+/// and its own extras fit the diag line's tail).
+pub const DIAG_FIELDS: usize = 21;
 /// The longest diag line the link carries (the diag crate's line plus the SDIO counters).
 pub const LINE_MAX: usize = 1024;
 /// The longest text `set_line` keeps (the kind byte is part of the frame body).
