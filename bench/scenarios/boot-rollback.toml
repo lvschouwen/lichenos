@@ -29,7 +29,7 @@ allow-crash = true
 kind = "reset"
 secs = 45
 boot-secs = 20
-send = "boot"
+send = "until kernel ready;boot"
 expect.01 = "kernel ready"
 expect.02 = "boot slot=0 "
 absent.01 = "KERNEL PANIC"

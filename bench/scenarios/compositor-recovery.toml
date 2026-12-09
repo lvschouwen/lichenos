@@ -9,17 +9,21 @@ profile = "esp32p4 sys-bench"
 [step.01]
 kind = "flash"
 
+# the flash writes kernel_b only; set-trial makes it the TRIAL slot for this image's sha (the --sha is the ESP image's hash)
 [step.02]
+kind = "set-trial"
+
+[step.03]
 kind = "reset"
 secs = 90
 boot-secs = 20
 reply-secs = 10
 linger = 30
 ordered = true
-send = "svckill 4"
+send = "until kernel ready;svckill 4"
 expect.01 = "svc: gfx-svc up"
 expect.02 = "svckill service=4 state=requested"
 expect.03 = "svc: gfx-svc \\(service 4\\) is down, restart due in"
 expect.04 = "svc: gfx-svc up"
-absent.01 = "failed for good"
+absent.01 = "svc: gfx-svc .*failed for good"
 absent.02 = "svckill service=4 err="

@@ -175,13 +175,48 @@ pub fn send_word_ok(w: &str) -> bool {
         && w.split(' ').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
-/// At most [`SEND_MAX`] words, each [`send_word_ok`], or why not.
+/// The most seconds one `wait <s>` pacing word holds the run (#816; capture.py PACE_WAIT_MAX_S: keep both equal).
+pub const PACE_WAIT_MAX_S: u32 = 60;
+/// The longest `until <text>` pacing text (#816; capture.py PACE_TEXT_MAX: keep both equal).
+pub const PACE_TEXT_MAX: usize = 64;
+
+/// A pacing word (#816), host-side only: `wait <1..60>` holds the next word that many seconds after the reply before
+/// it, `until <text>` holds it until `text` (1..64 bytes of log text, words joined by single spaces) has been printed.
+/// Never written to the badge: capture.py takes these words off the list, and only [`send_word_ok`] words reach the UART.
+pub fn pace_word_ok(w: &str) -> bool {
+    let (kind, arg) = w.split_once(' ').unwrap_or((w, ""));
+    let log_text = |t: &str| {
+        (1..=PACE_TEXT_MAX).contains(&t.len())
+            && t.split(' ')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_=.:,()[]-".contains(&b)))
+    };
+    match kind {
+        "wait" => {
+            arg.len() <= 2
+                && !arg.starts_with('0')
+                && arg.bytes().all(|b| b.is_ascii_digit())
+                && arg.parse::<u32>().is_ok_and(|s| (1..=PACE_WAIT_MAX_S).contains(&s))
+        }
+        "until" => log_text(arg),
+        _ => false,
+    }
+}
+
+/// Whether a scenario or `--send` word is a pacing word (#816), not a console word.
+pub fn is_pace_word(w: &str) -> bool {
+    matches!(w.split(' ').next(), Some("wait" | "until"))
+}
+
+/// At most [`SEND_MAX`] words, each a console word ([`send_word_ok`]) or a pacing word ([`pace_word_ok`]), or why not.
 pub fn send_words_ok(words: &[String]) -> std::result::Result<(), String> {
     if words.len() > SEND_MAX {
         return Err(format!("at most {SEND_MAX} --send words, not {}", words.len()));
     }
-    match words.iter().find(|w| !send_word_ok(w)) {
-        Some(w) => Err(format!("--send {w:?}: a word is 1..32 of [a-z0-9 ]")),
+    let ok = |w: &String| if is_pace_word(w) { pace_word_ok(w) } else { send_word_ok(w) };
+    match words.iter().find(|w| !ok(w)) {
+        Some(w) => {
+            Err(format!("--send {w:?}: a word is 1..32 of [a-z0-9 ], or a pacing word (wait <s>, until <text>)"))
+        }
         None => Ok(()),
     }
 }
@@ -263,7 +298,17 @@ impl Remote {
 /// send word's wait (a c6 word's own deadline, #732: the helper outlives `secs` while a `c6 write` runs, and this limit
 /// must never cut it off, since the helper's end is an EN reset).
 pub fn capture_secs(c: &Capture) -> u32 {
-    c.secs + c.ready_secs + 90 + c.send.iter().map(|w| c6_wait(w, c.reply_secs)).sum::<u32>()
+    c.secs + c.ready_secs + 90 + c.send.iter().map(|w| word_secs(w, c.reply_secs)).sum::<u32>()
+}
+
+/// What one send word may hold the run (#816): a pacing word its wait (`wait <s>`) or its `until` bound (`reply_secs`),
+/// a console word its [`c6_wait`].
+pub fn word_secs(w: &str, reply_secs: u32) -> u32 {
+    match w.split_once(' ') {
+        Some(("wait", s)) if is_pace_word(w) => s.parse().unwrap_or(0),
+        _ if is_pace_word(w) => reply_secs,
+        _ => c6_wait(w, reply_secs),
+    }
 }
 
 /// `c6 write c6img` at its slowest (#732; the same sum as capture.py's `c6_write_secs`, both pinned to 921 by tests):
@@ -732,5 +777,40 @@ mod tests {
         }
         assert!(render(&Remote::Capture(Capture { reply_secs: 0, ..send.clone() })).is_err());
         assert!(render(&Remote::Capture(Capture { reply_secs: 61, ..send })).is_err());
+    }
+
+    #[test]
+    fn pacing_words_are_host_side_and_bounded() {
+        // #816: a pacing word rides in the send list, is never a console word, and holds the run by its own time
+        for ok in ["wait 1", "wait 60", "until kernel ready", "until c6link ev=up peer_build="] {
+            assert!(pace_word_ok(ok) && send_words_ok(&[ok.into()]).is_ok(), "{ok}");
+        }
+        for bad in ["wait 0", "wait 61", "wait 05", "wait", "until", "until a;b", "until 'x'", "until  x", "until x "] {
+            assert!(!pace_word_ok(bad), "{bad}");
+            assert!(send_words_ok(&[bad.into()]).is_err(), "{bad}");
+        }
+        let send = Capture {
+            send: vec!["wait 5".into(), "until kernel ready".into(), "ver".into()],
+            reply_secs: 3,
+            ..capture_c()
+        };
+        assert_eq!(capture_secs(&send), capture_secs(&capture_c()) + 5 + 3 + 3);
+        let s = render(&Remote::Capture(send)).unwrap();
+        assert!(s.ends_with("send 3 'wait 5' 'until kernel ready' ver"), "{s}");
+    }
+
+    fn capture_c() -> Capture {
+        Capture {
+            port: P.into(),
+            mode: CaptureMode::Reset,
+            secs: 20,
+            boot_secs: 10,
+            baud: 460800,
+            console_baud: 115200,
+            follow: true,
+            ready_secs: 0,
+            send: Vec::new(),
+            reply_secs: 3,
+        }
     }
 }

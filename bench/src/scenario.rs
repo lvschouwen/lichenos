@@ -61,6 +61,8 @@ pub struct Step {
     pub linger: u32,
     pub ordered: bool,
     pub allow_crash: bool,
+    /// A flash step that a run without `--image` skips (a RAM-only run, #816); other flash steps need `--image`.
+    pub optional: bool,
     pub checks: Vec<Check>,
 }
 
@@ -103,6 +105,10 @@ fn nums(t: &[&str], min: usize, max: usize, max_len: usize) -> bool {
 /// (`c6link <verb> <numbers>`, `svckill <n>`, `c6 status|info|rom|reset`, `c6 log <1..120>`), plus the read-only console words.
 /// A scenario file is therefore never a way past the guard: `c6 write c6img`, `c6 sdio`, `run` and `kill` stay out.
 pub fn send_allowed(w: &str) -> bool {
+    // a pacing word (#816) is host-side: capture.py holds the next word on it and never writes it
+    if crate::remote::is_pace_word(w) {
+        return crate::remote::pace_word_ok(w);
+    }
     let t: Vec<&str> = w.split(' ').collect();
     match t.as_slice() {
         ["ver" | "boot" | "up" | "clk" | "mem" | "ps" | "ipc" | "faults" | "wdt"] => true,
@@ -189,6 +195,7 @@ const STEP_KEYS: &[&str] = &[
     "linger",
     "ordered",
     "allow-crash",
+    "optional",
     "expect",
     "absent",
     "perf",
@@ -224,8 +231,12 @@ fn step_of(id: &str, t: &Table) -> Result<Step, String> {
         linger: int_of(t, "linger", 0, 0, 600)?,
         ordered: flag_of(t, "ordered")?,
         allow_crash: flag_of(t, "allow-crash")?,
+        optional: flag_of(t, "optional")?,
         checks: checks_of(t)?,
     };
+    if step.optional && kind != Kind::Flash {
+        return Err("optional is for a flash step: a run without --image skips it".into());
+    }
     let captures = matches!(kind, Kind::Flash | Kind::Reset | Kind::LoadRam);
     if !captures && (!step.send.is_empty() || !step.checks.is_empty()) {
         return Err(format!(
@@ -263,8 +274,8 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
 /// What the command line must give for this scenario, checked before the lock and the badge: (`--image` with
 /// `--slot`, `--ram-image`).
 pub fn needs(sc: &Scenario) -> (bool, bool) {
-    let has = |f: fn(Kind) -> bool| sc.steps.iter().any(|s| f(s.kind));
-    (has(|k| matches!(k, Kind::Flash | Kind::SetTrial)), has(|k| k == Kind::LoadRam))
+    let needs_image = |s: &Step| s.kind == Kind::SetTrial || (s.kind == Kind::Flash && !s.optional);
+    (sc.steps.iter().any(needs_image), sc.steps.iter().any(|s| s.kind == Kind::LoadRam))
 }
 
 #[cfg(test)]
@@ -331,6 +342,28 @@ mod tests {
         ] {
             assert!(!send_allowed(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pacing_words_are_on_the_allowlist_and_host_side_only() {
+        // #816: wait and until are judged by their own grammar, never by the console words
+        for ok in ["wait 1", "wait 60", "until kernel ready", "until c6link ev=up peer_build="] {
+            assert!(send_allowed(ok), "{ok}");
+        }
+        for bad in ["wait 0", "wait 61", "wait", "until", "until a;b", "until 'x'"] {
+            assert!(!send_allowed(bad), "{bad}");
+        }
+        let bad = "name = \"t\"\nprofile = \"p\"\n[step.01]\nkind = \"reset\"\nsecs = 9\nsend = \"wait 61\"\n";
+        assert!(parse(bad).is_err_and(|e| e.contains("wait 61")));
+    }
+
+    #[test]
+    fn an_optional_flash_is_skipped_without_an_image_and_needs_nothing() {
+        let sc = parse("name = \"t\"\nprofile = \"p\"\n[step.01]\nkind = \"flash\"\noptional = true\n[step.02]\nkind = \"reset\"\nsecs = 9\n").unwrap();
+        assert_eq!(needs(&sc), (false, false), "an optional flash asks for no --image");
+        let strict = parse("name = \"t\"\nprofile = \"p\"\n[step.01]\nkind = \"flash\"\n").unwrap();
+        assert_eq!(needs(&strict), (true, false));
+        assert!(parse("name = \"t\"\nprofile = \"p\"\n[step.01]\nkind = \"reset\"\noptional = true\n").is_err());
     }
 
     const MINI: &str =

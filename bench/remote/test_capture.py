@@ -122,6 +122,35 @@ class ReadTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(b"late event" in shown, want_late, f"ready_secs={ready}")
 
+    def test_a_paced_word_past_the_settle_is_still_sent_and_judged(self):
+        """#816: with a settle, the words still to go keep the run open; the settle counts from the last word."""
+        clock = Clock()
+        orig = capture.time.monotonic
+        capture.time.monotonic = clock
+        out, old = io.BytesIO(), sys.stdout
+        sys.stdout = io.TextIOWrapper(out)
+        try:
+            port = PortRecorder({"ver": b"ver kernel=a stage=b build=c\nok\n"})
+            log = bytearray()
+            sender = capture.Sender(port, ["wait 8", "ver"], 2, log.extend, clock)
+            chunks = [b"lichen-v3 x platform p\n", b"kernel ready\n"] + [b""] * 200
+            serial = FakeSerial(chunks, clock)
+            real = serial.read
+
+            def read(n):
+                c = real(n)
+                return port.pending.pop(0) + c if port.pending else c
+
+            serial.read = read
+            rc = capture.read_until(serial, 120, 5, True, 1, None, capture.Times(clock), None, sender)
+        finally:
+            sys.stdout.flush()
+            sys.stdout = old
+            capture.time.monotonic = orig
+        self.assertEqual(rc, 0)
+        self.assertEqual(port.written, b"ver\r\n", "the word after the wait is written, not cut off by the settle")
+        self.assertIn("--- reply ver ok", log.decode())
+
     def test_a_stamped_end_line_ends_the_run(self):
         """#779: the record prefix may open the END line; a prefix inside the line does not make one."""
         rc, _ = self.run_read([b"lichen-v3 x platform p\n", b"[     3.000001] p4.0 END ok\n"])
@@ -379,6 +408,59 @@ class SendTests(unittest.TestCase):
         self.assertTrue(set(port.written) <= set(b"abcdefghijklmnopqrstuvwxyz0123456789 \r\n"))
         with self.assertRaises(ValueError):
             capture.Sender(PortRecorder({}), ["ver;reboot"], 2, lambda b: None).send_next()
+
+    # ---- #816: pacing words are host-side only ----
+
+    def test_pacing_words_are_never_written_and_gate_the_next_word(self):
+        port, out = self.run_sends(
+            ["wait 2", "ver", "until log: marker", "clk"],
+            {"ver": b"ver kernel=a stage=b build=c\nlog: marker\nok\n", "clk": b"clk cpu_hz=1 psram_hz=2\nok\n"})
+        self.assertEqual(port.written, b"ver\r\nclk\r\n")
+        self.assertIn("--- pace wait 2", out)
+        self.assertIn("--- pace until log: marker ok", out)
+        self.assertLess(out.index("--- reply ver ok"), out.index("--- send clk"))
+
+    def test_an_until_waits_for_its_text_and_a_missing_one_writes_nothing_after(self):
+        clock = Clock()
+        port = PortRecorder({"ver": b"ver kernel=a stage=b build=c\nok\n", "clk": b"clk cpu_hz=1 psram_hz=2\nok\n"})
+        out = bytearray()
+        s = capture.Sender(port, ["ver", "until c6link ev=up peer_build=", "clk"], 2, out.extend, clock)
+        s.step(b"lichen-v3 abc platform p\nkernel ready\n")
+        for _ in range(20):  # the reply, then the gate is armed; its text has not come
+            clock.t += 0.1
+            s.step(port.pending.pop(0) if port.pending else b"")
+        self.assertEqual(port.written, b"ver\r\n", "the gate holds the next word")
+        s.step(b"c6link ev=up peer_build=0xa3350949\n")  # the text lands: the gate opens on this step
+        self.assertEqual(port.written, b"ver\r\nclk\r\n", "the clk is due at once")
+        steps = 0
+        while not s.done and steps < 200:
+            clock.t += 0.1
+            s.step(port.pending.pop(0) if port.pending else b"")
+            steps += 1
+        self.assertEqual(port.written, b"ver\r\nclk\r\n")
+        self.assertIn("--- pace until c6link ev=up peer_build= ok", out.decode())
+
+    def test_an_until_that_never_opens_ends_the_sending_with_a_timeout_line(self):
+        clock = Clock()
+        port = PortRecorder({})
+        out = bytearray()
+        s = capture.Sender(port, ["until never printed", "ver"], 2, out.extend, clock)
+        s.step(b"lichen-v3 abc platform p\nkernel ready\n")
+        for _ in range(100):
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(port.written, b"", "nothing after a gate that never opened")
+        self.assertTrue(s.done)
+        self.assertIn("--- pace until never printed timeout", out.decode())
+
+    def test_pacing_word_grammar(self):
+        for ok in ("wait 1", "wait 60", "until kernel ready", "until c6link ev=up peer_build=", "until a" * 1 + "b" * 62):
+            self.assertTrue(capture.pace_ok(ok), ok)
+        for bad in ("wait 0", "wait 61", "wait 05", "wait x", "wait", "until", "until a;b", "until 'x'",
+                    "until " + "a" * 65, "until  x", "until x "):
+            self.assertFalse(capture.pace_ok(bad), bad)
+        self.assertIsNotNone(capture.split_send(["reset", P, "30", "10", "1", "1", "1", "0", "send", "3", "wait 2", "until kernel ready", "ver"]))
+        self.assertIsNone(capture.split_send(["reset", P, "30", "10", "1", "1", "1", "0", "send", "3", "wait 0"]))
 
     # ---- #732: the #720 C6 dev commands ----
 

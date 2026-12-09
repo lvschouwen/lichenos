@@ -261,6 +261,8 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
 /// only its `--- got <line>` lines (the reply as it accepted it) are read, and they are checked again by
 /// [`pick_reply`]; the UART text around them is log output. A word without its markers is `not sent`.
 pub fn send_replies(log: &str, words: &[String]) -> Vec<SendReply> {
+    // pacing words (#816) are never written, so they have no exchange: the console words alone are matched
+    let words: Vec<&String> = words.iter().filter(|w| !crate::remote::is_pace_word(w)).collect();
     let mut found: Vec<SendReply> = Vec::new();
     let mut open: Option<(String, Vec<&str>, bool)> = None;
     for line in log.lines().map(|l| l.trim_end_matches('\r')) {
@@ -280,10 +282,18 @@ pub fn send_replies(log: &str, words: &[String]) -> Vec<SendReply> {
     words
         .iter()
         .enumerate()
-        .map(|(i, w)| match found.get(i).filter(|f| &f.word == w) {
+        .map(|(i, w)| match found.get(i).filter(|f| &f.word == *w) {
             Some(f) => f.clone(),
-            None => SendReply { word: w.clone(), status: "not_sent".into(), reply: None, resent: false },
+            None => SendReply { word: (*w).clone(), status: "not_sent".into(), reply: None, resent: false },
         })
+        .collect()
+}
+
+/// The pacing gates that never opened (#816): the helper's `--- pace until <text> timeout` lines, one problem each.
+pub fn pace_problems(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|l| l.trim_end_matches('\r').strip_prefix("--- pace until ")?.strip_suffix(" timeout"))
+        .map(|text| format!("send until {text}: the text was not printed, so the words after it were not sent"))
         .collect()
 }
 
@@ -346,6 +356,7 @@ pub fn load_ram(t: &mut dyn Transport, port: &str, bin: &[u8], o: &LoadRamOpts) 
     let mut r = ops::judge(t.run(&Remote::Capture(cap))?, &Judge { follow, ..o.judge.clone() }, None)?;
     let replies = send_replies(&r.log, &o.send);
     r.problems.extend(send_problems(&replies));
+    r.problems.extend(pace_problems(&r.log));
     Ok((r, replies))
 }
 

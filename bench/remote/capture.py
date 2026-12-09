@@ -65,6 +65,29 @@ READY = re.compile(rb"(^|[\r\n])" + STAMP + rb"kernel ready")
 # words of [a-z0-9] joined by single spaces, 1..32 bytes (review-674 L2: no blank, leading or trailing space)
 WORD = re.compile(r"(?=.{1,32}$)[a-z0-9]+( [a-z0-9]+)*")
 MAX_WORDS = 16
+# Pacing words (#816): host-side only, never written to the UART. `wait <s>` holds the next word <s> seconds after the
+# reply before it; `until <text>` holds it until <text> has been printed since the chunk the previous word was
+# answered in (its reply_secs bound: a timeout writes nothing after it, like a silent word). The text is printed log
+# text (a log line, not a console word), so it may carry '=' and the other punctuation of the device's lines.
+PACE_WAIT_MAX_S = 60
+PACE_TEXT_MAX = 64
+PACE_TEXT = re.compile(r"[A-Za-z0-9_=.:,()\[\]-]+( [A-Za-z0-9_=.:,()\[\]-]+)*")
+PACE_WAIT = re.compile(r"[1-9][0-9]?")
+
+
+def pace_ok(w):
+    """A pacing word (see PACE_*): `wait <1..60>` or `until <1..64 bytes of log text>`."""
+    kind, _, arg = w.partition(" ")
+    if kind == "wait":
+        return PACE_WAIT.fullmatch(arg) is not None and int(arg) <= PACE_WAIT_MAX_S
+    if kind == "until":
+        return len(arg) <= PACE_TEXT_MAX and PACE_TEXT.fullmatch(arg) is not None
+    return False
+
+
+def is_pace(w):
+    return w.partition(" ")[0] in ("wait", "until")
+
 # no 'kernel ready' this long after the banner: send anyway (a kernel that does not print it)
 SEND_GRACE_S = 3.0
 
@@ -78,7 +101,7 @@ def split_send(argv):
     if len(rest) < 2 or not rest[0].isdigit() or not 1 <= int(rest[0]) <= 60:
         return None
     words = rest[1:]
-    if len(words) > MAX_WORDS or not all(WORD.fullmatch(w) for w in words):
+    if len(words) > MAX_WORDS or not all(pace_ok(w) if is_pace(w) else WORD.fullmatch(w) for w in words):
         return None
     return fixed, (int(rest[0]), words)
 
@@ -242,10 +265,11 @@ class Sender:
         self.seen, self.banner_at, self.cur, self.deadline, self.line = bytearray(), None, None, 0.0, b""
         self.tries, self.reply, self.drain_until, self.sent_at = 0, None, None, 0.0
         self.prior_term = None  # the SIGHUP/SIGTERM handlers to give back after a c6 write
+        self.all, self.chunk_from, self.pace, self.sent = bytearray(), 0, None, False  # pacing (#816)
 
     @property
     def done(self):
-        return not self.words and self.cur is None and self.drain_until is None
+        return not self.words and self.cur is None and self.drain_until is None and self.pace is None
 
     def note(self, text):
         self.out(("\n--- " + text + "\n").encode())
@@ -268,8 +292,38 @@ class Sender:
         return self.deadline if self.cur is not None and self.cur.startswith("c6 write") else None
 
     def send_next(self):
-        self.cur, self.tries = self.words.pop(0), 1
-        self.write(self.cur, "send")
+        word = self.words.pop(0)
+        if is_pace(word):  # host-side only: the next word waits for the pacing word's end (#816)
+            self.start_pace(word)
+            return
+        self.cur, self.tries, self.sent = word, 1, True
+        self.write(word, "send")
+
+    def start_pace(self, word):
+        if not pace_ok(word):
+            raise ValueError("not a pacing word")
+        now = self.clock()
+        kind, _, arg = word.partition(" ")
+        # an until looks at the output from the chunk the previous reply came in (all of it before the first word)
+        gate_from = self.chunk_from if self.sent else 0
+        self.pace = (kind, arg, now + (int(arg) if kind == "wait" else self.reply_secs), gate_from)
+        self.note(f"pace {word}")
+
+    def step_pace(self, now):
+        kind, arg, deadline, gate_from = self.pace
+        if kind == "until":
+            if self.all.find(arg.encode(), gate_from) < 0:
+                if now < deadline:
+                    return
+                self.note(f"pace until {arg} timeout")
+                self.words, self.pace = [], None  # nothing after a gate that never opened is written
+                return
+            self.note(f"pace until {arg} ok")
+        elif now < deadline:
+            return
+        self.pace = None
+        if self.words:
+            self.send_next()
 
     def finish(self, how):
         # the reply as accepted, so lichen-bench parses exactly these lines, never the log around them
@@ -290,11 +344,16 @@ class Sender:
     def step(self, chunk):
         """Feed what the UART gave (may be empty); sends and frames as due."""
         now = self.clock()
+        self.chunk_from = len(self.all)
+        self.all += chunk
         if self.drain_until is not None:
             self.line = b""
             if now >= self.drain_until:
                 self.drain_until = None
                 self.send_next()
+            return
+        if self.pace is not None:
+            self.step_pace(now)
             return
         if self.cur is None:
             self.seen += chunk
@@ -527,6 +586,10 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
             # words cause; without one the run ends there (load-ram --send)
             if sender.done and not ready_secs:
                 return 0
+            # #816: with a settle the words still to go keep the run open, so the settle counts from the last word's
+            # end (a paced or burst word past the settle would otherwise be cut off); the sender always ends
+            if ready_secs and times.ready is not None and not sender.done:
+                end = max(end, time.monotonic() + ready_secs)
         if b"lichen-v3 " not in buf and time.monotonic() - start > boot_secs and not writing():
             say(f"\ncapture: no 'lichen-v3 ' banner within {boot_secs} s")
             return 5

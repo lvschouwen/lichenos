@@ -90,8 +90,18 @@ fn need<'a, T>(v: &'a Option<T>, what: &str) -> Result<&'a T> {
     v.as_ref().ok_or_else(|| BenchError::Usage(format!("the scenario needs {what}")))
 }
 
+/// A RAM-only run (#816): `--ram-image` without `--image`. Its optional flash steps are skipped, and its reset steps
+/// are RAM loads (the badge holds no image of this run's to reset into).
+fn ram_only(inp: &Inputs) -> bool {
+    inp.image.is_none() && inp.ram.is_some()
+}
+
 fn one_step(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, out: &mut Outcome) -> Result<()> {
     match step.kind {
+        Kind::Flash if step.optional && inp.image.is_none() => {
+            out.log.push_str(&format!("flash step {} skipped: no --image (a RAM-only run)\n", step.id));
+            Ok(())
+        }
         Kind::Flash => {
             let slot = need(&inp.slot, "--slot")?;
             let w = ops::write_slot(t, port, need(&inp.image, "--image")?, slot);
@@ -99,7 +109,7 @@ fn one_step(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, out: &
             out.log.push_str(&format!("wrote {} bytes to {slot}, sha256 {}\n", w.bytes, w.sha256));
             // #797: a flash step with sends or checks also captures the first boot of the new image (one reset)
             if !step.send.is_empty() || !step.checks.is_empty() {
-                let log = capture(t, port, step, inp)?;
+                let log = capture(t, port, step, inp, false)?;
                 judge_step(step, &log, out);
                 out.log.push_str(&benchlog::strip_host_paths(&log));
                 out.log.push('\n');
@@ -117,7 +127,8 @@ fn one_step(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, out: &
             Ok(())
         }
         Kind::Reset | Kind::LoadRam => {
-            let log = capture(t, port, step, inp)?;
+            let ram = step.kind == Kind::LoadRam || ram_only(inp);
+            let log = capture(t, port, step, inp, ram)?;
             judge_step(step, &log, out);
             out.log.push_str(&benchlog::strip_host_paths(&log));
             out.log.push('\n');
@@ -127,8 +138,7 @@ fn one_step(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, out: &
 }
 
 /// One capture: the helper's reset (or RAM load) with the step's send words; its log text.
-fn capture(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs) -> Result<String> {
-    let ram = step.kind == Kind::LoadRam;
+fn capture(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, ram: bool) -> Result<String> {
     if ram {
         let bin = need(&inp.ram, "--ram-image")?;
         loadram::gate(bin)?;
@@ -178,7 +188,9 @@ fn judge_step(step: &Step, log: &str, out: &mut Outcome) {
     if !step.allow_crash && logparse::parse(log).resets > 0 {
         fail(out, "the badge reset under the capture (ROM banner after the kernel's)".into());
     }
-    for p in loadram::send_problems(&loadram::send_replies(log, &step.send)) {
+    for p in
+        loadram::send_problems(&loadram::send_replies(log, &step.send)).into_iter().chain(loadram::pace_problems(log))
+    {
         fail(out, p);
     }
     let measured = perf::parse_log(log).0;
@@ -403,6 +415,31 @@ mod tests {
     }
 
     #[test]
+    fn a_ram_only_run_skips_the_optional_flash_and_loads_its_resets() {
+        let steps = "[step.01]\nkind = \"flash\"\noptional = true\n[step.02]\nkind = \"reset\"\nsecs = 10\n";
+        let inp = Inputs { image: None, slot: None, ram: Some(b"not an image".to_vec()) };
+        let (o, fake) = run_with(&sc(steps), &[BOOT], &inp);
+        assert!(o.log.contains("flash step 01 skipped"), "{}", o.log);
+        assert!(!fake.wrote(), "nothing is written in a RAM-only run");
+        // the reset is a RAM load: its gate refuses the junk image before any capture
+        assert!(matches!(o.error, Some(BenchError::Refused(_))), "{:?}", o.error);
+        assert_eq!(fake.captures(), 0, "the refusal comes before the capture");
+    }
+
+    #[test]
+    fn a_pacing_gate_that_never_opened_fails_the_step() {
+        // #816: the helper's timeout line is the verdict; the words after the gate are not_sent
+        let steps = "[step.01]\nkind = \"reset\"\nsecs = 20\nsend = \"until never printed;ver\"\n";
+        let log = format!("{BOOT}\n--- pace until never printed timeout\n");
+        let (o, _) = run_with(&sc(steps), &[&log], &Inputs::default());
+        assert!(
+            o.failures.iter().any(|f| f.contains("until never printed: the text was not printed")),
+            "{:?}",
+            o.failures
+        );
+    }
+
+    #[test]
     fn every_builtin_scenario_checks_its_own_example_log() {
         // the first-interactive-boot row passes on the lines the issue names, and fails without gfx-svc
         let s = scenario::builtin("first-interactive-boot").unwrap();
@@ -416,11 +453,18 @@ mod tests {
         let bad = format!("{BOOT}svc: Home up (core app, process 0)\n");
         assert!(!run_with(&s, &[&bad], &inp).0.pass());
         // compositor-recovery: the down line then a second up
-        let s = scenario::builtin("compositor-recovery").unwrap();
+        let mut s = scenario::builtin("compositor-recovery").unwrap();
+        // #816: the flash, the set-trial that makes its slot the TRIAL one, then the reset that boots it
+        assert_eq!(s.steps.iter().map(|x| x.kind).collect::<Vec<_>>(), [Kind::Flash, Kind::SetTrial, Kind::Reset]);
+        // the bootstate write itself is trial_step's (its tests); the fake badge has no bootstate to write
+        s.steps.retain(|x| x.kind != Kind::SetTrial);
         let log = format!(
             "{BOOT}svc: gfx-svc up (service 4, process 1)\n--- send svckill 4\n--- got svckill service=4 state=requested\n--- reply svckill 4 ok\nsvc: gfx-svc (service 4) is down, restart due in 100 ms\nsvc: gfx-svc up (service 4, process 2)\n"
         );
         let (o, _) = run_with(&s, &[&log], &inp);
         assert!(o.pass(), "{:?}", o.failures);
+        // #816: the absent is gfx-specific; another service's failure line (sys-bench's rogue stand-in) is not a gfx failure
+        let other = format!("{log}svc: rogue-stub failed for good\n");
+        assert!(run_with(&s, &[&other], &inp).0.pass(), "a non-gfx failure is not the gfx row's");
     }
 }

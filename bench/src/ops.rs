@@ -304,6 +304,7 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
     let judged = judge(t.run(&Remote::Capture(cap))?, &j, written).map(|mut r| {
         // an unanswered or refused word fails the run, as on load-ram
         r.problems.extend(crate::loadram::send_problems(&crate::loadram::send_replies(&r.log, &o.send)));
+        r.problems.extend(crate::loadram::pace_problems(&r.log));
         r
     });
     match judged {
