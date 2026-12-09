@@ -29,16 +29,16 @@ const ECHO: u16 = 6;
 const FS: u16 = 3;
 
 fn sup() -> (Supervisor, Vec<u8>) {
-    let b = table(&[entry("app", 0, 0, 0, 0, 0), entry("echo", 1, ECHO, 1, 0, 1), entry("rogue", 1, FS, 1, 1, 1)]);
+    let b = table(&[entry("echo", 1, ECHO, 1, 0, 1), entry("rogue", 1, FS, 1, 1, 1)]);
     let t = SysTable::parse(&b).unwrap();
     (Supervisor::new(&t), b)
 }
 
 #[test]
-fn services_start_in_table_order_and_core_apps_are_not_supervised() {
+fn services_start_in_table_order() {
     let (mut s, _b) = sup();
-    assert_eq!(s.next(0), Some(Start { index: 4, entry: 1, place: 0, service: ECHO }));
-    assert_eq!(s.next(0), Some(Start { index: 5, entry: 2, place: 1, service: FS }));
+    assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
+    assert_eq!(s.next(0), Some(Start { index: 5, entry: 1, place: 1, service: FS }));
     assert_eq!(s.next(0), None);
     s.started(ECHO);
     assert!(s.running(ECHO) && !s.running(FS));
@@ -58,7 +58,7 @@ fn a_crash_loop_restarts_at_1_4_16_s_then_fails_and_the_other_service_is_untouch
         assert_eq!(s.ended(rogue, now), Ended::Restarting(FS));
         assert_eq!(s.due(), Some(now + wait));
         assert_eq!(s.next(now + wait - 1), None, "not before the backoff");
-        assert_eq!(s.next(now + wait), Some(Start { index: 5, entry: 2, place: 1, service: FS }));
+        assert_eq!(s.next(now + wait), Some(Start { index: 5, entry: 1, place: 1, service: FS }));
         s.started(FS);
         now += wait + 1;
     }
@@ -74,8 +74,8 @@ fn a_deferred_or_failed_start_is_told_apart() {
     let (mut s, _b) = sup();
     s.next(0);
     s.defer(ECHO, 20);
-    assert_eq!(s.next(19), Some(Start { index: 5, entry: 2, place: 1, service: FS }), "the other service goes on");
-    assert_eq!(s.next(20), Some(Start { index: 4, entry: 1, place: 0, service: ECHO }));
+    assert_eq!(s.next(19), Some(Start { index: 5, entry: 1, place: 1, service: FS }), "the other service goes on");
+    assert_eq!(s.next(20), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
     assert_eq!(s.start_failed(ECHO, 20), Ended::Restarting(ECHO));
     assert_eq!(s.due(), Some(1_020));
 }
@@ -98,7 +98,7 @@ fn an_end_that_overtakes_its_start_reply_leaves_the_endpoint_unbound() {
     assert_eq!(s.ended(index_of(0), 5), Ended::Restarting(ECHO));
     assert!(!s.is_starting(ECHO), "the reply that follows must not bind: the endpoint is dead");
     // the restart's own start, and its reply, bind
-    assert_eq!(s.next(1_005), Some(Start { index: 4, entry: 1, place: 0, service: ECHO }));
+    assert_eq!(s.next(1_005), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
     assert!(s.is_starting(ECHO));
     s.started(ECHO);
     assert!(!s.is_starting(ECHO) && s.running(ECHO));
@@ -107,7 +107,7 @@ fn an_end_that_overtakes_its_start_reply_leaves_the_endpoint_unbound() {
 #[test]
 fn a_start_that_is_always_put_off_gives_up() {
     let (mut s, _b) = sup();
-    let first = Start { index: 4, entry: 1, place: 0, service: ECHO };
+    let first = Start { index: 4, entry: 0, place: 0, service: ECHO };
     assert_eq!(s.next(0), Some(first));
     for n in 0..MAX_DEFERS as u64 {
         assert!(s.defer(ECHO, n), "{n}");
@@ -244,4 +244,66 @@ fn the_cold_entrys_answers_map_to_the_load_failures_with_the_right_retry() {
         let f = cold_result(unknown).unwrap_err();
         assert_eq!(retry_of(f), Retry::ForBoot, "unknown code {unknown} is never a transient fault");
     }
+}
+
+/// Home (a core app, system place 2) between two services, as a prod table will carry it.
+fn sup_with_home() -> Supervisor {
+    let b = table(&[entry("echo", 1, ECHO, 1, 0, 1), entry("Home", 0, 0, 1, 2, 0), entry("rogue", 1, FS, 1, 1, 1)]);
+    Supervisor::new(&SysTable::parse(&b).unwrap())
+}
+
+#[test]
+fn a_core_app_starts_in_table_order_at_its_own_index_and_a_service_keeps_its_index() {
+    let mut s = sup_with_home();
+    let home = core_key(0);
+    assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
+    assert_eq!(s.next(0), Some(Start { index: 0, entry: 1, place: 2, service: home }), "process 0, system place 2");
+    assert_eq!(s.next(0), Some(Start { index: 5, entry: 2, place: 1, service: FS }), "the ordinal among services only");
+    assert_eq!(s.next(0), None);
+    assert_eq!(s.index_of_service(home), Some(0));
+    assert_eq!(s.at_index(0), Some((home, 1)));
+    assert_eq!(s.at_index(5), Some((FS, 2)));
+    assert_eq!(s.at_index(1), None);
+    assert!(is_core_key(home) && !is_core_key(ECHO));
+}
+
+#[test]
+fn a_core_app_that_ends_with_restart_never_fails_for_good_and_its_end_is_found_by_index() {
+    let mut s = sup_with_home();
+    let home = core_key(0);
+    while s.next(0).is_some() {}
+    for k in [ECHO, home, FS] {
+        s.started(k);
+    }
+    assert!(s.running(home));
+    assert_eq!(s.ended(0, 100), Ended::Failed { service: home, bound: true });
+    assert!(s.failed(home) && !s.failed(ECHO));
+    assert_eq!(s.next(1_000_000), None, "never restarts");
+    assert_eq!(s.ended(1, 100), Ended::Unknown, "no core app at index 1");
+}
+
+#[test]
+fn a_core_app_is_in_the_health_window_so_good_waits_for_it() {
+    use crate::health::{Health, WINDOW_MS};
+    let mut s = sup_with_home();
+    let mut h = Health::for_supervisor(&s);
+    while s.next(0).is_some() {}
+    for k in [ECHO, FS] {
+        s.started(k);
+    }
+    // the services alone are up: Home is not, so no GOOD however long the window runs
+    for t in (0..=WINDOW_MS + 1000).step_by(100) {
+        h.observe(&s, t);
+    }
+    assert!(!h.may_confirm_good(WINDOW_MS + 1000), "Home is not up");
+    s.started(core_key(0));
+    let t0 = WINDOW_MS + 1000;
+    for t in (t0..=t0 + WINDOW_MS + 1000).step_by(100) {
+        h.observe(&s, t);
+    }
+    assert!(h.may_confirm_good(t0 + WINDOW_MS + 1000), "all three up for the window");
+    // Home ends and never restarts: GOOD is out for the boot
+    s.ended(0, t0 + WINDOW_MS + 1100);
+    h.observe(&s, t0 + WINDOW_MS + 1200);
+    assert!(!h.may_confirm_good(t0 + WINDOW_MS + 1200));
 }

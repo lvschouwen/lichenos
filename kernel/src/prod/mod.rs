@@ -48,6 +48,7 @@ mod svc {
     pub(super) fn poll(_: &mut Link) {}
     pub(super) fn on_service(_: &mut Link, _: usize, _: u32, _: u32) {}
     pub(super) fn on_end(_: usize) {}
+    pub(super) fn on_started(_: usize) {}
     #[allow(dead_code)] // the svc-kill hook; these images start no services
     pub(super) fn kill(_: &mut Link, _: u16) -> Result<(), lichen_kcore::svckill::Refusal> {
         Err(lichen_kcore::svckill::Refusal::NoServices)

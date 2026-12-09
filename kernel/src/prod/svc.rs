@@ -1,4 +1,4 @@
-//! System services (#782, ADR-001 sections 3, 5.1 and 6): the kernel starts each `Service` entry of its table from the
+//! System services (#782, ADR-001 sections 3, 5.1 and 6) and core apps (#787): the kernel starts each entry of its table from the
 //! bundle in the booted slot, binds its service id to the endpoint it gave the process, and restarts it with backoff.
 //!
 //! - **Image path** (`load`): the 4 KiB bundle header ("LSYB") is checked first (erased or stale flash: no bundle, no
@@ -10,6 +10,9 @@
 //! - **Restarts** (`poll`, once per serve round): `kcore::svcsup` says what is due; one OP_START per call, never a wait
 //!   (invariant 12). "Not yet" (the place is not reaped, the heap block waits for the scrub, the flash is busy) defers
 //!   the start without spending a restart.
+//! - **Core apps** (`Role::CoreApp`, Home first) take the same paths at system origin as process 0-3 (the n-th core app
+//!   entry is process n), with no endpoint to bind: up once installed (boot) or at core 1's plain start reply (`on_started`).
+//!   Supervised like a service (`restart` in the entry), and in the health window: GOOD waits for them.
 //! - **A load-ram boot has no slot** (no BootInfo): no services (ADR Q6). Prod's table is the gfx service alone (#803); the others come with #630.
 use crate::global::Global;
 use crate::kprintln;
@@ -22,7 +25,7 @@ use lichen_kcore::elf;
 use lichen_kcore::health::{Gate, Health};
 use lichen_kcore::life::LifeError;
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
-use lichen_kcore::svcsup::{index_of, retry_of, Ended, LoadFail, Retry, Start, Supervisor};
+use lichen_kcore::svcsup::{is_core_key, retry_of, Ended, LoadFail, Retry, Start, Supervisor, CORE_KEY};
 use lichen_kcore::sysimg::{self, SysImage, SysTable};
 
 /// The staging block: the ELF file (`FILE_MAX`) then the flat image (one text window).
@@ -123,13 +126,22 @@ fn start_at_boot(k: &mut Kernel, s: Start) {
     let Some(e) = entry(&s) else { return };
     let r = load(&s, &e).and_then(|n| {
         let flat = &flat_buf(n)?[..n];
-        reaper::start_boot_service(k, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
+        if is_core_key(s.service) {
+            // a core app has no endpoint to bind: it is up once it is installed
+            return reaper::start_boot_coreapp(k, s.index, s.place, e.name, flat, e.grant())
+                .map(|()| None)
+                .map_err(|er| fail_of(&e, &er));
+        }
+        reaper::start_boot_service(k, s.index, s.place, e.name, flat, e.grant())
+            .map(Some)
+            .map_err(|er| fail_of(&e, &er))
     });
     match r {
-        Ok((ep, pid)) => {
+        Ok(Some((ep, pid))) => {
             // a first start finds the id free; a bound one is logged and the process runs unbound until it ends
             bound(None, s.index, s.service, ep, pid, e.name);
         }
+        Ok(None) => core_up(s.index, s.service, e.name),
         Err(f) => failed(&s, e.name, f),
     }
 }
@@ -146,9 +158,10 @@ pub(super) fn poll(l: &mut crate::smp::Link) {
     }
     let r = load(&s, &e).and_then(|n| {
         let flat = &flat_buf(n)?[..n];
-        reaper::start_service(l, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
+        let start = if is_core_key(s.service) { reaper::start_coreapp } else { reaper::start_service };
+        start(l, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
     });
-    // Ok: core 1's reply (`on_service`) says whether it runs
+    // Ok: core 1's reply (`on_service`, a core app's `on_started`) says whether it runs
     if let Err(f) = r {
         failed(&s, e.name, f);
     }
@@ -205,12 +218,46 @@ fn end(e: Ended, name: &str) {
     }
     match e {
         Ended::Restarting(s) => {
-            kprintln!("svc: {name} (service {s}) is down, restart due in {} ms", v.sup.restart_in(s, now_ms()))
+            let (kind, id) = who(s);
+            kprintln!("svc: {name} ({kind} {id}) is down, restart due in {} ms", v.sup.restart_in(s, now_ms()))
+        }
+        // a core app has no id and no endpoint: nothing to break
+        Ended::Failed { service: s, .. } if is_core_key(s) => {
+            kprintln!("svc: {name} (core app {}) failed for good", s - CORE_KEY)
         }
         Ended::Failed { service: s, bound } => {
             kprintln!("svc: {name} (service {s}) failed for good: {}ENOENT", if bound { "EPIPE, then " } else { "" })
         }
         Ended::Unknown => {}
+    }
+}
+
+/// How the log names a supervised key: a service by its id, a core app by its process index.
+fn who(key: u16) -> (&'static str, u16) {
+    if is_core_key(key) {
+        ("core app", key - CORE_KEY)
+    } else {
+        ("service", key)
+    }
+}
+
+/// A core app is running (#787): no endpoint to bind, the supervisor and the health window hear of it.
+fn core_up(index: usize, key: u16, name: &str) {
+    if let Some(v) = svc() {
+        v.staged = None;
+        v.sup.started(key);
+        v.health.observe(&v.sup);
+    }
+    kprintln!("svc: {name} up (core app, process {index})");
+}
+
+/// Core 0, from the control reply of a core app's OP_START that core 1 took (a refusal comes as `on_end`).
+pub(super) fn on_started(i: usize) {
+    let Some(v) = svc() else { return };
+    let Some((key, entry)) = v.sup.at_index(i).filter(|&(k, _)| is_core_key(k)) else { return };
+    let name = v.table.get(entry).map_or("?", |e| e.name);
+    if v.sup.is_starting(key) {
+        core_up(i, key, name);
     }
 }
 
@@ -241,11 +288,8 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
 /// Core 0, from the control reply of a service's OP_START: bind its id.
 pub(super) fn on_service(l: &mut crate::smp::Link, i: usize, ep: u32, pid: u32) {
     let Some(v) = svc() else { return };
-    let found = (0..v.table.len()).filter_map(|n| v.table.get(n)).find_map(|e| match e.role {
-        sysimg::Role::Service(id) if id_index(v, id) == Some(i) => Some((id, e.name)),
-        _ => None,
-    });
-    let Some((service, name)) = found else { return };
+    let Some((service, entry)) = v.sup.at_index(i).filter(|&(k, _)| !is_core_key(k)) else { return };
+    let name = v.table.get(entry).map_or("?", |e| e.name);
     if v.sup.is_starting(service) {
         bound(Some(l), i, service, ep, pid, name);
     } else {
@@ -254,20 +298,6 @@ pub(super) fn on_service(l: &mut crate::smp::Link, i: usize, ep: u32, pid: u32) 
         kprintln!("svc: {name}: ended before its start reply: endpoint not bound");
         crate::ipc::serve::unbind(l, service, ep);
     }
-}
-
-/// The process index `service` runs as.
-fn id_index(v: &Svc, service: u16) -> Option<usize> {
-    let mut n = 0;
-    for e in v.table.iter() {
-        if let sysimg::Role::Service(id) = e.role {
-            if id == service {
-                return Some(index_of(n));
-            }
-            n += 1;
-        }
-    }
-    None
 }
 
 /// Core 0, `health`: whether the boot's GOOD may be written now (#783). True without services (empty table, load-ram).
@@ -314,11 +344,7 @@ pub(super) fn on_end(i: usize) {
 }
 
 fn name_of(v: &Svc, i: usize) -> &'static str {
-    v.table
-        .iter()
-        .filter(|e| matches!(e.role, sysimg::Role::Service(_)))
-        .nth(i.wrapping_sub(index_of(0)))
-        .map_or("?", |e| e.name)
+    v.sup.at_index(i).and_then(|(_, entry)| v.table.get(entry)).map_or("?", |e| e.name)
 }
 
 // ---- the image path ----

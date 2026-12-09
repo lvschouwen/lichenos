@@ -161,11 +161,12 @@ impl<'a> SysTable<'a> {
             return Err(TableError::Size);
         }
         let t = SysTable { bytes, count };
-        let mut services = 0;
+        let (mut services, mut cores) = (0, 0);
         for i in 0..count {
             let e = t.decode(i)?;
             services += matches!(e.role, Role::Service(_)) as usize;
-            if services > crate::procman::SERVICE_SLOTS {
+            cores += matches!(e.role, Role::CoreApp) as usize;
+            if services > crate::procman::SERVICE_SLOTS || cores > crate::procman::CORE_APPS.len() {
                 return Err(TableError::Services);
             }
             for j in 0..i {
@@ -219,7 +220,7 @@ impl<'a> SysTable<'a> {
         let service = u16_at(e, 58);
         let role = match (e[56], service) {
             (0, 0) => Role::CoreApp,
-            (1, s) if s != 0 => Role::Service(s),
+            (1, s) if s != 0 && s < crate::svcsup::CORE_KEY => Role::Service(s),
             _ => return Err(TableError::Field),
         };
         let restart = match e[80] {
@@ -235,14 +236,9 @@ impl<'a> SysTable<'a> {
         if e[82] != 0 || e[83] != 0 {
             return Err(TableError::Reserved);
         }
-        // a service runs in the system window, a core app at one of the system places of the app window (rev-782a M1)
-        let place_ok = match (role, window) {
-            (Role::CoreApp, Window::App) => {
-                crate::procman::CORE_APP_PLACES & 1u32.checked_shl(e[57] as u32).unwrap_or(0) != 0
-            }
-            (Role::Service(_), Window::System) => (e[57] as usize) < crate::palloc::SYS_PLACES,
-            _ => false,
-        };
+        // services and core apps run in the system window (#787: Home is linked for system place 0; the core apps' own
+        // process indices 0-3 are the supervisor's, not a place)
+        let place_ok = window == Window::System && (e[57] as usize) < crate::palloc::SYS_PLACES;
         if !place_ok {
             return Err(TableError::Place);
         }

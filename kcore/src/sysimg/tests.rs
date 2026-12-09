@@ -83,7 +83,11 @@ fn a_malformed_table_is_refused() {
 fn role_and_service_id_must_agree() {
     assert_eq!(SysTable::parse(&table(&[entry("a", 0, IMG, 1, 0, 1, 0)])).map(|_| ()), Err(TableError::Field));
     assert_eq!(SysTable::parse(&table(&[entry("a", 0, IMG, 0, 3, 0, 0)])).map(|_| ()), Err(TableError::Field));
-    assert!(SysTable::parse(&table(&[entry("a", 0, IMG, 0, 0, 0, 0)])).is_ok());
+    assert!(SysTable::parse(&table(&[entry("a", 0, IMG, 0, 0, 1, 0)])).is_ok());
+    // a service id from CORE_KEY up is the supervisor's key space for core apps (#787)
+    let key = crate::svcsup::CORE_KEY;
+    assert_eq!(SysTable::parse(&table(&[entry("a", 0, IMG, 1, key, 1, 0)])).map(|_| ()), Err(TableError::Field));
+    assert!(SysTable::parse(&table(&[entry("a", 0, IMG, 1, key - 1, 1, 0)])).is_ok());
 }
 
 #[test]
@@ -94,9 +98,9 @@ fn duplicates_are_refused() {
     for t in [same_name, same_place, same_svc] {
         assert_eq!(SysTable::parse(&t).map(|_| ()), Err(TableError::Duplicate));
     }
-    // the same place number in the two windows is two places
-    let two = table(&[entry("a", 0, IMG, 0, 0, 0, 0), entry("b", 0, IMG, 1, 3, 1, 0)]);
-    assert_eq!(SysTable::parse(&two).unwrap().len(), 2);
+    // a core app and a service share the system window's places
+    let two = table(&[entry("a", 0, IMG, 0, 0, 1, 0), entry("b", 0, IMG, 1, 3, 1, 0)]);
+    assert_eq!(SysTable::parse(&two).map(|_| ()), Err(TableError::Duplicate));
 }
 
 #[test]
@@ -152,10 +156,8 @@ fn a_manifest_that_differs_from_its_entry_is_refused() {
 fn a_role_in_the_wrong_window_or_a_place_out_of_range_is_refused() {
     let place = |e: [u8; ENTRY_LEN]| SysTable::parse(&table(&[e])).map(|_| ());
     assert_eq!(place(entry("a", 0, IMG, 1, 3, 0, 0)), Err(TableError::Place), "a service in the app window");
-    assert_eq!(place(entry("a", 0, IMG, 0, 0, 1, 0)), Err(TableError::Place), "a core app in the system window");
-    assert_eq!(place(entry("a", 0, IMG, 0, 0, 0, 4)), Err(TableError::Place), "an SD place of the app window");
-    assert_eq!(place(entry("a", 0, IMG, 0, 0, 0, 255)), Err(TableError::Place));
-    assert_eq!(place(entry("a", 0, IMG, 0, 0, 0, 3)), Ok(()));
+    assert_eq!(place(entry("a", 0, IMG, 0, 0, 0, 0)), Err(TableError::Place), "a core app in the app window (#787)");
+    assert_eq!(place(entry("a", 0, IMG, 0, 0, 1, 0)), Ok(()), "a core app at system place 0: Home");
     let n = crate::palloc::SYS_PLACES as u8;
     assert_eq!(place(entry("a", 0, IMG, 1, 3, 1, n)), Err(TableError::Place));
     assert_eq!(place(entry("a", 0, IMG, 1, 3, 1, 255)), Err(TableError::Place));
@@ -202,8 +204,16 @@ fn more_services_than_service_indices_are_refused() {
     const _: () = assert!(crate::palloc::SYS_PLACES > SERVICE_SLOTS);
     assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS))).unwrap().len(), SERVICE_SLOTS);
     assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS + 1))).map(|_| ()), Err(TableError::Services));
-    // core apps do not count
+    // core apps do not count as services, and there are as many as the core apps' own indices (#787)
+    let core = |n: usize| -> Vec<[u8; ENTRY_LEN]> {
+        (0..n).map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 1, 4 + i as u8)).collect()
+    };
     let mut mixed = svcs(SERVICE_SLOTS);
-    mixed.push(entry("app", 0, IMG, 0, 0, 0, 0));
+    mixed.extend(core(crate::procman::CORE_APPS.len()));
     assert!(SysTable::parse(&table(&mixed)).is_ok());
+    // a fifth core app (the places are free: the services above are not in this table)
+    let five: Vec<_> = (0..crate::procman::CORE_APPS.len() + 1)
+        .map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 1, i as u8))
+        .collect();
+    assert_eq!(SysTable::parse(&table(&five)).map(|_| ()), Err(TableError::Services));
 }

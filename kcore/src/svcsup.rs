@@ -5,11 +5,29 @@
 //! A service's process index is `SERVICE_BASE` plus its ordinal among the `Service` entries of the table: the slots
 //! between the core apps and the SD apps and groups at 8-15 (`procman::SERVICE_INDICES`). Its system place is whatever
 //! the table says and has nothing to do with the index. The restart policy is `restart::Restarter`.
+//!
+//! Core apps (#787) are supervised the same way: the n-th `CoreApp` entry of the table runs as process index n (the
+//! core apps' own indices 0-3, `procman::CORE_APPS`), at the system place the table says. They have no service id; the
+//! supervisor keys each by `core_key(index)`, an id no service can carry (`sysimg` refuses service ids from `CORE_KEY` up).
+//! Both kinds share the health window (`services()`): GOOD waits for Home as it waits for gfx.
 use crate::restart::{Restarter, State};
 use crate::sysimg::{Role, SysTable};
 
+pub use crate::procman::CORE_APPS;
 pub use crate::procman::{SERVICE_BASE, SERVICE_SLOTS};
-const MAX: usize = SERVICE_SLOTS;
+const MAX: usize = SERVICE_SLOTS + CORE_APPS.len();
+/// The supervisor key of a core app is `CORE_KEY + its process index`; service ids stay below it.
+pub const CORE_KEY: u16 = 0x8000;
+
+/// The supervisor key of the core app running as process `index`.
+pub const fn core_key(index: usize) -> u16 {
+    CORE_KEY + index as u16
+}
+
+/// Whether `key` names a core app (not a service id).
+pub const fn is_core_key(key: u16) -> bool {
+    key >= CORE_KEY
+}
 /// Deferrals of one start at most: with the kernel's 50 ms pause, ten seconds.
 pub const MAX_DEFERS: u16 = 200;
 
@@ -24,8 +42,10 @@ struct Entry {
     entry: u8,
     service: u16,
     place: u8,
-    /// The ordinal among the services: its process index is `index_of(ordinal)`.
-    ordinal: u8,
+    /// The process index it runs as: `index_of` its ordinal among the services, or its ordinal among the core apps.
+    index: u8,
+    /// Its place in the health window: table order among everything supervised.
+    slot: u8,
     /// Deferrals of the start in flight (`defer`), reset when it ends: capped by `MAX_DEFERS`.
     defers: u16,
     /// The service was bound (`started`) in this life: an end then leaves existing calls with EPIPE; a service that never
@@ -46,7 +66,8 @@ pub enum Ended {
     Failed { service: u16, bound: bool },
 }
 
-/// A start the kernel should try now: table entry `entry`, system place `place`, service id `service`.
+/// A start the kernel should try now: table entry `entry`, system place `place`, service id `service` (`core_key` for a
+/// core app).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Start {
     /// The process index the service runs as.
@@ -64,17 +85,28 @@ pub struct Supervisor {
 impl Supervisor {
     pub const EMPTY: Supervisor = Supervisor { ents: [None; MAX] };
 
-    /// The `Service` entries of `table`, ordinals in table order (a parsed table has at most `SERVICE_SLOTS`).
+    /// Every entry of `table`, in table order (a parsed table has at most `SERVICE_SLOTS` services and
+    /// `CORE_APPS.len()` core apps).
     pub fn new(table: &SysTable) -> Self {
         let mut s = Supervisor::EMPTY;
-        let services = table.iter().enumerate().filter(|(_, e)| matches!(e.role, Role::Service(_)));
-        for (n, (slot, (i, e))) in s.ents.iter_mut().zip(services).enumerate() {
-            let Role::Service(service) = e.role else { continue };
+        let (mut services, mut cores) = (0, 0);
+        for ((n, slot), (i, e)) in s.ents.iter_mut().enumerate().zip(table.iter().enumerate()) {
+            let (key, index) = match e.role {
+                Role::Service(id) => {
+                    services += 1;
+                    (id, index_of(services - 1))
+                }
+                Role::CoreApp => {
+                    cores += 1;
+                    (core_key(cores - 1), cores - 1)
+                }
+            };
             *slot = Some(Entry {
                 entry: i as u8,
-                service,
+                service: key,
                 place: e.place,
-                ordinal: n as u8,
+                index: index as u8,
+                slot: n as u8,
                 defers: 0,
                 bound: false,
                 r: Restarter::new(e.restart),
@@ -87,7 +119,7 @@ impl Supervisor {
     pub fn next(&mut self, now: u64) -> Option<Start> {
         self.ents.iter_mut().flatten().find_map(|e| {
             (e.r.begin() || e.r.poll(now)).then_some(Start {
-                index: index_of(e.ordinal as usize),
+                index: e.index as usize,
                 entry: e.entry as usize,
                 place: e.place as usize,
                 service: e.service,
@@ -143,7 +175,7 @@ impl Supervisor {
 
     /// Process `index` ended at `now`.
     pub fn ended(&mut self, index: usize, now: u64) -> Ended {
-        let found = self.ents.iter().flatten().find(|e| index_of(e.ordinal as usize) == index).map(|e| e.service);
+        let found = self.ents.iter().flatten().find(|e| e.index as usize == index).map(|e| e.service);
         found.map_or(Ended::Unknown, |s| self.end_of(s, now))
     }
 
@@ -180,14 +212,20 @@ impl Supervisor {
         self.ents.iter().flatten().filter_map(|e| e.r.due()).min()
     }
 
-    /// The process index service `service` runs as (`index_of` its ordinal), None when no service has that id.
+    /// The process index `service` (or `core_key`) runs as, None when nothing has that key.
     pub fn index_of_service(&self, service: u16) -> Option<usize> {
-        self.ents.iter().flatten().find(|e| e.service == service).map(|e| index_of(e.ordinal as usize))
+        self.ents.iter().flatten().find(|e| e.service == service).map(|e| e.index as usize)
     }
 
-    /// The services in ordinal order: (ordinal, service id).
+    /// The key (service id, or `core_key`) and table entry of the process running as `index`, None when nothing
+    /// supervised has that index.
+    pub fn at_index(&self, index: usize) -> Option<(u16, usize)> {
+        self.ents.iter().flatten().find(|e| e.index as usize == index).map(|e| (e.service, e.entry as usize))
+    }
+
+    /// Everything supervised in table order: (health slot, key).
     pub fn services(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
-        self.ents.iter().flatten().map(|e| (e.ordinal as usize, e.service))
+        self.ents.iter().flatten().map(|e| (e.slot as usize, e.service))
     }
 
     /// Whether `service` runs now.

@@ -109,8 +109,9 @@ pub fn prepare_with(
     prepare_placed(i, slot, name, img, grant, place.blocks(), false)
 }
 
-/// Process `i`, a system service (ADR-001 section 6): placed in system place `place` of the system window
-/// (`elf::system_blocks`), under the grant its table entry gives. `img` is the flat image `elf::load` made.
+/// Process `i`, a system service (ADR-001 section 6) or, without `svc`, a core app (#787): placed in system place `place` of
+/// the system window (`elf::system_blocks`), under the grant its table entry gives. `img` is the flat image `elf::load`
+/// made. A service gets the endpoint core 0 binds its id to; a core app has none.
 #[cfg_attr(
     any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
     allow(dead_code)
@@ -121,10 +122,11 @@ pub fn prepare_system(
     name: &'static str,
     img: &[u8],
     grant: Grant,
+    svc: bool,
 ) -> Result<Prepared, StartError> {
     let slot = lichen_kcore::elf::system_slot(place).ok_or(StartError::Place(PlaceError::Window))?;
     let blocks = lichen_kcore::elf::system_blocks(place).ok_or(StartError::Place(PlaceError::Window))?;
-    prepare_placed(i, slot, name, img, grant, blocks, true)
+    prepare_placed(i, slot, name, img, grant, blocks, svc)
 }
 
 /// `prepare_with` for the blocks `blocks` (the `alloc_at` requests: text, then data) the image is linked at.
@@ -235,9 +237,38 @@ pub fn start_boot_service(
     img: &[u8],
     grant: Grant,
 ) -> Result<(u32, u32), StartError> {
+    boot_system(k, i, place, name, img, grant, true)?;
+    loader::receive_end(k, i).ok_or(StartError::Alloc(Error::BadHandle))
+}
+
+/// `start_boot_service` for a core app (#787): process `i` (0-3) at system place `place`, no endpoint.
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
+pub fn start_boot_coreapp(
+    k: &mut Kernel,
+    i: usize,
+    place: usize,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+) -> Result<(), StartError> {
+    boot_system(k, i, place, name, img, grant, false)
+}
+
+fn boot_system(
+    k: &mut Kernel,
+    i: usize,
+    place: usize,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+    svc: bool,
+) -> Result<(), StartError> {
     let p = retrying(BOOT_WAIT_MS, || {
         book().begin_group(i, 0)?;
-        prepare_system(i, place, name, img, grant).inspect_err(|_| {
+        prepare_system(i, place, name, img, grant, svc).inspect_err(|_| {
             let _ = book().start_failed(i);
         })
     })?;
@@ -246,7 +277,7 @@ pub fn start_boot_service(
         platform::exit(4);
     }
     book().started_at_boot(i)?;
-    loader::receive_end(k, i).ok_or(StartError::Alloc(Error::BadHandle))
+    Ok(())
 }
 
 /// Whether place `i` is free to start a process: its last life is reaped.
@@ -273,8 +304,36 @@ pub fn start_service(
     img: &[u8],
     grant: Grant,
 ) -> Result<(), StartError> {
+    start_system(l, i, place, name, img, grant, true)
+}
+
+/// `start_service` for a core app (#787): its reply is a plain `Event::Started(i, true)`, there is no endpoint.
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
+pub fn start_coreapp(
+    l: &mut Link,
+    i: usize,
+    place: usize,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+) -> Result<(), StartError> {
+    start_system(l, i, place, name, img, grant, false)
+}
+
+fn start_system(
+    l: &mut Link,
+    i: usize,
+    place: usize,
+    name: &'static str,
+    img: &[u8],
+    grant: Grant,
+    svc: bool,
+) -> Result<(), StartError> {
     book().begin_group(i, 0)?;
-    let p = prepare_system(i, place, name, img, grant).inspect_err(|_| {
+    let p = prepare_system(i, place, name, img, grant, svc).inspect_err(|_| {
         let _ = book().start_failed(i);
     })?;
     send_start(l, i, p, [0; 4])

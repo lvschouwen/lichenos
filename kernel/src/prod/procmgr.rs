@@ -90,10 +90,12 @@ pub(super) fn poll(l: &mut Link) {
                 super::svc::on_end(i);
             }
             Event::Service(i, ep, pid) => super::svc::on_service(l, i, ep, pid),
+            // a core app's start reply (#787): it has no endpoint, so it is not a `Service`
+            Event::Started(i, true) => super::svc::on_started(i),
             Event::Unknown(m) => kprintln!("kernel: control reply {:#x} matches no request", m.op),
             Event::Snap(s) => crate::diag::on_snap(s, m.seq),
             // OP_KILL's answer: a process that was not alive any more has its end report on its way.
-            Event::Started(..) | Event::Kill(..) => {}
+            Event::Kill(..) => {}
         }
     }
     let freed = reaper::poll();
