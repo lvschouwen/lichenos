@@ -210,6 +210,8 @@ extern "C" fn kmain() -> ! {
 #[cfg(feature = "esp32p4")]
 #[no_mangle]
 extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {
+    // The console divider first (#823): a reset keeps what a load-ram session left in UART0.
+    crate::platform::hw::uart::console_reinit();
     // Before anything else (#692): core 1 back to its power-on state, so a software reset's leftovers cannot run.
     // SAFETY: core 0 (hart 1 parks in _start), the first statement of kmain: nothing holds C1_FOUND.
     unsafe { smp::reclaim_core1() };
