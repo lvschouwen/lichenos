@@ -519,6 +519,13 @@ pub const fn errno(e: FsError) -> isize {
 const BLIND: Header =
     Header { service: id::FS, version: fs::VERSION, kind: Kind::Request, op: 0, len: 0, txn: 0, status: 0 };
 
+/// Answer the request in `buf[..len]` with error `code` without looking at it further (a request that carried a handle):
+/// the reply's length, in `buf`.
+pub fn refuse(buf: &mut [u8; MSG_MAX], len: usize, code: isize) -> usize {
+    let seen = buf.get(..len).map_or(BLIND, |m| Header::peek(m).unwrap_or_else(|_| salvage(m)));
+    encode_error(&Header { version: fs::VERSION, kind: Kind::Request, ..seen }, code, buf).unwrap_or(0)
+}
+
 /// The header for an error reply to a message whose own header did not check (a version we do not speak, a bad kind):
 /// the transaction id and op are read from where they would be, so the client's reply check still matches its request.
 fn salvage(msg: &[u8]) -> Header {

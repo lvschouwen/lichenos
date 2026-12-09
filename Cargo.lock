@@ -157,6 +157,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-svc"
+version = "0.1.0"
+dependencies = [
+ "lichen-abi",
+ "lichen-fs",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -255,6 +255,7 @@ else
   prod_image() {
     local empty=$SYSTABLE
     slink gfx-svc 1
+    slink fs-svc 0 # #630: the filesystem service, the one that needs a 128 KiB text place (S0)
     PLACECMD=coreplace slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (core app place 0, #814)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
