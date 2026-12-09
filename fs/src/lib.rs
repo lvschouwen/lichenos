@@ -4,7 +4,8 @@
 //! checked against it before the filesystem is touched. No hardware here: the SDMMC driver and the kernel wiring
 //! implement [`BlockDevice`] and call [`FsService`] (#722 and the integration lane).
 #![no_std]
-#![forbid(unsafe_code)]
+// One `unsafe`: `server::Server::init_at`, which builds the server in a static (the system process's stack is 4 KB).
+#![deny(unsafe_code)]
 
 #[cfg(test)]
 extern crate std;
@@ -14,6 +15,7 @@ mod dev;
 mod error;
 mod mbr;
 mod path;
+pub mod server;
 mod service;
 
 pub use block::{BlockDevice, BlockError, SECTOR};
@@ -23,6 +25,13 @@ pub use path::{Prefix, MAX_PATH, NAME_MAX};
 pub use service::{Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat};
 
 pub use hadris_fat::embedded::MountToken;
+
+/// Makes a fresh FAT volume over the whole of `dev` (no partition table), the engine choosing FAT12/16/32 by size.
+/// Destroys what was there: the kernel never calls it on its own (tests, and a later explicit format request).
+pub fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
+    let opts = hadris_fat::FatOptions::new();
+    hadris_fat::sync::format(&mut dev::Adapter(dev), &opts).map(|_| ()).map_err(|e| FsError::from(e.kind()))
+}
 
 #[cfg(test)]
 mod tests;
