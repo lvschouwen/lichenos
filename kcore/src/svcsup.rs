@@ -213,6 +213,8 @@ pub enum LoadFail {
     NoPlace,
     Elf,
     Manifest,
+    /// The cold code that reads the image is not installed (a refused or missing KCOLD blob, #793): it stays so for this boot.
+    ColdNotReady,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,7 +229,9 @@ pub enum Retry {
 pub const fn retry_of(f: LoadFail) -> Retry {
     match f {
         LoadFail::FlashRead | LoadFail::NoStaging | LoadFail::NoBundle | LoadFail::HashMismatch => Retry::Backoff,
-        LoadFail::OutsideBundle | LoadFail::NoPlace | LoadFail::Elf | LoadFail::Manifest => Retry::ForBoot,
+        LoadFail::OutsideBundle | LoadFail::NoPlace | LoadFail::Elf | LoadFail::Manifest | LoadFail::ColdNotReady => {
+            Retry::ForBoot
+        }
     }
 }
 

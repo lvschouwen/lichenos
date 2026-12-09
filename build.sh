@@ -250,8 +250,8 @@ else
     slink gfx-svc 1
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    kernel prod esp32p4 kernel
-    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel.bin" "$OUT/kernel.slot.bin"
+    kernel prod esp32p4,kcold kernel kcold
+    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel.bin" "$OUT/kernel.slot.bin" "$OUT/kernel.kcold.blob"
     echo "slot image: $OUT/kernel.slot.bin ($(stat -c %s "$OUT/kernel.slot.bin") bytes)"
     SYSTABLE=$empty
   }
@@ -274,23 +274,23 @@ else
       slink gfx-svc 1 # #790: the real gfx service, in the bundle for the F2 bench (64 KiB text, 32 KiB data)
       SYSTABLE=$PWD/$OUT/sysimg-bench.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT"
-      kernel sys-bench esp32p4,svc-kill kernel-sys-bench
-      python3 -I tools/sysbundle.py pack apps/sys-bench.json "$OUT" "$OUT/kernel-sys-bench.bin" "$OUT/kernel-sys-bench.slot.bin"
+      kernel sys-bench esp32p4,svc-kill,kcold kernel-sys-bench kcold
+      python3 -I tools/sysbundle.py pack apps/sys-bench.json "$OUT" "$OUT/kernel-sys-bench.bin" "$OUT/kernel-sys-bench.slot.bin" "$OUT/kernel-sys-bench.kcold.blob"
       echo "slot image: $OUT/kernel-sys-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench.slot.bin") bytes)" ;;
     sys-bench-echo)
       # echo-svc alone (#791): the health window can confirm GOOD (sys-bench has the rogue, which never lets it)
       slink echo-svc 4
       SYSTABLE=$PWD/$OUT/sysimg-bench-echo.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-bench-echo.json "$OUT"
-      kernel sys-bench-echo esp32p4,svc-kill kernel-sys-bench-echo
-      python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin"
+      kernel sys-bench-echo esp32p4,svc-kill,kcold kernel-sys-bench-echo kcold
+      python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin" "$OUT/kernel-sys-bench-echo.kcold.blob"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
     sys-home)
       # Home as the core-app image for system place 0 (#805): the image and its table only, no kernel; the gate packs it
       slink lichen-home-app 0 home
       python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
     c6-link-bench) kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
-    sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
+    sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
     *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo or sys-home)" >&2; exit 2 ;;

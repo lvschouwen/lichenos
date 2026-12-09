@@ -383,5 +383,30 @@ class Windows(unittest.TestCase):
             self.assertNotIn(old + "=", build)  # no second copy of the numbers in the shell
 
 
+class BlobTests(unittest.TestCase):
+    """#793: the KCOLD blob goes after the bundle, never into it."""
+
+    def test_the_blob_follows_the_slot_image_at_its_offset(self):
+        slot = b"\xE9" * 100
+        out = sb.with_blob(slot, b"B" * 300)
+        self.assertEqual(out[:100], slot)
+        self.assertEqual(set(out[100:sb.KCOLD_SLOT_OFFSET]), {0xFF})
+        self.assertEqual(out[sb.KCOLD_SLOT_OFFSET:], b"B" * 300)
+
+    def test_a_slot_image_that_reaches_the_blob_or_a_blob_past_the_slot_is_refused(self):
+        with self.assertRaises(sb.PackError):
+            sb.with_blob(bytes(sb.KCOLD_SLOT_OFFSET + 1), b"B")
+        with self.assertRaises(sb.PackError):
+            sb.with_blob(b"x", bytes(sb.KCOLD_SLOT_MAX + 1))
+        with self.assertRaises(sb.PackError):
+            sb.with_blob(b"x", b"")
+
+    def test_it_is_the_offset_kcold_pack_and_kcore_use(self):
+        import kcold_pack
+
+        self.assertEqual(sb.KCOLD_SLOT_OFFSET, kcold_pack.SLOT_OFFSET)
+        self.assertEqual(sb.KCOLD_SLOT_MAX, 0x100 + kcold_pack.BODY_MAX)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -463,7 +463,7 @@ for k in kernel-c6-dev kernel-health-bench; do
 done
 # the flashable slot image: its kernel part is checked like the RAM image (the bundle follows at 0x40000), and the
 # bench's own check of a slot image (bundle header, bounds) accepts it
-python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
+python3 -I tools/check_image.py --prod --kcold target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-sys-bench.slot.bin
 # #802: the kcold slot image the packer really wrote passes the bench's slot rule (the blob mirror is tested on a packer fixture too)
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin
@@ -505,7 +505,9 @@ done
 echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench, kernel-c6-dev and kernel-sys-dev; 64 B only in kernel-gfx-bench-l2-64"
 
 step "the KCOLD slot image carries the blob its own descriptor names (#793)"
-python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin target/lichen/esp32p4/kernel-kcold-bench.elf
+for k in kernel kernel-sys-dev kernel-sys-bench kernel-sys-bench-echo kernel-kcold-bench; do
+  python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/$k.slot.bin target/lichen/esp32p4/$k.elf
+done
 
 step "every kernel image is either load-ram or flash-only (#797, #803)"
 # One list per way an image is MEANT to reach the badge, whatever its size is today (so a class never flips with a size
@@ -549,7 +551,7 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
     [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] ||
     [ $k = kernel-sys-dev ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ] || [ $k = kernel-sys-bench-echo ] || [ $k = kernel-kcold-bench ]; then limit=(--prod); fi
   # a slot-boot profile carries its cold code in the slot blob, not in the image (#793); it is slot-booted, so no --ram-run
-  [ $k = kernel-kcold-bench ] && limit+=(--kcold)
+  case $k in kernel | kernel-sys-dev | kernel-sys-bench | kernel-sys-bench-echo | kernel-kcold-bench) limit+=(--kcold) ;; esac
   # Every image the bench loads by RAM must end inside the bound the ROM's RAM download leaves intact (#792, #800). The rest
   # (display/gfx-bench, sys-dev/-bench) are flashed or slot-booted; v3_load_ram_check.py refuses them
   # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. crash-test(-late) and c6-dev end 0x70-0x1d0 under the bound: the gate, not the front door, catches their growth. kernel (prod) is slot-booted since #803: its table names the gfx service, which keeps the service start path (+2.9 KB) and ends it 0x808 past the bound, 0x4FF397C8; services only run from a slot, the stage copies it, so it carries --prod only and the front door refuses it as a RAM image (v3_load_ram_test.py). KCOLD (#793) may bring it back under the bound; --ram-run is then a convenience. The prod-derived bench hooks (crash-test, c6-dev) keep the empty table and their --ram-run. kernel-c6-link-bench (#794) starts no services and needs nothing from a slot, and ends 0x190 under the bound (0x4FF38E30): it is a load-ram image with --ram-run.

@@ -384,17 +384,113 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     let file = unsafe { core::slice::from_raw_parts_mut(stage as *mut u8, e.length as usize) };
     f.read(bundle + e.offset, file).map_err(|_| fail(LoadFail::FlashRead, format_args!("flash read failed")))?;
     drop(f);
-    e.verify_bytes(file).map_err(|_| fail(LoadFail::HashMismatch, format_args!("SHA-256 differs from the table")))?;
-    let slot = elf::system_slot(e.place as usize)
-        .ok_or_else(|| fail(LoadFail::NoPlace, format_args!("no such system place")))?;
+    let slot_len = elf::system_slot(e.place as usize).map_or(0, |sl| sl.len);
     let out = flat_buf(0).map_err(|_| fail(LoadFail::NoStaging, format_args!("no staging")))?;
-    let out = &mut out[..slot.len.min(FLAT_MAX)];
-    let app = elf::load(file, &slot, Origin::System, out)
-        .map_err(|er| fail(LoadFail::Elf, format_args!("ELF refused ({er:?})")))?;
-    let m: &Manifest = &app.manifest;
-    e.check_manifest(m).map_err(|_| fail(LoadFail::Manifest, format_args!("manifest differs from the table entry")))?;
-    if let Some(v) = svc() {
-        v.staged = Some((s.entry as u8, app.image_len));
+    let out = &mut out[..slot_len.min(FLAT_MAX)];
+    // the verify, ELF and manifest checks are cold code (KCOLD, #793): they run once per start
+    let mut c = ColdLoad {
+        entry: e,
+        file: file.as_ptr(),
+        file_len: file.len(),
+        out: out.as_mut_ptr(),
+        out_len: out.len(),
+        image_len: 0,
+        pc: 0,
+        why: [0; 40],
+        why_len: 0,
+    };
+    let code = load_cold(&mut c).map_err(|_| fail(LoadFail::ColdNotReady, format_args!("cold code not installed")))?;
+    match code {
+        COLD_OK => {}
+        COLD_HASH => return Err(fail(LoadFail::HashMismatch, format_args!("SHA-256 differs from the table"))),
+        COLD_PLACE => return Err(fail(LoadFail::NoPlace, format_args!("no such system place"))),
+        COLD_ELF => {
+            let why = core::str::from_utf8(&c.why[..c.why_len]).unwrap_or("?");
+            return Err(fail(LoadFail::Elf, format_args!("ELF refused ({why})")));
+        }
+        _ => return Err(fail(LoadFail::Manifest, format_args!("manifest differs from the table entry"))),
     }
-    Ok(app.image_len)
+    if c.pc != 0 {
+        kprintln!("svc: {} loaded by cold code at {:#x}", e.name, c.pc);
+    }
+    let app_len = c.image_len;
+    if let Some(v) = svc() {
+        v.staged = Some((s.entry as u8, app_len));
+    }
+    Ok(app_len)
 }
+
+// ---- the cold part of the image path (KCOLD, #793) ----
+
+/// What the resident `load` hands the cold code, and gets back. Plain scalars and pointers: the entry is `extern "C"`.
+#[repr(C)]
+pub struct ColdLoad {
+    entry: *const SysImage<'static>,
+    file: *const u8,
+    file_len: usize,
+    out: *mut u8,
+    out_len: usize,
+    image_len: usize,
+    /// An address inside the cold function while it ran (0 when it ran resident): the boot line that proves where it ran.
+    pc: usize,
+    /// The Debug text of an ELF refusal.
+    why: [u8; 40],
+    why_len: usize,
+}
+
+const COLD_OK: i32 = 0;
+const COLD_HASH: i32 = 1;
+const COLD_PLACE: i32 = 2;
+const COLD_ELF: i32 = 3;
+const COLD_MANIFEST: i32 = 4;
+
+/// Fixed buffer for `{:?}` of an error, truncated rather than failing.
+struct Text<'a>(&'a mut [u8], usize);
+
+impl core::fmt::Write for Text<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.0.len() - self.1);
+        self.0[self.1..self.1 + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.1 += n;
+        Ok(())
+    }
+}
+
+/// Verify the image bytes against the table, flatten the ELF, check its manifest against the entry.
+#[inline(always)]
+fn cold_load(c: &mut ColdLoad) -> i32 {
+    // SAFETY: the resident caller built `c` from live slices (the staging block's file and flat parts, the table entry) that
+    // stay valid and unaliased for this call; core 0 alone, one start at a time.
+    let (e, file, out) = unsafe {
+        (&*c.entry, core::slice::from_raw_parts(c.file, c.file_len), core::slice::from_raw_parts_mut(c.out, c.out_len))
+    };
+    #[cfg(all(target_arch = "riscv32", feature = "kcold"))]
+    // SAFETY: reads the program counter, nothing else.
+    unsafe {
+        core::arch::asm!("auipc {0}, 0", out(reg) c.pc, options(nomem, nostack));
+    }
+    if e.verify_bytes(file).is_err() {
+        return COLD_HASH;
+    }
+    let Some(slot) = elf::system_slot(e.place as usize) else { return COLD_PLACE };
+    let app = match elf::load(file, &slot, Origin::System, out) {
+        Ok(a) => a,
+        Err(er) => {
+            let mut t = Text(&mut c.why, 0);
+            let _ = core::fmt::Write::write_fmt(&mut t, format_args!("{er:?}"));
+            c.why_len = t.1;
+            return COLD_ELF;
+        }
+    };
+    let m: &Manifest = &app.manifest;
+    if e.check_manifest(m).is_err() {
+        return COLD_MANIFEST;
+    }
+    c.image_len = app.image_len;
+    COLD_OK
+}
+
+crate::kcold_fn!(1, __kcold_entry_1, load_cold(c: *mut ColdLoad) -> i32 {
+    // SAFETY: `load` passes the address of its own live `ColdLoad`.
+    cold_load(unsafe { &mut *c })
+});
