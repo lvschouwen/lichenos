@@ -49,6 +49,8 @@ struct Slave {
     /// Host frames that crossed (valid or not), for the books.
     host_frames: u32,
     gen_counter: u32,
+    /// The C6 handles each frame the moment it lands (as the hardware's DMA and ISR do): its ring never runs dry.
+    inline_service: bool,
 }
 
 impl Slave {
@@ -69,6 +71,7 @@ impl Slave {
             last_pkt: 0,
             host_frames: 0,
             gen_counter: 42,
+            inline_service: false,
         }
     }
 
@@ -177,6 +180,9 @@ impl Wire for Slave {
         buf[..frame.len()].copy_from_slice(frame);
         buf[frame.len()..len].fill(0xEE);
         self.eng.rx_done(len as u16, true);
+        if self.inline_service {
+            self.service();
+        }
         Ok(())
     }
     fn read_packet(&mut self, out: &mut [u8]) -> Result<(), BusErr> {
@@ -410,4 +416,35 @@ fn a_bus_error_restarts_from_step_one() {
     r.run(40);
     assert!(r.h.stats().bus_errors >= 1);
     r.until("up again", 3000, |r| r.h.is_up() && r.s.eng.stats.up == 2);
+}
+
+#[test]
+fn a_burst_writes_a_bounded_number_of_frames_per_poll_even_when_the_c6_rearms_inline() {
+    let mut r = Rig::up();
+    r.h.request_diag(DIAG_ECHO, b"x").unwrap();
+    r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
+    r.s.inline_service = true;
+    r.h.request_burst(5000);
+    let before = r.s.host_frames;
+    r.step();
+    let one_pass = r.s.host_frames - before;
+    assert!(one_pass <= 16, "{one_pass} frames in one poll"); // the contract: a pass is short, whatever the constant
+    assert!(one_pass > 0, "the burst started");
+    r.until("burst done", 3000, |r| r.h.stats().burst_frames as u16 == BURST_MAX);
+    assert_eq!(r.h.stats().burst_frames, u32::from(BURST_MAX), "capped at {BURST_MAX}, not 5000");
+    r.run(200);
+    assert!(r.h.is_up(), "{:?}", r.h.stats());
+}
+
+#[test]
+fn a_burst_after_up_never_replays_hello() {
+    let mut r = Rig::new();
+    r.until("up", 500, |r| r.h.is_up());
+    r.h.request_burst(5); // no session frame yet: nothing to replay
+    r.run(100);
+    assert_eq!(r.h.stats().burst_frames, 0, "HELLO is not replayed");
+    r.h.request_diag(DIAG_ECHO, b"x").unwrap();
+    r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
+    r.h.request_burst(5);
+    r.until("burst", 200, |r| r.h.stats().burst_frames == 5);
 }
