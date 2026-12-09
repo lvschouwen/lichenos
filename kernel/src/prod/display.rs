@@ -609,6 +609,19 @@ pub(super) fn flip(b: usize, span: (usize, usize)) -> Result<(), FlipError> {
     .unwrap_or(Err(FlipError::Refused(ENODEV)))
 }
 
+/// Point the ring wholly at buffer `b` and write it back (#795, rev-790 L8): after an uncertain flip the ring in PSRAM may mix
+/// old and new items. False when the write-back failed or the display is down.
+#[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))] // the bench images have their own display owner
+pub(super) fn restore(b: usize) -> bool {
+    with_both(|fb0, fb1| {
+        let target = [fb0.addr(), fb1.addr()][b & 1];
+        // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
+        unsafe { fb0.write_ring(target) };
+        crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok()
+    })
+    .unwrap_or(false)
+}
+
 /// Run `f` on framebuffer `b` while scan-out runs: the status screen draws into the buffer on the glass (#790), which is
 /// FB0 until gfx has flipped. The same rules as `with_live`.
 pub(super) fn with_front<R>(b: usize, f: impl FnOnce(&mut ScanoutBuf) -> R) -> Option<R> {

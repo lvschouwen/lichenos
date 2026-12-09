@@ -53,6 +53,9 @@ impl Host for Board {
     fn scanning(&mut self, buffer: usize) -> bool {
         display::scanning(buffer)
     }
+    fn restore(&mut self, buffer: usize) -> bool {
+        display::restore(buffer)
+    }
     fn frames(&mut self) -> u32 {
         display::frames()
     }

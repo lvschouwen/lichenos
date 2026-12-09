@@ -26,6 +26,11 @@ struct Fake {
     /// the diagnostics flip reports Unsure (its ring writes could not be made certain)
     unsure_diag: bool,
     frames: u32,
+    /// after an uncertain flip: the ring mixes old and new items, and the engine shows this (new) buffer one frame in 8
+    mixed: Option<usize>,
+    /// `restore` writes back successfully
+    restore_fails: bool,
+    restores: Vec<usize>,
 }
 
 impl Host for Fake {
@@ -41,14 +46,28 @@ impl Host for Fake {
         }
         if self.unsure_flip {
             self.log.push(Ev::Flip(b, span));
+            self.mixed = Some(b);
             return Err(FlipError::Unsure(err::EIO));
         }
         self.log.push(Ev::Flip(b, span));
         self.landed = false;
         Ok(())
     }
-    fn scanning(&mut self, _b: usize) -> bool {
-        self.landed
+    fn scanning(&mut self, b: usize) -> bool {
+        match self.mixed {
+            Some(n) => n == b && self.frames.is_multiple_of(8),
+            None => self.landed,
+        }
+    }
+    fn restore(&mut self, b: usize) -> bool {
+        self.restores.push(b);
+        if self.restore_fails {
+            return false;
+        }
+        // the ring is whole now: the engine reads `b` on every frame from the next one
+        self.landed = self.mixed == Some(b);
+        self.mixed = None;
+        true
     }
     fn frames(&mut self) -> u32 {
         self.frames
@@ -63,6 +82,7 @@ impl Host for Fake {
         self.log.push(Ev::Diag(b));
         self.landed = false;
         if self.unsure_diag {
+            self.mixed = Some(b);
             return Err(FlipError::Unsure(err::EIO));
         }
         Ok(())
@@ -205,69 +225,93 @@ fn a_gfx_that_dies_for_good_mid_run_hands_back_a_diag_frame_and_the_live_screen_
 }
 
 #[test]
-fn a_flip_that_may_have_reached_the_ring_counts_as_pending() {
+fn a_flip_that_may_have_reached_the_ring_counts_as_pending_and_a_sighting_is_settled_first() {
     let mut s = svc();
     call(&mut s, GFX, Request::Back).unwrap();
     s.host.unsure_flip = true;
     assert_eq!(call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }), Err(err::EIO));
     // the engine may read buffer 1 at any time: gfx gets no window until scanning says which buffer is on the glass
     assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY));
-    s.host.landed = true;
+    // frame 0: the engine shows buffer 1 (one frame in 8, the ring mixes old and new): not trusted yet. The ring is made
+    // whole at buffer 1 first, and only a frame after that write-back counts
+    poll(&mut s);
+    assert_eq!(s.host.restores, [1]);
+    assert_eq!(s.front(), 0, "a sighting alone is not a landing");
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY));
+    s.host.frames += 1;
     poll(&mut s);
     assert_eq!(s.front(), 1);
+    assert!(s.host.mixed.is_none(), "the ring was whole when the landing was accepted");
     assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 0 }));
 }
 
 #[test]
-fn an_uncertain_flip_the_engine_never_took_is_given_up_after_a_few_frames() {
+fn an_uncertain_flip_the_engine_never_took_is_given_up_only_with_a_whole_ring() {
     let mut s = svc();
+    s.host.frames = 1;
     call(&mut s, GFX, Request::Back).unwrap();
     s.host.unsure_flip = true;
     assert_eq!(call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }), Err(err::EIO));
-    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY));
-    for _ in 0..UNSURE_FRAMES - 1 {
-        s.host.frames += 1;
+    for f in 2..1 + UNSURE_FRAMES {
+        s.host.frames = f;
         poll(&mut s);
         assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY), "still within the frames a flip needs to land");
     }
+    // N frames on: the ring is rewritten at the front buffer, which is not yet a give-up
+    s.host.frames = 1 + UNSURE_FRAMES;
+    poll(&mut s);
+    assert_eq!(s.host.restores, [0]);
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY), "one more counted frame first");
     s.host.frames += 1;
     poll(&mut s);
     assert_eq!(s.front(), 0, "the engine stayed on the front buffer");
     assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 1 }), "BACK works again");
+    // and the engine never shows the back buffer gfx now draws into, not even one frame in 8
+    for f in s.host.frames..s.host.frames + 64 {
+        s.host.frames = f;
+        assert!(!s.host.scanning(1), "frame {f}");
+    }
 }
 
 #[test]
-fn an_uncertain_flip_that_lands_in_time_is_kept() {
+fn a_failed_write_back_keeps_the_flip_pending_and_is_tried_every_round() {
     let mut s = svc();
+    s.host.frames = 1;
     call(&mut s, GFX, Request::Back).unwrap();
     s.host.unsure_flip = true;
     call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }).unwrap_err();
-    s.host.frames += UNSURE_FRAMES - 1;
-    s.host.landed = true;
+    s.host.restore_fails = true;
+    for f in 2..60 {
+        s.host.frames = f;
+        poll(&mut s);
+        assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY), "frame {f}");
+    }
+    assert!(s.host.restores.len() > 10, "retried every round, not once");
+    s.host.restore_fails = false;
+    s.host.frames = 61;
     poll(&mut s);
-    assert_eq!(s.front(), 1);
-    // a later frame count changes nothing: the flip is over
-    s.host.frames += 10;
+    s.host.frames = 62;
     poll(&mut s);
-    assert_eq!(s.front(), 1);
+    assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 1 }));
 }
 
 #[test]
 fn an_uncertain_diagnostics_flip_that_never_lands_is_drawn_again() {
     let mut s = svc();
+    s.host.frames = 1;
     call(&mut s, GFX, Request::Back).unwrap();
-    s.host.unsure_flip = false;
     s.gfx_down(true);
-    s.host.refuse_diag = false;
-    // the diag flip itself reports Unsure: model it through the fake's diag path
     s.host.unsure_diag = true;
     poll(&mut s);
     assert_eq!(s.owner(), Owner::Diag);
-    s.host.frames += UNSURE_FRAMES;
+    s.host.frames = 1 + UNSURE_FRAMES;
     poll(&mut s);
-    // given up and drawn again (a second Diag event), owner still Diag until one lands
-    assert_eq!(s.host.log.iter().filter(|e| matches!(e, Ev::Diag(_))).count(), 2);
     s.host.unsure_diag = false;
+    s.host.frames += 1;
+    poll(&mut s);
+    // given up with a whole ring and drawn again (a second Diag event), owner still Diag until one lands
+    assert_eq!(s.host.log.iter().filter(|e| matches!(e, Ev::Diag(_))).count(), 2);
+    assert_eq!(s.owner(), Owner::Diag);
     s.host.landed = true;
     poll(&mut s);
     assert_eq!(s.owner(), Owner::Kernel);
