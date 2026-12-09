@@ -26,7 +26,7 @@ when the run ends. The old wave logs are in git history (before #483).
   message: write such text with Write and pass `--body-file`.
 - A mesh send line to any channel but `#badgetest` in a Bash command is refused, also as issue text.
 - **One badge holder (owner 12-07, #746; Sonnet since 12-08):** the persistent teammate `firmware-bench-2` (Sonnet; the old Opus `firmware-bench` is retired, never message it) is the only claimant (claim 746). Role, request format and rules: `orchestration/bench/firmware-bench.md`; badge state + queue: `~/.local/state/lichen-orch/bench-state.md` (it owns the file). Lanes never claim: they SendMessage firmware-bench a request with an exact SHA. Main sets the queue priority. Put this in every brief that has bench steps. After a /clear, if the holder is gone from ListAgents, spawn one Sonnet `lichen-implementer` from that file (do not recreate other teammates).
-- Agents' badge route (#726): `tools/agent-bench.sh claim|<issue> <verb>|release` on the main install `~/.local/state/lichen-orch/bin/lichen-bench` (refresh with `tools/agent-bench-install.sh <origin/v3 build>` after a bench-tool merge). Main checks `tools/agent-bench.sh status` before touching bench.lock.
+- Agents' badge route (#726): `tools/agent-bench.sh claim|<issue> <verb>|release` on the main install `~/.local/state/lichen-orch/bin/lichen-bench` (main runs `tools/agent-bench-install.sh --origin` after every push to main: it rebuilds from origin/main only when bench/ or boot/ changed). Main checks `tools/agent-bench.sh status` before touching bench.lock.
 - With the badge's allow list ON, Wi-Fi updates, C6 pushes and `fw slot other` are refused (#420).
 
 ## Bench
