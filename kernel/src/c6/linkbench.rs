@@ -49,7 +49,7 @@ static SCRATCH: Global<Aligned<SCRATCH_LEN>> = Global::new(Aligned([0; SCRATCH_L
 static SESSION: Global<MaybeUninit<Session>> = Global::new(MaybeUninit::uninit());
 const BUILD_ID: u32 = 0x6C6C_0794;
 static BUS: Global<BusState> =
-    Global::new(BusState { running: false, inited: false, card_ok: false, retry_at: 0, fails: 0 });
+    Global::new(BusState { running: false, inited: false, card_ok: false, retry_at: 0, fails: 0, last_token: 0 });
 /// The pass-through packet buffer and the register scratch line, validated by the DMA map at `start`.
 static BUFS: Global<Option<(KernelBuf, KernelBuf)>> = Global::new(None);
 static RX: Global<LineAssembler> = Global::new(LineAssembler::new());
@@ -64,6 +64,9 @@ struct BusState {
     retry_at: u64,
     /// Consecutive failed bus steps or card inits (the exponent of the pause), 0 once the card answers again.
     fails: u8,
+    /// The last TOKEN_RDATA word as read (raw, all 32 bits; 0 before the first), for `ev=down` (#794). Zero-initialised
+    /// like the rest, so `BUS` stays in .bss (outside the load-ram bound).
+    last_token: u32,
 }
 
 /// The `Wire` over the SDMMC host. Borrowed for one pass.
@@ -122,7 +125,9 @@ impl Wire for Essl<'_> {
 
     fn read_token(&mut self) -> Result<u32, ()> {
         let r = sdio::essl::Link::read_reg(self.h, self.scratch, sdio::essl::TOKEN_RDATA);
-        self.ok(r).map(sdio::essl::token)
+        let word = self.ok(r)?;
+        self.st.last_token = word;
+        Ok(sdio::essl::token(word))
     }
 
     fn read_pkt_len(&mut self) -> Result<u32, ()> {
@@ -192,8 +197,17 @@ pub fn poll() {
     let mut w = Essl { h, st, pkt, scratch };
     sess.poll(&mut w, (now / 1000) as u32, entropy);
     while let Some(e) = sess.pop_event() {
-        print_event(&e, sess);
+        print_event(&e, sess, &mut w);
     }
+}
+
+/// The slave registers the #794 hello_timeout rows decide on, each read by one 4-byte CMD53 (the IDMAC path HELLO
+/// takes, never exercised on the badge before #794): the boot generation (CONF_W0 + 4; `ev=resynced` shows it read by
+/// CMD52 as well, so equal values prove the CMD53 read path), TOKEN_RDATA, PKT_LEN and the slave's INT_RAW. A failed
+/// read shows as `u32::MAX` and does not mark the card lost (the session's own next step does that).
+fn regs53(w: &mut Essl<'_>) -> [u32; 4] {
+    [sdio::essl::CONF_W0 + 4, sdio::essl::TOKEN_RDATA, sdio::essl::PKT_LEN, sdio::essl::INT_RAW]
+        .map(|r| sdio::essl::Link::read_reg(w.h, w.scratch, r).unwrap_or(u32::MAX))
 }
 
 fn why(w: DownWhy) -> &'static str {
@@ -224,12 +238,22 @@ fn text(b: &[u8]) -> &str {
     core::str::from_utf8(b).unwrap_or("<binary>")
 }
 
-fn print_event(e: &HostEvent, s: &Session) {
+fn print_event(e: &HostEvent, s: &Session, w: &mut Essl<'_>) {
     match *e {
-        HostEvent::Resynced { boot_gen } => kreplyln!("c6link ev=resynced gen={boot_gen} counters=zero"),
+        HostEvent::Resynced { boot_gen } => {
+            let [g, t, p, i] = regs53(w);
+            kreplyln!("c6link ev=resynced gen={boot_gen} counters=zero gen53={g} tok={t:#x} pkt={p:#x} int_raw={i:#x}")
+        }
         HostEvent::Rebooted { boot_gen } => kreplyln!("c6link ev=rebooted gen={boot_gen} restart=step1"),
         HostEvent::Up { peer_build } => kreplyln!("c6link ev=up peer_build={peer_build:#x}"),
-        HostEvent::Down(w) => kreplyln!("c6link ev=down why={}", why(w)),
+        // what tells a HELLO never written (token stalls, hello=0) from one written and unanswered (#794)
+        HostEvent::Down(d) => kreplyln!(
+            "c6link ev=down why={} hello={} stalls={} last_tok={:#x}",
+            why(d),
+            s.stats().hello_sent,
+            s.stats().token_stalls,
+            w.st.last_token
+        ),
         HostEvent::Line => kreplyln!("c6link ev=line text={}", text(s.line())),
         HostEvent::EchoReply => kreplyln!("c6link ev=echo text={}", text(s.echo())),
         HostEvent::Backlight([op, status, d, k]) => {
