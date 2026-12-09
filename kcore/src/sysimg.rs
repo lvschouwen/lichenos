@@ -37,7 +37,6 @@
 //! a table whose length is not exactly `12 + count * 84` are all refused. The table has no checksum of its own: it is
 //! compiled into the kernel, and each image's SHA-256 is what `verify` checks before the image runs (invariant 1).
 use lichen_abi::manifest::{Limits, Manifest};
-use sha2::{Digest, Sha256};
 
 pub const MAGIC: [u8; 4] = *b"LSIT";
 pub const VERSION: u16 = 1;
@@ -296,7 +295,7 @@ impl SysImage<'_> {
         if img.len() != self.length as usize {
             return Err(VerifyError::Range);
         }
-        if Sha256::digest(img).as_slice() != self.sha256 {
+        if crate::sha::sha256_parts(&[img]) != self.sha256 {
             return Err(VerifyError::Hash);
         }
         Ok(())
@@ -322,7 +321,7 @@ impl SysImage<'_> {
     /// the kernel may start.
     pub fn verify<'b>(&self, bundle: &'b [u8]) -> Result<&'b [u8], VerifyError> {
         let img = self.bytes(bundle)?;
-        if Sha256::digest(img).as_slice() != self.sha256 {
+        if crate::sha::sha256_parts(&[img]) != self.sha256 {
             return Err(VerifyError::Hash);
         }
         Ok(img)

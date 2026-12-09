@@ -1,5 +1,6 @@
 extern crate std;
 use super::*;
+use sha2::{Digest, Sha256};
 use std::vec;
 use std::vec::Vec;
 
@@ -153,4 +154,54 @@ fn the_packing_tools_golden_blob_parses_and_its_descriptor_binds_it() {
     // and Rust builds the same bytes
     assert_eq!(blob(&body(1000), &[0, 64, 998]), golden.to_vec());
     assert_eq!(Desc::encode(golden.len() as u32, &Sha256::digest(golden).into()), *desc);
+}
+
+fn desc_of(bytes: &[u8]) -> Desc {
+    Desc::decode(&Desc::encode(bytes.len() as u32, &Sha256::digest(bytes).into())).unwrap()
+}
+
+#[test]
+fn the_in_place_install_checks_the_header_then_the_placed_body_and_makes_the_entries_callable() {
+    let b = body(1000);
+    let bytes = blob(&b, &[0, 64, 998]);
+    let desc = desc_of(&bytes);
+    let (head, bd) = bytes.split_at(HEADER_LEN);
+    let plan = plan(&desc, head).unwrap();
+    assert_eq!(plan.body_len(), 1000);
+    assert_eq!(verify_placed(&desc, head, &plan, bd), Ok(()));
+    let mut t = Table::new();
+    assert_eq!(t.addr(0), None, "nothing callable before the install is adopted");
+    t.adopt(&plan, 0x4824_0000).unwrap();
+    assert_eq!((t.addr(1), t.addr(2), t.addr(3)), (Some(0x4824_0040), Some(0x4824_03E6), None));
+    assert_eq!(t.adopt(&plan, 0x4824_0000), Err(Error::Installed), "one install per boot");
+}
+
+#[test]
+fn the_in_place_install_refuses_a_wrong_descriptor_header_or_placed_body() {
+    let bytes = blob(&body(1000), &[0, 64]);
+    let desc = desc_of(&bytes);
+    let (head, bd) = bytes.split_at(HEADER_LEN);
+    // no descriptor: nothing to believe
+    assert_eq!(plan(&Desc::None, head).unwrap_err(), Error::Header);
+    // a descriptor for another length
+    let other = desc_of(&bytes[..bytes.len() - 2]);
+    assert_eq!(plan(&other, head).unwrap_err(), Error::Length);
+    // a header that is not the blob's: caught by the shape or by the hashes
+    let plan = plan(&desc, head).unwrap();
+    let mut h2 = head.to_vec();
+    h2[OFF_TABLE] ^= 2;
+    assert_eq!(verify_placed(&desc, &h2, &plan, bd), Err(Error::Hash));
+    // a body that did not land intact (one bit, the first, the last)
+    for at in [0usize, 500, 999] {
+        let mut b2 = bd.to_vec();
+        b2[at] ^= 1;
+        assert_eq!(verify_placed(&desc, head, &plan, &b2), Err(Error::Hash), "bit at {at}");
+    }
+    assert_eq!(verify_placed(&desc, head, &plan, &bd[..999]), Err(Error::Length));
+    // a blob whose own hash is wrong but whose descriptor was made over it: the blob's hash still refuses
+    let mut forged = bytes.clone();
+    forged[OFF_SHA] ^= 1;
+    let fd = desc_of(&forged);
+    let fp = super::plan(&fd, &forged[..HEADER_LEN]).unwrap();
+    assert_eq!(verify_placed(&fd, &forged[..HEADER_LEN], &fp, &forged[HEADER_LEN..]), Err(Error::Hash));
 }

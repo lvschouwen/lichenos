@@ -104,6 +104,9 @@ pub const OP_PMA: u32 = 17;
 /// a = [cfg, addr word, function (0: none), argument, 0, 0]; reply a = [entry read back, result, 0, 0, 0, 0].
 #[cfg(feature = "check")]
 pub const OP_KCOLD: u32 = 21;
+/// Lock KCOLD R+X in core 1's own PMA (#793, slot-boot images with the `kcold` feature): a = [cfg, addr], reply [read back ok].
+#[cfg(feature = "kcold")]
+pub const OP_KLOCK: u32 = 22;
 /// gfx-bench (#701 A): core 1 hammers a PSRAM block until core 0's stop, before the apps (`prod::gfxhammer`).
 /// a = [cached address, bytes, mtime bound lo, hi, 0, 0]; reply a = [rounds, wrong words, first wrong address, want,
 /// got, 0].
@@ -782,6 +785,8 @@ extern "C" fn kmain1() -> ! {
             OP_PROCS => crate::procs::stage(m.a[0], m.a[1]),
             #[cfg(all(feature = "check", not(feature = "check-a")))]
             OP_LIFE => crate::bringup_life::stage(m.a[0]),
+            #[cfg(feature = "kcold")]
+            OP_KLOCK => crate::kcold::core1_lock(m.a),
             #[cfg(feature = "check")]
             OP_KCOLD => crate::bringup_kcold::core1(m.a),
             #[cfg(feature = "check")]

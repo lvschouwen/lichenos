@@ -33,6 +33,8 @@ import sys
 
 BUNDLE_OFFSET = 0x40000
 SLOT_SIZE = 0x200000
+# The slot room the bundle may use ends where the KCOLD blob starts (kcore kcold::SLOT_OFFSET, #793; test_kcold_pack pins it).
+BUNDLE_END_MAX = 0x1BF000
 BLOCK = 0x1000
 BUNDLE_MAGIC = b"LSYB"
 BUNDLE_VERSION = 1
@@ -202,8 +204,8 @@ def table_bytes(images: list) -> bytes:
 
 def bundle_bytes(images: list) -> bytes:
     total = layout(images)
-    if BUNDLE_OFFSET + total > SLOT_SIZE:
-        raise PackError(f"the bundle ends at {BUNDLE_OFFSET + total:#x}, past the {SLOT_SIZE:#x}-byte slot")
+    if BUNDLE_OFFSET + total > BUNDLE_END_MAX:
+        raise PackError(f"the bundle ends at {BUNDLE_OFFSET + total:#x}, past {BUNDLE_END_MAX:#x} (the KCOLD blob's offset)")
     head = BUNDLE_MAGIC + struct.pack("<HHI", BUNDLE_VERSION, len(images), total)
     b = head.ljust(BLOCK, b"\xff")
     for im in images:

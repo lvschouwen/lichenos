@@ -25,8 +25,8 @@ def mini_elf(sections, symbols=()):
         strtab += n + b"\0"
     symtab = b"".join(sym)
     data, hdrs, off = b"", [bytes(40)], 52
-    for n, (addr, b) in sections.items():
-        hdrs.append(struct.pack("<10I", names[n], 1, 2, addr, off + len(data), len(b), 0, 0, 1, 0))
+    for n, (addr, b, *fl) in sections.items():
+        hdrs.append(struct.pack("<10I", names[n], 1, fl[0] if fl else 2, addr, off + len(data), len(b), 0, 0, 1, 0))
         data += b
     hdrs.append(struct.pack("<10I", names[b".symtab"], 2, 0, 0, off + len(data), len(symtab), len(sections) + 2, 0, 4, 16))
     data += symtab
@@ -108,6 +108,22 @@ class ElfTests(unittest.TestCase):
         self.assertEqual(sum(a != b for a, b in zip(elf, out)) <= kp.DESC_LEN, True)
         with self.assertRaises(kp.PackError):
             kp.patch_descriptor(mini_elf({b".text": (0x4FF01000, b"\x13" * 8)}), kp.descriptor(blob))
+
+    def test_the_slot_image_puts_the_blob_at_the_offset_kcore_names(self):
+        kcore = (HERE.parent / "kcore/src/kcold.rs").read_text()
+        want = int(next(l for l in kcore.splitlines() if l.startswith("pub const SLOT_OFFSET")).split("=")[1].strip(" ;").replace("_", ""), 16)
+        self.assertEqual(kp.SLOT_OFFSET, want)
+        import sysbundle
+        self.assertEqual(sysbundle.BUNDLE_END_MAX, want, "the bundle's room ends where the blob starts")
+        blob = kp.build_blob(body(30), [0])
+        img = kp.slot_image(b"\xE9" * 100, blob)
+        self.assertEqual(img[:100], b"\xE9" * 100)
+        self.assertEqual(set(img[100:kp.SLOT_OFFSET]), {0xFF})
+        self.assertEqual(img[kp.SLOT_OFFSET:], blob)
+        with self.assertRaises(kp.PackError):
+            kp.slot_image(bytes(0x40001), blob)
+        with self.assertRaises(kp.PackError):
+            kp.slot_image(b"", bytes(kp.SLOT_SIZE - kp.SLOT_OFFSET + 1))
 
 
 if __name__ == "__main__":

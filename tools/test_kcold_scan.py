@@ -1,0 +1,115 @@
+"""Host tests for kcold_scan.py and check_image's call check (#793): hand-assembled RV32IMAC, the failing fixtures first."""
+import struct
+import unittest
+
+import check_image as ci
+import kcold_scan as ks
+from test_kcold_pack import mini_elf
+
+LO, HI = ci.KCOLD_BASE, ci.KCOLD_BASE + ci.KCOLD_LEN
+PC = 0x4FF01000
+
+
+def w(x):
+    return struct.pack("<I", x)
+
+
+def h(x):
+    return struct.pack("<H", x)
+
+
+def jal(rd, off):
+    o = off & 0x1FFFFF
+    return w(((o >> 20) & 1) << 31 | ((o >> 1) & 0x3FF) << 21 | ((o >> 11) & 1) << 20 | ((o >> 12) & 0xFF) << 12 | rd << 7 | 0x6F)
+
+
+def jalr(rd, rs1, imm):
+    return w((imm & 0xFFF) << 20 | rs1 << 15 | rd << 7 | 0x67)
+
+
+def lui(rd, hi20):
+    return w((hi20 & 0xFFFFF) << 12 | rd << 7 | 0x37)
+
+
+def auipc(rd, hi20):
+    return w((hi20 & 0xFFFFF) << 12 | rd << 7 | 0x17)
+
+
+def addi(rd, rs1, imm):
+    return w((imm & 0xFFF) << 20 | rs1 << 15 | rd << 7 | 0x13)
+
+
+def c_jr(rs1):
+    return h(0x8002 | rs1 << 7)
+
+
+def c_jalr(rs1):
+    return h(0x9002 | rs1 << 7)
+
+
+def c_j(off):
+    o = off & 0xFFF
+    b = lambda i: (o >> i) & 1
+    return h(0xA001 | b(11) << 12 | b(4) << 11 | ((o >> 8) & 3) << 9 | b(10) << 8 | b(6) << 7 | b(7) << 6 | ((o >> 1) & 7) << 3 | b(5) << 2)
+
+
+def c_jal(off):
+    return h((struct.unpack("<H", c_j(off))[0] & ~0xE000) | 0x2000)
+
+
+def run(code, base=PC):
+    return ks.scan(code, base, LO, HI)
+
+
+class ScanTests(unittest.TestCase):
+    def test_a_direct_jal_into_kcold_is_found_and_one_outside_is_not(self):
+        near = LO - 0x1000  # jal reaches 1 MiB: only code linked next to KCOLD can name it that way
+        self.assertEqual([a for a, _ in run(jal(1, 0x1040), near)], [near])
+        self.assertEqual(run(jal(1, 0x100)), [])
+        # the last byte before and the first after the region
+        self.assertEqual(run(jal(1, 0x1000 - 2), near), [])
+        self.assertEqual(run(jal(1, HI - near), near), [])
+
+    def test_lui_addi_jalr_and_lui_jalr_into_kcold_are_found(self):
+        self.assertEqual(len(run(lui(5, LO >> 12) + addi(5, 5, 0x40) + jalr(1, 5, 0))), 1)
+        self.assertEqual(len(run(lui(5, LO >> 12) + jalr(1, 5, 0x80))), 1)
+        self.assertEqual(len(run(lui(5, LO >> 12) + h(0x9282))), 1, "c.jalr t0 (x5)")
+        self.assertEqual(len(run(lui(5, LO >> 12) + c_jr(5))), 1)
+
+    def test_auipc_pairs_are_found_at_their_own_pc(self):
+        pc = LO - 0x1000
+        self.assertEqual(len(run(auipc(5, 1) + jalr(1, 5, 0x10), pc)), 1)
+
+    def test_compressed_jumps_into_kcold_are_found(self):
+        self.assertEqual(len(run(c_j(0x100), LO - 0x100)), 1)
+        self.assertEqual(len(run(c_jal(0x100), LO - 0x100)), 1)
+        self.assertEqual(run(c_j(0x100), PC), [])
+
+    def test_building_a_cold_address_as_data_is_not_a_call(self):
+        # the install: lui, addi, then the address goes to a store or a call argument, not a jump
+        self.assertEqual(run(lui(10, LO >> 12) + addi(10, 10, 0) + w(0x00052583) + jalr(1, 6, 0)), [])
+        # and a jalr through a register loaded from memory (the table's trampoline)
+        self.assertEqual(run(w(0x00042503) + jalr(1, 10, 0)), [])
+
+    def test_a_block_boundary_or_an_overwritten_register_drops_the_value(self):
+        self.assertEqual(run(lui(5, LO >> 12) + jal(0, 8) + c_jr(5)), [])
+        self.assertEqual(run(lui(5, LO >> 12) + w(0x00042283) + jalr(1, 5, 0)), [], "lw t0 overwrote it")
+        self.assertEqual(run(lui(5, LO >> 12) + addi(5, 5, 0x40) + addi(6, 0, 1) + c_jr(5)) != [], True)
+
+
+class ImageTests(unittest.TestCase):
+    def elf(self, text, cold=b""):
+        return mini_elf({b".text": (PC, text, 6), b".text.kcold": (LO, cold, 6)}, [])
+
+    def test_a_resident_call_into_kcold_fails_the_image_check(self):
+        errs = ci.check_kcold_calls(self.elf(lui(5, LO >> 12) + jalr(1, 5, 8)))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("direct call into cold code", errs[0])
+
+    def test_clean_resident_code_and_cold_code_calling_itself_pass(self):
+        self.assertEqual(ci.check_kcold_calls(self.elf(jal(1, 0x100), jal(1, 8))), [])
+        self.assertEqual(ci.check_kcold_calls(self.elf(jal(1, 0x100), jal(1, PC - LO))), [], "cold code may call resident code")
+
+
+if __name__ == "__main__":
+    unittest.main()
