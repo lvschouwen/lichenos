@@ -23,6 +23,8 @@ pub struct Stats {
     pub line_overwritten: u32,
     pub line_truncated: u32,
     pub echo: u32,
+    /// Diag bodies refused for an unknown or misdirected kind byte.
+    pub diag_bad_kind: u32,
     pub backlight_reqs: u32,
     pub backlight_bad: u32,
     pub backlight_unapplied: u32,
@@ -56,6 +58,7 @@ impl Stats {
         put("sd_txspur", self.tx_spurious);
         put("sd_stall", self.tx_stall);
         put("sd_drop", self.ctl_dropped.saturating_add(self.hb_dropped).saturating_add(self.line_overwritten));
+        put("sd_badkind", self.diag_bad_kind);
         put("sd_lost", self.peer_lost);
         put("sd_up", self.up);
         put("sd_resync", self.resyncs);
