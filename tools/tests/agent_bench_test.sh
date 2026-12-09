@@ -130,6 +130,12 @@ printf 'x' >"$tmp/plain.bin"
 check 0 "an existing plain file passes" 726 write-region PORT 0x10000 "$tmp/plain.bin"
 # TMPDIR is not an allowed root
 TMPDIR=$tmp/.config check 3 "TMPDIR is no root" 726 run PORT k.bin --log "$tmp/.config/x.log"; has outside
+# a refusal after the run dir exists leaves no run dir behind (#819; another wrapper run at the same instant could add one)
+runs0=$(compgen -G '/tmp/agent-bench.*' | sort)
+check 3 "refused path" 726 run PORT k.bin --log "$tmp/.config/x.log"; has outside
+runs1=$(compgen -G '/tmp/agent-bench.*' | sort)
+left=$(comm -13 <(printf '%s\n' "$runs0") <(printf '%s\n' "$runs1"))
+[ -z "$left" ] || { echo "FAIL: a refusal left its run dir: $left" >&2; fail=1; }
 # a bare name runs from a fresh temp dir, not the caller's cwd; relative paths reach the binary canonical
 printf '#!/bin/sh\necho "ARGS $*"; echo "CWD $PWD"\n' >"$fake"
 check 3 "binary changed after install" 726 diag PORT mem; has "does not match"

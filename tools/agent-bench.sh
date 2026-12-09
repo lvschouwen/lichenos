@@ -140,6 +140,10 @@ run_verb() {
     local a args=() port='' val real ok root want run rc prev='' rowid
     # the run dir: bare names land here, never next to the caller's files; hard-linked inputs are copied here
     run=$(mktemp -d /tmp/agent-bench.XXXXXX) && [ -n "$run" ] || refuse "no temp dir"
+    # a refusal below exits without reaching the cleanup at the end (#819); a dir the binary left files in is still kept
+    local qrun
+    qrun=$(printf %q "$run")
+    trap "st=\$?; cd / && rm -rf -- $qrun/linked.* $qrun/check.out || :; rmdir -- $qrun 2>/dev/null || :; exit \$st" EXIT
     local roots=("$main_root/.claude/worktrees/" /tmp/)
     # never, even inside an allowed root: the lock dir, the installed binary, hooks and config
     local banned=("$logs/" "$HOME/.local/state/lichen-orch/" "$HOME/.claude/" "$HOME/.config/" "$HOME/.ssh/"
@@ -237,7 +241,7 @@ run_verb() {
     cd "$run" || refuse "no temp dir"
     rc=0
     "$bin" "$verb" --i-hold-bench "${args[@]}" || rc=$?
-    cd / && rm -rf -- "$run/linked."* && rmdir -- "$run" 2>/dev/null || true # kept when the binary left files there
+    cd / && rm -rf -- "$run/linked."* "$run/check.out" && rmdir -- "$run" 2>/dev/null || true # kept when the binary left files there
     return "$rc"
 }
 
