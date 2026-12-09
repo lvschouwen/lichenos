@@ -159,6 +159,20 @@ if [ -n "$leak" ]; then
   exit 1
 fi
 echo "prod: no check-only marker (the check images have all 9)"
+# #792: the static SHM pool is the QEMU/host backing and hart 0's direct way (check images); no prod-family image may link it
+# (a prod SHM block is palloc's). Self-test: the check image has the pool module's symbols.
+pool_syms() { "$NM" "$1" | awk '$3 ~ /3shm6pooled/ { n++ } END { print n + 0 }'; }
+if [ "$(pool_syms target/lichen/esp32p4/kernel-check-b.elf)" -eq 0 ]; then
+  echo "guard self-test failed: the check image shows no static SHM pool symbol" >&2
+  exit 1
+fi
+for k in kernel kernel-sys-bench kernel-sys-dev kernel-c6-dev kernel-health-bench kernel-gfx-bench kernel-compositor-bench kernel-display-bench kernel-crash-test kernel-crash-test-late; do
+  if [ "$(pool_syms target/lichen/esp32p4/$k.elf)" -ne 0 ]; then
+    echo "the prod-family image $k links the static SHM pool (#792)" >&2
+    exit 1
+  fi
+done
+echo "prod family: no static SHM pool (check images have it)"
 
 step "probe-622 stays out of prod and the check images (review-622 A1)"
 # Symbol lists in variables, not pipes: grep -q closing a pipe early fails it under pipefail.

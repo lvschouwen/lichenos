@@ -78,6 +78,13 @@ fn handle(k: &mut Kernel, cur: usize, c: Checked) -> Out {
             crate::ipc::Done::Parked => Out::Stays,
         };
     }
+    if c.call.nr == lichen_abi::sys::SHM_CREATE {
+        return match crate::shm::create(k, cur, a0) {
+            crate::shm::Created::Now(v) => Out::Ret(v),
+            crate::shm::Created::Blocked => Out::GaveUp,
+            crate::shm::Created::Stays => Out::Stays,
+        };
+    }
     if let Some(step) = crate::objects::call(k, cur, c.call.nr, c.a, c.obj) {
         return match step {
             // SHM_MAP's success is the address in a0 and the object's length in a1 (#626, sdk.md gap 8)
