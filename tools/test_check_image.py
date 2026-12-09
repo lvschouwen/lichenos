@@ -179,6 +179,16 @@ class BinTests(unittest.TestCase):
         self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF3A000 - 0x4FF01000)])), [])
         self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF39BB0 - 0x4FF01000)])), [])
 
+    def test_ram_run_intact_end(self):
+        # #792: the RAM download corrupts what it loads past the highest end measured good; only `ram_run` images (the
+        # check halves) are held to it
+        good = ci.LOAD_RAM_INTACT_END - 0x4FF01000
+        self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, good)]), True), [])
+        self.assertTrue(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, good + 4)]), True))
+        self.assertTrue(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF392D0 - 0x4FF01000)]), True), "2ec26bab")
+        self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF392D0 - 0x4FF01000)])), [], "not ram_run")
+        self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF38130 - 0x4FF01000)]), True), [])
+
     def test_flash_mapped_segment(self):
         errs = ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 16), (0x40000000, 16)]))
         self.assertEqual(len(errs), 1)

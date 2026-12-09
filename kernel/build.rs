@@ -2,7 +2,7 @@ fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let plat = if std::env::var("CARGO_FEATURE_ESP32P4").is_ok() { "esp32p4" } else { "qemu-virt" };
     println!("cargo:rustc-link-arg=-T{dir}/link-{plat}.ld");
-    // #792: SHM objects are palloc blocks asked of core 0 on the P4. The health-bench and gfx-bench images (test apps
+    // #792: SHM objects are palloc blocks asked of core 0 on the P4. The health-bench, gfx-bench and c6-dev images (test apps
     // without the check harness) sit at the loaded-image window's edge and run no SHM caller, so they carry none of it.
     println!("cargo:rustc-check-cfg=cfg(shm_palloc)");
     let (p4, test_apps, check) = (
@@ -10,7 +10,15 @@ fn main() {
         std::env::var("CARGO_FEATURE_TEST_APPS").is_ok(),
         std::env::var("CARGO_FEATURE_CHECK").is_ok(),
     );
-    if p4 && (!test_apps || check) {
+    // check-b (the isolation and process stages, without check-c's heavy rows) loads by the ROM's RAM download, which
+    // corrupts what it loads past about 0x4FF37CD8 (root cause of the 2ec26bab regression: check-b grew to end at
+    // 0x4FF392D0 and lost its fmt tables): it must stay small, and its SHM rows run on hart 0 (the pool), so it carries
+    // no palloc-backed SHM either.
+    let check_b_only =
+        std::env::var("CARGO_FEATURE_CHECK_B").is_ok() && std::env::var("CARGO_FEATURE_CHECK_C").is_err();
+    // c6-dev (prod plus the #720 C6 dev commands) is at the same window edge and runs no SHM caller
+    let c6_dev = std::env::var("CARGO_FEATURE_C6_DEV").is_ok();
+    if p4 && (!test_apps || check) && !check_b_only && !c6_dev {
         println!("cargo:rustc-cfg=shm_palloc");
     }
     println!("cargo:rerun-if-changed=link-{plat}.ld");

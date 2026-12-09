@@ -199,13 +199,19 @@ pub fn drain(k: &mut Kernel) {
             continue;
         }
         // an SHM_CREATE answer (#792): the block (or the error) finishes the create, for a live creator or an ended one
+        // (an SHM answer carries the call number in a[4]: serve_create marks it)
         #[cfg(shm_palloc)]
-        if k.objects.shm.creating(i).is_some() {
-            // matched by process and sequence: a live creator's call, or an ended creator's lent slot; any other reply
-            // is stale (counted) and finishes nothing
-            match k.calls.finish(i, r.seq) {
-                Some(live) => crate::shm::finished(k, i, r.a[1] as i32 as isize, r.a[2], r.a[3], live),
-                None => k.calls.stale = k.calls.stale.saturating_add(1),
+        if r.a[4] == sys::SHM_CREATE as u32 {
+            if k.objects.shm.creating(i).is_some() {
+                // matched by process and sequence: a live creator's call, or an ended creator's lent slot; any other
+                // reply is stale (counted) and finishes nothing
+                match k.calls.finish(i, r.seq) {
+                    Some(live) => crate::shm::finished(k, i, r.a[1] as i32 as isize, r.a[2], r.a[3], live),
+                    None => k.calls.stale = k.calls.stale.saturating_add(1),
+                }
+            } else if r.a[1] == 0 {
+                // a late answer for a create that is gone (before `Kernel::reset`): its block goes back, never leaks
+                crate::shm::stray_block(r.a[2]);
             }
             continue;
         }

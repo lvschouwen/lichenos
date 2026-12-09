@@ -52,7 +52,10 @@ struct Svc {
 /// 1: the embedded table was refused (`may_confirm_good` says no), 2: and the marker line was printed.
 static REFUSED: AtomicU8 = AtomicU8::new(0);
 
-static SVC: Global<Option<Svc>> = Global::new(None);
+// Uninitialised in .bss: an `Option<Svc>` is not all zero bytes (a niche in the supervisor's states), and a static of it
+// would take 384 B of the loaded image (#792, the load-ram window's edge).
+static SVC: Global<core::mem::MaybeUninit<Svc>> = Global::new(core::mem::MaybeUninit::uninit());
+static SVC_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Why an image did not become a running service this time.
 enum Fail {
@@ -70,8 +73,15 @@ fn now_ms() -> u64 {
 }
 
 fn svc() -> Option<&'static mut Svc> {
-    // SAFETY: core 0's thread context only (boot and the serve loop), no reference kept across a call here.
-    unsafe { SVC.get() }.as_mut()
+    // SAFETY: core 0's thread context only (boot and the serve loop), no reference kept across a call here; the cell is
+    // written (`set_svc`) before `SVC_SET` says it holds a value.
+    SVC_SET.load(core::sync::atomic::Ordering::Relaxed).then(|| unsafe { SVC.get().assume_init_mut() })
+}
+
+fn set_svc(v: Svc) {
+    // SAFETY: core 0 at boot, before any other use of SVC.
+    unsafe { SVC.get().write(v) };
+    SVC_SET.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Core 0, before OP_PROCS: read the table, and start every service into core 1's table `k`.
@@ -97,8 +107,7 @@ pub(super) fn boot(k: &mut Kernel) {
     let (bundle, room) = (part.offset + sysimg::BUNDLE_OFFSET, part.size.saturating_sub(sysimg::BUNDLE_OFFSET));
     let sup = Supervisor::new(&table);
     let health = Gate::new(Health::for_supervisor(&sup), now_ms);
-    // SAFETY: core 0 at boot, before any other use of SVC.
-    unsafe { *SVC.get() = Some(Svc { sup, health, withheld: false, table, bundle, room, stage: None, staged: None }) };
+    set_svc(Svc { sup, health, withheld: false, table, bundle, room, stage: None, staged: None });
     while let Some(s) = svc().and_then(|v| v.sup.next(now_ms())) {
         start_at_boot(k, s);
     }

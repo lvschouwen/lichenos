@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the v3 ESP32-P4 bring-up image is RAM-only and inside the limits (#611).
 
-    check_image.py [--prod] <kernel.elf> <kernel.bin>
+    check_image.py [--prod] [--ram-run] <kernel.elf> <kernel.bin>
     check_image.py --ram-text <image.elf>
     check_image.py --core-apps-only <kernel.elf>...
 
@@ -39,6 +39,12 @@ LOAD_LIMIT = 0x4FF3ABD0
 # that ended at 0x4FF3A9C0 (0x210 under LOAD_LIMIT); images ending at 0x4FF39BB0 and lower load. Conservative until the
 # real bound is measured (bisect with a padded image, or the ROM's own RAM use at the top of L2MEM).
 LOAD_RAM_END = 0x4FF3A000
+# #792: what the ROM's RAM download leaves INTACT is lower than what it merely accepts. check-b at 2ec26bab ended at
+# 0x4FF392D0 and booted with its libcore rodata damaged (decimal digits and "0x" printed blank, then an instruction fetch
+# from address 0); a padded check-c ending at 0x4FF394C8 failed the same way, while check-b ended 0x4FF38130 (225,584 B)
+# ran every row. An image the bench loads by RAM download (`--ram-run`: the check halves) must end at or below the
+# highest end measured good; raising it needs a padded-image bisect on the badge, not a guess.
+LOAD_RAM_INTACT_END = 0x4FF38200
 NOLOAD_BASE = 0x4FF40000
 NOLOAD_LIMIT = 0x4FF80000
 PT_LOAD = 1
@@ -259,7 +265,7 @@ def bin_load_bytes(d: bytes) -> int:
     return total
 
 
-def check_bin_bytes(d: bytes) -> list[str]:
+def check_bin_bytes(d: bytes, ram_run: bool = False) -> list[str]:
     if len(d) < 24 or d[0] != 0xE9:
         raise ValueError("not an esptool image")
     nseg = d[1]
@@ -276,6 +282,11 @@ def check_bin_bytes(d: bytes) -> list[str]:
             errs.append(f"bin segment {i} {addr:#x}..{addr + size:#x} outside {LOAD_BASE:#x}..{LOAD_LIMIT:#x}")
         elif addr + size > LOAD_RAM_END:
             errs.append(f"bin segment {i} {addr:#x}..{addr + size:#x} ends past the load-ram limit {LOAD_RAM_END:#x} (#777)")
+        elif ram_run and addr + size > LOAD_RAM_INTACT_END:
+            errs.append(
+                f"bin segment {i} {addr:#x}..{addr + size:#x} ends past {LOAD_RAM_INTACT_END:#x}, the highest end a RAM "
+                "download was measured to leave intact: the loaded tail is corrupted (#792)"
+            )
         off += 8 + size
     if nseg == 0:
         errs.append("bin has no segments")
@@ -310,9 +321,11 @@ def main(argv: list[str]) -> int:
         if not bad:
             print(f"check_image: no non-core app embedded in {len(argv) - 2} prod image(s)")
         return 1 if bad else 0
-    prod = len(argv) > 1 and argv[1] == "--prod"
-    if prod:
+    flags = set()
+    while len(argv) > 1 and argv[1] in ("--prod", "--ram-run"):
+        flags.add(argv[1])
         argv = argv[:1] + argv[2:]
+    prod, ram_run = "--prod" in flags, "--ram-run" in flags
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2
@@ -321,7 +334,7 @@ def main(argv: list[str]) -> int:
             b = f.read()
         with open(argv[1], "rb") as f:
             e = f.read()
-            errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b)
+            errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b, ram_run)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
             load = bin_load_bytes(b)
     except (OSError, ValueError, struct.error) as e:

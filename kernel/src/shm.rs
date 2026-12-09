@@ -136,13 +136,18 @@ impl Backing for Notify<'_> {
 static STRAYS: [core::sync::atomic::AtomicU32; 4] = [const { core::sync::atomic::AtomicU32::new(0) }; 4];
 
 #[cfg(shm_palloc)]
+pub fn stray_block(token: u32) {
+    stray(token);
+}
+
+#[cfg(shm_palloc)]
 fn stray(token: u32) {
     use core::sync::atomic::Ordering::Relaxed;
     if crate::forward::shm_free(token) {
         return;
     }
     if !STRAYS.iter().any(|s| s.compare_exchange(0, token, Relaxed, Relaxed).is_ok()) {
-        kprintln!("shm: no room to keep stray block {token:#x} pending: leaked (bug)");
+        kprintln!("shm: stray {token:#x} leaked");
     }
 }
 
@@ -185,7 +190,7 @@ pub fn sync(k: &mut Kernel) {
         if !apply(k, p) {
             // only a map adds a window, and `call` checks it; a removal always fit until a base plan grew into entries
             // 4-7: its windows are off now, and a process whose base plan owns them can no longer be trusted
-            kprintln!("shm: process {p} view refused its windows");
+            kprintln!("shm: p{p} view refused");
             if k.procs[p].state.alive() {
                 crate::sched::end_proc(k, p, crate::sched::End::Killed);
             }
@@ -204,10 +209,11 @@ pub fn sync(k: &mut Kernel) {
         } else {
             k.objects.shm.reap(&mut Pooled { stored: &stored });
         }
-        #[cfg(not(feature = "esp32p4"))]
+        // no palloc path in this image (qemu-virt, or check-b: its rows run on hart 0): the pool
+        #[cfg(all(not(shm_palloc), any(not(feature = "esp32p4"), feature = "check")))]
         k.objects.shm.reap(&mut Pooled { stored: &stored });
         // the bench images without SHM (`build.rs`) have no object to reap
-        #[cfg(all(feature = "esp32p4", not(shm_palloc)))]
+        #[cfg(all(feature = "esp32p4", not(shm_palloc), not(feature = "check")))]
         let _ = &stored;
     }
 }
@@ -289,7 +295,7 @@ pub fn finished(k: &mut Kernel, i: usize, res: isize, token: u32, base: u32, liv
         }
         Finish::Stray(t) => {
             // cannot happen; if it does the block is kept pending until core 0 takes the free, never dropped
-            kprintln!("shm: an answer for no create (place {i}): block {t:#x} handed back");
+            kprintln!("shm: stray answer, place {i}");
             stray(t);
             return;
         }
@@ -353,8 +359,9 @@ pub fn serve_create(l: &mut crate::smp::Link, m: crate::smp::Msg) {
         Err(err::EINVAL)
     };
     let a = match got {
-        Ok((h, b)) => [m.a[0], 0, h.0, (CACHED_BASE + b.off) as u32, 0, 0],
-        Err(e) => [m.a[0], e as i32 as u32, 0, 0, 0, 0],
+        // a[4] marks the answer as SHM_CREATE's, so core 1 can return the block of one that matches no create
+        Ok((h, b)) => [m.a[0], 0, h.0, (CACHED_BASE + b.off) as u32, sys::SHM_CREATE as u32, 0],
+        Err(e) => [m.a[0], e as i32 as u32, 0, 0, sys::SHM_CREATE as u32, 0],
     };
     // a lost answer leaves the caller blocked until its stage ends (`Link::answer`), as for any forwarded call
     let _ = l.answer(Msg { op: OP_SYS | REPLY, seq: m.seq, a });
@@ -368,7 +375,7 @@ pub fn serve_free(token: u32) {
     if crate::psram::free_shm(lichen_kcore::palloc::Handle(token)).is_err() {
         // not a live SHM block of that generation: counted, never a free
         let n = BAD_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-        kprintln!("shm: a free for block {token:#x} that is not a live SHM block (#{n}): refused");
+        kprintln!("shm: bad free {token:#x} #{n}");
     }
 }
 

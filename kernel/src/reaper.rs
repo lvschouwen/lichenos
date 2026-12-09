@@ -59,7 +59,10 @@ impl From<Error> for StartError {
     }
 }
 
-static BOOK: Global<Book<MAX_PROCS>> = Global::new(Book::new());
+// Uninitialised in .bss and written at its first use: `Book::new()` is not all zero bytes, so a plain static would take
+// 276 B of the loaded image (#792: MAX_PROCS 16, the load-ram window's edge).
+static BOOK: Global<core::mem::MaybeUninit<Book<MAX_PROCS>>> = Global::new(core::mem::MaybeUninit::uninit());
+static BOOK_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Core 0's book. Halts off core 0 or inside a trap handler, like the allocator it drives.
 fn book() -> &'static mut Book<MAX_PROCS> {
@@ -68,8 +71,16 @@ fn book() -> &'static mut Book<MAX_PROCS> {
         crate::kprintln!("KERNEL: reaper used off core 0's thread context: halting");
         platform::exit(4);
     }
-    // SAFETY: core 0 outside any trap handler (checked above), and no caller keeps the reference across a call here.
-    unsafe { BOOK.get() }
+    // SAFETY: core 0 outside any trap handler (checked above), and no caller keeps the reference across a call here;
+    // the cell is written at the first use, before the reference is made.
+    unsafe {
+        let b = BOOK.get();
+        if !BOOK_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            b.write(Book::new());
+            BOOK_READY.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+        b.assume_init_mut()
+    }
 }
 
 /// The group `img` asks for at place `i` (`life::group_for`, #749); `prepare` validates the whole header against it.

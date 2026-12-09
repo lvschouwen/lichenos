@@ -73,6 +73,19 @@ is the fixed L2MEM app-slot region at 0x4FF60000. Services keep indices 4-7 (`pr
 8-15, a whole 8-place group included. **24 slots are ruled out** by two limits: `palloc::OWNERS` is 16 (an owner id is a
 process index, so the owner table, not the slot cost, is the limiting resource) and prod's NOLOAD would overflow.
 
+### Load-ram integrity and the SHM build cfg (#792)
+
+The ROM's RAM download (`tools/v3-load-ram.sh`, how the check halves run) **corrupts the tail of what it loads**: check-b at
+2ec26bab ended its loaded image at 0x4FF392D0 and booted with libcore's rodata damaged (the decimal digit table and the `0x`
+prefix printed blank, then a zeroed pointer was fetched from address 0). A padded check-c ending at 0x4FF394C8 failed the same
+way; one ending at 0x4FF370C8 and check-b trimmed to 0x4FF38130 ran every row. `check_image.py --ram-run` (the check halves)
+therefore fails an image ending past **0x4FF38200**, the highest end measured good; the #777 limit 0x4FF3A000 only bounds what
+the ROM accepts. Raising it needs a padded-image bisect on the badge.
+
+SHM objects are palloc blocks asked of core 0 (`cfg(shm_palloc)`, set by `kernel/build.rs`) on every P4 image except
+health-bench, gfx-bench, c6-dev (test or dev images with no SHM caller, at the loaded-image window's edge) and check-b (it
+must stay under the intact end; its SHM rows run on hart 0's pool). There SHM_CREATE answers ENOSYS, which fails closed.
+
 ## PSRAM (32 MB chip, physical offsets)
 
 | offset | use | enforced by |
