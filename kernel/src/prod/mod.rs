@@ -49,8 +49,8 @@ mod svc {
     pub(super) fn on_service(_: &mut Link, _: usize, _: u32, _: u32) {}
     pub(super) fn on_end(_: usize) {}
     #[allow(dead_code)] // the svc-kill hook; these images start no services
-    pub(super) fn kill(_: &mut Link, _: u16) -> Result<(), &'static str> {
-        Err("no_services")
+    pub(super) fn kill(_: &mut Link, _: u16) -> Result<(), lichen_kcore::svckill::Refusal> {
+        Err(lichen_kcore::svckill::Refusal::NoServices)
     }
     #[cfg_attr(feature = "health-bench", allow(dead_code))]
     pub(super) fn may_confirm_good() -> bool {
@@ -67,7 +67,7 @@ pub fn may_confirm_good() -> bool {
 
 /// `svckill` (#797, `svc-kill` images only): end the process behind service id `service`.
 #[cfg(feature = "svc-kill")]
-pub fn svc_kill(l: &mut crate::smp::Link, service: u16) -> Result<(), &'static str> {
+pub fn svc_kill(l: &mut crate::smp::Link, service: u16) -> Result<(), lichen_kcore::svckill::Refusal> {
     svc::kill(l, service)
 }
 

@@ -209,6 +209,7 @@ else
     c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
     sys-bench)
+      # The svc-kill dev console is in this image (prod-profile otherwise): release prep must refuse sys-bench images (#797).
       slink echo-svc 4 # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
       slink rogue-svc 5
       slink gfx-svc 1 # #790: the real gfx service, in the bundle for the F2 bench (64 KiB text, 32 KiB data)

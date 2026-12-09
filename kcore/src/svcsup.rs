@@ -180,6 +180,11 @@ impl Supervisor {
         self.ents.iter().flatten().filter_map(|e| e.r.due()).min()
     }
 
+    /// The process index service `service` runs as (`index_of` its ordinal), None when no service has that id.
+    pub fn index_of_service(&self, service: u16) -> Option<usize> {
+        self.ents.iter().flatten().find(|e| e.service == service).map(|e| index_of(e.ordinal as usize))
+    }
+
     /// The services in ordinal order: (ordinal, service id).
     pub fn services(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
         self.ents.iter().flatten().map(|e| (e.ordinal as usize, e.service))

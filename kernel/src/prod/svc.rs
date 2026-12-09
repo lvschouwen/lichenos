@@ -82,9 +82,10 @@ pub(super) fn boot(k: &mut Kernel) {
     };
     let table = match SysTable::parse(crate::sysimg_table::SYSTEM_IMAGES) {
         Ok(t) => t,
-        Err(e) => {
-            // fail closed (#791): a table that cannot be read cannot vouch for its services, so no GOOD
-            kprintln!("svc: the image table is refused ({e:?}): no services, no GOOD");
+        Err(_) => {
+            // fail closed (#791): a table that cannot be read cannot vouch for its services, so no GOOD. The error's Debug
+            // text is left out: this image sits at the load-ram limit (#777), and the table is the build's own.
+            kprintln!("svc: the image table is refused: no services, no GOOD");
             REFUSED.store(1, Ordering::Relaxed);
             return;
         }
@@ -265,7 +266,7 @@ fn id_index(v: &Svc, service: u16) -> Option<usize> {
 pub(super) fn may_confirm_good() -> bool {
     if REFUSED.load(Ordering::Relaxed) != 0 {
         if REFUSED.swap(2, Ordering::Relaxed) == 1 {
-            kprintln!("svc.gate: GOOD withheld, the service table was refused");
+            kprintln!("svc.gate: GOOD withheld: table refused");
         }
         return false;
     }
@@ -273,7 +274,7 @@ pub(super) fn may_confirm_good() -> bool {
     let ok = v.health.may_confirm_good();
     if !ok && !v.withheld {
         v.withheld = true;
-        kprintln!("svc.gate: GOOD withheld until every service has been alive for 10 s");
+        kprintln!("svc.gate: GOOD withheld until services are up 10 s");
     }
     ok
 }
@@ -281,13 +282,14 @@ pub(super) fn may_confirm_good() -> bool {
 /// Core 0, from the `svckill` dev command (#797): end the process behind service id `service`. Its end comes back as
 /// OP_END and the supervisor schedules the restart like any other end.
 #[cfg(feature = "svc-kill")]
-pub(super) fn kill(l: &mut crate::smp::Link, service: u16) -> Result<(), &'static str> {
-    let v = svc().ok_or("no_services")?;
-    let i = id_index(v, service).ok_or("no_service")?;
+pub(super) fn kill(l: &mut crate::smp::Link, service: u16) -> Result<(), lichen_kcore::svckill::Refusal> {
+    use lichen_kcore::svckill::Refusal;
+    let v = svc().ok_or(Refusal::NoServices)?;
+    let i = v.sup.index_of_service(service).ok_or(Refusal::NoService)?;
     match reaper::kill(l, i) {
         Ok(_) => Ok(()),
-        Err(StartError::Life(LifeError::Phase(_))) => Err("not_running"),
-        Err(_) => Err("kill_failed"),
+        Err(StartError::Life(LifeError::Phase(_))) => Err(Refusal::NotRunning),
+        Err(_) => Err(Refusal::KillFailed),
     }
 }
 
@@ -330,8 +332,8 @@ fn stage_block(v: &mut Svc) -> Result<usize, Fail> {
             Ok(CACHED_BASE + b.off)
         }
         Err(Error::Dirty) => Err(Fail::Later),
-        Err(e) => {
-            kprintln!("svc: no staging block ({e:?})");
+        Err(_) => {
+            kprintln!("svc: no staging block");
             Err(Fail::Refused)
         }
     }
