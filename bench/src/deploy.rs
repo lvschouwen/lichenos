@@ -218,11 +218,8 @@ fn blank_step(t: std::result::Result<&Table, &str>, name: &str, what: String, fo
 /// What a slot image (and a known-good image for recovery) must be: an ESP image the v3 stage accepts within
 /// `max_len`, every segment inside the v3 RAM window (`check-image`). A v2 app image is not one.
 pub fn check_known_good(data: &[u8], max_len: u32, what: &str) -> Result<()> {
-    // with a bundle (#782) the ESP image must end before the bundle offset
-    let esp_max = match bundle::shape(data, max_len)? {
-        bundle::Shape::KernelOnly => max_len,
-        bundle::Shape::Bundled { .. } => bundle::OFFSET as u32,
-    };
+    // with a bundle (#782) or a KCOLD blob (#802) the ESP image must end before the bundle offset
+    let esp_max = if bundle::shape(data, max_len)?.past_offset() { bundle::OFFSET as u32 } else { max_len };
     verify_esp_image(data, esp_max, what)?;
     let errs = image::check_bin(data).map_err(|e| BenchError::Refused(format!("{what}: {e}")))?;
     if !errs.is_empty() {

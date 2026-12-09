@@ -7,8 +7,15 @@
 //! image's SHA-256, so a stale bundle could only start an identical image; the bench still invalidates it: a kernel-only
 //! write is padded with 0xFF through the bundle's header block, so the sector at 0x40000 is erased and the kernel finds
 //! no bundle (no services), never a half-old one.
+//!
+//! A slot-boot profile with cold kernel code (#793, `tools/kcold_pack.py slot`) adds a KCOLD blob at `KCOLD_OFFSET`
+//! (0x1BF000, the top of the bundle's room: `sysbundle.BUNDLE_END_MAX`): header `LKCD` and body, hashed. The slot image is
+//! then the kernel, the bundle if any, 0xFF up to the blob, the blob (#802). The blob is checked here by the rules of
+//! `kcore::kcold::parse` (the bench cannot depend on the kernel crates), the bundle must end where the blob starts and the
+//! padding between them must be erased bytes.
 
 use crate::error::{refused, Result};
+use sha2::{Digest, Sha256};
 
 /// The bundle's offset inside a kernel slot (ADR-001 Q1).
 pub const OFFSET: usize = 0x4_0000;
@@ -19,16 +26,114 @@ pub const VERSION: u16 = 1;
 /// The most images a bundle names (the kernel's table is no longer).
 pub const MAX_IMAGES: u16 = 16;
 
+/// Where the KCOLD blob sits in a kernel slot (kcore `kcold::SLOT_OFFSET`); the bundle's room ends here.
+pub const KCOLD_OFFSET: usize = 0x1B_F000;
+const BLOB_MAGIC: [u8; 4] = *b"LKCD";
+const BLOB_VERSION: u16 = 1;
+const BLOB_HEADER: usize = 256;
+const BLOB_MAX_ENTRIES: usize = 32;
+/// The cold body's most bytes (the KCOLD region, 256 KiB).
+const BLOB_BODY_MAX: usize = 256 * 1024;
+const BLOB_OFF_SHA: usize = 16;
+const BLOB_OFF_TABLE: usize = 48;
+
 /// What a slot image holds past the kernel.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Shape {
     KernelOnly,
-    Bundled { images: u16, total: usize },
+    Bundled {
+        images: u16,
+        total: usize,
+    },
+    /// A kernel and a KCOLD blob, no bundle (the sector at 0x40000 stays erased).
+    KernelKcold {
+        blob: usize,
+    },
+    /// A kernel, a bundle and a KCOLD blob.
+    BundledKcold {
+        images: u16,
+        total: usize,
+        blob: usize,
+    },
 }
 
-/// Parse the bundle header at `OFFSET` of a slot image longer than `OFFSET`.
-fn parse(data: &[u8], slot_size: u32) -> Result<Shape> {
-    let h = &data[OFFSET..];
+impl Shape {
+    /// Whether the ESP image must end before the bundle offset (everything but a plain kernel-only image).
+    pub fn past_offset(&self) -> bool {
+        !matches!(self, Shape::KernelOnly)
+    }
+}
+
+/// Check a KCOLD blob the way `kcore::kcold::parse` does: header, entries, length, offsets, SHA-256.
+fn check_blob(b: &[u8]) -> Result<()> {
+    if b.len() < BLOB_HEADER || b[..4] != BLOB_MAGIC {
+        return refused("the KCOLD blob at 0x1BF000 is cut short or has the wrong magic");
+    }
+    let version = u16::from_le_bytes([b[4], b[5]]);
+    let n = u16::from_le_bytes([b[6], b[7]]) as usize;
+    let len = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize;
+    if version != BLOB_VERSION || n == 0 || n > BLOB_MAX_ENTRIES {
+        return refused(format!("the KCOLD blob has version {version} and {n} entries (version 1, 1 to 32)"));
+    }
+    if b[12..BLOB_OFF_SHA].iter().any(|&x| x != 0) || b[BLOB_OFF_TABLE + 4 * n..BLOB_HEADER].iter().any(|&x| x != 0) {
+        return refused("the KCOLD blob header has reserved bytes that are not zero");
+    }
+    if len == 0 || len > BLOB_BODY_MAX || b.len() != BLOB_HEADER + len {
+        return refused(format!(
+            "the KCOLD blob says a {len}-byte body, the image holds {} past its header",
+            b.len() - BLOB_HEADER
+        ));
+    }
+    for i in 0..n {
+        let o = BLOB_OFF_TABLE + 4 * i;
+        let e = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+        if e >= len || !e.is_multiple_of(2) {
+            return refused(format!("the KCOLD blob entry {i} ({e:#x}) is outside the body or odd"));
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(&b[..BLOB_OFF_SHA]);
+    h.update([0u8; 32]);
+    h.update(&b[BLOB_OFF_SHA + 32..BLOB_HEADER]);
+    h.update(&b[BLOB_HEADER..]);
+    if h.finalize().as_slice() != &b[BLOB_OFF_SHA..BLOB_OFF_SHA + 32] {
+        return refused("the KCOLD blob's SHA-256 does not match its bytes");
+    }
+    Ok(())
+}
+
+/// A slot image with a blob at `KCOLD_OFFSET` (the caller saw the magic there).
+fn parse_kcold(data: &[u8], slot_size: u32) -> Result<Shape> {
+    let blob = &data[KCOLD_OFFSET..];
+    check_blob(blob)?;
+    if data.len() as u64 > slot_size as u64 {
+        return refused(format!("the KCOLD blob ends at {:#x}, past the {slot_size:#x}-byte slot", data.len()));
+    }
+    let mid = &data[OFFSET..KCOLD_OFFSET];
+    if mid[..HEADER_LEN].iter().all(|&b| b == 0xFF) {
+        if mid.iter().any(|&b| b != 0xFF) {
+            return refused(
+                "bytes between the kernel and the KCOLD blob that are not erased, and no bundle header at 0x40000",
+            );
+        }
+        return Ok(Shape::KernelKcold { blob: blob.len() });
+    }
+    // the header is read with the blob behind it, so a bundle that runs over the blob is named as that, not as short
+    let (images, total) = header(&data[OFFSET..])?;
+    if OFFSET + total > KCOLD_OFFSET {
+        return refused(format!(
+            "the bundle ends at {:#x}, past {KCOLD_OFFSET:#x} where the KCOLD blob starts",
+            OFFSET + total
+        ));
+    }
+    if mid[total..].iter().any(|&b| b != 0xFF) {
+        return refused("bytes between the bundle and the KCOLD blob that are not erased");
+    }
+    Ok(Shape::BundledKcold { images, total, blob: blob.len() })
+}
+
+/// The bundle header fields of `h` (the slot image from `OFFSET`): images and total length, validated.
+fn header(h: &[u8]) -> Result<(u16, usize)> {
     if h.len() < HEADER_LEN || h[..4] != MAGIC {
         return refused(
             "the slot image runs past 0x40000 but holds no bundle header there (a kernel over the bundle offset?)",
@@ -43,14 +148,24 @@ fn parse(data: &[u8], slot_size: u32) -> Result<Shape> {
     if images == 0 || images > MAX_IMAGES {
         return refused(format!("the bundle names {images} images (1 to {MAX_IMAGES})"));
     }
-    if total < HEADER_LEN || total != h.len() {
+    if total < HEADER_LEN || total > h.len() {
+        return refused(format!("the bundle header says {total} bytes, the slot image holds {} past 0x40000", h.len()));
+    }
+    if h[12..HEADER_LEN].iter().any(|&b| b != 0xFF) {
+        return refused("the bundle header block has bytes past its fields that are not 0xFF");
+    }
+    Ok((images, total))
+}
+
+/// Parse the bundle header at `OFFSET` of a slot image longer than `OFFSET` (no blob: the bundle runs to the end).
+fn parse(data: &[u8], slot_size: u32) -> Result<Shape> {
+    let h = &data[OFFSET..];
+    let (images, total) = header(h)?;
+    if total != h.len() {
         return refused(format!("the bundle header says {total} bytes, the slot image holds {} past 0x40000", h.len()));
     }
     if OFFSET as u64 + total as u64 > slot_size as u64 {
         return refused(format!("the bundle ends at {:#x}, past the {slot_size:#x}-byte slot", OFFSET + total));
-    }
-    if h[12..HEADER_LEN].iter().any(|&b| b != 0xFF) {
-        return refused("the bundle header block has bytes past its fields that are not 0xFF");
     }
     Ok(Shape::Bundled { images, total })
 }
@@ -60,6 +175,9 @@ pub fn shape(data: &[u8], slot_size: u32) -> Result<Shape> {
     if data.len() <= OFFSET {
         return Ok(Shape::KernelOnly);
     }
+    if data.len() > KCOLD_OFFSET && data[KCOLD_OFFSET..KCOLD_OFFSET + 4] == BLOB_MAGIC {
+        return parse_kcold(data, slot_size);
+    }
     parse(data, slot_size)
 }
 
@@ -67,7 +185,7 @@ pub fn shape(data: &[u8], slot_size: u32) -> Result<Shape> {
 /// bundle's header block, which erases the old header (the invalidation above).
 pub fn prepare(data: &[u8], slot_size: u32) -> Result<Vec<u8>> {
     match shape(data, slot_size)? {
-        Shape::Bundled { .. } => Ok(data.to_vec()),
+        Shape::Bundled { .. } | Shape::BundledKcold { .. } | Shape::KernelKcold { .. } => Ok(data.to_vec()),
         Shape::KernelOnly => {
             let mut v = data.to_vec();
             v.resize(OFFSET + HEADER_LEN, 0xFF);
@@ -167,5 +285,135 @@ pub mod tests {
     #[test]
     fn an_image_past_the_offset_without_a_bundle_is_a_kernel_over_it() {
         assert!(shape(&vec![0xE9; OFFSET + 1], SLOT).is_err());
+    }
+
+    /// A KCOLD blob of `body` bytes with one entry at 0, hashed as `tools/kcold_pack.py` does.
+    pub fn blob(body: usize) -> Vec<u8> {
+        let mut b = vec![0u8; BLOB_HEADER];
+        b[..4].copy_from_slice(&BLOB_MAGIC);
+        b[4..6].copy_from_slice(&BLOB_VERSION.to_le_bytes());
+        b[6..8].copy_from_slice(&1u16.to_le_bytes());
+        b[8..12].copy_from_slice(&(body as u32).to_le_bytes());
+        b.extend(vec![0x13; body]);
+        let mut h = Sha256::new();
+        h.update(&b[..BLOB_OFF_SHA]);
+        h.update([0u8; 32]);
+        h.update(&b[BLOB_OFF_SHA + 32..BLOB_HEADER]);
+        h.update(&b[BLOB_HEADER..]);
+        let d = h.finalize();
+        b[BLOB_OFF_SHA..BLOB_OFF_SHA + 32].copy_from_slice(&d);
+        b
+    }
+
+    /// kernel, 0xFF up to the blob (what `kcold_pack.py slot` writes), the blob.
+    pub fn with_blob(kernel: &[u8], blob: &[u8]) -> Vec<u8> {
+        let mut v = kernel.to_vec();
+        v.resize(KCOLD_OFFSET, 0xFF);
+        v.extend(blob);
+        v
+    }
+
+    /// kernel, a bundle of `images` 0x1000-byte blocks, 0xFF up to the blob, the blob.
+    pub fn bundled_with_blob(kernel: usize, images: u16, blob: &[u8]) -> Vec<u8> {
+        with_blob(&bundled(kernel, images), blob)
+    }
+
+    #[test]
+    fn the_blob_helper_matches_the_python_packers_layout() {
+        // tools/kcold_pack.py: 256-byte header (LKCD, version 1, n, body length, sha at 16, table at 48), then the body
+        let b = blob(100);
+        assert_eq!(b.len(), BLOB_HEADER + 100);
+        assert_eq!(&b[..12], &[b'L', b'K', b'C', b'D', 1, 0, 1, 0, 100, 0, 0, 0]);
+        assert!(check_blob(&b).is_ok());
+        assert_eq!(KCOLD_OFFSET, 0x1BF000, "sysbundle.BUNDLE_END_MAX and kcore kcold::SLOT_OFFSET");
+    }
+
+    #[test]
+    fn a_kernel_and_a_blob_without_a_bundle_is_accepted() {
+        let d = with_blob(&[0xE9; 300], &blob(4096));
+        assert_eq!(shape(&d, SLOT).unwrap(), Shape::KernelKcold { blob: BLOB_HEADER + 4096 });
+        assert_eq!(prepare(&d, SLOT).unwrap(), d, "written as it is: the sector at 0x40000 is already erased bytes");
+        assert!(shape(&d, SLOT).unwrap().past_offset());
+        // the blob may end exactly at the slot's end
+        assert!(shape(&d, d.len() as u32).is_ok());
+    }
+
+    #[test]
+    fn a_bundle_and_a_blob_is_accepted_up_to_the_blob_offset() {
+        let d = bundled_with_blob(300, 2, &blob(64));
+        assert_eq!(
+            shape(&d, SLOT).unwrap(),
+            Shape::BundledKcold { images: 2, total: HEADER_LEN + 0x2000, blob: BLOB_HEADER + 64 }
+        );
+        // a bundle that ends exactly at 0x1BF000
+        let fill = (KCOLD_OFFSET - OFFSET - HEADER_LEN) / 2;
+        let k = vec![0xE9; 300];
+        let mut v = k.clone();
+        v.resize(OFFSET, 0xFF);
+        let total = HEADER_LEN + 2 * fill;
+        let mut h = vec![0xFF; HEADER_LEN];
+        h[..4].copy_from_slice(&MAGIC);
+        h[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        h[6..8].copy_from_slice(&2u16.to_le_bytes());
+        h[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+        v.extend(h);
+        v.extend(vec![0x5A; 2 * fill]);
+        assert_eq!(v.len(), KCOLD_OFFSET);
+        v.extend(blob(64));
+        assert!(matches!(shape(&v, SLOT).unwrap(), Shape::BundledKcold { .. }));
+    }
+
+    #[test]
+    fn a_bundle_growing_past_the_blob_offset_is_refused() {
+        // the header says a bundle that runs 0x40 bytes over 0x1BF000, into the blob at 0x1BF000
+        let mut d = bundled_with_blob(300, 2, &blob(64));
+        let total = (KCOLD_OFFSET - OFFSET + 0x40) as u32;
+        d[OFFSET + 8..OFFSET + 12].copy_from_slice(&total.to_le_bytes());
+        let e = shape(&d, SLOT).unwrap_err().to_string();
+        assert!(e.contains("past 0x1bf000"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_blob_region_is_refused() {
+        let good = blob(512);
+        let ok = |b: &[u8]| shape(&with_blob(&[0xE9; 300], b), SLOT);
+        assert!(ok(&good).is_ok());
+        assert!(ok(&good[..good.len() - 1]).is_err(), "a byte short of its header's length");
+        assert!(ok(&good[..BLOB_HEADER - 1]).is_err(), "a cut header");
+        let mut m = good.clone();
+        m.push(0);
+        assert!(ok(&m).is_err(), "a byte over");
+        for (at, what) in
+            [(BLOB_OFF_SHA, "hash"), (BLOB_HEADER + 3, "body"), (4, "version"), (12, "reserved"), (200, "table tail")]
+        {
+            let mut m = good.clone();
+            m[at] ^= 1;
+            assert!(ok(&m).is_err(), "{what}");
+        }
+        let mut m = good.clone();
+        m[6] = 0; // no entries
+        assert!(ok(&m).is_err());
+        // an entry outside the body (the hash is recomputed so only the offset is wrong)
+        let mut m = blob(512);
+        m[BLOB_OFF_TABLE..BLOB_OFF_TABLE + 4].copy_from_slice(&512u32.to_le_bytes());
+        assert!(ok(&m).is_err());
+        // a blob past the slot
+        let d = with_blob(&[0xE9; 300], &good);
+        assert!(shape(&d, (d.len() - 1) as u32).is_err());
+    }
+
+    #[test]
+    fn stray_bytes_between_the_kernel_and_the_blob_are_refused() {
+        let b = blob(64);
+        let mut d = with_blob(&[0xE9; 300], &b);
+        d[0x100_000] = 0; // no bundle header at 0x40000, junk further up
+        assert!(shape(&d, SLOT).is_err());
+        let mut d = bundled_with_blob(300, 1, &b);
+        d[OFFSET + HEADER_LEN + 0x1000 + 5] = 0x77; // between the bundle's end and the blob
+        assert!(shape(&d, SLOT).is_err());
+        // a blob after a damaged bundle header is refused too
+        let mut d = bundled_with_blob(300, 1, &b);
+        d[OFFSET] ^= 1;
+        assert!(shape(&d, SLOT).is_err());
     }
 }
