@@ -1,0 +1,25 @@
+# The #790 compositor-recovery row: the gfx service is killed (svckill, dev image) and the supervisor restarts it.
+# The service id is the one in the boot's `svc: gfx-svc up (service N, ...)` line (abi svc::id::GFX = 4); if the first
+# run's log shows another, change it in `send` and the expects. The sys-bench image carries the svckill console.
+# Run: scenario compositor-recovery PORT --image kernel-svc-kill.slot.bin --slot kernel_b
+name = "compositor-recovery"
+about = "svckill of gfx-svc: it is reported down, restarted and comes up again; Home is not restarted for good"
+profile = "esp32p4 sys-bench"
+
+[step.01]
+kind = "flash"
+
+[step.02]
+kind = "reset"
+secs = 90
+boot-secs = 20
+reply-secs = 10
+linger = 30
+ordered = true
+send = "svckill 4"
+expect.01 = "svc: gfx-svc up"
+expect.02 = "svckill service=4 state=requested"
+expect.03 = "svc: gfx-svc \\(service 4\\) is down, restart due in"
+expect.04 = "svc: gfx-svc up"
+absent.01 = "failed for good"
+absent.02 = "svckill service=4 err="

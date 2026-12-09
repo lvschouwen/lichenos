@@ -90,7 +90,7 @@ if [ -n "$agent_id" ]; then
   # a slot's own lichen-bench build toward the badge (its badge verbs, also through cargo run with or without -- or with a quote after
   # the name) goes through agent-bench.sh instead (#726); its host-only verbs (report, perf, check-image, c6img) pass.
   # A renamed copy is not caught: a guard against mistakes, as above
-  bv='write-region|read-region|run|load-ram|deploy|recover|loop|diag|set-trial'
+  bv='write-region|read-region|run|load-ram|deploy|recover|loop|diag|set-trial|scenario'
   if printf '%s\n' "$cmd" | grep -qE "${cw}(lichen-bench|agent-bench\.sh)[\"']?[[:space:]]+[\"']?(${bv}|claim|release|status|[0-9]+)([\"'[:space:]]|\$)" ||
     printf '%s\n' "$cmd" | grep -qE "${cw}cargo[[:space:]]+(\+[^[:space:]]+[[:space:]]+)?(run|r)([[:space:]][^;&|]*)?[[:space:]](--[[:space:]]+)?[\"']?(${bv})([\"'[:space:]]|\$)"; then
     deny "agents reach the badge with lichen-bench only through the main checkout's tools/agent-bench.sh, as one plain command (claim <issue>, then <issue> <verb> ...; #726)"

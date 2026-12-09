@@ -178,6 +178,11 @@ expect deny "$B 735 load-ram PORT $slot/k.bin --send \"c6 log\""
 expect deny "$B 735 load-ram PORT $slot/k.bin --send \"c6 log 5 x\""
 expect deny "$B 735 load-ram PORT $slot/k.bin --send \"c6 log 5; ls\""
 expect deny "$B 735 load-ram PORT $slot/k.bin --send \"c6 log 5\"; ls"
+# #809: `scenario` is a badge verb: only through the wrapper; the name is a plain argument
+expect pass "$B 809 scenario c6-link PORT --image $slot/k.bin --slot kernel_b --ram-image $slot/r.elf --log $slot/s.log"
+expect deny "$slot/bench/target/release/lichen-bench scenario c6-link /dev/ttyACM0"
+expect deny "lichen-bench scenario c6-link /dev/ttyACM0"
+expect deny "cargo run --release -- scenario c6-link /dev/ttyACM0"
 # #794 (owner 12-09): c6-link-bench `c6link <verb> <numbers>` and dev-image `svckill <n>`, quoted, only as --send values
 expect pass "$B 794 load-ram PORT $slot/k.bin --send \"c6link start\" --send \"c6link status\" --send \"c6link reset\""
 expect pass "$B 794 load-ram PORT $slot/k.bin --send \"c6link burst 10\" --send \"c6link diag 2 12345\" --send \"c6link diag 200\""

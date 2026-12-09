@@ -401,24 +401,116 @@ pub fn cmd_set_trial(m: &ArgMatches, env: &Env) -> Result<i32> {
     let mut b = badge(m, env)?;
     let port = b.port.clone();
     let summary = format!("slot {slot} sha8 {}", sha8.iter().map(|x| format!("{x:02x}")).collect::<String>());
-    logged(&mut b.ssh, Via::Port, "set-trial", &summary, |t| {
-        let (off, len) = crate::trial::partition();
-        let raw = ops::read_region(t, &port, off, len)?;
-        let Some(p) = crate::trial::plan(&raw, slot, sha8, force)? else {
+    logged(&mut b.ssh, Via::Port, "set-trial", &summary, |t| match trial_step(t, &port, slot, sha8, force)? {
+        None => {
             println!("bootstate already says slot {slot} TRIAL for that sha; nothing written");
-            return Ok((0, "unchanged".into()));
-        };
-        let allow = Allow { force_data: true, ..Allow::default() };
-        let w = ops::write_region(t, &port, p.offset, &p.sector, allow, After::HardReset)?;
-        println!(
-            "slot {slot} TRIAL seq {} in sector at 0x{:x}, sha256 {}, {}; hard-reset (EN)",
-            p.record.seq,
-            p.offset,
-            w.sha256,
-            w.target.describe()
-        );
-        Ok((0, "verified".into()))
+            Ok((0, "unchanged".into()))
+        }
+        Some(done) => {
+            println!("{done}");
+            Ok((0, "verified".into()))
+        }
     })
+}
+
+/// The set-trial write (also a `scenario` step): read the bootstate, plan the record, write the other sector and read it
+/// back. `None` when the record already says so; else the line to print.
+pub fn trial_step(t: &mut dyn Transport, port: &str, slot: u8, sha8: [u8; 8], force: bool) -> Result<Option<String>> {
+    let (off, len) = crate::trial::partition();
+    let raw = ops::read_region(t, port, off, len)?;
+    let Some(p) = crate::trial::plan(&raw, slot, sha8, force)? else { return Ok(None) };
+    let allow = Allow { force_data: true, ..Allow::default() };
+    let w = ops::write_region(t, port, p.offset, &p.sector, allow, After::HardReset)?;
+    Ok(Some(format!(
+        "slot {slot} TRIAL seq {} in sector at 0x{:x}, sha256 {}, {}; hard-reset (EN)",
+        p.record.seq,
+        p.offset,
+        w.sha256,
+        w.target.describe()
+    )))
+}
+
+/// `scenario <name> <port> ...` (#809): the scenario's steps as ONE job (one logger pause, the claim's lock), judged by
+/// [`crate::scenario_run`]. The inputs and the scenario file are checked before the lock and the badge.
+pub fn cmd_scenario(m: &ArgMatches, env: &Env) -> Result<i32> {
+    use crate::scenario;
+    let name = m.get_one::<String>("name").expect("required");
+    let sc = match m.get_one::<PathBuf>("file") {
+        Some(p) => scenario::parse(&String::from_utf8_lossy(&read_file(p)?)),
+        None => scenario::builtin(name),
+    }
+    .map_err(BenchError::Usage)?;
+    let (slot_image, ram) = scenario::needs(&sc);
+    let inp = crate::scenario_run::Inputs {
+        image: m.get_one::<PathBuf>("image").map(|p| read_file(p)).transpose()?,
+        slot: m.get_one::<String>("slot").cloned(),
+        ram: match m.get_one::<PathBuf>("ram-image") {
+            Some(p) => Some(loadram::prepare(&loadram::read_input(p)?, loadram::elf2image_local)?),
+            None => None,
+        },
+    };
+    if slot_image && (inp.image.is_none() || inp.slot.is_none()) {
+        return usage(format!("scenario {}: its flash or set-trial step needs --image and --slot", sc.name));
+    }
+    if ram && inp.ram.is_none() {
+        return usage(format!("scenario {}: its load-ram step needs --ram-image", sc.name));
+    }
+    if sc.steps.iter().any(|s| s.kind == crate::scenario::Kind::SetTrial) {
+        // before the lock, as set-trial itself: a hashless image never reaches the flash step
+        crate::scenario_run::trial_sha8(inp.image.as_deref().unwrap_or_default())?;
+    }
+    let log_path =
+        m.get_one::<PathBuf>("log").cloned().unwrap_or_else(|| PathBuf::from(format!("scenario-{}.log", sc.name)));
+    let mut b = badge(m, env)?;
+    let port = b.port.clone();
+    let decode = &mut |p: &Path| {
+        let _ = crate::cli::run_tool("decode_crash.py", &[p.to_string_lossy().into_owned()]);
+    };
+    scenario_job(&mut b.ssh, &port, &sc, &inp, &log_path, decode, &mut |line| println!("{line}"))
+}
+
+/// The scenario as one logged job, then its log, decode-crash and JSON line (`emit`). A job that never ran (the flash
+/// host is busy, the port is refused) is no verdict on the firmware: an error and no JSON line. A bench error that
+/// ended the scenario early still gets its line, then the error is the exit.
+pub fn scenario_job(
+    t: &mut dyn Transport,
+    port: &str,
+    sc: &crate::scenario::Scenario,
+    inp: &crate::scenario_run::Inputs,
+    log_path: &Path,
+    decode: &mut dyn FnMut(&Path),
+    emit: &mut dyn FnMut(&str),
+) -> Result<i32> {
+    let start = std::time::Instant::now();
+    let mut outcome = None;
+    let r = logged(t, Via::Port, "scenario", &format!("{} profile={}", sc.name, sc.profile), |t| {
+        let o = crate::scenario_run::run(t, port, sc, inp);
+        let verdict =
+            format!("{} {}", if o.pass() { "PASS" } else { "FAIL" }, o.failures.first().map_or("", |f| f.as_str()));
+        let (err, fail) = (o.error.clone(), !o.pass());
+        outcome = Some(o);
+        err.map_or(Ok((i32::from(fail), verdict)), Err)
+    });
+    let Some(o) = outcome else { return r };
+    let (line, code) = finish_scenario(&o, &sc.name, start.elapsed().as_secs(), log_path, decode)?;
+    emit(&line);
+    r.map(|_| code)
+}
+
+/// Keep the log, decode a crash through `decode` (the saved log's path), and build the JSON line and the exit code.
+pub fn finish_scenario(
+    o: &crate::scenario_run::Outcome,
+    name: &str,
+    secs: u64,
+    log_path: &Path,
+    decode: &mut dyn FnMut(&Path),
+) -> Result<(String, i32)> {
+    write_file(log_path, o.log.as_bytes())?;
+    if o.crash {
+        decode(log_path);
+    }
+    let line = o.json_line(name, secs, &log_path.display().to_string());
+    Ok((line, i32::from(!o.pass())))
 }
 
 /// `diag <port> <command>`: one read-only diag console command (#660) through the running serial logger, its

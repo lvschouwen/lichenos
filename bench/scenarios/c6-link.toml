@@ -1,0 +1,24 @@
+# The #794 acceptance row: the P4 <-> C6 link over SDIO on the c6-link-bench dev image (never on air).
+# Run: scenario c6-link PORT --image kernel-c6-link-bench.slot.bin --slot kernel_b
+name = "c6-link"
+about = "c6link start, status, burst 10, the diag kinds, bl set/get, reset; the link comes up and no c6link err"
+profile = "esp32p4 c6-link-bench"
+
+[step.01]
+kind = "flash"
+
+[step.02]
+kind = "reset"
+secs = 90
+boot-secs = 20
+reply-secs = 10
+linger = 15
+ordered = true
+send = "c6link start;c6link status;c6link burst 10;c6link diag 2 12345;c6link diag 200;c6link bl set 50 0;c6link bl get;c6link reset"
+expect.01 = "c6link start ok"
+expect.02 = "c6link ev=up peer_build=0x[0-9a-f]+"
+expect.03 = "c6link burst n=10 ok"
+expect.04 = "c6link ev=bl .*display=50 keyboard=0"
+expect.05 = "c6link reset ok"
+absent.01 = "c6link err"
+absent.02 = "c6link start err="

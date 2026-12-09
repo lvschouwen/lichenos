@@ -8,7 +8,7 @@
 #   agent-bench.sh release <issue>             give it back
 #   agent-bench.sh <issue> <verb> [args...]    run one lichen-bench badge verb under your claim
 #
-# Verbs: write-region read-region run load-ram deploy recover loop diag set-trial (`recover --image` only). The literal argument
+# Verbs: write-region read-region run load-ram deploy recover loop diag set-trial scenario (`recover --image` only). The literal argument
 # PORT stands for the badge's port (first line of ~/.config/why2025-badge/port). Host-only lichen-bench verbs
 # (report, perf, check-image, c6img) need no badge: run them from your own build.
 #
@@ -37,7 +37,7 @@ port_file=${XDG_CONFIG_HOME:-$HOME/.config}/why2025-badge/port
 here=$(cd "$(dirname "$0")" && pwd)
 common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
 case $common in /*/.git) main_root=${common%/.git} ;; *) main_root=$(cd "$here/.." && pwd) ;; esac
-verbs=' write-region read-region run load-ram deploy recover loop diag set-trial '
+verbs=' write-region read-region run load-ram deploy recover loop diag set-trial scenario '
 # flags whose value is a CHECK row id (lichen-bench cli.rs: only --require), not a path (#747)
 rowflags=' --require '
 rowid_re='^[a-z0-9_]+(\.[a-z0-9_-]+)+$'
@@ -211,6 +211,28 @@ run_verb() {
                 { why=$(head -c 400 "$run/check.out"); rm -rf -- "$run"; refuse "load-ram: $why"; }
         done
         [ "$nimg" -ge 1 ] || { rm -rf -- "$run"; refuse "load-ram: no image file among the arguments"; }
+    fi
+    # #809: a scenario's load-ram steps take their RAM image as --ram-image: the same #800 check, on that file only
+    # (its --image is a slot image, which load-ram's window check does not fit)
+    if [ "$verb" = scenario ]; then
+        local pa='' f n=${#args[@]} i=0 want_val=''
+        for a in "${args[@]}"; do
+            i=$((i + 1)) f='' want_val=''
+            if [ "$pa" = --ram-image ]; then f=$a want_val=1
+            elif [[ $a == --ram-image=* ]]; then f=${a#--ram-image=} want_val=1
+            elif [ "$a" = --ram-image ] && [ "$i" -eq "$n" ]; then refuse "scenario: --ram-image needs a file"
+            fi
+            pa=$a
+            [ -n "$want_val" ] || continue
+            # fail closed: a value that is empty, no regular file or unchecked never reaches the binary
+            [ -f "$here/v3_load_ram_check.py" ] || refuse "scenario: tools/v3_load_ram_check.py is missing"
+            # the binary runs in $run: only the absolute path the loop above resolved is the same file for both (a bare
+            # name without a dot or slash was left as given: refused)
+            [[ $f == /* ]] && [ -f "$f" ] ||
+                { rm -rf -- "$run"; refuse "scenario: --ram-image needs an existing image file (a resolved absolute path)"; }
+            python3 -I "$here/v3_load_ram_check.py" "$f" >"$run/check.out" 2>&1 ||
+                { why=$(head -c 400 "$run/check.out"); rm -rf -- "$run"; refuse "scenario: $why"; }
+        done
     fi
     cd "$run" || refuse "no temp dir"
     rc=0

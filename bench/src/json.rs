@@ -27,6 +27,10 @@ impl Json {
         s.push('\n');
         s
     }
+    /// One line, no indentation, no final newline (a record a wrapper reads as the last line of stdout).
+    pub fn render_line(&self) -> String {
+        self.render().lines().map(str::trim_start).collect::<Vec<_>>().join(" ")
+    }
     fn write(&self, s: &mut String, depth: usize) {
         let pad = |s: &mut String, d: usize| s.extend(std::iter::repeat_n("  ", d));
         match self {

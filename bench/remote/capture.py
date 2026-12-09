@@ -105,7 +105,13 @@ SCHEMA = {
 KV = re.compile(r"(\w+)=(\S*)")
 # commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
 # dev commands (#732) are never written twice either
-NO_RETRY = {"run", "kill", "c6"}
+NO_RETRY = {"run", "kill", "c6", "c6link", "svckill"}
+
+# The dev images' own words (#794 c6-link-bench, #797 svc-kill; #809): no ok/err grammar, one reply line each. A
+# `c6link <sub> ...` word is answered by the line `c6link <sub> ...` (or `c6link err ...`), a `svckill <n>` by the
+# line `svckill service=...`; `c6link ev=...` events and every other line are not a reply. An `err` token ends it as err.
+LINE_REPLY = {"c6link", "svckill"}
+LINE_ERR = re.compile(r" err[ =]")
 
 # The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.
 C6_END = {"c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio"}
@@ -171,11 +177,20 @@ class Reply:
         self.head = next(iter(self.schema), None)
         self.c6 = is_c6(word)
         self.lines = []
+        parts = word.split(" ")
+        self.line_prefixes = (
+            ("svckill service=",) if parts[0] == "svckill" else (f"c6link {parts[1] if len(parts) > 1 else ''} ", "c6link err ")
+        ) if parts[0] in LINE_REPLY else ()
 
     def feed(self, line):
         """The terminator status ('ok' or 'err') when `line` ends the reply, else None."""
         if self.c6:
             return self.feed_c6(line)
+        if self.line_prefixes:
+            if line.startswith(self.line_prefixes):
+                self.lines.append(line)
+                return "err" if LINE_ERR.search(line) else "ok"
+            return None
         if is_record(line, self.schema):
             is_head = line.split(" ", 1)[0] == self.head
             if is_head != bool(self.lines):  # the head first, and only once
@@ -508,7 +523,9 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
                 return 0
         if sender is not None:
             sender.step(chunk)
-            if sender.done:
+            # a settle (ready_secs, #809 scenarios) keeps the capture running after the last reply, for the events the
+            # words cause; without one the run ends there (load-ram --send)
+            if sender.done and not ready_secs:
                 return 0
         if b"lichen-v3 " not in buf and time.monotonic() - start > boot_secs and not writing():
             say(f"\ncapture: no 'lichen-v3 ' banner within {boot_secs} s")

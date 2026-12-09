@@ -1,0 +1,351 @@
+//! `scenario <name>` (#809): a hardware test procedure as a small TOML file under `bench/scenarios/`, so a new row
+//! needs no Rust. This module is the pure part: the file's model, its parser and the send-word allowlist; the runner
+//! that drives the badge is [`crate::scenario_run`].
+//!
+//! ```toml
+//! name = "first-interactive-boot"
+//! about = "what the row proves"
+//! profile = "esp32p4 sys-bench"        # the image profile the --image comes from (documentation, shown in the log)
+//!
+//! [step.01]                            # steps run in key order
+//! kind = "reset"                       # flash | reset | load-ram | set-trial
+//! secs = 40                            # capture length; an expect that has not matched by then is a timeout
+//! send = "c6link start;c6link status"  # console words, `;` separated, each on the allowlist below; they are written
+//!                                      # once `kernel ready` is seen (or after a grace), one after the other reply
+//! linger = 20                          # keep capturing until `kernel ready` + this many s (0: a send step ends at its
+//!                                      # last reply), so the events the words cause are in the log
+//! ordered = true                       # the expects must match in this order
+//! allow-crash = true                   # a crash line is expected here (a rollback row), not a failure
+//! expect.01 = "svc: Home up"           # regex (crate::minire) that must match a line
+//! absent.01 = "failed for good"        # regex that must match no line
+//! perf.01 = "boot ready_ms <= 4000"    # PERF <metric> <key> <op> <number>
+//! ```
+use crate::minire::Regex;
+use crate::minitoml::{self, Table, Value};
+
+/// What a step does to the badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Write `--image` into `--slot` (no reset); at most once per scenario ("flash once per session").
+    Flash,
+    /// Hard-reset (EN) into what the badge holds and capture.
+    Reset,
+    /// Load `--ram-image` into RAM and capture.
+    LoadRam,
+    /// Make `--slot` TRIAL for `--image`'s sha (the set-trial verb) and reset.
+    SetTrial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Ge,
+    Le,
+    Eq,
+}
+
+#[derive(Debug, Clone)]
+pub enum Check {
+    Expect(Regex, String),
+    Absent(Regex, String),
+    Perf { metric: String, key: String, op: Op, value: f64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub id: String,
+    pub kind: Kind,
+    pub secs: u32,
+    pub boot_secs: u32,
+    pub send: Vec<String>,
+    pub reply_secs: u32,
+    pub linger: u32,
+    pub ordered: bool,
+    pub allow_crash: bool,
+    pub checks: Vec<Check>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scenario {
+    pub name: String,
+    pub about: String,
+    pub profile: String,
+    pub steps: Vec<Step>,
+}
+
+/// The scenarios built into the binary (so an agent's installed bench carries only what main reviewed and installed).
+pub const BUILTIN: &[(&str, &str)] = &[
+    ("c6-link", include_str!("../scenarios/c6-link.toml")),
+    ("first-interactive-boot", include_str!("../scenarios/first-interactive-boot.toml")),
+    ("boot-rollback", include_str!("../scenarios/boot-rollback.toml")),
+    ("compositor-recovery", include_str!("../scenarios/compositor-recovery.toml")),
+];
+
+pub fn builtin(name: &str) -> Result<Scenario, String> {
+    match BUILTIN.iter().find(|(n, _)| *n == name) {
+        Some((_, text)) => parse(text),
+        None => {
+            let known: Vec<&str> = BUILTIN.iter().map(|(n, _)| *n).collect();
+            Err(format!("no built-in scenario '{name}' (known: {}; or --file <scenario.toml>)", known.join(", ")))
+        }
+    }
+}
+
+/// Digits only, 1..=`max_len` of them (the guard's `[0-9]{1,n}`).
+fn num(t: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn nums(t: &[&str], min: usize, max: usize, max_len: usize) -> bool {
+    (min..=max).contains(&t.len()) && t.iter().all(|x| num(x, max_len))
+}
+
+/// The words a scenario may send: the same exact allowlist the agents' guard applies to quoted `--send` values
+/// (`c6link <verb> <numbers>`, `svckill <n>`, `c6 status|info`, `c6 log <1..120>`), plus the read-only console words.
+/// A scenario file is therefore never a way past the guard: `c6 write c6img`, `c6 sdio`, `run` and `kill` stay out.
+pub fn send_allowed(w: &str) -> bool {
+    let t: Vec<&str> = w.split(' ').collect();
+    match t.as_slice() {
+        ["ver" | "boot" | "up" | "clk" | "mem" | "ps" | "ipc" | "faults" | "wdt"] => true,
+        ["c6", "status" | "info"] => true,
+        ["c6", "log", n] => num(n, 3) && n.parse::<u32>().is_ok_and(|v| (1..=120).contains(&v)) && !n.starts_with('0'),
+        ["svckill", n] => num(n, 5),
+        ["c6link", "start" | "reset" | "status"] | ["c6link", "bl", "get"] => true,
+        ["c6link", "burst", n] => num(n, 5),
+        ["c6link", "echo", rest @ ..] => nums(rest, 1, 4, 5),
+        ["c6link", "diag", rest @ ..] => rest.first().is_some_and(|k| num(k, 3)) && nums(&rest[1..], 0, 4, 5),
+        ["c6link", "bl", "set", a, b] => num(a, 3) && num(b, 3),
+        _ => false,
+    }
+}
+
+fn str_of<'a>(t: &'a Table, k: &str) -> Result<Option<&'a str>, String> {
+    match t.get(k) {
+        None => Ok(None),
+        Some(Value::Str(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("{k} must be a string")),
+    }
+}
+
+fn int_of(t: &Table, k: &str, default: u32, lo: u32, hi: u32) -> Result<u32, String> {
+    match t.get(k) {
+        None => Ok(default),
+        Some(Value::Num(n)) if n.fract() == 0.0 && (f64::from(lo)..=f64::from(hi)).contains(n) => Ok(*n as u32),
+        Some(_) => Err(format!("{k} must be a whole number {lo}..{hi}")),
+    }
+}
+
+fn flag_of(t: &Table, k: &str) -> Result<bool, String> {
+    match t.get(k) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{k} must be true or false")),
+    }
+}
+
+fn perf_check(s: &str) -> Result<Check, String> {
+    let w: Vec<&str> = s.split_whitespace().collect();
+    let [metric, key, op, v] = w.as_slice() else {
+        return Err(format!("perf '{s}': want '<metric> <key> <op> <number>'"));
+    };
+    let op = match *op {
+        ">=" => Op::Ge,
+        "<=" => Op::Le,
+        "==" => Op::Eq,
+        o => return Err(format!("perf '{s}': operator {o} is not >=, <= or ==")),
+    };
+    let value = v.parse::<f64>().map_err(|_| format!("perf '{s}': {v} is not a number"))?;
+    Ok(Check::Perf { metric: (*metric).into(), key: (*key).into(), op, value })
+}
+
+fn checks_of(t: &Table) -> Result<Vec<Check>, String> {
+    let mut out = Vec::new();
+    for (group, mk) in [("expect", 0), ("absent", 1), ("perf", 2)] {
+        let Some(v) = t.get(group) else { continue };
+        let Value::Table(items) = v else { return Err(format!("{group} needs numbered keys ({group}.01 = ...)")) };
+        for (n, v) in items {
+            let src = v.as_str().ok_or_else(|| format!("{group}.{n} must be a string"))?;
+            out.push(match mk {
+                2 => perf_check(src)?,
+                _ => {
+                    let re = Regex::new(src).map_err(|e| format!("{group}.{n}: {e}"))?;
+                    if mk == 0 {
+                        Check::Expect(re, src.into())
+                    } else {
+                        Check::Absent(re, src.into())
+                    }
+                }
+            });
+        }
+    }
+    Ok(out)
+}
+
+const STEP_KEYS: &[&str] = &[
+    "kind",
+    "secs",
+    "boot-secs",
+    "send",
+    "reply-secs",
+    "linger",
+    "ordered",
+    "allow-crash",
+    "expect",
+    "absent",
+    "perf",
+];
+
+fn step_of(id: &str, t: &Table) -> Result<Step, String> {
+    if let Some(k) = t.keys().find(|k| !STEP_KEYS.contains(&k.as_str())) {
+        return Err(format!("unknown key '{k}' (known: {})", STEP_KEYS.join(", ")));
+    }
+    let kind = match str_of(t, "kind")? {
+        Some("flash") => Kind::Flash,
+        Some("reset") => Kind::Reset,
+        Some("load-ram") => Kind::LoadRam,
+        Some("set-trial") => Kind::SetTrial,
+        other => return Err(format!("kind {other:?}: flash, reset, load-ram or set-trial")),
+    };
+    let send: Vec<String> =
+        str_of(t, "send")?.map(|s| s.split(';').map(|w| w.trim().to_string()).collect()).unwrap_or_default();
+    if send.len() > crate::remote::SEND_MAX {
+        return Err(format!("at most {} send words", crate::remote::SEND_MAX));
+    }
+    if let Some(w) = send.iter().find(|w| !send_allowed(w)) {
+        return Err(format!("send word '{w}' is not on the scenario allowlist (see scenario.rs send_allowed)"));
+    }
+    let secs = int_of(t, "secs", 30, 1, 3600)?;
+    let step = Step {
+        id: id.into(),
+        kind,
+        secs,
+        boot_secs: int_of(t, "boot-secs", secs.min(15), 1, 3600)?.min(secs),
+        send,
+        reply_secs: int_of(t, "reply-secs", 5, 1, 60)?,
+        linger: int_of(t, "linger", 0, 0, 600)?,
+        ordered: flag_of(t, "ordered")?,
+        allow_crash: flag_of(t, "allow-crash")?,
+        checks: checks_of(t)?,
+    };
+    let captures = matches!(kind, Kind::Reset | Kind::LoadRam);
+    if !captures && (!step.send.is_empty() || !step.checks.is_empty()) {
+        return Err(format!("a {kind:?} step captures nothing: send and checks belong to a reset or load-ram step"));
+    }
+    Ok(step)
+}
+
+pub fn parse(text: &str) -> Result<Scenario, String> {
+    let root = minitoml::parse(text)?;
+    let name = str_of(&root, "name")?.ok_or("name is missing")?.to_string();
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err(format!("name '{name}': lowercase letters, digits and - only"));
+    }
+    let about = str_of(&root, "about")?.unwrap_or("").to_string();
+    let profile = str_of(&root, "profile")?.ok_or("profile is missing (the image profile the row needs)")?.to_string();
+    let Some(Value::Table(steps)) = root.get("step") else { return Err("no [step.NN] tables".into()) };
+    let steps = steps
+        .iter()
+        .map(|(id, v)| match v {
+            Value::Table(t) => step_of(id, t).map_err(|e| format!("step {id}: {e}")),
+            _ => Err(format!("step {id} must be a [step.{id}] table")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if steps.iter().filter(|s| s.kind == Kind::Flash).count() > 1 {
+        return Err("at most one flash step: a scenario flashes once per session".into());
+    }
+    if let Some(k) = root.keys().find(|k| !["name", "about", "profile", "step"].contains(&k.as_str())) {
+        return Err(format!("unknown key '{k}'"));
+    }
+    Ok(Scenario { name, about, profile, steps })
+}
+
+/// What the command line must give for this scenario, checked before the lock and the badge: (`--image` with
+/// `--slot`, `--ram-image`).
+pub fn needs(sc: &Scenario) -> (bool, bool) {
+    let has = |f: fn(Kind) -> bool| sc.steps.iter().any(|s| f(s.kind));
+    (has(|k| matches!(k, Kind::Flash | Kind::SetTrial)), has(|k| k == Kind::LoadRam))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_parses_and_every_file_is_listed() {
+        for (n, text) in BUILTIN {
+            let sc = parse(text).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(&sc.name, n);
+            assert!(!sc.steps.is_empty());
+        }
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/scenarios");
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap().file_name().into_string().unwrap();
+            let stem = f.strip_suffix(".toml").unwrap_or_else(|| panic!("{f}: not a .toml"));
+            assert!(BUILTIN.iter().any(|(n, _)| *n == stem), "scenarios/{f} is not in scenario::BUILTIN");
+        }
+    }
+
+    #[test]
+    fn the_send_allowlist_mirrors_the_guard() {
+        for ok in [
+            "c6link start",
+            "c6link status",
+            "c6link reset",
+            "c6link burst 10",
+            "c6link echo 7 8",
+            "c6link diag 2 12345",
+            "c6link diag 200",
+            "c6link bl get",
+            "c6link bl set 50 0",
+            "svckill 3",
+            "c6 status",
+            "c6 log 120",
+            "mem",
+            "boot",
+        ] {
+            assert!(send_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "c6link flash",
+            "c6link",
+            "c6link echo hello",
+            "c6link diag 2 abc",
+            "c6link burst -1",
+            "c6link burst 123456",
+            "c6link bl set 50",
+            "c6 write c6img",
+            "c6 sdio",
+            "c6 log 0",
+            "c6 log 121",
+            "run home",
+            "kill 1",
+            "svckill x",
+            "",
+            "c6link  start",
+        ] {
+            assert!(!send_allowed(bad), "{bad:?}");
+        }
+    }
+
+    const MINI: &str =
+        "name = \"t\"\nprofile = \"qemu-virt\"\n[step.01]\nkind = \"reset\"\nsecs = 20\nexpect.01 = \"up\"\n";
+
+    #[test]
+    fn a_scenario_file_is_validated_whole() {
+        let sc = parse(MINI).unwrap();
+        assert_eq!((sc.steps.len(), sc.steps[0].secs, sc.steps[0].checks.len()), (1, 20, 1));
+        for (bad, why) in [
+            (MINI.replace("kind = \"reset\"", "kind = \"flash\""), "captures nothing"),
+            (MINI.replace("secs = 20", "secs = 0"), "secs"),
+            (MINI.replace("secs = 20", "speed = 20"), "unknown key"),
+            (MINI.replace("\"up\"", "\"(up)\""), "expect.01"),
+            (MINI.replace("secs = 20", "send = \"c6 write c6img\""), "allowlist"),
+            (MINI.replace("expect.01 = \"up\"", "perf.01 = \"a b ~ 3\""), "operator"),
+            (MINI.replace("name = \"t\"", "name = \"T!\""), "name"),
+            (MINI.replace("profile = \"qemu-virt\"\n", ""), "profile"),
+            (format!("{MINI}[step.02]\nkind = \"flash\"\n[step.03]\nkind = \"flash\"\n"), "one flash"),
+        ] {
+            let e = parse(&bad).unwrap_err();
+            assert!(e.contains(why), "{e} should mention {why}");
+        }
+    }
+}

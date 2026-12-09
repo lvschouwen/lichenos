@@ -409,6 +409,8 @@ pub mod fake {
         pub corrupt_upload: bool,
         /// What the capture helper prints, and its exit code.
         pub capture_output: Vec<u8>,
+        /// Outputs for the next captures, one each, before `capture_output` takes over (a scenario's steps).
+        pub capture_queue: Vec<Vec<u8>>,
         pub capture_code: i32,
         /// Number of hard resets the badge saw.
         pub resets: u32,
@@ -448,6 +450,7 @@ pub mod fake {
                 corrupt_write: false,
                 corrupt_upload: false,
                 capture_output: Vec::new(),
+                capture_queue: Vec::new(),
                 capture_code: 0,
                 resets: 0,
                 chip_after_writes: None,
@@ -574,7 +577,12 @@ pub mod fake {
                     if c.mode == CaptureMode::Reset || c.mode == CaptureMode::LoadRam {
                         self.resets += 1;
                     }
-                    Output { code: self.capture_code, stdout: self.capture_output.clone() }
+                    let stdout = if self.capture_queue.is_empty() {
+                        self.capture_output.clone()
+                    } else {
+                        self.capture_queue.remove(0)
+                    };
+                    Output { code: self.capture_code, stdout }
                 }
             })
         }

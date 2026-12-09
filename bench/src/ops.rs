@@ -252,6 +252,25 @@ pub fn capture_times(log: &str) -> (Option<u32>, Option<u32>) {
     (get("banner_ms="), get("ready_ms="))
 }
 
+/// Write a kernel image into the named app slot (no reset): the chip, the table and the slot checked first, the image
+/// bounds-checked against the slot, and a kernel-only image erases an older bundle's header (#782).
+pub fn write_slot(t: &mut dyn Transport, port: &str, data: &[u8], slot: &str) -> Result<Written> {
+    require_p4(t, port)?;
+    let table = match read_table(t, port)? {
+        Ok(tb) => tb,
+        Err(why) => return refused(format!("no usable partition table to find slot '{slot}': {why}")),
+    };
+    let Some(e) = region::find_by_name(&table, slot) else {
+        return refused(format!("the badge has no partition '{slot}'"));
+    };
+    if e.ptype != boot_core::partition::TYPE_APP {
+        return refused(format!("partition '{slot}' is not an app slot"));
+    }
+    let offset = e.offset;
+    let data = crate::bundle::prepare(data, e.size)?;
+    write_region_inner(t, port, offset, &data, Allow::NONE, After::NoReset)
+}
+
 /// Write the image into its slot (unless reset-only), hard-reset into it and judge its boot log. Which slot the stage
 /// then boots is the stage's choice (otadata): the verdict is about whatever booted.
 pub fn run(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> {
@@ -261,23 +280,7 @@ pub fn run(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> 
 
 fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> {
     let written = match &o.image {
-        Some((data, slot)) => {
-            require_p4(t, port)?;
-            let table = match read_table(t, port)? {
-                Ok(tb) => tb,
-                Err(why) => return refused(format!("no usable partition table to find slot '{slot}': {why}")),
-            };
-            let Some(e) = region::find_by_name(&table, slot) else {
-                return refused(format!("the badge has no partition '{slot}'"));
-            };
-            if e.ptype != boot_core::partition::TYPE_APP {
-                return refused(format!("partition '{slot}' is not an app slot"));
-            }
-            let offset = e.offset;
-            // bounds-checked against the slot, and a kernel-only image erases an older bundle's header (#782)
-            let data = crate::bundle::prepare(data, e.size)?;
-            Some(write_region_inner(t, port, offset, &data, Allow::NONE, After::NoReset)?)
-        }
+        Some((data, slot)) => Some(write_slot(t, port, data, slot)?),
         None => None,
     };
     t.put_helper(CAPTURE_PY.as_bytes())?;

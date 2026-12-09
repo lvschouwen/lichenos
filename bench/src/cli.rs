@@ -83,6 +83,7 @@ pub fn command() -> Command {
         def_decode_crash(),
         def_diag(),
         def_set_trial(),
+        def_scenario(),
         def_c6img(),
     ])
 }
@@ -239,6 +240,19 @@ fn def_set_trial() -> Command {
         .arg(hold_arg())
 }
 
+fn def_scenario() -> Command {
+    Command::new("scenario")
+        .about("(#809) run a hardware test procedure from bench/scenarios/<name>.toml as ONE job: steps (flash, reset, load-ram, set-trial), log regex waits with timeouts, assertions; prints one JSON line {scenario, build, pass, failures, secs, log}, keeps the full log, exit 1 on a failed assertion; a crash line is decoded with decode-crash. Built in: c6-link, first-interactive-boot, boot-rollback, compositor-recovery")
+        .arg(Arg::new("name").required(true).help("a built-in scenario name (or the name inside --file)"))
+        .arg(port_arg())
+        .arg(Arg::new("file").long("file").value_parser(value_parser!(PathBuf)).help("a scenario file instead of the built-in one (its send words are checked against the same allowlist)"))
+        .arg(Arg::new("image").long("image").value_parser(value_parser!(PathBuf)).help("the slot image (an esptool app image) for flash and set-trial steps"))
+        .arg(Arg::new("slot").long("slot").help("the app slot for flash and set-trial steps (kernel_a or kernel_b)"))
+        .arg(Arg::new("ram-image").long("ram-image").value_parser(value_parser!(PathBuf)).help("the RAM image (ELF or bin) for load-ram steps"))
+        .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("keep the full log here (default scenario-<name>.log in the working directory)"))
+        .arg(hold_arg())
+}
+
 fn def_check_image() -> Command {
     Command::new("check-image")
         .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>, or --slot <slot image> (what run, recover and deploy accept: the ESP image, its bundle header and bounds against a 2 MB slot)")
@@ -358,7 +372,7 @@ fn cmd_report(m: &ArgMatches) -> Result<i32> {
 }
 
 /// The host tools of tools/ that these verbs front (#808): one place, so the memory-map constants stay in check_image.py.
-fn run_tool(script: &str, args: &[String]) -> Result<i32> {
+pub(crate) fn run_tool(script: &str, args: &[String]) -> Result<i32> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/");
     let st = std::process::Command::new("python3")
         .arg("-I")
@@ -518,6 +532,7 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("loop", s)) => badgecmd::cmd_loop(s, env),
         Some(("diag", s)) => badgecmd::cmd_diag(s, env),
         Some(("set-trial", s)) => badgecmd::cmd_set_trial(s, env),
+        Some(("scenario", s)) => badgecmd::cmd_scenario(s, env),
         Some(("c6img", s)) => cmd_c6img(s),
         _ => usage("unknown command"),
     }
@@ -533,6 +548,18 @@ mod tests {
         assert_eq!(parse_u32("4096"), Ok(4096));
         assert!(parse_u32("0x1_0000_0000").is_err());
         assert!(parse_u32("-1").is_err());
+    }
+
+    #[test]
+    fn scenario_takes_a_name_a_port_and_its_inputs() {
+        let p = "/dev/serial/by-id/x";
+        let get = |a: &[&str]| command().try_get_matches_from(std::iter::once("lichen-bench").chain(a.iter().copied()));
+        let m =
+            get(&["scenario", "c6-link", p, "--image", "k.bin", "--slot", "kernel_b", "--ram-image", "r.elf"]).unwrap();
+        let s = m.subcommand_matches("scenario").unwrap();
+        assert_eq!(s.get_one::<String>("name").map(String::as_str), Some("c6-link"));
+        assert!(get(&["scenario", p]).is_err(), "a name and a port are required");
+        assert_eq!(s.get_one::<String>("port").map(String::as_str), Some(p));
     }
 
     #[test]

@@ -131,7 +131,13 @@ pub struct SendReply {
 /// Whether a silent word may be written once more (review-674 L4): never `run` or `kill`, which change state and
 /// may have run although no reply came. The helper's `retry_ok` is the same rule; a resend of one fails the run.
 pub fn retry_ok(word: &str) -> bool {
-    !matches!(word.split(' ').next(), Some("run" | "kill" | "c6"))
+    !matches!(word.split(' ').next(), Some("run" | "kill" | "c6" | "c6link" | "svckill"))
+}
+
+/// The dev images' words (#794 `c6link`, #797 `svckill`, #809): answered by one line of their own, not the ok/err grammar.
+/// The helper frames that line as the reply (`LINE_REPLY` in capture.py).
+pub fn is_line_reply(word: &str) -> bool {
+    matches!(word.split(' ').next(), Some("c6link" | "svckill"))
 }
 
 /// A #720 C6 dev command (#732: `c6 status`, `c6 info`, `c6 write c6img`, `c6 sdio`): written once, waited for by its
@@ -223,6 +229,12 @@ fn record_of(line: &str, schema: &'static [(&'static str, &'static [&'static str
 pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
     if is_c6(word) {
         return pick_c6_reply(lines);
+    }
+    if is_line_reply(word) {
+        // the helper framed exactly the reply line; an `err` token in it ends it as an err
+        let l = lines.first()?;
+        let err = [" err ", " err="].iter().any(|t| l.contains(t)).then(|| (*l).to_string());
+        return Some(Reply { records: Vec::new(), err });
     }
     let schema = reply_schema(word);
     let head = schema.first().map(|(t, _)| *t)?;
@@ -363,6 +375,16 @@ mod tests {
 ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build=abc\n\n--- got ok\n\n--- reply ver ok\n\
 \n--- send boot\nboot slot=1 reset=poweron count=3\nok\n\n--- got boot slot=1 reset=poweron count=3\n\n--- got ok\n\
 \n--- reply boot ok\n";
+
+    #[test]
+    fn dev_words_take_their_one_line_as_the_reply_and_are_never_resent() {
+        let r = pick_reply("c6link burst 10", &["c6link burst n=10 ok"]).unwrap();
+        assert_eq!((r.err, r.records.len()), (None, 0));
+        let r = pick_reply("svckill 3", &["svckill service=3 err=busy"]).unwrap();
+        assert_eq!(r.err.as_deref(), Some("svckill service=3 err=busy"));
+        assert!(pick_reply("c6link status", &[]).is_none());
+        assert!(!retry_ok("c6link start") && !retry_ok("svckill 3"));
+    }
 
     #[test]
     fn sends_are_passed_on_and_their_replies_judged() {

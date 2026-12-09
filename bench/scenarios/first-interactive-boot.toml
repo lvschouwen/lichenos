@@ -1,0 +1,20 @@
+# The #787/#805 first-interactive-boot row: Home runs as the core app on place 0 and gfx-svc serves the display.
+# Run: scenario first-interactive-boot PORT --image kernel-sys-bench.slot.bin --slot kernel_b
+name = "first-interactive-boot"
+about = "sys-bench at place 0: Home and gfx-svc come up, no service fails"
+profile = "esp32p4 sys-bench"
+
+[step.01]
+kind = "flash"
+
+[step.02]
+kind = "reset"
+secs = 45
+boot-secs = 20
+expect.01 = "kernel ready"
+expect.02 = "svc: Home up \\(core app, process 0\\)"
+expect.03 = "svc: gfx-svc up"
+absent.01 = "failed for good"
+absent.02 = "refused by the start path"
+absent.03 = "svc: none"
+absent.04 = "start put off too often"

@@ -1,0 +1,35 @@
+# The #791/#797 boot-rollback row: a TRIAL image that never confirms is abandoned after its attempts and the stage
+# boots the other (GOOD) slot. Needs a slot image that fails to come up (a crashing or never-ready dev image), flashed
+# to kernel_b while kernel_a holds the known-good kernel. The attempt count follows the stage's MAX_ATTEMPTS (3, one of
+# them the set-trial reset); tune the number of attempt steps on the bench.
+# Run: scenario boot-rollback PORT --image bad.slot.bin --slot kernel_b
+name = "boot-rollback"
+about = "set-trial for a bad image in kernel_b; after its attempts the badge boots kernel_a (boot slot=0)"
+profile = "esp32p4 prod (kernel_a known good) plus a failing slot image (build.sh sys-bench, or any image that never reaches kernel ready)"
+
+[step.01]
+kind = "flash"
+
+[step.02]
+kind = "set-trial"
+
+[step.03]
+kind = "reset"
+secs = 30
+boot-secs = 15
+allow-crash = true
+
+[step.04]
+kind = "reset"
+secs = 30
+boot-secs = 15
+allow-crash = true
+
+[step.05]
+kind = "reset"
+secs = 45
+boot-secs = 20
+send = "boot"
+expect.01 = "kernel ready"
+expect.02 = "boot slot=0 "
+absent.01 = "KERNEL PANIC"

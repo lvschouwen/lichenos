@@ -92,6 +92,35 @@ class ReadTests(unittest.TestCase):
         rc, _ = self.run_read([b"lichen-v3 x platform p\n"] + [b"tick\n"] * 100, secs=3, ready=1)
         self.assertEqual(rc, 3)
 
+    def test_sends_end_the_run_after_the_last_reply_unless_a_settle_is_set(self):
+        # #809: with ready_secs the capture runs on to ready + settle, so the events a word causes are captured
+        for ready, want_late in ((0, False), (3, True)):
+            clock = Clock()
+            orig = capture.time.monotonic
+            capture.time.monotonic = clock
+            out, old = io.BytesIO(), sys.stdout
+            sys.stdout = io.TextIOWrapper(out)
+            try:
+                port = PortRecorder({"ver": b"ver kernel=a stage=b build=c\nok\n"})
+                sender = capture.Sender(port, ["ver"], 2, lambda b: None, clock)
+                chunks = [b"lichen-v3 x platform p\n", b"kernel ready\n"] + [b""] * 5 + [b"late event\n"] + [b""] * 60
+                serial = FakeSerial(chunks, clock)
+                real = serial.read
+
+                def read(n):
+                    c = real(n)
+                    return port.pending.pop(0) + c if port.pending else c
+
+                serial.read = read
+                rc = capture.read_until(serial, 30, 5, True, ready, None, capture.Times(clock), None, sender)
+            finally:
+                sys.stdout.flush()
+                shown = out.getvalue()
+                sys.stdout = old
+                capture.time.monotonic = orig
+            self.assertEqual(rc, 0)
+            self.assertEqual(b"late event" in shown, want_late, f"ready_secs={ready}")
+
     def test_a_stamped_end_line_ends_the_run(self):
         """#779: the record prefix may open the END line; a prefix inside the line does not make one."""
         rc, _ = self.run_read([b"lichen-v3 x platform p\n", b"[     3.000001] p4.0 END ok\n"])
@@ -301,6 +330,22 @@ class SendTests(unittest.TestCase):
             self.assertEqual(port.written, word.encode() + b"\r\n", "no retry for a state-changing command")
             self.assertIn(f"--- reply {word} no_reply", out)
             self.assertNotIn("resend", out)
+
+    def test_dev_words_are_answered_by_their_own_line_and_never_written_twice(self):
+        # #809: c6link and svckill have no ok/err grammar; an event line is not a reply; a silent one is not resent
+        port, out = self.run_sends(
+            ["c6link start", "c6link burst 10", "svckill 3", "ver"],
+            {"c6link start": b"c6link ev=up peer_build=0x1\nc6link start ok\n",
+             "c6link burst 10": b"c6link burst n=10 ok\n",
+             "svckill 3": b"svckill service=3 err=busy\n",
+             "ver": b"ver kernel=a stage=b build=c\nok\n"})
+        self.assertEqual(port.written, b"c6link start\r\nc6link burst 10\r\nsvckill 3\r\nver\r\n")
+        for want in ("--- reply c6link start ok", "--- reply c6link burst 10 ok", "--- reply svckill 3 err", "--- reply ver ok"):
+            self.assertIn(want, out)
+        self.assertNotIn("--- got c6link ev=up", out)
+        port, out = self.run_sends(["c6link status", "ver"], {"c6link status": None, "ver": b"ver kernel=a stage=b build=c\nok\n"})
+        self.assertEqual(port.written, b"c6link status\r\n", "silent once: no retry, nothing after")
+        self.assertIn("--- reply c6link status no_reply", out)
 
     def test_a_late_reply_after_no_reply_is_ignored_and_nothing_more_is_sent(self):
         clock = Clock()
