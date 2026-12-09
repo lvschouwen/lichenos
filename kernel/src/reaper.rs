@@ -232,6 +232,12 @@ pub fn start_boot_service(
     loader::receive_end(k, i).ok_or(StartError::Alloc(Error::BadHandle))
 }
 
+/// Whether place `i` is free to start a process: its last life is reaped.
+#[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+pub fn place_free(i: usize) -> bool {
+    book().phase(i) == Some(Phase::Free)
+}
+
 /// On the running core 1: start service process `i` from a verified, flat image (prepared here, installed there at its
 /// next trap, OP_START). The reply carries its endpoint and pid (`Event::Service`). One attempt, never a wait
 /// (invariant 12): `LifeError::Busy` (the place is not reaped yet) and `Alloc(Dirty)` are "not yet" for the caller.

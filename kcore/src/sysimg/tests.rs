@@ -165,17 +165,19 @@ fn a_role_in_the_wrong_window_or_a_place_out_of_range_is_refused() {
 #[test]
 fn a_bundle_header_must_be_a_real_one() {
     let mut h = [0xFFu8; BUNDLE_HEADER];
-    assert_eq!(bundle_len(&h, 0x1_0000), None, "erased flash");
-    assert_eq!(bundle_len(&[0u8; 12], 0x1_0000), None, "zeros");
+    assert_eq!(bundle_len(&h, 0x1_0000, 2), None, "erased flash");
+    assert_eq!(bundle_len(&[0u8; 12], 0x1_0000, 2), None, "zeros");
     h[..12].copy_from_slice(&[b'L', b'S', b'Y', b'B', 1, 0, 2, 0, 0x00, 0x30, 0, 0]);
-    assert_eq!(bundle_len(&h, 0x1_0000), Some(0x3000));
-    assert_eq!(bundle_len(&h, 0x2FFF), None, "longer than the room");
-    assert_eq!(bundle_len(&h[..11], 0x1_0000), None, "short read");
+    assert_eq!(bundle_len(&h, 0x1_0000, 2), Some(0x3000));
+    assert_eq!(bundle_len(&h, 0x2FFF, 2), None, "longer than the room");
+    assert_eq!(bundle_len(&h[..11], 0x1_0000, 2), None, "short read");
+    assert_eq!(bundle_len(&h, 0x1_0000, 3), None, "the table names another image count");
+    assert_eq!(bundle_len(&h, 0x1_0000, 0), None);
     h[4] = 2;
-    assert_eq!(bundle_len(&h, 0x1_0000), None, "another version");
+    assert_eq!(bundle_len(&h, 0x1_0000, 2), None, "another version");
     h[4] = 1;
     h[8..12].copy_from_slice(&0x800u32.to_le_bytes());
-    assert_eq!(bundle_len(&h, 0x1_0000), None, "no room for its own header block");
+    assert_eq!(bundle_len(&h, 0x1_0000, 2), None, "no room for its own header block");
 }
 
 #[test]
