@@ -123,6 +123,8 @@ fn def_run_base() -> Command {
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).help("ignore END, run to the timeout"))
                 .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
                 .arg(Arg::new("no-default-require").long("no-default-require").action(ArgAction::SetTrue))
+                .arg(Arg::new("send").long("send").action(ArgAction::Append).help("diag console command to send once the kernel is up (#797, as load-ram's): [a-z0-9 ]{1,32}, repeatable up to 16, each after the reply to the one before; with --prod it is sent after `kernel ready`, before the --for/--settle wait"))
+                .arg(Arg::new("reply-timeout").long("reply-timeout").value_parser(value_parser!(u32).range(1..=60)).default_value("3").help("seconds each --send waits for its reply"))
                 .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the log here, host paths under /home, /Users or /root cut to the file name"))
                 .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot when the run fails"))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
@@ -209,6 +211,8 @@ fn def_loop_base() -> Command {
                 .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot after a failed cycle"))
                 .arg(Arg::new("slot").long("slot").help("app partition for --recover (required with it)"))
                 .arg(Arg::new("stop-on-fail").long("stop-on-fail").action(ArgAction::SetTrue))
+                .arg(Arg::new("send").long("send").conflicts_with("lifecycle").action(ArgAction::Append).help("diag console command to send once the kernel is up (#797, as load-ram's): [a-z0-9 ]{1,32}, repeatable up to 16, each after the reply to the one before; with --prod it is sent after `kernel ready`, before the --for/--settle wait"))
+                .arg(Arg::new("reply-timeout").long("reply-timeout").value_parser(value_parser!(u32).range(1..=60)).default_value("3").help("seconds each --send waits for its reply"))
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).hide(true))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
                 .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").conflicts_with("for").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
@@ -721,6 +725,20 @@ mod tests {
             assert!(matches!(dispatch(&args(&a), &env), Err(BenchError::Usage(_))), "{bad:?}");
         }
         assert!(!d.join("logs").exists(), "refused before the lock");
+    }
+
+    #[test]
+    fn a_bad_send_word_on_run_and_loop_is_a_usage_error_before_the_lock() {
+        let d = crate::lock::tests::tmpdir("cli-send-run");
+        let env = Env { port: Some(P.into()), host: Some("flash-host".into()), lock_dir: d.join("logs") };
+        for bad in ["ver;reboot", "VER", "x\ny"] {
+            for a in [vec!["run", P, "--reset-only", "--send", bad], vec!["loop", P, "--cycles", "1", "--send", bad]] {
+                assert!(matches!(dispatch(&args(&a), &env), Err(BenchError::Usage(_))), "{a:?}");
+            }
+        }
+        assert!(!d.join("logs").exists(), "refused before the lock");
+        let ok = ["run", P, "--reset-only", "--prod", "--for", "35", "--send", "svckill 4", "--reply-timeout", "10"];
+        assert!(command().try_get_matches_from(std::iter::once("lichen-bench").chain(ok)).is_ok());
     }
 
     #[test]

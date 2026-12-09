@@ -188,6 +188,13 @@ expect pass "$B 794 load-ram PORT $slot/k.bin --send \"c6link start\" --send \"c
 expect pass "$B 794 load-ram PORT $slot/k.bin --send \"c6link burst 10\" --send \"c6link diag 2 12345\" --send \"c6link diag 200\""
 expect pass "$B 794 load-ram PORT $slot/k.bin --send \"c6link bl set 50 0\" --send \"c6link bl get\" --send \"c6link echo 7 8\""
 expect pass "$B 797 load-ram PORT $slot/k.bin --send \"svckill 4\" --send \"c6 status\" --send ver"
+# #797: --send on the flashed-kernel verbs (run, loop) is judged by the same quoted-value rule
+expect pass "$B 797 run PORT $slot/k.bin --slot ota_0 --prod --for 35 --send \"svckill 4\" --reply-timeout 10"
+expect pass "$B 797 run PORT --reset-only --send \"svckill 4\" --send ver"
+expect pass "$B 797 loop PORT --cycles 2 --send \"svckill 4\""
+expect deny "$B 797 run PORT --reset-only --send \"svckill all\""
+expect deny "$B 797 run PORT --reset-only --send \"c6 reflash\""
+expect deny "$B 797 run PORT --reset-only --send \"svckill 4\"; ls"
 expect deny "$B 794 load-ram PORT $slot/k.bin --send \"c6link flash\""
 expect deny "$B 794 load-ram PORT $slot/k.bin --send \"c6link\""
 expect deny "$B 794 load-ram PORT $slot/k.bin --send \"c6link echo hello\""

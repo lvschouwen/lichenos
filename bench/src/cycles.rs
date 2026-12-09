@@ -164,6 +164,8 @@ mod tests {
                 follow: false,
                 required: default_required(),
                 prod_settle: None,
+                send: Vec::new(),
+                reply_secs: 3,
             },
             recover: None,
             stop_on_fail: false,

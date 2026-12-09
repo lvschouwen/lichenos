@@ -226,9 +226,11 @@ fn step_of(id: &str, t: &Table) -> Result<Step, String> {
         allow_crash: flag_of(t, "allow-crash")?,
         checks: checks_of(t)?,
     };
-    let captures = matches!(kind, Kind::Reset | Kind::LoadRam);
+    let captures = matches!(kind, Kind::Flash | Kind::Reset | Kind::LoadRam);
     if !captures && (!step.send.is_empty() || !step.checks.is_empty()) {
-        return Err(format!("a {kind:?} step captures nothing: send and checks belong to a reset or load-ram step"));
+        return Err(format!(
+            "a {kind:?} step captures nothing: send and checks belong to a flash, reset or load-ram step"
+        ));
     }
     Ok(step)
 }
@@ -334,7 +336,7 @@ mod tests {
         let sc = parse(MINI).unwrap();
         assert_eq!((sc.steps.len(), sc.steps[0].secs, sc.steps[0].checks.len()), (1, 20, 1));
         for (bad, why) in [
-            (MINI.replace("kind = \"reset\"", "kind = \"flash\""), "captures nothing"),
+            (MINI.replace("kind = \"reset\"", "kind = \"set-trial\""), "captures nothing"),
             (MINI.replace("secs = 20", "secs = 0"), "secs"),
             (MINI.replace("secs = 20", "speed = 20"), "unknown key"),
             (MINI.replace("\"up\"", "\"(up)\""), "expect.01"),

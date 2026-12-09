@@ -218,6 +218,9 @@ pub struct RunOpts {
     /// Prod profile (#659): pass on `kernel ready` and then this many seconds without a crash or reset; None = the
     /// check profile, which ends at END.
     pub prod_settle: Option<u32>,
+    /// Diag console words sent once `kernel ready` shows (#797, as load-ram's `--send`), and each one's reply timeout.
+    pub send: Vec<String>,
+    pub reply_secs: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,12 +296,17 @@ fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult
         console_baud: o.console_baud,
         follow: o.follow,
         ready_secs: o.prod_settle.unwrap_or(0),
-        send: Vec::new(),
-        reply_secs: 0,
+        send: o.send.clone(),
+        reply_secs: if o.send.is_empty() { 0 } else { o.reply_secs },
     };
     let j = Judge { required: o.required.clone(), follow: o.follow, need_banner: true, prod: o.prod_settle.is_some() };
     let had_write = written.is_some();
-    match judge(t.run(&Remote::Capture(cap))?, &j, written) {
+    let judged = judge(t.run(&Remote::Capture(cap))?, &j, written).map(|mut r| {
+        // an unanswered or refused word fails the run, as on load-ram
+        r.problems.extend(crate::loadram::send_problems(&crate::loadram::send_replies(&r.log, &o.send)));
+        r
+    });
+    match judged {
         // the slot was written: a refusal now is no longer "nothing written"
         Err(BenchError::Refused(m)) if had_write => {
             bench(format!("the slot was written, then the capture was refused: {m}"))
@@ -608,6 +616,8 @@ mod tests {
             follow: false,
             required: logparse::default_required(),
             prod_settle: None,
+            send: Vec::new(),
+            reply_secs: 3,
         }
     }
 
@@ -620,6 +630,25 @@ mod tests {
         assert_eq!(b.flash[0x42_0000], 0xE9);
         assert_eq!(b.files.get(&RemoteFile::Capture).map(|v| v.as_slice()), Some(CAPTURE_PY.as_bytes()));
         assert!(b.log.last().unwrap().contains("capture.py reset"));
+    }
+
+    #[test]
+    fn run_sends_its_words_and_a_refused_one_fails_the_run() {
+        let o = RunOpts { send: vec!["svckill 4".into()], reply_secs: 7, ..opts(None) };
+        let mut b = badge();
+        b.capture_output =
+            format!("{RUN_OK}--- send svckill 4\n--- got svckill service=4 state=requested\n--- reply svckill 4 ok\n")
+                .into_bytes();
+        let r = run(&mut b, P, &o).unwrap();
+        assert!(r.pass(), "{:?}", r.problems);
+        assert!(b.log.last().unwrap().ends_with("send 7 'svckill 4'"), "{:?}", b.log.last());
+        // an err reply and a word that never got its markers both fail the verdict
+        b.capture_output =
+            format!("{RUN_OK}--- send svckill 4\n--- got svckill err reason=busy\n--- reply svckill 4 err\n")
+                .into_bytes();
+        assert!(run(&mut b, P, &o).unwrap().problems.iter().any(|p| p.starts_with("send svckill 4")));
+        b.capture_output = RUN_OK.as_bytes().to_vec();
+        assert!(run(&mut b, P, &o).unwrap().problems.iter().any(|p| p.contains("not_sent")));
     }
 
     #[test]
