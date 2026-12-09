@@ -20,7 +20,7 @@ use lichen_abi::manifest::{Manifest, Origin};
 use lichen_kcore::elf;
 use lichen_kcore::life::LifeError;
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
-use lichen_kcore::svcsup::{index_of, Ended, Start, Supervisor};
+use lichen_kcore::svcsup::{index_of, retry_of, Ended, LoadFail, Retry, Start, Supervisor};
 use lichen_kcore::sysimg::{self, SysImage, SysTable};
 
 /// The staging block: the ELF file (`FILE_MAX`) then the flat image (one text window).
@@ -51,8 +51,8 @@ enum Fail {
     Later,
     /// This start was refused (the reason is logged); the next restart may work.
     Refused,
-    /// The image itself is refused (no bundle, hash, ELF or manifest check): the same bytes fail again, so the service
-    /// is failed for this boot.
+    /// The image itself is refused by a deterministic check (range, place, ELF, manifest; `svcsup::retry_of`): the same
+    /// bytes fail again, so the service is failed for this boot.
     Never,
 }
 
@@ -154,29 +154,31 @@ fn failed(s: &Start, name: &str, f: Fail) {
         Fail::Later => {
             kprintln!("svc: {name}: start put off too often: failed");
             v.staged = None;
-            end(v.sup.start_failed(s.service, now_ms()), name)
+            end(v.sup.start_failed(s.service, now_ms()), name, false)
         }
         Fail::Refused => {
             v.staged = None;
-            end(v.sup.start_failed(s.service, now_ms()), name)
+            end(v.sup.start_failed(s.service, now_ms()), name, false)
         }
         Fail::Never => {
             v.staged = None;
-            end(v.sup.give_up(s.service), name)
+            end(v.sup.give_up(s.service), name, false)
         }
     }
 }
 
-fn end(e: Ended, name: &str) {
+/// Log how a start or a run ended. `was_bound`: a process ran and had its service bound (its clients get EPIPE); a service
+/// that never started has no binding, so connects to it get ENOENT.
+fn end(e: Ended, name: &str, was_bound: bool) {
     let Some(v) = svc() else { return };
     match e {
         Ended::Restarting(s) => {
-            kprintln!(
-                "svc: {name} (service {s}) is down, restart due in {} ms",
-                v.sup.due().map_or(0, |d| d.saturating_sub(now_ms()))
-            )
+            kprintln!("svc: {name} (service {s}) is down, restart due in {} ms", v.sup.restart_in(s, now_ms()))
         }
-        Ended::Failed(s) => kprintln!("svc: {name} (service {s}) failed for good: clients get EPIPE"),
+        Ended::Failed(s) => kprintln!(
+            "svc: {name} (service {s}) failed for good: clients get {}",
+            if was_bound { "EPIPE" } else { "ENOENT" }
+        ),
         Ended::Unknown => {}
     }
 }
@@ -238,7 +240,8 @@ pub(super) fn on_end(i: usize) {
     let Some(v) = svc() else { return };
     let e = v.sup.ended(i, now_ms());
     let name = name_of(v, i);
-    end(e, name);
+    // a process that ended had a binding: its clients get EPIPE
+    end(e, name, true);
 }
 
 fn name_of(v: &Svc, i: usize) -> &'static str {
@@ -288,37 +291,41 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
         let v = svc().ok_or(Fail::Refused)?;
         (stage_block(v)?, v.bundle, v.room, v.table.len())
     };
-    // a transient failure (flash I/O, no staging) retries with the backoff; an image check failure is for good
-    let refuse = |why: &str| {
+    // what retries and what is for good is `svcsup::retry_of`: a flash read error or a PSRAM bit flip fails a header or a
+    // hash once, so those back off; range, place, ELF and manifest checks are deterministic
+    let refuse = |why: core::fmt::Arguments| {
         kprintln!("svc: {}: {why}: not started", e.name);
         Fail::Refused
     };
-    let never = |why: &str| {
-        kprintln!("svc: {}: {why}: not started, failed for this boot", e.name);
-        Fail::Never
+    let fail = |kind: LoadFail, why: core::fmt::Arguments| match retry_of(kind) {
+        Retry::Backoff => refuse(why),
+        Retry::ForBoot => {
+            kprintln!("svc: {}: {why}: not started, failed for this boot", e.name);
+            Fail::Never
+        }
     };
     let mut f = crate::platform::hw::flash::SpiFlash::take().ok_or(Fail::Later)?;
     let mut head = [0u8; 12];
-    f.read(bundle, &mut head).map_err(|_| refuse("bundle header unreadable"))?;
-    let total = sysimg::bundle_len(&head, room, images).ok_or_else(|| never("no bundle in the slot"))?;
+    f.read(bundle, &mut head).map_err(|_| refuse(format_args!("bundle header unreadable")))?;
+    let total = sysimg::bundle_len(&head, room, images)
+        .ok_or_else(|| fail(LoadFail::NoBundle, format_args!("no bundle in the slot")))?;
     let end = e.offset.checked_add(e.length).filter(|&x| x <= total);
     if end.is_none() || e.length as usize > FILE_MAX {
-        return Err(never("the image is outside the bundle"));
+        return Err(fail(LoadFail::OutsideBundle, format_args!("the image is outside the bundle")));
     }
     // SAFETY: the staging block's file part, live and used by core 0 alone, one start at a time.
     let file = unsafe { core::slice::from_raw_parts_mut(stage as *mut u8, e.length as usize) };
-    f.read(bundle + e.offset, file).map_err(|_| refuse("flash read failed"))?;
+    f.read(bundle + e.offset, file).map_err(|_| refuse(format_args!("flash read failed")))?;
     drop(f);
-    e.verify_bytes(file).map_err(|_| never("SHA-256 differs from the table"))?;
-    let slot = elf::system_slot(e.place as usize).ok_or_else(|| never("no such system place"))?;
-    let out = flat_buf(0).map_err(|_| refuse("no staging"))?;
+    e.verify_bytes(file).map_err(|_| fail(LoadFail::HashMismatch, format_args!("SHA-256 differs from the table")))?;
+    let slot = elf::system_slot(e.place as usize)
+        .ok_or_else(|| fail(LoadFail::NoPlace, format_args!("no such system place")))?;
+    let out = flat_buf(0).map_err(|_| refuse(format_args!("no staging")))?;
     let out = &mut out[..slot.len.min(FLAT_MAX)];
-    let app = elf::load(file, &slot, Origin::System, out).map_err(|er| {
-        kprintln!("svc: {}: ELF refused ({er:?}): not started, failed for this boot", e.name);
-        Fail::Never
-    })?;
+    let app = elf::load(file, &slot, Origin::System, out)
+        .map_err(|er| fail(LoadFail::Elf, format_args!("ELF refused ({er:?})")))?;
     let m: &Manifest = &app.manifest;
-    e.check_manifest(m).map_err(|_| never("manifest differs from the table entry"))?;
+    e.check_manifest(m).map_err(|_| fail(LoadFail::Manifest, format_args!("manifest differs from the table entry")))?;
     if let Some(v) = svc() {
         v.staged = Some((s.entry as u8, app.image_len));
     }
