@@ -24,9 +24,16 @@ __map_noload = 0x4FF40000;    /* kernel bss and stacks */
 __map_slots = 0x4FF60000;     /* fixed L2MEM app slots (U data page at 0x4FF70000) */
 __map_l2cache = 0x4FF80000;   /* L2 cache carve */
 __map_l2mem_end = 0x4FFC0000;
+/* #793: KCOLD, the kernel's cold code in PSRAM (cached alias of palloc::KCOLD, 0x240000..0x280000, one 256 KB NAPOT region). It is
+   not part of the loaded image: build.sh dumps `.text.kcold` into a blob that the kernel copies from the booted slot's flash,
+   verifies and locks R+X (kcore::kcold); an image with a non-empty `.text.kcold` that is not so built fails
+   tools/check_image.py. Empty today: nothing is placed here until a tenant moves in. */
+__kcold_base = 0x48240000;
+__kcold_limit = 0x48280000;
 MEMORY {
   LOAD   (rwx) : ORIGIN = 0x4FF01000, LENGTH = 0x39BD0
   NOLOAD (rw)  : ORIGIN = 0x4FF40000, LENGTH = 0x40000
+  KCOLD  (rx)  : ORIGIN = 0x48240000, LENGTH = 0x40000
 }
 SECTIONS {
   /* .text.ram: code that must stay in internal RAM even if the rest later moves (cache maintenance, platform psram/map.rs); it
@@ -39,6 +46,9 @@ SECTIONS {
   .stack (NOLOAD) : ALIGN(16) { . += 16K; _stack_top = .; . += 4K; _trap_stack_top = .; . += 2K; _fault_stack_top = .; } > NOLOAD
   /* Core 1 (#612 checkpoint 3): its own kernel, trap and fault stacks; _start1 and nested_trap pick them by mhartid. */
   .stack1 (NOLOAD) : ALIGN(16) { . += 8K; _stack1_top = .; . += 4K; _trap_stack1_top = .; . += 2K; _fault_stack1_top = .; _noload_end = .; } > NOLOAD
+  /* Cold kernel code (#793): placed at its PSRAM address, never loaded as part of the image. Entry points first (they are
+     the call table's targets, kcold::Table), then everything else the cold crate put in `.text.kcold.*`. */
+  .text.kcold : ALIGN(4) { _kcold_start = .; KEEP(*(.text.kcold.entry .text.kcold.entry.*)) *(.text.kcold .text.kcold.*) . = ALIGN(4); _kcold_end = .; } > KCOLD
   /* U data page for the stubs (#612): the first data slot of the plan (0x4FF70000), 4 KB of it, check images only: in
      prod the section is empty (#662b; tools/check_image.py --prod fails a prod image that has anything in the slots). */
   .udata 0x4FF70000 (NOLOAD) : { _udata = .; . += DEFINED(__lichen_check) ? 4K : 0; _eudata = .; } > NOLOAD
@@ -68,5 +78,7 @@ SECTIONS {
   ASSERT(_udata >= __map_slots && _eudata <= __map_l2cache, "the U data page must be in the slots region (#662)")
   ASSERT(_udata == 0x4FF70000, "the U data page must be the first data slot (SLOT_DATA in kcore/src/slots.rs)")
   ASSERT(DEFINED(__lichen_check) || _eudata == _udata, "prod must link nothing into the L2MEM app slots (#662b)")
+  ASSERT(ORIGIN(KCOLD) == __kcold_base && ORIGIN(KCOLD) + LENGTH(KCOLD) == __kcold_limit, "KCOLD must be palloc::KCOLD on the cached alias (#793)")
+  ASSERT(_kcold_end - _kcold_start <= LENGTH(KCOLD), "cold code runs past KCOLD (#793)")
   ASSERT(_eutext - _utext == 4096 || _eutext == _utext, "the U stub page must be one 4 KB NAPOT page, or absent (prod, #659)")
 }

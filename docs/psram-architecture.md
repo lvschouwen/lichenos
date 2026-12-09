@@ -143,7 +143,13 @@ O2 and O3 set the design. Nothing here is built yet. The order is in §10.
 
 **SHM (#626, W2-a).** The allocator gets a multi-viewer primitive: exposure per (slot, viewer, hart), and `unreachable()` requires every viewer's acknowledgement. #626 owns the SHM object, handles, syscalls and revoke, and uses PMP entries 4-7. Today `unreachable()` checks only the block owner (`palloc.rs:490`, #741 plan), so a second viewer would sit outside the fence.
 
-**Cold kernel code.** `.text.kcold.*` goes to KCOLD. The linker asserts that `.text.kcold` is empty today ("no kernel code moves yet"). `check_image` refuses a direct call from resident code into KCOLD (negative fixture). `pma::kcold_entry()` is R+X for M, no W (W1-b). Enabling it needs a row for M-mode execute and W^X (`kcold.mexec`, `kcold.mwx`, W2-c, after #628).
+**Cold kernel code (#793, W2-c).** `.text.kcold.*` is linked at KCOLD (0x240000..0x280000, cached alias 0x48240000, one 256 KiB NAPOT region; `kernel/link-esp32p4.ld` places it, empty today, so every image is byte-identical to before). Decided 2026-12-09 (main, #793):
+- **One byte source: the booted slot's flash.** build.sh dumps `.text.kcold` into a blob (`tools/kcold_pack.py`, format `kcore::kcold`: a 256-byte header with the entry table and a SHA-256 over header and body, then the body) and puts it at slot offset `kcold::SLOT_OFFSET` (0x1B_F000, above the bundle, inside the 2 MiB slot). The kernel image carries a 48-byte descriptor (section `.lichen.kcold`: magic, blob length, SHA-256 of the blob), patched in after the link because the hash is of code linked against that image; all zero means no cold code. At boot the kernel reads the blob, checks it against the descriptor and `kcold::parse`, copies the body into KCOLD while the region is still writable (the PSRAM entry is RWX), verifies the copy, writes back the cache, `fence.i`, and only then programs the R+X entry on both harts (`pma::kcold_entry`). After that an M-mode store into KCOLD faults.
+- **No console upload of M-executable code, no second path.** A load-ram image has no slot: its cold code stays resident, KCOLD is "not installed" (boot line says so), and every trampoline call returns ENOTREADY (`kcold::Table::addr` is None). `tools/check_image.py` refuses a non-empty `.text.kcold` in an image that cannot boot from a slot blob. c6-dev becomes a slot-boot profile, flashed to kernel_a, with the prod window (0x4FF3ABD0) as its limit instead of the load-ram limit.
+- **Calls go through one table.** Resident code reaches KCOLD only through `Table::addr(id)` (ids = `__kcold_entry_<n>` symbols, numbered without gaps); cold code may call resident code directly. A call before install, or after `fail_closed`, fails safely.
+- **PMA ordering (open, needs bench F1).** The lowest matching entry wins, so the R+X entry must have a lower index than the RWX PSRAM entry it carves out of (entry 2 today). Inserting it at index 0 would rewrite L2MEM's entry while the kernel runs from it; the plan is to reserve an OFF placeholder at index 1 in `kernel_entries`/`core1_entries` from the start (the table shifts by one, every image) and to install the lock as one CSR write per hart.
+- **First tenants** (cold paths only): c6mgr's writer path and the ROM-loader framing (c6-dev, about 30 KB), the bundle verify and load path (prod). The blob is verified with the resident SHA-256, so the hash code itself cannot move.
+- **Status:** linker section, `check_image` rule, blob format, install/verify core, call table and packing tool are in, host-tested (`kcore::kcold`, `tools/test_kcold_pack.py`, a golden blob pinned on both sides). The boot-time install, the PMA index plan and the tenants are not (hardware rows `kcold.mexec` on both harts, `kcold.mwx`, `u.deny.kcold`, F1 still passing).
 
 ## 8. Deferred, with reasons
 
@@ -153,7 +159,7 @@ O2 and O3 set the design. Nothing here is built yet. The order is in §10.
 | **D2. Framebuffers in the pool** | It moves `u.deny.fb-*` and the display path. Wait for double buffering and the GUI (#632). |
 | Chunked zeroing in the reaper | It needs measurement M-3: zeroing 1 MB and 16 MB under scan-out. |
 | A separate stack block | The software bound `STACK_RESERVE` is enough for now. |
-| Migrating cold code into KCOLD | It needs a multi-segment loader. |
+| Migrating cold code into KCOLD | The slot blob and its installer (#793 W2-c). |
 | Giving back the hole | It needs soak M-6. The hole is the chip's marginal band (§10 D3). |
 | DMA from app memory | #622 rule 2 forbids it until the GUI design asks for it. |
 

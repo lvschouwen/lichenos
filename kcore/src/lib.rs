@@ -27,6 +27,7 @@ pub mod inputsvc;
 pub mod ipc;
 pub mod ipi;
 pub mod irq;
+pub mod kcold;
 pub mod keymap;
 pub mod l2;
 pub mod life;
