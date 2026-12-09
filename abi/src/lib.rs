@@ -168,6 +168,12 @@ pub mod rogue {
     pub const HEAP_EXIT: usize = 0;
     pub const HEAP_SPIN: usize = 1;
     pub const HEAP_PAST: usize = 2;
+    /// A full-screen PSRAM-backed SHM surface (#792): refuse an empty and an over-quota create, create `SHM_SURFACE` bytes
+    /// (720 x 720 RGB565, a 1 MiB block), map it read-write, check it reads zero, write and read back a pattern in every
+    /// page, refuse a second surface (the quota is one block), revoke, and read through the revoked window, which must
+    /// fault. Exit codes 20..=28 name the step that failed.
+    pub const SHM: usize = 9;
+    pub const SHM_SURFACE: usize = 1_036_800;
 }
 
 /// Longest WRITE the kernel accepts in one call.

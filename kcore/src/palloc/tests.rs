@@ -1046,3 +1046,29 @@ fn shm_object_blocks_run_out_cleanly_and_come_back_zero() {
     assert_eq!(b1.off, b0.off, "the freed place is the first fit again");
     assert!(mem.all(&b1, 0), "zero before the next object sees it");
 }
+
+/// A free notice for SHM frees only an SHM object's live block of the right generation; everything else is BadHandle
+/// and changes nothing (#792).
+#[test]
+fn free_shm_accepts_only_a_live_shm_object_block() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    a.set_quota(1, 1 << 20).unwrap();
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    let (shm, sb) = a.alloc_kernel(Kind::Data, 1 << 20, Purpose::ShmObject, Life::Service, &mut mem).unwrap();
+    let (bench, _) = a.alloc_kernel(Kind::Data, PAGE, Purpose::Bench, Life::Service, &mut mem).unwrap();
+    let (app, _) = a.alloc(1, Kind::Data, PAGE, &mut mem).unwrap();
+    let before = a.stats();
+    for wrong in [bench, app, Handle(shm.0 ^ 0x100), Handle(0xFFFF_FFFF), Handle(0)] {
+        assert_eq!(a.free_shm(wrong, &mut mem), Err(Error::BadHandle), "{wrong:?}");
+    }
+    assert_eq!(a.stats(), before, "a refused notice changes nothing");
+    assert_eq!(a.kernel_block(shm), Some(sb));
+    assert_eq!(a.free_shm(shm, &mut mem), Ok(true));
+    assert_eq!(a.free_shm(shm, &mut mem), Err(Error::BadHandle), "a second notice for the same block");
+    // the slot's next block has a new generation: the old token never frees it
+    let (again, _) = a.alloc_kernel(Kind::Data, 1 << 20, Purpose::ShmObject, Life::Service, &mut mem).unwrap();
+    assert_ne!(again, shm);
+    assert_eq!(a.free_shm(shm, &mut mem), Err(Error::BadHandle));
+    assert!(a.kernel_block(again).is_some());
+}

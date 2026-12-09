@@ -603,3 +603,89 @@ fn the_block_is_freed_only_after_every_harts_loaded_view_dropped_the_window() {
     assert_eq!(w.o.shm.reap(&mut loaded), 0);
     assert_eq!((w.o.shm.live(), w.o.shm.total()), (0, 0));
 }
+
+/// An orphan's answer never touches the charge of whoever holds its creator's place now (the place index is reused by
+/// the next process): success or failure, only the system total follows the block.
+#[test]
+fn an_orphans_answer_leaves_the_places_next_process_uncharged_and_unrefunded() {
+    for ok in [true, false] {
+        let mut w = W::new();
+        begin(&mut w, 2, 1 << 20, 4 << 20, 8 << 20).unwrap();
+        w.o.release_proc(2, &mut w.h);
+        // the place's next process, before the answer arrives: it holds 4 KB (its own object, charged to it)
+        w.o.shm.charged[2] = PAGE;
+        let got = if ok { Ok((BASE, BASE)) } else { Err(err::ENOMEM) };
+        assert_eq!(w.o.shm.create_finish(2, got, &mut w.h), Finish::Gone);
+        assert_eq!(w.o.shm.charged[2], PAGE, "the new process's charge is exactly what it was ({ok})");
+        if ok {
+            assert_eq!(w.o.shm.total(), 1 << 20, "the orphan's block still counts against the system");
+            assert_eq!(w.reap(), 1);
+            assert_eq!(w.o.shm.charged[2], PAGE, "its reap refunds nobody ({ok})");
+        }
+        assert_eq!((w.o.shm.total(), w.o.shm.live()), (0, 0));
+    }
+}
+
+/// A block whose creator ended but a recipient still holds is charged to the system total until it is really back, and
+/// the creator's exit changes nothing about its successor's quota (its own grant: no more, no less).
+#[test]
+fn a_lingering_block_counts_against_the_system_and_never_raises_the_successors_quota() {
+    let mut w = W::new();
+    let b = begin(&mut w, 0, 1 << 20, 1 << 20, 2 << 20).unwrap();
+    assert_eq!(w.o.shm.create_finish(0, Ok((BASE, BASE)), &mut w.h), Finish::Created(b.handle));
+    let o = w.obj(0, b.handle);
+    w.o.shm.acquire(o.object);
+    let r = w.h.create(1, Kind::Shm, rights::READ | rights::MAP, o.object);
+    assert!(r > 0);
+    w.o.release_proc(0, &mut w.h);
+    // the creator is gone, the recipient holds the block: the system still counts it
+    assert_eq!((w.o.shm.total(), w.o.shm.live(), w.o.shm.usage(0).bytes), (1 << 20, 1, 0));
+    // the successor in place 0 has its own quota (1 MiB) and the system has 1 MiB left of 2: one more block fits, the
+    // second would pass the system total, and a third would pass nothing the successor is owed
+    w.h.set_limit(0, PER_APP); // the loader gives the new process its handle quota
+    let c = begin(&mut w, 0, 1 << 20, 1 << 20, 2 << 20).unwrap();
+    assert_eq!(w.o.shm.create_finish(0, Ok((BASE + (2 << 20), BASE + (2 << 20))), &mut w.h), Finish::Created(c.handle));
+    assert_eq!(begin(&mut w, 0, PAGE, 1 << 20, 2 << 20), Err(err::ENOMEM), "its quota (and the system's) is full");
+    assert_eq!(w.o.shm.total(), 2 << 20);
+    // the recipient lets go: the lingering block returns, the successor's charge is its own block alone
+    w.o.release_proc(1, &mut w.h);
+    assert_eq!(w.reap(), 1);
+    assert_eq!((w.o.shm.total(), w.o.shm.usage(0).bytes), (1 << 20, 1 << 20));
+}
+
+/// A free that cannot be queued (core 0's queue has no room) only delays: the object stays dead and charged, `reap` asks
+/// again, and the block is handed over exactly once when the backing takes it.
+#[test]
+fn a_free_that_cannot_be_queued_is_retried_never_dropped() {
+    struct Slow {
+        refuse: u32,
+        taken: std::vec::Vec<(u32, u32, u32)>,
+    }
+    impl Backing for Slow {
+        fn alloc(&mut self, _: u32) -> Option<(u32, u32)> {
+            None
+        }
+        fn free(&mut self, token: u32, base: u32, len: u32) -> bool {
+            if self.refuse > 0 {
+                self.refuse -= 1;
+                return false;
+            }
+            self.taken.push((token, base, len));
+            true
+        }
+    }
+    let mut w = W::new();
+    let b = begin(&mut w, 0, 1 << 20, 4 << 20, 8 << 20).unwrap();
+    assert_eq!(w.o.shm.create_finish(0, Ok((7, BASE)), &mut w.h), Finish::Created(b.handle));
+    w.o.release_proc(0, &mut w.h);
+    let mut back = Slow { refuse: 3, taken: std::vec::Vec::new() };
+    for _ in 0..3 {
+        assert_eq!(w.o.shm.reap(&mut back), 0);
+        assert!(w.o.shm.pending(), "still waiting, still counted");
+        assert_eq!(w.o.shm.total(), 1 << 20);
+    }
+    assert_eq!(w.o.shm.reap(&mut back), 1);
+    assert_eq!(w.o.shm.reap(&mut back), 0, "once");
+    assert_eq!(back.taken, [(7, BASE, 1 << 20)]);
+    assert_eq!((w.o.shm.total(), w.o.shm.live()), (0, 0));
+}
