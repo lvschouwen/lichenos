@@ -41,3 +41,4 @@ pub mod region;
 pub mod remote;
 pub mod report;
 pub mod transport;
+pub mod trial;

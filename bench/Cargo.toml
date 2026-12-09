@@ -20,7 +20,7 @@ path = "src/main.rs"
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
 sha2 = "0.11"
 # the partition table parser the v3 boot stage itself uses (#615): the bench checks against the same reading
-boot-core = { path = "../boot/boot-core", features = ["c6img"] }
+boot-core = { path = "../boot/boot-core", features = ["c6img", "writer"] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

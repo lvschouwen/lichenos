@@ -141,11 +141,28 @@ pub fn cmd_read_region(m: &ArgMatches, env: &Env) -> Result<i32> {
     })
 }
 
+/// The run's length and the prod settle for `--timeout`, `--settle` and `--for` (#797): `--for <s>` is the capture length
+/// after `kernel ready`; it replaces `--settle` and lengthens the run to `for` plus `FOR_LEAD` seconds, so the boot (the
+/// banner, the stage's handover, the kernel's start) cannot eat the capture. Without `--for` nothing changes.
+pub fn capture_plan(timeout: u32, settle: u32, capture: Option<u32>) -> (u32, u32) {
+    match capture {
+        Some(f) => (timeout.max(f.saturating_add(FOR_LEAD)), f),
+        None => (timeout, settle),
+    }
+}
+
+/// Seconds of boot before `kernel ready` that `--for` leaves room for.
+pub const FOR_LEAD: u32 = 30;
+
 /// The judging options `run` and `loop` share. The boot timeout is clamped to the run timeout. `--prod` (#659): pass
 /// on `kernel ready` plus `--settle` seconds; no CHECK ids are required by default then.
 fn run_opts(m: &ArgMatches, image: Option<(Vec<u8>, String)>) -> ops::RunOpts {
-    let secs = *m.get_one::<u32>("timeout").expect("default");
     let prod = m.get_flag("prod");
+    let (secs, settle) = capture_plan(
+        *m.get_one::<u32>("timeout").expect("default"),
+        *m.get_one::<u32>("settle").expect("default"),
+        m.get_one::<u32>("for").copied(),
+    );
     let mut req = required(m);
     if prod && !m.get_flag("no-default-require") {
         req.retain(|id| !logparse::DEFAULT_REQUIRED.contains(&id.as_str()));
@@ -157,7 +174,7 @@ fn run_opts(m: &ArgMatches, image: Option<(Vec<u8>, String)>) -> ops::RunOpts {
         console_baud: *m.get_one::<u32>("console-baud").expect("default"),
         follow: m.get_flag("follow"),
         required: req,
-        prod_settle: prod.then(|| *m.get_one::<u32>("settle").expect("default")),
+        prod_settle: prod.then_some(settle),
     }
 }
 
@@ -371,6 +388,35 @@ fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome, reset: &[(&str, &str)]) -
     }
 }
 
+/// `set-trial <port> --slot <kernel_a|kernel_b> --sha <hex>` (#797): read the bootstate partition, make the slot TRIAL
+/// for that image sha with the kernel writer's own record logic (`trial::plan`), write the sector the stage did not
+/// pick, and read it back. Needs no flags: the bootstate is the one data partition this verb exists for.
+pub fn cmd_set_trial(m: &ArgMatches, env: &Env) -> Result<i32> {
+    let slot = crate::trial::parse_slot(m.get_one::<String>("slot").expect("required"))?;
+    let sha8 = crate::trial::parse_sha8(m.get_one::<String>("sha").expect("required"))?;
+    let mut b = badge(m, env)?;
+    let port = b.port.clone();
+    let summary = format!("slot {slot} sha8 {}", sha8.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    logged(&mut b.ssh, Via::Port, "set-trial", &summary, |t| {
+        let (off, len) = crate::trial::partition();
+        let raw = ops::read_region(t, &port, off, len)?;
+        let Some(p) = crate::trial::plan(&raw, slot, sha8)? else {
+            println!("bootstate already says slot {slot} TRIAL for that sha; nothing written");
+            return Ok((0, "unchanged".into()));
+        };
+        let allow = Allow { force_data: true, ..Allow::default() };
+        let w = ops::write_region(t, &port, p.offset, &p.sector, allow, After::HardReset)?;
+        println!(
+            "slot {slot} TRIAL seq {} in sector at 0x{:x}, sha256 {}, {}; hard-reset (EN)",
+            p.record.seq,
+            p.offset,
+            w.sha256,
+            w.target.describe()
+        );
+        Ok((0, "verified".into()))
+    })
+}
+
 /// `diag <port> <command>`: one read-only diag console command (#660) through the running serial logger, its
 /// reply printed and, with `--json`, saved as records. `mem` is the memory collection: pools and per-process use.
 pub fn cmd_diag(m: &ArgMatches, env: &Env) -> Result<i32> {
@@ -398,6 +444,32 @@ pub fn cmd_diag(m: &ArgMatches, env: &Env) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn for_sets_the_capture_after_ready_and_lengthens_the_run() {
+        // without --for nothing changes
+        assert_eq!(capture_plan(30, 10, None), (30, 10));
+        // a 16 s restart row: --for 30 keeps the default 30 s run from cutting it off
+        assert_eq!(capture_plan(30, 10, Some(30)), (30 + 30, 30));
+        assert_eq!(capture_plan(120, 10, Some(30)), (120, 30), "a longer --timeout stays");
+        assert_eq!(capture_plan(30, 10, Some(3600)), (3630, 3600));
+    }
+
+    #[test]
+    fn the_for_option_reaches_the_prod_settle_and_conflicts_with_settle() {
+        let cmd = crate::cli::command();
+        let get =
+            |a: &[&str]| cmd.clone().try_get_matches_from(std::iter::once("lichen-bench").chain(a.iter().copied()));
+        let p = "/dev/serial/by-id/x";
+        let m = get(&["run", p, "--reset-only", "--prod", "--for", "40"]).unwrap();
+        let o = run_opts(m.subcommand_matches("run").unwrap(), None);
+        assert_eq!((o.secs, o.prod_settle), (70, Some(40)));
+        let m = get(&["run", p, "--reset-only", "--prod"]).unwrap();
+        let o = run_opts(m.subcommand_matches("run").unwrap(), None);
+        assert_eq!((o.secs, o.prod_settle), (30, Some(10)));
+        assert!(get(&["run", p, "--reset-only", "--prod", "--for", "40", "--settle", "20"]).is_err());
+        assert!(get(&["loop", p, "--cycles", "1", "--prod", "--for", "40"]).is_ok());
+    }
     use crate::region::tests::badge_table;
     use crate::transport::fake::FakeBadge;
 

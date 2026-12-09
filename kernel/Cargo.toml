@@ -77,6 +77,10 @@ compositor-bench = ["esp32p4"]
 # synthetic connection with the caps named. check.sh keeps its symbols and texts out of every other image. Not with
 # c6-dev (both read UART0).
 sys-dev = ["esp32p4"]
+# The #797 service-kill dev command (the system bench images, never prod): the `svckill <service id>` console line ends the
+# process behind that service id, for the restart and EPIPE bench rows. check.sh keeps its symbols and texts out of every
+# other image. Not with c6-dev or sys-dev (all read UART0).
+svc-kill = ["esp32p4"]
 
 [dependencies]
 # The boot contract (layout, bootstate, BootInfo) from the stage's core, without its image path (no hash crates), and

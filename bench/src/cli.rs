@@ -79,6 +79,7 @@ pub fn command() -> Command {
         def_loop(),
         def_check_image(),
         def_diag(),
+        def_set_trial(),
         def_c6img(),
     ])
 }
@@ -121,7 +122,8 @@ fn def_run_base() -> Command {
                 .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("save the log here, host paths under /home, /Users or /root cut to the file name"))
                 .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot when the run fails"))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
-                .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
+                .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").conflicts_with("for").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
+                .arg(Arg::new("for").long("for").value_parser(value_parser!(u32).range(1..=3600)).help("with --prod: keep capturing this many seconds after 'kernel ready' (sets --settle, and lengthens --timeout so the run is not cut before it: a 16 s restart row needs --for 30)"))
                 .arg(hold_arg())
 }
 
@@ -205,7 +207,8 @@ fn def_loop_base() -> Command {
                 .arg(Arg::new("stop-on-fail").long("stop-on-fail").action(ArgAction::SetTrue))
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).hide(true))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
-                .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
+                .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").conflicts_with("for").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
+                .arg(Arg::new("for").long("for").value_parser(value_parser!(u32).range(1..=3600)).help("with --prod: keep capturing this many seconds after 'kernel ready' (sets --settle, and lengthens --timeout so the run is not cut before it: a 16 s restart row needs --for 30)"))
                 .arg(hold_arg())
 }
 
@@ -219,6 +222,15 @@ fn def_diag() -> Command {
         .arg(port_arg())
         .arg(Arg::new("command").required(true))
         .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)).help("save the reply's records as JSON"))
+        .arg(hold_arg())
+}
+
+fn def_set_trial() -> Command {
+    Command::new("set-trial")
+        .about("put a kernel slot in TRIAL for an image sha, preferred, in the stage's bootstate record format (CRC included), the way the kernel's writer would; reads and writes the bootstate partition (sector the stage did not pick), hard-reset (EN) at the end")
+        .arg(port_arg())
+        .arg(Arg::new("slot").long("slot").required(true).help("kernel_a or kernel_b"))
+        .arg(Arg::new("sha").long("sha").required(true).help("the image's SHA-256 in hex (64 digits, or its first 8 bytes as 16)"))
         .arg(hold_arg())
 }
 
@@ -415,6 +427,7 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("recover", s)) => badgecmd::cmd_recover(s, env),
         Some(("loop", s)) => badgecmd::cmd_loop(s, env),
         Some(("diag", s)) => badgecmd::cmd_diag(s, env),
+        Some(("set-trial", s)) => badgecmd::cmd_set_trial(s, env),
         Some(("c6img", s)) => cmd_c6img(s),
         _ => usage("unknown command"),
     }
@@ -465,6 +478,7 @@ mod tests {
             vec!["loop", P, "--cycles", "2", "--recover", &k, "--slot", "ota_0"],
             vec!["loop", P, "--cycles", "2", "--lifecycle", "heartbeat"],
             vec!["diag", P, "mem"],
+            vec!["set-trial", P, "--slot", "kernel_b", "--sha", "0102030405060708"],
         ];
         v.into_iter().map(|a| a.into_iter().map(String::from).collect()).collect()
     }

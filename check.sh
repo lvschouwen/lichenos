@@ -120,7 +120,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf esp32p4,check-c,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,svc-kill; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -331,6 +331,31 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   fi
 done
 echo "sys-dev: only in kernel-sys-dev"
+step "svc-kill stays out of prod and every other image (#797)"
+# The service-kill dev command (rule: debug commands behind dev mode): its module's symbols (the parser is kcore's, which
+# the linker drops from prod) and its reply text in the loaded image. Only the system bench images carry it; the list of
+# the others is every kernel image built, not a hand-kept one.
+sk_syms='svckill::'
+sk_text='svckill service='
+for k in kernel-sys-bench kernel-sys-bench-echo; do
+  sk_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if ! grep -q "$sk_syms" <<<"$sk_nm" || ! grep -aq "$sk_text" target/lichen/esp32p4/$k.bin; then
+    echo "guard self-test failed: $k shows no svckill symbol or text" >&2
+    exit 1
+  fi
+done
+mapfile -t sk_others < <(ls target/lichen/esp32p4/kernel*.bin | grep -v '\.slot\.bin$' | grep -v 'kernel-sys-bench')
+[ ${#sk_others[@]} -ge 10 ] || { echo "guard self-test failed: only ${#sk_others[@]} other kernel images found" >&2; exit 1; }
+for b in "${sk_others[@]}"; do
+  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
+  k_nm=$("$NM" -C "${b%.bin}.elf")
+  if grep -q "$sk_syms" <<<"$k_nm" || grep -aq "$sk_text" "$b"; then
+    echo "svc-kill code in $b" >&2
+    exit 1
+  fi
+done
+echo "svc-kill: only in the system bench images (kernel-sys-bench, kernel-sys-bench-echo)"
+
 step "the system stand-ins stay out of prod and every other image (#782)"
 # The prod table is EMPTY until #630: the stand-ins (echo-svc, rogue-svc) exist only as entries of the sys-bench table
 # and as images in its slot bundle, never in a kernel. The table's names are the marker: kernel-sys-bench has them, no
