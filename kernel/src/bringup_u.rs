@@ -208,7 +208,13 @@ const CORE_LOCAL: [Case; 9] = [
 const FB: usize = hw::mem::DISPLAY_FB_CACHED;
 /// The second framebuffer (#632), fenced like the first.
 const FB1: usize = hw::mem::DISPLAY_FB1_CACHED;
-pub(crate) const DISPLAY: [Case; 15] = [
+/// The cold kernel code region (#793): neither alias is U's, to load, store or jump into.
+const KCOLD: usize = hw::mem::PSRAM_CACHED + lichen_kcore::palloc::KCOLD.0;
+pub(crate) const DISPLAY: [Case; 19] = [
+    ("u.deny.kcold-load", u_load, KCOLD, 5),
+    ("u.deny.kcold-store", u_store, KCOLD, 7),
+    ("u.deny.jump-kcold", bu_jump, KCOLD, 1),
+    ("u.deny.kcold-nc-load", u_load, KCOLD + 0x4000_0000, 5),
     ("u.deny.fb-load", u_load, FB, 5),
     ("u.deny.fb-store", u_store, FB, 7),
     ("u.deny.jump-fb", bu_jump, FB, 1),
