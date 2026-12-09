@@ -17,7 +17,7 @@ use lichen_abi as abi;
 use abi::kobj::IpcDesc;
 use abi::rogue::{
     CRASH, EXIT, EXIT_CODE, HEAP, HEAP_EXIT, HEAP_PAST, HEAP_SPIN, IPC_CLIENT, IPC_ECHO, IPC_REFUSED, IPC_ROUNDS,
-    IPC_SERVE, PING, PINGS, SPIN, WRITE_LOOP,
+    IPC_SERVE, PING, PINGS, SHM, SHM_SURFACE, SPIN, WRITE_LOOP,
 };
 
 /// WRITEs that came back complete, the first word of the data region (`.data.first`, apps/app.ld.in): core 0 reads it
@@ -188,8 +188,62 @@ pub extern "C" fn app_main(mode: usize, other: usize, a2: usize, _a3: usize) -> 
         IPC_SERVE => return serve(other),
         IPC_CLIENT => return calls(other),
         HEAP => return heap(other, a2),
+        SHM => return shm_surface(),
         _ => return -1,
     }
     // The store did not fault: isolation failed.
     100
+}
+
+/// The SHM surface mode (#792): see `abi::rogue::SHM`. Ends by reading through a revoked window, which faults.
+fn shm_surface() -> isize {
+    use abi::calls::prot;
+    use abi::{err, sys};
+    let call = |nr: usize, a: [usize; 2]| abi::syscall6(nr, [a[0], a[1], 0, 0, 0, 0]);
+    if call(sys::SHM_CREATE, [0, 0]).0 != err::EINVAL {
+        return 20;
+    }
+    // past the quota (the kernel grants one 1 MiB block): refused, nothing left behind
+    if call(sys::SHM_CREATE, [4 << 20, 0]).0 != err::ENOMEM {
+        return 21;
+    }
+    let h = call(sys::SHM_CREATE, [SHM_SURFACE, 0]).0;
+    if h <= 0 {
+        return 22;
+    }
+    let (a, len) = call(sys::SHM_MAP, [h as usize, prot::ALL as usize]);
+    if a <= 0 || len != 1 << 20 || !(a as usize).is_multiple_of(1 << 20) {
+        return 23; // the block is a whole 1 MiB, aligned to itself (one PMP entry)
+    }
+    let base = a as usize as *mut u32;
+    let words = SHM_SURFACE / 4;
+    // SAFETY: the window just mapped, `len` bytes read and write; every access below is inside the surface.
+    unsafe {
+        for page in 0..SHM_SURFACE / 4096 {
+            if base.add(page * 1024).read_volatile() != 0 {
+                return 24; // a fresh object reads zero (no earlier owner's bytes)
+            }
+        }
+        for page in 0..SHM_SURFACE / 4096 {
+            base.add(page * 1024).write_volatile(0xC0DE_0000 | page as u32);
+        }
+        base.add(words - 1).write_volatile(0xE0D0_0000);
+        for page in 0..SHM_SURFACE / 4096 {
+            if base.add(page * 1024).read_volatile() != 0xC0DE_0000 | page as u32 {
+                return 25;
+            }
+        }
+        if base.add(words - 1).read_volatile() != 0xE0D0_0000 {
+            return 26;
+        }
+    }
+    if call(sys::SHM_CREATE, [SHM_SURFACE, 0]).0 != err::ENOMEM {
+        return 27; // the quota is one block, charged at its rounded size
+    }
+    if call(sys::SHM_REVOKE, [h as usize, 0]).0 != 0 {
+        return 28;
+    }
+    // SAFETY: none: the window is revoked, so this load must fault (the point of the row).
+    unsafe { base.read_volatile() };
+    29
 }

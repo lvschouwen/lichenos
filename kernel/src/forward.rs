@@ -93,6 +93,35 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
     wait_fast(k, cur)
 }
 
+/// SHM_CREATE of process `cur` on core 1 (#792): the block of `size` bytes (the rounded, NAPOT size) is core 0's palloc to
+/// give. `Some(gave_up)`: it left (the caller blocks; `gave_up` false when the answer came in the trap already, check
+/// builds); None: the queue to core 0 is full, nothing was sent.
+pub fn shm_create(k: &mut Kernel, cur: usize, size: u32) -> Option<bool> {
+    let seq = k.calls.begin(cur)?;
+    let m = Msg { op: OP_SYS, seq, a: [cur as u32, sys::SHM_CREATE as u32, size, 0, 0, 0] };
+    // SAFETY: core 1's trap path during a stage; the mailbox loop holds no borrow meanwhile.
+    if unsafe { smp::c1() }.send(m).is_err() {
+        k.calls.withdraw(cur);
+        k.fwd.refused += 1;
+        return None;
+    }
+    k.fwd.sent += 1;
+    let p = &mut k.procs[cur];
+    p.state = State::Blocked;
+    p.call_entry = p.ctx.entry_cycle as u32;
+    p.call_woken = false;
+    bill_service(&mut p.meter, &mut k.kernel_time, csr::mcycle() as u32);
+    Some(wait_fast(k, cur))
+}
+
+/// Hand an SHM block back to core 0 (OP_IPCN kind 6, the palloc token): true when it is queued, false when the queue has
+/// no room above the notice reserve (the caller asks again later). Core 1's trap path.
+pub fn shm_free(token: u32) -> bool {
+    // SAFETY: core 1's trap path; the borrow ends with this statement.
+    let c = unsafe { smp::c1() };
+    c.notice_room() != 0 && c.send(Msg { op: OP_IPCN, seq: 0, a: [6, token, 0, 0, 0, 0] }).is_ok()
+}
+
 /// The call of `cur` left for core 0: in a check build with nothing else to run, wait for its reply in the trap a
 /// little (`FAST_WAIT_US`). Returns whether the caller gives up the CPU (no reply yet).
 fn wait_fast(k: &mut Kernel, cur: usize) -> bool {
@@ -165,6 +194,12 @@ pub fn drain(k: &mut Kernel) {
         }
         if r.op != OP_SYS | REPLY {
             k.calls.stale = k.calls.stale.saturating_add(1);
+            continue;
+        }
+        // an SHM_CREATE answer (#792): the block (or the error) finishes the create, for a live creator or an ended one
+        if k.objects.shm.creating(i).is_some() {
+            let live = k.calls.complete(i, r.seq);
+            crate::shm::finished(k, i, r.a[1] as i32 as isize, r.a[2], r.a[3], live);
             continue;
         }
         // an IPC answer (#625): live or an ended process's, it is applied (or let go) from the bounce buffer

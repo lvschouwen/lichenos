@@ -10,62 +10,80 @@
 //!   returns to U (`k.reload`); a process that is not running loads its view without the window at its next switch.
 //! - **Free:** a dead object's block goes back only when no hart's loaded PMP (per the shadows) still reaches it, so a
 //!   revoked window that is still loaded is zeroed only after the reload. `reap` retries on every SHM call and tick.
-use crate::global::Global;
 use crate::kprintln;
 use crate::sched::{Kernel, MAX_PROCS};
 use lichen_abi::err;
 use lichen_abi::rights::Kind;
 use lichen_abi::sys;
 use lichen_kcore::handles::Obj;
-use lichen_kcore::shm::{Backing, Pool, PAGE};
+#[cfg(feature = "esp32p4")]
+use lichen_kcore::shm::{Backing, SYSTEM_MAX};
 
-const HARTS: usize = 2;
-/// 16 KB per hart; the P4 check images carry 8 KB (their kernel bss has about 39 KB of room, and the one case that
-/// uses a pool needs a single page).
-const POOL_PAGES: u32 = if cfg!(all(feature = "esp32p4", feature = "check")) { 2 } else { 4 };
-const POOL_BYTES: usize = POOL_PAGES as usize * PAGE as usize;
-
-/// Where the pool's memory is. qemu-virt and the P4 check images: kernel bss (the check images' slot region holds their
-/// apps, and #626's hardware row runs in check-b). ESP32-P4 prod: the L2MEM app-slot region, which prod links nothing
-/// into (#662b: 0x4FF60000..0x4FF80000 stay free), one pool per hart; prod's bss has 1.8 KB of room left, so a pool
-/// cannot live there.
+/// Where an object's memory comes from. ESP32-P4 processes run on hart 1, whose SHM_CREATE reaches palloc on core 0
+/// through the forwarding path (`forward::shm_create`, `serve_create`): an SHM object is a kernel block there
+/// (`Purpose::ShmObject`), as large as the quota and the system total allow. The static pool below is what is left for
+/// the paths that have no core 0 to ask: qemu-virt, and the check images' processes on hart 0 (the direct way, whose
+/// traps cannot call palloc); one pool on hart 0, 8 KB on the P4 check images, none in prod.
 #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
-mod mem {
-    use super::{Global, HARTS, POOL_BYTES};
+mod pooled {
+    use crate::global::Global;
+    use lichen_kcore::shm::{Backing, Pool, PAGE};
+    /// 16 KB on qemu-virt, 8 KB on the P4 check images (the one case that uses it needs a single page).
+    pub const POOL_PAGES: u32 = if cfg!(feature = "esp32p4") { 2 } else { 4 };
+    pub const POOL_BYTES: usize = POOL_PAGES as usize * PAGE as usize;
     #[cfg(not(feature = "esp32p4"))]
     #[repr(C, align(16384))]
-    pub struct Mem([u8; POOL_BYTES]);
+    struct Mem([u8; POOL_BYTES]);
     #[cfg(feature = "esp32p4")]
     #[repr(C, align(8192))]
-    pub struct Mem([u8; POOL_BYTES]);
-    const _: () = assert!(core::mem::align_of::<Mem>() == POOL_BYTES || POOL_BYTES == 16384);
-    static MEM: [Global<Mem>; HARTS] = [const { Global::new(Mem([0; POOL_BYTES])) }; HARTS];
-    pub fn base(hart: usize) -> usize {
-        MEM[hart].as_ptr() as usize
-    }
-}
-#[cfg(all(feature = "esp32p4", not(feature = "check")))]
-mod mem {
-    use super::{HARTS, POOL_BYTES};
-    use lichen_kcore::slots::{NOLOAD_LIMIT, SLOT_DATA, SLOT_TEXT};
-    /// The first byte of the free slot region (`__map_slots`, `kcore::slots`); hart h's pool follows hart h-1's.
-    pub const POOL_BASE: usize = SLOT_TEXT;
-    const _: () =
-        assert!(POOL_BASE.is_multiple_of(POOL_BYTES), "a block is one NAPOT entry: the pool is aligned to itself");
-    const _: () = assert!(POOL_BASE + HARTS * POOL_BYTES <= SLOT_DATA, "below the U data page, inside the free region");
-    const _: () = assert!(SLOT_DATA + POOL_BYTES <= NOLOAD_LIMIT);
-    pub fn base(hart: usize) -> usize {
-        POOL_BASE + hart * POOL_BYTES
-    }
-}
-const _: () = assert!(POOL_BYTES.is_power_of_two());
-
-static POOLS: [Global<Pool>; HARTS] = [const {
-    Global::new(match Pool::new(0, POOL_PAGES) {
+    struct Mem([u8; POOL_BYTES]);
+    const _: () = assert!(
+        core::mem::align_of::<Mem>() == POOL_BYTES,
+        "a block is one NAPOT entry: the pool is aligned to itself"
+    );
+    static MEM: Global<Mem> = Global::new(Mem([0; POOL_BYTES]));
+    static POOL: Global<Pool> = Global::new(match Pool::new(0, POOL_PAGES) {
         Some(p) => p,
         None => panic!("the pool size is a power of two"),
-    })
-}; HARTS];
+    });
+    const _: () = assert!(POOL_BYTES.is_power_of_two());
+    pub fn base() -> usize {
+        MEM.as_ptr() as usize
+    }
+    /// Hart 0's pool as `Backing`.
+    pub struct Pooled<'a> {
+        /// Does any stored view (loaded or not) grant U something in `[lo, hi)`? (rev-626 M2)
+        pub stored: &'a dyn Fn(usize, usize) -> bool,
+    }
+    impl Backing for Pooled<'_> {
+        fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
+            // SAFETY: the pool, used only by hart 0's trap handler (MIE clear); no other reference exists.
+            let off = unsafe { POOL.get() }.alloc(len)? as usize;
+            let addr = base() + off;
+            // SAFETY: [addr, addr + len) is inside the pool, which no process maps (it was free).
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len as usize) };
+            Some((addr as u32, addr as u32))
+        }
+        fn free(&mut self, token: u32, at: u32, len: u32) -> bool {
+            let _ = token;
+            let (lo, hi) = (at as usize, at as usize + len as usize);
+            if crate::pmp::any_shadow_grants(lo, hi) || (self.stored)(lo, hi) {
+                return false;
+            }
+            // SAFETY: as `alloc`; no loaded view reaches the block (checked above), so nothing but the kernel touches it.
+            unsafe { core::ptr::write_bytes(lo as *mut u8, 0, len as usize) };
+            // SAFETY: as `alloc`.
+            unsafe { POOL.get() }.free((lo - base()) as u32, len);
+            true
+        }
+    }
+    pub fn free_bytes() -> usize {
+        // SAFETY: hart 0's trap context with MIE clear, no other reference.
+        unsafe { POOL.get() }.free_bytes() as usize
+    }
+}
+#[cfg(any(not(feature = "esp32p4"), feature = "check"))]
+use pooled::{Pooled, POOL_BYTES};
 
 fn hart() -> usize {
     #[cfg(feature = "esp32p4")]
@@ -74,36 +92,37 @@ fn hart() -> usize {
     0
 }
 
-/// This hart's pool as `Backing`.
-struct Pooled<'a> {
-    hart: usize,
-    /// Does any stored view (loaded or not) grant U something in `[lo, hi)`? (rev-626 M2)
+/// Whether this hart's SHM memory is palloc's (core 0's allocator, asked through the forwarding path).
+const fn palloc_backed() -> bool {
+    cfg!(feature = "esp32p4")
+}
+
+/// The P4's `Backing` on hart 1: blocks are palloc's and come through `forward::shm_create`, so there is nothing to
+/// allocate here; a block goes back only when no hart's PMP (shadow, or a stored view) reaches it, and is then handed
+/// to core 0 as a free notice that `serve::shm_free` turns into `Palloc::free_kernel` (kind 6 of OP_IPCN).
+#[cfg(feature = "esp32p4")]
+struct Notify<'a> {
     stored: &'a dyn Fn(usize, usize) -> bool,
 }
-impl Pooled<'_> {
-    fn base(&self) -> usize {
-        mem::base(self.hart)
+#[cfg(feature = "esp32p4")]
+impl Backing for Notify<'_> {
+    fn alloc(&mut self, _len: u32) -> Option<(u32, u32)> {
+        None
     }
-}
-impl Backing for Pooled<'_> {
-    fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
-        // SAFETY: this hart's pool, used only by this hart's trap handler (MIE clear); no other reference exists.
-        let off = unsafe { POOLS[self.hart].get() }.alloc(len)? as usize;
-        let addr = self.base() + off;
-        // SAFETY: [addr, addr + len) is inside this hart's pool, which no process maps (it was free).
-        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len as usize) };
-        Some((addr as u32, addr as u32))
-    }
-    fn free(&mut self, token: u32, len: u32) -> bool {
-        let (lo, hi) = (token as usize, token as usize + len as usize);
+    fn free(&mut self, token: u32, base: u32, len: u32) -> bool {
+        let (lo, hi) = (base as usize, base as usize + len as usize);
+        // Ordering (#792): (1) revocation or the last handle's close removed every window from the object table;
+        // (2) `sync` rebuilt each holder's view without it; (3) the hart reloaded its PMP (`k.reload`), which refreshes
+        // its shadow; (4) only now do both harts' shadows (`any_shadow_grants` reads the other hart's too) and every
+        // stored view show no grant on the block; (5) then, and only then, the free notice goes to core 0. A check
+        // that fails at (4) leaves the object dead and charged.
         if crate::pmp::any_shadow_grants(lo, hi) || (self.stored)(lo, hi) {
             return false;
         }
-        // SAFETY: as `alloc`; no loaded view reaches the block (checked above), so nothing but the kernel touches it.
-        unsafe { core::ptr::write_bytes(lo as *mut u8, 0, len as usize) };
-        // SAFETY: as `alloc`.
-        unsafe { POOLS[self.hart].get() }.free((lo - self.base()) as u32, len);
-        true
+        // Queued for core 0, or "not now" (the queue has no room above the notice reserve): the object stays dead and
+        // charged, and `reap` asks again at the next SHM call or tick (`objects::expire`), so a full queue delays the
+        // free and never drops it.
+        crate::forward::shm_free(token)
     }
 }
 
@@ -143,20 +162,24 @@ pub fn sync(k: &mut Kernel) {
         let stored = |lo: usize, hi: usize| {
             procs.iter().any(|q| q.view.as_ref().is_some_and(|v| v.grants_any(lo as u64, hi as u64)))
         };
-        k.objects.shm.reap(&mut Pooled { hart: hart(), stored: &stored });
+        #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+        k.objects.shm.reap(&mut Notify { stored: &stored });
+        #[cfg(all(feature = "esp32p4", feature = "check"))]
+        if hart() == 1 {
+            k.objects.shm.reap(&mut Notify { stored: &stored });
+        } else {
+            k.objects.shm.reap(&mut Pooled { stored: &stored });
+        }
+        #[cfg(not(feature = "esp32p4"))]
+        k.objects.shm.reap(&mut Pooled { stored: &stored });
     }
 }
 
-/// The SHM calls (`gate` checked the handle and its MAP/READ or REVOKE right): None for any other call.
+/// The SHM calls (`gate` checked the handle and its MAP/READ or REVOKE right): None for any other call. SHM_CREATE is
+/// `create`, which may block its caller on core 0's allocator.
 pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], o: Option<Obj>) -> Option<isize> {
     let obj = o.unwrap_or(Obj { kind: Kind::Legacy, rights: 0, object: 0, badge: 0 });
     let r = match nr {
-        sys::SHM_CREATE => {
-            // until palloc backs SHM, no process may ask for more than half the hart's pool (rev-626 M3)
-            let max = k.procs[cur].grant.limits.shm_max.min(POOL_BYTES as u32 / 2);
-            let len = u32::try_from(a[0]).unwrap_or(u32::MAX);
-            k.objects.shm.create(cur, len, max, &mut Pooled { hart: hart(), stored: &|_, _| false }, &mut k.handles)
-        }
         sys::SHM_MAP => map(k, cur, obj, a),
         sys::SHM_UNMAP => k.objects.shm.unmap(cur, obj),
         sys::SHM_REVOKE => k.objects.shm.revoke(obj),
@@ -164,6 +187,79 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], o: Option<Obj>
     };
     sync(k);
     Some(r)
+}
+
+/// What SHM_CREATE did for its caller.
+#[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]
+pub enum Created {
+    /// Answered now: the handle, or an errno.
+    Now(isize),
+    /// Forwarded to core 0 and the caller gave up the CPU: its answer wakes it (`finished`).
+    Blocked,
+    /// Forwarded, and the answer came in the trap already (the check images' fast wait): a0 is set, the caller runs on.
+    Stays,
+}
+
+/// SHM_CREATE(len) of process `cur`: quota and system total checked on the rounded size, then the block. On hart 1 of
+/// the P4 it is core 0's palloc, asked through the forwarding path; elsewhere the pool answers at once.
+pub fn create(k: &mut Kernel, cur: usize, len: usize) -> Created {
+    let len = u32::try_from(len).unwrap_or(u32::MAX);
+    let max = k.procs[cur].grant.limits.shm_max;
+    #[cfg(feature = "esp32p4")]
+    if palloc_backed() && hart() == 1 {
+        let b = match k.objects.shm.create_begin(cur, len, max, SYSTEM_MAX, &mut k.handles) {
+            Ok(b) => b,
+            Err(e) => return Created::Now(e),
+        };
+        return match crate::forward::shm_create(k, cur, b.size) {
+            Some(true) => Created::Blocked,
+            Some(false) => Created::Stays,
+            None => {
+                // the queue to core 0 is full: everything is undone, the caller may retry
+                let _ = k.objects.shm.create_finish(cur, Err(err::EAGAIN), &mut k.handles);
+                Created::Now(err::EAGAIN)
+            }
+        };
+    }
+    #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
+    {
+        // the pool is small: no process may ask for more than half of it (rev-626 M3)
+        let max = max.min(POOL_BYTES as u32 / 2);
+        let r = k.objects.shm.create(cur, len, max, &mut Pooled { stored: &|_, _| false }, &mut k.handles);
+        sync(k);
+        return Created::Now(r);
+    }
+    #[allow(unreachable_code)]
+    Created::Now(err::ENOSYS)
+}
+
+/// Core 0's answer to a forwarded SHM_CREATE reached core 1 (`forward::drain`): `res` 0 and the block's palloc token and
+/// U address, or an errno. A live creator wakes with its handle (or the errno); a creator that ended meanwhile leaves its
+/// block to the normal reap.
+#[cfg(feature = "esp32p4")]
+pub fn finished(k: &mut Kernel, i: usize, res: isize, token: u32, base: u32, live: bool) {
+    use lichen_kcore::shm::Finish;
+    let got = if res == 0 { Ok((token, base)) } else { Err(res) };
+    let out = match k.objects.shm.create_finish(i, got, &mut k.handles) {
+        Finish::Created(v) => v,
+        Finish::Failed(e) => e,
+        Finish::Gone => {
+            // an ended creator's block is a dead object now: `sync` frees it with the rest
+            sync(k);
+            return;
+        }
+        Finish::Stray(t) => {
+            kprintln!("shm: an answer for no create (place {i}): block {t:#x} handed back");
+            let _ = crate::forward::shm_free(t);
+            return;
+        }
+    };
+    let p = &mut k.procs[i];
+    if live && p.state == crate::sched::State::Blocked {
+        p.ctx.regs[10] = out as usize;
+        p.state = crate::sched::State::Ready;
+        p.call_woken = true;
+    }
 }
 
 /// SHM_MAP: the window must fit the caller's view, or it is not mapped at all.
@@ -187,18 +283,55 @@ pub fn mapped(k: &Kernel, p: usize) -> u32 {
     k.objects.shm.usage(p).mapped
 }
 
-/// Where the first block of this hart's pool is: the address a fresh process's first SHM_MAP gets (the harness's
-/// target for the revoke case).
+/// Where the first block of hart 0's pool is: the address a fresh process's first SHM_MAP gets there. Hart 1's blocks are
+/// palloc's (any address), so the revoke case learns its target from the map (`note_map`).
 #[cfg(feature = "check")]
 pub fn pool_base() -> usize {
-    mem::base(hart())
+    pooled::base()
 }
 
 /// The row's second half (#626): after the process ended every object is gone and the pool is whole again.
 #[cfg(feature = "check")]
 pub fn settled(k: &mut Kernel) -> bool {
     sync(k);
-    // SAFETY: this hart's pool, trap context with MIE clear, no other reference.
-    let free = unsafe { POOLS[hart()].get() }.free_bytes() as usize;
+    let free = if palloc_backed() && hart() == 1 { POOL_BYTES } else { pooled::free_bytes() };
     k.objects.shm.live() == 0 && free == POOL_BYTES
 }
+
+/// Core 0: a forwarded SHM_CREATE (a = [place, SHM_CREATE, block size]): a zeroed kernel block of that size from palloc
+/// (`Purpose::ShmObject`: no process owns it, so no process end can free it under a recipient), answered with its token
+/// (the palloc handle) and its U address. Palloc zeroes the pages it takes, a 1 MiB block inline (a few ms, once).
+#[cfg(feature = "esp32p4")]
+pub fn serve_create(l: &mut crate::smp::Link, m: crate::smp::Msg) {
+    use crate::smp::{Msg, OP_SYS, REPLY};
+    use lichen_kcore::palloc::{Life, Purpose, CACHED_BASE};
+    let (i, size) = (m.a[0] as usize, m.a[2] as usize);
+    let got = if i < MAX_PROCS && size.is_power_of_two() {
+        crate::psram::alloc_kernel(lichen_kcore::palloc::Kind::Data, size, Purpose::ShmObject, Life::Service)
+            .map_err(|_| err::ENOMEM)
+    } else {
+        Err(err::EINVAL)
+    };
+    let a = match got {
+        Ok((h, b)) => [m.a[0], 0, h.0, (CACHED_BASE + b.off) as u32, 0, 0],
+        Err(e) => [m.a[0], e as i32 as u32, 0, 0, 0, 0],
+    };
+    // a lost answer leaves the caller blocked until its stage ends (`Link::answer`), as for any forwarded call
+    let _ = l.answer(Msg { op: OP_SYS | REPLY, seq: m.seq, a });
+}
+
+/// Core 0: core 1 gave an SHM block back (OP_IPCN kind 6): the palloc block of `token` is freed, zeroed (palloc zeroes the pages at
+/// free and again before any grant that finds them dirty, so a new object never reads an old one's bytes). A stale or
+/// repeated token is `BadHandle` and changes nothing.
+#[cfg(feature = "esp32p4")]
+pub fn serve_free(token: u32) {
+    if crate::psram::free_shm(lichen_kcore::palloc::Handle(token)).is_err() {
+        // not a live SHM block of that generation: counted, never a free
+        let n = BAD_FREES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        kprintln!("shm: a free for block {token:#x} that is not a live SHM block (#{n}): refused");
+    }
+}
+
+/// Free notices core 0 refused (`BadHandle`): a repeat, a stale token or a wrong block. Zero in a correct run.
+#[cfg(feature = "esp32p4")]
+static BAD_FREES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

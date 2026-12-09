@@ -23,7 +23,7 @@ use lichen_kcore::view::View;
 
 /// Process slots per hart (#659 W2 A): at least 8 resident apps and room to start more (a check stage uses three: two
 /// apps and an idle process).
-pub const MAX_PROCS: usize = 10;
+pub const MAX_PROCS: usize = 16;
 // A pid's place is the hart's base plus the index here (`grant::Pids::of_hart`): 8 bits for both harts.
 const _: () = assert!(MAX_PROCS * HARTS <= 256);
 // The process manager's places (#634: SD apps are linked and started only below it).

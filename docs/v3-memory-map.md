@@ -24,8 +24,7 @@ fixed-slot rows. The link script keys on `__lichen_check`, which `kernel/build.r
 | 0x4FF0F000-0x4FF10000 (boot only, pre-#740 kernels) | inside LOAD: the old handoff page. The stage still uses it for a kernel linked at 0x4FF10000 (every segment at or above 0x4FF10000), with the BootInfo at 0x4FF0FC00 and only 0x4FF10000-0x4FF3ABD0 copied, so a rollback across #740 keeps its trial and watchdog handover | host (boot-core `handoff`, `boot`: the plan per contract, the jump on an L2MEM model, an old stage refusing a new kernel), ld (`_load_start` below 0x4FF10000) |
 | 0x4FF3ABD0-0x4FF40000 | ROM data and stack (rev < 3), never written | ld, check_image |
 | 0x4FF40000-0x4FF60000 | kernel NOLOAD: `.bss`, both harts' kernel, trap and fault stacks | ld (`_noload_start`, `_noload_end`), check_image, row `map.table` |
-| 0x4FF60000-0x4FF68000 (prod) | **prod:** the shared-memory pools (#626, `kernel/src/shm.rs`): 16 KB per hart, hart 0 at 0x4FF60000, hart 1 at 0x4FF64000, each aligned to its size so a block is one NAPOT window; zeroed at allocation and at free; a window is PMP entry 4-7 of a process's view, never the kernel's | `shm::mem`, host (`kcore::shm` tests, `Pool` alignment), QEMU case 35, check-b row `iso.35` on P4 (8 KB pools in the check images' kernel bss, not here) |
-| 0x4FF60000-0x4FF80000 | **check images:** fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000. **prod:** nothing linked (the first 32 KB hold the shared-memory pools above) | ld (`_udata`; prod: `_eudata == _udata`), mem.rs (`slots` constants), check_image (check: only `.udata` here; prod: `--prod`, no section in the range), host (`ProdProfileTests`), row `map.table` |
+| 0x4FF60000-0x4FF80000 | **check images:** fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000. **prod:** nothing linked (the shared-memory pools there are gone, #792: SHM objects are palloc blocks in PSRAM) | ld (`_udata`; prod: `_eudata == _udata`), mem.rs (`slots` constants), check_image (check: only `.udata` here; prod: `--prod`, no section in the range), host (`ProdProfileTests`), row `map.table` |
 | 0x4FF40000-0x4FF79BD0 (boot only) | the stage's staging copy of the kernel (`STAGING` in boot-esp32p4 `hw.rs`), over NOLOAD and the slots (the check images' U data page at 0x4FF70000 included, #740); the kernel zeroes or overwrites it | ld, mem.rs and hw.rs (staging below the cache carve), stage `Layout::validate` (against the live carve), host (`test_check_image`: the stage's `HANDOFF`, `LEGACY_HANDOFF`, `WINDOW`, `ROM_RESERVED`, `STAGING` literals) |
 | 0x4FF80000-0x4FFC0000 | L2 cache (256 KB at reset) | ld (`NOLOAD` ends here), check_image, row `l2.fit` (live cache size) |
 
@@ -59,26 +58,20 @@ All rows also rely on two more checks:
 - ld and mem.rs: the regions tile L2MEM in order.
 - check_image: no two allocated sections overlap.
 
-### Process slots (`MAX_PROCS`, #782 measurement, 2026-12-09)
+### Process slots (`MAX_PROCS`, #782 measurement, 2026-12-09; 16 since #792)
 
 The kernel's NOLOAD region (0x4FF40000..0x4FF60000, `_noload_end` at most `__map_slots`) holds the bss and stacks, and one
-process slot costs about **2.9 KB** of it (prod, measured at 10, 12 and 16 slots: `_stack_top` 0x4FF522F0, 0x4FF53990,
-0x4FF567C0). It is `sched::KERNELS` (a `Kernel` per hart: `Pcb`, 32 handles of 12 B, object and IPC tables, about 1.2 KB
-per slot and hart), the hand-off cell (`loader::HANDOFF`, a `Prepared` with its view, 232 B), the bounce buffer
-(`ipc::BOUNCE`, 370 B) and the router's per-place tables. The IPC queues must stay above `2 * MAX_PROCS` notices, so past 15
-slots `smp::QLEN` goes from 32 to 64 (a power of two: +2 KB).
+process slot costs about **2.9 KB** of it (`sched::KERNELS`, a `Kernel` per hart: `Pcb`, 32 handles of 12 B, object and IPC
+tables, about 1.2 KB per slot and hart; `loader::HANDOFF`, a `Prepared` with its view, 232 B; `ipc::BOUNCE`, 370 B; the
+router's per-place tables). The IPC queues must hold more than `2 * MAX_PROCS` notices, so 16 slots need `smp::QLEN` 64
+(a power of two, +2 KB).
 
-| MAX_PROCS | prod `_stack_top` | check images `_noload_end` (limit 0x4FF60000) |
-|---|---|---|
-| 10 | 0x4FF522F0 | 0x4FF5C730 (14.5 KB free) |
-| 16 (QLEN 64) | 0x4FF567C0 (39 KB free) | 0x4FF60CF0: 3.3 KB over |
-| 24 | prod 0x4FF5C710, `_noload_end` over the limit | over |
-
-**Interim limit (until #792):** with 10 slots and the services at indices 4-7 (`procman::SERVICE_BASE`), SD apps have places
-8-9 only and the 8-place group (8-15) cannot run. #792 raises `MAX_PROCS` to 16 and `smp::QLEN` to 64; retiring the static
-SHM pools frees the check images' NOLOAD that the 3.3 KB overshoot needs. **24 slots are ruled out** by two limits:
-`palloc::OWNERS` is 16 (an owner id is a process index, so the owner table, not the slot cost, is the limiting resource)
-and prod's NOLOAD would overflow the fixed L2MEM app-slot region.
+**#792 raised `MAX_PROCS` to 16 and `QLEN` to 64.** Retiring the static SHM pools freed the check images' NOLOAD (their
+pools were 2 x 8 KB; one 8 KB pool for hart 0's direct way is left, prod has none). `_noload_end` per image at 16 slots:
+prod 0x4FF5B980 (18.0 KB below the limit), check-a 0x4FF5ECE0 (5.4 KB), check-b and check-c 0x4FF5ECF0 (5.4 KB); the limit
+is the fixed L2MEM app-slot region at 0x4FF60000. Services keep indices 4-7 (`procman::SERVICE_BASE`), so SD apps have places
+8-15, a whole 8-place group included. **24 slots are ruled out** by two limits: `palloc::OWNERS` is 16 (an owner id is a
+process index, so the owner table, not the slot cost, is the limiting resource) and prod's NOLOAD would overflow.
 
 ## PSRAM (32 MB chip, physical offsets)
 

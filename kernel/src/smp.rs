@@ -114,7 +114,7 @@ pub const OP_SIGNAL: u32 = 20;
 pub const REPLY: u32 = 0x8000_0000;
 
 /// 32 (#659 W2 A): up to MAX_PROCS forwarded calls and MAX_PROCS end reports can be on their way at once.
-const QLEN: usize = 32;
+const QLEN: usize = 64;
 /// What `C1Ends::notice_room` keeps free in TO_C0: one forwarded call and one OP_END per place.
 const NOTICE_RESERVE: usize = 2 * crate::sched::MAX_PROCS;
 const _: () = assert!(QLEN > NOTICE_RESERVE, "IPC notices need room above the calls and end reports");

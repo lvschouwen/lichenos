@@ -258,6 +258,7 @@ mod stage {
         if HEAVY_ROWS {
             group_row(t, &mut d, m1);
             heap_rows(t, &mut d, m1);
+            shm_row(t, &mut d, m1);
             heap_sd_row(t, &mut d, m1);
             #[cfg(feature = "perf")]
             {
@@ -531,6 +532,38 @@ mod stage {
                 held.blocks,
                 want.bytes / 1024,
                 want.blocks,
+                m.bytes / 1024,
+                m.blocks
+            ),
+        );
+    }
+
+    /// A full-screen PSRAM-backed SHM surface on core 1 (#792): the rogue's `SHM` mode creates 1,036,800 bytes (a 1 MiB
+    /// NAPOT block from core 0's palloc, asked through the forwarding path), maps it, checks it reads zero, fills and reads
+    /// back every page, hits its quota on a second surface, revokes, and faults reading the revoked window. After the
+    /// reap the block is back in palloc, once (`stats().shm` is zero again), and the process counters are as before.
+    fn shm_row(t: &mut Tally, d: &mut Driver, m1: Mem) {
+        begin("life.shm");
+        let b = Grant::builtin();
+        let grant = Grant { limits: lichen_abi::manifest::Limits { shm_max: 1 << 20, ..b.limits }, ..b };
+        let shm0 = crate::psram::stats().shm;
+        d.freed &= !(1 << ROGUE);
+        let started = d.start_img(ROGUE, "rogue", IMAGES[ROGUE], [rogue::SHM, 0, 0, 0], grant);
+        let ended = if started { d.end_and_reap(ROGUE) } else { None };
+        // a revoked window's read faults (load access fault, cause 5) at an address of the 1 MiB block
+        let faulted = matches!(ended, Some(End::Fault { cause: 5, tval, .. }) if tval % (1 << 20) == 0 && tval != 0);
+        // the free is core 1's notice to core 0: it follows the process end within a few ticks
+        let back = d.wait(2000, |_| crate::psram::stats().shm == shm0);
+        let m = reaper::mem();
+        record(
+            t,
+            "life.shm",
+            Some(started && faulted && back && m == m1 && d.residents_alive()),
+            format_args!(
+                "rogue shm surface {} B: started {started}, end {ended:?}, block back {back} (shm {} -> {} B), mem {} KB in {}",
+                rogue::SHM_SURFACE,
+                shm0,
+                crate::psram::stats().shm,
                 m.bytes / 1024,
                 m.blocks
             ),

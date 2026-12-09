@@ -103,6 +103,11 @@ pub fn request(l: &mut Link, m: Msg) {
     if m.op == OP_SYS && m.a[1] as usize == sys::IPC_CALL {
         return crate::ipc::serve::request(l, m);
     }
+    // #792: an SHM object's block is palloc's, core 0's
+    #[cfg(feature = "esp32p4")]
+    if m.op == OP_SYS && m.a[1] as usize == sys::SHM_CREATE {
+        return crate::shm::serve_create(l, m);
+    }
     // SAFETY: core 0 inside Link::call; the only reference for this call.
     let s = unsafe { svc() };
     let (i, nr, len) = (m.a[0] as usize, m.a[1] as usize, m.a[2] as usize);

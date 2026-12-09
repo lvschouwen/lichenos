@@ -495,6 +495,7 @@ pub mod serve {
             3 => super::notice(hub, Notice::Disconnect(m.a[1]), &mut port),
             5 => super::notice(hub, Notice::EpBind(m.a[1], m.a[2] != 0), &mut port),
             4 => hub.router.ended(m.a[1] as usize, &mut hub.svc, &mut port),
+            6 => crate::shm::serve_free(m.a[1]),
             _ => {}
         }
     }
