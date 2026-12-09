@@ -133,6 +133,75 @@ pub fn fill_rgb565(pixels: &mut [u8], stride: usize, size: (u16, u16), rect: Rec
     }
 }
 
+/// The index of upright pixel `(x, y)` in a `w x h` surface stored in panel order (abi.md, gfx: "Surface pixel order =
+/// panel order"): logical column `x` is the run of `h` pixels at `(w - 1 - x) * h`, top to bottom. The same arithmetic
+/// as lichen-gfx `Layout::Panel`, which a test pins by reading its source.
+pub const fn panel_index(w: usize, h: usize, x: usize, y: usize) -> usize {
+    (w - 1 - x) * h + y
+}
+
+/// A safe, upright-coordinate drawing view of a surface stored in panel order: apps keep drawing top-left origin, the
+/// view writes each pixel where the panel wants it. Fills are one slice fill per column; `blit_upright` rotates a
+/// rectangle of an upright picture (a lichen-ui `Surface`'s pixels) into the surface, so damage costs what it covers.
+pub struct PanelPixels<'a> {
+    px: &'a mut [u16],
+    w: usize,
+    h: usize,
+}
+
+impl<'a> PanelPixels<'a> {
+    /// A `w x h` view over `px` (at least `w * h` words); None for a size of 0 or a short buffer.
+    pub fn new(px: &'a mut [u16], w: u16, h: u16) -> Option<Self> {
+        let (w, h) = (w as usize, h as usize);
+        (w != 0 && h != 0 && px.len() >= w * h).then_some(PanelPixels { px, w, h })
+    }
+    pub fn size(&self) -> (u16, u16) {
+        (self.w as u16, self.h as u16)
+    }
+    pub fn get(&self, x: u16, y: u16) -> Option<u16> {
+        let (x, y) = (x as usize, y as usize);
+        (x < self.w && y < self.h).then(|| self.px[panel_index(self.w, self.h, x, y)])
+    }
+    /// A pixel outside the surface is dropped.
+    pub fn set(&mut self, x: u16, y: u16, colour: u16) {
+        let (x, y) = (x as usize, y as usize);
+        if x < self.w && y < self.h {
+            self.px[panel_index(self.w, self.h, x, y)] = colour;
+        }
+    }
+    /// `rect` clipped to the surface as `(x0, x1, y0, y1)`, None when nothing is left.
+    fn clip(&self, rect: Rect) -> Option<(usize, usize, usize, usize)> {
+        let x1 = (rect.x as usize + rect.w as usize).min(self.w);
+        let y1 = (rect.y as usize + rect.h as usize).min(self.h);
+        let (x0, y0) = (rect.x as usize, rect.y as usize);
+        (x0 < x1 && y0 < y1).then_some((x0, x1, y0, y1))
+    }
+    /// Fills `rect` (clipped to the surface) with `colour`: one slice fill per column.
+    pub fn fill_rect(&mut self, rect: Rect, colour: u16) {
+        let Some((x0, x1, y0, y1)) = self.clip(rect) else { return };
+        for x in x0..x1 {
+            let col = (self.w - 1 - x) * self.h;
+            self.px[col + y0..col + y1].fill(colour);
+        }
+    }
+    /// Copies `rect` (clipped) of an upright picture of rows of `src_stride` words into the same place of the surface
+    /// (damage after drawing upright elsewhere). A picture too short for the rectangle copies nothing.
+    pub fn blit_upright(&mut self, src: &[u16], src_stride: usize, rect: Rect) {
+        let Some((x0, x1, y0, y1)) = self.clip(rect) else { return };
+        // checked: a huge stride from a caller must refuse, never wrap or panic
+        let need = (y1 - 1).checked_mul(src_stride).and_then(|n| n.checked_add(x1));
+        if src_stride < x1 || need.is_none_or(|n| src.len() < n) {
+            return;
+        }
+        for x in x0..x1 {
+            let col = (self.w - 1 - x) * self.h;
+            for y in y0..y1 {
+                self.px[col + y] = src[y * src_stride + x];
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +317,99 @@ mod tests {
         assert_eq!(rgb565(255, 255, 255), 0xFFFF);
         assert_eq!(rgb565(0, 255, 0), 0x07E0);
         assert_eq!(rgb565(0, 0, 255), 0x001F);
+    }
+
+    #[test]
+    fn panel_order_is_the_compositors() {
+        // the formula of lichen-gfx `Layout::Panel` (gfx/src/compose.rs): a rename or change there fails here
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../gfx/src/compose.rs")).unwrap();
+        assert!(src.contains("Layout::Panel => (w - 1 - cx) * h + cy"));
+        assert_eq!(panel_index(4, 3, 0, 0), 9);
+        assert_eq!(panel_index(4, 3, 3, 2), 2, "the last column is the first run");
+        assert_eq!(panel_index(4, 3, 1, 1), 7);
+    }
+
+    fn reference(w: usize, h: usize, ops: &[(Rect, u16)]) -> Vec<u16> {
+        let mut px = std::vec![0u16; w * h];
+        for &(r, c) in ops {
+            for y in r.y as usize..(r.y as usize + r.h as usize).min(h) {
+                for x in r.x as usize..(r.x as usize + r.w as usize).min(w) {
+                    px[panel_index(w, h, x, y)] = c;
+                }
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn fills_match_a_pixel_by_pixel_reference_and_clip() {
+        let (w, h) = (7usize, 5usize);
+        let ops = [
+            (Rect { x: 0, y: 0, w: 3, h: 2 }, 1),
+            (Rect { x: 2, y: 1, w: 100, h: 100 }, 2), // clipped to the surface
+            (Rect { x: 6, y: 4, w: 1, h: 1 }, 3),
+            (Rect { x: 7, y: 0, w: 4, h: 4 }, 4), // wholly outside: nothing
+            (Rect { x: 1, y: 3, w: 0, h: 2 }, 5), // empty: nothing
+        ];
+        let mut px = std::vec![0u16; w * h];
+        let mut v = PanelPixels::new(&mut px, w as u16, h as u16).unwrap();
+        for (r, c) in ops {
+            v.fill_rect(r, c);
+        }
+        assert_eq!(v.get(6, 4), Some(3));
+        assert_eq!(v.get(7, 0), None);
+        v.set(9, 9, 6); // dropped
+        assert_eq!(px, reference(w, h, &ops));
+    }
+
+    #[test]
+    fn blit_upright_rotates_a_rectangle_and_refuses_a_short_picture() {
+        let (w, h) = (6usize, 4usize);
+        let upright: Vec<u16> = (0..(w * h) as u16).collect(); // pixel (x, y) = y * 6 + x
+        let mut px = std::vec![0xFFFFu16; w * h];
+        let mut v = PanelPixels::new(&mut px, w as u16, h as u16).unwrap();
+        v.blit_upright(&upright, w, Rect { x: 1, y: 1, w: 3, h: 2 });
+        for y in 0..h as u16 {
+            for x in 0..w as u16 {
+                let inside = (1..4).contains(&x) && (1..3).contains(&y);
+                let want = if inside { y * w as u16 + x } else { 0xFFFF };
+                assert_eq!(v.get(x, y), Some(want), "({x},{y})");
+            }
+        }
+        v.blit_upright(&upright[..5], w, Rect { x: 0, y: 0, w: 6, h: 4 }); // too short: nothing
+        v.blit_upright(&upright, 3, Rect { x: 0, y: 0, w: 6, h: 4 }); // a stride below the width: nothing
+        v.blit_upright(&upright, usize::MAX, Rect { x: 0, y: 0, w: 6, h: 4 }); // a stride that overflows: nothing
+        v.blit_upright(&upright, usize::MAX / 2 + 1, Rect { x: 0, y: 1, w: 6, h: 2 });
+        assert_eq!(v.get(0, 0), Some(0xFFFF));
+        assert!(PanelPixels::new(&mut [0u16; 5], 2, 3).is_none() && PanelPixels::new(&mut [0u16; 6], 0, 3).is_none());
+    }
+
+    #[test]
+    fn a_mapped_surface_is_drawn_through_the_safe_view() {
+        let os = MockOs::new();
+        server(&os);
+        let mut gfx = Gfx::connect(&os).unwrap();
+        let mut s = gfx.create_surface(8, 4, PixelFormat::Rgb565).unwrap();
+        let shm_h = s.pixels.handle().raw();
+        let (w, h) = s.size();
+        {
+            let mut m = s.map().unwrap();
+            let mut v = PanelPixels::new(m.as_u16_mut().unwrap(), w, h).unwrap();
+            v.fill_rect(Rect { x: 7, y: 0, w: 1, h: 4 }, 0xF800); // the last logical column
+        }
+        let px: Vec<u8> = os.shm_bytes(shm_h);
+        assert_eq!(&px[..8], &[0x00, 0xF8, 0x00, 0xF8, 0x00, 0xF8, 0x00, 0xF8], "the first run of h pixels");
+        assert_eq!(&px[8..16], &[0; 8], "the next column is untouched");
+    }
+
+    #[test]
+    fn words_refuse_an_odd_address_or_length() {
+        use crate::handle::{words, words_mut};
+        let mut backing = [0u16; 5];
+        // SAFETY: a u16 array viewed as its own bytes, ten of them, aligned for u16 at the start.
+        let bytes: &mut [u8] = unsafe { backing.align_to_mut::<u8>().1 };
+        assert_eq!(words(&bytes[..8]).map(|w| w.len()), Ok(4));
+        assert_eq!(words(&bytes[..7]), Err(Error::INVAL), "an odd length");
+        assert_eq!(words_mut(&mut bytes[1..9]), Err(Error::INVAL), "an odd address");
     }
 }

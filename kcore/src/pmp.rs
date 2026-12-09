@@ -160,6 +160,48 @@ impl Plan {
     }
 }
 
+/// Why `back_range` refused (#632a): every refusal leaves the gfx process with no framebuffer window at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackError {
+    /// `front` is not 0 or 1.
+    BadFront,
+    /// The back buffer is not one NAPOT block at `gran`: a power of two, at least the granule, aligned to its size.
+    NotNapot,
+    /// The two buffers share a byte, so the window would reach the one on the glass.
+    Overlap,
+    /// A buffer's end does not fit the address type (offset plus length wraps): refused, never wrapped.
+    BadRange,
+}
+
+/// The one physical range the gfx system process may write: the back buffer of `bufs` (physical `(offset, bytes)`)
+/// while `front` is scanned out or queued to be. NAPOT only, so it is one entry of the process's view (ADR-001 Q5),
+/// and it never contains a byte of the front buffer. The kernel calls it again after every flip lands and re-points
+/// the window; between a queued flip and its landing it must not hand out either buffer (`Flip` says which).
+pub const fn back_range(bufs: [(usize, usize); 2], front: usize, gran: u32) -> Result<(usize, usize), BackError> {
+    if front > 1 {
+        return Err(BackError::BadFront);
+    }
+    let (back, shown) = (bufs[1 - front], bufs[front]);
+    let (off, len) = back;
+    if len == 0 || !len.is_power_of_two() || len < gran as usize || off % len != 0 {
+        return Err(BackError::NotNapot);
+    }
+    let (Some(shown_end), Some(end)) = (shown.0.checked_add(shown.1), off.checked_add(len)) else {
+        return Err(BackError::BadRange);
+    };
+    if off < shown_end && shown.0 < end {
+        return Err(BackError::Overlap);
+    }
+    Ok(back)
+}
+
+/// `back_range` as the gfx view's R+W region on the cached alias at `cached_base`.
+pub fn back_window(bufs: [(usize, usize); 2], front: usize, cached_base: u32, gran: u32) -> Result<Region, BackError> {
+    let (off, len) = back_range(bufs, front, gran)?;
+    let base = cached_base as u64 + off as u64;
+    Ok(Region { base: base as u32, end: base + len as u64, perm: R | W })
+}
+
 fn check_region(r: &Region, gran: u32) -> Result<(), PlanError> {
     if r.end <= r.base as u64 || r.end > SPACE {
         return Err(PlanError::BadRange);
@@ -817,5 +859,47 @@ mod tests {
         assert!(!grants_any(e, 0x8800_0000, 0x8801_0000), "deny-all has no permission bits");
         // the fixed window entry is R: it counts for its own range
         assert!(grants_any(e, WINDOW_BASE, WINDOW_BASE + 4));
+    }
+
+    // --- #632a: the gfx process's back-buffer window ---
+    use crate::palloc::CACHED_BASE;
+
+    const MIB: usize = 0x10_0000;
+    /// A layout the window can follow: two 1 MiB buffers, each aligned to its size.
+    const ALIGNED: [(usize, usize); 2] = [(MIB, MIB), (2 * MIB, MIB)];
+
+    #[test]
+    fn back_window_is_the_other_buffer_never_the_front() {
+        for front in 0..2 {
+            let w = back_window(ALIGNED, front, CACHED_BASE as u32, G).unwrap();
+            let (off, len) = ALIGNED[1 - front];
+            assert_eq!((w.base as usize, w.end), (CACHED_BASE + off, (CACHED_BASE + off + len) as u64));
+            assert_eq!(w.perm, R | W);
+            let (fo, fl) = ALIGNED[front];
+            assert!(w.end <= (CACHED_BASE + fo) as u64 || w.base as usize >= CACHED_BASE + fo + fl);
+            // it plans as a shm window of the view: one NAPOT entry
+            let mut p = plan(&[rg(0x4FF7_0000, 0x4FF7_1000, R | W)], G).unwrap().cleared_windows();
+            p.set_windows(&[Some(w), None, None, None], G).unwrap();
+            assert_eq!(p.entries()[WINDOW_FIRST].cfg & MODE_MASK, NAPOT);
+            assert!(!grants_any(p.entries(), (CACHED_BASE + fo) as u64, (CACHED_BASE + fo + fl) as u64));
+        }
+    }
+
+    #[test]
+    fn back_window_refuses_bad_shapes() {
+        assert_eq!(back_range(ALIGNED, 2, G), Err(BackError::BadFront));
+        // unaligned base, non power of two, below the granule, empty
+        assert_eq!(back_range([(MIB, MIB), (2 * MIB + 0x1_0000, MIB)], 0, G), Err(BackError::NotNapot));
+        assert_eq!(back_range([(MIB, MIB), (2 * MIB, 3 * MIB / 2)], 0, G), Err(BackError::NotNapot));
+        assert_eq!(back_range([(MIB, MIB), (64, 64)], 0, G), Err(BackError::NotNapot));
+        assert_eq!(back_range([(MIB, MIB), (0, 0)], 0, G), Err(BackError::NotNapot));
+        // buffers that share bytes
+        assert_eq!(back_range([(MIB, 2 * MIB), (2 * MIB, MIB)], 0, G), Err(BackError::Overlap));
+        assert_eq!(back_range([(2 * MIB, MIB), (2 * MIB, MIB)], 1, G), Err(BackError::Overlap));
+        // an end that wraps the address type fails closed, for either buffer
+        let top = usize::MAX - MIB + 1; // MiB-aligned, ends exactly at the wrap
+        assert_eq!(back_range([(top, MIB), (2 * MIB, MIB)], 0, G), Err(BackError::BadRange));
+        assert_eq!(back_range([(MIB, MIB), (top, MIB)], 0, G), Err(BackError::BadRange));
+        assert_eq!(back_range([(MIB, usize::MAX), (2 * MIB, MIB)], 0, G), Err(BackError::BadRange));
     }
 }

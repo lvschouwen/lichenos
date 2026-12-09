@@ -979,3 +979,28 @@ fn every_system_place_is_one_napot_entry_per_region() {
         assert_eq!(plan.used(), 2, "place {i}: text {tl:#x}, data {dl:#x}");
     }
 }
+
+// The property the kernel relies on (#632a), checked at build time for the real layout and both flip states: the gfx
+// process's back-buffer window is either refused or exactly the other buffer, never the front one.
+const fn never_front(bufs: [(usize, usize); 2], front: usize) -> bool {
+    match crate::pmp::back_range(bufs, front, crate::pmp::GRAN_P4) {
+        Err(_) => true,
+        Ok((off, len)) => {
+            let s = bufs[front];
+            !(off < s.0 + s.1 && s.0 < off + len)
+        }
+    }
+}
+const _: () = assert!(never_front([DISPLAY_FB, DISPLAY_FB1], 0) && never_front([DISPLAY_FB, DISPLAY_FB1], 1));
+
+/// Finding for #632b: the framebuffers sit at 64 KB pages inside kernel PSRAM, not at 1 MiB multiples, so no
+/// one-entry NAPOT window can name either of them. The planner refuses (fail closed) until the layout moves (or the
+/// window becomes a TOR pair, two of the four window entries). When this test starts failing, the layout changed:
+/// re-check the window against the new one.
+#[test]
+fn the_current_framebuffer_layout_has_no_napot_back_window() {
+    use crate::pmp::{back_range, BackError, GRAN_P4};
+    for front in 0..2 {
+        assert_eq!(back_range([DISPLAY_FB, DISPLAY_FB1], front, GRAN_P4), Err(BackError::NotNapot));
+    }
+}

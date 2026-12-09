@@ -16,6 +16,33 @@ pub struct Input<O: Os = Sys> {
     bit: u32,
 }
 
+/// Key codes (`Key::code`): USB HID usage ids (usage page 7), as the kernel's input service reports them, and the
+/// badge's own keys, which have no HID usage, at 0xF000 and up. The names an app needs, so it never writes the number.
+pub mod usage {
+    pub const RETURN: u16 = 0x28;
+    pub const ESCAPE: u16 = 0x29;
+    pub const BACKSPACE: u16 = 0x2A;
+    pub const TAB: u16 = 0x2B;
+    pub const SPACE: u16 = 0x2C;
+    pub const RIGHT: u16 = 0x4F;
+    pub const LEFT: u16 = 0x50;
+    pub const DOWN: u16 = 0x51;
+    pub const UP: u16 = 0x52;
+    pub const KEYPAD_ENTER: u16 = 0x58;
+    /// The badge's Fn key and its six shape keys (kcore `keymap::usage`).
+    pub const FN: u16 = 0xF000;
+    pub const SQUARE: u16 = 0xF001;
+    pub const TRIANGLE: u16 = 0xF002;
+    pub const CROSS: u16 = 0xF003;
+    pub const CIRCLE: u16 = 0xF004;
+    pub const CLOUD: u16 = 0xF005;
+    pub const DIAMOND: u16 = 0xF006;
+    /// Is `code` one of the badge's own keys (no HID usage)?
+    pub const fn is_badge_key(code: u16) -> bool {
+        FN <= code && code <= DIAMOND
+    }
+}
+
 /// The most events one `drain` takes: a server that never says "none" cannot keep the app in the loop for ever.
 pub const DRAIN_MAX: usize = 1024;
 
@@ -129,6 +156,57 @@ mod tests {
         let mut hub = Hub::new(&os).unwrap();
         let mut input = Input::connect(&os, &mut hub).unwrap();
         assert_eq!(input.drain(|_| {}), Ok(DRAIN_MAX));
+    }
+
+    #[test]
+    fn the_badge_key_codes_are_the_kernels() {
+        // kcore/src/keymap.rs `usage` is the source of the badge keys; a rename or renumber there fails here
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kcore/src/keymap.rs")).unwrap();
+        for (name, code) in [
+            ("FN", usage::FN),
+            ("SQUARE", usage::SQUARE),
+            ("TRIANGLE", usage::TRIANGLE),
+            ("CROSS", usage::CROSS),
+            ("CIRCLE", usage::CIRCLE),
+            ("CLOUD", usage::CLOUD),
+            ("DIAMOND", usage::DIAMOND),
+        ] {
+            assert!(src.contains(&std::format!("pub const {name}: u16 = {code:#06X};")), "{name} {code:#x}");
+            assert!(usage::is_badge_key(code));
+        }
+        assert!(!usage::is_badge_key(usage::ESCAPE) && !usage::is_badge_key(0xF007));
+        // every named key's row(s) in the keymap, parsed (`code: 0x... ... // nn NAME`): a renumbered row fails
+        let code_of = |name: &str| -> std::vec::Vec<u16> {
+            src.lines()
+                .filter(|l| {
+                    l.contains("Some(Mapped {")
+                        && l.rsplit("// ").next().is_some_and(|c| c.split_whitespace().nth(1) == Some(name))
+                })
+                .map(|l| {
+                    let hex = l.split("code: 0x").nth(1).unwrap().split(',').next().unwrap();
+                    u16::from_str_radix(hex, 16).unwrap()
+                })
+                .collect()
+        };
+        for (name, code) in [
+            ("RETURN", usage::RETURN),
+            ("ESC", usage::ESCAPE),
+            ("BACKSPACE", usage::BACKSPACE),
+            ("TAB", usage::TAB),
+            ("SPACE", usage::SPACE),
+            ("RIGHT", usage::RIGHT),
+            ("LEFT", usage::LEFT),
+            ("DOWN", usage::DOWN),
+            ("UP", usage::UP),
+        ] {
+            let rows = code_of(name);
+            assert!(
+                !rows.is_empty() && rows.iter().all(|&c| c == code),
+                "{name}: keymap rows {rows:x?}, usage {code:#x}"
+            );
+        }
+        // KEYPAD_ENTER is HID 0x58, which the badge has no key for (Home maps it anyway)
+        assert_eq!(usage::KEYPAD_ENTER, 0x58);
     }
 
     #[test]
