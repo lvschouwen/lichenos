@@ -1,0 +1,413 @@
+//! The host session against the C6's own engine (`lichen-c6-sdio`), in memory: a simulated slave arms the engine's
+//! receive buffers, counts tokens and packet bytes as the registers do, shows register 0 and the boot generation, and
+//! services slave interrupt 0 like the C6's sdio thread. The host side is the real `Session`.
+use crate::session::*;
+use crate::{Wire, BL_GET, BL_REPLY, BL_SET, DIAG_ECHO, DIAG_ECHO_REPLY, DIAG_LINE};
+use lichen_c6_sdio::engine::{
+    Backlight, Bufs, Engine, Time, DIAG_ECHO as D_ECHO, DIAG_ECHO_REPLY as D_REPLY, DIAG_LINE as D_LINE,
+};
+use std::boxed::Box;
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+#[derive(Default)]
+struct Bl {
+    lvl: (u8, u8),
+}
+impl Backlight for Bl {
+    fn apply(&mut self, d: u8, k: u8) -> Option<(u8, u8)> {
+        let rb = |p: u8| lichen_c6_sdio::backlight::percent(lichen_c6_sdio::backlight::duty(p));
+        self.lvl = (rb(d), rb(k));
+        Some(self.lvl)
+    }
+    fn level(&self) -> (u8, u8) {
+        self.lvl
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BusErr;
+
+struct Slave {
+    eng: Engine<Bl>,
+    bufs: Box<Bufs>,
+    armed: VecDeque<u8>,
+    now: u32,
+    reg0: u8,
+    boot_gen: u32,
+    /// The slave answers (IO ready, registers, DMA) from this time on: a C6 that is still booting does not.
+    ready_at: u32,
+    intr_pending: bool,
+    /// Interrupts to lose (as the C6 does while it boots).
+    drop_intr: u32,
+    /// The device thread does not run (a hung C6): the bus still answers.
+    frozen: bool,
+    /// Bus operations to fail.
+    fail_ops: u32,
+    inflight: Option<(u8, u16)>,
+    last_pkt: u32,
+    /// Host frames that crossed (valid or not), for the books.
+    host_frames: u32,
+    gen_counter: u32,
+}
+
+impl Slave {
+    fn new() -> Slave {
+        Slave {
+            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, Bl::default()),
+            bufs: Box::new(Bufs::new()),
+            armed: VecDeque::new(),
+            now: 1000,
+            reg0: 0,
+            boot_gen: 42,
+            ready_at: 0,
+            intr_pending: false,
+            drop_intr: 0,
+            frozen: false,
+            fail_ops: 0,
+            inflight: None,
+            last_pkt: 0,
+            host_frames: 0,
+            gen_counter: 42,
+        }
+    }
+
+    fn alive(&self) -> bool {
+        self.now >= self.ready_at
+    }
+
+    /// The C6 resets: a new engine, a new boot generation, register 0 back at 0, and no answer for `boot_ms`.
+    fn reset_c6(&mut self, boot_ms: u32) {
+        self.gen_counter += 1;
+        self.boot_gen = self.gen_counter;
+        self.eng = Engine::new(0xAABB_CCDD, [7; 16], self.boot_gen, Bl::default());
+        *self.bufs = Bufs::new();
+        self.armed.clear();
+        self.inflight = None;
+        self.last_pkt = 0;
+        self.reg0 = 0;
+        self.intr_pending = false;
+        self.ready_at = self.now + boot_ms;
+    }
+
+    fn arm(&mut self) {
+        while let Some(b) = self.eng.rx_arm() {
+            self.armed.push_back(b);
+        }
+    }
+
+    /// One wake of the C6's sdio thread.
+    fn service(&mut self) {
+        if !self.alive() || self.frozen {
+            return;
+        }
+        if self.intr_pending {
+            self.intr_pending = false;
+            self.eng.resync();
+            self.armed.clear();
+            self.inflight = None;
+            self.last_pkt = 0;
+            self.reg0 = self.reg0.wrapping_add(1);
+        }
+        for _ in 0..4 {
+            self.arm();
+            let t = Time { ms: self.now, us: u64::from(self.now) * 1000 };
+            self.eng.poll(&mut self.bufs, t, self.now.wrapping_mul(2654435761));
+            self.arm();
+            if self.inflight.is_none() {
+                if let Some(s) = self.eng.tx_next() {
+                    self.inflight = Some((s.buf, s.len));
+                    self.last_pkt = s.pkt_len;
+                }
+            }
+        }
+    }
+
+    fn bus(&mut self) -> Result<(), BusErr> {
+        if !self.alive() {
+            return Err(BusErr);
+        }
+        if self.fail_ops > 0 {
+            self.fail_ops -= 1;
+            return Err(BusErr);
+        }
+        Ok(())
+    }
+}
+
+impl Wire for Slave {
+    type Err = BusErr;
+    fn io_ready(&mut self) -> Result<bool, BusErr> {
+        Ok(self.alive())
+    }
+    fn read_conf(&mut self, pos: u32) -> Result<u8, BusErr> {
+        self.bus()?;
+        Ok(match pos {
+            0 => self.reg0,
+            4..=7 => self.boot_gen.to_le_bytes()[(pos - 4) as usize],
+            _ => 0,
+        })
+    }
+    fn send_slave_intr(&mut self, mask: u8) -> Result<(), BusErr> {
+        self.bus()?;
+        if mask & 1 != 0 {
+            if self.drop_intr > 0 {
+                self.drop_intr -= 1;
+            } else {
+                self.intr_pending = true;
+            }
+        }
+        Ok(())
+    }
+    fn read_token(&mut self) -> Result<u32, BusErr> {
+        self.bus()?;
+        Ok(u32::from(self.eng.rx.tokens()))
+    }
+    fn read_pkt_len(&mut self) -> Result<u32, BusErr> {
+        self.bus()?;
+        Ok(self.last_pkt)
+    }
+    fn write_packet(&mut self, frame: &[u8]) -> Result<(), BusErr> {
+        self.bus()?;
+        self.host_frames += 1;
+        // the DMA writes the next armed buffer; with none armed the host broke the token rule
+        let b = self.armed.pop_front().expect("the host wrote a frame with no slave buffer free (token overrun)");
+        let len = frame.len().div_ceil(4) * 4;
+        let buf = &mut self.bufs.rx[usize::from(b)];
+        buf[..frame.len()].copy_from_slice(frame);
+        buf[frame.len()..len].fill(0xEE);
+        self.eng.rx_done(len as u16, true);
+        Ok(())
+    }
+    fn read_packet(&mut self, out: &mut [u8]) -> Result<(), BusErr> {
+        self.bus()?;
+        let (b, len) = self.inflight.take().expect("the host read with no frame queued");
+        assert_eq!(out.len(), usize::from(len), "the host reads exactly the frame");
+        out.copy_from_slice(&self.bufs.tx[usize::from(b)][..out.len()]);
+        self.eng.tx_done();
+        Ok(())
+    }
+}
+
+struct Rig {
+    s: Slave,
+    h: Session,
+    events: Vec<HostEvent>,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig { s: Slave::new(), h: Session::new(0x1234_5678), events: Vec::new() }
+    }
+
+    fn step(&mut self) {
+        self.s.now += 1;
+        self.s.service();
+        let now = self.s.now;
+        self.h.poll(&mut self.s, now, now.wrapping_mul(2246822519).wrapping_add(7));
+        while let Some(e) = self.h.pop_event() {
+            self.events.push(e);
+        }
+    }
+
+    fn run(&mut self, ms: u32) {
+        for _ in 0..ms {
+            self.step();
+        }
+    }
+
+    fn until(&mut self, what: &str, limit_ms: u32, mut f: impl FnMut(&Rig) -> bool) {
+        for _ in 0..limit_ms {
+            if f(self) {
+                return;
+            }
+            self.step();
+        }
+        panic!("timed out waiting for {what}; phase {:?} stats {:?}", self.h.phase(), self.h.stats());
+    }
+
+    fn up() -> Rig {
+        let mut r = Rig::new();
+        r.until("the link up", 500, |r| r.h.is_up());
+        r
+    }
+
+    fn count(&self, f: impl Fn(&HostEvent) -> bool) -> usize {
+        self.events.iter().filter(|e| f(e)).count()
+    }
+}
+
+#[test]
+fn the_kinds_agree_with_the_device() {
+    assert_eq!((DIAG_LINE, DIAG_ECHO, DIAG_ECHO_REPLY), (D_LINE, D_ECHO, D_REPLY));
+}
+
+#[test]
+fn hello_follows_a_resync_with_the_host_counters_zeroed() {
+    let mut r = Rig::new();
+    r.until("resynced", 500, |r| r.events.iter().any(|e| matches!(e, HostEvent::Resynced { .. })));
+    assert_eq!(*r.h.counters(), crate::Counters::new(), "zeroed before HELLO");
+    assert_eq!(r.h.stats().hello_sent, 0, "HELLO only after the resync");
+    r.until("up", 500, |r| r.h.is_up());
+    assert_eq!(r.events[0], HostEvent::Resynced { boot_gen: 42 });
+    assert!(matches!(r.events[1], HostEvent::Up { peer_build: 0xAABB_CCDD }));
+    assert_eq!((r.h.stats().resyncs, r.s.eng.stats.resyncs, r.s.eng.stats.up, r.s.reg0), (1, 1, 1, 1));
+}
+
+#[test]
+fn a_lost_interrupt_retries_from_step_one() {
+    let mut r = Rig::new();
+    r.s.drop_intr = 2;
+    r.until("up", 2000, |r| r.h.is_up());
+    assert_eq!(r.h.stats().resync_timeouts, 2);
+    assert_eq!(r.h.stats().resyncs, 3);
+    assert_eq!(r.s.reg0, 1, "only one interrupt reached the C6");
+}
+
+#[test]
+fn the_settle_wait_is_at_least_twenty_ms() {
+    const { assert!(RESYNC_WAIT_MS >= 20) };
+    let mut r = Rig::new();
+    r.s.drop_intr = 1;
+    r.until("probe", 100, |r| matches!(r.h.phase(), Phase::Settle { .. }));
+    let t0 = r.s.now;
+    r.until("the retry", 200, |r| matches!(r.h.phase(), Phase::WaitReady | Phase::Probe));
+    assert!(r.s.now - t0 >= 20, "gave up after {} ms", r.s.now - t0);
+}
+
+#[test]
+fn a_c6_that_is_still_booting_is_waited_for() {
+    let mut r = Rig::new();
+    r.s.reset_c6(700);
+    r.until("up", 3000, |r| r.h.is_up());
+    assert!(r.s.now >= 1000 + 700);
+    assert_eq!(r.s.eng.stats.up, 1);
+}
+
+#[test]
+fn a_reset_during_the_settle_wait_starts_again_from_step_one() {
+    let mut r = Rig::new();
+    r.until("settle", 100, |r| matches!(r.h.phase(), Phase::Settle { .. }));
+    let old = r.s.boot_gen;
+    r.s.reset_c6(0); // back at once: its generation differs, the interrupt died with the old boot
+    r.until("up", 3000, |r| r.h.is_up());
+    assert_eq!(r.h.stats().reboots_seen, 1);
+    assert_eq!(r.count(|e| *e == HostEvent::Rebooted { boot_gen: r.s.boot_gen }), 1);
+    assert_ne!(old, r.s.boot_gen);
+    assert_eq!(r.s.reg0, 1);
+}
+
+#[test]
+fn a_c6_reset_mid_session_resyncs_again_and_the_link_comes_back() {
+    let mut r = Rig::up();
+    r.h.request_diag(DIAG_ECHO, b"before").unwrap();
+    r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
+    r.s.reset_c6(400);
+    r.until("down", 2000, |r| r.h.stats().down >= 1);
+    r.until("up again", 6000, |r| r.h.is_up() && r.s.eng.stats.up == 1);
+    r.h.request_diag(DIAG_ECHO, b"after").unwrap();
+    r.until("echo after", 200, |r| r.h.stats().echo_replies == 2);
+    assert_eq!(r.h.echo(), b"after");
+    // the host never counts a buffer the slave has not armed (its view lags, it never leads)
+    assert!(r.h.counters().free_buffers() as usize <= r.s.armed.len());
+}
+
+#[test]
+fn a_hung_c6_is_lost_after_the_loss_time_and_the_link_returns_with_it() {
+    let mut r = Rig::up();
+    r.s.frozen = true;
+    r.until("peer lost", 8000, |r| r.count(|e| *e == HostEvent::Down(DownWhy::PeerLost)) == 1);
+    r.s.frozen = false;
+    r.until("up again", 3000, |r| r.h.is_up());
+    assert_eq!(r.s.eng.stats.up, 2);
+}
+
+#[test]
+fn diag_echo_round_trips_and_the_device_counts_a_wrong_kind() {
+    let mut r = Rig::up();
+    r.h.request_diag(DIAG_ECHO, b"abc").unwrap();
+    r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
+    assert_eq!(r.h.echo(), b"abc");
+    for kind in [0u8, 1, 3, 200] {
+        let mut tries = 0;
+        while r.h.request_diag(kind, b"x").is_err() {
+            r.step();
+            tries += 1;
+            assert!(tries < 200);
+        }
+        r.run(20);
+    }
+    assert_eq!(r.s.eng.stats.diag_bad_kind, 4, "kinds 0, 1, 3 and 200");
+    assert_eq!(r.h.stats().echo_replies, 1, "nothing answered");
+    assert!(r.h.is_up());
+}
+
+#[test]
+fn the_device_diag_line_arrives_once() {
+    let mut r = Rig::up();
+    r.s.eng.set_line(b"c6 up s=1 fw=aabbccdd");
+    r.until("line", 200, |r| r.h.stats().lines == 1);
+    assert_eq!(r.h.line(), b"c6 up s=1 fw=aabbccdd");
+    r.run(50);
+    assert_eq!(r.h.stats().lines, 1);
+}
+
+#[test]
+fn backlight_set_and_get_are_read_back_over_the_link() {
+    let mut r = Rig::up();
+    r.h.request_backlight(&[BL_SET, 50, 0]).unwrap();
+    r.until("set", 200, |r| r.h.stats().bl_replies == 1);
+    assert_eq!(r.events.last(), Some(&HostEvent::Backlight([BL_SET | BL_REPLY, 0, 50, 0])));
+    r.h.request_backlight(&[BL_GET]).unwrap();
+    r.until("get", 200, |r| r.h.stats().bl_replies == 2);
+    assert_eq!(r.events.last(), Some(&HostEvent::Backlight([BL_GET | BL_REPLY, 0, 50, 0])));
+}
+
+#[test]
+fn a_burst_drains_the_ring_and_it_recovers() {
+    let mut r = Rig::up();
+    r.h.request_diag(DIAG_ECHO, b"x").unwrap();
+    r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
+    let before = r.s.host_frames;
+    r.h.request_burst(40);
+    // all 10 receive buffers go in one pass, then the host waits for the device to arm them again
+    r.until("burst done", 500, |r| r.h.stats().burst_frames == 40);
+    assert!(r.h.stats().token_stalls > 0, "the ring ran dry: {:?}", r.h.stats());
+    assert_eq!(r.s.host_frames - before, 40);
+    r.run(50);
+    assert!(r.h.is_up(), "{:?}", r.h.stats());
+    r.h.request_diag(DIAG_ECHO, b"after").unwrap();
+    r.until("echo after the burst", 500, |r| r.h.stats().echo_replies == 2);
+    assert!(r.h.counters().free_buffers() as usize <= r.s.armed.len(), "the host never leads the slave's ring");
+}
+
+#[test]
+fn the_token_and_length_counters_wrap_and_the_session_does_not_notice() {
+    let mut r = Rig::up();
+    // more than 4096 host frames and more than 2^20 device bytes
+    let mut sent = 0u32;
+    let body = [0x5Au8; 250];
+    for _ in 0..20_000 {
+        if sent < 4300 && r.h.request_diag(DIAG_ECHO, &body).is_ok() {
+            sent += 1;
+        }
+        r.step();
+        if sent == 4300 && r.h.stats().echo_replies == 4300 {
+            break;
+        }
+    }
+    assert_eq!(r.h.stats().echo_replies, 4300, "{:?}", r.h.stats());
+    assert!(r.h.stats().tx_frames > 4096);
+    assert!(r.s.eng.stats.tx_bytes > 1 << 20);
+    assert!(r.h.is_up());
+    assert_eq!(r.h.stats().resyncs, 1, "no resync was needed");
+}
+
+#[test]
+fn a_bus_error_restarts_from_step_one() {
+    let mut r = Rig::up();
+    r.s.fail_ops = 3;
+    r.run(40);
+    assert!(r.h.stats().bus_errors >= 1);
+    r.until("up again", 3000, |r| r.h.is_up() && r.s.eng.stats.up == 2);
+}
