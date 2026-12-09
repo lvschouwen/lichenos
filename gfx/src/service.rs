@@ -1,0 +1,391 @@
+//! The gfx system service's core (#790): the protocol (`lichen-abi` `svc::gfx` v2) over the compositor, with the
+//! machine behind two small traits so every rule here runs on the host. The U-mode process (`apps/gfx-svc`) only
+//! implements `SurfMem` (SHM syscalls) and `Scanout` (the kernel's flip call) and loops on IPC.
+//!
+//! - **Surfaces are shm the service creates.** The client gets a handle without REVOKE; the service keeps the
+//!   creating one and revokes on release or when the connection ends, so a client can never pull the mapping gfx
+//!   reads. A surface's size is the shm object's (`SurfMem::create(bytes)`), with no assumption about any pool.
+//! - **Two mappings at a time.** The PMP view has two shm windows (the framebuffer pair takes the other two), so a
+//!   compose maps the surfaces it needs two at a time and paints in passes (`Compositor::compose_pass`).
+//! - **The back buffer only.** `Scanout::back` is None while a flip is pending (its window is off). A flip names the
+//!   physical rows drawn; the kernel writes them back and points scan-out at the buffer. Nothing here waits.
+//! - **Validation at the boundary:** format must be the panel one, sizes within the screen, damage inside the
+//!   surface (refused, not clipped), ids are the caller's own, and a connection holds `PER_CONN` surfaces at most.
+use crate::compose::{Compositor, Layout, Rect, SURFACES};
+use crate::frame::{Frame, HEIGHT, WIDTH};
+use lichen_abi::err;
+use lichen_abi::svc::gfx::{
+    surface_bytes, DisplayInfo, Event, PixelFormat, Reply, Request, Rotation, SurfaceInfo, DIM_MAX,
+};
+
+/// Surfaces the service holds: the shm objects it may create at once (`kcore::shm::PER_PROC_OBJECTS`).
+pub const SLOTS: usize = 4;
+/// Surfaces one connection may hold, so one app cannot take the service's room (rev-632 L3).
+pub const PER_CONN: usize = 2;
+/// Surfaces mapped at once (the view's shm windows beside the framebuffer pair).
+pub const MAPPED: usize = 2;
+/// Events queued per service; the oldest is dropped when full.
+const EVENTS: usize = 8;
+/// The panel's refresh in mHz (62.45 Hz, #322).
+pub const REFRESH_MHZ: u32 = 62_450;
+const _: () = assert!(SLOTS <= SURFACES);
+
+/// The memory behind surfaces (SHM syscalls in the process).
+pub trait SurfMem {
+    /// A new shm object of `bytes`; its key. Errno on failure (ENOMEM, ENOSPC, ...).
+    fn create(&mut self, bytes: u32) -> Result<u32, isize>;
+    /// A handle for the client to take (rights READ | WRITE | MAP, no REVOKE); its value in the service's table.
+    fn client_handle(&mut self, key: u32) -> Result<u32, isize>;
+    /// Map the object for reading (one of `MAPPED` windows); ENOSPC when none is free.
+    fn map(&mut self, key: u32) -> Result<(), isize>;
+    fn unmap(&mut self, key: u32);
+    /// Close a client handle from `client_handle` that never reached the client.
+    fn close_handle(&mut self, handle: u32);
+    /// The mapped pixels, None when not mapped.
+    fn pixels(&self, key: u32) -> Option<&[u16]>;
+    /// Revoke every client mapping and free the object.
+    fn destroy(&mut self, key: u32);
+}
+
+/// The kernel's display side.
+pub trait Scanout {
+    /// The buffer gfx may draw now (0 or 1) and its pixels (physical order, 720 per row); None while a flip is
+    /// pending.
+    fn back(&mut self) -> Option<(usize, &mut [u16])>;
+    /// Queue the flip to the buffer drawn: physical rows `first..first + rows` changed. Errno on refusal.
+    fn flip(&mut self, first: u32, rows: u32) -> Result<(), isize>;
+}
+
+/// Who is calling: the connection (kernel-assigned badge), its process id, and whether it holds the shell capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+    pub conn: u32,
+    pub pid: u32,
+    pub shell: bool,
+}
+
+impl Caller {
+    /// A caller as the kernel attests it: the connection's badge, the sender's pid and its effective capabilities
+    /// (`IpcDesc::out_badge`, `out_pid`, `out_caps`). The shell is whoever holds `cap::SHELL`; no message field can
+    /// say it, and an SD app's ceiling excludes it.
+    pub fn attested(conn: u32, pid: u32, caps: u32) -> Caller {
+        Caller { conn, pid, shell: caps & lichen_abi::manifest::cap::SHELL != 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    /// The id the client uses.
+    id: u32,
+    conn: u32,
+    pid: u32,
+    key: u32,
+    /// The client's handle, from `create` until `delivered` says it reached the client: still ours until then, so
+    /// whatever ends the surface (release, peer close, an undelivered reply) closes it.
+    client: Option<u32>,
+    /// The compositor's id for it.
+    comp: u32,
+    w: u16,
+    h: u16,
+}
+
+/// What a compose step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing to do: no damage on the back buffer, or no back buffer (a flip is pending).
+    Idle,
+    /// Composed and queued a flip over this many physical rows.
+    Flipped { rows: u32 },
+    /// A mapping or the flip was refused (errno); the damage stays and the next step retries.
+    Retry(isize),
+}
+
+pub struct Service<M: SurfMem, S: Scanout> {
+    comp: Compositor,
+    slots: [Option<Slot>; SLOTS],
+    next_id: u32,
+    /// The process the shell asked to focus that has no shown surface yet: it gets focus at its first present.
+    want_focus: Option<u32>,
+    events: [Option<(u32, Event)>; EVENTS],
+    pub mem: M,
+    pub out: S,
+}
+
+impl<M: SurfMem, S: Scanout> Service<M, S> {
+    pub fn new(mem: M, out: S) -> Self {
+        Service {
+            comp: Compositor::new().with_layout(Layout::Panel),
+            slots: [None; SLOTS],
+            next_id: 1,
+            want_focus: None,
+            events: [None; EVENTS],
+            mem,
+            out,
+        }
+    }
+
+    fn find(&self, conn: u32, id: u32) -> Option<usize> {
+        self.slots.iter().position(|s| s.is_some_and(|s| s.conn == conn && s.id == id))
+    }
+
+    /// Answer one request: the reply and the client handle that travels with it (SURFACE_CREATE only), or an errno.
+    pub fn call(&mut self, who: Caller, req: Request) -> Result<(Reply, Option<u32>), isize> {
+        match req {
+            Request::DisplayInfo => Ok((
+                Reply::Display(DisplayInfo {
+                    width: WIDTH as u16,
+                    height: HEIGHT as u16,
+                    format: PixelFormat::Rgb565Panel,
+                    rotation: Rotation::R270,
+                    refresh_mhz: REFRESH_MHZ,
+                }),
+                None,
+            )),
+            Request::SurfaceCreate { width, height, format } => self.create(who, width, height, format),
+            Request::SurfaceRelease { surface } => {
+                let i = self.find(who.conn, surface).ok_or(err::ENOENT)?;
+                self.drop_slot(i);
+                Ok((Reply::Released, None))
+            }
+            Request::Damage { surface, rect } => {
+                let s = self.find(who.conn, surface).and_then(|i| self.slots[i]).ok_or(err::ENOENT)?;
+                if !rect.inside(s.w, s.h) {
+                    return Err(err::EINVAL);
+                }
+                let r = Rect::new(rect.x as i32, rect.y as i32, rect.w as u32, rect.h as u32);
+                self.comp.damage(s.comp, s.conn, r).map_err(|_| err::ENOENT)?;
+                Ok((Reply::Damaged, None))
+            }
+            Request::Present { surface } => {
+                let s = self.find(who.conn, surface).and_then(|i| self.slots[i]).ok_or(err::ENOENT)?;
+                let frame = self.comp.present(s.comp, s.conn).map_err(|_| err::ENOENT)?;
+                self.apply_want();
+                Ok((Reply::Presented { frame }, None))
+            }
+            Request::EventPoll => Ok((Reply::Event(self.pop_event(who.conn)), None)),
+            Request::Focus { pid } => {
+                // `shell` is the kernel-attested `cap::SHELL` of this message, never a claim in it
+                if !who.shell {
+                    return Err(err::EPERM);
+                }
+                self.want_focus = (pid != 0).then_some(pid);
+                self.apply_want();
+                Ok((Reply::Focused, None))
+            }
+        }
+    }
+
+    /// The reply to `call` could not be delivered (IPC_REPLY failed, or the message could not be encoded): the client
+    /// handle that was to travel with it is closed, and a surface the reply announced is released, so a client that
+    /// disconnects mid-create cannot exhaust the handle table or the surface slots.
+    pub fn undelivered(&mut self, who: Caller, reply: &Reply, handle: Option<u32>) {
+        let mut closed = false;
+        if let Reply::Surface(info) = reply {
+            if let Some(i) = self.find(who.conn, info.surface) {
+                // `drop_slot` closes the slot's client handle
+                closed = self.slots[i].is_some_and(|s| s.client == handle);
+                self.drop_slot(i);
+            }
+        }
+        if let (Some(h), false) = (handle, closed) {
+            self.mem.close_handle(h);
+        }
+    }
+
+    /// The reply with a surface's client handle reached the client (the handle left this process): the handle is no
+    /// longer the service's to close. Until this is called, ending the surface closes it.
+    pub fn delivered(&mut self, who: Caller, reply: &Reply) {
+        if let Reply::Surface(info) = reply {
+            if let Some(s) = self.find(who.conn, info.surface).and_then(|i| self.slots[i].as_mut()) {
+                s.client = None;
+            }
+        }
+    }
+
+    fn create(&mut self, who: Caller, w: u16, h: u16, format: PixelFormat) -> Result<(Reply, Option<u32>), isize> {
+        // only the compositor's layout; the upright formats wait for a per-surface layout
+        if format != PixelFormat::Rgb565Panel || w as u32 > WIDTH || h as u32 > HEIGHT || w > DIM_MAX {
+            return Err(err::EINVAL);
+        }
+        let (stride, bytes) = surface_bytes(w, h, format).ok_or(err::EINVAL)?;
+        let mine = self.slots.iter().flatten().filter(|s| s.conn == who.conn).count();
+        let slot = self.slots.iter().position(Option::is_none);
+        let (true, Some(slot)) = (mine < PER_CONN, slot) else { return Err(err::ENOSPC) };
+        let key = self.mem.create(bytes)?;
+        let handle = match self.mem.client_handle(key) {
+            Ok(h) => h,
+            Err(e) => {
+                self.mem.destroy(key);
+                return Err(e);
+            }
+        };
+        let Ok(comp) = self.comp.create(who.conn, w as u32, h as u32) else {
+            self.mem.destroy(key);
+            return Err(err::ENOSPC);
+        };
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        self.slots[slot] = Some(Slot { id, conn: who.conn, pid: who.pid, key, client: Some(handle), comp, w, h });
+        Ok((Reply::Surface(SurfaceInfo { surface: id, stride, bytes }), Some(handle)))
+    }
+
+    fn drop_slot(&mut self, i: usize) {
+        if let Some(s) = self.slots[i].take() {
+            let _ = self.comp.release(s.comp, s.conn);
+            if let Some(h) = s.client {
+                self.mem.close_handle(h);
+            }
+            self.mem.destroy(s.key);
+            self.events.iter_mut().for_each(|e| {
+                if e.is_some_and(|(c, ev)| c == s.conn && event_surface(&ev) == s.id) {
+                    *e = None;
+                }
+            });
+        }
+    }
+
+    /// The connection `conn` ended (PEER_CLOSED): its surfaces go, and their memory is revoked.
+    pub fn peer_closed(&mut self, conn: u32) {
+        if self.slots.iter().flatten().any(|s| s.conn == conn && Some(s.pid) == self.want_focus) {
+            self.want_focus = None;
+        }
+        for i in 0..SLOTS {
+            if self.slots[i].is_some_and(|s| s.conn == conn) {
+                self.drop_slot(i);
+            }
+        }
+        self.events.iter_mut().for_each(|e| {
+            if e.is_some_and(|(c, _)| c == conn) {
+                *e = None;
+            }
+        });
+    }
+
+    /// Some PEER_CLOSED notices were lost (PEER_LOST): drop the surfaces of every connection `alive` does not vouch for.
+    pub fn peer_lost(&mut self, mut alive: impl FnMut(u32) -> bool) {
+        for i in 0..SLOTS {
+            if let Some(s) = self.slots[i].filter(|s| !alive(s.conn)) {
+                self.peer_closed(s.conn);
+            }
+        }
+    }
+
+    /// Queue an event for the client holding surface `surface` (the shell's side: place or close it). The notify bit
+    /// is the caller's to signal: it gets the connection back.
+    pub fn push_event(&mut self, conn: u32, ev: Event) -> Option<u32> {
+        self.find(conn, event_surface(&ev))?;
+        let at = self.events.iter().position(Option::is_none).unwrap_or(0);
+        self.events[at] = Some((conn, ev));
+        Some(conn)
+    }
+
+    fn pop_event(&mut self, conn: u32) -> Option<Event> {
+        let e = self.events.iter_mut().find(|e| e.is_some_and(|(c, _)| c == conn))?;
+        e.take().map(|(_, ev)| ev)
+    }
+
+    /// Give the waiting process (`want_focus`) focus once it has a shown surface: its topmost one.
+    fn apply_want(&mut self) {
+        use crate::compose::Caps;
+        let Some(pid) = self.want_focus else { return };
+        let target = self.comp.shown_top(|owner| self.slots.iter().flatten().any(|s| s.conn == owner && s.pid == pid));
+        if let Some(id) = target {
+            if self.comp.focus_to(id, Caps::SHELL).is_ok() {
+                self.want_focus = None;
+            }
+        }
+    }
+
+    /// The process that has input focus (#633): the owner of the focused surface.
+    pub fn focus_pid(&self) -> Option<u32> {
+        let conn = self.comp.focus()?;
+        self.slots.iter().flatten().find(|s| s.conn == conn).map(|s| s.pid)
+    }
+
+    /// The shell moves focus to surface `surface` of connection `conn`, with the shell capability.
+    pub fn focus_to(&mut self, shell: bool, conn: u32, surface: u32) -> Result<(), isize> {
+        use crate::compose::{Caps, Error};
+        let s = self.find(conn, surface).and_then(|i| self.slots[i]).ok_or(err::ENOENT)?;
+        let caps = if shell { Caps::SHELL } else { Caps::NONE };
+        self.comp.focus_to(s.comp, caps).map_err(|e| match e {
+            Error::NotPermitted => err::EPERM,
+            _ => err::EINVAL,
+        })
+    }
+
+    /// One serve round: compose what the back buffer has not seen and queue the flip.
+    pub fn step(&mut self) -> Step {
+        let Service { comp, slots, mem, out, .. } = self;
+        let Some((b, back)) = out.back() else { return Step::Idle };
+        if !comp.dirty(b) {
+            return Step::Idle;
+        }
+        let Some(rows) = damage_rows(comp.damage_of(b)) else {
+            comp.finish(b);
+            return Step::Idle;
+        };
+        let mut vis = [0u32; SURFACES];
+        let n = comp.visible_in_damage(b, &mut vis);
+        let key_of = |comp_id: u32| slots.iter().flatten().find(|s| s.comp == comp_id).map(|s| s.key);
+        let Some(mut frame) = Frame::new(back, WIDTH as usize) else { return Step::Retry(err::EINVAL) };
+        // the background goes in the first pass (also when no surface shows)
+        let mut first = true;
+        let mut chunks = vis[..n].chunks(MAPPED);
+        loop {
+            let chunk = chunks.next().unwrap_or(&[]);
+            let mut mapped = [None; MAPPED];
+            for (m, id) in mapped.iter_mut().zip(chunk) {
+                let Some(key) = key_of(*id) else { continue };
+                if let Err(e) = mem.map(key) {
+                    mapped.iter().flatten().for_each(|k| mem.unmap(*k));
+                    return Step::Retry(e);
+                }
+                *m = Some(key);
+            }
+            let mem_ref = &*mem;
+            comp.compose_pass(
+                b,
+                &mut frame,
+                |id| chunk.contains(&id),
+                first,
+                |id| key_of(id).and_then(|k| mem_ref.pixels(k)),
+            );
+            mapped.iter().flatten().for_each(|k| mem.unmap(*k));
+            first = false;
+            if chunks.len() == 0 {
+                break;
+            }
+        }
+        match out.flip(rows.0, rows.1) {
+            Ok(()) => {
+                comp.finish(b);
+                Step::Flipped { rows: rows.1 }
+            }
+            Err(e) => Step::Retry(e),
+        }
+    }
+}
+
+fn event_surface(e: &Event) -> u32 {
+    match *e {
+        Event::Configure { surface, .. } | Event::Close { surface } => surface,
+    }
+}
+
+/// The physical rows `(first, count)` a damage list touches: logical column x is physical row `WIDTH - 1 - x`
+/// (`to_phys`), so the rows are the columns' mirror. None for no damage.
+fn damage_rows(d: &crate::compose::Damage) -> Option<(u32, u32)> {
+    let (mut lo, mut hi) = (u32::MAX, 0u32);
+    for r in d.rects().iter().filter(|r| !r.is_empty()) {
+        let (x0, x1) = (r.x.max(0) as u32, ((r.x as i64 + r.w as i64).clamp(0, WIDTH as i64)) as u32);
+        if x0 >= x1 {
+            continue;
+        }
+        lo = lo.min(WIDTH - x1);
+        hi = hi.max(WIDTH - x0);
+    }
+    (hi > lo).then(|| (lo, hi - lo))
+}
+
+#[cfg(test)]
+mod tests;
