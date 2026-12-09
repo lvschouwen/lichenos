@@ -568,3 +568,19 @@ fn diag_bodies_name_their_kind_and_other_kinds_are_refused_and_counted() {
     s.pump();
     assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, b"c6 up s=1"))]);
 }
+
+#[test]
+fn a_picked_channel_that_cannot_be_built_still_lets_the_carrier_return_the_credit() {
+    let mut s = Sim::up();
+    let full = s.host.tx_credit(Channel::Control);
+    // the host's ERROR needs no answer: its control credit goes back as a grant, which only a frame can carry
+    s.send_ctl(Control::Error { code: 1, channel: 0xFF, detail: 0 });
+    assert_eq!(s.host.tx_credit(Channel::Control), full - 1);
+    s.eng.force_unbuildable_line(); // diag is picked, and its frame cannot be built
+    s.pump();
+    assert_eq!(
+        s.host.tx_credit(Channel::Control),
+        full,
+        "the carrier fallback delivered the grant without waiting for a heartbeat"
+    );
+}

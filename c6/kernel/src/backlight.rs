@@ -34,6 +34,11 @@ const PCR_LEDC_SCLK_CONF: usize = 0x6009_6038;
 const GPIO: usize = 0x6009_1000;
 const GPIO_ENABLE_W1TS: usize = GPIO + 0x24;
 const GPIO_FUNC0_OUT_SEL: usize = GPIO + 0x554;
+/// Per channel: the gamma RAM write data (+0x100 + 0x10 n), its range address (+0x104) and the entry count (0x180 + 4 n).
+const GAMMA_WR: usize = LEDC + 0x100;
+const GAMMA_STRIDE: usize = 0x10;
+const GAMMA_WR_ADDR: usize = 4;
+const GAMMA_CONF: usize = LEDC + 0x180;
 const IO_MUX_GPIO0: usize = 0x6009_0004;
 
 const CONF0_SIG_OUT_EN: u32 = 1 << 2;
@@ -60,6 +65,32 @@ const PINS: [usize; 2] = [15, 10];
 const BOOT: [u8; 2] = [30, 10];
 /// Two PWM periods (40 us each at 25 kHz) in SYSTIMER ticks (16 MHz).
 const SETTLE_TICKS: u64 = 2 * 640;
+
+/// 5 us in SYSTIMER ticks: IDF's workaround for the gamma RAM's write-address sync.
+const GAMMA_SYNC_TICKS: u64 = 80;
+
+fn delay(ticks: u64) {
+    let t0 = hw::systimer();
+    while hw::systimer().wrapping_sub(t0) < ticks {}
+}
+
+/// Program channel `n`'s gamma RAM as a plain duty write (IDF `ledc_duty_config`: range 0, one range in use, the left-off
+/// ranges cleared), so the duty write does not start a fade from whatever the RAM powered up with.
+fn plain_gamma(n: usize) {
+    let (wr_data, wr_addr) = (GAMMA_WR + n * GAMMA_STRIDE, GAMMA_WR + n * GAMMA_STRIDE + GAMMA_WR_ADDR);
+    for (range, word) in lv::gamma_sequence() {
+        // SAFETY: the channel's gamma write registers, in IDF's order: address, wait, data, address again, wait.
+        unsafe {
+            wr(wr_addr, range);
+            delay(GAMMA_SYNC_TICKS);
+            wr(wr_data, word);
+            wr(wr_addr, range);
+        }
+        delay(GAMMA_SYNC_TICKS);
+    }
+    // SAFETY: the channel's gamma entry count.
+    unsafe { wr(GAMMA_CONF + 4 * n, lv::GAMMA_ENTRIES_IN_USE) };
+}
 
 fn ch(n: usize, reg: usize) -> usize {
     LEDC + n * CH_STRIDE + reg
@@ -93,6 +124,7 @@ pub fn init() {
         for (n, level) in BOOT.iter().enumerate() {
             wr(ch(n, CH_CONF0), 0); // timer 0, idle level low
             wr(ch(n, CH_HPOINT), 0);
+            plain_gamma(n);
             set_duty(n, lv::duty(*level));
         }
         for (n, pin) in PINS.iter().enumerate() {
