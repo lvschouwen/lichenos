@@ -1,18 +1,42 @@
 //! The generic service client: connect, speak the right protocol version, one request and one decoded reply per call.
 //! The typed clients (`fs`, `gfx`, `input`, `system`) are thin layers over `Client::call`.
+//!
+//! **A call never waits for ever, and a service that went away is found again** (#630): every call has a timeout
+//! (`CALL_TIMEOUT_US` unless `set_timeout`), so a hung or restarting service ends in `ETIMEDOUT` instead of a blocked
+//! app. When a call ends with `EPIPE` (the service ended), `ETIMEDOUT`, `EBADF` or `EREVOKED`, the connection is
+//! dropped (its handle closed, so the service sees the client go) and the *next* call connects again, bounded like any
+//! call (SVC_CONNECT answers at once: `ENOENT` while the service is down or restarting). The failed call itself is not
+//! retried: a WRITE or RENAME that may have happened must not happen twice, so the caller decides. What the old
+//! connection held (open files, surfaces) is gone with it: the new one starts empty, and an old id answers EBADF.
 use crate::abi::calls::{self, TIMEOUT_FOREVER};
 use crate::abi::msg::{self, Payload, MSG_MAX};
 use crate::abi::{svc, sys, version};
 use crate::handle::{Endpoint, Handle, Notify};
 use crate::os::{Error, Os, Received, Result, Sys};
 
+/// The longest a call waits for its reply unless `Client::set_timeout` says otherwise: 5 s.
+pub const CALL_TIMEOUT_US: u32 = 5_000_000;
+
 /// A connection to one service.
 #[derive(Debug)]
 pub struct Client<O: Os = Sys> {
-    ep: Endpoint<O>,
+    /// None while the connection is down (the service ended or a call timed out): `call` connects again first.
+    ep: Option<Endpoint<O>>,
+    os: O,
     service: u16,
     version: u8,
     txn: u32,
+    timeout_us: u32,
+    /// The notification and bit given to `connect`, bound again by a new connection.
+    events: (u32, u32),
+}
+
+/// Whether a failed call means the connection is no use any more.
+const fn lost(e: Error) -> bool {
+    matches!(
+        e.0,
+        crate::abi::err::EPIPE | crate::abi::err::ETIMEDOUT | crate::abi::err::EBADF | crate::abi::err::EREVOKED
+    )
 }
 
 /// The protocol version both sides speak: our newest the server also has, or ENOTSUP when the ranges do not meet.
@@ -37,9 +61,28 @@ impl<O: Os> Client<O> {
             Ok(v) => negotiate(ours, ((v >> 8) as u8, v as u8))?,
             Err(_) => ours.1,
         };
+        let ep = Self::dial(os, service, notify, bit)?;
+        Ok(Client { ep: Some(ep), os, service, version, txn: 0, timeout_us: CALL_TIMEOUT_US, events: (notify, bit) })
+    }
+    fn dial(os: O, service: u16, notify: u32, bit: u32) -> Result<Endpoint<O>> {
         let h = os.int(sys::SVC_CONNECT, [service as usize, notify as usize, bit as usize, 0])?;
-        let ep = Endpoint(Handle::adopt(os, h as u32, crate::abi::rights::CONNECT));
-        Ok(Client { ep, service, version, txn: 0 })
+        Ok(Endpoint(Handle::adopt(os, h as u32, crate::abi::rights::CONNECT)))
+    }
+    /// The longest one call waits (microseconds). Never "for ever": `TIMEOUT_FOREVER` and 0 are the default.
+    pub fn set_timeout(&mut self, us: u32) {
+        self.timeout_us = if us == TIMEOUT_FOREVER || us == 0 { CALL_TIMEOUT_US } else { us };
+    }
+    /// Whether there is a live connection (false after the service ended, until the next call connects again).
+    pub fn is_connected(&self) -> bool {
+        self.ep.is_some()
+    }
+    /// The live connection, connecting again first if it was lost.
+    fn live(&mut self) -> Result<&Endpoint<O>> {
+        if self.ep.is_none() {
+            // the old handle is closed already (`call`), so its slot and its notification bit are free again
+            self.ep = Some(Self::dial(self.os, self.service, self.events.0, self.events.1)?);
+        }
+        self.ep.as_ref().ok_or(Error::NOENT)
     }
     pub fn service(&self) -> u16 {
         self.service
@@ -47,8 +90,8 @@ impl<O: Os> Client<O> {
     pub fn version(&self) -> u8 {
         self.version
     }
-    pub fn endpoint(&self) -> &Endpoint<O> {
-        &self.ep
+    pub fn endpoint(&self) -> Option<&Endpoint<O>> {
+        self.ep.as_ref()
     }
     fn next_txn(&mut self) -> u32 {
         self.txn = self.txn.wrapping_add(1).max(1);
@@ -65,7 +108,17 @@ impl<O: Os> Client<O> {
         let txn = self.next_txn();
         let mut out = [0u8; MSG_MAX];
         let n = msg::encode_at(req, self.version, txn, &mut out)?;
-        let r = self.ep.call(&out[..n], &mut buf[..], TIMEOUT_FOREVER)?;
+        let timeout = self.timeout_us;
+        let r = match self.live()?.call(&out[..n], &mut buf[..], timeout) {
+            Ok(r) => r,
+            Err(e) => {
+                if lost(e) {
+                    // dropping the endpoint closes the handle: the service hears the client go (PEER_CLOSED)
+                    self.ep = None;
+                }
+                return Err(e);
+            }
+        };
         let buf: &'b [u8; MSG_MAX] = buf;
         match Self::decode_reply::<Rp>(buf, &r, txn, req.op()) {
             Ok(p) => Ok((p, r)),
@@ -88,7 +141,7 @@ impl<O: Os> Client<O> {
 
     fn close_received(&self, r: &Received) {
         if r.handle != 0 {
-            drop(Handle::adopt(self.ep.handle().os(), r.handle, 0));
+            drop(Handle::adopt(self.os, r.handle, 0));
         }
     }
 

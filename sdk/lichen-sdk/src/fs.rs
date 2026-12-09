@@ -5,6 +5,11 @@ use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::fs::{Reply, Request};
 use crate::abi::svc::id;
 use crate::client::Client;
+
+/// The longest one fs call waits: a card transfer is bounded by the kernel at about 0.8 s, a request may need a few, and
+/// the service answers in order (#630). Past it the call is `ETIMEDOUT`, the connection is dropped and the next call
+/// connects again; open files are gone with it (`Client`).
+pub const CALL_TIMEOUT_US: u32 = 8_000_000;
 use crate::os::{Error, Os, Result, Sys};
 
 use crate::abi::svc::fs::{fit_name, DirEntry};
@@ -55,7 +60,9 @@ pub struct Fs<O: Os = Sys> {
 
 impl<O: Os> Fs<O> {
     pub fn connect(os: O) -> Result<Self> {
-        Ok(Fs { c: Client::connect(os, id::FS, None)? })
+        let mut c = Client::connect(os, id::FS, None)?;
+        c.set_timeout(CALL_TIMEOUT_US);
+        Ok(Fs { c })
     }
     fn call<'b>(&mut self, req: &Request<'_>, buf: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
         self.c.call_plain::<_, Reply>(req, buf)
@@ -304,5 +311,81 @@ mod tests {
         let e = fs.read_dir(d).unwrap().unwrap();
         assert_eq!((e.name(), e.size, e.kind), ("a.txt", 3, FileKind::File));
         assert!(fs.read_dir(d).unwrap().is_none());
+    }
+
+    /// A restartable one-file server: each life numbers its ids from 1 and knows nothing of the last one's.
+    fn life(os: &MockOs) {
+        let mut n = 0u32;
+        os.serve(id::FS, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::Open { .. } => {
+                    n += 1;
+                    reply(&h, &Reply::Opened { file: n }, None)
+                }
+                Request::Read { file, .. } if file <= n => reply(&h, &Reply::Data { data: b"ok" }, None),
+                _ => error(&h, crate::abi::err::EBADF),
+            }
+        });
+    }
+
+    #[test]
+    fn every_call_is_bounded_and_never_waits_for_ever() {
+        let os = MockOs::new();
+        life(&os);
+        let mut fs = Fs::connect(&os).unwrap();
+        fs.open("/sd/a", open::READ).unwrap();
+        assert_eq!(os.last_timeout(), Some(CALL_TIMEOUT_US));
+        assert_ne!(os.last_timeout(), Some(crate::abi::calls::TIMEOUT_FOREVER));
+    }
+
+    #[test]
+    fn a_dead_service_is_an_error_at_once_and_a_restarted_one_is_found_again() {
+        let os = MockOs::new();
+        life(&os);
+        let mut fs = Fs::connect(&os).unwrap();
+        let f = fs.open("/sd/a", open::READ).unwrap();
+        let mut b = [0u8; 8];
+        assert_eq!(fs.read(f, &mut b), Ok(2));
+        let open_before = os.open_count();
+        // the service ends: the call in flight answers EPIPE, and so does nothing else for ever
+        os.fail_next_ipc(Error(crate::abi::err::EPIPE));
+        assert_eq!(fs.read(f, &mut b), Err(Error(crate::abi::err::EPIPE)));
+        assert!(os.open_count() < open_before, "the dead connection's handle is closed");
+        os.unserve(id::FS);
+        // down: every call is an error without a wait (the reconnect answers ENOENT), as often as it is asked
+        for _ in 0..5 {
+            assert_eq!(fs.open("/sd/a", open::READ), Err(Error::NOENT));
+            assert_eq!(fs.stat("/sd/a").unwrap_err(), Error::NOENT);
+        }
+        // it comes back: the next call connects again and works; the old file id belongs to the old life
+        life(&os);
+        let g = fs.open("/sd/a", open::READ).unwrap();
+        assert_eq!(fs.read(g, &mut b), Ok(2));
+        assert_eq!(fs.read(FileId(7), &mut b), Err(Error::BADF), "an id of the old life is not valid");
+        assert_eq!(os.open_count(), open_before, "one connection again, nothing leaked");
+    }
+
+    #[test]
+    fn a_timeout_drops_the_connection_and_the_failed_call_is_not_repeated() {
+        let os = MockOs::new();
+        let calls = Rc::new(RefCell::new(0u32));
+        let c2 = calls.clone();
+        os.serve(id::FS, move |_, bytes| {
+            let (h, _) = msg::decode::<Request>(bytes).unwrap();
+            *c2.borrow_mut() += 1;
+            reply(&h, &Reply::Written { len: 1 }, None)
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        os.fail_next_ipc(Error::TIMEDOUT);
+        assert_eq!(fs.write(FileId(1), b"x"), Err(Error::TIMEDOUT));
+        assert_eq!(
+            *calls.borrow(),
+            0,
+            "the server never saw the timed-out call, and it is not sent again behind the caller's back"
+        );
+        // the next call is a fresh connection
+        assert_eq!(fs.write(FileId(1), b"x"), Ok(1));
+        assert_eq!(*calls.borrow(), 1);
     }
 }
