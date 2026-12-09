@@ -144,7 +144,6 @@ mod bringup_iso;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_life;
 // #793: the KCOLD boot install and the cold-call table (slot-boot images).
-#[cfg(feature = "kcold")]
 mod kcold;
 // #793: the KCOLD probe rows (check-a: they need the PSRAM rows' PSRAM and core 1 up).
 #[cfg(all(feature = "esp32p4", feature = "check"))]

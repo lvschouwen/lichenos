@@ -277,6 +277,9 @@ pub fn parse<'a>(f: &'a [u8], s: &Slot) -> Result<Elf<'a>, ElfError> {
 }
 
 /// The bytes of the non-alloc section `.lichen.manifest`.
+// inline(always): its one caller `parse` is inlined into `load`, which the kernel runs as cold code (KCOLD, #793); out of line it
+// would stay in the loaded image.
+#[inline(always)]
 fn manifest_section(f: &[u8]) -> Result<&[u8], ElfError> {
     let shoff = r32(f, 32)? as u64;
     let (shentsize, shnum, shstrndx) = (r16(f, 46)? as u64, r16(f, 48)? as u64, r16(f, 50)? as u64);

@@ -2,7 +2,7 @@
 """Pack the system image bundle and generate the kernel's SYSTEM_IMAGES table (#782, ADR-001 section 3).
 
     sysbundle.py table  <spec.json> <elf-dir> <table.bin>
-    sysbundle.py pack   <spec.json> <elf-dir> <kernel.bin> <slot.bin>
+    sysbundle.py pack   <spec.json> <elf-dir> <kernel.bin> <slot.bin> [<kcold.blob>]
     sysbundle.py empty  <table.bin>
     sysbundle.py place  <n>                  (prints "text data text_len data_len" of system place n, absolute addresses)
     sysbundle.py places                      (prints the number of system places)
@@ -223,6 +223,20 @@ def slot_image(kernel: bytes, images: list) -> bytes:
     return kernel.ljust(BUNDLE_OFFSET, b"\xff") + bundle_bytes(images)
 
 
+# Where the KCOLD blob sits in the slot (kcore kcold::SLOT_OFFSET, tools/kcold_pack.py; test_kcold_pack pins it).
+KCOLD_SLOT_OFFSET = BUNDLE_END_MAX
+KCOLD_SLOT_MAX = 0x40100
+
+
+def with_blob(slot: bytes, blob: bytes) -> bytes:
+    """The slot image (kernel, then the bundle if any) with the KCOLD blob at its offset: 0xFF between, nothing past the slot."""
+    if len(slot) > KCOLD_SLOT_OFFSET:
+        raise PackError(f"the slot image ends at {len(slot):#x}, past the KCOLD blob's offset {KCOLD_SLOT_OFFSET:#x}")
+    if not blob or len(blob) > KCOLD_SLOT_MAX or KCOLD_SLOT_OFFSET + len(blob) > SLOT_SIZE:
+        raise PackError(f"the KCOLD blob is {len(blob)} bytes: it must fit the slot above {KCOLD_SLOT_OFFSET:#x}")
+    return slot.ljust(KCOLD_SLOT_OFFSET, b"\xff") + blob
+
+
 # The line the real service supervisor (kernel/src/prod/svc.rs `may_confirm_good`) prints when it withholds GOOD. It
 # exists only in an image whose `confirm_good` asks the health window; the stand-in `svc` of the images without
 # services (test-apps, c6-dev) does not have it, so its presence is the gate's marker (#791).
@@ -289,11 +303,14 @@ def main(argv: list) -> int:
             imgs = load_images(pathlib.Path(argv[2]), pathlib.Path(argv[3]))
             layout(imgs)
             pathlib.Path(argv[4]).write_bytes(table_bytes(imgs))
-        elif argv[1:2] == ["pack"] and len(argv) == 6:
+        elif argv[1:2] == ["pack"] and len(argv) in (6, 7):
             imgs = load_images(pathlib.Path(argv[2]), pathlib.Path(argv[3]))
             kernel = pathlib.Path(argv[4]).read_bytes()
             layout(imgs)
-            pathlib.Path(argv[5]).write_bytes(slot_image(kernel, imgs))
+            slot = slot_image(kernel, imgs)
+            if len(argv) == 7:  # the optional KCOLD blob (#793)
+                slot = with_blob(slot, pathlib.Path(argv[6]).read_bytes())
+            pathlib.Path(argv[5]).write_bytes(slot)
         else:
             print(__doc__, file=sys.stderr)
             return 2

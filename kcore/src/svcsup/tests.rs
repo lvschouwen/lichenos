@@ -171,7 +171,7 @@ fn only_deterministic_image_checks_fail_a_service_for_good() {
     for f in [FlashRead, NoStaging, NoBundle, HashMismatch] {
         assert_eq!(retry_of(f), Retry::Backoff, "{f:?} can be a bad read");
     }
-    for f in [OutsideBundle, NoPlace, Elf, Manifest] {
+    for f in [OutsideBundle, NoPlace, Elf, Manifest, ColdNotReady] {
         assert_eq!(retry_of(f), Retry::ForBoot, "{f:?} fails again on the same bytes");
     }
 }
