@@ -10,7 +10,7 @@
 //! - **Restarts** (`poll`, once per serve round): `kcore::svcsup` says what is due; one OP_START per call, never a wait
 //!   (invariant 12). "Not yet" (the place is not reaped, the heap block waits for the scrub, the flash is busy) defers
 //!   the start without spending a restart.
-//! - **A load-ram boot has no slot** (no BootInfo): no services (ADR Q6). The prod table is empty until #630.
+//! - **A load-ram boot has no slot** (no BootInfo): no services (ADR Q6). Prod's table is the gfx service alone (#803); the others come with #630.
 use crate::global::Global;
 use crate::kprintln;
 use crate::reaper::{self, StartError};

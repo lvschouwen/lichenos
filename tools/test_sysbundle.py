@@ -150,6 +150,52 @@ class HealthGate(unittest.TestCase):
         self.assertEqual(sb.main(["x", "table", str(d / "spec.json"), str(d), str(d / "t.bin")]), 0)
 
 
+class ProdBundle(unittest.TestCase):
+    """#803: the prod system bundle is gfx-svc alone, pinned; its table needs the health gate in the image."""
+
+    ROOT = pathlib.Path(__file__).resolve().parent.parent
+    SPEC = ROOT / "apps" / "sys-prod.json"
+
+    def spec(self):
+        return json.loads(self.SPEC.read_text())
+
+    def test_the_prod_bundle_is_the_gfx_service_alone(self):
+        self.assertEqual(
+            self.spec()["images"],
+            [dict(elf="sys-gfx-svc.elf", role="service", service=4, window="system", place=1, restart="backoff")],
+        )
+
+    def test_the_gfx_service_id_is_the_abis(self):
+        import re
+        abi = (self.ROOT / "abi" / "src" / "svc" / "mod.rs").read_text()
+        self.assertEqual(int(re.search(r"pub const GFX: u16 = (\d+);", abi).group(1)), self.spec()["images"][0]["service"])
+
+    def test_no_stand_in_is_in_the_prod_spec(self):
+        names = [e["elf"] for e in self.spec()["images"]]
+        self.assertFalse([n for n in names if "echo" in n or "rogue" in n], names)
+
+    def table(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        e = self.spec()["images"][0]
+        (d / e["elf"]).write_bytes(elf(e["place"], manifest("gfx-svc")))
+        (d / "spec.json").write_text(json.dumps(self.spec()))
+        imgs = sb.load_images(d / "spec.json", d)
+        sb.layout(imgs)
+        return sb.table_bytes(imgs), d
+
+    def test_the_generator_accepts_the_prod_spec_and_the_table_has_one_required_service(self):
+        t, _ = self.table()
+        self.assertEqual(sb.table_roles(t), [1])
+        self.assertEqual(t[12:16], b"gfx-")
+
+    def test_a_prod_image_with_that_table_needs_the_gate(self):
+        t, d = self.table()
+        kernel = b"\xe9" + bytes(50) + t + bytes(20)
+        for body, want in ((kernel, 1), (kernel + sb.GATE_TEXT, 0)):
+            (d / "k.bin").write_bytes(body)
+            self.assertEqual(sb.main(["x", "check-prod-image", str(d / "k.bin")]), want)
+
+
 class Embedded(unittest.TestCase):
     """M1: the lock reads the table inside the kernel image, whatever side file or names say."""
 

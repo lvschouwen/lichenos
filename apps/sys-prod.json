@@ -1,0 +1,3 @@
+{"images": [
+  {"elf": "sys-gfx-svc.elf", "role": "service", "service": 4, "window": "system", "place": 1, "restart": "backoff"}
+]}

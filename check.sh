@@ -160,7 +160,7 @@ if [ "$found" -ne 9 ]; then
   echo "guard self-test failed: the check images show $found of 9 check-only markers" >&2
   exit 1
 fi
-leak=$(check_only target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.bin)
+leak=$(check_only target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.bin; check_only target/lichen/esp32p4/kernel-prod.elf target/lichen/esp32p4/kernel-prod.bin)
 if [ -n "$leak" ]; then
   echo "prod image contains check-only code: $leak" >&2
   exit 1
@@ -189,7 +189,7 @@ if ! grep -Eq "$probe_syms" <<<"$probe_nm"; then
   echo "guard self-test failed: the probe-622 image has none of the probe symbols" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c; do
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c; do
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -E "$probe_syms" <<<"$k_nm"; then
     echo "probe-622 symbols in $k.elf" >&2
@@ -205,7 +205,7 @@ if ! grep -Eq "$hb_syms" <<<"$hb_nm" || ! grep -aq 'health bench' target/lichen/
   echo "guard self-test failed: the health-bench image shows no bench symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c; do
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c; do
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -E "$hb_syms" <<<"$k_nm" || grep -aq 'health bench' target/lichen/esp32p4/$k.bin; then
     echo "health-bench code in $k" >&2
@@ -221,7 +221,7 @@ if ! grep -q "$ct_syms" <<<"$ct_nm" || ! grep -aq 'crash test' target/lichen/esp
   echo "guard self-test failed: the crash-test image shows no crash-test symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-health-bench kernel-display-bench kernel-gfx-bench kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-health-bench kernel-display-bench kernel-gfx-bench kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -q "$ct_syms" <<<"$k_nm" || grep -aq 'crash test' target/lichen/esp32p4/$k.bin; then
@@ -237,7 +237,7 @@ if ! grep -aq "$ctl_text" target/lichen/esp32p4/kernel-crash-test-late.bin || gr
   echo "guard self-test failed: the crash-test-late image lacks its own row text or carries the early one" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench; do
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench; do
   if grep -aq "$ctl_text" target/lichen/esp32p4/$k.bin; then
     echo "crash-test-late code in $k" >&2
     exit 1
@@ -254,7 +254,7 @@ if ! grep -q "$db_syms" <<<"$db_nm" || ! grep -aq "$db_text" target/lichen/esp32
   echo "guard self-test failed: the display-bench image shows no stop_bench symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-gfx-bench \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-gfx-bench \
   kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
@@ -278,7 +278,7 @@ for g in kernel-gfx-bench kernel-gfx-bench-l2-64; do
     exit 1
   fi
 done
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench \
   kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
@@ -299,7 +299,7 @@ if ! grep -Eq "$c6_syms" <<<"$c6_nm" || ! grep -aq "$c6_text" target/lichen/esp3
   echo "guard self-test failed: the c6-dev image shows no c6 dev symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
   kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-sys-dev kernel-kcold-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
@@ -326,7 +326,7 @@ if ! grep -q 'compositor::poll' <<<"$cb_nm" ||
   echo "guard self-test failed: kernel-compositor-bench shows no compositor::poll symbol, or no text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
   kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
@@ -348,7 +348,7 @@ if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aq "$sd_text" target/lichen/esp3
   echo "guard self-test failed: the sys-dev image shows no settings dev symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
   kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
@@ -393,7 +393,7 @@ if ! grep -Eq "$lb_syms" <<<"$lb_nm" || ! grep -aq "$lb_text" target/lichen/esp3
   echo "guard self-test failed: the c6-link-bench image shows no link host symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
   kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
@@ -404,24 +404,39 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
 done
 echo "c6-link-bench: only in kernel-c6-link-bench"
 
-step "the system stand-ins stay out of prod and every other image (#782)"
-# The prod table is EMPTY until #630: the stand-ins (echo-svc, rogue-svc) exist only as entries of the sys-bench table
-# and as images in its slot bundle, never in a kernel. The table's names are the marker: kernel-sys-bench has them, no
-# other image has any, and the one prod table (sysimg-prod.bin) is a header with no entries (12 bytes, count 0).
-si_text='echo-svc|rogue-svc|gfx-svc'
-if ! grep -aEq "$si_text" target/lichen/esp32p4/kernel-sys-bench.bin; then
+step "the system stand-ins stay out of prod and every other image (#782, #803)"
+# The test stand-ins (echo-svc, rogue-svc) exist only as entries of the sys-bench tables and as images in their slot
+# bundles, never in any other kernel, prod included. The one real service in a table besides the benches is prod's gfx-svc
+# (#803, apps/sys-prod.json): kernel-prod.bin has it, no other kernel but the sys-bench ones does (kernel.bin, the load-ram prod, has the empty table). The names are the markers.
+si_text='echo-svc|rogue-svc'
+if ! grep -aEq "$si_text" target/lichen/esp32p4/kernel-sys-bench.bin || ! grep -aq 'gfx-svc' target/lichen/esp32p4/kernel-sys-bench.bin; then
   echo "guard self-test failed: kernel-sys-bench.bin does not carry its stand-in table" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+if ! grep -aq 'gfx-svc' target/lichen/esp32p4/kernel-prod.bin; then
+  echo "guard self-test failed: the prod slot kernel does not carry its gfx-svc table" >&2
+  exit 1
+fi
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
   kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
   if grep -aEq "$si_text" target/lichen/esp32p4/$k.bin; then
     echo "system stand-in in $k" >&2
     exit 1
   fi
+  if [ $k != kernel-prod ] && grep -aq 'gfx-svc' target/lichen/esp32p4/$k.bin; then
+    echo "the gfx-svc table is prod's alone, not $k's" >&2
+    exit 1
+  fi
 done
-if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\0\0'); then
-  echo "the prod system image table is not empty" >&2
+# The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
+# prod's is exactly one entry, the gfx service (84-byte entries: 12 + 84 = 96 bytes, count 1, name gfx-svc, role service).
+if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
+  echo "the empty system image table is not empty" >&2
+  exit 1
+fi
+if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 96 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\1\0') ||
+  ! cmp -s <(head -c 19 target/lichen/esp32p4/sysimg-prod.bin | tail -c 7) <(printf 'gfx-svc'); then
+  echo "the prod system image table is not the gfx service alone" >&2
   exit 1
 fi
 # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
@@ -435,7 +450,7 @@ fi
 mapfile -t kernels < <(ls target/lichen/esp32p4/kernel*.bin | grep -v '\.slot\.bin$')
 [ ${#kernels[@]} -ge 14 ] || { echo "guard self-test failed: only ${#kernels[@]} kernel images found" >&2; exit 1; }
 python3 -I tools/sysbundle.py check-prod-image "${kernels[@]}"
-python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/kernel.bin
+python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/kernel.bin target/lichen/esp32p4/kernel-prod.bin
 for k in kernel-c6-dev kernel-health-bench; do
   rc=0; python3 -I tools/sysbundle.py gate-image target/lichen/esp32p4/$k.bin 2>/dev/null || rc=$?
   [ $rc -eq 1 ] || { echo "guard self-test failed: gate-image must refuse $k (stand-in svc, exit 1, got $rc)" >&2; exit 1; }
@@ -446,7 +461,11 @@ python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel-sys-bench.el
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-sys-bench.slot.bin
 # #802: the kcold slot image the packer really wrote passes the bench's slot rule (the blob mirror is tested on a packer fixture too)
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin
-echo "system stand-ins: only in kernel-sys-bench (prod table empty), health gate in prod and sys-bench"
+# prod's flashable slot image (#803): its kernel part is checked as a prod image (the bundle follows at 0x40000), and the
+# bench's own check of a slot image (bundle header, bounds) accepts it
+python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel-prod.elf target/lichen/esp32p4/kernel-prod.slot.bin
+cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-prod.slot.bin
+echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc alone), health gate in prod and sys-bench"
 
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.
@@ -455,7 +474,7 @@ if ! grep -aq "$hs_text" target/lichen/esp32p4/kernel-check-b.bin; then
   echo "guard self-test failed: kernel-check-b.bin has no hostile row text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
+for k in kernel kernel-prod kernel-check-a kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
   kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
   if grep -aq "$hs_text" target/lichen/esp32p4/$k.bin; then
     echo "hostile suite in $k" >&2
@@ -469,7 +488,7 @@ step "each image wants its own L2 line (#701, 689-review-trunk L1, review-701 L7
 # 128 B; only kernel-gfx-bench-l2-64 wants 64 B. Differing bytes alone could be feature-hash noise.
 want128='want 256 KB / 128 B lines'
 want64='want 256 KB / 64 B lines'
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench; do
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench; do
   b=target/lichen/esp32p4/$k.bin
   if [ $k = kernel-gfx-bench-l2-64 ]; then have=$want64; lack=$want128; else have=$want128; lack=$want64; fi
   if ! grep -aqF "$have" "$b" || grep -aqF "$lack" "$b"; then
@@ -483,12 +502,12 @@ step "the KCOLD slot image carries the blob its own descriptor names (#793)"
 python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin target/lichen/esp32p4/kernel-kcold-bench.elf
 
 step "image check (RAM-only, inside the limits), both profiles"
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
   kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
-  if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
+  if [ $k = kernel ] || [ $k = kernel-prod ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
     [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] ||
     [ $k = kernel-sys-dev ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ] || [ $k = kernel-kcold-bench ]; then limit=(--prod); fi
   # a slot-boot profile carries its cold code in the slot blob, not in the image (#793); it is slot-booted, so no --ram-run
@@ -544,7 +563,7 @@ for img in target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel-check-a
   "$SYSROOT_BIN/llvm-size" "$img"
 done
 # The load window is every image's limit (#720, #740: 0x4FF01000..0x4FF3ABD0; the ld ASSERTs and check_image enforce it)
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test \
+for k in kernel kernel-prod kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test \
   kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench; do
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x39BD0 = 236496, #740)"
 done
