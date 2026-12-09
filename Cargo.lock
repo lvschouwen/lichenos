@@ -275,6 +275,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-c6-sdio"
+version = "0.1.0"
+dependencies = [
+ "lichen-link",
+]
+
+[[package]]
 name = "lichen-fs"
 version = "0.1.0"
 dependencies = [
@@ -316,6 +323,14 @@ name = "lichen-link"
 version = "0.1.0"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "lichen-link-host"
+version = "0.1.0"
+dependencies = [
+ "lichen-c6-sdio",
+ "lichen-link",
 ]
 
 [[package]]
