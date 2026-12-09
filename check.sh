@@ -469,7 +469,7 @@ cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir be
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin
 # prod's flashable slot image (#803): its kernel part is checked as a prod image (the bundle follows at 0x40000), and the
 # bench's own check of a slot image (bundle header, bounds) accepts it
-python3 -I tools/check_image.py --prod target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.slot.bin
+python3 -I tools/check_image.py --prod --kcold target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel.slot.bin
 echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc alone), health gate in prod and sys-bench"
 
