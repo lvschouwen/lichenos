@@ -148,7 +148,7 @@ done
 for app in worker rogue; do
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
-for app in echo-svc rogue-svc gfx-svc; do # the #782 stand-ins and the #790 gfx service, linked in the system window
+for app in echo-svc rogue-svc gfx-svc fs-svc; do # the #782 stand-ins, the #790 gfx service and the #630 fs service, linked in the system window
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
