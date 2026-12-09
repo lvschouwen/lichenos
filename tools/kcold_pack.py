@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Build the KCOLD blob from a linked kernel ELF (#793, kcore/src/kcold.rs is the format's other side).
+
+    kcold_pack.py blob  <kernel.elf> <blob.bin> [<desc.bin>]   dump .text.kcold into a blob (+ the 48-byte descriptor)
+    kcold_pack.py patch <kernel.elf> <desc.bin> <out.elf>      write the descriptor into the ELF's .lichen.kcold section
+    kcold_pack.py check <blob.bin>                             parse and verify a blob
+
+The blob is a 256-byte header (magic LKCD, version, entry count, body length, SHA-256 of the header with its hash field
+zeroed followed by the body, a table of entry offsets) and the body, the bytes of `.text.kcold`. Entries are the symbols
+`__kcold_entry_<n>` (n = the call table id, from 0 without gaps): their offsets into the section. An ELF whose section is
+empty has no cold code: `blob` prints that and writes nothing, and the descriptor stays all zero.
+
+The descriptor (48 bytes, section `.lichen.kcold` of the kernel image): magic LKCH, the blob length, the blob's SHA-256. It
+is patched in after the link, because the hash is of code linked against that very image.
+"""
+import hashlib
+import struct
+import sys
+
+MAGIC = b"LKCD"
+VERSION = 1
+HEADER_LEN = 256
+MAX_ENTRIES = 32
+BODY_MAX = 256 * 1024
+OFF_SHA = 16
+OFF_TABLE = 48
+DESC_MAGIC = b"LKCH"
+DESC_LEN = 48
+SECTION = b".text.kcold"
+DESC_SECTION = b".lichen.kcold"
+
+
+class PackError(Exception):
+    pass
+
+
+def _digest(header: bytes, body: bytes) -> bytes:
+    h = hashlib.sha256()
+    h.update(header[:OFF_SHA] + bytes(32) + header[OFF_SHA + 32:HEADER_LEN])
+    h.update(body)
+    return h.digest()
+
+
+def build_blob(body: bytes, entries: list) -> bytes:
+    if not body or len(body) > BODY_MAX:
+        raise PackError(f"the cold body is {len(body)} bytes, want 1..{BODY_MAX}")
+    if not entries or len(entries) > MAX_ENTRIES:
+        raise PackError(f"{len(entries)} entries, want 1..{MAX_ENTRIES}")
+    for e in entries:
+        if e % 2 or not 0 <= e < len(body):
+            raise PackError(f"entry offset {e:#x} is odd or outside the body")
+    h = bytearray(HEADER_LEN)
+    h[:4] = MAGIC
+    struct.pack_into("<HHI", h, 4, VERSION, len(entries), len(body))
+    for i, e in enumerate(entries):
+        struct.pack_into("<I", h, OFF_TABLE + 4 * i, e)
+    h[OFF_SHA:OFF_SHA + 32] = _digest(bytes(h), body)
+    return bytes(h) + body
+
+
+def descriptor(blob: bytes) -> bytes:
+    return DESC_MAGIC + struct.pack("<I", len(blob)) + bytes(8) + hashlib.sha256(blob).digest()
+
+
+def parse_blob(blob: bytes) -> list:
+    """The entry offsets of a verified blob; PackError on any bad shape (the same rules as kcore::kcold::parse)."""
+    if len(blob) < HEADER_LEN or blob[:4] != MAGIC:
+        raise PackError("not a kcold blob")
+    ver, n, length = struct.unpack_from("<HHI", blob, 4)
+    if ver != VERSION or not 1 <= n <= MAX_ENTRIES:
+        raise PackError("bad version or entry count")
+    if any(blob[12:OFF_SHA]) or any(blob[OFF_TABLE + 4 * n:HEADER_LEN]):
+        raise PackError("reserved header bytes are not zero")
+    if not 1 <= length <= BODY_MAX or len(blob) != HEADER_LEN + length:
+        raise PackError("bad body length")
+    entries = list(struct.unpack_from(f"<{n}I", blob, OFF_TABLE))
+    if any(e % 2 or e >= length for e in entries):
+        raise PackError("bad entry offset")
+    if _digest(blob[:HEADER_LEN], blob[HEADER_LEN:]) != blob[OFF_SHA:OFF_SHA + 32]:
+        raise PackError("hash mismatch")
+    return entries
+
+
+def elf_parts(d: bytes):
+    """(sections {name: (offset, size, addr)}, symbols {name: value}) of an ELF32 LE."""
+    if d[:4] != b"\x7fELF" or d[4] != 1 or d[5] != 1:
+        raise PackError("not a little-endian ELF32")
+    shoff, = struct.unpack_from("<I", d, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x2E)
+    raw = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
+    names = raw[shstrndx][4]
+
+    def cstr(base, off):
+        return d[base + off:d.index(b"\0", base + off)]
+
+    secs, syms = {}, {}
+    for sh_name, typ, _fl, addr, off, size, link, *_ in raw:
+        secs[cstr(names, sh_name)] = (off, size, addr, typ)
+        if typ == 2:
+            stroff = raw[link][4]
+            for i in range(size // 16):
+                st_name, st_value, *_ = struct.unpack_from("<IIIBBH", d, off + 16 * i)
+                syms[cstr(stroff, st_name)] = st_value
+    return secs, syms
+
+
+def blob_from_elf(d: bytes):
+    """(blob, descriptor) of the ELF's cold code, or None when `.text.kcold` is empty or absent."""
+    secs, syms = elf_parts(d)
+    sec = secs.get(SECTION)
+    if not sec or not sec[1]:
+        return None
+    off, size, addr, _typ = sec
+    entries = []
+    while f"__kcold_entry_{len(entries)}".encode() in syms:
+        entries.append(syms[f"__kcold_entry_{len(entries)}".encode()] - addr)
+    blob = build_blob(d[off:off + size], entries)
+    return blob, descriptor(blob)
+
+
+def patch_descriptor(d: bytes, desc: bytes) -> bytes:
+    secs, _ = elf_parts(d)
+    sec = secs.get(DESC_SECTION)
+    if not sec or sec[1] != DESC_LEN:
+        raise PackError(f"the ELF has no {DESC_SECTION.decode()} section of {DESC_LEN} bytes")
+    out = bytearray(d)
+    out[sec[0]:sec[0] + DESC_LEN] = desc
+    return bytes(out)
+
+
+def main(argv):
+    try:
+        if argv[1:2] == ["blob"] and len(argv) in (4, 5):
+            r = blob_from_elf(open(argv[2], "rb").read())
+            if r is None:
+                print("kcold_pack: .text.kcold is empty: no cold code, no blob")
+                return 0
+            open(argv[3], "wb").write(r[0])
+            if len(argv) == 5:
+                open(argv[4], "wb").write(r[1])
+            print(f"kcold_pack: blob {len(r[0])} bytes, sha256 {hashlib.sha256(r[0]).hexdigest()}")
+        elif argv[1:2] == ["patch"] and len(argv) == 5:
+            open(argv[4], "wb").write(patch_descriptor(open(argv[2], "rb").read(), open(argv[3], "rb").read()))
+        elif argv[1:2] == ["check"] and len(argv) == 3:
+            print(f"kcold_pack: ok, {len(parse_blob(open(argv[2], 'rb').read()))} entries")
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (PackError, OSError, struct.error, ValueError) as e:
+        print(f"kcold_pack: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

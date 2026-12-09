@@ -449,3 +449,45 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KcoldTests(unittest.TestCase):
+    """#793: cold code only in a slot-boot image, and only inside KCOLD."""
+
+    def with_sections(self, secs):
+        old = ci.elf_sections_and_symbols
+        ci.elf_sections_and_symbols = lambda d: (secs, {})
+        try:
+            return ci.check_kcold_bytes(b"", self.allowed)
+        finally:
+            ci.elf_sections_and_symbols = old
+
+    allowed = False
+
+    def test_an_empty_section_is_clean_everywhere(self):
+        for allowed in (False, True):
+            self.allowed = allowed
+            self.assertEqual(self.with_sections([(b".text.kcold", 1, 6, ci.KCOLD_BASE, 0)]), [])
+            self.assertEqual(self.with_sections([(b".text", 1, 6, 0x4FF01000, 100)]), [])
+
+    def test_cold_code_in_a_load_ram_image_is_refused(self):
+        self.allowed = False
+        errs = self.with_sections([(b".text.kcold", 1, 6, ci.KCOLD_BASE, 4096)])
+        self.assertEqual(len(errs), 1)
+        self.assertIn("cannot boot from a slot blob", errs[0])
+
+    def test_a_slot_image_keeps_the_section_inside_kcold(self):
+        self.allowed = True
+        self.assertEqual(self.with_sections([(b".text.kcold", 1, 6, ci.KCOLD_BASE, ci.KCOLD_LEN)]), [])
+        for addr, size in [(ci.KCOLD_BASE - 4, 8), (ci.KCOLD_BASE, ci.KCOLD_LEN + 4), (0x4FF01000, 16)]:
+            self.assertTrue(self.with_sections([(b".text.kcold", 1, 6, addr, size)]), f"{addr:#x} {size}")
+
+    def test_kcold_matches_the_memory_map_and_the_link_script(self):
+        import pathlib
+
+        ld = (pathlib.Path(__file__).resolve().parent.parent / "kernel" / "link-esp32p4.ld").read_text()
+        self.assertIn(f"__kcold_base = {ci.KCOLD_BASE:#x}", ld)
+        self.assertIn(f"__kcold_limit = {ci.KCOLD_BASE + ci.KCOLD_LEN:#x}", ld)
+        src = (pathlib.Path(__file__).resolve().parent.parent / "kcore" / "src" / "palloc.rs").read_text()
+        self.assertIn("pub const KCOLD: (usize, usize) = (0x24_0000, 0x4_0000);", src)
+        self.assertEqual(ci.KCOLD_BASE, 0x4800_0000 + 0x24_0000)
