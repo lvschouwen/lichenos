@@ -217,6 +217,25 @@ pub enum LoadFail {
     ColdNotReady,
 }
 
+/// What the cold image-reading entry (`kernel/src/prod/svc.rs`, KCOLD) answers: the code is the C-ABI return value.
+pub const COLD_OK: i32 = 0;
+pub const COLD_HASH: i32 = 1;
+pub const COLD_PLACE: i32 = 2;
+pub const COLD_ELF: i32 = 3;
+pub const COLD_MANIFEST: i32 = 4;
+
+/// The cold entry's answer as a load result. An unknown code is a deterministic refusal (`Elf`, for the boot): a code this
+/// kernel does not know must never read as a transient fault that backs off and retries.
+pub const fn cold_result(code: i32) -> Result<(), LoadFail> {
+    match code {
+        COLD_OK => Ok(()),
+        COLD_HASH => Err(LoadFail::HashMismatch),
+        COLD_PLACE => Err(LoadFail::NoPlace),
+        COLD_MANIFEST => Err(LoadFail::Manifest),
+        _ => Err(LoadFail::Elf),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Retry {
     /// Transient: the next restart (1, 4, 16 s backoff) may work.

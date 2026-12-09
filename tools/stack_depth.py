@@ -12,6 +12,10 @@ either: a root whose reachable code makes any gets a fixed INDIRECT_ALLOWANCE on
 behind one is covered; a deep one still is not. A `sub sp, sp, rX` whose rX the tool did not see loaded (lui/addi or
 li) fails the root that reaches it (#731): its frame would otherwise count as 0.
 
+KCOLD entries (#793): the resident trampoline reaches `__kcold_entry_<n>` through a table, an indirect `jalr` this tool does
+not follow. Cold code runs on core 0's kernel stack under whatever called its trampoline, so the deepest `__kcold_entry_*`
+in the ELF is added once to every root that starts at `kmain`, and named in the output; a cold entry that grows is caught.
+
 Usage: stack_depth.py OBJDUMP ELF [?]ROOT[+ROOT...]=LIMIT ...: the depths of `+`-joined roots add up (a trap handler
 runs on the kernel stack below the frames of whatever entered U mode, so `kmain+trap_handler` bounds core 0's stack);
 a later root that is missing from the ELF counts 0 (a trap path one profile does not link). A missing first root is
@@ -113,6 +117,20 @@ def depth(funcs, root):
     return d, p, rec[0], indirect, untracked
 
 
+COLD_ENTRY = "__kcold_entry_"
+
+
+def cold_depth(funcs):
+    """(depth, name) of the deepest KCOLD entry in the ELF, (0, None) with none."""
+    best = (0, None)
+    for n in sorted(funcs):
+        if n.startswith(COLD_ENTRY):
+            d = depth(funcs, n)[0]
+            if d > best[0]:
+                best = (d, n)
+    return best
+
+
 def check(funcs, elf, roots):
     """Judge each spec; returns the exit code (see the module doc) and prints one line per spec."""
     missing, bad = False, False
@@ -127,13 +145,15 @@ def check(funcs, elf, roots):
             continue
         parts = [depth(funcs, n) for n in names if n in funcs]
         allowance = sum(INDIRECT_ALLOWANCE for p in parts if p[3])
-        d = sum(p[0] for p in parts) + allowance
+        cold, cold_name = cold_depth(funcs) if names[0] == "kmain" else (0, None)
+        d = sum(p[0] for p in parts) + allowance + cold
         rec, ind = sum(p[2] for p in parts), sum(p[3] for p in parts)
         untracked = [f for p in parts for f in p[4]]
         ok = d <= int(limit, 0) and not untracked
         bad |= not ok
         print(f"stack_depth: {elf} {spec}: {d} of {int(limit, 0)} bytes ({'ok' if ok else 'FAIL'}; {allowance} of "
-              f"it for {ind} indirect calls not followed, {rec} recursive edges not followed)")
+              f"it for {ind} indirect calls not followed, {rec} recursive edges not followed"
+              f"{f'; {cold} for {cold_name}, reached through the KCOLD table' if cold else ''})")
         for f in untracked:
             print(f"  untracked frame: {f} subtracts {', '.join(funcs[f][3])} from sp, a value the tool did not see")
         if d > int(limit, 0):

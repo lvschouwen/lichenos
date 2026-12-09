@@ -7,8 +7,8 @@
 //! stage   0x2000  stage.bin              # the v3 boot stage (#615), <= 24 KB, an ESP image for the P4
 //! table   0x8000  partition-table.bin    # validated as a table (MD5, nothing below 0x9000, no overlap)
 //! blank   bootstate  -                   # a data partition erased to 0xFF (bootstate: no record = UNKNOWN, bootable)
-//! slot    kernel_a  kernel.bin           # an app partition by name, from the manifest's table if it has one
-//! slot    kernel_b  kernel.bin
+//! slot    kernel_a  kernel.slot.bin         # an app partition by name, from the manifest's table if it has one
+//! slot    kernel_b  kernel.slot.bin
 //! ```
 //!
 //! That is the v3 Foundation layout of #616 (stage 0x2000, table 0x8000, one bootstate partition of two sectors,

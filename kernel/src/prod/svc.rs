@@ -400,15 +400,16 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
         why_len: 0,
     };
     let code = load_cold(&mut c).map_err(|_| fail(LoadFail::ColdNotReady, format_args!("cold code not installed")))?;
-    match code {
-        COLD_OK => {}
-        COLD_HASH => return Err(fail(LoadFail::HashMismatch, format_args!("SHA-256 differs from the table"))),
-        COLD_PLACE => return Err(fail(LoadFail::NoPlace, format_args!("no such system place"))),
-        COLD_ELF => {
-            let why = core::str::from_utf8(&c.why[..c.why_len]).unwrap_or("?");
-            return Err(fail(LoadFail::Elf, format_args!("ELF refused ({why})")));
-        }
-        _ => return Err(fail(LoadFail::Manifest, format_args!("manifest differs from the table entry"))),
+    if let Err(kind) = lichen_kcore::svcsup::cold_result(code) {
+        return Err(match kind {
+            LoadFail::HashMismatch => fail(kind, format_args!("SHA-256 differs from the table")),
+            LoadFail::NoPlace => fail(kind, format_args!("no such system place")),
+            LoadFail::Manifest => fail(kind, format_args!("manifest differs from the table entry")),
+            _ => {
+                let why = core::str::from_utf8(&c.why[..c.why_len]).unwrap_or("?");
+                fail(kind, format_args!("ELF refused ({why})"))
+            }
+        });
     }
     if c.pc != 0 {
         kprintln!("svc: {} loaded by cold code at {:#x}", e.name, c.pc);
@@ -438,11 +439,7 @@ pub struct ColdLoad {
     why_len: usize,
 }
 
-const COLD_OK: i32 = 0;
-const COLD_HASH: i32 = 1;
-const COLD_PLACE: i32 = 2;
-const COLD_ELF: i32 = 3;
-const COLD_MANIFEST: i32 = 4;
+use lichen_kcore::svcsup::{COLD_ELF, COLD_HASH, COLD_MANIFEST, COLD_OK, COLD_PLACE};
 
 /// Fixed buffer for `{:?}` of an error, truncated rather than failing.
 struct Text<'a>(&'a mut [u8], usize);

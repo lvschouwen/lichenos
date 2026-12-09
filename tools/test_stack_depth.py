@@ -70,6 +70,41 @@ DIS731 = """
 """
 
 
+DIS_COLD = """
+80000000 <kmain>:
+80000000:      	addi	sp, sp, -0x80
+80000004:      	jalr	a5
+
+80000100 <__kcold_entry_1>:
+80000100:      	addi	sp, sp, -0x7d0
+80000104:      	ret
+
+80000200 <__kcold_entry_2>:
+80000200:      	addi	sp, sp, -0x40
+80000204:      	ret
+"""
+
+
+class ColdEntries(unittest.TestCase):
+    """#793: the trampoline's indirect jalr hides the cold entry, so the deepest one is added to the kmain root."""
+
+    def test_the_deepest_cold_entry_is_added_to_a_kmain_root(self) -> None:
+        funcs = sd.parse(DIS_COLD.splitlines())
+        self.assertEqual(sd.cold_depth(funcs), (0x7D0, "__kcold_entry_1"))
+        # kmain 0x80 + the indirect allowance + the cold entry
+        want = 0x80 + sd.INDIRECT_ALLOWANCE + 0x7D0
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want}"]), 0, out.getvalue())
+            # one byte less fails: before the fix the cold part was not counted at all and this passed
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want - 1}"]), 1, out.getvalue())
+        self.assertIn("__kcold_entry_1", out.getvalue())
+
+    def test_no_cold_entry_changes_nothing(self) -> None:
+        funcs = sd.parse(DIS_COLD.splitlines()[:5])
+        self.assertEqual(sd.cold_depth(funcs), (0, None))
+
+
 class Gate(unittest.TestCase):
     """main() end to end, with a fake objdump that prints the synthetic disassembly (the ELF argument is its file)."""
 

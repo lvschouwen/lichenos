@@ -105,36 +105,23 @@ fn install(l: &mut Link, psram_up: bool) -> Outcome {
         kcold::Start::NoSlot => return Outcome::NoSlot,
         kcold::Start::Refused(why) => return Outcome::Refused(why),
     };
-    let slot = slot.unwrap_or(0);
-    let at = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize].offset + kcold::SLOT_OFFSET;
-    let Some(mut f) = hw::flash::SpiFlash::take() else { return Outcome::Refused("flash busy") };
-    let mut head = [0u8; kcold::HEADER_LEN];
-    if f.read(at, &mut head).is_err() {
-        return Outcome::Refused("slot header unreadable");
+    let at = boot_core::layout::KERNEL_SLOTS[(slot.unwrap_or(0) & 1) as usize].offset + kcold::SLOT_OFFSET;
+    // a flash read or a PSRAM write that did not stick fails a read or a hash once (a known fault class on this board, and the
+    // same reads inside `svc::load` are retried): try the whole read-and-verify a few times before the cold code is
+    // given up for the boot, which would withhold GOOD from a good image
+    let mut tried = Err("flash busy");
+    for _ in 0..ATTEMPTS {
+        tried = place(&desc, at);
+        if tried.is_ok() {
+            break;
+        }
     }
-    let plan = match kcold::plan(&desc, &head) {
+    let (plan, n) = match tried {
         Ok(p) => p,
-        Err(_) => return Outcome::Refused("header differs from the descriptor"),
+        Err(why) => return Outcome::Refused(why),
     };
-    let n = plan.body_len();
-    // SAFETY: KCOLD is kernel PSRAM nothing else uses, mapped, and the entry is not locked yet (the PSRAM entry is RWX).
-    let region = unsafe { core::slice::from_raw_parts_mut(BASE as *mut u8, n) };
-    if f.read(at + kcold::HEADER_LEN as u32, region).is_err() {
-        return scrub(region, "slot body unreadable");
-    }
-    drop(f);
-    // SAFETY: core 0, one caller; the range is the region's own lines, not executing yet.
-    if unsafe { hw::cache::sync_icache(BASE, n) } != 0 {
-        return scrub(region, "cache sync failed");
-    }
-    // the bytes that will run, read where they now sit (not the cache's copy)
-    // SAFETY: the uncached alias of the same bytes, read-only for M; mapped.
-    let placed = unsafe { core::slice::from_raw_parts(ALIAS as *const u8, n) };
-    if kcold::verify_placed(&desc, &head, &plan, placed).is_err() {
-        return scrub(region, "SHA-256 of the placed code differs");
-    }
     let Some((i, e)) = pma::kcold_lock(BASE as u32, palloc::KCOLD.1 as u64) else {
-        return scrub(region, "no lock for the region");
+        return Outcome::Refused("no lock for the region");
     };
     hw::pma::write(i, e.cfg, e.addr);
     hw::pma::fence();
@@ -157,13 +144,42 @@ fn install(l: &mut Link, psram_up: bool) -> Outcome {
     Outcome::Installed { body: n, entries }
 }
 
+/// Read attempts: one try and two more.
+const ATTEMPTS: usize = 3;
+
+/// One try: the header and the body from the slot into the (still writable) region, written back, and both hashes over the
+/// bytes where they now sit. Returns the plan and the body length; on any failure the region is zeroed.
+fn place(desc: &Desc, at: u32) -> Result<(kcold::Plan, usize), &'static str> {
+    let mut f = hw::flash::SpiFlash::take().ok_or("flash busy")?;
+    let mut head = [0u8; kcold::HEADER_LEN];
+    f.read(at, &mut head).map_err(|_| "slot header unreadable")?;
+    let plan = kcold::plan(desc, &head).map_err(|_| "header differs from the descriptor")?;
+    let n = plan.body_len();
+    // SAFETY: KCOLD is kernel PSRAM nothing else uses, mapped, and the entry is not locked yet (the PSRAM entry is RWX).
+    let region = unsafe { core::slice::from_raw_parts_mut(BASE as *mut u8, n) };
+    let placed = (|| {
+        f.read(at + kcold::HEADER_LEN as u32, region).map_err(|_| "slot body unreadable")?;
+        drop(f);
+        // SAFETY: core 0, one caller; the range is the region's own lines, not executing yet.
+        if unsafe { hw::cache::sync_icache(BASE, n) } != 0 {
+            return Err("cache sync failed");
+        }
+        // the bytes that will run, read where they now sit (not the cache's copy)
+        // SAFETY: the uncached alias of the same bytes, read-only for M; mapped.
+        let seen = unsafe { core::slice::from_raw_parts(ALIAS as *const u8, n) };
+        kcold::verify_placed(desc, &head, &plan, seen).map_err(|_| "SHA-256 of the placed code differs")
+    })();
+    match placed {
+        Ok(()) => Ok((plan, n)),
+        Err(why) => {
+            // nothing verified these bytes: zero them (the region was never locked)
+            region.fill(0);
+            Err(why)
+        }
+    }
+}
+
 fn lock_core1(l: &mut Link, cfg: u32, addr: u32) -> bool {
     // `call` drops a stale reply of an earlier timed-out call instead of taking it for this answer
     matches!(l.call_boot(smp::OP_KLOCK, [cfg, addr, 0, 0, 0, 0], 100), Some(m) if m.a[0] == 1)
-}
-
-/// A refused install: the region holds bytes nothing verified, so zero them (it was never locked).
-fn scrub(region: &mut [u8], why: &'static str) -> Outcome {
-    region.fill(0);
-    Outcome::Refused(why)
 }

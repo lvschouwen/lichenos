@@ -277,8 +277,9 @@ pub fn parse<'a>(f: &'a [u8], s: &Slot) -> Result<Elf<'a>, ElfError> {
 }
 
 /// The bytes of the non-alloc section `.lichen.manifest`.
-// inline(always): its one caller `parse` is inlined into `load`, which the kernel runs as cold code (KCOLD, #793); out of line it
-// would stay in the loaded image.
+// inline(always): its one caller `parse` is inlined into `load`, which the prod kernel runs as a cold entry (KCOLD, #793). Out of
+// line it would stay in the loaded image; measured, this saves about 0.8 KiB of LOAD. What goes cold is the glue (about 3.2 KiB of
+// ELF, manifest and image checks); `sha256_parts`, `image::validate_with` and the wire `Reader` helpers stay resident.
 #[inline(always)]
 fn manifest_section(f: &[u8]) -> Result<&[u8], ElfError> {
     let shoff = r32(f, 32)? as u64;
