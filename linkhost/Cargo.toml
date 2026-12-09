@@ -1,0 +1,13 @@
+[package]
+name = "lichen-link-host"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The P4 host end of the P4 <-> C6 link over SDIO (#794): the counter resync procedure, token and packet-length counters, and the lichen-link host session. no_std, no alloc, no unsafe, host-tested against the C6 engine crate."
+
+[dependencies]
+lichen-link = { path = "../link" }
+
+[dev-dependencies]
+# The device end, in memory: the same engine the C6 runs (its own workspace, tests only).
+lichen-c6-sdio = { path = "../c6/sdio" }

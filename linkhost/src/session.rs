@@ -1,0 +1,685 @@
+//! The host session: resync, HELLO, then the link (#794). One [`Session`] owns the host `Link`, the counters, the two
+//! frame buffers and the request slots; the kernel calls [`Session::poll`] every pass.
+//!
+//! **Resync before every HELLO** (`docs/c6-boot.md`, "Counter resync"):
+//! 1. [`Phase::WaitReady`]: CCCR I/O Ready, no CMD53 in flight (nothing here is in flight between polls);
+//! 2. [`Phase::Probe`]: read shared register 0 and the boot generation (registers 4..=7);
+//! 3. send slave interrupt 0;
+//! 4. [`Phase::Settle`]: until `RESYNC_WAIT_MS` (at least the contract's 20 ms), read both again every `BUS_POLL_MS`:
+//!    the boot generation changed: the C6 rebooted, start again at step 1 against the new boot; register 0 changed with
+//!    the generation unchanged: resynced; nothing changed: the interrupt was lost (a C6 that is still booting does not
+//!    take it), start again at step 1;
+//! 5. only then zero the host counters ([`Counters::zero`]) and send HELLO ([`Phase::SendHello`], [`Phase::Hello`]).
+//!
+//! Every failure (a bus error, a HELLO that is not answered, a refused handshake, a peer lost, a frame the host cannot
+//! take, a transmit that finds no buffer for `STUCK_MS`) ends in step 1: the same procedure is the recovery for all.
+use crate::counters::Counters;
+use crate::{Wire, BL_REPLY, DIAG_ECHO_REPLY, DIAG_LINE, INTR_RESYNC, REG_GEN, REG_RESYNC};
+use lichen_link::{Channel, Config, Event, Link, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
+
+/// How long to wait for register 0 or the boot generation to change after the interrupt: the contract's 20 ms and
+/// some margin for the polling interval.
+pub const RESYNC_WAIT_MS: u32 = 30;
+/// Minimum gap between two bus polls of an idle wait (resync reads, counter reads): the bus is not hammered.
+pub const BUS_POLL_MS: u32 = 2;
+/// A HELLO that is not answered in this long starts over (with a fresh nonce, after a resync).
+pub const HELLO_MS: u32 = 1000;
+/// A host with a committed frame and no slave buffer for this long starts over.
+pub const STUCK_MS: u32 = 2000;
+/// After a bus error: this long before step 1 again.
+pub const ERR_BACKOFF_MS: u32 = 10;
+/// The longest diag body a request carries (the kind byte included).
+pub const DIAG_MAX: usize = 256;
+/// What the session keeps of the device's diag line.
+pub const LINE_MAX: usize = 1024;
+const EVENTS: usize = 8;
+
+/// The link the host offers: the three channels this increment uses, as the engine's tests' host does.
+pub fn host_config(build_id: u32) -> Config {
+    Config {
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap(),
+        required: Channel::Control.cap(),
+        max_frame: MAX_FRAME as u16,
+        window: 4,
+        credits: [4, 4, 2, 0, 0, 0, 0],
+        build_id,
+        heartbeat_ms: 1000,
+        loss_ms: 5000,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Step 1.
+    WaitReady,
+    /// Step 2 (and 3: the interrupt goes out in the same pass).
+    Probe,
+    /// Step 4: waiting for the change.
+    Settle {
+        reg0: u8,
+        boot_gen: u32,
+        until: u32,
+        next: u32,
+    },
+    /// Step 5: the counters are zero, HELLO waits for a slave buffer.
+    SendHello {
+        since: u32,
+    },
+    /// HELLO is out.
+    Hello {
+        since: u32,
+    },
+    Up,
+    /// After a bus error.
+    Backoff {
+        until: u32,
+    },
+}
+
+/// What happened, for the kernel to print. The texts (line, echo, backlight reply) stay in the session until the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostEvent {
+    /// Step 5 reached: register 0 moved and the boot generation did not.
+    Resynced {
+        boot_gen: u32,
+    },
+    /// The boot generation changed while resyncing: the C6 rebooted.
+    Rebooted {
+        boot_gen: u32,
+    },
+    Up {
+        peer_build: u32,
+    },
+    Down(DownWhy),
+    /// A device diag line (`Session::line`).
+    Line,
+    /// A diag echo reply (`Session::echo`).
+    EchoReply,
+    /// A backlight reply.
+    Backlight([u8; 4]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownWhy {
+    Bus,
+    PeerLost,
+    HelloTimeout,
+    Refused,
+    BadFrame,
+    Stuck,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReqError {
+    /// The previous request of this kind has not left yet.
+    Busy,
+    TooLong,
+}
+
+/// Counters for the diag console (directive section 7), never reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub resyncs: u32,
+    pub resync_timeouts: u32,
+    pub reboots_seen: u32,
+    pub bus_errors: u32,
+    pub hello_sent: u32,
+    pub up: u32,
+    pub down: u32,
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+    pub rx_refused: u32,
+    pub bad_len: u32,
+    pub token_stalls: u32,
+    pub lines: u32,
+    pub echo_replies: u32,
+    pub bl_replies: u32,
+    pub bad_kind_rx: u32,
+    pub burst_frames: u32,
+}
+
+/// What the device sent that the kernel prints: the texts stay until the next, the events queue (oldest first).
+struct Results {
+    line: [u8; LINE_MAX],
+    line_len: usize,
+    echo: [u8; DIAG_MAX],
+    echo_len: usize,
+    events: [Option<HostEvent>; EVENTS],
+    head: usize,
+    count: usize,
+    lost: u32,
+}
+
+/// What `Results::keep` made of a data frame.
+enum Kept {
+    Line,
+    Echo,
+    Backlight,
+    Other,
+}
+
+impl Results {
+    const fn new() -> Self {
+        Results {
+            line: [0; LINE_MAX],
+            line_len: 0,
+            echo: [0; DIAG_MAX],
+            echo_len: 0,
+            events: [None; EVENTS],
+            head: 0,
+            count: 0,
+            lost: 0,
+        }
+    }
+
+    fn push(&mut self, e: HostEvent) {
+        if self.count >= EVENTS {
+            self.lost = self.lost.saturating_add(1);
+            return;
+        }
+        let at = self.head.wrapping_add(self.count) % EVENTS;
+        if let Some(s) = self.events.get_mut(at) {
+            *s = Some(e);
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    fn pop(&mut self) -> Option<HostEvent> {
+        if self.count == 0 {
+            return None;
+        }
+        let e = self.events.get_mut(self.head)?.take();
+        self.head = self.head.wrapping_add(1) % EVENTS;
+        self.count = self.count.saturating_sub(1);
+        e
+    }
+
+    /// Keep what a data frame carries (a diag line or echo reply, a backlight reply); anything else is `Other`.
+    fn keep(&mut self, ch: Channel, body: &[u8]) -> Kept {
+        let (kind, rest) = body.split_first().map_or((0, &[][..]), |(k, r)| (*k, r));
+        match (ch, kind) {
+            (Channel::Diag, DIAG_LINE) => {
+                self.line_len = copy_into(&mut self.line, rest);
+                self.push(HostEvent::Line);
+                Kept::Line
+            }
+            (Channel::Diag, DIAG_ECHO_REPLY) => {
+                self.echo_len = copy_into(&mut self.echo, rest);
+                self.push(HostEvent::EchoReply);
+                Kept::Echo
+            }
+            (Channel::Backlight, k) if k & BL_REPLY != 0 && body.len() == 4 => {
+                let mut r = [0u8; 4];
+                r.copy_from_slice(body);
+                self.push(HostEvent::Backlight(r));
+                Kept::Backlight
+            }
+            _ => Kept::Other,
+        }
+    }
+}
+
+/// Copy as much of `src` as fits; the length kept.
+fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
+        d.copy_from_slice(s);
+    }
+    n
+}
+
+pub struct Session {
+    link: Link,
+    phase: Phase,
+    ctr: Counters,
+    stats: Stats,
+    nonce: u32,
+    /// The frame in `tx` (`out_len` bytes) is committed in the link and waits for a slave buffer.
+    tx: [u8; MAX_FRAME],
+    out_len: usize,
+    out_since: u32,
+    /// Length of the last frame written, for the burst.
+    last_len: usize,
+    rx: [u8; MAX_FRAME],
+    diag: [u8; DIAG_MAX],
+    diag_len: usize,
+    bl: [u8; 4],
+    bl_len: usize,
+    burst: u16,
+    res: Results,
+    last_poll: u32,
+}
+
+impl Session {
+    pub fn new(build_id: u32) -> Self {
+        Session {
+            link: Link::new(Role::Host, host_config(build_id)),
+            phase: Phase::WaitReady,
+            ctr: Counters::new(),
+            stats: Stats::default(),
+            nonce: 0,
+            tx: [0; MAX_FRAME],
+            out_len: 0,
+            out_since: 0,
+            last_len: 0,
+            rx: [0; MAX_FRAME],
+            diag: [0; DIAG_MAX],
+            diag_len: 0,
+            bl: [0; 4],
+            bl_len: 0,
+            burst: 0,
+            res: Results::new(),
+            last_poll: 0,
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+    pub fn counters(&self) -> &Counters {
+        &self.ctr
+    }
+    pub fn is_up(&self) -> bool {
+        self.phase == Phase::Up && self.link.state() == State::Up
+    }
+    /// The device's last diag line (text, no newline).
+    pub fn line(&self) -> &[u8] {
+        self.res.line.get(..self.res.line_len).unwrap_or(&[])
+    }
+    /// The last echo reply's bytes (without the kind).
+    pub fn echo(&self) -> &[u8] {
+        self.res.echo.get(..self.res.echo_len).unwrap_or(&[])
+    }
+
+    /// The oldest event not yet taken.
+    pub fn pop_event(&mut self) -> Option<HostEvent> {
+        self.res.pop()
+    }
+
+    fn event(&mut self, e: HostEvent) {
+        self.res.push(e);
+    }
+
+    /// A diag body of `kind` and `body` (any kind: the device refuses and counts the ones it does not accept; the host
+    /// only sends 2 in service).
+    pub fn request_diag(&mut self, kind: u8, body: &[u8]) -> Result<(), ReqError> {
+        if self.diag_len != 0 {
+            return Err(ReqError::Busy);
+        }
+        let n = body.len().checked_add(1).filter(|n| *n <= DIAG_MAX).ok_or(ReqError::TooLong)?;
+        self.diag.fill(0);
+        if let Some(k) = self.diag.first_mut() {
+            *k = kind;
+        }
+        if let Some(d) = self.diag.get_mut(1..n) {
+            d.copy_from_slice(body);
+        }
+        self.diag_len = n;
+        Ok(())
+    }
+
+    /// A backlight request body (`[BL_SET, display, keyboard]` or `[BL_GET]`).
+    pub fn request_backlight(&mut self, body: &[u8]) -> Result<(), ReqError> {
+        if self.bl_len != 0 {
+            return Err(ReqError::Busy);
+        }
+        let d = self.bl.get_mut(..body.len()).ok_or(ReqError::TooLong)?;
+        d.copy_from_slice(body);
+        self.bl_len = body.len();
+        Ok(())
+    }
+
+    /// Replay the last frame written, `n` times back to back as fast as slave buffers allow: duplicates the device
+    /// refuses and counts, each costing a receive buffer, to drain the ring (#736 rev-M2 row). Only while up.
+    pub fn request_burst(&mut self, n: u16) {
+        if self.is_up() && self.last_len != 0 {
+            self.burst = n;
+        }
+    }
+
+    /// One pass. `now` is the ms clock (wrapping), `entropy` a fresh random value for the nonce.
+    pub fn poll<W: Wire>(&mut self, w: &mut W, now: u32, entropy: u32) {
+        self.nonce = entropy;
+        let r = match self.phase {
+            Phase::WaitReady => self.wait_ready(w, now),
+            Phase::Probe => self.probe(w, now),
+            Phase::Settle { reg0, boot_gen, until, next } => self.settle(w, now, (reg0, boot_gen, until, next)),
+            Phase::SendHello { since } => self.send_hello(w, now, since),
+            Phase::Hello { since } => self.hello(w, now, since),
+            Phase::Up => self.up(w, now),
+            Phase::Backoff { until } => {
+                if time_reached(now, until) {
+                    self.phase = Phase::WaitReady;
+                }
+                Ok(())
+            }
+        };
+        if r.is_err() {
+            self.stats.bus_errors = self.stats.bus_errors.saturating_add(1);
+            self.fail(now, DownWhy::Bus, Some(ERR_BACKOFF_MS));
+        }
+    }
+
+    /// Back to step 1 (after `backoff` ms when given): the link is void, the committed frame and the burst are gone.
+    fn fail(&mut self, now: u32, why: DownWhy, backoff: Option<u32>) {
+        if self.phase == Phase::Up || matches!(self.phase, Phase::Hello { .. } | Phase::SendHello { .. }) {
+            self.stats.down = self.stats.down.saturating_add(1);
+            self.event(HostEvent::Down(why));
+        }
+        self.link.link_lost();
+        self.out_len = 0;
+        self.burst = 0;
+        self.phase = match backoff {
+            Some(ms) => Phase::Backoff { until: now.wrapping_add(ms) },
+            None => Phase::WaitReady,
+        };
+    }
+
+    fn due(&mut self, now: u32) -> bool {
+        if now.wrapping_sub(self.last_poll) >= BUS_POLL_MS {
+            self.last_poll = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_ready<W: Wire>(&mut self, w: &mut W, now: u32) -> Result<(), W::Err> {
+        if !self.due(now) {
+            return Ok(());
+        }
+        if w.io_ready()? {
+            self.phase = Phase::Probe;
+        }
+        Ok(())
+    }
+
+    fn read_regs<W: Wire>(w: &mut W) -> Result<(u8, u32), W::Err> {
+        let reg0 = w.read_conf(REG_RESYNC)?;
+        let mut g = [0u8; 4];
+        for (i, b) in g.iter_mut().enumerate() {
+            *b = w.read_conf(REG_GEN.wrapping_add(i as u32))?;
+        }
+        Ok((reg0, u32::from_le_bytes(g)))
+    }
+
+    fn probe<W: Wire>(&mut self, w: &mut W, now: u32) -> Result<(), W::Err> {
+        let (reg0, boot_gen) = Self::read_regs(w)?;
+        w.send_slave_intr(INTR_RESYNC)?;
+        self.stats.resyncs = self.stats.resyncs.saturating_add(1);
+        self.last_poll = now;
+        self.phase = Phase::Settle { reg0, boot_gen, until: now.wrapping_add(RESYNC_WAIT_MS), next: now };
+        Ok(())
+    }
+
+    fn settle<W: Wire>(&mut self, w: &mut W, now: u32, s: (u8, u32, u32, u32)) -> Result<(), W::Err> {
+        let (reg0, boot_gen, until, next) = s;
+        if !time_reached(now, next) {
+            return Ok(());
+        }
+        let (r, g) = Self::read_regs(w)?;
+        if g != boot_gen {
+            self.stats.reboots_seen = self.stats.reboots_seen.saturating_add(1);
+            self.event(HostEvent::Rebooted { boot_gen: g });
+            self.phase = Phase::WaitReady;
+        } else if r != reg0 {
+            self.ctr.zero();
+            self.event(HostEvent::Resynced { boot_gen: g });
+            self.phase = Phase::SendHello { since: now };
+        } else if time_reached(now, until) {
+            self.stats.resync_timeouts = self.stats.resync_timeouts.saturating_add(1);
+            self.phase = Phase::WaitReady;
+        } else {
+            self.phase = Phase::Settle { reg0, boot_gen, until, next: now.wrapping_add(BUS_POLL_MS) };
+        }
+        Ok(())
+    }
+
+    /// A slave buffer for one frame: the cached count first, one counter read when it says none.
+    fn buffer_free<W: Wire>(&mut self, w: &mut W) -> Result<bool, W::Err> {
+        if self.ctr.free_buffers() == 0 {
+            let t = w.read_token()?;
+            self.ctr.seen_token(t);
+        }
+        if self.ctr.free_buffers() == 0 {
+            self.stats.token_stalls = self.stats.token_stalls.saturating_add(1);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn write_out<W: Wire>(&mut self, w: &mut W, len: usize) -> Result<(), W::Err> {
+        let f = self.tx.get(..len).unwrap_or(&[]);
+        w.write_packet(f)?;
+        self.ctr.sent_frame(1);
+        self.last_len = len;
+        self.stats.tx_frames = self.stats.tx_frames.saturating_add(1);
+        Ok(())
+    }
+
+    fn send_hello<W: Wire>(&mut self, w: &mut W, now: u32, since: u32) -> Result<(), W::Err> {
+        if now.wrapping_sub(since) >= HELLO_MS {
+            self.fail(now, DownWhy::HelloTimeout, None);
+            return Ok(());
+        }
+        if !self.due(now) || !self.buffer_free(w)? {
+            return Ok(());
+        }
+        match self.link.start(self.nonce, &mut self.tx) {
+            Ok(n) => {
+                self.write_out(w, n)?;
+                self.stats.hello_sent = self.stats.hello_sent.saturating_add(1);
+                self.phase = Phase::Hello { since: now };
+            }
+            Err(_) => self.fail(now, DownWhy::BadFrame, None),
+        }
+        Ok(())
+    }
+
+    fn hello<W: Wire>(&mut self, w: &mut W, now: u32, since: u32) -> Result<(), W::Err> {
+        if now.wrapping_sub(since) >= HELLO_MS {
+            self.fail(now, DownWhy::HelloTimeout, None);
+            return Ok(());
+        }
+        self.receive(w, now)
+    }
+
+    fn up<W: Wire>(&mut self, w: &mut W, now: u32) -> Result<(), W::Err> {
+        if self.out_len != 0 && !self.flush(w, now)? {
+            return Ok(());
+        }
+        if self.tick(now) {
+            return self.flush(w, now).map(|_| ());
+        }
+        if self.phase != Phase::Up {
+            return Ok(());
+        }
+        self.receive(w, now)?;
+        if self.phase != Phase::Up || self.out_len != 0 {
+            return Ok(());
+        }
+        self.transmit(w, now)
+    }
+
+    /// The link's timers: a heartbeat to send, or the peer lost. True when a frame is committed.
+    fn tick(&mut self, now: u32) -> bool {
+        if self.out_len != 0 {
+            return false;
+        }
+        match self.link.tick(now, &mut self.tx) {
+            Ok(Some(rx)) if rx.event == Event::PeerLost => {
+                self.fail(now, DownWhy::PeerLost, None);
+                false
+            }
+            Ok(Some(rx)) if rx.reply != 0 => {
+                self.out_len = rx.reply;
+                self.out_since = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Write the committed frame when a slave buffer is free. False: still waiting (or the session was restarted).
+    fn flush<W: Wire>(&mut self, w: &mut W, now: u32) -> Result<bool, W::Err> {
+        if self.out_len == 0 {
+            return Ok(true);
+        }
+        if !self.buffer_free(w)? {
+            if now.wrapping_sub(self.out_since) >= STUCK_MS {
+                self.fail(now, DownWhy::Stuck, None);
+            }
+            return Ok(false);
+        }
+        let n = self.out_len;
+        self.out_len = 0;
+        self.write_out(w, n)?;
+        Ok(true)
+    }
+
+    fn commit(&mut self, n: usize, now: u32) {
+        self.out_len = n;
+        self.out_since = now;
+    }
+
+    /// One frame from the slave, when it has queued one. Only with nothing committed (a reply needs the buffer).
+    fn receive<W: Wire>(&mut self, w: &mut W, now: u32) -> Result<(), W::Err> {
+        if self.out_len != 0 || !self.due(now) {
+            return Ok(());
+        }
+        let latest = w.read_pkt_len()?;
+        self.ctr.seen_len(latest);
+        let n = self.ctr.waiting() as usize;
+        if n == 0 {
+            return Ok(());
+        }
+        if !(HEADER_LEN..=MAX_FRAME).contains(&n) {
+            self.stats.bad_len = self.stats.bad_len.saturating_add(1);
+            self.fail(now, DownWhy::BadFrame, None);
+            return Ok(());
+        }
+        let Some(buf) = self.rx.get_mut(..n) else { return Ok(()) };
+        w.read_packet(buf)?;
+        self.ctr.got_bytes(n as u32);
+        self.stats.rx_frames = self.stats.rx_frames.saturating_add(1);
+        self.on_rx(n, now);
+        Ok(())
+    }
+
+    fn on_rx(&mut self, n: usize, now: u32) {
+        let Some(bytes) = self.rx.get(..n) else { return };
+        let rx = match self.link.on_frame(bytes, &mut self.tx) {
+            Ok(rx) => rx,
+            Err(_) => {
+                self.stats.rx_refused = self.stats.rx_refused.saturating_add(1);
+                return;
+            }
+        };
+        if rx.reply != 0 {
+            self.out_len = rx.reply;
+            self.out_since = now;
+        }
+        match rx.event {
+            Event::Up(e) => {
+                self.stats.up = self.stats.up.saturating_add(1);
+                self.phase = Phase::Up;
+                self.event(HostEvent::Up { peer_build: e.peer_build });
+            }
+            Event::Refused { .. } => self.fail(now, DownWhy::Refused, None),
+            Event::Data { channel, payload } => {
+                // the receive buffer is free once its payload is kept: the credit goes back at once
+                match self.res.keep(channel, payload) {
+                    Kept::Line => self.stats.lines = self.stats.lines.saturating_add(1),
+                    Kept::Echo => self.stats.echo_replies = self.stats.echo_replies.saturating_add(1),
+                    Kept::Backlight => self.stats.bl_replies = self.stats.bl_replies.saturating_add(1),
+                    Kept::Other => self.stats.bad_kind_rx = self.stats.bad_kind_rx.saturating_add(1),
+                }
+                let _ = self.link.grant(channel, 1);
+            }
+            Event::Control(_) => {
+                let _ = self.link.grant(Channel::Control, 1);
+            }
+            Event::Ack | Event::PeerLost => {}
+        }
+    }
+
+    /// Build the next frame when something wants out: a request, then a carrier for an ack or credit, then the burst.
+    fn transmit<W: Wire>(&mut self, w: &mut W, now: u32) -> Result<(), W::Err> {
+        if self.burst != 0 {
+            return self.burst_one(w);
+        }
+        if !self.wants_out() || !self.buffer_free(w)? {
+            return Ok(());
+        }
+        if self.build_request(now) || self.build_carrier(now) {
+            self.flush(w, now)?;
+        }
+        Ok(())
+    }
+
+    fn wants_out(&self) -> bool {
+        self.diag_len != 0 || self.bl_len != 0 || self.link.needs_carrier()
+    }
+
+    fn build_request(&mut self, now: u32) -> bool {
+        if self.diag_len != 0 && self.link.may_send(Channel::Diag) {
+            let p = self.diag.get(..self.diag_len).unwrap_or(&[]);
+            if let Ok(n) = self.link.send(Channel::Diag, p, &mut self.tx) {
+                self.diag_len = 0;
+                self.commit(n, now);
+                return true;
+            }
+        }
+        if self.bl_len != 0 && self.link.may_send(Channel::Backlight) {
+            let p = self.bl.get(..self.bl_len).unwrap_or(&[]);
+            if let Ok(n) = self.link.send(Channel::Backlight, p, &mut self.tx) {
+                self.bl_len = 0;
+                self.commit(n, now);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn build_carrier(&mut self, now: u32) -> bool {
+        for ch in [Channel::Control, Channel::Diag, Channel::Backlight] {
+            match self.link.carrier(ch, &mut self.tx) {
+                Ok(n) => {
+                    self.commit(n, now);
+                    return true;
+                }
+                Err(SendError::Nothing | SendError::ChannelOff) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Replay the last frame while slave buffers last; the rest of the burst waits for the ring to recover.
+    fn burst_one<W: Wire>(&mut self, w: &mut W) -> Result<(), W::Err> {
+        while self.burst != 0 {
+            if !self.buffer_free(w)? {
+                return Ok(());
+            }
+            let n = self.last_len;
+            self.write_out(w, n)?;
+            self.stats.burst_frames = self.stats.burst_frames.saturating_add(1);
+            self.burst = self.burst.saturating_sub(1);
+        }
+        Ok(())
+    }
+}
+
+/// `now` is at or past `t`, on a wrapping ms clock (within half the range).
+fn time_reached(now: u32, t: u32) -> bool {
+    now.wrapping_sub(t) < (1 << 31)
+}
+
+const _: () = assert!(MAX_PAYLOAD >= DIAG_MAX);
+const _: () = assert!(HEADER_LEN < MAX_FRAME);
