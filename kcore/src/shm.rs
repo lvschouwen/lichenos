@@ -29,13 +29,23 @@ pub const PAGE: u32 = 4096;
 /// The largest object: 16 MiB (a power of two the PMP takes as one NAPOT entry).
 pub const OBJECT_MAX: u32 = 1 << 24;
 /// All SHM bytes at once on one hart's objects (rounded sizes): room for a 1 MiB full-screen surface per graphical app
-/// and gfx's own (#792), well inside the data arena.
+/// and gfx's own (#792), well inside the data arena; the last `RESERVE_BYTES` are the System's.
 pub const SYSTEM_MAX: u32 = 8 << 20;
 /// Objects per hart. A full table answers ENOSPC.
-pub const OBJECTS: usize = 8;
-/// Objects one process may create until palloc backs SHM (rev-626 M3): half the table, so one app cannot take the
-/// hart's whole pool from every other process. ENOSPC past it.
-pub const PER_PROC_OBJECTS: usize = OBJECTS / 2;
+pub const OBJECTS: usize = 16;
+/// Objects and bytes kept for System-origin creators (gfx, services, core apps): an SD or user create that would eat
+/// into them fails (ENOSPC, ENOMEM) however many SD processes ask, so the system's own surfaces can always be made. The
+/// bytes are capped at a quarter of the system total (`create_begin`).
+pub const RESERVE_OBJECTS: usize = 4;
+pub const RESERVE_BYTES: u32 = 2 << 20;
+/// The most one System-origin process may create (its grant is cut to it): bounds the inline zeroing of one block.
+pub const SYSTEM_PROC_MAX: u32 = 2 << 20;
+// palloc's kernel blocks (the SHM objects' blocks) must cover the table and a few kernel blocks of the kernel's own
+const _: () =
+    assert!(crate::palloc::KERNEL_BLOCKS >= OBJECTS + 4, "the reserved objects could be left without a block");
+/// Objects one process may create: a quarter of the table, so one app cannot take it from every other process. ENOSPC
+/// past it.
+pub const PER_PROC_OBJECTS: usize = 4;
 const NOBODY: u8 = u8::MAX;
 const NO_OBJ: u8 = u8::MAX;
 
@@ -166,7 +176,7 @@ impl<const P: usize> Shm<P> {
     /// SHM_CREATE(len) for `owner`, whose quota is `max` bytes, in one step: `create_begin`, the backing's block,
     /// `create_finish`. For a backing that answers at once (the host tests, qemu-virt's static pool).
     pub fn create(&mut self, owner: usize, len: u32, max: u32, b: &mut impl Backing, h: &mut Handles<P>) -> isize {
-        let begun = match self.create_begin(owner, len, max, SYSTEM_MAX, h) {
+        let begun = match self.create_begin(owner, len, max, SYSTEM_MAX, true, h) {
             Ok(x) => x,
             Err(e) => return e,
         };
@@ -189,21 +199,33 @@ impl<const P: usize> Shm<P> {
         len: u32,
         max: u32,
         sys_max: u32,
+        system: bool,
         h: &mut Handles<P>,
     ) -> Result<Begun, isize> {
         if owner >= P || len == 0 || len > OBJECT_MAX {
             return Err(err::EINVAL);
         }
+        // a System-origin creator is held to its own ceiling (bounds one block's inline zeroing); the others to their
+        // grant, and neither may eat into what the System keeps (`RESERVE_*`)
+        let max = if system { max.min(SYSTEM_PROC_MAX) } else { max };
+        let (room, slots) = if system {
+            (sys_max, OBJECTS)
+        } else {
+            (sys_max - RESERVE_BYTES.min(sys_max / 4), OBJECTS - RESERVE_OBJECTS)
+        };
         if self.creating(owner).is_some() {
             // one create in flight per process: its call blocks the caller, so this cannot happen
             return Err(err::EBUSY);
         }
         let size = len.next_power_of_two().max(PAGE);
-        if self.charged[owner].saturating_add(size) > max || self.total.saturating_add(size) > sys_max {
+        if self.charged[owner].saturating_add(size) > max || self.total.saturating_add(size) > room {
             return Err(err::ENOMEM);
         }
         if self.obj.iter().filter(|o| o.state != State::Free && o.creator as usize == owner).count() >= PER_PROC_OBJECTS
         {
+            return Err(err::ENOSPC);
+        }
+        if self.live() >= slots {
             return Err(err::ENOSPC);
         }
         let Some(i) = self.obj.iter().position(|o| o.state == State::Free) else { return Err(err::ENOSPC) };

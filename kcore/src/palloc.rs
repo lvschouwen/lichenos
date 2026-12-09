@@ -57,7 +57,7 @@ pub const OWNERS: usize = 16;
 /// The kernel's owner id (#742): one past the last process, so it is never a process and never has a quota.
 pub const KERNEL: usize = OWNERS;
 /// Live kernel blocks at most. They are never in a view, so this is a table bound only, not a PMP one.
-pub const KERNEL_BLOCKS: usize = 16;
+pub const KERNEL_BLOCKS: usize = 24;
 /// Live blocks per owner at most: each is one NAPOT entry of the owner's PMP view, whose dynamic window holds 8 and
 /// already carries the app's text and data. Past it a view could not be planned and the kernel would halt (review M5).
 pub const OWNER_BLOCKS: usize = 4;

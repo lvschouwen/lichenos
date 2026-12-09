@@ -198,8 +198,12 @@ pub fn drain(k: &mut Kernel) {
         }
         // an SHM_CREATE answer (#792): the block (or the error) finishes the create, for a live creator or an ended one
         if k.objects.shm.creating(i).is_some() {
-            let live = k.calls.complete(i, r.seq);
-            crate::shm::finished(k, i, r.a[1] as i32 as isize, r.a[2], r.a[3], live);
+            // matched by process and sequence: a live creator's call, or an ended creator's lent slot; any other reply
+            // is stale (counted) and finishes nothing
+            match k.calls.finish(i, r.seq) {
+                Some(live) => crate::shm::finished(k, i, r.a[1] as i32 as isize, r.a[2], r.a[3], live),
+                None => k.calls.stale = k.calls.stale.saturating_add(1),
+            }
             continue;
         }
         // an IPC answer (#625): live or an ended process's, it is applied (or let go) from the bounce buffer

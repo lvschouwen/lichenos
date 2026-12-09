@@ -1083,8 +1083,10 @@ fn free_shm_accepts_only_a_live_shm_object_block() {
     let (shm, sb) = a.alloc_kernel(Kind::Data, 1 << 20, Purpose::ShmObject, Life::Service, &mut mem).unwrap();
     let (bench, _) = a.alloc_kernel(Kind::Data, PAGE, Purpose::Bench, Life::Service, &mut mem).unwrap();
     let (app, _) = a.alloc(1, Kind::Data, PAGE, &mut mem).unwrap();
+    // another live kernel block: the service staging block (#782) is KernelData
+    let (staging, _) = a.alloc_kernel(Kind::Data, 4 * PAGE, Purpose::KernelData, Life::Service, &mut mem).unwrap();
     let before = a.stats();
-    for wrong in [bench, app, Handle(shm.0 ^ 0x100), Handle(0xFFFF_FFFF), Handle(0)] {
+    for wrong in [staging, bench, app, Handle(shm.0 ^ 0x100), Handle(0xFFFF_FFFF), Handle(0)] {
         assert_eq!(a.free_shm(wrong, &mut mem), Err(Error::BadHandle), "{wrong:?}");
     }
     assert_eq!(a.stats(), before, "a refused notice changes nothing");

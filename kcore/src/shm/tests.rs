@@ -12,6 +12,8 @@ use proptest::prelude::*;
 const N: usize = 4;
 const BASE: u32 = 0x4FF4_0000;
 const POOL_PAGES: u32 = 8;
+/// A PSRAM base for blocks the tests hand out.
+const PS0: u32 = 0x4880_0000;
 
 /// A pool backing that can be told a block is still reachable.
 struct Mem {
@@ -425,8 +427,14 @@ fn a_process_without_windows_ends_without_a_view_rebuild() {
 
 // ---- #792: the two-step create, the rounded quota, the system total ----
 
+/// A System-origin create (what gfx and the core apps are).
 fn begin(w: &mut W, p: usize, len: u32, max: u32, sys: u32) -> Result<Begun, isize> {
-    w.o.shm.create_begin(p, len, max, sys, &mut w.h)
+    w.o.shm.create_begin(p, len, max, sys, true, &mut w.h)
+}
+
+/// An SD or user create: held to its grant and out of the System's reserve.
+fn begin_sd(w: &mut W, p: usize, len: u32, max: u32, sys: u32) -> Result<Begun, isize> {
+    w.o.shm.create_begin(p, len, max, sys, false, &mut w.h)
 }
 
 #[test]
@@ -452,7 +460,7 @@ fn a_create_is_charged_at_the_rounded_size_and_remembers_what_was_asked() {
 fn sizes_round_up_to_an_aligned_block_and_absurd_ones_are_refused() {
     let mut w = W::new();
     for (ask, want) in [(1, PAGE), (PAGE, PAGE), (PAGE + 1, 2 * PAGE), (300_000, 1 << 19), (OBJECT_MAX, OBJECT_MAX)] {
-        let b = begin(&mut w, 0, ask, u32::MAX, u32::MAX).unwrap();
+        let b = begin_sd(&mut w, 0, ask, u32::MAX, u32::MAX).unwrap();
         assert!(b.size.is_power_of_two() && b.size >= ask, "{ask}");
         assert_eq!(b.size, want, "{ask}");
         assert_eq!(w.o.shm.create_finish(0, Ok((0, 0)), &mut w.h), Finish::Created(b.handle));
@@ -462,7 +470,7 @@ fn sizes_round_up_to_an_aligned_block_and_absurd_ones_are_refused() {
         assert_eq!(w.o.shm.reap(&mut w.mem), 1);
     }
     for bad in [0, OBJECT_MAX + 1, u32::MAX] {
-        assert_eq!(begin(&mut w, 0, bad, u32::MAX, u32::MAX), Err(err::EINVAL), "{bad}");
+        assert_eq!(begin_sd(&mut w, 0, bad, u32::MAX, u32::MAX), Err(err::EINVAL), "{bad}");
     }
     assert_eq!(w.o.shm.live(), 0);
 }
@@ -483,9 +491,7 @@ fn the_system_total_and_the_object_table_refuse_without_partial_state() {
     let hc = w.h.count(0);
     assert_eq!(begin(&mut w, 0, PAGE, 4 << 20, 8 << 20), Err(err::ENOMEM), "the system total");
     assert_eq!(w.h.count(0), hc, "no handle left behind");
-    // with the total raised, the table (8 objects) is the next limit
-    assert_eq!(begin(&mut w, 0, PAGE, 64 << 20, u32::MAX), Err(err::ENOSPC), "the object table");
-    assert_eq!((w.o.shm.live(), w.o.shm.total()), (OBJECTS, 8 << 20));
+    assert_eq!((w.o.shm.live(), w.o.shm.total()), (8, 8 << 20));
     // giving one back gives back its charge exactly once
     let (p, v) = held.pop().unwrap();
     let o = w.obj(p, v);
@@ -688,4 +694,83 @@ fn a_free_that_cannot_be_queued_is_retried_never_dropped() {
     assert_eq!(w.o.shm.reap(&mut back), 0, "once");
     assert_eq!(back.taken, [(7, BASE, 1 << 20)]);
     assert_eq!((w.o.shm.total(), w.o.shm.live()), (0, 0));
+}
+
+// ---- #792 M2: the System's reserve ----
+
+/// SD processes can fill the system total only up to what is left after the System's reserve, and the System still gets
+/// its surface (gfx's 1 MiB, its own 2 MiB ceiling) after they have.
+#[test]
+fn sd_apps_fill_to_the_reserve_and_stop_while_the_system_still_gets_its_surface() {
+    let mut w = W::new();
+    let sys = 8 << 20;
+    for p in 0..3 {
+        // three SD apps at 2 MiB each: the 6 MiB the SD share allows (8 MiB less the 2 MiB reserve)
+        let b = begin_sd(&mut w, p, 2 << 20, 2 << 20, sys).unwrap();
+        assert_eq!(w.o.shm.create_finish(p, Ok((PS0 + p as u32 * (2 << 20), 0)), &mut w.h), Finish::Created(b.handle));
+    }
+    assert_eq!(w.o.shm.total(), 6 << 20);
+    assert_eq!(begin_sd(&mut w, 3, PAGE, 2 << 20, sys), Err(err::ENOMEM), "an SD app may not eat into the reserve");
+    assert_eq!(begin_sd(&mut w, 0, PAGE, 4 << 20, sys), Err(err::ENOMEM));
+    // gfx: a System-origin process still gets a full-screen surface, and a second one up to its ceiling
+    let g = begin(&mut w, 3, 1_036_800, 8 << 20, sys).unwrap();
+    assert_eq!(g.size, 1 << 20);
+    assert_eq!(w.o.shm.create_finish(3, Ok((PS0 + (8 << 20), 0)), &mut w.h), Finish::Created(g.handle));
+    let g2 = begin(&mut w, 3, 1 << 20, 8 << 20, sys).unwrap();
+    assert_eq!(w.o.shm.create_finish(3, Ok((PS0 + (9 << 20), 0)), &mut w.h), Finish::Created(g2.handle));
+    assert_eq!(w.o.shm.total(), 8 << 20, "the system total is the limit for everyone");
+    assert_eq!(begin(&mut w, 3, PAGE, 8 << 20, sys), Err(err::ENOMEM));
+    // the System-origin ceiling cuts a grant that asks for more
+    let mut w = W::new();
+    assert_eq!(begin(&mut w, 0, 4 << 20, u32::MAX, sys), Err(err::ENOMEM), "past the 2 MiB System ceiling");
+    assert!(begin(&mut w, 0, 2 << 20, u32::MAX, sys).is_ok());
+}
+
+/// Processes cannot fill the object table past the System's reserve either: SD creators stop 4 short, the System can
+/// still take those 4.
+#[test]
+fn sd_apps_cannot_fill_the_object_table_past_the_reserve() {
+    let mut w = W::new();
+    let big = u32::MAX;
+    let mut made = 0;
+    'fill: for p in 0..N - 1 {
+        for _ in 0..PER_PROC_OBJECTS {
+            match begin_sd(&mut w, p, PAGE, big, big) {
+                Ok(_) => {
+                    assert!(matches!(w.o.shm.create_finish(p, Ok((PS0, 0)), &mut w.h), Finish::Created(_)));
+                    made += 1;
+                }
+                Err(e) => {
+                    assert_eq!(e, err::ENOSPC);
+                    break 'fill;
+                }
+            }
+        }
+    }
+    assert_eq!(made, OBJECTS - RESERVE_OBJECTS, "SD apps stop at the reserve");
+    assert_eq!(begin_sd(&mut w, N - 1, PAGE, big, big), Err(err::ENOSPC));
+    // the System takes the reserved objects, never more than the table
+    for k in 0..RESERVE_OBJECTS {
+        let b = begin(&mut w, N - 1, PAGE, big, big).unwrap_or_else(|e| panic!("reserved object {k}: {e}"));
+        assert!(matches!(w.o.shm.create_finish(N - 1, Ok((PS0, 0)), &mut w.h), Finish::Created(_)));
+        let _ = b;
+    }
+    assert_eq!(w.o.shm.live(), OBJECTS);
+    assert_eq!(begin(&mut w, N - 1, PAGE, big, big), Err(err::ENOSPC), "or past the table");
+}
+
+/// The forwarding glue's matching (#792 L1): a create's answer is matched to the call in flight by process and
+/// sequence; a wrong sequence is stale, an ended creator's answer is the lent slot's and frees it.
+#[test]
+fn a_creates_answer_is_matched_by_sequence_and_an_ended_creators_frees_the_slot() {
+    use crate::forward::Calls;
+    let mut c: Calls<N> = Calls::new();
+    let seq = c.begin(1).unwrap();
+    assert_eq!(c.finish(1, seq.wrapping_add(1)), None, "another call's answer is stale");
+    assert_eq!(c.finish(1, seq), Some(true));
+    let seq = c.begin(2).unwrap();
+    c.cancel(2); // the creator ended: the slot is lent until the answer
+    assert_eq!(c.finish(2, seq.wrapping_add(1)), None);
+    assert_eq!(c.finish(2, seq), Some(false), "an orphan's answer");
+    assert!(c.begin(2).is_some(), "the place is free again");
 }

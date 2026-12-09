@@ -2,10 +2,11 @@
 //! `lichen_kcore::shm` decides (objects, windows, quotas); this file gives it memory, turns its windows into each
 //! process's PMP view, and reaps dead objects.
 //!
-//! - **Memory:** a small static pool per hart (`POOL_BYTES`, aligned to its size so every block is one NAPOT entry),
-//!   zeroed at allocation and at free. Palloc (#621) is core 0 only and thread-context only, so it cannot back a call
-//!   that traps on core 1 without the forwarding path of #625 group b; until then the pool stands in. Objects, handles
-//!   and windows are per hart, so every holder of an object runs on the hart that runs the call.
+//! - **Memory (#792):** on the P4 an object's block is a palloc kernel block (`Purpose::ShmObject`), asked of core 0 by the
+//!   forwarding path (`create`, `serve_create`, `finished`): palloc is core 0's and thread-context only. It is zeroed
+//!   when it is freed and again before any grant that finds its pages dirty. Objects, handles and windows are per hart,
+//!   so every holder of an object runs on the hart that runs the call. A static pool is left only for qemu-virt and hart
+//!   0's direct way in the check images (core 0's traps cannot call palloc); prod has none.
 //! - **Revoke:** `sync` rebuilds the view of every process whose windows changed. The current one reloads before it
 //!   returns to U (`k.reload`); a process that is not running loads its view without the window at its next switch.
 //! - **Free:** a dead object's block goes back only when no hart's loaded PMP (per the shadows) still reaches it, so a
@@ -126,6 +127,35 @@ impl Backing for Notify<'_> {
     }
 }
 
+/// Blocks that came back for no create and whose free notice the queue to core 0 could not take yet (0: empty slot; a
+/// palloc handle is never 0). Retried by `sync`; a full table would be a bug, and the block is then logged, not lost
+/// silently.
+#[cfg(feature = "esp32p4")]
+static STRAYS: [core::sync::atomic::AtomicU32; 4] = [const { core::sync::atomic::AtomicU32::new(0) }; 4];
+
+#[cfg(feature = "esp32p4")]
+fn stray(token: u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if crate::forward::shm_free(token) {
+        return;
+    }
+    if !STRAYS.iter().any(|s| s.compare_exchange(0, token, Relaxed, Relaxed).is_ok()) {
+        kprintln!("shm: no room to keep stray block {token:#x} pending: leaked (bug)");
+    }
+}
+
+/// Retry the stray frees the queue refused.
+#[cfg(feature = "esp32p4")]
+fn retry_strays() {
+    use core::sync::atomic::Ordering::Relaxed;
+    for s in &STRAYS {
+        let t = s.load(Relaxed);
+        if t != 0 && crate::forward::shm_free(t) {
+            s.store(0, Relaxed);
+        }
+    }
+}
+
 /// Rebuild the view of process `p` from its windows. False when the view cannot take them (it is not a view with room
 /// in entries 4-7): nothing changed then.
 fn apply(k: &mut Kernel, p: usize) -> bool {
@@ -146,6 +176,8 @@ fn apply(k: &mut Kernel, p: usize) -> bool {
 /// Apply every window change since the last call, then give back what can go. Runs after every SHM call and after a
 /// process ended (`objects::release`).
 pub fn sync(k: &mut Kernel) {
+    #[cfg(feature = "esp32p4")]
+    retry_strays();
     let dirty = k.objects.shm.take_dirty();
     for p in (0..MAX_PROCS).filter(|p| dirty & (1 << p) != 0) {
         if !apply(k, p) {
@@ -207,7 +239,8 @@ pub fn create(k: &mut Kernel, cur: usize, len: usize) -> Created {
     let max = k.procs[cur].grant.limits.shm_max;
     #[cfg(feature = "esp32p4")]
     if palloc_backed() && hart() == 1 {
-        let b = match k.objects.shm.create_begin(cur, len, max, SYSTEM_MAX, &mut k.handles) {
+        let system = k.procs[cur].grant.origin == lichen_abi::manifest::Origin::System;
+        let b = match k.objects.shm.create_begin(cur, len, max, SYSTEM_MAX, system, &mut k.handles) {
             Ok(b) => b,
             Err(e) => return Created::Now(e),
         };
@@ -249,8 +282,9 @@ pub fn finished(k: &mut Kernel, i: usize, res: isize, token: u32, base: u32, liv
             return;
         }
         Finish::Stray(t) => {
+            // cannot happen; if it does the block is kept pending until core 0 takes the free, never dropped
             kprintln!("shm: an answer for no create (place {i}): block {t:#x} handed back");
-            let _ = crate::forward::shm_free(t);
+            stray(t);
             return;
         }
     };
