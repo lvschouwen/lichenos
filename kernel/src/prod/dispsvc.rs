@@ -53,6 +53,9 @@ impl Host for Board {
     fn scanning(&mut self, buffer: usize) -> bool {
         display::scanning(buffer)
     }
+    fn frames(&mut self) -> u32 {
+        display::frames()
+    }
     fn focus(&mut self, pid: Option<u32>) {
         FOCUS.store(pid.unwrap_or(0), Release);
     }
