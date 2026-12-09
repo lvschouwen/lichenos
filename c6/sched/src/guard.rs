@@ -151,6 +151,27 @@ pub fn plan(
     Ok(stacks.len())
 }
 
+/// What `plan_all` came to: the SPI1 lock and the stack guards are planned independently, so a shortage of entries
+/// costs the stack guards, never the flash lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plans {
+    pub spi1: Result<Entry, PlanError>,
+    pub stacks: Result<usize, PlanError>,
+}
+
+/// The SPI1 lock first (the lowest free entry), then the stack guards on the entries that remain (rev-736 M4).
+pub fn plan_all(stacks: &[(u32, u32)], cfg: &[u8; PMP_ENTRIES], addr: &[u32; PMP_ENTRIES], out: &mut [Entry]) -> Plans {
+    let spi1 = plan_region(SPI1, cfg, addr, 0);
+    let (mut cfg2, mut addr2) = (*cfg, *addr);
+    if let Ok(e) = &spi1 {
+        if let (Some(c), Some(a)) = (cfg2.get_mut(e.index), addr2.get_mut(e.index)) {
+            *c = CFG_GUARD;
+            *a = e.pmpaddr;
+        }
+    }
+    Plans { spi1, stacks: plan(stacks, &cfg2, &addr2, out) }
+}
+
 /// The pmpcfg word `w` (entries 4w..4w+3) with entry `i`'s byte set to `byte`.
 pub const fn cfg_word_with(word: u32, i: usize, byte: u8) -> u32 {
     let shift = (i % 4) * 8;
@@ -192,6 +213,25 @@ mod tests {
         assert_eq!(guard_of(&p, 0x4080_2600 + 255), Some(1));
         assert_eq!(guard_of(&p, 0x4080_2600 + 256), None, "the usable stack");
         assert_eq!(guard_of(&p, 0x4080_2000 - 4), None);
+    }
+
+    #[test]
+    fn too_few_entries_drop_the_stack_guards_and_keep_the_spi1_lock() {
+        // the ROM left 12 entries in use: 4 are free, SPI1 takes one, so 3 of the 4 stacks fit and the plan is refused
+        let mut cfg = FREE;
+        for c in cfg.iter_mut().take(12) {
+            *c = 0x9F;
+        }
+        let stacks = [(0x4080_2000, 0x500), (0x4080_2600, 0x400), (0x4080_3000, 0xD00), (0x4080_4000, 0x500)];
+        let mut p = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; 4];
+        let r = plan_all(&stacks, &cfg, &NOADDR, &mut p);
+        assert_eq!(r.spi1.map(|e| e.index), Ok(12), "the lock is on the lowest free entry");
+        assert_eq!(r.stacks, Err(PlanError::Entries));
+        // with room for everything both are planned and no entry is shared
+        let mut p = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; 4];
+        let r = plan_all(&stacks, &FREE, &NOADDR, &mut p);
+        assert_eq!((r.spi1.map(|e| e.index), r.stacks), (Ok(0), Ok(4)));
+        assert_eq!([p[0].index, p[1].index, p[2].index, p[3].index], [1, 2, 3, 4]);
     }
 
     #[test]

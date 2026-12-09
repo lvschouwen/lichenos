@@ -14,9 +14,12 @@
 //! `rx` registers), packet mode: each frame restarts the link with one descriptor and then raises `PKT_LEN` so the
 //! host fetches exactly that frame; the host finishing the read raises `rx_eof`.
 //!
-//! Host-visible contract added here (the P4 side must match; it is not in the wire format): slave interrupt 0
-//! (CONF_W7 bit 0, `essl::send_slave_intr`) asks for a counter resync; shared register 0 holds the resync generation
-//! and changes when it is done.
+//! Host-visible contract added here (the P4 side must match; it is not in the wire format). Before EVERY HELLO (its own
+//! restart, a lost peer, a C6 reset) the host reads shared register 0, sends slave interrupt 0 (CONF_W7 bit 0,
+//! `essl::send_slave_intr`), waits for register 0 to change (the resync counter: both DMA paths stopped, TOKEN and
+//! PKT_LEN back to 0, every buffer and the session dropped, buffers re-armed), and only then zeroes its own counters.
+//! Shared registers 4..7 (a u32, never 0) are the boot generation, the same value TIME reports: a change means the C6
+//! rebooted. IO ready (HINF) is raised by the sdio thread, once the scheduler runs.
 // `*(&raw mut X)` is the form that never makes a reference to a `static mut` (static_mut_refs); clippy reads it as noise
 #![allow(clippy::deref_addrof)]
 use crate::backlight::Ledc;
@@ -120,16 +123,21 @@ const fn desc_w0(size: usize, length: usize, eof: bool, owner: bool) -> u32 {
 }
 
 static mut BUFS: Bufs = Bufs::new();
-static mut RXD: [Desc; RX_BUFS] = [Desc { w0: 0, buf: 0, next: 0 }; RX_BUFS];
+/// One descriptor more than buffers: the last chained descriptor stays as the DMA's parking place and a new buffer is
+/// always chained behind it and the link restarted (IDF's model; a drained list is never started afresh, rev-736 M2).
+const RXD_N: usize = RX_BUFS + 1;
+static mut RXD: [Desc; RXD_N] = [Desc { w0: 0, buf: 0, next: 0 }; RXD_N];
 static mut TXD: Desc = Desc { w0: 0, buf: 0, next: 0 };
 /// The engine, built by `init` before any thread runs; only the sdio thread uses it afterwards (and `publish` and
 /// `stats`, which run with interrupts off).
 static mut ENGINE: MaybeUninit<Engine<Ledc>> = MaybeUninit::uninit();
 /// Interrupt status bits the ISR cleared and the thread has not looked at yet.
 static LATCH: AtomicU32 = AtomicU32::new(0);
-/// The receive descriptor the hardware link ends with (the one a new buffer is appended behind).
-static mut RX_TAIL: Option<u8> = None;
-/// The resync generation shown in shared register 0.
+/// The receive descriptor the hardware link ends with (the one a new buffer is appended behind), and the oldest one
+/// the hardware has not completed yet. Descriptors are used in ring order, buffers in arming order.
+static mut RX_TAIL: Option<usize> = None;
+static mut RX_HEAD: usize = 0;
+/// The resync counter shown in shared register 0.
 static mut RESYNC_GEN: u8 = 0;
 
 fn engine() -> &'static mut Engine<Ledc> {
@@ -144,9 +152,9 @@ fn bufs() -> &'static mut Bufs {
     unsafe { &mut *(&raw mut BUFS) }
 }
 
-fn rxd(i: u8) -> *mut Desc {
-    // SAFETY: `i` is a pool index (< RX_BUFS); pointer arithmetic inside the static array.
-    unsafe { (&raw mut RXD).cast::<Desc>().add(usize::from(i)) }
+fn rxd(i: usize) -> *mut Desc {
+    // SAFETY: `i` is a ring index (< RXD_N); pointer arithmetic inside the static array.
+    unsafe { (&raw mut RXD).cast::<Desc>().add(i % RXD_N) }
 }
 
 fn rx_buf_addr(i: u8) -> u32 {
@@ -219,20 +227,28 @@ fn zero_counters() {
     }
 }
 
+/// Shared registers the host reads (CONF_W0..): byte 0 is the resync counter, bytes 4..7 the boot generation.
 fn set_shared_reg0(v: u8) {
     modify(HOST_CONF_W0, 0xFF, u32::from(v));
 }
 
-/// Append receive buffer `i` to the DMA list and count its token. `first`: nothing was outstanding, so the link starts
-/// at this descriptor; otherwise it is chained behind the tail and the link restarted (it parks at a finished tail).
-fn hw_arm(i: u8, first: bool) {
-    let d = rxd(i);
-    let addr = d as u32;
-    // SAFETY: the descriptor of a buffer the pools just gave to the DMA; written before the link can reach it.
+fn set_boot_gen_regs(g: u32) {
+    // SAFETY: the word holding shared registers 4..7 (the host reads it byte by byte).
+    unsafe { wr(HOST_CONF_W0 + 4, g) };
+}
+
+/// Append receive buffer `i` to the DMA list behind the tail descriptor and count its token. The very first buffer
+/// after a reset starts the link; every later one is chained behind the tail and the link restarted, whether the list
+/// is still running or has parked on its last finished descriptor.
+fn hw_arm(i: u8) {
+    // SAFETY: the statics are the sdio thread's; the descriptor chosen is not outstanding (the ring has one spare).
     unsafe {
+        let tail = *(&raw const RX_TAIL);
+        let n = tail.map_or(0, |t| (t + 1) % RXD_N);
+        let d = rxd(n);
+        let addr = d as u32;
         d.write_volatile(Desc { w0: desc_w0(FRAME_BUF, 0, false, true), buf: rx_buf_addr(i), next: 0 });
         fence(Ordering::SeqCst);
-        let tail = (*(&raw const RX_TAIL)).filter(|_| !first);
         match tail {
             Some(t) => {
                 (&raw mut (*rxd(t)).next).write_volatile(addr);
@@ -244,7 +260,7 @@ fn hw_arm(i: u8, first: bool) {
                 wr(SLC_TXLINK, LINK_START);
             }
         }
-        *(&raw mut RX_TAIL) = Some(i);
+        *(&raw mut RX_TAIL) = Some(n);
         // wdata and inc_more in one write: add 1 to the counter the host reads as TOKEN_RDATA
         wr(SLC_TOKEN1, 1 | TOKEN1_INC_MORE);
     }
@@ -275,22 +291,23 @@ fn hw_start_tx(s: TxStart) {
 
 /// Take every finished receive buffer from the head of the DMA list: owner cleared by the hardware.
 fn reap_rx(e: &mut Engine<Ledc>) {
-    while let Some(b) = e.rx_head() {
+    while e.rx_head().is_some() {
         // SAFETY: a descriptor the DMA may still be writing; only the owner bit decides, then the rest is stable.
-        let w0 = unsafe { (&raw const (*rxd(b)).w0).read_volatile() };
+        let h = unsafe { *(&raw const RX_HEAD) };
+        let w0 = unsafe { (&raw const (*rxd(h)).w0).read_volatile() };
         if w0 & OWNER != 0 {
             break;
         }
         fence(Ordering::SeqCst);
+        // SAFETY: the sdio thread's own cursor.
+        unsafe { *(&raw mut RX_HEAD) = (h + 1) % RXD_N };
         e.rx_done(((w0 >> 14) & 0x3FFF) as u16, w0 & EOF != 0);
     }
 }
 
 fn arm_all(e: &mut Engine<Ledc>) {
-    loop {
-        let first = e.rx.armed() == 0;
-        let Some(i) = e.rx_arm() else { break };
-        hw_arm(i, first);
+    while let Some(i) = e.rx_arm() {
+        hw_arm(i);
     }
 }
 
@@ -316,10 +333,13 @@ fn resync(e: &mut Engine<Ledc>) {
     pulse_conf0(CONF0_RX_RST | CONF0_TX_RST);
     zero_counters();
     // SAFETY: nothing owns the tail descriptor any more.
-    unsafe { *(&raw mut RX_TAIL) = None };
+    unsafe {
+        *(&raw mut RX_TAIL) = None;
+        *(&raw mut RX_HEAD) = 0;
+    }
     e.resync();
     arm_all(e);
-    // SAFETY: only the sdio thread touches the generation.
+    // SAFETY: only the sdio thread touches the counter.
     let g = unsafe {
         let g = (*(&raw const RESYNC_GEN)).wrapping_add(1);
         *(&raw mut RESYNC_GEN) = g;
@@ -359,6 +379,9 @@ fn service() {
 
 /// The sdio thread: wake on the interrupt, or every 2 ms for the link's timers and the diag line.
 pub fn thread() -> ! {
+    // IO ready only once a thread exists to answer: the fallback loop (no tick) never gets here, so the P4 sees a
+    // slave that is not ready rather than one that enumerates and then stays silent (rev-736 L1)
+    modify(HINF_CFG_DATA1, 0, HINF_IOREADY1);
     loop {
         threads::wait(Q_SDIO, 2);
         service();
@@ -368,18 +391,19 @@ pub fn thread() -> ! {
 /// Bring the slave up (before the threads run): the pins, the registers, the engine and the first receive buffers;
 /// IO ready last, so the host never sees a half-built slave. `seed` mixes into the boot generation.
 pub fn init(fw_id: u32, seed: u32) -> Readback {
-    let boot_gen = entropy() ^ seed.rotate_left(13) ^ (hw::systimer() as u32);
+    // the engine makes a 0 into 1 (TIME's gen is never 0): the registers must show what TIME shows
+    let boot_gen = (entropy() ^ seed.rotate_left(13) ^ (hw::systimer() as u32)).max(1);
     // SAFETY: before any thread runs, interrupts off: the only access to the engine's static.
     unsafe {
         (*(&raw mut ENGINE)).write(Engine::new(fw_id, [0; 16], boot_gen, Ledc));
     }
     hw_init();
     arm_all(engine());
-    // SAFETY: shared register 0 and the generation, before the host can look.
-    unsafe { *(&raw mut RESYNC_GEN) = boot_gen as u8 };
-    set_shared_reg0(boot_gen as u8);
+    // SAFETY: the resync counter, before the host can look.
+    unsafe { *(&raw mut RESYNC_GEN) = 0 };
+    set_shared_reg0(0);
+    set_boot_gen_regs(boot_gen);
     crate::tick::route(INTMTX_SLC0_MAP, LINE);
-    modify(HINF_CFG_DATA1, 0, HINF_IOREADY1);
     // SAFETY: SLC_TOKEN1 (read-only field [27:16]) and the host-side PKT_LEN register, reads.
     unsafe { Readback { token: (rd(SLC_TOKEN1) >> 16) & 0xFFF, pkt_len: rd(HOST + 0x60) & 0xF_FFFF } }
 }

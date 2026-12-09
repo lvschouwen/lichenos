@@ -164,16 +164,20 @@ pub struct GuardReport {
     pub cfg_found: [u32; 4],
     pub installed: usize,
     pub first: usize,
-    /// The PMP entry that locks SPI1 (`guard::SPI1`).
-    pub spi1: usize,
+    /// The PMP entry that locks SPI1 (`guard::SPI1`), when it was planned and installed.
+    pub spi1: Option<usize>,
+    /// Why the stack guards were refused (none are installed then).
     pub error: Option<guard::PlanError>,
+    /// Why the SPI1 lock was refused.
+    pub spi1_error: Option<guard::PlanError>,
 }
 
 /// One locked no-access PMP entry over the lowest `GUARD` bytes of every thread stack and of the kernel stack (#754,
 /// lichen_c6_sched::guard). After every `spawn` (which fills the stacks, guards included) and before `start`; the
 /// entries hold until the next reset. Entries the ROM left in use are skipped. One more locked no-access entry covers
 /// the SPI1 register block (`guard::SPI1`, rev-735x M1): the kernel runs from flash (XIP) and must never drive the
-/// flash itself, so any SPI1 access faults. All of it or none: a refused plan installs nothing.
+/// flash itself, so any SPI1 access faults. The two plans are independent and the SPI1 lock is planned first: a
+/// shortage of entries drops the stack guards, never the flash lock; each outcome is in the report.
 ///
 /// # Safety
 /// Before `start`, interrupts off; nothing reads or writes the guard words afterwards (the high-water scan starts
@@ -198,25 +202,41 @@ pub unsafe fn install_guards() -> GuardReport {
     stacks[n] = (&raw const _stack_bottom as u32, KSTACK);
     n += 1;
     let addr: [u32; guard::PMP_ENTRIES] = core::array::from_fn(pmpaddr_read);
+    // the SPI1 lock is planned first: a shortage of entries drops stack guards, never the flash lock (rev-736 M4)
     let mut plan = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1];
-    let planned = guard::plan(&stacks[..n], &cfg, &addr, &mut plan)
-        .and_then(|_| guard::plan_region(guard::SPI1, &cfg, &addr, plan[n - 1].index + 1));
-    let spi1 = match planned {
-        Ok(e) => e,
-        Err(e) => {
-            k.guard_error = Some(e);
-            return GuardReport { cfg_found, installed: 0, first: 0, spi1: 0, error: Some(e) };
-        }
+    let plans = guard::plan_all(&stacks[..n], &cfg, &addr, &mut plan);
+    let (spi1_plan, stacks_plan) = (plans.spi1, plans.stacks);
+    let mut report = GuardReport {
+        cfg_found,
+        installed: 0,
+        first: 0,
+        spi1: spi1_plan.as_ref().ok().map(|e| e.index),
+        error: stacks_plan.err(),
+        spi1_error: spi1_plan.as_ref().err().copied(),
     };
-    for e in plan[..n].iter().chain(core::iter::once(&spi1)) {
+    let chosen = stacks_plan.ok().map(|_| &plan[..n]).unwrap_or(&[]);
+    for e in chosen.iter().chain(spi1_plan.as_ref().ok()) {
         pmpaddr_write(e.index, e.pmpaddr);
         let w = e.index / 4;
         pmpcfg_write(w, guard::cfg_word_with(pmpcfg_read(w), e.index, guard::CFG_GUARD));
     }
-    k.guards = plan;
-    k.n_guards = n;
-    k.spi1 = Some(spi1);
-    GuardReport { cfg_found, installed: n, first: plan[0].index, spi1: spi1.index, error: None }
+    k.guard_error = report.error;
+    k.spi1 = spi1_plan.ok();
+    if report.error.is_none() {
+        k.guards = plan;
+        k.n_guards = n;
+        report.installed = n;
+        report.first = plan[0].index;
+    }
+    report
+}
+
+/// Whether the SPI1 lock is installed.
+pub fn spi1_locked() -> bool {
+    irq_off(|| {
+        // SAFETY: interrupts are off (irq_off).
+        unsafe { k() }.spi1.is_some()
+    })
 }
 
 /// What the guards came to, for the diag line: how many are in, or why none is (rev-754 L2).

@@ -30,10 +30,14 @@ impl Backlight for TestBl {
 }
 
 fn host_cfg() -> Config {
+    host_cfg_with(1536)
+}
+
+fn host_cfg_with(max_frame: u16) -> Config {
     Config {
         caps: 0x7f,
         required: Channel::Control.cap(),
-        max_frame: 1536,
+        max_frame,
         window: 4,
         credits: [4, 4, 2, 0, 0, 0, 0],
         build_id: 0x1234_5678,
@@ -508,4 +512,34 @@ fn the_diag_fields_fit_the_line_and_show_pool_use() {
     assert!(keys.len() <= 24 && keys.iter().all(|(k, _)| k.len() <= 10), "{keys:?}");
     assert!(keys.contains(&("sd_link", 1)));
     assert!(keys.iter().any(|(k, v)| *k == "sd_rxlow" && *v as usize <= RX_BUFS));
+}
+
+#[test]
+fn a_diag_line_longer_than_the_agreed_frame_is_cut_and_acks_still_flow() {
+    let mut s = Sim::new(true);
+    s.host = Link::new(Role::Host, host_cfg_with(512));
+    s.hello();
+    s.eng.set_line(&[b'x'; 700]);
+    s.send_ctl(Control::IdentReq);
+    s.pump();
+    let got = s.take();
+    let line = got.iter().find_map(|g| if let Got::Data(Channel::Diag, p) = g { Some(p.len()) } else { None });
+    assert_eq!(line, Some(512 - HEADER_LEN), "{got:?}");
+    assert_eq!(s.eng.stats.line_truncated, 1);
+    assert!(got.iter().any(|g| matches!(g, Got::Ctl(Control::Ident(_)))));
+    s.eng.set_line(b"next");
+    s.pump();
+    assert!(s.take().contains(&Got::Data(Channel::Diag, b"next".to_vec())), "the line channel is not wedged");
+}
+
+#[test]
+fn with_no_host_nothing_counts_as_a_drop_and_no_buffer_is_taken() {
+    let mut s = Sim::new(true);
+    for i in 0..5 {
+        s.eng.set_line(format!("c6 up s={i}").as_bytes());
+        s.now += 10_000;
+        s.pump();
+    }
+    assert_eq!(s.eng.stats.line_overwritten, 0, "a line replaced while the link is down was never sendable");
+    assert_eq!(s.eng.tx.pool().low_water() as usize, TX_BUFS, "an idle pass takes no transmit buffer");
 }
