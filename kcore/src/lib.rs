@@ -12,6 +12,7 @@ pub mod crash;
 pub mod elf;
 pub mod forward;
 pub mod gate;
+pub mod gfxwin;
 pub mod grant;
 pub mod hammer;
 pub mod handles;
