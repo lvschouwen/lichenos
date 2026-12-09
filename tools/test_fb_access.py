@@ -39,6 +39,7 @@ CONST = re.compile(
 )
 CONST_FILES = {
     "kcore/src/palloc.rs",  # defines DISPLAY_FB, DISPLAY_FB1, KERNEL_PSRAM and FB_PAGE
+    "abi/src/svc/display.rs",  # the wire's FRAME_ADDR literals (a kcore const assert pins them to palloc)
     "kcore/src/gfxwin.rs",  # the gfx service's back-buffer window, by flip state (#790)
     "kcore/src/gfxwin/tests.rs",  # its tests
     "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM

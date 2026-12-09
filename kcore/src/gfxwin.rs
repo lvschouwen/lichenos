@@ -21,6 +21,13 @@ use lichen_abi::svc::id;
 const BUFFERS: [(usize, usize); 2] = [DISPLAY_FB, DISPLAY_FB1];
 /// Bytes of one physical row of the frame (the panel's scan order, `lichen-gfx` `to_phys`).
 pub const ROW_BYTES: usize = FB_WIDTH * 2;
+// The wire's constants (`svc::display`) are the same buffers: a drift would point gfx at the wrong memory.
+const _: () = assert!(
+    lichen_abi::svc::display::FRAME_ADDR[0] as usize == CACHED_BASE + DISPLAY_FB.0
+        && lichen_abi::svc::display::FRAME_ADDR[1] as usize == CACHED_BASE + DISPLAY_FB1.0
+        && lichen_abi::svc::display::FRAME_BYTES as usize == FB_BYTES
+        && lichen_abi::svc::display::ROWS as usize == FB_HEIGHT
+);
 const _: () = assert!(FB_WIDTH == FB_HEIGHT && ROW_BYTES * FB_HEIGHT == FB_BYTES);
 
 /// The window of buffer `b` (0 or 1): its frame on the cached alias, R+W.
