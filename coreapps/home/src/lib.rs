@@ -7,6 +7,7 @@ pub mod apps;
 pub mod home;
 pub mod keys;
 pub mod platform;
+pub mod present;
 
 pub use home::Home;
 pub use platform::{Platform, SdkPlatform};
