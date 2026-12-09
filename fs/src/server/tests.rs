@@ -309,7 +309,8 @@ fn repeated_device_faults_remount_once_per_card_and_never_loop() {
         assert_eq!(call(&mut s, &a, Request::Write { file: g, data: &[b'z'; 200] }), Err(err::EIO));
     }
     assert_eq!((s.medium().failures, s.medium().attaches), (1, 2), "the same card is not remounted again");
-    s.medium().state.generation = 2; // the driver probed the card again
+    s.medium().state.generation = 2; // the driver probed the card again: the old mount ends at the next request
+    let g = opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ | open::WRITE }));
     for _ in 0..IO_STREAK {
         let _ = call(&mut s, &a, Request::Write { file: g, data: &[b'z'; 200] });
     }
@@ -473,4 +474,23 @@ fn the_connection_table_is_full_at_conn_max_and_frees_on_close() {
     assert_eq!(call(&mut s, &conn(1, CONN_MAX as u8), Request::Stat { path: "/sd" }), Err(err::EMFILE));
     s.closed(conn(1, 0).badge);
     assert!(call(&mut s, &conn(1, CONN_MAX as u8), Request::Stat { path: "/sd" }).is_ok());
+}
+
+#[test]
+fn a_card_probed_again_ends_the_mount_without_asking_for_another_probe() {
+    let mut s = svc();
+    let a = conn(1, 0);
+    write_file(&mut s, &a, "/sd/f", b"kept");
+    let f = opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ }));
+    s.medium().state.generation = 2;
+    assert_eq!(call(&mut s, &a, Request::Read { file: f, len: 4 }), Err(err::EBADF), "ids of the old mount are gone");
+    assert_eq!(s.medium().failures, 0, "a new generation is not a failure");
+    assert_eq!(s.medium().attaches, 2, "mounted again on the new generation");
+    assert_eq!(call(&mut s, &a, Request::Stat { path: "/sd/f" }), Ok(Out::Stat(FileKind::File, 4)));
+    // the card goes away: the mount ends, requests answer ENODEV, and it mounts again when a card is back
+    s.medium().state.present = false;
+    assert_eq!(call(&mut s, &a, Request::Stat { path: "/sd/f" }), Err(err::ENODEV));
+    assert!(!s.mounted());
+    s.medium().state = CardState { present: true, generation: 3, ..s.medium().state };
+    assert_eq!(call(&mut s, &a, Request::Stat { path: "/sd/f" }), Ok(Out::Stat(FileKind::File, 4)));
 }

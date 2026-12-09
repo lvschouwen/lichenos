@@ -1,0 +1,252 @@
+//! The fs process's side of the kernel's block service (#630, `svc::blk`): the card as a [`BlockDevice`] and a
+//! [`Medium`]. Pure logic over a [`Transport`] (one IPC call with a bounded timeout in the process, the kernel's real
+//! `BlkSvc` in the host tests), so the part protocol, the generation handling and the fault accounting are tested here.
+//!
+//! - A sector moves in `PARTS` messages (`svc::blk`); a transfer is complete or it failed, never half.
+//! - The card's state is cached (`card`) and refreshed by an INFO call only when it is not `Ready`, or after a transfer
+//!   answered that the card changed or failed: a healthy transfer costs no extra call.
+//! - A reply that says the card changed (`ESTALE`, `ENODEV`, `EAGAIN`) is `Io` to the engine but not a device fault; EIO,
+//!   a timeout or a dead service are device faults (`Medium::faults`), which the server turns into a remount after a
+//!   streak (`IO_STREAK`) and, through `Medium::failed`, a RESET asked of the kernel.
+//! - Every call is bounded by the transport's timeout, so a dead or restarting kernel side or a hung card ends in an
+//!   error, never in a wait without end.
+use crate::block::{BlockDevice, BlockError, SECTOR};
+use crate::server::{CardState, Medium};
+use crate::MountToken;
+use core::cell::RefCell;
+use lichen_abi::err;
+use lichen_abi::msg::{decode, encode, Header, MSG_MAX};
+use lichen_abi::svc::blk::{Info, Reply, Request, State, ESTALE, PARTS, PART_BYTES};
+
+/// One request to the block service and its reply, in whole messages. `Err` is an errno: the service's own answer
+/// (an error reply) or the transport's (ETIMEDOUT, EPIPE for a service that ended, ENODEV when nothing is connected).
+pub trait Transport {
+    /// Sends `msg`, waits (bounded) for the reply and returns its length in `reply`.
+    fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize>;
+}
+
+pub struct BlkClient<T: Transport> {
+    t: T,
+    txn: u32,
+    info: Info,
+    /// The cached `info` may be out of date: refresh before the next `card`.
+    stale: bool,
+    /// Device faults so far (wrapping): `Medium::faults`.
+    faults: u32,
+    /// Times `card` found the kernel's card `Failed` (wrapping): a RESET is asked on the first and then every
+    /// `RESET_EVERY`th, the kernel's own limit (`blksvc::RESET_MIN_MS`) bounding what actually reaches the card.
+    failed_seen: u32,
+}
+
+/// `card` asks for a reset on every this-many sightings of a failed card.
+pub const RESET_EVERY: u32 = 16;
+
+const ABSENT: Info = Info { state: State::Absent, generation: 0, sectors: 0, read_only: false };
+
+impl<T: Transport> BlkClient<T> {
+    pub const fn new(t: T) -> Self {
+        BlkClient { t, txn: 0, info: ABSENT, stale: true, faults: 0, failed_seen: 0 }
+    }
+
+    pub fn transport(&mut self) -> &mut T {
+        &mut self.t
+    }
+
+    /// One call; the reply as `f` makes of it (the borrow of the buffer ends here).
+    fn rpc<R>(&mut self, req: &Request<'_>, f: impl FnOnce(Reply<'_>) -> Option<R>) -> Result<R, isize> {
+        self.txn = self.txn.wrapping_add(1).max(1);
+        let mut out = [0u8; MSG_MAX];
+        let n = encode(req, self.txn, &mut out).map_err(|_| err::EINVAL)?;
+        let mut buf = [0u8; MSG_MAX];
+        let len = self.t.call(&out[..n], &mut buf)?;
+        let msg = buf.get(..len).ok_or(err::EPROTO)?;
+        let (h, rep): (Header, _) = decode::<Reply>(msg).map_err(|e| e.errno())?;
+        if h.txn != self.txn {
+            return Err(err::EPROTO);
+        }
+        match rep {
+            Err(code) => Err(code as isize),
+            Ok(r) => f(r).ok_or(err::EPROTO),
+        }
+    }
+
+    /// Ask the kernel how the card is. A service that cannot answer is "no card" for now.
+    pub fn refresh(&mut self) -> Info {
+        let got = self.rpc(&Request::Info, |r| if let Reply::Info(i) = r { Some(i) } else { None });
+        self.info = match got {
+            Ok(i) => i,
+            Err(_) => Info { state: State::Absent, ..self.info },
+        };
+        self.stale = false;
+        self.info
+    }
+
+    fn fault(&mut self) {
+        self.faults = self.faults.wrapping_add(1);
+        self.stale = true;
+    }
+
+    /// What a failed transfer means to the engine; books the fault or the card change.
+    fn failed(&mut self, e: isize) -> BlockError {
+        match e {
+            err::ERANGE => BlockError::OutOfRange,
+            err::EROFS => BlockError::ReadOnly,
+            // the card is not what the request was made for: not a fault of the device
+            ESTALE | err::ENODEV | err::EAGAIN | err::EPERM => {
+                self.stale = true;
+                BlockError::Io
+            }
+            _ => {
+                self.fault();
+                BlockError::Io
+            }
+        }
+    }
+
+    fn ready(&mut self) -> Result<Info, BlockError> {
+        if self.stale || self.info.state != State::Ready {
+            self.refresh();
+        }
+        if self.info.state == State::Failed {
+            // the kernel gave the card up: that is a device fault to the engine, so the server's streak ends in a remount
+            // and a RESET (rate-limited by the kernel)
+            self.fault();
+        }
+        (self.info.state == State::Ready).then_some(self.info).ok_or(BlockError::Io)
+    }
+
+    fn read_one(&mut self, lba: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        let generation = self.ready()?.generation;
+        for part in 0..PARTS {
+            let at = part as usize * PART_BYTES;
+            let dst = out.get_mut(at..at + PART_BYTES).ok_or(BlockError::OutOfRange)?;
+            let got = self.rpc(&Request::Read { generation, lba, part }, |r| match r {
+                Reply::Part { data } if data.len() == PART_BYTES => {
+                    dst.copy_from_slice(data);
+                    Some(())
+                }
+                _ => None,
+            });
+            got.map_err(|e| self.failed(e))?;
+        }
+        Ok(())
+    }
+
+    fn write_one(&mut self, lba: u64, data: &[u8]) -> Result<(), BlockError> {
+        let info = self.ready()?;
+        if info.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        for part in 0..PARTS {
+            let at = part as usize * PART_BYTES;
+            let chunk = data.get(at..at + PART_BYTES).ok_or(BlockError::OutOfRange)?;
+            let req = Request::Write { generation: info.generation, lba, part, data: chunk };
+            let got = self.rpc(&req, |r| matches!(r, Reply::Written).then_some(()));
+            got.map_err(|e| self.failed(e))?;
+        }
+        Ok(())
+    }
+
+    /// Ask the kernel to probe the card again; the next `card` shows the outcome.
+    pub fn reset(&mut self) {
+        let generation = self.info.generation;
+        let _ = self.rpc(&Request::Reset { generation }, |r| matches!(r, Reply::Reset).then_some(()));
+        self.stale = true;
+    }
+
+    /// The card as the server's `Medium` reports it.
+    pub fn card(&mut self) -> CardState {
+        if self.stale || self.info.state != State::Ready {
+            self.refresh();
+        }
+        // The kernel gave the card up (repeated faults) and only a reset brings it back: ask, without waiting for a
+        // volume's request streak, which a card that nobody has mounted never produces.
+        if self.info.state == State::Failed {
+            self.failed_seen = self.failed_seen.wrapping_add(1);
+            if self.failed_seen % RESET_EVERY == 1 {
+                self.reset();
+                self.refresh();
+            }
+        }
+        let i = self.info;
+        let up = i.state == State::Ready;
+        CardState {
+            present: up,
+            sectors: if up { i.sectors } else { 0 },
+            write_protected: i.read_only,
+            generation: i.generation,
+        }
+    }
+
+    pub fn faults(&self) -> u32 {
+        self.faults
+    }
+}
+
+/// The client behind a `RefCell`, shared by the medium and the device the engine owns while a volume is mounted. One
+/// thread, and no borrow outlives a call, so the cell never trips.
+pub type Shared<T> = RefCell<BlkClient<T>>;
+
+/// The mounted card's sectors, through the shared client.
+pub struct BlkDev<'m, T: Transport>(&'m Shared<T>);
+
+impl<T: Transport> BlockDevice for BlkDev<'_, T> {
+    fn sector_count(&self) -> u64 {
+        self.0.borrow().info.sectors
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        if !buf.len().is_multiple_of(SECTOR) {
+            return Err(BlockError::OutOfRange);
+        }
+        for (i, s) in buf.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
+            let at = lba.checked_add(i as u64).ok_or(BlockError::OutOfRange)?;
+            self.0.borrow_mut().read_one(at, s)?;
+        }
+        Ok(())
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        if !buf.len().is_multiple_of(SECTOR) {
+            return Err(BlockError::OutOfRange);
+        }
+        for (i, s) in buf.as_chunks::<SECTOR>().0.iter().enumerate() {
+            let at = lba.checked_add(i as u64).ok_or(BlockError::OutOfRange)?;
+            self.0.borrow_mut().write_one(at, s)?;
+        }
+        Ok(())
+    }
+    fn writable(&self) -> bool {
+        !self.0.borrow().info.read_only
+    }
+}
+
+/// The card for the server: `attach` hands out the device and the mount token.
+pub struct BlkMedium<'m, T: Transport> {
+    blk: &'m Shared<T>,
+    /// The one mount token, lent for one mount at a time (`Medium::attach`'s contract).
+    token: fn() -> &'m mut MountToken,
+}
+
+impl<'m, T: Transport> BlkMedium<'m, T> {
+    pub const fn new(blk: &'m Shared<T>, token: fn() -> &'m mut MountToken) -> Self {
+        BlkMedium { blk, token }
+    }
+}
+
+impl<'m, T: Transport> Medium<'m> for BlkMedium<'m, T> {
+    type Dev = BlkDev<'m, T>;
+    fn card(&self) -> CardState {
+        self.blk.borrow_mut().card()
+    }
+    fn attach(&mut self) -> Option<(BlkDev<'m, T>, &'m mut MountToken)> {
+        (self.blk.borrow_mut().info.state == State::Ready).then(|| (BlkDev(self.blk), (self.token)()))
+    }
+    fn failed(&mut self) {
+        self.blk.borrow_mut().reset();
+    }
+    fn faults(&self) -> u32 {
+        self.blk.borrow().faults()
+    }
+}
+
+#[cfg(test)]
+mod tests;
