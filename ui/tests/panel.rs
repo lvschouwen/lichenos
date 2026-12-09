@@ -64,3 +64,35 @@ fn a_panel_surface_needs_all_its_words() {
     assert!(Surface::new_panel(&mut ok, 5000, 1).is_none());
     assert!(Surface::new_panel(&mut ok, W, H).is_some());
 }
+
+/// #805 L2: the compositor in `Layout::Panel` reads a surface at the same index a panel `Surface` writes it, so what Home
+/// draws is what the compositor shows (a direct pin of the ui, gfx and SDK copies of the arithmetic).
+#[test]
+fn a_panel_surface_is_what_the_panel_layout_compositor_reads() {
+    use lichen_gfx::{Compositor, Layout};
+    let mut pan = vec![0u16; (W * H) as usize];
+    let mut s = Surface::new_panel(&mut pan, W, H).unwrap();
+    for y in 0..H as i32 {
+        for x in 0..W as i32 {
+            // a colour that differs at every pixel (W * H is under 2^16)
+            s.fill_rect(
+                Rect::new(x, y, 1, 1),
+                Rgb565::from(embedded_graphics::pixelcolor::raw::RawU16::new((y * W as i32 + x + 1) as u16)),
+            );
+        }
+    }
+    let want: Vec<u16> =
+        (0..H as i32).flat_map(|y| (0..W as i32).map(move |x| (y, x))).map(|(y, x)| s.pixel(x, y).unwrap()).collect();
+    let mut c = Compositor::new().with_layout(Layout::Panel);
+    let id = c.create(1, W, H).unwrap();
+    c.present(id, 1).unwrap();
+    for y in 0..H as i32 {
+        for x in 0..W as i32 {
+            assert_eq!(
+                c.pixel_at(x, y, |_| Some(&pan[..])),
+                want[(y as usize) * W as usize + x as usize],
+                "({x}, {y})"
+            );
+        }
+    }
+}
