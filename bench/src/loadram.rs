@@ -147,7 +147,7 @@ pub fn is_c6(word: &str) -> bool {
 }
 
 /// The records that make up a c6 reply; `c6prog`, `c6retry` and `c6log` lines are progress, never part of it.
-pub const C6_END: [&str; 6] = ["c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio"];
+pub const C6_END: [&str; 8] = ["c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio", "c6rom", "c6reset"];
 
 /// A c6 reply out of `lines` (#732, as capture.py's `feed_c6`): C6_END records (`tag key=value ...`) in any order,
 /// then `ok` after at least one of them, or `err reason=<x>` (also after records: c6fail, c6sdio).
@@ -581,7 +581,7 @@ c6read head=e9030220 rom_md5_4k=aa p4_md5_4k=aa match=1\nok\n\
 
     #[test]
     fn c6_words_are_never_resent_and_a_missing_reply_is_named() {
-        for w in ["c6 status", "c6 info", "c6 write c6img", "c6 sdio"] {
+        for w in ["c6 status", "c6 info", "c6 write c6img", "c6 sdio", "c6 rom", "c6 reset"] {
             assert!(!retry_ok(w), "{w}");
         }
         assert!(retry_ok("ver") && retry_ok("mem"), "#660 words keep their one retry");
