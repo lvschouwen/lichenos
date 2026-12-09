@@ -213,6 +213,22 @@ impl Bench {
                     Err("uart")
                 }
             }
+            C6Cmd::Rom => {
+                // Held in ROM with no job and no release, so a P4 reset finds the C6 where a bench step leaves it.
+                hw::c6::enter_rom();
+                if self.st.c6 != C6State::Dirty {
+                    self.st.c6 = C6State::Rom;
+                }
+                kreplyln!("c6rom held=rom");
+                kreplyln!("ok");
+                Ok(())
+            }
+            C6Cmd::Reset => {
+                kreplyln!("c6reset p4=system");
+                kreplyln!("ok");
+                platform::flush();
+                hw::rwdt::system_reset()
+            }
             C6Cmd::Status => {
                 self.status();
                 Ok(())

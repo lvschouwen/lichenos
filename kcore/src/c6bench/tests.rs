@@ -6,6 +6,9 @@ fn the_c6_verbs_parse() {
     assert_eq!(parse("c6 write c6img"), Ok(C6Cmd::WriteC6img));
     assert_eq!(parse("c6 status"), Ok(C6Cmd::Status));
     assert_eq!(parse("c6 sdio"), Ok(C6Cmd::Sdio));
+    assert_eq!(parse("c6 rom"), Ok(C6Cmd::Rom));
+    assert_eq!(parse("c6 reset"), Ok(C6Cmd::Reset));
+    assert_eq!(parse("c6 rom now"), Err(ParseError::ExtraArgs));
     assert_eq!(parse("c6 log 30"), Ok(C6Cmd::Log(30)));
     assert_eq!(parse("c6 log 120"), Ok(C6Cmd::Log(LOG_MAX_S)));
 }
