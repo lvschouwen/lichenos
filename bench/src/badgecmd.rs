@@ -175,12 +175,15 @@ fn run_opts(m: &ArgMatches, image: Option<(Vec<u8>, String)>) -> ops::RunOpts {
         follow: m.get_flag("follow"),
         required: req,
         prod_settle: prod.then_some(settle),
+        send: m.get_many::<String>("send").into_iter().flatten().cloned().collect(),
+        reply_secs: m.get_one::<u32>("reply-timeout").copied().unwrap_or(3),
     }
 }
 
 fn run_summary(o: &ops::RunOpts, what: &str) -> String {
     let profile = o.prod_settle.map_or("check".to_string(), |s| format!("prod settle={s}s"));
-    format!("{what} timeout={}s boot-timeout={}s profile={profile}", o.secs, o.boot_secs)
+    let sends = if o.send.is_empty() { String::new() } else { format!(" send={}", o.send.join(",")) };
+    format!("{what} timeout={}s boot-timeout={}s profile={profile}{sends}", o.secs, o.boot_secs)
 }
 
 pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
@@ -195,6 +198,7 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
         (None, true) => (None, "--reset-only".to_string()),
     };
     let o = run_opts(m, image);
+    crate::remote::send_words_ok(&o.send).map_err(BenchError::Usage)?; // before the lock and the badge
     let recover = match m.get_one::<PathBuf>("recover") {
         Some(p) => Some((known_good(p)?, slot_arg(m, "run --recover")?)),
         None => None,
@@ -211,6 +215,9 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
         }
         println!("\n{}", logparse::render(&r.report, &r.problems));
         print_perf(&r.log);
+        for s in loadram::send_replies(&r.log, &o.send) {
+            println!("SEND {} {}", s.word, if s.ok() { "ok" } else { s.status.as_str() });
+        }
         let mut verdict =
             format!("{} verdict={}{}", if r.pass() { "PASS" } else { "FAIL" }, r.verdict(), r.boot_note());
         let mut e = report::RunEntry::from_run("run", &r);
@@ -352,6 +359,7 @@ pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
                 None => None,
             };
             let o = cycles::LoopOpts { cycles, run: run_opts(m, None), recover, stop_on_fail: stop };
+            crate::remote::send_words_ok(&o.run.send).map_err(BenchError::Usage)?;
             let s = run_summary(&o.run, &format!("cycles={cycles}"));
             (s, Box::new(move |t, port| cycles::reboot_loop(t, port, &o)))
         }
@@ -623,6 +631,8 @@ mod tests {
                 follow: false,
                 required: logparse::default_required(),
                 prod_settle: None,
+                send: Vec::new(),
+                reply_secs: 3,
             },
             recover: None,
             stop_on_fail: false,

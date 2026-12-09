@@ -97,6 +97,13 @@ fn one_step(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, out: &
             let w = ops::write_slot(t, port, need(&inp.image, "--image")?, slot);
             let w = ops::released(t, port, w)?;
             out.log.push_str(&format!("wrote {} bytes to {slot}, sha256 {}\n", w.bytes, w.sha256));
+            // #797: a flash step with sends or checks also captures the first boot of the new image (one reset)
+            if !step.send.is_empty() || !step.checks.is_empty() {
+                let log = capture(t, port, step, inp)?;
+                judge_step(step, &log, out);
+                out.log.push_str(&benchlog::strip_host_paths(&log));
+                out.log.push('\n');
+            }
             Ok(())
         }
         Kind::SetTrial => {
@@ -363,6 +370,21 @@ mod tests {
         assert!(o.failures.iter().any(|f| f.starts_with("step 01: send c6link start")), "{:?}", o.failures);
         assert!(o.failures.iter().any(|f| f.contains("not_sent") && f.contains("svckill 3")), "{:?}", o.failures);
         assert_eq!(fake.captures(), 1, "the second step never ran");
+    }
+
+    #[test]
+    fn a_flash_step_with_sends_captures_the_first_boot_of_the_new_image() {
+        let steps = "[step.01]\nkind = \"flash\"\nsecs = 20\nsend = \"svckill 4\"\nexpect.01 = \"kernel ready\"\n";
+        let img = crate::deploy::tests_support::esp_image(0x4FF1_0000, 0x40);
+        let inp = Inputs { image: Some(img), slot: Some("ota_0".into()), ram: None };
+        let ok =
+            format!("{BOOT}\n--- send svckill 4\n--- got svckill service=4 state=requested\n--- reply svckill 4 ok\n");
+        let (o, fake) = run_with(&sc(steps), &[&ok], &inp);
+        assert!(o.pass(), "{:?} {:?}", o.failures, o.error);
+        assert!(fake.wrote() && fake.captures() == 1);
+        let bad = format!("{BOOT}\n--- send svckill 4\n--- got svckill err reason=busy\n--- reply svckill 4 err\n");
+        let (o, _) = run_with(&sc(steps), &[&bad], &inp);
+        assert!(o.failures.iter().any(|f| f.starts_with("step 01: send svckill 4")), "{:?}", o.failures);
     }
 
     #[test]

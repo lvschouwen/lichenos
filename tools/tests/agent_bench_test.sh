@@ -62,6 +62,7 @@ check 0 "plain words pass" 726 diag PORT mem
 # L8: a key=value with a dot is not a path; the run dir is removed after the run
 check 0 "key=value untouched" 726 run PORT k.bin --config build=fw.x
 has "--config build=fw.x"
+check 0 "run --send passes the quoted word" 726 run PORT k.bin --slot ota_0 --send "svckill 4" --reply-timeout 10; has "svckill 4"
 # #800: an image past the load-ram bound is refused before lichen-bench runs; one under it passes
 python3 - "$tmp" <<'PY'
 import struct, sys
