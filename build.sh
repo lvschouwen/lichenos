@@ -150,9 +150,11 @@ papp_overlay() { # name place k output: a check-row image over places only test 
 STACK=$(sed -n 's/^pub const STACK_RESERVE: usize = \([0-9][0-9]*\);$/\1/p' kcore/src/image.rs)
 [ -n "$STACK" ] || { echo "STACK_RESERVE not found in kcore/src/image.rs" >&2; exit 2; }
 SIMAGES=$(python3 -I tools/sysbundle.py places)
-slink() { # crate index [bin]: the system image of crate at system place index, output sys-<crate>.elf (bin: a coreapps crate)
+slink() { # crate index [bin [name]]: the system image of crate at system place index, output sys-<name>.elf, the name defaulting to the
+  # crate's (bin: a coreapps crate; SLINK_FEATURES: cargo features of an SDK-style crate, e.g. fs-svc's bench self-test, #630)
+  local n=${4:-$1}
   [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
-  local ld=$PWD/$OUT/sys-$1.ld text data tlen dlen
+  local ld=$PWD/$OUT/sys-$n.ld text data tlen dlen
   read -r text data tlen dlen < <(python3 -I tools/sysbundle.py place "$2")
   sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
       -e "s/@TWIN0@/$text/" -e "s/@TWIN1@/$(printf 0x%x $((text + tlen)))/" \
@@ -162,12 +164,13 @@ slink() { # crate index [bin]: the system image of crate at system place index, 
     # script's path is the same for every place, so cargo's fingerprint would not see a change of place (#630: Home moved
     # from place 0 to place 2): the place number rides in the flags (a harmless symbol) and a new place links again.
     RUSTFLAGS="-C link-arg=-T$ld -C link-arg=--defsym=__lichen_system_place=$2" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
-      --target-dir "target/app-sys-$1-$PLAT"
+      --target-dir "target/app-sys-$n-$PLAT"
   else
-    LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
+    LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} --target $TARGET \
+      --target-dir "target/app-sys-$n-$PLAT"
   fi
-  "$OBJCOPY" --strip-debug "target/app-sys-$1-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$1.elf"
-  echo "system image $1 (place $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$1.elf") bytes"
+  "$OBJCOPY" --strip-debug "target/app-sys-$n-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$n.elf"
+  echo "system image $n (place $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$n.elf") bytes"
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
@@ -290,6 +293,16 @@ else
       kernel sys-bench-echo esp32p4,svc-kill,kcold kernel-sys-bench-echo kcold
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin" "$OUT/kernel-sys-bench-echo.kcold.blob"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
+    sys-fs-bench)
+      # The fs service with its bench self-test alone in the slot bundle (#630): a prod kernel (the card driver and the block
+      # service) whose table holds only it, so the card gets first light with no display service in the way. It writes, reads
+      # and compares a file through the server, and an app connection without the system attestation is refused. Never release.
+      SLINK_FEATURES=selftest slink fs-svc 0 "" fs-svc-selftest
+      SYSTABLE=$PWD/$OUT/sysimg-fs-bench.bin
+      stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-fs-bench.json "$OUT"
+      kernel sys-fs-bench esp32p4,kcold,blk kernel-sys-fs-bench kcold
+      python3 -I tools/sysbundle.py pack apps/sys-fs-bench.json "$OUT" "$OUT/kernel-sys-fs-bench.bin" "$OUT/kernel-sys-fs-bench.slot.bin" "$OUT/kernel-sys-fs-bench.kcold.blob"
+      echo "slot image: $OUT/kernel-sys-fs-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-fs-bench.slot.bin") bytes)" ;;
     sys-home)
       # Home as the core-app image for system place 0 (#805): the image and its table only, no kernel; the gate packs it
       slink lichen-home-app 0 home
@@ -298,6 +311,6 @@ else
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo or sys-home)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench or sys-home)" >&2; exit 2 ;;
   esac
 fi
