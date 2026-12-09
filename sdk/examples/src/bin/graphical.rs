@@ -4,7 +4,7 @@
 
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
-use lichen_sdk::gfx::{fill_rgb565, rgb565, Gfx, PixelFormat};
+use lichen_sdk::gfx::{rgb565, Gfx, PanelPixels, PixelFormat};
 use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
@@ -30,7 +30,7 @@ fn main(_: Args) -> Result<()> {
     let mut input = Input::connect(Sys, &mut hub)?;
     let (timer, tick) = hub.timer()?;
     let info = gfx.display_info()?;
-    let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565)?;
+    let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565Panel)?;
     input.focus()?;
 
     let clock = lichen_sdk::time::Clock(Sys);
@@ -38,9 +38,10 @@ fn main(_: Args) -> Result<()> {
     let mut quit = false;
     while !quit {
         {
-            let (stride, size, rect) = (surface.stride(), surface.size(), surface.rect());
-            let mut px = surface.map()?;
-            fill_rgb565(px.as_mut_slice(), stride, size, rect, rgb565(hue, 255 - hue, 128));
+            let ((w, h), rect) = (surface.size(), surface.rect());
+            let mut map = surface.map()?;
+            let mut px = PanelPixels::new(map.as_u16_mut()?, w, h).ok_or(Error::INVAL)?;
+            px.fill_rect(rect, rgb565(hue, 255 - hue, 128));
         }
         gfx.damage(&surface, surface.rect())?;
         gfx.present(&surface)?;

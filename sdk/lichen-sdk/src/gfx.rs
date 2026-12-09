@@ -1,4 +1,4 @@
-//! The graphics service (gfx, service 4). An app draws into a surface's shared memory and tells the service what
+//! The graphics service (gfx, service 4, protocol v2). An app draws into a surface's shared memory and tells the service what
 //! changed (`damage`), then shows it (`present`). The pixels never travel in a message: SURFACE_CREATE's reply carries
 //! the shared-memory handle.
 use crate::abi::calls::prot;
@@ -11,7 +11,7 @@ use crate::handle::{Handle, Mapping, Shm};
 use crate::os::{Error, Os, Result, Sys};
 
 use crate::abi::svc::gfx::surface_bytes;
-pub use crate::abi::svc::gfx::{DisplayInfo, PixelFormat, Rect, Rotation, SurfaceInfo, DIM_MAX};
+pub use crate::abi::svc::gfx::{DisplayInfo, Event, PixelFormat, Rect, Rotation, SurfaceInfo, DIM_MAX};
 
 /// What a surface's memory must grant: map it, read it and write it.
 const SURFACE_RIGHTS: u32 = rights::MAP | rights::READ | rights::WRITE;
@@ -103,6 +103,15 @@ impl<O: Os> Gfx<O> {
         let mut b = [0; MSG_MAX];
         match self.c.call_plain::<_, Reply>(&Request::Present { surface: s.id() }, &mut b)? {
             Reply::Presented { frame } => Ok(frame),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// The next event the service queued for this client (a surface to resize or close), None when there is none. The
+    /// service signals the connection's notify bit when it queues one (`Client::connect`'s notify).
+    pub fn poll_event(&mut self) -> Result<Option<Event>> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::EventPoll, &mut b)? {
+            Reply::Event(e) => Ok(e),
             _ => Err(Error::PROTO),
         }
     }
@@ -222,6 +231,7 @@ mod tests {
                 Request::Damage { .. } => reply(&h, &Reply::Damaged, None),
                 Request::Present { .. } => reply(&h, &Reply::Presented { frame: 41 }, None),
                 Request::SurfaceRelease { .. } => reply(&h, &Reply::Released, None),
+                Request::EventPoll => reply(&h, &Reply::Event(Some(Event::Close { surface: 7 })), None),
                 Request::DisplayInfo => reply(
                     &h,
                     &Reply::Display(DisplayInfo {
@@ -235,6 +245,14 @@ mod tests {
                 ),
             }
         });
+    }
+
+    #[test]
+    fn the_next_event_is_fetched_with_one_call() {
+        let os = MockOs::new();
+        server(&os);
+        let mut gfx = Gfx::connect(&os).unwrap();
+        assert_eq!(gfx.poll_event().unwrap(), Some(Event::Close { surface: 7 }));
     }
 
     #[test]
