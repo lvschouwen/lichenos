@@ -115,6 +115,8 @@ step "system image: esp32p4 sys-home (#805: Home linked for core app place 0; sy
 step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the echo-svc and rogue-svc stand-ins in the bundle)"
 ./build.sh esp32p4 sys-bench
 ./build.sh esp32p4 sys-bench-echo # echo-svc alone: the #791 GOOD row
+step "release build: esp32p4 sys-fs-bench (#630: fs-svc with its bench self-test alone in a prod-kernel slot image)"
+./build.sh esp32p4 sys-fs-bench
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -500,6 +502,21 @@ python3 -I tools/check_image.py --prod --kcold target/lichen/esp32p4/kernel.elf 
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel.slot.bin
 echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc, fs-svc and Home), health gate in prod and sys-bench"
 
+# The fs service's bench self-test (#630) is the sys-fs-bench image's alone: its marker is in that bundle's fs image and in no
+# other image, the prod fs-svc included (the kernel images carry the hash of their bundle, never the bundle, so the check is on
+# the bundle images and the slot images).
+step "the fs-svc self-test stays out of prod (#630)"
+if ! grep -aq 'fs-svc: selftest' target/lichen/esp32p4/sys-fs-svc-selftest.elf; then
+  echo "guard self-test failed: the bench fs-svc image does not carry its self-test" >&2
+  exit 1
+fi
+for f in target/lichen/esp32p4/sys-fs-svc.elf target/lichen/esp32p4/kernel.slot.bin; do
+  if grep -aq 'fs-svc: selftest' "$f"; then
+    echo "the fs-svc self-test is in $f" >&2
+    exit 1
+  fi
+done
+
 step "the hostile suite is check-b's only (#623)"
 # Its row text in the loaded image (the functions inline away under LTO): check-b must have it, no other image may.
 hs_text='hostile.summary'
@@ -532,7 +549,7 @@ done
 echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench, kernel-c6-dev and kernel-sys-dev; 64 B only in kernel-gfx-bench-l2-64"
 
 step "the KCOLD slot image carries the blob its own descriptor names (#793)"
-for k in kernel kernel-sys-dev kernel-sys-bench kernel-sys-bench-echo kernel-kcold-bench; do
+for k in kernel kernel-sys-dev kernel-sys-bench kernel-sys-bench-echo kernel-kcold-bench kernel-sys-fs-bench; do
   python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/$k.slot.bin target/lichen/esp32p4/$k.elf
 done
 
@@ -546,7 +563,7 @@ step "every kernel image is either load-ram or flash-only (#797, #803)"
 # error too. That the front door REFUSES a flash-only image is not asserted here: it refuses by size, and a marker in the
 # image for it is the follow-up #806 (prod is refused by test, v3_load_ram_test.py).
 ram_run=(kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-compositor-bench kernel-c6-dev kernel-c6-link-bench)
-flash_only=(kernel kernel-crash-test kernel-crash-test-late kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64)
+flash_only=(kernel kernel-sys-fs-bench kernel-crash-test kernel-crash-test-late kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64)
 in_list() { local k=$1; shift; local x; for x in "$@"; do [ "$x" = "$k" ] && return 0; done; return 1; }
 # kernel-kcold-bench.flash.elf is an intermediate (the ELF without its cold section, #793), not an image
 mapfile -t built < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | sed 's|.*/||; s|\.elf$||')
@@ -570,7 +587,7 @@ echo "image classes: ${#ram_run[@]} load-ram, ${#flash_only[@]} flash-only, each
 
 step "image check (RAM-only, inside the limits), both profiles"
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench kernel-sys-bench-echo; do
+  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.

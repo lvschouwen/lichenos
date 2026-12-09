@@ -11,6 +11,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "selftest")]
+mod selftest;
+
 use abi::kobj::{recv, IpcDesc};
 use abi::msg::MSG_MAX;
 use abi::svc::id;
@@ -194,12 +197,20 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     };
     let mut buf = [0u8; MSG_MAX];
     let mut last = None;
+    #[cfg(feature = "selftest")]
+    let mut tested = false;
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
         if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, IDLE_WAIT_US) == 0 {
             serve(srv, &d, &mut buf);
         }
         watch(&mut last, srv);
+        // bench only: once the card is up, drive the server with synthetic connections and print the verdict
+        #[cfg(feature = "selftest")]
+        if !tested && last.is_some_and(|c: CardState| c.present) {
+            tested = true;
+            selftest::run(srv);
+        }
     }
 }
 
