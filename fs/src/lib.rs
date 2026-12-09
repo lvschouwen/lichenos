@@ -10,6 +10,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod blkclient;
 mod block;
 mod dev;
 mod error;

@@ -298,6 +298,7 @@ dependencies = [
  "hadris-io",
  "hadris-storage",
  "lichen-abi",
+ "lichen-kcore",
 ]
 
 [[package]]

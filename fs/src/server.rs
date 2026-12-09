@@ -139,6 +139,8 @@ pub struct Server<'m, M: Medium<'m>, P: Policy, const FILES: usize> {
     vol: Option<FsService<'m, M::Dev, FILES>>,
     /// Mounts so far: a capability of an earlier mount is never used on a later one.
     mounts: u32,
+    /// The card generation the current mount was made on: another one means the card was probed again (or is gone).
+    mounted_gen: u32,
     /// The card generation whose mount failed (no retry until the driver reports another).
     refused: Option<(u32, FsError)>,
     /// Requests in a row that failed with a device fault.
@@ -158,6 +160,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
             policy,
             vol: None,
             mounts: 0,
+            mounted_gen: 0,
             refused: None,
             io_streak: 0,
             remounted: None,
@@ -183,6 +186,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
             addr_of_mut!((*p).policy).write(policy);
             addr_of_mut!((*p).vol).write(None);
             addr_of_mut!((*p).mounts).write(0);
+            addr_of_mut!((*p).mounted_gen).write(0);
             addr_of_mut!((*p).refused).write(None);
             addr_of_mut!((*p).io_streak).write(0);
             addr_of_mut!((*p).remounted).write(None);
@@ -226,6 +230,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
             match FsService::mount(dev, token) {
                 Ok(v) => {
                     self.vol = Some(v);
+                    self.mounted_gen = card.generation;
                     self.mounts = self.mounts.wrapping_add(1);
                     self.refused = None;
                 }
@@ -238,8 +243,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
         self.vol.as_mut().ok_or(err::ENODEV)
     }
 
-    /// Drop the volume and everything granted on it, flushing what it can, and let the driver re-probe.
-    fn teardown(&mut self) {
+    /// Drop the volume and everything granted on it, flushing what it can.
+    fn drop_mount(&mut self) {
         if let Some(v) = self.vol.take() {
             let _ = v.unmount();
         }
@@ -247,6 +252,11 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
             c.cap = None;
         }
         self.dirs = [None; DIRS];
+    }
+
+    /// `drop_mount` after repeated device faults, and let the driver re-probe.
+    fn teardown(&mut self) {
+        self.drop_mount();
         self.medium.failed();
     }
 
@@ -289,6 +299,11 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
             }));
         }
         lichen_abi::manifest::permits(c.caps, id::FS, op_of(&req), None)?;
+        // a card that was probed again, or is gone, ends the mount it carried: ids of the old volume die with it
+        let card = self.medium.card();
+        if self.vol.is_some() && (!card.present || card.generation != self.mounted_gen) {
+            self.drop_mount();
+        }
         let i = self.cap(c)?;
         let faults = self.medium.faults();
         let r = self.op(i, req, scratch);

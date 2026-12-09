@@ -13,3 +13,6 @@ hadris-fat = { version = "=3.0.0-rc.4", default-features = false, features = ["s
 hadris-fs = { version = "=3.0.0-rc.4", default-features = false }
 hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features = ["sync"] }
 hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+lichen-kcore = { path = "../kcore" }
