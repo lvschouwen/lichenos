@@ -7,6 +7,36 @@ const STATUS: usize = UART0 + 0x1C; // TXFIFO_CNT in [23:16]
 /// The TX FIFO holds 128 bytes; stop short of that.
 const FIFO_FULL: u32 = 120;
 
+const CLKDIV: usize = UART0 + 0x14; // UART_CLKDIV_SYNC_REG: CLKDIV [11:0], CLKDIV_FRAG [23:20]
+const REG_UPDATE: usize = UART0 + 0x98; // bit 0, self-clearing: latches the *_SYNC registers
+/// The console's baud rate and the clock the ROM leaves UART0 on (the 40 MHz crystal).
+const CONSOLE_BAUD: u32 = 115_200;
+const CONSOLE_SCLK_HZ: u32 = 40_000_000;
+
+/// The UART_CLKDIV word of the 115200 console from the crystal (0x30015b on a flashed boot, #823).
+pub const fn console_clkdiv() -> u32 {
+    match u1::divider(CONSOLE_SCLK_HZ, CONSOLE_BAUD) {
+        Some(d) => d.int | d.frag << 20,
+        None => 0,
+    }
+}
+
+/// Put UART0 back on the 115200 console divider, whatever the reset reason (#823): a system or watchdog reset does not
+/// reset UART0's divider, so a boot after a load-ram session (the stub's 460800) was unreadable at the normal baud.
+/// The first thing the kernel does; bytes already in the FIFO go out at the new rate.
+pub fn console_reinit() {
+    // SAFETY: UART0 divider and update registers, written by core 0 before anything else prints.
+    unsafe {
+        write32(CLKDIV, console_clkdiv());
+        write32(REG_UPDATE, 1);
+        for _ in 0..100_000u32 {
+            if read32(REG_UPDATE) & 1 == 0 {
+                break;
+            }
+        }
+    }
+}
+
 pub fn txfifo_count() -> u32 {
     // SAFETY: UART0 status register, a read without side effects.
     (unsafe { read32(STATUS) } >> 16) & 0xFF
@@ -260,6 +290,10 @@ pub mod u1 {
                     assert!(error_ppm(src, baud) < 20_000, "{src:?} {baud}: {} ppm", error_ppm(src, baud));
                 }
             }
+        }
+        #[test]
+        fn the_console_divider_is_the_flashed_boots() {
+            assert_eq!(super::super::console_clkdiv(), 0x30_015b);
         }
         #[test]
         fn known_words() {
