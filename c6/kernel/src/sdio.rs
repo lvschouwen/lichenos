@@ -72,6 +72,9 @@ const HINF_CFG_DATA1: usize = 0x6001_6004;
 const INTMTX_SLC0_MAP: usize = 0x6001_0000 + 0x100;
 const IO_MUX_SDIO_CMD: usize = 0x6009_004C;
 const RNG_DATA: usize = 0x600B_2808;
+/// The APM controller filters (`apm_ll_*_enable_ctrl_filter_all`, `soc/esp32c6/register/soc/*apm*_reg.h`): HP_APM,
+/// LP_APM0 and LP_APM `FUNC_CTRL`, one enable bit per access path, all set at reset.
+const APM_FUNC_CTRL: [usize; 3] = [0x6009_9000 + 0xC4, 0x6009_9800 + 0xC4, 0x600B_3800 + 0xC4];
 
 // SLC_CONF0 / CONF1
 const CONF0_TX_RST: u32 = 1 << 0;
@@ -391,9 +394,26 @@ pub fn thread() -> ! {
     }
 }
 
+/// Let the DMA masters reach memory (#794): at reset the APM filters pass only masters in TEE mode, and only the HP
+/// CPU starts in TEE mode, so the SLC DMA can neither land a host packet in a receive buffer (no descriptor ever
+/// completes: HELLO written and lost) nor fetch a frame for the host. IDF's app startup does the same for every app
+/// (`bootloader_init_mem`: `apm_hal_enable_ctrl_filter_all(false)`); the C6 has no TEE, and the CPU's own accesses stay
+/// under the PMP guards. Returns the three registers ORed, as found and as left (0: every filter off).
+fn apm_open() -> (u32, u32) {
+    APM_FUNC_CTRL.iter().fold((0, 0), |(was, now), &r| {
+        // SAFETY: an APM FUNC_CTRL register (R/W enable bits), read, then written before any DMA is started.
+        unsafe {
+            let found = rd(r);
+            wr(r, 0);
+            (was | found, now | rd(r))
+        }
+    })
+}
+
 /// Bring the slave up (before the threads run): the pins, the registers, the engine and the first receive buffers;
 /// IO ready last, so the host never sees a half-built slave. `seed` mixes into the boot generation.
 pub fn init(fw_id: u32, seed: u32) -> Readback {
+    let (apm_was, apm) = apm_open();
     // the engine makes a 0 into 1 (TIME's gen is never 0): the registers must show what TIME shows
     let boot_gen = (entropy() ^ seed.rotate_left(13) ^ (hw::systimer() as u32)).max(1);
     // SAFETY: before any thread runs, interrupts off: the only access to the engine's static.
@@ -408,7 +428,7 @@ pub fn init(fw_id: u32, seed: u32) -> Readback {
     set_boot_gen_regs(boot_gen);
     crate::tick::route(INTMTX_SLC0_MAP, LINE);
     // SAFETY: SLC_TOKEN1 (read-only field [27:16]) and the host-side PKT_LEN register, reads.
-    unsafe { Readback { token: (rd(SLC_TOKEN1) >> 16) & 0xFFF, pkt_len: rd(HOST + 0x60) & 0xF_FFFF } }
+    unsafe { Readback { token: (rd(SLC_TOKEN1) >> 16) & 0xFFF, pkt_len: rd(HOST + 0x60) & 0xF_FFFF, apm_was, apm } }
 }
 
 /// What the hardware counters read after `init`: the host sees the same values (TOKEN_RDATA, PKT_LEN).
@@ -417,6 +437,10 @@ pub struct Readback {
     pub token: u32,
     /// Bytes queued for the host (expect 0).
     pub pkt_len: u32,
+    /// The APM filter enables, ORed, as the ROM and stage left them (nonzero: the filters were on) and after
+    /// `apm_open` (expect 0).
+    pub apm_was: u32,
+    pub apm: u32,
 }
 
 /// The text the link carries on its diag channel (the heartbeat's lines).

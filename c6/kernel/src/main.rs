@@ -115,6 +115,10 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     con.dec(lichen_c6_sdio::engine::RX_BUFS as u32);
     con.puts(" pkt_len ");
     con.dec(sd.pkt_len);
+    con.puts(" apm ");
+    con.hex32(sd.apm_was);
+    con.puts(" -> ");
+    con.hex32(sd.apm);
     con.put(b'\n');
     sched_start(&mut con)
 }
