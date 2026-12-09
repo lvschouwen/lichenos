@@ -199,18 +199,18 @@ run_verb() {
     # #800: the installed binary's own load-ram window can lag the linker script, so the image goes through the same
     # front door as the other load-ram entry first. Fails closed: a checker that is missing or errors refuses the run.
     if [ "$verb" = load-ram ]; then
-        local img='' seen_port=''
+        # every existing file after PORT is checked (the image is load-ram's only file-valued argument, so option order
+        # and option values cannot hide it); none at all is a refusal, never a skip
+        local seen_port='' nimg=0 why
+        [ -f "$here/v3_load_ram_check.py" ] || refuse "load-ram: tools/v3_load_ram_check.py is missing"
         for a in "${args[@]}"; do
             if [ -z "$seen_port" ]; then [ "$a" = "$port" ] && seen_port=1; continue; fi
-            [[ $a == -* ]] && continue
-            img=$a
-            break
+            [ -f "$a" ] || continue
+            nimg=$((nimg + 1))
+            python3 -I "$here/v3_load_ram_check.py" "$a" >"$run/check.out" 2>&1 ||
+                { why=$(head -c 400 "$run/check.out"); rm -rf -- "$run"; refuse "load-ram: $why"; }
         done
-        if [ -n "$img" ] && [ -f "$img" ]; then
-            [ -f "$here/v3_load_ram_check.py" ] || refuse "load-ram: tools/v3_load_ram_check.py is missing"
-            python3 -I "$here/v3_load_ram_check.py" "$img" >"$run/check.out" 2>&1 ||
-                { local why; why=$(head -c 400 "$run/check.out"); rm -rf -- "$run"; refuse "load-ram: $why"; }
-        fi
+        [ "$nimg" -ge 1 ] || { rm -rf -- "$run"; refuse "load-ram: no image file among the arguments"; }
     fi
     cd "$run" || refuse "no temp dir"
     rc=0
