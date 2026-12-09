@@ -1,0 +1,229 @@
+//! The fs system service (#630, ADR-001 option D): the filesystem as a U-mode process the kernel starts from the slot's
+//! bundle. The logic is `lichen_fs::server` and `lichen_fs::blkclient` (host-tested over the kernel's real block
+//! service); this file is the machine glue: the IPC syscalls for the serve loop and for the block service's calls.
+//!
+//! - The card is reached only through the kernel's block service (`svc::blk`, BLK): no MMIO, no DMA, no card driver in
+//!   this process. Every call to it is bounded (`BLK_TIMEOUT_US`), and a service that ended is connected again at the
+//!   next call.
+//! - It starts and stays up with no card, a bad card or no block service at all: it answers ENODEV or EIO per request.
+//!   Nothing here exits on a card's account, so the health window (#783) sees a running service whatever the card does.
+//! - Clients are told apart by the kernel-attested IPC badge and `recv::SYSTEM`, never by anything in a message.
+#![no_std]
+#![no_main]
+
+use abi::kobj::{recv, IpcDesc};
+use abi::msg::MSG_MAX;
+use abi::svc::id;
+use core::cell::{Cell, RefCell, UnsafeCell};
+use core::mem::MaybeUninit;
+use lichen_abi as abi;
+use lichen_fs::blkclient::{BlkClient, BlkMedium, Shared, Transport};
+use lichen_fs::server::{CardState, Medium, Peer, Server, SystemOnly};
+use lichen_fs::MountToken;
+
+/// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
+#[used]
+#[link_section = ".lichen.manifest"]
+static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
+
+/// How long one call to the block service may take: a card transfer is bounded by the kernel's host core at about 0.8 s
+/// at worst (platform sdmmc deadlines), and the service answers in order, so two of those and a margin. A call that is
+/// not answered by then ends with ETIMEDOUT, the card is `Io` for the engine and the next request goes on.
+const BLK_TIMEOUT_US: usize = 2_500_000;
+/// How long the serve loop waits for a request before it looks at the card again (microseconds).
+const IDLE_WAIT_US: usize = 1_000_000;
+/// IPC_REPLY attempts while core 1's mailbox to the router is full.
+const REPLY_TRIES: usize = 8;
+/// Files open at once over all clients (lichen-fs slots; v2 gave each app 4, #535).
+const FILES: usize = 4;
+/// What the stack probe paints below the stack's first bytes (the data region above `_heap_start` is free: no heap).
+const PAINT: u32 = 0xA5A5_A5A5;
+
+/// IPC syscalls take the descriptor by pointer in a1 (a0 for REPLY).
+fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
+    let mut raw = [0u8; IpcDesc::SIZE];
+    if d.encode(&mut raw).is_err() {
+        return abi::err::EINVAL;
+    }
+    let p = raw.as_mut_ptr() as usize;
+    let r = if nr == abi::sys::IPC_REPLY { abi::syscall(nr, p, 0, 0) } else { abi::syscall(nr, a0, p, timeout) };
+    d.decode_out(&raw);
+    r
+}
+
+/// The calls to the kernel's block service: connected on first use and again after it ended.
+struct Wire {
+    /// The SVC_CONNECT handle, 0 for none.
+    ep: Cell<usize>,
+}
+
+impl Transport for Wire {
+    fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
+        if self.ep.get() == 0 {
+            let h = abi::syscall(abi::sys::SVC_CONNECT, id::BLK as usize, 0, 0);
+            if h <= 0 {
+                return Err(if h == 0 { abi::err::ENODEV } else { h });
+            }
+            self.ep.set(h as usize);
+        }
+        let mut d = IpcDesc {
+            send_ptr: msg.as_ptr() as u32,
+            send_len: msg.len() as u32,
+            recv_ptr: reply.as_mut_ptr() as u32,
+            recv_cap: reply.len() as u32,
+            ..IpcDesc::default()
+        };
+        let r = ipc(abi::sys::IPC_CALL, self.ep.get(), &mut d, BLK_TIMEOUT_US);
+        match r {
+            0 => Ok(d.out_len as usize),
+            // the kernel's service answered with an error: the connection is fine
+            e if abi::err::is_code(e) && e != abi::err::EPIPE && e != abi::err::EBADF && e != abi::err::EREVOKED => {
+                Err(e)
+            }
+            // the connection is dead (the service ended, or the handle is gone): drop it, connect again next time
+            e => {
+                abi::handle_close(self.ep.get());
+                self.ep.set(0);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Process-wide state in .bss. One thread, so no cell is ever borrowed twice.
+struct Static<T>(T);
+// SAFETY: this process has one thread of control; nothing here is touched from an interrupt or another hart.
+unsafe impl<T> Sync for Static<T> {}
+
+static CLIENT: Static<Shared<Wire>> = Static(RefCell::new(BlkClient::new(Wire { ep: Cell::new(0) })));
+static TOKEN: Static<UnsafeCell<MountToken>> = Static(UnsafeCell::new(MountToken::new()));
+type Srv = Server<'static, BlkMedium<'static, Wire>, SystemOnly, FILES>;
+static SERVER: Static<UnsafeCell<MaybeUninit<Srv>>> = Static(UnsafeCell::new(MaybeUninit::uninit()));
+
+/// The mount token for one mount at a time: the server asks only while nothing is mounted (`Medium::attach`).
+fn token() -> &'static mut MountToken {
+    // SAFETY: `Medium::attach`'s contract: the previous mount, which held the only other reference, was dropped first.
+    unsafe { &mut *TOKEN.0.get() }
+}
+
+/// Free room between the data region's static part and the stack: painted at start, so its use shows later.
+mod stack {
+    use super::PAINT;
+    extern "C" {
+        /// The linker's end of .bss (16-aligned), where the free part of the data region starts.
+        static _heap_start: u8;
+    }
+    fn sp() -> usize {
+        let sp: usize;
+        // SAFETY: reads the stack pointer register.
+        unsafe { core::arch::asm!("mv {}, sp", out(reg) sp) };
+        sp
+    }
+    fn floor() -> usize {
+        // SAFETY: only the symbol's address is used.
+        (core::ptr::addr_of!(_heap_start) as usize + 15) & !15
+    }
+    /// Paint everything between the static part and 256 bytes below the current stack pointer.
+    pub fn paint() {
+        let (lo, hi) = (floor(), sp().saturating_sub(256) & !3);
+        let mut a = lo;
+        while a < hi {
+            // SAFETY: the range is this process's own data region between its statics and its live stack.
+            unsafe { (a as *mut u32).write_volatile(PAINT) };
+            a += 4;
+        }
+    }
+    /// (bytes of room never touched, bytes the stack and anything else has used of the painted range).
+    pub fn spare() -> (usize, usize) {
+        let (lo, hi) = (floor(), sp().saturating_sub(256) & !3);
+        let mut a = lo;
+        // SAFETY: as `paint`: reads of the same range.
+        while a < hi && unsafe { (a as *const u32).read_volatile() } == PAINT {
+            a += 4;
+        }
+        (a - lo, hi.saturating_sub(a))
+    }
+}
+
+/// The caller's kernel-attested identity out of the receive descriptor.
+fn peer(d: &IpcDesc) -> Peer {
+    Peer { badge: d.out_badge, pid: d.out_pid, caps: d.out_caps, system: d.out_flags & recv::SYSTEM != 0 }
+}
+
+/// IPC_REPLY, tried again while core 1's mailbox to the router is full (EAGAIN: the router never saw it, the token is
+/// still live); a few tries, then the reply is given up (the caller's own timeout ends its call).
+fn reply(r: &mut IpcDesc) {
+    for _ in 0..REPLY_TRIES {
+        match ipc(abi::sys::IPC_REPLY, 0, r, 0) {
+            e if e == abi::err::EAGAIN => abi::yield_now(),
+            _ => return,
+        }
+    }
+}
+
+/// Log a card change once, with the stack's high-water mark (bench rows read it).
+fn watch(last: &mut Option<CardState>, srv: &mut Srv) {
+    let now = srv.medium().card();
+    if *last == Some(now) {
+        return;
+    }
+    *last = Some(now);
+    let (spare, used) = stack::spare();
+    let mut l = abi::Line::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut l,
+        format_args!(
+            "fs-svc: card present={} sectors={} gen={} wp={} stack_spare={spare} stack_used={used}\n",
+            now.present as u8, now.sectors, now.generation, now.write_protected as u8
+        ),
+    );
+    abi::write(l.as_str());
+}
+
+#[no_mangle]
+pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
+    stack::paint();
+    abi::write("fs-svc: up\n");
+    // SAFETY: the static is valid for writes and nothing refers into it yet; `init_at` builds the server (several KB) in
+    // place, never on the 4 KB stack.
+    let srv: &mut Srv = unsafe {
+        let p = (*SERVER.0.get()).as_mut_ptr();
+        Srv::init_at(p, BlkMedium::new(&CLIENT.0, token), SystemOnly);
+        &mut *p
+    };
+    let mut buf = [0u8; MSG_MAX];
+    let mut last = None;
+    loop {
+        let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
+        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, IDLE_WAIT_US) == 0 {
+            serve(srv, &d, &mut buf);
+        }
+        watch(&mut last, srv);
+    }
+}
+
+/// One wake of the serve loop: a request to answer, or a notice of the kernel.
+fn serve(srv: &mut Srv, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
+    if d.out_flags & recv::PEER_CLOSED != 0 {
+        srv.closed(d.out_badge);
+    }
+    if d.out_flags & recv::PEER_LOST != 0 {
+        // the lost notices name no connection: fail closed, every client starts afresh
+        srv.lost();
+    }
+    if d.out_handle != 0 {
+        // a request carries no handle: close what came, so a client cannot fill this table
+        abi::handle_close(d.out_handle as usize);
+    }
+    if d.out_reply == 0 {
+        return;
+    }
+    let n = if d.out_handle != 0 {
+        lichen_fs::server::refuse(buf, d.out_len as usize, abi::err::EINVAL)
+    } else {
+        srv.serve(&peer(d), buf, d.out_len as usize)
+    };
+    let mut r = IpcDesc { send_ptr: buf.as_ptr() as u32, send_len: n as u32, reply: d.out_reply, ..IpcDesc::default() };
+    reply(&mut r);
+}

@@ -158,8 +158,10 @@ slink() { # crate index [bin]: the system image of crate at system place index, 
       -e "s/@TWIN0@/$text/" -e "s/@TWIN1@/$(printf 0x%x $((text + tlen)))/" \
       -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld.new"; keep_same "$ld" "$ld.new"
   if [ -n "${3:-}" ]; then
-    # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
-    RUSTFLAGS="-C link-arg=-T$ld" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
+    # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one. The
+    # script's path is the same for every place, so cargo's fingerprint would not see a change of place (#630: Home moved
+    # from place 0 to place 2): the place number rides in the flags (a harmless symbol) and a new place links again.
+    RUSTFLAGS="-C link-arg=-T$ld -C link-arg=--defsym=__lichen_system_place=$2" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       --target-dir "target/app-sys-$1-$PLAT"
   else
     LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
@@ -248,7 +250,8 @@ else
   prod_image() {
     local empty=$SYSTABLE
     slink gfx-svc 1
-    slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (system place 0)
+    slink fs-svc 0 # #630: the filesystem service, the one that needs the 128 KiB text place (S0)
+    slink lichen-home-app 2 home # #787: Home, the core app that GOOD also waits for (system place 2: 64 KiB text, its image is about 50 KB)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold kernel kcold

@@ -28,9 +28,10 @@ use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::svcsup::{is_core_key, retry_of, Ended, LoadFail, Retry, Start, Supervisor, CORE_KEY};
 use lichen_kcore::sysimg::{self, SysImage, SysTable};
 
-/// The staging block: the ELF file (`FILE_MAX`) then the flat image (one text window).
-const FILE_MAX: usize = 192 * 1024;
-const FLAT_MAX: usize = 64 * 1024;
+/// The staging block: the ELF file (`FILE_MAX`) then the flat image (one text window, the biggest place: S0's 128 KiB, which
+/// the fs engine needs, #630). The fs-svc ELF is about 216 KB with its symbol table (the loaded image is about 80 KB).
+const FILE_MAX: usize = 256 * 1024;
+const FLAT_MAX: usize = 128 * 1024;
 const STAGE_LEN: usize = (FILE_MAX + FLAT_MAX).next_power_of_two();
 /// Retry a start that was "not yet" after this many ms.
 const DEFER_MS: u64 = 50;
