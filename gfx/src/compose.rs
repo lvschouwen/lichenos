@@ -6,10 +6,11 @@
 //!   background shows.
 //! - The stacking order is bottom to top; a new surface goes on top, `raise` moves an owner's own surface there.
 //! - Focus (#633, rev-632 L7) is its own state, not "whoever is on top": creating, presenting or raising a surface
-//!   never takes it from the focused one. It moves only when nothing valid holds it (the first shown surface takes
-//!   it, and the topmost shown one inherits it when the holder goes), on `focus_to` by a caller with `Caps::SHELL`
-//!   (a capability of the caller's origin, never a pid), or on `user_focus` (the kernel acting on the user's key).
-//!   Input routing asks `focus`; nothing here routes input.
+//!   never takes it from the focused one. It moves only on a shell or user action (owner decision 12-09): `focus_to`
+//!   by a caller with `Caps::SHELL` (a capability of the caller's origin, never a pid), `user_focus` (the kernel acting
+//!   on the user's key: the hold-Esc system raise), or, when nothing valid holds it, to the topmost shown surface the
+//!   shell created (`create_shell`): never to an app's. So a background app that shows first, or is topmost when the
+//!   holder ends, takes no input. Input routing asks `focus`; nothing here routes input.
 //! - Damage: an owner marks what changed (`damage`, surface coordinates) and `present`s; presented damage, and every
 //!   change of what covers the screen (show, move, raise, release), becomes screen damage. There are two buffers
 //!   (double buffering): screen damage is booked to both, and `compose` repaints, into the buffer it is given, all
@@ -242,6 +243,8 @@ struct Surface {
     /// Where it sits on the screen and how big it is (logical pixels).
     at: Rect,
     shown: bool,
+    /// Created by a caller with `Caps::SHELL`: where focus falls back to when nothing valid holds it.
+    shell: bool,
     /// Damage since the last present, in surface coordinates.
     pending: Damage,
 }
@@ -316,6 +319,16 @@ impl Compositor {
 
     /// A new surface of `w x h` for `owner` at the screen's top-left, on top of the others, hidden until presented.
     pub fn create(&mut self, owner: u32, w: u32, h: u32) -> Result<u32, Error> {
+        self.create_as(owner, w, h, false)
+    }
+
+    /// As `create`, for a caller with `Caps::SHELL` (the kernel-attested capability of its origin): the surface is
+    /// where focus falls back to, so a boot with only apps showing leaves nobody focused.
+    pub fn create_shell(&mut self, owner: u32, w: u32, h: u32) -> Result<u32, Error> {
+        self.create_as(owner, w, h, true)
+    }
+
+    fn create_as(&mut self, owner: u32, w: u32, h: u32, shell: bool) -> Result<u32, Error> {
         if !(1..=WIDTH).contains(&w) || !(1..=HEIGHT).contains(&h) {
             return Err(Error::BadSize);
         }
@@ -324,7 +337,7 @@ impl Compositor {
         // Never 0, never reused within a boot short of 2^32 creates.
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let at = Rect::new(0, 0, w, h);
-        self.slots[slot] = Some(Surface { id, owner, at, shown: false, pending: Damage::EMPTY });
+        self.slots[slot] = Some(Surface { id, owner, at, shown: false, shell, pending: Damage::EMPTY });
         // Directly below the focused surface, so a new (background) surface never covers the one the user is in; on
         // top when nothing is focused.
         let at_pos = self.focused.and_then(|f| self.stack_pos(f)).unwrap_or(self.n);
@@ -365,11 +378,11 @@ impl Compositor {
     }
 
     /// Keep `focused` valid without ever taking it from a valid holder: when the holder is gone, hidden or off the
-    /// screen (or nothing held it), the topmost shown surface takes it.
+    /// screen (or nothing held it), the topmost shown shell surface takes it, and with none nobody does.
     fn settle_focus(&mut self) {
         let valid = self.focused.is_some_and(|id| self.stack().any(|s| s.id == id && Self::focusable(s)));
         if !valid {
-            let next = self.stack().rev().find(|s| Self::focusable(s)).map(|s| s.id);
+            let next = self.stack().rev().find(|s| s.shell && Self::focusable(s)).map(|s| s.id);
             self.focused = next;
         }
     }
@@ -460,6 +473,11 @@ impl Compositor {
     /// The topmost shown, on-screen surface whose owner `want` accepts: the shell's target (`focus_to`).
     pub fn shown_top(&self, mut want: impl FnMut(u32) -> bool) -> Option<u32> {
         self.stack().rev().find(|s| Self::focusable(s) && want(s.owner)).map(|s| s.id)
+    }
+
+    /// The topmost shown shell surface: where the system raise (hold-Esc) takes focus.
+    pub fn shell_top(&self) -> Option<u32> {
+        self.stack().rev().find(|s| s.shell && Self::focusable(s)).map(|s| s.id)
     }
 
     /// The owner of the focused surface: who gets input (#633).

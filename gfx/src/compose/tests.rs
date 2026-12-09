@@ -129,28 +129,32 @@ fn the_table_is_bounded_and_ids_are_not_reused() {
 }
 
 #[test]
-fn focus_goes_to_the_first_shown_surface_and_is_inherited_when_it_goes() {
+fn focus_falls_back_to_a_shell_surface_never_to_an_app() {
     let mut c = Compositor::new();
     assert_eq!(c.focus(), None);
-    let a = c.create(1, 100, 100).unwrap();
-    let b = c.create(2, 100, 100).unwrap();
+    let app = c.create(2, 100, 100).unwrap();
+    c.present(app, 2).unwrap();
+    assert_eq!(c.focus(), None, "an app's first surface takes no focus (focus-follows-topmost did)");
+    let a = c.create_shell(1, 100, 100).unwrap();
+    let b = c.create(3, 100, 100).unwrap();
     assert_eq!(c.focus(), None, "nothing presented yet");
     c.present(a, 1).unwrap();
     assert_eq!(c.focus(), Some(1));
-    c.present(b, 2).unwrap();
+    c.present(b, 3).unwrap();
     assert_eq!(c.focus(), Some(1), "b is on top but did not take focus");
     c.place(a, 1, -200, 0).unwrap();
-    assert_eq!(c.focus(), Some(2), "a surface wholly off the screen takes no input");
-    assert_eq!(c.release_owner(2), 1);
-    assert_eq!(c.focus(), None);
+    assert_eq!(c.focus(), None, "a surface wholly off the screen takes no input, and no app inherits it");
     c.place(a, 1, 0, 0).unwrap();
     assert_eq!(c.focus(), Some(1));
+    c.user_focus(b).unwrap();
+    assert_eq!(c.release_owner(3), 1);
+    assert_eq!(c.focus(), Some(1), "back to the shell, not to the app left on top");
 }
 
 #[test]
 fn a_background_app_cannot_steal_focus() {
     let mut c = Compositor::new();
-    let home = c.create(1, 100, 100).unwrap();
+    let home = c.create_shell(1, 100, 100).unwrap();
     c.present(home, 1).unwrap();
     let bg = c.create(2, 100, 100).unwrap();
     c.present(bg, 2).unwrap();
@@ -186,7 +190,7 @@ fn the_shell_and_the_user_move_focus() {
 fn two_surfaces_compose_in_order_into_both_buffers() {
     let mut c = Compositor::new();
     let (ra, rb) = (Rect::new(40, 60, 300, 200), Rect::new(200, 150, 400, 500));
-    let a = c.create(1, ra.w, ra.h).unwrap();
+    let a = c.create_shell(1, ra.w, ra.h).unwrap();
     let b = c.create(2, rb.w, rb.h).unwrap();
     c.place(a, 1, ra.x, ra.y).unwrap();
     c.place(b, 2, rb.x, rb.y).unwrap();
@@ -572,7 +576,7 @@ fn damage_stays_bounded_disjoint_and_covering_under_any_sequence() {
 #[test]
 fn a_background_surface_is_created_below_the_focused_one() {
     let mut c = Compositor::new();
-    let home = c.create(1, 100, 100).unwrap();
+    let home = c.create_shell(1, 100, 100).unwrap();
     c.present(home, 1).unwrap();
     let bg = c.create(2, 100, 100).unwrap();
     c.present(bg, 2).unwrap();
@@ -583,7 +587,7 @@ fn a_background_surface_is_created_below_the_focused_one() {
 #[test]
 fn an_app_raises_its_own_surface_only_while_focused() {
     let mut c = Compositor::new();
-    let a = c.create(1, 100, 100).unwrap();
+    let a = c.create_shell(1, 100, 100).unwrap();
     c.present(a, 1).unwrap();
     let b = c.create(2, 100, 100).unwrap();
     c.present(b, 2).unwrap();

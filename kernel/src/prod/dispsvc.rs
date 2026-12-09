@@ -7,7 +7,7 @@
 //! view that `sync_view` just updated: gfx never runs with a window the service has closed (kcore::dispsvc, tests).
 //! Everything else is one-hart state: the flip and the landing detection are core 0's.
 use super::display;
-use core::sync::atomic::{AtomicU32, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use lichen_kcore::dispsvc::{Control, FlipError, Host, WindowCell};
 use lichen_kcore::view::View;
 
@@ -20,6 +20,8 @@ static WINDOW: WindowCell = WindowCell::new();
 static SEEN: AtomicU32 = AtomicU32::new(0);
 /// The process input goes to (a pid), 0 for none.
 static FOCUS: AtomicU32 = AtomicU32::new(0);
+/// Hold-Esc was seen by the input service: gfx takes it with RECLAIM and raises the shell (core 0 only, one writer).
+static RECLAIM: AtomicBool = AtomicBool::new(false);
 
 /// The display service of this image: the compositor and graphics benches have their own display owner and no room
 /// for it (they sit at the load-ram limit).
@@ -62,6 +64,9 @@ impl Host for Board {
     fn focus(&mut self, pid: Option<u32>) {
         FOCUS.store(pid.unwrap_or(0), Release);
     }
+    fn take_reclaim(&mut self) -> bool {
+        RECLAIM.swap(false, AcqRel)
+    }
     fn show_diag(&mut self, buffer: usize) -> Result<(), FlipError> {
         display::show_diag(buffer)
     }
@@ -70,6 +75,11 @@ impl Host for Board {
 /// Who input goes to (the pid gfx named), for the input service.
 pub(super) fn focus() -> Option<u32> {
     Some(FOCUS.load(Acquire)).filter(|&p| p != 0)
+}
+
+/// The user held Esc for 2 s: ask gfx for the system raise (it takes the request with RECLAIM).
+pub(super) fn request_reclaim() {
+    RECLAIM.store(true, Release);
 }
 
 /// The gfx service's process (pid `pid`) is bound and running: a fresh view, no window.
@@ -90,6 +100,8 @@ pub(super) fn gfx_started(pid: u32) {
 /// gfx ended: restarting, or `for_good` (out of restarts, or never started: the diagnostics frame).
 pub(super) fn gfx_ended(for_good: bool) {
     GFX_PID.store(0, Release);
+    // a hold-Esc seen before gfx went must not raise a later gfx life's surface
+    RECLAIM.store(false, Release);
     crate::ipc::serve::display(|d| Control::gfx_down(d, for_good));
 }
 

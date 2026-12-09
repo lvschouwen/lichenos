@@ -103,6 +103,8 @@ fn service() -> Service<Mem, Out> {
 }
 
 const A: Caller = Caller { conn: 1, pid: 10, shell: false };
+/// Home: the same process as `A`, holding the shell capability (its surface is where focus falls back to).
+const HOME: Caller = Caller { shell: true, ..A };
 const B: Caller = Caller { conn: 2, pid: 20, shell: false };
 
 fn create(s: &mut Service<Mem, Out>, who: Caller, w: u16, h: u16) -> (u32, u32) {
@@ -266,9 +268,9 @@ fn a_focus_change_is_reported_once_and_rearmed_after_a_failed_send() {
     let mut s = service();
     assert_eq!(s.take_focus_change(), Some(0), "the first call reports the state (nobody)");
     assert_eq!(s.take_focus_change(), None);
-    let (a, _) = create(&mut s, A, 100, 100);
-    paint(&mut s, A, a, 1);
-    assert_eq!(s.take_focus_change(), Some(A.pid), "a present gave the first surface focus");
+    let (a, _) = create(&mut s, HOME, 100, 100);
+    paint(&mut s, HOME, a, 1);
+    assert_eq!(s.take_focus_change(), Some(A.pid), "the shell's first present gave it focus");
     assert_eq!(s.take_focus_change(), None);
     // the shell moves it
     let (b, _) = create(&mut s, B, 100, 100);
@@ -329,10 +331,10 @@ fn events_are_pulled_one_at_a_time_by_their_connection() {
 }
 
 #[test]
-fn focus_follows_the_first_surface_and_only_the_shell_moves_it() {
+fn focus_falls_back_to_the_shell_and_only_the_shell_moves_it() {
     let mut s = service();
-    let (a, _) = create(&mut s, A, 100, 100);
-    paint(&mut s, A, a, 1);
+    let (a, _) = create(&mut s, HOME, 100, 100);
+    paint(&mut s, HOME, a, 1);
     let (b, _) = create(&mut s, B, 100, 100);
     paint(&mut s, B, b, 2);
     assert_eq!(s.focus_pid(), Some(A.pid), "B created and presented later and did not take it");
@@ -341,7 +343,7 @@ fn focus_follows_the_first_surface_and_only_the_shell_moves_it() {
     s.focus_to(true, B.conn, b).unwrap();
     assert_eq!(s.focus_pid(), Some(B.pid));
     s.peer_closed(B.conn);
-    assert_eq!(s.focus_pid(), Some(A.pid), "inherited when the holder goes");
+    assert_eq!(s.focus_pid(), Some(A.pid), "back to the shell when the holder goes");
 }
 
 #[test]
@@ -422,8 +424,8 @@ fn the_shell_is_derived_from_attested_capabilities_only() {
 #[test]
 fn focus_is_refused_for_everyone_but_the_shell() {
     let mut s = service();
-    let (a, _) = create(&mut s, A, 100, 100);
-    paint(&mut s, A, a, 1);
+    let (a, _) = create(&mut s, HOME, 100, 100);
+    paint(&mut s, HOME, a, 1);
     let (b, _) = create(&mut s, B, 100, 100);
     paint(&mut s, B, b, 2);
     for who in [A, B, Caller { conn: 3, pid: 30, shell: false }] {
@@ -438,8 +440,8 @@ fn focus_is_refused_for_everyone_but_the_shell() {
 fn the_shell_raises_and_focuses_a_launched_childs_surface() {
     let mut s = service();
     // Home (A) owns the screen; the child (B) creates and shows its surface below it
-    let (home, _) = create(&mut s, A, 720, 720);
-    paint(&mut s, A, home, 0x1111);
+    let (home, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, home, 0x1111);
     let (child, _) = create(&mut s, B, 200, 200);
     paint(&mut s, B, child, 0x2222);
     assert_eq!(s.focus_pid(), Some(A.pid));
@@ -460,8 +462,8 @@ fn the_shell_raises_and_focuses_a_launched_childs_surface() {
 #[test]
 fn a_focus_request_waits_for_the_childs_first_present() {
     let mut s = service();
-    let (home, _) = create(&mut s, A, 720, 720);
-    paint(&mut s, A, home, 0x1111);
+    let (home, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, home, 0x1111);
     let shell_home = Caller { shell: true, ..A };
     // the child has no surface yet
     s.call(shell_home, Request::Focus { pid: B.pid }).unwrap();
@@ -480,8 +482,8 @@ fn a_focus_request_waits_for_the_childs_first_present() {
 #[test]
 fn pid_zero_cancels_and_a_vanished_process_clears_the_wait() {
     let mut s = service();
-    let (home, _) = create(&mut s, A, 720, 720);
-    paint(&mut s, A, home, 1);
+    let (home, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, home, 1);
     let shell_home = Caller { shell: true, ..A };
     s.call(shell_home, Request::Focus { pid: B.pid }).unwrap();
     assert_eq!(s.want_focus, Some(B.pid));
@@ -493,4 +495,39 @@ fn pid_zero_cancels_and_a_vanished_process_clears_the_wait() {
     s.peer_closed(B.conn);
     let _ = child;
     assert_eq!(s.want_focus, None);
+}
+
+#[test]
+fn an_app_that_shows_first_or_is_left_on_top_takes_no_focus() {
+    let mut s = service();
+    // no shell yet: an app's first present does not take input
+    let (b, _) = create(&mut s, B, 100, 100);
+    paint(&mut s, B, b, 2);
+    assert_eq!(s.focus_pid(), None, "focus-follows-topmost gave B the keys");
+    let (home, _) = create(&mut s, HOME, 100, 100);
+    paint(&mut s, HOME, home, 1);
+    assert_eq!(s.focus_pid(), Some(HOME.pid), "the shell's first present takes it");
+    // another app comes and goes: when the holder (a launched app) ends, the shell gets it back, not the topmost app
+    let (c, _) = create(&mut s, Caller { conn: 3, pid: 30, shell: false }, 100, 100);
+    paint(&mut s, Caller { conn: 3, pid: 30, shell: false }, c, 3);
+    s.call(HOME, Request::Focus { pid: 30 }).unwrap();
+    assert_eq!(s.focus_pid(), Some(30));
+    s.peer_closed(3);
+    assert_eq!(s.focus_pid(), Some(HOME.pid), "B was below, and is not the shell");
+}
+
+#[test]
+fn the_system_raise_returns_focus_to_the_shell_from_any_app() {
+    let mut s = service();
+    assert_eq!(s.system_raise(), Err(err::ENOENT), "no shell surface yet");
+    let (home, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, home, 0x1111);
+    let (b, _) = create(&mut s, B, 200, 200);
+    paint(&mut s, B, b, 0x2222);
+    s.call(HOME, Request::Focus { pid: B.pid }).unwrap();
+    assert_eq!(s.focus_pid(), Some(B.pid));
+    assert_eq!(s.system_raise(), Ok(()));
+    assert_eq!(s.focus_pid(), Some(HOME.pid), "a hung app cannot keep the keyboard");
+    assert!(matches!(s.step(), Step::Flipped { .. }));
+    assert_eq!(at(&s.out, 1, 50, 50), 0x1111, "and Home is on top again");
 }

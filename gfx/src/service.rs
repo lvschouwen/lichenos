@@ -227,7 +227,12 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
                 return Err(e);
             }
         };
-        let Ok(comp) = self.comp.create(who.conn, w as u32, h as u32) else {
+        let made = if who.shell {
+            self.comp.create_shell(who.conn, w as u32, h as u32)
+        } else {
+            self.comp.create(who.conn, w as u32, h as u32)
+        };
+        let Ok(comp) = made else {
             self.mem.destroy(key);
             return Err(err::ENOSPC);
         };
@@ -319,6 +324,14 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             Error::NotPermitted => err::EPERM,
             _ => err::EINVAL,
         })
+    }
+
+    /// The system raise (hold-Esc, #633): the OS puts the shell's surface on top and gives it focus, whoever holds it
+    /// now. A hung app cannot trap the user. Err when the shell has no shown surface (nothing to raise to).
+    pub fn system_raise(&mut self) -> Result<(), isize> {
+        let id = self.comp.shell_top().ok_or(err::ENOENT)?;
+        self.want_focus = None;
+        self.comp.user_focus(id).map_err(|_| err::EINVAL)
     }
 
     /// The input focus changed since the last call: the pid that now has it (0: nobody). The glue sends it to the

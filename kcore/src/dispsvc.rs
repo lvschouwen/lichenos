@@ -42,6 +42,8 @@ pub trait Host {
     fn frames(&mut self) -> u32;
     /// The process input goes to (None: nobody), for the input service.
     fn focus(&mut self, pid: Option<u32>);
+    /// Take the hold-Esc system-raise request, if the input service raised one since the last take.
+    fn take_reclaim(&mut self) -> bool;
     /// Draw the diagnostics frame into `buffer` and flip to it (the same path as `flip`).
     fn show_diag(&mut self, buffer: usize) -> Result<(), FlipError>;
 }
@@ -409,6 +411,7 @@ impl<H: Host> Services for DispSvc<H> {
                 self.host.focus((pid != 0).then_some(pid));
                 Ok(Reply::Focused)
             }
+            Request::Reclaim => Ok(Reply::Reclaim { due: self.host.take_reclaim() }),
         };
         match r {
             Ok(rep) => match encode_at(&rep, h.version, h.txn, buf) {

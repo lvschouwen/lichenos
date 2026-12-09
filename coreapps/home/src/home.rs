@@ -99,7 +99,6 @@ pub fn hint(pages: usize, child: Option<&str>) -> Line {
 pub trait Focus {
     /// Asks for the focus; true when granted now (else FocusGained follows).
     fn focus(&mut self) -> Result<bool, lichen_sdk::Error>;
-    fn unfocus(&mut self) -> Result<(), lichen_sdk::Error>;
     /// The shell raises process `pid`'s surface and gives it the screen's focus (gfx FOCUS). Needs the shell
     /// capability; the default does nothing, for a seam without a compositor.
     fn raise(&mut self, _pid: u32) -> Result<(), lichen_sdk::Error> {
@@ -118,7 +117,6 @@ pub struct Home<P: Platform> {
     child: Option<(u32, AppName)>,
     /// Home owns the keys and the screen. False while the child runs: Home neither draws nor presents.
     visible: bool,
-    unfocus: bool,
     /// The child just started: ask the compositor to give it the screen (kept until a request got through).
     raise: Option<u32>,
     /// The child ended: ask for the focus back (kept until a request got through).
@@ -137,7 +135,6 @@ impl<P: Platform> Home<P> {
             notice: Line::new(),
             child: None,
             visible: true,
-            unfocus: false,
             raise: None,
             regain: false,
             poll_noted: false,
@@ -205,13 +202,11 @@ impl<P: Platform> Home<P> {
         self.ui.invalidate();
     }
 
-    /// Carries out the hand-over requests against the input service: give the focus up after a launch, take it back
-    /// after the child ended. An `unfocus` that fails is not fatal (the child asks for the focus itself); a `focus`
-    /// that fails is tried again on the next call.
+    /// Carries out the hand-over requests: raise a launched child, ask for the focus again after it ended. Home never
+    /// gives its focus request up (`Unfocus` would make the OS's hold-Esc raise unable to hand the keys back): the
+    /// compositor moving the screen's focus to the child is what takes the keys from Home (FOCUS_LOST), and moving it
+    /// back (the child ended, or hold-Esc) is FOCUS_GAINED. A `focus` that fails is tried again on the next call.
     pub fn sync_focus(&mut self, f: &mut impl Focus) {
-        if core::mem::take(&mut self.unfocus) {
-            let _ = f.unfocus();
-        }
         // a failed raise is tried again on the next call: the child's keys depend on it
         if let Some(pid) = self.raise {
             if f.raise(pid).is_ok() {
@@ -341,7 +336,6 @@ impl<P: Platform> Home<P> {
                 self.poll_noted = false;
                 self.notice = Line::new();
                 self.visible = false;
-                self.unfocus = true;
                 self.raise = Some(pid);
             }
             Err(e) => self.notice = launch_failure(name.as_str(), e),

@@ -605,6 +605,41 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_esc_takes_the_keys_from_a_hung_app_back_to_the_shell_that_kept_asking() {
+        // A is Home: it asked for focus and never gave the request up. B is the app Home launched.
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        focus(&mut s, B, Some(A));
+        s.poll(1000, Some(B)); // the compositor named B at the launch
+        assert_eq!(pull(&mut s, A, Some(B)), [Event::FocusLost], "Home lost the keys to the child");
+        // the user holds Esc; B (hung) never answers. A short Esc reached B at its press.
+        s.feed(k(1, true, 5000), 5000, Some(B));
+        assert_eq!(s.poll(6900, Some(B)), Outcome { reclaim: false });
+        assert_eq!(s.poll(7000, Some(B)), Outcome { reclaim: true }, "2 s: the OS acts, once");
+        assert_eq!(s.poll(7100, Some(B)), Outcome { reclaim: false });
+        // the glue asked the compositor; the owner is A now
+        s.poll(7200, Some(A));
+        assert_eq!(pull(&mut s, A, Some(A)), [Event::FocusGained]);
+        s.feed(k(3, true, 7300), 7300, Some(A));
+        s.feed(k(3, false, 7310), 7310, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(0x04, KeyAction::Down), (0x04, KeyAction::Up)]);
+        let b = pull(&mut s, B, Some(A));
+        assert!(b.contains(&Event::FocusLost) && !keys(&b).contains(&(0x04, KeyAction::Down)), "{b:?}");
+        assert!(keys(&b).contains(&(HID_ESC, KeyAction::Up)), "B's held Esc is released, not left down");
+    }
+
+    #[test]
+    fn a_shell_that_gave_its_focus_request_up_cannot_be_handed_the_keys() {
+        // why Home keeps asking: Unfocus clears the request, and the owner moving back then reaches nobody
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.request(A, Request::Unfocus, 0, Some(A)).unwrap();
+        s.poll(7200, Some(A));
+        s.feed(k(3, true, 7300), 7300, Some(A));
+        assert_eq!(pull(&mut s, A, Some(A)), []);
+    }
+
+    #[test]
     fn an_injected_key_reaches_the_app_but_is_not_a_hand() {
         assert!(Origin::Hand.is_hand() && !Origin::Injected.is_hand());
         let mut s = svc();

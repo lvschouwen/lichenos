@@ -26,6 +26,8 @@ static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).
 
 /// How long the serve loop waits for a request when it has nothing to compose, microseconds.
 const IDLE_WAIT_US: usize = 2_000;
+/// Passes between two asks of the kernel for the hold-Esc system raise (about 64 ms idle: a 2 s hold needs no faster).
+const RECLAIM_EVERY: u32 = 32;
 /// The rights a client's copy of a surface has: map, read and write; never REVOKE, DUP or TRANSFER, so it cannot hand
 /// the surface on.
 const CLIENT_RIGHTS: u32 = rights::MAP | rights::READ | rights::WRITE;
@@ -110,6 +112,10 @@ struct Disp {
 }
 
 impl Disp {
+    /// Has the user held Esc for 2 s (the kernel's input service saw it)? Taking the answer clears it.
+    fn reclaim_due(&self) -> bool {
+        matches!(self.call(&display::Request::Reclaim), Ok(display::Reply::Reclaim { due: true }))
+    }
     fn call(&self, req: &display::Request) -> Result<display::Reply, isize> {
         let mut out = [0u8; MSG_MAX];
         let n = msg::encode(req, 1, &mut out).map_err(|_| abi::err::EINVAL)?;
@@ -251,6 +257,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     let mut svc = Service::new(Shm { maps: [None; MAPPED] }, Disp { ep: ep as u32, back: None });
     let mut buf = [0u8; MSG_MAX];
     let mut wait = IDLE_WAIT_US;
+    let mut passes = 0u32;
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
         if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, wait) == 0 {
@@ -275,6 +282,11 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             if svc.out.focus(pid).is_err() {
                 svc.refocus();
             }
+        }
+        // hold-Esc is the OS's: put the shell's surface on top and give it the keys, whatever the focused app does
+        passes = passes.wrapping_add(1);
+        if passes.is_multiple_of(RECLAIM_EVERY) && svc.out.reclaim_due() && svc.system_raise().is_err() {
+            abi::write("gfx-svc: hold-Esc: no shell surface to raise\n");
         }
         abi::yield_now();
     }

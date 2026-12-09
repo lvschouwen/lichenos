@@ -11,6 +11,9 @@
 //! - FLIP: physical rows `first..first + rows` of the back buffer changed. The kernel validates the span, writes those
 //!   rows back out of the cache, points scan-out at the buffer and queues the flip; the window is off until it lands.
 //! - FOCUS: the process that now has input focus (0 for none), for the kernel's input routing (#633).
+//! - RECLAIM: has the user held Esc for 2 s since the last ask (#633)? The kernel's input service sees the hold and
+//!   cannot call gfx, so gfx asks (rate-limited) and, on yes, raises the shell's surface and focuses it. Taking the
+//!   answer clears it.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{Reader, WireError, WireResult, Writer};
@@ -22,6 +25,7 @@ pub mod op {
     pub const BACK: u16 = 1;
     pub const FLIP: u16 = 2;
     pub const FOCUS: u16 = 3;
+    pub const RECLAIM: u16 = 4;
 }
 
 /// U addresses of the two framebuffers' frames (the cached alias of `kcore::palloc` `DISPLAY_FB`/`DISPLAY_FB1`; a
@@ -42,6 +46,7 @@ pub enum Request {
     Focus {
         pid: u32,
     },
+    Reclaim,
 }
 
 impl Request {
@@ -50,11 +55,12 @@ impl Request {
             Request::Back => op::BACK,
             Request::Flip { .. } => op::FLIP,
             Request::Focus { .. } => op::FOCUS,
+            Request::Reclaim => op::RECLAIM,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Request::Back => Ok(()),
+            Request::Back | Request::Reclaim => Ok(()),
             Request::Flip { first, rows } => {
                 if !span_ok(first, rows) {
                     return Err(WireError::BadValue);
@@ -76,6 +82,7 @@ impl Request {
                 Request::Flip { first, rows }
             }
             op::FOCUS => Request::Focus { pid: r.u32()? },
+            op::RECLAIM => Request::Reclaim,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -95,6 +102,10 @@ pub enum Reply {
     },
     Flipped,
     Focused,
+    /// Whether the hold-Esc system raise is due (and now taken).
+    Reclaim {
+        due: bool,
+    },
 }
 
 impl Reply {
@@ -103,6 +114,7 @@ impl Reply {
             Reply::Back { .. } => op::BACK,
             Reply::Flipped => op::FLIP,
             Reply::Focused => op::FOCUS,
+            Reply::Reclaim { .. } => op::RECLAIM,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -110,6 +122,7 @@ impl Reply {
             Reply::Back { buffer } if buffer <= 1 => w.u8(buffer),
             Reply::Back { .. } => Err(WireError::BadValue),
             Reply::Flipped | Reply::Focused => Ok(()),
+            Reply::Reclaim { due } => w.u8(due as u8),
         }
     }
     fn get_body(op: u16, r: &mut Reader) -> WireResult<Self> {
@@ -120,6 +133,11 @@ impl Reply {
             },
             op::FLIP => Reply::Flipped,
             op::FOCUS => Reply::Focused,
+            op::RECLAIM => match r.u8()? {
+                0 => Reply::Reclaim { due: false },
+                1 => Reply::Reclaim { due: true },
+                _ => return Err(WireError::BadValue),
+            },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -139,19 +157,27 @@ mod tests {
                 Request::Back,
                 Request::Flip { first: 10, rows: 100 },
                 Request::Flip { first: 719, rows: 1 },
-                Request::Focus { pid: 9 }
+                Request::Focus { pid: 9 },
+                Request::Reclaim
             ]
         );
-        assert!((op::BACK..=op::FOCUS).all(|o| ops[o as usize]));
+        assert!((op::BACK..=op::RECLAIM).all(|o| ops[o as usize]));
     }
 
     #[test]
     fn fuzz_replies() {
         let ops = check_payload!(
             Reply,
-            &[Reply::Back { buffer: 0 }, Reply::Back { buffer: 1 }, Reply::Flipped, Reply::Focused]
+            &[
+                Reply::Back { buffer: 0 },
+                Reply::Back { buffer: 1 },
+                Reply::Flipped,
+                Reply::Focused,
+                Reply::Reclaim { due: false },
+                Reply::Reclaim { due: true }
+            ]
         );
-        assert!((op::BACK..=op::FOCUS).all(|o| ops[o as usize]));
+        assert!((op::BACK..=op::RECLAIM).all(|o| ops[o as usize]));
     }
 
     #[test]

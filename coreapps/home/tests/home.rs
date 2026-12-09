@@ -198,7 +198,7 @@ fn a_started_app_takes_the_screen_and_the_keys() {
     let mut f = FakeFocus::default();
     h.sync_focus(&mut f);
     h.sync_focus(&mut f);
-    assert_eq!((f.unfocused, f.focused), (1, 0));
+    assert_eq!(f.focused, 0, "Home keeps its focus request while the child runs");
     let mut s = Surface::new(&mut b, N, N, N as usize).unwrap();
     let out = h.frame(&mut s, Some(Key::Down));
     assert_eq!(out.damage, None);
@@ -298,8 +298,6 @@ fn the_bullet_is_drawn_as_a_dot_not_a_glyph() {
 #[derive(Default)]
 struct FakeFocus {
     focused: usize,
-    unfocused: usize,
-    fail_unfocus: bool,
     fail_focus: bool,
 }
 
@@ -310,14 +308,6 @@ impl Focus for FakeFocus {
             Err(lichen_sdk::Error::AGAIN)
         } else {
             Ok(true)
-        }
-    }
-    fn unfocus(&mut self) -> Result<(), lichen_sdk::Error> {
-        self.unfocused += 1;
-        if self.fail_unfocus {
-            Err(lichen_sdk::Error::AGAIN)
-        } else {
-            Ok(())
         }
     }
 }
@@ -336,7 +326,7 @@ fn a_child_that_ends_while_unfocused_brings_home_back() {
     assert!(h.visible());
     assert_eq!((h.child(), h.notice()), (None, "app0 ended."));
     h.sync_focus(&mut f);
-    assert_eq!((f.unfocused, f.focused), (1, 1));
+    assert_eq!(f.focused, 1);
     h.sync_focus(&mut f); // asked once
     assert_eq!(f.focused, 1);
     let mut s = Surface::new(&mut b, N, N, N as usize).unwrap();
@@ -354,10 +344,10 @@ fn a_child_that_failed_is_named_so_and_no_longer_running() {
 }
 
 #[test]
-fn a_failing_unfocus_is_not_fatal_and_a_failing_focus_is_retried() {
+fn a_failing_focus_is_retried() {
     let mut h = Home::new(Fake::new(2));
     let mut b = buf();
-    let mut f = FakeFocus { fail_unfocus: true, fail_focus: true, ..Default::default() };
+    let mut f = FakeFocus { fail_focus: true, ..Default::default() };
     run(&mut h, &mut b, &[Key::Enter]);
     h.sync_focus(&mut f);
     assert_eq!(h.child(), Some("app0")); // carried on
@@ -399,9 +389,6 @@ struct Shell {
 impl Focus for Shell {
     fn focus(&mut self) -> Result<bool, lichen_sdk::Error> {
         Ok(true)
-    }
-    fn unfocus(&mut self) -> Result<(), lichen_sdk::Error> {
-        Ok(())
     }
     fn raise(&mut self, pid: u32) -> Result<(), lichen_sdk::Error> {
         if self.fail_raise > 0 {

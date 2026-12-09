@@ -26,6 +26,8 @@ struct Fake {
     /// the diagnostics flip reports Unsure (its ring writes could not be made certain)
     unsure_diag: bool,
     frames: u32,
+    /// the input service raised the hold-Esc system raise
+    reclaim: bool,
     /// after an uncertain flip: the ring mixes old and new items, and the engine shows this (new) buffer one frame in 8
     mixed: Option<usize>,
     /// `restore` writes back successfully
@@ -74,6 +76,9 @@ impl Host for Fake {
     }
     fn focus(&mut self, pid: Option<u32>) {
         self.log.push(Ev::Focus(pid));
+    }
+    fn take_reclaim(&mut self) -> bool {
+        core::mem::take(&mut self.reclaim)
     }
     fn show_diag(&mut self, b: usize) -> Result<(), FlipError> {
         if self.refuse_diag {
@@ -188,6 +193,16 @@ fn focus_goes_to_the_input_service_and_is_cleared_when_gfx_goes() {
     assert_eq!(call(&mut s, GFX, Request::Focus { pid: 0 }), Ok(Reply::Focused));
     s.gfx_down(false);
     assert_eq!(s.host.log, [Ev::Focus(Some(7)), Ev::Focus(None), Ev::Window(None), Ev::Focus(None)]);
+}
+
+#[test]
+fn a_hold_esc_reaches_gfx_once_and_only_gfx_may_ask() {
+    let mut s = svc();
+    assert_eq!(call(&mut s, GFX, Request::Reclaim), Ok(Reply::Reclaim { due: false }));
+    s.host.reclaim = true;
+    assert_eq!(call(&mut s, GFX + 1, Request::Reclaim), Err(err::EPERM), "an app cannot take (or clear) it");
+    assert_eq!(call(&mut s, GFX, Request::Reclaim), Ok(Reply::Reclaim { due: true }));
+    assert_eq!(call(&mut s, GFX, Request::Reclaim), Ok(Reply::Reclaim { due: false }), "taken");
 }
 
 #[test]

@@ -91,9 +91,6 @@ impl Focus for ShellFocus<'_> {
     fn focus(&mut self) -> Result<bool> {
         self.input.focus()
     }
-    fn unfocus(&mut self) -> Result<()> {
-        self.input.unfocus()
-    }
     fn raise(&mut self, pid: u32) -> Result<()> {
         self.gfx.focus(pid)
     }

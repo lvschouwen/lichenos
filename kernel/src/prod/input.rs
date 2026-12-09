@@ -12,10 +12,12 @@ fn focus_owner() -> Option<u32> {
     super::dispsvc::focus()
 }
 
-/// Taking focus back to the shell (hold-Esc): `Compositor::raise` of the shell's surface once there is a shell (#632
-/// follow-up `api::raise_owner`). Logged until then.
+/// Taking focus back to the shell (hold-Esc): the OS raises Home through gfx, which owns the surfaces: the request
+/// waits for gfx's next RECLAIM, so a hung app cannot trap the user (the compositor puts the shell's surface on top
+/// and names it the focus owner, which the next pass routes keys to).
 fn reclaim_focus() {
-    crate::kprintln!("input: hold-Esc: the shell takes focus back (no compositor yet)");
+    crate::kprintln!("input: hold-Esc: system raise");
+    super::dispsvc::request_reclaim();
 }
 
 /// A failed start is retried after this long, and logged once per run of failures.
