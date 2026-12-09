@@ -743,6 +743,11 @@ impl<const P: usize> Router<P> {
         true
     }
 
+    /// The endpoint `service` is bound to.
+    pub fn bound_ep(&self, service: u16) -> Option<u32> {
+        self.bound.get(service as usize).map(|b| b.ep).filter(|&e| e != 0)
+    }
+
     /// The (place, pid) of the process `service` is bound to.
     pub fn bound_to(&self, service: u16) -> Option<(usize, u32)> {
         let b = self.bound.get(service as usize).filter(|b| b.ep != 0)?;

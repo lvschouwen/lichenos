@@ -33,10 +33,14 @@ const DEFER_MS: u64 = 50;
 struct Svc {
     sup: Supervisor,
     table: SysTable<'static>,
-    /// The flash offset of the booted slot's bundle.
+    /// The flash offset of the booted slot's bundle, and the room the slot has for it.
     bundle: u32,
+    room: u32,
     /// The staging block's U-less kernel address (cached alias), once allocated.
     stage: Option<usize>,
+    /// The entry whose verified flat image the staging block holds (and its length), kept while a start is deferred so
+    /// the retry does not read and hash it again; cleared when that start ends, so every restart checks the image anew.
+    staged: Option<(u8, usize)>,
 }
 
 static SVC: Global<Option<Svc>> = Global::new(None);
@@ -75,9 +79,10 @@ pub(super) fn boot(k: &mut Kernel) {
         kprintln!("svc: none (empty table)");
         return;
     }
-    let bundle = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize].offset + sysimg::BUNDLE_OFFSET;
+    let part = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize];
+    let (bundle, room) = (part.offset + sysimg::BUNDLE_OFFSET, part.size.saturating_sub(sysimg::BUNDLE_OFFSET));
     // SAFETY: core 0 at boot, before any other use of SVC.
-    unsafe { *SVC.get() = Some(Svc { sup: Supervisor::new(&table), table, bundle, stage: None }) };
+    unsafe { *SVC.get() = Some(Svc { sup: Supervisor::new(&table), table, bundle, room, stage: None, staged: None }) };
     while let Some(s) = svc().and_then(|v| v.sup.next(now_ms())) {
         start_at_boot(k, s);
     }
@@ -89,14 +94,14 @@ fn entry(s: &Start) -> Option<SysImage<'static>> {
 
 fn start_at_boot(k: &mut Kernel, s: Start) {
     let Some(e) = entry(&s) else { return };
-    let r = load(&e).and_then(|n| {
+    let r = load(&s, &e).and_then(|n| {
         let flat = &flat_buf(n)?[..n];
         reaper::start_boot_service(k, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
     });
     match r {
         Ok((ep, pid)) => {
             // a first start finds the id free; a bound one is logged and the process runs unbound until it ends
-            bound(s.index, s.service, ep, pid, e.name);
+            bound(None, s.index, s.service, ep, pid, e.name);
         }
         Err(f) => failed(&s, e.name, f),
     }
@@ -107,7 +112,11 @@ pub(super) fn poll(l: &mut crate::smp::Link) {
     let Some(v) = svc() else { return };
     let Some(s) = v.sup.next(now_ms()) else { return };
     let Some(e) = entry(&s) else { return };
-    let r = load(&e).and_then(|n| {
+    // not yet when the place's last life is not reaped: no flash read, no hash (M1)
+    if !reaper::place_free(s.index) {
+        return failed(&s, e.name, Fail::Later);
+    }
+    let r = load(&s, &e).and_then(|n| {
         let flat = &flat_buf(n)?[..n];
         reaper::start_service(l, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
     });
@@ -137,8 +146,17 @@ fn fail_of(e: &SysImage, er: &StartError) -> Fail {
 fn failed(s: &Start, name: &str, f: Fail) {
     let Some(v) = svc() else { return };
     match f {
-        Fail::Later => v.sup.defer(s.service, now_ms() + DEFER_MS),
-        Fail::Refused => end(v.sup.start_failed(s.service, now_ms()), name),
+        // put off too often counts as a failed start (a place never reaped, a heap never scrubbed)
+        Fail::Later if v.sup.defer(s.service, now_ms() + DEFER_MS) => {}
+        Fail::Later => {
+            kprintln!("svc: {name}: start put off too often: failed");
+            v.staged = None;
+            end(v.sup.start_failed(s.service, now_ms()), name)
+        }
+        Fail::Refused => {
+            v.staged = None;
+            end(v.sup.start_failed(s.service, now_ms()), name)
+        }
     }
 }
 
@@ -157,15 +175,21 @@ fn end(e: Ended, name: &str) {
 }
 
 /// Bind `service` to the endpoint the kernel gave process `index`. False: the id is still bound to an earlier life.
-fn bound(index: usize, service: u16, ep: u32, pid: u32, name: &str) -> bool {
-    let ok = crate::ipc::serve::bind(service, ep, index, pid);
+fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, pid: u32, name: &str) -> bool {
+    let ok = match l {
+        // a restart: an older binding of this id is a life that ended (the supervisor says this start is the live
+        // one), so it is replaced
+        Some(l) => crate::ipc::serve::bind_replacing(l, service, ep, index, pid),
+        None => crate::ipc::serve::bind(service, ep, index, pid),
+    };
     if ok {
         if let Some(v) = svc() {
+            v.staged = None;
             v.sup.started(service);
         }
         kprintln!("svc: {name} up (service {service}, process {index})");
     } else {
-        kprintln!("svc: {name}: service {service} is still bound to an earlier life");
+        kprintln!("svc: {name}: service {service} cannot be bound");
     }
     ok
 }
@@ -177,12 +201,14 @@ pub(super) fn on_service(l: &mut crate::smp::Link, i: usize, ep: u32, pid: u32) 
         sysimg::Role::Service(id) if id_index(v, id) == Some(i) => Some((id, e.name)),
         _ => None,
     });
-    if let Some((service, name)) = found {
-        // an id that is still bound belongs to a life whose end has not reached the router: end this one, its end
-        // schedules the restart
-        if !bound(i, service, ep, pid, name) {
-            let _ = reaper::kill(l, i);
-        }
+    let Some((service, name)) = found else { return };
+    if v.sup.is_starting(service) {
+        bound(Some(l), i, service, ep, pid, name);
+    } else {
+        // the process ended before its start reply reached core 0: its endpoint is dead and nothing may bind it. An
+        // endpoint-matched unbind never touches a newer life's binding. (Never kill: that would end the next start.)
+        kprintln!("svc: {name}: ended before its start reply: endpoint not bound");
+        crate::ipc::serve::unbind(l, service, ep);
     }
 }
 
@@ -247,10 +273,13 @@ fn stage_block(v: &mut Svc) -> Result<usize, Fail> {
 }
 
 /// Read, verify and flatten the image of `e` into the staging block; the flat length. Nothing here waits on a service.
-fn load(e: &SysImage<'static>) -> Result<usize, Fail> {
-    let (stage, bundle) = {
+fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
+    if let Some((_, n)) = svc().and_then(|v| v.staged).filter(|&(en, _)| en as usize == s.entry) {
+        return Ok(n);
+    }
+    let (stage, bundle, room, images) = {
         let v = svc().ok_or(Fail::Refused)?;
-        (stage_block(v)?, v.bundle)
+        (stage_block(v)?, v.bundle, v.room, v.table.len())
     };
     let refuse = |why: &str| {
         kprintln!("svc: {}: {why}: not started", e.name);
@@ -259,8 +288,7 @@ fn load(e: &SysImage<'static>) -> Result<usize, Fail> {
     let mut f = crate::platform::hw::flash::SpiFlash::take().ok_or(Fail::Later)?;
     let mut head = [0u8; 12];
     f.read(bundle, &mut head).map_err(|_| refuse("bundle header unreadable"))?;
-    let room = boot_core::layout::KERNEL_SLOTS[0].size.saturating_sub(sysimg::BUNDLE_OFFSET);
-    let total = sysimg::bundle_len(&head, room).ok_or_else(|| refuse("no bundle in the slot"))?;
+    let total = sysimg::bundle_len(&head, room, images).ok_or_else(|| refuse("no bundle in the slot"))?;
     let end = e.offset.checked_add(e.length).filter(|&x| x <= total);
     if end.is_none() || e.length as usize > FILE_MAX {
         return Err(refuse("the image is outside the bundle"));
@@ -279,5 +307,8 @@ fn load(e: &SysImage<'static>) -> Result<usize, Fail> {
     })?;
     let m: &Manifest = &app.manifest;
     e.check_manifest(m).map_err(|_| refuse("manifest differs from the table entry"))?;
+    if let Some(v) = svc() {
+        v.staged = Some((s.entry as u8, app.image_len));
+    }
     Ok(app.image_len)
 }

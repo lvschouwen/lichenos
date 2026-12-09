@@ -10,6 +10,8 @@ use crate::sysimg::{Role, SysTable};
 
 pub use crate::procman::{SERVICE_BASE, SERVICE_SLOTS};
 const MAX: usize = SERVICE_SLOTS;
+/// Deferrals of one start at most: with the kernel's 50 ms pause, ten seconds.
+pub const MAX_DEFERS: u16 = 200;
 
 /// The process index of the service with ordinal `n` (table order among the `Service` entries).
 pub const fn index_of(n: usize) -> usize {
@@ -24,6 +26,8 @@ struct Entry {
     place: u8,
     /// The ordinal among the services: its process index is `index_of(ordinal)`.
     ordinal: u8,
+    /// Deferrals of the start in flight (`defer`), reset when it ends: capped by `MAX_DEFERS`.
+    defers: u16,
     r: Restarter,
 }
 
@@ -62,8 +66,14 @@ impl Supervisor {
         let services = table.iter().enumerate().filter(|(_, e)| matches!(e.role, Role::Service(_)));
         for (n, (slot, (i, e))) in s.ents.iter_mut().zip(services).enumerate() {
             let Role::Service(service) = e.role else { continue };
-            *slot =
-                Some(Entry { entry: i as u8, service, place: e.place, ordinal: n as u8, r: Restarter::new(e.restart) });
+            *slot = Some(Entry {
+                entry: i as u8,
+                service,
+                place: e.place,
+                ordinal: n as u8,
+                defers: 0,
+                r: Restarter::new(e.restart),
+            });
         }
         s
     }
@@ -87,15 +97,28 @@ impl Supervisor {
     /// The start of `service` went through: it runs.
     pub fn started(&mut self, service: u16) {
         if let Some(e) = self.by_service(service) {
+            e.defers = 0;
             e.r.started();
         }
     }
 
-    /// The start of `service` cannot be tried yet: again at `at`, no restart spent.
-    pub fn defer(&mut self, service: u16, at: u64) {
-        if let Some(e) = self.by_service(service) {
-            e.r.defer(at);
+    /// The start of `service` cannot be tried yet: again at `at`, no restart spent. False once the start has been put off
+    /// `MAX_DEFERS` times: the caller then counts it as failed (`start_failed`), so a start that never becomes
+    /// possible (a place that is never reaped, a heap that is never scrubbed) costs restarts and ends in `Failed`.
+    pub fn defer(&mut self, service: u16, at: u64) -> bool {
+        let Some(e) = self.by_service(service) else { return false };
+        e.defers = e.defers.saturating_add(1);
+        if e.defers > MAX_DEFERS {
+            return false;
         }
+        e.r.defer(at);
+        true
+    }
+
+    /// Whether a start of `service` is in flight: `next` handed it out and neither `started` nor an end has followed.
+    /// The kernel binds the endpoint of a start's reply only then (an end that overtook its reply leaves it unbound).
+    pub fn is_starting(&self, service: u16) -> bool {
+        self.ents.iter().flatten().any(|e| e.service == service && e.r.state() == State::Starting)
     }
 
     /// The start of `service` failed for good this time: it counts as an end.
@@ -111,6 +134,7 @@ impl Supervisor {
 
     fn end_of(&mut self, service: u16, now: u64) -> Ended {
         let Some(e) = self.by_service(service) else { return Ended::Unknown };
+        e.defers = 0;
         e.r.ended(now);
         if e.r.is_failed() {
             Ended::Failed(service)

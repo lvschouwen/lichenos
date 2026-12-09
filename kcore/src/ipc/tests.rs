@@ -1604,3 +1604,16 @@ fn closing_an_untracked_peer_reports_lost_notices() {
     t.closed_by(id, 3, 1);
     assert_eq!(t.take(id), Some((1, 0x103, true, false)), "a tracked peer: its own notice");
 }
+
+/// An end that overtook its start reply, then the restart: the stale endpoint is replaced by the live one, and an
+/// unbind naming the old endpoint leaves the new binding alone.
+#[test]
+fn a_restart_replaces_a_stale_binding_and_a_stale_unbind_is_a_no_op() {
+    let (mut r, mut w) = bound_world();
+    assert_eq!(r.bound_ep(id::FS), Some(EP));
+    assert_eq!(r.bound_ep(id::ECHO), None);
+    assert!(r.unbind_service(id::FS, EP, &mut NoServices, &mut w));
+    assert!(r.bind_service(id::FS, 0x0202, 1, 0x200));
+    assert!(!r.unbind_service(id::FS, EP, &mut NoServices, &mut w), "the old endpoint's unbind");
+    assert_eq!(r.bound_ep(id::FS), Some(0x0202));
+}

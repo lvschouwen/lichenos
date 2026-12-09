@@ -516,6 +516,19 @@ pub mod serve {
         unsafe { hub() }.router.bind_service(service, ep, place, pid)
     }
 
+    /// `bind`, replacing a binding of `service` to another endpoint: that life ended (the caller's supervisor says
+    /// so), its clients get EPIPE (`Router::unbind_service`), then the new endpoint is bound.
+    #[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+    pub fn bind_replacing(l: &mut Link, service: u16, ep: u32, place: usize, pid: u32) -> bool {
+        // SAFETY: as `request`.
+        let hub = unsafe { hub() };
+        if let Some(old) = hub.router.bound_ep(service).filter(|&o| o != ep) {
+            let mut port = Mail { l };
+            hub.router.unbind_service(service, old, &mut hub.svc, &mut port);
+        }
+        hub.router.bind_service(service, ep, place, pid)
+    }
+
     /// Between mailbox polls: refused answers again, then the services' deferred replies and signals.
     pub fn poll(l: &mut Link) {
         // SAFETY: core 0's service loop; the reference ends with this call.

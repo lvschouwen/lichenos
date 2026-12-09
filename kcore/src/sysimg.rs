@@ -277,16 +277,17 @@ pub const BUNDLE_VERSION: u16 = 1;
 pub const BUNDLE_OFFSET: u32 = 0x4_0000;
 pub const BUNDLE_HEADER: usize = 0x1000;
 
-/// Whether `head` (the first bytes at `BUNDLE_OFFSET`) is a bundle header: `Some(total length)`. Erased flash (0xFF),
-/// zeros, a stale or other version, a length below the header block or past `room`, and a table that names more
-/// images than the header says are all "no bundle": no services, never a fault.
-pub fn bundle_len(head: &[u8], room: u32) -> Option<u32> {
+/// Whether `head` (the first bytes at `BUNDLE_OFFSET`) is the header of the bundle the kernel's table describes:
+/// `Some(total length)`. Erased flash (0xFF), zeros, another version, a length below the header block or past `room`
+/// (this slot's own room), and an image count other than the table's `images` are all "no bundle": no services, never
+/// a fault, and a stale bundle from another build is not read.
+pub fn bundle_len(head: &[u8], room: u32, images: usize) -> Option<u32> {
     let h = head.get(..12)?;
     if h[..4] != BUNDLE_MAGIC || u16::from_le_bytes([h[4], h[5]]) != BUNDLE_VERSION {
         return None;
     }
-    let total = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
-    (total >= BUNDLE_HEADER as u32 && total <= room).then_some(total)
+    let (count, total) = (u16::from_le_bytes([h[6], h[7]]) as usize, u32::from_le_bytes([h[8], h[9], h[10], h[11]]));
+    (count == images && total >= BUNDLE_HEADER as u32 && total <= room).then_some(total)
 }
 
 impl SysImage<'_> {

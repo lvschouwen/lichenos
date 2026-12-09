@@ -88,3 +88,33 @@ fn an_empty_table_supervises_nothing() {
     assert_eq!(s.due(), None);
     assert!(!s.failed(ECHO));
 }
+
+#[test]
+fn an_end_that_overtakes_its_start_reply_leaves_the_endpoint_unbound() {
+    let (mut s, _b) = sup();
+    s.next(0);
+    assert!(s.is_starting(ECHO), "handed out");
+    // the process ended before core 1's reply reached core 0
+    assert_eq!(s.ended(index_of(0), 5), Ended::Restarting(ECHO));
+    assert!(!s.is_starting(ECHO), "the reply that follows must not bind: the endpoint is dead");
+    // the restart's own start, and its reply, bind
+    assert_eq!(s.next(1_005), Some(Start { index: 4, entry: 1, place: 0, service: ECHO }));
+    assert!(s.is_starting(ECHO));
+    s.started(ECHO);
+    assert!(!s.is_starting(ECHO) && s.running(ECHO));
+}
+
+#[test]
+fn a_start_that_is_always_put_off_gives_up() {
+    let (mut s, _b) = sup();
+    let first = Start { index: 4, entry: 1, place: 0, service: ECHO };
+    assert_eq!(s.next(0), Some(first));
+    for n in 0..MAX_DEFERS as u64 {
+        assert!(s.defer(ECHO, n), "{n}");
+        assert_eq!(s.next(n), Some(first), "due again at once");
+    }
+    assert!(!s.defer(ECHO, 999), "past the cap the caller counts a failed start");
+    assert_eq!(s.start_failed(ECHO, 1_000), Ended::Restarting(ECHO));
+    assert_eq!(s.next(2_000), Some(first));
+    assert!(s.defer(ECHO, 2_050), "the count starts over with the next start");
+}
