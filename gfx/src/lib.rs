@@ -11,7 +11,7 @@ mod commit;
 mod compose;
 mod frame;
 mod patterns;
-pub mod proto;
+pub mod service;
 mod status;
 mod text;
 mod upright;

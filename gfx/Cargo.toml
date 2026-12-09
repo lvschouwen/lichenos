@@ -6,4 +6,5 @@ license.workspace = true
 description = "Lichen v3 First Light renderer (#684): test patterns and the status screen into a caller-owned RGB565 framebuffer. no_std, no allocation, no hardware."
 
 [dependencies]
+lichen-abi = { path = "../abi" }
 embedded-graphics = { version = "0.8", default-features = false }

@@ -51,7 +51,10 @@ pub mod cap {
     /// system SETTING_GET of a secret key (`svc::system::key_class`): Wi-Fi credentials, tokens. Outside `SD_CEILING`,
     /// so only a system app from flash can hold it.
     pub const SETTINGS_READ_SECRET: u32 = 1 << 7;
-    pub const ALL: u32 = (1 << 8) - 1;
+    /// The shell (the launcher): gfx FOCUS, which raises and focuses another process's surface. Outside `SD_CEILING`,
+    /// so only a system app from flash can hold it, and the kernel attests it per message (`IpcDesc::out_caps`).
+    pub const SHELL: u32 = 1 << 8;
+    pub const ALL: u32 = (1 << 9) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, radio transmit or raw
     /// devices (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET;
@@ -209,10 +212,12 @@ pub const fn spawn_limits(parent: Limits, child_asked: &Manifest, child_origin: 
 }
 
 /// Every defined service id as a `services` bit.
-const SERVICES_ALL: u32 = 1 << id::SYSTEM | 1 << id::PROC | 1 << id::FS | 1 << id::GFX | 1 << id::INPUT | 1 << id::ECHO;
+const SERVICES_ALL: u32 =
+    1 << id::SYSTEM | 1 << id::PROC | 1 << id::FS | 1 << id::GFX | 1 << id::INPUT | 1 << id::ECHO | 1 << id::DISPLAY;
 
-/// The services an app loaded from SD may ask for: every real one; never the kernel's echo test service (#753 L3).
-pub const SD_SERVICES: u32 = SERVICES_ALL & !(1 << id::ECHO);
+/// The services an app loaded from SD may ask for: every real one; never the kernel's echo test service (#753 L3) or
+/// the display service, which only the gfx system image's table entry names (#790).
+pub const SD_SERVICES: u32 = SERVICES_ALL & !(1 << id::ECHO | 1 << id::DISPLAY);
 
 /// The services an app gets: what it asks for, cut to its origin's ceiling like `effective_caps` (#753 L3).
 pub const fn effective_services(asked: u32, origin: Origin) -> u32 {
@@ -351,8 +356,8 @@ mod tests {
             Manifest { handles: HANDLES_MAX + 1, ..M },
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
-            Manifest { caps: 1 << 8, ..M },
-            Manifest { services: 1 << 7, ..M },
+            Manifest { caps: 1 << 9, ..M },
+            Manifest { services: 1 << 8, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
             assert!(bad.encode(&mut b).is_err(), "{bad:?}");
@@ -391,7 +396,8 @@ mod tests {
         assert_eq!(effective_services(asked, Origin::System), SERVICES_ALL);
         let sd = effective_services(asked, Origin::Sd);
         assert_eq!(sd & 1 << id::ECHO, 0);
-        assert_eq!(sd, SERVICES_ALL & !(1 << id::ECHO));
+        assert_eq!(sd & 1 << id::DISPLAY, 0);
+        assert_eq!(sd, SERVICES_ALL & !(1 << id::ECHO | 1 << id::DISPLAY));
     }
 
     #[test]
@@ -399,7 +405,7 @@ mod tests {
         let all = cap::ALL;
         assert_eq!(effective_caps(all, Origin::System), all);
         let sd = effective_caps(all, Origin::Sd);
-        for denied in [cap::UPDATE, cap::POWER, cap::SETTINGS_WRITE, cap::RADIO_TX, cap::RAW_DEVICE] {
+        for denied in [cap::UPDATE, cap::POWER, cap::SETTINGS_WRITE, cap::RADIO_TX, cap::RAW_DEVICE, cap::SHELL] {
             assert_eq!(sd & denied, 0);
         }
         assert_eq!(effective_caps(M.caps, Origin::Sd), cap::NET);

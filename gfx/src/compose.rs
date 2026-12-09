@@ -457,6 +457,11 @@ impl Compositor {
         self.lift(slot)
     }
 
+    /// The topmost shown, on-screen surface whose owner `want` accepts: the shell's target (`focus_to`).
+    pub fn shown_top(&self, mut want: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.stack().rev().find(|s| Self::focusable(s) && want(s.owner)).map(|s| s.id)
+    }
+
     /// The owner of the focused surface: who gets input (#633).
     pub fn focus(&self) -> Option<u32> {
         let id = self.focused?;
@@ -508,8 +513,44 @@ impl Compositor {
         dst: &mut impl Canvas,
         mut pixels: impl FnMut(u32) -> Option<&'p [u16]>,
     ) -> u64 {
-        let damage = core::mem::replace(&mut self.damage[b & 1], Damage::EMPTY);
-        damage.rects().iter().map(|r| self.compose_rect(*r, dst, &mut pixels)).sum()
+        let written = self.compose_pass(b, dst, |_| true, true, &mut pixels);
+        self.finish(b);
+        written
+    }
+
+    /// One pass of a compose in several (the gfx service can map only a few surfaces at a time): paint into `dst`
+    /// buffer `b`'s damage, but only the pieces of surfaces `want` accepts, and the background only when `background`.
+    /// A surface that is not wanted still covers what is under it, so a later pass cannot show a lower surface through
+    /// it. The damage stays until `finish`; the passes together write every damaged pixel once, as `compose` does.
+    pub fn compose_pass<'p>(
+        &self,
+        b: usize,
+        dst: &mut impl Canvas,
+        want: impl FnMut(u32) -> bool,
+        background: bool,
+        mut pixels: impl FnMut(u32) -> Option<&'p [u16]>,
+    ) -> u64 {
+        let mut pass = Pass { want, background };
+        self.damage[b & 1].rects().iter().map(|r| self.compose_rect(*r, dst, &mut pass, &mut pixels)).sum()
+    }
+
+    /// Buffer `b` has been repainted (by `compose_pass` passes): forget its damage.
+    pub fn finish(&mut self, b: usize) {
+        self.damage[b & 1].clear();
+    }
+
+    /// The shown surfaces that touch buffer `b`'s damage, topmost first, into `out`; how many. The passes of a
+    /// compose map these.
+    pub fn visible_in_damage(&self, b: usize, out: &mut [u32; SURFACES]) -> usize {
+        let d = &self.damage[b & 1];
+        let mut n = 0;
+        for s in self.stack().rev().filter(|s| s.shown) {
+            if d.rects().iter().any(|r| !r.intersect(&s.at).is_empty()) {
+                out[n] = s.id;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// What a full compose shows at logical `(x, y)` now: the topmost shown surface's pixel there, or the background
@@ -537,6 +578,7 @@ impl Compositor {
         &self,
         r: Rect,
         dst: &mut impl Canvas,
+        pass: &mut Pass<impl FnMut(u32) -> bool>,
         pixels: &mut impl FnMut(u32) -> Option<&'p [u16]>,
     ) -> u64 {
         let mut ys = [0i64; 2 * SURFACES + 2];
@@ -553,7 +595,7 @@ impl Compositor {
         ys[..n].sort_unstable();
         let mut written = 0;
         for w in ys[..n].windows(2) {
-            written += self.compose_band(Rect::from_edges(r.x as i64, w[0], r.x1(), w[1]), dst, pixels);
+            written += self.compose_band(Rect::from_edges(r.x as i64, w[0], r.x1(), w[1]), dst, pass, pixels);
         }
         written
     }
@@ -564,6 +606,7 @@ impl Compositor {
         &self,
         band: Rect,
         dst: &mut impl Canvas,
+        pass: &mut Pass<impl FnMut(u32) -> bool>,
         pixels: &mut impl FnMut(u32) -> Option<&'p [u16]>,
     ) -> u64 {
         let mut gaps = Gaps::new(band.x as i64, band.x1());
@@ -572,9 +615,13 @@ impl Compositor {
             if gaps.n == 0 {
                 break; // covered whole: nothing below is read
             }
+            let wanted = (pass.want)(s.id);
             // Asked for only once part of the surface shows.
             let mut pic: Option<Option<&[u16]>> = None;
             gaps.cover(s.at.x as i64, s.at.x1(), |v0, v1| {
+                if !wanted {
+                    return; // another pass paints it; it still covers what is under it
+                }
                 let part = Rect::from_edges(v0, band.y as i64, v1, band.y1());
                 let (px, py) = ((part.x - s.at.x) as u32, (part.y - s.at.y) as u32);
                 let whole = s.at.w as usize * s.at.h as usize;
@@ -586,13 +633,19 @@ impl Compositor {
                 written += part.area();
             });
         }
-        for &(g0, g1) in gaps.left() {
+        for &(g0, g1) in gaps.left().iter().filter(|_| pass.background) {
             let part = Rect::from_edges(g0, band.y as i64, g1, band.y1());
             dst.fill(part, BACKGROUND);
             written += part.area();
         }
         written
     }
+}
+
+/// What one pass of a compose paints (`compose_pass`).
+struct Pass<W: FnMut(u32) -> bool> {
+    want: W,
+    background: bool,
 }
 
 /// The x-stretches of a band no surface has covered yet. A surface splits at most one stretch in two, so

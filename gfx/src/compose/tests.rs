@@ -593,3 +593,41 @@ fn an_app_raises_its_own_surface_only_while_focused() {
     assert_eq!(c.raise(a, 2, Caps::SHELL), Err(Error::NoSurface), "still only the owner's surface");
     assert_eq!(c.focus(), Some(1), "raising never moves focus");
 }
+
+#[test]
+fn passes_of_two_surfaces_paint_what_one_compose_paints() {
+    let rects = [Rect::new(10, 10, 300, 300), Rect::new(100, 50, 300, 300), Rect::new(200, 200, 300, 300)];
+    let build = || {
+        let mut c = Compositor::new();
+        let ids: Vec<u32> = rects
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let id = c.create(i as u32 + 1, r.w, r.h).unwrap();
+                c.place(id, i as u32 + 1, r.x, r.y).unwrap();
+                id
+            })
+            .collect();
+        for (i, id) in ids.iter().enumerate() {
+            c.present(*id, i as u32 + 1).unwrap();
+        }
+        (c, ids)
+    };
+    let pics: Vec<Vec<u16>> =
+        rects.iter().enumerate().map(|(i, r)| picture(r.w, r.h, 0x1000 * (i as u16 + 1))).collect();
+    let (mut one, ids) = build();
+    let (mut many, _) = build();
+    let (mut a, mut b) = (vec![SENTINEL; (WIDTH * HEIGHT) as usize], vec![SENTINEL; (WIDTH * HEIGHT) as usize]);
+    let find = |id: u32| ids.iter().position(|&i| i == id).map(|k| &pics[k][..]);
+    one.compose(0, &mut frame(&mut a), find);
+    // the passes: two surfaces at a time, topmost first, the background in the first
+    let mut vis = [0u32; SURFACES];
+    let n = many.visible_in_damage(0, &mut vis);
+    assert_eq!(n, 3);
+    for (k, chunk) in vis[..n].chunks(2).enumerate() {
+        many.compose_pass(0, &mut frame(&mut b), |id| chunk.contains(&id), k == 0, find);
+    }
+    many.finish(0);
+    assert!(!many.dirty(0));
+    assert!(a == b, "passes differ from one compose");
+}
