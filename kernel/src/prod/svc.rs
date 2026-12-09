@@ -182,7 +182,7 @@ fn failed(s: &Start, name: &str, f: Fail) {
 }
 
 /// Log how a start or a run ended. A service that was bound in the life that ended broke its calls in flight (EPIPE); one that
-/// never bound had none. Either way a new connect finds nothing bound: ENOENT.
+/// never bound had none. Either way a new connect finds nothing bound: ENOENT (the line says "EPIPE, then ENOENT" or "ENOENT").
 fn end(e: Ended, name: &str) {
     let Some(v) = svc() else { return };
     v.health.observe(&v.sup);
@@ -196,10 +196,9 @@ fn end(e: Ended, name: &str) {
         Ended::Restarting(s) => {
             kprintln!("svc: {name} (service {s}) is down, restart due in {} ms", v.sup.restart_in(s, now_ms()))
         }
-        Ended::Failed { service: s, bound } => kprintln!(
-            "svc: {name} (service {s}) failed for good: {}new connects get ENOENT",
-            if bound { "calls in flight got EPIPE, " } else { "" }
-        ),
+        Ended::Failed { service: s, bound } => {
+            kprintln!("svc: {name} (service {s}) failed for good: {}ENOENT", if bound { "EPIPE, then " } else { "" })
+        }
         Ended::Unknown => {}
     }
 }
@@ -337,15 +336,13 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     // what retries and what is for good is `svcsup::retry_of`: a flash read error or a PSRAM bit flip fails a header or a
     // hash once, so those back off; range, place, ELF and manifest checks are deterministic
     // every failure goes through `fail`, which asks `retry_of`: the classification cannot be bypassed
-    let fail = |kind: LoadFail, why: core::fmt::Arguments| match retry_of(kind) {
-        Retry::Backoff => {
-            kprintln!("svc: {}: {why}: not started", e.name);
-            Fail::Refused
-        }
-        Retry::ForBoot => {
-            kprintln!("svc: {}: {why}: not started, failed for this boot", e.name);
-            Fail::Never
-        }
+    let fail = |kind: LoadFail, why: core::fmt::Arguments| {
+        let (never, fail) = match retry_of(kind) {
+            Retry::Backoff => ("", Fail::Refused),
+            Retry::ForBoot => (", failed for this boot", Fail::Never),
+        };
+        kprintln!("svc: {}: {why}: not started{never}", e.name);
+        fail
     };
     let mut f = crate::platform::hw::flash::SpiFlash::take().ok_or(Fail::Later)?;
     let mut head = [0u8; 12];
