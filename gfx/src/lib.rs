@@ -26,4 +26,4 @@ pub use status::{
     ROWS,
 };
 pub use text::{draw_text, text_width, Target};
-pub use upright::{blit_text_upright, Clip};
+pub use upright::{blit_text_panel, blit_text_upright, Clip};

@@ -127,3 +127,48 @@ fn write_count_is_run_based() {
     // Text wholly outside the window makes no fill at all.
     assert_eq!(blit_text_upright(&mut p, W, c, Point::new(-500, 0), s, &FONT_10X20, 1, FG, Some(BG)), Some(0));
 }
+
+/// #805: the panel-order blitter writes exactly the upright blitter's pixels, rotated, at the exact (unsnapped) position.
+#[test]
+fn the_panel_blitter_is_the_upright_one_rotated() {
+    let full = Clip { x0: 0, y0: 0, x1: W as i32, y1: H as i32 };
+    let part = Clip { x0: 13, y0: 7, x1: 90, y1: 60 };
+    for (font, scale) in [(&FONT_10X20, 1), (&FONT_10X20, 3), (&FONT_6X10, 2)] {
+        for clip in [full, part] {
+            for (s, at) in [
+                ("Hello, Lichen", Point::new(5, 9)),
+                ("odd", Point::new(-7, 33)),
+                ("clipped at the edge", Point::new(150, 80)),
+            ] {
+                for bg in [None, Some(BG)] {
+                    let mut up = vec![BASE; W * H];
+                    let n_up = blit_text_upright(&mut up, W, clip, at, s, font, scale, FG, bg);
+                    let mut pan = vec![BASE; W * H];
+                    let n_pan = blit_text_panel(&mut pan, (W, H), clip, at, s, font, scale, FG, bg);
+                    assert_eq!(n_up, n_pan, "{s:?} {at:?}");
+                    for y in 0..H {
+                        for x in 0..W {
+                            assert_eq!(
+                                pan[(W - 1 - x) * H + y],
+                                up[y * W + x],
+                                "({x}, {y}) {s:?} {at:?} scale {scale}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_panel_blitter_declines_a_short_slice_or_a_clip_past_the_height() {
+    let c = Clip { x0: 0, y0: 0, x1: W as i32, y1: H as i32 };
+    let mut short = vec![BASE; W * H - 1];
+    assert_eq!(blit_text_panel(&mut short, (W, H), c, Point::zero(), "x", &FONT_6X10, 1, FG, None), None);
+    assert!(short.iter().all(|&p| p == BASE));
+    let mut ok = vec![BASE; W * H];
+    let tall = Clip { y1: H as i32 + 1, ..c };
+    assert_eq!(blit_text_panel(&mut ok, (W, H), tall, Point::zero(), "x", &FONT_6X10, 1, FG, None), None);
+    assert!(ok.iter().all(|&p| p == BASE));
+}

@@ -7,15 +7,15 @@ extern crate alloc;
 
 use lichen_home::home::Focus;
 use lichen_home::keys::ui_key;
-use lichen_home::present::render;
+use lichen_home::present::render_into;
 use lichen_home::{Home, SdkPlatform};
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
-use lichen_sdk::gfx::{Gfx, PanelPixels, PixelFormat};
+use lichen_sdk::gfx::{Gfx, PixelFormat};
 use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
-use lichen_sdk::{entry, manifest, Error, Result, Sys};
+use lichen_sdk::{entry, manifest, Result, Sys};
 use lichen_ui::Key;
 
 const SPEC: Spec = Spec {
@@ -24,8 +24,11 @@ const SPEC: Spec = Spec {
     // the shell: raises a launched child's surface and gives it the focus (gfx FOCUS)
     caps: lichen_sdk::abi::manifest::cap::SHELL,
     services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM, id::PROC]),
-    // the upright staging picture of one screen (720 x 720 x 2) and room for the rest
-    heap_max: 1280 * 1024,
+    // No staging picture (#805): Home draws straight into the mapped surface, so the heap holds only its lists and state
+    // (the 1 MiB it needed for the upright picture is gone). Stated assumption: the core-app start hands Home its
+    // surface SHM from the System reserve (#792, #787 step 2); Home keeps only these two limits inside that reserve and
+    // allocates no frame buffer of its own. `shm_max` holds the one 720 x 720 x 2 surface (1,036,800 B) and room.
+    heap_max: 256 * 1024,
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 200,
@@ -46,12 +49,11 @@ fn main(_: Args) -> Result<()> {
     let granted = input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut home = Home::new(SdkPlatform::connect(Sys));
-    let mut stage = alloc::vec![0u16; info.width as usize * info.height as usize];
     home.on_focus(granted);
     // Keys of one wake, in order (the queue is drained whole, none dropped); a full batch drops the rest.
     let mut keys = [None; KEYS];
     loop {
-        draw(&mut home, &mut gfx, &mut surface, &mut stage, None)?;
+        draw(&mut home, &mut gfx, &mut surface, None)?;
         timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
         let bits = hub.wait_forever()?;
         let mut n = 0;
@@ -73,7 +75,7 @@ fn main(_: Args) -> Result<()> {
         }
         home.poll_child();
         for key in keys[..n].iter().copied() {
-            draw(&mut home, &mut gfx, &mut surface, &mut stage, key)?;
+            draw(&mut home, &mut gfx, &mut surface, key)?;
         }
         // A launch hands the keyboard to the child; an ended child hands it back.
         home.sync_focus(&mut ShellFocus { input: &mut input, gfx: &mut gfx });
@@ -101,7 +103,6 @@ fn draw(
     home: &mut Home<SdkPlatform<Sys>>,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
-    stage: &mut [u16],
     key: Option<Key>,
 ) -> Result<()> {
     if !home.visible() {
@@ -109,8 +110,8 @@ fn draw(
     }
     let (w, h) = surface.size();
     let mut map = surface.map()?;
-    let mut panel = PanelPixels::new(map.as_u16_mut()?, w, h).ok_or(Error::INVAL)?;
-    let damage = render(home, stage, &mut panel, key);
+    // straight into the mapped surface: no staging picture (#805)
+    let damage = render_into(home, map.as_u16_mut()?, w, h, key);
     drop(map);
     if let Some(d) = damage {
         gfx.damage(surface, d)?;

@@ -77,6 +77,26 @@ class Tables(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<BBH", e, 80), (1, 1, 0))  # backoff, system window
         self.assertEqual(struct.unpack_from("<I", t, 12 + 84 + 16)[0], 0x1000 + 0x1000)  # the next image after the first's block
 
+    def test_home_is_a_core_app_at_place_0_with_the_manifest_it_declares(self):
+        # #805: role 0 (core app), no service id, system window, place 0; the limits are the manifest's own
+        d = spec_dir([("home", elf(0, manifest("Home", caps=0x100, services=0x3E, heap=256 * 1024, shm=1152 * 1024, handles=16, cpu=200)), {})])
+        s = json.loads((d / "spec.json").read_text())
+        s["images"][0].update(role="coreapp", restart="never")
+        s["images"][0].pop("service", None)
+        (d / "spec.json").write_text(json.dumps(s))
+        imgs = sb.load_images(d / "spec.json", d)
+        sb.layout(imgs)
+        e = sb.table_bytes(imgs)[12:]
+        self.assertEqual(e[:16], b"Home" + bytes(12))
+        self.assertEqual(struct.unpack_from("<BBH", e, 56), (0, 0, 0))  # core app, place 0, no service
+        self.assertEqual(struct.unpack_from("<IIIIHH", e, 60), (0x100, 0x3E, 256 * 1024, 1152 * 1024, 16, 200))
+        self.assertEqual(struct.unpack_from("<BBH", e, 80), (0, 1, 0))  # never restarted, system window
+
+    def test_the_committed_home_spec_names_the_core_app_at_place_0(self):
+        spec = json.loads((pathlib.Path(__file__).resolve().parent.parent / "apps" / "sys-home.json").read_text())
+        self.assertEqual(spec["images"], [{"elf": "sys-lichen-home-app.elf", "role": "coreapp", "window": "system",
+                                           "place": 0, "restart": "never"}])
+
     def test_it_is_deterministic(self):
         d = self.two()
         a = sb.slot_image(b"\xe9" * 100, sb.load_images(d / "spec.json", d))

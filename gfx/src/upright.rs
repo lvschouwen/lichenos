@@ -73,6 +73,9 @@ impl DrawTarget for GlyphRows {
 struct Sink<'a> {
     pix: &'a mut [u16],
     stride: usize,
+    /// 0 for an upright surface; the surface height when `pix` is in panel order (`stride` is then the width and
+    /// column `x` is the run of `panel_h` pixels at `(stride - 1 - x) * panel_h`, #805).
+    panel_h: usize,
     clip: Clip,
     fills: usize,
 }
@@ -85,8 +88,15 @@ impl Sink<'_> {
         if y < c.y0 as i64 || y >= c.y1 as i64 || a >= b {
             return;
         }
-        let o = y as usize * self.stride;
-        self.pix[o + a as usize..o + b as usize].fill(v);
+        if self.panel_h != 0 {
+            // a row run is one pixel in each of its columns in panel order
+            for cx in a as usize..b as usize {
+                self.pix[(self.stride - 1 - cx) * self.panel_h + y as usize] = v;
+            }
+        } else {
+            let o = y as usize * self.stride;
+            self.pix[o + a as usize..o + b as usize].fill(v);
+        }
         self.fills += 1;
     }
 
@@ -114,13 +124,50 @@ pub fn blit_text_upright(
     fg: Rgb565,
     bg: Option<Rgb565>,
 ) -> Option<usize> {
+    blit(pix, (stride, 0), clip, pos, s, font, scale, fg, bg)
+}
+
+/// `blit_text_upright` for a `w x h` surface stored in panel order (#805): the text is still drawn with a top-left
+/// origin at the exact pixel, each run lands where the panel scan wants it, and nothing is staged. Declines (writes
+/// nothing, `None`) like the upright blitter, and also for a slice shorter than `w * h` or a clip outside `w x h`.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_text_panel(
+    pix: &mut [u16],
+    (w, h): (usize, usize),
+    clip: Clip,
+    pos: Point,
+    s: &str,
+    font: &MonoFont,
+    scale: u32,
+    fg: Rgb565,
+    bg: Option<Rgb565>,
+) -> Option<usize> {
+    if h == 0 || w == 0 || pix.len() < w * h || clip.y1 as i64 > h as i64 {
+        return None;
+    }
+    blit(pix, (w, h), clip, pos, s, font, scale, fg, bg)
+}
+
+/// The shared blitter: `(stride, panel_h)`, `panel_h` 0 for an upright surface.
+#[allow(clippy::too_many_arguments)]
+fn blit(
+    pix: &mut [u16],
+    (stride, panel_h): (usize, usize),
+    clip: Clip,
+    pos: Point,
+    s: &str,
+    font: &MonoFont,
+    scale: u32,
+    fg: Rgb565,
+    bg: Option<Rgb565>,
+) -> Option<usize> {
     let (cw, ch) = (font.character_size.width as usize, font.character_size.height as usize);
     let inside = clip.x0 >= 0
         && clip.y0 >= 0
         && clip.x0 <= clip.x1
         && clip.y0 <= clip.y1
         && clip.x1 as usize <= stride
-        && (clip.y1 <= clip.y0 || (clip.y1 as usize - 1) * stride + clip.x1 as usize <= pix.len());
+        && (panel_h != 0 || clip.y1 <= clip.y0 || (clip.y1 as usize - 1) * stride + clip.x1 as usize <= pix.len());
     if !inside
         || font.character_spacing != 0
         || cw == 0
@@ -135,7 +182,7 @@ pub fn blit_text_upright(
     if scale == 0 || n == 0 {
         return Some(0);
     }
-    let mut sink = Sink { pix, stride, clip, fills: 0 };
+    let mut sink = Sink { pix, stride, panel_h, clip, fills: 0 };
     let sc = scale as i64;
     let (x0, y0) = (pos.x as i64, pos.y as i64);
     if let Some(bg) = bg {

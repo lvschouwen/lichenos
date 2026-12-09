@@ -137,15 +137,21 @@ papp_overlay() { # name place k output: a check-row image over places only test 
 STACK=$(sed -n 's/^pub const STACK_RESERVE: usize = \([0-9][0-9]*\);$/\1/p' kcore/src/image.rs)
 [ -n "$STACK" ] || { echo "STACK_RESERVE not found in kcore/src/image.rs" >&2; exit 2; }
 SIMAGES=$(python3 -I tools/sysbundle.py places)
-slink() { # crate index: the system image of crate at system place index, output sys-<crate>.elf
+slink() { # crate index [bin]: the system image of crate at system place index, output sys-<crate>.elf (bin: a coreapps crate)
   [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
   local ld=$PWD/$OUT/sys-$1.ld text data tlen dlen
   read -r text data tlen dlen < <(python3 -I tools/sysbundle.py place "$2")
   sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
       -e "s/@TWIN0@/$text/" -e "s/@TWIN1@/$(printf 0x%x $((text + tlen)))/" \
       -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld"
-  LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
-  "$OBJCOPY" --strip-debug "target/app-sys-$1-$PLAT/$TARGET/release/$1" "$OUT/sys-$1.elf"
+  if [ -n "${3:-}" ]; then
+    # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
+    RUSTFLAGS="-C link-arg=-T$ld" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
+      --target-dir "target/app-sys-$1-$PLAT"
+  else
+    LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
+  fi
+  "$OBJCOPY" --strip-debug "target/app-sys-$1-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$1.elf"
   echo "system image $1 (place $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$1.elf") bytes"
 }
 if [ "$PLAT" = qemu-virt ]; then
@@ -249,10 +255,14 @@ else
       kernel sys-bench-echo esp32p4,svc-kill kernel-sys-bench-echo
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
+    sys-home)
+      # Home as the core-app image for system place 0 (#805): the image and its table only, no kernel; the gate packs it
+      slink lichen-home-app 0 home
+      python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
     c6-link-bench) kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench or sys-bench-echo)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo or sys-home)" >&2; exit 2 ;;
   esac
 fi
