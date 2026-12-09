@@ -311,4 +311,43 @@ mod cadence {
         assert!(SysTable::parse(&good).unwrap().is_empty());
         assert!(Health::new(0).may_confirm_good(0));
     }
+
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    fn clock() -> u64 {
+        CLOCK.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn one_clock_survives_a_clock_switch_and_two_offset_clocks_do_not() {
+        let b = table(&[1]);
+        let t = SysTable::parse(&b).unwrap();
+        let mut sup = Supervisor::new(&t);
+        while sup.next(0).is_some() {}
+        sup.started(3);
+        // the Gate: one clock, which jumps by a constant offset (a #655 switch) in the middle of the window
+        let mut g = Gate::new(Health::for_supervisor(&sup), clock);
+        let mut offset = 0;
+        for s in 0..=12u64 {
+            if s == 5 {
+                offset = 1_000_000;
+            }
+            CLOCK.store(s * 1_000 + offset, Ordering::Relaxed);
+            g.observe(&sup);
+        }
+        // the jump is a tick gap: the window restarts at it, so GOOD cannot come early
+        assert!(!g.may_confirm_good());
+        for s in 13..=24u64 {
+            CLOCK.store(s * 1_000 + offset, Ordering::Relaxed);
+            g.observe(&sup);
+        }
+        assert!(g.may_confirm_good());
+        // the old wiring: observe on one clock, ask on another that differs by an offset: never confirms
+        let mut h = Health::for_supervisor(&sup);
+        for s in 0..=12u64 {
+            h.observe(&sup, s * 1_000);
+        }
+        assert!(h.may_confirm_good(12_000));
+        assert!(!h.may_confirm_good(12_000 + 1_000_000));
+    }
 }
