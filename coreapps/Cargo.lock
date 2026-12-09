@@ -90,6 +90,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-settings"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
+name = "lichen-settings-app"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-settings",
+ "lichen-ui",
+]
+
+[[package]]
+name = "lichen-status"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
+name = "lichen-status-app"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-status",
+ "lichen-ui",
+]
+
+[[package]]
 name = "lichen-ui"
 version = "0.1.0"
 dependencies = [

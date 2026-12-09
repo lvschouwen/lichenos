@@ -1,0 +1,15 @@
+[package]
+name = "lichen-status"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Status core app (#822): read-only system screens over the SDK's system and fs clients, on lichen-ui."
+
+[dependencies]
+lichen-home = { path = "../home" }
+lichen-sdk = { path = "../../sdk/lichen-sdk" }
+lichen-ui = { path = "../../ui" }
+
+[dev-dependencies]
+lichen-sdk = { path = "../../sdk/lichen-sdk", features = ["mock"] }

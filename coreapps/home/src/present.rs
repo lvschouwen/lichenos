@@ -14,9 +14,20 @@ use lichen_ui::{Key, Surface};
 /// `w * h` words). The rectangle to damage and present, or None when nothing changed. A surface of a size Home cannot
 /// draw on (zero, oversized, a short slice) gives None and nothing is drawn.
 pub fn render_into<P: Platform>(home: &mut Home<P>, px: &mut [u16], w: u16, h: u16, key: Option<Key>) -> Option<Rect> {
+    render_with(px, w, h, |s| home.frame(s, key).damage)
+}
+
+/// The surface path shared by every core app: `frame` draws into the panel-order surface and returns its damage, which
+/// is clipped to the surface here. None for a surface that cannot be drawn on (zero, oversized, a short slice) or an
+/// empty damage.
+pub fn render_with(
+    px: &mut [u16],
+    w: u16,
+    h: u16,
+    frame: impl FnOnce(&mut Surface) -> Option<lichen_ui::Rect>,
+) -> Option<Rect> {
     let mut s = Surface::new_panel(px, w as u32, h as u32)?;
-    let out = home.frame(&mut s, key);
-    let d = out.damage?;
+    let d = frame(&mut s)?;
     // clipped to the surface: the service refuses a rectangle that leaves it
     let (x0, y0) = (d.x.max(0) as u32, d.y.max(0) as u32);
     let (x1, y1) =

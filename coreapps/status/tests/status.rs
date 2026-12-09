@@ -1,0 +1,172 @@
+//! Status over a scripted platform and over the SDK's mock kernel.
+use lichen_home::present::render_with;
+use lichen_sdk::abi::msg::{self, Payload};
+use lichen_sdk::abi::svc::fs::{self, Card};
+use lichen_sdk::abi::svc::id;
+use lichen_sdk::abi::svc::system::{self, Health, Net, Radio, SysInfo};
+use lichen_sdk::mock::{Answer, MockOs};
+use lichen_sdk::system::{LinkState, RadioState, WifiState};
+use lichen_status::rows::{self, COUNT, LABELS};
+use lichen_status::{Platform, SdkPlatform, Snapshot, Status, Storage};
+use lichen_ui::Key;
+
+const N: usize = 720;
+
+fn reply<'a, P: Payload<'a>>(h: &msg::Header, p: &P) -> Answer {
+    let mut out = [0u8; msg::MSG_MAX];
+    let n = msg::encode_at(p, h.version, h.txn, &mut out).unwrap();
+    out[..n].to_vec().into()
+}
+
+fn error(h: &msg::Header, code: isize) -> Answer {
+    let mut out = [0u8; msg::MSG_MAX];
+    let h = msg::Header { kind: msg::Kind::Request, ..*h };
+    let n = msg::encode_error(&h, code, &mut out).unwrap();
+    out[..n].to_vec().into()
+}
+
+fn text(s: &Snapshot) -> Vec<(String, String)> {
+    (0..COUNT).map(|i| (LABELS[i].to_string(), rows::value(i, s).as_str().to_string())).collect()
+}
+
+fn find<'a>(rows: &'a [(String, String)], label: &str) -> &'a str {
+    &rows.iter().find(|(l, _)| l == label).unwrap().1
+}
+
+#[test]
+fn an_empty_snapshot_reads_unavailable_everywhere() {
+    for (label, v) in text(&Snapshot::default()) {
+        assert_eq!(v, "unavailable", "{label}");
+    }
+}
+
+fn serve_system(os: &MockOs) {
+    os.serve(id::SYSTEM, |_, bytes| {
+        let (h, req) = msg::decode::<system::Request>(bytes).unwrap();
+        match req.unwrap() {
+            system::Request::SysInfo => reply(
+                &h,
+                &system::Reply::SysInfo(SysInfo {
+                    build: "fw-abc1234",
+                    abi: 1,
+                    uptime_us: 3_725_000_000,
+                    cpu_mhz: 360,
+                    psram_bytes: 32 << 20,
+                    flash_bytes: 16 << 20,
+                }),
+            ),
+            system::Request::Health => reply(
+                &h,
+                &system::Reply::Health(Health {
+                    internal_free: 0,
+                    psram_free: 20 << 20,
+                    procs: 3,
+                    faults: 1,
+                    temp_mc: 42_500,
+                    battery_mv: 3750,
+                }),
+            ),
+            system::Request::C6Status => {
+                reply(&h, &system::Reply::C6(system::C6 { state: LinkState::Up, fw: "c6-1", resets: 2 }))
+            }
+            system::Request::NetStatus => {
+                reply(&h, &system::Reply::Net(Net { wifi: WifiState::Connected, rssi: -61, has_ip: true }))
+            }
+            system::Request::RadioStatus => {
+                reply(&h, &system::Reply::Radio(Radio { lora: RadioState::Rx, freq_khz: 869_525, airplane: false }))
+            }
+            // the update path is not built yet: ENOTSUP
+            _ => error(&h, lichen_sdk::abi::err::ENOTSUP),
+        }
+    });
+}
+
+#[test]
+fn the_sdk_platform_reads_what_answers_and_shows_the_rest_unavailable() {
+    let os = MockOs::new();
+    serve_system(&os);
+    os.serve(id::FS, |_, bytes| {
+        let (h, _) = msg::decode::<fs::Request>(bytes).unwrap();
+        reply(&h, &fs::Reply::Card(Card { present: true, mounted: true, read_only: false, capacity: 8 << 30 }))
+    });
+    let snap = SdkPlatform::connect(&os).snapshot();
+    let t = text(&snap);
+    assert_eq!(find(&t, "Build"), "fw-abc1234");
+    assert_eq!(find(&t, "Uptime"), "1 h 2 min");
+    assert_eq!(find(&t, "CPU"), "360 MHz");
+    assert_eq!(find(&t, "PSRAM free"), "20 of 32 MiB");
+    assert_eq!(find(&t, "Internal RAM free"), "not reported");
+    assert_eq!(find(&t, "Temperature"), "42.5 C");
+    assert_eq!(find(&t, "Battery"), "50% (3750 mV)");
+    assert_eq!(find(&t, "C6 radio chip"), "up, c6-1, 2 resets");
+    assert_eq!(find(&t, "Wi-Fi"), "connected, -61 dBm");
+    assert_eq!(find(&t, "LoRa"), "receiving, 869.525 MHz");
+    assert_eq!(find(&t, "Updates"), "unavailable");
+    assert_eq!(find(&t, "SD card"), "ready, 8192 MiB");
+}
+
+#[test]
+fn with_no_service_connected_the_screen_still_draws_and_scrolls() {
+    let os = MockOs::new();
+    let mut status = Status::new(SdkPlatform::connect(&os));
+    let mut px = vec![0xDEADu16; N * N];
+    let r = render_with(&mut px, N as u16, N as u16, |s| status.frame(s, None).damage).expect("first frame");
+    assert_eq!((r.w, r.h), (N as u16, N as u16));
+    assert!(px.iter().all(|&p| p != 0xDEAD));
+    assert_eq!(
+        render_with(&mut px, N as u16, N as u16, |s| status.frame(s, None).damage),
+        None,
+        "unchanged: no damage"
+    );
+    let mut back = false;
+    for k in [Key::Down, Key::Down, Key::Up, Key::Back] {
+        render_with(&mut px, N as u16, N as u16, |s| {
+            let o = status.frame(s, Some(k));
+            back = o.back;
+            o.damage
+        });
+    }
+    assert!(back, "Back is reported to the app loop");
+}
+
+#[test]
+fn storage_states_and_a_changed_value_damages_only_its_row() {
+    let mut snap = Snapshot { storage: Some(Storage::Missing), ..Snapshot::default() };
+    assert_eq!(find(&text(&snap), "SD card"), "no card");
+    snap.storage = Some(Storage::Unreadable);
+    assert_eq!(find(&text(&snap), "SD card"), "not readable");
+
+    struct Tick(u32);
+    impl Platform for Tick {
+        fn snapshot(&mut self) -> Snapshot {
+            self.0 += 1;
+            Snapshot {
+                health: Some(Health {
+                    internal_free: 0,
+                    psram_free: 0,
+                    procs: self.0 as u16,
+                    faults: 0,
+                    temp_mc: 0,
+                    battery_mv: 0,
+                }),
+                ..Snapshot::default()
+            }
+        }
+    }
+    let mut status = Status::new(Tick(0));
+    let mut px = vec![0u16; N * N];
+    render_with(&mut px, N as u16, N as u16, |s| status.frame(s, None).damage).unwrap();
+    status.refresh();
+    let r = render_with(&mut px, N as u16, N as u16, |s| status.frame(s, None).damage).expect("a figure changed");
+    assert!((r.h as usize) < N / 4, "only the changed row repaints: {r:?}");
+}
+
+#[test]
+fn uptime_wording() {
+    let mut l = lichen_home::home::Line::new();
+    rows::uptime(&mut l, 95_000_000).unwrap();
+    assert_eq!(l.as_str(), "1 min 35 s");
+    let mut l = lichen_home::home::Line::new();
+    rows::uptime(&mut l, 90_000 * 1_000_000).unwrap();
+    assert_eq!(l.as_str(), "1 d 1 h 0 min");
+}
