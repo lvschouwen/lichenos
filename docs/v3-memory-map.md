@@ -79,8 +79,23 @@ The ROM's RAM download (`tools/v3-load-ram.sh`, how the check halves run) **corr
 2ec26bab ended its loaded image at 0x4FF392D0 and booted with libcore's rodata damaged (the decimal digit table and the `0x`
 prefix printed blank, then a zeroed pointer was fetched from address 0). A padded check-c ending at 0x4FF394C8 failed the same
 way; one ending at 0x4FF370C8 and check-b trimmed to 0x4FF38130 ran every row. `check_image.py --ram-run` (the check halves)
-therefore fails an image ending past **0x4FF38200**, the highest end measured good; the #777 limit 0x4FF3A000 only bounds what
-the ROM accepts. Raising it needs a padded-image bisect on the badge.
+therefore fails an image ending past **0x4FF38FC0** (#800; it was the highest end measured good, 0x4FF38200, until the
+bisect below), and `v3_load_ram_check.py` (the front door of `tools/v3-load-ram.sh`) and the Rust bench gate refuse any
+loaded byte past it: such an image is flashed (slot-booted) instead, which never goes through the download.
+
+**The bound, measured (#800, RAM only).** A check-c image carrying a known-pattern pad (0x5A, then 0xC3) and a boot-time scan
+of it, loaded with the ROM download at pad sizes ending the image at 0x4FF38798, 0x4FF38F98 and 0x4FF397A0: the first two
+load clean, the third finds exactly 16 bytes damaged at **0x4FF38FC0..0x4FF38FD0**, zero whatever the pattern (the ROM owns
+them and clears them after the download), identical on both patterns. Nothing else up to the pad's end (0x4FF39378) was
+touched. A pad ending at 0x4FF39B70 made the ROM itself fault while it wrote the last segment (the same family as the #777
+fault at 0x4FF3A9C0), so the ROM keeps live state in 0x4FF39378..0x4FF3A9C0 as well; the limit is therefore the first ROM-owned
+byte, 0x4FF38FC0, and a layout that steps over that hole would still hit the ROM state above it. The single source is
+`__map_ram_intact` in `kernel/link-esp32p4.ld`: `check_image.py` and `v3_load_ram_check.py` read it, `bench/src/image.rs`
+(`LR_LOAD_HI`, in main's installed lichen-bench binary) mirrors it and `tools/test_check_image.py` pins the copy.
+
+Which images fit (loaded end, at the #792 tip): kernel 0x4FF38DF0, c6-dev 0x4FF38E58, crash-test 0x4FF38E78 and crash-test-late
+0x4FF38EF8 end under the bound and may be loaded by RAM; gfx-bench 0x4FF392D0, display-bench 0x4FF39E30, sys-dev 0x4FF39F78 and
+sys-bench 0x4FF39FF8 do not, and are flashed or slot-booted (shrinking them by 0x310 to 0x1038 bytes is not worth the churn).
 
 SHM objects are palloc blocks asked of core 0 (`cfg(shm_palloc)`, set by `kernel/build.rs`) on every P4 image except
 health-bench, gfx-bench, c6-dev (test or dev images with no SHM caller, at the loaded-image window's edge) and check-b (it

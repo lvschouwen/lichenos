@@ -391,10 +391,18 @@ class MapSourcesTests(unittest.TestCase):
         with open(os.path.join(HERE, "..", "kernel", "link-esp32p4.ld")) as f:
             src = f.read()
         got = {m[1]: int(m[2], 16) for m in re.finditer(r"^__map_(\w+) = (0x[0-9A-Fa-f]+);", src, re.M)}
+        # #800: the load-ram bound lives beside the map but is no region; the checkers and the bench read this one line
+        self.assertEqual(got.pop("ram_intact"), ci.LOAD_RAM_INTACT_END)
         self.assertEqual(got, ci.MAP)
         self.assertIn(f"ORIGIN = {ci.MAP['load']:#X}".replace("0X", "0x"), src)
         self.assertIn(f"ORIGIN = {ci.MAP['noload']:#X}".replace("0X", "0x"), src)
 
+
+    def test_bench_copy_matches(self):
+        """#800: the Rust bench gate mirrors the linker script's load-ram bound (the installed binary cannot read the file)."""
+        with open(os.path.join(HERE, "..", "bench", "src", "image.rs")) as f:
+            m = re.search(r"pub const LR_LOAD_HI: u32 = (0x[0-9A-Fa-f_]+);", f.read())
+        self.assertEqual(int(m[1].replace("_", ""), 16), ci.LOAD_RAM_INTACT_END)
 
     def test_boot_stage_matches(self):
         """The stage (its own workspace) names the handoff page, the load window and the ROM reserve by literal."""

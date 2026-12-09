@@ -3,6 +3,7 @@
 holds the bench or another run holds the lock, and passes a RAM-only image on to badge.sh load-ram (a stub here).
 Fixtures are built in memory: a tiny ELF32 with program headers and an esptool image."""
 import os
+import re
 import shutil
 import stat
 import struct
@@ -52,6 +53,8 @@ class WrapperTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q", self.tmp], check=True)  # the wrapper finds its checkout through git
         for f in ("v3-load-ram.sh", "v3_load_ram_check.py"):
             shutil.copy(os.path.join(TOOLS, f), tools)
+        os.mkdir(os.path.join(self.tmp, "kernel"))  # the bound is read from the linker script (#800)
+        shutil.copy(os.path.join(TOOLS, "..", "kernel", "link-esp32p4.ld"), os.path.join(self.tmp, "kernel"))
         self.record = os.path.join(self.tmp, "badge-args")
         self.write_exec(os.path.join(tools, "badge.sh"), f'#!/bin/sh\necho "$@" > "{self.record}"\ncp "$3" "{self.tmp}/seen"\n'
                         f'printf %s "$BADGE_EXTRA_PORTS" > "{self.tmp}/extra"\n'
@@ -111,6 +114,20 @@ class WrapperTest(unittest.TestCase):
                 path = self.put(f"{self.tmp}/low-{base:x}.bin", image([(base, 0x1000)], entry=base))
                 rc, err = self.run_wrapper(path)
                 self.assertEqual(rc, 0, err)
+
+    def test_intact_bound_is_the_linker_constant(self):
+        # #800: the ROM download corrupts what it loads past __map_ram_intact; one byte over is refused, the bound itself passes
+        with open(os.path.join(TOOLS, "..", "kernel", "link-esp32p4.ld")) as f:
+            ld = f.read()
+        bound = int(re.search(r"^__map_ram_intact\s*=\s*(0x[0-9A-Fa-f]+);", ld, re.M).group(1), 16)
+        self.assertEqual(bound, 0x4FF38FC0)
+        ok = self.put(f"{self.tmp}/at.bin", image([(0x4FF01000, bound - 0x4FF01000)], entry=0x4FF01000))
+        self.assertEqual(self.run_wrapper(ok)[0], 0)
+
+    def test_one_byte_over_the_intact_bound_refused(self):
+        bound = 0x4FF38FC0
+        over = self.put(f"{self.tmp}/over.bin", image([(0x4FF01000, bound - 0x4FF01000 + 1)], entry=0x4FF01000))
+        self.refused(over, "outside the loaded window")
 
     def test_window_end_still_refused(self):
         self.refused(self.put(f"{self.tmp}/a.bin", image([(0x4FF3AF00, 0x200)], entry=0x4FF3AF00)),

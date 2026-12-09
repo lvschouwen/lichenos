@@ -11,7 +11,7 @@ fn main() {
         std::env::var("CARGO_FEATURE_CHECK").is_ok(),
     );
     // check-b (the isolation and process stages, without check-c's heavy rows) loads by the ROM's RAM download, which
-    // corrupts what it loads past `LOAD_RAM_INTACT_END` (tools/check_image.py, 0x4FF38200; root cause of the 2ec26bab regression: check-b grew to end at
+    // corrupts what it loads past `LOAD_RAM_INTACT_END` (tools/check_image.py, 0x4FF38FC0; root cause of the 2ec26bab regression: check-b grew to end at
     // 0x4FF392D0 and lost its fmt tables): it must stay small, and its SHM rows run on hart 0 (the pool), so it carries
     // no palloc-backed SHM either.
     let check_b_only =

@@ -7,14 +7,29 @@ Accepts an ELF32 (program headers) or an esptool image (what `elf2image` writes)
 1 with one reason per line on stderr otherwise.
 
   L2MEM      0x4FF00000-0x4FFC0000   every segment, bss included
-  loaded     0x4FF00000-0x4FF3AFC0   every byte the image writes (up to the ROM stack; kernels start at 0x4FF01000, #740)
+  loaded     0x4FF00000-INTACT        every byte the image writes, up to `__map_ram_intact` of kernel/link-esp32p4.ld (0x4FF38FC0:
+                             the ROM's RAM download corrupts what it loads past it, #792, #800; the ROM stack is at 0x4FF3AFC0);
+                             an image above it must be flashed (slot-booted) instead, which does not go through the download
   flash      0x40000000-0x4BFFFFFF and 0x80000000 up  named in the message; both are outside L2MEM anyway
 """
+import pathlib
+import re
 import struct
 import sys
 
 L2_LO, L2_HI = 0x4FF00000, 0x4FFC0000
-LOAD_LO, LOAD_HI = 0x4FF00000, 0x4FF3AFC0  # = v3/bench LR_LOAD_LO/HI (#740)
+
+
+def ld_const(name: str) -> int:
+    """An absolute symbol of kernel/link-esp32p4.ld, the one place the bound is written (#800; main's checkout)."""
+    ld = pathlib.Path(__file__).resolve().parent.parent / "kernel" / "link-esp32p4.ld"
+    m = re.search(rf"^{name}\s*=\s*(0x[0-9A-Fa-f]+);", ld.read_text(), re.M)
+    if not m:
+        raise SystemExit(f"v3_load_ram_check: {name} not found in {ld}")
+    return int(m.group(1), 16)
+
+
+LOAD_LO, LOAD_HI = 0x4FF00000, ld_const("__map_ram_intact")  # LOAD_HI = bench LR_LOAD_HI (#740, #800)
 MAX_SEGMENTS = 16
 
 
@@ -51,7 +66,7 @@ def check_elf(d: bytes, errs: list) -> None:
             errs.append(f"segment {i}: file data runs past the end of the file")
         for name, addr in (("vaddr", vaddr), ("paddr", paddr)):
             check_range(f"segment {i} {name}", addr, memsz, L2_LO, L2_HI, "L2MEM", errs)
-            check_range(f"segment {i} loaded {name}", addr, filesz, LOAD_LO, LOAD_HI, "the loaded window", errs)
+            check_range(f"segment {i} loaded {name}", addr, filesz, LOAD_LO, LOAD_HI, "the loaded window (an image past it is corrupted by the ROM download: flash it instead, #800)", errs)
     if loads == 0:
         errs.append("ELF has no loadable segment")
 
@@ -65,7 +80,7 @@ def check_bin(d: bytes, errs: list) -> None:
     if nseg == 0 or nseg > MAX_SEGMENTS:
         errs.append(f"image claims {nseg} segments")
         return
-    check_range("entry", entry, 1, LOAD_LO, LOAD_HI, "the loaded window", errs)
+    check_range("entry", entry, 1, LOAD_LO, LOAD_HI, "the loaded window (an image past it is corrupted by the ROM download: flash it instead, #800)", errs)
     pos = 24
     for i in range(nseg):
         if pos + 8 > len(d):
@@ -75,7 +90,7 @@ def check_bin(d: bytes, errs: list) -> None:
         if pos + 8 + size > len(d):
             errs.append(f"segment {i}: data runs past the end of the file")
             return
-        check_range(f"segment {i}", addr, size, LOAD_LO, LOAD_HI, "the loaded window", errs)
+        check_range(f"segment {i}", addr, size, LOAD_LO, LOAD_HI, "the loaded window (an image past it is corrupted by the ROM download: flash it instead, #800)", errs)
         pos += 8 + size
 
 

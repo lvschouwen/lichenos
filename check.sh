@@ -427,8 +427,10 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
     [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] ||
     [ $k = kernel-sys-dev ] || [ $k = kernel-sys-bench ]; then limit=(--prod); fi
-  # the check halves are loaded by the ROM's RAM download, which corrupts the loaded tail past a measured end (#792)
-  case $k in kernel-check-?) limit=(--ram-run) ;; esac
+  # Every image the bench loads by RAM must end inside the bound the ROM's RAM download leaves intact (#792, #800). The rest
+  # (kernel, crash-test, display/gfx-bench, c6-dev, sys-dev/-bench) are flashed or slot-booted; v3_load_ram_check.py refuses them
+  # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run.
+  case $k in kernel-check-?|kernel-probe-622|kernel-health-bench|kernel-compositor-bench) limit+=(--ram-run) ;; esac
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf

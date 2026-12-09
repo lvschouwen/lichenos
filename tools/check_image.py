@@ -44,7 +44,16 @@ LOAD_RAM_END = 0x4FF3A000
 # from address 0); a padded check-c ending at 0x4FF394C8 failed the same way, while check-b ended 0x4FF38130 (225,584 B)
 # ran every row. An image the bench loads by RAM download (`--ram-run`: the check halves) must end at or below the
 # highest end measured good; raising it needs a padded-image bisect on the badge, not a guess.
-LOAD_RAM_INTACT_END = 0x4FF38200
+def _ld_const(name: str) -> int:
+    """An absolute symbol of kernel/link-esp32p4.ld (the one place the load-ram bound is written, #800)."""
+    ld = pathlib.Path(__file__).resolve().parent.parent / "kernel" / "link-esp32p4.ld"
+    m = re.search(rf"^{name}\s*=\s*(0x[0-9A-Fa-f]+);", ld.read_text(), re.M)
+    if not m:
+        raise SystemExit(f"check_image: {name} not found in {ld}")
+    return int(m.group(1), 16)
+
+
+LOAD_RAM_INTACT_END = _ld_const("__map_ram_intact")
 NOLOAD_BASE = 0x4FF40000
 NOLOAD_LIMIT = 0x4FF80000
 PT_LOAD = 1
@@ -285,7 +294,7 @@ def check_bin_bytes(d: bytes, ram_run: bool = False) -> list[str]:
         elif ram_run and addr + size > LOAD_RAM_INTACT_END:
             errs.append(
                 f"bin segment {i} {addr:#x}..{addr + size:#x} ends past {LOAD_RAM_INTACT_END:#x}, the highest end a RAM "
-                "download was measured to leave intact: the loaded tail is corrupted (#792)"
+                "download leaves intact (the ROM zeroes 16 bytes there): the loaded tail is corrupted (#792)"
             )
         off += 8 + size
     if nseg == 0:

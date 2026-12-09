@@ -20,6 +20,11 @@ __map_l2mem = 0x4FF00000;     /* the base of L2MEM; nothing is free below the ha
 __map_handoff = 0x4FF00000;   /* the stage's handoff page, BootInfo at 0x4FF00C00 */
 __map_load = 0x4FF01000;      /* loaded kernel */
 __map_rom = 0x4FF3ABD0;       /* ROM data and stack, never written */
+__map_ram_intact = 0x4FF38FC0; /* the highest end of a RAM-downloaded image the ROM leaves intact (#792, #800): the ROM zeroes the
+                                  16 bytes 0x4FF38FC0..0x4FF38FD0 after the download (padded-image bisect, docs/v3-memory-map.md),
+                                  so load-ram images end at or below it; flashed (stage-copied) images are bound by __map_rom.
+                                  The one source of the bound: check_image.py and v3_load_ram_check.py read it, bench/src/image.rs
+                                  mirrors it (tools/test_check_image.py pins the copy). */
 __map_noload = 0x4FF40000;    /* kernel bss and stacks */
 __map_slots = 0x4FF60000;     /* fixed L2MEM app slots (U data page at 0x4FF70000) */
 __map_l2cache = 0x4FF80000;   /* L2 cache carve */
