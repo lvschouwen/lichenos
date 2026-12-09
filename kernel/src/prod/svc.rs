@@ -281,6 +281,8 @@ pub(super) fn may_confirm_good() -> bool {
 /// Core 0: process `i` ended (any end), or core 1 refused its start.
 pub(super) fn on_end(i: usize) {
     let Some(v) = svc() else { return };
+    // a start that ends before its reply also drops the staged image: the next start reads and checks it anew
+    v.staged = None;
     let e = v.sup.ended(i, now_ms());
     let name = name_of(v, i);
     end(e, name);

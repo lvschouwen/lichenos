@@ -74,9 +74,11 @@ slots `smp::QLEN` goes from 32 to 64 (a power of two: +2 KB).
 | 16 (QLEN 64) | 0x4FF567C0 (39 KB free) | 0x4FF60CF0: 3.3 KB over |
 | 24 | prod 0x4FF5C710, `_noload_end` over the limit | over |
 
-With 10 slots and the services at indices 4-7 (`procman::SERVICE_BASE`), the SD apps have places 8-9. 16 slots would give them
-8-15 (a whole 8-place group); it needs about 3.5 KB less in the check images first, because the NOLOAD limit is the fixed
-L2MEM app-slot region. 24 slots also need `palloc::OWNERS` above 16 (an owner id is a process index).
+**Interim limit (until #792):** with 10 slots and the services at indices 4-7 (`procman::SERVICE_BASE`), SD apps have places
+8-9 only and the 8-place group (8-15) cannot run. #792 raises `MAX_PROCS` to 16 and `smp::QLEN` to 64; retiring the static
+SHM pools frees the check images' NOLOAD that the 3.3 KB overshoot needs. **24 slots are ruled out** by two limits:
+`palloc::OWNERS` is 16 (an owner id is a process index, so the owner table, not the slot cost, is the limiting resource)
+and prod's NOLOAD would overflow the fixed L2MEM app-slot region.
 
 ## PSRAM (32 MB chip, physical offsets)
 
