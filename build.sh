@@ -206,12 +206,16 @@ else
   stable "$SYSTABLE" python3 -I tools/sysbundle.py empty
   # The kernel hashes system images (#782): the compact soft SHA-256, about a quarter of the default's code size (the
   # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
+  # The two c6 bench kernels are RAM images and sit at the load-ram bound (#827): their cold or non-timing code (the
+  # boot-time display text and shapes, platform init, the SHA-256 of the image table, the link host's framing) is built
+  # for size, which gains ~1.2-1.4 KiB each. Prod and every other image keep opt-level s.
+  zsize() { local p; for p in "$@"; do printf -- '--config profile.release.package.%s.opt-level="z" ' "$p"; done; }
   kernel() { # profile features output-name [kcold: a slot-boot profile whose .text.kcold is dumped into the slot blob, #793]
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
     RUSTFLAGS='--cfg=sha2_backend_soft="compact"' \
-    cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
+    cargo build --locked -q --release ${KERNEL_CARGO_CFG:-} -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
       --target-dir "target/kernel-esp32p4-$1"
     cp "target/kernel-esp32p4-$1/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
     local img=$OUT/$3.elf
@@ -266,7 +270,9 @@ else
     display-bench) kernel display-bench esp32p4,display-bench kernel-display-bench ;;
     gfx-bench) kernel gfx-bench esp32p4,gfx-bench kernel-gfx-bench
       kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64 kernel-gfx-bench-l2-64 ;;
-    c6-dev) kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
+    c6-dev)
+      KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core lichen-platform-esp32p4 sha2) \
+        kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
     sys-bench)
       # The svc-kill dev console is in this image (prod-profile otherwise): release prep must refuse sys-bench images (#797).
@@ -291,7 +297,9 @@ else
       # Home as the core-app image for system place 0 (#805): the image and its table only, no kernel; the gate packs it
       slink lichen-home-app 0 home
       python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
-    c6-link-bench) kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
+    c6-link-bench)
+      KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core lichen-platform-esp32p4 sha2 \
+        lichen-link-host lichen-link lichen-c6-sdio) kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
