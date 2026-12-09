@@ -166,9 +166,13 @@ clears status and notifies it.
   starts. The next frame is chosen as late as possible by `lichen_link::Scheduler` (control first).
 - **Backpressure.** A received frame is handled only when a transmit buffer is free for its reply; credits are granted
   only after the receive buffer is free again (a diag echo holds its receive buffer, and its credit, until the echo is built).
-- **Channel payloads** (the bodies were open in #636; proposals for the P4 side): diag, host to device: echoed back
-  unchanged (a payload must not start with `c`: the device's own diag text does); device to host: the diag line itself (without its newline), every 10 s, with the SDIO counters
-  appended after `guards=` (`sd_link`, `sd_rx`, `sd_tx`, `sd_hwerr`, pool low-water and denied counts, ...; `lichen_c6_diag::Snapshot::tail`). Backlight: request `[1, display %, keyboard %]`
+- **Channel payloads** (the bodies were open in #636; proposals for the P4 side). **Diag bodies start with one kind byte**:
+  `1` LINE (device to host: the diag line's text, without its newline, every 10 s, with the SDIO counters appended after
+  `guards=`: `sd_link`, `sd_rx`, `sd_tx`, `sd_hwerr`, pool low-water and denied counts, ...; `lichen_c6_diag::Snapshot::tail`),
+  `2` ECHO (host to device: any bytes follow), `3` ECHO_REPLY (device to host: the same bytes). Kinds 0 and 4..=255 are
+  reserved: a body of any kind the device does not accept (including a LINE or ECHO_REPLY sent to it) is refused, counted
+  in `sd_badkind`, its credit returned at once, nothing answered. The device sends only kinds 1 and 3, the host only 2.
+  Backlight: request `[1, display %, keyboard %]`
   sets, `[2]` reads; reply `[op | 0x80, status, display %, keyboard %]`, levels clamped to 10..=80, status 0 applied,
   1 this build cannot drive the backlight, 2 bad request (a level above 100). 0 is off; any other level is held to 10..=80 (v2's rule). The
   levels in the reply are read back from the LEDC duty registers after two PWM periods, never echoed from the request.

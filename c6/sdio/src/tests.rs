@@ -29,6 +29,13 @@ impl Backlight for TestBl {
     }
 }
 
+/// A diag body: its kind byte then the bytes.
+fn kind(k: u8, p: &[u8]) -> Vec<u8> {
+    let mut v = vec![k];
+    v.extend_from_slice(p);
+    v
+}
+
 fn host_cfg() -> Config {
     host_cfg_with(1536)
 }
@@ -252,9 +259,9 @@ fn diag_echo_returns_the_payload_and_gives_the_credit_back() {
     let mut s = Sim::up();
     for i in 0..20u8 {
         let p: Vec<u8> = (0..(i as usize * 13 + 1)).map(|x| x as u8 ^ i).collect();
-        s.send(Channel::Diag, &p).expect("credit comes back with every echo");
+        s.send(Channel::Diag, &kind(DIAG_ECHO, &p)).expect("credit comes back with every echo");
         s.pump();
-        assert_eq!(s.take(), vec![Got::Data(Channel::Diag, p)]);
+        assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, &p))]);
     }
     assert_eq!(s.eng.stats.echo, 20);
     s.assert_books();
@@ -264,10 +271,10 @@ fn diag_echo_returns_the_payload_and_gives_the_credit_back() {
 #[test]
 fn a_full_size_frame_is_one_buffer() {
     let mut s = Sim::up();
-    let p: Vec<u8> = (0..lichen_link::MAX_PAYLOAD).map(|x| (x * 7) as u8).collect();
-    s.send(Channel::Diag, &p).unwrap();
+    let p: Vec<u8> = (0..lichen_link::MAX_PAYLOAD - 1).map(|x| (x * 7) as u8).collect();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, &p)).unwrap();
     s.pump();
-    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, p)]);
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, &p))]);
 }
 
 #[test]
@@ -277,7 +284,7 @@ fn the_diag_line_goes_out_once_and_a_newer_one_replaces_it() {
     s.eng.set_line(b"c6 up s=2");
     assert_eq!(s.eng.stats.line_overwritten, 1);
     s.pump();
-    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"c6 up s=2".to_vec())]);
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_LINE, b"c6 up s=2"))]);
     s.pump();
     assert!(s.take().is_empty(), "sent once");
 }
@@ -311,14 +318,14 @@ fn backlight_is_clamped_and_never_claims_what_it_did_not_apply() {
 fn credits_block_the_sender_and_a_returned_credit_unblocks_it() {
     let mut s = Sim::up();
     // two diag credits: the host sends two echoes without the device running in between
-    s.send(Channel::Diag, b"a").unwrap();
-    s.send(Channel::Diag, b"b").unwrap();
-    assert_eq!(s.send(Channel::Diag, b"c"), Err(SendError::WouldBlock(lichen_link::Block::Credit)));
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"a")).unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"b")).unwrap();
+    assert_eq!(s.send(Channel::Diag, &kind(DIAG_ECHO, b"c")), Err(SendError::WouldBlock(lichen_link::Block::Credit)));
     s.pump();
     assert_eq!(s.take().len(), 2);
-    s.send(Channel::Diag, b"c").expect("the echoes returned the credits");
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"c")).expect("the echoes returned the credits");
     s.pump();
-    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"c".to_vec())]);
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, b"c"))]);
     s.assert_books();
 }
 
@@ -326,7 +333,7 @@ fn credits_block_the_sender_and_a_returned_credit_unblocks_it() {
 fn control_goes_before_bulk() {
     let mut s = Sim::up();
     // an echo, a diag line and an IDENT_REQ all arrive before the device runs once
-    s.send(Channel::Diag, b"bulk").unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"bulk")).unwrap();
     s.send_ctl(Control::IdentReq);
     s.eng.set_line(b"c6 up s=9");
     s.wire.clear();
@@ -355,7 +362,7 @@ fn control_is_never_blocked_by_a_full_bulk_window() {
 #[test]
 fn a_silent_host_is_declared_lost_and_a_new_hello_recovers() {
     let mut s = Sim::up();
-    s.send(Channel::Diag, b"x").unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"x")).unwrap();
     s.pump();
     s.take();
     // heartbeats keep flowing from the device while the host says nothing
@@ -373,9 +380,9 @@ fn a_silent_host_is_declared_lost_and_a_new_hello_recovers() {
     let old = s.host.session();
     s.hello();
     assert_ne!(s.host.session(), old);
-    s.send(Channel::Diag, b"again").unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"again")).unwrap();
     s.pump();
-    assert!(s.got.iter().any(|g| *g == Got::Data(Channel::Diag, b"again".to_vec())));
+    assert!(s.got.iter().any(|g| *g == Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, b"again"))));
 }
 
 #[test]
@@ -421,7 +428,7 @@ fn a_packet_longer_than_a_buffer_is_dropped_and_counted() {
 #[test]
 fn resync_empties_everything_and_the_counters_restart() {
     let mut s = Sim::up();
-    s.send(Channel::Diag, b"a").unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"a")).unwrap();
     s.eng.resync();
     s.armed.clear();
     assert_eq!(s.eng.rx.tokens(), 0);
@@ -429,9 +436,9 @@ fn resync_empties_everything_and_the_counters_restart() {
     s.assert_books();
     s.host = Link::new(Role::Host, host_cfg());
     s.hello();
-    s.send(Channel::Diag, b"b").unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"b")).unwrap();
     s.pump();
-    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"b".to_vec())]);
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, b"b"))]);
 }
 
 #[test]
@@ -443,7 +450,7 @@ fn sustained_traffic_keeps_the_pools_bounded() {
         match seed >> 29 {
             0..=2 => {
                 let len = 1 + (seed >> 8) as usize % 1400;
-                let _ = s.send(Channel::Diag, &vec![i as u8; len]);
+                let _ = s.send(Channel::Diag, &kind(DIAG_ECHO, &vec![i as u8; len]));
             }
             3 => {
                 let _ = s.send(Channel::Backlight, &[BL_SET, (seed >> 4) as u8, 40]);
@@ -475,7 +482,7 @@ fn channels_the_device_does_not_serve_are_not_granted() {
 #[test]
 fn a_replayed_hello_is_refused_and_leaves_the_live_session_alone() {
     let mut s = Sim::up();
-    s.send(Channel::Diag, b"echo me").unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"echo me")).unwrap();
     s.send_ctl(Control::IdentReq);
     let (hello, up_before) = (s.last_hello.clone(), s.eng.stats.up);
     s.deliver(&hello);
@@ -484,13 +491,13 @@ fn a_replayed_hello_is_refused_and_leaves_the_live_session_alone() {
     assert_eq!(s.eng.link().state(), State::Up);
     assert!(s.host_refused >= 1, "the REFUSE reached the host (which did not ask for one)");
     let got = s.take();
-    assert!(got.contains(&Got::Data(Channel::Diag, b"echo me".to_vec())), "{got:?}");
+    assert!(got.contains(&Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, b"echo me"))), "{got:?}");
     assert!(got.iter().any(|g| matches!(g, Got::Ctl(Control::Ident(_)))), "{got:?}");
     s.assert_books();
     // and the credits came back: the session still works
-    s.send(Channel::Diag, b"again").unwrap();
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"again")).unwrap();
     s.pump();
-    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, b"again".to_vec())]);
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, b"again"))]);
 }
 
 #[test]
@@ -529,7 +536,7 @@ fn a_diag_line_longer_than_the_agreed_frame_is_cut_and_acks_still_flow() {
     assert!(got.iter().any(|g| matches!(g, Got::Ctl(Control::Ident(_)))));
     s.eng.set_line(b"next");
     s.pump();
-    assert!(s.take().contains(&Got::Data(Channel::Diag, b"next".to_vec())), "the line channel is not wedged");
+    assert!(s.take().contains(&Got::Data(Channel::Diag, kind(DIAG_LINE, b"next"))), "the line channel is not wedged");
 }
 
 #[test]
@@ -542,4 +549,22 @@ fn with_no_host_nothing_counts_as_a_drop_and_no_buffer_is_taken() {
     }
     assert_eq!(s.eng.stats.line_overwritten, 0, "a line replaced while the link is down was never sendable");
     assert_eq!(s.eng.tx.pool().low_water() as usize, TX_BUFS, "an idle pass takes no transmit buffer");
+}
+
+#[test]
+fn diag_bodies_name_their_kind_and_other_kinds_are_refused_and_counted() {
+    let mut s = Sim::up();
+    let credit0 = s.host.tx_credit(Channel::Diag);
+    for body in [vec![0u8, 1, 2], kind(DIAG_LINE, b"c6 up"), kind(DIAG_ECHO_REPLY, b"x"), vec![200u8]] {
+        s.send(Channel::Diag, &body).unwrap();
+        s.pump();
+    }
+    assert_eq!(s.eng.stats.diag_bad_kind, 4);
+    assert!(s.take().is_empty(), "nothing is answered");
+    assert_eq!(s.host.tx_credit(Channel::Diag), credit0, "every refused body gave its credit back");
+    s.assert_books();
+    // an echo with a first byte of 'c' is just an echo now: it can never pass for a line
+    s.send(Channel::Diag, &kind(DIAG_ECHO, b"c6 up s=1")).unwrap();
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Diag, kind(DIAG_ECHO_REPLY, b"c6 up s=1"))]);
 }

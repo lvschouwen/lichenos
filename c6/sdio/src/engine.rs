@@ -34,8 +34,17 @@ pub const HEARTBEAT_MS: u32 = 1000;
 pub const LOSS_MS: u32 = 5000;
 /// esp_chip_id_t ESP_CHIP_ID_ESP32C6.
 pub const CHIP_ESP32C6: u8 = 13;
+/// Diag channel bodies start with one byte naming their kind (rev-736 L4; #636 left the bodies open). Host to device:
+/// [`DIAG_ECHO`] then any bytes; the device answers with [`DIAG_ECHO_REPLY`] and the same bytes. Device to host:
+/// [`DIAG_LINE`] then the diag line's text. Every other kind (0 and 4..=255 are reserved) is refused: counted in
+/// `diag_bad_kind`, its credit returned, nothing answered.
+pub const DIAG_LINE: u8 = 1;
+pub const DIAG_ECHO: u8 = 2;
+pub const DIAG_ECHO_REPLY: u8 = 3;
 /// The longest diag line the link carries (the diag crate's line plus the SDIO counters).
 pub const LINE_MAX: usize = 1024;
+/// The longest text `set_line` keeps (the kind byte is part of the frame body).
+pub const TEXT_MAX: usize = LINE_MAX - 1;
 
 const CTL_Q: usize = CREDITS[0] as usize;
 const ECHO_Q: usize = CREDITS[1] as usize;
@@ -137,6 +146,8 @@ enum Act {
     /// A HELLO was accepted (the agreed frame size): the old session's queued frames and pending answers are void.
     Up(u16),
     Echo,
+    /// A diag body whose kind byte is not an echo request.
+    DiagRejected,
     Backlight([u8; 3], usize),
     Ctl(Control),
 }
@@ -145,7 +156,13 @@ fn classify(ev: Event<'_>) -> Act {
     match ev {
         Event::Up(est) => Act::Up(est.max_frame),
         // a refused HELLO leaves an established session alone (link README): nothing is void
-        Event::Data { channel: Channel::Diag, .. } => Act::Echo,
+        Event::Data { channel: Channel::Diag, payload } => {
+            if payload.first() == Some(&DIAG_ECHO) {
+                Act::Echo
+            } else {
+                Act::DiagRejected
+            }
+        }
         Event::Data { channel: Channel::Backlight, payload } => {
             let mut b = [0u8; 3];
             let n = payload.len().min(3);
@@ -230,7 +247,7 @@ impl<B: Backlight> Engine<B> {
 
     /// The latest diag line to send on the diag channel; a line not yet sent is replaced (and counted).
     pub fn set_line(&mut self, text: &[u8]) {
-        let n = text.len().min(LINE_MAX);
+        let n = text.len().min(TEXT_MAX);
         if n < text.len() {
             Stats::bump(&mut self.stats.line_truncated);
         }
@@ -238,10 +255,13 @@ impl<B: Backlight> Engine<B> {
         if self.line_pending && self.link.state() == lichen_link::State::Up {
             Stats::bump(&mut self.stats.line_overwritten);
         }
-        if let (Some(d), Some(s)) = (self.line.get_mut(..n), text.get(..n)) {
+        if let Some(k) = self.line.first_mut() {
+            *k = DIAG_LINE;
+        }
+        if let (Some(d), Some(s)) = (self.line.get_mut(1..n.saturating_add(1)), text.get(..n)) {
             d.copy_from_slice(s);
         }
-        self.line_len = n;
+        self.line_len = n.saturating_add(1);
         self.line_pending = true;
     }
 
@@ -412,6 +432,10 @@ impl<B: Backlight> Engine<B> {
                 Stats::bump(&mut self.stats.echo);
                 keep = self.echo.push(Ready { buf, len: payload_len as u16 }).is_ok();
             }
+            Act::DiagRejected => {
+                Stats::bump(&mut self.stats.diag_bad_kind);
+                grant = Some(Channel::Diag);
+            }
             Act::Backlight(b, n) => {
                 let reply = self.backlight_request(b, n);
                 if self.bl.push(reply).is_err() {
@@ -501,7 +525,7 @@ impl<B: Backlight> Engine<B> {
             return;
         };
         // a picked channel whose frame cannot be built (rev-736 M1) must not starve the carrier that returns acks and grants
-        let built = pick.and_then(|ch| self.build_on(ch, &bufs.rx, out, t)).or_else(|| self.build_carrier(out));
+        let built = pick.and_then(|ch| self.build_on(ch, &mut bufs.rx, out, t)).or_else(|| self.build_carrier(out));
         match built {
             Some(n) => self.finish_tx(j, n),
             None => {
@@ -518,7 +542,7 @@ impl<B: Backlight> Engine<B> {
         [Channel::Control, Channel::Diag, Channel::Backlight].into_iter().find_map(|c| self.link.carrier(c, out).ok())
     }
 
-    fn build_on(&mut self, ch: Channel, rx: &[[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8], t: Time) -> Option<usize> {
+    fn build_on(&mut self, ch: Channel, rx: &mut [[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8], t: Time) -> Option<usize> {
         match ch {
             Channel::Control => self.build_control(out, t),
             Channel::Backlight => {
@@ -570,9 +594,11 @@ impl<B: Backlight> Engine<B> {
         }
     }
 
-    fn build_diag(&mut self, rx: &[[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8]) -> Option<usize> {
+    fn build_diag(&mut self, rx: &mut [[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8]) -> Option<usize> {
         if let Some(h) = self.echo.peek() {
-            let from = rx.get(usize::from(h.buf))?;
+            let from = rx.get_mut(usize::from(h.buf))?;
+            // the buffer is the software's until the echo is built: the reply is the request with its kind changed
+            *from.get_mut(HEADER_LEN)? = DIAG_ECHO_REPLY;
             let payload = from.get(HEADER_LEN..HEADER_LEN.checked_add(usize::from(h.len))?)?;
             let n = self.link.send(Channel::Diag, payload, out).ok()?;
             self.echo.pop();
