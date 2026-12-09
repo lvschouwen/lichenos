@@ -394,13 +394,17 @@ fn finish_loop(m: &ArgMatches, o: cycles::LoopOutcome, reset: &[(&str, &str)]) -
 pub fn cmd_set_trial(m: &ArgMatches, env: &Env) -> Result<i32> {
     let slot = crate::trial::parse_slot(m.get_one::<String>("slot").expect("required"))?;
     let sha8 = crate::trial::parse_sha8(m.get_one::<String>("sha").expect("required"))?;
+    // before the port or the lock: a wrong image touches nothing
+    let image = read_file(m.get_one::<PathBuf>("image").expect("required"))?;
+    crate::trial::check_image(&image, sha8)?;
+    let force = m.get_flag("force");
     let mut b = badge(m, env)?;
     let port = b.port.clone();
     let summary = format!("slot {slot} sha8 {}", sha8.iter().map(|x| format!("{x:02x}")).collect::<String>());
     logged(&mut b.ssh, Via::Port, "set-trial", &summary, |t| {
         let (off, len) = crate::trial::partition();
         let raw = ops::read_region(t, &port, off, len)?;
-        let Some(p) = crate::trial::plan(&raw, slot, sha8)? else {
+        let Some(p) = crate::trial::plan(&raw, slot, sha8, force)? else {
             println!("bootstate already says slot {slot} TRIAL for that sha; nothing written");
             return Ok((0, "unchanged".into()));
         };
@@ -469,6 +473,9 @@ mod tests {
         assert_eq!((o.secs, o.prod_settle), (30, Some(10)));
         assert!(get(&["run", p, "--reset-only", "--prod", "--for", "40", "--settle", "20"]).is_err());
         assert!(get(&["loop", p, "--cycles", "1", "--prod", "--for", "40"]).is_ok());
+        // --for means nothing without --prod: refused, not silently ignored (rev-797 L2)
+        assert!(get(&["run", p, "--reset-only", "--for", "40"]).is_err());
+        assert!(get(&["loop", p, "--cycles", "1", "--for", "40"]).is_err());
     }
     use crate::region::tests::badge_table;
     use crate::transport::fake::FakeBadge;

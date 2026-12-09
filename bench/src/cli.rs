@@ -123,7 +123,7 @@ fn def_run_base() -> Command {
                 .arg(Arg::new("recover").long("recover").value_parser(value_parser!(PathBuf)).help("known-good image written to --slot when the run fails"))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
                 .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").conflicts_with("for").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
-                .arg(Arg::new("for").long("for").value_parser(value_parser!(u32).range(1..=3600)).help("with --prod: keep capturing this many seconds after 'kernel ready' (sets --settle, and lengthens --timeout so the run is not cut before it: a 16 s restart row needs --for 30)"))
+                .arg(Arg::new("for").long("for").requires("prod").value_parser(value_parser!(u32).range(1..=3600)).help("with --prod: keep capturing this many seconds after 'kernel ready' (sets --settle, and lengthens --timeout so the run is not cut before it: a 16 s restart row needs --for 30)"))
                 .arg(hold_arg())
 }
 
@@ -208,7 +208,7 @@ fn def_loop_base() -> Command {
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).hide(true))
                 .arg(Arg::new("prod").long("prod").action(ArgAction::SetTrue).help("prod kernel profile (#659): pass on 'kernel ready' plus --settle seconds, no END expected"))
                 .arg(Arg::new("settle").long("settle").value_parser(value_parser!(u32).range(1..=3600)).default_value("10").conflicts_with("for").help("with --prod: seconds after 'kernel ready' without a crash or reset"))
-                .arg(Arg::new("for").long("for").value_parser(value_parser!(u32).range(1..=3600)).help("with --prod: keep capturing this many seconds after 'kernel ready' (sets --settle, and lengthens --timeout so the run is not cut before it: a 16 s restart row needs --for 30)"))
+                .arg(Arg::new("for").long("for").requires("prod").value_parser(value_parser!(u32).range(1..=3600)).help("with --prod: keep capturing this many seconds after 'kernel ready' (sets --settle, and lengthens --timeout so the run is not cut before it: a 16 s restart row needs --for 30)"))
                 .arg(hold_arg())
 }
 
@@ -231,6 +231,8 @@ fn def_set_trial() -> Command {
         .arg(port_arg())
         .arg(Arg::new("slot").long("slot").required(true).help("kernel_a or kernel_b"))
         .arg(Arg::new("sha").long("sha").required(true).help("the image's SHA-256 in hex (64 digits, or its first 8 bytes as 16)"))
+        .arg(Arg::new("image").long("image").required(true).value_parser(value_parser!(PathBuf)).help("the slot's image (an esptool app image): checked as the stage would, and its SHA-256 must start with --sha"))
+        .arg(Arg::new("force").long("force").action(ArgAction::SetTrue).help("also replace the only GOOD slot"))
         .arg(hold_arg())
 }
 
@@ -465,6 +467,7 @@ mod tests {
         std::fs::write(&rp, crate::image::tests::binimg(0x4FF10000, &[(0x4FF10000, 0x10)])).unwrap();
         let mp = dir.join("layout.txt");
         std::fs::write(&mp, "slot ota_0 k.bin\n").unwrap();
+        let sha8: String = k[k.len() - 32..][..8].iter().map(|b| format!("{b:02x}")).collect();
         let (k, r, m) = (kp.display().to_string(), rp.display().to_string(), mp.display().to_string());
         let v: Vec<Vec<&str>> = vec![
             vec!["load-ram", P, &r, "--follow", "--send", "ver", "--send", "boot"],
@@ -478,7 +481,7 @@ mod tests {
             vec!["loop", P, "--cycles", "2", "--recover", &k, "--slot", "ota_0"],
             vec!["loop", P, "--cycles", "2", "--lifecycle", "heartbeat"],
             vec!["diag", P, "mem"],
-            vec!["set-trial", P, "--slot", "kernel_b", "--sha", "0102030405060708"],
+            vec!["set-trial", P, "--slot", "kernel_b", "--sha", &sha8, "--image", &k],
         ];
         v.into_iter().map(|a| a.into_iter().map(String::from).collect()).collect()
     }

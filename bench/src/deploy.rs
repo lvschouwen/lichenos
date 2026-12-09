@@ -134,9 +134,15 @@ impl FlashRead for Bytes<'_> {
 
 /// The stage's own acceptance of an ESP image of at most `max_len` bytes (chip id, checksum, appended SHA-256).
 pub fn verify_esp_image(data: &[u8], max_len: u32, what: &str) -> Result<()> {
+    esp_image_sha256(data, max_len, what).map(|_| ())
+}
+
+/// The same acceptance, and the image's SHA-256 as the stage computes it (the appended digest it just verified): the
+/// value the bootstate record binds (first 8 bytes).
+pub fn esp_image_sha256(data: &[u8], max_len: u32, what: &str) -> Result<[u8; 32]> {
     let opts = VerifyOpts { chip_id: CHIP_ID_ESP32P4, require_hash: true };
     match verify(&mut Bytes(data), 0, max_len.min(data.len() as u32), opts, &mut || {}) {
-        Ok(_) => Ok(()),
+        Ok(v) => Ok(v.sha256),
         Err(e) => refused(format!("{what} is not an image the v3 stage accepts: {e:?}")),
     }
 }

@@ -214,3 +214,12 @@ fn a_failure_says_whether_the_service_was_bound_in_the_life_that_ended() {
     }
     assert_eq!(e, Ended::Failed { service: ECHO, bound: false });
 }
+
+#[test]
+fn a_service_id_finds_its_process_index_and_an_unknown_id_finds_none() {
+    let (s, _b) = sup();
+    assert_eq!(s.index_of_service(ECHO), Some(index_of(0)));
+    assert_eq!(s.index_of_service(FS), Some(index_of(1)));
+    assert_eq!(s.index_of_service(99), None);
+    assert_eq!(Supervisor::EMPTY.index_of_service(ECHO), None, "no services at all");
+}
