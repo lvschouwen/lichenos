@@ -727,8 +727,13 @@ pub fn schedule(k: &mut Kernel) -> *mut Context {
         not(feature = "compositor-bench"),
         not(feature = "gfx-bench")
     ))]
-    if let Some(v) = k.procs[i].view.as_mut() {
-        crate::prod::dispsvc::sync_view(i, v);
+    // (it relies on every forwarded call parking its caller and resuming it through here: prod answers IPC only through
+    // the mailbox; a path that answered inside the trap would skip this, rev-790 L3)
+    {
+        let pid = k.procs[i].pid;
+        if let Some(v) = k.procs[i].view.as_mut() {
+            crate::prod::dispsvc::sync_view(pid, v);
+        }
     }
     if i != k.current || k.reload || !k.procs[i].view.as_ref().is_some_and(pmp::holds) {
         load_view(k, i);

@@ -1,6 +1,8 @@
 use super::*;
 use crate::palloc::{FB_PAGE, KERNEL_PSRAM};
-use crate::pmp::{plan, u_perms, view_ok, Region, GRAN_P4, R, W, X};
+use crate::pmp::PlanError;
+use crate::pmp::{plan, Region, GRAN_P4, R, W, X};
+use crate::view::View;
 use proptest::prelude::*;
 
 fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
@@ -46,54 +48,6 @@ fn no_window_while_a_flip_is_pending() {
     for front in 0..2 {
         assert_eq!(back_region(front, true), None);
     }
-}
-
-/// A model of the kernel's flip: request (window off), land (window on the new back buffer).
-#[derive(Clone, Copy, Debug)]
-enum Ev {
-    Request,
-    Land,
-    Refused,
-}
-
-proptest! {
-    /// Over any sequence of flip events the view's window is exactly the back buffer when no flip is pending and
-    /// absent otherwise, and gfx can never reach the buffer on the glass or the buffer a flip is moving to.
-    #[test]
-    fn the_view_follows_the_flip_and_never_the_front(evs in prop::collection::vec(0u8..3, 1..60)) {
-        let mut v = view();
-        let (mut front, mut pending): (usize, Option<usize>) = (0, None);
-        apply(&mut v, Some(id::GFX), front, false).unwrap();
-        for e in evs {
-            let e = [Ev::Request, Ev::Land, Ev::Refused][e as usize];
-            match (e, pending) {
-                (Ev::Request, None) => pending = Some(front ^ 1),
-                (Ev::Land, Some(b)) => { front = b; pending = None; }
-                _ => {}
-            }
-            apply(&mut v, Some(id::GFX), front, pending.is_some()).unwrap();
-            let on = |b: usize| u_perms(v.entries(), buffer(b).0 as u32) == R | W;
-            match pending {
-                Some(_) => prop_assert!(!on(0) && !on(1), "window must be off during a flip"),
-                None => prop_assert!(on(1 - front) && !on(front)),
-            }
-            // the slack of FB0 (ring items) is never granted
-            prop_assert_eq!(u_perms(v.entries(), (CACHED_BASE + DISPLAY_FB.0 + FB_BYTES) as u32), 0);
-            prop_assert!(view_ok(v.entries(), GRAN_P4));
-        }
-    }
-}
-
-#[test]
-fn only_the_gfx_service_gets_a_window() {
-    for who in [None, Some(id::FS), Some(id::INPUT), Some(id::SYSTEM), Some(id::PROC), Some(0), Some(u16::MAX)] {
-        let mut v = view();
-        let before = v.entries().map(|e| (e.cfg, e.addr));
-        assert_eq!(apply(&mut v, who, 0, false), Err(Refused::NotGfx), "{who:?}");
-        assert_eq!(v.entries().map(|e| (e.cfg, e.addr)), before, "{who:?}: the view is unchanged");
-    }
-    let mut v = view();
-    apply(&mut v, Some(id::GFX), 0, false).unwrap();
 }
 
 #[test]
@@ -148,6 +102,10 @@ fn the_flip_request_names_a_bounded_row_span_in_whole_cache_lines() {
 
 #[test]
 fn window_region_names_the_same_windows_as_back_region() {
+    for front in 0..2 {
+        assert_eq!(back_buffer(front, false), Some(front ^ 1));
+        assert_eq!(back_buffer(front, true), None);
+    }
     for front in 0..2 {
         assert_eq!(window_region(front ^ 1), back_region(front, false));
     }

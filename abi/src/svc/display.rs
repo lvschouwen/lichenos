@@ -1,8 +1,9 @@
 //! The display service (#790, `id::DISPLAY`): the kernel's side of scan-out, served to the gfx system process only.
 //! gfx renders into one back framebuffer through its PMP window; the kernel owns scan-out, the flip and the cache
 //! write-back, and no DMA ever reads gfx's or an app's memory (#622 rule 2). Reaching it takes the `DISPLAY` bit in
-//! the caller's `services` manifest mask, which only the gfx image's table entry carries (`SD_SERVICES` excludes it),
-//! so no app can connect.
+//! the caller's `services` manifest mask, which `SD_SERVICES` excludes, so no SD app can connect; a flash core app could
+//! still ask for it, so the real gate is the service's own check that the caller's kernel-attested pid is the running
+//! gfx process (`kcore::dispsvc`, EPERM otherwise).
 //!
 //! - BACK: which framebuffer gfx may draw now. The window to it is open from the kernel's reply (it re-points the
 //!   window when a flip lands); EBUSY while a flip is pending (no window then). The buffer's U address is

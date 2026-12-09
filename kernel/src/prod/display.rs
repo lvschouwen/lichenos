@@ -13,6 +13,7 @@ use crate::{kcheck, kprintln};
 use hw::dma::ScanoutBuf;
 use hw::dsi::{video, watch, Event, Hw};
 use lichen_kcore::check::Verdict::{Fail, Info, Pass};
+use lichen_kcore::dispsvc::FlipError;
 
 /// The board behind `hw::dsi::Hw`: MMIO, the GPIO pads and the kernel's timebase (mtime, measured against SYSTIMER).
 pub(super) struct Board;
@@ -64,6 +65,7 @@ static IN_LIVE: Global<bool> = Global::new(false);
 /// nested inside another `with_live` (never nest it: the inner call does nothing). The status screen's (stage 6)
 /// only way in, so it never draws into a display that is off. The borrow ends with `f` (review-684-s6 L1). Core 0's
 /// thread context only: the serve loop, and the gfx-bench hammer pass at boot after `up` (#701).
+#[cfg_attr(not(feature = "gfx-bench"), allow(dead_code))] // the status screen draws through `with_front` since #790
 pub(super) fn with_live<R>(f: impl FnOnce(&mut ScanoutBuf) -> R) -> Option<R> {
     // SAFETY: core 0's thread context only (the serve loop; the gfx-bench hammer at boot, after `up`), never from a
     // trap, so nothing runs between these accesses but `f` itself. `IN_LIVE` refuses a nested call, `up` (which
@@ -583,16 +585,34 @@ fn stop_bench(saved_ldo: (u32, u32)) {
 /// point the scan-out ring at it. The engine takes the new source at its next item fetch; `scanning` says when. Core 0's
 /// serve loop only (the display service). Errno: ENODEV with the display not up, EIO when a write-back failed.
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))] // the bench images have their own display owner
-pub(super) fn flip(b: usize, span: (usize, usize)) -> Result<(), isize> {
+pub(super) fn flip(b: usize, span: (usize, usize)) -> Result<(), FlipError> {
+    use lichen_abi::err::{EIO, ENODEV};
     with_both(|fb0, fb1| {
-        let target = [fb0.addr(), fb1.addr()][b & 1];
+        let (target, old) = ([fb0.addr(), fb1.addr()][b & 1], [fb0.addr(), fb1.addr()][(b & 1) ^ 1]);
         let fb = if b & 1 == 0 { &*fb0 } else { &*fb1 };
-        crate::dma::fb_writeback(fb, span.0 as u32, span.1 as u32).map_err(|_| lichen_abi::err::EIO)?;
+        // nothing has changed yet: a failure here is a plain refusal
+        crate::dma::fb_writeback(fb, span.0 as u32, span.1 as u32).map_err(|_| FlipError::Refused(EIO))?;
         // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
         unsafe { fb0.write_ring(target) };
-        crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).map_err(|_| lichen_abi::err::EIO)
+        if crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok() {
+            return Ok(());
+        }
+        // the new items may still reach PSRAM by eviction: put the ring back on the buffer on the glass and write that
+        // back too; if even that fails the engine may take either, so the flip counts as pending (rev-790 L1)
+        // SAFETY: as above.
+        unsafe { fb0.write_ring(old) };
+        match crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES) {
+            Ok(()) => Err(FlipError::Refused(EIO)),
+            Err(_) => Err(FlipError::Unsure(EIO)),
+        }
     })
-    .unwrap_or(Err(lichen_abi::err::ENODEV))
+    .unwrap_or(Err(FlipError::Refused(ENODEV)))
+}
+
+/// Run `f` on framebuffer `b` while scan-out runs: the status screen draws into the buffer on the glass (#790), which is
+/// FB0 until gfx has flipped. The same rules as `with_live`.
+pub(super) fn with_front<R>(b: usize, f: impl FnOnce(&mut ScanoutBuf) -> R) -> Option<R> {
+    with_both(|fb0, fb1| f(if b & 1 == 0 { fb0 } else { fb1 }))
 }
 
 /// Is the engine reading buffer `b` now (its live source address inside `b`'s frame)? False with the display down.
@@ -604,10 +624,10 @@ pub(super) fn scanning(b: usize) -> bool {
 
 /// Draw the diagnostics frame (the status screen) whole into buffer `b` and flip to it (gfx failed for good).
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))] // the bench images have their own display owner
-pub(super) fn show_diag(b: usize) -> Result<(), isize> {
-    let drawn = with_both(|fb0, fb1| super::status::draw_whole(if b & 1 == 0 { fb0 } else { fb1 }));
+pub(super) fn show_diag(b: usize) -> Result<(), FlipError> {
+    let drawn = with_front(b, super::status::draw_whole);
     if drawn != Some(true) {
-        return Err(lichen_abi::err::EIO);
+        return Err(FlipError::Refused(lichen_abi::err::EIO));
     }
     flip(b, (0, lichen_kcore::palloc::FB_BYTES))
 }

@@ -20,6 +20,8 @@ struct Fake {
     /// the buffer the engine reads once a flip lands
     landed: bool,
     refuse_flip: bool,
+    /// the flip fails after the ring was written
+    unsure_flip: bool,
     refuse_diag: bool,
 }
 
@@ -30,9 +32,13 @@ impl Host for Fake {
     fn window(&mut self, b: Option<usize>) {
         self.log.push(Ev::Window(b));
     }
-    fn flip(&mut self, b: usize, span: (usize, usize)) -> Result<(), isize> {
+    fn flip(&mut self, b: usize, span: (usize, usize)) -> Result<(), FlipError> {
         if self.refuse_flip {
-            return Err(err::EIO);
+            return Err(FlipError::Refused(err::EIO));
+        }
+        if self.unsure_flip {
+            self.log.push(Ev::Flip(b, span));
+            return Err(FlipError::Unsure(err::EIO));
         }
         self.log.push(Ev::Flip(b, span));
         self.landed = false;
@@ -44,9 +50,9 @@ impl Host for Fake {
     fn focus(&mut self, pid: Option<u32>) {
         self.log.push(Ev::Focus(pid));
     }
-    fn show_diag(&mut self, b: usize) -> Result<(), isize> {
+    fn show_diag(&mut self, b: usize) -> Result<(), FlipError> {
         if self.refuse_diag {
-            return Err(err::EBUSY);
+            return Err(FlipError::Refused(err::EBUSY));
         }
         self.log.push(Ev::Diag(b));
         self.landed = false;
@@ -156,16 +162,51 @@ fn focus_goes_to_the_input_service_and_is_cleared_when_gfx_goes() {
 }
 
 #[test]
-fn a_failed_gfx_gives_the_screen_back_to_the_diagnostics_frame() {
+fn a_gfx_that_never_took_the_screen_leaves_the_live_status_screen_alone() {
     let mut s = svc();
-    // never up: the kernel owned the screen all along and still does until gfx fails for good
+    s.gfx_down(true);
+    assert_eq!(s.owner(), Owner::Kernel);
+    assert!(s.kernel_draws(), "the live status screen goes on");
+    poll(&mut s);
+    assert!(s.host.log.iter().all(|e| !matches!(e, Ev::Diag(_))), "nothing frozen into a diag frame");
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY), "and gfx does not get the screen later");
+}
+
+#[test]
+fn a_gfx_that_dies_for_good_mid_run_hands_back_a_diag_frame_and_the_live_screen_resumes() {
+    let mut s = svc();
+    call(&mut s, GFX, Request::Back).unwrap();
+    call(&mut s, GFX, Request::Flip { first: 0, rows: 720 }).unwrap();
+    s.host.landed = true;
+    poll(&mut s);
+    assert_eq!(s.front(), 1);
     s.gfx_down(true);
     assert_eq!(s.owner(), Owner::Diag);
+    assert!(!s.kernel_draws(), "not while the frame is being put up");
     poll(&mut s);
-    assert_eq!(s.host.log.iter().filter(|e| matches!(e, Ev::Diag(1))).count(), 1, "drawn into the back buffer");
+    assert_eq!(s.host.log.iter().filter(|e| matches!(e, Ev::Diag(0))).count(), 1, "into the back buffer");
+    s.host.landed = true;
+    poll(&mut s);
+    assert_eq!(s.front(), 0, "the diag frame is the front now");
+    assert_eq!(s.owner(), Owner::Kernel);
+    assert!(s.kernel_draws(), "the status screen draws into it from here on");
     poll(&mut s);
     assert_eq!(s.host.log.iter().filter(|e| matches!(e, Ev::Diag(_))).count(), 1, "once");
-    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY), "gfx does not get the screen back");
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY));
+}
+
+#[test]
+fn a_flip_that_may_have_reached_the_ring_counts_as_pending() {
+    let mut s = svc();
+    call(&mut s, GFX, Request::Back).unwrap();
+    s.host.unsure_flip = true;
+    assert_eq!(call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }), Err(err::EIO));
+    // the engine may read buffer 1 at any time: gfx gets no window until scanning says which buffer is on the glass
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY));
+    s.host.landed = true;
+    poll(&mut s);
+    assert_eq!(s.front(), 1);
+    assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 0 }));
 }
 
 #[test]
@@ -320,5 +361,19 @@ mod window {
         writer.join().unwrap();
         cell.apply(&seen, &mut v);
         assert!(!open_on(&v, 0) && !open_on(&v, 1), "after the last change the window is closed");
+    }
+
+    #[test]
+    fn the_window_reaches_only_the_gfx_process_by_pid() {
+        let (cell, seen, mut other) = (WindowCell::new(), AtomicU32::new(0), gfx_view());
+        cell.set(Some(1));
+        // gfx's pid is 42; a process that took over its old index has another pid, or none is running
+        assert!(!cell.apply_for(42, 43, &seen, &mut other));
+        assert!(!cell.apply_for(0, 0, &seen, &mut other), "no gfx running: nobody");
+        assert!(!open_on(&other, 1) && !open_on(&other, 0));
+        assert_eq!(seen.load(core::sync::atomic::Ordering::Relaxed), 0, "nothing was marked applied");
+        let mut gfx = gfx_view();
+        assert!(cell.apply_for(42, 42, &seen, &mut gfx));
+        assert!(open_on(&gfx, 1));
     }
 }

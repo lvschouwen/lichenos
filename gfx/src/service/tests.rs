@@ -220,21 +220,69 @@ fn requests_are_validated_at_the_boundary() {
     assert_eq!(s.call(A, Request::Present { surface: id + 99 }).unwrap_err(), err::ENOENT);
 }
 
+fn make(s: &mut Service<Mem, Out>, who: Caller) -> Result<(Reply, Option<u32>), isize> {
+    s.call(who, Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel })
+}
+
 #[test]
-fn a_connection_holds_per_conn_surfaces_and_the_service_holds_slots() {
+fn a_process_holds_per_conn_surfaces_however_many_connections_it_opens() {
     let mut s = service();
-    create(&mut s, A, 10, 10);
-    create(&mut s, A, 10, 10);
-    let r = s.call(A, Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel });
-    assert_eq!(r.unwrap_err(), err::ENOSPC, "a third for one connection");
-    create(&mut s, B, 10, 10);
-    let c = Caller { conn: 3, pid: 30, shell: false };
-    create(&mut s, c, 10, 10);
-    let d = Caller { conn: 4, pid: 40, shell: false };
-    assert_eq!(
-        s.call(d, Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel }).unwrap_err(),
-        err::ENOSPC
+    // one pid, three connections: PER_CONN in total, not per connection
+    let (c1, c2, c3) = (
+        Caller { conn: 1, pid: 10, shell: false },
+        Caller { conn: 2, pid: 10, shell: false },
+        Caller { conn: 3, pid: 10, shell: false },
     );
+    make(&mut s, c1).unwrap();
+    make(&mut s, c2).unwrap();
+    assert_eq!(make(&mut s, c1).unwrap_err(), err::ENOSPC);
+    assert_eq!(make(&mut s, c3).unwrap_err(), err::ENOSPC, "a new connection does not reset the count");
+    // another process is unaffected
+    make(&mut s, B).unwrap();
+}
+
+#[test]
+fn the_last_free_slot_is_the_shells() {
+    let mut s = service();
+    // 3 of 4 slots held by non-shell callers (two processes)
+    make(&mut s, A).unwrap();
+    make(&mut s, A).unwrap();
+    make(&mut s, B).unwrap();
+    let c = Caller { conn: 3, pid: 30, shell: false };
+    assert_eq!(make(&mut s, c).unwrap_err(), err::ENOSPC, "a non-shell caller cannot take the last slot");
+    let home = Caller { conn: 9, pid: 90, shell: true };
+    assert!(make(&mut s, home).is_ok(), "the shell still gets one");
+    // and spreading over children does not starve it after a restart-like state: fill with many pids
+    let mut s = service();
+    for pid in 100..110 {
+        let _ = make(&mut s, Caller { conn: pid, pid, shell: false });
+    }
+    assert_eq!(s.slots.iter().flatten().count(), SLOTS - 1, "children stop one short");
+    assert!(make(&mut s, home).is_ok());
+}
+
+#[test]
+fn a_focus_change_is_reported_once_and_rearmed_after_a_failed_send() {
+    let mut s = service();
+    assert_eq!(s.take_focus_change(), Some(0), "the first call reports the state (nobody)");
+    assert_eq!(s.take_focus_change(), None);
+    let (a, _) = create(&mut s, A, 100, 100);
+    paint(&mut s, A, a, 1);
+    assert_eq!(s.take_focus_change(), Some(A.pid), "a present gave the first surface focus");
+    assert_eq!(s.take_focus_change(), None);
+    // the shell moves it
+    let (b, _) = create(&mut s, B, 100, 100);
+    paint(&mut s, B, b, 2);
+    assert_eq!(s.take_focus_change(), None, "B did not take it");
+    s.call(Caller { shell: true, ..A }, Request::Focus { pid: B.pid }).unwrap();
+    assert_eq!(s.take_focus_change(), Some(B.pid));
+    s.refocus();
+    assert_eq!(s.take_focus_change(), Some(B.pid), "re-armed");
+    // the focused process goes
+    s.peer_closed(B.conn);
+    assert_eq!(s.take_focus_change(), Some(A.pid));
+    s.peer_closed(A.conn);
+    assert_eq!(s.take_focus_change(), Some(0));
 }
 
 #[test]

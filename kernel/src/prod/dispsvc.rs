@@ -7,12 +7,12 @@
 //! view that `sync_view` just updated: gfx never runs with a window the service has closed (kcore::dispsvc, tests).
 //! Everything else is one-hart state: the flip and the landing detection are core 0's.
 use super::display;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use lichen_kcore::dispsvc::{Control, Host, WindowCell};
+use core::sync::atomic::{AtomicU32, Ordering::*};
+use lichen_kcore::dispsvc::{Control, FlipError, Host, WindowCell};
 use lichen_kcore::view::View;
 
-/// gfx's process index (the supervisor's role for service `GFX`), and the pid of its running life; 0 pid: none.
-static GFX_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The pid of gfx's running life (the supervisor's role for service `GFX`); 0: none. The window is given by this pid,
+/// never by a process index, which a later process could take over (rev-790 M4).
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))]
 static GFX_PID: AtomicU32 = AtomicU32::new(0);
 /// The window gfx's view should hold, and core 1's last applied change (`WindowCell`).
@@ -47,7 +47,7 @@ impl Host for Board {
     fn window(&mut self, buffer: Option<usize>) {
         WINDOW.set(buffer);
     }
-    fn flip(&mut self, buffer: usize, span: (usize, usize)) -> Result<(), isize> {
+    fn flip(&mut self, buffer: usize, span: (usize, usize)) -> Result<(), FlipError> {
         display::flip(buffer, span)
     }
     fn scanning(&mut self, buffer: usize) -> bool {
@@ -56,7 +56,7 @@ impl Host for Board {
     fn focus(&mut self, pid: Option<u32>) {
         FOCUS.store(pid.unwrap_or(0), Release);
     }
-    fn show_diag(&mut self, buffer: usize) -> Result<(), isize> {
+    fn show_diag(&mut self, buffer: usize) -> Result<(), FlipError> {
         display::show_diag(buffer)
     }
 }
@@ -66,11 +66,10 @@ pub(super) fn focus() -> Option<u32> {
     Some(FOCUS.load(Acquire)).filter(|&p| p != 0)
 }
 
-/// The gfx service's process `index` (pid `pid`) is bound and running: a fresh view, no window.
+/// The gfx service's process (pid `pid`) is bound and running: a fresh view, no window.
 // the test-apps images and c6-dev start no services (`prod::svc` is a stand-in there): nothing calls these
 #[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
-pub(super) fn gfx_started(index: usize, pid: u32) {
-    GFX_INDEX.store(index, Release);
+pub(super) fn gfx_started(pid: u32) {
     GFX_PID.store(pid, Release);
     crate::ipc::serve::display(Control::gfx_up);
 }
@@ -87,11 +86,10 @@ pub(super) fn poll() {
     crate::ipc::serve::display_poll();
 }
 
-/// Core 1, when it is about to run process `i`: if it is gfx, apply the window the service set (`WindowCell::apply`;
+/// Core 1, when it is about to run the process with pid `proc_pid`: if it is gfx, apply the window the service set
+/// (`WindowCell::apply_for`;
 /// `pmp::holds` then fails against the loaded entries and the reload follows).
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))]
-pub fn sync_view(i: usize, v: &mut View) {
-    if i == GFX_INDEX.load(Acquire) {
-        WINDOW.apply(&SEEN, v);
-    }
+pub fn sync_view(proc_pid: u32, v: &mut View) {
+    WINDOW.apply_for(GFX_PID.load(Acquire), proc_pid, &SEEN, v);
 }

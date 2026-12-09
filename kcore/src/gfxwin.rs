@@ -4,19 +4,17 @@
 //! - **Exactly one buffer, exactly its frame.** The window is the back buffer's `FB_BYTES` on the cached alias, never
 //!   the whole `DISPLAY_FB*` region: the scan-out ring items sit in FB0's slack after the frame, and U must not write
 //!   the engine's source list.
-//! - **By flip state only.** `back_region` is the one function the kernel asks, with the front buffer and whether a
-//!   flip is pending, and it names the buffers through `DISPLAY_FB`/`DISPLAY_FB1` itself. There is no way to pass it
+//! - **By flip state only.** `back_buffer` is the one function the display service asks (`DispSvc::back`), with the
+//!   front buffer and whether a flip is pending, and the windows are named through `DISPLAY_FB`/`DISPLAY_FB1` here. There is no way to pass it
 //!   another address, so the window cannot follow anything but the flip.
 //! - **Off while a flip is pending.** From the flip request until the engine is seen reading the new buffer, neither
 //!   buffer may be drawn into (the old front is still on the glass, the new one is being picked up): no window.
-//! - **Only gfx.** `apply` takes the caller's service id and refuses every other process, so `u.deny.fb-*` stays true
-//!   for them whatever the view code does.
+//! - **Only gfx.** The window reaches a view only through `dispsvc::WindowCell::apply_for`, which compares the process's
+//!   pid with the gfx service's, so `u.deny.fb-*` stays true for every other process.
 //! - **No DMA, no copy by gfx.** gfx renders and asks the kernel to flip; the flip request carries the rows it drew
 //!   (`span_bytes`), and the kernel, not gfx, writes those rows back out of the cache before pointing the ring at them.
 use crate::palloc::{CACHED_BASE, DISPLAY_FB, DISPLAY_FB1, FB_BYTES, FB_HEIGHT, FB_WIDTH};
-use crate::pmp::{PlanError, Region, R, W};
-use crate::view::View;
-use lichen_abi::svc::id;
+use crate::pmp::{Region, R, W};
 
 const BUFFERS: [(usize, usize); 2] = [DISPLAY_FB, DISPLAY_FB1];
 /// Bytes of one physical row of the frame (the panel's scan order, `lichen-gfx` `to_phys`).
@@ -36,13 +34,16 @@ const fn region_of(b: usize) -> Region {
     Region { base: base as u32, end: base + FB_BYTES as u64, perm: R | W }
 }
 
-/// The region gfx may write: the buffer that is not on the glass, with no flip pending. None while a flip is pending
-/// or for a front that is not 0 or 1.
+/// The buffer gfx may draw: the one that is not on the glass, with no flip pending. None while a flip is pending or for
+/// a front that is not 0 or 1. The display service opens gfx's window only onto what this names (rev-632a L2: the
+/// buffer follows the flip state and nothing else).
+pub fn back_buffer(front: usize, flip_pending: bool) -> Option<usize> {
+    (front <= 1 && !flip_pending).then(|| 1 - front)
+}
+
+/// `back_buffer` as the region gfx may write.
 pub fn back_region(front: usize, flip_pending: bool) -> Option<Region> {
-    if front > 1 || flip_pending {
-        return None;
-    }
-    Some(region_of(1 - front))
+    back_buffer(front, flip_pending).map(region_of)
 }
 
 /// The window onto buffer `b` itself (what the display service opens for `back_region`'s answer); None for a
@@ -54,26 +55,6 @@ pub fn window_region(b: usize) -> Option<Region> {
 /// Is `r` one of the two windows `back_region` can return? The view code takes nothing else.
 pub fn is_window(r: &Region) -> bool {
     (0..2).any(|b| *r == region_of(b))
-}
-
-/// Why `apply` refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
-    /// The process is not the gfx service.
-    NotGfx,
-    /// The planner or view refused the pair.
-    View(PlanError),
-}
-
-/// Point the view of process `service` (its service id, None for an app) at the back buffer for this flip state, or
-/// take the window away while a flip is pending. Refuses every process but gfx; the view is unchanged on a refusal.
-pub fn apply(view: &mut View, service: Option<u16>, front: usize, flip_pending: bool) -> Result<(), Refused> {
-    if service != Some(id::GFX) {
-        return Err(Refused::NotGfx);
-    }
-    let r = back_region(front, flip_pending);
-    debug_assert!(r.is_none_or(|r| is_window(&r)));
-    view.set_fb_window(r).map_err(Refused::View)
 }
 
 /// Write-back granule: the largest cache line (the framebuffer's DMA alignment).
