@@ -39,6 +39,8 @@ CONST = re.compile(
 )
 CONST_FILES = {
     "kcore/src/palloc.rs",  # defines DISPLAY_FB, DISPLAY_FB1, KERNEL_PSRAM and FB_PAGE
+    "kcore/src/gfxwin.rs",  # the gfx service's back-buffer window, by flip state (#790)
+    "kcore/src/gfxwin/tests.rs",  # its tests
     "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM
     "kcore/src/palloc/tests.rs",  # allocator tests keep off it
     "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB(1) and DISPLAY_FB(1)_CACHED

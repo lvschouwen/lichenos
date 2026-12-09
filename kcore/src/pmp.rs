@@ -965,7 +965,7 @@ mod tests {
     }
 
     // --- #790: the gfx process's framebuffer window as a TOR pair ---
-    const FB_LO: u32 = 0x4801_0000;
+    const FB_LO: u32 = 0x4830_0000; // an arbitrary frame-sized span, not the real one
     const FB_LEN: u64 = 1_036_800;
 
     /// A service view as the loader plans it: text, data, a stack block and a heap block, each one NAPOT entry (the
