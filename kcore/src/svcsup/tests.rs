@@ -307,3 +307,53 @@ fn a_core_app_is_in_the_health_window_so_good_waits_for_it() {
     h.observe(&s, t0 + WINDOW_MS + 1200);
     assert!(!h.may_confirm_good(t0 + WINDOW_MS + 1200));
 }
+
+#[test]
+fn a_core_app_that_hits_enoent_while_its_service_is_in_backoff_is_restarted_once_it_is_up() {
+    let mut s = sup_with_home();
+    let home = core_key(0);
+    // echo and Home start; fs (rogue) fails its first start and is in backoff
+    while s.next(0).is_some() {}
+    s.started(ECHO);
+    s.started(home);
+    assert!(matches!(s.start_failed(FS, 10), Ended::Restarting(FS)));
+    // Home ends (ENOENT): restart policy is Never, yet it waits, free of restarts
+    assert_eq!(s.ended(0, 100), Ended::Restarting(home));
+    assert!(!s.failed(home));
+    assert_eq!(s.next(500), None);
+    assert_eq!(s.next(1_100), Some(Start { index: 0, entry: 1, place: 2, service: home }));
+    // the service is still down: Home ends again and waits again
+    assert_eq!(s.ended(0, 1_150), Ended::Restarting(home));
+    assert_eq!(s.next(1_010), Some(Start { index: 5, entry: 2, place: 1, service: FS }));
+    s.started(FS);
+    assert_eq!(s.next(2_200), Some(Start { index: 0, entry: 1, place: 2, service: home }));
+    s.started(home);
+    assert!(s.running(home) && s.running(FS));
+}
+
+#[test]
+fn a_core_app_whose_service_failed_for_good_fails_for_good_too() {
+    let mut s = sup_with_home();
+    let home = core_key(0);
+    while s.next(0).is_some() {}
+    s.started(ECHO);
+    s.started(home);
+    assert_eq!(s.give_up(FS), Ended::Failed { service: FS, bound: false });
+    assert_eq!(s.ended(0, 100), Ended::Failed { service: home, bound: true }, "ForBoot: the diag screen");
+}
+
+#[test]
+fn a_core_app_waits_for_its_service_a_bounded_number_of_times() {
+    let mut s = sup_with_home();
+    let home = core_key(0);
+    while s.next(0).is_some() {}
+    s.started(ECHO);
+    s.started(home);
+    s.start_failed(FS, 0);
+    for i in 0..MAX_DEP_WAITS as u64 {
+        assert_eq!(s.ended(0, i), Ended::Restarting(home));
+        s.next(i + DEP_WAIT_MS);
+        s.started(home);
+    }
+    assert!(matches!(s.ended(0, 99), Ended::Failed { .. }));
+}

@@ -28,6 +28,11 @@ pub const fn core_key(index: usize) -> u16 {
 pub const fn is_core_key(key: u16) -> bool {
     key >= CORE_KEY
 }
+/// A core app whose service is still starting or in backoff is started again after this long (ms), free of restarts.
+pub const DEP_WAIT_MS: u64 = 1_000;
+/// Such waits per core app at most: the services' own restarts (1, 4, 16 s) are over by then, so a service that is still
+/// not up has failed for good and the core app's end counts (diag screen, #815).
+pub const MAX_DEP_WAITS: u16 = 30;
 /// Deferrals of one start at most: with the kernel's 50 ms pause, ten seconds.
 pub const MAX_DEFERS: u16 = 200;
 
@@ -48,6 +53,8 @@ struct Entry {
     slot: u8,
     /// Deferrals of the start in flight (`defer`), reset when it ends: capped by `MAX_DEFERS`.
     defers: u16,
+    /// Waits for a service that was not up yet (`ended`), capped by `MAX_DEP_WAITS`; a core app's.
+    dep_waits: u16,
     /// The service was bound (`started`) in this life: an end then leaves existing calls with EPIPE; a service that never
     /// bound has nothing to break, and connects to it get ENOENT.
     bound: bool,
@@ -108,6 +115,7 @@ impl Supervisor {
                 index: index as u8,
                 slot: n as u8,
                 defers: 0,
+                dep_waits: 0,
                 bound: false,
                 r: Restarter::new(e.restart),
             });
@@ -173,10 +181,31 @@ impl Supervisor {
         Ended::Failed { service, bound }
     }
 
-    /// Process `index` ended at `now`.
+    /// Process `index` ended at `now`. A core app that ends while a service is still starting or in backoff most likely
+    /// failed to reach it (ENOENT): it starts again after `DEP_WAIT_MS` without spending a restart, whatever its policy,
+    /// at most `MAX_DEP_WAITS` times. Once every service is up or failed for good its end counts as any other (#815).
     pub fn ended(&mut self, index: usize, now: u64) -> Ended {
         let found = self.ents.iter().flatten().find(|e| e.index as usize == index).map(|e| e.service);
-        found.map_or(Ended::Unknown, |s| self.end_of(s, now))
+        let Some(s) = found else { return Ended::Unknown };
+        if is_core_key(s) && self.service_pending() {
+            if let Some(e) = self.by_service(s).filter(|e| e.dep_waits < MAX_DEP_WAITS && !e.r.is_failed()) {
+                e.dep_waits += 1;
+                e.defers = 0;
+                e.bound = false;
+                e.r.wait_until(now.saturating_add(DEP_WAIT_MS));
+                return Ended::Restarting(s);
+            }
+        }
+        self.end_of(s, now)
+    }
+
+    /// Whether a service (not a core app) has yet to come up: not started, starting or waiting for a restart.
+    fn service_pending(&self) -> bool {
+        use crate::restart::State::{Idle, Starting, Waiting};
+        self.ents
+            .iter()
+            .flatten()
+            .any(|e| !is_core_key(e.service) && matches!(e.r.state(), Idle | Starting | Waiting { .. }))
     }
 
     fn end_of(&mut self, service: u16, now: u64) -> Ended {

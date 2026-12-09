@@ -107,6 +107,14 @@ impl Restarter {
         }
     }
 
+    /// A running (or starting) process ended for a reason that is not its own fault, so it costs no restart: again at `at`.
+    /// Whatever the policy: the caller (`Supervisor::ended`) bounds how often.
+    pub fn wait_until(&mut self, at: u64) {
+        if matches!(self.state, State::Running | State::Starting) {
+            self.state = State::Waiting { at };
+        }
+    }
+
     /// This role cannot start in this boot (its image is refused for good): `Failed` now, no restart spent on it.
     pub fn give_up(&mut self) {
         if self.state != State::Gone {
