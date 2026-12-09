@@ -1,3 +1,3 @@
 {"images": [
-  {"elf": "sys-lichen-home-app.elf", "role": "coreapp", "window": "system", "place": 2, "restart": "never"}
+  {"elf": "sys-lichen-home-app.elf", "role": "coreapp", "window": "app", "place": 0, "restart": "never"}
 ]}

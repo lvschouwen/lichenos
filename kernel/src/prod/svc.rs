@@ -410,7 +410,7 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     let file = unsafe { core::slice::from_raw_parts_mut(stage as *mut u8, e.length as usize) };
     f.read(bundle + e.offset, file).map_err(|_| fail(LoadFail::FlashRead, format_args!("flash read failed")))?;
     drop(f);
-    let slot_len = elf::system_slot(e.place as usize).map_or(0, |sl| sl.len);
+    let slot_len = e.slot().map_or(0, |sl| sl.len);
     let out = flat_buf(0).map_err(|_| fail(LoadFail::NoStaging, format_args!("no staging")))?;
     let out = &mut out[..slot_len.min(FLAT_MAX)];
     // the verify, ELF and manifest checks are cold code (KCOLD, #793): they run once per start
@@ -495,7 +495,7 @@ fn cold_load(c: &mut ColdLoad) -> i32 {
     if e.verify_bytes(file).is_err() {
         return COLD_HASH;
     }
-    let Some(slot) = elf::system_slot(e.place as usize) else { return COLD_PLACE };
+    let Some(slot) = e.slot() else { return COLD_PLACE };
     let app = match elf::load(file, &slot, Origin::System, out) {
         Ok(a) => a,
         Err(er) => {

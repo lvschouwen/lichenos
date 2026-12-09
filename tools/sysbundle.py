@@ -58,9 +58,13 @@ SYS_TABLE = [
     (0x520000, 0x20000, 0x5F0000, 0x8000),
 ]
 SYS_PLACES = len(SYS_TABLE)
-# kcore sysimg CORE_APP_PLACES (#814): a core app takes one of these system places, a service any other (a place is one
-# physical region, so the roles are kept out of each other's places; tools/test_sysbundle.py pins this to the Rust const).
-CORE_APP_PLACES = (2, 3, 5, 6)
+# The core apps' link places (#814, kcore procman::CORE_APPS: home, settings, status, updater): app-window places 0-3,
+# 64 KiB text and data each at kcore palloc EXEC_LINK / DATA_LINK with LINK_STRIDE. The system window is services only.
+CORE_PLACES = 4
+EXEC_LINK = 0x300000
+DATA_LINK = 0x600000
+LINK_STRIDE = 0x20000
+LINK_REGION = 0x10000
 MANIFEST_MAGIC = 0x4E414D4C
 MANIFEST_FORMAT = 1
 ET_EXEC = 2
@@ -118,17 +122,25 @@ def decode_manifest(blob: bytes) -> dict:
                 name=strs[0], version=strs[1])
 
 
+def core_place(i: int) -> tuple:
+    """(text_off, text_len, data_off, data_len) of core app place i, as SYS_TABLE rows."""
+    return (EXEC_LINK + i * LINK_STRIDE, LINK_REGION, DATA_LINK + i * LINK_STRIDE, LINK_REGION)
+
+
 def check_elf_window(elf: bytes, window: str, place: int) -> None:
     """The image's segments lie in its place of the window, as the kernel's reader will require: loaded bytes inside the
     text region (their load address too), every segment inside the text region (code, rodata) or the data region."""
-    if window != "system":
-        return  # core apps (app window) arrive with #711; the kernel's reader checks them
-    if not 0 <= place < SYS_PLACES:
+    if window == "app":
+        if not 0 <= place < CORE_PLACES:
+            raise PackError(f"core app place {place} (there are {CORE_PLACES})")
+        t_off, t_len, d_off, d_len = core_place(place)
+    elif not 0 <= place < SYS_PLACES:
         raise PackError(f"system place {place} (there are {SYS_PLACES})")
+    else:
+        t_off, t_len, d_off, d_len = SYS_TABLE[place]
     etype, machine = struct.unpack_from("<HH", elf, 0x10)
     if etype != ET_EXEC or machine != EM_RISCV:
         raise PackError("not an executable RISC-V ELF")
-    t_off, t_len, d_off, d_len = SYS_TABLE[place]
     text, data = CACHED_BASE + t_off, CACHED_BASE + d_off
     phoff, = struct.unpack_from("<I", elf, 0x1C)
     phentsize, phnum = struct.unpack_from("<HH", elf, 0x2A)
@@ -177,9 +189,9 @@ def load_one(e: dict, elf: bytes) -> dict:
     if (role == 1) != (service != 0) or not 0 <= service < 32:
         raise PackError(f"{m['name']}: a service role needs an id below 32, a core app none")
     window = {"app": 0, "system": 1}[e["window"]]
-    if (e["place"] in CORE_APP_PLACES) != (role == 0):
-        raise PackError(f"{m['name']}: system place {e['place']} is "
-                        f"{'a service place' if role == 0 else 'a core app place'} (core apps take {CORE_APP_PLACES})")
+    if (e["window"] == "app") != (role == 0):
+        raise PackError(f"{m['name']}: a core app runs in the app window's places 0-{CORE_PLACES - 1}, a service in the "
+                        "system window (#814)")
     check_elf_window(elf, e["window"], e["place"])
     return dict(elf=elf, m=m, role=role, service=service, window=window, place=e["place"],
                 restart={"never": 0, "backoff": 1}[e["restart"]])
@@ -286,6 +298,12 @@ def main(argv: list) -> int:
             return 0
         if argv[1:2] == ["place"] and len(argv) == 3:
             t_off, t_len, d_off, d_len = SYS_TABLE[int(argv[2])]
+            print(f"{CACHED_BASE + t_off:#x} {CACHED_BASE + d_off:#x} {t_len:#x} {d_len:#x}")
+            return 0
+        if argv[1:2] == ["coreplace"] and len(argv) == 3:
+            if not 0 <= int(argv[2]) < CORE_PLACES:
+                raise PackError(f"core app place {argv[2]} (there are {CORE_PLACES})")
+            t_off, t_len, d_off, d_len = core_place(int(argv[2]))
             print(f"{CACHED_BASE + t_off:#x} {CACHED_BASE + d_off:#x} {t_len:#x} {d_len:#x}")
             return 0
         if argv[1:2] == ["check-prod-image"] and len(argv) >= 3:

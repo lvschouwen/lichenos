@@ -19,7 +19,7 @@
 //!   20 length     u32      image length in bytes, not 0
 //!   24 sha256     [u8; 32] of exactly those `length` bytes
 //!   56 role       u8       0 CoreApp, 1 Service
-//!   57 place      u8       link place: system window (1), below palloc::SYS_PLACES; a core app takes one of `CORE_APP_PLACES`, a service any other
+//!   57 place      u8       link place: a core app (role 0) is in the app window (0) at its ordinal among the core apps, link place 0-3 (`procman::CORE_APPS`); a service (role 1) is in the system window (1), below palloc::SYS_PLACES
 //!   58 service    u16      the service id for role 1; 0 for role 0
 //!   60 caps       u32      the capabilities the process gets (no manifest cut: the entry is the grant)
 //!   64 services   u32      the service mask it may connect to
@@ -54,12 +54,6 @@ pub enum Role {
     /// The process behind service id `n` (bound with `Router::bind_service`).
     Service(u16),
 }
-
-/// The system places a core app may take (#814): S2 (64 KiB), S3 (32 KiB), S5 and S6 (16 KiB), one per `procman::CORE_APPS`. A place is one physical text
-/// and data region, so two images can never share one (`Duplicate`); the split keeps services (fs S0, gfx S1, net S7, a spare S4; the
-/// bench stand-ins use S4 and S7) and core apps out of each other's places, so adding a core app cannot collide with a service.
-pub const CORE_APP_PLACES: [u8; 4] = [2, 3, 5, 6];
-const _: () = assert!(CORE_APP_PLACES.len() == crate::procman::CORE_APPS.len(), "one place per core app");
 
 /// What the kernel does when the process ends (restart.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,8 +101,9 @@ pub enum TableError {
     Field,
     /// An empty or non-UTF-8 name, or a zero length.
     Name,
-    /// The role does not fit the window (both roles run in the system window), the place is past `palloc::SYS_PLACES`,
-    /// or the role does not fit the place (a core app outside `CORE_APP_PLACES`, a service inside it, #814).
+    /// The role does not fit the window (a core app runs in the app window's reserved places 0-3, a service in the
+    /// system window, #814), the place is outside its window's places (`procman::CORE_APPS`, `palloc::SYS_PLACES`), or
+    /// a core app's place is not its ordinal among the table's core apps.
     Place,
     /// More `Service` entries than the process table has service indices (`procman::SERVICE_SLOTS`).
     Services,
@@ -172,6 +167,10 @@ impl<'a> SysTable<'a> {
             let e = t.decode(i)?;
             services += matches!(e.role, Role::Service(_)) as usize;
             cores += matches!(e.role, Role::CoreApp) as usize;
+            // the n-th core app runs as process n (svcsup), linked for app place n: a table never says otherwise
+            if matches!(e.role, Role::CoreApp) && e.place as usize != cores - 1 {
+                return Err(TableError::Place);
+            }
             if services > crate::procman::SERVICE_SLOTS || cores > crate::procman::CORE_APPS.len() {
                 return Err(TableError::Services);
             }
@@ -242,12 +241,13 @@ impl<'a> SysTable<'a> {
         if e[82] != 0 || e[83] != 0 {
             return Err(TableError::Reserved);
         }
-        // both roles run in the system window; the places are split by role (#814). The core apps' own process indices
-        // 0-3 (`procman::CORE_APPS`) are the supervisor's, not a place.
-        let core_place = CORE_APP_PLACES.contains(&e[57]);
-        let place_ok = window == Window::System
-            && (e[57] as usize) < crate::palloc::SYS_PLACES
-            && core_place == matches!(role, Role::CoreApp);
+        // a core app runs at its own process index's app link place 0-3 (the places #711 reserved: 64K text and data,
+        // room for an app UI), a service in the system window (#814: the system window is services only, so
+        // fs 128K, gfx and net fit it). The core apps' place is also checked against their ordinal in `parse`.
+        let place_ok = match role {
+            Role::CoreApp => window == Window::App && (e[57] as usize) < crate::procman::CORE_APPS.len(),
+            Role::Service(_) => window == Window::System && (e[57] as usize) < crate::palloc::SYS_PLACES,
+        };
         if !place_ok {
             return Err(TableError::Place);
         }
@@ -304,6 +304,14 @@ impl SysImage<'_> {
             return Err(VerifyError::Hash);
         }
         Ok(())
+    }
+
+    /// The link slot the image is linked for: an app-window place for a core app, a system place for a service.
+    pub fn slot(&self) -> Option<crate::image::Slot> {
+        match self.window {
+            Window::App => crate::life::link_slot(self.place as usize),
+            Window::System => crate::elf::system_slot(self.place as usize),
+        }
     }
 
     /// What the process runs with: the entry only, never its manifest (invariant 2, ADR section 6).

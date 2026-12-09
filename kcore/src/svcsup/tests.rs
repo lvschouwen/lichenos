@@ -246,9 +246,9 @@ fn the_cold_entrys_answers_map_to_the_load_failures_with_the_right_retry() {
     }
 }
 
-/// Home (a core app, system place 2) between two services, as a prod table will carry it.
+/// Home (a core app, app place 0) between two services, as a prod table will carry it.
 fn sup_with_home() -> Supervisor {
-    let b = table(&[entry("echo", 1, ECHO, 1, 0, 1), entry("Home", 0, 0, 1, 2, 0), entry("rogue", 1, FS, 1, 1, 1)]);
+    let b = table(&[entry("echo", 1, ECHO, 1, 0, 1), entry("Home", 0, 0, 0, 0, 0), entry("rogue", 1, FS, 1, 1, 1)]);
     Supervisor::new(&SysTable::parse(&b).unwrap())
 }
 
@@ -257,7 +257,7 @@ fn a_core_app_starts_in_table_order_at_its_own_index_and_a_service_keeps_its_ind
     let mut s = sup_with_home();
     let home = core_key(0);
     assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
-    assert_eq!(s.next(0), Some(Start { index: 0, entry: 1, place: 2, service: home }), "process 0, system place 2");
+    assert_eq!(s.next(0), Some(Start { index: 0, entry: 1, place: 0, service: home }), "process 0, app place 0");
     assert_eq!(s.next(0), Some(Start { index: 5, entry: 2, place: 1, service: FS }), "the ordinal among services only");
     assert_eq!(s.next(0), None);
     assert_eq!(s.index_of_service(home), Some(0));
@@ -321,12 +321,12 @@ fn a_core_app_that_hits_enoent_while_its_service_is_in_backoff_is_restarted_once
     assert_eq!(s.ended(0, 100), Ended::Restarting(home));
     assert!(!s.failed(home));
     assert_eq!(s.next(500), None);
-    assert_eq!(s.next(1_100), Some(Start { index: 0, entry: 1, place: 2, service: home }));
+    assert_eq!(s.next(1_100), Some(Start { index: 0, entry: 1, place: 0, service: home }));
     // the service is still down: Home ends again and waits again
     assert_eq!(s.ended(0, 1_150), Ended::Restarting(home));
     assert_eq!(s.next(1_010), Some(Start { index: 5, entry: 2, place: 1, service: FS }));
     s.started(FS);
-    assert_eq!(s.next(2_200), Some(Start { index: 0, entry: 1, place: 2, service: home }));
+    assert_eq!(s.next(2_200), Some(Start { index: 0, entry: 1, place: 0, service: home }));
     s.started(home);
     assert!(s.running(home) && s.running(FS));
 }

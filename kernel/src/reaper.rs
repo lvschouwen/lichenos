@@ -109,8 +109,8 @@ pub fn prepare_with(
     prepare_placed(i, slot, name, img, grant, place.blocks(), false)
 }
 
-/// Process `i`, a system service (ADR-001 section 6) or, without `svc`, a core app (#787): placed in system place `place` of
-/// the system window (`elf::system_blocks`), under the grant its table entry gives. `img` is the flat image `elf::load`
+/// Process `i`, a system service (ADR-001 section 6) placed in system place `place` of the system window
+/// (`elf::system_blocks`), or, without `svc`, a core app (#787) placed at app place `place` (#814), under the grant its table entry gives. `img` is the flat image `elf::load`
 /// made. A service gets the endpoint core 0 binds its id to; a core app has none.
 #[cfg_attr(
     any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
@@ -124,6 +124,12 @@ pub fn prepare_system(
     grant: Grant,
     svc: bool,
 ) -> Result<Prepared, StartError> {
+    if !svc {
+        // a core app is linked for its app-window place 0-3 (#814: the system window is services only): the app path, at
+        // system origin under its table grant
+        let slot = lichen_kcore::life::link_slot(place).ok_or(StartError::Place(PlaceError::Window))?;
+        return prepare_with(i, slot, name, img, grant);
+    }
     let slot = lichen_kcore::elf::system_slot(place).ok_or(StartError::Place(PlaceError::Window))?;
     let blocks = lichen_kcore::elf::system_blocks(place).ok_or(StartError::Place(PlaceError::Window))?;
     prepare_placed(i, slot, name, img, grant, blocks, svc)

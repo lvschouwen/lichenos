@@ -151,9 +151,10 @@ STACK=$(sed -n 's/^pub const STACK_RESERVE: usize = \([0-9][0-9]*\);$/\1/p' kcor
 [ -n "$STACK" ] || { echo "STACK_RESERVE not found in kcore/src/image.rs" >&2; exit 2; }
 SIMAGES=$(python3 -I tools/sysbundle.py places)
 slink() { # crate index [bin]: the system image of crate at system place index, output sys-<crate>.elf (bin: a coreapps crate)
+  # PLACECMD=coreplace links for the app window's core app place index instead (#814: core apps there, services in the system window)
   [ "$2" -lt $SIMAGES ] || { echo "system image $1: no system place $2 (there are $SIMAGES)" >&2; exit 1; }
   local ld=$PWD/$OUT/sys-$1.ld text data tlen dlen
-  read -r text data tlen dlen < <(python3 -I tools/sysbundle.py place "$2")
+  read -r text data tlen dlen < <(python3 -I tools/sysbundle.py "${PLACECMD:-place}" "$2")
   sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
       -e "s/@TWIN0@/$text/" -e "s/@TWIN1@/$(printf 0x%x $((text + tlen)))/" \
       -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld.new"; keep_same "$ld" "$ld.new"
@@ -165,7 +166,7 @@ slink() { # crate index [bin]: the system image of crate at system place index, 
     LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-sys-$1-$PLAT"
   fi
   "$OBJCOPY" --strip-debug "target/app-sys-$1-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$1.elf"
-  echo "system image $1 (place $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$1.elf") bytes"
+  echo "system image $1 (${PLACECMD:-place} $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$1.elf") bytes"
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
@@ -252,7 +253,7 @@ else
   prod_image() {
     local empty=$SYSTABLE
     slink gfx-svc 1
-    slink lichen-home-app 2 home # #787: Home, the core app that GOOD also waits for (system place 2, #814)
+    PLACECMD=coreplace slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (core app place 0, #814)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold kernel kcold
@@ -277,9 +278,9 @@ else
     sys-bench)
       # The svc-kill dev console is in this image (prod-profile otherwise): release prep must refuse sys-bench images (#797).
       slink echo-svc 4 # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
-      slink rogue-svc 7
+      slink rogue-svc 5
       slink gfx-svc 1 # #790: the real gfx service, in the bundle for the F2 bench (64 KiB text, 32 KiB data)
-      slink lichen-home-app 2 home # #787: a core app in the table, for the core-app start rows (Home at system place 2, #814)
+      PLACECMD=coreplace slink lichen-home-app 0 home # #787: a core app in the table, for the core-app start rows (Home at core app place 0, #814)
       SYSTABLE=$PWD/$OUT/sysimg-bench.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT"
       kernel sys-bench esp32p4,svc-kill,kcold kernel-sys-bench kcold
@@ -294,8 +295,8 @@ else
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin" "$OUT/kernel-sys-bench-echo.kcold.blob"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
     sys-home)
-      # Home as the core-app image for system place 2 (#805, #814): the image and its table only, no kernel; the gate packs it
-      slink lichen-home-app 2 home
+      # Home as the core-app image for core app place 0 (#805, #814): the image and its table only, no kernel; the gate packs it
+      PLACECMD=coreplace slink lichen-home-app 0 home
       python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
     c6-link-bench)
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \

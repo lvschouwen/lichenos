@@ -1,7 +1,7 @@
-# The #787/#805 first-interactive-boot row: Home runs as the core app on place 2 and gfx-svc serves the display.
+# The #787/#805 first-interactive-boot row: Home runs as the core app on app place 0 and gfx-svc serves the display.
 # Run: scenario first-interactive-boot PORT --image kernel-sys-bench.slot.bin --slot kernel_b
 name = "first-interactive-boot"
-about = "sys-bench with Home at place 2: Home and gfx-svc come up, no service fails"
+about = "sys-bench with Home at app place 0: Home and gfx-svc come up, no service fails"
 profile = "esp32p4 sys-bench"
 
 [step.01]
