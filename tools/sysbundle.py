@@ -58,6 +58,9 @@ SYS_TABLE = [
     (0x520000, 0x20000, 0x5F0000, 0x8000),
 ]
 SYS_PLACES = len(SYS_TABLE)
+# kcore sysimg CORE_APP_PLACES (#814): a core app takes one of these system places, a service any other (a place is one
+# physical region, so the roles are kept out of each other's places; tools/test_sysbundle.py pins this to the Rust const).
+CORE_APP_PLACES = (2, 3, 6)
 MANIFEST_MAGIC = 0x4E414D4C
 MANIFEST_FORMAT = 1
 ET_EXEC = 2
@@ -174,6 +177,9 @@ def load_one(e: dict, elf: bytes) -> dict:
     if (role == 1) != (service != 0) or not 0 <= service < 32:
         raise PackError(f"{m['name']}: a service role needs an id below 32, a core app none")
     window = {"app": 0, "system": 1}[e["window"]]
+    if (e["place"] in CORE_APP_PLACES) != (role == 0):
+        raise PackError(f"{m['name']}: system place {e['place']} is "
+                        f"{'a service place' if role == 0 else 'a core app place'} (core apps take {CORE_APP_PLACES})")
     check_elf_window(elf, e["window"], e["place"])
     return dict(elf=elf, m=m, role=role, service=service, window=window, place=e["place"],
                 restart={"never": 0, "backoff": 1}[e["restart"]])

@@ -55,6 +55,9 @@ def spec_dir(images):
         (d / f"{name}.elf").write_bytes(blob)
         e = dict(elf=f"{name}.elf", role="service", service=6 + i, window="system", place=i, restart="backoff")
         e.update(extra)
+        if "role" not in extra and e["place"] in sb.CORE_APP_PLACES:  # #814: a core app's place takes a core app
+            e.update(role="coreapp", restart="never")
+            e.pop("service")
         entries.append(e)
     (d / "spec.json").write_text(json.dumps(dict(images=entries)))
     return d
@@ -85,25 +88,34 @@ class Tables(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<BBH", e, 80), (1, 1, 0))  # backoff, system window
         self.assertEqual(struct.unpack_from("<I", t, 12 + 84 + 16)[0], 0x1000 + 0x1000)  # the next image after the first's block
 
-    def test_home_is_a_core_app_at_place_0_with_the_manifest_it_declares(self):
-        # #805: role 0 (core app), no service id, system window, place 0; the limits are the manifest's own
-        d = spec_dir([("home", elf(0, manifest("Home", caps=0x100, services=0x3E, heap=256 * 1024, shm=1152 * 1024, handles=16, cpu=200)), {})])
+    def test_home_is_a_core_app_at_place_2_with_the_manifest_it_declares(self):
+        # #805: role 0 (core app), no service id, system window, place 2; the limits are the manifest's own
+        d = spec_dir([("home", elf(2, manifest("Home", caps=0x100, services=0x3E, heap=256 * 1024, shm=1152 * 1024, handles=16, cpu=200)), {})])
         s = json.loads((d / "spec.json").read_text())
-        s["images"][0].update(role="coreapp", restart="never")
+        s["images"][0].update(role="coreapp", restart="never", place=2)
         s["images"][0].pop("service", None)
         (d / "spec.json").write_text(json.dumps(s))
         imgs = sb.load_images(d / "spec.json", d)
         sb.layout(imgs)
         e = sb.table_bytes(imgs)[12:]
         self.assertEqual(e[:16], b"Home" + bytes(12))
-        self.assertEqual(struct.unpack_from("<BBH", e, 56), (0, 0, 0))  # core app, place 0, no service
+        self.assertEqual(struct.unpack_from("<BBH", e, 56), (0, 2, 0))  # core app, place 2, no service
         self.assertEqual(struct.unpack_from("<IIIIHH", e, 60), (0x100, 0x3E, 256 * 1024, 1152 * 1024, 16, 200))
         self.assertEqual(struct.unpack_from("<BBH", e, 80), (0, 1, 0))  # never restarted, system window
 
-    def test_the_committed_home_spec_names_the_core_app_at_place_0(self):
+    def test_the_committed_home_spec_names_the_core_app_at_place_2(self):
         spec = json.loads((pathlib.Path(__file__).resolve().parent.parent / "apps" / "sys-home.json").read_text())
         self.assertEqual(spec["images"], [{"elf": "sys-lichen-home-app.elf", "role": "coreapp", "window": "system",
-                                           "place": 0, "restart": "never"}])
+                                           "place": 2, "restart": "never"}])
+
+    def test_a_role_in_the_other_roles_place_is_refused(self):
+        # #814: a core app outside CORE_APP_PLACES, a service inside it
+        d = spec_dir([("a", elf(0, manifest("echo-svc")), dict(role="coreapp", restart="never", service=0))])
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
+        d = spec_dir([("a", elf(2, manifest("echo-svc")), dict(role="service", service=6, restart="backoff"))])
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
 
     def test_it_is_deterministic(self):
         d = self.two()
@@ -112,7 +124,7 @@ class Tables(unittest.TestCase):
         self.assertEqual(a, b)
 
     def test_a_service_needs_an_id_and_a_core_app_none(self):
-        d = spec_dir([("a", elf(0), {})])
+        d = spec_dir([("a", elf(2), {"place": 2, "role": "service", "service": 6})])
         s = json.loads((d / "spec.json").read_text())
         s["images"][0]["role"] = "coreapp"
         (d / "spec.json").write_text(json.dumps(s))
@@ -127,7 +139,7 @@ class HealthGate(unittest.TestCase):
         return b"\xe9" + bytes(50) + table + bytes(20) + extra
 
     def table(self, role):
-        d = spec_dir([("a", elf(0), {})])
+        d = spec_dir([("a", elf(2), {"place": 2})]) if role == "coreapp" else spec_dir([("a", elf(0), {})])
         s = json.loads((d / "spec.json").read_text())
         if role == "coreapp":
             s["images"][0].update(role="coreapp", service=0)
@@ -172,7 +184,7 @@ class ProdBundle(unittest.TestCase):
             self.spec()["images"],
             [
                 dict(elf="sys-gfx-svc.elf", role="service", service=4, window="system", place=1, restart="backoff"),
-                dict(elf="sys-lichen-home-app.elf", role="coreapp", window="system", place=0, restart="never"),
+                dict(elf="sys-lichen-home-app.elf", role="coreapp", window="system", place=2, restart="never"),
             ],
         )
 
@@ -372,6 +384,12 @@ class Windows(unittest.TestCase):
         self.assertIn('-e "s/@STACK@/$STACK/"', build)
         self.assertEqual(self.rust("kcore/src/image.rs", r"pub const STACK_RESERVE: usize = ([0-9]+);")[0], 4096)
         self.assertIn("kcore/src/image.rs", build)
+
+    def test_the_core_app_places_are_the_rust_ones(self):
+        import re
+        m = re.search(r"pub const CORE_APP_PLACES: \[u8; ([0-9]+)\] = \[([0-9, ]+)\];", (self.root / "kcore/src/sysimg.rs").read_text())
+        self.assertIsNotNone(m)
+        self.assertEqual(tuple(int(x) for x in m.group(2).split(",")), sb.CORE_APP_PLACES)
 
     def test_the_python_table_is_the_rust_table(self):
         import re

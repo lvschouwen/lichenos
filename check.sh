@@ -110,7 +110,7 @@ step "release build: esp32p4 sys-dev (the #757 settings dev image: setting get, 
 ./build.sh esp32p4 sys-dev
 step "release build: esp32p4 kcold-bench (#793: prod plus the KCOLD boot install, a slot-boot image; its slot image carries the blob)"
 ./build.sh esp32p4 kcold-bench
-step "system image: esp32p4 sys-home (#805: Home linked for system place 0; sysbundle.py accepts it as a core app in that place)"
+step "system image: esp32p4 sys-home (#805: Home linked for system place 2; sysbundle.py accepts it as a core app in that place)"
 ./build.sh esp32p4 sys-home
 step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the echo-svc and rogue-svc stand-ins in the bundle)"
 ./build.sh esp32p4 sys-bench

@@ -19,7 +19,7 @@
 //!   20 length     u32      image length in bytes, not 0
 //!   24 sha256     [u8; 32] of exactly those `length` bytes
 //!   56 role       u8       0 CoreApp, 1 Service
-//!   57 place      u8       link place: window 0 one of procman::CORE_APP_PLACES (0-3), window 1 below palloc::SYS_PLACES (4)
+//!   57 place      u8       link place: system window (1), below palloc::SYS_PLACES; a core app takes one of `CORE_APP_PLACES`, a service any other
 //!   58 service    u16      the service id for role 1; 0 for role 0
 //!   60 caps       u32      the capabilities the process gets (no manifest cut: the entry is the grant)
 //!   64 services   u32      the service mask it may connect to
@@ -54,6 +54,11 @@ pub enum Role {
     /// The process behind service id `n` (bound with `Router::bind_service`).
     Service(u16),
 }
+
+/// The system places a core app may take (#814): S2 (64 KiB), S3 (32 KiB) and S6 (16 KiB). A place is one physical text
+/// and data region, so two images can never share one (`Duplicate`); the split keeps services (fs S0, gfx S1, net S7, the
+/// bench stand-ins S4 and S5) and core apps out of each other's places, so adding a core app cannot collide with a service.
+pub const CORE_APP_PLACES: [u8; 3] = [2, 3, 6];
 
 /// What the kernel does when the process ends (restart.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,8 +106,8 @@ pub enum TableError {
     Field,
     /// An empty or non-UTF-8 name, or a zero length.
     Name,
-    /// The role does not fit the window (a service in the app window, a core app in the system window), or the place
-    /// is outside its window's places (`procman::CORE_APP_PLACES`, `palloc::SYS_PLACES`).
+    /// The role does not fit the window (both roles run in the system window), the place is past `palloc::SYS_PLACES`,
+    /// or the role does not fit the place (a core app outside `CORE_APP_PLACES`, a service inside it, #814).
     Place,
     /// More `Service` entries than the process table has service indices (`procman::SERVICE_SLOTS`).
     Services,
@@ -236,9 +241,12 @@ impl<'a> SysTable<'a> {
         if e[82] != 0 || e[83] != 0 {
             return Err(TableError::Reserved);
         }
-        // services and core apps run in the system window (#787: Home is linked for system place 0; the core apps' own
-        // process indices 0-3 are the supervisor's, not a place)
-        let place_ok = window == Window::System && (e[57] as usize) < crate::palloc::SYS_PLACES;
+        // both roles run in the system window; the places are split by role (#814). The core apps' own process indices
+        // 0-3 (`procman::CORE_APPS`) are the supervisor's, not a place.
+        let core_place = CORE_APP_PLACES.contains(&e[57]);
+        let place_ok = window == Window::System
+            && (e[57] as usize) < crate::palloc::SYS_PLACES
+            && core_place == matches!(role, Role::CoreApp);
         if !place_ok {
             return Err(TableError::Place);
         }

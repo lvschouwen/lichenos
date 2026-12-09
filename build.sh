@@ -252,7 +252,7 @@ else
   prod_image() {
     local empty=$SYSTABLE
     slink gfx-svc 1
-    slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (system place 0)
+    slink lichen-home-app 2 home # #787: Home, the core app that GOOD also waits for (system place 2, #814)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold kernel kcold
@@ -279,7 +279,7 @@ else
       slink echo-svc 4 # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
       slink rogue-svc 5
       slink gfx-svc 1 # #790: the real gfx service, in the bundle for the F2 bench (64 KiB text, 32 KiB data)
-      slink lichen-home-app 0 home # #787: a core app in the table, for the core-app start rows (Home at system place 0)
+      slink lichen-home-app 2 home # #787: a core app in the table, for the core-app start rows (Home at system place 2, #814)
       SYSTABLE=$PWD/$OUT/sysimg-bench.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-bench.json "$OUT"
       kernel sys-bench esp32p4,svc-kill,kcold kernel-sys-bench kcold
@@ -294,8 +294,8 @@ else
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin" "$OUT/kernel-sys-bench-echo.kcold.blob"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
     sys-home)
-      # Home as the core-app image for system place 0 (#805): the image and its table only, no kernel; the gate packs it
-      slink lichen-home-app 0 home
+      # Home as the core-app image for system place 2 (#805, #814): the image and its table only, no kernel; the gate packs it
+      slink lichen-home-app 2 home
       python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
     c6-link-bench)
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
