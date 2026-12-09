@@ -305,7 +305,7 @@ fn clients(s: &mut State, now: u64) {
         if s.comp.damage(c.id, c.owner, full).is_ok() && s.comp.present(c.id, c.owner).is_ok() {
             c.presents += 1;
             if c.presents == 1 && i == 1 {
-                let _ = s.comp.raise(c.id, c.owner);
+                let _ = s.comp.user_focus(c.id);
             }
         }
     }
