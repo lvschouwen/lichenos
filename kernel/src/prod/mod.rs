@@ -22,18 +22,27 @@
 use crate::kprintln;
 use crate::platform::{self, hw};
 
-#[cfg(not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench")))]
+#[cfg(all(
+    feature = "kcold",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
 pub(crate) mod blk;
-/// The images that start no services (and c6-dev, which gives the SDMMC host to the C6 link) carry no card driver and no
-/// block service: their router answers SVC_CONNECT(BLK) as for any absent service.
-#[cfg(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))]
+/// Only a slot-boot image (the `kcold` feature: prod and the bench images that boot from a slot) has the card driver and the
+/// block service, as cold code. The images that start no services (the load-ram ones, ADR-001 Q6) and c6-dev, which gives the
+/// SDMMC host to the C6 link, carry neither: their router answers SVC_CONNECT(BLK) as for any absent service.
+#[cfg(not(all(
+    feature = "kcold",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+)))]
 pub(crate) mod blk {
     pub type ColdBlk = lichen_kcore::ipc::NoServices;
     pub fn new() -> ColdBlk {
         lichen_kcore::ipc::NoServices
     }
     pub(in crate::prod) fn poll() {}
+    #[allow(dead_code)] // the images that start no services never bind fs
     pub(in crate::prod) fn fs_started(_: u32) {}
+    #[allow(dead_code)]
     pub(in crate::prod) fn fs_ended() {}
 }
 mod boot;

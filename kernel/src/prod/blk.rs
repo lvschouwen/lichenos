@@ -288,8 +288,8 @@ fn svc() -> &'static mut BlkSvc<Board> {
 // The card driver and the service logic are cold code (#793): in a slot-boot image the linker puts every function whose
 // path names `sdmmc`, `sdcard`, `blksvc` or this module's `blk` into KCOLD (kernel/build.rs, `cold_globs`), and the
 // resident side reaches it only through these three entries. The kernel window (#740) has no room for the driver
-// otherwise: it is about 15 KB of text. Without the `kcold` feature (a plain cargo build) it is all resident and the
-// entries are direct calls.
+// otherwise: it is about 15 KB of text. The module exists only with the `kcold` feature (`prod/mod.rs`): an image that cannot
+// boot from a slot has no services and no card.
 crate::kcold_fn!(2, __kcold_entry_2, call_cold(c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
     // SAFETY: `ColdBlk::call` passes its own live arguments, valid for this call; core 0 alone.
     unsafe { *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false) }
