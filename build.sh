@@ -240,7 +240,7 @@ else
     kernel check-b esp32p4,check-b,perf kernel-check-b
     kernel check-c esp32p4,check-c,perf kernel-check-c
   }
-  # The prod kernel and its slot image (#803): the table is the gfx service (apps/sys-prod.json) and the bundle follows the ESP
+  # The prod kernel and its slot image (#803, #787): the table is the gfx service and Home (apps/sys-prod.json) and the bundle follows the ESP
   # image at 0x40000 in kernel.slot.bin, which is what the stage boots. A non-empty table keeps the whole service start path
   # (+2.9 KB, the optimizer drops it for an empty table), so prod ends past the load-ram bound (0x4FF38FC0, #800): it is
   # slot-booted only and the load-ram front door refuses it; services only run from a slot anyway. The other profiles keep
@@ -248,6 +248,7 @@ else
   prod_image() {
     local empty=$SYSTABLE
     slink gfx-svc 1
+    slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (system place 0)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold kernel kcold
