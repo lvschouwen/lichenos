@@ -21,8 +21,9 @@ TREES = [V3 / "kernel" / "src", V3 / "platform" / "esp32p4" / "src", V3 / "kcore
 VIEW = re.compile(r"\.\s*(region_words|draw_parts|write_ring|read_pixels)\s*\(", re.S)
 VIEW_CALLS = {
     "kernel/src/dma.rs": {"draw_parts": 1},  # frame_mut
-    # paint, before scan-out; the ring (#632) written once at boot, before scan-out
-    "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1, "write_ring": 1},
+    # paint, before scan-out; the ring (#632) written once at boot, before scan-out; and the display service's flip (#790,
+    # `flip`: the ring in FB0's slack, never a frame pixel)
+    "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1, "write_ring": 2},
     # #632: the flip (`point`, the ring in FB0's slack, never a frame pixel) and the two read-only correctness checks
     "kernel/src/prod/compositor.rs": {"write_ring": 1, "read_pixels": 2},
 }
@@ -39,6 +40,9 @@ CONST = re.compile(
 )
 CONST_FILES = {
     "kcore/src/palloc.rs",  # defines DISPLAY_FB, DISPLAY_FB1, KERNEL_PSRAM and FB_PAGE
+    "abi/src/svc/display.rs",  # the wire's FRAME_ADDR literals (a kcore const assert pins them to palloc)
+    "kcore/src/gfxwin.rs",  # the gfx service's back-buffer window, by flip state (#790)
+    "kcore/src/gfxwin/tests.rs",  # its tests
     "kcore/src/image.rs",  # refuses an image placed in KERNEL_PSRAM
     "kcore/src/palloc/tests.rs",  # allocator tests keep off it
     "platform/esp32p4/src/mem.rs",  # defines PSRAM_DISPLAY_FB(1) and DISPLAY_FB(1)_CACHED

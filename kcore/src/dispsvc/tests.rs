@@ -1,0 +1,324 @@
+use super::*;
+use crate::palloc::FB_HEIGHT;
+use lichen_abi::msg::encode;
+extern crate std;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ev {
+    Window(Option<usize>),
+    Flip(usize, (usize, usize)),
+    Focus(Option<u32>),
+    Diag(usize),
+}
+
+const GFX: u32 = 42;
+
+#[derive(Default)]
+struct Fake {
+    log: Vec<Ev>,
+    /// the buffer the engine reads once a flip lands
+    landed: bool,
+    refuse_flip: bool,
+    refuse_diag: bool,
+}
+
+impl Host for Fake {
+    fn is_gfx(&self, pid: u32) -> bool {
+        pid == GFX
+    }
+    fn window(&mut self, b: Option<usize>) {
+        self.log.push(Ev::Window(b));
+    }
+    fn flip(&mut self, b: usize, span: (usize, usize)) -> Result<(), isize> {
+        if self.refuse_flip {
+            return Err(err::EIO);
+        }
+        self.log.push(Ev::Flip(b, span));
+        self.landed = false;
+        Ok(())
+    }
+    fn scanning(&mut self, _b: usize) -> bool {
+        self.landed
+    }
+    fn focus(&mut self, pid: Option<u32>) {
+        self.log.push(Ev::Focus(pid));
+    }
+    fn show_diag(&mut self, b: usize) -> Result<(), isize> {
+        if self.refuse_diag {
+            return Err(err::EBUSY);
+        }
+        self.log.push(Ev::Diag(b));
+        self.landed = false;
+        Ok(())
+    }
+}
+
+fn conn(pid: u32) -> ConnInfo {
+    ConnInfo { conn: 1, client: 0, pid, badge: 0, caps: 0 }
+}
+
+fn call(s: &mut DispSvc<Fake>, pid: u32, r: Request) -> Result<Reply, isize> {
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&r, 1, &mut buf).unwrap();
+    match s.call(id::DISPLAY, &conn(pid), &mut buf, n, Moved::NONE, false) {
+        SvcOut::Reply { len, .. } => Ok(decode::<Reply>(&buf[..len as usize]).unwrap().1.unwrap()),
+        SvcOut::Fail(e) => Err(e),
+        SvcOut::Hold => panic!("held"),
+    }
+}
+
+fn poll(s: &mut DispSvc<Fake>) {
+    s.poll(&mut |_, _| {});
+}
+
+fn svc() -> DispSvc<Fake> {
+    DispSvc::new(Fake::default())
+}
+
+#[test]
+fn only_the_gfx_process_may_call() {
+    let mut s = svc();
+    for pid in [0, 1, GFX + 1, u32::MAX] {
+        for r in [Request::Back, Request::Flip { first: 0, rows: 1 }, Request::Focus { pid: 5 }] {
+            assert_eq!(call(&mut s, pid, r), Err(err::EPERM), "pid {pid} {r:?}");
+        }
+    }
+    assert!(s.host.log.is_empty(), "a refused call touched nothing");
+    assert!(s.kernel_draws());
+}
+
+#[test]
+fn back_opens_the_window_on_the_other_buffer_and_flip_closes_it_first() {
+    let mut s = svc();
+    assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 1 }));
+    assert_eq!(s.owner(), Owner::Gfx);
+    assert!(!s.kernel_draws());
+    assert_eq!(call(&mut s, GFX, Request::Flip { first: 10, rows: 100 }), Ok(Reply::Flipped));
+    let span = gfxwin::span_bytes(10, 100).unwrap();
+    // the window closed BEFORE the hardware was asked to flip
+    assert_eq!(s.host.log, [Ev::Window(Some(1)), Ev::Window(None), Ev::Flip(1, span)]);
+    // while the flip is pending: no window, BACK and FLIP are refused
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY));
+    assert_eq!(call(&mut s, GFX, Request::Flip { first: 0, rows: 1 }), Err(err::EBUSY));
+    poll(&mut s);
+    assert_eq!(s.front(), 0, "not landed yet");
+    s.host.landed = true;
+    poll(&mut s);
+    assert_eq!(s.front(), 1);
+    assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 0 }), "the old front is the new back");
+}
+
+#[test]
+fn a_flip_needs_an_open_window_and_a_valid_span() {
+    let mut s = svc();
+    assert_eq!(call(&mut s, GFX, Request::Flip { first: 0, rows: 1 }), Err(err::EBUSY), "no BACK yet");
+    call(&mut s, GFX, Request::Back).unwrap();
+    // the wire refuses these at decode; the service refuses them again if one got through
+    assert_eq!(s.flip(0, 0), Err(err::EINVAL));
+    assert_eq!(s.flip(FB_HEIGHT as u16, 1), Err(err::EINVAL));
+    assert_eq!(s.flip(700, 21), Err(err::EINVAL));
+    assert_eq!(s.host.log, [Ev::Window(Some(1))], "a bad span leaves the window as it was");
+    assert!(s.flip(0, FB_HEIGHT as u16).is_ok());
+}
+
+#[test]
+fn a_refused_flip_leaves_the_window_closed_and_nothing_pending() {
+    let mut s = svc();
+    call(&mut s, GFX, Request::Back).unwrap();
+    s.host.refuse_flip = true;
+    assert_eq!(call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }), Err(err::EIO));
+    assert_eq!(s.host.log, [Ev::Window(Some(1)), Ev::Window(None)]);
+    s.host.refuse_flip = false;
+    assert_eq!(call(&mut s, GFX, Request::Flip { first: 0, rows: 10 }), Err(err::EBUSY), "closed: ask BACK again");
+    assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 1 }));
+}
+
+#[test]
+fn a_restarted_gfx_has_no_window_and_keeps_the_screen() {
+    let mut s = svc();
+    call(&mut s, GFX, Request::Back).unwrap();
+    s.gfx_down(false);
+    assert_eq!(s.owner(), Owner::Gfx, "a restart is not a hand back");
+    s.gfx_up();
+    assert!(s.host.log.ends_with(&[Ev::Window(None), Ev::Focus(None), Ev::Window(None)]));
+    assert!(s.host.log.iter().all(|e| !matches!(e, Ev::Diag(_))), "nothing drawn for a restart");
+    assert_eq!(call(&mut s, GFX, Request::Back), Ok(Reply::Back { buffer: 1 }), "it asks again");
+}
+
+#[test]
+fn focus_goes_to_the_input_service_and_is_cleared_when_gfx_goes() {
+    let mut s = svc();
+    assert_eq!(call(&mut s, GFX, Request::Focus { pid: 7 }), Ok(Reply::Focused));
+    assert_eq!(call(&mut s, GFX, Request::Focus { pid: 0 }), Ok(Reply::Focused));
+    s.gfx_down(false);
+    assert_eq!(s.host.log, [Ev::Focus(Some(7)), Ev::Focus(None), Ev::Window(None), Ev::Focus(None)]);
+}
+
+#[test]
+fn a_failed_gfx_gives_the_screen_back_to_the_diagnostics_frame() {
+    let mut s = svc();
+    // never up: the kernel owned the screen all along and still does until gfx fails for good
+    s.gfx_down(true);
+    assert_eq!(s.owner(), Owner::Diag);
+    poll(&mut s);
+    assert_eq!(s.host.log.iter().filter(|e| matches!(e, Ev::Diag(1))).count(), 1, "drawn into the back buffer");
+    poll(&mut s);
+    assert_eq!(s.host.log.iter().filter(|e| matches!(e, Ev::Diag(_))).count(), 1, "once");
+    assert_eq!(call(&mut s, GFX, Request::Back), Err(err::EBUSY), "gfx does not get the screen back");
+}
+
+#[test]
+fn the_diagnostics_frame_waits_for_a_pending_flip_and_retries_a_refusal() {
+    let mut s = svc();
+    call(&mut s, GFX, Request::Back).unwrap();
+    call(&mut s, GFX, Request::Flip { first: 0, rows: 720 }).unwrap();
+    s.gfx_down(true);
+    poll(&mut s);
+    assert!(s.host.log.iter().all(|e| !matches!(e, Ev::Diag(_))), "a flip is in flight");
+    s.host.landed = true;
+    s.host.refuse_diag = true;
+    poll(&mut s);
+    assert_eq!(s.front(), 1);
+    assert!(s.host.log.iter().all(|e| !matches!(e, Ev::Diag(_))), "refused: tried again");
+    s.host.refuse_diag = false;
+    poll(&mut s);
+    assert_eq!(s.host.log.last(), Some(&Ev::Diag(0)), "into the new back buffer");
+}
+
+#[test]
+fn wire_errors_are_refused_not_trusted() {
+    let mut s = svc();
+    let mut buf = [0u8; MSG_MAX];
+    assert_eq!(s.call(id::DISPLAY, &conn(GFX), &mut buf, 3, Moved::NONE, false), SvcOut::Fail(err::EINVAL));
+    let n = encode(&Request::Back, 1, &mut buf).unwrap();
+    assert_eq!(s.call(id::DISPLAY, &conn(GFX), &mut buf, n, Moved::NONE, true), SvcOut::Fail(err::ENOTSUP));
+    let moved = Moved { kind: 1, rights: 0, object: 0 };
+    assert_eq!(s.call(id::DISPLAY, &conn(GFX), &mut buf, n, moved, false), SvcOut::Fail(err::EINVAL));
+}
+
+/// Over random request sequences: the window is only ever open onto the buffer that is not on the glass and not
+/// being flipped to, and never while a flip is pending.
+#[test]
+fn the_window_is_never_open_onto_a_buffer_the_engine_reads_or_is_about_to() {
+    use proptest::prelude::*;
+    proptest!(|(ops in prop::collection::vec(0u8..6, 1..80))| {
+        let mut s = svc();
+        for op in ops {
+            match op {
+                0 => { let _ = call(&mut s, GFX, Request::Back); }
+                1 => { let _ = call(&mut s, GFX, Request::Flip { first: 0, rows: 720 }); }
+                2 => { s.host.landed = true; poll(&mut s); }
+                3 => s.gfx_down(false),
+                4 => s.gfx_up(),
+                _ => poll(&mut s),
+            }
+            let open = s.host.log.iter().rev().find_map(|e| if let Ev::Window(w) = e { Some(*w) } else { None }).flatten();
+            if let Some(b) = open {
+                prop_assert_eq!(b, s.front() ^ 1, "open onto the front");
+                prop_assert!(s.pending.is_none(), "open while a flip is pending");
+            }
+        }
+    });
+}
+
+// ---- the window across harts ----
+
+mod window {
+    use super::*;
+    use crate::pmp::{plan, u_perms, Region, GRAN_P4, R, W, X};
+    use crate::view::View;
+    use core::sync::atomic::AtomicU32;
+
+    fn gfx_view() -> View {
+        let blk = |b: u32, perm| Region { base: b, end: b as u64 + 0x1_0000, perm };
+        let blocks = [blk(0x4FF4_0000, R | X), blk(0x4FF5_0000, R | W), blk(0x4FF6_0000, R | W)];
+        View::new(plan(&blocks, GRAN_P4).unwrap().cleared_windows(), GRAN_P4).unwrap()
+    }
+
+    fn open_on(v: &View, b: usize) -> bool {
+        let r = gfxwin::window_region(b).unwrap();
+        u_perms(v.entries(), r.base) == R | W && u_perms(v.entries(), r.end as u32 - 1) == R | W
+    }
+
+    #[test]
+    fn core_1_applies_what_core_0_set_when_it_next_runs_gfx() {
+        let (cell, seen, mut v) = (WindowCell::new(), AtomicU32::new(0), gfx_view());
+        assert!(cell.apply(&seen, &mut v), "the first run applies (closed)");
+        assert!(!open_on(&v, 0) && !open_on(&v, 1));
+        assert!(!cell.apply(&seen, &mut v), "nothing changed: the view is left alone");
+        cell.set(Some(1));
+        assert!(cell.apply(&seen, &mut v));
+        assert!(open_on(&v, 1) && !open_on(&v, 0));
+        cell.set(None);
+        assert!(cell.apply(&seen, &mut v));
+        assert!(!open_on(&v, 1));
+    }
+
+    #[test]
+    fn a_fresh_view_after_a_restart_is_brought_to_the_current_state() {
+        let (cell, seen) = (WindowCell::new(), AtomicU32::new(0));
+        let mut old = gfx_view();
+        cell.set(Some(1));
+        cell.apply(&seen, &mut old);
+        assert!(open_on(&old, 1));
+        // gfx ends and restarts: the service closes the window (gfx_up), the new view starts without one
+        cell.set(None);
+        let mut fresh = gfx_view();
+        assert!(cell.apply(&seen, &mut fresh));
+        assert!(!open_on(&fresh, 0) && !open_on(&fresh, 1), "no window until gfx asks again");
+    }
+
+    #[test]
+    fn a_view_that_cannot_take_the_pair_is_closed_not_left_open() {
+        // five base blocks: no room for the pair
+        let blk = |i: u32| Region {
+            base: 0x4FF4_0000 + i * 0x2_0000,
+            end: 0x4FF4_0000u64 + i as u64 * 0x2_0000 + 0x1_0000,
+            perm: R | W,
+        };
+        let blocks: std::vec::Vec<Region> = (0..5).map(blk).collect();
+        let mut v = View::new(plan(&blocks, GRAN_P4).unwrap().cleared_windows(), GRAN_P4).unwrap();
+        let (cell, seen) = (WindowCell::new(), AtomicU32::new(0));
+        cell.set(Some(0));
+        cell.apply(&seen, &mut v);
+        assert!(!open_on(&v, 0) && !open_on(&v, 1));
+    }
+
+    /// Core 0 changes the window in a loop while "core 1" applies between gfx's runs: after every apply the view's
+    /// window is one core 0 set at or after the previous apply, never an older one, and never a window onto a buffer
+    /// core 0 had already closed before the apply began.
+    #[test]
+    fn a_concurrent_core_0_never_leaves_core_1_with_a_stale_window() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        let cell = Arc::new(WindowCell::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (cell, stop) = (cell.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(SeqCst) {
+                    cell.set(match n % 3 {
+                        0 => Some(1),
+                        1 => None,
+                        _ => Some(0),
+                    });
+                    n += 1;
+                }
+                // the last word: closed
+                cell.set(None);
+            })
+        };
+        let (seen, mut v) = (AtomicU32::new(0), gfx_view());
+        for _ in 0..20_000 {
+            cell.apply(&seen, &mut v);
+            // whatever it holds is one of the three states, never both buffers
+            assert!(!(open_on(&v, 0) && open_on(&v, 1)));
+        }
+        stop.store(true, SeqCst);
+        writer.join().unwrap();
+        cell.apply(&seen, &mut v);
+        assert!(!open_on(&v, 0) && !open_on(&v, 1), "after the last change the window is closed");
+    }
+}

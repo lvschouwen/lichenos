@@ -67,6 +67,22 @@ impl View {
         self.plan = self.with_windows(windows)?;
         Ok(())
     }
+    /// Point the gfx service's framebuffer window (#790, `gfxwin`) at `r`, or take it away (None). Only the two windows
+    /// `gfxwin::back_region` can name are accepted (BadRange for any other region), which is the one place PSRAM that
+    /// no grant covers (kernel PSRAM, the framebuffer) enters a view; `gfxwin::apply` refuses every process but gfx.
+    /// Atomic, and the result must pass `view_ok` again.
+    pub fn set_fb_window(&mut self, r: Option<Region>) -> Result<(), PlanError> {
+        if r.as_ref().is_some_and(|r| !crate::gfxwin::is_window(r)) {
+            return Err(PlanError::BadRange);
+        }
+        let mut p = self.plan;
+        p.set_fb_window(r, self.gran)?;
+        if !view_ok(p.entries(), self.gran) {
+            return Err(PlanError::CoreLocal);
+        }
+        self.plan = p;
+        Ok(())
+    }
     /// Fail-closed removal (rev-626 M2): entries 4-7 OFF whatever the base plan is, for a view that cannot take its
     /// windows back through `set_windows`. The caller ends the process when the base plan owns those entries.
     pub fn clear_windows(&mut self) {

@@ -169,6 +169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gfx-svc"
+version = "0.1.0"
+dependencies = [
+ "lichen-abi",
+ "lichen-gfx",
+]
+
+[[package]]
 name = "hadris-common"
 version = "3.0.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -289,6 +297,7 @@ name = "lichen-gfx"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics",
+ "lichen-abi",
 ]
 
 [[package]]

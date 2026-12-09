@@ -32,6 +32,8 @@ pub(super) fn serve(l: &mut Link) -> ! {
         crate::services::poll(l);
         // After the router's answers went out: a booked reboot waits for its reply.
         super::system::poll();
+        // The display service after the router's poll: a flip that landed, the diagnostics frame when due (#790).
+        super::dispsvc::poll();
         // After the try_recv loop: once E's doorbell clear runs there, no control-reply wake is lost (review-659-2e).
         super::procmgr::poll(l);
         crate::health::poll();

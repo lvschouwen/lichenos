@@ -136,10 +136,21 @@ fn status(s: &State) -> Status<'static> {
     }
 }
 
+/// The status screen drawn whole into `fb` and written back (the diagnostics frame when gfx failed for good, #790);
+/// false when it could not be drawn. Leaves the live screen's own state alone.
+#[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))]
+pub(super) fn draw_whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
+    let st = status(state());
+    let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
+    lichen_gfx::render_screen(&mut f, &st);
+    f.commit()
+}
+
 /// From `serve`, every round.
 pub(super) fn poll() {
     let s = state();
-    if s.phase == Phase::Off {
+    // gfx owns the display once it asked for a back buffer (#790); the kernel draws again only as the diagnostics frame
+    if s.phase == Phase::Off || !crate::ipc::serve::kernel_draws() {
         return;
     }
     super::display::with_live(|fb| step(s, fb));

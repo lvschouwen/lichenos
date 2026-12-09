@@ -169,6 +169,12 @@ fn failed(s: &Start, name: &str, f: Fail) {
 
 fn end(e: Ended, name: &str) {
     let Some(v) = svc() else { return };
+    // the display service follows gfx: a restart closes its window, an end for good brings the diagnostics frame (#790)
+    match e {
+        Ended::Restarting(lichen_abi::svc::id::GFX) => super::dispsvc::gfx_ended(false),
+        Ended::Failed(lichen_abi::svc::id::GFX) => super::dispsvc::gfx_ended(true),
+        _ => {}
+    }
     match e {
         Ended::Restarting(s) => {
             kprintln!(
@@ -190,6 +196,9 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
         None => crate::ipc::serve::bind(service, ep, index, pid),
     };
     if ok {
+        if service == lichen_abi::svc::id::GFX {
+            super::dispsvc::gfx_started(index, pid);
+        }
         if let Some(v) = svc() {
             v.staged = None;
             v.sup.started(service);

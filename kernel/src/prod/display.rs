@@ -42,7 +42,6 @@ impl Hw for Board {
 static FB: Global<Option<ScanoutBuf>> = Global::new(None);
 /// The second framebuffer (#632), claimed with FB0. The compositor image scans it out in turn with FB0 (the list-mode
 /// ring); prod and the other bench images hold it unused.
-#[cfg_attr(not(feature = "compositor-bench"), allow(dead_code))]
 static FB1: Global<Option<ScanoutBuf>> = Global::new(None);
 
 /// Frames completed since `up` (#632), counted from the BLOCK_TFR_DONE latch by `frames` alone, the latch's one
@@ -97,7 +96,6 @@ pub(super) fn frames() -> u32 {
 
 /// Run `f` on both framebuffers while scan-out runs (#632 ring probe, which owns both at boot). The same rules as
 /// `with_live`.
-#[cfg(feature = "compositor-bench")]
 pub(super) fn with_both<R>(f: impl FnOnce(&mut ScanoutBuf, &mut ScanoutBuf) -> R) -> Option<R> {
     // SAFETY: as `with_live`; FB and FB1 are two statics, so the two `&mut` are distinct.
     unsafe {
@@ -206,9 +204,6 @@ fn framebuffer() -> Option<video::Source> {
     if !ok {
         return None;
     }
-    #[cfg(not(feature = "compositor-bench"))]
-    let src = video::Source::from(&fb);
-    #[cfg(feature = "compositor-bench")]
     let src = ring(&mut fb)?;
     // SAFETY: core 0 at boot, the only access to FB and FB1 so far.
     unsafe {
@@ -220,7 +215,6 @@ fn framebuffer() -> Option<video::Source> {
 
 /// The double-buffer ring (#632, compositor image): FB0's slack holds the ring, every item on FB0; scan-out starts in
 /// list mode from it. The compositor flips by rewriting the ring (`ScanoutBuf::write_ring`).
-#[cfg(feature = "compositor-bench")]
 fn ring(fb: &mut ScanoutBuf) -> Option<video::Source> {
     let a = fb.addr();
     // SAFETY: PSRAM is up (`claim`), the slack holds nothing but the ring, and no DMA reads the region yet.
@@ -583,4 +577,37 @@ fn stop_bench(saved_ldo: (u32, u32)) {
         StopText(&t.stop),
         took
     );
+}
+
+/// Queue the flip to buffer `b` (#790): write back `span` (offset, bytes, whole cache lines inside the frame) of it, then
+/// point the scan-out ring at it. The engine takes the new source at its next item fetch; `scanning` says when. Core 0's
+/// serve loop only (the display service). Errno: ENODEV with the display not up, EIO when a write-back failed.
+#[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))] // the bench images have their own display owner
+pub(super) fn flip(b: usize, span: (usize, usize)) -> Result<(), isize> {
+    with_both(|fb0, fb1| {
+        let target = [fb0.addr(), fb1.addr()][b & 1];
+        let fb = if b & 1 == 0 { &*fb0 } else { &*fb1 };
+        crate::dma::fb_writeback(fb, span.0 as u32, span.1 as u32).map_err(|_| lichen_abi::err::EIO)?;
+        // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
+        unsafe { fb0.write_ring(target) };
+        crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).map_err(|_| lichen_abi::err::EIO)
+    })
+    .unwrap_or(Err(lichen_abi::err::ENODEV))
+}
+
+/// Is the engine reading buffer `b` now (its live source address inside `b`'s frame)? False with the display down.
+#[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))] // the bench images have their own display owner
+pub(super) fn scanning(b: usize) -> bool {
+    with_both(|fb0, fb1| video::Source::from([&*fb0, &*fb1][b & 1]).offset_of(video::sar(&mut Board)).is_some())
+        .unwrap_or(false)
+}
+
+/// Draw the diagnostics frame (the status screen) whole into buffer `b` and flip to it (gfx failed for good).
+#[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))] // the bench images have their own display owner
+pub(super) fn show_diag(b: usize) -> Result<(), isize> {
+    let drawn = with_both(|fb0, fb1| super::status::draw_whole(if b & 1 == 0 { fb0 } else { fb1 }));
+    if drawn != Some(true) {
+        return Err(lichen_abi::err::EIO);
+    }
+    flip(b, (0, lichen_kcore::palloc::FB_BYTES))
 }
