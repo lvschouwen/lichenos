@@ -23,6 +23,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod backlight;
 pub mod engine;
 pub mod fifo;
 pub mod pool;

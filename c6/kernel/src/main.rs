@@ -13,6 +13,7 @@
 #![no_std]
 #![no_main]
 
+mod backlight;
 mod hw;
 mod sdio;
 mod threads;
@@ -44,6 +45,8 @@ fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {
 extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     let info = boot_info(magic, info_at);
     hw::rwdt_feed();
+    // backlight first (v2's rule): the display at 30 % and the keyboard at 10 % from the first thing this kernel does
+    backlight::init();
     let mut con = Uart;
     let id = Ident {
         fw_id: FW_ID,
@@ -93,6 +96,13 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     con.dec(hw::cache_line_size());
     con.put(b'\n');
     xip_line(&mut con);
+    // read back from the LEDC duty registers, not echoed from the request
+    let (d, k) = <backlight::Ledc as lichen_c6_sdio::engine::Backlight>::level(&backlight::Ledc);
+    con.puts("c6 backlight: display ");
+    con.dec(u32::from(d));
+    con.puts("% keyboard ");
+    con.dec(u32::from(k));
+    con.line("% (LEDC 25 kHz, GPIO15 and GPIO10)");
     // the SDIO slave: pins, registers, engine and the first buffers; IO ready last (#736)
     let sd =
         sdio::init(FW_ID, info.map_or(0, |b| b.t_entry_us ^ b.t_jump_us.rotate_left(11) ^ b.load_us.rotate_left(21)));

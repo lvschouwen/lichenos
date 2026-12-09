@@ -16,7 +16,9 @@ struct TestBl {
 impl Backlight for TestBl {
     fn apply(&mut self, d: u8, k: u8) -> Option<(u8, u8)> {
         if self.drives {
-            self.lvl = (d, k);
+            // what the hardware shows after the duty round trip
+            let rb = |p: u8| crate::backlight::percent(crate::backlight::duty(p));
+            self.lvl = (rb(d), rb(k));
             Some(self.lvl)
         } else {
             None
@@ -281,6 +283,9 @@ fn backlight_is_clamped_and_never_claims_what_it_did_not_apply() {
     let mut s = Sim::up();
     for (req, want) in [
         (vec![BL_SET, 50, 50], [BL_SET | BL_REPLY, BL_OK, 50, 50]),
+        (vec![BL_SET, 5, 95], [BL_SET | BL_REPLY, BL_OK, BL_MIN, BL_MAX]),
+        (vec![BL_SET, 0, 80], [BL_SET | BL_REPLY, BL_OK, 0, BL_MAX]),
+        (vec![BL_SET, 101, 5], [BL_SET | BL_REPLY, BL_BAD, 0, BL_MAX]),
         (vec![BL_SET, 5, 95], [BL_SET | BL_REPLY, BL_OK, BL_MIN, BL_MAX]),
         (vec![BL_GET], [BL_GET | BL_REPLY, BL_OK, BL_MIN, BL_MAX]),
         (vec![BL_SET, 1], [BL_SET | BL_REPLY, BL_BAD, BL_MIN, BL_MAX]),
