@@ -1,0 +1,125 @@
+//! Where settings live. `Store` is the seam the model writes through. `SystemStore` is the real one: the system
+//! service's SETTING_GET and SETTING_SET, which the kernel keeps in the flash-backed settings log (docs/sysdata.md),
+//! scoped by capability. The app never sees flash.
+use lichen_sdk::abi::err;
+use lichen_sdk::system::System;
+use lichen_sdk::{Error, Os};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    /// The key has no value (yet): the default applies.
+    NotSet,
+    /// The caller may not read or write this key (capability).
+    Denied,
+    /// A key nobody may write (the radio keys).
+    ReadOnly,
+    /// The store is full.
+    Full,
+    /// No service, no answer, or an answer that makes no sense.
+    Unavailable,
+}
+
+impl From<Error> for StoreError {
+    fn from(e: Error) -> Self {
+        match e.0 {
+            err::ENOENT => StoreError::NotSet,
+            err::EPERM => StoreError::Denied,
+            err::EROFS => StoreError::ReadOnly,
+            err::ENOSPC => StoreError::Full,
+            _ => StoreError::Unavailable,
+        }
+    }
+}
+
+pub trait Store {
+    /// The value of `key` into `out`; its length.
+    fn get(&mut self, key: &str, out: &mut [u8]) -> Result<usize, StoreError>;
+    /// Replaces the value of `key`. An empty value deletes it (the system service's rule).
+    fn set(&mut self, key: &str, value: &[u8]) -> Result<(), StoreError>;
+}
+
+/// The system service's store. `connect` never fails: without the service every call answers `Unavailable`.
+pub struct SystemStore<O: Os> {
+    system: Option<System<O>>,
+}
+
+impl<O: Os> SystemStore<O> {
+    pub fn connect(os: O) -> Self {
+        SystemStore { system: System::connect(os).ok() }
+    }
+}
+
+impl<O: Os> Store for SystemStore<O> {
+    fn get(&mut self, key: &str, out: &mut [u8]) -> Result<usize, StoreError> {
+        self.system.as_mut().ok_or(StoreError::Unavailable)?.setting_get(key, out).map_err(Into::into)
+    }
+    fn set(&mut self, key: &str, value: &[u8]) -> Result<(), StoreError> {
+        self.system.as_mut().ok_or(StoreError::Unavailable)?.setting_set(key, value).map_err(Into::into)
+    }
+}
+
+const MEM_KEYS: usize = 16;
+
+/// A store in RAM, for host tests and as the model of the contract (values up to `VALUE_MAX`, `radio.*` read-only).
+/// `fail` makes every call answer that error, to test a store that went away.
+#[derive(Default)]
+pub struct MemStore {
+    items: [Option<(heapless_key::Key, heapless_key::Value)>; MEM_KEYS],
+    pub fail: Option<StoreError>,
+    pub sets: usize,
+}
+
+mod heapless_key {
+    use lichen_sdk::abi::svc::system::{KEY_MAX, VALUE_MAX};
+    pub type Key = ([u8; KEY_MAX], u8);
+    pub type Value = ([u8; VALUE_MAX], u8);
+}
+
+impl MemStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn find(&self, key: &str) -> Option<usize> {
+        self.items.iter().position(|i| i.as_ref().is_some_and(|(k, _)| &k.0[..k.1 as usize] == key.as_bytes()))
+    }
+}
+
+impl Store for MemStore {
+    fn get(&mut self, key: &str, out: &mut [u8]) -> Result<usize, StoreError> {
+        if let Some(e) = self.fail {
+            return Err(e);
+        }
+        let i = self.find(key).ok_or(StoreError::NotSet)?;
+        let (_, v) = self.items[i].as_ref().ok_or(StoreError::NotSet)?;
+        let n = v.1 as usize;
+        out.get_mut(..n).ok_or(StoreError::Unavailable)?.copy_from_slice(&v.0[..n]);
+        Ok(n)
+    }
+    fn set(&mut self, key: &str, value: &[u8]) -> Result<(), StoreError> {
+        use lichen_sdk::abi::svc::system::{KEY_MAX, VALUE_MAX};
+        if let Some(e) = self.fail {
+            return Err(e);
+        }
+        if key.starts_with("radio.") {
+            return Err(StoreError::ReadOnly);
+        }
+        if key.is_empty() || key.len() > KEY_MAX || value.len() > VALUE_MAX {
+            return Err(StoreError::Unavailable);
+        }
+        let at = match (self.find(key), value.is_empty()) {
+            (Some(i), true) => {
+                self.items[i] = None;
+                return Ok(());
+            }
+            (None, true) => return Ok(()),
+            (Some(i), false) => i,
+            (None, false) => self.items.iter().position(Option::is_none).ok_or(StoreError::Full)?,
+        };
+        let (mut k, mut v) = (([0; KEY_MAX], key.len() as u8), ([0; VALUE_MAX], value.len() as u8));
+        k.0[..key.len()].copy_from_slice(key.as_bytes());
+        v.0[..value.len()].copy_from_slice(value);
+        self.items[at] = Some((k, v));
+        self.sets += 1;
+        Ok(())
+    }
+}

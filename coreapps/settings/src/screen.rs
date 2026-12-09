@@ -1,0 +1,121 @@
+//! The Settings screen (docs/ui-standard.md R1 heading, R3 value always visible, R5 notices that end, R6 hint pinned):
+//! a heading, one list of settings with their values, a notice line and a hint. Up and Down move, Left and Right
+//! change the value (Enter steps it round), Back closes (`Output::back`).
+use crate::model::{ChangeError, Dir, Kind, Settings, DEFS};
+use crate::store::{Store, StoreError};
+use core::fmt::Write;
+use lichen_home::home::Line;
+use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
+
+const MARGIN: i32 = 36;
+const ROW_H: i32 = 48;
+pub const HINT: &str = "Up and Down: choose. Left and Right: change. Back: close.";
+
+/// A value in words, as the row shows it.
+pub fn value_text(i: usize, v: u16) -> Line {
+    let mut l = Line::new();
+    let _ = match DEFS[i].kind {
+        Kind::Percent { .. } => write!(l, "{v}%"),
+        Kind::Toggle => l.write_str(if v == 0 { "Off" } else { "On" }),
+        Kind::ReadOnlyFlag => l.write_str(if v == 0 { "Off (not changed here)" } else { "On (not changed here)" }),
+        Kind::Seconds(_) => match v {
+            0 => l.write_str("Never"),
+            s if s < 60 => write!(l, "{s} s"),
+            s => write!(l, "{} min", s / 60),
+        },
+    };
+    l
+}
+
+/// Why a change failed, with what to do (R3).
+pub fn change_failure(e: ChangeError) -> Line {
+    let mut l = Line::new();
+    let _ = l.write_str(match e {
+        ChangeError::ReadOnly => "This one is set by the radio, not here.",
+        ChangeError::Store(StoreError::Unavailable) => "Could not save: settings are not available right now.",
+        ChangeError::Store(StoreError::Denied) => "Could not save: Settings is not allowed to change this.",
+        ChangeError::Store(StoreError::ReadOnly) => "This one is set by the radio, not here.",
+        ChangeError::Store(StoreError::Full) => "Could not save: the settings store is full.",
+        ChangeError::Store(StoreError::NotSet) | ChangeError::NotApplied => "Could not save: the change did not stick.",
+    });
+    l
+}
+
+pub struct SettingsScreen<S: Store> {
+    settings: Settings<S>,
+    ui: State,
+    scroll: Scroll,
+    notice: Line,
+}
+
+impl<S: Store> SettingsScreen<S> {
+    pub fn new(settings: Settings<S>) -> Self {
+        let mut s = SettingsScreen { settings, ui: State::new(), scroll: Scroll::default(), notice: Line::new() };
+        s.note_availability();
+        s
+    }
+
+    pub fn settings(&mut self) -> &mut Settings<S> {
+        &mut self.settings
+    }
+    pub fn notice(&self) -> &str {
+        self.notice.as_str()
+    }
+
+    fn note_availability(&mut self) {
+        self.notice = Line::new();
+        if !self.settings.available() {
+            let _ = self.notice.write_str("Settings are not available right now: showing the defaults.");
+        }
+    }
+
+    /// The focus came back (another app drew over the screen): read the values again and repaint.
+    pub fn refocus(&mut self) {
+        self.settings.reload();
+        self.note_availability();
+        self.ui.invalidate();
+    }
+
+    fn apply(&mut self, i: usize, dir: Dir, wrap: bool) {
+        self.notice = match self.settings.change(i, dir, wrap) {
+            Ok(_) => Line::new(),
+            Err(e) => change_failure(e),
+        };
+    }
+
+    pub fn frame(&mut self, s: &mut Surface, key: Option<Key>) -> Output {
+        let focus = (self.ui.focus() != lichen_ui::NONE).then(|| self.ui.focus() as usize).filter(|&i| i < DEFS.len());
+        // Left, Right and Enter change the focused value here (Enter steps it round); the library would only move the
+        // focus or report the activation after the frame was drawn
+        let change = match (key, focus) {
+            (Some(Key::Left), Some(i)) => Some((i, Dir::Down, false)),
+            (Some(Key::Right), Some(i)) => Some((i, Dir::Up, false)),
+            (Some(Key::Enter), Some(i)) => Some((i, Dir::Up, true)),
+            _ => None,
+        };
+        let key = match change {
+            Some((i, dir, wrap)) => {
+                self.apply(i, dir, wrap);
+                None
+            }
+            None => {
+                // a notice ends with the next key (R5); the unavailable one is true again at once
+                if key.is_some() {
+                    self.note_availability();
+                }
+                key
+            }
+        };
+        let b = s.bounds();
+        let area = Rect::new(MARGIN, 130, b.w - 2 * MARGIN, (b.h - 130 - 120).max(ROW_H));
+        let (st, scroll, notice) = (&self.settings, &mut self.scroll, self.notice);
+        Ui::frame(s, &mut self.ui, key, |ui| {
+            ui.heading(Rect::new(MARGIN, MARGIN, b.w - 2 * MARGIN, 60), "Lichen OS", "Settings");
+            ui.list(area, scroll, 0, DEFS.len(), ROW_H, |ui, i, r| {
+                ui.row(i as u16, r, DEFS[i].label, value_text(i, st.value(i)).as_str());
+            });
+            ui.label(Rect::new(MARGIN, b.h - 90, b.w - 2 * MARGIN, 20), notice.as_str(), TextSize::Body, false);
+            ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
+        })
+    }
+}

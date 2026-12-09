@@ -1,0 +1,199 @@
+//! The settings model and screen over the in-memory store, and the system store over the SDK's mock kernel.
+use lichen_home::present::render_with;
+use lichen_sdk::abi::msg::{self, Payload};
+use lichen_sdk::abi::svc::id;
+use lichen_sdk::abi::svc::system;
+use lichen_sdk::mock::{Answer, MockOs};
+use lichen_settings::model::{step, ChangeError, Dir, Kind};
+use lichen_settings::{MemStore, Settings, SettingsScreen, Store, StoreError, SystemStore, DEFS};
+use lichen_ui::Key;
+
+const N: usize = 720;
+const BRIGHTNESS: usize = 0;
+const TIMEOUT: usize = 1;
+const KBD: usize = 3;
+const AIRPLANE: usize = 4;
+
+fn get(s: &mut impl Store, key: &str) -> Option<String> {
+    let mut b = [0u8; 160];
+    s.get(key, &mut b).ok().map(|n| String::from_utf8(b[..n].to_vec()).unwrap())
+}
+
+#[test]
+fn an_empty_store_gives_the_defaults_and_is_available() {
+    let s = Settings::new(MemStore::new());
+    assert!(s.available());
+    for (i, d) in DEFS.iter().enumerate() {
+        assert_eq!(s.value(i), d.default, "{}", d.key);
+    }
+}
+
+#[test]
+fn a_change_is_stored_as_decimal_text_read_back_and_survives_a_reload() {
+    let mut s = Settings::new(MemStore::new());
+    assert_eq!(s.change(BRIGHTNESS, Dir::Down, false), Ok(70));
+    assert_eq!(get(s.store(), "display.brightness").as_deref(), Some("70"));
+    assert_eq!(s.change(KBD, Dir::Up, false), Ok(1));
+    s.reload();
+    assert_eq!((s.value(BRIGHTNESS), s.value(KBD)), (70, 1));
+}
+
+#[test]
+fn values_clamp_with_the_arrows_and_wrap_with_enter() {
+    let p = Kind::Percent { step: 10 };
+    assert_eq!(step(p, 100, Dir::Up, false), 100);
+    assert_eq!(step(p, 100, Dir::Up, true), 0);
+    assert_eq!(step(p, 0, Dir::Down, false), 0);
+    assert_eq!(step(p, 0, Dir::Down, true), 100);
+    assert_eq!(step(p, 77, Dir::Up, false), 80, "a value off the grid snaps first");
+    let t = DEFS[TIMEOUT].kind;
+    assert_eq!(step(t, 300, Dir::Up, false), 0, "never is the last choice");
+    assert_eq!(step(t, 0, Dir::Up, true), 15);
+    assert_eq!(step(t, 15, Dir::Down, false), 15);
+    assert_eq!(step(t, 7, Dir::Up, false), 30, "a value that is no choice starts from the first");
+}
+
+#[test]
+fn a_stored_value_the_kind_cannot_hold_is_the_default() {
+    let mut m = MemStore::new();
+    m.set("display.brightness", b"250").unwrap();
+    m.set("display.timeout", b"45").unwrap();
+    m.set("input.kbd_backlight", b"junk").unwrap();
+    let s = Settings::new(m);
+    assert_eq!((s.value(0), s.value(1), s.value(3)), (80, 60, 0));
+}
+
+#[test]
+fn read_only_rows_refuse_and_nothing_is_written() {
+    let mut s = Settings::new(MemStore::new());
+    assert_eq!(s.change(AIRPLANE, Dir::Up, true), Err(ChangeError::ReadOnly));
+    assert_eq!(s.store().sets, 0);
+}
+
+#[test]
+fn a_store_that_goes_away_keeps_the_shown_value_and_says_so() {
+    let mut s = Settings::new(MemStore::new());
+    s.store().fail = Some(StoreError::Unavailable);
+    assert_eq!(s.change(BRIGHTNESS, Dir::Down, false), Err(ChangeError::Store(StoreError::Unavailable)));
+    assert_eq!(s.value(BRIGHTNESS), 80);
+    assert!(!s.available());
+    s.reload();
+    assert!(!s.available(), "still gone");
+    s.store().fail = None;
+    s.reload();
+    assert!(s.available());
+}
+
+#[test]
+fn a_denied_write_is_not_an_unavailable_store() {
+    let mut s = Settings::new(MemStore::new());
+    s.store().fail = Some(StoreError::Denied);
+    assert_eq!(s.change(0, Dir::Down, false), Err(ChangeError::Store(StoreError::Denied)));
+    assert!(s.available());
+}
+
+fn px() -> Vec<u16> {
+    vec![0xDEAD; N * N]
+}
+fn draw(sc: &mut SettingsScreen<MemStore>, px: &mut [u16], key: Option<Key>) -> (bool, bool) {
+    let mut back = false;
+    let d = render_with(px, N as u16, N as u16, |s| {
+        let o = sc.frame(s, key);
+        back = o.back;
+        o.damage
+    });
+    (d.is_some(), back)
+}
+
+#[test]
+fn the_screen_draws_whole_first_then_keys_change_values_and_repaint() {
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    assert!(draw(&mut sc, &mut p, None).0);
+    assert!(p.iter().all(|&c| c != 0xDEAD));
+    assert!(!draw(&mut sc, &mut p, None).0, "unchanged: nothing repaints");
+    assert!(draw(&mut sc, &mut p, Some(Key::Left)).0, "the value changed");
+    assert_eq!(sc.settings().value(BRIGHTNESS), 70);
+    assert!(draw(&mut sc, &mut p, Some(Key::Enter)).0);
+    assert_eq!(sc.settings().value(BRIGHTNESS), 80, "Enter steps the focused row forward");
+    draw(&mut sc, &mut p, Some(Key::Down));
+    draw(&mut sc, &mut p, Some(Key::Right));
+    assert_eq!(sc.settings().value(TIMEOUT), 120, "the focus moved down one row and Right stepped it");
+    assert_eq!(draw(&mut sc, &mut p, Some(Key::Back)), (false, true));
+}
+
+#[test]
+fn a_failed_save_says_why_and_the_next_key_clears_it() {
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    sc.settings().store().fail = Some(StoreError::Denied);
+    draw(&mut sc, &mut p, Some(Key::Right));
+    assert!(sc.notice().starts_with("Could not save"), "{}", sc.notice());
+    sc.settings().store().fail = None;
+    draw(&mut sc, &mut p, Some(Key::Down));
+    assert_eq!(sc.notice(), "");
+}
+
+#[test]
+fn a_screen_over_an_unavailable_store_still_draws() {
+    let mut m = MemStore::new();
+    m.fail = Some(StoreError::Unavailable);
+    let mut sc = SettingsScreen::new(Settings::new(m));
+    assert!(sc.notice().contains("not available"));
+    let mut p = px();
+    assert!(draw(&mut sc, &mut p, None).0);
+}
+
+fn reply<'a, P: Payload<'a>>(h: &msg::Header, p: &P) -> Answer {
+    let mut out = [0u8; msg::MSG_MAX];
+    let n = msg::encode_at(p, h.version, h.txn, &mut out).unwrap();
+    out[..n].to_vec().into()
+}
+fn error(h: &msg::Header, code: isize) -> Answer {
+    let mut out = [0u8; msg::MSG_MAX];
+    let h = msg::Header { kind: msg::Kind::Request, ..*h };
+    let n = msg::encode_error(&h, code, &mut out).unwrap();
+    out[..n].to_vec().into()
+}
+
+#[test]
+fn the_system_store_maps_the_services_answers() {
+    let os = MockOs::new();
+    let mut held: Vec<(String, Vec<u8>)> = Vec::new();
+    os.serve(id::SYSTEM, move |_, bytes| {
+        let (h, req) = msg::decode::<system::Request>(bytes).unwrap();
+        match req.unwrap() {
+            system::Request::SettingGet { key } => match held.iter().find(|(k, _)| k == key) {
+                Some((_, v)) => reply(&h, &system::Reply::Setting { value: v }),
+                None => error(&h, lichen_sdk::abi::err::ENOENT),
+            },
+            system::Request::SettingSet { key, .. } if key.starts_with("radio.") => {
+                error(&h, lichen_sdk::abi::err::EROFS)
+            }
+            system::Request::SettingSet { key: "audio.volume", .. } => error(&h, lichen_sdk::abi::err::EPERM),
+            system::Request::SettingSet { key, value } => {
+                held.retain(|(k, _)| k != key);
+                held.push((key.to_string(), value.to_vec()));
+                reply(&h, &system::Reply::SettingSet)
+            }
+            _ => error(&h, lichen_sdk::abi::err::ENOSYS),
+        }
+    });
+    let mut s = Settings::new(SystemStore::connect(&os));
+    assert!(s.available());
+    assert_eq!(s.change(BRIGHTNESS, Dir::Down, false), Ok(70));
+    s.reload();
+    assert_eq!(s.value(BRIGHTNESS), 70);
+    assert_eq!(s.change(2, Dir::Up, false), Err(ChangeError::Store(StoreError::Denied)), "no capability");
+    assert_eq!(get(s.store(), "radio.wifi"), None);
+    assert_eq!(s.store().set("radio.wifi", b"1"), Err(StoreError::ReadOnly));
+}
+
+#[test]
+fn with_no_system_service_the_store_is_unavailable_not_a_hang() {
+    let os = MockOs::new();
+    let mut s = Settings::new(SystemStore::connect(&os));
+    assert!(!s.available());
+    assert_eq!(s.change(BRIGHTNESS, Dir::Down, false), Err(ChangeError::Store(StoreError::Unavailable)));
+}

@@ -17,18 +17,20 @@ step "rustfmt"
 cargo fmt --all -- --check
 
 step "host tests"
-cargo test --locked -q -p lichen-home --target $HOST
+cargo test --locked -q -p lichen-home -p lichen-status -p lichen-settings --target $HOST
 
 step "clippy -D warnings"
-cargo clippy --locked -q -p lichen-home --all-targets --target $HOST --target-dir target/clippy -- -D warnings
-cargo clippy --locked -q -p lichen-home -p lichen-home-app --target $TARGET --target-dir target/clippy -- -D warnings
+cargo clippy --locked -q -p lichen-home -p lichen-status -p lichen-settings --all-targets --target $HOST --target-dir target/clippy -- -D warnings
+cargo clippy --locked -q -p lichen-home -p lichen-home-app -p lichen-status -p lichen-status-app -p lichen-settings -p lichen-settings-app --target $TARGET --target-dir target/clippy -- -D warnings
 
 step "app images, checked by lichen-pack"
-cargo build --locked -q --release -p lichen-home-app
+cargo build --locked -q --release -p lichen-home-app -p lichen-status-app -p lichen-settings-app
 out=$PWD/target/$TARGET/release
-"$SYSROOT_BIN/llvm-objcopy" -O binary "$out/home" "$out/home.bin"
-cargo run --locked -q --manifest-path ../sdk/Cargo.toml -p lichen-pack --target $HOST --target-dir ../sdk/target/pack \
-  -- "$out/home" "$out/home.bin" -o "$out/home.manifest"
+for app in home status settings; do
+  "$SYSROOT_BIN/llvm-objcopy" -O binary "$out/$app" "$out/$app.bin"
+  cargo run --locked -q --manifest-path ../sdk/Cargo.toml -p lichen-pack --target $HOST --target-dir ../sdk/target/pack \
+    -- "$out/$app" "$out/$app.bin" -o "$out/$app.manifest"
+done
 
 step "licences (MIT or Apache-2.0 only)"
 python3 -I ../tools/check_licences.py
