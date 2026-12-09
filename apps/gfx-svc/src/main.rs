@@ -26,8 +26,13 @@ static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).
 
 /// How long the serve loop waits for a request when it has nothing to compose, microseconds.
 const IDLE_WAIT_US: usize = 2_000;
-/// The rights a client's copy of a surface has: map, read and write; never REVOKE, never DUP.
-const CLIENT_RIGHTS: u32 = rights::MAP | rights::READ | rights::WRITE | rights::TRANSFER;
+/// The rights a client's copy of a surface has: map, read and write; never REVOKE, DUP or TRANSFER, so it cannot hand
+/// the surface on.
+const CLIENT_RIGHTS: u32 = rights::MAP | rights::READ | rights::WRITE;
+/// What gfx's own duplicate holds: the client's rights plus TRANSFER, which moving it in the reply needs.
+const DUP_RIGHTS: u32 = CLIENT_RIGHTS | rights::TRANSFER;
+/// IPC_REPLY attempts while the mailbox is full.
+const REPLY_TRIES: usize = 8;
 
 fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
     let mut raw = [0u8; IpcDesc::SIZE];
@@ -56,7 +61,7 @@ impl SurfMem for Shm {
         }
     }
     fn client_handle(&mut self, key: u32) -> Result<u32, isize> {
-        let h = abi::syscall(abi::sys::HANDLE_DUP, key as usize, CLIENT_RIGHTS as usize, 0);
+        let h = abi::syscall(abi::sys::HANDLE_DUP, key as usize, DUP_RIGHTS as usize, 0);
         if h > 0 {
             Ok(h as u32)
         } else {
@@ -128,6 +133,13 @@ impl Disp {
     }
 }
 
+impl Disp {
+    /// Tell the kernel's input routing which process has the focus (0: nobody).
+    fn focus(&self, pid: u32) -> Result<(), isize> {
+        self.call(&display::Request::Focus { pid }).map(|_| ())
+    }
+}
+
 impl Scanout for Disp {
     fn back(&mut self) -> Option<(usize, &mut [u16])> {
         let b = match self.back {
@@ -146,10 +158,30 @@ impl Scanout for Disp {
     }
     fn flip(&mut self, first: u32, rows: u32) -> Result<(), isize> {
         let req = display::Request::Flip { first: first as u16, rows: rows as u16 };
-        self.call(&req)?;
+        // the kernel closes the window before it flips and keeps it closed on a refusal: whatever the answer, the slice
+        // is stale (rev-790 M1); the next BACK opens the window again
         self.back = None;
+        self.call(&req)?;
         Ok(())
     }
+}
+
+/// The header an error answer takes when the request's own could not be read: the caller's call must still end.
+fn fallback_header() -> Header {
+    Header { service: id::GFX, version: gfx::VERSION, kind: abi::msg::Kind::Request, op: 0, len: 0, txn: 0, status: 0 }
+}
+
+/// IPC_REPLY, tried again while core 1's mailbox to the router is full (EAGAIN: the router never saw it, the token is
+/// still live); a few tries, then it counts as undelivered (rev-790 L2).
+fn reply(r: &mut IpcDesc) -> bool {
+    for _ in 0..REPLY_TRIES {
+        match ipc(abi::sys::IPC_REPLY, 0, r, 0) {
+            0 => return true,
+            e if e == abi::err::EAGAIN => abi::yield_now(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Answer one request message in `buf` (`len` bytes) from `d`'s sender; the reply is built in place.
@@ -178,9 +210,14 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
         }
         Ok((h, Err(_))) => msg::encode_error(&h, abi::err::EINVAL, &mut out),
         Err(abi::wire::WireError::Version) => {
-            Header::peek(&buf[..len]).and_then(|h| msg::encode_error(&h, abi::err::ENOTSUP, &mut out))
+            let h = Header::peek(&buf[..len]).unwrap_or_else(|_| fallback_header());
+            msg::encode_error(&h, abi::err::ENOTSUP, &mut out)
         }
-        Err(_) => Header::peek(&buf[..len]).and_then(|h| msg::encode_error(&h, abi::err::EINVAL, &mut out)),
+        // an undecodable header still gets an errno-only answer, or the caller's call never ends (rev-790 L2)
+        Err(_) => {
+            let h = Header::peek(&buf[..len]).unwrap_or_else(|_| fallback_header());
+            msg::encode_error(&h, abi::err::EINVAL, &mut out)
+        }
     };
     let mut r = IpcDesc { reply: d.out_reply, ..IpcDesc::default() };
     if let Ok(n) = n {
@@ -190,7 +227,7 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
             (r.send_handle, r.send_rights) = (hv, CLIENT_RIGHTS);
         }
     }
-    let replied = n.is_ok() && ipc(abi::sys::IPC_REPLY, 0, &mut r, 0) == 0;
+    let replied = n.is_ok() && reply(&mut r);
     let Some((who, rep, hv)) = pending else { return };
     // IPC_REPLY answers 0 also when the kernel handed the lent handle back (the caller was gone, or could not take
     // it): the descriptor has no flag for that, so the handle itself says: a moved handle has left this table, a
@@ -233,6 +270,12 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             Step::Idle => IDLE_WAIT_US,
             Step::Flipped { .. } | Step::Retry(_) => 0,
         };
+        // the input focus moved (a present, the shell's FOCUS, a process gone): the kernel routes keys by it (rev-790 M2)
+        if let Some(pid) = svc.take_focus_change() {
+            if svc.out.focus(pid).is_err() {
+                svc.refocus();
+            }
+        }
         abi::yield_now();
     }
 }

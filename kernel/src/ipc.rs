@@ -598,14 +598,16 @@ pub mod serve {
         }
     }
 
-    /// May the kernel's status screen draw? False once gfx owns the display (#790). True before the hub exists.
+    /// The framebuffer the kernel's status screen draws into: the buffer on the glass, while the kernel owns the screen
+    /// (before gfx, and again after gfx failed); None while gfx owns it (#790). FB0 before the hub exists.
     #[cfg(all(feature = "esp32p4", not(feature = "check")))]
-    pub fn kernel_draws() -> bool {
+    pub fn kernel_screen() -> Option<usize> {
         if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
-            return true;
+            return Some(0);
         }
         // SAFETY: as `request`.
-        lichen_kcore::dispsvc::Control::kernel_draws(&unsafe { hub() }.svc.b.b)
+        let d = &unsafe { hub() }.svc.b.b;
+        lichen_kcore::dispsvc::Control::kernel_draws(d).then(|| lichen_kcore::dispsvc::Control::front(d))
     }
 
     /// A check stage is over (`services::settle`): every parked call is answered EPIPE (core 1 ignores the answers of

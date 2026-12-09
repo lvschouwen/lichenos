@@ -197,7 +197,7 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
     };
     if ok {
         if service == lichen_abi::svc::id::GFX {
-            super::dispsvc::gfx_started(index, pid);
+            super::dispsvc::gfx_started(pid);
         }
         if let Some(v) = svc() {
             v.staged = None;

@@ -140,20 +140,34 @@ fn status(s: &State) -> Status<'static> {
 /// false when it could not be drawn. Leaves the live screen's own state alone.
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))]
 pub(super) fn draw_whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
-    let st = status(state());
+    let s = state();
+    let st = status(s);
     let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
     lichen_gfx::render_screen(&mut f, &st);
-    f.commit()
+    if !f.commit() {
+        return false;
+    }
+    // the cells now match what is drawn, so the live screen goes on from this frame
+    *shown() = lichen_gfx::fields(&st);
+    if s.phase != Phase::Off {
+        s.phase = Phase::Live;
+        let _ = s.refresh.due(now_ms());
+    }
+    true
 }
 
 /// From `serve`, every round.
 pub(super) fn poll() {
     let s = state();
     // gfx owns the display once it asked for a back buffer (#790); the kernel draws again only as the diagnostics frame
-    if s.phase == Phase::Off || !crate::ipc::serve::kernel_draws() {
+    if s.phase == Phase::Off {
         return;
     }
-    super::display::with_live(|fb| step(s, fb));
+    // gfx owns the display once it asked for a back buffer; the kernel draws again, into the buffer on the glass, after
+    // gfx failed (#790)
+    if let Some(front) = crate::ipc::serve::kernel_screen() {
+        super::display::with_front(front, |fb| step(s, fb));
+    }
 }
 
 /// One round with the display running.

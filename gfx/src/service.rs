@@ -10,7 +10,7 @@
 //! - **The back buffer only.** `Scanout::back` is None while a flip is pending (its window is off). A flip names the
 //!   physical rows drawn; the kernel writes them back and points scan-out at the buffer. Nothing here waits.
 //! - **Validation at the boundary:** format must be the panel one, sizes within the screen, damage inside the
-//!   surface (refused, not clipped), ids are the caller's own, and a connection holds `PER_CONN` surfaces at most.
+//!   surface (refused, not clipped), ids are the caller's own, a process (its attested pid, whatever its connections) holds `PER_CONN` surfaces at most, and the last free slot is the shell's.
 use crate::compose::{Compositor, Layout, Rect, SURFACES};
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use lichen_abi::err;
@@ -20,7 +20,9 @@ use lichen_abi::svc::gfx::{
 
 /// Surfaces the service holds: the shm objects it may create at once (`kcore::shm::PER_PROC_OBJECTS`).
 pub const SLOTS: usize = 4;
-/// Surfaces one connection may hold, so one app cannot take the service's room (rev-632 L3).
+/// Surfaces one process may hold, counted by its kernel-attested pid across all its connections, so one app cannot
+/// take the service's room (rev-632 L3, rev-790 M5). The last free slot is kept for the shell (`Caller::shell`), so
+/// children of an app (SPAWN) spreading surfaces over several pids cannot starve Home either.
 pub const PER_CONN: usize = 2;
 /// Surfaces mapped at once (the view's shm windows beside the framebuffer pair).
 pub const MAPPED: usize = 2;
@@ -106,6 +108,8 @@ pub struct Service<M: SurfMem, S: Scanout> {
     next_id: u32,
     /// The process the shell asked to focus that has no shown surface yet: it gets focus at its first present.
     want_focus: Option<u32>,
+    /// The focus pid last handed to `take_focus_change`: None until the first.
+    sent_focus: Option<u32>,
     events: [Option<(u32, Event)>; EVENTS],
     pub mem: M,
     pub out: S,
@@ -118,6 +122,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             slots: [None; SLOTS],
             next_id: 1,
             want_focus: None,
+            sent_focus: None,
             events: [None; EVENTS],
             mem,
             out,
@@ -208,9 +213,12 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             return Err(err::EINVAL);
         }
         let (stride, bytes) = surface_bytes(w, h, format).ok_or(err::EINVAL)?;
-        let mine = self.slots.iter().flatten().filter(|s| s.conn == who.conn).count();
+        let mine = self.slots.iter().flatten().filter(|s| s.pid == who.pid).count();
+        let free = self.slots.iter().filter(|s| s.is_none()).count();
         let slot = self.slots.iter().position(Option::is_none);
-        let (true, Some(slot)) = (mine < PER_CONN, slot) else { return Err(err::ENOSPC) };
+        // the last free slot is the shell's
+        let room = free > 1 || who.shell;
+        let (true, true, Some(slot)) = (mine < PER_CONN, room, slot) else { return Err(err::ENOSPC) };
         let key = self.mem.create(bytes)?;
         let handle = match self.mem.client_handle(key) {
             Ok(h) => h,
@@ -311,6 +319,21 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             Error::NotPermitted => err::EPERM,
             _ => err::EINVAL,
         })
+    }
+
+    /// The input focus changed since the last call: the pid that now has it (0: nobody). The glue sends it to the
+    /// kernel's display service (FOCUS), which routes keys to it; `refocus` re-arms it after a failed send.
+    pub fn take_focus_change(&mut self) -> Option<u32> {
+        let now = self.focus_pid().unwrap_or(0);
+        (self.sent_focus != Some(now)).then(|| {
+            self.sent_focus = Some(now);
+            now
+        })
+    }
+
+    /// The kernel did not take the last focus sent: send it again.
+    pub fn refocus(&mut self) {
+        self.sent_focus = None;
     }
 
     /// One serve round: compose what the back buffer has not seen and queue the flip.

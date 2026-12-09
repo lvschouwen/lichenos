@@ -231,7 +231,7 @@ impl Plan {
     /// entry cannot name a framebuffer, which sits on a 64 KB page, not at a multiple of its size), R+W, never X.
     /// `None` takes the pair away but keeps windows 2-3 reserved, so shm never lands in them and the kernel
     /// re-points the window with one pair write. Refused when the base plan reaches into entry 4 on, when `r` overlaps
-    /// a base entry or an shm window, or is not granule aligned. Atomic. The shm windows left are 2 and 3.
+    /// a base entry or an shm window, or is not granule aligned. Atomic. The shm windows left are 0 and 1.
     pub fn set_fb_window(&mut self, r: Option<Region>, gran: u32) -> Result<(), PlanError> {
         let taken = !self.pair && self.entries[FB_ENTRY..FB_ENTRY + FB_PAIR].iter().any(|e| *e != Entry::OFF);
         if self.used > WINDOW_FIRST || taken {

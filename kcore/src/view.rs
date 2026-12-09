@@ -69,7 +69,7 @@ impl View {
     }
     /// Point the gfx service's framebuffer window (#790, `gfxwin`) at `r`, or take it away (None). Only the two windows
     /// `gfxwin::back_region` can name are accepted (BadRange for any other region), which is the one place PSRAM that
-    /// no grant covers (kernel PSRAM, the framebuffer) enters a view; `gfxwin::apply` refuses every process but gfx.
+    /// no grant covers (kernel PSRAM, the framebuffer) enters a view; `dispsvc::WindowCell::apply_for` gives it to the gfx process only.
     /// Atomic, and the result must pass `view_ok` again.
     pub fn set_fb_window(&mut self, r: Option<Region>) -> Result<(), PlanError> {
         if r.as_ref().is_some_and(|r| !crate::gfxwin::is_window(r)) {

@@ -31,22 +31,33 @@ pub trait Host {
     /// gfx's framebuffer window: onto `buffer`, or closed. Called before the hardware is asked to flip.
     fn window(&mut self, buffer: Option<usize>);
     /// Write back `span` (offset, bytes inside the frame) of `buffer`, point scan-out at it and queue the flip.
-    fn flip(&mut self, buffer: usize, span: (usize, usize)) -> Result<(), isize>;
+    fn flip(&mut self, buffer: usize, span: (usize, usize)) -> Result<(), FlipError>;
     /// Is the engine reading `buffer` now (a queued flip has landed)?
     fn scanning(&mut self, buffer: usize) -> bool;
     /// The process input goes to (None: nobody), for the input service.
     fn focus(&mut self, pid: Option<u32>);
     /// Draw the diagnostics frame into `buffer` and flip to it (the same path as `flip`).
-    fn show_diag(&mut self, buffer: usize) -> Result<(), isize>;
+    fn show_diag(&mut self, buffer: usize) -> Result<(), FlipError>;
+}
+
+/// Why the host did not queue a flip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlipError {
+    /// Nothing changed: scan-out still reads the front buffer.
+    Refused(isize),
+    /// The ring was rewritten but could not be made certain (a write-back failed and the ring could not be put back): the
+    /// engine may read `buffer` at any time, so the flip counts as pending and `scanning` decides (rev-790 L1).
+    Unsure(isize),
 }
 
 /// Who owns the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// Before gfx first asks BACK: the kernel's status screen.
+    /// The kernel's status screen draws, into `front()`: before gfx first asks BACK, and again after gfx failed.
     Kernel,
     Gfx,
-    /// gfx failed for good: the diagnostics frame (shown, or about to be).
+    /// gfx failed for good while it owned the screen: the status screen is being drawn whole into the back buffer and
+    /// flipped; the kernel draws again (`Kernel`) once that flip has landed.
     Diag,
 }
 
@@ -69,6 +80,12 @@ impl WindowCell {
     pub fn set(&self, buffer: Option<usize>) {
         self.want.store(buffer.map_or(0, |b| b as u32 + 1), Release);
         self.seq.fetch_add(1, Release);
+    }
+
+    /// `apply` for process `proc_pid` only when it is the gfx service (`gfx_pid`, 0: none running). Every other process
+    /// is left alone, so the window can only ever reach gfx's own view (rev-790 M4: gated on the pid, not an index).
+    pub fn apply_for(&self, gfx_pid: u32, proc_pid: u32, seen: &AtomicU32, view: &mut View) -> bool {
+        gfx_pid != 0 && proc_pid == gfx_pid && self.apply(seen, view)
     }
 
     /// Core 1, about to run gfx: if the window changed since `seen` (the last sequence applied, plus one, so 0 means
@@ -99,6 +116,8 @@ impl Default for WindowCell {
 pub trait Control {
     /// May the kernel's status screen draw?
     fn kernel_draws(&self) -> bool;
+    /// The buffer on the glass: where the status screen draws.
+    fn front(&self) -> usize;
     fn gfx_up(&mut self);
     fn gfx_down(&mut self, for_good: bool);
     /// One serve round (`DispSvc::step`).
@@ -126,6 +145,9 @@ impl Control for Absent {
     fn kernel_draws(&self) -> bool {
         true
     }
+    fn front(&self) -> usize {
+        0
+    }
     fn gfx_up(&mut self) {}
     fn gfx_down(&mut self, _: bool) {}
     fn step(&mut self) {}
@@ -134,6 +156,9 @@ impl Control for Absent {
 impl<H: Host> Control for DispSvc<H> {
     fn kernel_draws(&self) -> bool {
         DispSvc::kernel_draws(self)
+    }
+    fn front(&self) -> usize {
+        DispSvc::front(self)
     }
     fn gfx_up(&mut self) {
         DispSvc::gfx_up(self)
@@ -155,18 +180,20 @@ pub struct DispSvc<H: Host> {
     owner: Owner,
     /// The diagnostics frame still has to be drawn.
     diag_due: bool,
+    /// gfx is out of restarts: BACK is refused for good.
+    failed: bool,
 }
 
 impl<H: Host> DispSvc<H> {
     pub fn new(host: H) -> Self {
-        DispSvc { host, front: 0, pending: None, window: None, owner: Owner::Kernel, diag_due: false }
+        DispSvc { host, front: 0, pending: None, window: None, owner: Owner::Kernel, diag_due: false, failed: false }
     }
 
     pub fn owner(&self) -> Owner {
         self.owner
     }
 
-    /// May the kernel's status screen draw? Only before gfx owns the display.
+    /// May the kernel's status screen draw (into `front()`)? Before gfx owns the display, and again after it failed.
     pub fn kernel_draws(&self) -> bool {
         self.owner == Owner::Kernel
     }
@@ -188,9 +215,13 @@ impl<H: Host> DispSvc<H> {
         self.window = None;
         self.host.window(None);
         self.host.focus(None);
-        if for_good && self.owner != Owner::Diag {
-            self.owner = Owner::Diag;
-            self.diag_due = true;
+        if for_good {
+            self.failed = true;
+            // gfx never took the screen: the live status screen is already on it, nothing to flip (rev-790 M3)
+            if self.owner == Owner::Gfx {
+                self.owner = Owner::Diag;
+                self.diag_due = true;
+            }
         }
     }
 
@@ -201,26 +232,31 @@ impl<H: Host> DispSvc<H> {
             if self.host.scanning(b) {
                 self.front = b;
                 self.pending = None;
+                // the diagnostics frame is on the glass: the kernel's status screen goes on from it
+                if self.owner == Owner::Diag && !self.diag_due {
+                    self.owner = Owner::Kernel;
+                }
             }
         }
         // the diagnostics frame goes into the back buffer once no flip is in flight; a refusal is tried again
         if self.diag_due && self.pending.is_none() {
             let b = self.front ^ 1;
-            if self.host.show_diag(b).is_ok() {
-                self.diag_due = false;
-                self.pending = Some(b);
+            match self.host.show_diag(b) {
+                Ok(()) | Err(FlipError::Unsure(_)) => {
+                    self.diag_due = false;
+                    self.pending = Some(b);
+                }
+                Err(FlipError::Refused(_)) => {}
             }
         }
     }
 
     fn back(&mut self) -> Result<Reply, isize> {
-        if self.owner == Owner::Diag {
+        if self.failed {
             return Err(err::EBUSY);
         }
-        if self.pending.is_some() {
-            return Err(err::EBUSY);
-        }
-        let b = self.front ^ 1;
+        // the buffer follows the flip state and nothing else (rev-632a L2)
+        let b = gfxwin::back_buffer(self.front, self.pending.is_some()).ok_or(err::EBUSY)?;
         self.owner = Owner::Gfx;
         self.window = Some(b);
         self.host.window(self.window);
@@ -233,7 +269,14 @@ impl<H: Host> DispSvc<H> {
         // closed before the hardware hears of it: from here gfx has no window until it asks again
         self.window = None;
         self.host.window(None);
-        self.host.flip(b, span)?;
+        match self.host.flip(b, span) {
+            Ok(()) => {}
+            Err(FlipError::Refused(e)) => return Err(e),
+            Err(FlipError::Unsure(e)) => {
+                self.pending = Some(b);
+                return Err(e);
+            }
+        }
         self.pending = Some(b);
         Ok(Reply::Flipped)
     }
