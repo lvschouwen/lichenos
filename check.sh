@@ -501,12 +501,15 @@ echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench, kernel-c6-dev and ker
 step "the KCOLD slot image carries the blob its own descriptor names (#793)"
 python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin target/lichen/esp32p4/kernel-kcold-bench.elf
 
-step "every kernel image is either load-ram or flash-only, and the front door agrees (#797, #803)"
-# One list per way an image reaches the badge. ram_run: loaded by RAM, must end inside the bound the ROM's RAM download
-# leaves intact (0x4FF38FC0, #792, #800), so it carries --ram-run below and the load-ram front door accepts it.
-# flash_only: flashed or slot-booted (the stage copies it, so the whole LOAD window holds), carries --prod and no --ram-run,
-# and tools/v3_load_ram_check.py must refuse it. Every kernel image built is in exactly one list: a new or moved profile
-# cannot silently lose its classification, and a list entry that is no longer built is an error too.
+step "every kernel image is either load-ram or flash-only (#797, #803)"
+# One list per way an image is MEANT to reach the badge, whatever its size is today (so a class never flips with a size
+# change). ram_run: loaded by RAM, must end inside the bound the ROM's RAM download leaves intact (0x4FF38FC0, #792, #800):
+# it carries --ram-run below and the load-ram front door (tools/v3_load_ram_check.py) must accept it. flash_only: it starts
+# services, needs its slot, bundle or KCOLD blob, or is the prod/deploy image; it is flashed or slot-booted (the stage
+# copies it, so the whole LOAD window holds), carries --prod and no --ram-run. Every kernel image built is in exactly one
+# list: a new or moved profile cannot silently lose its classification, and a list entry that is no longer built is an
+# error too. That the front door REFUSES a flash-only image is not asserted here: it refuses by size, and a marker in the
+# image for it is a follow-up (prod is refused by test, v3_load_ram_test.py).
 ram_run=(kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-compositor-bench kernel-crash-test kernel-crash-test-late kernel-c6-dev kernel-c6-link-bench)
 flash_only=(kernel kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64)
 in_list() { local k=$1; shift; local x; for x in "$@"; do [ "$x" = "$k" ] && return 0; done; return 1; }
@@ -526,13 +529,9 @@ done
 for k in "${ram_run[@]}"; do
   python3 -I tools/v3_load_ram_check.py target/lichen/esp32p4/$k.bin >/dev/null 2>&1 || { echo "ram_run image $k is refused by the load-ram front door" >&2; class_bad=1; }
 done
-for k in "${flash_only[@]}"; do
-  rc=0; python3 -I tools/v3_load_ram_check.py target/lichen/esp32p4/$k.bin >/dev/null 2>&1 || rc=$?
-  [ $rc -eq 1 ] || { echo "flash_only image $k must be refused by the load-ram front door (exit 1, got $rc)" >&2; class_bad=1; }
-done
 # every mismatch is reported before the gate stops, so one run shows the whole picture
 [ $class_bad -eq 0 ] || exit 1
-echo "image classes: ${#ram_run[@]} load-ram, ${#flash_only[@]} flash-only, each built image in exactly one; the front door agrees"
+echo "image classes: ${#ram_run[@]} load-ram, ${#flash_only[@]} flash-only, each built image in exactly one; the front door accepts every load-ram image"
 
 step "image check (RAM-only, inside the limits), both profiles"
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
