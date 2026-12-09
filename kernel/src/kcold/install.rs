@@ -121,6 +121,9 @@ fn install(l: &mut Link, psram_up: bool) -> Outcome {
         Err(why) => return Outcome::Refused(why),
     };
     let Some((i, e)) = pma::kcold_lock(BASE as u32, palloc::KCOLD.1 as u64) else {
+        // verified but never locked: it stays writable, so it does not stay readable code either
+        // SAFETY: the region is still unlocked kernel PSRAM, `n` bytes of it were just placed.
+        unsafe { core::slice::from_raw_parts_mut(BASE as *mut u8, n) }.fill(0);
         return Outcome::Refused("no lock for the region");
     };
     hw::pma::write(i, e.cfg, e.addr);
