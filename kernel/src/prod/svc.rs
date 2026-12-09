@@ -214,6 +214,10 @@ fn end(e: Ended, name: &str) {
     match e {
         Ended::Restarting(lichen_abi::svc::id::GFX) => super::dispsvc::gfx_ended(false),
         Ended::Failed { service: lichen_abi::svc::id::GFX, .. } => super::dispsvc::gfx_ended(true),
+        // the block service follows fs: its pid has no access while fs is down, and a restart finds nothing staged (#630)
+        Ended::Restarting(lichen_abi::svc::id::FS) | Ended::Failed { service: lichen_abi::svc::id::FS, .. } => {
+            super::blk::fs_ended()
+        }
         _ => {}
     }
     match e {
@@ -272,6 +276,9 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
     if ok {
         if service == lichen_abi::svc::id::GFX {
             super::dispsvc::gfx_started(pid);
+        }
+        if service == lichen_abi::svc::id::FS {
+            super::blk::fs_started(pid);
         }
         if let Some(v) = svc() {
             v.staged = None;

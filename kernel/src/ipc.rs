@@ -82,7 +82,10 @@ type Svc = Echo;
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 type Svc = lichen_kcore::svcpair::Pair<
     lichen_kcore::inputipc::InputIpc<lichen_kcore::keymap::Badge, INPUT_CLIENTS>,
-    lichen_kcore::svcpair::Pair<crate::prod::system::SystemHub, crate::prod::dispsvc::Display>,
+    lichen_kcore::svcpair::Pair<
+        crate::prod::system::SystemHub,
+        lichen_kcore::svcpair::Pair<crate::prod::dispsvc::Display, crate::prod::blk::Blk>,
+    >,
 >;
 /// Processes that may use the input service at once.
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
@@ -95,7 +98,10 @@ fn new_svc() -> Svc {
 fn new_svc() -> Svc {
     lichen_kcore::svcpair::Pair::new(
         lichen_kcore::inputipc::InputIpc::new(lichen_kcore::keymap::Badge),
-        lichen_kcore::svcpair::Pair::new(crate::prod::system::SystemHub, crate::prod::dispsvc::new_display()),
+        lichen_kcore::svcpair::Pair::new(
+            crate::prod::system::SystemHub,
+            lichen_kcore::svcpair::Pair::new(crate::prod::dispsvc::new_display(), crate::prod::blk::new()),
+        ),
     )
 }
 /// Uninitialised in .bss (the router's const form is not all zero bytes, it would take 1.2 KB of the loaded image):
@@ -593,7 +599,7 @@ pub mod serve {
     )]
     pub fn display<R>(f: impl FnOnce(&mut crate::prod::dispsvc::Display) -> R) -> R {
         // SAFETY: as `request`; the reference ends with `f`.
-        f(&mut unsafe { hub() }.svc.b.b)
+        f(&mut unsafe { hub() }.svc.b.b.a)
     }
 
     /// From the serve loop: the display service lands a flip and draws the diagnostics frame when due (#790). Nothing
@@ -602,7 +608,7 @@ pub mod serve {
     pub fn display_poll() {
         if HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
             // SAFETY: as `request`.
-            lichen_kcore::dispsvc::Control::step(&mut unsafe { hub() }.svc.b.b);
+            lichen_kcore::dispsvc::Control::step(&mut unsafe { hub() }.svc.b.b.a);
         }
     }
 
@@ -614,7 +620,7 @@ pub mod serve {
             return Some(0);
         }
         // SAFETY: as `request`.
-        let d = &unsafe { hub() }.svc.b.b;
+        let d = &unsafe { hub() }.svc.b.b.a;
         lichen_kcore::dispsvc::Control::kernel_draws(d).then(|| lichen_kcore::dispsvc::Control::front(d))
     }
 
