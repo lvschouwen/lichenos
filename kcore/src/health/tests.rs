@@ -351,3 +351,46 @@ mod cadence {
         assert!(!h.may_confirm_good(12_000 + 1_000_000));
     }
 }
+
+/// #630: the card never enters the window. fs is one service of the table (gfx, fs, then Home as a core app's key): it is
+/// alive when its process runs, whether it answers a request with data, ENODEV (no card) or EIO (a bad card), because the
+/// window is fed by the supervisor's Running state alone and has no input for the card. Only a fs that is not running
+/// (restarting) or failed for good (a crash loop, out of restarts) holds GOOD back, like any other service: a broken
+/// image rolls back, a missing or bad card does not.
+#[test]
+fn a_card_that_is_absent_or_bad_never_holds_good_back_but_a_dead_fs_does() {
+    const GFX: usize = 0;
+    const FS: usize = 1;
+    const HOME: usize = 2;
+    let run = |fs: &dyn Fn(&mut Health, u64)| {
+        let mut h = Health::new(3);
+        for i in [GFX, FS, HOME] {
+            h.bound(i, 0);
+        }
+        let mut t = 1_000;
+        while t <= 10_000 {
+            h.alive(GFX, t);
+            h.alive(HOME, t);
+            fs(&mut h, t);
+            t += 1_000;
+        }
+        h.may_confirm_good(10_000)
+    };
+    // fs running with no card, or with a card that fails every request: the same ticks, GOOD at 10 s
+    assert!(run(&|h, t| h.alive(FS, t)), "no card or a bad card is a running fs");
+    // fs restarting once (a crash) in the window starts its window again: no GOOD at 10 s, GOOD a window later
+    assert!(!run(&|h, t| {
+        if t == 5_000 {
+            h.restarting(FS);
+            h.bound(FS, t);
+        }
+        h.alive(FS, t)
+    }));
+    // out of restarts: never
+    assert!(!run(&|h, t| {
+        if t == 5_000 {
+            h.failed(FS)
+        }
+        h.alive(FS, t)
+    }));
+}
