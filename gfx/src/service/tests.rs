@@ -1,0 +1,305 @@
+//! The service core against fakes of the two machine traits (#790).
+use super::*;
+use crate::frame::to_phys;
+use lichen_abi::svc::gfx::Rect as WRect;
+use std::collections::HashMap;
+use std::vec;
+use std::vec::Vec;
+
+#[derive(Default)]
+struct Mem {
+    objs: HashMap<u32, Vec<u16>>,
+    mapped: Vec<u32>,
+    next: u32,
+    revoked: Vec<u32>,
+    /// refuse creates past this many bytes (a pool of a fixed size)
+    limit: usize,
+    max_mapped: usize,
+}
+
+impl SurfMem for Mem {
+    fn create(&mut self, bytes: u32) -> Result<u32, isize> {
+        let used: usize = self.objs.values().map(|v| v.len() * 2).sum();
+        if used + bytes as usize > self.limit {
+            return Err(err::ENOMEM);
+        }
+        self.next += 1;
+        self.objs.insert(self.next, vec![0; bytes as usize / 2]);
+        Ok(self.next)
+    }
+    fn client_handle(&mut self, key: u32) -> Result<u32, isize> {
+        Ok(key + 1000)
+    }
+    fn map(&mut self, key: u32) -> Result<(), isize> {
+        if self.mapped.len() >= MAPPED {
+            return Err(err::ENOSPC);
+        }
+        assert!(self.objs.contains_key(&key));
+        self.mapped.push(key);
+        self.max_mapped = self.max_mapped.max(self.mapped.len());
+        Ok(())
+    }
+    fn unmap(&mut self, key: u32) {
+        self.mapped.retain(|k| *k != key);
+    }
+    fn pixels(&self, key: u32) -> Option<&[u16]> {
+        self.mapped.contains(&key).then(|| &self.objs[&key][..])
+    }
+    fn destroy(&mut self, key: u32) {
+        self.mapped.retain(|k| *k != key);
+        self.objs.remove(&key);
+        self.revoked.push(key);
+    }
+}
+
+struct Out {
+    bufs: [Vec<u16>; 2],
+    front: usize,
+    pending: Option<usize>,
+    flips: Vec<(u32, u32)>,
+    refuse: bool,
+}
+
+impl Out {
+    fn new() -> Out {
+        let b = || vec![0xDEAD; (WIDTH * HEIGHT) as usize];
+        Out { bufs: [b(), b()], front: 0, pending: None, flips: vec![], refuse: false }
+    }
+    fn land(&mut self) {
+        if let Some(b) = self.pending.take() {
+            self.front = b;
+        }
+    }
+}
+
+impl Scanout for Out {
+    fn back(&mut self) -> Option<(usize, &mut [u16])> {
+        let b = self.front ^ 1;
+        self.pending.is_none().then(|| (b, &mut self.bufs[b][..]))
+    }
+    fn flip(&mut self, first: u32, rows: u32) -> Result<(), isize> {
+        if self.refuse {
+            return Err(err::EBUSY);
+        }
+        assert!(self.pending.is_none(), "a flip while one is pending");
+        assert!(rows > 0 && first + rows <= HEIGHT);
+        self.flips.push((first, rows));
+        self.pending = Some(self.front ^ 1);
+        Ok(())
+    }
+}
+
+fn service() -> Service<Mem, Out> {
+    Service::new(Mem { limit: 4 << 20, ..Mem::default() }, Out::new())
+}
+
+const A: Caller = Caller { conn: 1, pid: 10, shell: false };
+const B: Caller = Caller { conn: 2, pid: 20, shell: false };
+
+fn create(s: &mut Service<Mem, Out>, who: Caller, w: u16, h: u16) -> (u32, u32) {
+    let (rep, handle) =
+        s.call(who, Request::SurfaceCreate { width: w, height: h, format: PixelFormat::Rgb565Panel }).unwrap();
+    let Reply::Surface(info) = rep else { panic!("{rep:?}") };
+    (info.surface, handle.expect("a handle travels with the reply"))
+}
+
+/// Fill the whole surface (panel order) with `c`, damage and present it.
+fn paint(s: &mut Service<Mem, Out>, who: Caller, id: u32, c: u16) {
+    let slot = s.slots.iter().flatten().find(|x| x.id == id).copied().unwrap();
+    s.mem.objs.get_mut(&slot.key).unwrap().fill(c);
+    s.call(who, Request::Damage { surface: id, rect: WRect { x: 0, y: 0, w: slot.w, h: slot.h } }).unwrap();
+    s.call(who, Request::Present { surface: id }).unwrap();
+}
+
+fn at(out: &Out, buf: usize, x: u32, y: u32) -> u16 {
+    let (c, r) = to_phys(x, y);
+    out.bufs[buf][(r * WIDTH + c) as usize]
+}
+
+#[test]
+fn a_surface_is_composed_into_the_back_buffer_and_flipped() {
+    let mut s = service();
+    let (id, handle) = create(&mut s, A, 100, 80);
+    assert_eq!(handle, 1001);
+    paint(&mut s, A, id, 0x1234);
+    // both buffers start damaged whole: the first compose paints the screen
+    assert_eq!(s.step(), Step::Flipped { rows: 720 });
+    assert_eq!(at(&s.out, 1, 0, 0), 0x1234);
+    assert_eq!(at(&s.out, 1, 99, 79), 0x1234);
+    assert_eq!(at(&s.out, 1, 100, 0), 0, "outside the surface: the background");
+    // a flip is pending: the back buffer is off, nothing more is composed
+    assert_eq!(s.step(), Step::Idle);
+    s.out.land();
+    assert_eq!(s.step(), Step::Flipped { rows: 720 }, "the other buffer catches up");
+    s.out.land();
+    assert_eq!(s.step(), Step::Idle);
+    assert!(s.mem.mapped.is_empty(), "no mapping is kept between steps");
+    // now only the changed columns: logical x 0..100 are physical rows 620..720
+    paint(&mut s, A, id, 0x4321);
+    assert_eq!(s.step(), Step::Flipped { rows: 100 });
+    assert_eq!(s.out.flips.last(), Some(&(WIDTH - 100, 100)));
+    assert_eq!(at(&s.out, 1, 50, 50), 0x4321);
+    s.out.land();
+    assert_eq!(s.step(), Step::Flipped { rows: 100 });
+    assert_eq!(at(&s.out, 0, 50, 50), 0x4321);
+}
+
+#[test]
+fn three_surfaces_compose_through_two_windows() {
+    let mut s = service();
+    let mut ids = vec![];
+    for (who, c) in [(A, 0x1111u16), (A, 0x2222), (B, 0x3333)] {
+        let (id, _) = create(&mut s, who, 200, 200);
+        ids.push((who, id, c));
+    }
+    for &(who, id, c) in &ids {
+        // each one offset so all three overlap and show
+        paint(&mut s, who, id, c);
+    }
+    for (k, &(_, id, _)) in ids.iter().enumerate() {
+        let slot = s.slots.iter().flatten().find(|x| x.id == id).copied().unwrap();
+        s.comp.place(slot.comp, slot.conn, (k as i32) * 50, 0).unwrap();
+    }
+    assert!(matches!(s.step(), Step::Flipped { .. }));
+    assert!(s.mem.max_mapped <= MAPPED, "never more than {MAPPED} mapped, saw {}", s.mem.max_mapped);
+    // topmost (B's, at x 100..300) wins where it covers; below it the next
+    assert_eq!(at(&s.out, 1, 150, 10), 0x3333);
+    assert_eq!(at(&s.out, 1, 75, 10), 0x2222);
+    assert_eq!(at(&s.out, 1, 10, 10), 0x1111);
+}
+
+#[test]
+fn a_mapping_refusal_retries_and_keeps_the_damage() {
+    let mut s = service();
+    let (id, _) = create(&mut s, A, 50, 50);
+    paint(&mut s, A, id, 7);
+    s.mem.mapped = vec![900, 901]; // both windows taken by someone else
+    assert_eq!(s.step(), Step::Retry(err::ENOSPC));
+    assert!(s.out.flips.is_empty());
+    s.mem.mapped.clear();
+    assert!(matches!(s.step(), Step::Flipped { .. }));
+}
+
+#[test]
+fn a_refused_flip_keeps_the_damage_too() {
+    let mut s = service();
+    let (id, _) = create(&mut s, A, 50, 50);
+    paint(&mut s, A, id, 7);
+    s.out.refuse = true;
+    assert_eq!(s.step(), Step::Retry(err::EBUSY));
+    s.out.refuse = false;
+    assert!(matches!(s.step(), Step::Flipped { .. }));
+}
+
+#[test]
+fn requests_are_validated_at_the_boundary() {
+    let mut s = service();
+    let mk = |w, h, format| Request::SurfaceCreate { width: w, height: h, format };
+    assert_eq!(s.call(A, mk(100, 100, PixelFormat::Rgb565)).unwrap_err(), err::EINVAL, "upright is refused");
+    assert_eq!(s.call(A, mk(721, 10, PixelFormat::Rgb565Panel)).unwrap_err(), err::EINVAL);
+    assert_eq!(s.call(A, mk(10, 721, PixelFormat::Rgb565Panel)).unwrap_err(), err::EINVAL);
+    let (id, _) = create(&mut s, A, 100, 50);
+    let dmg = |surface, x, y, w, h| Request::Damage { surface, rect: WRect { x, y, w, h } };
+    assert!(s.call(A, dmg(id, 99, 49, 1, 1)).is_ok());
+    for bad in [dmg(id, 0, 0, 101, 50), dmg(id, 0, 0, 100, 51), dmg(id, 100, 0, 1, 1)] {
+        assert_eq!(s.call(A, bad).unwrap_err(), err::EINVAL, "{bad:?}");
+    }
+    // another connection's id is no id at all
+    assert_eq!(s.call(B, dmg(id, 0, 0, 1, 1)).unwrap_err(), err::ENOENT);
+    assert_eq!(s.call(B, Request::Present { surface: id }).unwrap_err(), err::ENOENT);
+    assert_eq!(s.call(B, Request::SurfaceRelease { surface: id }).unwrap_err(), err::ENOENT);
+    assert_eq!(s.call(A, Request::Present { surface: id + 99 }).unwrap_err(), err::ENOENT);
+}
+
+#[test]
+fn a_connection_holds_per_conn_surfaces_and_the_service_holds_slots() {
+    let mut s = service();
+    create(&mut s, A, 10, 10);
+    create(&mut s, A, 10, 10);
+    let r = s.call(A, Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel });
+    assert_eq!(r.unwrap_err(), err::ENOSPC, "a third for one connection");
+    create(&mut s, B, 10, 10);
+    let c = Caller { conn: 3, pid: 30, shell: false };
+    create(&mut s, c, 10, 10);
+    let d = Caller { conn: 4, pid: 40, shell: false };
+    assert_eq!(
+        s.call(d, Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel }).unwrap_err(),
+        err::ENOSPC
+    );
+}
+
+#[test]
+fn the_size_comes_from_the_memory_not_from_an_assumed_pool() {
+    let mut s = service();
+    s.mem.limit = 16 * 1024; // the small SHM pool of today
+    let r = s.call(A, Request::SurfaceCreate { width: 400, height: 400, format: PixelFormat::Rgb565Panel });
+    assert_eq!(r.unwrap_err(), err::ENOMEM, "the memory says no and nothing is left half made");
+    assert!(s.slots.iter().all(Option::is_none) && s.mem.objs.is_empty());
+    assert!(s.call(A, Request::SurfaceCreate { width: 60, height: 60, format: PixelFormat::Rgb565Panel }).is_ok());
+}
+
+#[test]
+fn release_and_peer_close_revoke_the_memory() {
+    let mut s = service();
+    let (a1, _) = create(&mut s, A, 10, 10);
+    let (_, _) = create(&mut s, A, 10, 10);
+    let (b1, _) = create(&mut s, B, 10, 10);
+    s.call(A, Request::SurfaceRelease { surface: a1 }).unwrap();
+    assert_eq!(s.mem.revoked.len(), 1);
+    s.peer_closed(A.conn);
+    assert_eq!(s.mem.revoked.len(), 2);
+    assert!(s.slots.iter().flatten().all(|x| x.conn == B.conn));
+    assert_eq!(s.call(B, Request::Present { surface: b1 }).map(|r| r.0), Ok(Reply::Presented { frame: 1 }));
+    // lost notices: whoever is not vouched for goes
+    s.peer_lost(|_| false);
+    assert!(s.slots.iter().all(Option::is_none));
+    assert!(s.mem.objs.is_empty(), "every object was destroyed");
+}
+
+#[test]
+fn events_are_pulled_one_at_a_time_by_their_connection() {
+    let mut s = service();
+    let (id, _) = create(&mut s, A, 10, 10);
+    assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(None));
+    let ev = Event::Configure { surface: id, width: 8, height: 8 };
+    assert_eq!(s.push_event(A.conn, ev), Some(A.conn));
+    assert_eq!(s.push_event(A.conn, Event::Close { surface: id }), Some(A.conn));
+    assert_eq!(s.call(B, Request::EventPoll).unwrap().0, Reply::Event(None), "not B's");
+    assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(Some(ev)));
+    assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(Some(Event::Close { surface: id })));
+    assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(None));
+    assert_eq!(s.push_event(A.conn, Event::Close { surface: 999 }), None, "no such surface");
+}
+
+#[test]
+fn focus_follows_the_first_surface_and_only_the_shell_moves_it() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 100, 100);
+    paint(&mut s, A, a, 1);
+    let (b, _) = create(&mut s, B, 100, 100);
+    paint(&mut s, B, b, 2);
+    assert_eq!(s.focus_pid(), Some(A.pid), "B created and presented later and did not take it");
+    assert_eq!(s.focus_to(false, B.conn, b), Err(err::EPERM));
+    assert_eq!(s.focus_pid(), Some(A.pid));
+    s.focus_to(true, B.conn, b).unwrap();
+    assert_eq!(s.focus_pid(), Some(B.pid));
+    s.peer_closed(B.conn);
+    assert_eq!(s.focus_pid(), Some(A.pid), "inherited when the holder goes");
+}
+
+#[test]
+fn display_info_describes_the_panel() {
+    let mut s = service();
+    let Reply::Display(d) = s.call(A, Request::DisplayInfo).unwrap().0 else { panic!() };
+    assert_eq!((d.width, d.height, d.format), (720, 720, PixelFormat::Rgb565Panel));
+}
+
+#[test]
+fn damage_rows_mirror_the_columns() {
+    let mut d = crate::compose::Damage::EMPTY;
+    assert_eq!(damage_rows(&d), None);
+    d.add(Rect::new(0, 0, 100, 5));
+    assert_eq!(damage_rows(&d), Some((620, 100)));
+    d.add(Rect::new(700, 0, 20, 5));
+    assert_eq!(damage_rows(&d), Some((0, 720)), "the union of both");
+}

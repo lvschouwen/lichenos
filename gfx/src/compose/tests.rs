@@ -613,7 +613,8 @@ fn passes_of_two_surfaces_paint_what_one_compose_paints() {
         }
         (c, ids)
     };
-    let pics: Vec<Vec<u16>> = rects.iter().enumerate().map(|(i, r)| picture(r.w, r.h, 0x1000 * (i as u16 + 1))).collect();
+    let pics: Vec<Vec<u16>> =
+        rects.iter().enumerate().map(|(i, r)| picture(r.w, r.h, 0x1000 * (i as u16 + 1))).collect();
     let (mut one, ids) = build();
     let (mut many, _) = build();
     let (mut a, mut b) = (vec![SENTINEL; (WIDTH * HEIGHT) as usize], vec![SENTINEL; (WIDTH * HEIGHT) as usize]);
