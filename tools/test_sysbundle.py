@@ -151,7 +151,7 @@ class HealthGate(unittest.TestCase):
 
 
 class ProdBundle(unittest.TestCase):
-    """#803, #787: the prod system bundle is gfx-svc and Home, pinned; its table needs the health gate in the image."""
+    """#803, #787, #630: the prod system bundle is gfx-svc, fs-svc and Home, pinned; its table needs the health gate."""
 
     ROOT = pathlib.Path(__file__).resolve().parent.parent
     SPEC = ROOT / "apps" / "sys-prod.json"
@@ -159,12 +159,13 @@ class ProdBundle(unittest.TestCase):
     def spec(self):
         return json.loads(self.SPEC.read_text())
 
-    def test_the_prod_bundle_is_the_gfx_service_then_home(self):
+    def test_the_prod_bundle_is_the_gfx_and_fs_services_then_home(self):
         self.assertEqual(
             self.spec()["images"],
             [
                 dict(elf="sys-gfx-svc.elf", role="service", service=4, window="system", place=1, restart="backoff"),
-                dict(elf="sys-lichen-home-app.elf", role="coreapp", window="system", place=0, restart="never"),
+                dict(elf="sys-fs-svc.elf", role="service", service=3, window="system", place=0, restart="backoff"),
+                dict(elf="sys-lichen-home-app.elf", role="coreapp", window="system", place=2, restart="never"),
             ],
         )
 
@@ -179,7 +180,7 @@ class ProdBundle(unittest.TestCase):
 
     def table(self):
         d = pathlib.Path(tempfile.mkdtemp())
-        for e, name in zip(self.spec()["images"], ("gfx-svc", "Home")):
+        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "Home")):
             (d / e["elf"]).write_bytes(elf(e["place"], manifest(name)))
         (d / "spec.json").write_text(json.dumps(self.spec()))
         imgs = sb.load_images(d / "spec.json", d)
@@ -188,9 +189,10 @@ class ProdBundle(unittest.TestCase):
 
     def test_the_generator_accepts_the_prod_spec_and_the_table_has_the_service_then_the_core_app(self):
         t, _ = self.table()
-        self.assertEqual(sb.table_roles(t), [1, 0])
+        self.assertEqual(sb.table_roles(t), [1, 1, 0])
         self.assertEqual(t[12:16], b"gfx-")
-        self.assertEqual(t[96:100], b"Home")
+        self.assertEqual(t[96:100], b"fs-s")
+        self.assertEqual(t[180:184], b"Home")
 
     def test_a_prod_image_with_that_table_needs_the_gate(self):
         t, d = self.table()

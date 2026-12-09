@@ -41,6 +41,11 @@ MEMORY {
   KCOLD  (rx)  : ORIGIN = 0x48240000, LENGTH = 0x40000
 }
 SECTIONS {
+  /* Cold kernel code (#793): placed at its PSRAM address, never loaded as part of the image. Entry points first (they are
+     the call table's targets, kcold::Table), then everything else a cold function has in `.kcold.text.*`. This statement comes before `.text` so that the
+     cold globs below, when kernel/build.rs adds them (slot-boot images with the block service, #630), take their `.text.*`
+     input sections before `.text` can. The `.kcold.*` names do not start with `.text.`, so they never clashed. */
+  .text.kcold : ALIGN(4) { _kcold_start = .; KEEP(*(.kcold.entry .kcold.entry.*)) *(.kcold.text .kcold.text.*) . = ALIGN(4); _kcold_end = .; } > KCOLD
   /* .text.ram: code that must stay in internal RAM even if the rest later moves (cache maintenance, platform psram/map.rs); it
      goes right after the entry code so .text.boot keeps ORIGIN(LOAD), and its range is marked for tools/check_image.py */
   .text : { _load_start = .; KEEP(*(.text.boot)) _ram_text_start = .; *(.text.ram .text.ram.*) _ram_text_end = .; *(.text.trap) *(.text .text.*) } > LOAD
@@ -56,10 +61,6 @@ SECTIONS {
   .stack (NOLOAD) : ALIGN(16) { . += 16K; _stack_top = .; . += 4K; _trap_stack_top = .; . += 2K; _fault_stack_top = .; } > NOLOAD
   /* Core 1 (#612 checkpoint 3): its own kernel, trap and fault stacks; _start1 and nested_trap pick them by mhartid. */
   .stack1 (NOLOAD) : ALIGN(16) { . += 8K; _stack1_top = .; . += 4K; _trap_stack1_top = .; . += 2K; _fault_stack1_top = .; _noload_end = .; } > NOLOAD
-  /* Cold kernel code (#793): placed at its PSRAM address, never loaded as part of the image. Entry points first (they are
-     the call table's targets, kcold::Table), then everything else a cold function has in `.kcold.text.*`. The input names must not start with `.text.`: the `.text` output section above takes
-     every `.text.*` first. */
-  .text.kcold : ALIGN(4) { _kcold_start = .; KEEP(*(.kcold.entry .kcold.entry.*)) *(.kcold.text .kcold.text.*) . = ALIGN(4); _kcold_end = .; } > KCOLD
   /* U data page for the stubs (#612): the first data slot of the plan (0x4FF70000), 4 KB of it, check images only: in
      prod the section is empty (#662b; tools/check_image.py --prod fails a prod image that has anything in the slots). */
   .udata 0x4FF70000 (NOLOAD) : { _udata = .; . += DEFINED(__lichen_check) ? 4K : 0; _eudata = .; } > NOLOAD
