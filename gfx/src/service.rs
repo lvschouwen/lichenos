@@ -39,6 +39,8 @@ pub trait SurfMem {
     /// Map the object for reading (one of `MAPPED` windows); ENOSPC when none is free.
     fn map(&mut self, key: u32) -> Result<(), isize>;
     fn unmap(&mut self, key: u32);
+    /// Close a client handle from `client_handle` that never reached the client.
+    fn close_handle(&mut self, handle: u32);
     /// The mapped pixels, None when not mapped.
     fn pixels(&self, key: u32) -> Option<&[u16]>;
     /// Revoke every client mapping and free the object.
@@ -145,6 +147,20 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
                 Ok((Reply::Presented { frame }, None))
             }
             Request::EventPoll => Ok((Reply::Event(self.pop_event(who.conn)), None)),
+        }
+    }
+
+    /// The reply to `call` could not be delivered (IPC_REPLY failed, or the message could not be encoded): the client
+    /// handle that was to travel with it is closed, and a surface the reply announced is released, so a client that
+    /// disconnects mid-create cannot exhaust the handle table or the surface slots.
+    pub fn undelivered(&mut self, who: Caller, reply: &Reply, handle: Option<u32>) {
+        if let Some(h) = handle {
+            self.mem.close_handle(h);
+        }
+        if let Reply::Surface(info) = reply {
+            if let Some(i) = self.find(who.conn, info.surface) {
+                self.drop_slot(i);
+            }
         }
     }
 

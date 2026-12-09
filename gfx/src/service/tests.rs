@@ -12,6 +12,8 @@ struct Mem {
     mapped: Vec<u32>,
     next: u32,
     revoked: Vec<u32>,
+    /// client handles handed out and not closed
+    open_handles: Vec<u32>,
     /// refuse creates past this many bytes (a pool of a fixed size)
     limit: usize,
     max_mapped: usize,
@@ -28,7 +30,11 @@ impl SurfMem for Mem {
         Ok(self.next)
     }
     fn client_handle(&mut self, key: u32) -> Result<u32, isize> {
+        self.open_handles.push(key + 1000);
         Ok(key + 1000)
+    }
+    fn close_handle(&mut self, handle: u32) {
+        self.open_handles.retain(|h| *h != handle);
     }
     fn map(&mut self, key: u32) -> Result<(), isize> {
         if self.mapped.len() >= MAPPED {
@@ -302,4 +308,24 @@ fn damage_rows_mirror_the_columns() {
     assert_eq!(damage_rows(&d), Some((620, 100)));
     d.add(Rect::new(700, 0, 20, 5));
     assert_eq!(damage_rows(&d), Some((0, 720)), "the union of both");
+}
+
+#[test]
+fn an_undelivered_create_reply_closes_its_handle_and_frees_the_surface() {
+    let mut s = service();
+    let req = Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel };
+    // many clients that vanish mid-create must not exhaust anything
+    for conn in 1..=50u32 {
+        let who = Caller { conn, pid: conn, shell: false };
+        let (rep, handle) = s.call(who, req).unwrap();
+        assert_eq!(s.mem.open_handles.len(), 1);
+        s.undelivered(who, &rep, handle);
+        assert!(s.mem.open_handles.is_empty(), "handle leaked for client {conn}");
+        assert!(s.slots.iter().all(Option::is_none), "surface kept for client {conn}");
+        assert!(s.mem.objs.is_empty(), "memory kept for client {conn}");
+    }
+    // a delivered reply keeps both
+    let (rep, handle) = s.call(A, req).unwrap();
+    assert!(handle.is_some() && matches!(rep, Reply::Surface(_)));
+    assert_eq!(s.mem.open_handles.len(), 1);
 }

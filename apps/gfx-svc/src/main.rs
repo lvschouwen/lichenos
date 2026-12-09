@@ -78,6 +78,9 @@ impl SurfMem for Shm {
             *m = None;
         }
     }
+    fn close_handle(&mut self, handle: u32) {
+        abi::syscall(abi::sys::HANDLE_CLOSE, handle as usize, 0, 0);
+    }
     fn pixels(&self, key: u32) -> Option<&[u16]> {
         let (_, addr, len) = self.maps.iter().flatten().find(|m| m.0 == key).copied()?;
         // SAFETY: `addr..addr + len` is a window SHM_MAP just gave this process, read-only, mapped until `unmap`
@@ -152,17 +155,24 @@ impl Scanout for Disp {
 /// Answer one request message in `buf` (`len` bytes) from `d`'s sender; the reply is built in place.
 fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX], len: usize) {
     let mut out = [0u8; MSG_MAX];
-    let mut handle = None;
+    // what `call` answered, kept until the reply is known to be delivered (`Service::undelivered`)
+    let mut pending: Option<(Caller, gfx::Reply, Option<u32>)> = None;
     let n = match msg::decode::<gfx::Request>(&buf[..len]) {
         Ok((h, Ok(req))) => {
             // the shell capability is never granted yet: no wire op raises focus for a client (#633 inc 2)
             let who = Caller { conn: d.out_badge, pid: d.out_pid, shell: false };
             match svc.call(who, req) {
-                Ok((rep, hv)) => {
-                    handle = hv;
-                    msg::encode_at(&rep, h.version, h.txn, &mut out)
-                        .or_else(|_| msg::encode_error(&h, abi::err::EIO, &mut out))
-                }
+                Ok((rep, hv)) => match msg::encode_at(&rep, h.version, h.txn, &mut out) {
+                    Ok(n) => {
+                        pending = Some((who, rep, hv));
+                        Ok(n)
+                    }
+                    Err(_) => {
+                        // no reply can carry the handle: close it and free the surface
+                        svc.undelivered(who, &rep, hv);
+                        msg::encode_error(&h, abi::err::EIO, &mut out)
+                    }
+                },
                 Err(code) => msg::encode_error(&h, code, &mut out),
             }
         }
@@ -176,11 +186,15 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
     if let Ok(n) = n {
         r.send_ptr = out.as_ptr() as u32;
         r.send_len = n as u32;
-        if let Some(hv) = handle {
+        if let Some((_, _, Some(hv))) = pending {
             (r.send_handle, r.send_rights) = (hv, CLIENT_RIGHTS);
         }
     }
-    let _ = ipc(abi::sys::IPC_REPLY, 0, &mut r, 0);
+    let sent = n.is_ok() && ipc(abi::sys::IPC_REPLY, 0, &mut r, 0) == 0;
+    if let (false, Some((who, rep, hv))) = (sent, pending) {
+        // the client went away or the reply was refused: its handle is still ours
+        svc.undelivered(who, &rep, hv);
+    }
 }
 
 #[no_mangle]
