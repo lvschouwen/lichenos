@@ -72,6 +72,14 @@ ABI=$(sed -n 's/^pub const ABI_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' abi/src/li
 keep_same() { if cmp -s "$2" "$1"; then rm -f "$2"; else mv -f "$2" "$1"; fi; }
 # stable <dst> <cmd...>: run cmd with a temporary output path as its last argument, then keep_same.
 stable() { local dst=$1; shift; "$@" "$dst.new" && keep_same "$dst" "$dst.new"; }
+# Keep every kernel ELF under its build id so a crash log from a flashed image decodes with the exact ELF (#808,
+# tools/decode_crash.py, `lichen-bench decode-crash`). Newest LICHEN_ELF_KEEP (default 5) build ids stay; `off` disables.
+archive_elf() { # elf name
+  local root=${LICHEN_ELF_ARCHIVE:-$HOME/.local/state/lichen-elfs}
+  [ "$root" = off ] && return 0
+  mkdir -p "$root/$LICHEN_BUILD_ID" && cp -f "$1" "$root/$LICHEN_BUILD_ID/$2.elf" || return 0
+  ls -1t "$root" | tail -n +$((${LICHEN_ELF_KEEP:-5} + 1)) | while IFS= read -r old; do rm -rf -- "${root:?}/$old"; done
+}
 link() { # crate output text data len text-window-start text-window-end data-window-start data-window-end
   local ld=$PWD/$OUT/$2.ld
   # app.ld.in asserts the regions lie inside their windows; the build fails at link time otherwise.
@@ -225,6 +233,7 @@ else
       echo "slot image: $OUT/$3.slot.bin ($(stat -c %s "$OUT/$3.slot.bin") bytes, blob at 0x1bf000)"
     fi
     echo "kernel $1 $LICHEN_BUILD_ID: $OUT/$3.bin ($(stat -c %s "$OUT/$3.bin") bytes)"
+    archive_elf "$OUT/$3.elf" "$3"
   }
   checks() {
     kernel check-a esp32p4,check-a,perf kernel-check-a

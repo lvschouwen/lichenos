@@ -6,7 +6,7 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 - The legacy C/ESP-IDF/LVGL tree (v1 BadgeVMS, v2 Lichen) lives on `legacy/v1` and `legacy/v2` (tags and branches); building the old C6 image: `docs/legacy-c6-image.md`.
 
 ## Build and check
-- While developing: the targeted tests and builds for what you touched. Full gate at integration (merge, push to main; the pre-push hook runs it): `./check.sh` (fmt, host tests, every image profile, clippy, prod-has-no-check-code guards, image and stack checks, QEMU harness, licences, notices, boot/c6/sdk/bench workspaces, gate and guard tests). Log to a file, 600 s timeout (cold builds: background). Gate details: `.claude/rules/build-gates.md`.
+- While developing: the targeted tests and builds for what you touched (`./check.sh --affected [--base REF]` plans them from `cargo metadata`, never stamps; `--full` = the gate). Full gate at integration (merge, push to main; the pre-push hook runs it): `./check.sh` (fmt, host tests, every image profile, clippy, prod-has-no-check-code guards, image and stack checks, QEMU harness, licences, notices, boot/c6/sdk/bench workspaces, gate and guard tests). Log to a file, 600 s timeout (cold builds: background). Gate details: `.claude/rules/build-gates.md`.
 - Images: `./build.sh qemu-virt|esp32p4 [profile]` (never `--workspace`). The build id is `fw-<sha>`, `-dirty` for any uncommitted change; pin it with `LICHEN_PIN_BUILD_ID` for byte-identity proofs.
 - A moved target dir keeps old absolute paths: `cargo clean` before a comparison build.
 - A behaviour change ships with a host test that fails before and passes after; pure logic goes in `no_std` host-testable crates.
@@ -16,6 +16,8 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 - IPs, MACs, host names, SSIDs or tokens in code, commits or issues.
 - Console, OTA or on-air sends outside the main session (`lichen-bench` skill). All physical badge access, RAM-only loads included, belongs to the single current bench owner: main, or the bench teammate holding the `tools/agent-bench.sh` claim (#726; no backups, no restore of an older image). Wait 75 s after a reboot.
 - Write or burn any eFuse (espefuse burn-*, Secure Boot or flash-encryption options, eFuse-controller writes) without Lucas's explicit permission for that write. Reading a summary is fine.
+
+- Dev loop (#808): one sccache for every worktree (`~/.cargo/config.toml` `build.rustc-wrapper`; bin crates are not cacheable); `lichen-bench image-size|image-diff <elf>` (regions, headroom, top symbols), `lichen-bench decode-crash <log>` (exact ELF by the banner's build id; `build.sh` archives kernel ELFs in `~/.local/state/lichen-elfs`, newest 5 ids).
 
 ## Where to look
 - `docs/v3-engineering-policy.md` (priorities, build vs reuse, dependency checks, v2 lessons), `docs/v3-memory-map.md`, `docs/psram-architecture.md`, `docs/abi.md`, `docs/sdk.md`, `docs/ui-standard.md` (12 UI rules; cite numbers in reviews), `docs/bono-provenance.md`, `perf/targets.toml` (beat v2, measured).

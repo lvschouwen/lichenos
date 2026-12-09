@@ -78,6 +78,9 @@ pub fn command() -> Command {
         def_recover(),
         def_loop(),
         def_check_image(),
+        def_image_size(),
+        def_image_diff(),
+        def_decode_crash(),
         def_diag(),
         def_set_trial(),
         def_c6img(),
@@ -244,6 +247,33 @@ fn def_check_image() -> Command {
         .arg(Arg::new("slot").long("slot").action(ArgAction::SetTrue).conflicts_with("ram-text"))
 }
 
+fn def_image_size() -> Command {
+    Command::new("image-size")
+        .about("(#808, host only) the sections and regions of a kernel ELF: SRAM LOAD and its headroom to the flash-boot and ROM-download limits, NOLOAD, KCOLD, PSRAM, top symbols; tools/image_size.py")
+        .arg(Arg::new("elf").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("top").long("top").value_parser(value_parser!(u32).range(1..=500)).help("rows per table (default 15)"))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+}
+
+fn def_image_diff() -> Command {
+    Command::new("image-diff")
+        .about("(#808, host only) growth between two kernel ELFs: regions, sections, headroom, symbols grown and shrunk; tools/image_size.py")
+        .arg(Arg::new("old").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("new").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("top").long("top").value_parser(value_parser!(u32).range(1..=500)))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+}
+
+fn def_decode_crash() -> Command {
+    Command::new("decode-crash")
+        .about("(#808, host only) decode the crash lines of a console log with the exact ELF of its build id (banner id; the build archive or target/lichen); refuses another build's ELF; tools/decode_crash.py")
+        .arg(Arg::new("log").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("elf").long("elf").value_parser(value_parser!(PathBuf)).help("this ELF, still checked for the build id"))
+        .arg(Arg::new("build-id").long("build-id").help("when the log has no boot banner"))
+        .arg(Arg::new("archive").long("archive").value_parser(value_parser!(PathBuf)).help("ELF archive (default $LICHEN_ELF_ARCHIVE or ~/.local/state/lichen-elfs)"))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+}
+
 fn def_c6img() -> Command {
     Command::new("c6img").about("the C6 restore bundle (#719); host only, writes nothing to the badge").subcommand_required(true).subcommand(
         Command::new("pack")
@@ -325,6 +355,61 @@ fn cmd_report(m: &ArgMatches) -> Result<i32> {
         println!("{}\n", crate::logparse::render(&e.report, &e.problems));
     }
     kv_report(m, runs, report::RESET_UNKNOWN)
+}
+
+/// The host tools of tools/ that these verbs front (#808): one place, so the memory-map constants stay in check_image.py.
+fn run_tool(script: &str, args: &[String]) -> Result<i32> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/");
+    let st = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(format!("{path}{script}"))
+        .args(args)
+        .status()
+        .map_err(|e| BenchError::Usage(format!("cannot run python3 {script}: {e}")))?;
+    Ok(st.code().unwrap_or(2))
+}
+
+fn path_str(m: &ArgMatches, k: &str) -> String {
+    m.get_one::<PathBuf>(k).expect("required").to_string_lossy().into_owned()
+}
+
+fn tool_flags(m: &ArgMatches) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(n) = m.get_one::<u32>("top") {
+        a.extend(["--top".to_string(), n.to_string()]);
+    }
+    if m.get_flag("json") {
+        a.push("--json".into());
+    }
+    a
+}
+
+fn cmd_image_size(m: &ArgMatches) -> Result<i32> {
+    let mut a = vec!["size".to_string(), path_str(m, "elf")];
+    a.extend(tool_flags(m));
+    run_tool("image_size.py", &a)
+}
+
+fn cmd_image_diff(m: &ArgMatches) -> Result<i32> {
+    let mut a = vec!["diff".to_string(), path_str(m, "old"), path_str(m, "new")];
+    a.extend(tool_flags(m));
+    run_tool("image_size.py", &a)
+}
+
+fn cmd_decode_crash(m: &ArgMatches) -> Result<i32> {
+    let mut a = vec![path_str(m, "log")];
+    for (k, flag) in [("elf", "--elf"), ("archive", "--archive")] {
+        if m.get_one::<PathBuf>(k).is_some() {
+            a.extend([flag.to_string(), path_str(m, k)]);
+        }
+    }
+    if let Some(b) = m.get_one::<String>("build-id") {
+        a.extend(["--build-id".to_string(), b.clone()]);
+    }
+    if m.get_flag("json") {
+        a.push("--json".into());
+    }
+    run_tool("decode_crash.py", &a)
 }
 
 fn cmd_perf(m: &ArgMatches) -> Result<i32> {
@@ -425,6 +510,9 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("report", s)) => cmd_report(s),
         Some(("perf", s)) => cmd_perf(s),
         Some(("check-image", s)) => cmd_check_image(s),
+        Some(("image-size", s)) => cmd_image_size(s),
+        Some(("image-diff", s)) => cmd_image_diff(s),
+        Some(("decode-crash", s)) => cmd_decode_crash(s),
         Some(("deploy", s)) => badgecmd::cmd_deploy(s, env),
         Some(("recover", s)) => badgecmd::cmd_recover(s, env),
         Some(("loop", s)) => badgecmd::cmd_loop(s, env),
@@ -453,6 +541,18 @@ mod tests {
     }
 
     const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
+
+    /// #808: the host tool verbs front tools/*.py; a log with no crash decodes to nothing, a missing ELF is an input error.
+    #[test]
+    fn image_and_crash_verbs_run_their_tools() {
+        let d = crate::lock::tests::tmpdir("tools808");
+        let env = Env { port: None, host: None, lock_dir: d.join("logs") };
+        let log = d.join("ok.log");
+        std::fs::write(&log, "boot ok\n").unwrap();
+        assert_eq!(dispatch(&args(&["decode-crash", log.to_str().unwrap()]), &env).unwrap(), 0);
+        let missing = d.join("none.elf");
+        assert_eq!(dispatch(&args(&["image-size", missing.to_str().unwrap()]), &env).unwrap(), 2);
+    }
 
     fn args(v: &[&str]) -> ArgMatches {
         command().try_get_matches_from(std::iter::once("lichen-bench").chain(v.iter().copied())).unwrap()
