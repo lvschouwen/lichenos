@@ -207,8 +207,8 @@ else
   # The kernel hashes system images (#782): the compact soft SHA-256, about a quarter of the default's code size (the
   # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
   # The two c6 bench kernels are RAM images and sit at the load-ram bound (#827): their cold or non-timing code (the
-  # boot-time display text and shapes, platform init, the SHA-256 of the image table, the link host's framing) is built
-  # for size, which gains ~1.2-1.4 KiB each. Prod and every other image keep opt-level s.
+  # boot-time display text and shapes, platform init, the SHA-256 of the image table) is built for size. c6-link-bench
+  # measures the SDIO link's throughput (#794), so there the link crates and the platform crate (sdmmc) stay at s. Prod and every other image keep opt-level s.
   zsize() { local p; for p in "$@"; do printf -- '--config profile.release.package.%s.opt-level="z" ' "$p"; done; }
   kernel() { # profile features output-name [kcold: a slot-boot profile whose .text.kcold is dumped into the slot blob, #793]
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
@@ -298,8 +298,8 @@ else
       slink lichen-home-app 0 home
       python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
     c6-link-bench)
-      KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core lichen-platform-esp32p4 sha2 \
-        lichen-link-host lichen-link lichen-c6-sdio) kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
+      KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
+        kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
