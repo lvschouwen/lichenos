@@ -17,6 +17,7 @@ use crate::global::Global;
 use crate::kreplyln;
 use crate::platform::hw::{self, sdio, sdmmc};
 use crate::timebase::now_us;
+use core::mem::MaybeUninit;
 use lichen_kcore::console::{Feed, LineAssembler, LINE_MAX};
 use lichen_link_host::session::{DownWhy, HostEvent, Phase, Session};
 use lichen_link_host::{Wire, BL_GET, BL_SET, DIAG_ECHO};
@@ -43,14 +44,20 @@ struct Aligned<const N: usize>([u8; N]);
 
 static PKT: Global<Aligned<PKT_LEN>> = Global::new(Aligned([0; PKT_LEN]));
 static SCRATCH: Global<Aligned<SCRATCH_LEN>> = Global::new(Aligned([0; SCRATCH_LEN]));
-static SESSION: Global<Session> = Global::new(Session::new(0x6C6C_0794));
-static BUS: Global<BusState> = Global::new(BusState { running: false, card_ok: false, retry_at: 0, fails: 0 });
+/// In bss, written by `start`: a `Session` with its buffers is 5 KB, and initialised statics are image bytes (`.data`),
+/// which the load-ram bound (0x4FF38FC0, #800) counts; the zeroed bss is not.
+static SESSION: Global<MaybeUninit<Session>> = Global::new(MaybeUninit::uninit());
+const BUILD_ID: u32 = 0x6C6C_0794;
+static BUS: Global<BusState> =
+    Global::new(BusState { running: false, inited: false, card_ok: false, retry_at: 0, fails: 0 });
 /// The pass-through packet buffer and the register scratch line, validated by the DMA map at `start`.
 static BUFS: Global<Option<(KernelBuf, KernelBuf)>> = Global::new(None);
 static RX: Global<LineAssembler> = Global::new(LineAssembler::new());
 
 struct BusState {
     running: bool,
+    /// `SESSION` holds a session (set by `start`).
+    inited: bool,
     /// The card is initialised (CMD5 ... selected); false after any bus failure, so a reset C6 is enumerated again.
     card_ok: bool,
     /// No card init and no bus step before this time (us).
@@ -162,10 +169,18 @@ pub fn console_poll() {
     }
 }
 
+/// The session, once `start` made it.
+fn session(st: &BusState) -> Option<&'static mut Session> {
+    // SAFETY: written once by `start` (core 0's serve loop) before `inited` is set; every user is core 0's serve loop and
+    // none keeps the reference past its call.
+    st.inited.then(|| unsafe { SESSION.get().assume_init_mut() })
+}
+
 /// Once per serve pass: one step of the session, then its events.
 pub fn poll() {
     // SAFETY: core 0's serve loop only (as `console_poll`); the references end with this call.
-    let (st, sess, bufs) = unsafe { (BUS.get(), SESSION.get(), BUFS.get()) };
+    let (st, bufs) = unsafe { (BUS.get(), BUFS.get()) };
+    let Some(sess) = session(st) else { return };
     if !st.running {
         return;
     }
@@ -229,14 +244,23 @@ fn command(line: &str) {
     let mut it = line.split_ascii_whitespace();
     let _ = it.next();
     // SAFETY: core 0's serve loop, outside `poll`; the references end with this call.
-    let (st, sess) = unsafe { (BUS.get(), SESSION.get()) };
-    match it.next() {
-        Some("start") => start(st),
-        Some("status") => status(sess, st),
+    let st = unsafe { BUS.get() };
+    let verb = it.next();
+    match verb {
+        Some("start") => return start(st),
         Some("reset") => {
             hw::c6::reset_pulse();
             kreplyln!("c6link reset ok");
+            return;
         }
+        _ => {}
+    }
+    let Some(sess) = session(st) else {
+        kreplyln!("c6link err reason=not_started");
+        return;
+    };
+    match verb {
+        Some("status") => status(sess, st),
         Some("echo") => reply_req("echo", sess.request_diag(DIAG_ECHO, tail(line, 2).as_bytes())),
         Some("diag") => diag(sess, line),
         Some("bl") => backlight(sess, it),
@@ -310,6 +334,11 @@ fn start(st: &mut BusState) {
     if let Err(e) = c6sdio::start() {
         kreplyln!("c6link start err={e}");
         return;
+    }
+    if !st.inited {
+        // SAFETY: core 0's serve loop; nothing reads SESSION before `inited` is set.
+        unsafe { SESSION.get() }.write(Session::new(BUILD_ID));
+        st.inited = true;
     }
     st.running = true;
     st.card_ok = false;
