@@ -95,7 +95,7 @@ byte, 0x4FF38FC0, and a layout that steps over that hole would still hit the ROM
 
 Which images fit (loaded end, at the #792 tip): kernel 0x4FF38DF0, c6-dev 0x4FF38E58, crash-test 0x4FF38E78 and crash-test-late
 0x4FF38EF8 end under the bound and may be loaded by RAM; gfx-bench 0x4FF392D0, display-bench 0x4FF39E30, sys-dev 0x4FF39F78 and
-sys-bench 0x4FF39FF8 do not, and are flashed or slot-booted (shrinking them by 0x310 to 0x1038 bytes is not worth the churn).
+sys-bench 0x4FF39FF8 do not, and are flashed or slot-booted (shrinking them by 0x310 to 0x1038 bytes is not worth the churn). Since #787 step 5 crash-test-late ends 0x40 past the bound, so crash-test and crash-test-late are flash-only too (check.sh classes).
 
 SHM objects are palloc blocks asked of core 0 (`cfg(shm_palloc)`, set by `kernel/build.rs`) on every P4 image except
 health-bench, gfx-bench, c6-dev (test or dev images with no SHM caller, at the loaded-image window's edge) and check-b (it
