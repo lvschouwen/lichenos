@@ -1,0 +1,268 @@
+//! The block service (#630, `id::BLK`): the kernel's side of the SD card, served to the fs system process only. The kernel
+//! owns the SDMMC host, the card's bring-up and the DMA; fs owns the filesystem. Reaching it takes the `BLK` bit in the
+//! caller's `services` mask, which `SD_SERVICES` excludes, so no SD app can connect; a flash core app could still ask for
+//! it, so the real gate is the service's own check that the caller's kernel-attested pid is the running fs process
+//! (`kcore::blksvc`, EPERM otherwise). Ordinary apps never see the device (ADR-001 section 5.2).
+//!
+//! **One sector crosses in `PARTS` messages.** A message carries at most 240 bytes (`msg::PAYLOAD_MAX`), a sector is 512,
+//! and the card's DMA target is one 512-byte kernel buffer (`BOUNCE`, internal RAM, never PSRAM: #121). So a sector moves
+//! in parts of `PART_BYTES`, in order, through that buffer:
+//! - READ part 0 reads the sector from the card into the buffer and answers its first part; parts 1..`PARTS` answer the
+//!   next slices of the same sector and touch no hardware. A part out of order, or for another sector, is EINVAL.
+//! - WRITE parts 0..`PARTS` - 1 stage their bytes in the buffer; the last part writes the whole sector to the card.
+//!   A write that does not arrive complete never reaches the card.
+//!
+//! Every request after INFO names the card generation it was made for: a card that came up again (RESET, a new probe) has
+//! a new one, and a request for an old one answers `ESTALE`.
+use super::{id, payload};
+use crate::msg::Kind;
+use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
+
+pub const VERSION: u8 = 1;
+pub const VERSION_MIN: u8 = 1;
+
+/// Bytes per sector.
+pub const SECTOR: usize = 512;
+/// Bytes one message moves. `PARTS` of them make a sector.
+pub const PART_BYTES: usize = 128;
+pub const PARTS: u8 = (SECTOR / PART_BYTES) as u8;
+const _: () = assert!(SECTOR.is_multiple_of(PART_BYTES) && PARTS >= 1);
+
+/// The generation mismatch answer: the card changed since the request's generation was read (a Linux errno, `ESTALE`).
+pub const ESTALE: isize = -116;
+
+pub mod op {
+    pub const INFO: u16 = 1;
+    pub const READ: u16 = 2;
+    pub const WRITE: u16 = 3;
+    pub const FLUSH: u16 = 4;
+    pub const RESET: u16 = 5;
+}
+
+wire_enum! {
+    /// Where the card stands.
+    pub enum State {
+        /// Nothing answered in the slot (or the host could not be claimed): the normal no-card case.
+        Absent = 0,
+        /// The kernel is bringing a card up.
+        Probing = 1,
+        /// A card is up and takes transfers.
+        Ready = 2,
+        /// A card answered but is unusable or kept failing: transfers answer EIO until RESET brings it up again.
+        Failed = 3,
+    }
+}
+
+/// INFO's answer. Wire: state u8, generation u32, sectors u64, read_only bool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub state: State,
+    /// Moves on each time a card comes up; 0 before the first. Requests carry it.
+    pub generation: u32,
+    /// 512-byte sectors, 0 unless `Ready`.
+    pub sectors: u64,
+    pub read_only: bool,
+}
+
+/// Requests. Wire per op after the header: the fields in the order shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    Info,
+    /// Part `part` (< `PARTS`) of sector `lba`.
+    Read {
+        generation: u32,
+        lba: u64,
+        part: u8,
+    },
+    /// Part `part` of sector `lba`: exactly `PART_BYTES` bytes.
+    Write {
+        generation: u32,
+        lba: u64,
+        part: u8,
+        data: &'a [u8],
+    },
+    /// Makes earlier writes durable (a card finishes each write before answering, so this checks the generation).
+    Flush {
+        generation: u32,
+    },
+    /// Probe the card again from CMD0 (the volume failed for good, rev-630 L5). Rate-limited by the service.
+    Reset {
+        generation: u32,
+    },
+}
+
+impl Request<'_> {
+    fn op_of(&self) -> u16 {
+        match self {
+            Request::Info => op::INFO,
+            Request::Read { .. } => op::READ,
+            Request::Write { .. } => op::WRITE,
+            Request::Flush { .. } => op::FLUSH,
+            Request::Reset { .. } => op::RESET,
+        }
+    }
+    fn put_body(&self, w: &mut Writer) -> WireResult<()> {
+        match *self {
+            Request::Info => Ok(()),
+            Request::Read { generation, lba, part } => {
+                part_ok(part)?;
+                w.u32(generation)?;
+                w.u64(lba)?;
+                w.u8(part)
+            }
+            Request::Write { generation, lba, part, data } => {
+                part_ok(part)?;
+                if data.len() != PART_BYTES {
+                    return Err(WireError::BadValue);
+                }
+                w.u32(generation)?;
+                w.u64(lba)?;
+                w.u8(part)?;
+                w.raw(data)
+            }
+            Request::Flush { generation } | Request::Reset { generation } => w.u32(generation),
+        }
+    }
+}
+
+fn part_ok(part: u8) -> WireResult<()> {
+    if part < PARTS {
+        Ok(())
+    } else {
+        Err(WireError::BadValue)
+    }
+}
+
+impl<'a> Request<'a> {
+    fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
+        Ok(match op {
+            op::INFO => Request::Info,
+            op::READ => {
+                let (generation, lba, part) = (r.u32()?, r.u64()?, r.u8()?);
+                part_ok(part)?;
+                Request::Read { generation, lba, part }
+            }
+            op::WRITE => {
+                let (generation, lba, part) = (r.u32()?, r.u64()?, r.u8()?);
+                part_ok(part)?;
+                Request::Write { generation, lba, part, data: r.raw(PART_BYTES)? }
+            }
+            op::FLUSH => Request::Flush { generation: r.u32()? },
+            op::RESET => Request::Reset { generation: r.u32()? },
+            _ => return Err(WireError::UnknownOp),
+        })
+    }
+}
+payload!(Request<'a>, id::BLK, VERSION_MIN, VERSION, Kind::Request);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply<'a> {
+    Info(Info),
+    /// One part of the sector: exactly `PART_BYTES` bytes.
+    Part {
+        data: &'a [u8],
+    },
+    /// The part was staged (not the last) or the sector was written (the last).
+    Written,
+    Flushed,
+    Reset,
+}
+
+impl Reply<'_> {
+    fn op_of(&self) -> u16 {
+        match self {
+            Reply::Info(_) => op::INFO,
+            Reply::Part { .. } => op::READ,
+            Reply::Written => op::WRITE,
+            Reply::Flushed => op::FLUSH,
+            Reply::Reset => op::RESET,
+        }
+    }
+    fn put_body(&self, w: &mut Writer) -> WireResult<()> {
+        match *self {
+            Reply::Info(i) => {
+                i.state.put(w)?;
+                w.u32(i.generation)?;
+                w.u64(i.sectors)?;
+                w.bool(i.read_only)
+            }
+            Reply::Part { data } if data.len() == PART_BYTES => w.raw(data),
+            Reply::Part { .. } => Err(WireError::BadValue),
+            Reply::Written | Reply::Flushed | Reply::Reset => Ok(()),
+        }
+    }
+}
+
+impl<'a> Reply<'a> {
+    fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
+        Ok(match op {
+            op::INFO => {
+                let state = State::get(r)?;
+                Reply::Info(Info { state, generation: r.u32()?, sectors: r.u64()?, read_only: r.bool()? })
+            }
+            op::READ => Reply::Part { data: r.raw(PART_BYTES)? },
+            op::WRITE => Reply::Written,
+            op::FLUSH => Reply::Flushed,
+            op::RESET => Reply::Reset,
+            _ => return Err(WireError::UnknownOp),
+        })
+    }
+}
+payload!(Reply<'a>, id::BLK, VERSION_MIN, VERSION, Kind::Reply);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::check_payload;
+
+    const DATA: [u8; PART_BYTES] = [0xA5; PART_BYTES];
+
+    #[test]
+    fn fuzz_requests() {
+        let ops = check_payload!(
+            Request,
+            &[
+                Request::Info,
+                Request::Read { generation: 1, lba: 0, part: 0 },
+                Request::Read { generation: 7, lba: u64::MAX, part: PARTS - 1 },
+                Request::Write { generation: 2, lba: 99, part: 3, data: &DATA },
+                Request::Flush { generation: 3 },
+                Request::Reset { generation: 4 },
+            ]
+        );
+        assert!((op::INFO..=op::RESET).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn fuzz_replies() {
+        let ops = check_payload!(
+            Reply,
+            &[
+                Reply::Info(Info { state: State::Ready, generation: 2, sectors: 1 << 33, read_only: true }),
+                Reply::Info(Info { state: State::Absent, generation: 0, sectors: 0, read_only: false }),
+                Reply::Part { data: &DATA },
+                Reply::Written,
+                Reply::Flushed,
+                Reply::Reset,
+            ]
+        );
+        assert!((op::INFO..=op::RESET).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn no_app_manifest_can_name_the_block_service() {
+        use crate::manifest::SD_SERVICES;
+        assert_eq!(SD_SERVICES & (1 << id::BLK), 0);
+    }
+
+    #[test]
+    fn a_part_is_exactly_the_part_size_and_inside_the_sector() {
+        let short = Request::Write { generation: 1, lba: 0, part: 0, data: &DATA[..PART_BYTES - 1] };
+        let mut b = [0u8; crate::msg::MSG_MAX];
+        assert!(crate::msg::encode(&short, 1, &mut b).is_err());
+        let far = Request::Read { generation: 1, lba: 0, part: PARTS };
+        assert!(crate::msg::encode(&far, 1, &mut b).is_err());
+        let sector = PARTS as usize * PART_BYTES;
+        assert_eq!(sector, SECTOR);
+    }
+}
