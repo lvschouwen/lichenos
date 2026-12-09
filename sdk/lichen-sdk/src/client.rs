@@ -1,10 +1,10 @@
 //! The generic service client: connect, speak the right protocol version, one request and one decoded reply per call.
 //! The typed clients (`fs`, `gfx`, `input`, `system`) are thin layers over `Client::call`.
 //!
-//! **A call never waits for ever, and a service that went away is found again** (#630): every call has a timeout
-//! (`CALL_TIMEOUT_US` unless `set_timeout`), so a hung or restarting service ends in `ETIMEDOUT` instead of a blocked
-//! app. When a call ends with `EPIPE` (the service ended), `ETIMEDOUT`, `EBADF` or `EREVOKED`, the connection is
-//! dropped (its handle closed, so the service sees the client go) and the *next* call connects again, bounded like any
+//! **A service that went away is found again, and a client can bound its calls** (#630): `set_timeout` gives every call a
+//! timeout, so a hung or restarting service ends in `ETIMEDOUT` instead of a blocked app (`fs::Fs` does; a service whose
+//! calls legitimately wait, such as the process manager's WAIT, keeps the default, no timeout). When a call ends with
+//! `EPIPE` (the service ended), `ETIMEDOUT`, `EBADF` or `EREVOKED`, the connection is dropped (its handle closed, so the service sees the client go) and the *next* call connects again, bounded like any
 //! call (SVC_CONNECT answers at once: `ENOENT` while the service is down or restarting). The failed call itself is not
 //! retried: a WRITE or RENAME that may have happened must not happen twice, so the caller decides. What the old
 //! connection held (open files, surfaces) is gone with it: the new one starts empty, and an old id answers EBADF.
@@ -13,9 +13,6 @@ use crate::abi::msg::{self, Payload, MSG_MAX};
 use crate::abi::{svc, sys, version};
 use crate::handle::{Endpoint, Handle, Notify};
 use crate::os::{Error, Os, Received, Result, Sys};
-
-/// The longest a call waits for its reply unless `Client::set_timeout` says otherwise: 5 s.
-pub const CALL_TIMEOUT_US: u32 = 5_000_000;
 
 /// A connection to one service.
 #[derive(Debug)]
@@ -62,15 +59,16 @@ impl<O: Os> Client<O> {
             Err(_) => ours.1,
         };
         let ep = Self::dial(os, service, notify, bit)?;
-        Ok(Client { ep: Some(ep), os, service, version, txn: 0, timeout_us: CALL_TIMEOUT_US, events: (notify, bit) })
+        Ok(Client { ep: Some(ep), os, service, version, txn: 0, timeout_us: TIMEOUT_FOREVER, events: (notify, bit) })
     }
     fn dial(os: O, service: u16, notify: u32, bit: u32) -> Result<Endpoint<O>> {
         let h = os.int(sys::SVC_CONNECT, [service as usize, notify as usize, bit as usize, 0])?;
         Ok(Endpoint(Handle::adopt(os, h as u32, crate::abi::rights::CONNECT)))
     }
-    /// The longest one call waits (microseconds). Never "for ever": `TIMEOUT_FOREVER` and 0 are the default.
+    /// The longest one call waits for its reply (microseconds). The default is `TIMEOUT_FOREVER`: a call may be held by its
+    /// service on purpose (the process manager's WAIT).
     pub fn set_timeout(&mut self, us: u32) {
-        self.timeout_us = if us == TIMEOUT_FOREVER || us == 0 { CALL_TIMEOUT_US } else { us };
+        self.timeout_us = us;
     }
     /// Whether there is a live connection (false after the service ended, until the next call connects again).
     pub fn is_connected(&self) -> bool {
@@ -260,5 +258,21 @@ mod tests {
         assert_eq!(Client::connect(&os, 99, None).unwrap_err(), Error::INVAL);
         // no server for the service: ENOENT from the kernel
         assert_eq!(Client::connect(&os, id::FS, None).unwrap_err(), Error::NOENT);
+    }
+
+    #[test]
+    fn a_client_waits_as_long_as_its_service_holds_a_call_unless_told_to_bound_it() {
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, bytes| {
+            let (h, _) = msg::decode::<input::Request>(bytes).unwrap();
+            reply(&h, &input::Reply::Unfocused, None)
+        });
+        let mut c = Client::connect(&os, id::INPUT, None).unwrap();
+        let mut buf = [0u8; MSG_MAX];
+        let _ = c.call::<_, input::Reply>(&input::Request::Focus, &mut buf);
+        assert_eq!(os.last_timeout(), Some(TIMEOUT_FOREVER), "the process manager's WAIT is held on purpose");
+        c.set_timeout(1_000_000);
+        let _ = c.call::<_, input::Reply>(&input::Request::Focus, &mut buf);
+        assert_eq!(os.last_timeout(), Some(1_000_000));
     }
 }

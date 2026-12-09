@@ -333,3 +333,15 @@ fn what_is_written_reads_back() {
     assert_eq!(read_sector(&mut s, 1, 9).unwrap(), data);
     assert_eq!(s.host().io, 2);
 }
+
+#[test]
+fn another_connections_end_never_drops_what_fs_staged() {
+    let mut s = svc();
+    call(&mut s, FS, &Request::Read { generation: 1, lba: 0, part: 0 }).unwrap();
+    // a refused process (or any other connection) goes away: fs's sector is still there
+    let _ = call(&mut s, 99, &Request::Info);
+    s.closed(id::BLK, &conn(99));
+    assert!(call(&mut s, FS, &Request::Read { generation: 1, lba: 0, part: 1 }).is_ok());
+    s.closed(id::BLK, &conn(FS));
+    assert_eq!(call(&mut s, FS, &Request::Read { generation: 1, lba: 0, part: 2 }).unwrap_err(), err::EINVAL);
+}

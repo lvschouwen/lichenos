@@ -15,4 +15,5 @@ hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features =
 hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 lichen-kcore = { path = "../kcore" }

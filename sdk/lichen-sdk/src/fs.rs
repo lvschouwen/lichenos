@@ -8,7 +8,8 @@ use crate::client::Client;
 
 /// The longest one fs call waits: a card transfer is bounded by the kernel at about 0.8 s, a request may need a few, and
 /// the service answers in order (#630). Past it the call is `ETIMEDOUT`, the connection is dropped and the next call
-/// connects again; open files are gone with it (`Client`).
+/// connects again; open files are gone with it (`Client`). Unlike a generic client, which waits as long as its service
+/// holds a call, fs never holds one.
 pub const CALL_TIMEOUT_US: u32 = 8_000_000;
 use crate::os::{Error, Os, Result, Sys};
 

@@ -494,3 +494,94 @@ fn a_card_probed_again_ends_the_mount_without_asking_for_another_probe() {
     s.medium().state = CardState { present: true, generation: 3, ..s.medium().state };
     assert_eq!(call(&mut s, &a, Request::Stat { path: "/sd/f" }), Ok(Out::Stat(FileKind::File, 4)));
 }
+
+/// The one claim the GOOD gate leans on (ADR-001 section 10): whatever is on the card, the server answers every request and
+/// never panics (a panic aborts the fs process, and a crash loop is the one thing that holds GOOD back). A formatted card with
+/// a few files gets random bytes of its boot sector, FAT and root directory overwritten, and a fixed run of requests follows.
+mod corrupt_card {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Sectors from the start of the volume that hold its structures (boot sector, reserved, FATs, root directory).
+    const METADATA_SECTORS: usize = 96;
+
+    fn run(hits: &[(usize, u8)], wild: bool) {
+        let ram = card(true);
+        let mut s: Svc<Sys> = Server::new(ram, SYSTEM);
+        let a = conn(1, 0);
+        write_file(&mut s, &a, "/sd/one.txt", b"first");
+        assert_eq!(call(&mut s, &a, Request::MkDir { path: "/sd/dir" }), Ok(Out::Done));
+        write_file(&mut s, &a, "/sd/dir/two.txt", &[7; 200]);
+        // a fresh server over the damaged card: nothing of the healthy mount survives
+        let ram = {
+            let d = s.medium().disk.clone();
+            let mut b = d.borrow_mut();
+            for &(at, v) in hits {
+                let n = b.data.len();
+                let limit = if wild { n } else { METADATA_SECTORS * SECTOR };
+                b.data[at % limit] = v;
+            }
+            drop(b);
+            Ram { disk: d, state: s.medium().state, attaches: 0, failures: 0 }
+        };
+        let mut s: Svc<Sys> = Server::new(ram, SYSTEM);
+        let a = conn(1, 0);
+        for p in ["/sd", "/sd/one.txt", "/sd/dir", "/sd/dir/two.txt", "/sd/none"] {
+            let _ = call(&mut s, &a, Request::Stat { path: p });
+        }
+        if let Ok(Out::Opened(d)) = call(&mut s, &a, Request::Open { path: "/sd", flags: open::DIR }) {
+            // a corrupt FAT chain can loop: the listing must end by itself or be cut by the caller; bound it here
+            for _ in 0..64 {
+                if !matches!(call(&mut s, &a, Request::ReadDir { dir: d }), Ok(Out::Entry(Some(_)))) {
+                    break;
+                }
+            }
+        }
+        for p in ["/sd/one.txt", "/sd/dir/two.txt"] {
+            if let Ok(Out::Opened(f)) = call(&mut s, &a, Request::Open { path: p, flags: open::READ }) {
+                for _ in 0..8 {
+                    if !matches!(call(&mut s, &a, Request::Read { file: f, len: 100 }), Ok(Out::Data(d)) if !d.is_empty())
+                    {
+                        break;
+                    }
+                }
+                let _ = call(&mut s, &a, Request::Close { file: f });
+            }
+        }
+        let _ = call(&mut s, &a, Request::MkDir { path: "/sd/new" });
+        let f = call(&mut s, &a, Request::Open { path: "/sd/new/x", flags: RWC });
+        if let Ok(Out::Opened(f)) = f {
+            let _ = call(&mut s, &a, Request::Write { file: f, data: &[1; 200] });
+            let _ = call(&mut s, &a, Request::Close { file: f });
+        }
+        let _ = call(&mut s, &a, Request::Remove { path: "/sd/one.txt" });
+        let _ = call(&mut s, &a, Request::Rename { from: "/sd/dir", to: "/sd/dir2" });
+        let _ = call(&mut s, &a, Request::Card);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 400, failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// A few bytes of the boot sector, FATs and root directory overwritten.
+        #[test]
+        fn damaged_structures_answer_errors(hits in proptest::collection::vec((0usize..METADATA_SECTORS * SECTOR, any::<u8>()), 1..24)) {
+            run(&hits, false);
+        }
+
+        /// Bytes anywhere on the card, including the data clusters and the tail.
+        #[test]
+        fn damage_anywhere_answers_errors(hits in proptest::collection::vec((0usize..SECTORS * SECTOR, any::<u8>()), 1..64)) {
+            run(&hits, true);
+        }
+    }
+
+    /// Absurd geometry: the boot sector's fields set to the extremes, one at a time.
+    #[test]
+    fn extreme_boot_sector_fields_answer_errors() {
+        for field in [11usize, 13, 14, 16, 17, 19, 22, 32, 36, 44, 510] {
+            for v in [0u8, 1, 0x7F, 0x80, 0xFF] {
+                run(&[(field, v), (field + 1, v)], false);
+            }
+        }
+    }
+}

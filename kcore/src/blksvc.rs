@@ -77,6 +77,8 @@ enum Staged {
 pub struct BlkSvc<H: Host> {
     host: H,
     staged: Staged,
+    /// The pid whose requests staged `staged`: only its connection's end drops it.
+    owner: u32,
     /// Device faults in a row.
     faults: u32,
     /// The time of the last reset, and resets so far.
@@ -86,7 +88,7 @@ pub struct BlkSvc<H: Host> {
 
 impl<H: Host> BlkSvc<H> {
     pub const fn new(host: H) -> Self {
-        BlkSvc { host, staged: Staged::Nothing, faults: 0, last_reset: None, resets: 0 }
+        BlkSvc { host, staged: Staged::Nothing, owner: 0, faults: 0, last_reset: None, resets: 0 }
     }
 
     pub fn host(&mut self) -> &mut H {
@@ -221,6 +223,7 @@ impl<H: Host> Services for BlkSvc<H> {
         if !self.host.is_fs(c.pid) {
             return SvcOut::Fail(err::EPERM);
         }
+        self.owner = c.pid;
         let Some(msg) = buf.get(..len) else { return SvcOut::Fail(err::EINVAL) };
         let (h, req) = match decode::<Request>(msg) {
             Ok((h, Ok(r))) => (h, r),
@@ -251,9 +254,12 @@ impl<H: Host> Services for BlkSvc<H> {
         Moved::NONE
     }
 
-    /// The connection's process ended (fs died or restarted): whatever it had staged is not its successor's.
-    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {
-        self.staged = Staged::Nothing;
+    /// A connection of the process that staged ended (fs died or restarted): what it had staged is not its successor's.
+    /// Another process's connection (a refused caller, a second one) ending leaves it alone.
+    fn closed(&mut self, _svc: u16, c: &ConnInfo) {
+        if c.pid == self.owner {
+            self.staged = Staged::Nothing;
+        }
     }
 
     fn rejected(&mut self, _svc: u16, _give: Moved) {}

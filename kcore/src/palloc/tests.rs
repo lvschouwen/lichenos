@@ -1099,3 +1099,27 @@ fn free_shm_accepts_only_a_live_shm_object_block() {
     assert_eq!(a.free_shm(shm, &mut mem), Err(Error::BadHandle));
     assert!(a.kernel_block(again).is_some());
 }
+
+/// #630: the system services' staging block (kernel/src/prod/svc.rs: a 256 KiB ELF file part and a 128 KiB flat image part,
+/// rounded to 512 KiB) is a kernel Data block like any: it must come from the P4's data arena, aligned to itself, zeroed,
+/// clear of every fixed range, with room left for the gfx surfaces' 1 MiB blocks after it.
+#[test]
+fn the_service_staging_block_fits_the_p4_data_arena_beside_the_surfaces() {
+    let mut a = Palloc::EMPTY;
+    a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
+    let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
+    let want = (256 + 128) * 1024;
+    let (_, b) = a.alloc_kernel(Kind::Data, want, Purpose::KernelData, Life::Service, &mut mem).unwrap();
+    assert_eq!((b.len, b.owner), (512 * 1024, KERNEL));
+    assert_eq!(b.off % b.len, 0, "one NAPOT block");
+    assert!(b.off >= DATA_ARENA.0 && b.off + b.len <= DATA_ARENA.0 + DATA_ARENA.1);
+    for k in [KERNEL_PSRAM, DISPLAY_FB, DISPLAY_FB1, SYS_DATA, DATA_LINK] {
+        assert!(!overlaps(b.off, b.len, k.0, k.1), "{b:x?} on {k:x?}");
+    }
+    assert!(mem.all(&b, 0), "zeroed");
+    // the gfx service's four 1 MiB surfaces (and a second staging block, as a restart's) still fit beside it
+    for _ in 0..4 {
+        a.alloc_kernel(Kind::Data, 1 << 20, Purpose::ShmObject, Life::Service, &mut mem).unwrap();
+    }
+    a.alloc_kernel(Kind::Data, want, Purpose::KernelData, Life::Service, &mut mem).unwrap();
+}
