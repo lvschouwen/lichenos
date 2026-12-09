@@ -193,7 +193,11 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     );
 
     begin("c6");
-    hw::c6::release();
+    // The same decision as prod's `c6::start` (#818): that module is not in the check images.
+    match lichen_kcore::c6boot::start(hw::c6::p4_reset_reason()) {
+        lichen_kcore::c6boot::Start::Release => hw::c6::release(),
+        lichen_kcore::c6boot::Start::Pulse => hw::c6::reset_pulse(),
+    }
     record(
         &mut t,
         "c6.strap",

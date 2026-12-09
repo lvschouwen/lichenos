@@ -35,8 +35,17 @@ pub use linkbench::{console_poll, poll};
 /// traffic (display-spec 1c; owner decision (a), 2026-12-03). Its radio services idle until the P4 configures them,
 /// which this kernel never does. The same release and rows as the check images.
 pub fn boot_release() {
-    hw::c6::release();
+    start();
     let (strap, en) = (hw::c6::strap_level(), hw::c6::en_level());
     kcheck!("c6.strap", if strap { Pass } else { Fail }, "gpio13 level={}", strap as u8);
     kcheck!("c6.en", if en { Pass } else { Fail }, "gpio12 level={}", en as u8);
+}
+
+/// Release after a power-on, pulse after any other P4 reset (#818): a C6 left in ROM download mode or stuck by a bench
+/// step only comes back through EN. Never waits on the C6 (not a GOOD dependency); the pulse itself is ~100 ms.
+pub fn start() {
+    match lichen_kcore::c6boot::start(hw::c6::p4_reset_reason()) {
+        lichen_kcore::c6boot::Start::Release => hw::c6::release(),
+        lichen_kcore::c6boot::Start::Pulse => hw::c6::reset_pulse(),
+    }
 }

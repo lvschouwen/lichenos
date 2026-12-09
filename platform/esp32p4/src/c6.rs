@@ -67,7 +67,7 @@ fn run(steps: &[Step]) {
 pub fn enter_rom() {
     run(&ENTER_ROM);
 }
-/// Level-only release, as prod boot has always done it: strap high, then EN high, no pulse and no wait. Use it when the
+/// Level-only release (prod boot after a power-on only, see `kcore::c6boot`): strap high, then EN high, no pulse and no wait. Use it when the
 /// C6 is not running yet (power-on); `reset_pulse` is the one for a running C6.
 pub fn release() {
     run(&RELEASE);
@@ -79,6 +79,14 @@ pub fn reset_pulse() {
 /// Hold the C6 in reset until `release` or `enter_rom`. Resets the TCA8418 and keeps it in reset.
 pub fn hold_reset() {
     run(&HOLD_RESET);
+}
+/// ROM `rtc_get_reset_reason(cpu)` (esp32p4.rom.ld: 0x4fc00018), the same call the stage logs.
+const ROM_RTC_GET_RESET_REASON: usize = 0x4FC0_0018;
+/// The P4's core 0 reset reason (`soc/reset_reasons.h`: 1 power-on), for the C6 start decision (#818).
+pub fn p4_reset_reason() -> u32 {
+    // SAFETY: a fixed ROM entry point of this chip; it reads the LP reset-cause registers.
+    let f: extern "C" fn(u32) -> u32 = unsafe { core::mem::transmute(ROM_RTC_GET_RESET_REASON) };
+    f(0)
 }
 pub fn strap_level() -> bool {
     gpio::level_in(STRAP_PIN)
