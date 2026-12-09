@@ -196,6 +196,22 @@ run_verb() {
     want=$(cut -d' ' -f1 "$bin.source" 2>/dev/null || true)
     [ -n "$want" ] && [ "$(sha256sum <"$bin" | cut -d' ' -f1)" = "$want" ] ||
         refuse "the installed lichen-bench does not match its .source sha256: main reinstalls it (tools/agent-bench-install.sh)"
+    # #800: the installed binary's own load-ram window can lag the linker script, so the image goes through the same
+    # front door as the other load-ram entry first. Fails closed: a checker that is missing or errors refuses the run.
+    if [ "$verb" = load-ram ]; then
+        local img='' seen_port=''
+        for a in "${args[@]}"; do
+            if [ -z "$seen_port" ]; then [ "$a" = "$port" ] && seen_port=1; continue; fi
+            [[ $a == -* ]] && continue
+            img=$a
+            break
+        done
+        if [ -n "$img" ] && [ -f "$img" ]; then
+            [ -f "$here/v3_load_ram_check.py" ] || refuse "load-ram: tools/v3_load_ram_check.py is missing"
+            python3 -I "$here/v3_load_ram_check.py" "$img" >"$run/check.out" 2>&1 ||
+                { local why; why=$(head -c 400 "$run/check.out"); rm -rf -- "$run"; refuse "load-ram: $why"; }
+        fi
+    fi
     cd "$run" || refuse "no temp dir"
     rc=0
     "$bin" "$verb" --i-hold-bench "${args[@]}" || rc=$?

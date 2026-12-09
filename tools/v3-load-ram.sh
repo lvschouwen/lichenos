@@ -8,7 +8,7 @@
 #   - the input is copied into a private temp dir first; the copy is what is checked, converted and uploaded, so
 #     the file cannot change between check and use
 #   - tools/v3_load_ram_check.py: every segment inside L2MEM 0x4FF00000-0x4FFC0000, none flash-mapped, every loaded
-#     byte inside 0x4FF00000-0x4FF3AFC0 (an ELF is converted to an image first and the result is checked too)
+#     byte inside 0x4FF00000-__map_ram_intact (0x4FF38FC0, kernel/link-esp32p4.ld, #800; an ELF is converted to an image first and the result is checked too)
 #   - one run at a time: flock on ~/badge-logs/v3-load-ram.lock (the kernel drops it when this script ends, so a
 #     crash never leaves a stale lock)
 #   - refuses while main holds the bench: the file ~/badge-logs/bench.lock exists. Main creates it (touch) before

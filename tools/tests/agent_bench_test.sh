@@ -81,6 +81,20 @@ check 0 "row id shape after --log" 726 run PORT k.bin --log irq.sweep; has "--lo
 check 3 "row id shape outside, escaping" 726 load-ram PORT ../../etc/x.y; has outside
 check 0 "second value after a row id is a path" 726 load-ram PORT --require irq.sweep low.load; has "irq.sweep $tmp/low.load"
 check 0 "flag between --require and id" 726 load-ram PORT --require --log irq.sweep; has "--log $tmp/irq.sweep"
+# #800: an image past the load-ram bound is refused before lichen-bench runs; one under it passes
+python3 - "$tmp" <<'PY'
+import struct, sys
+def img(path, end):
+    seg = end - 0x4FF01000
+    d = bytearray([0xE9, 1, 0, 0]) + struct.pack("<I", 0x4FF01000) + bytes(16)
+    d += struct.pack("<II", 0x4FF01000, seg) + bytes(seg)
+    open(path, "wb").write(bytes(d))
+img(sys.argv[1] + "/over.bin", 0x4FF38FC0 + 4)
+img(sys.argv[1] + "/under.bin", 0x4FF38FC0)
+PY
+check 3 "load-ram image past the bound" 726 load-ram PORT "$tmp/over.bin"; has "outside the loaded window"
+check 0 "load-ram image under the bound" 726 load-ram PORT "$tmp/under.bin" --timeout 5; has "ARGS load-ram"
+check 0 "other verbs skip the load-ram check" 726 run PORT "$tmp/over.bin"
 # M3: a hard link into tmp (or a slot) to the binary or a hook passes realpath, so it is refused by link count
 # (M4: also cargo's hard-linked release outputs as inputs): the binary gets a private copy, never the linked inode
 ln "$fake" "$tmp/hard.bin"

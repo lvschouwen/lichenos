@@ -42,8 +42,8 @@ LOAD_RAM_END = 0x4FF3A000
 # #792: what the ROM's RAM download leaves INTACT is lower than what it merely accepts. check-b at 2ec26bab ended at
 # 0x4FF392D0 and booted with its libcore rodata damaged (decimal digits and "0x" printed blank, then an instruction fetch
 # from address 0); a padded check-c ending at 0x4FF394C8 failed the same way, while check-b ended 0x4FF38130 (225,584 B)
-# ran every row. An image the bench loads by RAM download (`--ram-run`: the check halves) must end at or below the
-# highest end measured good; raising it needs a padded-image bisect on the badge, not a guess.
+# ran every row. #800 measured it: the ROM zeroes 16 bytes at 0x4FF38FC0. An image the bench loads by RAM download
+# (`--ram-run`) must end at or below `__map_ram_intact` of kernel/link-esp32p4.ld, the one source of that bound.
 def _ld_const(name: str) -> int:
     """An absolute symbol of kernel/link-esp32p4.ld (the one place the load-ram bound is written, #800)."""
     ld = pathlib.Path(__file__).resolve().parent.parent / "kernel" / "link-esp32p4.ld"
