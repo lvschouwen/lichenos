@@ -218,12 +218,13 @@ class Recover(Base):
         self.assertIn("#2 not ready: wip commits " + wip, out)
         self.assertNotIn("merge #2", out)
 
-    def test_ready_to_merge_needs_ok_review_and_no_wip(self):
+    def test_ready_to_merge_needs_no_open_review_and_no_wip(self):
         wt = self.slot("wt-3", "feat/3-x")
         tip = self.commit("feat: x (#3)", "x.txt", cwd=wt)
         self.lane(3, slot=wt, branch="feat/3-x", checkpoint=tip, status="ready-to-merge", next="merge")
-        self.assertIn("#3 not ready: no ok review verdict", self.recover())
+        self.assertIn("merge #3 (feat/3-x)", self.recover())  # no review needed (#807)
         self.review("add", "3", "rev-3", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "main...main")
+        self.assertIn("#3 not ready: an open review (pending or not ok)", self.recover())
         self.review("verdict", "3", "ok-to-merge")
         out = self.recover()
         self.assertIn("== READY TO MERGE ==\n#3 feat/3-x (tip %s)" % tip, out)

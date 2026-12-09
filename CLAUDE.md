@@ -6,7 +6,7 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 - The legacy C/ESP-IDF/LVGL tree (v1 BadgeVMS, v2 Lichen) lives on `legacy/v1` and `legacy/v2` (tags and branches); building the old C6 image: `docs/legacy-c6-image.md`.
 
 ## Build and check
-- Full gate, green before every commit: `./check.sh` (fmt, host tests, every image profile, clippy, prod-has-no-check-code guards, image and stack checks, QEMU harness, licences, notices, boot/c6/sdk/bench workspaces, gate and guard tests). Log to a file, 600 s timeout (cold builds: background). Gate details: `.claude/rules/build-gates.md`.
+- While developing: the targeted tests and builds for what you touched. Full gate at integration (merge, push to main; the pre-push hook runs it): `./check.sh` (fmt, host tests, every image profile, clippy, prod-has-no-check-code guards, image and stack checks, QEMU harness, licences, notices, boot/c6/sdk/bench workspaces, gate and guard tests). Log to a file, 600 s timeout (cold builds: background). Gate details: `.claude/rules/build-gates.md`.
 - Images: `./build.sh qemu-virt|esp32p4 [profile]` (never `--workspace`). The build id is `fw-<sha>`, `-dirty` for any uncommitted change; pin it with `LICHEN_PIN_BUILD_ID` for byte-identity proofs.
 - A moved target dir keeps old absolute paths: `cargo clean` before a comparison build.
 - A behaviour change ships with a host test that fails before and passes after; pure logic goes in `no_std` host-testable crates.
@@ -24,7 +24,7 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 
 ## Agents (standard: `~/.claude/rules/common/agent-runs.md`)
 - Check `agent-check` (= `./check.sh`); warm pool `agent-wt`; guards `lichen-implementer.md`, `lichen-reviewer.md`, `.claude/hooks/guard-badge.sh` (fails closed without `tools/onair_guard.sh`).
-- Models: Sonnet by default for implementation, orchestration and the bench owner; Haiku for straightforward code and mechanical work; Opus or Fable only when complexity, a failed attempt or a concrete risk justifies it. At most 6 agents active.
+- Models: Sonnet by default for implementation, orchestration and the bench owner; Haiku for straightforward code and mechanical work; Opus or Fable only when complexity, a failed attempt or a concrete risk justifies it. Effort per task: `low` for routine work and orchestration, `medium` for ordinary implementation, `high` only when justified (pass `effort` on dispatch). At most 6 agents active.
 - Product invariants (hold on every task; an independent review only on a concrete risk to one): kernel traps, PMP and syscall checks, task and memory books, the P4 <-> C6 contract (#234), DMA and cache coherence, gates that must not fail open, anything that changes what the badge transmits, eFuses.
 - Pre-push gates are `docs` and `rust` (`tools/gate/check.sh <docs|rust>`; `v3` and `v2` are aliases of `rust` while old bases exist). Branch `main` is the Rust line; `v3` stays gated as a pointer until retired (#776).
 - Records (`orchestration/records.md`) live in `~/.local/state/lichen-orch`, written through `orchestration/tools/` (`lane.py`, `review.py`). After a /clear run `orchestration/tools/recover.sh`.

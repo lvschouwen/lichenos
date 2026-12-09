@@ -5,19 +5,16 @@ A pointer, not a log. Open work, decisions and evidence of finished work live on
 here only for live state that exists nowhere else (a running soak or agent and its run dir), and remove it
 when the run ends. The old wave logs are in git history (before #483).
 
-## Process (owner, 2026-11-13)
-- A wave = a batch of reviewed merges. Merge one branch at a time (rebase, ff-only, full check), push, relabel
-  build, ONE flash, then a brief remote bench run from a script main writes. A wave closes only after its bench.
-- Flash over Wi-Fi without asking (P4 and C6, C6 bundle first). Ask the owner only when the permission check refuses.
-- Bench scripts: remote only, every allowed command listed, on-air sends only to `#badgetest`. Bench debt is
-  folded into wave benches; a read-only prep agent compiles the steps from the issues first.
+## Process (owner 2026-11-13, lean since 12-09, #807)
+- Merge at natural pauses, one branch at a time (rebase, ff-only, full check), push; then one flash and a short bench
+  run by the bench owner. Targeted checks while developing, the full gate at integration only.
 - When the owner is at the badge, announce each visible step and wait. Destructive steps and injected Enter
   presses need his word. Steps that would put a secret through main's context go into an owner-run `!` script
   (`~/.config/why2025-badge/owner-onair.sh`, `owner-token.sh`).
-- Security checklist for briefs and reviews: `orchestration/plans/epic-395.md` section 6.
+- Security checklist for briefs and risk reviews: `orchestration/plans/epic-395.md` section 6.
 
 ## Merging
-- `orchestration/tools/merge-one.sh <slot> <branch> <tag>` merges one reviewed branch: rebases it onto main (a conflict in
+- `orchestration/tools/merge-one.sh <slot> <branch> <tag>` merges one branch: rebases it onto main (a conflict in
   the workspace `Cargo.toml` member list is union-merged by `union.py`), fast-forwards, runs the full check (`./check.sh`).
   It stops on any other conflict: resolve it in the slot, `git rebase --continue`, run it again. `SOAK_SCRATCH` = a dir for its logs.
 - Conflict files: `Cargo.toml` (workspace members), `Cargo.lock`, `check.sh` (the per-profile build and guard lists), `THIRD_PARTY_NOTICES.txt` (regenerate with `tools/gen_notices.py`), `tools/gate/*`.
@@ -41,35 +38,29 @@ when the run ends. The old wave logs are in git history (before #483).
 - `fw storage` listings during a soak skew the timing figures: note them when you run one.
 - Soak tooling (`soak_driver.py`, `soak_report.py`) was v2-only and lives on `legacy/v2`; the Rust line has no soak driver yet.
 
-## Economy (owner 2026-12-08)
-Goal: finished Core Release work per token, not parallelism. Measure with `orchestration/tools/usage.py [--since D] [--by model]`
-(deterministic, prints a table only); report it at checkpoints (a #724 comment), not continuously.
-- **Ceiling:** at most 6 agents active at once including main; aim for 4: main, 2-3 Sonnet implementers, the Sonnet bench
-  holder, at most one specialist reviewer when justified. No nested teams.
-- **Models:** pass `model` on every dispatch. Sonnet by default (implementation, tests, docs, routine review, bench); Haiku for
-  mechanical lookups and sweeps; Opus only for genuinely hard architecture, security or hardware reasoning (one review pass or
-  one plan, short-lived), never for a long-lived implementer. Audit 12-08: 89 % of the cost came from long-lived Opus implementers'
-  cache reads.
-- **Teammates:** don't start one per issue. Give a related next issue to an existing implementer while its context is still
-  relevant; start a fresh Sonnet implementer when that context has grown large or turned stale. Use a short-lived subagent when
-  no coordination is needed. Don't message idle teammates you don't need (any message, a shutdown too, reloads their whole
-  transcript); leave them idle.
-- **Briefs:** issue number, slot and branch, files, acceptance criteria and the decisions that apply (never make an agent
-  rediscover them). Messages under ~150 words to one recipient; no broadcasts, no status polling; logs stay on disk (tail or grep).
-- **Reviews:** risk-based. Routine work gets tests, gates and one Sonnet review pass. Risk areas (CLAUDE.md) get one independent
-  specialist pass (Opus where the risk is real). Fixes get a delta review only. No two agents on the same question unless
-  there are genuinely competing hypotheses.
-- **Bench:** a lane sends one complete request (SHA, profile, commands, expected lines, pass/fail). The holder batches,
-  reuses artefacts whose SHA and config match, doesn't rebuild identical commits or restore standing firmware, keeps full
-  logs on disk and replies with a short structured result.
+## Economy (owner 12-08, 12-09)
+Goal: finished Core Release work per token. Measure with `orchestration/tools/usage.py [--since D] [--by model]`; report at
+checkpoints (a #724 comment), not continuously.
+- At most 6 agents including main; aim for main, 2-3 implementers and the bench owner. No nested teams.
+- Cheapest capable model and effort per task, passed on dispatch (CLAUDE.md "Agents"). Never a long-lived Opus implementer
+  (audit 12-08: 89 % of the cost was their cache reads).
+- Reuse an implementer for a related next issue while its context is relevant; otherwise a fresh Sonnet one or a short
+  subagent. Don't message idle teammates.
+- Briefs: issue, slot and branch, files, acceptance criteria, the decisions that apply. Messages under ~150 words, one
+  recipient, no polling; logs stay on disk.
+- Trust teammates: no re-reading their diffs or rerunning their tests; the full gate at merge is the completion check.
+  Independent review only on a concrete risk to a product invariant (CLAUDE.md), one pass, fixes in one commit.
+  Non-blocking findings go to the backlog.
+- Bench: a lane sends one complete request (SHA, profile, commands, expected lines, pass/fail); the holder batches,
+  reuses matching artefacts, keeps logs on disk and replies with a short structured result.
 
 ## Recovery after a /clear
 Records and format: `orchestration/records.md`. Nothing below deletes, resets or cleans a slot.
 1. Agents: `ListAgents`; note who is still running and who finished but shows running.
 2. `orchestration/tools/recover.sh`: worktrees, lane and review records reconciled against git, the next actions.
 3. Reconcile every FLAG it prints (checkpoint not on branch, branch missing, slot dirty but ready, stale record): fix the record with `lane.py set`, or message the owner.
-4. Reviews (v3 reviews use `lichen-reviewer`, which also covers Rust and asm and writes its own record): resume each pending one as a delta (the printed range); post finished ones with `orchestration/tools/publish-review.sh <file>` (prints the command, main runs it).
-5. Merge-ready: lanes listed under READY TO MERGE (ready-to-merge, no wip commits, ok review): rebase, gate, merge one at a time.
+4. Reviews, if any ran: a pending record blocks its issue at push; finish it as a delta or close it; post finished ones with `orchestration/tools/publish-review.sh <file>` (main runs the printed command).
+5. Merge-ready: lanes listed under READY TO MERGE (no wip commits, no open review): rebase, gate, merge one at a time.
 6. Resume: for each PRESERVE slot or interrupted lane, restart the owner from its wip checkpoint and `next:` line in the same slot; never reset a slot with unfinished work.
 7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
 8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
@@ -97,8 +88,6 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - Agents cannot write GitHub issues (hook): they draft in the scratchpad, main posts.
 - Standing decisions: ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present, no core-0 IRQ
   model change; option D for services (ADR-001, docs/adr-001-system-services.md, owner Q1-Q6 on #630).
-- A rebase changes SHAs: the review gate wants a `review-trunk` record over origin/main..tip (`review.py add <issue> review-trunk
-  --range`, `resolve <issue> L1 verified <sha>`, `verdict`); a finding of an older record can't be resolved with a post-rebase
-  SHA, note it in the trunk record. The docs gate needs a base: `tools/gate/check.sh docs origin/main`.
+- The docs gate needs a base: `tools/gate/check.sh docs origin/main`.
 - #648 experiment parked on origin/exp/648-prefetch, not for merge. Reproducible-build gaps: #780 (deferred).
 - Graph (optional): root `graphify-out/`, `graphify update .` after merges. A long gate or push drops SSH: verify the origin ref and retry.

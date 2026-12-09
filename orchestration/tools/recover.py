@@ -265,8 +265,8 @@ def report_ready(lane_res, verdicts, out, actions):
             continue
         if facts["wip"]:
             out.append("#%s not ready: wip commits %s" % (issue, " ".join(facts["wip"])))
-        elif not verdicts.get(issue) or not all(verdicts[issue]):
-            out.append("#%s not ready: no ok review verdict" % issue)
+        elif not all(verdicts.get(issue, [])):  # reviews are optional (#807); one that ran must be ok
+            out.append("#%s not ready: an open review (pending or not ok)" % issue)
         else:
             ready.append(issue)
     for issue in ready:

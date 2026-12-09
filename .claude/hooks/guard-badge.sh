@@ -29,8 +29,9 @@ deny() {
 # nodes); only what it lets on air is judged below.
 [ -n "$cmd" ] || finish
 # 0. Subagents and teammates (the hook input carries an agent_id) reach the badge only through the MAIN checkout's
-#    tools/v3-load-ram.sh (#614: RAM-bounded, locked, no flash) or tools/agent-bench.sh (#726: lichen-bench badge
-#    verbs under the agent's own claim on bench.lock, flash and wipe allowed, never eFuse), and only as one plain invocation: its absolute path,
+#    tools/agent-bench.sh (#726: lichen-bench badge verbs, load-ram included, under the agent's own claim on
+#    bench.lock, flash and wipe allowed, never eFuse). tools/v3-load-ram.sh is main's (#807): it runs without a claim,
+#    and all physical badge access belongs to the current bench owner. Only as one plain invocation: its absolute path,
 #    then arguments of [A-Za-z0-9_./+:=@%,-] separated by spaces. No separator, expansion, redirect, newline, wrapper
 #    or variable prefix gets through, and a slot's own (editable) copy is refused. The main checkout is the git common
 #    dir's parent (of this hook's checkout, not the
@@ -43,10 +44,10 @@ if [ -n "$agent_id" ]; then
   # never on the cwd in the hook input: an agent that cd's into a repo of its own must not get that repo's copy trusted
   hook_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   common=$(git -C "$hook_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-  # #726: tools/agent-bench.sh is the second trusted wrapper (lock-gated flash, wipe and run under an agent's claim;
-  # never eFuse), judged exactly like v3-load-ram.sh
-  trusted='' trusted2=''
-  case $common in /*/.git) trusted=${common%/.git}/tools/v3-load-ram.sh trusted2=${common%/.git}/tools/agent-bench.sh ;; esac
+  # #726: tools/agent-bench.sh is the one trusted wrapper (lock-gated flash, wipe, load-ram and run under the agent's
+  # claim; never eFuse). #807: v3-load-ram.sh is no longer trusted for agents, it needs no claim
+  trusted2=''
+  case $common in /*/.git) trusted2=${common%/.git}/tools/agent-bench.sh ;; esac
   wrapper_re='^(/[A-Za-z0-9_./-]+)( +[A-Za-z0-9_./+:=@%,-]+)* *$'
   # #732: agent-bench.sh alone may carry quoted c6 bench words, each exactly one of the four (plus `c6 log <1..120>`, #735) and only as the value
   # of --send; each is swapped for a plain placeholder, so the plain-argument check below still judges the rest.
@@ -64,8 +65,7 @@ if [ -n "$agent_id" ]; then
     logre=' --send "c6 log (120|1[01][0-9]|[1-9][0-9]?)" '
     while [[ $wcmd =~ $logre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
   fi
-  if [ -n "$trusted" ] && [[ $wcmd =~ $wrapper_re ]] &&
-    { [ "${BASH_REMATCH[1]}" = "$trusted" ] || [ "${BASH_REMATCH[1]}" = "$trusted2" ]; }; then
+  if [ -n "$trusted2" ] && [[ $wcmd =~ $wrapper_re ]] && [ "${BASH_REMATCH[1]}" = "$trusted2" ]; then
     finish
   fi
   # the bench lock is main's: an agent that removed it could load-ram during main's flash or soak. The whole
@@ -89,7 +89,7 @@ if [ -n "$agent_id" ]; then
     deny "agents reach the badge with lichen-bench only through the main checkout's tools/agent-bench.sh, as one plain command (claim <issue>, then <issue> <verb> ...; #726)"
   fi
   if printf '%s\n' "$cmd" | grep -qE "${cw}(badge\.sh|v3-load-ram\.sh|ssh|scp|esptool(\.py)?)([[:space:]]|\$)"; then
-    deny "agents may run only the main checkout's tools/v3-load-ram.sh or tools/agent-bench.sh (#726), as one plain command (no ; & | \$ \` ( ) { } < > or newline, no wrapper or variable prefix, not a slot copy) toward the badge; every other badge.sh verb, ssh and esptool is main's (#614)"
+    deny "agents reach the badge only through the main checkout's tools/agent-bench.sh under their bench claim (claim <issue>, then <issue> load-ram|<verb> ...; #726, #807), as one plain command (no ; & | \$ \` ( ) { } < > or newline, no wrapper or variable prefix, not a slot copy) toward the badge; every other badge.sh verb, ssh and esptool is main's (#614)"
   fi
 fi
 if printf '%s' "$cmd" | grep -qE 'badge\.sh[^|;&]*flash-fw[^|;&]*--wipe-storage'; then

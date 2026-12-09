@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Host test (#614): the guard hook lets a subagent or teammate (hook input with an agent_id) run ONLY the main
-# checkout's tools/v3-load-ram.sh toward the badge, as one plain command. Every other badge.sh verb, ssh, scp, esptool,
+# Host test (#614, #726, #807): the guard hook lets a subagent or teammate (hook input with an agent_id) run ONLY the
+# main checkout's tools/agent-bench.sh toward the badge (under its bench claim), as one plain command. Every other badge.sh verb, ssh, scp, esptool,
 # a slot's own copy of the wrapper and any injection around the wrapper are denied. The main session (no agent_id) is
 # judged exactly as before: badge.sh verbs pass there.
 set -uo pipefail
@@ -22,6 +22,7 @@ hook=$main/.claude/hooks/guard-badge.sh
 evil=$tmp/evil
 git init -q "$evil" && mkdir -p "$evil/tools"
 W=$main/tools/v3-load-ram.sh
+B=$main/tools/agent-bench.sh
 fail=0
 decision() { # $1 = command, $2 = agent id (empty for main), $3 = cwd; prints deny, ask or pass
   local out
@@ -36,12 +37,13 @@ expect() { # $1 = expected, $2 = command, $3 = agent id (default: an agent), $4 
   got=$(decision "$2" "${3-agent-1}" "${4-$slot}")
   [ "$got" = "$1" ] || { echo "FAIL: '$2' (agent '${3-agent-1}'): $got, expected $1" >&2; fail=1; }
 }
-# Agents: the main checkout's wrapper, plain arguments only
-expect pass "$W $slot/kernel.elf"
-expect pass "$W $slot/kernel.elf --timeout 30 --follow"
-expect pass "$W kernel.bin"
-expect pass "$W $slot/a-b_c.d/k.bin   --timeout   5 "
-expect pass "$W kernel.bin" agent-1 "$main"
+# Agents (#807): v3-load-ram.sh is main's; an agent's RAM load goes through agent-bench.sh <issue> load-ram under its
+# claim, so every physical badge access holds the bench ownership
+expect deny "$W $slot/kernel.elf"
+expect deny "$W $slot/kernel.elf --timeout 30 --follow"
+expect deny "$W kernel.bin"
+expect deny "$W $slot/a-b_c.d/k.bin   --timeout   5 "
+expect deny "$W kernel.bin" agent-1 "$main"
 # Agents: a slot's own copy, a relative path or any wrapping of the wrapper is denied
 expect deny "$slot/tools/v3-load-ram.sh k.bin"
 expect deny "tools/v3-load-ram.sh k.bin"
@@ -54,7 +56,7 @@ expect deny "xargs $W k.bin"
 expect deny "BADGE_PORT=/dev/ttyACM0 $W k.bin"
 expect deny "cd /x && $W k.bin"
 expect deny "bash -c '$W k.bin'"
-expect pass "$W k.bin" agent-1 "$tmp"     # trust does not depend on the agent's cwd
+expect deny "$W k.bin" agent-1 "$tmp"
 expect deny "$evil/tools/v3-load-ram.sh k.bin" agent-1 "$evil"   # a repo the agent cd'd into is not trusted
 expect deny "rm -f ~/badge-logs/bench.lock"
 expect deny "touch /home/x/badge-logs/bench.lock"
@@ -63,22 +65,22 @@ expect deny "cd ~/badge-logs && rm -f bench.l?ck"
 expect deny "rm -f ~/badge-logs/*"
 expect pass "rm -f ~/badge-logs/bench.lock" ""   # main owns it
 # Agents: injections after or around the wrapper are denied
-expect deny "$W k.bin; ls"
-expect deny "$W k.bin && ls"
-expect deny "$W k.bin | tail -n 5"
-expect deny "$W k.bin 2>&1"
-expect deny "$W k.bin > /tmp/x"
-expect deny "$W k.bin < /dev/null"
-expect deny "$W \$(id)"
-expect deny "$W \`id\`"
-expect deny "$W 'k.bin'"
-expect deny "$W (k.bin)"
-expect deny "$W {a,b}"
-expect deny "$W k.bin &"
-expect deny "$W k.bin"$'\n'"ls"
-expect deny "$W k.bin"$'\n'"$W k.bin"
-expect deny "$W k.bin"$'\t'"--follow"
-expect deny "ls"$'\n'"$W k.bin"
+expect deny "$B 726 load-ram PORT k.bin; ls"
+expect deny "$B 726 load-ram PORT k.bin && ls"
+expect deny "$B 726 load-ram PORT k.bin | tail -n 5"
+expect deny "$B 726 load-ram PORT k.bin 2>&1"
+expect deny "$B 726 load-ram PORT k.bin > /tmp/x"
+expect deny "$B 726 load-ram PORT k.bin < /dev/null"
+expect deny "$B 726 load-ram PORT \$(id)"
+expect deny "$B 726 load-ram PORT \`id\`"
+expect deny "$B 726 load-ram PORT 'k.bin'"
+expect deny "$B 726 load-ram PORT (k.bin)"
+expect deny "$B 726 load-ram PORT {a,b}"
+expect deny "$B 726 load-ram PORT k.bin &"
+expect deny "$B 726 load-ram PORT k.bin"$'\n'"ls"
+expect deny "$B 726 load-ram PORT k.bin"$'\n'"$B 726 load-ram PORT k.bin"
+expect deny "$B 726 load-ram PORT k.bin"$'\t'"--follow"
+expect deny "ls"$'\n'"$B 726 load-ram PORT k.bin"
 # Agents: everything else toward the badge is denied
 for verb in "load-ram /dev/ttyACM0 k.bin" "flash-fw /dev/ttyACM0" "ota-firmware 192.0.2.1" "console /dev/ttyACM0 x" \
   "restore /dev/ttyACM0 f.bin --yes" "backup /dev/ttyACM0" "ports" "monitor /dev/ttyACM0" "crash /dev/ttyACM0" \
@@ -90,8 +92,8 @@ for verb in "load-ram /dev/ttyACM0 k.bin" "flash-fw /dev/ttyACM0" "ota-firmware 
 done
 expect deny "tools/badge.sh"
 expect deny "FOO=1 /abs/badge.sh ports"
-expect deny "$W k.bin; tools/badge.sh flash-fw /dev/ttyACM0"
-expect deny "$W k.bin && ssh host ls"
+expect deny "$B 726 load-ram PORT k.bin; tools/badge.sh flash-fw /dev/ttyACM0"
+expect deny "$B 726 load-ram PORT k.bin && ssh host ls"
 expect deny "ssh host 'ls'"
 expect deny "scp k.bin host:/tmp"
 expect deny "esptool --port /dev/ttyACM0 chip-id"
@@ -105,7 +107,6 @@ expect pass "git commit -m 'feat(tools): badge.sh load-ram takes --baud (#614)'"
 expect pass "ls tools"
 # Agents (#726): the main checkout's agent-bench.sh, plain arguments only; slot builds of lichen-bench and the
 # installer are main's
-B=$main/tools/agent-bench.sh
 expect pass "$B claim 726"
 expect pass "$B claim 726 60"
 expect pass "$B 726 deploy PORT layout.txt"

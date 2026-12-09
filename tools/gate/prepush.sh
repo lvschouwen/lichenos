@@ -3,7 +3,7 @@
 # has no whole-tree stamp. $1 = the base commit; AGENT_PREPUSH_SHA = the pushed sha (= HEAD, the hook checks that).
 #
 # 1. wip guard: no commit in the range may have a subject starting with "wip", any case, with or without a bracket or separator, (recoverable checkpoints, #667).
-# 2. review_check.py: every code commit in the range needs an issue with an ok review record (#679).
+# 2. review_check.py: every code commit names an issue, and a pending or not-ok review record of that issue blocks it (#679, #807).
 # 3. select.py classifies every path the range touches into the gates docs and rust (infra and unknown = all; v3 and v2 are aliases of rust, #776).
 # 4. Each selected gate runs through tools/gate/check.sh in the order docs, rust; a stamped gate is free.
 # With no usable base the range is "every commit not on a remote", and select.py picks all gates.
@@ -104,7 +104,7 @@ if printf '%s\n' "$subjects" | grep -qiE '^[[:space:]]*\[?wip([^[:alpha:]]|$)'; 
   exit 1
 fi
 
-# 2. review requirement (#679): code commits for an issue need an ok review record; the owner override is logged
+# 2. review gate (#679, #807): code commits name an issue; an open review of it blocks; the owner override is logged
 python3 -I "$gdir/tools/gate/review_check.py" "$base" "$sha" || exit 1
 
 sel=$(python3 -I "$gdir/tools/gate/select.py" select "$base" "$sha") || { echo "gate: select.py failed" >&2; exit 1; }

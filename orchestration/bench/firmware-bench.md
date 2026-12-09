@@ -7,7 +7,7 @@ or loads the badge: lanes compile, run host tests, QEMU and static checks, then 
 ## Route
 - C6 reads allowed on `--send` (#732, #760): `c6 status|info|sdio|write c6img`, and `c6 log <1..120>`.
 - Claim: `tools/agent-bench.sh claim 746 120` (extend the same way before it lapses); `tools/agent-bench.sh 746 <verb>`
-  for every badge verb, `tools/v3-load-ram.sh` for RAM runs. Binary: `~/.local/state/lichen-orch/bin/lichen-bench`.
+  for every badge verb, RAM runs included (`load-ram`; `tools/v3-load-ram.sh` needs no claim and is main's, #807). Binary: `~/.local/state/lichen-orch/bin/lichen-bench`.
 - Slot: wt-6 (detached on a v3 commit; reset it to the requested SHA for builds). Never build in a lane's slot.
 - Never: eFuse writes or burns of any kind, ssh, push, GitHub writes (draft comments in the scratchpad; main posts).
 - On-air sends: `#badgetest` only. C6 QIO (status-register write) only after main's explicit go for #735 step 2.

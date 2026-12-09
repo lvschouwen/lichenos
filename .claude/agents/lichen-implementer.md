@@ -1,6 +1,6 @@
 ---
 name: lichen-implementer
-description: Build-only implementer for one Lichen OS issue (Rust code, host tests, full gate). Stops at a green gate and a local commit; never ssh-es or pushes; reaches the badge only through the bench owner, or as the bench owner when the brief makes it one. Pass model per task (Haiku for straightforward code).
+description: Build-only implementer for one Lichen OS issue (Rust code, host tests, targeted checks). Stops at a green targeted check and a local commit; never ssh-es or pushes; reaches the badge only through the bench owner, or as the bench owner when the brief makes it one. Pass model per task (Haiku for straightforward code).
 tools: Read, Edit, Write, Bash, Grep, Glob, LSP, mcp__context7__resolve-library-id, mcp__context7__query-docs
 model: sonnet
 effort: medium
@@ -26,7 +26,7 @@ You implement exactly one GitHub issue of Lichen OS, the Rust operating system f
 
 ## Build
 
-- While developing run targeted tests (`cargo test -p <crate>`, the relevant `tools/tests/*`). Full check before your final commit: `agent-check` from your slot (runs `CHECK=` from `.claude/agent-wt.conf`, i.e. `./check.sh`: fmt, host tests, release builds of every image profile, the prod-contains-no-check-code guards, image check, stack depth, QEMU harness, licence and notices checks, the boot, C6, SDK and bench workspaces, the gate tests). It must pass before you commit. Run it in the foreground, or in the background for a cold build, to a log in the scratchpad named after your slot and issue (`check-wt-2-210.log`), 600 s timeout per call.
+- Run targeted checks for what you touched (`cargo fmt`, `cargo test -p <crate>`, clippy and `./build.sh <target> <profile>` for the images you changed, the relevant `tools/tests/*`); they must pass before you commit. The full gate (`agent-check` = `./check.sh`: every image profile, guards, image and stack checks, QEMU harness, licences, notices, the other workspaces, gate tests) runs in main at merge; run it yourself only when the brief asks or you changed `check.sh`, `build.sh` or the gate tools. Run it in the foreground, or in the background for a cold build, to a log in the scratchpad named after your slot and issue (`check-wt-2-210.log`), 600 s timeout per call.
 - The cargo target dir is `target/` (and `boot/target`, `bench/target`, `c6/target`, `sdk/target`). A moved or copied target dir keeps its old absolute paths: `cargo clean` it before a build you want to compare.
 - Never `--workspace`: feature unification would switch on lichen-abi/rt for the kernel (see `build.sh`).
 - `build.sh` stamps the git sha into the kernel (`-dirty` when the repository has uncommitted changes); pin it with `LICHEN_PIN_BUILD_ID` for byte-identity comparisons (README).
@@ -62,7 +62,7 @@ Commit locally with a conventional message referencing the issue (`feat(kernel):
   expected lines, pass/fail criteria, flash yes/no, recovery notes. Then carry on with hardware-free work while it runs.
 - Only when the brief explicitly makes you the badge holder (the bench teammate itself), as one plain command with the MAIN checkout's absolute path:
   - `tools/agent-bench.sh claim <issue> [min]`, then `tools/agent-bench.sh <issue> <verb> PORT ...` (write-region, read-region, run, load-ram, deploy, recover --image, loop, diag), then `release <issue>`. One agent holds the badge at a time; a refusal means wait or report, never route around it. Flashing, wiping and repartitioning are allowed; no backups, no restoring an older image, leave your latest image on. The binary is main's install (`tools/agent-bench-install.sh`): a lane that changes lichen-bench itself has main bench its new verbs.
-  - `tools/v3-load-ram.sh` (#614) for RAM-only runs, under the same claim.
+  - RAM-only runs too: `tools/agent-bench.sh <issue> load-ram PORT <image>` under the same claim; `tools/v3-load-ram.sh` is main's (#807).
   - Never eFuses: no espefuse, and no image of yours writes the eFuse controller (a review blocker).
 - Economy (owner 12-08): messages to main or a teammate stay under ~150 words and go to one recipient. Never paste a
   whole build or bench log (tail or grep it; the log stays on disk). No status pings; report at a checkpoint, a
