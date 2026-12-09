@@ -159,6 +159,15 @@ impl<P: Platform> Home<P> {
     pub fn child(&self) -> Option<&str> {
         self.child.as_ref().map(|(_, n)| n.as_str())
     }
+    /// Home's first look at the focus, right after it asked for it. Not granted is not "lost": the compositor gives the
+    /// shell the focus only once its surface shows (#633), so a Home that stayed hidden until FocusGained would never
+    /// present and never get it (#817: black panel). Only a grant acts; the first frame is drawn either way.
+    pub fn started(&mut self, granted: bool) {
+        if granted {
+            self.on_focus(true);
+        }
+    }
+
     /// The input service's focus events: Home draws only while it has the focus. Regaining it repaints everything
     /// (the child drew over the screen) and says what still runs; a child that ended meanwhile is not "running".
     pub fn on_focus(&mut self, gained: bool) {

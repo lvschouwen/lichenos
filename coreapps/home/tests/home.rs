@@ -423,3 +423,14 @@ fn a_child_that_ends_before_the_raise_got_through_is_not_raised() {
     h.sync_focus(&mut f);
     assert!(f.raised.is_empty());
 }
+
+/// #817: the compositor gives Home the focus only after its surface shows, so a start without the focus must still
+/// draw the first frame; hiding Home until FocusGained left the panel black for ever.
+#[test]
+fn a_start_without_the_focus_still_shows_the_first_frame() {
+    let mut h = Home::new(Fake::new(3));
+    h.started(false);
+    assert!(h.visible(), "not granted yet is not hidden");
+    h.started(true);
+    assert!(h.visible());
+}

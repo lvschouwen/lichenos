@@ -49,7 +49,7 @@ fn main(_: Args) -> Result<()> {
     let granted = input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut home = Home::new(SdkPlatform::connect(Sys));
-    home.on_focus(granted);
+    home.started(granted);
     // Keys of one wake, in order (the queue is drained whole, none dropped); a full batch drops the rest.
     let mut keys = [None; KEYS];
     loop {
