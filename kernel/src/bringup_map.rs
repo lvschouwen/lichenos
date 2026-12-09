@@ -126,6 +126,18 @@ fn pma_plan() -> bool {
     pma::kernel_entries().iter().all(|&(i, e)| live[i] == e)
 }
 
+/// One armed M word store at `addr` (`expect_fault`): the cause of the trap it took (0xFFF: none) and whether `unchanged`
+/// still holds afterwards. The KCOLD probe's W^X row (#793).
+pub fn store_fault(addr: usize, value: u32, unchanged: impl FnOnce() -> bool) -> (u16, bool) {
+    // SAFETY: a linker symbol; only its address is used.
+    let pc = unsafe { self::addr(&map_mstore_at) } as u32;
+    mtrap::expect_fault(pc);
+    // SAFETY: the armed handler skips the store if it faults; the caller names a word whose change it can tolerate.
+    unsafe { map_mstore(addr, value) };
+    let c = mtrap::take_caught();
+    (c.map_or(0xFFF, |c| lichen_kcore::trap::decode(c.cause).code), unchanged())
+}
+
 /// check-a, after the PSRAM rows: M stores through the uncached PSRAM alias trap (PMA entry 6) and change nothing; M
 /// reads there still work. Without PSRAM mapped even the read would fault unarmed, so the row only reports.
 pub fn nc_store(t: &mut Tally, psram_up: bool) {
