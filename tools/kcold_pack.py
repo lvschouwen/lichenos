@@ -3,6 +3,7 @@
 
     kcold_pack.py blob  <kernel.elf> <blob.bin> [<desc.bin>]   dump .text.kcold into a blob (+ the 48-byte descriptor)
     kcold_pack.py patch <kernel.elf> <desc.bin> <out.elf>      write the descriptor into the ELF's .lichen.kcold section
+    kcold_pack.py slot  <kernel.bin> <blob.bin> <out.bin>      the flashable slot image: the kernel image, 0xFF up to SLOT_OFFSET, the blob
     kcold_pack.py check <blob.bin>                             parse and verify a blob
 
 The blob is a 256-byte header (magic LKCD, version, entry count, body length, SHA-256 of the header with its hash field
@@ -128,6 +129,19 @@ def patch_descriptor(d: bytes, desc: bytes) -> bytes:
     return bytes(out)
 
 
+SLOT_OFFSET = 0x1BF000
+SLOT_SIZE = 0x200000
+
+
+def slot_image(kernel: bytes, blob: bytes) -> bytes:
+    """The kernel image, then the blob at SLOT_OFFSET (0xFF between): what is written at the kernel slot."""
+    if len(kernel) > 0x40000:
+        raise PackError(f"the kernel image is {len(kernel):#x} bytes, past the bundle offset 0x40000")
+    if SLOT_OFFSET + len(blob) > SLOT_SIZE:
+        raise PackError("the blob runs past the kernel slot")
+    return kernel.ljust(SLOT_OFFSET, b"\xff") + blob
+
+
 def main(argv):
     try:
         if argv[1:2] == ["blob"] and len(argv) in (4, 5):
@@ -141,6 +155,8 @@ def main(argv):
             print(f"kcold_pack: blob {len(r[0])} bytes, sha256 {hashlib.sha256(r[0]).hexdigest()}")
         elif argv[1:2] == ["patch"] and len(argv) == 5:
             open(argv[4], "wb").write(patch_descriptor(open(argv[2], "rb").read(), open(argv[3], "rb").read()))
+        elif argv[1:2] == ["slot"] and len(argv) == 5:
+            open(argv[4], "wb").write(slot_image(open(argv[2], "rb").read(), open(argv[3], "rb").read()))
         elif argv[1:2] == ["check"] and len(argv) == 3:
             print(f"kcold_pack: ok, {len(parse_blob(open(argv[2], 'rb').read()))} entries")
         else:

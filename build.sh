@@ -5,6 +5,10 @@
 #                                RAM-only images for load-ram, both profiles unless one is named (#659):
 #                                prod  target/lichen/esp32p4/kernel.bin (+ .elf): the persistent kernel, 8 workers +
 #                                      rogue(PING) from PSRAM (#659 W2 A: each linked for its own place, `papp`)
+#                                      A slot-boot profile (#793): its cold kernel code is linked into KCOLD (PSRAM), not into
+#                                      the image, and dumped into the slot blob; the flashable slot image is kernel.slot.bin (the
+#                                      ESP image, 0xFF up to 0x1bf000, the blob). Booted by load-ram it has no blob: cold calls
+#                                      answer ENOTREADY.
 #                                check the bring-up rows in two images, each inside the load window (#659 phase 2),
 #                                      both built with `perf` and after the same preamble rows:
 #                                      kernel-check-a.bin (+ .elf): the platform rows
@@ -180,7 +184,7 @@ else
   python3 -I tools/sysbundle.py empty "$SYSTABLE"
   # The kernel hashes system images (#782): the compact soft SHA-256, about a quarter of the default's code size (the
   # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
-  kernel() { # profile features output-name
+  kernel() { # profile features output-name [kcold: a slot-boot profile whose .text.kcold is dumped into the slot blob, #793]
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
@@ -188,7 +192,23 @@ else
     cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
       --target-dir "target/kernel-esp32p4-$1"
     cp "target/kernel-esp32p4-$1/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
-    "$ESPTOOL" --chip esp32p4 elf2image --min-rev-full 0 --max-rev-full 199 -o "$OUT/$3.bin" "$OUT/$3.elf" >/dev/null
+    local img=$OUT/$3.elf
+    if [ "${4:-}" = kcold ]; then
+      # The cold code is not part of the ESP image: it goes into the blob at the slot's KCOLD offset (kcore kcold), bound to
+      # the image by the descriptor patched into the ELF (the hash is of code linked against this very ELF). The .elf keeps
+      # the cold section for symbols and checks; the image is made from a copy without it.
+      python3 -I tools/kcold_pack.py blob "$OUT/$3.elf" "$OUT/$3.kcold.bin" "$OUT/$3.kcold.desc"
+      [ -s "$OUT/$3.kcold.bin" ] || { echo "kernel $1: the kcold profile has no cold code" >&2; exit 1; }
+      python3 -I tools/kcold_pack.py patch "$OUT/$3.elf" "$OUT/$3.kcold.desc" "$OUT/$3.elf.patched"
+      mv "$OUT/$3.elf.patched" "$OUT/$3.elf"
+      "$OBJCOPY" --remove-section .text.kcold "$OUT/$3.elf" "$OUT/$3.flash.elf"
+      img=$OUT/$3.flash.elf
+    fi
+    "$ESPTOOL" --chip esp32p4 elf2image --min-rev-full 0 --max-rev-full 199 -o "$OUT/$3.bin" "$img" >/dev/null
+    if [ "${4:-}" = kcold ]; then
+      python3 -I tools/kcold_pack.py slot "$OUT/$3.bin" "$OUT/$3.kcold.bin" "$OUT/$3.slot.bin"
+      echo "slot image: $OUT/$3.slot.bin ($(stat -c %s "$OUT/$3.slot.bin") bytes, blob at 0x1bf000)"
+    fi
     echo "kernel $1 $LICHEN_BUILD_ID: $OUT/$3.bin ($(stat -c %s "$OUT/$3.bin") bytes)"
   }
   checks() {
@@ -226,7 +246,8 @@ else
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev kernel-sys-dev ;;
+    kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) kernel prod esp32p4 kernel; checks ;;
-    *) echo "unknown profile $2 (prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, sys-dev, sys-bench or sys-bench-echo)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, sys-dev, sys-bench or sys-bench-echo)" >&2; exit 2 ;;
   esac
 fi

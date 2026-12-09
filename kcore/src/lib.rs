@@ -52,6 +52,7 @@ pub mod svcpair;
 pub mod svcsup;
 pub mod syscall;
 pub mod sysdata;
+pub mod sha;
 pub mod sysimg;
 pub mod systemsvc;
 pub mod tca8418;

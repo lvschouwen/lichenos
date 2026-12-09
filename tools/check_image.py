@@ -69,7 +69,7 @@ SHT_NOBITS = 8
 SHF_ALLOC = 2
 
 
-def check_elf_bytes(d: bytes) -> list[str]:
+def check_elf_bytes(d: bytes, kcold: bool = False) -> list[str]:
     if d[:4] != b"\x7fELF" or d[4] != 1 or d[5] != 1:
         raise ValueError("not a little-endian ELF32")
     phoff, = struct.unpack_from("<I", d, 0x1C)
@@ -79,6 +79,8 @@ def check_elf_bytes(d: bytes) -> list[str]:
         p_type, _off, vaddr, paddr, filesz, memsz, _flags, _align = struct.unpack_from("<8I", d, phoff + i * phentsize)
         if p_type != PT_LOAD or memsz == 0:
             continue
+        if kcold and KCOLD_BASE <= vaddr and vaddr + memsz <= KCOLD_BASE + KCOLD_LEN:
+            continue  # the cold code's own segment (#793): never loaded, it goes into the slot blob (check_kcold_bytes)
         if filesz:
             lo, hi, what = LOAD_BASE, LOAD_LIMIT, "loaded"
             span = (paddr, paddr + filesz)
@@ -199,7 +201,7 @@ def region_bounds() -> dict:
     return {k: (MAP[k], MAP[keys[i + 1]]) for i, k in enumerate(keys[:-1])}
 
 
-def check_map_bytes(d: bytes) -> list[str]:
+def check_map_bytes(d: bytes, kcold: bool = False) -> list[str]:
     """#662: the link script's map, every allocated section inside its region, the link markers at the edges."""
     secs, syms = elf_sections_and_symbols(d)
     errs = []
@@ -212,6 +214,8 @@ def check_map_bytes(d: bytes) -> list[str]:
     for name, typ, flags, addr, size in secs:
         if not flags & SHF_ALLOC or size == 0:
             continue
+        if kcold and name == b".text.kcold":
+            continue  # placed in KCOLD, bounded by check_kcold_bytes (#793)
         want = "slots" if name == b".udata" else ("noload" if typ == SHT_NOBITS else "load")
         lo, hi = reg[want]
         if not (lo <= addr and addr + size <= hi):
@@ -252,6 +256,33 @@ def check_kcold_bytes(d: bytes, allowed: bool = False) -> list[str]:
             errs.append(f"kcold: .text.kcold is not empty ({sz} bytes at {a:#x}) in an image that cannot boot from a slot blob")
         elif a < KCOLD_BASE or a + sz > KCOLD_BASE + KCOLD_LEN:
             errs.append(f".text.kcold {a:#x}..{a + sz:#x} is outside KCOLD {KCOLD_BASE:#x}..{KCOLD_BASE + KCOLD_LEN:#x}")
+    return errs
+
+
+def _scan_module():
+    import importlib.util
+    import os
+
+    spec = importlib.util.spec_from_file_location("kcold_scan", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kcold_scan.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_kcold_calls(d: bytes) -> list[str]:
+    """#793: no instruction outside `.text.kcold` calls an address in KCOLD directly (tools/kcold_scan.py). The only road in is
+    the call table, whose NotReady check is what makes a call before the install (or in a load-ram boot) safe."""
+    shoff, = struct.unpack_from("<I", d, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x2E)
+    raw = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
+    names = raw[shstrndx][4]
+    scan, errs = _scan_module().scan, []
+    for sh_name, typ, flags, addr, off, size, *_ in raw:
+        name = d[names + sh_name:d.index(b"\0", names + sh_name)]
+        if typ != 1 or not flags & 4 or not size or name == b".text.kcold":  # PROGBITS, EXECINSTR, not the cold section itself
+            continue
+        for pc, what in scan(d[off:off + size], addr, KCOLD_BASE, KCOLD_BASE + KCOLD_LEN):
+            errs.append(f"kcold: {name.decode()} at {pc:#x}: {what}: a direct call into cold code (use the call table)")
     return errs
 
 
@@ -361,7 +392,7 @@ def main(argv: list[str]) -> int:
             b = f.read()
         with open(argv[1], "rb") as f:
             e = f.read()
-            errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b, ram_run) + check_kcold_bytes(e, kcold)
+            errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold) + check_bin_bytes(b, ram_run) + check_kcold_bytes(e, kcold) + check_kcold_calls(e)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
             load = bin_load_bytes(b)
     except (OSError, ValueError, struct.error) as e:
