@@ -1,0 +1,10 @@
+[package]
+name = "lichen-c6-sdio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen v3 ESP32-C6 SDIO slave logic (#736): frame and descriptor pools with explicit buffer ownership, the slave's token and packet-length counters, and the lichen-link device end. no_std, no unsafe, host-tested; the registers are the kernel's."
+
+[dependencies]
+# The same crate the P4 uses: Link (Role::Device), Scheduler, the control messages.
+lichen-link = { path = "../../link" }

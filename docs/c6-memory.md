@@ -61,7 +61,7 @@ What stays in SRAM is therefore a latency choice, not a correctness one:
 | access-fault report | `k_access_fault` (`.rwtext`) | 732 | SRAM |
 | scheduler, out of line | `Sched::schedule`, `seq_bump_current` | 300 | flash |
 | UART output, `memcpy` and the other callees | | | flash |
-| SDIO slave ISR (N3) | | to measure | |
+| SDIO slave ISR (#736) | `sdio::isr`, inlined into `k_trap` (read status, clear it, latch, notify) | `k_trap` 1,214 B with it (HEAD of #736) | SRAM |
 | radio ISRs the blobs install | | to measure | |
 
 So the trap path itself is not flash-free: its non-inlined callees miss into flash on a cold cache. The esp-radio
@@ -76,6 +76,9 @@ increment measures the tick and radio interrupt latency with the blobs' code in 
   `heap_min` and `heap_big` appear as soon as the heap exists.
 - **Runtime thread stacks:** esp-radio's `task_create` asks for its stack sizes (the Wi-Fi task among them); they
   come from a stack pool whose size follows the measured requests, each stack PMP-guarded (#754).
+- **SDIO slave (#736, measured at its first increment):** static SRAM 60,160 B of the 452,112 B window (`_stack_top` - 0x40800000), about
+  31.8 KB more than before: the 16 frame buffers (10 receive, 6 transmit, 1536 B each) 24,576 B, the engine 1,776 B,
+  descriptors 132 B, the sdio thread's stack 4,352 B, the heartbeat's stack +1,024 B.
 - **DMA:** the C6 has no PSRAM, so every DMA descriptor and buffer is HP SRAM. The SDIO slave's frame pool (N3) and the
   SPI2 pool for the SX1262 (C4) are sized from the link's credits and frame size (lichen-link `MAX_FRAME`, window)
   and LoRa's packet size, not chosen up front.

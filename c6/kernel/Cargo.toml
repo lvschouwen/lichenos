@@ -17,6 +17,8 @@ boot-core = { path = "../../boot/boot-core", default-features = false }
 lichen-link = { path = "../../link" }
 # The scheduler's pure state and the watchdog policy (host-tested).
 lichen-c6-sched = { path = "../sched" }
+# The SDIO slave's pools, queues and the link device end (#736, host-tested).
+lichen-c6-sdio = { path = "../sdio" }
 # The diag line (directive §7, host-tested).
 lichen-c6-diag = { path = "../diag" }
 

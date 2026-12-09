@@ -1,0 +1,580 @@
+//! The C6's end of the P4 <-> C6 link (#736): the same `lichen_link::Link` the P4 runs (as `Role::Device`), the buffer
+//! pools, and the three channels this increment serves (control, diag, backlight). No registers and no unsafe: the
+//! kernel's SDIO glue moves buffers between the hardware and this engine and calls [`Engine::poll`] on every pass.
+//!
+//! Rules this file keeps:
+//! - **Zero copy, one owner.** A received frame stays in its receive buffer until it is fully handled; the diag echo
+//!   even stays there until the echo frame is built (its credit is returned then, not before). Every buffer is owned by
+//!   exactly one of: free, the software, the DMA (`pool`).
+//! - **Backpressure, never a drop.** A received frame is only handled when a transmit buffer is free for its reply; a
+//!   credit is granted only after the buffer it would fill is free again, and a reply is queued per credit, so no queue
+//!   here can overflow (the queue sizes equal the credits, checked at compile time).
+//! - **Commit on encode.** `Link` advances its sequence numbers when it builds a frame, so a built frame always
+//!   reaches the transmit queue; nothing builds a frame without a buffer to put it in.
+//! - **Priority.** The next frame to build is chosen as late as possible (one frame queued behind the one on the wire),
+//!   by `lichen_link::Scheduler`: control first, so bulk traffic cannot delay it by more than one frame.
+use crate::fifo::Fifo;
+use crate::rx::{Ready, RxPath};
+use crate::stats::Stats;
+use crate::tx::{TxPath, TxStart};
+use lichen_link::{
+    frame::frame_len, Channel, Config, Control, Event, Ident, Link, Role, Scheduler, CHANNELS, HEADER_LEN, MAX_FRAME,
+    VERSION_MAJOR, VERSION_MINOR,
+};
+
+/// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
+pub const FRAME_BUF: usize = MAX_FRAME;
+pub const RX_BUFS: usize = 10;
+pub const TX_BUFS: usize = 6;
+/// What this end can receive per channel before it grants more: the P4 may have this many frames outstanding.
+pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 0, 0, 0];
+pub const WINDOW: u16 = 4;
+pub const HEARTBEAT_MS: u32 = 1000;
+/// Silence from the P4 for this long (at least twice the heartbeat interval) declares it lost.
+pub const LOSS_MS: u32 = 5000;
+/// esp_chip_id_t ESP_CHIP_ID_ESP32C6.
+pub const CHIP_ESP32C6: u8 = 13;
+/// The longest diag line the link carries (the diag crate's line plus the SDIO counters).
+pub const LINE_MAX: usize = 1024;
+
+const CTL_Q: usize = CREDITS[0] as usize;
+const ECHO_Q: usize = CREDITS[1] as usize;
+const BL_Q: usize = CREDITS[2] as usize;
+// frames that can be waiting for a reply never exceed the credits that were granted for them, and the DMA list
+// keeps two buffers beyond them for the P4's credit-free frames (handshake, carriers, heartbeats)
+const _: () = assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + 2 <= RX_BUFS as u16);
+const _: () = assert!(TX_BUFS >= 4);
+const _: () = assert!(FRAME_BUF.is_multiple_of(4) && FRAME_BUF <= 16383, "a descriptor takes a 14-bit size, in words");
+const _: () = assert!(LOSS_MS >= 2 * HEARTBEAT_MS);
+
+/// The frame memory. The kernel puts one in a static; the DMA writes the receive buffers it owns and reads the
+/// transmit buffers it owns, the engine touches only the ones the pools say it owns.
+#[repr(C, align(4))]
+pub struct Bufs {
+    pub rx: [[u8; FRAME_BUF]; RX_BUFS],
+    pub tx: [[u8; FRAME_BUF]; TX_BUFS],
+}
+
+impl Bufs {
+    pub const fn new() -> Bufs {
+        Bufs { rx: [[0; FRAME_BUF]; RX_BUFS], tx: [[0; FRAME_BUF]; TX_BUFS] }
+    }
+}
+
+impl Default for Bufs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The link configuration the device offers (the handshake intersects it with the host's).
+pub fn link_config(build_id: u32) -> Config {
+    Config {
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap(),
+        required: Channel::Control.cap(),
+        max_frame: FRAME_BUF as u16,
+        window: WINDOW,
+        credits: CREDITS,
+        build_id,
+        heartbeat_ms: HEARTBEAT_MS,
+        loss_ms: LOSS_MS,
+    }
+}
+
+/// The two clocks one pass needs, and nothing else: time comes in, never read from a register in here.
+#[derive(Clone, Copy, Debug)]
+pub struct Time {
+    pub ms: u32,
+    pub us: u64,
+}
+
+/// The backlight hardware (display and keyboard PWM). The engine clamps and answers; this applies.
+pub trait Backlight {
+    /// Set both levels (percent, already clamped); the levels now in effect, or `None` when this build cannot drive
+    /// the pins (the reply then says so, it never claims a level that is not there).
+    fn apply(&mut self, display: u8, keyboard: u8) -> Option<(u8, u8)>;
+    /// The levels in effect now.
+    fn level(&self) -> (u8, u8);
+}
+
+/// No PWM driver yet: the C6 stage leaves both pins driven high, i.e. full.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoBacklight;
+
+impl Backlight for NoBacklight {
+    fn apply(&mut self, _: u8, _: u8) -> Option<(u8, u8)> {
+        None
+    }
+    fn level(&self) -> (u8, u8) {
+        (100, 100)
+    }
+}
+
+/// Backlight channel payloads (this crate defines them; #636 left the bodies open). Request: `[1, display %, keyboard %]`
+/// sets, `[2]` reads. Reply: `[op | 0x80, status, display %, keyboard %]` with the levels in effect after the
+/// request. Levels are clamped to [`BL_MIN`]..=[`BL_MAX`] (the v2 range); status 0 applied, 1 this build cannot drive
+/// the backlight, 2 bad request.
+pub const BL_SET: u8 = 1;
+pub const BL_GET: u8 = 2;
+pub const BL_REPLY: u8 = 0x80;
+pub const BL_OK: u8 = 0;
+pub const BL_UNSUPPORTED: u8 = 1;
+pub const BL_BAD: u8 = 2;
+pub const BL_MIN: u8 = 10;
+pub const BL_MAX: u8 = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Ident,
+    QuiesceAck(u32),
+    Time(u64),
+}
+
+/// What a received frame asks for, copied out of the buffer so the buffer can be released.
+enum Act {
+    Nothing,
+    /// A HELLO was accepted: the old session's queued frames and pending answers are void.
+    Up,
+    Echo,
+    Backlight([u8; 3], usize),
+    Ctl(Control),
+}
+
+fn classify(ev: Event<'_>) -> Act {
+    match ev {
+        Event::Up(_) => Act::Up,
+        // a refused HELLO leaves an established session alone (link README): nothing is void
+        Event::Data { channel: Channel::Diag, .. } => Act::Echo,
+        Event::Data { channel: Channel::Backlight, payload } => {
+            let mut b = [0u8; 3];
+            let n = payload.len().min(3);
+            if let (Some(d), Some(s)) = (b.get_mut(..n), payload.get(..n)) {
+                d.copy_from_slice(s);
+            }
+            // a request longer than any defined one is bad whatever its first bytes say
+            Act::Backlight(b, if payload.len() > 3 { 4 } else { n })
+        }
+        Event::Control(c) => Act::Ctl(c),
+        _ => Act::Nothing,
+    }
+}
+
+/// The link device end with its pools. `B` drives the backlight.
+pub struct Engine<B: Backlight> {
+    link: Link,
+    sched: Scheduler,
+    pub rx: RxPath<RX_BUFS>,
+    pub tx: TxPath<TX_BUFS>,
+    pub stats: Stats,
+    backlight: B,
+    ctl: Fifo<Pending, CTL_Q>,
+    /// Receive buffers held until their echo is built: `len` is the payload length (it starts at `HEADER_LEN`).
+    echo: Fifo<Ready, ECHO_Q>,
+    bl: Fifo<[u8; 4], BL_Q>,
+    line: [u8; LINE_MAX],
+    line_len: usize,
+    line_pending: bool,
+    fw_id: u32,
+    md5: [u8; 16],
+    /// Boot generation (TIME's `gen`): never 0, different on every boot.
+    boot_gen: u32,
+    /// The token of the last QUIESCE the host sent that has been acknowledged (the radios are off: there are none yet).
+    pub quiesced: Option<u32>,
+}
+
+impl<B: Backlight> Engine<B> {
+    pub fn new(fw_id: u32, md5: [u8; 16], boot_gen: u32, backlight: B) -> Self {
+        Engine {
+            link: Link::new(Role::Device, link_config(fw_id)),
+            sched: Scheduler::new(),
+            rx: RxPath::new(),
+            tx: TxPath::new(),
+            stats: Stats::default(),
+            backlight,
+            ctl: Fifo::new(),
+            echo: Fifo::new(),
+            bl: Fifo::new(),
+            line: [0; LINE_MAX],
+            line_len: 0,
+            line_pending: false,
+            fw_id,
+            md5,
+            boot_gen: boot_gen.max(1),
+            quiesced: None,
+        }
+    }
+
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    pub fn backlight(&self) -> &B {
+        &self.backlight
+    }
+
+    /// The SDIO path's counters for the diag line (directive §7): throughput and errors, pool use (low-water marks and
+    /// buffers denied), queue saturation and drops. At most `lichen_c6_diag::TAIL_MAX` fields, short keys.
+    pub fn diag_fields(&self, mut put: impl FnMut(&'static str, u32)) {
+        put("sd_link", u32::from(self.link.state() == lichen_link::State::Up));
+        self.stats.fields(&mut put);
+        put("sd_rxlow", u32::from(self.rx.pool().low_water()));
+        put("sd_txlow", u32::from(self.tx.pool().low_water()));
+        put("sd_rxden", self.rx.pool().denied());
+        put("sd_txden", self.tx.pool().denied());
+        put("sd_ovf", self.rx.oversize);
+    }
+
+    /// The latest diag line to send on the diag channel; a line not yet sent is replaced (and counted).
+    pub fn set_line(&mut self, text: &[u8]) {
+        let n = text.len().min(LINE_MAX);
+        if n < text.len() {
+            Stats::bump(&mut self.stats.line_truncated);
+        }
+        if self.line_pending {
+            Stats::bump(&mut self.stats.line_overwritten);
+        }
+        if let (Some(d), Some(s)) = (self.line.get_mut(..n), text.get(..n)) {
+            d.copy_from_slice(s);
+        }
+        self.line_len = n;
+        self.line_pending = true;
+    }
+
+    /// The receive buffer the DMA completes next, for the glue to look at its descriptor.
+    pub fn rx_head(&self) -> Option<u8> {
+        self.rx.head()
+    }
+
+    /// A receive completion from the DMA (the head armed buffer is done): `len` bytes, `eof` when the packet ended.
+    pub fn rx_done(&mut self, len: u16, eof: bool) {
+        if self.rx.complete(len, eof).is_err() {
+            Stats::bump(&mut self.stats.rx_spurious);
+        }
+    }
+
+    /// The next frame for the DMA, if it is idle.
+    pub fn tx_next(&mut self) -> Option<TxStart> {
+        self.tx.start()
+    }
+
+    /// The host read the frame in flight.
+    pub fn tx_done(&mut self) {
+        if self.tx.finish().is_none() {
+            Stats::bump(&mut self.stats.rx_spurious);
+        }
+    }
+
+    /// A receive buffer to hand to the DMA now, if one is free.
+    pub fn rx_arm(&mut self) -> Option<u8> {
+        self.rx.arm()
+    }
+
+    /// The host asked for a counter resync (or the hardware was reset): every buffer is free, every queue empty, the
+    /// session is void and the counters start again at 0. The caller resets the hardware first.
+    pub fn resync(&mut self) {
+        self.rx.reset();
+        self.tx.reset();
+        self.drop_work();
+        self.link.link_lost();
+        Stats::bump(&mut self.stats.resyncs);
+    }
+
+    /// All the work that needs no register: handle received frames, run the link timers, build the next frame.
+    /// `entropy` is a fresh 32-bit value for the session nonce.
+    pub fn poll(&mut self, bufs: &mut Bufs, t: Time, entropy: u32) {
+        self.link.set_nonce(entropy);
+        while self.handle_one(bufs, t) {}
+        self.timers(bufs, t);
+        self.build_one(bufs, t);
+    }
+
+    /// Everything waiting for a peer that is gone or a session that is void.
+    fn drop_work(&mut self) {
+        self.ctl.clear();
+        self.bl.clear();
+        while let Some(h) = self.echo.pop() {
+            let _ = self.rx.release(h.buf);
+        }
+        self.tx.drop_queued();
+    }
+
+    fn timers(&mut self, bufs: &mut Bufs, t: Time) {
+        let mut scratch = [0u8; HEADER_LEN];
+        if let Ok(Some(rx)) = self.link.tick(t.ms, &mut scratch) {
+            if rx.event == Event::PeerLost {
+                Stats::bump(&mut self.stats.peer_lost);
+                self.drop_work();
+            } else {
+                self.queue_scratch(bufs, &scratch, rx.reply);
+            }
+        }
+    }
+
+    /// A heartbeat built into a stack buffer goes into a transmit buffer; with none free it is lost, which costs the
+    /// P4 nothing (a heartbeat has no sequence number or credit; the next one follows).
+    fn queue_scratch(&mut self, bufs: &mut Bufs, scratch: &[u8], n: usize) {
+        let frame = scratch.get(..n);
+        let slot = self.tx.alloc().and_then(|j| bufs.tx.get_mut(usize::from(j)).map(|b| (j, b)));
+        match (slot, frame) {
+            (Some((j, b)), Some(f)) => {
+                if let Some(d) = b.get_mut(..n) {
+                    d.copy_from_slice(f);
+                }
+                self.finish_tx(j, n);
+            }
+            (Some((j, _)), None) => {
+                let _ = self.tx.discard(j);
+            }
+            (None, _) => Stats::bump(&mut self.stats.hb_dropped),
+        }
+    }
+
+    fn finish_tx(&mut self, j: u8, n: usize) {
+        Stats::bump(&mut self.stats.tx_frames);
+        Stats::add(&mut self.stats.tx_bytes, n);
+        if self.tx.queue(j, n as u16).is_err() {
+            // cannot happen (one frame is queued at a time); keep the books right if it does
+            let _ = self.tx.discard(j);
+            self.link.link_lost();
+        }
+    }
+
+    /// One received frame, if there is a transmit buffer for its reply. False when none was handled.
+    fn handle_one(&mut self, bufs: &mut Bufs, t: Time) -> bool {
+        let Some(r) = self.rx.peek_ready() else { return false };
+        let Some(j) = self.tx.alloc() else {
+            Stats::bump(&mut self.stats.tx_stall);
+            return false;
+        };
+        self.rx.pop_ready();
+        let Bufs { rx, tx } = bufs;
+        let (rb, tb) = (rx.get(usize::from(r.buf)), tx.get_mut(usize::from(j)));
+        let (Some(rb), Some(tb)) = (rb, tb) else {
+            let _ = self.tx.discard(j);
+            let _ = self.rx.release(r.buf);
+            Stats::bump(&mut self.stats.rx_bad);
+            return true;
+        };
+        let got = rb.get(..usize::from(r.len).min(FRAME_BUF)).unwrap_or(&[]);
+        // the transport pads to words: the frame is what its own header says (lichen_link::frame_len)
+        let frame = match frame_len(got) {
+            Ok(n) => got.get(..n),
+            Err(lichen_link::Refusal::Short) => None,
+            Err(_) => {
+                Stats::bump(&mut self.stats.rx_bad);
+                None
+            }
+        };
+        let Some(frame) = frame else {
+            // fewer bytes than the header (or the header's own length) says: one cause, one counter
+            if got.len() < HEADER_LEN || frame_len(got).is_ok() {
+                Stats::bump(&mut self.stats.rx_short);
+            }
+            let _ = self.tx.discard(j);
+            let _ = self.rx.release(r.buf);
+            return true;
+        };
+        Stats::bump(&mut self.stats.rx_frames);
+        Stats::add(&mut self.stats.rx_bytes, frame.len());
+        let (act, reply, ch) = match self.link.on_frame(frame, tb) {
+            Ok(rx) => {
+                let ch = frame.get(2).copied().and_then(Channel::from_u8);
+                (classify(rx.event), rx.reply, ch)
+            }
+            Err(_) => (Act::Nothing, 0, None),
+        };
+        let payload_len = frame.len().saturating_sub(HEADER_LEN);
+        self.act(act, r.buf, payload_len, ch, t);
+        if reply > 0 {
+            self.finish_tx(j, reply);
+        } else {
+            let _ = self.tx.discard(j);
+        }
+        true
+    }
+
+    /// Carry out what a frame asked for; the receive buffer `buf` is released here unless the echo keeps it.
+    fn act(&mut self, act: Act, buf: u8, payload_len: usize, ch: Option<Channel>, t: Time) {
+        let mut keep = false;
+        let mut grant = None;
+        match act {
+            Act::Nothing => {}
+            Act::Up => {
+                // the reply is queued after this: frames built for the old session must not go out first
+                self.drop_work();
+                Stats::bump(&mut self.stats.up);
+            }
+            Act::Echo => {
+                Stats::bump(&mut self.stats.echo);
+                keep = self.echo.push(Ready { buf, len: payload_len as u16 }).is_ok();
+            }
+            Act::Backlight(b, n) => {
+                let reply = self.backlight_request(b, n);
+                if self.bl.push(reply).is_err() {
+                    // unreachable (the queue holds one reply per credit); answer nothing rather than overflow
+                    Stats::bump(&mut self.stats.backlight_bad);
+                }
+            }
+            Act::Ctl(c) => grant = self.control(c, t),
+        }
+        if !keep {
+            let _ = self.rx.release(buf);
+        }
+        if let Some(g) = grant {
+            let _ = self.link.grant(g, 1);
+        }
+        let _ = ch;
+    }
+
+    /// A control message from the host: queue the answer (its credit is returned when the answer is built), or
+    /// return the credit at once for a message that needs none.
+    fn control(&mut self, c: Control, _t: Time) -> Option<Channel> {
+        let p = match c {
+            Control::IdentReq => Pending::Ident,
+            Control::Quiesce { token, .. } => {
+                Stats::bump(&mut self.stats.quiesce);
+                Pending::QuiesceAck(token)
+            }
+            Control::TimeReq { t1 } => Pending::Time(t1),
+            // the host's ERROR and anything else that parsed: nothing to answer
+            _ => return Some(Channel::Control),
+        };
+        if self.ctl.push(p).is_err() {
+            // unreachable (the queue holds one entry per control credit)
+            Stats::bump(&mut self.stats.ctl_dropped);
+            return Some(Channel::Control);
+        }
+        None
+    }
+
+    /// `[op | 0x80, status, display, keyboard]` for a request of `n` bytes in `b` (4 means "longer than any request").
+    fn backlight_request(&mut self, b: [u8; 3], n: usize) -> [u8; 4] {
+        Stats::bump(&mut self.stats.backlight_reqs);
+        let [op, a, c] = b;
+        let clamp = |v: u8| v.clamp(BL_MIN, BL_MAX);
+        let (status, (d, k)) = match (op, n) {
+            (BL_SET, 3) => match self.backlight.apply(clamp(a), clamp(c)) {
+                Some(applied) => (BL_OK, applied),
+                None => {
+                    Stats::bump(&mut self.stats.backlight_unapplied);
+                    (BL_UNSUPPORTED, self.backlight.level())
+                }
+            },
+            (BL_GET, 1) => (BL_OK, self.backlight.level()),
+            _ => {
+                Stats::bump(&mut self.stats.backlight_bad);
+                (BL_BAD, self.backlight.level())
+            }
+        };
+        [op | BL_REPLY, status, d, k]
+    }
+
+    /// Build the next frame, when none is waiting behind the one on the wire.
+    fn build_one(&mut self, bufs: &mut Bufs, t: Time) {
+        if self.tx.queued() > 0 {
+            return;
+        }
+        let mut ready = 0u32;
+        if !self.ctl.is_empty() {
+            ready |= Channel::Control.cap();
+        }
+        if !self.bl.is_empty() {
+            ready |= Channel::Backlight.cap();
+        }
+        if !self.echo.is_empty() || self.line_pending {
+            ready |= Channel::Diag.cap();
+        }
+        let pick = if ready == 0 { None } else { self.sched.pick(&self.link, ready) };
+        let Some(j) = self.tx.alloc() else { return };
+        let Some(out) = bufs.tx.get_mut(usize::from(j)) else {
+            let _ = self.tx.discard(j);
+            return;
+        };
+        let built = match pick {
+            Some(ch) => self.build_on(ch, &bufs.rx, out, t),
+            None => self.build_carrier(out),
+        };
+        match built {
+            Some(n) => self.finish_tx(j, n),
+            None => {
+                let _ = self.tx.discard(j);
+            }
+        }
+    }
+
+    /// An empty frame that carries the ack and any credit grants, when there is something to tell the host.
+    fn build_carrier(&mut self, out: &mut [u8]) -> Option<usize> {
+        if !self.link.needs_carrier() {
+            return None;
+        }
+        [Channel::Control, Channel::Diag, Channel::Backlight].into_iter().find_map(|c| self.link.carrier(c, out).ok())
+    }
+
+    fn build_on(&mut self, ch: Channel, rx: &[[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8], t: Time) -> Option<usize> {
+        match ch {
+            Channel::Control => self.build_control(out, t),
+            Channel::Backlight => {
+                let reply = self.bl.peek()?;
+                let n = self.link.send(Channel::Backlight, &reply, out).ok()?;
+                self.bl.pop();
+                let _ = self.link.grant(Channel::Backlight, 1);
+                Some(n)
+            }
+            Channel::Diag => self.build_diag(rx, out),
+            _ => None,
+        }
+    }
+
+    fn build_control(&mut self, out: &mut [u8], t: Time) -> Option<usize> {
+        let p = self.ctl.peek()?;
+        let msg = match p {
+            Pending::Ident => Control::Ident(Ident {
+                chip: CHIP_ESP32C6,
+                major: VERSION_MAJOR,
+                minor: VERSION_MINOR,
+                build_id: self.fw_id,
+                md5: self.md5,
+                // no heap exists on the C6 yet: the fields say so rather than inventing a number
+                free_heap: 0,
+                min_heap: 0,
+            }),
+            Pending::QuiesceAck(token) => Control::QuiesceAck { token },
+            Pending::Time(t1) => Control::Time { t1, t2: t.us, gen: self.boot_gen },
+        };
+        let built = self.link.send_control(&msg, out);
+        match built {
+            Ok(n) => {
+                if let Pending::QuiesceAck(token) = p {
+                    self.quiesced = Some(token);
+                }
+                self.ctl.pop();
+                let _ = self.link.grant(Channel::Control, 1);
+                Some(n)
+            }
+            // the peer's minor cannot take it (a minor-1 host never asked for TIME): drop it, return the credit
+            Err(lichen_link::SendError::NotAllowed) => {
+                Stats::bump(&mut self.stats.ctl_dropped);
+                self.ctl.pop();
+                let _ = self.link.grant(Channel::Control, 1);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn build_diag(&mut self, rx: &[[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8]) -> Option<usize> {
+        if let Some(h) = self.echo.peek() {
+            let from = rx.get(usize::from(h.buf))?;
+            let payload = from.get(HEADER_LEN..HEADER_LEN.checked_add(usize::from(h.len))?)?;
+            let n = self.link.send(Channel::Diag, payload, out).ok()?;
+            self.echo.pop();
+            // the echo is out: its receive buffer is free again, and only now is the credit given back
+            let _ = self.rx.release(h.buf);
+            let _ = self.link.grant(Channel::Diag, 1);
+            return Some(n);
+        }
+        let n = self.link.send(Channel::Diag, self.line.get(..self.line_len)?, out).ok()?;
+        self.line_pending = false;
+        Some(n)
+    }
+}

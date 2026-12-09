@@ -334,3 +334,25 @@ fn the_current_field_offset_lies_inside_the_scheduler() {
     assert!(Sched::CURRENT_OFFSET + core::mem::size_of::<Tid>() <= core::mem::size_of::<Sched>());
     assert_eq!(core::mem::size_of::<Tid>(), 1);
 }
+
+/// The SDIO interrupt (#736) notifies its thread's queue from the trap, with no tick: the waiter outranks the running
+/// thread, so the switch is immediate, counted as a preemption, and the interrupted thread keeps its place (still
+/// ready) rather than losing its slice rotation.
+#[test]
+fn a_notify_from_an_interrupt_preempts_a_lower_thread_at_once() {
+    let mut s = Sched::new();
+    let io = s.spawn(4).unwrap();
+    let work = s.spawn(1).unwrap();
+    s.schedule(false);
+    assert_eq!(s.current(), io);
+    s.wait(10, 7, None); // the io thread waits on its queue
+    s.schedule(false);
+    assert_eq!(s.current(), work);
+    let before = s.stats.preemptions;
+    assert_eq!(s.notify(7), Some(true), "a waiter was woken");
+    assert_eq!(s.schedule(true), Some((work, io)));
+    assert_eq!(s.stats.preemptions, before + 1);
+    // the io thread waits again: the interrupted thread resumes without waiting for a tick
+    s.wait(10, 7, None);
+    assert_eq!(s.schedule(false), Some((io, work)));
+}

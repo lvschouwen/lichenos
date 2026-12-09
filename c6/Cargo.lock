@@ -20,12 +20,20 @@ dependencies = [
  "boot-core",
  "lichen-c6-diag",
  "lichen-c6-sched",
+ "lichen-c6-sdio",
  "lichen-link",
 ]
 
 [[package]]
 name = "lichen-c6-sched"
 version = "0.1.0"
+
+[[package]]
+name = "lichen-c6-sdio"
+version = "0.1.0"
+dependencies = [
+ "lichen-link",
+]
 
 [[package]]
 name = "lichen-link"
