@@ -261,6 +261,8 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
         crate::bringup_u::core_local_rows(&mut t);
         let psram = crate::bringup_psram::run(&mut t);
         crate::bringup_map::nc_store(&mut t, psram.is_some());
+        // #793: M exec from PSRAM on both harts, W^X after the lock
+        crate::bringup_kcold::run(&mut t, psram.is_some(), &mut core1);
         crate::bringup_apm::core0(&mut t);
         // #682: the degraded-boot gate over what this boot measured, then each reason injected
         crate::bringup_gate::run(&mut t, handoff, [pma.ok(), crate::smp::core1_pma() == crate::smp::PMA_OK], psram);

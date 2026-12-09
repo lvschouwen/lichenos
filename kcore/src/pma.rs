@@ -64,7 +64,11 @@ pub const fn kernel_entries() -> [(usize, Entry); 7] {
     [
         (0, napot(L2MEM_BASE, L2MEM_LEN, RWX)),
         (1, napot(FLASH_BASE, FLASH_LEN, RWX)),
-        (2, napot(PSRAM_BASE, PSRAM_LEN, RWX)),
+        // The one broad PSRAM entry sits at index 7, after the reserved `KCOLD_INDEX`: the lowest matching entry wins,
+        // so the R+X entry for the cold region (#793) installed later at index 2 beats it without rewriting any entry
+        // the kernel is running under (L2MEM is entry 0). Nothing else overlaps cached PSRAM, so moving it up changes
+        // no address's attributes.
+        (PSRAM_INDEX, napot(PSRAM_BASE, PSRAM_LEN, RWX)),
         (3, napot(GAP1_BASE, GAP1_LEN, 0)),
         (4, Entry { cfg: FENCE, addr: GAP2_BASE >> 2 }),
         (5, Entry { cfg: TOR | FENCE, addr: GAP2_TOP >> 2 }),
@@ -72,19 +76,25 @@ pub const fn kernel_entries() -> [(usize, Entry); 7] {
     ]
 }
 
+/// The entry the cold region's R+X attributes are written to after the copy (#793): free in `kernel_entries`, below the
+/// PSRAM entry (`PSRAM_INDEX`). One CSR write per hart; programmed on each hart that executes cold code.
+pub const KCOLD_INDEX: usize = 2;
+/// The broad cached PSRAM entry's index.
+pub const PSRAM_INDEX: usize = 7;
+const _: () = assert!(KCOLD_INDEX < PSRAM_INDEX && PSRAM_INDEX < ROM_ENTRY);
+
 /// Core 1's table: the same as core 0's, so no address has different attributes depending on the hart. PMA CSRs are
 /// per hart; core 1 programs these itself before it touches flash or PSRAM (#619 L6, W2-A).
 pub const fn core1_entries() -> [(usize, Entry); 7] {
     kernel_entries()
 }
 
-/// PLANNED, not installed (#741 W1-b): the entry for a future executable PSRAM region holding the kernel's cold
-/// code, R+X and cacheable with no W for M. The final base and length are not settled (hybrid map, #741 O1), so both
-/// are parameters. NAPOT can only encode a power-of-two `len` of at least 8 bytes at a `base` aligned to it; anything
-/// else would silently decode to a different region, so it is refused (None).
+/// The entry for the cold kernel code in PSRAM (#741 W1-b, #793): R+X and cacheable with no W for M, at base `base`, length
+/// `len`. NAPOT can only encode a power-of-two `len` of at least 8 bytes at a `base` aligned to it; anything else would
+/// silently decode to a different region, so it is refused (None).
 ///
-/// Once installed, M has no write path to the region (the uncached alias is read-only too, the cached one is R+X):
-/// the code is loaded before the entry is installed, or by DMA, followed by an L2 writeback/invalidate and `fence.i`.
+/// Once installed (`kcold_lock`), M has no write path to the region (the uncached alias is read-only too, the cached one is
+/// R+X): the code is copied in before the entry is written, followed by an L2 write-back and `fence.i` on each hart.
 pub const fn kcold_entry(base: u32, len: u64) -> Option<Entry> {
     if len < 8 || !len.is_power_of_two() || !(base as u64).is_multiple_of(len) || base as u64 + len > 1 << 32 {
         return None;
@@ -92,13 +102,19 @@ pub const fn kcold_entry(base: u32, len: u64) -> Option<Entry> {
     Some(napot(base, len, R | X))
 }
 
-/// The table with the cold entry in front of `kernel_entries()` (the lowest matching entry wins, so it has to sit
-/// below the RWX PSRAM entry it carves out of); the kernel entries move up one index. Nothing programs this yet.
-/// None when `kcold_entry` refuses the region.
-pub const fn kernel_entries_with_kcold(base: u32, len: u64) -> Option<[(usize, Entry); 8]> {
-    let Some(cold) = kcold_entry(base, len) else { return None };
+/// The one write that locks the cold region R+X on a hart: `(KCOLD_INDEX, entry)`. None when `kcold_entry` refuses it.
+pub const fn kcold_lock(base: u32, len: u64) -> Option<(usize, Entry)> {
+    match kcold_entry(base, len) {
+        Some(e) => Some((KCOLD_INDEX, e)),
+        None => None,
+    }
+}
+
+/// The kernel's table with the cold entry added: what a hart holds after `kcold_lock` was written.
+pub fn kernel_entries_with_kcold(base: u32, len: u64) -> Option<[(usize, Entry); 8]> {
+    let (i, cold) = kcold_lock(base, len)?;
     let k = kernel_entries();
-    Some([(0, cold), (1, k[0].1), (2, k[1].1), (3, k[2].1), (4, k[3].1), (5, k[4].1), (6, k[5].1), (7, k[6].1)])
+    Some(core::array::from_fn(|n| if n < 7 { k[n] } else { (i, cold) }))
 }
 
 /// The windows the L2 cache serves (flash and PSRAM, cached aliases); L2MEM itself is behind L1 only.
@@ -174,9 +190,17 @@ pub fn programmable(t: &[Entry; ENTRIES]) -> bool {
     programmable_with(t, &kernel_entries())
 }
 
+/// The slot reserved for the cold region's lock (`KCOLD_INDEX`) must be unlocked and OFF too, or the later write would
+/// not be the one write it is meant to be.
+fn kcold_slot_free(t: &[Entry; ENTRIES]) -> bool {
+    t[KCOLD_INDEX].cfg & (LOCK | EN) == 0 && t[KCOLD_INDEX].cfg >> MODE_SHIFT == 0
+}
+
 /// `programmable` for any entry list (core 1's table, W2-A).
 pub fn programmable_with(t: &[Entry; ENTRIES], entries: &[(usize, Entry)]) -> bool {
-    rom_anchor_ok(t) && entries.iter().all(|(i, _)| t[*i].cfg & (LOCK | EN) == 0 && t[*i].cfg >> MODE_SHIFT == 0)
+    rom_anchor_ok(t)
+        && kcold_slot_free(t)
+        && entries.iter().all(|(i, _)| t[*i].cfg & (LOCK | EN) == 0 && t[*i].cfg >> MODE_SHIFT == 0)
 }
 
 /// `t` with `entries` written over it: what the hart's table is after programming.
@@ -311,7 +335,7 @@ mod tests {
                         .is_some_and(|d| (a as u64) >= d.lo && (a as u64) < d.hi)
                 })
                 .unwrap();
-            assert!(i < 3, "{a:#x} matched entry {i}");
+            assert!(i < 2 || i == PSRAM_INDEX, "{a:#x} matched entry {i}");
         }
     }
 
@@ -416,7 +440,7 @@ mod tests {
         let mut used = rom_table();
         used[6] = napot(0x4FF0_0000, 0x1000, RWX);
         let mut locked = rom_table();
-        locked[2].cfg |= LOCK;
+        locked[1].cfg |= LOCK;
         for t in [other, used, locked] {
             assert_eq!(core1_plan(&t), Some(Core1Pma::NotRom), "{t:x?}");
             assert_eq!(core1_seen(&t) >> 31, 0);
@@ -519,7 +543,7 @@ mod tests {
         let want: [(usize, u32, u32); 7] = [
             (0, 0xC000_001D, 0x13FD_FFFF),
             (1, 0xC000_001D, 0x107F_FFFF),
-            (2, 0xC000_001D, 0x127F_FFFF),
+            (PSRAM_INDEX, 0xC000_001D, 0x127F_FFFF),
             (3, 0xC000_0001, 0x117F_FFFF),
             (4, 0x0000_0001, 0x1300_0000),
             (5, 0x4000_0001, 0x13F0_0000),
@@ -529,5 +553,35 @@ mod tests {
             assert_eq!((i, e.cfg, e.addr), (wi, cfg, addr), "entry {i}");
         }
         assert_eq!(core1_entries(), kernel_entries());
+    }
+
+    /// #793: the cold region's lock is one write to a reserved slot below the broad PSRAM entry, and the layout is pinned.
+    #[test]
+    fn the_kcold_slot_is_reserved_below_the_psram_entry_and_the_lock_is_one_write() {
+        assert!(kernel_entries().iter().all(|&(i, _)| i != KCOLD_INDEX), "the kernel never writes the reserved slot");
+        assert_eq!(kernel_entries().map(|(i, _)| i), [0, 1, 7, 3, 4, 5, 6]);
+        let (i, e) = kcold_lock(COLD_BASE, COLD_LEN).unwrap();
+        assert_eq!(i, KCOLD_INDEX);
+        // literal words: R+X, enabled, NAPOT, 256 KiB at 0x48240000
+        assert_eq!((e.cfg, e.addr), (NAPOT | EN | R | X, ((COLD_BASE as u64 | (COLD_LEN / 2 - 1)) >> 2) as u32));
+        // a hart that holds only kernel_entries, then takes the lock: exactly one entry differs, and it is the reserved one
+        let before = programmed(&kernel_entries());
+        let mut after = before;
+        after[i] = e;
+        assert_eq!(
+            core::array::from_fn::<bool, ENTRIES, _>(|n| before[n] != after[n]),
+            core::array::from_fn(|n| n == KCOLD_INDEX)
+        );
+        // ... and it wins over the PSRAM entry only inside the region
+        let at = |t: &[Entry; ENTRIES], a: u32| lookup(t, a).map(|d| d.perm);
+        assert_eq!(at(&before, COLD_BASE), Some(RWX));
+        assert_eq!(at(&after, COLD_BASE), Some(R | X));
+        assert_eq!(at(&after, COLD_BASE - 4), Some(RWX));
+        assert_eq!(at(&after, COLD_BASE + COLD_LEN as u32), Some(RWX));
+        // the slot must be free before the kernel programs, or the table is not the ROM's
+        let mut used = rom_table();
+        used[KCOLD_INDEX] = napot(0x4FF0_0000, 0x1000, RWX);
+        assert!(!programmable(&used));
+        assert!(!programmable_with(&used, &core1_entries()));
     }
 }
