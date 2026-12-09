@@ -1,14 +1,13 @@
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let plat = if std::env::var("CARGO_FEATURE_ESP32P4").is_ok() { "esp32p4" } else { "qemu-virt" };
-    // #630: a slot-boot image with the block service links the SD card driver and the service as cold code. The base link
+    // #630: prod (the `blk` feature) links the SD card driver and the service as cold code. The base link
     // script is used as it is, except that these input-section globs are added to the cold section's rule: every function
     // whose path names the SD host (`sdmmc`), the card (`sdcard`), the service (`blksvc`) or the kernel's glue module
     // (`prod::blk`) goes to KCOLD, whoever instantiates it. Resident code reaches it only through the `kcold_fn!` entries
     // in prod/blk.rs (tools/check_image.py refuses any other call into KCOLD).
-    println!("cargo:rustc-check-cfg=cfg(blk_cold)");
     let cold_blk = plat == "esp32p4"
-        && std::env::var("CARGO_FEATURE_KCOLD").is_ok()
+        && std::env::var("CARGO_FEATURE_BLK").is_ok()
         && ["TEST_APPS", "C6_DEV", "C6_LINK_BENCH", "COMPOSITOR_BENCH"]
             .iter()
             .all(|f| std::env::var(format!("CARGO_FEATURE_{f}")).is_err());
