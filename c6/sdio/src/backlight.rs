@@ -35,6 +35,23 @@ pub const fn percent(duty: u32) -> u8 {
     (duty.saturating_mul(100).saturating_add(full / 2) / full) as u8
 }
 
+/// The LEDC gamma (fade) RAM word for one range: direction bit 0, cycle [10:1], scale [20:11], step [30:21].
+pub const fn gamma_word(dir: u32, cycle: u32, scale: u32, step: u32) -> u32 {
+    (dir & 1) | ((cycle & 0x3FF) << 1) | ((scale & 0x3FF) << 11) | ((step & 0x3FF) << 21)
+}
+
+/// A plain duty write, not a fade (IDF `ledc_duty_config` with its no-fade arguments): range 0 steps up by 1 every cycle
+/// with scale 0, and exactly one range is in use. Without it the RAM holds whatever it powered up with and a duty write
+/// can start a random fade.
+pub const PLAIN_RANGE0: u32 = gamma_word(1, 1, 0, 1);
+pub const GAMMA_RANGES: u32 = 16;
+pub const GAMMA_ENTRIES_IN_USE: u32 = 1;
+
+/// The gamma RAM writes of one channel, in order: `(range, word)` pairs, range 0 plain, the left-off ranges zeroed.
+pub fn gamma_sequence() -> impl Iterator<Item = (u32, u32)> {
+    (0..GAMMA_RANGES).map(|r| (r, if r == 0 { PLAIN_RANGE0 } else { 0 }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,6 +63,17 @@ mod tests {
             (0, 10, 10, 10, 50, 80, 80, 80)
         );
         assert_eq!((duty(0), duty(5), duty(50), duty(100)), (0, 25, 128, 204));
+    }
+
+    #[test]
+    fn the_gamma_ram_is_one_plain_range_and_the_rest_cleared() {
+        // dir 1, cycle 1 at bit 1, scale 0, step 1 at bit 21
+        assert_eq!(PLAIN_RANGE0, 0x0020_0003);
+        let seq: std::vec::Vec<(u32, u32)> = gamma_sequence().collect();
+        assert_eq!(seq.len(), 16);
+        assert_eq!(seq[0], (0, 0x0020_0003));
+        assert!(seq[1..].iter().all(|&(r, w)| r >= 1 && w == 0), "left-off ranges are zeroed");
+        assert_eq!(GAMMA_ENTRIES_IN_USE, 1);
     }
 
     #[test]

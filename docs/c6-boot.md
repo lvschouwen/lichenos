@@ -93,10 +93,10 @@ page; the entry is in SRAM.
   RWDT instead. A stray interrupt line is masked and counted (`stray=`).
 - Stack guards (#754): before the first thread runs, each thread stack's and the kernel stack's lowest 256 B get a
   locked no-access PMP entry (`c6 guards: ... N stacks guarded from pmp entry E, 256 B each, locked; spi1 locked at
-  pmp entry S`). The next free entry locks the SPI1 register block (0x6000_3000, 4 KB) with no access, so the XIP
+  pmp entry S`). The SPI1 lock is planned first, on the lowest free entry: it locks the SPI1 register block (0x6000_3000, 4 KB) with no access, so the XIP
   kernel can never drive its own flash: an SPI1 access prints `c6 FAULT spi1 access (XIP: the C6 never drives its
-  own flash) ...` (rev-735x M1; bench build `--features spi1`). Stack guards and the SPI1 lock go in together or not
-  at all. Entries the ROM left active or
+  own flash) ...` (rev-735x M1; bench build `--features spi1`). The two plans are independent: too few free
+  entries drop the stack guards (`stack guards FAIL, none installed: ...`), never the SPI1 lock. Entries the ROM left active or
   locked are skipped, as is an OFF entry below an active TOR one (its pmpaddr is that range's bottom), and the plan
   is refused (`c6 guards: ... FAIL`, then `guards=fail-<why>` in every diag line) when an active entry at a lower
   index covers a guard, since the lowest matching entry decides an access. Load and store access faults take
@@ -177,15 +177,23 @@ clears status and notifies it.
   1 this build cannot drive the backlight, 2 bad request (a level above 100). 0 is off; any other level is held to 10..=80 (v2's rule). The
   levels in the reply are read back from the LEDC duty registers after two PWM periods, never echoed from the request.
 - **Backlight hardware** (`c6/kernel/src/backlight.rs`): LEDC low-speed timer 0, 25 kHz, 8 bits, crystal clock; channel 0 on GPIO15 (display),
-  channel 1 on GPIO10 (keyboard), active high, boot levels 30 % and 10 %, set first thing in `kmain`. Pins, polarity, frequency and levels are from v2's
+  channel 1 on GPIO10 (keyboard), active high, boot levels 30 % and 10 %, set first thing in `kmain`; the LEDC gamma (fade) RAM is programmed as a plain duty write first (one range, the rest cleared, IDF's `ledc_duty_config`), so a duty write never starts a fade. Pins, polarity, frequency and levels are from v2's
   `c6/main/backlight.c` (`legacy/v2` tag) and the hardware notes (display GPIO15, keyboard GPIO10 PWM come from the C6).
-- **Counter resync** (not in the wire format; the P4 host driver must follow it, and #234/#636 should quote it): before EVERY
-  HELLO (the P4's own restart, a lost peer, a C6 reset) the host reads shared register 0, sends slave interrupt 0 (CONF_W7
-  bit 0, `essl::send_slave_intr`), waits for register 0 to change, and only then zeroes its own TOKEN and PKT_LEN counters.
-  The C6 meanwhile stops both DMA paths, zeroes TOKEN and PKT_LEN, drops every buffer and the session and re-arms. Register 0
-  is the resync counter (0 at boot, +1 per resync). Shared registers 4..7 (a u32, never 0) are the boot generation, the
-  value TIME reports as `gen`: a change means the C6 rebooted. IO ready is raised by the sdio thread once the scheduler runs,
-  so a C6 stuck in its single-threaded fallback does not look ready.
+- **Counter resync** (not in the wire format; the P4 host driver must follow it, and #234/#636 should quote it). Before EVERY
+  HELLO (the P4's own restart, a lost peer, a C6 reset) the host:
+  1. waits for IO ready (HINF, via the CCCR function-ready bit) with no CMD53 in flight;
+  2. reads shared register 0 (the resync counter) and registers 4..7 (the boot generation, a u32, never 0, the value TIME
+     reports as `gen`);
+  3. sends slave interrupt 0 (CONF_W7 bit 0, `essl::send_slave_intr`);
+  4. waits a bounded time for register 0 OR the boot generation to change; either one counts as resynced (a C6 that reset
+     in between has a new boot generation and zeroed counters already);
+  5. on timeout, retries from step 1: after a C6 reset the interrupt is lost, because the ROM and the stage are running
+     and the slave is not up yet (IO ready is raised only once the kernel's scheduler runs), so the first interrupt never
+     reaches the new kernel;
+  6. only then zeroes its own TOKEN and PKT_LEN counters and sends HELLO.
+  The C6 meanwhile stops both DMA paths, zeroes TOKEN and PKT_LEN, drops every buffer and the session and re-arms. Register
+  0 is 0 at boot and +1 per resync. IO ready is raised by the sdio thread once the scheduler runs, so a C6 stuck in its
+  single-threaded fallback does not look ready.
 - **Receive list**: one descriptor more than buffers; the last chained descriptor stays as the DMA's parking place and a new
   buffer is always chained behind it with a link restart, also after a burst that drained every buffer.
 - **Guards**: the SPI1 lock is planned before the stack guards, so too few free PMP entries drops stack guards (reported as

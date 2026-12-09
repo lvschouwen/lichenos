@@ -265,6 +265,13 @@ impl<B: Backlight> Engine<B> {
         self.line_pending = true;
     }
 
+    /// Test hook: a diag line that cannot be built (an empty body is refused by the link), pending.
+    #[cfg(test)]
+    pub(crate) fn force_unbuildable_line(&mut self) {
+        self.line_len = 0;
+        self.line_pending = true;
+    }
+
     /// The receive buffer the DMA completes next, for the glue to look at its descriptor.
     pub fn rx_head(&self) -> Option<u8> {
         self.rx.head()

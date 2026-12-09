@@ -15,11 +15,13 @@
 //! host fetches exactly that frame; the host finishing the read raises `rx_eof`.
 //!
 //! Host-visible contract added here (the P4 side must match; it is not in the wire format). Before EVERY HELLO (its own
-//! restart, a lost peer, a C6 reset) the host reads shared register 0, sends slave interrupt 0 (CONF_W7 bit 0,
-//! `essl::send_slave_intr`), waits for register 0 to change (the resync counter: both DMA paths stopped, TOKEN and
-//! PKT_LEN back to 0, every buffer and the session dropped, buffers re-armed), and only then zeroes its own counters.
-//! Shared registers 4..7 (a u32, never 0) are the boot generation, the same value TIME reports: a change means the C6
-//! rebooted. IO ready (HINF) is raised by the sdio thread, once the scheduler runs.
+//! restart, a lost peer, a C6 reset) the host: waits for IO ready with no CMD53 in flight; reads shared register 0 (the
+//! resync counter) and registers 4..7 (the boot generation, a u32, never 0, the value TIME reports); sends slave
+//! interrupt 0 (CONF_W7 bit 0, `essl::send_slave_intr`); waits a bounded time for register 0 OR the boot generation to
+//! change (either counts as resynced); retries on timeout, because after a C6 reset the interrupt is lost in the ROM and the
+//! stage and the slave is not up until the scheduler runs; and only then zeroes its own counters. The C6 meanwhile stops
+//! both DMA paths, zeroes TOKEN and PKT_LEN, drops every buffer and the session, and re-arms. IO ready (HINF) is raised
+//! by the sdio thread, once the scheduler runs. Full text: docs/c6-boot.md.
 // `*(&raw mut X)` is the form that never makes a reference to a `static mut` (static_mut_refs); clippy reads it as noise
 #![allow(clippy::deref_addrof)]
 use crate::backlight::Ledc;
