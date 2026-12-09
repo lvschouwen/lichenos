@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Check the v3 ESP32-P4 bring-up image is RAM-only and inside the limits (#611).
 
-    check_image.py [--prod] [--ram-run] <kernel.elf> <kernel.bin>
+    check_image.py [--prod] [--ram-run] [--kcold] <kernel.elf> <kernel.bin>
     check_image.py --ram-text <image.elf>
     check_image.py --core-apps-only <kernel.elf>...
 
 --prod (#662b): the image is a prod kernel, whose apps run in PSRAM: nothing may be linked into the L2MEM app slots
 (0x4FF60000..0x4FF80000: no allocated section there, `_udata` == `_eudata`), so the 128 KB stay free. The check images
 keep the slots for their fixed-slot rows and are not given the flag: without it the 4 KB U data page must be there.
+
+--kcold (#793): the image is a slot-boot profile that may carry cold code (`.text.kcold`, linked at KCOLD in PSRAM, dumped by
+build.sh into a blob the kernel copies from the booted slot's flash). Without the flag a non-empty `.text.kcold` is a finding:
+a load-ram image has no slot to read the blob from, so it keeps its cold code resident. With it the section must lie inside KCOLD.
 
 --ram-text: the `.text.ram*` input sections (cache maintenance, platform psram/map.rs), bounded by the link-script symbols
 _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
@@ -239,6 +243,27 @@ def check_map_bytes(d: bytes) -> list[str]:
     return errs
 
 
+KCOLD_BASE = 0x48240000  # palloc::KCOLD on the cached alias (#793)
+KCOLD_LEN = 0x40000
+
+
+def check_kcold_bytes(d: bytes, allowed: bool = False) -> list[str]:
+    """#793: cold kernel code lives in PSRAM (KCOLD) and reaches the badge only from the booted slot's flash, as a blob
+    build.sh dumps out of the link and the kernel verifies, copies and locks. An image with a non-empty `.text.kcold` that is
+    not so built would carry code at a PSRAM address the loader never writes, so it is refused: a load-ram image (no slot) keeps
+    its cold code resident. `allowed` is the slot-boot profiles' flag (--kcold), which also bounds the section."""
+    secs, syms = elf_sections_and_symbols(d)
+    errs = []
+    for n, _t, _f, a, sz in secs:
+        if n != b".text.kcold" or not sz:
+            continue
+        if not allowed:
+            errs.append(f"kcold: .text.kcold is not empty ({sz} bytes at {a:#x}) in an image that cannot boot from a slot blob")
+        elif a < KCOLD_BASE or a + sz > KCOLD_BASE + KCOLD_LEN:
+            errs.append(f".text.kcold {a:#x}..{a + sz:#x} is outside KCOLD {KCOLD_BASE:#x}..{KCOLD_BASE + KCOLD_LEN:#x}")
+    return errs
+
+
 def check_prod_bytes(d: bytes) -> list[str]:
     """#662b: a prod image links nothing into the L2MEM app slots."""
     secs, syms = elf_sections_and_symbols(d)
@@ -330,6 +355,8 @@ def main(argv: list[str]) -> int:
         if not bad:
             print(f"check_image: no non-core app embedded in {len(argv) - 2} prod image(s)")
         return 1 if bad else 0
+    kcold = "--kcold" in argv
+    argv = [a for a in argv if a != "--kcold"]
     flags = set()
     while len(argv) > 1 and argv[1] in ("--prod", "--ram-run"):
         flags.add(argv[1])
@@ -343,7 +370,7 @@ def main(argv: list[str]) -> int:
             b = f.read()
         with open(argv[1], "rb") as f:
             e = f.read()
-            errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b, ram_run)
+            errs = check_elf_bytes(e) + check_map_bytes(e) + check_bin_bytes(b, ram_run) + check_kcold_bytes(e, kcold)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
             load = bin_load_bytes(b)
     except (OSError, ValueError, struct.error) as e:
