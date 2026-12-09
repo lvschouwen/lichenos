@@ -16,8 +16,8 @@ use crate::smp::Link;
 use lichen_kcore::console::{Feed, LineAssembler};
 use lichen_kcore::svckill::{self, Desk, Refusal};
 
-#[cfg(any(feature = "c6-dev", feature = "sys-dev"))]
-compile_error!("svc-kill, c6-dev and sys-dev all read UART0: build them as separate images");
+#[cfg(any(feature = "c6-dev", feature = "sys-dev", feature = "c6-link-bench"))]
+compile_error!("svc-kill, c6-dev, c6-link-bench and sys-dev all read UART0: build them as separate images");
 
 const RX_BURST: usize = 64;
 

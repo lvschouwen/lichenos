@@ -35,7 +35,7 @@ pub const LINE_MAX: usize = 1024;
 const EVENTS: usize = 8;
 
 /// The link the host offers: the three channels this increment uses, as the engine's tests' host does.
-pub fn host_config(build_id: u32) -> Config {
+pub const fn host_config(build_id: u32) -> Config {
     Config {
         caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap(),
         required: Channel::Control.cap(),
@@ -228,6 +228,30 @@ fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
     n
 }
 
+impl Stats {
+    pub const fn new() -> Self {
+        Stats {
+            resyncs: 0,
+            resync_timeouts: 0,
+            reboots_seen: 0,
+            bus_errors: 0,
+            hello_sent: 0,
+            up: 0,
+            down: 0,
+            rx_frames: 0,
+            tx_frames: 0,
+            rx_refused: 0,
+            bad_len: 0,
+            token_stalls: 0,
+            lines: 0,
+            echo_replies: 0,
+            bl_replies: 0,
+            bad_kind_rx: 0,
+            burst_frames: 0,
+        }
+    }
+}
+
 pub struct Session {
     link: Link,
     phase: Phase,
@@ -251,12 +275,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(build_id: u32) -> Self {
+    pub const fn new(build_id: u32) -> Self {
         Session {
             link: Link::new(Role::Host, host_config(build_id)),
             phase: Phase::WaitReady,
             ctr: Counters::new(),
-            stats: Stats::default(),
+            stats: Stats::new(),
             nonce: 0,
             tx: [0; MAX_FRAME],
             out_len: 0,

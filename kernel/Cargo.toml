@@ -72,6 +72,10 @@ c6-dev = ["esp32p4", "boot-core/c6img"]
 # The #632 compositor bench (prod + this, `./build.sh esp32p4 compositor-bench`, never release): the compositor with two
 # in-kernel test clients on the framebuffer in place of the status screen, as PERF lines and CHECK rows. Load-ram only.
 compositor-bench = ["esp32p4"]
+# The #794 C6 link bench (prod + this, `./build.sh esp32p4 c6-link-bench`, a dev kernel for a slot, never the prod image):
+# the P4 host end of lichen-link over SDIO slot 1 and the `c6link ...` console commands. check.sh keeps its symbols and texts
+# out of every other image until #793 frees prod and c6-dev space. Not with c6-dev (both read UART0).
+c6-link-bench = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link"]
 # The #757 settings dev image (prod + this, `./build.sh esp32p4 sys-dev`, a dev kernel for a slot, never the prod
 # image): the `setting get|set <key> [<value>] [caps=<hex>]` console commands, sent to the system service from a
 # synthetic connection with the caps named. check.sh keeps its symbols and texts out of every other image. Not with
@@ -91,3 +95,6 @@ lichen-kcore = { path = "../kcore" }
 # #684 First Light: the prod display service renders its test pattern and status screen with it.
 lichen-gfx = { path = "../gfx" }
 lichen-platform-esp32p4 = { path = "../platform/esp32p4", optional = true }
+# #794: the P4 end of the C6 link (the c6-link-bench image only).
+lichen-link-host = { path = "../linkhost", optional = true }
+lichen-link = { path = "../link", optional = true }

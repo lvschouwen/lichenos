@@ -504,6 +504,42 @@ pub mod essl {
         Some([a, b])
     }
 
+    /// One packet of `len` bytes between `buf` and the slave, in `plan`'s CMD53s. The counters are the caller's (the
+    /// P4 link session keeps its own, `lichen-link-host`); `Link::send` and `recv` do both.
+    pub fn packet<B: Bus>(h: &mut Host<B>, write: bool, buf: &KernelBuf, len: u32) -> Result<(), Error> {
+        for p in plan(len).ok_or(Error::Arg)?.into_iter().flatten() {
+            let block = if p.blocks { Some(BLOCK) } else { None };
+            rw_extended(h, write, 1, p.addr, true, buf, p.off, p.len, block)?;
+        }
+        Ok(())
+    }
+
+    /// Copy `data` into the start of `buf` (words, the tail zero padded) for a following `packet` write.
+    pub fn fill<B: Bus>(h: &mut Host<B>, buf: &KernelBuf, data: &[u8]) -> Result<(), Error> {
+        if data.len() > buf.len() as usize {
+            return Err(Error::Arg);
+        }
+        for (i, c) in data.chunks(4).enumerate() {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            h.bus().mem_write(buf.addr() + 4 * i as u32, u32::from_le_bytes(w));
+        }
+        Ok(())
+    }
+
+    /// Copy the start of `buf` into `out`, after a `packet` read.
+    pub fn drain<B: Bus>(h: &mut Host<B>, buf: &KernelBuf, out: &mut [u8]) -> Result<(), Error> {
+        if out.len() > buf.len() as usize {
+            return Err(Error::Arg);
+        }
+        for (i, c) in out.chunks_mut(4).enumerate() {
+            let w = h.bus().mem_read(buf.addr() + 4 * i as u32).to_le_bytes();
+            let n = c.len();
+            c.copy_from_slice(w.get(..n).unwrap_or(&[]));
+        }
+        Ok(())
+    }
+
     /// The counters of one link (`essl_sdio_context_t`). `buffer` is the slave's receive buffer size, agreed
     /// beforehand: a packet costs one slave buffer per started `buffer` bytes.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -580,11 +616,7 @@ pub mod essl {
         }
 
         fn parts<B: Bus>(&self, h: &mut Host<B>, write: bool, buf: &KernelBuf, len: u32) -> Result<(), Error> {
-            for p in plan(len).ok_or(Error::Arg)?.into_iter().flatten() {
-                let block = if p.blocks { Some(BLOCK) } else { None };
-                rw_extended(h, write, 1, p.addr, true, buf, p.off, p.len, block)?;
-            }
-            Ok(())
+            packet(h, write, buf, len)
         }
 
         /// INT_RAW and INT_ST of the slave's host interrupt (the caller's poll; `NEW_PACKET_INTR` is a packet).

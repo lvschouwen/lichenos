@@ -10,6 +10,8 @@
 //! 10 ms, then the function-ready polls): no console, IPC or RWDT feed meanwhile, above the health monitor's 1 s gap
 //! (it restarts its stable run) and under its 3 s hang limit. A step machine across passes comes with the C1 link
 //! driver (#636); the init's tries are #722's constants, not a `Config` field, so this command does not shorten them.
+// The c6-link-bench image (#794) shares the claim and the card init; the record printing is c6-dev's.
+#![cfg_attr(not(feature = "c6-dev"), allow(dead_code))]
 use crate::global::Global;
 use crate::platform::hw::{self, sdio, sdmmc};
 use crate::{kreply, kreplyln};
@@ -94,4 +96,20 @@ impl<W: Write> Write for Token<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         s.chars().try_for_each(|c| self.0.write_char(if c.is_ascii_alphanumeric() { c } else { '_' }))
     }
+}
+
+/// The claimed host, once `start` has run (the link bench's glue drives it; core 0 only).
+#[cfg(feature = "c6-link-bench")]
+pub fn host() -> Option<&'static mut sdmmc::Host<sdmmc::Mmio>> {
+    // SAFETY: core 0's serve loop only, one pass at a time; the reference ends with that pass.
+    unsafe { HOST.get() }.as_mut()
+}
+
+/// The card init without a record (the link bench re-enumerates after every C6 reset).
+#[cfg(feature = "c6-link-bench")]
+pub fn init_quiet(h: &mut sdmmc::Host<sdmmc::Mmio>) -> Result<(), sdio::Error> {
+    sdio::init(h, &sdio::DEFAULT, &mut |w| {
+        let _ = sdio::route_pins(w);
+    })
+    .map(|_| ())
 }

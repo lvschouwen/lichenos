@@ -33,7 +33,7 @@ use lichen_kcore::procdiag::{self as pd, FaultLog, Step};
 use lichen_kcore::sched::End;
 
 /// RX bytes taken per `poll`: bounds the time spent here when the host streams.
-#[cfg(not(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill")))]
+#[cfg(not(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill", feature = "c6-link-bench")))]
 const RX_BURST: usize = 64;
 /// Production clocks (prod::boot: CPU 360 MHz, PSRAM 120 MHz).
 const CPU_HZ: u32 = 360_000_000;
@@ -62,7 +62,7 @@ struct Desk {
     peak: usize,
 }
 
-#[cfg(not(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill")))]
+#[cfg(not(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill", feature = "c6-link-bench")))]
 static RX: Global<con::Rx> = Global::new(con::Rx::new());
 static DESK: Global<Desk> = Global::new(Desk {
     req: pd::Desk::new(UNTAKEN_ROUNDS, GATHER_ROUNDS),
@@ -83,7 +83,7 @@ pub fn poll() {
     age_posted();
     // The c6 dev image (#720) reads UART0 itself (this console's parser knows no c6 verb, and prod's must not) and
     // hands every line that is not a c6 command to `line`.
-    #[cfg(feature = "c6-dev")]
+    #[cfg(any(feature = "c6-dev", feature = "c6-link-bench"))]
     crate::c6::console_poll();
     // The settings dev image (#757) does the same for its `setting` lines.
     #[cfg(feature = "sys-dev")]
@@ -91,7 +91,7 @@ pub fn poll() {
     // The service-kill dev image (#797) does the same for its `svckill` lines.
     #[cfg(feature = "svc-kill")]
     crate::svckill::console_poll();
-    #[cfg(not(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill")))]
+    #[cfg(not(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill", feature = "c6-link-bench")))]
     {
         // SAFETY: core 0's service loop is the only caller; the reference ends with this call and no reply path
         // re-enters.
@@ -101,7 +101,7 @@ pub fn poll() {
 }
 
 /// A line (or a dropped line's reason) from the c6 (#720) or settings (#757) dev console, answered as `Rx::poll` would.
-#[cfg(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill"))]
+#[cfg(any(feature = "c6-dev", feature = "sys-dev", feature = "svc-kill", feature = "c6-link-bench"))]
 pub fn line(l: Result<&str, &'static str>) {
     act(match l.map(|l| con::parse(l, MAX_PROCS as u8)) {
         Ok(Ok(c)) => Action::Do(c),

@@ -21,6 +21,8 @@ use lichen_kcore::setcmd::{self, SetCmd};
 
 #[cfg(feature = "c6-dev")]
 compile_error!("sys-dev and c6-dev both read UART0: build them as separate images");
+#[cfg(feature = "c6-link-bench")]
+compile_error!("sys-dev and c6-link-bench both read UART0: build them as separate images");
 
 const RX_BURST: usize = 64;
 
