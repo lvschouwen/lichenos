@@ -108,6 +108,47 @@ pub struct Usage {
     pub mapped: u32,
 }
 
+/// Where a process's SHM objects come from, by what the image has and the hart the call runs on (#792 rev-792c L1): hart
+/// 1's are palloc's (asked of core 0) when the image has that path, hart 0's are the static pool when the image has one,
+/// and everything else is unsupported (ENOSYS). The pool is hart 0's alone: hart 1 never touches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Palloc,
+    Pool,
+    Unsupported,
+}
+
+pub const fn source(palloc_built: bool, pool_built: bool, hart: usize) -> Source {
+    if palloc_built && hart == 1 {
+        Source::Palloc
+    } else if pool_built && hart == 0 {
+        Source::Pool
+    } else {
+        Source::Unsupported
+    }
+}
+
+/// What core 1 does with an SHM_CREATE answer (#792 rev-792c L2): `creating` a create of that place is in flight,
+/// `matched` is `Calls::finish`'s verdict (`Some(live)`: its sequence matched, a live caller or an ended one's lent
+/// slot), `res` the answer's result (0: a block came).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answered {
+    /// Finish the create (the caller is `live`, or ended).
+    Finish { live: bool },
+    /// A stale reply for another call: counted, nothing finished, no block in it.
+    Stale,
+    /// A block came for no create (a late answer, or one whose sequence is not the create's): give it back.
+    Stray,
+}
+
+pub const fn answered(creating: bool, matched: Option<bool>, res: isize) -> Answered {
+    match (creating, matched) {
+        (true, Some(live)) => Answered::Finish { live },
+        _ if res == 0 => Answered::Stray,
+        _ => Answered::Stale,
+    }
+}
+
 /// A create that passed its checks (`Shm::create_begin`): the block size to get (a power of two, aligned to itself),
 /// and the creator's handle, which `create_finish` returns when the block arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

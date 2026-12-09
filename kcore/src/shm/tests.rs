@@ -774,3 +774,46 @@ fn a_creates_answer_is_matched_by_sequence_and_an_ended_creators_frees_the_slot(
     assert_eq!(c.finish(2, seq), Some(false), "an orphan's answer");
     assert!(c.begin(2).is_some(), "the place is free again");
 }
+
+/// rev-792c L1: hart 1 never reaches the pool, and an image without the palloc path answers hart 1 ENOSYS.
+#[test]
+fn hart_1_never_gets_the_pool_and_a_build_without_palloc_refuses_it() {
+    // prod: palloc, no pool
+    assert_eq!(source(true, false, 1), Source::Palloc);
+    assert_eq!(source(true, false, 0), Source::Unsupported);
+    // check-c: both
+    assert_eq!(source(true, true, 1), Source::Palloc);
+    assert_eq!(source(true, true, 0), Source::Pool);
+    // check-b: the pool only, on hart 0; hart 1 is refused
+    assert_eq!(source(false, true, 0), Source::Pool);
+    assert_eq!(source(false, true, 1), Source::Unsupported, "the pool is hart 0's alone");
+    // the bench images without SHM, and qemu-virt (hart 0, pool)
+    assert_eq!(source(false, false, 1), Source::Unsupported);
+    assert_eq!(source(false, false, 0), Source::Unsupported);
+    for h in 2..4 {
+        assert_eq!(source(true, true, h), Source::Unsupported);
+    }
+}
+
+/// rev-792c L2: a block that comes back for a create that does not match (gone, or another sequence while a newer create
+/// is in flight) is returned, never leaked; a matching answer finishes; a stale non-block reply is only counted.
+#[test]
+fn an_unmatched_block_answer_is_a_stray_and_a_matched_one_finishes() {
+    assert_eq!(answered(true, Some(true), 0), Answered::Finish { live: true });
+    assert_eq!(answered(true, Some(false), 0), Answered::Finish { live: false }, "an ended creator's lent slot");
+    assert_eq!(answered(true, Some(true), err::ENOMEM), Answered::Finish { live: true });
+    // a newer create is in flight (creating) but this answer's sequence is not its: the block must go back
+    assert_eq!(answered(true, None, 0), Answered::Stray);
+    // no create at all (before a reset): the block goes back
+    assert_eq!(answered(false, None, 0), Answered::Stray);
+    // an error answer carries no block: nothing to return
+    assert_eq!(answered(true, None, err::ENOMEM), Answered::Stale);
+    assert_eq!(answered(false, None, err::EINVAL), Answered::Stale);
+    // and the two together with a real create: the stale answer's block is returned while the live one finishes
+    let mut w = W::new();
+    let b = begin(&mut w, 1, 1 << 20, 4 << 20, 8 << 20).unwrap();
+    assert!(w.o.shm.creating(1).is_some());
+    assert_eq!(answered(w.o.shm.creating(1).is_some(), None, 0), Answered::Stray);
+    assert!(w.o.shm.creating(1).is_some(), "the create in flight is untouched");
+    assert_eq!(w.o.shm.create_finish(1, Ok((PS0, 0)), &mut w.h), Finish::Created(b.handle));
+}

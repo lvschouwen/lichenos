@@ -94,12 +94,6 @@ fn hart() -> usize {
     0
 }
 
-/// Whether this hart's SHM memory is palloc's (core 0's allocator, asked through the forwarding path).
-#[cfg(shm_palloc)]
-const fn palloc_backed() -> bool {
-    cfg!(shm_palloc)
-}
-
 /// The P4's `Backing` on hart 1: blocks are palloc's and come through `forward::shm_create`, so there is nothing to
 /// allocate here; a block goes back only when no hart's PMP (shadow, or a stored view) reaches it, and is then handed
 /// to core 0 as a free notice that `serve::shm_free` turns into `Palloc::free_kernel` (kind 6 of OP_IPCN).
@@ -245,12 +239,14 @@ pub enum Created {
 
 /// SHM_CREATE(len) of process `cur`: quota and system total checked on the rounded size, then the block. On hart 1 of
 /// the P4 it is core 0's palloc, asked through the forwarding path; elsewhere the pool answers at once.
-#[allow(unused_variables)] // the bench images without SHM (`build.rs`) answer ENOSYS below
+#[allow(unused_variables)] // the bench images without SHM (`build.rs`) and hart 1 without palloc answer ENOSYS below
 pub fn create(k: &mut Kernel, cur: usize, len: usize) -> Created {
     let len = u32::try_from(len).unwrap_or(u32::MAX);
     let max = k.procs[cur].grant.limits.shm_max;
+    let src =
+        lichen_kcore::shm::source(cfg!(shm_palloc), cfg!(any(not(feature = "esp32p4"), feature = "check")), hart());
     #[cfg(shm_palloc)]
-    if palloc_backed() && hart() == 1 {
+    if src == lichen_kcore::shm::Source::Palloc {
         let system = k.procs[cur].grant.origin == lichen_abi::manifest::Origin::System;
         let b = match k.objects.shm.create_begin(cur, len, max, SYSTEM_MAX, system, &mut k.handles) {
             Ok(b) => b,
@@ -266,8 +262,9 @@ pub fn create(k: &mut Kernel, cur: usize, len: usize) -> Created {
             }
         };
     }
+    // hart 0's pool only (a hart-1 create without the palloc path is refused below)
     #[cfg(any(not(feature = "esp32p4"), feature = "check"))]
-    {
+    if src == lichen_kcore::shm::Source::Pool {
         // the pool is small: no process may ask for more than half of it (rev-626 M3)
         let max = max.min(POOL_BYTES as u32 / 2);
         let r = k.objects.shm.create(cur, len, max, &mut Pooled { stored: &|_, _| false }, &mut k.handles);
