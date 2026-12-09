@@ -1617,3 +1617,35 @@ fn a_restart_replaces_a_stale_binding_and_a_stale_unbind_is_a_no_op() {
     assert!(!r.unbind_service(id::FS, EP, &mut NoServices, &mut w), "the old endpoint's unbind");
     assert_eq!(r.bound_ep(id::FS), Some(0x0202));
 }
+
+/// `bind_replacing`: a start's endpoint replaces a stale binding (its queued callers get EPIPE, old connections die), an
+/// unbound id just binds, and binding the live endpoint again is refused.
+#[test]
+fn bind_replacing_swaps_a_stale_binding_and_ends_its_clients() {
+    let (mut r, mut w) = bound_world();
+    let conn = connect_fs(&mut r, &mut w, client(false));
+    r.request(
+        1,
+        client(false),
+        Req::Send { id: conn, len: 0, moved: Moved::NONE, call: CALL },
+        &mut NoServices,
+        &mut w,
+    );
+    assert!(r.parked(1), "queued at the old endpoint");
+    assert!(r.bind_replacing(id::FS, 0x0202, 1, 0x200, &mut NoServices, &mut w));
+    assert_eq!(answers(&mut w).into_iter().find(|(p, _)| *p == 1).map(|(_, a)| a.a0), Some(err::EPIPE));
+    assert_eq!((r.bound_ep(id::FS), r.bound_to(id::FS)), (Some(0x0202), Some((1, 0x200))));
+    r.request(
+        1,
+        client(false),
+        Req::Send { id: conn, len: 0, moved: Moved::NONE, call: CALL },
+        &mut NoServices,
+        &mut w,
+    );
+    assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::EPIPE, "the old connection is dead");
+    assert!(!r.bind_replacing(id::FS, 0x0202, 1, 0x200, &mut NoServices, &mut w), "the live endpoint again");
+    assert_eq!(r.bound_ep(id::FS), Some(0x0202));
+    // an unbound id binds without ending anything
+    assert!(r.bind_replacing(id::ECHO, 0x0303, 2, 0x300, &mut NoServices, &mut w));
+    assert_eq!(r.bound_ep(id::ECHO), Some(0x0303));
+}

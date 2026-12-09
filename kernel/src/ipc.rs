@@ -522,11 +522,8 @@ pub mod serve {
     pub fn bind_replacing(l: &mut Link, service: u16, ep: u32, place: usize, pid: u32) -> bool {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
-        if let Some(old) = hub.router.bound_ep(service).filter(|&o| o != ep) {
-            let mut port = Mail { l };
-            hub.router.unbind_service(service, old, &mut hub.svc, &mut port);
-        }
-        hub.router.bind_service(service, ep, place, pid)
+        let mut port = Mail { l };
+        hub.router.bind_replacing(service, ep, place, pid, &mut hub.svc, &mut port)
     }
 
     /// Between mailbox polls: refused answers again, then the services' deferred replies and signals.

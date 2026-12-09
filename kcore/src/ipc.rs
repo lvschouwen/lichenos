@@ -743,6 +743,24 @@ impl<const P: usize> Router<P> {
         true
     }
 
+    /// `bind_service`, replacing a binding of `service` to another endpoint: that life ended (the kernel's supervisor says
+    /// so), its clients get EPIPE (`unbind_service`), then the new endpoint is bound. Binding the same endpoint again
+    /// changes nothing and is refused like any second bind.
+    pub fn bind_replacing(
+        &mut self,
+        service: u16,
+        ep: u32,
+        place: usize,
+        pid: u32,
+        svc: &mut impl Services,
+        port: &mut impl Port,
+    ) -> bool {
+        if let Some(old) = self.bound_ep(service).filter(|&o| o != ep) {
+            self.unbind_service(service, old, svc, port);
+        }
+        self.bind_service(service, ep, place, pid)
+    }
+
     /// The endpoint `service` is bound to.
     pub fn bound_ep(&self, service: u16) -> Option<u32> {
         self.bound.get(service as usize).map(|b| b.ep).filter(|&e| e != 0)
