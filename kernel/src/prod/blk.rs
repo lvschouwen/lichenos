@@ -32,8 +32,9 @@ const RETRY_MS: u64 = 2_000;
 struct Table([u8; sdmmc::TABLE_BYTES as usize]);
 #[repr(C, align(64))]
 struct Bounce([u8; sdcard::BLOCK as usize]);
-const _: () =
-    assert!(sdmmc::DMA_ALIGN == 64 && sdcard::BLOCK % sdmmc::DMA_ALIGN == 0 && sdcard::BLOCK as usize == SECTOR);
+const _: () = assert!(
+    sdmmc::DMA_ALIGN == 64 && sdcard::BLOCK.is_multiple_of(sdmmc::DMA_ALIGN) && sdcard::BLOCK as usize == SECTOR
+);
 
 static TABLE: Global<Table> = Global::new(Table([0; sdmmc::TABLE_BYTES as usize]));
 static BOUNCE: Global<Bounce> = Global::new(Bounce([0; sdcard::BLOCK as usize]));
