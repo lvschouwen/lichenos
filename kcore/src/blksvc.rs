@@ -1,0 +1,265 @@
+//! The block service on the IPC router (#630, `svc::id::BLK`, protocol `svc::blk`): the kernel's side of the SD card for
+//! the fs system process. Pure logic behind a `Host` seam, so the bounds, the part protocol, the fault policy and the
+//! reset limits run on the host; `kernel/src/prod/blk.rs` implements the seam over the SDMMC driver.
+//!
+//! - **Who:** only the fs process (`Host::is_fs`, the supervisor's role for the connection's pid, kernel-attested), whatever
+//!   the manifest mask let through. Everyone else gets EPERM. fs never holds the device: it asks, with a sector number.
+//! - **DMA ownership:** the card's DMA target is one 512-byte kernel buffer (`Host::buffer`, internal RAM, #121). A sector
+//!   crosses in parts (`svc::blk`), so no U address ever reaches core 0 and no DMA reads or writes fs's memory (#622 rule 2).
+//!   The buffer holds one sector at a time (`Staged`); a part out of order, or for another sector, discards it.
+//! - **Bounds:** every request names the card generation it was made for (ESTALE otherwise), the sector must be inside the
+//!   card (ERANGE), a write needs a writable card (EROFS), and no hardware is touched unless the request is in order.
+//! - **A bad card never wedges the kernel.** Each transfer is bounded by the host core's deadlines (the platform: at most
+//!   about 0.8 s for a card that stops answering). `FAULT_LIMIT` device faults in a row mark the card `Failed`: every later
+//!   transfer answers EIO at once, with no hardware access, until a RESET probes the card again. RESET is allowed only in
+//!   `Failed`, at most once per `RESET_MIN_MS` and `RESET_MAX` times per boot (the rev-630 L5 rate limit), so a dead card
+//!   costs the serve loop at most `FAULT_LIMIT` stalls per reset, a few resets a minute at worst.
+//! - **No card is a state, not an error of the service:** INFO says `Absent`, transfers answer ENODEV, and the kernel's
+//!   own probe goes on retrying. Nothing here depends on a card being present, so the boot and GOOD never do either.
+use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
+use lichen_abi::err;
+use lichen_abi::msg::{decode, encode_at};
+use lichen_abi::svc::blk::{Info, Reply, Request, State, ESTALE, PARTS, PART_BYTES, SECTOR};
+use lichen_abi::svc::id;
+use lichen_abi::wire::WireError;
+
+/// Device faults in a row after which the card is `Failed`.
+pub const FAULT_LIMIT: u32 = 2;
+/// The least time between two resets, and the most resets in a boot.
+pub const RESET_MIN_MS: u64 = 5_000;
+pub const RESET_MAX: u32 = 16;
+
+/// A transfer the host could not do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoError {
+    /// The card or the host core failed (a timeout, a CRC error, a status bit): counts toward `FAULT_LIMIT`.
+    Fault,
+}
+
+/// What the block service needs from the machine.
+pub trait Host {
+    /// Is process `pid` (the connection's, kernel-attested) the fs system service?
+    fn is_fs(&self, pid: u32) -> bool;
+    /// The card as the driver knows it now.
+    fn card(&self) -> Info;
+    /// The 512-byte kernel buffer the card's DMA moves through.
+    fn buffer(&mut self) -> &mut [u8; SECTOR];
+    /// Read sector `lba` (inside the card) into `buffer`.
+    fn read(&mut self, lba: u64) -> Result<(), IoError>;
+    /// Write `buffer` to sector `lba` (inside the card, the card writable) and wait for the card to finish.
+    fn write(&mut self, lba: u64) -> Result<(), IoError>;
+    /// The card kept failing: no transfer until `reprobe`.
+    fn fail(&mut self);
+    /// Bring the card up again from CMD0 (a new generation when it comes up).
+    fn reprobe(&mut self);
+    /// Milliseconds on a clock that only moves forward.
+    fn now_ms(&self) -> u64;
+}
+
+/// What `Host::buffer` holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Staged {
+    Nothing,
+    /// Sector `lba` was read; parts below `next` were answered.
+    Read {
+        generation: u32,
+        lba: u64,
+        next: u8,
+    },
+    /// Parts below `next` of a write to `lba` are in the buffer.
+    Write {
+        generation: u32,
+        lba: u64,
+        next: u8,
+    },
+}
+
+pub struct BlkSvc<H: Host> {
+    host: H,
+    staged: Staged,
+    /// Device faults in a row.
+    faults: u32,
+    /// The time of the last reset, and resets so far.
+    last_reset: Option<u64>,
+    resets: u32,
+}
+
+impl<H: Host> BlkSvc<H> {
+    pub const fn new(host: H) -> Self {
+        BlkSvc { host, staged: Staged::Nothing, faults: 0, last_reset: None, resets: 0 }
+    }
+
+    pub fn host(&mut self) -> &mut H {
+        &mut self.host
+    }
+
+    /// The card, and `Err` with the answer for a request that needs it `Ready` and of `generation`.
+    fn ready(&mut self, generation: u32) -> Result<Info, isize> {
+        let i = self.host.card();
+        match i.state {
+            State::Absent => Err(err::ENODEV),
+            State::Probing => Err(err::EAGAIN),
+            State::Failed => Err(err::EIO),
+            State::Ready if i.generation != generation => Err(ESTALE),
+            State::Ready => Ok(i),
+        }
+    }
+
+    /// A device fault: counted, and the card is `Failed` after `FAULT_LIMIT` in a row.
+    fn fault(&mut self) -> isize {
+        self.staged = Staged::Nothing;
+        self.faults += 1;
+        if self.faults >= FAULT_LIMIT {
+            self.faults = 0;
+            self.host.fail();
+        }
+        err::EIO
+    }
+
+    fn read(&mut self, generation: u32, lba: u64, part: u8) -> Result<Reply<'_>, isize> {
+        let info = self.ready(generation)?;
+        if lba >= info.sectors {
+            return Err(err::ERANGE);
+        }
+        if part == 0 {
+            self.staged = Staged::Nothing;
+            if self.host.read(lba).is_err() {
+                return Err(self.fault());
+            }
+            self.faults = 0;
+            self.staged = Staged::Read { generation, lba, next: 1 };
+        } else if self.staged != (Staged::Read { generation, lba, next: part }) {
+            self.staged = Staged::Nothing;
+            return Err(err::EINVAL);
+        } else {
+            self.staged =
+                if part + 1 < PARTS { Staged::Read { generation, lba, next: part + 1 } } else { Staged::Nothing };
+        }
+        let at = part as usize * PART_BYTES;
+        Ok(Reply::Part { data: &self.host.buffer()[at..at + PART_BYTES] })
+    }
+
+    fn write(&mut self, generation: u32, lba: u64, part: u8, data: &[u8]) -> Result<Reply<'static>, isize> {
+        let info = self.ready(generation)?;
+        if info.read_only {
+            return Err(err::EROFS);
+        }
+        if lba >= info.sectors {
+            return Err(err::ERANGE);
+        }
+        if part == 0 {
+            self.staged = Staged::Nothing;
+        } else if self.staged != (Staged::Write { generation, lba, next: part }) {
+            self.staged = Staged::Nothing;
+            return Err(err::EINVAL);
+        }
+        let at = part as usize * PART_BYTES;
+        self.host.buffer()[at..at + PART_BYTES].copy_from_slice(data);
+        if part + 1 < PARTS {
+            self.staged = Staged::Write { generation, lba, next: part + 1 };
+            return Ok(Reply::Written);
+        }
+        self.staged = Staged::Nothing;
+        if self.host.write(lba).is_err() {
+            return Err(self.fault());
+        }
+        self.faults = 0;
+        Ok(Reply::Written)
+    }
+
+    fn reset(&mut self, generation: u32) -> Result<Reply<'static>, isize> {
+        let i = self.host.card();
+        // a card that is up (or coming up) needs no reset; one that is not there is probed by the kernel by itself
+        if i.state != State::Failed {
+            return Err(err::EBUSY);
+        }
+        if generation != i.generation {
+            return Err(ESTALE);
+        }
+        let now = self.host.now_ms();
+        let early = self.last_reset.is_some_and(|t| now.saturating_sub(t) < RESET_MIN_MS);
+        if early || self.resets >= RESET_MAX {
+            return Err(err::EAGAIN);
+        }
+        self.last_reset = Some(now);
+        self.resets += 1;
+        self.staged = Staged::Nothing;
+        self.faults = 0;
+        self.host.reprobe();
+        Ok(Reply::Reset)
+    }
+}
+
+fn reply(rep: &Reply<'_>, h: lichen_abi::msg::Header, buf: &mut [u8; MSG_MAX]) -> SvcOut {
+    match encode_at(rep, h.version, h.txn, buf) {
+        Ok(n) => SvcOut::Reply { len: n as u32, give: Moved::NONE },
+        Err(_) => SvcOut::Fail(err::EINVAL),
+    }
+}
+
+impl<H: Host> Services for BlkSvc<H> {
+    fn exists(&self, service: u16) -> bool {
+        service == id::BLK
+    }
+
+    fn call(
+        &mut self,
+        _svc: u16,
+        c: &ConnInfo,
+        buf: &mut [u8; MSG_MAX],
+        len: usize,
+        moved: Moved,
+        oneway: bool,
+    ) -> SvcOut {
+        if oneway {
+            return SvcOut::Fail(err::ENOTSUP);
+        }
+        if moved.is_some() {
+            return SvcOut::Fail(err::EINVAL);
+        }
+        // the manifest mask got the caller to the service; only the fs process may use it
+        if !self.host.is_fs(c.pid) {
+            return SvcOut::Fail(err::EPERM);
+        }
+        let Some(msg) = buf.get(..len) else { return SvcOut::Fail(err::EINVAL) };
+        let (h, req) = match decode::<Request>(msg) {
+            Ok((h, Ok(r))) => (h, r),
+            Err(WireError::Version) => return SvcOut::Fail(err::ENOTSUP),
+            _ => return SvcOut::Fail(err::EINVAL),
+        };
+        // A write's data borrows `buf`: it is copied into the host's staging buffer before the reply is written over it.
+        let r = match req {
+            Request::Info => Ok(Reply::Info(self.host.card())),
+            Request::Flush { generation } => self.ready(generation).map(|_| Reply::Flushed),
+            Request::Reset { generation } => self.reset(generation),
+            Request::Write { generation, lba, part, data } => self.write(generation, lba, part, data),
+            // the reply borrows the host's buffer, not `buf`: the request is dead by now
+            Request::Read { generation, lba, part } => {
+                return match self.read(generation, lba, part) {
+                    Ok(rep) => reply(&rep, h, buf),
+                    Err(e) => SvcOut::Fail(e),
+                };
+            }
+        };
+        match r {
+            Ok(rep) => reply(&rep, h, buf),
+            Err(e) => SvcOut::Fail(e),
+        }
+    }
+
+    fn cancel(&mut self, _svc: u16, _p: usize) -> Moved {
+        Moved::NONE
+    }
+
+    /// The connection's process ended (fs died or restarted): whatever it had staged is not its successor's.
+    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {
+        self.staged = Staged::Nothing;
+    }
+
+    fn rejected(&mut self, _svc: u16, _give: Moved) {}
+
+    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
+}
+
+#[cfg(test)]
+mod tests;

@@ -5,6 +5,7 @@
 //!
 //! Ops are numbered from 1 per service; a reply carries its request's op. Numbers are never reused: a removed op
 //! leaves a hole, a changed layout is a new op or a new protocol version.
+pub mod blk;
 pub mod display;
 pub mod echo;
 pub mod fs;
@@ -24,6 +25,8 @@ pub mod id {
     pub const ECHO: u16 = 6;
     /// The kernel's display side, served to the gfx system process only (#790): no app manifest can name it.
     pub const DISPLAY: u16 = 7;
+    /// The kernel's block side (the SD card), served to the fs system process only (#630): no app manifest can name it.
+    pub const BLK: u16 = 8;
     /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
     /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
     /// client can connect to it; the table, not a manifest, is what binds it. Never use it in a prod table.
@@ -41,6 +44,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::INPUT => Some((input::VERSION_MIN, input::VERSION)),
         id::ECHO => Some((echo::VERSION, echo::VERSION)),
         id::DISPLAY => Some((display::VERSION_MIN, display::VERSION)),
+        id::BLK => Some((blk::VERSION_MIN, blk::VERSION)),
         _ => None,
     }
 }
@@ -83,13 +87,13 @@ mod tests {
 
     #[test]
     fn ids_distinct_and_versioned() {
-        let ids = [id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::ECHO, id::DISPLAY];
+        let ids = [id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::ECHO, id::DISPLAY, id::BLK];
         for (i, a) in ids.iter().enumerate() {
             assert!(*a != 0 && versions(*a).is_some_and(|(min, cur)| min > 0 && min <= cur));
             assert!(ids[i + 1..].iter().all(|b| b != a));
         }
         assert_eq!(versions(0), None);
-        assert_eq!(versions(8), None);
+        assert_eq!(versions(9), None);
         // the bench id is no real role: no protocol, and below the 32 bits of a services mask
         assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());
     }

@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod account;
+pub mod blksvc;
 pub mod c6bench;
 pub mod c6boot;
 pub mod c6mgr;
