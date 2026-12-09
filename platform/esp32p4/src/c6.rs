@@ -34,7 +34,12 @@ pub const ENTER_ROM: [Step; 6] = [
     Step::Strap(true),
 ];
 /// A reset that boots the C6 from its own flash: strap high first, then an EN pulse. The C6 samples the strap when EN rises.
-pub const RESET_PULSE: [Step; 4] = [Step::Strap(true), Step::En(false), Step::WaitUs(RESET_HOLD_US), Step::En(true)];
+/// EN rises through the C6's reset RC after the P4 lets go, so the pad is still low when read straight after the write
+/// (#818 bench: `c6.en` read level 0 right after a pulse, 1 after a power-on, which has no edge). The pulse waits this
+/// long, far above the RC, before it returns.
+pub const EN_SETTLE_US: u32 = 5_000;
+pub const RESET_PULSE: [Step; 5] =
+    [Step::Strap(true), Step::En(false), Step::WaitUs(RESET_HOLD_US), Step::En(true), Step::WaitUs(EN_SETTLE_US)];
 /// Hold the C6 in reset: strap high so the next reset boots normally, EN low and left there.
 pub const HOLD_RESET: [Step; 2] = [Step::Strap(true), Step::En(false)];
 
@@ -134,6 +139,9 @@ mod tests {
         let t = trace::<3>(&RESET_PULSE);
         assert_eq!(t, [(true, true), (true, false), (true, true)]);
         assert_eq!(RESET_PULSE[0], Step::Strap(true));
+        // The sequence ends with a settle after EN rises, so a read straight after the pulse sees EN high (#818).
+        assert_eq!(RESET_PULSE[3], Step::En(true));
+        assert_eq!(RESET_PULSE[4], Step::WaitUs(EN_SETTLE_US));
     }
     #[test]
     fn release_is_level_only_as_prod_boot_was() {

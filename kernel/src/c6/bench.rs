@@ -18,9 +18,9 @@ use super::jobs::{Kind, RomJob, Step};
 use super::link::{Link, BASE_BAUD};
 use super::sdio;
 use crate::global::Global;
-use crate::kreplyln;
 use crate::platform::{self, hw};
 use crate::timebase::now_us;
+use crate::{kreply, kreplyln};
 use boot_core::c6img::{self, Bundle};
 use boot_core::flash::FlashRead;
 use boot_core::layout::C6IMG;
@@ -214,18 +214,14 @@ impl Bench {
                 }
             }
             C6Cmd::Rom => {
-                // Held in ROM with no job and no release, so a P4 reset finds the C6 where a bench step leaves it.
+                // Held in ROM with no job and no release, so a P4 reset finds the C6 where a bench step leaves it. `c6 status` is not
+                // told (bytes: the c6-dev image is at the load-ram bound, #818).
                 hw::c6::enter_rom();
-                if self.st.c6 != C6State::Dirty {
-                    self.st.c6 = C6State::Rom;
-                }
-                kreplyln!("c6rom held=rom");
-                kreplyln!("ok");
+                kreply!("c6rom r=1\nok\n");
                 Ok(())
             }
             C6Cmd::Reset => {
-                kreplyln!("c6reset p4=system");
-                kreplyln!("ok");
+                kreply!("c6reset r=1\nok\n");
                 platform::flush();
                 hw::rwdt::system_reset()
             }
