@@ -540,7 +540,7 @@ impl Link {
     /// Send `op` and wait up to `ms` for its own reply: a reply to an earlier, timed-out call is dropped and counted,
     /// so one timeout does not shift every later answer by one (review L1). Requests from core 1 (OP_SYS, #619) that
     /// arrive meanwhile are served (`services`), and whatever the services still hold is settled before it returns.
-    #[cfg(any(feature = "check", feature = "kcold"))]
+    #[cfg(feature = "check")]
     pub fn call(&mut self, op: u32, a: [u32; 6], ms: u64) -> Option<Msg> {
         let deadline = hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000);
         let seq = self.next_seq();
@@ -565,6 +565,24 @@ impl Link {
         };
         crate::services::settle(self);
         r
+    }
+    /// `call` for the boot, before any app runs (so core 1 has no requests to serve): send `op`, wait up to `ms` for its own
+    /// reply, and drop any other message (a stale reply of an earlier timed-out call) rather than take it for the answer.
+    #[cfg(feature = "kcold")]
+    pub fn call_boot(&mut self, op: u32, a: [u32; 6], ms: u64) -> Option<Msg> {
+        let deadline = hw::clint::mtime() + crate::timebase::us_to_ticks(ms * 1000);
+        let seq = self.next_seq();
+        if !self.send(Msg { op, seq, a }, deadline) {
+            return None;
+        }
+        loop {
+            match self.try_recv() {
+                Some(r) if r.op == op | REPLY && r.seq == seq => return Some(r),
+                Some(_) => {}
+                None if hw::clint::mtime() >= deadline => return None,
+                None => {}
+            }
+        }
     }
     /// A reply to a core 1 request (`services`), bounded like `send`. False if core 1 never made room in ANSWER_US.
     ///

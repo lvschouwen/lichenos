@@ -202,7 +202,7 @@ fn install(l: &mut Link, psram_up: bool) -> Outcome {
 
 fn lock_core1(l: &mut Link, cfg: u32, addr: u32) -> bool {
     // `call` drops a stale reply of an earlier timed-out call instead of taking it for this answer
-    matches!(l.call(smp::OP_KLOCK, [cfg, addr, 0, 0, 0, 0], 100), Some(m) if m.a[0] == 1)
+    matches!(l.call_boot(smp::OP_KLOCK, [cfg, addr, 0, 0, 0, 0], 100), Some(m) if m.a[0] == 1)
 }
 
 /// A refused install: the region holds bytes nothing verified, so zero them (it was never locked).
