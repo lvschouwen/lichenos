@@ -89,6 +89,12 @@ impl Health {
         }
     }
 
+    /// The window of an image whose embedded service table was refused (parse, size or version): no service can be
+    /// vouched for, so GOOD is never written (#791). Only an image with no table at all may confirm without services.
+    pub const fn refused() -> Self {
+        Health { poisoned: true, n: 0, svc: [Svc::Down; MAX_SERVICES] }
+    }
+
     /// A window over the supervisor's services.
     pub fn for_supervisor(sup: &Supervisor) -> Self {
         Health::new(sup.services().count())

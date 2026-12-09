@@ -16,6 +16,7 @@ use crate::kprintln;
 use crate::reaper::{self, StartError};
 use crate::sched::Kernel;
 use boot_core::flash::FlashRead;
+use core::sync::atomic::{AtomicU8, Ordering};
 use lichen_abi::manifest::{Manifest, Origin};
 use lichen_kcore::elf;
 use lichen_kcore::health::Health;
@@ -48,6 +49,9 @@ struct Svc {
     staged: Option<(u8, usize)>,
 }
 
+/// 1: the embedded table was refused (`may_confirm_good` says no), 2: and the marker line was printed.
+static REFUSED: AtomicU8 = AtomicU8::new(0);
+
 static SVC: Global<Option<Svc>> = Global::new(None);
 
 /// Why an image did not become a running service this time.
@@ -76,7 +80,9 @@ pub(super) fn boot(k: &mut Kernel) {
     let table = match SysTable::parse(crate::sysimg_table::SYSTEM_IMAGES) {
         Ok(t) => t,
         Err(e) => {
-            kprintln!("svc: the image table is refused ({e:?}): no services");
+            // fail closed (#791): a table that cannot be read cannot vouch for its services, so no GOOD
+            kprintln!("svc: the image table is refused ({e:?}): no services, no GOOD");
+            REFUSED.store(1, Ordering::Relaxed);
             return;
         }
     };
@@ -240,6 +246,12 @@ fn id_index(v: &Svc, service: u16) -> Option<usize> {
 /// The one line it prints is the marker `tools/sysbundle.py gate-image` looks for: a kernel image with a `Service`
 /// entry in its table must carry it (#791), and the stand-in `svc` of the images without services does not.
 pub(super) fn may_confirm_good(now: u64) -> bool {
+    if REFUSED.load(Ordering::Relaxed) != 0 {
+        if REFUSED.swap(2, Ordering::Relaxed) == 1 {
+            kprintln!("svc.gate: GOOD withheld, the service table was refused");
+        }
+        return false;
+    }
     let Some(v) = svc() else { return true };
     let ok = v.health.may_confirm_good(now);
     if !ok && !v.withheld {

@@ -296,4 +296,19 @@ mod cadence {
         h.observe(&sup, 0);
         assert!(h.may_confirm_good(0));
     }
+
+    #[test]
+    fn a_refused_table_never_confirms_but_a_valid_empty_one_does() {
+        let mut bad = table(&[]);
+        bad[0] ^= 0xff; // wrong magic
+        assert!(SysTable::parse(&bad).is_err());
+        assert!(SysTable::parse(&bad[..5]).is_err());
+        let mut h = Health::refused();
+        h.observe(&Supervisor::EMPTY, 0);
+        assert!(!h.may_confirm_good(0));
+        assert!(!h.may_confirm_good(1_000_000));
+        let good = table(&[]);
+        assert!(SysTable::parse(&good).unwrap().is_empty());
+        assert!(Health::new(0).may_confirm_good(0));
+    }
 }
