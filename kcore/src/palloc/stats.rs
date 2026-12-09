@@ -45,7 +45,7 @@ impl Stats {
 fn domain(s: &mut Stats, b: &Block) {
     let d = match b.purpose {
         Purpose::AppText | Purpose::AppData | Purpose::AppStack | Purpose::AppHeap => &mut s.apps,
-        Purpose::Shm => &mut s.shm,
+        Purpose::Shm | Purpose::ShmObject => &mut s.shm,
         Purpose::Framebuffer | Purpose::DmaBuf => &mut s.hw,
         Purpose::KernelData | Purpose::KernelText | Purpose::Bench => &mut s.kernel,
     };

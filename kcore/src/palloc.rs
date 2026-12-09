@@ -263,6 +263,10 @@ pub enum Purpose {
     KernelData,
     KernelText,
     Bench,
+    /// An SHM object's block (#792): a kernel block (no process owns it, so `release_owner` never frees it under a
+    /// recipient), charged to its creator and to the system total by the SHM layer. It is in recipients' PMP windows,
+    /// never in a palloc view, so the kernel frees it only after its own hart-local check (`kernel/src/shm.rs`).
+    ShmObject,
 }
 impl Purpose {
     /// The purpose an allocation without one gets.
@@ -289,6 +293,7 @@ impl Purpose {
                         | Purpose::Framebuffer
                         | Purpose::DmaBuf
                         | Purpose::KernelData
+                        | Purpose::ShmObject
                         | Purpose::Bench,
                     Kind::Data
                 )

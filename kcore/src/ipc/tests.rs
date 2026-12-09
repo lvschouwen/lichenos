@@ -387,7 +387,7 @@ mod shm_moves {
         fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
             self.0.alloc(len).map(|a| (a, a))
         }
-        fn free(&mut self, t: u32, len: u32) -> bool {
+        fn free(&mut self, t: u32, _base: u32, len: u32) -> bool {
             self.0.free(t, len);
             true
         }

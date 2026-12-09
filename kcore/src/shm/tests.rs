@@ -28,7 +28,7 @@ impl Backing for Mem {
     fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
         self.pool.alloc(len).map(|a| (a, a))
     }
-    fn free(&mut self, token: u32, len: u32) -> bool {
+    fn free(&mut self, token: u32, _base: u32, len: u32) -> bool {
         if self.reachable {
             return false;
         }
@@ -347,13 +347,26 @@ fn windows_refuse_overlap_x_unaligned_and_a_full_base() {
 }
 
 #[test]
-fn a_view_refuses_a_psram_window() {
-    let r = Region { base: 0x4800_0000, end: 0x4800_1000, perm: R };
+fn a_view_takes_a_psram_window_only_as_an_shm_block() {
+    use crate::palloc::{CACHED_BASE, DATA_ARENA, EXEC_ARENA, UNCACHED_BASE};
+    let win = |base: usize, len: usize, perm| {
+        let mut ws = [None; WINDOWS];
+        ws[0] = Some(Region { base: base as u32, end: (base + len) as u64, perm });
+        ws
+    };
     let mut w = W::new();
     let mut v = w.view(0);
-    let mut ws = [None; WINDOWS];
-    ws[0] = Some(r);
-    assert!(v.set_windows(&ws).is_err(), "PSRAM only comes through Palloc::view");
+    // a data-arena block through the cached alias: read-only and read-write both fit
+    let blk = CACHED_BASE + 0x80_0000;
+    assert!(v.set_windows(&win(blk, 0x10_0000, R)).is_ok());
+    assert!(v.set_windows(&win(blk, 0x10_0000, R | W)).is_ok());
+    assert!(v.windows_fit(&win(blk, 0x10_0000, R)));
+    // never the uncached alias, kernel PSRAM, the hole, or executable
+    assert!(v.set_windows(&win(UNCACHED_BASE + 0x80_0000, 0x1000, R)).is_err(), "uncached alias");
+    assert!(v.set_windows(&win(CACHED_BASE, 0x1000, R)).is_err(), "kernel PSRAM");
+    assert!(v.set_windows(&win(CACHED_BASE + crate::palloc::HOLE_START, 0x1000, R)).is_err(), "the hole");
+    assert!(v.set_windows(&win(CACHED_BASE + EXEC_ARENA.0, 0x1000, R | crate::pmp::X)).is_err(), "executable");
+    assert!(DATA_ARENA.0 < 0x80_0000);
 }
 
 #[test]
@@ -408,4 +421,185 @@ fn a_process_without_windows_ends_without_a_view_rebuild() {
     let _ = w.o.shm.take_dirty();
     w.o.release_proc(2, &mut w.h);
     assert_eq!(w.o.shm.take_dirty(), 1 << 2, "one with a window still does");
+}
+
+// ---- #792: the two-step create, the rounded quota, the system total ----
+
+fn begin(w: &mut W, p: usize, len: u32, max: u32, sys: u32) -> Result<Begun, isize> {
+    w.o.shm.create_begin(p, len, max, sys, &mut w.h)
+}
+
+#[test]
+fn a_create_is_charged_at_the_rounded_size_and_remembers_what_was_asked() {
+    let mut w = W::new();
+    // a full-screen 720x720 RGB565 surface: 1,036,800 B asked, a 1 MiB block charged
+    let b = begin(&mut w, 0, 1_036_800, 1 << 20, 8 << 20).unwrap();
+    assert_eq!(b.size, 1 << 20);
+    assert_eq!((w.o.shm.usage(0).bytes, w.o.shm.total()), (1 << 20, 1 << 20));
+    // pending: no window yet, not mappable, the handle exists
+    let o = w.obj(0, b.handle);
+    assert_eq!(w.o.shm.map(0, o, b.handle as u32, prot::ALL), err::EBADF);
+    assert_eq!(w.o.shm.creating(0), Some(0));
+    assert_eq!(w.o.shm.create_finish(0, Ok((BASE, BASE)), &mut w.h), Finish::Created(b.handle));
+    assert_eq!((w.o.shm.len_of(o), w.o.shm.logical_of(o)), (1 << 20, 1_036_800));
+    assert_eq!(w.o.shm.creating(0), None);
+    // the quota is the rounded size: 1 MiB more than 1.5 MiB total is refused, though the bytes asked would fit
+    assert_eq!(begin(&mut w, 0, 600_000, (1 << 20) + (1 << 19), 8 << 20), Err(err::ENOMEM));
+    assert_eq!(w.o.shm.usage(0).objects, 1, "nothing was left behind");
+}
+
+#[test]
+fn sizes_round_up_to_an_aligned_block_and_absurd_ones_are_refused() {
+    let mut w = W::new();
+    for (ask, want) in [(1, PAGE), (PAGE, PAGE), (PAGE + 1, 2 * PAGE), (300_000, 1 << 19), (OBJECT_MAX, OBJECT_MAX)] {
+        let b = begin(&mut w, 0, ask, u32::MAX, u32::MAX).unwrap();
+        assert!(b.size.is_power_of_two() && b.size >= ask, "{ask}");
+        assert_eq!(b.size, want, "{ask}");
+        assert_eq!(w.o.shm.create_finish(0, Ok((0, 0)), &mut w.h), Finish::Created(b.handle));
+        let o = w.obj(0, b.handle);
+        w.h.remove(0, b.handle as usize);
+        w.o.shm.release(o);
+        assert_eq!(w.o.shm.reap(&mut w.mem), 1);
+    }
+    for bad in [0, OBJECT_MAX + 1, u32::MAX] {
+        assert_eq!(begin(&mut w, 0, bad, u32::MAX, u32::MAX), Err(err::EINVAL), "{bad}");
+    }
+    assert_eq!(w.o.shm.live(), 0);
+}
+
+#[test]
+fn the_system_total_and_the_object_table_refuse_without_partial_state() {
+    let mut w = W::new();
+    // processes 0..3 take 2 MiB each of an 8 MiB total; the fifth object would pass the total
+    let mut held = std::vec::Vec::new();
+    for p in 0..N {
+        for _ in 0..2 {
+            let b = begin(&mut w, p, 1 << 20, 4 << 20, 8 << 20).unwrap();
+            assert_eq!(w.o.shm.create_finish(p, Ok((0, 0)), &mut w.h), Finish::Created(b.handle));
+            held.push((p, b.handle));
+        }
+    }
+    assert_eq!(w.o.shm.total(), 8 << 20);
+    let hc = w.h.count(0);
+    assert_eq!(begin(&mut w, 0, PAGE, 4 << 20, 8 << 20), Err(err::ENOMEM), "the system total");
+    assert_eq!(w.h.count(0), hc, "no handle left behind");
+    // with the total raised, the table (8 objects) is the next limit
+    assert_eq!(begin(&mut w, 0, PAGE, 64 << 20, u32::MAX), Err(err::ENOSPC), "the object table");
+    assert_eq!((w.o.shm.live(), w.o.shm.total()), (OBJECTS, 8 << 20));
+    // giving one back gives back its charge exactly once
+    let (p, v) = held.pop().unwrap();
+    let o = w.obj(p, v);
+    w.h.remove(p, v as usize);
+    w.o.shm.release(o);
+    assert_eq!(w.o.shm.reap(&mut w.mem), 1);
+    assert_eq!(w.o.shm.reap(&mut w.mem), 0, "freed once");
+    assert_eq!(w.o.shm.total(), 7 << 20);
+}
+
+#[test]
+fn a_failed_block_undoes_the_create() {
+    let mut w = W::new();
+    let hc = w.h.count(1);
+    let b = begin(&mut w, 1, 1 << 20, 4 << 20, 8 << 20).unwrap();
+    assert_eq!(w.h.count(1), hc + 1);
+    assert_eq!(w.o.shm.create_finish(1, Err(err::ENOMEM), &mut w.h), Finish::Failed(err::ENOMEM));
+    assert!(w.h.get(1, b.handle as usize).is_none(), "the handle went with it");
+    assert_eq!((w.o.shm.usage(1), w.o.shm.total(), w.o.shm.live(), w.h.count(1)), (Usage::default(), 0, 0, hc));
+}
+
+#[test]
+fn a_creator_that_ends_mid_create_leaves_an_orphan_that_frees_what_arrives() {
+    let mut w = W::new();
+    let b = begin(&mut w, 2, 1 << 20, 4 << 20, 8 << 20).unwrap();
+    w.o.release_proc(2, &mut w.h);
+    assert_eq!(w.h.count(2), 0);
+    assert_eq!(w.o.shm.creating(2), Some(0), "the answer still finds it");
+    assert_eq!(w.o.shm.total(), 1 << 20, "charged until the block is back");
+    // the block arrives: the object is dead at once and the normal reap gives it back, exactly once
+    assert_eq!(w.o.shm.create_finish(2, Ok((BASE, BASE)), &mut w.h), Finish::Gone);
+    assert_eq!((w.o.shm.live(), w.o.shm.total()), (1, 1 << 20), "charged until the memory is back");
+    assert!(w.h.get(2, b.handle as usize).is_none());
+    assert_eq!(w.reap(), 1);
+    assert_eq!(w.reap(), 0);
+    assert_eq!((w.o.shm.live(), w.o.shm.total(), w.o.shm.usage(2)), (0, 0, Usage::default()));
+    assert_eq!(w.mem.freed, [(BASE, 1 << 20)]);
+    // and when the block never arrives (an error), nothing is left either
+    let _ = begin(&mut w, 3, 1 << 20, 4 << 20, 8 << 20).unwrap();
+    w.o.release_proc(3, &mut w.h);
+    assert_eq!(w.o.shm.create_finish(3, Err(err::ENOMEM), &mut w.h), Finish::Gone);
+    assert_eq!((w.o.shm.live(), w.o.shm.total()), (0, 0));
+    // an answer nobody waits for returns its block
+    assert_eq!(w.o.shm.create_finish(1, Ok((BASE, BASE)), &mut w.h), Finish::Stray(BASE));
+}
+
+#[test]
+fn one_create_in_flight_per_process() {
+    let mut w = W::new();
+    begin(&mut w, 0, PAGE, 1 << 20, 8 << 20).unwrap();
+    assert_eq!(begin(&mut w, 0, PAGE, 1 << 20, 8 << 20), Err(err::EBUSY));
+    assert!(begin(&mut w, 1, PAGE, 1 << 20, 8 << 20).is_ok(), "another process is independent");
+}
+
+#[test]
+fn a_recipient_exit_and_the_creator_exit_free_the_block_once() {
+    let mut w = W::new();
+    let b = begin(&mut w, 0, 1 << 20, 4 << 20, 8 << 20).unwrap();
+    assert_eq!(w.o.shm.create_finish(0, Ok((BASE, BASE)), &mut w.h), Finish::Created(b.handle));
+    // hand the recipient (process 1) a read-only handle by dup+transfer semantics: model it with a second reference
+    let o = w.obj(0, b.handle);
+    w.o.shm.acquire(o.object);
+    let r = w.h.create(1, Kind::Shm, rights::READ | rights::MAP, o.object);
+    assert!(r > 0);
+    assert!(w.map(1, r, prot::READ) >= 0);
+    w.o.release_proc(0, &mut w.h);
+    // the creator's end revoked the object: the recipient's window is gone, its handle is not
+    assert_eq!(w.o.shm.reap(&mut w.mem), 0, "the recipient still holds a handle");
+    assert_eq!(w.o.shm.usage(1).windows, 0);
+    assert_eq!(w.map(1, r, prot::READ), err::EREVOKED);
+    w.o.release_proc(1, &mut w.h);
+    assert_eq!(w.o.shm.reap(&mut w.mem), 1);
+    assert_eq!(w.o.shm.reap(&mut w.mem), 0, "freed once");
+    assert_eq!((w.o.shm.live(), w.o.shm.total()), (0, 0));
+    assert_eq!(w.mem.freed.len(), 1);
+}
+
+/// Cross-hart revocation (#792): the block goes back only when no loaded view on EITHER hart still grants it. Views are
+/// snapshots (what each hart has loaded); a revoke changes the table at once but a hart's loaded view only at its next
+/// reload, so the free is refused until both have reloaded.
+#[test]
+fn the_block_is_freed_only_after_every_harts_loaded_view_dropped_the_window() {
+    struct Loaded(std::vec::Vec<View>);
+    impl Backing for Loaded {
+        fn alloc(&mut self, _: u32) -> Option<(u32, u32)> {
+            None
+        }
+        fn free(&mut self, _token: u32, base: u32, len: u32) -> bool {
+            !self.0.iter().any(|v| v.grants_any(base as u64, base as u64 + len as u64))
+        }
+    }
+    // a 1 MiB block in the data arena through the cached alias (a PSRAM window)
+    const PS: u32 = 0x4880_0000;
+    let mut w = W::new();
+    let b = begin(&mut w, 0, 1 << 20, 4 << 20, 8 << 20).unwrap();
+    assert_eq!(w.o.shm.create_finish(0, Ok((PS, PS)), &mut w.h), Finish::Created(b.handle));
+    let o = w.obj(0, b.handle);
+    // a recipient on the other hart (process 1; its table is a second hart's in the kernel, modelled here by a snapshot)
+    w.o.shm.acquire(o.object);
+    let r = w.h.create(1, Kind::Shm, rights::READ | rights::MAP, o.object);
+    assert!(w.map(0, b.handle, prot::ALL) >= 0 && w.map(1, r, prot::READ) >= 0);
+    let (v0, v1) = (w.view(0), w.view(1));
+    assert!(v0.grants_any(PS as u64, PS as u64 + 1) && v1.grants_any(PS as u64, PS as u64 + 1));
+    // both holders let go; the table has no window, the loaded snapshots still do
+    w.o.release_proc(0, &mut w.h);
+    w.o.release_proc(1, &mut w.h);
+    assert!(w.o.shm.pending());
+    let mut loaded = Loaded(std::vec![v0, v1]);
+    assert_eq!(w.o.shm.reap(&mut loaded), 0, "both loaded views still reach the block");
+    // one hart reloads: the other's view still holds it back
+    loaded.0[0] = w.view(0);
+    assert_eq!(w.o.shm.reap(&mut loaded), 0, "one hart's reload is not enough");
+    loaded.0[1] = w.view(1);
+    assert_eq!(w.o.shm.reap(&mut loaded), 1);
+    assert_eq!(w.o.shm.reap(&mut loaded), 0);
+    assert_eq!((w.o.shm.live(), w.o.shm.total()), (0, 0));
 }
