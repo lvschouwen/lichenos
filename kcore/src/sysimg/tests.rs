@@ -39,7 +39,7 @@ const IMG: &[u8] = b"image bytes";
 
 /// The place of service `i` that is not a core app's: the system places minus `CORE_APP_PLACES` (#814).
 fn svc_place(i: usize) -> u8 {
-    (0..crate::palloc::SYS_PLACES as u8).filter(|p| !CORE_APP_PLACES.contains(p)).nth(i).unwrap()
+    (0..crate::palloc::SYS_PLACES as u8).filter(|p| !CORE_APP_PLACES.contains(p)).nth(i).unwrap_or(CORE_APP_PLACES[0])
 }
 
 fn one() -> Vec<u8> {
@@ -206,10 +206,13 @@ fn more_services_than_service_indices_are_refused() {
     let svcs = |n: usize| -> Vec<[u8; ENTRY_LEN]> {
         (0..n).map(|i| entry(&std::format!("s{i}"), 0, IMG, 1, 10 + i as u16, 1, svc_place(i))).collect()
     };
-    // the system window has more places than there are service indices, so the count check is what refuses the extra one
-    const _: () = assert!(crate::palloc::SYS_PLACES > SERVICE_SLOTS);
+    const _: () = assert!(crate::palloc::SYS_PLACES - CORE_APP_PLACES.len() == SERVICE_SLOTS);
     assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS))).unwrap().len(), SERVICE_SLOTS);
-    assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS + 1))).map(|_| ()), Err(TableError::Services));
+    assert_eq!(
+        SysTable::parse(&table(&svcs(SERVICE_SLOTS + 1))).map(|_| ()),
+        Err(TableError::Place),
+        "the split leaves exactly SERVICE_SLOTS service places"
+    );
     // core apps do not count as services, and they sit in their own places
     let core = |n: usize| -> Vec<[u8; ENTRY_LEN]> {
         (0..n).map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 1, CORE_APP_PLACES[i])).collect()
@@ -236,4 +239,12 @@ fn core_apps_and_services_have_their_own_places() {
     // the core places are real system places, none is a duplicate of another, and fs S0, gfx S1, net S7 stay free
     assert!(CORE_APP_PLACES.iter().all(|&p| (p as usize) < crate::palloc::SYS_PLACES));
     assert!([0u8, 1, 7].iter().all(|p| !CORE_APP_PLACES.contains(p)));
+}
+
+#[test]
+fn a_fifth_core_app_has_no_place() {
+    let five: Vec<_> = (0..CORE_APP_PLACES.len() + 1)
+        .map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 1, if i < 4 { CORE_APP_PLACES[i] } else { 5 }))
+        .collect();
+    assert_eq!(SysTable::parse(&table(&five)).map(|_| ()), Err(TableError::Place));
 }

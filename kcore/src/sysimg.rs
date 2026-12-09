@@ -55,10 +55,11 @@ pub enum Role {
     Service(u16),
 }
 
-/// The system places a core app may take (#814): S2 (64 KiB), S3 (32 KiB) and S6 (16 KiB). A place is one physical text
-/// and data region, so two images can never share one (`Duplicate`); the split keeps services (fs S0, gfx S1, net S7, the
-/// bench stand-ins S4 and S5) and core apps out of each other's places, so adding a core app cannot collide with a service.
-pub const CORE_APP_PLACES: [u8; 3] = [2, 3, 6];
+/// The system places a core app may take (#814): S2 (64 KiB), S3 (32 KiB), S4 and S6 (16 KiB), one per `procman::CORE_APPS`. A place is one physical text
+/// and data region, so two images can never share one (`Duplicate`); the split keeps services (fs S0, gfx S1, net S7, a spare S5; the
+/// bench stand-ins use S5 and S7) and core apps out of each other's places, so adding a core app cannot collide with a service.
+pub const CORE_APP_PLACES: [u8; 4] = [2, 3, 4, 6];
+const _: () = assert!(CORE_APP_PLACES.len() == crate::procman::CORE_APPS.len(), "one place per core app");
 
 /// What the kernel does when the process ends (restart.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
