@@ -28,6 +28,9 @@ struct Entry {
     ordinal: u8,
     /// Deferrals of the start in flight (`defer`), reset when it ends: capped by `MAX_DEFERS`.
     defers: u16,
+    /// The service was bound (`started`) in this life: an end then leaves existing calls with EPIPE; a service that never
+    /// bound has nothing to break, and connects to it get ENOENT.
+    bound: bool,
     r: Restarter,
 }
 
@@ -38,8 +41,9 @@ pub enum Ended {
     Unknown,
     /// A restart is scheduled (or the first start was still in flight).
     Restarting(u16),
-    /// Out of restarts: clients get EPIPE for the rest of the boot.
-    Failed(u16),
+    /// Out of restarts (or refused for good): the service is down for the rest of the boot. `bound`: it was bound in the life
+    /// that just ended, so calls in flight got EPIPE; otherwise nothing was ever bound. Either way new connects get ENOENT.
+    Failed { service: u16, bound: bool },
 }
 
 /// A start the kernel should try now: table entry `entry`, system place `place`, service id `service`.
@@ -72,6 +76,7 @@ impl Supervisor {
                 place: e.place,
                 ordinal: n as u8,
                 defers: 0,
+                bound: false,
                 r: Restarter::new(e.restart),
             });
         }
@@ -98,6 +103,7 @@ impl Supervisor {
     pub fn started(&mut self, service: u16) {
         if let Some(e) = self.by_service(service) {
             e.defers = 0;
+            e.bound = true;
             e.r.started();
         }
     }
@@ -131,7 +137,8 @@ impl Supervisor {
     pub fn give_up(&mut self, service: u16) -> Ended {
         let Some(e) = self.by_service(service) else { return Ended::Unknown };
         e.r.give_up();
-        Ended::Failed(service)
+        let bound = core::mem::take(&mut e.bound);
+        Ended::Failed { service, bound }
     }
 
     /// Process `index` ended at `now`.
@@ -144,8 +151,9 @@ impl Supervisor {
         let Some(e) = self.by_service(service) else { return Ended::Unknown };
         e.defers = 0;
         e.r.ended(now);
+        let bound = core::mem::take(&mut e.bound);
         if e.r.is_failed() {
-            Ended::Failed(service)
+            Ended::Failed { service, bound }
         } else {
             Ended::Restarting(service)
         }
@@ -186,8 +194,10 @@ impl Supervisor {
 /// Why a service image did not load this time (the kernel's loader maps each of its checks to one of these).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LoadFail {
-    /// The flash read of the bundle header or of the image failed, or no staging memory was free.
+    /// A flash read (the bundle header or the image) failed.
     FlashRead,
+    /// No staging memory was free.
+    NoStaging,
     /// The bundle header read back but is not a bundle (a bad read looks like this; the bytes just came from flash).
     NoBundle,
     /// The SHA-256 of the bytes just read into PSRAM differs from the table (a flash read error or a PSRAM bit flip is
@@ -211,7 +221,7 @@ pub enum Retry {
 /// Which load failures are worth a retry. Only deterministic image checks (range, place, ELF, manifest) are for good.
 pub const fn retry_of(f: LoadFail) -> Retry {
     match f {
-        LoadFail::FlashRead | LoadFail::NoBundle | LoadFail::HashMismatch => Retry::Backoff,
+        LoadFail::FlashRead | LoadFail::NoStaging | LoadFail::NoBundle | LoadFail::HashMismatch => Retry::Backoff,
         LoadFail::OutsideBundle | LoadFail::NoPlace | LoadFail::Elf | LoadFail::Manifest => Retry::ForBoot,
     }
 }

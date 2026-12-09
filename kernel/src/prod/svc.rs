@@ -168,31 +168,31 @@ fn failed(s: &Start, name: &str, f: Fail) {
         Fail::Later => {
             kprintln!("svc: {name}: start put off too often: failed");
             v.staged = None;
-            end(v.sup.start_failed(s.service, now_ms()), name, false)
+            end(v.sup.start_failed(s.service, now_ms()), name)
         }
         Fail::Refused => {
             v.staged = None;
-            end(v.sup.start_failed(s.service, now_ms()), name, false)
+            end(v.sup.start_failed(s.service, now_ms()), name)
         }
         Fail::Never => {
             v.staged = None;
-            end(v.sup.give_up(s.service), name, false)
+            end(v.sup.give_up(s.service), name)
         }
     }
 }
 
-/// Log how a start or a run ended. `was_bound`: a process ran and had its service bound (its clients get EPIPE); a service
-/// that never started has no binding, so connects to it get ENOENT.
-fn end(e: Ended, name: &str, was_bound: bool) {
+/// Log how a start or a run ended. A service that was bound in the life that ended broke its calls in flight (EPIPE); one that
+/// never bound had none. Either way a new connect finds nothing bound: ENOENT.
+fn end(e: Ended, name: &str) {
     let Some(v) = svc() else { return };
     v.health.observe(&v.sup);
     match e {
         Ended::Restarting(s) => {
             kprintln!("svc: {name} (service {s}) is down, restart due in {} ms", v.sup.restart_in(s, now_ms()))
         }
-        Ended::Failed(s) => kprintln!(
-            "svc: {name} (service {s}) failed for good: clients get {}",
-            if was_bound { "EPIPE" } else { "ENOENT" }
+        Ended::Failed { service: s, bound } => kprintln!(
+            "svc: {name} (service {s}) failed for good: {}new connects get ENOENT",
+            if bound { "calls in flight got EPIPE, " } else { "" }
         ),
         Ended::Unknown => {}
     }
@@ -275,8 +275,7 @@ pub(super) fn on_end(i: usize) {
     let Some(v) = svc() else { return };
     let e = v.sup.ended(i, now_ms());
     let name = name_of(v, i);
-    // a process that ended had a binding: its clients get EPIPE
-    end(e, name, true);
+    end(e, name);
 }
 
 fn name_of(v: &Svc, i: usize) -> &'static str {
@@ -328,12 +327,12 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     };
     // what retries and what is for good is `svcsup::retry_of`: a flash read error or a PSRAM bit flip fails a header or a
     // hash once, so those back off; range, place, ELF and manifest checks are deterministic
-    let refuse = |why: core::fmt::Arguments| {
-        kprintln!("svc: {}: {why}: not started", e.name);
-        Fail::Refused
-    };
+    // every failure goes through `fail`, which asks `retry_of`: the classification cannot be bypassed
     let fail = |kind: LoadFail, why: core::fmt::Arguments| match retry_of(kind) {
-        Retry::Backoff => refuse(why),
+        Retry::Backoff => {
+            kprintln!("svc: {}: {why}: not started", e.name);
+            Fail::Refused
+        }
         Retry::ForBoot => {
             kprintln!("svc: {}: {why}: not started, failed for this boot", e.name);
             Fail::Never
@@ -341,7 +340,7 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     };
     let mut f = crate::platform::hw::flash::SpiFlash::take().ok_or(Fail::Later)?;
     let mut head = [0u8; 12];
-    f.read(bundle, &mut head).map_err(|_| refuse(format_args!("bundle header unreadable")))?;
+    f.read(bundle, &mut head).map_err(|_| fail(LoadFail::FlashRead, format_args!("bundle header unreadable")))?;
     let total = sysimg::bundle_len(&head, room, images)
         .ok_or_else(|| fail(LoadFail::NoBundle, format_args!("no bundle in the slot")))?;
     let end = e.offset.checked_add(e.length).filter(|&x| x <= total);
@@ -350,12 +349,12 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     }
     // SAFETY: the staging block's file part, live and used by core 0 alone, one start at a time.
     let file = unsafe { core::slice::from_raw_parts_mut(stage as *mut u8, e.length as usize) };
-    f.read(bundle + e.offset, file).map_err(|_| refuse(format_args!("flash read failed")))?;
+    f.read(bundle + e.offset, file).map_err(|_| fail(LoadFail::FlashRead, format_args!("flash read failed")))?;
     drop(f);
     e.verify_bytes(file).map_err(|_| fail(LoadFail::HashMismatch, format_args!("SHA-256 differs from the table")))?;
     let slot = elf::system_slot(e.place as usize)
         .ok_or_else(|| fail(LoadFail::NoPlace, format_args!("no such system place")))?;
-    let out = flat_buf(0).map_err(|_| refuse(format_args!("no staging")))?;
+    let out = flat_buf(0).map_err(|_| fail(LoadFail::NoStaging, format_args!("no staging")))?;
     let out = &mut out[..slot.len.min(FLAT_MAX)];
     let app = elf::load(file, &slot, Origin::System, out)
         .map_err(|er| fail(LoadFail::Elf, format_args!("ELF refused ({er:?})")))?;

@@ -62,7 +62,7 @@ fn a_crash_loop_restarts_at_1_4_16_s_then_fails_and_the_other_service_is_untouch
         s.started(FS);
         now += wait + 1;
     }
-    assert_eq!(s.ended(rogue, now), Ended::Failed(FS));
+    assert_eq!(s.ended(rogue, now), Ended::Failed { service: FS, bound: true });
     assert!(s.failed(FS) && !s.failed(ECHO));
     assert_eq!(s.next(u64::MAX), None);
     assert!(s.running(ECHO));
@@ -144,7 +144,7 @@ fn each_services_backoff_is_its_own() {
 fn an_image_refused_for_good_fails_at_once_and_spends_nothing() {
     let (mut s, _b) = sup();
     s.next(0);
-    assert_eq!(s.give_up(ECHO), Ended::Failed(ECHO));
+    assert_eq!(s.give_up(ECHO), Ended::Failed { service: ECHO, bound: false });
     assert!(s.failed(ECHO) && !s.failed(FS));
     assert_eq!(s.next(u64::MAX).map(|x| x.service), Some(FS), "the other service still starts");
     assert_eq!(s.next(u64::MAX), None, "the failed one never");
@@ -168,10 +168,49 @@ fn the_restart_time_logged_is_the_failing_services_own() {
 #[test]
 fn only_deterministic_image_checks_fail_a_service_for_good() {
     use crate::svcsup::{retry_of, LoadFail::*, Retry};
-    for f in [FlashRead, NoBundle, HashMismatch] {
+    for f in [FlashRead, NoStaging, NoBundle, HashMismatch] {
         assert_eq!(retry_of(f), Retry::Backoff, "{f:?} can be a bad read");
     }
     for f in [OutsideBundle, NoPlace, Elf, Manifest] {
         assert_eq!(retry_of(f), Retry::ForBoot, "{f:?} fails again on the same bytes");
     }
+}
+
+#[test]
+fn a_failure_says_whether_the_service_was_bound_in_the_life_that_ended() {
+    let (mut s, _b) = sup();
+    // never started: refused for good at once, nothing was bound
+    s.next(0);
+    assert_eq!(s.give_up(ECHO), Ended::Failed { service: ECHO, bound: false });
+    // ran, then crashed out of restarts: bound in its last life
+    let (mut s, _b) = sup();
+    s.next(0);
+    s.started(ECHO);
+    let mut now = 0;
+    let end = loop {
+        match s.ended(index_of(0), now) {
+            Ended::Restarting(_) => {
+                now += 100_000;
+                s.next(now);
+                // each restart is a life that binds and then dies
+                s.started(ECHO);
+            }
+            e => break e,
+        }
+    };
+    assert_eq!(end, Ended::Failed { service: ECHO, bound: true });
+    // a restart whose start fails never binds: the earlier life's binding is gone, so this failure is unbound
+    let (mut s, _b) = sup();
+    s.next(0);
+    s.started(ECHO);
+    assert_eq!(s.ended(index_of(0), 10), Ended::Restarting(ECHO));
+    s.next(2_000);
+    let mut e = s.start_failed(ECHO, 2_000);
+    let mut now = 2_000;
+    while let Ended::Restarting(_) = e {
+        now += 100_000;
+        s.next(now);
+        e = s.start_failed(ECHO, now);
+    }
+    assert_eq!(e, Ended::Failed { service: ECHO, bound: false });
 }
