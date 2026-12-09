@@ -74,13 +74,19 @@ pub(super) fn focus() -> Option<u32> {
 
 /// The gfx service's process (pid `pid`) is bound and running: a fresh view, no window.
 // the test-apps images and c6-dev start no services (`prod::svc` is a stand-in there): nothing calls these
-#[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
 pub(super) fn gfx_started(pid: u32) {
     GFX_PID.store(pid, Release);
     crate::ipc::serve::display(Control::gfx_up);
 }
 
-#[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
 /// gfx ended: restarting, or `for_good` (out of restarts, or never started: the diagnostics frame).
 pub(super) fn gfx_ended(for_good: bool) {
     GFX_PID.store(0, Release);

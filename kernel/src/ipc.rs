@@ -510,7 +510,10 @@ pub mod serve {
 
     /// The kernel binds service id `service` to endpoint `ep` of the process `pid` it started at place `place`
     /// (ADR-001 5.1). False: the id is bound already, or no such endpoint or place.
-    #[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+    #[cfg_attr(
+        any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+        allow(dead_code)
+    )]
     pub fn bind(service: u16, ep: u32, place: usize, pid: u32) -> bool {
         // SAFETY: as `request`: core 0's thread context, the reference ends with this call.
         unsafe { hub() }.router.bind_service(service, ep, place, pid)
@@ -518,7 +521,10 @@ pub mod serve {
 
     /// `bind`, replacing a binding of `service` to another endpoint: that life ended (the caller's supervisor says
     /// so), its clients get EPIPE (`Router::unbind_service`), then the new endpoint is bound.
-    #[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+    #[cfg_attr(
+        any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+        allow(dead_code)
+    )]
     pub fn bind_replacing(l: &mut Link, service: u16, ep: u32, place: usize, pid: u32) -> bool {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
@@ -582,7 +588,10 @@ pub mod serve {
     /// The display service (#790) for the glue: `f` runs on it with the router's hub, core 0's thread context only. The
     /// hub is built on first use, so this builds it too.
     #[cfg(all(feature = "esp32p4", not(feature = "check")))]
-    #[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+    #[cfg_attr(
+        any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+        allow(dead_code)
+    )]
     pub fn display<R>(f: impl FnOnce(&mut crate::prod::dispsvc::Display) -> R) -> R {
         // SAFETY: as `request`; the reference ends with `f`.
         f(&mut unsafe { hub() }.svc.b.b)

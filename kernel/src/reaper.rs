@@ -100,7 +100,10 @@ pub fn prepare_with(
 
 /// Process `i`, a system service (ADR-001 section 6): placed in system place `place` of the system window
 /// (`elf::system_blocks`), under the grant its table entry gives. `img` is the flat image `elf::load` made.
-#[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
 pub fn prepare_system(
     i: usize,
     place: usize,
@@ -209,7 +212,10 @@ pub fn start_boot(
 
 /// Before OP_PROCS: start the verified, flat service image `img` as process `i` at system place `place`, straight in
 /// core 1's table `k`. Returns the endpoint id and pid core 0 binds the service id to (`ipc::serve::bind`).
-#[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
 pub fn start_boot_service(
     k: &mut Kernel,
     i: usize,
@@ -233,7 +239,10 @@ pub fn start_boot_service(
 }
 
 /// Whether place `i` is free to start a process: its last life is reaped.
-#[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
 pub fn place_free(i: usize) -> bool {
     book().phase(i) == Some(Phase::Free)
 }
@@ -241,7 +250,10 @@ pub fn place_free(i: usize) -> bool {
 /// On the running core 1: start service process `i` from a verified, flat image (prepared here, installed there at its
 /// next trap, OP_START). The reply carries its endpoint and pid (`Event::Service`). One attempt, never a wait
 /// (invariant 12): `LifeError::Busy` (the place is not reaped yet) and `Alloc(Dirty)` are "not yet" for the caller.
-#[cfg_attr(any(feature = "test-apps", feature = "c6-dev", feature = "compositor-bench"), allow(dead_code))]
+#[cfg_attr(
+    any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
+    allow(dead_code)
+)]
 pub fn start_service(
     l: &mut Link,
     i: usize,
