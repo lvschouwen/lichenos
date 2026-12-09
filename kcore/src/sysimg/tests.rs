@@ -244,7 +244,7 @@ fn core_apps_and_services_have_their_own_places() {
 #[test]
 fn a_fifth_core_app_has_no_place() {
     let five: Vec<_> = (0..CORE_APP_PLACES.len() + 1)
-        .map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 1, if i < 4 { CORE_APP_PLACES[i] } else { 5 }))
+        .map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 1, if i < 4 { CORE_APP_PLACES[i] } else { 4 }))
         .collect();
     assert_eq!(SysTable::parse(&table(&five)).map(|_| ()), Err(TableError::Place));
 }

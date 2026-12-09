@@ -276,7 +276,7 @@ else
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
     sys-bench)
       # The svc-kill dev console is in this image (prod-profile otherwise): release prep must refuse sys-bench images (#797).
-      slink echo-svc 5 # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
+      slink echo-svc 4 # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
       slink rogue-svc 7
       slink gfx-svc 1 # #790: the real gfx service, in the bundle for the F2 bench (64 KiB text, 32 KiB data)
       slink lichen-home-app 2 home # #787: a core app in the table, for the core-app start rows (Home at system place 2, #814)
@@ -287,7 +287,7 @@ else
       echo "slot image: $OUT/kernel-sys-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench.slot.bin") bytes)" ;;
     sys-bench-echo)
       # echo-svc alone (#791): the health window can confirm GOOD (sys-bench has the rogue, which never lets it)
-      slink echo-svc 5
+      slink echo-svc 4
       SYSTABLE=$PWD/$OUT/sysimg-bench-echo.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-bench-echo.json "$OUT"
       kernel sys-bench-echo esp32p4,svc-kill,kcold kernel-sys-bench-echo kcold

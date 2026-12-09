@@ -60,7 +60,7 @@ SYS_TABLE = [
 SYS_PLACES = len(SYS_TABLE)
 # kcore sysimg CORE_APP_PLACES (#814): a core app takes one of these system places, a service any other (a place is one
 # physical region, so the roles are kept out of each other's places; tools/test_sysbundle.py pins this to the Rust const).
-CORE_APP_PLACES = (2, 3, 4, 6)
+CORE_APP_PLACES = (2, 3, 5, 6)
 MANIFEST_MAGIC = 0x4E414D4C
 MANIFEST_FORMAT = 1
 ET_EXEC = 2
