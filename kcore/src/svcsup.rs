@@ -62,6 +62,9 @@ struct Entry {
     /// This life reached the storage medium (`medium_reached`, #831): its end is then the volume's doing, not firmware's.
     /// Cleared when a life is handed out, so a life that dies before it touches the medium never inherits it.
     medium: bool,
+    /// A life ended without having reached the medium (init, load, hash, ELF): firmware, for the rest of the boot. Sticky, so
+    /// a later life that touches the medium cannot excuse it (#831).
+    fw_fault: bool,
     r: Restarter,
 }
 
@@ -122,6 +125,7 @@ impl Supervisor {
                 dep_waits: 0,
                 bound: false,
                 medium: false,
+                fw_fault: false,
                 r: Restarter::new(e.restart),
             });
         }
@@ -151,7 +155,8 @@ impl Supervisor {
     /// `service`'s running life reached the storage medium (the kernel saw the block service transfer a sector for it).
     /// Only the kernel's attested view feeds this: a service cannot claim it.
     pub fn medium_reached(&mut self, service: u16) {
-        if let Some(e) = self.by_service(service) {
+        // a service already out of restarts has nothing left to excuse
+        if let Some(e) = self.by_service(service).filter(|e| !e.r.is_failed()) {
             e.medium = true;
         }
     }
@@ -160,7 +165,7 @@ impl Supervisor {
     /// the firmware's fault by this evidence, so GOOD does not wait for it. A failure with no medium contact (init,
     /// load, hash, ELF) is not.
     pub fn storage_failed(&self, service: u16) -> bool {
-        self.ents.iter().flatten().any(|e| e.service == service && e.medium && e.r.is_failed())
+        self.ents.iter().flatten().any(|e| e.service == service && e.medium && !e.fw_fault && e.r.is_failed())
     }
 
     /// The start of `service` went through: it runs.
@@ -200,6 +205,7 @@ impl Supervisor {
     /// `Failed` at once. A transient failure is `start_failed`.
     pub fn give_up(&mut self, service: u16) -> Ended {
         let Some(e) = self.by_service(service) else { return Ended::Unknown };
+        e.fw_fault |= !e.medium;
         e.r.give_up();
         let bound = core::mem::take(&mut e.bound);
         Ended::Failed { service, bound }
@@ -235,6 +241,7 @@ impl Supervisor {
     fn end_of(&mut self, service: u16, now: u64) -> Ended {
         let Some(e) = self.by_service(service) else { return Ended::Unknown };
         e.defers = 0;
+        e.fw_fault |= !e.medium;
         e.r.ended(now);
         let bound = core::mem::take(&mut e.bound);
         if e.r.is_failed() {

@@ -350,7 +350,7 @@ pub(super) fn on_end(i: usize) {
     let Some(v) = svc() else { return };
     // a start that ends before its reply also drops the staged image: the next start reads and checks it anew
     v.staged = None;
-    // before the end is counted: the life that touched the medium and then died is a storage failure (#831)
+    // ORDER MATTERS: before `sup.ended` below, which files a life without medium contact as a firmware fault for the boot. The life that touched the medium and then died is a storage failure (#831)
     note_medium(v);
     let e = v.sup.ended(i, now_ms());
     let name = name_of(v, i);

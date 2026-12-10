@@ -406,6 +406,12 @@ mod storage {
     }
 
     #[test]
+    fn a_death_before_any_medium_contact_sticks_for_the_boot() {
+        // lives 1 and 2 died in init, life 3 touched the medium and crashed: still firmware
+        assert_eq!(boot(true, |life| life != 1), (false, false));
+    }
+
+    #[test]
     fn no_card_blank_card_or_corrupt_card_with_fs_running_gives_good() {
         // fs answers ENODEV, an empty volume or an error and stays up: nothing ends, the window fills
         assert_eq!(boot(false, |_| false), (true, false));
