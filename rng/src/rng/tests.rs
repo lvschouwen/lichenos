@@ -59,7 +59,7 @@ fn the_primitives_keep_their_published_answers() {
     assert_eq!(hex(&Sha256::digest(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
-/// The whole composition against values computed outside this crate (python: hashlib SHA-256 and a from-the-RFC ChaCha20),
+/// The whole composition against values computed outside this crate (`rng/kat.py`: hashlib SHA-256, a from-the-RFC ChaCha20),
 /// so a change to the seeding, the key erasure or the reseed mixing shows.
 #[test]
 fn the_seed_the_erasure_and_the_reseed_match_an_independent_computation() {

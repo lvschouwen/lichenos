@@ -34,8 +34,8 @@ pub trait Host {
     fn sample(&mut self) -> Result<u32, ReadError>;
     /// One noise source code (the host paces the reads, skips the ADC's zero read artefact and bounds how many it skips).
     fn code(&mut self) -> Result<u32, ReadError>;
-    /// Called after a batch of reads: whether the ADC still converts on its channel. A batch read while it did not is refused
-    /// (#773, review H1).
+    /// Called after a batch of reads, and after a read that failed: whether the ADC still converts on its channel. A batch
+    /// read while it did not is refused (#773, review H1); a host that finds the source dead marks it `Failed` here.
     fn batch_ok(&mut self) -> bool;
 }
 
@@ -66,6 +66,8 @@ impl<H: Host> EntropySvc<H> {
                 Ok(w) => *chunk = w.to_le_bytes(),
                 Err(_) => {
                     lichen_abi::wipe(out);
+                    // the host judges the source after a failed read too: a dead ADC must not stay `Up` for INFO and SAMPLE
+                    self.host.batch_ok();
                     return Err(err::EIO);
                 }
             }

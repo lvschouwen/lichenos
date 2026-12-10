@@ -33,24 +33,31 @@ def stream(key, n):
 
 
 x = 1
+mixes = 0
 
 
-def words(n=512):
-    global x
-    ws = []
-    for _ in range(n):
+def seed_digest(codes=1024, mix=16):
+    """One seed's conditioner input (lichen-rng SEED_WORDS counted samples, then MIX_WORDS uncounted words): the test
+    source's LCG codes, then its mix words 0xA5A50000 | n (n counts from 1 over the source's life)."""
+    global x, mixes
+    h = hashlib.sha256()
+    for _ in range(codes):
         x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
-        ws.append(x)
-    return hashlib.sha256(b"".join(struct.pack("<I", w) for w in ws)).digest()
+        h.update(struct.pack("<I", x))
+    for _ in range(mix):
+        mixes += 1
+        h.update(struct.pack("<I", 0xA5A50000 | mixes))
+    return h.digest()
 
 
+DOMAIN = b"lichen-rng v2 seed"
 print(stream(bytes(32), 32).hex())
-words(1024)  # the start-up test draws 1024 samples and discards them (lichen-rng STARTUP_WORDS)
-key = hashlib.sha256(b"lichen-rng v1 seed" + b"\x00" + words()).digest()
+seed_digest(1024, 0)  # the start-up test draws 1024 samples and discards them (STARTUP_WORDS); it reads no mix words
+key = hashlib.sha256(DOMAIN + b"\x00" + seed_digest()).digest()
 s = stream(key, 80)
 print("48 bytes:", s[:48].hex())
 s2 = stream(s[48:80], 48)  # the erased key
 print("16 bytes:", s2[:16].hex())
 old = stream(s2[16:48], 32)  # a reseed consumes 32 bytes of the (erased-key) generator
-key2 = hashlib.sha256(b"lichen-rng v1 seed" + b"\x01" + old + words()).digest()
+key2 = hashlib.sha256(DOMAIN + b"\x01" + old + seed_digest()).digest()
 print("8 bytes after reseed:", stream(key2, 8).hex())

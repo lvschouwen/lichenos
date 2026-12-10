@@ -155,3 +155,54 @@ fn a_source_whose_counter_does_not_move_gives_no_words() {
     s.host().counter_moves = true;
     assert!(call(&mut s, RNG, &Request::Sample { words: 4 }).is_ok());
 }
+
+/// The kernel's host: a code read that finds the ADC dead fails, and `batch_ok` then marks the source `Failed`.
+struct DyingAdc {
+    state: State,
+    dead: bool,
+}
+
+impl Host for DyingAdc {
+    fn is_rng(&self, pid: u32) -> bool {
+        pid == RNG
+    }
+    fn info(&self) -> Info {
+        Info { state: self.state, chip_major: 1 }
+    }
+    fn sample(&mut self) -> Result<u32, ReadError> {
+        Ok(0xC5D5_4B59)
+    }
+    fn code(&mut self) -> Result<u32, ReadError> {
+        if self.dead {
+            Err(ReadError)
+        } else {
+            Ok(0xFB)
+        }
+    }
+    fn batch_ok(&mut self) -> bool {
+        if self.dead {
+            self.state = State::Failed;
+        }
+        !self.dead
+    }
+}
+
+#[test]
+fn a_code_read_that_finds_the_adc_dead_fails_the_source_for_info_and_sample_too() {
+    let mut s = EntropySvc::new(DyingAdc { state: State::Up, dead: false });
+    let mut buf = [0u8; MSG_MAX];
+    let c = ConnInfo { conn: 0, client: 0, pid: RNG, badge: 1, caps: 0 };
+    let mut ask = |s: &mut EntropySvc<DyingAdc>, req: &Request| {
+        let n = encode(req, 1, &mut buf).unwrap();
+        match s.call(id::ENTROPY, &c, &mut buf, n, Moved::NONE, false) {
+            SvcOut::Reply { .. } => Ok(()),
+            SvcOut::Fail(e) => Err(e),
+            SvcOut::Hold => panic!("held"),
+        }
+    };
+    assert!(ask(&mut s, &Request::Codes { words: 2 }).is_ok());
+    s.host().dead = true;
+    assert_eq!(ask(&mut s, &Request::Codes { words: 2 }), Err(err::EIO));
+    assert_eq!(s.host().state, State::Failed, "the failed read reached the host's judgement");
+    assert_eq!(ask(&mut s, &Request::Sample { words: 1 }), Err(err::ENODEV), "no RNG_DATA from a failed source");
+}

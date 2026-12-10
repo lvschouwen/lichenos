@@ -28,6 +28,9 @@ pub const RCT_CUTOFF: u32 = 41;
 /// `APT_WINDOW` samples (binomial, p = 2^-H, alpha 2^-20: 410 for H = 0.5, 311 for H = 1).
 pub const APT_WINDOW: u32 = 512;
 pub const APT_CUTOFF: u32 = 410;
+/// The cutoffs belong to the claim: the repetition count is exact integer arithmetic here; the proportion cutoff, a binomial
+/// tail, is recomputed from the claim by `the_cutoffs_follow_from_the_claim`.
+const _: () = assert!(RCT_CUTOFF == 1 + (20 * 1000u32).div_ceil(CLAIMED_MILLIBITS));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HealthError {
@@ -89,6 +92,32 @@ impl Default for Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P(X >= c) for X ~ Binomial(n, p), in log space (the terms underflow otherwise).
+    fn tail(n: u32, p: f64, c: u32) -> f64 {
+        extern crate std;
+        let ln_fact = |k: u32| (1..=k).map(|i| (i as f64).ln()).sum::<f64>();
+        (c..=n)
+            .map(|k| {
+                let ln_choose = ln_fact(n) - ln_fact(k) - ln_fact(n - k);
+                (ln_choose + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln()).exp()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn the_cutoffs_follow_from_the_claim() {
+        let h = CLAIMED_MILLIBITS as f64 / 1000.0;
+        let alpha = 2f64.powi(-20);
+        // SP 800-90B 4.4.1: C = 1 + ceil(-log2(alpha) / H)
+        assert_eq!(RCT_CUTOFF, 1 + (20.0 / h).ceil() as u32);
+        // 4.4.2: the smallest C with P(B(W, 2^-H) >= C) <= alpha
+        let p = 2f64.powf(-h);
+        let c = (1..=APT_WINDOW).find(|&c| tail(APT_WINDOW, p, c) <= alpha).unwrap();
+        assert_eq!(APT_CUTOFF, c, "APT_CUTOFF for H = {h}");
+        // the table in the doc: 311 for H = 1
+        assert_eq!((1..=APT_WINDOW).find(|&c| tail(APT_WINDOW, 0.5, c) <= alpha), Some(311));
+    }
 
     #[test]
     fn a_stuck_source_trips_the_repetition_count_at_the_cutoff() {
