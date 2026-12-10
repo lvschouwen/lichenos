@@ -117,7 +117,6 @@ fn lfs_allocation_cost() {
         let root = fs.grant("/", Rights::READ_WRITE).unwrap();
         fill(&mut fs, &root, filled, target); // each pass adds the missing MiB
         fs.sync().unwrap();
-        drop(fs);
         filled = target;
         // A fresh mount, then the first small create: the allocator scans the whole tree once.
         let mut token = LfsToken::new();
