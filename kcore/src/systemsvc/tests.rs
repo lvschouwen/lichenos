@@ -70,6 +70,9 @@ impl<'a> Host for TestHost<'a> {
     fn now_ms(&self) -> u32 {
         self.now
     }
+    fn mono_us(&self) -> u64 {
+        u64::from(self.now) * 1000
+    }
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         self.logs.push((pid, level, text.into()));
     }

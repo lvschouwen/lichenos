@@ -114,6 +114,9 @@ impl Host for Badge {
     fn now_ms(&self) -> u32 {
         now_ms()
     }
+    fn mono_us(&self) -> u64 {
+        crate::timebase::now_us()
+    }
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         kprintln!("app {pid} {level:?}: {text}");
     }

@@ -28,6 +28,10 @@ pub const TRUST_MAX_US: u64 = 2_000_000;
 pub const MIN_UTC_US: u64 = 1_735_689_600_000_000;
 pub const MAX_UTC_US: u64 = 4_102_444_800_000_000;
 
+/// A `now` earlier than the clock's anchor by more than this (5 ms: two harts read the tick apart) means the monotonic
+/// input went backwards; the clock then reads `Unknown` rather than guess.
+pub const BACKWARD_TOLERANCE_US: u64 = 5_000;
+
 /// What a reading is needed for; `Clock::suitable` is the one policy (fail safely: unknown is never suitable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
@@ -127,10 +131,8 @@ impl Clock {
 
     pub fn read(&self, now: u64) -> TimeInfo {
         match &self.synced {
-            None => {
-                TimeInfo { state: ClockState::Unknown, source: TimeSource::None, utc_us: 0, uncertainty_us: u64::MAX }
-            }
-            Some(s) => s.info(now),
+            Some(s) if now.saturating_add(BACKWARD_TOLERANCE_US) >= s.anchor => s.info(now),
+            _ => TimeInfo { state: ClockState::Unknown, source: TimeSource::None, utc_us: 0, uncertainty_us: u64::MAX },
         }
     }
 

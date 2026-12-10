@@ -161,3 +161,13 @@ fn a_reboot_is_a_new_clock_and_monotonic_input_never_moves_utc_backwards() {
     c.set(mono, T0 - 1000 * S, TimeSource::Manual, 0).unwrap();
     assert_eq!(c.read(mono + 1).utc_us, T0 - 1000 * S + 1);
 }
+
+#[test]
+fn a_monotonic_input_that_went_backwards_reads_unknown() {
+    let mut c = Clock::new();
+    c.set(100 * S, T0, TimeSource::Manual, 0).unwrap();
+    assert_eq!(c.read(100 * S - 4_000).state, ClockState::Estimated, "within the tolerance: same tick on another hart");
+    let t = c.read(100 * S - 6_000);
+    assert_eq!((t.state, t.utc_us), (ClockState::Unknown, 0), "a wrapped counter never yields a past UTC");
+    assert!(!c.suitable(10 * S, Need::Display));
+}

@@ -41,11 +41,9 @@ pub trait Host {
     fn c6(&self) -> C6<'static>;
     /// The uptime in ms (wrapping), the rate limit's clock.
     fn now_ms(&self) -> u32;
-    /// The monotonic clock in µs since boot (TIME_MONO's), the wall clock's input. Defaults to `now_ms` scaled, which
-    /// wraps at 49 days: the badge overrides it with the real 64-bit clock.
-    fn mono_us(&self) -> u64 {
-        u64::from(self.now_ms()) * 1000
-    }
+    /// The monotonic clock in µs since boot (TIME_MONO's, 64-bit), the wall clock's input. Required: a 32-bit ms
+    /// counter scaled up wraps at 49 days and would turn wall time backwards.
+    fn mono_us(&self) -> u64;
     /// One line of process `pid`'s log; the service has escaped it (printable ASCII only) and rate-limited the pid.
     fn log(&mut self, pid: u32, level: Level, text: &str);
     /// Book `op` to be carried out after this reply has gone: ENOTSUP for an op the badge cannot do, EBUSY while one
