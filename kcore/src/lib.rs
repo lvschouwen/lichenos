@@ -41,6 +41,7 @@ pub mod palloc;
 pub mod perf;
 pub mod pma;
 pub mod pmp;
+pub mod power;
 pub mod procdiag;
 pub mod procman;
 pub mod restart;

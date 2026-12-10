@@ -1,0 +1,150 @@
+extern crate std;
+use super::*;
+use std::vec::Vec;
+
+#[test]
+fn the_curve_is_monotonic_and_percent_follows_it() {
+    assert!(CURVE_MV.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!((percent(0), percent(3_300), percent(4_200), percent(5_000)), (0, 0, 100, 100));
+    assert_eq!(percent(3_500), 5);
+    assert_eq!(percent(3_790), 50);
+    let mut last = 0;
+    for mv in 3_200..4_300 {
+        let p = percent(mv);
+        assert!(p >= last, "{mv} mV");
+        last = p;
+    }
+}
+
+#[test]
+fn battery_warns_once_with_hysteresis() {
+    let mut b = Battery::new();
+    assert_eq!(b.update(0, 3_800, false), Event::None);
+    assert_eq!(b.update(1, 3_400, false), Event::Warn);
+    assert_eq!(b.update(2, 3_390, false), Event::None, "once");
+    assert_eq!(b.update(3, 3_450, false), Event::None, "inside the hysteresis band");
+    assert_eq!(b.update(4, 3_500, false), Event::WarnCleared);
+    assert_eq!(b.update(5, 3_400, false), Event::Warn, "warns again after clearing");
+}
+
+#[test]
+fn battery_powers_off_only_after_the_dwell_and_never_while_charging() {
+    let mut b = Battery::new();
+    assert_eq!(b.update(1_000, 3_300, false), Event::Warn);
+    assert_eq!(b.update(1_000 + BATT_OFF_DWELL_MS - 1, 3_290, false), Event::None);
+    // a recovery above the threshold restarts the dwell
+    assert_eq!(b.update(1_000 + BATT_OFF_DWELL_MS, 3_320, false), Event::None);
+    assert_eq!(b.update(20_000, 3_300, false), Event::None);
+    assert_eq!(b.update(20_000 + BATT_OFF_DWELL_MS, 3_300, false), Event::PowerOff);
+    assert_eq!(b.update(60_000, 3_000, false), Event::None, "latched: reported once");
+
+    let mut c = Battery::new();
+    for t in (0..60_000).step_by(1_000) {
+        assert_ne!(c.update(t, 3_250, true), Event::PowerOff, "charging at {t}");
+    }
+    // unplugging restarts the dwell from the first low, uncharged reading
+    assert_eq!(c.update(60_000, 3_250, false), Event::None);
+    assert_eq!(c.update(60_000 + BATT_OFF_DWELL_MS, 3_250, false), Event::PowerOff);
+}
+
+#[test]
+fn battery_ignores_a_missing_reading_and_survives_the_clock_wrapping() {
+    let mut b = Battery::new();
+    assert_eq!(b.update(0, 0, false), Event::None);
+    let start = u32::MAX - 4_000;
+    assert_eq!(b.update(start, 3_300, false), Event::Warn);
+    assert_eq!(b.update(start.wrapping_add(BATT_OFF_DWELL_MS), 3_300, false), Event::PowerOff);
+}
+
+#[test]
+fn thermal_warns_clears_and_shuts_down_at_60() {
+    let mut t = Thermal::new();
+    assert_eq!(t.update(0), Event::None, "no reading");
+    assert_eq!(t.update(49_999), Event::None);
+    assert_eq!(t.update(50_000), Event::Warn);
+    assert_eq!(t.update(48_000), Event::None);
+    assert_eq!(t.update(47_000), Event::WarnCleared);
+    assert_eq!(t.update(60_000), Event::PowerOff);
+    assert_eq!(t.update(70_000), Event::None, "latched");
+}
+
+fn run_all_done(s: &mut Sequencer, now: u32) -> Vec<Step> {
+    let mut out = Vec::new();
+    while let Some(step) = s.poll(now) {
+        out.push(step);
+        s.done();
+    }
+    out
+}
+
+#[test]
+fn the_sequence_runs_every_step_once_in_order_and_ends_in_deep_sleep() {
+    let mut s = Sequencer::new();
+    assert_eq!(s.poll(0), None, "idle until begun");
+    s.begin(100, false);
+    let steps = run_all_done(&mut s, 100);
+    assert_eq!(
+        steps,
+        [Step::StopApps, Step::Notify, Step::SyncStorage, Step::BacklightOff, Step::HoldC6, Step::DeepSleep]
+    );
+    assert_eq!(s.skipped(), 0);
+    assert_eq!(s.poll(100_000), None, "nothing after deep sleep was handed out");
+}
+
+#[test]
+fn a_step_is_not_handed_out_twice_and_a_stuck_one_is_skipped_at_its_deadline() {
+    let mut s = Sequencer::new();
+    s.begin(0, false);
+    assert_eq!(s.poll(0), Some(Step::StopApps));
+    assert_eq!(s.poll(1), None, "running");
+    assert_eq!(s.poll(1_999), None);
+    // the apps never finish: after 2 s the sequence moves on without them
+    assert_eq!(s.poll(2_000), Some(Step::Notify));
+    assert_eq!(s.skipped(), 0b1);
+    s.done();
+    assert_eq!(s.poll(2_000), Some(Step::SyncStorage));
+    assert_eq!(s.poll(5_000), Some(Step::BacklightOff), "a stuck sync does not hold the power-off");
+    assert_eq!(s.skipped(), 0b101);
+}
+
+#[test]
+fn the_tail_cannot_be_skipped_and_a_second_begin_changes_nothing() {
+    let mut s = Sequencer::new();
+    s.begin(0, false);
+    for step in [Step::StopApps, Step::Notify, Step::SyncStorage, Step::BacklightOff] {
+        assert_eq!(s.poll(0), Some(step));
+        s.done();
+    }
+    assert_eq!(s.poll(0), Some(Step::HoldC6));
+    s.begin(50_000, true);
+    assert_eq!(s.poll(1_000_000), None, "the hold waits for its done, however long");
+    s.done();
+    assert_eq!(s.poll(1_000_000), Some(Step::DeepSleep));
+}
+
+#[test]
+fn a_thermal_shutdown_jumps_to_the_tail_after_the_backstop() {
+    let mut s = Sequencer::new();
+    s.begin(0, true);
+    assert_eq!(s.poll(0), Some(Step::StopApps));
+    // apps hang; the 2 s deadline would move on, but even with the poll starved the backstop forces the tail
+    assert_eq!(s.poll(THERMAL_BACKSTOP_MS), Some(Step::HoldC6));
+    assert_eq!(s.skipped(), 0b1111);
+    s.done();
+    assert_eq!(s.poll(THERMAL_BACKSTOP_MS), Some(Step::DeepSleep));
+}
+
+#[test]
+fn power_off_wins_over_every_restart() {
+    let mut b = Book::new();
+    assert_eq!(b.request(PowerOp::Reboot), Ok(()));
+    assert_eq!(b.request(PowerOp::Reboot), Err(err::EBUSY));
+    assert_eq!(b.request(PowerOp::PowerOff), Ok(()), "replaces a booked reboot");
+    assert_eq!(b.booked(), Some(PowerOp::PowerOff));
+    assert_eq!(b.request(PowerOp::Reboot), Err(err::EBUSY), "power-off then reboot stays off");
+    assert_eq!(b.request(PowerOp::Sleep), Err(err::EBUSY));
+    assert_eq!(b.booked(), Some(PowerOp::PowerOff));
+    let mut s = Book::new();
+    assert_eq!(s.request(PowerOp::Sleep), Ok(()));
+    assert_eq!(s.request(PowerOp::Reboot), Ok(()));
+}
