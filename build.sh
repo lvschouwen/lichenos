@@ -261,6 +261,8 @@ else
     slink gfx-svc 1
     slink fs-svc 0 # #630: the filesystem service, the one that needs a 128 KiB text place (S0)
     PLACECMD=coreplace slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (core app place 0, #814)
+    PLACECMD=coreplace slink lichen-settings-app 1 settings # #822: Settings (core app place 1, procman::CORE_APPS order)
+    PLACECMD=coreplace slink lichen-status-app 2 status # #822: Status (core app place 2)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold,blk kernel kcold

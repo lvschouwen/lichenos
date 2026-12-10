@@ -101,6 +101,7 @@ impl Host for Badge {
             faults: FAULTS.load(Ordering::Relaxed),
             temp_mc: 0,
             battery_mv: 0,
+            storage_degraded: super::svc::storage_degraded(),
         }
     }
     fn c6(&self) -> C6<'static> {

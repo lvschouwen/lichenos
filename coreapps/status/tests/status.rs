@@ -64,6 +64,7 @@ fn serve_system(os: &MockOs) {
                     faults: 1,
                     temp_mc: 42_500,
                     battery_mv: 3750,
+                    storage_degraded: false,
                 }),
             ),
             system::Request::C6Status => {
@@ -148,6 +149,7 @@ fn storage_states_and_a_changed_value_damages_only_its_row() {
                     faults: 0,
                     temp_mc: 0,
                     battery_mv: 0,
+                    storage_degraded: false,
                 }),
                 ..Snapshot::default()
             }
@@ -159,6 +161,25 @@ fn storage_states_and_a_changed_value_damages_only_its_row() {
     status.refresh();
     let r = render_with(&mut px, N as u16, N as u16, |s| status.frame(s, None).damage).expect("a figure changed");
     assert!((r.h as usize) < N / 4, "only the changed row repaints: {r:?}");
+}
+
+#[test]
+fn a_degraded_storage_service_is_said_plainly() {
+    let mut snap = Snapshot::default();
+    assert_eq!(find(&text(&snap), "Storage service"), "unavailable");
+    let h = Health {
+        internal_free: 0,
+        psram_free: 0,
+        procs: 1,
+        faults: 0,
+        temp_mc: 0,
+        battery_mv: 0,
+        storage_degraded: false,
+    };
+    snap.health = Some(h);
+    assert_eq!(find(&text(&snap), "Storage service"), "ok");
+    snap.health = Some(Health { storage_degraded: true, ..h });
+    assert_eq!(find(&text(&snap), "Storage service"), "failed, the OS runs without storage");
 }
 
 #[test]

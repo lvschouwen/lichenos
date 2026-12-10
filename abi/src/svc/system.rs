@@ -146,7 +146,7 @@ pub struct SysInfo<'a> {
     pub flash_bytes: u32,
 }
 
-/// Wire: internal_free u32, psram_free u32, procs u16, faults u32, temp_mc i32, battery_mv u16.
+/// Wire: internal_free u32, psram_free u32, procs u16, faults u32, temp_mc i32, battery_mv u16, storage_degraded bool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Health {
     pub internal_free: u32,
@@ -158,6 +158,8 @@ pub struct Health {
     pub temp_mc: i32,
     /// 0 when there is no battery reading.
     pub battery_mv: u16,
+    /// The storage service failed for good after it reached the medium (#831): the OS runs on without storage.
+    pub storage_degraded: bool,
 }
 
 /// Wire: state u8, progress u8 (0..=100), staged (str, the staged image's label, empty for none).
@@ -311,7 +313,8 @@ impl<'a> Reply<'a> {
                 w.u16(h.procs)?;
                 w.u32(h.faults)?;
                 w.i32(h.temp_mc)?;
-                w.u16(h.battery_mv)
+                w.u16(h.battery_mv)?;
+                w.bool(h.storage_degraded)
             }
             Reply::Setting { value } => w.bytes(value, VALUE_MAX),
             Reply::UpdateStatus(u) => {
@@ -357,6 +360,7 @@ impl<'a> Reply<'a> {
                 faults: r.u32()?,
                 temp_mc: r.i32()?,
                 battery_mv: r.u16()?,
+                storage_degraded: r.bool()?,
             }),
             op::SETTING_GET => Reply::Setting { value: r.bytes(VALUE_MAX)? },
             op::SETTING_SET => Reply::SettingSet,
@@ -428,6 +432,7 @@ mod tests {
                     faults: 0,
                     temp_mc: -5_000,
                     battery_mv: 3_900,
+                    storage_degraded: true,
                 }),
                 Reply::Setting { value: b"80" },
                 Reply::SettingSet,

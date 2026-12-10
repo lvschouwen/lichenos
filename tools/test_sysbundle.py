@@ -202,13 +202,16 @@ class ProdBundle(unittest.TestCase):
     def spec(self):
         return json.loads(self.SPEC.read_text())
 
-    def test_the_prod_bundle_is_the_gfx_and_fs_services_then_home(self):
+    def test_the_prod_bundle_is_the_gfx_and_fs_services_then_the_core_apps(self):
         self.assertEqual(
             self.spec()["images"],
             [
                 dict(elf="sys-gfx-svc.elf", role="service", service=4, window="system", place=1, restart="backoff"),
                 dict(elf="sys-fs-svc.elf", role="service", service=3, window="system", place=0, restart="backoff"),
                 dict(elf="sys-lichen-home-app.elf", role="coreapp", window="app", place=0, restart="never"),
+                # #822: the core apps in procman::CORE_APPS order (home 0, settings 1, status 2)
+                dict(elf="sys-lichen-settings-app.elf", role="coreapp", window="app", place=1, restart="never"),
+                dict(elf="sys-lichen-status-app.elf", role="coreapp", window="app", place=2, restart="never"),
             ],
         )
 
@@ -223,7 +226,7 @@ class ProdBundle(unittest.TestCase):
 
     def table(self):
         d = pathlib.Path(mkdtemp())
-        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "Home")):
+        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "Home", "Settings", "Status")):
             (d / e["elf"]).write_bytes(elf(e["place"], manifest(name), core=e["window"] == "app"))
         (d / "spec.json").write_text(json.dumps(self.spec()))
         imgs = sb.load_images(d / "spec.json", d)
@@ -232,7 +235,7 @@ class ProdBundle(unittest.TestCase):
 
     def test_the_generator_accepts_the_prod_spec_and_the_table_has_the_service_then_the_core_app(self):
         t, _ = self.table()
-        self.assertEqual(sb.table_roles(t), [1, 1, 0])
+        self.assertEqual(sb.table_roles(t), [1, 1, 0, 0, 0])
         self.assertEqual(t[12:16], b"gfx-")
         self.assertEqual(t[96:100], b"fs-s")
         self.assertEqual(t[180:184], b"Home")

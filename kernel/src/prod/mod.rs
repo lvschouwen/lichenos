@@ -84,6 +84,9 @@ mod svc {
     pub(super) fn kill(_: &mut Link, _: u16) -> Result<(), lichen_kcore::svckill::Refusal> {
         Err(lichen_kcore::svckill::Refusal::NoServices)
     }
+    pub(super) fn storage_degraded() -> bool {
+        false
+    }
     #[cfg_attr(feature = "health-bench", allow(dead_code))]
     pub(super) fn may_confirm_good() -> bool {
         true

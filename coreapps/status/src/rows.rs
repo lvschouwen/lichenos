@@ -4,7 +4,7 @@ use core::fmt::{self, Write};
 use lichen_home::home::Line;
 use lichen_sdk::system::{LinkState, RadioState, UpdateState, WifiState};
 
-pub const LABELS: [&str; 15] = [
+pub const LABELS: [&str; 16] = [
     "Build",
     "Uptime",
     "CPU",
@@ -20,6 +20,7 @@ pub const LABELS: [&str; 15] = [
     "LoRa",
     "Updates",
     "SD card",
+    "Storage service",
 ];
 pub const COUNT: usize = LABELS.len();
 const NA: &str = "unavailable";
@@ -127,6 +128,12 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             Some(Storage::Ready { capacity }) => write!(l, "ready, {} MiB", capacity >> 20),
             Some(Storage::Missing) => l.write_str("no card"),
             Some(Storage::Unreadable) => l.write_str("not readable"),
+            None => l.write_str(NA),
+        },
+        15 => match &s.health {
+            // #831: fs failed for good after it reached the medium; GOOD did not wait for it
+            Some(h) if h.storage_degraded => l.write_str("failed, the OS runs without storage"),
+            Some(_) => l.write_str("ok"),
             None => l.write_str(NA),
         },
         _ => Ok(()),

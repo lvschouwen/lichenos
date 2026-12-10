@@ -377,7 +377,6 @@ fn note_degraded(v: &mut Svc) {
 }
 
 /// Whether storage is degraded this boot (#831): fs is out of restarts after it reached the medium.
-#[allow(dead_code)] // read by the Status app's feed (#822)
 pub(super) fn storage_degraded() -> bool {
     svc().is_some_and(|v| v.health.storage_degraded())
 }

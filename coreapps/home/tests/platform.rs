@@ -42,7 +42,15 @@ fn serve_fs(os: &MockOs, card: Card, dirs: &'static [&'static str]) {
 fn serve_system(os: &MockOs, mv: u16) {
     os.serve(id::SYSTEM, move |_, bytes| {
         let (h, _) = msg::decode::<system::Request>(bytes).unwrap();
-        let hl = Health { internal_free: 0, psram_free: 0, procs: 1, faults: 0, temp_mc: 0, battery_mv: mv };
+        let hl = Health {
+            internal_free: 0,
+            psram_free: 0,
+            procs: 1,
+            faults: 0,
+            temp_mc: 0,
+            battery_mv: mv,
+            storage_degraded: false,
+        };
         reply(&h, &system::Reply::Health(hl))
     });
 }

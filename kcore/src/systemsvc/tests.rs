@@ -54,7 +54,15 @@ impl<'a> Host for TestHost<'a> {
         SysInfo { build: "fw-test", abi: 2, uptime_us: 5, cpu_mhz: 360, psram_bytes: 32 << 20, flash_bytes: 16 << 20 }
     }
     fn health(&self) -> Health {
-        Health { internal_free: 1, psram_free: 2, procs: 3, faults: 4, temp_mc: 5, battery_mv: 0 }
+        Health {
+            internal_free: 1,
+            psram_free: 2,
+            procs: 3,
+            faults: 4,
+            temp_mc: 5,
+            battery_mv: 0,
+            storage_degraded: false,
+        }
     }
     fn c6(&self) -> C6<'static> {
         C6 { state: LinkState::Off, fw: "", resets: 0 }
