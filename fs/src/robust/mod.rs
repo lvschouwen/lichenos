@@ -17,4 +17,5 @@ mod never_writes;
 mod lfs;
 mod lfs_backend;
 mod lfs_mount;
+mod lfs_oracle;
 mod suite;
