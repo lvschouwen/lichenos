@@ -39,6 +39,14 @@ const RNG_CFG: usize = 0x5011_01C0;
 const RNG_SAR_ENABLE: u32 = 1 << 9;
 /// ADC_SAR1_DATA_STATUS_REG: the latest ADC1 conversion, bits 16..0 (the raw code, before the RNG's mixing).
 const ADC_SAR1_DATA_STATUS: usize = ADC + 0x40;
+const ADC_ARB_CTRL: usize = ADC + 0x38;
+const ADC_DMA_CONF: usize = ADC + 0x60;
+/// LP_ADC FORCE_WPD_SAR_REG: force_xpd_sar1 bits 1..0, force_xpd_sar2 bits 3..2 (3 = forced powered; `sar_ctrl_ll_set_power_mode(ON)`).
+const LP_ADC_FORCE_WPD_SAR: usize = LP_ADC + 0x3C;
+/// PMU_HP_SLEEP_LP_CK_POWER_REG bit 30 XPD_FOSC_CLK (RC_FAST oscillator on; IDF's rtc_clk_init keeps it "because RNG always
+/// needs it") and LP_CLKRST CLK_TO_HP bit 31 ICG_HP_FOSC (its digital gate to the HP domain). Both default to 1.
+const PMU_HP_SLEEP_LP_CK_POWER: usize = 0x5011_50AC;
+const LP_CLKRST_CLK_TO_HP: usize = 0x5011_1028;
 
 /// What IDF writes (bootloader_random_esp32p4.c): attenuation 12 dB (3), channel 10, initial code 2166 (0x876), the ADC
 /// clock from XTAL undivided, SAR clock divider 15, a conversion every 100 controller clocks.
@@ -140,6 +148,57 @@ pub unsafe fn set_sar_enable(on: bool) {
     }
 }
 
+/// Bench only (`rng-dump`): the registers that decide whether the ADC feeds the RNG, in a fixed order, for the log: RNG_CFG,
+/// PMU CK_POWER, CLK_TO_HP, LP_ADC FORCE_WPD_SAR, ADC CTRL, CTRL2, ARB_CTRL, DMA_CONF, SAR1_PATT_TAB1, HP SOC_CLK_CTRL2,
+/// PERI_CLK_CTRL22, PERI_CLK_CTRL23, LP_ADC MEAS1_MUX, MEAS1_CTRL2. (The analog SAR registers are not read back: a second user
+/// of the regi2c read path would cost the resident kernel an out-of-line copy of it.)
+pub fn snapshot() -> [u32; 14] {
+    // SAFETY: reads of registers of this chip, valid in M-mode once the blocks are clocked.
+    unsafe {
+        [
+            read32(RNG_CFG),
+            read32(PMU_HP_SLEEP_LP_CK_POWER),
+            read32(LP_CLKRST_CLK_TO_HP),
+            read32(LP_ADC_FORCE_WPD_SAR),
+            read32(ADC_CTRL),
+            read32(ADC_CTRL2),
+            read32(ADC_ARB_CTRL),
+            read32(ADC_DMA_CONF),
+            read32(ADC_SAR1_PATT_TAB1),
+            read32(SOC_CLK_CTRL2),
+            read32(PERI_CLK_CTRL22),
+            read32(PERI_CLK_CTRL23),
+            read32(LP_ADC_MEAS1_MUX),
+            read32(LP_ADC_MEAS1_CTRL2),
+        ]
+    }
+}
+
+/// Bench only: experiment `step` (cumulative; `probe_undo` clears them): 1 RNG_SAR_ENABLE, 2 the ADC's DMA output enable, 3
+/// the ADC arbiter forced to the APB side and granted. None of them is in IDF's sequence: they are what could connect the ADC
+/// to the RNG if the IDF sequence alone does not.
+///
+/// # Safety
+/// Core 0; read-modify-writes of single bits of RNG_CFG, ADC DMA_CONF and ARB_CTRL.
+pub unsafe fn probe_step(step: u8) {
+    match step {
+        1 => modify32(RNG_CFG, 0, RNG_SAR_ENABLE),
+        2 => modify32(ADC_DMA_CONF, 0, 1 << 31),
+        3 => modify32(ADC_ARB_CTRL, 0, (1 << 5) | (1 << 2)),
+        _ => {}
+    }
+}
+
+/// Bench only: put back what `probe_step` changed.
+///
+/// # Safety
+/// As `probe_step`.
+pub unsafe fn probe_undo() {
+    modify32(RNG_CFG, RNG_SAR_ENABLE, 0);
+    modify32(ADC_DMA_CONF, 1 << 31, 0);
+    modify32(ADC_ARB_CTRL, (1 << 5) | (1 << 2), 0);
+}
+
 /// Bring the SAR ADC entropy source up (IDF `bootloader_random_enable`, same order). Core 0 only, once per boot, with the analog
 /// I2C master clock running (the clock bring-up has it on).
 ///
@@ -156,6 +215,11 @@ pub unsafe fn enable_source() {
     modify32(PERI_CLK_CTRL22, 0x3 << 30, 0);
     modify32(ADC_CTRL, 0, 1 << 5);
     modify32(PERI_CLK_CTRL23, (0xFF << 1) | (0xFF << 9) | (0xFF << 17), 0);
+    // IDF parity with the app path (`sar_ctrl_ll_set_power_mode(ON)` after `regi2c_saradc_enable`): the LP side's force-power-up of
+    // both SARs; and RC_FAST, the RNG's secondary source and (per rtc_clk_init) a clock the RNG needs, explicitly on.
+    modify32(LP_ADC_FORCE_WPD_SAR, 0xF, 0xF);
+    modify32(PMU_HP_SLEEP_LP_CK_POWER, 0, 1 << 30);
+    modify32(LP_CLKRST_CLK_TO_HP, 0, 1 << 31);
     // the analog I2C bus to the SAR ADC (`regi2c_ctrl_ll_i2c_sar_periph_enable`): once per boot, shared with the temperature sensor
     crate::sarbus::enable();
     // the analog I2C master's clock (ANALOG_CLOCK_ENABLE)

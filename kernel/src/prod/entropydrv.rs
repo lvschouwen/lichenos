@@ -202,6 +202,59 @@ mod rng_dump {
         sent();
     }
 
+    /// What connects the ADC to the RNG: the key registers right after the IDF-order bring-up, then experiments applied one more
+    /// each time (RNG_SAR_ENABLE, the ADC's DMA enable, the arbiter), with the sample counter and eight raw codes after each.
+    /// `rngdump R <step> <9 registers>`, `R2 <step> <5 more>`, `rngdump P <step> <counter0> <counter1> <8 codes>`; the experiments are undone after.
+    fn probe(s: &mut Source) {
+        for step in 0..4u8 {
+            // SAFETY: core 0; bench image only; single bits, put back by `probe_undo` below.
+            unsafe { rng::probe_step(step) };
+            wait_us(5_000);
+            let c0 = rng::sar_counter();
+            let mut codes = [0u32; 8];
+            for x in codes.iter_mut() {
+                pace(s);
+                *x = rng::sar_raw();
+            }
+            wait_us(3_000);
+            let c1 = rng::sar_counter();
+            let r = rng::snapshot();
+            kprintln!(
+                "rngdump P {} {:04x} {:04x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x}",
+                step,
+                c0,
+                c1,
+                codes[0],
+                codes[1],
+                codes[2],
+                codes[3],
+                codes[4],
+                codes[5],
+                codes[6],
+                codes[7]
+            );
+            sent();
+            kprintln!(
+                "rngdump R {} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                step,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                r[6],
+                r[7],
+                r[8]
+            );
+            sent();
+            kprintln!("rngdump R2 {} {:08x} {:08x} {:08x} {:08x} {:08x}", step, r[9], r[10], r[11], r[12], r[13]);
+            sent();
+        }
+        // SAFETY: as above.
+        unsafe { rng::probe_undo() };
+    }
+
     /// True while the dump owns this pass.
     pub(super) fn poll(s: &mut Source) -> bool {
         // SAFETY: core 0's serve loop only, like `src`.
@@ -230,6 +283,9 @@ mod rng_dump {
             1 => {
                 *hw = enable_hw(s);
                 wait_us(100_000);
+                if *hw {
+                    probe(s);
+                }
                 *phase = if *hw { 2 } else { 7 };
             }
             4 => {
