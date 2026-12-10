@@ -9,6 +9,7 @@ pub mod c6boot;
 pub mod c6mgr;
 pub mod c6rom;
 pub mod check;
+pub mod clock;
 pub mod console;
 pub mod crash;
 pub mod dispsvc;

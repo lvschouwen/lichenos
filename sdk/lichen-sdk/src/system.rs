@@ -8,8 +8,35 @@ use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
 pub use crate::abi::svc::system::{
-    Health, Level, LinkState, Net, PowerOp, Radio, RadioState, UpdateOp, UpdateState, WifiState,
+    ClockState, Health, Level, LinkState, Net, PowerOp, Radio, RadioState, TimeInfo, TimeSource, UpdateOp, UpdateState,
+    WifiState,
 };
+
+/// The wall clock (#764). UTC is `None` while the clock is unknown: uptime is never offered in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallTime {
+    pub state: ClockState,
+    pub source: TimeSource,
+    /// Microseconds since the Unix epoch; only meaningful when `state` is not `Unknown`.
+    utc_us: u64,
+    /// How far off the reading may be, in µs (`u64::MAX` when unknown).
+    pub uncertainty_us: u64,
+}
+
+impl WallTime {
+    fn new(i: TimeInfo) -> Self {
+        WallTime { state: i.state, source: i.source, utc_us: i.utc_us, uncertainty_us: i.uncertainty_us }
+    }
+    /// UTC in µs since the Unix epoch, or None when the clock has never been set since boot.
+    pub fn utc_us(&self) -> Option<u64> {
+        (self.state != ClockState::Unknown).then_some(self.utc_us)
+    }
+    /// Whether security checks (TLS validity, one-time passwords) may lean on it: only an authenticated, fresh
+    /// source. Anything weaker is for display and logs; certificate checks use the reading's uncertainty themselves.
+    pub fn is_trusted(&self) -> bool {
+        self.state == ClockState::Trusted
+    }
+}
 
 /// A short label from the service (a build id, a firmware version), owned and cut to `LABEL_MAX` bytes.
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +198,24 @@ impl<O: Os> System<O> {
             _ => Err(Error::PROTO),
         }
     }
+    /// The wall clock; any app may read it. Timezones are the app's business (`time.zone` setting).
+    pub fn time(&mut self) -> Result<WallTime> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::TimeGet, &mut b)? {
+            Reply::Time(t) => Ok(WallTime::new(t)),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// Sets the global wall clock; needs TIME_SET (EPERM otherwise). `source` is `Manual`, `Network` or
+    /// `NetworkAuth`; a time before 2025 or after 2100, or another source, is EINVAL, and an unauthenticated
+    /// `Network` time over a still-trusted reading is EBUSY. Returns the clock as it reads after the correction.
+    pub fn set_time(&mut self, utc_us: u64, source: TimeSource, uncertainty_us: u64) -> Result<WallTime> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::TimeSet { utc_us, source, uncertainty_us }, &mut b)? {
+            Reply::TimeSet(t) => Ok(WallTime::new(t)),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// Needs POWER; the service answers before the badge acts.
     pub fn power(&mut self, op: PowerOp) -> Result<()> {
         let mut b = [0; MSG_MAX];
@@ -274,6 +319,42 @@ mod tests {
         assert!(!s.net_status().unwrap().has_ip);
         assert_eq!(s.radio_status().unwrap().freq_khz, 869_618);
         assert_eq!(s.info().unwrap().build.as_str(), "fw-1234abcd");
+    }
+
+    #[test]
+    fn an_unknown_clock_has_no_utc_and_a_set_reads_back() {
+        let os = MockOs::new();
+        let t = Rc::new(RefCell::new(None::<u64>));
+        let t2 = t.clone();
+        os.serve(id::SYSTEM, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let info = |u: Option<u64>| match u {
+                None => TimeInfo {
+                    state: ClockState::Unknown,
+                    source: TimeSource::None,
+                    utc_us: 0,
+                    uncertainty_us: u64::MAX,
+                },
+                Some(utc_us) => {
+                    TimeInfo { state: ClockState::Estimated, source: TimeSource::Manual, utc_us, uncertainty_us: 5 }
+                }
+            };
+            match req.unwrap() {
+                Request::TimeGet => reply(&h, &Reply::Time(info(*t2.borrow())), None),
+                Request::TimeSet { utc_us, .. } => {
+                    *t2.borrow_mut() = Some(utc_us);
+                    reply(&h, &Reply::TimeSet(info(Some(utc_us))), None)
+                }
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut s = System::connect(&os).unwrap();
+        let w = s.time().unwrap();
+        assert_eq!((w.utc_us(), w.is_trusted()), (None, false));
+        let w = s.set_time(1_800_000_000_000_000, TimeSource::Manual, 5).unwrap();
+        assert_eq!(w.utc_us(), Some(1_800_000_000_000_000));
+        assert!(!w.is_trusted());
+        assert_eq!(s.time().unwrap().utc_us(), Some(1_800_000_000_000_000));
     }
 
     #[test]

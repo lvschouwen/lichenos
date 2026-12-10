@@ -8,16 +8,20 @@
 //! outside the SD ceiling; POWER needs POWER. Radio keys (`radio.*`) are read-only for every caller (the registry's
 //! rule, `svc::system`): their state changes through the radio's own ops, never as a stored value.
 //!
+//! TIME_GET (any caller) and TIME_SET (needs TIME_SET) are the wall clock (#764, `clock`); the clock is unknown until
+//! a set and its monotonic input is `Host::mono_us`.
+//!
 //! POWER answers before the badge acts (`Reply::PowerAccepted`): `Host::power` only books the op, and the kernel acts
 //! on it in a later serve pass, once the reply is out. Ops without a server yet (update, net, radio status, sleep)
 //! are ENOTSUP. The settings store opens at its first use; a failed open is retried at the next.
+use crate::clock::{Clock, ClockError};
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use crate::logsafe::{self, Limiter, Verdict};
 use crate::settings::{self, Settings};
 use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
-use lichen_abi::svc::system::{Health, Level, PowerOp, Reply, Request, SysInfo, C6, VALUE_MAX};
+use lichen_abi::svc::system::{Health, Level, PowerOp, Reply, Request, SysInfo, TimeInfo, TimeSource, C6, VALUE_MAX};
 use lichen_abi::wire::WireError;
 use lichen_abi::{err, Errno};
 
@@ -37,6 +41,11 @@ pub trait Host {
     fn c6(&self) -> C6<'static>;
     /// The uptime in ms (wrapping), the rate limit's clock.
     fn now_ms(&self) -> u32;
+    /// The monotonic clock in µs since boot (TIME_MONO's), the wall clock's input. Defaults to `now_ms` scaled, which
+    /// wraps at 49 days: the badge overrides it with the real 64-bit clock.
+    fn mono_us(&self) -> u64 {
+        u64::from(self.now_ms()) * 1000
+    }
     /// One line of process `pid`'s log; the service has escaped it (printable ASCII only) and rate-limited the pid.
     fn log(&mut self, pid: u32, level: Level, text: &str);
     /// Book `op` to be carried out after this reply has gone: ENOTSUP for an op the badge cannot do, EBUSY while one
@@ -63,6 +72,8 @@ pub struct SystemSvc<H: Host> {
     store: Option<Settings>,
     limit: Limiter,
     sets: Limiter,
+    /// The wall clock (#764): unknown until a TIME_SET.
+    clock: Clock,
 }
 
 impl<H: Host> SystemSvc<H> {
@@ -72,6 +83,7 @@ impl<H: Host> SystemSvc<H> {
             store: None,
             limit: Limiter::new(logsafe::BUDGET, logsafe::WINDOW_MS),
             sets: Limiter::new(SET_BUDGET, SET_WINDOW_MS),
+            clock: Clock::new(),
         }
     }
 
@@ -79,7 +91,21 @@ impl<H: Host> SystemSvc<H> {
         &mut self.host
     }
 
+    /// The wall clock, for the kernel's own users (retained evidence at boot, the sync process's source hook).
+    pub fn clock(&mut self) -> &mut Clock {
+        &mut self.clock
+    }
+
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn time_set(&mut self, utc_us: u64, source: TimeSource, uncertainty_us: u64) -> Result<TimeInfo, Errno> {
+        let now = self.host.mono_us();
+        self.clock.set(now, utc_us, source, uncertainty_us).map_err(|e| match e {
+            ClockError::BadTime | ClockError::BadSource => err::EINVAL,
+            ClockError::Outranked => err::EBUSY,
+        })?;
+        Ok(self.clock.read(now))
+    }
+
     fn store(&mut self) -> Result<&mut Settings, Errno> {
         if self.store.is_none() {
             self.store = Some(Settings::open(self.host.flash()).map_err(store_errno)?);
@@ -152,6 +178,10 @@ impl<H: Host> SystemSvc<H> {
             Request::Power { op } => {
                 self.host.power(op)?;
                 Reply::PowerAccepted
+            }
+            Request::TimeGet => Reply::Time(self.clock.read(self.host.mono_us())),
+            Request::TimeSet { utc_us, source, uncertainty_us } => {
+                Reply::TimeSet(self.time_set(utc_us, source, uncertainty_us)?)
             }
             Request::UpdateStatus | Request::Update { .. } => return Err(err::ENOTSUP),
             Request::NetStatus | Request::RadioStatus => return Err(err::ENOTSUP),

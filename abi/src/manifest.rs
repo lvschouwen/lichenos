@@ -54,7 +54,10 @@ pub mod cap {
     /// The shell (the launcher): gfx FOCUS, which raises and focuses another process's surface. Outside `SD_CEILING`,
     /// so only a system app from flash can hold it, and the kernel attests it per message (`IpcDesc::out_caps`).
     pub const SHELL: u32 = 1 << 8;
-    pub const ALL: u32 = (1 << 9) - 1;
+    /// system TIME_SET (#764): setting the global wall clock, by the settings app or a time-sync process. Reading
+    /// needs nothing. Outside `SD_CEILING`.
+    pub const TIME_SET: u32 = 1 << 9;
+    pub const ALL: u32 = (1 << 10) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, radio transmit or raw
     /// devices (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET;
@@ -98,6 +101,7 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::POWER) => cap::POWER,
         (id::SYSTEM, svc::system::op::UPDATE) => cap::UPDATE,
         (id::SYSTEM, svc::system::op::SETTING_SET) => cap::SETTINGS_WRITE,
+        (id::SYSTEM, svc::system::op::TIME_SET) => cap::TIME_SET,
         (id::PROC, _) => cap::SPAWN,
         _ => 0,
     }
@@ -364,7 +368,7 @@ mod tests {
             Manifest { handles: HANDLES_MAX + 1, ..M },
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
-            Manifest { caps: 1 << 9, ..M },
+            Manifest { caps: 1 << 10, ..M },
             Manifest { services: 1 << 12, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
@@ -414,7 +418,9 @@ mod tests {
         let all = cap::ALL;
         assert_eq!(effective_caps(all, Origin::System), all);
         let sd = effective_caps(all, Origin::Sd);
-        for denied in [cap::UPDATE, cap::POWER, cap::SETTINGS_WRITE, cap::RADIO_TX, cap::RAW_DEVICE, cap::SHELL] {
+        for denied in
+            [cap::UPDATE, cap::POWER, cap::SETTINGS_WRITE, cap::RADIO_TX, cap::RAW_DEVICE, cap::SHELL, cap::TIME_SET]
+        {
             assert_eq!(sd & denied, 0);
         }
         assert_eq!(effective_caps(M.caps, Origin::Sd), cap::NET);
@@ -422,6 +428,8 @@ mod tests {
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::UPDATE), cap::UPDATE);
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::SETTING_SET), cap::SETTINGS_WRITE);
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::SETTING_GET), 0);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::TIME_SET), cap::TIME_SET);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::TIME_GET), 0);
         assert_eq!(op_needs(id::FS, svc::fs::op::WRITE), 0);
         assert_eq!(setting_get_needs("display.brightness"), 0);
         assert_eq!(setting_get_needs("net.wifi.psk"), cap::SETTINGS_READ_SECRET);

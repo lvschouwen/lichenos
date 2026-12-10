@@ -69,6 +69,10 @@ pub mod op {
     pub const C6_STATUS: u16 = 9;
     pub const NET_STATUS: u16 = 10;
     pub const RADIO_STATUS: u16 = 11;
+    /// Wall clock reading (#764): any caller.
+    pub const TIME_GET: u16 = 12;
+    /// Set or correct the wall clock (#764): needs `cap::TIME_SET`.
+    pub const TIME_SET: u16 = 13;
 }
 
 wire_enum! {
@@ -133,6 +137,41 @@ wire_enum! {
         Tx = 3,
         Fault = 4,
     }
+}
+
+wire_enum! {
+    /// How far the wall clock can be believed (#764). `Unknown`: nothing has set it since boot, so there is no UTC and
+    /// `TimeInfo::utc_us` is 0; uptime is never offered as UTC.
+    pub enum ClockState {
+        Unknown = 0,
+        /// Set by the owner, a retained RTC or an unauthenticated network source: fine to display and log, limited
+        /// assurance for security uses (see `kcore::clock::Need`).
+        Estimated = 1,
+        /// Set by an authenticated source and still within its uncertainty bound.
+        Trusted = 2,
+    }
+}
+
+wire_enum! {
+    /// Where the current wall time came from. A caller of TIME_SET may name `Manual`, `Network` or `NetworkAuth`; `Rtc`
+    /// is the kernel's own restore of retained evidence (none on this board yet) and `None` is the unknown clock.
+    pub enum TimeSource {
+        None = 0,
+        Manual = 1,
+        Rtc = 2,
+        Network = 3,
+        NetworkAuth = 4,
+    }
+}
+
+/// Wire: state u8, source u8, utc_us u64 (microseconds since the Unix epoch, 0 when unknown), uncertainty_us u64
+/// (u64::MAX when unknown).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeInfo {
+    pub state: ClockState,
+    pub source: TimeSource,
+    pub utc_us: u64,
+    pub uncertainty_us: u64,
 }
 
 /// Wire: build (str), abi u32, uptime_us u64, cpu_mhz u16, psram_bytes u32, flash_bytes u32.
@@ -208,6 +247,8 @@ pub enum Request<'a> {
     C6Status,
     NetStatus,
     RadioStatus,
+    TimeGet,
+    TimeSet { utc_us: u64, source: TimeSource, uncertainty_us: u64 },
 }
 
 impl<'a> Request<'a> {
@@ -224,6 +265,8 @@ impl<'a> Request<'a> {
             Request::C6Status => op::C6_STATUS,
             Request::NetStatus => op::NET_STATUS,
             Request::RadioStatus => op::RADIO_STATUS,
+            Request::TimeGet => op::TIME_GET,
+            Request::TimeSet { .. } => op::TIME_SET,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -240,7 +283,12 @@ impl<'a> Request<'a> {
             Request::Power { op } => op.put(w),
             Request::Update { op } => op.put(w),
             Request::SysInfo | Request::Health | Request::UpdateStatus => Ok(()),
-            Request::C6Status | Request::NetStatus | Request::RadioStatus => Ok(()),
+            Request::C6Status | Request::NetStatus | Request::RadioStatus | Request::TimeGet => Ok(()),
+            Request::TimeSet { utc_us, source, uncertainty_us } => {
+                w.u64(utc_us)?;
+                source.put(w)?;
+                w.u64(uncertainty_us)
+            }
         }
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
@@ -256,6 +304,10 @@ impl<'a> Request<'a> {
             op::C6_STATUS => Request::C6Status,
             op::NET_STATUS => Request::NetStatus,
             op::RADIO_STATUS => Request::RadioStatus,
+            op::TIME_GET => Request::TimeGet,
+            op::TIME_SET => {
+                Request::TimeSet { utc_us: r.u64()?, source: TimeSource::get(r)?, uncertainty_us: r.u64()? }
+            }
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -278,6 +330,9 @@ pub enum Reply<'a> {
     C6(C6<'a>),
     Net(Net),
     Radio(Radio),
+    /// TIME_GET's reading, and TIME_SET's reading after the correction.
+    Time(TimeInfo),
+    TimeSet(TimeInfo),
 }
 
 impl<'a> Reply<'a> {
@@ -294,6 +349,8 @@ impl<'a> Reply<'a> {
             Reply::C6(_) => op::C6_STATUS,
             Reply::Net(_) => op::NET_STATUS,
             Reply::Radio(_) => op::RADIO_STATUS,
+            Reply::Time(_) => op::TIME_GET,
+            Reply::TimeSet(_) => op::TIME_SET,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -340,6 +397,12 @@ impl<'a> Reply<'a> {
                 w.u32(r.freq_khz)?;
                 w.bool(r.airplane)
             }
+            Reply::Time(t) | Reply::TimeSet(t) => {
+                t.state.put(w)?;
+                t.source.put(w)?;
+                w.u64(t.utc_us)?;
+                w.u64(t.uncertainty_us)
+            }
         }
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
@@ -378,9 +441,15 @@ impl<'a> Reply<'a> {
             op::RADIO_STATUS => {
                 Reply::Radio(Radio { lora: RadioState::get(r)?, freq_khz: r.u32()?, airplane: r.bool()? })
             }
+            op::TIME_GET => Reply::Time(get_time(r)?),
+            op::TIME_SET => Reply::TimeSet(get_time(r)?),
             _ => return Err(WireError::UnknownOp),
         })
     }
+}
+
+fn get_time(r: &mut Reader<'_>) -> WireResult<TimeInfo> {
+    Ok(TimeInfo { state: ClockState::get(r)?, source: TimeSource::get(r)?, utc_us: r.u64()?, uncertainty_us: r.u64()? })
 }
 payload!(Reply<'a>, id::SYSTEM, VERSION_MIN, VERSION, Kind::Reply);
 
@@ -406,9 +475,15 @@ mod tests {
                 Request::C6Status,
                 Request::NetStatus,
                 Request::RadioStatus,
+                Request::TimeGet,
+                Request::TimeSet {
+                    utc_us: 1_800_000_000_000_000,
+                    source: TimeSource::Manual,
+                    uncertainty_us: 1_000_000,
+                },
             ]
         );
-        assert!((op::LOG..=op::RADIO_STATUS).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::TIME_SET).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -442,9 +517,21 @@ mod tests {
                 Reply::C6(C6 { state: LinkState::Up, fw: "c6-1.2.3", resets: 1 }),
                 Reply::Net(Net { wifi: WifiState::Connected, rssi: -61, has_ip: true }),
                 Reply::Radio(Radio { lora: RadioState::Rx, freq_khz: 869_618, airplane: false }),
+                Reply::Time(TimeInfo {
+                    state: ClockState::Trusted,
+                    source: TimeSource::NetworkAuth,
+                    utc_us: 1_800_000_000_000_000,
+                    uncertainty_us: 40_000,
+                }),
+                Reply::TimeSet(TimeInfo {
+                    state: ClockState::Unknown,
+                    source: TimeSource::None,
+                    utc_us: 0,
+                    uncertainty_us: u64::MAX,
+                }),
             ]
         );
-        assert!((op::LOG..=op::RADIO_STATUS).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::TIME_SET).all(|o| ops[o as usize]));
     }
 
     #[test]

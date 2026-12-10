@@ -3,7 +3,7 @@ use super::*;
 use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
-use lichen_abi::svc::system::LinkState;
+use lichen_abi::svc::system::{ClockState, LinkState, TimeInfo, TimeSource};
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
@@ -317,4 +317,54 @@ fn a_secret_key_is_set_or_deleted_only_with_the_secret_cap() {
     assert_eq!(set(&mut s, writer, "net.wifi.psk", b""), Err(err::EPERM), "no delete");
     assert_eq!(set(&mut s, writer, "ui.theme", b"dark"), Ok(()), "a public key needs only the write cap");
     assert_eq!(get(&mut s, CORE, "net.wifi.psk"), Ok(b"secret".to_vec()));
+}
+
+const UTC: u64 = crate::clock::MIN_UTC_US + 1_000_000_000_000;
+
+fn time(s: &mut SystemSvc<TestHost<'_>>, caps: u32) -> TimeInfo {
+    let mut t = None;
+    call(s, caps, Request::TimeGet, |r| match r {
+        Reply::Time(i) => t = Some(i),
+        other => panic!("{other:?}"),
+    })
+    .unwrap();
+    t.unwrap()
+}
+
+#[test]
+fn the_wall_clock_is_unknown_until_set_and_only_the_cap_sets_it() {
+    let mut ram = vec![0xFF; 3 * settings::SECTOR as usize];
+    let mut s = svc(&mut ram);
+    // any caller, even from SD, reads; the clock says unknown rather than uptime
+    s.host().now = 5_000;
+    let t = time(&mut s, SD);
+    assert_eq!((t.state, t.utc_us), (ClockState::Unknown, 0));
+    let set = Request::TimeSet { utc_us: UTC, source: TimeSource::Manual, uncertainty_us: 1000 };
+    assert_eq!(call(&mut s, SD, set, |_| ()), Err(err::EPERM));
+    assert_eq!(call(&mut s, CORE, set, |_| ()), Err(err::EPERM), "SETTINGS_WRITE is not TIME_SET");
+    assert_eq!(time(&mut s, SD).state, ClockState::Unknown);
+    let owner = effective_caps(cap::TIME_SET, Origin::System);
+    call(&mut s, owner, set, |r| assert!(matches!(r, Reply::TimeSet(i) if i.state == ClockState::Estimated))).unwrap();
+    s.host().now = 6_000; // one second later (the test host's ms)
+    let t = time(&mut s, SD);
+    assert_eq!((t.state, t.source), (ClockState::Estimated, TimeSource::Manual));
+    assert_eq!(t.utc_us, UTC + 1_000_000);
+    assert_eq!(effective_caps(cap::TIME_SET, Origin::Sd), 0, "no SD app can hold it");
+}
+
+#[test]
+fn time_set_refuses_broken_sources_and_unauthenticated_overrides() {
+    let mut ram = vec![0xFF; 3 * settings::SECTOR as usize];
+    let mut s = svc(&mut ram);
+    let owner = effective_caps(cap::TIME_SET, Origin::System);
+    for (utc_us, source) in [(0, TimeSource::Manual), (UTC, TimeSource::Rtc), (UTC, TimeSource::None)] {
+        let r = Request::TimeSet { utc_us, source, uncertainty_us: 0 };
+        assert_eq!(call(&mut s, owner, r, |_| ()), Err(err::EINVAL));
+    }
+    assert_eq!(time(&mut s, owner).state, ClockState::Unknown);
+    let auth = Request::TimeSet { utc_us: UTC, source: TimeSource::NetworkAuth, uncertainty_us: 1000 };
+    call(&mut s, owner, auth, |_| ()).unwrap();
+    assert_eq!(time(&mut s, owner).state, ClockState::Trusted);
+    let spoof = Request::TimeSet { utc_us: UTC + 9_000_000_000, source: TimeSource::Network, uncertainty_us: 0 };
+    assert_eq!(call(&mut s, owner, spoof, |_| ()), Err(err::EBUSY));
 }
