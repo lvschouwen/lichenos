@@ -32,6 +32,8 @@ pub trait Ops {
     fn mkdir(&mut self, path: &str) -> Result<(), FsError>;
     fn list(&mut self, path: &str) -> Result<Vec<(String, FileKind, u64)>, FsError>;
     fn sync(&mut self) -> Result<(), FsError>;
+    /// The read-only Check (#836): must not write.
+    fn check(&mut self, deep: bool) -> crate::CheckReport;
 }
 
 struct Vol<'a, 'm, B: Backend<'m, 4>> {
@@ -134,6 +136,9 @@ impl<'m, B: Backend<'m, 4>> Ops for Vol<'_, 'm, B> {
     }
     fn sync(&mut self) -> Result<(), FsError> {
         self.fs.sync()
+    }
+    fn check(&mut self, deep: bool) -> crate::CheckReport {
+        self.fs.check(deep)
     }
 }
 
@@ -358,7 +363,7 @@ pub enum Fault {
 }
 
 impl Fault {
-    fn apply(&self, d: &Disk) {
+    pub fn apply(&self, d: &Disk) {
         match *self {
             Self::Cut(n) => d.cut_after(n),
             Self::Tear(n) => d.tear_at(n),
@@ -526,7 +531,18 @@ pub fn reset_unsynced<K: Kind>(out: &mut Vec<Result1>) {
 
 type Step = (&'static str, fn(&mut dyn Ops));
 
-const CHAIN: &[Step] = &[
+/// The chain's operations in order, for tests that need a populated volume.
+pub const CHAIN_STEPS: [fn(&mut dyn Ops); 8] = {
+    let mut v: [fn(&mut dyn Ops); 8] = [|_| (); 8];
+    let mut i = 0;
+    while i < 8 {
+        v[i] = CHAIN[i].1;
+        i += 1;
+    }
+    v
+};
+
+pub const CHAIN: &[Step] = &[
     ("mkdir", |o| {
         let _ = o.mkdir("/d");
     }),

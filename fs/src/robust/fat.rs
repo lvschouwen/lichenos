@@ -62,6 +62,7 @@ pub fn run_all<K: Kind>() -> Vec<Result1> {
     suite::reset_unsynced::<K>(&mut out);
     suite::reset_between_ops::<K>(&mut out);
     suite::metadata_damage::<K>(&mut out);
+    super::never_writes::run::<K>(&mut out);
     out
 }
 
