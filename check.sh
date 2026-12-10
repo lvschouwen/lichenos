@@ -75,7 +75,7 @@ python3 -I orchestration/tools/test_records.py
 # The badge and agent guards and the bench tooling (#726, #614, #776): until #776 the legacy ctest ran these (host_tests/
 # CMakeLists.txt, as add_test in the v2 gate). Each kept tool's test runs here: nothing guards the guard otherwise.
 step "guard and bench tool tests (agent guard, on-air guard, agent-bench, load-ram, badge console, serial log)"
-for t in guard_agent_test guard_onair_test agent_bench_test elf_archive_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
+for t in guard_agent_test guard_onair_test agent_bench_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
   bash "tools/tests/$t.sh"
 done
 for t in v3_load_ram_test load_ram_run_test serial_log_test; do python3 -I "tools/tests/$t.py"; done
