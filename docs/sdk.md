@@ -61,7 +61,7 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 
 1. Timer deadline: `timer_set(h, deadline_lo, deadline_hi, period_us)` does not say whether the deadline is absolute TIME_MONO or relative. The SDK assumes absolute.
 2. An expired `event_wait`: the table says "bits taken", not whether a timeout is 0 or ETIMEDOUT. The SDK reads both as "no bits".
-3. The entry arguments (a0..a3 at `_start`) have no defined meaning; `rt::Args` is raw.
+3. (closed, #627) The entry arguments (a0..a3 at `_start`) are reserved and zero for an app (docs/abi.md, "Entry arguments"); `rt::Args` is opaque and a debug build panics on a non-zero word.
 4. Where the manifest blob travels with an image is open (#634); the SDK keeps it in a non-loaded ELF section.
 5. App load addresses are per slot and unknown to an out-of-tree app; the environment variables above are the stopgap, and the kernel's loader or the packaging step should own relocation or a fixed per-app address.
 6. `apps/app.ld.in` still hard-codes `LONG(1)` (decision 1 of #624); the SDK's script generates it.

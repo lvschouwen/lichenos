@@ -15,15 +15,15 @@ static mut COUNTER: u32 = 0x1234_5678;
 static mut TABLE: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 static mut ZEROS: [u32; 64] = [0; 64];
 
-fn main(args: Args) {
+fn main(_: Args) {
     // SAFETY: one thread; the statics are only touched here.
     unsafe {
         let c = core::ptr::addr_of_mut!(COUNTER);
-        *c += args.0[0] as u32;
+        *c += 1;
         let z = core::ptr::addr_of_mut!(ZEROS);
-        (*z)[args.0[1] % 64] = *c;
+        (*z)[5] = *c;
         let t = core::ptr::addr_of_mut!(TABLE);
-        println!("{} {} {}", *c, (*t)[args.0[2] % 8], (*z)[3]);
+        println!("{} {} {}", *c, (*t)[2], (*z)[3]);
     }
 }
 entry!(main);

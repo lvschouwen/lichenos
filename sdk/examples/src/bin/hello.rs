@@ -18,7 +18,7 @@ const SPEC: Spec = Spec {
 };
 manifest!(SPEC);
 
-fn main(args: Args) {
-    println!("hello from a Lichen app, args {:?}", args.0);
+fn main(_: Args) {
+    println!("hello from a Lichen app");
 }
 entry!(main);

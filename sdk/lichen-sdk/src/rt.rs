@@ -1,15 +1,33 @@
 //! The app runtime: entry, exit and panic.
 //!
-//! The kernel enters at `_start` with a0..a3 = the app's arguments and sp = the top of its data region. `_start` (target
+//! The kernel enters at `_start` with a0..a3 reserved (zero for every app: docs/abi.md, #627) and sp = the top of its data
+//! region. `_start` (target
 //! only) copies `.data` from the image, zeroes `.bss`, calls `app_main` (defined by `entry!`) and exits with its result.
 //! `entry!(main)` takes `fn main(Args) -> T` where `T: Termination`: `()` exits 0, an `isize` is the exit code, and a
 //! `Result<(), Error>` prints the error to the console and exits with its code.
 use crate::os::Error;
 
-/// The four argument words the kernel passes at entry. The ABI does not define their meaning yet (an ABI gap), so
-/// they are raw.
+/// The entry arguments a0..a3. **Reserved, and zero**: the ABI gives them no meaning for an app (a kernel that starts
+/// a process with a non-zero one refuses it, #841), so there is nothing to read. `main` takes `Args` so that a meaning
+/// can be added later without changing every signature. A system service's a0 is its receive endpoint (ADR-001); a
+/// service has its own entry and does not use `entry!`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Args(pub [usize; 4]);
+pub struct Args {
+    words: [usize; 4],
+}
+
+impl Args {
+    /// The words as the kernel passed them; `entry!` builds the value, nothing else should.
+    #[doc(hidden)]
+    pub const fn from_entry(a0: usize, a1: usize, a2: usize, a3: usize) -> Self {
+        Self { words: [a0, a1, a2, a3] }
+    }
+
+    /// Whether all four are zero, as the ABI says they are.
+    pub const fn reserved_zero(&self) -> bool {
+        self.words[0] | self.words[1] | self.words[2] | self.words[3] == 0
+    }
+}
 
 /// What `main` may return.
 pub trait Termination {
@@ -46,6 +64,8 @@ impl<T: Termination> Termination for Result<T, Error> {
 
 /// Runs `main`; the body of the generated `app_main`.
 pub fn run<T: Termination>(main: fn(Args) -> T, args: Args) -> isize {
+    // A debug build says so when the kernel breaks the reserved-zero rule; release builds carry no check.
+    debug_assert!(args.reserved_zero(), "entry arguments a0..a3 are reserved and must be zero");
     main(args).report()
 }
 
@@ -70,7 +90,7 @@ macro_rules! entry {
 
         #[no_mangle]
         pub extern "C" fn app_main(a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
-            $crate::rt::run($main, $crate::rt::Args([a0, a1, a2, a3]))
+            $crate::rt::run($main, $crate::rt::Args::from_entry(a0, a1, a2, a3))
         }
     };
 }
@@ -119,8 +139,8 @@ mod tests {
     use super::*;
 
     fn ok_main(_: Args) {}
-    fn code_main(a: Args) -> isize {
-        a.0[0] as isize + 1
+    fn code_main(_: Args) -> isize {
+        7
     }
     fn err_main(_: Args) -> Result<(), Error> {
         Err(Error::NOENT)
@@ -129,8 +149,25 @@ mod tests {
     #[test]
     fn termination_maps_to_exit_codes() {
         assert_eq!(run(ok_main, Args::default()), 0);
-        assert_eq!(run(code_main, Args([6, 0, 0, 0])), 7);
+        assert_eq!(run(code_main, Args::default()), 7);
         assert_eq!(run(err_main, Args::default()), crate::abi::err::ENOENT);
         assert_eq!(Ok::<isize, Error>(3).report(), 3);
+    }
+
+    #[test]
+    fn entry_arguments_are_reserved_and_zero() {
+        assert!(Args::default().reserved_zero());
+        assert!(Args::from_entry(0, 0, 0, 0).reserved_zero());
+        for i in 0..4 {
+            let mut w = [0usize; 4];
+            w[i] = 1;
+            assert!(!Args::from_entry(w[0], w[1], w[2], w[3]).reserved_zero(), "a{i}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved and must be zero")]
+    fn a_debug_build_rejects_a_non_zero_entry_argument() {
+        run(ok_main, Args::from_entry(0, 0, 5, 0));
     }
 }
