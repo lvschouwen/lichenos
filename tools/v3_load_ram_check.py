@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refuse a RAM image that could touch flash or leave the v3 kernel's RAM window (#614, limits from #611).
 
-    v3_load_ram_check.py <image.elf|image.bin>
+    v3_load_ram_check.py <image.elf|image.bin> [--min-headroom BYTES]
 
 Accepts an ELF32 (program headers) or an esptool image (what `elf2image` writes). Exit 0 when every segment fits,
 1 with one reason per line on stderr otherwise.
@@ -10,6 +10,7 @@ Accepts an ELF32 (program headers) or an esptool image (what `elf2image` writes)
   loaded     0x4FF00000-INTACT        every byte the image writes, up to `__map_ram_intact` of kernel/link-esp32p4.ld (0x4FF38FC0:
                              the ROM's RAM download corrupts what it loads past it, #792, #800; the ROM stack is at 0x4FF3AFC0);
                              an image above it must be flashed (slot-booted) instead, which does not go through the download
+  --min-headroom N   also require the loaded end to sit N bytes below the intact limit (#827: the c6 bench images keep 1 KiB)
   flash      0x40000000-0x4BFFFFFF and 0x80000000 up  named in the message; both are outside L2MEM anyway
 """
 import pathlib
@@ -94,12 +95,38 @@ def check_bin(d: bytes, errs: list) -> None:
         pos += 8 + size
 
 
+def loaded_end(d: bytes) -> int:
+    """Highest loaded byte + 1 of an ELF or esptool image (0 for anything else)."""
+    if d[:1] == b"\xe9" and len(d) >= 24:
+        end, pos = 0, 24
+        for _ in range(d[1]):
+            addr, size = struct.unpack_from("<II", d, pos)
+            end = max(end, addr + size)
+            pos += 8 + size
+        return end
+    if d[:4] != b"\x7fELF" or len(d) < 52:
+        return 0
+    (phoff,) = struct.unpack_from("<I", d, 28)
+    phentsize, phnum = struct.unpack_from("<HH", d, 42)
+    end = 0
+    for i in range(min(phnum, 64)):
+        ptype, _off, vaddr, _paddr, filesz, _memsz = struct.unpack_from("<IIIIII", d, phoff + i * phentsize)
+        if ptype == 1 and filesz:
+            end = max(end, vaddr + filesz)
+    return end
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    min_headroom = 0
+    if len(args) == 3 and args[1] == "--min-headroom" and args[2].isdigit():
+        min_headroom = int(args[2])
+        args = args[:1]
+    if len(args) != 1:
         print(__doc__, file=sys.stderr)
         return 2
     try:
-        with open(sys.argv[1], "rb") as f:
+        with open(args[0], "rb") as f:
             d = f.read()
     except OSError as e:
         print(f"cannot read image: {e}", file=sys.stderr)
@@ -111,6 +138,12 @@ def main() -> int:
         check_bin(d, errs)
     else:
         errs.append("not an ELF and not an esptool image")
+    if min_headroom:
+        end = loaded_end(d)
+        if end == 0:
+            errs.append("--min-headroom needs an ELF or esptool image")
+        elif end + min_headroom > LOAD_HI:
+            errs.append(f"loaded end 0x{end:08x} leaves {max(LOAD_HI - end, 0)} B below 0x{LOAD_HI:08x}, want >= {min_headroom} B")
     for e in errs:
         print(f"refused: {e}", file=sys.stderr)
     return 1 if errs else 0

@@ -129,6 +129,20 @@ class WrapperTest(unittest.TestCase):
         over = self.put(f"{self.tmp}/over.bin", image([(0x4FF01000, bound - 0x4FF01000 + 1)], entry=0x4FF01000))
         self.refused(over, "outside the loaded window")
 
+    def test_min_headroom_flag(self):
+        # #827: an ELF ending less than the floor below the intact bound fails the headroom check, one ending exactly at it passes
+        chk = os.path.join(TOOLS, "v3_load_ram_check.py")
+        bound = 0x4FF38FC0
+
+        def run(end):
+            f = self.put(f"{self.tmp}/h.elf", elf([(0x4FF01000, end - 0x4FF01000, end - 0x4FF01000)]))
+            return subprocess.run([sys.executable, "-I", chk, f, "--min-headroom", "1024"], capture_output=True, text=True)
+
+        self.assertEqual(run(bound - 1024).returncode, 0)
+        r = run(bound - 1023)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("want >= 1024 B", r.stderr)
+
     def test_the_prod_slot_kernel_is_refused_as_a_ram_image(self):
         # #803: prod's table names the gfx service, the service start path stays in, and the image ends at 0x4FF397C8, past
         # the bound: prod is slot-booted only (services run from a slot anyway)

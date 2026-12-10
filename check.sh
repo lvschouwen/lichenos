@@ -686,6 +686,11 @@ for k in "${ram_run[@]}"; do
 done
 # every mismatch is reported before the gate stops, so one run shows the whole picture
 [ $class_bad -eq 0 ] || exit 1
+# #827: the c6 bench images are loaded over the ROM download in practice; growth past the intact bound broke ram_run twice
+# (#787, #818), so they keep 1 KiB below it.
+for k in kernel-c6-dev kernel-c6-link-bench; do
+  python3 -I tools/v3_load_ram_check.py target/lichen/esp32p4/$k.bin --min-headroom 1024 || { echo "$k lost its 1 KiB load-ram headroom (#827)" >&2; exit 1; }
+done
 echo "image classes: ${#ram_run[@]} load-ram, ${#flash_only[@]} flash-only, each built image in exactly one; the front door accepts every load-ram image"
 
 step "image check (RAM-only, inside the limits), both profiles"
