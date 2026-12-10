@@ -79,6 +79,9 @@ mod tests {
             self.x = self.x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             Ok(self.x)
         }
+        fn mix(&mut self) -> Result<u32, SourceError> {
+            Ok(self.x)
+        }
     }
     fn svc() -> Service<Src> {
         Service::new(Src { x: 1, dead: false, stuck: false })

@@ -4,9 +4,12 @@
 //! name the service (`SD_SERVICES`), and the service itself checks that the caller's kernel-attested pid is the running
 //! rng process (EPERM otherwise, `kcore::entropysvc`), whatever a flash core app's manifest says.
 //!
-//! A sample is one RAW 32-bit word of the source, paced by the kernel to the rate the source was characterised at. Raw
-//! means unconditioned and untested: nothing here is random until the caller has tested it. A request is at most
-//! `MAX_WORDS` words.
+//! Two kinds of raw word, paced by the kernel to the rate the source was characterised at; raw means unconditioned: nothing
+//! here is random until the caller has tested and conditioned it. A request is at most `MAX_WORDS` words.
+//! - `CODES`: the noise source itself, one SAR ADC conversion code per word (bits 12..0, the rest 0; the kernel drops the
+//!   ADC's zero read artefact). The caller counts entropy on these only, at its bench-estimated rate.
+//! - `SAMPLE`: words of the RNG_DATA register. On the P4 rev 1 it does not take the ADC in (bench 12-10): mixed into a seed,
+//!   never counted.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
@@ -20,6 +23,7 @@ pub const MAX_WORDS: u8 = 16;
 pub mod op {
     pub const INFO: u16 = 1;
     pub const SAMPLE: u16 = 2;
+    pub const CODES: u16 = 3;
 }
 
 wire_enum! {
@@ -45,8 +49,12 @@ pub struct Info {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Info,
-    /// `words` raw samples, 1..=`MAX_WORDS`.
+    /// `words` RNG_DATA words (uncounted), 1..=`MAX_WORDS`.
     Sample {
+        words: u8,
+    },
+    /// `words` noise source codes (counted), 1..=`MAX_WORDS`.
+    Codes {
         words: u8,
     },
 }
@@ -56,12 +64,13 @@ impl Request {
         match self {
             Request::Info => op::INFO,
             Request::Sample { .. } => op::SAMPLE,
+            Request::Codes { .. } => op::CODES,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Request::Info => Ok(()),
-            Request::Sample { words } => {
+            Request::Sample { words } | Request::Codes { words } => {
                 words_ok(words)?;
                 w.u8(words)
             }
@@ -70,10 +79,14 @@ impl Request {
     fn get_body(op: u16, r: &mut Reader<'_>) -> WireResult<Self> {
         Ok(match op {
             op::INFO => Request::Info,
-            op::SAMPLE => {
+            op::SAMPLE | op::CODES => {
                 let words = r.u8()?;
                 words_ok(words)?;
-                Request::Sample { words }
+                if op == op::SAMPLE {
+                    Request::Sample { words }
+                } else {
+                    Request::Codes { words }
+                }
             }
             _ => return Err(WireError::UnknownOp),
         })
@@ -92,8 +105,12 @@ payload!(Request, id::ENTROPY, VERSION_MIN, VERSION, Kind::Request);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply<'a> {
     Info(Info),
-    /// Raw samples, little-endian words: a multiple of 4 bytes, 4..=`MAX_WORDS` * 4.
+    /// RNG_DATA words (`SAMPLE`), little-endian: a multiple of 4 bytes, 4..=`MAX_WORDS` * 4.
     Words {
+        data: &'a [u8],
+    },
+    /// Noise source codes (`CODES`), little-endian words, the same bounds.
+    Codes {
         data: &'a [u8],
     },
 }
@@ -103,6 +120,7 @@ impl Reply<'_> {
         match self {
             Reply::Info(_) => op::INFO,
             Reply::Words { .. } => op::SAMPLE,
+            Reply::Codes { .. } => op::CODES,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -111,7 +129,7 @@ impl Reply<'_> {
                 i.state.put(w)?;
                 w.u8(i.chip_major)
             }
-            Reply::Words { data } => {
+            Reply::Words { data } | Reply::Codes { data } => {
                 if data.is_empty() || !data.len().is_multiple_of(4) || data.len() > MAX_WORDS as usize * 4 {
                     return Err(WireError::BadValue);
                 }
@@ -129,10 +147,15 @@ impl<'a> Reply<'a> {
                 let state = State::get(r)?;
                 Reply::Info(Info { state, chip_major: r.u8()? })
             }
-            op::SAMPLE => {
+            op::SAMPLE | op::CODES => {
                 let n = r.u8()?;
                 words_ok(n)?;
-                Reply::Words { data: r.raw(n as usize * 4)? }
+                let data = r.raw(n as usize * 4)?;
+                if op == op::SAMPLE {
+                    Reply::Words { data }
+                } else {
+                    Reply::Codes { data }
+                }
             }
             _ => return Err(WireError::UnknownOp),
         })
@@ -151,9 +174,15 @@ mod tests {
     fn fuzz_requests() {
         let ops = check_payload!(
             Request,
-            &[Request::Info, Request::Sample { words: 1 }, Request::Sample { words: MAX_WORDS }]
+            &[
+                Request::Info,
+                Request::Sample { words: 1 },
+                Request::Sample { words: MAX_WORDS },
+                Request::Codes { words: 1 },
+                Request::Codes { words: MAX_WORDS }
+            ]
         );
-        assert!((op::INFO..=op::SAMPLE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::CODES).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -164,9 +193,10 @@ mod tests {
                 Reply::Info(Info { state: State::Up, chip_major: 1 }),
                 Reply::Info(Info { state: State::Failed, chip_major: 3 }),
                 Reply::Words { data: &DATA },
+                Reply::Codes { data: &DATA },
             ]
         );
-        assert!((op::INFO..=op::SAMPLE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::CODES).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -175,10 +205,14 @@ mod tests {
         for words in [0, MAX_WORDS + 1] {
             let mut w = Writer::new(&mut buf);
             assert_eq!(Request::Sample { words }.put_body(&mut w), Err(WireError::BadValue));
+            let mut w = Writer::new(&mut buf);
+            assert_eq!(Request::Codes { words }.put_body(&mut w), Err(WireError::BadValue));
         }
         for bad in [&DATA[..0], &DATA[..5], &[0u8; MAX_WORDS as usize * 4 + 4][..]] {
             let mut w = Writer::new(&mut buf);
             assert_eq!(Reply::Words { data: bad }.put_body(&mut w), Err(WireError::BadValue));
+            let mut w = Writer::new(&mut buf);
+            assert_eq!(Reply::Codes { data: bad }.put_body(&mut w), Err(WireError::BadValue));
         }
     }
 

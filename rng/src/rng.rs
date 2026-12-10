@@ -1,13 +1,17 @@
 //! The generator: seeding, reseeding, key erasure and the failure policy around RustCrypto's ChaCha20Rng.
-use crate::health::{Health, HealthError};
+use crate::health::{Health, HealthError, CLAIMED_MILLIBITS};
 use crate::wipe;
 use chacha20::rand_core::{Rng as _, SeedableRng};
 use chacha20::ChaCha20Rng;
 use sha2::{Digest, Sha256};
 
-/// Raw 32-bit samples conditioned into one seed: 512 samples at the claimed 1 bit each is 512 bits of entropy, twice a
-/// 256-bit seed, as SP 800-90C asks of a conditioned source.
-pub const SEED_WORDS: usize = 512;
+/// Counted entropy one seed takes in: twice a 256-bit seed, as SP 800-90C asks of a conditioned source.
+pub const SEED_BITS: usize = 512;
+/// Counted samples conditioned into one seed: `SEED_BITS` at the claimed `CLAIMED_MILLIBITS` each (1024 at 0.5 bit).
+pub const SEED_WORDS: usize = SEED_BITS * 1000 / CLAIMED_MILLIBITS as usize;
+const _: () = assert!(SEED_WORDS * CLAIMED_MILLIBITS as usize >= 2 * 256 * 1000);
+/// Uncounted words (`Source::mix`) hashed into each seed besides the counted samples: they may add entropy, none is claimed.
+pub const MIX_WORDS: usize = 16;
 /// Raw samples that must pass the continuous tests before the FIRST seed (SP 800-90B's start-up test); their words are
 /// discarded, never mixed into a seed. A source that is dead or stuck from power-up is refused before it seeds anything.
 pub const STARTUP_WORDS: usize = 1024;
@@ -20,11 +24,15 @@ pub const RESEED_MS: u64 = 600_000;
 pub const RETRY_MS: u64 = 1_000;
 
 /// Domain separation of the conditioner's output.
-const DOMAIN: &[u8] = b"lichen-rng v1 seed";
+const DOMAIN: &[u8] = b"lichen-rng v2 seed";
 
-/// The raw entropy source (the kernel's `ENTROPY` service, or a test's). One call, one raw 32-bit sample.
+/// The raw entropy source (the kernel's `ENTROPY` service, or a test's).
 pub trait Source {
+    /// One counted sample (on the P4 a SAR ADC code): health-tested, worth `CLAIMED_MILLIBITS`.
     fn sample(&mut self) -> Result<u32, SourceError>;
+    /// One uncounted word (on the P4 the RNG_DATA register, which does not take the ADC in on rev 1): conditioned into the
+    /// seed with the counted samples, but neither tested nor counted, so a bad one can cost nothing.
+    fn mix(&mut self) -> Result<u32, SourceError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +112,8 @@ impl<S: Source> Rng<S> {
         Ok(())
     }
 
-    /// Seed or reseed from `SEED_WORDS` health-tested raw samples, mixed with the old key when there is one.
+    /// Seed or reseed from `SEED_WORDS` health-tested counted samples and `MIX_WORDS` uncounted words, mixed with the old
+    /// key when there is one.
     fn seed(&mut self, now: u64) -> Result<(), Error> {
         if now < self.retry_at {
             return Err(Error::Backoff);
@@ -152,7 +161,8 @@ impl<S: Source> Rng<S> {
         Ok(())
     }
 
-    /// The SHA-256 of `SEED_WORDS` samples that all passed the continuous tests; any failure throws the batch away.
+    /// The SHA-256 of `SEED_WORDS` counted samples that all passed the continuous tests, then `MIX_WORDS` uncounted words;
+    /// any failure (a read of either kind, a health test) throws the batch away.
     fn collect(&mut self) -> Result<[u8; 32], Error> {
         let mut health = Health::new();
         let mut h = Sha256::new();
@@ -160,6 +170,9 @@ impl<S: Source> Rng<S> {
             let w = self.src.sample().map_err(Error::Source)?;
             health.feed(w).map_err(Error::Health)?;
             h.update(w.to_le_bytes());
+        }
+        for _ in 0..MIX_WORDS {
+            h.update(self.src.mix().map_err(Error::Source)?.to_le_bytes());
         }
         Ok(h.finalize().into())
     }

@@ -104,84 +104,77 @@ pub const fn raw_channel(raw: u32) -> u32 {
 pub const SAR_CHANNEL: u32 = 10;
 
 /// The data status reads 0 (channel bits only) on about 42 % of reads, in runs of 1..6, and a zero follows a zero far less
-/// often than its share: a read-timing artefact, not a noise value. Measured 12-10 (65,536 reads at the 14 us pace). So the
-/// zeros are only bounded (a stuck-at-zero ADC), and the noise tests below see the non-zero codes alone: 0xF8..0xFE around
-/// 0xFB, the most common 43.5 %, longest run 15.
+/// often than its share: a read-timing artefact, not a noise value (bench 12-10, 65,536 reads at the 14 us pace). The
+/// kernel skips those reads and serves only non-zero codes; this many zeros in a row is an ADC that stopped converting.
 pub const ZERO_RUN_CUTOFF: u16 = 41;
-/// SP 800-90B 4.4.1 repetition count cutoff on the non-zero codes, 1 + ceil(40 / H) for H = 1 bit per code (alpha 2^-40).
-pub const RCT_CUTOFF: u16 = 41;
-/// SP 800-90B 4.4.2 adaptive proportion window and cutoff on the non-zero codes (binomial, H = 1, alpha 2^-40); the measured
-/// most common code would hit about 223 of 512.
-pub const APT_WINDOW: u16 = 512;
-pub const APT_CUTOFF: u16 = 336;
-/// SP 800-90B 4.3: the codes tested at start-up before any sample is served.
+/// Non-zero codes the start-up check reads before the source is `Up`.
 pub const STARTUP_CODES: u16 = 1024;
 
-/// The continuous health tests on the raw ADC1 codes (the RNG's output cannot show a dead ADC, so the noise is judged where
-/// it is measurable): every result must come from `SAR_CHANNEL`, zeros may not run to `ZERO_RUN_CUTOFF`, and the non-zero
-/// codes pass the repetition count and adaptive proportion tests.
-/// A failure is sticky until `new`: the driver fails closed for the boot. With alpha 2^-40 a live source does not trip it.
+/// The ADC stopped converting on `SAR_CHANNEL` (sticky for the boot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dead;
+
+/// The kernel's liveness check on the raw ADC1 results: every result from `SAR_CHANNEL`, zero reads (the artefact) bounded,
+/// and at start-up more than one distinct code. Not a statistical health test: those (SP 800-90B repetition count and
+/// adaptive proportion, at the counted rate) run in the rng process on the codes it counts (`lichen-rng`), with one claim
+/// and one set of cutoffs.
 #[derive(Clone, Copy, Debug)]
-pub struct Health {
+pub struct Adc {
     zeros: u16,
-    last: u32,
-    run: u16,
-    apt_ref: u32,
-    apt_n: u16,
-    apt_hits: u16,
-    failed: bool,
+    dead: bool,
 }
 
-impl Health {
+impl Adc {
     pub const fn new() -> Self {
-        Health { zeros: 0, last: u32::MAX, run: 0, apt_ref: 0, apt_n: 0, apt_hits: 0, failed: false }
+        Adc { zeros: 0, dead: false }
     }
 
-    /// Test one raw result; false once any test failed.
-    pub fn feed(&mut self, raw: u32) -> bool {
-        if self.failed {
-            return false;
+    /// One raw result: `Ok(Some(code))` (bits 12..0, non-zero), `Ok(None)` for the zero artefact, `Err` once the ADC is dead.
+    pub fn take(&mut self, raw: u32) -> Result<Option<u32>, Dead> {
+        if self.dead || raw_channel(raw) != SAR_CHANNEL {
+            self.dead = true;
+            return Err(Dead);
         }
-        if raw_channel(raw) != SAR_CHANNEL {
-            self.failed = true;
-            return false;
+        let code = raw & 0x1FFF;
+        if code != 0 {
+            self.zeros = 0;
+            return Ok(Some(code));
         }
-        if raw & 0x1FFF == 0 {
-            self.zeros += 1;
-            self.failed = self.zeros >= ZERO_RUN_CUTOFF;
-            return !self.failed;
+        self.zeros += 1;
+        if self.zeros >= ZERO_RUN_CUTOFF {
+            self.dead = true;
+            return Err(Dead);
         }
-        self.zeros = 0;
-        self.run = if raw == self.last { self.run + 1 } else { 1 };
-        self.last = raw;
-        if self.apt_n == 0 {
-            self.apt_ref = raw;
-            self.apt_hits = 1;
-        } else if raw == self.apt_ref {
-            self.apt_hits += 1;
+        Ok(None)
+    }
+
+    /// The next non-zero code from `read` (raw results), skipping the artefact; at most `ZERO_RUN_CUTOFF` reads per code.
+    pub fn code(&mut self, mut read: impl FnMut() -> u32) -> Result<u32, Dead> {
+        loop {
+            if let Some(c) = self.take(read())? {
+                return Ok(c);
+            }
         }
-        self.apt_n = (self.apt_n + 1) % APT_WINDOW;
-        self.failed = self.run >= RCT_CUTOFF || self.apt_hits >= APT_CUTOFF;
-        !self.failed
     }
 
     pub const fn ok(&self) -> bool {
-        !self.failed
+        !self.dead
     }
 
-    /// Start-up test: `STARTUP_CODES` results from `next` through a fresh monitor; the monitor to keep using when they pass.
-    pub fn startup(mut next: impl FnMut() -> u32) -> Option<Health> {
-        let mut h = Health::new();
-        for _ in 0..STARTUP_CODES {
-            if !h.feed(next()) {
-                return None;
-            }
+    /// Start-up check: `STARTUP_CODES` codes from `read` (raw results) on the channel, more than one distinct; the checker to
+    /// keep using when they pass.
+    pub fn startup(mut read: impl FnMut() -> u32) -> Option<Adc> {
+        let mut a = Adc::new();
+        let first = a.code(&mut read).ok()?;
+        let mut varied = false;
+        for _ in 1..STARTUP_CODES {
+            varied |= a.code(&mut read).ok()? != first;
         }
-        Some(h)
+        varied.then_some(a)
     }
 }
 
-impl Default for Health {
+impl Default for Adc {
     fn default() -> Self {
         Self::new()
     }
@@ -404,31 +397,30 @@ mod tests {
         })
     }
 
+    fn feed(codes: &mut impl Iterator<Item = u32>) -> impl FnMut() -> u32 + '_ {
+        || codes.next().unwrap()
+    }
+
     #[test]
     fn a_live_adc_passes_although_the_rng_sar_debug_field_stays_zero() {
         // the bench source: RNG_CFG 28..16 read 0 throughout, the codes varied; the old counter check called it dead
-        let mut codes = bench_like(STARTUP_CODES as usize + 100_000);
-        let mut h = Health::startup(|| codes.next().unwrap()).expect("start-up passes");
-        assert!(codes.all(|c| h.feed(c)));
-        assert!(h.ok());
+        let mut codes = bench_like(10 * STARTUP_CODES as usize + 100_000);
+        let mut a = Adc::startup(feed(&mut codes)).expect("start-up passes");
+        for _ in 0..50_000 {
+            let c = a.code(feed(&mut codes)).unwrap();
+            assert!((0xFA..=0xFD).contains(&c), "codes only, channel bits and zeros gone: {c:#x}");
+        }
+        assert!(a.ok());
     }
 
     #[test]
-    fn a_stuck_adc_fails_the_repetition_count_test_and_stays_failed() {
-        let mut h = Health::new();
-        assert!((1..RCT_CUTOFF).all(|_| h.feed(0x14000)), "a run below the cutoff passes");
-        assert!(!h.feed(0x14000), "the cutoff-th repeat fails");
-        assert!(!h.feed(0x140FB) && !h.ok(), "sticky");
-        assert!(Health::startup(|| 0x140FB).is_none());
-        assert!(Health::startup(|| 0).is_none(), "an unpowered or unclocked ADC: all zero");
-        assert!(Health::startup(|| 0x14000).is_none(), "converting, but only zeros");
-    }
-
-    #[test]
-    fn a_noise_free_code_between_the_zeros_fails() {
-        // the zeros are a read artefact: 0, X, 0, X... is a constant code, and the repetition count sees it
+    fn a_dead_or_constant_adc_fails_the_start_up_check() {
+        assert!(Adc::startup(|| 0).is_none(), "an unpowered or unclocked ADC: no channel");
+        assert!(Adc::startup(|| 0x14000).is_none(), "converting, but only zeros");
+        assert!(Adc::startup(|| 0x140FB).is_none(), "one constant code");
+        // the zeros are a read artefact: 0, X, 0, X... is a constant code
         let mut i = 0u32;
-        assert!(Health::startup(|| {
+        assert!(Adc::startup(|| {
             i += 1;
             if i.is_multiple_of(2) {
                 0x14000
@@ -437,40 +429,33 @@ mod tests {
             }
         })
         .is_none());
-        // zeros between varying codes are fine, up to the zero-run cutoff
-        let mut h = Health::new();
-        assert!((1..ZERO_RUN_CUTOFF).all(|_| h.feed(0x14000)) && h.feed(0x140FA) && h.feed(0x140FB));
-        assert!((1..ZERO_RUN_CUTOFF).all(|_| h.feed(0x14000)));
-        assert!(!h.feed(0x14000), "the cutoff-th zero fails");
     }
 
     #[test]
-    fn a_code_from_another_channel_fails_at_once() {
-        let mut h = Health::new();
-        assert!(h.feed(0x14000));
-        assert!(!h.feed(0x0_00FB), "channel 0");
-        assert!(!Health::new().feed(0x1_E000 | 0xFB), "channel 15");
+    fn zero_reads_are_skipped_up_to_the_cutoff_and_then_the_adc_is_dead_for_good() {
+        let mut a = Adc::new();
+        let mut reads = (1..ZERO_RUN_CUTOFF).map(|_| 0x14000).chain([0x140FA]);
+        assert_eq!(a.code(|| reads.next().unwrap()), Ok(0xFA), "a run below the cutoff is skipped");
+        let mut n = 0;
+        assert_eq!(
+            a.code(|| {
+                n += 1;
+                0x14000
+            }),
+            Err(Dead)
+        );
+        assert_eq!(n, ZERO_RUN_CUTOFF, "bounded: the cutoff-th zero ends it");
+        assert_eq!(a.take(0x140FB), Err(Dead), "sticky");
+        assert!(!a.ok());
+    }
+
+    #[test]
+    fn a_result_from_another_channel_kills_the_source_at_once() {
+        let mut a = Adc::new();
+        assert_eq!(a.take(0x140FB), Ok(Some(0xFB)));
+        assert_eq!(a.take(0x0_00FB), Err(Dead), "channel 0");
+        assert_eq!(Adc::new().take(0x1_E000 | 0xFB), Err(Dead), "channel 15");
         assert_eq!(raw_channel(0x140FB), SAR_CHANNEL);
-    }
-
-    #[test]
-    fn one_code_dominating_a_window_fails_the_adaptive_proportion_test() {
-        // the reference code on 2 of every 3 non-zero codes, never 41 in a row: only the APT catches it
-        let mut h = Health::new();
-        let mut i = 0u32;
-        let ok = (0..APT_WINDOW).all(|_| {
-            i += 1;
-            h.feed(if i.is_multiple_of(3) { 0x140FC } else { 0x140FB })
-        });
-        assert!(!ok && !h.ok(), "~341 of 512 >= {APT_CUTOFF}");
-        // the same mix at one in two stays under the cutoff, and zeros between them do not count
-        let mut h = Health::new();
-        let mix = |i: u32| match i % 4 {
-            0 => 0x140FB,
-            2 => 0x140FC,
-            _ => 0x14000,
-        };
-        assert!((0..8 * APT_WINDOW as u32).all(|i| h.feed(mix(i))));
     }
 
     #[test]

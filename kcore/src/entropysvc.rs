@@ -4,13 +4,15 @@
 //!
 //! - **Who:** only the rng process (`Host::is_rng`, the supervisor's role for the connection's pid, kernel-attested),
 //!   whatever the manifest mask let through. Everyone else gets EPERM, before the request is even decoded further.
-//! - **Raw and untrusted:** a sample is one unconditioned word of the source. The kernel does no health testing and no
-//!   conditioning (those are the rng process's, `lichen-rng`): it only owns the hardware and refuses to read it when the
-//!   bring-up did not succeed.
+//! - **Raw and untrusted:** a word is unconditioned: a noise code (`CODES`, counted by the caller) or an RNG_DATA word
+//!   (`SAMPLE`, mixed uncounted). The kernel does no statistical health testing and no conditioning (those are the rng
+//!   process's, `lichen-rng`): it owns the hardware, checks only that the ADC is converting on its channel, and refuses to
+//!   read when the bring-up did not succeed.
 //! - **Fail closed:** a source that is not `Up` answers no samples: `Down` is EAGAIN (ask again, the bring-up has not run
 //!   yet), `Failed` is ENODEV. A read that fails is EIO, never a partial or a made-up word.
 //! - **Bounded:** at most `MAX_WORDS` words per request; the host paces the reads to the rate the source was
-//!   characterised at, so a call costs the serve loop at most `MAX_WORDS` read intervals.
+//!   characterised at, so a call costs the serve loop at most `MAX_WORDS` read intervals, or for codes `MAX_WORDS` times the
+//!   host's bound on zero reads per code (16 x 41 x 14 us, about 9 ms, on the P4).
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at};
@@ -28,10 +30,11 @@ pub trait Host {
     fn is_rng(&self, pid: u32) -> bool;
     /// The source as the driver knows it now.
     fn info(&self) -> Info;
-    /// One raw word of the source (the host waits out the source's minimum read interval).
+    /// One RNG_DATA word (the host waits out the source's minimum read interval).
     fn sample(&mut self) -> Result<u32, ReadError>;
-    /// Called after a batch of reads: whether the source is taking in fresh noise (its continuous health tests on the raw
-    /// noise still pass). The words themselves cannot show a dead ADC, so a batch read while the tests failed is refused
+    /// One noise source code (the host paces the reads, skips the ADC's zero read artefact and bounds how many it skips).
+    fn code(&mut self) -> Result<u32, ReadError>;
+    /// Called after a batch of reads: whether the ADC still converts on its channel. A batch read while it did not is refused
     /// (#773, review H1).
     fn batch_ok(&mut self) -> bool;
 }
@@ -49,8 +52,8 @@ impl<H: Host> EntropySvc<H> {
         &mut self.host
     }
 
-    /// The `words` raw samples as little-endian bytes in `out`, or the errno.
-    fn sample(&mut self, words: u8, out: &mut [u8; MAX_WORDS as usize * 4]) -> Result<usize, isize> {
+    /// The `words` raw words (codes when `codes`, else RNG_DATA words) as little-endian bytes in `out`, or the errno.
+    fn sample(&mut self, words: u8, codes: bool, out: &mut [u8; MAX_WORDS as usize * 4]) -> Result<usize, isize> {
         match self.host.info().state {
             State::Up => {}
             State::Down => return Err(err::EAGAIN),
@@ -58,7 +61,8 @@ impl<H: Host> EntropySvc<H> {
         }
         let n = words as usize * 4;
         for chunk in out[..n].as_chunks_mut::<4>().0 {
-            match self.host.sample() {
+            let w = if codes { self.host.code() } else { self.host.sample() };
+            match w {
                 Ok(w) => *chunk = w.to_le_bytes(),
                 Err(_) => {
                     lichen_abi::wipe(out);
@@ -106,11 +110,13 @@ impl<H: Host> Services for EntropySvc<H> {
         let mut words = [0u8; MAX_WORDS as usize * 4];
         let out = match req {
             Request::Info => Ok(None),
-            Request::Sample { words: n } => self.sample(n, &mut words).map(Some),
+            Request::Sample { words: n } => self.sample(n, false, &mut words).map(|n| Some((n, false))),
+            Request::Codes { words: n } => self.sample(n, true, &mut words).map(|n| Some((n, true))),
         };
         let rep = match out {
             Ok(None) => Reply::Info(self.host.info()),
-            Ok(Some(n)) => Reply::Words { data: &words[..n] },
+            Ok(Some((n, false))) => Reply::Words { data: &words[..n] },
+            Ok(Some((n, true))) => Reply::Codes { data: &words[..n] },
             Err(e) => return SvcOut::Fail(e),
         };
         let r = encode_at(&rep, h.version, h.txn, buf);

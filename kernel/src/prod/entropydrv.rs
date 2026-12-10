@@ -27,13 +27,13 @@ struct Source {
     chip_major: u8,
     /// `timebase::now_us` of the last register read: the next may not come sooner than `MIN_READ_INTERVAL_US` after it.
     last_read_us: u64,
-    /// The continuous health tests on the raw ADC1 codes, one code per served word: a source whose ADC stopped or stuck is
-    /// caught here (the words cannot show it).
-    health: rng::Health,
+    /// The liveness check on the raw ADC1 results (channel, zero artefact): an ADC that stopped converting is caught here. The
+    /// statistical health tests are the rng process's, on the codes it counts.
+    adc: rng::Adc,
 }
 
 static SRC: Global<Source> =
-    Global::new(Source { state: State::Down, chip_major: 0, last_read_us: 0, health: rng::Health::new() });
+    Global::new(Source { state: State::Down, chip_major: 0, last_read_us: 0, adc: rng::Adc::new() });
 
 fn src() -> &'static mut Source {
     // SAFETY: core 0's serve loop and router only, outside any trap; every caller ends its borrow before the next.
@@ -77,16 +77,26 @@ fn enable_hw(s: &mut Source) -> bool {
     true
 }
 
-/// After the hardware is up: the source counts as `Up` only if the ADC1 codes pass the SP 800-90B start-up tests (#773: the
-/// RNG_CFG field once judged here is a separate SAR's debug value, 0 on a live source). `RNG_DATA` is post-processed, so its
-/// words cannot show a dead ADC; the codes can.
+/// One raw ADC1 result, at least the source's minimum interval after the last read.
+fn paced_raw(s: &mut Source) -> u32 {
+    pace(s);
+    rng::sar_raw()
+}
+
+/// The next non-zero ADC1 code, paced, or `Dead` (the zero artefact ran too long, or another channel).
+fn paced_code(s: &mut Source) -> Result<u32, rng::Dead> {
+    let mut adc = s.adc;
+    let r = adc.code(|| paced_raw(s));
+    s.adc = adc;
+    r
+}
+
+/// After the hardware is up: the source counts as `Up` only if the ADC converts on its channel with more than one code
+/// (#773: the RNG_CFG field once judged here is a separate SAR's debug value, 0 on a live source).
 fn go_live(s: &mut Source) {
-    match rng::Health::startup(|| {
-        pace(s);
-        rng::sar_raw()
-    }) {
-        Some(h) => {
-            s.health = h;
+    match rng::Adc::startup(|| paced_raw(s)) {
+        Some(a) => {
+            s.adc = a;
             s.state = State::Up;
             kprintln!("entropy: up {} {:05x}", s.chip_major, rng::sar_raw());
         }
@@ -130,18 +140,23 @@ impl Host for Board {
         if s.state != State::Up {
             return Err(ReadError);
         }
-        let w = paced_read(s);
-        s.health.feed(rng::sar_raw());
-        Ok(w)
+        Ok(paced_read(s))
+    }
+    fn code(&mut self) -> Result<u32, ReadError> {
+        let s = src();
+        if s.state != State::Up {
+            return Err(ReadError);
+        }
+        paced_code(s).map_err(|_| ReadError)
     }
     fn batch_ok(&mut self) -> bool {
         let s = src();
-        if !s.health.ok() && s.state == State::Up {
-            // fail closed for the boot (alpha 2^-40: a live source does not get here)
+        if !s.adc.ok() && s.state == State::Up {
+            // fail closed for the boot: the ADC stopped converting on its channel (not a statistical verdict)
             s.state = State::Failed;
-            kprintln!("entropy: off health {:05x}", rng::sar_raw());
+            kprintln!("entropy: off adc {:05x}", rng::sar_raw());
         }
-        s.health.ok()
+        s.adc.ok()
     }
 }
 
@@ -338,6 +353,17 @@ mod rng_dump {
         codes_line(s, 9);
     }
 
+    /// The served code rate: `rngdump T <codes> <us>` for one seed's worth of codes through the same path `code` takes
+    /// (paced reads, the zero artefact skipped), IPC excluded.
+    fn timing(s: &mut Source) {
+        const CODES: u32 = 1024;
+        let t0 = crate::timebase::now_us();
+        let ok = (0..CODES).all(|_| paced_code(s).is_ok());
+        let us = crate::timebase::now_us() - t0;
+        kprintln!("rngdump T {} {} {}", CODES, us, ok as u8);
+        sent();
+    }
+
     /// True while the dump owns this pass.
     pub(super) fn poll(s: &mut Source) -> bool {
         // SAFETY: core 0's serve loop only, like `src`.
@@ -382,6 +408,7 @@ mod rng_dump {
                 unsafe { rng::set_sar_enable(false) };
                 if *hw {
                     go_live(s);
+                    timing(s);
                 }
                 kprintln!("rngdump end");
                 sent();

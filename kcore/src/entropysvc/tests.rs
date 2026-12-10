@@ -37,6 +37,13 @@ impl Host for Fake {
         self.next = self.next.wrapping_add(0x1111_1111);
         Ok(self.next)
     }
+    fn code(&mut self) -> Result<u32, ReadError> {
+        if self.fail_after.is_some_and(|n| self.reads >= n) {
+            return Err(ReadError);
+        }
+        self.reads += 1;
+        Ok(0xF0 + self.reads)
+    }
     fn batch_ok(&mut self) -> bool {
         self.batches += 1;
         self.counter_moves
@@ -59,6 +66,29 @@ fn words(m: &[u8]) -> Vec<u32> {
         Reply::Words { data } => data.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect(),
         r => panic!("{r:?}"),
     }
+}
+
+fn codes(m: &[u8]) -> Vec<u32> {
+    match decode::<Reply>(m).unwrap().1.unwrap() {
+        Reply::Codes { data } => data.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect(),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn codes_come_from_the_code_path_in_a_codes_reply_and_a_dead_adc_refuses_them() {
+    let mut s = EntropySvc::new(Fake::new());
+    assert_eq!(codes(&call(&mut s, RNG, &Request::Codes { words: 3 }).unwrap()), std::vec![0xF1, 0xF2, 0xF3]);
+    // the RNG_DATA words stay a separate reply kind
+    assert_eq!(words(&call(&mut s, RNG, &Request::Sample { words: 1 }).unwrap()).len(), 1);
+    assert_eq!(call(&mut s, 1, &Request::Codes { words: 1 }).unwrap_err(), err::EPERM);
+    s.host().counter_moves = false;
+    assert_eq!(call(&mut s, RNG, &Request::Codes { words: 2 }).unwrap_err(), err::EIO);
+    s.host().counter_moves = true;
+    s.host().fail_after = Some(s.host().reads + 1);
+    assert_eq!(call(&mut s, RNG, &Request::Codes { words: 2 }).unwrap_err(), err::EIO, "a failed read is no code");
+    s.host().state = State::Failed;
+    assert_eq!(call(&mut s, RNG, &Request::Codes { words: 1 }).unwrap_err(), err::ENODEV);
 }
 
 #[test]

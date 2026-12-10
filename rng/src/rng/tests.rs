@@ -10,11 +10,16 @@ struct Lcg {
     dead: bool,
     /// Return this constant forever while set (a stuck source).
     stuck: Option<u32>,
+    /// Uncounted words handed out (`0xA5A5_0000 | n` for the n-th), a constant while `mix_const` is set, failing while
+    /// `mix_dead` is.
+    mixes: u32,
+    mix_const: Option<u32>,
+    mix_dead: bool,
 }
 
 impl Lcg {
     fn new() -> Self {
-        Lcg { x: 1, drawn: 0, dead: false, stuck: None }
+        Lcg { x: 1, drawn: 0, dead: false, stuck: None, mixes: 0, mix_const: None, mix_dead: false }
     }
 }
 
@@ -29,6 +34,13 @@ impl Source for Lcg {
         }
         self.x = self.x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         Ok(self.x)
+    }
+    fn mix(&mut self) -> Result<u32, SourceError> {
+        if self.mix_dead {
+            return Err(SourceError::Unavailable);
+        }
+        self.mixes += 1;
+        Ok(self.mix_const.unwrap_or(0xA5A5_0000 | self.mixes))
     }
 }
 
@@ -56,16 +68,64 @@ fn the_seed_the_erasure_and_the_reseed_match_an_independent_computation() {
     r.fill(&mut a, 0).unwrap();
     assert_eq!(
         hex(&a),
-        "1af527f3d499bacd48a70f5a1a5c9806c72d1d91d0a45330905538616640cb458b24b344e7a702ff9ed25cadcc2bd3b9"
+        "7d133de26c7243c093e66f66146c463505e610e9f37d8ba3645156e81b27387acaae3e18eebdf7edaab6a9f63d1ab91a"
     );
     let mut b = [0u8; 16];
     r.fill(&mut b, 10).unwrap();
-    assert_eq!(hex(&b), "0f789fa5308e4f62ab88703a99838d78");
+    assert_eq!(hex(&b), "17a000ee104f8c9a1d9536a35e2d7094");
     assert_eq!(r.source().drawn, STARTUP_WORDS + SEED_WORDS, "no reseed yet");
     let mut c = [0u8; 8];
     r.fill(&mut c, RESEED_MS).unwrap();
-    assert_eq!(hex(&c), "82cf88f5c5c06879");
+    assert_eq!(hex(&c), "3d25cc04e1dc824b");
     assert_eq!(r.source().drawn, STARTUP_WORDS + 2 * SEED_WORDS, "the start-up test runs once");
+    assert_eq!(r.source().mixes as usize, 2 * MIX_WORDS, "mix words go into seeds only, not the start-up test");
+}
+
+#[test]
+fn a_seed_counts_512_bits_at_the_claim() {
+    assert_eq!(SEED_WORDS, 1024, "0.5 bit per code");
+    assert!(SEED_WORDS * CLAIMED_MILLIBITS as usize >= 2 * 256 * 1000);
+}
+
+#[test]
+fn good_mix_words_never_rescue_stuck_codes() {
+    let mut s = Lcg::new();
+    s.stuck = Some(0xFB);
+    let mut r = Rng::new(s);
+    assert_eq!(r.fill(&mut [0u8; 16], 0), Err(Error::Health(HealthError::Repetition)));
+    assert!(!r.is_seeded());
+    assert_eq!(r.source().mixes, 0, "the codes fail before any mix word is read");
+}
+
+#[test]
+fn a_constant_mix_word_trips_nothing_and_costs_no_counted_samples() {
+    let mut s = Lcg::new();
+    s.mix_const = Some(0xC5D5_4B59); // the static RNG_DATA of the bench's isolation probe
+    let mut r = Rng::new(s);
+    r.fill(&mut [0u8; 16], 0).unwrap();
+    assert_eq!(r.source().drawn, STARTUP_WORDS + SEED_WORDS);
+    assert_eq!(r.source().mixes as usize, MIX_WORDS);
+}
+
+#[test]
+fn the_mix_words_reach_the_seed() {
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    Rng::new(Lcg::new()).fill(&mut a, 0).unwrap();
+    let mut s = Lcg::new();
+    s.mix_const = Some(7);
+    Rng::new(s).fill(&mut b, 0).unwrap();
+    assert_ne!(a, b, "the same codes, other mix words: another seed");
+}
+
+#[test]
+fn a_failing_mix_read_throws_the_batch_away() {
+    let mut s = Lcg::new();
+    s.mix_dead = true;
+    let mut r = Rng::new(s);
+    let mut out = [0xAAu8; 8];
+    assert_eq!(r.fill(&mut out, 0), Err(Error::Source(SourceError::Unavailable)));
+    assert_eq!(out, [0; 8]);
+    assert!(!r.is_seeded());
 }
 
 #[test]
@@ -162,6 +222,9 @@ fn a_source_that_goes_stuck_after_the_startup_window_never_seeds() {
                 self.0.stuck = Some(1);
             }
             self.0.sample()
+        }
+        fn mix(&mut self) -> Result<u32, SourceError> {
+            self.0.mix()
         }
     }
     let mut r = Rng::new(Late(Lcg::new(), 0));

@@ -26,7 +26,8 @@ use lichen_rng::{Fail, Service, Source, SourceError};
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
-/// How long a call to the kernel's entropy service may take (it answers at once: 16 reads, 14 us apart).
+/// How long a call to the kernel's entropy service may take (it answers at once: 16 words, 14 us per read; codes skip the
+/// ADC's zero reads, at most 41 per code, so about 9 ms at worst).
 const ENTROPY_TIMEOUT_US: usize = 500_000;
 /// How long the serve loop waits for a request (microseconds).
 const IDLE_WAIT_US: usize = 1_000_000;
@@ -45,23 +46,48 @@ fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
     r
 }
 
-/// Raw words from the kernel's entropy service, a batch at a time: connected on first use and again after it ended.
+/// One kind of raw word, a batch at a time, and the next unread word (`MAX_WORDS` when it is used up).
+struct Batch {
+    words: [u32; entropy::MAX_WORDS as usize],
+    next: usize,
+}
+
+impl Batch {
+    const fn new() -> Self {
+        Batch { words: [0; entropy::MAX_WORDS as usize], next: entropy::MAX_WORDS as usize }
+    }
+}
+
+/// Raw words from the kernel's entropy service: the noise codes (counted) and the RNG_DATA words (mixed, uncounted), each
+/// a batch at a time; connected on first use and again after it ended.
 struct Wire {
     /// The SVC_CONNECT handle, 0 for none.
     ep: Cell<usize>,
-    /// The batch and the next unread word (`MAX_WORDS` when it is used up).
-    words: [u32; entropy::MAX_WORDS as usize],
-    next: usize,
+    codes: Batch,
+    mix: Batch,
     txn: u32,
 }
 
 impl Wire {
     const fn new() -> Self {
-        Wire { ep: Cell::new(0), words: [0; entropy::MAX_WORDS as usize], next: entropy::MAX_WORDS as usize, txn: 0 }
+        Wire { ep: Cell::new(0), codes: Batch::new(), mix: Batch::new(), txn: 0 }
     }
 
-    /// One request for a full batch.
-    fn refill(&mut self) -> Result<(), SourceError> {
+    /// The next word of one kind, refilling its batch when it is used up; a word is cleared once taken.
+    fn take(&mut self, codes: bool) -> Result<u32, SourceError> {
+        let b = if codes { &self.codes } else { &self.mix };
+        if b.next >= b.words.len() {
+            self.refill(codes)?;
+        }
+        let b = if codes { &mut self.codes } else { &mut self.mix };
+        let w = b.words[b.next];
+        b.words[b.next] = 0;
+        b.next += 1;
+        Ok(w)
+    }
+
+    /// One request for a full batch of codes (`codes`) or RNG_DATA words.
+    fn refill(&mut self, codes: bool) -> Result<(), SourceError> {
         if self.ep.get() == 0 {
             let h = abi::syscall(abi::sys::SVC_CONNECT, id::ENTROPY as usize, 0, 0);
             if h <= 0 {
@@ -71,7 +97,12 @@ impl Wire {
         }
         self.txn = self.txn.wrapping_add(1);
         let mut buf = [0u8; MSG_MAX];
-        let Ok(n) = msg::encode(&entropy::Request::Sample { words: entropy::MAX_WORDS }, self.txn, &mut buf) else {
+        let req = if codes {
+            entropy::Request::Codes { words: entropy::MAX_WORDS }
+        } else {
+            entropy::Request::Sample { words: entropy::MAX_WORDS }
+        };
+        let Ok(n) = msg::encode(&req, self.txn, &mut buf) else {
             return Err(SourceError::Unavailable);
         };
         let mut d = IpcDesc {
@@ -95,20 +126,25 @@ impl Wire {
             }
         }
         let got = buf.get(..d.out_len as usize).and_then(|m| msg::decode::<entropy::Reply>(m).ok());
-        let r = match got {
-            // a reply to another request, or a short batch, is no batch: the generator must never see a word twice or a guess
-            Some((h, Ok(entropy::Reply::Words { data })))
-                if h.txn == self.txn && data.len() == self.words.len() * 4 =>
-            {
-                for (w, c) in self.words.iter_mut().zip(data.as_chunks::<4>().0) {
+        let b = if codes { &mut self.codes } else { &mut self.mix };
+        let data = match got {
+            // a reply to another request, of the other kind, or a short batch, is no batch: the generator must never see a
+            // word twice, a guess, or a mix word counted as a code
+            Some((h, Ok(entropy::Reply::Codes { data }))) if codes && h.txn == self.txn => Some(data),
+            Some((h, Ok(entropy::Reply::Words { data }))) if !codes && h.txn == self.txn => Some(data),
+            _ => None,
+        };
+        let r = match data {
+            Some(data) if data.len() == b.words.len() * 4 => {
+                for (w, c) in b.words.iter_mut().zip(data.as_chunks::<4>().0) {
                     *w = u32::from_le_bytes(*c);
                 }
-                self.next = 0;
+                b.next = 0;
                 Ok(())
             }
             _ => Err(SourceError::Unavailable),
         };
-        // the raw words stay in no buffer but the batch, which `sample` clears word by word
+        // the raw words stay in no buffer but the batch, which `take` clears word by word
         abi::wipe(&mut buf);
         r
     }
@@ -116,13 +152,10 @@ impl Wire {
 
 impl Source for Wire {
     fn sample(&mut self) -> Result<u32, SourceError> {
-        if self.next >= self.words.len() {
-            self.refill()?;
-        }
-        let w = self.words[self.next];
-        self.words[self.next] = 0;
-        self.next += 1;
-        Ok(w)
+        self.take(true)
+    }
+    fn mix(&mut self) -> Result<u32, SourceError> {
+        self.take(false)
     }
 }
 
