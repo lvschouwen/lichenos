@@ -124,6 +124,8 @@ step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the
 ./build.sh esp32p4 sys-bench-echo # echo-svc alone: the #791 GOOD row
 step "release build: esp32p4 sys-fs-bench (#630: fs-svc with its bench self-test alone in a prod-kernel slot image)"
 ./build.sh esp32p4 sys-fs-bench
+step "release build: esp32p4 sd-absent, sd-init, sd-read (#831: the prod bundle and kernel with the card driver faking a missing or unresponsive card; bench only)"
+for m in absent init read; do ./build.sh esp32p4 sd-$m; done
 step "release build: probe-p4 (unchanged PoC, must keep building)"
 LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
 
@@ -421,6 +423,29 @@ for b in "${sk_others[@]}"; do
 done
 echo "svc-kill: only in the system bench images (kernel-sys-bench, kernel-sys-bench-echo)"
 
+step "the SD fault injection stays out of prod and every other image (#831)"
+# The injector's marker texts (kernel's `inject` module, cold code: so in the ELF and the slot image's blob, not in the loaded
+# .bin) and its symbols. Only the three sd-* bench images carry them; the others are every kernel image built.
+sf_syms='sdfault::|blkdrv::inject'
+sf_text='sdfault-inject'
+for k in kernel-sd-absent kernel-sd-init kernel-sd-read; do
+  sf_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if ! grep -Eq "$sf_syms" <<<"$sf_nm" || ! grep -aq "$sf_text" target/lichen/esp32p4/$k.slot.bin; then
+    echo "guard self-test failed: $k shows no injector symbol or text" >&2
+    exit 1
+  fi
+done
+mapfile -t sf_others < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | grep -v 'kernel-sd-')
+[ ${#sf_others[@]} -ge 10 ] || { echo "guard self-test failed: only ${#sf_others[@]} other kernel images found" >&2; exit 1; }
+for e in "${sf_others[@]}"; do
+  sf_nm=$("$NM" -C "$e")
+  if grep -Eq "$sf_syms" <<<"$sf_nm" || grep -aq "$sf_text" "$e" "${e%.elf}.bin" "${e%.elf}.slot.bin" "${e%.elf}.kcold.blob" 2>/dev/null; then
+    echo "SD fault injection in $e" >&2
+    exit 1
+  fi
+done
+echo "sd fault injection: only in kernel-sd-absent, kernel-sd-init, kernel-sd-read"
+
 step "c6-link-bench stays out of every other image (#794)"
 # The host session's glue (`c6::linkbench`, its #[inline(never)] command), the session crate and the console's reply
 # text in the loaded image. Prod and c6-dev wiring follows #793 (the link stays in the kernel, ADR-001).
@@ -562,7 +587,7 @@ done
 echo "L2 line: 128 B in prod, check-a/b, kernel-gfx-bench, kernel-c6-dev and kernel-sys-dev; 64 B only in kernel-gfx-bench-l2-64"
 
 step "the KCOLD slot image carries the blob its own descriptor names (#793)"
-for k in kernel kernel-sys-dev kernel-sys-bench kernel-sys-bench-echo kernel-kcold-bench kernel-sys-fs-bench; do
+for k in kernel kernel-sys-dev kernel-sys-bench kernel-sys-bench-echo kernel-kcold-bench kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read; do
   python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/$k.slot.bin target/lichen/esp32p4/$k.elf
 done
 
@@ -576,7 +601,7 @@ step "every kernel image is either load-ram or flash-only (#797, #803)"
 # error too. That the front door REFUSES a flash-only image is not asserted here: it refuses by size, and a marker in the
 # image for it is the follow-up #806 (prod is refused by test, v3_load_ram_test.py).
 ram_run=(kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-compositor-bench kernel-c6-dev kernel-c6-link-bench)
-flash_only=(kernel kernel-sys-fs-bench kernel-crash-test kernel-crash-test-late kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64)
+flash_only=(kernel kernel-sys-fs-bench kernel-crash-test kernel-crash-test-late kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-kcold-bench kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-sd-absent kernel-sd-init kernel-sd-read)
 in_list() { local k=$1; shift; local x; for x in "$@"; do [ "$x" = "$k" ] && return 0; done; return 1; }
 # kernel-kcold-bench.flash.elf is an intermediate (the ELF without its cold section, #793), not an image
 mapfile -t built < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | sed 's|.*/||; s|\.elf$||')
@@ -600,15 +625,15 @@ echo "image classes: ${#ram_run[@]} load-ram, ${#flash_only[@]} flash-only, each
 
 step "image check (RAM-only, inside the limits), both profiles"
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench; do
+  kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
   # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
     [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] ||
-    [ $k = kernel-sys-dev ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ] || [ $k = kernel-sys-bench-echo ] || [ $k = kernel-kcold-bench ] || [ $k = kernel-sys-fs-bench ]; then limit=(--prod); fi
+    [ $k = kernel-sys-dev ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ] || [ $k = kernel-sys-bench-echo ] || [ $k = kernel-kcold-bench ] || [ $k = kernel-sys-fs-bench ] || [[ $k == kernel-sd-* ]]; then limit=(--prod); fi
   # a slot-boot profile carries its cold code in the slot blob, not in the image (#793); it is slot-booted, so no --ram-run
-  case $k in kernel | kernel-sys-dev | kernel-sys-bench | kernel-sys-bench-echo | kernel-kcold-bench | kernel-sys-fs-bench) limit+=(--kcold) ;; esac
+  case $k in kernel | kernel-sys-dev | kernel-sys-bench | kernel-sys-bench-echo | kernel-kcold-bench | kernel-sys-fs-bench | kernel-sd-absent | kernel-sd-init | kernel-sd-read) limit+=(--kcold) ;; esac
   # Every image the bench loads by RAM must end inside the bound the ROM's RAM download leaves intact (#792, #800). The rest
   # (display/gfx-bench, sys-dev/-bench) are flashed or slot-booted; v3_load_ram_check.py refuses them
   # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. c6-dev ends under the bound: the gate, not the front door, catches its growth. crash-test(-late) are prod plus a crash hook and grow with prod; crash-test-late crossed the bound by 0x40 with #787 step 5, so both are flash-only since then (slot-booted for the #681 drills). kernel (prod) is slot-booted since #803: its table names the gfx service, which keeps the service start path (+2.9 KB) and ends it 0x808 past the bound, 0x4FF397C8; services only run from a slot, the stage copies it, so it carries --prod only and the front door refuses it as a RAM image (v3_load_ram_test.py). KCOLD (#793) may bring it back under the bound; --ram-run is then a convenience. The prod-derived c6-dev keeps the empty table and its --ram-run. kernel-c6-link-bench (#794) starts no services and needs nothing from a slot, and ends 0x190 under the bound (0x4FF38E30): it is a load-ram image with --ram-run.
@@ -631,7 +656,7 @@ python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/li
 # in the check images (a renamed vector must fail, rev-628d L1); the prod-like images have no trap_entry (#731).
 step "stack depth per image"
 for img in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test \
-  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench; do
+  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read; do
   case $img in kernel-check-a | kernel-check-b | kernel-check-c | kernel-probe-622) te=trap_entry=4096 ;; *) te= ;; esac
   python3 -I tools/stack_depth.py "$SYSROOT_BIN/llvm-objdump" target/lichen/esp32p4/$img.elf \
     kmain+trap_handler=16384 kmain1+trap_handler=8192 $te

@@ -46,6 +46,7 @@ pub mod procman;
 pub mod restart;
 pub mod ring;
 pub mod sched;
+pub mod sdfault;
 pub mod setcmd;
 pub mod settings;
 pub mod sha;

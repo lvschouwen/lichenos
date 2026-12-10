@@ -27,6 +27,12 @@ kcold = ["esp32p4"]
 # #630: the SD card driver and the block service (cold code in KCOLD, so it needs `kcold`). Prod only: the bench images that boot
 # from a slot (sys-bench, sys-dev, kcold-bench) have no fs service to serve and no room for it at the load window's edge.
 blk = ["kcold"]
+# The #831 SD fault injection (bench images only, never prod; one per image): the card driver fakes a missing card, a card
+# that never answers during init, or one that stops answering after the mount, so the real boot, block service, fs service
+# and health window run over it. check.sh keeps the marker text out of every other image.
+sd-fault-absent = ["blk"]
+sd-fault-init = ["blk"]
+sd-fault-read = ["blk"]
 # The check image's halves (#659 phase 2; bringup::PLATFORM_ROWS, PROCESS_ROWS): every row no longer fits one load
 # window. check-a: the platform rows; check-b: the process stages and the isolation harness; both after the same
 # preamble. `check` alone compiles and runs both (clippy, the guards), but its image is not loaded.

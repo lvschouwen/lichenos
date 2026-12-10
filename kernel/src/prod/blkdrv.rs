@@ -180,6 +180,8 @@ fn claim(d: &mut Driver) -> bool {
 fn step(d: &mut Driver, now: u64) {
     let (Phase::Probing(mut p), Some(h)) = (d.phase, d.host.as_mut()) else { return };
     let s = p.step(h);
+    #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
+    let s = inject::probe(s);
     match s {
         sdcard::Step::Wait(us) => {
             d.phase = Phase::Probing(p);
@@ -187,6 +189,8 @@ fn step(d: &mut Driver, now: u64) {
         }
         sdcard::Step::Ready(c) => {
             d.phase = Phase::Up(c);
+            #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
+            inject::card_up();
             d.logged = None;
             d.generation = d.generation.wrapping_add(1).max(1);
             d.sectors = c.sectors;
@@ -272,6 +276,10 @@ impl Host for Board {
         let (Phase::Up(c), Some(h), Some(b)) = (d.phase, d.host.as_mut(), d.bounce.as_ref()) else {
             return Err(IoError::Fault);
         };
+        #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
+        if inject::read_hangs() {
+            return Err(IoError::Fault);
+        }
         // SAFETY: as `buffer`.
         sdcard::read_block(h, &c, lba, b, unsafe { STAGE.get() }).map_err(|_| IoError::Fault)
     }
@@ -309,4 +317,57 @@ static SVC: Global<BlkSvc<Board>> = Global::new(BlkSvc::new(Board));
 pub(super) fn svc() -> &'static mut BlkSvc<Board> {
     // SAFETY: core 0's router and serve loop only, outside any trap; each entry takes the reference once and ends it.
     unsafe { SVC.get() }
+}
+
+/// The #831 bench fault injection: the decisions are `kcore::sdfault`'s (host-tested); this stalls like the host core's own
+/// deadlines would and reports the faked outcome, so everything above the driver is the real thing. Bench images only.
+#[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
+mod inject {
+    use super::{kprintln, sdcard, Global};
+    use lichen_kcore::sdfault::{Injector, Mode, ProbeFault};
+
+    const MODE: Mode = if cfg!(feature = "sd-fault-absent") {
+        Mode::Absent
+    } else if cfg!(feature = "sd-fault-init") {
+        Mode::HangInit
+    } else {
+        Mode::HangRead
+    };
+    /// A command timeout (platform `sdmmc`: 50 ms) and a data phase that never ends (its 250 ms floor plus the busy wait).
+    const CMD_STALL_US: u64 = 50_000;
+    const READ_STALL_US: u64 = 800_000;
+    static INJ: Global<Injector> = Global::new(Injector::new(MODE));
+
+    fn stall(us: u64) {
+        let end = crate::timebase::now_us() + us;
+        while crate::timebase::now_us() < end {}
+    }
+
+    fn inj() -> &'static mut Injector {
+        // SAFETY: core 0's serve loop only, like the driver; each caller ends its borrow before the next.
+        unsafe { INJ.get() }
+    }
+
+    pub(super) fn probe(real: sdcard::Step) -> sdcard::Step {
+        let Some(f) = inj().probe() else { return real };
+        stall(CMD_STALL_US);
+        kprintln!("sdfault-inject: probe faked");
+        sdcard::Step::Failed(match f {
+            ProbeFault::Absent => sdcard::Error::Absent,
+            ProbeFault::NotReady => sdcard::Error::NotReady,
+        })
+    }
+
+    pub(super) fn read_hangs() -> bool {
+        let hang = inj().read_hangs();
+        if hang {
+            stall(READ_STALL_US);
+            kprintln!("sdfault-inject: read hung");
+        }
+        hang
+    }
+
+    pub(super) fn card_up() {
+        inj().card_up();
+    }
 }
