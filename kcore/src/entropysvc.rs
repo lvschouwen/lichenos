@@ -30,10 +30,9 @@ pub trait Host {
     fn info(&self) -> Info;
     /// One raw word of the source (the host waits out the source's minimum read interval).
     fn sample(&mut self) -> Result<u32, ReadError>;
-    /// Called after a batch of reads: whether the source is taking in fresh noise (its liveness counter moves). `RNG_DATA` is
-    /// post-processed and looks random whether or not the ADC runs, so the words themselves cannot tell: a batch from a
-    /// source that did not move is refused (#773, review H1). The host judges over windows long enough for the counter to
-    /// move, not per batch.
+    /// Called after a batch of reads: whether the source is taking in fresh noise (its continuous health tests on the raw
+    /// noise still pass). The words themselves cannot show a dead ADC, so a batch read while the tests failed is refused
+    /// (#773, review H1).
     fn batch_ok(&mut self) -> bool;
 }
 

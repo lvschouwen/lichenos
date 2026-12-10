@@ -33,8 +33,8 @@ const LP_ADC: usize = 0x5012_7000;
 const LP_ADC_MEAS1_CTRL2: usize = LP_ADC + 0x0C;
 const LP_ADC_MEAS1_MUX: usize = LP_ADC + 0x10;
 const LPPERI_CLK_EN: usize = 0x5012_0000;
-/// LP_SYSTEM_REG_RNG_CFG_REG: bit 9 RNG_SAR_ENABLE (default 0; neither IDF nor `enable_source` sets it, `set_sar_enable` is
-/// for the bench), bits 28..16 RNG_SAR_DATA, "debug rng sar sample cnt": a counter of the ADC samples the RNG took in.
+/// LP_SYSTEM_REG_RNG_CFG_REG: bit 0 RNG_TIMER_EN (default 1), bit 9 RNG_SAR_ENABLE (default 0; neither IDF nor
+/// `enable_source` sets it, `set_sar_enable` is for the bench), bits 28..16 RNG_SAR_DATA (see `sar3_debug`).
 const RNG_CFG: usize = 0x5011_01C0;
 const RNG_SAR_ENABLE: u32 = 1 << 9;
 /// ADC_SAR1_DATA_STATUS_REG: the latest ADC1 conversion, bits 16..0 (the raw code, before the RNG's mixing).
@@ -79,58 +79,109 @@ pub fn chip_major() -> u8 {
     major_from(unsafe { read32(EFUSE_RD_MAC_SYS_2) })
 }
 
-/// The RNG's own count of ADC samples taken in (RNG_CFG bits 28..16, wraps at 13 bits). `RNG_DATA` is post-processed, so its
-/// statistics cannot show a dead ADC; this counter can: a live source's counter moves.
-pub fn sar_counter() -> u16 {
+/// RNG_CFG bits 28..16 (RNG_SAR_DATA). Not a count of ADC1 samples: the TRM (v1.0, register 22.130) calls it "the analog
+/// SAR3_CAP value, used for debugging RNG_SARADC sample count", a separate RNG-side SAR gated by RNG_SAR_ENABLE, which IDF
+/// never sets on this revision. It stays 0 with the IDF bring-up and with bit 9 set (bench 12-10): a debug read for the
+/// dump only, never a liveness signal.
+pub fn sar3_debug() -> u16 {
     // SAFETY: a read of an LP system register, valid in M-mode.
     ((unsafe { read32(RNG_CFG) } >> 16) & 0x1FFF) as u16
 }
 
-/// The latest raw ADC1 code (17 bits), the value the RNG's noise comes from, for the bench's 90B estimation.
+/// The latest raw ADC1 result (17 bits: channel bits 16..13, code bits 12..0), the noise the RNG takes in.
 pub fn sar_raw() -> u32 {
     // SAFETY: a read of the ADC's data status register, valid in M-mode once the ADC block is clocked.
     unsafe { read32(ADC_SAR1_DATA_STATUS) & 0x1_FFFF }
 }
 
-/// Whether the counter moved between two reads (any change; it wraps).
-pub const fn advanced(before: u16, after: u16) -> bool {
-    before != after
+/// The channel a raw ADC1 result was converted on (bits 16..13).
+pub const fn raw_channel(raw: u32) -> u32 {
+    (raw >> 13) & 0xF
 }
 
-/// The shortest window over which the counter is judged, in microseconds: long enough for several ADC samples at the
-/// configured trigger rate, short enough that a source that died is caught within a couple of seed batches.
-pub const LIVENESS_WINDOW_US: u64 = 1_000;
+/// The channel IDF's pattern samples: reserved channel 10, an internal voltage ("SAR ADC using internal reference voltage
+/// noise", IDF `random.rst`).
+pub const SAR_CHANNEL: u32 = 10;
 
-/// Judges the sample counter over rolling windows of at least `LIVENESS_WINDOW_US`.
+/// The data status reads 0 (channel bits only) on about 42 % of reads, in runs of 1..6, and a zero follows a zero far less
+/// often than its share: a read-timing artefact, not a noise value. Measured 12-10 (65,536 reads at the 14 us pace). So the
+/// zeros are only bounded (a stuck-at-zero ADC), and the noise tests below see the non-zero codes alone: 0xF8..0xFE around
+/// 0xFB, the most common 43.5 %, longest run 15.
+pub const ZERO_RUN_CUTOFF: u16 = 41;
+/// SP 800-90B 4.4.1 repetition count cutoff on the non-zero codes, 1 + ceil(40 / H) for H = 1 bit per code (alpha 2^-40).
+pub const RCT_CUTOFF: u16 = 41;
+/// SP 800-90B 4.4.2 adaptive proportion window and cutoff on the non-zero codes (binomial, H = 1, alpha 2^-40); the measured
+/// most common code would hit about 223 of 512.
+pub const APT_WINDOW: u16 = 512;
+pub const APT_CUTOFF: u16 = 336;
+/// SP 800-90B 4.3: the codes tested at start-up before any sample is served.
+pub const STARTUP_CODES: u16 = 1024;
+
+/// The continuous health tests on the raw ADC1 codes (the RNG's output cannot show a dead ADC, so the noise is judged where
+/// it is measurable): every result must come from `SAR_CHANNEL`, zeros may not run to `ZERO_RUN_CUTOFF`, and the non-zero
+/// codes pass the repetition count and adaptive proportion tests.
+/// A failure is sticky until `new`: the driver fails closed for the boot. With alpha 2^-40 a live source does not trip it.
 #[derive(Clone, Copy, Debug)]
-pub struct Liveness {
-    count: u16,
-    at_us: u64,
+pub struct Health {
+    zeros: u16,
+    last: u32,
+    run: u16,
+    apt_ref: u32,
+    apt_n: u16,
+    apt_hits: u16,
+    failed: bool,
 }
 
-impl Liveness {
+impl Health {
     pub const fn new() -> Self {
-        Liveness { count: 0, at_us: 0 }
+        Health { zeros: 0, last: u32::MAX, run: 0, apt_ref: 0, apt_n: 0, apt_hits: 0, failed: false }
     }
 
-    /// Start a window now (the counter read `count` at `now_us`).
-    pub fn arm(&mut self, count: u16, now_us: u64) {
-        *self = Liveness { count, at_us: now_us };
-    }
-
-    /// The counter read `count` at `now_us`: inside the current window nothing can be said yet (true: the last verdict
-    /// stands); at the window's end the counter must have moved (false when it has not), and a new window starts.
-    pub fn judge(&mut self, count: u16, now_us: u64) -> bool {
-        if now_us.saturating_sub(self.at_us) < LIVENESS_WINDOW_US {
-            return true;
+    /// Test one raw result; false once any test failed.
+    pub fn feed(&mut self, raw: u32) -> bool {
+        if self.failed {
+            return false;
         }
-        let ok = advanced(self.count, count);
-        self.arm(count, now_us);
-        ok
+        if raw_channel(raw) != SAR_CHANNEL {
+            self.failed = true;
+            return false;
+        }
+        if raw & 0x1FFF == 0 {
+            self.zeros += 1;
+            self.failed = self.zeros >= ZERO_RUN_CUTOFF;
+            return !self.failed;
+        }
+        self.zeros = 0;
+        self.run = if raw == self.last { self.run + 1 } else { 1 };
+        self.last = raw;
+        if self.apt_n == 0 {
+            self.apt_ref = raw;
+            self.apt_hits = 1;
+        } else if raw == self.apt_ref {
+            self.apt_hits += 1;
+        }
+        self.apt_n = (self.apt_n + 1) % APT_WINDOW;
+        self.failed = self.run >= RCT_CUTOFF || self.apt_hits >= APT_CUTOFF;
+        !self.failed
+    }
+
+    pub const fn ok(&self) -> bool {
+        !self.failed
+    }
+
+    /// Start-up test: `STARTUP_CODES` results from `next` through a fresh monitor; the monitor to keep using when they pass.
+    pub fn startup(mut next: impl FnMut() -> u32) -> Option<Health> {
+        let mut h = Health::new();
+        for _ in 0..STARTUP_CODES {
+            if !h.feed(next()) {
+                return None;
+            }
+        }
+        Some(h)
     }
 }
 
-impl Default for Liveness {
+impl Default for Health {
     fn default() -> Self {
         Self::new()
     }
@@ -150,9 +201,9 @@ pub unsafe fn set_sar_enable(on: bool) {
 
 /// Bench only (`rng-dump`): the registers that decide whether the ADC feeds the RNG, in a fixed order, for the log: RNG_CFG,
 /// PMU CK_POWER, CLK_TO_HP, LP_ADC FORCE_WPD_SAR, ADC CTRL, CTRL2, ARB_CTRL, DMA_CONF, SAR1_PATT_TAB1, HP SOC_CLK_CTRL2,
-/// PERI_CLK_CTRL22, PERI_CLK_CTRL23, LP_ADC MEAS1_MUX, MEAS1_CTRL2. (The analog SAR registers are not read back: a second user
-/// of the regi2c read path would cost the resident kernel an out-of-line copy of it.)
-pub fn snapshot() -> [u32; 14] {
+/// PERI_CLK_CTRL22, PERI_CLK_CTRL23, LP_ADC MEAS1_MUX, MEAS1_CTRL2, LPPERI_CLK_EN. (The analog SAR registers are not read
+/// back: a second user of the regi2c read path would cost the resident kernel an out-of-line copy of it.)
+pub fn snapshot() -> [u32; 15] {
     // SAFETY: reads of registers of this chip, valid in M-mode once the blocks are clocked.
     unsafe {
         [
@@ -170,33 +221,89 @@ pub fn snapshot() -> [u32; 14] {
             read32(PERI_CLK_CTRL23),
             read32(LP_ADC_MEAS1_MUX),
             read32(LP_ADC_MEAS1_CTRL2),
+            read32(LPPERI_CLK_EN),
         ]
     }
 }
 
-/// Bench only: experiment `step` (cumulative; `probe_undo` clears them): 1 RNG_SAR_ENABLE, 2 the ADC's DMA output enable, 3
-/// the ADC arbiter forced to the APB side and granted. None of them is in IDF's sequence: they are what could connect the ADC
-/// to the RNG if the IDF sequence alone does not.
+/// The initial code another than IDF's, for the perturbation probe: far enough from 2166 that a landed write moves the level.
+const PROBE_INITIAL_CODE: u32 = 1000;
+/// Channel 10 at 0 dB instead of 12 dB.
+const PROBE_PATTERN_0DB: u32 = 10 << 2;
+
+unsafe fn set_initial_code(code: u32) {
+    i2c_write_mask(BLK_SAR, 1, 3, 0, (code >> 8) as u8);
+    i2c_write_mask(BLK_SAR, 0, 7, 0, (code & 0xFF) as u8);
+}
+
+unsafe fn set_pattern(val: u32) {
+    let mut tab = read32(ADC_SAR1_PATT_TAB1);
+    for item in 0..4 {
+        tab = patt_tab_set(tab, item, val);
+    }
+    write32(ADC_SAR1_PATT_TAB1, tab);
+}
+
+/// Bench only: does the analog configuration land? Step 1 initial code 1000, 2 attenuation 0 dB (code back), 3 ENT 0
+/// (attenuation back). If the codes do not move with a step, that analog-I2C write never reached the SAR.
 ///
 /// # Safety
-/// Core 0; read-modify-writes of single bits of RNG_CFG, ADC DMA_CONF and ARB_CTRL.
-pub unsafe fn probe_step(step: u8) {
+/// Core 0, after `enable_source`; `perturb_undo` puts IDF's values back.
+pub unsafe fn perturb(step: u8) {
     match step {
-        1 => modify32(RNG_CFG, 0, RNG_SAR_ENABLE),
-        2 => modify32(ADC_DMA_CONF, 0, 1 << 31),
-        3 => modify32(ADC_ARB_CTRL, 0, (1 << 5) | (1 << 2)),
+        1 => set_initial_code(PROBE_INITIAL_CODE),
+        2 => {
+            set_initial_code(SAR_INITIAL_CODE);
+            set_pattern(PROBE_PATTERN_0DB);
+        }
+        3 => {
+            set_pattern(PATTERN);
+            i2c_write_mask(BLK_SAR, 9, 4, 4, 0);
+        }
         _ => {}
     }
 }
 
-/// Bench only: put back what `probe_step` changed.
+/// Bench only: IDF's analog values again (initial code 2166, 12 dB, ENT 1).
 ///
 /// # Safety
-/// As `probe_step`.
-pub unsafe fn probe_undo() {
-    modify32(RNG_CFG, RNG_SAR_ENABLE, 0);
-    modify32(ADC_DMA_CONF, 1 << 31, 0);
-    modify32(ADC_ARB_CTRL, (1 << 5) | (1 << 2), 0);
+/// As `perturb`.
+pub unsafe fn perturb_undo() {
+    set_initial_code(SAR_INITIAL_CODE);
+    set_pattern(PATTERN);
+    i2c_write_mask(BLK_SAR, 9, 4, 4, 1);
+}
+
+/// `isolate` mask bits: the RNG's timer (RNG_CFG bit 0), RC_FAST's gate to the RNG (LPPERI_CK_EN_RNG, bit 16), the ADC1
+/// conversion trigger (ADC CTRL2 timer_en, bit 24).
+pub const ISO_TIMER: u8 = 1;
+pub const ISO_RC_FAST: u8 = 2;
+pub const ISO_ADC: u8 = 4;
+/// All three on: the state `enable_source` leaves.
+pub const ISO_ALL: u8 = 7;
+
+/// The register writes for one `isolate` mask: (address, bit, on), in order.
+pub const fn isolate_bits(mask: u8) -> [(usize, u32, bool); 3] {
+    [
+        (RNG_CFG, 1, mask & ISO_TIMER != 0),
+        (LPPERI_CLK_EN, 1 << 16, mask & ISO_RC_FAST != 0),
+        (ADC_CTRL2, 1 << 24, mask & ISO_ADC != 0),
+    ]
+}
+
+/// Bench only: which noise input reaches RNG_DATA? Each source on or off by `mask`; TRM 36.4: with none, the register is
+/// pseudo-random only. `isolate(ISO_ALL)` restores the bring-up's state.
+///
+/// # Safety
+/// Core 0, after `enable_source`; single bits of RNG_CFG, LPPERI_CLK_EN and ADC CTRL2.
+pub unsafe fn isolate(mask: u8) {
+    for (addr, bit, on) in isolate_bits(mask) {
+        if on {
+            modify32(addr, 0, bit);
+        } else {
+            modify32(addr, bit, 0);
+        }
+    }
 }
 
 /// Bring the SAR ADC entropy source up (IDF `bootloader_random_enable`, same order). Core 0 only, once per boot, with the analog
@@ -227,14 +334,9 @@ pub unsafe fn enable_source() {
     // SAR ADC analog side: DTEST 0, ENT 1 (adc_ll_regi2c_init), then the initial code (high nibble, low byte)
     i2c_write_mask(BLK_SAR, 9, 3, 0, 0);
     i2c_write_mask(BLK_SAR, 9, 4, 4, 1);
-    i2c_write_mask(BLK_SAR, 1, 3, 0, (SAR_INITIAL_CODE >> 8) as u8);
-    i2c_write_mask(BLK_SAR, 0, 7, 0, (SAR_INITIAL_CODE & 0xFF) as u8);
+    set_initial_code(SAR_INITIAL_CODE);
     // pattern table: items 0..3 of ADC1's first register all channel 10 at 12 dB, one item long
-    let mut tab = read32(ADC_SAR1_PATT_TAB1);
-    for item in 0..4 {
-        tab = patt_tab_set(tab, item, PATTERN);
-    }
-    write32(ADC_SAR1_PATT_TAB1, tab);
+    set_pattern(PATTERN);
     modify32(ADC_CTRL, 0xF << 14, 0); // sar1_patt_len = 1 - 1
                                       // the digital controller drives ADC1 (`adc_ll_set_controller(DIG)`), powered on by software
     modify32(LP_ADC_MEAS1_MUX, 0, 1 << 31);
@@ -292,24 +394,96 @@ mod tests {
         assert_eq!(patt_tab_set(0xFF00_0000, 0, v) >> 24, 0xFF, "bits above the table are not touched");
     }
 
-    #[test]
-    fn a_counter_that_stays_put_is_a_dead_source() {
-        assert!(!advanced(5, 5));
-        assert!(advanced(5, 6));
-        assert!(advanced(0x1FFF, 0), "a wrap is movement");
+    /// Codes shaped like the bench's (12-10): channel 10, code 0 about 42 %, else 0xFA..0xFD; a small LCG picks them.
+    fn bench_like(n: usize) -> impl Iterator<Item = u32> {
+        let mut x: u32 = 12345;
+        (0..n).map(move |_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let r = (x >> 16) % 100;
+            0x14000 | if r < 42 { 0 } else { 0xFA + (r % 4) }
+        })
     }
 
     #[test]
-    fn the_counter_is_judged_per_window_not_per_batch() {
-        let mut l = Liveness::new();
-        l.arm(100, 0);
-        assert!(l.judge(100, 10), "inside the window: no verdict yet, the last one stands");
-        assert!(l.judge(100, LIVENESS_WINDOW_US - 1));
-        assert!(!l.judge(100, LIVENESS_WINDOW_US), "a full window with no movement: dead");
-        // the window restarts at the verdict
-        assert!(l.judge(100, LIVENESS_WINDOW_US + 5));
-        assert!(l.judge(107, 2 * LIVENESS_WINDOW_US), "moved: alive");
-        assert!(!l.judge(107, 3 * LIVENESS_WINDOW_US));
+    fn a_live_adc_passes_although_the_rng_sar_debug_field_stays_zero() {
+        // the bench source: RNG_CFG 28..16 read 0 throughout, the codes varied; the old counter check called it dead
+        let mut codes = bench_like(STARTUP_CODES as usize + 100_000);
+        let mut h = Health::startup(|| codes.next().unwrap()).expect("start-up passes");
+        assert!(codes.all(|c| h.feed(c)));
+        assert!(h.ok());
+    }
+
+    #[test]
+    fn a_stuck_adc_fails_the_repetition_count_test_and_stays_failed() {
+        let mut h = Health::new();
+        assert!((1..RCT_CUTOFF).all(|_| h.feed(0x14000)), "a run below the cutoff passes");
+        assert!(!h.feed(0x14000), "the cutoff-th repeat fails");
+        assert!(!h.feed(0x140FB) && !h.ok(), "sticky");
+        assert!(Health::startup(|| 0x140FB).is_none());
+        assert!(Health::startup(|| 0).is_none(), "an unpowered or unclocked ADC: all zero");
+        assert!(Health::startup(|| 0x14000).is_none(), "converting, but only zeros");
+    }
+
+    #[test]
+    fn a_noise_free_code_between_the_zeros_fails() {
+        // the zeros are a read artefact: 0, X, 0, X... is a constant code, and the repetition count sees it
+        let mut i = 0u32;
+        assert!(Health::startup(|| {
+            i += 1;
+            if i.is_multiple_of(2) {
+                0x14000
+            } else {
+                0x140FB
+            }
+        })
+        .is_none());
+        // zeros between varying codes are fine, up to the zero-run cutoff
+        let mut h = Health::new();
+        assert!((1..ZERO_RUN_CUTOFF).all(|_| h.feed(0x14000)) && h.feed(0x140FA) && h.feed(0x140FB));
+        assert!((1..ZERO_RUN_CUTOFF).all(|_| h.feed(0x14000)));
+        assert!(!h.feed(0x14000), "the cutoff-th zero fails");
+    }
+
+    #[test]
+    fn a_code_from_another_channel_fails_at_once() {
+        let mut h = Health::new();
+        assert!(h.feed(0x14000));
+        assert!(!h.feed(0x0_00FB), "channel 0");
+        assert!(!Health::new().feed(0x1_E000 | 0xFB), "channel 15");
+        assert_eq!(raw_channel(0x140FB), SAR_CHANNEL);
+    }
+
+    #[test]
+    fn one_code_dominating_a_window_fails_the_adaptive_proportion_test() {
+        // the reference code on 2 of every 3 non-zero codes, never 41 in a row: only the APT catches it
+        let mut h = Health::new();
+        let mut i = 0u32;
+        let ok = (0..APT_WINDOW).all(|_| {
+            i += 1;
+            h.feed(if i.is_multiple_of(3) { 0x140FC } else { 0x140FB })
+        });
+        assert!(!ok && !h.ok(), "~341 of 512 >= {APT_CUTOFF}");
+        // the same mix at one in two stays under the cutoff, and zeros between them do not count
+        let mut h = Health::new();
+        let mix = |i: u32| match i % 4 {
+            0 => 0x140FB,
+            2 => 0x140FC,
+            _ => 0x14000,
+        };
+        assert!((0..8 * APT_WINDOW as u32).all(|i| h.feed(mix(i))));
+    }
+
+    #[test]
+    fn isolation_masks_name_each_source_once() {
+        let all = isolate_bits(ISO_ALL);
+        assert!(all.iter().all(|b| b.2));
+        assert!(isolate_bits(0).iter().all(|b| !b.2));
+        assert_eq!(isolate_bits(ISO_TIMER).map(|b| b.2), [true, false, false]);
+        assert_eq!(isolate_bits(ISO_RC_FAST).map(|b| b.2), [false, true, false]);
+        assert_eq!(isolate_bits(ISO_ADC).map(|b| b.2), [false, false, true]);
+        assert_eq!(all[0], (RNG_CFG, 1, true));
+        assert_eq!(all[1], (LPPERI_CLK_EN, 1 << 16, true));
+        assert_eq!(all[2], (ADC_CTRL2, 1 << 24, true));
     }
 
     #[test]

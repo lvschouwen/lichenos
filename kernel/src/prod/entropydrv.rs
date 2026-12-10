@@ -27,12 +27,13 @@ struct Source {
     chip_major: u8,
     /// `timebase::now_us` of the last register read: the next may not come sooner than `MIN_READ_INTERVAL_US` after it.
     last_read_us: u64,
-    /// The sample counter judged over rolling windows: a source whose ADC stopped is caught here (the words cannot show it).
-    live: rng::Liveness,
+    /// The continuous health tests on the raw ADC1 codes, one code per served word: a source whose ADC stopped or stuck is
+    /// caught here (the words cannot show it).
+    health: rng::Health,
 }
 
 static SRC: Global<Source> =
-    Global::new(Source { state: State::Down, chip_major: 0, last_read_us: 0, live: rng::Liveness::new() });
+    Global::new(Source { state: State::Down, chip_major: 0, last_read_us: 0, health: rng::Health::new() });
 
 fn src() -> &'static mut Source {
     // SAFETY: core 0's serve loop and router only, outside any trap; every caller ends its borrow before the next.
@@ -76,19 +77,23 @@ fn enable_hw(s: &mut Source) -> bool {
     true
 }
 
-/// After the hardware is up: the source counts as `Up` only if its sample counter moves. RNG_DATA is post-processed (pseudo-random
-/// without the ADC), so this, not the words, is what shows a dead source (review H1).
+/// After the hardware is up: the source counts as `Up` only if the ADC1 codes pass the SP 800-90B start-up tests (#773: the
+/// RNG_CFG field once judged here is a separate SAR's debug value, 0 on a live source). `RNG_DATA` is post-processed, so its
+/// words cannot show a dead ADC; the codes can.
 fn go_live(s: &mut Source) {
-    let c0 = rng::sar_counter();
-    wait_us(2_000);
-    let c1 = rng::sar_counter();
-    if rng::advanced(c0, c1) {
-        s.live.arm(c1, crate::timebase::now_us());
-        s.state = State::Up;
-        kprintln!("entropy: up {} {}>{}", s.chip_major, c0, c1);
-    } else {
-        s.state = State::Failed;
-        kprintln!("entropy: off sar {}", c0);
+    match rng::Health::startup(|| {
+        pace(s);
+        rng::sar_raw()
+    }) {
+        Some(h) => {
+            s.health = h;
+            s.state = State::Up;
+            kprintln!("entropy: up {} {:05x}", s.chip_major, rng::sar_raw());
+        }
+        None => {
+            s.state = State::Failed;
+            kprintln!("entropy: off adc {:05x}", rng::sar_raw());
+        }
     }
 }
 
@@ -125,11 +130,18 @@ impl Host for Board {
         if s.state != State::Up {
             return Err(ReadError);
         }
-        Ok(paced_read(s))
+        let w = paced_read(s);
+        s.health.feed(rng::sar_raw());
+        Ok(w)
     }
     fn batch_ok(&mut self) -> bool {
         let s = src();
-        s.live.judge(rng::sar_counter(), crate::timebase::now_us())
+        if !s.health.ok() && s.state == State::Up {
+            // fail closed for the boot (alpha 2^-40: a live source does not get here)
+            s.state = State::Failed;
+            kprintln!("entropy: off health {:05x}", rng::sar_raw());
+        }
+        s.health.ok()
     }
 }
 
@@ -144,13 +156,17 @@ pub(super) fn svc() -> &'static mut EntropySvc<Board> {
 /// goes on. ENTROPY stays `Down` for the whole dump (the rng process gets no samples while the bench measures), and goes `Up` (or
 /// `Failed`) only at its end.
 /// - `A`: words with the source NOT brought up: the register alone (what a boot without our bring-up would give).
-/// - `B`: the bring-up done, `RNG_SAR_ENABLE` clear (what prod runs). `rngdump B c=<sar counter>` heads each line of 8 words.
-/// - `S1`: raw ADC1 codes with the sample counter, `<counter> <code>` pairs, for SP 800-90B on the codes themselves.
-/// - `C`, `S2`: the same with `RNG_SAR_ENABLE` set, to see whether that bit changes the stream or the counter.
+/// - `B`: the bring-up done, `RNG_SAR_ENABLE` clear (what prod runs). `rngdump B c=<RNG_CFG 28..16>` heads each line of 8 words.
+/// - `S1`: raw ADC1 codes with RNG_CFG 28..16 (`rng::sar3_debug`), `<field> <code>` pairs, for SP 800-90B on the codes themselves.
+/// - `C`, `S2`: the same with `RNG_SAR_ENABLE` set, to see whether that bit changes the stream or the field.
+/// - Between `A` and `B`, `probe`: the analog perturbation (`P`), the registers (`R`, `R2`), the source isolation (`I`, `IB`,
+///   `IC`).
+///
 /// All values are hex; the dump ends with `rngdump end`.
 #[cfg(feature = "rng-dump")]
 mod rng_dump {
     use super::*;
+    use crate::kprint;
 
     /// Wait until the line just printed has left the UART. The console's ring buffer is small and a dump line is long: without
     /// this the dump outruns 115200 baud, the ring overflows and bytes are lost (the f4d466e9 bench run). A line takes about
@@ -174,7 +190,7 @@ mod rng_dump {
         kprintln!(
             "rngdump {} c={:04x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
             tag,
-            rng::sar_counter(),
+            rng::sar3_debug(),
             w[0],
             w[1],
             w[2],
@@ -191,7 +207,7 @@ mod rng_dump {
         let mut p = [(0u16, 0u32); 8];
         for x in p.iter_mut() {
             pace(s);
-            *x = (rng::sar_counter(), rng::sar_raw());
+            *x = (rng::sar3_debug(), rng::sar_raw());
         }
         kprintln!(
             "rngdump {} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x}",
@@ -202,57 +218,124 @@ mod rng_dump {
         sent();
     }
 
-    /// What connects the ADC to the RNG: the key registers right after the IDF-order bring-up, then experiments applied one more
-    /// each time (RNG_SAR_ENABLE, the ADC's DMA enable, the arbiter), with the sample counter and eight raw codes after each.
-    /// `rngdump R <step> <9 registers>`, `R2 <step> <5 more>`, `rngdump P <step> <counter0> <counter1> <8 codes>`; the experiments are undone after.
-    fn probe(s: &mut Source) {
-        for step in 0..4u8 {
-            // SAFETY: core 0; bench image only; single bits, put back by `probe_undo` below.
-            unsafe { rng::probe_step(step) };
-            wait_us(5_000);
-            let c0 = rng::sar_counter();
-            let mut codes = [0u32; 8];
-            for x in codes.iter_mut() {
-                pace(s);
-                *x = rng::sar_raw();
+    /// Eight raw ADC1 codes, paced, on one `rngdump P <step> <sar3> <codes>` line.
+    fn codes_line(s: &mut Source, step: u8) {
+        let mut c = [0u32; 8];
+        for x in c.iter_mut() {
+            pace(s);
+            *x = rng::sar_raw();
+        }
+        kprintln!(
+            "rngdump P {} {:04x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x}",
+            step,
+            rng::sar3_debug(),
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+            c[5],
+            c[6],
+            c[7]
+        );
+        sent();
+    }
+
+    /// Words per isolation mask for the per-bit statistics.
+    const ISO_WORDS: u32 = 4096;
+
+    /// The RNG words under one isolation mask: 16 consecutive words, then over `ISO_WORDS` words how many equalled their
+    /// predecessor and each bit's count of ones (`rngdump IB <mask> <repeats> <bits 0..15>`, `IC` bits 16..31).
+    fn iso_lines(s: &mut Source, mask: u8) {
+        for _ in 0..2 {
+            let mut w = [0u32; 8];
+            for x in w.iter_mut() {
+                *x = paced_read(s);
             }
-            wait_us(3_000);
-            let c1 = rng::sar_counter();
-            let r = rng::snapshot();
             kprintln!(
-                "rngdump P {} {:04x} {:04x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x} {:05x}",
-                step,
-                c0,
-                c1,
-                codes[0],
-                codes[1],
-                codes[2],
-                codes[3],
-                codes[4],
-                codes[5],
-                codes[6],
-                codes[7]
+                "rngdump I {} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                mask,
+                w[0],
+                w[1],
+                w[2],
+                w[3],
+                w[4],
+                w[5],
+                w[6],
+                w[7]
             );
-            sent();
-            kprintln!(
-                "rngdump R {} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
-                step,
-                r[0],
-                r[1],
-                r[2],
-                r[3],
-                r[4],
-                r[5],
-                r[6],
-                r[7],
-                r[8]
-            );
-            sent();
-            kprintln!("rngdump R2 {} {:08x} {:08x} {:08x} {:08x} {:08x}", step, r[9], r[10], r[11], r[12], r[13]);
             sent();
         }
+        let (mut ones, mut repeats, mut last) = ([0u16; 32], 0u32, paced_read(s));
+        for _ in 0..ISO_WORDS {
+            let w = paced_read(s);
+            repeats += (w == last) as u32;
+            last = w;
+            for (i, n) in ones.iter_mut().enumerate() {
+                *n += ((w >> i) & 1) as u16;
+            }
+        }
+        for (tag, half) in [("IB", &ones[..16]), ("IC", &ones[16..])] {
+            kprint!("rngdump {} {} {}", tag, mask, repeats);
+            for n in half {
+                kprint!(" {:03x}", n);
+            }
+            kprintln!("");
+            sent();
+        }
+    }
+
+    /// What reaches the RNG (#773). First the analog writes: the codes after each `rng::perturb` step (initial code, 0 dB, ENT
+    /// off) must move if the regi2c writes land. Then source isolation: RNG_DATA under each on/off mix of the RNG timer,
+    /// RC_FAST's gate and the ADC trigger; with all off TRM 36.4 promises only pseudo-random words, so a register that turns
+    /// static or changes its bit statistics there, and back with the ADC alone, shows which input it mixes. Restored after.
+    fn probe(s: &mut Source) {
+        for step in 0..4u8 {
+            // SAFETY: core 0, after `enable_source`; bench image only; `perturb_undo` below puts IDF's values back.
+            unsafe { rng::perturb(step) };
+            wait_us(5_000);
+            // about half the reads are the zero artefact: 32 codes per step
+            for _ in 0..4 {
+                codes_line(s, step);
+            }
+        }
         // SAFETY: as above.
-        unsafe { rng::probe_undo() };
+        unsafe { rng::perturb_undo() };
+        let r = rng::snapshot();
+        kprintln!(
+            "rngdump R {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            r[6],
+            r[7]
+        );
+        sent();
+        kprintln!(
+            "rngdump R2 {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+            r[8],
+            r[9],
+            r[10],
+            r[11],
+            r[12],
+            r[13],
+            r[14]
+        );
+        sent();
+        for mask in (0..=rng::ISO_ALL).rev() {
+            // SAFETY: core 0, after `enable_source`; bench image only; `isolate(ISO_ALL)` below restores the bring-up's state.
+            unsafe { rng::isolate(mask) };
+            wait_us(5_000);
+            iso_lines(s, mask);
+        }
+        // SAFETY: as above.
+        unsafe { rng::isolate(rng::ISO_ALL) };
+        wait_us(5_000);
+        // the ADC runs again (step 9: after the isolation)
+        codes_line(s, 9);
     }
 
     /// True while the dump owns this pass.
