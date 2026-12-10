@@ -151,10 +151,10 @@ fn a_write_protected_card_mounts_reads_and_refuses_writes_as_read_only() {
 }
 
 #[test]
-fn a_foreign_medium_is_reported_not_mounted() {
+fn a_blank_medium_is_reported_not_mounted() {
     let mut token = MountToken::new();
     let r = B::mount(Disk::blank(SECTORS), &mut token);
-    assert_eq!(r.err(), Some(MountError::Unrecognised));
+    assert_eq!(r.err(), Some(MountError::Blank));
 }
 
 #[test]

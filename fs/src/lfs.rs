@@ -117,16 +117,21 @@ impl<'m, D: BlockDevice, const FILES: usize> LfsBackend<'m, D, FILES> {
 }
 
 /// What the first two blocks say. The superblock's name entry carries "littlefs" at byte 8 of a metadata block, in
-/// either block of the root pair (one may be mid-update).
-fn claims_littlefs<D: BlockDevice>(store: &mut Store<D>) -> Result<bool, MountError> {
-    let mut sector = [0u8; SECTOR];
+/// either block of the root pair (one may be mid-update). Neither: `Blank` when the first sector is all zero (or all
+/// 0xFF, an erased flash) and `Foreign` otherwise.
+fn probe<D: BlockDevice>(store: &mut Store<D>) -> Result<(), MountError> {
+    let (mut sector, mut first) = ([0u8; SECTOR], [0u8; SECTOR]);
     for block in 0..2 {
         store.read(block, 0, &mut sector).map_err(|_| MountError::Failed(FsError::Io))?;
         if &sector[8..16] == b"littlefs" {
-            return Ok(true);
+            return Ok(());
+        }
+        if block == 0 {
+            first = sector;
         }
     }
-    Ok(false)
+    let uniform = |b: u8| first.iter().all(|x| *x == b);
+    Err(if uniform(0) || uniform(0xFF) { MountError::Blank } else { MountError::Foreign })
 }
 
 fn lfs_path(path: &str) -> Result<&[u8], FsError> {
@@ -141,9 +146,7 @@ impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for LfsBackend<'
     /// The token is FAT's (the seam's); LittleFS keeps its state in the backend.
     fn mount(dev: D, _token: &'m mut MountToken) -> Result<Self, MountError> {
         let mut store = Store::new(dev);
-        if !claims_littlefs(&mut store)? {
-            return Err(MountError::Unrecognised);
-        }
+        probe(&mut store)?;
         match Volume::mount(store) {
             Ok(vol) => Ok(Self { vol }),
             Err(Error::Io) => Err(MountError::Failed(FsError::Io)),

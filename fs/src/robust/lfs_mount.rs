@@ -94,16 +94,16 @@ fn populated() -> Disk {
 }
 
 #[test]
-fn blank_and_foreign_media_are_unrecognised_and_untouched() {
+fn blank_and_foreign_media_are_reported_apart_and_untouched() {
     let d = Disk::blank(SECTORS);
-    assert_eq!(session::<Lfs, _>(&d, |_| ()).err(), Some(MountError::Unrecognised));
+    assert_eq!(session::<Lfs, _>(&d, |_| ()).err(), Some(MountError::Blank));
     assert_eq!(untouched(&d), Ok(false));
 
     // junk in the first sector
     let junk = Disk::blank(SECTORS);
     junk.poke(0, |s| s.copy_from_slice(&pat(5, SECTOR)));
     junk.poke(SECTOR * 9, |s| s.fill(0xC3));
-    assert_eq!(session::<Lfs, _>(&junk, |_| ()).err(), Some(MountError::Unrecognised));
+    assert_eq!(session::<Lfs, _>(&junk, |_| ()).err(), Some(MountError::Foreign));
     assert_eq!(untouched(&junk), Ok(false));
 
     // an erased (all 0xFF) medium
@@ -111,13 +111,14 @@ fn blank_and_foreign_media_are_unrecognised_and_untouched() {
     for s in 0..SECTORS {
         erased.poke(s * SECTOR, |b| b.fill(0xFF));
     }
+    assert_eq!(session::<Lfs, _>(&erased, |_| ()).err(), Some(MountError::Blank));
     assert_eq!(untouched(&erased), Ok(false));
 
     // a FAT volume is foreign to LittleFS
     let fat = Disk::blank(SECTORS);
     crate::format(fat.clone()).expect("fat format");
     let fat = fat.fork(); // fresh counters: the format's own writes are not the mount's
-    assert_eq!(session::<Lfs, _>(&fat, |_| ()).err(), Some(MountError::Unrecognised));
+    assert_eq!(session::<Lfs, _>(&fat, |_| ()).err(), Some(MountError::Foreign));
     assert_eq!(untouched(&fat), Ok(false));
 }
 
