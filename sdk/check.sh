@@ -68,6 +68,18 @@ sed -i "s|path = \"../lichen-sdk\"|path = \"$PWD/lichen-sdk\"|" "$tmp/app/Cargo.
 trap 'rm -rf -- "$tmp"' EXIT # the sources were only a build input (#820)
 pack "$PWD/target/oot"
 
+step "a fresh app from new-app.sh, in a temp directory outside the repo (the documented path, #627)"
+fresh=$(mktemp -d)
+trap 'rm -rf -- "$tmp" "$fresh"' EXIT
+./new-app.sh "$fresh/extapp" extapp > /dev/null
+(cd "$fresh/extapp" && CARGO_TARGET_DIR="$OLDPWD/target/fresh" cargo build --offline -q --release)
+fout=$PWD/target/fresh/$TARGET/release
+"$SYSROOT_BIN/llvm-objcopy" -O binary "$fout/extapp" "$fout/extapp.bin"
+cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- "$fout/extapp" "$fout/extapp.bin" -o "$fout/extapp.manifest"
+(cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
+  "sdk/target/fresh/$TARGET/release/extapp" "sdk/target/fresh/$TARGET/release/extapp.bin")
+bash -n new-app.sh
+
 step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
 python3 -I ../tools/check_licences.py
 (cd examples && python3 -I ../../tools/check_licences.py)

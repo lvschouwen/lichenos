@@ -10,7 +10,14 @@ Rust-first, `no_std`. Everything lives in `v3/sdk/`, its own Cargo workspace wit
 
 ## Writing an app
 
-Copy `sdk/examples`, point the `lichen-sdk` path at the SDK, keep `.cargo/config.toml` (target and linker script) and `rust-toolchain.toml`, and build with plain `cargo build --release`.
+From a fresh directory, outside any repository (#627):
+
+```sh
+sdk/new-app.sh ~/work/myapp myapp          # [--sdk <path to sdk/lichen-sdk>] when the SDK lives elsewhere
+cd ~/work/myapp && cargo build --release   # target and linker script come from .cargo/config.toml and the SDK
+```
+
+The script writes `Cargo.toml` (its own workspace, `lichen-sdk` by path), `rust-toolchain.toml` (the repo's pin), `.cargo/config.toml` and a `src/main.rs` with the manifest below; the image is `target/riscv32imac-unknown-none-elf/release/myapp`. Check it with `lichen-pack` (see "Building and loading addresses"). `sdk/check.sh` runs exactly this into a temp directory, builds it, packs it and loads it with the kernel's ELF loader, so these instructions cannot rot. By hand: copy `sdk/examples`, point the `lichen-sdk` path at the SDK, keep `.cargo/config.toml` and `rust-toolchain.toml`.
 
 ```rust
 #![no_std]
