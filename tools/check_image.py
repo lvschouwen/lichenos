@@ -282,6 +282,57 @@ def _scan_module():
     return mod
 
 
+def _kcold_data_allowed(d: bytes, raw) -> tuple:
+    """(jump-table ranges, entry address -> symbol) from the symbol table. A jump table (`.LJTI*`) of a cold function holds
+    absolute addresses of that function's own blocks; only the cold code's indexed jump reads it. `__kcold_entry_*` are the
+    cold entries, each named by one `#[used]` pointer (kcold_fn!) that keeps the symbol alive."""
+    syms = []  # (value, name, section index)
+    for typ, off, size, link in ((r[1], r[4], r[5], r[6]) for r in raw):
+        if typ != 2:
+            continue
+        stroff = raw[link][4]
+        for i in range(size // 16):
+            st_name, st_value, _sz, _info, _oth, shndx = struct.unpack_from("<IIIBBH", d, off + 16 * i)
+            syms.append((st_value, d[stroff + st_name:d.index(b"\0", stroff + st_name)], shndx))
+    tables, entries = [], {}
+    for value, name, shndx in syms:
+        if name.startswith(b"__kcold_entry_"):
+            entries[value] = name.decode()
+        elif name.startswith(b".LJTI"):
+            later = [v for v, _n, x in syms if x == shndx and v > value]
+            end = min(later) if later else raw[shndx][3] + raw[shndx][5]
+            tables.append((value, end))
+    return tables, entries
+
+
+def check_kcold_data(d: bytes) -> list[str]:
+    """#829: no resident data section holds a KCOLD address except what the design puts there: the cold functions' own jump
+    tables, and one `#[used]` keep-alive pointer per cold entry. Anything else (a function pointer, a vtable, a fmt Debug
+    impl pulled into KCOLD by a name glob) reaches cold code without the call table's NotReady check. Fail closed: a word
+    that cannot be explained is a finding."""
+    shoff, = struct.unpack_from("<I", d, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x2E)
+    raw = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
+    names = raw[shstrndx][4]
+    scan_words = _scan_module().scan_words
+    tables, entries = _kcold_data_allowed(d, raw)
+    kept, errs = set(), []
+    for sh_name, typ, flags, addr, off, size, *_ in raw:
+        name = d[names + sh_name:d.index(b"\0", names + sh_name)]
+        # PROGBITS, ALLOC, not EXECINSTR; the cold section and anything linked inside KCOLD is the cold side itself
+        if typ != 1 or not flags & SHF_ALLOC or flags & 4 or not size or KCOLD_BASE <= addr < KCOLD_BASE + KCOLD_LEN:
+            continue
+        for at, v in scan_words(d[off:off + size], addr, KCOLD_BASE, KCOLD_BASE + KCOLD_LEN):
+            if any(lo <= at < hi for lo, hi in tables):
+                continue
+            if v in entries and v not in kept:
+                kept.add(v)  # the keep-alive pointer; a second word naming the same entry is a real reference
+                continue
+            what = f"the entry {entries[v]}" if v in entries else "cold code"
+            errs.append(f"kcold: {name.decode()} at {at:#x} holds {v:#x}, an address in {what}: resident data must not name KCOLD (use the call table)")
+    return errs
+
+
 def check_kcold_calls(d: bytes) -> list[str]:
     """#793: no instruction outside `.text.kcold` calls an address in KCOLD directly (tools/kcold_scan.py). The only road in is
     the call table, whose NotReady check is what makes a call before the install (or in a load-ram boot) safe."""
@@ -408,7 +459,7 @@ def main(argv: list[str]) -> int:
             b = f.read()
         with open(argv[1], "rb") as f:
             e = f.read()
-            errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold) + check_bin_bytes(b, ram_run, flash_only) + check_kcold_bytes(e, kcold) + check_kcold_calls(e)
+            errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold) + check_bin_bytes(b, ram_run, flash_only) + check_kcold_bytes(e, kcold) + check_kcold_calls(e) + check_kcold_data(e)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
             load = bin_load_bytes(b)
     except (OSError, ValueError, struct.error) as e:

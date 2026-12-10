@@ -113,3 +113,39 @@ class ImageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DataTests(unittest.TestCase):
+    """#829: resident data holding a KCOLD address (hand-built ELFs; the failing fixtures first)."""
+
+    RO = 0x4FF30000
+
+    def elf(self, rodata, symbols=(), cold=b"\0\0\0\0"):
+        return mini_elf({b".text": (PC, jal(1, 8), 6), b".rodata": (self.RO, rodata, 2), b".text.kcold": (LO, cold, 6)}, symbols)
+
+    def test_a_function_pointer_into_kcold_in_rodata_fails_the_image_check(self):
+        errs = ci.check_kcold_data(self.elf(w(1) + w(LO + 0x40)))
+        self.assertEqual(len(errs), 1)
+        self.assertIn(f"{self.RO + 4:#x}", errs[0])
+        self.assertIn("resident data", errs[0])
+
+    def test_scan_words_finds_aligned_words_only_inside_the_region(self):
+        self.assertEqual(ks.scan_words(w(LO - 4) + w(LO) + w(HI - 4) + w(HI), self.RO, LO, HI), [(self.RO + 4, LO), (self.RO + 8, HI - 4)])
+
+    def test_data_without_a_kcold_address_passes(self):
+        self.assertEqual(ci.check_kcold_data(self.elf(w(PC) + w(0x1234))), [])
+
+    def test_a_cold_functions_jump_table_passes_but_a_word_after_it_does_not(self):
+        syms = [(b".LJTI1_0", self.RO), (b"after", self.RO + 8)]
+        self.assertEqual(ci.check_kcold_data(self.elf(w(LO + 4) + w(LO + 8) + w(5), syms)), [])
+        self.assertEqual(len(ci.check_kcold_data(self.elf(w(LO + 4) + w(LO + 8) + w(LO + 12), syms))), 1)
+
+    def test_one_keep_alive_pointer_per_entry_passes_a_second_reference_does_not(self):
+        syms = [(b"__kcold_entry_0", LO)]
+        self.assertEqual(ci.check_kcold_data(self.elf(w(LO), syms)), [])
+        errs = ci.check_kcold_data(self.elf(w(LO) + w(LO), syms))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("__kcold_entry_0", errs[0])
+
+    def test_the_cold_section_itself_is_not_scanned(self):
+        self.assertEqual(ci.check_kcold_data(self.elf(w(0), cold=w(LO + 4))), [])

@@ -6,6 +6,8 @@ loads one and calls it through a register the compiler cannot see through. A dir
 target inside KCOLD, would call the cold code without going through the table (and so without the NotReady check): refused.
 Building a KCOLD address as data (the install copies into the region, the table adopts its base) is allowed: the register has
 to reach a jump. Control transfer ends the block: tracked values are dropped, so a stale value never gives a false finding.
+Resident data is scanned too (`scan_words`, #829): check_image refuses a word in a non-code section that holds a KCOLD address,
+except a cold function's own jump table and the one keep-alive pointer per cold entry.
 """
 import struct
 
@@ -105,3 +107,16 @@ def scan(code: bytes, base: int, lo: int, hi: int) -> list:
             val.pop(rd, None)
         val.pop(0, None)
     return found
+
+
+def scan_words(data: bytes, base: int, lo: int, hi: int) -> list:
+    """[(address, value)] of every 4-aligned little-endian word of `data` (linked at `base`) inside [lo, hi).
+
+    Resident data that holds a KCOLD address (a function pointer, a vtable slot, a fmt Debug impl) lets resident code reach
+    cold code without the call table (#829). An unaligned stored address cannot occur in compiler-emitted data."""
+    out = []
+    for off in range((-base) % 4, len(data) - 3, 4):
+        v = struct.unpack_from("<I", data, off)[0]
+        if lo <= v < hi:
+            out.append((base + off, v))
+    return out
