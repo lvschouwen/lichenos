@@ -40,6 +40,10 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     /// Whether names that differ only in case are different names on this volume. The capability gate matches
     /// prefixes the same way (FAT folds ASCII case, LittleFS does not), else a grant would cover a sibling directory.
     const CASE_SENSITIVE: bool = false;
+    /// `CASE_SENSITIVE` for the part of the volume `path` lies in (a router over two volume formats differs per path).
+    fn case_sensitive(_path: &str) -> bool {
+        Self::CASE_SENSITIVE
+    }
     type Dev: BlockDevice;
     /// The caller-owned memory a mount lives in: FAT's engine buffers, or LittleFS's whole engine state (the volume, 4
     /// KiB caches), which is too big to move by value on a small stack. Lent for one mount at a time.

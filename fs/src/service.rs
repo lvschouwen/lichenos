@@ -339,7 +339,11 @@ fn check<'m, B: Backend<'m, FILES>, const FILES: usize>(
     validate(path)?;
     // The gate must fold names exactly as the volume does, or a path that differs only in case names another
     // directory on a case-sensitive volume while passing the prefix check.
-    let exact = B::CASE_SENSITIVE;
+    let exact = B::case_sensitive(cap.prefix.as_str());
+    // A path that lies in another volume than the prefix (a mixed-case spelling of a LittleFS name routes to FAT) is out.
+    if cap.prefix.as_str() != "/" && B::case_sensitive(path) != exact {
+        return Err(FsError::Denied);
+    }
     let inside = if below { cap.prefix.covers_below_with(path, exact) } else { cap.prefix.covers_with(path, exact) };
     let allowed = if write { cap.rights.write } else { cap.rights.read };
     if inside && allowed {

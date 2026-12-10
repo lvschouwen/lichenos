@@ -11,6 +11,7 @@
 mod concurrent;
 mod disk;
 mod fat;
+mod hybrid;
 mod lfs;
 mod lfs_backend;
 mod lfs_big;

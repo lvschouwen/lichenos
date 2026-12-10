@@ -190,6 +190,13 @@ pub type Shared<T> = RefCell<BlkClient<T>>;
 /// The mounted card's sectors, through the shared client.
 pub struct BlkDev<'m, T: Transport>(&'m Shared<T>);
 
+/// The device is a handle on the shared client: a clone is another handle (the hybrid mount gives each volume one).
+impl<T: Transport> Clone for BlkDev<'_, T> {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+}
+
 impl<T: Transport> BlockDevice for BlkDev<'_, T> {
     fn sector_count(&self) -> u64 {
         self.0.borrow().info.sectors

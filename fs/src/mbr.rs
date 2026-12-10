@@ -53,3 +53,20 @@ pub(crate) fn claims_fat(sector0: &[u8; SECTOR]) -> bool {
     let boot = (sector0[0] == 0xEB || sector0[0] == 0xE9) && (&sector0[54..57] == b"FAT" || &sector0[82..85] == b"FAT");
     boot || (0..4).any(|i| FAT_TYPES.contains(&sector0[446 + 16 * i + 4]))
 }
+
+/// The partition type of the LittleFS system partition (#840): "non-FS data", which no FAT driver or desktop claims.
+pub const LFS_TYPE: u8 = 0xDA;
+
+/// The LittleFS system partition of an MBR (#840): the first entry of type [`LFS_TYPE`] that fits the device.
+pub fn find_lfs_partition(sector0: &[u8; SECTOR], total: u64) -> Option<Partition> {
+    if sector0[510] != 0x55 || sector0[511] != 0xAA {
+        return None;
+    }
+    (0..4).find_map(|i| {
+        let e = &sector0[446 + 16 * i..446 + 16 * (i + 1)];
+        let start = u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]]));
+        let count = u64::from(u32::from_le_bytes([e[12], e[13], e[14], e[15]]));
+        let fits = count > 0 && start.checked_add(count).is_some_and(|end| end <= total);
+        (e[4] == LFS_TYPE && fits).then_some(Partition { start, count })
+    })
+}
