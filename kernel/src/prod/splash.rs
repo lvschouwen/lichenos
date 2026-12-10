@@ -97,8 +97,11 @@ mod off {
     pub(in crate::prod) fn active() -> bool {
         false
     }
+    // Called only where svc's boot path is built (crash-test has it, the gfx benches do not).
+    #[allow(dead_code)]
     pub(in crate::prod) fn begin() {}
     pub(in crate::prod) fn poll() {}
 }
 #[cfg(not(feature = "blk"))]
+#[allow(unused_imports)]
 pub(super) use off::{active, begin, poll};
