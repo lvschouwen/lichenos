@@ -60,7 +60,7 @@ struct Call {
 
 // The cold entry: `op`, scalars `a` and `b`, and the pointer an op needs (INIT: the table, CALL: `Call`, POLL: `Events`,
 // NAME: a `&'static str`, NEXT: an `Option<Launch>`, ENDED: an `End`). The answer is the return value.
-crate::kcold_fn!(3, __kcold_entry_3, cold(op: u32, a: usize, b: usize, p: *mut ()) -> usize {
+crate::kcold_fn!(6, __kcold_entry_6, cold(op: u32, a: usize, b: usize, p: *mut ()) -> usize {
     // SAFETY: the resident wrappers below pass their own live arguments, valid for this call; core 0 alone, so the static
     // is not aliased. `p` has the type its op names.
     unsafe {
