@@ -1,0 +1,188 @@
+//! The fault device: a RAM disk behind a shared handle, so a test can cut the power under a mounted volume and look
+//! at the bytes afterwards.
+
+use crate::{BlockDevice, BlockError, SECTOR};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::vec::Vec;
+
+/// Sector transfers (reads plus writes) one device may do before the test calls it a loop.
+const RUNAWAY: u64 = 3_000_000;
+
+#[derive(Default)]
+struct State {
+    data: Vec<u8>,
+    writes: usize,
+    reads: usize,
+    ops: u64,
+    runaway: bool,
+    powered: bool,
+    /// Sector writes that succeed before the power goes (`None`: never).
+    cut_after: Option<usize>,
+    /// The sector write with this index lands half new, half old, then the power goes.
+    tear_at: Option<usize>,
+    /// The read call with this index fails once with `Io`.
+    read_err_at: Option<usize>,
+    /// The read call with this index returns with one bit flipped: (call, byte, mask).
+    flip_at: Option<(usize, usize, u8)>,
+}
+
+#[derive(Clone)]
+pub struct Disk(Rc<RefCell<State>>);
+
+impl Disk {
+    pub fn blank(sectors: usize) -> Self {
+        Self::of(std::vec![0; sectors * SECTOR])
+    }
+
+    fn of(data: Vec<u8>) -> Self {
+        Disk(Rc::new(RefCell::new(State { data, powered: true, ..State::default() })))
+    }
+
+    /// Same bytes, a new device with no faults and fresh counters: what a reset (or another test point) starts from.
+    pub fn fork(&self) -> Self {
+        Self::of(self.image())
+    }
+
+    pub fn image(&self) -> Vec<u8> {
+        self.0.borrow().data.clone()
+    }
+
+    pub fn writes(&self) -> usize {
+        self.0.borrow().writes
+    }
+
+    pub fn reads(&self) -> usize {
+        self.0.borrow().reads
+    }
+
+    pub fn runaway(&self) -> bool {
+        self.0.borrow().runaway
+    }
+
+    pub fn cut_after(&self, n: usize) {
+        self.0.borrow_mut().cut_after = Some(n);
+    }
+
+    pub fn tear_at(&self, n: usize) {
+        self.0.borrow_mut().tear_at = Some(n);
+    }
+
+    pub fn fail_read(&self, call: usize) {
+        self.0.borrow_mut().read_err_at = Some(call);
+    }
+
+    pub fn flip_on_read(&self, call: usize, byte: usize, mask: u8) {
+        self.0.borrow_mut().flip_at = Some((call, byte, mask));
+    }
+
+    /// Test-side poke at the medium (metadata corruption).
+    pub fn poke(&self, at: usize, f: impl FnOnce(&mut [u8])) {
+        let mut s = self.0.borrow_mut();
+        let end = (at + SECTOR).min(s.data.len());
+        f(&mut s.data[at..end]);
+    }
+
+    fn tick(s: &mut State) -> Result<(), BlockError> {
+        s.ops += 1;
+        if s.ops > RUNAWAY {
+            s.runaway = true;
+            return Err(BlockError::Io);
+        }
+        Ok(())
+    }
+}
+
+impl BlockDevice for Disk {
+    fn sector_count(&self) -> u64 {
+        (self.0.borrow().data.len() / SECTOR) as u64
+    }
+
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        let mut s = self.0.borrow_mut();
+        Self::tick(&mut s)?;
+        let call = s.reads;
+        s.reads += 1;
+        if s.read_err_at == Some(call) {
+            return Err(BlockError::Io);
+        }
+        let at = usize::try_from(lba)
+            .map_err(|_| BlockError::OutOfRange)?
+            .checked_mul(SECTOR)
+            .ok_or(BlockError::OutOfRange)?;
+        buf.copy_from_slice(s.data.get(at..at + buf.len()).ok_or(BlockError::OutOfRange)?);
+        if let Some((c, byte, mask)) = s.flip_at {
+            if c == call && !buf.is_empty() {
+                let i = byte % buf.len();
+                buf[i] ^= mask;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        let mut s = self.0.borrow_mut();
+        Self::tick(&mut s)?;
+        let at = usize::try_from(lba)
+            .map_err(|_| BlockError::OutOfRange)?
+            .checked_mul(SECTOR)
+            .ok_or(BlockError::OutOfRange)?;
+        if s.data.get(at..at + buf.len()).is_none() {
+            return Err(BlockError::OutOfRange);
+        }
+        for (i, chunk) in buf.chunks(SECTOR).enumerate() {
+            if !s.powered {
+                return Err(BlockError::Io);
+            }
+            let w = s.writes;
+            if s.cut_after.is_some_and(|n| w >= n) {
+                s.powered = false;
+                return Err(BlockError::Io);
+            }
+            let dst = at + i * SECTOR;
+            if s.tear_at == Some(w) {
+                let half = chunk.len() / 2;
+                s.data[dst..dst + half].copy_from_slice(&chunk[..half]);
+                s.powered = false;
+                return Err(BlockError::Io);
+            }
+            s.data[dst..dst + chunk.len()].copy_from_slice(chunk);
+            s.writes += 1;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_tear_read_error_and_flip_behave_as_documented() {
+        let mut d = Disk::blank(8);
+        d.cut_after(1);
+        assert_eq!(d.write_sectors(0, &[1u8; 2 * SECTOR]), Err(BlockError::Io), "second sector is after the cut");
+        assert_eq!(d.writes(), 1);
+        assert_eq!(d.write_sectors(4, &[2u8; SECTOR]), Err(BlockError::Io), "stays off");
+        let img = d.image();
+        assert_eq!(img[..SECTOR], [1u8; SECTOR]);
+        assert!(img[SECTOR..].iter().all(|b| *b == 0));
+
+        let mut t = Disk::blank(8);
+        t.write_sectors(0, &[9u8; SECTOR]).unwrap();
+        t.tear_at(1);
+        assert_eq!(t.write_sectors(0, &[5u8; SECTOR]), Err(BlockError::Io));
+        let img = t.image();
+        assert_eq!((img[0], img[SECTOR - 1]), (5, 9), "half new, half old");
+
+        let mut r = Disk::blank(8).fork();
+        r.fail_read(1);
+        r.flip_on_read(2, 3, 0x10);
+        let mut b = [0u8; SECTOR];
+        assert!(r.read_sectors(0, &mut b).is_ok());
+        assert_eq!(r.read_sectors(0, &mut b), Err(BlockError::Io));
+        assert!(r.read_sectors(0, &mut b).is_ok());
+        assert_eq!(b[3], 0x10);
+        assert!(r.read_sectors(0, &mut b).is_ok() && b[3] == 0, "faults are single-shot");
+    }
+}

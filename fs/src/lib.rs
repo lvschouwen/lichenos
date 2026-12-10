@@ -40,4 +40,6 @@ pub fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
 }
 
 #[cfg(test)]
+mod robust;
+#[cfg(test)]
 mod tests;
