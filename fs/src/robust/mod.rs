@@ -11,4 +11,5 @@
 mod concurrent;
 mod disk;
 mod fat;
+mod mount;
 mod suite;

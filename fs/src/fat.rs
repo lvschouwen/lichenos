@@ -92,15 +92,17 @@ impl<'m, D: BlockDevice, const FILES: usize> FatBackend<'m, D, FILES> {
     }
 }
 
-/// Finds the FAT partition of sector 0. Only a medium that cannot be FAT at all is `Unrecognised`: a blank card, no
+/// Finds the FAT partition of sector 0. A medium that cannot be FAT at all is `Blank` (sector 0 all zero) or `Foreign`: no
 /// boot signature, or a partition table without a FAT entry (an entry that claims FAT but is refused is `Corrupt`).
 fn locate<D: BlockDevice>(dev: &mut D) -> Result<crate::mbr::Partition, MountError> {
     let mut s0 = [0u8; SECTOR];
     dev.read_sectors(0, &mut s0).map_err(|_| MountError::Failed(FsError::Io))?;
     find_fat_partition(&s0, dev.sector_count()).ok_or(if claims_fat(&s0) {
         MountError::Corrupt
+    } else if s0.iter().all(|b| *b == 0) {
+        MountError::Blank
     } else {
-        MountError::Unrecognised
+        MountError::Foreign
     })
 }
 

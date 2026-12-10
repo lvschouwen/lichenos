@@ -172,13 +172,19 @@ fn watch(last: &mut Option<CardState>, srv: &mut Srv) {
         return;
     }
     *last = Some(now);
+    // Mounting only reads: a blank, foreign or damaged card is named here and stays untouched (#836).
+    let vol = if now.present { srv.probe() } else { srv.volume_state() };
     let (spare, used) = stack::spare();
     let mut l = abi::Line::new();
     let _ = core::fmt::Write::write_fmt(
         &mut l,
         format_args!(
-            "fs-svc: card present={} sectors={} gen={} wp={} stack_spare={spare} stack_used={used}\n",
-            now.present as u8, now.sectors, now.generation, now.write_protected as u8
+            "fs-svc: card present={} sectors={} gen={} wp={} volume={} stack_spare={spare} stack_used={used}\n",
+            now.present as u8,
+            now.sectors,
+            now.generation,
+            now.write_protected as u8,
+            vol.name()
         ),
     );
     abi::write(l.as_str());

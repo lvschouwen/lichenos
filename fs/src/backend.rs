@@ -10,12 +10,15 @@ use crate::error::FsError;
 use crate::fat::MountToken;
 use crate::service::{DirEntry, OpenMode, ReadDir, SeekFrom, Stat};
 
-/// Why a volume did not mount. The first two are separate on purpose: a blank or foreign medium may be offered for
-/// formatting by an explicit request (#836), a corrupt volume never is.
+/// Why a volume did not mount. Never a reason to write: a mount only reads (#836). Preparing a blank medium is an
+/// explicit, owner-run act; a foreign or corrupt volume is never formatted or repaired as a side effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountError {
-    /// Blank or unknown medium: no filesystem of this backend's kind claims it. Nothing was written.
-    Unrecognised,
+    /// Blank medium: the first sector is all zero. Nothing was written.
+    Blank,
+    /// Foreign medium: data, but no filesystem of this backend's kind claims it (another format, a partition table
+    /// without our partition). Nothing was written.
+    Foreign,
     /// The volume looks like this backend's format but is damaged. Nothing was written.
     Corrupt,
     /// Any other failure (the device, a read-only refusal).
@@ -26,7 +29,7 @@ impl From<MountError> for FsError {
     /// The wire has one "no usable volume" answer for the first two.
     fn from(e: MountError) -> Self {
         match e {
-            MountError::Unrecognised | MountError::Corrupt => Self::Corrupt,
+            MountError::Blank | MountError::Foreign | MountError::Corrupt => Self::Corrupt,
             MountError::Failed(e) => e,
         }
     }

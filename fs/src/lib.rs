@@ -13,6 +13,7 @@ extern crate std;
 mod backend;
 pub mod blkclient;
 mod block;
+mod check;
 mod dev;
 mod error;
 mod fat;
@@ -23,6 +24,7 @@ mod service;
 
 pub use backend::{Backend, MountError};
 pub use block::{BlockDevice, BlockError, SECTOR};
+pub use check::{check_volume, CheckReport};
 pub use error::FsError;
 pub use mbr::{find_fat_partition, Partition};
 pub use path::{Prefix, MAX_PATH, NAME_MAX};

@@ -566,15 +566,15 @@ fn grub_style_mbr_is_not_taken_for_a_bare_volume() {
 fn mount_reports_blank_unknown_and_corrupt_apart_and_writes_nothing() {
     let good = formatted(32768, Some(FatKind::Fat16));
     let mut cases: Vec<(&str, Ram, MountError)> = Vec::new();
-    cases.push(("blank", Ram::new(32768), MountError::Unrecognised));
+    cases.push(("blank", Ram::new(32768), MountError::Blank));
     let mut nosig = good.clone();
     nosig.data[510] = 0;
-    cases.push(("no signature", nosig, MountError::Unrecognised));
+    cases.push(("no signature", nosig, MountError::Foreign));
     let mut table_only = Ram::new(32768);
     table_only.data[510] = 0x55;
     table_only.data[511] = 0xAA;
     table_only.data[446 + 4] = 0x83; // a Linux partition: unknown, not damaged FAT
-    cases.push(("foreign table", table_only, MountError::Unrecognised));
+    cases.push(("foreign table", table_only, MountError::Foreign));
     let mut past_end = Ram::new(32768);
     past_end.data[510] = 0x55;
     past_end.data[511] = 0xAA;

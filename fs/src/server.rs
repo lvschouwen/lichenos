@@ -26,7 +26,9 @@
 //! Directories are read one entry per READDIR from a directory id (`open::DIR`), whose path and cursor live here
 //! (`DIRS` slots for all connections). File ids are lichen-fs handles (`FileHandle::to_raw`, below 2^24); directory ids
 //! carry `DIR_BIT`. Both are checked against the connection on every use.
-use crate::{Backend, BlockDevice, Capability, FatBackend, FileHandle, FsError, FsService, OpenMode, SeekFrom};
+use crate::{
+    Backend, BlockDevice, Capability, FatBackend, FileHandle, FsError, FsService, MountError, OpenMode, SeekFrom,
+};
 pub use crate::{MountToken, Rights};
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
@@ -79,6 +81,46 @@ pub trait Medium<'m> {
     /// Block transfers that failed in the device (not refusals such as a write-protected card or an out-of-range
     /// block), counted since boot; only its change matters.
     fn faults(&self) -> u32;
+}
+
+/// The volume as the server sees it (the fs-svc log line and the supervisor read it; not on the wire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeState {
+    NoCard,
+    /// A card is up and nothing tried to mount it yet.
+    Unmounted,
+    Ok,
+    /// All-zero first sector: nothing on the card.
+    Blank,
+    /// Data of another format (or a partition table without ours).
+    Foreign,
+    /// Looks like our format but is damaged.
+    Corrupt,
+    /// The device failed during the mount.
+    Failed,
+}
+
+impl VolumeState {
+    fn of(e: MountError) -> Self {
+        match e {
+            MountError::Blank => Self::Blank,
+            MountError::Foreign => Self::Foreign,
+            MountError::Corrupt => Self::Corrupt,
+            MountError::Failed(_) => Self::Failed,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NoCard => "no-card",
+            Self::Unmounted => "unmounted",
+            Self::Ok => "ok",
+            Self::Blank => "blank",
+            Self::Foreign => "foreign",
+            Self::Corrupt => "corrupt",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// What a connection may do on the card: a prefix of the volume (`/` = all of it) and rights, or None.
@@ -149,7 +191,7 @@ pub struct Server<
     /// The card generation the current mount was made on: another one means the card was probed again (or is gone).
     mounted_gen: u32,
     /// The card generation whose mount failed (no retry until the driver reports another).
-    refused: Option<(u32, FsError)>,
+    refused: Option<(u32, MountError)>,
     /// Requests in a row that failed with a device fault.
     io_streak: u32,
     /// The card generation of the last remount, and remounts so far.
@@ -210,6 +252,28 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         }
     }
 
+    /// What the volume is, as far as the server knows: no mount is tried here.
+    pub fn volume_state(&self) -> VolumeState {
+        let card = self.medium.card();
+        if !card.present {
+            return VolumeState::NoCard;
+        }
+        if self.vol.is_some() {
+            return VolumeState::Ok;
+        }
+        match self.refused {
+            Some((g, e)) if g == card.generation => VolumeState::of(e),
+            _ => VolumeState::Unmounted,
+        }
+    }
+
+    /// Mounts when a card is up and not refused yet, then reports. Mounting only reads: a blank, foreign or damaged
+    /// card is reported and left byte-identical (#836); the server stays up and answers every request with an error.
+    pub fn probe(&mut self) -> VolumeState {
+        let _ = self.volume();
+        self.volume_state()
+    }
+
     pub fn medium(&mut self) -> &mut M {
         &mut self.medium
     }
@@ -230,11 +294,11 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             }
             if let Some((g, e)) = self.refused {
                 if g == card.generation {
-                    return Err(errno(e));
+                    return Err(errno(e.into()));
                 }
             }
             let (dev, token) = self.medium.attach().ok_or(err::ENODEV)?;
-            match FsService::<B, FILES>::mount(dev, token).map_err(FsError::from) {
+            match FsService::<B, FILES>::mount(dev, token) {
                 Ok(v) => {
                     self.vol = Some(v);
                     self.mounted_gen = card.generation;
@@ -242,8 +306,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                     self.refused = None;
                 }
                 Err(e) => {
+                    // Only reads happened: the card is untouched, and stays so until an explicit, owner-run format.
                     self.refused = Some((card.generation, e));
-                    return Err(errno(e));
+                    return Err(errno(e.into()));
                 }
             }
         }

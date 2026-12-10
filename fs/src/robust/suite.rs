@@ -443,7 +443,7 @@ pub fn judge(
 ) -> Point {
     match got {
         Err(panic) => Point { mounts: Err(panic.clone()), data: Err(panic) },
-        Ok(Err(MountError::Corrupt | MountError::Unrecognised)) => Point {
+        Ok(Err(MountError::Corrupt | MountError::Blank | MountError::Foreign)) => Point {
             mounts: if disk.image() == before { Ok(()) } else { Err("a failed mount wrote to the volume".into()) },
             data: Err("the volume no longer mounts (reported corrupt)".into()),
         },
@@ -645,24 +645,25 @@ pub fn metadata_damage<K: Kind>(out: &mut Vec<Result1>) {
     unknown_media::<K>(out);
 }
 
-/// A blank or foreign medium reports `Unrecognised` and is not formatted by the mount.
+/// A blank or foreign medium reports `Blank` / `Foreign` and is not formatted by the mount.
 fn unknown_media<K: Kind>(out: &mut Vec<Result1>) {
     let mut sweep = Sweep::default();
-    let mut foreign = Disk::blank(SECTORS);
+    let foreign = Disk::blank(SECTORS);
     foreign.poke(0, |s| s.copy_from_slice(&pat(9, SECTOR)));
     foreign.poke(SECTOR * 10, |s| s.fill(0xA5));
-    for (name, disk) in [("blank", Disk::blank(SECTORS)), ("foreign", std::mem::replace(&mut foreign, Disk::blank(1)))]
+    for (name, disk, want) in
+        [("blank", Disk::blank(SECTORS), MountError::Blank), ("foreign", foreign, MountError::Foreign)]
     {
         let before = disk.image();
         let r = guarded(|| session::<K, _>(&disk, |_| ()));
         let verdict = match r {
             Err(e) => Err(e),
             Ok(Ok(())) => Err("a blank or foreign medium mounted".to_string()),
-            Ok(Err(MountError::Unrecognised)) if disk.image() == before => Ok(()),
-            Ok(Err(MountError::Unrecognised)) => Err("the mount wrote to the medium".to_string()),
-            Ok(Err(other)) => Err(format!("reported {other:?}, not Unrecognised")),
+            Ok(Err(e)) if e == want && disk.image() == before => Ok(()),
+            Ok(Err(e)) if e == want => Err("the mount wrote to the medium".to_string()),
+            Ok(Err(other)) => Err(format!("reported {other:?}, not {want:?}")),
         };
         sweep.add(name, verdict);
     }
-    out.push(("unknown-media/unrecognised-and-untouched".into(), sweep.verdict()));
+    out.push(("unknown-media/reported-and-untouched".into(), sweep.verdict()));
 }

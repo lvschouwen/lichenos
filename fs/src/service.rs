@@ -208,6 +208,12 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.free_space()
     }
 
+    /// Read-only walk of the whole volume (`deep`: reads every file through): the owner-run Check of #836. Not for the
+    /// request path.
+    pub fn check(&mut self, deep: bool) -> crate::CheckReport {
+        crate::check_volume::<B, FILES>(&mut self.vol, deep)
+    }
+
     /// Gives the device back after writing everything.
     pub fn unmount(self) -> Result<B::Dev, FsError> {
         self.vol.unmount()
