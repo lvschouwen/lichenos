@@ -10,28 +10,33 @@
 #[cfg(test)]
 extern crate std;
 
+mod backend;
 pub mod blkclient;
 mod block;
 mod dev;
 mod error;
+mod fat;
 mod mbr;
 mod path;
 pub mod server;
 mod service;
 
+pub use backend::{Backend, MountError};
 pub use block::{BlockDevice, BlockError, SECTOR};
 pub use error::FsError;
 pub use mbr::{find_fat_partition, Partition};
 pub use path::{Prefix, MAX_PATH, NAME_MAX};
 pub use service::{Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat};
 
-pub use hadris_fat::embedded::MountToken;
+pub use fat::{FatBackend, MountToken};
+
+/// The FAT service as the kernel mounts it: [`FsService`] over [`FatBackend`] with `N` open files.
+pub type FatService<'m, D, const N: usize = 4> = FsService<'m, FatBackend<'m, D, N>, N>;
 
 /// Makes a fresh FAT volume over the whole of `dev` (no partition table), the engine choosing FAT12/16/32 by size.
 /// Destroys what was there: the kernel never calls it on its own (tests, and a later explicit format request).
 pub fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
-    let opts = hadris_fat::FatOptions::new();
-    hadris_fat::sync::format(&mut dev::Adapter(dev), &opts).map(|_| ()).map_err(|e| FsError::from(e.kind()))
+    fat::format(dev)
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@
 //! Directories are read one entry per READDIR from a directory id (`open::DIR`), whose path and cursor live here
 //! (`DIRS` slots for all connections). File ids are lichen-fs handles (`FileHandle::to_raw`, below 2^24); directory ids
 //! carry `DIR_BIT`. Both are checked against the connection on every use.
-use crate::{BlockDevice, Capability, FileHandle, FsError, FsService, OpenMode, SeekFrom};
+use crate::{Backend, BlockDevice, Capability, FatBackend, FileHandle, FsError, FsService, OpenMode, SeekFrom};
 pub use crate::{MountToken, Rights};
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
@@ -133,10 +133,17 @@ impl Scratch {
     }
 }
 
-pub struct Server<'m, M: Medium<'m>, P: Policy, const FILES: usize> {
+/// The server over backend `B` (FAT unless a test or a later volume format says otherwise).
+pub struct Server<
+    'm,
+    M: Medium<'m>,
+    P: Policy,
+    const FILES: usize,
+    B: Backend<'m, FILES, Dev = M::Dev> = FatBackend<'m, <M as Medium<'m>>::Dev, FILES>,
+> {
     medium: M,
     policy: P,
-    vol: Option<FsService<'m, M::Dev, FILES>>,
+    vol: Option<FsService<'m, B, FILES>>,
     /// Mounts so far: a capability of an earlier mount is never used on a later one.
     mounts: u32,
     /// The card generation the current mount was made on: another one means the card was probed again (or is gone).
@@ -153,7 +160,7 @@ pub struct Server<'m, M: Medium<'m>, P: Policy, const FILES: usize> {
     dir_gen: u8,
 }
 
-impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
+impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev>> Server<'m, M, P, FILES, B> {
     pub fn new(medium: M, policy: P) -> Self {
         Self {
             medium,
@@ -215,7 +222,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
     }
 
     /// The volume, mounting it when a card is up and was not refused already.
-    fn volume(&mut self) -> Result<&mut FsService<'m, M::Dev, FILES>, isize> {
+    fn volume(&mut self) -> Result<&mut FsService<'m, B, FILES>, isize> {
         if self.vol.is_none() {
             let card = self.medium.card();
             if !card.present {
@@ -227,7 +234,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
                 }
             }
             let (dev, token) = self.medium.attach().ok_or(err::ENODEV)?;
-            match FsService::mount(dev, token) {
+            match FsService::<B, FILES>::mount(dev, token).map_err(FsError::from) {
                 Ok(v) => {
                     self.vol = Some(v);
                     self.mounted_gen = card.generation;
@@ -535,7 +542,7 @@ fn salvage(msg: &[u8]) -> Header {
     Header { op: op.unwrap_or(0), txn: word(8).unwrap_or(0), ..BLIND }
 }
 
-impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
+impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev>> Server<'m, M, P, FILES, B> {
     /// The connection with `badge` closed (its process ended: the PEER_CLOSED notice): its capability is revoked, which
     /// closes its files, and its directories go.
     pub fn closed(&mut self, badge: u32) {

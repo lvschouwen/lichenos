@@ -1,7 +1,5 @@
 //! The service's own error type: no engine type leaks past the API.
 
-use hadris_fs::ErrorKind;
-
 /// Why a request failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsError {
@@ -23,32 +21,11 @@ pub enum FsError {
     TooManyOpen,
     /// The handle is stale, closed, or belongs to another capability.
     BadHandle,
-    /// The volume is damaged or not FAT.
+    /// The volume is damaged or not of the backend's format.
     Corrupt,
     /// The block device failed.
     Io,
     Unsupported,
     /// Any other engine refusal (invalid argument, busy, file too large).
     Invalid,
-}
-
-impl From<ErrorKind> for FsError {
-    fn from(kind: ErrorKind) -> Self {
-        match kind {
-            ErrorKind::Io => Self::Io,
-            ErrorKind::NotRecognized | ErrorKind::Corrupt => Self::Corrupt,
-            ErrorKind::NotFound => Self::NotFound,
-            ErrorKind::AlreadyExists => Self::Exists,
-            ErrorKind::NotADirectory => Self::NotADirectory,
-            ErrorKind::IsADirectory => Self::IsADirectory,
-            ErrorKind::DirectoryNotEmpty => Self::NotEmpty,
-            ErrorKind::NoSpace | ErrorKind::FileTooLarge => Self::NoSpace,
-            ErrorKind::ReadOnly => Self::ReadOnly,
-            ErrorKind::NameTooLong => Self::NameTooLong,
-            ErrorKind::LimitExceeded => Self::TooManyOpen,
-            ErrorKind::InvalidHandle => Self::BadHandle,
-            ErrorKind::Unsupported => Self::Unsupported,
-            _ => Self::Invalid,
-        }
-    }
 }

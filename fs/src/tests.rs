@@ -82,7 +82,7 @@ fn rw(id: u32, prefix: &str) -> Capability {
 }
 
 fn put<D: BlockDevice, const N: usize>(
-    fs: &mut FsService<'_, D, N>,
+    fs: &mut FatService<'_, D, N>,
     cap: &Capability,
     path: &str,
     data: &[u8],
@@ -96,7 +96,7 @@ fn put<D: BlockDevice, const N: usize>(
 }
 
 fn get<D: BlockDevice, const N: usize>(
-    fs: &mut FsService<'_, D, N>,
+    fs: &mut FatService<'_, D, N>,
     cap: &Capability,
     path: &str,
 ) -> Result<Vec<u8>, FsError> {
@@ -124,7 +124,7 @@ fn round_trip_on_every_fat_kind_across_remount() {
         let ram = formatted(sectors, Some(kind));
         let cap = rw(1, "/");
         let mut token = MountToken::new();
-        let mut fs = FsService::<Ram>::mount(ram, &mut token).unwrap();
+        let mut fs = FatService::<Ram>::mount(ram, &mut token).unwrap();
         let big = pattern(70_000);
         fs.mkdir(&cap, "/apps").unwrap();
         fs.mkdir(&cap, "/apps/A Long Directory Name").unwrap();
@@ -134,7 +134,7 @@ fn round_trip_on_every_fat_kind_across_remount() {
         let ram = fs.unmount().unwrap();
 
         let mut token = MountToken::new();
-        let mut fs = FsService::<Ram>::mount(ram, &mut token).unwrap();
+        let mut fs = FatService::<Ram>::mount(ram, &mut token).unwrap();
         let long = "/apps/A Long Directory Name/Some long file name.txt";
         assert_eq!(get(&mut fs, &cap, long).unwrap(), big, "{kind:?}");
         assert_eq!(get(&mut fs, &cap, "/short.txt").unwrap(), b"hi");
@@ -162,7 +162,7 @@ fn round_trip_on_every_fat_kind_across_remount() {
 #[test]
 fn readdir_is_cursor_based_and_bounded() {
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
+    let mut fs = FatService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
     let cap = rw(1, "/");
     for i in 0..10 {
         put(&mut fs, &cap, &std::format!("/file number {i}.dat"), b"x").unwrap();
@@ -194,7 +194,7 @@ fn readdir_is_cursor_based_and_bounded() {
 #[test]
 fn requests_outside_the_capability_are_refused() {
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
+    let mut fs = FatService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
     let root = rw(1, "/");
     fs.mkdir(&root, "/apps").unwrap();
     fs.mkdir(&root, "/apps/Doom Game").unwrap();
@@ -253,7 +253,7 @@ fn requests_outside_the_capability_are_refused() {
 #[test]
 fn open_file_limit_is_enforced() {
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram, 2>::mount(formatted(32768, None), &mut token).unwrap();
+    let mut fs = FatService::<Ram, 2>::mount(formatted(32768, None), &mut token).unwrap();
     let cap = rw(1, "/");
     let a = fs.open(&cap, "/a", OpenMode::Create).unwrap();
     let _b = fs.open(&cap, "/b", OpenMode::Create).unwrap();
@@ -266,7 +266,7 @@ fn open_file_limit_is_enforced() {
 #[test]
 fn full_disk_reports_no_space_and_recovers() {
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram>::mount(formatted(2880, Some(FatKind::Fat12)), &mut token).unwrap();
+    let mut fs = FatService::<Ram>::mount(formatted(2880, Some(FatKind::Fat12)), &mut token).unwrap();
     let cap = rw(1, "/");
     let chunk = pattern(4096);
     let mut files = 0;
@@ -299,7 +299,7 @@ fn corrupt_boot_sector_never_panics() {
             None => ram.data[510] = 0,
         }
         let mut token = MountToken::new();
-        assert!(FsService::<Ram>::mount(ram, &mut token).is_err());
+        assert!(FatService::<Ram>::mount(ram, &mut token).is_err());
     }
     // Every BPB byte flipped to hostile values, then a few operations on whatever still mounts.
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -317,7 +317,7 @@ fn corrupt_boot_sector_never_panics() {
             ram.data[at] = [0x00, 0xFF, 0x01, 0x80, next() as u8][(next() % 5) as usize];
         }
         let mut token = MountToken::new();
-        match FsService::<Ram>::mount(ram, &mut token) {
+        match FatService::<Ram>::mount(ram, &mut token) {
             Err(_) => refused += 1,
             Ok(mut fs) => {
                 mounted += 1;
@@ -338,7 +338,7 @@ fn power_cut_during_a_write_leaves_old_data_intact_and_mountable() {
     let old = pattern(9000);
     let base = {
         let mut token = MountToken::new();
-        let mut fs = FsService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
+        let mut fs = FatService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
         put(&mut fs, &cap, "/keep.bin", &old).unwrap();
         fs.unmount().unwrap()
     };
@@ -348,7 +348,7 @@ fn power_cut_during_a_write_leaves_old_data_intact_and_mountable() {
         ram.budget = Some(budget);
         {
             let mut token = MountToken::new();
-            let mut fs = FsService::<&mut Ram>::mount(&mut ram, &mut token).unwrap_or_else(|_| unreachable!());
+            let mut fs = FatService::<&mut Ram>::mount(&mut ram, &mut token).unwrap_or_else(|_| unreachable!());
             // The work under test: a new file, an overwrite of another, a delete.
             let _ = put(&mut fs, &cap, "/new.bin", &pattern(20_000));
             let _ = put(&mut fs, &cap, "/tmp.bin", &pattern(5000));
@@ -357,7 +357,7 @@ fn power_cut_during_a_write_leaves_old_data_intact_and_mountable() {
         }
         ram.budget = None;
         let mut token = MountToken::new();
-        let mut fs = FsService::<Ram>::mount(ram, &mut token).expect("remounts after a power cut");
+        let mut fs = FatService::<Ram>::mount(ram, &mut token).expect("remounts after a power cut");
         if get(&mut fs, &cap, "/keep.bin").is_ok_and(|d| d == old) {
             intact += 1;
         }
@@ -374,13 +374,13 @@ fn write_protected_card_mounts_read_only() {
     let cap = rw(1, "/");
     {
         let mut token = MountToken::new();
-        let mut fs = FsService::<&mut Ram>::mount(&mut ram, &mut token).unwrap();
+        let mut fs = FatService::<&mut Ram>::mount(&mut ram, &mut token).unwrap();
         put(&mut fs, &cap, "/a.txt", b"a").unwrap();
         fs.sync().unwrap();
     }
     ram.protected = true;
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram>::mount(ram, &mut token).unwrap();
+    let mut fs = FatService::<Ram>::mount(ram, &mut token).unwrap();
     assert_eq!(get(&mut fs, &cap, "/a.txt").unwrap(), b"a");
     assert_eq!(put(&mut fs, &cap, "/b.txt", b"b"), Err(FsError::ReadOnly));
 }
@@ -401,7 +401,7 @@ fn partitioned_card_mounts_through_the_mbr() {
     ram.write_sectors(0, &mbr).unwrap();
     let cap = rw(1, "/");
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram>::mount(ram.clone(), &mut token).unwrap();
+    let mut fs = FatService::<Ram>::mount(ram.clone(), &mut token).unwrap();
     put(&mut fs, &cap, "/p.txt", b"part").unwrap();
     fs.sync().unwrap();
     assert_eq!(get(&mut fs, &cap, "/p.txt").unwrap(), b"part");
@@ -409,7 +409,7 @@ fn partitioned_card_mounts_through_the_mbr() {
     let mut bad = ram;
     bad.data[446 + 12..446 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
     let mut token = MountToken::new();
-    assert_eq!(FsService::<Ram>::mount(bad, &mut token).err(), Some(FsError::Corrupt));
+    assert_eq!(FatService::<Ram>::mount(bad, &mut token).err(), Some(MountError::Corrupt));
 }
 
 #[test]
@@ -425,7 +425,7 @@ fn prefix_matching_is_component_wise() {
 #[test]
 fn write_only_capability_cannot_read() {
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
+    let mut fs = FatService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
     let root = fs.grant("/", Rights::READ_WRITE).unwrap();
     put(&mut fs, &root, "/secret.txt", b"classified").unwrap();
     let wo = fs.grant("/", Rights { read: false, write: true }).unwrap();
@@ -445,7 +445,7 @@ fn write_only_capability_cannot_read() {
 #[test]
 fn revoked_capability_frees_its_handles_and_ids_are_never_reused() {
     let mut token = MountToken::new();
-    let mut fs = FsService::<Ram, 2>::mount(formatted(32768, None), &mut token).unwrap();
+    let mut fs = FatService::<Ram, 2>::mount(formatted(32768, None), &mut token).unwrap();
     let a = fs.grant("/", Rights::READ_WRITE).unwrap();
     let h = fs.open(&a, "/a.txt", OpenMode::Create).unwrap();
     fs.write(&a, h, b"data").unwrap();
@@ -467,8 +467,8 @@ fn revoked_capability_frees_its_handles_and_ids_are_never_reused() {
 #[test]
 fn capabilities_do_not_match_handles_of_another_mount() {
     let (mut ta, mut tb) = (MountToken::new(), MountToken::new());
-    let mut a = FsService::<Ram>::mount(formatted(32768, None), &mut ta).unwrap();
-    let mut b = FsService::<Ram>::mount(formatted(32768, None), &mut tb).unwrap();
+    let mut a = FatService::<Ram>::mount(formatted(32768, None), &mut ta).unwrap();
+    let mut b = FatService::<Ram>::mount(formatted(32768, None), &mut tb).unwrap();
     let ca = a.grant("/", Rights::READ_WRITE).unwrap();
     let cb = b.grant("/", Rights::READ_WRITE).unwrap();
     assert_ne!(ca.id(), cb.id());
@@ -509,7 +509,7 @@ fn failed_close_does_not_leak_engine_slots() {
     let fail = std::rc::Rc::new(std::cell::Cell::new(false));
     let dev = Flaky { ram: formatted(32768, None), fail: fail.clone() };
     let mut token = MountToken::new();
-    let mut fs = FsService::<Flaky, 2>::mount(dev, &mut token).unwrap();
+    let mut fs = FatService::<Flaky, 2>::mount(dev, &mut token).unwrap();
     let cap = fs.grant("/", Rights::READ_WRITE).unwrap();
     for round in 0..4 {
         let a = fs.open(&cap, "/a", OpenMode::Create).unwrap();
@@ -560,4 +560,49 @@ fn grub_style_mbr_is_not_taken_for_a_bare_volume() {
     assert_eq!(find_fat_partition(&bpb, 32768), Some(Partition { start: 0, count: 32768 }));
     bpb[13] = 3; // sectors per cluster not a power of two: not a volume, and no table either
     assert_eq!(find_fat_partition(&bpb, 32768), None);
+}
+
+#[test]
+fn mount_reports_blank_unknown_and_corrupt_apart_and_writes_nothing() {
+    let good = formatted(32768, Some(FatKind::Fat16));
+    let mut cases: Vec<(&str, Ram, MountError)> = Vec::new();
+    cases.push(("blank", Ram::new(32768), MountError::Unrecognised));
+    let mut nosig = good.clone();
+    nosig.data[510] = 0;
+    cases.push(("no signature", nosig, MountError::Unrecognised));
+    let mut table_only = Ram::new(32768);
+    table_only.data[510] = 0x55;
+    table_only.data[511] = 0xAA;
+    table_only.data[446 + 4] = 0x83; // a Linux partition: unknown, not damaged FAT
+    cases.push(("foreign table", table_only, MountError::Unrecognised));
+    let mut past_end = Ram::new(32768);
+    past_end.data[510] = 0x55;
+    past_end.data[511] = 0xAA;
+    past_end.data[446 + 4] = 0x06;
+    past_end.data[446 + 12..446 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+    cases.push(("fat entry past the end", past_end, MountError::Corrupt));
+    for (name, ram, want) in cases {
+        let before = ram.data.clone();
+        let mut probe = ram;
+        let mut token = MountToken::new();
+        let got = FatService::<&mut Ram>::mount(&mut probe, &mut token).err();
+        assert_eq!(got, Some(want), "{name}");
+        assert_eq!(probe.data, before, "{name}: a failed mount must not write");
+        assert_eq!(FsError::from(want), FsError::Corrupt);
+    }
+}
+
+#[test]
+fn free_space_shrinks_with_data_and_truncate_resizes() {
+    let mut token = MountToken::new();
+    let mut fs = FatService::<Ram>::mount(formatted(32768, None), &mut token).unwrap();
+    let cap = rw(1, "/");
+    let before = fs.free_space().unwrap();
+    put(&mut fs, &cap, "/f.bin", &pattern(20000)).unwrap();
+    assert!(fs.free_space().unwrap() + 20000 <= before + 4096);
+    let h = fs.open(&cap, "/f.bin", OpenMode::Update).unwrap();
+    fs.truncate(&cap, h, 100).unwrap();
+    fs.close(&cap, h).unwrap();
+    assert_eq!(fs.stat(&cap, "/f.bin").unwrap().size, 100);
+    assert!(fs.free_space().unwrap() > before - 8192);
 }

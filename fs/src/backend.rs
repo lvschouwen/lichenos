@@ -1,0 +1,68 @@
+//! The seam between the capability service and the on-disk format (#834, epic #832).
+//!
+//! [`crate::FsService`] and the server speak only this trait; FAT ([`crate::fat::FatBackend`]) is the one
+//! implementation today and a LittleFS backend can replace it without touching the protocol, the SDK or the server
+//! logic. The volume is the unit: no VFS and no mount table. The backend works on absolute, already validated paths
+//! (see `path.rs`: no `.`/`..`, bounded components); capability checks stay above it.
+
+use crate::block::BlockDevice;
+use crate::error::FsError;
+use crate::fat::MountToken;
+use crate::service::{DirEntry, OpenMode, ReadDir, SeekFrom, Stat};
+
+/// Why a volume did not mount. The first two are separate on purpose: a blank or foreign medium may be offered for
+/// formatting by an explicit request (#836), a corrupt volume never is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountError {
+    /// Blank or unknown medium: no filesystem of this backend's kind claims it. Nothing was written.
+    Unrecognised,
+    /// The volume looks like this backend's format but is damaged. Nothing was written.
+    Corrupt,
+    /// Any other failure (the device, a read-only refusal).
+    Failed(FsError),
+}
+
+impl From<MountError> for FsError {
+    /// The wire has one "no usable volume" answer for the first two.
+    fn from(e: MountError) -> Self {
+        match e {
+            MountError::Unrecognised | MountError::Corrupt => Self::Corrupt,
+            MountError::Failed(e) => e,
+        }
+    }
+}
+
+/// A mounted volume with at most `FILES` files open. Every failure is already an [`FsError`]: the engine's own error
+/// type is mapped inside the backend, in one place.
+pub trait Backend<'m, const FILES: usize>: Sized {
+    type Dev: BlockDevice;
+    /// An open file as the backend knows it.
+    type File;
+
+    /// Mounts the volume on `dev`. The probe only reads: a failed mount leaves the medium byte-identical, and a
+    /// blank medium is never formatted here.
+    fn mount(dev: Self::Dev, token: &'m mut MountToken) -> Result<Self, MountError>;
+    /// Writes everything and gives the device back.
+    fn unmount(self) -> Result<Self::Dev, FsError>;
+    /// Makes everything written so far durable.
+    fn sync(&mut self) -> Result<(), FsError>;
+    /// Free space in bytes.
+    fn free_space(&mut self) -> Result<u64, FsError>;
+
+    fn stat(&mut self, path: &str) -> Result<Stat, FsError>;
+    /// Lists from `cursor` (0 = start) into `out`; `next` is the cursor to continue with when `out` filled.
+    fn readdir(&mut self, path: &str, cursor: u64, out: &mut [DirEntry]) -> Result<ReadDir, FsError>;
+    fn mkdir(&mut self, path: &str) -> Result<(), FsError>;
+    /// Removes a file or an empty directory.
+    fn remove(&mut self, path: &str) -> Result<(), FsError>;
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError>;
+
+    fn open(&mut self, path: &str, mode: OpenMode) -> Result<Self::File, FsError>;
+    fn read(&mut self, file: &Self::File, buf: &mut [u8]) -> Result<usize, FsError>;
+    fn write(&mut self, file: &Self::File, data: &[u8]) -> Result<usize, FsError>;
+    fn seek(&mut self, file: &Self::File, to: SeekFrom) -> Result<u64, FsError>;
+    /// Sets the file's length (growth reads as zeros).
+    fn truncate(&mut self, file: &Self::File, len: u64) -> Result<(), FsError>;
+    /// Closes the file; the backend frees its slot even when the close fails (it retries internally).
+    fn close(&mut self, file: Self::File) -> Result<(), FsError>;
+}

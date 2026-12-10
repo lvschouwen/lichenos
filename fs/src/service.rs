@@ -1,21 +1,14 @@
 //! The capability-shaped service. Every entry point takes the caller's [`Capability`] and checks it before the
 //! volume is touched; a request outside the capability is `FsError::Denied`.
 
-use crate::block::{BlockDevice, Window, SECTOR};
-use crate::dev::Adapter;
+use crate::backend::{Backend, MountError};
 use crate::error::FsError;
-use crate::mbr::find_fat_partition;
-use crate::path::{components, validate, Prefix, NAME_MAX};
-use core::ops::ControlFlow;
+use crate::fat::MountToken;
+use crate::path::{validate, Prefix, NAME_MAX};
 use core::sync::atomic::{AtomicU32, Ordering};
-use hadris_fat::embedded::sync::Fat;
-use hadris_fat::embedded::{Dir, File, MountToken, Options};
-use hadris_fs::{DirCursor, FileType, OpenOptions};
 
 /// Next capability id; 0 is never issued (the empty-slot owner).
 static NEXT_CAP: AtomicU32 = AtomicU32::new(1);
-
-type Volume<'m, D, const N: usize> = Fat<'m, Adapter<Window<D>>, N>;
 
 /// What a capability allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +113,25 @@ impl DirEntry {
     pub fn name(&self) -> &str {
         core::str::from_utf8(&self.name[..usize::from(self.len)]).unwrap_or("")
     }
+
+    /// Fills the entry from a backend's listing; `None` (entry left unchanged in `kind` and `size`, name undefined)
+    /// when the name does not fit [`NAME_MAX`] bytes.
+    pub fn set(&mut self, name: impl Iterator<Item = char>, kind: FileKind, size: u64) -> Option<()> {
+        let mut n = 0usize;
+        for ch in name {
+            let mut tmp = [0u8; 4];
+            let b = ch.encode_utf8(&mut tmp).as_bytes();
+            if n + b.len() > NAME_MAX {
+                return None;
+            }
+            self.name[n..n + b.len()].copy_from_slice(b);
+            n += b.len();
+        }
+        self.len = n as u8;
+        self.kind = kind;
+        self.size = size;
+        Some(())
+    }
 }
 
 /// One `readdir` batch: `count` entries written, and the cursor to continue with when the buffer filled
@@ -130,38 +142,33 @@ pub struct ReadDir {
     pub next: Option<u64>,
 }
 
-struct Slot<'m> {
-    file: Option<File<'m>>,
+struct Slot<F> {
+    file: Option<F>,
     generation: u16,
     owner: u32,
     readable: bool,
     writable: bool,
 }
 
-/// The mounted volume and its open-file table.
-pub struct FsService<'m, D: BlockDevice, const FILES: usize = 4> {
-    fat: Volume<'m, D, FILES>,
-    slots: [Slot<'m>; FILES],
-    /// A close failed: the engine keeps that file's slot until a later sync succeeds (#630 review M1).
-    needs_sync: bool,
+/// The mounted volume and its open-file table: capability checks and handle bookkeeping over a [`Backend`].
+pub struct FsService<'m, B: Backend<'m, FILES>, const FILES: usize = 4> {
+    vol: B,
+    slots: [Slot<B::File>; FILES],
+    _token: core::marker::PhantomData<&'m mut MountToken>,
 }
 
-impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
+impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     /// Handle indices are `u8`.
     const FILES_FIT: () = assert!(FILES <= 256, "FsService supports at most 256 open files");
 
-    /// Finds the FAT partition (MBR or bare volume) and mounts it. A damaged boot sector is `Corrupt`, never a
-    /// panic: the engine validates the BPB and the partition is bounds-checked here first.
-    pub fn mount(mut dev: D, token: &'m mut MountToken) -> Result<Self, FsError> {
+    /// Mounts the volume. The backend's outcomes stay apart (`MountError`): a damaged boot sector is `Corrupt`,
+    /// never a panic, and a failed mount writes nothing.
+    pub fn mount(dev: B::Dev, token: &'m mut MountToken) -> Result<Self, MountError> {
         let () = Self::FILES_FIT;
-        let mut s0 = [0u8; SECTOR];
-        dev.read_sectors(0, &mut s0).map_err(|_| FsError::Io)?;
-        let part = find_fat_partition(&s0, dev.sector_count()).ok_or(FsError::Corrupt)?;
-        let window = Window { dev, start: part.start, count: part.count };
-        let fat = Fat::mount_with(Adapter(window), token, Options::new()).map_err(|e| FsError::from(e.kind()))?;
+        let vol = B::mount(dev, token)?;
         let slots =
             core::array::from_fn(|_| Slot { file: None, generation: 0, owner: 0, readable: false, writable: false });
-        Ok(Self { fat, slots, needs_sync: false })
+        Ok(Self { vol, slots, _token: core::marker::PhantomData })
     }
 
     /// Issues a capability with a fresh id (a global monotonic counter, never reused, unique across mounts).
@@ -182,7 +189,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
         for i in 0..FILES {
             if self.slots[i].owner == cap.id {
                 if let Some(file) = self.slots[i].file.take() {
-                    if let Err(e) = self.close_file(file) {
+                    if let Err(e) = self.vol.close(file) {
                         result = Err(e);
                     }
                 }
@@ -191,67 +198,24 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
         result
     }
 
-    /// Closes an engine file. When that fails the engine holds the file's slot until a sync succeeds, so remember
-    /// it and try at once; later requests retry through `reclaim` (a flaky card must not leak slots for good).
-    fn close_file(&mut self, file: File<'m>) -> Result<(), FsError> {
-        let result = self.fat.close(file).map_err(|e| FsError::from(e.kind()));
-        if result.is_err() {
-            self.needs_sync = true;
-            self.reclaim();
-        }
-        result
-    }
-
-    /// Best-effort sync after a failed close; a read-only mount or a still-failing card simply leaves it pending.
-    fn reclaim(&mut self) {
-        if self.needs_sync && self.fat.sync().is_ok() {
-            self.needs_sync = false;
-        }
-    }
-
-    /// Flushes file sizes and FAT state; call before the card can be removed or power cut.
+    /// Flushes file sizes and volume state; call before the card can be removed or power cut.
     pub fn sync(&mut self) -> Result<(), FsError> {
-        let r = self.fat.sync().map_err(|e| FsError::from(e.kind()));
-        self.needs_sync = r.is_err() && self.needs_sync;
-        r
+        self.vol.sync()
+    }
+
+    /// Free space of the volume in bytes.
+    pub fn free_space(&mut self) -> Result<u64, FsError> {
+        self.vol.free_space()
     }
 
     /// Gives the device back after writing everything.
-    pub fn unmount(self) -> Result<D, FsError> {
-        let adapter = self.fat.unmount().map_err(|e| FsError::from(e.kind()))?;
-        Ok(adapter.0.dev)
-    }
-
-    /// Walks to the directory holding the last component; returns it and the leaf name. `path` must be below the
-    /// volume root (it has a leaf).
-    fn parent<'p>(&mut self, path: &'p str) -> Result<(Dir, &'p str), FsError> {
-        let mut dir = self.fat.root();
-        let mut it = components(path)?;
-        let mut leaf = it.next().ok_or(FsError::BadPath)?;
-        for next in it {
-            dir = self.fat.open_dir(dir, leaf).map_err(|e| FsError::from(e.kind()))?;
-            leaf = next;
-        }
-        Ok((dir, leaf))
-    }
-
-    fn dir_at(&mut self, path: &str) -> Result<Dir, FsError> {
-        let mut dir = self.fat.root();
-        for c in components(path)? {
-            dir = self.fat.open_dir(dir, c).map_err(|e| FsError::from(e.kind()))?;
-        }
-        Ok(dir)
+    pub fn unmount(self) -> Result<B::Dev, FsError> {
+        self.vol.unmount()
     }
 
     pub fn stat(&mut self, cap: &Capability, path: &str) -> Result<Stat, FsError> {
         check(cap, path, false, false)?;
-        if path == "/" {
-            return Ok(Stat { kind: FileKind::Dir, size: 0 });
-        }
-        let (dir, leaf) = self.parent(path)?;
-        let m = self.fat.metadata(dir, leaf).map_err(|e| FsError::from(e.kind()))?;
-        let kind = if m.file_type() == FileType::Dir { FileKind::Dir } else { FileKind::File };
-        Ok(Stat { kind, size: m.len() })
+        self.vol.stat(path)
     }
 
     /// Lists up to `out.len()` entries of the directory at `path`, from `cursor` (0 = start).
@@ -266,52 +230,25 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
         if out.is_empty() {
             return Err(FsError::Invalid);
         }
-        let dir = self.dir_at(path)?;
-        let (mut count, mut last) = (0usize, None);
-        self.fat
-            .list(dir, DirCursor::from_raw(cursor), |e| {
-                if count == out.len() {
-                    return ControlFlow::Break(());
-                }
-                if fill(&mut out[count], e).is_some() {
-                    count += 1;
-                }
-                last = Some(e.next_cursor().into_raw());
-                ControlFlow::Continue(())
-            })
-            .map_err(|e| FsError::from(e.kind()))?;
-        // The listing stopped on a full buffer exactly when the callback broke; resume after the last entry seen.
-        let next = if count == out.len() && count > 0 { last } else { None };
-        Ok(ReadDir { count, next })
+        self.vol.readdir(path, cursor, out)
     }
 
     pub fn mkdir(&mut self, cap: &Capability, path: &str) -> Result<(), FsError> {
         check(cap, path, true, true)?;
-        let (dir, leaf) = self.parent(path)?;
-        self.fat.create_dir(dir, leaf).map(|_| ()).map_err(|e| e.kind().into())
+        self.vol.mkdir(path)
     }
 
     /// Removes a file or an empty directory.
     pub fn remove(&mut self, cap: &Capability, path: &str) -> Result<(), FsError> {
         check(cap, path, true, true)?;
-        self.reclaim();
-        let (dir, leaf) = self.parent(path)?;
-        let m = self.fat.metadata(dir, leaf).map_err(|e| FsError::from(e.kind()))?;
-        if m.file_type() == FileType::Dir {
-            self.fat.remove_dir(dir, leaf).map_err(|e| e.kind().into())
-        } else {
-            self.fat.remove_file(dir, leaf).map_err(|e| e.kind().into())
-        }
+        self.vol.remove(path)
     }
 
     /// Renames or moves within the capability: both ends must be inside it.
     pub fn rename(&mut self, cap: &Capability, from: &str, to: &str) -> Result<(), FsError> {
         check(cap, from, true, true)?;
         check(cap, to, true, true)?;
-        self.reclaim();
-        let (fd, fname) = self.parent(from)?;
-        let (td, tname) = self.parent(to)?;
-        self.fat.rename(fd, fname, td, tname).map_err(|e| e.kind().into())
+        self.vol.rename(from, to)
     }
 
     pub fn open(&mut self, cap: &Capability, path: &str, mode: OpenMode) -> Result<FileHandle, FsError> {
@@ -321,17 +258,8 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
             return Err(FsError::Denied);
         }
         check(cap, path, writes, true)?;
-        self.reclaim();
         let index = self.slots.iter().position(|s| s.file.is_none()).ok_or(FsError::TooManyOpen)?;
-        let (dir, leaf) = self.parent(path)?;
-        let o = OpenOptions::new();
-        let o = match mode {
-            OpenMode::Read => o.read(),
-            OpenMode::Update => o.read().write(),
-            OpenMode::Create => o.write().create().truncate(),
-            OpenMode::Append => o.write().create().append(),
-        };
-        let file = self.fat.open(dir, leaf, o).map_err(|e| FsError::from(e.kind()))?;
+        let file = self.vol.open(path, mode)?;
         let s = &mut self.slots[index];
         s.generation = s.generation.wrapping_add(1);
         *s = Slot { file: Some(file), generation: s.generation, owner: cap.id, readable: reads, writable: writes };
@@ -352,7 +280,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
             return Err(FsError::Denied);
         }
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
-        self.fat.read(file, buf).map_err(|e| e.kind().into())
+        self.vol.read(file, buf)
     }
 
     pub fn write(&mut self, cap: &Capability, h: FileHandle, data: &[u8]) -> Result<usize, FsError> {
@@ -361,24 +289,29 @@ impl<'m, D: BlockDevice, const FILES: usize> FsService<'m, D, FILES> {
             return Err(FsError::Denied);
         }
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
-        self.fat.write(file, data).map_err(|e| e.kind().into())
+        self.vol.write(file, data)
     }
 
     pub fn seek(&mut self, cap: &Capability, h: FileHandle, to: SeekFrom) -> Result<u64, FsError> {
         let i = self.slot(cap, h)?;
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
-        let pos = match to {
-            SeekFrom::Start(n) => hadris_fs::SeekFrom::Start(n),
-            SeekFrom::Current(n) => hadris_fs::SeekFrom::Current(n),
-            SeekFrom::End(n) => hadris_fs::SeekFrom::End(n),
-        };
-        self.fat.seek(file, pos).map_err(|e| e.kind().into())
+        self.vol.seek(file, to)
+    }
+
+    /// Sets an open file's length. Not on the IPC protocol yet; the backend contract has it for #832.
+    pub fn truncate(&mut self, cap: &Capability, h: FileHandle, len: u64) -> Result<(), FsError> {
+        let i = self.slot(cap, h)?;
+        if !self.slots[i].writable || !cap.rights.write {
+            return Err(FsError::Denied);
+        }
+        let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
+        self.vol.truncate(file, len)
     }
 
     pub fn close(&mut self, cap: &Capability, h: FileHandle) -> Result<(), FsError> {
         let i = self.slot(cap, h)?;
         let file = self.slots[i].file.take().ok_or(FsError::BadHandle)?;
-        self.close_file(file)
+        self.vol.close(file)
     }
 }
 
@@ -393,22 +326,4 @@ fn check(cap: &Capability, path: &str, write: bool, below: bool) -> Result<(), F
     } else {
         Err(FsError::Denied)
     }
-}
-
-/// Copies a listed entry into `out`; `None` when its name does not fit [`NAME_MAX`] bytes.
-fn fill(out: &mut DirEntry, e: &hadris_fat::embedded::Entry<'_, '_>) -> Option<()> {
-    let mut n = 0usize;
-    for ch in e.chars() {
-        let mut tmp = [0u8; 4];
-        let b = ch.encode_utf8(&mut tmp).as_bytes();
-        if n + b.len() > NAME_MAX {
-            return None;
-        }
-        out.name[n..n + b.len()].copy_from_slice(b);
-        n += b.len();
-    }
-    out.len = n as u8;
-    out.kind = if e.is_dir() { FileKind::Dir } else { FileKind::File };
-    out.size = e.len();
-    Some(())
 }

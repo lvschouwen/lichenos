@@ -42,3 +42,9 @@ fn plausible_bpb(s: &[u8; SECTOR]) -> bool {
         && reserved >= 1
         && (1..=2).contains(&s[16])
 }
+
+/// True when a partition entry of sector 0 claims a FAT type: such a medium that `find_fat_partition` still refuses
+/// is a damaged FAT card, not a blank or foreign one.
+pub(crate) fn claims_fat(sector0: &[u8; SECTOR]) -> bool {
+    sector0[510] == 0x55 && sector0[511] == 0xAA && (0..4).any(|i| FAT_TYPES.contains(&sector0[446 + 16 * i + 4]))
+}
