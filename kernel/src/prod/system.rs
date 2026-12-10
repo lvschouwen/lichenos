@@ -134,9 +134,9 @@ impl Host for Badge {
 static SVC: Global<SystemSvc<Badge>> = Global::new(SystemSvc::new(Badge { flash: SettingsFlash }));
 
 /// Run `f` on the service. Core 0 only (the router's hart and the console's), never re-entered: no service entry calls
-/// back into the router or the console. Only the cold entry (and, in an image without `kcold`, the same body resident)
-/// uses it.
-fn with<T>(f: impl FnOnce(&mut SystemSvc<Badge>) -> T) -> T {
+/// back into the router or the console. The cold entry uses it (and in an image without `kcold`, the same body resident),
+/// and the dev console's power word (a resident call of `Host::power`, no request decoding).
+pub(crate) fn with<T>(f: impl FnOnce(&mut SystemSvc<Badge>) -> T) -> T {
     // SAFETY: core 0's serve loop is the only caller (the router's entries and the dev console's commands both run
     // there, outside any trap), and each borrow ends with `f`, before the next entry.
     f(unsafe { SVC.get() })

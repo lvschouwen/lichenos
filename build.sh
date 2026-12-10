@@ -299,7 +299,7 @@ else
       kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64 kernel-gfx-bench-l2-64 ;;
     c6-dev)
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core lichen-platform-esp32p4 sha2) \
-        kernel c6-dev esp32p4,c6-dev kernel-c6-dev ;;
+        kernel c6-dev esp32p4,c6-dev,kcold kernel-c6-dev kcold ;;
     compositor-bench) kernel compositor-bench esp32p4,compositor-bench kernel-compositor-bench ;;
     sys-bench)
       # The svc-kill dev console is in this image (prod-profile otherwise): release prep must refuse sys-bench images (#797).
@@ -336,7 +336,7 @@ else
       python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
     c6-link-bench)
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
-        kernel c6-link-bench esp32p4,c6-link-bench kernel-c6-link-bench ;;
+        kernel c6-link-bench esp32p4,c6-link-bench,kcold kernel-c6-link-bench kcold ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
