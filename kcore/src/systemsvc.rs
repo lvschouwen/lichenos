@@ -79,6 +79,7 @@ impl<H: Host> SystemSvc<H> {
         &mut self.host
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn store(&mut self) -> Result<&mut Settings, Errno> {
         if self.store.is_none() {
             self.store = Some(Settings::open(self.host.flash()).map_err(store_errno)?);
@@ -86,12 +87,14 @@ impl<H: Host> SystemSvc<H> {
         self.store.as_mut().ok_or(err::EIO)
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn setting_get(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Result<usize, Errno> {
         self.store()?;
         let (Some(s), h) = (self.store.as_ref(), &mut self.host) else { return Err(err::EIO) };
         s.get(h.flash(), key, out).map_err(store_errno)?.ok_or(err::ENOENT)
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn setting_set(&mut self, pid: u32, key: &str, value: &[u8]) -> Result<(), Errno> {
         if read_only(key) {
             return Err(err::EROFS);
@@ -112,6 +115,7 @@ impl<H: Host> SystemSvc<H> {
 
     /// An app's line to the console: escaped, within the pid's budget (`logsafe`). A dropped line still gets
     /// `Logged`: the app has no use for the refusal and the notice reports the count.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         let drops = match self.limit.check(pid, self.host.now_ms()) {
             Verdict::Drop => return,
@@ -127,6 +131,7 @@ impl<H: Host> SystemSvc<H> {
     }
 
     /// One decoded request, already permitted, into its reply (`val` holds a setting's value).
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn serve<'v>(&mut self, pid: u32, req: Request<'_>, val: &'v mut [u8; VALUE_MAX]) -> Result<Reply<'v>, Errno> {
         Ok(match req {
             Request::Log { level, text } => {

@@ -129,7 +129,19 @@ fn room(need: usize) -> bool {
     true
 }
 
+// The console's command dispatch is cold code (#842), like the reply builder: a word typed by a person.
+crate::kcold_fn!(5, __kcold_entry_5, act_cold(a: *const Action) -> () {
+    // SAFETY: `act` hands over ownership of a live `Action` through this pointer and forgets it; it is read once.
+    unsafe { act_body(core::ptr::read(a)) }
+});
+
 fn act(a: Action) {
+    let a = core::mem::ManuallyDrop::new(a);
+    // NotReady (no blob): the word is not acted on; its action is dropped, which owns nothing.
+    let _ = act_cold(&*a);
+}
+
+fn act_body(a: Action) {
     let cmd = match a {
         Action::Reject(r) => {
             if room(ERR_ROOM) {
@@ -324,7 +336,26 @@ fn reply_error(reason: &str) {
     let _ = con::render_error(&mut crate::console::Raw, reason);
 }
 
+// The console's reply builder (the snapshot of versions, boot, pools, counters, watchdog and its rendering) is cold
+// code (#842): a console word, never on a trap or service path. Before the install (or without the blob) a reply is
+// simply not printed.
+crate::kcold_fn!(4, __kcold_entry_4, reply_cold(cmd: *const Command, pools: *const PoolInfo, np: usize, procs: *const ProcInfo, nr: usize, faults: *const FaultRecord, nf: usize) -> () {
+    // SAFETY: `reply` passes its own live slices (a pointer and the length of each), valid for this call.
+    unsafe {
+        reply_body(
+            &*cmd,
+            core::slice::from_raw_parts(pools, np),
+            core::slice::from_raw_parts(procs, nr),
+            core::slice::from_raw_parts(faults, nf),
+        )
+    }
+});
+
 fn reply(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[FaultRecord]) {
+    let _ = reply_cold(cmd, pools.as_ptr(), pools.len(), procs.as_ptr(), procs.len(), faults.as_ptr(), faults.len());
+}
+
+fn reply_body(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[FaultRecord]) {
     let mut hex = [0u8; 8];
     let stage = con::hex_u32(crate::bootstate::booted().map_or(0, |i| i.stage_build), &mut hex);
     let booted = crate::bootstate::booted();

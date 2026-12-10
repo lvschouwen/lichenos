@@ -13,10 +13,9 @@ use crate::global::Global;
 use crate::kreplyln;
 use crate::platform::hw;
 use lichen_abi::msg::{decode, encode, MSG_MAX};
-use lichen_abi::svc::id;
 use lichen_abi::svc::system::{Reply, Request};
 use lichen_kcore::console::{Feed, LineAssembler, LINE_MAX};
-use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
+use lichen_kcore::ipc::{ConnInfo, SvcOut};
 use lichen_kcore::setcmd::{self, SetCmd};
 
 #[cfg(feature = "c6-dev")]
@@ -77,7 +76,7 @@ fn command(line: &str) {
         return;
     };
     let c = ConnInfo { conn: 0, client: 0, pid: 0, badge: 0, caps };
-    let out = crate::prod::system::with(|s| s.call(id::SYSTEM, &c, &mut buf, n, Moved::NONE, false));
+    let out = crate::prod::system::call(&c, &mut buf, n);
     match out {
         SvcOut::Reply { len, .. } => match decode::<Reply>(&buf[..len as usize]) {
             Ok((_, Ok(Reply::Setting { value }))) => {

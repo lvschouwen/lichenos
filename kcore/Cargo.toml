@@ -8,6 +8,8 @@ description = "Lichen v3 kernel pure logic: no hardware, no asm, host-tested."
 [features]
 # Hang reproducer for #646 (a view without the window entry). Never in a release or default build.
 probe-646 = []
+# #842: the system service's settings code is cold (linked into KCOLD by the kernel's `kcold` feature); host builds keep it in .text.
+kcold = []
 
 [dependencies]
 lichen-abi = { path = "../abi" }

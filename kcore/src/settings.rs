@@ -79,10 +79,12 @@ pub fn valid_key(key: &str) -> bool {
 }
 
 /// FNV-1a: the index compares hashes before it reads a key back.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn hash(key: &[u8]) -> u32 {
     key.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn encode(key: &[u8], value: &[u8], out: &mut [u8; REC_MAX]) -> usize {
     let body = 2 + key.len() + value.len();
     out[0] = key.len() as u8;
@@ -94,6 +96,7 @@ fn encode(key: &[u8], value: &[u8], out: &mut [u8; REC_MAX]) -> usize {
     body + 4
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn header_bytes(seq: u32) -> [u8; HEADER as usize] {
     let mut h = [0u8; HEADER as usize];
     h[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -105,6 +108,7 @@ fn header_bytes(seq: u32) -> [u8; HEADER as usize] {
 }
 
 /// The seq of sector `s`'s header, None for an erased, torn or foreign one.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn header(f: &mut impl Flash, s: u32) -> Result<Option<u32>, Error> {
     let mut h = [0u8; HEADER as usize];
     f.read(s * SECTOR, &mut h)?;
@@ -115,6 +119,7 @@ fn header(f: &mut impl Flash, s: u32) -> Result<Option<u32>, Error> {
 
 /// The record at `at` (absolute in the window, `pos` inside its sector) into `rec`: its length, or None where the log
 /// ends (erased, torn, foreign or past the sector).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn read_record(f: &mut impl Flash, base: u32, pos: u32, rec: &mut [u8; REC_MAX]) -> Result<Option<usize>, Error> {
     if pos + 6 > SECTOR {
         return Ok(None);
@@ -134,6 +139,7 @@ fn read_record(f: &mut impl Flash, base: u32, pos: u32, rec: &mut [u8; REC_MAX])
 }
 
 /// Program `data` at `at` and read it back.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn write_verified(f: &mut impl Flash, at: u32, data: &[u8]) -> Result<(), Error> {
     f.program(at, data)?;
     let mut b = [0u8; CHUNK];
@@ -147,6 +153,7 @@ fn write_verified(f: &mut impl Flash, at: u32, data: &[u8]) -> Result<(), Error>
 }
 
 /// Whether `[from, to)` is all 0xFF.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn erased(f: &mut impl Flash, from: u32, to: u32) -> Result<bool, Error> {
     let mut b = [0u8; CHUNK];
     let mut at = from;
@@ -184,6 +191,7 @@ pub struct Settings {
 
 impl Settings {
     /// The store as the flash holds it. Two foreign or erased sectors are an empty store (the first SET erases).
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn open(f: &mut impl Flash) -> Result<Settings, Error> {
         let mut s = Settings { active: None, seq: 0, end: HEADER, clean: false, n: 0, idx: [NO_ENTRY; KEYS] };
         let cur = match (header(f, 0)?, header(f, 1)?) {
@@ -205,6 +213,7 @@ impl Settings {
     }
 
     /// Index every record of the active sector up to the first that does not check.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn scan(&mut self, f: &mut impl Flash) -> Result<(), Error> {
         let base = self.base();
         let mut rec = [0u8; REC_MAX];
@@ -223,6 +232,7 @@ impl Settings {
     }
 
     /// The index slot of `key`.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn find(&self, f: &mut impl Flash, key: &[u8], h: u32) -> Result<Option<usize>, Error> {
         let mut k = [0u8; 2 + KEY_MAX];
         for i in 0..self.n {
@@ -239,6 +249,7 @@ impl Settings {
     }
 
     /// A record of `key` (hash `h`) now lives at `off`, or the key is gone (`deleted`).
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn apply(&mut self, found: Option<usize>, off: u32, h: u32, deleted: bool) {
         match (found, deleted) {
             (Some(i), true) => {
@@ -264,6 +275,7 @@ impl Settings {
     }
 
     /// `key`'s value into `out`: its length, or None for a key that is not set.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn get(&self, f: &mut impl Flash, key: &str, out: &mut [u8; VALUE_MAX]) -> Result<Option<usize>, Error> {
         if !valid_key(key) {
             return Ok(None);
@@ -278,6 +290,7 @@ impl Settings {
 
     /// Set `key` to `value` (empty: delete it). Ok once the record is on the flash and read back; a SET that changes
     /// nothing writes nothing.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn set(&mut self, f: &mut impl Flash, key: &str, value: &[u8]) -> Result<(), Error> {
         if !valid_key(key) {
             return Err(Error::BadKey);
@@ -319,6 +332,7 @@ impl Settings {
     }
 
     /// Write the live records but `skip`, then `rec`, into the other sector and make it the active one.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn compact(&mut self, f: &mut impl Flash, skip: Option<usize>, h: u32, rec: &[u8]) -> Result<(), Error> {
         let deleted = rec[1] == 0;
         let target = self.active.map_or(0, |s| 1 - s);

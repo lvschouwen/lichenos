@@ -134,14 +134,32 @@ impl Host for Badge {
 static SVC: Global<SystemSvc<Badge>> = Global::new(SystemSvc::new(Badge { flash: SettingsFlash }));
 
 /// Run `f` on the service. Core 0 only (the router's hart and the console's), never re-entered: no service entry calls
-/// back into the router or the console.
-pub(crate) fn with<T>(f: impl FnOnce(&mut SystemSvc<Badge>) -> T) -> T {
+/// back into the router or the console. Only the cold entry (and, in an image without `kcold`, the same body resident)
+/// uses it.
+fn with<T>(f: impl FnOnce(&mut SystemSvc<Badge>) -> T) -> T {
     // SAFETY: core 0's serve loop is the only caller (the router's entries and the dev console's commands both run
     // there, outside any trap), and each borrow ends with `f`, before the next entry.
     f(unsafe { SVC.get() })
 }
 
-/// The router's handle on the service (the prod hub's `Svc`, nested in `svcpair::Pair` beside the others).
+// The service's request handling (decode, the settings store, the clock, the log, power) is cold code (#842): one
+// request per app call, far from any trap or fast path, so it lives in KCOLD and costs the resident image only this
+// trampoline. NotReady (an image without the blob, a refused install) answers ENODEV, like the block service.
+crate::kcold_fn!(3, __kcold_entry_3, cold_call(c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
+    // SAFETY: `call` passes its own live arguments, valid for this call; core 0 alone (see `with`).
+    unsafe { *out = with(|s| s.call(id::SYSTEM, &*c, &mut *buf, len, Moved::NONE, false)) }
+});
+
+/// One request on the system service (the router's and the dev console's entry), with no handle moved.
+pub(crate) fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
+    let mut out = SvcOut::Fail(err::ENODEV);
+    let _ = cold_call(c, buf, len, &mut out);
+    out
+}
+
+/// The router's handle on the service (the prod hub's `Svc`, nested in `svcpair::Pair` beside the others): a resident
+/// shell over the cold entry. The service has nothing to do for a cancel, a closed connection, a rejected handle or a
+/// poll, so those never leave the shell.
 pub struct SystemHub;
 
 impl Services for SystemHub {
@@ -150,27 +168,28 @@ impl Services for SystemHub {
     }
     fn call(
         &mut self,
-        svc: u16,
+        _svc: u16,
         c: &ConnInfo,
         buf: &mut [u8; MSG_MAX],
         len: usize,
         moved: Moved,
         oneway: bool,
     ) -> SvcOut {
-        with(|s| s.call(svc, c, buf, len, moved, oneway))
+        // The service's own rules, kept here so a refusal does not need the cold code.
+        if oneway {
+            return SvcOut::Fail(err::ENOTSUP);
+        }
+        if moved.is_some() {
+            return SvcOut::Fail(err::EINVAL);
+        }
+        call(c, buf, len)
     }
-    fn cancel(&mut self, svc: u16, p: usize) -> Moved {
-        with(|s| s.cancel(svc, p))
+    fn cancel(&mut self, _svc: u16, _p: usize) -> Moved {
+        Moved::NONE
     }
-    fn closed(&mut self, svc: u16, c: &ConnInfo) {
-        with(|s| s.closed(svc, c))
-    }
-    fn rejected(&mut self, svc: u16, give: Moved) {
-        with(|s| s.rejected(svc, give))
-    }
-    fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
-        with(|s| s.poll(each))
-    }
+    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {}
+    fn rejected(&mut self, _svc: u16, _give: Moved) {}
+    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
 }
 
 /// Process manager: a process ended (for health's fault count).
