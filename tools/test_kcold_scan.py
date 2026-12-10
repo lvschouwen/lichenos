@@ -120,7 +120,7 @@ class DataTests(unittest.TestCase):
 
     RO = 0x4FF30000
 
-    def elf(self, rodata, symbols=(), cold=b"\0\0\0\0"):
+    def elf(self, rodata, symbols=(), cold=bytes(0x100)):
         return mini_elf({b".text": (PC, jal(1, 8), 6), b".rodata": (self.RO, rodata, 2), b".text.kcold": (LO, cold, 6)}, symbols)
 
     def test_a_function_pointer_into_kcold_in_rodata_fails_the_image_check(self):
@@ -149,3 +149,8 @@ class DataTests(unittest.TestCase):
 
     def test_the_cold_section_itself_is_not_scanned(self):
         self.assertEqual(ci.check_kcold_data(self.elf(w(0), cold=w(LO + 4))), [])
+
+    def test_an_odd_word_or_one_past_the_cold_code_is_a_constant(self):
+        cold = bytes(16)  # .text.kcold is LO..LO+16
+        self.assertEqual(ci.check_kcold_data(self.elf(w(LO + 5) + w(LO + 0x100), cold=cold)), [])
+        self.assertEqual(len(ci.check_kcold_data(self.elf(w(LO + 8), cold=cold))), 1)

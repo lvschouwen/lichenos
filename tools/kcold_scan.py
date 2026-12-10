@@ -110,13 +110,14 @@ def scan(code: bytes, base: int, lo: int, hi: int) -> list:
 
 
 def scan_words(data: bytes, base: int, lo: int, hi: int) -> list:
-    """[(address, value)] of every 4-aligned little-endian word of `data` (linked at `base`) inside [lo, hi).
+    """[(address, value)] of every 4-aligned little-endian word of `data` (linked at `base`) inside [lo, hi) and even (RV32C code starts on a
+    2-byte boundary; an odd word is a coincidental constant, #829).
 
     Resident data that holds a KCOLD address (a function pointer, a vtable slot, a fmt Debug impl) lets resident code reach
     cold code without the call table (#829). An unaligned stored address cannot occur in compiler-emitted data."""
     out = []
     for off in range((-base) % 4, len(data) - 3, 4):
         v = struct.unpack_from("<I", data, off)[0]
-        if lo <= v < hi:
+        if lo <= v < hi and not v & 1:
             out.append((base + off, v))
     return out

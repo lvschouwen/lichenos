@@ -316,13 +316,19 @@ def check_kcold_data(d: bytes) -> list[str]:
     names = raw[shstrndx][4]
     scan_words = _scan_module().scan_words
     tables, entries = _kcold_data_allowed(d, raw)
+    # only the cold code actually linked can be named: a word past its end is a constant (fail closed to the whole region
+    # when the section is absent)
+    hi = KCOLD_BASE + KCOLD_LEN
+    for sh_name, typ, _f, addr, _o, size, *_ in raw:
+        if d[names + sh_name:d.index(b"\0", names + sh_name)] == b".text.kcold" and size:
+            hi = addr + size
     kept, errs = set(), []
     for sh_name, typ, flags, addr, off, size, *_ in raw:
         name = d[names + sh_name:d.index(b"\0", names + sh_name)]
         # PROGBITS, ALLOC, not EXECINSTR; the cold section and anything linked inside KCOLD is the cold side itself
         if typ != 1 or not flags & SHF_ALLOC or flags & 4 or not size or KCOLD_BASE <= addr < KCOLD_BASE + KCOLD_LEN:
             continue
-        for at, v in scan_words(d[off:off + size], addr, KCOLD_BASE, KCOLD_BASE + KCOLD_LEN):
+        for at, v in scan_words(d[off:off + size], addr, KCOLD_BASE, hi):
             if any(lo <= at < hi for lo, hi in tables):
                 continue
             if v in entries and v not in kept:
