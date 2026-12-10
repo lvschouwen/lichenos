@@ -160,8 +160,8 @@ pub enum Phase {
     Running,
 }
 
-/// The power-off sequencer. `poll` hands out each step once; the caller does it and calls `done` (or lets the deadline
-/// pass). It never blocks, and never asks the display, the shell or an app anything it must wait for.
+/// The power-off sequencer. `poll` hands out each step once; the caller does it and calls `done(step)` (or lets the
+/// deadline pass). It never blocks, and never asks the display, the shell or an app anything it must wait for.
 #[derive(Clone, Copy, Debug)]
 pub struct Sequencer {
     phase: Phase,
@@ -222,9 +222,10 @@ impl Sequencer {
         Some(step)
     }
 
-    /// The caller finished the step it was handed.
-    pub fn done(&mut self) {
-        if self.phase == Phase::Running && self.issued && self.index + 1 < STEPS.len() {
+    /// The caller finished `step`. Ignored unless it is the step handed out last and still running: a late answer for
+    /// a step that was skipped at its deadline must not complete the one that replaced it.
+    pub fn done(&mut self, step: Step) {
+        if self.phase == Phase::Running && self.issued && self.index + 1 < STEPS.len() && STEPS[self.index].0 == step {
             self.advance();
         }
     }
