@@ -32,7 +32,7 @@ pub use path::{Prefix, MAX_PATH, NAME_MAX};
 pub use service::{Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat};
 
 pub use fat::{FatBackend, MountToken};
-pub use lfs::LfsBackend;
+pub use lfs::{LfsBackend, LfsToken};
 
 /// The FAT service as the kernel mounts it: [`FsService`] over [`FatBackend`] with `N` open files.
 pub type FatService<'m, D, const N: usize = 4> = FsService<'m, FatBackend<'m, D, N>, N>;

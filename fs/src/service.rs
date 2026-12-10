@@ -3,7 +3,6 @@
 
 use crate::backend::{Backend, MountError};
 use crate::error::FsError;
-use crate::fat::MountToken;
 use crate::path::{validate, Prefix, NAME_MAX};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -154,7 +153,7 @@ struct Slot<F> {
 pub struct FsService<'m, B: Backend<'m, FILES>, const FILES: usize = 4> {
     vol: B,
     slots: [Slot<B::File>; FILES],
-    _token: core::marker::PhantomData<&'m mut MountToken>,
+    _token: core::marker::PhantomData<&'m mut B::Token>,
 }
 
 impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
@@ -163,7 +162,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
 
     /// Mounts the volume. The backend's outcomes stay apart (`MountError`): a damaged boot sector is `Corrupt`,
     /// never a panic, and a failed mount writes nothing.
-    pub fn mount(dev: B::Dev, token: &'m mut MountToken) -> Result<Self, MountError> {
+    pub fn mount(dev: B::Dev, token: &'m mut B::Token) -> Result<Self, MountError> {
         let () = Self::FILES_FIT;
         let vol = B::mount(dev, token)?;
         let slots =

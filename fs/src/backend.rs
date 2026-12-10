@@ -7,7 +7,6 @@
 
 use crate::block::BlockDevice;
 use crate::error::FsError;
-use crate::fat::MountToken;
 use crate::service::{DirEntry, OpenMode, ReadDir, SeekFrom, Stat};
 
 /// Why a volume did not mount. Never a reason to write: a mount only reads (#836). Preparing a blank medium is an
@@ -42,12 +41,15 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     /// prefixes the same way (FAT folds ASCII case, LittleFS does not), else a grant would cover a sibling directory.
     const CASE_SENSITIVE: bool = false;
     type Dev: BlockDevice;
+    /// The caller-owned memory a mount lives in: FAT's engine buffers, or LittleFS's whole engine state (the volume, 4
+    /// KiB caches), which is too big to move by value on a small stack. Lent for one mount at a time.
+    type Token;
     /// An open file as the backend knows it.
     type File;
 
     /// Mounts the volume on `dev`. The probe only reads: a failed mount leaves the medium byte-identical, and a
     /// blank medium is never formatted here.
-    fn mount(dev: Self::Dev, token: &'m mut MountToken) -> Result<Self, MountError>;
+    fn mount(dev: Self::Dev, token: &'m mut Self::Token) -> Result<Self, MountError>;
     /// Writes everything and gives the device back.
     fn unmount(self) -> Result<Self::Dev, FsError>;
     /// Makes everything written so far durable.

@@ -497,6 +497,50 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
         }
     }
 
+    /// `new_owned`, written at `p` field by field (no by-value `Fs` on the stack: it holds the 4 KiB cache and the slots).
+    ///
+    /// # Safety
+    /// `p` is valid for writes of `Self` and aligned; nothing refers into it.
+    #[allow(unsafe_code)]
+    pub unsafe fn init_owned_at(p: *mut Self, dev: S) {
+        use core::ptr::addr_of_mut;
+        let _ = Self::CACHE;
+        // SAFETY: the caller's contract; every field is written exactly once, none is read before.
+        unsafe {
+            addr_of_mut!((*p).dev).write(bd::Media::owned(dev));
+            addr_of_mut!((*p).root).write([NULL; 2]);
+            addr_of_mut!((*p).file_max).write(S::FILE_MAX);
+            addr_of_mut!((*p).name_max).write(S::NAME_MAX as crate::NameLength);
+            addr_of_mut!((*p).flags).write(0);
+            addr_of_mut!((*p).attr_max).write(S::ATTR_MAX as u16);
+            addr_of_mut!((*p).gstate).write(GState::ZERO);
+            addr_of_mut!((*p).gdisk).write(GState::ZERO);
+            addr_of_mut!((*p).gdelta).write(GState::ZERO);
+            addr_of_mut!((*p).la).write(Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 });
+            addr_of_mut!((*p).slots).write(Self::FREE_SLOTS);
+            Cache::<S::Cache>::init_at(addr_of_mut!((*p).rcache));
+        }
+    }
+
+    /// Back to the state of a fresh `new_owned` over the same storage, without building a second filesystem value
+    /// (the slot API reuses one in place; local change, see PROVENANCE.md). The storage must be attached again first
+    /// when its geometry can change: the block count is read anew.
+    pub fn reset(&mut self) {
+        self.dev.reports = 0;
+        self.dev.block_count = self.dev.inner.block_count();
+        self.rcache.drop();
+        self.la = Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 };
+        self.root = [NULL; 2];
+        self.gstate = GState::ZERO;
+        self.gdisk = GState::ZERO;
+        self.gdelta = GState::ZERO;
+        self.name_max = S::NAME_MAX as crate::NameLength;
+        self.flags = 0;
+        self.file_max = S::FILE_MAX;
+        self.attr_max = S::ATTR_MAX as u16;
+        self.slots = Self::FREE_SLOTS;
+    }
+
     /// Scan with a short device borrow and carry forward only validated state.
     #[inline(always)]
     pub fn discover(dev: &mut S) -> Result<MountedLayout> {

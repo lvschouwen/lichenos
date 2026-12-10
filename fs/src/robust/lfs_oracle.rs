@@ -5,7 +5,7 @@
 //! Rust writes, C verifies; C mutates, Rust verifies; Rust mutates again, C verifies; C formats and populates a fresh
 //! image, Rust verifies; and a negative control: a manifest that is wrong in one byte of content must fail in C.
 
-use crate::{Backend, BlockDevice, BlockError, DirEntry, FileKind, LfsBackend, MountToken, OpenMode, SECTOR};
+use crate::{Backend, BlockDevice, BlockError, DirEntry, FileKind, LfsBackend, LfsToken, OpenMode, SECTOR};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
@@ -198,7 +198,7 @@ fn c_tool(img: &Path, verb: &str, input: &str) -> (bool, String) {
 
 fn rust_session(img: &Path, f: impl FnOnce(&mut LfsBackend<'_, FileDisk, 4>)) {
     let dev = FileDisk(std::fs::OpenOptions::new().read(true).write(true).open(img).unwrap());
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = LfsBackend::<FileDisk, 4>::mount(dev, &mut token).expect("Rust mounts the image");
     f(&mut b);
     b.unmount().expect("unmount");

@@ -19,6 +19,7 @@ struct Card(Disk);
 
 impl Medium<'static> for Card {
     type Dev = Disk;
+    type Token = MountToken;
     fn card(&self) -> CardState {
         CardState { present: true, sectors: self.0.sector_count(), write_protected: false, generation: 1 }
     }

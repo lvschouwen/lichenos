@@ -72,10 +72,12 @@ pub struct CardState {
 /// The block device's side: the card's state, and a device plus a mount token while a card is ready.
 pub trait Medium<'m> {
     type Dev: BlockDevice;
+    /// What `attach` lends for the mount: the backend's `Token`.
+    type Token;
     fn card(&self) -> CardState;
     /// A device for the card that is up now, and a token for its mount. Called only while nothing is mounted (the
     /// previous mount's service and files are gone, so a token may be reused).
-    fn attach(&mut self) -> Option<(Self::Dev, &'m mut MountToken)>;
+    fn attach(&mut self) -> Option<(Self::Dev, &'m mut Self::Token)>;
     /// The mounted volume failed for good (repeated device faults): the driver may re-probe the card.
     fn failed(&mut self);
     /// Block transfers that failed in the device (not refusals such as a write-protected card or an out-of-range
@@ -181,7 +183,7 @@ pub struct Server<
     M: Medium<'m>,
     P: Policy,
     const FILES: usize,
-    B: Backend<'m, FILES, Dev = M::Dev> = FatBackend<'m, <M as Medium<'m>>::Dev, FILES>,
+    B: Backend<'m, FILES, Dev = M::Dev, Token = M::Token> = FatBackend<'m, <M as Medium<'m>>::Dev, FILES>,
 > {
     medium: M,
     policy: P,
@@ -202,7 +204,9 @@ pub struct Server<
     dir_gen: u8,
 }
 
-impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev>> Server<'m, M, P, FILES, B> {
+impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev, Token = M::Token>>
+    Server<'m, M, P, FILES, B>
+{
     pub fn new(medium: M, policy: P) -> Self {
         Self {
             medium,
@@ -612,7 +616,9 @@ fn salvage(msg: &[u8]) -> Header {
     Header { op: op.unwrap_or(0), txn: word(8).unwrap_or(0), ..BLIND }
 }
 
-impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev>> Server<'m, M, P, FILES, B> {
+impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev, Token = M::Token>>
+    Server<'m, M, P, FILES, B>
+{
     /// The connection with `badge` closed (its process ended: the PEER_CLOSED notice): its capability is revoked, which
     /// closes its files, and its directories go.
     pub fn closed(&mut self, badge: u32) {

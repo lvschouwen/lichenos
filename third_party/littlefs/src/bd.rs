@@ -64,6 +64,20 @@ impl<B: Buffer> Cache<B> {
         Self { position: CachePosition { block: 0, off: 0, size: 0 }, buf: B::filled(0) }
     }
 
+    /// `new`, written at `p` (the slot API builds a volume in a static without a by-value copy of it).
+    ///
+    /// # Safety
+    /// `p` is valid for writes of `Self` and aligned.
+    #[allow(unsafe_code)]
+    pub unsafe fn init_at(p: *mut Self) {
+        use core::ptr::addr_of_mut;
+        // SAFETY: the caller's contract; each field is written once.
+        unsafe {
+            addr_of_mut!((*p).position).write(CachePosition { block: 0, off: 0, size: 0 });
+            addr_of_mut!((*p).buf).write(B::filled(0));
+        }
+    }
+
     pub(crate) fn program_view(&mut self) -> ProgramView<'_> {
         ProgramView { position: &mut self.position, buf: self.buf.as_mut() }
     }

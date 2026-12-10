@@ -24,7 +24,8 @@ migrate = []
 long-names = []
 
 [lints.rust]
-unsafe_code = "forbid"
+# deny, not forbid: the in-place initialisers of the slot API (api/volume.rs, fs.rs, bd.rs) carry the only `unsafe`, #840
+unsafe_code = "deny"
 
 [[example]]
 name = "migrate_image"

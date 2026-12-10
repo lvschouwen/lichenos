@@ -12,6 +12,7 @@ use std::vec::Vec;
 pub struct Lfs;
 
 impl Kind for Lfs {
+    type Tok = crate::LfsToken<Disk, 4>;
     type B<'m> = LfsBackend<'m, Disk, 4>;
     fn format(disk: Disk) -> Result<(), FsError> {
         crate::format_lfs(disk)

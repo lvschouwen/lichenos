@@ -13,6 +13,7 @@ use std::vec::Vec;
 pub struct Fat;
 
 impl Kind for Fat {
+    type Tok = crate::MountToken;
     type B<'m> = FatBackend<'m, Disk, 4>;
     fn format(disk: Disk) -> Result<(), FsError> {
         crate::format(disk)

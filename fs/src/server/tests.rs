@@ -54,6 +54,7 @@ struct Ram {
 }
 impl Medium<'static> for Ram {
     type Dev = Dev;
+    type Token = MountToken;
     fn card(&self) -> CardState {
         self.state
     }

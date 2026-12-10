@@ -13,9 +13,9 @@
 use crate::backend::{Backend, MountError};
 use crate::block::{BlockDevice, BlockError, SECTOR};
 use crate::error::FsError;
-use crate::fat::MountToken;
 use crate::path::components;
 use crate::service::{DirEntry, FileKind, OpenMode, ReadDir, SeekFrom, Stat};
+use core::mem::MaybeUninit;
 use littlefs::{DiskVersion, Error, FileId, Filesystem, Info, OpenFlags, Storage, Volume};
 
 /// Bytes per block and sectors per block.
@@ -25,19 +25,24 @@ const SECTORS_PER_BLOCK: u64 = (BLOCK as u64) / (SECTOR as u64);
 /// The engine's view of the partition. Remembers a refused write so the engine's generic I/O error can be reported as
 /// read-only.
 pub struct Store<D: BlockDevice> {
-    dev: D,
+    /// The partition while a volume is mounted; none between mounts (the engine state outlives them, in the token).
+    dev: Option<D>,
     refused_write: bool,
 }
 
 impl<D: BlockDevice> Store<D> {
-    fn new(dev: D) -> Self {
-        Self { dev, refused_write: false }
+    fn attached(dev: D) -> Self {
+        Self { dev: Some(dev), refused_write: false }
+    }
+
+    fn dev(&mut self) -> Result<&mut D, Error> {
+        self.dev.as_mut().ok_or(Error::Io)
     }
 
     /// First sector of `block`, checked: a block beyond the device is the engine's `Corrupt`.
-    fn lba(&self, block: u32, off: u32) -> Result<u64, Error> {
+    fn lba(&mut self, block: u32, off: u32) -> Result<u64, Error> {
         let lba = u64::from(block) * SECTORS_PER_BLOCK + u64::from(off) / SECTOR as u64;
-        if lba >= self.dev.sector_count() {
+        if lba >= self.dev()?.sector_count() {
             return Err(Error::Corrupt);
         }
         Ok(lba)
@@ -54,17 +59,18 @@ impl<D: BlockDevice> Storage for Store<D> {
     type Lookahead = [u8; 8192];
 
     fn block_count(&self) -> u32 {
-        u32::try_from(self.dev.sector_count() / SECTORS_PER_BLOCK).unwrap_or(u32::MAX)
+        self.dev.as_ref().map_or(0, |d| u32::try_from(d.sector_count() / SECTORS_PER_BLOCK).unwrap_or(u32::MAX))
     }
 
     fn read(&mut self, block: u32, off: u32, buf: &mut [u8]) -> Result<(), Error> {
         let lba = self.lba(block, off)?;
-        self.dev.read_sectors(lba, buf).map_err(|_| Error::Io)
+        self.dev()?.read_sectors(lba, buf).map_err(|_| Error::Io)
     }
 
     fn prog(&mut self, block: u32, off: u32, data: &[u8]) -> Result<(), Error> {
         let lba = self.lba(block, off)?;
-        self.dev.write_sectors(lba, data).map_err(|e| {
+        let r = self.dev()?.write_sectors(lba, data);
+        r.map_err(|e| {
             self.refused_write |= e == BlockError::ReadOnly;
             Error::Io
         })
@@ -75,7 +81,7 @@ impl<D: BlockDevice> Storage for Store<D> {
     }
 
     fn sync(&mut self) -> Result<(), Error> {
-        self.dev.flush().map_err(|_| Error::Io)
+        self.dev()?.flush().map_err(|_| Error::Io)
     }
 }
 
@@ -101,18 +107,67 @@ fn map(e: Error, store_refused: bool) -> FsError {
 /// An open file: the engine's table index.
 pub struct LfsFile(FileId);
 
-/// A LittleFS volume with at most `FILES` files open.
-pub struct LfsBackend<'m, D: BlockDevice, const FILES: usize> {
-    vol: Volume<'m, Store<D>, FILES>,
+/// Where a LittleFS mount lives: the engine's volume with its caches (about 21 KB for 4 files), in memory the caller
+/// owns for the life of the process (a static in fs-svc). Moving that by value (a `Result<Self>` through the mount
+/// path) costs several copies of it on a 4 KiB-class stack, so the backend is a handle to it and a mount works in
+/// place. Idle between mounts: the device is only attached while a volume is mounted.
+pub struct LfsToken<D: BlockDevice + 'static, const FILES: usize> {
+    /// Built in place by the first mount, never moved; uninitialised (and all-zero in a static's `.bss`) until then.
+    vol: MaybeUninit<Volume<'static, Store<D>, FILES>>,
+    live: bool,
 }
 
-impl<'m, D: BlockDevice, const FILES: usize> LfsBackend<'m, D, FILES> {
+impl<D: BlockDevice + 'static, const FILES: usize> LfsToken<D, FILES> {
+    pub const fn new() -> Self {
+        Self { vol: MaybeUninit::uninit(), live: false }
+    }
+
+    /// The volume, built in place on first use.
+    #[allow(unsafe_code)]
+    fn volume(&mut self, store: Store<D>) -> &mut Volume<'static, Store<D>, FILES> {
+        if self.live {
+            // SAFETY: `live` is set only after `init` returned, and the volume is dropped only with the token.
+            let v = unsafe { self.vol.assume_init_mut() };
+            *v.storage_mut() = store;
+            v
+        } else {
+            self.live = true;
+            Volume::init(&mut self.vol, store)
+        }
+    }
+}
+
+impl<D: BlockDevice + 'static, const FILES: usize> Drop for LfsToken<D, FILES> {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if self.live {
+            // SAFETY: initialised (`live`), and never used again.
+            unsafe { self.vol.assume_init_drop() };
+        }
+    }
+}
+
+impl<D: BlockDevice + 'static, const FILES: usize> Default for LfsToken<D, FILES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A mounted LittleFS volume (a handle into the token) with at most `FILES` files open.
+pub struct LfsBackend<'m, D: BlockDevice + 'static, const FILES: usize> {
+    vol: &'m mut Volume<'static, Store<D>, FILES>,
+}
+
+impl<'m, D: BlockDevice + 'static, const FILES: usize> LfsBackend<'m, D, FILES> {
     fn err(&self, e: Error) -> FsError {
         map(e, self.vol.storage().refused_write)
     }
 
-    fn run<T>(&mut self, f: impl FnOnce(&mut Volume<'m, Store<D>, FILES>) -> Result<T, Error>) -> Result<T, FsError> {
-        f(&mut self.vol).map_err(|e| self.err(e))
+    fn run<T>(
+        &mut self,
+        f: impl FnOnce(&mut Volume<'static, Store<D>, FILES>) -> Result<T, Error>,
+    ) -> Result<T, FsError> {
+        f(self.vol).map_err(|e| self.err(e))
     }
 }
 
@@ -139,27 +194,30 @@ fn lfs_path(path: &str) -> Result<&[u8], FsError> {
     Ok(path.as_bytes())
 }
 
-impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for LfsBackend<'m, D, FILES> {
+impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for LfsBackend<'m, D, FILES> {
     const CASE_SENSITIVE: bool = true;
     type Dev = D;
+    type Token = LfsToken<D, FILES>;
     type File = LfsFile;
 
-    /// The token is FAT's (the seam's); LittleFS keeps its state in the backend.
-    fn mount(dev: D, _token: &'m mut MountToken) -> Result<Self, MountError> {
-        let mut store = Store::new(dev);
+    fn mount(dev: D, token: &'m mut LfsToken<D, FILES>) -> Result<Self, MountError> {
+        let mut store = Store::attached(dev);
         probe(&mut store)?;
-        match Volume::mount(store) {
-            Ok(vol) => Ok(Self { vol }),
-            Err(Error::Io) => Err(MountError::Failed(FsError::Io)),
-            Err(_) => Err(MountError::Corrupt),
+        let vol = token.volume(store);
+        match vol.remount() {
+            Ok(()) => Ok(Self { vol }),
+            Err(e) => {
+                vol.storage_mut().dev = None;
+                Err(if e == Error::Io { MountError::Failed(FsError::Io) } else { MountError::Corrupt })
+            }
         }
     }
 
     fn unmount(mut self) -> Result<D, FsError> {
         let synced = self.sync();
-        let store = self.vol.unmount();
+        let dev = self.vol.storage_mut().dev.take();
         synced?;
-        Ok(store.dev)
+        dev.ok_or(FsError::Io)
     }
 
     fn sync(&mut self) -> Result<(), FsError> {
@@ -266,6 +324,6 @@ fn kind_of(info: &Info) -> FileKind {
 /// Makes a fresh LittleFS volume over the whole of `dev` (the partition). Destroys what was there: never called by a
 /// mount, only by an explicit provisioning request (#836) and tests.
 pub(crate) fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
-    let mut store = Store::new(dev);
+    let mut store = Store::attached(dev);
     Filesystem::<Store<D>>::format(&mut store).map_err(|e| map(e, store.refused_write))
 }

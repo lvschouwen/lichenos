@@ -39,6 +39,44 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         Ok(Self { fs, files: [const { None }; N] })
     }
 
+    /// An unmounted volume over `storage`: nothing is read. `remount` mounts it. For a volume that lives in a static
+    /// and is mounted, dropped and mounted again in place (a service's mount token).
+    pub fn new(storage: S) -> Self {
+        const { assert!(N > 0 && N < 255, "need between 1 and 254 handle slots") };
+        Self { fs: Fs::<'s, S, N>::new_owned(storage), files: [const { None }; N] }
+    }
+
+    /// `new`, built in place at `slot` (a static): the volume is about 21 KB with four 4 KiB-cache files, too much to
+    /// move by value on a system process's stack.
+    #[allow(unsafe_code)]
+    pub fn init(slot: &mut core::mem::MaybeUninit<Self>, storage: S) -> &mut Self {
+        use core::ptr::addr_of_mut;
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` is the slot's own storage, valid and aligned for `Self`; each field is written once before the
+        // reference to the whole is formed (`Fs::init_owned_at` writes every field of `fs`; `files` is filled here).
+        unsafe {
+            Fs::<'s, S, N>::init_owned_at(addr_of_mut!((*p).fs), storage);
+            let files = addr_of_mut!((*p).files) as *mut Option<Open<'s, S, N>>;
+            for i in 0..N {
+                files.add(i).write(None);
+            }
+            &mut *p
+        }
+    }
+
+    /// Forgets every open file and the previous mount, then mounts what the storage holds now. Reads only. In place:
+    /// no second volume value is built, so the stack never carries one.
+    pub fn remount(&mut self) -> Result<()> {
+        self.files.iter_mut().for_each(|f| *f = None);
+        self.fs.reset();
+        self.fs.mount_fresh()
+    }
+
+    /// The storage, mutably (attach and detach a device in place).
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.fs.dev.inner
+    }
+
     /// The storage, for the caller's own bookkeeping (what it last refused).
     pub fn storage(&self) -> &S {
         &self.fs.dev.inner

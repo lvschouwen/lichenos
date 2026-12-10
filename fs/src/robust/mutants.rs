@@ -31,6 +31,7 @@ fn stray(dev: &mut Disk) {
 
 impl<'m, const MODE: u8> Backend<'m, 4> for Wrap<FatBackend<'m, Disk, 4>, MODE> {
     type Dev = Disk;
+    type Token = MountToken;
     type File = <FatBackend<'m, Disk, 4> as Backend<'m, 4>>::File;
 
     fn mount(mut dev: Disk, token: &'m mut MountToken) -> Result<Self, MountError> {
@@ -94,12 +95,14 @@ struct MountWrites;
 struct ReadWrites;
 
 impl Kind for MountWrites {
+    type Tok = MountToken;
     type B<'m> = Wrap<FatBackend<'m, Disk, 4>, MOUNT_WRITES>;
     fn format(disk: Disk) -> Result<(), FsError> {
         Fat::format(disk)
     }
 }
 impl Kind for ReadWrites {
+    type Tok = MountToken;
     type B<'m> = Wrap<FatBackend<'m, Disk, 4>, READ_WRITES>;
     fn format(disk: Disk) -> Result<(), FsError> {
         Fat::format(disk)

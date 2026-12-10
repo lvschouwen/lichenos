@@ -4,8 +4,7 @@
 use super::disk::Disk;
 use super::suite::SECTORS;
 use crate::{
-    Backend, BlockDevice, BlockError, DirEntry, FileKind, FsError, LfsBackend, MountError, MountToken, OpenMode,
-    SeekFrom,
+    Backend, BlockDevice, BlockError, DirEntry, FileKind, FsError, LfsBackend, LfsToken, MountError, OpenMode, SeekFrom,
 };
 use std::format;
 use std::string::ToString;
@@ -37,7 +36,7 @@ fn get(b: &mut B<'_, Disk>, path: &str) -> Vec<u8> {
 
 #[test]
 fn readdir_pages_with_a_cursor_and_skips_dot_entries() {
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = B::mount(volume(), &mut token).unwrap();
     for i in 0..23 {
         put(&mut b, &format!("/f{i:02}"), &[i as u8; 10]);
@@ -65,7 +64,7 @@ fn readdir_pages_with_a_cursor_and_skips_dot_entries() {
 
 #[test]
 fn free_space_falls_with_data_and_returns_with_removal() {
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = B::mount(volume(), &mut token).unwrap();
     let empty = b.free_space().unwrap();
     assert!(empty > 3 * 1024 * 1024 && empty <= (SECTORS * 512) as u64, "{empty}");
@@ -78,7 +77,7 @@ fn free_space_falls_with_data_and_returns_with_removal() {
 
 #[test]
 fn files_seek_truncate_grow_and_limits_map_to_wire_errors() {
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = B::mount(volume(), &mut token).unwrap();
     put(&mut b, "/a", b"0123456789");
     let f = b.open("/a", OpenMode::Update).unwrap();
@@ -103,11 +102,11 @@ fn files_seek_truncate_grow_and_limits_map_to_wire_errors() {
 
 #[test]
 fn unmount_returns_the_device_with_the_data_on_it() {
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = B::mount(volume(), &mut token).unwrap();
     put(&mut b, "/x", &[9u8; 5000]);
     let dev = b.unmount().unwrap();
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut again = B::mount(dev, &mut token).unwrap();
     assert_eq!(get(&mut again, "/x"), vec![9u8; 5000]);
 }
@@ -133,13 +132,13 @@ impl BlockDevice for ReadOnly {
 fn a_write_protected_card_mounts_reads_and_refuses_writes_as_read_only() {
     let d = volume();
     {
-        let mut token = MountToken::new();
+        let mut token = LfsToken::new();
         let mut b = B::mount(d.clone(), &mut token).unwrap();
         put(&mut b, "/keep", b"data");
         b.sync().unwrap();
     }
     let before = d.image();
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = LfsBackend::<ReadOnly, 4>::mount(ReadOnly(d.fork()), &mut token).unwrap();
     let f = b.open("/keep", OpenMode::Read).unwrap();
     let mut buf = [0u8; 8];
@@ -152,14 +151,14 @@ fn a_write_protected_card_mounts_reads_and_refuses_writes_as_read_only() {
 
 #[test]
 fn a_blank_medium_is_reported_not_mounted() {
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let r = B::mount(Disk::blank(SECTORS), &mut token);
     assert_eq!(r.err(), Some(MountError::Blank));
 }
 
 #[test]
 fn readdir_and_stat_work_with_every_file_slot_in_use_and_failed_opens_leak_nothing() {
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = B::mount(volume(), &mut token).unwrap();
     put(&mut b, "/a", b"abc");
     b.mkdir("/dir").unwrap();
@@ -185,7 +184,7 @@ fn readdir_and_stat_work_with_every_file_slot_in_use_and_failed_opens_leak_nothi
 #[test]
 fn free_space_costs_a_walk_of_the_tree() {
     let d = volume();
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut b = B::mount(d.clone(), &mut token).unwrap();
     for i in 0..30 {
         put(&mut b, &format!("/f{i:02}"), &[i as u8; 6000]);
@@ -196,4 +195,37 @@ fn free_space_costs_a_walk_of_the_tree() {
     let reads = d.reads() - before;
     std::println!("free_space on 30 files of 6000 B: {reads} sector reads");
     assert!(reads > 0 && reads < 5000, "{reads}");
+}
+
+/// One token serves every mount of the process: a mount that is dropped without an unmount (open files, unsynced
+/// writes, a power cut) leaves nothing behind that the next mount, of another image, can see.
+#[test]
+fn one_token_serves_successive_mounts_of_different_images() {
+    let (a, b_disk) = (volume(), volume());
+    let mut token = crate::LfsToken::new();
+    {
+        let mut v = B::mount(a.clone(), &mut token).unwrap();
+        put(&mut v, "/a-only", b"image a");
+        let held: Vec<_> = (0..4).map(|_| v.open("/a-only", OpenMode::Update).unwrap()).collect();
+        let _ = v.write(&held[0], &[9u8; 9000]); // unsynced, files open
+        let _ = held;
+    } // dropped: no unmount
+    {
+        let mut v = B::mount(b_disk.clone(), &mut token).unwrap();
+        assert_eq!(v.stat("/a-only").err(), Some(FsError::NotFound));
+        let mut out = [DirEntry::EMPTY; 4];
+        assert_eq!(v.readdir("/", 0, &mut out).unwrap().count, 0);
+        // every file slot is free again on the new mount
+        let fresh: Vec<_> = (0..4).map(|i| v.open(&format!("/x{i}"), OpenMode::Create).unwrap()).collect();
+        for f in fresh {
+            v.close(f).unwrap();
+        }
+        put(&mut v, "/b-only", b"image b");
+        assert_eq!(get(&mut v, "/b-only"), b"image b");
+        v.unmount().unwrap();
+    }
+    // image A still mounts on the same token, and holds what was synced before the drop (the file exists)
+    let mut v = B::mount(a, &mut token).unwrap();
+    assert!(v.stat("/a-only").is_ok());
+    assert_eq!(v.stat("/b-only").err(), Some(FsError::NotFound));
 }

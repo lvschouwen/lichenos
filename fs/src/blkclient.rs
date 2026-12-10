@@ -220,24 +220,25 @@ impl<T: Transport> BlockDevice for BlkDev<'_, T> {
 }
 
 /// The card for the server: `attach` hands out the device and the mount token.
-pub struct BlkMedium<'m, T: Transport> {
+pub struct BlkMedium<'m, T: Transport, K = MountToken> {
     blk: &'m Shared<T>,
     /// The one mount token, lent for one mount at a time (`Medium::attach`'s contract).
-    token: fn() -> &'m mut MountToken,
+    token: fn() -> &'m mut K,
 }
 
-impl<'m, T: Transport> BlkMedium<'m, T> {
-    pub const fn new(blk: &'m Shared<T>, token: fn() -> &'m mut MountToken) -> Self {
+impl<'m, T: Transport, K> BlkMedium<'m, T, K> {
+    pub const fn new(blk: &'m Shared<T>, token: fn() -> &'m mut K) -> Self {
         BlkMedium { blk, token }
     }
 }
 
-impl<'m, T: Transport> Medium<'m> for BlkMedium<'m, T> {
+impl<'m, T: Transport, K> Medium<'m> for BlkMedium<'m, T, K> {
     type Dev = BlkDev<'m, T>;
+    type Token = K;
     fn card(&self) -> CardState {
         self.blk.borrow_mut().card()
     }
-    fn attach(&mut self) -> Option<(BlkDev<'m, T>, &'m mut MountToken)> {
+    fn attach(&mut self) -> Option<(BlkDev<'m, T>, &'m mut K)> {
         (self.blk.borrow_mut().info.state == State::Ready).then(|| (BlkDev(self.blk), (self.token)()))
     }
     fn failed(&mut self) {

@@ -3,7 +3,7 @@
 //! `cargo test -p lichen-fs --release -- --ignored --nocapture lfs_allocation_cost`.
 
 use crate::{
-    BlockDevice, BlockError, Capability, FsError, FsService, LfsBackend, MountToken, OpenMode, Rights, SECTOR,
+    BlockDevice, BlockError, Capability, FsError, FsService, LfsBackend, LfsToken, MountToken, OpenMode, Rights, SECTOR,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -59,7 +59,7 @@ type Svc<'m, D> = FsService<'m, LfsBackend<'m, D, 4>, 4>;
 fn a_mixed_case_path_outside_the_grant_is_refused_on_littlefs_and_still_covered_on_fat() {
     let disk = super::disk::Disk::blank(super::suite::SECTORS);
     crate::format_lfs(disk.clone()).unwrap();
-    let mut token = MountToken::new();
+    let mut token = LfsToken::new();
     let mut fs = Svc::mount(disk.fork(), &mut token).unwrap();
     let root = fs.grant("/", Rights::READ_WRITE).unwrap();
     for d in ["/data", "/data/a", "/DATA", "/DATA/A"] {
@@ -112,7 +112,7 @@ fn lfs_allocation_cost() {
     let mut filled = 0;
     for pct in [25usize, 50] {
         let target = 1024 * pct / 100;
-        let mut token = MountToken::new();
+        let mut token = LfsToken::new();
         let mut fs = Svc::mount(dev.clone(), &mut token).unwrap();
         let root = fs.grant("/", Rights::READ_WRITE).unwrap();
         fill(&mut fs, &root, filled, target); // each pass adds the missing MiB
@@ -120,7 +120,7 @@ fn lfs_allocation_cost() {
         drop(fs);
         filled = target;
         // A fresh mount, then the first small create: the allocator scans the whole tree once.
-        let mut token = MountToken::new();
+        let mut token = LfsToken::new();
         let (r0, w0) = (dev.reads.get(), dev.writes.get());
         let mut fs = Svc::mount(dev.clone(), &mut token).unwrap();
         let root = fs.grant("/", Rights::READ_WRITE).unwrap();
@@ -136,6 +136,45 @@ fn lfs_allocation_cost() {
             "{pct}% full: mount {rm} reads; first small create {} reads {w1} writes; free_space {r2} reads ({} MiB free)",
             r1 - rm,
             free >> 20
+        );
+    }
+}
+
+/// Reads per operation over a few thousand small creates and removes on a filled volume: does the allocator scan once
+/// (prewarm bounds it) or does it recur?
+#[test]
+#[ignore = "measurement: --ignored --nocapture"]
+fn lfs_allocation_recurrence() {
+    let dev = Sparse::default();
+    crate::format_lfs(dev.clone()).unwrap();
+    let mut filled = 0;
+    for pct in [25usize, 50] {
+        let target = 1024 * pct / 100;
+        let mut token = LfsToken::new();
+        let mut fs = Svc::mount(dev.clone(), &mut token).unwrap();
+        let root = fs.grant("/", Rights::READ_WRITE).unwrap();
+        fill(&mut fs, &root, filled, target);
+        fs.sync().unwrap();
+        filled = target;
+        let (mut worst, mut heavy, mut total) = (0u64, 0u32, 0u64);
+        for i in 0..3000 {
+            let r0 = dev.reads.get();
+            let p = std::format!("/s{}", i % 40);
+            if i % 2 == 0 {
+                let h = fs.open(&root, &p, OpenMode::Create).unwrap();
+                fs.write(&root, h, &[1u8; 4096]).unwrap();
+                fs.close(&root, h).unwrap();
+            } else {
+                let _ = fs.remove(&root, &p);
+            }
+            let d = dev.reads.get() - r0;
+            worst = worst.max(d);
+            total += d;
+            heavy += u32::from(d > 1000);
+        }
+        std::println!(
+            "{pct}% full, 3000 small ops: worst {worst} reads, {heavy} ops over 1000 reads, mean {}",
+            total / 3000
         );
     }
 }

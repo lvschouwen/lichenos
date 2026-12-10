@@ -108,6 +108,7 @@ fn locate<D: BlockDevice>(dev: &mut D) -> Result<crate::mbr::Partition, MountErr
 
 impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'m, D, FILES> {
     type Dev = D;
+    type Token = MountToken;
     type File = File<'m>;
 
     fn mount(mut dev: D, token: &'m mut MountToken) -> Result<Self, MountError> {

@@ -2,7 +2,7 @@
 //! `Backend` seam; nothing here names an engine.
 
 use super::disk::Disk;
-use crate::{Backend, Capability, FileKind, FsError, FsService, MountError, MountToken, OpenMode, Rights};
+use crate::{Backend, Capability, FileKind, FsError, FsService, MountError, OpenMode, Rights};
 use crate::{DirEntry, SeekFrom, SECTOR};
 use std::collections::BTreeMap;
 use std::format;
@@ -16,7 +16,9 @@ pub const SECTORS: usize = 8192;
 
 /// A backend under test.
 pub trait Kind {
-    type B<'m>: Backend<'m, 4, Dev = Disk>;
+    /// The mount token's type, apart from `B<'m>` so it cannot mention the mount's lifetime.
+    type Tok: Default + 'static;
+    type B<'m>: Backend<'m, 4, Dev = Disk, Token = Self::Tok>;
     fn format(disk: Disk) -> Result<(), FsError>;
 }
 
@@ -145,7 +147,7 @@ impl<'m, B: Backend<'m, 4>> Ops for Vol<'_, 'm, B> {
 /// Mounts `disk` (a handle, so its bytes stay visible), runs `f` on the volume and drops it WITHOUT unmounting: the
 /// power goes with the session. A failed mount reports why and `f` never runs.
 pub fn session<K: Kind, R>(disk: &Disk, f: impl FnOnce(&mut dyn Ops) -> R) -> Result<R, MountError> {
-    let mut token = MountToken::new();
+    let mut token = K::Tok::default();
     let mut fs = FsService::<K::B<'_>, 4>::mount(disk.clone(), &mut token)?;
     let cap = fs.grant("/", Rights::READ_WRITE).map_err(MountError::Failed)?;
     let mut vol = Vol { fs: &mut fs, cap };

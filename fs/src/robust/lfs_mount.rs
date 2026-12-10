@@ -7,7 +7,7 @@
 use super::disk::Disk;
 use super::lfs::Lfs;
 use super::suite::{dump, guarded, pat, points, prepare, session, Kind, Ops, SCENARIOS, SECTORS};
-use crate::{Backend, DirEntry, LfsBackend, MountError, MountToken, SECTOR};
+use crate::{Backend, DirEntry, LfsBackend, LfsToken, MountError, SECTOR};
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -40,7 +40,7 @@ fn direct_reads_write_nothing(disk: &Disk) -> Result<(), String> {
     let before = disk.image();
     let d = disk.clone();
     let r = guarded(|| {
-        let mut token = MountToken::new();
+        let mut token = LfsToken::new();
         if let Ok(mut b) = LfsBackend::<Disk, 4>::mount(d, &mut token) {
             let _ = b.stat("/");
             let _ = b.stat("/keep.txt");
