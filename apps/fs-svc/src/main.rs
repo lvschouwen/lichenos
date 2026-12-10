@@ -22,7 +22,7 @@ use core::mem::MaybeUninit;
 use lichen_abi as abi;
 use lichen_fs::blkclient::{BlkClient, BlkMedium, Shared, Transport};
 use lichen_fs::server::{CardState, Medium, Peer, Server, SystemOnly};
-use lichen_fs::MountToken;
+use lichen_fs::{HybridBackend, HybridToken};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
@@ -100,12 +100,14 @@ struct Static<T>(T);
 unsafe impl<T> Sync for Static<T> {}
 
 static CLIENT: Static<Shared<Wire>> = Static(RefCell::new(BlkClient::new(Wire { ep: Cell::new(0) })));
-static TOKEN: Static<UnsafeCell<MountToken>> = Static(UnsafeCell::new(MountToken::new()));
-type Srv = Server<'static, BlkMedium<'static, Wire>, SystemOnly, FILES>;
+type Dev = lichen_fs::blkclient::BlkDev<'static, Wire>;
+type Tok = HybridToken<Dev, FILES>;
+static TOKEN: Static<UnsafeCell<Tok>> = Static(UnsafeCell::new(Tok::new()));
+type Srv = Server<'static, BlkMedium<'static, Wire, Tok>, SystemOnly, FILES, HybridBackend<'static, Dev, FILES>>;
 static SERVER: Static<UnsafeCell<MaybeUninit<Srv>>> = Static(UnsafeCell::new(MaybeUninit::uninit()));
 
 /// The mount token for one mount at a time: the server asks only while nothing is mounted (`Medium::attach`).
-fn token() -> &'static mut MountToken {
+fn token() -> &'static mut Tok {
     // SAFETY: `Medium::attach`'s contract: the previous mount, which held the only other reference, was dropped first.
     unsafe { &mut *TOKEN.0.get() }
 }

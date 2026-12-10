@@ -4,7 +4,7 @@
 use super::disk::Disk;
 use super::suite::{Kind, Result1, SECTORS};
 use crate::{
-    format_hybrid, Backend, Capability, DirEntry, FileKind, FsError, FsService, HybridBackend, HybridToken, MountError,
+    format_hybrid, Capability, DirEntry, FileKind, FsError, FsService, HybridBackend, HybridToken, MountError,
     OpenMode, Rights,
 };
 use std::format;
