@@ -14,4 +14,7 @@ mod fat;
 mod mount;
 mod mutants;
 mod never_writes;
+mod lfs;
+mod lfs_backend;
+mod lfs_mount;
 mod suite;

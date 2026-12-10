@@ -37,6 +37,11 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         Ok(Self { fs, files: [const { None }; N] })
     }
 
+    /// The storage, for the caller's own bookkeeping (what it last refused).
+    pub fn storage(&self) -> &S {
+        &self.fs.dev.inner
+    }
+
     /// Gives the storage back. Open files are discarded without being synced (callers close them first).
     pub fn unmount(self) -> S {
         match self.fs.dev.inner {

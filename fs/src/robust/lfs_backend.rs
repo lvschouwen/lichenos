@@ -1,0 +1,158 @@
+//! LittleFS backend behaviour the property suite does not pin: paging, free space, limits, a read-only medium, and an
+//! unmount that hands the device back with everything on it.
+
+use super::disk::Disk;
+use super::suite::SECTORS;
+use crate::{
+    Backend, BlockDevice, BlockError, DirEntry, FileKind, FsError, LfsBackend, MountError, MountToken, OpenMode,
+    SeekFrom,
+};
+use std::format;
+use std::string::ToString;
+use std::vec;
+use std::vec::Vec;
+
+type B<'m, D> = LfsBackend<'m, D, 4>;
+
+fn volume() -> Disk {
+    let d = Disk::blank(SECTORS);
+    crate::format_lfs(d.clone()).expect("format");
+    d.fork()
+}
+
+fn put(b: &mut B<'_, Disk>, path: &str, data: &[u8]) {
+    let f = b.open(path, OpenMode::Create).unwrap();
+    assert_eq!(b.write(&f, data).unwrap(), data.len());
+    b.close(f).unwrap();
+}
+
+fn get(b: &mut B<'_, Disk>, path: &str) -> Vec<u8> {
+    let f = b.open(path, OpenMode::Read).unwrap();
+    let mut out = vec![0u8; 100_000];
+    let n = b.read(&f, &mut out).unwrap();
+    b.close(f).unwrap();
+    out.truncate(n);
+    out
+}
+
+#[test]
+fn readdir_pages_with_a_cursor_and_skips_dot_entries() {
+    let mut token = MountToken::new();
+    let mut b = B::mount(volume(), &mut token).unwrap();
+    for i in 0..23 {
+        put(&mut b, &format!("/f{i:02}"), &[i as u8; 10]);
+    }
+    b.mkdir("/dir").unwrap();
+    let (mut names, mut cursor) = (Vec::new(), 0u64);
+    loop {
+        let mut out = [DirEntry::EMPTY; 5];
+        let r = b.readdir("/", cursor, &mut out).unwrap();
+        names.extend(out[..r.count].iter().map(|e| (e.name().to_string(), e.kind, e.size)));
+        match r.next {
+            Some(n) => cursor = n,
+            None => break,
+        }
+    }
+    assert_eq!(names.len(), 24, "{names:?}");
+    assert!(names.iter().all(|(n, ..)| n != "." && n != ".."));
+    assert!(names.contains(&("dir".into(), FileKind::Dir, 0)));
+    assert!(names.contains(&("f07".into(), FileKind::File, 10)));
+    let mut sorted: Vec<_> = names.iter().map(|n| n.0.clone()).collect();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 24, "no entry twice");
+}
+
+#[test]
+fn free_space_falls_with_data_and_returns_with_removal() {
+    let mut token = MountToken::new();
+    let mut b = B::mount(volume(), &mut token).unwrap();
+    let empty = b.free_space().unwrap();
+    assert!(empty > 3 * 1024 * 1024 && empty <= (SECTORS * 512) as u64, "{empty}");
+    put(&mut b, "/big", &vec![7u8; 100_000]);
+    let used = b.free_space().unwrap();
+    assert!(used + 100_000 <= empty, "{used} vs {empty}");
+    b.remove("/big").unwrap();
+    assert!(b.free_space().unwrap() > used);
+}
+
+#[test]
+fn files_seek_truncate_grow_and_limits_map_to_wire_errors() {
+    let mut token = MountToken::new();
+    let mut b = B::mount(volume(), &mut token).unwrap();
+    put(&mut b, "/a", b"0123456789");
+    let f = b.open("/a", OpenMode::Update).unwrap();
+    assert_eq!(b.seek(&f, SeekFrom::End(-4)).unwrap(), 6);
+    b.truncate(&f, 12).unwrap();
+    b.close(f).unwrap();
+    assert_eq!(get(&mut b, "/a"), b"0123456789\0\0");
+    assert_eq!(b.stat("/a").unwrap().size, 12);
+    assert_eq!(b.stat("/").unwrap().kind, FileKind::Dir);
+    assert_eq!(b.stat("/missing").err(), Some(FsError::NotFound));
+    assert_eq!(b.mkdir("/a").err(), Some(FsError::Exists));
+    assert_eq!(b.open("/a/x", OpenMode::Read).err(), Some(FsError::NotADirectory));
+    let long = format!("/{}", "n".repeat(300));
+    assert!(matches!(b.mkdir(&long), Err(FsError::NameTooLong | FsError::BadPath)));
+    let held: Vec<_> = (0..4).map(|_| b.open("/a", OpenMode::Read).unwrap()).collect();
+    assert_eq!(b.open("/a", OpenMode::Read).err(), Some(FsError::TooManyOpen));
+    for f in held {
+        b.close(f).unwrap();
+    }
+    assert!(b.open("/a", OpenMode::Read).is_ok(), "a closed file frees its slot");
+}
+
+#[test]
+fn unmount_returns_the_device_with_the_data_on_it() {
+    let mut token = MountToken::new();
+    let mut b = B::mount(volume(), &mut token).unwrap();
+    put(&mut b, "/x", &[9u8; 5000]);
+    let dev = b.unmount().unwrap();
+    let mut token = MountToken::new();
+    let mut again = B::mount(dev, &mut token).unwrap();
+    assert_eq!(get(&mut again, "/x"), vec![9u8; 5000]);
+}
+
+/// A write-protected card: reads work, every write is refused.
+struct ReadOnly(Disk);
+impl BlockDevice for ReadOnly {
+    fn sector_count(&self) -> u64 {
+        self.0.sector_count()
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        self.0.read_sectors(lba, buf)
+    }
+    fn write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), BlockError> {
+        Err(BlockError::ReadOnly)
+    }
+    fn writable(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_write_protected_card_mounts_reads_and_refuses_writes_as_read_only() {
+    let d = volume();
+    {
+        let mut token = MountToken::new();
+        let mut b = B::mount(d.clone(), &mut token).unwrap();
+        put(&mut b, "/keep", b"data");
+        b.sync().unwrap();
+    }
+    let before = d.image();
+    let mut token = MountToken::new();
+    let mut b = LfsBackend::<ReadOnly, 4>::mount(ReadOnly(d.fork()), &mut token).unwrap();
+    let f = b.open("/keep", OpenMode::Read).unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(b.read(&f, &mut buf).unwrap(), 4);
+    b.close(f).unwrap();
+    assert_eq!(b.mkdir("/new").err(), Some(FsError::ReadOnly));
+    assert_eq!(b.open("/new.txt", OpenMode::Create).err(), Some(FsError::ReadOnly));
+    assert_eq!(d.image(), before);
+}
+
+#[test]
+fn a_foreign_medium_is_reported_not_mounted() {
+    let mut token = MountToken::new();
+    let r = B::mount(Disk::blank(SECTORS), &mut token);
+    assert_eq!(r.err(), Some(MountError::Unrecognised));
+}

@@ -1,0 +1,267 @@
+//! The LittleFS v2 backend over the vendored `littlefs` engine (BSD-3-Clause, `third_party/littlefs`, #840): the only
+//! module that names the engine. For the small system partition of the hybrid layout (#832); FAT keeps the bulk data.
+//!
+//! The device handed to [`LfsBackend::mount`] is the partition itself (provisioning decides where it lies, #836): no
+//! partition table is read here. Geometry is fixed at compile time as the owner decided (#832): 512-byte read/program
+//! units (one sector), 4096-byte blocks, 4096-byte caches, an 8192-byte lookahead (65,536 blocks per allocator refill),
+//! `block_cycles` 0 (the card levels its own wear). Erase is a no-op: an SD card has no erase, and the engine checks
+//! its forward CRC before trusting blocks as erased.
+//!
+//! Mount reads only. Recovery of an interrupted update (orphans, a half-done move) runs lazily inside the first
+//! operation that can write: a write-mode `open`, `mkdir`, `remove` or `rename`. A read-only operation never writes.
+
+use crate::backend::{Backend, MountError};
+use crate::block::{BlockDevice, BlockError, SECTOR};
+use crate::error::FsError;
+use crate::fat::MountToken;
+use crate::path::components;
+use crate::service::{DirEntry, FileKind, OpenMode, ReadDir, SeekFrom, Stat};
+use littlefs::{DiskVersion, Error, FileId, Filesystem, Info, OpenFlags, Storage, Volume};
+
+/// Bytes per block and sectors per block.
+const BLOCK: u32 = 4096;
+const SECTORS_PER_BLOCK: u64 = (BLOCK as u64) / (SECTOR as u64);
+
+/// The engine's view of the partition. Remembers a refused write so the engine's generic I/O error can be reported as
+/// read-only.
+pub struct Store<D: BlockDevice> {
+    dev: D,
+    refused_write: bool,
+}
+
+impl<D: BlockDevice> Store<D> {
+    fn new(dev: D) -> Self {
+        Self { dev, refused_write: false }
+    }
+
+    /// First sector of `block`, checked: a block beyond the device is the engine's `Corrupt`.
+    fn lba(&self, block: u32, off: u32) -> Result<u64, Error> {
+        let lba = u64::from(block) * SECTORS_PER_BLOCK + u64::from(off) / SECTOR as u64;
+        if lba >= self.dev.sector_count() {
+            return Err(Error::Corrupt);
+        }
+        Ok(lba)
+    }
+}
+
+impl<D: BlockDevice> Storage for Store<D> {
+    const DISK_VERSION: DiskVersion = DiskVersion::V2_1;
+    const READ_SIZE: u32 = SECTOR as u32;
+    const PROG_SIZE: u32 = SECTOR as u32;
+    const BLOCK_SIZE: u32 = BLOCK;
+    const BLOCK_CYCLES: u32 = 0;
+    type Cache = [u8; BLOCK as usize];
+    type Lookahead = [u8; 8192];
+
+    fn block_count(&self) -> u32 {
+        u32::try_from(self.dev.sector_count() / SECTORS_PER_BLOCK).unwrap_or(u32::MAX)
+    }
+
+    fn read(&mut self, block: u32, off: u32, buf: &mut [u8]) -> Result<(), Error> {
+        let lba = self.lba(block, off)?;
+        self.dev.read_sectors(lba, buf).map_err(|_| Error::Io)
+    }
+
+    fn prog(&mut self, block: u32, off: u32, data: &[u8]) -> Result<(), Error> {
+        let lba = self.lba(block, off)?;
+        self.dev.write_sectors(lba, data).map_err(|e| {
+            self.refused_write |= e == BlockError::ReadOnly;
+            Error::Io
+        })
+    }
+
+    fn erase(&mut self, _block: u32) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), Error> {
+        self.dev.flush().map_err(|_| Error::Io)
+    }
+}
+
+/// Maps an engine failure; a generic I/O error after a refused write is a read-only medium.
+fn map(e: Error, store_refused: bool) -> FsError {
+    match e {
+        Error::Io if store_refused => FsError::ReadOnly,
+        Error::Io => FsError::Io,
+        Error::Corrupt => FsError::Corrupt,
+        Error::NoEntry => FsError::NotFound,
+        Error::Exists => FsError::Exists,
+        Error::NotDir => FsError::NotADirectory,
+        Error::IsDir => FsError::IsADirectory,
+        Error::NotEmpty => FsError::NotEmpty,
+        Error::BadFile => FsError::BadHandle,
+        Error::FileTooBig | Error::NoSpace => FsError::NoSpace,
+        Error::NoMemory => FsError::TooManyOpen,
+        Error::NameTooLong => FsError::NameTooLong,
+        Error::Invalid | Error::NoAttribute | Error::Other => FsError::Invalid,
+    }
+}
+
+/// An open file: the engine's table index.
+pub struct LfsFile(FileId);
+
+/// A LittleFS volume with at most `FILES` files open.
+pub struct LfsBackend<'m, D: BlockDevice, const FILES: usize> {
+    vol: Volume<'m, Store<D>, FILES>,
+}
+
+impl<'m, D: BlockDevice, const FILES: usize> LfsBackend<'m, D, FILES> {
+    fn err(&self, e: Error) -> FsError {
+        map(e, self.vol.storage().refused_write)
+    }
+
+    fn run<T>(&mut self, f: impl FnOnce(&mut Volume<'m, Store<D>, FILES>) -> Result<T, Error>) -> Result<T, FsError> {
+        f(&mut self.vol).map_err(|e| self.err(e))
+    }
+}
+
+/// What the first two blocks say. The superblock's name entry carries "littlefs" at byte 8 of a metadata block, in
+/// either block of the root pair (one may be mid-update).
+fn claims_littlefs<D: BlockDevice>(store: &mut Store<D>) -> Result<bool, MountError> {
+    let mut sector = [0u8; SECTOR];
+    for block in 0..2 {
+        store.read(block, 0, &mut sector).map_err(|_| MountError::Failed(FsError::Io))?;
+        if &sector[8..16] == b"littlefs" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn lfs_path(path: &str) -> Result<&[u8], FsError> {
+    components(path)?.for_each(drop);
+    Ok(path.as_bytes())
+}
+
+impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for LfsBackend<'m, D, FILES> {
+    type Dev = D;
+    type File = LfsFile;
+
+    /// The token is FAT's (the seam's); LittleFS keeps its state in the backend.
+    fn mount(dev: D, _token: &'m mut MountToken) -> Result<Self, MountError> {
+        let mut store = Store::new(dev);
+        if !claims_littlefs(&mut store)? {
+            return Err(MountError::Unrecognised);
+        }
+        match Volume::mount(store) {
+            Ok(vol) => Ok(Self { vol }),
+            Err(Error::Io) => Err(MountError::Failed(FsError::Io)),
+            Err(_) => Err(MountError::Corrupt),
+        }
+    }
+
+    fn unmount(mut self) -> Result<D, FsError> {
+        let synced = self.sync();
+        let store = self.vol.unmount();
+        synced?;
+        Ok(store.dev)
+    }
+
+    fn sync(&mut self) -> Result<(), FsError> {
+        self.run(|v| v.sync())
+    }
+
+    fn free_space(&mut self) -> Result<u64, FsError> {
+        let (used, total) = self.run(|v| v.used_blocks())?;
+        Ok(u64::from(total.saturating_sub(used)) * u64::from(BLOCK))
+    }
+
+    fn stat(&mut self, path: &str) -> Result<Stat, FsError> {
+        if path == "/" {
+            return Ok(Stat { kind: FileKind::Dir, size: 0 });
+        }
+        let path = lfs_path(path)?;
+        let mut info = Info::default();
+        self.run(|v| v.stat(path, &mut info))?;
+        Ok(Stat { kind: kind_of(&info), size: u64::from(info.size()) })
+    }
+
+    fn readdir(&mut self, path: &str, cursor: u64, out: &mut [DirEntry]) -> Result<ReadDir, FsError> {
+        let path = if path == "/" { b"/".as_slice() } else { lfs_path(path)? };
+        let from = u32::try_from(cursor).map_err(|_| FsError::Invalid)?;
+        let mut count = 0;
+        let next = self.run(|v| {
+            v.read_dir(path, from, &mut |info| {
+                if count == out.len() {
+                    return false;
+                }
+                // A name that is not UTF-8 or does not fit the wire is not listed.
+                if let Ok(name) = core::str::from_utf8(info.name_bytes()) {
+                    if out[count].set(name.chars(), kind_of(info), u64::from(info.size())).is_some() {
+                        count += 1;
+                    }
+                }
+                true
+            })
+        })?;
+        Ok(ReadDir { count, next: next.map(u64::from) })
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
+        let path = lfs_path(path)?;
+        self.run(|v| v.mkdir(path))
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), FsError> {
+        let path = lfs_path(path)?;
+        self.run(|v| v.remove(path))
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError> {
+        let (from, to) = (lfs_path(from)?, lfs_path(to)?);
+        self.run(|v| v.rename(from, to))
+    }
+
+    fn open(&mut self, path: &str, mode: OpenMode) -> Result<LfsFile, FsError> {
+        let path = lfs_path(path)?;
+        let flags = match mode {
+            OpenMode::Read => OpenFlags::READ,
+            OpenMode::Update => OpenFlags::RDWR,
+            OpenMode::Create => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNC,
+            OpenMode::Append => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND,
+        };
+        self.run(|v| v.open(path, flags)).map(LfsFile)
+    }
+
+    fn read(&mut self, file: &LfsFile, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.run(|v| v.read(file.0, buf))
+    }
+
+    fn write(&mut self, file: &LfsFile, data: &[u8]) -> Result<usize, FsError> {
+        self.run(|v| v.write(file.0, data))
+    }
+
+    fn seek(&mut self, file: &LfsFile, to: SeekFrom) -> Result<u64, FsError> {
+        let to = match to {
+            SeekFrom::Start(n) => littlefs::SeekFrom::Start(u32::try_from(n).map_err(|_| FsError::Invalid)?),
+            SeekFrom::Current(n) => littlefs::SeekFrom::Current(i32::try_from(n).map_err(|_| FsError::Invalid)?),
+            SeekFrom::End(n) => littlefs::SeekFrom::End(i32::try_from(n).map_err(|_| FsError::Invalid)?),
+        };
+        self.run(|v| v.seek(file.0, to)).map(u64::from)
+    }
+
+    fn truncate(&mut self, file: &LfsFile, len: u64) -> Result<(), FsError> {
+        let len = u32::try_from(len).map_err(|_| FsError::NoSpace)?;
+        self.run(|v| v.set_len(file.0, len))
+    }
+
+    fn close(&mut self, file: LfsFile) -> Result<(), FsError> {
+        self.run(|v| v.close(file.0))
+    }
+}
+
+fn kind_of(info: &Info) -> FileKind {
+    if info.is_dir() {
+        FileKind::Dir
+    } else {
+        FileKind::File
+    }
+}
+
+/// Makes a fresh LittleFS volume over the whole of `dev` (the partition). Destroys what was there: never called by a
+/// mount, only by an explicit provisioning request (#836) and tests.
+pub(crate) fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
+    let mut store = Store::new(dev);
+    Filesystem::<Store<D>>::format(&mut store).map_err(|e| map(e, store.refused_write))
+}

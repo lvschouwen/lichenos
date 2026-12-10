@@ -17,6 +17,7 @@ mod check;
 mod dev;
 mod error;
 mod fat;
+mod lfs;
 mod mbr;
 mod path;
 pub mod server;
@@ -31,6 +32,7 @@ pub use path::{Prefix, MAX_PATH, NAME_MAX};
 pub use service::{Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat};
 
 pub use fat::{FatBackend, MountToken};
+pub use lfs::LfsBackend;
 
 /// The FAT service as the kernel mounts it: [`FsService`] over [`FatBackend`] with `N` open files.
 pub type FatService<'m, D, const N: usize = 4> = FsService<'m, FatBackend<'m, D, N>, N>;
@@ -39,6 +41,12 @@ pub type FatService<'m, D, const N: usize = 4> = FsService<'m, FatBackend<'m, D,
 /// Destroys what was there: the kernel never calls it on its own (tests, and a later explicit format request).
 pub fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
     fat::format(dev)
+}
+
+/// Makes a fresh LittleFS volume over the whole of `dev` (the system partition). Destroys what was there: never called
+/// by a mount, only by an explicit provisioning request (#836) and tests.
+pub fn format_lfs<D: BlockDevice>(dev: D) -> Result<(), FsError> {
+    lfs::format(dev)
 }
 
 #[cfg(test)]
