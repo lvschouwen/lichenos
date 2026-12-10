@@ -24,6 +24,8 @@
    (`open` follows `Filesystem::open`'s large-cache branch); its directory cursor is a local `Slot`, not a table entry.
 6. In-place construction (#840 wiring): `Fs::init_owned_at`, `Cache::init_at` and `Volume::init` build a volume field by
    field in a caller's static (no by-value copy on a 4 KiB-class stack), `Volume::new/remount/storage_mut`, `Fs::reset`.
+   Each in-place initialiser has a compile-time guard that names every field of its type, so a new upstream field
+   fails the build until it is initialised too (`init_owned_at_names_every_field` and its two siblings).
    `Volume::prewarm` runs the allocator scan (`alloc_scan`, reads only).
    These are the only `unsafe` in the crate, each with a SAFETY comment: `forbid(unsafe_code)` became `deny` (lib.rs and
    `[lints.rust]`) so those items can `#[allow]` it.

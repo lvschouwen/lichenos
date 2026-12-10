@@ -167,6 +167,13 @@ pub(crate) struct Fs<'s, S: Storage, const N: usize> {
     pub rcache: Cache<S::Cache>,
 }
 
+/// Compile-time guard for `Fs::init_owned_at`: it names every field of `Fs` (no `..`), so adding a field breaks the build
+/// here until the in-place initialiser writes it too (a field left unwritten would be read uninitialised).
+#[allow(dead_code)]
+fn init_owned_at_names_every_field<S: Storage, const N: usize>(f: Fs<'_, S, N>) {
+    let Fs { dev: _, root: _, file_max: _, name_max: _, flags: _, attr_max: _, gstate: _, gdisk: _, gdelta: _, la: _, slots: _, rcache: _ } = f;
+}
+
 /// Volume state discovered before any handles open or writes begin.
 pub(crate) struct MountedLayout {
     block_count: u32,

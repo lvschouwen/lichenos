@@ -42,6 +42,12 @@ pub(crate) struct Cache<B> {
     pub buf: B,
 }
 
+/// Compile-time guard for `Cache::init_at`: every field named, so a new one breaks the build until it is initialised.
+#[allow(dead_code)]
+fn cache_init_at_names_every_field<B>(c: Cache<B>) {
+    let Cache { position: _, buf: _ } = c;
+}
+
 // Cache bytes and their position remain separately borrowable.
 impl<B> core::ops::Deref for Cache<B> {
     type Target = CachePosition;

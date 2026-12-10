@@ -131,15 +131,17 @@ impl<D: BlockDevice + 'static, const FILES: usize> LfsToken<D, FILES> {
     /// The volume, built in place on first use.
     #[allow(unsafe_code)]
     fn volume(&mut self, store: Store<D>) -> &mut Volume<'static, Store<D>, FILES> {
-        if self.live {
-            // SAFETY: `live` is set only after `init` returned, and the volume is dropped only with the token.
-            let v = unsafe { self.vol.assume_init_mut() };
-            *v.storage_mut() = store;
-            v
-        } else {
+        if !self.live {
+            Volume::init(&mut self.vol, store);
+            // after the init: a panic inside it leaves `live` false, and the token's Drop then touches nothing
             self.live = true;
-            Volume::init(&mut self.vol, store)
+            // SAFETY: just initialised.
+            return unsafe { self.vol.assume_init_mut() };
         }
+        // SAFETY: `live` is set only after `init` returned, and the volume is dropped only with the token.
+        let v = unsafe { self.vol.assume_init_mut() };
+        *v.storage_mut() = store;
+        v
     }
 }
 

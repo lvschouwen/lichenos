@@ -23,6 +23,12 @@ struct Open<'s, S: Storage + 's, const N: usize> {
     barrier: FileBarrier<'s, S, N>,
 }
 
+/// Compile-time guard for `Volume::init`: every field named, so a new one breaks the build until it is initialised.
+#[allow(dead_code)]
+fn volume_init_names_every_field<'s, S: Storage + 's, const N: usize>(v: Volume<'s, S, N>) {
+    let Volume { fs: _, files: _ } = v;
+}
+
 /// A mounted volume that owns its storage; at most `N` files (and one directory listing) open at once.
 pub struct Volume<'s, S: Storage + 's, const N: usize> {
     fs: Fs<'s, S, N>,
