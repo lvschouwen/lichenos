@@ -11,7 +11,8 @@
 //! #844: `key <key> [down|up|tap]` and `keys <key>...` (`lichen_kcore::keycmd`) inject key events into the input service
 //! as if from the keyboard, origin Injected (never a hand-only consumer): reply `key ok n=<edges>` or `key err
 //! reason=<r>`. `power off|reboot` book a POWER request. The first pass prints `sysdev: console ready` (preceded at boot
-//! by `sysdev: dev console follows`), which the bench's `--send` waits for.
+//! by `sysdev: dev console follows`), and `sysdev: focus ready` (#848) when Home first holds the keyboard focus; the
+//! bench's `--send` waits for both.
 #![cfg(feature = "sys-dev")]
 
 use crate::global::Global;
@@ -39,6 +40,18 @@ const INJECT_MAX: usize = 64;
 static INJECT: Global<Queue<INJECT_MAX>> = Global::new(Queue::new());
 /// The console has served a pass: the bench's `--send` waits for the line this prints (#844).
 static SERVING: Global<bool> = Global::new(false);
+
+/// The first pass that saw a focus owner has printed its line (#848).
+static FOCUS_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Prints `sysdev: focus ready` once, the first pass the compositor names a focus owner (Home, the shell): keys sent
+/// before it are dropped for want of a recipient (#847), so the bench waits for this line, not a fixed delay.
+pub fn focus_ready(owner: Option<u32>) {
+    use core::sync::atomic::Ordering;
+    if owner.is_some() && !FOCUS_SEEN.swap(true, Ordering::Relaxed) {
+        kreplyln!("sysdev: focus ready");
+    }
+}
 
 /// The oldest injected key event, for `prod::input`'s pump, which feeds them like the keyboard's own (origin Injected).
 pub fn inject_pop() -> Option<Raw> {

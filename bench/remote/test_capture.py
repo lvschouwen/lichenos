@@ -425,9 +425,9 @@ class SendTests(unittest.TestCase):
     def test_a_sysdev_kernel_is_sent_to_only_once_its_console_serves(self):
         # #844: 'kernel ready' comes before the console reads the UART; a word written then is lost
         clock = Clock()
-        port = PortRecorder({"key enter": b"key ok n=2\nok\n"})
+        port = PortRecorder({"ver": b"ver kernel=a stage=b build=c\nok\n"})
         out = bytearray()
-        s = capture.Sender(port, ["key enter"], 2, out.extend, clock)
+        s = capture.Sender(port, ["ver"], 2, out.extend, clock)
         for c in (b"lichen-v3 abc platform p\n", b"sysdev: dev console follows\n", b"kernel ready\n"):
             s.step(c)
         for _ in range(100):  # 10 s later, still nothing from the console: nothing written (the fallback is 20 s)
@@ -435,7 +435,35 @@ class SendTests(unittest.TestCase):
             s.step(b"")
         self.assertEqual(port.written, b"")
         s.step(b"sysdev: console ready\n")
+        self.assertEqual(port.written, b"ver\r\n")
+
+    def test_key_words_wait_for_the_focus_line_848(self):
+        clock = Clock()
+        port = PortRecorder({"key enter": b"key ok n=2\n"})
+        s = capture.Sender(port, ["key enter"], 2, bytearray().extend, clock)
+        for c in (b"lichen-v3 abc platform p\n", b"sysdev: dev console follows\n", b"kernel ready\n",
+                  b"sysdev: console ready\n"):
+            s.step(c)
+        for _ in range(100):  # 10 s: the console serves but Home holds no focus yet, so the key is not written
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(port.written, b"")
+        s.step(b"sysdev: focus ready\n")
         self.assertEqual(port.written, b"key enter\r\n")
+
+    def test_key_words_fail_visibly_when_the_focus_line_never_comes_848(self):
+        clock = Clock()
+        port = PortRecorder({})
+        out = bytearray()
+        s = capture.Sender(port, ["key enter"], 2, out.extend, clock)
+        for c in (b"lichen-v3 abc platform p\n", b"sysdev: dev console follows\n", b"kernel ready\n",
+                  b"sysdev: console ready\n"):
+            s.step(c)
+        for _ in range(250):
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(port.written, b"")
+        self.assertIn(b"pace until sysdev: focus ready timeout", bytes(out))
 
     def test_a_sysdev_kernel_whose_console_never_reports_is_sent_to_after_the_long_grace(self):
         clock = Clock()

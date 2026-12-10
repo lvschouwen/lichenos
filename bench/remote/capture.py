@@ -95,6 +95,11 @@ SEND_GRACE_S = 3.0
 # after 'kernel ready': the first word waits for it (a word sent earlier is lost and the retry races the next boot)
 SYSDEV_ANNOUNCE = b"sysdev: dev console follows"
 SYSDEV_READY = b"sysdev: console ready"
+# #848: Home holds the keyboard focus (printed ~4.7 s after the console is ready); keys sent before it are dropped, so a
+# run that sends `key`/`keys` waits for this line instead of a fixed delay. Past SYSDEV_WAIT_S without it the run fails
+# visibly (a `pace until ... timeout` note, nothing written), never hangs.
+SYSDEV_FOCUS = b"sysdev: focus ready"
+FOCUS_WORDS = {"key", "keys"}
 # a sys-dev kernel whose console never reports: send anyway after this long past the banner
 SYSDEV_WAIT_S = 20.0
 
@@ -380,8 +385,16 @@ class Sender:
                 # the console serves after 'kernel ready': wait for its own line
                 ready = SYSDEV_READY in self.seen
                 grace = SYSDEV_WAIT_S
+                needs_focus = any(w.partition(" ")[0] in FOCUS_WORDS for w in self.words)
+                if needs_focus:
+                    ready = ready and SYSDEV_FOCUS in self.seen
+            else:
+                needs_focus = False
             late = self.banner_at is not None and now - self.banner_at >= grace
-            if self.words and (ready or late):
+            if self.words and needs_focus and late and not ready:
+                self.note(f"pace until {SYSDEV_FOCUS.decode()} timeout")
+                self.words = []  # keys sent without a focus owner are dropped: write nothing
+            elif self.words and (ready or late):
                 self.send_next()
             return
         *lines, self.line = (self.line + chunk).split(b"\n")

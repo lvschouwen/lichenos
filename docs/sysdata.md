@@ -62,7 +62,9 @@ and never the prod image; check.sh keeps its symbols and texts out of every othe
 app and never a hand-only consumer. A key is a name (esc enter space left right up down tab backspace fn shift square
 triangle cross circle cloud diamond), one `[a-z0-9]` character, or the chip's number as `k<1..80>`. The console prints
 `sysdev: dev console follows` before `kernel ready` and `sysdev: console ready` once it reads the UART; lichen-bench's
-`--send` and scenario sends wait for the second line (20 s at most) instead of a fixed delay.
+`--send` and scenario sends wait for the second line (20 s at most) instead of a fixed delay. `sysdev: focus ready` follows
+when Home first holds the keyboard focus (#848); a send list with `key`/`keys` waits for it too, and without it the run
+writes nothing and flags a `pace until sysdev: focus ready timeout`.
 
 Each command goes to the same service entry the router uses, from a synthetic connection holding `caps` (0 by default;
 SETTINGS_WRITE is 0x4, SETTINGS_READ_SECRET 0x80). Prod proves the gate with a real app manifest (#634).

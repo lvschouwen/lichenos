@@ -131,13 +131,32 @@ pub struct SendReply {
 /// Whether a silent word may be written once more (review-674 L4): never `run` or `kill`, which change state and
 /// may have run although no reply came. The helper's `retry_ok` is the same rule; a resend of one fails the run.
 pub fn retry_ok(word: &str) -> bool {
-    !matches!(word.split(' ').next(), Some("run" | "kill" | "c6" | "c6link" | "svckill"))
+    !matches!(
+        word.split(' ').next(),
+        Some("run" | "kill" | "c6" | "c6link" | "svckill" | "key" | "keys" | "power" | "setting")
+    )
 }
 
 /// The dev images' words (#794 `c6link`, #797 `svckill`, #809): answered by one line of their own, not the ok/err grammar.
 /// The helper frames that line as the reply (`LINE_REPLY` in capture.py).
 pub fn is_line_reply(word: &str) -> bool {
-    matches!(word.split(' ').next(), Some("c6link" | "svckill"))
+    matches!(word.split(' ').next(), Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting"))
+}
+
+/// The sys-dev words (#844, #848): `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`,
+/// and a word the console cannot parse `err reason=<x>` (`SYSDEV_PREFIX` in capture.py).
+fn sysdev_prefix(word: &str) -> Option<&'static str> {
+    match word.split(' ').next()? {
+        "key" | "keys" => Some("key "),
+        "power" => Some("power "),
+        "setting" => Some("setting "),
+        _ => None,
+    }
+}
+
+/// An `err` token ends a line reply as err (capture.py's LINE_ERR: `(^| )err[ =]`).
+fn line_err(l: &str) -> bool {
+    l.starts_with("err ") || l.starts_with("err=") || [" err ", " err="].iter().any(|t| l.contains(t))
 }
 
 /// A #720 C6 dev command (#732: `c6 status`, `c6 info`, `c6 write c6img`, `c6 sdio`): written once, waited for by its
@@ -233,7 +252,13 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
     if is_line_reply(word) {
         // the helper framed exactly the reply line; an `err` token in it ends it as an err
         let l = lines.first()?;
-        let err = [" err ", " err="].iter().any(|t| l.contains(t)).then(|| (*l).to_string());
+        // a sys-dev word's reply must carry its prefix (or be the bare `err reason=`): anything else does not parse
+        if let Some(prefix) = sysdev_prefix(word) {
+            if !l.starts_with(prefix) && !l.starts_with("err reason=") {
+                return None;
+            }
+        }
+        let err = line_err(l).then(|| (*l).to_string());
         return Some(Reply { records: Vec::new(), err });
     }
     let schema = reply_schema(word);
@@ -388,6 +413,27 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
 \n--- reply boot ok\n";
 
     #[test]
+    fn sysdev_line_replies_per_word_848() {
+        let cases = [
+            ("key home", "key ok n=2", "key err reason=unknown_key"),
+            ("keys a b", "key ok n=4", "key err reason=too_long"),
+            ("power off", "power ok", "power err errno=-16"),
+            ("setting get k", "setting get key=k caps=0 value=1", "setting get key=k caps=0 err=-2"),
+        ];
+        for (word, ok, err) in cases {
+            let r = pick_reply(word, &[ok]).unwrap_or_else(|| panic!("{word} ok"));
+            assert!(r.err.is_none(), "{word}: {r:?}");
+            let r = pick_reply(word, &[err]).unwrap_or_else(|| panic!("{word} err"));
+            assert!(r.err.is_some(), "{word}: {r:?}");
+            // the console's own refusal of a line it cannot parse ends it as err
+            let r = pick_reply(word, &["err reason=bad_line"]).unwrap();
+            assert!(r.err.is_some(), "{word}");
+            // a reply that is not this word's line does not parse
+            assert!(pick_reply(word, &["kernel ready"]).is_none(), "{word}");
+        }
+    }
+
+    #[test]
     fn dev_words_take_their_one_line_as_the_reply_and_are_never_resent() {
         let r = pick_reply("c6link burst 10", &["c6link burst n=10 ok"]).unwrap();
         assert_eq!((r.err, r.records.len()), (None, 0));
@@ -395,6 +441,9 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
         assert_eq!(r.err.as_deref(), Some("svckill service=3 err=busy"));
         assert!(pick_reply("c6link status", &[]).is_none());
         assert!(!retry_ok("c6link start") && !retry_ok("svckill 3"));
+        for w in ["key home", "keys a b", "power off", "setting get x"] {
+            assert!(!retry_ok(w), "{w}");
+        }
     }
 
     #[test]

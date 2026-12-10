@@ -65,7 +65,10 @@ pub(super) fn poll() {
         let key = key.or_else(crate::sysdev::inject_pop);
         key
     };
-    if crate::ipc::serve::input_pump(now_ms, focus_owner(), drain) {
+    let owner = focus_owner();
+    #[cfg(feature = "sys-dev")]
+    crate::sysdev::focus_ready(owner);
+    if crate::ipc::serve::input_pump(now_ms, owner, drain) {
         reclaim_focus();
     }
 }
