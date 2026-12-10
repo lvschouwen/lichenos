@@ -151,3 +151,20 @@ fn the_generic_never_writes_harness_passes_on_a_hybrid_card() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(out.len() >= 5, "{} cases", out.len());
 }
+
+#[test]
+fn the_idle_step_works_the_system_volume_only_and_never_writes() {
+    let d = card();
+    let mut token = HybridToken::new();
+    let mut fs = Svc::mount(d.clone(), &mut token).unwrap();
+    let w0 = d.writes();
+    assert!(fs.idle_step().unwrap());
+    assert!(!fs.idle_step().unwrap());
+    assert_eq!(d.writes(), w0);
+    // a FAT-only card has no system volume: nothing to do
+    let f = Disk::blank(SECTORS);
+    crate::format(f.clone()).unwrap();
+    let mut token = HybridToken::new();
+    let mut fat = Svc::mount(f.fork(), &mut token).unwrap();
+    assert!(!fat.idle_step().unwrap());
+}

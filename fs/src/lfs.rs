@@ -28,11 +28,17 @@ pub struct Store<D: BlockDevice> {
     /// The partition while a volume is mounted; none between mounts (the engine state outlives them, in the token).
     dev: Option<D>,
     refused_write: bool,
+    /// The allocator scan ran since the mount.
+    warm: bool,
+    /// Free bytes as of the last walk, and whether a change since makes it stale. A walk reads the whole tree (about
+    /// one read per used block), so `free_space` answers from here and `idle_step` refreshes it.
+    free: Option<u64>,
+    free_stale: bool,
 }
 
 impl<D: BlockDevice> Store<D> {
     fn attached(dev: D) -> Self {
-        Self { dev: Some(dev), refused_write: false }
+        Self { dev: Some(dev), refused_write: false, warm: false, free: None, free_stale: false }
     }
 
     fn dev(&mut self) -> Result<&mut D, Error> {
@@ -159,6 +165,19 @@ pub struct LfsBackend<'m, D: BlockDevice + 'static, const FILES: usize> {
 }
 
 impl<'m, D: BlockDevice + 'static, const FILES: usize> LfsBackend<'m, D, FILES> {
+    fn walk_free(&mut self) -> Result<u64, FsError> {
+        let (used, total) = self.run(|v| v.used_blocks())?;
+        let free = u64::from(total.saturating_sub(used)) * u64::from(BLOCK);
+        let store = self.vol.storage_mut();
+        (store.free, store.free_stale) = (Some(free), false);
+        Ok(free)
+    }
+
+    /// A change that can move the free count: the cached value stays (an estimate) until an idle step walks again.
+    fn changed(&mut self) {
+        self.vol.storage_mut().free_stale = true;
+    }
+
     fn err(&self, e: Error) -> FsError {
         map(e, self.vol.storage().refused_write)
     }
@@ -224,9 +243,27 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
         self.run(|v| v.sync())
     }
 
+    /// The last walk's count, possibly stale after writes (refreshed when idle); the first call walks.
     fn free_space(&mut self) -> Result<u64, FsError> {
-        let (used, total) = self.run(|v| v.used_blocks())?;
-        Ok(u64::from(total.saturating_sub(used)) * u64::from(BLOCK))
+        if let Some(free) = self.vol.storage().free {
+            return Ok(free);
+        }
+        self.walk_free()
+    }
+
+    fn idle_step(&mut self) -> Result<bool, FsError> {
+        if !self.vol.storage().warm {
+            // marked first: a scan that fails is not retried in a loop, the first write retries it
+            self.vol.storage_mut().warm = true;
+            self.run(|v| v.prewarm())?;
+            self.walk_free()?;
+            return Ok(true);
+        }
+        if self.vol.storage().free_stale {
+            self.walk_free()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn stat(&mut self, path: &str) -> Result<Stat, FsError> {
@@ -262,16 +299,19 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
 
     fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
         let path = lfs_path(path)?;
+        self.changed();
         self.run(|v| v.mkdir(path))
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FsError> {
         let path = lfs_path(path)?;
+        self.changed();
         self.run(|v| v.remove(path))
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError> {
         let (from, to) = (lfs_path(from)?, lfs_path(to)?);
+        self.changed();
         self.run(|v| v.rename(from, to))
     }
 
@@ -291,6 +331,7 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
     }
 
     fn write(&mut self, file: &LfsFile, data: &[u8]) -> Result<usize, FsError> {
+        self.changed();
         self.run(|v| v.write(file.0, data))
     }
 
@@ -305,6 +346,7 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
 
     fn truncate(&mut self, file: &LfsFile, len: u64) -> Result<(), FsError> {
         let len = u32::try_from(len).map_err(|_| FsError::NoSpace)?;
+        self.changed();
         self.run(|v| v.set_len(file.0, len))
     }
 

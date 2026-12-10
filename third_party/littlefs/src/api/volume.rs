@@ -101,6 +101,12 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         Ok((used, self.fs.dev.block_count))
     }
 
+    /// Runs the allocator's whole-tree scan now (reads only), so the first write after a mount does not pay for it.
+    /// Not resumable: one call is one full walk (about one device read per used block).
+    pub fn prewarm(&mut self) -> Result<()> {
+        self.fs.alloc_scan()
+    }
+
     /// The entry at `path` into `info`.
     pub fn stat(&mut self, path: &[u8], info: &mut Info) -> Result<()> {
         self.fs.stat(path, info)

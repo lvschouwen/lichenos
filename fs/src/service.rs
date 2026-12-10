@@ -197,6 +197,11 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         result
     }
 
+    /// One step of the backend's background work (see [`Backend::idle_step`]); call when no request is waiting.
+    pub fn idle_step(&mut self) -> Result<bool, FsError> {
+        self.vol.idle_step()
+    }
+
     /// Flushes file sizes and volume state; call before the card can be removed or power cut.
     pub fn sync(&mut self) -> Result<(), FsError> {
         self.vol.sync()

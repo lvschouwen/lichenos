@@ -162,6 +162,13 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
         }
     }
 
+    fn idle_step(&mut self) -> Result<bool, FsError> {
+        match self.sys.as_mut() {
+            Some(s) => s.idle_step(),
+            None => Ok(false),
+        }
+    }
+
     fn sync(&mut self) -> Result<(), FsError> {
         let a = self.sys.as_mut().map_or(Ok(()), |s| s.sync());
         let b = self.bulk.as_mut().map_or(Ok(()), |s| s.sync());

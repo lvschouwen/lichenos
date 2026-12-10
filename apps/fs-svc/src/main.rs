@@ -211,6 +211,15 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
         if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, IDLE_WAIT_US) == 0 {
             serve(srv, &d, &mut buf);
+        } else if srv.idle() {
+            // no request waited: the system volume's allocator scan and free count (reads only), one step per idle second
+            let (spare, used) = stack::spare();
+            let mut l = abi::Line::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut l,
+                format_args!("fs-svc: idle step stack_spare={spare} stack_used={used}\n"),
+            );
+            abi::write(l.as_str());
         }
         watch(&mut last, srv);
         // bench only: once the card is up, drive the server with synthetic connections and print the verdict

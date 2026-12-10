@@ -177,3 +177,46 @@ fn lfs_allocation_recurrence() {
         );
     }
 }
+
+/// The idle step moves the allocator's whole-tree scan out of the first write: after a mount and one idle step the first
+/// small create is cheap, without it that create pays the scan; the step itself reads only.
+#[test]
+fn an_idle_step_after_the_mount_takes_the_scan_off_the_first_write() {
+    let dev = Sparse::default();
+    crate::format_lfs(dev.clone()).unwrap();
+    {
+        let mut token = LfsToken::new();
+        let mut fs = Svc::mount(dev.clone(), &mut token).unwrap();
+        let root = fs.grant("/", Rights::READ_WRITE).unwrap();
+        fill(&mut fs, &root, 0, 64);
+        fs.sync().unwrap();
+    }
+    let first_create = |idle: bool| {
+        let mut token = LfsToken::new();
+        let mut fs = Svc::mount(dev.clone(), &mut token).unwrap();
+        let root = fs.grant("/", Rights::READ_WRITE).unwrap();
+        let w0 = dev.writes.get();
+        if idle {
+            let r0 = dev.reads.get();
+            assert!(fs.idle_step().unwrap(), "the first idle step has work");
+            assert!(dev.reads.get() - r0 > 1000, "the step walks the tree");
+            assert_eq!(dev.writes.get(), w0, "an idle step never writes");
+            assert!(!fs.idle_step().unwrap(), "and then there is nothing to do");
+        }
+        let r0 = dev.reads.get();
+        let h = fs.open(&root, "/probe", OpenMode::Create).unwrap();
+        fs.write(&root, h, &[1u8; 4096]).unwrap();
+        fs.close(&root, h).unwrap();
+        let cost = dev.reads.get() - r0;
+        let free = fs.free_space().unwrap();
+        // a write made the cached free count stale: one idle step refreshes it, and only then
+        assert!(fs.idle_step().unwrap());
+        assert!(!fs.idle_step().unwrap());
+        assert!(fs.free_space().unwrap() <= free);
+        cost
+    };
+    let cold = first_create(false);
+    let warm = first_create(true);
+    std::println!("first create after a mount on 64 MiB: {cold} reads without the idle step, {warm} with it");
+    assert!(cold > 1000 && warm < cold / 5, "{cold} vs {warm}");
+}

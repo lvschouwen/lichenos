@@ -56,6 +56,11 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     fn mount(dev: Self::Dev, token: &'m mut Self::Token) -> Result<Self, MountError>;
     /// Writes everything and gives the device back.
     fn unmount(self) -> Result<Self::Dev, FsError>;
+    /// Background work for a moment with no request waiting: one step, reads only (a LittleFS volume scans its blocks
+    /// once after a mount so the first write does not). `Ok(true)` when it did something. Never writes.
+    fn idle_step(&mut self) -> Result<bool, FsError> {
+        Ok(false)
+    }
     /// Makes everything written so far durable.
     fn sync(&mut self) -> Result<(), FsError>;
     /// Free space in bytes.

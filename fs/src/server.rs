@@ -319,6 +319,13 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         self.vol.as_mut().ok_or(err::ENODEV)
     }
 
+    /// A moment with no request waiting: one step of the mounted volume's background work (reads only). `true` when
+    /// it did something. A device fault here counts like any other (the request path's streak logic sees it on the
+    /// next request); nothing is mounted by it.
+    pub fn idle(&mut self) -> bool {
+        self.vol.as_mut().is_some_and(|v| v.idle_step().unwrap_or(false))
+    }
+
     /// Drop the volume and everything granted on it, flushing what it can.
     fn drop_mount(&mut self) {
         if let Some(v) = self.vol.take() {

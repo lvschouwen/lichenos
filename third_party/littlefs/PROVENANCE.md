@@ -24,6 +24,7 @@
    (`open` follows `Filesystem::open`'s large-cache branch); its directory cursor is a local `Slot`, not a table entry.
 6. In-place construction (#840 wiring): `Fs::init_owned_at`, `Cache::init_at` and `Volume::init` build a volume field by
    field in a caller's static (no by-value copy on a 4 KiB-class stack), `Volume::new/remount/storage_mut`, `Fs::reset`.
+   `Volume::prewarm` runs the allocator scan (`alloc_scan`, reads only).
    These are the only `unsafe` in the crate, each with a SAFETY comment: `forbid(unsafe_code)` became `deny` (lib.rs and
    `[lints.rust]`) so those items can `#[allow]` it.
 7. `Cargo.toml`: the `[profile.*]` sections (ignored outside a workspace root, a warning per build) are dropped.

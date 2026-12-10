@@ -69,9 +69,12 @@ fn free_space_falls_with_data_and_returns_with_removal() {
     let empty = b.free_space().unwrap();
     assert!(empty > 3 * 1024 * 1024 && empty <= (SECTORS * 512) as u64, "{empty}");
     put(&mut b, "/big", &vec![7u8; 100_000]);
+    assert_eq!(b.free_space().unwrap(), empty, "the cached count stays until an idle step refreshes it");
+    while b.idle_step().unwrap() {}
     let used = b.free_space().unwrap();
     assert!(used + 100_000 <= empty, "{used} vs {empty}");
     b.remove("/big").unwrap();
+    while b.idle_step().unwrap() {}
     assert!(b.free_space().unwrap() > used);
 }
 

@@ -59,6 +59,10 @@ fn direct_reads_write_nothing(disk: &Disk) -> Result<(), String> {
             }
             let _ = b.readdir("/d", 0, &mut out);
             let _ = b.free_space();
+            // the idle step (allocator scan and free count) reads only, on a damaged or torn volume too
+            for _ in 0..3 {
+                let _ = b.idle_step();
+            }
             let _ = b.sync();
         }
     });
