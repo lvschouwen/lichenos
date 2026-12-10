@@ -407,6 +407,15 @@ class Windows(unittest.TestCase):
         self.assertIsNotNone(m, pat)
         return [int(g.replace("_", ""), 0) for g in m.groups()]
 
+    def test_the_staging_file_limit_is_the_kernels_and_an_oversized_elf_is_refused(self):
+        """#840: an ELF past the kernel's FILE_MAX would fail every boot; the packer says so first."""
+        import re
+        m = re.search(r"const FILE_MAX: usize = ([0-9]+) \* 1024;", (self.root / "kernel/src/prod/svc.rs").read_text())
+        self.assertEqual(int(m.group(1)) * 1024, sb.FILE_MAX)
+        d = spec_dir([("a", elf(0) + b"\0" * sb.FILE_MAX, dict(place=0))])
+        with self.assertRaises(sb.PackError):
+            sb.load_images(d / "spec.json", d)
+
     def test_the_link_script_keeps_the_loaders_stack_reserve(self):
         """L6: without the ASSERT an image with .data+.bss near the region's end links and is refused only at boot."""
         ld = (self.root / "apps/sys.ld.in").read_text()

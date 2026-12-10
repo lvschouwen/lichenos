@@ -58,6 +58,9 @@ SYS_TABLE = [
     (0x520000, 0x20000, 0x5FA000, 0x2000),
 ]
 SYS_PLACES = len(SYS_TABLE)
+# The kernel's staging block holds one ELF file of at most this many bytes (kernel/src/prod/svc.rs FILE_MAX, pinned by
+# tools/test_sysbundle.py): a larger image would be refused at every boot, so the packer refuses it first (#840).
+FILE_MAX = 384 * 1024
 # The core apps' link places (#814, kcore procman::CORE_APPS: home, settings, status, updater): app-window places 0-3,
 # 64 KiB text and data each at kcore palloc EXEC_LINK / DATA_LINK with LINK_STRIDE. The system window is services only.
 CORE_PLACES = 4
@@ -168,6 +171,8 @@ def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
     out = []
     for e in spec["images"]:
         elf = (elf_dir / e["elf"]).read_bytes()
+        if len(elf) > FILE_MAX:
+            raise PackError(f"{e['elf']}: the ELF file is {len(elf)} bytes, the kernel stages at most {FILE_MAX}")
         try:
             out.append(load_one(e, elf))
         except (struct.error, IndexError, ValueError) as err:
