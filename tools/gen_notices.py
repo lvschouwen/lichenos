@@ -4,7 +4,7 @@
 Builds THIRD_PARTY_NOTICES.txt from `cargo tree` / `cargo metadata` (offline, locked): for each shipped image, the
 third-party crates that are actually linked (normal dependencies for the riscv32 target; no dev-dependencies, build
 scripts or host tools), then each crate's own licence files from the cargo registry, with an SPDX fallback. Workspace
-crates (no registry source) are our own code and are not listed. The output is deterministic: sorted by name and
+crates (no registry source) are our own code and are not listed, vendored crates under third_party/ are. The output is deterministic: sorted by name and
 version, no paths, no dates.
 
     gen_notices.py            rewrite THIRD_PARTY_NOTICES.txt
@@ -29,6 +29,8 @@ IMAGES = [
     ("kernel (lichen-kernel, esp32p4)", ".", ["-p", "lichen-kernel", "--no-default-features", "--features", "esp32p4"]),
     ("app worker", ".", ["-p", "worker"]),
     ("app rogue", ".", ["-p", "rogue"]),
+    # the fs service (hadris-fat; littlefs, vendored under third_party/, #840) ships in the prod system bundle
+    ("system service fs-svc", ".", ["-p", "fs-svc"]),
     ("SDK example apps (lichen-examples)", "sdk/examples", ["-p", "lichen-examples"]),
     # the C6 images (#735): esp-radio's crates, ISC ones among them (#761), will ship in the kernel
     ("C6 boot stage (boot-esp32c6)", "boot", ["-p", "boot-esp32c6"]),
@@ -79,7 +81,8 @@ def parse_tree(out: str) -> set:
     found = set()
     for line in out.splitlines():
         m = TREE_LINE.match(line.replace(" (*)", "").strip())
-        if m and not (m.group(3) or "").startswith("/"):  # a path in parentheses = a workspace crate
+        # a path in parentheses = a workspace crate, except vendored third-party code (third_party/, #840)
+        if m and (not (m.group(3) or "").startswith("/") or "/third_party/" in m.group(3)):
             found.add((m.group(1), m.group(2)))
     return found
 

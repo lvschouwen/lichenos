@@ -1,0 +1,39 @@
+[package]
+name = "littlefs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "BSD-3-Clause"
+description = "A compact, allocation-free native Rust implementation of the littlefs v2 filesystem"
+readme = "README.md"
+repository = "https://github.com/littepointR/littlefs-rs"
+documentation = "https://docs.rs/littlefs"
+keywords = ["littlefs", "filesystem", "embedded", "no-std", "flash"]
+categories = ["embedded", "filesystem", "no-std", "no-std::no-alloc"]
+exclude = ["/.github", "/reference", "/tools"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "littlefs"
+
+[features]
+default = []
+migrate = []
+long-names = []
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[profile.test]
+opt-level = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[example]]
+name = "migrate_image"
+required-features = ["migrate"]

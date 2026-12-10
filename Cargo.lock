@@ -310,6 +310,7 @@ dependencies = [
  "hadris-storage",
  "lichen-abi",
  "lichen-kcore",
+ "littlefs",
  "proptest",
 ]
 
@@ -414,6 +415,10 @@ dependencies = [
  "embedded-graphics",
  "lichen-gfx",
 ]
+
+[[package]]
+name = "littlefs"
+version = "0.1.0"
 
 [[package]]
 name = "micromath"

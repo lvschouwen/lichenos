@@ -37,6 +37,18 @@ class SpdxTests(unittest.TestCase):
         ]}
         self.assertEqual(cl.findings(meta), ["m 1: MPL-2.0", "u 1: LicenseRef-Unknown"])
 
+    def test_littlefs_bsd3_is_a_crate_exception_only(self):
+        # owner decision 2026-12-10 (#832, #840): BSD-3-Clause for this crate at this version, nothing else
+        meta = {"packages": [
+            {"name": "littlefs", "version": "0.1.0", "license": "BSD-3-Clause"},
+            {"name": "littlefs", "version": "0.2.0", "license": "BSD-3-Clause"},
+            {"name": "other", "version": "1", "license": "BSD-3-Clause"},
+            {"name": "littlefs", "version": "0.1.0", "license": "GPL-3.0-only"},
+        ]}
+        self.assertEqual(cl.findings(meta), ["littlefs 0.2.0: BSD-3-Clause", "other 1: BSD-3-Clause",
+                                             "littlefs 0.1.0: GPL-3.0-only"])
+        self.assertFalse(cl.allowed("BSD-3-Clause"))
+
     def test_legacy_slash_and_with(self):
         self.assertTrue(cl.allowed("MIT/Apache-2.0"))
         self.assertTrue(cl.allowed("Apache-2.0 WITH LLVM-exception"))

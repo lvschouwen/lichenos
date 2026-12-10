@@ -20,6 +20,10 @@ import sys
 # crates only: Espressif's binary blobs are judged separately under the existing policy.
 ALLOWED = {"MIT", "Apache-2.0", "Unicode-3.0", "ISC"}
 ALLOWED_TEXT = "MIT, Apache-2.0, Unicode-3.0 or ISC"
+# Owner decision of 2026-12-10 (#832, #840): BSD-3-Clause for the one crate `littlefs` (the pure-Rust littlefs v2 engine,
+# vendored under third_party/littlefs), judged by name and version, never as a licence allowed for other crates. The
+# BSD-3-Clause notice ships via gen_notices.py; any other BSD-3-Clause crate, or another version of this one, is a finding.
+CRATE_EXCEPTIONS = {("littlefs", "0.1.0"): "BSD-3-Clause"}
 TOKEN = re.compile(r"\(|\)|[^\s()]+")
 
 
@@ -77,6 +81,8 @@ def findings(meta: dict) -> list:
         lic = p.get("license")
         if not lic:
             out.append(f"{p['name']} {p['version']}: no license field")
+            continue
+        if CRATE_EXCEPTIONS.get((p["name"], p["version"])) == lic:
             continue
         try:
             ok = allowed(lic)

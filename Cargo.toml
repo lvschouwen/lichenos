@@ -3,7 +3,7 @@
 resolver = "2"
 members = ["fs", "abi", "kcore", "rng", "gfx", "ui", "link", "linkhost", "kernel", "apps/heartbeat", "apps/attacker", "apps/worker", "apps/rogue", "apps/echo-svc", "apps/gfx-svc", "apps/fs-svc", "apps/rng-svc", "apps/rogue-svc", "platform/esp32p4", "probe-p4", "probe-psram", "probe-low", "perflab", "probe-perf"]
 # v3/boot (#615), v3/bench (#661) and v3/c6 (#735) are their own workspaces.
-exclude = ["boot", "bench", "c6"]
+exclude = ["boot", "bench", "c6", "third_party/littlefs"]
 
 [workspace.package]
 edition = "2021"

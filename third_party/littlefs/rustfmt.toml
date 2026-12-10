@@ -1,0 +1,2 @@
+# Vendored code keeps its upstream formatting (see PROVENANCE.md).
+disable_all_formatting = true
