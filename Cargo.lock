@@ -81,6 +81,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "rand_core",
+ "zeroize",
 ]
 
 [[package]]
@@ -396,6 +397,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-rng"
+version = "0.1.0"
+dependencies = [
+ "chacha20",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "lichen-ui"
 version = "0.1.0"
 dependencies = [
@@ -549,3 +559,9 @@ version = "0.1.0"
 dependencies = [
  "lichen-abi",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"

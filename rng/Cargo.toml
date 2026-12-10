@@ -1,0 +1,18 @@
+[package]
+name = "lichen-rng"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen entropy health tests, conditioner and CSPRNG policy (#773): pure logic, no hardware, host-tested."
+
+[dependencies]
+# SHA-256 conditioner (the version kcore and boot-core use); no std, no asm feature.
+sha2 = { version = "0.11", default-features = false }
+# The CSPRNG itself (#773): RustCrypto's ChaCha20Rng, MIT OR Apache-2.0, maintained, with its own known-answer tests. We write no
+# cipher code, only the seeding and reseeding policy around it.
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "zeroize"] }
+# Wipes the seed material and the intermediate digests (the RNG state wipes itself on drop with the feature above).
+zeroize = { version = "1.8", default-features = false }
+
+[features]
+default = []
