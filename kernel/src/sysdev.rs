@@ -75,12 +75,23 @@ pub fn console_poll() {
                 continue;
             }
         };
-        command(core::str::from_utf8(&line[..n]).unwrap_or(""));
+        // NotReady (no cold blob): the line is dropped, like the console's other dev words.
+        let _ = command_cold(line.as_ptr(), n);
     }
 }
 
+// The dev words' parsing, requests and replies are cold code (#842, #844): a person typing a line, never a fast path. Only
+// the UART byte loop and the line assembler stay resident, which is what lets this console share an image with prod's
+// bundle (`sys-dev-prod`) inside the LOAD window.
+crate::kcold_fn!(7, __kcold_entry_7, command_cold(line: *const u8, n: usize) -> () {
+    // SAFETY: `console_poll` passes its own line buffer, valid for `n` bytes of the text the assembler checked, for this call.
+    let line = unsafe { core::slice::from_raw_parts(line, n) };
+    command(core::str::from_utf8(line).unwrap_or(""))
+});
+
 /// One setting line, answered.
 #[inline(never)]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn command(line: &str) {
     if setcmd::is_power(line) {
         return power(line);
@@ -122,6 +133,7 @@ fn command(line: &str) {
 
 /// One power line: a POWER request through the system service as the owner's console (caps POWER), so the capability
 /// gate and the wire are the app path's; the sequence itself runs from the serve pass once the reply is out.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn power(line: &str) {
     let Ok(op) = setcmd::parse_power(line) else {
         kreplyln!("power err reason=bad_power");
@@ -142,6 +154,7 @@ fn power(line: &str) {
 }
 
 /// One key line (#844): its edges into the injected queue, in order, all or none; the reply says how many.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn key(line: &str) {
     let edges = match keycmd::parse(line) {
         Ok(e) => e,

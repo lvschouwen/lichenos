@@ -22,6 +22,7 @@ pub fn is_power(line: &str) -> bool {
 
 /// The op of a `power off` / `power reboot` line, or `bad_power`. The kernel books it through the system service as a
 /// client holding the POWER capability would (the `sys-dev` image only).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn parse_power(line: &str) -> Result<PowerOp, &'static str> {
     match line {
         "power off" => Ok(PowerOp::PowerOff),
@@ -30,6 +31,7 @@ pub fn parse_power(line: &str) -> Result<PowerOp, &'static str> {
     }
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn caps(t: Option<&str>) -> Result<u32, &'static str> {
     match t {
         None => Ok(0),
@@ -45,6 +47,7 @@ fn caps(t: Option<&str>) -> Result<u32, &'static str> {
 }
 
 /// The command, or the reason a dev console reply names (`err reason=...`).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn parse(line: &str) -> Result<SetCmd<'_>, &'static str> {
     let mut t = line.split_ascii_whitespace();
     if t.next() != Some("setting") {

@@ -64,6 +64,7 @@ const NAMED: [(&str, u8); 17] = [
 ];
 
 /// The chip key number a token names, or `bad_key_cmd`.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn key(t: &str) -> Result<u8, &'static str> {
     if let Some(&(_, c)) = NAMED.iter().find(|(n, _)| *n == t) {
         return Ok(c);
@@ -79,6 +80,7 @@ fn key(t: &str) -> Result<u8, &'static str> {
 }
 
 /// The edges of one line, or the reason a dev console reply names (`key err reason=...`).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn parse(line: &str) -> Result<Edges, &'static str> {
     let mut t = line.split(' ');
     let verb = t.next().unwrap_or("");

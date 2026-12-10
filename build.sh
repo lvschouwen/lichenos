@@ -293,8 +293,26 @@ else
     echo "slot image: $OUT/kernel-$1.slot.bin ($(stat -c %s "$OUT/kernel-$1.slot.bin") bytes)"
     SYSTABLE=$empty
   }
+  # The #841 launch row's image (#844): the prod slot bundle (gfx, fs, rng, Home, Settings, Status) with the sys-dev console words
+  # (key injection, setting, power) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
+  sys_dev_prod() {
+    local empty=$SYSTABLE
+    slink gfx-svc 1
+    slink fs-svc 0
+    slink rng-svc 3
+    PLACECMD=coreplace slink lichen-home-app 0 home
+    PLACECMD=coreplace slink lichen-settings-app 1 settings
+    PLACECMD=coreplace slink lichen-status-app 2 status
+    SYSTABLE=$PWD/$OUT/sysimg-prod.bin
+    stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
+    kernel sys-dev-prod esp32p4,kcold,blk,sys-dev kernel-sys-dev-prod kcold
+    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
+    echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
+    SYSTABLE=$empty
+  }
   case ${2:-both} in
     prod) prod_image ;;
+    sys-dev-prod) sys_dev_prod ;;
     sd-absent) prod_variant sd-absent sd-fault-absent ;;
     sd-init) prod_variant sd-init sd-fault-init ;;
     sd-read) prod_variant sd-read sd-fault-read ;;
@@ -373,6 +391,6 @@ else
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read or rng-dump)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read or rng-dump)" >&2; exit 2 ;;
   esac
 fi
