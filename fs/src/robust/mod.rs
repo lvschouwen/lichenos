@@ -12,5 +12,6 @@ mod concurrent;
 mod disk;
 mod fat;
 mod mount;
+mod mutants;
 mod never_writes;
 mod suite;
