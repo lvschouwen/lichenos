@@ -81,6 +81,9 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
         }
     };
     super::status::init(cpu_mhz, psram, n);
+    // The bench's --send waits for the console's own line after this one (#844): `kernel ready` comes before it serves.
+    #[cfg(feature = "sys-dev")]
+    kprintln!("sysdev: dev console follows");
     kprintln!("kernel ready: {n} apps on core 1, core 0 serves");
     ready_perf();
     crate::health::ready();

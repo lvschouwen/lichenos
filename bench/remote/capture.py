@@ -7,7 +7,8 @@ file to ~/badge/v3/capture.py and runs it with the serial logger paused; it neve
     either form may end with:  send <reply_secs> <word> [<word> ...]
 
 send (#674): diag console commands for the running kernel (v3/kcore/src/console.rs). The first is written once the
-kernel printed 'kernel ready' (or SEND_GRACE_S after its 'lichen-v3 ' banner, for a kernel without that line); each
+kernel printed 'kernel ready' (a sys-dev kernel: its 'sysdev: console ready' line, #844), or SEND_GRACE_S after its
+'lichen-v3 ' banner for a kernel without that line; each
 next one only after the reply to the one before ended (its head record first, its own records, then 'ok'; or 'err
 reason=...'; log lines ignored). A word without a reply within reply_secs is written once more; silent again, it is
 no_reply and nothing after it is written. Every word is [a-z0-9] words joined by single spaces, 1..32 bytes, at most
@@ -90,6 +91,12 @@ def is_pace(w):
 
 # no 'kernel ready' this long after the banner: send anyway (a kernel that does not print it)
 SEND_GRACE_S = 3.0
+# #844: a sys-dev kernel prints this before 'kernel ready' and the second line once its console reads the UART, which is
+# after 'kernel ready': the first word waits for it (a word sent earlier is lost and the retry races the next boot)
+SYSDEV_ANNOUNCE = b"sysdev: dev console follows"
+SYSDEV_READY = b"sysdev: console ready"
+# a sys-dev kernel whose console never reports: send anyway after this long past the banner
+SYSDEV_WAIT_S = 20.0
 
 
 def split_send(argv):
@@ -360,7 +367,12 @@ class Sender:
             if self.banner_at is None and b"lichen-v3 " in self.seen:
                 self.banner_at = now
             ready = READY.search(self.seen) is not None
-            late = self.banner_at is not None and now - self.banner_at >= SEND_GRACE_S
+            grace = SEND_GRACE_S
+            if SYSDEV_ANNOUNCE in self.seen:
+                # the console serves after 'kernel ready': wait for its own line
+                ready = SYSDEV_READY in self.seen
+                grace = SYSDEV_WAIT_S
+            late = self.banner_at is not None and now - self.banner_at >= grace
             if self.words and (ready or late):
                 self.send_next()
             return

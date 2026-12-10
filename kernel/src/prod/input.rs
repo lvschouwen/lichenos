@@ -58,7 +58,13 @@ pub(super) fn poll() {
     }
     // Every pass, running or not: the service's clock and focus owner are never older than one pass when a request
     // arrives, also right after the keyboard (re)started.
-    let drain = || if input::running() { input::pop() } else { None };
+    let drain = || {
+        let key = if input::running() { input::pop() } else { None };
+        // The sys-dev console's injected keys (#844) go through the same service path as the matrix's, origin Injected.
+        #[cfg(feature = "sys-dev")]
+        let key = key.or_else(crate::sysdev::inject_pop);
+        key
+    };
     if crate::ipc::serve::input_pump(now_ms, focus_owner(), drain) {
         reclaim_focus();
     }

@@ -7,6 +7,11 @@
 //!
 //! Replies, one line each: `setting get key=<k> caps=<hex> value=<v>`, `setting set key=<k> caps=<hex> ok`, or
 //! `setting <verb> key=<k> caps=<hex> err=<errno>` (EPERM -1, ENOENT -2, EROFS -30, ...).
+//!
+//! #844: `key <key> [down|up|tap]` and `keys <key>...` (`lichen_kcore::keycmd`) inject key events into the input service
+//! as if from the keyboard, origin Injected (never a hand-only consumer): reply `key ok n=<edges>` or `key err
+//! reason=<r>`. `power off|reboot` book a POWER request. The first pass prints `sysdev: console ready` (preceded at boot
+//! by `sysdev: dev console follows`), which the bench's `--send` waits for.
 #![cfg(feature = "sys-dev")]
 
 use crate::global::Global;
@@ -15,7 +20,9 @@ use crate::platform::hw;
 use lichen_abi::msg::{decode, encode, MSG_MAX};
 use lichen_abi::svc::system::{Reply, Request};
 use lichen_kcore::console::{Feed, LineAssembler, LINE_MAX};
+use lichen_kcore::input::{KeyEvent, Origin, Queue, Raw};
 use lichen_kcore::ipc::{ConnInfo, SvcOut};
+use lichen_kcore::keycmd;
 use lichen_kcore::setcmd::{self, SetCmd};
 
 #[cfg(feature = "c6-dev")]
@@ -27,10 +34,29 @@ const RX_BURST: usize = 64;
 
 static RX: Global<LineAssembler> = Global::new(LineAssembler::new());
 
+/// Injected key events (#844) waiting for the input service's pump: 4 full batches.
+const INJECT_MAX: usize = 64;
+static INJECT: Global<Queue<INJECT_MAX>> = Global::new(Queue::new());
+/// The console has served a pass: the bench's `--send` waits for the line this prints (#844).
+static SERVING: Global<bool> = Global::new(false);
+
+/// The oldest injected key event, for `prod::input`'s pump, which feeds them like the keyboard's own (origin Injected).
+pub fn inject_pop() -> Option<Raw> {
+    // SAFETY: core 0's serve loop is the only caller, outside any other borrow of the queue.
+    unsafe { INJECT.get() }.pop()
+}
+
 /// UART0 for this pass: setting lines here, the rest to the #660 console. Core 0's serve loop only.
 pub fn console_poll() {
     // SAFETY: core 0's serve loop is the only caller and the reference ends with this call.
     let rx = unsafe { RX.get() };
+    // SAFETY: as above.
+    let serving = unsafe { SERVING.get() };
+    if !*serving {
+        *serving = true;
+        // The line the bench waits for before its first word: the console reads UART0 from here on.
+        kreplyln!("sysdev: console ready");
+    }
     for _ in 0..RX_BURST {
         let Some(c) = hw::uart::get_byte() else { return };
         let mut line = [0u8; LINE_MAX];
@@ -40,7 +66,7 @@ pub fn console_poll() {
                 crate::diag::line(Err(e.reason()));
                 continue;
             }
-            Feed::Line(l) if setcmd::is_setting(l) || setcmd::is_power(l) => {
+            Feed::Line(l) if setcmd::is_setting(l) || setcmd::is_power(l) || keycmd::is_key(l) => {
                 line[..l.len()].copy_from_slice(l.as_bytes());
                 l.len()
             }
@@ -58,6 +84,9 @@ pub fn console_poll() {
 fn command(line: &str) {
     if setcmd::is_power(line) {
         return power(line);
+    }
+    if keycmd::is_key(line) {
+        return key(line);
     }
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,
@@ -101,4 +130,27 @@ fn power(line: &str) {
         matches!(crate::prod::system::call(&c, &mut buf, n), SvcOut::Reply { .. })
     });
     kreplyln!("power {}", if booked { "ok" } else { "err" });
+}
+
+/// One key line (#844): its edges into the injected queue, in order, all or none; the reply says how many.
+fn key(line: &str) {
+    let edges = match keycmd::parse(line) {
+        Ok(e) => e,
+        Err(reason) => {
+            kreplyln!("key err reason={reason}");
+            return;
+        }
+    };
+    let t_ms = (crate::timebase::now_us() / 1000) as u32;
+    // SAFETY: core 0's serve loop is the only caller (see `inject_pop`).
+    let q = unsafe { INJECT.get() };
+    let n = edges.as_slice().len();
+    if INJECT_MAX - q.len() < n {
+        kreplyln!("key err reason=full");
+        return;
+    }
+    for e in edges.as_slice() {
+        q.push(KeyEvent { code: e.code, pressed: e.pressed, origin: Origin::Injected, t_ms });
+    }
+    kreplyln!("key ok n={n}");
 }

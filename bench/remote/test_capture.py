@@ -403,6 +403,36 @@ class SendTests(unittest.TestCase):
                                    boot=(b"lichen-v3 abc platform p\n",))
         self.assertEqual(port.written, b"ver\r\n")
 
+    def test_a_sysdev_kernel_is_sent_to_only_once_its_console_serves(self):
+        # #844: 'kernel ready' comes before the console reads the UART; a word written then is lost
+        clock = Clock()
+        port = PortRecorder({"key enter": b"key ok n=2\nok\n"})
+        out = bytearray()
+        s = capture.Sender(port, ["key enter"], 2, out.extend, clock)
+        for c in (b"lichen-v3 abc platform p\n", b"sysdev: dev console follows\n", b"kernel ready\n"):
+            s.step(c)
+        for _ in range(100):  # 10 s later, still nothing from the console: nothing written (the fallback is 20 s)
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(port.written, b"")
+        s.step(b"sysdev: console ready\n")
+        self.assertEqual(port.written, b"key enter\r\n")
+
+    def test_a_sysdev_kernel_whose_console_never_reports_is_sent_to_after_the_long_grace(self):
+        clock = Clock()
+        port = PortRecorder({"ver": b"ver kernel=a stage=b build=c\nok\n"})
+        s = capture.Sender(port, ["ver"], 2, bytearray().extend, clock)
+        for c in (b"lichen-v3 abc platform p\n", b"sysdev: dev console follows\n", b"kernel ready\n"):
+            s.step(c)
+        for _ in range(150):
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(port.written, b"")
+        for _ in range(60):
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(port.written, b"ver\r\n", "sent once, after the 20 s grace")
+
     def test_only_words_and_crlf_are_ever_written(self):
         port, _ = self.run_sends(["ver", "clk", "ipc"], {"ver": b"ok\n", "clk": b"ok\n", "ipc": b"ok\n"})
         self.assertTrue(set(port.written) <= set(b"abcdefghijklmnopqrstuvwxyz0123456789 \r\n"))

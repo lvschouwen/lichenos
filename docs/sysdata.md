@@ -54,6 +54,15 @@ and never the prod image; check.sh keeps its symbols and texts out of every othe
 
     setting get <key> [caps=<hex>]          -> setting get key=<k> caps=<hex> value=<v>   | ... err=<errno>
     setting set <key> <value> [caps=<hex>]  -> setting set key=<k> caps=<hex> ok          | ... err=<errno>
+    power off | power reboot                 -> power ok | power err
+    key <key> [down|up|tap]                 -> key ok n=<edges>  | key err reason=<r>   (#844)
+    keys <key> [<key> ...]  (up to 8 taps)  -> key ok n=<edges>  | key err reason=<r>
+
+`key` injects key events into the input service as if from the keyboard, with origin Injected: they reach the focused
+app and never a hand-only consumer. A key is a name (esc enter space left right up down tab backspace fn shift square
+triangle cross circle cloud diamond), one `[a-z0-9]` character, or the chip's number as `k<1..80>`. The console prints
+`sysdev: dev console follows` before `kernel ready` and `sysdev: console ready` once it reads the UART; lichen-bench's
+`--send` and scenario sends wait for the second line (20 s at most) instead of a fixed delay.
 
 Each command goes to the same service entry the router uses, from a synthetic connection holding `caps` (0 by default;
 SETTINGS_WRITE is 0x4, SETTINGS_READ_SECRET 0x80). Prod proves the gate with a real app manifest (#634).

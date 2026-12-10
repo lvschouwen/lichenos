@@ -32,6 +32,7 @@ pub mod ipc;
 pub mod ipi;
 pub mod irq;
 pub mod kcold;
+pub mod keycmd;
 pub mod keymap;
 pub mod l2;
 pub mod launch;

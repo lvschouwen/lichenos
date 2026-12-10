@@ -77,6 +77,11 @@ if [ -n "$agent_id" ]; then
     while [[ $wcmd =~ $setre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     powre=' --send "power (off|reboot)" '
     while [[ $wcmd =~ $powre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
+    # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air
+    kk='(esc|square|triangle|cross|circle|cloud|diamond|backspace|tab|fn|shift|left|down|right|up|enter|space|[a-z0-9]|k([1-9]|[1-7][0-9]|80))'
+    keyre=" --send \"(key $kk( (down|up|tap))?|keys $kk( $kk){0,7})\" "
+    while [[ $wcmd =~ $keyre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
   fi
   if [ -n "$trusted2" ] && [[ $wcmd =~ $wrapper_re ]] && [ "${BASH_REMATCH[1]}" = "$trusted2" ]; then
     finish

@@ -120,8 +120,46 @@ pub fn send_allowed(w: &str) -> bool {
         ["c6link", "echo", rest @ ..] => nums(rest, 1, 4, 5),
         ["c6link", "diag", rest @ ..] => rest.first().is_some_and(|k| num(k, 3)) && nums(&rest[1..], 0, 4, 5),
         ["c6link", "bl", "set", a, b] => num(a, 3) && num(b, 3),
+        // #631: the reboot of the sys-dev image (power off would end the run, so it stays out)
+        ["power", "reboot"] => true,
+        // #844: key injection of the sys-dev image (same grammar as kcore::keycmd, mirrored here)
+        ["key", k] => key_ok(k),
+        ["key", k, "down" | "up" | "tap"] => key_ok(k),
+        ["keys", rest @ ..] => (1..=8).contains(&rest.len()) && rest.iter().all(|k| key_ok(k)),
         _ => false,
     }
+}
+
+/// A key token of the dev words (`kcore::keycmd`): a name, one `[a-z0-9]` character, or `k<1..=80>` (the chip's number).
+fn key_ok(k: &str) -> bool {
+    const NAMES: [&str; 17] = [
+        "esc",
+        "square",
+        "triangle",
+        "cross",
+        "circle",
+        "cloud",
+        "diamond",
+        "backspace",
+        "tab",
+        "fn",
+        "shift",
+        "left",
+        "down",
+        "right",
+        "up",
+        "enter",
+        "space",
+    ];
+    if NAMES.contains(&k) {
+        return true;
+    }
+    let b = k.as_bytes();
+    if b.len() == 1 {
+        return b[0].is_ascii_lowercase() || b[0].is_ascii_digit();
+    }
+    k.strip_prefix('k')
+        .is_some_and(|n| !n.starts_with('0') && n.len() <= 2 && n.parse::<u8>().is_ok_and(|v| (1..=80).contains(&v)))
 }
 
 fn str_of<'a>(t: &'a Table, k: &str) -> Result<Option<&'a str>, String> {
@@ -316,6 +354,13 @@ mod tests {
             "c6 log 120",
             "mem",
             "boot",
+            "power reboot",
+            "key enter",
+            "key esc down",
+            "key a up",
+            "key k61 tap",
+            "keys left left enter",
+            "keys a b c d e f g h",
         ] {
             assert!(send_allowed(ok), "{ok}");
         }
@@ -339,6 +384,18 @@ mod tests {
             "svckill x",
             "",
             "c6link  start",
+            "power off",
+            "power reboot now",
+            "power",
+            "key",
+            "key enter hold",
+            "key nokey",
+            "key k0",
+            "key k81",
+            "key k05",
+            "keys",
+            "keys a b c d e f g h i",
+            "keys a  b",
         ] {
             assert!(!send_allowed(bad), "{bad:?}");
         }
