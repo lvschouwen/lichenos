@@ -60,34 +60,27 @@ Today `SVC_CONNECT(id)` reaches only in-kernel services (`kernel/src/ipc.rs` `Sv
 
 ### 5.2 Block device (fs only)
 
-**Object:** a handle of a new kind, `Blk`, which the kernel puts only in the table of the process in role `Service(FS)`. It is bound to the role, never to a manifest bit. It is not `RAW_DEVICE` and not `SVC_CONNECT`-able, it has no DUP or TRANSFER right, and `SPAWN` never passes it on. fs uses it through the existing `HANDLE_USE`, so no new syscall.
+**Decision (owner 2026-12-09, #630): the block device is a kernel IPC service, `svc::id::BLK` = 8 (`abi::svc::blk`, `kcore::blksvc`), not a handle.** It follows the DISPLAY pattern (#790): the router binds the service in the kernel, the id is in no `SD_SERVICES` mask, and the service itself accepts only the process the supervisor runs in role `Service(FS)` (the connection's kernel-attested pid; EPERM for anyone else), whatever a manifest says. It needs no new handle kind, syscall or ABI-table row, core 0 never sees a U address, and it inherits the router's end-of-process, timeout and EPIPE handling. The first sketch (a `Blk` handle used through `HANDLE_USE`) is dropped.
 
 | Op | Arguments | Result |
 |---|---|---|
-| INFO | none | state (absent, probing, ready, failed), card generation, sector count, writable, block size 512 |
-| READ | gen, lba (u64), count, U buffer | bytes read |
-| WRITE | gen, lba, count, U buffer | bytes written |
+| INFO | none | state (absent, probing, ready, failed), card generation, sector count, read-only |
+| READ | gen, lba (u64), part | one 128-byte part of the sector; part 0 reads the card into the kernel's buffer |
+| WRITE | gen, lba, part, 128 bytes | stages a part; the last part writes the sector to the card |
 | FLUSH | gen | ok |
-| RESET | gen | the card is probed again from CMD0 (replaces `Medium::failed`, rev-630 L5) |
+| RESET | gen | the card is probed again from CMD0; accepted only in `Failed`, once per 5 s, 16 times per boot |
 
-**Bounds** (u64 or checked arithmetic, like `elf.rs`):
-- `count` is 1..=`BLK_MAX`, which is 1 while the driver is single-block (CMD17/24);
-- `lba + count <= sector_count`;
-- `len == count * 512`;
-- the buffer lies inside the caller's own regions (`forward::in_region`, overflow-safe);
-- a stale `gen` returns ESTALE;
-- WRITE on a read-only card returns EROFS.
+A sector crosses in four messages (`MSG_MAX` is 256), in order, through the one 512-byte buffer; a part out of order or for another sector is EINVAL, and a write that is not complete never reaches the card. **Bounds** (checked in `kcore::blksvc`, host-tested): a stale `gen` is ESTALE; `lba >= sector_count` is ERANGE; a write to a read-only card is EROFS; no card is ENODEV, a card coming up EAGAIN; two device faults in a row make the card `Failed` (EIO without touching the hardware) until RESET.
 
 **DMA ownership:**
-- SDMMC DMA targets only the kernel's internal-RAM `BOUNCE` (512 B) and `TABLE` (64 B), checked by the DMA map, never PSRAM (#121, psram §6).
-- Core 1 copies between the fs buffer and `BOUNCE`, with the place-bounce hand-off (client hart until the request, core 0 until the answer). Core 0 never sees a U address.
-- Multi-block I/O later grows `BOUNCE` to `BLK_MAX * 512` B of SRAM.
+- SDMMC DMA targets only the kernel's internal-RAM `BOUNCE` (512 B) and `TABLE` (64 B), checked by the DMA map, never PSRAM (#121, psram §6). No DMA reads or writes fs's memory (#622 rule 2).
+- Four round trips per sector are slow for SD app loading. The next increment moves the data over a #626 shm grant (the kernel copies the bounce buffer into the granted buffer, IPC carries control only); KB/s is to be measured on the bench first.
 
 **Arbitration:** the SDMMC host is claimed once per boot. Slot 1 is the C6 SDIO link (#722). The kernel serializes slot 0 and slot 1 transactions, and fs never sees slot 1.
 
 ### 5.3 net and gfx
 
-**net** gets a `Netif` handle shaped like `Blk` (TX, RX, link state, MAC). Frames up to 1514 B ride an shm ring because `MSG_MAX` is 256. The C6 transport stays in the kernel under the same DMA rule.
+**net** gets a `Netif` service shaped like BLK (TX, RX, link state, MAC). Frames up to 1514 B ride an shm ring because `MSG_MAX` is 256. The C6 transport stays in the kernel under the same DMA rule.
 
 **gfx:** see Q5.
 
@@ -97,7 +90,7 @@ Today `SVC_CONNECT(id)` reaches only in-kernel services (`kernel/src/ipc.rs` `Sv
 |---|---|---|
 | Start | Kernel only, from `SYSTEM_IMAGES`, at boot | Process manager (`proc SPAWN`) |
 | Kill | No process may kill it (proc KILL returns EPERM) | Its parent or the process manager |
-| Rights | Exactly its table entry. The device handles (`Blk`, `Netif`) are role-bound. | `effective_caps` and `effective_limits`, cut to `SD_CEILING` for SD |
+| Rights | Exactly its table entry. The device services (`BLK`, `Netif`) answer their role's process only. | `effective_caps` and `effective_limits`, cut to `SD_CEILING` for SD |
 | Recovery | The kernel re-verifies the image and restarts it with backoff (1, 4, 16 s), at most 3 times per boot, then marks it failed (clients get EPIPE). A new generation invalidates old connections and handles. | Ended and reaped. No restart. |
 | Resources | Fixed limits from the table (heap, shm, handles, CPU share). Not charged to any app. | Manifest, cut to its origin's ceiling |
 | PMP | The app view (text R+X, data R+W, shm windows 4-7). No MMIO, kernel PSRAM or FB (except Q5). APM stays sealed. | The same |
@@ -111,7 +104,7 @@ Scheduler, process table, reaper and loader; PMP, PMA, APM and palloc; the IPC r
 
 1. A bundle image whose SHA-256 differs from `SYSTEM_IMAGES` never runs. *Badge row: a flipped byte in the fs image means fs is not started, and gfx and the core apps still start.*
 2. Role and rights come only from the kernel table. An SD ELF that copies a service's name or manifest gets `Origin::Sd` and the SD ceiling. *Host test in `grant.rs` and `procman`.*
-3. Only the process in role `Service(FS)` holds a `Blk` handle. DUP, move and SPAWN of it are refused. *Host test, plus a hostile row where the attacker tries `HANDLE_USE` on a guessed `Blk` slot.*
+3. Only the process in role `Service(FS)` may use BLK (EPERM for any other pid, whatever its manifest mask). *Host test `only_the_fs_process_may_use_it`; a hostile badge row is a later increment.*
 4. Block bounds: lba or count overflow, an out-of-range lba, count 0 or above `BLK_MAX`, a buffer outside the caller, and a stale generation are each refused, and nothing reaches the card. *proptest or fuzz in `kcore` blksvc.*
 5. No DMA descriptor points outside kernel internal-RAM buffers. *`dma.policy` row, extended with SDMMC and Netif cases.*
 6. No process can bind a service id. `SVC_CONNECT(FS)` reaches only the kernel-bound endpoint. *Host test in the router: an app endpoint never answers a service connect.*
@@ -150,7 +143,7 @@ The uniform four-place layout of #782 held the bench stand-ins but not the plann
 
 ## 10. #630: the fs system process (implementation notes, 2026-12-09)
 
-- **The block interface is a router service, not a handle (deviation from 5.2).** `svc::id::BLK` = 8, served by `kcore::blksvc` to the running fs process only (the supervisor's role for the connection's pid, like DISPLAY), a sector in 4 parts of 128 bytes through the kernel's `BOUNCE`. See `docs/abi.md`. The 5.2 bounds, generation, EROFS and RESET rules are all kept; invariant 3 reads "only the fs process may use BLK" (host test `only_the_fs_process_may_use_it`), invariant 4's bounds are `bounds_never_reach_the_card` and `a_stale_generation_is_refused_before_any_hardware`.
+- **The block interface is a router service** (§5.2, decided by the owner 2026-12-09): `svc::id::BLK` = 8, a sector in 4 parts of 128 bytes through the kernel's `BOUNCE`; see `docs/abi.md`. Invariant 3 reads "only the fs process may use BLK" (host test `only_the_fs_process_may_use_it`), invariant 4's bounds are `bounds_never_reach_the_card` and `a_stale_generation_is_refused_before_any_hardware`.
 - **The kernel holds the driver as cold code.** The prod window (the load-ram limit 0x4FF3A000, #777, is the stricter one) had about 1.1 KB left. The SD driver, the host core's transfer path and the service are linked into KCOLD (#793): `kernel/build.rs` adds input-section globs for `sdmmc`, `sdcard`, `blksvc`, `prod::blk` and `svc::blk` to the cold rule, and resident code reaches them through one `kcold_fn!` entry (`prod/blk.rs`: call, closed, poll). Cold code is about 12 KB; the resident cost is about 0.5 KB, which leaves prod 32 B under the load-ram limit 0x4FF3A000 on a clean tree (a `-dirty` build id costs 8 B): the next lane that grows prod will need more cold code or a decision on that limit for flash-only images (check_image.py applies #777's bound to every image). Before the cold code is installed (a load-ram boot, a refused blob) the service answers ENODEV and the card is never probed: no card is a state.
 - **Places.** fs-svc is system place S0 (its loaded text and rodata are 80,284 B; the 64 KiB places are too small). Home is a core app in the app window (#814), so S0 was free. S7 stays free for net. The staging block in `prod/svc.rs` grew to hold a 128 KiB image and a 256 KB ELF (the fs-svc ELF is 216 KB with its symbols): 512 KB of kernel PSRAM, rounded up to a power of two (kcore palloc test `the_service_staging_block_fits_the_p4_data_arena_beside_the_surfaces`).
 - **GOOD and the card (#783).** `Health` is fed only by the supervisor's Running state, and has no input for the card. fs is alive whenever its process runs, whether it answers with data, ENODEV (no card) or EIO (a bad card): a missing, corrupt or failing card never holds GOOD back (kcore health test `a_card_that_is_absent_or_bad_never_holds_good_back_but_a_dead_fs_does`). A fs process that is out of restarts after 3 crashes is `Failed` and holds GOOD back like any service: a broken image rolls back. fs is not meant to be crashed by card contents (the engine validates what it reads): `fs::server::tests::corrupt_card` overwrites random bytes of a formatted card's boot sector, FATs and root directory, and anywhere on the card, 400 cases each, and puts the boot sector's geometry fields at their extremes, then runs a fixed request mix: every request is answered, none panics (host, debug build with overflow checks; a release panic would abort the process the same way), and the kernel never waits on it (invariant 12): its calls to fs are none, and fs's calls to the kernel end at the host core's deadlines. Open for the owner: a per-service "advisory" flag in the table would let a crash-looping fs not block GOOD at all; it needs the table format (#814's area), so it is not done here.

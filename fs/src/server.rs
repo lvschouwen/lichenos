@@ -272,8 +272,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize> Server<'m, M, P, FILES> {
 
     /// The connection's slot, with its capability on the current mount, granted now if needed.
     fn cap(&mut self, c: &Peer) -> Result<usize, isize> {
-        let i = self.slot_of(c)?;
+        // the policy first: a refused peer never takes one of the server's connection slots (rev-630d L5)
         let (prefix, rights) = self.policy.scope(c).ok_or(err::EACCES)?;
+        let i = self.slot_of(c)?;
         let mounts = self.mounts;
         if self.conns[i].cap.is_none() || self.conns[i].mount != mounts {
             let v = self.volume()?;

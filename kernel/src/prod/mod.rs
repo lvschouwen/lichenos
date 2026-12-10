@@ -27,6 +27,11 @@ use crate::platform::{self, hw};
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 pub(crate) mod blk;
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+mod blkdrv;
 /// Only prod (the `blk` feature, which brings `kcold`) has the card driver and the block service, as cold code. The images that start no services (the load-ram ones, ADR-001 Q6) and c6-dev, which gives the
 /// SDMMC host to the C6 link, carry neither: their router answers SVC_CONNECT(BLK) as for any absent service.
 #[cfg(not(all(

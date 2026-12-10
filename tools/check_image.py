@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the v3 ESP32-P4 bring-up image is RAM-only and inside the limits (#611).
 
-    check_image.py [--prod] [--ram-run] [--kcold] <kernel.elf> <kernel.bin>
+    check_image.py [--prod] [--ram-run] [--flash-only] [--kcold] <kernel.elf> <kernel.bin>
     check_image.py --ram-text <image.elf>
     check_image.py --core-apps-only <kernel.elf>...
 
@@ -12,6 +12,10 @@ keep the slots for their fixed-slot rows and are not given the flag: without it 
 --kcold (#793): the image is a slot-boot profile that may carry cold code (`.text.kcold`, linked at KCOLD in PSRAM, dumped by
 build.sh into a blob the kernel copies from the booted slot's flash). Without the flag a non-empty `.text.kcold` is a finding:
 a load-ram image has no slot to read the blob from, so it keeps its cold code resident. With it the section must lie inside KCOLD.
+
+--flash-only (#630): the image is booted from a slot (or flashed), never loaded by the ROM's RAM download: the boot stage copies it, so
+the whole #740 window [LOAD_BASE, LOAD_LIMIT) holds and #777's load-ram bound does not apply. Without the flag (a load-ram image, or
+one not yet classified) the stricter LOAD_RAM_END is the limit.
 
 --ram-text: the `.text.ram*` input sections (cache maintenance, platform psram/map.rs), bounded by the link-script symbols
 _ram_text_start/_ram_text_end, must be a non-empty range in L2MEM.
@@ -39,7 +43,7 @@ import sys
 
 LOAD_BASE = 0x4FF01000  # #740
 LOAD_LIMIT = 0x4FF3ABD0
-# #777: a load-ram image must end below this, under the link window. The ROM download mode faulted writing a segment
+# #777: a load-ram image must end below this, under the link window (a flash-only image, `--flash-only`, may end up to LOAD_LIMIT). The ROM download mode faulted writing a segment
 # that ended at 0x4FF3A9C0 (0x210 under LOAD_LIMIT); images ending at 0x4FF39BB0 and lower load. Conservative until the
 # real bound is measured (bisect with a padded image, or the ROM's own RAM use at the top of L2MEM).
 LOAD_RAM_END = 0x4FF3A000
@@ -330,7 +334,7 @@ def bin_load_bytes(d: bytes) -> int:
     return total
 
 
-def check_bin_bytes(d: bytes, ram_run: bool = False) -> list[str]:
+def check_bin_bytes(d: bytes, ram_run: bool = False, flash_only: bool = False) -> list[str]:
     if len(d) < 24 or d[0] != 0xE9:
         raise ValueError("not an esptool image")
     nseg = d[1]
@@ -345,7 +349,7 @@ def check_bin_bytes(d: bytes, ram_run: bool = False) -> list[str]:
         spans.append((addr, addr + size))
         if not (LOAD_BASE <= addr and addr + size <= LOAD_LIMIT):
             errs.append(f"bin segment {i} {addr:#x}..{addr + size:#x} outside {LOAD_BASE:#x}..{LOAD_LIMIT:#x}")
-        elif addr + size > LOAD_RAM_END:
+        elif addr + size > LOAD_RAM_END and not flash_only:
             errs.append(f"bin segment {i} {addr:#x}..{addr + size:#x} ends past the load-ram limit {LOAD_RAM_END:#x} (#777)")
         elif ram_run and addr + size > LOAD_RAM_INTACT_END:
             errs.append(
@@ -389,10 +393,13 @@ def main(argv: list[str]) -> int:
     kcold = "--kcold" in argv
     argv = [a for a in argv if a != "--kcold"]
     flags = set()
-    while len(argv) > 1 and argv[1] in ("--prod", "--ram-run"):
+    while len(argv) > 1 and argv[1] in ("--prod", "--ram-run", "--flash-only"):
         flags.add(argv[1])
         argv = argv[:1] + argv[2:]
-    prod, ram_run = "--prod" in flags, "--ram-run" in flags
+    prod, ram_run, flash_only = "--prod" in flags, "--ram-run" in flags, "--flash-only" in flags
+    if ram_run and flash_only:
+        print("check_image: --ram-run and --flash-only exclude each other", file=sys.stderr)
+        return 2
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2
@@ -401,7 +408,7 @@ def main(argv: list[str]) -> int:
             b = f.read()
         with open(argv[1], "rb") as f:
             e = f.read()
-            errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold) + check_bin_bytes(b, ram_run) + check_kcold_bytes(e, kcold) + check_kcold_calls(e)
+            errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold) + check_bin_bytes(b, ram_run, flash_only) + check_kcold_bytes(e, kcold) + check_kcold_calls(e)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
             load = bin_load_bytes(b)
     except (OSError, ValueError, struct.error) as e:

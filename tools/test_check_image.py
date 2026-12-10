@@ -179,6 +179,17 @@ class BinTests(unittest.TestCase):
         self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF3A000 - 0x4FF01000)])), [])
         self.assertEqual(ci.check_bin_bytes(binimg(0x4FF01000, [(0x4FF01000, 0x4FF39BB0 - 0x4FF01000)])), [])
 
+    def test_flash_only_images_may_end_up_to_the_window_top(self):
+        # #630: a slot-booted image is copied by the stage, not by the ROM's RAM download, so #777's bound is not theirs
+        between = binimg(0x4FF01000, [(0x4FF01000, 0x4FF3A400 - 0x4FF01000)])
+        self.assertTrue(ci.check_bin_bytes(between), "a load-ram image past 0x4FF3A000 still fails")
+        self.assertEqual(ci.check_bin_bytes(between, False, True), [], "a slot image between the two bounds passes")
+        top = binimg(0x4FF01000, [(0x4FF01000, ci.LOAD_LIMIT - 0x4FF01000)])
+        self.assertEqual(ci.check_bin_bytes(top, False, True), [], "the window's top is the limit")
+        past = binimg(0x4FF01000, [(0x4FF01000, ci.LOAD_LIMIT + 4 - 0x4FF01000)])
+        self.assertTrue(ci.check_bin_bytes(past, False, True), "past the #740 window nothing passes")
+        self.assertTrue(ci.check_bin_bytes(past, True, False))
+
     def test_ram_run_intact_end(self):
         # #792: the RAM download corrupts what it loads past the highest end measured good; only `ram_run` images (the
         # check halves) are held to it

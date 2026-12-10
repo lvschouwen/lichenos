@@ -585,3 +585,23 @@ mod corrupt_card {
         }
     }
 }
+
+#[test]
+fn a_refused_peer_takes_no_connection_slot() {
+    // rev-630d L5: SD apps can connect (the router lets the FS bit through) and are refused by the policy; they must not
+    // fill the table that serves the peers that are allowed
+    let mut s = svc();
+    for n in 0..4 * CONN_MAX as u8 {
+        assert_eq!(call(&mut s, &app(100 + n as u32, n), Request::Stat { path: "/sd" }), Err(err::EACCES));
+    }
+    // ... and the Card op, which needs no scope, takes none either
+    for n in 0..CONN_MAX as u8 {
+        assert!(call(&mut s, &app(200 + n as u32, 100 + n), Request::Card).is_ok());
+    }
+    for n in 0..CONN_MAX as u8 {
+        assert!(
+            call(&mut s, &conn(1, n), Request::Stat { path: "/sd" }).is_ok(),
+            "slot {n} is free for an allowed peer"
+        );
+    }
+}

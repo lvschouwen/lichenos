@@ -492,13 +492,13 @@ for k in kernel-c6-dev kernel-health-bench; do
 done
 # the flashable slot image: its kernel part is checked like the RAM image (the bundle follows at 0x40000), and the
 # bench's own check of a slot image (bundle header, bounds) accepts it
-python3 -I tools/check_image.py --prod --kcold target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
+python3 -I tools/check_image.py --prod --flash-only --kcold target/lichen/esp32p4/kernel-sys-bench.elf target/lichen/esp32p4/kernel-sys-bench.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-sys-bench.slot.bin
 # #802: the kcold slot image the packer really wrote passes the bench's slot rule (the blob mirror is tested on a packer fixture too)
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel-kcold-bench.slot.bin
 # prod's flashable slot image (#803): its kernel part is checked as a prod image (the bundle follows at 0x40000), and the
 # bench's own check of a slot image (bundle header, bounds) accepts it
-python3 -I tools/check_image.py --prod --kcold target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.slot.bin
+python3 -I tools/check_image.py --prod --flash-only --kcold target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.slot.bin
 cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel.slot.bin
 echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc, fs-svc and Home), health gate in prod and sys-bench"
 
@@ -600,6 +600,8 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   # (display/gfx-bench, sys-dev/-bench) are flashed or slot-booted; v3_load_ram_check.py refuses them
   # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. c6-dev ends under the bound: the gate, not the front door, catches its growth. crash-test(-late) are prod plus a crash hook and grow with prod; crash-test-late crossed the bound by 0x40 with #787 step 5, so both are flash-only since then (slot-booted for the #681 drills). kernel (prod) is slot-booted since #803: its table names the gfx service, which keeps the service start path (+2.9 KB) and ends it 0x808 past the bound, 0x4FF397C8; services only run from a slot, the stage copies it, so it carries --prod only and the front door refuses it as a RAM image (v3_load_ram_test.py). KCOLD (#793) may bring it back under the bound; --ram-run is then a convenience. The prod-derived c6-dev keeps the empty table and its --ram-run. kernel-c6-link-bench (#794) starts no services and needs nothing from a slot, and ends 0x190 under the bound (0x4FF38E30): it is a load-ram image with --ram-run.
   in_list "$k" "${ram_run[@]}" && limit+=(--ram-run)
+  # a slot-booted or flashed image is held to the #740 window, not to the load-ram bound (#777, #630)
+  in_list "$k" "${flash_only[@]}" && limit+=(--flash-only)
   python3 -I tools/check_image.py "${limit[@]}" target/lichen/esp32p4/$k.elf target/lichen/esp32p4/$k.bin
   # The kernel uses psram::map since #621: its cache sync must stay in internal RAM too.
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf

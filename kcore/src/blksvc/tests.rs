@@ -345,3 +345,25 @@ fn another_connections_end_never_drops_what_fs_staged() {
     s.closed(id::BLK, &conn(FS));
     assert_eq!(call(&mut s, FS, &Request::Read { generation: 1, lba: 0, part: 2 }).unwrap_err(), err::EINVAL);
 }
+
+#[test]
+fn a_card_the_kernel_retries_by_itself_never_spends_the_resets() {
+    // rev-630d L1: an absent or still-probing card (the driver probes it again on its own) is not `Failed`: a reset asked then
+    // is refused without being counted, so the budget is whole when a card really fails later
+    let mut s = svc();
+    for state in [State::Absent, State::Probing] {
+        s.host().info.state = state;
+        for _ in 0..(RESET_MAX * 4) {
+            s.host().now += RESET_MIN_MS;
+            assert_eq!(call(&mut s, FS, &Request::Reset { generation: 1 }).unwrap_err(), err::EBUSY);
+        }
+    }
+    assert_eq!(s.host().reprobes, 0);
+    s.host().info.state = State::Failed;
+    for round in 0..RESET_MAX {
+        s.host().now += RESET_MIN_MS;
+        let g = s.host().info.generation;
+        assert!(call(&mut s, FS, &Request::Reset { generation: g }).is_ok(), "reset {round} of {RESET_MAX}");
+        s.host().info.state = State::Failed;
+    }
+}

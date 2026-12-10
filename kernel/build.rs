@@ -4,7 +4,7 @@ fn main() {
     // #630: prod (the `blk` feature) links the SD card driver and the service as cold code. The base link
     // script is used as it is, except that these input-section globs are added to the cold section's rule: every function
     // whose path names the SD host (`sdmmc`), the card (`sdcard`), the service (`blksvc`) or the kernel's glue module
-    // (`prod::blk`) goes to KCOLD, whoever instantiates it. Resident code reaches it only through the `kcold_fn!` entries
+    // (`prod::blkdrv`) goes to KCOLD, whoever instantiates it. Resident code reaches it only through the `kcold_fn!` entries
     // in prod/blk.rs (tools/check_image.py refuses any other call into KCOLD).
     let cold_blk = plat == "esp32p4"
         && std::env::var("CARGO_FEATURE_BLK").is_ok()
@@ -15,7 +15,7 @@ fn main() {
         let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
         let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";
         assert!(base.contains(anchor), "the link script's cold rule moved");
-        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod3blk* .text.*3svc3blk*)";
+        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk*)";
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("link-cold-blk.ld");
         std::fs::write(&out, base.replace(anchor, &format!("{anchor} {globs}"))).unwrap();
         out.display().to_string()
