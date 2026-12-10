@@ -219,11 +219,12 @@ const SERVICES_ALL: u32 = 1 << id::SYSTEM
     | 1 << id::INPUT
     | 1 << id::ECHO
     | 1 << id::DISPLAY
-    | 1 << id::BLK;
+    | 1 << id::BLK
+    | 1 << id::ENTROPY;
 
 /// The services an app loaded from SD may ask for: every real one; never the kernel's echo test service (#753 L3) or
 /// the display service, which only the gfx system image's table entry names (#790).
-pub const SD_SERVICES: u32 = SERVICES_ALL & !(1 << id::ECHO | 1 << id::DISPLAY | 1 << id::BLK);
+pub const SD_SERVICES: u32 = SERVICES_ALL & !(1 << id::ECHO | 1 << id::DISPLAY | 1 << id::BLK | 1 << id::ENTROPY);
 
 /// The services an app gets: what it asks for, cut to its origin's ceiling like `effective_caps` (#753 L3).
 pub const fn effective_services(asked: u32, origin: Origin) -> u32 {
@@ -363,7 +364,7 @@ mod tests {
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
             Manifest { caps: 1 << 9, ..M },
-            Manifest { services: 1 << 9, ..M },
+            Manifest { services: 1 << 11, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
             assert!(bad.encode(&mut b).is_err(), "{bad:?}");
@@ -404,7 +405,7 @@ mod tests {
         assert_eq!(sd & 1 << id::ECHO, 0);
         assert_eq!(sd & 1 << id::DISPLAY, 0);
         assert_eq!(sd & 1 << id::BLK, 0);
-        assert_eq!(sd, SERVICES_ALL & !(1 << id::ECHO | 1 << id::DISPLAY | 1 << id::BLK));
+        assert_eq!(sd, SERVICES_ALL & !(1 << id::ECHO | 1 << id::DISPLAY | 1 << id::BLK | 1 << id::ENTROPY));
     }
 
     #[test]

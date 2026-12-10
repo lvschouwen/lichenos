@@ -270,25 +270,27 @@ else
     echo "slot image: $OUT/kernel.slot.bin ($(stat -c %s "$OUT/kernel.slot.bin") bytes)"
     SYSTABLE=$empty
   }
-  # The #831 SD fault images: the prod bundle and prod kernel with the card driver faking one fault (kernel feature
-  # sd-fault-<mode>), for the bench rows of storage failing while the OS boots. Bench only: never release.
-  sd_fault_image() {
+  # Bench variants of the prod bundle and prod kernel: `prod_variant <name> <extra kernel feature>` builds kernel-<name> from the
+  # same slot bundle as prod. Bench only, never released: the #831 SD fault images (the card driver faking one fault) and the
+  # #773 raw entropy dump (the kernel prints raw noise-source words for SP 800-90B estimation).
+  prod_variant() {
     local empty=$SYSTABLE
     slink gfx-svc 1
     slink fs-svc 0
     PLACECMD=coreplace slink lichen-home-app 0 home
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    kernel "sd-$1" "esp32p4,kcold,blk,sd-fault-$1" "kernel-sd-$1" kcold
-    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sd-$1.bin" "$OUT/kernel-sd-$1.slot.bin" "$OUT/kernel-sd-$1.kcold.blob"
-    echo "slot image: $OUT/kernel-sd-$1.slot.bin ($(stat -c %s "$OUT/kernel-sd-$1.slot.bin") bytes)"
+    kernel "$1" "esp32p4,kcold,blk,$2" "kernel-$1" kcold
+    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-$1.bin" "$OUT/kernel-$1.slot.bin" "$OUT/kernel-$1.kcold.blob"
+    echo "slot image: $OUT/kernel-$1.slot.bin ($(stat -c %s "$OUT/kernel-$1.slot.bin") bytes)"
     SYSTABLE=$empty
   }
   case ${2:-both} in
     prod) prod_image ;;
-    sd-absent) sd_fault_image absent ;;
-    sd-init) sd_fault_image init ;;
-    sd-read) sd_fault_image read ;;
+    sd-absent) prod_variant sd-absent sd-fault-absent ;;
+    sd-init) prod_variant sd-init sd-fault-init ;;
+    sd-read) prod_variant sd-read sd-fault-read ;;
+    rng-dump) prod_variant rng-dump rng-dump ;;
     check) checks ;;
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
     health-bench) kernel health-bench esp32p4,health-bench kernel-health-bench ;;
@@ -340,6 +342,6 @@ else
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, sd-absent, sd-init or sd-read)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, sd-absent, sd-init, sd-read or rng-dump)" >&2; exit 2 ;;
   esac
 fi

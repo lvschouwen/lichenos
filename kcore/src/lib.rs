@@ -13,6 +13,7 @@ pub mod console;
 pub mod crash;
 pub mod dispsvc;
 pub mod elf;
+pub mod entropysvc;
 pub mod forward;
 pub mod gate;
 pub mod gfxwin;

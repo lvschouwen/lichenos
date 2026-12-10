@@ -30,6 +30,9 @@ blk = ["kcold"]
 # The #831 SD fault injection (bench images only, never prod; one per image): the card driver fakes a missing card, a card
 # that never answers during init, or one that stops answering after the mount, so the real boot, block service, fs service
 # and health window run over it. check.sh keeps the marker text out of every other image.
+# The #773 raw entropy dump (a bench image, never prod): the kernel prints raw words of the noise source, first before it is
+# brought up, then after, for SP 800-90B estimation by the bench. check.sh keeps its texts out of every other image.
+rng-dump = ["blk"]
 sd-fault-absent = ["blk"]
 sd-fault-init = ["blk"]
 sd-fault-read = ["blk"]

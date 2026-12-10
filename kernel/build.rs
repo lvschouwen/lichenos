@@ -15,7 +15,7 @@ fn main() {
         let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
         let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";
         assert!(base.contains(anchor), "the link script's cold rule moved");
-        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk*)";
+        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng*)";
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("link-cold-blk.ld");
         std::fs::write(&out, base.replace(anchor, &format!("{anchor} {globs}"))).unwrap();
         out.display().to_string()

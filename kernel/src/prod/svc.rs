@@ -223,6 +223,10 @@ fn end(e: Ended, name: &str) {
         Ended::Restarting(lichen_abi::svc::id::FS) | Ended::Failed { service: lichen_abi::svc::id::FS, .. } => {
             super::blk::fs_ended()
         }
+        // the entropy source follows rng the same way: no access for a pid that ended (#773)
+        Ended::Restarting(lichen_abi::svc::id::RNG) | Ended::Failed { service: lichen_abi::svc::id::RNG, .. } => {
+            super::blk::rng_ended()
+        }
         _ => {}
     }
     match e {
@@ -284,6 +288,9 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
         }
         if service == lichen_abi::svc::id::FS {
             super::blk::fs_started(pid);
+        }
+        if service == lichen_abi::svc::id::RNG {
+            super::blk::rng_started(pid);
         }
         if let Some(v) = svc() {
             v.staged = None;

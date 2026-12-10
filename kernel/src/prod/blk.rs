@@ -6,6 +6,7 @@
 //! The kernel window (#740) has no room for the driver otherwise: it is about 15 KB of text. The module exists only with the
 //! `blk` feature (`prod/mod.rs`): prod's. Every other image has the stub and no card.
 use super::blkdrv::{poll_driver, svc};
+use super::entropydrv;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use lichen_abi::err;
 use lichen_abi::svc::id;
@@ -23,6 +24,8 @@ static FS_TOUCHED: AtomicBool = AtomicBool::new(false);
 const OP_CALL: u32 = 0;
 const OP_CLOSED: u32 = 1;
 const OP_POLL: u32 = 2;
+/// The entropy service's call (#773) rides the same KCOLD entry: one more op, no second trampoline.
+const OP_ENTROPY: u32 = 3;
 
 crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
     // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
@@ -35,7 +38,11 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
                 }
             }
             OP_CLOSED => svc().closed(id::BLK, &*c),
-            _ => poll_driver(),
+            OP_ENTROPY => *out = entropydrv::svc().call(id::ENTROPY, &*c, &mut *buf, len, Moved::NONE, false),
+            _ => {
+                poll_driver();
+                entropydrv::poll();
+            }
         }
     }
 });
@@ -54,11 +61,11 @@ pub fn new() -> ColdBlk {
 
 impl Services for ColdBlk {
     fn exists(&self, service: u16) -> bool {
-        service == id::BLK
+        service == id::BLK || service == id::ENTROPY
     }
     fn call(
         &mut self,
-        _s: u16,
+        s: u16,
         c: &ConnInfo,
         buf: &mut [u8; MSG_MAX],
         len: usize,
@@ -73,7 +80,8 @@ impl Services for ColdBlk {
         }
         let mut out = SvcOut::Fail(err::ENODEV);
         // not installed (a load-ram boot, a refused blob): no card to serve
-        let _ = cold(OP_CALL, c, buf, len, &mut out);
+        let op = if s == id::ENTROPY { OP_ENTROPY } else { OP_CALL };
+        let _ = cold(op, c, buf, len, &mut out);
         out
     }
     fn cancel(&mut self, _s: u16, _p: usize) -> Moved {
@@ -99,4 +107,14 @@ pub(super) fn fs_ended() {
 /// Whether fs reached the medium since the last call; clears it.
 pub(super) fn fs_touched() -> bool {
     FS_TOUCHED.swap(false, AcqRel)
+}
+
+/// The rng system process (pid `pid`) is bound and running: it, and only it, may read the entropy source (#773).
+pub(super) fn rng_started(pid: u32) {
+    entropydrv::RNG_PID.store(pid, Release);
+}
+
+/// rng ended: its pid has no access any more.
+pub(super) fn rng_ended() {
+    entropydrv::RNG_PID.store(0, Release);
 }
