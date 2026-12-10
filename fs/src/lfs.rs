@@ -140,6 +140,7 @@ fn lfs_path(path: &str) -> Result<&[u8], FsError> {
 }
 
 impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for LfsBackend<'m, D, FILES> {
+    const CASE_SENSITIVE: bool = true;
     type Dev = D;
     type File = LfsFile;
 

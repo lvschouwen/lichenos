@@ -228,7 +228,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     }
 
     pub fn stat(&mut self, cap: &Capability, path: &str) -> Result<Stat, FsError> {
-        check(cap, path, false, false)?;
+        check::<B, FILES>(cap, path, false, false)?;
         self.vol.stat(path)
     }
 
@@ -240,7 +240,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         cursor: u64,
         out: &mut [DirEntry],
     ) -> Result<ReadDir, FsError> {
-        check(cap, path, false, false)?;
+        check::<B, FILES>(cap, path, false, false)?;
         if out.is_empty() {
             return Err(FsError::Invalid);
         }
@@ -248,20 +248,20 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     }
 
     pub fn mkdir(&mut self, cap: &Capability, path: &str) -> Result<(), FsError> {
-        check(cap, path, true, true)?;
+        check::<B, FILES>(cap, path, true, true)?;
         self.vol.mkdir(path)
     }
 
     /// Removes a file or an empty directory.
     pub fn remove(&mut self, cap: &Capability, path: &str) -> Result<(), FsError> {
-        check(cap, path, true, true)?;
+        check::<B, FILES>(cap, path, true, true)?;
         self.vol.remove(path)
     }
 
     /// Renames or moves within the capability: both ends must be inside it.
     pub fn rename(&mut self, cap: &Capability, from: &str, to: &str) -> Result<(), FsError> {
-        check(cap, from, true, true)?;
-        check(cap, to, true, true)?;
+        check::<B, FILES>(cap, from, true, true)?;
+        check::<B, FILES>(cap, to, true, true)?;
         self.vol.rename(from, to)
     }
 
@@ -271,7 +271,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         if reads && !cap.rights.read {
             return Err(FsError::Denied);
         }
-        check(cap, path, writes, true)?;
+        check::<B, FILES>(cap, path, writes, true)?;
         let index = self.slots.iter().position(|s| s.file.is_none()).ok_or(FsError::TooManyOpen)?;
         let file = self.vol.open(path, mode)?;
         let s = &mut self.slots[index];
@@ -331,9 +331,17 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
 
 /// The scope gate, run before any volume access: path shape, then prefix, then rights. `below` demands a strict
 /// descendant of the prefix (the capability's own root is never removed, renamed or recreated).
-fn check(cap: &Capability, path: &str, write: bool, below: bool) -> Result<(), FsError> {
+fn check<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    cap: &Capability,
+    path: &str,
+    write: bool,
+    below: bool,
+) -> Result<(), FsError> {
     validate(path)?;
-    let inside = if below { cap.prefix.covers_below(path) } else { cap.prefix.covers(path) };
+    // The gate must fold names exactly as the volume does, or a path that differs only in case names another
+    // directory on a case-sensitive volume while passing the prefix check.
+    let exact = B::CASE_SENSITIVE;
+    let inside = if below { cap.prefix.covers_below_with(path, exact) } else { cap.prefix.covers_with(path, exact) };
     let allowed = if write { cap.rights.write } else { cap.rights.read };
     if inside && allowed {
         Ok(())

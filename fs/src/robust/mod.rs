@@ -13,6 +13,7 @@ mod disk;
 mod fat;
 mod lfs;
 mod lfs_backend;
+mod lfs_big;
 mod lfs_mount;
 mod lfs_oracle;
 mod mount;

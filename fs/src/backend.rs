@@ -38,6 +38,9 @@ impl From<MountError> for FsError {
 /// A mounted volume with at most `FILES` files open. Every failure is already an [`FsError`]: the engine's own error
 /// type is mapped inside the backend, in one place.
 pub trait Backend<'m, const FILES: usize>: Sized {
+    /// Whether names that differ only in case are different names on this volume. The capability gate matches
+    /// prefixes the same way (FAT folds ASCII case, LittleFS does not), else a grant would cover a sibling directory.
+    const CASE_SENSITIVE: bool = false;
     type Dev: BlockDevice;
     /// An open file as the backend knows it.
     type File;

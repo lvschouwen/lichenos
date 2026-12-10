@@ -68,15 +68,24 @@ impl Prefix {
     /// Whether `path` is the prefix directory itself or below it, component by component, ASCII case-insensitive
     /// (the engine folds ASCII only, so this matches what the volume treats as the same name).
     pub fn covers(&self, path: &str) -> bool {
+        self.covers_with(path, false)
+    }
+
+    /// As [`Self::covers`], byte-exact when `exact` (a case-sensitive volume such as LittleFS: `/DATA` is not `/data`).
+    pub fn covers_with(&self, path: &str, exact: bool) -> bool {
         let Ok(mut have) = components(path) else { return false };
         let Ok(want) = components(self.as_str()) else { return false };
-        want.into_iter().all(|w| have.next().is_some_and(|h| h.eq_ignore_ascii_case(w)))
+        want.into_iter().all(|w| have.next().is_some_and(|h| if exact { h == w } else { h.eq_ignore_ascii_case(w) }))
     }
 
     /// Whether `path` is strictly below the prefix (not the prefix directory itself). Mutations of the prefix
     /// directory itself are refused: the capability's root must not vanish or move.
     pub fn covers_below(&self, path: &str) -> bool {
-        self.covers(path) && components(path).map_or(0, Iterator::count) > self.depth()
+        self.covers_below_with(path, false)
+    }
+
+    pub fn covers_below_with(&self, path: &str, exact: bool) -> bool {
+        self.covers_with(path, exact) && components(path).map_or(0, Iterator::count) > self.depth()
     }
 }
 
