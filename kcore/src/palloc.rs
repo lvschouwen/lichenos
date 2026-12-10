@@ -138,18 +138,19 @@ pub struct SysPlace {
     pub data: (usize, usize),
 }
 /// The eight system places (#789), by size class: S0 fs (128 KiB text), S1 gfx and S2 (64 KiB), S3 (32 KiB), S4 to S6
-/// (16 KiB), S7 net (128 KiB, in the exec tail). Data is 32 KiB for S0, S1, S2 and S7 and 8 KiB for the rest, at the
-/// addresses #782 already used. Every region is a power of two aligned to its size (one NAPOT entry) and at least `GUARD`
+/// (16 KiB), S7 net (128 KiB, in the exec tail). Data is 64 KiB for S0 (the fs service: both engines' state and a stack of about 23 KiB,
+/// #840), 32 KiB for S1 and S2, 8 KiB for the rest; S7's was 32 KiB until #840 needed S0's room (net can ask for more
+/// when it exists). Every region is a power of two aligned to its size (one NAPOT entry) and at least `GUARD`
 /// from every other region (`sys_table_ok`, a const assert).
 pub const SYS_TABLE: [SysPlace; 8] = [
-    SysPlace { text: (0x28_0000, 0x2_0000), data: (0x5C_0000, 0x8000) },
-    SysPlace { text: (0x2B_0000, 0x1_0000), data: (0x5D_0000, 0x8000) },
-    SysPlace { text: (0x2D_0000, 0x1_0000), data: (0x5E_0000, 0x8000) },
-    SysPlace { text: (0x2E_8000, 0x8000), data: (0x5C_A000, 0x2000) },
-    SysPlace { text: (0x2A_4000, 0x4000), data: (0x5D_A000, 0x2000) },
-    SysPlace { text: (0x2C_4000, 0x4000), data: (0x5E_A000, 0x2000) },
-    SysPlace { text: (0x2F_4000, 0x4000), data: (0x5F_A000, 0x2000) },
-    SysPlace { text: (0x52_0000, 0x2_0000), data: (0x5F_0000, 0x8000) },
+    SysPlace { text: (0x28_0000, 0x2_0000), data: (0x5C_0000, 0x1_0000) },
+    SysPlace { text: (0x2B_0000, 0x1_0000), data: (0x5D_8000, 0x8000) },
+    SysPlace { text: (0x2D_0000, 0x1_0000), data: (0x5E_8000, 0x8000) },
+    SysPlace { text: (0x2E_8000, 0x8000), data: (0x5D_2000, 0x2000) },
+    SysPlace { text: (0x2A_4000, 0x4000), data: (0x5E_2000, 0x2000) },
+    SysPlace { text: (0x2C_4000, 0x4000), data: (0x5F_2000, 0x2000) },
+    SysPlace { text: (0x2F_4000, 0x4000), data: (0x5F_6000, 0x2000) },
+    SysPlace { text: (0x52_0000, 0x2_0000), data: (0x5F_A000, 0x2000) },
 ];
 pub const SYS_PLACES: usize = SYS_TABLE.len();
 /// Every range first-fit keeps clear of: the app windows and the system ranges.

@@ -340,7 +340,7 @@ class Images(unittest.TestCase):
     def test_an_image_outside_its_place_is_refused(self):
         self.refused(elf(2), place=0)  # linked for place 2, table says 0
         self.refused(elf(0, text_off=sb.SYS_TABLE[0][1]))  # starts at the end of its place
-        self.refused(elf(0, data_len=0x8001))  # data past the 32 KiB data region (#782 M3)
+        self.refused(elf(0, data_len=0x10001))  # data past the 64 KiB data region (#782 M3, #840)
 
     def test_no_manifest_or_an_alloc_one_is_refused(self):
         self.refused(elf(0, man_flags=sb.SHF_ALLOC))

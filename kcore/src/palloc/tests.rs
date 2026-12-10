@@ -1108,7 +1108,7 @@ fn the_service_staging_block_fits_the_p4_data_arena_beside_the_surfaces() {
     let mut a = Palloc::EMPTY;
     a.configure(EXEC_ARENA, DATA_ARENA).unwrap();
     let mut mem = Mem { exec: EXEC_ARENA, ..Mem::new() };
-    let want = (256 + 128) * 1024;
+    let want = (384 + 128) * 1024;
     let (_, b) = a.alloc_kernel(Kind::Data, want, Purpose::KernelData, Life::Service, &mut mem).unwrap();
     assert_eq!((b.len, b.owner), (512 * 1024, KERNEL));
     assert_eq!(b.off % b.len, 0, "one NAPOT block");
