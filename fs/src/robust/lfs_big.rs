@@ -3,7 +3,7 @@
 //! `cargo test -p lichen-fs --release -- --ignored --nocapture lfs_allocation_cost`.
 
 use crate::{
-    Backend, BlockDevice, BlockError, Capability, FsError, FsService, LfsBackend, MountToken, OpenMode, Rights, SECTOR,
+    BlockDevice, BlockError, Capability, FsError, FsService, LfsBackend, MountToken, OpenMode, Rights, SECTOR,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
