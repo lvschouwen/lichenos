@@ -8,6 +8,13 @@ cd "$(dirname "$0")"
 # Every test's temp files land in one private dir that goes on exit (#819): several suites leave theirs behind and /tmp
 # is a RAM tmpfs. A nested check.sh reuses the outer dir.
 if [ -z "${LICHEN_CHECK_TMP:-}" ]; then
+  # The one shared sccache server (#808) keeps the TMPDIR of whoever starts it: started under the private dir below, it
+  # outlives that dir and every later build in every slot fails "Failed to create temp dir" (#839). Start it first, on a
+  # stable dir; when it is already running this does nothing.
+  if command -v sccache >/dev/null 2>&1; then
+    sccache_tmp=${XDG_CACHE_HOME:-$HOME/.cache}/sccache-tmp
+    mkdir -p "$sccache_tmp" && TMPDIR=$sccache_tmp sccache --start-server >/dev/null 2>&1 || true
+  fi
   LICHEN_CHECK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lichen-check.XXXXXX")
   export LICHEN_CHECK_TMP TMPDIR=$LICHEN_CHECK_TMP
   trap 'chmod -R u+rwx -- "$LICHEN_CHECK_TMP" 2>/dev/null; rm -rf -- "$LICHEN_CHECK_TMP"' EXIT
