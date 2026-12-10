@@ -154,3 +154,7 @@ class DataTests(unittest.TestCase):
         cold = bytes(16)  # .text.kcold is LO..LO+16
         self.assertEqual(ci.check_kcold_data(self.elf(w(LO + 5) + w(LO + 0x100), cold=cold)), [])
         self.assertEqual(len(ci.check_kcold_data(self.elf(w(LO + 8), cold=cold))), 1)
+
+    def test_an_image_without_cold_code_may_hold_the_region_constant(self):
+        # the memory map's tables name KCOLD's base as a number (palloc, pma); with no cold code there is nothing to reach
+        self.assertEqual(ci.check_kcold_data(self.elf(w(LO) + w(LO + 0x40), cold=b"")), [])

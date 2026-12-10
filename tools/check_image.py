@@ -316,12 +316,15 @@ def check_kcold_data(d: bytes) -> list[str]:
     names = raw[shstrndx][4]
     scan_words = _scan_module().scan_words
     tables, entries = _kcold_data_allowed(d, raw)
-    # only the cold code actually linked can be named: a word past its end is a constant (fail closed to the whole region
-    # when the section is absent)
-    hi = KCOLD_BASE + KCOLD_LEN
+    # Only the cold code actually linked can be named: a word past its end is a constant. An image without cold code (the
+    # check, probe and load-ram profiles keep it resident) has nothing to reach, and its KCOLD-valued words are the region
+    # constants of the memory map (palloc/pma tables, stride 20), not pointers.
+    hi = None
     for sh_name, typ, _f, addr, _o, size, *_ in raw:
         if d[names + sh_name:d.index(b"\0", names + sh_name)] == b".text.kcold" and size:
             hi = addr + size
+    if hi is None:
+        return []
     kept, errs = set(), []
     for sh_name, typ, flags, addr, off, size, *_ in raw:
         name = d[names + sh_name:d.index(b"\0", names + sh_name)]
