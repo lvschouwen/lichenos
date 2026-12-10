@@ -69,6 +69,7 @@ ABI=$(sed -n 's/^pub const ABI_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' abi/src/li
 [ -n "$ABI" ] || { echo "ABI_VERSION not found in abi/src/lib.rs" >&2; exit 2; }
 # A generated file that cargo watches (rerun-if-changed / LICHEN_* env paths) keeps its mtime when its content is the same,
 # so an unchanged rebuild recompiles nothing (#808). keep_same <dst> <tmp>: move tmp over dst only when it differs.
+. tools/app_ld_flags.sh
 keep_same() { if cmp -s "$2" "$1"; then rm -f "$2"; else mv -f "$2" "$1"; fi; }
 # stable <dst> <cmd...>: run cmd with a temporary output path as its last argument, then keep_same.
 stable() { local dst=$1; shift; "$@" "$dst.new" && keep_same "$dst" "$dst.new"; }
@@ -164,7 +165,7 @@ slink() { # crate index [bin [name]]: the system image of crate at system place 
       -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld.new"; keep_same "$ld" "$ld.new"
   if [ -n "${3:-}" ]; then
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
-    RUSTFLAGS="-C link-arg=-T$ld" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
+    RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       --target-dir "target/app-sys-$n-$PLAT"
   else
     LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} --target $TARGET \
