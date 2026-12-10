@@ -357,3 +357,75 @@ fn a_core_app_waits_for_its_service_a_bounded_number_of_times() {
     }
     assert!(matches!(s.ended(0, 99), Ended::Failed { .. }));
 }
+
+/// #831: storage failure is not a firmware regression. The kernel's loop in miniature: every 500 ms it starts what is due,
+/// ends fs `FS_LIFE_MS` after each start, reports the medium touch where `touches(life)` says so, and observes the health window.
+mod storage {
+    use super::*;
+    use crate::health::Health;
+
+    /// Whether GOOD may be written after 70 s, and whether storage shows as degraded.
+    fn boot(crashes: bool, touches: impl Fn(u32) -> bool) -> (bool, bool) {
+        let (mut s, _b) = sup();
+        let mut h = Health::for_supervisor(&s);
+        let (mut life, mut fs_up_at) = (0u32, None::<u64>);
+        for step in 0..=140u64 {
+            let now = step * 500;
+            while let Some(st) = s.next(now) {
+                s.started(st.service);
+                if st.service == FS {
+                    (life, fs_up_at) = (life + 1, Some(now));
+                }
+            }
+            if crashes && fs_up_at.is_some_and(|t| now >= t + 200) {
+                fs_up_at = None;
+                if touches(life) {
+                    s.medium_reached(FS);
+                }
+                s.ended(index_of(1), now);
+            }
+            h.observe(&s, now);
+        }
+        (h.may_confirm_good(70_000), h.storage_degraded())
+    }
+
+    #[test]
+    fn fs_crashing_on_every_boot_after_touching_the_medium_still_gives_good() {
+        assert_eq!(boot(true, |_| true), (true, true));
+    }
+
+    #[test]
+    fn fs_crashing_before_it_touches_the_medium_holds_good_back() {
+        assert_eq!(boot(true, |_| false), (false, false));
+    }
+
+    #[test]
+    fn only_the_last_life_decides_so_a_late_firmware_crash_is_not_excused_by_an_early_touch() {
+        // lives 1..3 touched the medium, the final life (4) died in init: firmware
+        assert_eq!(boot(true, |life| life < 4), (false, false));
+    }
+
+    #[test]
+    fn no_card_blank_card_or_corrupt_card_with_fs_running_gives_good() {
+        // fs answers ENODEV, an empty volume or an error and stays up: nothing ends, the window fills
+        assert_eq!(boot(false, |_| false), (true, false));
+    }
+
+    #[test]
+    fn a_service_that_never_reached_the_medium_is_not_a_storage_failure() {
+        let (mut s, _b) = sup();
+        s.next(0);
+        s.next(0);
+        s.started(ECHO);
+        s.started(FS);
+        s.medium_reached(ECHO); // ignored for the verdict of fs
+        let mut now = 10;
+        for wait in [1_000u64, 4_000, 16_000, 0] {
+            s.ended(index_of(1), now);
+            now += wait;
+            s.next(now);
+            s.started(FS);
+        }
+        assert!(s.failed(FS) && !s.storage_failed(FS));
+    }
+}

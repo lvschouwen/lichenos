@@ -48,6 +48,10 @@ pub(crate) mod blk {
     pub(in crate::prod) fn fs_started(_: u32) {}
     #[allow(dead_code)]
     pub(in crate::prod) fn fs_ended() {}
+    #[allow(dead_code)]
+    pub(in crate::prod) fn fs_touched() -> bool {
+        false
+    }
 }
 mod boot;
 #[cfg(feature = "compositor-bench")]

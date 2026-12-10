@@ -59,6 +59,9 @@ struct Entry {
     /// The service was bound (`started`) in this life: an end then leaves existing calls with EPIPE; a service that never
     /// bound has nothing to break, and connects to it get ENOENT.
     bound: bool,
+    /// This life reached the storage medium (`medium_reached`, #831): its end is then the volume's doing, not firmware's.
+    /// Cleared when a life is handed out, so a life that dies before it touches the medium never inherits it.
+    medium: bool,
     r: Restarter,
 }
 
@@ -118,6 +121,7 @@ impl Supervisor {
                 defers: 0,
                 dep_waits: 0,
                 bound: false,
+                medium: false,
                 r: Restarter::new(e.restart),
             });
         }
@@ -127,7 +131,11 @@ impl Supervisor {
     /// The next start due at `now`: first starts in table order, then restarts whose backoff has run out.
     pub fn next(&mut self, now: u64) -> Option<Start> {
         self.ents.iter_mut().flatten().find_map(|e| {
-            (e.r.begin() || e.r.poll(now)).then_some(Start {
+            if !(e.r.begin() || e.r.poll(now)) {
+                return None;
+            }
+            e.medium = false;
+            Some(Start {
                 index: e.index as usize,
                 entry: e.entry as usize,
                 place: e.place as usize,
@@ -138,6 +146,21 @@ impl Supervisor {
 
     fn by_service(&mut self, service: u16) -> Option<&mut Entry> {
         self.ents.iter_mut().flatten().find(|e| e.service == service)
+    }
+
+    /// `service`'s running life reached the storage medium (the kernel saw the block service transfer a sector for it).
+    /// Only the kernel's attested view feeds this: a service cannot claim it.
+    pub fn medium_reached(&mut self, service: u16) {
+        if let Some(e) = self.by_service(service) {
+            e.medium = true;
+        }
+    }
+
+    /// Whether `service` is down for good AND its last life had reached the medium: a storage failure (#831). Not
+    /// the firmware's fault by this evidence, so GOOD does not wait for it. A failure with no medium contact (init,
+    /// load, hash, ELF) is not.
+    pub fn storage_failed(&self, service: u16) -> bool {
+        self.ents.iter().flatten().any(|e| e.service == service && e.medium && e.r.is_failed())
     }
 
     /// The start of `service` went through: it runs.

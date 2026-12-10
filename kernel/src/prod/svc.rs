@@ -42,6 +42,8 @@ struct Svc {
     health: Gate,
     /// The "GOOD withheld" line was printed.
     withheld: bool,
+    /// The "storage degraded" line was printed (#831).
+    storage_noted: bool,
     table: SysTable<'static>,
     /// The flash offset of the booted slot's bundle, and the room the slot has for it.
     bundle: u32,
@@ -113,7 +115,7 @@ pub(super) fn boot(k: &mut Kernel) {
         (part.offset + sysimg::BUNDLE_OFFSET, lichen_kcore::kcold::SLOT_OFFSET.saturating_sub(sysimg::BUNDLE_OFFSET));
     let sup = Supervisor::new(&table);
     let health = Gate::new(Health::for_supervisor(&sup), now_ms);
-    set_svc(Svc { sup, health, withheld: false, table, bundle, room, stage: None, staged: None });
+    set_svc(Svc { sup, health, withheld: false, storage_noted: false, table, bundle, room, stage: None, staged: None });
     while let Some(s) = svc().and_then(|v| v.sup.next(now_ms())) {
         start_at_boot(k, s);
     }
@@ -150,7 +152,9 @@ fn start_at_boot(k: &mut Kernel, s: Start) {
 /// Core 0, every serve round: one due start, if any.
 pub(super) fn poll(l: &mut crate::smp::Link) {
     let Some(v) = svc() else { return };
+    note_medium(v);
     v.health.observe(&v.sup); // the cadence contract: every round, well inside POLL_PERIOD_MAX_MS
+    note_degraded(v);
     let Some(s) = v.sup.next(now_ms()) else { return };
     let Some(e) = entry(&s) else { return };
     // not yet when the place's last life is not reaped: no flash read, no hash (M1)
@@ -346,9 +350,36 @@ pub(super) fn on_end(i: usize) {
     let Some(v) = svc() else { return };
     // a start that ends before its reply also drops the staged image: the next start reads and checks it anew
     v.staged = None;
+    // before the end is counted: the life that touched the medium and then died is a storage failure (#831)
+    note_medium(v);
     let e = v.sup.ended(i, now_ms());
     let name = name_of(v, i);
     end(e, name);
+    if let Some(v) = svc() {
+        note_degraded(v);
+    }
+}
+
+/// fs's block transfers since the last look belong to fs's running life (#831).
+fn note_medium(v: &mut Svc) {
+    if super::blk::fs_touched() {
+        v.sup.medium_reached(lichen_abi::svc::id::FS);
+    }
+}
+
+/// Storage went down for good after the medium was reached: the OS goes on and GOOD does not wait for it. One log line (the
+/// Status app reads `storage_degraded`, #822).
+fn note_degraded(v: &mut Svc) {
+    if v.health.storage_degraded() && !v.storage_noted {
+        v.storage_noted = true;
+        kprintln!("svc.storage: degraded: fs failed for good after reaching the medium; GOOD does not wait for it");
+    }
+}
+
+/// Whether storage is degraded this boot (#831): fs is out of restarts after it reached the medium.
+#[allow(dead_code)] // read by the Status app's feed (#822)
+pub(super) fn storage_degraded() -> bool {
+    svc().is_some_and(|v| v.health.storage_degraded())
 }
 
 fn name_of(v: &Svc, i: usize) -> &'static str {

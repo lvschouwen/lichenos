@@ -367,3 +367,24 @@ fn a_card_the_kernel_retries_by_itself_never_spends_the_resets() {
         s.host().info.state = State::Failed;
     }
 }
+
+/// #831: only a transfer on a card that was up counts as reaching the medium.
+#[test]
+fn only_a_transfer_on_a_ready_card_counts_as_touching_the_medium() {
+    let mut s = svc();
+    let read = Request::Read { generation: 1, lba: 0, part: 0 };
+    assert!(!s.take_touched());
+    call(&mut s, FS, &Request::Info).unwrap();
+    call(&mut s, 7, &read).unwrap_err(); // not fs
+    call(&mut s, FS, &Request::Read { generation: 9, lba: 0, part: 0 }).unwrap_err(); // stale
+    call(&mut s, FS, &Request::Read { generation: 1, lba: SECTORS, part: 0 }).unwrap_err(); // out of range
+    for state in [State::Absent, State::Probing, State::Failed] {
+        s.host().info.state = state;
+        call(&mut s, FS, &read).unwrap_err();
+    }
+    assert!(!s.take_touched(), "no card, no medium");
+    s.host().info.state = State::Ready;
+    call(&mut s, FS, &read).unwrap();
+    assert!(s.take_touched());
+    assert!(!s.take_touched(), "taken once");
+}

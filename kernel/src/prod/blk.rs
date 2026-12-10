@@ -6,7 +6,7 @@
 //! The kernel window (#740) has no room for the driver otherwise: it is about 15 KB of text. The module exists only with the
 //! `blk` feature (`prod/mod.rs`): prod's. Every other image has the stub and no card.
 use super::blkdrv::{poll_driver, svc};
-use core::sync::atomic::{AtomicU32, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use lichen_abi::err;
 use lichen_abi::svc::id;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
@@ -14,6 +14,10 @@ use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 /// The pid of fs's running life (the supervisor's role for service `FS`); 0: none. Access is by this pid, never by a
 /// process index, which a later process could take over.
 pub(super) static FS_PID: AtomicU32 = AtomicU32::new(0);
+
+/// fs's running life had a sector transfer on a ready card (`BlkSvc::take_touched`, #831): the supervisor takes it
+/// (`fs_touched`) before it counts that life's end, so a crash after the medium is a storage failure.
+static FS_TOUCHED: AtomicBool = AtomicBool::new(false);
 
 /// What a cold entry call asks.
 const OP_CALL: u32 = 0;
@@ -24,7 +28,12 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
     // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
     unsafe {
         match op {
-            OP_CALL => *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false),
+            OP_CALL => {
+                *out = svc().call(id::BLK, &*c, &mut *buf, len, Moved::NONE, false);
+                if svc().take_touched() {
+                    FS_TOUCHED.store(true, Release);
+                }
+            }
             OP_CLOSED => svc().closed(id::BLK, &*c),
             _ => poll_driver(),
         }
@@ -85,4 +94,9 @@ pub(super) fn fs_started(pid: u32) {
 /// fs ended: restarting, or for good. Its pid has no access any more; what it staged is dropped with its connection.
 pub(super) fn fs_ended() {
     FS_PID.store(0, Release);
+}
+
+/// Whether fs reached the medium since the last call; clears it.
+pub(super) fn fs_touched() -> bool {
+    FS_TOUCHED.swap(false, AcqRel)
 }

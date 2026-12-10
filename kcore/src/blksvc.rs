@@ -84,15 +84,25 @@ pub struct BlkSvc<H: Host> {
     /// The time of the last reset, and resets so far.
     last_reset: Option<u64>,
     resets: u32,
+    /// fs had a sector transfer done by a card that was up: what fs does from here on may depend on the card's content
+    /// (#831). Taken by `take_touched`.
+    touched: bool,
 }
 
 impl<H: Host> BlkSvc<H> {
     pub const fn new(host: H) -> Self {
-        BlkSvc { host, staged: Staged::Nothing, owner: 0, faults: 0, last_reset: None, resets: 0 }
+        BlkSvc { host, staged: Staged::Nothing, owner: 0, faults: 0, last_reset: None, resets: 0, touched: false }
     }
 
     pub fn host(&mut self) -> &mut H {
         &mut self.host
+    }
+
+    /// Whether fs reached the medium (a transfer on a ready card, even a failed one) since the last call; clears it.
+    /// Info, an absent, probing or failed card, a stale generation or a bad range do not count: fs crashing after
+    /// those is not the content's doing (#831).
+    pub fn take_touched(&mut self) -> bool {
+        core::mem::take(&mut self.touched)
     }
 
     /// The card, and `Err` with the answer for a request that needs it `Ready` and of `generation`.
@@ -125,6 +135,7 @@ impl<H: Host> BlkSvc<H> {
         }
         if part == 0 {
             self.staged = Staged::Nothing;
+            self.touched = true;
             if self.host.read(lba).is_err() {
                 return Err(self.fault());
             }
@@ -157,6 +168,7 @@ impl<H: Host> BlkSvc<H> {
         }
         let at = part as usize * PART_BYTES;
         self.host.buffer()[at..at + PART_BYTES].copy_from_slice(data);
+        self.touched = true;
         if part + 1 < PARTS {
             self.staged = Staged::Write { generation, lba, next: part + 1 };
             return Ok(Reply::Written);

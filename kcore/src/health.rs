@@ -35,6 +35,9 @@ enum Svc {
     Up { since: u64, last: u64 },
     /// Marked failed: never GOOD in this boot.
     Failed,
+    /// Out of restarts after reaching the storage medium (#831): a storage failure, which does not hold GOOD back.
+    /// Storage is reported degraded instead.
+    Degraded,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +95,21 @@ impl Health {
         }
     }
 
+    /// Service `i` is out of restarts after its last life reached the storage medium: storage is degraded, the OS
+    /// goes on and GOOD does not wait for it (#831). A service already `Failed` stays so.
+    pub fn degraded(&mut self, i: usize) {
+        if let Some(s) = self.slot(i) {
+            if *s != Svc::Failed {
+                *s = Svc::Degraded;
+            }
+        }
+    }
+
+    /// Whether some service is down for good because of the storage medium: the status the Status app reads (#822).
+    pub fn storage_degraded(&self) -> bool {
+        self.svc[..self.n].contains(&Svc::Degraded)
+    }
+
     /// The window of an image whose embedded service table was refused (parse, size or version): no service can be
     /// vouched for, so GOOD is never written (#791). Only an image with no table at all may confirm without services.
     pub const fn refused() -> Self {
@@ -109,7 +127,9 @@ impl Health {
     /// a kernel that skips polls shows up as a tick gap (`MAX_TICK_GAP_MS`), never as GOOD.
     pub fn observe(&mut self, sup: &Supervisor, now: u64) {
         for (i, service) in sup.services() {
-            if sup.failed(service) {
+            if sup.storage_failed(service) {
+                self.degraded(i);
+            } else if sup.failed(service) {
                 self.failed(i);
             } else if !sup.running(service) {
                 self.restarting(i);
@@ -128,6 +148,7 @@ impl Health {
                 Svc::Up { since, last } => {
                     now.saturating_sub(last) <= MAX_TICK_GAP_MS && now.saturating_sub(since) >= WINDOW_MS
                 }
+                Svc::Degraded => true,
                 _ => false,
             })
             && !self.svc.contains(&Svc::Failed)
@@ -163,6 +184,10 @@ impl Gate {
 
     pub fn may_confirm_good(&self) -> bool {
         self.h.may_confirm_good((self.clock)())
+    }
+
+    pub fn storage_degraded(&self) -> bool {
+        self.h.storage_degraded()
     }
 }
 
