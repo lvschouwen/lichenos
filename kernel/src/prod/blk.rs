@@ -61,7 +61,7 @@ pub fn new() -> ColdBlk {
 
 impl Services for ColdBlk {
     fn exists(&self, service: u16) -> bool {
-        service == id::BLK || service == id::ENTROPY
+        service == id::BLK || service == id::ENTROPY || (service == id::PROC && super::plaunch::exists())
     }
     fn call(
         &mut self,
@@ -72,6 +72,10 @@ impl Services for ColdBlk {
         moved: Moved,
         oneway: bool,
     ) -> SvcOut {
+        // the proc service shares this type (#841): one in-kernel service type, no extra nesting in the router
+        if s == id::PROC {
+            return super::plaunch::call(c, buf, len, moved, oneway);
+        }
         if oneway {
             return SvcOut::Fail(err::ENOTSUP);
         }
@@ -84,14 +88,22 @@ impl Services for ColdBlk {
         let _ = cold(op, c, buf, len, &mut out);
         out
     }
-    fn cancel(&mut self, _s: u16, _p: usize) -> Moved {
+    fn cancel(&mut self, s: u16, p: usize) -> Moved {
+        if s == id::PROC {
+            super::plaunch::cancel(p);
+        }
         Moved::NONE
     }
-    fn closed(&mut self, _s: u16, c: &ConnInfo) {
+    fn closed(&mut self, s: u16, c: &ConnInfo) {
+        if s == id::PROC {
+            return;
+        }
         let _ = cold(OP_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
     }
     fn rejected(&mut self, _s: u16, _give: Moved) {}
-    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
+    fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
+        super::plaunch::poll(each);
+    }
 }
 
 /// The fs service's process (pid `pid`) is bound and running.

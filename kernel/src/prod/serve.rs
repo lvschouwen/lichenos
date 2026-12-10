@@ -78,7 +78,7 @@ fn report_end(m: Msg) {
         kprintln!("kernel: core 1 reported an end it does not encode ({:#x})", m.a[1]);
         return;
     };
-    let name = APPS.get(i).map_or("?", |a| a.0);
+    let name = APPS.get(i).map_or_else(|| super::plaunch::name(i), |a| a.0);
     crate::services::close_lines();
     kprintln!("kernel: {}", EndLine { name, end, ticks });
     super::procmgr::ended(i, end);

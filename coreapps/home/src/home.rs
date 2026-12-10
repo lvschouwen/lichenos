@@ -227,6 +227,11 @@ impl<P: Platform> Home<P> {
             self.regain = f.focus().is_err();
         }
     }
+    /// A hand-over request is still pending (`sync_focus` kept it: the raise was refused, or the focus is not back yet): the
+    /// app loop asks again soon instead of waiting for its slow refresh.
+    pub fn needs_retry(&self) -> bool {
+        self.raise.is_some() || self.regain
+    }
     pub fn platform(&mut self) -> &mut P {
         &mut self.platform
     }

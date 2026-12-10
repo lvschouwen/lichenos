@@ -21,8 +21,9 @@ use lichen_ui::Key;
 const SPEC: Spec = Spec {
     name: "Home",
     version: "0.1.0",
-    // the shell: raises a launched child's surface and gives it the focus (gfx FOCUS)
-    caps: lichen_sdk::abi::manifest::cap::SHELL,
+    // the shell: raises a launched child's surface and gives it the focus (gfx FOCUS), and launches the core apps (proc
+    // SPAWN, which the kernel allows to a caller holding SHELL as well, #841)
+    caps: lichen_sdk::abi::manifest::cap::SHELL | lichen_sdk::abi::manifest::cap::SPAWN,
     services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM, id::PROC]),
     // No staging picture (#805): Home draws straight into the mapped surface, so the heap holds only its lists and state
     // (the 1 MiB it needed for the upright picture is gone). Stated assumption: the core-app start hands Home its
@@ -38,6 +39,8 @@ manifest!(SPEC);
 /// How often the SD card and battery are looked at again.
 const KEYS: usize = 8;
 const REFRESH_US: u64 = 2_000_000;
+/// While a hand-over is pending (the child has no surface yet, so gfx FOCUS is refused): look again soon.
+const RETRY_US: u64 = 100_000;
 
 fn main(_: Args) -> Result<()> {
     let mut hub = Hub::new(Sys)?;
@@ -54,7 +57,8 @@ fn main(_: Args) -> Result<()> {
     let mut keys = [None; KEYS];
     loop {
         draw(&mut home, &mut gfx, &mut surface, None)?;
-        timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
+        let wait = if home.needs_retry() { RETRY_US } else { REFRESH_US };
+        timer.set(clock.now()?.as_micros() + wait, 0)?;
         let bits = hub.wait_forever()?;
         let mut n = 0;
         if input.ready(bits) {

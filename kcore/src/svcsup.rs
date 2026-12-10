@@ -103,8 +103,8 @@ impl Supervisor {
     /// `CORE_APPS.len()` core apps).
     pub fn new(table: &SysTable) -> Self {
         let mut s = Supervisor::EMPTY;
-        let (mut services, mut cores) = (0, 0);
-        for ((n, slot), (i, e)) in s.ents.iter_mut().enumerate().zip(table.iter().enumerate()) {
+        let (mut services, mut cores, mut n) = (0, 0, 0);
+        for (i, e) in table.iter().enumerate() {
             let (key, index) = match e.role {
                 Role::Service(id) => {
                     services += 1;
@@ -112,10 +112,15 @@ impl Supervisor {
                 }
                 Role::CoreApp => {
                     cores += 1;
+                    // launch-only core apps (`launch::RESIDENT`) are not supervised: the proc service starts them, and
+                    // they are no part of the health window
+                    if !crate::procman::resident(cores - 1) {
+                        continue;
+                    }
                     (core_key(cores - 1), cores - 1)
                 }
             };
-            *slot = Some(Entry {
+            s.ents[n] = Some(Entry {
                 entry: i as u8,
                 service: key,
                 place: e.place,
@@ -128,6 +133,7 @@ impl Supervisor {
                 fw_fault: false,
                 r: Restarter::new(e.restart),
             });
+            n += 1;
         }
         s
     }

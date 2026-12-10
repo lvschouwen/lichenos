@@ -77,7 +77,17 @@ pub(super) fn ended(i: usize, end: End) {
     crate::diag::on_end(i, end);
     super::system::note_end(&end);
     reaper::ended(i, end);
-    super::svc::on_end(i);
+    gone(i, end);
+}
+
+/// An end (or a refused start) of process `i`: a launch-only app's goes to the proc service, anything else to the
+/// supervisor.
+fn gone(i: usize, end: End) {
+    if super::plaunch::owns(i) {
+        super::plaunch::ended(i, end);
+    } else {
+        super::svc::on_end(i);
+    }
 }
 
 /// Core 0, every round of `serve`: the control replies, then the reaps that can go through now, then the console's
@@ -87,11 +97,14 @@ pub(super) fn poll(l: &mut Link) {
         match reaper::on_reply(m) {
             Event::Started(i, false) => {
                 kprintln!("kernel: app {} refused by core 1 (slot busy)", name(i));
-                super::svc::on_end(i);
+                gone(i, End::Killed);
             }
             Event::Service(i, ep, pid) => super::svc::on_service(l, i, ep, pid),
             // a core app's start reply (#787): it has no endpoint, so it is not a `Service`
             Event::Started(i, true) => super::svc::on_started(i),
+            // a system core app's start reply carries its pid (#841): a launch-only app's answers its SPAWN
+            Event::Core(i, pid) if super::plaunch::owns(i) => super::plaunch::started(i, pid),
+            Event::Core(i, _) => super::svc::on_started(i),
             Event::Unknown(m) => kprintln!("kernel: control reply {:#x} matches no request", m.op),
             Event::Snap(s) => crate::diag::on_snap(s, m.seq),
             // OP_KILL's answer: a process that was not alive any more has its end report on its way.
@@ -104,6 +117,7 @@ pub(super) fn poll(l: &mut Link) {
         for i in (0..PLACED).filter(|i| freed & 1 << i != 0) {
             kprintln!("kernel: app {} reaped, PSRAM in use {} KB in {} blocks", name(i), m.bytes / 1024, m.blocks);
         }
+        super::plaunch::reaped(freed, m.bytes / 1024, m.blocks);
     }
     crate::diag::drive(l);
     super::svc::poll(l);
@@ -113,7 +127,7 @@ pub(super) fn poll(l: &mut Link) {
 }
 
 fn name(i: usize) -> &'static str {
-    APPS.get(i).map_or("?", |a| a.0)
+    APPS.get(i).map_or_else(|| super::plaunch::name(i), |a| a.0)
 }
 
 /// Core 1 on OP_PROCS: run the table core 0 loaded, for good. Its trap path from here on is the task vector

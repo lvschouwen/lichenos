@@ -41,6 +41,12 @@ const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC
 /// The built-in core apps (#711) and the places their images are linked for: every one is a system place, so no SD
 /// app can ever hold a core app's place (rev-634b L2).
 pub const CORE_APPS: [(&str, usize); 4] = [("home", 0), ("settings", 1), ("status", 2), ("updater", 3)];
+/// Core apps from this ordinal on (table order) are launch-only (`launch`, #841); the ones before it start at boot.
+pub const RESIDENT: usize = 1;
+/// Whether core app `ordinal` is started by the supervisor at boot.
+pub const fn resident(ordinal: usize) -> bool {
+    ordinal < RESIDENT
+}
 const _: () = {
     let mut i = 0;
     while i < CORE_APPS.len() {

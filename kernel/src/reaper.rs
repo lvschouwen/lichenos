@@ -505,6 +505,8 @@ pub enum Event {
     Started(usize, bool),
     /// OP_START of a service: installed, with its endpoint id and pid for the router.
     Service(usize, u32, u32),
+    /// OP_START of a system core app: installed, with its pid (#841).
+    Core(usize, u32),
     /// OP_KILL: core 1's answer (`life::CTL_*`).
     Kill(usize, u32),
     Snap(Snap),
@@ -518,6 +520,7 @@ pub fn on_reply(m: Msg) -> Event {
     match m.op & !smp::REPLY {
         smp::OP_START if book().started(i, code == CTL_OK, m.seq).is_ok() => match (code == CTL_OK, m.a[2]) {
             (true, ep) if ep != 0 => Event::Service(i, ep, m.a[3]),
+            (true, 0) if m.a[3] != 0 => Event::Core(i, m.a[3]),
             (ok, _) => Event::Started(i, ok),
         },
         smp::OP_KILL => Event::Kill(i, code),

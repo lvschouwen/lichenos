@@ -413,6 +413,23 @@ fn a_launch_asks_the_compositor_to_give_the_child_the_screen_until_it_got_throug
     assert_eq!(f.raised, [41], "asked once it went through");
 }
 
+/// #841: the child has no surface the moment it is launched, so the first raise is refused; the app loop must look again
+/// soon (`needs_retry`), not after its 2 s refresh.
+#[test]
+fn the_app_loop_looks_again_soon_while_a_hand_over_is_pending() {
+    let mut h = Home::new(Fake::new(2));
+    assert!(!h.needs_retry());
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    assert!(h.needs_retry(), "the raise is pending");
+    let mut f = Shell { raised: vec![], fail_raise: 2 };
+    h.sync_focus(&mut f);
+    assert!(h.needs_retry(), "refused: still pending");
+    h.sync_focus(&mut f);
+    assert!(h.needs_retry());
+    h.sync_focus(&mut f);
+    assert!(!h.needs_retry(), "through");
+}
+
 #[test]
 fn a_child_that_ends_before_the_raise_got_through_is_not_raised() {
     let mut h = Home::new(Fake::new(2));

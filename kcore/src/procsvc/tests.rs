@@ -1,0 +1,349 @@
+//! The launch book and the proc service over a scripted host.
+extern crate std;
+use super::*;
+use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
+use crate::launch::{Launcher, DEFER_MAX};
+use crate::procman::resident;
+use crate::sched::End;
+use lichen_abi::err;
+use lichen_abi::manifest::cap;
+use lichen_abi::svc::id;
+use lichen_abi::svc::proc::EndReason;
+use std::vec::Vec;
+
+const HOME: u32 = 0x100;
+const OTHER: u32 = 0x777;
+const SETTINGS: usize = 1;
+const STATUS: usize = 2;
+const FULL: u32 = cap::SPAWN | cap::SHELL;
+
+struct Bufs([[u8; MSG_MAX]; 4]);
+impl Host for Bufs {
+    fn buf(&mut self, p: usize) -> &mut [u8; MSG_MAX] {
+        &mut self.0[p]
+    }
+}
+
+fn rec<'a>(name: &'a str, entry: u8, place: u8) -> Option<Rec<'a>> {
+    Some(Rec {
+        name,
+        entry,
+        place,
+        st: St::Idle,
+        parent: 0,
+        spawn: None,
+        spawn_ans: None,
+        wait: None,
+        wait_ans: None,
+        defers: 0,
+        kill: false,
+        orphan: false,
+    })
+}
+
+fn svc() -> ProcSvc<'static, Bufs> {
+    // the table of prod: Home resident, Settings and Status launch-only
+    let l = Launcher { recs: [rec("Settings", 2, 1), rec("Status", 3, 2), None] };
+    ProcSvc { launcher: l, host: Bufs([[0; MSG_MAX]; 4]) }
+}
+
+fn conn(pid: u32, caps: u32, client: u8) -> ConnInfo {
+    ConnInfo { conn: client, client, pid, badge: 1, caps }
+}
+
+fn ask(s: &mut ProcSvc<'static, Bufs>, c: &ConnInfo, req: Request, txn: u32) -> (SvcOut, [u8; MSG_MAX]) {
+    let mut buf = [0u8; MSG_MAX];
+    let n = lichen_abi::msg::encode_at(&req, 1, txn, &mut buf).unwrap();
+    let out = s.call(id::PROC, c, &mut buf, n, Moved::NONE, false);
+    (out, buf)
+}
+
+fn replied(out: SvcOut, buf: &[u8; MSG_MAX]) -> Result<Reply, i32> {
+    let SvcOut::Reply { len, .. } = out else { panic!("{out:?}") };
+    lichen_abi::msg::decode::<Reply>(&buf[..len as usize]).unwrap().1
+}
+
+fn polled(s: &mut ProcSvc<'static, Bufs>) -> Vec<(usize, Result<Reply, i32>)> {
+    let mut v = Vec::new();
+    let mut ev = Vec::new();
+    s.poll(&mut |_, e| ev.push(e));
+    for e in ev {
+        let SvcEvent::Reply { p, len, .. } = e else { panic!() };
+        let m = lichen_abi::msg::decode::<Reply>(&s.host.0[p][..len as usize]).unwrap().1;
+        v.push((p, m));
+    }
+    v
+}
+
+/// Home (place 0) launches `name`: held, taken by the kernel, started as `pid`, answered.
+fn launch(s: &mut ProcSvc<'static, Bufs>, name: &str, pid: u32) -> usize {
+    let (out, _) = ask(s, &conn(HOME, FULL, 0), Request::Spawn { name, arg: 0 }, 1);
+    assert_eq!(out, SvcOut::Hold);
+    let l = s.launcher.next_start().expect("a start is due");
+    assert_eq!(l.name, name);
+    s.launcher.started(l.index, pid);
+    assert_eq!(polled(s), [(0, Ok(Reply::Spawned { pid }))]);
+    l.index
+}
+
+#[test]
+fn a_launch_is_held_until_core_1_says_which_pid_and_then_it_runs() {
+    let mut s = svc();
+    let i = launch(&mut s, "Settings", 0x201);
+    assert_eq!(i, SETTINGS);
+    let (out, b) = ask(&mut s, &conn(HOME, FULL, 0), Request::State { pid: 0x201 }, 2);
+    assert_eq!(replied(out, &b), Ok(Reply::State(State::Running)));
+}
+
+#[test]
+fn only_a_caller_with_spawn_and_shell_launches_and_only_a_table_name() {
+    let mut s = svc();
+    for caps in [0, cap::SPAWN, cap::SHELL, cap::SD_CEILING] {
+        let (out, _) = ask(&mut s, &conn(OTHER, caps, 1), Request::Spawn { name: "Settings", arg: 0 }, 1);
+        assert_eq!(out, SvcOut::Fail(err::EPERM), "caps {caps:#x}");
+    }
+    let c = conn(HOME, FULL, 0);
+    for name in ["Home", "home", "Updater", "", "Settings ", "../x"] {
+        let (out, _) = ask(&mut s, &c, Request::Spawn { name, arg: 0 }, 1);
+        assert_eq!(out, SvcOut::Fail(err::ENOENT), "{name:?}");
+    }
+    let (out, _) = ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 1 }, 1);
+    assert_eq!(out, SvcOut::Fail(err::EINVAL), "the argument word has no meaning");
+    assert!(s.launcher.next_start().is_none(), "nothing refused started anything");
+}
+
+#[test]
+fn malformed_requests_and_other_shapes_are_refused() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    let mut buf = [0u8; MSG_MAX];
+    assert_eq!(s.call(id::PROC, &c, &mut buf, 3, Moved::NONE, false), SvcOut::Fail(err::EINVAL));
+    let n = lichen_abi::msg::encode_at(&Request::State { pid: 1 }, 1, 1, &mut buf).unwrap();
+    assert_eq!(s.call(id::PROC, &c, &mut buf, n, Moved::NONE, true), SvcOut::Fail(err::ENOTSUP));
+    assert_eq!(
+        s.call(id::PROC, &c, &mut buf, n, Moved { kind: 1, object: 5, rights: 0 }, false),
+        SvcOut::Fail(err::EINVAL)
+    );
+}
+
+#[test]
+fn state_kill_and_wait_reach_only_the_callers_own_child() {
+    let mut s = svc();
+    launch(&mut s, "Status", 0x202);
+    let stranger = conn(OTHER, FULL, 1);
+    for req in [Request::State { pid: 0x202 }, Request::Kill { pid: 0x202 }, Request::Wait { pid: 0x202 }] {
+        let (out, _) = ask(&mut s, &stranger, req, 3);
+        assert_eq!(out, SvcOut::Fail(err::ENOENT), "{req:?}");
+    }
+    // not Home itself, a service or a guessed pid either
+    for pid in [HOME, 0x203, 0, u32::MAX] {
+        let (out, _) = ask(&mut s, &conn(HOME, FULL, 0), Request::Kill { pid }, 4);
+        assert_eq!(out, SvcOut::Fail(err::ENOENT));
+    }
+    assert!(s.launcher.take_kill().is_none());
+    let (out, b) = ask(&mut s, &conn(HOME, FULL, 0), Request::Kill { pid: 0x202 }, 5);
+    assert_eq!(replied(out, &b), Ok(Reply::KillSent));
+    assert_eq!(s.launcher.take_kill(), Some(STATUS));
+    assert_eq!(s.launcher.take_kill(), None, "one kill per request");
+}
+
+#[test]
+fn a_second_launch_of_a_running_app_is_busy_and_one_that_ended_starts_again() {
+    let mut s = svc();
+    launch(&mut s, "Settings", 0x201);
+    let c = conn(HOME, FULL, 0);
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 2).0, SvcOut::Fail(err::EBUSY));
+    s.launcher.ended(SETTINGS, End::Exit(0));
+    let (out, b) = ask(&mut s, &c, Request::State { pid: 0x201 }, 3);
+    assert_eq!(replied(out, &b), Ok(Reply::State(State::Exited { code: 0 })));
+    // Home does not WAIT after STATE: the next launch just replaces the record, a new pid
+    launch(&mut s, "Settings", 0x211);
+    let (out, _) = ask(&mut s, &c, Request::State { pid: 0x201 }, 4);
+    assert_eq!(out, SvcOut::Fail(err::ENOENT), "the old pid is gone");
+}
+
+#[test]
+fn every_kind_of_end_is_reported_and_cycles_leave_nothing_behind() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    let ends = [
+        (End::Exit(0), State::Exited { code: 0 }),
+        (End::Exit(-3), State::Exited { code: -3 }),
+        (End::Fault { cause: 5, tval: 0, pc: 0 }, State::Killed { reason: EndReason::Fault }),
+        (End::Budget, State::Killed { reason: EndReason::Budget }),
+        (End::Killed, State::Killed { reason: EndReason::Killed }),
+    ];
+    // far more cycles than any table here has places or slots, over both apps
+    for n in 0..60u32 {
+        let (name, index) = if n % 2 == 0 { ("Settings", SETTINGS) } else { ("Status", STATUS) };
+        let pid = 0x300 + n;
+        launch(&mut s, name, pid);
+        let (end, want) = ends[n as usize % ends.len()];
+        s.launcher.ended(index, end);
+        let (out, b) = ask(&mut s, &c, Request::State { pid }, 9);
+        assert_eq!(replied(out, &b), Ok(Reply::State(want)), "cycle {n}");
+        assert!(polled(&mut s).is_empty());
+        assert!(s.launcher.take_kill().is_none());
+    }
+}
+
+#[test]
+fn wait_holds_until_the_end_and_reaps_it() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    launch(&mut s, "Settings", 0x201);
+    let (out, _) = ask(&mut s, &c, Request::Wait { pid: 0x201 }, 2);
+    assert_eq!(out, SvcOut::Hold);
+    assert_eq!(ask(&mut s, &c, Request::Wait { pid: 0x201 }, 3).0, SvcOut::Fail(err::EBUSY), "one waiter");
+    s.launcher.ended(SETTINGS, End::Killed);
+    assert_eq!(polled(&mut s), [(0, Ok(Reply::Killed { reason: EndReason::Killed }))]);
+    let (out, _) = ask(&mut s, &c, Request::State { pid: 0x201 }, 4);
+    assert_eq!(out, SvcOut::Fail(err::ENOENT), "reaped by the wait");
+    // an app already gone answers a wait at once, once
+    launch(&mut s, "Settings", 0x202);
+    s.launcher.ended(SETTINGS, End::Exit(7));
+    let (out, b) = ask(&mut s, &c, Request::Wait { pid: 0x202 }, 5);
+    assert_eq!(replied(out, &b), Ok(Reply::Exited { code: 7 }));
+    assert_eq!(ask(&mut s, &c, Request::Wait { pid: 0x202 }, 6).0, SvcOut::Fail(err::ENOENT));
+}
+
+#[test]
+fn a_place_not_reaped_yet_is_retried_then_refused_busy() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Status", arg: 0 }, 1).0, SvcOut::Hold);
+    for _ in 0..DEFER_MAX {
+        let l = s.launcher.next_start().unwrap();
+        s.launcher.deferred(l.index);
+        assert!(polled(&mut s).is_empty(), "still waiting");
+    }
+    let l = s.launcher.next_start().unwrap();
+    s.launcher.deferred(l.index);
+    assert_eq!(polled(&mut s), [(0, Err(err::EBUSY as i32))]);
+    assert!(s.launcher.next_start().is_none());
+    // and the app can be launched again
+    launch(&mut s, "Status", 0x205);
+}
+
+#[test]
+fn a_refused_start_answers_the_error_and_leaves_the_app_launchable() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
+    let l = s.launcher.next_start().unwrap();
+    s.launcher.refused(l.index, err::ENOMEM);
+    assert_eq!(polled(&mut s), [(0, Err(err::ENOMEM as i32))]);
+    launch(&mut s, "Settings", 0x206);
+}
+
+#[test]
+fn a_start_that_ends_before_its_reply_fails_the_spawn() {
+    let mut s = svc();
+    assert_eq!(ask(&mut s, &conn(HOME, FULL, 0), Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
+    let l = s.launcher.next_start().unwrap();
+    s.launcher.ended(l.index, End::Killed);
+    assert_eq!(polled(&mut s), [(0, Err(err::EIO as i32))]);
+}
+
+#[test]
+fn a_cancelled_spawn_leaves_no_child_nobody_asked_for() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    // cancelled before the kernel took it: nothing starts
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
+    assert_eq!(s.cancel(id::PROC, 0), Moved::NONE);
+    assert!(s.launcher.next_start().is_none());
+    // cancelled after it was sent: it is killed the moment it is up, and its end leaves the place launchable
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 2).0, SvcOut::Hold);
+    let l = s.launcher.next_start().unwrap();
+    s.cancel(id::PROC, 0);
+    s.launcher.started(l.index, 0x230);
+    assert!(polled(&mut s).is_empty(), "nobody is waiting for the pid");
+    assert_eq!(s.launcher.take_kill(), Some(SETTINGS));
+    s.launcher.ended(SETTINGS, End::Killed);
+    launch(&mut s, "Settings", 0x231);
+}
+
+#[test]
+fn a_cancelled_wait_is_dropped() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    launch(&mut s, "Settings", 0x201);
+    assert_eq!(ask(&mut s, &c, Request::Wait { pid: 0x201 }, 2).0, SvcOut::Hold);
+    s.cancel(id::PROC, 0);
+    s.launcher.ended(SETTINGS, End::Exit(0));
+    assert!(polled(&mut s).is_empty());
+    let (out, b) = ask(&mut s, &c, Request::State { pid: 0x201 }, 3);
+    assert_eq!(replied(out, &b), Ok(Reply::State(State::Exited { code: 0 })));
+}
+
+#[test]
+fn the_resident_app_is_not_the_launchers_and_the_table_decides_who_is() {
+    assert!(resident(0) && !resident(1));
+    let empty = Launcher::empty();
+    assert!(!empty.owns(0) && !empty.owns(1));
+    let s = svc();
+    assert!(!s.launcher.owns(0), "Home is the supervisor's");
+    assert!(s.launcher.owns(SETTINGS) && s.launcher.owns(STATUS));
+    assert!(!s.launcher.owns(3), "no updater in this table");
+}
+
+/// #841: the launch path's two books move together, over many more cycles than the table has places or slots, with every
+/// kind of end, a start refused by core 1 and a kill: each cycle returns the lifecycle book (`life::Book`, whose reap
+/// frees the place's memory, grants and handles for the next owner) and the launch book to what they were before.
+#[test]
+fn many_launch_exit_and_crash_cycles_return_both_books_to_where_they_began() {
+    use crate::life::{Book, Phase, Reap};
+    let mut s = svc();
+    let mut book: Book<4> = Book::new();
+    let c = conn(HOME, FULL, 0);
+    let ends = [End::Exit(0), End::Fault { cause: 5, tval: 0, pc: 0 }, End::Budget, End::Killed, End::Exit(-1)];
+    let mut seq = 0u32;
+    let mut done = 0u32;
+    for n in 0..250u32 {
+        let (name, index) = if n % 3 == 0 { ("Status", STATUS) } else { ("Settings", SETTINGS) };
+        assert_eq!(book.phase(index), Some(Phase::Free), "cycle {n}: the place is free to start");
+        assert_eq!(ask(&mut s, &c, Request::Spawn { name, arg: 0 }, n + 1).0, SvcOut::Hold);
+        let l = s.launcher.next_start().unwrap();
+        assert_eq!(l.index, index);
+        book.begin_group(index, 0).unwrap();
+        seq += 1;
+        book.sent(index, seq).unwrap();
+        if n % 11 == 7 {
+            // core 1 refuses the start: the place goes to its reap and the Spawn answers an error
+            book.started(index, false, seq).unwrap();
+            s.launcher.ended(index, End::Killed);
+            assert_eq!(polled(&mut s), [(0, Err(err::EIO as i32))]);
+        } else {
+            book.started(index, true, seq).unwrap();
+            s.launcher.started(index, 0x400 + n);
+            assert_eq!(polled(&mut s), [(0, Ok(Reply::Spawned { pid: 0x400 + n }))]);
+            if n % 5 == 4 {
+                // a kill: requested, taken by the kernel once, and the end that follows is the kill's
+                let (out, b) = ask(&mut s, &c, Request::Kill { pid: 0x400 + n }, 99);
+                assert_eq!(replied(out, &b), Ok(Reply::KillSent));
+                assert_eq!(s.launcher.take_kill(), Some(index));
+                assert!(book.kill(index).unwrap());
+                book.ended(index, End::Killed).unwrap();
+                s.launcher.ended(index, End::Killed);
+            } else {
+                let end = ends[n as usize % ends.len()];
+                book.ended(index, end).unwrap();
+                s.launcher.ended(index, end);
+            }
+        }
+        // the reap waits once for core 1's view drop, then the place is free
+        assert_eq!(book.reaped(index, Reap::Wait), Ok(false));
+        assert_eq!(book.reaped(index, Reap::Done { zeroed: true }), Ok(true));
+        done += 1;
+        assert!(book.settled(), "cycle {n}: nothing starting or waiting for its reap");
+        assert_eq!(book.count(Phase::Free), 4);
+        assert!(polled(&mut s).is_empty());
+        assert_eq!(s.launcher.take_kill(), None);
+        assert!(s.launcher.next_start().is_none());
+    }
+    let k = book.counters;
+    assert_eq!(k.reaped, done, "every life was reaped, none twice");
+    assert_eq!(k.started + k.refused, done, "every start was either run or refused");
+    assert_eq!(k.exits + k.faults + k.budgets + k.kills, k.started, "every process that ran ended once");
+}

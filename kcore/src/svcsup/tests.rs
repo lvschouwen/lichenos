@@ -435,3 +435,26 @@ mod storage {
         assert!(s.failed(FS) && !s.storage_failed(FS));
     }
 }
+
+/// #841: Settings and Status are launch-only: the supervisor never starts them, they hold no health slot (GOOD does
+/// not wait for them), and the launcher is the one that knows them.
+#[test]
+fn launch_only_core_apps_are_not_supervised_and_not_in_the_health_window() {
+    let b = table(&[
+        entry("gfx", 1, 4, 1, 1, 1),
+        entry("Home", 0, 0, 0, 0, 0),
+        entry("Settings", 0, 0, 0, 1, 0),
+        entry("Status", 0, 0, 0, 2, 0),
+    ]);
+    let t = SysTable::parse(&b).unwrap();
+    let mut s = Supervisor::new(&t);
+    assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 1, service: 4 }));
+    assert_eq!(s.next(0), Some(Start { index: 0, entry: 1, place: 0, service: core_key(0) }));
+    assert_eq!(s.next(0), None, "nothing else starts at boot, now or later");
+    assert_eq!(s.next(1_000_000), None);
+    assert_eq!(s.services().collect::<Vec<_>>(), [(0, 4), (1, core_key(0))], "two health slots, no gaps");
+    assert_eq!(s.at_index(1), None);
+    assert_eq!(s.ended(2, 5), Ended::Unknown, "an end of a launch-only app is not the supervisor's");
+    let l = crate::launch::Launcher::new(&t);
+    assert!(!l.owns(0) && l.owns(1) && l.owns(2) && !l.owns(3));
+}

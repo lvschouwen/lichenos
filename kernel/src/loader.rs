@@ -246,6 +246,9 @@ fn request(k: &mut Kernel, m: crate::smp::Msg) -> [u32; 6] {
                     // a service's endpoint and pid go to core 0 in the reply, which binds its service id
                     if let (true, Some((ep, pid))) = (svc, receive_end(k, i)) {
                         bound = (ep, pid);
+                    } else if !svc && k.procs[i].grant.origin == lichen_abi::manifest::Origin::System {
+                        // a system core app has no endpoint; core 0 learns its pid for the proc service's SPAWN (#841)
+                        bound = (0, k.procs[i].pid);
                     }
                     // Code core 0 loaded since this hart last ran must be fetched fresh: core 0 synced both ICaches
                     // (`psram::load_image`), fence.i is the fetching hart's own.

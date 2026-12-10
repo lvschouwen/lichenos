@@ -103,7 +103,42 @@ mod svc {
         true
     }
 }
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+pub(crate) mod plaunch;
 pub(crate) mod system;
+/// The images that start no services have no launch-only apps: no proc service (SVC_CONNECT answers as for any absent one).
+#[cfg(not(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+)))]
+#[allow(dead_code)]
+pub(crate) mod plaunch {
+    // No launch-only apps and no proc service in these images: every query answers "none".
+    use lichen_kcore::launch::Launch;
+    use lichen_kcore::sched::End;
+    use lichen_kcore::sysimg::SysTable;
+    pub(in crate::prod) fn init(_: &SysTable<'static>) {}
+    pub(in crate::prod) fn owns(_: usize) -> bool {
+        false
+    }
+    pub(in crate::prod) fn name(_: usize) -> &'static str {
+        "?"
+    }
+    pub(in crate::prod) fn next_start() -> Option<Launch<'static>> {
+        None
+    }
+    pub(in crate::prod) fn deferred(_: usize) {}
+    pub(in crate::prod) fn refused(_: usize, _: lichen_abi::Errno) {}
+    pub(in crate::prod) fn take_kill() -> Option<usize> {
+        None
+    }
+    pub(in crate::prod) fn started(_: usize, _: u32) {}
+    pub(in crate::prod) fn ended(_: usize, _: End) {}
+    pub(in crate::prod) fn reaped(_: u32, _: usize, _: usize) {}
+}
 
 /// `health`: whether the boot's GOOD may be written now (the service health window, #783).
 #[cfg_attr(feature = "health-bench", allow(dead_code))] // its bench confirms against a RAM copy, no service gate

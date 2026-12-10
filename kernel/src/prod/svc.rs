@@ -113,6 +113,7 @@ pub(super) fn boot(k: &mut Kernel) {
     let part = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize];
     let (bundle, room) =
         (part.offset + sysimg::BUNDLE_OFFSET, lichen_kcore::kcold::SLOT_OFFSET.saturating_sub(sysimg::BUNDLE_OFFSET));
+    super::plaunch::init(&table);
     let sup = Supervisor::new(&table);
     let health = Gate::new(Health::for_supervisor(&sup), now_ms);
     set_svc(Svc { sup, health, withheld: false, storage_noted: false, table, bundle, room, stage: None, staged: None });
@@ -155,7 +156,13 @@ pub(super) fn poll(l: &mut crate::smp::Link) {
     note_medium(v);
     v.health.observe(&v.sup); // the cadence contract: every round, well inside POLL_PERIOD_MAX_MS
     note_degraded(v);
-    let Some(s) = v.sup.next(now_ms()) else { return };
+    if let Some(i) = super::plaunch::take_kill() {
+        // a Kill of a launched app (or the end of a launch nobody waits for): its end comes back as OP_END
+        let _ = reaper::kill(l, i);
+    }
+    // a due start of the supervisor's, else the launch-only app a SPAWN booked (#841: the same image path, `load` and
+    // `start_coreapp`; one attempt, never a wait)
+    let Some(s) = v.sup.next(now_ms()).or_else(launch_next) else { return };
     let Some(e) = entry(&s) else { return };
     // not yet when the place's last life is not reaped: no flash read, no hash (M1)
     if !reaper::place_free(s.index) {
@@ -167,8 +174,10 @@ pub(super) fn poll(l: &mut crate::smp::Link) {
         start(l, s.index, s.place, e.name, flat, e.grant()).map_err(|er| fail_of(&e, &er))
     });
     // Ok: core 1's reply (`on_service`, a core app's `on_started`) says whether it runs
-    if let Err(f) = r {
-        failed(&s, e.name, f);
+    match r {
+        Err(f) => failed(&s, e.name, f),
+        // sent: a later start of any image reads and checks its own again (the staged one was this start's)
+        Ok(()) => v.staged = None,
     }
 }
 
@@ -189,8 +198,23 @@ fn fail_of(e: &SysImage, er: &StartError) -> Fail {
     }
 }
 
+/// The next launch booked for a launch-only app, as a start.
+fn launch_next() -> Option<Start> {
+    let go = super::plaunch::next_start()?;
+    Some(Start { index: go.index, entry: go.entry, place: go.place, service: lichen_kcore::svcsup::core_key(go.index) })
+}
+
 fn failed(s: &Start, name: &str, f: Fail) {
     let Some(v) = svc() else { return };
+    if super::plaunch::owns(s.index) {
+        // a launch-only app: "not yet" goes back to the book (bounded there), a refusal answers the SPAWN. The image it read
+        // must not be taken for a verified one by a service's retry.
+        if matches!(f, Fail::Later) {
+            return super::plaunch::deferred(s.index);
+        }
+        v.staged = None;
+        return super::plaunch::refused(s.index, lichen_abi::err::EIO);
+    }
     match f {
         // put off too often counts as a failed start (a place never reaped, a heap never scrubbed)
         Fail::Later if v.sup.defer(s.service, now_ms() + DEFER_MS) => {}
@@ -265,6 +289,7 @@ fn core_up(index: usize, key: u16, name: &str) {
 }
 
 /// Core 0, from the control reply of a core app's OP_START that core 1 took (a refusal comes as `on_end`).
+#[inline(never)]
 pub(super) fn on_started(i: usize) {
     let Some(v) = svc() else { return };
     let Some((key, entry)) = v.sup.at_index(i).filter(|&(k, _)| is_core_key(k)) else { return };
