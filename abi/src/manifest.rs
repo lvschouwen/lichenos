@@ -220,7 +220,8 @@ const SERVICES_ALL: u32 = 1 << id::SYSTEM
     | 1 << id::ECHO
     | 1 << id::DISPLAY
     | 1 << id::BLK
-    | 1 << id::ENTROPY;
+    | 1 << id::ENTROPY
+    | 1 << id::RNG;
 
 /// The services an app loaded from SD may ask for: every real one; never the kernel's echo test service (#753 L3) or
 /// the display service, which only the gfx system image's table entry names (#790).
@@ -364,7 +365,7 @@ mod tests {
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
             Manifest { caps: 1 << 9, ..M },
-            Manifest { services: 1 << 11, ..M },
+            Manifest { services: 1 << 12, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
             assert!(bad.encode(&mut b).is_err(), "{bad:?}");

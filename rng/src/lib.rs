@@ -15,10 +15,14 @@
 #![no_std]
 
 mod health;
+mod quota;
 mod rng;
+mod service;
 
 pub use health::{Health, HealthError, APT_CUTOFF, APT_WINDOW, CLAIMED_ENTROPY_BITS, RCT_CUTOFF};
+pub use quota::{Quota, CLIENTS, CLIENT_CAPACITY, CLIENT_REFILL_PER_S, TOTAL_CAPACITY, TOTAL_REFILL_PER_S};
 pub use rng::{Error, Rng, Source, SourceError, MAX_REQUEST, RESEED_BYTES, RESEED_MS, RETRY_MS, SEED_WORDS};
+pub use service::{Fail, Service, MAX_BYTES};
 
 /// Overwrite `buf` with zeros so the compiler cannot drop the stores.
 pub(crate) fn wipe(buf: &mut [u8]) {

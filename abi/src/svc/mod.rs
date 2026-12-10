@@ -13,6 +13,7 @@ pub mod fs;
 pub mod gfx;
 pub mod input;
 pub mod proc;
+pub mod rng;
 pub mod system;
 
 /// Service ids (the header's `service`, SVC_CONNECT's a0). 0 is never a service.
@@ -30,8 +31,8 @@ pub mod id {
     pub const BLK: u16 = 8;
     /// The kernel's hardware noise source, served to the rng system process only (#773): no app manifest can name it.
     pub const ENTROPY: u16 = 9;
-    /// The rng system process (#773): the kernel knows its pid to let it (and only it) reach `ENTROPY`. The app-facing
-    /// protocol (getrandom) lands with the process; until then the id has no `versions` entry and no manifest bit.
+    /// The rng system process (#773): random bytes for apps (`svc::rng`, SDK `random`). The kernel also knows its pid, to
+    /// let it (and only it) reach `ENTROPY`.
     pub const RNG: u16 = 10;
     /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
     /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
@@ -52,6 +53,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::DISPLAY => Some((display::VERSION_MIN, display::VERSION)),
         id::BLK => Some((blk::VERSION_MIN, blk::VERSION)),
         id::ENTROPY => Some((entropy::VERSION_MIN, entropy::VERSION)),
+        id::RNG => Some((rng::VERSION_MIN, rng::VERSION)),
         _ => None,
     }
 }
@@ -94,13 +96,13 @@ mod tests {
 
     #[test]
     fn ids_distinct_and_versioned() {
-        let ids = [id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::ECHO, id::DISPLAY, id::BLK, id::ENTROPY];
+        let ids =
+            [id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::ECHO, id::DISPLAY, id::BLK, id::ENTROPY, id::RNG];
         for (i, a) in ids.iter().enumerate() {
             assert!(*a != 0 && versions(*a).is_some_and(|(min, cur)| min > 0 && min <= cur));
             assert!(ids[i + 1..].iter().all(|b| b != a));
         }
         assert_eq!(versions(0), None);
-        assert_eq!(versions(id::RNG), None, "the rng protocol is not defined yet");
         assert_eq!(versions(11), None);
         // the bench id is no real role: no protocol, and below the 32 bits of a services mask
         assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());

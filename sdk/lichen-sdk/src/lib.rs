@@ -6,7 +6,7 @@
 //!   (feature `mock`, always in the SDK's own tests) is a scripted kernel for host tests.
 //! - `handle`: owned, typed capability handles (notification, timer, shared memory, endpoint) that close on drop.
 //! - `events`, `time`: notification bits, timers, sleeping.
-//! - `client`, `fs`, `gfx`, `input`, `proc`, `system`, `log`: the service protocols of `lichen_abi::svc`.
+//! - `client`, `fs`, `gfx`, `input`, `proc`, `random`, `system`, `log`: the service protocols of `lichen_abi::svc`.
 //! - `rt`, `heap`: `entry!`, the panic handler and the SBRK-backed global allocator (target only).
 //!
 //! Everything that crosses the kernel boundary goes through `Os`, so the descriptor building is unit-tested as pure
@@ -31,6 +31,7 @@ pub mod manifest;
 pub mod mock;
 pub mod os;
 pub mod proc;
+pub mod random;
 pub mod rt;
 pub mod system;
 pub mod time;

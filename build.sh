@@ -260,6 +260,7 @@ else
     local empty=$SYSTABLE
     slink gfx-svc 1
     slink fs-svc 0 # #630: the filesystem service, the one that needs a 128 KiB text place (S0)
+    slink rng-svc 3 # #773: random bytes for apps; the kernel's entropy source is read only by this process (32 KiB text, 8 KiB data)
     PLACECMD=coreplace slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (core app place 0, #814)
     PLACECMD=coreplace slink lichen-settings-app 1 settings # #822: Settings (core app place 1, procman::CORE_APPS order)
     PLACECMD=coreplace slink lichen-status-app 2 status # #822: Status (core app place 2)
@@ -277,6 +278,7 @@ else
     local empty=$SYSTABLE
     slink gfx-svc 1
     slink fs-svc 0
+    slink rng-svc 3
     PLACECMD=coreplace slink lichen-home-app 0 home
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"

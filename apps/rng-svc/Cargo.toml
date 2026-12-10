@@ -1,0 +1,13 @@
+[package]
+name = "rng-svc"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lichen-abi = { path = "../../abi", features = ["rt"] }
+lichen-rng = { path = "../../rng" }
+
+# The manifest blob is encoded at build time with the same encoder the kernel decodes with (no rt: the host build).
+[build-dependencies]
+lichen-abi = { path = "../../abi", package = "lichen-abi" }
