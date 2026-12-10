@@ -382,9 +382,9 @@ step "sys-dev stays out of every other image (#757)"
 # is kcore's setcmd) and the parser's refusal text in the loaded image (the reply lines are format pieces, too short
 # to grep). Prod proves the caps gate with a real manifest (#634).
 sd_syms='sysdev::|setcmd::'
-sd_text='bad_caps'
+sd_text='bad_caps|bad_power'
 sd_nm=$("$NM" -C target/lichen/esp32p4/kernel-sys-dev.elf)
-if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aq "$sd_text" target/lichen/esp32p4/kernel-sys-dev.bin; then
+if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aqE "$sd_text" target/lichen/esp32p4/kernel-sys-dev.bin; then
   echo "guard self-test failed: the sys-dev image shows no settings dev symbol or text" >&2
   exit 1
 fi
@@ -392,7 +392,7 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-c6-link-bench kernel-kcold-bench; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
-  if grep -Eq "$sd_syms" <<<"$k_nm" || grep -aq "$sd_text" target/lichen/esp32p4/$k.bin; then
+  if grep -Eq "$sd_syms" <<<"$k_nm" || grep -aqE "$sd_text" target/lichen/esp32p4/$k.bin; then
     echo "sys-dev code in $k" >&2
     exit 1
   fi

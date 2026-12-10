@@ -2,7 +2,7 @@
 //! `setting get <key> [caps=<hex>]` or `setting set <key> <value> [caps=<hex>]`. The kernel sends each as a system
 //! service request from a synthetic connection holding `caps` (0 when not given), so the bench can show both a refused
 //! caller and a permitted one. The value is one token of printable ASCII, stored as its bytes.
-use lichen_abi::svc::system::{KEY_MAX, VALUE_MAX};
+use lichen_abi::svc::system::{PowerOp, KEY_MAX, VALUE_MAX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetCmd<'a> {
@@ -13,6 +13,21 @@ pub enum SetCmd<'a> {
 /// Whether `line` is a settings dev command (well formed or not): the dev console answers it, nothing else does.
 pub fn is_setting(line: &str) -> bool {
     line == "setting" || line.starts_with("setting ")
+}
+
+/// Whether `line` is a power dev command (`power off`, `power reboot`; well formed or not).
+pub fn is_power(line: &str) -> bool {
+    line == "power" || line.starts_with("power ")
+}
+
+/// The op of a `power off` / `power reboot` line, or `bad_power`. The kernel books it through the system service as a
+/// client holding the POWER capability would (the `sys-dev` image only).
+pub fn parse_power(line: &str) -> Result<PowerOp, &'static str> {
+    match line {
+        "power off" => Ok(PowerOp::PowerOff),
+        "power reboot" => Ok(PowerOp::Reboot),
+        _ => Err("bad_power"),
+    }
 }
 
 fn caps(t: Option<&str>) -> Result<u32, &'static str> {
@@ -61,6 +76,16 @@ pub fn parse(line: &str) -> Result<SetCmd<'_>, &'static str> {
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn power_lines_parse_and_nothing_else_does() {
+        assert!(is_power("power off") && is_power("power") && !is_power("powers"));
+        assert_eq!(parse_power("power off"), Ok(PowerOp::PowerOff));
+        assert_eq!(parse_power("power reboot"), Ok(PowerOp::Reboot));
+        for bad in ["power", "power sleep", "power off now", "power  ", "power OFF"] {
+            assert_eq!(parse_power(bad), Err("bad_power"), "{bad}");
+        }
+    }
 
     #[test]
     fn get_and_set_with_and_without_caps() {

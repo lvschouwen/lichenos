@@ -41,7 +41,7 @@ pub fn console_poll() {
                 crate::diag::line(Err(e.reason()));
                 continue;
             }
-            Feed::Line(l) if setcmd::is_setting(l) => {
+            Feed::Line(l) if setcmd::is_setting(l) || setcmd::is_power(l) => {
                 line[..l.len()].copy_from_slice(l.as_bytes());
                 l.len()
             }
@@ -57,6 +57,9 @@ pub fn console_poll() {
 /// One setting line, answered.
 #[inline(never)]
 fn command(line: &str) {
+    if setcmd::is_power(line) {
+        return power(line);
+    }
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,
         Err(reason) => {
@@ -87,4 +90,13 @@ fn command(line: &str) {
         SvcOut::Fail(e) => kreplyln!("setting {verb} key={key} caps={caps:#x} err={e}"),
         SvcOut::Hold => kreplyln!("setting {verb} key={key} caps={caps:#x} err=held"),
     }
+}
+
+/// One power line: the Host's own booking (what the system service calls after the capability gate and the wire), the
+/// sequence itself runs from the serve pass once the reply is out.
+fn power(line: &str) {
+    let booked = setcmd::parse_power(line)
+        .ok()
+        .is_some_and(|op| crate::prod::system::with(|s| lichen_kcore::systemsvc::Host::power(s.host(), op)).is_ok());
+    kreplyln!("power {}", if booked { "ok" } else { "err" });
 }
