@@ -135,13 +135,16 @@ SCHEMA = {
 KV = re.compile(r"(\w+)=(\S*)")
 # commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
 # dev commands (#732) are never written twice either
-NO_RETRY = {"run", "kill", "c6", "c6link", "svckill"}
+NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting"}
 
 # The dev images' own words (#794 c6-link-bench, #797 svc-kill; #809): no ok/err grammar, one reply line each. A
 # `c6link <sub> ...` word is answered by the line `c6link <sub> ...` (or `c6link err ...`), a `svckill <n>` by the
 # line `svckill service=...`; `c6link ev=...` events and every other line are not a reply. An `err` token ends it as err.
-LINE_REPLY = {"c6link", "svckill"}
-LINE_ERR = re.compile(r" err[ =]")
+# The sys-dev words (#844) likewise: `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`,
+# and a word the console cannot parse `err reason=<x>`.
+LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting"}
+SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting "}
+LINE_ERR = re.compile(r"(^| )err[ =]")
 
 # The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.
 C6_END = {"c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio", "c6rom", "c6reset"}
@@ -208,9 +211,14 @@ class Reply:
         self.c6 = is_c6(word)
         self.lines = []
         parts = word.split(" ")
-        self.line_prefixes = (
-            ("svckill service=",) if parts[0] == "svckill" else (f"c6link {parts[1] if len(parts) > 1 else ''} ", "c6link err ")
-        ) if parts[0] in LINE_REPLY else ()
+        if parts[0] in SYSDEV_PREFIX:
+            self.line_prefixes = (SYSDEV_PREFIX[parts[0]], "err reason=")
+        elif parts[0] == "svckill":
+            self.line_prefixes = ("svckill service=",)
+        elif parts[0] == "c6link":
+            self.line_prefixes = (f"c6link {parts[1] if len(parts) > 1 else ''} ", "c6link err ")
+        else:
+            self.line_prefixes = ()
 
     def feed(self, line):
         """The terminator status ('ok' or 'err') when `line` ends the reply, else None."""

@@ -377,6 +377,25 @@ class SendTests(unittest.TestCase):
         self.assertEqual(port.written, b"c6link status\r\n", "silent once: no retry, nothing after")
         self.assertIn("--- reply c6link status no_reply", out)
 
+    def test_sysdev_words_are_answered_by_their_own_line_and_never_written_twice(self):
+        # #844: key, keys, power and setting reply with one line and no 'ok' terminator; a resent key is a double press
+        port, out = self.run_sends(
+            ["key enter", "keys right enter", "setting get brightness", "power reboot", "ver"],
+            {"key enter": b"key ok n=2\n",
+             "keys right enter": b"key ok n=4\n",
+             "setting get brightness": b"setting get key=brightness caps=0x1 value=7\n",
+             "power reboot": b"power err errno=-16\n",
+             "ver": b"ver kernel=a stage=b build=c\nok\n"})
+        self.assertEqual(port.written,
+                         b"key enter\r\nkeys right enter\r\nsetting get brightness\r\npower reboot\r\nver\r\n")
+        for want in ("--- reply key enter ok", "--- reply keys right enter ok", "--- reply setting get brightness ok",
+                     "--- reply power reboot err", "--- reply ver ok"):
+            self.assertIn(want, out)
+        port, out = self.run_sends(["key enter", "ver"], {"key enter": b"err reason=bad_byte\n", "ver": None})
+        self.assertIn("--- reply key enter err", out)
+        port, out = self.run_sends(["key enter", "ver"], {"key enter": None, "ver": None})
+        self.assertEqual(port.written, b"key enter\r\n", "silent once: no retry, nothing after")
+
     def test_a_late_reply_after_no_reply_is_ignored_and_nothing_more_is_sent(self):
         clock = Clock()
         port = PortRecorder({"ver": None, "boot": None})
