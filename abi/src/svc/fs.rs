@@ -29,6 +29,8 @@ pub mod op {
     pub const REMOVE: u16 = 10;
     pub const STATFS: u16 = 11;
     pub const CARD: u16 = 12;
+    /// Flush the volume's pending writes to the card (additive, #631: a power-off syncs first).
+    pub const SYNC: u16 = 13;
 }
 
 /// OPEN's flags (u32); other bits are refused.
@@ -153,6 +155,8 @@ pub enum Request<'a> {
         path: &'a str,
     },
     Card,
+    /// Make every write so far durable (needs a write-capable connection).
+    Sync,
 }
 
 impl<'a> Request<'a> {
@@ -170,6 +174,7 @@ impl<'a> Request<'a> {
             Request::Remove { .. } => op::REMOVE,
             Request::StatFs { .. } => op::STATFS,
             Request::Card => op::CARD,
+            Request::Sync => op::SYNC,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -202,7 +207,7 @@ impl<'a> Request<'a> {
                 w.str(from, PATH_MAX)?;
                 w.str(to, PATH_MAX)
             }
-            Request::Card => Ok(()),
+            Request::Card | Request::Sync => Ok(()),
         }
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
@@ -226,6 +231,7 @@ impl<'a> Request<'a> {
             op::REMOVE => Request::Remove { path: r.str(PATH_MAX)? },
             op::STATFS => Request::StatFs { path: r.str(PATH_MAX)? },
             op::CARD => Request::Card,
+            op::SYNC => Request::Sync,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -257,6 +263,7 @@ pub enum Reply<'a> {
     Removed,
     StatFs(FsStat),
     Card(Card),
+    Synced,
 }
 
 impl<'a> Reply<'a> {
@@ -274,12 +281,13 @@ impl<'a> Reply<'a> {
             Reply::Removed => op::REMOVE,
             Reply::StatFs(_) => op::STATFS,
             Reply::Card(_) => op::CARD,
+            Reply::Synced => op::SYNC,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::Opened { file } => w.u32(file),
-            Reply::Closed | Reply::Made | Reply::Renamed | Reply::Removed => Ok(()),
+            Reply::Closed | Reply::Made | Reply::Renamed | Reply::Removed | Reply::Synced => Ok(()),
             Reply::Data { data } => w.bytes(data, IO_MAX),
             Reply::Written { len } => {
                 if len as usize > IO_MAX {
@@ -340,6 +348,7 @@ impl<'a> Reply<'a> {
             op::MKDIR => Reply::Made,
             op::RENAME => Reply::Renamed,
             op::REMOVE => Reply::Removed,
+            op::SYNC => Reply::Synced,
             op::STATFS => Reply::StatFs(FsStat { block_size: r.u32()?, blocks: r.u64()?, free: r.u64()? }),
             op::CARD => {
                 Reply::Card(Card { present: r.bool()?, mounted: r.bool()?, read_only: r.bool()?, capacity: r.u64()? })
@@ -377,7 +386,7 @@ mod tests {
         ]
     }
 
-    fn replies() -> [Reply<'static>; 13] {
+    fn replies() -> [Reply<'static>; 14] {
         [
             Reply::Opened { file: 7 },
             Reply::Closed,
@@ -390,6 +399,7 @@ mod tests {
             Reply::Made,
             Reply::Renamed,
             Reply::Removed,
+            Reply::Synced,
             Reply::StatFs(FsStat { block_size: 32768, blocks: 1_000_000, free: 12 }),
             Reply::Card(Card { present: true, mounted: false, read_only: true, capacity: 64 << 30 }),
         ]

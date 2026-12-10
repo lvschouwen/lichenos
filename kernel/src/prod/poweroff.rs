@@ -6,7 +6,9 @@
 //! What is not wired yet, and what it costs (the bench row decides what comes next):
 //! - StopApps / Notify: nothing asks the apps; the core-1 stall at the end stops them mid-instruction.
 //! - SyncStorage: fs-svc is a process and the kernel has no call into it: unsynced card data is LOST at a power-off.
-//!   The system service must ask fs to sync first (a later increment), as v2's `sd_unmount` did.
+//!   The system service must ask fs to sync first (a later increment), as v2's `sd_unmount` did. The fs protocol has
+//!   SYNC now (#631), so a client can flush before it asks for POWER; a kernel-initiated power-off (battery, thermal)
+//!   still cannot: the kernel is not an IPC client of a U-mode service.
 //! - BacklightOff: the backlight is the C6's (LEDC); the C6 link is not in prod (#734). HoldC6 stops the PWM source.
 //! - DeepSleep: the interim is a halt (core 1 stalled, the RWDT off, core 0 parked in `wfi` with every wake off), not
 //!   PMU deep sleep. Whether the IP5306 sees under about 50 mA and cuts the 5 V after about 32 s is the bench question.

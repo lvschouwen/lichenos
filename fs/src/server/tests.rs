@@ -74,6 +74,15 @@ impl Medium<'static> for Ram {
 
 const SECTORS: usize = 8192; // 4 MiB: FAT16
 
+impl Ram {
+    /// A card holding exactly `data` (a power cycle's leftovers).
+    fn from_image(data: Vec<u8>) -> Ram {
+        let r = card(false);
+        r.disk.borrow_mut().data = data;
+        r
+    }
+}
+
 fn card(formatted: bool) -> Ram {
     let disk = Rc::new(RefCell::new(Disk { data: vec![0; SECTORS * SECTOR], fail_writes: None, faults: 0 }));
     if formatted {
@@ -604,4 +613,20 @@ fn a_refused_peer_takes_no_connection_slot() {
             "slot {n} is free for an allowed peer"
         );
     }
+}
+
+#[test]
+fn sync_makes_a_write_durable_and_needs_the_write_right() {
+    let policy = Table(vec![(1, "/", Rights::READ_WRITE), (2, "/", Rights::READ)]);
+    let mut s: Svc<Table> = Server::new(card(true), policy);
+    let (rw, ro) = (conn(1, 0), conn(2, 1));
+    // An open file's size lives in the engine until a sync: the disk shows the entry only afterwards.
+    let f = opened(call(&mut s, &rw, Request::Open { path: "/sd/log.txt", flags: RWC }));
+    assert_eq!(call(&mut s, &rw, Request::Write { file: f, data: b"durable-bytes" }), Ok(Out::Written(13)));
+    assert_eq!(call(&mut s, &ro, Request::Sync), Err(err::EACCES), "a read-only connection may not flush");
+    assert_eq!(call(&mut s, &rw, Request::Sync), Ok(Out::Done));
+    let after_sync = s.medium().disk.borrow().data.clone();
+    // A power cut now: the card as it is remounts with the file and its full size.
+    let mut remount: Svc<Table> = Server::new(Ram::from_image(after_sync), Table(vec![(1, "/", Rights::READ_WRITE)]));
+    assert_eq!(call(&mut remount, &rw, Request::Stat { path: "/sd/log.txt" }), Ok(Out::Stat(FileKind::File, 13)));
 }

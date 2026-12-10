@@ -145,6 +145,11 @@ impl<O: Os> Fs<O> {
         let mut b = [0; MSG_MAX];
         expect!(self.call(&Request::StatFs { path }, &mut b)?, Reply::StatFs(s) => s)
     }
+    /// Makes every write so far durable on the card (a write-capable connection; a power-off asks for this first).
+    pub fn sync(&mut self) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Sync, &mut b)?, Reply::Synced => ())
+    }
     pub fn card(&mut self) -> Result<Card> {
         let mut b = [0; MSG_MAX];
         expect!(self.call(&Request::Card, &mut b)?, Reply::Card(c) => c)

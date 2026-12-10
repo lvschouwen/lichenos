@@ -483,6 +483,10 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 v.remove(cap, volume_path(path)?)?;
                 Reply::Removed
             }
+            Request::Sync => {
+                v.sync_as(cap)?;
+                Reply::Synced
+            }
             // The free count needs FSInfo or a walk of the whole FAT, which core 0 must not do in a request (v2
             // #473: a full walk starved it for seconds). Later with a stepped count.
             Request::StatFs { .. } | Request::Card => return Err(Fail::Errno(err::ENOTSUP)),
@@ -516,6 +520,7 @@ fn op_of(r: &Request) -> u16 {
         Request::Remove { .. } => fs::op::REMOVE,
         Request::StatFs { .. } => fs::op::STATFS,
         Request::Card => fs::op::CARD,
+        Request::Sync => fs::op::SYNC,
     }
 }
 

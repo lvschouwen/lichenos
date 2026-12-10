@@ -203,6 +203,14 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.sync()
     }
 
+    /// `sync` for a capability: flushing the whole volume costs card wear, so it needs the write right.
+    pub fn sync_as(&mut self, cap: &Capability) -> Result<(), FsError> {
+        if !cap.rights.write {
+            return Err(FsError::Denied);
+        }
+        self.vol.sync()
+    }
+
     /// Free space of the volume in bytes.
     pub fn free_space(&mut self) -> Result<u64, FsError> {
         self.vol.free_space()
