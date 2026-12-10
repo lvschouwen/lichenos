@@ -200,7 +200,7 @@ fn fail_of(e: &SysImage, er: &StartError) -> Fail {
 
 /// The next launch booked for a launch-only app, as a start.
 fn launch_next() -> Option<Start> {
-    let go = super::plaunch::next_start()?;
+    let go = super::plaunch::next_start(now_ms() as u32)?;
     Some(Start { index: go.index, entry: go.entry, place: go.place, service: lichen_kcore::svcsup::core_key(go.index) })
 }
 
@@ -210,7 +210,7 @@ fn failed(s: &Start, name: &str, f: Fail) {
         // a launch-only app: "not yet" goes back to the book (bounded there), a refusal answers the SPAWN. The image it read
         // must not be taken for a verified one by a service's retry.
         if matches!(f, Fail::Later) {
-            return super::plaunch::deferred(s.index);
+            return super::plaunch::deferred(s.index, now_ms() as u32);
         }
         v.staged = None;
         return super::plaunch::refused(s.index, lichen_abi::err::EIO);

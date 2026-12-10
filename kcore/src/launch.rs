@@ -31,8 +31,16 @@ use lichen_abi::{err, Errno};
 
 pub use crate::procman::RESIDENT;
 const SLOTS: usize = CORE_APPS.len() - RESIDENT;
-/// A start put off this often (kernel rounds of 50 ms: about 4 s, under the proc client's 5 s deadline) answers EBUSY.
-pub const DEFER_MAX: u16 = 80;
+/// A start put off for longer than this (a place still being reaped, a heap block waiting for the scrub) answers EBUSY: under
+/// the proc client's 5 s deadline.
+pub const WAIT_MS: u32 = 4000;
+/// A start put off is tried again after this long (the supervisor's own pause).
+pub const RETRY_MS: u32 = 50;
+
+/// Whether the wrapping millisecond clock `now` has reached `at`.
+fn due(now: u32, at: u32) -> bool {
+    now.wrapping_sub(at) as i32 >= 0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum St {
@@ -65,7 +73,11 @@ pub(crate) struct Rec<'a> {
     pub(crate) spawn_ans: Option<Result<u32, Errno>>,
     pub(crate) wait: Option<Held>,
     pub(crate) wait_ans: Option<State>,
-    pub(crate) defers: u16,
+    /// When the first "not yet" of this start was (`deferred`), and the earliest time of the next try.
+    pub(crate) since: Option<u32>,
+    pub(crate) not_before: Option<u32>,
+    /// The place of the process that launched it (`Held.p`): its end ends the launch (`parent_ended`).
+    pub(crate) parent_place: u8,
     pub(crate) kill: bool,
     /// Its Spawn was cancelled after the start was sent: end it as soon as it is up.
     pub(crate) orphan: bool,
@@ -114,7 +126,9 @@ impl<'a> Launcher<'a> {
                     spawn_ans: None,
                     wait: None,
                     wait_ans: None,
-                    defers: 0,
+                    since: None,
+                    not_before: None,
+                    parent_place: 0,
                     kill: false,
                     orphan: false,
                 });
@@ -138,21 +152,30 @@ impl<'a> Launcher<'a> {
     }
 
     /// The record of the caller's own launch with this pid.
-    pub fn next_start(&mut self) -> Option<Launch<'a>> {
-        let i = self.recs.iter().position(|r| r.is_some_and(|r| r.st == St::Want))?;
+    /// The next launch for the kernel to start at `now` (ms, wrapping), if any; it is `Sent` until `started`, `deferred`,
+    /// `refused` or `ended`.
+    pub fn next_start(&mut self, now: u32) -> Option<Launch<'a>> {
+        let i = self
+            .recs
+            .iter()
+            .position(|r| r.is_some_and(|r| r.st == St::Want && r.not_before.is_none_or(|t| due(now, t))))?;
         let r = self.recs[i].as_mut()?;
         r.st = St::Sent;
         Some(Launch { index: RESIDENT + i, entry: r.entry as usize, place: r.place as usize, name: r.name })
     }
 
-    /// The kernel could not start `index` yet (its place is not reaped, a heap block waits for the scrub): again at the
-    /// next round, without a refusal, `DEFER_MAX` times.
-    pub fn deferred(&mut self, index: usize) {
+    /// The kernel could not start `index` yet at `now` (its place is not reaped, a heap block waits for the scrub): again
+    /// after `RETRY_MS`, without a refusal, until `WAIT_MS` after the first "not yet" (time, not rounds: a round is a
+    /// millisecond or less). A launch nobody waits for any more is dropped instead.
+    pub fn deferred(&mut self, index: usize, now: u32) {
         let Some(r) = self.at(index).filter(|r| r.st == St::Sent) else { return };
-        r.defers += 1;
-        if r.defers > DEFER_MAX {
+        let since = *r.since.get_or_insert(now);
+        if r.spawn.is_none() {
+            r.st = St::Idle;
+        } else if now.wrapping_sub(since) > WAIT_MS {
             Self::fail(r, err::EBUSY);
         } else {
+            r.not_before = Some(now.wrapping_add(RETRY_MS));
             r.st = St::Want;
         }
     }
@@ -200,6 +223,25 @@ impl<'a> Launcher<'a> {
         }
     }
 
+    /// The process at place `p` ended: what it launched ends with it, so no launch outlives its parent (a restarted Home
+    /// is a new pid and could not name its predecessor's children).
+    pub fn parent_ended(&mut self, p: usize) {
+        for r in self.recs.iter_mut().flatten().filter(|r| r.parent_place as usize == p) {
+            match r.st {
+                St::Want => (r.st, r.spawn, r.spawn_ans) = (St::Idle, None, None),
+                St::Sent => r.orphan = true,
+                St::Running(_) => (r.kill, r.orphan) = (true, true),
+                St::Idle | St::Gone(..) => {}
+            }
+            // nobody is left to hear the pid or the end
+            if matches!(r.st, St::Sent | St::Running(_)) {
+                (r.spawn, r.spawn_ans) = (None, None);
+            }
+            r.wait = None;
+            r.wait_ans = None;
+        }
+    }
+
     /// A kill the kernel should send (process index), once per request.
     pub fn take_kill(&mut self) -> Option<usize> {
         let i = self.recs.iter().position(|r| r.is_some_and(|r| r.kill))?;
@@ -211,11 +253,14 @@ impl<'a> Launcher<'a> {
     pub fn cancel(&mut self, p: usize) {
         for r in self.recs.iter_mut().flatten() {
             if r.spawn.is_some_and(|h| h.p as usize == p) {
+                let unanswered = r.spawn_ans.is_some();
                 r.spawn = None;
                 r.spawn_ans = None;
                 match r.st {
                     St::Want => r.st = St::Idle,
                     St::Sent => r.orphan = true,
+                    // started, but its pid never reached the caller: nobody can name it, end it
+                    St::Running(_) if unanswered => (r.kill, r.orphan) = (true, true),
                     // answered already: its pid is out, nothing more to cancel
                     _ => {}
                 }

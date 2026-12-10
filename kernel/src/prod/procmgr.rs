@@ -87,6 +87,8 @@ fn gone(i: usize, end: End) {
         super::plaunch::ended(i, end);
     } else {
         super::svc::on_end(i);
+        // what it launched ends with it (#841): a restarted Home is a new pid and could not name its predecessor's children
+        super::plaunch::parent_ended(i);
     }
 }
 

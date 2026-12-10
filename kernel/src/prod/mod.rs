@@ -127,10 +127,11 @@ pub(crate) mod plaunch {
     pub(in crate::prod) fn name(_: usize) -> &'static str {
         "?"
     }
-    pub(in crate::prod) fn next_start() -> Option<Launch<'static>> {
+    pub(in crate::prod) fn next_start(_: u32) -> Option<Launch<'static>> {
         None
     }
-    pub(in crate::prod) fn deferred(_: usize) {}
+    pub(in crate::prod) fn deferred(_: usize, _: u32) {}
+    pub(in crate::prod) fn parent_ended(_: usize) {}
     pub(in crate::prod) fn refused(_: usize, _: lichen_abi::Errno) {}
     pub(in crate::prod) fn take_kill() -> Option<usize> {
         None

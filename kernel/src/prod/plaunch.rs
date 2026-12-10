@@ -40,6 +40,7 @@ const ENDED: u32 = 9;
 const TAKE_KILL: u32 = 10;
 const CANCEL: u32 = 11;
 const REAPED: u32 = 12;
+const PARENT_ENDED: u32 = 13;
 
 /// One held answer per poll: the router polls every serve round, so the next one goes out a millisecond later.
 type Event = Option<SvcEvent>;
@@ -99,8 +100,9 @@ crate::kcold_fn!(3, __kcold_entry_3, cold(op: u32, a: usize, b: usize, p: *mut (
             }
             OWNS => return l.owns(a) as usize,
             NAME => *(p as *mut &'static str) = l.name(a).unwrap_or("?"),
-            NEXT => *(p as *mut Option<Launch<'static>>) = l.next_start(),
-            DEFERRED => l.deferred(a),
+            NEXT => *(p as *mut Option<Launch<'static>>) = l.next_start(a as u32),
+            DEFERRED => l.deferred(a, b as u32),
+            PARENT_ENDED => l.parent_ended(a),
             REFUSED => l.refused(a, b as isize),
             STARTED => {
                 lichen_kernel_log(format_args!("svc: {} up (launched, process {a})", l.name(a).unwrap_or("?")));
@@ -117,6 +119,10 @@ crate::kcold_fn!(3, __kcold_entry_3, cold(op: u32, a: usize, b: usize, p: *mut (
 
 #[inline(never)]
 fn op(code: u32, a: usize, b: usize, p: *mut ()) -> usize {
+    // nothing launchable (no table, a load-ram boot): no cold call, for the calls every serve round makes
+    if code != INIT && !READY.load(Ordering::Relaxed) {
+        return 0;
+    }
     // not installed (a load-ram boot, a refused blob): nothing is launchable, and every answer is "no"
     cold(code, a, b, p).unwrap_or(0)
 }
@@ -133,13 +139,18 @@ pub(super) fn name(i: usize) -> &'static str {
     op(NAME, i, 0, &mut s as *mut _ as *mut ());
     s
 }
-pub(super) fn next_start() -> Option<Launch<'static>> {
+/// The next booked launch at `now` (ms, wrapping).
+pub(super) fn next_start(now: u32) -> Option<Launch<'static>> {
     let mut l = None;
-    op(NEXT, 0, 0, &mut l as *mut _ as *mut ());
+    op(NEXT, now as usize, 0, &mut l as *mut _ as *mut ());
     l
 }
-pub(super) fn deferred(i: usize) {
-    op(DEFERRED, i, 0, core::ptr::null_mut());
+pub(super) fn deferred(i: usize, now: u32) {
+    op(DEFERRED, i, now as usize, core::ptr::null_mut());
+}
+/// The process at place `p` ended: what it launched ends with it.
+pub(super) fn parent_ended(p: usize) {
+    op(PARENT_ENDED, p, 0, core::ptr::null_mut());
 }
 pub(super) fn refused(i: usize, e: lichen_abi::Errno) {
     op(REFUSED, i, e as usize, core::ptr::null_mut());

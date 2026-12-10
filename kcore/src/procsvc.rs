@@ -34,7 +34,9 @@ impl<'a> Launcher<'a> {
             spawn_ans: None,
             wait: None,
             wait_ans: None,
-            defers: 0,
+            since: None,
+            not_before: None,
+            parent_place: held.p,
             kill: false,
             orphan: false,
             ..*r
@@ -49,6 +51,8 @@ impl<'a> Launcher<'a> {
             if let (Some(h), Some(a)) = (r.spawn, r.spawn_ans.take()) {
                 r.spawn = None;
                 each(h, a.map(|pid| Reply::Spawned { pid }));
+                // one answer per call: the rest stay pending for the next poll (the kernel forwards one event per poll)
+                return;
             }
             if let (Some(h), Some(f)) = (r.wait, r.wait_ans.take()) {
                 r.wait = None;
@@ -57,6 +61,7 @@ impl<'a> Launcher<'a> {
                     r.st = St::Idle;
                 }
                 each(h, Ok(wait_reply(f)));
+                return;
             }
         }
     }

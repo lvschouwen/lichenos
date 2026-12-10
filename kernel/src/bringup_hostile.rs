@@ -375,6 +375,7 @@ impl Driver<'_> {
             let seq = m.seq;
             match reaper::on_reply(m) {
                 Event::Started(i, ok) if i < MAX_PROCS => self.started[i] = Some(ok),
+                Event::Core(i, _) if i < MAX_PROCS => self.started[i] = Some(true),
                 Event::Snap(s) if s.proc == VICTIM && seq == self.snap_seq => self.snap = Some(s),
                 _ => {}
             }

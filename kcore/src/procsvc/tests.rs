@@ -2,7 +2,7 @@
 extern crate std;
 use super::*;
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
-use crate::launch::{Launcher, DEFER_MAX};
+use crate::launch::{Launcher, RETRY_MS, WAIT_MS};
 use crate::procman::resident;
 use crate::sched::End;
 use lichen_abi::err;
@@ -15,6 +15,7 @@ const HOME: u32 = 0x100;
 const OTHER: u32 = 0x777;
 const SETTINGS: usize = 1;
 const STATUS: usize = 2;
+const T0: u32 = 1000;
 const FULL: u32 = cap::SPAWN | cap::SHELL;
 
 struct Bufs([[u8; MSG_MAX]; 4]);
@@ -35,7 +36,9 @@ fn rec<'a>(name: &'a str, entry: u8, place: u8) -> Option<Rec<'a>> {
         spawn_ans: None,
         wait: None,
         wait_ans: None,
-        defers: 0,
+        since: None,
+        not_before: None,
+        parent_place: 0,
         kill: false,
         orphan: false,
     })
@@ -79,7 +82,7 @@ fn polled(s: &mut ProcSvc<'static, Bufs>) -> Vec<(usize, Result<Reply, i32>)> {
 fn launch(s: &mut ProcSvc<'static, Bufs>, name: &str, pid: u32) -> usize {
     let (out, _) = ask(s, &conn(HOME, FULL, 0), Request::Spawn { name, arg: 0 }, 1);
     assert_eq!(out, SvcOut::Hold);
-    let l = s.launcher.next_start().expect("a start is due");
+    let l = s.launcher.next_start(T0).expect("a start is due");
     assert_eq!(l.name, name);
     s.launcher.started(l.index, pid);
     assert_eq!(polled(s), [(0, Ok(Reply::Spawned { pid }))]);
@@ -109,7 +112,7 @@ fn only_a_caller_with_spawn_and_shell_launches_and_only_a_table_name() {
     }
     let (out, _) = ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 1 }, 1);
     assert_eq!(out, SvcOut::Fail(err::EINVAL), "the argument word has no meaning");
-    assert!(s.launcher.next_start().is_none(), "nothing refused started anything");
+    assert!(s.launcher.next_start(T0).is_none(), "nothing refused started anything");
 }
 
 #[test]
@@ -208,21 +211,125 @@ fn wait_holds_until_the_end_and_reaps_it() {
 }
 
 #[test]
-fn a_place_not_reaped_yet_is_retried_then_refused_busy() {
+fn a_place_not_reaped_yet_is_retried_by_time_then_refused_busy() {
     let mut s = svc();
     let c = conn(HOME, FULL, 0);
     assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Status", arg: 0 }, 1).0, SvcOut::Hold);
-    for _ in 0..DEFER_MAX {
-        let l = s.launcher.next_start().unwrap();
-        s.launcher.deferred(l.index);
-        assert!(polled(&mut s).is_empty(), "still waiting");
+    // thousands of serve rounds inside the window change nothing: it is waited for by the clock, not counted in rounds
+    let mut now = T0;
+    let l = s.launcher.next_start(now).unwrap();
+    s.launcher.deferred(l.index, now);
+    for round in 0..5000u32 {
+        now = T0 + round % RETRY_MS;
+        assert!(s.launcher.next_start(now).is_none(), "not before the pause is over (round {round})");
     }
-    let l = s.launcher.next_start().unwrap();
-    s.launcher.deferred(l.index);
-    assert_eq!(polled(&mut s), [(0, Err(err::EBUSY as i32))]);
-    assert!(s.launcher.next_start().is_none());
+    // one try per pause, until WAIT_MS after the first "not yet"
+    let answered = loop {
+        now += RETRY_MS;
+        let l = s.launcher.next_start(now).expect("due again");
+        s.launcher.deferred(l.index, now);
+        let a = polled(&mut s);
+        if !a.is_empty() {
+            break (now - T0, a);
+        }
+    };
+    assert!(
+        answered.0 > WAIT_MS && answered.0 <= WAIT_MS + RETRY_MS,
+        "refused when the window ran out: {}",
+        answered.0
+    );
+    assert_eq!(answered.1, [(0, Err(err::EBUSY as i32))]);
+    assert!(s.launcher.next_start(now + RETRY_MS).is_none());
     // and the app can be launched again
     launch(&mut s, "Status", 0x205);
+}
+
+#[test]
+fn the_clock_wrapping_does_not_end_a_wait_early() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Status", arg: 0 }, 1).0, SvcOut::Hold);
+    let near_wrap = u32::MAX - 20;
+    let l = s.launcher.next_start(near_wrap).unwrap();
+    s.launcher.deferred(l.index, near_wrap);
+    let l = s.launcher.next_start(near_wrap.wrapping_add(RETRY_MS)).expect("due after the wrap");
+    s.launcher.deferred(l.index, near_wrap.wrapping_add(RETRY_MS));
+    assert!(polled(&mut s).is_empty());
+}
+
+#[test]
+fn a_deferred_launch_nobody_waits_for_is_dropped() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Status", arg: 0 }, 1).0, SvcOut::Hold);
+    let l = s.launcher.next_start(T0).unwrap();
+    s.cancel(id::PROC, 0);
+    s.launcher.deferred(l.index, T0);
+    assert!(s.launcher.next_start(T0 + 10 * WAIT_MS).is_none(), "no app is started for a caller that left");
+    launch(&mut s, "Status", 0x207);
+}
+
+#[test]
+fn two_answers_ready_together_go_out_one_per_poll_and_none_is_lost() {
+    let mut s = svc();
+    let a = conn(HOME, FULL, 0);
+    let b = conn(OTHER, FULL, 1);
+    assert_eq!(ask(&mut s, &a, Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
+    assert_eq!(ask(&mut s, &b, Request::Spawn { name: "Status", arg: 0 }, 1).0, SvcOut::Hold);
+    let (x, y) = (s.launcher.next_start(T0).unwrap(), s.launcher.next_start(T0).unwrap());
+    s.launcher.started(x.index, 0x501);
+    s.launcher.started(y.index, 0x502);
+    let first = polled(&mut s);
+    assert_eq!(first.len(), 1, "one answer per poll");
+    let second = polled(&mut s);
+    assert_eq!(second.len(), 1, "the other follows");
+    let mut got: Vec<_> = first.into_iter().chain(second).collect();
+    got.sort_by_key(|(p, _)| *p);
+    assert_eq!(got, [(0, Ok(Reply::Spawned { pid: 0x501 })), (1, Ok(Reply::Spawned { pid: 0x502 }))]);
+    assert!(polled(&mut s).is_empty());
+}
+
+#[test]
+fn a_cancel_between_the_start_reply_and_its_answer_ends_the_app_nobody_can_name() {
+    let mut s = svc();
+    let c = conn(HOME, FULL, 0);
+    assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
+    let l = s.launcher.next_start(T0).unwrap();
+    s.launcher.started(l.index, 0x230);
+    // the caller's deadline lands before the poll that would answer it
+    s.cancel(id::PROC, 0);
+    assert!(polled(&mut s).is_empty());
+    assert_eq!(s.launcher.take_kill(), Some(SETTINGS));
+    s.launcher.ended(SETTINGS, End::Killed);
+    launch(&mut s, "Settings", 0x231);
+}
+
+#[test]
+fn what_a_parent_launched_ends_with_it() {
+    let mut s = svc();
+    launch(&mut s, "Settings", 0x201);
+    // Home (place 0) ends: its child is killed, and a new Home gets a clean slate once that end is in
+    s.launcher.parent_ended(0);
+    assert_eq!(s.launcher.take_kill(), Some(SETTINGS));
+    s.launcher.ended(SETTINGS, End::Killed);
+    assert_eq!(s.launcher.take_kill(), None);
+    let new_home = conn(0x300, FULL, 0);
+    let (out, _) = ask(&mut s, &new_home, Request::State { pid: 0x201 }, 5);
+    assert_eq!(out, SvcOut::Fail(err::ENOENT), "the dead parent's child is nobody's now");
+    assert_eq!(ask(&mut s, &new_home, Request::Spawn { name: "Settings", arg: 0 }, 6).0, SvcOut::Hold);
+    // a launch still being started when its parent ends is killed once it is up; one only wanted is dropped
+    let l = s.launcher.next_start(T0).unwrap();
+    s.launcher.parent_ended(0);
+    s.launcher.started(l.index, 0x302);
+    assert_eq!(s.launcher.take_kill(), Some(SETTINGS));
+    s.launcher.ended(SETTINGS, End::Killed);
+    assert_eq!(ask(&mut s, &new_home, Request::Spawn { name: "Status", arg: 0 }, 7).0, SvcOut::Hold);
+    s.launcher.parent_ended(0);
+    assert!(s.launcher.next_start(T0).is_none(), "wanted, not sent: dropped");
+    // another place's end does not touch it
+    launch(&mut s, "Settings", 0x401);
+    s.launcher.parent_ended(2);
+    assert_eq!(s.launcher.take_kill(), None);
 }
 
 #[test]
@@ -230,7 +337,7 @@ fn a_refused_start_answers_the_error_and_leaves_the_app_launchable() {
     let mut s = svc();
     let c = conn(HOME, FULL, 0);
     assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
-    let l = s.launcher.next_start().unwrap();
+    let l = s.launcher.next_start(T0).unwrap();
     s.launcher.refused(l.index, err::ENOMEM);
     assert_eq!(polled(&mut s), [(0, Err(err::ENOMEM as i32))]);
     launch(&mut s, "Settings", 0x206);
@@ -240,7 +347,7 @@ fn a_refused_start_answers_the_error_and_leaves_the_app_launchable() {
 fn a_start_that_ends_before_its_reply_fails_the_spawn() {
     let mut s = svc();
     assert_eq!(ask(&mut s, &conn(HOME, FULL, 0), Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
-    let l = s.launcher.next_start().unwrap();
+    let l = s.launcher.next_start(T0).unwrap();
     s.launcher.ended(l.index, End::Killed);
     assert_eq!(polled(&mut s), [(0, Err(err::EIO as i32))]);
 }
@@ -252,10 +359,10 @@ fn a_cancelled_spawn_leaves_no_child_nobody_asked_for() {
     // cancelled before the kernel took it: nothing starts
     assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 1).0, SvcOut::Hold);
     assert_eq!(s.cancel(id::PROC, 0), Moved::NONE);
-    assert!(s.launcher.next_start().is_none());
+    assert!(s.launcher.next_start(T0).is_none());
     // cancelled after it was sent: it is killed the moment it is up, and its end leaves the place launchable
     assert_eq!(ask(&mut s, &c, Request::Spawn { name: "Settings", arg: 0 }, 2).0, SvcOut::Hold);
-    let l = s.launcher.next_start().unwrap();
+    let l = s.launcher.next_start(T0).unwrap();
     s.cancel(id::PROC, 0);
     s.launcher.started(l.index, 0x230);
     assert!(polled(&mut s).is_empty(), "nobody is waiting for the pid");
@@ -304,7 +411,7 @@ fn many_launch_exit_and_crash_cycles_return_both_books_to_where_they_began() {
         let (name, index) = if n % 3 == 0 { ("Status", STATUS) } else { ("Settings", SETTINGS) };
         assert_eq!(book.phase(index), Some(Phase::Free), "cycle {n}: the place is free to start");
         assert_eq!(ask(&mut s, &c, Request::Spawn { name, arg: 0 }, n + 1).0, SvcOut::Hold);
-        let l = s.launcher.next_start().unwrap();
+        let l = s.launcher.next_start(T0).unwrap();
         assert_eq!(l.index, index);
         book.begin_group(index, 0).unwrap();
         seq += 1;
@@ -340,7 +447,7 @@ fn many_launch_exit_and_crash_cycles_return_both_books_to_where_they_began() {
         assert_eq!(book.count(Phase::Free), 4);
         assert!(polled(&mut s).is_empty());
         assert_eq!(s.launcher.take_kill(), None);
-        assert!(s.launcher.next_start().is_none());
+        assert!(s.launcher.next_start(T0).is_none());
     }
     let k = book.counters;
     assert_eq!(k.reaped, done, "every life was reaped, none twice");

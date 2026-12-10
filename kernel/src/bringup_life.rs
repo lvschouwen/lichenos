@@ -119,6 +119,8 @@ mod stage {
             while let Some(m) = self.l.ctl_recv() {
                 match reaper::on_reply(m) {
                     Event::Started(i, ok) => self.started[i] = Some(ok),
+                    // a System-origin start's reply carries its pid (#841): the same start
+                    Event::Core(i, _) => self.started[i] = Some(true),
                     Event::Snap(s) if s.proc < MAX_PROCS => self.snaps[s.proc] = Some(s),
                     _ => {}
                 }
