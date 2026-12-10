@@ -122,6 +122,8 @@ step "system image: esp32p4 sys-home (#805: Home linked for core app place 0; sy
 step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the echo-svc and rogue-svc stand-ins in the bundle)"
 ./build.sh esp32p4 sys-bench
 ./build.sh esp32p4 sys-bench-echo # echo-svc alone: the #791 GOOD row
+step "system image: esp32p4 ext-app (#627: an app built outside the workspace, from a temp dir, as core app 0 in a slot image)"
+./build.sh esp32p4 ext-app
 step "release build: esp32p4 sys-fs-bench (#630: fs-svc with its bench self-test alone in a prod-kernel slot image)"
 ./build.sh esp32p4 sys-fs-bench
 step "release build: esp32p4 sd-absent, sd-init, sd-read (#831: the prod bundle and kernel with the card driver faking a missing or unresponsive card; bench only)"

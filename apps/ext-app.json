@@ -1,0 +1,3 @@
+{"images": [
+  {"elf": "sys-extapp.elf", "role": "coreapp", "window": "app", "place": 0, "restart": "never"}
+]}

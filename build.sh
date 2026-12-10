@@ -35,6 +35,8 @@
 #                                offset 0x40000, then the bundle; tools/sysbundle.py)
 #   ./build.sh esp32p4 c6-link-bench prod plus the #794 P4 link host end over SDIO (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-c6-link-bench.bin (+ .elf)
+#   ./build.sh esp32p4 ext-app   an app built outside the workspace (sdk/new-app.sh, #627) as core app 0 in a slot image (bench
+#                                only, never release): target/lichen/esp32p4/kernel-ext-app.slot.bin; it prints one line and exits
 #   ./build.sh esp32p4 sys-dev   prod plus the #757 settings dev commands (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-sys-dev.bin (+ .elf)
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
@@ -163,7 +165,11 @@ slink() { # crate index [bin [name]]: the system image of crate at system place 
   sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
       -e "s/@TWIN0@/$text/" -e "s/@TWIN1@/$(printf 0x%x $((text + tlen)))/" \
       -e "s/@DWIN0@/$data/" -e "s/@DWIN1@/$(printf 0x%x $((data + dlen)))/" -e "s/@ABI@/$ABI/" apps/sys.ld.in > "$ld.new"; keep_same "$ld" "$ld.new"
-  if [ -n "${3:-}" ]; then
+  if [ -n "${SLINK_EXTDIR:-}" ]; then
+    # an app built outside the workspace (#627, sdk/new-app.sh): its own directory, toolchain pin and .cargo/config.toml; only
+    # the linker script is swapped for the system place's (RUSTFLAGS, as the coreapps do). The binary is $3 (the crate's name).
+    (cd "$SLINK_EXTDIR" && RUSTFLAGS="$(app_ld_flags "$ld")" CARGO_TARGET_DIR="$OLDPWD/target/app-sys-$n-$PLAT" cargo build --offline -q --release)
+  elif [ -n "${3:-}" ]; then
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       --target-dir "target/app-sys-$n-$PLAT"
@@ -334,6 +340,19 @@ else
       kernel sys-fs-bench esp32p4,kcold,blk kernel-sys-fs-bench kcold
       python3 -I tools/sysbundle.py pack apps/sys-fs-bench.json "$OUT" "$OUT/kernel-sys-fs-bench.bin" "$OUT/kernel-sys-fs-bench.slot.bin" "$OUT/kernel-sys-fs-bench.kcold.blob"
       echo "slot image: $OUT/kernel-sys-fs-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-fs-bench.slot.bin") bytes)" ;;
+    ext-app)
+      # An app built OUTSIDE the workspace (#627): sdk/new-app.sh writes it into a temp directory, it is linked for core app
+      # place 0 (the table's first core app: sysbundle ties the n-th entry to place n, #814) and carried in a slot bundle on the kcold-bench
+      # kernel (no kernel source differs, only the embedded table). It prints one line and exits. Bench only, never release.
+      ext=$(mktemp -d)
+      sdk/new-app.sh "$ext/extapp" extapp >/dev/null
+      SLINK_EXTDIR="$ext/extapp" PLACECMD=coreplace slink extapp 0 extapp
+      rm -rf -- "$ext"
+      SYSTABLE=$PWD/$OUT/sysimg-ext-app.bin
+      stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/ext-app.json "$OUT"
+      kernel ext-app esp32p4,kcold kernel-ext-app kcold
+      python3 -I tools/sysbundle.py pack apps/ext-app.json "$OUT" "$OUT/kernel-ext-app.bin" "$OUT/kernel-ext-app.slot.bin" "$OUT/kernel-ext-app.kcold.blob"
+      echo "slot image: $OUT/kernel-ext-app.slot.bin ($(stat -c %s "$OUT/kernel-ext-app.slot.bin") bytes)" ;;
     sys-home)
       # Home as the core-app image for core app place 0 (#805, #814): the image and its table only, no kernel; the gate packs it
       PLACECMD=coreplace slink lichen-home-app 0 home
@@ -344,6 +363,6 @@ else
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, sd-absent, sd-init, sd-read or rng-dump)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read or rng-dump)" >&2; exit 2 ;;
   esac
 fi
