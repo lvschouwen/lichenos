@@ -379,7 +379,7 @@ pub(crate) fn read<S: Storage>(
             dev.inner.read(block, off, head_mut(next, aligned))?;
             aligned
         } else {
-            load(dev.inner, rc, refill_request(limit, hint), block, off)?;
+            load(&mut *dev.inner, rc, refill_request(limit, hint), block, off)?;
             continue;
         };
         dst = tail_mut(dst, n);
@@ -430,7 +430,7 @@ fn read_file_chunk<S: Storage>(
             }
             let start = align_down(off, S::READ_SIZE);
             let len = (S::Cache::SIZE as u32).min(S::BLOCK_SIZE - start);
-            refill(dev.inner, cache, block, start, len)?;
+            refill(&mut *dev.inner, cache, block, start, len)?;
             cache.buf.as_ref().get((off - start) as usize..len as usize).unwrap_or_default()
         }
     };
@@ -450,7 +450,7 @@ pub(crate) fn read_word<S: Storage>(
         if let Some(bytes) = hit(cache, block, pos) {
             filled += copy(tail_mut(&mut word, filled), bytes);
         } else {
-            load(dev.inner, cache, refill_request((word.len() - filled) as u32, hint), block, pos)?;
+            load(&mut *dev.inner, cache, refill_request((word.len() - filled) as u32, hint), block, pos)?;
         }
     }
     Ok(u32::from_le_bytes(word))
@@ -482,7 +482,7 @@ fn scan<S: Storage>(
     let mut hint = hint.max(minimum_hint);
     while offset != end {
         let Some(window) = hit(rc, block, offset) else {
-            load(dev.inner, rc, refill_request(end - offset, hint), block, offset)?;
+            load(&mut *dev.inner, rc, refill_request(end - offset, hint), block, offset)?;
             continue;
         };
         let bytes = head(window, usize::try_from(end - offset).unwrap_or(usize::MAX));
@@ -545,15 +545,58 @@ pub(crate) fn cmp<S: Storage>(
 /// Recovery can encounter the same bad block more than once.
 #[repr(C)]
 pub(crate) struct Media<'s, S> {
-    pub inner: &'s mut S,
+    pub inner: Held<'s, S>,
     pub reports: u32,
     pub block_count: u32,
+}
+
+/// The storage either borrowed (the upstream API) or owned (the slot API, `volume.rs`: the volume and its device live
+/// in one value, so a backend can hold both without a self-reference). Local change, see PROVENANCE.md.
+pub(crate) enum Held<'s, S> {
+    Borrowed(&'s mut S),
+    Owned(S),
+}
+
+impl<S> core::ops::Deref for Held<'_, S> {
+    type Target = S;
+    #[inline(always)]
+    fn deref(&self) -> &S {
+        match self {
+            Held::Borrowed(s) => s,
+            Held::Owned(s) => s,
+        }
+    }
+}
+
+impl<S> core::ops::DerefMut for Held<'_, S> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut S {
+        match self {
+            Held::Borrowed(s) => s,
+            Held::Owned(s) => s,
+        }
+    }
+}
+
+impl<'s, S> Held<'s, S> {
+    /// The borrowed storage back (upstream `unmount`); an owned one is never in a borrowed-API volume.
+    pub fn into_borrowed(self) -> &'s mut S {
+        match self {
+            Held::Borrowed(s) => s,
+            Held::Owned(_) => unreachable!("an owned volume is unmounted through `Volume::unmount`"),
+        }
+    }
 }
 
 impl<'s, S: Storage> Media<'s, S> {
     pub fn new(inner: &'s mut S) -> Self {
         let block_count = inner.block_count();
-        Self { inner, reports: 0, block_count }
+        Self { inner: Held::Borrowed(inner), reports: 0, block_count }
+    }
+
+    pub fn owned(inner: S) -> Self {
+        let block_count = inner.block_count();
+        Self { inner: Held::Owned(inner), reports: 0, block_count }
     }
 
     #[inline]

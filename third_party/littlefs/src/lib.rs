@@ -40,7 +40,7 @@ mod ops;
 pub mod ram;
 mod tag;
 
-pub use api::{Dir, File, FileHandle, Filesystem, NoAttributes, OpenOptions, Path, ReadOnlyDir, ReadOnlyFile, ReadOnlyFilesystem};
+pub use api::{FileId, Volume, Dir, File, FileHandle, Filesystem, NoAttributes, OpenOptions, Path, ReadOnlyDir, ReadOnlyFile, ReadOnlyFilesystem};
 
 /// Errors, numbered like the C implementation's negative error codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

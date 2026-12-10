@@ -12,6 +12,24 @@
   upstream C format oracle (`tools/lfs-oracle/`), not trust in the author.
 - Not rustfmt-formatted by us (`rustfmt.toml`): upstream formatting is kept so a re-import diffs cleanly.
 
-## Local changes
+## Local changes (the only edits to upstream files; everything else is byte-identical to 66f0f09)
 
-None yet (pristine import).
+1. `src/bd.rs`: `Media::inner` is a `Held` (borrowed `&mut S` as before, or owned `S`); `load`/`refill` call sites
+   reborrow `&mut *dev.inner`; `Media::owned`.
+2. `src/fs.rs`: `Fs::new_owned`; the borrowed constructor wraps in `Held::Borrowed`.
+3. `src/api.rs`: `mod volume; pub use volume::{FileId, Volume}`; `unmount`/`shrink` use `Held::into_borrowed`.
+4. `src/lib.rs`: re-exports `FileId`, `Volume`.
+5. `src/api/volume.rs` (new): `Volume`, an owned volume with a handle table, so a backend can hold the device, the
+   mount and its open files in one value. It calls exactly the engine functions `Filesystem` calls.
+6. `Cargo.toml`: the `[profile.*]` sections (ignored outside a workspace root, a warning per build) are dropped.
+   `rustfmt.toml` and this file are additions.
+
+Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
+the patched source (checked in a scratch clone with the patched `src/` copied over `66f0f09`).
+
+## Mount and recovery (what writes when)
+
+`Volume::mount` (`mount_fresh`) only reads (`scan_volume`, `alloc_ckpoint`). Recovery of an interrupted update
+(`force_consistency`: superblock repair, deorphan, move repair) runs lazily on the first operation that can write:
+`open` with WRITE/CREATE/TRUNC, `mkdir`, `remove`, `rename`. `stat`, `read_dir`, read-only `open`, `read`, `seek`,
+`used_blocks` and `info` never call it.

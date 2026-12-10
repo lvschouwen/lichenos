@@ -1,0 +1,173 @@
+//! LOCAL ADDITION (Lichen #840, see PROVENANCE.md): an owned volume with a handle table.
+//!
+//! The upstream API borrows the storage (`Filesystem<'s, S>`) and hands out handles that borrow the filesystem, so a
+//! caller that must hold the device, the mount and its open files in one value (a filesystem service behind a trait
+//! that passes files around as plain ids) cannot express it without a self-reference. `Volume` owns the storage, the
+//! mount and `N` file states; a file is a `FileId` index. The engine calls are exactly those `Filesystem` makes.
+
+use super::free_slot;
+use crate::file::{FileBarrier, FileEnd, FileState};
+use crate::fs::Fs;
+use crate::{Error, FsInfo, Info, OpenFlags, Result, SeekFrom, Storage};
+
+use crate::dir::Bit;
+
+/// An open file of a [`Volume`]: an index into its handle table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId(u8);
+
+struct Open<'s, S: Storage + 's, const N: usize> {
+    st: FileState<S::Cache>,
+    barrier: FileBarrier<'s, S, N>,
+}
+
+/// A mounted volume that owns its storage; at most `N` files (and one directory listing) open at once.
+pub struct Volume<'s, S: Storage + 's, const N: usize> {
+    fs: Fs<'s, S, N>,
+    files: [Option<Open<'s, S, N>>; N],
+}
+
+impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
+    /// Mounts `storage`. Reads only: no recovery runs here (see [`Self::open`] for when it does). A failed mount drops
+    /// the storage.
+    pub fn mount(storage: S) -> Result<Self> {
+        const { assert!(N > 0 && N < 255, "need between 1 and 254 handle slots") };
+        let mut fs = Fs::<'s, S, N>::new_owned(storage);
+        fs.mount_fresh()?;
+        Ok(Self { fs, files: [const { None }; N] })
+    }
+
+    /// Gives the storage back. Open files are discarded without being synced (callers close them first).
+    pub fn unmount(self) -> S {
+        match self.fs.dev.inner {
+            crate::bd::Held::Owned(s) => s,
+            crate::bd::Held::Borrowed(_) => unreachable!("a volume owns its storage"),
+        }
+    }
+
+    /// Geometry and limits.
+    pub fn info(&mut self) -> Result<FsInfo> {
+        self.fs.fs_stat()
+    }
+
+    /// Blocks in use (a walk of the whole tree, reads only) and the volume's block count.
+    pub fn used_blocks(&mut self) -> Result<(u32, u32)> {
+        let used = self.fs.fs_size()?;
+        Ok((used, self.fs.dev.block_count))
+    }
+
+    /// The entry at `path` into `info`.
+    pub fn stat(&mut self, path: &[u8], info: &mut Info) -> Result<()> {
+        self.fs.stat(path, info)
+    }
+
+    /// Creates a directory. Like every mutation it first completes an interrupted update (the one write a mount
+    /// leaves undone).
+    pub fn mkdir(&mut self, path: &[u8]) -> Result<()> {
+        self.fs.mkdir(path)
+    }
+
+    /// Removes a file or an empty directory.
+    pub fn remove(&mut self, path: &[u8]) -> Result<()> {
+        self.fs.change_entry(path, None)
+    }
+
+    /// Renames or moves an entry, replacing a compatible destination.
+    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
+        self.fs.change_entry(from, Some(to))
+    }
+
+    /// Lists the entries of `path` after position `from` (0 = start; `.` and `..` are skipped) into `f`, which
+    /// returns `false` to stop. Returns the position to resume from, `None` when the listing ended. Stateless: no
+    /// handle stays open between calls.
+    pub fn read_dir(&mut self, path: &[u8], from: u32, f: &mut dyn FnMut(&Info) -> bool) -> Result<Option<u32>> {
+        let mut slot = free_slot(&self.fs.slots)?;
+        let r = self.list(&mut slot, path, from, f);
+        self.fs.sl(slot).release();
+        r
+    }
+
+    fn list(&mut self, slot: &mut usize, path: &[u8], from: u32, f: &mut dyn FnMut(&Info) -> bool) -> Result<Option<u32>> {
+        self.fs.dir_open(slot, path)?;
+        // Positions 0 and 1 are `.` and `..`; the first real entry is position 2.
+        self.fs.dir_seek(slot, from.max(2))?;
+        let mut info = Info::empty_directory();
+        loop {
+            let at = self.fs.sl(*slot).write_size_or_dir_pos;
+            match self.fs.dir_read(slot, &mut info)? {
+                Bit::No => return Ok(None),
+                Bit::Yes => {
+                    if !f(&info) {
+                        return Ok(Some(at));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens a file. A mode that can write first completes an interrupted update (orphans, a half-done move):
+    /// that recovery is the only write on the path from mount, and a read-only open never triggers it.
+    pub fn open(&mut self, path: &[u8], flags: OpenFlags) -> Result<FileId> {
+        let idx = self.files.iter().position(Option::is_none).ok_or(Error::NoMemory)?;
+        let writes = flags.bits() & (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNC).bits() != 0;
+        let barrier = if writes {
+            self.fs.force_consistency()?;
+            Fs::<'s, S, N>::WRITER
+        } else {
+            Fs::<'s, S, N>::READER
+        };
+        let slot = free_slot(&self.fs.slots)?;
+        self.files[idx] = Some(Open { st: FileState::new(slot), barrier });
+        let open = self.files[idx].as_mut().ok_or(Error::Other)?;
+        if let Err(e) = self.fs.file_open(&mut open.st, path, flags.bits() as u16, &mut []) {
+            self.files[idx] = None;
+            return Err(e);
+        }
+        Ok(FileId(idx as u8))
+    }
+
+    pub fn read(&mut self, id: FileId, buf: &mut [u8]) -> Result<usize> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        self.fs.file_read(&mut o.st, buf, o.barrier)
+    }
+
+    pub fn write(&mut self, id: FileId, data: &[u8]) -> Result<usize> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        self.fs.file_write(&mut o.st, data)?;
+        Ok(data.len())
+    }
+
+    pub fn seek(&mut self, id: FileId, to: SeekFrom) -> Result<u32> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        self.fs.file_seek(&mut o.st, to, o.barrier)
+    }
+
+    pub fn set_len(&mut self, id: FileId, len: u32) -> Result<()> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        self.fs.file_truncate(&mut o.st, len)
+    }
+
+    /// Makes one file's written data durable.
+    pub fn sync_file(&mut self, id: FileId) -> Result<()> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Sync)
+    }
+
+    /// Syncs and closes; the slot is free afterwards whether or not the sync worked (upstream `File::close`).
+    pub fn close(&mut self, id: FileId) -> Result<()> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        let r = self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Close);
+        self.files[usize::from(id.0)] = None;
+        r
+    }
+
+    /// Makes everything written so far durable: every open file and the device.
+    pub fn sync(&mut self) -> Result<()> {
+        for i in 0..N {
+            if self.files[i].is_some() {
+                self.sync_file(FileId(i as u8))?;
+            }
+        }
+        self.fs.dev.inner.sync()
+    }
+}

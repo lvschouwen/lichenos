@@ -477,6 +477,26 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
         }
     }
 
+    /// A filesystem that owns its storage (the slot API, `volume.rs`).
+    #[inline(never)]
+    pub fn new_owned(dev: S) -> Self {
+        let _ = Self::CACHE;
+        Fs {
+            dev: bd::Media::owned(dev),
+            rcache: Cache::new(),
+            la: Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 },
+            root: [NULL; 2],
+            gstate: GState::ZERO,
+            gdisk: GState::ZERO,
+            gdelta: GState::ZERO,
+            name_max: S::NAME_MAX as crate::NameLength,
+            flags: 0,
+            file_max: S::FILE_MAX,
+            attr_max: S::ATTR_MAX as u16,
+            slots: Self::FREE_SLOTS,
+        }
+    }
+
     /// Scan with a short device borrow and carry forward only validated state.
     #[inline(always)]
     pub fn discover(dev: &mut S) -> Result<MountedLayout> {
@@ -498,7 +518,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     pub fn from_layout(dev: &'s mut S, layout: MountedLayout) -> Self {
         let block_count = layout.block_count;
         Self {
-            dev: bd::Media { inner: dev, reports: 0, block_count },
+            dev: bd::Media { inner: bd::Held::Borrowed(dev), reports: 0, block_count },
             root: layout.root,
             file_max: layout.file_max,
             name_max: layout.name_max,

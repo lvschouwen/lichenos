@@ -2,6 +2,8 @@
 
 mod readonly;
 pub use readonly::{ReadOnlyDir, ReadOnlyFile, ReadOnlyFilesystem};
+mod volume;
+pub use volume::{FileId, Volume};
 
 use crate::blocks::BlockView;
 use crate::dir::{Bit, MDir, RecordKey};
@@ -111,7 +113,7 @@ impl<'s, S: Storage, const N: usize> Filesystem<'s, S, N> {
     /// Unmount, returning the storage. Open handles borrow the filesystem, so
     /// they are necessarily closed by now.
     pub fn unmount(self) -> &'s mut S {
-        self.fs.into_inner().dev.inner
+        self.fs.into_inner().dev.inner.into_borrowed()
     }
 
     #[inline]
@@ -344,7 +346,7 @@ impl<'s, S: Storage, const N: usize> Filesystem<'s, S, N> {
     pub fn shrink(self, block_count: u32) -> Result<&'s mut S> {
         let mut fs = self.fs.into_inner();
         fs.shrink(block_count)?;
-        Ok(fs.dev.inner)
+        Ok(fs.dev.inner.into_borrowed())
     }
 }
 
