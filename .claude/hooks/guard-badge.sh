@@ -71,6 +71,12 @@ if [ -n "$agent_id" ]; then
     while [[ $wcmd =~ $linkre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     killre=' --send "svckill [0-9]{1,5}" '
     while [[ $wcmd =~ $killre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #822/#631 (main 12-10): the sys-dev dev words `setting get <key>`, `setting set <key> <value>` (one plain token
+    # each, optional caps=<hex>) and `power off|reboot`; never on air, compiled out of prod. Whole quoted value only
+    setre=' --send "setting (get [A-Za-z0-9._-]{1,32}|set [A-Za-z0-9._-]{1,32} [A-Za-z0-9._-]{1,64})( caps=0x[0-9a-fA-F]{1,8})?" '
+    while [[ $wcmd =~ $setre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    powre=' --send "power (off|reboot)" '
+    while [[ $wcmd =~ $powre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
   fi
   if [ -n "$trusted2" ] && [[ $wcmd =~ $wrapper_re ]] && [ "${BASH_REMATCH[1]}" = "$trusted2" ]; then
     finish
