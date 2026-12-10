@@ -33,7 +33,7 @@ compile_error!("sys-dev and c6-link-bench both read UART0: build them as separat
 
 const RX_BURST: usize = 64;
 
-static RX: Global<LineAssembler> = Global::new(LineAssembler::new());
+static RX: Global<LineAssembler> = Global::new(LineAssembler::new_lenient_lead());
 
 /// Injected key events (#844) waiting for the input service's pump: 4 full batches.
 const INJECT_MAX: usize = 64;

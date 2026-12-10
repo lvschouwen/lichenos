@@ -66,10 +66,17 @@ pub struct LineAssembler<const N: usize = LINE_MAX> {
     len: usize,
     bad: Option<LineError>,
     ready: bool,
+    lenient_lead: bool,
 }
 impl<const N: usize> LineAssembler<N> {
     pub const fn new() -> Self {
-        Self { buf: [0; N], len: 0, bad: None, ready: false }
+        Self { buf: [0; N], len: 0, bad: None, ready: false, lenient_lead: false }
+    }
+    /// Like `new`, but non-printable bytes before the first printable byte of a line are dropped instead of
+    /// poisoning it (#849: stale UART bytes ahead of the first word of a dev console). Junk after the first
+    /// printable byte still poisons the line.
+    pub const fn new_lenient_lead() -> Self {
+        Self { buf: [0; N], len: 0, bad: None, ready: false, lenient_lead: true }
     }
     pub fn feed(&mut self, b: u8) -> Feed<'_> {
         if self.ready {
@@ -80,6 +87,7 @@ impl<const N: usize> LineAssembler<N> {
             b'\r' | b'\n' => return self.finish(),
             8 | 0x7f => self.len = self.len.saturating_sub(1),
             0x20..=0x7e => self.push(b),
+            _ if self.lenient_lead && self.len == 0 && self.bad.is_none() => {}
             _ => self.bad = self.bad.or(Some(LineError::NonPrintable)),
         }
         Feed::Pending
@@ -534,6 +542,27 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn lenient_lead_drops_leading_junk_only() {
+        let run = |bytes: &[u8]| {
+            let mut a = LineAssembler::<8>::new_lenient_lead();
+            let mut out = std::vec::Vec::new();
+            for &b in bytes {
+                match a.feed(b) {
+                    Feed::Pending => {}
+                    Feed::Line(l) => out.push(Ok(std::string::String::from(l))),
+                    Feed::Error(e) => out.push(Err(e)),
+                }
+            }
+            out
+        };
+        assert_eq!(run(b"\xff\x00\x01mem\n"), [Ok("mem".into())]);
+        assert_eq!(run(b"\r\n\x1bmem\r\nps\n"), [Ok("mem".into()), Ok("ps".into())]);
+        assert_eq!(run(b"m\x01em\nps\n"), [Err(LineError::NonPrintable), Ok("ps".into())]);
+        // the strict assembler still rejects the same first line
+        assert_eq!(lines(b"\xffmem\n"), [Err(LineError::NonPrintable)]);
     }
 
     #[test]
