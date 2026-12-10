@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::string::{String, ToString};
 use std::vec;
@@ -181,7 +181,7 @@ fn file_entry(b: &mut LfsBackend<'_, FileDisk, 4>, path: &str, size: u64, want: 
     Ok(Entry::File { size, seed: *seed })
 }
 
-fn c_tool(img: &PathBuf, verb: &str, input: &str) -> (bool, String) {
+fn c_tool(img: &Path, verb: &str, input: &str) -> (bool, String) {
     let tool = std::env::var("LICHEN_LFS_ORACLE").expect("LICHEN_LFS_ORACLE: run tools/lfs-oracle/run.sh");
     let mut child = Command::new(tool)
         .args([img.to_str().unwrap(), &BLOCKS.to_string(), verb])
@@ -196,7 +196,7 @@ fn c_tool(img: &PathBuf, verb: &str, input: &str) -> (bool, String) {
     (o.status.success(), text)
 }
 
-fn rust_session(img: &PathBuf, f: impl FnOnce(&mut LfsBackend<'_, FileDisk, 4>)) {
+fn rust_session(img: &Path, f: impl FnOnce(&mut LfsBackend<'_, FileDisk, 4>)) {
     let dev = FileDisk(std::fs::OpenOptions::new().read(true).write(true).open(img).unwrap());
     let mut token = MountToken::new();
     let mut b = LfsBackend::<FileDisk, 4>::mount(dev, &mut token).expect("Rust mounts the image");
