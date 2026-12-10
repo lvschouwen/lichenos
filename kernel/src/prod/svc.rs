@@ -118,9 +118,31 @@ pub(super) fn boot(k: &mut Kernel) {
     let sup = Supervisor::new(&table);
     let health = Gate::new(Health::for_supervisor(&sup), now_ms);
     set_svc(Svc { sup, health, withheld: false, storage_noted: false, table, bundle, room, stage: None, staged: None });
+    super::splash::begin();
     while let Some(s) = svc().and_then(|v| v.sup.next(now_ms())) {
         start_at_boot(k, s);
+        super::splash::poll();
     }
+}
+
+/// The boot splash's view (#846): supervised table entry `i` in table order, with its name and state; `None` past the
+/// last or without a table. Cold with the splash, its only caller.
+#[cfg(feature = "blk")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn progress(i: usize) -> Option<(&'static str, lichen_gfx::Prog)> {
+    use lichen_gfx::Prog;
+    let v = svc()?;
+    let sup = &v.sup;
+    let (_, key) = sup.services().nth(i)?;
+    let name = sup.index_of_service(key).and_then(|i| sup.at_index(i)).and_then(|(_, e)| v.table.get(e));
+    let p = if sup.failed(key) {
+        Prog::Failed
+    } else if sup.running(key) {
+        Prog::Up
+    } else {
+        Prog::Wait
+    };
+    Some((name.map_or("?", |e| e.name), p))
 }
 
 fn entry(s: &Start) -> Option<SysImage<'static>> {

@@ -313,7 +313,7 @@ impl Refresh {
     }
 }
 
-fn fill(fb: &mut impl Target, r: Rectangle, c: Rgb565) {
+pub(crate) fn fill(fb: &mut impl Target, r: Rectangle, c: Rgb565) {
     let _ = r.into_styled(PrimitiveStyle::with_fill(c)).draw(fb);
 }
 

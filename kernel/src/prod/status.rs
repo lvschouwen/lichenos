@@ -42,6 +42,11 @@ struct State {
     show_ms: u64,
     /// When to format and which cell to draw (lichen-gfx, host-tested).
     refresh: Refresh,
+    /// The boot step the splash found failed (#846), drawn on the diagnostics frame; `fail_n` 0: none.
+    #[cfg(feature = "blk")]
+    fail: [u8; lichen_gfx::NAME_MAX],
+    #[cfg(feature = "blk")]
+    fail_n: u8,
 }
 
 static STATE: Global<State> = Global::new(State {
@@ -55,6 +60,10 @@ static STATE: Global<State> = Global::new(State {
     crash: None,
     show_ms: 0,
     refresh: Refresh::new(),
+    #[cfg(feature = "blk")]
+    fail: [0; lichen_gfx::NAME_MAX],
+    #[cfg(feature = "blk")]
+    fail_n: 0,
 });
 
 /// The text on the glass per cell: a static of its own, all zero, so it stays in .bss (State's enums are not).
@@ -109,7 +118,35 @@ pub(super) fn init(cpu_mhz: Option<u32>, psram_bytes: Option<usize>, started: us
     s.psram_bytes = psram_bytes.map(|b| b as u32);
     s.started = started as u32;
     s.crash = lichen_kcore::crash::Record::decode(hw::rwdt::crash_store_read());
-    s.show_ms = now_ms() + SHOW_AFTER_MS;
+    // a step the splash found failed before this point shows the diagnostics frame at once
+    #[cfg(feature = "blk")]
+    let shown_at = if s.fail_n == 0 { SHOW_AFTER_MS } else { 0 };
+    #[cfg(not(feature = "blk"))]
+    let shown_at = SHOW_AFTER_MS;
+    s.show_ms = now_ms() + shown_at;
+}
+
+/// The boot splash found step `name` failed (#846): the diagnostics frame follows at once, with the name on it.
+#[cfg(feature = "blk")]
+pub(super) fn splash_failed(name: &str) {
+    let s = state();
+    let n = name.len().min(s.fail.len());
+    s.fail[..n].copy_from_slice(&name.as_bytes()[..n]);
+    s.fail_n = n as u8;
+    if s.show_ms != 0 {
+        s.show_ms = now_ms();
+    }
+}
+
+/// The failed step's mark over the status screen, when the splash named one.
+#[cfg(not(feature = "blk"))]
+fn mark_failed(_: &mut impl lichen_gfx::Target) {}
+#[cfg(feature = "blk")]
+fn mark_failed(f: &mut impl lichen_gfx::Target) {
+    let s = state();
+    if s.fail_n != 0 {
+        lichen_gfx::render_failed(f, core::str::from_utf8(&s.fail[..s.fail_n as usize]).unwrap_or("?"));
+    }
 }
 
 fn status(s: &State) -> Status<'static> {
@@ -144,6 +181,7 @@ pub(super) fn draw_whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
     let st = status(s);
     let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
     lichen_gfx::render_screen(&mut f, &st);
+    mark_failed(&mut f);
     if !f.commit() {
         return false;
     }
@@ -161,6 +199,11 @@ pub(super) fn poll() {
     let s = state();
     // gfx owns the display once it asked for a back buffer (#790); the kernel draws again only as the diagnostics frame
     if s.phase == Phase::Off {
+        return;
+    }
+    // the boot splash (#846) owns the glass until home's first frame, or until it hands over with a failed step
+    super::splash::poll();
+    if super::splash::active() {
         return;
     }
     // gfx owns the display once it asked for a back buffer; the kernel draws again, into the buffer on the glass, after
@@ -194,6 +237,7 @@ fn full(s: &mut State, fb: &mut hw::dma::ScanoutBuf, now: u64) {
     let st = status(s);
     let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
     lichen_gfx::render_screen(&mut f, &st);
+    mark_failed(&mut f);
     if !f.commit() {
         return off(s, "write-back failed");
     }
