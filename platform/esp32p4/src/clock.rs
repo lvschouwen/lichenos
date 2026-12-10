@@ -60,7 +60,7 @@ pub enum Error {
     PvtGap,
 }
 
-fn delay_us(us: u32) {
+pub(crate) fn delay_us(us: u32) {
     // SAFETY: ROM ets_delay_us.
     let f: extern "C" fn(u32) = unsafe { core::mem::transmute(ROM_DELAY_US) };
     f(us)
@@ -70,6 +70,8 @@ fn delay_us(us: u32) {
 const BLK_BIAS: (u8, u32) = (0x6A, 1 << 12);
 const BLK_DIG: (u8, u32) = (0x6D, 1 << 10);
 const BLK_CPLL: (u8, u32) = (0x67, 1 << 11);
+/// The SAR-ADC / temperature-sensor block (`I2C_SAR_ADC` 0x69, select bit 7 of ANA_CONF2).
+pub(crate) const BLK_SAR: (u8, u32) = (0x69, 1 << 7);
 
 unsafe fn i2c_wait() {
     while read32(I2C0_CTRL) & (1 << 25) != 0 {}
@@ -93,7 +95,7 @@ unsafe fn i2c_write(blk: (u8, u32), reg: u8, data: u8) {
     i2c_wait();
 }
 /// `REGI2C_WRITE_MASK(block, reg, msb, lsb, data)`
-unsafe fn i2c_write_mask(blk: (u8, u32), reg: u8, msb: u32, lsb: u32, data: u8) {
+pub(crate) unsafe fn i2c_write_mask(blk: (u8, u32), reg: u8, msb: u32, lsb: u32, data: u8) {
     let cur = i2c_read(blk, reg) as u32;
     let width = msb - lsb + 1;
     let mask = ((1u32 << width) - 1) << lsb;

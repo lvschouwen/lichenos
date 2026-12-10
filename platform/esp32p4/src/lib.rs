@@ -34,6 +34,7 @@ pub mod sdio;
 pub mod sdmmc;
 // #628: SYSTIMER comparator 2, the timer peripheral routed through the interrupt matrix.
 pub mod systimer_alarm;
+pub mod tsens;
 pub mod uart;
 
 // Stubs for #612.

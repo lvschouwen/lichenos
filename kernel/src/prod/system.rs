@@ -95,13 +95,14 @@ impl Host for Badge {
         }
     }
     fn health(&self) -> Health {
-        // Internal free, temperature and battery have no reader on v3 yet: 0 (the protocol's "no reading").
+        // Internal free and battery have no reader on v3 yet: 0 (the protocol's "no reading"). The die temperature is
+        // LP_TSENS (`temp`).
         Health {
             internal_free: 0,
             psram_free: crate::psram::stats().free as u32,
             procs: APPS.len() as u16,
             faults: FAULTS.load(Ordering::Relaxed),
-            temp_mc: 0,
+            temp_mc: super::temp::millicelsius(),
             battery_mv: 0,
             storage_degraded: super::svc::storage_degraded(),
         }
