@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 /// Raw 32-bit samples conditioned into one seed: 512 samples at the claimed 1 bit each is 512 bits of entropy, twice a
 /// 256-bit seed, as SP 800-90C asks of a conditioned source.
 pub const SEED_WORDS: usize = 512;
+/// Raw samples that must pass the continuous tests before the FIRST seed (SP 800-90B's start-up test); their words are
+/// discarded, never mixed into a seed. A source that is dead or stuck from power-up is refused before it seeds anything.
+pub const STARTUP_WORDS: usize = 1024;
 /// The most one request may ask for (the service's message size is far below it; the bound keeps a request short).
 pub const MAX_REQUEST: usize = 256;
 /// Bytes generated, or milliseconds, after which the generator reseeds.
@@ -48,11 +51,13 @@ pub struct Rng<S: Source> {
     seeded_at: u64,
     /// No seeding attempt before this time.
     retry_at: u64,
+    /// The start-up test passed since the last reset.
+    started: bool,
 }
 
 impl<S: Source> Rng<S> {
     pub const fn new(src: S) -> Self {
-        Rng { src, gen: None, bytes: 0, seeded_at: 0, retry_at: 0 }
+        Rng { src, gen: None, bytes: 0, seeded_at: 0, retry_at: 0, started: false }
     }
 
     pub fn source(&mut self) -> &mut S {
@@ -69,12 +74,14 @@ impl<S: Source> Rng<S> {
         self.gen = None;
         self.bytes = 0;
         self.retry_at = 0;
+        self.started = false;
     }
 
     /// Fill `out` (at most `MAX_REQUEST` bytes) at time `now` (ms, forward-moving). Never a partial or fallback fill: on `Err`
     /// `out` is left zeroed.
     pub fn fill(&mut self, out: &mut [u8], now: u64) -> Result<(), Error> {
         if out.len() > MAX_REQUEST {
+            wipe(out);
             return Err(Error::TooLarge);
         }
         let due = self.gen.is_none()
@@ -82,7 +89,7 @@ impl<S: Source> Rng<S> {
             || now.saturating_sub(self.seeded_at) >= RESEED_MS;
         if due {
             if let Err(e) = self.seed(now) {
-                out.fill(0);
+                wipe(out);
                 return Err(e);
             }
         }
@@ -102,7 +109,8 @@ impl<S: Source> Rng<S> {
         if now < self.retry_at {
             return Err(Error::Backoff);
         }
-        let mut digest = match self.collect() {
+        let batch = if self.started { self.collect() } else { self.startup().and_then(|()| self.collect()) };
+        let mut digest = match batch {
             Ok(d) => d,
             Err(e) => {
                 self.retry_at = now.saturating_add(RETRY_MS);
@@ -130,6 +138,17 @@ impl<S: Source> Rng<S> {
         wipe(&mut key);
         wipe(&mut old);
         wipe(&mut digest);
+        Ok(())
+    }
+
+    /// The start-up test: `STARTUP_WORDS` samples through the continuous tests, then thrown away.
+    fn startup(&mut self) -> Result<(), Error> {
+        let mut health = Health::new();
+        for _ in 0..STARTUP_WORDS {
+            let w = self.src.sample().map_err(Error::Source)?;
+            health.feed(w).map_err(Error::Health)?;
+        }
+        self.started = true;
         Ok(())
     }
 

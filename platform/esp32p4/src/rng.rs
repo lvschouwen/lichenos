@@ -32,8 +32,13 @@ const HP_RST_EN2: usize = HP_CLKRST + 0xC8;
 const LP_ADC: usize = 0x5012_7000;
 const LP_ADC_MEAS1_CTRL2: usize = LP_ADC + 0x0C;
 const LP_ADC_MEAS1_MUX: usize = LP_ADC + 0x10;
-const PMU_RF_PWC: usize = 0x5011_5000 + 0x15C;
 const LPPERI_CLK_EN: usize = 0x5012_0000;
+/// LP_SYSTEM_REG_RNG_CFG_REG: bit 9 RNG_SAR_ENABLE (default 0; neither IDF nor `enable_source` sets it, `set_sar_enable` is
+/// for the bench), bits 28..16 RNG_SAR_DATA, "debug rng sar sample cnt": a counter of the ADC samples the RNG took in.
+const RNG_CFG: usize = 0x5011_01C0;
+const RNG_SAR_ENABLE: u32 = 1 << 9;
+/// ADC_SAR1_DATA_STATUS_REG: the latest ADC1 conversion, bits 16..0 (the raw code, before the RNG's mixing).
+const ADC_SAR1_DATA_STATUS: usize = ADC + 0x40;
 
 /// What IDF writes (bootloader_random_esp32p4.c): attenuation 12 dB (3), channel 10, initial code 2166 (0x876), the ADC
 /// clock from XTAL undivided, SAR clock divider 15, a conversion every 100 controller clocks.
@@ -66,13 +71,82 @@ pub fn chip_major() -> u8 {
     major_from(unsafe { read32(EFUSE_RD_MAC_SYS_2) })
 }
 
-/// Bring the SAR ADC entropy source up (IDF `bootloader_random_enable`, same order). `delay_us` waits that long (the
-/// kernel's timebase). Core 0 only, once per boot, with the analog I2C master clock running (the clock bring-up has it on).
+/// The RNG's own count of ADC samples taken in (RNG_CFG bits 28..16, wraps at 13 bits). `RNG_DATA` is post-processed, so its
+/// statistics cannot show a dead ADC; this counter can: a live source's counter moves.
+pub fn sar_counter() -> u16 {
+    // SAFETY: a read of an LP system register, valid in M-mode.
+    ((unsafe { read32(RNG_CFG) } >> 16) & 0x1FFF) as u16
+}
+
+/// The latest raw ADC1 code (17 bits), the value the RNG's noise comes from, for the bench's 90B estimation.
+pub fn sar_raw() -> u32 {
+    // SAFETY: a read of the ADC's data status register, valid in M-mode once the ADC block is clocked.
+    unsafe { read32(ADC_SAR1_DATA_STATUS) & 0x1_FFFF }
+}
+
+/// Whether the counter moved between two reads (any change; it wraps).
+pub const fn advanced(before: u16, after: u16) -> bool {
+    before != after
+}
+
+/// The shortest window over which the counter is judged, in microseconds: long enough for several ADC samples at the
+/// configured trigger rate, short enough that a source that died is caught within a couple of seed batches.
+pub const LIVENESS_WINDOW_US: u64 = 1_000;
+
+/// Judges the sample counter over rolling windows of at least `LIVENESS_WINDOW_US`.
+#[derive(Clone, Copy, Debug)]
+pub struct Liveness {
+    count: u16,
+    at_us: u64,
+}
+
+impl Liveness {
+    pub const fn new() -> Self {
+        Liveness { count: 0, at_us: 0 }
+    }
+
+    /// Start a window now (the counter read `count` at `now_us`).
+    pub fn arm(&mut self, count: u16, now_us: u64) {
+        *self = Liveness { count, at_us: now_us };
+    }
+
+    /// The counter read `count` at `now_us`: inside the current window nothing can be said yet (true: the last verdict
+    /// stands); at the window's end the counter must have moved (false when it has not), and a new window starts.
+    pub fn judge(&mut self, count: u16, now_us: u64) -> bool {
+        if now_us.saturating_sub(self.at_us) < LIVENESS_WINDOW_US {
+            return true;
+        }
+        let ok = advanced(self.count, count);
+        self.arm(count, now_us);
+        ok
+    }
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Bench only (`rng-dump`): set or clear RNG_SAR_ENABLE, which IDF leaves at its default 0.
+///
+/// # Safety
+/// Core 0; a read-modify-write of one bit of RNG_CFG.
+pub unsafe fn set_sar_enable(on: bool) {
+    if on {
+        modify32(RNG_CFG, 0, RNG_SAR_ENABLE);
+    } else {
+        modify32(RNG_CFG, RNG_SAR_ENABLE, 0);
+    }
+}
+
+/// Bring the SAR ADC entropy source up (IDF `bootloader_random_enable`, same order). Core 0 only, once per boot, with the analog
+/// I2C master clock running (the clock bring-up has it on).
 ///
 /// # Safety
 /// Core 0, outside any trap, once per boot, on a chip for which `supported(chip_major())` holds: it writes the HP clock/reset
 /// block's ADC fields, the ADC and LP ADC controllers, the PMU's analog-I2C power bits and the SAR ADC's analog registers.
-pub unsafe fn enable_source(delay_us: &mut dyn FnMut(u32)) {
+pub unsafe fn enable_source() {
     // reset the ADC block, then clock it: the bus clock and the controller clock
     modify32(HP_RST_EN2, 0, 1 << 10);
     modify32(HP_RST_EN2, 1 << 10, 0);
@@ -82,11 +156,8 @@ pub unsafe fn enable_source(delay_us: &mut dyn FnMut(u32)) {
     modify32(PERI_CLK_CTRL22, 0x3 << 30, 0);
     modify32(ADC_CTRL, 0, 1 << 5);
     modify32(PERI_CLK_CTRL23, (0xFF << 1) | (0xFF << 9) | (0xFF << 17), 0);
-    // the analog I2C bus to the SAR ADC: reset mode, power the peripheral's I2C, release (`regi2c_ctrl_ll_i2c_sar_periph_enable`)
-    modify32(PMU_RF_PWC, 1 << 26, 0);
-    delay_us(1);
-    modify32(PMU_RF_PWC, 0, 1 << 27);
-    modify32(PMU_RF_PWC, 0, 1 << 26);
+    // the analog I2C bus to the SAR ADC (`regi2c_ctrl_ll_i2c_sar_periph_enable`): once per boot, shared with the temperature sensor
+    crate::sarbus::enable();
     // the analog I2C master's clock (ANALOG_CLOCK_ENABLE)
     modify32(LPPERI_CLK_EN, 0, 1 << 27);
     // SAR ADC analog side: DTEST 0, ENT 1 (adc_ll_regi2c_init), then the initial code (high nibble, low byte)
@@ -155,6 +226,26 @@ mod tests {
         // old contents of the other items stay, the item's own old bits go
         assert_eq!(patt_tab_set(0x00FF_FFFF, 1, 0), 0x00FF_FFFF & !(0x3F << 12));
         assert_eq!(patt_tab_set(0xFF00_0000, 0, v) >> 24, 0xFF, "bits above the table are not touched");
+    }
+
+    #[test]
+    fn a_counter_that_stays_put_is_a_dead_source() {
+        assert!(!advanced(5, 5));
+        assert!(advanced(5, 6));
+        assert!(advanced(0x1FFF, 0), "a wrap is movement");
+    }
+
+    #[test]
+    fn the_counter_is_judged_per_window_not_per_batch() {
+        let mut l = Liveness::new();
+        l.arm(100, 0);
+        assert!(l.judge(100, 10), "inside the window: no verdict yet, the last one stands");
+        assert!(l.judge(100, LIVENESS_WINDOW_US - 1));
+        assert!(!l.judge(100, LIVENESS_WINDOW_US), "a full window with no movement: dead");
+        // the window restarts at the verdict
+        assert!(l.judge(100, LIVENESS_WINDOW_US + 5));
+        assert!(l.judge(107, 2 * LIVENESS_WINDOW_US), "moved: alive");
+        assert!(!l.judge(107, 3 * LIVENESS_WINDOW_US));
     }
 
     #[test]

@@ -11,11 +11,14 @@ struct Fake {
     /// Fail the read after this many successes.
     fail_after: Option<u32>,
     reads: u32,
+    /// The liveness counter, and whether it moves during a batch.
+    counter_moves: bool,
+    batches: u32,
 }
 
 impl Fake {
     fn new() -> Self {
-        Fake { state: State::Up, next: 0x0102_0304, fail_after: None, reads: 0 }
+        Fake { state: State::Up, next: 0x0102_0304, fail_after: None, reads: 0, counter_moves: true, batches: 0 }
     }
 }
 
@@ -33,6 +36,10 @@ impl Host for Fake {
         self.reads += 1;
         self.next = self.next.wrapping_add(0x1111_1111);
         Ok(self.next)
+    }
+    fn batch_ok(&mut self) -> bool {
+        self.batches += 1;
+        self.counter_moves
     }
 }
 
@@ -106,4 +113,15 @@ fn malformed_requests_and_oneway_sends_are_refused() {
     let mut junk = [0xFFu8; MSG_MAX];
     assert!(matches!(s.call(id::ENTROPY, &c, &mut junk, 9, Moved::NONE, false), SvcOut::Fail(_)));
     assert_eq!(s.host().reads, 0);
+}
+
+#[test]
+fn a_source_whose_counter_does_not_move_gives_no_words() {
+    let mut s = EntropySvc::new(Fake::new());
+    s.host().counter_moves = false;
+    // the words may look random: that is why the counter, not the words, decides
+    assert_eq!(call(&mut s, RNG, &Request::Sample { words: 4 }).unwrap_err(), err::EIO);
+    assert_eq!(s.host().batches, 1);
+    s.host().counter_moves = true;
+    assert!(call(&mut s, RNG, &Request::Sample { words: 4 }).is_ok());
 }

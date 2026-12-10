@@ -13,10 +13,6 @@ const LPPERI_CLK_EN: usize = 0x5012_0000;
 const LPPERI_RESET_EN: usize = 0x5012_0008;
 const CK_EN_LP_TSENS: u32 = 1 << 17;
 const RST_EN_LP_TSENS: u32 = 1 << 18;
-/// PMU_RF_PWC_REG: bit 26 PERIF_I2C_RSTB (analog register bus out of reset), bit 27 XPD_PERIF_I2C (powered).
-const PMU_RF_PWC: usize = 0x5011_515C;
-const PERIF_I2C_RSTB: u32 = 1 << 26;
-const XPD_PERIF_I2C: u32 = 1 << 27;
 const TSENS: usize = 0x5012_F000;
 const CTRL: usize = TSENS;
 const WAKEUP_CTRL: usize = TSENS + 0x24;
@@ -35,10 +31,8 @@ pub fn init(range_reg: u8) {
     // SAFETY: LP/PMU registers of this chip written in the driver's order; nothing else in the kernel uses the
     // analog register bus after `clock::init`, and this runs on core 0 only.
     unsafe {
-        modify32(PMU_RF_PWC, PERIF_I2C_RSTB, 0);
-        delay_us(1);
-        modify32(PMU_RF_PWC, 0, XPD_PERIF_I2C);
-        modify32(PMU_RF_PWC, 0, PERIF_I2C_RSTB);
+        // the analog bus comes up once per boot, whoever asks first (the noise source shares it, #773)
+        crate::sarbus::enable();
         modify32(LPPERI_CLK_EN, 0, CK_EN_LP_TSENS);
         modify32(LPPERI_RESET_EN, 0, RST_EN_LP_TSENS);
         modify32(LPPERI_RESET_EN, RST_EN_LP_TSENS, 0);

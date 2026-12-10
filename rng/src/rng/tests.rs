@@ -56,16 +56,16 @@ fn the_seed_the_erasure_and_the_reseed_match_an_independent_computation() {
     r.fill(&mut a, 0).unwrap();
     assert_eq!(
         hex(&a),
-        "e688dc666385587c6bed30ec7f44bae37e591b20794b586b4efadfca91c20bc5fbe8028c91473792792841ef8e1a135e"
+        "1af527f3d499bacd48a70f5a1a5c9806c72d1d91d0a45330905538616640cb458b24b344e7a702ff9ed25cadcc2bd3b9"
     );
     let mut b = [0u8; 16];
     r.fill(&mut b, 10).unwrap();
-    assert_eq!(hex(&b), "50d25a2e933ac1325ee73512016246b3");
-    assert_eq!(r.source().drawn, SEED_WORDS, "no reseed yet");
+    assert_eq!(hex(&b), "0f789fa5308e4f62ab88703a99838d78");
+    assert_eq!(r.source().drawn, STARTUP_WORDS + SEED_WORDS, "no reseed yet");
     let mut c = [0u8; 8];
     r.fill(&mut c, RESEED_MS).unwrap();
-    assert_eq!(hex(&c), "9a6e818b6c3a27e0");
-    assert_eq!(r.source().drawn, 2 * SEED_WORDS);
+    assert_eq!(hex(&c), "82cf88f5c5c06879");
+    assert_eq!(r.source().drawn, STARTUP_WORDS + 2 * SEED_WORDS, "the start-up test runs once");
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn a_stuck_or_biased_source_never_seeds() {
     let mut out = [0u8; 16];
     assert_eq!(r.fill(&mut out, 0), Err(Error::Health(HealthError::Repetition)));
     assert!(!r.is_seeded());
-    assert!(r.source().drawn < SEED_WORDS, "stopped at the first failing sample, no batch used");
+    assert!(r.source().drawn < STARTUP_WORDS, "stopped at the first failing sample, in the start-up test");
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn the_byte_budget_forces_a_reseed_and_outputs_never_repeat() {
             seen.push(buf[..32].try_into().unwrap());
         }
     }
-    assert_eq!(r.source().drawn, 2 * SEED_WORDS, "exactly one reseed past the budget");
+    assert_eq!(r.source().drawn, STARTUP_WORDS + 2 * SEED_WORDS, "exactly one reseed past the budget");
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), 64);
@@ -146,7 +146,44 @@ fn an_oversized_request_is_refused_and_a_reset_seeds_anew() {
     assert!(!r.is_seeded());
     r.fill(&mut b, 0).unwrap();
     assert_ne!(a, b);
-    assert_eq!(r.source().drawn, 2 * SEED_WORDS);
+    assert_eq!(r.source().drawn, 2 * (STARTUP_WORDS + SEED_WORDS), "a reset starts over, the start-up test included");
     // an empty request is fine and costs nothing once seeded
     r.fill(&mut [], 0).unwrap();
+}
+
+#[test]
+fn a_source_that_goes_stuck_after_the_startup_window_never_seeds() {
+    // good for the whole start-up test, then stuck for the seed batch: the batch is refused, nothing is seeded
+    struct Late(Lcg, usize);
+    impl Source for Late {
+        fn sample(&mut self) -> Result<u32, SourceError> {
+            self.1 += 1;
+            if self.1 > STARTUP_WORDS + 100 {
+                self.0.stuck = Some(1);
+            }
+            self.0.sample()
+        }
+    }
+    let mut r = Rng::new(Late(Lcg::new(), 0));
+    let mut out = [0xAAu8; 8];
+    assert_eq!(r.fill(&mut out, 0), Err(Error::Health(HealthError::Repetition)));
+    assert_eq!(out, [0; 8]);
+    assert!(!r.is_seeded());
+}
+
+#[test]
+fn a_source_stuck_from_power_up_fails_the_startup_test_before_any_seed_word_is_used() {
+    let mut s = Lcg::new();
+    s.stuck = Some(3);
+    let mut r = Rng::new(s);
+    assert_eq!(r.fill(&mut [0u8; 8], 0), Err(Error::Health(HealthError::Repetition)));
+    assert!(r.source().drawn < STARTUP_WORDS);
+}
+
+#[test]
+fn an_oversized_request_leaves_no_bytes_behind() {
+    let mut r = Rng::new(Lcg::new());
+    let mut big = [0xAAu8; MAX_REQUEST + 1];
+    assert_eq!(r.fill(&mut big, 0), Err(Error::TooLarge));
+    assert!(big.iter().all(|&b| b == 0));
 }

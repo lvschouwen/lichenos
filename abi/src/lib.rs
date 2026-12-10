@@ -176,6 +176,15 @@ pub mod rogue {
     pub const SHM_SURFACE: usize = 1_036_800;
 }
 
+/// Overwrite `buf` with zeros in a way the optimiser may not drop: for buffers that held secret material or raw entropy (#773).
+pub fn wipe(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference to one byte; the volatile store only keeps it from being elided.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Longest WRITE the kernel accepts in one call.
 pub const WRITE_MAX: usize = 256;
 

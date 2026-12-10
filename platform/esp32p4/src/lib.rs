@@ -28,6 +28,7 @@ pub mod mmio;
 pub mod psram;
 // #773: the hardware noise source behind the entropy service.
 pub mod rng;
+pub mod sarbus;
 // The RTC watchdog after the boot stage's handover (#615).
 pub mod rwdt;
 // #722: the SDMMC host core (both slots) and SDIO to the C6 on slot 1; #630: the SD card on slot 0.

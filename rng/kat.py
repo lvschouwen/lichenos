@@ -35,16 +35,17 @@ def stream(key, n):
 x = 1
 
 
-def words():
+def words(n=512):
     global x
     ws = []
-    for _ in range(512):
+    for _ in range(n):
         x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
         ws.append(x)
     return hashlib.sha256(b"".join(struct.pack("<I", w) for w in ws)).digest()
 
 
 print(stream(bytes(32), 32).hex())
+words(1024)  # the start-up test draws 1024 samples and discards them (lichen-rng STARTUP_WORDS)
 key = hashlib.sha256(b"lichen-rng v1 seed" + b"\x00" + words()).digest()
 s = stream(key, 80)
 print("48 bytes:", s[:48].hex())

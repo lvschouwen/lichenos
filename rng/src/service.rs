@@ -36,22 +36,15 @@ impl<S: Source> Service<S> {
         self.rng.source()
     }
 
-    pub fn closed(&mut self, badge: u32) {
-        self.quota.forget(badge);
-    }
-
-    pub fn lost(&mut self) {
-        self.quota.forget_all();
-    }
-
-    /// Fill `out` (1..=`MAX_BYTES` bytes) for connection `badge` at `now` (ms). The quota is charged first, so a client
+    /// Fill `out` (1..=`MAX_BYTES` bytes) for the process `pid` (the kernel-attested, generation-qualified pid of the caller,
+    /// not a connection id: closing and reopening connections buys no fresh allowance) at `now` (ms). The quota is charged first, so a client
     /// cannot make the generator reseed (a few ms of raw sampling) faster than its allowance. On `Err` `out` is zeroed.
-    pub fn bytes(&mut self, badge: u32, out: &mut [u8], now: u64) -> Result<(), Fail> {
+    pub fn bytes(&mut self, pid: u32, out: &mut [u8], now: u64) -> Result<(), Fail> {
         if out.is_empty() || out.len() > MAX_BYTES {
             out.fill(0);
             return Err(Fail::Invalid);
         }
-        if !self.quota.take(badge, out.len() as u32, now) {
+        if !self.quota.take(pid, out.len() as u32, now) {
             out.fill(0);
             return Err(Fail::Again);
         }
@@ -132,11 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_connection_starts_over_with_a_full_allowance() {
+    fn the_allowance_belongs_to_the_process_not_to_its_connections() {
+        // there is no per-connection call at all: the same pid keeps one allowance however many connections it opens and closes
         let mut s = svc();
         let mut b = [0u8; MAX_BYTES];
         while s.bytes(1, &mut b, 0).is_ok() {}
-        s.closed(1);
-        assert_eq!(s.bytes(1, &mut b, 0), Ok(()));
+        assert_eq!(s.bytes(1, &mut b, 0), Err(Fail::Again));
     }
 }

@@ -27,9 +27,12 @@ struct Source {
     chip_major: u8,
     /// `timebase::now_us` of the last register read: the next may not come sooner than `MIN_READ_INTERVAL_US` after it.
     last_read_us: u64,
+    /// The sample counter judged over rolling windows: a source whose ADC stopped is caught here (the words cannot show it).
+    live: rng::Liveness,
 }
 
-static SRC: Global<Source> = Global::new(Source { state: State::Down, chip_major: 0, last_read_us: 0 });
+static SRC: Global<Source> =
+    Global::new(Source { state: State::Down, chip_major: 0, last_read_us: 0, live: rng::Liveness::new() });
 
 fn src() -> &'static mut Source {
     // SAFETY: core 0's serve loop and router only, outside any trap; every caller ends its borrow before the next.
@@ -41,31 +44,58 @@ fn wait_us(us: u64) {
     while crate::timebase::now_us() < end {}
 }
 
-/// One raw register read, at least the source's minimum interval after the last.
-fn paced_read(s: &mut Source) -> u32 {
+/// Wait out the source's minimum interval since the last register read.
+fn pace(s: &mut Source) {
     let now = crate::timebase::now_us();
     let ready = s.last_read_us + rng::MIN_READ_INTERVAL_US as u64;
     if now < ready {
         wait_us(ready - now);
     }
     s.last_read_us = crate::timebase::now_us();
+}
+
+/// One raw register read, at least the source's minimum interval after the last.
+fn paced_read(s: &mut Source) -> u32 {
+    pace(s);
     // SAFETY: a read of an LP system register, valid in M-mode.
     unsafe { rng::read_word() }
 }
 
-/// The bring-up, once: the chip check, then the source.
-fn bring_up(s: &mut Source) {
+/// The hardware bring-up, once: the chip check, then the source. False: the chip is not the verified revision (nothing was touched).
+fn enable_hw(s: &mut Source) -> bool {
     s.chip_major = rng::chip_major();
     if !rng::supported(s.chip_major) {
         s.state = State::Failed;
-        kprintln!("entropy: chip major {} not verified: source off", s.chip_major);
-        return;
+        // short texts: a cold function's format strings still sit in the loaded image's read-only data (see blkdrv)
+        kprintln!("entropy: off chip {}", s.chip_major);
+        return false;
     }
     // SAFETY: core 0, outside any trap, once per boot (`poll` runs it from `Down` only), on the verified revision; the
     // clock bring-up left the analog I2C master running.
-    unsafe { rng::enable_source(&mut |us| wait_us(us as u64)) };
-    s.state = State::Up;
-    kprintln!("entropy: source up (chip major {})", s.chip_major);
+    unsafe { rng::enable_source() };
+    true
+}
+
+/// After the hardware is up: the source counts as `Up` only if its sample counter moves. RNG_DATA is post-processed (pseudo-random
+/// without the ADC), so this, not the words, is what shows a dead source (review H1).
+fn go_live(s: &mut Source) {
+    let c0 = rng::sar_counter();
+    wait_us(2_000);
+    let c1 = rng::sar_counter();
+    if rng::advanced(c0, c1) {
+        s.live.arm(c1, crate::timebase::now_us());
+        s.state = State::Up;
+        kprintln!("entropy: up {} {}>{}", s.chip_major, c0, c1);
+    } else {
+        s.state = State::Failed;
+        kprintln!("entropy: off sar {}", c0);
+    }
+}
+
+fn bring_up(s: &mut Source) {
+    if enable_hw(s) {
+        go_live(s);
+    }
 }
 
 /// One serve pass: the bring-up when due, the raw dump when the bench image has one.
@@ -97,6 +127,10 @@ impl Host for Board {
         }
         Ok(paced_read(s))
     }
+    fn batch_ok(&mut self) -> bool {
+        let s = src();
+        s.live.judge(rng::sar_counter(), crate::timebase::now_us())
+    }
 }
 
 static SVC: Global<EntropySvc<Board>> = Global::new(EntropySvc::new(Board));
@@ -106,66 +140,116 @@ pub(super) fn svc() -> &'static mut EntropySvc<Board> {
     unsafe { SVC.get() }
 }
 
-/// The raw dump (bench image `sd-`-like profile `rng-dump`): `rngdump A` lines are the register before the source is up,
-/// `rngdump B` after; 8 words a line, hex, little-endian values as read. One chunk per serve pass, so the serve loop's other
-/// work (the health window, the display) goes on; the dump ends with `rngdump end`.
+/// The raw dump (bench image `rng-dump`), in phases, all on the console, one chunk per serve pass so the serve loop's other work
+/// goes on. ENTROPY stays `Down` for the whole dump (the rng process gets no samples while the bench measures), and goes `Up` (or
+/// `Failed`) only at its end.
+/// - `A`: words with the source NOT brought up: the register alone (what a boot without our bring-up would give).
+/// - `B`: the bring-up done, `RNG_SAR_ENABLE` clear (what prod runs). `rngdump B c=<sar counter>` heads each line of 8 words.
+/// - `S1`: raw ADC1 codes with the sample counter, `<counter> <code>` pairs, for SP 800-90B on the codes themselves.
+/// - `C`, `S2`: the same with `RNG_SAR_ENABLE` set, to see whether that bit changes the stream or the counter.
+/// All values are hex; the dump ends with `rngdump end`.
 #[cfg(feature = "rng-dump")]
 mod rng_dump {
     use super::*;
 
-    /// Words per phase (512 KiB): a stream long enough for the SP 800-90B estimators on 32-bit samples.
-    const WORDS: u32 = 131_072;
+    /// Wait until the line just printed has left the UART. The console's ring buffer is small and a dump line is long: without
+    /// this the dump outruns 115200 baud, the ring overflows and bytes are lost (the f4d466e9 bench run). A line takes about
+    /// 9 ms, so the whole dump is minutes: that is the price of a capture that survives.
+    fn sent() {
+        crate::platform::flush();
+    }
+
+    /// Words (or pairs) per phase: 256 KiB of words, long enough for the SP 800-90B estimators on 32-bit samples.
+    const WORDS: u32 = 65_536;
     const PER_PASS: u32 = 32;
 
-    static DONE: Global<(u8, u32)> = Global::new((0, 0));
+    /// (phase, done in the phase, hardware enabled).
+    static ST: Global<(u8, u32, bool)> = Global::new((0, 0, false));
+
+    fn words_line(s: &mut Source, tag: char) {
+        let mut w = [0u32; 8];
+        for x in w.iter_mut() {
+            *x = paced_read(s);
+        }
+        kprintln!(
+            "rngdump {} c={:04x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+            tag,
+            rng::sar_counter(),
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
+            w[5],
+            w[6],
+            w[7]
+        );
+        sent();
+    }
+
+    fn pairs_line(s: &mut Source, tag: &str) {
+        let mut p = [(0u16, 0u32); 8];
+        for x in p.iter_mut() {
+            pace(s);
+            *x = (rng::sar_counter(), rng::sar_raw());
+        }
+        kprintln!(
+            "rngdump {} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x} {:04x}:{:05x}",
+            tag,
+            p[0].0, p[0].1, p[1].0, p[1].1, p[2].0, p[2].1, p[3].0, p[3].1,
+            p[4].0, p[4].1, p[5].0, p[5].1, p[6].0, p[6].1, p[7].0, p[7].1
+        );
+        sent();
+    }
 
     /// True while the dump owns this pass.
     pub(super) fn poll(s: &mut Source) -> bool {
         // SAFETY: core 0's serve loop only, like `src`.
-        let (phase, n) = unsafe { DONE.get() };
+        let (phase, n, hw) = unsafe { ST.get() };
+        // phases 0 A words, 1 bring-up, 2 B words, 3 S1, 4 bit 9 on, 5 C words, 6 S2, 7 end
         match *phase {
-            0 | 2 => {
+            0 | 2 | 3 | 5 | 6 => {
                 if *n == 0 {
-                    kprintln!("rngdump begin phase {} words {}", if *phase == 0 { 'A' } else { 'B' }, WORDS);
+                    kprintln!("rngdump begin phase {} count {}", *phase, WORDS);
+                    sent();
                 }
                 for _ in 0..PER_PASS / 8 {
-                    let mut w = [0u32; 8];
-                    for x in w.iter_mut() {
-                        *x = paced_read(s);
+                    match *phase {
+                        0 => words_line(s, 'A'),
+                        2 => words_line(s, 'B'),
+                        3 => pairs_line(s, "S1"),
+                        5 => words_line(s, 'C'),
+                        _ => pairs_line(s, "S2"),
                     }
-                    kprintln!(
-                        "rngdump {} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
-                        if *phase == 0 { 'A' } else { 'B' },
-                        w[0],
-                        w[1],
-                        w[2],
-                        w[3],
-                        w[4],
-                        w[5],
-                        w[6],
-                        w[7]
-                    );
                 }
                 *n += PER_PASS;
                 if *n >= WORDS {
                     (*phase, *n) = (*phase + 1, 0);
                 }
-                true
             }
             1 => {
-                // the source comes up between the phases, then settles before the second one
-                bring_up(s);
+                *hw = enable_hw(s);
                 wait_us(100_000);
-                *phase = 2;
-                true
+                *phase = if *hw { 2 } else { 7 };
             }
-            _ => {
-                if *phase == 3 {
-                    kprintln!("rngdump end");
-                    *phase = 4;
+            4 => {
+                // SAFETY: core 0; one bit of RNG_CFG, bench image only.
+                unsafe { rng::set_sar_enable(true) };
+                wait_us(100_000);
+                *phase = 5;
+            }
+            7 => {
+                // SAFETY: as above: the bit goes back to its default before the source is offered to the rng process.
+                unsafe { rng::set_sar_enable(false) };
+                if *hw {
+                    go_live(s);
                 }
-                false
+                kprintln!("rngdump end");
+                sent();
+                *phase = 8;
             }
+            _ => return false,
         }
+        true
     }
 }

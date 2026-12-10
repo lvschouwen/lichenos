@@ -38,7 +38,7 @@ impl<O: Os> Random<O> {
     pub fn fill(&mut self, buf: &mut [u8]) -> Result<()> {
         let r = self.fill_inner(buf);
         if r.is_err() {
-            buf.fill(0);
+            crate::abi::wipe(buf);
         }
         r
     }
@@ -58,7 +58,7 @@ impl<O: Os> Random<O> {
                 Err(e) => Err(e),
             };
             // the reply buffer held the bytes: it does not outlive the call
-            b.fill(0);
+            crate::abi::wipe(&mut b);
             out?;
         }
         Ok(())

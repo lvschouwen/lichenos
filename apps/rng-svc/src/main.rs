@@ -8,11 +8,12 @@
 //! - It stays up whatever the source does: no entropy yet, a failed source or a seeding that cannot be had answer EAGAIN or
 //!   EIO per request, so the health window (#783) sees a running service. It never answers with bytes that did not come
 //!   from a seeded generator, and no secret is ever logged.
-//! - Clients are told apart by the kernel-attested IPC badge, never by anything in a message.
+//! - Clients are told apart by the kernel-attested pid of the caller, never by anything in a message, and the quota stays with the pid
+//!   across connections closing and opening.
 #![no_std]
 #![no_main]
 
-use abi::kobj::{recv, IpcDesc};
+use abi::kobj::IpcDesc;
 use abi::msg::{self, Header, MSG_MAX};
 use abi::svc::{entropy, id, rng};
 use core::cell::{Cell, UnsafeCell};
@@ -94,16 +95,22 @@ impl Wire {
             }
         }
         let got = buf.get(..d.out_len as usize).and_then(|m| msg::decode::<entropy::Reply>(m).ok());
-        let Some((h, Ok(entropy::Reply::Words { data }))) = got else { return Err(SourceError::Unavailable) };
-        // a reply to another request, or a short batch, is no batch: the generator must never see a word twice or a guess
-        if h.txn != self.txn || data.len() != self.words.len() * 4 {
-            return Err(SourceError::Unavailable);
-        }
-        for (w, c) in self.words.iter_mut().zip(data.as_chunks::<4>().0) {
-            *w = u32::from_le_bytes(*c);
-        }
-        self.next = 0;
-        Ok(())
+        let r = match got {
+            // a reply to another request, or a short batch, is no batch: the generator must never see a word twice or a guess
+            Some((h, Ok(entropy::Reply::Words { data })))
+                if h.txn == self.txn && data.len() == self.words.len() * 4 =>
+            {
+                for (w, c) in self.words.iter_mut().zip(data.as_chunks::<4>().0) {
+                    *w = u32::from_le_bytes(*c);
+                }
+                self.next = 0;
+                Ok(())
+            }
+            _ => Err(SourceError::Unavailable),
+        };
+        // the raw words stay in no buffer but the batch, which `sample` clears word by word
+        abi::wipe(&mut buf);
+        r
     }
 }
 
@@ -162,13 +169,8 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
 
 /// One wake of the serve loop: a request to answer, or a notice of the kernel.
 fn serve(svc: &mut Service<Wire>, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
-    if d.out_flags & recv::PEER_CLOSED != 0 {
-        svc.closed(d.out_badge);
-    }
-    if d.out_flags & recv::PEER_LOST != 0 {
-        // the lost notices name no connection: every client starts afresh
-        svc.lost();
-    }
+    // Allowances belong to the caller's pid (kernel-attested, generation-qualified), not to a connection: the notices that a
+    // connection closed or was lost change nothing here, and a client cannot get a fresh allowance by reconnecting.
     if d.out_handle != 0 {
         // a request carries no handle: close what came, so a client cannot fill this table
         abi::handle_close(d.out_handle as usize);
@@ -180,7 +182,7 @@ fn serve(svc: &mut Service<Wire>, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
     let mut r = IpcDesc { send_ptr: buf.as_ptr() as u32, send_len: n as u32, reply: d.out_reply, ..IpcDesc::default() };
     reply(&mut r);
     // what was answered stays in no buffer of ours
-    buf.fill(0);
+    abi::wipe(buf);
 }
 
 /// An error reply for the request in `buf[..len]`.
@@ -205,7 +207,7 @@ fn answer(svc: &mut Service<Wire>, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) -> usiz
         }
         rng::Request::Bytes { len } => {
             let out = &mut bytes[..len as usize];
-            match svc.bytes(d.out_badge, out, now_ms()) {
+            match svc.bytes(d.out_pid, out, now_ms()) {
                 Ok(()) => rng::Reply::Bytes { data: out },
                 Err(f) => {
                     let code = match f {
@@ -219,6 +221,6 @@ fn answer(svc: &mut Service<Wire>, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) -> usiz
         }
     };
     let n = msg::encode_at(&rep, h.version, h.txn, buf).unwrap_or(0);
-    bytes.fill(0);
+    abi::wipe(&mut bytes);
     n
 }

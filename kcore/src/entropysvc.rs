@@ -30,6 +30,11 @@ pub trait Host {
     fn info(&self) -> Info;
     /// One raw word of the source (the host waits out the source's minimum read interval).
     fn sample(&mut self) -> Result<u32, ReadError>;
+    /// Called after a batch of reads: whether the source is taking in fresh noise (its liveness counter moves). `RNG_DATA` is
+    /// post-processed and looks random whether or not the ADC runs, so the words themselves cannot tell: a batch from a
+    /// source that did not move is refused (#773, review H1). The host judges over windows long enough for the counter to
+    /// move, not per batch.
+    fn batch_ok(&mut self) -> bool;
 }
 
 pub struct EntropySvc<H: Host> {
@@ -54,7 +59,17 @@ impl<H: Host> EntropySvc<H> {
         }
         let n = words as usize * 4;
         for chunk in out[..n].as_chunks_mut::<4>().0 {
-            *chunk = self.host.sample().map_err(|_| err::EIO)?.to_le_bytes();
+            match self.host.sample() {
+                Ok(w) => *chunk = w.to_le_bytes(),
+                Err(_) => {
+                    lichen_abi::wipe(out);
+                    return Err(err::EIO);
+                }
+            }
+        }
+        if !self.host.batch_ok() {
+            lichen_abi::wipe(out);
+            return Err(err::EIO);
         }
         Ok(n)
     }
@@ -99,7 +114,10 @@ impl<H: Host> Services for EntropySvc<H> {
             Ok(Some(n)) => Reply::Words { data: &words[..n] },
             Err(e) => return SvcOut::Fail(e),
         };
-        match encode_at(&rep, h.version, h.txn, buf) {
+        let r = encode_at(&rep, h.version, h.txn, buf);
+        // the raw words live on in no buffer of ours but the reply
+        lichen_abi::wipe(&mut words);
+        match r {
             Ok(n) => SvcOut::Reply { len: n as u32, give: Moved::NONE },
             Err(_) => SvcOut::Fail(err::EINVAL),
         }
