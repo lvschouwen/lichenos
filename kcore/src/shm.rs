@@ -38,7 +38,7 @@ pub const OBJECTS: usize = 16;
 /// bytes are capped at a quarter of the system total (`create_begin`).
 pub const RESERVE_OBJECTS: usize = 4;
 pub const RESERVE_BYTES: u32 = 2 << 20;
-/// The most one System-origin process may create (its grant is cut to it): bounds the inline zeroing of one block.
+/// The largest block a System-origin process may create: bounds the inline zeroing of one block (its total is its grant).
 pub const SYSTEM_PROC_MAX: u32 = 2 << 20;
 // palloc's kernel blocks (the SHM objects' blocks) must cover the table and a few kernel blocks of the kernel's own
 const _: () =
@@ -246,9 +246,12 @@ impl<const P: usize> Shm<P> {
         if owner >= P || len == 0 || len > OBJECT_MAX {
             return Err(err::EINVAL);
         }
-        // a System-origin creator is held to its own ceiling (bounds one block's inline zeroing); the others to their
-        // grant, and neither may eat into what the System keeps (`RESERVE_*`)
-        let max = if system { max.min(SYSTEM_PROC_MAX) } else { max };
+        // everyone is held to its grant; a System-origin creator's blocks also to its ceiling (bounds one block's
+        // inline zeroing, not the total: gfx makes a surface per core app); only the System may eat into what it keeps
+        // (`RESERVE_*`)
+        if system && len.next_power_of_two().max(PAGE) > SYSTEM_PROC_MAX {
+            return Err(err::ENOMEM);
+        }
         let (room, slots) = if system {
             (sys_max, OBJECTS)
         } else {

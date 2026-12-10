@@ -726,6 +726,21 @@ fn sd_apps_fill_to_the_reserve_and_stop_while_the_system_still_gets_its_surface(
     assert!(begin(&mut w, 0, 2 << 20, u32::MAX, sys).is_ok());
 }
 
+/// The System ceiling bounds one block, not a process's total: gfx makes every core app's full-screen surface, so with
+/// its 4 MiB grant it holds Home's, Settings' and Status' at once (the third failed ENOMEM on the badge at 3b5f24c7),
+/// and its grant still stops the fifth.
+#[test]
+fn the_system_ceiling_is_per_block_so_gfx_holds_a_surface_per_core_app() {
+    let mut w = W::new();
+    let sys = 8 << 20;
+    for i in 0..4u32 {
+        let b = begin(&mut w, 0, 1_036_800, 4 << 20, sys).unwrap_or_else(|e| panic!("surface {i}: {e}"));
+        assert_eq!(w.o.shm.create_finish(0, Ok((PS0 + i * (1 << 20), 0)), &mut w.h), Finish::Created(b.handle));
+    }
+    assert_eq!(w.o.shm.usage(0).bytes, 4 << 20);
+    assert_eq!(begin(&mut w, 0, PAGE, 4 << 20, sys), Err(err::ENOMEM), "the grant is still the total");
+}
+
 /// Processes cannot fill the object table past the System's reserve either: SD creators stop 4 short, the System can
 /// still take those 4.
 #[test]
