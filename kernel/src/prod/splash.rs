@@ -97,7 +97,8 @@ mod off {
     pub(in crate::prod) fn active() -> bool {
         false
     }
+    pub(in crate::prod) fn begin() {}
     pub(in crate::prod) fn poll() {}
 }
 #[cfg(not(feature = "blk"))]
-pub(super) use off::{active, poll};
+pub(super) use off::{active, begin, poll};
