@@ -467,18 +467,24 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   fi
 done
 # The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
-# prod's is exactly three entries, the gfx service, the fs service (#630) then Home (#787; 84-byte entries: 12 + 252 = 264 bytes,
-# count 3, names gfx-svc, fs-svc and Home, roles service, service and core app, no stand-in).
+# prod's is exactly five entries (84 bytes each after the 12-byte header: 432 bytes, count 5): the gfx service, the fs
+# service (#630), then the core apps Home (#787), Settings and Status (#822); roles service (1) or core app (0), no stand-in.
 if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
   echo "the empty system image table is not empty" >&2
   exit 1
 fi
-if [ "$(stat -c %s target/lichen/esp32p4/sysimg-prod.bin)" -ne 264 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-prod.bin) <(printf 'LSIT\1\0\3\0') ||
-  ! cmp -s <(head -c 19 target/lichen/esp32p4/sysimg-prod.bin | tail -c 7) <(printf 'gfx-svc') ||
-  ! cmp -s <(head -c 102 target/lichen/esp32p4/sysimg-prod.bin | tail -c 6) <(printf 'fs-svc') ||
-  ! cmp -s <(tail -c 84 target/lichen/esp32p4/sysimg-prod.bin | head -c 4) <(printf 'Home') ||
-  [ "$(od -An -tu1 -j68 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')$(od -An -tu1 -j152 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')$(od -An -tu1 -j236 -N1 target/lichen/esp32p4/sysimg-prod.bin | tr -d ' ')" != 110 ]; then
-  echo "the prod system image table is not the gfx service, the fs service, then Home" >&2
+prod_table=target/lichen/esp32p4/sysimg-prod.bin
+prod_ok=1
+if [ "$(stat -c %s $prod_table)" -ne 432 ] || ! cmp -s <(head -c 8 $prod_table) <(printf 'LSIT\1\0\5\0'); then prod_ok=0; fi
+k=0
+for want in gfx-svc:1 fs-svc:1 Home:0 Settings:0 Status:0; do
+  off=$((12 + 84 * k)); name=${want%:*}; role=${want#*:}
+  if ! cmp -s <(tail -c +$((off + 1)) $prod_table | head -c $((${#name} + 1))) <(printf '%s\0' "$name") ||
+    [ "$(od -An -tu1 -j$((off + 56)) -N1 $prod_table | tr -d ' ')" != "$role" ]; then prod_ok=0; fi
+  k=$((k + 1))
+done
+if [ $prod_ok -ne 1 ]; then
+  echo "the prod system image table is not gfx-svc, fs-svc, then the core apps Home, Settings and Status" >&2
   exit 1
 fi
 # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
