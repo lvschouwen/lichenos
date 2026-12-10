@@ -81,8 +81,8 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - **History (owner 12-07):** v3 lanes never edited the v2/v1 trees; since #776 those trees are gone from the active line and live on `legacy/v2` and `legacy/v1`.
 - The Rust line is `main` (#776, 12-08; repo `lvschouwen/lichenos`). Branch `v3` is deleted: never push to it. Lane branches
   are pushed to origin as backups (`feat/<issue>-*`); rewritten branches are backed up as `backup/<issue>-<sha>` (no force push).
-- Slots: wt-1 #782 lane C (impl-782a; #792 next), wt-2 #791 (impl-783), wt-4 #790 (impl-632a), wt-12 #736 (impl-736), wt-9 #630 (paused, PRESERVE), wt-6 firmware-bench build slot (claim 746); the rest are detached
-  and free. Run `recover.sh` for the live map.
+- Slots (12-10): wt-1 #831 fault bench (impl-831), wt-3 #836 (impl-834), wt-4 #840 (impl-840), wt-6 #822 (impl-822), wt-9 old #630 (PRESERVE, read-only); the rest are detached
+  and free. Bench holder: firmware-bench-4. Run `recover.sh` for the live map.
 - Main merges a lane whose slot has a running agent from a copy in a free slot (`checkout -B merge/<n> <tip>`, rebase onto
   origin/main, gate, push `HEAD:main`). Release a slot with `agent-wt done wt-N` once its branch is in main.
 - Agents cannot write GitHub issues (hook): they draft in the scratchpad, main posts.
