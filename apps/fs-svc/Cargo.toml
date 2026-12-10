@@ -7,6 +7,9 @@ license.workspace = true
 # The bench self-test (#630): never in prod; build.sh's sys-fs-bench profile is its only user, check.sh keeps it out of prod.
 [features]
 selftest = []
+# Bench only (#840, never in prod): on a blank card (the sd-image kernel's RAM disk) format the hybrid layout, then time a
+# 256-sector read through the block service and the first idle step. check.sh keeps its marker out of the prod bundle.
+benchfmt = []
 
 [dependencies]
 lichen-abi = { path = "../../abi", features = ["rt"] }

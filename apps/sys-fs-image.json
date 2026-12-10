@@ -1,0 +1,3 @@
+{"images": [
+  {"elf": "sys-fs-svc-benchfmt.elf", "role": "service", "service": 3, "window": "system", "place": 0, "restart": "backoff"}
+]}

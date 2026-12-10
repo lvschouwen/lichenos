@@ -19,6 +19,9 @@
 //!
 //! The c6-dev image skips all of it: its `c6 sdio` command claims the same host for slot 1 (#722), and the host is one
 //! claim per boot (sharing it between the two slots is #636's).
+// the #840 RAM disk image never runs the card driver: its code stays linked (cold) but unused
+#![cfg_attr(feature = "sd-image", allow(dead_code, unused_imports))]
+
 use crate::global::Global;
 use crate::kprintln;
 use crate::platform::hw::{dma::KernelBuf, sdcard, sdmmc};
@@ -108,6 +111,15 @@ fn drv() -> &'static mut Driver {
 
 /// One serve pass of the driver: the next bring-up step when it is due.
 pub(super) fn poll_driver() {
+    poll_card();
+}
+
+// the RAM disk image has no card: nothing is claimed, powered or probed
+#[cfg(feature = "sd-image")]
+use ramdisk::{info as card_info, poll as poll_card, read as card_read, write as card_write};
+
+#[cfg(not(feature = "sd-image"))]
+fn poll_card() {
     let d = drv();
     let now = crate::timebase::now_us();
     if now < d.next {
@@ -246,50 +258,17 @@ impl Host for Board {
         pid != 0 && pid == super::blk::FS_PID.load(Acquire)
     }
     fn card(&self) -> Info {
-        let d = drv();
-        let state = match d.phase {
-            Phase::Up(_) => State::Ready,
-            Phase::Failed => State::Failed,
-            Phase::Off => State::Absent,
-            Phase::Probing(_) => State::Probing,
-            Phase::Idle => match d.last {
-                Last::Absent => State::Absent,
-                // a card that did not come up is probed again by the kernel itself every `RETRY_MS`: no reset of fs's would
-                // do more, and `Failed` is the one state in which a reset is accepted and counted (rev-630d L1)
-                Last::None | Last::Unusable => State::Probing,
-            },
-        };
-        let up = state == State::Ready;
-        Info {
-            state,
-            generation: d.generation,
-            sectors: if up { d.sectors } else { 0 },
-            read_only: up && d.write_protected,
-        }
+        card_info()
     }
     fn buffer(&mut self) -> &mut [u8; SECTOR] {
         // SAFETY: core 0's service call, one at a time; the reference ends with the call that asked for it.
         unsafe { STAGE.get() }
     }
     fn read(&mut self, lba: u64) -> Result<(), IoError> {
-        let d = drv();
-        let (Phase::Up(c), Some(h), Some(b)) = (d.phase, d.host.as_mut(), d.bounce.as_ref()) else {
-            return Err(IoError::Fault);
-        };
-        #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
-        if inject::read_hangs() {
-            return Err(IoError::Fault);
-        }
-        // SAFETY: as `buffer`.
-        sdcard::read_block(h, &c, lba, b, unsafe { STAGE.get() }).map_err(|_| IoError::Fault)
+        card_read(lba)
     }
     fn write(&mut self, lba: u64) -> Result<(), IoError> {
-        let d = drv();
-        let (Phase::Up(c), Some(h), Some(b)) = (d.phase, d.host.as_mut(), d.bounce.as_ref()) else {
-            return Err(IoError::Fault);
-        };
-        // SAFETY: as `buffer`.
-        sdcard::write_block(h, &c, lba, b, unsafe { STAGE.get() }).map_err(|_| IoError::Fault)
+        card_write(lba)
     }
     fn fail(&mut self) {
         let d = drv();
@@ -309,6 +288,54 @@ impl Host for Board {
     fn now_ms(&self) -> u64 {
         crate::timebase::now_us() / 1000
     }
+}
+
+#[cfg(not(feature = "sd-image"))]
+fn card_info() -> Info {
+    let d = drv();
+    let state = match d.phase {
+        Phase::Up(_) => State::Ready,
+        Phase::Failed => State::Failed,
+        Phase::Off => State::Absent,
+        Phase::Probing(_) => State::Probing,
+        Phase::Idle => match d.last {
+            Last::Absent => State::Absent,
+            // a card that did not come up is probed again by the kernel itself every `RETRY_MS`: no reset of fs's would
+            // do more, and `Failed` is the one state in which a reset is accepted and counted (rev-630d L1)
+            Last::None | Last::Unusable => State::Probing,
+        },
+    };
+    let up = state == State::Ready;
+    Info {
+        state,
+        generation: d.generation,
+        sectors: if up { d.sectors } else { 0 },
+        read_only: up && d.write_protected,
+    }
+}
+
+#[cfg(not(feature = "sd-image"))]
+fn card_read(lba: u64) -> Result<(), IoError> {
+    let d = drv();
+    let (Phase::Up(c), Some(h), Some(b)) = (d.phase, d.host.as_mut(), d.bounce.as_ref()) else {
+        return Err(IoError::Fault);
+    };
+    #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
+    if inject::read_hangs() {
+        return Err(IoError::Fault);
+    }
+    // SAFETY: core 0's service call, one at a time; the reference ends with the call.
+    sdcard::read_block(h, &c, lba, b, unsafe { STAGE.get() }).map_err(|_| IoError::Fault)
+}
+
+#[cfg(not(feature = "sd-image"))]
+fn card_write(lba: u64) -> Result<(), IoError> {
+    let d = drv();
+    let (Phase::Up(c), Some(h), Some(b)) = (d.phase, d.host.as_mut(), d.bounce.as_ref()) else {
+        return Err(IoError::Fault);
+    };
+    // SAFETY: as `card_read`.
+    sdcard::write_block(h, &c, lba, b, unsafe { STAGE.get() }).map_err(|_| IoError::Fault)
 }
 
 /// The block service's state: one instance, core 0's, in .bss (`BlkSvc::new` is all zero bytes or small data).
@@ -369,5 +396,71 @@ mod inject {
 
     pub(super) fn card_up() {
         inj().card_up();
+    }
+}
+
+/// The #840 bench image: the card is a zeroed RAM disk in kernel PSRAM, no card driver runs (nothing is claimed, powered or
+/// probed), so the real boot, block service and fs service work over a medium that is not the owner's card. fs-svc's
+/// `benchfmt` feature provisions it. Bench images only: check.sh keeps the marker text out of every other image.
+#[cfg(feature = "sd-image")]
+mod ramdisk {
+    use super::{kprintln, IoError, SECTOR};
+    use core::sync::atomic::{AtomicUsize, Ordering::*};
+    use lichen_abi::svc::blk::{Info, State};
+    use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
+
+    /// 4 MiB: room for a 1 MiB LittleFS partition and a small FAT one.
+    pub(super) const SECTORS: u64 = 8192;
+    /// The disk's cached address once allocated; 0 before.
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Allocates the disk (zeroed by the allocator) when PSRAM is up; one line when it is there.
+    pub(super) fn poll() {
+        if BASE.load(Relaxed) != 0 {
+            return;
+        }
+        match crate::psram::alloc_kernel(Kind::Data, SECTORS as usize * SECTOR, Purpose::KernelData, Life::Service) {
+            Ok((_, b)) => {
+                BASE.store(CACHED_BASE + b.off, Release);
+                kprintln!("sdimage-ram: {SECTORS} sectors");
+            }
+            Err(Error::Dirty) => {}
+            Err(_) => kprintln!("sdimage-ram: no memory"),
+        }
+    }
+
+    pub(super) fn info() -> Info {
+        let up = BASE.load(Acquire) != 0;
+        Info {
+            state: if up { State::Ready } else { State::Probing },
+            generation: 1,
+            sectors: if up { SECTORS } else { 0 },
+            read_only: false,
+        }
+    }
+
+    fn at(lba: u64) -> Result<*mut u8, IoError> {
+        let base = BASE.load(Acquire);
+        if base == 0 || lba >= SECTORS {
+            return Err(IoError::Fault);
+        }
+        Ok((base + lba as usize * SECTOR) as *mut u8)
+    }
+
+    /// The sector into the service's stage buffer.
+    pub(super) fn read(lba: u64) -> Result<(), IoError> {
+        let p = at(lba)?;
+        // SAFETY: `at` checked the sector lies inside the live, kernel-owned disk block; core 0's service call alone, one
+        // at a time, and the stage reference ends with the call.
+        unsafe { super::STAGE.get() }.copy_from_slice(unsafe { core::slice::from_raw_parts(p, SECTOR) });
+        Ok(())
+    }
+
+    /// The stage buffer into the sector.
+    pub(super) fn write(lba: u64) -> Result<(), IoError> {
+        let p = at(lba)?;
+        // SAFETY: as `read`.
+        unsafe { core::slice::from_raw_parts_mut(p, SECTOR) }.copy_from_slice(unsafe { super::STAGE.get() });
+        Ok(())
     }
 }

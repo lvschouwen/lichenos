@@ -128,6 +128,8 @@ step "release build: esp32p4 sys-fs-bench (#630: fs-svc with its bench self-test
 ./build.sh esp32p4 sys-fs-bench
 step "release build: esp32p4 sd-absent, sd-init, sd-read (#831: the prod bundle and kernel with the card driver faking a missing or unresponsive card; bench only)"
 for m in absent init read; do ./build.sh esp32p4 sd-$m; done
+step "release build: esp32p4 sd-image (#840: the prod kernel with the card replaced by a RAM disk and fs-svc provisioning it; bench only)"
+./build.sh esp32p4 sd-image
 step "release build: esp32p4 rng-dump (#773: the prod bundle and kernel printing raw noise-source words for the bench; bench only)"
 ./build.sh esp32p4 rng-dump
 step "release build: probe-p4 (unchanged PoC, must keep building)"
@@ -163,6 +165,7 @@ done
 for app in worker rogue; do
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
+LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-fs-svc.ld "${CL[@]}" -p fs-svc --features benchfmt --target $TARGET -- -D warnings # #840 bench provisioning
 for app in echo-svc rogue-svc gfx-svc fs-svc rng-svc; do # the #782 stand-ins, the #790 gfx service, the #630 fs service and the #773 rng service, linked in the system window
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
@@ -171,7 +174,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf esp32p4,check-c,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk esp32p4,kcold,blk,sd-image; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -439,7 +442,7 @@ for k in kernel-sd-absent kernel-sd-init kernel-sd-read; do
     exit 1
   fi
 done
-mapfile -t sf_others < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | grep -v 'kernel-sd-')
+mapfile -t sf_others < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | grep -Ev 'kernel-sd-(absent|init|read)')
 [ ${#sf_others[@]} -ge 10 ] || { echo "guard self-test failed: only ${#sf_others[@]} other kernel images found" >&2; exit 1; }
 for e in "${sf_others[@]}"; do
   sf_nm=$("$NM" -C "$e")
@@ -449,6 +452,34 @@ for e in "${sf_others[@]}"; do
   fi
 done
 echo "sd fault injection: only in kernel-sd-absent, kernel-sd-init, kernel-sd-read"
+
+step "the SD RAM disk image and fs-svc's benchfmt stay out of prod and every other image (#840)"
+# The RAM disk's symbols and marker text (kernel's `blkdrv::ramdisk`, cold code) and fs-svc's bench line text: only
+# kernel-sd-image and its fs-svc image carry them.
+sr_syms='blkdrv::ramdisk'
+sr_text='sdimage-ram'
+sr_nm=$("$NM" -C target/lichen/esp32p4/kernel-sd-image.elf)
+if ! grep -Eq "$sr_syms" <<<"$sr_nm" || ! grep -aq "$sr_text" target/lichen/esp32p4/kernel-sd-image.slot.bin \
+  || ! grep -aq 'fs-svc: benchfmt' target/lichen/esp32p4/sys-fs-svc-benchfmt.elf target/lichen/esp32p4/kernel-sd-image.slot.bin; then
+  echo "guard self-test failed: kernel-sd-image shows no RAM disk symbol or text" >&2
+  exit 1
+fi
+mapfile -t sr_others < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | grep -v 'kernel-sd-image')
+[ ${#sr_others[@]} -ge 10 ] || { echo "guard self-test failed: only ${#sr_others[@]} other kernel images found" >&2; exit 1; }
+for e in "${sr_others[@]}"; do
+  if grep -Eq "$sr_syms" <<<"$("$NM" -C "$e")" || grep -aq "$sr_text" "$e" "${e%.elf}.bin" "${e%.elf}.slot.bin" "${e%.elf}.kcold.blob" 2>/dev/null \
+    || grep -aq 'fs-svc: benchfmt' "${e%.elf}.slot.bin" 2>/dev/null; then
+    echo "SD RAM disk or benchfmt in $e" >&2
+    exit 1
+  fi
+done
+for f in target/lichen/esp32p4/sys-fs-svc.elf target/lichen/esp32p4/sys-fs-svc-selftest.elf; do
+  if grep -aq 'fs-svc: benchfmt' "$f"; then
+    echo "benchfmt in $f" >&2
+    exit 1
+  fi
+done
+echo "sd ram disk: only in kernel-sd-image (and benchfmt only in its fs-svc image)"
 
 step "the raw entropy dump stays out of prod and every other image (#773)"
 # The dump's console lines (cold code, so in the ELF and the slot image's blob) and its module's symbols. Only kernel-rng-dump

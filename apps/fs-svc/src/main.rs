@@ -11,6 +11,8 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "benchfmt")]
+mod benchfmt;
 #[cfg(feature = "selftest")]
 mod selftest;
 
@@ -207,12 +209,13 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     let mut last = None;
     #[cfg(feature = "selftest")]
     let mut tested = false;
+    #[cfg(feature = "benchfmt")]
+    let mut provisioned = false;
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
         if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, IDLE_WAIT_US) == 0 {
             serve(srv, &d, &mut buf);
-        } else if srv.idle() {
-            // no request waited: the system volume's allocator scan and free count (reads only), one step per idle second
+        } else if idle_step(srv) {
             let (spare, used) = stack::spare();
             let mut l = abi::Line::new();
             let _ = core::fmt::Write::write_fmt(
@@ -222,6 +225,14 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             abi::write(l.as_str());
         }
         watch(&mut last, srv);
+        // bench only (sd-image kernel): a blank RAM disk gets the hybrid layout once, then the idle step is timed
+        #[cfg(feature = "benchfmt")]
+        if !provisioned && srv.volume_state() == lichen_fs::server::VolumeState::Blank {
+            provisioned = true;
+            if benchfmt::provision(srv, token()) {
+                last = None; // the next pass prints the mounted card's line
+            }
+        }
         // bench only: once the card is up, drive the server with synthetic connections and print the verdict
         #[cfg(feature = "selftest")]
         if !tested && last.is_some_and(|c: CardState| c.present) {
@@ -229,6 +240,18 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             selftest::run(srv);
         }
     }
+}
+
+/// A moment with no request waiting: one step of the volume's background work (the bench image times it).
+fn idle_step(srv: &mut Srv) -> bool {
+    #[cfg(feature = "benchfmt")]
+    let t = benchfmt::now();
+    let did = srv.idle();
+    #[cfg(feature = "benchfmt")]
+    if did {
+        benchfmt::idle_done(benchfmt::now().saturating_sub(t));
+    }
+    did
 }
 
 /// One wake of the serve loop: a request to answer, or a notice of the kernel.

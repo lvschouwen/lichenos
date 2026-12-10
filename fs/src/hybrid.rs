@@ -276,6 +276,18 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
 /// an explicit provisioning act (#836), never a mount's. Host tests and bench images only until the owner clears a
 /// real card.
 pub fn format_hybrid<D: BlockDevice + Clone + 'static>(dev: D, sys_sectors: u64) -> Result<(), FsError> {
+    // one file slot is enough for the mkdirs, and the token (about 9 KB) is on this stack: a system process uses
+    // `format_hybrid_in` with its own static token instead
+    let mut token = HybridToken::<D, 1>::new();
+    format_hybrid_in(dev, sys_sectors, &mut token)
+}
+
+/// `format_hybrid` with the caller's mount token (nothing may be mounted on it): for a process whose stack cannot hold one.
+pub fn format_hybrid_in<D: BlockDevice + Clone + 'static, const FILES: usize>(
+    dev: D,
+    sys_sectors: u64,
+    token: &mut HybridToken<D, FILES>,
+) -> Result<(), FsError> {
     const FIRST: u64 = 2048;
     let total = dev.sector_count();
     let bulk_start = FIRST + sys_sectors;
@@ -299,8 +311,7 @@ pub fn format_hybrid<D: BlockDevice + Clone + 'static>(dev: D, sys_sectors: u64)
     let mut dev = dev;
     dev.write_sectors(0, &mbr).map_err(|_| FsError::Io)?;
     // the system directories, through a mount of the new card
-    let mut token = HybridToken::<D, 1>::new();
-    let mut vol = HybridBackend::<D, 1>::mount(dev, &mut token).map_err(FsError::from)?;
+    let mut vol = HybridBackend::<D, FILES>::mount(dev, token).map_err(FsError::from)?;
     for d in SYS_PATHS {
         vol.mkdir(d)?;
     }

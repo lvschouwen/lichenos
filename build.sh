@@ -340,6 +340,16 @@ else
       kernel sys-fs-bench esp32p4,kcold,blk kernel-sys-fs-bench kcold
       python3 -I tools/sysbundle.py pack apps/sys-fs-bench.json "$OUT" "$OUT/kernel-sys-fs-bench.bin" "$OUT/kernel-sys-fs-bench.slot.bin" "$OUT/kernel-sys-fs-bench.kcold.blob"
       echo "slot image: $OUT/kernel-sys-fs-bench.slot.bin ($(stat -c %s "$OUT/kernel-sys-fs-bench.slot.bin") bytes)" ;;
+    sd-image)
+      # The #840 bench image: the card is a zeroed RAM disk in PSRAM (no card driver runs, nothing touches the owner's card) and
+      # fs-svc, built with its benchfmt feature, provisions it with the hybrid layout, then times a 256-sector read through the
+      # block service and the first idle step. A prod kernel otherwise, the fs service alone in the table. Never release.
+      SLINK_FEATURES=benchfmt slink fs-svc 0 "" fs-svc-benchfmt
+      SYSTABLE=$PWD/$OUT/sysimg-sd-image.bin
+      stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-fs-image.json "$OUT"
+      kernel sd-image esp32p4,kcold,blk,sd-image kernel-sd-image kcold
+      python3 -I tools/sysbundle.py pack apps/sys-fs-image.json "$OUT" "$OUT/kernel-sd-image.bin" "$OUT/kernel-sd-image.slot.bin" "$OUT/kernel-sd-image.kcold.blob"
+      echo "slot image: $OUT/kernel-sd-image.slot.bin ($(stat -c %s "$OUT/kernel-sd-image.slot.bin") bytes)" ;;
     ext-app)
       # An app built OUTSIDE the workspace (#627): sdk/new-app.sh writes it into a temp directory, it is linked for core app
       # place 0 (the table's first core app: sysbundle ties the n-th entry to place n, #814) and carried in a slot bundle on the kcold-bench

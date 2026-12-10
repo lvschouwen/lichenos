@@ -319,6 +319,12 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         self.vol.as_mut().ok_or(err::ENODEV)
     }
 
+    /// Forgets that this card generation's mount was refused, so the next `probe` tries again. Only for a caller that
+    /// has just provisioned the card (the bench image's explicit format, #840); nothing is mounted or written here.
+    pub fn forget_refusal(&mut self) {
+        self.refused = None;
+    }
+
     /// A moment with no request waiting: one step of the mounted volume's background work (reads only). `true` when
     /// it did something. A device fault here counts like any other (the request path's streak logic sees it on the
     /// next request); nothing is mounted by it.

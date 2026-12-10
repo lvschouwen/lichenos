@@ -36,6 +36,8 @@ rng-dump = ["blk"]
 sd-fault-absent = ["blk"]
 sd-fault-init = ["blk"]
 sd-fault-read = ["blk"]
+# The #840 bench image: the card is a RAM disk in PSRAM (no driver, no card contact); fs-svc's benchfmt feature provisions it.
+sd-image = ["blk"]
 # The check image's halves (#659 phase 2; bringup::PLATFORM_ROWS, PROCESS_ROWS): every row no longer fits one load
 # window. check-a: the platform rows; check-b: the process stages and the isolation harness; both after the same
 # preamble. `check` alone compiles and runs both (clippy, the guards), but its image is not loaded.
