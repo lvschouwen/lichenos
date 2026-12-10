@@ -29,3 +29,7 @@ unsafe_code = "forbid"
 [[example]]
 name = "migrate_image"
 required-features = ["migrate"]
+
+# Vendored: its own workspace root, so no parent workspace (a worktree nested in a checkout has one) adopts it; the
+# repository workspace excludes it (Cargo.toml), so it is neither formatted nor linted by us (#840).
+[workspace]

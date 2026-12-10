@@ -22,6 +22,7 @@
 5. `src/api/volume.rs` (new): `Volume`, an owned volume with a handle table, so a backend can hold the device, the
    mount and its open files in one value. It calls exactly the engine functions `Filesystem` calls.
 6. `Cargo.toml`: the `[profile.*]` sections (ignored outside a workspace root, a warning per build) are dropped.
+   An empty `[workspace]` table is added (own workspace root; the repository workspace also excludes the path).
    `rustfmt.toml` and this file are additions.
 
 Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
