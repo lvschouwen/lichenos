@@ -4,8 +4,10 @@
 //! operation runs on core 0 inside the serve pass: an append is a page program (milliseconds), a compaction one
 //! sector erase plus the live records (datasheet bound 400 ms, typical 45 ms).
 //!
-//! POWER: a booked reboot is carried out by `poll` `REBOOT_AFTER_MS` later, so the reply reaches its caller first.
-//! Power-off and sleep have no hardware path on v3 yet: ENOTSUP.
+//! POWER: a booked op is carried out by `poll` `REBOOT_AFTER_MS` later, so the reply reaches its caller first. A reboot
+//! is an RWDT system reset; a power-off runs `poweroff::drive` (the sequencer of `kcore::power`). The stronger op wins:
+//! power-off replaces a booked reboot, and a reboot asked after a power-off is EBUSY (v2 #292). Sleep is ENOTSUP.
+use super::poweroff;
 use super::procmgr::APPS;
 use super::BUILD_ID;
 use crate::global::Global;
@@ -115,11 +117,14 @@ impl Host for Badge {
         kprintln!("app {pid} {level:?}: {text}");
     }
     fn power(&mut self, op: PowerOp) -> Result<(), Errno> {
-        if op != PowerOp::Reboot {
+        if op == PowerOp::Sleep {
             return Err(err::ENOTSUP);
         }
+        poweroff::book().request(op)?;
+        // A reboot booked earlier keeps its time when a power-off replaces it: both wait for the reply only.
         let at = now_ms().wrapping_add(REBOOT_AFTER_MS).max(1);
-        REBOOT_AT_MS.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed).map(|_| ()).map_err(|_| err::EBUSY)
+        let _ = REBOOT_AT_MS.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -174,12 +179,18 @@ pub(super) fn note_end(end: &End) {
     }
 }
 
-/// The serve pass: a booked reboot, once its reply had time to go out.
+/// The serve pass: a booked op, once its reply had time to go out.
 pub(super) fn poll() {
     let at = REBOOT_AT_MS.load(Ordering::Relaxed);
-    if at != 0 && now_ms().wrapping_sub(at) as i32 >= 0 {
-        kprintln!("kernel: reboot asked through the system service");
-        platform::flush();
-        hw::rwdt::system_reset();
+    if at == 0 || (now_ms().wrapping_sub(at) as i32) < 0 {
+        return;
+    }
+    match poweroff::book().booked() {
+        Some(PowerOp::PowerOff) => poweroff::drive(now_ms()),
+        _ => {
+            kprintln!("kernel: reboot asked through the system service");
+            platform::flush();
+            hw::rwdt::system_reset();
+        }
     }
 }

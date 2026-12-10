@@ -63,6 +63,7 @@ mod gfxbench;
 #[cfg(feature = "gfx-bench")]
 mod gfxhammer;
 mod input;
+mod poweroff;
 mod procmgr;
 mod serve;
 mod status;
