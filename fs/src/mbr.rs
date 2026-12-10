@@ -59,14 +59,37 @@ pub const LFS_TYPE: u8 = 0xDA;
 
 /// The LittleFS system partition of an MBR (#840): the first entry of type [`LFS_TYPE`] that fits the device.
 pub fn find_lfs_partition(sector0: &[u8; SECTOR], total: u64) -> Option<Partition> {
+    lfs_entry(sector0, total).map(|(_, p)| p)
+}
+
+fn entry_range(sector0: &[u8; SECTOR], i: usize) -> (u8, u64, u64) {
+    let e = &sector0[446 + 16 * i..446 + 16 * (i + 1)];
+    let start = u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]]));
+    let count = u64::from(u32::from_le_bytes([e[12], e[13], e[14], e[15]]));
+    (e[4], start, count)
+}
+
+fn lfs_entry(sector0: &[u8; SECTOR], total: u64) -> Option<(usize, Partition)> {
     if sector0[510] != 0x55 || sector0[511] != 0xAA {
         return None;
     }
     (0..4).find_map(|i| {
-        let e = &sector0[446 + 16 * i..446 + 16 * (i + 1)];
-        let start = u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]]));
-        let count = u64::from(u32::from_le_bytes([e[12], e[13], e[14], e[15]]));
+        let (kind, start, count) = entry_range(sector0, i);
         let fits = count > 0 && start.checked_add(count).is_some_and(|end| end <= total);
-        (e[4] == LFS_TYPE && fits).then_some(Partition { start, count })
+        (kind == LFS_TYPE && fits).then_some((i, Partition { start, count }))
+    })
+}
+
+/// Whether the table is inconsistent around the system partition: it starts at sector 0 (on the MBR itself), or another
+/// entry overlaps it. Such a table is damaged (or hostile), not a card to mount half of: a mount that read the overlap
+/// would serve one volume's blocks as the other's.
+pub fn lfs_overlaps(sector0: &[u8; SECTOR], total: u64) -> bool {
+    let Some((me, p)) = lfs_entry(sector0, total) else { return false };
+    if p.start == 0 {
+        return true;
+    }
+    (0..4).filter(|&i| i != me).any(|i| {
+        let (_, start, count) = entry_range(sector0, i);
+        count > 0 && start < p.start + p.count && p.start < start.saturating_add(count)
     })
 }

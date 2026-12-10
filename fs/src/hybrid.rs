@@ -12,7 +12,7 @@ use crate::block::{BlockDevice, Window, SECTOR};
 use crate::error::FsError;
 use crate::fat::{FatBackend, MountToken};
 use crate::lfs::{LfsBackend, LfsFile, LfsToken};
-use crate::mbr::{claims_fat, find_fat_partition, find_lfs_partition, LFS_TYPE};
+use crate::mbr::{claims_fat, find_fat_partition, find_lfs_partition, lfs_overlaps, LFS_TYPE};
 use crate::service::{DirEntry, FileKind, OpenMode, ReadDir, SeekFrom, Stat};
 
 /// Top-level directories that live on the LittleFS volume.
@@ -124,6 +124,9 @@ fn layout<D: BlockDevice>(dev: &mut D) -> Result<Layout, MountError> {
     let mut s0 = [0u8; SECTOR];
     dev.read_sectors(0, &mut s0).map_err(|_| MountError::Failed(FsError::Io))?;
     let total = dev.sector_count();
+    if lfs_overlaps(&s0, total) {
+        return Err(MountError::Corrupt);
+    }
     Ok(Layout { lfs: find_lfs_partition(&s0, total), fat: find_fat_partition(&s0, total).is_some() || claims_fat(&s0) })
 }
 

@@ -168,3 +168,29 @@ fn the_idle_step_works_the_system_volume_only_and_never_writes() {
     let mut fat = Svc::mount(f.fork(), &mut token).unwrap();
     assert!(!fat.idle_step().unwrap());
 }
+
+#[test]
+fn a_system_partition_on_the_mbr_or_overlapping_another_entry_fails_the_mount() {
+    let mount = |d: &Disk| {
+        let mut token = HybridToken::new();
+        Svc::mount(d.fork(), &mut token).err()
+    };
+    // (case, entry index, byte offset in the entry: 8 start / 12 count, new value)
+    let cases = [
+        ("lfs partition on sector 0", 0, 8, 0u32),
+        ("lfs partition reaching into the fat partition", 0, 12, 5000),
+        ("fat partition starting inside the lfs partition", 1, 8, 3000),
+    ];
+    let good = card();
+    assert_eq!(mount(&good), None);
+    for (what, entry, at, value) in cases {
+        let d = good.fork();
+        d.poke(0, |s| {
+            let e = &mut s[446 + 16 * entry..446 + 16 * (entry + 1)];
+            e[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        });
+        let before = d.image();
+        assert_eq!(mount(&d), Some(MountError::Corrupt), "{what}");
+        assert_eq!(d.image(), before, "{what}: nothing written");
+    }
+}
