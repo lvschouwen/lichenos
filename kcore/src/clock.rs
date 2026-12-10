@@ -96,6 +96,7 @@ impl Synced {
     }
     /// UTC at `now` and what is still to slew then: one evaluation serves the reading, the uncertainty and a fold.
     #[inline(never)]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn eval(&self, now: u64) -> (u64, u64) {
         let d = now.saturating_sub(self.anchor);
         let left = self.slew_left.unsigned_abs();
@@ -106,6 +107,7 @@ impl Synced {
         (utc, left - applied)
     }
     #[inline(never)]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn info(&self, now: u64) -> TimeInfo {
         let (utc_us, left) = self.eval(now);
         let aged = drifted(now.saturating_sub(self.sync)) + 1;
@@ -115,6 +117,7 @@ impl Synced {
         TimeInfo { state, source: self.source, utc_us, uncertainty_us }
     }
     /// Fold the slew done so far into the anchor, so a new correction starts from what UTC reads now.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn settle(&mut self, now: u64) {
         let (utc, left) = self.eval(now);
         self.slew_left = if self.slew_left >= 0 { left as i64 } else { -(left as i64) };
@@ -129,6 +132,7 @@ impl Clock {
         Clock { synced: None }
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn read(&self, now: u64) -> TimeInfo {
         match &self.synced {
             Some(s) if now.saturating_add(BACKWARD_TOLERANCE_US) >= s.anchor => s.info(now),
@@ -148,6 +152,7 @@ impl Clock {
 
     /// Retained evidence (a battery-backed RTC, if the board ever has one) at boot: only while still unknown, and only
     /// ever `Estimated`. The caller states how stale the evidence can be in `uncertainty_us`.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn restore(&mut self, now: u64, utc_us: u64, uncertainty_us: u64) -> Result<(), ClockError> {
         if !(MIN_UTC_US..=MAX_UTC_US).contains(&utc_us) {
             return Err(ClockError::BadTime);
@@ -159,6 +164,7 @@ impl Clock {
     }
 
     /// Set or correct UTC to `utc_us` (as of `now`) from `source` with the source's own `uncertainty_us`.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn set(
         &mut self,
         now: u64,

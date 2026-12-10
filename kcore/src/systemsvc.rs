@@ -104,6 +104,7 @@ impl<H: Host> SystemSvc<H> {
         Ok(self.clock.read(now))
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn store(&mut self) -> Result<&mut Settings, Errno> {
         if self.store.is_none() {
             self.store = Some(Settings::open(self.host.flash()).map_err(store_errno)?);
