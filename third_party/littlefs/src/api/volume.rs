@@ -3,9 +3,11 @@
 //! The upstream API borrows the storage (`Filesystem<'s, S>`) and hands out handles that borrow the filesystem, so a
 //! caller that must hold the device, the mount and its open files in one value (a filesystem service behind a trait
 //! that passes files around as plain ids) cannot express it without a self-reference. `Volume` owns the storage, the
-//! mount and `N` file states; a file is a `FileId` index. The engine calls are exactly those `Filesystem` makes.
+//! mount and `N` file states; a file is a `FileId` index. The engine calls are those `Filesystem` makes, in the same order
+//! (`open` follows `Filesystem::open`'s two branches); only the bookkeeping around them differs.
 
 use super::free_slot;
+use crate::fs::Slot;
 use crate::file::{FileBarrier, FileEnd, FileState};
 use crate::fs::Fs;
 use crate::{Error, FsInfo, Info, OpenFlags, Result, SeekFrom, Storage};
@@ -84,22 +86,17 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
 
     /// Lists the entries of `path` after position `from` (0 = start; `.` and `..` are skipped) into `f`, which
     /// returns `false` to stop. Returns the position to resume from, `None` when the listing ended. Stateless: no
-    /// handle stays open between calls.
+    /// handle stays open between calls, and the cursor is a local, not an entry of the engine's table, so a listing
+    /// works with every file slot in use (nothing is written between its steps, so nothing needs to fix it up).
     pub fn read_dir(&mut self, path: &[u8], from: u32, f: &mut dyn FnMut(&Info) -> bool) -> Result<Option<u32>> {
-        let mut slot = free_slot(&self.fs.slots)?;
-        let r = self.list(&mut slot, path, from, f);
-        self.fs.sl(slot).release();
-        r
-    }
-
-    fn list(&mut self, slot: &mut usize, path: &[u8], from: u32, f: &mut dyn FnMut(&Info) -> bool) -> Result<Option<u32>> {
-        self.fs.dir_open(slot, path)?;
+        let mut cursor = Slot::FREE;
+        self.fs.dir_open(&mut cursor, path)?;
         // Positions 0 and 1 are `.` and `..`; the first real entry is position 2.
-        self.fs.dir_seek(slot, from.max(2))?;
+        self.fs.dir_seek(&mut cursor, from.max(2))?;
         let mut info = Info::empty_directory();
         loop {
-            let at = self.fs.sl(*slot).write_size_or_dir_pos;
-            match self.fs.dir_read(slot, &mut info)? {
+            let at = cursor.write_size_or_dir_pos;
+            match self.fs.dir_read(&mut cursor, &mut info)? {
                 Bit::No => return Ok(None),
                 Bit::Yes => {
                     if !f(&info) {
@@ -122,9 +119,22 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
             Fs::<'s, S, N>::READER
         };
         let slot = free_slot(&self.fs.slots)?;
+        let bits = flags.bits() as u16;
+                // Like `Filesystem::open`: with a large cache, finish the namespace edit before the file state exists.
+        if core::mem::size_of::<S::Cache>() >= 512 && !core::mem::needs_drop::<S::Cache>() {
+            let mut entry = crate::file::OpenEntry::EMPTY;
+            self.fs.open_entry(path, bits, &mut entry)?;
+            self.files[idx] = Some(Open { st: FileState::new(slot), barrier });
+            let open = self.files[idx].as_mut().ok_or(Error::Other)?;
+            if let Err(e) = self.fs.open_contents(&mut open.st, &entry, &mut []) {
+                self.files[idx] = None;
+                return Err(e);
+            }
+            return Ok(FileId(idx as u8));
+        }
         self.files[idx] = Some(Open { st: FileState::new(slot), barrier });
         let open = self.files[idx].as_mut().ok_or(Error::Other)?;
-        if let Err(e) = self.fs.file_open(&mut open.st, path, flags.bits() as u16, &mut []) {
+        if let Err(e) = self.fs.file_open(&mut open.st, path, bits, &mut []) {
             self.files[idx] = None;
             return Err(e);
         }

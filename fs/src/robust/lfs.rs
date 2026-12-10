@@ -20,7 +20,7 @@ impl Kind for Lfs {
 
 const OPEN_CREATES: &str = "LittleFS creates the directory entry (an empty inline file) at open, before the data is committed by the sync or close: after a cut or a failed request an empty file is visible, neither absent nor complete";
 const NO_DATA_CRC: &str = "file data blocks carry no checksum: a flipped bit in a read data block is returned as content (metadata is CRC-protected)";
-const META_CRC_FALLBACK: &str = "a flipped bit in a read metadata block fails its CRC, so the engine falls back to the older commit of that pair: entries committed after it are gone (or a file is empty); detected, but not recovered";
+const META_CRC_FALLBACK: &str = "a flipped bit in a read metadata block fails the commit CRC and the engine's log scan (dir.rs, `scan_log`) stops at the last good commit: every entry committed after that point in that block is gone from the view (committed data lost, not wrongly returned: an empty or missing file, a missing directory)";
 
 /// Cases that fail only at points the sampled sweep skips: expected to fail under `LICHEN_FS_FULL_SWEEP`, allowed
 /// either way in the sampled run.

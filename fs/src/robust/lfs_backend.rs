@@ -156,3 +156,44 @@ fn a_foreign_medium_is_reported_not_mounted() {
     let r = B::mount(Disk::blank(SECTORS), &mut token);
     assert_eq!(r.err(), Some(MountError::Unrecognised));
 }
+
+#[test]
+fn readdir_and_stat_work_with_every_file_slot_in_use_and_failed_opens_leak_nothing() {
+    let mut token = MountToken::new();
+    let mut b = B::mount(volume(), &mut token).unwrap();
+    put(&mut b, "/a", b"abc");
+    b.mkdir("/dir").unwrap();
+    // failed opens (missing path, wrong kind) hold no slot afterwards
+    for _ in 0..10 {
+        assert_eq!(b.open("/missing", OpenMode::Read).err(), Some(FsError::NotFound));
+        assert_eq!(b.open("/dir", OpenMode::Read).err(), Some(FsError::IsADirectory));
+        assert!(b.open("/missing/x", OpenMode::Create).is_err());
+    }
+    let held: Vec<_> = (0..4).map(|_| b.open("/a", OpenMode::Read).unwrap()).collect();
+    assert_eq!(b.open("/a", OpenMode::Read).err(), Some(FsError::TooManyOpen));
+    let mut out = [DirEntry::EMPTY; 8];
+    assert_eq!(b.readdir("/", 0, &mut out).unwrap().count, 2);
+    assert_eq!(b.stat("/a").unwrap().size, 3);
+    for f in held {
+        b.close(f).unwrap();
+    }
+    assert!(b.open("/a", OpenMode::Read).is_ok());
+}
+
+/// The block walk behind `free_space` reads the whole tree on every call; its cost in device reads is part of the
+/// backend's price (the fs client waits 8 s per call). Printed, and bounded for the small volume of the suite.
+#[test]
+fn free_space_costs_a_walk_of_the_tree() {
+    let d = volume();
+    let mut token = MountToken::new();
+    let mut b = B::mount(d.clone(), &mut token).unwrap();
+    for i in 0..30 {
+        put(&mut b, &format!("/f{i:02}"), &[i as u8; 6000]);
+    }
+    b.sync().unwrap();
+    let before = d.reads();
+    b.free_space().unwrap();
+    let reads = d.reads() - before;
+    std::println!("free_space on 30 files of 6000 B: {reads} sector reads");
+    assert!(reads > 0 && reads < 5000, "{reads}");
+}

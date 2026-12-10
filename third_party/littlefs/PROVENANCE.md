@@ -20,7 +20,8 @@
 3. `src/api.rs`: `mod volume; pub use volume::{FileId, Volume}`; `unmount`/`shrink` use `Held::into_borrowed`.
 4. `src/lib.rs`: re-exports `FileId`, `Volume`.
 5. `src/api/volume.rs` (new): `Volume`, an owned volume with a handle table, so a backend can hold the device, the
-   mount and its open files in one value. It calls exactly the engine functions `Filesystem` calls.
+   mount and its open files in one value. It calls the engine functions `Filesystem` calls, in the same order
+   (`open` follows `Filesystem::open`'s large-cache branch); its directory cursor is a local `Slot`, not a table entry.
 6. `Cargo.toml`: the `[profile.*]` sections (ignored outside a workspace root, a warning per build) are dropped.
    An empty `[workspace]` table is added (own workspace root; the repository workspace also excludes the path).
    `rustfmt.toml` and this file are additions.
@@ -31,6 +32,28 @@ the patched source (checked in a scratch clone with the patched `src/` copied ov
 ## Mount and recovery (what writes when)
 
 `Volume::mount` (`mount_fresh`) only reads (`scan_volume`, `alloc_ckpoint`). Recovery of an interrupted update
-(`force_consistency`: superblock repair, deorphan, move repair) runs lazily on the first operation that can write:
-`open` with WRITE/CREATE/TRUNC, `mkdir`, `remove`, `rename`. `stat`, `read_dir`, read-only `open`, `read`, `seek`,
-`used_blocks` and `info` never call it.
+(`force_consistency`: superblock repair, deorphan, move repair) runs lazily. Every call site, by function:
+
+- `force_consistency` in `mkdir`, `change_entry` (remove, rename), `set_attr`, `gc`, `grow`, `mkconsistent`, and in
+  `Volume::open` for a mode that can write (WRITE, CREATE, TRUNC).
+- `resume_interrupted` in `file_flush`, `file_write`, `file_truncate`, `file_sync`: only a handle that writes.
+
+`stat`, `read_dir`, a read-only `open`, `read`, `seek`, `used_blocks`, `info` and `Volume::sync` with no written file
+reach none of them. Shown by `fs/src/robust/lfs_mount.rs`: zero sector writes and identical bytes, through the service
+facade and through the backend's own `stat`, `readdir` and `free_space`, on blank, foreign, damaged and torn volumes;
+and a torn volume exists whose first `mkdir` writes more than the same `mkdir` on its untorn volumes (the lazy fixup).
+
+## Dependency acceptance (docs/v3-engineering-policy.md)
+
+- Licence: BSD-3-Clause, owner decision #832 (2026-12-10), this crate and version only (`tools/check_licences.py`).
+  The text ships in `THIRD_PARTY_NOTICES.txt` (BSD-3 clause 2, binary redistribution); `NOTICE` carries only the
+  Apache-2.0 s.4 attributions of derived code and needs no entry: nothing here is derived from our own tree.
+- Platform fit: `no_std`, no heap, `forbid(unsafe_code)`, no dependencies, no OS assumption; touches no hardware (the
+  block device is ours). Builds for `riscv32imac` (fs-svc, esp32p4 prod, measured on #840).
+- Cost and quality: measured on #840 (text, bss, stack). Young (5 commits, one maintainer, AI-assisted); reviewed at
+  import, vendored and pinned, and gated by our power-loss suite (#835), the never-writes tests and the upstream C
+  format oracle, not by trust. Upstream's own 174 tests pass.
+- Build: pinned by vendoring at one commit; `Cargo.lock` carries it.
+- Untrusted data: it parses the card. Our tests: damaged-sector sweeps, torn images, read faults and bit flips
+  (#835), the C oracle. Not done: a fuzz target (open item).
+- Placement: behind the `Backend` trait; the engine type never leaves `fs/src/lfs.rs`.
