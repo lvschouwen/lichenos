@@ -91,11 +91,14 @@ fn command(line: &str) {
     }
 }
 
-/// One power line: the Host's own booking (what the system service calls after the capability gate and the wire), the
-/// sequence itself runs from the serve pass once the reply is out.
+/// One power line: a POWER request through the system service as the owner's console (caps POWER), so the capability
+/// gate and the wire are the app path's; the sequence itself runs from the serve pass once the reply is out.
 fn power(line: &str) {
-    let booked = setcmd::parse_power(line)
-        .ok()
-        .is_some_and(|op| crate::prod::system::with(|s| lichen_kcore::systemsvc::Host::power(s.host(), op)).is_ok());
+    let booked = setcmd::parse_power(line).ok().is_some_and(|op| {
+        let mut buf = [0u8; MSG_MAX];
+        let Ok(n) = encode(&Request::Power { op }, 1, &mut buf) else { return false };
+        let c = ConnInfo { conn: 0, client: 0, pid: 0, badge: 0, caps: lichen_abi::manifest::cap::POWER };
+        matches!(crate::prod::system::call(&c, &mut buf, n), SvcOut::Reply { .. })
+    });
     kreplyln!("power {}", if booked { "ok" } else { "err" });
 }
