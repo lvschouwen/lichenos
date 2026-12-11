@@ -15,15 +15,23 @@ pub const BATT_WARN_CLEAR_MV: u16 = 3_500;
 /// Power off below this, once it has held for `BATT_OFF_DWELL_MS`, and never while charging.
 pub const BATT_OFF_MV: u16 = 3_300;
 pub const BATT_OFF_DWELL_MS: u32 = 10_000;
-/// The P4 die's limits in milli-degrees C (v2 `thermal_rules.c`). The die runs 15-25 K above the board, so these only
-/// guard the chip. v2's 50/60 C pair belongs to the BME690 beside the cells, which v3 does not read yet.
-pub const TEMP_WARN_MC: i32 = 75_000;
-pub const TEMP_WARN_CLEAR_MC: i32 = 70_000;
-pub const TEMP_OFF_MC: i32 = 90_000;
-/// A rise this large inside the window also shuts down, from `TEMP_RISE_FLOOR_MC` up only: a cold badge warming in a
-/// pocket must not trip it.
-pub const TEMP_RISE_MC: i32 = 20_000;
-pub const TEMP_RISE_FLOOR_MC: i32 = 60_000;
+/// One sensor's limits in milli-degrees C (v2 `thermal_rules.c`). A rise of `rise` inside the window also shuts down,
+/// from `rise_floor` up only: a cold badge warming in a pocket must not trip it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub warn: i32,
+    pub clear: i32,
+    pub off: i32,
+    pub rise: i32,
+    pub rise_floor: i32,
+}
+
+/// The P4 die. It runs 15-25 K above the board, so these only guard the chip.
+pub const DIE: Limits = Limits { warn: 75_000, clear: 70_000, off: 90_000, rise: 20_000, rise_floor: 60_000 };
+/// The BME690 beside the cells: the only warning the badge has of a hot cell (the IP5306 has no data line).
+pub const BOARD: Limits = Limits { warn: 50_000, clear: 45_000, off: 60_000, rise: 10_000, rise_floor: 40_000 };
+/// Readings in a row without a value after which the sensor is reported lost (60 s). Losing it never powers off.
+const BLIND: u8 = 12;
 /// The monitor is fed once per this long.
 pub const THERMAL_POLL_MS: u32 = 5_000;
 /// Readings in a row that warn, clear or shut down: one glitch changes nothing.
@@ -63,6 +71,10 @@ pub enum Event {
     WarnCleared,
     /// Power off now (latched: it is reported once).
     PowerOff,
+    /// The sensor stopped giving readings: this protection is blind.
+    Lost,
+    /// A reading again after `Lost`.
+    Found,
 }
 
 /// The battery monitor. A reading of 0 mV is "no reading" (the protocol's value) and changes nothing.
@@ -104,8 +116,9 @@ impl Battery {
     }
 }
 
-/// The die thermal monitor, fed once per `THERMAL_POLL_MS`. A reading of 0 or outside the sensor's physical span is
+/// A thermal monitor for one sensor, fed once per `THERMAL_POLL_MS`. A reading of 0 or outside any plausible span is
 /// "no reading": it restarts the rise window and the counts. Shutdown is latched.
+/// The limits are an argument of `update`, so a monitor at rest is all zeros (no bytes in the loaded image).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Thermal {
     /// The latest readings, newest at `head - 1`; `len` of them are live.
@@ -115,6 +128,7 @@ pub struct Thermal {
     hot: u8,
     crit: u8,
     cool: u8,
+    missing: u8,
     warned: bool,
     latched: bool,
 }
@@ -130,22 +144,34 @@ fn streak(count: u8, hold: bool) -> u8 {
 
 impl Thermal {
     pub const fn new() -> Self {
-        Self { hist: [0; WINDOW], head: 0, len: 0, hot: 0, crit: 0, cool: 0, warned: false, latched: false }
+        let hist = [0; WINDOW];
+        Self { hist, head: 0, len: 0, hot: 0, crit: 0, cool: 0, missing: 0, warned: false, latched: false }
     }
 
-    pub fn update(&mut self, temp_mc: i32) -> Event {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    pub fn update(&mut self, l: &Limits, temp_mc: i32) -> Event {
         if self.latched {
             return Event::None;
         }
         if temp_mc == 0 || !(-40_000..=125_000).contains(&temp_mc) {
             (self.len, self.hot, self.crit, self.cool) = (0, 0, 0, 0);
-            return Event::None;
+            self.missing = self.missing.saturating_add(1);
+            return if self.missing == BLIND { Event::Lost } else { Event::None };
         }
+        let found = core::mem::take(&mut self.missing) >= BLIND;
+        match self.judge(l, temp_mc) {
+            Event::None if found => Event::Found,
+            e => e,
+        }
+    }
+
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn judge(&mut self, l: &Limits, temp_mc: i32) -> Event {
         let rise = temp_mc - self.push(temp_mc);
-        let crit = temp_mc >= TEMP_OFF_MC || (temp_mc >= TEMP_RISE_FLOOR_MC && rise >= TEMP_RISE_MC);
+        let crit = temp_mc >= l.off || (temp_mc >= l.rise_floor && rise >= l.rise);
         self.crit = streak(self.crit, crit);
-        self.hot = streak(self.hot, temp_mc >= TEMP_WARN_MC);
-        self.cool = streak(self.cool, temp_mc < TEMP_WARN_CLEAR_MC);
+        self.hot = streak(self.hot, temp_mc >= l.warn);
+        self.cool = streak(self.cool, temp_mc < l.clear);
         if self.crit >= CONFIRM {
             self.latched = true;
             Event::PowerOff

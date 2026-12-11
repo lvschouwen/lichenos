@@ -56,14 +56,14 @@ fn battery_ignores_a_missing_reading_and_survives_the_clock_wrapping() {
     assert_eq!(b.update(start.wrapping_add(BATT_OFF_DWELL_MS), 3_300, false), Event::PowerOff);
 }
 
-fn feed(t: &mut Thermal, temps: &[i32]) -> Vec<Event> {
-    temps.iter().map(|&c| t.update(c)).collect()
+fn feed(m: &mut (Thermal, Limits), temps: &[i32]) -> Vec<Event> {
+    temps.iter().map(|&c| m.0.update(&m.1, c)).collect()
 }
 
 #[test]
 fn thermal_warns_and_clears_after_two_readings_at_the_die_limits() {
     use Event::{None as N, Warn, WarnCleared};
-    let mut t = Thermal::new();
+    let mut t = (Thermal::new(), DIE);
     // a die at 65 C is ordinary: the 60 C of the cell sensor must not apply to it
     assert_eq!(feed(&mut t, &[65_000, 65_000, 65_000]), [N, N, N]);
     assert_eq!(feed(&mut t, &[75_000, 74_000, 75_000, 75_000, 76_000]), [N, N, N, Warn, N]);
@@ -73,7 +73,7 @@ fn thermal_warns_and_clears_after_two_readings_at_the_die_limits() {
 #[test]
 fn thermal_shuts_down_on_two_readings_at_the_limit_and_latches() {
     use Event::{None as N, PowerOff};
-    let mut t = Thermal::new();
+    let mut t = (Thermal::new(), DIE);
     assert_eq!(feed(&mut t, &[90_000, 89_000, 90_000]), [N, Event::Warn, N], "one glitch is not enough");
     assert_eq!(feed(&mut t, &[91_000, 95_000]), [PowerOff, N]);
 }
@@ -81,12 +81,12 @@ fn thermal_shuts_down_on_two_readings_at_the_limit_and_latches() {
 #[test]
 fn thermal_shuts_down_on_a_fast_rise_only_from_the_floor_and_inside_the_window() {
     use Event::{None as N, PowerOff};
-    let mut cold = Thermal::new();
+    let mut cold = (Thermal::new(), DIE);
     assert_eq!(feed(&mut cold, &[20_000, 45_000, 55_000]), [N, N, N], "warming below the floor");
-    let mut fast = Thermal::new();
+    let mut fast = (Thermal::new(), DIE);
     assert_eq!(feed(&mut fast, &[40_000, 62_000, 63_000]), [N, N, PowerOff]);
     // the same 22 K spread over more than 60 s is no fast rise
-    let mut slow = Thermal::new();
+    let mut slow = (Thermal::new(), DIE);
     let ramp: Vec<i32> = (0..23).map(|i| 50_000 + i * 1_000).collect();
     assert!(feed(&mut slow, &ramp).iter().all(|&e| e == N));
 }
@@ -94,10 +94,28 @@ fn thermal_shuts_down_on_a_fast_rise_only_from_the_floor_and_inside_the_window()
 #[test]
 fn a_missing_or_impossible_reading_restarts_the_counts_and_the_window() {
     use Event::None as N;
-    let mut t = Thermal::new();
+    let mut t = (Thermal::new(), DIE);
     assert_eq!(feed(&mut t, &[95_000, 0, 95_000, 200_000, 95_000]), [N; 5]);
-    let mut r = Thermal::new();
+    let mut r = (Thermal::new(), DIE);
     assert_eq!(feed(&mut r, &[40_000, 0, 65_000, 66_000]), [N; 4], "no rise across a gap");
+}
+
+#[test]
+fn the_cell_sensor_has_its_own_limits() {
+    use Event::{None as N, PowerOff, Warn};
+    let mut b = (Thermal::new(), BOARD);
+    assert_eq!(feed(&mut b, &[50_000, 50_000, 60_000, 60_000]), [N, Warn, N, PowerOff]);
+    let mut rise = (Thermal::new(), BOARD);
+    assert_eq!(feed(&mut rise, &[31_000, 41_000, 42_000]), [N, N, PowerOff], "10 K in the window from 40 C");
+}
+
+#[test]
+fn a_dead_sensor_is_reported_once_and_never_powers_off() {
+    let mut t = (Thermal::new(), BOARD);
+    let lost: Vec<Event> = feed(&mut t, &[0; 40]);
+    assert_eq!(lost.iter().filter(|&&e| e != Event::None).collect::<Vec<_>>(), [&Event::Lost]);
+    assert_eq!(lost[11], Event::Lost, "after 60 s");
+    assert_eq!(feed(&mut t, &[30_000, 30_000]), [Event::Found, Event::None]);
 }
 
 fn run_all_done(s: &mut Sequencer, now: u32) -> Vec<Step> {
