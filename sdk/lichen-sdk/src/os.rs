@@ -25,6 +25,14 @@ impl Error {
     pub const TIMEDOUT: Error = Error(err::ETIMEDOUT);
     pub const REVOKED: Error = Error(err::EREVOKED);
     pub const TOO_BIG: Error = Error(err::E2BIG);
+    // network (#770)
+    pub const AFNOSUPPORT: Error = Error(err::EAFNOSUPPORT);
+    pub const ADDRINUSE: Error = Error(err::EADDRINUSE);
+    pub const NETDOWN: Error = Error(err::ENETDOWN);
+    pub const NETUNREACH: Error = Error(err::ENETUNREACH);
+    pub const CONNRESET: Error = Error(err::ECONNRESET);
+    pub const CONNREFUSED: Error = Error(err::ECONNREFUSED);
+    pub const HOSTUNREACH: Error = Error(err::EHOSTUNREACH);
 
     pub const fn code(self) -> isize {
         self.0
@@ -55,6 +63,13 @@ impl Error {
             err::EPROTO => "EPROTO",
             err::ETIMEDOUT => "ETIMEDOUT",
             err::EREVOKED => "EREVOKED",
+            err::EAFNOSUPPORT => "EAFNOSUPPORT",
+            err::EADDRINUSE => "EADDRINUSE",
+            err::ENETDOWN => "ENETDOWN",
+            err::ENETUNREACH => "ENETUNREACH",
+            err::ECONNRESET => "ECONNRESET",
+            err::ECONNREFUSED => "ECONNREFUSED",
+            err::EHOSTUNREACH => "EHOSTUNREACH",
             _ => "error",
         }
     }
