@@ -377,3 +377,24 @@ fn forgetting_a_queue_drops_its_kept_notify_and_high_ids_keep_theirs() {
     s.schedule(false);
     assert_eq!(s.state(a), State::Ready, "the kept notify on the highest id turned the wait into a yield");
 }
+
+/// The kernel's deferred switch (#735, bench a48f2bac/d1d20c12): a thread inside a critical section calls `wait`, which
+/// marks it waiting while it keeps running until the software interrupt's `schedule`. A `notify` in between (its own
+/// give, or an interrupt's) must leave it ready and current: the switch then does nothing, and no wake is lost. With
+/// no notify the same `schedule` switches away.
+#[test]
+fn a_wait_whose_switch_is_deferred_is_undone_by_a_notify_before_the_switch() {
+    let mut s = Sched::new();
+    let a = s.spawn(3).unwrap();
+    let b = s.spawn(2).unwrap();
+    s.schedule(false);
+    assert_eq!(s.current(), a);
+    s.wait(5, 20, None);
+    assert!(matches!(s.state(a), State::Waiting { queue: 20, .. }));
+    assert_eq!(s.current(), a, "still running until the deferred schedule");
+    assert_eq!(s.notify(20), Some(false), "a is woken; it does not outrank itself");
+    assert_eq!(s.schedule(true), None, "the deferred switch finds a ready again");
+    assert_eq!(s.current(), a);
+    s.wait(6, 20, None);
+    assert_eq!(s.schedule(true), Some((a, b)), "without a notify the deferred switch goes ahead");
+}
