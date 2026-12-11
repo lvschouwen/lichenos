@@ -117,6 +117,12 @@ impl Host for Badge {
         let state = lichen_abi::svc::system::LinkState::Off;
         C6 { state, fw: "", resets: 0 }
     }
+    // Cold with the rest of the service: only the cold entry reaches it (#770).
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn net(&self) -> Option<lichen_abi::svc::system::Net> {
+        Some(crate::c6::cold::wifi::net())
+    }
     fn now_ms(&self) -> u32 {
         now_ms()
     }

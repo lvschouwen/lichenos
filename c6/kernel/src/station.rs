@@ -1,0 +1,278 @@
+//! The Wi-Fi station on the radio thread (#770, #637): carries out `lichen_c6_sdio::station`'s steps with esp-radio and
+//! reports back. The P4 asks over the link's Wi-Fi channel (JOIN, LEAVE, STATUS_REQ); nothing here starts the radio
+//! before a JOIN, and LEAVE or a QUIESCE drops the controller, which stops and deinitialises Wi-Fi.
+//!
+//! What goes on air while joined: probe requests for the wanted SSID, authentication, association, the WPA2 4-way
+//! handshake, null-data and power-save frames, and a deauthentication on LEAVE. No IP traffic: the C6 runs no IP stack.
+//!
+//! Every start applies #637's facts: power save NONE (esp-radio's default, applied by `WifiController::new`), the
+//! country NL set and read back. The UART shows no SSID, BSSID, passphrase or MAC (bench logs are quoted in a public
+//! issue): channel, RSSI, counters and the driver's reason code only.
+use crate::radio::{block_on, now_us, say, LINE};
+use crate::{sdio, threads};
+use esp_radio::wifi::sta::StationConfig;
+use esp_radio::wifi::{
+    AuthenticationMethodConfig, Config, ConnectionError, ControllerConfig, DisconnectReason, Password, Ssid,
+    WifiController,
+};
+use lichen_c6_sdio::station::{Do, Station};
+use lichen_link::wifi::{Creds, StaState, Status};
+
+/// While up, wait this long for a disconnect before looking at the link channel again.
+const WATCH_MS: u32 = 200;
+/// While up, read the RSSI this often (a move of 6 dB or more is reported).
+const RSSI_EVERY_MS: u32 = 5_000;
+/// Idle (off, or waiting out a backoff): look for a request this often.
+const IDLE_MS: u32 = 50;
+
+fn ms() -> u32 {
+    (now_us() / 1000) as u32
+}
+
+/// The radio thread's loop in every build without `radio-scan`.
+pub fn run() -> ! {
+    say(format_args!("c6 wifi: off until the P4 asks (JOIN on the link's Wi-Fi channel)"));
+    let mut st = Station::new();
+    let mut ctl: Option<WifiController<'static>> = None;
+    let mut rssi_at = 0u32;
+    loop {
+        while let Some(r) = sdio::wifi_take() {
+            st.request(r, ms());
+        }
+        match st.next(ms()) {
+            Do::Join(c) => join(&mut st, &mut ctl, &c),
+            Do::Leave => {
+                leave(&mut ctl);
+                st.left(ms());
+            }
+            Do::Idle => match ctl.as_mut() {
+                Some(c) if st.state() == StaState::Up => {
+                    watch(&mut st, c);
+                    if ms().wrapping_sub(rssi_at) >= RSSI_EVERY_MS {
+                        rssi_at = ms();
+                        if let Ok(r) = c.rssi() {
+                            st.set_rssi(r.clamp(-128, 127) as i8);
+                        }
+                    }
+                }
+                _ => threads::sleep_ms(IDLE_MS),
+            },
+        }
+        publish(&mut st);
+    }
+}
+
+fn publish(st: &mut Station) {
+    if let Some(s) = st.take_status() {
+        sdio::wifi_status(s);
+        report(&s);
+        // every join and leave re-creates driver tasks, queues and heap blocks: their high-water marks per change
+        crate::radio::status();
+    }
+}
+
+fn report(s: &Status) {
+    say(format_args!(
+        "c6 wifi: {} ch={} rssi={} joins={} fails={} reason={}",
+        match s.state {
+            StaState::Off => "off",
+            StaState::Joining => "joining",
+            StaState::Up => "up",
+            StaState::Retry => "retry",
+            StaState::Fault => "fault",
+        },
+        s.channel,
+        s.rssi,
+        s.joins,
+        s.fails,
+        s.reason
+    ));
+}
+
+/// One association attempt, starting the controller first when it is not running.
+fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) {
+    st.joining(c);
+    publish(st);
+    if ctl.is_none() {
+        match start() {
+            Some((w, mac)) => {
+                *ctl = Some(w);
+                st.set_mac(mac);
+            }
+            None => {
+                st.fault();
+                return;
+            }
+        }
+    }
+    let Some(cfg) = station_config(c) else {
+        // the link's decoder admits only credentials esp-radio takes as well; a mismatch is a bug, not a retry
+        say(format_args!("c6 wifi: credentials refused by the driver"));
+        // a fault leaves nothing running: the station's `active` is cleared, so no later LEAVE would stop it
+        leave(ctl);
+        st.fault();
+        return;
+    };
+    let Some(w) = ctl.as_mut() else { return };
+    if let Err(e) = w.set_config(&cfg) {
+        say(format_args!("c6 wifi: config FAIL {e:?}"));
+        st.failed(0, ms());
+        return;
+    }
+    match block_on(w.connect_async()) {
+        Ok(info) => {
+            let rssi = w.rssi().map_or(0, |r| r.clamp(-128, 127) as i8);
+            st.joined(info.channel, rssi);
+        }
+        Err(ConnectionError::Failed(d)) => st.failed(reason_code(d.reason), ms()),
+        Err(e) => {
+            say(format_args!("c6 wifi: connect FAIL {e:?}"));
+            st.failed(0, ms());
+        }
+    }
+}
+
+fn station_config(c: &Creds) -> Option<Config> {
+    let auth = if c.psk().is_empty() {
+        AuthenticationMethodConfig::Open
+    } else {
+        AuthenticationMethodConfig::Wpa2Personal(Password::try_from(c.psk()).ok()?)
+    };
+    let ssid = Ssid::try_from(c.ssid()).ok()?;
+    Some(Config::Station(StationConfig::default().with_ssid(ssid).with_authentication(auth)))
+}
+
+/// Bring Wi-Fi up as a station (no association yet): the controller, the country, the station's MAC.
+fn start() -> Option<(WifiController<'static>, [u8; 6])> {
+    crate::tick::line_on(LINE);
+    let t0 = now_us();
+    // SAFETY: the WIFI peripheral's only user (kmain dropped esp_hal::init's Peripherals unused); a previous controller
+    // was dropped before this one is made (`leave`).
+    let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
+    let w = match WifiController::new(wifi, ControllerConfig::default()) {
+        Ok(w) => w,
+        Err(e) => {
+            say(format_args!("c6 wifi: init FAIL {e:?}"));
+            return None;
+        }
+    };
+    let country = set_country_nl();
+    let (ps, tx) = set_ps_none();
+    say(format_args!(
+        "c6 wifi: started in {} ms, ps {ps}, max tx {tx} (0.25 dBm), country {country}",
+        (now_us() - t0) / 1000
+    ));
+    Some((w, station_mac()))
+}
+
+/// #637: power save NONE after every start (the default modem sleep adds RTT spikes of hundreds of ms), read back; and
+/// the TX power limit the driver holds, read back for the record (esp-radio sets it at start; unit 0.25 dBm).
+fn set_ps_none() -> (&'static str, i8) {
+    use esp_wifi_sys_esp32c6::include::{
+        esp_wifi_get_max_tx_power, esp_wifi_get_ps, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_NONE,
+    };
+    let mut ps = u32::MAX;
+    let mut tx = 0i8;
+    // SAFETY: the driver is started (WifiController::new starts it); each call reads or writes one caller-owned value.
+    let ok = unsafe {
+        esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE) == 0
+            && esp_wifi_get_ps(&mut ps) == 0
+            && esp_wifi_get_max_tx_power(&mut tx) == 0
+    };
+    let ps = match (ok, ps == wifi_ps_type_t_WIFI_PS_NONE) {
+        (true, true) => "none",
+        (true, false) => "NOT none (read back differs)",
+        (false, _) => "FAIL",
+    };
+    (ps, tx)
+}
+
+/// The regulatory domain (#637: set NL explicitly at every start and read it back, not the default "01"/802.11d; esp-radio
+/// applies "CN" in `WifiController::new` and its setter is unstable API). Channels 1..=13, manual policy. The text says
+/// what the driver reads back.
+fn set_country_nl() -> &'static str {
+    use esp_wifi_sys_esp32c6::include::{
+        esp_wifi_get_country, esp_wifi_set_country, wifi_country_policy_t_WIFI_COUNTRY_POLICY_MANUAL, wifi_country_t,
+    };
+    let want = wifi_country_t {
+        cc: *b"NL ",
+        schan: 1,
+        nchan: 13,
+        max_tx_power: 0,
+        policy: wifi_country_policy_t_WIFI_COUNTRY_POLICY_MANUAL,
+    };
+    let mut got = wifi_country_t { cc: [0; 3], schan: 0, nchan: 0, max_tx_power: 0, policy: 0 };
+    // SAFETY: the driver is initialised (a controller exists); both calls take a pointer to a caller-owned struct and
+    // copy it.
+    let ok = unsafe { esp_wifi_set_country(&want) == 0 && esp_wifi_get_country(&mut got) == 0 };
+    let same = got.cc[..2] == *b"NL" && got.schan == 1 && got.nchan == 13;
+    match (ok, same) {
+        (true, true) => "NL 1-13",
+        (true, false) => "NOT NL (read back differs)",
+        (false, _) => "FAIL",
+    }
+}
+
+fn station_mac() -> [u8; 6] {
+    use esp_wifi_sys_esp32c6::include::{esp_wifi_get_mac, wifi_interface_t_WIFI_IF_STA};
+    let mut mac = [0u8; 6];
+    // SAFETY: the driver is initialised; it writes six bytes into `mac`.
+    let _ = unsafe { esp_wifi_get_mac(wifi_interface_t_WIFI_IF_STA, mac.as_mut_ptr()) };
+    mac
+}
+
+/// Disconnect (a deauthentication on air when associated), then drop the controller: Wi-Fi stops and deinitialises.
+fn leave(ctl: &mut Option<WifiController<'static>>) {
+    if let Some(mut w) = ctl.take() {
+        let _ = block_on(w.disconnect_async());
+        drop(w);
+        say(format_args!("c6 wifi: stopped"));
+    }
+}
+
+/// While up: a disconnect within `WATCH_MS` is a lost link (retried after the backoff).
+fn watch(st: &mut Station, w: &mut WifiController<'static>) {
+    let lost = {
+        let mut f = core::pin::pin!(w.wait_for_disconnect_async());
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let until = ms().wrapping_add(WATCH_MS);
+        loop {
+            if let core::task::Poll::Ready(r) = core::future::Future::poll(f.as_mut(), &mut cx) {
+                // NotConnected: the event came while nobody listened; the link is gone all the same
+                break Some(r.map_or(0, |d| reason_code(d.reason)));
+            }
+            if ms().wrapping_sub(until) < (1 << 31) {
+                break None;
+            }
+            threads::sleep_ms(10);
+        }
+    };
+    if let Some(reason) = lost {
+        st.failed(reason, ms());
+    }
+}
+
+/// The IEEE / IDF reason code of a disconnect (esp-radio keeps its own mapping private): the ones a bench reads, 1
+/// (unspecified) for the rest.
+fn reason_code(r: DisconnectReason) -> u16 {
+    use DisconnectReason as R;
+    match r {
+        R::AuthenticationExpired => 2,
+        R::AuthenticationLeave => 3,
+        R::DisassociatedDueToInactivity => 4,
+        R::AssociationLeave => 8,
+        R::MicFailure => 14,
+        R::FourWayHandshakeTimeout => 15,
+        R::_802_1xAuthenticationFailed => 23,
+        R::MissingAcks => 34,
+        R::Timeout => 39,
+        R::BeaconTimeout => 200,
+        R::NoAccessPointFound => 201,
+        R::AuthenticationFailed => 202,
+        R::AssociationFailed => 203,
+        R::HandshakeTimeout => 204,
+        R::ConnectionFailed => 205,
+        R::NoAccessPointFoundWithCompatibleSecurity => 210,
+        _ => 1,
+    }
+}

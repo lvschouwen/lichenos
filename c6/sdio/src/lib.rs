@@ -6,6 +6,7 @@
 //! - [`rx`], [`tx`]: the two directions' queues and the slave's token and packet-length counters.
 //! - [`engine`]: `lichen_link::Link` as the device end, the channels served (control, diag, backlight), credits as
 //!   backpressure, priority, host-loss handling.
+//! - [`station`]: the Wi-Fi station's policy (#770): join, leave, backoff, what to report.
 //! - [`stats`]: the counters directive §7 asks for.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -28,6 +29,7 @@ pub mod engine;
 pub mod fifo;
 pub mod pool;
 pub mod rx;
+pub mod station;
 pub mod stats;
 pub mod tx;
 

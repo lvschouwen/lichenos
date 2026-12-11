@@ -127,7 +127,9 @@ and scheduler (owner decision 1A, 2026-12-08). Release build at the commit that 
 
 ## What later parts need (to measure, not budgets)
 
-- **Radio blob heap:** 72 KB today (above); size it from the low-water mark of a Wi-Fi + BLE run.
+- **Radio blob heap:** 112 KB since #770 (72 KB held a scan-only image; a WPA2 station adds the supplicant and the dynamic
+  RX/TX buffers); size it from the low-water mark of a joined Wi-Fi run, then Wi-Fi + BLE.
+- **SDIO receive buffers:** 11 since #770 (one for the Wi-Fi channel's credit), +1,536 B of `.bss`.
 - **Runtime thread stacks:** the pool above; its slot size follows the measured requests and high-water marks.
 - **SDIO slave (#736, measured at its first increment):** static SRAM 60,160 B of the 452,112 B window (`_stack_top` - 0x40800000), about
   31.8 KB more than before: the 16 frame buffers (10 receive, 6 transmit, 1536 B each) 24,576 B, the engine 1,776 B,

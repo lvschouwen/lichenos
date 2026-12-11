@@ -418,7 +418,11 @@ pub fn init(fw_id: u32, seed: u32) -> Readback {
     let boot_gen = (entropy() ^ seed.rotate_left(13) ^ (hw::systimer() as u32)).max(1);
     // SAFETY: before any thread runs, interrupts off: the only access to the engine's static.
     unsafe {
-        (*(&raw mut ENGINE)).write(Engine::new(fw_id, [0; 16], boot_gen, Ledc));
+        let e = Engine::new(fw_id, [0; 16], boot_gen, Ledc);
+        // the radio build runs the Wi-Fi station (#770); the recovery kernel offers no Wi-Fi channel
+        #[cfg(feature = "radio")]
+        let e = e.with_station();
+        (*(&raw mut ENGINE)).write(e);
     }
     hw_init();
     arm_all(engine());
@@ -446,6 +450,18 @@ pub struct Readback {
 /// The text the link carries on its diag channel (the heartbeat's lines).
 pub fn publish(text: &[u8]) {
     threads::irq_off(|| engine().set_line(text));
+}
+
+/// The station's next request from the P4 (#770): JOIN, LEAVE (a QUIESCE reads as one) or STATUS_REQ.
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn wifi_take() -> Option<lichen_link::wifi::Request> {
+    threads::irq_off(|| engine().take_wifi())
+}
+
+/// The station's status, for the P4 (sent once per change, and again at every link-up).
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn wifi_status(s: lichen_link::wifi::Status) {
+    threads::irq_off(|| engine().set_wifi_status(s));
 }
 
 /// The SDIO path's diag fields (`Engine::diag_fields`), for the diag line's tail.

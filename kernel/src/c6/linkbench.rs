@@ -157,6 +157,8 @@ fn print_event(e: &HostEvent, s: &Session, w: &mut Essl<'_>) {
         HostEvent::Backlight([op, status, d, k]) => {
             kreplyln!("c6link ev=bl op={op:#x} status={status} display={d} keyboard={k}")
         }
+        // the bench never asks the station anything (#770), and this RAM image sits at the load-ram bound: no text
+        HostEvent::Wifi(_) => {}
     }
 }
 

@@ -12,7 +12,8 @@
 //! a set and its monotonic input is `Host::mono_us`.
 //!
 //! POWER answers before the badge acts (`Reply::PowerAccepted`): `Host::power` only books the op, and the kernel acts
-//! on it in a later serve pass, once the reply is out. Ops without a server yet (update, net, radio status, sleep)
+//! on it in a later serve pass, once the reply is out. NET_STATUS answers what `Host::net` knows (#770: the C6
+//! station's state; ENOTSUP in a kernel without the C6 link). Ops without a server yet (update, radio status, sleep)
 //! are ENOTSUP. The settings store opens at its first use; a failed open is retried at the next.
 use crate::clock::{Clock, ClockError};
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
@@ -21,7 +22,9 @@ use crate::settings::{self, Settings};
 use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
-use lichen_abi::svc::system::{Health, Level, PowerOp, Reply, Request, SysInfo, TimeInfo, TimeSource, C6, VALUE_MAX};
+use lichen_abi::svc::system::{
+    Health, Level, Net, PowerOp, Reply, Request, SysInfo, TimeInfo, TimeSource, C6, VALUE_MAX,
+};
 use lichen_abi::wire::WireError;
 use lichen_abi::{err, Errno};
 
@@ -39,6 +42,10 @@ pub trait Host {
     fn sysinfo(&self) -> SysInfo<'static>;
     fn health(&self) -> Health;
     fn c6(&self) -> C6<'static>;
+    /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
+    fn net(&self) -> Option<Net> {
+        None
+    }
     /// The uptime in ms (wrapping), the rate limit's clock.
     fn now_ms(&self) -> u32;
     /// The monotonic clock in µs since boot (TIME_MONO's, 64-bit), the wall clock's input. Required: a 32-bit ms
@@ -193,7 +200,8 @@ impl<H: Host> SystemSvc<H> {
                 Reply::TimeSet(self.time_set(utc_us, source, uncertainty_us)?)
             }
             Request::UpdateStatus | Request::Update { .. } => return Err(err::ENOTSUP),
-            Request::NetStatus | Request::RadioStatus => return Err(err::ENOTSUP),
+            Request::NetStatus => Reply::Net(self.host.net().ok_or(err::ENOTSUP)?),
+            Request::RadioStatus => return Err(err::ENOTSUP),
         })
     }
 }

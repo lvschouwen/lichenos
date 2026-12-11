@@ -765,6 +765,7 @@ dependencies = [
  "esp-hal",
  "esp-radio",
  "esp-radio-rtos-driver",
+ "esp-wifi-sys-esp32c6",
  "lichen-c6-diag",
  "lichen-c6-sched",
  "lichen-c6-sdio",

@@ -1,5 +1,5 @@
 //! The C6's end of the P4 <-> C6 link (#736): the same `lichen_link::Link` the P4 runs (as `Role::Device`), the buffer
-//! pools, and the three channels this increment serves (control, diag, backlight). No registers and no unsafe: the
+//! pools, and the channels this end serves (control, diag, backlight, and Wi-Fi's control bodies, #770). No registers and no unsafe: the
 //! kernel's SDIO glue moves buffers between the hardware and this engine and calls [`Engine::poll`] on every pass.
 //!
 //! Rules this file keeps:
@@ -17,6 +17,7 @@ use crate::fifo::Fifo;
 use crate::rx::{Ready, RxPath};
 use crate::stats::Stats;
 use crate::tx::{TxPath, TxStart};
+use lichen_link::wifi::{Request, StaState, Status, STATUS_LEN};
 use lichen_link::{
     frame::frame_len, Channel, Config, Control, Event, Ident, Link, Role, Scheduler, CHANNELS, HEADER_LEN, MAX_FRAME,
     VERSION_MAJOR, VERSION_MINOR,
@@ -24,10 +25,11 @@ use lichen_link::{
 
 /// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
 pub const FRAME_BUF: usize = MAX_FRAME;
-pub const RX_BUFS: usize = 10;
+pub const RX_BUFS: usize = 11;
 pub const TX_BUFS: usize = 6;
 /// What this end can receive per channel before it grants more: the P4 may have this many frames outstanding.
-pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 0, 0, 0];
+/// Wi-Fi (#770) takes one: its bodies are copied out at once, so one buffer keeps up.
+pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 1, 0, 0];
 pub const WINDOW: u16 = 4;
 pub const HEARTBEAT_MS: u32 = 1000;
 /// Silence from the P4 for this long (at least twice the heartbeat interval) declares it lost.
@@ -54,7 +56,7 @@ const ECHO_Q: usize = CREDITS[1] as usize;
 const BL_Q: usize = CREDITS[2] as usize;
 // frames that can be waiting for a reply never exceed the credits that were granted for them, and the DMA list
 // keeps two buffers beyond them for the P4's credit-free frames (handshake, carriers, heartbeats)
-const _: () = assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + 2 <= RX_BUFS as u16);
+const _: () = assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + CREDITS[4] + 2 <= RX_BUFS as u16);
 const _: () = assert!(TX_BUFS >= 4);
 const _: () = assert!(FRAME_BUF.is_multiple_of(4) && FRAME_BUF <= 16383, "a descriptor takes a 14-bit size, in words");
 const _: () = assert!(LOSS_MS >= 2 * HEARTBEAT_MS);
@@ -79,10 +81,12 @@ impl Default for Bufs {
     }
 }
 
-/// The link configuration the device offers (the handshake intersects it with the host's).
-pub fn link_config(build_id: u32) -> Config {
+/// The link configuration the device offers (the handshake intersects it with the host's). `station`: this build runs
+/// the Wi-Fi station (#770), so it offers the Wi-Fi channel; the radio-less recovery kernel does not.
+pub fn link_config(build_id: u32, station: bool) -> Config {
+    let wifi = if station { Channel::Wifi.cap() } else { 0 };
     Config {
-        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap(),
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi,
         required: Channel::Control.cap(),
         max_frame: FRAME_BUF as u16,
         window: WINDOW,
@@ -143,6 +147,11 @@ enum Pending {
     Time(u64),
 }
 
+/// The station is stopped, or never reported (it starts stopped).
+fn station_off(s: Option<Status>) -> bool {
+    s.is_none_or(|s| matches!(s.state, StaState::Off | StaState::Fault))
+}
+
 /// What a received frame asks for, copied out of the buffer so the buffer can be released.
 enum Act {
     Nothing,
@@ -152,6 +161,8 @@ enum Act {
     /// A diag body whose kind byte is not an echo request.
     DiagRejected,
     Backlight([u8; 3], usize),
+    /// A Wi-Fi body, decoded (`None`: refused).
+    Wifi(Option<Request>),
     Ctl(Control),
 }
 
@@ -175,6 +186,7 @@ fn classify(ev: Event<'_>) -> Act {
             // a request longer than any defined one is bad whatever its first bytes say
             Act::Backlight(b, if payload.len() > 3 { 4 } else { n })
         }
+        Event::Data { channel: Channel::Wifi, payload } => Act::Wifi(Request::decode(payload)),
         Event::Control(c) => Act::Ctl(c),
         _ => Act::Nothing,
     }
@@ -201,14 +213,26 @@ pub struct Engine<B: Backlight> {
     md5: [u8; 16],
     /// Boot generation (TIME's `gen`): never 0, different on every boot.
     boot_gen: u32,
-    /// The token of the last QUIESCE the host sent that has been acknowledged (the radios are off: there are none yet).
+    /// The token of the last QUIESCE the host sent that has been acknowledged. The radio thread sees it in
+    /// [`Engine::take_wifi`] as a LEAVE.
     pub quiesced: Option<u32>,
+    /// What the host wants of the station (the latest JOIN or LEAVE), and whether it asked for the status; taken by the
+    /// radio thread ([`Engine::take_wifi`]).
+    wifi_want: Option<Request>,
+    wifi_ask: bool,
+    /// The station's latest status: `wifi_out` waits for the Wi-Fi credit, `wifi_last` is sent again at every link-up.
+    wifi_out: Option<Status>,
+    wifi_last: Option<Status>,
+    /// This build runs the station ([`Engine::with_station`]).
+    station: bool,
+    /// A QUIESCE whose ack waits for the station to report itself off (QUIESCE_ACK means the radios are stopped).
+    quiesce_hold: Option<u32>,
 }
 
 impl<B: Backlight> Engine<B> {
     pub fn new(fw_id: u32, md5: [u8; 16], boot_gen: u32, backlight: B) -> Self {
         Engine {
-            link: Link::new(Role::Device, link_config(fw_id)),
+            link: Link::new(Role::Device, link_config(fw_id, false)),
             sched: Scheduler::new(),
             rx: RxPath::new(),
             tx: TxPath::new(),
@@ -225,7 +249,21 @@ impl<B: Backlight> Engine<B> {
             md5,
             boot_gen: boot_gen.max(1),
             quiesced: None,
+            wifi_want: None,
+            wifi_ask: false,
+            wifi_out: None,
+            wifi_last: None,
+            station: false,
+            quiesce_hold: None,
         }
+    }
+
+    /// This build runs the Wi-Fi station: offer the Wi-Fi channel, and hold a QUIESCE_ACK until the station is off.
+    /// Before the first handshake only.
+    pub fn with_station(mut self) -> Self {
+        self.station = true;
+        self.link = Link::new(Role::Device, link_config(self.fw_id, true));
+        self
     }
 
     pub fn link(&self) -> &Link {
@@ -273,6 +311,31 @@ impl<B: Backlight> Engine<B> {
     pub(crate) fn force_unbuildable_line(&mut self) {
         self.line_len = 0;
         self.line_pending = true;
+    }
+
+    /// The station's next request: the host's wanted network (JOIN or LEAVE) first, then a status request. A QUIESCE
+    /// (install or reset: the radios must be off) reads as LEAVE, ahead of anything the host asked before it.
+    pub fn take_wifi(&mut self) -> Option<Request> {
+        if let Some(w) = self.wifi_want.take() {
+            return Some(w);
+        }
+        core::mem::take(&mut self.wifi_ask).then_some(Request::StatusReq)
+    }
+
+    /// The station's status changed: send it (a newer one replaces one not yet sent). A QUIESCE waiting for the station
+    /// to stop is acknowledged once it reports itself off.
+    pub fn set_wifi_status(&mut self, s: Status) {
+        self.wifi_out = Some(s);
+        self.wifi_last = Some(s);
+        if station_off(Some(s)) {
+            if let Some(token) = self.quiesce_hold.take() {
+                if self.ctl.push(Pending::QuiesceAck(token)).is_err() {
+                    // unreachable: the held QUIESCE kept its control credit, so its queue slot is free
+                    Stats::bump(&mut self.stats.ctl_dropped);
+                    let _ = self.link.grant(Channel::Control, 1);
+                }
+            }
+        }
     }
 
     /// The receive buffer the DMA completes next, for the glue to look at its descriptor.
@@ -326,6 +389,7 @@ impl<B: Backlight> Engine<B> {
     /// Everything waiting for a peer that is gone or a session that is void.
     fn drop_work(&mut self) {
         self.ctl.clear();
+        self.quiesce_hold = None;
         self.bl.clear();
         while let Some(h) = self.echo.pop() {
             let _ = self.rx.release(h.buf);
@@ -339,6 +403,10 @@ impl<B: Backlight> Engine<B> {
             if rx.event == Event::PeerLost {
                 Stats::bump(&mut self.stats.peer_lost);
                 self.drop_work();
+                // the radio transmits only while a host wants it: a host that went silent wants nothing until it says so
+                if self.station {
+                    self.wifi_want = Some(Request::Leave);
+                }
             } else if self.tx.queued() == 0 {
                 self.queue_scratch(bufs, &scratch, rx.reply);
             }
@@ -436,6 +504,8 @@ impl<B: Backlight> Engine<B> {
                 // the reply is queued after this: frames built for the old session must not go out first
                 self.drop_work();
                 self.max_frame = usize::from(max_frame);
+                // a new host session has not seen the station: tell it again
+                self.wifi_out = self.wifi_last;
                 Stats::bump(&mut self.stats.up);
             }
             Act::Echo => {
@@ -453,6 +523,10 @@ impl<B: Backlight> Engine<B> {
                     Stats::bump(&mut self.stats.backlight_bad);
                 }
             }
+            Act::Wifi(r) => {
+                self.wifi_request(r);
+                grant = Some(Channel::Wifi);
+            }
             Act::Ctl(c) => grant = self.control(c),
         }
         if !keep {
@@ -463,6 +537,19 @@ impl<B: Backlight> Engine<B> {
         }
     }
 
+    /// A Wi-Fi body from the host, copied out (its buffer and credit go back at once).
+    fn wifi_request(&mut self, r: Option<Request>) {
+        match r {
+            Some(Request::StatusReq) => self.wifi_ask = true,
+            Some(w) => self.wifi_want = Some(w),
+            None => {
+                Stats::bump(&mut self.stats.wifi_bad);
+                return;
+            }
+        }
+        Stats::bump(&mut self.stats.wifi_reqs);
+    }
+
     /// A control message from the host: queue the answer (its credit is returned when the answer is built), or
     /// return the credit at once for a message that needs none.
     fn control(&mut self, c: Control) -> Option<Channel> {
@@ -470,6 +557,14 @@ impl<B: Backlight> Engine<B> {
             Control::IdentReq => Pending::Ident,
             Control::Quiesce { token, .. } => {
                 Stats::bump(&mut self.stats.quiesce);
+                if self.station {
+                    self.wifi_want = Some(Request::Leave);
+                    if !station_off(self.wifi_last) {
+                        // the ack (and the credit with it) waits for the station's own report: `set_wifi_status`
+                        self.quiesce_hold = Some(token);
+                        return None;
+                    }
+                }
                 Pending::QuiesceAck(token)
             }
             Control::TimeReq { t1 } => Pending::Time(t1),
@@ -524,6 +619,9 @@ impl<B: Backlight> Engine<B> {
         if !self.echo.is_empty() || self.line_pending {
             ready |= Channel::Diag.cap();
         }
+        if self.wifi_out.is_some() {
+            ready |= Channel::Wifi.cap();
+        }
         let pick = if ready == 0 { None } else { self.sched.pick(&self.link, ready) };
         // nothing to say and no ack or grant owed: take no buffer (pool use stays a measure of real traffic)
         if pick.is_none() && !self.link.needs_carrier() {
@@ -549,7 +647,9 @@ impl<B: Backlight> Engine<B> {
         if !self.link.needs_carrier() {
             return None;
         }
-        [Channel::Control, Channel::Diag, Channel::Backlight].into_iter().find_map(|c| self.link.carrier(c, out).ok())
+        [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi]
+            .into_iter()
+            .find_map(|c| self.link.carrier(c, out).ok())
     }
 
     fn build_on(&mut self, ch: Channel, rx: &mut [[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8], t: Time) -> Option<usize> {
@@ -563,6 +663,13 @@ impl<B: Backlight> Engine<B> {
                 Some(n)
             }
             Channel::Diag => self.build_diag(rx, out),
+            Channel::Wifi => {
+                let mut body = [0u8; STATUS_LEN];
+                let len = self.wifi_out?.encode(&mut body)?;
+                let n = self.link.send(Channel::Wifi, body.get(..len)?, out).ok()?;
+                self.wifi_out = None;
+                Some(n)
+            }
             _ => None,
         }
     }

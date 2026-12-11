@@ -1,7 +1,8 @@
 //! esp-radio on the Lichen C6 kernel (#735, owner decisions 2026-12-08: our trap entry and scheduler implement the
 //! driver trait, XIP, esp-alloc). The adapter maps esp-radio-rtos-driver's scheduler and wait-queue traits onto
 //! `threads` (the semaphores, queues and timers are the crate's Compat types on top of the wait queues), dispatches
-//! the Wi-Fi interrupt from `k_trap`, and runs the radio thread: a passive Wi-Fi scan, no transmission.
+//! the Wi-Fi interrupt from `k_trap`, and runs the radio thread: the station the P4 asks for (`station`, #770), or in
+//! the `radio-scan` bench build a passive Wi-Fi scan with no transmission.
 //!
 //! Context rule: esp-radio calls the adapter from threads and, through the blob's interrupt handler, from the trap.
 //! In the trap (`threads::in_isr`) nothing may `ecall`: notify and yield act on the scheduler directly, a blocking
@@ -21,9 +22,9 @@ use lichen_c6_sched::{Tid, MAX_PRIO};
 /// of the C6's vectored range (esp-metadata-generated esp32c6 `[vector 0] 16`). esp-hal programs only the matrix map
 /// (`map_raw`); type, priority and enable are ours (`tick::line_on`).
 pub const LINE: u32 = 16;
-/// The radio heap (esp-alloc, owner decision 3): sized from the dry run (72 KB for a scan-only image); the diag line's
-/// heap_min shows what a scan really leaves.
-pub const HEAP_BYTES: usize = 72 * 1024;
+/// The radio heap (esp-alloc, owner decision 3): 72 KB held a scan-only image; a WPA2 station (#770) also holds the
+/// supplicant and the dynamic RX/TX buffers, so it gets 40 KB more until a joined run's heap_min says what it needs.
+pub const HEAP_BYTES: usize = 112 * 1024;
 /// Passive dwell per channel: long enough to catch a beacon (102.4 ms interval), short of esp-radio's 1500 ms warning.
 const PASSIVE_MS: u64 = 120;
 const SCAN_EVERY_MS: u32 = 30_000;
@@ -65,7 +66,7 @@ fn ptr_queue(p: WaitQueuePtr) -> u16 {
 }
 
 /// The microsecond clock esp-radio sees: SYSTIMER, the clock the tick deadlines are computed against.
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     crate::hw::systimer() / 16
 }
 
@@ -242,7 +243,7 @@ impl Write for Out {
     }
 }
 
-fn say(args: core::fmt::Arguments) {
+pub(crate) fn say(args: core::fmt::Arguments) {
     let mut o = Out { buf: [0; 200], n: 0 };
     let _ = o.write_fmt(args);
     let _ = o.write_str("\n");
@@ -251,7 +252,7 @@ fn say(args: core::fmt::Arguments) {
 
 /// Poll a future to completion from a thread: the scan's only await is esp-radio's event channel, so polling every
 /// 10 ms (asleep in between, never spinning above idle) costs nothing a waker would save.
-fn block_on<F: core::future::Future>(f: F) -> F::Output {
+pub(crate) fn block_on<F: core::future::Future>(f: F) -> F::Output {
     let mut f = core::pin::pin!(f);
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     loop {
@@ -268,8 +269,9 @@ fn block_on<F: core::future::Future>(f: F) -> F::Output {
 #[used]
 static RADIO_SCAN_MARKER: &str = "LICHEN-C6-RADIO-SCAN-BUILD";
 
-/// The radio thread: Wi-Fi up as a station that never joins, then a passive scan every 30 s (no probe request, no
-/// transmission), each summarised in one `c6 wifi: scan` line.
+/// The radio thread: the station the P4 asks for (`station::run`); in the radio-scan bench build instead Wi-Fi up as a
+/// station that never joins, then a passive scan every 30 s (no probe request, no transmission), each summarised in one
+/// `c6 wifi: scan` line.
 pub fn thread() -> ! {
     // after the boot lines and the SDIO slave's start
     threads::sleep_ms(500);
@@ -278,10 +280,7 @@ pub fn thread() -> ! {
     #[cfg(feature = "radio-scan")]
     say(format_args!("c6 wifi: {}", RADIO_SCAN_MARKER));
     if !core::hint::black_box(cfg!(feature = "radio-scan")) {
-        say(format_args!("c6 wifi: off (no radio-scan build; the radio service #637 starts it)"));
-        loop {
-            threads::sleep_ms(60_000);
-        }
+        crate::station::run();
     }
     crate::tick::line_on(LINE);
     // SAFETY: the WIFI peripheral's only user; kmain dropped esp_hal::init's Peripherals unused.
@@ -342,8 +341,8 @@ impl core::fmt::Display for Out {
     }
 }
 
-/// The radio's resources after a scan: pool stacks, wait-queue ids and the heap.
-fn status() {
+/// The radio's resources after a scan or a station change: pool stacks, wait-queue ids and the heap.
+pub(crate) fn status() {
     let (used, peak, largest, q, qpeak) = threads::radio_counts();
     let h = heap();
     say(format_args!(

@@ -41,6 +41,10 @@ c6-mgr = ["c6-link", "boot-core/c6img"]
 # The #773 raw entropy dump (a bench image, never prod): the kernel prints raw words of the noise source, first before it is
 # brought up, then after, for SP 800-90B estimation by the bench. check.sh keeps its texts out of every other image.
 rng-dump = ["blk"]
+# The #770 Wi-Fi bench image (`./build.sh esp32p4 wifi-bench`): prod with the C6 manager, plus the bench network's
+# credentials from LICHEN_WIFI_FILE (build.rs; refused for every other image), sent to the C6 as JOIN at every link-up.
+# Bench only, never released: check.sh keeps its marker and its gate-dummy credentials out of every other image.
+wifi-bench = ["blk", "c6-mgr"]
 sd-fault-absent = ["blk"]
 sd-fault-init = ["blk"]
 sd-fault-read = ["blk"]

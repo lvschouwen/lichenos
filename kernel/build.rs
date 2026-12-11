@@ -75,6 +75,7 @@ fn main() {
     };
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("c6-manifest.bin"), manifest).unwrap();
+    wifi_creds(&out_dir);
     // Check builds embed the two harness apps, each linked for its platform's slots (v3/build.sh builds them first).
     // Without the variables (a plain cargo call, e.g. the gate's esp32p4 clippy) the images build.sh wrote are used.
     // The #618 process-stage apps run on the P4 only, so only that build needs them.
@@ -173,4 +174,34 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         }
     }
     g
+}
+
+/// The bench network's credentials (#770), for the `wifi-bench` image only: `LICHEN_WIFI_FILE` names a file of
+/// `ssid=...` and `psk=...` lines (the bench host's, never in the repository). Fails closed both ways: `wifi-bench` without
+/// the file stops the build, and the file named for any other image stops it too, so no other image can carry them.
+/// Nothing here prints a value (cargo shows build-script panics; the messages name the variable and the rule only).
+fn wifi_creds(out_dir: &std::path::Path) {
+    println!("cargo:rerun-if-env-changed=LICHEN_WIFI_FILE");
+    let bench = std::env::var("CARGO_FEATURE_WIFI_BENCH").is_ok();
+    let file = std::env::var("LICHEN_WIFI_FILE").ok().filter(|p| !p.is_empty());
+    let (ssid, psk) = match (bench, file) {
+        (false, None) => (Vec::new(), Vec::new()),
+        (false, Some(_)) => panic!("LICHEN_WIFI_FILE is set for an image without `wifi-bench`: only the wifi-bench image may carry credentials"),
+        (true, None) => panic!("the wifi-bench image needs LICHEN_WIFI_FILE (ssid= and psk= lines)"),
+        (true, Some(p)) => {
+            println!("cargo:rerun-if-changed={p}");
+            let text = std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("LICHEN_WIFI_FILE: cannot read the file"));
+            let field = |k: &str| {
+                text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(|v| v.as_bytes().to_vec())
+            };
+            let ssid = field("ssid").unwrap_or_else(|| panic!("LICHEN_WIFI_FILE: no ssid= line"));
+            let psk = field("psk").unwrap_or_default();
+            // the bounds lichen_link::wifi::Creds checks; a file it would refuse fails here, not on the badge
+            let psk_ok = psk.is_empty() || (8..64).contains(&psk.len()) || (psk.len() == 64 && psk.iter().all(u8::is_ascii_hexdigit));
+            assert!((1..=32).contains(&ssid.len()) && psk_ok, "LICHEN_WIFI_FILE: ssid 1..=32 bytes, psk empty, 8..=63 or 64 hex");
+            (ssid, psk)
+        }
+    };
+    let rs = format!("pub const SSID: &[u8] = &{ssid:?};\npub const PSK: &[u8] = &{psk:?};\n");
+    std::fs::write(out_dir.join("wifi-creds.rs"), rs).unwrap();
 }

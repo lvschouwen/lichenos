@@ -206,8 +206,8 @@ v6.1's `esp_hal_sd` sequences (reference only). The `sdio` thread (priority 4) o
 clears status and notifies it.
 
 - **One descriptor, one frame.** The receive buffer is `FRAME_BUF` = 1536 B (`lichen_link::MAX_FRAME`), the value the
-  P4 passes to `essl::Link::new`: a packet costs one token. 10 receive and 6 transmit buffers (24,576 B of
-  `.bss`), credits 4 control, 2 diag, 2 backlight, window 4, heartbeat 1 s, host loss after 5 s.
+  P4 passes to `essl::Link::new`: a packet costs one token. 11 receive and 6 transmit buffers (26,112 B of
+  `.bss`), credits 4 control, 2 diag, 2 backlight, 1 Wi-Fi (#770), window 4, heartbeat 1 s, host loss after 5 s.
 - **Transmit** is packet mode, one frame on the wire at a time; `PKT_LEN` is raised to include a frame only when its DMA
   starts. The next frame is chosen as late as possible by `lichen_link::Scheduler` (control first).
 - **Backpressure.** A received frame is handled only when a transmit buffer is free for its reply; credits are granted
@@ -222,6 +222,12 @@ clears status and notifies it.
   sets, `[2]` reads; reply `[op | 0x80, status, display %, keyboard %]`, levels clamped to 10..=80, status 0 applied,
   1 this build cannot drive the backlight, 2 bad request (a level above 100). 0 is off; any other level is held to 10..=80 (v2's rule). The
   levels in the reply are read back from the LEDC duty registers after two PWM periods, never echoed from the request.
+  Wi-Fi (channel 4, #770; layout in `lichen_link::wifi`): host to device JOIN (SSID and passphrase), LEAVE, STATUS_REQ;
+  device to host STATUS (state off/joining/up/retry/fault, last disconnect reason, channel, RSSI, station MAC, joins and
+  failures). JOIN is the wanted state, sent at every link-up (LEAVE by every image but the `wifi-bench` one); a QUIESCE
+  reads as LEAVE. The C6 starts Wi-Fi only on a JOIN and drops the controller on LEAVE. A failed join or a lost link is
+  retried after 1, 4, 16, then 60 s (`lichen_c6_sdio::station`). Power save NONE, country NL set and read back at every
+  start. No SSID, passphrase, BSSID or MAC is printed on either side.
 - **Backlight hardware** (`c6/kernel/src/backlight.rs`): LEDC low-speed timer 0, 25 kHz, 8 bits, crystal clock; channel 0 on GPIO15 (display),
   channel 1 on GPIO10 (keyboard), active high, boot levels 30 % and 10 %, set first thing in `kmain`; the LEDC gamma (fade) RAM is programmed as a plain duty write first (one range, the rest cleared, IDF's `ledc_duty_config`), so a duty write never starts a fade. Pins, polarity, frequency and levels are from v2's
   `c6/main/backlight.c` (`legacy/v2` tag) and the hardware notes (display GPIO15, keyboard GPIO10 PWM come from the C6).
@@ -263,4 +269,6 @@ clears status and notifies it.
   card is enumerated again by steps. A controller whose own reset fails is dead for both slots, as before.
 - **Backlight** is the first channel in use: the wanted levels are sent when they change and again after every link
   start, and `kernel: backlight: applied screen=<n> keyboard=<n>` is the C6's PWM read back. A key that wakes a screen the
-  C6 reported off is dropped. Radio channels and the C6 manager (#734) take the same session.
+  C6 reported off is dropped. Radio channels and the C6 manager (#734) take the same session: the Wi-Fi station's
+  reports print as `c6 wifi: <state> ch=<n> rssi=<dBm> joins=<n> fails=<n> reason=<code>` and answer SYSTEM's
+  NET_STATUS (`has_ip` stays false until the network service, #770 increment 3).

@@ -56,7 +56,7 @@ struct Slave {
 impl Slave {
     fn new() -> Slave {
         Slave {
-            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, Bl::default()),
+            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, Bl::default()).with_station(),
             bufs: Box::new(Bufs::new()),
             armed: VecDeque::new(),
             now: 1000,
@@ -83,7 +83,7 @@ impl Slave {
     fn reset_c6(&mut self, boot_ms: u32) {
         self.gen_counter += 1;
         self.boot_gen = self.gen_counter;
-        self.eng = Engine::new(0xAABB_CCDD, [7; 16], self.boot_gen, Bl::default());
+        self.eng = Engine::new(0xAABB_CCDD, [7; 16], self.boot_gen, Bl::default()).with_station();
         *self.bufs = Bufs::new();
         self.armed.clear();
         self.inflight = None;
@@ -447,4 +447,31 @@ fn a_burst_after_up_never_replays_hello() {
     r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
     r.h.request_burst(5);
     r.until("burst", 200, |r| r.h.stats().burst_frames == 5);
+}
+
+#[test]
+fn a_join_reaches_the_station_and_its_status_comes_back_as_an_event() {
+    use lichen_link::wifi::{Creds, Request, StaState, Status};
+    let mut r = Rig::up();
+    assert!(r.h.wifi_on(), "the C6 engine offers the Wi-Fi channel");
+    let c = Creds::new(b"lab", b"passphrase").unwrap();
+    r.h.request_wifi(&Request::Join(c.clone())).unwrap();
+    r.until("the join at the station", 200, |r| r.s.eng.stats.wifi_reqs == 1);
+    assert_eq!(r.s.eng.take_wifi(), Some(Request::Join(c)));
+    let st = Status { state: StaState::Up, channel: 11, rssi: -60, joins: 1, ..Status::OFF };
+    r.s.eng.set_wifi_status(st);
+    r.until("the status", 200, |r| r.h.stats().wifi_status == 1);
+    assert_eq!(r.events.last(), Some(&HostEvent::Wifi(st)));
+}
+
+#[test]
+fn a_newer_wifi_request_replaces_one_not_yet_sent() {
+    use lichen_link::wifi::Request;
+    let mut r = Rig::up();
+    r.h.request_wifi(&Request::StatusReq).unwrap();
+    r.h.request_wifi(&Request::Leave).unwrap();
+    r.until("the request at the station", 200, |r| r.s.eng.stats.wifi_reqs == 1);
+    r.run(50);
+    assert_eq!(r.s.eng.stats.wifi_reqs, 1);
+    assert_eq!(r.s.eng.take_wifi(), Some(Request::Leave));
 }

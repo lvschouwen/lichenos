@@ -2,7 +2,8 @@
 //! backlight channel as its first user. All of it is cold code (KCOLD) behind one entry. The link is never waited for:
 //! boot and the services do not depend on it, and a C6 that never answers costs one short probe every few seconds.
 //! GOOD does not wait for the link either; only a trial pair's GOOD waits for the C6 manager's verdict (#734, `c6gate`),
-//! to which the link's HELLO is one input. The radio channels and the C6 manager (#734) take the same session.
+//! to which the link's HELLO is one input. The radio channels and the C6 manager (#734) take the same session: the
+//! Wi-Fi station's control bodies (#770) go through `cold::wifi`.
 use super::wire::{self, Essl};
 use crate::global::Global;
 use crate::kprintln;
@@ -127,6 +128,7 @@ fn on_event(n: &mut Net, e: HostEvent) {
             STATE.store(2, Relaxed);
             PEER.store(peer_build, Relaxed);
             UPS.fetch_add(1, Relaxed);
+            super::cold::wifi::link_up(&mut n.session);
         }
         HostEvent::Down(why) => {
             // only a link that was up is news: a C6 that never answers would repeat this for good
@@ -134,7 +136,9 @@ fn on_event(n: &mut Net, e: HostEvent) {
                 kprintln!("c6: link down ({})", reason(why));
             }
             n.light.lost();
+            super::cold::wifi::link_down();
         }
+        HostEvent::Wifi(st) => super::cold::wifi::status(st),
         // [op, status, screen %, keyboard %]: status 0 is done, and the levels are the PWM's read back
         HostEvent::Backlight([op, status, screen, keyboard]) => {
             if status == 0 && op & !0x80 != BL_GET {

@@ -45,6 +45,7 @@ struct TestHost<'a> {
     changed: Vec<(String, Vec<u8>)>,
     power: Option<PowerOp>,
     now: u32,
+    net: Option<lichen_abi::svc::system::Net>,
 }
 
 impl<'a> Host for TestHost<'a> {
@@ -77,6 +78,9 @@ impl<'a> Host for TestHost<'a> {
     fn c6(&self) -> C6<'static> {
         C6 { state: LinkState::Off, fw: "", resets: 0 }
     }
+    fn net(&self) -> Option<lichen_abi::svc::system::Net> {
+        self.net
+    }
     fn now_ms(&self) -> u32 {
         self.now
     }
@@ -108,6 +112,7 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         changed: Vec::new(),
         power: None,
         now: 0,
+        net: None,
     })
 }
 
@@ -227,6 +232,7 @@ fn store_errors_map_to_errnos() {
         changed: Vec::new(),
         power: None,
         now: 0,
+        net: None,
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
@@ -404,4 +410,15 @@ fn time_set_refuses_broken_sources_and_unauthenticated_overrides() {
     assert_eq!(time(&mut s, owner).state, ClockState::Trusted);
     let spoof = Request::TimeSet { utc_us: UTC + 9_000_000_000, source: TimeSource::Network, uncertainty_us: 0 };
     assert_eq!(call(&mut s, owner, spoof, |_| ()), Err(err::EBUSY));
+}
+
+#[test]
+fn net_status_answers_the_station_state_where_the_kernel_has_wifi() {
+    use lichen_abi::svc::system::{Net, WifiState};
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    assert_eq!(call(&mut s, SD, Request::NetStatus, |_| {}), Err(err::ENOTSUP), "no Wi-Fi in this kernel");
+    let up = Net { wifi: WifiState::Connected, rssi: -58, has_ip: false };
+    s.host().net = Some(up);
+    call(&mut s, SD, Request::NetStatus, |r| assert_eq!(r, Reply::Net(up))).unwrap();
 }

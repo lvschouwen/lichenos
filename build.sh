@@ -39,6 +39,13 @@
 #                                only, never release): target/lichen/esp32p4/kernel-ext-app.slot.bin; it prints one line and exits
 #   ./build.sh esp32p4 sys-dev   prod plus the #757 settings dev commands (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-sys-dev.bin (+ .elf)
+#   LICHEN_WIFI_FILE=<file> ./build.sh esp32p4 wifi-bench
+#                                the prod bundle and kernel (C6 manager included) with the bench network's credentials
+#                                (#770: `ssid=` and `psk=` lines), sent to the C6 as JOIN at every link-up. Bench only, never
+#                                released. LICHEN_WIFI_OUT=<scratchpad dir> is required: the kernel's target dir and
+#                                kernel-wifi-bench.{slot.bin,bin,elf,...} go there, never into target/ or the ELF archive
+#                                (only the gate's tools/tests/wifi-gate-dummy builds in place). The kernel's build.rs
+#                                refuses the file for any other image and this image without it
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -82,6 +89,8 @@ stable() { local dst=$1; shift; "$@" "$dst.new" && keep_same "$dst" "$dst.new"; 
 archive_elf() { # elf name
   local root=${LICHEN_ELF_ARCHIVE:-$HOME/.local/state/lichen-elfs}
   [ "$root" = off ] && return 0
+  # the #770 wifi-bench kernel carries the bench network's credentials: it stays in target/, never in the archive
+  case $2 in *wifi-bench*) return 0 ;; esac
   mkdir -p "$root/$LICHEN_BUILD_ID" && cp -f "$1" "$root/$LICHEN_BUILD_ID/$2.elf" || return 0
   ls -1t "$root" | tail -n +$((${LICHEN_ELF_KEEP:-5} + 1)) | while IFS= read -r old; do rm -rf -- "${root:?}/$old"; done
 }
@@ -233,8 +242,8 @@ else
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
     RUSTFLAGS='--cfg=sha2_backend_soft="compact"' \
     cargo build --locked -q --release ${KERNEL_CARGO_CFG:-} -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
-      --target-dir "target/kernel-esp32p4-$1"
-    cp "target/kernel-esp32p4-$1/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
+      --target-dir "${KERNEL_TARGET_DIR:-target/kernel-esp32p4-$1}"
+    cp "${KERNEL_TARGET_DIR:-target/kernel-esp32p4-$1}/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
     local img=$OUT/$3.elf
     if [ "${4:-}" = kcold ]; then
       # The cold code is not part of the ESP image: it goes into the blob at the slot's KCOLD offset (kcore kcold), bound to
@@ -323,6 +332,19 @@ else
     sd-init) prod_variant sd-init sd-fault-init ;;
     sd-read) prod_variant sd-read sd-fault-read ;;
     rng-dump) prod_variant rng-dump rng-dump ;;
+    wifi-bench)
+      # #770: a real network's credentials never stay in the slot's target/: with any file but the gate's dummy, the
+      # kernel's target dir (its build script writes the credentials there) and the images go to LICHEN_WIFI_OUT, a
+      # scratchpad the bench names. Only the gate's dummy builds in place (check.sh's guard reads it there).
+      if [ "$(realpath -m -- "${LICHEN_WIFI_FILE:-/}")" != "$(realpath tools/tests/wifi-gate-dummy)" ]; then
+        [ -n "${LICHEN_WIFI_OUT:-}" ] || { echo "wifi-bench: set LICHEN_WIFI_OUT to a scratchpad dir (credentials stay out of target/)" >&2; exit 2; }
+        mkdir -p "$LICHEN_WIFI_OUT"
+        KERNEL_TARGET_DIR=$LICHEN_WIFI_OUT/target prod_variant wifi-bench wifi-bench
+        mv -f "$OUT"/kernel-wifi-bench.* "$LICHEN_WIFI_OUT"/
+        echo "wifi-bench: images moved to $LICHEN_WIFI_OUT"
+      else
+        prod_variant wifi-bench wifi-bench
+      fi ;;
     check) checks ;;
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
     health-bench) kernel health-bench esp32p4,health-bench kernel-health-bench ;;
@@ -398,6 +420,6 @@ else
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read or rng-dump)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read, rng-dump or wifi-bench)" >&2; exit 2 ;;
   esac
 fi

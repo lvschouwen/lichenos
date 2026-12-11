@@ -23,6 +23,8 @@ mod hw;
 #[cfg(feature = "radio")]
 mod radio;
 mod sdio;
+#[cfg(feature = "radio")]
+mod station;
 mod threads;
 mod tick;
 

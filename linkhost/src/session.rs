@@ -15,6 +15,7 @@
 //! take, a transmit that finds no buffer for `STUCK_MS`) ends in step 1: the same procedure is the recovery for all.
 use crate::counters::Counters;
 use crate::{Wire, BL_REPLY, DIAG_ECHO_REPLY, DIAG_LINE, INTR_RESYNC, REG_GEN, REG_RESYNC};
+use lichen_link::wifi::{Request as WifiRequest, Status as WifiStatus, BODY_MAX as WIFI_MAX, W_STATUS};
 use lichen_link::{Channel, Config, Event, Link, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
 
 /// How long to wait for register 0 or the boot generation to change after the interrupt: the contract's 20 ms and
@@ -38,14 +39,15 @@ pub const DIAG_MAX: usize = 256;
 pub const LINE_MAX: usize = 1024;
 const EVENTS: usize = 8;
 
-/// The link the host offers: the three channels this increment uses, as the engine's tests' host does.
+/// The link the host offers: control, diag, backlight and the Wi-Fi channel's control bodies (#770). A device that does
+/// not offer Wi-Fi (an older C6 image) leaves it out of the agreed caps, and the host never sends on it.
 pub const fn host_config(build_id: u32) -> Config {
     Config {
-        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap(),
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | Channel::Wifi.cap(),
         required: Channel::Control.cap(),
         max_frame: MAX_FRAME as u16,
         window: 4,
-        credits: [4, 4, 2, 0, 0, 0, 0],
+        credits: [4, 4, 2, 0, 2, 0, 0],
         build_id,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -101,6 +103,8 @@ pub enum HostEvent {
     EchoReply,
     /// A backlight reply.
     Backlight([u8; 4]),
+    /// The C6 station's status (#770).
+    Wifi(WifiStatus),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +142,7 @@ pub struct Stats {
     pub lines: u32,
     pub echo_replies: u32,
     pub bl_replies: u32,
+    pub wifi_status: u32,
     pub bad_kind_rx: u32,
     pub burst_frames: u32,
 }
@@ -159,6 +164,7 @@ enum Kept {
     Line,
     Echo,
     Backlight,
+    Wifi,
     Other,
 }
 
@@ -218,6 +224,13 @@ impl Results {
                 self.push(HostEvent::Backlight(r));
                 Kept::Backlight
             }
+            (Channel::Wifi, W_STATUS) => match WifiStatus::decode(body) {
+                Some(st) => {
+                    self.push(HostEvent::Wifi(st));
+                    Kept::Wifi
+                }
+                None => Kept::Other,
+            },
             _ => Kept::Other,
         }
     }
@@ -250,6 +263,7 @@ impl Stats {
             lines: 0,
             echo_replies: 0,
             bl_replies: 0,
+            wifi_status: 0,
             bad_kind_rx: 0,
             burst_frames: 0,
         }
@@ -273,6 +287,9 @@ pub struct Session {
     diag_len: usize,
     bl: [u8; 4],
     bl_len: usize,
+    /// The Wi-Fi body waiting for its credit (a JOIN carries the network's secret: cleared once sent).
+    wifi: [u8; WIFI_MAX],
+    wifi_len: usize,
     burst: u16,
     res: Results,
     last_poll: u32,
@@ -295,6 +312,8 @@ impl Session {
             diag_len: 0,
             bl: [0; 4],
             bl_len: 0,
+            wifi: [0; WIFI_MAX],
+            wifi_len: 0,
             burst: 0,
             res: Results::new(),
             last_poll: 0,
@@ -361,6 +380,19 @@ impl Session {
         d.copy_from_slice(body);
         self.bl_len = body.len();
         Ok(())
+    }
+
+    /// A Wi-Fi request. JOIN and LEAVE are the wanted state, so a newer request replaces one not yet sent. It goes out
+    /// only in a session whose device agreed to the Wi-Fi channel ([`Session::wifi_on`]); otherwise it is dropped.
+    pub fn request_wifi(&mut self, r: &WifiRequest) -> Result<(), ReqError> {
+        self.wifi.fill(0);
+        self.wifi_len = r.encode(&mut self.wifi).ok_or(ReqError::TooLong)?;
+        Ok(())
+    }
+
+    /// The device agreed to the Wi-Fi channel in this session (an older C6 image does not).
+    pub fn wifi_on(&self) -> bool {
+        self.link.caps() & Channel::Wifi.cap() != 0
     }
 
     /// Replay the last frame written, `n` times back to back as fast as slave buffers allow: duplicates the device
@@ -629,6 +661,7 @@ impl Session {
                     Kept::Line => self.stats.lines = self.stats.lines.saturating_add(1),
                     Kept::Echo => self.stats.echo_replies = self.stats.echo_replies.saturating_add(1),
                     Kept::Backlight => self.stats.bl_replies = self.stats.bl_replies.saturating_add(1),
+                    Kept::Wifi => self.stats.wifi_status = self.stats.wifi_status.saturating_add(1),
                     Kept::Other => self.stats.bad_kind_rx = self.stats.bad_kind_rx.saturating_add(1),
                 }
                 let _ = self.link.grant(channel, 1);
@@ -645,6 +678,11 @@ impl Session {
         if self.burst != 0 {
             return self.burst_one(w);
         }
+        if self.wifi_len != 0 && !self.wifi_on() {
+            // an older C6 image without the Wi-Fi channel: nothing can carry it (and nothing may poll the bus for it)
+            self.wifi.fill(0);
+            self.wifi_len = 0;
+        }
         if !self.wants_out() || !self.buffer_free(w)? {
             return Ok(());
         }
@@ -655,7 +693,7 @@ impl Session {
     }
 
     fn wants_out(&self) -> bool {
-        self.diag_len != 0 || self.bl_len != 0 || self.link.needs_carrier()
+        self.diag_len != 0 || self.bl_len != 0 || self.wifi_len != 0 || self.link.needs_carrier()
     }
 
     fn build_request(&mut self, now: u32) -> bool {
@@ -675,11 +713,20 @@ impl Session {
                 return true;
             }
         }
+        if self.wifi_len != 0 && self.link.may_send(Channel::Wifi) {
+            let p = self.wifi.get(..self.wifi_len).unwrap_or(&[]);
+            if let Ok(n) = self.link.send(Channel::Wifi, p, &mut self.tx) {
+                self.wifi.fill(0);
+                self.wifi_len = 0;
+                self.commit(n, now);
+                return true;
+            }
+        }
         false
     }
 
     fn build_carrier(&mut self, now: u32) -> bool {
-        for ch in [Channel::Control, Channel::Diag, Channel::Backlight] {
+        for ch in [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi] {
             match self.link.carrier(ch, &mut self.tx) {
                 Ok(n) => {
                     self.commit(n, now);

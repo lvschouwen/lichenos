@@ -1,0 +1,324 @@
+//! The Wi-Fi station's policy (#770, #637): what the radio thread does next, from what the host wants and what the driver
+//! reported. No driver calls and no clock reads in here (time comes in as a wrapping ms count); the kernel's radio thread
+//! carries out each [`Do`] and reports back.
+//!
+//! Rules (#637's carried-over facts and main's 2026-12-11 decision):
+//! - The radio transmits only while the host wants a network: nothing starts before a JOIN, and LEAVE (or a QUIESCE)
+//!   stops the station.
+//! - A JOIN for the network in use is a no-op; a JOIN for another network leaves the current one first.
+//! - A failed join or a lost link is retried after a backoff of 1, 4, 16, then 60 s for every later attempt; a join
+//!   resets the backoff. The driver never retries on its own past one attempt (the thread asks it once per `Join`).
+//! - Every change of what [`Station::status`] reports is published once ([`Station::take_status`]), and a STATUS_REQ
+//!   publishes it again.
+use lichen_link::wifi::{Creds, Request, StaState, Status};
+
+/// Backoff before attempt n+1 after n failures in a row (the last entry repeats).
+pub const BACKOFF_MS: [u32; 4] = [1_000, 4_000, 16_000, 60_000];
+
+/// What the radio thread does now.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Do {
+    /// Nothing until the next request or `retry_at`.
+    Idle,
+    /// Start the station if it is not running, then try one association with these credentials; report
+    /// [`Station::joined`] or [`Station::failed`].
+    Join(Creds),
+    /// Disconnect and stop the station (the radio goes quiet); report [`Station::left`].
+    Leave,
+}
+
+pub struct Station {
+    /// The network the host wants (None: none, the radio stays off).
+    want: Option<Creds>,
+    /// The network the driver was last given (None: the station is stopped).
+    active: Option<Creds>,
+    state: StaState,
+    /// Failures since the last successful join: the backoff index.
+    streak: usize,
+    retry_at: u32,
+    status: Status,
+    publish: bool,
+}
+
+impl Default for Station {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `now` is at or past `t` on a wrapping ms clock (within half the range).
+fn reached(now: u32, t: u32) -> bool {
+    now.wrapping_sub(t) < (1 << 31)
+}
+
+impl Station {
+    pub const fn new() -> Station {
+        Station {
+            want: None,
+            active: None,
+            state: StaState::Off,
+            streak: 0,
+            retry_at: 0,
+            status: Status::OFF,
+            publish: false,
+        }
+    }
+
+    pub fn state(&self) -> StaState {
+        self.state
+    }
+
+    /// What the host asked.
+    pub fn request(&mut self, r: Request, now: u32) {
+        match r {
+            Request::StatusReq => self.publish = true,
+            Request::Leave => self.want = None,
+            Request::Join(c) => {
+                let same = self.want.as_ref() == Some(&c);
+                // a JOIN after a fault, or for a new network, is tried at once; the same network keeps its backoff
+                if !same || self.state == StaState::Fault {
+                    self.streak = 0;
+                    self.retry_at = now;
+                    if self.state == StaState::Fault {
+                        self.set(StaState::Off);
+                    }
+                }
+                self.want = Some(c);
+            }
+        }
+    }
+
+    /// The next step.
+    pub fn next(&self, now: u32) -> Do {
+        let switching = self.active.is_some() && self.want != self.active;
+        if switching {
+            return Do::Leave;
+        }
+        match (&self.want, self.state) {
+            (Some(c), StaState::Off | StaState::Retry) if reached(now, self.retry_at) => Do::Join(c.clone()),
+            _ => Do::Idle,
+        }
+    }
+
+    /// `Do::Join` is under way (the driver was given `c`): Joining is reported before the attempt blocks the thread.
+    pub fn joining(&mut self, c: &Creds) {
+        self.active = Some(c.clone());
+        self.set(StaState::Joining);
+    }
+
+    /// The attempt succeeded on `channel`.
+    pub fn joined(&mut self, channel: u8, rssi: i8) {
+        self.streak = 0;
+        self.status.joins = self.status.joins.saturating_add(1);
+        self.status.reason = 0;
+        self.status.channel = channel;
+        self.status.rssi = rssi;
+        self.set(StaState::Up);
+    }
+
+    /// The attempt failed, or an up link was lost, with the driver's disconnect reason: retry after the backoff.
+    pub fn failed(&mut self, reason: u16, now: u32) {
+        let wait = BACKOFF_MS.get(self.streak).or(BACKOFF_MS.last()).copied().unwrap_or(60_000);
+        self.streak = self.streak.saturating_add(1);
+        self.retry_at = now.wrapping_add(wait);
+        self.status.fails = self.status.fails.saturating_add(1);
+        self.status.reason = u8::try_from(reason).unwrap_or(u8::MAX);
+        self.status.channel = 0;
+        self.status.rssi = 0;
+        self.set(StaState::Retry);
+    }
+
+    /// The radio could not be started: nothing more until the next JOIN.
+    pub fn fault(&mut self) {
+        self.active = None;
+        self.status.channel = 0;
+        self.status.rssi = 0;
+        self.set(StaState::Fault);
+    }
+
+    /// `Do::Leave` is done: the station is stopped.
+    pub fn left(&mut self, now: u32) {
+        self.active = None;
+        self.status.channel = 0;
+        self.status.rssi = 0;
+        // switching networks: the new one is tried at once
+        self.retry_at = now;
+        self.streak = 0;
+        self.set(StaState::Off);
+    }
+
+    /// The station's own address, once the driver knows it.
+    pub fn set_mac(&mut self, mac: [u8; 6]) {
+        if self.status.mac != mac {
+            self.status.mac = mac;
+            self.publish = true;
+        }
+    }
+
+    /// A signal reading while up (published only when it moved by 6 dB or more, so a quiet link sends nothing).
+    pub fn set_rssi(&mut self, rssi: i8) {
+        if self.state == StaState::Up && rssi.abs_diff(self.status.rssi) >= 6 {
+            self.status.rssi = rssi;
+            self.publish = true;
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    /// The status to send, once per change or request.
+    pub fn take_status(&mut self) -> Option<Status> {
+        core::mem::take(&mut self.publish).then_some(self.status)
+    }
+
+    fn set(&mut self, s: StaState) {
+        if self.state != s || self.status.state != s {
+            self.state = s;
+            self.status.state = s;
+            self.publish = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(n: &[u8]) -> Creds {
+        Creds::new(n, b"passphrase").unwrap()
+    }
+
+    #[test]
+    fn nothing_starts_before_a_join() {
+        let s = Station::new();
+        assert_eq!(s.next(0), Do::Idle);
+        assert_eq!(s.state(), StaState::Off);
+    }
+
+    #[test]
+    fn a_join_is_tried_at_once_and_reports_joining_then_up() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 100);
+        assert_eq!(s.next(100), Do::Join(net(b"a")));
+        s.joining(&net(b"a"));
+        assert_eq!(s.take_status().map(|t| t.state), Some(StaState::Joining));
+        s.joined(6, -50);
+        let t = s.take_status().unwrap();
+        assert_eq!((t.state, t.channel, t.rssi, t.joins), (StaState::Up, 6, -50, 1));
+        assert_eq!(s.take_status(), None, "published once");
+        assert_eq!(s.next(200), Do::Idle);
+    }
+
+    #[test]
+    fn failures_back_off_1_4_16_60_then_stay_at_60_s() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        let mut now = 0u32;
+        for wait in [1_000, 4_000, 16_000, 60_000, 60_000] {
+            assert_eq!(s.next(now), Do::Join(net(b"a")));
+            s.joining(&net(b"a"));
+            s.failed(15, now);
+            assert_eq!(s.next(now + wait - 1), Do::Idle);
+            now += wait;
+        }
+        assert_eq!(s.status().fails, 5);
+        assert_eq!(s.status().reason, 15);
+        s.joining(&net(b"a"));
+        s.joined(1, -40);
+        s.failed(8, now);
+        assert_eq!(s.next(now + 1_000), Do::Join(net(b"a")), "a join resets the backoff");
+    }
+
+    #[test]
+    fn the_same_join_is_a_no_op_and_keeps_the_backoff() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.joined(1, -40);
+        let _ = s.take_status();
+        s.request(Request::Join(net(b"a")), 10);
+        assert_eq!(s.next(10), Do::Idle);
+        assert_eq!(s.take_status(), None);
+        s.failed(200, 20);
+        s.request(Request::Join(net(b"a")), 30);
+        assert_eq!(s.next(30), Do::Idle, "the link-up re-send does not defeat the backoff");
+    }
+
+    #[test]
+    fn another_network_leaves_first_then_joins_at_once() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.joined(1, -40);
+        s.request(Request::Join(net(b"b")), 50);
+        assert_eq!(s.next(50), Do::Leave);
+        s.left(60);
+        assert_eq!(s.next(60), Do::Join(net(b"b")));
+    }
+
+    #[test]
+    fn leave_stops_the_station_and_nothing_restarts_it() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.joined(1, -40);
+        s.request(Request::Leave, 5);
+        assert_eq!(s.next(5), Do::Leave);
+        s.left(6);
+        assert_eq!(s.state(), StaState::Off);
+        assert_eq!(s.next(100_000), Do::Idle);
+    }
+
+    #[test]
+    fn a_leave_while_retrying_needs_no_disconnect_after_the_station_stopped() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.failed(2, 0);
+        s.request(Request::Leave, 1);
+        // the driver still holds the network: stop it
+        assert_eq!(s.next(1), Do::Leave);
+        s.left(2);
+        assert_eq!(s.next(10_000), Do::Idle);
+    }
+
+    #[test]
+    fn a_fault_waits_for_the_next_join() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.fault();
+        assert_eq!(s.take_status().map(|t| t.state), Some(StaState::Fault));
+        assert_eq!(s.next(1_000_000), Do::Idle);
+        s.request(Request::Join(net(b"a")), 5);
+        assert_eq!(s.next(5), Do::Join(net(b"a")));
+    }
+
+    #[test]
+    fn status_req_republishes_and_small_rssi_moves_do_not() {
+        let mut s = Station::new();
+        s.request(Request::StatusReq, 0);
+        assert_eq!(s.take_status(), Some(Status::OFF));
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.joined(1, -40);
+        let _ = s.take_status();
+        s.set_rssi(-44);
+        assert_eq!(s.take_status(), None);
+        s.set_rssi(-46);
+        assert_eq!(s.take_status().map(|t| t.rssi), Some(-46));
+        s.set_mac([2, 0, 0, 0, 0, 1]);
+        assert_eq!(s.take_status().map(|t| t.mac), Some([2, 0, 0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn time_wraps() {
+        let mut s = Station::new();
+        let t0 = u32::MAX - 100;
+        s.request(Request::Join(net(b"a")), t0);
+        s.joining(&net(b"a"));
+        s.failed(1, t0);
+        assert_eq!(s.next(t0.wrapping_add(999)), Do::Idle);
+        assert_eq!(s.next(t0.wrapping_add(1_000)), Do::Join(net(b"a")));
+    }
+}

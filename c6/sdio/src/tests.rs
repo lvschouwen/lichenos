@@ -46,7 +46,7 @@ fn host_cfg_with(max_frame: u16) -> Config {
         required: Channel::Control.cap(),
         max_frame,
         window: 4,
-        credits: [4, 4, 2, 0, 0, 0, 0],
+        credits: [4, 4, 2, 0, 2, 0, 0],
         build_id: 0x1234_5678,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -78,7 +78,7 @@ struct Sim {
 impl Sim {
     fn new(drives: bool) -> Sim {
         Sim {
-            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, TestBl { lvl: (30, 10), drives }),
+            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, TestBl { lvl: (30, 10), drives }).with_station(),
             bufs: Box::new(Bufs::new()),
             host: Link::new(Role::Host, host_cfg()),
             armed: VecDeque::new(),
@@ -150,7 +150,8 @@ impl Sim {
         }
         // the host acks and grants with a carrier when it has something to say
         let mut out = [0u8; 64];
-        let chans: &[Channel] = if self.ack { &[Channel::Control, Channel::Diag, Channel::Backlight] } else { &[] };
+        let chans: &[Channel] =
+            if self.ack { &[Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi] } else { &[] };
         for &ch in chans {
             if let Ok(n) = self.host.carrier(ch, &mut out) {
                 let f = out[..n].to_vec();
@@ -210,7 +211,10 @@ impl Sim {
 fn handshake_brings_the_link_up_with_the_channels_served() {
     let s = Sim::up();
     assert_eq!(s.eng.link().state(), State::Up);
-    assert_eq!(s.eng.link().caps(), Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap());
+    assert_eq!(
+        s.eng.link().caps(),
+        Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | Channel::Wifi.cap()
+    );
     assert_eq!(s.eng.stats.up, 1);
     s.assert_books();
 }
@@ -474,7 +478,7 @@ fn sustained_traffic_keeps_the_pools_bounded() {
 #[test]
 fn channels_the_device_does_not_serve_are_not_granted() {
     let s = Sim::up();
-    assert_eq!(s.eng.link().caps() & !0b111, 0, "only control, diag and backlight");
+    assert_eq!(s.eng.link().caps() & !0b10111, 0, "only control, diag, backlight and wifi");
     assert_eq!(s.host.tx_credit(Channel::Lora), 0);
     assert_eq!(CHANNELS, 7);
 }
@@ -584,4 +588,109 @@ fn a_picked_channel_that_cannot_be_built_still_lets_the_carrier_return_the_credi
         full,
         "the carrier fallback delivered the grant without waiting for a heartbeat"
     );
+}
+
+fn join_body(ssid: &[u8]) -> Vec<u8> {
+    let mut b = [0u8; lichen_link::wifi::BODY_MAX];
+    let c = lichen_link::wifi::Creds::new(ssid, b"passphrase").unwrap();
+    let n = lichen_link::wifi::Request::Join(c).encode(&mut b).unwrap();
+    b[..n].to_vec()
+}
+
+#[test]
+fn wifi_requests_reach_the_station_latest_want_first_and_return_their_credit() {
+    use lichen_link::wifi::{Creds, Request, W_STATUS_REQ};
+    let mut s = Sim::up();
+    assert_eq!(s.eng.take_wifi(), None);
+    s.send(Channel::Wifi, &[W_STATUS_REQ]).unwrap();
+    s.pump();
+    s.send(Channel::Wifi, &join_body(b"a")).unwrap();
+    s.pump();
+    // a second JOIN replaces the first: the station only needs the latest wanted network
+    s.send(Channel::Wifi, &join_body(b"b")).unwrap();
+    s.pump();
+    assert_eq!(s.eng.take_wifi(), Some(Request::Join(Creds::new(b"b", b"passphrase").unwrap())));
+    assert_eq!(s.eng.take_wifi(), Some(Request::StatusReq));
+    assert_eq!(s.eng.take_wifi(), None);
+    assert_eq!((s.eng.stats.wifi_reqs, s.eng.stats.wifi_bad), (3, 0));
+    assert_eq!(s.host.tx_credit(Channel::Wifi), 1, "every credit came back");
+    s.assert_books();
+}
+
+#[test]
+fn a_bad_wifi_body_is_counted_and_its_credit_returned() {
+    let mut s = Sim::up();
+    s.send(Channel::Wifi, &[0x81, 0]).unwrap();
+    s.pump();
+    s.send(Channel::Wifi, b"\x01\x01a\x03abc").unwrap();
+    s.pump();
+    assert_eq!(s.eng.take_wifi(), None);
+    assert_eq!(s.eng.stats.wifi_bad, 2);
+    assert_eq!(s.host.tx_credit(Channel::Wifi), 1);
+}
+
+#[test]
+fn the_station_status_goes_out_once_and_again_at_every_link_up() {
+    use lichen_link::wifi::{StaState, Status};
+    let mut s = Sim::up();
+    let st = Status { state: StaState::Up, channel: 6, rssi: -50, joins: 1, ..Status::OFF };
+    s.eng.set_wifi_status(Status { state: StaState::Joining, ..Status::OFF });
+    s.eng.set_wifi_status(st);
+    s.pump();
+    let mut body = [0u8; lichen_link::wifi::STATUS_LEN];
+    st.encode(&mut body).unwrap();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Wifi, body.to_vec())], "the newer status replaced the older one");
+    s.pump();
+    assert_eq!(s.take(), vec![]);
+    s.host.link_lost();
+    s.hello();
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Data(Channel::Wifi, body.to_vec())], "a new session hears it again");
+}
+
+#[test]
+fn a_quiesce_tells_the_station_to_leave_and_is_acked_once_it_is_off() {
+    use lichen_link::wifi::{Request, StaState, Status};
+    let mut s = Sim::up();
+    s.send(Channel::Wifi, &join_body(b"a")).unwrap();
+    s.pump();
+    s.eng.set_wifi_status(Status { state: StaState::Up, ..Status::OFF });
+    s.pump();
+    let _ = s.take();
+    s.send_ctl(Control::Quiesce { reason: lichen_link::QuiesceReason::Install, token: 3 });
+    s.pump();
+    assert_eq!(s.eng.take_wifi(), Some(Request::Leave), "the quiesce overrides the join not yet taken");
+    assert_eq!(s.take(), vec![], "no ack while the station is up");
+    assert_eq!(s.eng.quiesced, None);
+    s.eng.set_wifi_status(Status { state: StaState::Off, ..Status::OFF });
+    s.pump();
+    let got = s.take();
+    assert!(got.contains(&Got::Ctl(Control::QuiesceAck { token: 3 })), "{got:?}");
+    assert_eq!(s.eng.quiesced, Some(3));
+    assert_eq!(s.host.tx_credit(Channel::Control), 4, "the held credit came back with the ack");
+}
+
+#[test]
+fn a_build_without_the_station_offers_no_wifi_and_acks_a_quiesce_at_once() {
+    let mut s = Sim::new(true);
+    s.eng = Engine::new(1, [0; 16], 9, TestBl::default());
+    s.hello();
+    assert_eq!(s.eng.link().caps() & Channel::Wifi.cap(), 0);
+    s.send_ctl(Control::Quiesce { reason: lichen_link::QuiesceReason::Reset, token: 5 });
+    s.pump();
+    assert_eq!(s.take(), vec![Got::Ctl(Control::QuiesceAck { token: 5 })]);
+    assert_eq!(s.eng.take_wifi(), None);
+}
+
+#[test]
+fn a_lost_host_stops_the_station() {
+    use lichen_link::wifi::Request;
+    let mut s = Sim::up();
+    s.send(Channel::Wifi, &join_body(b"a")).unwrap();
+    s.pump();
+    assert!(matches!(s.eng.take_wifi(), Some(Request::Join(_))));
+    s.now += 6000;
+    s.pump();
+    assert_eq!(s.eng.stats.peer_lost, 1);
+    assert_eq!(s.eng.take_wifi(), Some(Request::Leave));
 }

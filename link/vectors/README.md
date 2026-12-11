@@ -113,6 +113,14 @@ A message is consumed exactly: any trailing byte, unknown type or unknown REFUSE
 channel n the sender of the message can receive before it grants more; `window` is the number of unacked frames it
 accepts. The IDENT message carries no MAC address.
 
+## Wi-Fi channel bodies (#770, any minor)
+
+Channel 4's bodies are `lichen_link::wifi` (layouts pinned by its tests): host to device JOIN `[1, ssid_len, ssid,
+psk_len, psk]`, LEAVE `[2]`, STATUS_REQ `[3]`; device to host STATUS `[0x81, state, reason, channel, rssi i8, mac 6 B,
+joins u16, fails u16]`. No minor bump: a peer that does not serve Wi-Fi leaves bit 4 out of its `caps`, the intersection
+drops the channel, and neither end sends on it. STATUS carries the station's MAC (the P4's network stack needs it);
+neither end prints it.
+
 ## Priority, window reserve and heartbeat (minor 1)
 
 Transmit priority is a sender-side policy (`sched::Scheduler`), not a wire field: control, backlight, lora, hci,

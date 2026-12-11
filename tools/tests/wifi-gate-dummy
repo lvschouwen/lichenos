@@ -1,0 +1,4 @@
+# The gate's stand-in for a bench network (#770): check.sh builds kernel-wifi-bench with it and proves the two
+# values reach that image and no other. Not a real network.
+ssid=lichen-gate-dummy-ssid
+psk=lichen-gate-dummy-psk

@@ -27,20 +27,23 @@ lichen-c6-diag = { path = "../diag" }
 esp-hal = { version = "=1.2.3", default-features = false, features = ["esp32c6", "rt"], optional = true }
 esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32c6", "wifi", "esp-alloc"], optional = true }
 esp-radio-rtos-driver = { version = "=0.4.2", features = ["esp32c6", "ipc-implementations"], optional = true }
+# The driver's C types for the two calls esp-radio keeps unstable or private (#770): the country set and read back, the
+# station MAC. Already in the graph through esp-radio (same version, same libraries): no new binary.
+esp-wifi-sys-esp32c6 = { version = "=0.3.0", optional = true }
 esp-alloc = { version = "=0.11.0", default-features = false, features = ["esp32c6", "global-allocator", "compat", "internal-heap-stats"], optional = true }
 
 [features]
 default = ["radio"]
 # The radio (#735): esp-radio, its libraries and esp_hal::init. Off only in the compact recovery build (#734: `c6rec`,
 # `--no-default-features`, the stage plus a radio-less kernel the P4 keeps for recovery without SD).
-radio = ["dep:esp-hal", "dep:esp-radio", "dep:esp-radio-rtos-driver", "dep:esp-alloc"]
+radio = ["dep:esp-hal", "dep:esp-radio", "dep:esp-radio-rtos-driver", "dep:esp-alloc", "dep:esp-wifi-sys-esp32c6"]
 # Bench build: the load thread never sleeps, the idle thread starves, MWDT0 must reset the chip (reason 7).
 starve = []
 # Bench build (#754): a thread recurses into its stack guard; the PMP must fault and name it.
 overflow = []
 # Bench build (rev-735x M1): a thread reads an SPI1 register; the locked PMP entry must fault it.
 spi1 = []
-# Bench build (#735): the radio thread brings Wi-Fi up and scans passively every 30 s. Off in the production image
-# until the radio service (#637) puts the radio under policy (main, 2026-12-11): no unrequested radio, power or heap use.
-# Only the start is gated: the radio code stays built, linked and licence-checked in every image.
+# Bench build (#735): the radio thread brings Wi-Fi up and scans passively every 30 s. Off in the production image, whose
+# radio thread is the station (#770): Wi-Fi starts only when the P4 sends JOIN on the link (main, 2026-12-11: no
+# unrequested radio, power or heap use). The radio code stays built, linked and licence-checked in every image.
 radio-scan = ["radio"]

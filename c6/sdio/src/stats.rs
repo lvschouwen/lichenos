@@ -29,6 +29,9 @@ pub struct Stats {
     pub backlight_bad: u32,
     pub backlight_unapplied: u32,
     pub quiesce: u32,
+    /// Wi-Fi channel bodies taken (#770), and the ones refused (unknown kind, bad length, invalid credentials).
+    pub wifi_reqs: u32,
+    pub wifi_bad: u32,
     pub peer_lost: u32,
     pub up: u32,
     pub resyncs: u32,
