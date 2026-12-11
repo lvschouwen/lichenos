@@ -229,3 +229,73 @@ fn a_kernel_without_the_clock_is_not_suitable() {
     let mut c = Cached::new(&os);
     assert!(!c.suitable(&mut sys, Need::Display));
 }
+
+mod alarms {
+    use super::*;
+    use crate::utc::alarm::*;
+
+    const US: u64 = 1_000_000;
+
+    fn ams() -> Zone {
+        Zone::parse(AMS).unwrap()
+    }
+
+    #[test]
+    fn the_next_fire_is_today_if_ahead_else_tomorrow() {
+        let z = ams();
+        // 2026-12-11 06:00 UTC = 07:00 CET (Friday)
+        let t = (1_796_947_200 + 6 * 3600) as u64 * US;
+        let a = Alarm { hour: 7, minute: 30, days: 0 };
+        assert_eq!(a.next_after(&z, t), Some(t + 30 * 60 * US));
+        let b = Alarm { hour: 6, minute: 30, days: 0 };
+        assert_eq!(b.next_after(&z, t), Some(t + (23 * 3600 + 30 * 60) * US));
+    }
+
+    #[test]
+    fn strictly_after_and_weekday_masks() {
+        let z = ams();
+        let t = (1_796_947_200 + 6 * 3600) as u64 * US; // Friday 07:00 CET
+        let now = Alarm { hour: 7, minute: 0, days: 0 };
+        assert_eq!(now.next_after(&z, t), Some(t + 86_400 * US), "not at this very instant");
+        // Monday only: 3 days on
+        let mon = Alarm { hour: 7, minute: 0, days: 1 << 1 };
+        assert_eq!(mon.next_after(&z, t), Some(t + 3 * 86_400 * US));
+        // weekends only from a Friday: Saturday
+        let wk = Alarm { hour: 7, minute: 0, days: 1 | 1 << 6 };
+        assert_eq!(wk.next_after(&z, t), Some(t + 86_400 * US));
+    }
+
+    #[test]
+    fn invalid_alarms_never_fire() {
+        let z = ams();
+        for a in [
+            Alarm { hour: 24, minute: 0, days: 0 },
+            Alarm { hour: 0, minute: 60, days: 0 },
+            Alarm { hour: 1, minute: 0, days: 0x80 },
+        ] {
+            assert_eq!(a.next_after(&z, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_skipped_hour_fires_shifted_forward_and_a_repeated_one_the_first_time() {
+        let z = ams();
+        // 2026-03-29: 02:00 CET jumps to 03:00 CEST at 01:00 UTC. 02:30 does not exist: fire at 03:30 CEST = 01:30 UTC.
+        let before = 1_774_746_000u64 * US - 3 * 3600 * US; // 2026-03-28 22:00 UTC
+        let a = Alarm { hour: 2, minute: 30, days: 0 };
+        assert_eq!(a.next_after(&z, before), Some((1_774_746_000 + 1800) as u64 * US));
+        // 2026-10-25: 03:00 CEST falls back to 02:00 CET at 01:00 UTC; 02:30 happens twice, 00:30 UTC first
+        let before = 1_792_890_000u64 * US - 6 * 3600 * US;
+        assert_eq!(a.next_after(&z, before), Some((1_792_890_000 - 1800) as u64 * US));
+        // and just after that first one, the next 02:30 is the following day's
+        let after_first = (1_792_890_000 - 1800) as u64 * US;
+        assert!(a.next_after(&z, after_first).unwrap() > 1_792_890_000 as u64 * US + 3600 * US);
+    }
+
+    #[test]
+    fn utc_zone_is_plain_arithmetic() {
+        let a = Alarm { hour: 12, minute: 0, days: 0 };
+        assert_eq!(a.next_after(&Zone::UTC, 0), Some(12 * 3600 * US));
+        assert_eq!(local_date(&ams(), 1_796_947_200 + 23 * 3600 + 30 * 60), (2026, 12, 12));
+    }
+}
