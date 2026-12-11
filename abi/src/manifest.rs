@@ -57,7 +57,10 @@ pub mod cap {
     /// system TIME_SET (#764): setting the global wall clock, by the settings app or a time-sync process. Reading
     /// needs nothing. Outside `SD_CEILING`.
     pub const TIME_SET: u32 = 1 << 9;
-    pub const ALL: u32 = (1 << 10) - 1;
+    /// net LISTEN and BIND to a chosen port (incoming traffic, #770). Outside `SD_CEILING`: an SD app cannot open a
+    /// listening socket until the owner decides how to grant it.
+    pub const NET_LISTEN: u32 = 1 << 10;
+    pub const ALL: u32 = (1 << 11) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, radio transmit or raw
     /// devices (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET;
@@ -103,6 +106,9 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::SETTING_SET) => cap::SETTINGS_WRITE,
         (id::SYSTEM, svc::system::op::TIME_SET) => cap::TIME_SET,
         (id::PROC, _) => cap::SPAWN,
+        (id::NET, svc::net::op::INFO | svc::net::op::ADDRS) => 0,
+        (id::NET, svc::net::op::LISTEN | svc::net::op::BIND) => cap::NET | cap::NET_LISTEN,
+        (id::NET, _) => cap::NET,
         _ => 0,
     }
 }
@@ -240,7 +246,8 @@ const SERVICES_ALL: u32 = 1 << id::SYSTEM
     | 1 << id::DISPLAY
     | 1 << id::BLK
     | 1 << id::ENTROPY
-    | 1 << id::RNG;
+    | 1 << id::RNG
+    | 1 << id::NET;
 
 /// The services an app loaded from SD may ask for: every real one; never the kernel's echo test service (#753 L3) or
 /// the display service, which only the gfx system image's table entry names (#790).
@@ -383,7 +390,7 @@ mod tests {
             Manifest { handles: HANDLES_MAX + 1, ..M },
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
-            Manifest { caps: 1 << 10, ..M },
+            Manifest { caps: 1 << 11, ..M },
             Manifest { services: 1 << 12, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {

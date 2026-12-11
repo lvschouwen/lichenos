@@ -15,6 +15,7 @@ path = "src/size_probe.rs"
 required-features = ["size-probe"]
 
 [dependencies]
+lichen-abi = { path = "../abi" }
 # 0BSD (owner decision 2026-12-11). Pinned: the iface/dns config counts below are build-time features of this crate.
 smoltcp = { version = "=0.14.0", default-features = false, features = [
     "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-ipv6-slaac", "proto-dhcpv4", "proto-dns",

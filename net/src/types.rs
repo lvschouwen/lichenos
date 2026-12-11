@@ -62,6 +62,9 @@ pub struct Sock {
 }
 
 impl Sock {
+    pub const fn is_udp(self) -> bool {
+        self.udp
+    }
     pub const fn to_raw(self) -> u32 {
         (self.udp as u32) << 16 | (self.idx as u32) << 8 | self.gen as u32
     }
@@ -75,6 +78,25 @@ impl Sock {
 pub struct DnsId {
     pub(crate) idx: u8,
     pub(crate) gen: u8,
+}
+
+impl DnsId {
+    pub const fn to_raw(self) -> u16 {
+        (self.idx as u16) << 8 | self.gen as u16
+    }
+    pub const fn from_raw(r: u16) -> DnsId {
+        DnsId { idx: (r >> 8) as u8, gen: r as u8 }
+    }
+}
+
+/// A UDP socket's readiness (`NetStack::udp_status`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UdpStatus {
+    pub bound: bool,
+    pub can_recv: bool,
+    pub can_send: bool,
+    /// The link dropped since the socket was bound: rebind to use it again.
+    pub lost: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

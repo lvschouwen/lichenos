@@ -79,6 +79,13 @@ impl<'a, L: Link> NetStack<'a, L> {
         Ok(())
     }
 
+    /// Changes what a registered owner may do, keeping its sockets and usage (the kernel attests the caller's
+    /// capabilities on every request, so the service refreshes them each time).
+    pub fn set_owner_caps(&mut self, id: OwnerId, caps: Caps) -> Result<(), Error> {
+        self.owner(id)?.caps = caps;
+        Ok(())
+    }
+
     /// The owner died: abort and free every socket and lookup it held, then forget it.
     pub fn release_owner(&mut self, id: OwnerId) {
         for i in 0..self.class.tcp {
@@ -406,6 +413,13 @@ impl<'a, L: Link> NetStack<'a, L> {
                 return Ok((n, from, meta.endpoint.port));
             }
         }
+    }
+
+    pub fn udp_status(&mut self, owner: OwnerId, s: Sock) -> Result<UdpStatus, Error> {
+        let i = self.udp_idx(owner, s)?;
+        let lost = self.udp[i].lost;
+        let sock = self.udp_sock(i);
+        Ok(UdpStatus { bound: sock.is_open(), can_recv: sock.can_recv(), can_send: sock.can_send() && !lost, lost })
     }
 
     pub fn udp_release(&mut self, owner: OwnerId, s: Sock) -> Result<(), Error> {

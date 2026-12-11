@@ -125,6 +125,14 @@ pub mod err {
     pub const EPROTO: isize = -71;
     pub const ENOTSUP: isize = -95;
     pub const ETIMEDOUT: isize = -110;
+    // #770 (network): Linux's numbers again.
+    pub const EAFNOSUPPORT: isize = -97;
+    pub const EADDRINUSE: isize = -98;
+    pub const ENETDOWN: isize = -100;
+    pub const ENETUNREACH: isize = -101;
+    pub const ECONNRESET: isize = -104;
+    pub const ECONNREFUSED: isize = -111;
+    pub const EHOSTUNREACH: isize = -113;
     /// The object behind a handle was revoked by its owner (an SHM grant): the handle stays until closed. Linux's
     /// EKEYREVOKED number.
     pub const EREVOKED: isize = -128;

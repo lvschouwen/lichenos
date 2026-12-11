@@ -41,6 +41,7 @@ pub extern "C" fn _start() -> ! {
     let mut cfg = Config::new(black_box([2, 0, 0, 0, 0, 2]), black_box(1));
     cfg.ipv4 = V4Mode::Dhcp;
     let Ok(mut net) = NetStack::new(Opaque, cfg, Class::STANDARD, arena, aux, &mut slots[..]) else { loop {} };
+    let mut server = Server::new(Quota { sockets: 4, bytes: 32768, dns: 2 });
     let o = OwnerId(0);
     let _ = net.register_owner(o, Caps::ALL, Quota { sockets: 4, bytes: 32768, dns: 2 });
     let mut t = 0u64;
@@ -72,7 +73,11 @@ pub extern "C" fn _start() -> ! {
             let _ = net.dns_poll(o, d);
             let _ = net.dns_cancel(o, d);
         }
+        let mut reply = [0u8; 256];
+        let req = [0u8; 64];
+        let _ = server.serve(&mut net, black_box(1), black_box(0x40), &req[..black_box(16)], &mut reply);
         if black_box(false) {
+            server.closed(&mut net, 1);
             net.release_owner(o);
         }
     }
