@@ -169,13 +169,15 @@ fn a_far_sample_needs_a_second_server_that_agrees_soon() {
 
 /// A scripted net service: opens one UDP socket, records the request packet, answers from `answers` once per RECVFROM.
 struct Fake {
-    sent: Rc<RefCell<Vec<(IpAddr, u16, Vec<u8>)>>>,
+    sent: Sent,
 }
 
+type Sets = Rc<RefCell<Vec<(u64, TimeSource, u64)>>>;
+type Sent = Rc<RefCell<Vec<(IpAddr, u16, Vec<u8>)>>>;
 type Answer = (IpAddr, u16, Box<dyn Fn(u64) -> Vec<u8>>);
 
 fn net_server(os: &MockOs, answers: Vec<Answer>) -> Fake {
-    let sent: Rc<RefCell<Vec<(IpAddr, u16, Vec<u8>)>>> = Rc::default();
+    let sent: Sent = Rc::default();
     let s2 = sent.clone();
     let mut next = 0;
     os.serve(id::NET, move |_, bytes| {
@@ -303,7 +305,7 @@ fn query_resolves_the_name_and_uses_the_family_of_the_first_address() {
 #[test]
 fn apply_sets_the_network_clock_only_when_the_policy_says_so() {
     let os = MockOs::new();
-    let set: Rc<RefCell<Vec<(u64, TimeSource, u64)>>> = Rc::default();
+    let set: Sets = Rc::default();
     let s2 = set.clone();
     let have = Rc::new(Cell::new(TimeInfo {
         state: ClockState::Unknown,
