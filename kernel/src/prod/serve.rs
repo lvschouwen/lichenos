@@ -30,6 +30,8 @@ pub(super) fn serve(l: &mut Link) -> ! {
         // Before the router's poll, so a key that arrived signals its client in this pass.
         super::input::poll();
         crate::services::poll(l);
+        // Before the booked ops: a thermal shutdown (#631) is carried out in the same pass.
+        super::temp::watch();
         // After the router's answers went out: a booked reboot waits for its reply.
         super::system::poll();
         // The display service after the router's poll: a flip that landed, the diagnostics frame when due (#790).

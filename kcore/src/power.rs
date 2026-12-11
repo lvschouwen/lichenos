@@ -15,10 +15,21 @@ pub const BATT_WARN_CLEAR_MV: u16 = 3_500;
 /// Power off below this, once it has held for `BATT_OFF_DWELL_MS`, and never while charging.
 pub const BATT_OFF_MV: u16 = 3_300;
 pub const BATT_OFF_DWELL_MS: u32 = 10_000;
-/// Temperature (milli-degrees C): warning, and shutdown.
-pub const TEMP_WARN_MC: i32 = 50_000;
-pub const TEMP_WARN_CLEAR_MC: i32 = 47_000;
-pub const TEMP_OFF_MC: i32 = 60_000;
+/// The P4 die's limits in milli-degrees C (v2 `thermal_rules.c`). The die runs 15-25 K above the board, so these only
+/// guard the chip. v2's 50/60 C pair belongs to the BME690 beside the cells, which v3 does not read yet.
+pub const TEMP_WARN_MC: i32 = 75_000;
+pub const TEMP_WARN_CLEAR_MC: i32 = 70_000;
+pub const TEMP_OFF_MC: i32 = 90_000;
+/// A rise this large inside the window also shuts down, from `TEMP_RISE_FLOOR_MC` up only: a cold badge warming in a
+/// pocket must not trip it.
+pub const TEMP_RISE_MC: i32 = 20_000;
+pub const TEMP_RISE_FLOOR_MC: i32 = 60_000;
+/// The monitor is fed once per this long.
+pub const THERMAL_POLL_MS: u32 = 5_000;
+/// Readings in a row that warn, clear or shut down: one glitch changes nothing.
+const CONFIRM: u8 = 2;
+/// The newest reading and the 60 s before it at `THERMAL_POLL_MS`.
+const WINDOW: usize = 13;
 /// A thermal shutdown skips every step that has not finished this long after it began.
 pub const THERMAL_BACKSTOP_MS: u32 = 30_000;
 
@@ -93,35 +104,69 @@ impl Battery {
     }
 }
 
-/// The thermal monitor. A reading of 0 is "no reading". Shutdown is immediate and latched.
+/// The die thermal monitor, fed once per `THERMAL_POLL_MS`. A reading of 0 or outside the sensor's physical span is
+/// "no reading": it restarts the rise window and the counts. Shutdown is latched.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Thermal {
+    /// The latest readings, newest at `head - 1`; `len` of them are live.
+    hist: [i32; WINDOW],
+    head: u8,
+    len: u8,
+    hot: u8,
+    crit: u8,
+    cool: u8,
     warned: bool,
     latched: bool,
 }
 
+/// `count + 1` while `hold`, otherwise 0.
+fn streak(count: u8, hold: bool) -> u8 {
+    if hold {
+        count.saturating_add(1)
+    } else {
+        0
+    }
+}
+
 impl Thermal {
     pub const fn new() -> Self {
-        Self { warned: false, latched: false }
+        Self { hist: [0; WINDOW], head: 0, len: 0, hot: 0, crit: 0, cool: 0, warned: false, latched: false }
     }
 
     pub fn update(&mut self, temp_mc: i32) -> Event {
-        if temp_mc == 0 || self.latched {
+        if self.latched {
             return Event::None;
         }
-        if temp_mc >= TEMP_OFF_MC {
+        if temp_mc == 0 || !(-40_000..=125_000).contains(&temp_mc) {
+            (self.len, self.hot, self.crit, self.cool) = (0, 0, 0, 0);
+            return Event::None;
+        }
+        let rise = temp_mc - self.push(temp_mc);
+        let crit = temp_mc >= TEMP_OFF_MC || (temp_mc >= TEMP_RISE_FLOOR_MC && rise >= TEMP_RISE_MC);
+        self.crit = streak(self.crit, crit);
+        self.hot = streak(self.hot, temp_mc >= TEMP_WARN_MC);
+        self.cool = streak(self.cool, temp_mc < TEMP_WARN_CLEAR_MC);
+        if self.crit >= CONFIRM {
             self.latched = true;
-            return Event::PowerOff;
-        }
-        if !self.warned && temp_mc >= TEMP_WARN_MC {
+            Event::PowerOff
+        } else if !self.warned && self.hot >= CONFIRM {
             self.warned = true;
-            return Event::Warn;
-        }
-        if self.warned && temp_mc <= TEMP_WARN_CLEAR_MC {
+            Event::Warn
+        } else if self.warned && self.cool >= CONFIRM {
             self.warned = false;
-            return Event::WarnCleared;
+            Event::WarnCleared
+        } else {
+            Event::None
         }
-        Event::None
+    }
+
+    /// Records the reading and returns the lowest one in the window, itself included.
+    fn push(&mut self, temp_mc: i32) -> i32 {
+        self.hist[usize::from(self.head)] = temp_mc;
+        self.head = (self.head + 1) % WINDOW as u8;
+        self.len = (self.len + 1).min(WINDOW as u8);
+        let (head, len) = (usize::from(self.head), usize::from(self.len));
+        (1..=len).map(|i| self.hist[(head + WINDOW - i) % WINDOW]).fold(temp_mc, i32::min)
     }
 }
 

@@ -15,11 +15,19 @@
 use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
+use core::sync::atomic::{AtomicBool, Ordering};
 use lichen_kcore::power::{Book, Sequencer, Step};
 
 /// Core 0 only (the system service's calls and the serve pass), never re-entered.
 static BOOK: Global<Book> = Global::new(Book::new());
 static SEQ: Global<Sequencer> = Global::new(Sequencer::new());
+
+static THERMAL: AtomicBool = AtomicBool::new(false);
+
+/// The booked power-off is a thermal one: arm the backstop.
+pub(super) fn set_thermal() {
+    THERMAL.store(true, Ordering::Relaxed);
+}
 
 /// The booked op book.
 pub(super) fn book() -> &'static mut Book {
@@ -31,7 +39,7 @@ pub(super) fn book() -> &'static mut Book {
 pub(super) fn drive(now_ms: u32) {
     // SAFETY: as `book`.
     let seq = unsafe { SEQ.get() };
-    seq.begin(now_ms, false);
+    seq.begin(now_ms, THERMAL.load(Ordering::Relaxed));
     while let Some(step) = seq.poll(now_ms) {
         run(step);
         seq.done(step);
