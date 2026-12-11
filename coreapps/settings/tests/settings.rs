@@ -129,10 +129,65 @@ fn a_failed_save_says_why_and_the_next_key_clears_it() {
     draw(&mut sc, &mut p, None);
     sc.settings().store().fail = Some(StoreError::Denied);
     draw(&mut sc, &mut p, Some(Key::Right));
+    sc.settle();
     assert!(sc.notice().starts_with("Could not save"), "{}", sc.notice());
     sc.settings().store().fail = None;
     draw(&mut sc, &mut p, Some(Key::Down));
     assert_eq!(sc.notice(), "");
+}
+
+#[test]
+fn a_value_walked_over_many_steps_is_one_write() {
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    for _ in 0..7 {
+        draw(&mut sc, &mut p, Some(Key::Left));
+    }
+    assert_eq!((sc.settings().value(BRIGHTNESS), sc.settings().store().sets), (10, 0), "shown, not written");
+    assert!(sc.pending());
+    assert!(sc.settle());
+    assert!(!sc.pending());
+    assert_eq!(sc.settings().store().sets, 1);
+    assert_eq!(get(sc.settings().store(), "display.brightness").as_deref(), Some("10"));
+    // there and back again writes nothing
+    draw(&mut sc, &mut p, Some(Key::Right));
+    draw(&mut sc, &mut p, Some(Key::Left));
+    assert!(!sc.pending());
+}
+
+#[test]
+fn leaving_the_row_or_the_screen_stores_the_stepped_value() {
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    draw(&mut sc, &mut p, Some(Key::Right));
+    draw(&mut sc, &mut p, Some(Key::Down));
+    assert_eq!(get(sc.settings().store(), "display.brightness").as_deref(), Some("90"));
+    draw(&mut sc, &mut p, Some(Key::Right));
+    assert!(draw(&mut sc, &mut p, Some(Key::Back)).1);
+    assert_eq!(get(sc.settings().store(), "display.timeout").as_deref(), Some("120"));
+}
+
+#[test]
+fn a_busy_store_keeps_the_value_waiting_and_holds_the_first_back() {
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    draw(&mut sc, &mut p, Some(Key::Left));
+    sc.settings().store().fail = Some(StoreError::Busy);
+    assert!(!sc.settle());
+    assert!(sc.pending() && sc.notice().starts_with("Too many"), "{}", sc.notice());
+    assert_eq!(sc.settings().value(BRIGHTNESS), 70, "still shown");
+    assert!(!draw(&mut sc, &mut p, Some(Key::Back)).1, "the first Back stays");
+    sc.settings().store().fail = None;
+    assert!(draw(&mut sc, &mut p, Some(Key::Back)).1, "stored on the way out");
+    assert_eq!(get(sc.settings().store(), "display.brightness").as_deref(), Some("70"));
+    // a store that stays busy lets the second Back through
+    draw(&mut sc, &mut p, Some(Key::Left));
+    sc.settings().store().fail = Some(StoreError::Busy);
+    assert!(!draw(&mut sc, &mut p, Some(Key::Back)).1);
+    assert!(draw(&mut sc, &mut p, Some(Key::Back)).1);
 }
 
 #[test]

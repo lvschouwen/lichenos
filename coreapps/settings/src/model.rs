@@ -98,17 +98,20 @@ fn legal(kind: Kind, v: u16) -> bool {
     }
 }
 
-/// The model: the values as last read, over a store.
+/// The model: the values as last read, over a store. A step changes the shown value only; `commit` stores it, so a
+/// value walked across ten steps is one write (the system service allows few, each can cost a flash erase).
 pub struct Settings<S: Store> {
     store: S,
     values: [u16; DEFS.len()],
+    /// The row stepped and not yet stored, with the value the store holds for it.
+    pending: Option<(usize, u16)>,
     /// False once a read found the store not answering; the values are then the defaults.
     available: bool,
 }
 
 impl<S: Store> Settings<S> {
     pub fn new(store: S) -> Self {
-        let mut s = Settings { store, values: [0; DEFS.len()], available: true };
+        let mut s = Settings { store, values: [0; DEFS.len()], pending: None, available: true };
         s.reload();
         s
     }
@@ -116,6 +119,7 @@ impl<S: Store> Settings<S> {
     /// Reads every value again. A key not set, or holding something the kind cannot take, is its default.
     pub fn reload(&mut self) {
         self.available = true;
+        self.pending = None;
         for (i, d) in DEFS.iter().enumerate() {
             let mut buf = [0u8; 16];
             self.values[i] = match self.store.get(d.key, &mut buf) {
@@ -140,17 +144,52 @@ impl<S: Store> Settings<S> {
         &mut self.store
     }
 
-    /// Steps setting `i` and stores it, then reads it back: the value kept is what the store says it holds. A change
-    /// that did not stick leaves the shown value as it was.
-    pub fn change(&mut self, i: usize, dir: Dir, wrap: bool) -> Result<u16, ChangeError> {
+    /// Whether a stepped value still waits to be stored.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Steps setting `i` for the screen only. A row stepped before and not stored yet is stored first; when that
+    /// fails, `i` is not stepped.
+    pub fn nudge(&mut self, i: usize, dir: Dir, wrap: bool) -> Result<u16, ChangeError> {
         let d = DEFS[i];
         if d.kind == Kind::ReadOnlyFlag {
             return Err(ChangeError::ReadOnly);
         }
-        let to = step(d.kind, self.values[i], dir, wrap);
-        if to == self.values[i] {
-            return Ok(to);
+        if self.pending.is_some_and(|(other, _)| other != i) {
+            self.commit()?;
         }
+        let stored = self.pending.map_or(self.values[i], |(_, was)| was);
+        let to = step(d.kind, self.values[i], dir, wrap);
+        self.values[i] = to;
+        self.pending = (to != stored).then_some((i, stored));
+        Ok(to)
+    }
+
+    /// Stores the waiting value and reads it back: the value kept is what the store says it holds. `Busy` keeps it
+    /// waiting for the next try; any other failure puts the stored value back on the screen.
+    pub fn commit(&mut self) -> Result<(), ChangeError> {
+        let Some((i, was)) = self.pending else { return Ok(()) };
+        let r = self.write(i);
+        if r != Err(ChangeError::Store(StoreError::Busy)) {
+            self.pending = None;
+            if r.is_err() {
+                self.values[i] = was;
+            }
+        }
+        r
+    }
+
+    /// `nudge` and `commit` at once. A change that did not stick leaves the shown value as it was.
+    pub fn change(&mut self, i: usize, dir: Dir, wrap: bool) -> Result<u16, ChangeError> {
+        self.nudge(i, dir, wrap)?;
+        self.commit()?;
+        Ok(self.values[i])
+    }
+
+    fn write(&mut self, i: usize) -> Result<(), ChangeError> {
+        let d = DEFS[i];
+        let to = self.values[i];
         let mut text = [0u8; 8];
         let n = fmt_u16(to, &mut text);
         if let Err(e) = self.store.set(d.key, &text[..n]) {
@@ -160,10 +199,7 @@ impl<S: Store> Settings<S> {
         let mut buf = [0u8; 16];
         let n = self.store.get(d.key, &mut buf).map_err(ChangeError::Store)?;
         match parse(&buf[..n]) {
-            Some(v) if v == to => {
-                self.values[i] = to;
-                Ok(to)
-            }
+            Some(v) if v == to => Ok(()),
             _ => Err(ChangeError::NotApplied),
         }
     }

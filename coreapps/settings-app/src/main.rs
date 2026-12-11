@@ -9,7 +9,7 @@ extern crate alloc;
 use lichen_home::keys::ui_key;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::svc::id;
-use lichen_sdk::events::Hub;
+use lichen_sdk::events::{fired, Hub};
 use lichen_sdk::gfx::{Gfx, PixelFormat};
 use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
@@ -33,6 +33,10 @@ const SPEC: Spec = Spec {
 manifest!(SPEC);
 
 const KEYS: usize = 8;
+/// How long the keys rest before a stepped value is stored (and so takes effect).
+const SETTLE_US: u64 = 600_000;
+/// The next try after the system service said it had too many writes.
+const RETRY_US: u64 = 2_000_000;
 
 fn main(_: Args) -> Result<()> {
     let mut hub = Hub::new(Sys)?;
@@ -41,13 +45,15 @@ fn main(_: Args) -> Result<()> {
     let info = gfx.display_info()?;
     let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565Panel)?;
     input.focus()?;
+    let (timer, settle) = hub.timer()?;
+    let clock = lichen_sdk::time::Clock(Sys);
     let mut screen = SettingsScreen::new(Settings::new(SystemStore::connect(Sys)));
     let mut keys = [None; KEYS];
     loop {
         if draw(&mut screen, &mut gfx, &mut surface, None)? {
             return Ok(());
         }
-        // Nothing here changes on its own: wait for a key or the focus, no timer.
+        // Nothing here changes on its own: wait for a key, the focus or a stepped value to settle.
         let bits = hub.wait_forever()?;
         let mut n = 0;
         if input.ready(bits) {
@@ -59,13 +65,23 @@ fn main(_: Args) -> Result<()> {
                     }
                 }
                 Event::FocusGained => screen.refocus(),
-                Event::FocusLost | Event::Key(_) => {}
+                Event::FocusLost => {
+                    screen.settle();
+                }
+                Event::Key(_) => {}
             })?;
+        }
+        if fired(bits, settle) && !screen.settle() && screen.pending() {
+            timer.set(clock.now()?.as_micros() + RETRY_US, 0)?;
         }
         for key in keys[..n].iter().copied() {
             if draw(&mut screen, &mut gfx, &mut surface, key)? {
                 return Ok(());
             }
+        }
+        // each key starts the rest over
+        if n > 0 && screen.pending() {
+            timer.set(clock.now()?.as_micros() + SETTLE_US, 0)?;
         }
     }
 }

@@ -47,11 +47,19 @@ pub struct SettingsScreen<S: Store> {
     ui: State,
     scroll: Scroll,
     notice: Line,
+    /// A Back was held because the value could not be stored yet; the next one leaves without it.
+    held_back: bool,
 }
 
 impl<S: Store> SettingsScreen<S> {
     pub fn new(settings: Settings<S>) -> Self {
-        let mut s = SettingsScreen { settings, ui: State::new(), scroll: Scroll::default(), notice: Line::new() };
+        let mut s = SettingsScreen {
+            settings,
+            ui: State::new(),
+            scroll: Scroll::default(),
+            notice: Line::new(),
+            held_back: false,
+        };
         s.note_availability();
         s
     }
@@ -78,10 +86,30 @@ impl<S: Store> SettingsScreen<S> {
     }
 
     fn apply(&mut self, i: usize, dir: Dir, wrap: bool) {
-        self.notice = match self.settings.change(i, dir, wrap) {
+        self.notice = match self.settings.nudge(i, dir, wrap) {
             Ok(_) => Line::new(),
             Err(e) => change_failure(e),
         };
+    }
+
+    /// Whether a value waits to be stored: the app then calls `settle` once the keys have been quiet.
+    pub fn pending(&self) -> bool {
+        self.settings.pending()
+    }
+
+    /// Stores the waiting value: after a quiet moment, on leaving its row and on losing the screen. False when it
+    /// did not work; the notice says why, and `pending` says whether to try again.
+    pub fn settle(&mut self) -> bool {
+        let r = self.settings.commit();
+        match r {
+            Ok(()) => {
+                if self.settings.available() {
+                    self.notice = Line::new();
+                }
+            }
+            Err(e) => self.notice = change_failure(e),
+        }
+        r.is_ok()
     }
 
     pub fn frame(&mut self, s: &mut Surface, key: Option<Key>) -> Output {
@@ -94,7 +122,7 @@ impl<S: Store> SettingsScreen<S> {
             (Some(Key::Enter), Some(i)) => Some((i, Dir::Up, true)),
             _ => None,
         };
-        let key = match change {
+        let mut key = match change {
             Some((i, dir, wrap)) => {
                 self.apply(i, dir, wrap);
                 None
@@ -107,6 +135,13 @@ impl<S: Store> SettingsScreen<S> {
                 key
             }
         };
+        // any other key leaves the row or the screen: store what was stepped first
+        if key.is_some() && !self.settle() && key == Some(Key::Back) && self.pending() && !self.held_back {
+            self.held_back = true;
+            key = None;
+        } else if key.is_some() || change.is_some() {
+            self.held_back = false;
+        }
         let b = s.bounds();
         let area = Rect::new(MARGIN, 130, b.w - 2 * MARGIN, (b.h - 130 - 120).max(ROW_H));
         let (st, scroll, notice) = (&self.settings, &mut self.scroll, self.notice);

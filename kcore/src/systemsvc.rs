@@ -26,10 +26,9 @@ use lichen_abi::wire::WireError;
 use lichen_abi::{err, Errno};
 
 /// SETTING_SETs one pid may make per `SET_WINDOW_MS` (rev-757 M1): every changed value is a flash write and sooner or
-/// later a sector erase that stalls core 0, so a looping app must run into EAGAIN. 32 per 10 s covers a person
-/// stepping a value up and down by key (#825: ten steps of brightness); a sector holds about a hundred such records,
-/// so sustained that is one erase in half a minute per pid.
-pub const SET_BUDGET: u16 = 32;
+/// later a sector erase that stalls core 0, so a looping app must run into EAGAIN. 8 per 10 s covers a settings form
+/// saving its keys; sustained that is under one erase per second per pid.
+pub const SET_BUDGET: u16 = 8;
 pub const SET_WINDOW_MS: u32 = 10_000;
 
 /// What the kernel gives the service.
