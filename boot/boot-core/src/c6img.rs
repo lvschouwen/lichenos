@@ -44,7 +44,7 @@ pub const HASH_AT: usize = HEADER_LEN - 32;
 /// The header's CRC-32, just before the SHA-256, covers everything before it.
 pub const CRC_AT: usize = HASH_AT - 4;
 /// The largest bundle: the c6img partition.
-pub const BUNDLE_MAX: u32 = layout::C6IMG.size;
+pub const BUNDLE_MAX: u32 = layout::C6IMG_A.size;
 /// The C6's flash (the badge's C6 module has 8 MB).
 pub const C6_FLASH_SIZE: u32 = 8 * 1024 * 1024;
 /// The C6's erase sector: every part starts on one, so no two parts share a sector.
