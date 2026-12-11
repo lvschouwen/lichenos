@@ -3,5 +3,5 @@
 # functionality needs it, the preferred and hard budgets still hold and headroom remains (owner standing approval
 # 2026-12-11, #784); the commit body records the measured bytes and the cause. p4: ./pack.sh of the default build;
 # c6: pack-c6.sh of the default build.
-p4 20992
+p4 20816
 c6 16336

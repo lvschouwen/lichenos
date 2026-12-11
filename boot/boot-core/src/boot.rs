@@ -75,7 +75,8 @@ pub fn select<F: FlashRead, C: Console>(
     if VERBOSE {
         con.line("step: partition table");
     }
-    let table = read_table(flash, cfg.table_offset).map_err(|e| {
+    let mut table = Table::empty();
+    read_table(flash, cfg.table_offset, &mut table).map_err(|e| {
         con.puts("FAIL partition table: ");
         con.line(part_err(e));
         NoBoot::Table(e)
@@ -370,10 +371,14 @@ fn read_bootstate<F: FlashRead, C: Console>(flash: &mut F, table: &Table, con: &
     Some(r)
 }
 
-fn read_table<F: FlashRead>(flash: &mut F, offset: u32) -> Result<Table, PartError> {
+#[inline(never)]
+fn read_table<F: FlashRead>(flash: &mut F, offset: u32, table: &mut Table) -> Result<(), PartError> {
     let mut buf = [0u8; partition::TABLE_LEN];
-    flash.read(offset, &mut buf).map_err(|_| PartError::Empty)?;
-    partition::parse(&buf)
+    if flash.read(offset, &mut buf).is_err() {
+        table.clear();
+        return Err(PartError::Empty);
+    }
+    partition::parse_into(&buf, table)
 }
 
 fn print_table<C: Console>(con: &mut C, t: &Table) {

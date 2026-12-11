@@ -24,8 +24,6 @@ indirect-handoff | 12boot_esp32p44boot$ | 1
 indirect-caller | ^OUTLINED_FUNCTION_0$ | 1024
 indirect-caller | ^OUTLINED_FUNCTION_2$ | 1024
 indirect-caller | ^OUTLINED_FUNCTION_3$ | 1024
-indirect-caller | ^OUTLINED_FUNCTION_4$ | 1024
-indirect-caller | ^OUTLINED_FUNCTION_5$ | 1024
 
 # stamp() prints the prefix through Uart::put, but Stamper::begin has marked the line started before stamp() runs, so
 # the re-entered put does not stamp again: a cycle of at most one put + raw_put (two 16 B frames) above the chain.
@@ -33,4 +31,4 @@ recursion | Console3put$ | 128
 
 # A panic inside the print path (dec's digit buffer index cannot fail for a u32: at most 10 digits in 10 bytes) would
 # print through the same path once more; the cycle exists in the graph, not at run time. Allowance: one more panic print.
-recursion | panic_fmt$ | 256
+recursion | panic_bounds_check$ | 256

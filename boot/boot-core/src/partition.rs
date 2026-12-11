@@ -40,7 +40,8 @@ pub enum PartError {
     Empty,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Not `Copy`: it is 3 KB, and the P4 stage's stack is 24 KiB (#785). It is filled in place by `parse_into`.
+#[derive(Debug)]
 pub struct Table {
     entries: [Entry; MAX_ENTRIES],
     count: usize,
@@ -48,6 +49,15 @@ pub struct Table {
 }
 
 impl Table {
+    /// A table with no entries: what `parse_into` leaves after an error.
+    pub const fn empty() -> Table {
+        Table { entries: [EMPTY; MAX_ENTRIES], count: 0, md5_checked: false }
+    }
+    /// Drop every entry (in place).
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.md5_checked = false;
+    }
     pub fn entries(&self) -> &[Entry] {
         &self.entries[..self.count]
     }
@@ -70,7 +80,23 @@ impl Table {
 /// Parse the table bytes read from `TABLE_OFFSET`. Stops at the first 0xFFFF entry; a missing MD5 entry is accepted
 /// (old tables) and reported through `md5_checked`.
 pub fn parse(bytes: &[u8]) -> Result<Table, PartError> {
-    let mut t = Table { entries: [EMPTY; MAX_ENTRIES], count: 0, md5_checked: false };
+    let mut t = Table::empty();
+    parse_into(bytes, &mut t)?;
+    Ok(t)
+}
+
+/// `parse` into a caller-owned table (#785: no by-value copies of the 3 KB table on the stage's stack). On an error the
+/// table is left empty (`entries()` is empty), never partly filled: a caller that ignores the error still trusts nothing.
+pub fn parse_into(bytes: &[u8], t: &mut Table) -> Result<(), PartError> {
+    t.clear();
+    let r = fill(bytes, t);
+    if r.is_err() {
+        t.clear();
+    }
+    r
+}
+
+fn fill(bytes: &[u8], t: &mut Table) -> Result<(), PartError> {
     let mut md5 = Md5::new();
     let mut i = 0;
     while let Some(raw) = bytes.get(i * ENTRY_LEN..(i + 1) * ENTRY_LEN) {
@@ -111,7 +137,7 @@ pub fn parse(bytes: &[u8]) -> Result<Table, PartError> {
     if t.count == 0 {
         return Err(PartError::Empty);
     }
-    Ok(t)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -203,5 +229,31 @@ pub(crate) mod tests {
         fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..3300)) {
             let _ = parse(&bytes);
         }
+    }
+
+    #[test]
+    fn a_parse_error_leaves_no_table_in_use() {
+        let mut t = Table::empty();
+        let good = table_bytes(true);
+        parse_into(&good, &mut t).unwrap();
+        assert!(!t.entries().is_empty());
+        // a good table, then a bad md5 after valid entries: the entries read so far are not left behind
+        let mut bad = good.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 0xFF;
+        let md5_at = (0..bad.len() / 32).find(|&i| bad[i * 32] == 0xEB).unwrap();
+        bad[md5_at * 32 + 16] ^= 1;
+        assert_eq!(parse_into(&bad, &mut t), Err(PartError::BadMd5));
+        assert!(t.entries().is_empty() && !t.md5_checked);
+        // an erased sector
+        parse_into(&good, &mut t).unwrap();
+        assert_eq!(parse_into(&[0xFF; 128], &mut t), Err(PartError::Empty));
+        assert!(t.entries().is_empty());
+        // a bad range after valid entries
+        parse_into(&good, &mut t).unwrap();
+        let mut b = entry_bytes(1, 2, 0xB000, 0x6000, "nvs").to_vec();
+        b.extend(entry_bytes(1, 0, 0xFFFF_FFF0, 0x100, "x"));
+        assert_eq!(parse_into(&b, &mut t), Err(PartError::BadRange(1)));
+        assert!(t.entries().is_empty());
     }
 }
