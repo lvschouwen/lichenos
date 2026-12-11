@@ -118,3 +118,5 @@ send it yet (it is to go only to a client that asked for it, so older clients ne
 - `Cached<O>`: one TIME_GET serves many reads. The reading advances by the monotonic clock and its uncertainty grows by 1/2048 of the elapsed time (the slew rate), so a cached value never claims more than the kernel's; a known clock is read again after 30 s, an unknown one after 1 s, and `invalidate` after the program set the clock itself (cap `TIME_SET`).
 - `utc::civil`: UTC to a calendar date (`DateTime`, weekday, ISO 8601 text) and back, by day arithmetic with no tables.
 - `utc::zone`: POSIX `TZ` strings, the value of the `time.zone` setting, such as `CET-1CEST,M3.5.0,M10.5.0/3`: standard and daylight offset, `Mm.w.d` rules, northern and southern years. Anything outside that subset is a parse error, never a guess; there is no zone database.
+
+`sntp::query_sources` asks the servers the network offered (`Net::ntp_servers`, DHCP option 42) first and the name the program carries second; trust is unchanged (`Network`, never `NetworkAuth`), a DHCP-offered server is as unauthenticated as any other.
