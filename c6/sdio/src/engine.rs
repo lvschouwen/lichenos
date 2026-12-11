@@ -17,7 +17,10 @@ use crate::fifo::Fifo;
 use crate::rx::{Ready, RxPath};
 use crate::stats::Stats;
 use crate::tx::{TxPath, TxStart};
-use lichen_link::wifi::{Request, StaState, Status, STATUS_LEN};
+use lichen_link::wifi::{
+    Request, ScanEntry, ScanPage, ScanStatus, StaState, Status, SCAN_MAX_APS, SCAN_MAX_PAGES, SCAN_PAGE_ENTRIES,
+    SCAN_PAGE_MAX, STATUS_LEN,
+};
 use lichen_link::{
     frame::frame_len, Channel, Config, Control, Event, Ident, Link, Role, Scheduler, CHANNELS, HEADER_LEN, MAX_FRAME,
     VERSION_MAJOR, VERSION_MINOR,
@@ -231,6 +234,9 @@ pub struct Engine<B: Backlight> {
     /// The station's latest status: `wifi_out` waits for the Wi-Fi credit, `wifi_last` is sent again at every link-up.
     wifi_out: Option<Status>,
     wifi_last: Option<Status>,
+    /// A scan the host asked for and the radio thread has not taken; the pages of a finished one waiting for the host (#871).
+    scan_ask: bool,
+    scan_out: Fifo<ScanPage, SCAN_MAX_PAGES>,
     /// This build runs the station ([`Engine::with_station`]).
     station: bool,
     /// A QUIESCE whose ack waits for the station to report itself off (QUIESCE_ACK means the radios are stopped).
@@ -276,6 +282,8 @@ impl<B: Backlight> Engine<B> {
             wifi_ask: false,
             wifi_out: None,
             wifi_last: None,
+            scan_ask: false,
+            scan_out: Fifo::new(),
             station: false,
             quiesce_hold: None,
             net_in: Fifo::new(),
@@ -428,6 +436,8 @@ impl<B: Backlight> Engine<B> {
         self.net_out.clear();
         self.net_notup = false;
         self.net_notup_sent = false;
+        self.scan_ask = false;
+        self.scan_out.clear();
         self.tx.drop_queued();
     }
 
@@ -650,6 +660,7 @@ impl<B: Backlight> Engine<B> {
     fn wifi_request(&mut self, r: Option<Request>) {
         match r {
             Some(Request::StatusReq) => self.wifi_ask = true,
+            Some(Request::ScanReq) => self.scan_request(),
             Some(w) => self.wifi_want = Some(w),
             None => {
                 Stats::bump(&mut self.stats.wifi_bad);
@@ -657,6 +668,37 @@ impl<B: Backlight> Engine<B> {
             }
         }
         Stats::bump(&mut self.stats.wifi_reqs);
+    }
+
+    /// A scan request (#871): refused with `Busy` while a join is in progress, one scan at a time, else the radio thread's.
+    fn scan_request(&mut self) {
+        let joining = self.wifi_last.is_some_and(|s| s.state == StaState::Joining);
+        if joining || self.scan_ask || !self.scan_out.is_empty() {
+            let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Busy));
+        } else {
+            self.scan_ask = true;
+        }
+    }
+
+    /// The radio thread: a scan was asked for (once per request).
+    pub fn take_scan(&mut self) -> bool {
+        core::mem::take(&mut self.scan_ask)
+    }
+
+    /// The radio thread: the scan's networks, strongest first and at most `SCAN_MAX_APS` of them, paged for the host.
+    pub fn put_scan(&mut self, found: &[ScanEntry]) {
+        let found = found.get(..found.len().min(SCAN_MAX_APS)).unwrap_or(&[]);
+        let pages = found.len().div_ceil(SCAN_PAGE_ENTRIES).max(1);
+        for (i, chunk) in (0..pages).zip(found.chunks(SCAN_PAGE_ENTRIES).chain(core::iter::repeat(&[][..]))) {
+            if let Some(p) = ScanPage::new(i as u8, pages as u8, chunk) {
+                let _ = self.scan_out.push(p);
+            }
+        }
+    }
+
+    /// The radio thread: the scan could not run.
+    pub fn put_scan_fault(&mut self) {
+        let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Fault));
     }
 
     /// A control message from the host: queue the answer (its credit is returned when the answer is built), or
@@ -733,7 +775,7 @@ impl<B: Backlight> Engine<B> {
         if !self.echo.is_empty() || self.line_pending {
             ready |= Channel::Diag.cap();
         }
-        if self.wifi_out.is_some() {
+        if self.wifi_out.is_some() || !self.scan_out.is_empty() {
             ready |= Channel::Wifi.cap();
         }
         if self.net_notup || !self.net_out.is_empty() {
@@ -780,6 +822,13 @@ impl<B: Backlight> Engine<B> {
                 Some(n)
             }
             Channel::Diag => self.build_diag(rx, out),
+            Channel::Wifi if self.wifi_out.is_none() => {
+                let mut body = [0u8; SCAN_PAGE_MAX];
+                let len = self.scan_out.peek()?.encode(&mut body)?;
+                let n = self.link.send(Channel::Wifi, body.get(..len)?, out).ok()?;
+                self.scan_out.pop();
+                Some(n)
+            }
             Channel::Wifi => {
                 let mut body = [0u8; STATUS_LEN];
                 let len = self.wifi_out?.encode(&mut body)?;

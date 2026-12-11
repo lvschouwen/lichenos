@@ -813,3 +813,98 @@ fn a_new_session_empties_the_net_queues() {
     assert_eq!(s.eng.net_front(&s.bufs), None);
     s.assert_books();
 }
+
+fn ap(name: &[u8], rssi: i8) -> lichen_link::wifi::ScanEntry {
+    lichen_link::wifi::ScanEntry::new(name, [2, 0, 0, 0, 0, rssi as u8], 6, rssi, lichen_link::wifi::Auth::Wpa2)
+        .unwrap()
+}
+
+fn scan_pages(s: &mut Sim) -> Vec<lichen_link::wifi::ScanPage> {
+    s.take()
+        .into_iter()
+        .filter_map(|g| match g {
+            Got::Data(Channel::Wifi, b) if b.first() == Some(&0x82) => lichen_link::wifi::ScanPage::decode(&b),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_scan_request_reaches_the_radio_once_and_its_result_comes_back_in_pages_in_order() {
+    use lichen_link::wifi::{ScanStatus, W_SCAN_REQ};
+    let mut s = Sim::up();
+    assert!(!s.eng.take_scan());
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(s.eng.take_scan() && !s.eng.take_scan(), "once per request");
+    let found: Vec<_> = (0..13u8).map(|i| ap(b"n", -30 - i as i8)).collect();
+    s.eng.put_scan(&found);
+    s.pump();
+    let pages = scan_pages(&mut s);
+    assert_eq!(
+        pages.iter().map(|p| (p.page, p.pages, p.status)).collect::<Vec<_>>(),
+        vec![(0, 3, ScanStatus::Done), (1, 3, ScanStatus::Done), (2, 3, ScanStatus::Done)]
+    );
+    assert_eq!(pages.iter().map(|p| p.entries().count()).sum::<usize>(), 13);
+    assert_eq!(pages[0].entries().next().map(|e| e.rssi), Some(-30), "the order the radio gave");
+    assert_eq!(s.host.tx_credit(Channel::Wifi), 1, "every credit came back");
+    s.assert_books();
+}
+
+#[test]
+fn an_empty_scan_is_one_empty_page_and_no_more_than_36_networks_are_sent() {
+    use lichen_link::wifi::W_SCAN_REQ;
+    let mut s = Sim::up();
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(s.eng.take_scan());
+    s.eng.put_scan(&[]);
+    s.pump();
+    let pages = scan_pages(&mut s);
+    assert_eq!(pages.len(), 1);
+    assert_eq!((pages[0].pages, pages[0].entries().count()), (1, 0));
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(s.eng.take_scan());
+    s.eng.put_scan(&(0..50u8).map(|i| ap(b"x", -(i as i8))).collect::<Vec<_>>());
+    s.pump();
+    assert_eq!(scan_pages(&mut s).iter().map(|p| p.entries().count()).sum::<usize>(), 36);
+}
+
+#[test]
+fn a_scan_during_a_join_is_refused_busy_and_never_reaches_the_radio() {
+    use lichen_link::wifi::{ScanStatus, StaState, Status, W_SCAN_REQ};
+    let mut s = Sim::up();
+    s.eng.set_wifi_status(Status { state: StaState::Joining, ..Status::OFF });
+    s.pump();
+    s.take();
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(!s.eng.take_scan(), "the radio is busy joining");
+    let pages = scan_pages(&mut s);
+    assert_eq!(pages.len(), 1);
+    assert_eq!((pages[0].status, pages[0].pages), (ScanStatus::Busy, 0));
+    // after the join the station reports and a scan goes through
+    s.eng.set_wifi_status(Status { state: StaState::Up, ..Status::OFF });
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(s.eng.take_scan());
+    s.eng.put_scan_fault();
+    s.pump();
+    assert_eq!(scan_pages(&mut s)[0].status, ScanStatus::Fault);
+    s.assert_books();
+}
+
+#[test]
+fn a_second_scan_while_one_is_pending_is_busy_and_a_new_session_forgets_a_scan() {
+    use lichen_link::wifi::{ScanStatus, W_SCAN_REQ};
+    let mut s = Sim::up();
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert_eq!(scan_pages(&mut s).iter().map(|p| p.status).collect::<Vec<_>>(), vec![ScanStatus::Busy]);
+    s.host = Link::new(Role::Host, host_cfg());
+    s.hello();
+    assert!(!s.eng.take_scan(), "the old session's scan is void");
+}
