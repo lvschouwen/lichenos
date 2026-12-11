@@ -1,0 +1,164 @@
+//! PMU deep sleep (#631), the end of a power-off, for a chip below revision 3.0: the register writes ESP-IDF v6.1 makes
+//! for deep sleep (`esp_hw_support/port/esp32p4/pmu_sleep.c`, `pmu_param.h`, `pmu_init.c`; Apache-2.0), reduced to the
+//! one configuration used here: the HP domain (CPUs, peripherals, SRAM) and every PLL and the crystal off, the LP
+//! peripherals left on so a pad hold stays, no reject sources. Wake is a reset: the ROM boots again.
+//!
+//! Left out on purpose: the DC-DC hand-over (this firmware never enables the DC-DC, the HP rail runs on the internal
+//! regulator), the PSRAM LDO (nothing here may stall on a dirty cache line) and retention (nothing is resumed).
+//!
+//! Resident code: it runs while the chip is being powered down, so it must not execute from PSRAM.
+use crate::mmio::{modify32, read32, write32};
+
+const PMU: usize = 0x5011_5000;
+const LP_TIMER: usize = 0x5011_2000;
+/// LP_IOMUX_LP_PAD_HOLD: bit n holds LP-capable pad GPIOn (0..=15) in its present state, through deep sleep.
+const LP_PAD_HOLD: usize = 0x5012_B04C;
+
+/// One read-modify-write of the sleep configuration: offset from `PMU`, bits cleared, bits set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub offset: usize,
+    pub clear: u32,
+    pub set: u32,
+}
+
+const fn f(offset: usize, clear: u32, set: u32) -> Field {
+    Field { offset, clear, set }
+}
+
+const ALL: u32 = u32::MAX;
+/// The force bits of a power domain control register: reset, isolate, power up, no-reset, no-isolate, power down. Out
+/// of reset the first three "keep it on" ones are set, which would override the sleep configuration.
+const FORCE: u32 = 0x3F;
+
+/// The deep sleep configuration, in the order IDF writes it: domains, power, clocks, regulators.
+pub const CONFIG: [Field; 20] = [
+    // power domains TOP, CNNT, HP memory, LP peripherals: no forcing, the PMU's state machine decides
+    f(0x0F4, FORCE, 0),
+    f(0x0F8, FORCE, 0),
+    f(0x0FC, FORCE, 0),
+    f(0x110, FORCE, 0),
+    // HP_SLEEP_DIG_POWER: DC-DC switch off (21), power down HP memory (23), CNNT (30) and TOP (31)
+    f(0x068, ALL, 1 << 21 | 1 << 23 | 1 << 30 | 1 << 31),
+    // HP_SLEEP_HP_SYS_CNTL: the digital watchdogs pause (28)
+    f(0x078, 0, 1 << 28),
+    // HP_SLEEP_HP_CK_POWER: analog I2C isolated (21) and retained (22), no PLL
+    f(0x07C, ALL, 1 << 21 | 1 << 22),
+    // HP_SLEEP_XTAL: crystal off
+    f(0x098, 1 << 31, 0),
+    // the LP domain while HP sleeps, still active: nothing powered down; LP PLL (27) and RC_FAST (30) on
+    f(0x0A8, ALL, 0),
+    f(0x0AC, ALL, 1 << 27 | 1 << 30),
+    // LP sleep: LP peripherals stay on, every LP clock source above the slow RC off
+    f(0x0C0, ALL, 0),
+    f(0x0C4, ALL, 0),
+    f(0x0BC, 1 << 31, 0),
+    // HP_SLEEP_BIAS: bias current off (30) and bias asleep (31)
+    f(0x080, ALL, 1 << 30 | 1 << 31),
+    // HP_SLEEP_HP_REGULATOR0: the HP regulator and its sleep outputs off
+    f(0x090, 0x7 << 16 | 0xF << 23 | 0x1F << 27, 0),
+    // HP_SLEEP_LP_REGULATOR0/1 (LP active): on (22), dbias 0x1a, drive 7
+    f(0x09C, 0x3 << 21 | 0xF << 23 | 0x1F << 27, 1 << 22 | 0x1A << 27),
+    f(0x0A0, 0x3F << 26, 0x7 << 26),
+    // LP_SLEEP_LP_REGULATOR0/1: on (22), dbias 23 (0.7 V), drive 0
+    f(0x0B4, 0x3 << 21 | 0xF << 23 | 0x1F << 27, 1 << 22 | 23 << 27),
+    f(0x0B8, 0x3F << 26, 0),
+    // LP_SLEEP_BIAS: attenuation 12, bias current off (30), bias asleep (31)
+    f(0x0C8, 0x3F << 26, 12 << 26 | 1 << 30 | 1 << 31),
+];
+
+const SLP_REQ: usize = PMU + 0x120;
+const SLP_REJECT: usize = PMU + 0x124;
+const SLP_WAKEUP: usize = PMU + 0x128;
+const REJECT_CAUSE_CLR: usize = PMU + 0x130;
+const INT_RAW: usize = PMU + 0x164;
+const INT_CLR: usize = PMU + 0x170;
+/// INT bits: sleep rejected (30), woken (31).
+const INT_SLEEP: u32 = 3 << 30;
+/// SLP_WAKEUP_CNTL2: the LP timer wakes the chip.
+const WAKE_LP_TIMER: u32 = 1 << 13;
+/// The LP timer counts the 150 kHz slow RC (its reset source); the RC is only a few percent accurate.
+const SLOW_HZ: u32 = 150_000;
+
+/// Arm the LP timer `secs` from now.
+fn arm_timer(secs: u32) {
+    // SAFETY: LP timer registers of this chip; nothing else in the kernel uses the timer.
+    unsafe {
+        write32(LP_TIMER + 0x10, 1 << 28); // snapshot the counter into MAIN_BUF0
+        let now = u64::from(read32(LP_TIMER + 0x14)) | u64::from(read32(LP_TIMER + 0x18) & 0xFFFF) << 32;
+        let at = now + u64::from(secs) * u64::from(SLOW_HZ);
+        write32(LP_TIMER + 0x34, 1 << 31); // clear a stale wake flag
+        write32(LP_TIMER, at as u32);
+        write32(LP_TIMER + 0x04, (at >> 32) as u32 & 0xFFFF | 1 << 31);
+    }
+}
+
+/// Enter deep sleep, to be woken (as a reset) after `wake_secs`, or never. Returns only when the PMU did not take the
+/// request; the caller has already stopped core 1 and the watchdogs.
+pub fn deep_sleep(wake_secs: Option<u32>) {
+    if let Some(s) = wake_secs {
+        arm_timer(s);
+    }
+    // SAFETY: PMU registers of this chip written in IDF's order with the badge going down; nothing else runs.
+    unsafe {
+        for c in CONFIG {
+            modify32(PMU + c.offset, c.clear, c.set);
+        }
+        write32(SLP_WAKEUP, if wake_secs.is_some() { WAKE_LP_TIMER } else { 0 });
+        write32(SLP_REJECT, 0);
+        write32(INT_CLR, INT_SLEEP);
+        write32(REJECT_CAUSE_CLR, 1 << 31);
+        write32(SLP_REQ, 1 << 31);
+        // bounded: asleep, this never ends; a refused request must not hang here
+        for _ in 0..1_000_000 {
+            if read32(INT_RAW) & INT_SLEEP != 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Hold LP-capable pad `pin` (0..=15) as it is now, or let it follow its driver again. The hold survives deep sleep
+/// and a wake from it; a chip reset (EN, power) clears it.
+pub fn pad_hold(pin: u32, hold: bool) {
+    if pin > 15 {
+        return;
+    }
+    let bit = 1 << pin;
+    // SAFETY: the LP IOMUX hold word of this chip; one bit, core 0 only.
+    unsafe {
+        let (clear, set) = if hold { (0, bit) } else { (bit, 0) };
+        modify32(LP_PAD_HOLD, clear, set);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(offset: usize) -> Field {
+        *CONFIG.iter().find(|c| c.offset == offset).unwrap()
+    }
+
+    #[test]
+    fn the_hp_domains_are_powered_down_and_never_forced_up() {
+        assert_eq!(at(0x068).set, 0xC0A0_0000);
+        for domain in [0x0F4, 0x0F8, 0x0FC, 0x110] {
+            assert_eq!(at(domain), f(domain, 0x3F, 0));
+        }
+    }
+
+    #[test]
+    fn no_field_sets_bits_outside_the_mask_it_writes_unless_it_is_a_pure_set() {
+        for c in CONFIG {
+            assert!(c.clear == 0 || c.set & !c.clear == 0, "offset {:#x}", c.offset);
+        }
+    }
+
+    #[test]
+    fn each_register_is_written_once() {
+        for (i, c) in CONFIG.iter().enumerate() {
+            assert!(CONFIG[i + 1..].iter().all(|d| d.offset != c.offset), "offset {:#x}", c.offset);
+        }
+    }
+}

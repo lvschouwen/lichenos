@@ -35,6 +35,8 @@ pub mod rwdt;
 pub mod sdcard;
 pub mod sdio;
 pub mod sdmmc;
+// #631: PMU deep sleep, the end of a power-off.
+pub mod sleep;
 // #628: SYSTIMER comparator 2, the timer peripheral routed through the interrupt matrix.
 pub mod systimer_alarm;
 pub mod tsens;
