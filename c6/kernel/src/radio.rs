@@ -188,6 +188,12 @@ impl WaitQueueImplementation for Queues {
     }
 
     unsafe fn wait_until(queue: WaitQueuePtr, deadline_instant: Option<u64>) {
+        if threads::in_isr() {
+            // a take with a timeout from the interrupt (0 in practice): nothing can block here; the caller's loop
+            // re-checks and gives up at its deadline. Without one it would wait forever: a bug to name.
+            assert!(deadline_instant.is_some(), "c6 radio: wait without a deadline in an interrupt");
+            return;
+        }
         threads::wait_until_tick(ptr_queue(queue), deadline_instant.map(threads::tick_at_us))
     }
 
