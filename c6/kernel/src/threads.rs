@@ -782,8 +782,17 @@ fn ecall2(num: u32, arg: u32, arg1: u32) {
 fn ecall4(num: u32, a: [u32; 4]) {
     // an ecall inside the trap would re-enter trap_common and reset sp onto the live kernel stack
     assert!(!in_isr(), "c6: blocking call from an interrupt");
-    if matches!(num, SYS_SLEEP | SYS_SLEEP_UNTIL | SYS_WAIT | SYS_WAIT_UNTIL) && !irqs_on() {
-        BLOCKED_IRQ_OFF.fetch_add(1, Relaxed);
+    if num != SYS_EXIT && !irqs_on() {
+        // Interrupts off: the caller holds a critical section (an esp-sync lock). A FreeRTOS port only pends the switch
+        // then, and esp-radio relies on it: CompatSemaphore waits *inside* its lock ("the task will go to sleep when
+        // the above critical section is released"). So the call changes the scheduler's state now (waiting, sleeping,
+        // a woken thread) and the switch waits for the software interrupt, which fires when the caller turns
+        // interrupts back on. Bench a48f2bac/d1d20c12: switching at once panicked "lock is not reentrant".
+        DEFERRED.fetch_add(1, Relaxed);
+        // SAFETY: interrupts are off, so the trap cannot run; the only reference to the kernel state.
+        irq_off(|| syscall(unsafe { k() }, num, a));
+        tick::swi_raise();
+        return;
     }
     // SAFETY: an M-mode ecall into k_trap, which returns to the next instruction; a0..a3 and a7 are the arguments and
     // the thread's registers are saved and restored around it.
@@ -813,29 +822,11 @@ pub fn wait(queue: u16, timeout_ms: u32) {
 
 /// Wake the highest-priority waiter on `queue` (none: nothing happens).
 pub fn notify(queue: u16) {
-    if irqs_on() {
-        ecall(SYS_NOTIFY, queue as u32);
-        return;
-    }
-    // interrupts off: the caller may hold a lock (an esp-sync critical section) a woken thread would take; switch when
-    // the caller turns interrupts back on, as a FreeRTOS port's deferred yield does (bench 2026-12-11: an immediate
-    // switch here panicked "lock is not reentrant")
-    // SAFETY: interrupts are off.
-    let woke = irq_off(|| unsafe { k() }.sched.notify(queue) == Some(true));
-    if woke {
-        tick::swi_raise();
-    }
+    ecall(SYS_NOTIFY, queue as u32);
 }
 
-/// Give way to equal-priority ready threads. With interrupts off the switch waits until they are on again (`notify`).
 pub fn yield_now() {
-    if irqs_on() {
-        ecall(SYS_YIELD, 0);
-        return;
-    }
-    // SAFETY: interrupts are off.
-    irq_off(|| unsafe { k() }.sched.yield_now());
-    tick::swi_raise();
+    ecall(SYS_YIELD, 0);
 }
 
 /// Whether mstatus.MIE is set (a thread outside any critical section).
@@ -846,9 +837,8 @@ fn irqs_on() -> bool {
     m & MSTATUS_MIE != 0
 }
 
-/// Blocking calls made with interrupts off (a caller holding a critical section across a wait): they still block, so a
-/// thread woken meanwhile may find the lock taken. Counted for the radio status line.
-pub static BLOCKED_IRQ_OFF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Calls made with interrupts off and so deferred (`ecall4`), for the radio status line.
+pub static DEFERRED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Sleep for `ms` (1 kHz tick: one tick per ms).
 pub fn sleep_ms(ms: u32) {
