@@ -517,9 +517,13 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
         pc: 0,
         why: [0; 40],
         why_len: 0,
+        #[cfg(feature = "blk")]
         want: core::ptr::null(),
+        #[cfg(feature = "blk")]
         want_len: 0,
+        #[cfg(feature = "blk")]
         place: 0,
+        #[cfg(feature = "blk")]
         grant: core::mem::MaybeUninit::uninit(),
     };
     let code = load_cold(&mut c).map_err(|_| fail(LoadFail::ColdNotReady, format_args!("cold code not installed")))?;
@@ -604,10 +608,15 @@ pub struct ColdLoad {
     /// The Debug text of an ELF refusal.
     why: [u8; 40],
     why_len: usize,
-    /// A card image (`entry` null): the id it must name, and what the cold code found.
+    /// A card image (`entry` null): the id it must name, and what the cold code found. Only the images with the card
+    /// driver can have one; the others have no cold memory either, and no room for its checks (#658).
+    #[cfg(feature = "blk")]
     want: *const u8,
+    #[cfg(feature = "blk")]
     want_len: usize,
+    #[cfg(feature = "blk")]
     place: usize,
+    #[cfg(feature = "blk")]
     grant: core::mem::MaybeUninit<lichen_kcore::grant::Grant>,
 }
 
@@ -626,6 +635,7 @@ impl core::fmt::Write for Text<'_> {
 }
 
 /// An app from the card (#634): admitted by `elf::load_installed`, the check a launch and an install share.
+#[cfg(feature = "blk")]
 #[inline(always)]
 fn cold_card(c: &mut ColdLoad) -> i32 {
     // SAFETY: as `cold_load`; `want` is the caller's id of `want_len` bytes.
@@ -650,6 +660,7 @@ fn cold_card(c: &mut ColdLoad) -> i32 {
 /// Verify the image bytes against the table, flatten the ELF, check its manifest against the entry.
 #[inline(always)]
 fn cold_load(c: &mut ColdLoad) -> i32 {
+    #[cfg(feature = "blk")]
     if c.entry.is_null() {
         return cold_card(c);
     }
