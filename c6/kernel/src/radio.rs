@@ -267,6 +267,14 @@ fn block_on<F: core::future::Future>(f: F) -> F::Output {
 pub fn thread() -> ! {
     // after the boot lines and the SDIO slave's start
     threads::sleep_ms(500);
+    // Off unless the bench build asks for it (feature `radio-scan`). black_box keeps the decision a run-time one, so the
+    // radio code stays linked (and its libraries checked against radio-blobs.toml) in the production image too.
+    if !core::hint::black_box(cfg!(feature = "radio-scan")) {
+        say(format_args!("c6 wifi: off (no radio-scan build; the radio service #637 starts it)"));
+        loop {
+            threads::sleep_ms(60_000);
+        }
+    }
     crate::tick::line_on(LINE);
     // SAFETY: the WIFI peripheral's only user; kmain dropped esp_hal::init's Peripherals unused.
     let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };

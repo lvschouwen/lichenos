@@ -16,6 +16,12 @@ packer share them). Bundle: `lichen-bench c6img pack-lichen <stage> <kernel> -o 
 images without a SHA-256, a swapped pair and a kernel the stage would not load. Discovery stage (no status write,
 always DIO): `boot/target/c6stage/stage-c6-dio.bin`.
 
+**Decided, not implemented (owner 2026-12-11, #734):** C6-local A/B. The C6 flash gets the stage at 0x0 (32 KiB),
+two 4 KiB slot selector records at 0x8000, kernel slot A at 0x10000 and slot B at 0x400000 (4032 KiB each); P4 slot i
+pairs with C6 slot i, only the P4 writes C6 flash (slot data first, selector last), and the stage boots the selected
+slot or parks. The P4 keeps a compact recovery bundle and one staged bundle, no paired images. The table above is the
+single-slot layout that runs today; the decision and its P4 table are on #734.
+
 ## RAM (HP SRAM 0x40800000..0x40880000)
 
 | range | use |

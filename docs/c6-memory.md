@@ -109,9 +109,10 @@ and scheduler (owner decision 1A, 2026-12-08). Release build at the commit that 
   `ScanTypeConfig::Passive` (120 ms a channel), which by the driver's definition sends no probe requests. That is what
   the source shows; nothing has been verified on air (no capture), and what the blobs' PHY calibration at init emits
   is not verified either. The UART line carries channel and RSSI only, never an SSID, BSSID or MAC.
-- **Always on.** The production C6 image brings Wi-Fi up at every boot and rescans every 30 s; the radios no longer
-  idle until the P4 configures them (`kernel/src/c6/mod.rs` on the P4 still says they do). Until the radio service
-  (#637) takes over, that is the spike's behaviour.
+- **Off in the production image.** Wi-Fi start and the periodic scan run only in the `radio-scan` bench build
+  (`c6/kernel` feature, `target/kernel-c6-radio-scan.bin` from `c6/check.sh`); the production image links the radio
+  code (so the licence and library checks cover it) but its radio thread only prints `c6 wifi: off` and sleeps, until
+  the radio service (#637) brings the radio under policy (main, 2026-12-11).
 - **Licences (owner decisions 2026-12-11).** The crates are MIT OR Apache-2.0, `riscv`/`riscv-pac` ISC (#761) and
   `xarxa-driver` (esp-radio's `wifi` feature) 0BSD, now on the general allowed list. Espressif's radio libraries ship
   under a specific exception, recorded binary by binary in `c6/radio-blobs.toml` (crate, version, path, SHA-256,

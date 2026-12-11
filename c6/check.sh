@@ -31,6 +31,7 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-kernel --features starve --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features overflow --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features spi1 --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-kernel --features radio-scan --target $TARGET -- -D warnings
 
 step "kernel build (release) and image"
 # with a link map: the licence step checks which binary libraries the link took (#735, the radio libraries' exception)
@@ -48,6 +49,9 @@ cargo build --locked -q --release -p lichen-c6-kernel --features overflow --targ
 # the SPI1-lock bench build (rev-735x M1: a thread reads an SPI1 register, the locked PMP entry must fault it)
 cargo build --locked -q --release -p lichen-c6-kernel --features spi1 --target $TARGET --target-dir target/spi1
 ../boot/pack-c6.sh target/spi1/$TARGET/release/lichen-c6-kernel target/kernel-c6-spi1.bin
+# the radio-scan bench build (#735: Wi-Fi up and a passive scan every 30 s; off in the production image)
+cargo build --locked -q --release -p lichen-c6-kernel --features radio-scan --target $TARGET --target-dir target/radio-scan
+../boot/pack-c6.sh target/radio-scan/$TARGET/release/lichen-c6-kernel target/kernel-c6-radio-scan.bin
 # #754: access faults never push a frame (the faulting sp may sit in a guard): trap_common's first instructions
 # test mcause for 5 and 7 and branch to access_fault before the frame push
 grep -q '    beqz t0, access_fault' kernel/src/start.S && grep -q 'call k_access_fault' kernel/src/start.S ||
@@ -71,7 +75,7 @@ kt_next=$(printf '%08x' $((0x${kt_call:-0} + 4)))
 echo "trap return: call k_trap falls through into k_resume at 0x$kr"
 # every packed kernel judged as the stage judges it (boot_core::c6xip::check_kernel): RAM, XIP on its page offsets,
 # elf2image's padding; the bench bundles carry the overflow, starve and spi1 builds too
-for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin; do
+for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin target/kernel-c6-radio-scan.bin; do
   v=$(cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$img" c6-kernel)
   echo "$v"
   grep -q '^OK ' <<<"$v" || { echo "$img: the stage would refuse it" >&2; exit 1; }
