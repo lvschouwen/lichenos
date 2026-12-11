@@ -433,3 +433,95 @@ fn an_install_replaces_the_c6rec_stage_with_the_pairs_own() {
     install(&mut s, &mut m, target_fw(1, N));
     assert_eq!(s.boot_writes, [SLOT_AT[1]]);
 }
+
+/// The new pair's own stage generation.
+const STAGE_NEW: u8 = 3;
+
+/// A badge on c6rec's stage installs pair N, which brings a stage of its own: written, and recorded.
+fn installed_with_own_stage(rescue: bool) -> (Sim, Manager) {
+    let (mut s, mut m) = working();
+    s.stage = Cell::Whole(u32::from(STAGE_REC));
+    s.no_rescue = !rescue;
+    if !rescue {
+        m = boot(&mut s, true);
+    }
+    install(&mut s, &mut m, target_staged(1, N, STAGE_NEW));
+    assert_eq!((m.diag().up, s.stage), (Up::Done, Cell::Whole(u32::from(STAGE_NEW))));
+    let st = s.record().and_then(|(_, r)| r.stage).expect("the stage is recorded");
+    assert_eq!(st.link_major, MAJOR);
+    (s, m)
+}
+
+/// review-734 M1/M2: pairs with stages of their own. After the install wrote N's stage, N's trial boot and the
+/// rollback to T both move only the selector: T accepts the stage the P4 recorded (same link major), with and without
+/// c6rec.
+#[test]
+fn a_rollback_keeps_the_recorded_stage_of_the_other_pair() {
+    for rescue in [true, false] {
+        let (mut s, _) = installed_with_own_stage(rescue);
+        (s.slot, s.pair, s.pair_stage, s.p4_trial) = (1, N, STAGE_NEW, true);
+        let _ = boot(&mut s, false);
+        assert_eq!(running(&s), Some((N, 1)), "c6rec {rescue}");
+        assert!(
+            matches!(s.boot_writes[..], [0x8000 | 0x9000]),
+            "c6rec {rescue}: the selector only: {:x?}",
+            s.boot_writes
+        );
+        // GOOD withheld: the P4 rolls back to slot a, whose manifest names stage STAGE_OK
+        (s.slot, s.pair, s.pair_stage, s.p4_trial) = (0, T, STAGE_OK, false);
+        let _ = boot(&mut s, true);
+        assert_eq!(running(&s), Some((T, 0)), "c6rec {rescue}");
+        assert_eq!(s.boot_writes.len(), 1, "c6rec {rescue}: the selector only: {:x?}", s.boot_writes);
+        assert_eq!(s.stage, Cell::Whole(u32::from(STAGE_NEW)), "c6rec {rescue}: the stage stays");
+    }
+}
+
+/// A cut between the stage write and the record's clear: the record (set before the write) names the new stage, so
+/// the next boot's ROM check accepts it and writes no stage.
+#[test]
+fn a_cut_between_the_stage_write_and_the_clear_keeps_the_stage() {
+    let (mut s, mut m) = working();
+    s.stage = Cell::Whole(u32::from(STAGE_REC));
+    let mut a = m.install(target_staged(1, N, STAGE_NEW)).unwrap();
+    let mut seen_stage = false;
+    loop {
+        seen_stage |= matches!(a, Action::WriteStage { .. });
+        if seen_stage && matches!(a, Action::WriteRecord { .. }) {
+            s.partial(a); // the clear torn
+            break;
+        }
+        let ev = s.exec(a).expect("runs to the clear");
+        a = m.next(ev);
+    }
+    assert!(s.record().is_some_and(|(_, r)| r.installing() && r.stage.is_some()));
+    s.power_on();
+    let _ = boot(&mut s, true);
+    assert_eq!((running(&s), s.stage), (Some((T, 0)), Cell::Whole(u32::from(STAGE_NEW))));
+    assert!(!s.boot_writes.contains(&0), "no stage write: {:x?}", s.boot_writes);
+    assert!(s.record().is_some_and(|(_, r)| !r.installing() && r.stage.is_some()), "cleared, the stage kept");
+}
+
+/// A missing record names no stage: a pair whose stage the C6 does not run gets c6rec's (with c6rec), or the C6 is
+/// left as it is (without).
+#[test]
+fn without_the_record_the_stage_is_c6recs_or_left_alone() {
+    let (mut s, _) = installed_with_own_stage(true);
+    s.sectors = [[0xFF; super::record::LEN]; 2];
+    let m = boot(&mut s, true);
+    let _ = m;
+    assert_eq!(running(&s), Some((T, 0)));
+    // T's manifest stage is STAGE_OK: the record gone, the C6's stage is rewritten from c6rec
+    let mut s2 = s.clone();
+    s2.pair_stage = STAGE_OK;
+    s2.stage = Cell::Whole(u32::from(STAGE_NEW));
+    s2.hello_ok = false;
+    s2.uart_ok = false;
+    let _ = boot(&mut s2, true);
+    assert_eq!(s2.stage, Cell::Whole(u32::from(STAGE_REC)));
+    let (mut s, _) = installed_with_own_stage(false);
+    s.sectors = [[0xFF; super::record::LEN]; 2];
+    s.hello_ok = false;
+    s.uart_ok = false;
+    let m = boot(&mut s, true);
+    assert_eq!((m.diag().reason, s.stage), (Some("no_rescue"), Cell::Whole(u32::from(STAGE_NEW))));
+}
