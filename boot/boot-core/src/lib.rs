@@ -26,6 +26,8 @@ pub mod c6img;
 pub mod c6;
 pub mod c6clock;
 pub mod c6flash;
+// The C6 slot selector (#734): which kernel slot the stage boots.
+pub mod c6sel;
 pub mod c6xip;
 pub mod console;
 pub mod crashloop;

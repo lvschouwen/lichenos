@@ -1,26 +1,39 @@
 # ESP32-C6 boot (#735)
 
-C2 of the 2026-12-07 C6 directive (#642): our own Rust stage and kernel on the C6, a single firmware slot. The P4 owns
+C2 of the 2026-12-07 C6 directive (#642): our own Rust stage and kernel on the C6, two kernel slots since #734. The P4 owns
 installing and recovering the C6 through the C6 ROM loader (#720, N1); nothing on the C6 writes its own flash except the
 stage's one quad-enable status write.
 
-## Flash (single slot)
+## Flash: C6-local A/B (#734, owner decision 2026-12-11)
 
 | offset | size | content | source |
 |---|---|---|---|
-| 0x0 | 32 KB | the stage, an ESP image the ROM loads | `v3/boot/boot-esp32c6`, `boot/target/c6stage/stage-c6.bin` |
-| 0x10000 | 1984 KB max | the kernel, an ESP image (chip 13, SHA-256 appended) | `v3/c6/kernel`, `c6/target/kernel-c6.bin` |
+| 0x000000 | 32 KiB | the stage, an ESP image the ROM loads | `boot/boot-esp32c6`, `boot/target/c6stage/stage-c6.bin` |
+| 0x008000 | 2 x 4 KiB | slot selector records 0 and 1 (`boot_core::c6sel`) | written by the P4 only |
+| 0x010000 | 4032 KiB | kernel slot A, an ESP image (chip 13, SHA-256 appended) | `c6/kernel`, `c6/target/kernel-c6.bin` |
+| 0x400000 | 4032 KiB | kernel slot B, the same image format | |
+| 0x7F0000 | 64 KiB | unused | |
 
-No partition table, no otadata, no A/B. The constants live in `boot_core::c6` (the stage, the kernel and the bench
-packer share them). Bundle: `lichen-bench c6img pack-lichen <stage> <kernel> -o <file> --label <fw_id>`; it refuses
-images without a SHA-256, a swapped pair and a kernel the stage would not load. Discovery stage (no status write,
-always DIO): `boot/target/c6stage/stage-c6-dio.bin`.
+One kernel image runs from either slot: its XIP segments are mapped from the slot's start (`c6xip::check_kernel`
+takes the slot; `verify c6-kernel` in `c6/check.sh` judges every image from both). The selector: each record names a
+slot with a seq; the stage boots the newest valid one, slot A when both sectors hold no record (the single-slot layout
+this grows from, a first install), and parks with `END c6 stage: no kernel: selector corrupt` when there is no valid
+record but a corrupt one. It never switches slots on its own: a selected slot that fails to verify parks the stage
+too, and the P4 decides (P4 slot i pairs with C6 slot i). Each record carries a state, GOOD or TRIAL (final decision
+2026-12-11): the P4 selects a new pair's C6 slot as TRIAL and confirms it with a GOOD record only once the C6 shows the
+expected firmware identity, protocol compatibility and health, or undoes it with a GOOD record for the old slot; the
+stage boots a TRIAL slot like a GOOD one and only reports the state. Only the P4 writes C6 flash, through the ROM loader, slot
+data first and the selector last (the sector not in use, `c6sel::next_write`). The stage prints
+`sel <r0> <r1> -> <slot> <good|trial>` (`-` absent, `!` corrupt, `<slot>:<seq>`), the kernel
+`slot a|b (record n|no record, good|trial)` on its boot line, the ID line ends in `slot=a|b sel=good|trial`, and
+BootInfo version 2 carries the slot, the record and the state (a kernel still reads a version-1 BootInfo, all unknown).
 
-**Decided, not implemented (owner 2026-12-11, #734):** C6-local A/B. The C6 flash gets the stage at 0x0 (32 KiB),
-two 4 KiB slot selector records at 0x8000, kernel slot A at 0x10000 and slot B at 0x400000 (4032 KiB each); P4 slot i
-pairs with C6 slot i, only the P4 writes C6 flash (slot data first, selector last), and the stage boots the selected
-slot or parks. The P4 keeps a compact recovery bundle and one staged bundle, no paired images. The table above is the
-single-slot layout that runs today; the decision and its P4 table are on #734.
+Bundle: `lichen-bench c6img pack-lichen <stage> <kernel> -o <file> --label <fw_id> [--slot a|b]`: the stage, record 0
+selecting that slot GOOD (seq 1, record 1 erased) and the kernel at the slot's start, so writing the bundle selects its slot.
+It refuses images without a SHA-256, a swapped pair and a kernel the stage would not load from that slot. Discovery
+stage (no status write, always DIO): `boot/target/c6stage/stage-c6-dio.bin`. The recovery kernel for `c6rec` is the
+radio-less build (`--no-default-features`, `c6/target/kernel-c6-rec.bin`, 70,192 B; screen and link, no radio). The P4 side (its recovery bundle, the
+manager that writes slots and the selector, one P4 table change) follows; the decision and the P4 table are on #734.
 
 ## RAM (HP SRAM 0x40800000..0x40880000)
 

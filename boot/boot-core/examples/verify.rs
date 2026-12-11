@@ -40,19 +40,27 @@ fn main() -> ExitCode {
         &mut || {},
     ) {
         Ok(v) => {
-            if kind == "c6-kernel" {
+            // one image, either slot (#734): judged as the stage judges it from slot A and from slot B
+            for slot in [0u8, 1] {
+                if kind != "c6-kernel" {
+                    break;
+                }
                 let mut table = [0u32; boot_core::c6xip::ENTRIES];
-                match boot_core::c6xip::check_kernel(&v, &mut table) {
+                match boot_core::c6xip::check_kernel(&v, slot, &mut table) {
                     Ok(pages) => {
                         let mut segs = [boot_core::c6xip::XipSeg::default(); boot_core::image::MAX_SEGMENTS];
-                        let n = boot_core::c6xip::xip_segments(&v, &mut segs);
+                        let n = boot_core::c6xip::xip_segments(&v, slot, &mut segs);
+                        let name = boot_core::c6::slot_name(slot);
                         for s in &segs[..n] {
-                            println!("xip 0x{:08x} len {} at flash 0x{:06x}", s.vaddr, s.len, s.flash);
+                            println!("xip 0x{:08x} len {} at flash 0x{:06x} slot {name}", s.vaddr, s.len, s.flash);
                         }
-                        println!("xip pages {pages}");
+                        println!("xip pages {pages} slot {name}");
                     }
                     Err(e) => {
-                        println!("FAIL the C6 stage cannot load it: {e:?}");
+                        println!(
+                            "FAIL the C6 stage cannot load it from slot {}: {e:?}",
+                            boot_core::c6::slot_name(slot)
+                        );
                         return ExitCode::FAILURE;
                     }
                 }

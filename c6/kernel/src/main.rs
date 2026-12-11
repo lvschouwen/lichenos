@@ -12,11 +12,15 @@
 //! heap goes in, and the radio thread brings Wi-Fi up for a passive scan (`radio`).
 #![no_std]
 #![no_main]
+// the recovery build (#734 c6rec, no `radio`) keeps the radio's run-time thread and queue support compiled but unused
+#![cfg_attr(not(feature = "radio"), allow(dead_code))]
 
+#[cfg(feature = "radio")]
 extern crate alloc;
 
 mod backlight;
 mod hw;
+#[cfg(feature = "radio")]
 mod radio;
 mod sdio;
 mod threads;
@@ -35,12 +39,18 @@ const FW_ID: u32 = c6::parse_build_id(match option_env!("LICHEN_C6_BUILD") {
 
 /// The stage's BootInfo, if a0 says there is one and a1 points into the stage's RAM; copied before anything else.
 fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {
-    if magic != c6::ENTRY_MAGIC || !c6::STAGE_RAM.contains(at, c6::BOOTINFO_LEN as u32) {
+    if magic != c6::ENTRY_MAGIC || !c6::STAGE_RAM.contains(at, 8) {
+        return None;
+    }
+    // its stated length (bytes 6..8): a newer stage's BootInfo is longer, and append-only from version 2 (#734)
+    // SAFETY: the 8 header bytes lie in the stage's RAM (checked above), which nothing has written since the stage.
+    let len = unsafe { core::ptr::read_unaligned((at + 6) as *const u16) } as usize;
+    if len > c6::MAX_BOOTINFO_LEN || !c6::STAGE_RAM.contains(at, len as u32) {
         return None;
     }
     // SAFETY: `at` lies inside the stage's RAM (checked above), which this kernel's image, bss and stack never cover
     // (link.ld ASSERT), and nothing has written it since the stage did.
-    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, c6::BOOTINFO_LEN) };
+    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
     BootInfo::from_bytes(bytes).ok()
 }
 
@@ -48,6 +58,7 @@ fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {
 extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     let info = boot_info(magic, info_at);
     hw::rwdt_feed();
+    #[cfg(feature = "radio")]
     let hal = hal_init();
     // esp_hal::init switched the RWDT off (and SWD and the TIMG watchdogs): re-arm it at the stage's 10 s hand-over,
     // or a panic or fault before the first tick re-arms it would park the C6 for good (review-735 M2)
@@ -92,6 +103,20 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
             con.dec(b.t_jump_us);
             con.puts(" sr ");
             con.hex32(b.status);
+            // #734: the slot the stage booted, and the selector record that named it
+            match b.slot {
+                Some(s) => {
+                    con.puts(" slot ");
+                    con.puts(c6::slot_name(s));
+                    con.puts(match b.selector {
+                        Some(0) => " (record 0",
+                        Some(_) => " (record 1",
+                        None => " (no record",
+                    });
+                    con.puts(if b.trial == Some(true) { ", trial)" } else { ", good)" });
+                }
+                None => con.puts(" slot ? (an older stage)"),
+            }
             con.put(b'\n');
         }
         None => con.line("c6 boot: no BootInfo from the stage"),
@@ -103,9 +128,14 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     con.dec(hw::cache_line_size());
     con.put(b'\n');
     xip_line(&mut con);
-    hal_line(&mut con, hal);
-    // the radio's heap (esp-alloc, owner decision 3): before any thread can allocate
-    esp_alloc::heap_allocator!(size: radio::HEAP_BYTES);
+    #[cfg(feature = "radio")]
+    {
+        hal_line(&mut con, hal);
+        // the radio's heap (esp-alloc, owner decision 3): before any thread can allocate
+        esp_alloc::heap_allocator!(size: radio::HEAP_BYTES);
+    }
+    #[cfg(not(feature = "radio"))]
+    con.line("c6 radio: none (the recovery build, #734 c6rec)");
     // read back from the LEDC duty registers, not echoed from the request
     let (d, k) = <backlight::Ledc as lichen_c6_sdio::engine::Backlight>::level(&backlight::Ledc);
     con.puts("c6 backlight: display ");
@@ -192,7 +222,9 @@ static mut SDIO_STACK: Stack<SDIO_WORDS> = Stack([0; SDIO_WORDS]);
 static mut PING_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 /// The radio thread runs esp-radio's Wi-Fi init (the blob's own setup, deep frames) and the scans.
+#[cfg(feature = "radio")]
 const RADIO_WORDS: usize = 2048 + GUARD_WORDS;
+#[cfg(feature = "radio")]
 static mut RADIO_STACK: Stack<RADIO_WORDS> = Stack([0; RADIO_WORDS]);
 #[cfg(any(feature = "overflow", feature = "spi1"))]
 static mut SMASH_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
@@ -288,8 +320,10 @@ fn sched_start(con: &mut Uart) -> ! {
             && threads::spawn(stack(&raw mut SDIO_STACK), "sdio", sdio::thread, Some(4))
                 .map(|t| SDIO_SLOT.store(t.0 as usize, Relaxed))
                 .is_some()
-            && threads::spawn(stack(&raw mut RADIO_STACK), "radio", radio::thread, Some(2)).is_some()
     };
+    #[cfg(feature = "radio")]
+    // SAFETY: as above.
+    let ok = ok && unsafe { threads::spawn(stack(&raw mut RADIO_STACK), "radio", radio::thread, Some(2)).is_some() };
     #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
     let ok = ok && unsafe { threads::spawn(stack(&raw mut SMASH_STACK), "smash", smash, Some(2)).is_some() };
@@ -471,7 +505,10 @@ fn heartbeat() -> ! {
             wdt_miss: watch.missed,
             wd_resets: boot.wd_resets,
             stray,
+            #[cfg(feature = "radio")]
             heap: Some(radio::heap()),
+            #[cfg(not(feature = "radio"))]
+            heap: None,
             stack_free: &stack_free[..n],
             guards: Some(threads::guards()),
             tail: &tail[..tail_n],
@@ -519,6 +556,7 @@ impl core::fmt::Write for ConFmt<'_> {
     }
 }
 
+#[cfg(feature = "radio")]
 /// What `hal_init` found and did, for its boot line.
 #[derive(Clone, Copy)]
 struct Hal {
@@ -527,6 +565,7 @@ struct Hal {
     gpio_map: u32,
 }
 
+#[cfg(feature = "radio")]
 /// `esp_hal::init` at 160 MHz: esp-radio reads the CPU clock from esp-hal's clock tree, which only `init` fills (it
 /// refuses to start below 80 MHz). The runtime part of esp-hal is not used: start.S's trap entry and vectors stay
 /// (owner decision 1A), and are put back if `init` touched mtvec. It also gates unused peripheral clocks (LEDC and
@@ -557,6 +596,7 @@ fn hal_init() -> Hal {
     Hal { mtvec_after: after, mtvec_ours: ours, gpio_map }
 }
 
+#[cfg(feature = "radio")]
 fn hal_line(con: &mut Uart, h: Hal) {
     con.puts("c6 hal: esp_hal::init cpu 160 MHz, mtvec ");
     con.hex32(h.mtvec_after);
@@ -570,6 +610,7 @@ fn hal_line(con: &mut Uart, h: Hal) {
     con.line(" -> 31");
 }
 
+#[cfg(feature = "radio")]
 /// Where link.ld points esp-hal's runtime symbols (DefaultHandler, ExceptionHandler, `main`, ...): none of that code is
 /// kept or run, so reaching this is a bug to name, not to survive.
 #[no_mangle]

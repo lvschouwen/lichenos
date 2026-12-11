@@ -658,6 +658,13 @@ fn tick_irq(k: &mut Kernel) {
     k.sched.tick(k.ticks);
 }
 
+/// The radio's CPU line, and whether this build has the radio (the recovery build has none, #734).
+const RADIO: bool = cfg!(feature = "radio");
+#[cfg(feature = "radio")]
+const RADIO_LINE: u32 = crate::radio::LINE;
+#[cfg(not(feature = "radio"))]
+const RADIO_LINE: u32 = 16;
+
 /// The trap handler (start.S): `frame` is the interrupted context's saved frame; returns the frame to resume.
 #[no_mangle]
 #[link_section = ".rwtext.k_trap"]
@@ -666,6 +673,7 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
     // SAFETY: trap context, interrupts off; this reference ends before the radio handler runs (it takes its own).
     unsafe { k() }.sp[cur.0 as usize] = frame;
     let line = cause & 0x1F;
+    #[cfg(feature = "radio")]
     if cause & MCAUSE_IRQ != 0 && line == crate::radio::LINE {
         // the Wi-Fi MAC/PWR interrupt: esp-radio's handler calls back into the adapter (notify, yield, malloc), which
         // sees IN_ISR and works on the scheduler directly; no reference to the kernel is live across it
@@ -677,7 +685,7 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
     let k = unsafe { k() };
     let f = frame as *mut u32;
     let preempt = if cause & MCAUSE_IRQ != 0 {
-        if line == crate::radio::LINE {
+        if RADIO && line == RADIO_LINE {
             // handled above
         } else if line == tick::SWI_LINE {
             // a switch a thread deferred while its interrupts were off (notify, yield, a new thread)

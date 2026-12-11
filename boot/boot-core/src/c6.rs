@@ -2,8 +2,9 @@
 //! stage loads the kernel into, the BootInfo the stage hands the kernel, and the UART ID line the P4 reads. Pure and
 //! dependency-free, so the stage (`boot-esp32c6`), the C6 kernel (`v3/c6`) and the bench packer share one definition.
 //!
-//! Single slot (directive §2): no bootstate, no A/B, no rollback on the C6. The P4 owns installing and recovering the
-//! C6 through its ROM loader; the stage only verifies and loads.
+//! C6-local A/B (#734, owner decision 2026-12-11, superseding the single slot of directive §2): the stage boots the slot
+//! the selector names (`c6sel`) and never switches on its own. The P4 owns installing and recovering the C6 through its
+//! ROM loader; the stage only verifies and loads.
 use crate::console::Console;
 use crate::crc::crc32_le;
 use crate::mem::{MemoryMap, Range};
@@ -16,12 +17,26 @@ pub const CHIP_ID: u16 = 13;
 /// owns the first 32 KB, as IDF's bootloader does (its partition table follows at 0x8000).
 pub const STAGE_AT: u32 = 0x0;
 pub const STAGE_SLOT: u32 = 0x8000;
-/// The one kernel slot: an ESP image (chip id 13, SHA-256 appended) at IDF's app offset, so the P4's c6img path writes
-/// it like the old app part. Its end keeps the whole bundle inside the P4's 2 MB c6img partition.
-pub const KERNEL_AT: u32 = 0x1_0000;
-pub const KERNEL_SLOT: u32 = 0x1F_0000;
-const _: () = assert!(STAGE_AT + STAGE_SLOT <= KERNEL_AT);
-const _: () = assert!(KERNEL_AT.is_multiple_of(0x1_0000), "the kernel slot sits on a 64 KB MMU page");
+/// The kernel slots (#734, owner decision 2026-12-11: C6-local A/B): A at 0x10000 (where the single slot was) and B at
+/// 0x400000, 4032 KiB each, every one an ESP image (chip id 13, SHA-256 appended) on a 64 KB MMU page. Which one boots
+/// is the selector's (`c6sel`, records at 0x8000 and 0x9000); the stage never picks on its own.
+pub use crate::c6sel::{SLOT_AT, SLOT_LEN};
+const _: () = assert!(STAGE_AT + STAGE_SLOT <= crate::c6sel::RECORD_AT[0]);
+
+/// Kernel slot `slot` (0 = A, 1 = B; anything else is B's neighbour bit masked off) as a flash range.
+pub const fn slot_range(slot: u8) -> Range {
+    let at = SLOT_AT[(slot & 1) as usize];
+    Range::new(at, at + SLOT_LEN)
+}
+
+/// The slot letter for lines and logs.
+pub const fn slot_name(slot: u8) -> &'static str {
+    if slot & 1 == 0 {
+        "a"
+    } else {
+        "b"
+    }
+}
 
 // ---- RAM (ESP32-C6 TRM, chapter "System and Memory", internal memory: HP SRAM 512 KB at 0x4080_0000..0x4088_0000, one address for
 // instruction and data) ----
@@ -50,8 +65,13 @@ pub const KERNEL_MAP: MemoryMap<'static> = MemoryMap { ram: &WINDOW, forbidden: 
 /// a0 at the kernel's entry; a1 is the address of the BootInfo bytes (in the stage's RAM, which the kernel's window
 /// never covers, so they stay valid until the kernel reuses that RAM on purpose).
 pub const ENTRY_MAGIC: u32 = 0x4C43_3642; // "LC6B"
-pub const BOOTINFO_VERSION: u16 = 1;
-pub const BOOTINFO_LEN: usize = 48;
+/// 2 (#734): the slot the stage booted and the selector record that named it. A kernel still reads a version-1
+/// BootInfo (an older stage), slot and record unknown.
+pub const BOOTINFO_VERSION: u16 = 2;
+pub const BOOTINFO_LEN: usize = 52;
+const BOOTINFO_V1_LEN: usize = 48;
+/// The longest BootInfo a kernel accepts (a newer stage's, append-only); it lives in the stage's RAM.
+pub const MAX_BOOTINFO_LEN: usize = 256;
 
 /// Why the flash stayed on DIO (directive §4: never fall back silently). `Qio` is the only success.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +159,13 @@ pub struct BootInfo {
     /// Image bytes read, and the microseconds the read + SHA-256 + copy took.
     pub kernel_len: u32,
     pub load_us: u32,
+    /// The kernel slot booted (0 = A, 1 = B); None from a version-1 stage.
+    pub slot: Option<u8>,
+    /// The selector record that named it (0 or 1); None when no record named it (both absent: slot A) or from a
+    /// version-1 stage.
+    pub selector: Option<u8>,
+    /// The selector's state for that slot (true: TRIAL, a pair the P4 has not confirmed); None from a version-1 stage.
+    pub trial: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,27 +193,37 @@ impl BootInfo {
         for (i, w) in [self.t_entry_us, self.t_jump_us, self.kernel_len, self.load_us].iter().enumerate() {
             b[28 + 4 * i..32 + 4 * i].copy_from_slice(&w.to_le_bytes());
         }
+        // 0xFF: unknown (never written by a version-2 stage for the slot)
+        b[44] = self.slot.unwrap_or(0xFF);
+        b[45] = self.selector.unwrap_or(0xFF);
+        b[46] = self.trial.map_or(0xFF, u8::from);
         let crc = crc32_le(0, &b[..BOOTINFO_LEN - 4]);
         b[BOOTINFO_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         b
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, BootInfoError> {
-        if b.len() < BOOTINFO_LEN {
+        if b.len() < 8 {
             return Err(BootInfoError::Short);
         }
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         if w(0) != ENTRY_MAGIC {
             return Err(BootInfoError::Magic);
         }
-        if u16::from_le_bytes([b[4], b[5]]) != BOOTINFO_VERSION
-            || u16::from_le_bytes([b[6], b[7]]) as usize != BOOTINFO_LEN
-        {
-            return Err(BootInfoError::Version);
+        // From version 2 on the layout only grows at its end: a newer stage (one stage serves two kernel slots of
+        // different builds, #734) hands an older kernel a longer BootInfo whose known prefix it still reads.
+        let len = match (u16::from_le_bytes([b[4], b[5]]), u16::from_le_bytes([b[6], b[7]]) as usize) {
+            (1, BOOTINFO_V1_LEN) => BOOTINFO_V1_LEN,
+            (v, n) if v >= BOOTINFO_VERSION && (BOOTINFO_LEN..=MAX_BOOTINFO_LEN).contains(&n) => n,
+            _ => return Err(BootInfoError::Version),
+        };
+        if b.len() < len {
+            return Err(BootInfoError::Short);
         }
-        if crc32_le(0, &b[..BOOTINFO_LEN - 4]) != w(BOOTINFO_LEN - 4) {
+        if crc32_le(0, &b[..len - 4]) != w(len - 4) {
             return Err(BootInfoError::Crc);
         }
+        let byte = |i: usize| (len >= BOOTINFO_LEN && b[i] <= 1).then_some(b[i]);
         Ok(BootInfo {
             stage_build: w(8),
             reset_reason: w(12),
@@ -200,6 +237,9 @@ impl BootInfo {
             t_jump_us: w(32),
             kernel_len: w(36),
             load_us: w(40),
+            slot: byte(44),
+            selector: byte(45),
+            trial: byte(46).map(|t| t == 1),
         })
     }
 }
@@ -319,8 +359,80 @@ pub fn write_id_line<C: Console>(c: &mut C, id: &Ident, b: Option<&BootInfo>) {
         hex(c, b.jedec, 6);
         c.puts(" boot_ms=");
         c.dec(b.t_jump_us / 1000);
+        if let Some(s) = b.slot {
+            c.puts(" slot=");
+            c.puts(slot_name(s));
+        }
+        if let Some(t) = b.trial {
+            c.puts(if t { " sel=trial" } else { " sel=good" });
+        }
     }
     c.put(b'\n');
+}
+
+/// What the P4 reads from the ID line (#734: the manager's boot check). Fields it does not know are skipped; a field it
+/// needs and cannot parse makes the line no ID line at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdLine {
+    pub fw_id: u32,
+    pub link_major: u8,
+    /// None: `rst=?` (no BootInfo).
+    pub reset_reason: Option<u32>,
+    /// None: an older C6 that does not say.
+    pub slot: Option<u8>,
+    /// The selector's state for that slot (true: TRIAL); None: an older C6.
+    pub trial: Option<bool>,
+}
+
+impl IdLine {
+    /// The C6 came up from a watchdog reset: the image runs but keeps dying (rev-735 delta review on #734).
+    pub fn watchdog(&self) -> bool {
+        self.reset_reason.is_some_and(is_watchdog_reset)
+    }
+}
+
+/// Parse one UART line (without or with its `\n`; leading bytes before the prefix are skipped, as the P4's log
+/// stamps and a half-read previous line put them there).
+pub fn parse_id_line(line: &[u8]) -> Option<IdLine> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let at = line.windows(ID_PREFIX.len()).position(|w| w == ID_PREFIX.as_bytes())?;
+    let (mut fw, mut major, mut rst, mut slot, mut trial) = (None, None, None, None, None);
+    for word in line[at + ID_PREFIX.len()..].split(|&b| b == b' ') {
+        let Some(eq) = word.iter().position(|&b| b == b'=') else { continue };
+        let (k, v) = (&word[..eq], &word[eq + 1..]);
+        match k {
+            b"fw" if v.len() == 8 => fw = parse_hex(v),
+            b"link" => major = v.split(|&b| b == b'.').next().and_then(parse_dec).and_then(|m| u8::try_from(m).ok()),
+            b"rst" => rst = parse_dec(v),
+            b"sel" => {
+                trial = match v {
+                    b"trial" => Some(true),
+                    b"good" => Some(false),
+                    _ => None,
+                }
+            }
+            b"slot" => {
+                slot = match v {
+                    b"a" => Some(0),
+                    b"b" => Some(1),
+                    _ => None,
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(IdLine { fw_id: fw?, link_major: major?, reset_reason: rst, slot, trial })
+}
+
+fn parse_hex(v: &[u8]) -> Option<u32> {
+    v.iter().try_fold(0u32, |a, &c| Some(a << 4 | (c as char).to_digit(16)?))
+}
+
+fn parse_dec(v: &[u8]) -> Option<u32> {
+    if v.is_empty() || v.len() > 9 {
+        return None;
+    }
+    v.iter().try_fold(0u32, |a, &c| Some(a * 10 + (c as char).to_digit(10)?))
 }
 
 /// The diag line for a flash left on DIO (#735: `flash_mode=dio reason=…`); nothing when it runs QIO.
@@ -412,6 +524,9 @@ mod tests {
             t_jump_us: 63_900,
             kernel_len: 12_345,
             load_us: 2_100,
+            slot: Some(1),
+            selector: Some(0),
+            trial: Some(true),
         }
     }
 
@@ -427,8 +542,10 @@ mod tests {
         }
         assert_eq!(BootInfo::from_bytes(&b[..BOOTINFO_LEN - 1]), Err(BootInfoError::Short));
         let mut v = b;
-        v[4] = 2;
-        assert_eq!(BootInfo::from_bytes(&v), Err(BootInfoError::Version));
+        v[4] = 0;
+        assert_eq!(BootInfo::from_bytes(&v), Err(BootInfoError::Version), "version 0");
+        v[4] = 3; // a newer version with no CRC over its new bytes: refused by the CRC
+        assert_eq!(BootInfo::from_bytes(&v), Err(BootInfoError::Crc));
         // a reason the kernel does not know is refused, even with a good CRC
         let mut r = info();
         r.reason = FlashReason::Forced;
@@ -437,6 +554,70 @@ mod tests {
         let crc = crc32_le(0, &rb[..BOOTINFO_LEN - 4]);
         rb[BOOTINFO_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(BootInfo::from_bytes(&rb), Err(BootInfoError::Reason));
+    }
+
+    /// #734: a kernel booted by an older (version-1) stage still reads its BootInfo, slot and record unknown; a
+    /// version-2 stage that booted slot A by default (no record) says so.
+    #[test]
+    fn a_version_1_bootinfo_still_reads_and_no_record_is_reported() {
+        let b = info().to_bytes();
+        let mut v1 = [0u8; BOOTINFO_V1_LEN];
+        v1[..44].copy_from_slice(&b[..44]);
+        v1[4..6].copy_from_slice(&1u16.to_le_bytes());
+        v1[6..8].copy_from_slice(&(BOOTINFO_V1_LEN as u16).to_le_bytes());
+        let crc = crc32_le(0, &v1[..44]);
+        v1[44..].copy_from_slice(&crc.to_le_bytes());
+        let got = BootInfo::from_bytes(&v1).unwrap();
+        assert_eq!((got.slot, got.selector, got.trial, got.kernel_len), (None, None, None, 12_345));
+        let mut d = info();
+        (d.slot, d.selector, d.trial) = (Some(0), None, Some(false));
+        assert_eq!(BootInfo::from_bytes(&d.to_bytes()), Ok(d));
+        // a version-1 header with the version-2 length is refused
+        let mut mixed = b;
+        mixed[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(BootInfo::from_bytes(&mixed), Err(BootInfoError::Version));
+        // a newer stage's longer BootInfo (version 3, 8 more bytes): this kernel reads its known prefix
+        let mut v3 = std::vec::Vec::from(&b[..BOOTINFO_LEN - 4]);
+        v3.extend_from_slice(&[7; 8]);
+        v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let n = v3.len() + 4;
+        v3[6..8].copy_from_slice(&(n as u16).to_le_bytes());
+        let crc = crc32_le(0, &v3);
+        v3.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(BootInfo::from_bytes(&v3), Ok(info()));
+        let mut short = v3.clone();
+        short[6..8].copy_from_slice(&((BOOTINFO_LEN - 4) as u16).to_le_bytes());
+        assert_eq!(BootInfo::from_bytes(&short), Err(BootInfoError::Version), "shorter than version 2");
+    }
+
+    /// #734: the P4 reads back what the kernel writes, including the slot; junk before the prefix is skipped and a
+    /// watchdog reset is visible.
+    #[test]
+    fn the_id_line_parses_back_with_its_slot_and_reset_reason() {
+        struct Buf(std::vec::Vec<u8>);
+        impl Console for Buf {
+            fn put(&mut self, b: u8) {
+                self.0.push(b);
+            }
+        }
+        let id = Ident { fw_id: 0x9279_c5e8, link_major: 1, link_minor: 2, cpu_mhz: 160 };
+        let mut b = Buf(std::vec::Vec::new());
+        write_id_line(&mut b, &id, Some(&info()));
+        let got = parse_id_line(&b.0).unwrap();
+        assert_eq!(
+            got,
+            IdLine { fw_id: 0x9279_c5e8, link_major: 1, reset_reason: Some(1), slot: Some(1), trial: Some(true) }
+        );
+        assert!(!got.watchdog());
+        let stamped = b"[  1.0] c6log lichen-c6 fw=0c41ceff link=1.1 rst=7 flash=dio80 cpu=160 jedec=204017 boot_ms=83";
+        let old = parse_id_line(stamped).unwrap();
+        assert_eq!((old.fw_id, old.slot, old.watchdog()), (0x0c41_ceff, None, true), "an older C6 has no slot=");
+        let mut none = Buf(std::vec::Vec::new());
+        write_id_line(&mut none, &id, None);
+        assert_eq!(parse_id_line(&none.0).map(|l| l.reset_reason), Some(None), "rst=? without a BootInfo");
+        assert_eq!(parse_id_line(b"lichen-c6 fw=12zz5678 link=1.1"), None, "a bad fw id");
+        assert_eq!(parse_id_line(b"lichen-c6 link=1.1 rst=1"), None, "no fw id");
+        assert_eq!(parse_id_line(b"c6 up s=10 fw=12345678"), None, "not an ID line");
     }
 
     #[test]
@@ -456,7 +637,10 @@ mod tests {
     fn the_id_line_has_the_four_fields_first() {
         let id = Ident { fw_id: 0x1a2b_3c4d, link_major: 1, link_minor: 2, cpu_mhz: 160 };
         let s = text(|c| write_id_line(c, &id, Some(&info())));
-        assert_eq!(s, "lichen-c6 fw=1a2b3c4d link=1.2 rst=1 flash=qio80 cpu=160 jedec=c84017 boot_ms=63\n");
+        assert_eq!(
+            s,
+            "lichen-c6 fw=1a2b3c4d link=1.2 rst=1 flash=qio80 cpu=160 jedec=c84017 boot_ms=63 slot=b sel=trial\n"
+        );
         let mut dio = info();
         dio.qio = false;
         dio.reason = FlashReason::UnknownPart;

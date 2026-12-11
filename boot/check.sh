@@ -98,11 +98,12 @@ P4SIZE=$(stat -c %s "$OUT")
 echo "P4 stage image: $P4SIZE bytes (fail > $P4_FAIL, warn > $P4_WARN, hard $STAGE_LIMIT)"
 [ "$P4SIZE" -le "$P4_FAIL" ] || { echo "the P4 stage is $P4SIZE B, over the $P4_FAIL B acceptance limit (#784)" >&2; exit 1; }
 [ "$P4SIZE" -le "$P4_WARN" ] || echo "WARNING: the P4 stage is $P4SIZE B, over the $P4_WARN B (21 KiB) warning mark (#784)"
-# The ratchet (#784): stage-size.txt holds the production packed sizes. A stage may not grow past its baseline; growing
-# a baseline is an owner-approved commit that changes that file. A smaller stage prints the reminder to lower it.
+# The ratchet (#784): stage-size.txt holds the production packed sizes. A stage may not grow past its baseline; raising
+# a baseline is a commit that changes that file, allowed when required functionality needs it within the budgets (owner
+# standing approval 2026-12-11), its body recording the bytes and the cause. A smaller stage prints the reminder to lower it.
 ratchet() { # ratchet NAME SIZE BASELINE: 1 when SIZE grew, a reminder when it shrank
   if [ "$2" -gt "$3" ]; then
-    echo "the $1 stage grew: $2 B against the baseline $3 B in boot/stage-size.txt. Growing the baseline needs an owner-approved commit that changes that file." >&2
+    echo "the $1 stage grew: $2 B against the baseline $3 B in boot/stage-size.txt. Raise it only for required functionality within the budgets, in a commit that records the bytes and the cause (#784)." >&2
     return 1
   fi
   [ "$2" -eq "$3" ] || echo "REMINDER: the $1 stage shrank to $2 B (baseline $3 B): lower $1 in boot/stage-size.txt to $2 (ratchet, #784)"
@@ -123,7 +124,7 @@ rm -f "$SZT"
 valid_sizes stage-size.txt || { echo "boot/stage-size.txt must hold exactly one 'p4 <bytes>' and one 'c6 <bytes>' line (#784)" >&2; exit 1; }
 # self-test, both directions: growth fails and names the file, a shrink only reminds, equal is silent and passes
 ! ratchet t 101 100 2>/dev/null || { echo "guard self-test failed: the ratchet passes growth" >&2; exit 1; }
-grep -q 'owner-approved commit' <<<"$(ratchet t 101 100 2>&1 || true)" || { echo "guard self-test failed: the growth message" >&2; exit 1; }
+grep -q 'records the bytes and the cause' <<<"$(ratchet t 101 100 2>&1 || true)" || { echo "guard self-test failed: the growth message" >&2; exit 1; }
 ratchet t 99 100 | grep -q 'lower t in boot/stage-size.txt to 99' || { echo "guard self-test failed: the shrink reminder" >&2; exit 1; }
 [ -z "$(ratchet t 100 100)" ] || { echo "guard self-test failed: an equal size is not silent" >&2; exit 1; }
 P4_BASE=$(baseline p4)

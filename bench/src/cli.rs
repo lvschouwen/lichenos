@@ -302,11 +302,18 @@ fn def_c6img() -> Command {
             .arg(Arg::new("label").long("label").help("label (default: project_version of project_description.json)")),
     ).subcommand(
         Command::new("pack-lichen")
-            .about("pack the Lichen C6 layout (#735): the v3 C6 stage@0x0 and kernel@0x10000, single slot, into a c6img bundle")
+            .about("pack the Lichen C6 layout (#735, #734): the C6 stage@0x0, a selector naming the slot, and the kernel in slot a (0x10000) or b (0x400000), into a c6img bundle")
             .arg(Arg::new("stage").required(true).value_parser(value_parser!(PathBuf)).help("boot/target/c6stage/stage-c6.bin"))
             .arg(Arg::new("kernel").required(true).value_parser(value_parser!(PathBuf)).help("c6/target/kernel-c6.bin"))
             .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
-            .arg(Arg::new("label").long("label").required(true).help("label: the kernel's fw_id (its commit, 8 hex)")),
+            .arg(Arg::new("label").long("label").required(true).help("label: the kernel's fw_id (its commit, 8 hex)"))
+            .arg(
+                Arg::new("slot")
+                    .long("slot")
+                    .default_value("a")
+                    .value_parser(["a", "b"])
+                    .help("the C6 kernel slot the bundle writes and selects"),
+            ),
     )
 }
 
@@ -320,13 +327,16 @@ fn cmd_c6img(m: &ArgMatches) -> Result<i32> {
             let stage = read_file(s.get_one::<PathBuf>("stage").expect("required"))?;
             let kernel = read_file(s.get_one::<PathBuf>("kernel").expect("required"))?;
             let label = s.get_one::<String>("label").expect("required");
-            let out = c6img::pack_lichen(&stage, &kernel, label)?;
+            let slot = u8::from(s.get_one::<String>("slot").map(String::as_str) == Some("b"));
+            let out = c6img::pack_lichen(&stage, &kernel, label, slot)?;
             println!(
-                "c6img: {} B of {} B, label {label}, stage@0x0:{} kernel@0x10000:{}",
+                "c6img: {} B of {} B, label {label}, stage@0x0:{} selector@0x8000 kernel@{:#x}:{} (slot {})",
                 out.len(),
                 boot_core::c6img::BUNDLE_MAX,
                 stage.len(),
-                kernel.len()
+                boot_core::c6::slot_range(slot).start,
+                kernel.len(),
+                boot_core::c6::slot_name(slot)
             );
             (s, out)
         }

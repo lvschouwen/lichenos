@@ -5,4 +5,10 @@ fn main() {
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=src/start.S");
     println!("cargo:rustc-link-arg=-T{dir}/link.ld");
+    // the radio's symbols (the PAC's vector, esp-hal's runtime names): only when esp-radio is linked (#734's recovery
+    // build is radio-less)
+    println!("cargo:rerun-if-changed=radio.ld");
+    if std::env::var("CARGO_FEATURE_RADIO").is_ok() {
+        println!("cargo:rustc-link-arg=-T{dir}/radio.ld");
+    }
 }

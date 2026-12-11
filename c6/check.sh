@@ -32,6 +32,7 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-kernel --features overflow --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features spi1 --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features radio-scan --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-kernel --no-default-features --target $TARGET -- -D warnings
 
 step "kernel build (release) and image"
 # with a link map: the licence step checks which binary libraries the link took (#735, the radio libraries' exception)
@@ -57,6 +58,12 @@ cargo build --locked -q --release -p lichen-c6-kernel --features radio-scan --ta
 grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' target/kernel-c6-radio-scan.bin ||
   { echo "the radio-scan bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' "$OUT" || { echo "the production C6 image is a radio-scan build" >&2; exit 1; }
+# the radio-less recovery kernel (#734: `c6rec`, the P4 keeps stage + this kernel for recovery without SD, 512 KiB)
+cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir target/rec
+../boot/pack-c6.sh target/rec/$TARGET/release/lichen-c6-kernel target/kernel-c6-rec.bin
+REC=$(stat -c %s target/kernel-c6-rec.bin)
+echo "C6 recovery kernel (no radio): $REC bytes"
+[ "$REC" -le $((512 * 1024 - 64 * 1024)) ] || { echo "the recovery kernel no longer leaves the c6rec bundle room for the stage" >&2; exit 1; }
 # #754: access faults never push a frame (the faulting sp may sit in a guard): trap_common's first instructions
 # test mcause for 5 and 7 and branch to access_fault before the frame push
 grep -q '    beqz t0, access_fault' kernel/src/start.S && grep -q 'call k_access_fault' kernel/src/start.S ||
@@ -80,11 +87,13 @@ kt_next=$(printf '%08x' $((0x${kt_call:-0} + 4)))
 echo "trap return: call k_trap falls through into k_resume at 0x$kr"
 # every packed kernel judged as the stage judges it (boot_core::c6xip::check_kernel): RAM, XIP on its page offsets,
 # elf2image's padding; the bench bundles carry the overflow, starve and spi1 builds too
-for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin target/kernel-c6-radio-scan.bin; do
+for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin target/kernel-c6-radio-scan.bin target/kernel-c6-rec.bin; do
   v=$(cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$img" c6-kernel)
   echo "$v"
   grep -q '^OK ' <<<"$v" || { echo "$img: the stage would refuse it" >&2; exit 1; }
   # XIP (#735, owner 2A): code and rodata run from the flash window, so at least one IROM and one DROM page
+  grep -q '^xip pages .* slot a$' <<<"$v" && grep -q '^xip pages .* slot b$' <<<"$v" ||
+    { echo "$img: not judged loadable from both slots (#734)" >&2; exit 1; }
   grep -q '^xip 0x420' <<<"$v" && grep -q '^xip 0x428' <<<"$v" ||
     { echo "$img: no IROM or no DROM segment in the flash window (XIP)" >&2; exit 1; }
 done
@@ -104,8 +113,9 @@ grep -q 'RAM (rwx) : ORIGIN = 0x40800000, LENGTH = 0x6E610' kernel/link.ld &&
 # the ID line is the kernel's (the P4's boot check matches its prefix)
 grep -aq 'lichen-c6 ' "$OUT" || { echo "the kernel image has no ID line prefix" >&2; exit 1; }
 SIZE=$(stat -c %s "$OUT")
-echo "C6 kernel image: $SIZE bytes (slot 0x1F0000 = 2031616, boot_core::c6::KERNEL_SLOT); fw_id $LICHEN_C6_BUILD"
-[ "$SIZE" -le 2031616 ] || { echo "C6 kernel image larger than its slot" >&2; exit 1; }
+echo "C6 kernel image: $SIZE bytes (each slot 0x3F0000 = 4128768, boot_core::c6sel::SLOT_LEN); fw_id $LICHEN_C6_BUILD"
+[ "$SIZE" -le 4128768 ] || { echo "C6 kernel image larger than its slot" >&2; exit 1; }
+grep -q 'pub const SLOT_LEN: u32 = 0x3F_0000;' ../boot/boot-core/src/c6sel.rs || { echo "drift: SLOT_LEN and this check differ" >&2; exit 1; }
 "$SYSROOT_BIN/llvm-size" "$ELF"
 
 step "licences (MIT, Apache-2.0, Unicode-3.0, ISC or 0BSD) and the recorded radio libraries (radio-blobs.toml)"
