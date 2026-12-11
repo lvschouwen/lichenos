@@ -210,14 +210,144 @@ pub const DEFAULT_SPEED_MAX: u32 = 25_000_000;
 
 /// Bring the C6 up on slot 1 (IDF `sdmmc_card_init` for an I/O-only card, then `essl_sdio_init`). `pins` is called
 /// with the bus width each time it changes, after the card and host agree on it (the kernel moves D3 from a driven
-/// high to the controller there; IDF does the same).
+/// high to the controller there; IDF does the same). Waits in place; a caller that may not (core 0's serve loop) runs
+/// the same steps through `Probe`.
 pub fn init<B: Bus>(h: &mut Host<B>, cfg: &Config, pins: &mut dyn FnMut(Width)) -> Result<Card, Error> {
+    let mut p = Probe::new();
+    loop {
+        match p.step(h, cfg, pins) {
+            Step::Wait(us) => h.bus().delay_us(us),
+            Step::Ready(card) => return Ok(card),
+            Step::Failed(e) => return Err(e),
+        }
+    }
+}
+
+/// What `Probe::step` asks of its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Call `step` again after at least this many microseconds.
+    Wait(u32),
+    Ready(Card),
+    Failed(Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// I/O reset and CMD0.
+    Reset,
+    /// The first CMD5 (the card's functions and voltages).
+    Query,
+    /// CMD5 with our voltages until the card is ready; `u32` tries left.
+    OpCond(u32, u32),
+    /// Function 1 enabled, waiting for it; `u32` tries left.
+    FnReady(Card, u32),
+}
+
+/// The card init as steps: each does a few bounded commands and returns, so the waits of a card that is slow or never
+/// becomes ready (up to two seconds in all) pass between the caller's own work.
+#[derive(Clone, Copy, Debug)]
+pub struct Probe(Stage);
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Probe {
+    pub const fn new() -> Self {
+        Probe(Stage::Reset)
+    }
+
+    /// The next step. After `Ready` or `Failed` the probe starts over.
+    pub fn step<B: Bus>(&mut self, h: &mut Host<B>, cfg: &Config, pins: &mut dyn FnMut(Width)) -> Step {
+        match self.advance(h, cfg, pins) {
+            Ok(Step::Wait(us)) => Step::Wait(us),
+            Ok(done) => {
+                self.0 = Stage::Reset;
+                done
+            }
+            Err(e) => {
+                self.0 = Stage::Reset;
+                Step::Failed(e)
+            }
+        }
+    }
+
+    fn advance<B: Bus>(&mut self, h: &mut Host<B>, cfg: &Config, pins: &mut dyn FnMut(Width)) -> Result<Step, Error> {
+        loop {
+            match self.0 {
+                Stage::Reset => {
+                    go_idle(h, pins)?;
+                    self.0 = Stage::Query;
+                    return Ok(Step::Wait(GO_IDLE_PAUSE_US));
+                }
+                Stage::Query => self.0 = Stage::OpCond(query(h)?, OP_COND_TRIES),
+                Stage::OpCond(want, left) => {
+                    let o = Ocr(h.transact(SLOT, &Cmd::new(IO_SEND_OP_COND, want, Resp::ShortNoCrc), None)?[0]);
+                    if o.ready() {
+                        let rca = select(h)?;
+                        let card = read_cccr(h, o, rca)?;
+                        enable_function1(h)?;
+                        self.0 = Stage::FnReady(card, READY_TRIES);
+                        continue;
+                    }
+                    if left <= 1 {
+                        return Err(Error::NotReady);
+                    }
+                    self.0 = Stage::OpCond(want, left - 1);
+                    return Ok(Step::Wait(OP_COND_PAUSE_US));
+                }
+                Stage::FnReady(card, left) => {
+                    if read_byte(h, 0, CCCR_FN_READY)? & FN1 != 0 {
+                        return finish(h, cfg, pins, card).map(Step::Ready);
+                    }
+                    if left <= 1 {
+                        return Err(Error::NotReady);
+                    }
+                    self.0 = Stage::FnReady(card, left - 1);
+                    return Ok(Step::Wait(READY_PAUSE_US));
+                }
+            }
+        }
+    }
+}
+
+/// The slot at the probing clock, one bit wide, then an I/O reset and CMD0.
+fn go_idle<B: Bus>(h: &mut Host<B>, pins: &mut dyn FnMut(Width)) -> Result<(), Error> {
     h.set_clock(SLOT, sdmmc::PROBE_HZ)?;
     h.set_width(SLOT, Width::One);
     pins(Width::One);
-    let (ocr, rca) = enumerate(h)?;
-    let mut card = read_cccr(h, ocr, rca)?;
-    enable_function1(h)?;
+    // A card that runs from an earlier session answers this; a fresh one may not (IDF ignores the result too).
+    let _ = write_byte(h, 0, CCCR_CTL, CTL_RES);
+    h.transact(SLOT, &Cmd::new(GO_IDLE, 0, Resp::None), None)?;
+    Ok(())
+}
+
+/// The first CMD5: the voltages both sides take, for the card that has an I/O function.
+fn query<B: Bus>(h: &mut Host<B>) -> Result<u32, Error> {
+    let first = Ocr(h.transact(SLOT, &Cmd::new(IO_SEND_OP_COND, 0, Resp::ShortNoCrc), None)?[0]);
+    let want = first.voltages() & HOST_OCR;
+    if first.functions() == 0 || want == 0 {
+        return Err(Error::NotIo);
+    }
+    Ok(want)
+}
+
+/// CMD3, CMD7: the card selected, with the address it chose.
+fn select<B: Bus>(h: &mut Host<B>) -> Result<u16, Error> {
+    let r6 = h.transact(SLOT, &Cmd::new(SEND_RELATIVE_ADDR, 0, Resp::Short), None)?[0];
+    let rca = (r6 >> 16) as u16;
+    h.transact(SLOT, &Cmd::new(SELECT_CARD, (rca as u32) << 16, Resp::Short), None)?;
+    Ok(rca)
+}
+
+/// Function 1 is ready: its interrupt, the block size, the bus width, High Speed and the clock ladder.
+fn finish<B: Bus>(h: &mut Host<B>, cfg: &Config, pins: &mut dyn FnMut(Width), mut card: Card) -> Result<Card, Error> {
+    // essl: the host polls, but the card only reports through INT_PENDING when these are on.
+    let ie = read_byte(h, 0, CCCR_INT_ENABLE)?;
+    write_byte(h, 0, CCCR_INT_ENABLE, ie | 1 | FN1)?;
     card.block = set_block_size(h, cfg.block)?;
     if cfg.four_bit && (card.caps & CAP_LSC == 0 || card.caps & CAP_4BLS != 0) {
         write_byte(h, 0, CCCR_BUS_WIDTH, BUS_WIDTH_4)?;
@@ -228,33 +358,6 @@ pub fn init<B: Bus>(h: &mut Host<B>, cfg: &Config, pins: &mut dyn FnMut(Width)) 
     card.high_speed = cfg.max_hz > DEFAULT_SPEED_MAX && high_speed(h)?;
     card.hz = ladder(h, cfg.max_hz, card.high_speed, card.cccr_rev)?;
     Ok(card)
-}
-
-/// I/O reset, CMD0, CMD5 until ready, CMD3, CMD7: the card from power-up to selected. Returns its OCR and RCA.
-fn enumerate<B: Bus>(h: &mut Host<B>) -> Result<(Ocr, u16), Error> {
-    // A card that runs from an earlier session answers this; a fresh one may not (IDF ignores the result too).
-    let _ = write_byte(h, 0, CCCR_CTL, CTL_RES);
-    h.transact(SLOT, &Cmd::new(GO_IDLE, 0, Resp::None), None)?;
-    h.bus().delay_us(GO_IDLE_PAUSE_US);
-    let first = Ocr(h.transact(SLOT, &Cmd::new(IO_SEND_OP_COND, 0, Resp::ShortNoCrc), None)?[0]);
-    let want = first.voltages() & HOST_OCR;
-    if first.functions() == 0 || want == 0 {
-        return Err(Error::NotIo);
-    }
-    let mut ocr = None;
-    for _ in 0..OP_COND_TRIES {
-        let o = Ocr(h.transact(SLOT, &Cmd::new(IO_SEND_OP_COND, want, Resp::ShortNoCrc), None)?[0]);
-        if o.ready() {
-            ocr = Some(o);
-            break;
-        }
-        h.bus().delay_us(OP_COND_PAUSE_US);
-    }
-    let ocr = ocr.ok_or(Error::NotReady)?;
-    let r6 = h.transact(SLOT, &Cmd::new(SEND_RELATIVE_ADDR, 0, Resp::Short), None)?[0];
-    let rca = (r6 >> 16) as u16;
-    h.transact(SLOT, &Cmd::new(SELECT_CARD, (rca as u32) << 16, Resp::Short), None)?;
-    Ok((ocr, rca))
 }
 
 /// CCCR revision, card capabilities and the common CIS (its manufacturer tuple).
@@ -313,24 +416,10 @@ fn read_manfid<B: Bus>(h: &mut Host<B>, cis: u32) -> Result<Option<(u16, u16)>, 
     Ok(None)
 }
 
-/// Enable function 1, wait (bounded) until it is ready, and enable its interrupt and the master enable on the card
-/// (essl: the host polls, but the card only reports through INT_PENDING when they are on).
+/// Enable function 1 (`Probe` then waits for it).
 fn enable_function1<B: Bus>(h: &mut Host<B>) -> Result<(), Error> {
     let ioe = read_byte(h, 0, CCCR_FN_ENABLE)?;
-    write_byte(h, 0, CCCR_FN_ENABLE, ioe | FN1)?;
-    let mut ready = false;
-    for _ in 0..READY_TRIES {
-        if read_byte(h, 0, CCCR_FN_READY)? & FN1 != 0 {
-            ready = true;
-            break;
-        }
-        h.bus().delay_us(READY_PAUSE_US);
-    }
-    if !ready {
-        return Err(Error::NotReady);
-    }
-    let ie = read_byte(h, 0, CCCR_INT_ENABLE)?;
-    write_byte(h, 0, CCCR_INT_ENABLE, ie | 1 | FN1)
+    write_byte(h, 0, CCCR_FN_ENABLE, ioe | FN1)
 }
 
 /// Block size `block` for function 0 and function 1, read back (essl). Function 1's is what CMD53 block mode uses.
