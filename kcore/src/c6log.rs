@@ -9,6 +9,10 @@
 //!   the count reported once with the next line that fits ([`LogLines::take_drop_note`]).
 //! - **The ID line once per change.** The C6 repeats its ID line every second for good (#734); it is shown when it
 //!   differs from the last one shown, and after every [`LogLines::reset`] (a C6 reset, a ROM session).
+//! - **The C6's own stamp becomes a key.** The C6 stamps its lines as the P4 does (`[    55.249944] c6   <text>`, the
+//!   #779 record prefix): that prefix is cut and its time kept as `up=55.249944 <text>`, so the console line carries
+//!   one stamp (the P4's) and the ID line is compared on its text alone. Unstamped lines (the ROM's output) pass as
+//!   they are.
 //! - `\r` is dropped; `\n` ends a line; an empty line is not shown.
 
 /// The longest line text: the C6's longest ID line (`boot_core::c6::ID_LINE_MAX`), so an ID line is never cut.
@@ -92,8 +96,13 @@ impl LogLines {
         if text.is_empty() {
             return false;
         }
-        if text.starts_with(self.id_prefix) {
-            let h = fnv(text);
+        let (n, body) = match stamp(text) {
+            Some((num, rest)) => (self.restamp(num.clone(), rest, n), num.len() + 4),
+            None => (n, 0),
+        };
+        let text = &self.line[..n];
+        if text[body..].starts_with(self.id_prefix) {
+            let h = fnv(&text[body..]);
             if self.last_id == Some(h) {
                 self.id_repeats = self.id_repeats.saturating_add(1);
                 return false;
@@ -103,6 +112,35 @@ impl LogLines {
         self.done = n;
         true
     }
+
+    /// `up=<num> <rest>` in place of the stamped line (the new prefix is never longer than the stamp it replaces);
+    /// the new length.
+    fn restamp(&mut self, num: core::ops::Range<usize>, rest: usize, n: usize) -> usize {
+        let len = num.len();
+        self.line.copy_within(num, 3);
+        self.line[..3].copy_from_slice(b"up=");
+        self.line[3 + len] = b' ';
+        self.line.copy_within(rest..n, len + 4);
+        len + 4 + (n - rest)
+    }
+}
+
+/// The C6's record stamp at the start of `t` (`[ *<secs>.<6 digits>] c6 +`): the range of its time and where the text
+/// after it starts. None for any other line.
+fn stamp(t: &[u8]) -> Option<(core::ops::Range<usize>, usize)> {
+    let close = t.iter().position(|&b| b == b']')?;
+    let inner = t.get(1..close).filter(|_| t[0] == b'[')?;
+    let a = 1 + inner.iter().position(|&b| b != b' ')?;
+    let num = &t[a..close];
+    let dot = num.iter().position(|&b| b == b'.')?;
+    let digits = |d: &[u8]| !d.is_empty() && d.iter().all(u8::is_ascii_digit);
+    if !digits(&num[..dot]) || num.len() - dot - 1 != 6 || !digits(&num[dot + 1..]) {
+        return None;
+    }
+    let after = t.get(close + 1..)?.strip_prefix(b" c6 ")?;
+    let pad = after.iter().take_while(|&&b| b == b' ').count();
+    let rest = t.len() - after.len() + pad;
+    (rest < t.len()).then_some((a..close, rest))
 }
 
 #[cfg(test)]
@@ -160,6 +198,27 @@ mod tests {
         assert_eq!(lines(&mut l, b).len(), 1, "a changed ID line shows");
         l.reset();
         assert_eq!(lines(&mut l, b).len(), 1, "after a C6 reset it shows again");
+    }
+
+    /// #770 on the badge: the C6 stamps its lines, so its repeated ID line must be compared on its text, and the
+    /// console line must not carry two stamps.
+    #[test]
+    fn a_stamped_line_keeps_its_time_as_a_key_and_its_id_line_repeats_unseen() {
+        let mut l = LogLines::new(ID);
+        let first = b"[    55.249944] c6   lichen-c6 fw=1 slot=a\n";
+        let again = b"[    56.250101] c6   lichen-c6 fw=1 slot=a\n";
+        assert_eq!(lines(&mut l, first), ["up=55.249944 lichen-c6 fw=1 slot=a"]);
+        assert_eq!(lines(&mut l, again).len(), 0, "the same ID line a second later");
+        assert_eq!(l.id_repeats, 1);
+        assert_eq!(lines(&mut l, b"[123456.000001] c6 wifi: up\n"), ["up=123456.000001 wifi: up"]);
+        // not the C6's stamp: unchanged
+        for other in
+            [&b"ESP-ROM:esp32c6-20220919"[..], b"[55.24] c6 x", b"[ 1.000000] p4.0 x", b"[ 1.000000] c6", b"[x"]
+        {
+            let mut line = other.to_vec();
+            line.push(b'\n');
+            assert_eq!(lines(&mut l, &line), [String::from_utf8(other.to_vec()).unwrap()]);
+        }
     }
 
     #[test]
