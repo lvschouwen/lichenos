@@ -94,6 +94,11 @@ pub fn target(slot: u8) -> Target {
     target_fw(slot, T)
 }
 
+/// The pair `fw` in C6 slot `slot` whose manifest names stage generation `stage` (pairs with stages of their own).
+pub fn target_staged(slot: u8, fw: u32, stage: u8) -> Target {
+    Target { stage: part(0, Cell::Whole(u32::from(stage)), STAGE_LEN_T), ..target_fw(slot, fw) }
+}
+
 /// The pair `fw` in C6 slot `slot`, as a P4 slot's manifest names it (the stage the manifest's).
 pub fn target_fw(slot: u8, fw: u32) -> Target {
     let at = SLOT_AT[usize::from(slot)];
@@ -119,6 +124,8 @@ pub struct Sim {
     pub p4_trial: bool,
     /// The pair the booted P4 slot's manifest names (T unless a test installed another).
     pub pair: u32,
+    /// The stage generation that manifest names (`STAGE_OK` unless a test gives the pair its own).
+    pub pair_stage: u8,
     // behaviour
     pub hello_ok: bool,
     pub uart_ok: bool,
@@ -155,6 +162,7 @@ impl Sim {
             slot: p4_slot,
             p4_trial: false,
             pair: T,
+            pair_stage: STAGE_OK,
             hello_ok: true,
             uart_ok: true,
             hung: false,
@@ -223,7 +231,7 @@ impl Sim {
         let t = match (self.no_manifest, self.no_target) {
             (true, _) => Err("no_manifest"),
             (_, Some(why)) => Err(why),
-            _ => Ok(target_fw(self.slot, self.pair)),
+            _ => Ok(target_staged(self.slot, self.pair, self.pair_stage)),
         };
         let r = (!self.no_rescue).then(|| rescue(self.slot));
         m.start(t, r, self.p4_trial)

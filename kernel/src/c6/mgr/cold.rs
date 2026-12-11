@@ -185,9 +185,8 @@ fn sd_source(path: &str) -> Result<Source, &'static str> {
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return Err("nofs");
     }
-    if path.is_empty() || path.len() > JOB_PATH_MAX {
-        return Err("bad_path");
-    }
+    // the words' own path rule, for every caller (review-734 L3: the updater's path too)
+    let path = lichen_kcore::fscmd::path_ok(path)?;
     let mut p = [0u8; JOB_PATH_MAX];
     p[..path.len()].copy_from_slice(path.as_bytes());
     Ok(Source::Sd { path: p, len: path.len() as u8 })

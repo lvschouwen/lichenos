@@ -31,7 +31,7 @@
 //! the slot, and the release rule holds: verified, the record is cleared and the C6 released onto the full image;
 //! failed after the erase, the C6 is held in its ROM loader and the next boot's check reinstalls c6rec; failed before
 //! it, the record is cleared and the C6 runs c6rec again.
-use super::{next_sector, Action, Event, Install, Manager, Phase, Record, Up, Via, KERNEL, SEL, STAGE};
+use super::{next_sector, record, Action, Event, Install, Manager, Phase, Record, Up, Via, KERNEL, SEL, STAGE};
 use crate::c6mgr::plan::Target;
 use crate::c6mgr::{FAST_BAUD, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
 
@@ -97,6 +97,7 @@ impl Manager {
             sessions: used + 1,
             total: total + 1,
             good_pending,
+            stage: self.rec_stage(),
         };
         self.diag.link_up = false;
         Ok(self.go(Phase::UpRecord, Action::WriteRecord { sector: next_sector(self.rec), record }))
@@ -224,13 +225,29 @@ impl Manager {
         }
         if self.up_repair {
             self.verified |= KERNEL;
-            return self.up_stage_write(t);
         }
-        // the stage is the working pair's too: the install record covers its rewrite (a cut is the next boot's)
+        match self.stage_record(t) {
+            Ok(record) => self.go(Phase::UpStageRecord, Action::WriteRecord { sector: next_sector(self.rec), record }),
+            Err(e) => self.up_end(Err(e)),
+        }
+    }
+
+    /// The install record before the stage is touched: set (a cut is the next boot's), counted as a session (a
+    /// repair's record counts it already, review-734 L1), and naming the stage about to be written, so that a cut
+    /// after the write but before the clear still has it accepted (review-734 M1).
+    fn stage_record(&self, t: Target) -> Result<Record, &'static str> {
+        let stage = Some(record::Stage { len: t.stage.len, md5: t.stage.md5, link_major: t.link_major });
         let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
         let good_pending = self.rec.is_some_and(|(_, r)| r.good_pending);
-        let record = Record { seq, install: Install::Installing, fw_id: t.fw_id, sessions: 1, total: 1, good_pending };
-        self.go(Phase::UpStageRecord, Action::WriteRecord { sector: next_sector(self.rec), record })
+        let (sessions, total) = match self.rec {
+            Some((_, r)) if self.up_repair && r.installing() => (r.sessions, r.total),
+            Some((_, r)) if r.installing() => (if r.fw_id == t.fw_id { r.sessions } else { 0 } + 1, r.total + 1),
+            _ => (1, 1),
+        };
+        if sessions > SESSIONS_PER_FW || total > SESSIONS_TOTAL {
+            return Err("exhausted");
+        }
+        Ok(Record { seq, install: Install::Installing, fw_id: t.fw_id, sessions, total, good_pending, stage })
     }
 
     pub(super) fn on_up_stage_record(&mut self, ok: bool) -> Action {
@@ -302,6 +319,7 @@ impl Manager {
             sessions: 0,
             total: 0,
             good_pending: self.diag.good_due,
+            stage: self.rec_stage(),
         };
         self.go(Phase::UpStageClear, Action::WriteRecord { sector: next_sector(self.rec), record })
     }

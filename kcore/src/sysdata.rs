@@ -5,7 +5,7 @@
 //!
 //! | sectors | place          | owner                                                                      |
 //! |---------|----------------|----------------------------------------------------------------------------|
-//! | 0..2    | `C6_INSTALL`   | the C6 install record (#734, `c6mgr::record`, version 2 since A/B)        |
+//! | 0..2    | `C6_INSTALL`   | the C6 install record (#734, `c6mgr::record`, version 3: the stage)     |
 //! | 2..4    | `SETTINGS`     | the settings log (#757, `settings`)                                        |
 //! | 4..6    | `CRASH_LOG`    | the crash record, should it move to flash; closed (today LP_STORE, `crash`) |
 //! | 6..16   | free           | closed until an issue gives them an owner                                  |

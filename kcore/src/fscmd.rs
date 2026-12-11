@@ -59,7 +59,7 @@ pub fn is_fs(line: &str) -> bool {
 
 // No `&str` indexing here: its panic path would link the Debug formatting of strings, unicode tables and all, into a
 // kernel image that has no room for them.
-pub(crate) fn path_ok(p: &str) -> Result<&str, &'static str> {
+pub fn path_ok(p: &str) -> Result<&str, &'static str> {
     let rest = p.strip_prefix('/').filter(|_| p.len() <= JOB_PATH_MAX);
     let ok = rest.is_some_and(|r| {
         r.split('/').all(|c| {

@@ -1,7 +1,7 @@
 //! The manager's step machine (C6-local A/B, #734): boot check, the boot-time install session (the selector flip and the
 //! recovery image), the release rule, bounds, the GOOD record after the P4's own GOOD, runtime re-handshake, diag.
 use super::plan::{Rescue, Target, NO_MANIFEST};
-use super::record::{next_sector, Install, Record};
+use super::record::{self, next_sector, Install, Record};
 use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
 use crate::c6gate::{Closed, Gate};
 use crate::c6rom::Part;
@@ -254,7 +254,8 @@ enum Phase {
     CheckRom,
     ReadSel,
     Md5Stage,
-    Md5StageRescue,
+    /// The stage's MD5 over the length of candidate `i` (`stage_candidates`): another length than those asked so far.
+    Md5StageAlt(u8),
     Md5Kernel,
     Md5KernelRescue,
     Rescue,
@@ -324,6 +325,8 @@ pub struct Manager {
     up_erased: bool,
     /// The install rewrites the stage after the kernel: the C6's is neither the new pair's nor the recovery bundle's.
     up_stage: bool,
+    /// This boot wrote c6rec's stage: the recorded stage is gone (`rec_stage`).
+    forget_stage: bool,
     diag: Diag,
 }
 
@@ -379,6 +382,7 @@ impl Manager {
             up_repair: false,
             up_erased: false,
             up_stage: false,
+            forget_stage: false,
             diag,
         }
     }
@@ -448,8 +452,8 @@ impl Manager {
             (Phase::UartId, Event::UartId(u)) => self.on_uart(u),
             (Phase::CheckRom, Event::Rom(r)) => self.on_rom(r),
             (Phase::ReadSel, Event::Selector(r)) => self.on_sel(r),
-            (Phase::Md5Stage, Event::Md5(r)) => self.on_md5_stage(r, false),
-            (Phase::Md5StageRescue, Event::Md5(r)) => self.on_md5_stage(r, true),
+            (Phase::Md5Stage, Event::Md5(r)) => self.on_md5_stage(r, 0),
+            (Phase::Md5StageAlt(i), Event::Md5(r)) => self.on_md5_stage(r, usize::from(i)),
             (Phase::Md5Kernel, Event::Md5(r)) => self.on_md5_kernel(r, false),
             (Phase::Md5KernelRescue, Event::Md5(r)) => self.on_md5_kernel(r, true),
             (Phase::Rescue, Event::Parts(r)) => self.on_rescue(r),
@@ -641,22 +645,44 @@ impl Manager {
         }
     }
 
-    /// The stage's MD5 over the manifest's length; when it differs and the recovery bundle's stage has another length,
-    /// a second MD5 over that one (the ROM's MD5 covers exactly the range asked: c6rec is only recognised by its own).
-    fn on_md5_stage(&mut self, r: Result<[u8; 16], &'static str>, rescue_pass: bool) -> Action {
+    /// The stages the boot check accepts for this pair: its manifest's, the recovery bundle's, and the stage this P4
+    /// last wrote when it is of the pair's link major (`record::Stage`, review-734 M1: one stage boots every pair of
+    /// its major, so a rollback does not rewrite it).
+    fn stage_candidates(&self, t: &Target) -> [Option<(u32, [u8; 16])>; 3] {
+        let recorded = self.rec_stage().filter(|st| st.link_major == t.link_major).map(|st| (st.len, st.md5));
+        [Some((t.stage.len, t.stage.md5)), self.rescue.map(|x| (x.stage.len, x.stage.md5)), recorded]
+    }
+
+    /// The stage's MD5 over candidate `pass`'s length (the ROM's MD5 covers exactly the range asked: a stage is only
+    /// recognised by an MD5 over its own length); a candidate of another length gets its own pass.
+    fn on_md5_stage(&mut self, r: Result<[u8; 16], &'static str>, pass: usize) -> Action {
         let Some(t) = self.target else { return self.refused("no_target") };
         let m = match r {
             Err(e) => return self.failed(e),
             Ok(m) => m,
         };
-        let want = if rescue_pass { self.rescue.map(|x| x.stage.md5) } else { Some(t.stage.md5) };
-        let same_len = self.rescue.is_none_or(|x| x.stage.len == t.stage.len);
-        let ok = want == Some(m) || (!rescue_pass && same_len && self.rescue.is_some_and(|x| m == x.stage.md5));
+        let c = self.stage_candidates(&t);
+        let len = c[pass].map_or(t.stage.len, |(l, _)| l);
+        let ok = c.iter().flatten().any(|&(l, md5)| l == len && md5 == m);
         self.mark(STAGE, ok);
-        match (ok, rescue_pass, self.rescue) {
-            (false, false, Some(x)) if !same_len => self.go(Phase::Md5StageRescue, Action::Md5(x.stage)),
+        let asked = |l: u32| c[..=pass].iter().flatten().any(|&(x, _)| x == l);
+        let next = (pass + 1..c.len()).find(|&k| c[k].is_some_and(|(l, _)| !asked(l)));
+        match (ok, next) {
+            (false, Some(k)) => {
+                let (len, md5) = c[k].unwrap_or((t.stage.len, t.stage.md5));
+                let part = Part { offset: 0, len, crc32: 0, md5 };
+                self.go(Phase::Md5StageAlt(k as u8), Action::Md5(part))
+            }
             _ => self.go(Phase::Md5Kernel, Action::Md5(t.kernel)),
         }
+    }
+
+    /// The stage the record names, unless this boot's session wrote c6rec's over it.
+    pub(super) fn rec_stage(&self) -> Option<record::Stage> {
+        if self.forget_stage {
+            return None;
+        }
+        self.rec.and_then(|(_, r)| r.stage)
     }
 
     /// The target's slot: its MD5 over the target's length, then (if that differs) over the recovery kernel's.
@@ -748,6 +774,7 @@ impl Manager {
             sessions: self.session,
             total: self.total,
             good_pending: self.rec.is_some_and(|(_, r)| r.good_pending),
+            stage: self.rec_stage(),
         };
         self.diag.state = State::Installing;
         self.go(Phase::Begin, Action::WriteRecord { sector: next_sector(self.rec), record })
@@ -830,6 +857,8 @@ impl Manager {
         self.todo &= !bit;
         self.diag.written = self.diag.written.saturating_add(1);
         match bit {
+            // c6rec's stage over whatever the record named: accepted for every pair anyway
+            STAGE => self.forget_stage = true,
             KERNEL => self.rescue_in_slot = true,
             SEL => {
                 self.sel = self.target.map(|t| (t.slot, self.p4_trial));
@@ -870,6 +899,7 @@ impl Manager {
             sessions: 0,
             total: 0,
             good_pending: self.diag.good_due,
+            stage: self.rec_stage(),
         };
         self.go(Phase::Clear, Action::WriteRecord { sector: next_sector(self.rec), record })
     }
@@ -1003,7 +1033,8 @@ impl Manager {
         let Some(t) = self.target else { return self.good_end(Some("no_target")) };
         match self.rec {
             Some((_, r)) if r.good_pending => {
-                let record = Record { seq: r.seq.wrapping_add(1), good_pending: false, fw_id: t.fw_id, ..r };
+                let stage = self.rec_stage();
+                let record = Record { seq: r.seq.wrapping_add(1), good_pending: false, fw_id: t.fw_id, stage, ..r };
                 self.go(Phase::GoodRecord, Action::WriteRecord { sector: next_sector(self.rec), record })
             }
             _ => self.good_end(None),
