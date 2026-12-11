@@ -49,6 +49,15 @@ pub(crate) mod blk {
         lichen_kcore::ipc::NoServices
     }
     pub(in crate::prod) fn poll() {}
+    /// No fs in this image: nothing to flush.
+    #[allow(dead_code)] // only the images with the cold power-off sequence ask
+    pub(in crate::prod) fn sync_ask() -> bool {
+        false
+    }
+    #[allow(dead_code)] // only the images with the cold power-off sequence ask
+    pub(in crate::prod) fn synced() -> bool {
+        false
+    }
     #[allow(dead_code)] // the images that start no services never bind fs
     pub(in crate::prod) fn fs_started(_: u32) {}
     #[allow(dead_code)]

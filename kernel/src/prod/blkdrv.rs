@@ -27,7 +27,7 @@ use crate::kprintln;
 use crate::platform::hw::{dma::KernelBuf, sdcard, sdmmc};
 use core::sync::atomic::Ordering::*;
 use lichen_abi::svc::blk::{Info, State, SECTOR};
-use lichen_kcore::blksvc::{BlkSvc, Host, IoError};
+use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
 
 /// A card that is absent or failed to come up is probed again this often.
 const RETRY_MS: u64 = 2_000;
@@ -254,6 +254,16 @@ fn code(e: sdcard::Error) -> u32 {
 pub(super) struct Board;
 
 impl Host for Board {
+    fn shutdown(&self) -> Shutdown {
+        match super::blk::SHUTDOWN.load(Acquire) {
+            0 => Shutdown::No,
+            1 => Shutdown::Wanted,
+            _ => Shutdown::Synced,
+        }
+    }
+    fn synced(&mut self) {
+        super::blk::SHUTDOWN.store(2, Release);
+    }
     fn is_fs(&self, pid: u32) -> bool {
         pid != 0 && pid == super::blk::FS_PID.load(Acquire)
     }

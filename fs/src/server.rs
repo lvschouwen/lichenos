@@ -333,6 +333,11 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         self.vol.as_mut().is_some_and(|v| v.idle_step().unwrap_or(false))
     }
 
+    /// Flush the mounted volume for a power-off (#631). True when nothing is left unwritten (no volume: nothing is).
+    pub fn sync_all(&mut self) -> bool {
+        self.vol.as_mut().is_none_or(|v| v.sync().is_ok())
+    }
+
     /// Drop the volume and everything granted on it, flushing what it can.
     fn drop_mount(&mut self) {
         if let Some(v) = self.vol.take() {

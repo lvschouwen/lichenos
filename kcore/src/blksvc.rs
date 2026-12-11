@@ -41,7 +41,21 @@ pub enum IoError {
 }
 
 /// What the block service needs from the machine.
+/// Where the sync-before-power-off handshake stands (#631).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    /// No power-off waits.
+    No,
+    /// A power-off waits for fs to flush.
+    Wanted,
+    /// fs has flushed: no write is taken any more, so nothing can be left half written when the power goes.
+    Synced,
+}
+
 pub trait Host {
+    /// The power-off's state, and fs's "flushed".
+    fn shutdown(&self) -> Shutdown;
+    fn synced(&mut self);
     /// Is process `pid` (the connection's, kernel-attested) the fs system service?
     fn is_fs(&self, pid: u32) -> bool;
     /// The card as the driver knows it now.
@@ -166,7 +180,7 @@ impl<H: Host> BlkSvc<H> {
 
     fn write(&mut self, generation: u32, lba: u64, part: u8, data: &[u8]) -> Result<Reply<'static>, isize> {
         let info = self.ready(generation)?;
-        if info.read_only {
+        if info.read_only || self.host.shutdown() == Shutdown::Synced {
             return Err(err::EROFS);
         }
         if lba >= info.sectors {
@@ -214,6 +228,14 @@ impl<H: Host> BlkSvc<H> {
         let job = self.host.jobs().ok_or(err::ENOTSUP)?.0.done().ok_or(err::ENOENT)?;
         self.host.job_report(job, status, text);
         Ok(Reply::JobDone)
+    }
+
+    fn shutdown(&mut self, done: bool) -> Reply<'static> {
+        // a `done` nobody asked for changes nothing: the next power-off asks again
+        if done && self.host.shutdown() == Shutdown::Wanted {
+            self.host.synced();
+        }
+        Reply::Shutdown { wanted: self.host.shutdown() == Shutdown::Wanted }
     }
 
     fn reset(&mut self, generation: u32) -> Result<Reply<'static>, isize> {
@@ -288,6 +310,7 @@ impl<H: Host> Services for BlkSvc<H> {
             Request::Info => Ok(Reply::Info(self.host.card())),
             Request::Flush { generation } => self.ready(generation).map(|_| Reply::Flushed),
             Request::Reset { generation } => self.reset(generation),
+            Request::Shutdown { done } => Ok(self.shutdown(done)),
             Request::Write { generation, lba, part, data } => self.write(generation, lba, part, data),
             Request::JobDone { status, text } => self.job_done(status, text),
             Request::Job | Request::JobRead { .. } => Err(err::EINVAL),

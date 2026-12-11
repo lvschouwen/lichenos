@@ -241,6 +241,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     let mut buf = [0u8; MSG_MAX];
     let mut last = None;
     let mut jobs = Jobs(Some(0));
+    let mut asked_us = 0;
     #[cfg(feature = "selftest")]
     let mut tested = false;
     #[cfg(feature = "benchfmt")]
@@ -259,6 +260,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             say(format_args!("fs-svc: job done stack_spare={spare} stack_used={used}\n"));
         }
         watch(&mut last, srv);
+        power_off_sync(srv, &mut asked_us);
         // bench only (sd-image kernel): a blank RAM disk gets the hybrid layout once, then the idle step is timed
         #[cfg(feature = "benchfmt")]
         if !provisioned && srv.volume_state() == lichen_fs::server::VolumeState::Blank {
@@ -274,6 +276,27 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             selftest::run(srv);
         }
     }
+}
+
+/// At most this often fs asks whether a power-off waits (#631); the idle receive wakes it at least once a second, and
+/// the kernel gives the whole handshake 3 s.
+const SHUTDOWN_ASK_US: u64 = 500_000;
+
+/// A booked power-off: flush the volume and say so. A flush that fails is not reported done: it is tried again.
+fn power_off_sync(srv: &mut Srv, asked_us: &mut u64) {
+    let now = abi::time_mono().unwrap_or(0);
+    if now.wrapping_sub(*asked_us) < SHUTDOWN_ASK_US {
+        return;
+    }
+    *asked_us = now;
+    if !CLIENT.0.borrow_mut().shutdown(false) {
+        return;
+    }
+    let ok = srv.sync_all();
+    if ok {
+        CLIENT.0.borrow_mut().shutdown(true);
+    }
+    abi::write(if ok { "fs-svc: synced for power-off\n" } else { "fs-svc: power-off sync failed\n" });
 }
 
 /// A moment with no request waiting: one step of the volume's background work (the bench image times it).

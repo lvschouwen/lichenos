@@ -43,6 +43,13 @@ fn main() {
     if p4 && (!test_apps || check) && !check_b_only && !c6_dev {
         println!("cargo:rustc-cfg=shm_palloc");
     }
+    // #631: the thermal watch is in the slot-boot images (the cold blob), except sys-dev-prod (`sys-dev` with `blk`):
+    // prod plus every dev word has no resident room left for it.
+    println!("cargo:rustc-check-cfg=cfg(thermal_watch)");
+    let has = |f: &str| std::env::var(format!("CARGO_FEATURE_{f}")).is_ok();
+    if has("KCOLD") && !(has("SYS_DEV") && has("BLK")) {
+        println!("cargo:rustc-cfg=thermal_watch");
+    }
     println!("cargo:rerun-if-changed=link-{plat}.ld");
     // The P4 link script keeps the L2MEM app slots (the U data page) for the check images only (#662b): prod's apps
     // run in PSRAM, so without `check` the slots stay empty and free.

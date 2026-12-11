@@ -43,6 +43,8 @@ pub mod op {
     pub const JOB_READ: u16 = 7;
     /// The taken job is finished; the kernel reports the status and text.
     pub const JOB_DONE: u16 = 8;
+    /// The sync-before-power-off handshake (#631). 6..=10 belong to the storage jobs (#836, #634).
+    pub const SHUTDOWN: u16 = 11;
 }
 
 /// Most bytes one JOB_READ answers.
@@ -128,6 +130,11 @@ pub enum Request<'a> {
         status: i32,
         text: &'a str,
     },
+    /// Is a power-off waiting for the volume (#631)? fs asks while it runs; once it has flushed everything it says so
+    /// with `done`, and the kernel goes on. Needs no card.
+    Shutdown {
+        done: bool,
+    },
 }
 
 impl Request<'_> {
@@ -141,6 +148,7 @@ impl Request<'_> {
             Request::Job => op::JOB,
             Request::JobRead { .. } => op::JOB_READ,
             Request::JobDone { .. } => op::JOB_DONE,
+            Request::Shutdown { .. } => op::SHUTDOWN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -169,6 +177,7 @@ impl Request<'_> {
                 w.i32(status)?;
                 w.str(text, JOB_TEXT_MAX)
             }
+            Request::Shutdown { done } => w.bool(done),
         }
     }
 }
@@ -200,6 +209,7 @@ impl<'a> Request<'a> {
             op::JOB => Request::Job,
             op::JOB_READ => Request::JobRead { offset: r.u32()? },
             op::JOB_DONE => Request::JobDone { status: r.i32()?, text: r.str(JOB_TEXT_MAX)? },
+            op::SHUTDOWN => Request::Shutdown { done: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -227,6 +237,10 @@ pub enum Reply<'a> {
         data: &'a [u8],
     },
     JobDone,
+    /// `wanted`: a power-off waits; flush now and answer with `done`.
+    Shutdown {
+        wanted: bool,
+    },
 }
 
 impl Reply<'_> {
@@ -240,6 +254,7 @@ impl Reply<'_> {
             Reply::Job { .. } => op::JOB,
             Reply::JobData { .. } => op::JOB_READ,
             Reply::JobDone => op::JOB_DONE,
+            Reply::Shutdown { .. } => op::SHUTDOWN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -259,6 +274,7 @@ impl Reply<'_> {
                 w.str(path, JOB_PATH_MAX)
             }
             Reply::JobData { data } => w.bytes(data, JOB_DATA_MAX),
+            Reply::Shutdown { wanted } => w.bool(wanted),
         }
     }
 }
@@ -277,6 +293,7 @@ impl<'a> Reply<'a> {
             op::JOB => Reply::Job { kind: Job::get(r)?, arg: r.u32()?, path: r.str(JOB_PATH_MAX)? },
             op::JOB_READ => Reply::JobData { data: r.bytes(JOB_DATA_MAX)? },
             op::JOB_DONE => Reply::JobDone,
+            op::SHUTDOWN => Reply::Shutdown { wanted: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -304,9 +321,11 @@ mod tests {
                 Request::Job,
                 Request::JobRead { offset: 448 },
                 Request::JobDone { status: -28, text: "full" },
+                Request::Shutdown { done: false },
+                Request::Shutdown { done: true },
             ]
         );
-        assert!((op::INFO..=op::JOB_DONE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_DONE).chain([op::SHUTDOWN]).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -323,9 +342,10 @@ mod tests {
                 Reply::Job { kind: Job::Put, arg: 12, path: "/apps/a/app.elf" },
                 Reply::JobData { data: b"abc" },
                 Reply::JobDone,
+                Reply::Shutdown { wanted: true },
             ]
         );
-        assert!((op::INFO..=op::JOB_DONE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_DONE).chain([op::SHUTDOWN]).all(|o| ops[o as usize]));
     }
 
     #[test]

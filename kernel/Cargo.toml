@@ -23,7 +23,7 @@ check = ["test-apps"]
 test-apps = []
 # #793: cold kernel code in PSRAM (KCOLD), installed from the booted slot's blob. Slot-boot images only: the profile's link
 # section and the descriptor are patched by build.sh (tools/kcold_pack.py); without the feature, cold functions stay resident.
-kcold = ["esp32p4", "lichen-kcore/kcold"]
+kcold = ["esp32p4", "lichen-kcore/kcold", "lichen-platform-esp32p4/kcold"]
 # #630: the SD card driver and the block service (cold code in KCOLD, so it needs `kcold`). Prod only: the bench images that boot
 # from a slot (sys-bench, sys-dev, kcold-bench) have no fs service to serve and no room for it at the load window's edge.
 blk = ["kcold"]
