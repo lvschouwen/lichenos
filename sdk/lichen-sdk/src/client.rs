@@ -206,8 +206,10 @@ impl<O: Os> Client<O> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testutil {
+/// Scripted replies for host tests of a service client: with the SDK's `mock` feature, an app's own tests build the
+/// answers a service would give (the SDK host shim).
+#[cfg(any(test, feature = "mock"))]
+pub mod testutil {
     use crate::abi::msg::{self, Header, Kind, Payload, MSG_MAX};
     use crate::mock::Answer;
 
