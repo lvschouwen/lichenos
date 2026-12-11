@@ -6,7 +6,7 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use crate::dev::Link;
-use crate::stack::{NetStack, Phase, TCP_BUF, TCP_SLOTS, UDP_BUF, UDP_SLOTS};
+use crate::stack::{NetStack, Phase};
 use crate::types::*;
 
 #[derive(Clone, Copy)]
@@ -68,9 +68,6 @@ impl UdpSlot {
     pub const FREE: UdpSlot = UdpSlot { owner: None, gen: 0, family: Family::Any, lost: false };
 }
 
-const TCP_COST: u32 = 2 * TCP_BUF as u32;
-const UDP_COST: u32 = 2 * UDP_BUF as u32;
-
 impl<'a, L: Link> NetStack<'a, L> {
     /// Registers (or re-registers, when it holds nothing) an owner with its capabilities and limits.
     pub fn register_owner(&mut self, id: OwnerId, caps: Caps, quota: Quota) -> Result<(), Error> {
@@ -84,12 +81,12 @@ impl<'a, L: Link> NetStack<'a, L> {
 
     /// The owner died: abort and free every socket and lookup it held, then forget it.
     pub fn release_owner(&mut self, id: OwnerId) {
-        for i in 0..TCP_SLOTS {
+        for i in 0..self.class.tcp {
             if self.tcp.get(i).is_some_and(|s| s.owner == Some(id)) {
                 self.free_tcp(i);
             }
         }
-        for i in 0..UDP_SLOTS {
+        for i in 0..self.class.udp {
             if self.udp.get(i).is_some_and(|s| s.owner == Some(id)) {
                 self.free_udp(i);
             }
@@ -107,6 +104,14 @@ impl<'a, L: Link> NetStack<'a, L> {
     /// (sockets, bytes, lookups) the owner holds.
     pub fn owner_usage(&self, id: OwnerId) -> Option<(u8, u32, u8)> {
         self.owners.get(usize::from(id.0))?.map(|o| (o.sockets, o.bytes, o.dns))
+    }
+
+    fn tcp_cost(&self) -> u32 {
+        (2 * self.class.tcp_buf) as u32
+    }
+
+    fn udp_cost(&self) -> u32 {
+        (2 * self.class.udp_buf) as u32
     }
 
     pub(crate) fn owner(&mut self, id: OwnerId) -> Result<&mut Owner, Error> {
@@ -156,12 +161,12 @@ impl<'a, L: Link> NetStack<'a, L> {
     }
 
     pub(crate) fn tcp_sock(&mut self, i: usize) -> &mut tcp::Socket<'a> {
-        let h = *self.tcp_h.get(i).unwrap_or(&self.tcp_h[0]);
+        let h = self.tcp_h.get(i).copied().flatten().expect("a tcp slot of the class");
         self.sockets.get_mut::<tcp::Socket>(h)
     }
 
     fn udp_sock(&mut self, i: usize) -> &mut udp::Socket<'a> {
-        let h = *self.udp_h.get(i).unwrap_or(&self.udp_h[0]);
+        let h = self.udp_h.get(i).copied().flatten().expect("a udp slot of the class");
         self.sockets.get_mut::<udp::Socket>(h)
     }
 
@@ -176,7 +181,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             }
         }
         self.tcp_sock(i).abort();
-        self.refund(owner, TCP_COST);
+        self.refund(owner, self.tcp_cost());
         self.tcp[i] = TcpSlot { gen: slot.gen.wrapping_add(1), ..TcpSlot::FREE };
     }
 
@@ -184,7 +189,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         let Some(slot) = self.udp.get(i).copied() else { return };
         let Some(owner) = slot.owner else { return };
         self.udp_sock(i).close();
-        self.refund(owner, UDP_COST);
+        self.refund(owner, self.udp_cost());
         self.udp[i] = UdpSlot { gen: slot.gen.wrapping_add(1), ..UdpSlot::FREE };
     }
 
@@ -193,8 +198,8 @@ impl<'a, L: Link> NetStack<'a, L> {
         if !caps.has(Caps::CONNECT) && !caps.has(Caps::LISTEN) {
             return Err(Error::Denied);
         }
-        let i = self.tcp.iter().position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
-        self.charge(owner, TCP_COST)?;
+        let i = self.tcp.iter().take(self.class.tcp).position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
+        self.charge(owner, self.tcp_cost())?;
         self.tcp_sock(i).abort();
         let slot = &mut self.tcp[i];
         let gen = slot.gen;
@@ -230,7 +235,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             return Err(Error::NoRoute);
         }
         let local = self.next_port();
-        let h = *self.tcp_h.get(i).ok_or(Error::Stale)?;
+        let h = self.tcp_h.get(i).copied().flatten().ok_or(Error::Stale)?;
         let iface = self.iface.as_mut().ok_or(Error::NoRoute)?;
         let sock = self.sockets.get_mut::<tcp::Socket>(h);
         sock.set_timeout(None);
@@ -341,8 +346,8 @@ impl<'a, L: Link> NetStack<'a, L> {
 
     pub fn udp_open(&mut self, owner: OwnerId, family: Family) -> Result<Sock, Error> {
         self.need(owner, Caps::UDP)?;
-        let i = self.udp.iter().position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
-        self.charge(owner, UDP_COST)?;
+        let i = self.udp.iter().take(self.class.udp).position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
+        self.charge(owner, self.udp_cost())?;
         let slot = &mut self.udp[i];
         let gen = slot.gen;
         *slot = UdpSlot { owner: Some(owner), gen, family, lost: false };
@@ -411,7 +416,7 @@ impl<'a, L: Link> NetStack<'a, L> {
 
     /// Link loss: abort every live socket with `LinkLost`; owners release them.
     pub(crate) fn abort_all_for_link_loss(&mut self) {
-        for i in 0..TCP_SLOTS {
+        for i in 0..self.class.tcp {
             let slot = self.tcp[i];
             if slot.owner.is_some() && slot.phase != TcpPhase::Idle {
                 if let Some(j) = slot.job {
@@ -424,7 +429,7 @@ impl<'a, L: Link> NetStack<'a, L> {
                 t.job = None;
             }
         }
-        for i in 0..UDP_SLOTS {
+        for i in 0..self.class.udp {
             if self.udp[i].owner.is_some() {
                 self.udp_sock(i).close();
                 self.udp[i].lost = true;
@@ -438,7 +443,7 @@ impl<'a, L: Link> NetStack<'a, L> {
     /// Per-poll TCP bookkeeping: connect completion, failure, timeout, accepted listeners.
     pub(crate) fn step_tcp(&mut self) {
         let now = self.now_ms;
-        for i in 0..TCP_SLOTS {
+        for i in 0..self.class.tcp {
             let slot = self.tcp[i];
             if slot.owner.is_none() {
                 continue;

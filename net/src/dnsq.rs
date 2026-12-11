@@ -8,7 +8,8 @@ use smoltcp::wire::DnsQueryType;
 
 use crate::dev::Link;
 use crate::socks::HostJob;
-use crate::stack::{NetStack, Phase, DNS_SLOTS};
+use crate::stack::{NetStack, Phase};
+use crate::storage::DNS_SLOTS;
 use crate::types::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

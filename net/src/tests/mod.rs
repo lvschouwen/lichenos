@@ -13,6 +13,8 @@ use crate::*;
 
 const APP: OwnerId = OwnerId(0);
 const OTHER: OwnerId = OwnerId(1);
+const TCP_BUF: usize = Class::STANDARD.tcp_buf;
+const UDP_BUF: usize = Class::STANDARD.udp_buf;
 const QUOTA: Quota = Quota { sockets: 4, bytes: 64 * 1024, dns: 2 };
 
 struct Lab {
@@ -31,14 +33,19 @@ fn names() -> std::vec::Vec<(&'static str, Option<Ipv4Addr>, Option<Ipv6Addr>)> 
 }
 
 fn lab(pc: PeerCfg, v4: V4Mode, ipv6: bool) -> Lab {
+    lab_class(pc, v4, ipv6, Class::STANDARD)
+}
+
+fn lab_class(pc: PeerCfg, v4: V4Mode, ipv6: bool, class: Class) -> Lab {
     let wire = new_wire();
     let peer = Peer::new(pc, wire.clone());
     let mut cfg = Config::new(HOST_MAC, 42);
     cfg.ipv4 = v4;
     cfg.ipv6 = ipv6;
-    let storage: &'static mut Storage = Box::leak(Box::new(Storage::new()));
+    let arena: &'static mut [u8] = Box::leak(std::vec![0u8; class.arena_bytes()].into_boxed_slice());
+    let aux: &'static mut Aux = Box::leak(Box::new(Aux::new()));
     let slots: &'static mut Slots<'static> = Box::leak(Box::new(empty_slots()));
-    let mut net = NetStack::new(HostLink(wire.clone()), cfg, storage, &mut slots[..]);
+    let mut net = NetStack::new(HostLink(wire.clone()), cfg, class, arena, aux, &mut slots[..]).unwrap();
     for o in [APP, OTHER] {
         net.register_owner(o, Caps::ALL, QUOTA).unwrap();
     }
@@ -107,6 +114,19 @@ impl Lab {
         assert_eq!(&buf[..got], b"hello lichen");
     }
 
+    fn echo_tcp_as(&mut self, o: OwnerId, s: Sock) {
+        assert_eq!(self.net.tcp_send(o, s, b"hello lichen").unwrap(), 12);
+        let mut buf = [0u8; 64];
+        let mut got = 0;
+        self.until(3000, |l| {
+            if let Ok(n) = l.net.tcp_recv(o, s, &mut buf[got..]) {
+                got += n;
+            }
+            got >= 12
+        });
+        assert_eq!(&buf[..got], b"hello lichen");
+    }
+
     fn echo_udp(&mut self, to: IpAddr) {
         let u = self.net.udp_open(APP, Family::Any).unwrap();
         self.net.udp_send_to(APP, u, to, 7, b"ping").unwrap();
@@ -129,6 +149,7 @@ fn v6_eui(prefix: Ipv6Addr) -> Ipv6Addr {
     Ipv6Addr::from(o)
 }
 
+mod classes;
 mod dual;
 mod ipv4;
 mod ipv6;

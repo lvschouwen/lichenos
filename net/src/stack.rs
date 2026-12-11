@@ -11,61 +11,14 @@ use crate::dev::{Dev, Link};
 use crate::dnsq::DnsJob;
 use crate::ra;
 use crate::socks::{Owner, TcpSlot, UdpSlot};
+use crate::storage::{Aux, Buffers, Class, DNS_SLOTS, MAX_TCP, MAX_UDP};
 use crate::types::{AddrList, Dad, Status};
 
-pub const TCP_SLOTS: usize = 8;
-pub const UDP_SLOTS: usize = 4;
-pub const DNS_SLOTS: usize = 4;
 pub const OWNERS: usize = 6;
-pub const TCP_BUF: usize = 2048;
-pub const UDP_BUF: usize = 1536;
-pub const UDP_PKTS: usize = 4;
-/// Sockets in the smoltcp set: TCP, UDP, one DNS, one DHCP.
-pub const SOCKET_SLOTS: usize = TCP_SLOTS + UDP_SLOTS + 2;
 /// Duplicate address detection: one probe, one second (RFC 4862 defaults).
 const DAD_MS: u64 = 1000;
 /// Event-loop bound per `poll`: smoltcp reports a change per packet processed.
 const POLL_ROUNDS: usize = 16;
-
-/// Socket storage. A `static` in PSRAM in the service; `const fn new` allows that.
-pub struct Storage {
-    pub(crate) tcp_rx: [[u8; TCP_BUF]; TCP_SLOTS],
-    pub(crate) tcp_tx: [[u8; TCP_BUF]; TCP_SLOTS],
-    pub(crate) udp_rx_meta: [[udp::PacketMetadata; UDP_PKTS]; UDP_SLOTS],
-    pub(crate) udp_tx_meta: [[udp::PacketMetadata; UDP_PKTS]; UDP_SLOTS],
-    pub(crate) udp_rx: [[u8; UDP_BUF]; UDP_SLOTS],
-    pub(crate) udp_tx: [[u8; UDP_BUF]; UDP_SLOTS],
-    pub(crate) dns_q: [Option<dns::DnsQuery>; DNS_SLOTS],
-}
-
-impl Storage {
-    #[allow(clippy::declare_interior_mutable_const)]
-    pub const fn new() -> Self {
-        const NONE: Option<dns::DnsQuery> = None;
-        Storage {
-            tcp_rx: [[0; TCP_BUF]; TCP_SLOTS],
-            tcp_tx: [[0; TCP_BUF]; TCP_SLOTS],
-            udp_rx_meta: [[udp::PacketMetadata::EMPTY; UDP_PKTS]; UDP_SLOTS],
-            udp_tx_meta: [[udp::PacketMetadata::EMPTY; UDP_PKTS]; UDP_SLOTS],
-            udp_rx: [[0; UDP_BUF]; UDP_SLOTS],
-            udp_tx: [[0; UDP_BUF]; UDP_SLOTS],
-            dns_q: [NONE; DNS_SLOTS],
-        }
-    }
-}
-
-impl Default for Storage {
-    fn default() -> Self {
-        Storage::new()
-    }
-}
-
-/// The socket-set slots smoltcp keeps its sockets in (the lifetime ties them to the storage).
-pub type Slots<'a> = [SocketStorage<'a>; SOCKET_SLOTS];
-
-pub const fn empty_slots<'a>() -> Slots<'a> {
-    [const { SocketStorage::EMPTY }; SOCKET_SLOTS]
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum V4Mode {
@@ -119,12 +72,13 @@ pub struct NetStack<'a, L: Link> {
     pub(crate) dev: Dev<L>,
     pub(crate) iface: Option<Interface>,
     pub(crate) sockets: SocketSet<'a>,
-    pub(crate) tcp_h: [SocketHandle; TCP_SLOTS],
-    pub(crate) udp_h: [SocketHandle; UDP_SLOTS],
+    pub(crate) class: Class,
+    pub(crate) tcp_h: [Option<SocketHandle>; MAX_TCP],
+    pub(crate) udp_h: [Option<SocketHandle>; MAX_UDP],
     pub(crate) dns_h: SocketHandle,
     dhcp_h: Option<SocketHandle>,
-    pub(crate) tcp: [TcpSlot; TCP_SLOTS],
-    pub(crate) udp: [UdpSlot; UDP_SLOTS],
+    pub(crate) tcp: [TcpSlot; MAX_TCP],
+    pub(crate) udp: [UdpSlot; MAX_UDP],
     pub(crate) dnsq: [DnsJob; DNS_SLOTS],
     pub(crate) owners: [Option<Owner>; OWNERS],
     pub(crate) phase: Phase,
@@ -140,30 +94,43 @@ pub struct NetStack<'a, L: Link> {
 }
 
 impl<'a, L: Link> NetStack<'a, L> {
-    pub fn new(link: L, cfg: Config, storage: &'a mut Storage, slots: &'a mut [SocketStorage<'a>]) -> Self {
-        let Storage { tcp_rx, tcp_tx, udp_rx_meta, udp_tx_meta, udp_rx, udp_tx, dns_q } = storage;
+    /// Builds a stack of `class`: socket buffers are carved from `arena` (at least `class.arena_bytes()`), `aux` and
+    /// `slots` (at least `class.socket_slots()` long) are the typed state. `Error::NoSlot` when they do not fit.
+    pub fn new(
+        link: L,
+        cfg: Config,
+        class: Class,
+        arena: &'a mut [u8],
+        aux: &'a mut Aux,
+        slots: &'a mut [SocketStorage<'a>],
+    ) -> Result<Self, crate::types::Error> {
+        if slots.len() < class.socket_slots() {
+            return Err(crate::types::Error::NoSlot);
+        }
+        let Buffers { tcp_rx, tcp_tx, udp_rx, udp_tx } = Buffers::carve(arena, class)?;
+        let Aux { udp_rx_meta, udp_tx_meta, dns_q } = aux;
         let mut sockets = SocketSet::new(slots);
-        let mut tx = tcp_tx.iter_mut();
-        let mut rx = tcp_rx.iter_mut();
-        let tcp_h = core::array::from_fn(|_| match (rx.next(), tx.next()) {
-            (Some(r), Some(t)) => {
-                sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(&mut r[..]), tcp::SocketBuffer::new(&mut t[..])))
-            }
-            _ => unreachable!("one buffer per slot"),
+        let mut tcp_bufs = tcp_rx.into_iter().zip(tcp_tx);
+        let tcp_h = core::array::from_fn(|i| {
+            let (r, t) = tcp_bufs.next()?;
+            (i < class.tcp).then(|| sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(r), tcp::SocketBuffer::new(t))))
         });
-        let mut it = udp_rx_meta.iter_mut().zip(udp_tx_meta.iter_mut()).zip(udp_rx.iter_mut().zip(udp_tx.iter_mut()));
-        let udp_h = core::array::from_fn(|_| match it.next() {
-            Some(((rm, tm), (rb, tb))) => sockets.add(udp::Socket::new(
-                udp::PacketBuffer::new(&mut rm[..], &mut rb[..]),
-                udp::PacketBuffer::new(&mut tm[..], &mut tb[..]),
-            )),
-            None => unreachable!("one buffer per slot"),
+        let mut udp_bufs = udp_rx_meta.iter_mut().zip(udp_tx_meta.iter_mut()).zip(udp_rx.into_iter().zip(udp_tx));
+        let udp_h = core::array::from_fn(|i| {
+            let ((rm, tm), (rb, tb)) = udp_bufs.next()?;
+            (i < class.udp).then(|| {
+                sockets.add(udp::Socket::new(
+                    udp::PacketBuffer::new(&mut rm[..], rb),
+                    udp::PacketBuffer::new(&mut tm[..], tb),
+                ))
+            })
         });
         let dns_h = sockets.add(dns::Socket::new(&[], &mut dns_q[..]));
         let dhcp_h = (cfg.ipv4 == V4Mode::Dhcp).then(|| sockets.add(dhcpv4::Socket::new()));
         let eph = 49152 + (cfg.seed % 16000) as u16;
-        NetStack {
+        Ok(NetStack {
             dev: Dev::new(link, cfg.mac),
+            class,
             cfg,
             iface: None,
             sockets,
@@ -171,8 +138,8 @@ impl<'a, L: Link> NetStack<'a, L> {
             udp_h,
             dns_h,
             dhcp_h,
-            tcp: [TcpSlot::FREE; TCP_SLOTS],
-            udp: [UdpSlot::FREE; UDP_SLOTS],
+            tcp: [TcpSlot::FREE; MAX_TCP],
+            udp: [UdpSlot::FREE; MAX_UDP],
             dnsq: [DnsJob::FREE; DNS_SLOTS],
             owners: [None; OWNERS],
             phase: Phase::Down,
@@ -184,7 +151,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             dhcp_dns: None,
             dns_applied: AddrList::new(),
             link_losses: 0,
-        }
+        })
     }
 
     /// Runs the stack: link up/down, DAD, packets, DHCP, timers. Call when the link has frames, a socket call

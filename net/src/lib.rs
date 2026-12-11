@@ -18,16 +18,15 @@ mod dnsq;
 mod ra;
 mod socks;
 mod stack;
+mod storage;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
 pub use dev::{Link, FRAME_MAX};
-pub use stack::{
-    empty_slots, Config, NetStack, Slots, Storage, V4Mode, DNS_SLOTS, OWNERS, SOCKET_SLOTS, TCP_BUF, TCP_SLOTS,
-    UDP_BUF, UDP_SLOTS,
-};
+pub use stack::{Config, NetStack, V4Mode, OWNERS};
+pub use storage::{empty_slots, Aux, Class, Slots, DNS_SLOTS, MAX_SLOTS, MAX_TCP, MAX_UDP, SERVICE_OVERHEAD, UDP_PKTS};
 pub use types::*;
 
 /// Scope id of IPv6 link-local destinations: the stack has exactly one interface.

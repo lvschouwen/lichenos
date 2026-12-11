@@ -28,16 +28,19 @@ impl Link for Opaque {
     }
 }
 
-static mut STORAGE: Storage = Storage::new();
+static mut ARENA: [u8; Class::STANDARD.arena_bytes()] = [0; Class::STANDARD.arena_bytes()];
+static mut AUX: Aux = Aux::new();
 static mut SLOTS: Slots<'static> = empty_slots();
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // SAFETY: single-threaded probe, each static is borrowed once.
-    let (storage, slots) = unsafe { (&mut *core::ptr::addr_of_mut!(STORAGE), &mut *core::ptr::addr_of_mut!(SLOTS)) };
+    let (arena, aux, slots) = unsafe {
+        (&mut *core::ptr::addr_of_mut!(ARENA), &mut *core::ptr::addr_of_mut!(AUX), &mut *core::ptr::addr_of_mut!(SLOTS))
+    };
     let mut cfg = Config::new(black_box([2, 0, 0, 0, 0, 2]), black_box(1));
     cfg.ipv4 = V4Mode::Dhcp;
-    let mut net = NetStack::new(Opaque, cfg, storage, &mut slots[..]);
+    let Ok(mut net) = NetStack::new(Opaque, cfg, Class::STANDARD, arena, aux, &mut slots[..]) else { loop {} };
     let o = OwnerId(0);
     let _ = net.register_owner(o, Caps::ALL, Quota { sockets: 4, bytes: 32768, dns: 2 });
     let mut t = 0u64;
