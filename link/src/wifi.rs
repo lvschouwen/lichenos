@@ -353,7 +353,7 @@ impl ScanPage {
 
     /// A SCAN_RESULT body (kind byte included), consumed exactly; `None` for anything else.
     pub fn decode(body: &[u8]) -> Option<ScanPage> {
-        let (&[k, st, page, pages, count], mut rest) = body.split_first_chunk::<5>()? else { return None };
+        let (&[k, st, page, pages, count], mut rest) = body.split_first_chunk::<5>()?;
         let status = match st {
             0 => ScanStatus::Done,
             1 => ScanStatus::Busy,

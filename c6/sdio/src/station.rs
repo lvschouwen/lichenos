@@ -72,6 +72,8 @@ impl Station {
     pub fn request(&mut self, r: Request, now: u32) {
         match r {
             Request::StatusReq => self.publish = true,
+            // a scan is the engine's and the radio thread's, not the station's policy (#871)
+            Request::ScanReq => {}
             Request::Leave => self.want = None,
             Request::Join(c) => {
                 let same = self.want.as_ref() == Some(&c);
@@ -86,6 +88,11 @@ impl Station {
                 self.want = Some(c);
             }
         }
+    }
+
+    /// Whether the host wants a network (a scan that had to start the radio stops it again when it does not).
+    pub fn wants(&self) -> bool {
+        self.want.is_some()
     }
 
     /// The next step.
