@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use ed25519_compact::{KeyPair, Seed};
+use ed25519_compact::{KeyPair, PublicKey, Seed, Signature};
 use std::vec::Vec;
 
 fn hex(s: &str) -> Vec<u8> {
@@ -11,8 +11,8 @@ fn pair(n: u8) -> KeyPair {
     KeyPair::from_seed(Seed::new([n; 32]))
 }
 
-fn pk(kp: &KeyPair) -> [u8; 32] {
-    *kp.pk
+fn pk(kp: &KeyPair) -> FirmwareKey {
+    FirmwareKey(*kp.pk)
 }
 
 struct Spec {
@@ -43,7 +43,9 @@ fn manifest(s: &Spec) -> Vec<u8> {
 }
 
 fn sign(kp: &KeyPair, m: &[u8]) -> Vec<u8> {
-    kp.sk.sign(m, None).to_vec()
+    let mut buf = [0u8; crate::sigdomain::MSG_MAX];
+    let tagged = crate::sigdomain::tagged(Domain::Firmware, m, &mut buf).unwrap();
+    kp.sk.sign(tagged, None).to_vec()
 }
 
 fn keys() -> TrustedKeys {
@@ -163,7 +165,7 @@ fn an_empty_slot_or_an_all_zero_key_never_verifies() {
     let s = sign(&pair(1), &m);
     assert_eq!(verify(&m, &s, &[None, None], 0), Err(Error::UnknownKey));
     // a degenerate key (the identity point) must not accept a forged all-zero signature
-    let zero = [Some([0u8; 32]), None];
+    let zero = [Some(FirmwareKey([0u8; 32])), None];
     assert!(verify(&m, &[0u8; 64], &zero, 0).is_err());
     assert!(verify(&m, &s, &zero, 0).is_err());
 }
@@ -227,14 +229,26 @@ fn gathered_chunks_verify_once() {
 #[test]
 fn the_python_signer_output_verifies() {
     // tools/sign_update.py (key id 1, version 3, min 2, link 4; p4 = "a"*10, c6 = "b"*20, stage = "c"*5): the host tool
-    // and this verifier agree on the layout byte for byte.
-    let signed = hex("4c53554d0101040003000000020000000a000000bf2cb58a68f684d95a3b78ef8f661c9a4e5b09e82cc8f9cc88cce90528caeb2714000000efbe42620ff99f5929a6316de76740a3a55aa641f6e69538c83995156933d7d0050000006304fbfe2b22557c34c42a70056616786a733b3d09fb326308c813d6ab712ec02c91a99ac9256e96d595992a54d0ef3b454d9faf855c21159a0cd49e22758d79151cb481fbe089246c7907ec735503ed1569b9763cc21c7dd9e0305c69b1c20c");
+    // and this verifier agree on the domain tag and the layout byte for byte.
+    let signed = hex("4c53554d0101040003000000020000000a000000bf2cb58a68f684d95a3b78ef8f661c9a4e5b09e82cc8f9cc88cce90528caeb2714000000efbe42620ff99f5929a6316de76740a3a55aa641f6e69538c83995156933d7d0050000006304fbfe2b22557c34c42a70056616786a733b3d09fb326308c813d6ab712ec08ddc9bb5098076a9056574e7b2c645180c3c351d4fc951b241cc852c7438465d972ac1deccca5ed214a23df84ad58b8e931f906d0b80a685cc0c3d6005a2100f");
     let mut pk = [0u8; 32];
     pk.copy_from_slice(&hex("3ee2a8a7283cb2fd728943daa127ef09e483071a8b4bc699ba4522f09b14cfde"));
-    let v = verify_signed(&signed, &[None, Some(pk)], 2).unwrap();
+    let keys = [None, Some(FirmwareKey(pk))];
+    let v = verify_signed(&signed, &keys, 2).unwrap();
     assert_eq!((v.key_id(), v.link_major(), v.version()), (1, 4, 3));
     assert_eq!(v.p4_expect(), Expect { len: 10, sha256: Sha256::digest([b'a'; 10]).into() });
     assert_eq!(v.c6(), Image { len: 20, sha256: Sha256::digest([b'b'; 20]).into() });
     assert_eq!(v.stage(), Image { len: 5, sha256: Sha256::digest([b'c'; 5]).into() });
-    assert_eq!(verify_signed(&signed, &[None, Some(pk)], 1), Err(Error::TooOld));
+    assert_eq!(verify_signed(&signed, &keys, 1), Err(Error::TooOld));
+}
+
+#[test]
+fn a_signature_of_another_domain_never_verifies() {
+    // the same key signs the same bytes untagged and under the app domain: neither is a firmware signature
+    let kp = pair(1);
+    let m = manifest(&OK);
+    assert_eq!(verify(&m, &*kp.sk.sign(&m, None), &keys(), 0), Err(Error::BadSignature));
+    let mut buf = [0u8; crate::sigdomain::MSG_MAX];
+    let app = crate::sigdomain::tagged(Domain::App, &m, &mut buf).unwrap();
+    assert_eq!(verify(&m, &*kp.sk.sign(app, None), &keys(), 0), Err(Error::BadSignature));
 }

@@ -9,7 +9,7 @@ decides trust.
 ## Manifest
 Fixed 124 bytes, little-endian, no trailing bytes: magic `LSUM`, format 1, key id, link major (u16), version (u32),
 min-version (u32), then length (u32) + SHA-256 for the P4 slot image, the C6 image (the bundle's kernel part) and the
-C6 stage. The 64-byte signature covers the manifest bytes exactly as received. `tools/sign_update.py` builds and signs one.
+C6 stage. The 64-byte signature covers `Domain::Firmware.tag() || manifest`, the manifest bytes exactly as received (`sigdomain`: the tag is why an app-package signature is never a firmware signature). `tools/sign_update.py` builds and signs one.
 
 ## Keys and rotation
 The kernel holds two trusted public keys (`TRUSTED_KEYS` in `kernel/src/p4up/cold.rs`); the manifest's key id picks the
@@ -43,3 +43,17 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
   fail (the image is streamed, not staged); it never becomes the pair's TRIAL.
 - The sys-dev `c6up sd|usb` words start a C6 install without a manifest (bench recovery); they exist only in sys-dev images.
 - App packages (#516) need an app-scoped key policy: a separate issue.
+
+## App packages (#875): a separate authority
+`app.pkg` = package manifest (format 2: publisher id, min ABI, ELF length and SHA-256, name, version, title, icon) ||
+64-byte signature || ELF; `kcore::apppkg`, built by `lichen-pack package <app.elf> <app.bin> --seed-file F --title T -o app.pkg`
+(`lichen-pack publisher-id --seed-file F` prints the id and public key for a trust store).
+- Signature domain `lichen/app-pkg/v1`; firmware is `lichen/fw-update/v1`. Key types differ too (`PublisherKey`,
+  `FirmwareKey`), and no function takes both. Tests: a publisher key's signature is no firmware manifest, a firmware-domain
+  signature is no package, a firmware-only key publishes nothing.
+- Publishers are the user's: `TrustStore` (up to 8 keys, add and remove, `LTRS` file for the system place or the card).
+  The kernel's firmware keys are constants and the user cannot add one.
+- A package grants nothing: capabilities come from the ELF's own manifest (format 1) cut to the SD ceiling, and the
+  signed package name must equal the ELF manifest's (`Verified::check_elf_name`).
+- The package manifest is a separate format from the ELF's (the kernel's manifest decoder and its users are
+  unchanged: ABI append-only). Open: the install path (#640) calling `apppkg::verify`, the store's file and its console or UI words.

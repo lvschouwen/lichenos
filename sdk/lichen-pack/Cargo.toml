@@ -7,3 +7,6 @@ description = "Host packer: reads an app's manifest from its ELF and checks it a
 
 [dependencies]
 lichen-abi = { path = "../../abi" }
+lichen-kcore = { path = "../../kcore" }
+# Signs the package (#875): the same gate-clean crate as the kernel's verify; `random` stays off, the seed comes from a file.
+ed25519-compact = { version = "2.6", default-features = false }

@@ -15,6 +15,10 @@ import sys
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
+# sigdomain::Domain::Firmware.tag(): a firmware signature is never an app-package signature
+DOMAIN = b"lichen/fw-update/v1\0"
+
+
 def image(path):
     d = open(path, "rb").read()
     return struct.pack("<I", len(d)) + hashlib.sha256(d).digest()
@@ -37,7 +41,7 @@ def main():
     m += image(o.p4) + image(o.c6) + image(o.stage)
     assert len(m) == 124
     key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(open(o.seed_file).read().strip()))
-    blob = m + key.sign(m)
+    blob = m + key.sign(DOMAIN + m)
     if o.hex:
         with open(o.out, "w") as f:
             for i in range(0, len(blob), 40):

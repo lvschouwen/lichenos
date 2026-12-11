@@ -36,6 +36,7 @@ use lichen_kcore::ingress::Refusal;
 use lichen_kcore::p4up::{Head, IoError, SlotIo, Step, Writer, SECTOR};
 use lichen_kcore::p4upcmd::{self, P4Up};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
+use lichen_kcore::sigdomain::FirmwareKey;
 use lichen_kcore::updsig::{self, Gather, TrustedKeys, Verified};
 
 /// Flash work per serve pass after the first step (an erase alone may take longer): the console answers and the RWDT
@@ -46,12 +47,12 @@ const PASS_US: u64 = 8_000;
 /// key, whose private half is not in the repository; a production image has no key in it, so it accepts nothing until
 /// the release key is set.
 #[cfg(feature = "sys-dev")]
-const DEV_KEY: Option<[u8; 32]> = Some([
+const DEV_KEY: Option<FirmwareKey> = Some(FirmwareKey([
     0xaa, 0x9a, 0xda, 0xf4, 0x12, 0x98, 0xc2, 0x22, 0x42, 0x3d, 0x8c, 0x04, 0x61, 0xc6, 0xe7, 0xfa, 0xcc, 0xa1, 0xb8,
     0x68, 0xa6, 0xc8, 0xad, 0x08, 0x4e, 0xfc, 0xe5, 0xb0, 0x7d, 0x2f, 0x5e, 0xe1,
-]);
+]));
 #[cfg(not(feature = "sys-dev"))]
-const DEV_KEY: Option<[u8; 32]> = None;
+const DEV_KEY: Option<FirmwareKey> = None;
 const TRUSTED_KEYS: TrustedKeys = [None, DEV_KEY];
 /// The version of the running image, for the anti-rollback rule (manifest version >= this). Raised by hand with each
 /// release the signer can name; the next image's constant is what the following update is checked against.

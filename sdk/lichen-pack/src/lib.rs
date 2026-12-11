@@ -6,6 +6,8 @@
 use lichen_abi::manifest::{effective_caps, effective_limits, heap_block, Manifest, Origin};
 use lichen_abi::{image_header_len, place_len_ok, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
 
+pub mod package;
+
 pub const SECTION: &str = ".lichen.manifest";
 /// The image header: magic, abi, entry, heap_start, image_end, and from `PLACE_LEN_ABI` on the place len (u32 each,
 /// #749). `_start` is the first thing in `.text`, which follows the header, so the text region starts the header's
@@ -220,5 +222,27 @@ mod tests {
             b[20..24].copy_from_slice(&place.to_le_bytes());
             assert!(pack(&good, &b).unwrap_err().contains("place len"), "{place:#x}");
         }
+    }
+
+    #[test]
+    fn a_package_verifies_with_the_kernels_check_and_only_for_its_publisher() {
+        use crate::package::{package, publisher, Options};
+        use lichen_kcore::apppkg::{verify, PkgManifest, TrustStore};
+        let elf = elf(SECTION, &blob(ABI_VERSION));
+        let bin = bin(ABI_VERSION, 0x8040_0000, 100);
+        let o = Options { seed: [3; 32], title: "Tee", icon: &[1, 2, 3], min_abi: None };
+        let pkg = package(&elf, &bin, &o).unwrap();
+        let mut mine = TrustStore::new();
+        mine.add(publisher([3; 32]).0).unwrap();
+        let v = verify(&pkg, &mine, ABI_VERSION).unwrap();
+        assert_eq!((v.manifest().name, v.manifest().title, v.manifest().min_abi), ("t", "Tee", ABI_VERSION));
+        assert_eq!(v.elf(), &elf[..]);
+        // the packer applies the loader-side checks: an inconsistent build makes no package
+        assert!(package(&elf, &bin[..99], &o).is_err());
+        // another publisher's store does not trust it; the manifest decodes as a package manifest
+        let mut other = TrustStore::new();
+        other.add(publisher([4; 32]).0).unwrap();
+        assert!(verify(&pkg, &other, ABI_VERSION).is_err());
+        assert!(PkgManifest::decode(&pkg).is_ok());
     }
 }

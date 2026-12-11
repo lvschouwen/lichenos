@@ -16,14 +16,14 @@
 //! | 52 | 36 | C6 image (the bundle's kernel part): length u32, SHA-256 |
 //! | 88 | 36 | C6 stage: length u32, SHA-256 |
 //!
-//! The signature (64 bytes) covers the manifest bytes exactly as received, key id included, so a verifier never
+//! The signature (64 bytes) covers `sigdomain::Domain::Firmware.tag() || manifest`, the manifest bytes exactly as received, key id included, so a verifier never
 //! re-serialises. The key id picks one of two trusted keys (rotation: the old and the new key are both accepted until a
 //! kernel drops one). An empty slot is `None`, never an all-zero key.
 //!
 //! # Versions
 //! `version >= installed` (no rollback) and `installed >= min_version` (a release may demand an intermediate step).
 use crate::p4up::Expect;
-use ed25519_compact::{PublicKey, Signature};
+use crate::sigdomain::{self, Domain, FirmwareKey};
 use sha2::{Digest, Sha256};
 
 pub const MANIFEST_LEN: usize = 124;
@@ -35,7 +35,7 @@ const MAGIC: [u8; 4] = *b"LSUM";
 const FORMAT: u8 = 1;
 
 /// The trusted public keys; `None` is an empty slot.
-pub type TrustedKeys = [Option<[u8; 32]>; KEY_SLOTS];
+pub type TrustedKeys = [Option<FirmwareKey>; KEY_SLOTS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -142,9 +142,9 @@ pub fn verify(manifest: &[u8], sig: &[u8], keys: &TrustedKeys, installed: u32) -
     }
     let key_id = manifest[5];
     let key = keys.get(usize::from(key_id)).copied().flatten().ok_or(Error::UnknownKey)?;
-    let pk = PublicKey::from_slice(&key).map_err(|_| Error::UnknownKey)?;
-    let sig = Signature::from_slice(sig).map_err(|_| Error::BadSignature)?;
-    pk.verify(manifest, &sig).map_err(|_| Error::BadSignature)?;
+    if !sigdomain::verify(Domain::Firmware, &key.0, manifest, sig) {
+        return Err(Error::BadSignature);
+    }
     // the signature holds: only now are the fields the signer's
     let (version, min_version) = (u32_at(manifest, 8), u32_at(manifest, 12));
     if version < installed {

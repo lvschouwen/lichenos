@@ -7,6 +7,7 @@ pub mod backlight;
 pub mod backoff;
 pub mod blksvc;
 // #631: the temperature sensor beside the cells.
+pub mod apppkg;
 pub mod bme690;
 pub mod c6bench;
 pub mod c6boot;
@@ -68,6 +69,7 @@ pub mod setcmd;
 pub mod settings;
 pub mod sha;
 pub mod shm;
+pub mod sigdomain;
 pub mod slots;
 pub mod svckill;
 pub mod svcpair;

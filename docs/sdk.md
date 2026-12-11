@@ -5,7 +5,7 @@ Rust-first, `no_std`. Everything lives in `v3/sdk/`, its own Cargo workspace wit
 | crate | what |
 |-------|------|
 | `lichen-sdk` | runtime (`entry!`, panic, exit), heap, typed handles, events, time, service clients (fs, gfx, input, system), console and log, the manifest macro, the linker script |
-| `lichen-pack` | host tool: reads the manifest from an app's ELF and checks it against the built image |
+| `lichen-pack` | host tool: reads the manifest from an app's ELF and checks it against the built image; `lichen-pack package` signs an `app.pkg` (docs/update-trust.md) |
 | `examples/` | the template: three apps (hello, graphical, filesystem) in a workspace of their own, built exactly as an app outside the repo |
 
 ## Writing an app
