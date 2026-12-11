@@ -3,6 +3,7 @@
 use super::plan::{Rescue, Target};
 use super::record::{next_sector, Install, Record};
 use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
+use crate::c6gate::{Closed, Gate};
 use crate::c6rom::Part;
 
 /// What a running C6 said about itself: its link HELLO (fw_id and major only) or its UART ID line (boot-core
@@ -240,6 +241,9 @@ pub struct Manager {
     rescue_in_slot: bool,
     /// `pair_good` ran this boot (one ROM entry per boot at most).
     good_tried: bool,
+    /// The paired image showed itself this boot: the target's fw_id and link major, by HELLO or by an ID line not
+    /// from a watchdog reset (the P4 GOOD gate, `gate`).
+    proven: bool,
     sel: Sel,
     session: u8,
     total: u8,
@@ -285,6 +289,7 @@ impl Manager {
             todo: 0,
             rescue_in_slot: false,
             good_tried: false,
+            proven: false,
             sel: None,
             session: 0,
             total: 0,
@@ -384,6 +389,30 @@ impl Manager {
         a
     }
 
+    /// The P4 GOOD gate's verdict (`c6gate`, decision (A)): without a target (no manifest) the C6 is no condition; at
+    /// rest, the pair is open only when the paired image proved itself (identity, link major, answering, no watchdog
+    /// reset) and is neither c6rec nor hung; held or anything else closes it; before rest, wait.
+    pub fn gate(&self) -> Gate {
+        if self.target.is_none() {
+            return Gate::Open;
+        }
+        let d = &self.diag;
+        match self.phase {
+            Phase::Held => Gate::Closed(Closed::Held),
+            Phase::Running if self.proven && !d.rescue && !d.hung => Gate::Open,
+            Phase::Running => Gate::Closed(if d.rescue {
+                Closed::Rescue
+            } else if d.hung {
+                Closed::Hung
+            } else if d.via == Via::Unchecked {
+                Closed::Unchecked
+            } else {
+                Closed::Identity
+            }),
+            _ => Gate::Wait,
+        }
+    }
+
     /// The P4's pair is GOOD (its bootstate confirmed, or already GOOD at boot): when the C6 selector still names its
     /// slot as TRIAL, write the GOOD record now (decision 2026-12-11: after the P4's GOOD, in the same boot; a cut
     /// between the two leaves TRIAL and the next boot's `pair_good` finishes it). Some(action) to carry out; None when
@@ -450,7 +479,7 @@ impl Manager {
             Some((id, major)) => {
                 self.diag.seen = Some(id);
                 if self.fw_target(id, Some(major)) {
-                    self.diag.link_up = true;
+                    (self.diag.link_up, self.proven) = (true, true);
                     return self.running(Via::Hello);
                 }
                 if self.fw_rescue(id) {
@@ -474,6 +503,7 @@ impl Manager {
                     self.diag.good_due = true;
                 }
                 if self.fw_target(i.fw_id, i.link_major) {
+                    self.proven = i.link_major.is_some();
                     return self.running(Via::Uart);
                 }
                 if self.fw_rescue(i.fw_id) {
@@ -771,6 +801,7 @@ impl Manager {
             Some((id, major)) => {
                 self.diag.seen = Some(id);
                 self.diag.link_up = self.fw_target(id, Some(major)) || self.fw_rescue(id);
+                self.proven = self.fw_target(id, Some(major));
                 self.diag.hung = false;
                 self.running(via)
             }
@@ -784,6 +815,9 @@ impl Manager {
             self.diag.seen = Some(i.fw_id);
         }
         self.diag.hung = u.is_none_or(|i| i.watchdog);
+        self.proven = u.is_some_and(|i| {
+            !i.watchdog && i.link_major.is_some() && self.fw_target(i.fw_id, i.link_major) && self.slot_ok(i.slot)
+        });
         self.running(via)
     }
 

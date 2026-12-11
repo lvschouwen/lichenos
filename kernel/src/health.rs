@@ -341,8 +341,10 @@ fn bench(now: u64) -> bool {
 }
 
 /// The GOOD writes that are due (bits below). The confirm and the stable step only SET their bit; `drive` is the one
-/// place that asks the service health window and writes, so no path can write GOOD past the gate (#783, #791).
-/// A bit stays set until the window holds: a service that never gets there never lets the boot be GOOD.
+/// place that asks the service health window and the C6 gate and writes, so no path can write GOOD past either
+/// (#783, #791, #734). A bit stays set until both hold: a service that never gets there, or a trial pair whose C6 is
+/// not shown to be the paired image (`c6::good_gate`, closed at the latest `c6gate::GATE_MS` after boot), never lets
+/// the boot be GOOD, and the stage's attempts roll the pair back.
 #[cfg(not(feature = "health-bench"))]
 static PENDING: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 #[cfg(not(feature = "health-bench"))]
@@ -354,7 +356,7 @@ const WANT_STABLE: u8 = 2;
 #[cfg(not(feature = "health-bench"))]
 fn drive() {
     let due = PENDING.load(Ordering::Relaxed);
-    if due == 0 || !crate::prod::may_confirm_good() {
+    if due == 0 || !crate::prod::may_confirm_good() || !c6_allows(now_ms()) {
         return;
     }
     PENDING.fetch_and(!due, Ordering::Relaxed);
@@ -363,6 +365,24 @@ fn drive() {
     }
     if due & WANT_STABLE != 0 {
         stable();
+    }
+}
+
+/// The C6 part of the GOOD gate (#734, decision (A)): open for every boot but a trial of a slot with a C6 manifest,
+/// which waits for the manager's verdict. A closed gate is reported once.
+#[cfg(not(feature = "health-bench"))]
+fn c6_allows(now: u64) -> bool {
+    use lichen_kcore::c6gate::Gate;
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    match crate::c6::good_gate(now) {
+        Gate::Open => true,
+        Gate::Wait => false,
+        Gate::Closed(c) => {
+            if !TOLD.swap(true, Ordering::Relaxed) {
+                kprintln!("kernel: GOOD withheld for this trial: {} (the stage rolls the pair back)", c.name());
+            }
+            false
+        }
     }
 }
 

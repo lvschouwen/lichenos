@@ -1,7 +1,8 @@
 //! Prod's C6 link (#794, #825): the `lichen_link_host::Session` over `wire`, driven from core 0's serve loop, with the
 //! backlight channel as its first user. All of it is cold code (KCOLD) behind one entry. The link is never waited for:
-//! boot, the services and GOOD do not depend on it, and a C6 that never answers costs one short probe every few
-//! seconds. The radio channels and the C6 manager (#734) take the same session.
+//! boot and the services do not depend on it, and a C6 that never answers costs one short probe every few seconds.
+//! GOOD does not wait for the link either; only a trial pair's GOOD waits for the C6 manager's verdict (#734, `c6gate`),
+//! to which the link's HELLO is one input. The radio channels and the C6 manager (#734) take the same session.
 use super::wire::{self, Essl};
 use crate::global::Global;
 use crate::kprintln;

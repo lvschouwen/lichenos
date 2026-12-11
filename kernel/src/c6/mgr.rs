@@ -24,6 +24,7 @@ use crate::timebase::now_us;
 use boot_core::{bootinfo, bootstate as bs, c6, c6img, c6man, c6sel, layout};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::system::LinkState;
+use lichen_kcore::c6gate::{self, Gate};
 use lichen_kcore::c6mgr::{self, record, Action, Event, Ident, Manager, Rescue, Target};
 use lichen_kcore::c6rom::Part;
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
@@ -88,7 +89,10 @@ pub(super) fn step() {
             match start() {
                 Ok(w) => WORK.store(w as *mut Work as usize, Relaxed),
                 Err(Later) => {}
-                Err(Never) => WORK.store(FAILED, Relaxed),
+                Err(Never) => {
+                    WORK.store(FAILED, Relaxed);
+                    publish(Gate::Closed(c6gate::Closed::NoManager));
+                }
             }
             return;
         }
@@ -112,6 +116,21 @@ pub(super) fn step() {
         runtime(w, now);
     }
     show(w);
+    if super::GATE.load(Relaxed) == Gate::Wait.code() {
+        publish(w.s.mgr.gate());
+    }
+}
+
+/// The GOOD gate's verdict, once: the first verdict at rest stands for the boot (the GOOD step after it moves the
+/// manager again).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn publish(g: Gate) {
+    match g {
+        Gate::Wait => {}
+        Gate::Open => kprintln!("c6mgr: good gate open"),
+        Gate::Closed(c) => kprintln!("c6mgr: good gate closed: {}", c.name()),
+    }
+    super::GATE.store(g.code(), Relaxed);
 }
 
 /// Why `start` has no Work yet: try again next pass (PSRAM not ready, or the block still waits for its scrub), or

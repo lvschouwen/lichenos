@@ -53,7 +53,11 @@ follows once the bootstate record says the booted P4 slot is GOOD for this image
 never in reset (EN is the keyboard controller's reset too). Console: `c6mgr: target ...`, `c6mgr: > <action>` per
 action, the `c6mgr state=...` diag line at rest, `c6: on c6rec, the recovery image (no radio)`. A build with
 `LICHEN_C6_MGR_REPORT=1` runs every check and stops before the first write or hold (`c6mgr: report-only, stop before
-...`), releasing the C6. Not yet: the C6 check as part of the P4's own GOOD gate (#734 open question), images from #640.
+...`), releasing the C6. The P4's GOOD gate (decision (A), `lichen_kcore::c6gate`): a trial boot of a slot with a C6
+manifest writes GOOD only after the manager, at rest, has seen the paired image prove itself (fw_id and link major by
+HELLO, or by an ID line not from a watchdog reset; not c6rec, not hung); held, unchecked, another image, or no verdict
+within 90 s gives no GOOD (`kernel: GOOD withheld for this trial: ...`) and the stage rolls the pair back. Non-trial
+boots and slots without a manifest never wait for the C6. Not yet: full images from #640.
 
 ## RAM (HP SRAM 0x40800000..0x40880000)
 
@@ -250,7 +254,8 @@ clears status and notifies it.
 - **One SDMMC host, two slots** (`kernel/src/sdhost.rs`): slot 0 is the SD card, slot 1 the C6. Both run only from the
   serve loop, one whole transaction at a time. The C6 slot is held to 40 MHz, from the same PLL as the card's.
 - **Nothing waits for the C6.** The card init is stepped (`sdio::Probe`); a C6 that does not answer is probed again after
-  0.7 s, doubling to 11 s. Boot, the services and GOOD do not depend on the link, and it never touches the C6's EN line.
+  0.7 s, doubling to 11 s. Boot and the services do not depend on the link, and it never touches the C6's EN line. GOOD
+  waits for the C6 only on a trial boot of a slot with a C6 manifest, for the manager's verdict (see the manager below).
 - **Bounds on a C6 that goes bad while up:** one failed command (50 ms) or data phase (250 ms floor) in a pass, then the
   card is enumerated again by steps. A controller whose own reset fails is dead for both slots, as before.
 - **Backlight** is the first channel in use: the wanted levels are sent when they change and again after every link

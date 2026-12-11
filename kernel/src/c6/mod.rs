@@ -58,6 +58,30 @@ pub fn mgr_poll() {
     let _ = mgr_cold();
 }
 
+/// The C6 manager's GOOD gate verdict (`lichen_kcore::c6gate::Gate::code`), published by the cold manager, read by
+/// `good_gate`. 0 (Wait) until it comes to rest.
+#[cfg(feature = "c6-mgr")]
+static GATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// May the P4 write GOOD, as far as the C6 goes (#734, decision (A)): a trial boot of a slot with a C6 manifest waits
+/// for the manager's verdict, bounded by `c6gate::GATE_MS`; any other boot, and any image without the manager, never
+/// waits for the C6. Resident and small: health's GOOD path calls it every pass while a GOOD is due.
+#[cfg_attr(feature = "health-bench", allow(dead_code))] // its GOOD is a dry run without the gate
+pub fn good_gate(now_ms: u64) -> lichen_kcore::c6gate::Gate {
+    #[cfg(feature = "c6-mgr")]
+    {
+        use lichen_kcore::c6gate::{decide, Gate};
+        let trial = crate::bootstate::booted().is_some_and(|i| i.flags & boot_core::bootinfo::FLAG_TRIAL != 0);
+        let mgr = Gate::from_code(GATE.load(core::sync::atomic::Ordering::Relaxed));
+        decide(trial, !MANIFEST.is_empty(), mgr, now_ms)
+    }
+    #[cfg(not(feature = "c6-mgr"))]
+    {
+        let _ = now_ms;
+        lichen_kcore::c6gate::Gate::Open
+    }
+}
+
 /// The C6 boots its own flash image, which lights the backlight (GPIO15, 30 %) as its first action, before any P4
 /// traffic (display-spec 1c; owner decision (a), 2026-12-03). Its radio services idle until the P4 configures them,
 /// which this kernel never does. The same release and rows as the check images.
@@ -69,7 +93,8 @@ pub fn boot_release() {
 }
 
 /// Release after a power-on, pulse after any other P4 reset (#818): a C6 left in ROM download mode or stuck by a bench
-/// step only comes back through EN. Never waits on the C6 (not a GOOD dependency); the pulse itself is ~100 ms.
+/// step only comes back through EN. Never waits on the C6 (only a trial pair's GOOD does, through the manager's verdict,
+/// `good_gate`); the pulse itself is ~100 ms.
 pub fn start() {
     match lichen_kcore::c6boot::start(hw::c6::p4_reset_reason()) {
         lichen_kcore::c6boot::Start::Release => hw::c6::release(),

@@ -1,7 +1,7 @@
 //! How prod boot starts the C6 (#818): the level-only release is right only when the whole chip just powered on, so
 //! the C6 is still in reset or booting its own flash. After any other P4 reset the C6 may be in ROM download mode or
 //! stuck (a bench step), and only an EN pulse brings it back to its own flash (backlight PWM and the TCA8418 depend
-//! on it). Never waits on the C6: it is not a GOOD dependency.
+//! on it). Never waits on the C6. (Only a trial pair's GOOD depends on the C6, through the manager's verdict: `c6gate`.)
 
 /// `soc/reset_reasons.h`: the chip power-on reset (ROM `rtc_get_reset_reason`).
 pub const RESET_CHIP_POWER_ON: u32 = 1;

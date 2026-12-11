@@ -308,3 +308,55 @@ fn a_rescue_with_the_targets_identity_is_refused() {
     let _ = m.start(Ok(target(0)), Some(rescue(0)), false);
     assert_eq!(m.rescue().map(|r| r.fw_id), Some(R));
 }
+
+/// Decision (A): the P4 GOOD gate. A trial pair passes only when its C6 image proved itself at rest; the c6rec image,
+/// a hung image, a hold, an unchecked release and a check still running give no GOOD (the stage then rolls back).
+#[test]
+fn the_good_gate_opens_only_on_the_proven_pair() {
+    use crate::c6gate::{Closed, Gate};
+    let gate = |s: &mut Sim| boot(s, false).0.gate();
+    // the pass paths: HELLO, the ID line, a selector flip confirmed by HELLO
+    let mut s = Sim::new(Cell::Whole(T), Cell::Whole(O), Some(0), 0);
+    assert_eq!(gate(&mut s), Gate::Open, "hello");
+    s.hello_ok = false;
+    assert_eq!(gate(&mut s), Gate::Open, "uart");
+    let mut s = Sim::new(Cell::Whole(O), Cell::Whole(T), Some(0), 1);
+    assert_eq!(gate(&mut s), Gate::Open, "flipped and confirmed");
+    // the roll-back paths
+    let mut s = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 1);
+    assert_eq!(gate(&mut s), Gate::Closed(Closed::Rescue));
+    let mut s = Sim::new(Cell::Whole(T), Cell::Erased, Some(0), 0);
+    s.hung = true;
+    assert_eq!(gate(&mut s), Gate::Closed(Closed::Hung));
+    let mut s = Sim::new(Cell::Whole(T), Cell::Erased, Some(0), 0);
+    (s.hello_ok, s.watchdog) = (false, true);
+    assert_eq!(gate(&mut s), Gate::Closed(Closed::Hung), "an ID line from a watchdog reset proves nothing");
+    let mut s = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 1);
+    s.write_fail_left = u32::MAX;
+    assert_eq!(gate(&mut s), Gate::Closed(Closed::Held));
+    let mut s = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 1);
+    s.secured = true;
+    assert_eq!(gate(&mut s), Gate::Closed(Closed::Unchecked));
+    // no manifest: the C6 is no condition
+    let mut s = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 0);
+    s.no_manifest = true;
+    assert_eq!(gate(&mut s), Gate::Open);
+}
+
+/// Before the manager comes to rest the gate waits, at every step of a boot check (the bound is `c6gate::decide`'s).
+#[test]
+fn the_good_gate_waits_while_the_manager_works() {
+    use crate::c6gate::Gate;
+    let mut s = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 1);
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    let mut a = s.start(&mut m);
+    let mut steps = 0;
+    while !matches!(a, Action::Idle | Action::Hold) {
+        assert_eq!(m.gate(), Gate::Wait, "at {a:?}");
+        a = m.next(exec(&mut s, a).unwrap());
+        steps += 1;
+        assert!(steps < MAX);
+    }
+    assert_ne!(m.gate(), Gate::Wait, "a verdict at rest");
+}
