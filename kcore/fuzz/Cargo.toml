@@ -1,0 +1,39 @@
+# Fuzz targets for the kernel's pure parsers (#810): cargo-fuzz, nightly, host only. Its own workspace: nothing here is part
+# of the gate or an image, and libfuzzer-sys is a build tool (its bundled libFuzzer is NCSA/Apache, not shipped).
+# Run: tools/fuzz.sh <target|all> <seconds>
+[package]
+name = "lichen-kcore-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lichen-kcore = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "elf_install"
+path = "fuzz_targets/elf_install.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "apppkg"
+path = "fuzz_targets/apppkg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "updsig"
+path = "fuzz_targets/updsig.rs"
+test = false
+doc = false
+bench = false

@@ -98,7 +98,7 @@ if [ -n "$fuzz" ]; then
     if [ -x tools/fuzz.sh ]; then
       if tools/fuzz.sh all "$fuzz" >>"$log" 2>&1; then fuzz_note=" fuzz ${fuzz}s ok"; else fuzz_note=" fuzz FAIL"; failed+=(fuzz); fi
     else
-      fuzz_note=" fuzz skipped (no tools/fuzz.sh yet, #810)"
+      fuzz_note=" fuzz skipped (no tools/fuzz.sh)"
     fi
   else
     fuzz_note=" fuzz skipped (busy)"
