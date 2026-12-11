@@ -8,7 +8,7 @@
 //!
 //! `c6 up s=<uptime s> fw=<8 hex> rst=<reset reason> cpu=<MHz measured> load=<%> flash=<qio|dio><MHz>
 //!  sram_static=<B> sw=<switches> pre=<preemptions> wdt_miss=<ticks MWDT0 was not fed> wd_resets=<watchdog resets
-//!  before this boot> stray=<stray interrupts> [heap_free=<B> heap_min=<B> heap_big=<B>] stack_free=<B>,<B>,...
+//!  before this boot> stray=<stray interrupts> [heap_free=<B> heap_min=<B> [heap_big=<B>]] stack_free=<B>,<B>,...
 //!  guards=<stacks guarded|fail-<why>> [<key>=<n> ...]`
 //!
 //! The optional tail is a subsystem's counters (`Snapshot::tail`; the SDIO slave's `sd_*`, #736), appended last.
@@ -17,12 +17,13 @@
 
 use boot_core::console::Console;
 
-/// The heap's numbers (low-water mark and largest free block); none until the C6 has a heap.
+/// The heap's numbers (low-water mark and largest free block); none until the C6 has a heap. `largest` is `None` when
+/// the allocator cannot tell (esp-alloc 0.11 reports free and peak use, not its largest block, #735): left out, not guessed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Heap {
     pub free: u32,
     pub min_free: u32,
-    pub largest: u32,
+    pub largest: Option<u32>,
 }
 
 /// What the PMP stack guards came to at start (#754): how many stacks are guarded, or why the plan was refused (then
@@ -116,9 +117,11 @@ pub fn write_line<C: Console>(c: &mut C, s: &Snapshot) {
         c.dec(v);
     }
     if let Some(h) = s.heap {
-        for (k, v) in [(" heap_free=", h.free), (" heap_min=", h.min_free), (" heap_big=", h.largest)] {
-            c.puts(k);
-            c.dec(v);
+        for (k, v) in [(" heap_free=", Some(h.free)), (" heap_min=", Some(h.min_free)), (" heap_big=", h.largest)] {
+            if let Some(v) = v {
+                c.puts(k);
+                c.dec(v);
+            }
         }
     }
     c.puts(" stack_free=");
@@ -258,9 +261,18 @@ mod tests {
         let s = Snapshot { stack_free: &[], ..Default::default() };
         let l = line(&s);
         assert!(!l.contains("rst=") && !l.contains("flash=") && !l.contains("heap"), "{l}");
-        let h =
-            Snapshot { heap: Some(Heap { free: 1, min_free: 2, largest: 3 }), stack_free: &[], ..Default::default() };
+        let h = Snapshot {
+            heap: Some(Heap { free: 1, min_free: 2, largest: Some(3) }),
+            stack_free: &[],
+            ..Default::default()
+        };
         assert!(line(&h).contains(" heap_free=1 heap_min=2 heap_big=3 stack_free=\n"));
+        let no_big = Snapshot {
+            heap: Some(Heap { free: 1, min_free: 2, largest: None }),
+            stack_free: &[],
+            ..Default::default()
+        };
+        assert!(line(&no_big).contains(" heap_free=1 heap_min=2 stack_free=\n"), "{}", line(&no_big));
     }
 
     #[test]
@@ -293,7 +305,7 @@ mod tests {
             wdt_miss: u32::MAX,
             wd_resets: u32::MAX,
             stray: u32::MAX,
-            heap: Some(Heap { free: u32::MAX, min_free: u32::MAX, largest: u32::MAX }),
+            heap: Some(Heap { free: u32::MAX, min_free: u32::MAX, largest: Some(u32::MAX) }),
             stack_free: &stacks,
             guards: Some(Guards::Installed(u32::MAX)),
             tail: &[("abcdefghij", u32::MAX); TAIL_MAX],

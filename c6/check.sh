@@ -52,16 +52,17 @@ grep -q '    beqz t0, access_fault' kernel/src/start.S && grep -q 'call k_access
   { echo "trap_common lost its access-fault fast path (#754)" >&2; exit 1; }
 # mtvec is vectored: CPU interrupt n enters at trap_vectors + 4n, so the table is 32 four-byte jumps (norvc)
 dis=$("$SYSROOT_BIN/llvm-objdump" -d "$ELF") # whole, in a variable: an early-exiting reader would SIGPIPE it (pipefail)
+nm=$("$SYSROOT_BIN/llvm-nm" "$ELF") # the same for the symbol table (with the radio it outgrows the pipe buffer)
 vec=$(awk '/<trap_vectors>:/{on=1;next} on&&/^$/{exit} on' <<<"$dis")
 [ "$(grep -c 'j[[:space:]].*<trap_common>' <<<"$vec")" -eq 32 ] && [ "$(awk '{print $2}' <<<"$vec" | awk 'length($0)!=8' | wc -l)" -eq 0 ] ||
   { echo "trap_vectors is not 32 four-byte jumps to trap_common" >&2; exit 1; }
-"$SYSROOT_BIN/llvm-nm" "$ELF" | grep -q ' T trap_vectors$' || { echo "no trap_vectors" >&2; exit 1; }
-[ $((0x$("$SYSROOT_BIN/llvm-nm" "$ELF" | awk '$3=="trap_vectors"{print $1}') % 256)) -eq 0 ] || { echo "trap_vectors is not 256-aligned" >&2; exit 1; }
+grep -q ' T trap_vectors$' <<<"$nm" || { echo "no trap_vectors" >&2; exit 1; }
+[ $((0x$(awk '$3=="trap_vectors"{print $1}' <<<"$nm") % 256)) -eq 0 ] || { echo "trap_vectors is not 256-aligned" >&2; exit 1; }
 echo "trap vectors: 32 x 4 B, 256-aligned"
 # k_trap returns into k_resume by falling through: the instruction after `call k_trap` must be k_resume's first
 # (bench 2026-12-08: a block placed between them turned every trap's return into a fault report)
 kt_call=$(awk '/<trap_common>:/{on=1} on&&/jalr.*<k_trap>/{sub(":", "", $1); print $1; exit}' <<<"$dis")
-kr=$("$SYSROOT_BIN/llvm-nm" "$ELF" | awk '$3=="k_resume"{print $1}')
+kr=$(awk '$3=="k_resume"{print $1}' <<<"$nm")
 kt_next=$(printf '%08x' $((0x${kt_call:-0} + 4)))
 [ -n "$kt_call" ] && [ -n "$kr" ] && [ "$kt_next" = "$kr" ] ||
   { echo "the instruction after call k_trap ($kt_next) is not k_resume ($kr)" >&2; exit 1; }
@@ -78,13 +79,12 @@ for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin targ
 done
 # what must run before the cache is mapped or on every trap stays in SRAM: the entry, the vectors and the trap path
 # (a latency choice for k_trap and k_access_fault, see link.ld; their non-inlined callees are in flash)
-nm=$("$SYSROOT_BIN/llvm-nm" "$ELF")
-for sym in _start trap_vectors trap_common k_resume k_trap k_access_fault; do
+for sym in lichen_start trap_vectors trap_common k_resume k_trap k_access_fault; do
   a=$(awk -v s="$sym" '$3==s{print $1}' <<<"$nm")
   [ -n "$a" ] && [ $((0x$a)) -ge $((0x40800000)) ] && [ $((0x$a)) -lt $((0x4086E610)) ] ||
     { echo "$sym is not in the SRAM window (0x${a:-none})" >&2; exit 1; }
 done
-echo "sram: _start, trap_vectors, trap_common, k_resume, k_trap, k_access_fault"
+echo "sram: lichen_start, trap_vectors, trap_common, k_resume, k_trap, k_access_fault"
 HDR=$(od -An -tx1 -j2 -N2 "$OUT" | tr -d ' ')
 [ "$HDR" = 0230 ] || { echo "C6 kernel header bytes 2-3 are $HDR, want 0230" >&2; exit 1; }
 grep -q 'RAM (rwx) : ORIGIN = 0x40800000, LENGTH = 0x6E610' kernel/link.ld &&

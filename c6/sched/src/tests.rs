@@ -356,3 +356,24 @@ fn a_notify_from_an_interrupt_preempts_a_lower_thread_at_once() {
     s.wait(10, 7, None);
     assert_eq!(s.schedule(false), Some((io, work)));
 }
+
+/// esp-radio deletes and re-creates wait queues (#735): a notify kept for a deleted queue must not wake the next
+/// owner of its id, and ids above 63 work like the low ones (the kept-notify set is 128 bits wide).
+#[test]
+fn forgetting_a_queue_drops_its_kept_notify_and_high_ids_keep_theirs() {
+    let mut s = Sched::new();
+    let a = s.spawn(2).unwrap();
+    s.schedule(false);
+    let high = MAX_QUEUES - 1;
+    assert_eq!(s.notify(high), None);
+    assert_eq!(s.notify(9), None);
+    s.forget(9);
+    s.wait(0, 9, None);
+    s.schedule(false);
+    assert!(matches!(s.state(a), State::Waiting { queue: 9, .. }), "the forgotten notify is gone");
+    assert_eq!(s.notify(9), Some(true));
+    s.schedule(true);
+    s.wait(0, high, None);
+    s.schedule(false);
+    assert_eq!(s.state(a), State::Ready, "the kept notify on the highest id turned the wait into a yield");
+}

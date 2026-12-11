@@ -1,4 +1,5 @@
-# C6 kernel entry and traps (#735). From the stage: a0 = boot_core::c6::ENTRY_MAGIC, a1 = the BootInfo bytes, M-mode,
+# C6 kernel entry and traps (#735). The entry is `lichen_start`, not `_start`: esp-hal's `rt` (linked for
+# esp_hal::init only) brings esp-riscv-rt's own `_start`, which link.ld never keeps. From the stage: a0 = boot_core::c6::ENTRY_MAGIC, a1 = the BootInfo bytes, M-mode,
 # interrupts off. Both survive in s0/s1 across the bss clear; kmain gets them unchanged.
 #
 # Traps: mtvec in vectored mode (MODE 1, as IDF's C6 vectors): exceptions land on entry 0, CPU interrupt n on entry
@@ -8,8 +9,8 @@
 # word i the register xi (x2 unused: sp is the frame address + FRAME), word MSTATUS/4 mstatus. threads.rs builds a
 # new thread's first frame with the same constants (passed in as const operands).
 .section .text.start, "ax"
-.global _start
-_start:
+.global lichen_start
+lichen_start:
     csrci mstatus, 8
     la t0, trap_vectors
     ori t0, t0, 1

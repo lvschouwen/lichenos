@@ -8,13 +8,16 @@
 //! the idle thread starves (feature `starve`: the load thread never sleeps, for the bench). If the tick never goes
 //! pending, the kernel says so and stays in the single-threaded loop of the first increment.
 //!
-//! Next (#735): esp-radio's SchedulerImplementation on top of this, the crash record in LP SRAM, the diag channel, XIP
-//! for the radio blobs.
+//! The radio (#735): `esp_hal::init` sets up the clock tree esp-radio reads (our trap entry and scheduler stay), the
+//! heap goes in, and the radio thread brings Wi-Fi up for a passive scan (`radio`).
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod backlight;
 mod hw;
+mod radio;
 mod sdio;
 mod threads;
 mod tick;
@@ -45,6 +48,7 @@ fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {
 extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     let info = boot_info(magic, info_at);
     hw::rwdt_feed();
+    let hal = hal_init();
     // backlight first (v2's rule): the display at 30 % and the keyboard at 10 % from the first thing this kernel does
     backlight::init();
     let mut con = Uart;
@@ -96,6 +100,9 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     con.dec(hw::cache_line_size());
     con.put(b'\n');
     xip_line(&mut con);
+    hal_line(&mut con, hal);
+    // the radio's heap (esp-alloc, owner decision 3): before any thread can allocate
+    esp_alloc::heap_allocator!(size: radio::HEAP_BYTES);
     // read back from the LEDC duty registers, not echoed from the request
     let (d, k) = <backlight::Ledc as lichen_c6_sdio::engine::Backlight>::level(&backlight::Ledc);
     con.puts("c6 backlight: display ");
@@ -181,6 +188,9 @@ static mut LOAD_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 static mut SDIO_STACK: Stack<SDIO_WORDS> = Stack([0; SDIO_WORDS]);
 static mut PING_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+/// The radio thread runs esp-radio's Wi-Fi init (the blob's own setup, deep frames) and the scans.
+const RADIO_WORDS: usize = 2048 + GUARD_WORDS;
+static mut RADIO_STACK: Stack<RADIO_WORDS> = Stack([0; RADIO_WORDS]);
 #[cfg(any(feature = "overflow", feature = "spi1"))]
 static mut SMASH_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 
@@ -275,6 +285,7 @@ fn sched_start(con: &mut Uart) -> ! {
             && threads::spawn(stack(&raw mut SDIO_STACK), "sdio", sdio::thread, Some(4))
                 .map(|t| SDIO_SLOT.store(t.0 as usize, Relaxed))
                 .is_some()
+            && threads::spawn(stack(&raw mut RADIO_STACK), "radio", radio::thread, Some(2)).is_some()
     };
     #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
@@ -332,7 +343,7 @@ fn sched_start(con: &mut Uart) -> ! {
         con.line("c6 sched: FAIL, staying single-threaded (no preemption, no MWDT0)");
         poll_loop(con)
     }
-    con.puts("c6 sched: threads idle/0 load/1 ping/2 pong/2 hb/3 sdio/4, slice ");
+    con.puts("c6 sched: threads idle/0 load/1 ping/2 pong/2 hb/3 sdio/4 radio/2, slice ");
     con.dec(lichen_c6_sched::SLICE_TICKS);
     con.puts(" ms, mwdt0 ");
     con.dec(lichen_c6_sched::wdt::MWDT0_TIMEOUT_MS);
@@ -456,7 +467,7 @@ fn heartbeat() -> ! {
             wdt_miss: watch.missed,
             wd_resets: boot.wd_resets,
             stray,
-            heap: None,
+            heap: Some(radio::heap()),
             stack_free: &stack_free[..n],
             guards: Some(threads::guards()),
             tail: &tail[..tail_n],
@@ -476,21 +487,88 @@ fn heartbeat() -> ! {
         line.puts(" miss=");
         line.dec(IPC_MISSED.load(Relaxed));
         line.put(b'\n');
-        let mut con = Uart;
-        for &c in line.bytes() {
-            con.put(c);
-        }
+        threads::print(line.bytes());
     }
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
     // SAFETY: masks interrupts for good: the tick stops feeding the watchdogs and the chip resets.
     unsafe { core::arch::asm!("csrci mstatus, 8", options(nomem, nostack)) };
     let mut con = Uart;
-    con.line("\nc6 PANIC");
+    // where and why: esp-radio and the blobs' adapter have panics and todo!() paths the bench must be able to name
+    con.puts("\nc6 PANIC ");
+    let _ = core::fmt::write(&mut ConFmt(&mut con), format_args!("{info}"));
+    con.put(b'\n');
     loop {
         // SAFETY: wfi has no memory effect.
         unsafe { core::arch::asm!("wfi") };
     }
+}
+
+struct ConFmt<'a>(&'a mut Uart);
+
+impl core::fmt::Write for ConFmt<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.puts(s);
+        Ok(())
+    }
+}
+
+/// What `hal_init` found and did, for its boot line.
+#[derive(Clone, Copy)]
+struct Hal {
+    mtvec_after: u32,
+    mtvec_ours: u32,
+    gpio_map: u32,
+}
+
+/// `esp_hal::init` at 160 MHz: esp-radio reads the CPU clock from esp-hal's clock tree, which only `init` fills (it
+/// refuses to start below 80 MHz). The runtime part of esp-hal is not used: start.S's trap entry and vectors stay
+/// (owner decision 1A), and are put back if `init` touched mtvec. It also gates unused peripheral clocks (LEDC and
+/// the SDIO slave are enabled again by their own init below), disables the watchdogs (the first tick re-arms them)
+/// and maps the GPIO interrupt to esp-hal's Priority1 line, our Wi-Fi line: moved to the disabled line 31.
+fn hal_init() -> Hal {
+    use esp_hal::clock::CpuClock;
+    let _ = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_160MHz));
+    unsafe extern "C" {
+        static trap_vectors: u8;
+    }
+    let ours = (&raw const trap_vectors as u32) | 1;
+    let after: u32;
+    // SAFETY: reads mtvec, then writes back the kernel's own vector table (vectored mode), interrupts still off.
+    unsafe {
+        core::arch::asm!("csrr {0}, mtvec", out(reg) after, options(nomem, nostack));
+        core::arch::asm!("csrw mtvec, {0}", in(reg) ours, options(nomem, nostack));
+    }
+    const INTMTX: usize = 0x6001_0000;
+    const DISABLED_LINE: u32 = 31;
+    let gpio = INTMTX + 4 * esp_hal::peripherals::Interrupt::GPIO as usize;
+    // SAFETY: the GPIO source's interrupt-matrix map register: read, then pointed at the line nothing enables.
+    let gpio_map = unsafe {
+        let v = core::ptr::read_volatile(gpio as *const u32);
+        core::ptr::write_volatile(gpio as *mut u32, DISABLED_LINE);
+        v
+    };
+    Hal { mtvec_after: after, mtvec_ours: ours, gpio_map }
+}
+
+fn hal_line(con: &mut Uart, h: Hal) {
+    con.puts("c6 hal: esp_hal::init cpu 160 MHz, mtvec ");
+    con.hex32(h.mtvec_after);
+    con.puts(if h.mtvec_after == h.mtvec_ours { " (ours)" } else { " (NOT ours, restored to " });
+    if h.mtvec_after != h.mtvec_ours {
+        con.hex32(h.mtvec_ours);
+        con.put(b')');
+    }
+    con.puts(", gpio irq map ");
+    con.dec(h.gpio_map);
+    con.line(" -> 31");
+}
+
+/// Where link.ld points esp-hal's runtime symbols (DefaultHandler, ExceptionHandler, `main`, ...): none of that code is
+/// kept or run, so reaching this is a bug to name, not to survive.
+#[no_mangle]
+extern "C" fn lichen_rt_unused() -> ! {
+    panic!("c6: esp-hal runtime code reached")
 }

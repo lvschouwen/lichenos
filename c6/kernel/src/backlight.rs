@@ -115,7 +115,9 @@ fn duty_read(n: usize) -> u32 {
 pub fn init() {
     // SAFETY: the LEDC block, its clock selection and the two pads, which nothing else uses.
     unsafe {
-        wr(PCR_LEDC_CONF, rd(PCR_LEDC_CONF) | 1);
+        // clock on and out of reset: esp_hal::init (#735) gated and reset LEDC just before (PCR_LEDC_CLK_EN bit 0,
+        // PCR_LEDC_RST_EN bit 1)
+        wr(PCR_LEDC_CONF, (rd(PCR_LEDC_CONF) & !2) | 1);
         wr(PCR_LEDC_SCLK_CONF, (rd(PCR_LEDC_SCLK_CONF) & !SCLK_SEL_MASK) | SCLK_XTAL | SCLK_EN);
         wr(TIMER0_CONF, T0_RES | (T0_DIV << 5) | T0_PAUSE | T0_RST);
         wr(TIMER0_CONF, T0_RES | (T0_DIV << 5) | T0_PAUSE);

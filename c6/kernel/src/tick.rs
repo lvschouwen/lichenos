@@ -115,10 +115,17 @@ pub fn mask(line: u32) {
 /// priority 2 (above the threshold 1 `init` set), and enable it in the PLIC and in `mie`. The device's own interrupt
 /// enable stays the caller's.
 pub fn route(map_reg: usize, line: u32) {
-    // SAFETY: the matrix map register of one source and the PLIC/mie bits of one free CPU line (the caller passes a
-    // line nothing else uses).
+    // SAFETY: the matrix map register of one source (the caller passes a line nothing else uses).
+    unsafe { wr(map_reg, line) };
+    line_on(line);
+}
+
+/// Make CPU `line` deliverable: level-triggered at priority 2 (above the threshold 1 `init` set), enabled in the PLIC
+/// and in `mie`. The sources mapped to it are someone else's (esp-radio maps the Wi-Fi MAC and PWR interrupts to
+/// esp-hal's Priority1 line itself, #735).
+pub fn line_on(line: u32) {
+    // SAFETY: the PLIC/mie bits of one CPU line the caller owns.
     unsafe {
-        wr(map_reg, line);
         wr(PLIC_TYPE, rd(PLIC_TYPE) & !(1 << line));
         wr(PLIC_PRI0 + 4 * line as usize, 2);
         wr(PLIC_ENABLE, rd(PLIC_ENABLE) | 1 << line);
