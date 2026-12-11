@@ -89,3 +89,4 @@ pub mod trap;
 pub mod tsens;
 pub mod updsig;
 pub mod view;
+pub mod wifipolicy;
