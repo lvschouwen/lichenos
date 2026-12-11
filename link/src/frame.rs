@@ -34,17 +34,23 @@ pub const VERSION_MAJOR: u8 = 1;
 /// Minor 2 (#779): the TIME_REQ and TIME control messages (clock correlation, `timesync`). A minor-1 peer is never
 /// sent one: it would refuse the message and see a gap on every later frame.
 ///
+/// Minor 4 (#637): channel 3 (`Lora`) bodies, see `lora`.
+///
 /// Minor 3 (#870): channel 7 (`Net`, raw Ethernet frames) and one more HELLO credit (channel 7's) after the build id.
 /// A HELLO of minor 3 is 2 bytes longer than a minor-2 one, which a minor-2 peer refuses: the P4 and the C6 are
 /// installed as a pair, so both speak minor 3 or both minor 2. Channel 7 is enabled only when both ends' capability
 /// bitmaps carry bit 7.
-pub const VERSION_MINOR: u8 = 3;
+pub const VERSION_MINOR: u8 = 4;
 /// First minor that understands the minor-1 control messages and the window reserve.
 pub const MINOR_DELTAS: u8 = 1;
 /// First minor that understands TIME_REQ and TIME.
 pub const MINOR_TIME: u8 = 2;
 /// First minor with channel 7 and the extra HELLO credit.
 pub const MINOR_NET: u8 = 3;
+/// First minor whose channel 3 carries the LoRa bodies of [`crate::lora`] (#637): TX with class and priority, TX_ACK, TX_DONE,
+/// RX and the airtime meter's status. The HELLO layout is minor 3's; the bump says what channel 3 means, so the P4 and the
+/// C6 are installed as a pair and an old peer never sees a body it cannot parse.
+pub const MINOR_LORA: u8 = 4;
 /// Number of channels. Numbers are stable and append-only.
 pub const CHANNELS: usize = 8;
 /// Bytes of the header the CRC covers before the payload (everything but the CRC itself).

@@ -17,8 +17,8 @@ little endian. Maximum frame 1536 bytes (three 512-byte SDIO blocks), header 22 
 | off | size | field   | meaning |
 |-----|------|---------|---------|
 | 0   | 1    | major   | protocol major (1). |
-| 1   | 1    | minor   | protocol minor (3); informational for frames, a different minor is accepted (but see HELLO: its length depends on the minor). |
-| 2   | 1    | channel | 0 control, 1 diag, 2 backlight, 3 lora, 4 wifi, 5 hci, 6 image (reserved: it decodes, but its capability bit is never granted), 7 net (minor 3, #870: raw Ethernet frames, see Channel 7). Append-only. |
+| 1   | 1    | minor   | protocol minor (4); informational for frames, a different minor is accepted (but see HELLO: its length depends on the minor). |
+| 2   | 1    | channel | 0 control, 1 diag, 2 backlight, 3 lora (minor 4, #637: see Channel 3), 4 wifi, 5 hci, 6 image (reserved: it decodes, but its capability bit is never granted), 7 net (minor 3, #870: raw Ethernet frames, see Channel 7). Append-only. |
 | 3   | 1    | flags   | reserved, must be 0. |
 | 4   | 2    | length  | payload bytes, at most 1514. |
 | 6   | 2    | session | 0 during the handshake; afterwards a tag derived from both nonces (never 0). |
@@ -211,3 +211,25 @@ delays Wi-Fi control or the radios and still beats diag (aging promotes it after
 Minor-3 compatibility: a minor-3 HELLO is 2 bytes longer (credit7), which a minor-2 peer refuses as `BadControl`. The
 P4 and the C6 are installed as a pair, so both speak minor 3 or both minor 2. The channel is on only when both
 capability bitmaps carry bit 7; the A/B image channel (6) stays reserved.
+
+## Channel 3: LoRa (minor 4, #637)
+
+The C6 owns the SX1262; the P4's apps reach it through the radio service. A channel-3 payload is one message, the first
+byte its kind, fields little endian, no padding, consumed exactly (bytes left over are a refusal). `lora.txt` has the cases.
+
+| kind | name           | direction      | layout after the kind byte |
+|------|----------------|----------------|----------------------------|
+| 1    | TX             | host to device | seq u16, class u8 (0 mesh, 1 bulk), prio u8 (1 message, 2 path, 3 advert), len u8 (1..=255), frame |
+| 2    | AIRTIME_REQ    | host to device | nothing |
+| 0x81 | TX_ACK         | device to host | seq u16, status u8 (0 queued; 1 policy, 2 airtime, 3 busy, 4 off, 5 too long) |
+| 0x82 | TX_DONE        | device to host | seq u16, airtime_us u32 (what the meter charged) |
+| 0x83 | RX             | device to host | rssi i16 dBm, snr_q4 i8, len u8 (1..=255), frame |
+| 0x84 | AIRTIME_STATUS | device to host | state u8 (0 off, 1 ready, 2 fault), region_cap_pm u16, window_s u16, class 0 (used_ms u32, left_ms u32), class 1 (used_ms u32, left_ms u32): 22 bytes with the kind |
+
+The device decides: a TX out of policy (unknown class or priority, bulk while it is off, an empty or oversize frame) is
+refused whatever the host checked, a frame that does not fit the airtime left is refused before it is queued, a full queue
+is `busy`, a radio that is off (airplane mode) is `off`. Class 0, ordinary mesh traffic, is never starved by class 1, the
+bulk class an OTA transfer would use. The device sends AIRTIME_STATUS on AIRTIME_REQ and after every TX_DONE.
+
+Minor-4 compatibility: the HELLO layout is minor 3's; the bump says what channel 3 carries. The P4 and the C6 are
+installed as a pair, so both speak minor 4 (or both an older minor, where channel 3 stays off). Transmit order is unchanged.

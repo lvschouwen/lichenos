@@ -658,6 +658,90 @@ fn net_vectors_are_byte_stable_and_decode_as_written() {
     }
 }
 
+fn describe_lora(p: &[u8]) -> String {
+    use lichen_link::lora::{Event, Request};
+    // a body is judged as the receiving end would: kinds below 0x80 are host requests, the others device events
+    if p.first().is_some_and(|k| *k < 0x80) {
+        match Request::decode(p) {
+            Ok(Request::Tx { seq, class, prio, frame }) => format!("TX seq={seq} class={class:?} prio={prio:?} frame={}", frame.len()),
+            Ok(Request::AirtimeReq) => "AIRTIME_REQ".into(),
+            Err(e) => format!("refuse {e:?}"),
+        }
+    } else {
+        match Event::decode(p) {
+            Ok(Event::TxAck { seq, status }) => format!("TX_ACK seq={seq} {status:?}"),
+            Ok(Event::TxDone { seq, airtime_us }) => format!("TX_DONE seq={seq} airtime_us={airtime_us}"),
+            Ok(Event::Rx { rssi_dbm, snr_q4, frame }) => format!("RX rssi={rssi_dbm} snr_q4={snr_q4} frame={}", frame.len()),
+            Ok(Event::Airtime(a)) => format!(
+                "AIRTIME_STATUS {:?} cap_pm={} window_s={} mesh={}/{} bulk={}/{}",
+                a.state, a.region_cap_pm, a.window_s, a.mesh.used_ms, a.mesh.left_ms, a.bulk.used_ms, a.bulk.left_ms
+            ),
+            Err(e) => format!("refuse {e:?}"),
+        }
+    }
+}
+
+#[test]
+fn lora_vectors_are_byte_stable_and_decode_as_written() {
+    use lichen_link::lora::*;
+    let enc_r = |r: Request| {
+        let mut b = [0u8; BODY_MAX];
+        let n = r.encode(&mut b).unwrap();
+        b[..n].to_vec()
+    };
+    let enc_e = |e: Event| {
+        let mut b = [0u8; BODY_MAX];
+        let n = e.encode(&mut b).unwrap();
+        b[..n].to_vec()
+    };
+    let frame = [0x11u8, 0x00, 0xAA, 0xBB, 0xCC];
+    let big = [0x5Au8; FRAME_MAX];
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("tx-mesh-message", enc_r(Request::Tx { seq: 1, class: Class::Mesh, prio: Prio::Message, frame: &frame })),
+        ("tx-bulk-advert", enc_r(Request::Tx { seq: 0xFFFE, class: Class::Bulk, prio: Prio::Advert, frame: &frame })),
+        ("tx-max-frame", enc_r(Request::Tx { seq: 2, class: Class::Mesh, prio: Prio::Path, frame: &big })),
+        ("airtime-req", enc_r(Request::AirtimeReq)),
+        ("tx-ack-queued", enc_e(Event::TxAck { seq: 1, status: Ok(()) })),
+        ("tx-ack-airtime", enc_e(Event::TxAck { seq: 2, status: Err(TxRefusal::Airtime) })),
+        ("tx-ack-policy", enc_e(Event::TxAck { seq: 3, status: Err(TxRefusal::Policy) })),
+        ("tx-done", enc_e(Event::TxDone { seq: 1, airtime_us: 195_072 })),
+        ("rx", enc_e(Event::Rx { rssi_dbm: -97, snr_q4: -12, frame: &frame })),
+        (
+            "airtime-status",
+            enc_e(Event::Airtime(AirtimeStatus {
+                state: RadioState::Ready,
+                region_cap_pm: 100,
+                window_s: 3600,
+                mesh: ClassAirtime { used_ms: 1200, left_ms: 34_800 },
+                bulk: ClassAirtime { used_ms: 0, left_ms: 0 },
+            })),
+        ),
+        ("empty", vec![]),
+        ("unknown-kind", vec![9]),
+        ("tx-short", vec![1, 0, 0, 0, 1]),
+        ("tx-length-disagrees", vec![1, 0, 0, 0, 1, 3, 1, 2]),
+        ("tx-trailing-byte", vec![1, 0, 0, 0, 1, 1, 1, 2]),
+        ("tx-empty-frame", vec![1, 0, 0, 0, 1, 0]),
+        ("tx-bad-class", vec![1, 0, 0, 2, 1, 1, 9]),
+        ("tx-bad-prio", vec![1, 0, 0, 0, 4, 1, 9]),
+        ("tx-ack-unknown-status", vec![0x81, 1, 0, 9]),
+        ("rx-empty-frame", vec![0x83, 0, 0, 0, 0]),
+    ];
+    let hexed = |b: &[u8]| if b.len() > 24 { format!("{}...({} bytes)", hex(&b[..8]), b.len()) } else { hex(b) };
+    let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_lora(b))).collect();
+    check(
+        "lora.txt",
+        &render(
+            "name | channel 3 payload hex (long frames: first bytes and length) | expected (see README.md)",
+            lines,
+        ),
+    );
+    for (n, b) in &cases {
+        let want = data_lines("lora.txt").into_iter().find(|l| l.starts_with(&format!("{n} | "))).unwrap();
+        assert!(want.ends_with(&describe_lora(b)), "{n}");
+    }
+}
+
 #[test]
 fn constants_match_the_readme() {
     assert_eq!((HEADER_LEN, CHANNELS), (22, 8));
