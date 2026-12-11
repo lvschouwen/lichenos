@@ -43,7 +43,7 @@ fn req_op(r: &Request<'_>) -> u16 {
 }
 
 fn dual() -> (Lab, Server) {
-    let pc = PeerCfg { rdnss: Some(REMOTE6), dns: names(), ..PeerCfg::default() };
+    let pc = PeerCfg { rdnss: Some(REMOTE6), dns: names(), ntp: std::vec![192, 0, 2, 123], ..PeerCfg::default() };
     let mut l = lab(pc, V4Mode::Dhcp, true);
     // the lab registers two owners of its own; the server manages its own slots from empty
     l.net.release_owner(APP);
@@ -155,11 +155,21 @@ fn udp_over_the_abi_with_nonblocking_receive() {
 }
 
 #[test]
+fn the_ntp_servers_the_network_offered_come_over_the_abi() {
+    let (mut l, mut srv) = dual();
+    let mut c = Client::new(7, 0);
+    let mut b = [0u8; MSG_MAX];
+    let Ok(Reply::NtpServers(n)) = c.call(&mut l, &mut srv, &Request::NtpServers, &mut b) else { panic!() };
+    assert_eq!(n, [Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 123))), None, None, None]);
+}
+
+#[test]
 fn every_op_is_refused_without_the_capability_and_listening_needs_its_own() {
     let (mut l, mut srv) = dual();
     let mut none = Client::new(8, 0);
     assert!(rpc!(none, l, srv, Request::Info).is_ok(), "status needs nothing");
     assert!(rpc!(none, l, srv, Request::Addrs).is_ok());
+    assert!(rpc!(none, l, srv, Request::NtpServers).is_ok());
     for r in [
         Request::Open { kind: wire::SockKind::Tcp, family: wire::Family::Any },
         Request::Connect { sock: 1, addr: IpAddr::V4(REMOTE4), port: 7 },

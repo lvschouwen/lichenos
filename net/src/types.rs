@@ -206,6 +206,8 @@ pub struct Status {
     pub global6: Option<(Ipv6Addr, u8)>,
     pub dad: Dad,
     pub dns: AddrList,
+    /// NTP servers the network offered by DHCP (option 42); empty when none or on a static address (#872).
+    pub ntp: AddrList,
     /// The scope id of link-local destinations: this stack has one interface.
     pub scope_id: u32,
 }

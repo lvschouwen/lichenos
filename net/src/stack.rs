@@ -67,6 +67,25 @@ pub(crate) enum Phase {
     Running,
 }
 
+/// Options the DHCP client asks for: subnet mask, router, DNS servers and NTP servers.
+const DHCP_REQUEST: &[u8] = &[1, 3, 6, NTP_OPTION];
+const NTP_OPTION: u8 = 42;
+
+/// The NTP servers of a DHCP reply (option 42: a list of IPv4 addresses). Whole addresses only, and only ones a client
+/// can use: not unspecified, loopback, multicast or broadcast.
+fn ntp_servers(p: &smoltcp::wire::DhcpPacket<&[u8]>) -> AddrList {
+    let mut l = AddrList::new();
+    for o in p.options().filter(|o| o.kind == NTP_OPTION) {
+        for q in o.data.as_chunks::<4>().0 {
+            let a = Ipv4Addr::from(*q);
+            if !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast()) {
+                l.push(IpAddr::V4(a));
+            }
+        }
+    }
+    l
+}
+
 pub struct NetStack<'a, L: Link> {
     pub(crate) cfg: Config,
     pub(crate) dev: Dev<L>,
@@ -88,6 +107,7 @@ pub struct NetStack<'a, L: Link> {
     pub(crate) eph: u16,
     gateway4: Option<Ipv4Addr>,
     dhcp_dns: Option<Ipv4Addr>,
+    dhcp_ntp: AddrList,
     dns_applied: AddrList,
     /// How often the link went down under live state (tests and diagnostics).
     pub link_losses: u32,
@@ -108,7 +128,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             return Err(crate::types::Error::NoSlot);
         }
         let Buffers { tcp_rx, tcp_tx, udp_rx, udp_tx } = Buffers::carve(arena, class)?;
-        let Aux { udp_rx_meta, udp_tx_meta, dns_q } = aux;
+        let Aux { udp_rx_meta, udp_tx_meta, dns_q, dhcp_rx } = aux;
         let mut sockets = SocketSet::new(slots);
         let mut tcp_bufs = tcp_rx.into_iter().zip(tcp_tx);
         let tcp_h = core::array::from_fn(|i| {
@@ -126,7 +146,13 @@ impl<'a, L: Link> NetStack<'a, L> {
             })
         });
         let dns_h = sockets.add(dns::Socket::new(&[], &mut dns_q[..]));
-        let dhcp_h = (cfg.ipv4 == V4Mode::Dhcp).then(|| sockets.add(dhcpv4::Socket::new()));
+        let dhcp_h = (cfg.ipv4 == V4Mode::Dhcp).then(|| {
+            let mut d = dhcpv4::Socket::new();
+            // option 42 is not in smoltcp's own list; the kept reply lets `step_dhcp` read it
+            d.set_parameter_request_list(DHCP_REQUEST);
+            d.set_receive_packet_buffer(&mut dhcp_rx[..]);
+            sockets.add(d)
+        });
         let eph = 49152 + (cfg.seed % 16000) as u16;
         Ok(NetStack {
             dev: Dev::new(link, cfg.mac),
@@ -149,6 +175,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             eph,
             gateway4: None,
             dhcp_dns: None,
+            dhcp_ntp: AddrList::new(),
             dns_applied: AddrList::new(),
             link_losses: 0,
         })
@@ -196,6 +223,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             global6: None,
             dad: self.dad,
             dns: self.dns_applied,
+            ntp: self.dhcp_ntp,
             scope_id: crate::LINK_SCOPE,
         };
         for c in self.iface.iter().flat_map(|i| i.ip_addrs()) {
@@ -273,6 +301,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             V4Mode::Static { gateway, .. } => gateway,
             _ => None,
         };
+        self.dhcp_ntp = AddrList::new();
         self.dhcp_dns = match self.cfg.ipv4 {
             V4Mode::Static { dns, .. } => dns,
             _ => None,
@@ -294,6 +323,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.dev.rdnss = Default::default();
         self.gateway4 = None;
         self.dhcp_dns = None;
+        self.dhcp_ntp = AddrList::new();
         self.dns_applied = AddrList::new();
         self.sockets.get_mut::<dns::Socket>(self.dns_h).update_servers(&[]);
         self.abort_all_for_link_loss();
@@ -334,12 +364,14 @@ impl<'a, L: Link> NetStack<'a, L> {
                 }
                 self.gateway4 = c.router;
                 self.dhcp_dns = c.dns_servers.first().copied();
+                self.dhcp_ntp = c.packet.as_ref().map_or_else(AddrList::new, ntp_servers);
             }
             Some(dhcpv4::Event::Deconfigured) => {
                 iface.update_ip_addrs(|a| a.retain(|x| !matches!(x, IpCidr::Ipv4(_))));
                 iface.routes_mut().remove_default_ipv4_route();
                 self.gateway4 = None;
                 self.dhcp_dns = None;
+                self.dhcp_ntp = AddrList::new();
             }
             None => {}
         }
