@@ -179,7 +179,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.extend([".text.*12lichen_kcore4p4up*", ".text.*12lichen_kcore7p4upcmd*", ".text.*9boot_core9slotwrite*"]);
         // #866: the update's signature check (kcore `updsig`) and the Ed25519 code and tables it runs (the crate's verify
         // path is large even built for size), reached from the cold update code only
-        g.extend([".text.*12lichen_kcore6updsig*", ".text.*15ed25519_compact*", ".rodata.*15ed25519_compact*"]);
+        // The crate's own items carry a path after its name (`15ed25519_compact9edwards...`); a shared core generic that this crate happened
+        // to instantiate first ends in the bare suffix (`<&u8 as Debug>::fmt`), and resident formatting uses it: it must stay resident.
+        g.extend([".text.*12lichen_kcore6updsig*", ".text.*15ed25519_compact[1-9]*", ".rodata.*15ed25519_compact[1-9]*"]);
         // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
         // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
         if has("SYS_DEV") {
