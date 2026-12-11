@@ -4017,7 +4017,7 @@ libpp.a  (Apache-2.0)
     sha256: 4be44aeb1df591f15ca711fa09ffb9c39cb3f46b139545c9043bbc40fa31f0d6
 libprintf.a  (MIT OR Apache-2.0)
     from: esp-wifi-sys-esp32c6 0.3.0, libs/libprintf.a
-    upstream: esp-wifi-sys build of printf.c for the blobs' log calls (the crate's terms; the source is not in the crate)
+    upstream: esp-wifi-sys build of a printf.c for the blobs' log calls; source and licence NOT independently verified (the source is not in the crate; licence taken from the crate's declaration)
     sha256: 5bcc597df5323744b9f4b3f549bd5b07e68616fc17ff15582fa8470bc506e796
 libregulatory.a  (Apache-2.0)
     from: esp-wifi-sys-esp32c6 0.3.0, libs/libregulatory.a

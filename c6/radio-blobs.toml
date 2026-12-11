@@ -96,7 +96,7 @@ path = "libs/libprintf.a"
 sha256 = "5bcc597df5323744b9f4b3f549bd5b07e68616fc17ff15582fa8470bc506e796"
 shipped = true
 licence = "MIT OR Apache-2.0"
-upstream = "esp-wifi-sys build of printf.c for the blobs' log calls (the crate's terms; the source is not in the crate)"
+upstream = "esp-wifi-sys build of a printf.c for the blobs' log calls; source and licence NOT independently verified (the source is not in the crate; licence taken from the crate's declaration)"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
