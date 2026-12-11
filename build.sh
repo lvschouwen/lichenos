@@ -42,6 +42,8 @@
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
+# #853: target dirs may be links into RAM: repair them after a reboot and keep the limits, once per outermost run
+if [ -z "${LICHEN_RAM_GUARDED:-}" ]; then tools/ram-target.sh --guard .; export LICHEN_RAM_GUARDED=1; fi
 PLAT=${1:-qemu-virt}
 TARGET=riscv32imac-unknown-none-elf
 OUT=target/lichen/$PLAT

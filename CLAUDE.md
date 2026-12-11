@@ -14,7 +14,7 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 ## Development badge (owner 2026-12-11)
 A development device, not production. Main and the bench owner may, without asking: format, erase, repartition and
 corrupt the SD card, run destructive filesystem, power-loss and recovery tests, replace firmware and bootloader, and
-provoke failures. A recoverable failure is no reason to defer work. The released OS still never formats storage
+provoke failures. The bench words include every sys-dev `fs` word, `fs rm <path>` too (owner 12-11). A recoverable failure is no reason to defer work. The released OS still never formats storage
 implicitly or destroys user data (#832, #836).
 
 ## Never
@@ -24,6 +24,12 @@ implicitly or destroys user data (#832, #836).
 - Write or burn any eFuse (espefuse burn-*, Secure Boot or flash-encryption options, eFuse-controller writes) without Lucas's explicit permission for that write. Reading a summary is fine.
 
 - Dev loop (#808): one sccache for every worktree (`~/.cargo/config.toml` `build.rustc-wrapper`; bin crates are not cacheable); `lichen-bench image-size|image-diff <elf>` (regions, headroom, top symbols), `lichen-bench decode-crash <log>` (exact ELF by the banner's build id; `build.sh` archives kernel ELFs in `~/.local/state/lichen-elfs`, newest 5 ids).
+- Build output in RAM (#853, owner approved 12-11): `tools/ram-target.sh [--replace|--drop] <tree>` links a tree's
+  `target/` into `/dev/shm`, under the limits in its header. Main checkout first; a slot only once a cold gate is
+  measured to fit. `--drop` before retiring a slot. `build.sh`/`check.sh` repair the links after a reboot (plain
+  `cargo`: run `--guard`). Max two worktrees, one heavy build at a time (owner 12-11).
+- A granted permission stays granted: check this file, the issue's comments and memory before asking the owner to
+  approve something, and never ask again for what was already approved.
 
 ## Where to look
 - `docs/v3-engineering-policy.md` (priorities, build vs reuse, dependency checks, v2 lessons), `docs/v3-memory-map.md`, `docs/psram-architecture.md`, `docs/abi.md`, `docs/sdk.md`, `docs/ui-standard.md` (12 UI rules; cite numbers in reviews), `docs/bono-provenance.md`, `perf/targets.toml` (beat v2, measured).

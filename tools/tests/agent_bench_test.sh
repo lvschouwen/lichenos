@@ -58,6 +58,9 @@ check 3 "a slot's own settings" 726 read-region PORT 0x0 0x1000 "$tmp/slot/.clau
 check 3 "output into the lock dir" 726 run PORT k.bin --log "$tmp/badge-logs/x.log"; has outside
 check 0 "outputs in tmp pass" 726 read-region PORT 0x0 0x1000 "$tmp/out.bin" --log "$tmp/r.log"
 has "ARGS read-region --i-hold-bench /dev/serial/by-id/usb-Test_Badge-if00 0x0 0x1000 $tmp/out.bin --log $tmp/r.log"
+check 0 "a slot target linked into RAM" 726 read-region PORT 0x0 0x1000 "/dev/shm/lichen-build-$UID/wt-9/root/out.bin"
+check 3 "the main checkout's RAM target" 726 read-region PORT 0x0 0x1000 "/dev/shm/lichen-build-$UID/why2025-badge/root/out.bin"; has outside
+check 3 "elsewhere in /dev/shm" 726 read-region PORT 0x0 0x1000 /dev/shm/out.bin; has outside
 check 0 "plain words pass" 726 diag PORT mem
 # L8: a key=value with a dot is not a path; the run dir is removed after the run
 check 0 "key=value untouched" 726 run PORT k.bin --config build=fw.x
@@ -99,6 +102,7 @@ check 0 "flag between --require and id" 726 load-ram PORT --require --log irq.sw
 check 0 "--send setting key" 726 run PORT --reset-only --send "setting get display.brightness"
 has "--send setting get display.brightness"
 check 0 "--send storage path" 726 run PORT --reset-only --send "fs sum /sys/a.bin"; has "--send fs sum /sys/a.bin"
+check 0 "--send storage remove" 726 run PORT --reset-only --send "fs rm /apps/hello/app.elf"; has "--send fs rm /apps/hello/app.elf"
 check 3 "--send other path" 726 run PORT --reset-only --send /etc/x.y; has outside
 check 0 "--send setting with a slash is a path" 726 run PORT --send "setting get a/b"; has "--send $tmp/setting get a/b"
 check 0 "setting words without --send are paths" 726 run PORT --log "setting get a.b"; has "--log $tmp/setting get a.b"

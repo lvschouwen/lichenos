@@ -31,7 +31,7 @@ graphify-out/
 .claude/assistant-daemon-state.json
 .claude/onair-allow.local
 
-# Rust workspace (from v3/.gitignore): cargo output at any depth
-target/
+# Rust workspace (from v3/.gitignore): cargo output at any depth, also as a link into RAM (#853)
+target
 # stale pre-lift output in warm slots
 v3/target/
