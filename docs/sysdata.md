@@ -44,7 +44,7 @@ leaves a dark screen. The store is flash (sysdata), so every value survives a re
 | `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
 | `radio.*`             | `0` or `1`, read-only     | `0`     | none yet                                                      |
 
-The consumer is `kernel/src/prod/light.rs` over `kcore::backlight`: it reads the three keys once at boot, hears every
+The consumer is `kernel/src/prod/light.rs` over `kcore::backlight` (the images with the card driver): it reads the three keys once at boot, hears every
 accepted SET from the system service and logs each change of the wanted levels as
 `kernel: backlight: screen=<n> keyboard=<n>`. The levels reach the PWM over the C6 link (the C6 drives both lights).
 
