@@ -62,20 +62,57 @@ What stays in SRAM is therefore a latency choice, not a correctness one:
 | scheduler, out of line | `Sched::schedule`, `seq_bump_current` | 300 | flash |
 | UART output, `memcpy` and the other callees | | | flash |
 | SDIO slave ISR (#736) | `sdio::isr`, inlined into `k_trap` (read status, clear it, latch, notify) | `k_trap` 1,214 B with it (HEAD of #736) | SRAM |
-| radio ISRs the blobs install | | to measure | |
+| radio ISR (`WIFI_MAC`, esp-radio `#[ram]`) and the blob handlers it runs (`.iram1`, `.wifi*iram`) | | in the SRAM code total above | SRAM |
 
 So the trap path itself is not flash-free: its non-inlined callees miss into flash on a cold cache. The esp-radio
 increment measures the tick and radio interrupt latency with the blobs' code in the window and moves what it must
 (`#[link_section = ".rwtext..."]`), checking the callees, not only the entry symbol. No float anywhere in these paths
 (review item, directive §4).
 
+## The radio (esp-radio, #735)
+
+esp-radio 1.0.0-beta.1 with esp-hal 1.2.3, esp-radio-rtos-driver 0.4.2 and esp-alloc 0.11.0, on our own trap entry
+and scheduler (owner decision 1A, 2026-12-08). Release build at the commit that brought it in (a48f2bac):
+
+| part | bytes | where |
+|---|---|---|
+| flash text (kernel + esp-radio + the blobs) | 390,502 | flash, XIP |
+| flash rodata | 82,989 | flash, XIP |
+| SRAM code: the trap path plus the blobs' and esp-hal's IRAM sections (`.iram1`, `.wifi*iram`, `.phyiram`, `#[ram]`) | 59,936 | SRAM |
+| .data (blob `.dram1` included) | 6,944 | SRAM |
+| .bss: radio heap 73,728, radio stack pool 25,344 (3 x (8,192 + 256 guard)), radio thread stack 8,448, blob and driver state | 166,416 | SRAM |
+| kernel / trap stack | 16,384 | SRAM |
+| `sram_static` | 250,112 of 452,112 | |
+| kernel image | 540,576 of the 2,031,616 B slot | flash |
+
+- **How it runs.** `esp_hal::init` (esp-hal `rt`, for the clock tree esp-radio reads; 160 MHz explicitly, its
+  default is 80) runs first in `kmain`; esp-riscv-rt's entry and trap sections are discarded in `link.ld`, and
+  esp-hal's PMP, stack-guard and stack-range features are off (`c6/.cargo/config.toml`): they would lock PMP entries
+  over the kernel's. The kernel entry is `lichen_start`. The Wi-Fi MAC and PWR interrupts land on CPU line 16 (esp-hal
+  maps them there; the kernel sets type, priority and enable) and `k_trap` calls esp-radio's `WIFI_MAC` with no
+  reference to the kernel state live; adapter calls from inside it act on the scheduler directly (`threads::IN_ISR`),
+  a blocking call there panics.
+- **Threads.** esp-radio's `task_create` draws from a stack pool of `RADIO_SLOTS` (3) slots of 8 KB usable each, all
+  PMP-guarded at boot (a guard is locked until reset); a larger request or a full pool panics with the request.
+  Priorities clamp to 1..15; the Compat timer task runs at 5. The boot report prints each task's request; the radio
+  status line prints the pool's peak and largest request, which size the slots down.
+- **Wait queues.** One per esp-radio semaphore, ids 8..127 from `lichen_c6_sched::pool::Ids`; running out panics. The
+  status line prints the peak.
+- **Heap.** 72 KB (the dry run's figure); `heap_free` and `heap_min` in the diag line (esp-alloc's peak use; it does
+  not report its largest free block, so `heap_big` is left out).
+- **No transmission in the scan.** A station that never joins, scans with `ScanTypeConfig::Passive` (120 ms a
+  channel): no probe requests. PHY calibration at init is the chip's internal loopback. The UART line carries channel
+  and RSSI only, never an SSID, BSSID or MAC.
+- **Licences.** The crates are MIT OR Apache-2.0, `riscv`/`riscv-pac` ISC (#761); `xarxa-driver` (esp-radio's `wifi`
+  feature) is 0BSD and awaits an owner decision. The binary blobs (`libpp`, `libnet80211`, `libphy`, `libcoexist`,
+  ... in esp-wifi-sys-esp32c6 0.3.0) are Espressif's ESP-IDF libraries, which esp-wifi-sys redistributes under its
+  MIT OR Apache-2.0 terms; Espressif publishes them (esp32-wifi-lib) under Apache-2.0. Blob terms are judged
+  separately under the licence policy.
+
 ## What later parts need (to measure, not budgets)
 
-- **Radio blob heap:** esp-radio needs a global allocator (its Compat semaphores, queues and timers box their
-  state, and the blobs allocate). Size it from the low-water mark of a Wi-Fi + BLE run; the diag line's `heap_free`,
-  `heap_min` and `heap_big` appear as soon as the heap exists.
-- **Runtime thread stacks:** esp-radio's `task_create` asks for its stack sizes (the Wi-Fi task among them); they
-  come from a stack pool whose size follows the measured requests, each stack PMP-guarded (#754).
+- **Radio blob heap:** 72 KB today (above); size it from the low-water mark of a Wi-Fi + BLE run.
+- **Runtime thread stacks:** the pool above; its slot size follows the measured requests and high-water marks.
 - **SDIO slave (#736, measured at its first increment):** static SRAM 60,160 B of the 452,112 B window (`_stack_top` - 0x40800000), about
   31.8 KB more than before: the 16 frame buffers (10 receive, 6 transmit, 1536 B each) 24,576 B, the engine 1,776 B,
   descriptors 132 B, the sdio thread's stack 4,352 B, the heartbeat's stack +1,024 B.
