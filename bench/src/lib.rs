@@ -18,6 +18,7 @@
 //!   has a time limit there;
 //! - an EN reset is reported as `reset=hard-reset method=en`, never as a power cycle or a cold boot
 //!   ([`report::RESET_EN`]).
+pub mod analyze;
 pub mod badgecmd;
 pub mod benchlog;
 pub mod bundle;

@@ -86,6 +86,8 @@ pub fn command() -> Command {
         def_image_size(),
         def_image_diff(),
         def_decode_crash(),
+        def_analyze(),
+        def_log_diff(),
         def_diag(),
         def_set_trial(),
         def_scenario(),
@@ -289,6 +291,48 @@ fn def_image_diff() -> Command {
         .arg(Arg::new("new").required(true).value_parser(value_parser!(PathBuf)))
         .arg(Arg::new("top").long("top").value_parser(value_parser!(u32).range(1..=500)))
         .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+}
+
+fn def_analyze() -> Command {
+    Command::new("analyze")
+        .about("(#857, host only) read a saved badge log as one compact summary: boot, per-processor records, crashes, errors collapsed by pattern, memory pools, and what the log cannot show (no verdict of healthy, ever); opens no serial port")
+        .arg(Arg::new("log").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("the summary as JSON (one object) for an agent"))
+}
+
+fn def_log_diff() -> Command {
+    Command::new("log-diff")
+        .about("(#857, host only) what changed between the summaries of two saved logs (build, crashes, errors new and gone, memory, gaps); exit 1 when they differ")
+        .arg(Arg::new("before").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("after").required(true).value_parser(value_parser!(PathBuf)))
+}
+
+fn cmd_analyze(m: &ArgMatches) -> Result<i32> {
+    let p = m.get_one::<PathBuf>("log").expect("required");
+    let s = crate::analyze::analyze(&String::from_utf8_lossy(&read_file(p)?));
+    let name = p.file_name().map_or("log".into(), |n| n.to_string_lossy().into_owned());
+    if m.get_flag("json") {
+        println!("{}", s.to_json(&name).render_line());
+    } else {
+        print!("{}", s.to_text(&name));
+    }
+    Ok(0)
+}
+
+fn cmd_log_diff(m: &ArgMatches) -> Result<i32> {
+    let load = |k: &str| -> Result<crate::analyze::Summary> {
+        let p = m.get_one::<PathBuf>(k).expect("required");
+        Ok(crate::analyze::analyze(&String::from_utf8_lossy(&read_file(p)?)))
+    };
+    let d = crate::analyze::diff(&load("before")?, &load("after")?);
+    if d.is_empty() {
+        println!("log-diff: no difference in what the summaries hold");
+        return Ok(0);
+    }
+    for l in &d {
+        println!("{l}");
+    }
+    Ok(1)
 }
 
 fn def_decode_crash() -> Command {
@@ -573,6 +617,8 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("image-size", s)) => cmd_image_size(s),
         Some(("image-diff", s)) => cmd_image_diff(s),
         Some(("decode-crash", s)) => cmd_decode_crash(s),
+        Some(("analyze", s)) => cmd_analyze(s),
+        Some(("log-diff", s)) => cmd_log_diff(s),
         Some(("deploy", s)) => badgecmd::cmd_deploy(s, env),
         Some(("recover", s)) => badgecmd::cmd_recover(s, env),
         Some(("loop", s)) => badgecmd::cmd_loop(s, env),
