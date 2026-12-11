@@ -15,6 +15,8 @@
 //! take, a transmit that finds no buffer for `STUCK_MS`) ends in step 1: the same procedure is the recovery for all.
 use crate::counters::Counters;
 use crate::{Wire, BL_REPLY, DIAG_ECHO_REPLY, DIAG_LINE, INTR_RESYNC, REG_GEN, REG_RESYNC};
+#[cfg(feature = "net")]
+use lichen_link::net::{decode as net_decode, NetMsg, MAX_ETH};
 use lichen_link::wifi::{Request as WifiRequest, Status as WifiStatus, BODY_MAX as WIFI_MAX, W_STATUS};
 use lichen_link::{Channel, Config, Event, Link, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
 
@@ -32,7 +34,7 @@ pub const ERR_BACKOFF_MS: u32 = 10;
 /// A burst is at most this many frames, and at most this many are written in one `poll` (the serve loop serves every
 /// syscall: one pass of bus writes is bounded).
 pub const BURST_MAX: u16 = 1000;
-pub const BURST_PER_POLL: usize = 12;
+pub const BURST_PER_POLL: usize = 16;
 /// The longest diag body a request carries (the kind byte included).
 pub const DIAG_MAX: usize = 256;
 /// What the session keeps of the device's diag line.
@@ -42,12 +44,14 @@ const EVENTS: usize = 8;
 /// The link the host offers: control, diag, backlight and the Wi-Fi channel's control bodies (#770). A device that does
 /// not offer Wi-Fi (an older C6 image) leaves it out of the agreed caps, and the host never sends on it.
 pub const fn host_config(build_id: u32) -> Config {
+    // the Ethernet channel (#870, feature `net`): one frame slot to receive into, so one credit
+    let net = if cfg!(feature = "net") { Channel::Net.cap() } else { 0 };
     Config {
-        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | Channel::Wifi.cap(),
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | Channel::Wifi.cap() | net,
         required: Channel::Control.cap(),
         max_frame: MAX_FRAME as u16,
         window: 4,
-        credits: [4, 4, 2, 0, 2, 0, 0, 0],
+        credits: [4, 4, 2, 0, 2, 0, 0, if cfg!(feature = "net") { 1 } else { 0 }],
         build_id,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -105,6 +109,9 @@ pub enum HostEvent {
     Backlight([u8; 4]),
     /// The C6 station's status (#770).
     Wifi(WifiStatus),
+    /// An Ethernet frame is waiting (`Session::net_take`), or the station is not up (NOT_UP, #870).
+    NetFrame,
+    NetNotUp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +150,11 @@ pub struct Stats {
     pub echo_replies: u32,
     pub bl_replies: u32,
     pub wifi_status: u32,
+    /// Ethernet frames received into the slot, dropped for want of it, refused, and sent (#870).
+    pub net_rx: u32,
+    pub net_dropped: u32,
+    pub net_bad: u32,
+    pub net_tx: u32,
     pub bad_kind_rx: u32,
     pub burst_frames: u32,
 }
@@ -264,6 +276,10 @@ impl Stats {
             echo_replies: 0,
             bl_replies: 0,
             wifi_status: 0,
+            net_rx: 0,
+            net_dropped: 0,
+            net_bad: 0,
+            net_tx: 0,
             bad_kind_rx: 0,
             burst_frames: 0,
         }
@@ -293,6 +309,15 @@ pub struct Session {
     burst: u16,
     res: Results,
     last_poll: u32,
+    /// The Ethernet channel (#870): one frame waiting to go to the C6, one received and waiting to be taken.
+    #[cfg(feature = "net")]
+    net_tx: [u8; MAX_ETH],
+    #[cfg(feature = "net")]
+    net_tx_len: usize,
+    #[cfg(feature = "net")]
+    net_rx: [u8; MAX_ETH],
+    #[cfg(feature = "net")]
+    net_rx_len: usize,
 }
 
 impl Session {
@@ -317,6 +342,14 @@ impl Session {
             burst: 0,
             res: Results::new(),
             last_poll: 0,
+            #[cfg(feature = "net")]
+            net_tx: [0; MAX_ETH],
+            #[cfg(feature = "net")]
+            net_tx_len: 0,
+            #[cfg(feature = "net")]
+            net_rx: [0; MAX_ETH],
+            #[cfg(feature = "net")]
+            net_rx_len: 0,
         }
     }
 
@@ -393,6 +426,42 @@ impl Session {
     /// The device agreed to the Wi-Fi channel in this session (an older C6 image does not).
     pub fn wifi_on(&self) -> bool {
         self.link.caps() & Channel::Wifi.cap() != 0
+    }
+
+    /// The device agreed to the Ethernet channel in this session.
+    #[cfg(feature = "net")]
+    pub fn net_on(&self) -> bool {
+        self.link.caps() & Channel::Net.cap() != 0
+    }
+
+    /// An Ethernet frame for the C6's station (14..=1514 bytes). `Busy` while the previous one has not left; it goes out only
+    /// in a session whose device agreed to the channel, otherwise it is dropped.
+    #[cfg(feature = "net")]
+    pub fn net_send(&mut self, frame: &[u8]) -> Result<(), ReqError> {
+        if lichen_link::net::check_frame(frame).is_err() {
+            return Err(ReqError::TooLong);
+        }
+        if self.net_tx_len != 0 {
+            return Err(ReqError::Busy);
+        }
+        let d = self.net_tx.get_mut(..frame.len()).ok_or(ReqError::TooLong)?;
+        d.copy_from_slice(frame);
+        self.net_tx_len = frame.len();
+        Ok(())
+    }
+
+    /// The Ethernet frame the C6 sent, if one waits. `net_release` frees the slot and returns the credit.
+    #[cfg(feature = "net")]
+    pub fn net_take(&self) -> Option<&[u8]> {
+        (self.net_rx_len != 0).then(|| self.net_rx.get(..self.net_rx_len)).flatten()
+    }
+
+    #[cfg(feature = "net")]
+    pub fn net_release(&mut self) {
+        if self.net_rx_len != 0 {
+            self.net_rx_len = 0;
+            let _ = self.link.grant(Channel::Net, 1);
+        }
     }
 
     /// Replay the last frame written, `n` times back to back as fast as slave buffers allow: duplicates the device
@@ -655,6 +724,30 @@ impl Session {
                 self.event(HostEvent::Up { peer_build: e.peer_build });
             }
             Event::Refused { .. } => self.fail(now, DownWhy::Refused, None),
+            #[cfg(feature = "net")]
+            Event::Data { channel: Channel::Net, payload } => match net_decode(payload) {
+                Ok(NetMsg::Frame(f)) if self.net_rx_len == 0 => {
+                    if let Some(d) = self.net_rx.get_mut(..f.len()) {
+                        d.copy_from_slice(f);
+                        self.net_rx_len = f.len();
+                        self.stats.net_rx = self.stats.net_rx.saturating_add(1);
+                        self.res.push(HostEvent::NetFrame);
+                    }
+                    // the credit goes back when the frame is taken (`net_release`): one slot, one credit
+                }
+                Ok(NetMsg::Frame(_)) => {
+                    self.stats.net_dropped = self.stats.net_dropped.saturating_add(1);
+                    let _ = self.link.grant(Channel::Net, 1);
+                }
+                Ok(NetMsg::NotUp) => {
+                    self.res.push(HostEvent::NetNotUp);
+                    let _ = self.link.grant(Channel::Net, 1);
+                }
+                Err(_) => {
+                    self.stats.net_bad = self.stats.net_bad.saturating_add(1);
+                    let _ = self.link.grant(Channel::Net, 1);
+                }
+            },
             Event::Data { channel, payload } => {
                 // the receive buffer is free once its payload is kept: the credit goes back at once
                 match self.res.keep(channel, payload) {
@@ -683,6 +776,10 @@ impl Session {
             self.wifi.fill(0);
             self.wifi_len = 0;
         }
+        #[cfg(feature = "net")]
+        if self.net_tx_len != 0 && !self.net_on() {
+            self.net_tx_len = 0;
+        }
         if !self.wants_out() || !self.buffer_free(w)? {
             return Ok(());
         }
@@ -693,7 +790,17 @@ impl Session {
     }
 
     fn wants_out(&self) -> bool {
-        self.diag_len != 0 || self.bl_len != 0 || self.wifi_len != 0 || self.link.needs_carrier()
+        self.diag_len != 0 || self.bl_len != 0 || self.wifi_len != 0 || self.net_pending() || self.link.needs_carrier()
+    }
+
+    #[cfg(feature = "net")]
+    fn net_pending(&self) -> bool {
+        self.net_tx_len != 0
+    }
+
+    #[cfg(not(feature = "net"))]
+    fn net_pending(&self) -> bool {
+        false
     }
 
     fn build_request(&mut self, now: u32) -> bool {
@@ -722,11 +829,30 @@ impl Session {
                 return true;
             }
         }
+        self.build_net(now)
+    }
+
+    #[cfg(feature = "net")]
+    fn build_net(&mut self, now: u32) -> bool {
+        if self.net_tx_len != 0 && self.link.may_send(Channel::Net) {
+            let p = self.net_tx.get(..self.net_tx_len).unwrap_or(&[]);
+            if let Ok(n) = self.link.send(Channel::Net, p, &mut self.tx) {
+                self.net_tx_len = 0;
+                self.stats.net_tx = self.stats.net_tx.saturating_add(1);
+                self.commit(n, now);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(feature = "net"))]
+    fn build_net(&mut self, _now: u32) -> bool {
         false
     }
 
     fn build_carrier(&mut self, now: u32) -> bool {
-        for ch in [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi] {
+        for ch in [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi, Channel::Net] {
             match self.link.carrier(ch, &mut self.tx) {
                 Ok(n) => {
                     self.commit(n, now);

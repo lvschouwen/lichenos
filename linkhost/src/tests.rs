@@ -376,7 +376,7 @@ fn a_burst_drains_the_ring_and_it_recovers() {
     r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
     let before = r.s.host_frames;
     r.h.request_burst(40);
-    // all 10 receive buffers go in one pass, then the host waits for the device to arm them again
+    // every receive buffer (RX_BUFS, 13 since the Ethernet channel took two; a pass writes 16) goes in one pass, then the host waits for the device to arm them again
     r.until("burst done", 500, |r| r.h.stats().burst_frames == 40);
     assert!(r.h.stats().token_stalls > 0, "the ring ran dry: {:?}", r.h.stats());
     assert_eq!(r.s.host_frames - before, 40);
@@ -474,4 +474,65 @@ fn a_newer_wifi_request_replaces_one_not_yet_sent() {
     r.run(50);
     assert_eq!(r.s.eng.stats.wifi_reqs, 1);
     assert_eq!(r.s.eng.take_wifi(), Some(Request::Leave));
+}
+
+fn eth(n: usize, tag: u8) -> Vec<u8> {
+    let mut f: Vec<u8> = (0..n).map(|i| tag.wrapping_add(i as u8)).collect();
+    f[12..14].copy_from_slice(&[0x86, 0xdd]);
+    f
+}
+
+#[test]
+fn ethernet_frames_cross_the_real_link_both_ways_in_order() {
+    let mut r = Rig::up();
+    assert!(r.h.net_on(), "the C6 engine offers the Ethernet channel with the station");
+    r.s.eng.set_net_up(true);
+    // host to radio
+    let a = eth(1514, 1);
+    r.h.net_send(&a).unwrap();
+    assert_eq!(r.h.net_send(&eth(60, 2)), Err(ReqError::Busy), "one slot");
+    r.until("the frame at the radio", 300, |r| r.s.eng.net_front(&r.s.bufs).is_some());
+    assert_eq!(r.s.eng.net_front(&r.s.bufs), Some(&a[..]));
+    r.s.eng.net_pop();
+    // radio to host: two frames, the second waits for the host's single slot and credit
+    let (b, c) = (eth(300, 3), eth(60, 4));
+    assert!(r.s.eng.put_net(&b) && r.s.eng.put_net(&c));
+    r.until("the first frame at the host", 300, |r| r.h.net_take().is_some());
+    assert_eq!(r.h.net_take(), Some(&b[..]));
+    r.run(50);
+    assert_eq!(r.h.net_take(), Some(&b[..]), "the slot holds it until released, the second waits");
+    r.h.net_release();
+    r.until("the second frame", 300, |r| r.h.net_take().is_some());
+    assert_eq!(r.h.net_take(), Some(&c[..]));
+    r.h.net_release();
+    assert_eq!(r.h.stats().net_dropped + r.h.stats().net_bad, 0);
+    assert_eq!(r.count(|e| *e == HostEvent::NetFrame), 2);
+}
+
+#[test]
+fn not_up_reaches_the_host_once_and_a_bad_frame_is_refused_before_it_is_sent() {
+    let mut r = Rig::up();
+    assert_eq!(r.h.net_send(&[0u8; 13]), Err(ReqError::TooLong));
+    r.h.net_send(&eth(60, 1)).unwrap();
+    r.until("a signal", 300, |r| r.count(|e| *e == HostEvent::NetNotUp) == 1);
+    r.run(50);
+    assert_eq!(r.count(|e| *e == HostEvent::NetNotUp), 1);
+    assert!(r.h.net_take().is_none());
+}
+
+#[test]
+fn a_new_session_forgets_the_frames_of_the_old_one() {
+    let mut r = Rig::up();
+    r.s.eng.set_net_up(true);
+    r.s.eng.put_net(&eth(60, 1));
+    r.until("the frame", 300, |r| r.h.net_take().is_some());
+    r.s.reset_c6(100);
+    r.until("down", 5000, |r| !r.h.is_up());
+    r.until("up again", 5000, |r| r.h.is_up());
+    r.s.eng.set_net_up(true);
+    r.h.net_release();
+    assert!(r.h.net_take().is_none());
+    r.s.eng.put_net(&eth(60, 2));
+    r.until("a frame after the reset", 500, |r| r.h.net_take().is_some());
+    assert_eq!(r.h.net_take(), Some(&eth(60, 2)[..]));
 }

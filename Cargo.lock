@@ -423,6 +423,7 @@ version = "0.1.0"
 dependencies = [
  "lichen-c6-sdio",
  "lichen-link",
+ "lichen-link-host",
 ]
 
 [[package]]
