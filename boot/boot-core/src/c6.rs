@@ -162,6 +162,8 @@ pub struct BootInfo {
     /// The selector record that named it (0 or 1); None when no record named it (both absent: slot A) or from a
     /// version-1 stage.
     pub selector: Option<u8>,
+    /// The selector's state for that slot (true: TRIAL, a pair the P4 has not confirmed); None from a version-1 stage.
+    pub trial: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +194,7 @@ impl BootInfo {
         // 0xFF: unknown (never written by a version-2 stage for the slot)
         b[44] = self.slot.unwrap_or(0xFF);
         b[45] = self.selector.unwrap_or(0xFF);
+        b[46] = self.trial.map_or(0xFF, u8::from);
         let crc = crc32_le(0, &b[..BOOTINFO_LEN - 4]);
         b[BOOTINFO_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         b
@@ -232,6 +235,7 @@ impl BootInfo {
             load_us: w(40),
             slot: byte(44),
             selector: byte(45),
+            trial: byte(46).map(|t| t == 1),
         })
     }
 }
@@ -355,6 +359,9 @@ pub fn write_id_line<C: Console>(c: &mut C, id: &Ident, b: Option<&BootInfo>) {
             c.puts(" slot=");
             c.puts(slot_name(s));
         }
+        if let Some(t) = b.trial {
+            c.puts(if t { " sel=trial" } else { " sel=good" });
+        }
     }
     c.put(b'\n');
 }
@@ -369,6 +376,8 @@ pub struct IdLine {
     pub reset_reason: Option<u32>,
     /// None: an older C6 that does not say.
     pub slot: Option<u8>,
+    /// The selector's state for that slot (true: TRIAL); None: an older C6.
+    pub trial: Option<bool>,
 }
 
 impl IdLine {
@@ -383,7 +392,7 @@ impl IdLine {
 pub fn parse_id_line(line: &[u8]) -> Option<IdLine> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let at = line.windows(ID_PREFIX.len()).position(|w| w == ID_PREFIX.as_bytes())?;
-    let (mut fw, mut major, mut rst, mut slot) = (None, None, None, None);
+    let (mut fw, mut major, mut rst, mut slot, mut trial) = (None, None, None, None, None);
     for word in line[at + ID_PREFIX.len()..].split(|&b| b == b' ') {
         let Some(eq) = word.iter().position(|&b| b == b'=') else { continue };
         let (k, v) = (&word[..eq], &word[eq + 1..]);
@@ -391,6 +400,13 @@ pub fn parse_id_line(line: &[u8]) -> Option<IdLine> {
             b"fw" if v.len() == 8 => fw = parse_hex(v),
             b"link" => major = v.split(|&b| b == b'.').next().and_then(parse_dec).and_then(|m| u8::try_from(m).ok()),
             b"rst" => rst = parse_dec(v),
+            b"sel" => {
+                trial = match v {
+                    b"trial" => Some(true),
+                    b"good" => Some(false),
+                    _ => None,
+                }
+            }
             b"slot" => {
                 slot = match v {
                     b"a" => Some(0),
@@ -401,7 +417,7 @@ pub fn parse_id_line(line: &[u8]) -> Option<IdLine> {
             _ => {}
         }
     }
-    Some(IdLine { fw_id: fw?, link_major: major?, reset_reason: rst, slot })
+    Some(IdLine { fw_id: fw?, link_major: major?, reset_reason: rst, slot, trial })
 }
 
 fn parse_hex(v: &[u8]) -> Option<u32> {
@@ -506,6 +522,7 @@ mod tests {
             load_us: 2_100,
             slot: Some(1),
             selector: Some(0),
+            trial: Some(true),
         }
     }
 
@@ -545,9 +562,9 @@ mod tests {
         let crc = crc32_le(0, &v1[..44]);
         v1[44..].copy_from_slice(&crc.to_le_bytes());
         let got = BootInfo::from_bytes(&v1).unwrap();
-        assert_eq!((got.slot, got.selector, got.kernel_len), (None, None, 12_345));
+        assert_eq!((got.slot, got.selector, got.trial, got.kernel_len), (None, None, None, 12_345));
         let mut d = info();
-        (d.slot, d.selector) = (Some(0), None);
+        (d.slot, d.selector, d.trial) = (Some(0), None, Some(false));
         assert_eq!(BootInfo::from_bytes(&d.to_bytes()), Ok(d));
         // a version-1 header with the version-2 length is refused
         let mut mixed = b;
@@ -569,7 +586,10 @@ mod tests {
         let mut b = Buf(std::vec::Vec::new());
         write_id_line(&mut b, &id, Some(&info()));
         let got = parse_id_line(&b.0).unwrap();
-        assert_eq!(got, IdLine { fw_id: 0x9279_c5e8, link_major: 1, reset_reason: Some(1), slot: Some(1) });
+        assert_eq!(
+            got,
+            IdLine { fw_id: 0x9279_c5e8, link_major: 1, reset_reason: Some(1), slot: Some(1), trial: Some(true) }
+        );
         assert!(!got.watchdog());
         let stamped = b"[  1.0] c6log lichen-c6 fw=0c41ceff link=1.1 rst=7 flash=dio80 cpu=160 jedec=204017 boot_ms=83";
         let old = parse_id_line(stamped).unwrap();
@@ -599,7 +619,10 @@ mod tests {
     fn the_id_line_has_the_four_fields_first() {
         let id = Ident { fw_id: 0x1a2b_3c4d, link_major: 1, link_minor: 2, cpu_mhz: 160 };
         let s = text(|c| write_id_line(c, &id, Some(&info())));
-        assert_eq!(s, "lichen-c6 fw=1a2b3c4d link=1.2 rst=1 flash=qio80 cpu=160 jedec=c84017 boot_ms=63 slot=b\n");
+        assert_eq!(
+            s,
+            "lichen-c6 fw=1a2b3c4d link=1.2 rst=1 flash=qio80 cpu=160 jedec=c84017 boot_ms=63 slot=b sel=trial\n"
+        );
         let mut dio = info();
         dio.qio = false;
         dio.reason = FlashReason::UnknownPart;

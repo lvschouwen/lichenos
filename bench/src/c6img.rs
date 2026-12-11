@@ -178,8 +178,8 @@ pub fn pack_build(dir: &Path, label: Option<&str>) -> Result<Vec<u8>> {
 }
 
 /// `c6img pack-lichen <stage.bin> <kernel.bin> -o <file> --label L [--slot a|b]` (#735, A/B since #734): the Lichen C6
-/// layout: the stage at `boot_core::c6::STAGE_AT`, the two slot selector records (`c6sel`, record 0 naming `slot` with
-/// seq 1 and the label's fw_id, record 1 erased) and the kernel at the slot's start. Writing the bundle selects the slot
+/// layout: the stage at `boot_core::c6::STAGE_AT`, the two slot selector records (`c6sel`, record 0 naming `slot` GOOD
+/// with seq 1 and the label's fw_id, record 1 erased) and the kernel at the slot's start. Writing the bundle selects the slot
 /// it carries. Both images must be ESP32-C6 images that fit their slots, verify with their SHA-256 appended, and load
 /// where their reader puts them: every stage segment inside `c6::STAGE_RAM` (where the ROM loads it), the kernel
 /// loadable and mappable by the stage from that slot (`c6xip::check_kernel`: SRAM-window and XIP segments, the entry
@@ -214,7 +214,7 @@ pub fn pack_lichen(stage: &[u8], kernel: &[u8], label: &str, slot: u8) -> Result
     }
     let fw_id = (label.len() == 8).then(|| u32::from_str_radix(label, 16).ok()).flatten().unwrap_or(0);
     let mut rec0 = vec![0xFFu8; c6sel::SECTOR as usize];
-    rec0[..c6sel::LEN].copy_from_slice(&Record { slot, seq: 1, fw_id }.encode());
+    rec0[..c6sel::LEN].copy_from_slice(&Record { slot, state: c6sel::State::Good, seq: 1, fw_id }.encode());
     let rec1 = vec![0xFFu8; c6sel::SECTOR as usize];
     pack(
         &[
@@ -292,11 +292,14 @@ mod tests {
             // record 0 selects the slot, record 1 is erased: the stage boots this slot
             let r0 = &out[b.parts()[1].data_offset as usize..][..c6sel::LEN];
             let r1 = &out[b.parts()[2].data_offset as usize..][..c6sel::LEN];
-            assert_eq!(Record::decode(r0), Read::Valid(Record { slot, seq: 1, fw_id: 0xbb5a_5465 }));
+            assert_eq!(
+                Record::decode(r0),
+                Read::Valid(Record { slot, state: c6sel::State::Good, seq: 1, fw_id: 0xbb5a_5465 })
+            );
             assert_eq!(Record::decode(r1), Read::Absent);
             assert_eq!(
                 c6sel::choose([Record::decode(r0), Record::decode(r1)]),
-                c6sel::Choice::Boot { slot, from: Some(0) }
+                c6sel::Choice::Boot { slot, from: Some(0), state: c6sel::State::Good }
             );
         }
         // refused: another chip's image, a stage over its 32 KB, a length the ROM path cannot write, no slot c

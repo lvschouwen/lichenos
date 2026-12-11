@@ -95,10 +95,11 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
                     con.puts(" slot ");
                     con.puts(c6::slot_name(s));
                     con.puts(match b.selector {
-                        Some(0) => " (record 0)",
-                        Some(_) => " (record 1)",
-                        None => " (no record)",
+                        Some(0) => " (record 0",
+                        Some(_) => " (record 1",
+                        None => " (no record",
                     });
+                    con.puts(if b.trial == Some(true) { ", trial)" } else { ", good)" });
                 }
                 None => con.puts(" slot ? (an older stage)"),
             }

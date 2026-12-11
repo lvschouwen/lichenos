@@ -112,6 +112,7 @@ extern "C" fn stage_main() -> ! {
         load_us: 0,
         slot: None,
         selector: None,
+        trial: None,
     };
     let why = boot(&mut con, &mut info);
     con.puts("END c6 stage: no kernel: ");
@@ -286,12 +287,13 @@ fn go_qio(con: &mut Uart, jedec: Option<u32>, status: Option<u32>, cold: bool) -
 
 /// Verify and load the kernel, fill in the BootInfo and jump. Returns only why it did not.
 fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
-    let (slot, selector) = match select(con) {
+    let (slot, selector, trial) = match select(con) {
         Some(x) => x,
         None => return "selector corrupt",
     };
     info.slot = Some(slot);
     info.selector = selector;
+    info.trial = Some(trial);
     let mut loaded = load(con, info.qio, slot);
     if let (Err(_), Some(why)) = (loaded, c6::dio_retry(info.qio)) {
         // The SHA-256 is the proof of the quad lines (#735: never fall back silently): retry on DIO and say so.
@@ -358,7 +360,7 @@ type Crcs = [u32; image::MAX_SEGMENTS];
 /// The slot selector's two records (boot_core::c6sel): the slot to boot and the record that named it, or None when no
 /// record is valid and one is corrupt (park: the stage never guesses a slot). One line, `sel <r0> <r1> -> <slot>`, each
 /// record `-` (absent), `!` (corrupt) or `<slot>:<seq>`.
-fn select(con: &mut Uart) -> Option<(u8, Option<u8>)> {
+fn select(con: &mut Uart) -> Option<(u8, Option<u8>, bool)> {
     use boot_core::c6sel::{self, Choice, Read};
     use boot_core::flash::FlashRead;
     let mut read = [Read::Absent; 2];
@@ -380,9 +382,11 @@ fn select(con: &mut Uart) -> Option<(u8, Option<u8>)> {
     }
     con.puts(" -> ");
     match c6sel::choose(read) {
-        Choice::Boot { slot, from } => {
-            con.line(c6::slot_name(slot));
-            Some((slot, from.map(|i| i as u8)))
+        Choice::Boot { slot, from, state } => {
+            con.puts(c6::slot_name(slot));
+            con.put(b' ');
+            con.line(state.word());
+            Some((slot, from.map(|i| i as u8), state == c6sel::State::Trial))
         }
         Choice::Corrupt => {
             con.line("none");

@@ -19,14 +19,17 @@ takes the slot; `verify c6-kernel` in `c6/check.sh` judges every image from both
 slot with a seq; the stage boots the newest valid one, slot A when both sectors hold no record (the single-slot layout
 this grows from, a first install), and parks with `END c6 stage: no kernel: selector corrupt` when there is no valid
 record but a corrupt one. It never switches slots on its own: a selected slot that fails to verify parks the stage
-too, and the P4 decides (P4 slot i pairs with C6 slot i). Only the P4 writes C6 flash, through the ROM loader, slot
+too, and the P4 decides (P4 slot i pairs with C6 slot i). Each record carries a state, GOOD or TRIAL (final decision
+2026-12-11): the P4 selects a new pair's C6 slot as TRIAL and confirms it with a GOOD record only once the C6 shows the
+expected firmware identity, protocol compatibility and health, or undoes it with a GOOD record for the old slot; the
+stage boots a TRIAL slot like a GOOD one and only reports the state. Only the P4 writes C6 flash, through the ROM loader, slot
 data first and the selector last (the sector not in use, `c6sel::next_write`). The stage prints
-`sel <r0> <r1> -> <slot>` (`-` absent, `!` corrupt, `<slot>:<seq>`), the kernel `slot a|b (record n|no record)` on its
-boot line, the ID line ends in `slot=a|b`, and BootInfo version 2 carries the slot and the record (a kernel still
-reads a version-1 BootInfo, slot unknown).
+`sel <r0> <r1> -> <slot> <good|trial>` (`-` absent, `!` corrupt, `<slot>:<seq>`), the kernel
+`slot a|b (record n|no record, good|trial)` on its boot line, the ID line ends in `slot=a|b sel=good|trial`, and
+BootInfo version 2 carries the slot, the record and the state (a kernel still reads a version-1 BootInfo, all unknown).
 
 Bundle: `lichen-bench c6img pack-lichen <stage> <kernel> -o <file> --label <fw_id> [--slot a|b]`: the stage, record 0
-selecting that slot (seq 1, record 1 erased) and the kernel at the slot's start, so writing the bundle selects its slot.
+selecting that slot GOOD (seq 1, record 1 erased) and the kernel at the slot's start, so writing the bundle selects its slot.
 It refuses images without a SHA-256, a swapped pair and a kernel the stage would not load from that slot. Discovery
 stage (no status write, always DIO): `boot/target/c6stage/stage-c6-dio.bin`. The P4 side (its recovery bundle, the
 manager that writes slots and the selector, one P4 table change) follows; the decision and the P4 table are on #734.
