@@ -512,25 +512,35 @@ done
 echo "raw entropy dump: only in kernel-rng-dump"
 
 step "c6-link-bench stays out of every other image (#794)"
-# The host session's glue (`c6::linkbench`, its #[inline(never)] command), the session crate and the console's reply
-# text in the loaded image. Prod and c6-dev wiring follows #793 (the link stays in the kernel, ADR-001).
-lb_syms='linkbench::|lichen_link_host::'
+# The bench's glue (`c6::linkbench`, its #[inline(never)] command) and the console's reply text in the loaded image. The
+# session itself is in the images with prod's link (`c6::prodlink`, which comes with `blk`: kernel, kernel-sys-dev-prod)
+# and in no other.
+lb_syms='linkbench::'
+lh_syms='lichen_link_host::|c6::prodlink'
 lb_text='c6link ev='
 lb_nm=$("$NM" -C target/lichen/esp32p4/kernel-c6-link-bench.elf)
 if ! grep -Eq "$lb_syms" <<<"$lb_nm" || ! grep -aq "$lb_text" target/lichen/esp32p4/kernel-c6-link-bench.bin; then
   echo "guard self-test failed: the c6-link-bench image shows no link host symbol or text" >&2
   exit 1
 fi
-for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
-  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-dev-prod kernel-sys-bench kernel-kcold-bench; do
-  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
+for k in kernel kernel-sys-dev-prod; do
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -Eq "$lb_syms" <<<"$k_nm" || grep -aq "$lb_text" target/lichen/esp32p4/$k.bin; then
     echo "c6-link-bench code in $k" >&2
     exit 1
   fi
+  grep -Eq "$lh_syms" <<<"$k_nm" || { echo "$k lost the C6 link (#794)" >&2; exit 1; }
 done
-echo "c6-link-bench: only in kernel-c6-link-bench"
+for k in kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
+  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-bench kernel-kcold-bench; do
+  # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
+  k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
+  if grep -Eq "$lb_syms|$lh_syms" <<<"$k_nm" || grep -aq "$lb_text" target/lichen/esp32p4/$k.bin; then
+    echo "c6 link code in $k" >&2
+    exit 1
+  fi
+done
+echo "c6-link-bench: only in kernel-c6-link-bench; the link session also in the prod images"
 
 step "the system stand-ins stay out of prod and every other image (#782, #803)"
 # The test stand-ins (echo-svc, rogue-svc) exist only as entries of the sys-bench tables and as images in their slot

@@ -1,6 +1,6 @@
 //! The backlight settings' consumer (#825): `kcore::backlight` fed by the stored values at boot, by every SET and by
-//! key activity. The PWM is the C6's (its GPIO15 and GPIO10), reached over the C6 link; this module owns what the
-//! levels should be and logs each change.
+//! key activity. The PWM is the C6's (its GPIO15 and GPIO10), reached over the C6 link (`c6::prodlink`); this module
+//! owns what the levels should be and logs each change.
 use super::system;
 use crate::global::Global;
 use crate::kprintln;
@@ -36,11 +36,19 @@ pub(super) fn changed(key: &str, value: &[u8]) {
     });
 }
 
-/// A key went down or up.
-pub(super) fn activity(now_ms: u32) {
-    with(|l| {
-        l.model.activity(now_ms);
-    });
+/// A key went down or up. False for a key to drop: it woke a screen that was off, so it was pressed blind.
+pub(super) fn activity(now_ms: u32) -> bool {
+    let woke = with(|l| l.model.activity(now_ms));
+    !(woke && screen_dark())
+}
+
+#[cfg(feature = "c6-link")]
+fn screen_dark() -> bool {
+    crate::c6::prodlink::screen_dark()
+}
+#[cfg(not(feature = "c6-link"))]
+fn screen_dark() -> bool {
+    false
 }
 
 pub(super) fn poll() {
@@ -49,11 +57,16 @@ pub(super) fn poll() {
         system::apply_stored();
         with(|l| l.loaded = true);
     }
-    with(|l| {
+    let want = with(|l| {
         let want = l.model.wanted(now_ms());
         if l.last != Some(want) {
             l.last = Some(want);
             kprintln!("kernel: backlight: screen={} keyboard={}", want.screen, want.keyboard);
         }
+        want
     });
+    #[cfg(feature = "c6-link")]
+    crate::c6::prodlink::poll(want);
+    #[cfg(not(feature = "c6-link"))]
+    let _ = want;
 }

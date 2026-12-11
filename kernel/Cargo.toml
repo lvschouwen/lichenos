@@ -26,7 +26,10 @@ test-apps = []
 kcold = ["esp32p4", "lichen-kcore/kcold"]
 # #630: the SD card driver and the block service (cold code in KCOLD, so it needs `kcold`). Prod only: the bench images that boot
 # from a slot (sys-bench, sys-dev, kcold-bench) have no fs service to serve and no room for it at the load window's edge.
-blk = ["kcold"]
+blk = ["kcold", "c6-link"]
+# #794, #825: the C6 link in prod (SDMMC slot 1 beside the card's slot 0), cold code like the card driver. Comes with
+# `blk`, whose host it shares.
+c6-link = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link"]
 # The #831 SD fault injection (bench images only, never prod; one per image): the card driver fakes a missing card, a card
 # that never answers during init, or one that stops answering after the mount, so the real boot, block service, fs service
 # and health window run over it. check.sh keeps the marker text out of every other image.
@@ -112,6 +115,6 @@ lichen-kcore = { path = "../kcore" }
 # #684 First Light: the prod display service renders its test pattern and status screen with it.
 lichen-gfx = { path = "../gfx" }
 lichen-platform-esp32p4 = { path = "../platform/esp32p4", optional = true }
-# #794: the P4 end of the C6 link (the c6-link-bench image only).
+# #794: the P4 end of the C6 link (prod and the c6-link-bench image).
 lichen-link-host = { path = "../linkhost", optional = true }
 lichen-link = { path = "../link", optional = true }

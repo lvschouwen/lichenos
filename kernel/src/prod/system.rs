@@ -109,8 +109,12 @@ impl Host for Badge {
         }
     }
     fn c6(&self) -> C6<'static> {
-        // The C6 manager (#734) is not wired into prod yet: the link is reported off.
-        C6 { state: LinkState::Off, fw: "", resets: 0 }
+        // The link only (#794): the C6 manager (#734), which will know its firmware and resets, is not in prod yet.
+        #[cfg(feature = "c6-link")]
+        let state = crate::c6::prodlink::state();
+        #[cfg(not(feature = "c6-link"))]
+        let state = LinkState::Off;
+        C6 { state, fw: "", resets: 0 }
     }
     fn now_ms(&self) -> u32 {
         now_ms()

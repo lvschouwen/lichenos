@@ -93,6 +93,39 @@ impl Backlight {
     }
 }
 
+/// The levels on their way to the C6: what was asked of it, and what it said it drives.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Delivery {
+    asked: Option<Levels>,
+    applied: Option<Levels>,
+}
+
+impl Delivery {
+    pub const fn new() -> Self {
+        Delivery { asked: None, applied: None }
+    }
+    /// The request to make now, when `want` is not what was last asked.
+    pub fn due(&self, want: Levels) -> Option<Levels> {
+        (self.asked != Some(want)).then_some(want)
+    }
+    /// The request for `levels` is on its way.
+    pub fn asked(&mut self, levels: Levels) {
+        self.asked = Some(levels);
+    }
+    /// The C6 answered with what its PWM shows.
+    pub fn replied(&mut self, levels: Levels) {
+        self.applied = Some(levels);
+    }
+    /// The link went down: the C6 may have restarted at its own levels, so ask again once it is back.
+    pub fn lost(&mut self) {
+        *self = Delivery::new();
+    }
+    /// The screen is known to be off: a key pressed now was pressed blind.
+    pub fn dark(&self) -> bool {
+        self.applied.is_some_and(|l| l.screen == 0)
+    }
+}
+
 impl Default for Backlight {
     fn default() -> Self {
         Self::new()
@@ -156,6 +189,25 @@ mod tests {
         assert_eq!(b.wanted(15_000), Levels::OFF);
         // 49.7 days later the difference to the last activity is small again
         assert_eq!(b.wanted(10), Levels::OFF);
+    }
+
+    #[test]
+    fn a_level_is_asked_once_and_again_after_the_link_was_lost() {
+        let mut d = Delivery::new();
+        let on = levels(45, 0);
+        assert_eq!(d.due(on), Some(on));
+        d.asked(on);
+        assert_eq!(d.due(on), None, "waiting for the answer is not asking again");
+        assert!(!d.dark(), "nothing answered yet");
+        d.replied(on);
+        assert_eq!(d.due(Levels::OFF), Some(Levels::OFF));
+        d.asked(Levels::OFF);
+        assert!(!d.dark(), "asked is not done");
+        d.replied(Levels::OFF);
+        assert!(d.dark());
+        d.lost();
+        assert!(!d.dark());
+        assert_eq!(d.due(Levels::OFF), Some(Levels::OFF));
     }
 
     #[test]

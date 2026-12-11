@@ -1,7 +1,8 @@
 //! The C6 coprocessor's side of the kernel (#720): its strap (GPIO13) and EN (GPIO12) lines, UART1 and SDIO slot 1,
 //! all owned by core 0. Kernel-internal: no syscall, capability or app path reaches any of it.
 //!
-//! - **prod:** `boot_release` lets the C6 boot its own flash at power-on (moved here from the display service).
+//! - **prod:** `boot_release` lets the C6 boot its own flash at power-on (moved here from the display service), and
+//!   `prodlink` then talks to it over SDIO (#794): the backlight channel so far.
 //! - **`c6-dev`** (a dev kernel image, `kernel-c6-dev.bin`, never the prod image; check.sh keeps its symbols and texts
 //!   out of every other image): the C0 commands on the local console (`c6 info|write c6img|status|sdio`, grammar in
 //!   `lichen_kcore::c6bench`), driven from core 0's serve loop with a time budget per pass (`bench`). Prod gets no
@@ -23,6 +24,11 @@ mod jobs;
 mod link;
 #[cfg(any(feature = "c6-dev", feature = "c6-link-bench"))]
 mod sdio;
+// The link's bus over SDMMC slot 1 (#794): prod's link and the link bench share it.
+#[cfg(feature = "c6-link")]
+pub mod prodlink;
+#[cfg(any(feature = "c6-link", feature = "c6-link-bench"))]
+mod wire;
 #[cfg(feature = "c6-dev")]
 pub use bench::{console_poll, poll};
 // The P4 end of the C6 link over SDIO (#794): its own console and poll, the c6-link-bench image only.
