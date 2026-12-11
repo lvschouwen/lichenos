@@ -823,10 +823,10 @@ mod tests {
         assert_eq!(c.info.slot, 0);
         assert_eq!(c.info.flags, bootinfo::FLAG_UNKNOWN);
         assert_eq!(c.info.skipped_sha8, [0; 8], "nothing skipped");
-        assert_eq!(c.info.layout_id, 1);
+        assert_eq!(c.info.layout_id, layout::LAYOUT_ID);
         assert_eq!(c.info.partition_offset, 0x1_0000);
         assert_eq!(Backstop::decode(c.backstop, 0), Backstop { trial: 0, jumps: [1, 0] }, "an UNKNOWN jump counts");
-        assert!(t.contains("layout id 1\n"), "{t}");
+        assert!(t.contains(&std::format!("layout id {}\n", layout::LAYOUT_ID)), "{t}");
         assert!(t.contains("bootstate: no valid record"), "{t}");
     }
 

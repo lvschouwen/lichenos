@@ -16,7 +16,8 @@ use crate::platform::hw::flash::SpiFlash;
 use crate::timebase::now_us;
 use boot_core::c6img::{Bundle, Part as ImgPart};
 use boot_core::flash::FlashRead;
-use boot_core::layout::C6IMG;
+// the c6-dev bench route writes and installs slot A's C6 partition, the old single c6img (#734 split it per slot)
+use boot_core::layout::C6IMG_A as C6IMG;
 use boot_core::md5::Md5;
 use lichen_kcore::c6rom::{ChipInfo, Io, Job, NoIo, Outcome, Part, PartCheck, Poll, RomError};
 

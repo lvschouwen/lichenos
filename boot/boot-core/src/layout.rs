@@ -6,7 +6,8 @@
 //! aligned to 64 KB (MMU page, erase block), records to 4 KB; partitions are sorted, disjoint and end at 16 MB.
 
 /// Layout version, reported in BootInfo when the flash table matches this layout exactly (0 otherwise).
-pub const LAYOUT_ID: u32 = 1;
+/// 2: the C6 image partition split into one per P4 kernel slot (#734, 2026-12-11), storage shrunk to make room.
+pub const LAYOUT_ID: u32 = 2;
 pub const FLASH_SIZE: u32 = 16 * 1024 * 1024;
 
 /// The stage image (what the ROM loads): 24 KB.
@@ -29,8 +30,9 @@ pub const SUBTYPE_RESERVED_BOOT: u8 = 0x51;
 pub const SUBTYPE_SYSDATA: u8 = 0x52;
 /// Crash dumps and the log ring.
 pub const SUBTYPE_CRASH: u8 = 0x53;
-/// The C6 image, reserved (Foundation does not touch the C6).
+/// The C6 bundles paired with the P4 kernel slots (#734): slot A's, slot B's.
 pub const SUBTYPE_C6IMG: u8 = 0x54;
+pub const SUBTYPE_C6IMG_B: u8 = 0x55;
 /// As v2: assets (read-only, copied to PSRAM, never mapped) and storage.
 pub const SUBTYPE_ASSETS: u8 = 0x40;
 pub const SUBTYPE_STORAGE: u8 = 0x83;
@@ -58,14 +60,22 @@ pub const KERNEL_B: Part = part("kernel_b", TYPE_APP, SUBTYPE_OTA_1, 0x21_0000, 
 pub const SYSDATA: Part = part("sysdata", TYPE_DATA, SUBTYPE_SYSDATA, 0x41_0000, 0x1_0000);
 pub const CRASH: Part = part("crash", TYPE_DATA, SUBTYPE_CRASH, 0x42_0000, 0x4_0000);
 pub const ASSETS: Part = part("assets", TYPE_DATA, SUBTYPE_ASSETS, 0x46_0000, 0x30_0000);
-pub const C6IMG: Part = part("c6img", TYPE_DATA, SUBTYPE_C6IMG, 0x76_0000, 0x20_0000);
-pub const STORAGE: Part = part("storage", TYPE_DATA, SUBTYPE_STORAGE, 0x96_0000, FLASH_SIZE - 0x96_0000);
+/// Each P4 kernel slot's own C6 bundle (#734, plan decision a: a P4 rollback brings its own C6 pair). In a partition
+/// of its own, not appended to the slot: the P4 slot image (1.87 MB) and a C6 bundle with the radio (0.56 MB, more
+/// with BLE) do not fit one 2 MB slot together (measured 2026-12-11). Each is as large as the C6's flash slot it fills.
+pub const C6IMG_A: Part = part("c6img_a", TYPE_DATA, SUBTYPE_C6IMG, 0x76_0000, 0x20_0000);
+pub const C6IMG_B: Part = part("c6img_b", TYPE_DATA, SUBTYPE_C6IMG_B, 0x96_0000, 0x20_0000);
+pub const STORAGE: Part = part("storage", TYPE_DATA, SUBTYPE_STORAGE, 0xB6_0000, FLASH_SIZE - 0xB6_0000);
 
 /// Every partition, in flash order. The table lists exactly these.
-pub const PARTS: [Part; 9] = [BOOTSTATE, RESERVED_BOOT, KERNEL_A, KERNEL_B, SYSDATA, CRASH, ASSETS, C6IMG, STORAGE];
+pub const PARTS: [Part; 10] =
+    [BOOTSTATE, RESERVED_BOOT, KERNEL_A, KERNEL_B, SYSDATA, CRASH, ASSETS, C6IMG_A, C6IMG_B, STORAGE];
 
 /// The kernel slots, indexed by slot number (0 = kernel_a, 1 = kernel_b).
 pub const KERNEL_SLOTS: [Part; 2] = [KERNEL_A, KERNEL_B];
+/// The C6 bundle paired with each kernel slot, by the same index.
+pub const C6IMG_SLOTS: [Part; 2] = [C6IMG_A, C6IMG_B];
+const _: () = assert!(C6IMG_A.size == C6IMG_B.size, "the paired C6 partitions differ in size");
 
 /// The 16-byte name field of a partition entry (zero padded).
 pub fn name_field(name: &str) -> [u8; 16] {
@@ -143,7 +153,7 @@ mod tests {
             assert!(p.offset.is_multiple_of(align) && p.size.is_multiple_of(align), "{} misaligned", p.name);
             assert!(p.name.len() < 16 && !p.name.is_empty());
         }
-        for p in [KERNEL_A, KERNEL_B, SYSDATA, CRASH, ASSETS, C6IMG, STORAGE] {
+        for p in [KERNEL_A, KERNEL_B, SYSDATA, CRASH, ASSETS, C6IMG_A, C6IMG_B, STORAGE] {
             assert!(p.offset.is_multiple_of(SLOT_ALIGN), "{} not on a 64 KB boundary", p.name);
         }
     }
@@ -151,7 +161,7 @@ mod tests {
     #[test]
     fn the_decided_numbers() {
         // #616 decision table, row by row
-        let want: [(&str, u32, u32); 9] = [
+        let want: [(&str, u32, u32); 10] = [
             ("bootstate", 0x9000, 0x2000),
             ("rsvboot", 0xB000, 0x5000),
             ("kernel_a", 0x10000, 0x200000),
@@ -159,8 +169,9 @@ mod tests {
             ("sysdata", 0x410000, 0x10000),
             ("crash", 0x420000, 0x40000),
             ("assets", 0x460000, 0x300000),
-            ("c6img", 0x760000, 0x200000),
-            ("storage", 0x960000, 0x6A0000),
+            ("c6img_a", 0x760000, 0x200000),
+            ("c6img_b", 0x960000, 0x200000),
+            ("storage", 0xB60000, 0x4A0000),
         ];
         for (p, (n, o, s)) in PARTS.iter().zip(want) {
             assert_eq!((p.name, p.offset, p.size), (n, o, s));

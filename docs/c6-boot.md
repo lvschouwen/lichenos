@@ -16,6 +16,32 @@ packer share them). Bundle: `lichen-bench c6img pack-lichen <stage> <kernel> -o 
 images without a SHA-256, a swapped pair and a kernel the stage would not load. Discovery stage (no status write,
 always DIO): `boot/target/c6stage/stage-c6-dio.bin`.
 
+## The P4 side: one C6 bundle per P4 kernel slot (layout 2, #734)
+
+Each P4 kernel slot has its own C6 bundle in a partition of its own (plan decision a: a P4 rollback brings its own
+C6 image back). Appending the bundle to the P4 slot does not fit: the prod slot image is 1,869,380 B of 2 MiB and a
+C6 bundle with the radio 561,056 B (measured 2026-12-11). Source: `boot_core::layout` (`C6IMG_SLOTS[i]` pairs with
+`KERNEL_SLOTS[i]`), `LAYOUT_ID` 2.
+
+| partition | type/subtype | offset | size | content |
+|---|---|---|---|---|
+| bootstate | data/0x50 | 0x9000 | 0x2000 | |
+| rsvboot | data/0x51 | 0xB000 | 0x5000 | |
+| kernel_a | app/ota_0 | 0x10000 | 0x200000 | |
+| kernel_b | app/ota_1 | 0x210000 | 0x200000 | |
+| sysdata | data/0x52 | 0x410000 | 0x10000 | |
+| crash | data/0x53 | 0x420000 | 0x40000 | |
+| assets | data/0x40 | 0x460000 | 0x300000 | |
+| c6img_a | data/0x54 | 0x760000 | 0x200000 | kernel_a's C6 bundle (the layout-1 `c6img`, same offset) |
+| c6img_b | data/0x55 | 0x960000 | 0x200000 | kernel_b's C6 bundle |
+| storage | data/0x83 | 0xB60000 | 0x4A0000 | shrunk from 0x960000 (nothing reads it) |
+
+- **Updater (#640):** an update writes a slot's kernel image and its paired c6img partition together. Both are
+  committed through the bootstate trial, and the C6 manager installs the bundle of the slot that booted.
+- **Rollout:** the stage, the table and both kernels go on together. With the old table the stage reports
+  `layout_id 0`, and the kernel then writes no bootstate. The c6-dev bench route still writes slot A's partition
+  at 0x760000.
+
 ## RAM (HP SRAM 0x40800000..0x40880000)
 
 | range | use |

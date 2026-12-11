@@ -23,7 +23,8 @@ use crate::timebase::now_us;
 use crate::{kreply, kreplyln};
 use boot_core::c6img::{self, Bundle};
 use boot_core::flash::FlashRead;
-use boot_core::layout::C6IMG;
+// the c6-dev bench route writes and installs slot A's C6 partition, the old single c6img (#734 split it per slot)
+use boot_core::layout::C6IMG_A as C6IMG;
 use boot_core::md5::Md5;
 use core::mem::MaybeUninit;
 use lichen_kcore::c6bench::{self as cb, C6Cmd, C6State, EndAction, State};
