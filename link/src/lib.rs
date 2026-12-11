@@ -24,6 +24,7 @@
 extern crate std;
 
 pub mod frame;
+pub mod hci;
 pub mod link;
 pub mod msg;
 pub mod net;
