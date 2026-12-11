@@ -34,6 +34,20 @@ pub const BOARD: Limits = Limits { warn: 50_000, clear: 45_000, off: 60_000, ris
 const BLIND: u8 = 12;
 /// The monitor is fed once per this long.
 pub const THERMAL_POLL_MS: u32 = 5_000;
+/// A due reading waits this long for the shared I2C bus before it goes on without the board sensor.
+pub const BUS_GRACE_MS: u32 = 1_000;
+
+/// The thermal watch's schedule: whether a reading is due at `now_ms` (due since `next_ms`, both wrapping) and what it
+/// covers. `Some((board, next))`: read the die now, the board sensor only with `board`, and again at `next`. The die
+/// needs no bus: a bus that never frees only blinds the board monitor (review-631 M1).
+pub fn watch_due(now_ms: u32, next_ms: u32, bus_free: bool) -> Option<(bool, u32)> {
+    let late = now_ms.wrapping_sub(next_ms) as i32;
+    if late < 0 || (!bus_free && (late as u32) < BUS_GRACE_MS) {
+        return None;
+    }
+    let from = if (late as u32) < THERMAL_POLL_MS { next_ms } else { now_ms };
+    Some((bus_free, from.wrapping_add(THERMAL_POLL_MS)))
+}
 /// Readings in a row that warn, clear or shut down: one glitch changes nothing.
 const CONFIRM: u8 = 2;
 /// The newest reading and the 60 s before it at `THERMAL_POLL_MS`.

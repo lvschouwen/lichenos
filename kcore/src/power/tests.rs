@@ -224,3 +224,17 @@ fn a_pass_that_could_not_run_parks_and_never_requests_an_unprepared_sleep() {
     assert_eq!(end_of(Some(true)), Some(End::Sleep));
     assert_eq!(end_of(Some(false)), None);
 }
+
+#[test]
+fn a_bus_that_never_frees_does_not_stop_the_die_readings() {
+    assert_eq!(watch_due(4_999, 5_000, true), None, "not due");
+    assert_eq!(watch_due(5_000, 5_000, true), Some((true, 10_000)));
+    // a transfer on the wire at the due time: wait for it, so the board monitor's window is not restarted
+    assert_eq!(watch_due(5_001, 5_000, false), None);
+    assert_eq!(watch_due(5_999, 5_000, false), None);
+    // stuck: the die is read without the board sensor, on the same 5 s grid
+    assert_eq!(watch_due(6_000, 5_000, false), Some((false, 10_000)));
+    // far behind, and across the clock's wrap
+    assert_eq!(watch_due(20_000, 5_000, true), Some((true, 25_000)));
+    assert_eq!(watch_due(500, u32::MAX - 499, false), Some((false, 4_500)));
+}

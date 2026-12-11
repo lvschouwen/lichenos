@@ -69,7 +69,7 @@ mod thermal {
     use core::sync::atomic::{AtomicU32, Ordering};
     use lichen_kcore::bme690::{Bme690, Bus};
     use lichen_kcore::i2c::Txn;
-    use lichen_kcore::power::{Event, Thermal, BOARD, DIE, THERMAL_POLL_MS};
+    use lichen_kcore::power::{watch_due, Event, Thermal, BOARD, DIE, THERMAL_POLL_MS};
 
     /// The uptime in ms (wrapping) of the thermal watch's next reading.
     static NEXT_MS: AtomicU32 = AtomicU32::new(THERMAL_POLL_MS);
@@ -92,23 +92,28 @@ mod thermal {
         }
     }
 
-    /// Every serve pass: a timestamp compare, and every `THERMAL_POLL_MS` (once the keyboard's transfer, if any, is
-    /// over) the cold body. It needs no display, shell or app (v2 #281).
+    /// Every serve pass: a timestamp compare, and every `THERMAL_POLL_MS` the cold body. The die is read on time; the
+    /// board sensor shares the keyboard's bus (`watch_due`). It needs no display, shell or app (v2 #281).
     pub(in crate::prod) fn watch() {
         let now = (crate::timebase::now_us() / 1000) as u32;
-        if (now.wrapping_sub(NEXT_MS.load(Ordering::Relaxed)) as i32) < 0 || !crate::input::share_bus() {
+        let next = NEXT_MS.load(Ordering::Relaxed);
+        if (now.wrapping_sub(next) as i32) < 0 {
             return;
         }
-        NEXT_MS.store(now.wrapping_add(THERMAL_POLL_MS), Ordering::Relaxed);
-        let _ = watch_cold(0);
+        let Some((board, next)) = watch_due(now, next, crate::input::share_bus()) else {
+            return;
+        };
+        NEXT_MS.store(next, Ordering::Relaxed);
+        let _ = watch_cold(board);
     }
 
-    crate::kcold_fn!(11, __kcold_entry_11, watch_cold(_unused: u32) -> () {
+    crate::kcold_fn!(11, __kcold_entry_11, watch_cold(board: bool) -> () {
         // SAFETY: core 0's serve pass is the only caller; the borrow ends with this call.
         let w = unsafe { WATCH.get() };
         let mc = millicelsius();
         act("die", mc, w.die.update(&DIE, mc));
-        let mc = w.sensor.poll(&mut I2c0);
+        // no bus is "no reading": the board monitor reports itself blind after a minute
+        let mc = if board { w.sensor.poll(&mut I2c0) } else { 0 };
         if mc != 0 && !w.seen {
             w.seen = true;
             kprintln!("kernel: thermal: board sensor {mc} mC");
