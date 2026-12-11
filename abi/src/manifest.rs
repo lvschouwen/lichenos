@@ -64,10 +64,15 @@ pub mod cap {
     /// other app's. Inside `SD_CEILING`: an SD app may hold it (owner decision 2026-12-11), and what it stores is
     /// session-only until a reviewed persistence exists.
     pub const APP_SECRETS: u32 = 1 << 11;
-    pub const ALL: u32 = (1 << 12) - 1;
-    /// The most an app loaded from SD may hold: never update, power control, settings writes, radio transmit or raw
-    /// devices (#624 decision 8; whether a user may raise it per app is an open owner question).
-    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS;
+    /// lora TX (#637): sending a MeshCore frame through the radio service. Inside `SD_CEILING`: an ordinary SD app may ask
+    /// for it and the user approves at install (owner decision 2026-12-11); the safety is the C6's airtime meter and region
+    /// cap (`lichen_link::airtime`), not this bit. Distinct from `RADIO_TX`, the raw radio, which stays outside the ceiling.
+    /// Receiving needs nothing.
+    pub const LORA: u32 = 1 << 12;
+    pub const ALL: u32 = (1 << 13) - 1;
+    /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
+    /// (#624 decision 8; whether a user may raise it per app is an open owner question).
+    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA;
 }
 
 /// Where an image was loaded from, as the kernel knows it (never as the image claims).
@@ -115,7 +120,7 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::NET, svc::net::op::LISTEN | svc::net::op::BIND) => cap::NET | cap::NET_LISTEN,
         (id::NET, _) => cap::NET,
         (id::SENSOR, svc::sensor::op::CALIBRATE) => cap::SETTINGS_WRITE,
-        (id::LORA, svc::lora::op::TX) => cap::RADIO_TX,
+        (id::LORA, svc::lora::op::TX) => cap::LORA,
         _ => 0,
     }
 }
@@ -402,7 +407,7 @@ mod tests {
             Manifest { handles: HANDLES_MAX + 1, ..M },
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
-            Manifest { caps: 1 << 12, ..M },
+            Manifest { caps: cap::ALL + 1, ..M },
             Manifest { services: 1 << 12, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {

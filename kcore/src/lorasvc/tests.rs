@@ -2,7 +2,7 @@ extern crate std;
 use super::*;
 use lichen_abi::manifest::cap;
 
-const TX: u32 = cap::RADIO_TX;
+const TX: u32 = cap::LORA;
 
 fn ready() -> LoraSvc {
     let mut s = LoraSvc::new();
@@ -108,7 +108,7 @@ fn two_connections_assemble_independently_and_a_dead_one_leaves_nothing() {
 #[test]
 fn nobody_without_the_transmit_capability_sends_and_everybody_may_listen_and_ask() {
     let mut s = ready();
-    for caps in [0, cap::SD_CEILING, cap::NET] {
+    for caps in [0, cap::NET | cap::SPAWN, cap::RADIO_TX] {
         assert_eq!(
             s.handle(1, caps, &Request::Tx { prio: Prio::Message, total: 1, off: 0, part: &[1] }),
             Err(err::EPERM)

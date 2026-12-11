@@ -7,8 +7,9 @@
 //! `TxStatus` with the reason; the service never retries by itself, and apps only ever send class 0 (ordinary mesh
 //! traffic): the bulk class is for the update service.
 //!
-//! **Capabilities** (`manifest::op_needs`): `TX` needs `cap::RADIO_TX`, which no SD app holds (`SD_CEILING`); receiving,
-//! `INFO` and `TX_STATUS` need nothing. A refused op is `EPERM`.
+//! **Capabilities** (`manifest::op_needs`): `TX` needs `cap::LORA`, which an SD app may hold (inside `SD_CEILING`, granted
+//! with the user's approval at install); the raw-radio `cap::RADIO_TX` is not involved. Receiving, `INFO` and `TX_STATUS`
+//! need nothing. A refused op is `EPERM`.
 //!
 //! **Frames are at most 255 bytes and a message holds at most 240**, so a frame crosses in parts: `TX` carries the frame
 //! `CHUNK` bytes at a time (offset and total on every part; the frame is complete when the parts cover the total in order,
@@ -349,8 +350,14 @@ mod tests {
         for o in [op::INFO, op::RX, op::TX_STATUS] {
             assert_eq!(op_needs(id::LORA, o), 0, "op {o}");
         }
-        assert_eq!(op_needs(id::LORA, op::TX), cap::RADIO_TX);
-        assert_eq!(permits(cap::SD_CEILING, id::LORA, op::TX, None), Err(crate::err::EPERM), "no SD app may transmit");
-        assert_eq!(permits(cap::RADIO_TX, id::LORA, op::TX, None), Ok(()));
+        assert_eq!(op_needs(id::LORA, op::TX), cap::LORA);
+        assert_eq!(permits(cap::SD_CEILING, id::LORA, op::TX, None), Ok(()), "an SD app may hold the lora cap");
+        assert_eq!(permits(cap::NET | cap::SPAWN, id::LORA, op::TX, None), Err(crate::err::EPERM));
+        assert_eq!(
+            permits(cap::RADIO_TX, id::LORA, op::TX, None),
+            Err(crate::err::EPERM),
+            "the raw radio is not the lora cap"
+        );
+        assert_eq!(cap::SD_CEILING & cap::RADIO_TX, 0, "the raw radio stays outside the SD ceiling");
     }
 }

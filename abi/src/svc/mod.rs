@@ -52,7 +52,7 @@ pub mod id {
     /// (`svc::sensor`, SDK `sensor`).
     pub const SENSOR: u16 = 15;
     /// The radio service (#637): MeshCore frames to and from the LoRa radio over the link (`svc::lora`, SDK `lora`). `TX`
-    /// needs `cap::RADIO_TX` (`manifest::op_needs`); the C6 enforces the airtime policy.
+    /// needs `cap::LORA` (`manifest::op_needs`, inside the SD ceiling); the C6 enforces the airtime policy.
     pub const LORA: u16 = 16;
     /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
     /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
