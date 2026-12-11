@@ -10,7 +10,6 @@ indirect-rom | 5flash9FlashRead4read$ | 1024
 indirect-rom | ^stage_main$ | 1024
 indirect-caller | ^OUTLINED_FUNCTION_0$ | 1024
 indirect-caller | ^OUTLINED_FUNCTION_1$ | 1024
-indirect-caller | ^OUTLINED_FUNCTION_2$ | 1024
-indirect-caller | ^OUTLINED_FUNCTION_4$ | 1024
+indirect-caller | ^OUTLINED_FUNCTION_3$ | 1024
 # c6_jump: `jr a2` into the kernel, the end of the stage (no return, nothing is called from this stack afterwards)
 indirect-handoff | ^c6_jump$ | 1
