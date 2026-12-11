@@ -398,7 +398,10 @@ mod tests {
                 .encode(&mut [0u8; 400]),
             None
         );
-        assert_eq!(Request::Tx { seq: 0, class: Class::Mesh, prio: Prio::Message, frame: &[0; 10] }.encode(&mut b), None);
+        assert_eq!(
+            Request::Tx { seq: 0, class: Class::Mesh, prio: Prio::Message, frame: &[0; 10] }.encode(&mut b),
+            None
+        );
         assert_eq!(Event::Rx { rssi_dbm: 0, snr_q4: 0, frame: &[] }.encode(&mut b), None);
     }
 
@@ -411,7 +414,11 @@ mod tests {
             let b: Vec<u8> = (0..n)
                 .map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    if i == 0 { [1, 2, 0x81, 0x82, 0x83, 0x84][(seed >> 16) as usize % 6] } else { (seed >> 16) as u8 }
+                    if i == 0 {
+                        [1, 2, 0x81, 0x82, 0x83, 0x84][(seed >> 16) as usize % 6]
+                    } else {
+                        (seed >> 16) as u8
+                    }
                 })
                 .collect();
             let _ = Request::decode(&b);
@@ -428,7 +435,11 @@ mod tests {
             let b: Vec<u8> = (0..n)
                 .map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    if i == 0 { [1, 0x81, 0x83][(seed >> 16) as usize % 3] } else { (seed >> 18) as u8 % 4 }
+                    if i == 0 {
+                        [1, 0x81, 0x83][(seed >> 16) as usize % 3]
+                    } else {
+                        (seed >> 18) as u8 % 4
+                    }
                 })
                 .collect();
             if let Ok(r) = Request::decode(&b) {
