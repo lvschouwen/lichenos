@@ -9,10 +9,10 @@
 //!
 //! What is not wired yet, and what it costs:
 //! - StopApps / Notify: nothing asks the apps; the core-1 stall at the end stops them mid-instruction.
-//! - BacklightOff: the backlight is the C6's (LEDC); the C6 link is not in prod (#734). HoldC6 stops the PWM source.
-//! - DeepSleep: PMU deep sleep (`hw::sleep`) with no wake source; EN reset or a power cycle boots again. Whether the
-//!   IP5306 then sees under about 50 mA and cuts the 5 V after about 32 s needs a run on battery (no USB power). The panel
-//!   and the card keep their supplies.
+//! - BacklightOff: the backlight is the C6's (LEDC) and nothing asks it over the link; HoldC6 stops the PWM source.
+//! - DeepSleep: PMU deep sleep (`hw::sleep`) with no wake source in prod; EN reset or a power cycle boots again. Whether
+//!   the IP5306 then sees under about 50 mA and cuts the 5 V after about 32 s needs a run on battery (no USB power). The
+//!   panel and the card keep their supplies.
 #[cfg(feature = "kcold")]
 use super::blk;
 use crate::global::Global;
@@ -20,7 +20,7 @@ use crate::kprintln;
 use crate::platform::{self, hw};
 #[cfg(feature = "kcold")]
 use core::sync::atomic::{AtomicBool, Ordering};
-use lichen_kcore::power::Book;
+use lichen_kcore::power::{Book, End};
 #[cfg(feature = "kcold")]
 use lichen_kcore::power::{Sequencer, Step};
 
@@ -36,7 +36,7 @@ const SYNC_BIT: u8 = 1 << 2;
 static THERMAL: AtomicBool = AtomicBool::new(false);
 
 /// The booked power-off is a thermal one: arm the backstop.
-#[cfg(thermal_watch)]
+#[cfg(feature = "kcold")]
 pub(super) fn set_thermal() {
     THERMAL.store(true, Ordering::Relaxed);
 }
@@ -52,22 +52,21 @@ pub(super) fn book() -> &'static mut Book {
 pub(super) fn drive(_now_ms: u32) {
     hw::c6::hold_through_sleep();
     hw::sleep::prepare(wake_secs());
-    halt();
+    halt(End::Sleep);
 }
 
 /// One serve pass of a booked power-off at uptime `now_ms` (idempotent: the first call begins the sequence).
 #[cfg(feature = "kcold")]
 pub(super) fn drive(now_ms: u32) {
     // the sequencer's last step hands back: the end state runs from internal RAM, not from the cold code in PSRAM
-    if drive_cold(now_ms).unwrap_or(true) {
-        halt();
+    if let Some(end) = lichen_kcore::power::end_of(drive_cold(now_ms).ok()) {
+        halt(end);
     }
 }
 
-// Cold (#842): it runs once per power-off. True when the sequence reached its end; a refused blob (`NotReady`) goes
-// straight to the end state, a power-off must happen.
+// Cold (#842): it runs once per power-off. True when the sequence reached its end, with the sleep state written.
 #[cfg(feature = "kcold")]
-crate::kcold_fn!(10, __kcold_entry_10, drive_cold(now_ms: u32) -> bool {
+crate::kcold_fn!(12, __kcold_entry_12, drive_cold(now_ms: u32) -> bool {
     // SAFETY: as `book`.
     let seq = unsafe { SEQ.get() };
     seq.begin(now_ms, THERMAL.load(Ordering::Relaxed));
@@ -128,18 +127,26 @@ fn wake_secs() -> Option<u32> {
     cfg!(feature = "sys-dev").then_some(DEV_WAKE_SECS)
 }
 
-/// The end state: core 1 stalled, the RWDT off, PMU deep sleep (`sleep::prepare` has run, unless the cold blob was
-/// refused). Never returns: a PMU that does not sleep leaves core 0 parked in `wfi` with every wake off.
-fn halt() -> ! {
-    kprintln!("kernel: power-off: deep sleep");
+/// The end state: core 1 stalled, the RWDT off, then PMU deep sleep (`sleep::prepare` has run). Never returns: a PMU
+/// that does not sleep, and a sequence that could not run, leave core 0 parked in `wfi` with every wake off. Resident:
+/// the clock and the supply move under it, and it must work without the cold code.
+fn halt(end: End) -> ! {
+    if end == End::Park {
+        hw::c6::hold_through_sleep();
+        kprintln!("kernel: power-off: cold code not ready, C6 held, parked without deep sleep");
+    } else {
+        kprintln!("kernel: power-off: deep sleep");
+    }
     platform::flush();
     // SAFETY: core 1 was started by the boot; nothing waits on it from here on and the badge is going dark.
     unsafe {
         let _ = hw::core1::stall(100_000);
     }
     hw::rwdt::off();
-    hw::sleep::enter();
-    kprintln!("kernel: power-off: sleep refused");
-    platform::flush();
+    if end == End::Sleep {
+        hw::sleep::enter();
+        kprintln!("kernel: power-off: sleep refused");
+        platform::flush();
+    }
     platform::park()
 }

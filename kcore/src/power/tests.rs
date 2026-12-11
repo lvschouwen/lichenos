@@ -217,3 +217,10 @@ fn a_late_done_for_a_skipped_step_does_not_complete_the_next_one() {
     s.done(Step::BacklightOff);
     assert_eq!(s.poll(3_001), Some(Step::HoldC6));
 }
+
+#[test]
+fn a_pass_that_could_not_run_parks_and_never_requests_an_unprepared_sleep() {
+    assert_eq!(end_of(None), Some(End::Park));
+    assert_eq!(end_of(Some(true)), Some(End::Sleep));
+    assert_eq!(end_of(Some(false)), None);
+}

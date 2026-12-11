@@ -258,7 +258,7 @@ pub fn transact(t: &Txn, rx: &mut [u8]) -> Result<(), Error> {
 
 /// Whether another user of the bus (the thermal watch's BME690, #631) may take it now: not while a transfer of the
 /// keyboard's is on the wire. It brings the controller up when the keyboard service has not.
-#[cfg(thermal_watch)]
+#[cfg(feature = "kcold")]
 pub fn share_bus() -> bool {
     let s = st();
     !s.xfer.busy() && (s.running || hw::i2c::init(BUS_HZ).is_ok())
@@ -266,7 +266,7 @@ pub fn share_bus() -> bool {
 
 /// A short blocking transaction after `share_bus` said yes, in the same serve pass: the keyboard cannot start one in
 /// between. Its completion interrupt is acked by `poll` like any that finds the keyboard's state idle.
-#[cfg(thermal_watch)]
+#[cfg(feature = "kcold")]
 pub fn shared_transact(t: &Txn, rx: &mut [u8]) -> Result<(), Error> {
     let r = blocking(t, rx);
     // A cut transfer can leave a slave holding SDA (as `finish`).

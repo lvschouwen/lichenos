@@ -314,6 +314,26 @@ impl Default for Sequencer {
     }
 }
 
+/// How a power-off ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Deep sleep: the sleep state and the wake are written.
+    Sleep,
+    /// Core 0 parked, no sleep requested.
+    Park,
+}
+
+/// What one pass of the cold sequence leads to: `Some(true)` it handed out the last step and wrote the sleep state,
+/// `Some(false)` it goes on next pass, `None` its code could not be called. A sleep requested then would have no
+/// configuration and no wake (bench row C on 47b343a2: dark until a reset), so the badge parks instead.
+pub fn end_of(pass: Option<bool>) -> Option<End> {
+    match pass {
+        Some(true) => Some(End::Sleep),
+        Some(false) => None,
+        None => Some(End::Park),
+    }
+}
+
 /// The booked power op: at most one, and the stronger wins. Power-off beats reboot beats sleep, so a power-off asked
 /// after a reboot replaces it, and a reboot asked after a power-off stays off (v2 #292).
 #[derive(Clone, Copy, Debug, Default)]
