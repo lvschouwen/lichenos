@@ -262,6 +262,12 @@ fn block_on<F: core::future::Future>(f: F) -> F::Output {
     }
 }
 
+/// In the radio-scan bench build only (review-735 M1): black_box makes the production and bench images run the same
+/// code, so c6/check.sh tells them apart by this text: present in kernel-c6-radio-scan.bin, absent from kernel-c6.bin.
+#[cfg(feature = "radio-scan")]
+#[used]
+static RADIO_SCAN_MARKER: &str = "LICHEN-C6-RADIO-SCAN-BUILD";
+
 /// The radio thread: Wi-Fi up as a station that never joins, then a passive scan every 30 s (no probe request, no
 /// transmission), each summarised in one `c6 wifi: scan` line.
 pub fn thread() -> ! {
@@ -269,6 +275,8 @@ pub fn thread() -> ! {
     threads::sleep_ms(500);
     // Off unless the bench build asks for it (feature `radio-scan`). black_box keeps the decision a run-time one, so the
     // radio code stays linked (and its libraries checked against radio-blobs.toml) in the production image too.
+    #[cfg(feature = "radio-scan")]
+    say(format_args!("c6 wifi: {}", RADIO_SCAN_MARKER));
     if !core::hint::black_box(cfg!(feature = "radio-scan")) {
         say(format_args!("c6 wifi: off (no radio-scan build; the radio service #637 starts it)"));
         loop {

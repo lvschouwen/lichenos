@@ -49,6 +49,9 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     let info = boot_info(magic, info_at);
     hw::rwdt_feed();
     let hal = hal_init();
+    // esp_hal::init switched the RWDT off (and SWD and the TIMG watchdogs): re-arm it at the stage's 10 s hand-over,
+    // or a panic or fault before the first tick re-arms it would park the C6 for good (review-735 M2)
+    hw::rwdt_arm(10_000);
     // backlight first (v2's rule): the display at 30 % and the keyboard at 10 % from the first thing this kernel does
     backlight::init();
     let mut con = Uart;

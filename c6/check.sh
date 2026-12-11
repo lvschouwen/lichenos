@@ -52,6 +52,11 @@ cargo build --locked -q --release -p lichen-c6-kernel --features spi1 --target $
 # the radio-scan bench build (#735: Wi-Fi up and a passive scan every 30 s; off in the production image)
 cargo build --locked -q --release -p lichen-c6-kernel --features radio-scan --target $TARGET --target-dir target/radio-scan
 ../boot/pack-c6.sh target/radio-scan/$TARGET/release/lichen-c6-kernel target/kernel-c6-radio-scan.bin
+# review-735 M1: the scan's start is a run-time decision (black_box), so only this marker tells the images apart: the
+# production image must never be the bench build
+grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' target/kernel-c6-radio-scan.bin ||
+  { echo "the radio-scan bench image lacks its marker" >&2; exit 1; }
+! grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' "$OUT" || { echo "the production C6 image is a radio-scan build" >&2; exit 1; }
 # #754: access faults never push a frame (the faulting sp may sit in a guard): trap_common's first instructions
 # test mcause for 5 and 7 and branch to access_fault before the frame push
 grep -q '    beqz t0, access_fault' kernel/src/start.S && grep -q 'call k_access_fault' kernel/src/start.S ||
