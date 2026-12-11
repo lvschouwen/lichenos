@@ -375,7 +375,8 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
     echo "c6-dev code in $k" >&2
     exit 1
   fi
-  [ $k = kernel ] && continue
+  # prod and sys-dev-prod carry the C6 manager (#734, #852: the c6up words), so the ROM session belongs to both
+  [ $k = kernel ] || [ $k = kernel-sys-dev-prod ] && continue
   if grep -Eq "$c6_rom" <<<"$k_nm"; then
     echo "the C6 ROM session in $k, which has no C6 manager" >&2
     exit 1
