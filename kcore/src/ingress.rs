@@ -180,6 +180,25 @@ impl Ingress {
         Ok(self.got)
     }
 
+    /// The next piece of the upload at its offset `at` (#734, #850): one that landed already (a source that resent it
+    /// because the reply was lost) is taken again only when it is exactly the staged bytes there, and changes
+    /// nothing; any other offset is out of order.
+    pub fn push_at(&mut self, staging: &mut [u8], at: u32, data: &[u8]) -> Result<u32, Refusal> {
+        if self.phase != Phase::Receiving {
+            return Err(Refusal::Order);
+        }
+        if at == self.got {
+            return self.push(staging, data);
+        }
+        let again = (at as usize).checked_add(data.len()) == Some(self.got as usize)
+            && staging.get(at as usize..self.got as usize) == Some(data);
+        if again {
+            Ok(self.got)
+        } else {
+            Err(Refusal::Order)
+        }
+    }
+
     /// The upload is complete: it becomes a job (of the returned length) when `hash` of the staged bytes is `digest`,
     /// else it is dropped.
     pub fn commit(
@@ -345,6 +364,20 @@ mod tests {
         assert!(!q.drop_window() && q.window_open());
         q.done(true);
         assert!(q.drop_window());
+    }
+
+    /// #734, #850: a data line sent again after its reply was lost lands once; another offset is refused.
+    #[test]
+    fn a_resent_piece_lands_once() {
+        let mut q = Ingress::new();
+        let mut st = [0u8; 8];
+        q.begin_put(6, st.len(), "/a").unwrap();
+        assert_eq!(q.push_at(&mut st, 0, &[1, 2, 3]), Ok(3));
+        assert_eq!(q.push_at(&mut st, 0, &[1, 2, 3]), Ok(3), "the same piece again");
+        assert_eq!(q.push_at(&mut st, 0, &[1, 2, 9]), Err(Refusal::Order), "other bytes at that offset");
+        assert_eq!(q.push_at(&mut st, 4, &[4]), Err(Refusal::Order), "a gap");
+        assert_eq!(q.push_at(&mut st, 3, &[4, 5, 6]), Ok(6));
+        assert_eq!(q.commit(&st, &hash(&[1, 2, 3, 4, 5, 6]), hash), Ok(6));
     }
 
     #[test]

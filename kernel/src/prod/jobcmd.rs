@@ -118,8 +118,12 @@ fn run(line: &str) -> Result<(), &'static str> {
             kreplyln!("fs append ready len={len}");
             Ok(())
         }
-        FsCmd::Data { bytes, len } => {
-            let off = q.push(staging(), &bytes[..len]).map_err(refused)?;
+        FsCmd::Data { bytes, len, at } => {
+            let off = match at {
+                Some(at) => q.push_at(staging(), at, &bytes[..len]),
+                None => q.push(staging(), &bytes[..len]),
+            }
+            .map_err(refused)?;
             kreplyln!("fs data ok off={off}");
             Ok(())
         }

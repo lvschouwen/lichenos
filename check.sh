@@ -185,7 +185,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf esp32p4,check-c,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,kcold,blk,sys-dev esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk esp32p4,kcold,blk,c6-mgr esp32p4,kcold,blk,sd-image \
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,kcold,blk,sys-dev esp32p4,kcold,blk,sys-dev,c6-mgr esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk esp32p4,kcold,blk,c6-mgr esp32p4,kcold,blk,sd-image \
   esp32p4,crash-test,kcold esp32p4,crash-test-late,kcold esp32p4,display-bench,kcold esp32p4,gfx-bench,kcold \
   esp32p4,gfx-bench-l2-64,kcold; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings

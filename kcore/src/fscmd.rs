@@ -4,7 +4,8 @@
 //! - `fs format blank|foreign|corrupt|ok`: destroys the card, naming the volume state it expects to destroy;
 //! - `fs wipe blank|foreign|corrupt`: damages the card so that it is in that state (bench rows for "mount never writes");
 //! - `fs rm <path>`: removes a file or an empty directory (an app is uninstalled file first);
-//! - `fs put <len> <path>`, `fs data <base64>` ..., `fs commit <sha256 hex>`, `fs abort`: an upload into the volume;
+//! - `fs put <len> <path>`, `fs data <base64> [<off>]` ..., `fs commit <sha256 hex>`, `fs abort`: an upload into the
+//!   volume; a data line that names its offset may be sent again when its reply was lost (#734, #850);
 //!   `fs append <len> <path>` in place of `put` adds the upload to the file's end (a file over the staging memory).
 //!
 //! A path is absolute, `[a-z0-9._-]` components: what an app id, the layout's directories and a test file need.
@@ -13,6 +14,8 @@ use lichen_abi::svc::fs::Volume;
 
 /// The most bytes one `fs data` line carries (its 88 base64 characters keep the line inside the console's 96).
 pub const DATA_MAX: usize = 66;
+/// The most bytes of a data line that names its offset (80 characters and up to 7 offset digits fit the 96).
+pub const DATA_AT_MAX: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsCmd<'a> {
@@ -33,9 +36,11 @@ pub enum FsCmd<'a> {
         len: u32,
         path: &'a str,
     },
+    /// `at`: the offset the line's bytes belong at, when it names one (a line sent twice then lands once).
     Data {
         bytes: [u8; DATA_MAX],
         len: usize,
+        at: Option<u32>,
     },
     Commit([u8; 32]),
     Abort,
@@ -159,7 +164,14 @@ pub fn parse(line: &str) -> Result<FsCmd<'_>, &'static str> {
             let len = len.parse().map_err(|_| BAD)?;
             Ok(FsCmd::Append { len, path: path_ok(p)? })
         }
-        ("data", Some(d), None) => base64(d).map(|(bytes, len)| FsCmd::Data { bytes, len }),
+        ("data", Some(d), None) => base64(d).map(|(bytes, len)| FsCmd::Data { bytes, len, at: None }),
+        ("data", Some(d), Some(at)) => {
+            let at = at.parse().ok().filter(|_| at.len() <= 7).ok_or(BAD)?;
+            match base64(d)? {
+                (bytes, len) if len <= DATA_AT_MAX => Ok(FsCmd::Data { bytes, len, at: Some(at) }),
+                _ => Err("bad_data"),
+            }
+        }
         ("commit", Some(d), None) => digest(d).map(FsCmd::Commit),
         ("abort", None, None) => Ok(FsCmd::Abort),
         _ => Err(BAD),
@@ -220,7 +232,7 @@ mod tests {
     #[test]
     fn data_lines_decode_and_a_full_line_fits_the_console() {
         let data = |s: &str| match parse(s) {
-            Ok(FsCmd::Data { bytes, len }) => Ok(bytes[..len].to_vec()),
+            Ok(FsCmd::Data { bytes, len, .. }) => Ok(bytes[..len].to_vec()),
             Ok(other) => panic!("{other:?}"),
             Err(e) => Err(e),
         };
@@ -237,5 +249,12 @@ mod tests {
         let over: String = "fs data ".chars().chain(core::iter::repeat_n('A', DATA_MAX / 3 * 4 + 4)).collect();
         assert_eq!(data(&over), Err("bad_data"));
         assert_eq!(parse(&["fs commit ", &"0f".repeat(32)].concat()), Ok(FsCmd::Commit([0x0F; 32])));
+        // #734: a data line with its offset fits the console's line at the largest offset an upload has
+        let b64: String = core::iter::repeat_n('A', DATA_AT_MAX / 3 * 4).collect();
+        let at = ["fs data ", &b64, " 5242880"].concat();
+        assert!(at.len() <= crate::console::LINE_MAX);
+        assert!(matches!(parse(&at), Ok(FsCmd::Data { len: DATA_AT_MAX, at: Some(5_242_880), .. })));
+        assert_eq!(parse(&[&full, " 0"].concat()), Err("bad_data"), "66 bytes and an offset do not fit");
+        assert!(parse("fs data Zm9v x").is_err() && parse("fs data Zm9v 12345678").is_err());
     }
 }

@@ -77,8 +77,11 @@ UPLOAD = os.path.expanduser("~/badge/v3/upload.bin")
 UPLOAD_MAX = 5 * 1024 * 1024  # a whole C6 bundle (#734; remote.rs UPLOAD_MAX)
 # the kernel's staging block: a larger file goes as one `fs put` piece, then `fs append` pieces (#734)
 UPLOAD_PIECE = 512 * 1024
-UPLOAD_CHUNK = 66  # kcore fscmd DATA_MAX: a full data line is the console's 96 bytes
-UPLOAD_LINE = re.compile(r"fs (abort|(put|append) [0-9]{1,7} /[a-z0-9._/-]+|data [A-Za-z0-9+/]{2,88}={0,2}|commit [0-9a-f]{64})"
+# kcore fscmd DATA_AT_MAX: a data line names its offset, so one whose reply was lost is sent again and lands once
+# (#734, #850); with the offset a full line is the console's 96 bytes
+UPLOAD_CHUNK = 60
+UPLOAD_LINE = re.compile(r"fs (abort|(put|append) [0-9]{1,7} /[a-z0-9._/-]+|data [A-Za-z0-9+/]{2,80}={0,2} [0-9]{1,7}"
+                         r"|commit [0-9a-f]{64})"
                          r"|c6up usb [0-9]{1,8}")
 # The C6 install words (#734, remote.rs c6up_word_ok: keep both equal). `c6up upload` is the helper's own: it sends
 # `c6up usb <len>` for the UPLOAD file and answers each `c6up want off=<n> len=<m>` with that window's data and commit.
@@ -126,7 +129,8 @@ def window_steps(piece):
     steps = []
     for at in range(0, len(piece), UPLOAD_CHUNK):
         part = piece[at:at + UPLOAD_CHUNK]
-        steps.append(("fs data " + base64.b64encode(part).decode("ascii"), f"fs data ok off={at + len(part)}", False, 0))
+        line = f"fs data {base64.b64encode(part).decode('ascii')} {at}"
+        steps.append((line, f"fs data ok off={at + len(part)}", False, 0))
     steps.append(("fs commit " + hashlib.sha256(piece).hexdigest(), f"fs commit ok len={len(piece)}", False, 0))
     return steps
 
@@ -384,6 +388,7 @@ class Sender:
         self.prior_term = None  # the SIGHUP/SIGTERM handlers to give back after a c6 write
         self.all, self.chunk_from, self.pace, self.sent = bytearray(), 0, None, False  # pacing (#816)
         self.upload, self.upload_at = None, 0  # an `fs upload` word's lines and where they are (#836)
+        self.upload_resent = False  # the current data line went out twice
         self.c6up = None  # a `c6up upload` word's file: windows are cut from it as the badge asks (#734)
 
     @property
@@ -443,6 +448,7 @@ class Sender:
             return
         line, _, _, wait = self.upload[self.upload_at]
         self.deadline = self.clock() + max(self.reply_secs, wait)
+        self.upload_resent = False
         if line is None:
             return
         if not UPLOAD_LINE.fullmatch(line):
@@ -475,10 +481,25 @@ class Sender:
                 self.note(f"c6up window off={at} len={n}")
                 self.upload += window_steps(self.c6up[at:at + n])
                 self.write_step()
+        if self.clock() >= self.deadline and self.resend_data():
+            return
         if self.clock() >= self.deadline:
             self.note(f"upload stopped at line {self.upload_at} of {len(self.upload)}")
             self.upload, self.c6up = None, None
             self.finish("no_reply")
+
+    def resend_data(self):
+        """A data line without its reply is sent once more (#850: the console may drop a line or its reply); it names
+        its offset, so it lands once either way."""
+        if self.upload_at >= len(self.upload) or self.upload_resent:
+            return False
+        line = self.upload[self.upload_at][0]
+        if line is None or not line.startswith("fs data "):
+            return False
+        self.note(f"upload resend line {self.upload_at}")
+        self.write_step()
+        self.upload_resent = True
+        return True
 
     def end_upload(self, text, how):
         self.upload, self.c6up = None, None

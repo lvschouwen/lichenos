@@ -4,8 +4,8 @@
 //! install from its own source.
 //!
 //! 1. **The paired manifest.** The other P4 slot's image carries the C6 manifest its pair must match; nothing else
-//!    says where, so its kernel image is verified (its SHA-256) and then scanned for it (`c6man::Scan`, one piece per
-//!    pass): exactly one manifest in verified bytes, or no install. When the C6 runs c6rec (recovery without SD), the target is this slot's own pair
+//!    says where, so its kernel image is verified (its SHA-256) and the whole verified image scanned for it
+//!    (`c6man::find_verified`): exactly one manifest in verified bytes, or no install. When the C6 runs c6rec (recovery without SD), the target is this slot's own pair
 //!    instead, and the manager repairs the working slot.
 //! 2. **The header.** The bundle's first window: its 4 KiB header must parse (CRC, canonical layout) and name exactly
 //!    that manifest's image (`c6mgr::matches`) before the C6 is touched.
@@ -24,8 +24,7 @@ use super::{begin, slot_name, Work, WORK};
 use crate::kreplyln;
 use crate::platform::hw::flash::SpiFlash;
 use crate::prod::jobs::{queue, stage_ready, staging, STAGE_LEN};
-use boot_core::flash::FlashRead;
-use boot_core::{c6, c6img, c6man, c6sel, image, layout};
+use boot_core::{c6, c6img, c6man, c6sel, layout};
 use core::sync::atomic::Ordering::Relaxed;
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::c6mgr::{self, feed::Feed, Target, Up};
@@ -34,12 +33,10 @@ use lichen_kcore::c6rom::Part;
 use lichen_kcore::c6upcmd::{self, C6Up};
 use lichen_kcore::ingress::Refusal;
 
-/// The other P4 slot's kernel image ends before its KCOLD blob: the most its verify reads.
-const IMAGE_MAX: u32 = layout::SLOT_KCOLD_OFFSET;
-/// Bytes of the other P4 slot scanned per pass.
-const SCAN_PER_PASS: u32 = 0x4000;
 /// A USB upload that brings no byte for this long ends the install (the C6 sits in its ROM loader, dark, meanwhile).
 const UPLOAD_IDLE_US: u64 = 30_000_000;
+/// A card window fs has not delivered in this long ends the install too (an fs that stopped answering).
+const SD_IDLE_US: u64 = 60_000_000;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
@@ -51,7 +48,7 @@ enum Source {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Idle,
-    Scan(u32),
+    Scan,
     Header,
     Stream,
 }
@@ -60,9 +57,6 @@ enum Step {
 pub(in crate::c6) struct Inst {
     src: Option<Source>,
     step: Step,
-    scan: c6man::Scan,
-    /// The other P4 slot's image length, once its SHA-256 verified: the scan stays inside what was verified.
-    scan_end: u32,
     target: Option<Target>,
     pub(super) feed: Feed,
     /// The bundle offset the stream waits for: set by the ROM write's source (`ops::RomIo::Stream`).
@@ -80,8 +74,6 @@ impl Inst {
         Inst {
             src: None,
             step: Step::Idle,
-            scan: c6man::Scan::new(),
-            scan_end: 0,
             target: None,
             feed: Feed::new(0, 0),
             need: None,
@@ -167,7 +159,7 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
         (w.s.inst.target, w.s.inst.step) = (Some(own), Step::Header);
         kreplyln!("c6up begin slot={} repair", slot_name(own.slot));
     } else {
-        w.s.inst.step = Step::Scan(0);
+        w.s.inst.step = Step::Scan;
         kreplyln!("c6up begin slot={}", slot_name(1 - own.slot));
     }
     Ok(())
@@ -191,50 +183,29 @@ pub(super) fn poll(w: &mut Work, now: u64) {
                 queue().release();
             }
         }
-        Step::Scan(pos) => scan(w, pos),
+        Step::Scan => scan(w),
         Step::Header => header(w, now),
         Step::Stream => stream(w, now),
     }
 }
 
-/// The other P4 slot's manifest: its image verified first (the SHA-256 it carries, as the stage checks it), then
-/// scanned a piece per pass; then the bundle's first window is asked for. A manifest is never taken from bytes that
-/// did not verify (review H1: this gate must not fail open).
+/// The other P4 slot's manifest (`c6man::find_verified`): its image's SHA-256 verified first, then exactly one
+/// manifest in the whole verified image, never from bytes that did not verify (#734 decision; review H1: this gate must
+/// not fail open). One pass (the verify and the scan read the image once each, a few hundred KB); then the bundle's
+/// first window is asked for.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-fn scan(w: &mut Work, pos: u32) {
+fn scan(w: &mut Work) {
     let Some(own) = w.s.mgr.target().map(|t| t.slot) else { return end(w, Err("no_target")) };
     let slot = 1 - own;
-    let base = layout::KERNEL_SLOTS[usize::from(slot)].offset;
+    let part = layout::KERNEL_SLOTS[usize::from(slot)];
     let Some(mut f) = SpiFlash::take() else { return }; // busy: the next pass
-    if pos == 0 && w.s.inst.scan_end == 0 {
-        let opts = image::VerifyOpts { chip_id: image::CHIP_ID_ESP32P4, require_hash: true };
-        match image::verify(&mut f, base, IMAGE_MAX, opts, &mut || {}) {
-            Ok(v) => w.s.inst.scan_end = v.image_len,
-            Err(_) => return end(w, Err("p4_image")),
-        }
-        return; // the scan from the next pass: the verify took this one
-    }
-    let scan_end = w.s.inst.scan_end;
-    let end_at = (pos + SCAN_PER_PASS).min(scan_end);
-    let mut buf = [0u8; 256];
-    let mut at = pos;
-    while at < end_at {
-        let n = (end_at - at).min(buf.len() as u32) as usize;
-        if f.read(base + at, &mut buf[..n]).is_err() {
-            return end(w, Err("p4_read"));
-        }
-        w.s.inst.scan.feed(&buf[..n]);
-        at += n as u32;
-    }
+    let found = c6man::find_verified(&mut f, part.offset, part.size, &mut || {});
     drop(f);
-    if at < scan_end {
-        w.s.inst.step = Step::Scan(at);
-        return;
-    }
-    let m = match w.s.inst.scan.result() {
-        c6man::Found::One(m) => m,
-        c6man::Found::None => return end(w, Err("p4_no_manifest")),
-        c6man::Found::Ambiguous => return end(w, Err("p4_manifest_ambiguous")),
+    let m = match found {
+        Ok(m) => m,
+        Err(c6man::FindError::Image) => return end(w, Err("p4_image")),
+        Err(c6man::FindError::None) => return end(w, Err("p4_no_manifest")),
+        Err(c6man::FindError::Ambiguous) => return end(w, Err("p4_manifest_ambiguous")),
     };
     let part = |offset, i: &c6man::Image| Part { offset, len: i.len, crc32: i.crc32, md5: i.md5 };
     let (stage, kernel) = (part(c6::STAGE_AT, &m.stage), part(c6sel::SLOT_AT[usize::from(slot)], &m.kernel));
@@ -329,9 +300,12 @@ fn arrival(w: &mut Work, now: u64) -> Result<(), &'static str> {
     if got != w.s.inst.got {
         (w.s.inst.got, w.s.inst.since) = (got, now);
     }
-    let usb = matches!(w.s.inst.src, Some(Source::Usb { .. }));
-    if w.s.inst.asked.is_some() && usb && now.saturating_sub(w.s.inst.since) > UPLOAD_IDLE_US {
-        return Err("upload_timeout");
+    let (idle, why) = match w.s.inst.src {
+        Some(Source::Usb { .. }) => (UPLOAD_IDLE_US, "upload_timeout"),
+        _ => (SD_IDLE_US, "sd_timeout"),
+    };
+    if w.s.inst.asked.is_some() && now.saturating_sub(w.s.inst.since) > idle {
+        return Err(why);
     }
     Ok(())
 }
@@ -399,7 +373,7 @@ fn end(w: &mut Work, r: Result<(), &'static str>) {
 fn step_name(s: Step) -> &'static str {
     match s {
         Step::Idle => "idle",
-        Step::Scan(_) => "scan",
+        Step::Scan => "scan",
         Step::Header => "header",
         Step::Stream => "stream",
     }
