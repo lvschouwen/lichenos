@@ -8,7 +8,7 @@ use core::cell::Cell;
 use lichen_abi::msg::{decode as dec, encode as enc};
 use lichen_abi::svc::blk::{Info, State};
 use lichen_abi::svc::fs::{open, Reply as FsReply, Request as FsRequest};
-use lichen_kcore::blksvc::{BlkSvc, Host, IoError};
+use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
 use std::boxed::Box;
 use std::rc::Rc;
@@ -23,9 +23,16 @@ struct Card {
     broken: bool,
     now: u64,
     reprobes: u32,
+    shutdown: Shutdown,
 }
 struct Fake(Rc<std::cell::RefCell<Card>>, [u8; SECTOR]);
 impl Host for Fake {
+    fn shutdown(&self) -> Shutdown {
+        self.0.borrow().shutdown
+    }
+    fn synced(&mut self) {
+        self.0.borrow_mut().shutdown = Shutdown::Synced;
+    }
     fn is_fs(&self, pid: u32) -> bool {
         pid == FS_PID
     }
@@ -128,7 +135,14 @@ fn rig(formatted: bool) -> Rig {
         disk = shared.take();
     }
     let info = Info { state: State::Ready, generation: 1, sectors: SECTORS as u64, read_only: false };
-    let card = Rc::new(std::cell::RefCell::new(Card { disk, info, broken: false, now: 0, reprobes: 0 }));
+    let card = Rc::new(std::cell::RefCell::new(Card {
+        disk,
+        info,
+        broken: false,
+        now: 0,
+        reprobes: 0,
+        shutdown: Shutdown::No,
+    }));
     let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR]))));
     let (down, calls) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(0)));
     let client: &'static Shared<Wire> =
@@ -267,4 +281,30 @@ fn garbage_on_the_card_is_an_error_not_a_fault_of_the_process() {
         }
     }
     let _ = FsError::Io;
+}
+
+/// What a power cut now would leave of `path`: a second server mounts a copy of the card.
+fn length_on_a_copy(r: &Rig, path: &str) -> u64 {
+    let mut after = rig(false);
+    after.card.borrow_mut().disk = r.card.borrow().disk.clone();
+    match call(&mut after.srv, FsRequest::Stat { path }) {
+        Ok(FsReply::Stat(st)) => st.size,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
+    let mut r = rig(true);
+    let f = file(call(&mut r.srv, FsRequest::Open { path: "/sd/open.txt", flags: CREATE }));
+    assert!(call(&mut r.srv, FsRequest::Write { file: f, data: b"unsynced" }).is_ok());
+    assert_eq!(length_on_a_copy(&r, "/sd/open.txt"), 0, "the size is not on the card yet");
+    r.card.borrow_mut().shutdown = Shutdown::Wanted;
+    assert!(r.srv.sync_all());
+    assert_eq!(length_on_a_copy(&r, "/sd/open.txt"), 8);
+    r.srv.medium().blk.borrow_mut().shutdown(true);
+    assert_eq!(r.card.borrow().shutdown, Shutdown::Synced);
+    let at_cut = r.card.borrow().disk.clone();
+    let _ = call(&mut r.srv, FsRequest::Write { file: f, data: &[4; 200] });
+    assert!(r.card.borrow().disk == at_cut, "nothing reaches the card after the flush");
 }

@@ -3,15 +3,16 @@
 //! shell or an app (v2 #281): a step that has no path yet is logged and counts as done, and every other step has a
 //! deadline in the sequencer.
 //!
-//! What is not wired yet, and what it costs (the bench row decides what comes next):
+//! SyncStorage spans serve passes: the block service tells fs (`blk::sync_ask`, BLK `SHUTDOWN`), fs flushes its volume
+//! and answers; fs polls, so core 1 keeps running. After its answer the block service takes no further write. A silent
+//! fs is passed at the step's deadline, and the line below says that unsynced data was lost.
+//!
+//! What is not wired yet, and what it costs:
 //! - StopApps / Notify: nothing asks the apps; the core-1 stall at the end stops them mid-instruction.
-//! - SyncStorage: fs-svc is a process and the kernel has no call into it: unsynced card data is LOST at a power-off.
-//!   The system service must ask fs to sync first (a later increment), as v2's `sd_unmount` did. The fs protocol has
-//!   SYNC now (#631), so a client can flush before it asks for POWER; a kernel-initiated power-off (battery, thermal)
-//!   still cannot: the kernel is not an IPC client of a U-mode service.
 //! - BacklightOff: the backlight is the C6's (LEDC); the C6 link is not in prod (#734). HoldC6 stops the PWM source.
 //! - DeepSleep: the interim is a halt (core 1 stalled, the RWDT off, core 0 parked in `wfi` with every wake off), not
 //!   PMU deep sleep. Whether the IP5306 sees under about 50 mA and cuts the 5 V after about 32 s is the bench question.
+use super::blk;
 use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
@@ -22,6 +23,8 @@ use lichen_kcore::power::{Book, Sequencer, Step};
 static BOOK: Global<Book> = Global::new(Book::new());
 static SEQ: Global<Sequencer> = Global::new(Sequencer::new());
 
+/// `SyncStorage`'s bit in `Sequencer::skipped` (its index in `kcore::power::STEPS`).
+const SYNC_BIT: u8 = 1 << 2;
 static THERMAL: AtomicBool = AtomicBool::new(false);
 
 /// The booked power-off is a thermal one: arm the backstop.
@@ -37,26 +40,60 @@ pub(super) fn book() -> &'static mut Book {
 
 /// One serve pass of a booked power-off at uptime `now_ms` (idempotent: the first call begins the sequence).
 pub(super) fn drive(now_ms: u32) {
-    // SAFETY: as `book`.
-    let seq = unsafe { SEQ.get() };
-    seq.begin(now_ms, THERMAL.load(Ordering::Relaxed));
-    while let Some(step) = seq.poll(now_ms) {
-        run(step);
-        seq.done(step);
+    // the sequencer's last step hands back: the end state runs from internal RAM, not from the cold code in PSRAM
+    if drive_cold(now_ms).unwrap_or(true) {
+        halt();
     }
 }
 
-fn run(step: Step) {
+// Cold (#842): it runs once per power-off. True when the sequence reached its end; an image without the blob (`NotReady`)
+// goes straight to the end state, a power-off must happen.
+crate::kcold_fn!(10, __kcold_entry_10, drive_cold(now_ms: u32) -> bool {
+    // SAFETY: as `book`.
+    let seq = unsafe { SEQ.get() };
+    seq.begin(now_ms, THERMAL.load(Ordering::Relaxed));
+    // ignored unless the sync is the step that runs
+    if blk::synced() {
+        seq.done(Step::SyncStorage);
+    }
+    while let Some(step) = seq.poll(now_ms) {
+        if step == Step::DeepSleep {
+            return true;
+        }
+        if run(step, seq.skipped()) {
+            seq.done(step);
+        }
+    }
+    false
+});
+
+/// Starts `step`; true when it is finished already.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn run(step: Step, skipped: u8) -> bool {
     match step {
-        Step::StopApps | Step::Notify | Step::SyncStorage | Step::BacklightOff => {
-            kprintln!("kernel: power-off {step:?}: no path yet, continuing");
+        Step::StopApps | Step::Notify => kprintln!("kernel: power-off {step:?}: no path yet, continuing"),
+        Step::SyncStorage => {
+            if blk::sync_ask() {
+                kprintln!("kernel: power-off: waiting for fs to sync");
+                return false;
+            }
+            kprintln!("kernel: power-off: no fs, nothing to sync");
+        }
+        Step::BacklightOff => {
+            let sync = match (blk::synced(), skipped & SYNC_BIT != 0) {
+                (true, _) => "done",
+                (false, true) => "TIMED OUT, unsynced data is lost",
+                (false, false) => "not needed",
+            };
+            kprintln!("kernel: power-off: storage sync {sync}");
         }
         Step::HoldC6 => {
             hw::c6::hold_reset();
             kprintln!("kernel: power-off: C6 held in reset");
         }
-        Step::DeepSleep => halt(),
+        Step::DeepSleep => {}
     }
+    true
 }
 
 /// The interim low-power end state (see the module docs). Never returns.

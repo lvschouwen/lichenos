@@ -1,5 +1,5 @@
 use super::*;
-use lichen_abi::msg::encode;
+use lichen_abi::msg::{decode, encode};
 extern crate std;
 use std::vec::Vec;
 
@@ -16,6 +16,7 @@ struct Fake {
     io: u32,
     reprobes: u32,
     now: u64,
+    shutdown: Shutdown,
 }
 
 impl Fake {
@@ -32,11 +33,18 @@ impl Fake {
             io: 0,
             reprobes: 0,
             now: 0,
+            shutdown: Shutdown::No,
         }
     }
 }
 
 impl Host for Fake {
+    fn shutdown(&self) -> Shutdown {
+        self.shutdown
+    }
+    fn synced(&mut self) {
+        self.shutdown = Shutdown::Synced;
+    }
     fn is_fs(&self, pid: u32) -> bool {
         pid == FS
     }
@@ -387,4 +395,38 @@ fn only_a_transfer_on_a_ready_card_counts_as_touching_the_medium() {
     call(&mut s, FS, &read).unwrap();
     assert!(s.take_touched());
     assert!(!s.take_touched(), "taken once");
+}
+
+/// What `Shutdown{done}` answers: whether a power-off still waits.
+fn wanted(s: &mut BlkSvc<Fake>, pid: u32, done: bool) -> Result<bool, isize> {
+    let m = call(s, pid, &Request::Shutdown { done })?;
+    match decode::<Reply>(&m) {
+        Ok((_, Ok(Reply::Shutdown { wanted }))) => Ok(wanted),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_power_off_handshake_asks_fs_once_and_stops_writes_after_its_flush() {
+    let mut s = svc();
+    assert_eq!(wanted(&mut s, FS, false), Ok(false));
+    assert_eq!(wanted(&mut s, FS, true), Ok(false), "a done nobody asked for");
+    assert_eq!(s.host().shutdown, Shutdown::No);
+    s.host().shutdown = Shutdown::Wanted;
+    assert_eq!(wanted(&mut s, 7, true), Err(err::EPERM), "only fs may answer");
+    assert_eq!(wanted(&mut s, FS, false), Ok(true));
+    assert_eq!(write_sector(&mut s, 1, 3, &[9; SECTOR]), Ok(()), "the flush itself writes");
+    assert_eq!(wanted(&mut s, FS, true), Ok(false));
+    assert_eq!(s.host().shutdown, Shutdown::Synced);
+    assert_eq!(write_sector(&mut s, 1, 3, &[1; SECTOR]), Err(err::EROFS));
+    assert!(read_sector(&mut s, 1, 3).is_ok());
+}
+
+#[test]
+fn the_handshake_needs_no_card() {
+    let mut s = svc();
+    s.host().info.state = State::Absent;
+    s.host().shutdown = Shutdown::Wanted;
+    assert_eq!(wanted(&mut s, FS, false), Ok(true));
+    assert_eq!(wanted(&mut s, FS, true), Ok(false));
 }

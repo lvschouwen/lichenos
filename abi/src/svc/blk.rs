@@ -37,6 +37,8 @@ pub mod op {
     pub const WRITE: u16 = 3;
     pub const FLUSH: u16 = 4;
     pub const RESET: u16 = 5;
+    /// The sync-before-power-off handshake (#631).
+    pub const SHUTDOWN: u16 = 6;
 }
 
 wire_enum! {
@@ -89,6 +91,11 @@ pub enum Request<'a> {
     Reset {
         generation: u32,
     },
+    /// Is a power-off waiting for the volume (#631)? fs asks while it runs; once it has flushed everything it says so
+    /// with `done`, and the kernel goes on. Needs no card.
+    Shutdown {
+        done: bool,
+    },
 }
 
 impl Request<'_> {
@@ -99,6 +106,7 @@ impl Request<'_> {
             Request::Write { .. } => op::WRITE,
             Request::Flush { .. } => op::FLUSH,
             Request::Reset { .. } => op::RESET,
+            Request::Shutdown { .. } => op::SHUTDOWN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -121,6 +129,7 @@ impl Request<'_> {
                 w.raw(data)
             }
             Request::Flush { generation } | Request::Reset { generation } => w.u32(generation),
+            Request::Shutdown { done } => w.bool(done),
         }
     }
 }
@@ -149,6 +158,7 @@ impl<'a> Request<'a> {
             }
             op::FLUSH => Request::Flush { generation: r.u32()? },
             op::RESET => Request::Reset { generation: r.u32()? },
+            op::SHUTDOWN => Request::Shutdown { done: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -166,6 +176,10 @@ pub enum Reply<'a> {
     Written,
     Flushed,
     Reset,
+    /// `wanted`: a power-off waits; flush now and answer with `done`.
+    Shutdown {
+        wanted: bool,
+    },
 }
 
 impl Reply<'_> {
@@ -176,6 +190,7 @@ impl Reply<'_> {
             Reply::Written => op::WRITE,
             Reply::Flushed => op::FLUSH,
             Reply::Reset => op::RESET,
+            Reply::Shutdown { .. } => op::SHUTDOWN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -189,6 +204,7 @@ impl Reply<'_> {
             Reply::Part { data } if data.len() == PART_BYTES => w.raw(data),
             Reply::Part { .. } => Err(WireError::BadValue),
             Reply::Written | Reply::Flushed | Reply::Reset => Ok(()),
+            Reply::Shutdown { wanted } => w.bool(wanted),
         }
     }
 }
@@ -204,6 +220,7 @@ impl<'a> Reply<'a> {
             op::WRITE => Reply::Written,
             op::FLUSH => Reply::Flushed,
             op::RESET => Reply::Reset,
+            op::SHUTDOWN => Reply::Shutdown { wanted: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -228,9 +245,11 @@ mod tests {
                 Request::Write { generation: 2, lba: 99, part: 3, data: &DATA },
                 Request::Flush { generation: 3 },
                 Request::Reset { generation: 4 },
+                Request::Shutdown { done: false },
+                Request::Shutdown { done: true },
             ]
         );
-        assert!((op::INFO..=op::RESET).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::SHUTDOWN).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -244,9 +263,10 @@ mod tests {
                 Reply::Written,
                 Reply::Flushed,
                 Reply::Reset,
+                Reply::Shutdown { wanted: true },
             ]
         );
-        assert!((op::INFO..=op::RESET).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::SHUTDOWN).all(|o| ops[o as usize]));
     }
 
     #[test]
