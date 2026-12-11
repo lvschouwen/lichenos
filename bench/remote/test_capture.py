@@ -1005,8 +1005,10 @@ class MainTests(unittest.TestCase):
 class FsDev:
     """The sys-dev console's storage words (#836) as the kernel answers them (kcore fscmd + ingress, prod::jobs)."""
 
-    def __init__(self, refuse_at=None):
+    def __init__(self, refuse_at=None, drop_at=None, mute_at=None):
         self.written, self.pending, self.data, self.refuse_at, self.n = bytearray(), [], b"", refuse_at, 0
+        # #850: the n-th line is lost before the kernel sees it (drop), or done with its reply lost (mute)
+        self.drop_at, self.mute_at = drop_at, mute_at
         self.file, self.verb = b"", None  # the card's file: a put's piece, then each append's (#734)
 
     def write(self, b):
@@ -1017,6 +1019,8 @@ class FsDev:
         if self.n == self.refuse_at:
             self.pending.append(b"fs err reason=length\n")
             return
+        if self.n == self.drop_at:
+            return
         verb = line.split(" ")[1]
         if verb == "abort":
             self.data = b""
@@ -1025,8 +1029,14 @@ class FsDev:
             self.want, self.verb, self.data = int(line.split(" ")[2]), verb, b""
             self.pending.append(f"fs {verb} ready len={self.want}\n".encode())
         elif verb == "data":
-            self.data += base64.b64decode(line.split(" ")[2])
-            self.pending.append(f"I (1) noise\nfs data ok off={len(self.data)}\n".encode())
+            part, at = base64.b64decode(line.split(" ")[2]), int(line.split(" ")[3])
+            if at == len(self.data):
+                self.data += part
+            elif self.data[at:] != part:  # kcore ingress push_at: only the same piece again
+                self.pending.append(b"fs err reason=order\n")
+                return
+            if self.n != self.mute_at:
+                self.pending.append(f"I (1) noise\nfs data ok off={len(self.data)}\n".encode())
         elif verb == "commit":
             ok = line.split(" ")[2] == hashlib.sha256(self.data).hexdigest() and len(self.data) == self.want
             self.pending.append(f"fs commit ok len={self.want}\n".encode() if ok else b"fs err reason=digest\n")
@@ -1101,6 +1111,17 @@ class StorageTests(unittest.TestCase):
         self.assertIn("--- reply fs upload /apps/a/app.elf ok", out)
         self.assertIn("--- got fs commit ok len=1280", out)
         self.assertTrue(dev.written.startswith(b"fs abort\r\nfs put 1280 /apps/a/app.elf\r\nfs data "))
+
+    def test_a_lost_data_line_or_its_lost_reply_is_sent_again_and_lands_once(self):
+        payload = bytes(range(256)) * 3
+        for dev in (FsDev(drop_at=5), FsDev(mute_at=5)):
+            out = self.upload(payload, dev, rounds=6000)
+            self.assertEqual(dev.data, payload)
+            self.assertIn("--- reply fs upload /apps/a/app.elf ok", out)
+            self.assertIn("--- upload resend line", out)
+        # twice in a row is the end
+        out = self.upload(payload, FsDev(drop_at=5, mute_at=6), rounds=6000)
+        self.assertIn("no_reply", out)
 
     def test_a_file_over_the_staging_block_goes_as_a_put_and_appends(self):
         payload = bytes(i * 7 % 251 for i in range(capture.UPLOAD_PIECE * 2 + 999))

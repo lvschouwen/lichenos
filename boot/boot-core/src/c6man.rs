@@ -170,6 +170,48 @@ impl Scan {
     }
 }
 
+/// Why another slot gave no manifest to trust (`find_verified`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindError {
+    /// The slot's image did not verify (header, checksum, SHA-256) or could not be read: nothing in it is trusted.
+    Image,
+    /// It verified and holds no manifest.
+    None,
+    /// It verified and holds more than one.
+    Ambiguous,
+}
+
+/// The C6 manifest of the P4 kernel image at flash `base` (at most `max_len` bytes): the image's SHA-256 is verified
+/// first (as the stage checks it before a boot, `image::verify`), then the whole verified image, `image_len` bytes, is
+/// scanned, and exactly one manifest must be in it (#734 decision: never a manifest from unverified bytes, never the
+/// first of several; this gate must not fail open). `tick` runs once per chunk read.
+#[cfg(feature = "loader")]
+pub fn find_verified<F: crate::flash::FlashRead>(
+    flash: &mut F,
+    base: u32,
+    max_len: u32,
+    tick: &mut dyn FnMut(),
+) -> Result<Manifest, FindError> {
+    use crate::image::{verify, VerifyOpts, CHIP_ID_ESP32P4};
+    let opts = VerifyOpts { chip_id: CHIP_ID_ESP32P4, require_hash: true };
+    let v = verify(flash, base, max_len, opts, tick).map_err(|_| FindError::Image)?;
+    let mut scan = Scan::new();
+    let mut buf = [0u8; 256];
+    let mut at = 0;
+    while at < v.image_len {
+        let n = (v.image_len - at).min(buf.len() as u32) as usize;
+        flash.read(base + at, &mut buf[..n]).map_err(|_| FindError::Image)?;
+        scan.feed(&buf[..n]);
+        at += n as u32;
+        tick();
+    }
+    match scan.result() {
+        Found::One(m) => Ok(m),
+        Found::None => Err(FindError::None),
+        Found::Ambiguous => Err(FindError::Ambiguous),
+    }
+}
+
 impl Default for Scan {
     fn default() -> Self {
         Self::new()
@@ -215,6 +257,40 @@ mod tests {
             assert_eq!(scan(&differ, chunk), Found::Ambiguous, "another manifest, chunk {chunk}");
         }
         assert_eq!(scan(&[0xA5; 5000], 512), Found::None);
+    }
+
+    /// #734 decision: a manifest is trusted only from an image whose SHA-256 verified, and the scan covers the whole
+    /// verified image (a manifest near its end, past any fixed bound, is found; one past the image's end is not).
+    #[cfg(feature = "loader")]
+    #[test]
+    fn a_manifest_is_taken_only_from_a_verified_image_and_from_all_of_it() {
+        extern crate std;
+        use crate::testutil::{build_image, VecFlash};
+        let m = sample().encode();
+        let image = |at: usize, copies: usize| {
+            let mut rodata = std::vec![0x11u8; 700_000];
+            for c in 0..copies {
+                rodata[at + c * 100..at + c * 100 + LEN].copy_from_slice(&m);
+            }
+            build_image(0x4FF0_0000, &[(0x4FF0_0000, rodata)], true)
+        };
+        let find =
+            |img: std::vec::Vec<u8>| find_verified(&mut VecFlash::at(0x61_0000, img), 0x61_0000, 0x60_0000, &mut || {});
+        assert_eq!(find(image(699_000, 1)), Ok(sample()), "near the end of a 700 KB image");
+        assert_eq!(find(image(10, 2)), Err(FindError::Ambiguous));
+        assert_eq!(find(build_image(0x4FF0_0000, &[(0x4FF0_0000, std::vec![0; 4096])], true)), Err(FindError::None));
+        // one flipped byte anywhere in the image: its manifest is not trusted, valid as it is
+        let mut bad = image(500, 1);
+        bad[300_000] ^= 1;
+        assert_eq!(find(bad), Err(FindError::Image));
+        // without its SHA-256 an image is not one to trust
+        let mut rodata = std::vec![0x11u8; 4096];
+        rodata[8..8 + LEN].copy_from_slice(&m);
+        assert_eq!(find(build_image(0x4FF0_0000, &[(0x4FF0_0000, rodata)], false)), Err(FindError::Image));
+        // a manifest right after the image (in the slot, not in what verified) is not found
+        let mut slot = build_image(0x4FF0_0000, &[(0x4FF0_0000, std::vec![0; 4096])], true);
+        slot.extend_from_slice(&m);
+        assert_eq!(find(slot), Err(FindError::None));
     }
 
     fn sample() -> Manifest {

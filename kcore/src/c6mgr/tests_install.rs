@@ -279,3 +279,29 @@ fn a_cut_at_any_step_of_a_repair_converges() {
         }
     }
 }
+
+/// The same boot wrote c6rec (the working slot was torn) and then repairs it (bench row A): the boot's own erase does
+/// not count as the repair's, so a repair that fails before its erase leaves the C6 on c6rec with the record clear; one
+/// that fails after it is held; one that works runs the pair.
+#[test]
+fn a_repair_in_the_boot_that_wrote_c6rec() {
+    let fresh = || {
+        let mut s = Sim::new(Cell::Torn, Cell::Whole(O), Some(0), 0);
+        let m = boot(&mut s, true);
+        assert!(m.diag().rescue && running(&s) == Some((R, 0)), "c6rec written this boot");
+        (s, m)
+    };
+    let (mut s, mut m) = fresh();
+    install(&mut s, &mut m, target_fw(0, T));
+    assert_eq!((running(&s), m.diag().up, m.diag().rescue), (Some((T, 0)), Up::Done, false));
+    let (mut s, mut m) = fresh();
+    s.rom_fail_left = 2;
+    assert_eq!(install(&mut s, &mut m, target_fw(0, T)), Action::Idle);
+    assert_eq!(running(&s), Some((R, 0)));
+    assert!(s.record().is_some_and(|(_, r)| !r.installing()), "the record cleared again");
+    let (mut s, mut m) = fresh();
+    s.write_fail_left = 1;
+    assert_eq!(install(&mut s, &mut m, target_fw(0, T)), Action::Hold);
+    let _ = boot(&mut s, true);
+    assert_eq!(running(&s), Some((R, 0)), "the next boot puts c6rec back");
+}

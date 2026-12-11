@@ -41,7 +41,7 @@ impl Manager {
             return Err("not_paired");
         }
         self.up = Some((t, 1));
-        self.up_repair = repair;
+        (self.up_repair, self.up_erased) = (repair, false);
         (self.diag.up, self.diag.up_slot, self.diag.up_fw, self.diag.up_reason) = (Up::Writing, t.slot, t.fw_id, None);
         if repair {
             return self.up_record(t);
@@ -160,7 +160,8 @@ impl Manager {
             (true, _, _) => {
                 if self.up_repair {
                     // from here the working slot is erased: only a verified write releases the C6 again
-                    (self.erased, self.verified) = (true, (self.verified | STAGE) & !KERNEL);
+                    (self.erased, self.up_erased) = (true, true);
+                    self.verified = (self.verified | STAGE) & !KERNEL;
                 }
                 self.go(Phase::UpWrite, Action::Stream(t.kernel))
             }
@@ -191,8 +192,9 @@ impl Manager {
                 (self.rescue_in_slot, self.diag.written) = (false, self.diag.written.saturating_add(1));
                 self.clear()
             }
-            // a repair that erased the slot: held (the rule); the next boot's check puts c6rec back
-            (true, Err(e)) if self.erased => self.refused(e),
+            // a repair that erased the slot: held (the rule); the next boot's check puts c6rec back. Its own erase, not
+            // the boot's: c6rec may have been written this very boot (`erased` is boot-wide)
+            (true, Err(e)) if core::mem::take(&mut self.up_erased) => self.refused(e),
             // before the erase: the record cleared again and the C6 back on c6rec
             (true, Err(_)) => self.clear(),
             (false, _) => self.go(Phase::UpRelease, Action::Release),

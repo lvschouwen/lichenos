@@ -6,7 +6,8 @@ license.workspace = true
 
 [features]
 # The stage's image path (SHA-256, the partition table with its MD5). The kernel uses default-features = false: layout
-# constants, bootstate and BootInfo only, so it pulls no hash crate (MD5 is boot-core's own, md5.rs).
+# constants, bootstate and BootInfo, and no hash crate (MD5 is boot-core's own, md5.rs), except with its C6 manager:
+# `c6-mgr` turns `loader` on to verify the other slot's image before a full C6 install trusts its manifest (#734).
 default = ["loader"]
 loader = ["dep:sha2"]
 # The bootstate writer (#665): the kernel enables it, the stage never does (check.sh guards that).

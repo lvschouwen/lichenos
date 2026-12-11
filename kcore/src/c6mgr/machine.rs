@@ -312,6 +312,8 @@ pub struct Manager {
     up: Option<(Target, u8)>,
     /// The install repairs the working pair's own slot (the C6 runs c6rec there): record first, hold on failure.
     up_repair: bool,
+    /// The repair's own stream began: the working slot is erased by this install (not by the boot's session).
+    up_erased: bool,
     diag: Diag,
 }
 
@@ -365,6 +367,7 @@ impl Manager {
             rehs_due: false,
             up: None,
             up_repair: false,
+            up_erased: false,
             diag,
         }
     }
