@@ -47,7 +47,7 @@ the P4's trial flag, `c6rec` (a `pack-lichen` bundle of the stage and the radio-
 target slot; `--label` is the recovery kernel's own fw_id, the complement of its build's, which `c6/check.sh` prints:
 a rescue that names the target's fw_id is refused) and the install record. Who
 the C6 is: the link's HELLO after the C6's last reset, then its UART ID line, which alone names the slot (`slot=`; the
-C6 repeats it every second for its first 10 s, and the manager resets the C6 only when none arrives), else the ROM
+C6 repeats it every second while it runs, and the manager resets the C6 only when none arrives), else the ROM
 (selector, stage and slot MD5): no ID line or another slot goes there, and the selector moves to the paired slot. Writes only at boot, only into the paired slot: the selector, or c6rec's parts, each
 CRC-checked from the P4's flash right before it is sent and MD5-checked by the ROM after. The selector's GOOD record
 follows once the bootstate record says the booted P4 slot is GOOD for this image. Hold keeps the C6 in its ROM loader,

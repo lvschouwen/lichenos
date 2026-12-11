@@ -34,7 +34,7 @@ use ops::Op;
 const HELLO_US: u64 = 15_000_000;
 /// The C6 prints its ID line about 1 s after a reset.
 const ID_US: u64 = 3_000_000;
-/// It repeats the line every second for its first 10 s: this long for a repeat before a reset is used to get one.
+/// It repeats the line every second while it runs: this long for a repeat before a reset is used to get one.
 const ID_REPEAT_US: u64 = 2_000_000;
 /// How often the bootstate record is read while the selector's GOOD record is due.
 const GOOD_POLL_US: u64 = 1_000_000;
