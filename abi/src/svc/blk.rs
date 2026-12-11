@@ -47,6 +47,8 @@ pub mod op {
     pub const WHOIS: u16 = 9;
     /// The next piece of the image a `Load` job asks for.
     pub const JOB_WRITE: u16 = 10;
+    /// The sync-before-power-off handshake (#631). 6..=10 belong to the storage jobs (#836, #634).
+    pub const SHUTDOWN: u16 = 11;
 }
 
 /// Longest app id in bytes (`svc::proc::NAME_MAX`).
@@ -147,6 +149,11 @@ pub enum Request<'a> {
         offset: u32,
         data: &'a [u8],
     },
+    /// Is a power-off waiting for the volume (#631)? fs asks while it runs; once it has flushed everything it says so
+    /// with `done`, and the kernel goes on. Needs no card.
+    Shutdown {
+        done: bool,
+    },
 }
 
 impl Request<'_> {
@@ -162,6 +169,7 @@ impl Request<'_> {
             Request::JobDone { .. } => op::JOB_DONE,
             Request::Whois { .. } => op::WHOIS,
             Request::JobWrite { .. } => op::JOB_WRITE,
+            Request::Shutdown { .. } => op::SHUTDOWN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -195,6 +203,7 @@ impl Request<'_> {
                 w.u32(offset)?;
                 w.bytes(data, JOB_DATA_MAX)
             }
+            Request::Shutdown { done } => w.bool(done),
         }
     }
 }
@@ -228,6 +237,7 @@ impl<'a> Request<'a> {
             op::JOB_DONE => Request::JobDone { status: r.i32()?, text: r.str(JOB_TEXT_MAX)? },
             op::WHOIS => Request::Whois { pid: r.u32()? },
             op::JOB_WRITE => Request::JobWrite { offset: r.u32()?, data: r.bytes(JOB_DATA_MAX)? },
+            op::SHUTDOWN => Request::Shutdown { done: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -260,6 +270,10 @@ pub enum Reply<'a> {
         app: &'a str,
     },
     JobWritten,
+    /// `wanted`: a power-off waits; flush now and answer with `done`.
+    Shutdown {
+        wanted: bool,
+    },
 }
 
 impl Reply<'_> {
@@ -275,6 +289,7 @@ impl Reply<'_> {
             Reply::JobDone => op::JOB_DONE,
             Reply::Who { .. } => op::WHOIS,
             Reply::JobWritten => op::JOB_WRITE,
+            Reply::Shutdown { .. } => op::SHUTDOWN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -295,6 +310,7 @@ impl Reply<'_> {
                 w.str(path, JOB_PATH_MAX)
             }
             Reply::JobData { data } => w.bytes(data, JOB_DATA_MAX),
+            Reply::Shutdown { wanted } => w.bool(wanted),
         }
     }
 }
@@ -315,6 +331,7 @@ impl<'a> Reply<'a> {
             op::JOB_DONE => Reply::JobDone,
             op::WHOIS => Reply::Who { app: r.str(APP_MAX)? },
             op::JOB_WRITE => Reply::JobWritten,
+            op::SHUTDOWN => Reply::Shutdown { wanted: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -344,9 +361,11 @@ mod tests {
                 Request::JobDone { status: -28, text: "full" },
                 Request::Whois { pid: 0x1018 },
                 Request::JobWrite { offset: 224, data: b"elf" },
+                Request::Shutdown { done: false },
+                Request::Shutdown { done: true },
             ]
         );
-        assert!((op::INFO..=op::JOB_WRITE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN]).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -365,9 +384,10 @@ mod tests {
                 Reply::JobDone,
                 Reply::Who { app: "hello" },
                 Reply::JobWritten,
+                Reply::Shutdown { wanted: true },
             ]
         );
-        assert!((op::INFO..=op::JOB_WRITE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN]).all(|o| ops[o as usize]));
     }
 
     #[test]

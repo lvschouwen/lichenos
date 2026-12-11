@@ -9,7 +9,7 @@ use core::cell::Cell;
 use lichen_abi::msg::{decode as dec, encode as enc};
 use lichen_abi::svc::blk::{Info, Job, State};
 use lichen_abi::svc::fs::{open, Reply as FsReply, Request as FsRequest};
-use lichen_kcore::blksvc::{BlkSvc, Host, IoError};
+use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
 use lichen_kcore::ingress::Ingress;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
 use std::boxed::Box;
@@ -30,9 +30,16 @@ struct Card {
     reports: Vec<(Job, i32, String)>,
     /// the installed apps the kernel would vouch for, by pid
     apps: Vec<(u32, &'static str)>,
+    shutdown: Shutdown,
 }
 struct Fake(Rc<std::cell::RefCell<Card>>, [u8; SECTOR], Option<(Ingress, Vec<u8>)>);
 impl Host for Fake {
+    fn shutdown(&self) -> Shutdown {
+        self.0.borrow().shutdown
+    }
+    fn synced(&mut self) {
+        self.0.borrow_mut().shutdown = Shutdown::Synced;
+    }
     fn is_fs(&self, pid: u32) -> bool {
         pid == FS_PID
     }
@@ -155,6 +162,7 @@ fn rig(formatted: bool) -> Rig {
         reprobes: 0,
         reports: Vec::new(),
         apps: Vec::new(),
+        shutdown: Shutdown::No,
     }));
     let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], None))));
     let (down, calls) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(0)));
@@ -329,6 +337,7 @@ fn jobs_rig(source: bool) -> Jobs {
         reprobes: 0,
         reports: Vec::new(),
         apps: Vec::new(),
+        shutdown: Shutdown::No,
     }));
     let staged = source.then(|| (Ingress::new(), std::vec![0u8; 64 * 1024]));
     let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], staged))));
@@ -348,6 +357,16 @@ impl Jobs {
         }
         assert_eq!(self.srv.serve_job(self.client, &JOB_LAY), Ok(true));
         self.card.borrow_mut().reports.pop().unwrap()
+    }
+}
+
+/// What a power cut now would leave of `path`: a second server mounts a copy of the card.
+fn length_on_a_copy(r: &Rig, path: &str) -> u64 {
+    let mut after = rig(false);
+    after.card.borrow_mut().disk = r.card.borrow().disk.clone();
+    match call(&mut after.srv, FsRequest::Stat { path }) {
+        Ok(FsReply::Stat(st)) => st.size,
+        other => panic!("{other:?}"),
     }
 }
 
@@ -484,4 +503,20 @@ fn an_installed_app_sees_its_own_data_directory_and_nothing_else() {
     let (_, report) = j.srv.check(false).unwrap();
     assert_eq!(report.unwrap().files, 1);
     assert_eq!(j.srv.sum("/data/alpha/s").unwrap().len, 7);
+}
+
+#[test]
+fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
+    let mut r = rig(true);
+    let f = file(call(&mut r.srv, FsRequest::Open { path: "/sd/open.txt", flags: CREATE }));
+    assert!(call(&mut r.srv, FsRequest::Write { file: f, data: b"unsynced" }).is_ok());
+    assert_eq!(length_on_a_copy(&r, "/sd/open.txt"), 0, "the size is not on the card yet");
+    r.card.borrow_mut().shutdown = Shutdown::Wanted;
+    assert!(r.srv.sync_all());
+    assert_eq!(length_on_a_copy(&r, "/sd/open.txt"), 8);
+    r.srv.medium().blk.borrow_mut().shutdown(true);
+    assert_eq!(r.card.borrow().shutdown, Shutdown::Synced);
+    let at_cut = r.card.borrow().disk.clone();
+    let _ = call(&mut r.srv, FsRequest::Write { file: f, data: &[4; 200] });
+    assert!(r.card.borrow().disk == at_cut, "nothing reaches the card after the flush");
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::ingress::Ingress;
-use lichen_abi::msg::encode;
+use lichen_abi::msg::{decode, encode};
 extern crate std;
 use std::string::String;
 use std::vec::Vec;
@@ -22,6 +22,7 @@ struct Fake {
     jobs: Option<(Ingress, Vec<u8>)>,
     reports: Vec<(Job, i32, String)>,
     lost: Vec<Job>,
+    shutdown: Shutdown,
 }
 
 impl Fake {
@@ -41,11 +42,18 @@ impl Fake {
             jobs: None,
             reports: Vec::new(),
             lost: Vec::new(),
+            shutdown: Shutdown::No,
         }
     }
 }
 
 impl Host for Fake {
+    fn shutdown(&self) -> Shutdown {
+        self.shutdown
+    }
+    fn synced(&mut self) {
+        self.shutdown = Shutdown::Synced;
+    }
     fn is_fs(&self, pid: u32) -> bool {
         pid == FS
     }
@@ -414,6 +422,15 @@ fn job_of(m: &[u8]) -> (Job, u32, String) {
     }
 }
 
+/// What `Shutdown{done}` answers: whether a power-off still waits.
+fn wanted(s: &mut BlkSvc<Fake>, pid: u32, done: bool) -> Result<bool, isize> {
+    let m = call(s, pid, &Request::Shutdown { done })?;
+    match decode::<Reply>(&m) {
+        Ok((_, Ok(Reply::Shutdown { wanted }))) => Ok(wanted),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_kernel_without_a_job_source_says_so() {
     let mut s = svc();
@@ -458,4 +475,29 @@ fn a_job_of_an_fs_life_that_ends_is_lost_not_handed_on() {
     assert!(s.host().lost.is_empty());
     s.closed(id::BLK, &conn(FS));
     assert_eq!(s.host().lost, [Job::Check]);
+}
+
+#[test]
+fn the_power_off_handshake_asks_fs_once_and_stops_writes_after_its_flush() {
+    let mut s = svc();
+    assert_eq!(wanted(&mut s, FS, false), Ok(false));
+    assert_eq!(wanted(&mut s, FS, true), Ok(false), "a done nobody asked for");
+    assert_eq!(s.host().shutdown, Shutdown::No);
+    s.host().shutdown = Shutdown::Wanted;
+    assert_eq!(wanted(&mut s, 7, true), Err(err::EPERM), "only fs may answer");
+    assert_eq!(wanted(&mut s, FS, false), Ok(true));
+    assert_eq!(write_sector(&mut s, 1, 3, &[9; SECTOR]), Ok(()), "the flush itself writes");
+    assert_eq!(wanted(&mut s, FS, true), Ok(false));
+    assert_eq!(s.host().shutdown, Shutdown::Synced);
+    assert_eq!(write_sector(&mut s, 1, 3, &[1; SECTOR]), Err(err::EROFS));
+    assert!(read_sector(&mut s, 1, 3).is_ok());
+}
+
+#[test]
+fn the_handshake_needs_no_card() {
+    let mut s = svc();
+    s.host().info.state = State::Absent;
+    s.host().shutdown = Shutdown::Wanted;
+    assert_eq!(wanted(&mut s, FS, false), Ok(true));
+    assert_eq!(wanted(&mut s, FS, true), Ok(false));
 }

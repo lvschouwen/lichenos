@@ -3,23 +3,43 @@
 //! shell or an app (v2 #281): a step that has no path yet is logged and counts as done, and every other step has a
 //! deadline in the sequencer.
 //!
-//! What is not wired yet, and what it costs (the bench row decides what comes next):
+//! SyncStorage spans serve passes: the block service tells fs (`blk::sync_ask`, BLK `SHUTDOWN`), fs flushes its volume
+//! and answers; fs polls, so core 1 keeps running. After its answer the block service takes no further write. A silent
+//! fs is passed at the step's deadline, and the line below says that unsynced data was lost.
+//!
+//! What is not wired yet, and what it costs:
 //! - StopApps / Notify: nothing asks the apps; the core-1 stall at the end stops them mid-instruction.
-//! - SyncStorage: fs-svc is a process and the kernel has no call into it: unsynced card data is LOST at a power-off.
-//!   The system service must ask fs to sync first (a later increment), as v2's `sd_unmount` did. The fs protocol has
-//!   SYNC now (#631), so a client can flush before it asks for POWER; a kernel-initiated power-off (battery, thermal)
-//!   still cannot: the kernel is not an IPC client of a U-mode service.
 //! - BacklightOff: the backlight is the C6's (LEDC); the C6 link is not in prod (#734). HoldC6 stops the PWM source.
-//! - DeepSleep: the interim is a halt (core 1 stalled, the RWDT off, core 0 parked in `wfi` with every wake off), not
-//!   PMU deep sleep. Whether the IP5306 sees under about 50 mA and cuts the 5 V after about 32 s is the bench question.
+//! - DeepSleep: PMU deep sleep (`hw::sleep`) with no wake source; EN reset or a power cycle boots again. Whether the
+//!   IP5306 then sees under about 50 mA and cuts the 5 V after about 32 s needs a run on battery (no USB power). The panel
+//!   and the card keep their supplies.
+#[cfg(feature = "kcold")]
+use super::blk;
 use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
-use lichen_kcore::power::{Book, Sequencer, Step};
+#[cfg(feature = "kcold")]
+use core::sync::atomic::{AtomicBool, Ordering};
+use lichen_kcore::power::Book;
+#[cfg(feature = "kcold")]
+use lichen_kcore::power::{Sequencer, Step};
 
 /// Core 0 only (the system service's calls and the serve pass), never re-entered.
 static BOOK: Global<Book> = Global::new(Book::new());
+#[cfg(feature = "kcold")]
 static SEQ: Global<Sequencer> = Global::new(Sequencer::new());
+
+/// `SyncStorage`'s bit in `Sequencer::skipped` (its index in `kcore::power::STEPS`).
+#[cfg(feature = "kcold")]
+const SYNC_BIT: u8 = 1 << 2;
+#[cfg(feature = "kcold")]
+static THERMAL: AtomicBool = AtomicBool::new(false);
+
+/// The booked power-off is a thermal one: arm the backstop.
+#[cfg(thermal_watch)]
+pub(super) fn set_thermal() {
+    THERMAL.store(true, Ordering::Relaxed);
+}
 
 /// The booked op book.
 pub(super) fn book() -> &'static mut Book {
@@ -27,38 +47,99 @@ pub(super) fn book() -> &'static mut Book {
     unsafe { BOOK.get() }
 }
 
+/// The images without the cold blob are bench images with no services: nothing to sync or log, the C6 down and sleep.
+#[cfg(not(feature = "kcold"))]
+pub(super) fn drive(_now_ms: u32) {
+    hw::c6::hold_through_sleep();
+    hw::sleep::prepare(wake_secs());
+    halt();
+}
+
 /// One serve pass of a booked power-off at uptime `now_ms` (idempotent: the first call begins the sequence).
+#[cfg(feature = "kcold")]
 pub(super) fn drive(now_ms: u32) {
+    // the sequencer's last step hands back: the end state runs from internal RAM, not from the cold code in PSRAM
+    if drive_cold(now_ms).unwrap_or(true) {
+        halt();
+    }
+}
+
+// Cold (#842): it runs once per power-off. True when the sequence reached its end; a refused blob (`NotReady`) goes
+// straight to the end state, a power-off must happen.
+#[cfg(feature = "kcold")]
+crate::kcold_fn!(10, __kcold_entry_10, drive_cold(now_ms: u32) -> bool {
     // SAFETY: as `book`.
     let seq = unsafe { SEQ.get() };
-    seq.begin(now_ms, false);
-    while let Some(step) = seq.poll(now_ms) {
-        run(step);
-        seq.done(step);
+    seq.begin(now_ms, THERMAL.load(Ordering::Relaxed));
+    // ignored unless the sync is the step that runs
+    if blk::synced() {
+        seq.done(Step::SyncStorage);
     }
-}
+    while let Some(step) = seq.poll(now_ms) {
+        if step == Step::DeepSleep {
+            hw::sleep::prepare(wake_secs());
+            return true;
+        }
+        if run(step, seq.skipped()) {
+            seq.done(step);
+        }
+    }
+    false
+});
 
-fn run(step: Step) {
+/// Starts `step`; true when it is finished already.
+#[cfg(feature = "kcold")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn run(step: Step, skipped: u8) -> bool {
     match step {
-        Step::StopApps | Step::Notify | Step::SyncStorage | Step::BacklightOff => {
-            kprintln!("kernel: power-off {step:?}: no path yet, continuing");
+        // no path yet (module docs)
+        Step::StopApps | Step::Notify => {}
+        Step::SyncStorage => {
+            if blk::sync_ask() {
+                kprintln!("kernel: power-off: waiting for fs to sync");
+                return false;
+            }
+            kprintln!("kernel: power-off: no fs, nothing to sync");
+        }
+        Step::BacklightOff => {
+            let sync = match (blk::synced(), skipped & SYNC_BIT != 0) {
+                (true, _) => "done",
+                (false, true) => "TIMED OUT, data lost",
+                (false, false) => "not needed",
+            };
+            kprintln!("kernel: power-off: storage sync {sync}");
         }
         Step::HoldC6 => {
-            hw::c6::hold_reset();
-            kprintln!("kernel: power-off: C6 held in reset");
+            hw::c6::hold_through_sleep();
+            let held = if hw::sleep::pad_held(hw::c6::EN_PIN) { "1" } else { "0" };
+            kprintln!("kernel: power-off: C6 held in reset, pad hold {held}");
         }
-        Step::DeepSleep => halt(),
+        Step::DeepSleep => {}
     }
+    true
 }
 
-/// The interim low-power end state (see the module docs). Never returns.
+/// The sys-dev image wakes this long after it went down, so the bench can prove the sleep (the ROM names the reset) and
+/// gets its badge back. On battery the IP5306 has cut the 5 V long before (about 32 s). Prod never wakes.
+const DEV_WAKE_SECS: u32 = 60;
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn wake_secs() -> Option<u32> {
+    cfg!(feature = "sys-dev").then_some(DEV_WAKE_SECS)
+}
+
+/// The end state: core 1 stalled, the RWDT off, PMU deep sleep (`sleep::prepare` has run, unless the cold blob was
+/// refused). Never returns: a PMU that does not sleep leaves core 0 parked in `wfi` with every wake off.
 fn halt() -> ! {
-    kprintln!("kernel: power-off: halting");
+    kprintln!("kernel: power-off: deep sleep");
     platform::flush();
     // SAFETY: core 1 was started by the boot; nothing waits on it from here on and the badge is going dark.
     unsafe {
         let _ = hw::core1::stall(100_000);
     }
     hw::rwdt::off();
+    hw::sleep::enter();
+    kprintln!("kernel: power-off: sleep refused");
+    platform::flush();
     platform::park()
 }

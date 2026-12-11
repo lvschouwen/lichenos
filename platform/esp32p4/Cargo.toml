@@ -6,6 +6,8 @@ license.workspace = true
 description = "ESP32-P4 (rev v1.0) hardware layer: hand-written registers, no esp-hal."
 
 [features]
+# #631: the deep sleep configuration is cold code and data, for the kernel images with a KCOLD blob.
+kcold = []
 # Rev 1.0 runs the CPU at 360 MHz and the PSRAM at 120 MHz. 400 / 160 MHz are probe experiments (#645), never for the kernel.
 bench-experiments = []
 # The #622 APM probe rows only (never default, never release): opening UM bits again and the probe bus clocks.

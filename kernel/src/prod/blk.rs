@@ -7,7 +7,7 @@
 //! `blk` feature (`prod/mod.rs`): prod's. Every other image has the stub and no card.
 use super::blkdrv::{poll_driver, svc};
 use super::entropydrv;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::*};
 use lichen_abi::err;
 use lichen_abi::svc::id;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
@@ -19,6 +19,21 @@ pub(super) static FS_PID: AtomicU32 = AtomicU32::new(0);
 /// fs's running life had a sector transfer on a ready card (`BlkSvc::take_touched`, #831): the supervisor takes it
 /// (`fs_touched`) before it counts that life's end, so a crash after the medium is a storage failure.
 static FS_TOUCHED: AtomicBool = AtomicBool::new(false);
+
+/// The sync-before-power-off handshake (#631), `kcore::blksvc::Shutdown` as a byte: 0 none, 1 wanted, 2 synced. The
+/// power-off sets it, fs answers through the block service.
+pub(super) static SHUTDOWN: AtomicU8 = AtomicU8::new(0);
+
+/// Ask fs to flush. False: no fs runs, so there is nothing to wait for.
+pub(super) fn sync_ask() -> bool {
+    let _ = SHUTDOWN.compare_exchange(0, 1, AcqRel, Acquire);
+    FS_PID.load(Acquire) != 0
+}
+
+/// fs has flushed.
+pub(super) fn synced() -> bool {
+    SHUTDOWN.load(Acquire) == 2
+}
 
 /// What a cold entry call asks.
 const OP_CALL: u32 = 0;

@@ -6,6 +6,7 @@
 //! resets the keyboard controller too, so its configuration has to be written again afterwards.
 use crate::gpio;
 use crate::psram::systimer;
+use crate::sleep;
 use crate::uart;
 
 pub const STRAP_PIN: u32 = 13;
@@ -59,6 +60,8 @@ fn wait_us(us: u32) {
     }
 }
 fn run(steps: &[Step]) {
+    // a power-off's hold on EN outlives a wake from deep sleep: every sequence takes the pad back first
+    sleep::pad_hold(EN_PIN, false);
     for s in steps {
         match *s {
             Step::Strap(l) => gpio::output(STRAP_PIN, l),
@@ -84,6 +87,12 @@ pub fn reset_pulse() {
 /// Hold the C6 in reset until `release` or `enter_rom`. Resets the TCA8418 and keeps it in reset.
 pub fn hold_reset() {
     run(&HOLD_RESET);
+}
+/// `hold_reset`, with EN held low by the pad itself so it stays through deep sleep (#631): floating, it would rise, boot
+/// the C6 and keep the board's load above what the IP5306 cuts at.
+pub fn hold_through_sleep() {
+    hold_reset();
+    sleep::pad_hold(EN_PIN, true);
 }
 /// ROM `rtc_get_reset_reason(cpu)` (esp32p4.rom.ld: 0x4fc00018), the same call the stage logs.
 const ROM_RTC_GET_RESET_REASON: usize = 0x4FC0_0018;

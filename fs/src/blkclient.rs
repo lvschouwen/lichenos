@@ -191,6 +191,15 @@ impl<T: Transport> BlkClient<T> {
         self.rpc(&Request::JobDone { status, text }, |r| matches!(r, Reply::JobDone).then_some(()))
     }
 
+    /// The power-off handshake (#631): says `done` when the volume is flushed; true while a power-off waits for it.
+    pub fn shutdown(&mut self, done: bool) -> bool {
+        let r = self.rpc(&Request::Shutdown { done }, |r| match r {
+            Reply::Shutdown { wanted } => Some(wanted),
+            _ => None,
+        });
+        r.unwrap_or(false)
+    }
+
     /// Ask the kernel to probe the card again; the next `card` shows the outcome.
     pub fn reset(&mut self) {
         let generation = self.info.generation;
