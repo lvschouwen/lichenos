@@ -1,0 +1,17 @@
+# The #861 U8 row: no install onto the selected slot. After a trial is set (update-usb or update-sd step 1) the badge
+# is still on kernel_a; a second update must not write the slot that holds the trial, and the running one is never
+# armed. Run it right after update-usb's first step, in the same session (no reset in between that would clear the
+# trial): scenario update-second-install PORT --manifest m.bin
+name = "update-second-install"
+about = "a second p4up sd right after a trial was set is refused and writes nothing"
+profile = "esp32p4 sys-dev-prod with a trial of kernel_b pending"
+
+[step.01]
+kind = "reset"
+secs = 60
+boot-secs = 20
+send = "until kernel ready;p4up manifest;p4up sd /up/kernel.slot.bin"
+expect.01 = "p4up verified key=1 "
+expect.02 = "p4up err reason=[a-z_]+"
+absent.01 = "p4up begin"
+absent.02 = "p4up written"

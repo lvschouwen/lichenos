@@ -89,6 +89,11 @@ if [ -n "$agent_id" ]; then
     # `c6up usb <len>` is the capture helper's own line, never a --send word. Whole quoted value only
     c6upre=' --send "c6up (status|abort|upload|sd (/[a-z0-9._-]+)+)" '
     while [[ $wcmd =~ $c6upre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #861 (#640, #866): the P4 slot update words of the sys-dev-prod image; they write the inactive P4 slot and the C6
+    # slot behind a verified signature, never on air. `p4up usb` and `p4up c6 usb` are the capture helper's own lines.
+    # Whole quoted value only; capture.py and remote.rs own the grammar
+    p4upre=' --send "p4up (put ([0-9a-f]{2}){1,40}|verify|clear|abort|status|upload [1-9][0-9]{0,6}|c6 upload [1-9][0-9]{0,6}|(c6 )?sd (/[a-z0-9._-]+)+)" '
+    while [[ $wcmd =~ $p4upre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
     # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air
     kk='(esc|square|triangle|cross|circle|cloud|diamond|backspace|tab|fn|shift|left|down|right|up|enter|space|[a-z0-9]|k([1-9]|[1-7][0-9]|80))'

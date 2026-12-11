@@ -179,6 +179,7 @@ pub fn send_word_ok(w: &str) -> bool {
         Some("fs") => return fs_word_ok(w),
         Some("c6up") => return c6up_word_ok(w),
         Some("setting") => return setting_word_ok(w),
+        Some("p4up") => return p4up_word_ok(w),
         Some("time") if w.contains('=') => return time_caps_ok(w),
         _ => {}
     }
@@ -249,6 +250,26 @@ pub fn c6up_word_ok(w: &str) -> bool {
     }
 }
 
+/// A P4 slot update word (#640, #866, the sys-dev-prod image; capture.py P4UP_WORD: keep both equal): `p4up put <hex>`
+/// (a chunk of the signed manifest, at most 40 bytes of lowercase hex), `verify`, `clear`, `abort`, `status`, `sd
+/// <path>`, `c6 sd <path>`, and the helper's own `upload <n>` and `c6 upload <n>` (the `--upload` file's first `n`
+/// bytes as the slot image over USB, and the rest as the C6 bundle). `p4up usb` and `p4up c6 usb` are the helper's
+/// to send, never a `--send` word.
+pub fn p4up_word_ok(w: &str) -> bool {
+    let digits = |n: &str| (1..=7).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit());
+    match w.split(' ').collect::<Vec<_>>()[..] {
+        ["p4up", "verify" | "clear" | "abort" | "status"] => true,
+        ["p4up", "put", h] => {
+            (2..=80).contains(&h.len())
+                && h.len() % 2 == 0
+                && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        ["p4up", "sd", p] | ["p4up", "c6", "sd", p] => fs_word_ok(&format!("fs sum {p}")),
+        ["p4up", "upload", n] | ["p4up", "c6", "upload", n] => digits(n),
+        _ => false,
+    }
+}
+
 /// The largest `--upload` file: a whole C6 bundle (#734; capture.py UPLOAD_MAX). Over the kernel's staging block
 /// (512 KiB) the helper sends it as an `fs put` piece and `fs append` pieces.
 pub const UPLOAD_MAX: usize = 5 * 1024 * 1024;
@@ -262,6 +283,8 @@ pub fn fs_secs(word: &str) -> u32 {
         (Some("fs"), Some("check"), Some("deep")) => 600,
         // a whole C6 install (#734): the window reads or the upload, the slot's erase and the stream
         (Some("c6up"), Some("sd" | "upload"), _) => 1800,
+        // the P4 slot update (#640): a card or USB read, the slot's erase and write, the read-back
+        (Some("p4up"), Some("sd" | "upload"), _) | (Some("p4up"), Some("c6"), Some("sd" | "upload")) => 1800,
         _ => 0,
     }
 }

@@ -17,6 +17,47 @@ pub struct Inputs {
     pub image: Option<Vec<u8>>,
     pub slot: Option<String>,
     pub ram: Option<Vec<u8>>,
+    /// The update's files (#861): the slot image followed by the C6 bundle (`--upload`) and the first one's length
+    /// (`--p4-len`); the signed manifest bytes of `p4up manifest` (`--manifest`), whatever length (a truncated one is a row).
+    pub upload: Option<Vec<u8>>,
+    pub p4_len: Option<u32>,
+    pub manifest: Option<Vec<u8>>,
+}
+
+/// The step's send words with `p4up manifest` (the `--manifest` bytes as `p4up put` chunks and `p4up verify`) and the
+/// two `p4up upload` words (with the slot image's length) written out; the other words as they are. At most
+/// `remote::SEND_MAX` words come out.
+pub fn expand_send(send: &[String], inp: &Inputs) -> std::result::Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for w in send {
+        match w.as_str() {
+            "p4up manifest" => {
+                let m = inp.manifest.as_deref().ok_or("the step sends `p4up manifest`: it needs --manifest <file>")?;
+                if m.is_empty() {
+                    return Err("--manifest is empty".into());
+                }
+                for c in m.chunks(40) {
+                    out.push(format!("p4up put {}", c.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+                }
+                out.push("p4up verify".into());
+            }
+            "p4up upload" | "p4up c6 upload" => {
+                let n =
+                    inp.p4_len.ok_or("the step sends a `p4up upload` word: it needs --p4-len <slot image bytes>")?;
+                let up =
+                    inp.upload.as_deref().ok_or("the step sends a `p4up upload` word: it needs --upload <file>")?;
+                if n == 0 || n as usize >= up.len() && w == "p4up c6 upload" {
+                    return Err("--p4-len must leave the C6 bundle bytes after the slot image in --upload".into());
+                }
+                out.push(format!("{w} {n}"));
+            }
+            _ => out.push(w.clone()),
+        }
+    }
+    if out.len() > crate::remote::SEND_MAX {
+        return Err(format!("the step sends {} words once expanded, at most {}", out.len(), crate::remote::SEND_MAX));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Default)]
@@ -145,6 +186,11 @@ fn capture(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, ram: bo
         ops::upload_checked(t, bin, RemoteFile::Image)?;
     }
     t.put_helper(ops::CAPTURE_PY.as_bytes())?;
+    let send = expand_send(&step.send, inp).map_err(BenchError::Usage)?;
+    if step.upload {
+        let data = need(&inp.upload, "--upload")?;
+        ops::upload_checked(t, data, RemoteFile::Upload)?;
+    }
     let cap = Capture {
         port: port.to_string(),
         mode: if ram { CaptureMode::LoadRam } else { CaptureMode::Reset },
@@ -156,7 +202,7 @@ fn capture(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, ram: bo
         follow: true,
         // the helper ends a send run at the last reply unless a settle after `kernel ready` is asked for
         ready_secs: step.linger,
-        send: step.send.clone(),
+        send,
         reply_secs: step.reply_secs,
     };
     let r = t.run(&Remote::Capture(cap)).and_then(|o| {
@@ -387,7 +433,7 @@ mod tests {
     fn a_flash_step_with_sends_captures_the_first_boot_of_the_new_image() {
         let steps = "[step.01]\nkind = \"flash\"\nsecs = 20\nsend = \"svckill 4\"\nexpect.01 = \"kernel ready\"\n";
         let img = crate::deploy::tests_support::esp_image(0x4FF1_0000, 0x40);
-        let inp = Inputs { image: Some(img), slot: Some("ota_0".into()), ram: None };
+        let inp = Inputs { image: Some(img), slot: Some("ota_0".into()), ..Default::default() };
         let ok =
             format!("{BOOT}\n--- send svckill 4\n--- got svckill service=4 state=requested\n--- reply svckill 4 ok\n");
         let (o, fake) = run_with(&sc(steps), &[&ok], &inp);
@@ -403,7 +449,7 @@ mod tests {
         let steps =
             "[step.01]\nkind = \"flash\"\n[step.02]\nkind = \"reset\"\nsecs = 10\nexpect.01 = \"kernel ready\"\n";
         let img = crate::deploy::tests_support::esp_image(0x4FF1_0000, 0x40);
-        let inp = Inputs { image: Some(img), slot: Some("ota_0".into()), ram: None };
+        let inp = Inputs { image: Some(img), slot: Some("ota_0".into()), ..Default::default() };
         let (o, fake) = run_with(&sc(steps), &[BOOT], &inp);
         assert!(o.pass(), "{:?} {:?}", o.failures, o.error);
         assert!(fake.wrote(), "the slot was written");
@@ -417,7 +463,7 @@ mod tests {
     #[test]
     fn a_ram_only_run_skips_the_optional_flash_and_loads_its_resets() {
         let steps = "[step.01]\nkind = \"flash\"\noptional = true\n[step.02]\nkind = \"reset\"\nsecs = 10\n";
-        let inp = Inputs { image: None, slot: None, ram: Some(b"not an image".to_vec()) };
+        let inp = Inputs { ram: Some(b"not an image".to_vec()), ..Default::default() };
         let (o, fake) = run_with(&sc(steps), &[BOOT], &inp);
         assert!(o.log.contains("flash step 01 skipped"), "{}", o.log);
         assert!(!fake.wrote(), "nothing is written in a RAM-only run");
@@ -446,7 +492,7 @@ mod tests {
         let inp = Inputs {
             image: Some(crate::deploy::tests_support::esp_image(0x4FF1_0000, 0x40)),
             slot: Some("ota_0".into()),
-            ram: None,
+            ..Default::default()
         };
         let good = format!("{BOOT}svc: Home up (core app, process 0)\nsvc: gfx-svc up (service 4, process 1)\n");
         assert!(run_with(&s, &[&good], &inp).0.pass());
@@ -466,5 +512,62 @@ mod tests {
         // #816: the absent is gfx-specific; another service's failure line (sys-bench's rogue stand-in) is not a gfx failure
         let other = format!("{log}svc: rogue-stub failed for good\n");
         assert!(run_with(&s, &[&other], &inp).0.pass(), "a non-gfx failure is not the gfx row's");
+    }
+
+    /// #861: the manifest and the upload words are written out for the helper, and only from what the command line gave.
+    #[test]
+    fn the_update_words_are_expanded_from_the_command_line_files() {
+        let words = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let inp = Inputs {
+            manifest: Some((0..188u32).map(|i| i as u8).collect()),
+            upload: Some(vec![1; 3000]),
+            p4_len: Some(2000),
+            ..Default::default()
+        };
+        let out = expand_send(&words(&["ver", "p4up manifest", "p4up upload", "p4up c6 upload"]), &inp).unwrap();
+        assert_eq!(out.len(), 1 + 5 + 1 + 2);
+        assert_eq!(out[1], format!("p4up put {}", (0..40u8).map(|b| format!("{b:02x}")).collect::<String>()));
+        assert_eq!(
+            out[5],
+            format!("p4up put {}", (160..188u32).map(|b| format!("{:02x}", b as u8)).collect::<String>())
+        );
+        assert_eq!(
+            (out[6].as_str(), out[7].as_str(), out[8].as_str()),
+            ("p4up verify", "p4up upload 2000", "p4up c6 upload 2000")
+        );
+        for w in &out {
+            assert!(crate::remote::send_word_ok(w), "{w}");
+        }
+        // a truncated manifest is the row, not an error
+        let cut = Inputs { manifest: Some(vec![0xAB; 5]), ..inp.clone() };
+        assert_eq!(
+            expand_send(&words(&["p4up manifest"]), &cut).unwrap(),
+            [format!("p4up put {}", "ab".repeat(5)), "p4up verify".to_string()]
+        );
+        // missing files and a length that leaves no bundle are usage errors
+        assert!(expand_send(&words(&["p4up manifest"]), &Inputs::default()).is_err());
+        assert!(expand_send(&words(&["p4up upload"]), &Inputs { upload: None, ..inp.clone() }).is_err());
+        assert!(expand_send(&words(&["p4up c6 upload"]), &Inputs { p4_len: Some(3000), ..inp.clone() }).is_err());
+        // the 16-word limit counts the expanded words
+        let many = words(&["ver"; 12]);
+        let mut with = many.clone();
+        with.push("p4up manifest".into());
+        assert!(expand_send(&with, &inp).is_err());
+    }
+
+    #[test]
+    fn the_update_scenarios_parse_and_refuse_what_they_must() {
+        for n in ["update-usb", "update-sd", "update-refused", "update-second-install"] {
+            let sc = scenario::builtin(n).unwrap();
+            assert!(sc.steps.iter().all(|s| s.kind != scenario::Kind::Flash), "{n}: no flash of its own");
+        }
+        // a step that sends the upload words must say so
+        let t = "name = \"x\"\nprofile = \"p\"\n[step.01]\nkind = \"reset\"\nsend = \"p4up upload\"\n";
+        assert!(scenario::parse(t).unwrap_err().contains("upload = true"));
+        assert!(scenario::parse(&t.replace("send =", "upload = true\nsend =")).is_ok());
+        // the helper's own forms are never a scenario word
+        for w in ["p4up usb", "p4up c6 usb 5", "p4up upload 5", "p4up expect 1 00", "p4up put zz"] {
+            assert!(!scenario::send_allowed(w), "{w}");
+        }
     }
 }

@@ -478,7 +478,13 @@ pub fn cmd_scenario(m: &ArgMatches, env: &Env) -> Result<i32> {
             Some(p) => Some(loadram::prepare(&loadram::read_input(p)?, loadram::elf2image_local)?),
             None => None,
         },
+        upload: m.get_one::<PathBuf>("upload").map(|p| read_file(p)).transpose()?,
+        p4_len: m.get_one::<u32>("p4-len").copied(),
+        manifest: m.get_one::<PathBuf>("manifest").map(|p| read_file(p)).transpose()?,
     };
+    if sc.steps.iter().any(|s| s.upload) && inp.upload.is_none() {
+        return usage(format!("scenario {}: its upload step needs --upload", sc.name));
+    }
     if slot_image && (inp.image.is_none() || inp.slot.is_none()) {
         return usage(format!("scenario {}: its flash or set-trial step needs --image and --slot", sc.name));
     }

@@ -1,0 +1,30 @@
+# The #861 U2 row: one signed bundle (P4 slot image + C6 bundle) over the USB console, the paired install, TRIAL, the
+# new pair boots. The badge runs the sys-dev-prod image from kernel_a (boot slot=0); the update goes to kernel_b.
+# Files: tools/sign_update.py (the dev seed in the host config dir, never printed) makes --manifest from the slot image,
+# the C6 bundle's kernel part and stage; --upload is the slot image then the C6 bundle, --p4-len the slot image's size.
+# Run: scenario update-usb PORT --manifest m.bin --upload up.bin --p4-len N
+name = "update-usb"
+about = "p4up manifest, p4up upload, p4up c6 upload from kernel_a: verified, written, paired, TRIAL, the next boot is slot 1"
+profile = "esp32p4 sys-dev-prod (kernel_a, GOOD) with the dev key"
+
+[step.01]
+kind = "reset"
+secs = 700
+boot-secs = 20
+upload = true
+send = "p4up manifest;p4up upload;p4up c6 upload"
+reply-secs = 60
+expect.01 = "p4up verified key=1 "
+expect.02 = "p4up written slot=b "
+expect.03 = "p4up trial slot=b "
+absent.01 = "p4up err"
+absent.02 = "c6up err"
+
+[step.02]
+kind = "reset"
+secs = 60
+boot-secs = 20
+send = "until kernel ready;boot"
+expect.01 = "kernel ready"
+expect.02 = "boot slot=1 "
+absent.01 = "KERNEL PANIC"

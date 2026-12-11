@@ -63,6 +63,8 @@ pub struct Step {
     pub allow_crash: bool,
     /// A flash step that a run without `--image` skips (a RAM-only run, #816); other flash steps need `--image`.
     pub optional: bool,
+    /// The step's capture gets the `--upload` file on the flash host (#861): the words `p4up upload` and `p4up c6 upload`.
+    pub upload: bool,
     pub checks: Vec<Check>,
 }
 
@@ -80,6 +82,10 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("first-interactive-boot", include_str!("../scenarios/first-interactive-boot.toml")),
     ("boot-rollback", include_str!("../scenarios/boot-rollback.toml")),
     ("compositor-recovery", include_str!("../scenarios/compositor-recovery.toml")),
+    ("update-usb", include_str!("../scenarios/update-usb.toml")),
+    ("update-sd", include_str!("../scenarios/update-sd.toml")),
+    ("update-refused", include_str!("../scenarios/update-refused.toml")),
+    ("update-second-install", include_str!("../scenarios/update-second-install.toml")),
 ];
 
 pub fn builtin(name: &str) -> Result<Scenario, String> {
@@ -139,6 +145,14 @@ pub fn send_allowed(w: &str) -> bool {
         ["fs", verb, ..] => *verb != "upload" && crate::remote::fs_word_ok(w),
         // #734: the C6 install words of the sys-dev-prod image; `c6up upload` needs `run --upload` too
         ["c6up", verb, ..] => *verb != "upload" && crate::remote::c6up_word_ok(w),
+        // #861: the signed manifest (`--manifest`, expanded into `p4up put` chunks and `p4up verify`), the slot image and
+        // the C6 bundle of the `--upload` file (expanded with `--p4-len`; a step that has `upload = true`), and the
+        // other update words as the allowlist has them
+        ["p4up", "manifest" | "upload"] | ["p4up", "c6", "upload"] => true,
+        ["p4up", ..] => {
+            !matches!(t.as_slice(), ["p4up", "upload", _] | ["p4up", "c6", "upload", _])
+                && crate::remote::p4up_word_ok(w)
+        }
         _ => false,
     }
 }
@@ -254,6 +268,7 @@ const STEP_KEYS: &[&str] = &[
     "ordered",
     "allow-crash",
     "optional",
+    "upload",
     "expect",
     "absent",
     "perf",
@@ -290,10 +305,17 @@ fn step_of(id: &str, t: &Table) -> Result<Step, String> {
         ordered: flag_of(t, "ordered")?,
         allow_crash: flag_of(t, "allow-crash")?,
         optional: flag_of(t, "optional")?,
+        upload: flag_of(t, "upload")?,
         checks: checks_of(t)?,
     };
     if step.optional && kind != Kind::Flash {
         return Err("optional is for a flash step: a run without --image skips it".into());
+    }
+    let needs_file = step.send.iter().any(|w| w == "p4up upload" || w == "p4up c6 upload");
+    if needs_file && !step.upload {
+        return Err(
+            "p4up upload words need `upload = true` (the --upload file goes to the flash host for this step)".into()
+        );
     }
     let captures = matches!(kind, Kind::Flash | Kind::Reset | Kind::LoadRam);
     if !captures && (!step.send.is_empty() || !step.checks.is_empty()) {

@@ -259,6 +259,9 @@ fn def_scenario() -> Command {
         .arg(Arg::new("image").long("image").value_parser(value_parser!(PathBuf)).help("the slot image (an esptool app image) for flash and set-trial steps"))
         .arg(Arg::new("slot").long("slot").help("the app slot for flash and set-trial steps (kernel_a or kernel_b)"))
         .arg(Arg::new("ram-image").long("ram-image").value_parser(value_parser!(PathBuf)).help("the RAM image (ELF or bin) for load-ram steps"))
+        .arg(Arg::new("upload").long("upload").value_parser(value_parser!(PathBuf)).help("(#861) the update's files for a step with `upload = true`: the P4 slot image followed by the C6 bundle (up to 5 MiB), sent by `p4up upload` and `p4up c6 upload`"))
+        .arg(Arg::new("p4-len").long("p4-len").value_parser(value_parser!(u32)).help("(#861) the slot image's length inside --upload"))
+        .arg(Arg::new("manifest").long("manifest").value_parser(value_parser!(PathBuf)).help("(#861) the signed manifest bytes (tools/sign_update.py) the scenario's `p4up manifest` word sends, as `p4up put` chunks and `p4up verify`; a damaged or truncated file is the row"))
         .arg(Arg::new("log").long("log").value_parser(value_parser!(PathBuf)).help("keep the full log here (default scenario-<name>.log in the working directory)"))
         .arg(hold_arg())
 }

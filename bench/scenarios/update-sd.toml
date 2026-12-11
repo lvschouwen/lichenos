@@ -1,0 +1,29 @@
+# The #861 U1 row: one signed bundle (P4 slot image + C6 bundle) from the card (the files are at /up/kernel.slot.bin and /up/fw.c6img: put there with fs upload runs first), the paired install, TRIAL, the
+# new pair boots. The badge runs the sys-dev-prod image from kernel_a (boot slot=0); the update goes to kernel_b.
+# Files: tools/sign_update.py (the dev seed in the host config dir, never printed) makes --manifest from the slot image,
+# the C6 bundle's kernel part and stage.
+# Run: scenario update-sd PORT --manifest m.bin
+name = "update-sd"
+about = "p4up manifest, p4up sd, p4up c6 sd from kernel_a: verified, written, paired, TRIAL, the next boot is slot 1"
+profile = "esp32p4 sys-dev-prod (kernel_a, GOOD) with the dev key"
+
+[step.01]
+kind = "reset"
+secs = 700
+boot-secs = 20
+send = "p4up manifest;p4up sd /up/kernel.slot.bin;until p4up written;p4up c6 sd /up/fw.c6img"
+reply-secs = 60
+expect.01 = "p4up verified key=1 "
+expect.02 = "p4up written slot=b "
+expect.03 = "p4up trial slot=b "
+absent.01 = "p4up err"
+absent.02 = "c6up err"
+
+[step.02]
+kind = "reset"
+secs = 60
+boot-secs = 20
+send = "until kernel ready;boot"
+expect.01 = "kernel ready"
+expect.02 = "boot slot=1 "
+absent.01 = "KERNEL PANIC"

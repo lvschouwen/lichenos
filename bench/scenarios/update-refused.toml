@@ -1,0 +1,32 @@
+# The #861 U6 rows (needs #866): a bundle the badge must refuse before any erase. `--manifest` is the damaged input of
+# the row: a truncated file, one whose signature or a hash byte was flipped, one signed by another key, or one for an
+# older version (tools/sign_update.py makes the good one; the bad ones are cut or flipped copies, or signed by a seed
+# that is not the dev key). The words that start the write must not get past `p4up verify`.
+# The row also needs the no-flash-write proof: read-region of the other slot before and after has the same sha256
+# (the bench owner's step), and no `p4up begin` line here.
+# Run: scenario update-refused PORT --manifest bad.bin
+name = "update-refused"
+about = "a damaged or foreign-signed manifest: p4up verify names the reason, p4up sd and usb refuse (no_manifest), nothing is written"
+profile = "esp32p4 sys-dev-prod (kernel_a, GOOD) with the dev key"
+
+[step.01]
+kind = "reset"
+secs = 60
+boot-secs = 20
+send = "until kernel ready;p4up manifest;p4up sd /up/kernel.slot.bin;p4up status"
+expect.01 = "p4up err reason=sig_"
+expect.02 = "p4up err reason=no_manifest"
+absent.01 = "p4up begin"
+absent.02 = "p4up written"
+absent.03 = "p4up verified"
+absent.04 = "KERNEL PANIC"
+
+# no manifest at all: an unsigned bundle is refused the same way
+[step.02]
+kind = "reset"
+secs = 45
+boot-secs = 20
+send = "until kernel ready;p4up sd /up/kernel.slot.bin"
+expect.01 = "p4up err reason=no_manifest"
+absent.01 = "p4up begin"
+absent.02 = "p4up written"
