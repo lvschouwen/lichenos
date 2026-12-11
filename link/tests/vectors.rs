@@ -645,7 +645,13 @@ fn net_vectors_are_byte_stable_and_decode_as_written() {
     ];
     let hexed = |b: &[u8]| if b.len() > 24 { format!("{}...({} bytes)", hex(&b[..14]), b.len()) } else { hex(b) };
     let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_net(b))).collect();
-    check("net.txt", &render("name | channel 7 payload hex (long frames: header bytes and length) | expected (see README.md)", lines));
+    check(
+        "net.txt",
+        &render(
+            "name | channel 7 payload hex (long frames: header bytes and length) | expected (see README.md)",
+            lines,
+        ),
+    );
     for (n, b) in &cases {
         let want = data_lines("net.txt").into_iter().find(|l| l.starts_with(&format!("{n} | "))).unwrap();
         assert!(want.ends_with(&describe_net(b)), "{n}");
