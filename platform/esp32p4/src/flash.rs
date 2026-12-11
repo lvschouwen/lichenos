@@ -12,9 +12,11 @@
 //! clock (at most `MAX_SPI_MHZ`, computed from the flash core clock it reads, so neither the ROM's DIO setup nor the
 //! kernel's clock switch matters), and restores them afterwards.
 //!
-//! Writes outside bootstate A/B (0x9000..0xB000) and the writable places of the sysdata sector map
-//! (`lichen_kcore::sysdata`, #757) stop at an assert (release builds too) in the innermost functions that issue 0x20
-//! and 0x02. The rest of sysdata and the whole crash partition stay refused.
+//! Writes outside bootstate A/B (0x9000..0xB000), the writable places of the sysdata sector map
+//! (`lichen_kcore::sysdata`, #757) and the one kernel slot armed for the updater (#640, `arm_slot`) stop at an assert
+//! (release builds too) in the innermost functions that issue 0x20 and 0x02. The rest of sysdata and the whole crash
+//! partition stay refused. A kernel slot is writable only while armed, and only the slot the stage did not boot
+//! (`set_booted`, once, from the validated BootInfo): a load-ram kernel, which no slot booted, can never arm one.
 //!
 //! Everything that runs during an operation lives in `.text.ram.flash` (L2MEM, never flash or PSRAM): the
 //! transaction, the waits and the guards are `#[inline(never)]` there, and the register accessors are inlined.
@@ -23,7 +25,7 @@ use crate::psram::systimer;
 use boot_core::bootstate_write::FlashWrite;
 use boot_core::flash::{FlashError, FlashRead};
 use boot_core::layout::{self, Part};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use lichen_kcore::sysdata;
 
 /// DR_REG_FLASH_SPI1_BASE: DR_REG_HPPERIPH0_BASE 0x5000_0000 + 0x8D000.
@@ -124,14 +126,66 @@ fn inside(p: Part, offset: u32, end: u32) -> bool {
     offset >= p.offset && end <= p.offset + p.size
 }
 
-/// May `[offset, offset + len)` be erased or programmed? Bootstate A/B, or one writable place of the sysdata map.
+/// No slot: nothing booted from one (yet), or nothing armed.
+const NO_SLOT: u8 = 0xFF;
+/// The kernel slot the stage booted (`set_booted`), `NO_SLOT` under load-ram.
+static BOOTED: AtomicU8 = AtomicU8::new(NO_SLOT);
+/// The kernel slot the updater may write now (`arm_slot`), `NO_SLOT` when none.
+static ARMED: AtomicU8 = AtomicU8::new(NO_SLOT);
+
+/// The slot the stage booted, from the validated BootInfo: set once, at boot, before anything may arm a slot.
+pub fn set_booted(slot: u8) {
+    if slot <= 1 {
+        let _ = BOOTED.compare_exchange(NO_SLOT, slot, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// May `slot` be armed while `booted` runs? Only the other one of the two, and only when a slot booted.
+pub const fn may_arm(slot: u8, booted: u8) -> bool {
+    slot <= 1 && booted <= 1 && slot != booted
+}
+
+/// Let the updater (#640) erase and program kernel slot `slot` until `disarm_slot`: never the booted slot, never
+/// without a booted slot (load-ram).
+pub fn arm_slot(slot: u8) -> Result<(), Fail> {
+    if !may_arm(slot, BOOTED.load(Ordering::Acquire)) {
+        return Err(Fail::Refused);
+    }
+    ARMED.store(slot, Ordering::Release);
+    Ok(())
+}
+
+/// No kernel slot is writable any more.
+pub fn disarm_slot() {
+    ARMED.store(NO_SLOT, Ordering::Release);
+}
+
+/// The armed kernel slot's partition, checked against the booted slot again at every write.
+#[inline(always)]
+fn armed_slot() -> Option<Part> {
+    let (a, b) = (ARMED.load(Ordering::Acquire), BOOTED.load(Ordering::Acquire));
+    if may_arm(a, b) {
+        Some(layout::KERNEL_SLOTS[a as usize])
+    } else {
+        None
+    }
+}
+
+/// May `[offset, offset + len)` be erased or programmed? Bootstate A/B, one writable place of the sysdata map, or the
+/// armed kernel slot.
 #[inline(never)]
 #[link_section = ".text.ram.flash"]
 pub fn write_allowed(offset: u32, len: u32) -> bool {
+    allowed_with(offset, len, armed_slot())
+}
+
+#[inline(always)]
+fn allowed_with(offset: u32, len: u32, slot: Option<Part>) -> bool {
     let Some(end) = offset.checked_add(len) else { return false };
     len > 0
         && (inside(layout::BOOTSTATE, offset, end)
-            || (inside(layout::SYSDATA, offset, end) && sysdata::write_allowed(offset - layout::SYSDATA.offset, len)))
+            || (inside(layout::SYSDATA, offset, end) && sysdata::write_allowed(offset - layout::SYSDATA.offset, len))
+            || slot.is_some_and(|p| inside(p, offset, end)))
 }
 
 /// A sector erase at `offset`: aligned and writable.
@@ -490,6 +544,35 @@ mod tests {
             (0xA000, u32::MAX),  // wraps
         ] {
             assert!(!write_allowed(o, l), "{o:#x}+{l:#x}");
+        }
+    }
+
+    /// #640: a kernel slot only while armed, only the slot that did not boot, and nothing outside it.
+    #[test]
+    fn only_the_armed_slot_that_did_not_boot_is_writable() {
+        for (slot, booted) in [(0u8, 1u8), (1, 0)] {
+            assert!(may_arm(slot, booted));
+            let p = layout::KERNEL_SLOTS[slot as usize];
+            let on = |o: u32, l: u32| allowed_with(o, l, Some(p));
+            assert!(on(p.offset, 0x1000) && on(p.offset + p.size - 1, 1) && on(p.offset, p.size));
+            assert!(!on(p.offset - 1, 2) && !on(p.offset + p.size - 1, 2));
+            // arming adds nothing outside the slot (kernel_b's next byte is sysdata's writable install record)
+            for o in [p.offset - 1, p.offset + p.size] {
+                assert_eq!(on(o, 1), allowed_with(o, 1, None), "{o:#x}");
+            }
+            let other = layout::KERNEL_SLOTS[booted as usize];
+            assert!(!on(other.offset, 0x1000) && !on(other.offset + other.size - 1, 1));
+            assert!(on(0x9000, 0x1000), "bootstate stays writable");
+            assert!(!on(0x8000, 0x1000) && !on(0xC5_0000, 1) && !on(layout::C6REC.offset, 1));
+            assert!(!allowed_with(p.offset, 0x1000, None));
+        }
+        // the booted slot, no booted slot (load-ram), no such slot
+        for (slot, booted) in [(0u8, 0u8), (1, 1), (0, NO_SLOT), (1, NO_SLOT), (2, 0), (NO_SLOT, 0)] {
+            assert!(!may_arm(slot, booted), "{slot} {booted}");
+        }
+        // nothing armed in this test binary: the global guard refuses both slots
+        for p in layout::KERNEL_SLOTS {
+            assert!(!write_allowed(p.offset, 0x1000) && !erase_allowed(p.offset));
         }
     }
 

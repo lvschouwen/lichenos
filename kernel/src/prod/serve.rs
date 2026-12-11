@@ -39,6 +39,9 @@ pub(super) fn serve(l: &mut Link) -> ! {
         // The C6 manager (#734): one bounded step of its boot check, install or GOOD record per pass.
         #[cfg(feature = "c6-mgr")]
         crate::c6::mgr_poll();
+        // The P4 slot update (#640): a few bounded flash steps per pass while one runs.
+        #[cfg(all(feature = "c6-mgr", feature = "sys-dev"))]
+        crate::p4up::poll();
         // The display service after the router's poll: a flip that landed, the diagnostics frame when due (#790).
         super::dispsvc::poll();
         // The card's bring-up: one bounded step per pass (#630).

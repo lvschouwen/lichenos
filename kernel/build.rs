@@ -172,6 +172,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.push(".text.*12lichen_kcore5c6log*");
         // #734: the C6 install's console words (kcore `c6upcmd`), called from the cold console dispatch only
         g.push(".text.*12lichen_kcore7c6upcmd*");
+        // #640: the P4 slot writer and its words (kcore `p4up`, `p4upcmd`) and boot-core's rule for the other slot,
+        // reached from the cold `p4up::cold` only
+        g.extend([".text.*12lichen_kcore4p4up*", ".text.*12lichen_kcore7p4upcmd*", ".text.*9boot_core9slotwrite*"]);
         // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
         // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
         if has("SYS_DEV") {

@@ -50,6 +50,8 @@ pub mod logsafe;
 pub mod mailbox;
 pub mod nor;
 pub mod objects;
+pub mod p4up;
+pub mod p4upcmd;
 pub mod palloc;
 pub mod perf;
 pub mod pma;

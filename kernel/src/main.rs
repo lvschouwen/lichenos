@@ -102,6 +102,10 @@ mod prod;
 mod c6;
 #[cfg(any(feature = "blk", feature = "c6-dev", feature = "c6-link-bench"))]
 mod sdhost;
+// The P4 slot update (#640): the inactive P4 slot, its C6 pair, TRIAL; started by the dev words in an image with the C6
+// manager.
+#[cfg(all(feature = "esp32p4", not(feature = "check"), feature = "c6-mgr", feature = "sys-dev"))]
+mod p4up;
 // The settings dev commands (#757, `sys-dev` image only; the file gates itself).
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod sysdev;
