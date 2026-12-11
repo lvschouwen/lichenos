@@ -15,6 +15,9 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 impl Error {
     pub const PERM: Error = Error(err::EPERM);
+    pub const ACCES: Error = Error(err::EACCES);
+    pub const NODEV: Error = Error(err::ENODEV);
+    pub const IO: Error = Error(err::EIO);
     pub const NOENT: Error = Error(err::ENOENT);
     pub const BADF: Error = Error(err::EBADF);
     pub const AGAIN: Error = Error(err::EAGAIN);
@@ -52,6 +55,7 @@ impl Error {
             err::EAGAIN => "EAGAIN",
             err::ENOMEM => "ENOMEM",
             err::EACCES => "EACCES",
+            err::ENODEV => "ENODEV",
             err::EFAULT => "EFAULT",
             err::EBUSY => "EBUSY",
             err::EEXIST => "EEXIST",

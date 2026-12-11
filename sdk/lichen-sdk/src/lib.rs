@@ -36,6 +36,7 @@ pub mod proc;
 pub mod random;
 pub mod rt;
 pub mod secret;
+pub mod sensor;
 pub mod sntp;
 pub mod system;
 pub mod time;

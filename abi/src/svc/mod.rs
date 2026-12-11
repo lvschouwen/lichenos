@@ -17,6 +17,7 @@ pub mod netlink;
 pub mod proc;
 pub mod rng;
 pub mod secret;
+pub mod sensor;
 pub mod system;
 
 /// Service ids (the header's `service`, SVC_CONNECT's a0). 0 is never a service.
@@ -46,6 +47,9 @@ pub mod id {
     /// The app secret service (#772): per-app credentials, session only (`svc::secret`, SDK `secret`). Ops need
     /// `cap::APP_SECRETS` (`manifest::op_needs`).
     pub const SECRET: u16 = 14;
+    /// The sensor service (#771): typed environment and motion readings, served by the kernel, which keeps the I2C bus
+    /// (`svc::sensor`, SDK `sensor`).
+    pub const SENSOR: u16 = 15;
     /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
     /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
     /// client can connect to it; the table, not a manifest, is what binds it. Never use it in a prod table.
@@ -69,6 +73,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::NET => Some((net::VERSION_MIN, net::VERSION)),
         id::NETLINK => Some((netlink::VERSION_MIN, netlink::VERSION)),
         id::SECRET => Some((secret::VERSION_MIN, secret::VERSION)),
+        id::SENSOR => Some((sensor::VERSION_MIN, sensor::VERSION)),
         _ => None,
     }
 }
@@ -124,6 +129,8 @@ mod tests {
             id::RNG,
             id::NET,
             id::SECRET,
+            id::NETLINK,
+            id::SENSOR,
         ];
         for (i, a) in ids.iter().enumerate() {
             assert!(*a != 0 && versions(*a).is_some_and(|(min, cur)| min > 0 && min <= cur));
