@@ -112,8 +112,7 @@ pub(super) fn boot(k: &mut Kernel) {
         return;
     }
     let part = boot_core::layout::KERNEL_SLOTS[(slot & 1) as usize];
-    let (bundle, room) =
-        (part.offset + sysimg::BUNDLE_OFFSET, lichen_kcore::kcold::SLOT_OFFSET.saturating_sub(sysimg::BUNDLE_OFFSET));
+    let (bundle, room) = (part.offset + sysimg::BUNDLE_OFFSET, part.size.saturating_sub(sysimg::BUNDLE_OFFSET));
     super::plaunch::init(&table);
     let sup = Supervisor::new(&table);
     let health = Gate::new(Health::for_supervisor(&sup), now_ms);

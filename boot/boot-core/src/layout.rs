@@ -1,12 +1,15 @@
-//! The v3 flash layout (#616, decided 2026-11-28): the single source for offsets, sizes, names and partition types.
+//! The v3 flash layout (#616; sizes of #734, decided 2026-12-11): the single source for offsets, sizes, names and partition types.
 //! The stage, the kernel and the bench tool (#661) take their numbers from here; `table_bytes` (feature `loader`)
 //! generates the partition table in the IDF binary format, so esptool, IDF tools and the restore path keep reading it.
 //!
 //! Rules (host-tested): 16 MB in all; the stage owns 0x2000..0x8000 (the ROM's second-stage window); app slots are
-//! aligned to 64 KB (MMU page, erase block), records to 4 KB; partitions are sorted, disjoint and end at 16 MB.
+//! aligned to 64 KB (MMU page, erase block), records to 4 KB; partitions are sorted, disjoint and adjacent. What lies
+//! past the last one (0xD50000 to 16 MB) is reserved and in no partition. Assets, bulk data, app packages and update
+//! staging live on the SD card, not in flash.
 
 /// Layout version, reported in BootInfo when the flash table matches this layout exactly (0 otherwise).
-pub const LAYOUT_ID: u32 = 1;
+/// 2 was never flashed (a paired C6 image per slot, dropped).
+pub const LAYOUT_ID: u32 = 3;
 pub const FLASH_SIZE: u32 = 16 * 1024 * 1024;
 
 /// The stage image (what the ROM loads): 24 KB.
@@ -29,11 +32,13 @@ pub const SUBTYPE_RESERVED_BOOT: u8 = 0x51;
 pub const SUBTYPE_SYSDATA: u8 = 0x52;
 /// Crash dumps and the log ring.
 pub const SUBTYPE_CRASH: u8 = 0x53;
-/// The C6 image, reserved (Foundation does not touch the C6).
-pub const SUBTYPE_C6IMG: u8 = 0x54;
-/// As v2: assets (read-only, copied to PSRAM, never mapped) and storage.
-pub const SUBTYPE_ASSETS: u8 = 0x40;
-pub const SUBTYPE_STORAGE: u8 = 0x83;
+/// The C6 recovery bundle: the C6 stage and a radio-less C6 kernel, installable without an SD card (#734).
+pub const SUBTYPE_C6REC: u8 = 0x56;
+
+/// Inside a kernel slot: the kernel's ESP image from 0, the KCOLD blob from `SLOT_KCOLD_OFFSET`, the system bundle from
+/// `SLOT_BUNDLE_OFFSET` to the slot's end (kcore `kcold::SLOT_OFFSET`, `sysimg::BUNDLE_OFFSET`; the kernel asserts both).
+pub const SLOT_KCOLD_OFFSET: u32 = 0x4_0000;
+pub const SLOT_BUNDLE_OFFSET: u32 = 0x9_0000;
 
 pub const SLOT_ALIGN: u32 = 0x1_0000;
 pub const RECORD_ALIGN: u32 = 0x1000;
@@ -53,16 +58,14 @@ const fn part(name: &'static str, ptype: u8, subtype: u8, offset: u32, size: u32
 
 pub const BOOTSTATE: Part = part("bootstate", TYPE_DATA, SUBTYPE_BOOTSTATE, 0x9000, 0x2000);
 pub const RESERVED_BOOT: Part = part("rsvboot", TYPE_DATA, SUBTYPE_RESERVED_BOOT, 0xB000, 0x5000);
-pub const KERNEL_A: Part = part("kernel_a", TYPE_APP, SUBTYPE_OTA_0, 0x1_0000, 0x20_0000);
-pub const KERNEL_B: Part = part("kernel_b", TYPE_APP, SUBTYPE_OTA_1, 0x21_0000, 0x20_0000);
-pub const SYSDATA: Part = part("sysdata", TYPE_DATA, SUBTYPE_SYSDATA, 0x41_0000, 0x1_0000);
-pub const CRASH: Part = part("crash", TYPE_DATA, SUBTYPE_CRASH, 0x42_0000, 0x4_0000);
-pub const ASSETS: Part = part("assets", TYPE_DATA, SUBTYPE_ASSETS, 0x46_0000, 0x30_0000);
-pub const C6IMG: Part = part("c6img", TYPE_DATA, SUBTYPE_C6IMG, 0x76_0000, 0x20_0000);
-pub const STORAGE: Part = part("storage", TYPE_DATA, SUBTYPE_STORAGE, 0x96_0000, FLASH_SIZE - 0x96_0000);
+pub const KERNEL_A: Part = part("kernel_a", TYPE_APP, SUBTYPE_OTA_0, 0x1_0000, 0x60_0000);
+pub const KERNEL_B: Part = part("kernel_b", TYPE_APP, SUBTYPE_OTA_1, 0x61_0000, 0x60_0000);
+pub const SYSDATA: Part = part("sysdata", TYPE_DATA, SUBTYPE_SYSDATA, 0xC1_0000, 0x4_0000);
+pub const CRASH: Part = part("crash", TYPE_DATA, SUBTYPE_CRASH, 0xC5_0000, 0x8_0000);
+pub const C6REC: Part = part("c6rec", TYPE_DATA, SUBTYPE_C6REC, 0xCD_0000, 0x8_0000);
 
 /// Every partition, in flash order. The table lists exactly these.
-pub const PARTS: [Part; 9] = [BOOTSTATE, RESERVED_BOOT, KERNEL_A, KERNEL_B, SYSDATA, CRASH, ASSETS, C6IMG, STORAGE];
+pub const PARTS: [Part; 7] = [BOOTSTATE, RESERVED_BOOT, KERNEL_A, KERNEL_B, SYSDATA, CRASH, C6REC];
 
 /// The kernel slots, indexed by slot number (0 = kernel_a, 1 = kernel_b).
 pub const KERNEL_SLOTS: [Part; 2] = [KERNEL_A, KERNEL_B];
@@ -137,31 +140,31 @@ mod tests {
             assert_eq!(w[0].offset + w[0].size, w[1].offset, "{} and {} are not adjacent", w[0].name, w[1].name);
         }
         let last = PARTS[PARTS.len() - 1];
-        assert_eq!(last.offset + last.size, FLASH_SIZE);
+        assert_eq!(last.offset + last.size, 0xD5_0000, "the rest of the flash is reserved");
+        assert!(last.offset + last.size <= FLASH_SIZE);
         for p in PARTS {
             let align = if p.ptype == TYPE_APP { SLOT_ALIGN } else { RECORD_ALIGN };
             assert!(p.offset.is_multiple_of(align) && p.size.is_multiple_of(align), "{} misaligned", p.name);
             assert!(p.name.len() < 16 && !p.name.is_empty());
         }
-        for p in [KERNEL_A, KERNEL_B, SYSDATA, CRASH, ASSETS, C6IMG, STORAGE] {
+        for p in [KERNEL_A, KERNEL_B, SYSDATA, CRASH, C6REC] {
             assert!(p.offset.is_multiple_of(SLOT_ALIGN), "{} not on a 64 KB boundary", p.name);
         }
     }
 
     #[test]
     fn the_decided_numbers() {
-        // #616 decision table, row by row
-        let want: [(&str, u32, u32); 9] = [
+        // #734 decision table, row by row
+        let want: [(&str, u32, u32); 7] = [
             ("bootstate", 0x9000, 0x2000),
             ("rsvboot", 0xB000, 0x5000),
-            ("kernel_a", 0x10000, 0x200000),
-            ("kernel_b", 0x210000, 0x200000),
-            ("sysdata", 0x410000, 0x10000),
-            ("crash", 0x420000, 0x40000),
-            ("assets", 0x460000, 0x300000),
-            ("c6img", 0x760000, 0x200000),
-            ("storage", 0x960000, 0x6A0000),
+            ("kernel_a", 0x10000, 0x600000),
+            ("kernel_b", 0x610000, 0x600000),
+            ("sysdata", 0xC10000, 0x40000),
+            ("crash", 0xC50000, 0x80000),
+            ("c6rec", 0xCD0000, 0x80000),
         ];
+        const { assert!(SLOT_KCOLD_OFFSET < SLOT_BUNDLE_OFFSET && SLOT_BUNDLE_OFFSET < KERNEL_A.size) };
         for (p, (n, o, s)) in PARTS.iter().zip(want) {
             assert_eq!((p.name, p.offset, p.size), (n, o, s));
         }
@@ -175,7 +178,7 @@ mod tests {
         assert!(t.md5_checked);
         assert!(matches(&t));
         assert_eq!(t.entries().len(), PARTS.len());
-        assert_eq!(t.find(TYPE_APP, SUBTYPE_OTA_1).unwrap().offset, 0x21_0000);
+        assert_eq!(t.find(TYPE_APP, SUBTYPE_OTA_1).unwrap().offset, 0x61_0000);
         // the MD5 entry follows the last partition; everything after it is erased
         let m = PARTS.len() * 32;
         assert_eq!(&b[m..m + 2], &[0xEB, 0xEB]);

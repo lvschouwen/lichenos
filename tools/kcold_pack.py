@@ -141,16 +141,17 @@ def patch_descriptor(d: bytes, desc: bytes) -> bytes:
     return bytes(out)
 
 
-SLOT_OFFSET = 0x1BF000
-SLOT_SIZE = 0x200000
+SLOT_OFFSET = 0x40000
+SLOT_SIZE = 0x600000
+BUNDLE_OFFSET = 0x90000  # the blob ends before the bundle (kcore sysimg::BUNDLE_OFFSET)
 
 
 def slot_image(kernel: bytes, blob: bytes) -> bytes:
     """The kernel image, then the blob at SLOT_OFFSET (0xFF between): what is written at the kernel slot."""
-    if len(kernel) > 0x40000:
-        raise PackError(f"the kernel image is {len(kernel):#x} bytes, past the bundle offset 0x40000")
-    if SLOT_OFFSET + len(blob) > SLOT_SIZE:
-        raise PackError("the blob runs past the kernel slot")
+    if len(kernel) > SLOT_OFFSET:
+        raise PackError(f"the kernel image is {len(kernel):#x} bytes, past the blob's offset {SLOT_OFFSET:#x}")
+    if SLOT_OFFSET + len(blob) > BUNDLE_OFFSET:
+        raise PackError("the blob runs into the bundle's offset")
     return kernel.ljust(SLOT_OFFSET, b"\xff") + blob
 
 

@@ -1,4 +1,4 @@
-//! The sysdata sector map (#757): who owns which 4 KB sector of the 64 KB `sysdata` partition, and which sectors the
+//! The sysdata sector map (#757): who owns which 4 KB sector of the 256 KB `sysdata` partition, and which sectors the
 //! kernel may erase and program. The flash driver's write guard (`platform::flash::write_allowed`) opens exactly the
 //! writable places here and nothing else of sysdata; a kernel user gets its own place's window and cannot reach a
 //! neighbour's sectors. Every place is a redundant pair, written the older sector first (see each owner's format).
@@ -14,7 +14,7 @@
 use crate::nor::SECTOR as SECTOR_BYTES;
 
 /// Sectors in the partition (boot-core `layout::SYSDATA.size` / 4 KB; the platform asserts it).
-pub const SECTORS: u32 = 16;
+pub const SECTORS: u32 = 64;
 pub const SECTOR: u32 = SECTOR_BYTES as u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -278,7 +278,7 @@ impl<'a> SysTable<'a> {
 pub const BUNDLE_MAGIC: [u8; 4] = *b"LSYB";
 pub const BUNDLE_VERSION: u16 = 1;
 /// Where the bundle starts inside a kernel slot (ADR-001 Q1) and how big its header block is.
-pub const BUNDLE_OFFSET: u32 = 0x4_0000;
+pub const BUNDLE_OFFSET: u32 = 0x9_0000;
 pub const BUNDLE_HEADER: usize = 0x1000;
 
 /// Whether `head` (the first bytes at `BUNDLE_OFFSET`) is the header of the bundle the kernel's table describes:

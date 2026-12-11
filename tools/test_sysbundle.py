@@ -311,10 +311,10 @@ class Slot(unittest.TestCase):
     def test_the_prod_slot_image_is_the_kernel_alone(self):
         self.assertEqual(sb.slot_image(b"\xe9" * 10, []), b"\xe9" * 10)
 
-    def test_a_kernel_past_the_bundle_offset_is_refused(self):
+    def test_a_kernel_past_its_room_is_refused(self):
         with self.assertRaises(sb.PackError):
-            sb.slot_image(bytes(sb.BUNDLE_OFFSET + 1), [])
-        sb.slot_image(bytes(sb.BUNDLE_OFFSET), [])
+            sb.slot_image(bytes(sb.KCOLD_SLOT_OFFSET + 1), [])
+        sb.slot_image(bytes(sb.KCOLD_SLOT_OFFSET), [])
 
     def test_a_bundle_past_the_slot_is_refused(self):
         big = elf(0) + bytes(sb.SLOT_SIZE)
@@ -458,16 +458,24 @@ class Windows(unittest.TestCase):
 
 
 class BlobTests(unittest.TestCase):
-    """#793: the KCOLD blob goes after the bundle, never into it."""
+    """#793, #734: the KCOLD blob goes between the kernel's room and the bundle, into neither."""
 
-    def test_the_blob_follows_the_slot_image_at_its_offset(self):
+    def test_the_blob_follows_the_kernel_at_its_offset(self):
         slot = b"\xE9" * 100
         out = sb.with_blob(slot, b"B" * 300)
         self.assertEqual(out[:100], slot)
         self.assertEqual(set(out[100:sb.KCOLD_SLOT_OFFSET]), {0xFF})
         self.assertEqual(out[sb.KCOLD_SLOT_OFFSET:], b"B" * 300)
 
-    def test_a_slot_image_that_reaches_the_blob_or_a_blob_past_the_slot_is_refused(self):
+    def test_the_blob_goes_below_a_bundle_and_leaves_it_alone(self):
+        bundled = b"\xE9" * 100 + b"\xFF" * (sb.BUNDLE_OFFSET - 100) + b"LSYB" + b"x" * 100
+        out = sb.with_blob(bundled, b"B" * 300)
+        self.assertEqual(len(out), len(bundled))
+        self.assertEqual(out[sb.KCOLD_SLOT_OFFSET:sb.KCOLD_SLOT_OFFSET + 300], b"B" * 300)
+        self.assertEqual(out[sb.BUNDLE_OFFSET:], bundled[sb.BUNDLE_OFFSET:])
+        self.assertLessEqual(sb.KCOLD_SLOT_OFFSET + sb.KCOLD_SLOT_MAX, sb.BUNDLE_OFFSET)
+
+    def test_a_slot_image_that_reaches_the_blob_or_a_blob_past_its_room_is_refused(self):
         with self.assertRaises(sb.PackError):
             sb.with_blob(bytes(sb.KCOLD_SLOT_OFFSET + 1), b"B")
         with self.assertRaises(sb.PackError):

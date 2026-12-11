@@ -578,13 +578,13 @@ mod tests {
         let e = plan(&m, &f, Err("erased"), true, false).unwrap_err().to_string();
         assert!(e.contains("bootstate") && e.contains("--force-data"), "{e}");
         let steps = plan(&m, &f, Err("erased"), true, true).unwrap();
-        assert_eq!(steps.iter().map(|s| s.offset).collect::<Vec<_>>(), [0x2000, 0x8000, 0x9000, 0x10000, 0x21_0000]);
+        assert_eq!(steps.iter().map(|s| s.offset).collect::<Vec<_>>(), [0x2000, 0x8000, 0x9000, 0x10000, 0x61_0000]);
         let mut b = FakeBadge::new(&badge_table());
         b.flash[0x9000] = 0x12; // an old record in each sector: one blank covers both
         b.flash[0xA000] = 0x34;
         execute(&mut b, P, &steps, EraseAllConfirmed::from_deploy_flag(true)).unwrap();
         assert!(b.flash[0x9000..0xB000].iter().all(|&x| x == 0xFF), "no bootstate record: both slots UNKNOWN");
-        assert_eq!(&b.flash[0x21_0000..0x21_0000 + k.len()], &k[..]);
+        assert_eq!(&b.flash[0x61_0000..0x61_0000 + k.len()], &k[..]);
         assert_eq!(b.resets, 1);
         let bad = parse_manifest("table 0x8000 t.bin\nblank kernel_a -\n").unwrap();
         assert!(plan(&bad, &[foundation_table(), vec![]], Err("x"), false, false).is_err(), "blank never wipes a slot");
@@ -663,7 +663,7 @@ mod tests {
 
     fn half_written_foundation_table() -> Vec<u8> {
         let mut t = foundation_table();
-        t[0x100..].fill(0xFF); // page 1 (entry 8 and the MD5 entry) never programmed
+        t[0xE0..].fill(0xFF); // the MD5 entry (after the layout's seven) never programmed
         assert!(region::parse_table(&t).is_ok_and(|p| !p.md5_checked), "parses, without its MD5");
         t
     }
@@ -865,7 +865,7 @@ mod tests {
         let img = crate::bundle::tests::with_bundle(&k, 2);
         recover_image(&mut b, P, &img, "ota_0").unwrap();
         assert_eq!(&b.flash[0x20000..0x20000 + img.len()], &img[..]);
-        assert_eq!(&b.flash[0x20000 + 0x4_0000..][..4], b"LSYB");
+        assert_eq!(&b.flash[0x20000 + crate::bundle::OFFSET..][..4], b"LSYB");
     }
 
     #[test]
@@ -876,7 +876,7 @@ mod tests {
         recover_image(&mut b, P, &bundled, "ota_0").unwrap();
         // the same slot again, kernel only: the header block is erased, so no bundle verifies
         recover_image(&mut b, P, &k, "ota_0").unwrap();
-        let hdr = &b.flash[0x20000 + 0x4_0000..][..0x1000];
+        let hdr = &b.flash[0x20000 + crate::bundle::OFFSET..][..0x1000];
         assert!(hdr.iter().all(|&x| x == 0xFF), "the old bundle header must be gone");
         assert_eq!(&b.flash[0x20000..0x20000 + k.len()], &k[..]);
     }

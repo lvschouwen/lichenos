@@ -97,9 +97,9 @@ const IDLE_US: u64 = 20_000;
 const PROGRAM_US: u64 = 20_000;
 const ERASE_US: u64 = 2_000_000;
 
-// The guard's ranges are the #616 layout's; a layout change must not widen what this driver may write.
+// The guard's ranges are the #734 layout's; a layout change must not widen what this driver may write.
 const _: () = assert!(layout::BOOTSTATE.offset == 0x9000 && layout::BOOTSTATE.size == 0x2000);
-const _: () = assert!(layout::SYSDATA.offset == 0x41_0000 && layout::CRASH.offset == 0x42_0000);
+const _: () = assert!(layout::SYSDATA.offset == 0xC1_0000 && layout::CRASH.offset == 0xC5_0000);
 // The sector map covers the whole partition, no more.
 const _: () = assert!(layout::SYSDATA.size == sysdata::SECTORS * sysdata::SECTOR);
 
@@ -467,8 +467,8 @@ mod tests {
         assert!(write_allowed(0xA000, 0x1000));
         assert!(write_allowed(0xAFFF, 1));
         // #757: the install record (sectors 0-1) and the settings log (2-3) of sysdata
-        assert!(write_allowed(0x41_0000, 0x2000) && write_allowed(0x41_2000, 0x2000) && write_allowed(0x41_3FFF, 1));
-        assert!(erase_allowed(0x41_2000) && program_allowed(0x41_3F00, 64));
+        assert!(write_allowed(0xC1_0000, 0x2000) && write_allowed(0xC1_2000, 0x2000) && write_allowed(0xC1_3FFF, 1));
+        assert!(erase_allowed(0xC1_2000) && program_allowed(0xC1_3F00, 64));
         for (o, l) in [
             (0x8FFF, 1),         // the partition table's last byte
             (0x8000, 0x1000),    // the partition table
@@ -479,13 +479,13 @@ mod tests {
             (0x2000, 0x6000),    // the stage
             (0x1_0000, 0x100),   // kernel_a
             (0x1_1000, 0x1000),  // v2 phy_init
-            (0x41_4000, 0x1000), // sysdata's crash log place: closed
-            (0x41_6000, 0x1000), // sysdata's free sectors
-            (0x41_F000, 0x1000), // sysdata's last sector
-            (0x41_1000, 0x2000), // across the install record and the settings
-            (0x40_F000, 0x2000), // from kernel_b into sysdata
-            (0x42_0000, 0x1000), // crash: closed
-            (0x42_0000, 1),      // crash
+            (0xC1_4000, 0x1000), // sysdata's crash log place: closed
+            (0xC1_6000, 0x1000), // sysdata's free sectors
+            (0xC4_F000, 0x1000), // sysdata's last sector
+            (0xC1_1000, 0x2000), // across the install record and the settings
+            (0xC0_F000, 0x2000), // from kernel_b into sysdata
+            (0xC5_0000, 0x1000), // crash: closed
+            (0xC5_0000, 1),      // crash
             (u32::MAX, 2),       // wraps
             (0xA000, u32::MAX),  // wraps
         ] {

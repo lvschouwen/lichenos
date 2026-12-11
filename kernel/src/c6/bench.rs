@@ -14,7 +14,7 @@
 //! - `c6 log <s>` copies the C6's UART for `s` seconds (at most `c6bench::LOG_MAX_S`) without touching the C6, then
 //!   ends with `c6log end`, the `c6status` record and `ok` (a bench c6 reply needs a record): a boot that takes longer
 //!   than `LOG_MS` (a crash loop, #735) stays visible.
-use super::jobs::{Kind, RomJob, Step};
+use super::jobs::{bundle_at, Kind, RomJob, Step};
 use super::link::{Link, BASE_BAUD};
 use super::sdio;
 use crate::global::Global;
@@ -23,7 +23,6 @@ use crate::timebase::now_us;
 use crate::{kreply, kreplyln};
 use boot_core::c6img::{self, Bundle};
 use boot_core::flash::FlashRead;
-use boot_core::layout::C6IMG;
 use boot_core::md5::Md5;
 use core::mem::MaybeUninit;
 use lichen_kcore::c6bench::{self as cb, C6Cmd, C6State, EndAction, State};
@@ -432,8 +431,8 @@ fn step_check(c: &mut Check) -> Result<bool, &'static str> {
         // SAFETY: core 0's serve loop only, outside any trap; the reference ends with this block (rev-720 L3: the 4 KB
         // header lives in .bss, off core 0's stack).
         let hdr = unsafe { HDR.get() };
-        f.read(C6IMG.offset, hdr).map_err(|_| "flash_read")?;
-        c.bundle = Some(c6img::parse(hdr, C6IMG.size).map_err(|_| "bad_bundle")?);
+        f.read(bundle_at()?, hdr).map_err(|_| "flash_read")?;
+        c.bundle = Some(c6img::parse(hdr, c6img::BUNDLE_MAX).map_err(|_| "bad_bundle")?);
         return Ok(false);
     };
     let Some(p) = b.parts().get(c.part).copied() else { return Ok(true) };
@@ -441,7 +440,7 @@ fn step_check(c: &mut Check) -> Result<bool, &'static str> {
     let mut buf = [0u8; 1024];
     while c.pos < end {
         let n = (end - c.pos).min(buf.len() as u32) as usize;
-        f.read(C6IMG.offset + p.data_offset + c.pos, &mut buf[..n]).map_err(|_| "flash_read")?;
+        f.read(bundle_at()? + p.data_offset + c.pos, &mut buf[..n]).map_err(|_| "flash_read")?;
         c.crc = crc32(c.crc, &buf[..n]);
         c.md5.update(&buf[..n]);
         c.pos += n as u32;

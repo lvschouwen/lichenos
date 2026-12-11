@@ -149,8 +149,9 @@ fn the_descriptor_is_all_zero_for_no_cold_code_and_binds_the_slot_blob_otherwise
 
 #[test]
 fn the_blob_lives_in_the_slot_above_the_bundle_and_inside_it() {
-    const { assert!(SLOT_OFFSET > crate::sysimg::BUNDLE_OFFSET) };
-    const { assert!(SLOT_OFFSET as usize + HEADER_LEN + BODY_MAX <= 0x20_0000) };
+    // kernel image room, then the blob, then the bundle: none overlaps, all inside a slot
+    const { assert!(SLOT_OFFSET >= 0x4_0000) };
+    const { assert!(SLOT_OFFSET as usize + HEADER_LEN + BODY_MAX <= crate::sysimg::BUNDLE_OFFSET as usize) };
 }
 
 /// The packing tool's output (`tools/kcold_pack.py`, test_kcold_pack.py pins the same bytes) is what the kernel parses.

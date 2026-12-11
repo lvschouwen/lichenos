@@ -20,6 +20,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use lichen_kcore::kcold::{self, Desc};
 use lichen_kcore::{palloc, pma};
 
+// The slot's inside (#734) is the layout's; this crate is where the layout and kcore meet.
+const _: () = assert!(kcold::SLOT_OFFSET == boot_core::layout::SLOT_KCOLD_OFFSET);
+const _: () = assert!(lichen_kcore::sysimg::BUNDLE_OFFSET == boot_core::layout::SLOT_BUNDLE_OFFSET);
+
 const OFF: usize = palloc::KCOLD.0;
 const BASE: usize = hw::mem::PSRAM_CACHED + OFF;
 const ALIAS: usize = hw::mem::PSRAM_UNCACHED + OFF;

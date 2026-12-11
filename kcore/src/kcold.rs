@@ -19,12 +19,14 @@
 pub const MAGIC: u32 = u32::from_le_bytes(*b"LKCD");
 pub const VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 256;
-/// Where the blob sits in a kernel slot: the top of the 2 MiB slot, clear of the kernel image (below 0x4_0000) and the
-/// bundle (`sysimg::BUNDLE_OFFSET` up to here, so the bundle's room ends here). Header and body, at most
-/// `HEADER_LEN + BODY_MAX` bytes: 0x1B_F000 + 0x4_0100 is inside the slot.
-pub const SLOT_OFFSET: u32 = 0x1B_F000;
-const _: () = assert!(SLOT_OFFSET as usize + HEADER_LEN + BODY_MAX <= 0x20_0000, "the blob runs past the kernel slot");
-const _: () = assert!(SLOT_OFFSET > crate::sysimg::BUNDLE_OFFSET, "the blob must lie above the bundle");
+/// Where the blob sits in a kernel slot: right above the room of the kernel image (below 0x4_0000) and below the
+/// bundle (`sysimg::BUNDLE_OFFSET`), which has the rest of the slot to grow into. Header and body, at most
+/// `HEADER_LEN + BODY_MAX` bytes.
+pub const SLOT_OFFSET: u32 = 0x4_0000;
+const _: () = assert!(
+    SLOT_OFFSET as usize + HEADER_LEN + BODY_MAX <= crate::sysimg::BUNDLE_OFFSET as usize,
+    "the blob runs into the bundle"
+);
 
 /// Entries a blob may name (ids are indices).
 pub const MAX_ENTRIES: usize = 32;

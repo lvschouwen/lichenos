@@ -16,7 +16,7 @@ use crate::platform::hw::flash::SpiFlash;
 use crate::timebase::now_us;
 use boot_core::c6img::{Bundle, Part as ImgPart};
 use boot_core::flash::FlashRead;
-use boot_core::layout::C6IMG;
+use boot_core::layout::{KERNEL_SLOTS, SLOT_BUNDLE_OFFSET};
 use boot_core::md5::Md5;
 use lichen_kcore::c6rom::{ChipInfo, Io, Job, NoIo, Outcome, Part, PartCheck, Poll, RomError};
 
@@ -145,7 +145,7 @@ impl RomJob {
             Phase::ReadSmall => link.pump(&mut HashIo(&mut self.hash), BUDGET_US),
             Phase::Write(i) => {
                 let part = bundle.and_then(|b| b.parts().get(i)).ok_or("no_bundle")?;
-                link.pump(&mut FlashIo(C6IMG.offset + part.data_offset), BUDGET_US)
+                link.pump(&mut FlashIo(bundle_at()? + part.data_offset), BUDGET_US)
             }
             _ => link.pump(&mut NoIo, BUDGET_US),
         };
@@ -216,7 +216,7 @@ impl RomJob {
         }
     }
 
-    /// Stream part `i`'s bytes from the `c6img` partition through `PartCheck`, a piece per pass; then write that range.
+    /// Stream part `i`'s bytes from the bundle through `PartCheck`, a piece per pass; then write that range.
     fn part_check(&mut self, i: usize, pos: u32, link: &mut Link, b: Option<&Bundle>) -> Result<bool, &'static str> {
         let b = b.ok_or("no_bundle")?;
         let Some(part) = b.parts().get(i).copied() else {
@@ -231,7 +231,7 @@ impl RomJob {
         let mut at = pos;
         while at < end {
             let n = (end - at).min(buf.len() as u32) as usize;
-            f.read(C6IMG.offset + part.data_offset + at, &mut buf[..n]).map_err(|_| "flash_read")?;
+            f.read(bundle_at()? + part.data_offset + at, &mut buf[..n]).map_err(|_| "flash_read")?;
             chk.update(&buf[..n]);
             at += n as u32;
         }
@@ -306,7 +306,13 @@ impl Io for MagicIo<'_> {
     }
 }
 
-/// A write's source: the part's bytes in the P4's `c6img` partition, from this flash offset.
+/// Where this image's C6 bundle is: the bundle area of the P4 slot it booted from (#734).
+pub fn bundle_at() -> Result<u32, &'static str> {
+    let slot = crate::bootstate::booted_slot().ok_or("no_slot")?;
+    Ok(KERNEL_SLOTS[usize::from(slot & 1)].offset + SLOT_BUNDLE_OFFSET)
+}
+
+/// A write's source: the part's bytes in the bundle, from this flash offset.
 struct FlashIo(u32);
 impl Io for FlashIo {
     fn part(&mut self, offset: u32, buf: &mut [u8]) -> bool {

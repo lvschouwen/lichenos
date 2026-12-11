@@ -408,10 +408,12 @@ mod tests {
     }
 
     #[test]
-    fn an_app_over_the_partition_size_is_refused() {
+    fn an_app_over_its_c6_partition_is_refused() {
         let d = tmp("big");
-        write_build(&d, &table(APP_AT, OTADATA_AT), &image(0x20_0000, 1, CHIP_ID_C6));
-        assert!(refusal(pack_build(&d, None)).contains("TooBig"));
+        // over the C6's own app partition; the bundle's room (a P4 slot's) is larger than anything that fits there
+        write_build(&d, &table(APP_AT, OTADATA_AT), &image(0x30_0004, 1, CHIP_ID_C6));
+        let why = refusal(pack_build(&d, None));
+        assert!(why.contains("its partition holds"), "{why}");
         write_build(&d, &table(APP_AT, OTADATA_AT), &[1; 65]);
         assert!(refusal(pack_build(&d, None)).contains("not a multiple of 4"));
         std::fs::remove_dir_all(&d).unwrap();

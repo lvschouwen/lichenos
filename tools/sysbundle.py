@@ -31,10 +31,12 @@ import pathlib
 import struct
 import sys
 
-BUNDLE_OFFSET = 0x40000
-SLOT_SIZE = 0x200000
-# The slot room the bundle may use ends where the KCOLD blob starts (kcore kcold::SLOT_OFFSET, #793; test_kcold_pack pins it).
-BUNDLE_END_MAX = 0x1BF000
+# A kernel slot (#734): the kernel's ESP image below KCOLD_SLOT_OFFSET, the KCOLD blob there, the bundle from
+# BUNDLE_OFFSET to the end of the slot (kcore kcold::SLOT_OFFSET and sysimg::BUNDLE_OFFSET; test_kcold_pack pins them).
+KCOLD_SLOT_OFFSET = 0x40000
+KCOLD_SLOT_MAX = 0x40100
+BUNDLE_OFFSET = 0x90000
+SLOT_SIZE = 0x600000
 BLOCK = 0x1000
 BUNDLE_MAGIC = b"LSYB"
 BUNDLE_VERSION = 1
@@ -234,8 +236,8 @@ def table_bytes(images: list) -> bytes:
 
 def bundle_bytes(images: list) -> bytes:
     total = layout(images)
-    if BUNDLE_OFFSET + total > BUNDLE_END_MAX:
-        raise PackError(f"the bundle ends at {BUNDLE_OFFSET + total:#x}, past {BUNDLE_END_MAX:#x} (the KCOLD blob's offset)")
+    if BUNDLE_OFFSET + total > SLOT_SIZE:
+        raise PackError(f"the bundle ends at {BUNDLE_OFFSET + total:#x}, past the {SLOT_SIZE:#x}-byte slot")
     head = BUNDLE_MAGIC + struct.pack("<HHI", BUNDLE_VERSION, len(images), total)
     b = head.ljust(BLOCK, b"\xff")
     for im in images:
@@ -246,25 +248,23 @@ def bundle_bytes(images: list) -> bytes:
 
 def slot_image(kernel: bytes, images: list) -> bytes:
     """The kernel's ESP image alone for an empty bundle (the prod slot image carries none)."""
-    if len(kernel) > BUNDLE_OFFSET:
-        raise PackError(f"the kernel image is {len(kernel):#x} bytes, past the bundle offset {BUNDLE_OFFSET:#x}")
+    if len(kernel) > KCOLD_SLOT_OFFSET:
+        raise PackError(f"the kernel image is {len(kernel):#x} bytes, past the room below {KCOLD_SLOT_OFFSET:#x}")
     if not images:
         return kernel
     return kernel.ljust(BUNDLE_OFFSET, b"\xff") + bundle_bytes(images)
 
 
-# Where the KCOLD blob sits in the slot (kcore kcold::SLOT_OFFSET, tools/kcold_pack.py; test_kcold_pack pins it).
-KCOLD_SLOT_OFFSET = BUNDLE_END_MAX
-KCOLD_SLOT_MAX = 0x40100
-
-
 def with_blob(slot: bytes, blob: bytes) -> bytes:
-    """The slot image (kernel, then the bundle if any) with the KCOLD blob at its offset: 0xFF between, nothing past the slot."""
-    if len(slot) > KCOLD_SLOT_OFFSET:
-        raise PackError(f"the slot image ends at {len(slot):#x}, past the KCOLD blob's offset {KCOLD_SLOT_OFFSET:#x}")
-    if not blob or len(blob) > KCOLD_SLOT_MAX or KCOLD_SLOT_OFFSET + len(blob) > SLOT_SIZE:
-        raise PackError(f"the KCOLD blob is {len(blob)} bytes: it must fit the slot above {KCOLD_SLOT_OFFSET:#x}")
-    return slot.ljust(KCOLD_SLOT_OFFSET, b"\xff") + blob
+    """The slot image (kernel, then the bundle if any) with the KCOLD blob in its place between the two."""
+    room = slot[KCOLD_SLOT_OFFSET:BUNDLE_OFFSET]
+    if any(b != 0xFF for b in room):
+        raise PackError(f"the slot image holds bytes at {KCOLD_SLOT_OFFSET:#x}, where the KCOLD blob goes")
+    if not blob or len(blob) > KCOLD_SLOT_MAX or KCOLD_SLOT_OFFSET + len(blob) > BUNDLE_OFFSET:
+        raise PackError(f"the KCOLD blob is {len(blob)} bytes: it must fit below the bundle at {BUNDLE_OFFSET:#x}")
+    out = bytearray(slot.ljust(KCOLD_SLOT_OFFSET + len(blob), b"\xff"))
+    out[KCOLD_SLOT_OFFSET:KCOLD_SLOT_OFFSET + len(blob)] = blob
+    return bytes(out)
 
 
 # The line the real service supervisor (kernel/src/prod/svc.rs `may_confirm_good`) prints when it withholds GOOD. It

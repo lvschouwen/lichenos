@@ -15,6 +15,35 @@ enforces it:
 0x4FF60000 stay free (internal RAM freed, nothing placed there yet). The check images keep the slots for their
 fixed-slot rows. The link script keys on `__lichen_check`, which `kernel/build.rs` defines for `check` builds only.
 
+## Flash (16 MB, layout id 3, #734)
+
+The source of truth is `boot/boot-core/src/layout.rs`; the stage, the kernel and `lichen-bench` take their numbers
+from it. A badge with an older table needs stage, table and both kernels written together (no migration).
+
+| offset | size | content |
+|---|---|---|
+| 0x000000 | 64 KiB | boot area: stage 0x2000, partition table 0x8000, `bootstate` 0x9000, `rsvboot` 0xB000 |
+| 0x010000 | 6 MiB | `kernel_a` |
+| 0x610000 | 6 MiB | `kernel_b` |
+| 0xC10000 | 256 KiB | `sysdata` (docs/sysdata.md) |
+| 0xC50000 | 512 KiB | `crash` |
+| 0xCD0000 | 512 KiB | `c6rec`: C6 stage and radio-less C6 kernel, for recovery without SD |
+| 0xD50000 | 2752 KiB | reserved, in no partition |
+
+Assets, bulk data, app packages and update staging live on the SD card.
+
+Inside a kernel slot (offsets from the slot's start; `layout::SLOT_*`, `kcore::kcold::SLOT_OFFSET`,
+`kcore::sysimg::BUNDLE_OFFSET`, `tools/sysbundle.py`, `tools/kcold_pack.py`, `bench/src/bundle.rs`):
+
+| offset | size | content |
+|---|---|---|
+| 0x000000 | up to 256 KiB | the kernel's ESP image (what the stage verifies and copies) |
+| 0x040000 | up to 256 KiB + 256 B | the KCOLD blob, vouched for by the image's descriptor |
+| 0x090000 | 5568 KiB | the system bundle (services and core apps); in `c6-dev` the C6 bundle |
+
+The blob sits below the bundle so that a slot image is no longer than its content (about 1.5 MB for prod) while the
+bundle can grow to the slot's end.
+
 ## L2MEM (0x4FF00000-0x4FFC0000, 768 KB)
 
 | range | use | enforced by |

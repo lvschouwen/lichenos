@@ -43,8 +43,8 @@ pub const ENTRY_LEN: usize = 64;
 pub const HASH_AT: usize = HEADER_LEN - 32;
 /// The header's CRC-32, just before the SHA-256, covers everything before it.
 pub const CRC_AT: usize = HASH_AT - 4;
-/// The largest bundle: the c6img partition.
-pub const BUNDLE_MAX: u32 = layout::C6IMG.size;
+/// The largest bundle: the bundle area of a P4 kernel slot, where the c6-dev image carries it (#734).
+pub const BUNDLE_MAX: u32 = layout::KERNEL_A.size - layout::SLOT_BUNDLE_OFFSET;
 /// The C6's flash (the badge's C6 module has 8 MB).
 pub const C6_FLASH_SIZE: u32 = 8 * 1024 * 1024;
 /// The C6's erase sector: every part starts on one, so no two parts share a sector.
@@ -429,8 +429,8 @@ mod tests {
         assert_eq!(refuse(&[s(0, 0x1000), s(0x1000, 1_669_010)]), C6ImgError::WordLength);
         assert_eq!(refuse(&[]), C6ImgError::Count);
         assert_eq!(refuse(&[s(0, 4); 9]), C6ImgError::Count);
-        // two parts whose data is over 2 MB together
-        assert_eq!(refuse(&[s(0, 0x10_0000), s(0x10_0000, 0x10_0000)]), C6ImgError::TooBig);
+        // two parts whose data is over the bundle area together
+        assert_eq!(refuse(&[s(0, 0x30_0000), s(0x30_0000, 0x30_0000)]), C6ImgError::TooBig);
         assert_eq!(encode(&[s(0, 4)], b"bad label", SHA).unwrap_err(), C6ImgError::Label);
         assert_eq!(encode(&[s(0, 4)], &[b'a'; 41], SHA).unwrap_err(), C6ImgError::Label);
         // adjacent parts are fine

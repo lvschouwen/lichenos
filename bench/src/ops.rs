@@ -694,9 +694,9 @@ mod tests {
         b.capture_output = RUN_OK.as_bytes().to_vec();
         let with = crate::bundle::tests::bundled(100, 1);
         run(&mut b, P, &opts(Some((with, "ota_1".into())))).unwrap();
-        assert_eq!(&b.flash[0x42_0000 + 0x4_0000..][..4], b"LSYB");
+        assert_eq!(&b.flash[0x42_0000 + crate::bundle::OFFSET..][..4], b"LSYB");
         run(&mut b, P, &opts(Some((vec![0xE9; 100], "ota_1".into())))).unwrap();
-        assert!(b.flash[0x42_0000 + 0x4_0000..][..0x1000].iter().all(|&x| x == 0xFF));
+        assert!(b.flash[0x42_0000 + crate::bundle::OFFSET..][..0x1000].iter().all(|&x| x == 0xFF));
         let mut c = badge();
         let big = crate::bundle::tests::sized(&[0xE9; 100], 2, 0x1E_0000);
         assert!(run(&mut c, P, &opts(Some((big, "ota_1".into())))).is_err());

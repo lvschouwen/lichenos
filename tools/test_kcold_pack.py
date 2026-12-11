@@ -129,7 +129,13 @@ class ElfTests(unittest.TestCase):
         want = int(next(l for l in kcore.splitlines() if l.startswith("pub const SLOT_OFFSET")).split("=")[1].strip(" ;").replace("_", ""), 16)
         self.assertEqual(kp.SLOT_OFFSET, want)
         import sysbundle
-        self.assertEqual(sysbundle.BUNDLE_END_MAX, want, "the bundle's room ends where the blob starts")
+        sysimg = (HERE.parent / "kcore/src/sysimg.rs").read_text()
+        bundle = int(next(l for l in sysimg.splitlines() if l.startswith("pub const BUNDLE_OFFSET")).split("=")[1].strip(" ;").replace("_", ""), 16)
+        self.assertEqual((sysbundle.KCOLD_SLOT_OFFSET, sysbundle.BUNDLE_OFFSET, kp.BUNDLE_OFFSET), (want, bundle, bundle))
+        layout = (HERE.parent / "boot/boot-core/src/layout.rs").read_text()
+        slot = next(l for l in layout.splitlines() if l.startswith("pub const KERNEL_A:")).rstrip(");").split(",")[-1]
+        self.assertEqual(int(slot.strip().replace("_", ""), 16), kp.SLOT_SIZE, "the layout's slot")
+        self.assertEqual((sysbundle.SLOT_SIZE), kp.SLOT_SIZE)
         blob = kp.build_blob(body(30), [0])
         img = kp.slot_image(b"\xE9" * 100, blob)
         self.assertEqual(img[:100], b"\xE9" * 100)
@@ -138,7 +144,7 @@ class ElfTests(unittest.TestCase):
         with self.assertRaises(kp.PackError):
             kp.slot_image(bytes(0x40001), blob)
         with self.assertRaises(kp.PackError):
-            kp.slot_image(b"", bytes(kp.SLOT_SIZE - kp.SLOT_OFFSET + 1))
+            kp.slot_image(b"", bytes(kp.BUNDLE_OFFSET - kp.SLOT_OFFSET + 1))
 
     def test_verify_slot_ties_the_slot_blob_to_the_descriptor_in_the_image(self):
         blob = kp.build_blob(body(30), [0])

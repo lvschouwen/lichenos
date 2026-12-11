@@ -189,7 +189,7 @@ fn def_deploy() -> Command {
 
 fn def_recover() -> Command {
     Command::new("recover")
-                .about("write a known-good slot image (--image, checked like a deploy slot; a KCOLD blob at 0x1BF000 is checked but not paired with the kernel descriptor) or restore a whole-flash backup (--backup, .sha256 checked, from 0x2000 partition by partition)")
+                .about("write a known-good slot image (--image, checked like a deploy slot; a KCOLD blob at 0x40000 is checked but not paired with the kernel descriptor) or restore a whole-flash backup (--backup, .sha256 checked, from 0x2000 partition by partition)")
                 .arg(port_arg())
                 .arg(Arg::new("image").long("image").value_parser(value_parser!(PathBuf)).conflicts_with("backup"))
                 .arg(Arg::new("backup").long("backup").value_parser(value_parser!(PathBuf)))
@@ -260,7 +260,7 @@ fn def_scenario() -> Command {
 
 fn def_check_image() -> Command {
     Command::new("check-image")
-        .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>, or --slot <slot image> (what run, recover and deploy accept: the ESP image, its bundle header and bounds against a 2 MB slot)")
+        .about("the v3 RAM image limits: <kernel.elf> <kernel.bin>, or --ram-text <elf>, or --slot <slot image> (what run, recover and deploy accept: the ESP image, its bundle header and bounds against the 6 MiB slot)")
         .arg(Arg::new("files").required(true).num_args(1..=2).value_parser(value_parser!(PathBuf)))
         .arg(Arg::new("ram-text").long("ram-text").action(ArgAction::SetTrue))
         .arg(Arg::new("slot").long("slot").action(ArgAction::SetTrue).conflicts_with("ram-text"))
@@ -296,7 +296,7 @@ fn def_decode_crash() -> Command {
 fn def_c6img() -> Command {
     Command::new("c6img").about("the C6 restore bundle (#719); host only, writes nothing to the badge").subcommand_required(true).subcommand(
         Command::new("pack")
-            .about("pack bootloader@0x0, partition-table@0x8000, ota_data@0xd000 and the app@0x10000 of a c6/ build into a c6img bundle (write it with write-region --force-data at the c6img offset)")
+            .about("pack bootloader@0x0, partition-table@0x8000, ota_data@0xd000 and the app@0x10000 of a c6/ build into a c6img bundle (the c6-dev image reads it from the bundle area of its own P4 slot, slot + 0x90000)")
             .arg(Arg::new("build-dir").required(true).value_parser(value_parser!(PathBuf)).help("the c6/ (or c6/ref_slave/) build directory"))
             .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("label").long("label").help("label (default: project_version of project_description.json)")),
@@ -453,8 +453,7 @@ fn cmd_check_image(m: &ArgMatches) -> Result<i32> {
     let files: Vec<&PathBuf> = m.get_many::<PathBuf>("files").into_iter().flatten().collect();
     if m.get_flag("slot") {
         let [img] = files.as_slice() else { return usage("check-image --slot <slot image>") };
-        // the kernel slots are 2 MB (the layout's kernel_a, kernel_b)
-        crate::deploy::check_known_good(&read_file(img)?, 0x20_0000, "the slot image")?;
+        crate::deploy::check_known_good(&read_file(img)?, boot_core::layout::KERNEL_A.size, "the slot image")?;
         println!("check-image: slot image clean");
         return Ok(0);
     }
@@ -689,11 +688,11 @@ mod tests {
         };
         let ok = put("ok.bin", crate::bundle::tests::with_bundle(&k, 2));
         let kernel_only = put("k.bin", k.clone());
-        let big = put("big.bin", crate::bundle::tests::sized(&k, 2, 0x10_0000));
+        let big = put("big.bin", crate::bundle::tests::sized(&k, 2, 0x30_0000));
         let junk = put("junk.bin", vec![0xE9; 100]);
         assert_eq!(dispatch(&args(&["check-image", "--slot", &ok]), &env).unwrap(), 0);
         assert_eq!(dispatch(&args(&["check-image", "--slot", &kernel_only]), &env).unwrap(), 0);
-        assert!(dispatch(&args(&["check-image", "--slot", &big]), &env).is_err(), "ends past the 2 MB slot");
+        assert!(dispatch(&args(&["check-image", "--slot", &big]), &env).is_err(), "ends past the slot");
         assert!(dispatch(&args(&["check-image", "--slot", &junk]), &env).is_err(), "not an ESP image");
     }
 

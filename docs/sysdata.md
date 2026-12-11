@@ -2,7 +2,7 @@
 
 ## The sysdata sector map
 
-`sysdata` is the 64 KB partition at 0x410000 (boot-core `layout::SYSDATA`), sixteen 4 KB sectors. One map owns it
+`sysdata` is the 256 KB partition at 0xC10000 (boot-core `layout::SYSDATA`), sixty-four 4 KB sectors. One map owns it
 (`kcore/src/sysdata.rs`): each owner gets a place, every place is a redundant sector pair, and the flash driver's write
 guard (`platform/esp32p4/src/flash.rs`, `write_allowed`) opens exactly the writable places and nothing else of the
 partition. A range across two places is refused even when both are writable.
@@ -12,10 +12,10 @@ partition. A range across two places is refused even when both are writable.
 | 0, 1    | 0x0000..0x2000    | `C6_INSTALL` | yes      | the C6 install record (#734, `kcore/src/c6mgr/record.rs`)    |
 | 2, 3    | 0x2000..0x4000    | `SETTINGS`   | yes      | the settings log (#757, `kcore/src/settings.rs`)             |
 | 4, 5    | 0x4000..0x6000    | `CRASH_LOG`  | no       | reserved for the crash record should it ever move to flash   |
-| 6..15   | 0x6000..0x10000   | free         | no       | closed until an issue gives them an owner                    |
+| 6..63   | 0x6000..0x40000   | free         | no       | closed until an issue gives them an owner                    |
 
 The crash record itself is unchanged: two LP_STORE words (`kcore/src/crash.rs`). The separate `crash` partition
-(0x420000) stays write-disabled. A kernel user's base is `layout::SYSDATA.offset + <place>.offset()`.
+(0xC50000) stays write-disabled. A kernel user's base is `layout::SYSDATA.offset + <place>.offset()`.
 
 ## The settings log
 

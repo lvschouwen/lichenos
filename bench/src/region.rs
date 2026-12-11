@@ -353,7 +353,7 @@ pub mod tests {
         let f = parse_table(&foundation_table()).unwrap();
         assert!(table_sane(&f).is_ok());
         assert!(
-            matches!(check(Ok(&f), 0x21_0000, 0x1_0000, false), Ok(Target::Partition { ref name, .. }) if name == "kernel_b")
+            matches!(check(Ok(&f), 0x61_0000, 0x1_0000, false), Ok(Target::Partition { ref name, .. }) if name == "kernel_b")
         );
         assert!(check(Ok(&f), 0x9000, 0x1000, false).is_err(), "bootstate needs --force-data");
         assert!(check_allow(Ok(&f), 0xA000, 0x1000, Allow::DATA).is_ok());
@@ -365,7 +365,7 @@ pub mod tests {
         assert!(check_allow(Ok(&f), 0xB000, 0x5000, Allow::DATA).is_ok());
         assert!(check_allow(Ok(&f), 0xB000, 0x5001, Allow::DATA).is_err(), "one byte into kernel_a");
         assert!(check_allow(Ok(&f), 0x2000, 0x1000, Allow::DATA).is_err());
-        assert!(check(Ok(&f), 0x20_F000, 0x2000, false).is_err(), "kernel_a into kernel_b");
+        assert!(check(Ok(&f), 0x60_F000, 0x2000, false).is_err(), "kernel_a into kernel_b");
     }
 
     #[test]
@@ -412,16 +412,16 @@ pub mod tests {
         assert_eq!(check_allow(Ok(&v2), 0x12000, 0x1000, GAP_DATA), check_allow(Ok(&v2), 0x12000, 0x1000, Allow::GAP));
     }
 
-    /// The #616 table covers everything from 0x9000 to the end of the flash (rsvboot holds 0xB000..0xFFFF), so `--gap`
-    /// finds nothing; reserved-boot takes a write only as the data partition it is.
+    /// The #734 table covers everything from 0x9000 to c6rec's end (rsvboot holds 0xB000..0xFFFF), so the only `--gap`
+    /// is the reserved tail of the flash; reserved-boot takes a write only as the data partition it is.
     #[test]
-    fn the_foundation_table_leaves_no_gap() {
+    fn the_foundation_tables_only_gap_is_the_reserved_tail() {
         let f = parse_table(&foundation_table()).unwrap();
         let gaps: Vec<u32> = (0x9000..FLASH_SIZE)
             .step_by(SECTOR as usize)
             .filter(|o| check_allow(Ok(&f), *o, 1, Allow::GAP).is_ok())
             .collect();
-        assert_eq!(gaps, Vec::<u32>::new(), "no gap");
+        assert_eq!(gaps, (0xD5_0000..FLASH_SIZE).step_by(SECTOR as usize).collect::<Vec<u32>>());
         assert!(check_allow(Ok(&f), 0xB000, 0x1000, Allow::GAP).is_err(), "rsvboot is a partition");
         let got = check_allow(Ok(&f), 0xB000, 0x1000, Allow::DATA).unwrap();
         assert!(matches!(got, Target::Partition { name: ref n, .. } if n == "rsvboot"), "{got:?}");
@@ -432,7 +432,7 @@ pub mod tests {
     fn the_scratch_data_partitions_take_a_forced_write() {
         let v2 = parse_table(&v2_table()).unwrap();
         let f = parse_table(&foundation_table()).unwrap();
-        for (t, off, name) in [(&v2, 0x82_0000, "coredump"), (&f, 0x42_0000, "crash")] {
+        for (t, off, name) in [(&v2, 0x82_0000, "coredump"), (&f, 0xC5_0000, "crash")] {
             assert!(check(Ok(t), off, 0x1000, false).is_err(), "{name} without the flag");
             let got = check_allow(Ok(t), off, 0x1000, Allow::DATA).unwrap();
             assert!(matches!(got, Target::Partition { name: ref n, .. } if n == name), "{got:?}");

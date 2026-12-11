@@ -540,7 +540,7 @@ mod tests {
                 b.to_vec()
             },
         );
-        VecFlash::sparse(0x43_0000, &[(0x8000, &t), (0x9000, &bs), (0x1_0000, a), (0x21_0000, b)])
+        VecFlash::sparse(0x63_0000, &[(0x8000, &t), (0x9000, &bs), (0x1_0000, a), (0x61_0000, b)])
     }
 
     fn run<F: FlashRead>(f: &mut F, backstop: u32) -> (Result<Chosen, NoBoot>, String) {
@@ -640,7 +640,7 @@ mod tests {
         let mut t = layout::table_bytes();
         let at = t.windows(2).position(|w| w == [0xEB, 0xEB]).unwrap();
         t[at..at + 32].fill(0xFF);
-        let f = VecFlash::sparse(0x43_0000, &[(0x8000, &t), (0x9000, &[0xFF; 72]), (0x1_0000, &a), (0x21_0000, &b)]);
+        let f = VecFlash::sparse(0x63_0000, &[(0x8000, &t), (0x9000, &[0xFF; 72]), (0x1_0000, &a), (0x61_0000, &b)]);
         let (r, log) = run(&mut { f }, 0);
         assert!(r.is_ok(), "{log}");
         assert_eq!(log.contains("table has no md5 entry"), VERBOSE, "{log}");
@@ -664,16 +664,16 @@ mod tests {
 
     #[test]
     fn a_table_past_the_jedec_capacity_is_refused() {
-        // #662: the v3 table ends at 16 MB; an 8 MB chip (capacity code 0x17) would alias it
+        // #662: the table ends past 8 MB; an 8 MB chip (capacity code 0x17) would alias it
         let a = kernel(1);
         let b = kernel(2);
         let (r, t) = run_cfg(&mut v3(&a, &b, None), BootConfig { jedec: Some(0xEF_4017), ..CFG });
         assert_eq!(r.err(), Some(NoBoot::Capacity));
-        assert!(t.contains("flash: jedec 0x00ef4017 capacity 0x00800000 table end 0x01000000: FAIL"), "{t}");
-        // exactly at the end is fine, and an id that names nothing is not checked
+        assert!(t.contains("flash: jedec 0x00ef4017 capacity 0x00800000 table end 0x00d50000: FAIL"), "{t}");
+        // the badge's 16 MB chip is fine, and an id that names nothing is not checked
         let (r, t) = run_cfg(&mut v3(&a, &b, None), CFG);
-        assert!(r.is_ok() && t.contains("capacity 0x01000000 table end 0x01000000"), "{t}");
-        assert_eq!(t.contains("table end 0x01000000 ok"), VERBOSE, "the ok suffix is a verbose line: {t}");
+        assert!(r.is_ok() && t.contains("capacity 0x01000000 table end 0x00d50000"), "{t}");
+        assert_eq!(t.contains("table end 0x00d50000 ok"), VERBOSE, "the ok suffix is a verbose line: {t}");
         for id in [None, Some(0), Some(0xFF_FFFF), Some(0xEF_40FF), Some(0xEF_400F)] {
             let (r, t) = run_cfg(&mut v3(&a, &b, None), BootConfig { jedec: id, ..CFG });
             assert!(r.is_ok() && t.contains("flash: jedec unknown"), "{id:x?} {t}");
@@ -823,10 +823,10 @@ mod tests {
         assert_eq!(c.info.slot, 0);
         assert_eq!(c.info.flags, bootinfo::FLAG_UNKNOWN);
         assert_eq!(c.info.skipped_sha8, [0; 8], "nothing skipped");
-        assert_eq!(c.info.layout_id, 1);
+        assert_eq!(c.info.layout_id, layout::LAYOUT_ID);
         assert_eq!(c.info.partition_offset, 0x1_0000);
         assert_eq!(Backstop::decode(c.backstop, 0), Backstop { trial: 0, jumps: [1, 0] }, "an UNKNOWN jump counts");
-        assert!(t.contains("layout id 1\n"), "{t}");
+        assert!(t.contains("layout id 3\n"), "{t}");
         assert!(t.contains("bootstate: no valid record"), "{t}");
     }
 
@@ -931,7 +931,7 @@ mod tests {
         let r = rec(1, [(State::Good, sha8_of(&a)), (State::Good, sha8_of(&b))], 0);
         let t = layout::table_bytes();
         let bs = r.to_bytes();
-        let inner = VecFlash::sparse(0x43_0000, &[(0x8000, &t), (0xA000, &bs), (0x1_0000, &a), (0x21_0000, &b)]);
+        let inner = VecFlash::sparse(0x63_0000, &[(0x8000, &t), (0xA000, &bs), (0x1_0000, &a), (0x61_0000, &b)]);
         let mut f = FlakyFlash { inner, bad: (0x9000, 0x9048), fails: 1 };
         let (res, txt) = run(&mut f, 0);
         let c = res.unwrap();
