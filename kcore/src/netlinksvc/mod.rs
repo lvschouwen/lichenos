@@ -79,6 +79,7 @@ pub struct NetLinkSvc<H: Host, const RX: usize, const TX: usize> {
     staged: u16,
     staging_total: u16,
     up: bool,
+    mac: [u8; 6],
     epoch: u16,
     rx_dropped: u32,
     tx_dropped: u32,
@@ -94,6 +95,7 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
             staged: 0,
             staging_total: 0,
             up: false,
+            mac: [0; 6],
             epoch: 0,
             rx_dropped: 0,
             tx_dropped: 0,
@@ -106,6 +108,12 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
 
     /// The link driver: the C6's station went up or down. Both queues and a half-sent frame go with a loss.
     pub fn set_link(&mut self, up: bool) {
+        self.set_link_mac(up, self.mac);
+    }
+
+    /// `set_link` with the station's MAC (from the Wi-Fi channel's STATUS), kept across loss.
+    pub fn set_link_mac(&mut self, up: bool, mac: [u8; 6]) {
+        self.mac = mac;
         if up == self.up {
             return;
         }
@@ -141,6 +149,7 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
         Reply::Status {
             link_up: self.up,
             epoch: self.epoch,
+            mac: self.mac,
             rx_queued: self.rx.count as u8,
             tx_queued: self.tx.count as u8,
             rx_dropped: self.rx_dropped,

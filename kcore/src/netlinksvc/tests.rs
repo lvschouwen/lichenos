@@ -193,3 +193,12 @@ fn protocol_errors_and_closing() {
     assert_eq!(call(&mut s, &NET, &Request::TxPart { total: 500, offset: 200, data: &[0; 200] }), Err(err::EINVAL));
     const { assert!(lichen_abi::manifest::SD_SERVICES & (1 << id::NETLINK) == 0, "no SD app can name the frame link") };
 }
+
+#[test]
+fn the_station_mac_is_reported_and_survives_a_link_loss() {
+    let mut s = svc();
+    assert!(call(&mut s, &NET, &Request::Status).unwrap().contains("mac: [0, 0, 0, 0, 0, 0]"));
+    s.set_link_mac(false, [2, 0, 0, 0, 0, 9]);
+    s.set_link(true);
+    assert!(call(&mut s, &NET, &Request::Status).unwrap().contains("mac: [2, 0, 0, 0, 0, 9]"));
+}

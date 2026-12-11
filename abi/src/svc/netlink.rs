@@ -99,9 +99,11 @@ payload!(Request<'a>, id::NETLINK, VERSION_MIN, VERSION, Kind::Request);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply<'a> {
+    /// `mac`: the station's address (all zero until the C6 has reported one); net-svc builds its interface from it.
     Status {
         link_up: bool,
         epoch: u16,
+        mac: [u8; 6],
         rx_queued: u8,
         tx_queued: u8,
         rx_dropped: u32,
@@ -131,9 +133,10 @@ impl Reply<'_> {
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Reply::Status { link_up, epoch, rx_queued, tx_queued, rx_dropped, tx_dropped } => {
+            Reply::Status { link_up, epoch, mac, rx_queued, tx_queued, rx_dropped, tx_dropped } => {
                 w.u8(u8::from(link_up))?;
                 w.u16(epoch)?;
+                w.raw(&mac)?;
                 w.u8(rx_queued)?;
                 w.u8(tx_queued)?;
                 w.u32(rx_dropped)?;
@@ -157,6 +160,7 @@ impl<'a> Reply<'a> {
             op::STATUS => Reply::Status {
                 link_up: r.bool()?,
                 epoch: r.u16()?,
+                mac: <[u8; 6]>::try_from(r.raw(6)?).map_err(|_| WireError::Short)?,
                 rx_queued: r.u8()?,
                 tx_queued: r.u8()?,
                 rx_dropped: r.u32()?,
@@ -201,7 +205,15 @@ mod tests {
         let ops = check_payload!(
             Reply,
             &[
-                Reply::Status { link_up: true, epoch: 9, rx_queued: 3, tx_queued: 0, rx_dropped: 1, tx_dropped: 2 },
+                Reply::Status {
+                    link_up: true,
+                    epoch: 9,
+                    mac: [2, 0, 0, 0, 0, 5],
+                    rx_queued: 3,
+                    tx_queued: 0,
+                    rx_dropped: 1,
+                    tx_dropped: 2
+                },
                 Reply::Rx { total: 300, offset: 200, data: &[3; 100] },
                 Reply::Popped,
                 Reply::TxPart { complete: true },

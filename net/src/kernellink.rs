@@ -17,13 +17,14 @@ pub struct KernelLink<T: Transport> {
     txn: u32,
     up: bool,
     epoch: u16,
+    mac: [u8; 6],
     /// How often the epoch moved: link up or down transitions, seen or not.
     pub epoch_changes: u32,
 }
 
 impl<T: Transport> KernelLink<T> {
     pub const fn new(t: T) -> Self {
-        KernelLink { t, txn: 0, up: false, epoch: 0, epoch_changes: 0 }
+        KernelLink { t, txn: 0, up: false, epoch: 0, mac: [0; 6], epoch_changes: 0 }
     }
 
     fn call<'b>(&mut self, req: &Request<'_>, rep: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>, isize> {
@@ -38,12 +39,18 @@ impl<T: Transport> KernelLink<T> {
         }
     }
 
+    /// The station's MAC as the service last reported it (all zero: not known yet).
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
     /// Reads the link state; call before each `NetStack::poll`. A changed epoch means the link went down and up (a C6 reset)
     /// even if `up` was never seen false: the caller's stack is told it is down for one poll.
     pub fn refresh(&mut self) {
         let mut b = [0u8; MSG_MAX];
         match self.call(&Request::Status, &mut b) {
-            Ok(Reply::Status { link_up, epoch, .. }) => {
+            Ok(Reply::Status { link_up, epoch, mac, .. }) => {
+                self.mac = mac;
                 if epoch != self.epoch {
                     self.epoch = epoch;
                     self.epoch_changes = self.epoch_changes.wrapping_add(1);
