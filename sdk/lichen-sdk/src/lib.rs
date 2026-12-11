@@ -6,6 +6,7 @@
 //!   (feature `mock`, always in the SDK's own tests) is a scripted kernel for host tests.
 //! - `handle`: owned, typed capability handles (notification, timer, shared memory, endpoint) that close on drop.
 //! - `events`, `time`: notification bits, timers, sleeping.
+//! - `utc`: the wall clock's userspace half: validity for a purpose, calendar dates, time zones.
 //! - `client`, `fs`, `gfx`, `input`, `net`, `proc`, `random`, `secret`, `system`, `log`: the service protocols of `lichen_abi::svc`.
 //! - `rt`, `heap`: `entry!`, the panic handler and the SBRK-backed global allocator (target only).
 //!
@@ -38,5 +39,6 @@ pub mod secret;
 pub mod sntp;
 pub mod system;
 pub mod time;
+pub mod utc;
 
 pub use os::{Error, Os, Result, Sys};
