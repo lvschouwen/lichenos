@@ -1,0 +1,139 @@
+# The binary objects in the C6 firmware's dependency graph (#735). Owner decision 2026-12-11 (Lucas): Espressif's
+# official ESP32-C6 radio libraries may ship in the C6 firmware, as a specific approved exception, not a blanket
+# approval for binaries. Conditions: only the libraries the C6 radio needs; licence, provenance, version and SHA-256
+# of each shipped binary recorded here, and the checker enforcing exactly this set; their notices in the release; the
+# code confined to the C6 radio behind our own interfaces; trusted but unauditable vendor code; our kernel, scheduler,
+# traps, network stack and security architecture stay ours; no ESP-IDF runtime dependency; no unrestricted P4 memory or
+# hardware access for the radio code (the C6 reaches the P4 only through lichen-link).
+#
+# tools/check_licences.py --blobs (c6/check.sh) fails closed:
+# - every ar archive or ELF object inside a package of the graph must be listed here with the same SHA-256;
+# - every entry must still be there;
+# - with --map, every non-Rust archive the C6 kernel's link took objects from must be a `shipped = true` entry with the
+#   same SHA-256 (the linked copy is hashed, not the registry file), and every shipped entry must be linked.
+# Unshipped entries are in a crate the radio needs but never reach the image (Bluetooth, smart config, WAPI, the coex
+# library while BLE is off); shipping one needs this file changed, i.e. a reviewed commit.
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libble_app.a"
+sha256 = "88ad3871130c3424c75c864f1d7ec00c8d990dc60ae965626234b345dbb401b2"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libbtbb.a"
+sha256 = "1843c31dbd6abfabe33439882bf1ad4ffa5ac60d885da98040c0d909872187e2"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libcoexist.a"
+sha256 = "86b40f13090563c026cf531e8173260778f6e236791aa540b0cf82ce86d2dca7"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libcore.a"
+sha256 = "2177652780cfde29ff7f2000299a41408bfc65fdf3df49d5ba71211badd84a5b"
+shipped = true
+licence = "Apache-2.0"
+upstream = "Espressif esp32-wifi-lib (ESP-IDF), git e12a754"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libespnow.a"
+sha256 = "ceec66eea0cd5a597285d7cdf4fa650f8c30718c792a91ff35e741958848bd86"
+shipped = true
+licence = "Apache-2.0"
+upstream = "Espressif esp32-wifi-lib (ESP-IDF)"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libmesh.a"
+sha256 = "26c053e45fc4b75c9ea3ee1fcd5bfd7785b97dce9124161075e83e6693983067"
+shipped = true
+licence = "Apache-2.0"
+upstream = "Espressif esp32-wifi-lib (ESP-IDF)"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libnet80211.a"
+sha256 = "6cd630f338006fdb7dde1f895eeceff653b1c97fdc8e6b7daeac20759690edbf"
+shipped = true
+licence = "Apache-2.0"
+upstream = "Espressif esp32-wifi-lib (ESP-IDF), git e12a754"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libphy.a"
+sha256 = "5ebda577864f5e90a34d90317360a5957d6c5ba133446461d697d65297caf04e"
+shipped = true
+licence = "Apache-2.0"
+upstream = "Espressif esp-phy-lib (ESP-IDF), git 552b044"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libpp.a"
+sha256 = "4be44aeb1df591f15ca711fa09ffb9c39cb3f46b139545c9043bbc40fa31f0d6"
+shipped = true
+licence = "Apache-2.0"
+upstream = "Espressif esp32-wifi-lib (ESP-IDF), git e12a754"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libprintf.a"
+sha256 = "5bcc597df5323744b9f4b3f549bd5b07e68616fc17ff15582fa8470bc506e796"
+shipped = true
+licence = "MIT OR Apache-2.0"
+upstream = "esp-wifi-sys build of a printf.c for the blobs' log calls; source and licence NOT independently verified (the source is not in the crate; licence taken from the crate's declaration)"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libregulatory.a"
+sha256 = "0d59b155ca4aeffb2cd8bdd4e4635f6068f0db09633162b2b7b11ad294a68f19"
+shipped = true
+licence = "Apache-2.0"
+upstream = "ESP-IDF components/esp_wifi/regulatory, built by Espressif"
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libsmartconfig.a"
+sha256 = "cd891316ade55231a991c753c53efffa0d38a034289ca44f6834301bc39135a8"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libwapi.a"
+sha256 = "72f37d369a015ff7db679710f7d859cea89189800924df9103ab83c9f565e663"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c6"
+version = "0.3.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "5140dfd16605d4545708fffe91bc5f505dad8e24632508a5e569a9f92b259852"
+shipped = true
+licence = "BSD-3-Clause AND Apache-2.0"
+upstream = "ESP-IDF components/wpa_supplicant (hostap, BSD-3-Clause; esp_supplicant, Apache-2.0), built by Espressif"
+
+# esp-rom-sys carries the ESP32 (not C6) ROM's helper library; the C6 build never links it.
+[[blob]]
+crate = "esp-rom-sys"
+version = "0.1.5"
+path = "libs/esp32/libesp_rom.a"
+sha256 = "3162bebdf925974eaaef5b7d99c027394e7cf2735cda49857deda5e188a0dc42"
+shipped = false

@@ -13,9 +13,11 @@
 #![forbid(unsafe_code)]
 
 pub mod guard;
+pub mod pool;
 pub mod wdt;
 
-pub const MAX_THREADS: usize = 8;
+/// Six kernel threads (seven in the bench builds), the radio thread and esp-radio's runtime threads (`pool::RADIO_SLOTS`).
+pub const MAX_THREADS: usize = 12;
 pub const PRIO_IDLE: u8 = 0;
 pub const MAX_PRIO: u8 = 15;
 /// Ticks a thread runs before an equal-priority ready thread gets the CPU (10 ms at the 1 kHz tick).
@@ -95,12 +97,13 @@ pub struct Sched {
     /// One bit per wait queue (`MAX_QUEUES`): a `notify` that found no waiter, kept for the next `wait` on that queue
     /// (rev-735-r2 M1: the caller's condition check and its wait `ecall` are not atomic, so a notify in between, from
     /// an ISR or a preempting thread, must not be lost).
-    notified: u64,
+    notified: u128,
     pub stats: Stats,
 }
 
-/// Wait queue ids are 0..MAX_QUEUES (the kernel hands them out; esp-radio's wait queues are created at run time).
-pub const MAX_QUEUES: u16 = 64;
+/// Wait queue ids are 0..MAX_QUEUES (the kernel's are fixed; esp-radio's, one per semaphore, come from
+/// `pool::Ids` at run time).
+pub const MAX_QUEUES: u16 = 128;
 
 impl Default for Sched {
     fn default() -> Self {
@@ -359,6 +362,14 @@ impl Sched {
             self.pending = true;
         }
         Some(preempt)
+    }
+
+    /// Drop a queue's kept notify (esp-radio deleted the queue: its id may be handed out again, and the next owner
+    /// must not inherit a wake meant for the old one).
+    pub fn forget(&mut self, queue: u16) {
+        if queue < MAX_QUEUES {
+            self.notified &= !(1 << queue);
+        }
     }
 
     /// Threads waiting on `queue` (a queue may only be deleted when this is 0).

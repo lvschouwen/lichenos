@@ -3,8 +3,10 @@
 //! scheduler state is touched in trap context (interrupts off) or before the first thread starts, so `K` needs no
 //! lock; threads read it only inside `irq_off`.
 use crate::{hw, tick};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use lichen_c6_sched::guard::{self, Entry, GUARD};
-use lichen_c6_sched::{wdt::IdleWatch, Sched, Tid, MAX_THREADS, STACK_FILL};
+use lichen_c6_sched::pool::{Ids, PoolError, StackPool, RADIO_SLOTS};
+use lichen_c6_sched::{wdt::IdleWatch, Sched, SchedError, Tid, MAX_THREADS, STACK_FILL};
 
 /// The trap frame (start.S): word 0 mepc, word i register xi, `MSTATUS` mstatus; 16-byte aligned.
 pub const FRAME: usize = 144;
@@ -26,8 +28,41 @@ const SYS_EXIT: u32 = 2;
 /// Wait on queue a0 for at most a1 ms (0: no deadline); notify queue a0 (the esp-radio wait-queue primitives).
 const SYS_WAIT: u32 = 3;
 const SYS_NOTIFY: u32 = 4;
+/// Sleep until the absolute tick a1:a0; wait on queue a0 until the absolute tick a2:a1 when a3 != 0, else without a
+/// deadline (esp-radio's `usleep_until` and `wait_until`, #735).
+const SYS_SLEEP_UNTIL: u32 = 5;
+const SYS_WAIT_UNTIL: u32 = 6;
 /// The RWDT once the tick feeds it: well under MWDT0's idle window plus timeout, so a dead tick resets through it.
 const RWDT_TICK_MS: u32 = 1_000;
+
+/// Whose stack a PMP guard sits under, for the overflow report: a static thread stack (by slot), a radio pool slot
+/// (its current owner named at fault time) or the kernel stack.
+#[derive(Clone, Copy)]
+enum Owner {
+    Thread(u8),
+    Pool(u8),
+    Kernel,
+}
+
+/// Guards: the static thread stacks, the radio pool slots, the kernel stack.
+const GUARDS: usize = MAX_THREADS + RADIO_SLOTS + 1;
+
+/// Usable bytes of one radio pool stack: esp-radio's Compat timer task asks 8192, the largest request (#735); the
+/// bench's `largest_request` and the stacks' high-water marks size it down later.
+pub const POOL_BYTES: usize = 8192;
+const POOL_WORDS: usize = (POOL_BYTES + GUARD as usize) / 4;
+#[repr(C, align(256))]
+struct PoolStack([u32; POOL_WORDS]);
+const _: () = assert!(core::mem::size_of::<PoolStack>().is_multiple_of(GUARD as usize));
+static mut POOL: [PoolStack; RADIO_SLOTS] = [const { PoolStack([0; POOL_WORDS]) }; RADIO_SLOTS];
+/// A copy of each pool thread's name (esp-radio passes a borrowed `&str`).
+static mut POOL_NAMES: [[u8; 16]; RADIO_SLOTS] = [[0; 16]; RADIO_SLOTS];
+
+/// Set by `k_trap` while the radio's interrupt handler runs: adapter calls then act on the scheduler directly, since an
+/// `ecall` from inside the trap would re-enter `trap_common` on the live kernel stack.
+static IN_ISR: AtomicBool = AtomicBool::new(false);
+/// Set once the first thread runs (esp-radio's `initialized`).
+static STARTED: AtomicBool = AtomicBool::new(false);
 
 pub struct Kernel {
     pub sched: Sched,
@@ -43,9 +78,16 @@ pub struct Kernel {
     pub stray: u32,
     /// Each thread's name, for the stack-overflow line.
     names: [&'static str; MAX_THREADS],
-    /// The installed guards (#754): one per thread stack in slot order, then the kernel stack's; `n_guards` used.
-    guards: [Entry; MAX_THREADS + 1],
+    /// The installed guards (#754) and whose stack each one sits under; `n_guards` used.
+    guards: [Entry; GUARDS],
+    owners: [Owner; GUARDS],
     n_guards: usize,
+    /// The radio's stack pool (#735): which thread holds which slot.
+    pub pool: StackPool<RADIO_SLOTS>,
+    /// The wait-queue ids esp-radio's semaphores hold.
+    pub ids: Ids,
+    /// Each thread's esp-radio thread semaphore (0: none yet), created on first use.
+    sem: [usize; MAX_THREADS],
     /// Why no guard went in, for the diag line (rev-754 L2).
     guard_error: Option<guard::PlanError>,
     /// The locked no-access entry over SPI1 (rev-735x M1), for the fault report.
@@ -66,8 +108,12 @@ static K: KCell = KCell(core::cell::UnsafeCell::new(Kernel {
     idle_flag: false,
     stray: 0,
     names: [""; MAX_THREADS],
-    guards: [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1],
+    guards: [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; GUARDS],
+    owners: [Owner::Kernel; GUARDS],
     n_guards: 0,
+    pool: StackPool::new(POOL_BYTES),
+    ids: Ids::new(),
+    sem: [0; MAX_THREADS],
     guard_error: None,
     spi1: None,
     mwdt0_armed: false,
@@ -124,30 +170,215 @@ pub unsafe fn spawn(stack: &'static mut [u32], name: &'static str, entry: fn() -
         Some(p) => k.sched.spawn(p).ok()?,
         None => lichen_c6_sched::IDLE,
     };
-    stack.fill(STACK_FILL);
-    let lo = stack.as_ptr() as usize;
-    let top = (lo + stack.len() * 4) & !15;
-    let frame = top - FRAME;
-    let f = frame as *mut u32;
-    let gp: u32;
-    // SAFETY: reads gp.
-    unsafe { core::arch::asm!("mv {0}, gp", out(reg) gp, options(nomem, nostack)) };
-    // SAFETY: `frame..top` lies inside `stack` (FRAME bytes below its aligned top).
-    unsafe {
-        for i in 0..FRAME / 4 {
-            f.add(i).write(0);
-        }
-        f.write(entry as usize as u32); // mepc
-        f.add(1).write(thread_exit as *const () as usize as u32); // ra: an entry never returns, but just in case
-        f.add(3).write(gp);
-        f.add(MSTATUS / 4).write(MSTATUS_THREAD);
-    }
-    k.sp[t.0 as usize] = frame;
     // the high-water scan starts above the guard: a read of the guard faults once it is installed (#754)
-    let g = GUARD as usize;
-    k.stacks[t.0 as usize] = (lo + g, stack.len() - g / 4);
-    k.names[t.0 as usize] = name;
+    k.setup(t, &mut stack[GUARD as usize / 4..], name, entry as usize, [0, 0]);
     Some(t)
+}
+
+impl Kernel {
+    /// Fill `usable` (a stack above its guard) with `STACK_FILL`, build the first frame at its top (mepc `pc`, a0 and
+    /// a1 `args`), and record it for slot `t`.
+    fn setup(&mut self, t: Tid, usable: &mut [u32], name: &'static str, pc: usize, args: [usize; 2]) {
+        usable.fill(STACK_FILL);
+        let lo = usable.as_ptr() as usize;
+        let top = (lo + usable.len() * 4) & !15;
+        let frame = top - FRAME;
+        let f = frame as *mut u32;
+        let gp: u32;
+        // SAFETY: reads gp.
+        unsafe { core::arch::asm!("mv {0}, gp", out(reg) gp, options(nomem, nostack)) };
+        // SAFETY: `frame..top` lies inside `usable` (FRAME bytes below its aligned top).
+        unsafe {
+            for i in 0..FRAME / 4 {
+                f.add(i).write(0);
+            }
+            f.write(pc as u32); // mepc
+            f.add(1).write(thread_exit as *const () as usize as u32); // ra: an entry never returns, but just in case
+            f.add(3).write(gp);
+            f.add(10).write(args[0] as u32);
+            f.add(11).write(args[1] as u32);
+            f.add(MSTATUS / 4).write(MSTATUS_THREAD);
+        }
+        self.sp[t.0 as usize] = frame;
+        self.stacks[t.0 as usize] = (lo, usable.len());
+        self.names[t.0 as usize] = name;
+        self.sem[t.0 as usize] = 0;
+    }
+
+    /// A thread ended (slot `t` is free in the scheduler): give its pool stack back and forget its stack and name.
+    /// Its thread semaphore, if it had one, is not freed (a heap block and a queue id per ended radio thread).
+    fn reap(&mut self, t: Tid) {
+        let _ = self.pool.release(t.0);
+        self.stacks[t.0 as usize] = (0, 0);
+        self.names[t.0 as usize] = "";
+        self.sem[t.0 as usize] = 0;
+    }
+}
+
+/// Why `spawn_pooled` refused (the radio's task_create panics with it: the fields are read through `Debug`).
+#[derive(Debug, Clone, Copy)]
+pub enum SpawnError {
+    Sched(#[allow(dead_code)] SchedError),
+    Pool(#[allow(dead_code)] PoolError),
+}
+
+/// A thread at run time (esp-radio's `task_create`, #735) on a radio pool stack of at least `bytes`, starting at `pc`
+/// with a0, a1 = `args`. From a thread only, never from the trap; switches to it at once when it outranks the caller.
+pub fn spawn_pooled(name: &str, pc: usize, args: [usize; 2], prio: u8, bytes: usize) -> Result<Tid, SpawnError> {
+    assert!(!in_isr(), "c6: thread created from an interrupt");
+    let t = irq_off(|| {
+        // SAFETY: interrupts are off (irq_off), the trap cannot run.
+        let k = unsafe { k() };
+        let t = k.sched.spawn(prio).map_err(SpawnError::Sched)?;
+        let slot = match k.pool.take(t.0, bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = k.sched.exit(t);
+                return Err(SpawnError::Pool(e));
+            }
+        };
+        // SAFETY: pool slot `slot` belongs to `t` alone from now until `reap`; its name buffer too.
+        let (usable, name) = unsafe {
+            let stack = &mut (*(&raw mut POOL).cast::<PoolStack>().add(slot)).0;
+            let buf = &mut *(&raw mut POOL_NAMES).cast::<[u8; 16]>().add(slot);
+            let n = name.len().min(buf.len());
+            buf.fill(0);
+            buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+            let name: &'static str = core::str::from_utf8(&buf[..n]).unwrap_or("radio");
+            (&mut stack[GUARD as usize / 4..], name)
+        };
+        k.setup(t, usable, name, pc, args);
+        Ok(t)
+    })?;
+    yield_now(); // the scheduler decides: the new thread runs first when it outranks this one
+    Ok(t)
+}
+
+/// Whether the radio's interrupt handler is running (adapter calls must not `ecall` then).
+pub fn in_isr() -> bool {
+    IN_ISR.load(Relaxed)
+}
+
+/// Whether the threads run (esp-radio's `initialized`).
+pub fn started() -> bool {
+    STARTED.load(Relaxed)
+}
+
+/// The running thread.
+pub fn current() -> Tid {
+    irq_off(|| {
+        // SAFETY: interrupts are off (irq_off; in the trap they are off already).
+        unsafe { k() }.sched.current()
+    })
+}
+
+/// A thread's priority (`None`: not a live thread).
+pub fn priority(t: Tid) -> Option<u8> {
+    irq_off(|| {
+        // SAFETY: interrupts are off.
+        unsafe { k() }.sched.priority(t)
+    })
+}
+
+/// Change a thread's priority; switch when that is due.
+pub fn set_priority(t: Tid, prio: u8) {
+    let due = irq_off(|| {
+        // SAFETY: interrupts are off.
+        unsafe { k() }.sched.set_priority(t, prio).unwrap_or(false)
+    });
+    if due && !in_isr() {
+        yield_now();
+    }
+}
+
+/// End thread `t` (esp-radio's `schedule_task_deletion`): the current one never returns, another one is gone at once.
+pub fn delete(t: Tid) {
+    if t == current() {
+        thread_exit()
+    }
+    irq_off(|| {
+        // SAFETY: interrupts are off.
+        let k = unsafe { k() };
+        if k.sched.exit(t).is_ok() {
+            k.reap(t);
+        }
+    })
+}
+
+/// End the current thread.
+pub fn exit_current() -> ! {
+    thread_exit()
+}
+
+/// The current thread's esp-radio thread semaphore, made by `make` on first use (outside `irq_off`: it allocates and
+/// creates a wait queue).
+pub fn thread_semaphore(make: impl FnOnce() -> usize) -> usize {
+    let t = current();
+    // SAFETY (both): interrupts are off.
+    let have = irq_off(|| unsafe { k() }.sem[t.0 as usize]);
+    if have != 0 {
+        return have;
+    }
+    let s = make();
+    irq_off(|| unsafe { k() }.sem[t.0 as usize] = s);
+    s
+}
+
+/// A wait-queue id for esp-radio (`None`: all taken).
+pub fn queue_create() -> Option<u16> {
+    irq_off(|| {
+        // SAFETY: interrupts are off.
+        unsafe { k() }.ids.take()
+    })
+}
+
+/// Give a wait-queue id back; its kept notify goes with it. False when the id was not handed out.
+pub fn queue_delete(q: u16) -> bool {
+    irq_off(|| {
+        // SAFETY: interrupts are off.
+        let k = unsafe { k() };
+        k.sched.forget(q);
+        k.ids.release(q)
+    })
+}
+
+/// The radio's pool and queue-id numbers for its status line: (slots in use, peak, largest request, queue ids in
+/// use, peak).
+pub fn radio_counts() -> (usize, usize, usize, u32, u32) {
+    irq_off(|| {
+        // SAFETY: interrupts are off.
+        let k = unsafe { k() };
+        (k.pool.in_use(), k.pool.in_use_peak, k.pool.largest_request, k.ids.in_use(), k.ids.peak)
+    })
+}
+
+/// (tick, microseconds on SYSTIMER), read together.
+pub fn now() -> (u64, u64) {
+    irq_off(|| {
+        // SAFETY: interrupts are off.
+        (unsafe { k() }.ticks, hw::systimer() / 16)
+    })
+}
+
+/// The tick at which `target_us` (SYSTIMER microseconds) has passed, never early.
+pub fn tick_at_us(target_us: u64) -> u64 {
+    let (t, us) = now();
+    lichen_c6_sched::deadline_at_us(t, us, target_us, tick::HZ)
+}
+
+/// Trap context only (`IN_ISR`): notify `queue` from the radio's interrupt; true when the woken thread outranks the
+/// interrupted one (k_trap switches at its end either way).
+pub fn isr_notify(queue: u16) -> bool {
+    debug_assert!(in_isr());
+    // SAFETY: trap context, interrupts off, and k_trap holds no reference to the kernel while the radio handler runs.
+    unsafe { k() }.sched.notify(queue) == Some(true)
+}
+
+/// Trap context only: ask for a switch at the end of the interrupt (esp-radio's `yield_task_from_isr`).
+pub fn isr_yield() {
+    debug_assert!(in_isr());
+    // SAFETY: as `isr_notify`.
+    unsafe { k() }.sched.yield_now();
 }
 
 unsafe extern "C" {
@@ -190,20 +421,31 @@ pub unsafe fn install_guards() -> GuardReport {
     for (i, b) in cfg.iter_mut().enumerate() {
         *b = (cfg_found[i / 4] >> ((i % 4) * 8)) as u8;
     }
-    let mut stacks = [(0u32, 0u32); MAX_THREADS + 1];
+    let mut stacks = [(0u32, 0u32); GUARDS];
+    let mut owners = [Owner::Kernel; GUARDS];
     let mut n = 0;
     for i in 0..MAX_THREADS {
         let (above, words) = k.stacks[i];
         if words > 0 {
             stacks[n] = ((above - GUARD as usize) as u32, (words * 4) as u32 + GUARD);
+            owners[n] = Owner::Thread(i as u8);
             n += 1;
         }
     }
+    // the radio's pool slots, guarded now although empty: an entry is locked until reset (#735)
+    for j in 0..RADIO_SLOTS {
+        // SAFETY: the address of a static, no access.
+        let lo = unsafe { (&raw const POOL).cast::<PoolStack>().add(j) } as u32;
+        stacks[n] = (lo, core::mem::size_of::<PoolStack>() as u32);
+        owners[n] = Owner::Pool(j as u8);
+        n += 1;
+    }
     stacks[n] = (&raw const _stack_bottom as u32, KSTACK);
+    owners[n] = Owner::Kernel;
     n += 1;
     let addr: [u32; guard::PMP_ENTRIES] = core::array::from_fn(pmpaddr_read);
     // the SPI1 lock is planned first: a shortage of entries drops stack guards, never the flash lock (rev-736 M4)
-    let mut plan = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; MAX_THREADS + 1];
+    let mut plan = [Entry { index: 0, pmpaddr: 0, base: 0, size: 0 }; GUARDS];
     let plans = guard::plan_all(&stacks[..n], &cfg, &addr, &mut plan);
     let (spi1_plan, stacks_plan) = (plans.spi1, plans.stacks);
     let mut report = GuardReport {
@@ -224,6 +466,7 @@ pub unsafe fn install_guards() -> GuardReport {
     k.spi1 = spi1_plan.ok();
     if report.error.is_none() {
         k.guards = plan;
+        k.owners = owners;
         k.n_guards = n;
         report.installed = n;
         report.first = plan[0].index;
@@ -334,12 +577,13 @@ extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
     // the kernel stack into its guard), and a second reference to it would alias that one.
     let kp = K.0.get();
     // SAFETY: plain reads of Copy fields through a raw pointer; one core, interrupts off, nothing writes them now.
-    let (guards, n_guards, stacks, names, spi1) = unsafe {
+    let (guards, n_guards, owners, names, pool, spi1) = unsafe {
         (
             (&raw const (*kp).guards).read(),
             (&raw const (*kp).n_guards).read(),
-            (&raw const (*kp).stacks).read(),
+            (&raw const (*kp).owners).read(),
             (&raw const (*kp).names).read(),
+            (&raw const (*kp).pool).read(),
             (&raw const (*kp).spi1).read(),
         )
     };
@@ -353,19 +597,11 @@ extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
     match guard::guard_of(&guards[..n_guards.min(guards.len())], mtval) {
         Some(g) => {
             con.puts("stack overflow thread=");
-            // the guards are in slot order of the live threads, then the kernel stack
-            let live: [usize; MAX_THREADS] = core::array::from_fn(|i| i);
-            let mut seen = 0;
-            let mut name = "kernel";
-            for i in live {
-                if stacks[i].1 > 0 {
-                    if seen == g {
-                        name = names[i];
-                        break;
-                    }
-                    seen += 1;
-                }
-            }
+            let name = match owners[g] {
+                Owner::Thread(i) => names[i as usize],
+                Owner::Pool(j) => pool.owner(j as usize).map_or("radio-pool", |t| names[t as usize]),
+                Owner::Kernel => "kernel",
+            };
             con.puts(name);
         }
         None => con.puts(if cause == 7 { "store access" } else { "load access" }),
@@ -394,6 +630,7 @@ pub unsafe fn start() -> ! {
     let k = unsafe { k() };
     k.sched.yield_now();
     k.sched.schedule(false);
+    STARTED.store(true, Relaxed);
     let sp = k.sp[k.sched.current().0 as usize];
     // SAFETY: a frame `spawn` built.
     unsafe { k_resume(sp) }
@@ -425,18 +662,33 @@ fn tick_irq(k: &mut Kernel) {
 #[no_mangle]
 #[link_section = ".rwtext.k_trap"]
 extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
-    // SAFETY: trap context, interrupts off.
+    let cur = current_in_trap();
+    // SAFETY: trap context, interrupts off; this reference ends before the radio handler runs (it takes its own).
+    unsafe { k() }.sp[cur.0 as usize] = frame;
+    let line = cause & 0x1F;
+    if cause & MCAUSE_IRQ != 0 && line == crate::radio::LINE {
+        // the Wi-Fi MAC/PWR interrupt: esp-radio's handler calls back into the adapter (notify, yield, malloc), which
+        // sees IN_ISR and works on the scheduler directly; no reference to the kernel is live across it
+        IN_ISR.store(true, Relaxed);
+        crate::radio::isr();
+        IN_ISR.store(false, Relaxed);
+    }
+    // SAFETY: trap context, interrupts off; the only reference from here on.
     let k = unsafe { k() };
-    k.sp[k.sched.current().0 as usize] = frame;
     let f = frame as *mut u32;
     let preempt = if cause & MCAUSE_IRQ != 0 {
-        if cause & 0x1F == crate::sdio::LINE {
+        if line == crate::radio::LINE {
+            // handled above
+        } else if line == tick::SWI_LINE {
+            // a switch a thread deferred while its interrupts were off (notify, yield, a new thread)
+            tick::swi_clear();
+        } else if line == crate::sdio::LINE {
             // the SDIO slave: latch and clear its status, wake its thread (it preempts at once: priority 4)
             crate::sdio::isr();
             let _ = k.sched.notify(crate::sdio::Q_SDIO);
-        } else if cause & 0x1F != tick::LINE {
+        } else if line != tick::LINE {
             // a line nobody enabled: mask it, or a level source re-traps forever and starves everything
-            tick::mask(cause & 0x1F);
+            tick::mask(line);
             k.stray = k.stray.saturating_add(1);
             return frame;
         } else {
@@ -444,34 +696,52 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
         }
         true
     } else if cause == ECALL_M {
-        // SAFETY: the frame's words (start.S layout): mepc, a0 (x10), a1 (x11), a7 (x17).
-        let (num, arg, arg1) = unsafe {
+        // SAFETY: the frame's words (start.S layout): mepc, a0..a3 (x10..x13), a7 (x17).
+        let (num, a) = unsafe {
             f.write(f.read() + 4); // resume after the ecall
-            (f.add(17).read(), f.add(10).read(), f.add(11).read())
+            (f.add(17).read(), [f.add(10).read(), f.add(11).read(), f.add(12).read(), f.add(13).read()])
         };
-        match num {
-            SYS_YIELD => k.sched.yield_now(),
-            SYS_SLEEP => k.sched.sleep_until(k.ticks, k.ticks + arg as u64),
-            SYS_EXIT => {
-                let _ = k.sched.exit(k.sched.current());
-            }
-            SYS_WAIT => {
-                // a deadline in ms is a wait in us, never early (deadline_after_us)
-                let until =
-                    (arg1 != 0).then(|| lichen_c6_sched::deadline_after_us(k.ticks, arg1 as u64 * 1000, tick::HZ));
-                k.sched.wait(k.ticks, arg as u16, until);
-            }
-            SYS_NOTIFY => {
-                let _ = k.sched.notify(arg as u16);
-            }
-            _ => {}
-        }
+        syscall(k, num, a);
         false
     } else {
         fault(cause, k.sched.current())
     };
     k.sched.schedule(preempt);
     k.sp[k.sched.current().0 as usize]
+}
+
+/// The current thread, read without keeping a reference (k_trap's first step).
+#[inline(always)]
+fn current_in_trap() -> Tid {
+    // SAFETY: trap context, interrupts off; a short-lived shared read.
+    unsafe { &*K.0.get() }.sched.current()
+}
+
+/// One `ecall` from a thread (k_trap): `a` are its a0..a3.
+#[inline(always)]
+fn syscall(k: &mut Kernel, num: u32, a: [u32; 4]) {
+    let abs = |lo: u32, hi: u32| (hi as u64) << 32 | lo as u64;
+    match num {
+        SYS_YIELD => k.sched.yield_now(),
+        SYS_SLEEP => k.sched.sleep_until(k.ticks, k.ticks + a[0] as u64),
+        SYS_SLEEP_UNTIL => k.sched.sleep_until(k.ticks, abs(a[0], a[1])),
+        SYS_EXIT => {
+            let t = k.sched.current();
+            if k.sched.exit(t).is_ok() {
+                k.reap(t); // its stack is not in use any more: this handler runs on the kernel stack
+            }
+        }
+        SYS_WAIT => {
+            // a deadline in ms is a wait in us, never early (deadline_after_us)
+            let until = (a[1] != 0).then(|| lichen_c6_sched::deadline_after_us(k.ticks, a[1] as u64 * 1000, tick::HZ));
+            k.sched.wait(k.ticks, a[0] as u16, until);
+        }
+        SYS_WAIT_UNTIL => k.sched.wait(k.ticks, a[0] as u16, (a[3] != 0).then(|| abs(a[1], a[2]))),
+        SYS_NOTIFY => {
+            let _ = k.sched.notify(a[0] as u16);
+        }
+        _ => {}
+    }
 }
 
 /// An exception in a thread or the kernel: report and stop. Interrupts stay off, so the tick stops feeding the RWDT
@@ -502,13 +772,46 @@ fn fault(cause: u32, thread: Tid) -> ! {
 }
 
 fn ecall(num: u32, arg: u32) {
-    ecall2(num, arg, 0);
+    ecall4(num, [arg, 0, 0, 0]);
 }
 
 fn ecall2(num: u32, arg: u32, arg1: u32) {
-    // SAFETY: an M-mode ecall into k_trap, which returns to the next instruction; a0, a1 and a7 are the arguments and
+    ecall4(num, [arg, arg1, 0, 0]);
+}
+
+fn ecall4(num: u32, a: [u32; 4]) {
+    // an ecall inside the trap would re-enter trap_common and reset sp onto the live kernel stack
+    assert!(!in_isr(), "c6: blocking call from an interrupt");
+    if num != SYS_EXIT && !irqs_on() {
+        // Interrupts off: the caller holds a critical section (an esp-sync lock). A FreeRTOS port only pends the switch
+        // then, and esp-radio relies on it: CompatSemaphore waits *inside* its lock ("the task will go to sleep when
+        // the above critical section is released"). So the call changes the scheduler's state now (waiting, sleeping,
+        // a woken thread) and the switch waits for the software interrupt, which fires when the caller turns
+        // interrupts back on. Bench a48f2bac/d1d20c12: switching at once panicked "lock is not reentrant".
+        DEFERRED.fetch_add(1, Relaxed);
+        // SAFETY: interrupts are off, so the trap cannot run; the only reference to the kernel state.
+        irq_off(|| syscall(unsafe { k() }, num, a));
+        tick::swi_raise();
+        return;
+    }
+    // SAFETY: an M-mode ecall into k_trap, which returns to the next instruction; a0..a3 and a7 are the arguments and
     // the thread's registers are saved and restored around it.
-    unsafe { core::arch::asm!("ecall", in("x17") num, in("x10") arg, in("x11") arg1, options(nostack)) };
+    unsafe {
+        core::arch::asm!("ecall", in("x17") num, in("x10") a[0], in("x11") a[1], in("x12") a[2], in("x13") a[3],
+            options(nostack))
+    };
+}
+
+/// Sleep until the absolute tick `t` (now or earlier: a yield).
+pub fn sleep_until_tick(t: u64) {
+    ecall4(SYS_SLEEP_UNTIL, [t as u32, (t >> 32) as u32, 0, 0]);
+}
+
+/// Wait on `queue` until a `notify`, or until the absolute tick `until` (`None`: no deadline). A deadline not in the
+/// future is a yield, never a wait without one.
+pub fn wait_until_tick(queue: u16, until: Option<u64>) {
+    let t = until.unwrap_or(0);
+    ecall4(SYS_WAIT_UNTIL, [queue as u32, t as u32, (t >> 32) as u32, until.is_some() as u32]);
 }
 
 /// Wait on `queue` until a `notify` or `timeout_ms` (0: none). The caller re-checks its condition afterwards: a wake
@@ -525,6 +828,17 @@ pub fn notify(queue: u16) {
 pub fn yield_now() {
     ecall(SYS_YIELD, 0);
 }
+
+/// Whether mstatus.MIE is set (a thread outside any critical section).
+fn irqs_on() -> bool {
+    let m: usize;
+    // SAFETY: reads mstatus.
+    unsafe { core::arch::asm!("csrr {0}, mstatus", out(reg) m, options(nomem, nostack)) };
+    m & MSTATUS_MIE != 0
+}
+
+/// Calls made with interrupts off and so deferred (`ecall4`), for the radio status line.
+pub static DEFERRED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Sleep for `ms` (1 kHz tick: one tick per ms).
 pub fn sleep_ms(ms: u32) {
@@ -544,4 +858,24 @@ pub fn idle_mark() {
         // SAFETY: interrupts are off.
         unsafe { k() }.idle_flag = true;
     });
+}
+
+/// Held while a thread prints a whole line (the heartbeat and the radio both print; a line must not interleave).
+static PRINTING: AtomicBool = AtomicBool::new(false);
+
+/// Print `bytes` on the UART as one piece. A thread that finds another printing sleeps 1 ms and tries again (the
+/// tick keeps running: a line at 115200 takes ~17 ms, rev-735-r2 L1); before the threads start, at once.
+pub fn print(bytes: &[u8]) {
+    use boot_core::console::Console;
+    let threaded = started() && !in_isr();
+    while threaded && PRINTING.swap(true, core::sync::atomic::Ordering::Acquire) {
+        sleep_ms(1);
+    }
+    let mut con = hw::Uart;
+    for &c in bytes {
+        con.put(c);
+    }
+    if threaded {
+        PRINTING.store(false, core::sync::atomic::Ordering::Release);
+    }
 }

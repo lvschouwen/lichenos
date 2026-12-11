@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 
 TARGET = "riscv32imac-unknown-none-elf"
 V3 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,6 +71,49 @@ INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 """
+# The 0BSD licence as SPDX gives it (owner decision 2026-12-11, #735): xarxa-driver declares 0BSD and ships no file.
+ZERO_BSD_TEMPLATE = """Zero-Clause BSD
+
+Copyright (c) {holder}
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+"""
+# The BSD licence of hostap (wpa_supplicant), which ESP-IDF's wpa_supplicant component and so libwpa_supplicant.a carry.
+HOSTAP_BSD = """wpa_supplicant and hostapd (hostap)
+
+Copyright (c) 2002-2022, Jouni Malinen and contributors
+All Rights Reserved.
+
+This software may be distributed, used, and modified under the terms of BSD license:
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+   disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following
+   disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name(s) of the above-listed copyright holder(s) nor the names of its contributors may be used to endorse
+   or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+"""
+# The radio libraries the C6 kernel links (owner decision 2026-12-11, #735; check_licences.py --blobs enforces the set).
+BLOBS = os.path.join(V3, "c6", "radio-blobs.toml")
 
 
 def run(args: list, cwd: str) -> str:
@@ -145,6 +189,8 @@ def fallback(c: dict, apache) -> list:
     holder = ", ".join(re.sub(r"\s*<.*>", "", a) for a in c["authors"]) or f"the {c['name']} authors"
     if "MIT" in lic:
         out.append(("SPDX-MIT (generated)", MIT_TEMPLATE.format(holder=holder).strip("\n")))
+    elif "0BSD" in lic:
+        out.append(("SPDX-0BSD (generated)", ZERO_BSD_TEMPLATE.format(holder=holder).strip("\n")))
     elif re.search(r"\bISC\b", lic):
         out.append(("SPDX-ISC (generated)", ISC_TEMPLATE.format(holder=holder).strip("\n")))
     elif "Apache-2.0" in lic:
@@ -156,7 +202,33 @@ def fallback(c: dict, apache) -> list:
     return out
 
 
-def render(crates: list) -> str:
+def shipped_blobs(path: str = BLOBS) -> list:
+    """The manifest's shipped binaries, sorted by path."""
+    with open(path, "rb") as fh:
+        return sorted((b for b in tomllib.load(fh).get("blob", []) if b.get("shipped")), key=lambda b: b["path"])
+
+
+def render_blobs(blobs: list, apache) -> list:
+    """The C6 radio libraries' section: each shipped binary with its record, then the licence texts they need."""
+    if not blobs:
+        return []
+    lines = ["", "=" * 78, "ESPRESSIF ESP32-C6 RADIO LIBRARIES (in: C6 kernel (lichen-c6-kernel))", "=" * 78, "",
+             "Binary libraries, shipped under a specific owner-approved exception (2026-12-11, #735): trusted but",
+             "unauditable vendor code, confined to the C6 radio behind Lichen's own interfaces. The set and every",
+             "SHA-256 below are enforced by tools/check_licences.py (c6/radio-blobs.toml).", ""]
+    for b in blobs:
+        lines += [f"{os.path.basename(b['path'])}  ({b['licence']})",
+                  f"    from: {b['crate']} {b['version']}, {b['path']}",
+                  f"    upstream: {b['upstream']}",
+                  f"    sha256: {b['sha256']}"]
+    if any("Apache-2.0" in b["licence"] for b in blobs):
+        lines += ["", "--- Apache-2.0", "", apache or "(the Apache License 2.0; text missing)"]
+    if any("BSD-3-Clause" in b["licence"] for b in blobs):
+        lines += ["", "--- BSD-3-Clause (libwpa_supplicant.a)", "", HOSTAP_BSD.strip("\n")]
+    return lines
+
+
+def render(crates: list, blobs: list = ()) -> str:
     apache = apache_text(crates)
     lines = ["THIRD-PARTY NOTICES for the Lichen OS v3 images",
              "",
@@ -178,6 +250,7 @@ def render(crates: list) -> str:
             else:
                 seen[digest] = f"{c['name']} {c['version']}, {name}"
                 lines += ["", text]
+    lines += render_blobs(list(blobs), apache)
     return "\n".join(lines) + "\n"
 
 
@@ -187,8 +260,8 @@ def stale(expected: str, committed) -> bool:
 
 def main(argv: list) -> int:
     try:
-        text = render(collect())
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as e:
+        text = render(collect(), shipped_blobs())
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, tomllib.TOMLDecodeError) as e:
         print(f"gen_notices: {e}", file=sys.stderr)
         return 2
     if argv[1:] == ["--check"]:

@@ -1,0 +1,10 @@
+# esp-hal's build-time configuration for the C6 kernel (#735). The kernel calls esp_hal::init for the clock tree
+# esp-radio reads, but owns the PMP, the stacks and the trap entry itself:
+# - ENABLE_PMP: esp_hal::init would lock PMP TOR regions over .rwtext, the stack and data (esp-hal soc/mod.rs
+#   enable_pmp), taking the entries and shadowing the kernel's stack guards (#754) and its SPI1 lock.
+# - STACK_GUARD_MONITORING and INIT_STACK_PTR_RANGE_CHECK: both use esp-hal's own main-stack symbols and the debug
+#   watchpoint; the kernel guards its stacks with PMP entries instead.
+[env]
+ESP_HAL_CONFIG_ENABLE_PMP = "false"
+ESP_HAL_CONFIG_STACK_GUARD_MONITORING = "false"
+ESP_HAL_CONFIG_INIT_STACK_PTR_RANGE_CHECK = "false"

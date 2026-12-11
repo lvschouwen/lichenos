@@ -778,7 +778,7 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x39BD0 = 236496, #740)"
 done
 
-step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
+step "licences (MIT, Apache-2.0, Unicode-3.0, ISC or 0BSD)"
 python3 -I tools/check_licences.py
 
 step "third-party notices are current (#687)"
