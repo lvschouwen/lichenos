@@ -50,6 +50,9 @@ pub mod mem;
 #[cfg(feature = "loader")]
 pub mod partition;
 pub mod select;
+// When the kernel may rewrite the other kernel slot (#640): the kernel only, like the bootstate writer.
+#[cfg(feature = "writer")]
+pub mod slotwrite;
 pub mod stackmark;
 
 #[cfg(test)]
