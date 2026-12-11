@@ -26,6 +26,7 @@ use boot_core::flash::FlashRead;
 use boot_core::md5::Md5;
 use core::mem::MaybeUninit;
 use lichen_kcore::c6bench::{self as cb, C6Cmd, C6State, EndAction, State};
+use lichen_kcore::c6log::LogLines;
 use lichen_kcore::c6rom::{crc32, FLAG_SECURE_BOOT, FLAG_SECURE_DOWNLOAD};
 use lichen_kcore::console::{Feed, LineAssembler};
 
@@ -33,8 +34,6 @@ use lichen_kcore::console::{Feed, LineAssembler};
 const RX_BURST: usize = 64;
 /// How long the C6's boot log is copied after a release.
 const LOG_MS: u64 = 3_000;
-/// The longest `c6log` text per line; a longer C6 line is cut into several.
-const LOG_LINE: usize = 120;
 /// A progress record at most this often while a job runs.
 const PROG_US: u64 = 1_000_000;
 /// Bytes of the bundle checked per pass (64 B SPI transactions).
@@ -66,10 +65,10 @@ enum Final {
     Log,
 }
 
+/// The copy window over the shared line logic (`kcore::c6log`, #770: the C6 manager's copier in prod uses the same).
 struct LogCopy {
     until: Option<u64>,
-    line: [u8; LOG_LINE],
-    n: usize,
+    lines: LogLines,
     dropped: u32,
 }
 
@@ -106,7 +105,7 @@ impl Bench {
             fin: None,
             bundle: None,
             st: State::new(),
-            log: LogCopy { until: None, line: [0; LOG_LINE], n: 0, dropped: 0 },
+            log: LogCopy { until: None, lines: LogLines::new(boot_core::c6::ID_PREFIX.as_bytes()), dropped: 0 },
             dark_ms: 0,
             last_prog: 0,
             rec: None,
@@ -473,7 +472,8 @@ impl LogCopy {
     }
 
     fn start_ms(&mut self, ms: u64) {
-        (self.until, self.n) = (Some(now_us() + ms * 1000), 0);
+        self.until = Some(now_us() + ms * 1000);
+        self.lines.reset();
     }
 
     /// Copy the C6's UART output into `c6log` lines until the window ends (printable ASCII only, others as `.`).
@@ -481,33 +481,24 @@ impl LogCopy {
         let Some(until) = self.until else { return };
         for _ in 0..256 {
             let Some(c) = hw::uart::u1::get_byte() else { break };
-            match c {
-                b'\r' => {}
-                b'\n' => self.flush(),
-                _ => {
-                    self.line[self.n] = if (0x20..0x7f).contains(&c) { c } else { b'.' };
-                    self.n += 1;
-                    if self.n == LOG_LINE {
-                        self.flush();
-                    }
-                }
+            if self.lines.feed(c) {
+                self.show();
             }
         }
         if now_us() >= until {
-            self.flush();
+            // a line still open at the window's end is shown as it is
+            if self.lines.feed(b'\n') {
+                self.show();
+            }
             self.until = None;
         }
     }
 
-    fn flush(&mut self) {
-        if self.n == 0 {
-            return;
-        }
-        if platform::console_free() < self.n + 16 {
+    fn show(&mut self) {
+        if platform::console_free() < self.lines.line().len() + 16 {
             self.dropped += 1;
         } else {
-            kreplyln!("c6log {}", core::str::from_utf8(&self.line[..self.n]).unwrap_or(""));
+            kreplyln!("c6log {}", self.lines.line());
         }
-        self.n = 0;
     }
 }

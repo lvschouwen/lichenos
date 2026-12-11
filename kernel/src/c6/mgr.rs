@@ -63,6 +63,8 @@ pub(super) struct State {
     ups_floor: u32,
     was_up: bool,
     scan: c6::IdScan,
+    /// The C6's UART output as `c6log` lines on the console (#770), from the same bytes the scan reads.
+    log: lichen_kcore::c6log::LogLines,
     /// The ID line the C6 printed since its last reset.
     id: Option<Ident>,
     /// This ROM session's selector reads, and the record a write sends.
@@ -174,6 +176,7 @@ fn start() -> Result<&'static mut Work, NoWork> {
         ups_floor: 0,
         was_up: false,
         scan: c6::IdScan::new(),
+        log: lichen_kcore::c6log::LogLines::new(c6::ID_PREFIX.as_bytes()),
         id: None,
         sel: [[0xFF; c6sel::LEN]; 2],
         rec: [0xFF; c6sel::LEN],

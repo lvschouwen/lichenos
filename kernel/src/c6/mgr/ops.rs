@@ -195,6 +195,7 @@ fn after_reset(w: &mut Work) {
     w.s.ups_floor = super::prodlink::peer().0;
     w.s.was_up = false;
     (w.s.id, w.s.scan) = (None, c6::IdScan::new());
+    w.s.log.reset();
     let _ = Link::uart(BASE_BAUD);
 }
 
@@ -228,12 +229,15 @@ fn uart_poll(w: &mut Work, now: u64, until: u64, pulsed: bool) -> Option<Event> 
 fn hold(w: &mut Work) {
     if !w.s.in_rom {
         (w.s.in_rom, w.s.was_up) = (true, false);
+        w.s.log.reset();
         let _ = w.link.enter();
     }
     kprintln!("c6mgr: the C6 is held in its ROM loader for this boot");
 }
 
-/// The C6's UART from its last reset on, into the ID line scan (not while the ROM loader owns the UART).
+/// The C6's UART from its last reset on, into the ID line scan and onto the console as `c6log` lines (#770), at most
+/// `CAPTURE_MAX` bytes a pass; never while the ROM loader owns the UART (the caller checks `in_rom`). It runs every pass
+/// of the manager, the boot check's and the runtime's alike.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn capture(w: &mut Work) {
     for _ in 0..CAPTURE_MAX {
@@ -241,7 +245,25 @@ pub(super) fn capture(w: &mut Work) {
         if let Some(l) = w.s.scan.feed(b) {
             w.s.id = Some(ident(&l));
         }
+        if w.s.log.feed(b) {
+            show_log(&mut w.s.log);
+        }
     }
+}
+
+/// One `c6log` line, or a drop when the console ring has no room for it (the count goes out with the next that fits).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn show_log(l: &mut lichen_kcore::c6log::LogLines) {
+    // the line, its prefix and a drop note
+    if crate::platform::console_free() < l.line().len() + 48 {
+        l.drop_line();
+        return;
+    }
+    let d = l.take_drop_note();
+    if d > 0 {
+        kprintln!("c6log ({d} lines dropped)");
+    }
+    kprintln!("c6log {}", l.line());
 }
 
 /// Into the ROM loader with `Info` passed, at `baud`.
@@ -250,6 +272,8 @@ fn rom(w: &mut Work, reset: bool, baud: u32) -> Option<Event> {
     if reset || !w.s.rom_ok {
         // the reset takes the link down: a HELLO from before no longer counts, and the drop is no runtime reset
         (w.s.in_rom, w.s.rom_ok, w.s.was_up, w.s.ups_floor) = (true, false, false, super::prodlink::peer().0);
+        // the ROM loader owns the UART now: a partial C6 line is void
+        w.s.log.reset();
         if let Err(e) = w.link.enter() {
             return Some(Event::Rom(Err(reason(e))));
         }
