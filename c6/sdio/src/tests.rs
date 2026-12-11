@@ -42,11 +42,11 @@ fn host_cfg() -> Config {
 
 fn host_cfg_with(max_frame: u16) -> Config {
     Config {
-        caps: 0x7f,
+        caps: 0xbf,
         required: Channel::Control.cap(),
         max_frame,
         window: 4,
-        credits: [4, 4, 2, 0, 2, 0, 0, 0],
+        credits: [4, 4, 2, 0, 2, 0, 0, 2],
         build_id: 0x1234_5678,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -150,8 +150,11 @@ impl Sim {
         }
         // the host acks and grants with a carrier when it has something to say
         let mut out = [0u8; 64];
-        let chans: &[Channel] =
-            if self.ack { &[Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi] } else { &[] };
+        let chans: &[Channel] = if self.ack {
+            &[Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi, Channel::Net]
+        } else {
+            &[]
+        };
         for &ch in chans {
             if let Ok(n) = self.host.carrier(ch, &mut out) {
                 let f = out[..n].to_vec();
@@ -213,7 +216,11 @@ fn handshake_brings_the_link_up_with_the_channels_served() {
     assert_eq!(s.eng.link().state(), State::Up);
     assert_eq!(
         s.eng.link().caps(),
-        Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | Channel::Wifi.cap()
+        Channel::Control.cap()
+            | Channel::Diag.cap()
+            | Channel::Backlight.cap()
+            | Channel::Wifi.cap()
+            | Channel::Net.cap()
     );
     assert_eq!(s.eng.stats.up, 1);
     s.assert_books();
@@ -478,7 +485,7 @@ fn sustained_traffic_keeps_the_pools_bounded() {
 #[test]
 fn channels_the_device_does_not_serve_are_not_granted() {
     let s = Sim::up();
-    assert_eq!(s.eng.link().caps() & !0b10111, 0, "only control, diag, backlight and wifi");
+    assert_eq!(s.eng.link().caps() & !0b1001_0111, 0, "only control, diag, backlight, wifi and net");
     assert_eq!(s.host.tx_credit(Channel::Lora), 0);
     assert_eq!(CHANNELS, 8);
 }
@@ -712,4 +719,97 @@ fn a_second_quiesce_while_one_is_held_returns_the_first_ones_credit() {
     let acks: Vec<_> = s.take().into_iter().filter(|g| matches!(g, Got::Ctl(Control::QuiesceAck { .. }))).collect();
     assert_eq!(acks, vec![Got::Ctl(Control::QuiesceAck { token: 2 })]);
     assert_eq!(s.host.tx_credit(Channel::Control), 4, "every control credit came back");
+}
+
+fn eth(n: usize, tag: u8) -> Vec<u8> {
+    let mut f: Vec<u8> = (0..n).map(|i| tag.wrapping_add(i as u8)).collect();
+    f[12..14].copy_from_slice(&[0x08, 0x00]);
+    f
+}
+
+#[test]
+fn ethernet_frames_from_the_host_wait_in_their_buffers_for_the_radio_and_return_their_credit_when_taken() {
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    let (a, b) = (eth(1514, 1), eth(60, 2));
+    s.send(Channel::Net, &a).unwrap();
+    s.pump();
+    s.send(Channel::Net, &b).unwrap();
+    s.pump();
+    // the host's two credits are both out: the third frame waits for the radio
+    assert_eq!(s.host.tx_credit(Channel::Net), 0);
+    assert!(matches!(s.send(Channel::Net, &eth(60, 3)), Err(SendError::WouldBlock(_))));
+    assert_eq!(s.eng.net_front(&s.bufs), Some(&a[..]));
+    s.eng.net_pop();
+    s.pump();
+    assert_eq!(s.eng.net_front(&s.bufs), Some(&b[..]), "in order");
+    assert_eq!(s.host.tx_credit(Channel::Net), 1, "the taken frame's credit came back");
+    s.eng.net_pop();
+    s.pump();
+    assert_eq!((s.eng.net_front(&s.bufs), s.host.tx_credit(Channel::Net)), (None, 2));
+    assert_eq!((s.eng.stats.net_rx, s.eng.stats.net_dropped, s.eng.stats.net_bad), (2, 0, 0));
+    s.assert_books();
+}
+
+#[test]
+fn a_frame_while_the_station_is_down_is_dropped_with_one_not_up_per_down_period() {
+    let mut s = Sim::up();
+    s.send(Channel::Net, &eth(60, 1)).unwrap();
+    s.pump();
+    s.send(Channel::Net, &eth(60, 2)).unwrap();
+    s.pump();
+    let got = s.take();
+    let signals = got.iter().filter(|g| **g == Got::Data(Channel::Net, vec![1])).count();
+    assert_eq!(signals, 1, "{got:?}");
+    assert_eq!((s.eng.stats.net_rx, s.eng.stats.net_dropped), (0, 2));
+    assert_eq!(s.host.tx_credit(Channel::Net), 2, "dropped frames return their credit at once");
+    // a new down period signals again
+    s.eng.set_net_up(true);
+    s.eng.set_net_up(false);
+    s.send(Channel::Net, &eth(60, 3)).unwrap();
+    s.pump();
+    assert_eq!(s.take().iter().filter(|g| **g == Got::Data(Channel::Net, vec![1])).count(), 1);
+    s.assert_books();
+}
+
+#[test]
+fn frames_from_the_radio_reach_the_host_whole_and_in_order() {
+    let mut s = Sim::up();
+    assert!(!s.eng.put_net(&eth(60, 1)), "the station is down: nothing queues");
+    s.eng.set_net_up(true);
+    let (a, b) = (eth(1514, 7), eth(300, 8));
+    assert!(s.eng.put_net(&a) && s.eng.put_net(&b));
+    assert!(!s.eng.put_net(&eth(60, 9)), "the queue of two is full: tail drop");
+    assert!(!s.eng.put_net(&[0u8; 13]) && !s.eng.put_net(&[0u8; 1515]));
+    s.pump();
+    let got: Vec<_> = s.take().into_iter().filter(|g| matches!(g, Got::Data(Channel::Net, _))).collect();
+    assert_eq!(got, vec![Got::Data(Channel::Net, a), Got::Data(Channel::Net, b)]);
+    assert_eq!(s.eng.stats.net_tx, 2);
+    s.assert_books();
+}
+
+#[test]
+fn a_net_body_that_is_not_a_frame_is_refused_and_its_credit_returned() {
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    s.send(Channel::Net, &[2]).unwrap();
+    s.pump();
+    s.send(Channel::Net, &[1, 0]).unwrap();
+    s.pump();
+    assert_eq!((s.eng.stats.net_bad, s.eng.net_front(&s.bufs)), (2, None));
+    assert_eq!(s.host.tx_credit(Channel::Net), 2);
+    s.assert_books();
+}
+
+#[test]
+fn a_new_session_empties_the_net_queues() {
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    s.send(Channel::Net, &eth(60, 1)).unwrap();
+    s.pump();
+    s.eng.put_net(&eth(60, 2));
+    s.host = Link::new(Role::Host, host_cfg());
+    s.hello();
+    assert_eq!(s.eng.net_front(&s.bufs), None);
+    s.assert_books();
 }

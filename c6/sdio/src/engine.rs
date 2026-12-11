@@ -25,11 +25,14 @@ use lichen_link::{
 
 /// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
 pub const FRAME_BUF: usize = MAX_FRAME;
-pub const RX_BUFS: usize = 11;
+pub const RX_BUFS: usize = 13;
 pub const TX_BUFS: usize = 6;
 /// What this end can receive per channel before it grants more: the P4 may have this many frames outstanding.
 /// Wi-Fi (#770) takes one: its bodies are copied out at once, so one buffer keeps up.
-pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 1, 0, 0, 0];
+pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 1, 0, 0, NET_Q as u16];
+/// Ethernet frames (#870) the P4 may have outstanding, each held in its receive buffer until the radio takes it; and frames
+/// queued toward the P4 (copied: the radio thread hands them over with `put_net`).
+pub const NET_Q: usize = 2;
 pub const WINDOW: u16 = 4;
 pub const HEARTBEAT_MS: u32 = 1000;
 /// Silence from the P4 for this long (at least twice the heartbeat interval) declares it lost.
@@ -56,7 +59,7 @@ const ECHO_Q: usize = CREDITS[1] as usize;
 const BL_Q: usize = CREDITS[2] as usize;
 // frames that can be waiting for a reply never exceed the credits that were granted for them, and the DMA list
 // keeps two buffers beyond them for the P4's credit-free frames (handshake, carriers, heartbeats)
-const _: () = assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + CREDITS[4] + 2 <= RX_BUFS as u16);
+const _: () = assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + CREDITS[4] + CREDITS[7] + 2 <= RX_BUFS as u16);
 const _: () = assert!(TX_BUFS >= 4);
 const _: () = assert!(FRAME_BUF.is_multiple_of(4) && FRAME_BUF <= 16383, "a descriptor takes a 14-bit size, in words");
 const _: () = assert!(LOSS_MS >= 2 * HEARTBEAT_MS);
@@ -84,7 +87,7 @@ impl Default for Bufs {
 /// The link configuration the device offers (the handshake intersects it with the host's). `station`: this build runs
 /// the Wi-Fi station (#770), so it offers the Wi-Fi channel; the radio-less recovery kernel does not.
 pub fn link_config(build_id: u32, station: bool) -> Config {
-    let wifi = if station { Channel::Wifi.cap() } else { 0 };
+    let wifi = if station { Channel::Wifi.cap() | Channel::Net.cap() } else { 0 };
     Config {
         caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi,
         required: Channel::Control.cap(),
@@ -164,6 +167,8 @@ enum Act {
     /// A Wi-Fi body, decoded (`None`: refused).
     Wifi(Option<Request>),
     Ctl(Control),
+    /// An Ethernet channel body (#870): a frame (kept in its buffer for the radio) or a refusal.
+    Net(bool),
 }
 
 fn classify(ev: Event<'_>) -> Act {
@@ -187,6 +192,9 @@ fn classify(ev: Event<'_>) -> Act {
             Act::Backlight(b, if payload.len() > 3 { 4 } else { n })
         }
         Event::Data { channel: Channel::Wifi, payload } => Act::Wifi(Request::decode(payload)),
+        Event::Data { channel: Channel::Net, payload } => {
+            Act::Net(matches!(lichen_link::net::decode(payload), Ok(lichen_link::net::NetMsg::Frame(_))))
+        }
         Event::Control(c) => Act::Ctl(c),
         _ => Act::Nothing,
     }
@@ -227,6 +235,21 @@ pub struct Engine<B: Backlight> {
     station: bool,
     /// A QUIESCE whose ack waits for the station to report itself off (QUIESCE_ACK means the radios are stopped).
     quiesce_hold: Option<u32>,
+    /// The Ethernet channel (#870): frames from the host waiting for the radio (their receive buffers are held), frames from the
+    /// radio waiting for the host, whether the station is up, and a NOT_UP signal owed to the host.
+    net_in: Fifo<Ready, NET_Q>,
+    net_out: Fifo<NetSlot, NET_Q>,
+    net_up: bool,
+    net_notup: bool,
+    /// NOT_UP was sent in this down period (one signal per transition, not per frame).
+    net_notup_sent: bool,
+}
+
+/// One Ethernet frame waiting for the host.
+#[derive(Clone, Copy)]
+struct NetSlot {
+    len: u16,
+    data: [u8; lichen_link::net::MAX_ETH],
 }
 
 impl<B: Backlight> Engine<B> {
@@ -255,6 +278,11 @@ impl<B: Backlight> Engine<B> {
             wifi_last: None,
             station: false,
             quiesce_hold: None,
+            net_in: Fifo::new(),
+            net_out: Fifo::new(),
+            net_up: false,
+            net_notup: false,
+            net_notup_sent: false,
         }
     }
 
@@ -394,6 +422,12 @@ impl<B: Backlight> Engine<B> {
         while let Some(h) = self.echo.pop() {
             let _ = self.rx.release(h.buf);
         }
+        while let Some(h) = self.net_in.pop() {
+            let _ = self.rx.release(h.buf);
+        }
+        self.net_out.clear();
+        self.net_notup = false;
+        self.net_notup_sent = false;
         self.tx.drop_queued();
     }
 
@@ -527,6 +561,7 @@ impl<B: Backlight> Engine<B> {
                 self.wifi_request(r);
                 grant = Some(Channel::Wifi);
             }
+            Act::Net(frame) => grant = self.net_from_host(frame, buf, payload_len, &mut keep),
             Act::Ctl(c) => grant = self.control(c),
         }
         if !keep {
@@ -535,6 +570,80 @@ impl<B: Backlight> Engine<B> {
         if let Some(g) = grant {
             let _ = self.link.grant(g, 1);
         }
+    }
+
+    /// A frame from the host: kept in its receive buffer for the radio when the station is up and there is room; dropped
+    /// (credit back at once) when not, with one NOT_UP signal owed per down period. The credit of a kept frame returns when
+    /// the radio has taken it (`net_pop`).
+    fn net_from_host(&mut self, frame: bool, buf: u8, payload_len: usize, keep: &mut bool) -> Option<Channel> {
+        if !frame {
+            Stats::bump(&mut self.stats.net_bad);
+            return Some(Channel::Net);
+        }
+        if !self.net_up {
+            Stats::bump(&mut self.stats.net_dropped);
+            self.net_notup = !self.net_notup_sent;
+            return Some(Channel::Net);
+        }
+        if self.net_in.push(Ready { buf, len: payload_len as u16 }).is_ok() {
+            Stats::bump(&mut self.stats.net_rx);
+            *keep = true;
+            None
+        } else {
+            Stats::bump(&mut self.stats.net_dropped);
+            Some(Channel::Net)
+        }
+    }
+
+    /// The radio side: whether the station is associated. Going down empties the queues; a frame the host sends while it is
+    /// down is dropped with one NOT_UP signal.
+    pub fn set_net_up(&mut self, up: bool) {
+        if up == self.net_up {
+            return;
+        }
+        self.net_up = up;
+        self.net_notup_sent = false;
+        if !up {
+            while let Some(h) = self.net_in.pop() {
+                let _ = self.rx.release(h.buf);
+                let _ = self.link.grant(Channel::Net, 1);
+            }
+            self.net_out.clear();
+        }
+        self.net_notup = false;
+    }
+
+    /// The next Ethernet frame from the host for the radio, borrowed from its receive buffer; `net_pop` releases it.
+    pub fn net_front<'a>(&self, bufs: &'a Bufs) -> Option<&'a [u8]> {
+        let r = self.net_in.peek()?;
+        let b = bufs.rx.get(usize::from(r.buf))?;
+        let at = HEADER_LEN;
+        b.get(at..at.checked_add(usize::from(r.len))?)
+    }
+
+    /// The radio took the frame `net_front` showed: its buffer and the host's credit go back.
+    pub fn net_pop(&mut self) {
+        if let Some(r) = self.net_in.pop() {
+            let _ = self.rx.release(r.buf);
+            let _ = self.link.grant(Channel::Net, 1);
+        }
+    }
+
+    /// The radio side: a frame received on the station, to go to the host. False: dropped (the station is down, the frame has a
+    /// bad length, or the queue is full: tail drop).
+    pub fn put_net(&mut self, frame: &[u8]) -> bool {
+        if !self.net_up || lichen_link::net::check_frame(frame).is_err() {
+            return false;
+        }
+        let mut slot = NetSlot { len: frame.len() as u16, data: [0; lichen_link::net::MAX_ETH] };
+        if let Some(d) = slot.data.get_mut(..frame.len()) {
+            d.copy_from_slice(frame);
+        }
+        let ok = self.net_out.push(slot).is_ok();
+        if !ok {
+            Stats::bump(&mut self.stats.net_dropped);
+        }
+        ok
     }
 
     /// A Wi-Fi body from the host, copied out (its buffer and credit go back at once).
@@ -627,6 +736,9 @@ impl<B: Backlight> Engine<B> {
         if self.wifi_out.is_some() {
             ready |= Channel::Wifi.cap();
         }
+        if self.net_notup || !self.net_out.is_empty() {
+            ready |= Channel::Net.cap();
+        }
         let pick = if ready == 0 { None } else { self.sched.pick(&self.link, ready) };
         // nothing to say and no ack or grant owed: take no buffer (pool use stays a measure of real traffic)
         if pick.is_none() && !self.link.needs_carrier() {
@@ -652,7 +764,7 @@ impl<B: Backlight> Engine<B> {
         if !self.link.needs_carrier() {
             return None;
         }
-        [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi]
+        [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi, Channel::Net]
             .into_iter()
             .find_map(|c| self.link.carrier(c, out).ok())
     }
@@ -673,6 +785,20 @@ impl<B: Backlight> Engine<B> {
                 let len = self.wifi_out?.encode(&mut body)?;
                 let n = self.link.send(Channel::Wifi, body.get(..len)?, out).ok()?;
                 self.wifi_out = None;
+                Some(n)
+            }
+            Channel::Net => {
+                if self.net_notup {
+                    let n = self.link.send(Channel::Net, &lichen_link::net::NOT_UP, out).ok()?;
+                    self.net_notup = false;
+                    self.net_notup_sent = true;
+                    Stats::bump(&mut self.stats.net_tx);
+                    return Some(n);
+                }
+                let slot = self.net_out.peek()?;
+                let n = self.link.send(Channel::Net, slot.data.get(..usize::from(slot.len))?, out).ok()?;
+                self.net_out.pop();
+                Stats::bump(&mut self.stats.net_tx);
                 Some(n)
             }
             _ => None,

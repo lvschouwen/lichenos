@@ -32,6 +32,12 @@ pub struct Stats {
     /// Wi-Fi channel bodies taken (#770), and the ones refused (unknown kind, bad length, invalid credentials).
     pub wifi_reqs: u32,
     pub wifi_bad: u32,
+    /// The Ethernet channel (#870): frames to the radio, frames dropped (no station or no room), bodies refused, frames and NOT_UP
+    /// signals to the host. Not in the diag line (its field set is pinned).
+    pub net_rx: u32,
+    pub net_dropped: u32,
+    pub net_bad: u32,
+    pub net_tx: u32,
     pub peer_lost: u32,
     pub up: u32,
     pub resyncs: u32,
