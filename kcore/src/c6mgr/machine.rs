@@ -48,6 +48,9 @@ pub enum Action {
     WriteRecord { sector: u8, record: Record },
     /// `c6rom::Job::Write` of a recovery part (FLASH_BEGIN erases it), its ROM MD5 checked. Answer `Event::Done`.
     WritePart(Part),
+    /// The stage rewritten in `c6rom::stage_writes` order (sector 0 blanked first, written last), each write's ROM MD5
+    /// checked: from the recovery bundle (`rescue`) or from the full image the install brought. Answer `Event::Done`.
+    WriteStage { part: Part, rescue: bool },
     /// A selector record naming `slot` (TRIAL or GOOD), into the sector not in use with the next seq
     /// (`c6sel::next_write` over this session's `ReadSelector`), its ROM MD5 checked. Answer `Event::Done`.
     WriteSelector { slot: u8, trial: bool },
@@ -67,6 +70,7 @@ impl Action {
             self,
             Action::WriteRecord { .. }
                 | Action::WritePart(_)
+                | Action::WriteStage { .. }
                 | Action::WriteSelector { .. }
                 | Action::Stream(_)
                 | Action::Hold
@@ -276,6 +280,11 @@ enum Phase {
     UpStage,
     UpStageRescue,
     UpWrite,
+    UpStageRecord,
+    UpStageWrite,
+    UpStageMd5,
+    UpOwnMd5,
+    UpStageClear,
     UpRelease,
 }
 
@@ -314,6 +323,8 @@ pub struct Manager {
     up_repair: bool,
     /// The repair's own stream began: the working slot is erased by this install (not by the boot's session).
     up_erased: bool,
+    /// The install rewrites the stage after the kernel: the C6's is neither the new pair's nor the recovery bundle's.
+    up_stage: bool,
     diag: Diag,
 }
 
@@ -368,6 +379,7 @@ impl Manager {
             up: None,
             up_repair: false,
             up_erased: false,
+            up_stage: false,
             diag,
         }
     }
@@ -461,7 +473,12 @@ impl Manager {
             (Phase::UpSel, Event::Selector(r)) => self.on_up_sel(r),
             (Phase::UpStage, Event::Md5(r)) => self.on_up_stage(r, false),
             (Phase::UpStageRescue, Event::Md5(r)) => self.on_up_stage(r, true),
-            (Phase::UpWrite, Event::Done(r)) => self.up_end(r),
+            (Phase::UpWrite, Event::Done(r)) => self.on_up_write(r),
+            (Phase::UpStageRecord, Event::Record(ok)) => self.on_up_stage_record(ok),
+            (Phase::UpStageWrite, Event::Done(r)) => self.on_up_stage_write(r),
+            (Phase::UpStageMd5, Event::Md5(r)) => self.on_up_stage_md5(r),
+            (Phase::UpOwnMd5, Event::Md5(r)) => self.on_up_own_md5(r),
+            (Phase::UpStageClear, Event::Record(ok)) => self.on_up_stage_clear(ok),
             (Phase::UpRelease, Event::Released) => self.go(Phase::ConfirmHello(self.diag.via), Action::Hello),
             _ => {
                 debug_assert!(false, "c6mgr: {ev:?} does not answer {:?}", self.pending);
@@ -796,7 +813,7 @@ impl Manager {
             self.erased = true;
             self.verified &= !bit;
             let a = match (bit, rescue) {
-                (STAGE, Some(r)) => Action::WritePart(r.stage),
+                (STAGE, Some(r)) => Action::WriteStage { part: r.stage, rescue: true },
                 (KERNEL, Some(r)) => Action::WritePart(r.kernel),
                 (SEL, _) => Action::WriteSelector { slot: t.slot, trial: self.p4_trial },
                 _ => return self.try_failed("no_rescue"),
@@ -1025,6 +1042,7 @@ pub trait Edges {
     fn check_rescue(&mut self, stage: bool, kernel: bool) -> Result<(), &'static str>;
     fn write_record(&mut self, sector: u8, record: &Record) -> bool;
     fn write_part(&mut self, part: Part) -> Result<(), &'static str>;
+    fn write_stage(&mut self, part: Part, rescue: bool) -> Result<(), &'static str>;
     fn write_selector(&mut self, slot: u8, trial: bool) -> Result<(), &'static str>;
     fn stream(&mut self, part: Part) -> Result<(), &'static str>;
     fn hold(&mut self);
@@ -1045,6 +1063,7 @@ pub fn exec(e: &mut impl Edges, a: Action) -> Option<Event> {
         Action::CheckRescue { stage, kernel } => Event::Parts(e.check_rescue(stage, kernel)),
         Action::WriteRecord { sector, record } => Event::Record(e.write_record(sector, &record)),
         Action::WritePart(p) => Event::Done(e.write_part(p)),
+        Action::WriteStage { part, rescue } => Event::Done(e.write_stage(part, rescue)),
         Action::WriteSelector { slot, trial } => Event::Done(e.write_selector(slot, trial)),
         Action::Stream(p) => Event::Done(e.stream(p)),
         Action::Hold => {

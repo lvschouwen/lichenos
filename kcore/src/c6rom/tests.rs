@@ -1072,3 +1072,10 @@ fn drive_once(s: &mut Session, rom: &mut Fake, now: &mut u64, io: &mut dyn Io) -
     *now += 1000;
     p
 }
+
+/// #734: a stage is rewritten with sector 0 blanked first and written last; a stage of one sector has no body.
+#[test]
+fn a_stage_is_rewritten_header_last() {
+    assert_eq!(stage_writes(0x3F00), [(0, 0x1000, true), (0x1000, 0x2F00, false), (0, 0x1000, false)]);
+    assert_eq!(stage_writes(0x800), [(0, 0x1000, true), (0x1000, 0, false), (0, 0x800, false)]);
+}

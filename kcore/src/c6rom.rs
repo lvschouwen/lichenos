@@ -19,7 +19,7 @@
 
 mod part;
 mod wire;
-pub use part::{crc32, Part, PartCheck, Streamed, Verified};
+pub use part::{crc32, stage_writes, Part, PartCheck, Streamed, Verified};
 pub use wire::*;
 use wire::{in_flash, seal_flash_data, DATA_HDR, HDR, ROM_INVALID_RECV_MSG};
 
