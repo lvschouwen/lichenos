@@ -131,6 +131,11 @@ fn command(line: &str) {
     if line.starts_with("fs ") {
         return fs(line);
     }
+    // #640: the app publishers' trust store
+    #[cfg(feature = "blk")]
+    if lichen_kcore::pkgcmd::is_pkg(line) {
+        return crate::prod::jobcmd::pkg_word(line);
+    }
     if setcmd::is_time(line) {
         return time(line);
     }

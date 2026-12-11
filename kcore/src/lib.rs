@@ -56,6 +56,7 @@ pub mod p4up;
 pub mod p4upcmd;
 pub mod palloc;
 pub mod perf;
+pub mod pkgcmd;
 pub mod pma;
 pub mod pmp;
 pub mod power;

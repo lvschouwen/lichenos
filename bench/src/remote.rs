@@ -180,6 +180,7 @@ pub fn send_word_ok(w: &str) -> bool {
         Some("c6up") => return c6up_word_ok(w),
         Some("setting") => return setting_word_ok(w),
         Some("p4up") => return p4up_word_ok(w),
+        Some("pkg") => return pkg_word_ok(w),
         Some("time") if w.contains('=') => return time_caps_ok(w),
         _ => {}
     }
@@ -266,6 +267,18 @@ pub fn p4up_word_ok(w: &str) -> bool {
         }
         ["p4up", "sd", p] | ["p4up", "c6", "sd", p] => fs_word_ok(&format!("fs sum {p}")),
         ["p4up", "upload", n] | ["p4up", "c6", "upload", n] => digits(n),
+        _ => false,
+    }
+}
+
+/// An app publisher word (#640, a sys-dev image; capture.py PKG_WORD: keep both equal): `pkg list`, `pkg clear`, `pkg add <64
+/// lowercase hex>` (an Ed25519 public key) and `pkg remove <16 lowercase hex>` (a publisher id).
+pub fn pkg_word_ok(w: &str) -> bool {
+    let hex = |h: &str, n: usize| h.len() == n && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    match w.split(' ').collect::<Vec<_>>()[..] {
+        ["pkg", "list" | "clear"] => true,
+        ["pkg", "add", k] => hex(k, 64),
+        ["pkg", "remove", i] => hex(i, 16),
         _ => false,
     }
 }
@@ -925,6 +938,25 @@ mod tests {
             ready_secs: 0,
             send: Vec::new(),
             reply_secs: 3,
+        }
+    }
+
+    #[test]
+    fn the_pkg_words_are_publisher_words_only() {
+        let key = "ab".repeat(32);
+        for ok in ["pkg list", "pkg clear", &format!("pkg add {key}"), "pkg remove 0123456789abcdef"] {
+            assert!(pkg_word_ok(ok) && send_word_ok(ok), "{ok}");
+        }
+        for bad in [
+            "pkg",
+            "pkg add",
+            "pkg add ab",
+            &format!("pkg add {}", key.to_uppercase()),
+            "pkg remove 01",
+            "pkg trust x",
+            "pkg list now",
+        ] {
+            assert!(!pkg_word_ok(bad) && !send_word_ok(bad), "{bad}");
         }
     }
 }

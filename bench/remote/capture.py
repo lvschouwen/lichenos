@@ -93,6 +93,8 @@ C6UP_WANT = re.compile(r"c6up want off=([0-9]{1,8}) len=([0-9]{1,7})")
 # the first is sent as `p4up usb` and the windows the badge asks for (`p4up want`), the second as `p4up c6 usb <len>`.
 P4UP_WORD = re.compile(r"p4up (put (?:[0-9a-f]{2}){1,40}|verify|clear|abort|status|sd [^ ]+|c6 sd [^ ]+"
                        r"|upload [1-9][0-9]{0,6}|c6 upload [1-9][0-9]{0,6})")
+# The app publisher words (#640, remote.rs pkg_word_ok: keep both equal)
+PKG_WORD = re.compile(r"pkg (list|clear|add [0-9a-f]{64}|remove [0-9a-f]{16})")
 P4UP_WANT = re.compile(r"p4up want off=([0-9]{1,8}) len=([0-9]{1,7})")
 UPLOAD_WORDS = ("fs upload ", "c6up upload", "p4up upload ", "p4up c6 upload ")
 # how long the helper waits for a piece's write, a window's request or the install's end: a ROM entry, the clearing of the
@@ -114,6 +116,8 @@ def word_ok(w):
         return SETTING_WORD.fullmatch(w) is not None
     if first == "time" and "=" in w:
         return TIME_CAPS_WORD.fullmatch(w) is not None
+    if first == "pkg":
+        return PKG_WORD.fullmatch(w) is not None
     if first == "p4up":
         m = P4UP_WORD.fullmatch(w)
         if m is None:
@@ -256,7 +260,7 @@ NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "s
 # The sys-dev words (#844) likewise: `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`, `time` `time ...`,
 # and a word the console cannot parse `err reason=<x>`.
 LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "time", "fs"}
-SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting ", "time": "time ", "p4up": "p4up "}
+SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting ", "time": "time ", "p4up": "p4up ", "pkg": "pkg "}
 LINE_ERR = re.compile(r"(^| )err[ =]")
 
 # The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.

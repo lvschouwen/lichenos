@@ -274,6 +274,11 @@ expect deny "$B 734 run PORT --reset-only --send \"c6up status now\""
 expect deny "$B 734 run PORT --reset-only --send \"c6up upload /c6/x\""
 expect deny "$B 734 run PORT --reset-only --send \"c6up sd /a;ver\""
 expect deny "$B 734 run PORT --reset-only --send \"fs append 4 /a\""
+# #640: the app publisher words
+expect pass "$B 640 run PORT --reset-only --send \"pkg list\" --send \"pkg add 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\" --send \"pkg remove 0011223344556677\" --send \"pkg clear\""
+expect deny "$B 640 run PORT --reset-only --send \"pkg add 00\""
+expect deny "$B 640 run PORT --reset-only --send \"pkg add 00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff\""
+expect deny "$B 640 run PORT --reset-only --send \"pkg list; ls\""
 # #861: the P4 slot update words; `p4up usb` and `p4up c6 usb` are the helper's own lines
 expect pass "$B 861 run PORT --reset-only --send \"p4up put 4c53554d0101040003000000\" --send \"p4up verify\" --send \"p4up status\" --send \"p4up sd /up/kernel.slot.bin\" --send \"p4up c6 sd /up/fw.c6img\""
 expect pass "$B 861 run PORT --reset-only --upload $slot/c6.bin --send \"p4up upload 1869380\" --send \"p4up c6 upload 1869380\""

@@ -1168,6 +1168,14 @@ class P4UpTests(unittest.TestCase):
         self.assertIn("--- reply p4up upload 100 err", out)
         self.assertEqual(dev.written, b"p4up usb\r\n", "no data line after the refusal")
 
+    def test_the_pkg_words_have_their_own_grammar(self):
+        key = "ab" * 32
+        for ok in ("pkg list", "pkg clear", f"pkg add {key}", "pkg remove " + "0f" * 8):
+            self.assertTrue(capture.word_ok(ok), ok)
+            self.assertLessEqual(len(ok), 96)
+        for bad in ("pkg", "pkg add", "pkg add abc", f"pkg add {key.upper()}", f"pkg add {key}00", "pkg remove 00", "pkg trust", "pkg list x"):
+            self.assertFalse(capture.word_ok(bad), bad)
+
     def test_the_p4up_words_have_their_own_grammar(self):
         put = "p4up put " + "ab" * 40
         for ok in (put, "p4up put 00", "p4up verify", "p4up clear", "p4up abort", "p4up status", "p4up sd /up/k.slot.bin",

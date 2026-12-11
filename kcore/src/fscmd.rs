@@ -52,6 +52,23 @@ pub fn app_image(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
+/// The id when `path` is where a signed app package is uploaded (`/apps/<id>/app.pkg`, #640): its checked ELF is what
+/// lands as `/apps/<id>/app.elf`.
+pub fn app_package(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/apps/")?.strip_suffix("/app.pkg")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// `/apps/<id>/app.elf` into `out`; its length, None when it does not fit a job path.
+pub fn elf_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
+    let mut n = 0;
+    for part in ["/apps/", id, "/app.elf"] {
+        out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
+        n += part.len();
+    }
+    Some(n)
+}
+
 /// Whether `line` is a storage dev command (well formed or not).
 pub fn is_fs(line: &str) -> bool {
     matches!(line.split(' ').next(), Some("fs"))
@@ -222,6 +239,15 @@ mod tests {
 
     #[test]
     fn only_an_installed_image_path_names_an_app() {
+        let mut out = [0u8; JOB_PATH_MAX];
+        let n = elf_path("hello", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/apps/hello/app.elf");
+        assert_eq!(app_image(core::str::from_utf8(&out[..n]).unwrap()), Some("hello"));
+        assert_eq!(elf_path(&"x".repeat(JOB_PATH_MAX), &mut out), None);
+        assert_eq!(app_package("/apps/hello/app.pkg"), Some("hello"));
+        for other in ["/apps/app.pkg", "/apps//app.pkg", "/apps/a/b/app.pkg", "/apps/a/app.elf", "/data/a/app.pkg"] {
+            assert_eq!(app_package(other), None, "{other}");
+        }
         assert_eq!(app_image("/apps/hello/app.elf"), Some("hello"));
         for other in ["/apps/app.elf", "/apps//app.elf", "/apps/a/b/app.elf", "/apps/a/app.elf.new", "/data/a/app.elf"]
         {

@@ -94,6 +94,9 @@ if [ -n "$agent_id" ]; then
     # Whole quoted value only; capture.py and remote.rs own the grammar
     p4upre=' --send "p4up (put ([0-9a-f]{2}){1,40}|verify|clear|abort|status|upload [1-9][0-9]{0,6}|c6 upload [1-9][0-9]{0,6}|(c6 )?sd (/[a-z0-9._-]+)+)" '
     while [[ $wcmd =~ $p4upre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #640: the app publisher trust words of the sys-dev images (a public key or an id as lowercase hex; never on air)
+    pkgre=' --send "pkg (list|clear|add [0-9a-f]{64}|remove [0-9a-f]{16})" '
+    while [[ $wcmd =~ $pkgre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
     # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air
     kk='(esc|square|triangle|cross|circle|cloud|diamond|backspace|tab|fn|shift|left|down|right|up|enter|space|[a-z0-9]|k([1-9]|[1-7][0-9]|80))'

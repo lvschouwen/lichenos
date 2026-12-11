@@ -223,6 +223,18 @@ impl Ingress {
         Ok(self.got)
     }
 
+    /// A committed upload becomes another file (#640: a verified package's ELF replaces the package): the same job, the
+    /// bytes at the start of staging now `len` long, written to `path`. Only before fs takes the job.
+    pub fn retarget(&mut self, path: &str, len: u32) -> Result<(), Refusal> {
+        if self.phase != Phase::Pending || self.job != Job::Put {
+            return Err(Refusal::Order);
+        }
+        let slot = self.path.get_mut(..path.len()).ok_or(Refusal::Path)?;
+        slot.copy_from_slice(path.as_bytes());
+        (self.path_len, self.arg, self.got, self.got_max) = (path.len() as u8, len, len, len);
+        Ok(())
+    }
+
     /// The path of the current job (what a source's validation looks at before fs takes it).
     pub fn path(&self) -> &str {
         core::str::from_utf8(&self.path[..self.path_len as usize]).unwrap_or("")
@@ -445,5 +457,21 @@ mod tests {
         q.request_load("/apps/b/app.elf").unwrap();
         q.take();
         assert_eq!((q.done(false), q.held()), (Some(Job::Load), None), "a failed load holds nothing");
+    }
+
+    /// #640: a committed package upload becomes the ELF inside it, at the same staging start, under another path.
+    #[test]
+    fn a_committed_put_can_be_retargeted_once_and_only_while_pending() {
+        let mut q = Ingress::new();
+        let mut staging = [0u8; 64];
+        q.begin_put(10, staging.len(), "/apps/a/app.pkg").unwrap();
+        assert_eq!(q.retarget("/apps/a/app.elf", 4), Err(Refusal::Order), "not committed yet");
+        q.push(&mut staging, &[7; 10]).unwrap();
+        let digest = [1u8; 32];
+        q.commit(&staging, &digest, |_| digest).unwrap();
+        q.retarget("/apps/a/app.elf", 4).unwrap();
+        assert_eq!(q.path(), "/apps/a/app.elf");
+        assert_eq!(q.take(), (Job::Put, 4, "/apps/a/app.elf"));
+        assert_eq!(q.retarget("/apps/a/app.elf", 4), Err(Refusal::Order), "fs has it now");
     }
 }

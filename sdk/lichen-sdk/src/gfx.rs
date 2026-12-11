@@ -247,7 +247,7 @@ impl PanelPixels<'_> {
     /// The destination range `[from, to)` of a source run of `n` pixels at offset `at` scaled by `scale`, clipped to
     /// `0..limit`; None when nothing of it is inside.
     fn span(at: i64, n: usize, scale: usize, limit: usize) -> Option<(usize, usize)> {
-        let len = n.saturating_mul(scale).min(1 << 40) as i64;
+        let len = n.saturating_mul(scale).min(u32::MAX as usize) as i64;
         let (a, b) = (at, at + len);
         let (a, b) = (a.max(0), b.min(limit as i64));
         (a < b).then_some((a as usize, b as usize))

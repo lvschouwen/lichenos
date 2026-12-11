@@ -230,3 +230,19 @@ fn the_install_check_loads_the_elf_under_the_signed_name() {
         Err(Error::BadSignature)
     );
 }
+
+#[test]
+fn the_install_span_names_the_elf_the_signer_and_the_id() {
+    let kp = pair(1);
+    let s = store(&[&kp]);
+    let pkg = package(&kp);
+    let span = install_span(&pkg, "hello", &s, 2).unwrap();
+    assert_eq!(&pkg[span.elf_offset..span.elf_offset + span.elf_len], ELF);
+    assert_eq!(span.publisher, publisher_id(&pubkey(&kp)));
+    // uploaded under another id, from another publisher, or damaged: refused, with the reason
+    assert_eq!(install_span(&pkg, "other", &s, 2), Err(Error::NameMismatch));
+    assert_eq!(install_span(&pkg, "hello", &TrustStore::new(), 2), Err(Error::UnknownPublisher));
+    let mut bad = pkg.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(install_span(&bad, "hello", &s, 2), Err(Error::HashMismatch));
+}

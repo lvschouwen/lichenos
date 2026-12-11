@@ -196,6 +196,26 @@ pub fn verify_signature<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32) -> Resu
     Ok(Verified { manifest: m, elf })
 }
 
+/// Where the install's ELF is in the package bytes, and who signed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Install {
+    pub elf_offset: usize,
+    pub elf_len: usize,
+    pub publisher: [u8; ID_LEN],
+}
+
+/// The install gate for `pkg` uploaded as `/apps/<id>/app.pkg` (#640): signed by a publisher in `store`, its hash and ABI
+/// right, and named `id` (the id is the app's identity, never taken from the file's name alone). The ELF's own admission
+/// (`elf::load_installed`) is the install's next check, the one every launch makes.
+pub fn install_span(pkg: &[u8], id: &str, store: &TrustStore, abi: u32) -> Result<Install, Error> {
+    let v = verify_signature(pkg, store, abi)?;
+    if v.manifest().name != id {
+        return Err(Error::NameMismatch);
+    }
+    let elf_len = v.elf().len();
+    Ok(Install { elf_offset: pkg.len() - elf_len, elf_len, publisher: v.manifest().publisher })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
     Full,

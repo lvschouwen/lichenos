@@ -149,6 +149,7 @@ pub fn send_allowed(w: &str) -> bool {
         // the C6 bundle of the `--upload` file (expanded with `--p4-len`; a step that has `upload = true`), and the
         // other update words as the allowlist has them
         ["p4up", "manifest" | "upload"] | ["p4up", "c6", "upload"] => true,
+        ["pkg", ..] => crate::remote::pkg_word_ok(w),
         ["p4up", ..] => {
             !matches!(t.as_slice(), ["p4up", "upload", _] | ["p4up", "c6", "upload", _])
                 && crate::remote::p4up_word_ok(w)

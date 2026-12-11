@@ -73,3 +73,14 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
   whoever signed it. The store never decides firmware trust.
 - Keys in the P4 stage's read-only flash instead of a kernel constant stay deferred until slot 0 is filled; so does revisiting
   the erase-before-hash behaviour of the C6 image before network ingress.
+
+## Installing a signed app package (#640, #875): the dev console
+On a `sys-dev` image the publisher trust store is the console's: `pkg list`, `pkg add <64 hex>` (an Ed25519 public key),
+`pkg remove <16 hex>` (the publisher id `lichen-pack publisher-id` prints) and `pkg clear`. The store is in memory (until
+reboot). `fs put /apps/<id>/app.pkg` (an upload of `lichen-pack package`'s output) is then checked at `fs commit`: the signature
+of a trusted publisher, the ELF hash, the ABI, and the signed name equal to `<id>` (`apppkg::install_span`); a refusal is named
+(`pkg_unknown_publisher`, `pkg_sig_bad`, `pkg_name`, `pkg_hash`, `pkg_too_new`, `pkg_format`) and nothing reaches the card. What
+is written is the ELF, as `/apps/<id>/app.elf`, after the launch's own admission (place, window, manifest, name). An unsigned
+`fs put /apps/<id>/app.elf` still works on a sys-dev image (the development badge); the released OS has no `fs` words, and its
+updater installs through `apppkg::verify` only. Not done: the store on the card or in a system place (the user's choice), and a
+UI to manage it.
