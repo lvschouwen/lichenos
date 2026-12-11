@@ -43,7 +43,7 @@ rowflags=' --require '
 rowid_re='^[a-z0-9_]+(\.[a-z0-9_-]+)+$'
 # the --send words that hold a dot or a slash (#850): a console line, never a file. Only these exact shapes; any other
 # value after --send keeps the path rule
-send_re='^(setting (get [A-Za-z0-9._-]{1,32}|set [A-Za-z0-9._-]{1,32} [A-Za-z0-9._-]{1,64})( caps=0x[0-9a-fA-F]{1,8})?|fs (sum|upload|rm) /[a-z0-9._/-]{1,79})$'
+send_re='^(setting (get [A-Za-z0-9._-]{1,32}|set [A-Za-z0-9._-]{1,32} [A-Za-z0-9._-]{1,64})( caps=0x[0-9a-fA-F]{1,8})?|(fs (sum|upload|rm)|c6up sd) /[a-z0-9._/-]{1,79})$'
 
 usage() { sed -n '6,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 refuse() { echo "agent-bench: refused: $*" >&2; exit 3; }

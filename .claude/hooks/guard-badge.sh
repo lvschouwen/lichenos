@@ -85,6 +85,10 @@ if [ -n "$agent_id" ]; then
     # air, compiled out of prod. Whole quoted value only; capture.py and remote.rs own the path rules
     fsre=' --send "fs (check( deep)?|abort|(format|wipe) (blank|foreign|corrupt)|format ok|(sum|upload|rm) (/[a-z0-9._-]+)+)" '
     while [[ $wcmd =~ $fsre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #734 (owner 12-11, P0): the C6 install words of the sys-dev images; they write the C6's inactive slot, never on air.
+    # `c6up usb <len>` is the capture helper's own line, never a --send word. Whole quoted value only
+    c6upre=' --send "c6up (status|abort|upload|sd (/[a-z0-9._-]+)+)" '
+    while [[ $wcmd =~ $c6upre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
     # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air
     kk='(esc|square|triangle|cross|circle|cloud|diamond|backspace|tab|fn|shift|left|down|right|up|enter|space|[a-z0-9]|k([1-9]|[1-7][0-9]|80))'

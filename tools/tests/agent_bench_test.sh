@@ -103,6 +103,8 @@ check 0 "--send setting key" 726 run PORT --reset-only --send "setting get displ
 has "--send setting get display.brightness"
 check 0 "--send storage path" 726 run PORT --reset-only --send "fs sum /sys/a.bin"; has "--send fs sum /sys/a.bin"
 check 0 "--send storage remove" 726 run PORT --reset-only --send "fs rm /apps/hello/app.elf"; has "--send fs rm /apps/hello/app.elf"
+check 0 "--send C6 bundle on the card" 726 run PORT --reset-only --send "c6up sd /c6/fw.c6img"; has "--send c6up sd /c6/fw.c6img"
+check 0 "--send C6 words without a path" 726 run PORT --reset-only --send "c6up upload" --send "c6up status"; has "--send c6up upload --send c6up status"
 check 3 "--send other path" 726 run PORT --reset-only --send /etc/x.y; has outside
 check 0 "--send setting with a slash is a path" 726 run PORT --send "setting get a/b"; has "--send $tmp/setting get a/b"
 check 0 "setting words without --send are paths" 726 run PORT --log "setting get a.b"; has "--log $tmp/setting get a.b"
