@@ -6,7 +6,7 @@ refuse before any erase, for `lichen-bench scenario update-refused --manifest <f
 
 Writes into D: good.bin, bad-signature.bin (one signature bit flipped), bad-manifest.bin (one manifest bit flipped),
 wrong-key.bin (a throwaway key's signature under the dev key id), truncated.bin, old-version.bin (version 0, below any
-installed one), hash-mismatch.bin (signed over a copy of the slot image with one byte changed: the signature holds, the
+installed one), wrong-version.bin (signed as a version the image does not carry), hash-mismatch.bin (signed over a copy of the slot image with one byte changed: the signature holds, the
 bytes uploaded do not match). The seed file (the dev seed, outside the repository) is read, never printed.
 """
 import argparse
@@ -47,6 +47,8 @@ def build(seed, key_id, version, link, p4, c6, stage):
         "wrong-key.bin": signed(other, m),
         "truncated.bin": good[: len(m) - 9],
         "old-version.bin": signed(seed, manifest(key_id, link, 0, 0, p4, c6, stage)),
+        # signed as another version than the image carries (#886): the badge must refuse it after the write
+        "wrong-version.bin": signed(seed, manifest(key_id, link, version + 1, 0, p4, c6, stage)),
         "hash-mismatch.bin": signed(seed, manifest(key_id, link, version, 0, flipped_p4, c6, stage)),
     }
 
@@ -55,7 +57,7 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("--seed-file", required=True)
     a.add_argument("--key-id", type=int, default=1)
-    a.add_argument("--version", type=int, required=True)
+    a.add_argument("--version", type=int, help="default: the version compiled into the --p4 image")
     a.add_argument("--link-major", type=int, required=True)
     for n in ("p4", "c6", "stage"):
         a.add_argument("--" + n, required=True)
@@ -63,7 +65,9 @@ def main():
     o = a.parse_args()
     seed = bytes.fromhex(open(o.seed_file).read().strip())
     read = lambda p: open(p, "rb").read()  # noqa: E731
-    files = build(seed, o.key_id, o.version, o.link_major, read(o.p4), read(o.c6), read(o.stage))
+    p4 = read(o.p4)
+    version = o.version if o.version is not None else sign_update.find_version(p4)
+    files = build(seed, o.key_id, version, o.link_major, p4, read(o.c6), read(o.stage))
     os.makedirs(o.out_dir, exist_ok=True)
     for name, data in files.items():
         with open(os.path.join(o.out_dir, name), "wb") as f:

@@ -252,3 +252,111 @@ fn a_signature_of_another_domain_never_verifies() {
     let app = crate::sigdomain::tagged(Domain::App, &m, &mut buf).unwrap();
     assert_eq!(verify(&m, &*kp.sk.sign(app, None), &keys(), 0), Err(Error::BadSignature));
 }
+
+/// The group order L, little endian.
+const L: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+];
+
+fn add_l(s: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut carry = 0u16;
+    for i in 0..32 {
+        let v = u16::from(s[i]) + u16::from(L[i]) + carry;
+        out[i] = v as u8;
+        carry = v >> 8;
+    }
+    out
+}
+
+#[test]
+fn a_non_canonical_s_is_refused() {
+    // S + L verifies the same equation (L is the group order) but is a second encoding of one signature: strict
+    // verification refuses it, so a signature cannot be re-encoded into another valid blob
+    let m = manifest(&OK);
+    let good = sign(&pair(1), &m);
+    assert!(verify(&m, &good, &keys(), 0).is_ok());
+    let mut bad = good.clone();
+    bad[32..].copy_from_slice(&add_l(&good[32..]));
+    assert_eq!(verify(&m, &bad, &keys(), 0), Err(Error::BadSignature));
+}
+
+#[test]
+fn a_small_order_key_never_verifies_a_forgery() {
+    // the identity point as the key with R = identity and S = 0 satisfies the equation for every message under a lax
+    // verifier; so do the other low-order points. A trusted slot holding one must still verify nothing.
+    let m = manifest(&OK);
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    // y = -1 (order 2) and the order-4 point (y = 0)
+    let mut minus_one = [0xffu8; 32];
+    minus_one[0] = 0xec;
+    minus_one[31] = 0x7f;
+    let order4 = [0u8; 32];
+    for point in [identity, minus_one, order4] {
+        let mut forged = [0u8; 64];
+        forged[..32].copy_from_slice(&point);
+        let keys: TrustedKeys = [Some(FirmwareKey(point)), None];
+        assert!(verify(&m, &forged, &keys, 0).is_err(), "low-order key {point:02x?}");
+    }
+}
+
+#[test]
+fn a_stream_in_order_matches_and_any_repeat_or_gap_poisons_it() {
+    let data: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+    let want = Image { len: 300, sha256: Sha256::digest(&data).into() };
+    let run = |blocks: &[(u32, &[u8])]| {
+        let mut c = StreamCheck::new(want);
+        for (o, b) in blocks {
+            c.feed(*o, b);
+        }
+        c.finish()
+    };
+    assert_eq!(run(&[(0, &data[..100]), (100, &data[100..])]), Ok(()));
+    // a retried block (even with the same bytes), a gap, a block out of order: all fail
+    assert_eq!(run(&[(0, &data[..100]), (0, &data[..100]), (100, &data[100..])]), Err(Error::HashMismatch));
+    assert_eq!(run(&[(0, &data[..100]), (150, &data[150..])]), Err(Error::HashMismatch));
+    assert_eq!(run(&[(100, &data[100..]), (0, &data[..100])]), Err(Error::HashMismatch));
+    // different bytes under a repeated offset do not slip in
+    let mut other = data[..100].to_vec();
+    other[3] ^= 1;
+    assert_eq!(run(&[(0, &data[..100]), (0, &other), (100, &data[100..])]), Err(Error::HashMismatch));
+    // short, and once poisoned always poisoned
+    assert_eq!(run(&[(0, &data[..100])]), Err(Error::HashMismatch));
+}
+
+#[test]
+fn the_version_record_is_found_once_across_any_chunking() {
+    let mut img: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
+    img.splice(400..400, version_record(7));
+    assert_eq!(find_version(&img), Ok(7));
+    for size in [1, 5, 23, 24, 25, 100, 399, 1024] {
+        let mut s = VersionScan::new();
+        for c in img.chunks(size) {
+            s.feed(c);
+        }
+        assert_eq!(s.finish(), Ok(7), "chunks of {size}");
+    }
+    // none, a stray tag without the complement, and two records (even equal ones)
+    assert_eq!(find_version(&[0u8; 100]), Err(VersionError::None));
+    let mut stray = Vec::from(&version_record(7)[..16]);
+    stray.extend_from_slice(&[1; 8]);
+    assert_eq!(find_version(&stray), Err(VersionError::None));
+    let mut two = img.clone();
+    two.extend(version_record(7));
+    assert_eq!(find_version(&two), Err(VersionError::Ambiguous));
+    let mut two = img.clone();
+    two.extend(version_record(8));
+    assert_eq!(find_version(&two), Err(VersionError::Ambiguous));
+    assert_eq!(version_record(IMAGE_VERSION)[16..20], IMAGE_VERSION.to_le_bytes());
+}
+
+#[test]
+fn the_signed_version_must_be_the_compiled_one() {
+    let m = manifest(&OK); // version 10
+    let v = verify(&m, &sign(&pair(1), &m), &keys(), 0).unwrap();
+    assert_eq!(v.check_image_version(10), Ok(()));
+    // an image compiled as 1 signed as 10 would accept any older manifest once installed
+    assert_eq!(v.check_image_version(1), Err(Error::VersionMismatch));
+}

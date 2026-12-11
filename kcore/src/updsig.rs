@@ -53,6 +53,8 @@ pub enum Error {
     TooOld,
     /// An image's length or SHA-256 differs from the signed one.
     HashMismatch,
+    /// The version the manifest signs is not the one compiled into the P4 image.
+    VersionMismatch,
 }
 
 impl Error {
@@ -66,6 +68,7 @@ impl Error {
             Error::Rollback => "sig_rollback",
             Error::TooOld => "sig_too_old",
             Error::HashMismatch => "sig_hash",
+            Error::VersionMismatch => "sig_version",
         }
     }
 }
@@ -109,6 +112,14 @@ impl Verified {
     }
     pub fn version(&self) -> u32 {
         self.version
+    }
+    /// Whether the version compiled into the P4 image (`find_version` of it) is the signed one (#886).
+    pub fn check_image_version(&self, compiled: u32) -> Result<(), Error> {
+        if compiled == self.version {
+            Ok(())
+        } else {
+            Err(Error::VersionMismatch)
+        }
     }
     /// What the P4 slot writer checks the read-back against.
     pub fn p4_expect(&self) -> Expect {
@@ -191,6 +202,154 @@ impl ImageCheck {
         let len = u32::try_from(self.len).map_err(|_| Error::HashMismatch)?;
         let got: [u8; 32] = self.sha.finalize().into();
         self.want.matches(len, &got)
+    }
+}
+
+/// `ImageCheck` for a stream whose blocks arrive with their offsets (a ROM write's source): only the next block in order
+/// is hashed. A block at any other offset (a retried write, a gap) poisons the check, so `finish` fails: skipping a
+/// repeat would let different bytes through under the first one's hash (review L1, #886).
+pub struct StreamCheck {
+    inner: ImageCheck,
+    pos: u32,
+    poisoned: bool,
+}
+
+impl StreamCheck {
+    pub fn new(want: Image) -> Self {
+        Self { inner: ImageCheck::new(want), pos: 0, poisoned: false }
+    }
+    pub fn feed(&mut self, offset: u32, bytes: &[u8]) {
+        match self.pos.checked_add(bytes.len() as u32) {
+            Some(end) if offset == self.pos && !self.poisoned => {
+                self.inner.update(bytes);
+                self.pos = end;
+            }
+            _ => self.poisoned = true,
+        }
+    }
+    pub fn finish(self) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::HashMismatch);
+        }
+        self.inner.finish()
+    }
+}
+
+// ---- the version the image carries (#886) ----
+
+/// The version this kernel is built as: what `INSTALLED_VERSION` is, and what a signed manifest for this image must say.
+/// Raised by hand with each release the signer can name; `tools/sign_update.py` reads it back out of the image, so the
+/// signed version cannot differ from the compiled one (a lower compiled version would accept any older manifest, and a
+/// higher signed one would hide that).
+pub const IMAGE_VERSION: u32 = 1;
+const VERSION_TAG: [u8; 16] = *b"lichen-fw-ver-v1";
+/// The record the kernel image carries: tag, the version, its bitwise complement (a stray copy of the tag followed by
+/// other bytes is no record).
+pub const VERSION_RECORD_LEN: usize = 24;
+
+pub const fn version_record(v: u32) -> [u8; VERSION_RECORD_LEN] {
+    let (a, b) = (v.to_le_bytes(), (!v).to_le_bytes());
+    let mut r = [0u8; VERSION_RECORD_LEN];
+    let mut i = 0;
+    while i < 16 {
+        r[i] = VERSION_TAG[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 4 {
+        r[16 + j] = a[j];
+        r[20 + j] = b[j];
+        j += 1;
+    }
+    r
+}
+
+fn record_at(b: &[u8]) -> Option<u32> {
+    let r = b.get(..VERSION_RECORD_LEN)?;
+    if r[..16] != VERSION_TAG {
+        return None;
+    }
+    let v = u32::from_le_bytes([r[16], r[17], r[18], r[19]]);
+    (r[20..24] == (!v).to_le_bytes()).then_some(v)
+}
+
+/// The version of the one valid record in `image`: none, or two (of any value), is an error.
+pub fn find_version(image: &[u8]) -> Result<u32, VersionError> {
+    let mut s = VersionScan::new();
+    s.feed(image);
+    s.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionError {
+    None,
+    Ambiguous,
+}
+
+impl VersionError {
+    pub const fn name(self) -> &'static str {
+        match self {
+            VersionError::None => "no_version",
+            VersionError::Ambiguous => "version_ambiguous",
+        }
+    }
+}
+
+/// `find_version` over chunks of an image read from flash (a record may straddle two chunks).
+pub struct VersionScan {
+    tail: [u8; VERSION_RECORD_LEN - 1],
+    have: usize,
+    found: Option<u32>,
+    count: u32,
+}
+
+impl VersionScan {
+    pub const fn new() -> Self {
+        Self { tail: [0; VERSION_RECORD_LEN - 1], have: 0, found: None, count: 0 }
+    }
+    fn hit(&mut self, v: u32) {
+        self.count += 1;
+        self.found = Some(v);
+    }
+    pub fn feed(&mut self, chunk: &[u8]) {
+        // records starting in the carried tail and ending in this chunk
+        let mut head = [0u8; 2 * VERSION_RECORD_LEN];
+        let take = chunk.len().min(VERSION_RECORD_LEN - 1);
+        head[..self.have].copy_from_slice(&self.tail[..self.have]);
+        head[self.have..self.have + take].copy_from_slice(&chunk[..take]);
+        for i in 0..self.have {
+            if let Some(v) = record_at(&head[i..self.have + take]) {
+                self.hit(v);
+            }
+        }
+        // records wholly inside the chunk
+        for i in 0..chunk.len() {
+            if chunk[i] == VERSION_TAG[0] {
+                if let Some(v) = record_at(&chunk[i..]) {
+                    self.hit(v);
+                }
+            }
+        }
+        // the new tail: the last 23 bytes seen
+        let keep = (VERSION_RECORD_LEN - 1).min(self.have + chunk.len());
+        let mut nt = [0u8; VERSION_RECORD_LEN - 1];
+        let from_old = keep.saturating_sub(chunk.len());
+        nt[..from_old].copy_from_slice(&self.tail[self.have - from_old..self.have]);
+        nt[from_old..keep].copy_from_slice(&chunk[chunk.len() - (keep - from_old)..]);
+        (self.tail, self.have) = (nt, keep);
+    }
+    pub fn finish(&self) -> Result<u32, VersionError> {
+        match (self.count, self.found) {
+            (1, Some(v)) => Ok(v),
+            (0, _) => Err(VersionError::None),
+            _ => Err(VersionError::Ambiguous),
+        }
+    }
+}
+
+impl Default for VersionScan {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

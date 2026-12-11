@@ -57,13 +57,11 @@ fn store(keys: &[&KeyPair]) -> TrustStore {
 fn a_package_from_a_trusted_publisher_verifies() {
     let kp = pair(1);
     let pkg = package(&kp);
-    let v = verify(&pkg, &store(&[&kp]), 2).unwrap();
+    let v = verify_signature(&pkg, &store(&[&kp]), 2).unwrap();
     assert_eq!(v.elf(), ELF);
     let m = v.manifest();
     assert_eq!((m.name, m.version, m.title, m.min_abi), ("hello", "1.2.0", "Hello app", 2));
     assert_eq!(m.icon.len(), 128);
-    assert_eq!(v.check_elf_name("hello"), Ok(()));
-    assert_eq!(v.check_elf_name("other"), Err(Error::NameMismatch));
 }
 
 #[test]
@@ -71,10 +69,10 @@ fn several_trusted_publishers_each_verify() {
     let (a, b, c) = (pair(1), pair(2), pair(3));
     let s = store(&[&a, &b, &c]);
     for kp in [&a, &b, &c] {
-        assert!(verify(&package(kp), &s, 2).is_ok());
+        assert!(verify_signature(&package(kp), &s, 2).is_ok());
     }
     let stranger = pair(9);
-    assert_eq!(verify(&package(&stranger), &s, 2), Err(Error::UnknownPublisher));
+    assert_eq!(verify_signature(&package(&stranger), &s, 2), Err(Error::UnknownPublisher));
 }
 
 #[test]
@@ -82,8 +80,8 @@ fn removing_a_publisher_revokes_its_packages() {
     let (a, b) = (pair(1), pair(2));
     let mut s = store(&[&a, &b]);
     assert!(s.remove(&publisher_id(&pubkey(&a))));
-    assert_eq!(verify(&package(&a), &s, 2), Err(Error::UnknownPublisher));
-    assert!(verify(&package(&b), &s, 2).is_ok());
+    assert_eq!(verify_signature(&package(&a), &s, 2), Err(Error::UnknownPublisher));
+    assert!(verify_signature(&package(&b), &s, 2).is_ok());
     assert!(!s.remove(&publisher_id(&pubkey(&a))));
 }
 
@@ -92,7 +90,7 @@ fn a_package_naming_a_trusted_id_but_signed_by_another_key_is_refused() {
     let (a, evil) = (pair(1), pair(9));
     let m = manifest_for(&a, ELF, "hello"); // claims a's id
     let pkg = package_in(Domain::App, &evil, &m, ELF);
-    assert_eq!(verify(&pkg, &store(&[&a]), 2), Err(Error::BadSignature));
+    assert_eq!(verify_signature(&pkg, &store(&[&a]), 2), Err(Error::BadSignature));
 }
 
 #[test]
@@ -103,7 +101,7 @@ fn a_flipped_bit_in_the_manifest_the_signature_or_the_elf_is_refused() {
     for i in 0..pkg.len() {
         let mut bad = pkg.clone();
         bad[i] ^= 1;
-        assert!(verify(&bad, &s, 2).is_err(), "byte {i}");
+        assert!(verify_signature(&bad, &s, 2).is_err(), "byte {i}");
     }
 }
 
@@ -113,23 +111,23 @@ fn truncated_and_extended_packages_are_refused() {
     let pkg = package(&kp);
     let s = store(&[&kp]);
     for n in [0, 3, 10, 60, pkg.len() - ELF.len() - 1, pkg.len() - ELF.len(), pkg.len() - 1] {
-        assert!(verify(&pkg[..n], &s, 2).is_err(), "cut at {n}");
+        assert!(verify_signature(&pkg[..n], &s, 2).is_err(), "cut at {n}");
     }
     let mut long = pkg.clone();
     long.push(0);
-    assert_eq!(verify(&long, &s, 2), Err(Error::HashMismatch));
+    assert_eq!(verify_signature(&long, &s, 2), Err(Error::HashMismatch));
 }
 
 #[test]
 fn an_app_needing_a_newer_abi_is_refused() {
     let kp = pair(1);
     let pkg = package(&kp);
-    assert_eq!(verify(&pkg, &store(&[&kp]), 1), Err(Error::TooNew));
+    assert_eq!(verify_signature(&pkg, &store(&[&kp]), 1), Err(Error::TooNew));
 }
 
 #[test]
 fn an_empty_store_trusts_nobody() {
-    assert_eq!(verify(&package(&pair(1)), &TrustStore::new(), 2), Err(Error::UnknownPublisher));
+    assert_eq!(verify_signature(&package(&pair(1)), &TrustStore::new(), 2), Err(Error::UnknownPublisher));
 }
 
 #[test]
@@ -149,11 +147,11 @@ fn a_publisher_key_cannot_authorise_firmware_and_a_firmware_key_cannot_publish()
     assert!(updsig::verify(&m, &fw_sig, &fw_keys, 0).is_ok());
     // 2. a package signed under the firmware domain by a trusted publisher key is refused as a package
     let pkg = package_in(Domain::Firmware, &kp, &manifest_for(&kp, ELF, "hello"), ELF);
-    assert_eq!(verify(&pkg, &store(&[&kp]), 2), Err(Error::BadSignature));
+    assert_eq!(verify_signature(&pkg, &store(&[&kp]), 2), Err(Error::BadSignature));
     // 3. a firmware-only key (not in the publisher store) publishes nothing, whatever it signs
     let fw_only = pair(5);
     let pkg = package(&fw_only);
-    assert_eq!(verify(&pkg, &store(&[&kp]), 2), Err(Error::UnknownPublisher));
+    assert_eq!(verify_signature(&pkg, &store(&[&kp]), 2), Err(Error::UnknownPublisher));
 }
 
 #[test]
@@ -209,4 +207,26 @@ fn the_manifest_round_trips_and_refuses_bad_fields() {
     assert!(PkgManifest::decode(&b[..n - 1]).is_err());
     b[4] = 1; // format 1 is the ELF's manifest, not a package's
     assert!(PkgManifest::decode(&b[..n]).is_err());
+}
+
+const HELLO: &[u8] = include_bytes!("../elf/hello-place8.elf");
+
+#[test]
+fn the_install_check_loads_the_elf_under_the_signed_name() {
+    let kp = pair(1);
+    let s = store(&[&kp]);
+    let mut out = std::vec![0u8; 0x10000];
+    let sign = |name: &str, elf: &[u8]| package_in(Domain::App, &kp, &manifest_for(&kp, elf, name), elf);
+    // the fixture's own manifest names `hello`
+    let pkg = sign("hello", HELLO);
+    let v = verify(&pkg, &s, 2, &mut out).unwrap();
+    assert_eq!(v.manifest().name, "hello");
+    // a signed package under another name is refused, and so is one whose file the loader refuses
+    assert_eq!(verify(&sign("other", HELLO), &s, 2, &mut out), Err(Error::NameMismatch));
+    assert_eq!(verify(&sign("hello", ELF), &s, 2, &mut out), Err(Error::Elf));
+    // the signature is checked before the ELF is looked at
+    assert_eq!(
+        verify(&package_in(Domain::App, &pair(9), &manifest_for(&kp, HELLO, "hello"), HELLO), &s, 2, &mut out),
+        Err(Error::BadSignature)
+    );
 }

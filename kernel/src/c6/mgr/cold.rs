@@ -32,7 +32,7 @@ use lichen_kcore::c6rom::Part;
 #[cfg(feature = "sys-dev")]
 use lichen_kcore::c6upcmd::{self, C6Up};
 use lichen_kcore::ingress::Refusal;
-use lichen_kcore::updsig::{Image, ImageCheck};
+use lichen_kcore::updsig::{Image, StreamCheck};
 
 /// A USB upload that brings no byte for this long ends the install (the C6 sits in its ROM loader, dark, meanwhile).
 const UPLOAD_IDLE_US: u64 = 30_000_000;
@@ -60,17 +60,12 @@ enum Step {
 /// erase, from the bundle's first window) and the kernel part's, hashed as the stream delivers it.
 pub(in crate::c6) struct SigCheck {
     stage: Image,
-    kernel: ImageCheck,
-    /// The part offset the next in-order block starts at; a re-delivered block (a retried write) is not hashed twice.
-    pos: u32,
+    kernel: StreamCheck,
 }
 
 impl SigCheck {
     pub(super) fn feed(&mut self, offset: u32, bytes: &[u8]) {
-        if offset == self.pos {
-            self.kernel.update(bytes);
-            self.pos += bytes.len() as u32;
-        }
+        self.kernel.feed(offset, bytes);
     }
 }
 
@@ -186,7 +181,7 @@ pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> R
     };
     open(w, src)?;
     // the hashes the signed manifest named for this install (set after `open` armed it, before its first pass)
-    w.s.inst.sig = signed.map(|(stage, kernel)| SigCheck { stage, kernel: ImageCheck::new(kernel), pos: 0 });
+    w.s.inst.sig = signed.map(|(stage, kernel)| SigCheck { stage, kernel: StreamCheck::new(kernel) });
     Ok(())
 }
 

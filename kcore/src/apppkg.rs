@@ -59,8 +59,10 @@ pub enum Error {
     TooNew,
     /// The ELF's length or SHA-256 differs from the signed one.
     HashMismatch,
-    /// The ELF's own manifest names another app.
+    /// The ELF's own manifest names another app than the signed name.
     NameMismatch,
+    /// The ELF is not one the loader takes for an SD place (`elf::load_installed`).
+    Elf,
 }
 
 impl Error {
@@ -72,6 +74,7 @@ impl Error {
             Error::TooNew => "pkg_too_new",
             Error::HashMismatch => "pkg_hash",
             Error::NameMismatch => "pkg_name",
+            Error::Elf => "pkg_elf",
         }
     }
 }
@@ -154,18 +157,24 @@ impl<'a> Verified<'a> {
     pub fn elf(&self) -> &'a [u8] {
         self.elf
     }
-    /// The installer compares the ELF's own manifest name (`kcore::elf`) with the signed one.
-    pub fn check_elf_name(&self, elf_manifest_name: &str) -> Result<(), Error> {
-        if elf_manifest_name == self.manifest.name {
-            Ok(())
-        } else {
-            Err(Error::NameMismatch)
-        }
-    }
 }
 
-/// Verify `pkg` (manifest || signature || ELF) against the user's `store` for a kernel running `abi`.
-pub fn verify<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32) -> Result<Verified<'a>, Error> {
+/// The install's check (#640): the signature and hash (`verify_signature`), then the loader's own admission of the ELF
+/// (`elf::load_installed`, the flat image goes into `out`, which must be a place's text length) under the signed name:
+/// a signed package cannot carry another app's identity, and a file the loader would refuse is refused here.
+pub fn verify<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32, out: &mut [u8]) -> Result<Verified<'a>, Error> {
+    let v = verify_signature(pkg, store, abi)?;
+    crate::elf::load_installed(v.elf, v.manifest.name.as_bytes(), out).map_err(|e| match e {
+        crate::elf::CardError::Name => Error::NameMismatch,
+        _ => Error::Elf,
+    })?;
+    Ok(v)
+}
+
+/// Verify `pkg` (manifest || signature || ELF) against the user's `store` for a kernel running `abi`: the publisher,
+/// the signature, the ABI and the ELF's hash, nothing of the ELF's content (the packer's self-check; the install calls
+/// `verify`).
+pub fn verify_signature<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32) -> Result<Verified<'a>, Error> {
     let (m, n) = PkgManifest::decode(pkg).map_err(|_| Error::Format)?;
     let manifest_bytes = &pkg[..n];
     let rest = &pkg[n..];

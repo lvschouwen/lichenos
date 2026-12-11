@@ -64,7 +64,7 @@ pub fn package(elf: &[u8], bin: &[u8], o: &Options) -> Result<Vec<u8>, String> {
     // the kernel's own check, against a store of this one key: what we write is what it accepts
     let mut store = TrustStore::new();
     store.add(key).map_err(|e| format!("{e:?}"))?;
-    apppkg::verify(&out, &store, lichen_abi::ABI_VERSION).map_err(|e| format!("self-check: {}", e.name()))?;
+    apppkg::verify_signature(&out, &store, lichen_abi::ABI_VERSION).map_err(|e| format!("self-check: {}", e.name()))?;
     Ok(out)
 }
 

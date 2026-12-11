@@ -54,9 +54,10 @@ const DEV_KEY: Option<FirmwareKey> = Some(FirmwareKey([
 #[cfg(not(feature = "sys-dev"))]
 const DEV_KEY: Option<FirmwareKey> = None;
 const TRUSTED_KEYS: TrustedKeys = [None, DEV_KEY];
-/// The version of the running image, for the anti-rollback rule (manifest version >= this). Raised by hand with each
-/// release the signer can name; the next image's constant is what the following update is checked against.
-const INSTALLED_VERSION: u32 = 1;
+/// The version of the running image, for the anti-rollback rule (manifest version >= this): `updsig::IMAGE_VERSION`, the
+/// same number the image carries as its version record (`p4up::VERSION_RECORD`), which an update's signed version must
+/// equal (#886).
+const INSTALLED_VERSION: u32 = lichen_kcore::updsig::IMAGE_VERSION;
 
 /// A USB upload that brings no byte for this long ends the update.
 const UPLOAD_IDLE_US: u64 = 30_000_000;
@@ -426,7 +427,7 @@ fn ask(u: &mut Up, at: u32, now: u64) {
 
 /// The slot's ESP image as the stage will see it: verified, its SHA-256 for the bootstate binding, ending before the
 /// KCOLD blob, and the C6 manifest the pair must match.
-fn check_image(slot: u8) -> Result<([u8; 8], u32, u16), &'static str> {
+fn check_image(slot: u8) -> Result<([u8; 8], u32, u16, u32), &'static str> {
     let part = layout::KERNEL_SLOTS[usize::from(slot)];
     let mut f = SpiFlash::take().ok_or("flash_busy")?;
     let opts = VerifyOpts { chip_id: CHIP_ID_ESP32P4, require_hash: true };
@@ -439,22 +440,40 @@ fn check_image(slot: u8) -> Result<([u8; 8], u32, u16), &'static str> {
         c6man::FindError::None => "no_c6_manifest",
         c6man::FindError::Ambiguous => "c6_manifest_ambiguous",
     })?;
+    // the version compiled into the image: exactly one record in the verified image (#886)
+    let mut scan = lichen_kcore::updsig::VersionScan::new();
+    let mut buf = [0u8; 256];
+    let mut at = 0u32;
+    while at < v.image_len {
+        let n = (v.image_len - at).min(buf.len() as u32) as usize;
+        f.read(part.offset + at, &mut buf[..n]).map_err(|_| "flash")?;
+        scan.feed(&buf[..n]);
+        at += n as u32;
+    }
+    let compiled = scan.finish().map_err(|e| e.name())?;
     let mut sha8 = [0u8; 8];
     sha8.copy_from_slice(&v.sha256[..8]);
-    Ok((sha8, m.fw_id, m.link_major.into()))
+    Ok((sha8, m.fw_id, m.link_major.into(), compiled))
 }
 
 fn verify(u: &mut Up) {
     match check_image(u.s.slot) {
         // the signed manifest's link major is the one the image's own C6 manifest names
-        Ok((_, _, link)) if u.s.active.is_none_or(|v| v.link_major() != link) => {
+        Ok((_, _, _, compiled)) if u.s.active.is_none_or(|v| v.check_image_version(compiled).is_err()) => {
+            let blanked = blank(u.s.slot);
+            end(u, Err(updsig::Error::VersionMismatch.name()));
+            if let Err(b) = blanked {
+                kreplyln!("p4up err reason={b} (header not erased)");
+            }
+        }
+        Ok((_, _, link, _)) if u.s.active.is_none_or(|v| v.link_major() != link) => {
             let blanked = blank(u.s.slot);
             end(u, Err("sig_link_major"));
             if let Err(b) = blanked {
                 kreplyln!("p4up err reason={b} (header not erased)");
             }
         }
-        Ok((sha8, fw_id, _)) => {
+        Ok((sha8, fw_id, _, _)) => {
             flash::disarm_slot();
             (u.s.phase, u.s.src, u.s.writer) = (Phase::Written { sha8, fw_id }, None, None);
             kreplyln!(

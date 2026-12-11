@@ -45,5 +45,20 @@ class Fixtures(unittest.TestCase):
         assert good[:4] == b"LSUM" and good[4:6] == bytes([1, 1])
 
 
+class VersionRecord(unittest.TestCase):
+    REC = b"lichen-fw-ver-v1" + (7).to_bytes(4, "little") + ((~7) & 0xFFFFFFFF).to_bytes(4, "little")
+
+    def test_the_signer_reads_the_version_the_kernel_carries(self):
+        self.assertEqual(sign_update.find_version(b"\0" * 50 + self.REC + b"\1" * 9), 7)
+        for bad in (b"no record", self.REC + self.REC, b"lichen-fw-ver-v1" + bytes(8)):
+            with self.assertRaises(ValueError):
+                sign_update.find_version(bad)
+
+    def test_a_wrong_version_fixture_signs_another_version_than_the_image(self):
+        f = files()
+        self.assertEqual(f["wrong-version.bin"][8:12], (6).to_bytes(4, "little"))
+        self.assertTrue(verifies(f["wrong-version.bin"]))
+
+
 if __name__ == "__main__":
     unittest.main()

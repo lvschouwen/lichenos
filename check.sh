@@ -780,6 +780,8 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   python3 -I tools/check_image.py --ram-text target/lichen/esp32p4/$k.elf
 done
 python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/{kernel,kernel-crash-test,kernel-crash-test-late,kernel-display-bench,kernel-c6-dev,kernel-sys-dev,kernel-sys-bench,kernel-sys-fs-bench,kernel-kcold-bench}.elf # #711: no test app in the flash images
+step "update trust: no dev update key outside sys-dev images, one version record equal to IMAGE_VERSION (#866, #886)"
+python3 -I tools/check_update_images.py
 rc=0; python3 -I tools/check_image.py --core-apps-only target/lichen/esp32p4/kernel-health-bench.elf >/dev/null || rc=$?
 [ $rc -eq 1 ] || { echo "core-apps rule self-test failed: kernel-health-bench.elf carries test apps and must exit 1 (got $rc)" >&2; exit 1; }
 python3 -I tools/check_image.py --ram-text target/probe-psram/$TARGET/release/lichen-probe-psram

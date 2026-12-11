@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn a_package_verifies_with_the_kernels_check_and_only_for_its_publisher() {
         use crate::package::{package, publisher, Options};
-        use lichen_kcore::apppkg::{verify, PkgManifest, TrustStore};
+        use lichen_kcore::apppkg::{verify_signature as verify, PkgManifest, TrustStore};
         let elf = elf(SECTION, &blob(ABI_VERSION));
         let bin = bin(ABI_VERSION, 0x8040_0000, 100);
         let o = Options { seed: [3; 32], title: "Tee", icon: &[1, 2, 3], min_abi: None };

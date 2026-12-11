@@ -12,6 +12,11 @@
 //! start it; prod has no caller yet).
 mod cold;
 
+/// The version this image is built as, as bytes an update can find in the verified image (#886: the signed version must
+/// equal it; `tools/sign_update.py` reads it from the image). `poll` reads it so the linker keeps it.
+pub static VERSION_RECORD: [u8; lichen_kcore::updsig::VERSION_RECORD_LEN] =
+    lichen_kcore::updsig::version_record(lichen_kcore::updsig::IMAGE_VERSION);
+
 pub(crate) use cold::word;
 
 // The one cold entry: resident trampoline, everything behind it in KCOLD.
@@ -20,5 +25,7 @@ crate::kcold_fn!(16, __kcold_entry_16, p4up_cold() -> () { cold::poll() });
 /// One serve pass of the update: at most a few bounded flash steps. Nothing before the cold code is installed.
 #[inline(never)]
 pub fn poll() {
+    // SAFETY: a read of one byte of a static; only here so the record stays in the image after gc-sections.
+    let _ = unsafe { core::ptr::read_volatile(VERSION_RECORD.as_ptr()) };
     let _ = p4up_cold();
 }

@@ -23,8 +23,12 @@ emptying its slot. An empty slot (`None`) verifies nothing.
 Keys are a kernel constant, not yet in the P4 stage's read-only flash as the decision intended; moving them is a follow-up.
 
 ## Versions (anti-rollback)
-`INSTALLED_VERSION` (same file) is the running image's version, raised by hand with each release (no monotonic
-version existed: the build id `fw-<sha>` is not ordered). An update is refused when `version < installed`
+`INSTALLED_VERSION` (same file) is `updsig::IMAGE_VERSION`, the running image's version, raised by hand with each release (no
+monotonic version existed: the build id `fw-<sha>` is not ordered). The image carries it as a version record (tag, the
+version, its complement; `kernel/src/p4up.rs`), `sign_update.py` reads the version to sign out of the `--p4` image
+(`--version` only checks it), `p4up` compares the signed version with the record of the written image
+(`sig_version`, header erased), and `tools/check_update_images.py` (in `check.sh`) checks each updater image carries exactly
+one record equal to the constant. Without this, an image compiled as 1 and signed as 5 would accept any older manifest. An update is refused when `version < installed`
 (`sig_rollback`) or `installed < min_version` (`sig_too_old`: the release demands an intermediate step). The owner-held
 dev override for a deliberate downgrade is not implemented; a sys-dev image built with a lower constant does it on the bench.
 
@@ -57,3 +61,15 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
   signed package name must equal the ELF manifest's (`Verified::check_elf_name`).
 - The package manifest is a separate format from the ELF's (the kernel's manifest decoder and its users are
   unchanged: ABI append-only). Open: the install path (#640) calling `apppkg::verify`, the store's file and its console or UI words.
+
+## Review notes (security review of 1e490e1d..7dc6611e)
+- The signature check refuses a non-canonical S and low-order keys (KATs in `updsig/tests.rs`).
+- A retried or reordered block of the C6 image poisons its hash (`StreamCheck`): the install fails and TRIAL is not set.
+- `check_update_images.py` fails the gate when a non-sys-dev image holds the development key bytes.
+- `apppkg::verify` also loads the ELF as the installer would (`elf::load_installed`) and compares its manifest name with
+  the signed one; `verify_signature` is the signature-and-hash part alone (the packer's self-check).
+- A trust store on the card lets whoever holds the card choose the publishers the badge trusts. That is the intent
+  (the user manages publishers) and it is why a package grants no capability: an SD app stays under the SD ceiling
+  whoever signed it. The store never decides firmware trust.
+- Keys in the P4 stage's read-only flash instead of a kernel constant stay deferred until slot 0 is filled; so does revisiting
+  the erase-before-hash behaviour of the C6 image before network ingress.
