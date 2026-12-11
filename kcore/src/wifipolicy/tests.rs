@@ -1,0 +1,144 @@
+extern crate std;
+use super::*;
+
+fn up_with_wish() -> Policy {
+    let mut p = Policy::new();
+    assert_eq!(p.want(true), Act::Nothing, "no link yet: nothing to send");
+    assert_eq!(p.link_up(), Act::Join, "resent at link-up");
+    p
+}
+
+#[test]
+fn reasons_are_classified_the_way_a_person_acts_on_them() {
+    for r in [2, 14, 15, 23, 202, 204, 210] {
+        assert_eq!(classify(r), FailKind::Auth, "{r}");
+    }
+    assert_eq!(classify(201), FailKind::NoAp);
+    for r in [4, 8, 34, 39, 200] {
+        assert_eq!(classify(r), FailKind::Lost, "{r}");
+    }
+    assert_eq!(
+        (classify(0), classify(203), classify(205), classify(99)),
+        (FailKind::None, FailKind::Other, FailKind::Other, FailKind::Other)
+    );
+    assert_eq!(FailKind::Auth.name(), "auth");
+}
+
+#[test]
+fn the_wish_is_resent_at_every_link_up_and_a_leave_when_none() {
+    let mut p = up_with_wish();
+    p.link_down();
+    assert_eq!(p.link_up(), Act::Join, "a C6 that rebooted knows nothing");
+    assert_eq!(p.want(false), Act::Leave);
+    p.link_down();
+    assert_eq!(p.link_up(), Act::Leave, "a C6 left joined by an earlier boot goes quiet");
+}
+
+#[test]
+fn a_changed_wish_is_sent_at_once_only_with_a_link() {
+    let mut p = Policy::new();
+    assert_eq!(p.want(true), Act::Nothing);
+    p.link_up();
+    assert_eq!(p.want(true), Act::Join);
+}
+
+#[test]
+fn repeated_auth_failures_stop_the_asking_and_a_new_wish_starts_over() {
+    let mut p = up_with_wish();
+    assert_eq!(p.status(Sta::Joining, 0, 0, 0), Act::Nothing);
+    for n in 1..AUTH_FAILS_MAX {
+        assert_eq!(p.status(Sta::Retry, 15, u16::from(n), 0), Act::Nothing, "failure {n}");
+        assert_eq!(p.last_failure(), FailKind::Auth);
+    }
+    assert_eq!(p.status(Sta::Retry, 15, u16::from(AUTH_FAILS_MAX), 0), Act::Leave);
+    assert_eq!(p.halted(), Some(Halt::BadPassphrase));
+    // nothing more happens until someone asks again, not at a tick and not at a status
+    assert_eq!(p.tick(1_000_000), Act::Nothing);
+    assert_eq!(p.status(Sta::Retry, 15, 99, 0), Act::Nothing);
+    // a link-up sends LEAVE, not the wish that fails
+    p.link_down();
+    assert_eq!(p.link_up(), Act::Leave);
+    // asking again (a new passphrase, say) clears it
+    assert_eq!(p.want(true), Act::Join);
+    assert_eq!((p.halted(), p.last_failure()), (None, FailKind::None));
+}
+
+#[test]
+fn other_failures_and_a_success_reset_the_auth_streak() {
+    let mut p = up_with_wish();
+    for n in 1..AUTH_FAILS_MAX {
+        p.status(Sta::Retry, 15, u16::from(n), 0);
+    }
+    // one failure of another kind (the AP vanished) breaks the run
+    assert_eq!(p.status(Sta::Retry, 201, u16::from(AUTH_FAILS_MAX), 0), Act::Nothing);
+    assert_eq!(p.last_failure(), FailKind::NoAp);
+    for n in 1..AUTH_FAILS_MAX {
+        assert_eq!(p.status(Sta::Retry, 15, 10 + u16::from(n), 0), Act::Nothing);
+    }
+    // a join that works clears the count
+    p.status(Sta::Up, 0, 10 + u16::from(AUTH_FAILS_MAX), 0);
+    for n in 1..AUTH_FAILS_MAX {
+        assert_eq!(p.status(Sta::Retry, 204, 100 + u16::from(n), 0), Act::Nothing);
+    }
+    assert_eq!(p.halted(), None);
+}
+
+#[test]
+fn a_status_that_repeats_the_same_failure_count_is_not_a_second_failure() {
+    let mut p = up_with_wish();
+    for _ in 0..20 {
+        assert_eq!(p.status(Sta::Retry, 15, 1, 0), Act::Nothing);
+    }
+    assert_eq!(p.halted(), None, "rssi or mac republications are not failures");
+}
+
+#[test]
+fn a_lost_ap_is_the_c6s_to_retry_and_the_p4_only_notes_it() {
+    let mut p = up_with_wish();
+    p.status(Sta::Up, 0, 0, 0);
+    assert_eq!(p.status(Sta::Retry, 200, 1, 0), Act::Nothing);
+    assert_eq!(p.last_failure(), FailKind::Lost);
+    assert_eq!(p.tick(10_000), Act::Nothing);
+    assert_eq!(p.status(Sta::Up, 0, 1, 0), Act::Nothing);
+    assert_eq!(p.last_failure(), FailKind::None);
+}
+
+#[test]
+fn a_radio_that_could_not_start_is_asked_again_on_a_growing_backoff() {
+    let mut p = up_with_wish();
+    let mut now = 0u32;
+    let mut waited = std::vec::Vec::new();
+    for _ in 0..6 {
+        assert_eq!(p.status(Sta::Fault, 0, 0, now), Act::Nothing);
+        let start = now;
+        loop {
+            now += 500;
+            if p.tick(now) == Act::Join {
+                break;
+            }
+        }
+        waited.push(now - start);
+    }
+    assert_eq!(waited, [1000, 4000, 16_000, 60_000, 60_000, 60_000]);
+    // a wish dropped meanwhile cancels the retry
+    p.status(Sta::Fault, 0, 0, now);
+    p.want(false);
+    assert_eq!(p.tick(now + 1_000_000), Act::Nothing);
+}
+
+#[test]
+fn the_backoff_clock_wraps() {
+    let mut p = up_with_wish();
+    let t = u32::MAX - 200;
+    p.status(Sta::Fault, 0, 0, t);
+    assert_eq!(p.tick(t.wrapping_add(900)), Act::Nothing);
+    assert_eq!(p.tick(t.wrapping_add(1000)), Act::Join);
+}
+
+#[test]
+fn nothing_is_sent_without_a_link() {
+    let mut p = up_with_wish();
+    p.status(Sta::Fault, 0, 0, 0);
+    p.link_down();
+    assert_eq!(p.tick(100_000), Act::Nothing);
+}
