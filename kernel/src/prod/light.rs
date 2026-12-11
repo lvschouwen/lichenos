@@ -4,16 +4,19 @@
 use super::system;
 use crate::global::Global;
 use crate::kprintln;
-use lichen_kcore::backlight::{Backlight, Levels};
+use lichen_kcore::backlight::{Backlight, Levels, Swallow};
+use lichen_kcore::input::KeyEvent;
 
 struct Light {
     model: Backlight,
     /// The stored values were read (once; an image without the cold code keeps the defaults).
     loaded: bool,
     last: Option<Levels>,
+    swallow: Swallow,
 }
 
-static LIGHT: Global<Light> = Global::new(Light { model: Backlight::new(), loaded: false, last: None });
+static LIGHT: Global<Light> =
+    Global::new(Light { model: Backlight::new(), loaded: false, last: None, swallow: Swallow::new() });
 
 fn now_ms() -> u32 {
     (crate::timebase::now_us() / 1000) as u32
@@ -36,10 +39,12 @@ pub(super) fn changed(key: &str, value: &[u8]) {
     });
 }
 
-/// A key went down or up. False for a key to drop: it woke a screen that was off, so it was pressed blind.
-pub(super) fn activity(now_ms: u32) -> bool {
-    let woke = with(|l| l.model.activity(now_ms));
-    !(woke && screen_dark())
+/// A key went down or up. False for an edge to drop: its press woke a screen that was off, so it was pressed blind.
+pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
+    with(|l| {
+        let blind = l.model.activity(now_ms) && screen_dark();
+        !l.swallow.drop_edge(key.code, key.pressed, blind)
+    })
 }
 
 #[cfg(feature = "c6-link")]

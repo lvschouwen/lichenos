@@ -89,9 +89,24 @@ class ElfTests(unittest.TestCase):
         self.assertEqual(blob[kp.HEADER_LEN:], cold)
         self.assertEqual(desc, kp.descriptor(blob))
 
-    def test_entries_are_numbered_without_gaps(self):
+    def test_ids_after_a_gap_are_in_the_table(self):
+        # prod has no entry 7 (sys-dev's console); 8 and 9 follow it and must be callable
         elf = mini_elf({b".text.kcold": (0x48240000, body(64))}, [(b"__kcold_entry_0", 0x48240000), (b"__kcold_entry_2", 0x48240010)])
-        self.assertEqual(kp.parse_blob(kp.blob_from_elf(elf)[0]), [0], "a gap ends the table")
+        self.assertEqual(kp.parse_blob(kp.blob_from_elf(elf)[0]), [0, kp.ABSENT, 16])
+
+    def test_an_id_past_the_table_is_refused(self):
+        with self.assertRaises(kp.PackError):
+            kp.blob_from_elf(mini_elf({b".text.kcold": (0x48240000, body(64))}, [(b"__kcold_entry_32", 0x48240000)]))
+
+    def test_verify_slot_refuses_a_blob_that_lacks_one_of_the_elfs_entries(self):
+        cold = body(64)
+        blob = kp.build_blob(cold, [0])
+        desc = kp.descriptor(blob)
+        elf = mini_elf({b".lichen.kcold": (0x4FF30000, desc), b".text.kcold": (0x48240000, cold)},
+                       [(b"__kcold_entry_0", 0x48240000), (b"__kcold_entry_2", 0x48240010)])
+        img = bytes([0xE9, 1]) + bytes(22) + struct.pack("<II", 0x4FF30000, 48) + desc
+        with self.assertRaises(kp.PackError):
+            kp.verify_slot(kp.slot_image(img, blob), elf)
 
     def test_a_section_with_no_entry_is_refused(self):
         with self.assertRaises(kp.PackError):

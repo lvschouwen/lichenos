@@ -4,6 +4,7 @@
 
 pub mod account;
 pub mod backlight;
+pub mod backoff;
 pub mod blksvc;
 pub mod c6bench;
 pub mod c6boot;

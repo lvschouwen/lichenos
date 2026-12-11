@@ -28,6 +28,9 @@ const _: () = assert!(SLOT_OFFSET > crate::sysimg::BUNDLE_OFFSET, "the blob must
 
 /// Entries a blob may name (ids are indices).
 pub const MAX_ENTRIES: usize = 32;
+/// The table word of an id this image has no cold function for (ids are fixed in the source, which functions exist
+/// depends on the profile): never callable.
+pub const ABSENT: u32 = u32::MAX;
 /// The body must fit the region after the header is kept out of it: KCOLD holds the body only.
 pub const BODY_MAX: usize = crate::palloc::KCOLD.1;
 
@@ -97,7 +100,7 @@ fn parse_header(head: &[u8]) -> Result<([u32; MAX_ENTRIES], usize, usize), Error
     let mut entries = [0u32; MAX_ENTRIES];
     for (i, e) in entries[..n].iter_mut().enumerate() {
         *e = w(OFF_TABLE + 4 * i);
-        if *e as usize >= len || *e % 2 != 0 {
+        if *e != ABSENT && (*e as usize >= len || *e % 2 != 0) {
             return Err(Error::Offset);
         }
     }
@@ -313,9 +316,10 @@ impl Table {
         Ok(())
     }
 
-    /// The address of entry `id`: None before an install, for an id outside the table, and after `fail_closed`.
+    /// The address of entry `id`: None before an install, for an id outside the table or `ABSENT` in it, and after
+    /// `fail_closed`.
     pub fn addr(&self, id: usize) -> Option<usize> {
-        if !self.installed || id >= self.n {
+        if !self.installed || id >= self.n || self.entries[id] == ABSENT {
             return None;
         }
         Some(self.base + self.entries[id] as usize)

@@ -126,6 +126,29 @@ impl Delivery {
     }
 }
 
+/// The press that woke a dark screen is dropped, and its release with it, so no app sees half a key.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Swallow(Option<u8>);
+
+impl Swallow {
+    pub const fn new() -> Self {
+        Swallow(None)
+    }
+    /// Whether to drop this edge of key `code`: `blind` is true for an edge that woke a screen that was off (only one
+    /// can: it ends the dark).
+    pub fn drop_edge(&mut self, code: u8, pressed: bool, blind: bool) -> bool {
+        if pressed && blind {
+            self.0 = Some(code);
+            return true;
+        }
+        if !pressed && self.0 == Some(code) {
+            self.0 = None;
+            return true;
+        }
+        blind
+    }
+}
+
 impl Default for Backlight {
     fn default() -> Self {
         Self::new()
@@ -138,6 +161,16 @@ mod tests {
 
     fn levels(screen: u8, keyboard: u8) -> Levels {
         Levels { screen, keyboard }
+    }
+
+    #[test]
+    fn a_swallowed_press_takes_its_release_with_it() {
+        let mut s = Swallow::new();
+        assert!(s.drop_edge(7, true, true), "the waking press");
+        assert!(!s.drop_edge(9, true, false), "the next key");
+        assert!(s.drop_edge(7, false, false), "its release");
+        assert!(!s.drop_edge(7, true, false));
+        assert!(!s.drop_edge(7, false, false));
     }
 
     #[test]

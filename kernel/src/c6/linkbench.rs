@@ -92,6 +92,9 @@ pub fn poll() {
     let mut w = Essl { h, card, bufs };
     sess.poll(&mut w, (now / 1000) as u32, entropy);
     while let Some(e) = sess.pop_event() {
+        if matches!(e, HostEvent::Up { .. }) {
+            w.card.healthy();
+        }
         print_event(&e, sess, &mut w);
     }
 }

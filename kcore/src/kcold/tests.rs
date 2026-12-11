@@ -32,6 +32,18 @@ fn a_built_blob_parses_and_installs_and_its_entries_resolve() {
 }
 
 #[test]
+fn an_id_the_image_does_not_have_is_never_callable_and_the_ids_after_it_are() {
+    let bytes = blob(&body(100), &[0, ABSENT, 40]);
+    let parsed = parse(&bytes).unwrap();
+    let mut region = vec![0u8; 100];
+    let mut t = Table::new();
+    t.install(&parsed, &mut region, 0x4824_0000).unwrap();
+    assert_eq!((t.addr(0), t.addr(1), t.addr(2)), (Some(0x4824_0000), None, Some(0x4824_0028)));
+    // an offset outside the body that is not ABSENT is still refused
+    assert_eq!(parse(&blob(&body(100), &[ABSENT - 1])).unwrap_err(), Error::Offset);
+}
+
+#[test]
 fn a_call_before_install_or_after_a_failed_install_fails_safely() {
     let t = Table::new();
     assert!((0..MAX_ENTRIES + 2).all(|i| t.addr(i).is_none()));

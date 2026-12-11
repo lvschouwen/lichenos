@@ -9,13 +9,15 @@
 
 The blob is a 256-byte header (magic LKCD, version, entry count, body length, SHA-256 of the header with its hash field
 zeroed followed by the body, a table of entry offsets) and the body, the bytes of `.text.kcold`. Entries are the symbols
-`__kcold_entry_<n>` (n = the call table id, from 0 without gaps): their offsets into the section. An ELF whose section is
-empty has no cold code: `blob` prints that and writes nothing, and the descriptor stays all zero.
+`__kcold_entry_<n>` (n = the call table id): their offsets into the section. Which ids exist depends on the image's
+features, so an id without a symbol is `ABSENT` in the table and the kernel never calls it. An ELF whose section is empty
+has no cold code: `blob` prints that and writes nothing, and the descriptor stays all zero.
 
 The descriptor (48 bytes, section `.lichen.kcold` of the kernel image): magic LKCH, the blob length, the blob's SHA-256. It
 is patched in after the link, because the hash is of code linked against that very image.
 """
 import hashlib
+import re
 import struct
 import sys
 
@@ -23,6 +25,8 @@ MAGIC = b"LKCD"
 VERSION = 1
 HEADER_LEN = 256
 MAX_ENTRIES = 32
+ABSENT = 0xFFFFFFFF
+ENTRY_SYMBOL = re.compile(rb"__kcold_entry_(\d+)$")
 BODY_MAX = 256 * 1024
 OFF_SHA = 16
 OFF_TABLE = 48
@@ -49,7 +53,7 @@ def build_blob(body: bytes, entries: list) -> bytes:
     if not entries or len(entries) > MAX_ENTRIES:
         raise PackError(f"{len(entries)} entries, want 1..{MAX_ENTRIES}")
     for e in entries:
-        if e % 2 or not 0 <= e < len(body):
+        if e != ABSENT and (e % 2 or not 0 <= e < len(body)):
             raise PackError(f"entry offset {e:#x} is odd or outside the body")
     h = bytearray(HEADER_LEN)
     h[:4] = MAGIC
@@ -76,7 +80,7 @@ def parse_blob(blob: bytes) -> list:
     if not 1 <= length <= BODY_MAX or len(blob) != HEADER_LEN + length:
         raise PackError("bad body length")
     entries = list(struct.unpack_from(f"<{n}I", blob, OFF_TABLE))
-    if any(e % 2 or e >= length for e in entries):
+    if any(e != ABSENT and (e % 2 or e >= length) for e in entries):
         raise PackError("bad entry offset")
     if _digest(blob[:HEADER_LEN], blob[HEADER_LEN:]) != blob[OFF_SHA:OFF_SHA + 32]:
         raise PackError("hash mismatch")
@@ -106,6 +110,16 @@ def elf_parts(d: bytes):
     return secs, syms
 
 
+def entry_table(syms: dict, addr: int) -> list:
+    """The call table of an ELF's symbols: every `__kcold_entry_<n>` at index n, ABSENT where the image has none."""
+    found = {int(m.group(1)): v - addr for n, v in syms.items() if (m := ENTRY_SYMBOL.match(n))}
+    if not found:
+        return []
+    if max(found) >= MAX_ENTRIES:
+        raise PackError(f"entry id {max(found)} is past the table's {MAX_ENTRIES}")
+    return [found.get(i, ABSENT) for i in range(max(found) + 1)]
+
+
 def blob_from_elf(d: bytes):
     """(blob, descriptor) of the ELF's cold code, or None when `.text.kcold` is empty or absent."""
     secs, syms = elf_parts(d)
@@ -113,10 +127,7 @@ def blob_from_elf(d: bytes):
     if not sec or not sec[1]:
         return None
     off, size, addr, _typ = sec
-    entries = []
-    while f"__kcold_entry_{len(entries)}".encode() in syms:
-        entries.append(syms[f"__kcold_entry_{len(entries)}".encode()] - addr)
-    blob = build_blob(d[off:off + size], entries)
+    blob = build_blob(d[off:off + size], entry_table(syms, addr))
     return blob, descriptor(blob)
 
 
@@ -158,7 +169,7 @@ def image_bytes_at(slot: bytes, addr: int, n: int) -> bytes:
 
 def verify_slot(slot: bytes, elf: bytes) -> int:
     """The descriptor as the booted image carries it must name exactly the blob at SLOT_OFFSET of the slot image."""
-    secs, _ = elf_parts(elf)
+    secs, syms = elf_parts(elf)
     sec = secs.get(DESC_SECTION)
     if not sec:
         raise PackError("the ELF has no descriptor section")
@@ -169,7 +180,11 @@ def verify_slot(slot: bytes, elf: bytes) -> int:
     blob = slot[SLOT_OFFSET:SLOT_OFFSET + length]
     if len(blob) != length or hashlib.sha256(blob).digest() != desc[16:48]:
         raise PackError("the blob in the slot image is not the one the image's descriptor names")
-    parse_blob(blob)
+    entries = parse_blob(blob)
+    # every cold function the ELF has must be callable from this blob: a missing one is silent on the badge (NotReady)
+    cold = secs.get(SECTION)
+    if cold and entries != entry_table(syms, cold[2]):
+        raise PackError("the blob's entry table is not the ELF's __kcold_entry_* symbols")
     return length
 
 

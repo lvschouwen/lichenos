@@ -5,14 +5,15 @@
 use crate::global::Global;
 use crate::platform::hw::{dma::KernelBuf, sdio, sdmmc};
 use crate::timebase::now_us;
+use lichen_kcore::backoff::Backoff;
 use lichen_link_host::Wire;
 
 /// The C6's firmware needs this long after EN rises before its slave answers CMD5 (#722).
 pub const BOOT_WAIT_US: u64 = 700_000;
 /// After a lost card: this long before it is enumerated again.
 const RETRY_US: u64 = 700_000;
-/// Consecutive failures double the pause up to `RETRY_US << BACKOFF_MAX` (11 s), so a dead C6 costs one short probe
-/// every few seconds.
+/// Consecutive failures double the pause up to `RETRY_US << BACKOFF_MAX` (11 s), so a dead or wedged C6 costs one short
+/// try every few seconds.
 const BACKOFF_MAX: u8 = 4;
 /// 40 MHz: the highest clock from PLL_F160M, which the SD card's slot also runs from, so switching between the slots
 /// never moves the controller's clock source.
@@ -51,8 +52,8 @@ pub struct Card {
     probe: sdio::Probe,
     /// No card step before this time (us).
     retry_at: u64,
-    /// Consecutive failed bus steps or card inits (the exponent of the pause), 0 once the card answers again.
-    fails: u8,
+    /// Grows with every failed bus step or card init; only a link that came up resets it (`healthy`).
+    backoff: Backoff,
     /// The last TOKEN_RDATA word as read (raw, all 32 bits; 0 before the first), for the bench's `ev=down` (#794).
     pub last_token: u32,
 }
@@ -60,15 +61,20 @@ pub struct Card {
 impl Card {
     /// Not initialised, first probe at `retry_at` (us).
     pub const fn new(retry_at: u64) -> Card {
-        Card { ok: false, probe: sdio::Probe::new(), retry_at, fails: 0, last_token: 0 }
+        let backoff = Backoff::new(RETRY_US, BACKOFF_MAX);
+        Card { ok: false, probe: sdio::Probe::new(), retry_at, backoff, last_token: 0 }
+    }
+
+    /// The link session came up over this card.
+    pub fn healthy(&mut self) {
+        self.backoff.healthy();
     }
 
     /// A bus step failed: the card state is gone (a C6 reset, or a dead bus), enumerate it again after the pause.
     fn lost(&mut self) {
         self.ok = false;
         self.probe = sdio::Probe::new();
-        self.retry_at = now_us().saturating_add(RETRY_US << self.fails.min(BACKOFF_MAX));
-        self.fails = self.fails.saturating_add(1);
+        self.retry_at = now_us().saturating_add(self.backoff.failed());
     }
 
     /// One step of the card init, when due.
@@ -115,11 +121,7 @@ impl Wire for Essl<'_> {
             return Ok(false);
         }
         let r = sdio::read_byte(self.h, 0, sdio::CCCR_FN_READY);
-        let ready = self.ok(r).map(|v| v & 2 != 0)?;
-        if ready {
-            self.card.fails = 0;
-        }
-        Ok(ready)
+        self.ok(r).map(|v| v & 2 != 0)
     }
 
     fn read_conf(&mut self, pos: u32) -> Result<u8, ()> {

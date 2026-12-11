@@ -4,7 +4,7 @@
 //! focused client and has the router signal it. Hold-Esc asks the compositor to take focus back to the shell.
 use crate::input;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use lichen_kcore::input::backing_off;
+use lichen_kcore::input::{backing_off, Raw};
 
 /// Who owns focus now, as a pid: the process gfx last named with the display service's FOCUS (#790), cleared when gfx
 /// goes. With no gfx there is no owner and no app gets a key.
@@ -67,8 +67,10 @@ pub(super) fn poll() {
         }
         // Any key edge, injected ones too (#844), restarts the screen timeout (#825); the press that wakes a dark
         // screen goes no further.
-        if key.is_some() && !super::light::activity(now_ms) {
-            key = None;
+        if let Some(Raw::Key(edge)) = key {
+            if !super::light::activity(now_ms, &edge) {
+                key = None;
+            }
         }
         key
     };

@@ -112,6 +112,7 @@ fn on_event(n: &mut Net, e: HostEvent) {
     match e {
         HostEvent::Up { peer_build } => {
             kprintln!("c6: link up, firmware {peer_build:#010x}");
+            n.card.healthy();
             n.light.lost();
             STATE.store(2, Relaxed);
         }

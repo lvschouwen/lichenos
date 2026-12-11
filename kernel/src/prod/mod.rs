@@ -79,7 +79,7 @@ mod light;
 #[cfg(not(feature = "blk"))]
 mod light {
     pub(super) fn changed(_: &str, _: &[u8]) {}
-    pub(super) fn activity(_: u32) -> bool {
+    pub(super) fn activity(_: u32, _: &lichen_kcore::input::KeyEvent) -> bool {
         true
     }
     pub(super) fn poll() {}

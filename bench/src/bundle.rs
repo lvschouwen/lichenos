@@ -93,7 +93,8 @@ fn check_blob(b: &[u8]) -> Result<()> {
     for i in 0..n {
         let o = BLOB_OFF_TABLE + 4 * i;
         let e = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
-        if e >= len || !e.is_multiple_of(2) {
+        // u32::MAX: an id this image has no cold function for (kcore `kcold::ABSENT`)
+        if e != u32::MAX as usize && (e >= len || !e.is_multiple_of(2)) {
             return refused(format!("the KCOLD blob entry {i} ({e:#x}) is outside the body or odd"));
         }
     }
