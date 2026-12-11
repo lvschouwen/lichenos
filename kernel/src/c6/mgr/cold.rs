@@ -37,6 +37,8 @@ use lichen_kcore::ingress::Refusal;
 const UPLOAD_IDLE_US: u64 = 30_000_000;
 /// A card window fs has not delivered in this long ends the install too (an fs that stopped answering).
 const SD_IDLE_US: u64 = 60_000_000;
+/// How often an asked window may go away without arriving before the install ends.
+const WINDOW_TRIES: u8 = 3;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
@@ -65,6 +67,8 @@ pub(in crate::c6) struct Inst {
     asked: Option<u32>,
     since: u64,
     got: u32,
+    /// Asked windows that went away without arriving.
+    lost: u8,
     /// A card window that failed (`window_failed`), until the next pass reads it.
     failed: Option<i32>,
 }
@@ -80,6 +84,7 @@ impl Inst {
             asked: None,
             since: 0,
             got: 0,
+            lost: 0,
             failed: None,
         }
     }
@@ -149,6 +154,8 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
         return Err("busy");
     }
     let own = *w.s.mgr.target().ok_or("no_target")?;
+    // the manager's refusals before anything is fetched (an unchecked C6, a P4 pair on trial)
+    w.s.mgr.may_install(if d.rescue { own.slot } else { 1 - own.slot })?;
     if !stage_ready() {
         return Err("notready");
     }
@@ -294,6 +301,14 @@ fn arrival(w: &mut Work, now: u64) -> Result<(), &'static str> {
         if held == at {
             (w.s.inst.asked, w.s.inst.need) = (None, None);
         }
+    }
+    // an asked window that is gone without arriving (an upload whose digest failed, review-734 L7): asked again, a
+    // few times
+    if w.s.inst.asked.is_some() && !queue().window_open() {
+        if w.s.inst.lost >= WINDOW_TRIES {
+            return Err("window_lost");
+        }
+        (w.s.inst.lost, w.s.inst.asked) = (w.s.inst.lost + 1, None);
     }
     // the idle time counts from the last bytes that came in, not from the ask: a window takes minutes over USB
     let got = queue().received();

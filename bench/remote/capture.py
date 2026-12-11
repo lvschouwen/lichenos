@@ -471,6 +471,11 @@ class Sender:
                         self.note(f"upload line {self.upload_at} of {len(self.upload)}")
                     self.write_step()
                     continue
+                # a c6up window whose digest failed: the badge asks for it again (review-734 L7)
+                if self.c6up is not None and text == "fs err reason=digest":
+                    del self.upload[self.upload_at:]
+                    self.write_step()
+                    continue
                 # the console said no (an abort with a job running too): the upload ends here
                 if text.startswith(("fs err ", "fs put err ", "fs append err ")):
                     return self.end_upload(text, "err")

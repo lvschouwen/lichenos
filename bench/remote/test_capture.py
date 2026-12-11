@@ -1051,9 +1051,10 @@ class FsDev:
 class C6Dev(FsDev):
     """The C6 install's USB words (#734, c6::mgr::cold): `c6up usb <len>`, then a window upload per `c6up want`."""
 
-    def __init__(self, window=1000, fail=None):
+    def __init__(self, window=1000, fail=None, garble=None):
         super().__init__()
         self.window, self.fail, self.total, self.at, self.got = window, fail, 0, 0, b""
+        self.garble = garble  # the window at this offset arrives damaged once: its digest fails, it is asked again
 
     def write(self, b):
         line = b.rstrip(b"\r\n").decode()
@@ -1062,6 +1063,11 @@ class C6Dev(FsDev):
             self.total = int(line.split(" ")[2])
             # the begin and the first want in one chunk: the helper must read past the line it waited for
             self.pending.append(b"c6up begin slot=b\nc6up p4 slot=b names fw=0000c0c0 link=1\n" + self.want_line())
+            return
+        if self.garble is not None and self.garble == self.at and line.startswith("fs commit "):
+            self.garble = None
+            self.written += b
+            self.pending.append(b"fs err reason=digest\n" + self.want_line())
             return
         super().write(b)
 
@@ -1139,6 +1145,10 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(dev.got, payload)
         self.assertTrue(dev.written.startswith(b"c6up usb 2500\r\nfs data "))
         self.assertIn("--- got c6up ok fw=0000c0c0 slot=b", out)
+        self.assertIn("--- reply c6up upload ok", out)
+        dev = C6Dev(window=1000, garble=1000)
+        out = self.upload(payload, dev, word="c6up upload")
+        self.assertEqual(dev.got, payload, "a window whose digest failed is sent again")
         self.assertIn("--- reply c6up upload ok", out)
         dev = C6Dev(window=1000, fail=2000)
         out = self.upload(payload, dev, word="c6up upload")

@@ -9,6 +9,10 @@
 //! - Never the stage (one copy, the working pair boots through it) and never the selector: the C6's stage keeps
 //!   booting the working slot whatever this writes. The paired P4 slot's trial boot moves the selector there, and only
 //!   after its own ROM check found the slot's MD5 right (`on_md5_kernel`); a rollback moves it back the same way.
+//! - Not while the P4 boots on trial or the pair's GOOD record is still due (review-734 M4): then the other slot is
+//!   the C6 half of the last GOOD pair, the rollback's, and a torn write there would leave the rollback radio-less.
+//! - Not after a check that ended unchecked (review-734 M3), and in the session the ROM reads the selector first: an
+//!   install never writes the slot the selector names, nor any slot when the selector cannot be read.
 //! - So a cut, refused or failed install leaves nothing to repair: no install record is set, the release rule is not
 //!   touched (`erased` and `verified` speak for the booted slot), and the C6 is released onto the working pair.
 //! - One ROM entry; a refused one is tried once more at the ROM's own rate. The write is not retried: a stream may not
@@ -20,23 +24,19 @@
 //! the slot, and the release rule holds: verified, the record is cleared and the C6 released onto the full image;
 //! failed after the erase, the C6 is held in its ROM loader and the next boot's check reinstalls c6rec; failed before
 //! it, the record is cleared and the C6 runs c6rec again.
-use super::{next_sector, Action, Event, Install, Manager, Phase, Record, Up, KERNEL, SEL, STAGE};
+use super::{next_sector, Action, Event, Install, Manager, Phase, Record, Up, Via, KERNEL, SEL, STAGE};
 use crate::c6mgr::plan::Target;
 use crate::c6mgr::{FAST_BAUD, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
 
 impl Manager {
     /// Begin writing `t`'s kernel into its C6 slot (#734): the first action, or why not now (`busy` while the manager
     /// is not at rest, `no_target` without a pair of its own, `active_slot` for the working pair's slot unless the C6
-    /// runs c6rec there, `not_paired` for another image than the pair's in that case, `exhausted` past the bounds).
+    /// runs c6rec there, `not_paired` for another image than the pair's in that case, `exhausted` past the bounds,
+    /// `unchecked` when the boot check never established the C6's image, `p4_trial` while the P4's pair is on trial).
     pub fn install(&mut self, t: Target) -> Result<Action, &'static str> {
-        if self.phase != Phase::Running {
-            return Err("busy");
-        }
+        self.may_install(t.slot)?;
         let Some(own) = self.target else { return Err("no_target") };
         let repair = t.slot == own.slot;
-        if repair && !self.diag.rescue {
-            return Err("active_slot");
-        }
         if repair && t != own {
             return Err("not_paired");
         }
@@ -48,6 +48,26 @@ impl Manager {
         }
         self.diag.link_up = false;
         Ok(self.up_rom(FAST_BAUD))
+    }
+
+    /// Whether an install into C6 slot `slot` may begin now (`install`'s refusals but the image's own): a source
+    /// asks before it fetches anything.
+    pub fn may_install(&self, slot: u8) -> Result<(), &'static str> {
+        if self.phase != Phase::Running {
+            return Err("busy");
+        }
+        let Some(own) = self.target else { return Err("no_target") };
+        let repair = slot == own.slot;
+        if repair && !self.diag.rescue {
+            return Err("active_slot");
+        }
+        if self.diag.via == Via::Unchecked {
+            return Err("unchecked");
+        }
+        if !repair && (self.p4_trial || self.diag.good_due) {
+            return Err("p4_trial");
+        }
+        Ok(())
     }
 
     /// The repair's install record, before anything is erased, counted as the boot's sessions are.
@@ -87,17 +107,23 @@ impl Manager {
         self.up_rom(FAST_BAUD)
     }
 
-    /// The repair's selector must name the slot it writes, as the release rule wants it verified.
+    /// The selector as the ROM reads it, in every install: a repair's must name the slot it writes (the release rule
+    /// wants it verified); any other install's must be readable and name another slot than the one it writes.
     pub(super) fn on_up_sel(&mut self, r: Result<super::Sel, &'static str>) -> Action {
         let Some((t, _)) = self.up else { return self.up_end(Err("no_install")) };
-        match r {
-            Ok(sel) if sel.is_some_and(|(s, _)| s == t.slot) => {
-                self.sel = sel;
+        let sel = match r {
+            Ok(sel) => sel,
+            Err(e) => return self.up_end(Err(e)),
+        };
+        self.sel = sel;
+        match (self.up_repair, sel) {
+            (true, Some((s, _))) if s == t.slot => {
                 self.verified |= SEL;
                 self.go(Phase::UpStage, Action::Md5(t.stage))
             }
-            Ok(_) => self.up_end(Err("not_selected")),
-            Err(e) => self.up_end(Err(e)),
+            (true, _) => self.up_end(Err("not_selected")),
+            (false, Some((s, _))) if s != t.slot => self.go(Phase::UpStage, Action::Md5(t.stage)),
+            (false, _) => self.up_end(Err("selected")),
         }
     }
 
@@ -134,8 +160,7 @@ impl Manager {
     pub(super) fn on_up_rom(&mut self, r: Result<(), &'static str>) -> Action {
         let Some((t, tries)) = self.up else { return self.up_end(Err("no_install")) };
         match r {
-            Ok(()) if self.up_repair => self.go(Phase::UpSel, Action::ReadSelector),
-            Ok(()) => self.go(Phase::UpStage, Action::Md5(t.stage)),
+            Ok(()) => self.go(Phase::UpSel, Action::ReadSelector),
             Err(_) if tries < TRIES_PER_BOOT => {
                 self.up = Some((t, tries + 1));
                 self.up_rom(ROM_BAUD)
