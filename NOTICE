@@ -3,7 +3,7 @@ Copyright 2025-2026 The Lichen OS authors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Portions of platform/esp32p4 (SDMMC and SDIO host, PSRAM bring-up, MIPI-DSI PLL and DCS) and of the ESP32-C6
+Portions of platform/esp32p4 (SDMMC and SDIO host, PSRAM bring-up, MIPI-DSI PLL and DCS, deep sleep) and of the ESP32-C6
 boot stage are derived from ESP-IDF, Copyright Espressif Systems (Shanghai) CO LTD, and from
 espressif/esp_serial_slave_link (essl_sdio.c), both under the Apache License 2.0.
 
