@@ -305,3 +305,45 @@ fn a_repair_in_the_boot_that_wrote_c6rec() {
     let _ = boot(&mut s, true);
     assert_eq!(running(&s), Some((R, 0)), "the next boot puts c6rec back");
 }
+
+/// review-734 M3: a check that ended unchecked (the ROM refused it) leaves the C6 on whatever its selector names, here
+/// the very slot an install would write: no install then. And in a session the selector is read first: one that names
+/// the slot to write, or cannot be read, stops the install before anything is erased.
+#[test]
+fn an_install_never_writes_the_slot_the_selector_names() {
+    // P4 slot a boots; the C6 runs another pair from slot B; the ROM check's sync fails: released unchecked
+    let mut s = Sim::new(Cell::Whole(T), Cell::Whole(O), Some(1), 0);
+    s.rom_fail_left = 1;
+    let mut m = boot(&mut s, true);
+    assert_eq!((m.diag().state, m.diag().via, running(&s)), (State::Running, Via::Unchecked, Some((O, 1))));
+    assert_eq!(m.install(target_fw(1, N)), Err("unchecked"));
+    // a checked pair whose selector moved to the other slot since (a bench write): read in the session, refused
+    let (mut s, mut m) = working();
+    s.sel = [SelRec::Valid { slot: 1, trial: false, seq: 7 }, SelRec::Absent];
+    install(&mut s, &mut m, target_fw(1, N));
+    assert_eq!((m.diag().up, m.diag().up_reason, s.slots[1]), (Up::Failed, Some("selected"), Cell::Whole(O)));
+    assert!(s.boot_writes.is_empty());
+    let (mut s, mut m) = working();
+    s.sel = [SelRec::Corrupt, SelRec::Corrupt];
+    install(&mut s, &mut m, target_fw(1, N));
+    assert_eq!((m.diag().up_reason, s.slots[1]), (Some("selected"), Cell::Whole(O)), "an unreadable selector");
+}
+
+/// review-734 M4: while the P4 boots on trial (or the GOOD record is due) the other C6 slot is the rollback pair's:
+/// no install into it.
+#[test]
+fn no_install_while_the_p4_pair_is_on_trial() {
+    let mut s = Sim::new(Cell::Whole(T), Cell::Whole(O), Some(0), 0);
+    s.p4_trial = true;
+    s.sel = [SelRec::Valid { slot: 0, trial: true, seq: 1 }, SelRec::Absent];
+    let mut m = boot(&mut s, false);
+    assert!(m.diag().good_due);
+    assert_eq!(m.install(target_fw(1, N)), Err("p4_trial"));
+    assert_eq!(s.boot_writes.len(), 0);
+    // GOOD done (the next boot, no longer on trial): allowed again
+    s.p4_trial = false;
+    let mut m = boot(&mut s, true);
+    assert!(!m.diag().good_due);
+    install(&mut s, &mut m, target_fw(1, N));
+    assert_eq!(m.diag().up, Up::Done);
+}
