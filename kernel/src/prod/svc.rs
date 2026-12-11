@@ -545,6 +545,7 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
 }
 
 /// A card image ready to start: its place, grant and flat bytes (in the staging block, until the next load).
+#[cfg(feature = "blk")]
 pub(super) struct Card {
     pub place: usize,
     pub grant: lichen_kcore::grant::Grant,
@@ -554,6 +555,7 @@ pub(super) struct Card {
 /// Checks and flattens the app image `file`, installed as `id`, with the same cold code as a table image. `Err`:
 /// `Ok(None)` no staging block yet (try again), else why it is refused (`svcsup::COLD_*`).
 #[cfg(feature = "blk")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn load_card(file: &[u8], id: &str) -> Result<Card, Option<i32>> {
     let v = svc().ok_or(None)?;
     stage_block(v).map_err(|_| None)?;

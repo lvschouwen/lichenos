@@ -13,7 +13,7 @@ use core::sync::atomic::Ordering::Acquire;
 use lichen_abi::svc::blk::Job;
 use lichen_abi::svc::fs::Volume;
 use lichen_kcore::fscmd::{self, FsCmd};
-use lichen_kcore::ingress::Refusal;
+use lichen_kcore::ingress::{Ingress, Refusal};
 
 const fn verb(job: Job) -> &'static str {
     match job {
@@ -21,6 +21,7 @@ const fn verb(job: Job) -> &'static str {
         Job::Format => "format",
         Job::Put => "put",
         Job::Sum => "sum",
+        Job::Remove => "rm",
         Job::Load | Job::None => "none",
     }
 }
@@ -50,6 +51,19 @@ const fn state_name(v: Volume) -> &'static str {
     }
 }
 
+/// Source, staging, validation, install (#640): an app image is checked as the launch will check it before it may
+/// replace the installed one. A bad one is dropped and the old app stays.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn validate(q: &mut Ingress, len: u32) -> Result<(), &'static str> {
+    let Some(id) = fscmd::app_image(q.path()) else { return Ok(()) };
+    let ok = lichen_kcore::procman::sd_name_ok(id) && super::svc::load_card(&staging()[..len as usize], id).is_ok();
+    if !ok {
+        q.abort();
+        return Err("image");
+    }
+    Ok(())
+}
+
 /// One `fs ...` line of the dev console.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
@@ -73,6 +87,7 @@ fn run(line: &str) -> Result<(), &'static str> {
         FsCmd::Check { deep } => q.request(Job::Check, u32::from(deep), "").map_err(refused),
         FsCmd::Format(state) => q.request(Job::Format, state as u32, "").map_err(refused),
         FsCmd::Sum(path) => q.request(Job::Sum, 0, path).map_err(refused),
+        FsCmd::Remove(path) => q.request(Job::Remove, 0, path).map_err(refused),
         // the kernel writes it itself: fs sees the damage at its next boot or probe
         FsCmd::Wipe(state) => {
             match super::blkdrv::svc().wipe(state) {
@@ -97,6 +112,7 @@ fn run(line: &str) -> Result<(), &'static str> {
         FsCmd::Commit(digest) => {
             let hash = |d: &[u8]| lichen_kcore::sha::sha256_parts(&[d]);
             let len = q.commit(staging(), &digest, hash).map_err(refused)?;
+            validate(q, len)?;
             // the data is the job's now: `fs put ok|err` follows when fs has written it
             kreplyln!("fs commit ok len={len}");
             Ok(())

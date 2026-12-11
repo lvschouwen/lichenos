@@ -3,6 +3,7 @@
 //! - `fs check [deep]`, `fs sum <path>`: read-only reports;
 //! - `fs format blank|foreign|corrupt|ok`: destroys the card, naming the volume state it expects to destroy;
 //! - `fs wipe blank|foreign|corrupt`: damages the card so that it is in that state (bench rows for "mount never writes");
+//! - `fs rm <path>`: removes a file or an empty directory (an app is uninstalled file first);
 //! - `fs put <len> <path>`, `fs data <base64>` ..., `fs commit <sha256 hex>`, `fs abort`: an upload into the volume.
 //!
 //! A path is absolute, `[a-z0-9._-]` components: what an app id, the layout's directories and a test file need.
@@ -18,10 +19,17 @@ pub enum FsCmd<'a> {
     Format(Volume),
     Wipe(Volume),
     Sum(&'a str),
+    Remove(&'a str),
     Put { len: u32, path: &'a str },
     Data { bytes: [u8; DATA_MAX], len: usize },
     Commit([u8; 32]),
     Abort,
+}
+
+/// The id when `path` is where an app's image is installed (`/apps/<id>/app.elf`).
+pub fn app_image(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/apps/")?.strip_suffix("/app.elf")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
 /// Whether `line` is a storage dev command (well formed or not).
@@ -127,6 +135,7 @@ pub fn parse(line: &str) -> Result<FsCmd<'_>, &'static str> {
             v => Ok(FsCmd::Wipe(v)),
         },
         ("sum", Some(p), None) => path_ok(p).map(FsCmd::Sum),
+        ("rm", Some(p), None) => path_ok(p).map(FsCmd::Remove),
         ("put", Some(len), Some(p)) => {
             let len = len.parse().map_err(|_| BAD)?;
             Ok(FsCmd::Put { len, path: path_ok(p)? })
@@ -154,6 +163,8 @@ mod tests {
         assert_eq!(parse("fs sum /apps/a/app.elf"), Ok(FsCmd::Sum("/apps/a/app.elf")));
         assert_eq!(parse("fs put 900 /data/x"), Ok(FsCmd::Put { len: 900, path: "/data/x" }));
         assert_eq!(parse("fs abort"), Ok(FsCmd::Abort));
+        assert_eq!(parse("fs rm /apps/a/app.elf"), Ok(FsCmd::Remove("/apps/a/app.elf")));
+        assert!(parse("fs rm /").is_err() && parse("fs rm apps").is_err());
         for bad in [
             "fs",
             "fs format",
@@ -174,6 +185,15 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(is_fs("fs nonsense") && !is_fs("fsx") && !is_fs("setting get a"));
+    }
+
+    #[test]
+    fn only_an_installed_image_path_names_an_app() {
+        assert_eq!(app_image("/apps/hello/app.elf"), Some("hello"));
+        for other in ["/apps/app.elf", "/apps//app.elf", "/apps/a/b/app.elf", "/apps/a/app.elf.new", "/data/a/app.elf"]
+        {
+            assert_eq!(app_image(other), None, "{other}");
+        }
     }
 
     #[test]

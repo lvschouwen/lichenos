@@ -179,6 +179,14 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         self.with_root(|v, cap| read_file(v, cap, path, sink))
     }
 
+    /// Removes the file or empty directory at `path` and makes it durable.
+    pub fn remove_path(&mut self, path: &str) -> Result<(), isize> {
+        self.with_root(|v, cap| {
+            v.remove(cap, path).map_err(errno)?;
+            v.sync().map_err(errno)
+        })
+    }
+
     /// The length and CRC-32 of the file at `path`.
     pub fn sum(&mut self, path: &str) -> Result<FileSum, isize> {
         self.with_root(|v, cap| sum_file(v, cap, path))

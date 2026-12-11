@@ -1074,10 +1074,10 @@ class StorageTests(unittest.TestCase):
 
     def test_the_storage_words_have_their_own_grammar(self):
         for ok in ("fs check", "fs check deep", "fs format foreign", "fs format ok", "fs wipe blank", "fs abort",
-                   "fs sum /apps/a.b-c/app.elf", "fs upload /data/x/f_1"):
+                   "fs sum /apps/a.b-c/app.elf", "fs rm /apps/a", "fs upload /data/x/f_1"):
             self.assertTrue(capture.word_ok(ok), ok)
         for bad in ("fs", "fs format", "fs format all", "fs wipe ok", "fs put 1 /a", "fs data AAAA", "fs sum a", "fs sum /",
-                    "fs sum /a/../b", "fs sum /a//b", "fs sum /A", "fs sum /a b", "fs sum /a;b", "fs upload /" + "a" * 80,
+                    "fs sum /a/../b", "fs sum /a//b", "fs sum /A", "fs sum /a b", "fs rm /a/..", "fs rm a", "fs sum /a;b", "fs upload /" + "a" * 80,
                     "ver;fs format ok", "fs check now"):
             self.assertFalse(capture.word_ok(bad), bad)
         self.assertFalse(capture.retry_ok("fs format ok"))

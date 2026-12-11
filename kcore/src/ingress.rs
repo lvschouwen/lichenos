@@ -162,6 +162,11 @@ impl Ingress {
         Ok(self.arg)
     }
 
+    /// The path of the current job (what a source's validation looks at before fs takes it).
+    pub fn path(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.path_len as usize]).unwrap_or("")
+    }
+
     /// Drops an open upload or a job nobody has taken, if there is one. False when the slot is not the source's to drop:
     /// fs is on the job, or it is the kernel's own `Load`.
     pub fn abort(&mut self) -> bool {

@@ -71,7 +71,7 @@ MAX_WORDS = 16
 # The storage words (#836, remote.rs fs_word_ok: keep both equal): their paths need their own exact grammar.
 FS_PATH = r"(?=.{1,80}$)(?:/(?!\.{1,2}(?:/|$))[a-z0-9._-]+)+"
 FS_PATH_RE = re.compile(FS_PATH)
-FS_WORD = re.compile(r"fs (check( deep)?|format (blank|foreign|corrupt|ok)|wipe (blank|foreign|corrupt)|abort|(sum|upload) [^ ]+)")
+FS_WORD = re.compile(r"fs (check( deep)?|format (blank|foreign|corrupt|ok)|wipe (blank|foreign|corrupt)|abort|(sum|upload|rm) [^ ]+)")
 # `fs upload <path>` is the helper's own word: the file lichen-bench put at UPLOAD goes out as these console lines.
 UPLOAD = os.path.expanduser("~/badge/v3/upload.bin")
 UPLOAD_MAX = 512 * 1024  # the kernel's staging block (remote.rs UPLOAD_MAX)
@@ -98,7 +98,7 @@ def word_ok(w):
     m = FS_WORD.fullmatch(w)
     if m is None:
         return False
-    return not w.startswith(("fs sum ", "fs upload ")) or FS_PATH_RE.fullmatch(w.split(" ", 2)[2]) is not None
+    return not w.startswith(("fs sum ", "fs upload ", "fs rm ")) or FS_PATH_RE.fullmatch(w.split(" ", 2)[2]) is not None
 
 
 def fs_secs(word):

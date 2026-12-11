@@ -74,6 +74,8 @@ wire_enum! {
         Sum = 4,
         /// Send the file at `path` to the kernel (JOB_WRITE): an app image to start.
         Load = 5,
+        /// Remove the file or empty directory at `path`.
+        Remove = 6,
     }
 }
 

@@ -57,22 +57,24 @@ pub(super) fn slot() -> (&'static mut Ingress, &'static mut [u8]) {
 /// fs finished `job`. A load that worked is picked up by the serve pass (`sdapps`); one that did not answers its launch.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn report(job: Job, status: i32, _text: &str) {
-    if job == Job::Load {
-        if status != 0 {
-            super::plaunch::load_refused(status as isize);
+    match job {
+        Job::Load if status != 0 => super::plaunch::load_refused(status as isize),
+        Job::Load => {}
+        // every other job is the dev console's; an image without it files none
+        _ => {
+            #[cfg(feature = "sys-dev")]
+            super::jobcmd::report(job, status, _text);
         }
-        return;
     }
-    #[cfg(feature = "sys-dev")]
-    super::jobcmd::report(job, status, _text);
 }
 
 /// The fs life that had taken `job` ended.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn lost(job: Job) {
     if job == Job::Load {
-        return super::plaunch::load_refused(lichen_abi::err::EIO);
+        super::plaunch::load_refused(lichen_abi::err::EIO);
+    } else {
+        #[cfg(feature = "sys-dev")]
+        super::jobcmd::lost(job);
     }
-    #[cfg(feature = "sys-dev")]
-    super::jobcmd::lost(job);
 }

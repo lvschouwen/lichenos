@@ -388,6 +388,8 @@ mod tests {
             "fs check deep",
             "fs format foreign",
             "fs format blank",
+            "fs wipe corrupt",
+            "fs rm /apps/hello/app.elf",
             "fs sum /apps/hello/app.elf",
             "fs abort",
         ] {
@@ -437,6 +439,8 @@ mod tests {
             "fs",
             "fs format",
             "fs format everything",
+            "fs wipe ok",
+            "fs rm /apps/../sys",
             "fs upload /apps/a/app.elf",
             "fs put 4 /a",
             "fs data AAAA",

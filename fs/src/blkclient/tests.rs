@@ -426,10 +426,20 @@ fn a_load_job_sends_the_installed_image_to_the_kernel() {
     }
     let report = j.run(|q, _| q.request_load("/apps/hello/app.elf").unwrap());
     assert_eq!((report.0, report.1), (Job::Load, 0));
-    let mut svc = j.svc.borrow_mut();
-    let (q, staging) = svc.host().2.as_mut().unwrap();
-    assert_eq!(q.held(), Some(3000));
-    assert!(staging[..3000] == image[..]);
+    {
+        let mut svc = j.svc.borrow_mut();
+        let (q, staging) = svc.host().2.as_mut().unwrap();
+        assert_eq!(q.held(), Some(3000));
+        assert!(staging[..3000] == image[..]);
+        q.release();
+    }
+    // uninstall: the image, then its directory
+    assert_eq!(j.run(|q, _| q.request(Job::Remove, 0, "/apps/hello").unwrap()).1, err::ENOTEMPTY as i32);
+    for path in ["/apps/hello/app.elf", "/apps/hello"] {
+        assert_eq!(j.run(|q, _| q.request(Job::Remove, 0, path).unwrap()).1, 0, "{path}");
+    }
+    let report = j.run(|q, _| q.request_load("/apps/hello/app.elf").unwrap());
+    assert_eq!(report.1, err::ENOENT as i32);
 }
 
 /// One fs request from a peer that is not a system app: the reply's errno, or the data of a READ.

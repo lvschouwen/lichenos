@@ -76,6 +76,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
                 Ok(())
             }
+            Job::Remove => self.remove_path(path),
             Job::Sum => {
                 let s = self.sum(path)?;
                 let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
