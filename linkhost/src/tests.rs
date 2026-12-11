@@ -536,3 +536,66 @@ fn a_new_session_forgets_the_frames_of_the_old_one() {
     r.until("a frame after the reset", 500, |r| r.h.net_take().is_some());
     assert_eq!(r.h.net_take(), Some(&eth(60, 2)[..]));
 }
+
+/// Steps until the radio's thread would see the scan request.
+fn scan_at_radio(r: &mut Rig) {
+    for _ in 0..300 {
+        if r.s.eng.take_scan() {
+            return;
+        }
+        r.step();
+    }
+    panic!("the scan never reached the radio");
+}
+
+fn ap(name: &[u8], rssi: i8) -> lichen_link::wifi::ScanEntry {
+    lichen_link::wifi::ScanEntry::new(name, [2, 0, 0, 0, 0, 1], 6, rssi, lichen_link::wifi::Auth::Wpa2).unwrap()
+}
+
+#[test]
+fn a_scan_goes_to_the_radio_and_its_pages_come_back_as_one_list() {
+    use lichen_link::wifi::ScanStatus;
+    let mut r = Rig::up();
+    r.h.request_scan().unwrap();
+    assert_eq!(r.h.request_scan(), Err(ReqError::Busy));
+    scan_at_radio(&mut r);
+    let found: Vec<_> = (0..14i8).map(|i| ap(&[b'a' + i as u8], -30 - i)).collect();
+    r.s.eng.put_scan(&found);
+    r.until("the list", 500, |r| r.count(|e| *e == HostEvent::WifiScan(ScanStatus::Done)) == 1);
+    let got: Vec<_> = r.h.scan().iter().map(|e| (e.ssid().to_vec(), e.rssi)).collect();
+    assert_eq!(got.len(), 14);
+    assert_eq!(got[0], (b"a".to_vec(), -30), "strongest first, as sent");
+    assert_eq!(got[13], (b"n".to_vec(), -43));
+    // and a second scan starts a fresh list
+    r.h.request_scan().unwrap();
+    scan_at_radio(&mut r);
+    r.s.eng.put_scan(&found[..2]);
+    r.until("the second list", 500, |r| r.count(|e| matches!(e, HostEvent::WifiScan(_))) == 2);
+    assert_eq!(r.h.scan().len(), 2);
+}
+
+#[test]
+fn a_scan_during_a_join_comes_back_busy_and_a_pending_join_is_not_lost() {
+    use lichen_link::wifi::{Creds, Request, ScanStatus, StaState, Status};
+    let mut r = Rig::up();
+    r.s.eng.set_wifi_status(Status { state: StaState::Joining, ..Status::OFF });
+    r.run(50);
+    r.h.request_wifi(&Request::Join(Creds::new(b"lab", b"passphrase").unwrap())).unwrap();
+    r.h.request_scan().unwrap();
+    r.until("busy", 500, |r| r.count(|e| *e == HostEvent::WifiScan(ScanStatus::Busy)) == 1);
+    assert!(r.h.scan().is_empty());
+    assert!(!r.s.eng.take_scan(), "the radio never saw the scan");
+    r.until("the join at the station", 300, |r| r.s.eng.stats.wifi_reqs >= 1);
+    assert!(matches!(r.s.eng.take_wifi(), Some(Request::Join(_))));
+}
+
+#[test]
+fn a_radio_fault_is_reported_and_the_list_is_empty() {
+    use lichen_link::wifi::ScanStatus;
+    let mut r = Rig::up();
+    r.h.request_scan().unwrap();
+    scan_at_radio(&mut r);
+    r.s.eng.put_scan_fault();
+    r.until("fault", 300, |r| r.count(|e| *e == HostEvent::WifiScan(ScanStatus::Fault)) == 1);
+    assert!(r.h.scan().is_empty());
+}
