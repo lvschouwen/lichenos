@@ -1,0 +1,45 @@
+# Update trust (#866, WP1 #861)
+
+Integrity hashes are not authentication. An update (P4 slot image, C6 image, C6 stage) is accepted only when an
+Ed25519 signature over a manifest verifies; the manifest names the SHA-256 of every image the update writes.
+The check is `lichen_kcore::updsig` (pure, host-tested; `ed25519-compact` 2.6, MIT, no_std, with its `opt_size`
+feature: without it the verify path inlines to about 800 KB). The transport (card, USB, later the network) never
+decides trust.
+
+## Manifest
+Fixed 124 bytes, little-endian, no trailing bytes: magic `LSUM`, format 1, key id, link major (u16), version (u32),
+min-version (u32), then length (u32) + SHA-256 for the P4 slot image, the C6 image (the bundle's kernel part) and the
+C6 stage. The 64-byte signature covers the manifest bytes exactly as received. `tools/sign_update.py` builds and signs one.
+
+## Keys and rotation
+The kernel holds two trusted public keys (`TRUSTED_KEYS` in `kernel/src/p4up/cold.rs`); the manifest's key id picks the
+one that must verify it, so the old and the new key are both accepted during a rotation, and a kernel drops one by
+emptying its slot. An empty slot (`None`) verifies nothing.
+- Slot 0: the release key. A **placeholder** (None) until the owner generates the pair offline and replaces it. The
+  private half never enters the repository or a build host.
+- Slot 1: the development key, compiled only into `sys-dev` images. Its private seed lives outside the repository
+  (the owner's and the bench's); a production image has no key in slot 1.
+
+Keys are a kernel constant, not yet in the P4 stage's read-only flash as the decision intended; moving them is a follow-up.
+
+## Versions (anti-rollback)
+`INSTALLED_VERSION` (same file) is the running image's version, raised by hand with each release (no monotonic
+version existed: the build id `fw-<sha>` is not ordered). An update is refused when `version < installed`
+(`sig_rollback`) or `installed < min_version` (`sig_too_old`: the release demands an intermediate step). The owner-held
+dev override for a deliberate downgrade is not implemented; a sys-dev image built with a lower constant does it on the bench.
+
+## Order of checks (console words `p4up put|verify|clear`, then `p4up sd|usb`)
+1. `put` gathers the manifest and signature in lines of at most 40 bytes (`tools/sign_update.py --hex` writes them);
+   `verify` checks the signature, then the version rules. Nothing is trusted before the signature.
+2. `p4up sd|usb` refuses without a verified manifest (`no_manifest`) before the writer and before the flash driver's
+   arm: no erase. The old unauthenticated `p4up expect` is gone.
+3. The slot's read-back must hash to the signed length and SHA-256 before sector 0 (the header) is programmed; the
+   image's own C6 manifest link major must equal the signed one (`sig_link_major`).
+4. The C6 stage's signed hash is checked from the bundle's first window before the install's first erase (`sig_hash`);
+   the C6 image's is computed as it streams and a mismatch fails the install's result, so TRIAL is never set.
+
+## Known limits (for the reviewer)
+- A validly signed manifest followed by wrong C6 image bytes still erases the inactive C6 slot before the stream hash can
+  fail (the image is streamed, not staged); it never becomes the pair's TRIAL.
+- The sys-dev `c6up sd|usb` words start a C6 install without a manifest (bench recovery); they exist only in sys-dev images.
+- App packages (#516) need an app-scoped key policy: a separate issue.

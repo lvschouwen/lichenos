@@ -32,6 +32,7 @@ use lichen_kcore::c6rom::Part;
 #[cfg(feature = "sys-dev")]
 use lichen_kcore::c6upcmd::{self, C6Up};
 use lichen_kcore::ingress::Refusal;
+use lichen_kcore::updsig::{Image, ImageCheck};
 
 /// A USB upload that brings no byte for this long ends the install (the C6 sits in its ROM loader, dark, meanwhile).
 const UPLOAD_IDLE_US: u64 = 30_000_000;
@@ -55,6 +56,24 @@ enum Step {
     Stream,
 }
 
+/// What a signed update (#866) holds the C6 install to: the stage's signed hash (checked before the install's first
+/// erase, from the bundle's first window) and the kernel part's, hashed as the stream delivers it.
+pub(in crate::c6) struct SigCheck {
+    stage: Image,
+    kernel: ImageCheck,
+    /// The part offset the next in-order block starts at; a re-delivered block (a retried write) is not hashed twice.
+    pos: u32,
+}
+
+impl SigCheck {
+    pub(super) fn feed(&mut self, offset: u32, bytes: &[u8]) {
+        if offset == self.pos {
+            self.kernel.update(bytes);
+            self.pos += bytes.len() as u32;
+        }
+    }
+}
+
 /// The install's state, in the manager's PSRAM block.
 pub(in crate::c6) struct Inst {
     src: Option<Source>,
@@ -75,6 +94,8 @@ pub(in crate::c6) struct Inst {
     result: Option<Result<(u32, u8), &'static str>>,
     /// A card window that failed (`window_failed`), until the next pass reads it.
     failed: Option<i32>,
+    /// A signed update's hashes (`start`'s `signed`); None for the sys-dev `c6up` words' own install.
+    pub(super) sig: Option<SigCheck>,
 }
 
 impl Inst {
@@ -92,6 +113,7 @@ impl Inst {
             orphan: false,
             result: None,
             failed: None,
+            sig: None,
         }
     }
 }
@@ -155,14 +177,17 @@ pub(crate) enum InstallSource<'a> {
 /// change until then: its image is verified and its manifest read at the start.
 #[allow(dead_code)] // until the updater (#640) calls it
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-pub(crate) fn start(src: InstallSource<'_>) -> Result<(), &'static str> {
+pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> Result<(), &'static str> {
     let w = work().ok_or("no_manager")?;
     let src = match src {
         InstallSource::Sd(path) => sd_source(path)?,
         InstallSource::Usb { total } if total > 0 => Source::Usb { total },
         InstallSource::Usb { .. } => return Err("short"),
     };
-    open(w, src)
+    open(w, src)?;
+    // the hashes the signed manifest named for this install (set after `open` armed it, before its first pass)
+    w.s.inst.sig = signed.map(|(stage, kernel)| SigCheck { stage, kernel: ImageCheck::new(kernel), pos: 0 });
+    Ok(())
 }
 
 /// Whether an install into the other C6 slot may start now (`Manager::may_install`): the updater asks before its first
@@ -311,6 +336,13 @@ fn header(w: &mut Work, now: u64) {
         return end(w, Err(e));
     }
     // the new stage, in case the install has to rewrite the C6's (it is ahead of the kernel, in this first window)
+    if let Some(sig) = &w.s.inst.sig {
+        // the signed stage hash is checked before the install can erase anything
+        let b = held.get(s.data_offset as usize..(s.data_offset + s.len) as usize).unwrap_or(&[]);
+        if let Err(e) = sig.stage.matches(b.len() as u32, &lichen_kcore::sha::sha256_parts(&[b])) {
+            return end(w, Err(e.name()));
+        }
+    }
     let stage = super::ops::stage(w);
     match held.get(s.data_offset as usize..(s.data_offset + s.len) as usize) {
         Some(b) if b.len() <= stage.len() => stage[..b.len()].copy_from_slice(b),
@@ -333,7 +365,8 @@ fn header(w: &mut Work, now: u64) {
 fn stream(w: &mut Work, now: u64) {
     if w.s.mgr.installing().is_none() {
         let d = w.s.mgr.diag();
-        return end(w, if d.up == Up::Done { Ok(()) } else { Err(d.up_reason.unwrap_or("install")) });
+        let r = if d.up == Up::Done { sig_final(w) } else { Err(d.up_reason.unwrap_or("install")) };
+        return end(w, r);
     }
     if let Err(e) = arrival(w, now) {
         return stop(w, now, e);
@@ -350,6 +383,16 @@ fn stream(w: &mut Work, now: u64) {
             ask(w, at, now);
         }
         None => ask(w, at, now),
+    }
+}
+
+/// A signed install's last check: the kernel part the stream delivered is the signed image (#866). A mismatch fails the
+/// install's result, so the updater never sets TRIAL for it.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn sig_final(w: &mut Work) -> Result<(), &'static str> {
+    match w.s.inst.sig.take() {
+        Some(s) => s.kernel.finish().map_err(|e| e.name()),
+        None => Ok(()),
     }
 }
 

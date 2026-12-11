@@ -639,6 +639,9 @@ impl Io for RomIo<'_> {
                 Ok(r) => match staging.get(r) {
                     Some(b) if b.len() == buf.len() => {
                         buf.copy_from_slice(b);
+                        if let Some(sig) = inst.sig.as_mut() {
+                            sig.feed(offset, b);
+                        }
                         true
                     }
                     _ => false,

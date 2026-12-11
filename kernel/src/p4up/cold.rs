@@ -2,7 +2,10 @@
 //! verify, the C6 pair install and TRIAL. Core 0 only; cold code (the module's name), reached from `p4up::poll`'s entry
 //! and the cold console dispatch.
 //!
-//! 1. **Start** (`p4up sd <path>` / `p4up usb`, after `p4up expect <len> <sha256>`): only when this boot is behind
+//! 0. **Trust** (#866): `p4up put <hex>`... and `p4up verify` gather the signed manifest and check its Ed25519
+//!    signature against `TRUSTED_KEYS` and `INSTALLED_VERSION` (`lichen_kcore::updsig`). Nothing below starts without
+//!    one, and the slot's length and SHA-256, the C6 stage's and the C6 image's all come from it.
+//! 1. **Start** (`p4up sd <path>` / `p4up usb`, after a verified manifest): only when this boot is behind
 //!    its GOOD (`health::good_settled`), the bootstate record holds the booted slot GOOD for this image and the boot
 //!    was a plain one (`slotwrite::other_slot`), and the C6 side would accept an install for the other slot
 //!    (`c6::install_may_other`). Then the flash driver arms the other slot, and nothing else.
@@ -30,13 +33,30 @@ use boot_core::{c6man, layout, slotwrite};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::ingress::Refusal;
-use lichen_kcore::p4up::{Expect, Head, IoError, SlotIo, Step, Writer, SECTOR};
+use lichen_kcore::p4up::{Head, IoError, SlotIo, Step, Writer, SECTOR};
 use lichen_kcore::p4upcmd::{self, P4Up};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
+use lichen_kcore::updsig::{self, Gather, TrustedKeys, Verified};
 
 /// Flash work per serve pass after the first step (an erase alone may take longer): the console answers and the RWDT
 /// is fed every pass. A bench row tunes it.
 const PASS_US: u64 = 8_000;
+/// The trusted update keys (#866). Slot 0 is the release key: a placeholder (None) until the owner generates the pair
+/// and replaces it (docs/update-trust.md); an empty slot verifies nothing. Slot 1 holds the sys-dev images' development
+/// key, whose private half is not in the repository; a production image has no key in it, so it accepts nothing until
+/// the release key is set.
+#[cfg(feature = "sys-dev")]
+const DEV_KEY: Option<[u8; 32]> = Some([
+    0xaa, 0x9a, 0xda, 0xf4, 0x12, 0x98, 0xc2, 0x22, 0x42, 0x3d, 0x8c, 0x04, 0x61, 0xc6, 0xe7, 0xfa, 0xcc, 0xa1, 0xb8,
+    0x68, 0xa6, 0xc8, 0xad, 0x08, 0x4e, 0xfc, 0xe5, 0xb0, 0x7d, 0x2f, 0x5e, 0xe1,
+]);
+#[cfg(not(feature = "sys-dev"))]
+const DEV_KEY: Option<[u8; 32]> = None;
+const TRUSTED_KEYS: TrustedKeys = [None, DEV_KEY];
+/// The version of the running image, for the anti-rollback rule (manifest version >= this). Raised by hand with each
+/// release the signer can name; the next image's constant is what the following update is checked against.
+const INSTALLED_VERSION: u32 = 1;
+
 /// A USB upload that brings no byte for this long ends the update.
 const UPLOAD_IDLE_US: u64 = 30_000_000;
 /// A card window fs has not delivered in this long ends it too.
@@ -68,7 +88,10 @@ enum Phase {
 
 struct State {
     phase: Phase,
-    expect: Option<Expect>,
+    /// The signed manifest being gathered, the verified one waiting for a start, and the one a running update holds.
+    gather: Gather,
+    verified: Option<Verified>,
+    active: Option<Verified>,
     src: Option<Source>,
     slot: u8,
     writer: Option<Writer>,
@@ -107,7 +130,9 @@ fn alloc() -> Result<&'static mut Up, &'static str> {
     let p = (CACHED_BASE + b.off) as *mut Up;
     let s = State {
         phase: Phase::Idle,
-        expect: None,
+        gather: Gather::new(),
+        verified: None,
+        active: None,
         src: None,
         slot: 0,
         writer: None,
@@ -146,14 +171,37 @@ fn run(line: &str) -> Result<(), &'static str> {
     let cmd = p4upcmd::parse(line)?;
     let u = alloc()?;
     match cmd {
-        P4Up::Expect(e) => {
+        P4Up::Put(c) => {
             if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) {
                 return Err("busy");
             }
-            u.s.expect = Some(e);
+            u.s.gather.push(c.bytes()).map_err(|e| e.name())?;
+            kreplyln!("p4up put have={}/{}", u.s.gather.len(), updsig::SIGNED_LEN);
+            Ok(())
+        }
+        P4Up::Verify => {
+            if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) {
+                return Err("busy");
+            }
+            u.s.verified = None;
+            let v = u.s.gather.take_verified(&TRUSTED_KEYS, INSTALLED_VERSION).map_err(|e| e.name())?;
+            let e = v.p4_expect();
             let mut sha8 = [0u8; 8];
             sha8.copy_from_slice(&e.sha256[..8]);
-            kreplyln!("p4up expect len={} sha8={}", e.len, h8(&hex8(&sha8)));
+            kreplyln!(
+                "p4up verified key={} version={} link={} len={} sha8={}",
+                v.key_id(),
+                v.version(),
+                v.link_major(),
+                e.len,
+                h8(&hex8(&sha8))
+            );
+            u.s.verified = Some(v);
+            Ok(())
+        }
+        P4Up::Clear => {
+            u.s.gather.clear();
+            u.s.verified = None;
             Ok(())
         }
         P4Up::Sd(path) => open(u, sd_source(path)?),
@@ -183,7 +231,9 @@ fn open(u: &mut Up, src: Source) -> Result<(), &'static str> {
     if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || queue().window_open() {
         return Err("busy");
     }
-    let expect = u.s.expect.ok_or("no_expect")?;
+    // the gate: no signed manifest, no erase (the writer and the flash driver's arm come after it)
+    let signed = u.s.verified.ok_or("no_manifest")?;
+    let expect = signed.p4_expect();
     if !crate::health::good_settled() {
         return Err("not_confirmed");
     }
@@ -195,7 +245,7 @@ fn open(u: &mut Up, src: Source) -> Result<(), &'static str> {
     let writer = Writer::new(expect, layout::KERNEL_SLOTS[usize::from(slot)].size).map_err(|e| e.name())?;
     flash::arm_slot(slot).map_err(|_| "arm")?;
     // one start per announcement: a later file never runs against an earlier digest
-    u.s.expect = None;
+    (u.s.verified, u.s.active) = (None, Some(signed));
     (u.s.phase, u.s.src, u.s.slot, u.s.writer) = (Phase::Writing, Some(src), slot, Some(writer));
     (u.s.asked, u.s.lost, u.s.got, u.s.since) = (None, 0, queue().received(), now_us());
     kreplyln!("p4up begin slot={} len={}", slot_name(slot), expect.len);
@@ -236,6 +286,7 @@ fn end(u: &mut Up, r: Result<(), &'static str>) {
         queue().release();
     }
     (u.s.phase, u.s.src, u.s.writer, u.s.asked) = (Phase::Idle, None, None, None);
+    u.s.active = None;
     match r {
         Ok(()) => kreplyln!("p4up ok"),
         Err(e) => kreplyln!("p4up err reason={e}"),
@@ -348,7 +399,7 @@ fn arrival(u: &mut Up, now: u64) -> Result<(), &'static str> {
 
 /// Ask the source for the window from image byte `at`.
 fn ask(u: &mut Up, at: u32, now: u64) {
-    let len = u.s.expect.map_or(0, |e| e.len);
+    let len = u.s.active.map_or(0, |v| v.p4_expect().len);
     let q = queue();
     let asked = match u.s.src {
         Some(Source::Sd { path, len }) => {
@@ -374,7 +425,7 @@ fn ask(u: &mut Up, at: u32, now: u64) {
 
 /// The slot's ESP image as the stage will see it: verified, its SHA-256 for the bootstate binding, ending before the
 /// KCOLD blob, and the C6 manifest the pair must match.
-fn check_image(slot: u8) -> Result<([u8; 8], u32), &'static str> {
+fn check_image(slot: u8) -> Result<([u8; 8], u32, u16), &'static str> {
     let part = layout::KERNEL_SLOTS[usize::from(slot)];
     let mut f = SpiFlash::take().ok_or("flash_busy")?;
     let opts = VerifyOpts { chip_id: CHIP_ID_ESP32P4, require_hash: true };
@@ -389,12 +440,20 @@ fn check_image(slot: u8) -> Result<([u8; 8], u32), &'static str> {
     })?;
     let mut sha8 = [0u8; 8];
     sha8.copy_from_slice(&v.sha256[..8]);
-    Ok((sha8, m.fw_id))
+    Ok((sha8, m.fw_id, m.link_major.into()))
 }
 
 fn verify(u: &mut Up) {
     match check_image(u.s.slot) {
-        Ok((sha8, fw_id)) => {
+        // the signed manifest's link major is the one the image's own C6 manifest names
+        Ok((_, _, link)) if u.s.active.is_none_or(|v| v.link_major() != link) => {
+            let blanked = blank(u.s.slot);
+            end(u, Err("sig_link_major"));
+            if let Err(b) = blanked {
+                kreplyln!("p4up err reason={b} (header not erased)");
+            }
+        }
+        Ok((sha8, fw_id, _)) => {
             flash::disarm_slot();
             (u.s.phase, u.s.src, u.s.writer) = (Phase::Written { sha8, fw_id }, None, None);
             kreplyln!(
@@ -430,7 +489,10 @@ fn blank(slot: u8) -> Result<(), &'static str> {
 fn pair(u: &mut Up, src: InstallSource<'_>) -> Result<(), &'static str> {
     let Phase::Written { sha8, fw_id } = u.s.phase else { return Err("not_written") };
     let _ = c6::install_result(); // an older install's outcome is not this one's
-    c6::install_start(src)?;
+                                  // the C6 stage's and image's signed hashes go with the install: the stage is checked before its first erase, the image
+                                  // as it streams (a mismatch fails the install, so no TRIAL)
+    let v = u.s.active.ok_or("no_manifest")?;
+    c6::install_start(src, Some((v.stage(), v.c6())))?;
     u.s.phase = Phase::Pairing { sha8, fw_id };
     Ok(())
 }
@@ -442,7 +504,7 @@ fn paired(u: &mut Up, sha8: [u8; 8], fw_id: u32) {
     let slot = u.s.slot;
     match lichen_kcore::p4up::pair_ok(r, fw_id, slot).and_then(|()| trial(slot, sha8)) {
         Ok(seq) => {
-            u.s.phase = Phase::Idle;
+            (u.s.phase, u.s.active) = (Phase::Idle, None);
             let s8 = hex8(&sha8);
             kreplyln!(
                 "p4up trial slot={} sha8={} c6fw={fw_id:08x} seq={seq}: reboot to try it",

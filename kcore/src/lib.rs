@@ -80,4 +80,5 @@ pub mod tca8418;
 pub mod timebase;
 pub mod trap;
 pub mod tsens;
+pub mod updsig;
 pub mod view;
