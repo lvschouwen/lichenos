@@ -70,6 +70,12 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
                 Ok(())
             }
+            Job::Load => {
+                let mut sink = |at: u32, data: &[u8]| kernel.borrow_mut().job_write(at, data);
+                let s = self.load(path, &mut sink)?;
+                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                Ok(())
+            }
             Job::Sum => {
                 let s = self.sum(path)?;
                 let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);

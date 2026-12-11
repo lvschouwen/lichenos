@@ -85,8 +85,8 @@ impl Host for Fake {
     fn now_ms(&self) -> u64 {
         self.now
     }
-    fn jobs(&mut self) -> Option<(&mut Ingress, &[u8])> {
-        self.jobs.as_mut().map(|(q, s)| (q, s.as_slice()))
+    fn jobs(&mut self) -> Option<(&mut Ingress, &mut [u8])> {
+        self.jobs.as_mut().map(|(q, s)| (q, s.as_mut_slice()))
     }
     fn job_report(&mut self, job: Job, status: i32, text: &str) {
         self.reports.push((job, status, text.into()));

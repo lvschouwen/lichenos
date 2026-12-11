@@ -23,25 +23,7 @@ impl<'a> Launcher<'a> {
         if arg != 0 {
             return Err(err::EINVAL);
         }
-        let r = self.recs.iter_mut().flatten().find(|r| r.name == name).ok_or(err::ENOENT)?;
-        if !matches!(r.st, St::Idle | St::Gone(..)) {
-            return Err(err::EBUSY);
-        }
-        *r = Rec {
-            st: St::Want,
-            parent,
-            spawn: Some(held),
-            spawn_ans: None,
-            wait: None,
-            wait_ans: None,
-            since: None,
-            not_before: None,
-            parent_place: held.p,
-            kill: false,
-            orphan: false,
-            ..*r
-        };
-        Ok(())
+        self.book_spawn(parent, name, held)
     }
 
     /// The held calls that have their answer, each once: the caller's place and header, and the answer. A WAIT's answer

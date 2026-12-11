@@ -16,7 +16,7 @@ use crate::MountToken;
 use core::cell::RefCell;
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode, Header, MSG_MAX};
-use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, ESTALE, JOB_PATH_MAX, PARTS, PART_BYTES};
+use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, APP_MAX, ESTALE, JOB_PATH_MAX, PARTS, PART_BYTES};
 
 /// One request to the block service and its reply, in whole messages. `Err` is an errno: the service's own answer
 /// (an error reply) or the transport's (ETIMEDOUT, EPIPE for a service that ended, ENODEV when nothing is connected).
@@ -171,6 +171,22 @@ impl<T: Transport> BlkClient<T> {
         })
     }
 
+    /// The next piece of a `Load` job's file, at `offset`.
+    pub fn job_write(&mut self, offset: u32, data: &[u8]) -> Result<(), isize> {
+        self.rpc(&Request::JobWrite { offset, data }, |r| matches!(r, Reply::JobWritten).then_some(()))
+    }
+
+    /// The installed id of the app behind `pid`, as the kernel knows it: its length in `out`, 0 for none.
+    pub fn whois(&mut self, pid: u32, out: &mut [u8; APP_MAX]) -> Result<usize, isize> {
+        self.rpc(&Request::Whois { pid }, |r| match r {
+            Reply::Who { app } => {
+                out.get_mut(..app.len())?.copy_from_slice(app.as_bytes());
+                Some(app.len())
+            }
+            _ => None,
+        })
+    }
+
     pub fn job_done(&mut self, status: i32, text: &str) -> Result<(), isize> {
         self.rpc(&Request::JobDone { status, text }, |r| matches!(r, Reply::JobDone).then_some(()))
     }
@@ -281,6 +297,10 @@ impl<'m, T: Transport, K> Medium<'m> for BlkMedium<'m, T, K> {
     }
     fn faults(&self) -> u32 {
         self.blk.borrow().faults()
+    }
+    fn app_of(&mut self, pid: u32, out: &mut [u8; APP_MAX]) -> usize {
+        // a kernel that cannot say is a kernel that vouches for nobody
+        self.blk.borrow_mut().whois(pid, out).unwrap_or(0)
     }
 }
 

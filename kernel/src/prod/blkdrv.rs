@@ -275,18 +275,20 @@ impl Host for Board {
     fn now_ms(&self) -> u64 {
         crate::timebase::now_us() / 1000
     }
-    #[cfg(feature = "sys-dev")]
-    fn jobs(&mut self) -> Option<(&mut lichen_kcore::ingress::Ingress, &[u8])> {
+    fn jobs(&mut self) -> Option<(&mut lichen_kcore::ingress::Ingress, &mut [u8])> {
         let (q, staging) = super::jobs::slot();
         Some((q, staging))
     }
-    #[cfg(feature = "sys-dev")]
     fn job_report(&mut self, job: lichen_abi::svc::blk::Job, status: i32, text: &str) {
         super::jobs::report(job, status, text);
     }
-    #[cfg(feature = "sys-dev")]
     fn job_lost(&mut self, job: lichen_abi::svc::blk::Job) {
         super::jobs::lost(job);
+    }
+    /// The installed app behind `pid`, a process of core 1 (#634): the launch book's word, never the process's.
+    fn whois(&mut self, pid: u32, out: &mut [u8; lichen_abi::svc::blk::APP_MAX]) -> usize {
+        let place = usize::from(lichen_abi::kobj::pid_place(pid));
+        place.checked_sub(crate::sched::MAX_PROCS).map_or(0, |i| super::plaunch::identity(i, out))
     }
 }
 

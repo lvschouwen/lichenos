@@ -17,13 +17,14 @@
 //! - **Storage jobs (#836):** the kernel cannot call a U-mode service, so fs asks here for what the kernel wants of it
 //!   (JOB, JOB_READ, JOB_DONE over `crate::ingress`). Only a kernel with a job source answers (`Host::jobs`); the rest
 //!   say ENOTSUP, and fs stops asking. The jobs touch no hardware here and say nothing about the medium (#831).
+//!   JOB_WRITE carries an app image back (#634), and WHOIS names the installed app behind a pid.
 //! - **No card is a state, not an error of the service:** INFO says `Absent`, transfers answer ENODEV, and the kernel's
 //!   own probe goes on retrying. Nothing here depends on a card being present, so the boot and GOOD never do either.
 use crate::ingress::Ingress;
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at};
-use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, ESTALE, PARTS, PART_BYTES, SECTOR};
+use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, APP_MAX, ESTALE, PARTS, PART_BYTES, SECTOR};
 use lichen_abi::svc::fs::Volume;
 use lichen_abi::svc::id;
 use lichen_abi::wire::WireError;
@@ -67,8 +68,12 @@ pub trait Host {
     /// Milliseconds on a clock that only moves forward.
     fn now_ms(&self) -> u64;
     /// The storage job slot and its staging memory; None where the kernel has no job source.
-    fn jobs(&mut self) -> Option<(&mut Ingress, &[u8])> {
+    fn jobs(&mut self) -> Option<(&mut Ingress, &mut [u8])> {
         None
+    }
+    /// The installed id of the app behind `pid`, written into `out`: its length, 0 for none.
+    fn whois(&mut self, _pid: u32, _out: &mut [u8; APP_MAX]) -> usize {
+        0
     }
     /// fs finished `job` (status 0 or an errno, and its report line): the kernel tells whoever asked.
     fn job_report(&mut self, _job: Job, _status: i32, _text: &str) {}
@@ -209,6 +214,12 @@ impl<H: Host> BlkSvc<H> {
                     let (kind, arg, path) = q.take();
                     reply(&Reply::Job { kind, arg, path }, h, buf)
                 }),
+                Request::Whois { pid } => {
+                    let mut app = [0u8; APP_MAX];
+                    let n = self.host.whois(pid, &mut app).min(APP_MAX);
+                    let app = core::str::from_utf8(&app[..n]).unwrap_or("");
+                    Ok(reply(&Reply::Who { app }, h, buf))
+                }
                 Request::JobRead { offset } => self.host.jobs().ok_or(err::ENOTSUP).and_then(|(q, staging)| {
                     q.read(staging, offset).map(|data| reply(&Reply::JobData { data }, h, buf))
                 }),
@@ -255,9 +266,15 @@ impl<H: Host> BlkSvc<H> {
         }
     }
 
+    /// JOB_WRITE: `data` borrows the request, copied into the staging memory before the reply is written over it.
+    fn job_write(&mut self, offset: u32, data: &[u8]) -> Result<Reply<'static>, isize> {
+        let (q, staging) = self.host.jobs().ok_or(err::ENOTSUP)?;
+        q.write(staging, offset, data).map(|()| Reply::JobWritten)
+    }
+
     /// JOB_DONE: `text` borrows the request, so it is reported before the reply is written over it.
     fn job_done(&mut self, status: i32, text: &str) -> Result<Reply<'static>, isize> {
-        let job = self.host.jobs().ok_or(err::ENOTSUP)?.0.done().ok_or(err::ENOENT)?;
+        let job = self.host.jobs().ok_or(err::ENOTSUP)?.0.done(status == 0).ok_or(err::ENOENT)?;
         self.host.job_report(job, status, text);
         Ok(Reply::JobDone)
     }
@@ -327,6 +344,7 @@ impl<H: Host> Services for BlkSvc<H> {
         match req {
             Request::Job => return self.job_call(Request::Job, h, buf),
             Request::JobRead { offset } => return self.job_call(Request::JobRead { offset }, h, buf),
+            Request::Whois { pid } => return self.job_call(Request::Whois { pid }, h, buf),
             _ => {}
         }
         // A write's data borrows `buf`: it is copied into the host's staging buffer before the reply is written over it.
@@ -336,7 +354,8 @@ impl<H: Host> Services for BlkSvc<H> {
             Request::Reset { generation } => self.reset(generation),
             Request::Write { generation, lba, part, data } => self.write(generation, lba, part, data),
             Request::JobDone { status, text } => self.job_done(status, text),
-            Request::Job | Request::JobRead { .. } => Err(err::EINVAL),
+            Request::JobWrite { offset, data } => self.job_write(offset, data),
+            Request::Job | Request::JobRead { .. } | Request::Whois { .. } => Err(err::EINVAL),
             // the reply borrows the host's buffer, not `buf`: the request is dead by now
             Request::Read { generation, lba, part } => {
                 return match self.read(generation, lba, part) {

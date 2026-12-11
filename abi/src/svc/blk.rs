@@ -43,7 +43,14 @@ pub mod op {
     pub const JOB_READ: u16 = 7;
     /// The taken job is finished; the kernel reports the status and text.
     pub const JOB_DONE: u16 = 8;
+    /// The installed app id behind a pid (#634, #838): the kernel's attestation for fs's per-app scope.
+    pub const WHOIS: u16 = 9;
+    /// The next piece of the image a `Load` job asks for.
+    pub const JOB_WRITE: u16 = 10;
 }
+
+/// Longest app id in bytes (`svc::proc::NAME_MAX`).
+pub const APP_MAX: usize = crate::svc::proc::NAME_MAX;
 
 /// Most bytes one JOB_READ answers.
 pub const JOB_DATA_MAX: usize = 224;
@@ -65,6 +72,8 @@ wire_enum! {
         Put = 3,
         /// Report the length and CRC-32 of `path`.
         Sum = 4,
+        /// Send the file at `path` to the kernel (JOB_WRITE): an app image to start.
+        Load = 5,
     }
 }
 
@@ -128,6 +137,14 @@ pub enum Request<'a> {
         status: i32,
         text: &'a str,
     },
+    Whois {
+        pid: u32,
+    },
+    /// `data` at `offset`, which is where the last piece ended.
+    JobWrite {
+        offset: u32,
+        data: &'a [u8],
+    },
 }
 
 impl Request<'_> {
@@ -141,6 +158,8 @@ impl Request<'_> {
             Request::Job => op::JOB,
             Request::JobRead { .. } => op::JOB_READ,
             Request::JobDone { .. } => op::JOB_DONE,
+            Request::Whois { .. } => op::WHOIS,
+            Request::JobWrite { .. } => op::JOB_WRITE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -168,6 +187,11 @@ impl Request<'_> {
             Request::JobDone { status, text } => {
                 w.i32(status)?;
                 w.str(text, JOB_TEXT_MAX)
+            }
+            Request::Whois { pid } => w.u32(pid),
+            Request::JobWrite { offset, data } => {
+                w.u32(offset)?;
+                w.bytes(data, JOB_DATA_MAX)
             }
         }
     }
@@ -200,6 +224,8 @@ impl<'a> Request<'a> {
             op::JOB => Request::Job,
             op::JOB_READ => Request::JobRead { offset: r.u32()? },
             op::JOB_DONE => Request::JobDone { status: r.i32()?, text: r.str(JOB_TEXT_MAX)? },
+            op::WHOIS => Request::Whois { pid: r.u32()? },
+            op::JOB_WRITE => Request::JobWrite { offset: r.u32()?, data: r.bytes(JOB_DATA_MAX)? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -227,6 +253,11 @@ pub enum Reply<'a> {
         data: &'a [u8],
     },
     JobDone,
+    /// Empty: no installed app is behind the pid.
+    Who {
+        app: &'a str,
+    },
+    JobWritten,
 }
 
 impl Reply<'_> {
@@ -240,6 +271,8 @@ impl Reply<'_> {
             Reply::Job { .. } => op::JOB,
             Reply::JobData { .. } => op::JOB_READ,
             Reply::JobDone => op::JOB_DONE,
+            Reply::Who { .. } => op::WHOIS,
+            Reply::JobWritten => op::JOB_WRITE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -252,7 +285,8 @@ impl Reply<'_> {
             }
             Reply::Part { data } if data.len() == PART_BYTES => w.raw(data),
             Reply::Part { .. } => Err(WireError::BadValue),
-            Reply::Written | Reply::Flushed | Reply::Reset | Reply::JobDone => Ok(()),
+            Reply::Written | Reply::Flushed | Reply::Reset | Reply::JobDone | Reply::JobWritten => Ok(()),
+            Reply::Who { app } => w.str(app, APP_MAX),
             Reply::Job { kind, arg, path } => {
                 kind.put(w)?;
                 w.u32(arg)?;
@@ -277,6 +311,8 @@ impl<'a> Reply<'a> {
             op::JOB => Reply::Job { kind: Job::get(r)?, arg: r.u32()?, path: r.str(JOB_PATH_MAX)? },
             op::JOB_READ => Reply::JobData { data: r.bytes(JOB_DATA_MAX)? },
             op::JOB_DONE => Reply::JobDone,
+            op::WHOIS => Reply::Who { app: r.str(APP_MAX)? },
+            op::JOB_WRITE => Reply::JobWritten,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -304,9 +340,11 @@ mod tests {
                 Request::Job,
                 Request::JobRead { offset: 448 },
                 Request::JobDone { status: -28, text: "full" },
+                Request::Whois { pid: 0x1018 },
+                Request::JobWrite { offset: 224, data: b"elf" },
             ]
         );
-        assert!((op::INFO..=op::JOB_DONE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_WRITE).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -323,9 +361,11 @@ mod tests {
                 Reply::Job { kind: Job::Put, arg: 12, path: "/apps/a/app.elf" },
                 Reply::JobData { data: b"abc" },
                 Reply::JobDone,
+                Reply::Who { app: "hello" },
+                Reply::JobWritten,
             ]
         );
-        assert!((op::INFO..=op::JOB_DONE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_WRITE).all(|o| ops[o as usize]));
     }
 
     #[test]

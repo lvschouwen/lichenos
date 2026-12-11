@@ -5,6 +5,9 @@
 //! the staging memory the kernel lends (`begin_put`, `push`), and only data whose SHA-256 matches what the source
 //! announced becomes a job (`commit`). fs then pulls it (`take`, `read`) and says how it went (`done`).
 //!
+//! The other direction (#634): a `Load` job asks fs for an app image, which fs writes into the same staging memory
+//! (`write`). A finished load keeps the slot until the kernel has taken the image out (`release`).
+//!
 //! One job at a time. A job fs has taken is its own until `done` or until that fs life ends (`consumer_gone`).
 use lichen_abi::err;
 use lichen_abi::svc::blk::{Job, JOB_DATA_MAX, JOB_PATH_MAX};
@@ -45,6 +48,8 @@ enum Phase {
     Receiving,
     Pending,
     Taken,
+    /// A finished `Load`: the image is in the staging memory until `release`.
+    Held,
 }
 
 pub struct Ingress {
@@ -90,6 +95,38 @@ impl Ingress {
         self.open(Job::Put, len, path, Phase::Receiving)
     }
 
+    /// A `Load` job: fs will write the file at `path` into the staging memory.
+    pub fn request_load(&mut self, path: &str) -> Result<(), Refusal> {
+        self.open(Job::Load, 0, path, Phase::Pending)
+    }
+
+    /// The next piece of a taken `Load`, where the last one ended: ENOSPC past the staging memory.
+    pub fn write(&mut self, staging: &mut [u8], offset: u32, data: &[u8]) -> Result<(), isize> {
+        if self.phase != Phase::Taken || self.job != Job::Load {
+            return Err(err::ENOENT);
+        }
+        if offset != self.got {
+            return Err(err::EINVAL);
+        }
+        let at = self.got as usize;
+        let slot = staging.get_mut(at..at + data.len()).ok_or(err::ENOSPC)?;
+        slot.copy_from_slice(data);
+        self.got += data.len() as u32;
+        Ok(())
+    }
+
+    /// The bytes of a finished `Load` (None when there is none).
+    pub fn held(&self) -> Option<u32> {
+        (self.phase == Phase::Held).then_some(self.got)
+    }
+
+    /// The kernel is done with a finished `Load`.
+    pub fn release(&mut self) {
+        if self.phase == Phase::Held {
+            self.phase = Phase::Idle;
+        }
+    }
+
     /// The next piece of the upload; the bytes staged so far.
     pub fn push(&mut self, staging: &mut [u8], data: &[u8]) -> Result<u32, Refusal> {
         if self.phase != Phase::Receiving {
@@ -125,13 +162,15 @@ impl Ingress {
         Ok(self.arg)
     }
 
-    /// Drops an open upload or a job nobody has taken, if there is one. A taken job is fs's: false.
+    /// Drops an open upload or a job nobody has taken, if there is one. False when the slot is not the source's to drop:
+    /// fs is on the job, or it is the kernel's own `Load`.
     pub fn abort(&mut self) -> bool {
-        let ours = self.phase != Phase::Taken;
-        if ours {
+        let kept =
+            matches!(self.phase, Phase::Taken | Phase::Held) || (self.phase == Phase::Pending && self.job == Job::Load);
+        if !kept {
             self.phase = Phase::Idle;
         }
-        ours
+        !kept
     }
 
     /// The waiting job, which is the taker's from here on; `Job::None` when there is none.
@@ -154,17 +193,17 @@ impl Ingress {
         Ok(&rest[..rest.len().min(JOB_DATA_MAX)])
     }
 
-    /// The taken job is finished: which one it was.
-    pub fn done(&mut self) -> Option<Job> {
+    /// The taken job is finished with `ok`: which one it was. A `Load` that succeeded is held (`held`).
+    pub fn done(&mut self, ok: bool) -> Option<Job> {
         (self.phase == Phase::Taken).then(|| {
-            self.phase = Phase::Idle;
+            self.phase = if ok && self.job == Job::Load { Phase::Held } else { Phase::Idle };
             self.job
         })
     }
 
     /// The fs life that took the job ended: the job is gone (its source decides about another try).
     pub fn consumer_gone(&mut self) -> Option<Job> {
-        self.done()
+        self.done(false)
     }
 }
 
@@ -204,7 +243,8 @@ mod tests {
         assert_eq!(q.read(&staging, 500).unwrap(), &[] as &[u8]);
         assert_eq!(q.read(&staging, 501), Err(err::ERANGE));
         assert!(!q.abort(), "fs is on it");
-        assert_eq!(q.done(), Some(Job::Put));
+        assert_eq!(q.done(true), Some(Job::Put));
+        assert_eq!(q.held(), None);
         assert_eq!(q.read(&staging, 0), Err(err::ENOENT));
     }
 
@@ -223,8 +263,29 @@ mod tests {
         q.request(Job::Sum, 0, "/a").unwrap();
         assert_eq!(q.take().0, Job::Sum);
         assert_eq!(q.consumer_gone(), Some(Job::Sum));
-        assert_eq!(q.done(), None);
+        assert_eq!(q.done(true), None);
         let long = core::str::from_utf8(&[b'a'; JOB_PATH_MAX + 1]).unwrap();
         assert_eq!(q.request(Job::Sum, 0, long), Err(Refusal::Path));
+    }
+
+    #[test]
+    fn a_load_is_written_in_order_and_held_until_released() {
+        let (mut q, mut staging) = (Ingress::new(), [0u8; 8]);
+        q.request_load("/apps/a/app.elf").unwrap();
+        assert_eq!(q.write(&mut staging, 0, b"x"), Err(err::ENOENT), "not taken yet");
+        assert!(!q.abort(), "the console cannot drop the kernel's load");
+        assert_eq!(q.take().0, Job::Load);
+        assert_eq!(q.write(&mut staging, 1, b"x"), Err(err::EINVAL));
+        q.write(&mut staging, 0, b"abcde").unwrap();
+        assert_eq!(q.write(&mut staging, 5, b"fghi"), Err(err::ENOSPC));
+        q.write(&mut staging, 5, b"fg").unwrap();
+        assert_eq!((q.done(true), q.held()), (Some(Job::Load), Some(7)));
+        assert_eq!(&staging[..7], b"abcdefg");
+        assert_eq!(q.request(Job::Check, 0, ""), Err(Refusal::Busy), "the image is still in the staging memory");
+        assert!(!q.abort());
+        q.release();
+        q.request_load("/apps/b/app.elf").unwrap();
+        q.take();
+        assert_eq!((q.done(false), q.held()), (Some(Job::Load), None), "a failed load holds nothing");
     }
 }

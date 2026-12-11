@@ -41,6 +41,23 @@ const TAKE_KILL: u32 = 10;
 const CANCEL: u32 = 11;
 const REAPED: u32 = 12;
 const PARENT_ENDED: u32 = 13;
+const NEXT_LOAD: u32 = 14;
+const LOADED: u32 = 15;
+const LOAD_DEFERRED: u32 = 16;
+const LOAD_REFUSED: u32 = 17;
+const IDENTITY: u32 = 18;
+
+/// An app id as the cold entry hands it out.
+pub(super) type Id = [u8; lichen_abi::svc::blk::APP_MAX];
+
+/// Copies `s` into the caller's `Id`: its length.
+#[inline(always)]
+fn copy_id(s: Option<&str>, out: &mut Id) -> usize {
+    let Some(s) = s else { return 0 };
+    let n = s.len().min(out.len());
+    out[..n].copy_from_slice(&s.as_bytes()[..n]);
+    n
+}
 
 /// One held answer per poll: the router polls every serve round, so the next one goes out a millisecond later.
 type Event = Option<SvcEvent>;
@@ -99,7 +116,12 @@ crate::kcold_fn!(6, __kcold_entry_6, cold(op: u32, a: usize, b: usize, p: *mut (
                 }
             }
             OWNS => return l.owns(a) as usize,
-            NAME => *(p as *mut &'static str) = l.name(a).unwrap_or("?"),
+            NAME => *(p as *mut &'static str) = l.table_name(a).unwrap_or("?"),
+            NEXT_LOAD => return copy_id(l.next_load(a as u32), &mut *(p as *mut Id)),
+            LOADED => return l.loaded(a) as usize,
+            LOAD_DEFERRED => l.load_deferred(a as u32),
+            LOAD_REFUSED => l.load_refused(a as isize),
+            IDENTITY => return copy_id(l.identity(a), &mut *(p as *mut Id)),
             NEXT => *(p as *mut Option<Launch<'static>>) = l.next_start(a as u32),
             DEFERRED => l.deferred(a, b as u32),
             PARENT_ENDED => l.parent_ended(a),
@@ -135,9 +157,31 @@ pub(super) fn owns(i: usize) -> bool {
     op(OWNS, i, 0, core::ptr::null_mut()) != 0
 }
 pub(super) fn name(i: usize) -> &'static str {
+    // a card app's name is kept where its process's is (`sdapps`)
+    if let Some(s) = super::sdapps::name(i) {
+        return s;
+    }
     let mut s = "?";
     op(NAME, i, 0, &mut s as *mut _ as *mut ());
     s
+}
+/// The card app asked for at `now`, its id in `out`: the length, 0 for none.
+pub(super) fn next_load(now: u32, out: &mut Id) -> usize {
+    op(NEXT_LOAD, now as usize, 0, out as *mut _ as *mut ())
+}
+/// The card app's image is for `place`: whether to start it.
+pub(super) fn loaded(place: usize) -> bool {
+    op(LOADED, place, 0, core::ptr::null_mut()) != 0
+}
+pub(super) fn load_deferred(now: u32) {
+    op(LOAD_DEFERRED, now as usize, 0, core::ptr::null_mut());
+}
+pub(super) fn load_refused(e: lichen_abi::Errno) {
+    op(LOAD_REFUSED, e as usize, 0, core::ptr::null_mut());
+}
+/// The installed app at process index `i`, its id in `out`: the length, 0 for none.
+pub(super) fn identity(i: usize, out: &mut Id) -> usize {
+    op(IDENTITY, i, 0, out as *mut _ as *mut ())
 }
 /// The next booked launch at `now` (ms, wrapping).
 pub(super) fn next_start(now: u32) -> Option<Launch<'static>> {

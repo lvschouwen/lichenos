@@ -56,6 +56,9 @@ pub const CARD_LAYOUT: CardLayout = CardLayout { sys_sectors: 1 << 21, min_secto
 /// Where a put's data comes from: `(offset, buf)`, answering the bytes written into `buf`.
 pub type Source<'a> = dyn FnMut(u64, &mut [u8]) -> Result<usize, isize> + 'a;
 
+/// Where a load's data goes: `(offset, bytes)`.
+pub type Sink<'a> = dyn FnMut(u32, &[u8]) -> Result<(), isize> + 'a;
+
 /// What a put or a sum found in the file: its length and CRC-32 (IEEE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileSum {
@@ -169,6 +172,11 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     /// returns what the file reads back as.
     pub fn put(&mut self, path: &str, len: u64, source: &mut Source<'_>) -> Result<FileSum, isize> {
         self.with_root(|v, cap| put_file(v, cap, path, len, source))
+    }
+
+    /// Reads the file at `path` into `sink(offset, bytes)`, piece by piece (an app image the kernel asked for).
+    pub fn load(&mut self, path: &str, sink: &mut Sink<'_>) -> Result<FileSum, isize> {
+        self.with_root(|v, cap| read_file(v, cap, path, sink))
     }
 
     /// The length and CRC-32 of the file at `path`.
@@ -289,6 +297,16 @@ fn sum_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
     cap: &Capability,
     path: &str,
 ) -> Result<FileSum, isize> {
+    read_file(v, cap, path, &mut |_, _| Ok(()))
+}
+
+/// Reads the whole file into `sink`; its length and CRC-32.
+fn read_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    path: &str,
+    sink: &mut Sink<'_>,
+) -> Result<FileSum, isize> {
     let h = v.open(cap, path, OpenMode::Read).map_err(errno)?;
     let mut buf = [0u8; CHUNK];
     let mut sum = FileSum { len: 0, crc: 0 };
@@ -296,6 +314,10 @@ fn sum_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
         match v.read(cap, h, &mut buf) {
             Ok(0) => break Ok(sum),
             Ok(n) => {
+                let at = u32::try_from(sum.len).map_err(|_| err::E2BIG);
+                if let Err(e) = at.and_then(|at| sink(at, &buf[..n])) {
+                    break Err(e);
+                }
                 sum.len += n as u64;
                 sum.crc = crc32(sum.crc, &buf[..n]);
             }

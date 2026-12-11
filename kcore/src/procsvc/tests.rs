@@ -46,7 +46,8 @@ fn rec<'a>(name: &'a str, entry: u8, place: u8) -> Option<Rec<'a>> {
 
 fn svc() -> ProcSvc<'static, Bufs> {
     // the table of prod: Home resident, Settings and Status launch-only
-    let l = Launcher { recs: [rec("Settings", 2, 1), rec("Status", 3, 2), None] };
+    let mut l = Launcher::empty();
+    (l.recs[0], l.recs[1]) = (rec("Settings", 2, 1), rec("Status", 3, 2));
     ProcSvc { launcher: l, host: Bufs([[0; MSG_MAX]; 4]) }
 }
 
@@ -453,4 +454,74 @@ fn many_launch_exit_and_crash_cycles_return_both_books_to_where_they_began() {
     assert_eq!(k.reaped, done, "every life was reaped, none twice");
     assert_eq!(k.started + k.refused, done, "every start was either run or refused");
     assert_eq!(k.exits + k.faults + k.budgets + k.kills, k.started, "every process that ran ended once");
+}
+
+// ---- an app from the card (#634) ----
+
+const HELLO_PLACE: usize = 8;
+
+fn spawn_card(s: &mut ProcSvc<'static, Bufs>, name: &str, txn: u32) -> SvcOut {
+    ask(s, &conn(HOME, FULL, 0), Request::Spawn { name, arg: 0 }, txn).0
+}
+
+#[test]
+fn a_card_app_is_loaded_placed_started_and_named_to_services() {
+    let mut s = svc();
+    assert_eq!(spawn_card(&mut s, "hello", 1), SvcOut::Hold);
+    assert!(s.launcher.next_start(T0).is_none(), "its image is not in the table");
+    assert_eq!(s.launcher.next_load(T0), Some("hello"));
+    assert_eq!(s.launcher.next_load(T0), None, "asked for once");
+    assert_eq!(s.launcher.identity(HELLO_PLACE), None, "no place yet");
+    assert!(s.launcher.loaded(HELLO_PLACE));
+    assert!(s.launcher.owns(HELLO_PLACE) && !s.launcher.owns(HELLO_PLACE + 1));
+    assert_eq!(s.launcher.name(HELLO_PLACE), Some("hello"));
+    assert_eq!(s.launcher.identity(HELLO_PLACE), Some("hello"), "from before its first instruction");
+    s.launcher.started(HELLO_PLACE, 0x1018);
+    assert_eq!(polled(&mut s), [(0, Ok(Reply::Spawned { pid: 0x1018 }))]);
+    assert_eq!(spawn_card(&mut s, "other", 2), SvcOut::Fail(err::EBUSY), "one card app at a time");
+    let (out, _) = ask(&mut s, &conn(HOME, FULL, 0), Request::Kill { pid: 0x1018 }, 3);
+    assert!(matches!(out, SvcOut::Reply { .. }));
+    assert_eq!(s.launcher.take_kill(), Some(HELLO_PLACE));
+    s.launcher.ended(HELLO_PLACE, End::Killed);
+    assert_eq!(s.launcher.identity(HELLO_PLACE), None, "an ended app has no identity");
+    // and again, a fresh instance
+    assert_eq!(spawn_card(&mut s, "hello", 4), SvcOut::Hold);
+    assert_eq!(s.launcher.next_load(T0), Some("hello"));
+}
+
+#[test]
+fn a_card_app_cannot_take_a_built_ins_name_or_a_system_place() {
+    let mut s = svc();
+    for name in ["home", "settings", "updater", "Settings2", "../x", "A", ""] {
+        assert_eq!(spawn_card(&mut s, name, 1), SvcOut::Fail(err::ENOENT), "{name}");
+    }
+    assert_eq!(s.launcher.next_load(T0), None);
+    assert_eq!(spawn_card(&mut s, "hello", 2), SvcOut::Hold);
+    s.launcher.next_load(T0);
+    assert!(!s.launcher.loaded(1), "an image linked for a core app's place");
+    assert_eq!(polled(&mut s), [(0, Err(err::EINVAL as i32))]);
+}
+
+#[test]
+fn a_card_load_fails_waits_and_is_dropped_like_any_launch() {
+    let mut s = svc();
+    assert_eq!(spawn_card(&mut s, "gone", 1), SvcOut::Hold);
+    s.launcher.next_load(T0);
+    s.launcher.load_refused(err::ENOENT);
+    assert_eq!(polled(&mut s), [(0, Err(err::ENOENT as i32))]);
+    // the job slot is busy: asked again after a pause, until the launch's own bound
+    assert_eq!(spawn_card(&mut s, "hello", 2), SvcOut::Hold);
+    s.launcher.next_load(T0);
+    s.launcher.load_deferred(T0);
+    assert_eq!(s.launcher.next_load(T0), None);
+    assert_eq!(s.launcher.next_load(T0 + RETRY_MS), Some("hello"));
+    s.launcher.load_deferred(T0 + WAIT_MS + 1);
+    assert_eq!(polled(&mut s), [(0, Err(err::EBUSY as i32))]);
+    // the shell gave up while the image was on its way: nothing is started
+    assert_eq!(spawn_card(&mut s, "hello", 3), SvcOut::Hold);
+    s.launcher.next_load(T0);
+    s.launcher.cancel(0);
+    assert!(!s.launcher.loaded(HELLO_PLACE));
+    assert!(polled(&mut s).is_empty());
+    assert_eq!(spawn_card(&mut s, "hello", 4), SvcOut::Hold, "the slot is free again");
 }

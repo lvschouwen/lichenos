@@ -5,9 +5,10 @@
 //! instance in a clean place. The supervisor never sees them (`Supervisor::new` skips them), so they are no part of the
 //! health window.
 //!
-//! The same record is what #634's SD apps will use: an app is a table entry (name, image source, place, grant) and
-//! a parent that may launch it; the table is only the first image source. No SD loader and no second path: the kernel
-//! (`prod::procsvc`, `prod::svc`) loads and starts from this book through `next_start`.
+//! **Apps from the card (#634)** use the same record: one more slot, for the app installed as `/apps/<id>`, launched
+//! by the same calls. Its image comes from the card instead of the table (`next_load`), and its process index is the
+//! place its ELF was linked for (`loaded`), one of the SD places. One at a time: the shell runs one child. A name the
+//! table or a built-in app has is never looked for on the card.
 //!
 //! - **Who may launch:** SPAWN, which every proc op needs (`manifest::permits`), and SHELL, which only a system app
 //!   from flash can hold (outside `SD_CEILING`), both from the caller's kernel-attested caps. Only the table decides what
@@ -22,7 +23,7 @@
 //!   the app is killed as soon as it is up, so no launch outlives the parent that asked for it.
 //! - **One record per app:** the last end stays until the next launch or a WAIT reaps it (STATE answers it); there is no
 //!   list of ended processes to leak.
-use crate::procman::CORE_APPS;
+use crate::procman::{sd_name_ok, sd_place, CORE_APPS};
 use crate::sched::End;
 use crate::sysimg::{Role, SysTable};
 use lichen_abi::msg::Header;
@@ -30,7 +31,12 @@ use lichen_abi::svc::proc::{EndReason, State};
 use lichen_abi::{err, Errno};
 
 pub use crate::procman::RESIDENT;
-const SLOTS: usize = CORE_APPS.len() - RESIDENT;
+/// The table's launch-only apps, then the one app from the card.
+const SLOTS: usize = CORE_APPS.len() - RESIDENT + 1;
+const SD: usize = SLOTS - 1;
+/// The card app's place before its image said which.
+const NO_PLACE: u8 = u8::MAX;
+const NAME_MAX: usize = lichen_abi::svc::proc::NAME_MAX;
 /// A start put off for longer than this (a place still being reaped, a heap block waiting for the scrub) answers EBUSY: under
 /// the proc client's 5 s deadline.
 pub const WAIT_MS: u32 = 4000;
@@ -103,11 +109,14 @@ pub(crate) fn fin(end: End) -> State {
 
 pub struct Launcher<'a> {
     pub(crate) recs: [Option<Rec<'a>>; SLOTS],
+    /// The card app's id (its record's `name` is empty).
+    sd_name: [u8; NAME_MAX],
+    sd_len: u8,
 }
 
 impl<'a> Launcher<'a> {
     pub const fn empty() -> Self {
-        Launcher { recs: [None; SLOTS] }
+        Launcher { recs: [None; SLOTS], sd_name: [0; NAME_MAX], sd_len: 0 }
     }
 
     /// The launch-only core apps of `table`: its n-th core app is process n (`svcsup`), the first `RESIDENT` are not here.
@@ -115,7 +124,7 @@ impl<'a> Launcher<'a> {
         let mut l = Self::empty();
         let cores = table.iter().enumerate().filter(|(_, e)| e.role == Role::CoreApp);
         for ((entry, e), ordinal) in cores.zip(0..CORE_APPS.len()) {
-            if let Some(slot) = ordinal.checked_sub(RESIDENT) {
+            if let Some(slot) = ordinal.checked_sub(RESIDENT).filter(|&s| s < SD) {
                 l.recs[slot] = Some(Rec {
                     name: e.name,
                     entry: entry as u8,
@@ -137,26 +146,138 @@ impl<'a> Launcher<'a> {
         l
     }
 
+    /// The slot of process `index`: a card app has the index of its place.
+    fn slot(&self, index: usize) -> Option<usize> {
+        if self.recs[SD].is_some_and(|r| r.place as usize == index) {
+            return Some(SD);
+        }
+        let s = index.checked_sub(RESIDENT).filter(|&s| s < SD)?;
+        self.recs[s].is_some().then_some(s)
+    }
+
     pub(crate) fn at(&mut self, index: usize) -> Option<&mut Rec<'a>> {
-        self.recs.get_mut(index.checked_sub(RESIDENT)?)?.as_mut()
+        let s = self.slot(index)?;
+        self.recs[s].as_mut()
     }
 
-    /// The name of launch-only app `index`.
-    pub fn name(&self, index: usize) -> Option<&'a str> {
-        index.checked_sub(RESIDENT).and_then(|s| self.recs.get(s)).copied().flatten().map(|r| r.name)
+    fn index_of(slot: usize, r: &Rec<'a>) -> usize {
+        if slot == SD {
+            r.place as usize
+        } else {
+            RESIDENT + slot
+        }
     }
 
-    /// Whether process index `index` is a launch-only app of this table.
+    fn sd_name(&self) -> &str {
+        core::str::from_utf8(&self.sd_name[..self.sd_len as usize]).unwrap_or("")
+    }
+
+    /// The name of the table app at `index`, which lives as long as the table.
+    pub fn table_name(&self, index: usize) -> Option<&'a str> {
+        self.slot(index).filter(|&s| s != SD).and_then(|s| self.recs[s]).map(|r| r.name)
+    }
+
+    /// The name of launched app `index`.
+    pub fn name(&self, index: usize) -> Option<&str> {
+        match self.slot(index)? {
+            SD => Some(self.sd_name()),
+            s => self.recs[s].map(|r| r.name),
+        }
+    }
+
+    /// Whether process index `index` is a launched app of this book.
     pub fn owns(&self, index: usize) -> bool {
-        index.checked_sub(RESIDENT).and_then(|s| self.recs.get(s)).is_some_and(|r| r.is_some())
+        self.slot(index).is_some()
+    }
+
+    /// The installed id of the card app running (or starting) at process index `index`: what a service may trust about
+    /// the app behind a pid there, since no other process can be at that place while the record says so.
+    pub fn identity(&self, index: usize) -> Option<&str> {
+        let r = self.recs[SD].filter(|r| r.place as usize == index && matches!(r.st, St::Sent | St::Running(_)))?;
+        (r.place != NO_PLACE).then(|| self.sd_name())
+    }
+
+    /// Books a Spawn of `name`: a table app, else the card app of that id.
+    pub(crate) fn book_spawn(&mut self, parent: u32, name: &str, held: Held) -> Result<(), Errno> {
+        let fresh = |entry: u8, place: u8, text: &'a str| Rec {
+            name: text,
+            entry,
+            place,
+            st: St::Want,
+            parent,
+            spawn: Some(held),
+            spawn_ans: None,
+            wait: None,
+            wait_ans: None,
+            since: None,
+            not_before: None,
+            parent_place: held.p,
+            kill: false,
+            orphan: false,
+        };
+        let idle = |r: &Rec| matches!(r.st, St::Idle | St::Gone(..));
+        if let Some(r) = self.recs[..SD].iter_mut().flatten().find(|r| r.name == name) {
+            if !idle(r) {
+                return Err(err::EBUSY);
+            }
+            *r = fresh(r.entry, r.place, r.name);
+            return Ok(());
+        }
+        // a built-in's name never reaches the card (#516: SD app ids may not shadow built-in ids)
+        if !sd_name_ok(name) || CORE_APPS.iter().any(|(b, _)| b.eq_ignore_ascii_case(name)) {
+            return Err(err::ENOENT);
+        }
+        if self.recs[SD].is_some_and(|r| !idle(&r)) {
+            return Err(err::EBUSY);
+        }
+        self.sd_name[..name.len()].copy_from_slice(name.as_bytes());
+        self.sd_len = name.len() as u8;
+        self.recs[SD] = Some(fresh(u8::MAX, NO_PLACE, ""));
+        Ok(())
+    }
+
+    /// The card app whose image the kernel should get now, if one is asked for.
+    pub fn next_load(&mut self, now: u32) -> Option<&str> {
+        let r = self.recs[SD].as_mut().filter(|r| r.st == St::Want && r.not_before.is_none_or(|t| due(now, t)))?;
+        r.st = St::Sent;
+        r.place = NO_PLACE;
+        Some(self.sd_name())
+    }
+
+    /// The card app's image is for `place`. False when it must not be started: nobody waits for it any more, or `place`
+    /// is not one an app from the card may have (the Spawn then answers EINVAL).
+    pub fn loaded(&mut self, place: usize) -> bool {
+        let Some(r) = self.recs[SD].as_mut().filter(|r| r.st == St::Sent) else { return false };
+        if r.spawn.is_none() || r.orphan {
+            r.st = St::Idle;
+            return false;
+        }
+        if !sd_place(place) {
+            Self::fail(r, err::EINVAL);
+            return false;
+        }
+        r.place = place as u8;
+        true
+    }
+
+    /// `deferred` and `refused` for the card app before it has a place.
+    pub fn load_deferred(&mut self, now: u32) {
+        if let Some(r) = self.recs[SD].as_mut() {
+            Self::put_off(r, now);
+        }
+    }
+
+    pub fn load_refused(&mut self, e: Errno) {
+        if let Some(r) = self.recs[SD].as_mut().filter(|r| r.st == St::Sent) {
+            Self::fail(r, e);
+        }
     }
 
     /// The record of the caller's own launch with this pid.
     /// The next launch for the kernel to start at `now` (ms, wrapping), if any; it is `Sent` until `started`, `deferred`,
     /// `refused` or `ended`.
     pub fn next_start(&mut self, now: u32) -> Option<Launch<'a>> {
-        let i = self
-            .recs
+        let i = self.recs[..SD]
             .iter()
             .position(|r| r.is_some_and(|r| r.st == St::Want && r.not_before.is_none_or(|t| due(now, t))))?;
         let r = self.recs[i].as_mut()?;
@@ -168,7 +289,15 @@ impl<'a> Launcher<'a> {
     /// after `RETRY_MS`, without a refusal, until `WAIT_MS` after the first "not yet" (time, not rounds: a round is a
     /// millisecond or less). A launch nobody waits for any more is dropped instead.
     pub fn deferred(&mut self, index: usize, now: u32) {
-        let Some(r) = self.at(index).filter(|r| r.st == St::Sent) else { return };
+        if let Some(r) = self.at(index) {
+            Self::put_off(r, now);
+        }
+    }
+
+    fn put_off(r: &mut Rec<'a>, now: u32) {
+        if r.st != St::Sent {
+            return;
+        }
         let since = *r.since.get_or_insert(now);
         if r.spawn.is_none() {
             r.st = St::Idle;
@@ -245,8 +374,9 @@ impl<'a> Launcher<'a> {
     /// A kill the kernel should send (process index), once per request.
     pub fn take_kill(&mut self) -> Option<usize> {
         let i = self.recs.iter().position(|r| r.is_some_and(|r| r.kill))?;
-        self.recs[i].as_mut()?.kill = false;
-        Some(RESIDENT + i)
+        let r = self.recs[i].as_mut()?;
+        r.kill = false;
+        Some(Self::index_of(i, r))
     }
 
     /// The caller at place `p` gave up its held call (a deadline, its own end).

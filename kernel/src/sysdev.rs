@@ -8,7 +8,7 @@
 //! Replies, one line each: `setting get key=<k> caps=<hex> value=<v>`, `setting set key=<k> caps=<hex> ok`, or
 //! `setting <verb> key=<k> caps=<hex> err=<errno>` (EPERM -1, ENOENT -2, EROFS -30, ...).
 //!
-//! #836: `fs ...` is the storage dev words (`prod::jobs`, `lichen_kcore::fscmd`): check, format, upload.
+//! #836: `fs ...` is the storage dev words (`prod::jobcmd`, `lichen_kcore::fscmd`): check, format, upload.
 //!
 //! #844: `key <key> [down|up|tap]` and `keys <key>...` (`lichen_kcore::keycmd`) inject key events into the input service
 //! as if from the keyboard, origin Injected (never a hand-only consumer): reply `key ok n=<edges>` or `key err
@@ -151,11 +151,11 @@ fn command(line: &str) {
     }
 }
 
-/// One storage line (#836): `prod::jobs`, in an image that has the card.
+/// One storage line (#836): `prod::jobcmd`, in an image that has the card.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn fs(line: &str) {
     #[cfg(feature = "blk")]
-    crate::prod::jobs::command(line);
+    crate::prod::jobcmd::command(line);
     #[cfg(not(feature = "blk"))]
     {
         let _ = line;

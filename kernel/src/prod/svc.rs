@@ -182,8 +182,9 @@ pub(super) fn poll(l: &mut crate::smp::Link) {
         // a Kill of a launched app (or the end of a launch nobody waits for): its end comes back as OP_END
         let _ = reaper::kill(l, i);
     }
-    // a due start of the supervisor's, else the launch-only app a SPAWN booked (#841: the same image path, `load` and
-    // `start_coreapp`; one attempt, never a wait)
+    super::sdapps::poll(l); // an app from the card (#634): ask for its image, or start the one that arrived
+                            // a due start of the supervisor's, else the launch-only app a SPAWN booked (#841: the same image path, `load` and
+                            // `start_coreapp`; one attempt, never a wait)
     let Some(s) = v.sup.next(now_ms()).or_else(launch_next) else { return };
     let Some(e) = entry(&s) else { return };
     // not yet when the place's last life is not reaped: no flash read, no hash (M1)
@@ -516,6 +517,10 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
         pc: 0,
         why: [0; 40],
         why_len: 0,
+        want: core::ptr::null(),
+        want_len: 0,
+        place: 0,
+        grant: core::mem::MaybeUninit::uninit(),
     };
     let code = load_cold(&mut c).map_err(|_| fail(LoadFail::ColdNotReady, format_args!("cold code not installed")))?;
     if let Err(kind) = lichen_kcore::svcsup::cold_result(code) {
@@ -539,6 +544,48 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     Ok(app_len)
 }
 
+/// A card image ready to start: its place, grant and flat bytes (in the staging block, until the next load).
+pub(super) struct Card {
+    pub place: usize,
+    pub grant: lichen_kcore::grant::Grant,
+    pub image: &'static [u8],
+}
+
+/// Checks and flattens the app image `file`, installed as `id`, with the same cold code as a table image. `Err`:
+/// `Ok(None)` no staging block yet (try again), else why it is refused (`svcsup::COLD_*`).
+#[cfg(feature = "blk")]
+pub(super) fn load_card(file: &[u8], id: &str) -> Result<Card, Option<i32>> {
+    let v = svc().ok_or(None)?;
+    stage_block(v).map_err(|_| None)?;
+    // the staging block is about to hold this image, not a service's verified one
+    v.staged = None;
+    let out = flat_buf(FLAT_MAX).map_err(|_| None)?;
+    let mut c = ColdLoad {
+        entry: core::ptr::null(),
+        file: file.as_ptr(),
+        file_len: file.len(),
+        out: out.as_mut_ptr(),
+        out_len: FLAT_MAX,
+        image_len: 0,
+        pc: 0,
+        why: [0; 40],
+        why_len: 0,
+        want: id.as_ptr(),
+        want_len: id.len(),
+        place: 0,
+        grant: core::mem::MaybeUninit::uninit(),
+    };
+    match load_cold(&mut c) {
+        Ok(COLD_OK) => {
+            // SAFETY: the cold code wrote the grant before it returned COLD_OK.
+            let grant = unsafe { c.grant.assume_init() };
+            Ok(Card { place: c.place, grant, image: &out[..c.image_len] })
+        }
+        Ok(code) => Err(Some(code)),
+        Err(_) => Err(None),
+    }
+}
+
 // ---- the cold part of the image path (KCOLD, #793) ----
 
 /// What the resident `load` hands the cold code, and gets back. Plain scalars and pointers: the entry is `extern "C"`.
@@ -555,6 +602,11 @@ pub struct ColdLoad {
     /// The Debug text of an ELF refusal.
     why: [u8; 40],
     why_len: usize,
+    /// A card image (`entry` null): the id it must name, and what the cold code found.
+    want: *const u8,
+    want_len: usize,
+    place: usize,
+    grant: core::mem::MaybeUninit<lichen_kcore::grant::Grant>,
 }
 
 use lichen_kcore::svcsup::{COLD_ELF, COLD_HASH, COLD_MANIFEST, COLD_OK, COLD_PLACE};
@@ -571,9 +623,38 @@ impl core::fmt::Write for Text<'_> {
     }
 }
 
+/// An app from the card (#634): its ELF says which place it is linked for, it runs at SD origin whatever it says of
+/// itself, and its manifest must carry the id it is installed as.
+#[inline(always)]
+fn cold_card(c: &mut ColdLoad) -> i32 {
+    // SAFETY: as `cold_load`; `want` is the caller's id of `want_len` bytes.
+    let (file, out, want) = unsafe {
+        (
+            core::slice::from_raw_parts(c.file, c.file_len),
+            core::slice::from_raw_parts_mut(c.out, c.out_len),
+            core::slice::from_raw_parts(c.want, c.want_len),
+        )
+    };
+    let place = elf::text_base(file).ok().and_then(elf::sd_place_of);
+    let Some((place, slot)) = place.and_then(|p| Some((p, lichen_kcore::life::link_slot(p)?))) else {
+        return COLD_PLACE;
+    };
+    let Some(out) = out.get_mut(..slot.len) else { return COLD_PLACE };
+    let Ok(app) = elf::load(file, &slot, Origin::Sd, out) else { return COLD_ELF };
+    if app.manifest.name.as_bytes() != want {
+        return COLD_MANIFEST;
+    }
+    (c.place, c.image_len) = (place, app.image_len);
+    c.grant.write(app.grant);
+    COLD_OK
+}
+
 /// Verify the image bytes against the table, flatten the ELF, check its manifest against the entry.
 #[inline(always)]
 fn cold_load(c: &mut ColdLoad) -> i32 {
+    if c.entry.is_null() {
+        return cold_card(c);
+    }
     // SAFETY: the resident caller built `c` from live slices (the staging block's file and flat parts, the table entry) that
     // stay valid and unaliased for this call; core 0 alone, one start at a time.
     let (e, file, out) = unsafe {

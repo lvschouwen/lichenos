@@ -84,13 +84,34 @@ mod light {
     }
     pub(super) fn poll() {}
 }
-/// The storage jobs (#836): the dev console's `fs` words and what fs asks the block service for. Dev images with the card.
+/// The dev console's storage words (#836): dev images with the card.
 #[cfg(all(
     feature = "sys-dev",
     feature = "blk",
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
-pub(crate) mod jobs;
+pub(crate) mod jobcmd;
+/// The storage jobs' kernel side (#836, #634): what fs asks the block service for, and the staging memory of both
+/// directions.
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+mod jobs;
+/// Apps from the card (#634); the images without the card have none.
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+mod sdapps;
+#[cfg(not(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+)))]
+mod sdapps {
+    #[allow(dead_code)] // the images that start no services call neither
+    pub(super) fn poll(_: &mut crate::smp::Link) {}
+}
 mod poweroff;
 mod procmgr;
 mod serve;

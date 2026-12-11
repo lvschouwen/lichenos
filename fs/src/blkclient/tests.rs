@@ -28,6 +28,8 @@ struct Card {
     reprobes: u32,
     /// what fs reported of the kernel's jobs
     reports: Vec<(Job, i32, String)>,
+    /// the installed apps the kernel would vouch for, by pid
+    apps: Vec<(u32, &'static str)>,
 }
 struct Fake(Rc<std::cell::RefCell<Card>>, [u8; SECTOR], Option<(Ingress, Vec<u8>)>);
 impl Host for Fake {
@@ -73,8 +75,14 @@ impl Host for Fake {
     fn now_ms(&self) -> u64 {
         self.0.borrow().now
     }
-    fn jobs(&mut self) -> Option<(&mut Ingress, &[u8])> {
-        self.2.as_mut().map(|(q, s)| (q, s.as_slice()))
+    fn jobs(&mut self) -> Option<(&mut Ingress, &mut [u8])> {
+        self.2.as_mut().map(|(q, s)| (q, s.as_mut_slice()))
+    }
+    fn whois(&mut self, pid: u32, out: &mut [u8; 32]) -> usize {
+        let apps = &self.0.borrow().apps;
+        let Some((_, name)) = apps.iter().find(|(p, _)| *p == pid) else { return 0 };
+        out[..name.len()].copy_from_slice(name.as_bytes());
+        name.len()
     }
     fn job_report(&mut self, job: Job, status: i32, text: &str) {
         self.0.borrow_mut().reports.push((job, status, text.into()));
@@ -139,8 +147,15 @@ fn rig(formatted: bool) -> Rig {
         disk = shared.take();
     }
     let info = Info { state: State::Ready, generation: 1, sectors: SECTORS as u64, read_only: false };
-    let card =
-        Rc::new(std::cell::RefCell::new(Card { disk, info, broken: false, now: 0, reprobes: 0, reports: Vec::new() }));
+    let card = Rc::new(std::cell::RefCell::new(Card {
+        disk,
+        info,
+        broken: false,
+        now: 0,
+        reprobes: 0,
+        reports: Vec::new(),
+        apps: Vec::new(),
+    }));
     let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], None))));
     let (down, calls) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(0)));
     let client: &'static Shared<Wire> =
@@ -306,8 +321,15 @@ struct Jobs {
 fn jobs_rig(source: bool) -> Jobs {
     let info = Info { state: State::Ready, generation: 1, sectors: JOB_SECTORS as u64, read_only: false };
     let disk = std::vec![0u8; JOB_SECTORS * SECTOR];
-    let card =
-        Rc::new(std::cell::RefCell::new(Card { disk, info, broken: false, now: 0, reprobes: 0, reports: Vec::new() }));
+    let card = Rc::new(std::cell::RefCell::new(Card {
+        disk,
+        info,
+        broken: false,
+        now: 0,
+        reprobes: 0,
+        reports: Vec::new(),
+        apps: Vec::new(),
+    }));
     let staged = source.then(|| (Ingress::new(), std::vec![0u8; 64 * 1024]));
     let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], staged))));
     let wire = Wire { svc: svc.clone(), down: Rc::new(Cell::new(None)), calls: Rc::new(Cell::new(0)) };
@@ -384,4 +406,72 @@ fn a_wiped_card_is_reported_as_what_was_asked_and_left_alone() {
         j.srv = jobs_rig(true).srv;
         j = fresh;
     }
+}
+
+#[test]
+fn a_load_job_sends_the_installed_image_to_the_kernel() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    let report = j.run(|q, _| q.request_load("/apps/hello/app.elf").unwrap());
+    assert_eq!(report.1, err::ENOENT as i32, "not installed");
+    let image: Vec<u8> = (0..3000u32).map(|i| (i * 11) as u8).collect();
+    j.run(|q, staging| {
+        q.begin_put(3000, staging.len(), "/apps/hello/app.elf").unwrap();
+        q.push(staging, &image).unwrap();
+        q.commit(staging, &[0; 32], |_| [0; 32]).unwrap();
+    });
+    {
+        let mut svc = j.svc.borrow_mut();
+        svc.host().2.as_mut().unwrap().1.fill(0);
+    }
+    let report = j.run(|q, _| q.request_load("/apps/hello/app.elf").unwrap());
+    assert_eq!((report.0, report.1), (Job::Load, 0));
+    let mut svc = j.svc.borrow_mut();
+    let (q, staging) = svc.host().2.as_mut().unwrap();
+    assert_eq!(q.held(), Some(3000));
+    assert!(staging[..3000] == image[..]);
+}
+
+/// One fs request from a peer that is not a system app: the reply's errno, or the data of a READ.
+fn app_call(j: &mut Jobs, pid: u32, req: FsRequest) -> Result<(u32, Vec<u8>), isize> {
+    let peer = Peer { badge: pid, pid, caps: 0, system: false };
+    let mut buf = [0u8; MSG_MAX];
+    let n = enc(&req, 3, &mut buf).unwrap();
+    let len = j.srv.serve(&peer, &mut buf, n);
+    match dec::<FsReply>(&buf[..len]).unwrap().1 {
+        Ok(FsReply::Opened { file }) => Ok((file, Vec::new())),
+        Ok(FsReply::Data { data }) => Ok((0, data.to_vec())),
+        Ok(_) => Ok((0, Vec::new())),
+        Err(e) => Err(e as isize),
+    }
+}
+
+#[test]
+fn an_installed_app_sees_its_own_data_directory_and_nothing_else() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    let rw = open::WRITE | open::CREATE | open::TRUNC;
+    let save = |path| FsRequest::Open { path, flags: rw };
+    assert_eq!(app_call(&mut j, 7, save("/sd/data/s")), Err(err::EACCES), "a pid the kernel does not vouch for");
+    j.card.borrow_mut().apps = std::vec![(21, "alpha"), (22, "beta")];
+    let (f, _) = app_call(&mut j, 21, save("/sd/data/s")).unwrap();
+    app_call(&mut j, 21, FsRequest::Write { file: f, data: b"alpha's" }).unwrap();
+    app_call(&mut j, 21, FsRequest::Close { file: f }).unwrap();
+    // the other app's /sd/data is another directory, and nothing outside it can be named
+    let read = FsRequest::Open { path: "/sd/data/s", flags: open::READ };
+    assert_eq!(app_call(&mut j, 22, read), Err(err::ENOENT));
+    for path in ["/sd/data/../alpha/s", "/sd/apps", "/sd/sys/x", "/sd", "/sd/database"] {
+        let r = app_call(&mut j, 22, FsRequest::Stat { path });
+        assert!(matches!(r, Err(err::EACCES | err::EINVAL)), "{path}: {r:?}");
+    }
+    assert_eq!(app_call(&mut j, 22, FsRequest::Stat { path: "/sd/data/alpha/s" }), Err(err::ENOENT));
+    assert!(app_call(&mut j, 22, FsRequest::Check { deep: false }).is_err());
+    // a new life of the same app finds its data
+    let (f, _) = app_call(&mut j, 21, read).unwrap();
+    assert_eq!(app_call(&mut j, 21, FsRequest::Read { file: f, len: 64 }).unwrap().1, b"alpha's");
+    j.srv.closed(21);
+    // the owner's view: the volume's /data/alpha/s
+    let (_, report) = j.srv.check(false).unwrap();
+    assert_eq!(report.unwrap().files, 1);
+    assert_eq!(j.srv.sum("/data/alpha/s").unwrap().len, 7);
 }

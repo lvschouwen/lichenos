@@ -13,8 +13,9 @@
 //!   fault; a card whose mount failed is not tried again until the medium reports a new card (`CardState::generation`).
 //!   Nothing here panics on a corrupt volume: the engine validates what it reads and answers `Corrupt`.
 //! - **Who gets which scope.** `SystemOnly`: a peer the kernel attested as `Origin::System` (the IPC `recv::SYSTEM`
-//!   flag, never taken from the sender) gets the whole card; any other peer nothing (an SD app's `/lichen/apps/<id>`
-//!   comes with #634 inc2, as another `Policy`). Deny by default.
+//!   flag, never taken from the sender) gets the whole card. A peer the policy has nothing for is asked about at the
+//!   kernel (`Medium::app_of`): an installed app gets its own data directory and no other (`app`), anyone else
+//!   nothing. Deny by default.
 //! - **Remount (rev-630 L5).** Only a failing device clears the engine's held slots: when `IO_STREAK` requests in a row
 //!   fail with `Io` *and* the medium counted block-layer faults during each (`Medium::faults`), the service drops the
 //!   volume and every capability, file and directory with it, tells the medium (`Medium::failed`, which asks the kernel
@@ -26,12 +27,15 @@
 //! Directories are read one entry per READDIR from a directory id (`open::DIR`), whose path and cursor live here
 //! (`DIRS` slots for all connections). File ids are lichen-fs handles (`FileHandle::to_raw`, below 2^24); directory ids
 //! carry `DIR_BIT`. Both are checked against the connection on every use.
+use crate::path::MAX_PATH;
 use crate::{
     Backend, BlockDevice, Capability, FatBackend, FileHandle, FsError, FsService, MountError, OpenMode, SeekFrom,
 };
 pub use crate::{MountToken, Rights};
+use app::App;
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
+use lichen_abi::svc::blk::APP_MAX;
 use lichen_abi::svc::fs::{self, open, Card, DirEntry, FileKind, Reply, Request, Stat, Whence, IO_MAX, PATH_MAX};
 use lichen_abi::svc::id;
 pub use maint::{crc32, CardLayout, FileSum, Source, CARD_LAYOUT};
@@ -84,6 +88,10 @@ pub trait Medium<'m> {
     /// Block transfers that failed in the device (not refusals such as a write-protected card or an out-of-range
     /// block), counted since boot; only its change matters.
     fn faults(&self) -> u32;
+    /// The installed app behind `pid` as the kernel knows it, its id written into `out`: the length, 0 for none.
+    fn app_of(&mut self, _pid: u32, _out: &mut [u8; APP_MAX]) -> usize {
+        0
+    }
 }
 
 /// The volume as the server sees it (the fs-svc log line and the supervisor read it; not on the wire).
@@ -153,8 +161,10 @@ struct Conn {
     /// The mount this capability was granted on (`Server::mounts`).
     mount: u32,
     cap: Option<Capability>,
+    /// The installed app, for a connection the policy has no scope for.
+    app: App,
 }
-const CONN0: Conn = Conn { used: false, badge: 0, mount: 0, cap: None };
+const CONN0: Conn = Conn { used: false, badge: 0, mount: 0, cap: None, app: App::NONE };
 
 /// An open directory: its volume path, where the listing is, and its owner.
 #[derive(Clone, Copy)]
@@ -171,10 +181,12 @@ struct DirSlot {
 struct Scratch {
     data: [u8; IO_MAX],
     entry: [crate::DirEntry; 1],
+    /// An app's rebased paths (RENAME has two).
+    paths: [[u8; MAX_PATH]; 2],
 }
 impl Scratch {
     const fn new() -> Self {
-        Self { data: [0; IO_MAX], entry: [crate::DirEntry::EMPTY] }
+        Self { data: [0; IO_MAX], entry: [crate::DirEntry::EMPTY], paths: [[0; MAX_PATH]; 2] }
     }
 }
 
@@ -356,25 +368,36 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             return Ok(i);
         }
         let i = self.conns.iter().position(|c| !c.used).ok_or(err::EMFILE)?;
-        self.conns[i] = Conn { used: true, badge: p.badge, mount: 0, cap: None };
+        self.conns[i] = Conn { used: true, badge: p.badge, ..CONN0 };
         Ok(i)
     }
 
     /// The connection's slot, with its capability on the current mount, granted now if needed.
     fn cap(&mut self, c: &Peer) -> Result<usize, isize> {
-        // the policy first: a refused peer never takes one of the server's connection slots (rev-630d L5)
-        let (prefix, rights) = self.policy.scope(c).ok_or(err::EACCES)?;
-        let i = self.slot_of(c)?;
+        let policy = self.policy.scope(c);
         let mounts = self.mounts;
-        if self.conns[i].cap.is_none() || self.conns[i].mount != mounts {
-            let v = self.volume()?;
-            let cap = v.grant(prefix, rights).map_err(errno)?;
-            let mounts = self.mounts;
-            self.conns[i].cap = Some(cap);
-            self.conns[i].mount = mounts;
-        } else {
+        let live = |s: &Conn| s.used && s.badge == c.badge && s.cap.is_some() && s.mount == mounts;
+        if let Some(i) = self.conns.iter().position(live) {
+            if policy.is_none() && !self.conns[i].app.is_some() {
+                return Err(err::EACCES);
+            }
             self.volume()?;
+            return Ok(i);
         }
+        // who it is before anything else: a refused peer never takes one of the server's connection slots (rev-630d L5)
+        let app = match policy {
+            Some(_) => App::NONE,
+            None => App::of(|out| self.medium.app_of(c.pid, out)).ok_or(err::EACCES)?,
+        };
+        let i = self.slot_of(c)?;
+        let v = self.volume()?;
+        let cap = match policy {
+            Some((prefix, rights)) => v.grant(prefix, rights).map_err(errno)?,
+            None => app.grant(v).map_err(Fail::errno)?,
+        };
+        let mounts = self.mounts;
+        let conn = &mut self.conns[i];
+        (conn.cap, conn.mount, conn.app) = (Some(cap), mounts, app);
         Ok(i)
     }
 
@@ -402,10 +425,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         let faults = self.medium.faults();
         let r = self.op(i, req, scratch);
         self.note(r.as_ref().err().copied(), faults);
-        r.map_err(|e| match e {
-            Fail::Fs(e) => errno(e),
-            Fail::Errno(n) => n,
-        })
+        r.map_err(Fail::errno)
     }
 
     /// Book a request's outcome (`faults`: the medium's count before it): `IO_STREAK` device faults in a row drop the
@@ -427,11 +447,13 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 
     fn op<'s>(&mut self, i: usize, req: Request<'_>, s: &'s mut Scratch) -> Result<Reply<'s>, Fail> {
+        let app = self.conns[i].app;
         let cap = self.conns[i].cap.as_ref().ok_or(Fail::Errno(err::EACCES))?;
         let v = self.vol.as_mut().ok_or(Fail::Errno(err::ENODEV))?;
+        let [first, second] = &mut s.paths;
         Ok(match req {
             Request::Open { path, flags } if flags & open::DIR != 0 => {
-                let p = volume_path(path)?;
+                let p = app.resolve(path, first)?;
                 if flags & !(open::DIR | open::READ) != 0 {
                     return Err(Fail::Errno(err::EINVAL));
                 }
@@ -442,7 +464,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Opened { file: id }
             }
             Request::Open { path, flags } => {
-                let h = v.open(cap, volume_path(path)?, open_mode(flags)?)?;
+                let h = v.open(cap, app.resolve(path, first)?, open_mode(flags)?)?;
                 Reply::Opened { file: h.to_raw() }
             }
             Request::Close { file } if file & DIR_BIT != 0 => {
@@ -472,7 +494,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Sought { pos: v.seek(cap, handle(file)?, to)? }
             }
             Request::Stat { path } => {
-                let st = v.stat(cap, volume_path(path)?)?;
+                let st = v.stat(cap, app.resolve(path, first)?)?;
                 let kind = if st.kind == crate::FileKind::Dir { FileKind::Dir } else { FileKind::File };
                 Reply::Stat(Stat { kind, size: st.size, mtime: 0 })
             }
@@ -493,15 +515,15 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Entry(Some(DirEntry { name, kind, size: e.size, truncated }))
             }
             Request::MkDir { path } => {
-                v.mkdir(cap, volume_path(path)?)?;
+                v.mkdir(cap, app.resolve(path, first)?)?;
                 Reply::Made
             }
             Request::Rename { from, to } => {
-                v.rename(cap, volume_path(from)?, volume_path(to)?)?;
+                v.rename(cap, app.resolve(from, first)?, app.resolve(to, second)?)?;
                 Reply::Renamed
             }
             Request::Remove { path } => {
-                v.remove(cap, volume_path(path)?)?;
+                v.remove(cap, app.resolve(path, first)?)?;
                 Reply::Removed
             }
             Request::Sync => {
@@ -523,6 +545,14 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
 enum Fail {
     Fs(FsError),
     Errno(isize),
+}
+impl Fail {
+    fn errno(self) -> isize {
+        match self {
+            Fail::Fs(e) => errno(e),
+            Fail::Errno(n) => n,
+        }
+    }
 }
 impl From<FsError> for Fail {
     fn from(e: FsError) -> Self {
@@ -699,6 +729,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 }
 
+mod app;
 mod job;
 mod maint;
 #[cfg(test)]
