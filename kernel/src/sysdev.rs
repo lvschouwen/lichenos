@@ -106,7 +106,7 @@ pub fn console_poll() {
 fn is_word(l: &str) -> bool {
     setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l) || l.starts_with("fs ")
         // resident: a prefix test, the parser itself is cold (#734)
-        || (cfg!(feature = "c6-mgr") && l.starts_with("c6up "))
+        || (cfg!(feature = "c6-mgr") && (l.starts_with("c6up ") || l.starts_with("p4up ")))
 }
 
 // The dev words' parsing, requests and replies are cold code (#842, #844): a person typing a line, never a fast path. Only
@@ -138,6 +138,11 @@ fn command(line: &str) {
     #[cfg(feature = "c6-mgr")]
     if lichen_kcore::c6upcmd::is_c6up(line) {
         return crate::c6::install_word(line);
+    }
+    // #640: the P4 slot update's words
+    #[cfg(feature = "c6-mgr")]
+    if lichen_kcore::p4upcmd::is_p4up(line) {
+        return crate::p4up::word(line);
     }
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,

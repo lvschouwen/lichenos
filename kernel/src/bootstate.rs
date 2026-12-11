@@ -1,5 +1,6 @@
 //! The kernel's bootstate writes (#665, #615 boot contract): only the kernel writes bootstate, through the boot-core
-//! writer over the SPI1 driver (platform `flash`, bootstate A/B only). The decisions are boot-core's, host-tested
+//! writer over the SPI1 driver (platform `flash`; it also takes the booted slot from here, so the P4 update, #640, can
+//! never arm it). The decisions are boot-core's, host-tested
 //! (`bootstate_write::skipped_bad`, `confirm`); this module is the glue.
 //!
 //! - `on_boot`, right after BootInfo is validated and before PSRAM, the C6 or any app: burns this trial's attempt bit,
@@ -112,6 +113,8 @@ pub fn booted_slot() -> Option<u8> {
 pub fn on_boot(info: &BootInfo) -> OnBoot {
     // SAFETY: core 0 at boot, before core 1 runs; no other reference to BOOTED is live.
     unsafe { *BOOTED.get() = Some(*info) };
+    // The flash driver never lets the updater arm this slot (#640).
+    hw::flash::set_booted(info.slot);
     if info.layout_id != layout::LAYOUT_ID {
         let n = Step::Nothing("not the v3 layout");
         return OnBoot { trial: n, skipped: n };

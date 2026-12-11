@@ -50,7 +50,7 @@ mod syscall;
 mod trap;
 use lichen_kcore::handles;
 
-// Bootstate writes (#665), the kernel's only flash writes (bootstate A/B): kmain (prod) and the check rows call
+// Bootstate writes (#665; with sysdata's places and the P4 update's armed slot, #640, the kernel's only flash writes): kmain (prod) and the check rows call
 // on_boot; confirm_good is #659 phase 2's.
 #[cfg(feature = "esp32p4")]
 mod bootstate;
@@ -102,6 +102,10 @@ mod prod;
 mod c6;
 #[cfg(any(feature = "blk", feature = "c6-dev", feature = "c6-link-bench"))]
 mod sdhost;
+// The P4 slot update (#640): the inactive P4 slot, its C6 pair, TRIAL; started by the dev words in an image with the C6
+// manager.
+#[cfg(all(feature = "esp32p4", not(feature = "check"), feature = "c6-mgr", feature = "sys-dev"))]
+mod p4up;
 // The settings dev commands (#757, `sys-dev` image only; the file gates itself).
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod sysdev;
