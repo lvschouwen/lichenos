@@ -179,11 +179,24 @@ fn status(s: &State) -> Status<'static> {
 /// false when it could not be drawn. Leaves the live screen's own state alone.
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))]
 pub(super) fn draw_whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
-    draw(WHOLE, fb).unwrap_or(false)
+    draw(WHOLE, fb).unwrap_or_else(|_| {
+        unavailable();
+        false
+    })
 }
 
-/// The drawing is cold code (#852): a few cells a second at most, and one whole frame after a gfx failure. An image
-/// with a refused cold blob has no status screen; it has no services either.
+/// The cold code is not there (the boot's `kcold:` line says why): say once that the screen is lost with it. The
+/// display keeps its last frame and the console goes on.
+fn unavailable() {
+    let s = state();
+    if s.phase != Phase::Off {
+        s.phase = Phase::Off;
+        kprintln!("kernel: status screen unavailable (no cold code); the display keeps its last frame");
+    }
+}
+
+/// The drawing is cold code (#852): a few cells a second at most, and one whole frame after a gfx failure. Without the
+/// cold blob (a load-ram boot, a refused install) there is no status screen (`unavailable`).
 const ROUND: u32 = 0;
 const WHOLE: u32 = 1;
 crate::kcold_fn!(12, __kcold_entry_12, draw(op: u32, fb: &mut hw::dma::ScanoutBuf) -> bool {
@@ -229,7 +242,9 @@ pub(super) fn poll() {
     // gfx failed (#790)
     if let Some(front) = crate::ipc::serve::kernel_screen() {
         super::display::with_front(front, |fb| {
-            let _ = draw(ROUND, fb);
+            if draw(ROUND, fb).is_err() {
+                unavailable();
+            }
         });
     }
 }
