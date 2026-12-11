@@ -11,6 +11,7 @@ pub mod bme690;
 pub mod c6bench;
 pub mod c6boot;
 pub mod c6gate;
+pub mod c6log;
 pub mod c6mgr;
 pub mod c6rom;
 pub mod check;
