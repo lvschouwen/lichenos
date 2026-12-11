@@ -63,6 +63,10 @@ pub(super) fn poll() {
         // The sys-dev console's injected keys (#844) go through the same service path as the matrix's, origin Injected.
         #[cfg(feature = "sys-dev")]
         let key = key.or_else(crate::sysdev::inject_pop);
+        // Any key edge, injected ones too (#844), restarts the screen timeout (#825).
+        if key.is_some() {
+            super::light::activity(now_ms);
+        }
         key
     };
     let owner = focus_owner();

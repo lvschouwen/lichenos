@@ -1,0 +1,168 @@
+//! The backlight settings (#825) as levels for the C6's two PWM channels: the screen and the keyboard. Pure: the
+//! kernel feeds it the stored values, key activity and the time, and sends `wanted` to the C6 when it changes. The
+//! value formats are in docs/sysdata.md ("Setting values"); a value that is not one of them is the default, so a bad
+//! write never leaves a dark screen.
+
+pub const BRIGHTNESS: &str = "display.brightness";
+pub const TIMEOUT: &str = "display.timeout";
+pub const KEYBOARD: &str = "input.kbd_backlight";
+/// Every key this module reads.
+pub const KEYS: [&str; 3] = [BRIGHTNESS, TIMEOUT, KEYBOARD];
+
+/// The C6 holds a nonzero level to 10..=80 % (`c6/sdio/src/backlight.rs`): below it the boost driver flickers.
+pub const SCREEN_MIN: u8 = 10;
+pub const SCREEN_MAX: u8 = 80;
+/// The keyboard light when it is on (a toggle in Settings).
+pub const KEYBOARD_ON: u8 = 40;
+
+const DEFAULT_BRIGHTNESS: u8 = 80;
+const DEFAULT_TIMEOUT_S: u16 = 60;
+
+/// What the C6 is to drive, in percent: 0 is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Levels {
+    pub screen: u8,
+    pub keyboard: u8,
+}
+
+impl Levels {
+    pub const OFF: Levels = Levels { screen: 0, keyboard: 0 };
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn number(value: &[u8], max: u16) -> Option<u16> {
+    core::str::from_utf8(value).ok()?.trim().parse().ok().filter(|&n| n <= max)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Backlight {
+    brightness: u8,
+    timeout_s: u16,
+    keyboard: bool,
+    /// The last activity, in ms (wrapping).
+    active_ms: u32,
+    /// The timeout has passed since the last activity. Latched, so the ms counter wrapping cannot light the screen.
+    idle: bool,
+}
+
+impl Backlight {
+    pub const fn new() -> Self {
+        Backlight {
+            brightness: DEFAULT_BRIGHTNESS,
+            timeout_s: DEFAULT_TIMEOUT_S,
+            keyboard: false,
+            active_ms: 0,
+            idle: false,
+        }
+    }
+
+    /// A key was stored with `value` (empty: deleted, so the default again). False for a key that is not ours.
+    /// Cold: only the system service (and its boot load) stores.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    pub fn set(&mut self, key: &str, value: &[u8]) -> bool {
+        match key {
+            BRIGHTNESS => self.brightness = number(value, 100).map_or(DEFAULT_BRIGHTNESS, |n| n as u8),
+            TIMEOUT => self.timeout_s = number(value, u16::MAX).unwrap_or(DEFAULT_TIMEOUT_S),
+            KEYBOARD => self.keyboard = number(value, 1) == Some(1),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A key press, or a setting changed. True when the screen was off for the timeout, so the glue can keep the
+    /// waking press from acting on a screen nobody saw.
+    pub fn activity(&mut self, now_ms: u32) -> bool {
+        self.active_ms = now_ms;
+        core::mem::replace(&mut self.idle, false)
+    }
+
+    /// The levels at `now_ms`. Both go off after the timeout without activity (0: never).
+    pub fn wanted(&mut self, now_ms: u32) -> Levels {
+        let limit = self.timeout_s as u32 * 1000;
+        if limit != 0 && now_ms.wrapping_sub(self.active_ms) >= limit {
+            self.idle = true;
+        }
+        if self.idle && limit != 0 {
+            return Levels::OFF;
+        }
+        let span = (SCREEN_MAX - SCREEN_MIN) as u32;
+        Levels {
+            screen: SCREEN_MIN + (self.brightness as u32 * span / 100) as u8,
+            keyboard: if self.keyboard { KEYBOARD_ON } else { 0 },
+        }
+    }
+}
+
+impl Default for Backlight {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn levels(screen: u8, keyboard: u8) -> Levels {
+        Levels { screen, keyboard }
+    }
+
+    #[test]
+    fn brightness_spans_the_c6s_range_and_never_goes_dark() {
+        let mut b = Backlight::new();
+        assert_eq!(b.wanted(0), levels(66, 0), "the default, 80 %");
+        for (stored, screen) in [(&b"0"[..], 10), (b"50", 45), (b"100", 80), (b" 70 ", 59)] {
+            assert!(b.set(BRIGHTNESS, stored));
+            assert_eq!(b.wanted(0).screen, screen);
+        }
+        for bad in [&b"101"[..], b"-1", b"junk", b"", b"\xff"] {
+            b.set(BRIGHTNESS, b"0");
+            b.set(BRIGHTNESS, bad);
+            assert_eq!(b.wanted(0).screen, 66, "{bad:?} is the default");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_light_is_on_only_for_1() {
+        let mut b = Backlight::new();
+        b.set(KEYBOARD, b"1");
+        assert_eq!(b.wanted(0).keyboard, KEYBOARD_ON);
+        for off in [&b"0"[..], b"2", b"on", b""] {
+            b.set(KEYBOARD, off);
+            assert_eq!(b.wanted(0).keyboard, 0, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn both_go_off_after_the_timeout_and_a_key_brings_them_back() {
+        let mut b = Backlight::new();
+        b.set(KEYBOARD, b"1");
+        b.set(TIMEOUT, b"15");
+        assert!(!b.activity(1000));
+        assert_eq!(b.wanted(15_999), levels(66, KEYBOARD_ON));
+        assert_eq!(b.wanted(16_000), Levels::OFF);
+        assert!(b.activity(20_000), "the waking press is told apart");
+        assert_eq!(b.wanted(20_000), levels(66, KEYBOARD_ON));
+        assert!(!b.activity(20_001), "the next one is a plain press");
+    }
+
+    #[test]
+    fn never_stays_on_and_the_clock_wrapping_does_not_light_a_dark_screen() {
+        let mut b = Backlight::new();
+        b.set(TIMEOUT, b"0");
+        assert_eq!(b.wanted(u32::MAX).screen, 66);
+        b.set(TIMEOUT, b"15");
+        b.activity(0);
+        assert_eq!(b.wanted(15_000), Levels::OFF);
+        // 49.7 days later the difference to the last activity is small again
+        assert_eq!(b.wanted(10), Levels::OFF);
+    }
+
+    #[test]
+    fn other_keys_are_not_ours() {
+        let mut b = Backlight::new();
+        assert!(!b.set("audio.volume", b"10"));
+        assert!(!b.set("display.brightness.x", b"10"));
+        assert!(KEYS.iter().all(|k| b.set(k, b"1")));
+    }
+}

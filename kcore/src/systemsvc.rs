@@ -49,6 +49,8 @@ pub trait Host {
     /// Book `op` to be carried out after this reply has gone: ENOTSUP for an op the badge cannot do, EBUSY while one
     /// is booked already.
     fn power(&mut self, op: PowerOp) -> Result<(), Errno>;
+    /// `key` now holds `value` in the store (empty: deleted), so its consumer can apply it at once (#825).
+    fn setting_changed(&mut self, _key: &str, _value: &[u8]) {}
 }
 
 /// The keys no caller may write.
@@ -135,7 +137,15 @@ impl<H: Host> SystemSvc<H> {
         if matches!(r, Err(settings::Error::Flash | settings::Error::Verify)) {
             self.store = None;
         }
-        r.map_err(store_errno)
+        r.map_err(store_errno)?;
+        self.host.setting_changed(key, value);
+        Ok(())
+    }
+
+    /// A stored value for the kernel's own use at boot (no caller, no caps): None when unset or unreadable.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    pub fn stored(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Option<usize> {
+        self.setting_get(key, out).ok()
     }
 
     /// An app's line to the console: escaped, within the pid's budget (`logsafe`). A dropped line still gets

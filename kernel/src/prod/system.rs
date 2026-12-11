@@ -18,8 +18,9 @@ use boot_core::flash::FlashRead;
 use boot_core::layout;
 use core::sync::atomic::{AtomicU32, Ordering};
 use lichen_abi::svc::id;
-use lichen_abi::svc::system::{Health, Level, LinkState, PowerOp, SysInfo, C6};
+use lichen_abi::svc::system::{Health, Level, LinkState, PowerOp, SysInfo, C6, VALUE_MAX};
 use lichen_abi::{err, Errno, ABI_VERSION};
+use lichen_kcore::backlight;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_kcore::sched::End;
 use lichen_kcore::settings::{self, Flash};
@@ -120,6 +121,9 @@ impl Host for Badge {
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         kprintln!("app {pid} {level:?}: {text}");
     }
+    fn setting_changed(&mut self, key: &str, value: &[u8]) {
+        super::light::changed(key, value);
+    }
     // Cold with the rest of the service (#842): only the cold entry reaches it.
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn power(&mut self, op: PowerOp) -> Result<(), Errno> {
@@ -151,9 +155,28 @@ fn with<T>(f: impl FnOnce(&mut SystemSvc<Badge>) -> T) -> T {
 // request per app call, far from any trap or fast path, so it lives in KCOLD and costs the resident image only this
 // trampoline. NotReady (an image without the blob, a refused install) answers ENODEV, like the block service.
 crate::kcold_fn!(3, __kcold_entry_3, cold_call(c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
+    if c.is_null() {
+        return with(load_backlight);
+    }
     // SAFETY: `call` passes its own live arguments, valid for this call; core 0 alone (see `with`).
     unsafe { *out = with(|s| s.call(id::SYSTEM, &*c, &mut *buf, len, Moved::NONE, false)) }
 });
+
+/// The stored backlight settings into their consumer, once at boot.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn load_backlight(s: &mut SystemSvc<Badge>) {
+    let mut v = [0u8; VALUE_MAX];
+    for key in backlight::KEYS {
+        if let Some(n) = s.stored(key, &mut v) {
+            super::light::changed(key, &v[..n]);
+        }
+    }
+}
+
+/// `load_backlight` through the cold entry (null connection: not a request). False when the cold code is not there.
+pub(super) fn apply_stored() -> bool {
+    cold_call(core::ptr::null(), core::ptr::null_mut(), 0, core::ptr::null_mut()).is_ok()
+}
 
 /// One request on the system service (the router's and the dev console's entry), with no handle moved.
 pub(crate) fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {

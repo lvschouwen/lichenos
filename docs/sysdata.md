@@ -30,6 +30,24 @@ reads its last committed value or the one in flight, and that later SETs survive
 Keys are 1..=32 bytes of `[a-z0-9._-]`, values 0..=160 bytes. An empty value deletes the key. The store holds at most
 32 live keys (`settings::KEYS`), and a live set larger than one sector is ENOSPC. RAM: a 256-byte index.
 
+### Setting values (#825)
+
+Values are ASCII decimal text, the same bytes the dev console's `setting set <key> <value>` writes; a flag is `0` or
+`1`. A consumer takes anything else (not a number, out of range, empty or unset) as the default, so a bad write never
+leaves a dark screen. The store is flash (sysdata), so every value survives a reboot without an SD card.
+
+| key                   | value                     | default | consumer                                                      |
+|-----------------------|---------------------------|---------|---------------------------------------------------------------|
+| `display.brightness`  | percent, `0`..`100`       | `80`    | screen backlight; mapped onto the C6's 10..80 %, never off    |
+| `display.timeout`     | seconds, `0` = never      | `60`    | screen and keyboard light off after this long without a key   |
+| `input.kbd_backlight` | `0` or `1`                | `0`     | keyboard light, 40 % when on                                  |
+| `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
+| `radio.*`             | `0` or `1`, read-only     | `0`     | none yet                                                      |
+
+The consumer is `kernel/src/prod/light.rs` over `kcore::backlight`: it reads the three keys once at boot, hears every
+accepted SET from the system service and logs each change of the wanted levels as
+`kernel: backlight: screen=<n> keyboard=<n>`. The levels reach the PWM over the C6 link (the C6 drives both lights).
+
 ## The system service (service 1)
 
 `kcore/src/systemsvc.rs` serves the `svc::system` protocol on the router, glued in `kernel/src/prod/system.rs`

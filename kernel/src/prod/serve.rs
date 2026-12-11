@@ -32,6 +32,8 @@ pub(super) fn serve(l: &mut Link) -> ! {
         crate::services::poll(l);
         // After the router's answers went out: a booked reboot waits for its reply.
         super::system::poll();
+        // The backlight settings and the screen timeout (#825).
+        super::light::poll();
         // The display service after the router's poll: a flip that landed, the diagnostics frame when due (#790).
         super::dispsvc::poll();
         // The card's bring-up: one bounded step per pass (#630).

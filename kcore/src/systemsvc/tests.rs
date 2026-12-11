@@ -3,6 +3,7 @@ use super::*;
 use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
+use lichen_abi::svc::system::VALUE_MAX;
 use lichen_abi::svc::system::{ClockState, LinkState, TimeInfo, TimeSource};
 use std::string::String;
 use std::vec;
@@ -41,6 +42,7 @@ impl settings::Flash for Flaky<'_> {
 struct TestHost<'a> {
     nor: Flaky<'a>,
     logs: Vec<(u32, Level, String)>,
+    changed: Vec<(String, Vec<u8>)>,
     power: Option<PowerOp>,
     now: u32,
 }
@@ -73,6 +75,9 @@ impl<'a> Host for TestHost<'a> {
     fn mono_us(&self) -> u64 {
         u64::from(self.now) * 1000
     }
+    fn setting_changed(&mut self, key: &str, value: &[u8]) {
+        self.changed.push((key.into(), value.to_vec()));
+    }
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         self.logs.push((pid, level, text.into()));
     }
@@ -92,6 +97,7 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
     SystemSvc::new(TestHost {
         nor: Flaky { nor: Nor::new(0, ram).unwrap(), fail_in: None },
         logs: Vec::new(),
+        changed: Vec::new(),
         power: None,
         now: 0,
     })
@@ -154,6 +160,25 @@ fn a_set_round_trips_through_the_service_and_survives_a_new_service_on_the_same_
 }
 
 #[test]
+fn a_consumer_hears_of_every_stored_value_and_of_no_refused_one() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    set(&mut s, CORE, "display.brightness", b"30").unwrap();
+    set(&mut s, CORE, "display.brightness", b"").unwrap();
+    assert_eq!(set(&mut s, SD, "display.brightness", b"1"), Err(err::EPERM));
+    assert_eq!(set(&mut s, CORE, "radio.wifi", b"1"), Err(err::EROFS));
+    let heard =
+        [(String::from("display.brightness"), b"30".to_vec()), (String::from("display.brightness"), Vec::new())];
+    assert_eq!(s.host().changed, heard);
+    // the kernel's own read at boot: the value, or None for a key that is not set
+    set(&mut s, CORE, "display.timeout", b"15").unwrap();
+    let mut v = [0u8; VALUE_MAX];
+    let n = s.stored("display.timeout", &mut v).unwrap();
+    assert_eq!(&v[..n], b"15");
+    assert_eq!(s.stored("display.brightness", &mut v), None);
+}
+
+#[test]
 fn key_classes_are_refused_by_origin() {
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     let mut s = svc(&mut ram);
@@ -191,6 +216,7 @@ fn store_errors_map_to_errnos() {
     let mut s = SystemSvc::new(TestHost {
         nor: Flaky { nor: Nor::new(0x10_0000, &mut ram).unwrap(), fail_in: None },
         logs: Vec::new(),
+        changed: Vec::new(),
         power: None,
         now: 0,
     });
