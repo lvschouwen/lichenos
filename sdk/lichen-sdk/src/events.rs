@@ -103,7 +103,10 @@ pub const fn fired(bits: u32, bit: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::MockOs;
+    use crate::abi::msg::MSG_MAX;
+    use crate::abi::svc::{id, input};
+    use crate::client::Client;
+    use crate::mock::{Answer, MockOs};
     use std::vec::Vec;
 
     #[test]
@@ -163,5 +166,47 @@ mod tests {
         os.advance(1);
         let bits = hub.wait(0).unwrap();
         assert!(fired(bits, b1) && !fired(bits, b0), "only the timer that expired, on its own bit");
+    }
+
+    /// #766: one wait over two services, a timer and a deadline. A signal that came before the wait is not lost, any
+    /// number of them is one bit (nothing queues up in the notification), and a service that ended wakes the wait, is
+    /// found again by the next call on the same bit and costs no handle.
+    #[test]
+    fn two_services_and_a_timer_share_one_wait_and_survive_a_service_ending() {
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, _| Answer { bytes: Vec::new(), handle: None });
+        os.serve(id::SYSTEM, |_, _| Answer { bytes: Vec::new(), handle: None });
+        let mut hub = Hub::new(&os).unwrap();
+        let (a, b) = (hub.alloc_bit().unwrap(), hub.alloc_bit().unwrap());
+        let mut input = Client::connect(&os, id::INPUT, Some((hub.notify(), a))).unwrap();
+        let _system = Client::connect(&os, id::SYSTEM, Some((hub.notify(), b))).unwrap();
+        let (timer, t) = hub.timer().unwrap();
+        timer.set(100, 0).unwrap();
+        let open = os.open_count();
+
+        assert_eq!(hub.wait(0), Ok(0), "a deadline with nothing signalled");
+        os.signal_service(id::INPUT);
+        os.signal_service(id::INPUT);
+        os.signal_service(id::SYSTEM);
+        os.advance(100);
+        let bits = hub.wait_forever().unwrap();
+        assert!(fired(bits, a) && fired(bits, b) && fired(bits, t), "all three, signalled before the wait");
+        assert_eq!(hub.wait(0), Ok(0), "taken once");
+
+        // the service ends: the kernel signals the bound bit, the app's pull answers EPIPE and drops the connection
+        os.signal_service(id::INPUT);
+        assert!(fired(hub.wait_forever().unwrap(), a));
+        os.fail_next_ipc(Error(err::EPIPE));
+        let mut buf = [0; MSG_MAX];
+        let pull = input::Request::NextEvent;
+        assert_eq!(input.call_plain::<_, input::Reply>(&pull, &mut buf).err(), Some(Error(err::EPIPE)));
+        assert!(!input.is_connected());
+        assert_eq!(os.open_count(), open - 1);
+        // the next call connects again with the same bit
+        let _ = input.call_plain::<_, input::Reply>(&pull, &mut buf);
+        assert!(input.is_connected());
+        assert_eq!(os.open_count(), open, "no handle leaked");
+        os.signal_service(id::INPUT);
+        assert!(fired(hub.wait_forever().unwrap(), a));
     }
 }

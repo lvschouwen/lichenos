@@ -282,8 +282,15 @@ impl MockOs {
             }
             sys::HANDLE_CLOSE => {
                 let mut s = self.st.borrow_mut();
-                s.objs.remove(&h).ok_or(Error::BADF)?;
+                let gone = s.objs.remove(&h).ok_or(Error::BADF)?;
                 s.closed.push(h);
+                // like the kernel: the last connection to a service frees its notification bit
+                if let Data::Endpoint { service } = gone.data {
+                    let same = |o: &Obj| matches!(o.data, Data::Endpoint { service: other } if other == service);
+                    if !s.objs.values().any(same) {
+                        s.bound.remove(&service);
+                    }
+                }
                 ok(0)
             }
             sys::HANDLE_DUP => {
