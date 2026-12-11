@@ -202,3 +202,18 @@ clears status and notifies it.
   `sd_stack=` in the diag tail is the sdio thread's free stack; `sd_drop` counts a diag line replaced before it was sent only
   while the link is up (with no host there is nothing to drop).
 - **Interrupt-driven**, plus a 2 ms wake for the link's heartbeat and loss timers.
+
+## The P4 end in prod (#794, #825)
+
+`kernel/src/c6/prodlink.rs` runs the host session (`linkhost`) on core 0's serve loop in the images with the card driver
+(`blk`: prod and sys-dev-prod), as cold code. The bus is `kernel/src/c6/wire.rs`, shared with the `c6-link-bench` image.
+
+- **One SDMMC host, two slots** (`kernel/src/sdhost.rs`): slot 0 is the SD card, slot 1 the C6. Both run only from the
+  serve loop, one whole transaction at a time. The C6 slot is held to 40 MHz, from the same PLL as the card's.
+- **Nothing waits for the C6.** The card init is stepped (`sdio::Probe`); a C6 that does not answer is probed again after
+  0.7 s, doubling to 11 s. Boot, the services and GOOD do not depend on the link, and it never touches the C6's EN line.
+- **Bounds on a C6 that goes bad while up:** one failed command (50 ms) or data phase (250 ms floor) in a pass, then the
+  card is enumerated again by steps. A controller whose own reset fails is dead for both slots, as before.
+- **Backlight** is the first channel in use: the wanted levels are sent when they change and again after every link
+  start, and `kernel: backlight: applied screen=<n> keyboard=<n>` is the C6's PWM read back. A key that wakes a screen the
+  C6 reported off is dropped. Radio channels and the C6 manager (#734) take the same session.

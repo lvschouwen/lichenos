@@ -100,6 +100,8 @@ mod prod;
 // commands info, write c6img, status and sdio. Never in a check image.
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod c6;
+#[cfg(any(feature = "blk", feature = "c6-dev", feature = "c6-link-bench"))]
+mod sdhost;
 // The settings dev commands (#757, `sys-dev` image only; the file gates itself).
 #[cfg(all(feature = "esp32p4", not(feature = "check")))]
 mod sysdev;

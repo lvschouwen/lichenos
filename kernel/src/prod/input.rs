@@ -59,13 +59,16 @@ pub(super) fn poll() {
     // Every pass, running or not: the service's clock and focus owner are never older than one pass when a request
     // arrives, also right after the keyboard (re)started.
     let drain = || {
-        let key = if input::running() { input::pop() } else { None };
+        let mut key = if input::running() { input::pop() } else { None };
         // The sys-dev console's injected keys (#844) go through the same service path as the matrix's, origin Injected.
         #[cfg(feature = "sys-dev")]
-        let key = key.or_else(crate::sysdev::inject_pop);
-        // Any key edge, injected ones too (#844), restarts the screen timeout (#825).
-        if key.is_some() {
-            super::light::activity(now_ms);
+        {
+            key = key.or_else(crate::sysdev::inject_pop);
+        }
+        // Any key edge, injected ones too (#844), restarts the screen timeout (#825); the press that wakes a dark
+        // screen goes no further.
+        if key.is_some() && !super::light::activity(now_ms) {
+            key = None;
         }
         key
     };

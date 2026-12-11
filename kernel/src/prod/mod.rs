@@ -79,7 +79,9 @@ mod light;
 #[cfg(not(feature = "blk"))]
 mod light {
     pub(super) fn changed(_: &str, _: &[u8]) {}
-    pub(super) fn activity(_: u32) {}
+    pub(super) fn activity(_: u32) -> bool {
+        true
+    }
     pub(super) fn poll() {}
 }
 /// The storage jobs (#836): the dev console's `fs` words and what fs asks the block service for. Dev images with the card.

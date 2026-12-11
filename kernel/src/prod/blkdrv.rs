@@ -1,12 +1,12 @@
 //! The SD card driver and the block service's machine, as cold code (#630, #793): core 0 only. `poll_driver` runs once per serve pass (the
-//! resident shim `blk` asks for it through the KCOLD entry): it claims the SDMMC host (once per
-//! boot), powers the card (VO4), routes slot 0's pads and brings the card up one bounded step per pass
+//! resident shim `blk` asks for it through the KCOLD entry): it takes the SDMMC host (`sdhost`, shared with the C6's
+//! slot 1), powers the card (VO4), routes slot 0's pads and brings the card up one bounded step per pass
 //! (`sdcard::Probe`), so the serve loop never waits through ACMD41. No card is a state (`State::Absent`), probed again every
 //! `RETRY_MS`; it is never a fault, and nothing in the boot or in GOOD waits for it.
 //!
 //! The block service (`lichen_kcore::blksvc`, one instance in the router's service table) answers the fs system process
 //! only. Its transfers go through `BOUNCE`, 512 bytes of kernel .bss checked by the DMA map (internal RAM, never PSRAM:
-//! #121), and `TABLE`, the host's descriptor table (64 bytes); `STAGE` is the sector the parts of one request build up
+//! #121), and `sdhost`'s descriptor table; `STAGE` is the sector the parts of one request build up
 //! or are served from. A card that kept failing is `Failed` until fs asks for a reset (`Host::reprobe`): the card is
 //! probed again from CMD0 and comes back as a new generation.
 //!
@@ -17,8 +17,8 @@
 //! The linker puts every function whose path names `sdmmc`, `sdcard`, `blksvc` or this module (`prod::blkdrv`) into KCOLD (kernel/build.rs);
 //! the resident shims are in `prod::blk`, whose path matches none of those, so a compiler that stops inlining them cannot move them.
 //!
-//! The c6-dev image skips all of it: its `c6 sdio` command claims the same host for slot 1 (#722), and the host is one
-//! claim per boot (sharing it between the two slots is #636's).
+//! The c6-dev image skips all of it: its `c6 sdio` command drives the same host's slot 1 (#722). The sharing rule is
+//! `sdhost`'s.
 // the #840 RAM disk image never runs the card driver: its code stays linked (cold) but unused
 #![cfg_attr(feature = "sd-image", allow(dead_code, unused_imports))]
 
@@ -33,14 +33,11 @@ use lichen_kcore::blksvc::{BlkSvc, Host, IoError};
 const RETRY_MS: u64 = 2_000;
 
 #[repr(C, align(64))]
-struct Table([u8; sdmmc::TABLE_BYTES as usize]);
-#[repr(C, align(64))]
 struct Bounce([u8; sdcard::BLOCK as usize]);
 const _: () = assert!(
     sdmmc::DMA_ALIGN == 64 && sdcard::BLOCK.is_multiple_of(sdmmc::DMA_ALIGN) && sdcard::BLOCK as usize == SECTOR
 );
 
-static TABLE: Global<Table> = Global::new(Table([0; sdmmc::TABLE_BYTES as usize]));
 static BOUNCE: Global<Bounce> = Global::new(Bounce([0; sdcard::BLOCK as usize]));
 /// The sector the service stages (not DMA: the driver copies between it and `BOUNCE`).
 static STAGE: Global<[u8; SECTOR]> = Global::new([0; SECTOR]);
@@ -66,7 +63,9 @@ enum Last {
 }
 
 struct Driver {
-    host: Option<sdmmc::Host<sdmmc::Mmio>>,
+    /// The card is powered and its pads routed. The host itself is `sdhost`'s, taken for each step (slot 0 is the
+    /// card's), never kept: the C6's driver takes the same one between our steps.
+    ready: bool,
     bounce: Option<KernelBuf>,
     phase: Phase,
     last: Last,
@@ -93,7 +92,7 @@ fn drv() -> &'static mut Driver {
         let d = DRV.get();
         if !DRV_SET.load(Relaxed) {
             d.write(Driver {
-                host: None,
+                ready: false,
                 bounce: None,
                 phase: Phase::Idle,
                 last: Last::None,
@@ -128,7 +127,7 @@ fn poll_card() {
     match d.phase {
         Phase::Idle => {
             d.phase = Phase::Probing(sdcard::Probe::new());
-            if d.host.is_none() {
+            if !d.ready {
                 // the first claim switches the card's supply on: the probe waits for its ramp (`claim` sets `next`), it does
                 // not start in this pass
                 if !claim(d) {
@@ -143,31 +142,18 @@ fn poll_card() {
     }
 }
 
-/// Claim the host on `TABLE`, check `BOUNCE` against the DMA map, power the card and route its pads. False (logged)
-/// when any of it fails: the card stays off this boot.
+/// Take the shared host (`sdhost`), check `BOUNCE` against the DMA map, power the card and route its pads. False
+/// (logged) when any of it fails: the card stays off this boot.
 fn claim(d: &mut Driver) -> bool {
-    let map = crate::dma::map();
-    // SAFETY: only the statics' addresses are taken; the DMA map checks both lie in kernel RAM outside every process.
-    let (t, b) = unsafe { (TABLE.get() as *mut Table as u32, BOUNCE.get() as *mut Bounce as u32) };
-    let (Ok(table), Ok(bounce)) =
-        (map.buf(t, sdmmc::TABLE_BYTES, sdmmc::DMA_ALIGN), map.buf(b, sdcard::BLOCK, sdmmc::DMA_ALIGN))
-    else {
+    // SAFETY: only the static's address is taken; the DMA map checks it lies in kernel RAM outside every process.
+    let b = unsafe { BOUNCE.get() as *mut Bounce as u32 };
+    let Ok(bounce) = crate::dma::map().buf(b, sdcard::BLOCK, sdmmc::DMA_ALIGN) else {
         off(1);
         return false;
     };
-    // SAFETY: core 0's serve loop, outside any trap handler; nothing else drives the SDMMC in this image (c6-dev,
-    // whose `c6 sdio` claims it, never gets here).
-    match unsafe { sdmmc::claim(table) } {
-        Some(Ok(h)) => d.host = Some(h),
-        Some(Err(e)) => {
-            let _ = e;
-            off(2);
-            return false;
-        }
-        None => {
-            off(3);
-            return false;
-        }
+    if let Err(why) = crate::sdhost::host() {
+        off(why);
+        return false;
     }
     d.bounce = Some(bounce);
     let mut wait = |us: u32| {
@@ -176,7 +162,7 @@ fn claim(d: &mut Driver) -> bool {
     };
     // The supply first (VO4 feeds slot 0's pads: `route_pins` is called after the power is on, as its contract says and as
     // IDF takes the LDO before the slot's pins).
-    // SAFETY: core 0, once per boot (the host claim above succeeds once), before slot 0 carries a command to a powered card.
+    // SAFETY: core 0, once per boot (`ready` is set below and `claim` is not called again), before slot 0 carries a command to a powered card.
     let switched = unsafe { sdcard::vo4::on(&mut wait) };
     let _ = switched;
     if let Err(e) = sdcard::route_pins() {
@@ -184,13 +170,14 @@ fn claim(d: &mut Driver) -> bool {
         off(4);
         return false;
     }
+    d.ready = true;
     d.next = crate::timebase::now_us() + sdcard::POWER_UP_US as u64;
     true
 }
 
 /// One probe step, and what follows from it.
 fn step(d: &mut Driver, now: u64) {
-    let (Phase::Probing(mut p), Some(h)) = (d.phase, d.host.as_mut()) else { return };
+    let (Phase::Probing(mut p), Ok(h)) = (d.phase, crate::sdhost::host()) else { return };
     let s = p.step(h);
     #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
     let s = inject::probe(s);
@@ -330,7 +317,7 @@ fn card_info() -> Info {
 #[cfg(not(feature = "sd-image"))]
 fn card_read(lba: u64) -> Result<(), IoError> {
     let d = drv();
-    let (Phase::Up(c), Some(h), Some(b)) = (d.phase, d.host.as_mut(), d.bounce.as_ref()) else {
+    let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
         return Err(IoError::Fault);
     };
     #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
@@ -344,7 +331,7 @@ fn card_read(lba: u64) -> Result<(), IoError> {
 #[cfg(not(feature = "sd-image"))]
 fn card_write(lba: u64) -> Result<(), IoError> {
     let d = drv();
-    let (Phase::Up(c), Some(h), Some(b)) = (d.phase, d.host.as_mut(), d.bounce.as_ref()) else {
+    let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
         return Err(IoError::Fault);
     };
     // SAFETY: as `card_read`.

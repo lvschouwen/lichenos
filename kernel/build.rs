@@ -16,7 +16,7 @@ fn main() {
         let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
         let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";
         assert!(base.contains(anchor), "the link script's cold rule moved");
-        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng* .text.*lichen_abi4wipe* .text.*7procsvc* .text.*12lichen_kcore6launch* .text.*10lichen_abi3svc4proc* .text.*4prod4jobs* .text.*12lichen_kcore7ingress* .text.*12lichen_kcore5fscmd*)";
+        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng* .text.*lichen_abi4wipe* .text.*7procsvc* .text.*12lichen_kcore6launch* .text.*10lichen_abi3svc4proc* .text.*4prod4jobs* .text.*12lichen_kcore7ingress* .text.*12lichen_kcore5fscmd* .text.*6sdhost* .text.*2c64wire* .text.*2c68prodlink* .text.*16lichen_link_host* .text.*11lichen_link* .text.*esp32p44sdio*)";
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("link-cold-blk.ld");
         std::fs::write(&out, base.replace(anchor, &format!("{anchor} {globs}"))).unwrap();
         out.display().to_string()
