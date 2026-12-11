@@ -33,6 +33,7 @@
 #                                only, never release; the prod table is empty): the kernel as kernel-sys-bench.bin (+ .elf)
 #                                and the flashable slot image kernel-sys-bench.slot.bin (ESP image, padded to the bundle
 #                                offset 0x40000, then the bundle; tools/sysbundle.py)
+#   ./build.sh esp32p4 net-svc-elf the net system service's image alone, linked at system place 7 (#770): target/lichen/esp32p4/sys-net-svc.elf
 #   ./build.sh esp32p4 c6-link-bench prod plus the #794 P4 link host end over SDIO (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-c6-link-bench.bin (+ .elf)
 #   ./build.sh esp32p4 ext-app   an app built outside the workspace (sdk/new-app.sh, #627) as core app 0 in a slot image (bench
@@ -386,6 +387,10 @@ else
       kernel sys-bench-echo esp32p4,svc-kill,kcold kernel-sys-bench-echo kcold
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin" "$OUT/kernel-sys-bench-echo.kcold.blob"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
+    net-svc-elf)
+      # The net service's system image alone (#770): S7 (128 KiB text, 8 KiB data), no kernel and no slot. It needs the kernel's frame
+      # service (`svc::netlink`, not in any kernel image yet) to do anything; this profile proves it links in its place and measures it.
+      slink net-svc 7 ;;
     sys-fs-bench)
       # The fs service with its bench self-test alone in the slot bundle (#630): a prod kernel (the card driver and the block
       # service) whose table holds only it, so the card gets first light with no display service in the way. It writes, reads

@@ -1,0 +1,286 @@
+//! The net system service (#770, ADR-001 option D): TCP/UDP sockets and DNS over IPv4 and IPv6 as a U-mode process the
+//! kernel starts from the slot's bundle. The logic is `lichen_net` (smoltcp behind `KernelLink`, and `Server` for the socket
+//! ABI, `svc::net`), host-tested end to end over the kernel's real frame service (`kcore::netlinksvc`); this file is the
+//! machine glue: the IPC syscalls for the serve loop and for the calls to the kernel's frame service (`svc::netlink`).
+//!
+//! - **Memory.** Everything that scales lives in the heap block the manifest's `heap_max` earns (`manifest::service_heap_block`,
+//!   128 KiB): the socket buffers, smoltcp's socket slots, the stack's state, and this process's stack, which moves to the top
+//!   of the block (the 4 KiB reserve at the top of the 8 KiB data place is too little for smoltcp). Nothing is allocated after
+//!   start; a start that cannot get its block ends the process, and the supervisor's backoff takes it from there.
+//! - **Frames** come only from the kernel's frame service, in parts through IPC; no MMIO, no DMA. The station MAC is the C6's own,
+//!   as the frame service reports it; nothing is configured here.
+//! - **Clients** are told apart by the kernel-attested pid and capabilities, never by anything in a message; a client that
+//!   goes away (PEER_CLOSED) loses every socket.
+//! - It stays up with no link, no frame service and no random service: requests are answered ENETDOWN until the stack exists,
+//!   so the health window (#783) sees a running service whatever the radio does.
+#![no_std]
+#![no_main]
+
+use abi::kobj::{recv, IpcDesc};
+use abi::msg::{self, Header, MSG_MAX};
+use abi::svc::{id, rng};
+use core::cell::Cell;
+use lichen_abi as abi;
+use lichen_net::{empty_slots, Aux, Class, Config, KernelLink, NetStack, Quota, Server, Slots, Transport, V4Mode};
+
+/// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
+#[used]
+#[link_section = ".lichen.manifest"]
+static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
+
+const CLASS: Class = Class::STANDARD;
+/// Must equal build.rs's HEAP_MAX, the manifest's grant.
+const HEAP_MAX: usize = CLASS.heap_grant(lichen_net::SERVICE_OVERHEAD);
+const _: () = assert!(HEAP_MAX == 45_056 + 65_536, "build.rs and the class disagree");
+/// The block the kernel gives for that grant: a power of two (`manifest::service_heap_block`).
+const BLOCK: usize = HEAP_MAX.next_power_of_two();
+/// This process's stack, at the top of the block.
+const STACK: usize = 32 * 1024;
+/// What each client may hold: sockets, buffer bytes (a TCP socket of the class costs 2 x its buffer), lookups.
+const QUOTA: Quota = Quota { sockets: 4, bytes: 4 * 2 * CLASS.tcp_buf as u32, dns: 2 };
+
+/// How long one call to the kernel's frame service may take (it answers at once from its queues).
+const LINK_TIMEOUT_US: usize = 200_000;
+/// How long the serve loop waits for a request before it polls the stack: the stack's own timers need a poll at least this often.
+const POLL_US: usize = 20_000;
+/// IPC_REPLY attempts while core 1's mailbox to the router is full.
+const REPLY_TRIES: usize = 8;
+
+/// IPC syscalls take the descriptor by pointer in a1 (a0 for REPLY).
+fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
+    let mut raw = [0u8; IpcDesc::SIZE];
+    if d.encode(&mut raw).is_err() {
+        return abi::err::EINVAL;
+    }
+    let p = raw.as_mut_ptr() as usize;
+    let r = if nr == abi::sys::IPC_REPLY { abi::syscall(nr, p, 0, 0) } else { abi::syscall(nr, a0, p, timeout) };
+    d.decode_out(&raw);
+    r
+}
+
+/// The calls to a kernel service by id: connected on first use and again after the connection died.
+struct Wire {
+    service: u16,
+    ep: Cell<usize>,
+}
+
+impl Wire {
+    const fn new(service: u16) -> Self {
+        Wire { service, ep: Cell::new(0) }
+    }
+
+    fn call(&self, req: &[u8], rep: &mut [u8; MSG_MAX], timeout: usize) -> Result<usize, isize> {
+        if self.ep.get() == 0 {
+            let h = abi::syscall(abi::sys::SVC_CONNECT, self.service as usize, 0, 0);
+            if h <= 0 {
+                return Err(if h < 0 { h } else { abi::err::ENODEV });
+            }
+            self.ep.set(h as usize);
+        }
+        let mut d = IpcDesc {
+            send_ptr: req.as_ptr() as u32,
+            send_len: req.len() as u32,
+            recv_ptr: rep.as_mut_ptr() as u32,
+            recv_cap: rep.len() as u32,
+            ..IpcDesc::default()
+        };
+        match ipc(abi::sys::IPC_CALL, self.ep.get(), &mut d, timeout) {
+            0 => Ok(d.out_len as usize),
+            // the service answered with an error: the connection is fine
+            e if abi::err::is_code(e) && e != abi::err::EPIPE && e != abi::err::EBADF && e != abi::err::EREVOKED => {
+                Err(e)
+            }
+            e => {
+                // the connection is dead: drop it, connect again next time
+                abi::handle_close(self.ep.get());
+                self.ep.set(0);
+                Err(e)
+            }
+        }
+    }
+}
+
+struct Frames(Wire);
+
+impl Transport for Frames {
+    fn call(&mut self, req: &[u8], rep: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
+        self.0.call(req, rep, LINK_TIMEOUT_US)
+    }
+}
+
+fn now_ms() -> u64 {
+    abi::time_mono().map_or(0, |us| us / 1000)
+}
+
+/// Eight bytes from the random service for the stack's sequence numbers and ephemeral ports; the clock when it has none yet
+/// (a connect's initial sequence number is then guessable, which the log says once).
+fn seed() -> u64 {
+    let w = Wire::new(id::RNG);
+    for _ in 0..20 {
+        let mut b = [0u8; MSG_MAX];
+        let mut req = [0u8; MSG_MAX];
+        if let Ok(n) = msg::encode(&rng::Request::Bytes { len: 8 }, 1, &mut req) {
+            if let Ok(got) = w.call(&req[..n], &mut b, 500_000) {
+                if let Some((_, Ok(rng::Reply::Bytes { data }))) =
+                    b.get(..got).and_then(|m| msg::decode::<rng::Reply>(m).ok())
+                {
+                    if let Ok(a) = <[u8; 8]>::try_from(data) {
+                        return u64::from_le_bytes(a);
+                    }
+                }
+            }
+        }
+        abi::yield_now();
+    }
+    abi::write("net-svc: no random seed yet, sequence numbers are weak\n");
+    abi::time_mono().unwrap_or(1) ^ 0x9E37_79B9_7F4A_7C15
+}
+
+fn align_up(n: usize, to: usize) -> usize {
+    n.div_ceil(to) * to
+}
+
+/// IPC_REPLY, tried again while core 1's mailbox to the router is full.
+fn reply(r: &mut IpcDesc) {
+    for _ in 0..REPLY_TRIES {
+        if ipc(abi::sys::IPC_REPLY, 0, r, 0) != abi::err::EAGAIN {
+            return;
+        }
+        abi::yield_now();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
+    abi::write("net-svc: up\n");
+    // the whole block: the kernel hands out exactly BLOCK bytes (SBRK runs to its end), at its base
+    let base = abi::sbrk(BLOCK as isize);
+    if base < 0 {
+        abi::write("net-svc: no heap block\n");
+        return abi::err::ENOMEM;
+    }
+    let top = base as usize + BLOCK;
+    // SAFETY: switches to a stack in the block's top STACK bytes, which `run` never touches as heap (it uses
+    // [base, top - STACK)); the process has one thread and never returns here.
+    unsafe {
+        core::arch::asm!(
+            "mv sp, {top}",
+            "call {run}",
+            top = in(reg) top,
+            run = sym run,
+            in("a0") base as usize,
+            in("a1") recv_handle,
+            options(noreturn)
+        )
+    }
+}
+
+/// Lays the stack out in the heap block and serves forever.
+extern "C" fn run(base: usize, recv_handle: usize) -> ! {
+    let class = CLASS;
+    let seed = seed();
+    let mut link = KernelLink::new(Frames(Wire::new(id::NETLINK)));
+    // the station's MAC comes with the first status; until then requests are answered ENETDOWN
+    let mac = loop {
+        link.refresh();
+        if link.mac() != [0; 6] {
+            break link.mac();
+        }
+        idle_until_poll(recv_handle, None);
+    };
+    let slots_at = align_up(base, 16);
+    let aux_at = align_up(slots_at + core::mem::size_of::<Slots<'static>>(), 16);
+    let net_at = align_up(aux_at + core::mem::size_of::<Aux>(), 16);
+    let arena_at = align_up(net_at + core::mem::size_of::<NetStack<'static, KernelLink<Frames>>>(), 16);
+    assert!(arena_at + class.arena_bytes() <= base + BLOCK - STACK, "the class does not fit the block");
+    // SAFETY: the regions are inside the heap block (checked above), aligned, disjoint and zeroed by the kernel; each
+    // is written once before any reference to it exists and lives as long as the process (`run` never returns).
+    let net: &'static mut NetStack<'static, KernelLink<Frames>> = unsafe {
+        let slots = slots_at as *mut Slots<'static>;
+        slots.write(empty_slots());
+        let aux = aux_at as *mut Aux;
+        aux.write(Aux::new());
+        let arena = core::slice::from_raw_parts_mut(arena_at as *mut u8, class.arena_bytes());
+        let mut cfg = Config::new(mac, seed);
+        cfg.ipv4 = V4Mode::Dhcp;
+        let stack = match NetStack::new(link, cfg, class, arena, &mut *aux, &mut (&mut *slots)[..]) {
+            Ok(s) => s,
+            Err(_) => {
+                abi::write("net-svc: stack does not fit\n");
+                abi::exit(abi::err::ENOMEM)
+            }
+        };
+        let p = net_at as *mut NetStack<'static, KernelLink<Frames>>;
+        p.write(stack);
+        &mut *p
+    };
+    let mut server = Server::new(QUOTA);
+    abi::write("net-svc: stack up\n");
+    serve_forever(net, &mut server, recv_handle)
+}
+
+/// Waits up to `POLL_US` for a request. With no stack yet every request is answered ENETDOWN.
+fn idle_until_poll(recv_handle: usize, _stack: Option<()>) {
+    let mut buf = [0u8; MSG_MAX];
+    let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
+    if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, POLL_US) == 0 {
+        refuse(&d, &mut buf, abi::err::ENETDOWN);
+    }
+}
+
+fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut Server, recv_handle: usize) -> ! {
+    let mut buf = [0u8; MSG_MAX];
+    loop {
+        net.dev_link().refresh();
+        net.poll(now_ms());
+        let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
+        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, POLL_US) != 0 {
+            continue;
+        }
+        if d.out_flags & recv::PEER_CLOSED != 0 {
+            server.closed(net, d.out_pid);
+            continue;
+        }
+        if d.out_handle != 0 {
+            // a request carries no handle: close what came, so a client cannot fill this table
+            abi::handle_close(d.out_handle as usize);
+            refuse(&d, &mut buf, abi::err::EINVAL);
+            continue;
+        }
+        if d.out_reply == 0 {
+            continue;
+        }
+        let req_len = d.out_len as usize;
+        let mut out = [0u8; MSG_MAX];
+        let n = match buf.get(..req_len) {
+            Some(req) => server.serve(net, d.out_pid, d.out_caps, req, &mut out),
+            None => None,
+        };
+        let n = n.unwrap_or_else(|| error(&mut out, &buf, req_len, abi::err::EPROTO));
+        let mut r =
+            IpcDesc { send_ptr: out.as_ptr() as u32, send_len: n as u32, reply: d.out_reply, ..IpcDesc::default() };
+        reply(&mut r);
+        // no payload outlives its answer
+        abi::wipe(&mut out);
+        abi::wipe(&mut buf);
+    }
+}
+
+/// An error reply for the request in `req[..len]` into `out`; 0 when its header does not even parse.
+fn error(out: &mut [u8; MSG_MAX], req: &[u8; MSG_MAX], len: usize, code: isize) -> usize {
+    match req.get(..len).and_then(|m| Header::peek(m).ok()) {
+        Some(h) => msg::encode_error(&h, code, out).unwrap_or(0),
+        None => 0,
+    }
+}
+
+fn refuse(d: &IpcDesc, buf: &mut [u8; MSG_MAX], code: isize) {
+    if d.out_reply == 0 {
+        return;
+    }
+    let mut out = [0u8; MSG_MAX];
+    let n = error(&mut out, buf, d.out_len as usize, code);
+    let mut r = IpcDesc { send_ptr: out.as_ptr() as u32, send_len: n as u32, reply: d.out_reply, ..IpcDesc::default() };
+    reply(&mut r);
+}

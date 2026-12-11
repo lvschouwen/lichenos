@@ -131,6 +131,8 @@ step "system image: esp32p4 sys-home (#805: Home linked for core app place 0; sy
 step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the echo-svc and rogue-svc stand-ins in the bundle)"
 ./build.sh esp32p4 sys-bench
 ./build.sh esp32p4 sys-bench-echo # echo-svc alone: the #791 GOOD row
+step "system image: esp32p4 net-svc-elf (#770: the net service linked at system place 7, the 128 KiB text place; the kernel does not serve its frame link yet)"
+./build.sh esp32p4 net-svc-elf
 step "system image: esp32p4 ext-app (#627: an app built outside the workspace, from a temp dir, as core app 0 in a slot image)"
 ./build.sh esp32p4 ext-app
 step "release build: esp32p4 sys-fs-bench (#630: fs-svc with its bench self-test alone in a prod-kernel slot image)"
@@ -177,7 +179,7 @@ for app in worker rogue; do
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
 LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-fs-svc.ld "${CL[@]}" -p fs-svc --features benchfmt --target $TARGET -- -D warnings # #840 bench provisioning
-for app in echo-svc rogue-svc gfx-svc fs-svc rng-svc; do # the #782 stand-ins, the #790 gfx service, the #630 fs service and the #773 rng service, linked in the system window
+for app in echo-svc rogue-svc gfx-svc fs-svc rng-svc net-svc; do # the #782 stand-ins, the #790 gfx service, the #630 fs service, the #773 rng service and the #770 net service, linked in the system window
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
 done
 LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
