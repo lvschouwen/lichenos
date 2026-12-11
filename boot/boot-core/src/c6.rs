@@ -70,6 +70,8 @@ pub const ENTRY_MAGIC: u32 = 0x4C43_3642; // "LC6B"
 pub const BOOTINFO_VERSION: u16 = 2;
 pub const BOOTINFO_LEN: usize = 52;
 const BOOTINFO_V1_LEN: usize = 48;
+/// The longest BootInfo a kernel accepts (a newer stage's, append-only); it lives in the stage's RAM.
+pub const MAX_BOOTINFO_LEN: usize = 256;
 
 /// Why the flash stayed on DIO (directive §4: never fall back silently). `Qio` is the only success.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,9 +210,11 @@ impl BootInfo {
         if w(0) != ENTRY_MAGIC {
             return Err(BootInfoError::Magic);
         }
+        // From version 2 on the layout only grows at its end: a newer stage (one stage serves two kernel slots of
+        // different builds, #734) hands an older kernel a longer BootInfo whose known prefix it still reads.
         let len = match (u16::from_le_bytes([b[4], b[5]]), u16::from_le_bytes([b[6], b[7]]) as usize) {
             (1, BOOTINFO_V1_LEN) => BOOTINFO_V1_LEN,
-            (BOOTINFO_VERSION, BOOTINFO_LEN) => BOOTINFO_LEN,
+            (v, n) if v >= BOOTINFO_VERSION && (BOOTINFO_LEN..=MAX_BOOTINFO_LEN).contains(&n) => n,
             _ => return Err(BootInfoError::Version),
         };
         if b.len() < len {
@@ -219,7 +223,7 @@ impl BootInfo {
         if crc32_le(0, &b[..len - 4]) != w(len - 4) {
             return Err(BootInfoError::Crc);
         }
-        let byte = |i: usize| (len == BOOTINFO_LEN && b[i] <= 1).then_some(b[i]);
+        let byte = |i: usize| (len >= BOOTINFO_LEN && b[i] <= 1).then_some(b[i]);
         Ok(BootInfo {
             stage_build: w(8),
             reset_reason: w(12),
@@ -538,8 +542,10 @@ mod tests {
         }
         assert_eq!(BootInfo::from_bytes(&b[..BOOTINFO_LEN - 1]), Err(BootInfoError::Short));
         let mut v = b;
-        v[4] = 3;
-        assert_eq!(BootInfo::from_bytes(&v), Err(BootInfoError::Version));
+        v[4] = 0;
+        assert_eq!(BootInfo::from_bytes(&v), Err(BootInfoError::Version), "version 0");
+        v[4] = 3; // a newer version with no CRC over its new bytes: refused by the CRC
+        assert_eq!(BootInfo::from_bytes(&v), Err(BootInfoError::Crc));
         // a reason the kernel does not know is refused, even with a good CRC
         let mut r = info();
         r.reason = FlashReason::Forced;
@@ -570,6 +576,18 @@ mod tests {
         let mut mixed = b;
         mixed[4..6].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(BootInfo::from_bytes(&mixed), Err(BootInfoError::Version));
+        // a newer stage's longer BootInfo (version 3, 8 more bytes): this kernel reads its known prefix
+        let mut v3 = std::vec::Vec::from(&b[..BOOTINFO_LEN - 4]);
+        v3.extend_from_slice(&[7; 8]);
+        v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let n = v3.len() + 4;
+        v3[6..8].copy_from_slice(&(n as u16).to_le_bytes());
+        let crc = crc32_le(0, &v3);
+        v3.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(BootInfo::from_bytes(&v3), Ok(info()));
+        let mut short = v3.clone();
+        short[6..8].copy_from_slice(&((BOOTINFO_LEN - 4) as u16).to_le_bytes());
+        assert_eq!(BootInfo::from_bytes(&short), Err(BootInfoError::Version), "shorter than version 2");
     }
 
     /// #734: the P4 reads back what the kernel writes, including the slot; junk before the prefix is skipped and a

@@ -39,12 +39,18 @@ const FW_ID: u32 = c6::parse_build_id(match option_env!("LICHEN_C6_BUILD") {
 
 /// The stage's BootInfo, if a0 says there is one and a1 points into the stage's RAM; copied before anything else.
 fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {
-    if magic != c6::ENTRY_MAGIC || !c6::STAGE_RAM.contains(at, c6::BOOTINFO_LEN as u32) {
+    if magic != c6::ENTRY_MAGIC || !c6::STAGE_RAM.contains(at, 8) {
+        return None;
+    }
+    // its stated length (bytes 6..8): a newer stage's BootInfo is longer, and append-only from version 2 (#734)
+    // SAFETY: the 8 header bytes lie in the stage's RAM (checked above), which nothing has written since the stage.
+    let len = unsafe { core::ptr::read_unaligned((at + 6) as *const u16) } as usize;
+    if len > c6::MAX_BOOTINFO_LEN || !c6::STAGE_RAM.contains(at, len as u32) {
         return None;
     }
     // SAFETY: `at` lies inside the stage's RAM (checked above), which this kernel's image, bss and stack never cover
     // (link.ld ASSERT), and nothing has written it since the stage did.
-    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, c6::BOOTINFO_LEN) };
+    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
     BootInfo::from_bytes(bytes).ok()
 }
 

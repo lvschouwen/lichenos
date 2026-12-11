@@ -287,22 +287,26 @@ fn go_qio(con: &mut Uart, jedec: Option<u32>, status: Option<u32>, cold: bool) -
 
 /// Verify and load the kernel, fill in the BootInfo and jump. Returns only why it did not.
 fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
-    let (slot, selector, trial) = match select(con) {
-        Some(x) => x,
-        None => return "selector corrupt",
-    };
-    info.slot = Some(slot);
-    info.selector = selector;
-    info.trial = Some(trial);
-    let mut loaded = load(con, info.qio, slot);
+    let Some(mut sel) = select(con) else { return "selector corrupt" };
+    let mut loaded = load(con, info.qio, sel.0);
     if let (Err(_), Some(why)) = (loaded, c6::dio_retry(info.qio)) {
         // The SHA-256 is the proof of the quad lines (#735: never fall back silently): retry on DIO and say so.
         con.line("flash: kernel failed over QIO, retrying on DIO");
         flash::set_mode(flash::MODE_DIO);
         info.qio = false;
         info.reason = why;
-        loaded = load(con, false, slot);
+        // the selector again too: read over broken quad lines both records lack their magic and look absent, which
+        // would boot slot A whatever the records say; the image SHA passing over DIO is what proves this read
+        sel = match select(con) {
+            Some(x) => x,
+            None => return "selector corrupt",
+        };
+        loaded = load(con, false, sel.0);
     }
+    let (slot, selector, trial) = sel;
+    info.slot = Some(slot);
+    info.selector = selector;
+    info.trial = Some(trial);
     let (v, load_us, crcs) = match loaded {
         Ok(x) => x,
         Err(e) => return image_err(e),

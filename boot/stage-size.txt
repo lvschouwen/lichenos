@@ -4,4 +4,4 @@
 # 2026-12-11, #784); the commit body records the measured bytes and the cause. p4: ./pack.sh of the default build;
 # c6: pack-c6.sh of the default build.
 p4 21184
-c6 16208
+c6 16336
