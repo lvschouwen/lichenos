@@ -497,3 +497,27 @@ fn a_reservation_holds_no_reference() {
     assert_eq!(w.o.refs(Kind::Notify, no.object), 1, "the reservation was never a reference");
     assert!(w.o.bit_free(no.object, 3), "and it is gone with the entry");
 }
+
+/// rev-766 L6 (#778): a reservation names a notification index; when that notification is freed and the index reused,
+/// the new owner's bit is not busy because of a connect that was reserved against the old one.
+#[test]
+fn a_freed_notification_drops_the_reservations_naming_it() {
+    let mut w = World::new();
+    let n = w.o.notify_create(0, &mut w.h);
+    let no = w.obj(0, n);
+    let held = w.o.conn_hold(1, Some((no.object, 3))).unwrap();
+    assert!(!w.o.bit_free(no.object, 3));
+    w.o.drop_ref(no); // the last reference: the notification is freed
+    let n2 = w.o.notify_create(0, &mut w.h);
+    let no2 = w.obj(0, n2);
+    assert_eq!(no2.object, no.object, "the index is reused");
+    assert!(w.o.bit_free(no2.object, 3), "the stale reservation is gone");
+    // a reservation on another notification is untouched
+    let other = w.o.notify_create(0, &mut w.h);
+    let oo = w.obj(0, other);
+    let held2 = w.o.conn_hold(1, Some((oo.object, 4))).unwrap();
+    w.o.drop_ref(no2);
+    assert!(!w.o.bit_free(oo.object, 4));
+    w.o.conn_unhold(held);
+    w.o.conn_unhold(held2);
+}

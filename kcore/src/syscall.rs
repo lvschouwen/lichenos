@@ -22,6 +22,7 @@ pub const FEATURES: u32 = feat::BASE
     | feat::NOTIFY
     | feat::TIMER
     | feat::IPC
+    | feat::EP_BIND
     | feat::SVC
     | feat::SHM;
 

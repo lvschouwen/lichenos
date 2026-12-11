@@ -348,6 +348,11 @@ impl<const P: usize> Objects<P> {
             let c = n.creator;
             *n = NOTIFY0;
             self.uncharge(c, |u| &mut u.notify);
+            // a connect in flight may have reserved a bit of this notification (no reference); the index is reusable now
+            // and its new owner must not meet that reservation as EBUSY (rev-766 L6, #778)
+            for e in self.ep.iter_mut().filter(|e| e.rsv.0 as usize == i + 1) {
+                e.rsv = (0, 0);
+            }
         }
     }
 

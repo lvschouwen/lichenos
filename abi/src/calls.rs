@@ -103,7 +103,7 @@ pub const TABLE: [Call; sys::COUNT] = [
     h_opt(c(sys::SVC_CONNECT, "svc_connect(service, notify, bit) -> endpoint", 3, Handle, feat::SVC), 1, Some(Notify), SIGNAL),
     // the endpoint is the gated handle (RECV); its notification (`nfy`, SIGNAL, 0 unbinds) is checked by the handler,
     // so the table keeps one handle per call. Same arguments rules as SVC_CONNECT (`svc_connect_args`).
-    h(c(sys::EP_BIND, "ep_bind(ep, nfy, bit)", 3, Value, feat::IPC), 0, Some(Endpoint), RECV),
+    h(c(sys::EP_BIND, "ep_bind(ep, nfy, bit)", 3, Value, feat::EP_BIND), 0, Some(Endpoint), RECV),
 ];
 
 /// The right `IpcDesc::send_handle` must hold (on top of the call's own); see `rights::derive`.
@@ -253,5 +253,13 @@ mod tests {
         assert_eq!(svc_connect_args(0x105, 24), Err(err::EINVAL));
         assert_eq!(svc_connect_args(0x105, u32::MAX), Err(err::EINVAL));
         assert_eq!(prot::ALL, 3);
+    }
+
+    /// #778: EP_BIND is probed by its own feature bit, not by ENOSYS, and no other call shares it.
+    #[test]
+    fn ep_bind_has_its_own_feature_bit() {
+        assert_eq!(TABLE[sys::EP_BIND].feature, feat::EP_BIND);
+        assert_ne!(feat::EP_BIND, feat::IPC);
+        assert_eq!(TABLE.iter().filter(|c| c.feature == feat::EP_BIND).count(), 1);
     }
 }

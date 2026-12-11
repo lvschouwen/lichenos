@@ -48,7 +48,10 @@ pub mod feat {
     pub const IPC: u32 = 1 << 7;
     /// SVC_CONNECT.
     pub const SVC: u32 = 1 << 8;
-    pub const ALL: u32 = (1 << 9) - 1;
+    /// EP_BIND (#778): an app endpoint signals a notification bit when a message waits. Its own bit so an app can ask
+    /// instead of probing for ENOSYS; a kernel with IPC but not this reports IPC without it.
+    pub const EP_BIND: u32 = 1 << 9;
+    pub const ALL: u32 = (1 << 10) - 1;
 }
 
 /// The feature bitmap from ABI_QUERY(FEATURES)'s raw result `r`: ENOSYS (an older kernel) or any other error means

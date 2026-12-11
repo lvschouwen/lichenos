@@ -25,7 +25,7 @@ TIME, HANDLE, NOTIFY and TIMER, and the client-side records of IPC endpoints and
 - **TIMER:** TIMER_CREATE(notify, bits) needs SIGNAL; bits non-zero within the mask, else EINVAL. TIMER_SET's deadline is **absolute TIME_MONO µs**; a deadline already past fires at once. `period_us` 0 is one-shot; a periodic timer re-arms at deadline + n x period, the first such instant after now, so missed periods **coalesce** into one signal. TIMER_CANCEL disarms (idempotent). A timer holds a reference on its notification: closing every handle to the notification leaves the timer harmless (it signals a word nobody can read) until the timer itself is closed.
 - **TIME:** TIME_MONO is µs from the boot epoch (the #655 epoch is written before core 1 starts, so both harts read the same clock); SLEEP(us) blocks until now + us (0 returns at once).
 - **Empty buffers (rev-627-abi H1):** a buffer of length 0 (send, receive, copy-out) is never touched, so its pointer is ignored and never checked (`forward::user_buf`); the SDK passes pointer 0 for an empty slice.
-- **Features:** this kernel reports BASE, INFO, TIME, HANDLE, NOTIFY, TIMER, IPC, SVC and SHM.
+- **Features:** this kernel reports BASE, INFO, TIME, HANDLE, NOTIFY, TIMER, IPC, SVC, SHM and EP_BIND (bit 9, #778: EP_BIND has its own bit; an older kernel reports IPC without it and answers ENOSYS).
 
 ## IPC and services (#625 group b)
 
