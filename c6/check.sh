@@ -80,6 +80,8 @@ for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin targ
   echo "$v"
   grep -q '^OK ' <<<"$v" || { echo "$img: the stage would refuse it" >&2; exit 1; }
   # XIP (#735, owner 2A): code and rodata run from the flash window, so at least one IROM and one DROM page
+  grep -q '^xip pages .* slot a$' <<<"$v" && grep -q '^xip pages .* slot b$' <<<"$v" ||
+    { echo "$img: not judged loadable from both slots (#734)" >&2; exit 1; }
   grep -q '^xip 0x420' <<<"$v" && grep -q '^xip 0x428' <<<"$v" ||
     { echo "$img: no IROM or no DROM segment in the flash window (XIP)" >&2; exit 1; }
 done
@@ -99,8 +101,9 @@ grep -q 'RAM (rwx) : ORIGIN = 0x40800000, LENGTH = 0x6E610' kernel/link.ld &&
 # the ID line is the kernel's (the P4's boot check matches its prefix)
 grep -aq 'lichen-c6 ' "$OUT" || { echo "the kernel image has no ID line prefix" >&2; exit 1; }
 SIZE=$(stat -c %s "$OUT")
-echo "C6 kernel image: $SIZE bytes (slot 0x1F0000 = 2031616, boot_core::c6::KERNEL_SLOT); fw_id $LICHEN_C6_BUILD"
-[ "$SIZE" -le 2031616 ] || { echo "C6 kernel image larger than its slot" >&2; exit 1; }
+echo "C6 kernel image: $SIZE bytes (each slot 0x3F0000 = 4128768, boot_core::c6sel::SLOT_LEN); fw_id $LICHEN_C6_BUILD"
+[ "$SIZE" -le 4128768 ] || { echo "C6 kernel image larger than its slot" >&2; exit 1; }
+grep -q 'pub const SLOT_LEN: u32 = 0x3F_0000;' ../boot/boot-core/src/c6sel.rs || { echo "drift: SLOT_LEN and this check differ" >&2; exit 1; }
 "$SYSROOT_BIN/llvm-size" "$ELF"
 
 step "licences (MIT, Apache-2.0, Unicode-3.0, ISC or 0BSD) and the recorded radio libraries (radio-blobs.toml)"

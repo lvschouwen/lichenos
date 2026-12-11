@@ -89,6 +89,19 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
             con.dec(b.t_jump_us);
             con.puts(" sr ");
             con.hex32(b.status);
+            // #734: the slot the stage booted, and the selector record that named it
+            match b.slot {
+                Some(s) => {
+                    con.puts(" slot ");
+                    con.puts(c6::slot_name(s));
+                    con.puts(match b.selector {
+                        Some(0) => " (record 0)",
+                        Some(_) => " (record 1)",
+                        None => " (no record)",
+                    });
+                }
+                None => con.puts(" slot ? (an older stage)"),
+            }
             con.put(b'\n');
         }
         None => con.line("c6 boot: no BootInfo from the stage"),

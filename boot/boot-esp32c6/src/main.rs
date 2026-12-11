@@ -1,8 +1,9 @@
-//! Lichen v3 boot stage for the ESP32-C6 (#735, C2 of the 2026-12-07 C6 directive on #642). Single slot: the ROM
+//! Lichen v3 boot stage for the ESP32-C6 (#735, C2 of the 2026-12-07 C6 directive on #642; A/B since #734). The ROM
 //! loads this stage from flash 0x0; it lights the display backlight, handles the ROM's watchdogs, brings the CPU to
 //! 160 MHz and the flash to 80 MHz, reads the flash's JEDEC ID and status registers, switches to QIO only for a part
-//! on boot_core::c6flash's allowlist, then verifies the kernel image at boot_core::c6::KERNEL_AT (SHA-256 required)
-//! while copying it into the kernel window, and jumps to it with a BootInfo. No bootstate, no A/B, no writes to flash
+//! on boot_core::c6flash's allowlist, reads the slot selector (boot_core::c6sel) and verifies the kernel image in the
+//! slot it names (SHA-256 required) while copying it into the kernel window, and jumps to it with a BootInfo. It never
+//! switches slots on its own: a selected slot that fails parks the stage, the P4 decides. No writes to flash
 //! other than the one quad-enable status write (cold boots only); of the eFuse controller only two read registers (the
 //! regulator bias before 160 MHz), never a write. A kernel that fails is reported and
 //! the stage parks with the RWDT off: the P4 sees no ID line and recovers the C6 through its ROM (directive §2).
@@ -109,6 +110,8 @@ extern "C" fn stage_main() -> ! {
         t_jump_us: 0,
         kernel_len: 0,
         load_us: 0,
+        slot: None,
+        selector: None,
     };
     let why = boot(&mut con, &mut info);
     con.puts("END c6 stage: no kernel: ");
@@ -283,21 +286,27 @@ fn go_qio(con: &mut Uart, jedec: Option<u32>, status: Option<u32>, cold: bool) -
 
 /// Verify and load the kernel, fill in the BootInfo and jump. Returns only why it did not.
 fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
-    let mut loaded = load(con, info.qio);
+    let (slot, selector) = match select(con) {
+        Some(x) => x,
+        None => return "selector corrupt",
+    };
+    info.slot = Some(slot);
+    info.selector = selector;
+    let mut loaded = load(con, info.qio, slot);
     if let (Err(_), Some(why)) = (loaded, c6::dio_retry(info.qio)) {
         // The SHA-256 is the proof of the quad lines (#735: never fall back silently): retry on DIO and say so.
         con.line("flash: kernel failed over QIO, retrying on DIO");
         flash::set_mode(flash::MODE_DIO);
         info.qio = false;
         info.reason = why;
-        loaded = load(con, false);
+        loaded = load(con, false, slot);
     }
     let (v, load_us, crcs) = match loaded {
         Ok(x) => x,
         Err(e) => return image_err(e),
     };
     let mut table = [0u32; c6xip::ENTRIES];
-    let pages = match c6xip::check_kernel(&v, &mut table) {
+    let pages = match c6xip::check_kernel(&v, slot, &mut table) {
         Ok(p) => p,
         Err(e) => {
             con.puts("kernel: not loadable ");
@@ -310,7 +319,7 @@ fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
         }
     };
     if pages > 0 {
-        if let Err(why) = xip_on(con, &v, &table, pages, &crcs, info) {
+        if let Err(why) = xip_on(con, &v, slot, &table, pages, &crcs, info) {
             return why;
         }
     }
@@ -346,14 +355,52 @@ fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
 /// CRC-32 per XIP segment, in image order, as the verified read streamed it.
 type Crcs = [u32; image::MAX_SEGMENTS];
 
-fn load(con: &mut Uart, qio: bool) -> Result<(image::Verified, u32, Crcs), ImageError> {
-    con.puts("step: kernel verify+load over ");
+/// The slot selector's two records (boot_core::c6sel): the slot to boot and the record that named it, or None when no
+/// record is valid and one is corrupt (park: the stage never guesses a slot). One line, `sel <r0> <r1> -> <slot>`, each
+/// record `-` (absent), `!` (corrupt) or `<slot>:<seq>`.
+fn select(con: &mut Uart) -> Option<(u8, Option<u8>)> {
+    use boot_core::c6sel::{self, Choice, Read};
+    use boot_core::flash::FlashRead;
+    let mut read = [Read::Absent; 2];
+    con.puts("sel");
+    for (i, at) in c6sel::RECORD_AT.iter().enumerate() {
+        let mut b = [0u8; c6sel::LEN];
+        // a read error reads as corrupt: the stage cannot tell what the sector holds
+        read[i] = flash::RomFlash.read(*at, &mut b).map_or(Read::Corrupt, |()| c6sel::Record::decode(&b));
+        con.put(b' ');
+        match read[i] {
+            Read::Absent => con.put(b'-'),
+            Read::Corrupt => con.put(b'!'),
+            Read::Valid(r) => {
+                con.puts(c6::slot_name(r.slot));
+                con.put(b':');
+                con.dec(r.seq);
+            }
+        }
+    }
+    con.puts(" -> ");
+    match c6sel::choose(read) {
+        Choice::Boot { slot, from } => {
+            con.line(c6::slot_name(slot));
+            Some((slot, from.map(|i| i as u8)))
+        }
+        Choice::Corrupt => {
+            con.line("none");
+            None
+        }
+    }
+}
+
+fn load(con: &mut Uart, qio: bool, slot: u8) -> Result<(image::Verified, u32, Crcs), ImageError> {
+    con.puts("step: kernel verify+load ");
+    con.puts(c6::slot_name(slot));
+    con.put(b' ');
     con.line(if qio { "qio" } else { "dio" });
     let t0 = hw::now_us();
     let opts = VerifyOpts { chip_id: c6::CHIP_ID, require_hash: true };
     let mut loader = WindowLoader(c6xip::Stream::default());
-    let r =
-        image::verify_into(&mut flash::RomFlash, c6::KERNEL_AT, c6::KERNEL_SLOT, opts, &mut hw::rwdt_feed, &mut loader);
+    let r = c6::slot_range(slot);
+    let r = image::verify_into(&mut flash::RomFlash, r.start, r.end - r.start, opts, &mut hw::rwdt_feed, &mut loader);
     let us = hw::now_us().wrapping_sub(t0);
     if let Err(e) = r {
         con.puts("kernel: FAIL ");
@@ -367,13 +414,14 @@ fn load(con: &mut Uart, qio: bool) -> Result<(image::Verified, u32, Crcs), Image
 fn xip_on(
     con: &mut Uart,
     v: &image::Verified,
+    slot: u8,
     table: &[u32; c6xip::ENTRIES],
     pages: usize,
     crcs: &Crcs,
     info: &mut BootInfo,
 ) -> Result<(), &'static str> {
     let mut segs = [XipSeg::default(); image::MAX_SEGMENTS];
-    let n = c6xip::xip_segments(v, &mut segs);
+    let n = c6xip::xip_segments(v, slot, &mut segs);
     con.line("step: xip map");
     let mut bad = map_and_check(con, table, &segs[..n], &crcs[..n])?;
     if bad.is_some() && info.qio {

@@ -177,37 +177,54 @@ pub fn pack_build(dir: &Path, label: Option<&str>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// `c6img pack-lichen <stage.bin> <kernel.bin> -o <file> --label L` (#735): the Lichen C6 layout, exactly the stage at
-/// `boot_core::c6::STAGE_AT` and the kernel at `KERNEL_AT`, single slot, no partition table. Both must be ESP32-C6
-/// images that fit their slots, verify with their SHA-256 appended, and load where their reader puts them: every stage
-/// segment inside `c6::STAGE_RAM` (where the ROM loads it), the kernel loadable and mappable by the stage
-/// (`c6xip::check_kernel`: SRAM-window and XIP segments, the entry in SRAM). So a swapped pair, or a kernel the stage
-/// would refuse, is never packed (rev-735 L4).
-pub fn pack_lichen(stage: &[u8], kernel: &[u8], label: &str) -> Result<Vec<u8>> {
-    use boot_core::c6::{KERNEL_AT, KERNEL_SLOT, STAGE_AT, STAGE_RAM, STAGE_SLOT};
+/// `c6img pack-lichen <stage.bin> <kernel.bin> -o <file> --label L [--slot a|b]` (#735, A/B since #734): the Lichen C6
+/// layout: the stage at `boot_core::c6::STAGE_AT`, the two slot selector records (`c6sel`, record 0 naming `slot` with
+/// seq 1 and the label's fw_id, record 1 erased) and the kernel at the slot's start. Writing the bundle selects the slot
+/// it carries. Both images must be ESP32-C6 images that fit their slots, verify with their SHA-256 appended, and load
+/// where their reader puts them: every stage segment inside `c6::STAGE_RAM` (where the ROM loads it), the kernel
+/// loadable and mappable by the stage from that slot (`c6xip::check_kernel`: SRAM-window and XIP segments, the entry
+/// in SRAM). So a swapped pair, or a kernel the stage would refuse, is never packed (rev-735 L4).
+pub fn pack_lichen(stage: &[u8], kernel: &[u8], label: &str, slot: u8) -> Result<Vec<u8>> {
+    use boot_core::c6::{slot_range, STAGE_AT, STAGE_RAM, STAGE_SLOT};
+    use boot_core::c6sel::{self, Record, SLOT_LEN};
     use boot_core::mem::MemoryMap;
+    if slot > 1 {
+        return refused(format!("slot {slot}: the C6 has slots a and b"));
+    }
     let stage_ram = [STAGE_RAM];
     let stage_map = MemoryMap { ram: &stage_ram, forbidden: &[], mapped: &[] };
-    for (what, data, slot) in [("stage", stage, STAGE_SLOT), ("kernel", kernel, KERNEL_SLOT)] {
+    for (what, data, room) in [("stage", stage, STAGE_SLOT), ("kernel", kernel, SLOT_LEN)] {
         check_chip(what, what, data)?;
         if data.len() % 4 != 0 {
             return refused(format!("{what} is {} B, not a multiple of 4", data.len()));
         }
-        if data.len() as u64 > u64::from(slot) {
-            return refused(format!("{what} is {} B, its C6 slot holds {slot} B", data.len()));
+        if data.len() as u64 > u64::from(room) {
+            return refused(format!("{what} is {} B, its C6 slot holds {room} B", data.len()));
         }
         let v = verify_image(data).map_err(|e| BenchError::Refused(format!("{what}: {e:?}")))?;
         let loads = if what == "stage" {
             boot_core::image::check_loadable(&v, &stage_map).map_err(|e| format!("{e:?}"))
         } else {
             let mut table = [0u32; boot_core::c6xip::ENTRIES];
-            boot_core::c6xip::check_kernel(&v, &mut table).map(|_| ()).map_err(|e| format!("{e:?}"))
+            boot_core::c6xip::check_kernel(&v, slot, &mut table).map(|_| ()).map_err(|e| format!("{e:?}"))
         };
         if let Err(e) = loads {
             return refused(format!("{what} does not load where it must (swapped stage and kernel?): {e}"));
         }
     }
-    pack(&[(STAGE_AT, stage.to_vec()), (KERNEL_AT, kernel.to_vec())], label)
+    let fw_id = (label.len() == 8).then(|| u32::from_str_radix(label, 16).ok()).flatten().unwrap_or(0);
+    let mut rec0 = vec![0xFFu8; c6sel::SECTOR as usize];
+    rec0[..c6sel::LEN].copy_from_slice(&Record { slot, seq: 1, fw_id }.encode());
+    let rec1 = vec![0xFFu8; c6sel::SECTOR as usize];
+    pack(
+        &[
+            (STAGE_AT, stage.to_vec()),
+            (c6sel::RECORD_AT[0], rec0),
+            (c6sel::RECORD_AT[1], rec1),
+            (slot_range(slot).start, kernel.to_vec()),
+        ],
+        label,
+    )
 }
 
 /// boot-core's image check with the SHA-256 required, as the ROM and the stage read it.
@@ -262,42 +279,55 @@ mod tests {
     }
 
     #[test]
-    fn the_lichen_layout_is_stage_and_kernel_only() {
+    fn the_lichen_layout_is_stage_selector_and_kernel_in_its_slot() {
+        use boot_core::c6sel::{self, Read, Record};
         let (s, k) = (stage_img(), kernel_img());
-        let out = pack_lichen(&s, &k, "bb5a5465").unwrap();
-        let b = c6img::parse(&out, c6img::BUNDLE_MAX).unwrap();
-        let offs: Vec<u32> = b.parts().iter().map(|p| p.flash_offset).collect();
-        assert_eq!(offs, [0x0, 0x10000]);
-        let p = b.parts()[1];
-        assert_eq!(&out[p.data_offset as usize..][..k.len()], &k[..]);
-        // refused: another chip's image, a stage over its 32 KB, a length the ROM path cannot write
-        assert!(pack_lichen(&image(64, 1, 18), &k, "x").is_err());
-        assert!(pack_lichen(&image(0x8004, 1, CHIP_ID_C6), &k, "x").is_err());
-        assert!(pack_lichen(&s, &image(4_898, 1, CHIP_ID_C6), "x").is_err());
-        assert!(pack_lichen(&s, &[0u8; 16], "x").is_err());
+        for (slot, at) in [(0u8, 0x10000u32), (1, 0x400000)] {
+            let out = pack_lichen(&s, &k, "bb5a5465", slot).unwrap();
+            let b = c6img::parse(&out, c6img::BUNDLE_MAX).unwrap();
+            let offs: Vec<u32> = b.parts().iter().map(|p| p.flash_offset).collect();
+            assert_eq!(offs, [0x0, 0x8000, 0x9000, at]);
+            let p = b.parts()[3];
+            assert_eq!(&out[p.data_offset as usize..][..k.len()], &k[..]);
+            // record 0 selects the slot, record 1 is erased: the stage boots this slot
+            let r0 = &out[b.parts()[1].data_offset as usize..][..c6sel::LEN];
+            let r1 = &out[b.parts()[2].data_offset as usize..][..c6sel::LEN];
+            assert_eq!(Record::decode(r0), Read::Valid(Record { slot, seq: 1, fw_id: 0xbb5a_5465 }));
+            assert_eq!(Record::decode(r1), Read::Absent);
+            assert_eq!(
+                c6sel::choose([Record::decode(r0), Record::decode(r1)]),
+                c6sel::Choice::Boot { slot, from: Some(0) }
+            );
+        }
+        // refused: another chip's image, a stage over its 32 KB, a length the ROM path cannot write, no slot c
+        assert!(pack_lichen(&image(64, 1, 18), &k, "x", 0).is_err());
+        assert!(pack_lichen(&image(0x8004, 1, CHIP_ID_C6), &k, "x", 0).is_err());
+        assert!(pack_lichen(&s, &image(4_898, 1, CHIP_ID_C6), "x", 0).is_err());
+        assert!(pack_lichen(&s, &[0u8; 16], "x", 0).is_err());
+        assert!(pack_lichen(&s, &k, "x", 2).is_err());
     }
 
     #[test]
     fn pack_lichen_refuses_swapped_unhashed_or_misplaced_images() {
         let (s, k) = (stage_img(), kernel_img());
-        assert!(pack_lichen(&k, &s, "x").is_err(), "swapped: the kernel fits the stage slot, but not its RAM");
+        assert!(pack_lichen(&k, &s, "x", 0).is_err(), "swapped: the kernel fits the stage slot, but not its RAM");
         let unhashed = esp_image(0x4080_0000, &[(0x4080_0000, vec![0x22; 4_800])], false);
-        assert!(pack_lichen(&s, &unhashed, "x").is_err(), "no SHA-256");
+        assert!(pack_lichen(&s, &unhashed, "x", 0).is_err(), "no SHA-256");
         let mut bad = kernel_img();
         let n = bad.len();
         bad[n - 1] ^= 1;
-        assert!(pack_lichen(&s, &bad, "x").is_err(), "SHA-256 mismatch");
+        assert!(pack_lichen(&s, &bad, "x", 0).is_err(), "SHA-256 mismatch");
         let xip = esp_image(0x4200_0000, &[(0x4200_0000, vec![0x22; 64])], true);
-        assert!(pack_lichen(&s, &xip, "x").is_err(), "entry in flash: _start must run from SRAM");
+        assert!(pack_lichen(&s, &xip, "x", 0).is_err(), "entry in flash: _start must run from SRAM");
         // XIP (#735): a RAM segment then a flash-window one whose data offset in the image (24 + 8 + 4800 + 8 =
         // 0x12E8) matches its address within a 64 KB page packs; the same segment one page-offset off does not
         let ram = (0x4080_0000, vec![0x22; 4_800]);
         let aligned = esp_image(0x4080_0000, &[ram.clone(), (0x4200_12E8, vec![0x33; 64])], true);
-        assert!(pack_lichen(&s, &aligned, "x").is_ok(), "an XIP kernel the stage maps");
+        assert!(pack_lichen(&s, &aligned, "x", 0).is_ok(), "an XIP kernel the stage maps");
         let skewed = esp_image(0x4080_0000, &[ram, (0x4200_1300, vec![0x33; 64])], true);
-        assert!(pack_lichen(&s, &skewed, "x").is_err(), "XIP data off its page offset");
+        assert!(pack_lichen(&s, &skewed, "x", 0).is_err(), "XIP data off its page offset");
         let over_stage = esp_image(0x4086_E700, &[(0x4086_0000, vec![0x22; 64])], true);
-        assert!(pack_lichen(&s, &over_stage, "x").is_err(), "outside the kernel window");
+        assert!(pack_lichen(&s, &over_stage, "x", 0).is_err(), "outside the kernel window");
     }
 
     fn entry(ptype: u8, subtype: u8, offset: u32, size: u32, name: &str) -> [u8; 32] {
