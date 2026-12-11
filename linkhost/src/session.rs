@@ -18,6 +18,8 @@ use crate::{Wire, BL_REPLY, DIAG_ECHO_REPLY, DIAG_LINE, INTR_RESYNC, REG_GEN, RE
 #[cfg(feature = "net")]
 use lichen_link::net::{decode as net_decode, NetMsg, MAX_ETH};
 use lichen_link::wifi::{Request as WifiRequest, Status as WifiStatus, BODY_MAX as WIFI_MAX, W_STATUS};
+#[cfg(feature = "wifi-scan")]
+use lichen_link::wifi::{ScanEntry, ScanPage, ScanStatus, SCAN_MAX_APS, W_SCAN_RESULT};
 use lichen_link::{Channel, Config, Event, Link, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
 
 /// How long to wait for register 0 or the boot generation to change after the interrupt: the contract's 20 ms and
@@ -112,6 +114,9 @@ pub enum HostEvent {
     /// An Ethernet frame is waiting (`Session::net_take`), or the station is not up (NOT_UP, #870).
     NetFrame,
     NetNotUp,
+    /// A scan finished (`Session::scan`): `Done` with the list, or refused (`Busy` during a join, `Fault`).
+    #[cfg(feature = "wifi-scan")]
+    WifiScan(ScanStatus),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +323,62 @@ pub struct Session {
     net_rx: [u8; MAX_ETH],
     #[cfg(feature = "net")]
     net_rx_len: usize,
+    #[cfg(feature = "wifi-scan")]
+    scan_ask: bool,
+    #[cfg(feature = "wifi-scan")]
+    scan: ScanList,
+}
+
+/// The networks of the scan being received, assembled from its pages.
+#[cfg(feature = "wifi-scan")]
+pub struct ScanList {
+    entries: [Option<ScanEntry>; SCAN_MAX_APS],
+    n: usize,
+    pages: u8,
+    next: u8,
+}
+
+#[cfg(feature = "wifi-scan")]
+impl ScanList {
+    const fn new() -> Self {
+        ScanList { entries: [None; SCAN_MAX_APS], n: 0, pages: 0, next: 0 }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ScanEntry> {
+        self.entries.iter().take(self.n).flatten()
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Takes one page; the scan's end when it was the last (or a refusal).
+    fn add(&mut self, p: &ScanPage) -> Option<ScanStatus> {
+        if p.status != ScanStatus::Done {
+            *self = ScanList::new();
+            return Some(p.status);
+        }
+        // pages come in order: a page that is not the next starts the list over from it only when it is page 0
+        if p.page == 0 {
+            *self = ScanList::new();
+            self.pages = p.pages;
+        } else if p.page != self.next || p.pages != self.pages {
+            *self = ScanList::new();
+            return None;
+        }
+        for e in p.entries() {
+            if let Some(slot) = self.entries.get_mut(self.n) {
+                *slot = Some(*e);
+                self.n += 1;
+            }
+        }
+        self.next = p.page.saturating_add(1);
+        (self.next >= self.pages).then_some(ScanStatus::Done)
+    }
 }
 
 impl Session {
@@ -350,6 +411,10 @@ impl Session {
             net_rx: [0; MAX_ETH],
             #[cfg(feature = "net")]
             net_rx_len: 0,
+            #[cfg(feature = "wifi-scan")]
+            scan_ask: false,
+            #[cfg(feature = "wifi-scan")]
+            scan: ScanList::new(),
         }
     }
 
@@ -426,6 +491,24 @@ impl Session {
     /// The device agreed to the Wi-Fi channel in this session (an older C6 image does not).
     pub fn wifi_on(&self) -> bool {
         self.link.caps() & Channel::Wifi.cap() != 0
+    }
+
+    /// Asks the C6 for a scan (#871); the answer is a `HostEvent::WifiScan` and `scan()`. `Busy` while the last ask has not left.
+    /// A scan replaces nothing the Wi-Fi request slot holds (a pending JOIN stays).
+    #[cfg(feature = "wifi-scan")]
+    pub fn request_scan(&mut self) -> Result<(), ReqError> {
+        if self.scan_ask {
+            return Err(ReqError::Busy);
+        }
+        self.scan_ask = true;
+        self.scan = ScanList::new();
+        Ok(())
+    }
+
+    /// The networks of the last finished scan.
+    #[cfg(feature = "wifi-scan")]
+    pub fn scan(&self) -> &ScanList {
+        &self.scan
     }
 
     /// The device agreed to the Ethernet channel in this session.
@@ -748,6 +831,18 @@ impl Session {
                     let _ = self.link.grant(Channel::Net, 1);
                 }
             },
+            #[cfg(feature = "wifi-scan")]
+            Event::Data { channel: Channel::Wifi, payload } if payload.first() == Some(&W_SCAN_RESULT) => {
+                match ScanPage::decode(payload) {
+                    Some(p) => {
+                        if let Some(st) = self.scan.add(&p) {
+                            self.res.push(HostEvent::WifiScan(st));
+                        }
+                    }
+                    None => self.stats.bad_kind_rx = self.stats.bad_kind_rx.saturating_add(1),
+                }
+                let _ = self.link.grant(Channel::Wifi, 1);
+            }
             Event::Data { channel, payload } => {
                 // the receive buffer is free once its payload is kept: the credit goes back at once
                 match self.res.keep(channel, payload) {
@@ -776,6 +871,10 @@ impl Session {
             self.wifi.fill(0);
             self.wifi_len = 0;
         }
+        #[cfg(feature = "wifi-scan")]
+        if self.scan_ask && !self.wifi_on() {
+            self.scan_ask = false;
+        }
         #[cfg(feature = "net")]
         if self.net_tx_len != 0 && !self.net_on() {
             self.net_tx_len = 0;
@@ -790,12 +889,27 @@ impl Session {
     }
 
     fn wants_out(&self) -> bool {
-        self.diag_len != 0 || self.bl_len != 0 || self.wifi_len != 0 || self.net_pending() || self.link.needs_carrier()
+        self.diag_len != 0
+            || self.bl_len != 0
+            || self.wifi_len != 0
+            || self.net_pending()
+            || self.scan_pending()
+            || self.link.needs_carrier()
     }
 
     #[cfg(feature = "net")]
     fn net_pending(&self) -> bool {
         self.net_tx_len != 0
+    }
+
+    #[cfg(feature = "wifi-scan")]
+    fn scan_pending(&self) -> bool {
+        self.scan_ask
+    }
+
+    #[cfg(not(feature = "wifi-scan"))]
+    fn scan_pending(&self) -> bool {
+        false
     }
 
     #[cfg(not(feature = "net"))]
@@ -829,7 +943,27 @@ impl Session {
                 return true;
             }
         }
-        self.build_net(now)
+        self.build_scan(now) || self.build_net(now)
+    }
+
+    #[cfg(feature = "wifi-scan")]
+    fn build_scan(&mut self, now: u32) -> bool {
+        if self.scan_ask && self.wifi_on() && self.link.may_send(Channel::Wifi) {
+            let mut b = [0u8; 1];
+            if lichen_link::wifi::Request::ScanReq.encode(&mut b).is_some() {
+                if let Ok(n) = self.link.send(Channel::Wifi, &b, &mut self.tx) {
+                    self.scan_ask = false;
+                    self.commit(n, now);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(not(feature = "wifi-scan"))]
+    fn build_scan(&mut self, _now: u32) -> bool {
+        false
     }
 
     #[cfg(feature = "net")]

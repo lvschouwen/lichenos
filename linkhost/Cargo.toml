@@ -9,11 +9,14 @@ description = "The P4 host end of the P4 <-> C6 link over SDIO (#794): the count
 # The Ethernet channel (#870): two frame slots (3 KB) and the code for them. Off in every image until the kernel serves the frame
 # link (`svc::netlink`); the tests turn it on through the dev-dependency below.
 net = []
+# Wi-Fi scan results (#871): the pages of a SCAN_RESULT are assembled into a list of up to 36 networks (1.6 KB). The sys-dev images' words
+# list it.
+wifi-scan = []
 
 [dependencies]
 lichen-link = { path = "../link" }
 
 [dev-dependencies]
-lichen-link-host = { path = ".", features = ["net"] }
+lichen-link-host = { path = ".", features = ["net", "wifi-scan"] }
 # The device end, in memory: the same engine the C6 runs (its own workspace, tests only).
 lichen-c6-sdio = { path = "../c6/sdio" }
