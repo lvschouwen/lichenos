@@ -88,11 +88,9 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     #[cfg(feature = "sys-dev")]
     if let Some(t) = hw::sleep::take_trace() {
         // #631: how the last power-off's sleep ended (reset 5: it woke)
-        let (reset, returned) = (hw::c6::p4_reset_reason(), t.returned as u8);
+        let (reset, stage) = (hw::c6::p4_reset_reason(), t.stage);
         let (w, r, i, l) = (t.wake_cause, t.reject_cause, t.pmu_int, t.timer_int);
-        kprintln!(
-            "sysdev: sleep trace reset={reset} returned={returned} wake={w:#x} reject={r:#x} int={i:#x} lpt={l:#x}"
-        );
+        kprintln!("sysdev: sleep trace reset={reset} stage={stage} wake={w:#x} reject={r:#x} int={i:#x} lpt={l:#x}");
     }
     // The bench's --send waits for the console's own line after this one (#844): `kernel ready` comes before it serves.
     #[cfg(feature = "sys-dev")]

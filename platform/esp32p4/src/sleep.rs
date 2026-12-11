@@ -52,7 +52,7 @@ const fn power_wait(supply_us: u32, up_us: u32) -> u32 {
 
 /// The deep sleep configuration: domains, power, clocks, regulators, then the wake's wait times (`PMU_SLEEP_MC_DEFAULT`).
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text.sleepcfg")]
-pub static CONFIG: [Field; 30] = [
+pub static CONFIG: [Field; 29] = [
     // power domains TOP, CNNT, HP memory, LP peripherals: no forcing, the PMU's state machine decides
     f(0x0F4, FORCE, 0),
     f(0x0F8, FORCE, 0),
@@ -82,9 +82,8 @@ pub static CONFIG: [Field; 30] = [
     f(0x0BC, 1 << 31, 0),
     // HP_SLEEP_BIAS: bias current off (30) and bias asleep (31)
     f(0x080, ALL, 1 << 30 | 1 << 31),
-    // HP_SLEEP_HP_REGULATOR0: the HP regulator and its sleep outputs off; slp_mem_dbias 1 (bit 3 of it is the external
-    // LDO 1 enable on revision 1)
-    f(0x090, 0xFFFF << 16, 1 << 19),
+    // HP_SLEEP_HP_REGULATOR0: the HP regulator and its sleep outputs off
+    f(0x090, 0x7 << 16 | 0xF << 23 | 0x1F << 27, 0),
     // HP_SLEEP_LP_REGULATOR0/1 (LP active): on (22), dbias 0x1a, drive 7
     f(0x09C, 0x3 << 21 | 0xF << 23 | 0x1F << 27, 1 << 22 | 0x1A << 27),
     f(0x0A0, 0x3F << 26, 0x7 << 26),
@@ -93,8 +92,6 @@ pub static CONFIG: [Field; 30] = [
     f(0x0B8, 0x3F << 26, 0),
     // LP_SLEEP_BIAS: attenuation 12, bias current off (30), bias asleep (31)
     f(0x0C8, 0x3F << 26, 12 << 26 | 1 << 30 | 1 << 31),
-    // HP_ACTIVE_BIAS: dcm_mode 0, as IDF sets it for a deep sleep
-    f(0x018, 0x3 << 23, 0),
     // POWER_WAIT_TIMER0 (HP) and 1 (LP), POWER_CK_WAIT_CNTL (crystal [15:0], PLL [31:16])
     f(0x0EC, 0xFFFF_C000, power_wait(2, 26)),
     f(0x0F0, 0xFFFF_C000, power_wait(2, 2)),
@@ -124,10 +121,13 @@ const HP_ACTIVE_BIAS: usize = PMU + 0x18; // dcm_vset [22:18]
 const IMM_PAD_HOLD_ALL: usize = PMU + 0xE4;
 /// Switch the pads to their sleep settings now, before the PMU does it with its holds (`pmu_ll_imm_set_pad_slp_sel`).
 const TIE_HIGH_PAD_SLP_SEL: u32 = 1 << 26;
-/// LP_STORE0 (no ROM or Lichen user): how far the last `enter` got, for the next boot (`take_trace`).
+/// LP_STORE0 (no ROM or Lichen user): how far the last `enter` got, for the next boot (`take_trace`). The low byte is
+/// the stage: 1 entered (the clock and supply hand-over), 2 asked for sleep, 3 the request returned.
 const TRACE: usize = 0x5011_002C;
-const ASKED: u32 = 0x5EE9_0001;
-const RETURNED: u32 = 0x5EE9_0002;
+const MARK: u32 = 0x5EE9_0000;
+/// HP_SLEEP_HP_SYS_CNTL and its bit that pauses the watchdogs in sleep.
+const HP_SLEEP_SYS_CNTL: usize = PMU + 0x078;
+const PAUSE_WDT: u32 = 1 << 28;
 const HP_ACTIVE_REG0: usize = PMU + 0x28; // dbias_sel 14, xpd 18, dbias [31:27]
 const DCM_CTRL: usize = PMU + 0x204; // off_req 1, done_force 7
 /// The regulator needs this long before it can take the rail over (`LDO_POWER_TAKEOVER_PREPARATION_TIME_US`).
@@ -141,6 +141,7 @@ unsafe fn rail_to_ldo() {
     modify32(HP_ACTIVE_REG0, 0, 1 << 14); // the PMU sets the regulator's voltage, not the PVT monitor
     modify32(HP_ACTIVE_REG0, 0x1F << 27, 30 << 27 | 1 << 18);
     modify32(HP_ACTIVE_BIAS, 0x1F << 18, 24 << 18);
+    modify32(HP_ACTIVE_BIAS, 0x3 << 23, 0); // dcm_mode 0, as IDF's pmu_sleep_analog_init for a deep sleep
     clock::delay_us(LDO_TAKEOVER_US);
     modify32(DCM_CTRL, 0, 1 << 1 | 1 << 7);
     modify32(HP_ACTIVE_REG0, 0x1F << 27, 24 << 27);
@@ -166,7 +167,8 @@ pub fn pad_held(pin: u32) -> bool {
     pin <= 15 && unsafe { read32(LP_PAD_HOLD) } & (1 << pin) != 0
 }
 
-/// Write the sleep state and the wake: after `wake_secs` (as a reset), or never. Nothing happens until `enter`.
+/// Write the sleep state and the wake: after `wake_secs` (as a reset), or never. A sleep with a timed wake keeps the
+/// watchdogs running, for the caller's backstop (IDF's `RTC_SLEEP_USE_RTC_WDT`). Nothing happens until `enter`.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn prepare(wake_secs: Option<u32>) {
     if let Some(s) = wake_secs {
@@ -178,6 +180,9 @@ pub fn prepare(wake_secs: Option<u32>) {
         modify32(ROM_SLEEP_MODE, 0, 1);
         for c in &CONFIG {
             modify32(PMU + c.offset, c.clear, c.set);
+        }
+        if wake_secs.is_some() {
+            modify32(HP_SLEEP_SYS_CNTL, PAUSE_WDT, 0);
         }
         write32(SLP_WAKEUP, if wake_secs.is_some() { WAKE_LP_TIMER } else { 0 });
         write32(SLP_REJECT, 0);
@@ -192,10 +197,11 @@ pub fn enter() {
     // SAFETY: clock and PMU registers of this chip with the badge going down: core 1 is stalled (the caller's) and this
     // code runs from internal RAM, so the clock and supply may change under it.
     unsafe {
+        write32(TRACE, MARK | 1);
         clock::cpu_to_default_for_reset();
         rail_to_ldo();
         write32(IMM_PAD_HOLD_ALL, TIE_HIGH_PAD_SLP_SEL);
-        write32(TRACE, ASKED);
+        write32(TRACE, MARK | 2);
         write32(SLP_REQ, 1 << 31);
         // bounded: asleep, this never ends; a refused request must not hang here
         for _ in 0..1_000_000 {
@@ -203,7 +209,7 @@ pub fn enter() {
                 break;
             }
         }
-        write32(TRACE, RETURNED);
+        write32(TRACE, MARK | 3);
     }
 }
 
@@ -211,8 +217,8 @@ pub fn enter() {
 /// EN reset or a power cycle clears them).
 #[derive(Clone, Copy, Debug)]
 pub struct Trace {
-    /// The sleep request returned: the PMU did not put the chip to sleep.
-    pub returned: bool,
+    /// How far `enter` got (see `TRACE`).
+    pub stage: u32,
     pub wake_cause: u32,
     pub reject_cause: u32,
     pub pmu_int: u32,
@@ -225,12 +231,12 @@ pub fn take_trace() -> Option<Trace> {
     // SAFETY: LP-domain words of this chip: one LP_STORE word of this module's, and status reads.
     unsafe {
         let mark = read32(TRACE);
-        if mark != ASKED && mark != RETURNED {
+        if mark & !0xFF != MARK {
             return None;
         }
         write32(TRACE, 0);
         Some(Trace {
-            returned: mark == RETURNED,
+            stage: mark & 0xFF,
             wake_cause: read32(PMU + 0x144),
             reject_cause: read32(PMU + 0x148),
             pmu_int: read32(INT_RAW),
