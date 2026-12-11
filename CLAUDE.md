@@ -11,6 +11,12 @@ A native Rust operating system. The ESP32-P4 runs the Lichen kernel (RISC-V M-mo
 - A moved target dir keeps old absolute paths: `cargo clean` before a comparison build.
 - A behaviour change ships with a host test that fails before and passes after; pure logic goes in `no_std` host-testable crates.
 
+## Development badge (owner 2026-12-11)
+A development device, not production. Main and the bench owner may, without asking: format, erase, repartition and
+corrupt the SD card, run destructive filesystem, power-loss and recovery tests, replace firmware and bootloader, and
+provoke failures. A recoverable failure is no reason to defer work. The released OS still never formats storage
+implicitly or destroys user data (#832, #836).
+
 ## Never
 - GPL or BadgeVMS code (Apache-2.0 root; new dependencies: `.claude/rules/licences.md`).
 - IPs, MACs, host names, SSIDs or tokens in code, commits or issues.
