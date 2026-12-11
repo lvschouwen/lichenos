@@ -2,9 +2,9 @@
 //! refused or run here (`lichen_kcore::c6bench`); every other line goes to the #660 console (`diag::line`). Core 0's
 //! serve loop calls `console_poll` (through `diag::poll`) and `poll` once per pass; neither waits.
 //!
-//! - `c6 write c6img` first checks the bundle in the P4's `c6img` partition (header, then each part's CRC-32 and MD5
-//!   against the manifest, a piece per pass) and only then enters the C6's ROM. The bundle reaches that partition with
-//!   the bench's verified `write-region --force-data`; nothing here receives bulk data over the console.
+//! - `c6 write c6img` first checks the bundle in its own P4 slot (slot + 0x90000, header, then each part's CRC-32 and MD5
+//!   against the manifest, a piece per pass) and only then enters the C6's ROM. The bundle gets there with
+//!   the bench's verified `write-region`; nothing here receives bulk data over the console.
 //! - After every ROM session the C6 is reset to boot its own flash (`c6::reset_pulse`, never the level-only release),
 //!   UART1 goes back to 115200 and the C6's boot log is copied to the console for `LOG_MS` as `c6log` lines: the proof
 //!   it booted while the screen may be dark. The job's record and terminator follow that window. A C6 whose write did
@@ -37,14 +37,14 @@ const LOG_MS: u64 = 3_000;
 const LOG_LINE: usize = 120;
 /// A progress record at most this often while a job runs.
 const PROG_US: u64 = 1_000_000;
-/// Bytes of the `c6img` partition checked per pass (64 B SPI transactions).
+/// Bytes of the bundle checked per pass (64 B SPI transactions).
 const CHECK_PER_PASS: u32 = 0x4000;
 
 /// Work outside the ROM, a bounded piece per pass. One at a time, in the static: no box.
 #[allow(clippy::large_enum_variant)]
 enum Work {
     Idle,
-    /// The bundle in the `c6img` partition: the header, then each part's CRC-32 and MD5; then the write.
+    /// The bundle in the slot: the header, then each part's CRC-32 and MD5; then the write.
     Check(Check),
     /// `c6 sdio`: the C6 was reset; the card init runs at this time.
     Sdio(u64),

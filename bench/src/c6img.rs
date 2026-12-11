@@ -1,6 +1,6 @@
 //! `lichen-bench c6img pack` (#719): the C6's four flash parts from a `c6/` (or `c6/ref_slave/`) build, packed into
 //! the c6img bundle (boot-core's `c6img`, the format the kernel reads back). Host only: nothing here touches the badge;
-//! the bundle goes to the P4 with `write-region --force-data <c6img offset>`, the existing write path.
+//! the bundle goes with `write-region` into the bundle area of the c6-dev image's P4 slot (slot + 0x90000, #734).
 //!
 //! The parts come from the build's `flash_args` (what `idf.py flash` writes) and must be exactly bootloader@0x0,
 //! partition-table@0x8000, ota_data_initial@0xd000 and the app@0x10000. The partition table inside the bundle is
