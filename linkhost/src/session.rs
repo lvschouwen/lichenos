@@ -47,7 +47,7 @@ pub const fn host_config(build_id: u32) -> Config {
         required: Channel::Control.cap(),
         max_frame: MAX_FRAME as u16,
         window: 4,
-        credits: [4, 4, 2, 0, 2, 0, 0],
+        credits: [4, 4, 2, 0, 2, 0, 0, 0],
         build_id,
         heartbeat_ms: 1000,
         loss_ms: 5000,

@@ -29,7 +29,7 @@ pub const RX_BUFS: usize = 11;
 pub const TX_BUFS: usize = 6;
 /// What this end can receive per channel before it grants more: the P4 may have this many frames outstanding.
 /// Wi-Fi (#770) takes one: its bodies are copied out at once, so one buffer keeps up.
-pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 1, 0, 0];
+pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 1, 0, 0, 0];
 pub const WINDOW: u16 = 4;
 pub const HEARTBEAT_MS: u32 = 1000;
 /// Silence from the P4 for this long (at least twice the heartbeat interval) declares it lost.

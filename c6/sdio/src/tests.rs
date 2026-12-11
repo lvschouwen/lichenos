@@ -46,7 +46,7 @@ fn host_cfg_with(max_frame: u16) -> Config {
         required: Channel::Control.cap(),
         max_frame,
         window: 4,
-        credits: [4, 4, 2, 0, 2, 0, 0],
+        credits: [4, 4, 2, 0, 2, 0, 0, 0],
         build_id: 0x1234_5678,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -480,7 +480,7 @@ fn channels_the_device_does_not_serve_are_not_granted() {
     let s = Sim::up();
     assert_eq!(s.eng.link().caps() & !0b10111, 0, "only control, diag, backlight and wifi");
     assert_eq!(s.host.tx_credit(Channel::Lora), 0);
-    assert_eq!(CHANNELS, 7);
+    assert_eq!(CHANNELS, 8);
 }
 
 #[test]
