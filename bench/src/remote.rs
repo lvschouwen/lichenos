@@ -175,11 +175,48 @@ pub const SEND_MAX: usize = 16;
 /// the badge's UART; the console's own grammar (v3/kcore/src/console.rs) decides what they mean.
 pub fn send_word_ok(w: &str) -> bool {
     // the storage words carry paths and destroy a card: their own exact grammar, never the generic one
-    if w.split(' ').next() == Some("fs") {
-        return fs_word_ok(w);
+    match w.split(' ').next() {
+        Some("fs") => return fs_word_ok(w),
+        Some("setting") => return setting_word_ok(w),
+        Some("time") if w.contains('=') => return time_caps_ok(w),
+        _ => {}
     }
     (1..=32).contains(&w.len())
         && w.split(' ').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// The `caps=0x<hex>` of a dev word; `bare` also takes it without `0x` (the clock words).
+fn caps_word(c: &str, bare: bool) -> bool {
+    let Some(v) = c.strip_prefix("caps=") else { return false };
+    let hex = v.strip_prefix("0x").or(bare.then_some(v));
+    hex.is_some_and(|h| (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// A settings word (#850, `sys-dev` console; capture.py SETTING_WORD and the guard's row: keep equal): `setting get
+/// <key>` or `setting set <key> <value>`, then optionally `caps=0x<hex>`; keys and values are `[A-Za-z0-9._-]`.
+pub fn setting_word_ok(w: &str) -> bool {
+    let token = |t: &str, max: usize| {
+        (1..=max).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    // the console line limit (kcore LINE_MAX)
+    w.len() <= 96
+        && match w.split(' ').collect::<Vec<_>>()[..] {
+            ["setting", "get", k] => token(k, 32),
+            ["setting", "get", k, c] => token(k, 32) && caps_word(c, false),
+            ["setting", "set", k, v] => token(k, 32) && token(v, 64),
+            ["setting", "set", k, v, c] => token(k, 32) && token(v, 64) && caps_word(c, false),
+            _ => false,
+        }
+}
+
+/// A clock word that names its caps (#764, #850; capture.py TIME_CAPS_WORD): `time get|set ... caps=<hex>`.
+pub fn time_caps_ok(w: &str) -> bool {
+    let secs = |s: &str| (1..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    match w.split(' ').collect::<Vec<_>>()[..] {
+        ["time", "get", c] => caps_word(c, true),
+        ["time", "set", s, "manual" | "net" | "netauth", c] => secs(s) && caps_word(c, true),
+        _ => false,
+    }
 }
 
 /// A storage word (#836, `sys-dev` console; capture.py FS_WORD: keep both equal): `fs check [deep]`, `fs format

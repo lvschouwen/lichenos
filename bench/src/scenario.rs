@@ -127,6 +127,8 @@ pub fn send_allowed(w: &str) -> bool {
         ["key", k] => key_ok(k),
         ["key", k, "down" | "up" | "tap"] => key_ok(k),
         ["keys", rest @ ..] => (1..=8).contains(&rest.len()) && rest.iter().all(|k| key_ok(k)),
+        // #850: the settings words of the sys-dev image, the guard's row
+        ["setting", ..] => crate::remote::setting_word_ok(w),
         // #764: the clock words of the sys-dev image
         ["time", "get"] => true,
         ["time", "get", c] => caps_ok(c),
@@ -380,6 +382,8 @@ mod tests {
             "time get",
             "time set 1797000000 manual",
             "time set 1797000000 netauth caps=200",
+            "setting get display.brightness",
+            "setting set display.brightness 30 caps=0x4",
             "fs check",
             "fs check deep",
             "fs format foreign",
@@ -425,6 +429,10 @@ mod tests {
             "time set now manual",
             "time set 1797000000 ntp",
             "time get caps=",
+            "setting get /etc/x",
+            "setting set a.b c;d",
+            "setting set a.b c caps=4",
+            "setting del a.b",
             "time set 1797000000 net caps=0x123456789",
             "fs",
             "fs format",
