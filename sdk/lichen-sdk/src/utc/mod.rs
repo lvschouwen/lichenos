@@ -9,7 +9,9 @@
 //!   monotonic clock and its uncertainty grows by the worst-case slew rate (1/2048), so a cached value never claims more
 //!   than the kernel's own would.
 //! - **Calendar and zones** (`civil`, `zone`): UTC to a date, ISO 8601 text, POSIX `TZ` rule strings with daylight time.
+//! - **Alarms** (`alarm`): the next UTC instant a time of day on chosen weekdays fires in a zone, across daylight changes.
 //!   Timezones are userspace; the `time.zone` setting holds the string.
+pub mod alarm;
 pub mod civil;
 pub mod zone;
 
