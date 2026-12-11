@@ -158,6 +158,47 @@ class ColdEntries(unittest.TestCase):
         # and with neither, nothing is taken
         self.assertEqual(sd.taken_trampolines(DIS_COLD.splitlines() + lines[-3:]), set())
 
+    def test_a_trampoline_nothing_calls_directly_is_charged_globally(self):
+        # review-852 L1: a trampoline with no direct caller is reached some other way: entry 1 charged on kmain
+        dis = DIS_COLD + "\n80000500 <__kcold_tramp_1>:\n80000500:      \taddi\tsp, sp, -0x10\n80000504:      \tjalr\ta5\n"
+        funcs = sd.parse(dis.splitlines())
+        self.assertEqual(sd.link_trampolines(funcs), {"__kcold_entry_1", "__kcold_entry_2"})
+
+    def test_data_words_reads_the_allocated_data_sections_of_an_elf(self):
+        # review-852 L1: a vtable word naming a trampoline, in .rodata of a real ELF32 (not in .text, not unallocated)
+        import struct
+        import tempfile
+        from test_kcold_pack import mini_elf
+        elf = mini_elf({b".text": (0x80000000, struct.pack("<I", 0x80000500), 6),
+                        b".rodata": (0x80001000, struct.pack("<II", 1, 0x80000500), 2),
+                        b".comment": (0, struct.pack("<I", 0x80000600), 0)})
+        with tempfile.NamedTemporaryFile(suffix=".elf") as f:
+            f.write(elf)
+            f.flush()
+            words = sd.data_words(f.name)
+        self.assertIn(0x80000500, words)
+        self.assertNotIn(0x80000600, words, "an unallocated section is not data the kernel reads")
+        self.assertEqual(words, {1, 0x80000500}, "the code word is not data")
+
+    def test_a_far_direct_call_is_not_a_taken_address(self):
+        # `auipc ra, 0x0` + `jalr 0x100(ra)` or `jalr 0(ra)` to trampoline 1 is a call (parse follows it), not a pointer
+        dis = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tauipc\tra, 0x0\n"
+                               "80000008:      \tjalr\t0x4fc(ra) <__kcold_tramp_1>")
+        dis += "\n80000500 <__kcold_tramp_1>:\n80000500:      \taddi\tsp, sp, -0x10\n80000504:      \tjalr\ta5\n"
+        lines = dis.splitlines()
+        self.assertEqual(sd.taken_trampolines(lines), set())
+        # the bare auipc alone equal to the trampoline (`jalr 0(ra)`): the case seen in sys-dev-prod's reaper::ctl
+        exact = ("7ffff500 <far>:\n7ffff500:      \tauipc\tra, 0x1\n7ffff504:      \tjalr\t0x0(ra) <__kcold_tramp_1>\n"
+                 "\n80000500 <__kcold_tramp_1>:\n80000500:      \taddi\tsp, sp, -0x10\n")
+        self.assertEqual(sd.taken_trampolines(exact.splitlines()), set())
+        self.assertEqual(sd.taken_trampolines(exact.replace("jalr\t0x0(ra)", "sw\tra, 0x0(sp)").splitlines()),
+                         {"__kcold_tramp_1"}, "kept, not jumped through: a pointer")
+        # the same auipc kept in a register that is not jumped through right away is a pointer
+        kept = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tauipc\ta0, 0x0\n"
+                                "80000008:      \taddi\ta0, a0, 0x4fc")
+        kept += "\n80000500 <__kcold_tramp_1>:\n80000500:      \taddi\tsp, sp, -0x10\n"
+        self.assertEqual(sd.taken_trampolines(kept.splitlines()), {"__kcold_tramp_1"})
+
     def test_an_entry_charged_once_not_twice_when_its_trampoline_is_on_the_worst_path(self) -> None:
         # entry 1's only trampoline is called directly by kmain: it is on the path, not added again globally
         dis = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tjal\t0x80000500 <__kcold_tramp_1>")

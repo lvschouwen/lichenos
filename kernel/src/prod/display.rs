@@ -129,7 +129,6 @@ pub(super) fn boot_fps_x100() -> Option<u32> {
 /// its drawing are cold code (#852): boot calls this after the KCOLD install. Without it (a refused install) the
 /// display stays off and the console carries on, as after any bring-up failure.
 pub fn up() {
-    crate::c6::boot_release();
     if up_cold().is_err() {
         kcheck!("disp.state", Fail, "off (no cold code), DSI untouched");
         kprintln!("kernel: display off (no cold code), console only");

@@ -127,14 +127,16 @@ COLD_TRAMP = "__kcold_tramp_"
 
 def link_trampolines(funcs, taken=frozenset()):
     """#852: make `__kcold_entry_<n>` a direct callee of `__kcold_tramp_<n>` (the table call the tool cannot follow).
-    Returns the entries charged the old, global way (`cold_depth`): those with no trampoline, and those whose trampoline
-    is in `taken` (its address is taken, so an indirect call may reach it)."""
+    Returns the entries charged the old, global way (`cold_depth`): those with no trampoline, those whose trampoline is
+    in `taken` (its address is taken, so an indirect call may reach it), and those whose trampoline no function calls
+    directly (review-852 L1: then nothing the tool sees reaches it, so a path it does not see must)."""
     unlinked = set()
+    called = {c for f in funcs.values() for c in f[1]}
     for n in funcs:
         if not n.startswith(COLD_ENTRY):
             continue
         t = COLD_TRAMP + n[len(COLD_ENTRY):]
-        if t in funcs and t not in taken:
+        if t in funcs and t not in taken and t in called:
             funcs[t][1].add(n)
         else:
             unlinked.add(n)
@@ -148,33 +150,38 @@ def addresses(lines):
 
 def materialised(lines):
     """Every value the code builds as an address: `auipc` (pc-relative) or `lui`, optionally plus an `addi` on the same
-    register (#852: a trampoline's address in a register means a call through a pointer may reach it)."""
-    vals, regs = set(), {}
+    register (#852: a trampoline's address in a register means a call through a pointer may reach it). A bare
+    `auipc`/`lui` that the next instruction jumps through (`auipc ra` + `jalr 0(ra)`, a far direct call, which `parse`
+    already follows) is a call, not a pointer."""
+    vals, regs, pending = set(), {}, None
     for line in lines:
         if FUNC.match(line):
-            regs = {}
+            regs, pending = {}, None
             continue
         m = INSN.match(line)
         if not m:
             continue
         pc = int(line.split(":")[0], 16)
         op, args = m.group(1), [a.strip() for a in m.group(2).split("<")[0].split(",")]
+        if pending is not None:
+            base = args[-1].split("(")[-1].rstrip(")") if args else None
+            if not (op in ("jalr", "jr", "c.jalr", "c.jr") and base == pending[1]):
+                vals.add(pending[0])
+            pending = None
         try:
-            if op == "auipc" and len(args) == 2:
-                regs[args[0]] = (pc + (imm(args[1]) << 12)) & 0xFFFFFFFF
-            elif op == "lui" and len(args) == 2:
-                regs[args[0]] = (imm(args[1]) << 12) & 0xFFFFFFFF
+            if op in ("auipc", "lui") and len(args) == 2:
+                v = imm(args[1]) << 12
+                regs[args[0]] = (pc + v if op == "auipc" else v) & 0xFFFFFFFF
+                pending = (regs[args[0]], args[0])
             elif op in ("addi", "c.addi") and len(args) == 3 and args[1] in regs:
                 regs[args[0]] = (regs[args[1]] + imm(args[2])) & 0xFFFFFFFF
+                vals.add(regs[args[0]])
             elif args:
                 regs.pop(args[0], None)
-                continue
-            else:
-                continue
         except ValueError:
             regs.pop(args[0], None)
-            continue
-        vals.add(regs[args[0]])
+    if pending is not None:
+        vals.add(pending[0])
     return vals
 
 

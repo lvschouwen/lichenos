@@ -46,6 +46,9 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     // #689: PSRAM bandwidth with no scan-out and core 1 not started, then (below) with scan-out.
     #[cfg(feature = "gfx-bench")]
     super::gfxbench::bw(Some("psram.bw_idle"));
+    // The C6 out of reset (backlight, #818 pulse) before anything that can stop the boot, as when display::up did it
+    // first (review-852 L2: the display now comes after core 1 and the install). Resident: needs no cold code.
+    crate::c6::boot_release();
     // Core 1 owns the console from its start until UP: nothing of core 0's may still be queued then.
     platform::flush();
     let mut l = start_core1();

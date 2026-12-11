@@ -148,7 +148,9 @@ ratchet = false
 ["psram.bw_scan"]
 # As psram.bw_idle with the 720x720 scan-out reading 64.7 MB/s from PSRAM (62.45 Hz) behind it. The #689 median of 3
 # with 128 B lines (prod since #701) is 54.4, 36.4 with 64 B; the target is 3 % under it, so run-to-run noise does
-# not report a miss (review-701 L3).
+# not report a miss (review-701 L3). Since #852 it is measured with core 1 up and idle in its mailbox loop (the
+# display comes up after core 1 and the KCOLD install); the #689 medians had core 1 not started: re-take the median
+# on the next gfx-bench run before reading a small shift as a change.
 key = "copy_mb_s"
 direction = "higher"
 v2 = "todo"

@@ -14,14 +14,14 @@ def body(n):
 
 
 def mini_elf(sections, symbols=()):
-    """An ELF32 LE with the given {name: (addr, bytes)} PROGBITS sections and (name, value) symbols."""
+    """An ELF32 LE with the given {name: (addr, bytes)} PROGBITS sections and (name, value[, st_info]) symbols."""
     shstr, names = b"\0", {}
     for n in list(sections) + [b".symtab", b".strtab", b".shstrtab"]:
         names[n] = len(shstr)
         shstr += n + b"\0"
     strtab, sym = b"\0", [bytes(16)]
-    for n, v in symbols:
-        sym.append(struct.pack("<IIIBBH", len(strtab), v, 0, 0, 0, 0))
+    for n, v, *info in symbols:
+        sym.append(struct.pack("<IIIBBH", len(strtab), v, 0, info[0] if info else 0, 0, 0))
         strtab += n + b"\0"
     symtab = b"".join(sym)
     data, hdrs, off = b"", [bytes(40)], 52

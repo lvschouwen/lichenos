@@ -248,17 +248,14 @@ class HeadroomTests(unittest.TestCase):
         import contextlib
         import io
         import tempfile
-        # a check image ELF is not needed for the line: the bin alone decides the headroom, so a bad ELF still prints it
-        with tempfile.TemporaryDirectory() as d:
-            b = os.path.join(d, "k.bin")
-            with open(b, "wb") as f:
-                f.write(binimg(0x4FF01000, [(0x4FF01000, ci.LOAD_LIMIT - 0x1000 - 0x4FF01000)]))
-            e = os.path.join(d, "k.elf")
-            with open(e, "wb") as f:
-                f.write(mapped_elf())
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                ci.main(["check_image.py", "--prod", "--flash-only", e, b])
+        size = ci.LOAD_LIMIT - 0x1000 - 0x4FF01000  # ends 4 KiB under the window's top
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            rc = CliTests().run_main(tmp, "--flash-only", "--kcold", size=size)
+            # the same image without --kcold: past the RAM bound, so a finding (#852), and still the headroom line
+            rc_plain = CliTests().run_main(tmp, "--flash-only", size=size)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(rc_plain, 1, out.getvalue())
         self.assertIn("LOAD headroom 4096 B to the flash-boot limit", out.getvalue())
         self.assertIn("WARNING", out.getvalue())
 

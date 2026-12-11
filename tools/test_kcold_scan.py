@@ -108,14 +108,38 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(run(lui(5, LO >> 12) + addi(5, 5, 0x40) + addi(6, 0, 1) + c_jr(5)) != [], True)
 
 
+STT_FUNC = 2
+
+
 class ImageTests(unittest.TestCase):
-    def elf(self, text, cold=b""):
-        return mini_elf({b".text": (PC, text, 6), b".text.kcold": (LO, cold, 6)}, [])
+    # the cold side's functions: an entry at the base (left out of the address check) and one more
+    FUNCS = [(b"__kcold_entry_0", LO, STT_FUNC), (b"cold_fmt", LO + 0x40, STT_FUNC)]
+
+    def elf(self, text, cold=b"", symbols=None):
+        syms = self.FUNCS if symbols is None else symbols
+        return mini_elf({b".text": (PC, text, 6), b".text.kcold": (LO, cold, 6)}, syms)
 
     def test_a_resident_call_into_kcold_fails_the_image_check(self):
         errs = ci.check_kcold_calls(self.elf(lui(5, LO >> 12) + jalr(1, 5, 8)))
         self.assertEqual(len(errs), 1)
         self.assertIn("direct call into cold code", errs[0])
+
+    def test_resident_code_building_a_cold_function_address_fails_the_image_check(self):
+        # review-852 M1: the symbol table half, end to end: lui + addi of `cold_fmt`'s start (a formatter pointer)
+        errs = ci.check_kcold_calls(self.elf(lui(10, LO >> 12) + addi(10, 10, 0x40), jal(1, 8)))
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("builds the address", errs[0])
+        # the region's base is the install's data, not a finding
+        self.assertEqual(ci.check_kcold_calls(self.elf(lui(10, LO >> 12) + addi(10, 10, 0), jal(1, 8))), [])
+        # a non-function symbol there is not a function start
+        notype = [(b"cold_fmt", LO + 0x40, 0), self.FUNCS[0]]
+        self.assertEqual(ci.check_kcold_calls(self.elf(lui(10, LO >> 12) + addi(10, 10, 0x40), jal(1, 8), notype)), [])
+
+    def test_cold_code_with_no_function_symbol_fails_closed(self):
+        errs = ci.check_kcold_calls(self.elf(jal(1, 0x100), jal(1, 8), []))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("names no function", errs[0])
+        self.assertEqual(ci.check_kcold_calls(self.elf(jal(1, 0x100), b"", [])), [], "no cold code: nothing to name")
 
     def test_clean_resident_code_and_cold_code_calling_itself_pass(self):
         self.assertEqual(ci.check_kcold_calls(self.elf(jal(1, 0x100), jal(1, 8))), [])

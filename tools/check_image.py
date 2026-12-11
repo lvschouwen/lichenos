@@ -350,9 +350,14 @@ def check_kcold_calls(d: bytes) -> list[str]:
     raw = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
     names = raw[shstrndx][4]
     scan, errs = _scan_module().scan, []
-    named = _cold_functions(d, raw)
+    funcs = _cold_functions(d, raw)
+    named = funcs - {KCOLD_BASE}
     for sh_name, typ, flags, addr, off, size, *_ in raw:
         name = d[names + sh_name:d.index(b"\0", names + sh_name)]
+        if name == b".text.kcold" and size and not funcs:
+            # fail closed (review-852 M1): without the cold functions' starts the address-build check finds nothing
+            errs.append("kcold: .text.kcold holds code but the symbol table names no function in it: the cold-address "
+                        "check cannot run (a stripped ELF, or a symbol-table parse that broke)")
         if typ != 1 or not flags & 4 or not size or name == b".text.kcold":  # PROGBITS, EXECINSTR, not the cold section itself
             continue
         for pc, what in scan(d[off:off + size], addr, KCOLD_BASE, KCOLD_BASE + KCOLD_LEN, named):
@@ -361,9 +366,9 @@ def check_kcold_calls(d: bytes) -> list[str]:
 
 
 def _cold_functions(d: bytes, raw) -> frozenset:
-    """#852: the start of every function symbol (STT_FUNC) inside KCOLD, but KCOLD's base: the install builds the region's
-    base as data (the copy, the lock), and the first function there is a `.kcold.entry`, named only by its keep-alive
-    pointer. A name glob that pulls a shared generic (a `core::fmt` impl instantiated in a cold crate) into KCOLD leaves
+    """#852: the start of every function symbol (STT_FUNC) inside KCOLD. The caller leaves out KCOLD's base: the install
+    builds the region's base as data (the copy, the lock), and the first function there is a `.kcold.entry`, named only
+    by its keep-alive pointer. A name glob that pulls a shared generic (a `core::fmt` impl instantiated in a cold crate) into KCOLD leaves
     resident formatting code building its address: refused (the fault would come at the first log line before the
     install, or in any boot that refused it)."""
     out = set()
@@ -372,7 +377,7 @@ def _cold_functions(d: bytes, raw) -> frozenset:
             continue
         for i in range(size // 16):
             _n, value, _sz, info, _oth, _x = struct.unpack_from("<IIIBBH", d, off + 16 * i)
-            if info & 0xF == 2 and KCOLD_BASE < value < KCOLD_BASE + KCOLD_LEN:
+            if info & 0xF == 2 and KCOLD_BASE <= value < KCOLD_BASE + KCOLD_LEN:
                 out.add(value & ~1)
     return frozenset(out)
 
