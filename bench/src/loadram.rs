@@ -133,14 +133,14 @@ pub struct SendReply {
 pub fn retry_ok(word: &str) -> bool {
     !matches!(
         word.split(' ').next(),
-        Some("run" | "kill" | "c6" | "c6link" | "svckill" | "key" | "keys" | "power" | "setting")
+        Some("run" | "kill" | "c6" | "c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "fs")
     )
 }
 
 /// The dev images' words (#794 `c6link`, #797 `svckill`, #809): answered by one line of their own, not the ok/err grammar.
 /// The helper frames that line as the reply (`LINE_REPLY` in capture.py).
 pub fn is_line_reply(word: &str) -> bool {
-    matches!(word.split(' ').next(), Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting"))
+    matches!(word.split(' ').next(), Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "fs"))
 }
 
 /// The sys-dev words (#844, #848): `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`,
@@ -150,6 +150,8 @@ fn sysdev_prefix(word: &str) -> Option<&'static str> {
         "key" | "keys" => Some("key "),
         "power" => Some("power "),
         "setting" => Some("setting "),
+        // #836: `fs <verb> ok|err ...`; an upload's reply is its commit's
+        "fs" => Some("fs "),
         _ => None,
     }
 }

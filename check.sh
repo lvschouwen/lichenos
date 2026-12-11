@@ -392,8 +392,8 @@ step "sys-dev stays out of every other image (#757)"
 # The settings dev commands with their synthetic caps: their module's symbols (command is #[inline(never)], the parser
 # is kcore's setcmd) and the parser's refusal text in the loaded image (the reply lines are format pieces, too short
 # to grep). Prod proves the caps gate with a real manifest (#634).
-sd_syms='sysdev::|setcmd::|keycmd::'
-sd_text='bad_caps|bad_power|bad_key_cmd'
+sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|prod::jobs::'
+sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd'
 sd_nm=$("$NM" -C target/lichen/esp32p4/kernel-sys-dev.elf)
 if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aqE "$sd_text" target/lichen/esp32p4/kernel-sys-dev.bin; then
   echo "guard self-test failed: the sys-dev image shows no settings dev symbol or text" >&2
@@ -405,7 +405,8 @@ if ! grep -Eq "$sd_syms" <<<"$sdp_nm" || ! grep -aq 'gfx-svc' target/lichen/esp3
   exit 1
 fi
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
-  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-c6-link-bench kernel-kcold-bench; do
+  kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-c6-link-bench kernel-kcold-bench \
+  kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump; do
   # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -Eq "$sd_syms" <<<"$k_nm" || grep -aqE "$sd_text" target/lichen/esp32p4/$k.bin; then
@@ -413,6 +414,11 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
     exit 1
   fi
 done
+# the storage words (#836: they format the card without the key hold) are in the one dev image that has a card
+if ! grep -Eq 'fscmd::' <<<"$sdp_nm" || ! grep -Eq 'prod::jobs::' <<<"$sdp_nm" || ! grep -aq 'bad_fs_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin; then
+  echo "guard self-test failed: kernel-sys-dev-prod lacks the storage dev words" >&2
+  exit 1
+fi
 echo "sys-dev: only in kernel-sys-dev and kernel-sys-dev-prod"
 step "svc-kill stays out of prod and every other image (#797)"
 # The service-kill dev command (rule: debug commands behind dev mode): its module's symbols (the parser is kcore's, which

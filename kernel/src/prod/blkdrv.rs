@@ -288,6 +288,19 @@ impl Host for Board {
     fn now_ms(&self) -> u64 {
         crate::timebase::now_us() / 1000
     }
+    #[cfg(feature = "sys-dev")]
+    fn jobs(&mut self) -> Option<(&mut lichen_kcore::ingress::Ingress, &[u8])> {
+        let (q, staging) = super::jobs::slot();
+        Some((q, staging))
+    }
+    #[cfg(feature = "sys-dev")]
+    fn job_report(&mut self, job: lichen_abi::svc::blk::Job, status: i32, text: &str) {
+        super::jobs::report(job, status, text);
+    }
+    #[cfg(feature = "sys-dev")]
+    fn job_lost(&mut self, job: lichen_abi::svc::blk::Job) {
+        super::jobs::lost(job);
+    }
 }
 
 #[cfg(not(feature = "sd-image"))]

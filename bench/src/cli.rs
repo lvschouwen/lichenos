@@ -118,6 +118,7 @@ fn def_run_base() -> Command {
                 .arg(Arg::new("slot").long("slot").help("app partition the image (and --recover) goes to: required with an image"))
                 .arg(Arg::new("reset-only").long("reset-only").action(ArgAction::SetTrue).help("write nothing: hard-reset (EN) and capture"))
                 .arg(secs("timeout", "30", "seconds until the run is cut off"))
+                .arg(Arg::new("upload").long("upload").value_parser(value_parser!(PathBuf)).help("file (up to 512 KiB) that the one `--send \"fs upload <path>\"` word writes to <path> on the card (#836, a sys-dev image; use --prod)"))
                 .arg(secs("boot-timeout", "10", "seconds for the 'lichen-v3 ' banner to appear (at most --timeout)"))
                 .arg(Arg::new("console-baud").long("console-baud").value_parser(value_parser!(u32)).default_value("115200"))
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).help("ignore END, run to the timeout"))

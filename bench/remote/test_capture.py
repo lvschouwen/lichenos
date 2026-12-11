@@ -1,4 +1,6 @@
 """Host tests for the flash-host helper capture.py (#661): its own argument check and the log mirror."""
+import hashlib
+import base64
 import io
 import os
 import signal
@@ -969,6 +971,93 @@ class MainTests(unittest.TestCase):
         self.assertEqual(rc, 3)
         rc, *_ = self.run_main(["reset", "/dev/ttyUSB0", "30", "10", "460800", "115200", "0", "0"])
         self.assertEqual(rc, 2)
+
+
+class FsDev:
+    """The sys-dev console's storage words (#836) as the kernel answers them (kcore fscmd + ingress, prod::jobs)."""
+
+    def __init__(self, refuse_at=None):
+        self.written, self.pending, self.data, self.refuse_at, self.n = bytearray(), [], b"", refuse_at, 0
+
+    def write(self, b):
+        self.written += b
+        line = b.rstrip(b"\r\n").decode()
+        assert len(line) <= 96, line
+        self.n += 1
+        if self.n == self.refuse_at:
+            self.pending.append(b"fs err reason=length\n")
+            return
+        verb = line.split(" ")[1]
+        if verb == "abort":
+            self.data = b""
+            self.pending.append(b"fs abort ok\n")
+        elif verb == "put":
+            self.want = int(line.split(" ")[2])
+            self.pending.append(f"fs put ready len={self.want}\n".encode())
+        elif verb == "data":
+            self.data += base64.b64decode(line.split(" ")[2])
+            self.pending.append(f"I (1) noise\nfs data ok off={len(self.data)}\n".encode())
+        elif verb == "commit":
+            ok = line.split(" ")[2] == hashlib.sha256(self.data).hexdigest() and len(self.data) == self.want
+            self.pending.append(f"fs commit ok len={self.want}\n".encode() if ok else b"fs err reason=digest\n")
+
+
+class StorageTests(unittest.TestCase):
+    def upload(self, payload, dev):
+        clock, out = Clock(), bytearray()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "upload.bin")
+            if payload is not None:
+                with open(path, "wb") as f:
+                    f.write(payload)
+            prior, capture.UPLOAD = capture.UPLOAD, path
+            try:
+                s = capture.Sender(dev, ["fs upload /apps/a/app.elf"], 2, out.extend, clock)
+                s.step(b"lichen-v3 x\nkernel ready\n")
+                for _ in range(2000):
+                    if s.done:
+                        break
+                    clock.t += 0.01
+                    s.step(dev.pending.pop(0) if dev.pending else b"")
+                self.assertFalse(os.path.exists(path), "a file is sent once")
+            finally:
+                capture.UPLOAD = prior
+        return out.decode()
+
+    def test_an_upload_goes_out_line_by_line_and_ends_at_its_commit(self):
+        payload = bytes(range(256)) * 5
+        dev = FsDev()
+        out = self.upload(payload, dev)
+        self.assertEqual(dev.data, payload)
+        self.assertIn("--- reply fs upload /apps/a/app.elf ok", out)
+        self.assertIn("--- got fs commit ok len=1280", out)
+        self.assertTrue(dev.written.startswith(b"fs abort\r\nfs put 1280 /apps/a/app.elf\r\nfs data "))
+
+    def test_a_refused_line_or_a_missing_file_ends_it_as_an_error(self):
+        dev = FsDev(refuse_at=4)
+        out = self.upload(b"x" * 500, dev)
+        self.assertIn("--- reply fs upload /apps/a/app.elf err", out)
+        self.assertEqual(dev.n, 4, "nothing after the refusal")
+        dev = FsDev()
+        out = self.upload(None, dev)
+        self.assertIn("--- got fs err reason=no_upload_file", out)
+        self.assertEqual(dev.written, b"")
+
+    def test_the_storage_words_have_their_own_grammar(self):
+        for ok in ("fs check", "fs check deep", "fs format foreign", "fs format ok", "fs abort",
+                   "fs sum /apps/a.b-c/app.elf", "fs upload /data/x/f_1"):
+            self.assertTrue(capture.word_ok(ok), ok)
+        for bad in ("fs", "fs format", "fs format all", "fs put 1 /a", "fs data AAAA", "fs sum a", "fs sum /",
+                    "fs sum /a/../b", "fs sum /a//b", "fs sum /A", "fs sum /a b", "fs sum /a;b", "fs upload /" + "a" * 80,
+                    "ver;fs format ok", "fs check now"):
+            self.assertFalse(capture.word_ok(bad), bad)
+        self.assertFalse(capture.retry_ok("fs format ok"))
+        self.assertEqual(capture.c6_wait("fs format ok", 3), 600)
+        self.assertEqual(capture.c6_wait("fs check", 3), 3)
+        reply = capture.Reply("fs sum /a")
+        self.assertIsNone(reply.feed("fs put ok len=1 crc=0"), "another job's late line is not the reply")
+        self.assertIsNone(reply.feed("fs-svc: card present=1"))
+        self.assertEqual(reply.feed("fs sum err errno=-2 "), "err")
 
 
 if __name__ == "__main__":

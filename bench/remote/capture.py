@@ -48,6 +48,8 @@ gone (Ctrl-C, a lost ssh link), and the run ends at once, closing the port, inst
 Exit: 0 END seen (or followed to the limit), 3 no END within secs, 4 not an ESP32-P4, 5 no banner within boot_secs,
 6 the caller went away (stdin EOF), 2 usage. The only esptool calls are detect_chip, load_ram and hard_reset (lichen-bench's tests pin that).
 """
+import base64
+import hashlib
 import os
 import re
 import select
@@ -66,6 +68,53 @@ READY = re.compile(rb"(^|[\r\n])" + STAMP + rb"kernel ready")
 # words of [a-z0-9] joined by single spaces, 1..32 bytes (review-674 L2: no blank, leading or trailing space)
 WORD = re.compile(r"(?=.{1,32}$)[a-z0-9]+( [a-z0-9]+)*")
 MAX_WORDS = 16
+# The storage words (#836, remote.rs fs_word_ok: keep both equal): their paths need their own exact grammar.
+FS_PATH = r"(?=.{1,80}$)(?:/(?!\.{1,2}(?:/|$))[a-z0-9._-]+)+"
+FS_PATH_RE = re.compile(FS_PATH)
+FS_WORD = re.compile(r"fs (check( deep)?|format (blank|foreign|corrupt|ok)|abort|(sum|upload) [^ ]+)")
+# `fs upload <path>` is the helper's own word: the file lichen-bench put at UPLOAD goes out as these console lines.
+UPLOAD = os.path.expanduser("~/badge/v3/upload.bin")
+UPLOAD_MAX = 512 * 1024  # the kernel's staging block (remote.rs UPLOAD_MAX)
+UPLOAD_CHUNK = 66  # kcore fscmd DATA_MAX: a full data line is the console's 96 bytes
+UPLOAD_LINE = re.compile(r"fs (abort|put [0-9]{1,7} /[a-z0-9._/-]+|data [A-Za-z0-9+/]{2,88}={0,2}|commit [0-9a-f]{64})")
+# a storage word's own deadline, whatever the reply timeout (remote.rs fs_secs)
+FS_SECS = 600
+
+
+def word_ok(w):
+    """A console word that may be sent: the storage words by their grammar, every other by WORD."""
+    if w.split(" ", 1)[0] != "fs":
+        return WORD.fullmatch(w) is not None
+    m = FS_WORD.fullmatch(w)
+    if m is None:
+        return False
+    return not w.startswith(("fs sum ", "fs upload ")) or FS_PATH_RE.fullmatch(w.split(" ", 2)[2]) is not None
+
+
+def fs_secs(word):
+    return FS_SECS if word.startswith(("fs format ", "fs upload ", "fs check deep")) else 0
+
+
+def upload_steps(data, path):
+    """[(console line, the one reply that lets the next go)] of one upload of `data` to `path`."""
+    steps = [("fs abort", "fs abort ok"), (f"fs put {len(data)} {path}", f"fs put ready len={len(data)}")]
+    for at in range(0, len(data), UPLOAD_CHUNK):
+        part = data[at:at + UPLOAD_CHUNK]
+        steps.append(("fs data " + base64.b64encode(part).decode("ascii"), f"fs data ok off={at + len(part)}"))
+    steps.append(("fs commit " + hashlib.sha256(data).hexdigest(), f"fs commit ok len={len(data)}"))
+    return steps
+
+
+def take_upload(path=None):
+    """The file to upload, or None. It is removed once read: a later run never sends an earlier run's file."""
+    path = path or UPLOAD
+    try:
+        with open(path, "rb") as f:
+            data = f.read(UPLOAD_MAX + 1)
+        os.remove(path)
+    except OSError:
+        return None
+    return data if 0 < len(data) <= UPLOAD_MAX else None
 # Pacing words (#816): host-side only, never written to the UART. `wait <s>` holds the next word <s> seconds after the
 # reply before it; `until <text>` holds it until <text> has been printed since the chunk the previous word was
 # answered in (its reply_secs bound: a timeout writes nothing after it, like a silent word). The text is printed log
@@ -113,7 +162,7 @@ def split_send(argv):
     if len(rest) < 2 or not rest[0].isdigit() or not 1 <= int(rest[0]) <= 60:
         return None
     words = rest[1:]
-    if len(words) > MAX_WORDS or not all(pace_ok(w) if is_pace(w) else WORD.fullmatch(w) for w in words):
+    if len(words) > MAX_WORDS or not all(pace_ok(w) if is_pace(w) else word_ok(w) for w in words):
         return None
     return fixed, (int(rest[0]), words)
 
@@ -140,14 +189,14 @@ SCHEMA = {
 KV = re.compile(r"(\w+)=(\S*)")
 # commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
 # dev commands (#732) are never written twice either
-NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting"}
+NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "fs"}
 
 # The dev images' own words (#794 c6-link-bench, #797 svc-kill; #809): no ok/err grammar, one reply line each. A
 # `c6link <sub> ...` word is answered by the line `c6link <sub> ...` (or `c6link err ...`), a `svckill <n>` by the
 # line `svckill service=...`; `c6link ev=...` events and every other line are not a reply. An `err` token ends it as err.
 # The sys-dev words (#844) likewise: `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`,
 # and a word the console cannot parse `err reason=<x>`.
-LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting"}
+LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "fs"}
 SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting "}
 LINE_ERR = re.compile(r"(^| )err[ =]")
 
@@ -187,8 +236,8 @@ def is_c6(word):
 
 
 def c6_wait(word, reply_secs):
-    """How long a word waits for its reply: reply_secs, or a c6 word's own deadline when that is longer."""
-    return max(reply_secs, C6_SECS.get(word, 0)) if is_c6(word) else reply_secs
+    """How long a word waits for its reply: reply_secs, or a c6 or storage word's own deadline when that is longer."""
+    return max(reply_secs, C6_SECS.get(word, 0)) if is_c6(word) else max(reply_secs, fs_secs(word))
 
 
 def retry_ok(word):
@@ -216,7 +265,10 @@ class Reply:
         self.c6 = is_c6(word)
         self.lines = []
         parts = word.split(" ")
-        if parts[0] in SYSDEV_PREFIX:
+        if parts[0] == "fs":
+            # `fs <verb> ok|err ...` once fs is done, or `fs err reason=<x>` at once
+            self.line_prefixes = (f"fs {parts[1] if len(parts) > 1 else ''} ", "fs err ", "err reason=")
+        elif parts[0] in SYSDEV_PREFIX:
             self.line_prefixes = (SYSDEV_PREFIX[parts[0]], "err reason=")
         elif parts[0] == "svckill":
             self.line_prefixes = ("svckill service=",)
@@ -286,6 +338,7 @@ class Sender:
         self.tries, self.reply, self.drain_until, self.sent_at = 0, None, None, 0.0
         self.prior_term = None  # the SIGHUP/SIGTERM handlers to give back after a c6 write
         self.all, self.chunk_from, self.pace, self.sent = bytearray(), 0, None, False  # pacing (#816)
+        self.upload, self.upload_at = None, 0  # an `fs upload` word's lines and where they are (#836)
 
     @property
     def done(self):
@@ -295,7 +348,7 @@ class Sender:
         self.out(("\n--- " + text + "\n").encode())
 
     def write(self, word, how):
-        if not WORD.fullmatch(word):  # checked at parse time too: nothing else ever reaches the UART
+        if not word_ok(word) or word.startswith("fs upload "):  # checked at parse time too: nothing else ever goes out
             raise ValueError("not a send word")
         self.note(f"{how} {word}")
         # the deadline first, then the write: a SIGTERM landing between them must find hold() already set (#733)
@@ -317,7 +370,52 @@ class Sender:
             self.start_pace(word)
             return
         self.cur, self.tries, self.sent = word, 1, True
-        self.write(word, "send")
+        if word.startswith("fs upload "):
+            self.start_upload(word)
+        else:
+            self.write(word, "send")
+
+    def start_upload(self, word):
+        self.note(f"send {word}")
+        self.reply, self.line = Reply(word), b""
+        data = take_upload()
+        if data is None:
+            self.reply.lines.append("fs err reason=no_upload_file")
+            self.finish("err")
+            return
+        self.note(f"upload {len(data)} bytes sha256 {hashlib.sha256(data).hexdigest()}")
+        self.upload, self.upload_at = upload_steps(data, word.split(" ", 2)[2]), 0
+        self.write_step()
+
+    def write_step(self):
+        line = self.upload[self.upload_at][0]
+        if not UPLOAD_LINE.fullmatch(line):
+            raise ValueError("not an upload line")
+        self.deadline = self.clock() + self.reply_secs
+        self.ser.write(line.encode("ascii") + b"\r\n")
+
+    def step_upload(self, lines):
+        """The upload's replies: the next line on the expected one, an end on a refusal or on silence."""
+        for text in lines:
+            if text == self.upload[self.upload_at][1]:
+                self.upload_at += 1
+                if self.upload_at == len(self.upload):
+                    return self.end_upload(text, "ok")
+                if self.upload_at % 256 == 0:
+                    self.note(f"upload line {self.upload_at} of {len(self.upload)}")
+                return self.write_step()
+            # the console said no (an abort with a job running too): the upload ends here
+            if text.startswith(("fs err ", "fs put err ")):
+                return self.end_upload(text, "err")
+        if self.clock() >= self.deadline:
+            self.note(f"upload stopped at line {self.upload_at} of {len(self.upload)}")
+            self.upload = None
+            self.finish("no_reply")
+
+    def end_upload(self, text, how):
+        self.upload = None
+        self.reply.lines.append(text)
+        self.finish(how)
 
     def start_pace(self, word):
         if not pace_ok(word):
@@ -398,6 +496,9 @@ class Sender:
                 self.send_next()
             return
         *lines, self.line = (self.line + chunk).split(b"\n")
+        if self.upload is not None:
+            self.step_upload([raw.rstrip(b"\r").decode("ascii", "replace").strip() for raw in lines])
+            return
         for raw in lines:
             text = raw.rstrip(b"\r").decode("ascii", "replace").strip()
             if self.hold() is not None and text.split(" ", 1)[0] in ("c6prog", "c6retry"):

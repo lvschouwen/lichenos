@@ -8,6 +8,8 @@
 //! Replies, one line each: `setting get key=<k> caps=<hex> value=<v>`, `setting set key=<k> caps=<hex> ok`, or
 //! `setting <verb> key=<k> caps=<hex> err=<errno>` (EPERM -1, ENOENT -2, EROFS -30, ...).
 //!
+//! #836: `fs ...` is the storage dev words (`prod::jobs`, `lichen_kcore::fscmd`): check, format, upload.
+//!
 //! #844: `key <key> [down|up|tap]` and `keys <key>...` (`lichen_kcore::keycmd`) inject key events into the input service
 //! as if from the keyboard, origin Injected (never a hand-only consumer): reply `key ok n=<edges>` or `key err
 //! reason=<r>`. `power off|reboot` book a POWER request. The first pass prints `sysdev: console ready` (preceded at boot
@@ -79,7 +81,9 @@ pub fn console_poll() {
                 crate::diag::line(Err(e.reason()));
                 continue;
             }
-            Feed::Line(l) if setcmd::is_setting(l) || setcmd::is_power(l) || keycmd::is_key(l) => {
+            Feed::Line(l)
+                if setcmd::is_setting(l) || setcmd::is_power(l) || keycmd::is_key(l) || l.starts_with("fs ") =>
+            {
                 line[..l.len()].copy_from_slice(l.as_bytes());
                 l.len()
             }
@@ -112,6 +116,9 @@ fn command(line: &str) {
     if keycmd::is_key(line) {
         return key(line);
     }
+    if line.starts_with("fs ") {
+        return fs(line);
+    }
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,
         Err(reason) => {
@@ -141,6 +148,18 @@ fn command(line: &str) {
         },
         SvcOut::Fail(e) => kreplyln!("setting {verb} key={key} caps={caps:#x} err={e}"),
         SvcOut::Hold => kreplyln!("setting {verb} key={key} caps={caps:#x} err=held"),
+    }
+}
+
+/// One storage line (#836): `prod::jobs`, in an image that has the card.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn fs(line: &str) {
+    #[cfg(feature = "blk")]
+    crate::prod::jobs::command(line);
+    #[cfg(not(feature = "blk"))]
+    {
+        let _ = line;
+        kreplyln!("fs err reason=nocard");
     }
 }
 

@@ -37,6 +37,35 @@ pub mod op {
     pub const WRITE: u16 = 3;
     pub const FLUSH: u16 = 4;
     pub const RESET: u16 = 5;
+    /// The storage job the kernel has for fs, if any (#836). ENOTSUP from a kernel with no job source.
+    pub const JOB: u16 = 6;
+    /// A slice of the data staged with a `Put` job.
+    pub const JOB_READ: u16 = 7;
+    /// The taken job is finished; the kernel reports the status and text.
+    pub const JOB_DONE: u16 = 8;
+}
+
+/// Most bytes one JOB_READ answers.
+pub const JOB_DATA_MAX: usize = 224;
+/// Longest path of a job, in bytes.
+pub const JOB_PATH_MAX: usize = 80;
+/// Longest report line of JOB_DONE, in bytes.
+pub const JOB_TEXT_MAX: usize = 160;
+
+wire_enum! {
+    /// What the kernel asks of fs. `arg` of the JOB reply: see each.
+    pub enum Job {
+        /// Nothing to do.
+        None = 0,
+        /// Report the volume; `arg` 1: read every file through.
+        Check = 1,
+        /// Format the card; `arg` is the `svc::fs::Volume` the request names.
+        Format = 2,
+        /// Write the staged data, `arg` bytes, to `path`.
+        Put = 3,
+        /// Report the length and CRC-32 of `path`.
+        Sum = 4,
+    }
 }
 
 wire_enum! {
@@ -89,6 +118,16 @@ pub enum Request<'a> {
     Reset {
         generation: u32,
     },
+    Job,
+    /// Up to `JOB_DATA_MAX` bytes of the staged data from `offset`.
+    JobRead {
+        offset: u32,
+    },
+    /// `status`: 0 or a negative errno.
+    JobDone {
+        status: i32,
+        text: &'a str,
+    },
 }
 
 impl Request<'_> {
@@ -99,6 +138,9 @@ impl Request<'_> {
             Request::Write { .. } => op::WRITE,
             Request::Flush { .. } => op::FLUSH,
             Request::Reset { .. } => op::RESET,
+            Request::Job => op::JOB,
+            Request::JobRead { .. } => op::JOB_READ,
+            Request::JobDone { .. } => op::JOB_DONE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -121,6 +163,12 @@ impl Request<'_> {
                 w.raw(data)
             }
             Request::Flush { generation } | Request::Reset { generation } => w.u32(generation),
+            Request::Job => Ok(()),
+            Request::JobRead { offset } => w.u32(offset),
+            Request::JobDone { status, text } => {
+                w.i32(status)?;
+                w.str(text, JOB_TEXT_MAX)
+            }
         }
     }
 }
@@ -149,6 +197,9 @@ impl<'a> Request<'a> {
             }
             op::FLUSH => Request::Flush { generation: r.u32()? },
             op::RESET => Request::Reset { generation: r.u32()? },
+            op::JOB => Request::Job,
+            op::JOB_READ => Request::JobRead { offset: r.u32()? },
+            op::JOB_DONE => Request::JobDone { status: r.i32()?, text: r.str(JOB_TEXT_MAX)? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -166,6 +217,16 @@ pub enum Reply<'a> {
     Written,
     Flushed,
     Reset,
+    Job {
+        kind: Job,
+        arg: u32,
+        path: &'a str,
+    },
+    /// Fewer bytes than `JOB_DATA_MAX` at the end of the data, none past it.
+    JobData {
+        data: &'a [u8],
+    },
+    JobDone,
 }
 
 impl Reply<'_> {
@@ -176,6 +237,9 @@ impl Reply<'_> {
             Reply::Written => op::WRITE,
             Reply::Flushed => op::FLUSH,
             Reply::Reset => op::RESET,
+            Reply::Job { .. } => op::JOB,
+            Reply::JobData { .. } => op::JOB_READ,
+            Reply::JobDone => op::JOB_DONE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -188,7 +252,13 @@ impl Reply<'_> {
             }
             Reply::Part { data } if data.len() == PART_BYTES => w.raw(data),
             Reply::Part { .. } => Err(WireError::BadValue),
-            Reply::Written | Reply::Flushed | Reply::Reset => Ok(()),
+            Reply::Written | Reply::Flushed | Reply::Reset | Reply::JobDone => Ok(()),
+            Reply::Job { kind, arg, path } => {
+                kind.put(w)?;
+                w.u32(arg)?;
+                w.str(path, JOB_PATH_MAX)
+            }
+            Reply::JobData { data } => w.bytes(data, JOB_DATA_MAX),
         }
     }
 }
@@ -204,6 +274,9 @@ impl<'a> Reply<'a> {
             op::WRITE => Reply::Written,
             op::FLUSH => Reply::Flushed,
             op::RESET => Reply::Reset,
+            op::JOB => Reply::Job { kind: Job::get(r)?, arg: r.u32()?, path: r.str(JOB_PATH_MAX)? },
+            op::JOB_READ => Reply::JobData { data: r.bytes(JOB_DATA_MAX)? },
+            op::JOB_DONE => Reply::JobDone,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -228,9 +301,12 @@ mod tests {
                 Request::Write { generation: 2, lba: 99, part: 3, data: &DATA },
                 Request::Flush { generation: 3 },
                 Request::Reset { generation: 4 },
+                Request::Job,
+                Request::JobRead { offset: 448 },
+                Request::JobDone { status: -28, text: "full" },
             ]
         );
-        assert!((op::INFO..=op::RESET).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_DONE).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -244,9 +320,12 @@ mod tests {
                 Reply::Written,
                 Reply::Flushed,
                 Reply::Reset,
+                Reply::Job { kind: Job::Put, arg: 12, path: "/apps/a/app.elf" },
+                Reply::JobData { data: b"abc" },
+                Reply::JobDone,
             ]
         );
-        assert!((op::INFO..=op::RESET).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_DONE).all(|o| ops[o as usize]));
     }
 
     #[test]

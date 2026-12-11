@@ -8,6 +8,8 @@
 //! - It starts and stays up with no card, a bad card or no block service at all: it answers ENODEV or EIO per request.
 //!   Nothing here exits on a card's account, so the health window (#783) sees a running service whatever the card does.
 //! - Clients are told apart by the kernel-attested IPC badge and `recv::SYSTEM`, never by anything in a message.
+//! - Between requests it asks the kernel for a storage job (#836: format, check, upload); a kernel with no job source
+//!   (prod today) says so once and is not asked again.
 #![no_std]
 #![no_main]
 
@@ -23,7 +25,7 @@ use core::cell::{Cell, RefCell, UnsafeCell};
 use core::mem::MaybeUninit;
 use lichen_abi as abi;
 use lichen_fs::blkclient::{BlkClient, BlkMedium, Shared, Transport};
-use lichen_fs::server::{CardState, Medium, Peer, Server, SystemOnly};
+use lichen_fs::server::{CardState, Medium, Peer, Server, SystemOnly, CARD_LAYOUT};
 use lichen_fs::{HybridBackend, HybridToken};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
@@ -38,6 +40,8 @@ static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).
 const BLK_TIMEOUT_US: usize = 2_500_000;
 /// How long the serve loop waits for a request before it looks at the card again (microseconds).
 const IDLE_WAIT_US: usize = 1_000_000;
+/// How often the kernel is asked for a storage job, and so the serve loop's wait while it has a job source.
+const JOB_POLL_US: usize = 200_000;
 /// IPC_REPLY attempts while core 1's mailbox to the router is full.
 const REPLY_TRIES: usize = 8;
 /// Files open at once over all clients (lichen-fs slots; v2 gave each app 4, #535).
@@ -169,6 +173,33 @@ fn reply(r: &mut IpcDesc) {
     }
 }
 
+/// When to ask the kernel for a storage job again; `None`: it has no job source.
+struct Jobs(Option<u64>);
+
+impl Jobs {
+    /// Ask when due and do what comes: true after a job, which may have changed the volume.
+    fn poll(&mut self, srv: &mut Srv) -> bool {
+        let Some(due) = self.0 else { return false };
+        let now = abi::time_mono().unwrap_or(0);
+        if now < due {
+            return false;
+        }
+        let got = srv.serve_job(&CLIENT.0, &CARD_LAYOUT);
+        // from after the job, which can take minutes (a format of a large card)
+        let again = abi::time_mono().unwrap_or(0) + JOB_POLL_US as u64;
+        self.0 = (got != Err(abi::err::ENOTSUP)).then_some(again);
+        got == Ok(true)
+    }
+
+    fn wait_us(&self) -> usize {
+        if self.0.is_some() {
+            JOB_POLL_US
+        } else {
+            IDLE_WAIT_US
+        }
+    }
+}
+
 /// Log a card change once, with the stack's high-water mark (bench rows read it).
 fn watch(last: &mut Option<CardState>, srv: &mut Srv) {
     let now = srv.medium().card();
@@ -179,18 +210,20 @@ fn watch(last: &mut Option<CardState>, srv: &mut Srv) {
     // Mounting only reads: a blank, foreign or damaged card is named here and stays untouched (#836).
     let vol = if now.present { srv.probe() } else { srv.volume_state() };
     let (spare, used) = stack::spare();
+    say(format_args!(
+        "fs-svc: card present={} sectors={} gen={} wp={} volume={} stack_spare={spare} stack_used={used}\n",
+        now.present as u8,
+        now.sectors,
+        now.generation,
+        now.write_protected as u8,
+        vol.name()
+    ));
+}
+
+/// One log line.
+fn say(args: core::fmt::Arguments<'_>) {
     let mut l = abi::Line::new();
-    let _ = core::fmt::Write::write_fmt(
-        &mut l,
-        format_args!(
-            "fs-svc: card present={} sectors={} gen={} wp={} volume={} stack_spare={spare} stack_used={used}\n",
-            now.present as u8,
-            now.sectors,
-            now.generation,
-            now.write_protected as u8,
-            vol.name()
-        ),
-    );
+    let _ = core::fmt::Write::write_fmt(&mut l, args);
     abi::write(l.as_str());
 }
 
@@ -207,22 +240,23 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     };
     let mut buf = [0u8; MSG_MAX];
     let mut last = None;
+    let mut jobs = Jobs(Some(0));
     #[cfg(feature = "selftest")]
     let mut tested = false;
     #[cfg(feature = "benchfmt")]
     let mut provisioned = false;
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, IDLE_WAIT_US) == 0 {
+        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, jobs.wait_us()) == 0 {
             serve(srv, &d, &mut buf);
         } else if idle_step(srv) {
             let (spare, used) = stack::spare();
-            let mut l = abi::Line::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut l,
-                format_args!("fs-svc: idle step stack_spare={spare} stack_used={used}\n"),
-            );
-            abi::write(l.as_str());
+            say(format_args!("fs-svc: idle step stack_spare={spare} stack_used={used}\n"));
+        }
+        if jobs.poll(srv) {
+            last = None; // the card line again, with the volume as the job left it
+            let (spare, used) = stack::spare();
+            say(format_args!("fs-svc: job done stack_spare={spare} stack_used={used}\n"));
         }
         watch(&mut last, srv);
         // bench only (sd-image kernel): a blank RAM disk gets the hybrid layout once, then the idle step is timed

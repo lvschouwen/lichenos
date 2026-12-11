@@ -1,6 +1,8 @@
 use super::*;
+use crate::ingress::Ingress;
 use lichen_abi::msg::encode;
 extern crate std;
+use std::string::String;
 use std::vec::Vec;
 
 const FS: u32 = 42;
@@ -16,6 +18,10 @@ struct Fake {
     io: u32,
     reprobes: u32,
     now: u64,
+    /// the storage job slot (a dev kernel), what was reported and the jobs that were lost
+    jobs: Option<(Ingress, Vec<u8>)>,
+    reports: Vec<(Job, i32, String)>,
+    lost: Vec<Job>,
 }
 
 impl Fake {
@@ -32,6 +38,9 @@ impl Fake {
             io: 0,
             reprobes: 0,
             now: 0,
+            jobs: None,
+            reports: Vec::new(),
+            lost: Vec::new(),
         }
     }
 }
@@ -75,6 +84,15 @@ impl Host for Fake {
     }
     fn now_ms(&self) -> u64 {
         self.now
+    }
+    fn jobs(&mut self) -> Option<(&mut Ingress, &[u8])> {
+        self.jobs.as_mut().map(|(q, s)| (q, s.as_slice()))
+    }
+    fn job_report(&mut self, job: Job, status: i32, text: &str) {
+        self.reports.push((job, status, text.into()));
+    }
+    fn job_lost(&mut self, job: Job) {
+        self.lost.push(job);
     }
 }
 
@@ -387,4 +405,57 @@ fn only_a_transfer_on_a_ready_card_counts_as_touching_the_medium() {
     call(&mut s, FS, &read).unwrap();
     assert!(s.take_touched());
     assert!(!s.take_touched(), "taken once");
+}
+
+fn job_of(m: &[u8]) -> (Job, u32, String) {
+    match decode::<Reply>(m).unwrap().1.unwrap() {
+        Reply::Job { kind, arg, path } => (kind, arg, path.into()),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn a_kernel_without_a_job_source_says_so() {
+    let mut s = svc();
+    for req in [Request::Job, Request::JobRead { offset: 0 }, Request::JobDone { status: 0, text: "ok" }] {
+        assert_eq!(call(&mut s, FS, &req).unwrap_err(), err::ENOTSUP);
+    }
+}
+
+#[test]
+fn fs_takes_a_job_reads_its_data_and_reports_it() {
+    let mut s = svc();
+    let mut q = Ingress::new();
+    let mut staging = std::vec![0u8; 512];
+    q.begin_put(300, staging.len(), "/apps/a/app.elf").unwrap();
+    q.push(&mut staging, &[7; 300]).unwrap();
+    q.commit(&staging, &[1; 32], |_| [1; 32]).unwrap();
+    s.host().jobs = Some((q, staging));
+    assert_eq!(call(&mut s, FS + 1, &Request::Job).unwrap_err(), err::EPERM);
+    let job = job_of(&call(&mut s, FS, &Request::Job).unwrap());
+    assert_eq!(job, (Job::Put, 300, "/apps/a/app.elf".into()));
+    let data = |m: Vec<u8>| match decode::<Reply>(&m).unwrap().1.unwrap() {
+        Reply::JobData { data } => data.to_vec(),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(data(call(&mut s, FS, &Request::JobRead { offset: 0 }).unwrap()), [7; 224]);
+    assert_eq!(data(call(&mut s, FS, &Request::JobRead { offset: 224 }).unwrap()), [7; 76]);
+    call(&mut s, FS, &Request::JobDone { status: -28, text: "full" }).unwrap();
+    assert_eq!(s.host().reports, [(Job::Put, -28, "full".into())]);
+    assert_eq!(call(&mut s, FS, &Request::JobDone { status: 0, text: "" }).unwrap_err(), err::ENOENT);
+    assert_eq!(job_of(&call(&mut s, FS, &Request::Job).unwrap()).0, Job::None);
+    assert!(!s.take_touched(), "a job is not contact with the medium");
+}
+
+#[test]
+fn a_job_of_an_fs_life_that_ends_is_lost_not_handed_on() {
+    let mut s = svc();
+    let mut q = Ingress::new();
+    q.request(Job::Check, 0, "").unwrap();
+    s.host().jobs = Some((q, Vec::new()));
+    call(&mut s, FS, &Request::Job).unwrap();
+    s.closed(id::BLK, &conn(FS + 1));
+    assert!(s.host().lost.is_empty());
+    s.closed(id::BLK, &conn(FS));
+    assert_eq!(s.host().lost, [Job::Check]);
 }

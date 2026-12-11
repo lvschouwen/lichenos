@@ -31,6 +31,10 @@ pub mod op {
     pub const CARD: u16 = 12;
     /// Flush the volume's pending writes to the card (additive, #631: a power-off syncs first).
     pub const SYNC: u16 = 13;
+    /// Format the card (#836). A kernel-attested system peer only, and only the volume state it names is destroyed.
+    pub const PROVISION: u16 = 14;
+    /// Walk the volume read-only and report (#836). A kernel-attested system peer only.
+    pub const CHECK: u16 = 15;
 }
 
 /// OPEN's flags (u32); other bits are refused.
@@ -58,6 +62,32 @@ wire_enum! {
         File = 1,
         Dir = 2,
     }
+}
+
+wire_enum! {
+    /// What is on the card, as CHECK reports it and PROVISION names it.
+    pub enum Volume {
+        /// All-zero first sector.
+        Blank = 1,
+        /// Data of another format.
+        Foreign = 2,
+        /// Looks like ours but is damaged.
+        Corrupt = 3,
+        /// Mounted.
+        Ok = 4,
+        /// The device failed during the mount: never formatted.
+        Failed = 5,
+    }
+}
+
+/// CHECK's answer. Wire: state u8, dirs u32, files u32, bytes u64, errors u32 (the counts are 0 unless `Ok`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub state: Volume,
+    pub dirs: u32,
+    pub files: u32,
+    pub bytes: u64,
+    pub errors: u32,
 }
 
 /// STAT's answer. Wire: kind u8, size u64, mtime u64 (seconds since 1970, 0 when unknown).
@@ -157,6 +187,14 @@ pub enum Request<'a> {
     Card,
     /// Make every write so far durable (needs a write-capable connection).
     Sync,
+    /// Destroy the volume that is `expect` and lay the card out afresh.
+    Provision {
+        expect: Volume,
+    },
+    /// `deep` reads every file through.
+    Check {
+        deep: bool,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -175,6 +213,8 @@ impl<'a> Request<'a> {
             Request::StatFs { .. } => op::STATFS,
             Request::Card => op::CARD,
             Request::Sync => op::SYNC,
+            Request::Provision { .. } => op::PROVISION,
+            Request::Check { .. } => op::CHECK,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -208,6 +248,8 @@ impl<'a> Request<'a> {
                 w.str(to, PATH_MAX)
             }
             Request::Card | Request::Sync => Ok(()),
+            Request::Provision { expect } => expect.put(w),
+            Request::Check { deep } => w.bool(deep),
         }
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
@@ -232,6 +274,8 @@ impl<'a> Request<'a> {
             op::STATFS => Request::StatFs { path: r.str(PATH_MAX)? },
             op::CARD => Request::Card,
             op::SYNC => Request::Sync,
+            op::PROVISION => Request::Provision { expect: Volume::get(r)? },
+            op::CHECK => Request::Check { deep: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -264,6 +308,8 @@ pub enum Reply<'a> {
     StatFs(FsStat),
     Card(Card),
     Synced,
+    Provisioned,
+    Checked(Checked),
 }
 
 impl<'a> Reply<'a> {
@@ -282,12 +328,23 @@ impl<'a> Reply<'a> {
             Reply::StatFs(_) => op::STATFS,
             Reply::Card(_) => op::CARD,
             Reply::Synced => op::SYNC,
+            Reply::Provisioned => op::PROVISION,
+            Reply::Checked(_) => op::CHECK,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::Opened { file } => w.u32(file),
-            Reply::Closed | Reply::Made | Reply::Renamed | Reply::Removed | Reply::Synced => Ok(()),
+            Reply::Closed | Reply::Made | Reply::Renamed | Reply::Removed | Reply::Synced | Reply::Provisioned => {
+                Ok(())
+            }
+            Reply::Checked(c) => {
+                c.state.put(w)?;
+                w.u32(c.dirs)?;
+                w.u32(c.files)?;
+                w.u64(c.bytes)?;
+                w.u32(c.errors)
+            }
             Reply::Data { data } => w.bytes(data, IO_MAX),
             Reply::Written { len } => {
                 if len as usize > IO_MAX {
@@ -349,6 +406,14 @@ impl<'a> Reply<'a> {
             op::RENAME => Reply::Renamed,
             op::REMOVE => Reply::Removed,
             op::SYNC => Reply::Synced,
+            op::PROVISION => Reply::Provisioned,
+            op::CHECK => Reply::Checked(Checked {
+                state: Volume::get(r)?,
+                dirs: r.u32()?,
+                files: r.u32()?,
+                bytes: r.u64()?,
+                errors: r.u32()?,
+            }),
             op::STATFS => Reply::StatFs(FsStat { block_size: r.u32()?, blocks: r.u64()?, free: r.u64()? }),
             op::CARD => {
                 Reply::Card(Card { present: r.bool()?, mounted: r.bool()?, read_only: r.bool()?, capacity: r.u64()? })
@@ -368,8 +433,11 @@ mod tests {
 
     const LONG: &str = "/sd/apps/a-rather-long-directory-name/with-another-level/and-a-file-name-that-fills-the-limit-xxxxxxxxxxxxxxxxxxxxxx";
 
-    fn requests() -> [Request<'static>; 13] {
+    fn requests() -> [Request<'static>; 16] {
         [
+            Request::Sync,
+            Request::Provision { expect: Volume::Foreign },
+            Request::Check { deep: true },
             Request::Open { path: "/sd/notes.txt", flags: open::READ | open::WRITE | open::CREATE },
             Request::Close { file: 3 },
             Request::Read { file: 3, len: IO_MAX as u16 },
@@ -386,8 +454,10 @@ mod tests {
         ]
     }
 
-    fn replies() -> [Reply<'static>; 14] {
+    fn replies() -> [Reply<'static>; 16] {
         [
+            Reply::Provisioned,
+            Reply::Checked(Checked { state: Volume::Ok, dirs: 3, files: 1, bytes: 9, errors: 0 }),
             Reply::Opened { file: 7 },
             Reply::Closed,
             Reply::Data { data: b"hello" },
@@ -408,13 +478,13 @@ mod tests {
     #[test]
     fn fuzz_requests() {
         let ops = check_payload!(Request, &requests());
-        assert!((op::OPEN..=op::CARD).all(|o| ops[o as usize]), "every op has a sample");
+        assert!((op::OPEN..=op::CHECK).all(|o| ops[o as usize]), "every op has a sample");
     }
 
     #[test]
     fn fuzz_replies() {
         let ops = check_payload!(Reply, &replies());
-        assert!((op::OPEN..=op::CARD).all(|o| ops[o as usize]), "every op has a sample");
+        assert!((op::OPEN..=op::CHECK).all(|o| ops[o as usize]), "every op has a sample");
     }
 
     #[test]

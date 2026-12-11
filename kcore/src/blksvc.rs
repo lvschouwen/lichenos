@@ -14,12 +14,16 @@
 //!   transfer answers EIO at once, with no hardware access, until a RESET probes the card again. RESET is allowed only in
 //!   `Failed`, at most once per `RESET_MIN_MS` and `RESET_MAX` times per boot (the rev-630 L5 rate limit), so a dead card
 //!   costs the serve loop at most `FAULT_LIMIT` stalls per reset, a few resets a minute at worst.
+//! - **Storage jobs (#836):** the kernel cannot call a U-mode service, so fs asks here for what the kernel wants of it
+//!   (JOB, JOB_READ, JOB_DONE over `crate::ingress`). Only a kernel with a job source answers (`Host::jobs`); the rest
+//!   say ENOTSUP, and fs stops asking. The jobs touch no hardware here and say nothing about the medium (#831).
 //! - **No card is a state, not an error of the service:** INFO says `Absent`, transfers answer ENODEV, and the kernel's
 //!   own probe goes on retrying. Nothing here depends on a card being present, so the boot and GOOD never do either.
+use crate::ingress::Ingress;
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at};
-use lichen_abi::svc::blk::{Info, Reply, Request, State, ESTALE, PARTS, PART_BYTES, SECTOR};
+use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, ESTALE, PARTS, PART_BYTES, SECTOR};
 use lichen_abi::svc::id;
 use lichen_abi::wire::WireError;
 
@@ -54,6 +58,14 @@ pub trait Host {
     fn reprobe(&mut self);
     /// Milliseconds on a clock that only moves forward.
     fn now_ms(&self) -> u64;
+    /// The storage job slot and its staging memory; None where the kernel has no job source.
+    fn jobs(&mut self) -> Option<(&mut Ingress, &[u8])> {
+        None
+    }
+    /// fs finished `job` (status 0 or an errno, and its report line): the kernel tells whoever asked.
+    fn job_report(&mut self, _job: Job, _status: i32, _text: &str) {}
+    /// The fs life that had taken `job` is gone.
+    fn job_lost(&mut self, _job: Job) {}
 }
 
 /// What `Host::buffer` holds.
@@ -181,6 +193,29 @@ impl<H: Host> BlkSvc<H> {
         Ok(Reply::Written)
     }
 
+    /// One of the job ops, answered into `buf` (whose request, `req`, is dead by the time the answer is written).
+    fn job_call(&mut self, req: Request<'_>, h: lichen_abi::msg::Header, buf: &mut [u8; MSG_MAX]) -> SvcOut {
+        let r =
+            match req {
+                Request::Job => self.host.jobs().ok_or(err::ENOTSUP).map(|(q, _)| {
+                    let (kind, arg, path) = q.take();
+                    reply(&Reply::Job { kind, arg, path }, h, buf)
+                }),
+                Request::JobRead { offset } => self.host.jobs().ok_or(err::ENOTSUP).and_then(|(q, staging)| {
+                    q.read(staging, offset).map(|data| reply(&Reply::JobData { data }, h, buf))
+                }),
+                _ => Err(err::EINVAL),
+            };
+        r.unwrap_or_else(SvcOut::Fail)
+    }
+
+    /// JOB_DONE: `text` borrows the request, so it is reported before the reply is written over it.
+    fn job_done(&mut self, status: i32, text: &str) -> Result<Reply<'static>, isize> {
+        let job = self.host.jobs().ok_or(err::ENOTSUP)?.0.done().ok_or(err::ENOENT)?;
+        self.host.job_report(job, status, text);
+        Ok(Reply::JobDone)
+    }
+
     fn reset(&mut self, generation: u32) -> Result<Reply<'static>, isize> {
         let i = self.host.card();
         // a card that is up (or coming up) needs no reset; one that is not there is probed by the kernel by itself
@@ -242,12 +277,20 @@ impl<H: Host> Services for BlkSvc<H> {
             Err(WireError::Version) => return SvcOut::Fail(err::ENOTSUP),
             _ => return SvcOut::Fail(err::EINVAL),
         };
+        // these two answer into `buf` themselves; rebuilt here so that nothing of the request is borrowed any more
+        match req {
+            Request::Job => return self.job_call(Request::Job, h, buf),
+            Request::JobRead { offset } => return self.job_call(Request::JobRead { offset }, h, buf),
+            _ => {}
+        }
         // A write's data borrows `buf`: it is copied into the host's staging buffer before the reply is written over it.
         let r = match req {
             Request::Info => Ok(Reply::Info(self.host.card())),
             Request::Flush { generation } => self.ready(generation).map(|_| Reply::Flushed),
             Request::Reset { generation } => self.reset(generation),
             Request::Write { generation, lba, part, data } => self.write(generation, lba, part, data),
+            Request::JobDone { status, text } => self.job_done(status, text),
+            Request::Job | Request::JobRead { .. } => Err(err::EINVAL),
             // the reply borrows the host's buffer, not `buf`: the request is dead by now
             Request::Read { generation, lba, part } => {
                 return match self.read(generation, lba, part) {
@@ -271,6 +314,9 @@ impl<H: Host> Services for BlkSvc<H> {
     fn closed(&mut self, _svc: u16, c: &ConnInfo) {
         if c.pid == self.owner {
             self.staged = Staged::Nothing;
+            if let Some(job) = self.host.jobs().and_then(|(q, _)| q.consumer_gone()) {
+                self.host.job_lost(job);
+            }
         }
     }
 

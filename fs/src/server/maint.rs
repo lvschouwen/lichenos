@@ -1,0 +1,310 @@
+//! Maintenance of the volume (#836): explicit provisioning, the read-only check, and data ingress (a staged file put
+//! into the volume). Only for a kernel-attested system peer (the fs protocol's PROVISION and CHECK) or for the kernel's
+//! own storage job (`blk` JOB); never the side effect of a mount or of a failed request.
+//!
+//! - **Provision** destroys the card, so the caller names the state it expects to destroy (`blank`, `foreign`,
+//!   `corrupt` or `ok`): a card that is something else answers EBUSY and is not touched. A card too small for the layout
+//!   or write protected is refused before a byte is written, and a device that failed during the mount is never
+//!   formatted.
+//! - **Put** never leaves a half file under the final name: the data goes to `<path>.new`, is flushed, renamed over the
+//!   old file (atomic on the LittleFS volume; FAT removes the old file first), and read back.
+use super::{errno, CardState, Medium, Peer, Policy, Server, VolumeState};
+use crate::path::MAX_PATH;
+use crate::{Backend, Capability, CheckReport, FsError, FsService, OpenMode, Rights};
+use lichen_abi::err;
+use lichen_abi::svc::fs::{Checked, Reply, Request, Volume};
+
+impl From<Volume> for VolumeState {
+    fn from(v: Volume) -> Self {
+        match v {
+            Volume::Blank => Self::Blank,
+            Volume::Foreign => Self::Foreign,
+            Volume::Corrupt => Self::Corrupt,
+            Volume::Ok => Self::Ok,
+            Volume::Failed => Self::Failed,
+        }
+    }
+}
+
+impl VolumeState {
+    /// The wire's name for it; None for a state with no card to describe.
+    pub const fn wire(self) -> Option<Volume> {
+        match self {
+            Self::Blank => Some(Volume::Blank),
+            Self::Foreign => Some(Volume::Foreign),
+            Self::Corrupt => Some(Volume::Corrupt),
+            Self::Ok => Some(Volume::Ok),
+            Self::Failed => Some(Volume::Failed),
+            Self::NoCard | Self::Unmounted => None,
+        }
+    }
+}
+
+/// How a card is split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardLayout {
+    /// Sectors of the LittleFS system partition.
+    pub sys_sectors: u64,
+    /// Cards with fewer sectors than this are refused.
+    pub min_sectors: u64,
+}
+
+/// The card's layout (owner 2026-12-10, #836): a 1 GiB system partition after the 1 MiB gap, FAT bulk on the rest, which
+/// must be 1 GiB at least.
+pub const CARD_LAYOUT: CardLayout = CardLayout { sys_sectors: 1 << 21, min_sectors: 2048 + (2 << 21) };
+
+/// Where a put's data comes from: `(offset, buf)`, answering the bytes written into `buf`.
+pub type Source<'a> = dyn FnMut(u64, &mut [u8]) -> Result<usize, isize> + 'a;
+
+/// What a put or a sum found in the file: its length and CRC-32 (IEEE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileSum {
+    pub len: u64,
+    pub crc: u32,
+}
+
+/// CRC-32 (IEEE 802.3), bit by bit: no table in a 128 KiB text window, and the card is slower than this.
+pub fn crc32(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// Bytes moved per step of a put or a sum (on the process's 4 KB stack).
+const CHUNK: usize = 224;
+/// The suffix of a put in progress; a leftover one after a power cut is overwritten by the next put.
+const PART: &str = ".new";
+
+impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev, Token = M::Token>>
+    Server<'m, M, P, FILES, B>
+{
+    /// PROVISION and CHECK on the wire: a kernel-attested system peer, whatever the policy would give it.
+    pub(super) fn maintain<'s>(&mut self, c: &Peer, req: Request<'_>) -> Result<Reply<'s>, isize> {
+        if !c.system {
+            return Err(err::EACCES);
+        }
+        match req {
+            Request::Provision { expect } => self.provision(expect.into(), &CARD_LAYOUT).map(|()| Reply::Provisioned),
+            Request::Check { deep } => {
+                let (state, report) = self.check(deep)?;
+                let r = report.unwrap_or_default();
+                Ok(Reply::Checked(Checked {
+                    state: state.wire().ok_or(err::ENODEV)?,
+                    dirs: r.dirs,
+                    files: r.files,
+                    bytes: r.bytes,
+                    errors: r.errors,
+                }))
+            }
+            _ => Err(err::ENOTSUP),
+        }
+    }
+
+    /// The card the mount is on, or none: a mount of an earlier card generation is dropped first.
+    fn current_card(&mut self) -> Result<CardState, isize> {
+        let card = self.medium.card();
+        if self.vol.is_some() && (!card.present || card.generation != self.mounted_gen) {
+            self.drop_mount();
+        }
+        if !card.present {
+            return Err(err::ENODEV);
+        }
+        Ok(card)
+    }
+
+    /// Formats the card with `layout`, when its volume is `expect` (see the module docs), and mounts it.
+    pub fn provision(&mut self, expect: VolumeState, layout: &CardLayout) -> Result<(), isize> {
+        let card = self.current_card()?;
+        if card.write_protected {
+            return Err(err::EROFS);
+        }
+        if card.sectors < layout.min_sectors {
+            return Err(err::ENOSPC);
+        }
+        let named =
+            matches!(expect, VolumeState::Blank | VolumeState::Foreign | VolumeState::Corrupt | VolumeState::Ok);
+        if !named || self.probe() != expect {
+            return Err(err::EBUSY);
+        }
+        self.drop_mount();
+        let (dev, token) = self.medium.attach().ok_or(err::ENODEV)?;
+        let done = B::provision(dev, layout.sys_sectors, token);
+        // whatever happened, the card is not what it was: look again
+        self.refused = None;
+        done.map_err(errno)?;
+        match self.probe() {
+            VolumeState::Ok => Ok(()),
+            _ => Err(err::EIO),
+        }
+    }
+
+    /// The volume's state and, when it mounts, what a read-only walk of it found (`deep` reads every file through).
+    pub fn check(&mut self, deep: bool) -> Result<(VolumeState, Option<CheckReport>), isize> {
+        self.current_card()?;
+        let state = self.probe();
+        let report = self.vol.as_mut().map(|v| v.check(deep));
+        Ok((state, report))
+    }
+
+    /// Runs `f` on the mounted volume with a whole-volume capability of its own, revoked afterwards.
+    fn with_root<T>(
+        &mut self,
+        f: impl FnOnce(&mut FsService<'m, B, FILES>, &Capability) -> Result<T, isize>,
+    ) -> Result<T, isize> {
+        self.current_card()?;
+        let v = self.volume()?;
+        let cap = v.grant("/", Rights::READ_WRITE).map_err(errno)?;
+        let r = f(v, &cap);
+        // a close the revoke could not finish is retried by the engine's next sync
+        let _ = v.revoke(cap);
+        r
+    }
+
+    /// Puts `len` bytes, read from `source(offset, buf)`, into the file `path` of the volume (parents are made), and
+    /// returns what the file reads back as.
+    pub fn put(&mut self, path: &str, len: u64, source: &mut Source<'_>) -> Result<FileSum, isize> {
+        self.with_root(|v, cap| put_file(v, cap, path, len, source))
+    }
+
+    /// The length and CRC-32 of the file at `path`.
+    pub fn sum(&mut self, path: &str) -> Result<FileSum, isize> {
+        self.with_root(|v, cap| sum_file(v, cap, path))
+    }
+}
+
+/// `path`'s parents, made where missing. The volume's own roots (`/apps`) exist already: EEXIST is not an error.
+fn make_parents<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    path: &str,
+) -> Result<(), isize> {
+    for (i, _) in path.match_indices('/').skip(1) {
+        match v.mkdir(cap, &path[..i]) {
+            Ok(()) | Err(FsError::Exists) => {}
+            Err(e) => return Err(errno(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Streams `len` bytes of `source` into `path`, which is created or emptied. Returns their CRC-32.
+fn stream_into<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    path: &str,
+    len: u64,
+    source: &mut Source<'_>,
+) -> Result<u32, isize> {
+    let h = v.open(cap, path, OpenMode::Create).map_err(errno)?;
+    let mut buf = [0u8; CHUNK];
+    let (mut at, mut crc) = (0u64, 0u32);
+    let mut done = Ok(());
+    while at < len && done.is_ok() {
+        let want = CHUNK.min(usize::try_from(len - at).unwrap_or(CHUNK));
+        done = match source(at, &mut buf[..want]) {
+            Ok(0) => Err(err::EIO),
+            Ok(n) => {
+                let part = &buf[..n.min(want)];
+                crc = crc32(crc, part);
+                at += part.len() as u64;
+                write_all(v, cap, h, part)
+            }
+            Err(e) => Err(e),
+        };
+    }
+    let closed = v.close(cap, h).map_err(errno);
+    done.and(closed).map(|()| crc)
+}
+
+fn write_all<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    h: crate::FileHandle,
+    mut data: &[u8],
+) -> Result<(), isize> {
+    while !data.is_empty() {
+        match v.write(cap, h, data).map_err(errno)? {
+            0 => return Err(err::ENOSPC),
+            n => data = &data[n.min(data.len())..],
+        }
+    }
+    Ok(())
+}
+
+fn put_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    path: &str,
+    len: u64,
+    source: &mut Source<'_>,
+) -> Result<FileSum, isize> {
+    let mut tmp = [0u8; MAX_PATH];
+    let n = path.len() + PART.len();
+    if n > MAX_PATH || !path.starts_with('/') || path.ends_with('/') {
+        return Err(err::EINVAL);
+    }
+    tmp[..path.len()].copy_from_slice(path.as_bytes());
+    tmp[path.len()..n].copy_from_slice(PART.as_bytes());
+    let tmp = core::str::from_utf8(&tmp[..n]).map_err(|_| err::EINVAL)?;
+    make_parents(v, cap, path)?;
+    let crc = match stream_into(v, cap, tmp, len, source).and_then(|c| v.sync().map_err(errno).map(|()| c)) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = v.remove(cap, tmp);
+            return Err(e);
+        }
+    };
+    replace(v, cap, tmp, path)?;
+    v.sync().map_err(errno)?;
+    let got = sum_file(v, cap, path)?;
+    if got != (FileSum { len, crc }) {
+        return Err(err::EIO);
+    }
+    Ok(got)
+}
+
+/// `from` takes `to`'s name. A volume that cannot rename over a file (FAT) removes it first.
+fn replace<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    from: &str,
+    to: &str,
+) -> Result<(), isize> {
+    match v.rename(cap, from, to) {
+        Err(FsError::Exists) => {
+            v.remove(cap, to).map_err(errno)?;
+            v.rename(cap, from, to).map_err(errno)
+        }
+        r => r.map_err(errno),
+    }
+}
+
+fn sum_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    path: &str,
+) -> Result<FileSum, isize> {
+    let h = v.open(cap, path, OpenMode::Read).map_err(errno)?;
+    let mut buf = [0u8; CHUNK];
+    let mut sum = FileSum { len: 0, crc: 0 };
+    let read = loop {
+        match v.read(cap, h, &mut buf) {
+            Ok(0) => break Ok(sum),
+            Ok(n) => {
+                sum.len += n as u64;
+                sum.crc = crc32(sum.crc, &buf[..n]);
+            }
+            Err(e) => break Err(errno(e)),
+        }
+    };
+    let closed = v.close(cap, h).map_err(errno);
+    read.and_then(|s| closed.map(|()| s))
+}
+
+#[cfg(test)]
+mod tests;

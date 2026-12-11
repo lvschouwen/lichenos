@@ -34,6 +34,7 @@ use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
 use lichen_abi::svc::fs::{self, open, Card, DirEntry, FileKind, Reply, Request, Stat, Whence, IO_MAX, PATH_MAX};
 use lichen_abi::svc::id;
+pub use maint::{crc32, CardLayout, FileSum, Source, CARD_LAYOUT};
 
 /// Connections served at once (the router's `CONN_MAX`).
 pub const CONN_MAX: usize = 16;
@@ -389,6 +390,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             }));
         }
         lichen_abi::manifest::permits(c.caps, id::FS, op_of(&req), None)?;
+        if let Request::Provision { .. } | Request::Check { .. } = req {
+            return self.maintain(c, req);
+        }
         // a card that was probed again, or is gone, ends the mount it carried: ids of the old volume die with it
         let card = self.medium.card();
         if self.vol.is_some() && (!card.present || card.generation != self.mounted_gen) {
@@ -506,7 +510,10 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             }
             // The free count needs FSInfo or a walk of the whole FAT, which core 0 must not do in a request (v2
             // #473: a full walk starved it for seconds). Later with a stepped count.
-            Request::StatFs { .. } | Request::Card => return Err(Fail::Errno(err::ENOTSUP)),
+            // CARD, PROVISION and CHECK are answered before the connection's capability is looked at (`handle`)
+            Request::StatFs { .. } | Request::Card | Request::Provision { .. } | Request::Check { .. } => {
+                return Err(Fail::Errno(err::ENOTSUP))
+            }
         })
     }
 }
@@ -538,6 +545,8 @@ fn op_of(r: &Request) -> u16 {
         Request::StatFs { .. } => fs::op::STATFS,
         Request::Card => fs::op::CARD,
         Request::Sync => fs::op::SYNC,
+        Request::Provision { .. } => fs::op::PROVISION,
+        Request::Check { .. } => fs::op::CHECK,
     }
 }
 
@@ -690,5 +699,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 }
 
+mod job;
+mod maint;
 #[cfg(test)]
 mod tests;

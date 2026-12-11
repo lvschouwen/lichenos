@@ -221,6 +221,22 @@ pub struct RunOpts {
     /// Diag console words sent once `kernel ready` shows (#797, as load-ram's `--send`), and each one's reply timeout.
     pub send: Vec<String>,
     pub reply_secs: u32,
+    /// The file an `fs upload <path>` word sends (#836).
+    pub upload: Option<Vec<u8>>,
+}
+
+/// `fs upload` words and `--upload` come together: one word, one file inside the kernel's staging block.
+pub fn upload_ok(send: &[String], upload: Option<&[u8]>) -> std::result::Result<(), String> {
+    let words = send.iter().filter(|w| w.starts_with("fs upload ")).count();
+    match upload {
+        None if words == 0 => Ok(()),
+        None => Err("an `fs upload` word needs --upload <file>".into()),
+        Some(_) if words != 1 => Err("--upload needs exactly one `--send \"fs upload <path>\"`".into()),
+        Some(d) if d.is_empty() || d.len() > crate::remote::UPLOAD_MAX => {
+            Err(format!("--upload: 1..={} bytes, not {}", crate::remote::UPLOAD_MAX, d.len()))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,11 +298,17 @@ pub fn run(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> 
 }
 
 fn run_inner(t: &mut dyn Transport, port: &str, o: &RunOpts) -> Result<RunResult> {
+    if let Err(why) = upload_ok(&o.send, o.upload.as_deref()) {
+        return refused(why);
+    }
     let written = match &o.image {
         Some((data, slot)) => Some(write_slot(t, port, data, slot)?),
         None => None,
     };
     t.put_helper(CAPTURE_PY.as_bytes())?;
+    if let Some(data) = &o.upload {
+        t.put(data, RemoteFile::Upload)?;
+    }
     let cap = Capture {
         port: port.to_string(),
         mode: CaptureMode::Reset,
@@ -608,8 +630,22 @@ mod tests {
         assert!(read_region(&mut b, P, 0xFFFFFF, 2).is_err());
     }
 
+    #[test]
+    fn an_upload_and_its_word_come_together() {
+        let word = |w: &str| vec![w.to_string()];
+        let up = word("fs upload /apps/a/app.elf");
+        assert!(upload_ok(&word("fs check"), None).is_ok());
+        assert!(upload_ok(&up, Some(b"x")).is_ok());
+        assert!(upload_ok(&up, None).is_err());
+        assert!(upload_ok(&word("fs check"), Some(b"x")).is_err());
+        assert!(upload_ok(&[up[0].clone(), up[0].clone()], Some(b"x")).is_err());
+        assert!(upload_ok(&up, Some(b"")).is_err());
+        assert!(upload_ok(&up, Some(&vec![0; crate::remote::UPLOAD_MAX + 1])).is_err());
+    }
+
     fn opts(image: Option<(Vec<u8>, String)>) -> RunOpts {
         RunOpts {
+            upload: None,
             image,
             secs: 20,
             boot_secs: 10,

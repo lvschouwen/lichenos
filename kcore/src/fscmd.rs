@@ -1,0 +1,192 @@
+//! The storage dev words' grammar (#836, the `sys-dev` image only; prod's console has no such verb):
+//!
+//! - `fs check [deep]`, `fs sum <path>`: read-only reports;
+//! - `fs format blank|foreign|corrupt|ok`: destroys the card, naming the volume state it expects to destroy;
+//! - `fs put <len> <path>`, `fs data <base64>` ..., `fs commit <sha256 hex>`, `fs abort`: an upload into the volume.
+//!
+//! A path is absolute, `[a-z0-9._-]` components: what an app id, the layout's directories and a test file need.
+use lichen_abi::svc::blk::JOB_PATH_MAX;
+use lichen_abi::svc::fs::Volume;
+
+/// The most bytes one `fs data` line carries (its 88 base64 characters keep the line inside the console's 96).
+pub const DATA_MAX: usize = 66;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsCmd<'a> {
+    Check { deep: bool },
+    Format(Volume),
+    Sum(&'a str),
+    Put { len: u32, path: &'a str },
+    Data { bytes: [u8; DATA_MAX], len: usize },
+    Commit([u8; 32]),
+    Abort,
+}
+
+/// Whether `line` is a storage dev command (well formed or not).
+pub fn is_fs(line: &str) -> bool {
+    matches!(line.split(' ').next(), Some("fs"))
+}
+
+// No `&str` indexing here: its panic path would link the Debug formatting of strings, unicode tables and all, into a
+// kernel image that has no room for them.
+fn path_ok(p: &str) -> Result<&str, &'static str> {
+    let rest = p.strip_prefix('/').filter(|_| p.len() <= JOB_PATH_MAX);
+    let ok = rest.is_some_and(|r| {
+        r.split('/').all(|c| {
+            !matches!(c, "" | "." | "..")
+                && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        })
+    });
+    if ok {
+        Ok(p)
+    } else {
+        Err("bad_path")
+    }
+}
+
+fn volume(w: &str) -> Result<Volume, &'static str> {
+    match w {
+        "blank" => Ok(Volume::Blank),
+        "foreign" => Ok(Volume::Foreign),
+        "corrupt" => Ok(Volume::Corrupt),
+        "ok" => Ok(Volume::Ok),
+        _ => Err("bad_state"),
+    }
+}
+
+fn sextet(c: u8) -> Option<u32> {
+    Some(u32::from(match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return None,
+    }))
+}
+
+/// Standard base64 with padding.
+fn base64(s: &str) -> Result<([u8; DATA_MAX], usize), &'static str> {
+    const BAD: &str = "bad_data";
+    let b = s.as_bytes();
+    if b.is_empty() || !b.len().is_multiple_of(4) || b.len() / 4 * 3 > DATA_MAX {
+        return Err(BAD);
+    }
+    let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
+    if pad > 2 {
+        return Err(BAD);
+    }
+    let (mut out, mut n) = ([0u8; DATA_MAX], 0);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in &b[..b.len() - pad] {
+        acc = acc << 6 | sextet(c).ok_or(BAD)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out[n] = (acc >> bits) as u8;
+            n += 1;
+        }
+    }
+    Ok((out, n))
+}
+
+fn digest(s: &str) -> Result<[u8; 32], &'static str> {
+    const BAD: &str = "bad_digest";
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return Err(BAD);
+    }
+    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+        *o = nibble(pair[0]).ok_or(BAD)? << 4 | nibble(pair[1]).ok_or(BAD)?;
+    }
+    Ok(out)
+}
+
+/// One line that `is_fs`; the error is the reply's `reason=`.
+pub fn parse(line: &str) -> Result<FsCmd<'_>, &'static str> {
+    const BAD: &str = "bad_fs_cmd";
+    let mut w = line.split(' ');
+    if w.next() != Some("fs") {
+        return Err(BAD);
+    }
+    let verb = w.next().ok_or(BAD)?;
+    let (a, b) = (w.next(), w.next());
+    if w.next().is_some() {
+        return Err(BAD);
+    }
+    match (verb, a, b) {
+        ("check", None, None) => Ok(FsCmd::Check { deep: false }),
+        ("check", Some("deep"), None) => Ok(FsCmd::Check { deep: true }),
+        ("format", Some(state), None) => volume(state).map(FsCmd::Format),
+        ("sum", Some(p), None) => path_ok(p).map(FsCmd::Sum),
+        ("put", Some(len), Some(p)) => {
+            let len = len.parse().map_err(|_| BAD)?;
+            Ok(FsCmd::Put { len, path: path_ok(p)? })
+        }
+        ("data", Some(d), None) => base64(d).map(|(bytes, len)| FsCmd::Data { bytes, len }),
+        ("commit", Some(d), None) => digest(d).map(FsCmd::Commit),
+        ("abort", None, None) => Ok(FsCmd::Abort),
+        _ => Err(BAD),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::string::String;
+
+    #[test]
+    fn the_words() {
+        assert_eq!(parse("fs check"), Ok(FsCmd::Check { deep: false }));
+        assert_eq!(parse("fs check deep"), Ok(FsCmd::Check { deep: true }));
+        assert_eq!(parse("fs format foreign"), Ok(FsCmd::Format(Volume::Foreign)));
+        assert_eq!(parse("fs sum /apps/a/app.elf"), Ok(FsCmd::Sum("/apps/a/app.elf")));
+        assert_eq!(parse("fs put 900 /data/x"), Ok(FsCmd::Put { len: 900, path: "/data/x" }));
+        assert_eq!(parse("fs abort"), Ok(FsCmd::Abort));
+        for bad in [
+            "fs",
+            "fs format",
+            "fs format failed",
+            "fs format everything",
+            "fs sum apps/a",
+            "fs sum /",
+            "fs sum /a/../b",
+            "fs sum /a//b",
+            "fs sum /A",
+            "fs put x /a",
+            "fs put 4294967296 /a",
+            "fs check now",
+            "fs put 1 /a b",
+            "fs commit 00",
+            "fsx check",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(is_fs("fs nonsense") && !is_fs("fsx") && !is_fs("setting get a"));
+    }
+
+    #[test]
+    fn data_lines_decode_and_a_full_line_fits_the_console() {
+        let data = |s: &str| match parse(s) {
+            Ok(FsCmd::Data { bytes, len }) => Ok(bytes[..len].to_vec()),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(data("fs data Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(data("fs data Zm9vYg==").unwrap(), b"foob");
+        assert_eq!(data("fs data Zm9vYmE=").unwrap(), b"fooba");
+        assert_eq!(data("fs data +/8A").unwrap(), [0xFB, 0xFF, 0x00]);
+        for bad in ["fs data Zm9", "fs data Zm9v!mFy", "fs data ====", "fs data Zm=v"] {
+            assert_eq!(data(bad), Err("bad_data"), "{bad}");
+        }
+        let full: String = "fs data ".chars().chain(core::iter::repeat_n('A', DATA_MAX / 3 * 4)).collect();
+        assert!(full.len() <= crate::console::LINE_MAX);
+        assert_eq!(data(&full).unwrap().len(), DATA_MAX);
+        let over: String = "fs data ".chars().chain(core::iter::repeat_n('A', DATA_MAX / 3 * 4 + 4)).collect();
+        assert_eq!(data(&over), Err("bad_data"));
+        assert_eq!(parse(&["fs commit ", &"0f".repeat(32)].concat()), Ok(FsCmd::Commit([0x0F; 32])));
+    }
+}

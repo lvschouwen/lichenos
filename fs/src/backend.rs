@@ -54,6 +54,11 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     /// Mounts the volume on `dev`. The probe only reads: a failed mount leaves the medium byte-identical, and a
     /// blank medium is never formatted here.
     fn mount(dev: Self::Dev, token: &'m mut Self::Token) -> Result<Self, MountError>;
+    /// Lays this backend's volume out on `dev`, destroying what is there, with `sys_sectors` for the system partition
+    /// of a split card. Only [`crate::server::Server::provision`] calls it, on an explicit request: never a mount.
+    fn provision(_dev: Self::Dev, _sys_sectors: u64, _token: &mut Self::Token) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
     /// Writes everything and gives the device back.
     fn unmount(self) -> Result<Self::Dev, FsError>;
     /// Background work for a moment with no request waiting: one step, reads only (a LittleFS volume scans its blocks

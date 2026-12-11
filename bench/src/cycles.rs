@@ -166,6 +166,7 @@ mod tests {
                 prod_settle: None,
                 send: Vec::new(),
                 reply_secs: 3,
+                upload: None,
             },
             recover: None,
             stop_on_fail: false,
