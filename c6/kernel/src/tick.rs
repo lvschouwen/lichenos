@@ -115,15 +115,46 @@ pub fn mask(line: u32) {
 /// priority 2 (above the threshold 1 `init` set), and enable it in the PLIC and in `mie`. The device's own interrupt
 /// enable stays the caller's.
 pub fn route(map_reg: usize, line: u32) {
-    // SAFETY: the matrix map register of one source and the PLIC/mie bits of one free CPU line (the caller passes a
-    // line nothing else uses).
+    // SAFETY: the matrix map register of one source (the caller passes a line nothing else uses).
+    unsafe { wr(map_reg, line) };
+    line_on(line);
+}
+
+/// Make CPU `line` deliverable: level-triggered at priority 2 (above the threshold 1 `init` set), enabled in the PLIC
+/// and in `mie`. The sources mapped to it are someone else's (esp-radio maps the Wi-Fi MAC and PWR interrupts to
+/// esp-hal's Priority1 line itself, #735).
+pub fn line_on(line: u32) {
+    // SAFETY: the PLIC/mie bits of one CPU line the caller owns.
     unsafe {
-        wr(map_reg, line);
         wr(PLIC_TYPE, rd(PLIC_TYPE) & !(1 << line));
         wr(PLIC_PRI0 + 4 * line as usize, 2);
         wr(PLIC_ENABLE, rd(PLIC_ENABLE) | 1 << line);
         core::arch::asm!("csrs mie, {0}", in(reg) 1u32 << line, options(nomem, nostack));
     }
+}
+
+/// The CPU line of the deferred-switch software interrupt (INTPRI FROM_CPU_INTR0, interrupt source 22): a thread with
+/// interrupts off raises it instead of switching at once; it fires when the thread turns them on again (#735). IDF
+/// reserves 1, 3, 4, 6 and 7; the tick has 9, the SDIO slave 10, the Wi-Fi interrupt 16.
+pub const SWI_LINE: u32 = 11;
+const SWI_SOURCE: usize = 22;
+const INTPRI_FROM_CPU_0: usize = 0x600C_5000 + 0x90;
+const INTMTX_MAP: usize = 0x6001_0000;
+
+/// Route the software interrupt to `SWI_LINE`, cleared.
+pub fn swi_init() {
+    swi_clear();
+    route(INTMTX_MAP + 4 * SWI_SOURCE, SWI_LINE);
+}
+
+pub fn swi_raise() {
+    // SAFETY: INTPRI's CPU_INTR_FROM_CPU_0, the software interrupt only this kernel raises.
+    unsafe { wr(INTPRI_FROM_CPU_0, 1) }
+}
+
+pub fn swi_clear() {
+    // SAFETY: as swi_raise.
+    unsafe { wr(INTPRI_FROM_CPU_0, 0) }
 }
 
 /// Clear the level interrupt (it re-fires otherwise).

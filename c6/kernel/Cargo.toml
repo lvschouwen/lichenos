@@ -21,6 +21,13 @@ lichen-c6-sched = { path = "../sched" }
 lichen-c6-sdio = { path = "../sdio" }
 # The diag line (directive §7, host-tested).
 lichen-c6-diag = { path = "../diag" }
+# The radio (#735, owner decisions 2026-12-08 on #735: our trap entry and scheduler implement the driver trait, XIP,
+# esp-alloc). esp-hal's `rt` only for `esp_hal::init` (the clock tree esp-radio reads); its runtime (esp-riscv-rt's
+# _start, trap entry and vectors) is never linked in: link.ld keeps none of its sections.
+esp-hal = { version = "=1.2.3", default-features = false, features = ["esp32c6", "rt"] }
+esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32c6", "wifi", "esp-alloc"] }
+esp-radio-rtos-driver = { version = "=0.4.2", features = ["esp32c6", "ipc-implementations"] }
+esp-alloc = { version = "=0.11.0", default-features = false, features = ["esp32c6", "global-allocator", "compat", "internal-heap-stats"] }
 
 [features]
 # Bench build: the load thread never sleeps, the idle thread starves, MWDT0 must reset the chip (reason 7).
