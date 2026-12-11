@@ -117,6 +117,8 @@ pub enum RemoteFile {
     Image,
     /// The flash-host helper script.
     Capture,
+    /// The file an `fs upload` word sends; the helper deletes it once read.
+    Upload,
 }
 
 impl RemoteFile {
@@ -127,6 +129,7 @@ impl RemoteFile {
             RemoteFile::Readback => "readback.bin",
             RemoteFile::Image => "load-ram.bin",
             RemoteFile::Capture => "capture.py",
+            RemoteFile::Upload => "upload.bin",
         }
     }
     pub fn path(self) -> String {
@@ -171,8 +174,43 @@ pub const SEND_MAX: usize = 16;
 /// trailing or double space (review-674 L2). With CR LF these are the only bytes lichen-bench ever has written to
 /// the badge's UART; the console's own grammar (v3/kcore/src/console.rs) decides what they mean.
 pub fn send_word_ok(w: &str) -> bool {
+    // the storage words carry paths and destroy a card: their own exact grammar, never the generic one
+    if w.split(' ').next() == Some("fs") {
+        return fs_word_ok(w);
+    }
     (1..=32).contains(&w.len())
         && w.split(' ').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// A storage word (#836, `sys-dev` console; capture.py FS_WORD: keep both equal): `fs check [deep]`, `fs format
+/// <state>`, `fs abort`, `fs sum <path>` and `fs upload <path>` (the helper's own: the `--upload` file, sent as the
+/// console's put, data and commit lines). A path is absolute `[a-z0-9._-]` components, at most 80 bytes.
+pub fn fs_word_ok(w: &str) -> bool {
+    let component = |c: &str| {
+        !matches!(c, "" | "." | "..")
+            && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    };
+    let path = |p: &str| p.len() <= 80 && p.strip_prefix('/').is_some_and(|r| r.split('/').all(component));
+    match w.split(' ').collect::<Vec<_>>()[..] {
+        ["fs", "check"] | ["fs", "check", "deep"] | ["fs", "abort"] => true,
+        ["fs", "format", state] => matches!(state, "blank" | "foreign" | "corrupt" | "ok"),
+        ["fs", "sum" | "upload", p] => path(p),
+        _ => false,
+    }
+}
+
+/// The largest `--upload` file (the kernel's staging block, `prod::jobs`; capture.py UPLOAD_MAX).
+pub const UPLOAD_MAX: usize = 512 * 1024;
+
+/// How long a storage word may take whatever `--reply-timeout` says (capture.py FS_SECS): a format or a deep check
+/// of a large card, and a whole upload at 115200.
+pub fn fs_secs(word: &str) -> u32 {
+    let mut w = word.split(' ');
+    match (w.next(), w.next(), w.next()) {
+        (Some("fs"), Some("format" | "upload"), _) => 600,
+        (Some("fs"), Some("check"), Some("deep")) => 600,
+        _ => 0,
+    }
 }
 
 /// The most seconds one `wait <s>` pacing word holds the run (#816; capture.py PACE_WAIT_MAX_S: keep both equal).
@@ -342,7 +380,7 @@ pub fn c6_wait(word: &str, reply_secs: u32) -> u32 {
     if word.split(' ').next() == Some("c6") {
         reply_secs.max(own)
     } else {
-        reply_secs
+        reply_secs.max(fs_secs(word))
     }
 }
 

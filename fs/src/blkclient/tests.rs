@@ -2,16 +2,19 @@
 //! request takes from an app to the card, short of the IPC syscalls.
 extern crate std;
 use super::*;
-use crate::server::{Peer, Server, SystemOnly};
+use crate::server::{CardLayout, Peer, Server, SystemOnly};
 use crate::FsError;
+use crate::{HybridBackend, HybridToken};
 use core::cell::Cell;
 use lichen_abi::msg::{decode as dec, encode as enc};
-use lichen_abi::svc::blk::{Info, State};
+use lichen_abi::svc::blk::{Info, Job, State};
 use lichen_abi::svc::fs::{open, Reply as FsReply, Request as FsRequest};
 use lichen_kcore::blksvc::{BlkSvc, Host, IoError};
+use lichen_kcore::ingress::Ingress;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
 use std::boxed::Box;
 use std::rc::Rc;
+use std::string::String;
 use std::vec::Vec;
 
 const FS_PID: u32 = 7;
@@ -23,8 +26,10 @@ struct Card {
     broken: bool,
     now: u64,
     reprobes: u32,
+    /// what fs reported of the kernel's jobs
+    reports: Vec<(Job, i32, String)>,
 }
-struct Fake(Rc<std::cell::RefCell<Card>>, [u8; SECTOR]);
+struct Fake(Rc<std::cell::RefCell<Card>>, [u8; SECTOR], Option<(Ingress, Vec<u8>)>);
 impl Host for Fake {
     fn is_fs(&self, pid: u32) -> bool {
         pid == FS_PID
@@ -67,6 +72,12 @@ impl Host for Fake {
     }
     fn now_ms(&self) -> u64 {
         self.0.borrow().now
+    }
+    fn jobs(&mut self) -> Option<(&mut Ingress, &[u8])> {
+        self.2.as_mut().map(|(q, s)| (q, s.as_slice()))
+    }
+    fn job_report(&mut self, job: Job, status: i32, text: &str) {
+        self.0.borrow_mut().reports.push((job, status, text.into()));
     }
 }
 
@@ -128,8 +139,9 @@ fn rig(formatted: bool) -> Rig {
         disk = shared.take();
     }
     let info = Info { state: State::Ready, generation: 1, sectors: SECTORS as u64, read_only: false };
-    let card = Rc::new(std::cell::RefCell::new(Card { disk, info, broken: false, now: 0, reprobes: 0 }));
-    let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR]))));
+    let card =
+        Rc::new(std::cell::RefCell::new(Card { disk, info, broken: false, now: 0, reprobes: 0, reports: Vec::new() }));
+    let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], None))));
     let (down, calls) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(0)));
     let client: &'static Shared<Wire> =
         Box::leak(Box::new(RefCell::new(BlkClient::new(Wire { svc, down: down.clone(), calls: calls.clone() }))));
@@ -267,4 +279,84 @@ fn garbage_on_the_card_is_an_error_not_a_fault_of_the_process() {
         }
     }
     let _ = FsError::Io;
+}
+
+// ---- the kernel's storage jobs (#836): format, upload, check and sum over the real BlkSvc ----
+
+/// 16 MiB, a 4 MiB system partition.
+const JOB_SECTORS: usize = 32 * 1024;
+const JOB_LAY: CardLayout = CardLayout { sys_sectors: 8 * 1024, min_sectors: JOB_SECTORS as u64 };
+
+type HybridTok = HybridToken<BlkDev<'static, Wire>, 4>;
+type HybridSrv = Server<
+    'static,
+    BlkMedium<'static, Wire, HybridTok>,
+    SystemOnly,
+    4,
+    HybridBackend<'static, BlkDev<'static, Wire>, 4>,
+>;
+
+struct Jobs {
+    card: Rc<std::cell::RefCell<Card>>,
+    svc: Rc<std::cell::RefCell<BlkSvc<Fake>>>,
+    client: &'static Shared<Wire>,
+    srv: HybridSrv,
+}
+
+fn jobs_rig(source: bool) -> Jobs {
+    let info = Info { state: State::Ready, generation: 1, sectors: JOB_SECTORS as u64, read_only: false };
+    let disk = std::vec![0u8; JOB_SECTORS * SECTOR];
+    let card =
+        Rc::new(std::cell::RefCell::new(Card { disk, info, broken: false, now: 0, reprobes: 0, reports: Vec::new() }));
+    let staged = source.then(|| (Ingress::new(), std::vec![0u8; 64 * 1024]));
+    let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], staged))));
+    let wire = Wire { svc: svc.clone(), down: Rc::new(Cell::new(None)), calls: Rc::new(Cell::new(0)) };
+    let client: &'static Shared<Wire> = Box::leak(Box::new(RefCell::new(BlkClient::new(wire))));
+    let token = || -> &'static mut HybridTok { Box::leak(Box::new(HybridTok::new())) };
+    Jobs { card, svc, client, srv: Server::new(BlkMedium::new(client, token), SystemOnly) }
+}
+
+impl Jobs {
+    /// The kernel side files a job, fs serves it: the report.
+    fn run(&mut self, file: impl FnOnce(&mut Ingress, &mut Vec<u8>)) -> (Job, i32, String) {
+        {
+            let mut svc = self.svc.borrow_mut();
+            let (q, staging) = svc.host().2.as_mut().unwrap();
+            file(q, staging);
+        }
+        assert_eq!(self.srv.serve_job(self.client, &JOB_LAY), Ok(true));
+        self.card.borrow_mut().reports.pop().unwrap()
+    }
+}
+
+#[test]
+fn a_blank_card_is_formatted_filled_checked_and_summed_by_jobs() {
+    let mut j = jobs_rig(true);
+    assert_eq!(j.srv.serve_job(j.client, &JOB_LAY), Ok(false), "no job");
+    let report = j.run(|q, _| q.request(Job::Check, 0, "").unwrap());
+    assert_eq!(report, (Job::Check, 0, "state=blank deep=0 dirs=0 files=0 bytes=0 errors=0".into()));
+    let report = j.run(|q, _| q.request(Job::Format, 4, "").unwrap());
+    assert_eq!(report, (Job::Format, err::EBUSY as i32, "state=blank".into()), "the card is not what it names");
+    let report = j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    assert_eq!(report, (Job::Format, 0, "state=ok".into()));
+    let data: Vec<u8> = (0..9000u32).map(|i| (i * 13) as u8).collect();
+    let crc = crate::server::crc32(0, &data);
+    let report = j.run(|q, staging| {
+        q.begin_put(9000, staging.len(), "/apps/hello/app.elf").unwrap();
+        q.push(staging, &data).unwrap();
+        q.commit(staging, &[0; 32], |_| [0; 32]).unwrap();
+    });
+    assert_eq!(report, (Job::Put, 0, std::format!("len=9000 crc={crc:08x}")));
+    let report = j.run(|q, _| q.request(Job::Sum, 0, "/apps/hello/app.elf").unwrap());
+    assert_eq!(report, (Job::Sum, 0, std::format!("len=9000 crc={crc:08x}")));
+    let report = j.run(|q, _| q.request(Job::Check, 1, "").unwrap());
+    assert_eq!(report, (Job::Check, 0, "state=ok deep=1 dirs=4 files=1 bytes=9000 errors=0".into()));
+    let report = j.run(|q, _| q.request(Job::Sum, 0, "/apps/none").unwrap());
+    assert_eq!(report.1, err::ENOENT as i32);
+}
+
+#[test]
+fn a_kernel_without_a_job_source_is_asked_once() {
+    let mut j = jobs_rig(false);
+    assert_eq!(j.srv.serve_job(j.client, &JOB_LAY), Err(err::ENOTSUP));
 }

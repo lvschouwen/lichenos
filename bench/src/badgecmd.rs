@@ -177,6 +177,7 @@ fn run_opts(m: &ArgMatches, image: Option<(Vec<u8>, String)>) -> ops::RunOpts {
         prod_settle: prod.then_some(settle),
         send: m.get_many::<String>("send").into_iter().flatten().cloned().collect(),
         reply_secs: m.get_one::<u32>("reply-timeout").copied().unwrap_or(3),
+        upload: None,
     }
 }
 
@@ -197,8 +198,10 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
         }
         (None, true) => (None, "--reset-only".to_string()),
     };
-    let o = run_opts(m, image);
+    let mut o = run_opts(m, image);
+    o.upload = m.get_one::<PathBuf>("upload").map(|p| read_file(p)).transpose()?;
     crate::remote::send_words_ok(&o.send).map_err(BenchError::Usage)?; // before the lock and the badge
+    ops::upload_ok(&o.send, o.upload.as_deref()).map_err(BenchError::Usage)?;
     let recover = match m.get_one::<PathBuf>("recover") {
         Some(p) => Some((known_good(p)?, slot_arg(m, "run --recover")?)),
         None => None,
@@ -260,6 +263,7 @@ pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
         reply_secs: *m.get_one::<u32>("reply-timeout").expect("default"),
     };
     crate::remote::send_words_ok(&o.send).map_err(BenchError::Usage)?; // before the lock and the badge
+    ops::upload_ok(&o.send, None).map_err(BenchError::Usage)?; // a RAM image has no services to write with
     let mut b = badge(m, env)?;
     let sends = if o.send.is_empty() { String::new() } else { format!(" send={}", o.send.join(",")) };
     let summary =
@@ -360,6 +364,7 @@ pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
             };
             let o = cycles::LoopOpts { cycles, run: run_opts(m, None), recover, stop_on_fail: stop };
             crate::remote::send_words_ok(&o.run.send).map_err(BenchError::Usage)?;
+            ops::upload_ok(&o.run.send, None).map_err(BenchError::Usage)?;
             let s = run_summary(&o.run, &format!("cycles={cycles}"));
             (s, Box::new(move |t, port| cycles::reboot_loop(t, port, &o)))
         }
@@ -633,6 +638,7 @@ mod tests {
                 prod_settle: None,
                 send: Vec::new(),
                 reply_secs: 3,
+                upload: None,
             },
             recover: None,
             stop_on_fail: false,

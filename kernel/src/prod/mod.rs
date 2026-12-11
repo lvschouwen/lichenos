@@ -82,6 +82,13 @@ mod light {
     pub(super) fn activity(_: u32) {}
     pub(super) fn poll() {}
 }
+/// The storage jobs (#836): the dev console's `fs` words and what fs asks the block service for. Dev images with the card.
+#[cfg(all(
+    feature = "sys-dev",
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+pub(crate) mod jobs;
 mod poweroff;
 mod procmgr;
 mod serve;

@@ -154,6 +154,10 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
         Ok(Self { sys, bulk })
     }
 
+    fn provision(dev: D, sys_sectors: u64, token: &mut HybridToken<D, FILES>) -> Result<(), FsError> {
+        format_hybrid_in(dev, sys_sectors, token)
+    }
+
     fn unmount(self) -> Result<D, FsError> {
         let sys = self.sys.map(Backend::unmount).transpose();
         let bulk = self.bulk.map(Backend::unmount).transpose();
@@ -295,9 +299,13 @@ pub fn format_hybrid_in<D: BlockDevice + Clone + 'static, const FILES: usize>(
         return Err(FsError::Invalid);
     }
     let bulk = total - bulk_start;
+    // Sector 0 goes first and the table is written last: a format that is cut leaves a card that reads as blank,
+    // never one whose old volume is half overwritten and still claims to be there.
+    let mut mbr = [0u8; SECTOR];
+    let mut first = dev.clone();
+    first.write_sectors(0, &mbr).map_err(|_| FsError::Io)?;
     crate::lfs::format(Window { dev: dev.clone(), start: FIRST, count: sys_sectors })?;
     crate::fat::format(Window { dev: dev.clone(), start: bulk_start, count: bulk })?;
-    let mut mbr = [0u8; SECTOR];
     let mut entry = |i: usize, kind: u8, start: u64, count: u64| {
         let e = &mut mbr[446 + 16 * i..446 + 16 * (i + 1)];
         e[4] = kind;

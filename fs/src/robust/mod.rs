@@ -9,7 +9,7 @@
 //! Sweeps are sampled to keep the gate fast; `LICHEN_FS_FULL_SWEEP=1` sweeps every write and read of every operation.
 
 mod concurrent;
-mod disk;
+pub(crate) mod disk;
 mod fat;
 mod hybrid;
 mod lfs;

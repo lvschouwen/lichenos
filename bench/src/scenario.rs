@@ -104,6 +104,7 @@ fn nums(t: &[&str], min: usize, max: usize, max_len: usize) -> bool {
 /// The words a scenario may send: the same exact allowlist the agents' guard applies to quoted `--send` values
 /// (`c6link <verb> <numbers>`, `svckill <n>`, `c6 status|info|rom|reset`, `c6 log <1..120>`), plus the read-only console words.
 /// A scenario file is therefore never a way past the guard: `c6 write c6img`, `c6 sdio`, `run` and `kill` stay out.
+/// The storage words (`fs ...`) are here and need the guard's matching row before a `--send` may carry them.
 pub fn send_allowed(w: &str) -> bool {
     // a pacing word (#816) is host-side: capture.py holds the next word on it and never writes it
     if crate::remote::is_pace_word(w) {
@@ -131,6 +132,9 @@ pub fn send_allowed(w: &str) -> bool {
         ["time", "get", c] => caps_ok(c),
         ["time", "set", s, "manual" | "net" | "netauth"] => num(s, 10),
         ["time", "set", s, "manual" | "net" | "netauth", c] => num(s, 10) && caps_ok(c),
+        // #836: the storage words of the sys-dev image, `fs format` included (owner 2026-12-11: the bench owner may
+        // format the development badge's card). `fs upload` needs `run --upload`, which a scenario has not.
+        ["fs", verb, ..] => *verb != "upload" && crate::remote::fs_word_ok(w),
         _ => false,
     }
 }
@@ -376,6 +380,13 @@ mod tests {
             "time get",
             "time set 1797000000 manual",
             "time set 1797000000 netauth caps=200",
+            "fs check",
+            "fs check deep",
+            "fs format foreign",
+            "fs format blank",
+            "fs wipe corrupt",
+            "fs sum /apps/hello/app.elf",
+            "fs abort",
         ] {
             assert!(send_allowed(ok), "{ok}");
         }
@@ -416,6 +427,18 @@ mod tests {
             "time set 1797000000 ntp",
             "time get caps=",
             "time set 1797000000 net caps=0x123456789",
+            "fs",
+            "fs format",
+            "fs format everything",
+            "fs wipe ok",
+            "fs upload /apps/a/app.elf",
+            "fs put 4 /a",
+            "fs data AAAA",
+            "fs sum apps/a",
+            "fs sum /a/../b",
+            "fs sum /a;b",
+            "fs sum /A",
+            "fs check now",
         ] {
             assert!(!send_allowed(bad), "{bad:?}");
         }

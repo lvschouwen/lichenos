@@ -16,7 +16,7 @@ use crate::MountToken;
 use core::cell::RefCell;
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode, Header, MSG_MAX};
-use lichen_abi::svc::blk::{Info, Reply, Request, State, ESTALE, PARTS, PART_BYTES};
+use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, ESTALE, JOB_PATH_MAX, PARTS, PART_BYTES};
 
 /// One request to the block service and its reply, in whole messages. `Err` is an errno: the service's own answer
 /// (an error reply) or the transport's (ETIMEDOUT, EPIPE for a service that ended, ENODEV when nothing is connected).
@@ -145,6 +145,34 @@ impl<T: Transport> BlkClient<T> {
             got.map_err(|e| self.failed(e))?;
         }
         Ok(())
+    }
+
+    /// The kernel's storage job (#836): its kind, argument and the length of the path written into `path`.
+    /// `Err(ENOTSUP)`: this kernel has no job source.
+    pub fn job(&mut self, path: &mut [u8; JOB_PATH_MAX]) -> Result<(Job, u32, usize), isize> {
+        self.rpc(&Request::Job, |r| match r {
+            Reply::Job { kind, arg, path: p } => {
+                path.get_mut(..p.len())?.copy_from_slice(p.as_bytes());
+                Some((kind, arg, p.len()))
+            }
+            _ => None,
+        })
+    }
+
+    /// The taken job's staged data from `offset` into `out`: the bytes copied, 0 past the end.
+    pub fn job_read(&mut self, offset: u32, out: &mut [u8]) -> Result<usize, isize> {
+        self.rpc(&Request::JobRead { offset }, |r| match r {
+            Reply::JobData { data } => {
+                let n = data.len().min(out.len());
+                out[..n].copy_from_slice(&data[..n]);
+                Some(n)
+            }
+            _ => None,
+        })
+    }
+
+    pub fn job_done(&mut self, status: i32, text: &str) -> Result<(), isize> {
+        self.rpc(&Request::JobDone { status, text }, |r| matches!(r, Reply::JobDone).then_some(()))
     }
 
     /// Ask the kernel to probe the card again; the next `card` shows the outcome.
