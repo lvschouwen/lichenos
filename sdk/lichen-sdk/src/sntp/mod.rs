@@ -268,6 +268,30 @@ pub fn query<O: Os>(
     r
 }
 
+/// The time sources in the order to ask: the servers the network offered (DHCP option 42; the network's own clock is the
+/// nearest and needs no DNS), then `fallback`, a name the program carries. The first usable sample wins; a Kiss-o'-Death,
+/// a refusal or a timeout from one source moves on to the next, and the last source's result stands when none gives a
+/// sample.
+pub fn query_sources<O: Os>(
+    net: &mut Net<O>,
+    fallback: &str,
+    nonce: u64,
+    mut now_us: impl FnMut() -> u64,
+    mut wait: impl FnMut(),
+    tries: u32,
+) -> Result<Reply> {
+    let offered = net.ntp_servers().unwrap_or(Addrs([None; crate::abi::svc::net::ADDRS_MAX]));
+    for server in offered.iter() {
+        let sock = net.udp(if server.is_ipv6() { Family::V6 } else { Family::V4 })?;
+        let r = exchange(net, sock, server, nonce, &mut now_us, &mut wait, tries);
+        let _ = net.release(sock);
+        if matches!(r, Ok(Reply::Sample(_))) {
+            return r;
+        }
+    }
+    query(net, fallback, nonce, now_us, wait, tries)
+}
+
 /// Applies a sample: reads the clock, asks the policy, sets it when told to. Needs `TIME_SET`. `Ok(None)`: kept or waiting
 /// for a second opinion.
 pub fn apply<O: Os>(sys: &mut System<O>, policy: &mut Policy, s: &Sample, now_us: u64) -> Result<Option<WallTime>> {

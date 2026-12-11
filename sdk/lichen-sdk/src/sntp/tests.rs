@@ -177,6 +177,11 @@ type Sent = Rc<RefCell<Vec<(IpAddr, u16, Vec<u8>)>>>;
 type Answer = (IpAddr, u16, Box<dyn Fn(u64) -> Vec<u8>>);
 
 fn net_server(os: &MockOs, answers: Vec<Answer>) -> Fake {
+    net_server_ntp(os, answers, vec![])
+}
+
+/// The same, with DHCP-offered NTP servers.
+fn net_server_ntp(os: &MockOs, answers: Vec<Answer>, ntp: Vec<IpAddr>) -> Fake {
     let sent: Sent = Rc::default();
     let s2 = sent.clone();
     let mut next = 0;
@@ -198,6 +203,13 @@ fn net_server(os: &MockOs, answers: Vec<Answer>) -> Fake {
                         reply(&h, &NReply::From { addr: *from, port: *port, data: &d }, None)
                     }
                 }
+            }
+            NRequest::NtpServers => {
+                let mut l = [None; 4];
+                for (s, a) in l.iter_mut().zip(&ntp) {
+                    *s = Some(*a);
+                }
+                reply(&h, &NReply::NtpServers(l), None)
             }
             NRequest::DnsStart { .. } => reply(&h, &NReply::DnsStarted(1), None),
             NRequest::DnsPoll { .. } => reply(
@@ -334,4 +346,50 @@ fn apply_sets_the_network_clock_only_when_the_policy_says_so() {
     assert_eq!(set.borrow().as_slice(), &[(NOW, TimeSource::Network, 20_000)], "never NetworkAuth");
     assert!(apply(&mut sys, &mut pol, &smp(NOW + 1_000), 1).unwrap().is_none(), "already agrees");
     assert_eq!(set.borrow().len(), 1);
+}
+
+#[test]
+fn the_networks_own_server_is_asked_first_and_the_name_only_when_it_fails() {
+    // offered server answers: no lookup happens
+    let os = MockOs::new();
+    let fake = net_server_ntp(&os, vec![(SERVER, PORT, Box::new(|n| answer(n, NOW)))], vec![SERVER]);
+    let mut net = Net::connect(&os).unwrap();
+    let r = query_sources(&mut net, "ntp.example", NONCE, || 0, || {}, 4).unwrap();
+    assert!(matches!(r, Reply::Sample(_)));
+    assert_eq!(fake.sent.borrow().len(), 1);
+    assert_eq!(fake.sent.borrow()[0].0, SERVER);
+    // the offered server is silent (a timeout): the carried name is tried
+    let os = MockOs::new();
+    let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 123));
+    let stranger = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66));
+    let fake = net_server_ntp(
+        &os,
+        vec![(stranger, PORT, Box::new(|n| answer(n, NOW))), (v6, PORT, Box::new(|n| answer(n, NOW)))],
+        vec![SERVER],
+    );
+    let mut net = Net::connect(&os).unwrap();
+    // one try each: the offered server is only heard from a stranger (a timeout), then the name's server answers
+    let r = query_sources(&mut net, "ntp.example", NONCE, || 0, || {}, 1).unwrap();
+    assert!(matches!(r, Reply::Sample(_)));
+    let sent = fake.sent.borrow();
+    assert_eq!((sent[0].0, sent[1].0), (SERVER, v6));
+}
+
+#[test]
+fn a_service_without_the_op_means_no_offered_servers() {
+    let os = MockOs::new();
+    os.serve(id::NET, |_, bytes| {
+        let (h, req) = msg::decode::<NRequest>(bytes).unwrap();
+        match req.unwrap() {
+            NRequest::NtpServers => error(&h, crate::abi::err::ENOSYS),
+            NRequest::Open { .. } => reply(&h, &NReply::Sock(0x0100_0001), None),
+            NRequest::DnsStart { .. } => reply(&h, &NReply::DnsStarted(1), None),
+            NRequest::DnsPoll { .. } => reply(&h, &NReply::DnsDone([Some(SERVER), None, None, None]), None),
+            NRequest::SendTo { .. } => reply(&h, &NReply::SentTo, None),
+            NRequest::Release { .. } => reply(&h, &NReply::Released, None),
+            _ => error(&h, crate::abi::err::EAGAIN),
+        }
+    });
+    let mut net = Net::connect(&os).unwrap();
+    assert_eq!(query_sources(&mut net, "ntp.example", NONCE, || 0, || {}, 2), Err(Error::TIMEDOUT));
 }

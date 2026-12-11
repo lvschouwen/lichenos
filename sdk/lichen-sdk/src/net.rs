@@ -93,6 +93,15 @@ impl<O: Os> Net<O> {
         }
     }
 
+    /// The NTP servers the network offered by DHCP (option 42); none when it offered none. A service older than the
+    /// op answers an error, which is the caller's "no servers".
+    pub fn ntp_servers(&mut self) -> Result<Addrs> {
+        match self.call(&Request::NtpServers, &mut [0; MSG_MAX])? {
+            Reply::NtpServers(l) => Ok(Addrs(l)),
+            _ => Err(Error::PROTO),
+        }
+    }
+
     pub fn tcp(&mut self, family: Family) -> Result<Socket> {
         self.open(SockKind::Tcp, family)
     }
