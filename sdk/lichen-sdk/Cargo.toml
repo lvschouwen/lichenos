@@ -19,3 +19,7 @@ linked_list_allocator = { version = "0.10", default-features = false, optional =
 
 [build-dependencies]
 lichen-abi = { path = "../../abi" }
+
+[dev-dependencies]
+# Only to compile `getrandom_custom_backend!` (#772): the app brings its own getrandom 0.3
+getrandom = "0.3"

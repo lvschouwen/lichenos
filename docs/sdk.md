@@ -88,3 +88,10 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 ## nettool (#770): the network bench app
 
 `sdk/examples/src/bin/nettool.rs`, an SD app (it needs `cap::NET`, which an SD app may hold). Install it on the card with the dev console's fs words like any app, write one line `<host> <port>` to `/data/nettool/target` (the app's `/sd/data/target`), and launch it by name. It prints the link, the v4 lease and router, the v6 link-local and global addresses, the DNS servers and the duplicate address detection state; resolves the host (A and AAAA, IPv6 first) and runs a TCP echo against it, printing PASS or FAIL with the connect and round-trip times. The target is never in the binary or the repository: a lab echo server the bench owner runs. Its output carries the lab network's addresses: read it on the bench, do not paste it into a public issue. It is not part of any kernel image (the console cannot call a user-mode service, so the words became an app).
+
+## Random for third-party crates (#772, #762)
+`lichen_sdk::random::Random` is the rng service client (`fill` is all-or-nothing: a failed call zeroes the buffer). A crate
+that asks `getrandom` (an SSH stack, `rand_core`'s `OsRng`) gets it through `lichen_sdk::getrandom_custom_backend!()`, invoked once
+in the app's root crate, with `getrandom` 0.3 in the app's own dependencies and `RUSTFLAGS='--cfg getrandom_backend="custom"'`.
+It uses one process-wide connection (`random::GLOBAL`) and has no fallback source: when the service is not ready the call
+fails (`AGAIN`) instead of producing a key from anything weaker. The SDK defines no symbol itself.
