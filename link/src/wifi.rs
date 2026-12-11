@@ -7,7 +7,9 @@
 //! | 1    | JOIN       | host to device | ssid_len u8 (1..=32), ssid, psk_len u8 (0 open, 8..=63 passphrase, 64 hex), psk |
 //! | 2    | LEAVE      | host to device | nothing                                                                       |
 //! | 3    | STATUS_REQ | host to device | nothing                                                                       |
+//! | 4    | SCAN_REQ   | host to device | nothing                                                                       |
 //! | 0x81 | STATUS     | device to host | state u8, reason u8, channel u8, rssi i8, mac 6 B, joins u16, fails u16      |
+//! | 0x82 | SCAN_RESULT| device to host | status u8, page u8, pages u8, count u8, then count entries (see [`ScanPage`])  |
 //!
 //! JOIN is the host's wanted state, not a one-shot: the host sends it (or LEAVE) at every link-up, and the device treats
 //! a JOIN for the network it already has as a no-op. The device sends STATUS on every change and on STATUS_REQ.
@@ -19,7 +21,9 @@
 pub const W_JOIN: u8 = 1;
 pub const W_LEAVE: u8 = 2;
 pub const W_STATUS_REQ: u8 = 3;
+pub const W_SCAN_REQ: u8 = 4;
 pub const W_STATUS: u8 = 0x81;
+pub const W_SCAN_RESULT: u8 = 0x82;
 pub const SSID_MAX: usize = 32;
 /// WPA2 passphrase bounds (IEEE 802.11i): 8..=63 printable characters, or exactly 64 hex digits (the raw PSK).
 pub const PSK_MIN: usize = 8;
@@ -82,6 +86,8 @@ pub enum Request {
     Join(Creds),
     Leave,
     StatusReq,
+    /// Scan for networks (#871): answered with SCAN_RESULT pages, or one page saying `Busy` while a join is in progress.
+    ScanReq,
 }
 
 /// Where the device's station stands.
@@ -167,6 +173,7 @@ impl Request {
         match self {
             Request::Leave => put(out, 0, &[W_LEAVE]),
             Request::StatusReq => put(out, 0, &[W_STATUS_REQ]),
+            Request::ScanReq => put(out, 0, &[W_SCAN_REQ]),
             Request::Join(c) => {
                 let n = put(out, 0, &[W_JOIN, c.ssid_len])?;
                 let n = put(out, n, c.ssid())?;
@@ -182,6 +189,7 @@ impl Request {
         match kind {
             W_LEAVE if rest.is_empty() => Some(Request::Leave),
             W_STATUS_REQ if rest.is_empty() => Some(Request::StatusReq),
+            W_SCAN_REQ if rest.is_empty() => Some(Request::ScanReq),
             W_JOIN => {
                 let (&sl, rest) = rest.split_first()?;
                 let (ssid, rest) = rest.split_at_checked(usize::from(sl))?;
@@ -193,6 +201,181 @@ impl Request {
             }
             _ => None,
         }
+    }
+}
+
+/// Entries a SCAN_RESULT page carries, and the longest entry (ssid length, ssid, bssid, channel, rssi, auth).
+pub const SCAN_PAGE_ENTRIES: usize = 6;
+pub const SCAN_ENTRY_MAX: usize = 1 + SSID_MAX + 6 + 3;
+/// The longest SCAN_RESULT body.
+pub const SCAN_PAGE_MAX: usize = 5 + SCAN_PAGE_ENTRIES * SCAN_ENTRY_MAX;
+/// Most pages of one scan (the device keeps the strongest `SCAN_MAX_APS` networks).
+pub const SCAN_MAX_PAGES: usize = 6;
+pub const SCAN_MAX_APS: usize = SCAN_PAGE_ENTRIES * SCAN_MAX_PAGES;
+
+/// How a network protects itself, as far as the station can tell from the beacon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Auth {
+    Open = 0,
+    Wep = 1,
+    Wpa = 2,
+    Wpa2 = 3,
+    Wpa3 = 4,
+    /// WPA2 and WPA3 both (transition mode).
+    Wpa2Wpa3 = 5,
+    /// 802.1X / enterprise: this station cannot join it.
+    Enterprise = 6,
+    Other = 7,
+}
+
+impl Auth {
+    pub const fn from_u8(n: u8) -> Option<Auth> {
+        match n {
+            0 => Some(Auth::Open),
+            1 => Some(Auth::Wep),
+            2 => Some(Auth::Wpa),
+            3 => Some(Auth::Wpa2),
+            4 => Some(Auth::Wpa3),
+            5 => Some(Auth::Wpa2Wpa3),
+            6 => Some(Auth::Enterprise),
+            7 => Some(Auth::Other),
+            _ => None,
+        }
+    }
+}
+
+/// One network in a scan. The SSID is a neighbour's public beacon, but `Debug` shows its length only (bench logs are
+/// quoted in public issues); the console word that lists a scan prints it on purpose, to the person at the bench.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScanEntry {
+    ssid: [u8; SSID_MAX],
+    ssid_len: u8,
+    pub bssid: [u8; 6],
+    pub channel: u8,
+    pub rssi: i8,
+    pub auth: Auth,
+}
+
+impl core::fmt::Debug for ScanEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ScanEntry {{ ssid: {} B, ch {}, rssi {}, {:?} }}", self.ssid_len, self.channel, self.rssi, self.auth)
+    }
+}
+
+impl ScanEntry {
+    /// `None` for an SSID over 32 bytes (a hidden network has an empty one, which is allowed).
+    pub fn new(ssid: &[u8], bssid: [u8; 6], channel: u8, rssi: i8, auth: Auth) -> Option<ScanEntry> {
+        let mut e = ScanEntry { ssid: [0; SSID_MAX], ssid_len: ssid.len() as u8, bssid, channel, rssi, auth };
+        e.ssid.get_mut(..ssid.len())?.copy_from_slice(ssid);
+        Some(e)
+    }
+
+    pub fn ssid(&self) -> &[u8] {
+        self.ssid.get(..usize::from(self.ssid_len)).unwrap_or(&[])
+    }
+
+    fn encode(&self, out: &mut [u8], at: usize) -> Option<usize> {
+        let n = put(out, at, &[self.ssid_len])?;
+        let n = put(out, n, self.ssid())?;
+        let n = put(out, n, &self.bssid)?;
+        let [rssi] = self.rssi.to_le_bytes();
+        put(out, n, &[self.channel, rssi, self.auth as u8])
+    }
+
+    fn decode(b: &[u8]) -> Option<(ScanEntry, &[u8])> {
+        let (&sl, rest) = b.split_first()?;
+        let (ssid, rest) = rest.split_at_checked(usize::from(sl))?;
+        let (bssid, rest) = rest.split_first_chunk::<6>()?;
+        let (&[channel, rssi, auth], rest) = rest.split_first_chunk::<3>()?;
+        Some((ScanEntry::new(ssid, *bssid, channel, i8::from_le_bytes([rssi]), Auth::from_u8(auth)?)?, rest))
+    }
+}
+
+/// How a scan went.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ScanStatus {
+    /// Results follow (`pages` of them; possibly zero entries when nothing was heard).
+    Done = 0,
+    /// A join is in progress: the radio does not scan during one (#502). Ask again after the station reports.
+    Busy = 1,
+    /// The radio could not scan.
+    Fault = 2,
+}
+
+/// One page of a scan's result. A scan with `pages` pages sends pages `0..pages` in order; `Busy` and `Fault` are a single
+/// page with `pages` 0 and no entries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScanPage {
+    pub status: ScanStatus,
+    pub page: u8,
+    pub pages: u8,
+    count: u8,
+    entries: [Option<ScanEntry>; SCAN_PAGE_ENTRIES],
+}
+
+impl ScanPage {
+    /// A `Busy` or `Fault` answer.
+    pub const fn refused(status: ScanStatus) -> ScanPage {
+        ScanPage { status, page: 0, pages: 0, count: 0, entries: [None; SCAN_PAGE_ENTRIES] }
+    }
+
+    /// Page `page` of `pages` holding `entries` (at most [`SCAN_PAGE_ENTRIES`]).
+    pub fn new(page: u8, pages: u8, entries: &[ScanEntry]) -> Option<ScanPage> {
+        if entries.len() > SCAN_PAGE_ENTRIES || page >= pages || usize::from(pages) > SCAN_MAX_PAGES {
+            return None;
+        }
+        let mut p = ScanPage {
+            status: ScanStatus::Done,
+            page,
+            pages,
+            count: entries.len() as u8,
+            entries: [None; SCAN_PAGE_ENTRIES],
+        };
+        for (slot, e) in p.entries.iter_mut().zip(entries) {
+            *slot = Some(*e);
+        }
+        Some(p)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &ScanEntry> {
+        self.entries.iter().flatten()
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut n = put(out, 0, &[W_SCAN_RESULT, self.status as u8, self.page, self.pages, self.count])?;
+        for e in self.entries() {
+            n = e.encode(out, n)?;
+        }
+        Some(n)
+    }
+
+    /// A SCAN_RESULT body (kind byte included), consumed exactly; `None` for anything else.
+    pub fn decode(body: &[u8]) -> Option<ScanPage> {
+        let (&[k, st, page, pages, count], mut rest) = body.split_first_chunk::<5>()? else { return None };
+        let status = match st {
+            0 => ScanStatus::Done,
+            1 => ScanStatus::Busy,
+            2 => ScanStatus::Fault,
+            _ => return None,
+        };
+        if k != W_SCAN_RESULT || usize::from(count) > SCAN_PAGE_ENTRIES || usize::from(pages) > SCAN_MAX_PAGES {
+            return None;
+        }
+        // a refusal is one empty page 0 of 0; a result has its page inside its pages
+        if (status != ScanStatus::Done && (pages != 0 || page != 0 || count != 0))
+            || (status == ScanStatus::Done && page >= pages)
+        {
+            return None;
+        }
+        let mut p = ScanPage { status, page, pages, count, entries: [None; SCAN_PAGE_ENTRIES] };
+        for slot in p.entries.iter_mut().take(usize::from(count)) {
+            let (e, r) = ScanEntry::decode(rest)?;
+            *slot = Some(e);
+            rest = r;
+        }
+        rest.is_empty().then_some(p)
     }
 }
 
@@ -259,6 +442,80 @@ mod tests {
         let s = format!("{:?}", Request::Join(creds()));
         assert!(!s.contains("labnet") && !s.contains("horse"), "{s}");
         assert!(s.contains("6 B") && s.contains("13 B"), "{s}");
+    }
+
+    fn ap(name: &[u8], ch: u8, rssi: i8, auth: Auth) -> ScanEntry {
+        ScanEntry::new(name, [2, 0, 0, 0, 0, ch], ch, rssi, auth).unwrap()
+    }
+
+    #[test]
+    fn scan_req_is_one_byte() {
+        let mut b = [0u8; 2];
+        assert_eq!(Request::ScanReq.encode(&mut b), Some(1));
+        assert_eq!(b[0], W_SCAN_REQ);
+        assert_eq!(Request::decode(&[W_SCAN_REQ]), Some(Request::ScanReq));
+        assert_eq!(Request::decode(&[W_SCAN_REQ, 1]), None);
+    }
+
+    #[test]
+    fn a_scan_page_round_trips_and_its_layout_is_pinned() {
+        let es = [ap(b"lab", 6, -50, Auth::Wpa2), ap(b"", 11, -80, Auth::Open)];
+        let p = ScanPage::new(1, 3, &es).unwrap();
+        let mut b = [0u8; SCAN_PAGE_MAX];
+        let n = p.encode(&mut b).unwrap();
+        assert_eq!(
+            &b[..n],
+            &[0x82, 0, 1, 3, 2, 3, b'l', b'a', b'b', 2, 0, 0, 0, 0, 6, 6, 0xCE, 3, 0, 2, 0, 0, 0, 0, 11, 11, 0xB0, 0]
+        );
+        assert_eq!(ScanPage::decode(&b[..n]), Some(p));
+        assert_eq!(p.entries().count(), 2);
+        // exactly consumed: one byte short or long is refused
+        assert_eq!(ScanPage::decode(&b[..n - 1]), None);
+        let mut long = b;
+        long[n] = 0;
+        assert_eq!(ScanPage::decode(&long[..n + 1]), None);
+    }
+
+    #[test]
+    fn a_full_page_fits_the_stated_maximum() {
+        let es: [ScanEntry; SCAN_PAGE_ENTRIES] = core::array::from_fn(|i| ap(&[b'x'; 32], i as u8, -40, Auth::Wpa3));
+        let p = ScanPage::new(0, 1, &es).unwrap();
+        let mut b = [0u8; SCAN_PAGE_MAX];
+        assert_eq!(p.encode(&mut b), Some(SCAN_PAGE_MAX));
+        assert_eq!(ScanPage::decode(&b), Some(p));
+        assert!(SCAN_PAGE_MAX < 300 && SCAN_MAX_APS == 36);
+    }
+
+    #[test]
+    fn busy_and_fault_are_single_empty_pages_and_bad_pages_are_refused() {
+        for st in [ScanStatus::Busy, ScanStatus::Fault] {
+            let p = ScanPage::refused(st);
+            let mut b = [0u8; 8];
+            let n = p.encode(&mut b).unwrap();
+            assert_eq!(n, 5);
+            assert_eq!(ScanPage::decode(&b[..n]), Some(p));
+        }
+        assert_eq!(ScanPage::decode(&[0x82, 1, 0, 1, 0]), None, "a refusal with pages");
+        assert_eq!(ScanPage::decode(&[0x82, 0, 2, 2, 0]), None, "page past the pages");
+        assert_eq!(ScanPage::decode(&[0x82, 0, 0, 7, 0]), None, "more pages than a scan has");
+        assert_eq!(ScanPage::decode(&[0x82, 3, 0, 0, 0]), None, "unknown status");
+        assert_eq!(ScanPage::decode(&[0x82, 0, 0, 1, 7]), None, "more entries than a page holds");
+        assert_eq!(ScanPage::decode(&[0x81, 0, 0, 1, 0]), None, "a status body");
+        // an entry with an SSID past the body, an SSID over 32 bytes, an unknown auth
+        assert_eq!(ScanPage::decode(&[0x82, 0, 0, 1, 1, 9, b'a']), None);
+        let mut big = std::vec![0x82, 0, 0, 1, 1, 33];
+        big.extend_from_slice(&[b'a'; 33]);
+        big.extend_from_slice(&[0; 9]);
+        assert_eq!(ScanPage::decode(&big), None);
+        assert_eq!(ScanPage::decode(&[0x82, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0xF0, 9]), None);
+        assert!(ScanPage::new(2, 2, &[]).is_none() && ScanPage::new(0, 7, &[]).is_none());
+        assert!(ScanPage::new(0, 1, &[ap(b"a", 1, 0, Auth::Open); SCAN_PAGE_ENTRIES + 1]).is_none());
+    }
+
+    #[test]
+    fn a_scan_entry_never_shows_its_ssid_in_debug() {
+        let s = format!("{:?}", ap(b"neighbour", 1, -70, Auth::Wpa2));
+        assert!(!s.contains("neighbour") && s.contains("9 B"), "{s}");
     }
 
     #[test]
