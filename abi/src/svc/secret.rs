@@ -109,10 +109,15 @@ payload!(Request<'a>, id::SECRET, VERSION_MIN, VERSION, Kind::Request);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply<'a> {
     /// The caller's secrets held, and whether any persistent storage exists (false: session only).
-    Info { held: u8, persistent: bool },
+    Info {
+        held: u8,
+        persistent: bool,
+    },
     Stored,
     /// The secret's value.
-    Value { data: &'a [u8] },
+    Value {
+        data: &'a [u8],
+    },
     Deleted,
 }
 
@@ -193,7 +198,9 @@ mod tests {
             assert_eq!(bad.put_body(&mut Writer::new(&mut buf)), Err(WireError::BadValue));
         }
         let big = [0u8; VALUE_MAX + 1];
-        assert!(Request::Put { key: "k", value: &big, persist: Persist::Session }.put_body(&mut Writer::new(&mut buf)).is_err());
+        assert!(Request::Put { key: "k", value: &big, persist: Persist::Session }
+            .put_body(&mut Writer::new(&mut buf))
+            .is_err());
         assert!(Reply::Value { data: &big }.put_body(&mut Writer::new(&mut buf)).is_err());
     }
 }
