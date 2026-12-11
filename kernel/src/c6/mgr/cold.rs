@@ -69,6 +69,8 @@ pub(in crate::c6) struct Inst {
     got: u32,
     /// Asked windows that went away without arriving.
     lost: u8,
+    /// A window this install asked for was still being written when it ended (kept across the reset `end` does).
+    orphan: bool,
     /// The last install's outcome, for `result` (kept across the reset `end` does).
     result: Option<Result<(u32, u8), &'static str>>,
     /// A card window that failed (`window_failed`), until the next pass reads it.
@@ -87,6 +89,7 @@ impl Inst {
             since: 0,
             got: 0,
             lost: 0,
+            orphan: false,
             result: None,
             failed: None,
         }
@@ -235,10 +238,12 @@ pub(crate) fn window_failed(status: i32) {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn poll(w: &mut Work, now: u64) {
     match w.s.inst.step {
-        // a window fs was still writing when the install stopped lands held: nobody else asks for windows
+        // a window fs was still writing when this install stopped lands held: released then, and only that one
+        // (the updater, #640, holds windows of its own across passes)
         Step::Idle => {
-            if queue().window().is_some() {
+            if w.s.inst.orphan && queue().window().is_some() {
                 queue().release();
+                w.s.inst.orphan = false;
             }
         }
         Step::Scan => scan(w),
@@ -433,7 +438,10 @@ fn end(w: &mut Work, r: Result<(), &'static str>) {
     if !q.drop_window() && q.window().is_some() {
         q.release();
     }
+    // fs is still writing this install's window: it lands held later, and the idle pass releases it then
+    let orphan = q.window_open();
     w.s.inst = Inst::new();
+    w.s.inst.orphan = orphan;
     w.s.inst.result = Some(match (r, t) {
         (Ok(()), Some(t)) => Ok((t.fw_id, t.slot)),
         (Ok(()), None) => Err("no_target"),
