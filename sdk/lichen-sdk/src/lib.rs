@@ -34,6 +34,7 @@ pub mod os;
 pub mod proc;
 pub mod random;
 pub mod rt;
+pub mod sntp;
 pub mod system;
 pub mod time;
 
