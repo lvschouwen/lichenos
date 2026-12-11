@@ -1,0 +1,30 @@
+[package]
+name = "lichen-net"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lichen network service core (#770): smoltcp behind an Ethernet-frame Link; DHCPv4, IPv6 link-local + SLAAC + DAD, RDNSS, DNS A/AAAA, TCP/UDP socket table with per-owner quotas. no_std, no alloc, no unsafe."
+
+[features]
+# The size probe binary (src/size_probe.rs): not part of any image, only for measuring the crate's .text.
+size-probe = []
+
+[[bin]]
+name = "net-size-probe"
+path = "src/size_probe.rs"
+required-features = ["size-probe"]
+
+[dependencies]
+# 0BSD (owner decision 2026-12-11). Pinned: the iface/dns config counts below are build-time features of this crate.
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-ipv6-slaac", "proto-dhcpv4", "proto-dns",
+    "socket-tcp", "socket-udp", "socket-dns", "socket-dhcpv4",
+    # v4, link-local and up to two global addresses, with room for a renumbering overlap.
+    "iface-max-addr-count-6", "iface-max-route-count-4", "iface-max-prefix-count-2",
+    # Dual-stack answers (A + AAAA) and DHCP + RDNSS servers.
+    "dns-max-result-count-4", "dns-max-server-count-4", "dns-max-name-size-128",
+] }
+
+[dev-dependencies]
+smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc"] }
+heapless = { version = "0.9", default-features = false }

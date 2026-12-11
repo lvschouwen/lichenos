@@ -1,0 +1,173 @@
+//! The [`Link`] a transport implements and the adapter that presents it to smoltcp as a `Device`.
+//! The adapter also sniffs received frames for RDNSS and DAD conflicts (smoltcp has neither).
+
+use core::net::Ipv6Addr;
+
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::time::Instant;
+
+use crate::ra;
+
+/// Largest Ethernet frame (no FCS) the adapter handles; the link's `mtu` must not exceed it.
+pub const FRAME_MAX: usize = 1536;
+/// IPv6 RDNSS servers kept at once.
+pub const RDNSS_MAX: usize = 2;
+
+/// An Ethernet-frame transport: the P4 side of the P4 <-> C6 link carries these as the Ethernet channel.
+pub trait Link {
+    /// Whether the radio is associated and frames flow. A drop is a link loss: the stack tears down and restarts.
+    fn up(&self) -> bool;
+    /// Largest frame `send` accepts, at most [`FRAME_MAX`].
+    fn mtu(&self) -> usize;
+    /// Copies the next received frame into `buf` and returns its length, `None` when none is queued.
+    fn recv(&mut self, buf: &mut [u8]) -> Option<usize>;
+    /// Queues one frame; false when the link is full or down (the frame is dropped, IP retransmits).
+    fn send(&mut self, frame: &[u8]) -> bool;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Rdnss {
+    pub addr: Ipv6Addr,
+    pub expires_ms: u64,
+}
+
+pub(crate) struct Dev<L> {
+    pub link: L,
+    mac: [u8; 6],
+    rx: [u8; FRAME_MAX],
+    rx_len: usize,
+    pub rdnss: [Option<Rdnss>; RDNSS_MAX],
+    pub rdnss_changed: bool,
+    /// The address under DAD, while one is.
+    pub dad_target: Option<Ipv6Addr>,
+    pub dad_conflict: bool,
+    pub tx_dropped: u32,
+}
+
+impl<L: Link> Dev<L> {
+    pub fn new(link: L, mac: [u8; 6]) -> Self {
+        Dev {
+            link,
+            mac,
+            rx: [0; FRAME_MAX],
+            rx_len: 0,
+            rdnss: [None; RDNSS_MAX],
+            rdnss_changed: false,
+            dad_target: None,
+            dad_conflict: false,
+            tx_dropped: 0,
+        }
+    }
+
+    /// Reads one frame and sniffs it; the frame stays in `rx` for the caller.
+    fn fetch(&mut self, now_ms: u64) -> bool {
+        let Some(n) = self.link.recv(&mut self.rx) else { return false };
+        self.rx_len = n.min(FRAME_MAX);
+        let frame = self.rx.get(..self.rx_len).unwrap_or(&[]);
+        if let Some(t) = self.dad_target {
+            if ra::dad_conflict(frame, &t, self.mac) {
+                self.dad_conflict = true;
+            }
+        }
+        let mut seen: [Option<(Ipv6Addr, u32)>; 4] = [None; 4];
+        let mut k = 0;
+        ra::rdnss(frame, |a, life| {
+            if let Some(s) = seen.get_mut(k) {
+                *s = Some((a, life));
+                k += 1;
+            }
+        });
+        for (addr, life) in seen.into_iter().flatten() {
+            self.learn_rdnss(addr, life, now_ms);
+        }
+        true
+    }
+
+    fn learn_rdnss(&mut self, addr: Ipv6Addr, life_s: u32, now_ms: u64) {
+        let exp = now_ms.saturating_add(u64::from(life_s).saturating_mul(1000));
+        let slot = self
+            .rdnss
+            .iter()
+            .position(|r| r.is_some_and(|r| r.addr == addr))
+            .or_else(|| self.rdnss.iter().position(Option::is_none));
+        let Some(slot) = slot.and_then(|i| self.rdnss.get_mut(i)) else { return };
+        let new = (life_s > 0).then_some(Rdnss { addr, expires_ms: exp });
+        if slot.map(|r| r.addr) != new.map(|r| r.addr) {
+            self.rdnss_changed = true;
+        }
+        *slot = new;
+    }
+
+    pub fn expire_rdnss(&mut self, now_ms: u64) {
+        for r in self.rdnss.iter_mut() {
+            if r.is_some_and(|r| r.expires_ms <= now_ms) {
+                *r = None;
+                self.rdnss_changed = true;
+            }
+        }
+    }
+
+    /// While no interface exists (DAD): read and sniff, discard.
+    pub fn drain(&mut self, now_ms: u64) {
+        while self.fetch(now_ms) {}
+    }
+
+    pub fn send_raw(&mut self, frame: &[u8]) {
+        if !self.link.send(frame) {
+            self.tx_dropped = self.tx_dropped.wrapping_add(1);
+        }
+    }
+}
+
+pub(crate) struct Rx<'a>(&'a [u8]);
+pub(crate) struct Tx<'a, L>(&'a mut L, &'a mut u32);
+
+impl RxToken for Rx<'_> {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(self.0)
+    }
+}
+
+impl<L: Link> TxToken for Tx<'_, L> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut buf = [0u8; FRAME_MAX];
+        // smoltcp never asks for more than the MTU we advertised (<= FRAME_MAX).
+        let slot = buf.get_mut(..len).map_or(&mut [][..], |s| s);
+        let r = f(slot);
+        if !self.0.send(slot) {
+            *self.1 = self.1.wrapping_add(1);
+        }
+        r
+    }
+}
+
+impl<L: Link> Device for Dev<L> {
+    type RxToken<'a>
+        = Rx<'a>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = Tx<'a, L>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, ts: Instant) -> Option<(Rx<'_>, Tx<'_, L>)> {
+        let now = u64::try_from(ts.total_millis()).unwrap_or(0);
+        if !self.fetch(now) {
+            return None;
+        }
+        let frame = self.rx.get(..self.rx_len)?;
+        Some((Rx(frame), Tx(&mut self.link, &mut self.tx_dropped)))
+    }
+
+    fn transmit(&mut self, _ts: Instant) -> Option<Tx<'_, L>> {
+        Some(Tx(&mut self.link, &mut self.tx_dropped))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = self.link.mtu().min(FRAME_MAX);
+        c
+    }
+}

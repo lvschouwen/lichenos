@@ -1,0 +1,491 @@
+//! Owners, quotas and the TCP/UDP socket table.
+
+use core::net::IpAddr;
+
+use smoltcp::socket::{tcp, udp};
+use smoltcp::wire::{IpAddress, IpEndpoint};
+
+use crate::dev::Link;
+use crate::stack::{NetStack, Phase, TCP_BUF, TCP_SLOTS, UDP_BUF, UDP_SLOTS};
+use crate::types::*;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Owner {
+    pub caps: Caps,
+    pub quota: Quota,
+    pub sockets: u8,
+    pub bytes: u32,
+    pub dns: u8,
+}
+
+/// A connect to a host name: resolve, then try the addresses in turn.
+#[derive(Clone, Copy)]
+pub(crate) struct HostJob {
+    pub dns: DnsId,
+    pub resolved: bool,
+    pub addrs: AddrList,
+    pub next: usize,
+    pub port: u16,
+    pub total_deadline: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TcpSlot {
+    pub owner: Option<OwnerId>,
+    pub gen: u8,
+    pub family: Family,
+    pub phase: TcpPhase,
+    pub err: Option<Error>,
+    pub deadline: u64,
+    pub lport: u16,
+    pub closing: bool,
+    pub job: Option<HostJob>,
+}
+
+impl TcpSlot {
+    pub const FREE: TcpSlot = TcpSlot {
+        owner: None,
+        gen: 0,
+        family: Family::Any,
+        phase: TcpPhase::Idle,
+        err: None,
+        deadline: 0,
+        lport: 0,
+        closing: false,
+        job: None,
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct UdpSlot {
+    pub owner: Option<OwnerId>,
+    pub gen: u8,
+    pub family: Family,
+    pub lost: bool,
+}
+
+impl UdpSlot {
+    pub const FREE: UdpSlot = UdpSlot { owner: None, gen: 0, family: Family::Any, lost: false };
+}
+
+const TCP_COST: u32 = 2 * TCP_BUF as u32;
+const UDP_COST: u32 = 2 * UDP_BUF as u32;
+
+impl<'a, L: Link> NetStack<'a, L> {
+    /// Registers (or re-registers, when it holds nothing) an owner with its capabilities and limits.
+    pub fn register_owner(&mut self, id: OwnerId, caps: Caps, quota: Quota) -> Result<(), Error> {
+        let slot = self.owners.get_mut(usize::from(id.0)).ok_or(Error::NoOwner)?;
+        if slot.is_some_and(|o| o.sockets > 0 || o.dns > 0) {
+            return Err(Error::State);
+        }
+        *slot = Some(Owner { caps, quota, sockets: 0, bytes: 0, dns: 0 });
+        Ok(())
+    }
+
+    /// The owner died: abort and free every socket and lookup it held, then forget it.
+    pub fn release_owner(&mut self, id: OwnerId) {
+        for i in 0..TCP_SLOTS {
+            if self.tcp.get(i).is_some_and(|s| s.owner == Some(id)) {
+                self.free_tcp(i);
+            }
+        }
+        for i in 0..UDP_SLOTS {
+            if self.udp.get(i).is_some_and(|s| s.owner == Some(id)) {
+                self.free_udp(i);
+            }
+        }
+        for i in 0..self.dnsq.len() {
+            if self.dnsq.get(i).is_some_and(|j| j.owner == Some(id)) {
+                self.free_dns(i);
+            }
+        }
+        if let Some(o) = self.owners.get_mut(usize::from(id.0)) {
+            *o = None;
+        }
+    }
+
+    /// (sockets, bytes, lookups) the owner holds.
+    pub fn owner_usage(&self, id: OwnerId) -> Option<(u8, u32, u8)> {
+        self.owners.get(usize::from(id.0))?.map(|o| (o.sockets, o.bytes, o.dns))
+    }
+
+    pub(crate) fn owner(&mut self, id: OwnerId) -> Result<&mut Owner, Error> {
+        self.owners.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::NoOwner)
+    }
+
+    pub(crate) fn need(&mut self, id: OwnerId, cap: Caps) -> Result<(), Error> {
+        if self.owner(id)?.caps.has(cap) {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+
+    fn charge(&mut self, id: OwnerId, cost: u32) -> Result<(), Error> {
+        let o = self.owner(id)?;
+        let bytes = o.bytes.checked_add(cost).ok_or(Error::Quota)?;
+        if o.sockets >= o.quota.sockets || bytes > o.quota.bytes {
+            return Err(Error::Quota);
+        }
+        o.sockets += 1;
+        o.bytes = bytes;
+        Ok(())
+    }
+
+    fn refund(&mut self, id: OwnerId, cost: u32) {
+        if let Ok(o) = self.owner(id) {
+            o.sockets = o.sockets.saturating_sub(1);
+            o.bytes = o.bytes.saturating_sub(cost);
+        }
+    }
+
+    pub(crate) fn tcp_idx(&self, owner: OwnerId, s: Sock) -> Result<usize, Error> {
+        let i = usize::from(s.idx);
+        match self.tcp.get(i) {
+            Some(t) if !s.udp && t.owner == Some(owner) && t.gen == s.gen => Ok(i),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    fn udp_idx(&self, owner: OwnerId, s: Sock) -> Result<usize, Error> {
+        let i = usize::from(s.idx);
+        match self.udp.get(i) {
+            Some(t) if s.udp && t.owner == Some(owner) && t.gen == s.gen => Ok(i),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    pub(crate) fn tcp_sock(&mut self, i: usize) -> &mut tcp::Socket<'a> {
+        let h = *self.tcp_h.get(i).unwrap_or(&self.tcp_h[0]);
+        self.sockets.get_mut::<tcp::Socket>(h)
+    }
+
+    fn udp_sock(&mut self, i: usize) -> &mut udp::Socket<'a> {
+        let h = *self.udp_h.get(i).unwrap_or(&self.udp_h[0]);
+        self.sockets.get_mut::<udp::Socket>(h)
+    }
+
+    pub(crate) fn free_tcp(&mut self, i: usize) {
+        let Some(slot) = self.tcp.get(i).copied() else { return };
+        let Some(owner) = slot.owner else { return };
+        if let Some(j) = slot.job {
+            if let Some(d) = self.dnsq.get(usize::from(j.dns.idx)) {
+                if d.owner == Some(owner) && d.gen == j.dns.gen {
+                    self.free_dns(usize::from(j.dns.idx));
+                }
+            }
+        }
+        self.tcp_sock(i).abort();
+        self.refund(owner, TCP_COST);
+        self.tcp[i] = TcpSlot { gen: slot.gen.wrapping_add(1), ..TcpSlot::FREE };
+    }
+
+    fn free_udp(&mut self, i: usize) {
+        let Some(slot) = self.udp.get(i).copied() else { return };
+        let Some(owner) = slot.owner else { return };
+        self.udp_sock(i).close();
+        self.refund(owner, UDP_COST);
+        self.udp[i] = UdpSlot { gen: slot.gen.wrapping_add(1), ..UdpSlot::FREE };
+    }
+
+    pub fn tcp_open(&mut self, owner: OwnerId, family: Family) -> Result<Sock, Error> {
+        let caps = self.owner(owner)?.caps;
+        if !caps.has(Caps::CONNECT) && !caps.has(Caps::LISTEN) {
+            return Err(Error::Denied);
+        }
+        let i = self.tcp.iter().position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
+        self.charge(owner, TCP_COST)?;
+        self.tcp_sock(i).abort();
+        let slot = &mut self.tcp[i];
+        let gen = slot.gen;
+        *slot = TcpSlot { owner: Some(owner), gen, family, ..TcpSlot::FREE };
+        Ok(Sock { udp: false, idx: i as u8, gen })
+    }
+
+    pub fn tcp_connect(&mut self, owner: OwnerId, s: Sock, addr: IpAddr, port: u16) -> Result<(), Error> {
+        let i = self.tcp_idx(owner, s)?;
+        self.need(owner, Caps::CONNECT)?;
+        let slot = self.tcp[i];
+        if slot.phase != TcpPhase::Idle {
+            return Err(self.tcp_err(i).unwrap_or(Error::State));
+        }
+        if !slot.family.allows(&addr) {
+            return Err(Error::Family);
+        }
+        if port == 0 {
+            return Err(Error::Invalid);
+        }
+        self.connect_to(i, addr, port)?;
+        self.tcp[i].phase = TcpPhase::Connecting;
+        self.tcp[i].deadline = self.now_ms.saturating_add(self.cfg.connect_timeout_ms);
+        Ok(())
+    }
+
+    /// Starts the smoltcp connect of slot `i`; shared by the plain connect and the host job's attempts.
+    pub(crate) fn connect_to(&mut self, i: usize, addr: IpAddr, port: u16) -> Result<(), Error> {
+        if self.phase != Phase::Running {
+            return Err(Error::NoRoute);
+        }
+        if !self.usable(&addr) {
+            return Err(Error::NoRoute);
+        }
+        let local = self.next_port();
+        let h = *self.tcp_h.get(i).ok_or(Error::Stale)?;
+        let iface = self.iface.as_mut().ok_or(Error::NoRoute)?;
+        let sock = self.sockets.get_mut::<tcp::Socket>(h);
+        sock.set_timeout(None);
+        sock.connect(iface.context(), IpEndpoint::new(IpAddress::from(addr), port), local).map_err(|e| match e {
+            tcp::ConnectError::InvalidState => Error::State,
+            tcp::ConnectError::Unaddressable => Error::NoRoute,
+        })
+    }
+
+    pub fn tcp_listen(&mut self, owner: OwnerId, s: Sock, port: u16) -> Result<(), Error> {
+        let i = self.tcp_idx(owner, s)?;
+        self.need(owner, Caps::LISTEN)?;
+        if self.tcp[i].phase != TcpPhase::Idle {
+            return Err(self.tcp_err(i).unwrap_or(Error::State));
+        }
+        if port == 0 {
+            return Err(Error::Invalid);
+        }
+        self.tcp_sock(i).listen(port).map_err(|_| Error::State)?;
+        self.tcp[i].phase = TcpPhase::Listening;
+        self.tcp[i].lport = port;
+        Ok(())
+    }
+
+    pub(crate) fn tcp_err(&self, i: usize) -> Option<Error> {
+        self.tcp.get(i).and_then(|s| s.err)
+    }
+
+    pub fn tcp_send(&mut self, owner: OwnerId, s: Sock, data: &[u8]) -> Result<usize, Error> {
+        let i = self.tcp_idx(owner, s)?;
+        if let Some(e) = self.tcp_err(i) {
+            return Err(e);
+        }
+        if self.tcp[i].phase != TcpPhase::Established {
+            return Err(Error::State);
+        }
+        let sock = self.tcp_sock(i);
+        if !sock.may_send() {
+            return Err(Error::State);
+        }
+        match sock.send_slice(data) {
+            Ok(0) if !data.is_empty() => Err(Error::WouldBlock),
+            Ok(n) => Ok(n),
+            Err(_) => Err(Error::State),
+        }
+    }
+
+    pub fn tcp_recv(&mut self, owner: OwnerId, s: Sock, buf: &mut [u8]) -> Result<usize, Error> {
+        let i = self.tcp_idx(owner, s)?;
+        if let Some(e) = self.tcp_err(i) {
+            return Err(e);
+        }
+        let closing = self.tcp[i].closing;
+        match self.tcp[i].phase {
+            TcpPhase::Established | TcpPhase::Closed => {}
+            _ => return Err(Error::State),
+        }
+        match self.tcp_sock(i).recv_slice(buf) {
+            Ok(0) if !buf.is_empty() => Err(Error::WouldBlock),
+            Ok(n) => Ok(n),
+            Err(tcp::RecvError::Finished) => Err(Error::Eof),
+            Err(tcp::RecvError::InvalidState) => Err(if closing { Error::Eof } else { Error::Reset }),
+        }
+    }
+
+    /// Graceful close (FIN); data already queued is still delivered. `tcp_release` frees the slot.
+    pub fn tcp_close(&mut self, owner: OwnerId, s: Sock) -> Result<(), Error> {
+        let i = self.tcp_idx(owner, s)?;
+        self.tcp[i].closing = true;
+        self.tcp_sock(i).close();
+        Ok(())
+    }
+
+    /// Cancels a connect or lookup in progress and aborts the connection (RST); the socket is idle again.
+    pub fn tcp_cancel(&mut self, owner: OwnerId, s: Sock) -> Result<(), Error> {
+        let i = self.tcp_idx(owner, s)?;
+        let slot = self.tcp[i];
+        if let Some(j) = slot.job {
+            self.free_dns(usize::from(j.dns.idx));
+        }
+        self.tcp_sock(i).abort();
+        self.tcp[i] = TcpSlot { phase: TcpPhase::Idle, ..TcpSlot { job: None, err: None, closing: false, ..slot } };
+        Ok(())
+    }
+
+    /// Aborts and frees the socket and returns its quota.
+    pub fn tcp_release(&mut self, owner: OwnerId, s: Sock) -> Result<(), Error> {
+        let i = self.tcp_idx(owner, s)?;
+        self.free_tcp(i);
+        Ok(())
+    }
+
+    pub fn tcp_status(&mut self, owner: OwnerId, s: Sock) -> Result<TcpStatus, Error> {
+        let i = self.tcp_idx(owner, s)?;
+        let slot = self.tcp[i];
+        let sock = self.tcp_sock(i);
+        let peer = sock.remote_endpoint().map(|e| (IpAddr::from(e.addr), e.port));
+        Ok(TcpStatus {
+            phase: slot.phase,
+            can_send: sock.may_send() && sock.can_send(),
+            can_recv: sock.can_recv(),
+            send_space: sock.send_capacity().saturating_sub(sock.send_queue()),
+            recv_avail: sock.recv_queue(),
+            error: slot.err,
+            peer,
+        })
+    }
+
+    pub fn udp_open(&mut self, owner: OwnerId, family: Family) -> Result<Sock, Error> {
+        self.need(owner, Caps::UDP)?;
+        let i = self.udp.iter().position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
+        self.charge(owner, UDP_COST)?;
+        let slot = &mut self.udp[i];
+        let gen = slot.gen;
+        *slot = UdpSlot { owner: Some(owner), gen, family, lost: false };
+        Ok(Sock { udp: true, idx: i as u8, gen })
+    }
+
+    /// Binds to `port`; 0 picks an ephemeral port. A chosen port needs `LISTEN`. Rebinding after a link loss
+    /// clears the loss.
+    pub fn udp_bind(&mut self, owner: OwnerId, s: Sock, port: u16) -> Result<(), Error> {
+        let i = self.udp_idx(owner, s)?;
+        self.need(owner, if port == 0 { Caps::UDP } else { Caps::LISTEN })?;
+        let port = if port == 0 { self.next_port() } else { port };
+        let sock = self.udp_sock(i);
+        sock.close();
+        sock.bind(port).map_err(|_| Error::State)?;
+        self.udp[i].lost = false;
+        Ok(())
+    }
+
+    pub fn udp_send_to(&mut self, owner: OwnerId, s: Sock, addr: IpAddr, port: u16, data: &[u8]) -> Result<(), Error> {
+        let i = self.udp_idx(owner, s)?;
+        let slot = self.udp[i];
+        if slot.lost {
+            return Err(Error::LinkLost);
+        }
+        if !slot.family.allows(&addr) {
+            return Err(Error::Family);
+        }
+        if !self.usable(&addr) {
+            return Err(Error::NoRoute);
+        }
+        if !self.udp_sock(i).is_open() {
+            self.udp_bind(owner, s, 0)?;
+        }
+        let ep = IpEndpoint::new(IpAddress::from(addr), port);
+        self.udp_sock(i).send_slice(data, ep).map_err(|e| match e {
+            udp::SendError::BufferFull => Error::WouldBlock,
+            udp::SendError::Unaddressable => Error::Invalid,
+        })
+    }
+
+    pub fn udp_recv_from(&mut self, owner: OwnerId, s: Sock, buf: &mut [u8]) -> Result<(usize, IpAddr, u16), Error> {
+        let i = self.udp_idx(owner, s)?;
+        let slot = self.udp[i];
+        if slot.lost {
+            return Err(Error::LinkLost);
+        }
+        loop {
+            let (n, meta) = self.udp_sock(i).recv_slice(buf).map_err(|e| match e {
+                udp::RecvError::Exhausted => Error::WouldBlock,
+                udp::RecvError::Truncated => Error::Invalid,
+            })?;
+            let from = IpAddr::from(meta.endpoint.addr);
+            // A V4 socket does not see V6 datagrams and vice versa; smoltcp delivers both to a bound port.
+            if slot.family.allows(&from) {
+                return Ok((n, from, meta.endpoint.port));
+            }
+        }
+    }
+
+    pub fn udp_release(&mut self, owner: OwnerId, s: Sock) -> Result<(), Error> {
+        let i = self.udp_idx(owner, s)?;
+        self.free_udp(i);
+        Ok(())
+    }
+
+    /// Link loss: abort every live socket with `LinkLost`; owners release them.
+    pub(crate) fn abort_all_for_link_loss(&mut self) {
+        for i in 0..TCP_SLOTS {
+            let slot = self.tcp[i];
+            if slot.owner.is_some() && slot.phase != TcpPhase::Idle {
+                if let Some(j) = slot.job {
+                    self.free_dns(usize::from(j.dns.idx));
+                }
+                self.tcp_sock(i).abort();
+                let t = &mut self.tcp[i];
+                t.phase = TcpPhase::Failed;
+                t.err = Some(Error::LinkLost);
+                t.job = None;
+            }
+        }
+        for i in 0..UDP_SLOTS {
+            if self.udp[i].owner.is_some() {
+                self.udp_sock(i).close();
+                self.udp[i].lost = true;
+            }
+        }
+        for j in self.dnsq.iter_mut().filter(|j| j.owner.is_some() && j.fin.is_none()) {
+            j.fin = Some(DnsState::Failed(Error::LinkLost));
+        }
+    }
+
+    /// Per-poll TCP bookkeeping: connect completion, failure, timeout, accepted listeners.
+    pub(crate) fn step_tcp(&mut self) {
+        let now = self.now_ms;
+        for i in 0..TCP_SLOTS {
+            let slot = self.tcp[i];
+            if slot.owner.is_none() {
+                continue;
+            }
+            let state = self.tcp_sock(i).state();
+            match slot.phase {
+                TcpPhase::Connecting if slot.job.is_some_and(|j| !j.resolved) => {}
+                TcpPhase::Connecting => match state {
+                    tcp::State::Closed => self.attempt_failed(i, Error::Refused),
+                    tcp::State::SynSent | tcp::State::SynReceived if now >= slot.deadline => {
+                        self.attempt_failed(i, Error::TimedOut)
+                    }
+                    tcp::State::SynSent | tcp::State::SynReceived => {}
+                    _ => self.tcp[i].phase = TcpPhase::Established,
+                },
+                TcpPhase::Listening => self.step_listener(i, state),
+                TcpPhase::Established if state == tcp::State::Closed => self.tcp[i].phase = TcpPhase::Closed,
+                _ => {}
+            }
+        }
+    }
+
+    fn step_listener(&mut self, i: usize, state: tcp::State) {
+        if matches!(state, tcp::State::Listen | tcp::State::SynReceived) {
+            return;
+        }
+        let slot = self.tcp[i];
+        let sock = self.tcp_sock(i);
+        let peer = sock.remote_endpoint().map(|e| IpAddr::from(e.addr));
+        if state != tcp::State::Closed && peer.is_some_and(|p| slot.family.allows(&p)) {
+            self.tcp[i].phase = TcpPhase::Established;
+        } else {
+            // Wrong family for this socket, or the half-open connection died: listen again.
+            sock.abort();
+            let _ = sock.listen(slot.lport);
+        }
+    }
+
+    /// A connect attempt failed: next address of a host job, else the socket fails with `err`.
+    pub(crate) fn attempt_failed(&mut self, i: usize, err: Error) {
+        if self.tcp[i].job.is_some() && self.next_attempt(i) {
+            return;
+        }
+        self.tcp_sock(i).abort();
+        let t = &mut self.tcp[i];
+        t.phase = TcpPhase::Failed;
+        t.err = Some(err);
+        t.job = None;
+    }
+}
