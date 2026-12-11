@@ -143,6 +143,7 @@ impl Server {
                 })
             }
             Request::Addrs => return Ok(Reply::Addrs(addr_info(&status))),
+            Request::NtpServers => return Ok(Reply::NtpServers(ntp_list(&status))),
             _ => {}
         }
         let o = self.owner(net, pid, out_caps).map_err(errno)?;
@@ -205,7 +206,7 @@ impl Server {
                 DnsState::Failed(e) => Err(e),
             },
             Request::DnsCancel { id } => net.dns_cancel(o, DnsId::from_raw(id)).map(|_| Reply::DnsCancelled),
-            Request::Info | Request::Addrs => Err(Error::Invalid),
+            Request::Info | Request::Addrs | Request::NtpServers => Err(Error::Invalid),
         }
     }
 
@@ -246,6 +247,14 @@ impl Server {
             peer: t.peer,
         }))
     }
+}
+
+fn ntp_list(s: &Status) -> [Option<core::net::IpAddr>; wire::ADDRS_MAX] {
+    let mut out = [None; wire::ADDRS_MAX];
+    for (slot, a) in out.iter_mut().zip(s.ntp.iter()) {
+        *slot = Some(a);
+    }
+    out
 }
 
 fn addr_info(s: &Status) -> wire::AddrInfo {
@@ -289,5 +298,6 @@ fn op_of(r: &Request<'_>) -> u16 {
         Request::DnsPoll { .. } => op::DNS_POLL,
         Request::DnsCancel { .. } => op::DNS_CANCEL,
         Request::Addrs => op::ADDRS,
+        Request::NtpServers => op::NTP_SERVERS,
     }
 }

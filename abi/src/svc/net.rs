@@ -7,7 +7,7 @@
 //!
 //! **Capabilities** (`manifest::op_needs`, kernel-attested): every op that creates traffic needs `cap::NET`; `LISTEN`
 //! and `BIND` to a chosen port (incoming traffic) also need `cap::NET_LISTEN`, which no SD app may hold. `INFO` and
-//! `ADDRS` need nothing. A refused op is `EPERM`.
+//! `ADDRS` and `NTP_SERVERS` need nothing. A refused op is `EPERM`.
 //!
 //! **Nonblocking.** No op waits on the network: `RECV` with nothing queued is `EAGAIN`, `SEND` with a full buffer is
 //! `EAGAIN`, `CONNECT` returns at once and `STATUS` says when it is `Established` or `Failed`. The SDK client polls (or
@@ -56,7 +56,9 @@ pub mod op {
     pub const DNS_POLL: u16 = 16;
     pub const DNS_CANCEL: u16 = 17;
     pub const ADDRS: u16 = 18;
-    pub const LAST: u16 = 18;
+    /// The NTP servers the network offered (DHCP option 42), a list like the DNS servers (#872).
+    pub const NTP_SERVERS: u16 = 19;
+    pub const LAST: u16 = 19;
 }
 
 wire_enum! {
@@ -165,6 +167,7 @@ pub enum Request<'a> {
     DnsPoll { id: u16 },
     DnsCancel { id: u16 },
     Addrs,
+    NtpServers,
 }
 
 fn max_ok(m: u8) -> WireResult<u8> {
@@ -204,12 +207,13 @@ impl Request<'_> {
             Request::DnsPoll { .. } => op::DNS_POLL,
             Request::DnsCancel { .. } => op::DNS_CANCEL,
             Request::Addrs => op::ADDRS,
+            Request::NtpServers => op::NTP_SERVERS,
         }
     }
 
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Request::Info | Request::Addrs => Ok(()),
+            Request::Info | Request::Addrs | Request::NtpServers => Ok(()),
             Request::Open { kind, family } => {
                 kind.put(w)?;
                 family.put(w)
@@ -261,6 +265,7 @@ impl<'a> Request<'a> {
         Ok(match o {
             op::INFO => Request::Info,
             op::ADDRS => Request::Addrs,
+            op::NTP_SERVERS => Request::NtpServers,
             op::OPEN => Request::Open { kind: SockKind::get(r)?, family: Family::get(r)? },
             op::CONNECT => Request::Connect { sock: r.u32()?, addr: get_addr(r)?, port: port_ok(r.u16()?)? },
             op::CONNECT_HOST => Request::ConnectHost { sock: r.u32()?, port: port_ok(r.u16()?)?, host: host(r)? },
@@ -346,6 +351,8 @@ pub enum Reply<'a> {
     DnsDone([Option<IpAddr>; ADDRS_MAX]),
     DnsCancelled,
     Addrs(AddrInfo),
+    /// `NTP_SERVERS`: the servers the network offered, packed like a DNS list; empty when it offered none.
+    NtpServers([Option<IpAddr>; ADDRS_MAX]),
 }
 
 fn put_opt_v4(w: &mut Writer, a: &Option<(Ipv4Addr, u8)>) -> WireResult<()> {
@@ -440,6 +447,7 @@ impl Reply<'_> {
             Reply::DnsPending | Reply::DnsDone(_) => op::DNS_POLL,
             Reply::DnsCancelled => op::DNS_CANCEL,
             Reply::Addrs(_) => op::ADDRS,
+            Reply::NtpServers(_) => op::NTP_SERVERS,
         }
     }
 
@@ -486,6 +494,7 @@ impl Reply<'_> {
                 w.u8(1)?;
                 put_list(w, l)
             }
+            Reply::NtpServers(ref l) => put_list(w, l),
             Reply::Addrs(ref a) => {
                 a.dad.put(w)?;
                 w.u8(u8::from(a.link_up))?;
@@ -560,6 +569,7 @@ impl<'a> Reply<'a> {
                 _ => return Err(WireError::BadValue),
             },
             op::DNS_CANCEL => Reply::DnsCancelled,
+            op::NTP_SERVERS => Reply::NtpServers(get_list(r)?),
             op::ADDRS => {
                 let dad = Dad::get(r)?;
                 let link_up = r.bool()?;
@@ -608,6 +618,7 @@ mod tests {
             &[
                 Request::Info,
                 Request::Addrs,
+                Request::NtpServers,
                 Request::Open { kind: SockKind::Tcp, family: Family::Any },
                 Request::Open { kind: SockKind::Udp, family: Family::V6 },
                 Request::Connect { sock: 1, addr: V4, port: 80 },
@@ -675,6 +686,8 @@ mod tests {
                 Reply::DnsDone([Some(V6), Some(V4), None, None]),
                 Reply::DnsCancelled,
                 Reply::Addrs(info),
+                Reply::NtpServers([Some(V4), Some(V6), None, None]),
+                Reply::NtpServers([None; ADDRS_MAX]),
                 Reply::Addrs(AddrInfo {
                     ipv4: None,
                     gateway4: None,
@@ -725,7 +738,7 @@ mod tests {
     fn the_capabilities_a_net_op_needs() {
         use crate::manifest::{cap, op_needs};
         let n = |o| op_needs(id::NET, o);
-        for o in [op::INFO, op::ADDRS] {
+        for o in [op::INFO, op::ADDRS, op::NTP_SERVERS] {
             assert_eq!(n(o), 0, "read-only status needs nothing");
         }
         for o in [op::OPEN, op::CONNECT, op::CONNECT_HOST, op::SEND, op::RECV, op::SENDTO, op::DNS_START, op::STATUS] {

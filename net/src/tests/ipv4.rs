@@ -17,6 +17,38 @@ fn dhcp_lease_route_and_dns() {
     assert_eq!(l.peer.dad_probes_seen, 0);
 }
 
+fn ntp_lab(ntp: &[u8]) -> Lab {
+    let pc = PeerCfg { v6: false, dns: names(), ntp: ntp.to_vec(), ..PeerCfg::default() };
+    lab(pc, V4Mode::Dhcp, false)
+}
+
+#[test]
+fn dhcp_ntp_servers_are_reported_and_dropped_with_the_lease() {
+    let mut l = ntp_lab(&[192, 0, 2, 123, 192, 0, 2, 124]);
+    l.online();
+    let s = l.net.status();
+    assert_eq!(s.ntp.get(0), Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 123))));
+    assert_eq!(s.ntp.get(1), Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 124))));
+    assert_eq!(s.ntp.len(), 2);
+    // a network that offers none says none
+    let mut none = v4_lab();
+    none.online();
+    assert!(none.net.status().ntp.is_empty());
+}
+
+#[test]
+fn unusable_ntp_options_are_ignored() {
+    // not a multiple of four, and addresses nobody can serve time from
+    let mut l = ntp_lab(&[192, 0, 2, 9, 1, 2, 3]);
+    l.online();
+    assert_eq!(l.net.status().ntp.len(), 1, "the whole quads before the stray bytes");
+    for bad in [[0u8, 0, 0, 0], [127, 0, 0, 1], [224, 0, 0, 1], [255, 255, 255, 255]] {
+        let mut l = ntp_lab(&bad);
+        l.online();
+        assert!(l.net.status().ntp.is_empty(), "{bad:?}");
+    }
+}
+
 #[test]
 fn dns_a_tcp_echo_and_udp_over_v4() {
     let mut l = v4_lab();

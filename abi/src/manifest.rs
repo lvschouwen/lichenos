@@ -111,7 +111,7 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::TIME_SET) => cap::TIME_SET,
         (id::PROC, _) => cap::SPAWN,
         (id::SECRET, _) => cap::APP_SECRETS,
-        (id::NET, svc::net::op::INFO | svc::net::op::ADDRS) => 0,
+        (id::NET, svc::net::op::INFO | svc::net::op::ADDRS | svc::net::op::NTP_SERVERS) => 0,
         (id::NET, svc::net::op::LISTEN | svc::net::op::BIND) => cap::NET | cap::NET_LISTEN,
         (id::NET, _) => cap::NET,
         _ => 0,

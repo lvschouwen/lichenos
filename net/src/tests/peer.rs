@@ -38,11 +38,22 @@ pub struct PeerCfg {
     pub rdnss_life: u32,
     pub dad_conflict: bool,
     pub dns: Vec<(&'static str, Option<Ipv4Addr>, Option<Ipv6Addr>)>,
+    /// NTP servers the DHCP server offers (option 42), as raw option bytes.
+    pub ntp: Vec<u8>,
 }
 
 impl Default for PeerCfg {
     fn default() -> Self {
-        PeerCfg { v4: true, v6: true, dhcp: true, rdnss: None, rdnss_life: 600, dad_conflict: false, dns: Vec::new() }
+        PeerCfg {
+            v4: true,
+            v6: true,
+            dhcp: true,
+            rdnss: None,
+            rdnss_life: 600,
+            dad_conflict: false,
+            dns: Vec::new(),
+            ntp: Vec::new(),
+        }
     }
 }
 
@@ -332,6 +343,7 @@ impl Peer {
                 DhcpMessageType::Request => DhcpMessageType::Ack,
                 _ => continue,
             };
+            let opt = [DhcpOption { kind: 42, data: &self.cfg.ntp }];
             let rep = DhcpRepr {
                 message_type: kind,
                 transaction_id: req.transaction_id,
@@ -353,7 +365,7 @@ impl Peer {
                 lease_duration: Some(3600),
                 renew_duration: None,
                 rebind_duration: None,
-                additional_options: &[],
+                additional_options: if self.cfg.ntp.is_empty() { &[] } else { &opt },
             };
             let mut out = vec![0u8; rep.buffer_len()];
             rep.emit(&mut DhcpPacket::new_unchecked(&mut out[..])).unwrap();

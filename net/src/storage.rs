@@ -13,6 +13,8 @@ pub const MAX_TCP: usize = 16;
 pub const MAX_UDP: usize = 8;
 /// DNS queries in flight, all classes.
 pub const DNS_SLOTS: usize = 4;
+/// Bytes of a DHCP reply kept (a reply with a long option list is cut: smoltcp then keeps only what it parsed).
+pub const DHCP_RX: usize = 640;
 /// Datagrams queued per UDP socket and direction.
 pub const UDP_PKTS: usize = 4;
 /// Sockets in smoltcp's set beyond the TCP and UDP ones: DNS and DHCP.
@@ -70,6 +72,8 @@ pub struct Aux {
     pub(crate) udp_rx_meta: [[udp::PacketMetadata; UDP_PKTS]; MAX_UDP],
     pub(crate) udp_tx_meta: [[udp::PacketMetadata; UDP_PKTS]; MAX_UDP],
     pub(crate) dns_q: [Option<dns::DnsQuery>; DNS_SLOTS],
+    /// The last DHCP reply, kept so its options beyond smoltcp's own (NTP servers) can be read.
+    pub(crate) dhcp_rx: [u8; DHCP_RX],
 }
 
 impl Aux {
@@ -80,6 +84,7 @@ impl Aux {
             udp_rx_meta: [[udp::PacketMetadata::EMPTY; UDP_PKTS]; MAX_UDP],
             udp_tx_meta: [[udp::PacketMetadata::EMPTY; UDP_PKTS]; MAX_UDP],
             dns_q: [NONE; DNS_SLOTS],
+            dhcp_rx: [0; DHCP_RX],
         }
     }
 }
