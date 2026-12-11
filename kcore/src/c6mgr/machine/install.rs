@@ -18,6 +18,12 @@
 //! - One ROM entry; a refused one is tried once more at the ROM's own rate. The write is not retried: a stream may not
 //!   be read again, the source starts over.
 //!
+//! The stage (owner 2026-12-11, decision A): one copy at C6 flash 0 boots both pairs. When the C6's is neither the new
+//! pair's nor c6rec's, the install rewrites it after the kernel, under the install record, header last
+//! (`c6rom::stage_writes`), then checks it whole and the working slot's kernel. Only within the working pair's link
+//! major: a stage is taken to boot every kernel of its major. **Limit:** a link-major change is not installable by this
+//! path yet (`stage_major`, refused before any erase).
+//!
 //! The repair (#734 recovery without SD, then the full image back): when the C6 runs the recovery image (`c6rec`) in
 //! the working pair's own slot, `install` of exactly that pair's image writes that slot. It is then a session like the
 //! boot's: the install record is set before anything is erased and counts against the bounds, the selector must name
