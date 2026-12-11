@@ -114,6 +114,7 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::NET, svc::net::op::INFO | svc::net::op::ADDRS | svc::net::op::NTP_SERVERS) => 0,
         (id::NET, svc::net::op::LISTEN | svc::net::op::BIND) => cap::NET | cap::NET_LISTEN,
         (id::NET, _) => cap::NET,
+        (id::SENSOR, svc::sensor::op::CALIBRATE) => cap::SETTINGS_WRITE,
         _ => 0,
     }
 }
@@ -254,7 +255,8 @@ const SERVICES_ALL: u32 = 1 << id::SYSTEM
     | 1 << id::RNG
     | 1 << id::NET
     | 1 << id::NETLINK
-    | 1 << id::SECRET;
+    | 1 << id::SECRET
+    | 1 << id::SENSOR;
 
 /// The services an app loaded from SD may ask for: every real one; never the kernel's echo test service (#753 L3) or
 /// the display service, which only the gfx system image's table entry names (#790).

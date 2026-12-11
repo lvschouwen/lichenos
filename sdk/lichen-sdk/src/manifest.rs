@@ -36,15 +36,18 @@ pub const fn services(ids: &[u16]) -> u32 {
     let mut m = 0;
     let mut i = 0;
     while i < ids.len() {
-        // the services an app may ask for: SYSTEM..INPUT (1-5), the random service and the network service; the kernel-only ids (echo, display, blk, entropy) are not
-        assert!((ids[i] <= id::INPUT || ids[i] == id::RNG || ids[i] == id::NET) && ids[i] != 0, "not a service id");
+        // the services an app may ask for: SYSTEM..INPUT (1-5), the random service and the network service and the sensor service; the kernel-only ids (echo, display, blk, entropy) are not
+        assert!(
+            (ids[i] <= id::INPUT || ids[i] == id::RNG || ids[i] == id::NET || ids[i] == id::SENSOR) && ids[i] != 0,
+            "not a service id"
+        );
         m |= 1 << ids[i];
         i += 1;
     }
     m
 }
 
-const SERVICES_ALL: u32 = services(&[id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::RNG, id::NET]);
+const SERVICES_ALL: u32 = services(&[id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::RNG, id::NET, id::SENSOR]);
 
 const fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> usize {
     let mut i = 0;
