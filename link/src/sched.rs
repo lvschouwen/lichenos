@@ -1,7 +1,7 @@
 //! Transmit priority across the channels (#636). The link layer has per-channel credits and one shared window; this
 //! says which ready channel goes next, so sustained Wi-Fi cannot starve LoRa, Bluetooth, the backlight or control.
 //!
-//! Order, highest first: control, backlight, lora, hci, wifi, diag ([`PRIORITY`]). Channel 6 (`Image`) is reserved
+//! Order, highest first: control, backlight, lora, hci, wifi, net, diag ([`PRIORITY`]). Channel 6 (`Image`) is reserved
 //! and never scheduled. Strict priority would starve diag behind a saturated Wi-Fi channel, so a channel that was
 //! ready and sendable but passed over [`STARVE_LIMIT`] times in a row is served next, whatever its rank (control excepted:
 //! it is never delayed). That frame
@@ -14,8 +14,8 @@ use crate::frame::{Channel, CHANNELS};
 use crate::link::Link;
 
 /// Channels in transmit order, highest priority first. `Image` is absent on purpose.
-pub const PRIORITY: [Channel; 6] =
-    [Channel::Control, Channel::Backlight, Channel::Lora, Channel::Hci, Channel::Wifi, Channel::Diag];
+pub const PRIORITY: [Channel; 7] =
+    [Channel::Control, Channel::Backlight, Channel::Lora, Channel::Hci, Channel::Wifi, Channel::Net, Channel::Diag];
 
 /// Consecutive passed-over picks after which a ready channel jumps the queue once.
 pub const STARVE_LIMIT: u8 = 16;

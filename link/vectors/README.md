@@ -17,8 +17,8 @@ little endian. Maximum frame 1536 bytes (three 512-byte SDIO blocks), header 22 
 | off | size | field   | meaning |
 |-----|------|---------|---------|
 | 0   | 1    | major   | protocol major (1). |
-| 1   | 1    | minor   | protocol minor (2); informational, a different minor is accepted. |
-| 2   | 1    | channel | 0 control, 1 diag, 2 backlight, 3 lora, 4 wifi, 5 hci, 6 image (reserved: it decodes, but its capability bit is never granted). Append-only. |
+| 1   | 1    | minor   | protocol minor (3); informational for frames, a different minor is accepted (but see HELLO: its length depends on the minor). |
+| 2   | 1    | channel | 0 control, 1 diag, 2 backlight, 3 lora, 4 wifi, 5 hci, 6 image (reserved: it decodes, but its capability bit is never granted), 7 net (minor 3, #870: raw Ethernet frames, see Channel 7). Append-only. |
 | 3   | 1    | flags   | reserved, must be 0. |
 | 4   | 2    | length  | payload bytes, at most 1514. |
 | 6   | 2    | session | 0 during the handshake; afterwards a tag derived from both nonces (never 0). |
@@ -42,7 +42,7 @@ A frame with several defects must give the same refusal name in every implementa
 5. `Version`: major is not 1. The CRC held, so a link layer may still read the header and a first payload byte to
    answer a foreign-major HELLO with REFUSE (see below).
 6. `BadFlags`: flags is not 0.
-7. `UnknownChannel`: channel above 6.
+7. `UnknownChannel`: channel above 7.
 
 Link-level refusals (state-dependent; the Rust crate counts each separately). Session frames (session tag not 0)
 are checked in this order, first failure wins:
@@ -74,8 +74,8 @@ first payload byte (message type; HELLO is 1). Everything else may change with a
 
 | type | name      | layout after the type byte |
 |------|-----------|----------------------------|
-| 1    | HELLO     | major u8, minor u8, caps u32, max_frame u16, window u16, credits 7 x u16, nonce u32, build_id u32 (33 bytes in all) |
-| 2    | HELLO_ACK | the HELLO layout with the answerer's values, then echo u32 = the HELLO's nonce, session u16 = the session tag (39 bytes) |
+| 1    | HELLO     | major u8, minor u8, caps u32, max_frame u16, window u16, credits 7 x u16 (channels 0..=6), nonce u32, build_id u32, and from minor 3 on credit7 u16 (channel 7's) after the build id (33 bytes, 35 from minor 3) |
+| 2    | HELLO_ACK | the HELLO layout with the answerer's values, then echo u32 = the HELLO's nonce, session u16 = the session tag (39 bytes, 41 from minor 3) |
 | 3    | REFUSE    | reason u8 (1 major, 2 caps, 3 frame, 4 nonce), major u8, minor u8 of the refuser, echo u32 = the refused HELLO's nonce (8 bytes; echo 0 when the HELLO's major is foreign and its nonce position is unknown) |
 | 4    | IDENT_REQ | nothing (1 byte) |
 | 5    | IDENT     | chip u8, major u8, minor u8, build_id u32, md5 16 bytes, free_heap u32, min_heap u32 (32 bytes) |
@@ -181,6 +181,7 @@ Lines starting with `#` are comments; every other line is `field | field | ...` 
   `ok major= minor= channel= session= seq= ack= credit= payload=<hex or ->`. The frame is decoded alone, no state.
 - `control.txt`: `name | control payload hex | expected`: `refuse BadControl` or the decoded message
   (`HELLO ...`, `HELLO_ACK ...`, `REFUSE ...`, `IDENT_REQ`, `IDENT ...`).
+- `net.txt`: `name | channel 7 payload hex (long frames abbreviated) | expected`: `frame <len>`, `NOT_UP` or `refuse <NetRefusal>`.
 - `handshake.txt`: `scenario | direction | frame hex | what the receiving end concludes`. Every scenario starts with
   fresh links: a device (C6) with caps 0x7f, max_frame 1536, window 4, credits per channel 2,2,2,4,4,2,2 (scenario
   `caps-intersection`: caps 0x1f; `stale-refuse`: the device requires caps 0x08 and the host has only caps 0x01;
@@ -190,3 +191,23 @@ Lines starting with `#` are comments; every other line is `field | field | ...` 
   ...) and answer with exactly the next `D->H` line when it has a reply. The `D->H` notes are what a host
   concludes and are for the host driver's tests (they come from the Rust host, which in `session-refusals` and
   `caps-intersection` is not replayed). Scenario `session-refusals`, `not-up` and `window-and-frame-size` pin the session-frame order above. Scenario `control-reserve` pins the window reserve, `quiesce-and-error` the new messages and their direction rule, `heartbeat` an empty control frame between data frames (the replay feeds frames only; the timer is not replayed). The configs offer caps 0x7f but channel 6 is never granted, so notes read `caps=0x3f`.
+
+## Channel 7: Net (minor 3, #870)
+
+One raw Ethernet frame per payload, 14..=1514 bytes (destination, source, ethertype, up to 1500 bytes of payload; no
+FCS), no prefix, so the transport can DMA a frame straight into the IP stack's buffer. The P4 runs the IP stack; the
+C6 only bridges the station's Ethernet to this channel.
+
+A payload of 1..=13 bytes is a signal: byte `0x01` NOT_UP (device to host, exactly one byte) means the station is not
+associated and the frame just sent was dropped; the device sends it once per transition, not per frame. An empty
+payload, any other short payload and an unknown signal byte are refused (`Empty`, `BadSignal`, `UnknownSignal`); a
+payload above 1514 is `Oversize` (the link already refuses it by length). `net.txt` has the cases.
+
+Flow control is the link's: a credit per frame, the shared window, tail drop on the device (about 8 queued received
+frames; the newest frame is dropped when the queue is full and nothing blocks control). A frame without a credit is
+dropped by the sender; IP retransmits. Transmit order: control, backlight, lora, hci, wifi, net, diag, so Net never
+delays Wi-Fi control or the radios and still beats diag (aging promotes it after 16 passed picks).
+
+Minor-3 compatibility: a minor-3 HELLO is 2 bytes longer (credit7), which a minor-2 peer refuses as `BadControl`. The
+P4 and the C6 are installed as a pair, so both speak minor 3 or both minor 2. The channel is on only when both
+capability bitmaps carry bit 7; the A/B image channel (6) stays reserved.

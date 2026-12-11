@@ -5,7 +5,7 @@
 //! lints below forbid indexing, unchecked arithmetic, `unwrap`, `expect` and `panic!` outside tests).
 //!
 //! Layers: [`frame`] (wire header, CRC-32), [`msg`] (control-channel messages), [`link`] (handshake, sequence,
-//! credits, window, heartbeat), [`sched`] (transmit priority), [`timesync`] (P4 <-> C6 clock correlation, #779), [`wifi`] (the Wi-Fi channel's bodies, #770). The wire format is documented in `v3/link/vectors/README.md`, next to the golden vectors
+//! credits, window, heartbeat), [`sched`] (transmit priority), [`timesync`] (P4 <-> C6 clock correlation, #779), [`wifi`] (the Wi-Fi channel's bodies, #770), [`net`] (the Ethernet channel, #870). The wire format is documented in `v3/link/vectors/README.md`, next to the golden vectors
 //! the tests compare byte for byte.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -26,13 +26,14 @@ extern crate std;
 pub mod frame;
 pub mod link;
 pub mod msg;
+pub mod net;
 pub mod sched;
 pub mod timesync;
 pub mod wifi;
 
 pub use frame::{
     decode, encode, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD,
-    MINOR_TIME, VERSION_MAJOR, VERSION_MINOR,
+    MINOR_NET, MINOR_TIME, VERSION_MAJOR, VERSION_MINOR,
 };
 pub use link::{
     Block, Config, Counters, Established, Event, GrantError, Link, Role, Rx, SendError, State, CONTROL_RESERVE,

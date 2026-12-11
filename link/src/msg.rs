@@ -16,7 +16,7 @@
 //!
 //! HELLO, HELLO_ACK and REFUSE travel in session 0 (seq 0, ack 0, credit 0); IDENT_REQ and IDENT inside a session.
 
-use crate::frame::CHANNELS;
+use crate::frame::{CHANNELS, MINOR_NET};
 
 pub const T_HELLO: u8 = 1;
 pub const T_HELLO_ACK: u8 = 2;
@@ -47,7 +47,7 @@ pub mod error_code {
 }
 
 /// Largest encoded control message.
-pub const MAX_CONTROL: usize = 40;
+pub const MAX_CONTROL: usize = 41;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -200,16 +200,23 @@ impl<'a> R<'a> {
     }
 }
 
+/// Credits in the fixed part of a HELLO (channels 0..=6); channel 7's follows the build id from minor 3.
+const FIXED_CREDITS: usize = 7;
+
 fn put_hello(w: &mut W, h: &Hello) -> Option<()> {
     w.put(&[h.major, h.minor])?;
     w.put(&h.caps.to_le_bytes())?;
     w.put(&h.max_frame.to_le_bytes())?;
     w.put(&h.window.to_le_bytes())?;
-    for c in h.credits {
+    for c in h.credits.iter().take(FIXED_CREDITS) {
         w.put(&c.to_le_bytes())?;
     }
     w.put(&h.nonce.to_le_bytes())?;
-    w.put(&h.build_id.to_le_bytes())
+    w.put(&h.build_id.to_le_bytes())?;
+    if h.minor >= MINOR_NET {
+        w.put(&h.credits.last().copied().unwrap_or(0).to_le_bytes())?;
+    }
+    Some(())
 }
 
 fn get_hello(r: &mut R) -> Option<Hello> {
@@ -219,10 +226,16 @@ fn get_hello(r: &mut R) -> Option<Hello> {
     let max_frame = r.u16()?;
     let window = r.u16()?;
     let mut credits = [0u16; CHANNELS];
-    for c in credits.iter_mut() {
+    // The last channel's credit is not in the fixed part: it follows the build id from minor 3 on.
+    for c in credits.iter_mut().take(FIXED_CREDITS) {
         *c = r.u16()?;
     }
-    Some(Hello { major, minor, caps, max_frame, window, credits, nonce: r.u32()?, build_id: r.u32()? })
+    let nonce = r.u32()?;
+    let build_id = r.u32()?;
+    if minor >= MINOR_NET {
+        *credits.last_mut()? = r.u16()?;
+    }
+    Some(Hello { major, minor, caps, max_frame, window, credits, nonce, build_id })
 }
 
 impl Control {
@@ -337,7 +350,7 @@ mod tests {
             caps: 0x1F,
             max_frame: 1536,
             window: 8,
-            credits: [1, 2, 3, 4, 5, 6, 7],
+            credits: [1, 2, 3, 4, 5, 6, 7, 8],
             nonce: 0xDEAD_BEEF,
             build_id: 0x0102_0304,
         }
@@ -372,12 +385,29 @@ mod tests {
     }
 
     #[test]
+    fn minor_three_hello_carries_channel_seven_credit() {
+        let mut b = [0u8; MAX_CONTROL];
+        let h3 = Hello { minor: 3, ..hello() };
+        assert_eq!(Control::Hello(h3).encode(&mut b), Some(35));
+        assert_eq!(Control::decode(&b[..35]), Some(Control::Hello(h3)));
+        assert_eq!(Control::HelloAck { hello: h3, echo: 1, session: 2 }.encode(&mut b), Some(41));
+        assert_eq!(Control::decode(&b[..41]), Some(Control::HelloAck { hello: h3, echo: 1, session: 2 }));
+        // a minor-2 HELLO has no slot for it: the credit reads back as 0, and the longer form is not accepted
+        let h2 = Hello { minor: 2, ..hello() };
+        assert_eq!(Control::Hello(h2).encode(&mut b), Some(33));
+        assert_eq!(Control::decode(&b[..33]).map(|c| matches!(c, Control::Hello(h) if h.credits[7] == 0)), Some(true));
+        Control::Hello(h3).encode(&mut b);
+        b[1 + 1] = 2; // minor byte of the 35-byte form claims minor 2
+        assert_eq!(Control::decode(&b[..35]), None);
+    }
+
+    #[test]
     fn new_messages_refuse_bad_fields() {
         assert!(Control::decode(&[T_QUIESCE, 0, 0, 0, 0, 0]).is_none(), "reason 0");
         assert!(Control::decode(&[T_QUIESCE, 3, 0, 0, 0, 0]).is_none(), "reason 3");
         assert!(Control::decode(&[T_QUIESCE, 1, 0, 0, 0]).is_none(), "truncated");
         assert!(Control::decode(&[T_QUIESCE_ACK, 0, 0, 0, 0, 0]).is_none(), "trailing");
-        assert!(Control::decode(&[T_ERROR, 1, 0, 7, 0, 0, 0, 0]).is_none(), "channel 7");
+        assert!(Control::decode(&[T_ERROR, 1, 0, 8, 0, 0, 0, 0]).is_none(), "channel 8");
         assert!(Control::decode(&[T_ERROR, 1, 0, 6, 0, 0, 0, 0]).is_some(), "channel 6 is a number, reported as is");
         assert!(Control::decode(&[T_ERROR, 9, 9, 0xFF, 0, 0, 0, 0]).is_some(), "unknown code");
     }

@@ -135,7 +135,7 @@ fn hello_body() -> Hello {
         caps: 0x7F,
         max_frame: 1536,
         window: 4,
-        credits: [2, 2, 2, 4, 4, 2, 2],
+        credits: [2, 2, 2, 4, 4, 2, 2, 2],
         nonce: 0x1122_3344,
         build_id: 0xAABB_CCDD,
     }
@@ -213,6 +213,15 @@ fn control_cases() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("hello", hello.clone()),
         ("hello-minor-skew", enc(Control::Hello(Hello { minor: 7, ..hello_body() }))),
+        ("hello-minor-3", enc(Control::Hello(Hello { minor: 3, credits: [2, 2, 2, 4, 4, 2, 2, 6], ..hello_body() }))),
+        (
+            "hello-ack-minor-3",
+            enc(Control::HelloAck {
+                hello: Hello { minor: 3, nonce: 0x5566_7788, credits: [2, 2, 2, 4, 4, 2, 2, 6], ..hello_body() },
+                echo: 0x1122_3344,
+                session: 0x3be6,
+            }),
+        ),
         ("hello-major-2", enc(Control::Hello(Hello { major: 2, ..hello_body() }))),
         (
             "hello-ack",
@@ -272,7 +281,7 @@ fn host_cfg() -> Config {
         required: 0,
         max_frame: 1536,
         window: 4,
-        credits: [2, 2, 2, 4, 4, 2, 2],
+        credits: [2, 2, 2, 4, 4, 2, 2, 2],
         build_id: 0xAABB_CCDD,
         heartbeat_ms: 0,
         loss_ms: 0,
@@ -603,9 +612,49 @@ fn handshake_transcripts_are_byte_stable_and_a_fresh_device_replays_them() {
     }
 }
 
+fn describe_net(p: &[u8]) -> String {
+    use lichen_link::net::{decode, NetMsg};
+    match decode(p) {
+        Ok(NetMsg::Frame(f)) => format!("frame {}", f.len()),
+        Ok(NetMsg::NotUp) => "NOT_UP".into(),
+        Err(e) => format!("refuse {e:?}"),
+    }
+}
+
+#[test]
+fn net_vectors_are_byte_stable_and_decode_as_written() {
+    let eth = |n: usize| -> Vec<u8> {
+        let mut f = vec![0xAB; n];
+        if n >= 14 {
+            f[..6].copy_from_slice(&[0xFF; 6]);
+            f[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+            f[12..14].copy_from_slice(&[0x08, 0x06]);
+        }
+        f
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("not-up", lichen_link::net::NOT_UP.to_vec()),
+        ("frame-min", eth(14)),
+        ("frame-60", eth(60)),
+        ("frame-1514", eth(1514)),
+        ("empty", vec![]),
+        ("unknown-signal", vec![2]),
+        ("signal-with-tail", vec![1, 0]),
+        ("short-13", eth(13)),
+        ("oversize-1515", eth(1515)),
+    ];
+    let hexed = |b: &[u8]| if b.len() > 24 { format!("{}...({} bytes)", hex(&b[..14]), b.len()) } else { hex(b) };
+    let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_net(b))).collect();
+    check("net.txt", &render("name | channel 7 payload hex (long frames: header bytes and length) | expected (see README.md)", lines));
+    for (n, b) in &cases {
+        let want = data_lines("net.txt").into_iter().find(|l| l.starts_with(&format!("{n} | "))).unwrap();
+        assert!(want.ends_with(&describe_net(b)), "{n}");
+    }
+}
+
 #[test]
 fn constants_match_the_readme() {
-    assert_eq!((HEADER_LEN, CHANNELS), (22, 7));
+    assert_eq!((HEADER_LEN, CHANNELS), (22, 8));
     let readme = std::fs::read_to_string(dir().join("README.md")).unwrap();
     for needle in ["0xCBF43926", "1536", "1514", "22"] {
         assert!(readme.contains(needle), "README lacks {needle}");

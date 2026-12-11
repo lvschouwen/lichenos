@@ -33,13 +33,20 @@ pub const VERSION_MAJOR: u8 = 1;
 ///
 /// Minor 2 (#779): the TIME_REQ and TIME control messages (clock correlation, `timesync`). A minor-1 peer is never
 /// sent one: it would refuse the message and see a gap on every later frame.
-pub const VERSION_MINOR: u8 = 2;
+///
+/// Minor 3 (#870): channel 7 (`Net`, raw Ethernet frames) and one more HELLO credit (channel 7's) after the build id.
+/// A HELLO of minor 3 is 2 bytes longer than a minor-2 one, which a minor-2 peer refuses: the P4 and the C6 are
+/// installed as a pair, so both speak minor 3 or both minor 2. Channel 7 is enabled only when both ends' capability
+/// bitmaps carry bit 7.
+pub const VERSION_MINOR: u8 = 3;
 /// First minor that understands the minor-1 control messages and the window reserve.
 pub const MINOR_DELTAS: u8 = 1;
 /// First minor that understands TIME_REQ and TIME.
 pub const MINOR_TIME: u8 = 2;
+/// First minor with channel 7 and the extra HELLO credit.
+pub const MINOR_NET: u8 = 3;
 /// Number of channels. Numbers are stable and append-only.
-pub const CHANNELS: usize = 7;
+pub const CHANNELS: usize = 8;
 /// Bytes of the header the CRC covers before the payload (everything but the CRC itself).
 const CRC_COVERED: usize = 18;
 
@@ -55,6 +62,8 @@ pub enum Channel {
     Hci = 5,
     /// Reserved for the A/B update image channel.
     Image = 6,
+    /// Raw Ethernet frames, one per payload (#870); see [`crate::net`].
+    Net = 7,
 }
 
 impl Channel {
@@ -66,6 +75,7 @@ impl Channel {
         Channel::Wifi,
         Channel::Hci,
         Channel::Image,
+        Channel::Net,
     ];
 
     pub const fn from_u8(n: u8) -> Option<Channel> {
@@ -77,6 +87,7 @@ impl Channel {
             4 => Some(Channel::Wifi),
             5 => Some(Channel::Hci),
             6 => Some(Channel::Image),
+            7 => Some(Channel::Net),
             _ => None,
         }
     }

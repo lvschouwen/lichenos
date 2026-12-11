@@ -16,7 +16,7 @@ fn cfg(caps: u32) -> Config {
         required: 0,
         max_frame: 1536,
         window: 4,
-        credits: [2, 2, 2, 4, 4, 2, 2],
+        credits: [2, 2, 2, 4, 4, 2, 2, 2],
         build_id: 0xB1D,
         heartbeat_ms: 0,
         loss_ms: 0,
@@ -77,7 +77,7 @@ fn hello_frame(h: Hello, header_major: u8, out: &mut [u8]) -> usize {
 }
 
 fn base_hello(nonce: u32) -> Hello {
-    Hello { major: 1, minor: 0, caps: ALL, max_frame: 1536, window: 4, credits: [2; 7], nonce, build_id: 1 }
+    Hello { major: 1, minor: 0, caps: ALL, max_frame: 1536, window: 4, credits: [2; 8], nonce, build_id: 1 }
 }
 
 // --- handshake matrix ---------------------------------------------------------------------------------------
@@ -226,7 +226,7 @@ fn frame_parameters_are_checked() {
     for bad in [
         Hello { max_frame: 64, ..base_hello(1) },
         Hello { window: 0, ..base_hello(1) },
-        Hello { credits: [0, 2, 2, 2, 2, 2, 2], ..base_hello(1) },
+        Hello { credits: [0, 2, 2, 2, 2, 2, 2, 2], ..base_hello(1) },
     ] {
         let (_, mut d) = pair_with(cfg(ALL), cfg(ALL));
         let n = hello_frame(bad, 1, &mut b);
@@ -564,7 +564,7 @@ fn a_small_reply_buffer_is_its_own_refusal() {
 fn announced_credits_above_0x7fff_are_refused_as_frame() {
     let mut b = [0u8; 2048];
     let mut r = [0u8; 2048];
-    let mut c = [2u16; 7];
+    let mut c = [2u16; 8];
     c[3] = MAX_CREDIT + 1;
     let (_, mut d) = pair_with(cfg(ALL), cfg(ALL));
     let n = hello_frame(Hello { credits: c, ..base_hello(1) }, 1, &mut b);
@@ -575,7 +575,7 @@ fn announced_credits_above_0x7fff_are_refused_as_frame() {
     // the host rejects an ACK that announces too many, and its own config is unusable
     let mut h = Link::new(Role::Host, cfg(ALL));
     h.start(5, &mut b).unwrap();
-    let mut big = [2u16; 7];
+    let mut big = [2u16; 8];
     big[1] = 0x8000;
     let ack = Control::HelloAck {
         hello: Hello { credits: big, nonce: 6, caps: ALL & !IMG, ..base_hello(6) },
@@ -942,7 +942,7 @@ fn no_reserve_towards_a_minor_zero_peer() {
 }
 
 fn big_cfg() -> Config {
-    Config { window: 16, credits: [32; 7], ..cfg(ALL) }
+    Config { window: 16, credits: [32; 8], ..cfg(ALL) }
 }
 
 #[test]
@@ -1321,4 +1321,55 @@ fn heartbeat_interval_is_capped_and_loss_must_outlast_two_of_them() {
     assert!(h.tick(0, &mut b).unwrap().is_none());
     assert!(h.tick(crate::link::HEARTBEAT_DEFAULT_MS - 1, &mut b).unwrap().is_none());
     assert!(h.tick(crate::link::HEARTBEAT_DEFAULT_MS, &mut b).unwrap().is_some());
+}
+
+const NET_ALL: u32 = ALL | Channel::Net.cap();
+
+#[test]
+fn net_channel_carries_a_full_ethernet_frame_both_ways() {
+    let (mut h, mut d) = up_pair(NET_ALL);
+    let frame = vec![0x5Au8; crate::net::MAX_ETH];
+    assert_eq!(xfer(&mut h, &mut d, Channel::Net, &frame), Ok(frame.clone()));
+    assert_eq!(xfer(&mut d, &mut h, Channel::Net, &frame), Ok(frame.clone()));
+    assert_eq!(h.send(Channel::Net, &vec![0u8; crate::net::MAX_ETH + 1], &mut [0u8; 2048]), Err(SendError::TooLarge));
+}
+
+#[test]
+fn net_channel_stays_off_unless_both_ends_enable_it() {
+    let (mut h, mut d) = pair_with(cfg(NET_ALL), cfg(ALL));
+    up(&mut h, &mut d, 1, 2);
+    assert_eq!(h.send(Channel::Net, &[0u8; 60], &mut [0u8; 2048]), Err(SendError::ChannelOff));
+}
+
+#[test]
+fn net_credit_starvation_stalls_net_only_and_control_still_flows() {
+    let (mut h, mut d) = up_pair(NET_ALL);
+    let (mut buf, mut r) = ([0u8; 2048], [0u8; 128]);
+    // two Net credits: both used while the device frees nothing
+    for _ in 0..2 {
+        let n = h.send(Channel::Net, &[0u8; 60], &mut buf).unwrap();
+        d.on_frame(&buf[..n], &mut r).unwrap();
+        // the device acks the frame (window) but grants no Net credit back
+        let n = d.carrier(Channel::Net, &mut buf).unwrap_or(0);
+        if n > 0 {
+            h.on_frame(&buf[..n], &mut r).unwrap();
+        }
+    }
+    assert!(matches!(h.send(Channel::Net, &[0u8; 60], &mut buf), Err(SendError::WouldBlock(_))));
+    let n = h.send_control(&Control::IdentReq, &mut buf).unwrap();
+    assert!(matches!(d.on_frame(&buf[..n], &mut r).unwrap().event, Event::Control(Control::IdentReq)));
+    // a grant restores it
+    d.grant(Channel::Net, 1).unwrap();
+    let n = d.carrier(Channel::Net, &mut buf).unwrap();
+    h.on_frame(&buf[..n], &mut r).unwrap();
+    assert!(h.send(Channel::Net, &[0u8; 60], &mut buf).is_ok());
+}
+
+#[test]
+fn net_ranks_below_wifi_and_above_diag() {
+    let (h, _d) = up_pair(NET_ALL);
+    let mut s = Scheduler::new();
+    let c = |a: Channel, b: Channel| a.cap() | b.cap();
+    assert_eq!(s.pick(&h, c(Channel::Wifi, Channel::Net)), Some(Channel::Wifi));
+    assert_eq!(Scheduler::new().pick(&h, c(Channel::Net, Channel::Diag)), Some(Channel::Net));
 }
