@@ -694,3 +694,22 @@ fn a_lost_host_stops_the_station() {
     assert_eq!(s.eng.stats.peer_lost, 1);
     assert_eq!(s.eng.take_wifi(), Some(Request::Leave));
 }
+
+#[test]
+fn a_second_quiesce_while_one_is_held_returns_the_first_ones_credit() {
+    use lichen_link::wifi::{StaState, Status};
+    let mut s = Sim::up();
+    s.eng.set_wifi_status(Status { state: StaState::Up, ..Status::OFF });
+    s.pump();
+    let _ = s.take();
+    s.send_ctl(Control::Quiesce { reason: lichen_link::QuiesceReason::Install, token: 1 });
+    s.pump();
+    s.send_ctl(Control::Quiesce { reason: lichen_link::QuiesceReason::Install, token: 2 });
+    s.pump();
+    assert_eq!(s.host.tx_credit(Channel::Control), 3, "only the newest QUIESCE holds a credit");
+    s.eng.set_wifi_status(Status { state: StaState::Off, ..Status::OFF });
+    s.pump();
+    let acks: Vec<_> = s.take().into_iter().filter(|g| matches!(g, Got::Ctl(Control::QuiesceAck { .. }))).collect();
+    assert_eq!(acks, vec![Got::Ctl(Control::QuiesceAck { token: 2 })]);
+    assert_eq!(s.host.tx_credit(Channel::Control), 4, "every control credit came back");
+}

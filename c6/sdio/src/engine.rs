@@ -560,8 +560,13 @@ impl<B: Backlight> Engine<B> {
                 if self.station {
                     self.wifi_want = Some(Request::Leave);
                     if !station_off(self.wifi_last) {
-                        // the ack (and the credit with it) waits for the station's own report: `set_wifi_status`
-                        self.quiesce_hold = Some(token);
+                        // the ack (and the credit with it) waits for the station's own report: `set_wifi_status`. A
+                        // QUIESCE already waiting is superseded: its credit goes back now (review-770 M1), the host
+                        // gets the ack of the newest token only
+                        if self.quiesce_hold.replace(token).is_some() {
+                            Stats::bump(&mut self.stats.ctl_dropped);
+                            let _ = self.link.grant(Channel::Control, 1);
+                        }
                         return None;
                     }
                 }

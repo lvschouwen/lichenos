@@ -339,8 +339,15 @@ else
       if [ "$(realpath -m -- "${LICHEN_WIFI_FILE:-/}")" != "$(realpath tools/tests/wifi-gate-dummy)" ]; then
         [ -n "${LICHEN_WIFI_OUT:-}" ] || { echo "wifi-bench: set LICHEN_WIFI_OUT to a scratchpad dir (credentials stay out of target/)" >&2; exit 2; }
         mkdir -p "$LICHEN_WIFI_OUT"
-        KERNEL_TARGET_DIR=$LICHEN_WIFI_OUT/target prod_variant wifi-bench wifi-bench
-        mv -f "$OUT"/kernel-wifi-bench.* "$LICHEN_WIFI_OUT"/
+        # the images pass through $OUT: whatever step fails (cargo, kcold_pack, esptool, sysbundle) or an interrupt, the
+        # subshell's trap removes every kernel-wifi-bench file left there (review-770 L1)
+        (
+          trap 'rm -f -- "$OUT"/kernel-wifi-bench.*' EXIT
+          trap 'exit 130' INT TERM HUP
+          rm -f -- "$OUT"/kernel-wifi-bench.*
+          KERNEL_TARGET_DIR=$LICHEN_WIFI_OUT/target prod_variant wifi-bench wifi-bench
+          mv -f "$OUT"/kernel-wifi-bench.* "$LICHEN_WIFI_OUT"/
+        )
         echo "wifi-bench: images moved to $LICHEN_WIFI_OUT"
       else
         prod_variant wifi-bench wifi-bench

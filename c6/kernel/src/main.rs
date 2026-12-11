@@ -197,7 +197,26 @@ fn repeat_id_line() {
         // SAFETY: ID was written before the threads started and is only read since.
         let boot_id = unsafe { core::ptr::read(&raw const ID) };
         if let Some((id, info)) = boot_id {
-            threads::irq_off(|| c6::write_id_line(&mut hw::RawUart, &id, info.as_ref()));
+            // built whole, then printed under the console lock like every thread's line: no spinning with
+            // interrupts off, no other thread's line split by it (review-770 L2)
+            let mut line = IdLine { buf: [0; c6::ID_LINE_MAX], n: 0 };
+            c6::write_id_line(&mut line, &id, info.as_ref());
+            threads::print(&line.buf[..line.n]);
+        }
+    }
+}
+
+/// The ID line, collected (a longer line is cut; the P4's scanner drops a cut line whole).
+struct IdLine {
+    buf: [u8; c6::ID_LINE_MAX],
+    n: usize,
+}
+
+impl Console for IdLine {
+    fn put(&mut self, b: u8) {
+        if let Some(slot) = self.buf.get_mut(self.n) {
+            *slot = b;
+            self.n += 1;
         }
     }
 }
