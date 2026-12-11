@@ -464,6 +464,31 @@ pub fn wifi_status(s: lichen_link::wifi::Status) {
     threads::irq_off(|| engine().set_wifi_status(s));
 }
 
+/// The station is associated (or not): the Ethernet channel carries frames only while it is (#870).
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn net_up(up: bool) {
+    threads::irq_off(|| engine().set_net_up(up));
+}
+
+/// The next Ethernet frame from the P4 for the air, copied into `out` and released; its length.
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn net_take(out: &mut [u8]) -> Option<usize> {
+    threads::irq_off(|| {
+        let e = engine();
+        let f = e.net_front(bufs())?;
+        let n = f.len().min(out.len());
+        out.get_mut(..n)?.copy_from_slice(f.get(..n)?);
+        e.net_pop();
+        Some(n)
+    })
+}
+
+/// A frame received on the station, for the P4. False: dropped (down, bad length, or the queue is full).
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn net_put(frame: &[u8]) -> bool {
+    threads::irq_off(|| engine().put_net(frame))
+}
+
 /// The SDIO path's diag fields (`Engine::diag_fields`), for the diag line's tail.
 pub fn diag_tail() -> ([(&'static str, u32); lichen_c6_diag::TAIL_MAX], usize) {
     threads::irq_off(|| {

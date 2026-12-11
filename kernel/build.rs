@@ -181,7 +181,11 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         // path is large even built for size), reached from the cold update code only
         // The crate's own items carry a path after its name (`15ed25519_compact9edwards...`); a shared core generic that this crate happened
         // to instantiate first ends in the bare suffix (`<&u8 as Debug>::fmt`), and resident formatting uses it: it must stay resident.
-        g.extend([".text.*12lichen_kcore6updsig*", ".text.*15ed25519_compact[1-9]*", ".rodata.*15ed25519_compact[1-9]*"]);
+        g.extend([
+            ".text.*12lichen_kcore6updsig*",
+            ".text.*15ed25519_compact[1-9]*",
+            ".rodata.*15ed25519_compact[1-9]*",
+        ]);
         // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
         // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
         if has("SYS_DEV") {

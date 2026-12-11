@@ -35,7 +35,12 @@ pub fn run() -> ! {
     let mut st = Station::new();
     let mut ctl: Option<WifiController<'static>> = None;
     let mut rssi_at = 0u32;
+    // the station's data path while it is up (#870); dropped with the association
+    let mut ifc: Option<esp_radio::wifi::Interface> = None;
     loop {
+        if st.state() != StaState::Up {
+            ifc = None;
+        }
         while let Some(r) = sdio::wifi_take() {
             st.request(r, ms());
         }
@@ -47,7 +52,10 @@ pub fn run() -> ! {
             }
             Do::Idle => match ctl.as_mut() {
                 Some(c) if st.state() == StaState::Up => {
-                    watch(&mut st, c);
+                    if ifc.is_none() {
+                        ifc = esp_radio::wifi::Interface::try_station();
+                    }
+                    watch(&mut st, c, &mut ifc);
                     if ms().wrapping_sub(rssi_at) >= RSSI_EVERY_MS {
                         rssi_at = ms();
                         if let Ok(r) = c.rssi() {
@@ -65,6 +73,8 @@ pub fn run() -> ! {
 fn publish(st: &mut Station) {
     if let Some(s) = st.take_status() {
         sdio::wifi_status(s);
+        // the Ethernet channel follows the association (#870)
+        sdio::net_up(s.state == StaState::Up);
         report(&s);
         // every join and leave re-creates driver tasks, queues and heap blocks: their high-water marks per change
         crate::radio::status();
@@ -231,7 +241,7 @@ fn leave(ctl: &mut Option<WifiController<'static>>) {
 }
 
 /// While up: a disconnect within `WATCH_MS` is a lost link (retried after the backoff).
-fn watch(st: &mut Station, w: &mut WifiController<'static>) {
+fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp_radio::wifi::Interface>) {
     let lost = {
         let mut f = core::pin::pin!(w.wait_for_disconnect_async());
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
@@ -244,12 +254,42 @@ fn watch(st: &mut Station, w: &mut WifiController<'static>) {
             if ms().wrapping_sub(until) < (1 << 31) {
                 break None;
             }
-            threads::sleep_ms(10);
+            // frames both ways between the air and the link's Ethernet channel; quickly again while they move
+            let busy = ifc.as_mut().is_some_and(net_pump);
+            threads::sleep_ms(if busy { 1 } else { 10 });
         }
     };
     if let Some(reason) = lost {
         st.failed(reason, ms());
     }
+}
+
+/// One pass over the station's data path: what the air delivered goes to the P4, what the P4 sent goes to the air. A bounded
+/// number of frames each way, so the watch keeps its other duties; true when anything moved.
+fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
+    const PASS: usize = 8;
+    let mut moved = false;
+    for _ in 0..PASS {
+        // the reply token is not used
+        let Some((rx, _)) = ifc.receive() else { break };
+        rx.consume_token(|d| {
+            let _ = sdio::net_put(d);
+        });
+        moved = true;
+    }
+    let mut buf = [0u8; lichen_link::net::MAX_ETH];
+    for _ in 0..PASS {
+        let Some(n) = sdio::net_take(&mut buf) else { break };
+        if let Some(tx) = ifc.transmit() {
+            tx.consume_token(n, |b| {
+                if let (Some(d), Some(s)) = (b.get_mut(..n), buf.get(..n)) {
+                    d.copy_from_slice(s);
+                }
+            });
+        }
+        moved = true;
+    }
+    moved
 }
 
 /// The IEEE / IDF reason code of a disconnect (esp-radio keeps its own mapping private): the ones a bench reads, 1
