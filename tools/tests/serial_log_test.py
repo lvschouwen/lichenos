@@ -547,3 +547,39 @@ if __name__ == "__main__":  # ctest runs this with the build's python, which may
     for test in tests:
         test()
     print("%d passed" % len(tests))
+
+
+class FakePort:
+    def __init__(self) -> None:
+        self.written: list[bytes] = []
+
+    def write(self, data: bytes) -> None:
+        self.written.append(data)
+
+
+def test_a_port_open_sends_a_lone_terminator_before_any_client_line() -> None:
+    # #709: the stray byte of a reopen poisons the badge's line assembler; the terminator resyncs it first
+    with tempfile.TemporaryDirectory() as d:
+        lg = serial_log.Logger(os.path.join(d, "badge.log"))
+        port = FakePort()
+        lg.port_open(port, "/dev/null", "/dev/null", "by-id")
+        assert port.written == [b"\n"]
+        assert lg.hub.resync_until > time.time()
+        lg.close()
+
+
+def test_the_terminators_error_reply_is_not_passed_to_a_client() -> None:
+    lg = FakeLogger()
+    _, peer = lg.client()
+    received(peer)
+    lg.hub.resync_until = 100.0
+    lg.hub.uart_line("err reason=bad_byte", 50.0)
+    assert received(peer) == []
+    assert lg.lines[-1] == "err reason=bad_byte"  # still in the log
+    # once only: the next error is a client's own
+    lg.hub.uart_line("err reason=bad_byte", 51.0)
+    assert received(peer) == ["err reason=bad_byte"]
+    # and never after the window
+    lg.hub.resync_until = 10.0
+    lg.hub.uart_line("err reason=x", 50.0)
+    assert received(peer) == ["err reason=x"]

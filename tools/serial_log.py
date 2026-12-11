@@ -225,6 +225,7 @@ class Hub:
         self.secret_reply_at = 0.0  # the last "fw: " line since the newest secret command was sent; 0 = none yet
         self.withheld = 0
         self.dump_lines = -1  # lines of the core dump body kept out of the log; -1 outside a dump
+        self.resync_until = 0.0  # until then the badge's `err reason=` answers the port-open terminator (#709)
 
     def write_status(self) -> None:
         if self.status:
@@ -318,6 +319,10 @@ class Hub:
     def uart_line(self, text: str, now: float) -> None:
         if not self.keep_out_of_log(text, now):
             self.log(text)
+        if now < self.resync_until and text.startswith("err reason="):
+            # the answer to the port-open terminator (#709): logged, never handed to the next client as its own
+            self.resync_until = 0.0
+            return
         self.send_all(text)
 
     def open_secret(self, now: float) -> None:
@@ -412,6 +417,11 @@ def listen(path: str) -> socket.socket:
     lsock.listen(8)
     lsock.setblocking(False)
     return lsock
+
+
+# a bare line terminator after every port open (#709), and how long its error reply is kept from the clients
+RESYNC = b"\n"
+RESYNC_WINDOW_S = 2.0
 
 
 class Logger:
@@ -517,6 +527,10 @@ class Logger:
 
     def port_open(self, s, port: str, dev: str, how: str) -> None:
         self.port = s
+        # A reopen leaves a stray byte in the badge's line assembler, which poisons the first command (#709). A lone
+        # terminator makes the kernel resync and drop the partial line; its error reply is swallowed by uart_line.
+        s.write(RESYNC)
+        self.hub.resync_until = time.time() + RESYNC_WINDOW_S
         node = os.path.realpath(dev)
         self.hub.set_state("open", node)
         if self.lost_at is None:
