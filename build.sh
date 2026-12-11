@@ -305,7 +305,9 @@ else
     PLACECMD=coreplace slink lichen-status-app 2 status
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    kernel sys-dev-prod esp32p4,kcold,blk,sys-dev kernel-sys-dev-prod kcold
+    # a bench image, never released: the display and hash code is built for size, so the dev words still fit LOAD (#836)
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
+      kernel sys-dev-prod esp32p4,kcold,blk,sys-dev kernel-sys-dev-prod kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
     SYSTABLE=$empty

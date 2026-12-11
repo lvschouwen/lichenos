@@ -24,8 +24,16 @@ use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, ESTALE, PARTS, PART_BYTES, SECTOR};
+use lichen_abi::svc::fs::Volume;
 use lichen_abi::svc::id;
 use lichen_abi::wire::WireError;
+
+/// The partition table entry of the system volume as `lichen_fs::format_hybrid` writes it, and its type
+/// (`lichen_fs::LFS_TYPE`; lichen-fs's test of `wipe` holds the two together).
+const SYS_ENTRY: usize = 446;
+const SYS_PARTITION: u8 = 0xDA;
+/// The two 4 KiB LittleFS superblock blocks.
+const SUPERBLOCK_SECTORS: u64 = 16;
 
 /// Device faults in a row after which the card is `Failed`.
 pub const FAULT_LIMIT: u32 = 2;
@@ -207,6 +215,44 @@ impl<H: Host> BlkSvc<H> {
                 _ => Err(err::EINVAL),
             };
         r.unwrap_or_else(SvcOut::Fail)
+    }
+
+    /// One whole sector of the ready card, written with `byte`.
+    fn fill_sector(&mut self, info: Info, lba: u64, byte: u8) -> Result<(), isize> {
+        if lba >= info.sectors {
+            return Err(err::ERANGE);
+        }
+        self.host.buffer().fill(byte);
+        self.host.write(lba).map_err(|IoError::Fault| self.fault())
+    }
+
+    /// Damages the card on purpose (#836, the `sys-dev` console's `fs wipe`), so that the bench can show that each
+    /// state is reported and left alone: `Blank` zeroes sector 0, `Foreign` fills it with junk, `Corrupt` zeroes the
+    /// start of the system partition under an intact partition table (EINVAL without one). What fs had staged is
+    /// dropped. Nothing else in the kernel writes the card by itself.
+    pub fn wipe(&mut self, what: Volume) -> Result<(), isize> {
+        let info = self.host.card();
+        let info = self.ready(info.generation)?;
+        if info.read_only {
+            return Err(err::EROFS);
+        }
+        self.staged = Staged::Nothing;
+        match what {
+            Volume::Blank => self.fill_sector(info, 0, 0),
+            Volume::Foreign => self.fill_sector(info, 0, 0xA7),
+            Volume::Corrupt => {
+                self.host.read(0).map_err(|IoError::Fault| self.fault())?;
+                let s = self.host.buffer();
+                let signed = s[510] == 0x55 && s[511] == 0xAA && s[SYS_ENTRY + 4] == SYS_PARTITION;
+                let start = [s[SYS_ENTRY + 8], s[SYS_ENTRY + 9], s[SYS_ENTRY + 10], s[SYS_ENTRY + 11]];
+                let start = u64::from(u32::from_le_bytes(start));
+                if !signed || start == 0 {
+                    return Err(err::EINVAL);
+                }
+                (start..start + SUPERBLOCK_SECTORS).try_for_each(|lba| self.fill_sector(info, lba, 0))
+            }
+            Volume::Ok | Volume::Failed => Err(err::EINVAL),
+        }
     }
 
     /// JOB_DONE: `text` borrows the request, so it is reported before the reply is written over it.

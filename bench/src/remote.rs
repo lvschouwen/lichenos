@@ -220,7 +220,7 @@ pub fn time_caps_ok(w: &str) -> bool {
 }
 
 /// A storage word (#836, `sys-dev` console; capture.py FS_WORD: keep both equal): `fs check [deep]`, `fs format
-/// <state>`, `fs abort`, `fs sum <path>` and `fs upload <path>` (the helper's own: the `--upload` file, sent as the
+/// <state>`, `fs wipe <state>`, `fs abort`, `fs sum <path>` and `fs upload <path>` (the helper's own: the `--upload` file, sent as the
 /// console's put, data and commit lines). A path is absolute `[a-z0-9._-]` components, at most 80 bytes.
 pub fn fs_word_ok(w: &str) -> bool {
     let component = |c: &str| {
@@ -231,6 +231,7 @@ pub fn fs_word_ok(w: &str) -> bool {
     match w.split(' ').collect::<Vec<_>>()[..] {
         ["fs", "check"] | ["fs", "check", "deep"] | ["fs", "abort"] => true,
         ["fs", "format", state] => matches!(state, "blank" | "foreign" | "corrupt" | "ok"),
+        ["fs", "wipe", state] => matches!(state, "blank" | "foreign" | "corrupt"),
         ["fs", "sum" | "upload", p] => path(p),
         _ => false,
     }

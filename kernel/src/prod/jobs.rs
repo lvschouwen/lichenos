@@ -12,6 +12,7 @@ use crate::global::Global;
 use crate::kreplyln;
 use core::sync::atomic::Ordering::Acquire;
 use lichen_abi::svc::blk::Job;
+use lichen_abi::svc::fs::Volume;
 use lichen_kcore::fscmd::{self, FsCmd};
 use lichen_kcore::ingress::{Ingress, Refusal};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
@@ -87,6 +88,15 @@ pub(super) fn lost(job: Job) {
     kreplyln!("fs {} err reason=lost", verb(job));
 }
 
+const fn state_name(v: Volume) -> &'static str {
+    match v {
+        Volume::Blank => "blank",
+        Volume::Foreign => "foreign",
+        Volume::Corrupt => "corrupt",
+        Volume::Ok | Volume::Failed => "?",
+    }
+}
+
 /// One `fs ...` line of the dev console.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
@@ -101,7 +111,7 @@ fn run(line: &str) -> Result<(), &'static str> {
     let cmd = fscmd::parse(line)?;
     let q = queue();
     // a new job needs a running fs to take it
-    let starts = !matches!(cmd, FsCmd::Data { .. } | FsCmd::Commit(_) | FsCmd::Abort);
+    let starts = !matches!(cmd, FsCmd::Data { .. } | FsCmd::Commit(_) | FsCmd::Abort | FsCmd::Wipe(_));
     if starts && super::blk::FS_PID.load(Acquire) == 0 {
         return Err("nofs");
     }
@@ -110,6 +120,14 @@ fn run(line: &str) -> Result<(), &'static str> {
         FsCmd::Check { deep } => q.request(Job::Check, u32::from(deep), "").map_err(refused),
         FsCmd::Format(state) => q.request(Job::Format, state as u32, "").map_err(refused),
         FsCmd::Sum(path) => q.request(Job::Sum, 0, path).map_err(refused),
+        // the kernel writes it itself: fs sees the damage at its next boot or probe
+        FsCmd::Wipe(state) => {
+            match super::blkdrv::svc().wipe(state) {
+                Ok(()) => kreplyln!("fs wipe ok state={}", state_name(state)),
+                Err(e) => kreplyln!("fs wipe err errno={e}"),
+            }
+            Ok(())
+        }
         FsCmd::Put { len, path } => {
             if !stage_ready() {
                 return Err("notready");

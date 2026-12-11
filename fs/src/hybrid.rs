@@ -4,7 +4,8 @@
 //!
 //! The card's MBR says what exists: a partition of type [`LFS_TYPE`] is the system volume, a FAT partition the bulk
 //! volume. Either may be missing (a FAT-only card serves as it always did, system paths then answer `NotFound`), but a
-//! partition that claims its format and fails to mount fails the whole mount: the owner is told, nothing is repaired.
+//! partition that claims its format and fails to mount fails the whole mount (as `Corrupt`, never as blank): the owner
+//! is told, nothing is repaired.
 //! A mount reads only (#836). Provisioning ([`format_hybrid`]) is an explicit act, never a mount's.
 
 use crate::backend::{Backend, MountError};
@@ -114,6 +115,15 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> HybridBackend<'m,
     }
 }
 
+/// A partition the table lists and that has nothing on it, or something else, is damage: the card is not blank, and a
+/// format that names `blank` or `foreign` must not reach the volume next to it.
+fn listed(e: MountError) -> MountError {
+    match e {
+        MountError::Blank | MountError::Foreign => MountError::Corrupt,
+        other => other,
+    }
+}
+
 /// What the card's first sector says about the system partition, and what FAT claims of it.
 struct Layout {
     lfs: Option<crate::mbr::Partition>,
@@ -145,7 +155,7 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
         let sys = match found.lfs {
             Some(p) => {
                 let window = Window { dev: dev.clone(), start: p.start, count: p.count };
-                Some(LfsBackend::mount(window, lfs)?)
+                Some(LfsBackend::mount(window, lfs).map_err(listed)?)
             }
             None => None,
         };

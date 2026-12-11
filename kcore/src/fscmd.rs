@@ -2,6 +2,7 @@
 //!
 //! - `fs check [deep]`, `fs sum <path>`: read-only reports;
 //! - `fs format blank|foreign|corrupt|ok`: destroys the card, naming the volume state it expects to destroy;
+//! - `fs wipe blank|foreign|corrupt`: damages the card so that it is in that state (bench rows for "mount never writes");
 //! - `fs put <len> <path>`, `fs data <base64>` ..., `fs commit <sha256 hex>`, `fs abort`: an upload into the volume.
 //!
 //! A path is absolute, `[a-z0-9._-]` components: what an app id, the layout's directories and a test file need.
@@ -15,6 +16,7 @@ pub const DATA_MAX: usize = 66;
 pub enum FsCmd<'a> {
     Check { deep: bool },
     Format(Volume),
+    Wipe(Volume),
     Sum(&'a str),
     Put { len: u32, path: &'a str },
     Data { bytes: [u8; DATA_MAX], len: usize },
@@ -120,6 +122,10 @@ pub fn parse(line: &str) -> Result<FsCmd<'_>, &'static str> {
         ("check", None, None) => Ok(FsCmd::Check { deep: false }),
         ("check", Some("deep"), None) => Ok(FsCmd::Check { deep: true }),
         ("format", Some(state), None) => volume(state).map(FsCmd::Format),
+        ("wipe", Some(state), None) => match volume(state)? {
+            Volume::Ok => Err("bad_state"),
+            v => Ok(FsCmd::Wipe(v)),
+        },
         ("sum", Some(p), None) => path_ok(p).map(FsCmd::Sum),
         ("put", Some(len), Some(p)) => {
             let len = len.parse().map_err(|_| BAD)?;
@@ -143,6 +149,8 @@ mod tests {
         assert_eq!(parse("fs check"), Ok(FsCmd::Check { deep: false }));
         assert_eq!(parse("fs check deep"), Ok(FsCmd::Check { deep: true }));
         assert_eq!(parse("fs format foreign"), Ok(FsCmd::Format(Volume::Foreign)));
+        assert_eq!(parse("fs wipe corrupt"), Ok(FsCmd::Wipe(Volume::Corrupt)));
+        assert!(parse("fs wipe ok").is_err() && parse("fs wipe").is_err());
         assert_eq!(parse("fs sum /apps/a/app.elf"), Ok(FsCmd::Sum("/apps/a/app.elf")));
         assert_eq!(parse("fs put 900 /data/x"), Ok(FsCmd::Put { len: 900, path: "/data/x" }));
         assert_eq!(parse("fs abort"), Ok(FsCmd::Abort));

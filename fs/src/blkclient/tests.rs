@@ -360,3 +360,28 @@ fn a_kernel_without_a_job_source_is_asked_once() {
     let mut j = jobs_rig(false);
     assert_eq!(j.srv.serve_job(j.client, &JOB_LAY), Err(err::ENOTSUP));
 }
+
+#[test]
+fn a_wiped_card_is_reported_as_what_was_asked_and_left_alone() {
+    use lichen_abi::svc::fs::Volume;
+    let mut j = jobs_rig(true);
+    // no system partition to damage on a blank card
+    assert_eq!(j.svc.borrow_mut().wipe(Volume::Corrupt), Err(err::EINVAL));
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    for (what, state) in [(Volume::Corrupt, "corrupt"), (Volume::Foreign, "foreign"), (Volume::Blank, "blank")] {
+        // a format between the wipes: each starts from a good card
+        j.svc.borrow_mut().wipe(what).unwrap();
+        let before = j.card.borrow().disk.clone();
+        // fs looks again, as after a reboot
+        let mut fresh = jobs_rig(true);
+        fresh.card.borrow_mut().disk = before.clone();
+        let report = fresh.run(|q, _| q.request(Job::Check, 0, "").unwrap());
+        assert!(report.2.starts_with(&std::format!("state={state} ")), "{what:?}: {}", report.2);
+        assert!(fresh.card.borrow().disk == before, "{what:?}: a check wrote");
+        let report = fresh.run(|q, _| q.request(Job::Format, what as u32, "").unwrap());
+        assert_eq!(report.2, "state=ok", "{what:?}");
+        j.card.borrow_mut().disk = fresh.card.borrow().disk.clone();
+        j.srv = jobs_rig(true).srv;
+        j = fresh;
+    }
+}
