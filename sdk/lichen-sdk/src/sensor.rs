@@ -1,4 +1,4 @@
-//! The sensor service (sensor, service 14, #771): typed environment and motion readings. The kernel owns the bus; an app
+//! The sensor service (sensor, service 15, #771): typed environment and motion readings. The kernel owns the bus; an app
 //! gets values it can use, with a timestamp and validity, and an errno that says why there is none (`NODEV` no such chip,
 //! `ACCES` switched off, `AGAIN` no sample yet, `IO` the chip failed). Readings are rate limited by the service: asking
 //! faster returns the same `seq`.

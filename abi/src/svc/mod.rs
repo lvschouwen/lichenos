@@ -138,8 +138,42 @@ mod tests {
         }
         assert_eq!(versions(0), None);
         assert_eq!(versions(12), None, "audio's");
-        assert_eq!(versions(15), None);
+        assert_eq!(versions(16), None);
         // the bench id is no real role: no protocol, and below the 32 bits of a services mask
         assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());
+    }
+
+    /// The registry of service ids: a clash between branches (two services claiming one number) fails here, before a
+    /// merge. Reserved numbers are listed with their holder; 14 is the secret service (#866), 12 the audio service.
+    #[test]
+    fn the_id_registry_is_unique_and_the_reserved_numbers_hold() {
+        let table: [(u16, &str); 13] = [
+            (id::SYSTEM, "system"),
+            (id::PROC, "proc"),
+            (id::FS, "fs"),
+            (id::GFX, "gfx"),
+            (id::INPUT, "input"),
+            (id::ECHO, "echo"),
+            (id::DISPLAY, "display"),
+            (id::BLK, "blk"),
+            (id::ENTROPY, "entropy"),
+            (id::RNG, "rng"),
+            (id::NET, "net"),
+            (id::NETLINK, "netlink"),
+            (id::SENSOR, "sensor"),
+        ];
+        for (i, (a, an)) in table.iter().enumerate() {
+            assert!(table[i + 1..].iter().all(|(b, _)| b != a), "service id {a} ({an}) is used twice");
+            assert!(*a < 32, "{an}: ids are bits of a 32-bit services mask");
+        }
+        let held = |n: u16| table.iter().find(|(i, _)| *i == n).map(|(_, name)| *name);
+        assert_eq!(held(6), Some("echo"));
+        assert_eq!(held(11), Some("net"));
+        assert_eq!(held(12), None, "12 is reserved for audio");
+        assert_eq!(held(13), Some("netlink"));
+        assert_eq!(held(14), None, "14 is reserved for the secret service");
+        assert_eq!(held(15), Some("sensor"));
+        assert_eq!(held(31), None, "31 is the bench-only TEST id");
+        assert_eq!(id::TEST, 31);
     }
 }
