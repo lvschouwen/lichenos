@@ -18,7 +18,7 @@ Braam), carried as hardware register data; see docs/bono-provenance.md.
 The BME690 temperature registers and compensation (kcore/src/bme690.rs) are translated from the BME69x SensorAPI
 (https://github.com/boschsensortec/BME69x_SensorAPI), under this licence:
 
-Copyright (c) 2025 Bosch Sensortec GmbH. All rights reserved.
+Copyright (c) 2024 Bosch Sensortec GmbH. All rights reserved.
 
 BSD-3-Clause
 
