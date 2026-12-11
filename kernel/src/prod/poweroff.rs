@@ -13,22 +13,30 @@
 //! - DeepSleep: PMU deep sleep (`hw::sleep`) with no wake source; EN reset or a power cycle boots again. Whether the
 //!   IP5306 then sees under about 50 mA and cuts the 5 V after about 32 s needs a run on battery (no USB power). The panel
 //!   and the card keep their supplies.
+#[cfg(feature = "kcold")]
 use super::blk;
 use crate::global::Global;
 use crate::kprintln;
 use crate::platform::{self, hw};
+#[cfg(feature = "kcold")]
 use core::sync::atomic::{AtomicBool, Ordering};
-use lichen_kcore::power::{Book, Sequencer, Step};
+use lichen_kcore::power::Book;
+#[cfg(feature = "kcold")]
+use lichen_kcore::power::{Sequencer, Step};
 
 /// Core 0 only (the system service's calls and the serve pass), never re-entered.
 static BOOK: Global<Book> = Global::new(Book::new());
+#[cfg(feature = "kcold")]
 static SEQ: Global<Sequencer> = Global::new(Sequencer::new());
 
 /// `SyncStorage`'s bit in `Sequencer::skipped` (its index in `kcore::power::STEPS`).
+#[cfg(feature = "kcold")]
 const SYNC_BIT: u8 = 1 << 2;
+#[cfg(feature = "kcold")]
 static THERMAL: AtomicBool = AtomicBool::new(false);
 
 /// The booked power-off is a thermal one: arm the backstop.
+#[cfg(feature = "kcold")]
 pub(super) fn set_thermal() {
     THERMAL.store(true, Ordering::Relaxed);
 }
@@ -39,7 +47,15 @@ pub(super) fn book() -> &'static mut Book {
     unsafe { BOOK.get() }
 }
 
+/// The images without the cold blob are bench images with no services: nothing to sync or log, the C6 down and sleep.
+#[cfg(not(feature = "kcold"))]
+pub(super) fn drive(_now_ms: u32) {
+    hw::c6::hold_through_sleep();
+    halt();
+}
+
 /// One serve pass of a booked power-off at uptime `now_ms` (idempotent: the first call begins the sequence).
+#[cfg(feature = "kcold")]
 pub(super) fn drive(now_ms: u32) {
     // the sequencer's last step hands back: the end state runs from internal RAM, not from the cold code in PSRAM
     if drive_cold(now_ms).unwrap_or(true) {
@@ -47,8 +63,9 @@ pub(super) fn drive(now_ms: u32) {
     }
 }
 
-// Cold (#842): it runs once per power-off. True when the sequence reached its end; an image without the blob (`NotReady`)
-// goes straight to the end state, a power-off must happen.
+// Cold (#842): it runs once per power-off. True when the sequence reached its end; a refused blob (`NotReady`) goes
+// straight to the end state, a power-off must happen.
+#[cfg(feature = "kcold")]
 crate::kcold_fn!(10, __kcold_entry_10, drive_cold(now_ms: u32) -> bool {
     // SAFETY: as `book`.
     let seq = unsafe { SEQ.get() };
@@ -69,6 +86,7 @@ crate::kcold_fn!(10, __kcold_entry_10, drive_cold(now_ms: u32) -> bool {
 });
 
 /// Starts `step`; true when it is finished already.
+#[cfg(feature = "kcold")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn run(step: Step, skipped: u8) -> bool {
     match step {
@@ -90,7 +108,8 @@ fn run(step: Step, skipped: u8) -> bool {
         }
         Step::HoldC6 => {
             hw::c6::hold_through_sleep();
-            kprintln!("kernel: power-off: C6 held in reset");
+            let held = u8::from(hw::sleep::pad_held(hw::c6::EN_PIN));
+            kprintln!("kernel: power-off: C6 held in reset, pad hold {held}");
         }
         Step::DeepSleep => {}
     }

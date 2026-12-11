@@ -3,10 +3,12 @@
 //! one configuration used here: the HP domain (CPUs, peripherals, SRAM) and every PLL and the crystal off, the LP
 //! peripherals left on so a pad hold stays, no reject sources. Wake is a reset: the ROM boots again.
 //!
-//! Left out on purpose: the DC-DC hand-over (this firmware never enables the DC-DC, the HP rail runs on the internal
-//! regulator), the PSRAM LDO (nothing here may stall on a dirty cache line) and retention (nothing is resumed).
+//! Before the request, in IDF's order: the CPU back on the crystal, and the HP rail handed from the DC-DC (which
+//! `clock::cpu_to_360` switched on) to the internal regulator. Left out on purpose: the PSRAM LDO (nothing here may
+//! stall on a dirty cache line) and retention (nothing is resumed).
 //!
 //! Resident code: it runs while the chip is being powered down, so it must not execute from PSRAM.
+use crate::clock;
 use crate::mmio::{modify32, read32, write32};
 
 const PMU: usize = 0x5011_5000;
@@ -77,8 +79,28 @@ const INT_CLR: usize = PMU + 0x170;
 const INT_SLEEP: u32 = 3 << 30;
 /// SLP_WAKEUP_CNTL2: the LP timer wakes the chip.
 const WAKE_LP_TIMER: u32 = 1 << 13;
-/// The LP timer counts the 150 kHz slow RC (its reset source); the RC is only a few percent accurate.
-const SLOW_HZ: u32 = 150_000;
+/// The LP timer counts the slow RC (its reset source), about 136 kHz (`SOC_CLK_RC_SLOW_FREQ_APPROX`).
+const SLOW_HZ: u32 = 136_000;
+/// LP_STORE8 (`RTC_SLEEP_MODE_REG`): bit 0 tells the ROM a wake is from deep sleep.
+const ROM_SLEEP_MODE: usize = 0x5011_004C;
+const HP_ACTIVE_BIAS: usize = PMU + 0x18; // dcm_vset [22:18]
+const HP_ACTIVE_REG0: usize = PMU + 0x28; // dbias_sel 14, xpd 18, dbias [31:27]
+const DCM_CTRL: usize = PMU + 0x204; // off_req 1, done_force 7
+/// The regulator needs this long before it can take the rail over (`LDO_POWER_TAKEOVER_PREPARATION_TIME_US`).
+const LDO_TAKEOVER_US: u32 = 185;
+
+/// IDF `pvt_func_enable(false)`, `pmu_sleep_increase_ldo_volt` and `pmu_sleep_shutdown_dcdc`.
+///
+/// # Safety
+/// Right before the sleep request: the core supply moves to the internal regulator.
+unsafe fn rail_to_ldo() {
+    modify32(HP_ACTIVE_REG0, 0, 1 << 14); // the PMU sets the regulator's voltage, not the PVT monitor
+    modify32(HP_ACTIVE_REG0, 0x1F << 27, 30 << 27 | 1 << 18);
+    modify32(HP_ACTIVE_BIAS, 0x1F << 18, 24 << 18);
+    clock::delay_us(LDO_TAKEOVER_US);
+    modify32(DCM_CTRL, 0, 1 << 1 | 1 << 7);
+    modify32(HP_ACTIVE_REG0, 0x1F << 27, 24 << 27);
+}
 
 /// Arm the LP timer `secs` from now.
 fn arm_timer(secs: u32) {
@@ -93,14 +115,24 @@ fn arm_timer(secs: u32) {
     }
 }
 
+/// Whether pad `pin` is held (the read-back of `pad_hold`).
+pub fn pad_held(pin: u32) -> bool {
+    // SAFETY: a read of the LP IOMUX hold word.
+    pin <= 15 && unsafe { read32(LP_PAD_HOLD) } & (1 << pin) != 0
+}
+
 /// Enter deep sleep, to be woken (as a reset) after `wake_secs`, or never. Returns only when the PMU did not take the
 /// request; the caller has already stopped core 1 and the watchdogs.
 pub fn deep_sleep(wake_secs: Option<u32>) {
     if let Some(s) = wake_secs {
         arm_timer(s);
     }
-    // SAFETY: PMU registers of this chip written in IDF's order with the badge going down; nothing else runs.
+    // SAFETY: LP/PMU registers of this chip written in IDF's order with the badge going down: core 1 is stalled (the
+    // caller's) and this code runs from internal RAM, so the clock and supply may change under it.
     unsafe {
+        clock::cpu_to_default_for_reset();
+        rail_to_ldo();
+        modify32(ROM_SLEEP_MODE, 0, 1);
         for c in CONFIG {
             modify32(PMU + c.offset, c.clear, c.set);
         }

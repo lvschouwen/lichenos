@@ -4,8 +4,6 @@
 use crate::global::Global;
 use crate::kprintln;
 use crate::platform::hw;
-use core::sync::atomic::{AtomicU32, Ordering};
-use lichen_kcore::power::{Event, Thermal, THERMAL_POLL_MS};
 use lichen_kcore::tsens::{self, Reading, Sensor};
 
 /// Retunes one reading may need: default to hottest or coldest is four steps, a steady die needs one or two.
@@ -17,35 +15,6 @@ struct State {
     logged: bool,
 }
 static STATE: Global<State> = Global::new(State { sensor: None, logged: false });
-
-/// The uptime in ms (wrapping) of the thermal watch's next reading.
-static NEXT_MS: AtomicU32 = AtomicU32::new(THERMAL_POLL_MS);
-static WATCH: Global<Thermal> = Global::new(Thermal::new());
-
-/// The thermal watch (#631), every serve pass: a timestamp compare, and every `THERMAL_POLL_MS` the cold body. It needs
-/// no display, shell or app (v2 #281).
-pub(super) fn watch() {
-    let now = (crate::timebase::now_us() / 1000) as u32;
-    if (now.wrapping_sub(NEXT_MS.load(Ordering::Relaxed)) as i32) < 0 {
-        return;
-    }
-    NEXT_MS.store(now.wrapping_add(THERMAL_POLL_MS), Ordering::Relaxed);
-    let _ = watch_cold(0);
-}
-
-crate::kcold_fn!(9, __kcold_entry_9, watch_cold(_unused: u32) -> () {
-    let mc = millicelsius();
-    // SAFETY: core 0's serve pass is the only caller; the borrow ends with `update`.
-    match unsafe { WATCH.get() }.update(mc) {
-        Event::None => {}
-        Event::Warn => kprintln!("kernel: thermal: hot, die {mc} mC"),
-        Event::WarnCleared => kprintln!("kernel: thermal: cooled, die {mc} mC"),
-        Event::PowerOff => {
-            kprintln!("kernel: thermal: SHUTDOWN, die {mc} mC");
-            super::system::thermal_off();
-        }
-    }
-});
 
 /// The die temperature in milli-degrees C, or 0 (the protocol's "no reading") when the sensor cannot say.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
@@ -83,4 +52,48 @@ pub(super) fn millicelsius() -> i32 {
         }
     }
     0
+}
+
+/// The images without the cold blob are bench images (no services, never a product): no thermal watch.
+#[cfg(not(feature = "kcold"))]
+pub(super) fn watch() {}
+
+#[cfg(feature = "kcold")]
+pub(super) use thermal::watch;
+
+/// The thermal watch (#631).
+#[cfg(feature = "kcold")]
+mod thermal {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use lichen_kcore::power::{Event, Thermal, THERMAL_POLL_MS};
+
+    /// The uptime in ms (wrapping) of the thermal watch's next reading.
+    static NEXT_MS: AtomicU32 = AtomicU32::new(THERMAL_POLL_MS);
+    static WATCH: Global<Thermal> = Global::new(Thermal::new());
+
+    /// Every serve pass: a timestamp compare, and every `THERMAL_POLL_MS` the cold body. It needs
+    /// no display, shell or app (v2 #281).
+    pub(in crate::prod) fn watch() {
+        let now = (crate::timebase::now_us() / 1000) as u32;
+        if (now.wrapping_sub(NEXT_MS.load(Ordering::Relaxed)) as i32) < 0 {
+            return;
+        }
+        NEXT_MS.store(now.wrapping_add(THERMAL_POLL_MS), Ordering::Relaxed);
+        let _ = watch_cold(0);
+    }
+
+    crate::kcold_fn!(9, __kcold_entry_9, watch_cold(_unused: u32) -> () {
+        let mc = millicelsius();
+        // SAFETY: core 0's serve pass is the only caller; the borrow ends with `update`.
+        match unsafe { WATCH.get() }.update(mc) {
+            Event::None => {}
+            Event::Warn => kprintln!("kernel: thermal: hot, die {mc} mC"),
+            Event::WarnCleared => kprintln!("kernel: thermal: cooled, die {mc} mC"),
+            Event::PowerOff => {
+                kprintln!("kernel: thermal: SHUTDOWN, die {mc} mC");
+                crate::prod::system::thermal_off();
+            }
+        }
+    });
 }
