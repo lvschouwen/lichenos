@@ -109,3 +109,12 @@ scale, with an optional transparent index, clipped on every side (a 320x200 game
 `blit_keyed_scaled` does the same for an RGB565 sprite with a colour key. `gfx::Event::PresentDone { surface, frame }` (wire kind 3)
 is the frame-done event: the number PRESENT answered with reached the panel. The wire and the SDK carry it; the compositor does not
 send it yet (it is to go only to a client that asked for it, so older clients never meet it), and the bench fps row is open.
+
+## utc (#764): the wall clock in userspace
+
+`lichen_sdk::utc` is what a program does with `System::time()` (TIME_GET), which gives UTC, a state (`Unknown`, `Estimated`, `Trusted`) and an uncertainty; uptime is never offered as UTC.
+
+- `WallTime::suitable(Need)`: `Display` takes any known time, `Tls` an estimate within an hour, `Totp` only a `Trusted` reading within 10 s; an unknown clock is never suitable, so security checks fail closed. The limits mirror `kcore::clock::Need`.
+- `Cached<O>`: one TIME_GET serves many reads. The reading advances by the monotonic clock and its uncertainty grows by 1/2048 of the elapsed time (the slew rate), so a cached value never claims more than the kernel's; a known clock is read again after 30 s, an unknown one after 1 s, and `invalidate` after the program set the clock itself (cap `TIME_SET`).
+- `utc::civil`: UTC to a calendar date (`DateTime`, weekday, ISO 8601 text) and back, by day arithmetic with no tables.
+- `utc::zone`: POSIX `TZ` strings, the value of the `time.zone` setting, such as `CET-1CEST,M3.5.0,M10.5.0/3`: standard and daylight offset, `Mm.w.d` rules, northern and southern years. Anything outside that subset is a parse error, never a guess; there is no zone database.

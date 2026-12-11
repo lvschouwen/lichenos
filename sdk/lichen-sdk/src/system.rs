@@ -18,7 +18,7 @@ pub struct WallTime {
     pub state: ClockState,
     pub source: TimeSource,
     /// Microseconds since the Unix epoch; only meaningful when `state` is not `Unknown`.
-    utc_us: u64,
+    pub(crate) utc_us: u64,
     /// How far off the reading may be, in µs (`u64::MAX` when unknown).
     pub uncertainty_us: u64,
 }
