@@ -12,6 +12,7 @@ pub mod entropy;
 pub mod fs;
 pub mod gfx;
 pub mod input;
+pub mod lora;
 pub mod net;
 pub mod netlink;
 pub mod proc;
@@ -50,6 +51,9 @@ pub mod id {
     /// The sensor service (#771): typed environment and motion readings, served by the kernel, which keeps the I2C bus
     /// (`svc::sensor`, SDK `sensor`).
     pub const SENSOR: u16 = 15;
+    /// The radio service (#637): MeshCore frames to and from the LoRa radio over the link (`svc::lora`, SDK `lora`). `TX`
+    /// needs `cap::RADIO_TX` (`manifest::op_needs`); the C6 enforces the airtime policy.
+    pub const LORA: u16 = 16;
     /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
     /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
     /// client can connect to it; the table, not a manifest, is what binds it. Never use it in a prod table.
@@ -74,6 +78,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::NETLINK => Some((netlink::VERSION_MIN, netlink::VERSION)),
         id::SECRET => Some((secret::VERSION_MIN, secret::VERSION)),
         id::SENSOR => Some((sensor::VERSION_MIN, sensor::VERSION)),
+        id::LORA => Some((lora::VERSION_MIN, lora::VERSION)),
         _ => None,
     }
 }
@@ -131,6 +136,7 @@ mod tests {
             id::SECRET,
             id::NETLINK,
             id::SENSOR,
+            id::LORA,
         ];
         for (i, a) in ids.iter().enumerate() {
             assert!(*a != 0 && versions(*a).is_some_and(|(min, cur)| min > 0 && min <= cur));
@@ -138,7 +144,7 @@ mod tests {
         }
         assert_eq!(versions(0), None);
         assert_eq!(versions(12), None, "audio's");
-        assert_eq!(versions(16), None);
+        assert_eq!(versions(17), None);
         // the bench id is no real role: no protocol, and below the 32 bits of a services mask
         assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());
     }
@@ -147,7 +153,7 @@ mod tests {
     /// merge. Reserved numbers are listed with their holder; 14 is the secret service (#866), 12 the audio service.
     #[test]
     fn the_id_registry_is_unique_and_the_reserved_numbers_hold() {
-        let table: [(u16, &str); 13] = [
+        let table: [(u16, &str); 14] = [
             (id::SYSTEM, "system"),
             (id::PROC, "proc"),
             (id::FS, "fs"),
@@ -161,6 +167,7 @@ mod tests {
             (id::NET, "net"),
             (id::NETLINK, "netlink"),
             (id::SENSOR, "sensor"),
+            (id::LORA, "lora"),
         ];
         for (i, (a, an)) in table.iter().enumerate() {
             assert!(table[i + 1..].iter().all(|(b, _)| b != a), "service id {a} ({an}) is used twice");
@@ -173,6 +180,7 @@ mod tests {
         assert_eq!(held(13), Some("netlink"));
         assert_eq!(held(14), None, "14 is reserved for the secret service");
         assert_eq!(held(15), Some("sensor"));
+        assert_eq!(held(16), Some("lora"));
         assert_eq!(held(31), None, "31 is the bench-only TEST id");
         assert_eq!(id::TEST, 31);
     }
