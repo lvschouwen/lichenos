@@ -1,0 +1,468 @@
+//! The P4 slot update's kernel side (#640): the words, the source's windows, the writer's flash steps, the image
+//! verify, the C6 pair install and TRIAL. Core 0 only; cold code (the module's name), reached from `p4up::poll`'s entry
+//! and the cold console dispatch.
+//!
+//! 1. **Start** (`p4up sd <path>` / `p4up usb`, after `p4up expect <len> <sha256>`): only when this boot is behind
+//!    its GOOD (`health::good_settled`), the bootstate record holds the booted slot GOOD for this image and the boot
+//!    was a plain one (`slotwrite::other_slot`), and the C6 side would accept an install for the other slot
+//!    (`c6::install_may_other`). Then the flash driver arms the other slot, and nothing else.
+//! 2. **Write**: the writer (`lichen_kcore::p4up`) takes the windows in order, sector 0 erased first and programmed
+//!    last, then reads the slot back against the announced SHA-256. The slot is disarmed as soon as the writer ends.
+//! 3. **Verify**: boot-core's `image::verify` of the slot's ESP image (its SHA-256 is the bootstate binding), its end
+//!    below the KCOLD offset, and exactly one C6 manifest in it (`c6man::find_verified`): what the pair must hold.
+//! 4. **Pair** (`p4up c6 sd <path>` / `p4up c6 usb <len>`): the C6 install (#734) into the C6 slot of the same number.
+//! 5. **TRIAL** on that install's Ok for that slot and firmware, after the ESP image is verified once more: health
+//!    stops any GOOD of the booted slot first (it would make the booted slot preferred again), then the record.
+//!
+//! A cut, an abort or any refusal before 5 leaves the bootstate as it was: the running pair stays preferred and GOOD,
+//! the other slot is erased at its header or holds a verified image nothing selects.
+use crate::c6::{self, InstallSource};
+use crate::kreplyln;
+use crate::platform::hw::flash::{self, SpiFlash};
+use crate::prod::jobs::{queue, stage_ready, staging, STAGE_LEN};
+use crate::timebase::now_us;
+use boot_core::bootstate::State as SlotState;
+use boot_core::bootstate_write::{self as bw, Change, FlashWrite};
+use boot_core::flash::FlashRead;
+use boot_core::image::{self, VerifyOpts, CHIP_ID_ESP32P4};
+use boot_core::{c6man, layout, slotwrite};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
+use lichen_kcore::ingress::Refusal;
+use lichen_kcore::p4up::{Expect, Head, IoError, SlotIo, Step, Writer, SECTOR};
+use lichen_kcore::p4upcmd::{self, P4Up};
+use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
+
+/// Flash work per serve pass after the first step (an erase alone may take longer): the console answers and the RWDT
+/// is fed every pass. A bench row tunes it.
+const PASS_US: u64 = 8_000;
+/// A USB upload that brings no byte for this long ends the update.
+const UPLOAD_IDLE_US: u64 = 30_000_000;
+/// A card window fs has not delivered in this long ends it too.
+const SD_IDLE_US: u64 = 60_000_000;
+/// How often an asked window may go away without arriving (a failed read or digest) before the update ends.
+const WINDOW_TRIES: u8 = 3;
+
+#[derive(Clone, Copy)]
+enum Source {
+    Sd { path: [u8; JOB_PATH_MAX], len: u8 },
+    Usb,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Writing,
+    Verify,
+    /// The slot holds a verified image (its sha256[0..8], the C6 fw_id its manifest names); the C6 bundle is next.
+    Written {
+        sha8: [u8; 8],
+        fw_id: u32,
+    },
+    Pairing {
+        sha8: [u8; 8],
+        fw_id: u32,
+    },
+}
+
+struct State {
+    phase: Phase,
+    expect: Option<Expect>,
+    src: Option<Source>,
+    slot: u8,
+    writer: Option<Writer>,
+    /// The window asked for and not arrived yet, since when no byte came, the staged count then, and the losses.
+    asked: Option<u32>,
+    since: u64,
+    got: u32,
+    lost: u8,
+}
+
+/// The update's PSRAM block: the state, then sector 0's copy (never on the core 0 stack).
+struct Up {
+    s: State,
+    head: Head,
+}
+
+static UP: AtomicUsize = AtomicUsize::new(0);
+
+fn up() -> Option<&'static mut Up> {
+    match UP.load(Relaxed) {
+        0 => None,
+        // SAFETY: the live kernel PSRAM block `alloc` wrote an `Up` into; core 0 only (the serve pass and the cold
+        // console dispatch, never inside each other), so no other reference is live.
+        a => Some(unsafe { &mut *(a as *mut Up) }),
+    }
+}
+
+/// The block on the first word.
+fn alloc() -> Result<&'static mut Up, &'static str> {
+    if let Some(u) = up() {
+        return Ok(u);
+    }
+    let size = core::mem::size_of::<Up>();
+    let (_, b) =
+        crate::psram::alloc_kernel(Kind::Data, size, Purpose::KernelData, Life::Service).map_err(|_| "notready")?;
+    let p = (CACHED_BASE + b.off) as *mut Up;
+    let s = State {
+        phase: Phase::Idle,
+        expect: None,
+        src: None,
+        slot: 0,
+        writer: None,
+        asked: None,
+        since: 0,
+        got: 0,
+        lost: 0,
+    };
+    // SAFETY: `p` starts a fresh kernel block of at least `size` bytes, mapped while PSRAM is up and held by nothing
+    // else; both fields are written before the reference is made (`write` reads nothing old).
+    unsafe {
+        core::ptr::addr_of_mut!((*p).s).write(s);
+        core::ptr::addr_of_mut!((*p).head).write_bytes(0xFF, 1);
+    }
+    UP.store(p as usize, Relaxed);
+    up().ok_or("notready")
+}
+
+fn slot_name(s: u8) -> &'static str {
+    if s == 0 {
+        "a"
+    } else {
+        "b"
+    }
+}
+
+/// One `p4up ...` line of the dev console.
+#[inline(never)]
+pub(crate) fn word(line: &str) {
+    if let Err(reason) = run(line) {
+        kreplyln!("p4up err reason={reason}");
+    }
+}
+
+fn run(line: &str) -> Result<(), &'static str> {
+    let cmd = p4upcmd::parse(line)?;
+    let u = alloc()?;
+    match cmd {
+        P4Up::Expect(e) => {
+            if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) {
+                return Err("busy");
+            }
+            u.s.expect = Some(e);
+            let mut sha8 = [0u8; 8];
+            sha8.copy_from_slice(&e.sha256[..8]);
+            kreplyln!("p4up expect len={} sha8={}", e.len, h8(&hex8(&sha8)));
+            Ok(())
+        }
+        P4Up::Sd(path) => open(u, sd_source(path)?),
+        P4Up::Usb => open(u, Source::Usb),
+        P4Up::C6Sd(path) => pair(u, InstallSource::Sd(path)),
+        P4Up::C6Usb(total) => pair(u, InstallSource::Usb { total }),
+        P4Up::Abort => abort(u),
+        P4Up::Status => {
+            let (taken, len) = u.s.writer.as_ref().map_or((0, 0), |w| (w.taken(), w.expect().len));
+            kreplyln!("p4up status phase={} slot={} taken={taken}/{len}", phase_name(u.s.phase), slot_name(u.s.slot));
+            Ok(())
+        }
+    }
+}
+
+fn sd_source(path: &str) -> Result<Source, &'static str> {
+    if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return Err("nofs");
+    }
+    let mut p = [0u8; JOB_PATH_MAX];
+    p.get_mut(..path.len()).ok_or("bad_path")?.copy_from_slice(path.as_bytes());
+    Ok(Source::Sd { path: p, len: path.len() as u8 })
+}
+
+/// Start writing the other slot: every refusal comes before the flash driver arms it.
+fn open(u: &mut Up, src: Source) -> Result<(), &'static str> {
+    if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || queue().window_open() {
+        return Err("busy");
+    }
+    let expect = u.s.expect.ok_or("no_expect")?;
+    if !crate::health::good_settled() {
+        return Err("not_confirmed");
+    }
+    let slot = writable_slot()?;
+    c6::install_may_other()?;
+    if !stage_ready() {
+        return Err("notready");
+    }
+    let writer = Writer::new(expect, layout::KERNEL_SLOTS[usize::from(slot)].size).map_err(|e| e.name())?;
+    flash::arm_slot(slot).map_err(|_| "arm")?;
+    (u.s.phase, u.s.src, u.s.slot, u.s.writer) = (Phase::Writing, Some(src), slot, Some(writer));
+    (u.s.asked, u.s.lost, u.s.got, u.s.since) = (None, 0, queue().received(), now_us());
+    kreplyln!("p4up begin slot={} len={}", slot_name(slot), expect.len);
+    Ok(())
+}
+
+/// The slot `slotwrite` allows from the BootInfo and the bootstate record as they are now.
+fn writable_slot() -> Result<u8, &'static str> {
+    let rec = {
+        let mut f = SpiFlash::take().ok_or("flash_busy")?;
+        bw::read_current(&mut f).map_err(|_| "bootstate")?.rec
+    };
+    slotwrite::other_slot(rec.as_ref(), crate::bootstate::booted().as_ref()).map_err(|r| r.name())
+}
+
+fn abort(u: &mut Up) -> Result<(), &'static str> {
+    match u.s.phase {
+        Phase::Idle => Err("idle"),
+        Phase::Pairing { .. } => Err("c6_installing"), // `c6up abort` ends the C6 install, then this
+        _ => {
+            end(u, Err("aborted"));
+            Ok(())
+        }
+    }
+}
+
+/// The update ends: the slot disarmed, a window of its own dropped, the result line.
+fn end(u: &mut Up, r: Result<(), &'static str>) {
+    flash::disarm_slot();
+    if u.s.src.is_some() && !queue().drop_window() && queue().window().is_some() {
+        queue().release();
+    }
+    (u.s.phase, u.s.src, u.s.writer, u.s.asked) = (Phase::Idle, None, None, None);
+    match r {
+        Ok(()) => kreplyln!("p4up ok"),
+        Err(e) => kreplyln!("p4up err reason={e}"),
+    }
+}
+
+/// One serve pass.
+pub(super) fn poll() {
+    let Some(u) = up() else { return };
+    match u.s.phase {
+        Phase::Idle | Phase::Written { .. } => {}
+        Phase::Writing => write_pass(u, now_us()),
+        Phase::Verify => verify(u),
+        Phase::Pairing { sha8, fw_id } => paired(u, sha8, fw_id),
+    }
+}
+
+/// The writer's slot, through the flash driver (offsets from the slot's start).
+struct Io<'a> {
+    f: &'a mut SpiFlash,
+    base: u32,
+}
+
+impl SlotIo for Io<'_> {
+    fn erase(&mut self, off: u32) -> Result<(), IoError> {
+        self.f.erase_sector(self.base + off).map_err(|_| IoError)
+    }
+    fn program(&mut self, off: u32, data: &[u8]) -> Result<(), IoError> {
+        self.f.program(self.base + off, data).map_err(|_| IoError)
+    }
+    fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), IoError> {
+        self.f.read(self.base + off, buf).map_err(|_| IoError)
+    }
+}
+
+/// Writer steps for up to `PASS_US`, with the window held now; the next window asked for when it is used up.
+fn write_pass(u: &mut Up, now: u64) {
+    if let Err(e) = arrival(u, now) {
+        return end(u, Err(e));
+    }
+    let Some(mut f) = SpiFlash::take() else { return }; // busy: the next pass
+    let base = layout::KERNEL_SLOTS[usize::from(u.s.slot)].offset;
+    let Some(w) = u.s.writer.as_mut() else { return end(u, Err("no_writer")) };
+    let step = loop {
+        let held = queue().window();
+        let window = held.map(|(at, len)| (at, &staging()[..(len as usize).min(STAGE_LEN)]));
+        match w.step(&mut Io { f: &mut f, base }, window, &mut u.head) {
+            Step::Busy if now_us().saturating_sub(now) < PASS_US => {}
+            s => break (s, held),
+        }
+    };
+    drop(f);
+    match step {
+        (Step::Busy, _) => {}
+        (Step::Written, held) => {
+            flash::disarm_slot();
+            // the window goes back now: the C6 install asks for its own
+            if held.is_some() {
+                queue().release();
+            }
+            u.s.phase = Phase::Verify;
+            kreplyln!("p4up read back slot={}: sha256 ok", slot_name(u.s.slot));
+        }
+        (Step::Failed(e), _) => end(u, Err(e.name())),
+        // the window asked for came and still lacks the byte: the file or the upload ends too soon
+        (Step::Need(at), Some((h, _))) if h == at && u.s.asked.is_none() => end(u, Err("short")),
+        (Step::Need(_), _) if u.s.asked.is_some() => {}
+        (Step::Need(at), held) => {
+            if held.is_some() {
+                queue().release();
+            }
+            ask(u, at, now);
+        }
+    }
+}
+
+/// A window that went away without arriving, or a source that stopped bringing bytes; else the asked one's arrival.
+fn arrival(u: &mut Up, now: u64) -> Result<(), &'static str> {
+    if let (Some(at), Some((held, _))) = (u.s.asked, queue().window()) {
+        if held == at {
+            u.s.asked = None;
+        }
+    }
+    if u.s.asked.is_some() && !queue().window_open() {
+        if u.s.lost >= WINDOW_TRIES {
+            return Err("window_lost");
+        }
+        (u.s.lost, u.s.asked) = (u.s.lost + 1, None);
+    }
+    let got = queue().received();
+    if got != u.s.got {
+        (u.s.got, u.s.since) = (got, now);
+    }
+    let (idle, why) = match u.s.src {
+        Some(Source::Usb) => (UPLOAD_IDLE_US, "upload_timeout"),
+        _ => (SD_IDLE_US, "sd_timeout"),
+    };
+    if u.s.asked.is_some() && now.saturating_sub(u.s.since) > idle {
+        return Err(why);
+    }
+    Ok(())
+}
+
+/// Ask the source for the window from image byte `at`.
+fn ask(u: &mut Up, at: u32, now: u64) {
+    let len = u.s.expect.map_or(0, |e| e.len);
+    let q = queue();
+    let asked = match u.s.src {
+        Some(Source::Sd { path, len }) => {
+            q.request_window(core::str::from_utf8(&path[..usize::from(len)]).unwrap_or(""), at)
+        }
+        Some(Source::Usb) if at < len => {
+            let n = (len - at).min(JOB_WINDOW);
+            let r = q.begin_window_put(at, n, STAGE_LEN);
+            if r.is_ok() {
+                kreplyln!("p4up want off={at} len={n}");
+            }
+            r
+        }
+        _ => return end(u, Err("short")),
+    };
+    match asked {
+        Ok(()) => (u.s.asked, u.s.since) = (Some(at), now),
+        // another job holds the slot (a console upload, an app load): asked again on the next pass
+        Err(Refusal::Busy) => {}
+        Err(e) => end(u, Err(e.name())),
+    }
+}
+
+/// The slot's ESP image as the stage will see it: verified, its SHA-256 for the bootstate binding, ending before the
+/// KCOLD blob, and the C6 manifest the pair must match.
+fn check_image(slot: u8) -> Result<([u8; 8], u32), &'static str> {
+    let part = layout::KERNEL_SLOTS[usize::from(slot)];
+    let mut f = SpiFlash::take().ok_or("flash_busy")?;
+    let opts = VerifyOpts { chip_id: CHIP_ID_ESP32P4, require_hash: true };
+    let v = image::verify(&mut f, part.offset, part.size, opts, &mut || {}).map_err(|_| "image")?;
+    if v.image_len > layout::SLOT_KCOLD_OFFSET {
+        return Err("image_len");
+    }
+    let m = c6man::find_verified(&mut f, part.offset, part.size, &mut || {}).map_err(|e| match e {
+        c6man::FindError::Image => "image",
+        c6man::FindError::None => "no_c6_manifest",
+        c6man::FindError::Ambiguous => "c6_manifest_ambiguous",
+    })?;
+    let mut sha8 = [0u8; 8];
+    sha8.copy_from_slice(&v.sha256[..8]);
+    Ok((sha8, m.fw_id))
+}
+
+fn verify(u: &mut Up) {
+    match check_image(u.s.slot) {
+        Ok((sha8, fw_id)) => {
+            (u.s.phase, u.s.src, u.s.writer) = (Phase::Written { sha8, fw_id }, None, None);
+            kreplyln!(
+                "p4up written slot={} sha8={} c6fw={fw_id:08x}: next p4up c6 sd|usb",
+                slot_name(u.s.slot),
+                h8(&hex8(&sha8))
+            );
+        }
+        Err("flash_busy") => {} // the next pass
+        Err(e) => end(u, Err(e)),
+    }
+}
+
+/// The C6 bundle for the written slot's pair (#734's install, its own words' lines and refusals).
+fn pair(u: &mut Up, src: InstallSource<'_>) -> Result<(), &'static str> {
+    let Phase::Written { sha8, fw_id } = u.s.phase else { return Err("not_written") };
+    let _ = c6::install_result(); // an older install's outcome is not this one's
+    c6::install_start(src)?;
+    u.s.phase = Phase::Pairing { sha8, fw_id };
+    Ok(())
+}
+
+/// The C6 install's outcome: TRIAL only for this slot's pair, else the slot stays written and the C6 step may be
+/// tried again.
+fn paired(u: &mut Up, sha8: [u8; 8], fw_id: u32) {
+    let Some(r) = c6::install_result() else { return };
+    let slot = u.s.slot;
+    let r = r.and_then(|(fw, c6slot)| if fw == fw_id && c6slot == slot { Ok(()) } else { Err("c6_pair") });
+    match r.and_then(|()| trial(slot, sha8)) {
+        Ok(seq) => {
+            u.s.phase = Phase::Idle;
+            let s8 = hex8(&sha8);
+            kreplyln!(
+                "p4up trial slot={} sha8={} c6fw={fw_id:08x} seq={seq}: reboot to try it",
+                slot_name(slot),
+                h8(&s8)
+            );
+        }
+        Err(e) => {
+            u.s.phase = Phase::Written { sha8, fw_id };
+            kreplyln!("p4up err reason={e}");
+        }
+    }
+}
+
+/// TRIAL for `slot`: the image still the verified one, this boot still entitled to replace its fallback, no GOOD of the
+/// booted slot after it; then the record, read back.
+fn trial(slot: u8, sha8: [u8; 8]) -> Result<u32, &'static str> {
+    if check_image(slot)?.0 != sha8 {
+        return Err("changed");
+    }
+    if writable_slot()? != slot {
+        return Err("not_good");
+    }
+    crate::health::hold_good();
+    let mut f = SpiFlash::take().ok_or("flash_busy")?;
+    match bw::update(&mut f, Change::Trial { slot, sha8 }) {
+        Ok(Some(r)) if r.preferred == slot && r.slots[usize::from(slot)].state == SlotState::Trial => Ok(r.seq),
+        _ => Err("bootstate"),
+    }
+}
+
+fn phase_name(p: Phase) -> &'static str {
+    match p {
+        Phase::Idle => "idle",
+        Phase::Writing => "writing",
+        Phase::Verify => "verify",
+        Phase::Written { .. } => "written",
+        Phase::Pairing { .. } => "pairing",
+    }
+}
+
+/// The first 8 bytes in hex, for the result lines (a buffer, not a `Display` impl: no vtable in resident data, #829).
+fn hex8(b: &[u8; 8]) -> [u8; 16] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, x) in b.iter().enumerate() {
+        out[2 * i] = DIGITS[usize::from(x >> 4)];
+        out[2 * i + 1] = DIGITS[usize::from(x & 15)];
+    }
+    out
+}
+
+/// `hex8` as text (always ASCII).
+fn h8(buf: &[u8; 16]) -> &str {
+    core::str::from_utf8(buf).unwrap_or("?")
+}
+
+const _: () = assert!(SECTOR == flash::SECTOR);

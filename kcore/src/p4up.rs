@@ -34,13 +34,17 @@ const MAX_SEGMENTS: u8 = 16;
 const CHIP_ID_ESP32P4: u16 = 18;
 const READ_CHUNK: usize = 256;
 
+/// A failed flash operation (the driver keeps its own cause).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoError;
+
 /// Flash access to the one slot being written: offsets from the slot's start.
 pub trait SlotIo {
     /// Erase the 4 KiB sector at `off` (aligned).
-    fn erase(&mut self, off: u32) -> Result<(), ()>;
+    fn erase(&mut self, off: u32) -> Result<(), IoError>;
     /// Program `data` at `off`, inside one erased sector.
-    fn program(&mut self, off: u32, data: &[u8]) -> Result<(), ()>;
-    fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), ()>;
+    fn program(&mut self, off: u32, data: &[u8]) -> Result<(), IoError>;
+    fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), IoError>;
 }
 
 /// What the source announces about the slot image: its length and the SHA-256 of all of it.
@@ -102,7 +106,10 @@ enum Phase {
     Failed(Error),
 }
 
-/// The writer's state: about 4.3 KiB (the held sector 0), for the kernel's PSRAM.
+/// Sector 0's bytes, held until the last program: the caller's (`step` borrows it), so the writer itself stays small.
+pub type Head = [u8; SECTOR as usize];
+
+/// The writer's state (about 200 bytes; sector 0's copy is the caller's `Head`).
 pub struct Writer {
     expect: Expect,
     phase: Phase,
@@ -113,7 +120,6 @@ pub struct Writer {
     /// Bytes read back and hashed.
     checked: u32,
     sha: Sha256,
-    head: [u8; SECTOR as usize],
 }
 
 /// Does `b` start like an image this writer may put into a slot: a hashed ESP32-P4 ESP image header?
@@ -134,15 +140,7 @@ impl Writer {
         if expect.len > slot_len {
             return Err(Error::TooLong);
         }
-        Ok(Writer {
-            expect,
-            phase: Phase::Start,
-            pos: 0,
-            erased: 0,
-            checked: 0,
-            sha: Sha256::new(),
-            head: [0xFF; SECTOR as usize],
-        })
+        Ok(Writer { expect, phase: Phase::Start, pos: 0, erased: 0, checked: 0, sha: Sha256::new() })
     }
 
     pub fn expect(&self) -> Expect {
@@ -159,12 +157,13 @@ impl Writer {
         self.erased > 0
     }
 
-    /// One bounded step with `window` (image offset, bytes), the source's window held now, if any.
-    pub fn step(&mut self, io: &mut dyn SlotIo, window: Option<(u32, &[u8])>) -> Step {
+    /// One bounded step (generic, so the kernel's cold code has no vtable in resident data, #829) with `window` (image offset, bytes), the source's window held now, if any. `head` is the same
+    /// buffer on every call of one write.
+    pub fn step<I: SlotIo>(&mut self, io: &mut I, window: Option<(u32, &[u8])>, head: &mut Head) -> Step {
         let r = match self.phase {
             Phase::Start => self.start(io, window),
-            Phase::Body => self.body(io, window),
-            Phase::Head => self.program_head(io),
+            Phase::Body => self.body(io, window, head),
+            Phase::Head => self.program_head(io, head),
             Phase::Check => self.check(io),
             Phase::Done => Ok(Step::Written),
             Phase::Failed(e) => Err(e),
@@ -175,7 +174,7 @@ impl Writer {
         })
     }
 
-    fn start(&mut self, io: &mut dyn SlotIo, window: Option<(u32, &[u8])>) -> Result<Step, Error> {
+    fn start<I: SlotIo>(&mut self, io: &mut I, window: Option<(u32, &[u8])>) -> Result<Step, Error> {
         let Some((0, b)) = window else { return Ok(Step::Need(0)) };
         if b.len() < HEADER_LEN as usize {
             return Ok(Step::Need(0));
@@ -188,7 +187,7 @@ impl Writer {
         Ok(Step::Busy)
     }
 
-    fn body(&mut self, io: &mut dyn SlotIo, window: Option<(u32, &[u8])>) -> Result<Step, Error> {
+    fn body<I: SlotIo>(&mut self, io: &mut I, window: Option<(u32, &[u8])>, head: &mut Head) -> Result<Step, Error> {
         let len = self.expect.len;
         if self.pos == len {
             self.phase = Phase::Head;
@@ -200,7 +199,7 @@ impl Writer {
         let data = &b[(pos - at) as usize..];
         if pos < SECTOR {
             let n = (data.len() as u32).min(SECTOR.min(len) - pos) as usize;
-            self.head[pos as usize..pos as usize + n].copy_from_slice(&data[..n]);
+            head[pos as usize..pos as usize + n].copy_from_slice(&data[..n]);
             self.pos += n as u32;
             return Ok(Step::Busy);
         }
@@ -215,14 +214,14 @@ impl Writer {
         Ok(Step::Busy)
     }
 
-    fn program_head(&mut self, io: &mut dyn SlotIo) -> Result<Step, Error> {
+    fn program_head<I: SlotIo>(&mut self, io: &mut I, head: &Head) -> Result<Step, Error> {
         let n = SECTOR.min(self.expect.len) as usize;
-        io.program(0, &self.head[..n]).map_err(|_| Error::Flash)?;
+        io.program(0, &head[..n]).map_err(|_| Error::Flash)?;
         self.phase = Phase::Check;
         Ok(Step::Busy)
     }
 
-    fn check(&mut self, io: &mut dyn SlotIo) -> Result<Step, Error> {
+    fn check<I: SlotIo>(&mut self, io: &mut I) -> Result<Step, Error> {
         let end = self.expect.len.min(self.checked + CHECK_PER_STEP);
         let mut buf = [0u8; READ_CHUNK];
         while self.checked < end {

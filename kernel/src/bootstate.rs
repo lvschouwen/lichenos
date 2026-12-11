@@ -112,6 +112,8 @@ pub fn booted_slot() -> Option<u8> {
 pub fn on_boot(info: &BootInfo) -> OnBoot {
     // SAFETY: core 0 at boot, before core 1 runs; no other reference to BOOTED is live.
     unsafe { *BOOTED.get() = Some(*info) };
+    // The flash driver never lets the updater arm this slot (#640).
+    hw::flash::set_booted(info.slot);
     if info.layout_id != layout::LAYOUT_ID {
         let n = Step::Nothing("not the v3 layout");
         return OnBoot { trial: n, skipped: n };

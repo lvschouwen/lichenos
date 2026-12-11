@@ -314,7 +314,9 @@ mod crash_test {
 /// instead of crashing through the old preferred one first (review-685 L2; boot-core tests/crash_loop.rs).
 fn stable() {
     #[cfg(not(feature = "health-bench"))]
-    if let Some(g) = crate::bootstate::stable_good(degraded().is_some()) {
+    if GOOD_HELD.load(Ordering::Acquire) {
+        // #640: a trial of the other slot is set; this slot's GOOD would cancel it
+    } else if let Some(g) = crate::bootstate::stable_good(degraded().is_some()) {
         kprintln!("kernel: stable for {} s after a crash loop: {}", kc::STABLE_MS / 1000, GoodLine(g));
         if matches!(g, boot_core::bootstate_write::Good::Failed(_)) {
             kprintln!("kernel: crash count kept (the GOOD write failed)");
@@ -351,6 +353,33 @@ static PENDING: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new
 const WANT_CONFIRM: u8 = 1;
 #[cfg(not(feature = "health-bench"))]
 const WANT_STABLE: u8 = 2;
+/// This boot's confirm ran (its GOOD written, or none due).
+#[cfg(not(feature = "health-bench"))]
+static CONFIRMED: AtomicBool = AtomicBool::new(false);
+/// The P4 update set TRIAL for the other slot (#640): no GOOD of the booted slot may follow, it would make the booted
+/// slot preferred again and cancel the trial.
+#[cfg(not(feature = "health-bench"))]
+static GOOD_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether this boot's GOOD is behind it (#640: the P4 update starts only then): the confirm ran and no GOOD write is
+/// due. False on load-ram and in the health bench (no real confirm).
+#[cfg_attr(not(all(feature = "c6-mgr", feature = "sys-dev")), allow(dead_code))]
+pub fn good_settled() -> bool {
+    #[cfg(not(feature = "health-bench"))]
+    {
+        CONFIRMED.load(Ordering::Acquire) && PENDING.load(Ordering::Acquire) == 0
+    }
+    #[cfg(feature = "health-bench")]
+    false
+}
+
+/// No GOOD of the booted slot from now on (#640, before the update writes TRIAL for the other slot). The crash count
+/// is still cleared at stable.
+#[cfg_attr(not(all(feature = "c6-mgr", feature = "sys-dev")), allow(dead_code))]
+pub fn hold_good() {
+    #[cfg(not(feature = "health-bench"))]
+    GOOD_HELD.store(true, Ordering::Release);
+}
 
 /// Every pass: write the due GOOD(s) once the service health window allows (it uses its own clock, `svc`'s).
 #[cfg(not(feature = "health-bench"))]
@@ -361,7 +390,10 @@ fn drive() {
     }
     PENDING.fetch_and(!due, Ordering::Relaxed);
     if due & WANT_CONFIRM != 0 {
-        write_good();
+        if !GOOD_HELD.load(Ordering::Acquire) {
+            write_good();
+        }
+        CONFIRMED.store(true, Ordering::Release);
     }
     if due & WANT_STABLE != 0 {
         stable();
