@@ -109,7 +109,14 @@ class SelectTest(unittest.TestCase):
         for p in (".claude/agents/x.json", ".claude/rules/x.sh", ".claude/docs/x.py"):
             self.assertEqual(gs.classify(p), (ALL, "infra"), p)
         self.assertEqual(gs.classify(".claude/agents/x.md"), (["docs"], "policy"))  # frontmatter is policy, reviewed
-        self.assertEqual(gs.classify(".claude/rules/x.md"), (["docs"], "docs"))
+        self.assertEqual(gs.classify(".claude/rules/x.md"), (["docs"], "policy"))  # loaded by agents (#691)
+
+    def test_agent_loaded_markdown_is_policy_not_docs(self):
+        for p in ("CLAUDE.md", "orchestration/CLAUDE.md", "docs/sub/CLAUDE.md", ".claude/rules/build-gates.md",
+                  ".claude/commands/x.md", ".claude/docs/issues.md"):
+            self.assertEqual(gs.classify(p), (["docs"], "policy"), p)
+        self.assertEqual(gs.classify("docs/abi.md"), (["docs"], "docs"))
+        self.assertEqual(gs.classify("README.md"), (["docs"], "docs"))
 
     def test_submodule_bump_counts_despite_ignore_config(self):
         with tempfile.TemporaryDirectory() as t:

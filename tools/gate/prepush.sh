@@ -27,6 +27,26 @@ cd "$top" || exit 2
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them, and a -c on the push must not steer the status check (#671, #678)
 sha=${AGENT_PREPUSH_SHA:-$(git rev-parse HEAD)}
 
+# The tree snapshot comes first (#690, L4): before review_check or select run, the tree must be the pushed commit and
+# clean, so no later step reads a tree that is something else; the same snapshot is compared after the gates (#680).
+tree_state() {
+  git rev-parse HEAD || return 1
+  git status --porcelain --untracked-files=all --ignore-submodules=none -- .
+}
+state0=$(tree_state) || { echo "gate: cannot read the tree state; failing closed" >&2; exit 1; }
+if [ "$(head -n1 <<<"$state0")" != "$sha" ] || [ "$(wc -l <<<"$state0")" -ne 1 ]; then
+  echo "gate: the working tree is not the pushed commit, clean (HEAD $(head -n1 <<<"$state0" | cut -c1-12), pushed ${sha:0:12}); push refused:" >&2
+  tail -n +2 <<<"$state0" | head -n 20 >&2
+  exit 1
+fi
+
+# The review records are the orchestration state dir's, and a push must not point the gate at records of its own (#690,
+# L3): LICHEN_ORCH_DIR is honoured only under the test-root marker rule check.sh uses for GATE_CMD_*.
+case ${GATE_TEST_ROOT:-} in
+  /?*) [ -f "$GATE_TEST_ROOT/.gate-test-root" ] || unset LICHEN_ORCH_DIR ;;
+  *) unset LICHEN_ORCH_DIR ;;
+esac
+
 # gbase: the commit the gate's own files come from (#679, L6). The base when it is valid; with an empty or invalid base
 # (force push, remote sha not fetched) the merge-base with origin/main or origin/v3, so a gate-editing commit never
 # judges itself; none of them = fail closed.
@@ -123,13 +143,7 @@ for why in sorted(by):
     print(f"  {why}: {len(ps)} path(s), e.g. {ps[0]}")
 if d.get("reason"):
     print("  " + d["reason"])'
-# The gates test the working tree, so the push is only vouched for while that tree is the pushed one: HEAD and the
-# porcelain status (every untracked file, submodules included, config ignored) are compared before and after (#680).
-tree_state() {
-  git rev-parse HEAD || return 1
-  git status --porcelain --untracked-files=all --ignore-submodules=none -- .
-}
-state0=$(tree_state) || { echo "gate: cannot read the tree state; failing closed" >&2; exit 1; }
+# The gates test the working tree, so the push is only vouched for while that tree is the pushed one (state0, above).
 for g in $gates; do
   "$here/check.sh" "$g" "$base" || exit 1
 done

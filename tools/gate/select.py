@@ -31,7 +31,9 @@ LEGACY = ("firmware/*", "host_tests/*", "sdapps/*", "shared/*", "third_party/*",
           "meshcore", "esp_hosted", "sdkconfig.defaults", "dependencies.lock", ".clang-format")
 # Agent definitions and skills are executable policy (tools:, hooks:, allowed-tools in the frontmatter): the docs
 # gate scans them, but the review gate treats them as code (#679).
-POLICY = (".claude/agents/*", ".claude/skills/*")
+# CLAUDE.md at any level, the rules, commands and docs the agents load are instructions too (#691): reviewed, not docs.
+POLICY = (".claude/agents/*", ".claude/skills/*", "CLAUDE.md", "*/CLAUDE.md", ".claude/rules/*", ".claude/commands/*",
+          ".claude/docs/*")
 DOCS = ("docs/*", ".claude/rules/*", ".claude/docs/*",
         "orchestration/*.md", "orchestration/*/*.md", "*.md")
 

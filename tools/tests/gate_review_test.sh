@@ -90,12 +90,13 @@ check; expect "a merge that adds code beyond its parents is refused without an i
 grep -q "no issue" <<<"$out" && ok "the refusal names the merge as a commit without an issue" || bad "merge text: $out"
 
 # the docs exemption is the gate's own docs class: a .md under tools/, .claude/ or orchestration/tools is code
-for f in tools/x.md .claude/hooks/n.md orchestration/tools/n.md; do
+# agent-loaded markdown (CLAUDE.md, rules, commands, .claude/docs) is policy and needs an issue too (#691)
+for f in tools/x.md .claude/hooks/n.md orchestration/tools/n.md CLAUDE.md .claude/rules/r.md .claude/commands/c.md .claude/docs/d.md; do
   newrepo "mdcode$RANDOM"; commit "docs: note" "$f"
   check; expect "a markdown file at $f is code (needs an issue)" 1
 done
-newrepo mddocs; commit "docs: note" docs/ok.md; commit "docs: rules" .claude/rules/r.md
-check; expect "markdown under docs/ and .claude/rules/ stays exempt" 0
+newrepo mddocs; commit "docs: note" docs/ok.md
+check; expect "markdown under docs/ stays exempt" 0
 
 # no valid base: only the gated branches count as pushed
 newrepo nobase; git -C "$r" checkout -q -b fix/x; commit "fix: a" firmware/a.c; head=$(git -C "$r" rev-parse HEAD)

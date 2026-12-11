@@ -94,6 +94,26 @@ new_repo mixed
 commit m "firmware/a.c" "v3/a.rs" "kernel/a.rs" "docs/a.md"
 run "$base"; expect "mixed runs the rust gate once" 0 "rust "
 
+# #690 L4: the snapshot is taken first and must be the pushed commit, clean
+new_repo dirty
+commit d1 "docs/a.md"
+echo stray > untracked.txt
+run "$base"; expect "an untracked file in the pushed tree refuses before any gate" 1 ""
+grep -q "not the pushed commit, clean" <<<"$out" && ok "the refusal names the tree" || bad "dirty tree message: $out"
+rm untracked.txt
+echo changed >> docs/a.md
+run "$base"; expect "a modified tracked file refuses" 1 ""
+git checkout -q docs/a.md
+out=$(env GATE_CMD_RUST='echo rust >> ran.log' AGENT_PREPUSH_SHA="$base" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
+[ "$rc" = 1 ] && grep -q "not the pushed commit" <<<"$out" && ok "a pushed sha that is not HEAD refuses" || bad "sha not HEAD: rc=$rc $out"
+
+# #690 L3: LICHEN_ORCH_DIR (the review records) counts only under the test-root marker
+new_repo orchdir
+commit o1 "kernel/src/x.rs"
+mkdir -p "$root/fake-orch"
+out=$(env -u LICHEN_REVIEW_OVERRIDE -u GATE_TEST_ROOT LICHEN_ORCH_DIR="$root/fake-orch" GATE_CMD_RUST='echo rust >> ran.log' AGENT_PREPUSH_SHA="$(git rev-parse HEAD)" bash tools/gate/prepush.sh "$base" 2>&1); rc=$?
+[ ! -e "$root/fake-orch/gate-overrides.log" ] && ok "LICHEN_ORCH_DIR without the marker root is not used" || bad "orch dir honoured: $out"
+
 new_repo infra
 commit i "tools/x.sh"
 run "$base"; expect "infra runs every gate" 0 "rust "
