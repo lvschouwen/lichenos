@@ -69,8 +69,25 @@ pub fn logged(
     summary: &str,
     job: impl FnOnce(&mut dyn Transport) -> Result<(i32, String)>,
 ) -> Result<i32> {
+    logged_at(t, via, cmd, summary, &report::current_commit(), job)
+}
+
+/// The commit a command names with `--commit` (the image under test), else the checkout's own (#710).
+pub fn commit_of(m: &ArgMatches) -> String {
+    m.try_get_one::<String>("commit").ok().flatten().cloned().unwrap_or_else(report::current_commit)
+}
+
+/// `logged` with the commit the start line names.
+pub fn logged_at(
+    t: &mut dyn Transport,
+    via: Via,
+    cmd: &str,
+    summary: &str,
+    commit: &str,
+    job: impl FnOnce(&mut dyn Transport) -> Result<(i32, String)>,
+) -> Result<i32> {
     t.begin_job(via == Via::Port)?;
-    benchlog::log(t, &format!("{cmd} {summary} start (commit {})", report::current_commit()));
+    benchlog::log(t, &format!("{cmd} {summary} start (commit {commit})"));
     let r = job(t);
     let end = match &r {
         Ok((_, verdict)) => verdict.clone(),
@@ -211,7 +228,7 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
     let mut b = badge(m, env)?;
     let port = b.port.clone();
     let mut entry = None;
-    let code = logged(&mut b.ssh, Via::Port, "run", &run_summary(&o, &what), |t| {
+    let code = logged_at(&mut b.ssh, Via::Port, "run", &run_summary(&o, &what), &commit_of(m), |t| {
         let r = ops::run(t, &port, &o)?;
         if let Some(p) = m.get_one::<PathBuf>("log") {
             write_file(p, benchlog::strip_host_paths(&r.log).as_bytes())?;
@@ -269,7 +286,7 @@ pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
     let summary =
         format!("{} {} B timeout={secs}s{}{sends}", file_name(path), bin.len(), if follow { " follow" } else { "" });
     let port = b.port.clone();
-    logged(&mut b.ssh, Via::Port, "load-ram", &summary, |t| {
+    logged_at(&mut b.ssh, Via::Port, "load-ram", &summary, &commit_of(m), |t| {
         let (r, replies) = loadram::load_ram(t, &port, &bin, &o)?;
         if let Some(p) = m.get_one::<PathBuf>("log") {
             write_file(p, benchlog::strip_host_paths(&r.log).as_bytes())?;
@@ -374,7 +391,7 @@ pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
     let mut b = badge(m, env)?;
     let port = b.port.clone();
     let mut out = cycles::LoopOutcome::default();
-    logged(&mut b.ssh, via, "loop", &summary, |t| {
+    logged_at(&mut b.ssh, via, "loop", &summary, &commit_of(m), |t| {
         out = job(t, &port);
         Ok((0, loop_end(&out)))
     })?;
@@ -562,6 +579,24 @@ mod tests {
         assert_eq!(capture_plan(30, 10, Some(30)), (30 + 30, 30));
         assert_eq!(capture_plan(120, 10, Some(30)), (120, 30), "a longer --timeout stays");
         assert_eq!(capture_plan(30, 10, Some(3600)), (3630, 3600));
+    }
+
+    /// #710: the serial log's start line names `--commit` (the image under test), not the checkout's HEAD.
+    #[test]
+    fn the_start_line_names_the_commit_option() {
+        let cmd = crate::cli::command();
+        let p = "/dev/serial/by-id/x";
+        let m = cmd
+            .clone()
+            .try_get_matches_from(["lichen-bench", "run", p, "--reset-only", "--commit", "5f5899d5"])
+            .unwrap();
+        let sub = m.subcommand_matches("run").unwrap();
+        assert_eq!(commit_of(sub), "5f5899d5");
+        let mut fake = crate::transport::fake::FakeBadge::new(&badge_table());
+        logged_at(&mut fake, Via::Port, "run", "--reset-only", &commit_of(sub), |_| Ok((0, "ok".into()))).unwrap();
+        assert_eq!(fake.serial_log[0], "--- lichen-bench run --reset-only start (commit 5f5899d5)");
+        let m = cmd.try_get_matches_from(["lichen-bench", "run", p, "--reset-only"]).unwrap();
+        assert_eq!(commit_of(m.subcommand_matches("run").unwrap()), report::current_commit());
     }
 
     #[test]

@@ -82,11 +82,19 @@ UPLOAD_PIECE = 512 * 1024
 UPLOAD_CHUNK = 60
 UPLOAD_LINE = re.compile(r"fs (abort|(put|append) [0-9]{1,7} /[a-z0-9._/-]+|data [A-Za-z0-9+/]{2,80}={0,2} [0-9]{1,7}"
                          r"|commit [0-9a-f]{64})"
-                         r"|c6up usb [0-9]{1,8}")
+                         r"|c6up usb [0-9]{1,8}|p4up usb|p4up c6 usb [0-9]{1,8}")
 # The C6 install words (#734, remote.rs c6up_word_ok: keep both equal). `c6up upload` is the helper's own: it sends
 # `c6up usb <len>` for the UPLOAD file and answers each `c6up want off=<n> len=<m>` with that window's data and commit.
 C6UP_WORD = re.compile(r"c6up (status|abort|upload|sd [^ ]+)")
 C6UP_WANT = re.compile(r"c6up want off=([0-9]{1,8}) len=([0-9]{1,7})")
+# The P4 slot update words (#640, #866; remote.rs p4up_word_ok: keep both equal). `put` carries a chunk of the signed
+# manifest (at most 40 bytes, lowercase hex), `verify` checks it. `p4up upload <n>` and `p4up c6 upload <n>` are the
+# helper's own, like `c6up upload`: the --upload file is the slot image (its first <n> bytes) followed by the C6 bundle;
+# the first is sent as `p4up usb` and the windows the badge asks for (`p4up want`), the second as `p4up c6 usb <len>`.
+P4UP_WORD = re.compile(r"p4up (put (?:[0-9a-f]{2}){1,40}|verify|clear|abort|status|sd [^ ]+|c6 sd [^ ]+"
+                       r"|upload [1-9][0-9]{0,6}|c6 upload [1-9][0-9]{0,6})")
+P4UP_WANT = re.compile(r"p4up want off=([0-9]{1,8}) len=([0-9]{1,7})")
+UPLOAD_WORDS = ("fs upload ", "c6up upload", "p4up upload ", "p4up c6 upload ")
 # how long the helper waits for a piece's write, a window's request or the install's end: a ROM entry, the clearing of the
 # slot and the stream of a window come between (remote.rs fs_secs for the words)
 C6UP_WAIT = 300
@@ -106,6 +114,12 @@ def word_ok(w):
         return SETTING_WORD.fullmatch(w) is not None
     if first == "time" and "=" in w:
         return TIME_CAPS_WORD.fullmatch(w) is not None
+    if first == "p4up":
+        m = P4UP_WORD.fullmatch(w)
+        if m is None:
+            return False
+        path = w.split(" ", 3)[3] if w.startswith("p4up c6 sd ") else w.split(" ", 2)[2] if w.startswith("p4up sd ") else None
+        return path is None or FS_PATH_RE.fullmatch(path) is not None
     if first == "c6up":
         if C6UP_WORD.fullmatch(w) is None:
             return False
@@ -119,7 +133,7 @@ def word_ok(w):
 
 
 def fs_secs(word):
-    if word.startswith(("c6up sd ", "c6up upload")):
+    if word.startswith(("c6up sd ", "c6up upload", "p4up sd ", "p4up c6 sd ", "p4up upload ", "p4up c6 upload ")):
         return 3 * FS_SECS  # a whole install: the window reads or the upload, the slot write and the stream
     return FS_SECS if word.startswith(("fs format ", "fs upload ", "fs check deep")) else 0
 
@@ -242,7 +256,7 @@ NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "s
 # The sys-dev words (#844) likewise: `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`, `time` `time ...`,
 # and a word the console cannot parse `err reason=<x>`.
 LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "time", "fs"}
-SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting ", "time": "time "}
+SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting ", "time": "time ", "p4up": "p4up "}
 LINE_ERR = re.compile(r"(^| )err[ =]")
 
 # The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.
@@ -389,7 +403,9 @@ class Sender:
         self.all, self.chunk_from, self.pace, self.sent = bytearray(), 0, None, False  # pacing (#816)
         self.upload, self.upload_at = None, 0  # an `fs upload` word's lines and where they are (#836)
         self.upload_resent = False  # the current data line went out twice
-        self.c6up = None  # a `c6up upload` word's file: windows are cut from it as the badge asks (#734)
+        self.c6up = None  # a `c6up upload` / `p4up upload` word's data: windows are cut from it as the badge asks (#734)
+        self.want = (C6UP_WANT, "c6up ok", "c6up err ")  # the window request and the two ends of that upload
+        self.pool = None  # the --upload file, read once: a p4up update takes the slot image, then the C6 bundle from it
 
     @property
     def done(self):
@@ -399,7 +415,7 @@ class Sender:
         self.out(("\n--- " + text + "\n").encode())
 
     def write(self, word, how):
-        if not word_ok(word) or word.startswith(("fs upload ", "c6up upload")):  # checked at parse time too: nothing else ever goes out
+        if not word_ok(word) or word.startswith(UPLOAD_WORDS):  # checked at parse time too: nothing else ever goes out
             raise ValueError("not a send word")
         self.note(f"{how} {word}")
         # the deadline first, then the write: a SIGTERM landing between them must find hold() already set (#733)
@@ -421,7 +437,7 @@ class Sender:
             self.start_pace(word)
             return
         self.cur, self.tries, self.sent = word, 1, True
-        if word.startswith(("fs upload ", "c6up upload")):
+        if word.startswith(UPLOAD_WORDS):
             self.start_upload(word)
         else:
             self.write(word, "send")
@@ -429,14 +445,27 @@ class Sender:
     def start_upload(self, word):
         self.note(f"send {word}")
         self.reply, self.line = Reply(word), b""
-        data = take_upload()
+        if self.pool is None:
+            self.pool = take_upload()
+        data = self.pool
+        if data is not None and word.startswith(("p4up upload ", "p4up c6 upload ")):
+            n = int(word.rsplit(" ", 1)[1])
+            data = data[:n] if word.startswith("p4up upload ") else data[n:]
+            if not 0 < len(data) <= UPLOAD_MAX or n >= len(self.pool) and not word.startswith("p4up upload "):
+                data = None
         if data is None:
             self.reply.lines.append("fs err reason=no_upload_file")
             self.finish("err")
             return
         self.note(f"upload {len(data)} bytes sha256 {hashlib.sha256(data).hexdigest()}")
-        if word.startswith("c6up upload"):
-            self.c6up = data
+        if word.startswith("p4up upload "):
+            self.c6up, self.want = data, (P4UP_WANT, "p4up written ", "p4up err ")
+            self.upload, self.upload_at = [("p4up usb", "p4up begin slot=", True, 0)], 0
+        elif word.startswith("p4up c6 upload "):
+            self.c6up, self.want = data, (C6UP_WANT, "p4up trial ", "p4up err ")
+            self.upload, self.upload_at = [(f"p4up c6 usb {len(data)}", "c6up begin slot=", True, 0)], 0
+        elif word.startswith("c6up upload"):
+            self.c6up, self.want = data, (C6UP_WANT, "c6up ok", "c6up err ")
             self.upload, self.upload_at = [(f"c6up usb {len(data)}", "c6up begin slot=", True, 0)], 0
         else:
             self.upload, self.upload_at = upload_steps(data, word.split(" ", 2)[2]), 0
@@ -459,8 +488,8 @@ class Sender:
         """The upload's replies: the next line on the expected one, an end on a refusal or on silence. A c6up upload
         also takes the badge's window requests and ends on its result line."""
         for text in lines:
-            if self.c6up is not None and text.startswith(("c6up ok", "c6up err ")):
-                return self.end_upload(text, "ok" if text.startswith("c6up ok") else "err")
+            if self.c6up is not None and text.startswith((self.want[1], self.want[2])):
+                return self.end_upload(text, "ok" if text.startswith(self.want[1]) else "err")
             if self.upload_at < len(self.upload):
                 _, expect, prefix, _ = self.upload[self.upload_at]
                 if text == expect or (prefix and text.startswith(expect)):
@@ -479,11 +508,11 @@ class Sender:
                 # the console said no (an abort with a job running too): the upload ends here
                 if text.startswith(("fs err ", "fs put err ", "fs append err ")):
                     return self.end_upload(text, "err")
-            elif self.c6up is not None and (m := C6UP_WANT.fullmatch(text)):
+            elif self.c6up is not None and (m := self.want[0].fullmatch(text)):
                 at, n = int(m.group(1)), int(m.group(2))
                 if n == 0 or at + n > len(self.c6up):
                     return self.end_upload(text, "err")
-                self.note(f"c6up window off={at} len={n}")
+                self.note(f"upload window off={at} len={n}")
                 self.upload += window_steps(self.c6up[at:at + n])
                 self.write_step()
         if self.clock() >= self.deadline and self.resend_data():

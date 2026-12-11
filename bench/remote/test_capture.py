@@ -1087,6 +1087,102 @@ class C6Dev(FsDev):
             self.pending[-1] += b"c6up ok fw=0000c0c0 slot=b\n"
 
 
+class P4Dev(C6Dev):
+    """The P4 slot update's USB words (#640, p4up::cold): `p4up usb` and `p4up c6 usb <len>`, each a window upload per
+    `p4up want` / `c6up want`, ending in `p4up written ...` and `p4up trial ...`."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.phase = None
+        self.slots = []  # the finished uploads, in order
+
+    def write(self, b):
+        line = b.rstrip(b"\r\n").decode()
+        if line == "p4up usb" or line.startswith("p4up c6 usb "):
+            self.written += b
+            self.phase = "p4" if line == "p4up usb" else "c6"
+            self.total = self.p4_total if self.phase == "p4" else int(line.split(" ")[3])
+            self.at, self.got = 0, b""
+            begin = b"p4up begin slot=b len=%d\n" % self.total if self.phase == "p4" else b"c6up begin slot=b\n"
+            self.pending.append(begin + self.want_line())
+            return
+        super().write(b)
+
+    def want_line(self):
+        self.want, self.data = min(self.window, self.total - self.at), b""
+        return f"{'p4up' if self.phase == 'p4' else 'c6up'} want off={self.at} len={self.want}\n".encode()
+
+    def committed(self):
+        self.got += self.data
+        self.at += len(self.data)
+        if self.at < self.total:
+            self.pending[-1] += self.want_line()
+        else:
+            self.slots.append(self.got)
+            self.pending[-1] += (b"p4up written slot=b sha8=00 c6fw=0000c0c0\n" if self.phase == "p4"
+                                 else b"p4up trial slot=b sha8=00 c6fw=0000c0c0 seq=1\n")
+
+
+class P4UpTests(unittest.TestCase):
+    def run_words(self, words, payload, dev):
+        clock, out = Clock(), bytearray()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "upload.bin")
+            with open(path, "wb") as f:
+                f.write(payload)
+            prior, capture.UPLOAD = capture.UPLOAD, path
+            try:
+                s = capture.Sender(dev, words, 2, out.extend, clock)
+                s.step(b"lichen-v3 x\nkernel ready\n")
+                for _ in range(20000):
+                    if s.done:
+                        break
+                    clock.t += 0.01
+                    s.step(dev.pending.pop(0) if dev.pending else b"")
+            finally:
+                capture.UPLOAD = prior
+        return out.decode()
+
+    def test_the_slot_image_then_the_c6_bundle_come_from_one_upload_file(self):
+        slot, bundle = bytes(i % 251 for i in range(2300)), bytes(i % 241 for i in range(1700))
+        dev = P4Dev(window=1000)
+        dev.p4_total = len(slot)
+        out = self.run_words(["p4up upload 2300", "p4up c6 upload 2300"], slot + bundle, dev)
+        self.assertEqual(dev.slots, [slot, bundle])
+        self.assertIn("--- reply p4up upload 2300 ok", out)
+        self.assertIn("--- reply p4up c6 upload 2300 ok", out)
+        self.assertIn("--- got p4up trial ", out)
+
+    def test_a_refusal_before_any_erase_ends_the_upload_with_the_reason(self):
+        class Refusing(P4Dev):
+            def write(self, b):
+                if b.startswith(b"p4up usb"):
+                    self.written += b
+                    self.pending.append(b"p4up err reason=no_manifest\n")
+                    return
+                super().write(b)
+
+        dev = Refusing(window=1000)
+        out = self.run_words(["p4up upload 100"], b"x" * 300, dev)
+        self.assertIn("--- got p4up err reason=no_manifest", out)
+        self.assertIn("--- reply p4up upload 100 err", out)
+        self.assertEqual(dev.written, b"p4up usb\r\n", "no data line after the refusal")
+
+    def test_the_p4up_words_have_their_own_grammar(self):
+        put = "p4up put " + "ab" * 40
+        for ok in (put, "p4up put 00", "p4up verify", "p4up clear", "p4up abort", "p4up status", "p4up sd /up/k.slot.bin",
+                   "p4up c6 sd /up/fw.c6img", "p4up upload 1869380", "p4up c6 upload 1869380"):
+            self.assertTrue(capture.word_ok(ok), ok)
+            self.assertLessEqual(len(ok), 96)
+        for bad in ("p4up", "p4up put", "p4up put abc", "p4up put AB", "p4up put " + "ab" * 41, "p4up usb", "p4up c6 usb 9",
+                    "p4up sd up/k", "p4up sd /a/../b", "p4up upload", "p4up upload 0", "p4up upload x", "p4up expect 1 " + "0" * 64,
+                    "p4up verify now", "p4up c6 sd c6"):
+            self.assertFalse(capture.word_ok(bad), bad)
+        self.assertEqual(capture.c6_wait("p4up upload 5", 3), 1800)
+        self.assertEqual(capture.Reply("p4up verify").feed("p4up verified key=1 version=2"), "ok")
+        self.assertEqual(capture.Reply("p4up verify").feed("p4up err reason=sig_bad"), "err")
+
+
 class StorageTests(unittest.TestCase):
     def upload(self, payload, dev, word="fs upload /apps/a/app.elf", rounds=2000):
         clock, out = Clock(), bytearray()
