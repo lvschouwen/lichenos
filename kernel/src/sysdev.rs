@@ -13,6 +13,9 @@
 //! reason=<r>`. `power off|reboot` book a POWER request. The first pass prints `sysdev: console ready` (preceded at boot
 //! by `sysdev: dev console follows`), and `sysdev: focus ready` (#848) when Home first holds the keyboard focus; the
 //! bench's `--send` waits for both.
+//!
+//! #764: `time get` and `time set <unix s> manual|net|netauth [caps=<hex>]` (TIME_SET is `caps=200`); reply
+//! `time ok state=.. source=.. utc_s=.. unc_ms=.. mono_ms=..` or `time err errno=..`.
 #![cfg(feature = "sys-dev")]
 
 use crate::global::Global;
@@ -24,7 +27,7 @@ use lichen_kcore::console::{Feed, LineAssembler, LINE_MAX};
 use lichen_kcore::input::{KeyEvent, Origin, Queue, Raw};
 use lichen_kcore::ipc::{ConnInfo, SvcOut};
 use lichen_kcore::keycmd;
-use lichen_kcore::setcmd::{self, SetCmd};
+use lichen_kcore::setcmd::{self, SetCmd, TimeCmd};
 
 #[cfg(feature = "c6-dev")]
 compile_error!("sys-dev and c6-dev both read UART0: build them as separate images");
@@ -79,7 +82,7 @@ pub fn console_poll() {
                 crate::diag::line(Err(e.reason()));
                 continue;
             }
-            Feed::Line(l) if setcmd::is_setting(l) || setcmd::is_power(l) || keycmd::is_key(l) => {
+            Feed::Line(l) if is_word(l) => {
                 line[..l.len()].copy_from_slice(l.as_bytes());
                 l.len()
             }
@@ -91,6 +94,11 @@ pub fn console_poll() {
         // NotReady (no cold blob): the line is dropped, like the console's other dev words.
         let _ = command_cold(line.as_ptr(), n);
     }
+}
+
+/// A line this console answers itself.
+fn is_word(l: &str) -> bool {
+    setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l)
 }
 
 // The dev words' parsing, requests and replies are cold code (#842, #844): a person typing a line, never a fast path. Only
@@ -111,6 +119,9 @@ fn command(line: &str) {
     }
     if keycmd::is_key(line) {
         return key(line);
+    }
+    if setcmd::is_time(line) {
+        return time(line);
     }
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,
@@ -163,6 +174,43 @@ fn power(line: &str) {
         SvcOut::Reply { .. } => kreplyln!("power ok"),
         SvcOut::Fail(e) => kreplyln!("power err errno={e}"),
         SvcOut::Hold => kreplyln!("power err reason=held"),
+    }
+}
+
+/// One wall clock line (#764): TIME_GET or TIME_SET through the system service from a connection holding `caps`, so
+/// the bench sees both a refused setter and a permitted one. The reply names the monotonic clock beside it.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn time(line: &str) {
+    let (req, caps) = match setcmd::parse_time(line) {
+        Ok(TimeCmd::Get) => (Request::TimeGet, 0),
+        Ok(TimeCmd::Set { utc_s, source, uncertainty_us, caps }) => {
+            (Request::TimeSet { utc_us: utc_s.saturating_mul(1_000_000), source, uncertainty_us }, caps)
+        }
+        Err(reason) => {
+            kreplyln!("time err reason={reason}");
+            return;
+        }
+    };
+    let mut buf = [0u8; MSG_MAX];
+    let Ok(n) = encode(&req, 1, &mut buf) else {
+        kreplyln!("time err reason=encode");
+        return;
+    };
+    let c = ConnInfo { conn: 0, client: 0, pid: 0, badge: 0, caps };
+    match crate::prod::system::call(&c, &mut buf, n) {
+        SvcOut::Reply { len, .. } => match decode::<Reply>(&buf[..len as usize]) {
+            Ok((_, Ok(Reply::Time(t) | Reply::TimeSet(t)))) => kreplyln!(
+                "time ok state={:?} source={:?} utc_s={} unc_ms={} mono_ms={}",
+                t.state,
+                t.source,
+                t.utc_us / 1_000_000,
+                t.uncertainty_us / 1000,
+                crate::timebase::now_us() / 1000
+            ),
+            _ => kreplyln!("time err reason=reply"),
+        },
+        SvcOut::Fail(e) => kreplyln!("time err errno={e}"),
+        SvcOut::Hold => kreplyln!("time err reason=held"),
     }
 }
 

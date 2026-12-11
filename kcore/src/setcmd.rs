@@ -2,7 +2,7 @@
 //! `setting get <key> [caps=<hex>]` or `setting set <key> <value> [caps=<hex>]`. The kernel sends each as a system
 //! service request from a synthetic connection holding `caps` (0 when not given), so the bench can show both a refused
 //! caller and a permitted one. The value is one token of printable ASCII, stored as its bytes.
-use lichen_abi::svc::system::{PowerOp, KEY_MAX, VALUE_MAX};
+use lichen_abi::svc::system::{PowerOp, TimeSource, KEY_MAX, VALUE_MAX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetCmd<'a> {
@@ -29,6 +29,46 @@ pub fn parse_power(line: &str) -> Result<PowerOp, &'static str> {
         "power reboot" => Ok(PowerOp::Reboot),
         _ => Err("bad_power"),
     }
+}
+
+/// A wall clock dev command (#764): `time get` or `time set <unix seconds> <manual|net|netauth> [caps=<hex>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeCmd {
+    Get,
+    Set { utc_s: u64, source: TimeSource, uncertainty_us: u64, caps: u32 },
+}
+
+/// Whether `line` is a wall clock dev command (well formed or not).
+pub fn is_time(line: &str) -> bool {
+    line == "time" || line.starts_with("time ")
+}
+
+/// The command of a `time` line, or the reason. The uncertainty is the source's: what a person types is good to a few
+/// seconds, a network answer to a fraction of one.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn parse_time(line: &str) -> Result<TimeCmd, &'static str> {
+    let mut t = line.split_ascii_whitespace();
+    if t.next() != Some("time") {
+        return Err("unknown");
+    }
+    let cmd = match t.next().ok_or("missing_arg")? {
+        "get" => TimeCmd::Get,
+        "set" => {
+            let utc_s = t.next().ok_or("missing_arg")?.parse().map_err(|_| "bad_time")?;
+            let (source, uncertainty_us) = match t.next().ok_or("missing_arg")? {
+                "manual" => (TimeSource::Manual, 2_000_000),
+                "net" => (TimeSource::Network, 500_000),
+                "netauth" => (TimeSource::NetworkAuth, 100_000),
+                _ => return Err("bad_source"),
+            };
+            TimeCmd::Set { utc_s, source, uncertainty_us, caps: caps(t.next())? }
+        }
+        _ => return Err("unknown"),
+    };
+    if t.next().is_some() {
+        return Err("bad_arg");
+    }
+    Ok(cmd)
 }
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
@@ -87,6 +127,32 @@ mod tests {
         assert_eq!(parse_power("power reboot"), Ok(PowerOp::Reboot));
         for bad in ["power", "power sleep", "power off now", "power  ", "power OFF"] {
             assert_eq!(parse_power(bad), Err("bad_power"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn time_lines_parse_with_the_source_s_uncertainty() {
+        assert!(is_time("time get") && is_time("time") && !is_time("times"));
+        assert_eq!(parse_time("time get"), Ok(TimeCmd::Get));
+        assert_eq!(
+            parse_time("time set 1800000000 netauth caps=200"),
+            Ok(TimeCmd::Set {
+                utc_s: 1_800_000_000,
+                source: TimeSource::NetworkAuth,
+                uncertainty_us: 100_000,
+                caps: 0x200
+            })
+        );
+        for (l, why) in [
+            ("time", "missing_arg"),
+            ("time set", "missing_arg"),
+            ("time set 1800000000", "missing_arg"),
+            ("time set soon manual", "bad_time"),
+            ("time set 1800000000 rtc", "bad_source"),
+            ("time get now", "bad_arg"),
+            ("time reset", "unknown"),
+        ] {
+            assert_eq!(parse_time(l), Err(why), "{l}");
         }
     }
 
