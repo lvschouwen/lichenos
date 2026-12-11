@@ -60,10 +60,14 @@ pub mod cap {
     /// net LISTEN and BIND to a chosen port (incoming traffic, #770). Outside `SD_CEILING`: an SD app cannot open a
     /// listening socket until the owner decides how to grant it.
     pub const NET_LISTEN: u32 = 1 << 10;
-    pub const ALL: u32 = (1 << 11) - 1;
+    /// The app's own secret store (#772, `kcore::secrets`): put, get and delete under the app's identity, nothing of any
+    /// other app's. Inside `SD_CEILING`: an SD app may hold it (owner decision 2026-12-11), and what it stores is
+    /// session-only until a reviewed persistence exists.
+    pub const APP_SECRETS: u32 = 1 << 11;
+    pub const ALL: u32 = (1 << 12) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, radio transmit or raw
     /// devices (#624 decision 8; whether a user may raise it per app is an open owner question).
-    pub const SD_CEILING: u32 = SPAWN | NET;
+    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS;
 }
 
 /// Where an image was loaded from, as the kernel knows it (never as the image claims).
@@ -392,7 +396,7 @@ mod tests {
             Manifest { handles: HANDLES_MAX + 1, ..M },
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
-            Manifest { caps: 1 << 11, ..M },
+            Manifest { caps: 1 << 12, ..M },
             Manifest { services: 1 << 12, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
