@@ -483,7 +483,7 @@ mod tests {
         let mut b = [0u8; SCAN_PAGE_MAX];
         assert_eq!(p.encode(&mut b), Some(SCAN_PAGE_MAX));
         assert_eq!(ScanPage::decode(&b), Some(p));
-        assert!(SCAN_PAGE_MAX < 300 && SCAN_MAX_APS == 36);
+        const { assert!(SCAN_PAGE_MAX < 300 && SCAN_MAX_APS == 36) };
     }
 
     #[test]
