@@ -17,6 +17,7 @@ impl Error {
     pub const PERM: Error = Error(err::EPERM);
     pub const ACCES: Error = Error(err::EACCES);
     pub const NODEV: Error = Error(err::ENODEV);
+    pub const BUSY: Error = Error(err::EBUSY);
     pub const IO: Error = Error(err::EIO);
     pub const NOENT: Error = Error(err::ENOENT);
     pub const BADF: Error = Error(err::EBADF);
