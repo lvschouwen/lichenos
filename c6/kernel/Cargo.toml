@@ -24,12 +24,16 @@ lichen-c6-diag = { path = "../diag" }
 # The radio (#735, owner decisions 2026-12-08 on #735: our trap entry and scheduler implement the driver trait, XIP,
 # esp-alloc). esp-hal's `rt` only for `esp_hal::init` (the clock tree esp-radio reads); its runtime (esp-riscv-rt's
 # _start, trap entry and vectors) is never linked in: link.ld keeps none of its sections.
-esp-hal = { version = "=1.2.3", default-features = false, features = ["esp32c6", "rt"] }
-esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32c6", "wifi", "esp-alloc"] }
-esp-radio-rtos-driver = { version = "=0.4.2", features = ["esp32c6", "ipc-implementations"] }
-esp-alloc = { version = "=0.11.0", default-features = false, features = ["esp32c6", "global-allocator", "compat", "internal-heap-stats"] }
+esp-hal = { version = "=1.2.3", default-features = false, features = ["esp32c6", "rt"], optional = true }
+esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32c6", "wifi", "esp-alloc"], optional = true }
+esp-radio-rtos-driver = { version = "=0.4.2", features = ["esp32c6", "ipc-implementations"], optional = true }
+esp-alloc = { version = "=0.11.0", default-features = false, features = ["esp32c6", "global-allocator", "compat", "internal-heap-stats"], optional = true }
 
 [features]
+default = ["radio"]
+# The radio (#735): esp-radio, its libraries and esp_hal::init. Off only in the compact recovery build (#734: `c6rec`,
+# `--no-default-features`, the stage plus a radio-less kernel the P4 keeps for recovery without SD).
+radio = ["dep:esp-hal", "dep:esp-radio", "dep:esp-radio-rtos-driver", "dep:esp-alloc"]
 # Bench build: the load thread never sleeps, the idle thread starves, MWDT0 must reset the chip (reason 7).
 starve = []
 # Bench build (#754): a thread recurses into its stack guard; the PMP must fault and name it.
@@ -39,4 +43,4 @@ spi1 = []
 # Bench build (#735): the radio thread brings Wi-Fi up and scans passively every 30 s. Off in the production image
 # until the radio service (#637) puts the radio under policy (main, 2026-12-11): no unrequested radio, power or heap use.
 # Only the start is gated: the radio code stays built, linked and licence-checked in every image.
-radio-scan = []
+radio-scan = ["radio"]

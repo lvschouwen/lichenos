@@ -31,7 +31,8 @@ BootInfo version 2 carries the slot, the record and the state (a kernel still re
 Bundle: `lichen-bench c6img pack-lichen <stage> <kernel> -o <file> --label <fw_id> [--slot a|b]`: the stage, record 0
 selecting that slot GOOD (seq 1, record 1 erased) and the kernel at the slot's start, so writing the bundle selects its slot.
 It refuses images without a SHA-256, a swapped pair and a kernel the stage would not load from that slot. Discovery
-stage (no status write, always DIO): `boot/target/c6stage/stage-c6-dio.bin`. The P4 side (its recovery bundle, the
+stage (no status write, always DIO): `boot/target/c6stage/stage-c6-dio.bin`. The recovery kernel for `c6rec` is the
+radio-less build (`--no-default-features`, `c6/target/kernel-c6-rec.bin`, 70,192 B; screen and link, no radio). The P4 side (its recovery bundle, the
 manager that writes slots and the selector, one P4 table change) follows; the decision and the P4 table are on #734.
 
 ## RAM (HP SRAM 0x40800000..0x40880000)

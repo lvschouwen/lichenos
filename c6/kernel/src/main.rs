@@ -12,11 +12,15 @@
 //! heap goes in, and the radio thread brings Wi-Fi up for a passive scan (`radio`).
 #![no_std]
 #![no_main]
+// the recovery build (#734 c6rec, no `radio`) keeps the radio's run-time thread and queue support compiled but unused
+#![cfg_attr(not(feature = "radio"), allow(dead_code))]
 
+#[cfg(feature = "radio")]
 extern crate alloc;
 
 mod backlight;
 mod hw;
+#[cfg(feature = "radio")]
 mod radio;
 mod sdio;
 mod threads;
@@ -48,6 +52,7 @@ fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {
 extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     let info = boot_info(magic, info_at);
     hw::rwdt_feed();
+    #[cfg(feature = "radio")]
     let hal = hal_init();
     // backlight first (v2's rule): the display at 30 % and the keyboard at 10 % from the first thing this kernel does
     backlight::init();
@@ -114,9 +119,14 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     con.dec(hw::cache_line_size());
     con.put(b'\n');
     xip_line(&mut con);
-    hal_line(&mut con, hal);
-    // the radio's heap (esp-alloc, owner decision 3): before any thread can allocate
-    esp_alloc::heap_allocator!(size: radio::HEAP_BYTES);
+    #[cfg(feature = "radio")]
+    {
+        hal_line(&mut con, hal);
+        // the radio's heap (esp-alloc, owner decision 3): before any thread can allocate
+        esp_alloc::heap_allocator!(size: radio::HEAP_BYTES);
+    }
+    #[cfg(not(feature = "radio"))]
+    con.line("c6 radio: none (the recovery build, #734 c6rec)");
     // read back from the LEDC duty registers, not echoed from the request
     let (d, k) = <backlight::Ledc as lichen_c6_sdio::engine::Backlight>::level(&backlight::Ledc);
     con.puts("c6 backlight: display ");
@@ -203,7 +213,9 @@ static mut SDIO_STACK: Stack<SDIO_WORDS> = Stack([0; SDIO_WORDS]);
 static mut PING_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 /// The radio thread runs esp-radio's Wi-Fi init (the blob's own setup, deep frames) and the scans.
+#[cfg(feature = "radio")]
 const RADIO_WORDS: usize = 2048 + GUARD_WORDS;
+#[cfg(feature = "radio")]
 static mut RADIO_STACK: Stack<RADIO_WORDS> = Stack([0; RADIO_WORDS]);
 #[cfg(any(feature = "overflow", feature = "spi1"))]
 static mut SMASH_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
@@ -299,8 +311,10 @@ fn sched_start(con: &mut Uart) -> ! {
             && threads::spawn(stack(&raw mut SDIO_STACK), "sdio", sdio::thread, Some(4))
                 .map(|t| SDIO_SLOT.store(t.0 as usize, Relaxed))
                 .is_some()
-            && threads::spawn(stack(&raw mut RADIO_STACK), "radio", radio::thread, Some(2)).is_some()
     };
+    #[cfg(feature = "radio")]
+    // SAFETY: as above.
+    let ok = ok && unsafe { threads::spawn(stack(&raw mut RADIO_STACK), "radio", radio::thread, Some(2)).is_some() };
     #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
     let ok = ok && unsafe { threads::spawn(stack(&raw mut SMASH_STACK), "smash", smash, Some(2)).is_some() };
@@ -482,7 +496,10 @@ fn heartbeat() -> ! {
             wdt_miss: watch.missed,
             wd_resets: boot.wd_resets,
             stray,
+            #[cfg(feature = "radio")]
             heap: Some(radio::heap()),
+            #[cfg(not(feature = "radio"))]
+            heap: None,
             stack_free: &stack_free[..n],
             guards: Some(threads::guards()),
             tail: &tail[..tail_n],
@@ -530,6 +547,7 @@ impl core::fmt::Write for ConFmt<'_> {
     }
 }
 
+#[cfg(feature = "radio")]
 /// What `hal_init` found and did, for its boot line.
 #[derive(Clone, Copy)]
 struct Hal {
@@ -538,6 +556,7 @@ struct Hal {
     gpio_map: u32,
 }
 
+#[cfg(feature = "radio")]
 /// `esp_hal::init` at 160 MHz: esp-radio reads the CPU clock from esp-hal's clock tree, which only `init` fills (it
 /// refuses to start below 80 MHz). The runtime part of esp-hal is not used: start.S's trap entry and vectors stay
 /// (owner decision 1A), and are put back if `init` touched mtvec. It also gates unused peripheral clocks (LEDC and
@@ -568,6 +587,7 @@ fn hal_init() -> Hal {
     Hal { mtvec_after: after, mtvec_ours: ours, gpio_map }
 }
 
+#[cfg(feature = "radio")]
 fn hal_line(con: &mut Uart, h: Hal) {
     con.puts("c6 hal: esp_hal::init cpu 160 MHz, mtvec ");
     con.hex32(h.mtvec_after);
@@ -581,6 +601,7 @@ fn hal_line(con: &mut Uart, h: Hal) {
     con.line(" -> 31");
 }
 
+#[cfg(feature = "radio")]
 /// Where link.ld points esp-hal's runtime symbols (DefaultHandler, ExceptionHandler, `main`, ...): none of that code is
 /// kept or run, so reaching this is a bug to name, not to survive.
 #[no_mangle]
