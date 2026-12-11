@@ -18,8 +18,9 @@
 //! - One ROM entry; a refused one is tried once more at the ROM's own rate. The write is not retried: a stream may not
 //!   be read again, the source starts over.
 //!
-//! The stage (owner 2026-12-11, decision A): one copy at C6 flash 0 boots both pairs. When the C6's is neither the new
-//! pair's nor c6rec's, the install rewrites it after the kernel, under the install record, header last
+//! The stage (owner 2026-12-11, decision A): one copy at C6 flash 0 boots both pairs. When the C6's is not the new
+//! pair's (c6rec's included: the boot check accepts it for any pair, the install brings the pair's own), the install
+//! rewrites it after the kernel, under the install record, header last
 //! (`c6rom::stage_writes`), then checks it whole and the working slot's kernel. Only within the working pair's link
 //! major: a stage is taken to boot every kernel of its major. **Limit:** a link-major change is not installable by this
 //! path yet (`stage_major`, refused before any erase).
@@ -144,7 +145,7 @@ impl Manager {
             Phase::UpRecord => Event::Record(false),
             Phase::UpRom => Event::Rom(Err(why)),
             Phase::UpSel => Event::Selector(Err(why)),
-            Phase::UpStage | Phase::UpStageRescue => Event::Md5(Err(why)),
+            Phase::UpStage => Event::Md5(Err(why)),
             Phase::UpWrite | Phase::UpStageWrite => Event::Done(Err(why)),
             Phase::UpStageMd5 | Phase::UpOwnMd5 => Event::Md5(Err(why)),
             Phase::UpStageRecord | Phase::UpStageClear => Event::Record(false),
@@ -161,7 +162,6 @@ impl Manager {
             | Phase::UpRom
             | Phase::UpSel
             | Phase::UpStage
-            | Phase::UpStageRescue
             | Phase::UpWrite
             | Phase::UpStageRecord
             | Phase::UpStageWrite
@@ -189,26 +189,22 @@ impl Manager {
         }
     }
 
-    /// The stage on the C6 must be one the new pair accepts, as its trial boot will judge it (`on_md5_stage`): the
-    /// manifest's, or the recovery bundle's. Anything else is refused here: this path never writes the stage.
-    pub(super) fn on_up_stage(&mut self, r: Result<[u8; 16], &'static str>, rescue_pass: bool) -> Action {
+    /// The stage on the C6 must be the new pair's (its manifest's MD5), or it is rewritten after the kernel: also when
+    /// it is c6rec's, which the boot check accepts for any pair but which is not what the new image brought. A stage of
+    /// another link major than the working pair's is refused before any erase (decision A).
+    pub(super) fn on_up_stage(&mut self, r: Result<[u8; 16], &'static str>) -> Action {
         let Some((t, _)) = self.up else { return self.up_end(Err("no_install")) };
         let m = match r {
             Ok(m) => m,
             Err(e) => return self.up_end(Err(e)),
         };
-        let same_len = self.rescue.is_none_or(|x| x.stage.len == t.stage.len);
-        let rescue_md5 = self.rescue.map(|x| x.stage.md5);
-        let ok =
-            if rescue_pass { rescue_md5 == Some(m) } else { m == t.stage.md5 || (same_len && rescue_md5 == Some(m)) };
-        match (ok, rescue_pass, self.rescue) {
-            (true, _, _) => self.up_stream(t, false),
-            (false, false, Some(x)) if !same_len => self.go(Phase::UpStageRescue, Action::Md5(x.stage)),
-            // a stage neither pair accepts: rewritten after the kernel, from the image. The one stage boots both
-            // pairs, so only within the working pair's link major (stages are compatible within one, #734 decision A)
-            _ if self.target.is_some_and(|own| own.link_major != t.link_major) => self.up_end(Err("stage_major")),
-            _ => self.up_stream(t, true),
+        if m == t.stage.md5 {
+            return self.up_stream(t, false);
         }
+        if self.target.is_some_and(|own| own.link_major != t.link_major) {
+            return self.up_end(Err("stage_major"));
+        }
+        self.up_stream(t, true)
     }
 
     fn up_stream(&mut self, t: Target, stage: bool) -> Action {

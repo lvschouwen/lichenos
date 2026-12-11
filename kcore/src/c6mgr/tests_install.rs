@@ -98,10 +98,6 @@ fn an_install_is_refused_outside_rest_into_the_working_slot_or_onto_a_foreign_st
     assert_eq!((s.slots[1], s.boot_writes.len()), (Cell::Whole(O), 0));
     assert_eq!((m.diag().up, m.diag().up_reason), (Up::Failed, Some("stage_major")));
     assert_eq!(running(&s), Some((T, 0)));
-    // the recovery bundle's stage (another length) is one the new pair accepts
-    s.stage = Cell::Whole(u32::from(STAGE_REC));
-    install(&mut s, &mut m, target_fw(1, N));
-    assert_eq!((m.diag().up, s.slots[1]), (Up::Done, Cell::Whole(N)));
     // without a pair of its own the manager knows no working slot
     let mut s = Sim::new(Cell::Whole(T), Cell::Whole(O), Some(0), 0);
     s.no_manifest = true;
@@ -422,4 +418,18 @@ fn a_cut_at_any_step_of_a_stage_rewrite_converges() {
             break;
         }
     }
+}
+
+/// The usual badge runs c6rec's stage (the boot check accepts it for any pair): an install whose image brings a
+/// newer stage still writes it, header last, and the working pair and the new pair's trial boot run on it.
+#[test]
+fn an_install_replaces_the_c6rec_stage_with_the_pairs_own() {
+    let (mut s, mut m) = working();
+    s.stage = Cell::Whole(u32::from(STAGE_REC));
+    assert_eq!(install(&mut s, &mut m, target_fw(1, N)), Action::Idle);
+    assert_eq!(s.boot_writes, [SLOT_AT[1], 0], "the kernel, then the stage");
+    assert_eq!((s.stage, m.diag().up, running(&s)), (Cell::Whole(u32::from(STAGE_OK)), Up::Done, Some((T, 0))));
+    // the stage the install found was already the pair's: nothing more is written
+    install(&mut s, &mut m, target_fw(1, N));
+    assert_eq!(s.boot_writes, [SLOT_AT[1]]);
 }
