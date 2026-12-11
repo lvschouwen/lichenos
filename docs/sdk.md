@@ -123,4 +123,4 @@ send it yet (it is to go only to a client that asked for it, so older clients ne
 
 ## lora (#637): the radio
 
-`lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs `RADIO_TX`, which an SD app is never granted: an SD app can listen and read the airtime, not transmit. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).
+`lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs the `LORA` capability, which is inside the SD ceiling (the user approves it at install); listening and reading the airtime need none. The raw-radio `RADIO_TX` stays outside the ceiling. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).

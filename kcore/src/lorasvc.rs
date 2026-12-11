@@ -3,8 +3,7 @@
 //! the frames to send (`next_tx`), and the router calls `handle` for each request. It never decides whether a frame may go
 //! on air: that is the C6's airtime policy (`lichen_link::airtime`), enforced against this very process if it were hostile.
 //!
-//! - **Apps send class 0 only**, and only with `cap::RADIO_TX` (checked here from the kernel-attested caps, which SD apps
-//!   never hold). Bulk is the update service's.
+//! - **Apps send class 0 only**, and only with `cap::LORA` (checked here from the kernel-attested caps; inside the SD ceiling, granted with the user's approval at install, and distinct from the raw `cap::RADIO_TX`). Bulk is the update service's.
 //! - **Frames arrive in parts** (a message holds 240 bytes, a frame 255): one assembly per connection, a part out of order
 //!   drops it, a dead connection's assembly is dropped (`release`).
 //! - **Bounded everywhere:** a small transmit queue (`TXQ`; full is `EBUSY`), a receive ring of the last `RXQ` frames with the

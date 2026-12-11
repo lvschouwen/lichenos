@@ -1,6 +1,6 @@
 //! The radio service (lora, service 16, #637): MeshCore frames to and from the LoRa radio. An app hands the service a frame
 //! and a priority and takes the frames it heard; whether a frame may go on air is the C6's policy (region cap, airplane
-//! mode), reported back as a refusal. Sending needs the `RADIO_TX` capability, which an SD app never holds; listening and
+//! mode), reported back as a refusal. Sending needs the `LORA` capability (inside the SD ceiling: an ordinary SD app may ask for it, the user approves at install); listening and
 //! reading the airtime need none.
 //!
 //! Frames are up to 255 bytes and a message holds 240, so this client sends and receives them in parts; the caller never
@@ -44,7 +44,7 @@ impl<O: Os> Lora<O> {
         }
     }
 
-    /// Queues `frame` (1..=255 bytes) at `prio`; the id for `tx_status`. Needs `RADIO_TX` (`PERM` otherwise).
+    /// Queues `frame` (1..=255 bytes) at `prio`; the id for `tx_status`. Needs `LORA` (`PERM` otherwise).
     pub fn send(&mut self, frame: &[u8], prio: Prio) -> Result<u16> {
         if frame.is_empty() || frame.len() > FRAME_MAX {
             return Err(Error::INVAL);
@@ -179,7 +179,15 @@ mod tests {
             let seq = if off == 0 { 1 } else { 2 };
             reply(
                 &h,
-                &Reply::Frame { seq, lost: 0, rssi_dbm: 0, snr_q4: 0, total: 230, off, part: &[0; 150][..] },
+                &Reply::Frame {
+                    seq,
+                    lost: 0,
+                    rssi_dbm: 0,
+                    snr_q4: 0,
+                    total: 230,
+                    off,
+                    part: &[0; 150][..if off == 0 { 150 } else { 80 }],
+                },
                 None,
             )
         });
