@@ -1,90 +1,80 @@
-//! The wanted C6 image: the booted P4 slot's paired bundle, as the manager needs it (fw_id, link_major, the parts).
-//! The kernel builds it from the bundle header after checking the header's hash; it does not depend on the c6img
-//! format, so c6img v2 can change underneath it.
+//! What the booted P4 slot wants on its paired C6 slot (`Target`, from the slot's C6 manifest, `boot_core::c6man`) and
+//! what the manager can write at boot when it is not there (`Rescue`, the radio-less recovery bundle in the P4's `c6rec`
+//! partition). The kernel builds both after checking their own integrity (the manifest inside the kernel image's
+//! SHA-256, the c6rec header's CRC); the manager never sees a format, only parts as the C6 ROM sees them.
 use crate::c6rom::{Part, FLASH_SIZE, SECTOR};
 
-/// The commit part: exactly the C6's first flash sector, written last (`c6mgr` commit order).
-pub const COMMIT_LEN: u32 = SECTOR;
-/// Parts in one plan: c6img's 8 entries (the IDF layout uses 5 once sector 0 is split off).
-pub const MAX_PARTS: usize = 8;
+/// The C6 kernel slots (boot-core `c6sel::SLOT_AT`, owner decision 2026-12-11): the kernel part of a target or rescue
+/// lies at the start of the slot it is for.
+pub const SLOT_AT: [u32; 2] = [0x1_0000, 0x40_0000];
+pub const SLOT_LEN: u32 = 0x3F_0000;
+/// The stage's region (0x0..0x8000).
+pub const STAGE_LEN: u32 = 0x8000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanError {
-    /// No parts, or more than `MAX_PARTS`.
-    Count,
-    /// A part that is not sector-aligned, not whole words, or outside the C6's flash.
-    Range,
-    /// Two parts share flash.
-    Overlap,
-    /// No part is exactly the first sector.
-    NoCommit,
+    /// Slot not 0 or 1.
+    Slot,
+    /// The stage part is not at 0 inside the stage's region, or not whole words.
+    Stage,
+    /// The kernel part is not at the slot's start inside the slot, or not whole words.
+    Kernel,
 }
 
 impl PlanError {
     pub const fn name(self) -> &'static str {
         match self {
-            PlanError::Count => "plan_count",
-            PlanError::Range => "plan_range",
-            PlanError::Overlap => "plan_overlap",
-            PlanError::NoCommit => "plan_commit",
+            PlanError::Slot => "plan_slot",
+            PlanError::Stage => "plan_stage",
+            PlanError::Kernel => "plan_kernel",
         }
     }
 }
 
+fn check(slot: u8, stage: Part, kernel: Part) -> Result<(), PlanError> {
+    if slot > 1 {
+        return Err(PlanError::Slot);
+    }
+    if stage.offset != 0 || stage.len == 0 || stage.len > STAGE_LEN || !stage.len.is_multiple_of(4) {
+        return Err(PlanError::Stage);
+    }
+    let at = SLOT_AT[usize::from(slot)];
+    if kernel.offset != at || kernel.len == 0 || kernel.len > SLOT_LEN || !kernel.len.is_multiple_of(4) {
+        return Err(PlanError::Kernel);
+    }
+    debug_assert!(at.is_multiple_of(SECTOR) && at + SLOT_LEN <= FLASH_SIZE);
+    Ok(())
+}
+
+/// The image the booted P4 slot pairs with, in C6 slot `slot` (= the P4 slot's number).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Plan {
+pub struct Target {
+    pub slot: u8,
     pub fw_id: u32,
     pub link_major: u8,
-    parts: [Part; MAX_PARTS],
-    n: usize,
-    commit: usize,
+    pub stage: Part,
+    pub kernel: Part,
 }
 
-const NO_PART: Part = Part { offset: 0, len: 0, crc32: 0, md5: [0; 16] };
-
-impl Plan {
-    /// The parts in any order; one of them must be exactly `0..COMMIT_LEN`.
-    pub fn new(fw_id: u32, link_major: u8, parts: &[Part]) -> Result<Plan, PlanError> {
-        if parts.is_empty() || parts.len() > MAX_PARTS {
-            return Err(PlanError::Count);
-        }
-        let mut commit = None;
-        for (i, p) in parts.iter().enumerate() {
-            let end = p.offset.checked_add(p.len).filter(|&e| e <= FLASH_SIZE);
-            if p.len == 0 || !p.offset.is_multiple_of(SECTOR) || !p.len.is_multiple_of(4) || end.is_none() {
-                return Err(PlanError::Range);
-            }
-            if parts[..i].iter().any(|q| p.offset < q.offset + q.len && q.offset < p.offset + p.len) {
-                return Err(PlanError::Overlap);
-            }
-            if p.offset == 0 && p.len == COMMIT_LEN {
-                commit = Some(i);
-            }
-        }
-        let commit = commit.ok_or(PlanError::NoCommit)?;
-        let mut all = [NO_PART; MAX_PARTS];
-        all[..parts.len()].copy_from_slice(parts);
-        Ok(Plan { fw_id, link_major, parts: all, n: parts.len(), commit })
+impl Target {
+    pub fn new(slot: u8, fw_id: u32, link_major: u8, stage: Part, kernel: Part) -> Result<Target, PlanError> {
+        check(slot, stage, kernel)?;
+        Ok(Target { slot, fw_id, link_major, stage, kernel })
     }
+}
 
-    pub fn parts(&self) -> &[Part] {
-        &self.parts[..self.n]
-    }
+/// The recovery image (`c6rec`), its kernel part placed at the target's slot: the only image the manager writes at
+/// boot, and only ever into that slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rescue {
+    pub fw_id: u32,
+    pub stage: Part,
+    pub kernel: Part,
+}
 
-    pub fn part(&self, i: usize) -> Part {
-        self.parts()[i]
-    }
-
-    /// The index of the commit part (sector 0).
-    pub fn commit(&self) -> usize {
-        self.commit
-    }
-
-    pub fn len(&self) -> usize {
-        self.n
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
+impl Rescue {
+    pub fn new(slot: u8, fw_id: u32, stage: Part, kernel: Part) -> Result<Rescue, PlanError> {
+        check(slot, stage, kernel)?;
+        Ok(Rescue { fw_id, stage, kernel })
     }
 }

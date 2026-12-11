@@ -1,134 +1,85 @@
-//! A power cut or P4 reset at every step of a boot (#734 done-when). The steps are not listed by hand: an uncut boot
-//! is run to count its actions, then each one is cut in three ways (before it starts, half done, done but not
-//! answered), followed by a power cut (the C6 reboots its own flash) or a P4 reset (the C6 stays as it was). The model
-//! checks its oracles on every action (sim.rs); after the cut the next boots must end with the paired image running.
+//! A power cut at every step of every boot-time session (the flip, the recovery install with a stage rewrite, the GOOD
+//! step): the next boots converge on a running C6 in the target's slot, the other slot is never touched, the C6 never
+//! boots a torn image (the model's stage parks on it), and the sim's oracles hold throughout.
 extern crate std;
-use super::sim::{boot, Img, Mode, Sim, A, B, C};
+use super::sim::*;
 use super::*;
-use std::vec::Vec;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cut {
-    Before,
-    Partial,
-    After,
-}
-const CUTS: [Cut; 3] = [Cut::Before, Cut::Partial, Cut::After];
+const MAX: usize = 200;
 
-/// One boot cut at its `k`-th action (counting from 0), then the cut applied to the C6. The actions run, and
-/// whether the cut came (a boot with fewer actions ends at rest).
-fn cut_boot(sim: &mut Sim, k: usize, how: Cut, power: bool) -> (Vec<Action>, bool) {
-    sim.new_boot();
-    let mut m = Manager::new(sim.record());
-    let mut a = m.start(sim.bundle());
-    let mut seen = Vec::new();
-    while !matches!(a, Action::Idle | Action::Hold) {
-        let plan = m.plan().copied();
-        if seen.len() == k {
-            match how {
-                Cut::Before => {}
-                Cut::Partial => sim.partial(a),
-                Cut::After => {
-                    sim.exec(plan.as_ref(), a);
+/// Boot once, cutting the power at action `cut` (None: no cut), with the P4's GOOD at the end when it got there.
+fn boot_cut(s: &mut Sim, cut: Option<usize>) -> bool {
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    let mut a = s.start(&mut m);
+    let mut n = 0;
+    let mut good_done = false;
+    loop {
+        if cut == Some(n) {
+            s.partial(a);
+            return false;
+        }
+        n += 1;
+        match s.exec(a) {
+            Some(ev) => a = m.next(ev),
+            None if !good_done => match m.pair_good() {
+                Some(g) => {
+                    good_done = true;
+                    a = g;
                 }
-            }
-            if power {
-                sim.power_on();
-            }
-            seen.push(a);
-            return (seen, true);
+                None => return true,
+            },
+            None => return true,
         }
-        seen.push(a);
-        a = m.next(sim.exec(plan.as_ref(), a).unwrap());
+        assert!(n < MAX);
     }
-    (seen, false)
 }
 
-fn settled(sim: &mut Sim, want: Img, ctx: &dyn core::fmt::Debug) {
-    let (m, a) = boot(sim);
-    let d = m.diag();
-    assert_eq!((a, d.state), (Action::Idle, State::Running), "{ctx:?}: {d}");
-    assert!(!d.hung, "{ctx:?}: a whole image that boots is not hung: {d}");
-    assert_eq!((sim.mode, sim.image()), (Mode::Running, Some(want)), "{ctx:?}: {d}");
-    assert!(!sim.record().is_some_and(|(_, r)| r.installing()), "{ctx:?}: record left set");
-}
-
-/// The uncut boot's action count for a start.
-fn steps(on_c6: Img, want: Img, hello: bool) -> usize {
-    let mut sim = Sim::new(on_c6, want);
-    sim.hello_ok = hello;
-    cut_boot(&mut sim, usize::MAX, Cut::Before, false).0.len()
+fn scenarios() -> std::vec::Vec<Sim> {
+    let flip = Sim::new(Cell::Whole(O), Cell::Whole(T), Some(0), 1);
+    let rescue = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 1);
+    let mut rescue_stage = Sim::new(Cell::Erased, Cell::Whole(O), Some(1), 0);
+    rescue_stage.stage = Cell::Whole(u32::from(STAGE_OLD));
+    let mut trial = Sim::new(Cell::Whole(O), Cell::Whole(T), Some(0), 1);
+    trial.p4_trial = true;
+    // the selected slot itself is torn (the C6 parks): the recovery image goes into the very slot that boots
+    let selected_torn = Sim::new(Cell::Torn, Cell::Whole(O), Some(0), 0);
+    std::vec![flip, rescue, rescue_stage, trial, selected_torn]
 }
 
 #[test]
-fn a_cut_at_every_step_of_an_install_recovers_on_the_next_boot() {
-    let mut runs = 0;
-    for (on_c6, want, hello) in [(A, B, true), (A, C, true), (A, B, false), (C, A, true)] {
-        let n = steps(on_c6, want, hello);
-        assert!(n >= 17, "an install boot has at least 17 actions, saw {n}");
-        for k in 0..n {
-            for how in CUTS {
-                for power in [true, false] {
-                    let mut sim = Sim::new(on_c6, want);
-                    sim.hello_ok = hello;
-                    let (seen, cut) = cut_boot(&mut sim, k, how, power);
-                    assert!(cut);
-                    let ctx = (on_c6.fw, want.fw, hello, k, seen.last().copied(), how, power);
-                    settled(&mut sim, want, &ctx);
-                    assert!(sim.total_erases <= 2 * u32::from(TRIES_PER_BOOT), "{ctx:?}");
-                    runs += 1;
+fn a_cut_at_any_step_converges_and_never_touches_the_other_slot() {
+    for (k, base) in scenarios().into_iter().enumerate() {
+        let other = 1 - usize::from(base.slot);
+        // how many actions an uncut boot takes, so every one of them gets its cut
+        let mut probe = base.clone();
+        let mut steps = 0;
+        while !boot_cut(&mut probe, Some(steps)) {
+            steps += 1;
+            probe = base.clone();
+            if steps > MAX {
+                break;
+            }
+        }
+        for cut in 0..steps {
+            let mut s = base.clone();
+            assert!(!boot_cut(&mut s, Some(cut)));
+            // power comes back: the C6 boots its own flash first, the P4 boots (no longer on trial: a cut boot never
+            // reached its GOOD, the P4 repeats or rolls back; this model repeats with the same slot)
+            s.power_on();
+            for _ in 0..3 {
+                boot_cut(&mut s, None);
+            }
+            let want = [T, R];
+            match s.mode {
+                Mode::Running { fw, slot } => {
+                    assert!(want.contains(&fw), "scenario {k} cut {cut}: runs {fw:#x}");
+                    assert_eq!(slot, s.slot, "scenario {k} cut {cut}: from the target's slot");
                 }
+                m => panic!("scenario {k} cut {cut}: not running after three boots: {m:?}"),
             }
+            assert_eq!(s.slots[other], base.slots[other], "scenario {k} cut {cut}: the other slot changed");
+            assert!(s.record().is_none_or(|(_, r)| !r.installing()), "scenario {k} cut {cut}: the record stays set");
         }
-    }
-    assert!(runs >= 4 * 17 * 6);
-}
-
-#[test]
-fn two_cuts_in_a_row_still_recover_within_the_session_bound() {
-    let n = steps(A, B, true);
-    for k1 in 0..n {
-        for k2 in 0..n {
-            for (how1, how2) in [(Cut::Partial, Cut::Partial), (Cut::After, Cut::Before), (Cut::Before, Cut::After)] {
-                let mut sim = Sim::new(A, B);
-                cut_boot(&mut sim, k1, how1, true);
-                cut_boot(&mut sim, k2, how2, k2 % 2 == 0);
-                let ctx = (k1, how1, k2, how2);
-                settled(&mut sim, B, &ctx);
-            }
-        }
-    }
-}
-
-#[test]
-fn the_same_cut_on_every_boot_is_held_after_three_sessions() {
-    let mut sim = Sim::new(A, B);
-    for session in 1..=SESSIONS_PER_FW {
-        // cut half-way through the first part write of every boot
-        sim.new_boot();
-        let mut m = Manager::new(sim.record());
-        let mut a = m.start(sim.bundle());
-        while !matches!(a, Action::WritePart(_)) {
-            let plan = m.plan().copied();
-            a = m.next(sim.exec(plan.as_ref(), a).unwrap());
-        }
-        sim.partial(a);
-        sim.power_on();
-        assert_eq!(sim.mode, Mode::Dead, "a cut install never boots");
-        assert_eq!(sim.record().unwrap().1.sessions, session);
-    }
-    let erases = sim.total_erases;
-    let (m, a) = boot(&mut sim);
-    assert_eq!((a, m.diag().reason, sim.total_erases), (Action::Hold, Some("exhausted"), erases));
-}
-
-#[test]
-fn a_rollback_after_a_cut_installs_the_other_pair() {
-    let n = steps(A, B, true);
-    for k in 0..n {
-        let mut sim = Sim::new(A, B);
-        cut_boot(&mut sim, k, Cut::Partial, true);
-        sim.want = C; // the P4 falls back to the slot paired with C
-        settled(&mut sim, C, &k);
     }
 }

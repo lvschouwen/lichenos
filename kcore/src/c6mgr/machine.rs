@@ -1,8 +1,24 @@
-//! The manager's step machine: boot check, install session, release rule, bounds, runtime re-handshake, diag.
-use super::plan::{Plan, MAX_PARTS};
+//! The manager's step machine (C6-local A/B, #734): boot check, the boot-time install session (the selector flip and the
+//! recovery image), the release rule, bounds, the GOOD record after the P4's own GOOD, runtime re-handshake, diag.
+use super::plan::{Rescue, Target};
 use super::record::{next_sector, Install, Record};
 use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
 use crate::c6rom::Part;
+
+/// What a running C6 said about itself: its link HELLO (fw_id and major only) or its UART ID line (boot-core
+/// `c6::IdLine`: fw_id, major, whether it came up from a watchdog reset, its slot and selector state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ident {
+    pub fw_id: u32,
+    pub link_major: Option<u8>,
+    pub watchdog: bool,
+    pub slot: Option<u8>,
+    pub trial: Option<bool>,
+}
+
+/// The selector as the ROM read it: the slot the C6 stage boots and whether its record is TRIAL. None: no valid record
+/// and a corrupt one, so the stage parks.
+pub type Sel = Option<(u8, bool)>;
 
 /// What the kernel does next. Every action but `Idle` and `Hold` is answered by exactly one `Event`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,27 +26,31 @@ pub enum Action {
     /// Let the C6 run its own flash: strap high, EN high; a C6 this boot put in its ROM loader is reset into its
     /// flash. Answer `Event::Released`. Only issued under the release rule.
     Release,
-    /// Wait (bounded) for a link HELLO and answer `Event::Hello` with its build_id and major, None without one.
+    /// Wait (bounded) for a link HELLO. Answer `Event::Hello`.
     Hello,
-    /// Read the C6's one-line UART ID and answer `Event::UartId`, None without one.
+    /// Read the C6's UART ID line. Answer `Event::UartId`.
     UartId,
-    /// Be in the C6's ROM loader with `Info` passed (a secured or foreign chip refused) at `baud`. `reset`: reset the
-    /// C6 into its ROM loader first; otherwise it is there already and only the rate changes (a failed change resyncs
-    /// at `ROM_BAUD`). Answer `Event::Rom`.
+    /// Be in the C6's ROM loader with `Info` passed (a secured or foreign chip refused) at `baud`; `reset`: reset the C6
+    /// into it first, otherwise only the rate changes. Answer `Event::Rom`.
     Rom { reset: bool, baud: u32 },
+    /// Read both selector sectors (boot-core `c6sel`) through the ROM. Answer `Event::Selector`; the kernel keeps what it
+    /// read for the next `WriteSelector` of this ROM session.
+    ReadSelector,
     /// The ROM's MD5 of a part's flash range. Answer `Event::Md5`.
     Md5(Part),
-    /// `c6rom::PartCheck` every part in `mask` (bit = plan index) from the P4's flash. Answer `Event::Parts`.
-    CheckParts { mask: u8 },
+    /// `c6rom::PartCheck` of the recovery bundle's stage and/or kernel from the P4's `c6rec`, against their CRC, before
+    /// anything is erased. Answer `Event::Parts`.
+    CheckRescue { stage: bool, kernel: bool },
     /// Erase and write `record` into the install record's `sector`, read it back. Answer `Event::Record`.
     WriteRecord { sector: u8, record: Record },
-    /// Erase the C6's first sector and see the ROM's MD5 of it erased. Answer `Event::Done`.
-    EraseCommit,
-    /// `c6rom::Job::Write` of a part (FLASH_BEGIN erases it), its ROM MD5 checked. Answer `Event::Done`.
+    /// `c6rom::Job::Write` of a recovery part (FLASH_BEGIN erases it), its ROM MD5 checked. Answer `Event::Done`.
     WritePart(Part),
-    /// Keep the C6 in its ROM loader or reset (dark, no TX); reported. Nothing more until `Manager::install`.
+    /// A selector record naming `slot` (TRIAL or GOOD), into the sector not in use with the next seq
+    /// (`c6sel::next_write` over this session's `ReadSelector`), its ROM MD5 checked. Answer `Event::Done`.
+    WriteSelector { slot: u8, trial: bool },
+    /// Keep the C6 in its ROM loader or reset (dark, no TX); reported. Nothing more this boot.
     Hold,
-    /// Nothing to do: the C6 runs. Runtime events (`c6_reset`, `tick`) may start a re-handshake.
+    /// Nothing to do: the C6 runs. `pair_good`, `c6_reset` and `tick` may start more.
     Idle,
 }
 
@@ -38,8 +58,9 @@ pub enum Action {
 pub enum Event {
     Released,
     Hello(Option<(u32, u8)>),
-    UartId(Option<u32>),
+    UartId(Option<Ident>),
     Rom(Result<(), &'static str>),
+    Selector(Result<Sel, &'static str>),
     Md5(Result<[u8; 16], &'static str>),
     Parts(Result<(), &'static str>),
     Record(bool),
@@ -68,13 +89,13 @@ impl State {
 /// How the running image was found to be the right one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
-    /// Not established: the C6 was released onto its whole image without a check (a bad bundle, a refused ROM).
+    /// Not established: released without a check (no manifest, a refused ROM).
     Unchecked,
     Hello,
     Uart,
-    /// Every part's ROM MD5 matched.
+    /// Stage, slot and selector matched in the ROM.
     Md5,
-    /// Installed and verified this boot.
+    /// Written and verified this boot (a selector flip, or the recovery image).
     Installed,
 }
 
@@ -90,27 +111,29 @@ impl Via {
     }
 }
 
-/// The C6 manager's diag (#642 §7: firmware identity, install and recovery status, attempt counters). `Display` is the
+/// The C6 manager's diag (#642 §7: firmware identity, install and recovery state, attempt counters). `Display` is the
 /// one-line `c6mgr key=value ...` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Diag {
     pub state: State,
     pub via: Via,
-    /// The paired bundle's fw_id (0 until the bundle checked).
+    /// The target's fw_id (0 until a manifest).
     pub fw_id: u32,
+    /// The C6 slot paired with the booted P4 slot.
+    pub slot: u8,
     /// The fw_id the C6 last reported (HELLO or UART ID).
     pub seen: Option<u32>,
-    /// A link HELLO with the plan's fw_id and major was seen (boot or last re-handshake).
     pub link_up: bool,
-    /// Every part's ROM MD5 matched but the C6 gave no ID: the right image, hung. Reported, never reflashed.
+    /// The C6 runs the recovery image (c6rec: screen and link, no radio); the full image comes from #640.
+    pub rescue: bool,
+    /// Stage, slot and selector matched in the ROM but the C6 gave no ID: the right image, hung. Never rewritten.
     pub hung: bool,
-    /// The last failure or refusal token.
+    /// The selector's GOOD record is due once the P4's pair is GOOD (`pair_good`).
+    pub good_due: bool,
     pub reason: Option<&'static str>,
     pub rom_entries: u8,
     pub tries: u8,
-    /// Install sessions used for this fw_id, this one included.
     pub sessions: u8,
-    pub mismatched: u8,
     pub written: u8,
     pub installs_ok: u16,
     pub installs_failed: u16,
@@ -121,21 +144,29 @@ pub struct Diag {
 
 impl core::fmt::Display for Diag {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "c6mgr state={} via={} fw=0x{:08x} seen=", self.state.name(), self.via.name(), self.fw_id)?;
+        write!(
+            f,
+            "c6mgr state={} via={} fw=0x{:08x} slot={} seen=",
+            self.state.name(),
+            self.via.name(),
+            self.fw_id,
+            if self.slot == 0 { "a" } else { "b" }
+        )?;
         match self.seen {
             Some(s) => write!(f, "0x{s:08x}")?,
             None => f.write_str("-")?,
         }
         write!(
             f,
-            " link={} hung={} sessions={} tries={} rom={} mismatch={} written={} ok={} fail={} resets={} rehs={} \
-             supp={} reason={}",
+            " link={} rescue={} hung={} good_due={} sessions={} tries={} rom={} written={} ok={} fail={} resets={} \
+             rehs={} supp={} reason={}",
             self.link_up as u8,
+            self.rescue as u8,
             self.hung as u8,
+            self.good_due as u8,
             self.sessions,
             self.tries,
             self.rom_entries,
-            self.mismatched,
             self.written,
             self.installs_ok,
             self.installs_failed,
@@ -147,6 +178,12 @@ impl core::fmt::Display for Diag {
     }
 }
 
+/// What the ROM check found and a session must write, one bit each.
+const STAGE: u8 = 1;
+const KERNEL: u8 = 2;
+const SEL: u8 = 4;
+const ALL: u8 = STAGE | KERNEL | SEL;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Start,
@@ -154,43 +191,46 @@ enum Phase {
     Hello,
     UartId,
     CheckRom,
-    Md5(usize),
-    Parts,
+    ReadSel,
+    Md5Stage,
+    Md5Kernel,
+    Rescue,
     Begin,
     TryRom,
-    Erase,
-    Write(usize),
+    Write(u8),
     Clear,
     Release(Via),
-    /// Released onto an image verified in the ROM (installed, or every part matched): ask the booted image for its
-    /// ID, so link, seen and hung describe it.
     ConfirmRelease(Via),
     ConfirmHello(Via),
     ConfirmUart(Via),
     Running,
     Rehandshake,
+    GoodRom,
+    GoodRead,
+    GoodWrite,
+    GoodRecord,
+    GoodRelease,
     Held,
 }
 
 pub struct Manager {
     phase: Phase,
     pending: Action,
-    plan: Option<Plan>,
-    /// The install record in force and its sector.
+    target: Option<Target>,
+    rescue: Option<Rescue>,
+    /// The P4's own bootstate is a trial this boot: a selector the manager writes is TRIAL, GOOD follows `pair_good`.
+    p4_trial: bool,
     rec: Option<(u8, Record)>,
-    /// Skip the cheap checks and the session bound (`install`).
-    force: bool,
-    /// Something on the C6 was erased this boot (counted from the moment the action is issued).
+    /// Something on the C6 was erased or written this boot (from the moment the action is issued).
     erased: bool,
-    /// Plan parts whose ROM MD5 matched or that verified after their write, since they were last erased.
+    /// Stage, slot and selector found right in the ROM, or verified after their write, this boot.
     verified: u8,
-    mismatch: u8,
-    /// The parts a try writes, the commit part last.
-    order: [u8; MAX_PARTS],
-    order_n: usize,
-    /// Sessions the record will hold once the session's record is written.
+    /// What the session writes (STAGE, KERNEL from the recovery bundle, SEL), in that order.
+    todo: u8,
+    /// The slot holds the recovery image (found or written).
+    rescue_in_slot: bool,
+    sel: Sel,
     session: u8,
-    /// Sessions the record will hold across fw_ids (`SESSIONS_TOTAL`).
     total: u8,
     tries: u8,
     last_rehs: Option<u64>,
@@ -205,14 +245,16 @@ impl Manager {
             state: State::Checking,
             via: Via::Unchecked,
             fw_id: 0,
+            slot: 0,
             seen: None,
             link_up: false,
+            rescue: false,
             hung: false,
+            good_due: rec.is_some_and(|(_, r)| r.good_pending),
             reason: None,
             rom_entries: 0,
             tries: 0,
             sessions: 0,
-            mismatched: 0,
             written: 0,
             installs_ok: 0,
             installs_failed: 0,
@@ -223,14 +265,15 @@ impl Manager {
         Manager {
             phase: Phase::Start,
             pending: Action::Idle,
-            plan: None,
+            target: None,
+            rescue: None,
+            p4_trial: false,
             rec,
-            force: false,
             erased: false,
             verified: 0,
-            mismatch: 0,
-            order: [0; MAX_PARTS],
-            order_n: 0,
+            todo: 0,
+            rescue_in_slot: false,
+            sel: None,
             session: 0,
             total: 0,
             tries: 0,
@@ -240,48 +283,44 @@ impl Manager {
         }
     }
 
-    /// Begin the boot check with the booted slot's paired bundle, as the kernel found it: its header's hash checked
-    /// (the bundle is outside the stage's SHA) and turned into a plan, or the refusal token. The first action.
-    pub fn start(&mut self, bundle: Result<Plan, &'static str>) -> Action {
+    /// Begin the boot check: the booted P4 slot's target (from its C6 manifest, or why there is none), the recovery
+    /// bundle if `c6rec` holds a sound one, and whether the P4 itself boots on trial. The first action.
+    pub fn start(&mut self, target: Result<Target, &'static str>, rescue: Option<Rescue>, p4_trial: bool) -> Action {
         if self.phase != Phase::Start {
             return self.pending;
         }
-        self.on_bundle(bundle)
+        self.rescue = rescue;
+        self.p4_trial = p4_trial;
+        match target {
+            Err(t) => self.refused(t),
+            Ok(t) => {
+                self.diag.fw_id = t.fw_id;
+                self.diag.slot = t.slot;
+                self.target = Some(t);
+                if self.marker() {
+                    self.enter_check_rom()
+                } else {
+                    self.go(Phase::BootRelease, Action::Release)
+                }
+            }
+        }
     }
 
     pub fn diag(&self) -> Diag {
         self.diag
     }
 
-    pub fn plan(&self) -> Option<&Plan> {
-        self.plan.as_ref()
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
+    }
+
+    pub fn rescue(&self) -> Option<&Rescue> {
+        self.rescue.as_ref()
     }
 
     /// The action the manager waits on an event for (or `Idle`/`Hold` at rest).
     pub fn pending(&self) -> Action {
         self.pending
-    }
-
-    /// The `c6 install` command: a fresh session that skips the cheap checks and the per-fw_id bound. Only at rest
-    /// (running or held); None while the manager is busy.
-    pub fn install(&mut self, bundle: Result<Plan, &'static str>) -> Option<Action> {
-        if !matches!(self.phase, Phase::Running | Phase::Held) {
-            return None;
-        }
-        self.force = true;
-        // A flash this boot erased and then verified whole, with the record clear, is as good as one never touched:
-        // a refused `c6 install` may release it again (rev-734 L3).
-        if !self.marker() && self.all_verified() {
-            self.erased = false;
-        }
-        self.verified = 0;
-        self.diag.written = 0;
-        self.mismatch = 0;
-        self.tries = 0;
-        self.diag.state = State::Checking;
-        self.diag.reason = None;
-        self.diag.hung = false;
-        Some(self.on_bundle(bundle))
     }
 
     /// The answer to the pending action. An event that does not answer it is ignored (a kernel bug, caught by the
@@ -291,19 +330,25 @@ impl Manager {
             (Phase::BootRelease, Event::Released) => self.go(Phase::Hello, Action::Hello),
             (Phase::Hello, Event::Hello(h)) => self.on_hello(h),
             (Phase::UartId, Event::UartId(u)) => self.on_uart(u),
-            (Phase::CheckRom, Event::Rom(r)) => self.on_check_rom(r),
-            (Phase::Md5(i), Event::Md5(r)) => self.on_md5(i, r),
-            (Phase::Parts, Event::Parts(r)) => self.on_parts(r),
+            (Phase::CheckRom, Event::Rom(r)) => self.on_rom(r),
+            (Phase::ReadSel, Event::Selector(r)) => self.on_sel(r),
+            (Phase::Md5Stage, Event::Md5(r)) => self.on_md5_stage(r),
+            (Phase::Md5Kernel, Event::Md5(r)) => self.on_md5_kernel(r),
+            (Phase::Rescue, Event::Parts(r)) => self.on_rescue(r),
             (Phase::Begin, Event::Record(ok)) => self.on_begin(ok),
             (Phase::TryRom, Event::Rom(r)) => self.on_try_rom(r),
-            (Phase::Erase, Event::Done(r)) => self.on_erase(r),
-            (Phase::Write(pos), Event::Done(r)) => self.on_write(pos, r),
+            (Phase::Write(w), Event::Done(r)) => self.on_write(w, r),
             (Phase::Clear, Event::Record(ok)) => self.on_clear(ok),
             (Phase::Release(via), Event::Released) => self.running(via),
             (Phase::ConfirmRelease(via), Event::Released) => self.go(Phase::ConfirmHello(via), Action::Hello),
             (Phase::ConfirmHello(via), Event::Hello(h)) => self.on_confirm_hello(via, h),
             (Phase::ConfirmUart(via), Event::UartId(u)) => self.on_confirm_uart(via, u),
             (Phase::Rehandshake, Event::Hello(h)) => self.on_rehandshake(h),
+            (Phase::GoodRom, Event::Rom(r)) => self.on_good_rom(r),
+            (Phase::GoodRead, Event::Selector(r)) => self.on_good_read(r),
+            (Phase::GoodWrite, Event::Done(r)) => self.on_good_write(r),
+            (Phase::GoodRecord, Event::Record(ok)) => self.on_good_record(ok),
+            (Phase::GoodRelease, Event::Released) => self.go(Phase::ConfirmHello(self.diag.via), Action::Hello),
             _ => {
                 debug_assert!(false, "c6mgr: {ev:?} does not answer {:?}", self.pending);
                 return self.pending;
@@ -313,14 +358,24 @@ impl Manager {
         a
     }
 
+    /// The P4's pair is GOOD (its bootstate confirmed, or already GOOD at boot): when the C6 selector still names its
+    /// slot as TRIAL, write the GOOD record now (decision 2026-12-11: after the P4's GOOD, in the same boot; a cut
+    /// between the two leaves TRIAL and the next boot's `pair_good` finishes it). Some(action) to carry out; None when
+    /// nothing is due or the manager is busy. A ROM entry: the C6 resets, the link goes down and comes back.
+    pub fn pair_good(&mut self) -> Option<Action> {
+        if self.phase != Phase::Running || !self.diag.good_due || self.target.is_none() {
+            return None;
+        }
+        self.diag.rom_entries = self.diag.rom_entries.saturating_add(1);
+        Some(self.go(Phase::GoodRom, Action::Rom { reset: true, baud: ROM_BAUD }))
+    }
+
     /// The C6 reset at runtime (the link saw it go away): a re-handshake, never a ROM entry or reflash, at most once
-    /// per `REHANDSHAKE_GAP_MS`; one inside the gap is counted and runs once the gap has passed (`tick`).
-    /// Some(Hello) to carry out; None: nothing new (busy, held, or inside the gap).
+    /// per `REHANDSHAKE_GAP_MS`; one inside the gap runs once the gap has passed (`tick`).
     pub fn c6_reset(&mut self, now_ms: u64) -> Option<Action> {
         self.diag.resets = self.diag.resets.saturating_add(1);
         self.diag.link_up = false;
         if self.phase == Phase::Rehandshake {
-            // the C6 reset again while its HELLO is awaited: that answer may be lost, so run another after the gap
             self.rehs_due = true;
             return None;
         }
@@ -351,41 +406,29 @@ impl Manager {
         self.rec.is_some_and(|(_, r)| r.installing())
     }
 
-    fn all_parts(&self) -> u8 {
-        self.plan.map_or(0, |p| ((1u16 << p.len()) - 1) as u8)
+    fn fw_target(&self, id: u32, major: Option<u8>) -> bool {
+        self.target.is_some_and(|t| t.fw_id == id && major.is_none_or(|m| m == t.link_major))
     }
 
-    /// Every part's ROM MD5 matched, or verified after its write, this boot.
-    fn all_verified(&self) -> bool {
-        let all = self.all_parts();
-        all != 0 && self.verified & all == all
+    fn fw_rescue(&self, id: u32) -> bool {
+        self.rescue.is_some_and(|r| r.fw_id == id)
     }
 
-    fn fw_matches(&self, id: u32, major: Option<u8>) -> bool {
-        self.plan.is_some_and(|p| p.fw_id == id && major.is_none_or(|m| m == p.link_major))
-    }
-
-    fn on_bundle(&mut self, r: Result<Plan, &'static str>) -> Action {
-        match r {
-            Err(t) => self.refused(t),
-            Ok(plan) => {
-                self.diag.fw_id = plan.fw_id;
-                self.plan = Some(plan);
-                if self.marker() || self.force {
-                    self.enter_check_rom()
-                } else {
-                    self.go(Phase::BootRelease, Action::Release)
-                }
-            }
-        }
+    fn slot_ok(&self, slot: Option<u8>) -> bool {
+        self.target.is_some_and(|t| slot.is_none_or(|s| s == t.slot))
     }
 
     fn on_hello(&mut self, h: Option<(u32, u8)>) -> Action {
         match h {
             Some((id, major)) => {
                 self.diag.seen = Some(id);
-                if self.fw_matches(id, Some(major)) {
+                if self.fw_target(id, Some(major)) {
                     self.diag.link_up = true;
+                    return self.running(Via::Hello);
+                }
+                if self.fw_rescue(id) {
+                    self.diag.link_up = true;
+                    self.diag.rescue = true;
                     return self.running(Via::Hello);
                 }
                 self.enter_check_rom()
@@ -394,11 +437,22 @@ impl Manager {
         }
     }
 
-    fn on_uart(&mut self, u: Option<u32>) -> Action {
-        if let Some(id) = u {
-            self.diag.seen = Some(id);
-            if self.fw_matches(id, None) {
-                return self.running(Via::Uart);
+    /// The UART ID: the right image in the right slot, not from a watchdog reset, is enough; a TRIAL selector makes the
+    /// GOOD record due. Anything else (no line, another fw, another slot, a watchdog reset) goes to the ROM check.
+    fn on_uart(&mut self, u: Option<Ident>) -> Action {
+        if let Some(i) = u {
+            self.diag.seen = Some(i.fw_id);
+            if !i.watchdog && self.slot_ok(i.slot) {
+                if i.trial == Some(true) {
+                    self.diag.good_due = true;
+                }
+                if self.fw_target(i.fw_id, i.link_major) {
+                    return self.running(Via::Uart);
+                }
+                if self.fw_rescue(i.fw_id) {
+                    self.diag.rescue = true;
+                    return self.running(Via::Uart);
+                }
             }
         }
         self.enter_check_rom()
@@ -409,125 +463,123 @@ impl Manager {
         self.go(Phase::CheckRom, Action::Rom { reset: true, baud: ROM_BAUD })
     }
 
-    fn on_check_rom(&mut self, r: Result<(), &'static str>) -> Action {
-        match (r, self.plan) {
-            (Ok(()), Some(p)) => self.go(Phase::Md5(0), Action::Md5(p.part(0))),
-            (Err(t), _) => self.refused(t),
-            (Ok(()), None) => self.refused("no_plan"),
+    fn on_rom(&mut self, r: Result<(), &'static str>) -> Action {
+        match r {
+            Ok(()) => self.go(Phase::ReadSel, Action::ReadSelector),
+            Err(t) => self.refused(t),
         }
     }
 
-    fn on_md5(&mut self, i: usize, r: Result<[u8; 16], &'static str>) -> Action {
-        let Some(plan) = self.plan else { return self.refused("no_plan") };
+    fn on_sel(&mut self, r: Result<Sel, &'static str>) -> Action {
+        let Some(t) = self.target else { return self.refused("no_target") };
         match r {
-            Err(t) => self.refused(t),
-            Ok(m) => {
-                if m == plan.part(i).md5 {
-                    self.verified |= 1 << i;
+            Err(e) => self.failed(e),
+            Ok(sel) => {
+                self.sel = sel;
+                if sel.is_some_and(|(s, _)| s == t.slot) {
+                    self.verified |= SEL;
                 } else {
-                    self.mismatch |= 1 << i;
+                    self.verified &= !SEL;
                 }
-                if i + 1 < plan.len() {
-                    self.go(Phase::Md5(i + 1), Action::Md5(plan.part(i + 1)))
-                } else {
-                    self.md5_done(&plan)
-                }
+                self.go(Phase::Md5Stage, Action::Md5(t.stage))
             }
         }
     }
 
-    /// Every part's ROM MD5 is in: nothing to write (clear a set record, or report the hung right image), or begin a
-    /// session for the mismatched parts plus the commit part.
-    fn md5_done(&mut self, plan: &Plan) -> Action {
-        self.diag.mismatched = self.mismatch.count_ones() as u8;
-        if self.tries > 0 {
-            return self.recheck_done(plan);
+    fn on_md5_stage(&mut self, r: Result<[u8; 16], &'static str>) -> Action {
+        let Some(t) = self.target else { return self.refused("no_target") };
+        match r {
+            Err(e) => self.failed(e),
+            Ok(m) => {
+                let ok = m == t.stage.md5 || self.rescue.is_some_and(|x| m == x.stage.md5);
+                self.mark(STAGE, ok);
+                self.go(Phase::Md5Kernel, Action::Md5(t.kernel))
+            }
         }
-        if self.mismatch == 0 {
+    }
+
+    fn on_md5_kernel(&mut self, r: Result<[u8; 16], &'static str>) -> Action {
+        let Some(t) = self.target else { return self.refused("no_target") };
+        let m = match r {
+            Err(e) => return self.failed(e),
+            Ok(m) => m,
+        };
+        let rescue = self.rescue.is_some_and(|x| m == x.kernel.md5);
+        self.rescue_in_slot = rescue;
+        self.mark(KERNEL, m == t.kernel.md5 || rescue);
+        self.todo = ALL & !self.verified;
+        if self.tries > 0 {
+            return self.after_recheck();
+        }
+        if self.todo == 0 {
+            // the right image in the right slot, selected: a set record only needs its clear; otherwise the image is
+            // the right one and gave no ID (or came up from a watchdog): reported, never rewritten
             if self.marker() {
                 return self.clear();
             }
+            self.diag.hung = true;
             return self.confirm(Via::Md5);
         }
+        self.begin_session()
+    }
+
+    fn mark(&mut self, bit: u8, ok: bool) {
+        if ok {
+            self.verified |= bit;
+        } else {
+            self.verified &= !bit;
+        }
+    }
+
+    /// A session writes what `todo` names: the recovery stage, the recovery kernel into the target's slot (never the
+    /// other one), then the selector. A stage or kernel write needs a sound recovery bundle; without one the C6 keeps
+    /// what it has (released under the rule, or held) and the full image comes from #640.
+    fn begin_session(&mut self) -> Action {
+        let Some(t) = self.target else { return self.refused("no_target") };
+        if self.todo & (STAGE | KERNEL) != 0 && self.rescue.is_none() {
+            return self.refused("no_rescue");
+        }
         let (used, total) = match self.rec {
-            _ if self.force => (0, 0),
-            Some((_, r)) if r.installing() => (if r.fw_id == plan.fw_id { r.sessions } else { 0 }, r.total),
+            Some((_, r)) if r.installing() => (if r.fw_id == t.fw_id { r.sessions } else { 0 }, r.total),
             _ => (0, 0),
         };
         self.diag.sessions = used;
         if used >= SESSIONS_PER_FW {
             return self.hold("exhausted");
         }
-        // a P4 flipping between slots with different pairs resets the per-fw_id count; this one it does not
         if total >= SESSIONS_TOTAL {
             return self.hold("exhausted_total");
         }
         self.session = used + 1;
         self.total = total + 1;
-        self.set_order(plan);
-        self.go(Phase::Parts, Action::CheckParts { mask: self.mismatch | (1 << plan.commit()) })
-    }
-
-    /// The parts a try writes: the mismatched ones in plan order, then the commit part.
-    fn set_order(&mut self, plan: &Plan) {
-        self.order_n = 0;
-        let commit = plan.commit();
-        for i in (0..plan.len()).filter(|&i| i != commit && self.mismatch & (1 << i) != 0) {
-            self.order[self.order_n] = i as u8;
-            self.order_n += 1;
+        let (stage, kernel) = (self.todo & STAGE != 0, self.todo & KERNEL != 0);
+        if stage || kernel {
+            return self.go(Phase::Rescue, Action::CheckRescue { stage, kernel });
         }
-        self.order[self.order_n] = commit as u8;
-        self.order_n += 1;
+        self.write_begin()
     }
 
-    /// A later try's MD5 pass (from its fresh ROM entry) is in: everything matching needs only the clear; otherwise
-    /// the try writes what differs now, so a part the first try wrote and verified is not written again. What
-    /// differs now is checked against the P4's copy first, as the first try's set was (rev-734 L4).
-    fn recheck_done(&mut self, plan: &Plan) -> Action {
-        if self.mismatch == 0 {
-            return self.clear();
-        }
-        self.set_order(plan);
-        self.go(Phase::Parts, Action::CheckParts { mask: self.mismatch | (1 << plan.commit()) })
-    }
-
-    /// Release onto an image verified in the ROM, then ask the freshly booted image for its ID: link, seen and hung
-    /// describe what runs now (a C6 a P4 reset left in its ROM loader gave none before the release).
-    fn confirm(&mut self, via: Via) -> Action {
-        match self.release(via) {
-            Action::Release => self.go(Phase::ConfirmRelease(via), Action::Release),
-            a => a,
+    fn on_rescue(&mut self, r: Result<(), &'static str>) -> Action {
+        match r {
+            Ok(()) if self.tries > 0 => self.write_next(),
+            Ok(()) => self.write_begin(),
+            Err(t) => self.refused(t),
         }
     }
 
-    fn on_confirm_hello(&mut self, via: Via, h: Option<(u32, u8)>) -> Action {
-        match h {
-            Some((id, major)) => {
-                self.diag.seen = Some(id);
-                self.diag.link_up = self.fw_matches(id, Some(major));
-                self.running(via)
-            }
-            None => self.go(Phase::ConfirmUart(via), Action::UartId),
-        }
-    }
-
-    /// No HELLO from the image just verified: without a UART ID either, it is hung. Reported, never reflashed.
-    fn on_confirm_uart(&mut self, via: Via, u: Option<u32>) -> Action {
-        if let Some(id) = u {
-            self.diag.seen = Some(id);
-        }
-        self.diag.hung = u.is_none();
-        self.running(via)
-    }
-
-    fn on_parts(&mut self, r: Result<(), &'static str>) -> Action {
-        let (Ok(()), Some(plan)) = (r, self.plan) else { return self.refused(r.err().unwrap_or("no_plan")) };
-        if self.tries > 0 {
-            return self.erase_commit(&plan);
-        }
+    /// The install record, written and read back before the session's first erase: a cut session is finished (or
+    /// held) by the next boot, which goes straight to the ROM check.
+    fn write_begin(&mut self) -> Action {
+        let Some(t) = self.target else { return self.refused("no_target") };
         let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
-        let record =
-            Record { seq, install: Install::Installing, fw_id: plan.fw_id, sessions: self.session, total: self.total };
+        let record = Record {
+            seq,
+            install: Install::Installing,
+            fw_id: t.fw_id,
+            sessions: self.session,
+            total: self.total,
+            good_pending: self.rec.is_some_and(|(_, r)| r.good_pending),
+        };
         self.diag.state = State::Installing;
         self.go(Phase::Begin, Action::WriteRecord { sector: next_sector(self.rec), record })
     }
@@ -555,73 +607,106 @@ impl Manager {
         self.go(Phase::TryRom, rom)
     }
 
+    /// The first try is already in the ROM (and read the selector there); a later try starts from a fresh ROM entry
+    /// and checks everything again, so it writes only what differs now.
     fn on_try_rom(&mut self, r: Result<(), &'static str>) -> Action {
         if let Err(t) = r {
             return self.try_failed(t);
         }
-        let Some(plan) = self.plan else { return self.try_failed("no_plan") };
         if self.tries > 1 {
-            return self.go(Phase::Md5(0), Action::Md5(plan.part(0)));
+            return self.go(Phase::ReadSel, Action::ReadSelector);
         }
-        self.erase_commit(&plan)
+        self.write_next()
     }
 
-    fn erase_commit(&mut self, plan: &Plan) -> Action {
-        self.erased = true;
-        self.verified &= !(1 << plan.commit());
-        self.go(Phase::Erase, Action::EraseCommit)
-    }
-
-    fn on_erase(&mut self, r: Result<(), &'static str>) -> Action {
-        match r {
-            Err(t) => self.try_failed(t),
-            Ok(()) => self.write_at(0),
+    fn after_recheck(&mut self) -> Action {
+        if self.todo == 0 {
+            return self.clear();
         }
-    }
-
-    fn write_at(&mut self, pos: usize) -> Action {
-        let Some(plan) = self.plan else { return self.try_failed("no_plan") };
-        let i = usize::from(self.order[pos]);
-        self.verified &= !(1 << i);
-        self.go(Phase::Write(pos), Action::WritePart(plan.part(i)))
-    }
-
-    fn on_write(&mut self, pos: usize, r: Result<(), &'static str>) -> Action {
-        if let Err(t) = r {
-            return self.try_failed(t);
+        let (stage, kernel) = (self.todo & STAGE != 0, self.todo & KERNEL != 0);
+        if (stage || kernel) && self.rescue.is_none() {
+            return self.try_failed("no_rescue");
         }
-        self.verified |= 1 << self.order[pos];
-        self.diag.written = self.diag.written.saturating_add(1);
-        if pos + 1 < self.order_n {
-            return self.write_at(pos + 1);
+        if stage || kernel {
+            return self.go(Phase::Rescue, Action::CheckRescue { stage, kernel });
+        }
+        self.write_next()
+    }
+
+    fn write_next(&mut self) -> Action {
+        let (Some(t), rescue) = (self.target, self.rescue) else { return self.try_failed("no_target") };
+        for bit in [STAGE, KERNEL, SEL] {
+            if self.todo & bit == 0 {
+                continue;
+            }
+            self.erased = true;
+            self.verified &= !bit;
+            let a = match (bit, rescue) {
+                (STAGE, Some(r)) => Action::WritePart(r.stage),
+                (KERNEL, Some(r)) => Action::WritePart(r.kernel),
+                (SEL, _) => Action::WriteSelector { slot: t.slot, trial: self.p4_trial },
+                _ => return self.try_failed("no_rescue"),
+            };
+            return self.go(Phase::Write(bit), a);
         }
         self.diag.installs_ok = self.diag.installs_ok.saturating_add(1);
         self.clear()
     }
 
-    /// A try failed: the next try from a fresh ROM entry, or after the last one the C6 held (its record stays set,
-    /// so the next boot goes to the ROM MD5s and counts another session).
+    fn on_write(&mut self, bit: u8, r: Result<(), &'static str>) -> Action {
+        if let Err(t) = r {
+            return self.try_failed(t);
+        }
+        self.verified |= bit;
+        self.todo &= !bit;
+        self.diag.written = self.diag.written.saturating_add(1);
+        match bit {
+            KERNEL => self.rescue_in_slot = true,
+            SEL => {
+                self.sel = self.target.map(|t| (t.slot, self.p4_trial));
+                if self.p4_trial {
+                    self.diag.good_due = true;
+                }
+            }
+            _ => {}
+        }
+        self.write_next()
+    }
+
     fn try_failed(&mut self, t: &'static str) -> Action {
         self.diag.reason = Some(t);
         if self.tries < TRIES_PER_BOOT {
-            // the next try trusts nothing this one saw: it MD5s every part again from its fresh ROM entry
             self.verified = 0;
-            self.mismatch = 0;
             return self.start_try();
         }
         self.diag.installs_failed = self.diag.installs_failed.saturating_add(1);
         self.hold(t)
     }
 
+    /// A failure while checking (no session yet): released onto the old flash where the rule allows it, else held.
+    fn failed(&mut self, t: &'static str) -> Action {
+        if self.tries > 0 {
+            return self.try_failed(t);
+        }
+        self.refused(t)
+    }
+
     fn clear(&mut self) -> Action {
-        let Some(plan) = self.plan else { return self.refused("no_plan") };
+        let Some(t) = self.target else { return self.refused("no_target") };
         let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
-        let record = Record { seq, install: Install::Clean, fw_id: plan.fw_id, sessions: 0, total: 0 };
+        let record = Record {
+            seq,
+            install: Install::Clean,
+            fw_id: t.fw_id,
+            sessions: 0,
+            total: 0,
+            good_pending: self.diag.good_due,
+        };
         self.go(Phase::Clear, Action::WriteRecord { sector: next_sector(self.rec), record })
     }
 
-    /// A failed clear leaves the record set: the C6 still runs (every part verified this boot), and the next boot
-    /// verifies it again in the ROM and clears then.
+    /// A failed clear leaves the record set: the C6 still runs (everything verified this boot), and the next boot
+    /// checks it again in the ROM and clears then.
     fn on_clear(&mut self, ok: bool) -> Action {
         match (ok, self.pending) {
             (true, Action::WriteRecord { sector, record }) => self.rec = Some((sector, record)),
@@ -631,19 +716,50 @@ impl Manager {
         self.confirm(via)
     }
 
-    /// The check or session ended without a verified image: release the C6 onto its old, whole flash where the
-    /// release rule allows it (nothing erased this boot, no record set), else hold it.
+    /// Release onto what the ROM check verified, then ask the booted image who it is.
+    fn confirm(&mut self, via: Via) -> Action {
+        self.diag.rescue = self.rescue_in_slot;
+        match self.release(via) {
+            Action::Release => self.go(Phase::ConfirmRelease(via), Action::Release),
+            a => a,
+        }
+    }
+
+    fn on_confirm_hello(&mut self, via: Via, h: Option<(u32, u8)>) -> Action {
+        match h {
+            Some((id, major)) => {
+                self.diag.seen = Some(id);
+                self.diag.link_up = self.fw_target(id, Some(major)) || self.fw_rescue(id);
+                self.diag.hung = false;
+                self.running(via)
+            }
+            None => self.go(Phase::ConfirmUart(via), Action::UartId),
+        }
+    }
+
+    /// No HELLO from the image just verified: without a UART ID either, it is hung. Reported, never rewritten.
+    fn on_confirm_uart(&mut self, via: Via, u: Option<Ident>) -> Action {
+        if let Some(i) = u {
+            self.diag.seen = Some(i.fw_id);
+        }
+        self.diag.hung = u.is_none_or(|i| i.watchdog);
+        self.running(via)
+    }
+
+    /// The check ended without a verified pair: released onto the C6's own flash when the rule allows it (nothing
+    /// written this boot, no record set), else held.
     fn refused(&mut self, t: &'static str) -> Action {
         self.diag.reason = Some(t);
-        if (self.marker() || self.erased) && !self.all_verified() {
+        if (self.marker() || self.erased) && self.verified != ALL {
             return self.hold(t);
         }
         self.release(Via::Unchecked)
     }
 
-    /// Every release goes through the rule; a path that reached here without it holds instead.
+    /// Every release goes through the rule: nothing written this boot and no record set, or stage, slot and selector
+    /// all verified.
     fn release(&mut self, via: Via) -> Action {
-        let rule = (!self.erased && !self.marker()) || self.all_verified();
+        let rule = (!self.erased && !self.marker()) || self.verified == ALL;
         if !rule {
             return self.hold("unverified");
         }
@@ -653,14 +769,12 @@ impl Manager {
     fn running(&mut self, via: Via) -> Action {
         self.diag.state = State::Running;
         self.diag.via = via;
-        self.force = false;
         self.go(Phase::Running, Action::Idle)
     }
 
     fn hold(&mut self, t: &'static str) -> Action {
         self.diag.reason = Some(t);
         self.diag.state = State::Held;
-        self.force = false;
         self.go(Phase::Held, Action::Hold)
     }
 
@@ -676,8 +790,68 @@ impl Manager {
         if let Some((id, _)) = h {
             self.diag.seen = Some(id);
         }
-        self.diag.link_up = h.is_some_and(|(id, major)| self.fw_matches(id, Some(major)));
+        self.diag.link_up = h.is_some_and(|(id, major)| self.fw_target(id, Some(major)) || self.fw_rescue(id));
         self.go(Phase::Running, Action::Idle)
+    }
+
+    fn on_good_rom(&mut self, r: Result<(), &'static str>) -> Action {
+        match r {
+            Ok(()) => self.go(Phase::GoodRead, Action::ReadSelector),
+            Err(t) => self.good_end(Some(t)),
+        }
+    }
+
+    /// The GOOD record only for the slot the selector still names: anything else (a corrupt selector, another slot)
+    /// is not this step's to change, and the next boot's check deals with it.
+    fn on_good_read(&mut self, r: Result<Sel, &'static str>) -> Action {
+        let Some(t) = self.target else { return self.good_end(Some("no_target")) };
+        match r {
+            Ok(Some((s, true))) if s == t.slot => {
+                self.go(Phase::GoodWrite, Action::WriteSelector { slot: t.slot, trial: false })
+            }
+            Ok(Some((s, false))) if s == t.slot => self.good_record(),
+            Ok(_) => self.good_end(Some("good_not_selected")),
+            Err(e) => self.good_end(Some(e)),
+        }
+    }
+
+    fn on_good_write(&mut self, r: Result<(), &'static str>) -> Action {
+        match r {
+            Ok(()) => {
+                self.sel = self.sel.map(|(s, _)| (s, false));
+                self.good_record()
+            }
+            Err(t) => self.good_end(Some(t)),
+        }
+    }
+
+    fn good_record(&mut self) -> Action {
+        self.diag.good_due = false;
+        let Some(t) = self.target else { return self.good_end(Some("no_target")) };
+        match self.rec {
+            Some((_, r)) if r.good_pending => {
+                let record = Record { seq: r.seq.wrapping_add(1), good_pending: false, fw_id: t.fw_id, ..r };
+                self.go(Phase::GoodRecord, Action::WriteRecord { sector: next_sector(self.rec), record })
+            }
+            _ => self.good_end(None),
+        }
+    }
+
+    fn on_good_record(&mut self, ok: bool) -> Action {
+        match (ok, self.pending) {
+            (true, Action::WriteRecord { sector, record }) => self.rec = Some((sector, record)),
+            _ => self.diag.reason = Some("record_good"),
+        }
+        self.good_end(None)
+    }
+
+    /// Back to the C6's own flash after the GOOD step: a selector write never leaves an image half-written, so the
+    /// release needs no verify; the booted image is asked who it is.
+    fn good_end(&mut self, t: Option<&'static str>) -> Action {
+        if t.is_some() {
+            self.diag.reason = t;
+        }
+        self.go(Phase::GoodRelease, Action::Release)
     }
 }
 
@@ -686,18 +860,19 @@ impl Manager {
 pub trait Edges {
     fn release(&mut self);
     fn hello(&mut self) -> Option<(u32, u8)>;
-    fn uart_id(&mut self) -> Option<u32>;
+    fn uart_id(&mut self) -> Option<Ident>;
     fn rom(&mut self, reset: bool, baud: u32) -> Result<(), &'static str>;
+    fn read_selector(&mut self) -> Result<Sel, &'static str>;
     fn md5(&mut self, part: Part) -> Result<[u8; 16], &'static str>;
-    fn check_parts(&mut self, plan: &Plan, mask: u8) -> Result<(), &'static str>;
+    fn check_rescue(&mut self, stage: bool, kernel: bool) -> Result<(), &'static str>;
     fn write_record(&mut self, sector: u8, record: &Record) -> bool;
-    fn erase_commit(&mut self) -> Result<(), &'static str>;
     fn write_part(&mut self, part: Part) -> Result<(), &'static str>;
+    fn write_selector(&mut self, slot: u8, trial: bool) -> Result<(), &'static str>;
     fn hold(&mut self);
 }
 
 /// Carry out one action; the event that answers it (None for `Idle` and `Hold`).
-pub fn exec(e: &mut impl Edges, plan: Option<&Plan>, a: Action) -> Option<Event> {
+pub fn exec(e: &mut impl Edges, a: Action) -> Option<Event> {
     Some(match a {
         Action::Release => {
             e.release();
@@ -706,11 +881,12 @@ pub fn exec(e: &mut impl Edges, plan: Option<&Plan>, a: Action) -> Option<Event>
         Action::Hello => Event::Hello(e.hello()),
         Action::UartId => Event::UartId(e.uart_id()),
         Action::Rom { reset, baud } => Event::Rom(e.rom(reset, baud)),
+        Action::ReadSelector => Event::Selector(e.read_selector()),
         Action::Md5(p) => Event::Md5(e.md5(p)),
-        Action::CheckParts { mask } => Event::Parts(plan.map_or(Err("no_plan"), |p| e.check_parts(p, mask))),
+        Action::CheckRescue { stage, kernel } => Event::Parts(e.check_rescue(stage, kernel)),
         Action::WriteRecord { sector, record } => Event::Record(e.write_record(sector, &record)),
-        Action::EraseCommit => Event::Done(e.erase_commit()),
         Action::WritePart(p) => Event::Done(e.write_part(p)),
+        Action::WriteSelector { slot, trial } => Event::Done(e.write_selector(slot, trial)),
         Action::Hold => {
             e.hold();
             return None;
@@ -722,8 +898,7 @@ pub fn exec(e: &mut impl Edges, plan: Option<&Plan>, a: Action) -> Option<Event>
 /// Run `a` and what follows it until the manager rests (`Idle` or `Hold`); at most `max` actions. The resting action.
 pub fn drive(m: &mut Manager, e: &mut impl Edges, mut a: Action, max: usize) -> Action {
     for _ in 0..max {
-        let plan = m.plan;
-        match exec(e, plan.as_ref(), a) {
+        match exec(e, a) {
             Some(ev) => a = m.next(ev),
             None => return a,
         }
