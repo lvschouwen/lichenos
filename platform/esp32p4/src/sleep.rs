@@ -121,6 +121,13 @@ const HP_ACTIVE_BIAS: usize = PMU + 0x18; // dcm_vset [22:18]
 const IMM_PAD_HOLD_ALL: usize = PMU + 0xE4;
 /// Switch the pads to their sleep settings now, before the PMU does it with its holds (`pmu_ll_imm_set_pad_slp_sel`).
 const TIE_HIGH_PAD_SLP_SEL: u32 = 1 << 26;
+/// LP_STORE0 (no ROM or Lichen user): how far the last `enter` got, for the next boot (`take_trace`). The low byte is
+/// the stage: 1 entered (the clock and supply hand-over), 2 asked for sleep, 3 the request returned.
+const TRACE: usize = 0x5011_002C;
+const MARK: u32 = 0x5EE9_0000;
+/// HP_SLEEP_HP_SYS_CNTL and its bit that pauses the watchdogs in sleep.
+const HP_SLEEP_SYS_CNTL: usize = PMU + 0x078;
+const PAUSE_WDT: u32 = 1 << 28;
 const HP_ACTIVE_REG0: usize = PMU + 0x28; // dbias_sel 14, xpd 18, dbias [31:27]
 const DCM_CTRL: usize = PMU + 0x204; // off_req 1, done_force 7
 /// The regulator needs this long before it can take the rail over (`LDO_POWER_TAKEOVER_PREPARATION_TIME_US`).
@@ -160,7 +167,8 @@ pub fn pad_held(pin: u32) -> bool {
     pin <= 15 && unsafe { read32(LP_PAD_HOLD) } & (1 << pin) != 0
 }
 
-/// Write the sleep state and the wake: after `wake_secs` (as a reset), or never. Nothing happens until `enter`.
+/// Write the sleep state and the wake: after `wake_secs` (as a reset), or never. A sleep with a timed wake keeps the
+/// watchdogs running, for the caller's backstop (IDF's `RTC_SLEEP_USE_RTC_WDT`). Nothing happens until `enter`.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn prepare(wake_secs: Option<u32>) {
     if let Some(s) = wake_secs {
@@ -172,6 +180,9 @@ pub fn prepare(wake_secs: Option<u32>) {
         modify32(ROM_SLEEP_MODE, 0, 1);
         for c in &CONFIG {
             modify32(PMU + c.offset, c.clear, c.set);
+        }
+        if wake_secs.is_some() {
+            modify32(HP_SLEEP_SYS_CNTL, PAUSE_WDT, 0);
         }
         write32(SLP_WAKEUP, if wake_secs.is_some() { WAKE_LP_TIMER } else { 0 });
         write32(SLP_REJECT, 0);
@@ -186,9 +197,11 @@ pub fn enter() {
     // SAFETY: clock and PMU registers of this chip with the badge going down: core 1 is stalled (the caller's) and this
     // code runs from internal RAM, so the clock and supply may change under it.
     unsafe {
+        write32(TRACE, MARK | 1);
         clock::cpu_to_default_for_reset();
         rail_to_ldo();
         write32(IMM_PAD_HOLD_ALL, TIE_HIGH_PAD_SLP_SEL);
+        write32(TRACE, MARK | 2);
         write32(SLP_REQ, 1 << 31);
         // bounded: asleep, this never ends; a refused request must not hang here
         for _ in 0..1_000_000 {
@@ -196,6 +209,39 @@ pub fn enter() {
                 break;
             }
         }
+        write32(TRACE, MARK | 3);
+    }
+}
+
+/// What the PMU and the LP timer still say about the last `enter` (a deep sleep wake or a watchdog reset keeps them, an
+/// EN reset or a power cycle clears them).
+#[derive(Clone, Copy, Debug)]
+pub struct Trace {
+    /// How far `enter` got (see `TRACE`).
+    pub stage: u32,
+    pub wake_cause: u32,
+    pub reject_cause: u32,
+    pub pmu_int: u32,
+    /// LP timer INT_RAW; bit 31: the wake alarm fired.
+    pub timer_int: u32,
+}
+
+/// The trace of a sleep request since the last call, or `None`.
+pub fn take_trace() -> Option<Trace> {
+    // SAFETY: LP-domain words of this chip: one LP_STORE word of this module's, and status reads.
+    unsafe {
+        let mark = read32(TRACE);
+        if mark & !0xFF != MARK {
+            return None;
+        }
+        write32(TRACE, 0);
+        Some(Trace {
+            stage: mark & 0xFF,
+            wake_cause: read32(PMU + 0x144),
+            reject_cause: read32(PMU + 0x148),
+            pmu_int: read32(INT_RAW),
+            timer_int: read32(LP_TIMER + 0x28),
+        })
     }
 }
 

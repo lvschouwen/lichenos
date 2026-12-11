@@ -8,6 +8,7 @@ use crate::mmio::{read32, write32};
 const LP_WDT: usize = 0x5011_6000;
 const CONFIG0: usize = LP_WDT;
 const CONFIG1: usize = LP_WDT + 0x4;
+const CONFIG2: usize = LP_WDT + 0x8;
 const FEED: usize = LP_WDT + 0x14;
 const WPROTECT: usize = LP_WDT + 0x18;
 const WKEY: u32 = 0x50D8_3AA1;
@@ -36,6 +37,15 @@ pub fn ms_for_hold(hold: u32) -> u64 {
 /// config0 for an armed RWDT: enabled, stage 0 RESET_SYSTEM, stages 1-3 off, flash-boot mode off.
 pub const fn config0_armed() -> u32 {
     EN | STG0_RESET_SYSTEM | RESET_LENGTHS
+}
+
+/// Stage 1 action RESET_RTC (LP_WDT_WDT_STG1, [27:25]): the whole chip, the LP domain with it.
+const STG1_RESET_RTC: u32 = 4 << 25;
+
+/// config0 for a backstop through deep sleep: `config0_armed` (PAUSE_IN_SLP, bit 9, clear) with a second stage that
+/// resets the LP domain too, in case a system reset does not bring a sleeping chip back.
+pub const fn config0_sleep_backstop() -> u32 {
+    config0_armed() | STG1_RESET_RTC
 }
 
 /// config0 with the watchdog and its flash-boot mode off, other fields kept.
@@ -76,6 +86,21 @@ pub fn set_timeout(ms: u32) {
         write32(CONFIG0, RESET_LENGTHS);
         write32(CONFIG1, hold_for_ms(ms));
         write32(CONFIG0, config0_armed());
+        write32(FEED, FEED_BIT);
+        write32(WPROTECT, 0);
+    }
+}
+
+/// Arm the sleep backstop: a system reset after `ms`, then `then_ms` later a reset of everything.
+pub fn set_sleep_backstop(ms: u32, then_ms: u32) {
+    // SAFETY: as `set_timeout`.
+    unsafe {
+        write32(WPROTECT, WKEY);
+        write32(CONFIG0, RESET_LENGTHS);
+        write32(CONFIG1, hold_for_ms(ms));
+        // only stage 0's hold is shifted by the hardware: stage 1 counts in ticks
+        write32(CONFIG2, (u64::from(then_ms) * SLOW_HZ / 1000) as u32);
+        write32(CONFIG0, config0_sleep_backstop());
         write32(FEED, FEED_BIT);
         write32(WPROTECT, 0);
     }
@@ -137,6 +162,15 @@ pub fn system_reset() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sleep_backstop_counts_in_sleep_and_ends_in_an_rtc_reset() {
+        let c = config0_sleep_backstop();
+        assert_eq!(c & (1 << 9), 0, "PAUSE_IN_SLP");
+        assert_eq!(c >> 28 & 7, 3, "stage 0: system reset");
+        assert_eq!(c >> 25 & 7, 4, "stage 1: RTC reset");
+        assert_ne!(c & EN, 0);
+    }
 
     #[test]
     fn hold_values_match_the_stage() {
