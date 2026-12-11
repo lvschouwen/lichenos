@@ -36,3 +36,7 @@ starve = []
 overflow = []
 # Bench build (rev-735x M1): a thread reads an SPI1 register; the locked PMP entry must fault it.
 spi1 = []
+# Bench build (#735): the radio thread brings Wi-Fi up and scans passively every 30 s. Off in the production image
+# until the radio service (#637) puts the radio under policy (main, 2026-12-11): no unrequested radio, power or heap use.
+# Only the start is gated: the radio code stays built, linked and licence-checked in every image.
+radio-scan = []
