@@ -23,8 +23,9 @@ use lichen_abi::wipe;
 
 /// An app's name bytes, as the manifest's (`svc::proc::NAME_MAX`).
 pub const NAME_MAX: usize = lichen_abi::svc::proc::NAME_MAX;
-pub const KEY_MAX: usize = 32;
-pub const VALUE_MAX: usize = 256;
+pub const KEY_MAX: usize = lichen_abi::svc::secret::KEY_MAX;
+/// What fits one message (`svc::secret`): an SSH key, a token. Larger ones wait for a bulk path.
+pub const VALUE_MAX: usize = lichen_abi::svc::secret::VALUE_MAX;
 pub const PER_APP_MAX: usize = 8;
 pub const ENTRIES_MAX: usize = 32;
 

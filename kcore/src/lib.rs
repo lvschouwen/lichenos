@@ -68,6 +68,7 @@ pub mod ring;
 pub mod sched;
 pub mod sdfault;
 pub mod secrets;
+pub mod secretsvc;
 pub mod setcmd;
 pub mod settings;
 pub mod sha;

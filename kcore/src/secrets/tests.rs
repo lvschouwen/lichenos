@@ -109,7 +109,7 @@ fn purging_an_app_wipes_its_secrets_and_only_its_own() {
 fn an_overwrite_or_a_delete_leaves_no_old_bytes() {
     let mut s = Store::new();
     let a = app("a", 1);
-    s.put(&a, CAPS, "k", &[0x5A; 200], Persist::Session).unwrap();
+    s.put(&a, CAPS, "k", &[0x5A; 150], Persist::Session).unwrap();
     s.put(&a, CAPS, "k", b"short", Persist::Session).unwrap();
     let e = s.entries.iter().find(|e| e.used).unwrap();
     assert!(e.value[5..].iter().all(|&x| x == 0), "the tail of the older, longer value is gone");

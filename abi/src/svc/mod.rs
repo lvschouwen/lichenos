@@ -16,6 +16,7 @@ pub mod net;
 pub mod netlink;
 pub mod proc;
 pub mod rng;
+pub mod secret;
 pub mod system;
 
 /// Service ids (the header's `service`, SVC_CONNECT's a0). 0 is never a service.
@@ -42,6 +43,9 @@ pub mod id {
     /// The kernel's Ethernet frame side (link channel 7), served to the net system process only (#770): no app manifest can
     /// name it. (12 is the audio service.)
     pub const NETLINK: u16 = 13;
+    /// The app secret service (#772): per-app credentials, session only (`svc::secret`, SDK `secret`). Ops need
+    /// `cap::APP_SECRETS` (`manifest::op_needs`).
+    pub const SECRET: u16 = 14;
     /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
     /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
     /// client can connect to it; the table, not a manifest, is what binds it. Never use it in a prod table.
@@ -64,6 +68,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::RNG => Some((rng::VERSION_MIN, rng::VERSION)),
         id::NET => Some((net::VERSION_MIN, net::VERSION)),
         id::NETLINK => Some((netlink::VERSION_MIN, netlink::VERSION)),
+        id::SECRET => Some((secret::VERSION_MIN, secret::VERSION)),
         _ => None,
     }
 }
@@ -118,6 +123,7 @@ mod tests {
             id::ENTROPY,
             id::RNG,
             id::NET,
+            id::SECRET,
         ];
         for (i, a) in ids.iter().enumerate() {
             assert!(*a != 0 && versions(*a).is_some_and(|(min, cur)| min > 0 && min <= cur));
@@ -125,7 +131,7 @@ mod tests {
         }
         assert_eq!(versions(0), None);
         assert_eq!(versions(12), None, "audio's");
-        assert_eq!(versions(14), None);
+        assert_eq!(versions(15), None);
         // the bench id is no real role: no protocol, and below the 32 bits of a services mask
         assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());
     }
