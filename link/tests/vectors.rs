@@ -663,7 +663,9 @@ fn describe_lora(p: &[u8]) -> String {
     // a body is judged as the receiving end would: kinds below 0x80 are host requests, the others device events
     if p.first().is_some_and(|k| *k < 0x80) {
         match Request::decode(p) {
-            Ok(Request::Tx { seq, class, prio, frame }) => format!("TX seq={seq} class={class:?} prio={prio:?} frame={}", frame.len()),
+            Ok(Request::Tx { seq, class, prio, frame }) => {
+                format!("TX seq={seq} class={class:?} prio={prio:?} frame={}", frame.len())
+            }
             Ok(Request::AirtimeReq) => "AIRTIME_REQ".into(),
             Err(e) => format!("refuse {e:?}"),
         }
@@ -671,7 +673,9 @@ fn describe_lora(p: &[u8]) -> String {
         match Event::decode(p) {
             Ok(Event::TxAck { seq, status }) => format!("TX_ACK seq={seq} {status:?}"),
             Ok(Event::TxDone { seq, airtime_us }) => format!("TX_DONE seq={seq} airtime_us={airtime_us}"),
-            Ok(Event::Rx { rssi_dbm, snr_q4, frame }) => format!("RX rssi={rssi_dbm} snr_q4={snr_q4} frame={}", frame.len()),
+            Ok(Event::Rx { rssi_dbm, snr_q4, frame }) => {
+                format!("RX rssi={rssi_dbm} snr_q4={snr_q4} frame={}", frame.len())
+            }
             Ok(Event::Airtime(a)) => format!(
                 "AIRTIME_STATUS {:?} cap_pm={} window_s={} mesh={}/{} bulk={}/{}",
                 a.state, a.region_cap_pm, a.window_s, a.mesh.used_ms, a.mesh.left_ms, a.bulk.used_ms, a.bulk.left_ms
@@ -731,10 +735,7 @@ fn lora_vectors_are_byte_stable_and_decode_as_written() {
     let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_lora(b))).collect();
     check(
         "lora.txt",
-        &render(
-            "name | channel 3 payload hex (long frames: first bytes and length) | expected (see README.md)",
-            lines,
-        ),
+        &render("name | channel 3 payload hex (long frames: first bytes and length) | expected (see README.md)", lines),
     );
     for (n, b) in &cases {
         let want = data_lines("lora.txt").into_iter().find(|l| l.starts_with(&format!("{n} | "))).unwrap();

@@ -23,6 +23,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod airtime;
 pub mod frame;
 pub mod hci;
 pub mod link;

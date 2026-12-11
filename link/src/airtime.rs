@@ -1,0 +1,236 @@
+//! The C6's airtime meter (#637, #638): how much of the air the LoRa radio may use, enforced on the device whatever the host
+//! asks. Pure and host-tested; the C6 firmware feeds it the clock and the frame lengths.
+//!
+//! **Windows, not bursts.** Duty cycle is a law per hour, so the meter keeps a sliding one-hour ledger (sixty one-minute
+//! slots) instead of a refilling bucket that would allow a burst on top of a full hour's share. Three ledgers:
+//!
+//! - **total**: everything sent in the window, at most the region's cap (`region_cap_pm`, 100 = 10 % for the 869.4 to
+//!   869.65 MHz sub-band the mesh uses). Nothing below this can raise it: the cap is clamped into every policy.
+//! - **class 0** (ordinary mesh traffic): at most `duty_pm` of the window (default 10 = 1 %).
+//! - **class 1** (bulk, an OTA transfer): at most `bulk_pm` (default 0: off, refused `Policy`), and never more than what is
+//!   left of the cap after class 0's whole share is set aside.
+//!
+//! **Class 0 is never starved by class 1.** Class 1 may use at most `cap - duty` of the window, class 0 at most `duty`, so
+//! the total ledger can only refuse a class 0 frame once class 0 has already used its own share. The tests run a bulk sender
+//! that never stops next to a mesh sender and check exactly that.
+// Sums and products here are bounded: costs are u32 microseconds, ledgers u64 (an hour is 3.6e9 us), shares at most 1000 per
+// mille; the ledger index is a remainder by the slot count. The tests run the extremes and a six-hour mix.
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use crate::lora::{AirtimeStatus, Class, ClassAirtime, RadioState};
+
+/// The window the law counts over.
+pub const WINDOW_S: u16 = 3600;
+const SLOT_MS: u64 = 60_000;
+const SLOTS: usize = 60;
+const WINDOW_US: u64 = WINDOW_S as u64 * 1_000_000;
+
+/// The mesh's cap: 10 % in the 869.4 to 869.65 MHz sub-band (869.618 MHz is inside it).
+pub const REGION_CAP_PM: u16 = 100;
+/// Ordinary mesh traffic's default share: 1 %.
+pub const DEFAULT_DUTY_PM: u16 = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Policy {
+    region_cap_pm: u16,
+    duty_pm: u16,
+    bulk_pm: u16,
+}
+
+impl Policy {
+    /// Shares in permille of the window, clamped: the region cap to at most 100 %, class 0 to the cap, class 1 to what the
+    /// cap leaves after class 0.
+    pub const fn new(region_cap_pm: u16, duty_pm: u16, bulk_pm: u16) -> Policy {
+        let cap = if region_cap_pm > 1000 { 1000 } else { region_cap_pm };
+        let duty = if duty_pm > cap { cap } else { duty_pm };
+        let room = cap - duty;
+        Policy { region_cap_pm: cap, duty_pm: duty, bulk_pm: if bulk_pm > room { room } else { bulk_pm } }
+    }
+    pub const fn region_cap_pm(&self) -> u16 {
+        self.region_cap_pm
+    }
+    pub const fn duty_pm(&self) -> u16 {
+        self.duty_pm
+    }
+    pub const fn bulk_pm(&self) -> u16 {
+        self.bulk_pm
+    }
+    fn limit_us(pm: u16) -> u64 {
+        WINDOW_US / 1000 * u64::from(pm)
+    }
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy::new(REGION_CAP_PM, DEFAULT_DUTY_PM, 0)
+    }
+}
+
+/// Why the meter said no.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refuse {
+    /// The class is off (bulk with no share).
+    Policy,
+    /// The frame does not fit what is left in the window.
+    Airtime,
+}
+
+/// Airtime used per one-minute slot over the last hour.
+#[derive(Clone, Copy)]
+struct Ledger {
+    slots: [u32; SLOTS],
+    total_us: u64,
+    /// The minute (since the clock's zero) the newest slot stands for.
+    minute: u64,
+}
+
+impl Ledger {
+    const fn new() -> Ledger {
+        Ledger { slots: [0; SLOTS], total_us: 0, minute: 0 }
+    }
+    fn advance(&mut self, now_ms: u64) {
+        let m = now_ms / SLOT_MS;
+        if m <= self.minute {
+            return;
+        }
+        // an hour or more passed: everything has aged out
+        if m - self.minute >= SLOTS as u64 {
+            self.slots = [0; SLOTS];
+            self.total_us = 0;
+        } else {
+            for k in self.minute + 1..=m {
+                let i = (k % SLOTS as u64) as usize;
+                self.total_us = self.total_us.saturating_sub(u64::from(self.slots.get(i).copied().unwrap_or(0)));
+                if let Some(s) = self.slots.get_mut(i) {
+                    *s = 0;
+                }
+            }
+        }
+        self.minute = m;
+    }
+    fn add(&mut self, us: u32) {
+        let i = (self.minute % SLOTS as u64) as usize;
+        if let Some(s) = self.slots.get_mut(i) {
+            *s = s.saturating_add(us);
+        }
+        self.total_us = self.total_us.saturating_add(u64::from(us));
+    }
+    fn sub(&mut self, us: u32) {
+        let i = (self.minute % SLOTS as u64) as usize;
+        if let Some(s) = self.slots.get_mut(i) {
+            let take = (*s).min(us);
+            *s -= take;
+            self.total_us = self.total_us.saturating_sub(u64::from(take));
+        }
+    }
+}
+
+pub struct Meter {
+    policy: Policy,
+    total: Ledger,
+    mesh: Ledger,
+    bulk: Ledger,
+}
+
+impl Meter {
+    pub const fn new(policy: Policy) -> Meter {
+        Meter { policy, total: Ledger::new(), mesh: Ledger::new(), bulk: Ledger::new() }
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// A new policy (a region change, an owner-approved bulk share): the ledgers keep what was used.
+    pub fn set_policy(&mut self, p: Policy) {
+        self.policy = p;
+    }
+
+    fn advance(&mut self, now_ms: u64) {
+        self.total.advance(now_ms);
+        self.mesh.advance(now_ms);
+        self.bulk.advance(now_ms);
+    }
+
+    /// Charges `cost_us` of airtime to `class` at `now_ms` (the device's monotonic clock), or says why not. Nothing is
+    /// charged on a refusal.
+    pub fn try_spend(&mut self, class: Class, cost_us: u32, now_ms: u64) -> Result<(), Refuse> {
+        self.advance(now_ms);
+        let p = self.policy;
+        let cost = u64::from(cost_us);
+        let (own, limit) = match class {
+            Class::Mesh => (&mut self.mesh, Policy::limit_us(p.duty_pm)),
+            Class::Bulk if p.bulk_pm == 0 => return Err(Refuse::Policy),
+            Class::Bulk => (&mut self.bulk, Policy::limit_us(p.bulk_pm)),
+        };
+        if own.total_us + cost > limit || self.total.total_us + cost > Policy::limit_us(p.region_cap_pm) {
+            return Err(Refuse::Airtime);
+        }
+        own.add(cost_us);
+        self.total.add(cost_us);
+        Ok(())
+    }
+
+    /// A frame that was charged but never went on air (the radio refused it): the charge is given back.
+    pub fn refund(&mut self, class: Class, cost_us: u32, now_ms: u64) {
+        self.advance(now_ms);
+        match class {
+            Class::Mesh => self.mesh.sub(cost_us),
+            Class::Bulk => self.bulk.sub(cost_us),
+        }
+        self.total.sub(cost_us);
+    }
+
+    /// The report for AIRTIME_STATUS.
+    pub fn status(&mut self, state: RadioState, now_ms: u64) -> AirtimeStatus {
+        self.advance(now_ms);
+        let p = self.policy;
+        let ms = |us: u64| u32::try_from(us / 1000).unwrap_or(u32::MAX);
+        let class = |ledger: &Ledger, limit: u64, total: &Ledger| {
+            let room = Policy::limit_us(p.region_cap_pm).saturating_sub(total.total_us);
+            ClassAirtime { used_ms: ms(ledger.total_us), left_ms: ms(limit.saturating_sub(ledger.total_us).min(room)) }
+        };
+        AirtimeStatus {
+            state,
+            region_cap_pm: p.region_cap_pm,
+            window_s: WINDOW_S,
+            mesh: class(&self.mesh, Policy::limit_us(p.duty_pm), &self.total),
+            bulk: if p.bulk_pm == 0 {
+                ClassAirtime::default()
+            } else {
+                class(&self.bulk, Policy::limit_us(p.bulk_pm), &self.total)
+            },
+        }
+    }
+}
+
+/// The LoRa settings of a frame's airtime.
+#[derive(Clone, Copy, Debug)]
+pub struct LoraParams {
+    pub sf: u8,
+    pub bw_hz: u32,
+    /// Coding rate denominator minus 4 (1 = 4/5).
+    pub cr: u8,
+    pub preamble: u8,
+}
+
+/// The mesh: 62.5 kHz, SF7, CR 4/5, 16 preamble symbols (869.618 MHz).
+pub const MESH_PARAMS: LoraParams = LoraParams { sf: 7, bw_hz: 62_500, cr: 1, preamble: 16 };
+
+/// Time on air in microseconds of a `len` byte frame (explicit header, CRC on, low data rate optimisation from SF11 at
+/// 125 kHz and below), by the Semtech formula.
+pub fn frame_airtime_us(len: usize, p: &LoraParams) -> u32 {
+    let sf = i64::from(p.sf);
+    let de = i64::from(p.sf >= 11 && p.bw_hz <= 125_000);
+    let num = 8 * len as i64 - 4 * sf + 28 + 16;
+    let den = 4 * (sf - 2 * de).max(1);
+    let blocks = if num <= 0 { 0 } else { (num + den - 1) / den };
+    let payload_syms = 8 + blocks * (i64::from(p.cr) + 4);
+    // symbol time x100 in microseconds keeps the quarter symbol of the preamble exact
+    let t_sym_x100 = (1i64 << sf) * 100_000_000 / i64::from(p.bw_hz.max(1));
+    let syms_x4 = i64::from(p.preamble) * 4 + 17 + payload_syms * 4;
+    u32::try_from(syms_x4 * t_sym_x100 / 400).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests;
