@@ -17,8 +17,9 @@ use boot_core::flash::FlashRead;
 use boot_core::layout;
 use core::sync::atomic::{AtomicU32, Ordering};
 use lichen_abi::svc::id;
-use lichen_abi::svc::system::{Health, Level, LinkState, PowerOp, SysInfo, C6, NO_SLOT, VALUE_MAX};
+use lichen_abi::svc::system::{Health, Level, LinkState, PowerOp, SysInfo, C6, NO_SLOT};
 use lichen_abi::{err, Errno, ABI_VERSION};
+#[cfg(feature = "blk")]
 use lichen_kcore::backlight;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_kcore::sched::End;
@@ -155,6 +156,7 @@ fn with<T>(f: impl FnOnce(&mut SystemSvc<Badge>) -> T) -> T {
 // request per app call, far from any trap or fast path, so it lives in KCOLD and costs the resident image only this
 // trampoline. NotReady (an image without the blob, a refused install) answers ENODEV, like the block service.
 crate::kcold_fn!(3, __kcold_entry_3, cold_call(c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
+    #[cfg(feature = "blk")]
     if c.is_null() {
         return with(load_backlight);
     }
@@ -163,9 +165,10 @@ crate::kcold_fn!(3, __kcold_entry_3, cold_call(c: *const ConnInfo, buf: *mut [u8
 });
 
 /// The stored backlight settings into their consumer, once at boot.
+#[cfg(feature = "blk")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn load_backlight(s: &mut SystemSvc<Badge>) {
-    let mut v = [0u8; VALUE_MAX];
+    let mut v = [0u8; lichen_abi::svc::system::VALUE_MAX];
     for key in backlight::KEYS {
         if let Some(n) = s.stored(key, &mut v) {
             super::light::changed(key, &v[..n]);
@@ -174,6 +177,7 @@ fn load_backlight(s: &mut SystemSvc<Badge>) {
 }
 
 /// `load_backlight` through the cold entry (null connection: not a request). False when the cold code is not there.
+#[cfg(feature = "blk")]
 pub(super) fn apply_stored() -> bool {
     cold_call(core::ptr::null(), core::ptr::null_mut(), 0, core::ptr::null_mut()).is_ok()
 }

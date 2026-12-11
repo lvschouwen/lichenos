@@ -72,7 +72,16 @@ mod gfxbench;
 #[cfg(feature = "gfx-bench")]
 mod gfxhammer;
 mod input;
+/// The backlight settings' consumer (#825) is in the images with the card driver (prod and its variants). The others
+/// sit at the loaded-image window's edge and drive no light.
+#[cfg(feature = "blk")]
 mod light;
+#[cfg(not(feature = "blk"))]
+mod light {
+    pub(super) fn changed(_: &str, _: &[u8]) {}
+    pub(super) fn activity(_: u32) {}
+    pub(super) fn poll() {}
+}
 mod poweroff;
 mod procmgr;
 mod serve;
