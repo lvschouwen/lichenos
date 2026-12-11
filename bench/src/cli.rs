@@ -63,7 +63,12 @@ fn num(name: &'static str, help: &'static str) -> Arg {
 }
 
 fn secs(name: &'static str, default: &'static str, help: &'static str) -> Arg {
-    Arg::new(name).long(name).value_parser(value_parser!(u32).range(1..=3600)).default_value(default).help(help)
+    // the range is part of the help (#745): a refusal before the tool connects must say what is allowed
+    Arg::new(name)
+        .long(name)
+        .value_parser(value_parser!(u32).range(1..=3600))
+        .default_value(default)
+        .help(format!("{help} (1..=3600)"))
 }
 
 pub fn command() -> Command {
@@ -143,7 +148,7 @@ fn def_load_ram() -> Command {
                 .about("run a RAM image (ELF or esptool image) through the ROM download mode: checked against the L2MEM window first, nothing written to flash, hard-reset (EN) back into the flashed slot at the end")
                 .arg(port_arg())
                 .arg(Arg::new("image").required(true).value_parser(value_parser!(PathBuf)))
-                .arg(Arg::new("timeout").long("timeout").value_parser(value_parser!(u32).range(1..=900)).help("seconds (default 20, with --follow 120)"))
+                .arg(Arg::new("timeout").long("timeout").value_parser(value_parser!(u32).range(1..=900)).help("seconds, 1..=900 (default 20, with --follow 120); a C6 write waits its own cap on top (1100 s + 3)"))
                 .arg(Arg::new("follow").long("follow").action(ArgAction::SetTrue).help("ignore END, run to the timeout"))
                 .arg(Arg::new("require").long("require").action(ArgAction::Append).help("CHECK id that must be present (repeatable)"))
                 .arg(Arg::new("require-banner").long("require-banner").action(ArgAction::SetTrue).help("a missing 'lichen-v3 ' banner fails the run"))
@@ -773,6 +778,21 @@ mod tests {
         assert!(!d.join("logs").exists(), "refused before the lock");
         let ok = ["run", P, "--reset-only", "--prod", "--for", "35", "--send", "svckill 4", "--reply-timeout", "10"];
         assert!(command().try_get_matches_from(std::iter::once("lichen-bench").chain(ok)).is_ok());
+    }
+
+    /// #745: the allowed range is in the help, and the refusal names it.
+    #[test]
+    fn timeout_ranges_are_in_the_help_and_the_error() {
+        let help = |sub: &str| {
+            let mut c = command();
+            c.find_subcommand_mut(sub).unwrap().render_long_help().to_string()
+        };
+        assert!(help("load-ram").contains("1..=900") && help("load-ram").contains("1100 s + 3"));
+        assert!(help("run").contains("(1..=3600)"));
+        let e = command()
+            .try_get_matches_from(["lichen-bench", "load-ram", "/dev/x", "i.bin", "--timeout", "901"])
+            .unwrap_err();
+        assert!(e.to_string().contains("1..=900"), "{e}");
     }
 
     #[test]
