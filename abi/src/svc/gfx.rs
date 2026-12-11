@@ -145,6 +145,10 @@ pub enum Event {
     Configure { surface: u32, width: u16, height: u16 },
     /// The shell closes the surface; the client releases it.
     Close { surface: u32 },
+    /// The frame `frame` (the number PRESENT answered with, #876) of the surface reached the panel: the client may draw
+    /// its next frame into the buffer without tearing and paces itself on this instead of a timer. Wire kind 3, surface u32,
+    /// frame u32. Appended: a service sends it only to a client that asked for it, so an older client never meets it.
+    PresentDone { surface: u32, frame: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +286,11 @@ impl Reply {
                 w.u8(2)?;
                 w.u32(surface)
             }
+            Reply::Event(Some(Event::PresentDone { surface, frame })) => {
+                w.u8(3)?;
+                w.u32(surface)?;
+                w.u32(frame)
+            }
         }
     }
     fn get_body(op: u16, r: &mut Reader) -> WireResult<Self> {
@@ -308,6 +317,7 @@ impl Reply {
                     Some(Event::Configure { surface, width, height })
                 }
                 2 => Some(Event::Close { surface: r.u32()? }),
+                3 => Some(Event::PresentDone { surface: r.u32()?, frame: r.u32()? }),
                 _ => return Err(WireError::BadValue),
             }),
             _ => return Err(WireError::UnknownOp),
@@ -359,6 +369,7 @@ mod tests {
                 Reply::Event(None),
                 Reply::Event(Some(Event::Configure { surface: 3, width: 400, height: 300 })),
                 Reply::Event(Some(Event::Close { surface: 3 })),
+                Reply::Event(Some(Event::PresentDone { surface: 3, frame: 99 })),
                 Reply::Focused,
             ]
         );

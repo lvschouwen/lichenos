@@ -404,7 +404,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
 
 fn event_surface(e: &Event) -> u32 {
     match *e {
-        Event::Configure { surface, .. } | Event::Close { surface } => surface,
+        Event::Configure { surface, .. } | Event::Close { surface } | Event::PresentDone { surface, .. } => surface,
     }
 }
 

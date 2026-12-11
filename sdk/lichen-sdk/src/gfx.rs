@@ -220,6 +220,111 @@ impl<'a> PanelPixels<'a> {
     }
 }
 
+/// A 256-entry palette of RGB565 words for L8 pictures (a 320x200 game's 8-bit frame).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Palette(pub [u16; 256]);
+
+impl Palette {
+    /// Greys: index `i` is the grey of level `i`.
+    pub fn grey() -> Palette {
+        let mut p = [0u16; 256];
+        for (i, e) in p.iter_mut().enumerate() {
+            *e = rgb565(i as u8, i as u8, i as u8);
+        }
+        Palette(p)
+    }
+    /// From 256 RGB triples of 8 bits per channel, as a game's file holds them.
+    pub fn from_rgb888(rgb: &[[u8; 3]; 256]) -> Palette {
+        let mut p = [0u16; 256];
+        for (e, c) in p.iter_mut().zip(rgb) {
+            *e = rgb565(c[0], c[1], c[2]);
+        }
+        Palette(p)
+    }
+}
+
+impl PanelPixels<'_> {
+    /// The destination range `[from, to)` of a source run of `n` pixels at offset `at` scaled by `scale`, clipped to
+    /// `0..limit`; None when nothing of it is inside.
+    fn span(at: i64, n: usize, scale: usize, limit: usize) -> Option<(usize, usize)> {
+        let len = n.saturating_mul(scale).min(1 << 40) as i64;
+        let (a, b) = (at, at + len);
+        let (a, b) = (a.max(0), b.min(limit as i64));
+        (a < b).then_some((a as usize, b as usize))
+    }
+
+    /// Draws an 8-bit indexed picture `src` (`sw` x `sh`, rows of `sw` bytes) through `palette`, each source pixel an
+    /// integer `scale` x `scale` block, its top-left corner at `(x, y)` (may be negative or past the edge: clipped).
+    /// `key` is a transparent index (a sprite: the surface keeps what it had). A short `src`, a zero size or scale draws
+    /// nothing. This is the fast path of a 320x200 game on the 720x720 panel: scale 2 (640x400) or 3 (960x600, clipped).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_l8_scaled(
+        &mut self,
+        src: &[u8],
+        sw: usize,
+        sh: usize,
+        palette: &Palette,
+        x: i32,
+        y: i32,
+        scale: usize,
+        key: Option<u8>,
+    ) {
+        if sw == 0 || sh == 0 || scale == 0 || sw.checked_mul(sh).is_none_or(|n| src.len() < n) {
+            return;
+        }
+        let (Some((dx0, dx1)), Some((dy0, dy1))) =
+            (Self::span(i64::from(x), sw, scale, self.w), Self::span(i64::from(y), sh, scale, self.h))
+        else {
+            return;
+        };
+        for dx in dx0..dx1 {
+            // the source column this destination column shows
+            let sx = ((dx as i64 - i64::from(x)) as usize) / scale;
+            let col = (self.w - 1 - dx) * self.h;
+            for dy in dy0..dy1 {
+                let sy = ((dy as i64 - i64::from(y)) as usize) / scale;
+                let idx = src[sy * sw + sx];
+                if key != Some(idx) {
+                    self.px[col + dy] = palette.0[usize::from(idx)];
+                }
+            }
+        }
+    }
+
+    /// The same for an RGB565 sprite: words equal to `key` are transparent (`None`: opaque), scaled by an integer `scale`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_keyed_scaled(
+        &mut self,
+        src: &[u16],
+        sw: usize,
+        sh: usize,
+        x: i32,
+        y: i32,
+        scale: usize,
+        key: Option<u16>,
+    ) {
+        if sw == 0 || sh == 0 || scale == 0 || sw.checked_mul(sh).is_none_or(|n| src.len() < n) {
+            return;
+        }
+        let (Some((dx0, dx1)), Some((dy0, dy1))) =
+            (Self::span(i64::from(x), sw, scale, self.w), Self::span(i64::from(y), sh, scale, self.h))
+        else {
+            return;
+        };
+        for dx in dx0..dx1 {
+            let sx = ((dx as i64 - i64::from(x)) as usize) / scale;
+            let col = (self.w - 1 - dx) * self.h;
+            for dy in dy0..dy1 {
+                let sy = ((dy as i64 - i64::from(y)) as usize) / scale;
+                let c = src[sy * sw + sx];
+                if key != Some(c) {
+                    self.px[col + dy] = c;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +552,101 @@ mod tests {
         assert_eq!(words(&bytes[..8]).map(|w| w.len()), Ok(4));
         assert_eq!(words(&bytes[..7]), Err(Error::INVAL), "an odd length");
         assert_eq!(words_mut(&mut bytes[1..9]), Err(Error::INVAL), "an odd address");
+    }
+
+    fn view(px: &mut [u16], w: u16, h: u16) -> PanelPixels<'_> {
+        PanelPixels::new(px, w, h).unwrap()
+    }
+
+    #[test]
+    fn an_indexed_picture_is_scaled_into_upright_coordinates_through_the_palette() {
+        let mut pal = Palette([0; 256]);
+        pal.0[1] = 0xF800;
+        pal.0[2] = 0x07E0;
+        let mut px = std::vec![0u16; 8 * 6];
+        let mut v = view(&mut px, 8, 6);
+        // 2x1 picture [1, 2] at scale 3, at (1, 2): a 6x3 block, left half red, right half green
+        v.blit_l8_scaled(&[1, 2], 2, 1, &pal, 1, 2, 3, None);
+        for (x, y, want) in
+            [(1, 2, 0xF800), (3, 4, 0xF800), (4, 2, 0x07E0), (6, 4, 0x07E0), (0, 2, 0), (7, 2, 0), (1, 1, 0), (1, 5, 0)]
+        {
+            assert_eq!(v.get(x, y), Some(want), "({x},{y})");
+        }
+    }
+
+    #[test]
+    fn a_colour_key_leaves_the_background_and_clipping_never_panics() {
+        let mut pal = Palette::grey();
+        pal.0[9] = 0x1234;
+        let mut px = std::vec![0xAAAAu16; 5 * 5];
+        let mut v = view(&mut px, 5, 5);
+        // index 0 is the key: a sprite whose corners are transparent
+        v.blit_l8_scaled(&[0, 9, 9, 0], 2, 2, &pal, 1, 1, 1, Some(0));
+        assert_eq!(
+            (v.get(1, 1), v.get(2, 1), v.get(1, 2), v.get(2, 2)),
+            (Some(0xAAAA), Some(0x1234), Some(0x1234), Some(0xAAAA))
+        );
+        // off every edge, a negative origin, a huge scale, a short picture: all clip or refuse, none panics
+        for (x, y, scale) in [(-10, -10, 2), (4, 4, 3), (100, 0, 1), (0, 100, 1), (-1, -1, 1), (i32::MIN, i32::MAX, 5)]
+        {
+            v.blit_l8_scaled(&[9; 4], 2, 2, &pal, x, y, scale, None);
+        }
+        v.blit_l8_scaled(&[9; 3], 2, 2, &pal, 0, 0, 1, None);
+        v.blit_l8_scaled(&[9; 4], 2, 2, &pal, 0, 0, 0, None);
+        v.blit_l8_scaled(&[9; 4], 0, 2, &pal, 0, 0, 1, None);
+        assert_eq!(v.get(0, 0), Some(0x1234), "a negative origin shows the picture's lower-right part");
+        v.blit_l8_scaled(&[9; 4], usize::MAX, usize::MAX, &pal, 0, 0, 1, None);
+        v.blit_l8_scaled(&[9; 4], 2, 2, &pal, 0, 0, usize::MAX, None);
+    }
+
+    #[test]
+    fn an_rgb565_sprite_honours_its_key_and_scale() {
+        let mut px = std::vec![0u16; 6 * 4];
+        let mut v = view(&mut px, 6, 4);
+        v.blit_keyed_scaled(&[0xF81F, 0x0001, 0x0002, 0xF81F], 2, 2, 0, 0, 2, Some(0xF81F));
+        assert_eq!(
+            (v.get(0, 0), v.get(2, 0), v.get(0, 2), v.get(2, 2), v.get(3, 3)),
+            (Some(0), Some(1), Some(2), Some(0), Some(0))
+        );
+        v.blit_keyed_scaled(&[0xF81F], 1, 1, 5, 3, 1, None);
+        assert_eq!(v.get(5, 3), Some(0xF81F), "no key: opaque");
+    }
+
+    #[test]
+    fn the_scaled_blit_agrees_with_a_plain_pixel_by_pixel_reference() {
+        let (sw, sh, scale, w, h) = (7usize, 5usize, 2usize, 20u16, 14u16);
+        let src: Vec<u8> = (0..sw * sh).map(|i| (i * 11 % 251) as u8).collect();
+        let pal = Palette::grey();
+        for (ox, oy) in [(0i32, 0i32), (3, 2), (-5, -3), (10, 8)] {
+            let mut a = std::vec![0u16; w as usize * h as usize];
+            view(&mut a, w, h).blit_l8_scaled(&src, sw, sh, &pal, ox, oy, scale, None);
+            let mut b = std::vec![0u16; w as usize * h as usize];
+            let mut vb = view(&mut b, w, h);
+            for dy in 0..sh * scale {
+                for dx in 0..sw * scale {
+                    let (px, py) = (ox + dx as i32, oy + dy as i32);
+                    if px >= 0 && py >= 0 {
+                        vb.set(px as u16, py as u16, pal.0[usize::from(src[dy / scale * sw + dx / scale])]);
+                    }
+                }
+            }
+            assert_eq!(a, b, "at ({ox},{oy})");
+        }
+    }
+
+    #[test]
+    fn present_done_is_an_event_the_client_can_poll() {
+        let os = MockOs::new();
+        os.serve(id::GFX, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::EventPoll => {
+                    reply(&h, &Reply::Event(Some(Event::PresentDone { surface: 7, frame: 42 })), None)
+                }
+                _ => crate::client::testutil::error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut gfx = Gfx::connect(&os).unwrap();
+        assert_eq!(gfx.poll_event().unwrap(), Some(Event::PresentDone { surface: 7, frame: 42 }));
     }
 }

@@ -102,3 +102,10 @@ the volume's free bytes; too little is `NOSPC` before anything is written), writ
 `path` (on a volume that refuses to replace, it removes the old file and renames; `Fs::recover_atomic(path)` at the app's start
 finishes a cut in that gap). A failed write removes its temp. Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call) and
 read-only app assets (`/apps/<id>/assets`, a second read-only fs capability); both need an fs service change (ABI op and scope).
+
+## Graphics for fast apps (#876)
+`PanelPixels::blit_l8_scaled` draws an 8-bit indexed picture through a `Palette` (RGB565 words; `Palette::from_rgb888`) at an integer
+scale, with an optional transparent index, clipped on every side (a 320x200 game at scale 2 is 640x400 on the 720x720 panel);
+`blit_keyed_scaled` does the same for an RGB565 sprite with a colour key. `gfx::Event::PresentDone { surface, frame }` (wire kind 3)
+is the frame-done event: the number PRESENT answered with reached the panel. The wire and the SDK carry it; the compositor does not
+send it yet (it is to go only to a client that asked for it, so older clients never meet it), and the bench fps row is open.
